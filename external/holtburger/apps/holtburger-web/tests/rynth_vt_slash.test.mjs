@@ -252,10 +252,10 @@ await check("tells, channels and soul emotes are unchanged (/v is vassals, /t ca
   assert.deepEqual(x.calls, [["sendSoulEmote", "waves."], ["broadcastEmoteMotion", 0x13000087]]);
 });
 
-await check("I-27: app/slash_commands.js gained no static import (the entry is a location.href dynamic import)", () => {
+await check("I-27: app/slash_commands.js keeps VT lazy (the entry is a location.href dynamic import)", () => {
   const src = readFileSync(path.join(APP, "app/slash_commands.js"), "utf8");
   const statics = [...src.matchAll(/^import\s[^;]*?from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
-  assert.deepEqual(statics, ["./chat_log.js", "./social_commands.js"]);
+  assert.deepEqual(statics, ["./player_location.js", "./chat_log.js", "./social_commands.js"]);
   assert.equal(/from\s+["'][^"']*rynth\/vt/.test(src), false);
   assert.match(src, /new URL\(RS_ENTRY_PATH, window\.location\.href\)/);
 });

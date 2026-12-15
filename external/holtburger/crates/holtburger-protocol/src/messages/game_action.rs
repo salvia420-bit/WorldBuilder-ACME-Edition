@@ -39,6 +39,7 @@ pub enum GameAction {
     StackableSplitToWield(Box<StackableSplitToWieldActionData>),
     Talk(Box<TalkActionData>),
     Tell(Box<TellActionData>),
+    TalkDirect(Box<TalkDirectActionData>),
     SwearAllegiance(Box<SwearAllegianceActionData>),
     BreakAllegiance(Box<BreakAllegianceActionData>),
     SetAllegianceName(Box<SetAllegianceNameActionData>),
@@ -99,6 +100,7 @@ pub enum GameAction {
     TeleToLifestone(Box<TeleToLifestoneActionData>),
     TeleToPklArena(Box<TeleToPklArenaActionData>),
     TeleToPkArena(Box<TeleToPkArenaActionData>),
+    TeleToHouse(Box<TeleToHouseActionData>),
     TeleToMarketPlace(Box<TeleToMarketPlaceActionData>),
     TeleToMansion(Box<TeleToMansionActionData>),
     Suicide(Box<SuicideActionData>),
@@ -214,6 +216,9 @@ impl ProtocolUnpack for GameActionMessage {
                 ),
                 GameActionOpcode::Talk => {
                     GameAction::Talk(Box::new(TalkActionData::unpack(data, offset)?))
+                }
+                GameActionOpcode::TalkDirect => {
+                    GameAction::TalkDirect(Box::new(TalkDirectActionData::unpack(data, offset)?))
                 }
                 GameActionOpcode::Tell => {
                     GameAction::Tell(Box::new(TellActionData::unpack(data, offset)?))
@@ -376,6 +381,9 @@ impl ProtocolUnpack for GameActionMessage {
                 GameActionOpcode::TeleToPkArena => GameAction::TeleToPkArena(Box::new(
                     TeleToPkArenaActionData::unpack(data, offset)?,
                 )),
+                GameActionOpcode::TeleToHouse => {
+                    GameAction::TeleToHouse(Box::new(TeleToHouseActionData::unpack(data, offset)?))
+                }
                 GameActionOpcode::TeleToMarketPlace => GameAction::TeleToMarketPlace(Box::new(
                     TeleToMarketPlaceActionData::unpack(data, offset)?,
                 )),
@@ -600,6 +608,10 @@ impl ProtocolPack for GameActionMessage {
             GameAction::Talk(data) => {
                 buf.write_u32::<LittleEndian>(GameActionOpcode::Talk as u32)
                     .unwrap();
+                data.pack(buf);
+            }
+            GameAction::TalkDirect(data) => {
+                (GameActionOpcode::TalkDirect as u32).pack(buf);
                 data.pack(buf);
             }
             GameAction::Tell(data) => {
@@ -864,6 +876,11 @@ impl ProtocolPack for GameActionMessage {
             }
             GameAction::TeleToPkArena(data) => {
                 buf.write_u32::<LittleEndian>(GameActionOpcode::TeleToPkArena as u32)
+                    .unwrap();
+                data.pack(buf);
+            }
+            GameAction::TeleToHouse(data) => {
+                buf.write_u32::<LittleEndian>(GameActionOpcode::TeleToHouse as u32)
                     .unwrap();
                 data.pack(buf);
             }

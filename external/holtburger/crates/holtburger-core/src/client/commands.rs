@@ -107,6 +107,28 @@ impl ClientRuntime {
 
     pub(super) async fn handle_command(&mut self, cmd: ClientCommand) -> Result<()> {
         match cmd {
+            ClientCommand::Rest(posture) => {
+                if matches!(self.state, ClientState::InWorld) {
+                    self.movement.enqueue_key_action(posture as u32, true);
+                    self.movement.enqueue_key_action(posture as u32, false);
+                }
+                Ok(())
+            }
+            ClientCommand::ReviewedSalvage(review) => {
+                use holtburger_world::crafting::salvage::SalvageEvaluation;
+                let items: Vec<_> = review.sources.iter().map(|source| source.guid).collect();
+                let current = self.world.evaluate_salvage(review.tool, &items);
+                if !matches!(current, SalvageEvaluation::Ready {review: fresh, ..} if fresh == *review) {
+                    self.emit_action_result(ActionResultSource::Client, ActionResultReason::General(
+                        "The salvage batch changed. Review the items again.".into()
+                    ));
+                    return Ok(());
+                }
+                self.handle_interaction_command(ClientCommand::SalvageItemsWith {
+                    tool: review.tool.guid,
+                    items,
+                }).await
+            }
             ClientCommand::Login(_)
             | ClientCommand::SelectCharacter(_)
             | ClientCommand::SendCharacterEnterWorld { .. }
@@ -143,6 +165,9 @@ impl ClientRuntime {
             | ClientCommand::GiveObjectRequest { .. }
             | ClientCommand::SetCharacterOption { .. }
             | ClientCommand::RecallLifestone
+            | ClientCommand::RecallHouse
+            | ClientCommand::RecallAllegianceHometown
+            | ClientCommand::TeleportToPkArena
             | ClientCommand::TeleportToPklArena
             | ClientCommand::TeleportToMarketplace
             | ClientCommand::RecallAllegianceHousing
@@ -641,6 +666,20 @@ impl ClientRuntime {
                     TeleToLifestoneActionData,
                 )))
                 .await
+            }
+            ClientCommand::RecallHouse => {
+                self.send_game_action(GameAction::TeleToHouse(Box::new(TeleToHouseActionData)))
+                    .await
+            }
+            ClientCommand::RecallAllegianceHometown => {
+                self.send_game_action(GameAction::RecallAllegianceHometown(Box::new(
+                    RecallAllegianceHometownActionData {},
+                )))
+                .await
+            }
+            ClientCommand::TeleportToPkArena => {
+                self.send_game_action(GameAction::TeleToPkArena(Box::new(TeleToPkArenaActionData)))
+                    .await
             }
             ClientCommand::TeleportToPklArena => {
                 log::info!(">>> Teleporting to PKL arena");

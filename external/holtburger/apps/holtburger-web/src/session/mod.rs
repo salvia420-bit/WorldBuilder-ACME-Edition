@@ -89,7 +89,7 @@ pub(crate) struct LoopFlags {
 pub(crate) struct LoopCtx {
     pub(crate) session: net_worker::LoopSession,
     pub(crate) queued_events: std::rc::Rc<std::cell::RefCell<Vec<ClientEvent>>>,
-    pub(crate) character_list: std::rc::Rc<std::cell::RefCell<Vec<CharacterSummary>>>,
+    pub(crate) character_list: std::rc::Rc<std::cell::RefCell<crate::live_api::CharacterRoster>>,
     pub(crate) entity_updates: std::rc::Rc<std::cell::RefCell<Vec<EntityUpdate>>>,
     pub(crate) charlist_tx: Option<futures::channel::oneshot::Sender<CharListReady>>,
     pub(crate) world_bootstrap:

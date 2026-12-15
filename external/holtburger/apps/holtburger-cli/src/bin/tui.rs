@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
@@ -683,7 +683,7 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{}", error);
+            eprintln!("{error:#}");
             ExitCode::FAILURE
         }
     }
@@ -780,13 +780,9 @@ async fn run() -> Result<()> {
         content,
         spell_catalog,
         skill_table,
-    } = match bootstrap_client(&args, &host, port, &dats_path, &mut local_log_rx).await {
-        Ok(ready) => ready,
-        Err(e) => {
-            eprintln!("Failed to initialize client: {}", e);
-            return Ok(());
-        }
-    };
+    } = bootstrap_client(&args, &host, port, &dats_path, &mut local_log_rx)
+        .await
+        .context("Failed to initialize client")?;
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -796,10 +792,11 @@ async fn run() -> Result<()> {
 
     let mut app_state = AppState {
         account_name: args.account.clone(),
-        account_password: args.password.clone(),
-        character_preference: args.character.clone(),
         chat_log,
-        page: Page::Selection(Box::default()),
+        page: Page::Selection(Box::new(pages::selection::SelectionState::new(
+            args.character.clone(),
+            Some(&content),
+        ))),
         client_state: ClientState::Connected,
         verbosity: args.verbose,
         net_stats: NetStats::default(),
@@ -811,6 +808,7 @@ async fn run() -> Result<()> {
         quit_on_disconnect: args.quit_on_disconnect,
         disconnect_reason: None,
         pending_exit_message: None,
+        exit_confirmation_open: false,
         queued_script_startup: queued_script_startup_from_args(&args),
         script_host_config: script_host_config_from_args(&args),
     };
@@ -874,7 +872,7 @@ async fn run() -> Result<()> {
             };
 
             if let Err(error) = client_result {
-                let message = error.to_string();
+                let message = format!("{error:#}");
                 if app_state.disconnect_reason.is_none() {
                     app_state.remember_disconnect_reason(message.clone());
                 }
@@ -926,7 +924,9 @@ async fn run() -> Result<()> {
                     break;
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
-                    should_quit = true;
+                    // A disconnect closes the event stream. Leave the game
+                    // and its final chat messages visible unless asked to quit.
+                    should_quit |= app_state.should_exit_on_disconnect();
                     break;
                 }
             }

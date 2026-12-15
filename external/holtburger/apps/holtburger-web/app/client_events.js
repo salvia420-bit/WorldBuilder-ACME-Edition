@@ -686,6 +686,7 @@ export function dispatchClientEvent(evt, D) {
     if (refusedId != null) {
       D.spawningCharId = null;
       D.spawnedPlayerGuid = null;
+      if (D.pairingControl) D.pairingControl.hidden = false;
       try {
         for (const b of characterUl?.querySelectorAll?.("button[data-id]") ?? []) {
           b.disabled = false;
@@ -989,7 +990,9 @@ export function dispatchClientEvent(evt, D) {
     try {
       const sp = cachedUrlSearchParams(window.location.search);
       const ps = sp.get('portalSpace');
-      const enabled = ps !== 'off' && ps !== '0' && ps !== 'false';
+      // A null renderer cannot advance the visual tunnel. The game and
+      // automation still wait for the destination pose (TELEPORT_ARRIVED).
+      const enabled = ps !== 'off' && ps !== '0' && ps !== 'false' && sp.get('nullRender') !== '1';
       if (enabled && window.liveScene3d) {
         // Parse a hex Wave DID (or off/none → 0). undefined = module default.
         const hexDid = (v) => {

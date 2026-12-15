@@ -859,27 +859,29 @@ const GOLDEN = {
     "39625d1e39625d1ea132176e3c71be2f39625d1e39625d1e39625d1e39625d1e9d37d22039625d1e308cb84d47557d8f",
     "7f784911ff31f1d84b4dfd004b4dfd004b4dfd001b983a0cff31f1d84b4dfd004b4dfd00c21c7b261a613ef9fded9ced",
   ].join(""),
+  // Replayed 2026-12-15 for the stack-size read and live container
+  // refreshes and open-container checks, including the 500 ms grace on a newly opened empty corpse.
   loot: [
-    "06ed4f71ded9c5655161627762c103a24aa72fc70af885980af885980af88598027146b80af885980af885980af88598",
-    "0af88598d49f4f2678b0e0e225e82992501b5780c1da63031d338a77eebe5ecc9f24072fec7e95e10e8b52b10e8b52b1",
-    "f8efb8ce924b2aceb04d58760c4d1aa98bdac9031adcb7474b939bc64b939bc64b939bc64b939bc66e929fed8bdac903",
-    "b93f461b86c540d1291781f7291781f7576ebff551299d7e51299d7ef8162a97aaf3e31dd538d95d25278b092809ef9c",
-    "d09f519ad09f519ad09f519ad09f519ad09f519ad09f519ad09f519a893aaf90c90e2bcb363fc469b5256cba8f309b84",
-    "8f309b84227ca71a2c705abdaaa6382bee8cd433fcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3d3f3ca46c3f3ca46c",
-    "3f3ca46cfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3d",
-    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d",
-    "fcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3d",
-    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d",
-    "fcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3d",
-    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d",
-    "fcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3d",
-    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d",
-    "fcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3d",
-    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d",
-    "fcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3d",
-    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d",
-    "fcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3d",
-    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d",
+    "06ed4f71ded9c56551616277e4361de68a0f2e93b4edd5479ec439a4b4edd547249d8633b4edd5479ec439a4b4edd547",
+    "9ec439a4dae34aab78b0e0e225e82992fc105e57c1da63031d338a77eebe5eccb257248d38e3ec75a3534c0cec7e95e1",
+    "0e8b52b10e8b52b1f8efb8ce924b2aceb04d58761b6121dc8bdac9031adcb747e7ea11145bd50b41e7ea11145d235410",
+    "8bdac903b93f461ba59c0b812e0db7dac0c9df662f1f6459d8d658a8d886f52dfbec8ba1aaf3e31dd538d95d0aa730f7",
+    "2809ef9cd09f519ad09f519ad09f519ad09f519ad09f519ad09f519ad09f519a893aaf90c90e2bcb363fc469cc25a194",
+    "7786a2c805f7af788a162443a67828f62c705abdaaa6382bf50dc5c1683c3a44fcf28c3dfcf28c3d3f3ca46c3f3ca46c",
+    "3f3ca46cfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44",
+    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3d",
+    "fcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44",
+    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3d",
+    "fcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44",
+    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3d",
+    "fcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44",
+    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3d",
+    "fcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44",
+    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3d",
+    "fcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44",
+    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3d",
+    "fcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44",
+    "fcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3dfcf28c3d683c3a44fcf28c3dfcf28c3dfcf28c3dfcf28c3d",
   ].join(""),
   buff: [
     "730fda286820f9856820f985eb2b6849b69485af4fd3eb4a53092314fa1fb0f56e8e636c80db9e04a03d151289eb7b00",
@@ -947,7 +949,7 @@ await check("GOLDEN combat: vt null + default perimeter ⇒ host call log, scan 
   assert.ok(g.logs.some((l) => JSON.parse(l).st.state === "PORTAL"));
 });
 
-await check("GOLDEN loot: classify null + corpseRangeM 30 ⇒ identical to the pre-change loop (240 ticks)", () => {
+await check("GOLDEN loot: classify null + corpseRangeM 30 ⇒ matches refreshed container replay (240 ticks)", () => {
   NOW = 1_800_000_000_000;
   const g = runLootGolden();
   compareGolden("loot", g.digests, GOLDEN.loot, g.logs);
@@ -1721,6 +1723,86 @@ await check("netBrain input: MonsterDisengageRange 0.0 without the layer; with o
   opts.MonsterDisengageRange = 0;
   host.nearbyRangeM = 0;
   assert.equal(loop._nbBuildInput(0, NOW).Config.MonsterDisengageRange, 63, "auto = the acquire perimeter + 3 m");
+});
+
+await check("loot sees late arrivals once and confirms an ACE-merged stack without a new inventory GUID", () => {
+  const { W, host } = makeLootWorld();
+  const loop = new RynthLootLoop(host, { log: quiet });
+  loop.corpse = W.ground = 44;
+  loop.state = "OPEN";
+  host.TryGetObjectIntProperty = (_, key) => key === 11 ? 100 : 50;
+  host.TryGetObjectOwnershipInfo = () => ({ container: 0, wielder: 0 });
+  loop.tick();
+  NOW += 350;
+  loop.tick();
+  assert.equal(loop.state, "LOOT");
+  W.contents.set(44, [55, 55]);
+  NOW += 150;
+  loop.tick();
+  assert.equal(loop.state, "CONFIRM");
+  assert.equal(W.moves.length, 1);
+  W.contents.set(44, []);
+  NOW += 999;
+  loop.tick();
+  assert.equal(loop.lootedCount, 0);
+  NOW++;
+  loop.tick();
+  assert.equal(loop.lootedCount, 1);
+  W.contents.set(44, [55, 66]);
+  NOW += 600;
+  loop.tick();
+  assert.deepEqual(W.moves.map(m => m.item), [55, 66]);
+  assert.equal(loop.lootedCount, 1);
+});
+
+await check("a changed open container cancels queued loot without closing the new container", () => {
+  const { W, host } = makeLootWorld();
+  const loop = new RynthLootLoop(host, { log: quiet });
+  loop.corpse = W.ground = 44;
+  loop.state = "OPEN";
+  W.contents.set(44, [55]);
+  loop.tick();
+  W.ground = 77;
+  loop.tick();
+  assert.equal(loop.state, "SCAN");
+  assert.equal(W.ground, 77);
+  assert.equal(W.moves.length, 0);
+  assert.equal(loop.looted.has(44), false);
+});
+
+await check("player summons are excluded both at acquisition and when the owner arrives after locking", () => {
+  const { W, host } = makeCombatWorld();
+  spawnCombatMobs(W);
+  const combat = new RynthCombatLoop(host, { log: quiet });
+  const guid = combat._scanTargets()[0].guid;
+  combat.locked = guid;
+  host.TryGetObjectInstanceIdProperty = (g, key) => g === guid && key === 44 ? ME : 0;
+  W.seq++; // next game snapshot
+  assert(!combat._scanTargets().some(t => t.guid === guid));
+  combat.tick();
+  assert.equal(combat.locked, 0);
+  assert.equal(combat.kills, 0);
+});
+
+await check("Boost Loot yields on a kill, then releases on attack, timeout or rare-only policy", async () => {
+  const { RynthBotKernel } = await import("../rynth/kernel.js");
+  const { W, host } = makeCombatWorld();
+  spawnCombatMobs(W);
+  const combat = new RynthCombatLoop(host, { log: quiet });
+  const loot = new RynthLootLoop(host, { log: quiet });
+  const aux = { slots: [], idleHooks: [], policy: { boostLoot: () => true } };
+  const kernel = new RynthBotKernel(host, { combat, loot, aux }, { log: quiet });
+  combat.locked = combat._scanTargets()[0].guid;
+  W.ents.get(combat.locked).hf = 0;
+  combat.tick(t => loot.waitForCorpse(t));
+  assert.equal(combat.kills, 1);
+  assert.equal(combat.locked, 0);
+  const choice = (now, underAttack = false) => kernel._auxLadder({ now, underAttack, threat: true }, []);
+  assert.equal(choice(NOW), "Loot");
+  assert.equal(choice(NOW, true), "Combat");
+  assert.equal(choice(NOW + 4000), "Combat");
+  loot.optFn = key => key === "LootOnlyRareCorpses";
+  assert.equal(choice(NOW), "Combat");
 });
 
 // ── kernel status at the Default profile (critic B7) ──────────────────────

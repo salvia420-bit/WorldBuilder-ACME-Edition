@@ -44,6 +44,7 @@
 // location.href when nothing installed it yet; no static import (I-27).
 // `@rs …` / `@vt …` are server lines and still go to the server verbatim.
 
+import { playerLocation } from "./player_location.js";
 import { CHAT_CATEGORY } from "./chat_log.js";
 import { SOCIAL_CLIENT_VERBS, runSocialCommand, retailSocialCmdsEnabled } from "./social_commands.js";
 
@@ -427,7 +428,7 @@ export function extractPoses(text, resolve) {
 // (retail Pose drives cmdinterp locally, acclient.c:425567) instead of
 // waiting for the UpdateMotion echo. Held `*State` poses loop via setMotion;
 // one-shots (Wave / Cheer / …) play once via setSwingMotion. Best-effort.
-function predictLocalEmote(motionFull, held) {
+export function predictLocalEmote(motionFull, held) {
   try {
     const em = window.liveScene3d?.entityManager;
     const localGuid = (typeof window.getLocalPlayerGuid === "function")
@@ -456,7 +457,7 @@ function predictLocalEmote(motionFull, held) {
  * the motion to observers (MoveToState), predict it locally, and return the
  * local `You …` line retail Pose prints. `{ echo, error }`.
  */
-function runSoulEmote(handle, resolved, token) {
+export function runSoulEmote(handle, resolved, token) {
   const otherText = resolved.otherEmote;
   const myText = resolved.myEmote;
   const motionFull = resolved.motionFull >>> 0;
@@ -518,9 +519,56 @@ export function initSlashCommands() {
   //   { dispatched: false } if the caller should fall through to
   //     sendChat (plain say → routePublicChat, or a server `@command`).
   function routeSlashCommand(handle, message) {
+    if (/^[/@](?:api|bot)(?:\s|$)/i.test(message.trimStart())) {
+      return { dispatched: true, error: "Use the in-game chat bar for local API commands." };
+    }
+    if (/^\s/.test(message) && message.trim()) {
+      // The first space escapes local parsing. Preserve any further spaces.
+      handle.sendChat(message.slice(1).replace(/^\//, "@"));
+      return { dispatched: true, echo: null };
+    }
+    if (/^[/@]loc$/i.test(message.trimEnd())) {
+      return { dispatched: true, echo: playerLocation(handle) };
+    }
+    // Only consume the recall subcommands. Other @house and @allegiance
+    // lines still go through the normal social/server command dispatch.
+    if (message[0] === "@" || message[0] === "/") {
+      const [verb, ...args] = message.slice(1).trimEnd().toLowerCase().split(/\s+/);
+      let destination;
+      switch (verb) {
+        case "lifestone": case "lif": case "ls": destination = "lifestone"; break;
+        case "marketplace": case "mar": case "mp": destination = "marketplace"; break;
+        case "hr": case "hor": destination = "house"; break;
+        case "hom": case "hoa": destination = "allegiance-housing"; break;
+        case "house": case "hou": {
+          const sub = args.shift();
+          if (sub === "recall" || sub === "re") destination = "house";
+          if (["mansion_recall", "alleg_recall", "ma"].includes(sub)) destination = "allegiance-housing";
+          break;
+        }
+        case "allegiance": case "all":
+          if (["hometown", "ho"].includes(args[0])) destination = "allegiance-hometown";
+          break;
+      }
+      if (destination) {
+        if (args.length && destination !== "allegiance-hometown") {
+          return { dispatched: true, error: "Recall commands do not accept extra arguments." };
+        }
+        try {
+          if (destination === "allegiance-hometown") handle.recallAllegianceHometown();
+          else if (destination === "lifestone") handle.teleToLifestone();
+          else handle.recallDestination(destination);
+          return { dispatched: true, echo: null };
+        } catch (error) { return { dispatched: true, error: String(error.message ?? error) }; }
+      }
+    }
     const norm = normalizeChatLine(message);
     if (norm.kind !== "command") return { dispatched: false };
     const { rawCmd, cmd, rest } = parseCommandLine(norm.line);
+
+    if (cmd === "api" || cmd === "bot") {
+      return { dispatched: true, error: "Use the in-game chat bar for local API commands." };
+    }
 
     // RynthSuite / VTank (PLAN INT-3, D13): /rs /vt /ra /mt /ub → the VTank
     // layer, synchronously handled, never sent to ACE. A retail-trimmed
@@ -755,7 +803,7 @@ export function initSlashCommands() {
     // draws ACE's "Unknown command" instead of the player
     // SAYING "/telepoi holtburg" out loud (pre-fix behavior).
     // ACE does not echo commands, so this one keeps a local echo.
-    const serverLine = `@${rawCmd}${rest ? ` ${rest}` : ""}`;
+    const serverLine = "@" + norm.line.slice(1);
     handle.sendChat(serverLine);
     return { dispatched: true, echo: `> ${serverLine}` };
   }

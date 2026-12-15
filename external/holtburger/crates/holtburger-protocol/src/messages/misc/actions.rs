@@ -70,6 +70,19 @@ impl ProtocolPack for TeleToPkArenaActionData {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TeleToHouseActionData;
+
+impl ProtocolUnpack for TeleToHouseActionData {
+    fn unpack(_data: &[u8], _offset: &mut usize) -> Option<Self> {
+        Some(Self)
+    }
+}
+
+impl ProtocolPack for TeleToHouseActionData {
+    fn pack(&self, _buf: &mut Vec<u8>) {}
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TeleToMarketPlaceActionData;
 
 impl ProtocolUnpack for TeleToMarketPlaceActionData {
@@ -291,6 +304,15 @@ mod tests {
         // Generated from ACE: SyntheticProtocolTests.GenerateChatAndRecallActionFixtures
         let fixture = hex::decode("2222222278020000").unwrap();
         assert_pack_unpack_parity(&fixture, &action);
+    }
+
+    #[test]
+    fn test_tele_to_house_fixture() {
+        let action = GameActionMessage {
+            sequence: 0x33333333,
+            action: GameAction::TeleToHouse(Box::new(TeleToHouseActionData)),
+        };
+        assert_pack_unpack_parity(&hex::decode("3333333362020000").unwrap(), &action);
     }
 
     #[test]

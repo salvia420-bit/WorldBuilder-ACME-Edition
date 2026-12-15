@@ -361,7 +361,7 @@ export class RynthVitals {
   }
 
   /** Decide the next vital action from the fractions, or null. */
-  _decide(f, inCombat) {
+  _decide(f, inCombat, staminaToHealthOn = true) {
     const c = this.cfg;
     const now = Date.now();
     // B15 — emergency HP override (below all configurable thresholds).
@@ -370,7 +370,8 @@ export class RynthVitals {
     // INCLUSIVE bound (<=) per C# BuffManager.cs:733 `curHealthPct <= 30`
     // (was `<`, which handed hp==30 to the top-off arm — b5.md finding 7).
     const stamToHealth = this._spell("stamToHealth");
-    if (f.hp <= c.emergencyHp && f.stam > c.emergencyStamFloor && this._known(stamToHealth)) {
+    if (staminaToHealthOn && c.emergencyHp > 0 && f.hp <= c.emergencyHp &&
+        f.stam > c.emergencyStamFloor && this._known(stamToHealth)) {
       return { spell: stamToHealth, reason: "EMERGENCY hp->stam" };
     }
     const healAt = inCombat ? c.healAtCombat : c.topOffHp;
@@ -502,14 +503,14 @@ export class RynthVitals {
    * @param inCombat boolean (kernel/combat supplies it)
    * @returns true if a vital action was issued/held this tick (caller yields)
    */
-  step(inCombat) {
+  step(inCombat, staminaToHealthOn = true) {
     const h = this.host;
     if (!h.IsPlayerReady()) return false;
     const f = this._fractions();
     if (!f || f.hp === undefined) return false;
     this._resetRecoveredAxes(f, inCombat);
     this._checkSkillRise(); // no-op unless the opt-in skill cap is set
-    const action = this._decide(f, inCombat);
+    const action = this._decide(f, inCombat, staminaToHealthOn);
     if (!action) return false;
 
     const now0 = Date.now();

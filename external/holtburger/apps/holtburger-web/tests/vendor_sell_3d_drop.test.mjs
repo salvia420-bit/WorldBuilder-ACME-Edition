@@ -20,6 +20,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spliceModule } from "../harness/lib/splice_module.mjs";
 import * as commerceLogic from "../plugins/commerce_logic.js";
+import { editRestock } from "../plugins/component_restock.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP = path.join(HERE, "..");
@@ -108,7 +109,7 @@ const LOGIC_NAMES = [
 const INERT = "() => undefined";
 const body = spliceModule(readFileSync(path.join(APP, "plugins", "vendor-ui.js"), "utf8"), {
   label: "plugins/vendor-ui.js",
-  provided: LOGIC_NAMES,
+  provided: [...LOGIC_NAMES, "editRestock"],
   stubs: {
     setAcText: "(el, text) => { if (el) el.textContent = String(text ?? ''); }",
     formatAppraisalTooltip: "() => null",
@@ -140,8 +141,8 @@ const body = spliceModule(readFileSync(path.join(APP, "plugins", "vendor-ui.js")
   },
 });
 globalThis.__toasts = toasts;
-const mod = new Function(...LOGIC_NAMES, body + "\nreturn { mount, state };\n")(
-  ...LOGIC_NAMES.map((n) => commerceLogic[n]),
+const mod = new Function("editRestock", ...LOGIC_NAMES, body + "\nreturn { mount, state };\n")(
+  editRestock, ...LOGIC_NAMES.map((n) => commerceLogic[n]),
 );
 const info = console.info;
 console.info = () => {};

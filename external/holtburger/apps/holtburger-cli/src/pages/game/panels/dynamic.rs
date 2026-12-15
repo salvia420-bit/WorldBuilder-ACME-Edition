@@ -89,24 +89,29 @@ pub fn render_dynamic_pane(f: &mut Frame, data: &GameData, view: &ViewState, are
     // --- 1. Interaction Info / World Name ---
     if let Some(interaction) = view.active_interaction {
         if interaction == Interaction::Salvaging {
-            let preview = view
+            use holtburger_world::crafting::salvage::SalvageEvaluation;
+            let line = match view
                 .salvaging
                 .as_ref()
-                .map(|session| data.salvage_preview(&session.queued_items))
-                .unwrap_or_else(|| data.salvage_preview(&[]));
-
-            let mut line_spans = vec![
-                Span::raw("  "),
-                Span::styled(
-                    format!("{} items", preview.item_count),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" for "),
-            ];
-            line_spans.extend(format_salvage_results(&preview.bags).spans);
-
-            let line = Line::from(line_spans);
-
+                .filter(|s| !s.queued_items.is_empty())
+            {
+                None => Line::from("Choose items to salvage."),
+                Some(s) => match data.review_salvage(s.ust_guid, &s.queued_items) {
+                    SalvageEvaluation::Ready { bags, .. } => {
+                        let mut spans = vec![Span::styled(
+                            format!("  {} items for ", s.queued_items.len()),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        )];
+                        spans.extend(format_salvage_results(&bags).spans);
+                        Line::from(spans)
+                    }
+                    SalvageEvaluation::PendingDetails { items, .. } => Line::from(format!(
+                        "{} items need appraisal. Press Enter to examine.",
+                        items.len()
+                    )),
+                    SalvageEvaluation::Rejected { reason } => Line::from(reason),
+                },
+            };
             f.render_widget(Paragraph::new(line), chunks[0]);
             return;
         }

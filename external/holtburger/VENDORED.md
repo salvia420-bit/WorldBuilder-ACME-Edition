@@ -19,6 +19,8 @@ This directory is a hard-fork copy of [merklejerk/holtburger](https://github.com
 
 ## Re-syncing from upstream
 
+See the [web port checklist](docs/upstream-sync.md) for reviewed revisions and selective ports. Keep the original export pin above until a full rebase.
+
 When upstream lands a feature we want to absorb, replay it manually:
 
 ```bash

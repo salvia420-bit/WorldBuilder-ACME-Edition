@@ -16,7 +16,7 @@ pub use client::runtime_body_view_cache::RuntimeBodyViewCache;
 pub use client::types::{
     ActionResultReason, ActionResultSource, ActiveCharacterConfirmation, BusyOperationKind,
     BusyOperationResult, ClientCommand, ClientState, ClientViewEvent, PlayerCharacterOptions,
-    RetryState,
+    RestPosture, RetryState,
 };
 pub use client::{
     ClientRuntime, ClientRuntimeBuilder, CmdInterpEvent, JumpOutcome, JumpRefusal, MotionStyle,

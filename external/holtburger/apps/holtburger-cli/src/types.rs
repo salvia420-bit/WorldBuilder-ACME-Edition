@@ -49,6 +49,7 @@ pub enum AppUiAction {
     OpenUnswearConfirmation {
         target: Guid,
     },
+    ApproveRestock(Box<crate::pages::game::input::fill_components::Review>),
     ConfirmLocalConfirmation,
     DismissLocalConfirmation,
     RaiseSelectedCharacterCreationSkill,
@@ -559,7 +560,6 @@ pub enum AppAction {
     TransitionToGame {
         guid: Guid,
         name: String,
-        account: String,
     },
     SendCharacterEnterWorld,
     EnterSelectedCharacter,

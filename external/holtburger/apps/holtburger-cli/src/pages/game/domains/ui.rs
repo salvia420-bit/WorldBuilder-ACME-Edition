@@ -25,14 +25,7 @@ pub(super) fn reduce_action(state: &mut GameState, action: AppAction) -> UpdateR
                 apply_set_focused_pane(state, state.view.previous_focused_pane, false)
             }
             AppUiAction::FinishInputCommandSubmission { command } => {
-                if state.chat_input.pending_history_submission.as_deref() != Some(command.as_str())
-                {
-                    state.chat_input.input_history.push(command);
-                } else {
-                    state.chat_input.pending_history_submission = None;
-                }
-                state.chat_input.history_index = None;
-                state.chat_input.history_draft = None;
+                state.chat_input.record_history_submission(&command);
                 apply_set_focused_pane(state, state.view.previous_focused_pane, false)
             }
             AppUiAction::OpenUnswearConfirmation { target } => {
@@ -55,6 +48,9 @@ pub(super) fn reduce_action(state: &mut GameState, action: AppAction) -> UpdateR
                     action: AppAction::Unswear { target },
                 });
                 UpdateResult::redraw()
+            }
+            AppUiAction::ApproveRestock(review) => {
+                crate::pages::game::input::fill_components::approve(state, *review)
             }
             AppUiAction::ConfirmLocalConfirmation => {
                 let Some(confirmation) = state.view.local_confirmation.take() else {

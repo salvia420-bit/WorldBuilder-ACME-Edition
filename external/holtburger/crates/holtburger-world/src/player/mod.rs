@@ -1,7 +1,9 @@
+pub mod character_info;
 pub mod magic;
 pub mod movement;
 pub mod mutations;
 pub mod skill_formula;
+pub mod sheet;
 pub mod stats_calc;
 pub mod types;
 

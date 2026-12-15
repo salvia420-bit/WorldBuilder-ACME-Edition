@@ -50,8 +50,6 @@ impl Default for NetStats {
 
 pub struct AppState {
     pub account_name: String,
-    pub account_password: String,
-    pub character_preference: Option<String>,
     pub chat_log: Option<Mutex<File>>,
     pub page: Page,
     pub client_state: ClientState,
@@ -65,6 +63,7 @@ pub struct AppState {
     pub quit_on_disconnect: bool,
     pub disconnect_reason: Option<String>,
     pub pending_exit_message: Option<String>,
+    pub exit_confirmation_open: bool,
     pub queued_script_startup: Option<QueuedScriptStartup>,
     pub script_host_config: ScriptHostConfig,
 }

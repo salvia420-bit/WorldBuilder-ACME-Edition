@@ -116,23 +116,28 @@ impl WorkingBag {
 }
 
 pub fn best_trained_tinkering_skill<'a>(skills: impl IntoIterator<Item = &'a Skill>) -> u32 {
+    const ORDER: [SkillType; 4] = [
+        SkillType::ArmorTinkering,
+        SkillType::WeaponTinkering,
+        SkillType::ItemTinkering,
+        SkillType::MagicItemTinkering,
+    ];
     skills
         .into_iter()
-        .filter(|skill| {
+        .filter_map(|skill| {
+            ORDER
+                .iter()
+                .position(|kind| *kind == skill.skill_type)
+                .map(|order| (skill, order))
+        })
+        .max_by_key(|(skill, order)| (skill.current, std::cmp::Reverse(*order)))
+        .filter(|(skill, _)| {
             matches!(
-                skill.skill_type,
-                SkillType::ArmorTinkering
-                    | SkillType::WeaponTinkering
-                    | SkillType::ItemTinkering
-                    | SkillType::MagicItemTinkering
-            ) && matches!(
                 skill.training,
                 TrainingLevel::Trained | TrainingLevel::Specialized
             )
         })
-        .map(|skill| skill.current)
-        .max()
-        .unwrap_or_default()
+        .map_or(0, |(skill, _)| skill.current)
 }
 
 pub fn predict_salvage_preview(
@@ -163,7 +168,9 @@ pub fn get_material_name(material_type: MaterialType) -> String {
 }
 
 fn calc_num_units(skill: u32, workmanship: f64, num_augs: u32) -> u32 {
-    1 + ((skill as f64 / 194.0) * workmanship * (1.0 + 0.25 * num_augs as f64)).floor() as u32
+    // Server salvage yield calculation evaluates its products in single precision before floor.
+    1 + ((skill as f32 / 194.0) * workmanship as f32 * (1.0 + 0.25 * num_augs as f32)).floor()
+        as u32
 }
 
 fn get_structure(item: &SalvageItemInput, skills: SalvageSkillProfile) -> u32 {
@@ -178,7 +185,7 @@ fn get_structure(item: &SalvageItemInput, skills: SalvageSkillProfile) -> u32 {
         skills.augmentation_bonus_salvage,
     ) * item.stack_size.max(1);
     let tinkering_amount = calc_num_units(skills.best_tinkering_skill, workmanship, 0)
-        .min(workmanship.round().max(1.0) as u32)
+        .min(workmanship.round_ties_even() as u32)
         * item.stack_size.max(1);
 
     salvage_amount.max(tinkering_amount)
@@ -263,9 +270,417 @@ fn try_add_salvage(bag: &mut WorkingBag, item: &mut SalvageItemInput, try_amount
     }
 }
 
+/// ACE's Ust template, rather than the broader tinkering-tool item type.
+pub const UST_WCID: u32 = 20_646;
+
+/// Stable tool identity bound into a reviewed operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SalvageTool {
+    /// Owned tool instance.
+    pub guid: holtburger_common::Guid,
+    /// Server incarnation; recycling a GUID cannot preserve approval.
+    pub instance: u16,
+}
+
+/// One normalized whole-item source, shared by approval and prediction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SalvageSource {
+    /// Carried item identity.
+    pub guid: holtburger_common::Guid,
+    /// Accepted source incarnation.
+    pub instance: u16,
+    /// Authoritative raw input, never synthesized from a public average.
+    pub input: SalvageItemInput,
+}
+
+/// Item admission is independent of tool ownership and the current skill profile.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SalvageCandidate {
+    /// Known rejection, consumed by drag refusal and draft invalidation.
+    Ineligible { reason: String },
+    /// Public evidence permits queuing, but appraisal is needed before destruction.
+    PendingDetails { material: MaterialType },
+    /// Complete source facts are available in world state.
+    Ready { material: MaterialType },
+}
+
+impl SalvageCandidate {
+    /// Material-bearing admission without reading raw properties.
+    pub fn material(&self) -> Option<MaterialType> {
+        match self {
+            Self::Ineligible { .. } => None,
+            Self::PendingDetails { material } | Self::Ready { material } => Some(*material),
+        }
+    }
+}
+
+/// Exact facts reviewed by a caller; core always constructs and compares a fresh value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SalvageReview {
+    /// Originating character.
+    pub player: holtburger_common::Guid,
+    /// Exact tool incarnation.
+    pub tool: SalvageTool,
+    /// Ordered whole-item sources; order affects resulting bag composition.
+    pub sources: Vec<SalvageSource>,
+    /// Skills and augmentation at review time.
+    pub skills: SalvageSkillProfile,
+}
+
+/// Current batch evaluation; preview readiness is distinct from candidate admission.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SalvageEvaluation {
+    /// A coherent estimate and its execution precondition.
+    Ready {
+        review: SalvageReview,
+        bags: Vec<SalvagePreviewBag>,
+    },
+    /// Candidate identities needing Examine; no sources were silently omitted.
+    PendingDetails {
+        tool: SalvageTool,
+        items: Vec<holtburger_common::Guid>,
+    },
+    /// The proposed batch cannot be accepted.
+    Rejected { reason: String },
+}
+
+/// Retail IsValidMaterialType and ACE's nonzero MaterialSalvage mappings agree.
+pub fn is_salvage_material(material: MaterialType) -> bool {
+    !matches!(
+        material,
+        MaterialType::Unknown
+            | MaterialType::Cloth
+            | MaterialType::Gem
+            | MaterialType::Metal
+            | MaterialType::Stone
+            | MaterialType::Wood
+    )
+}
+
+/// Classify authored tool semantics without embedding a frontend window action.
+pub fn is_salvage_tool(entity: &Entity) -> bool {
+    entity.wcid == Some(UST_WCID)
+}
+
+/// Recursive ownership comes from the existing context, not container GUID heuristics.
+pub fn find_salvage_tool(
+    context: &impl crate::context::WorldContext,
+    preferred: Option<holtburger_common::Guid>,
+) -> Option<SalvageTool> {
+    use crate::context::WorldContextExt;
+    let read = |guid| {
+        let entity = context.get_entity(guid)?;
+        (context.is_owned_by_player(guid) && is_salvage_tool(entity)).then_some(SalvageTool {
+            guid,
+            instance: entity.instance_sequence(),
+        })
+    };
+    if let Some(tool) = preferred {
+        return read(tool);
+    }
+    context
+        .iter_inventory()
+        .filter_map(read)
+        .min_by_key(|tool| tool.guid)
+}
+
+impl SalvageSkillProfile {
+    /// ACE chooses the highest current tinkering skill before checking its training.
+    pub fn from_skills<'a>(skills: impl IntoIterator<Item = &'a Skill>, augmentation: u32) -> Self {
+        let skills: Vec<_> = skills.into_iter().collect();
+        Self {
+            salvaging_skill: skills
+                .iter()
+                .find(|skill| skill.skill_type == SkillType::Salvaging)
+                .map_or(0, |skill| skill.current),
+            best_tinkering_skill: best_trained_tinkering_skill(skills.iter().copied()),
+            augmentation_bonus_salvage: augmentation,
+        }
+    }
+}
+
+enum SalvageSourceAdmission {
+    Ineligible { reason: String },
+    PendingDetails { material: MaterialType },
+    Ready(SalvageSource),
+}
+
+impl crate::WorldState {
+    fn salvage_skills(&self) -> SalvageSkillProfile {
+        use holtburger_common::properties::WorldObjectPropertyAccessors;
+        let augmentation = self
+            .get_visible_entity(self.player.guid)
+            .and_then(|entity| entity.get_int_prop(PropertyInt::AugmentationBonusSalvage))
+            .unwrap_or(0)
+            .max(0) as u32;
+        SalvageSkillProfile::from_skills(self.player.skills.values(), augmentation)
+    }
+
+    fn in_salvage_trade(&self, guid: holtburger_common::Guid) -> bool {
+        self.trade
+            .as_ref()
+            .is_some_and(|trade| trade.self_side.items.contains(&guid))
+    }
+
+    /// Shared admission over accepted storage, trade state, and disclosed item facts.
+    pub fn salvage_candidate(&self, guid: holtburger_common::Guid) -> SalvageCandidate {
+        match classify_salvage_source(self, self.in_salvage_trade(guid), guid) {
+            SalvageSourceAdmission::Ineligible { reason } => {
+                SalvageCandidate::Ineligible { reason }
+            }
+            SalvageSourceAdmission::PendingDetails { material } => {
+                SalvageCandidate::PendingDetails { material }
+            }
+            SalvageSourceAdmission::Ready(source) => SalvageCandidate::Ready {
+                material: source.input.material_type,
+            },
+        }
+    }
+
+    /// Evaluate all inputs atomically locally; the server still owns actual processing.
+    pub fn evaluate_salvage(
+        &self,
+        tool: SalvageTool,
+        items: &[holtburger_common::Guid],
+    ) -> SalvageEvaluation {
+        evaluate_salvage_batch(
+            self,
+            self.salvage_skills(),
+            |g| self.in_salvage_trade(g),
+            tool,
+            items,
+        )
+    }
+}
+
+fn classify_salvage_source(
+    ctx: &impl crate::context::WorldContext,
+    in_trade: bool,
+    guid: holtburger_common::Guid,
+) -> SalvageSourceAdmission {
+    use crate::context::WorldContextExt;
+    let reject = |reason: &str| SalvageSourceAdmission::Ineligible {
+        reason: reason.into(),
+    };
+    let Some(entity) = ctx.get_entity(guid) else {
+        return reject("Item details are unavailable.");
+    };
+    if ctx.is_equipped_item(guid) {
+        return reject("Unequip the item before salvaging it.");
+    }
+    if !ctx.is_in_player_inventory(guid) {
+        return reject("You are not carrying that item.");
+    }
+    if entity.is_retained() {
+        return reject("Retained items cannot be salvaged.");
+    }
+    if in_trade {
+        return reject("Remove the item from trade before salvaging it.");
+    }
+    let Some(kind) = entity.item_type() else {
+        return reject("Item type is unavailable.");
+    };
+    if kind.contains(ItemType::CONTAINER) {
+        if !ctx.is_open_container(guid) {
+            return reject("Container contents are not yet known.");
+        }
+        if !ctx.is_container_empty(guid) {
+            return reject("Empty the container before salvaging it.");
+        }
+    }
+    let Some(material) = entity
+        .material_type()
+        .filter(|material| is_salvage_material(*material))
+    else {
+        return reject("This item has no salvageable material.");
+    };
+    if kind == ItemType::TINKERING_MATERIAL {
+        match entity.structure() {
+            Some(units) if units >= MAX_SALVAGE_BAG_UNITS => {
+                return reject("Full salvage bags cannot be combined.");
+            }
+            Some(0) => return reject("This salvage bag is empty."),
+            None => return SalvageSourceAdmission::PendingDetails { material },
+            _ => {}
+        }
+    }
+    // Partial public data can include only a display average. Request
+    // appraisal before consuming an item if the raw totals are absent.
+    use holtburger_common::properties::WorldObjectPropertyAccessors;
+    if !matches!(
+        entity.get_int_prop(PropertyInt::NumItemsInMaterial),
+        Some(1..)
+    ) || entity.is_stackable() && entity.get_int_prop(PropertyInt::StackSize).is_none()
+    {
+        return SalvageSourceAdmission::PendingDetails { material };
+    }
+    let Some(input) = SalvageItemInput::from_entity(entity) else {
+        return SalvageSourceAdmission::PendingDetails { material };
+    };
+    if input.stack_size > u16::MAX as u32 || input.average_workmanship() > 100.0 {
+        return reject("Invalid salvage quantities.");
+    }
+    SalvageSourceAdmission::Ready(SalvageSource {
+        guid,
+        instance: entity.instance_sequence(),
+        input,
+    })
+}
+
+/// Use the same rules for a projected TUI batch and the live world.
+pub fn evaluate_salvage_batch(
+    ctx: &impl crate::context::WorldContext,
+    skills: SalvageSkillProfile,
+    in_trade: impl Fn(holtburger_common::Guid) -> bool,
+    tool: SalvageTool,
+    items: &[holtburger_common::Guid],
+) -> SalvageEvaluation {
+    let rejected = |reason: &str| SalvageEvaluation::Rejected {
+        reason: reason.into(),
+    };
+    if items.is_empty() {
+        return rejected("Choose at least one item to salvage.");
+    }
+    if find_salvage_tool(ctx, Some(tool.guid)) != Some(tool) {
+        return rejected("The salvage tool is no longer available.");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut sources = Vec::with_capacity(items.len());
+    let mut pending = Vec::new();
+    for guid in items {
+        if !seen.insert(*guid) {
+            return rejected("The salvage batch contains a duplicate item.");
+        }
+        if *guid == tool.guid {
+            return rejected("The Ust cannot salvage itself.");
+        }
+        match classify_salvage_source(ctx, in_trade(*guid), *guid) {
+            SalvageSourceAdmission::Ineligible { reason } => {
+                return SalvageEvaluation::Rejected { reason };
+            }
+            SalvageSourceAdmission::PendingDetails { .. } => pending.push(*guid),
+            SalvageSourceAdmission::Ready(source) => sources.push(source),
+        }
+    }
+    if !pending.is_empty() {
+        return SalvageEvaluation::PendingDetails {
+            tool,
+            items: pending,
+        };
+    }
+    let Some(player) = ctx.get_player_guid() else {
+        return rejected("No active character.");
+    };
+    let inputs: Vec<_> = sources.iter().map(|source| source.input.clone()).collect();
+    SalvageEvaluation::Ready {
+        review: SalvageReview {
+            player,
+            tool,
+            sources,
+            skills,
+        },
+        bags: predict_salvage_preview(&inputs, skills).bags,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::context::WorldContext;
+    use holtburger_common::{Guid, properties::WorldObjectPropertyAccessorsMut};
+
+    fn carried_world() -> crate::WorldState {
+        let mut world = crate::WorldState::synthetic();
+        world.seed_local_player_entity(Guid(1), "Player", Default::default());
+        let mut tool = Entity::new(Guid(2), "Ust".into(), Default::default());
+        tool.wcid = Some(UST_WCID);
+        world.add_entity(tool);
+        world.player.inventory.insert(Guid(2));
+        let mut item = Entity::new(Guid(3), "Steel sword".into(), Default::default());
+        item.set_int_prop(PropertyInt::ItemType, ItemType::MELEE_WEAPON.bits() as i32);
+        item.set_int_prop(PropertyInt::MaterialType, MaterialType::Steel as i32);
+        item.set_int_prop(PropertyInt::ItemWorkmanship, 58);
+        item.set_int_prop(PropertyInt::NumItemsInMaterial, 8);
+        world.add_entity(item);
+        world.player.inventory.insert(Guid(3));
+        world
+    }
+
+    #[test]
+    fn material_predicate_excludes_category_headers_and_unknown() {
+        let valid: Vec<_> = (0..=MaterialType::Teak as u32)
+            .filter_map(MaterialType::from_repr)
+            .filter(|material| is_salvage_material(*material))
+            .collect();
+        // ACE MaterialSalvage and retail IsValidMaterialType contain the same concrete materials.
+        assert_eq!(valid.len(), MaterialType::Teak as usize - 5);
+        for header in [
+            MaterialType::Unknown,
+            MaterialType::Cloth,
+            MaterialType::Gem,
+            MaterialType::Metal,
+            MaterialType::Stone,
+            MaterialType::Wood,
+        ] {
+            assert!(!is_salvage_material(header));
+        }
+    }
+
+    #[test]
+    fn duplicate_batch_is_rejected_and_review_changes_with_quantity() {
+        let mut world = carried_world();
+        let tool = find_salvage_tool(&world, None).unwrap();
+        assert!(matches!(
+            world.evaluate_salvage(tool, &[Guid(3), Guid(3)]),
+            SalvageEvaluation::Rejected { .. }
+        ));
+        let before = world.evaluate_salvage(tool, &[Guid(3)]);
+        world
+            .entities
+            .get_mut(Guid(3))
+            .unwrap()
+            .set_int_prop(PropertyInt::StackSize, 2);
+        assert_ne!(before, world.evaluate_salvage(tool, &[Guid(3)]));
+        assert_eq!(world.iter_inventory().count(), 2);
+    }
+
+    #[test]
+    fn yield_uses_ace_single_precision_before_floor_and_even_rounding() {
+        // At this fractional boundary a double-precision implementation incorrectly yields two.
+        assert_eq!(calc_num_units(24, 97.0 / 12.0, 0), 1);
+        let input = SalvageItemInput {
+            item_type: ItemType::MELEE_WEAPON,
+            material_type: MaterialType::Steel,
+            stack_size: 1,
+            structure: 0,
+            item_workmanship: 5,
+            num_items_in_material: 2,
+        };
+        assert_eq!(get_structure(&input, skill_profile(0, 500)), 2);
+    }
+
+    #[test]
+    fn reject_stale_tool_and_missing_contributors() {
+        let mut world = carried_world();
+        let tool = find_salvage_tool(&world, None).unwrap();
+        assert!(find_salvage_tool(&world, Some(Guid(3))).is_none());
+        world
+            .entities
+            .get_mut(Guid(3))
+            .unwrap()
+            .set_int_prop(PropertyInt::NumItemsInMaterial, 0);
+        assert!(matches!(
+            world.evaluate_salvage(tool, &[Guid(3)]),
+            SalvageEvaluation::PendingDetails { .. }
+        ));
+        world.player.inventory.remove(&tool.guid);
+        assert!(matches!(
+            world.evaluate_salvage(tool, &[Guid(3)]),
+            SalvageEvaluation::Rejected { .. }
+        ));
+    }
 
     fn skill_profile(salvaging_skill: u32, best_tinkering_skill: u32) -> SalvageSkillProfile {
         SalvageSkillProfile {
@@ -276,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn best_trained_tinkering_skill_ignores_untrained_entries() {
+    fn highest_untrained_tinkering_skill_does_not_fall_back() {
         let skills = [
             Skill {
                 skill_type: SkillType::ItemTinkering,
@@ -304,7 +719,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(best_trained_tinkering_skill(skills.iter()), 250);
+        assert_eq!(best_trained_tinkering_skill(skills.iter()), 0);
     }
 
     #[test]
@@ -413,7 +828,10 @@ mod tests {
         };
 
         let mut props = WorldObjectProperties::default();
-        props.set_int_prop(PropertyInt::ItemType, ItemType::TINKERING_MATERIAL.bits() as i32);
+        props.set_int_prop(
+            PropertyInt::ItemType,
+            ItemType::TINKERING_MATERIAL.bits() as i32,
+        );
         props.set_int_prop(PropertyInt::MaterialType, MaterialType::Steel as i32);
         props.set_int_prop(PropertyInt::ItemWorkmanship, 10);
         props.set_int_prop(PropertyInt::NumItemsInMaterial, 1);
@@ -423,8 +841,7 @@ mod tests {
         let input = SalvageItemInput::from_world_object(&props)
             .expect("a fully populated property bag should convert");
         assert_eq!(
-            input.structure,
-            65_535,
+            input.structure, 65_535,
             "C# unchecked (ushort)(-1) == 65535; a bare `as u32` reinterpret \
              would give 4294967295 and hang predict_salvage_preview"
         );

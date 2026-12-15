@@ -66,7 +66,10 @@ pub(super) async fn handle(ctx: &mut LoopCtx, message: GameMessage) -> LoopFlow 
                 })
                 .collect();
             let count = new_list.len() as u32;
-            *character_list.borrow_mut() = new_list;
+            *character_list.borrow_mut() = crate::live_api::CharacterRoster {
+                characters: new_list,
+                max_slots: data.max_slots,
+            };
             // TurbineChat: server advertises Turbine-style
             // chat capability in this packet. When
             // disabled, also clear any stale channel list
@@ -113,7 +116,7 @@ pub(super) async fn handle(ctx: &mut LoopCtx, message: GameMessage) -> LoopFlow 
                 let guid = data.guid.map(u32::from).unwrap_or(0);
                 let name = data.name.clone().unwrap_or_default();
                 if guid != 0 {
-                    character_list.borrow_mut().push(CharacterSummary {
+                    character_list.borrow_mut().characters.push(CharacterSummary {
                         id: guid,
                         name: name.clone(),
                         delete_time: 0,

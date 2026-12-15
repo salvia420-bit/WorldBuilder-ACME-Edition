@@ -313,6 +313,10 @@ export function show(opts) {
     onCancel: opts?.onCancel,
   };
   renderBody(opts?.toolLabel, items);
+  const bags = opts?.bags;
+  state.warnEl.textContent = bags?.length ? "Estimated yield — " + bags.map(b =>
+    b.units + " × " + b.materialType + " (workmanship " + Number(b.workmanship).toFixed(2) + ")"
+  ).join(", ") : "Salvaged items are consumed.";
   dispatch({
     type: "request",
     toolGuid: opts?.toolGuid,
@@ -374,6 +378,7 @@ export function mount() {
       toolGuid: d.toolGuid,
       toolLabel: d.toolLabel,
       items: d.items,
+      bags: d.bags,
       // Bus-event consumers read the resolution via
       // `hb:salvage-confirm-result`; no callback wiring needed here.
     });

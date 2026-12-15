@@ -32526,6 +32526,8 @@ enum SessionCommand {
     /// `GameEventTell` back. If the target is offline ACE responds
     /// with `WeenieError::CharacterNotAvailable` over the wire.
     SendTell { target: String, message: String },
+    TellNpc { target: u32, message: String },
+    CorpseConsent { player_name: String, grant: bool },
     /// `SessionHandle.sendChannel(channel, message)` — sends a
     /// `GameAction::ChatChannel(channel_enum, message)`. `channel`
     /// is the raw `ChatChannel` enum u32: Fellow=0x800,
@@ -32681,6 +32683,10 @@ enum SessionCommand {
     /// protocol/core pipeline already exists as `SalvageItemsWith`; this
     /// SessionCommand variant is the web wasm bridge into it.
     SalvageItemsWith { tool_guid: u32, items: Vec<u32> },
+    ReviewedSalvage {
+        review: Box<holtburger_world::crafting::salvage::SalvageReview>,
+        result: futures::channel::oneshot::Sender<String>,
+    },
     /// Phase 4 step 3: keyboard / click input → AC `MoveToState`
     /// packet. Each axis is `-1` / `0` / `+1`; `run` is the
     /// shift-modifier flag.
@@ -32713,6 +32719,8 @@ enum SessionCommand {
         turn: i8,
         run: bool,
     },
+    /// Live API movement uses the same simulation clock and queue as manual input.
+    LiveDrive(holtburger_core::client::movement_types::PlayerDriveIntent),
     /// Wave-1 step 4 (`?cmdInterp=on` ONLY) — one raw input-action edge
     /// for the retail interpreter lane (ADJ-4 ids 0x29-0x32). JS emits
     /// one per physical keydown/keyup transition (`ev.repeat` filtered —
@@ -32732,7 +32740,7 @@ enum SessionCommand {
     /// `GameAction::Jump` wire packet so ACE can validate the
     /// airborne pose. No-op when already airborne (no double-jump,
     /// matching ACE).
-    Jump { power: f32 },
+    Jump { power: f32, target: Option<holtburger_common::Vector3> },
     /// G-7 / F1-6 (?longJump=on) — space-keydown began a jump charge from
     /// a grounded STANDSTILL (JS verifies no movement keys are held; the
     /// recv arm re-checks grounded). Sets
@@ -33350,6 +33358,9 @@ enum SessionCommand {
     /// to `ACE.Server/WorldObjects/Lifestone.cs:44` `ActOnUse` which
     /// sets `player.Sanctuary`.
     TeleToLifestone,
+    TeleToMarketPlace,
+    TeleToHouse,
+    TeleToMansion,
     /// pk-4 (2026-10-08 round 5): `@pklite` / `@pkl` — retail
     /// `ClientCommunicationSystem::DoPKLite` → `CM_Character::
     /// Event_EnterPKLite` (0x028F, acclient.c:697856). No payload.
@@ -40224,6 +40235,15 @@ impl PerGuidBridgeIndexes<'_> {
 /// — `bridgeIndexSizes()` and the recv-loop fan-out cannot drift apart.
 #[cfg(target_arch = "wasm32")]
 impl SessionHandle {
+    fn live_drive(
+        &self,
+        intent: holtburger_core::client::movement_types::PlayerDriveIntent,
+    ) -> Result<(), JsValue> {
+        self.cmd_tx
+            .unbounded_send(SessionCommand::LiveDrive(intent))
+            .map_err(|_| JsValue::from_str("Movement channel closed"))
+    }
+
     fn per_guid_bridge_indexes(&self) -> PerGuidBridgeIndexes<'_> {
         PerGuidBridgeIndexes {
             latest_vendor_state: &self.latest_vendor_state,
@@ -40682,9 +40702,11 @@ mod pending_confirmation_tests {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub struct SessionHandle {
+    /// Manual salvage approval belongs to this handle and is independent of API previews.
+    salvage_review: std::cell::RefCell<Option<holtburger_world::crafting::salvage::SalvageReview>>,
     cmd_tx: futures::channel::mpsc::UnboundedSender<SessionCommand>,
     queued_events: std::rc::Rc<std::cell::RefCell<Vec<ClientEvent>>>,
-    character_list: std::rc::Rc<std::cell::RefCell<Vec<CharacterSummary>>>,
+    character_list: std::rc::Rc<std::cell::RefCell<crate::live_api::CharacterRoster>>,
     /// Guild-moot (2026-07-16): confirmation dialogs pushed by the recv
     /// loop on GameEvent 0x0274; JS drains via
     /// [`SessionHandle::pending_confirmations`] and answers via
@@ -42056,7 +42078,7 @@ impl SessionHandle {
     /// UI.
     #[wasm_bindgen(js_name = characterList)]
     pub fn character_list(&self) -> Vec<CharacterSummary> {
-        self.character_list.borrow().clone()
+        self.character_list.borrow().characters.clone()
     }
 
     /// HUD rec #83 (2026-06-16): post-login server info from
@@ -45741,7 +45763,7 @@ impl SessionHandle {
                 "create_test_character: catalog not loaded yet. Either start_session was given an empty asset_url, the fetch is still in flight, or the fetch failed. Poll handle.canCreateCharacter to wait.",
             )
         })?;
-        let occupied_slots: Vec<u32> = (0..self.character_list.borrow().len() as u32).collect();
+        let occupied_slots: Vec<u32> = (0..self.character_list.borrow().characters.len() as u32).collect();
         let request = build_test_character_request(catalog.clone(), name, &occupied_slots)
             .map_err(|errors| {
                 JsValue::from_str(&format!(
@@ -46242,6 +46264,40 @@ impl SessionHandle {
             })
     }
 
+    /// One bounded manual input. Expiry belongs to the movement system so
+    /// a delayed browser timer cannot produce an extra input edge.
+    #[wasm_bindgen(js_name = drivePulse)]
+    pub fn drive_pulse(
+        &self,
+        forward: i8,
+        strafe: i8,
+        turn: i8,
+        run: bool,
+        duration_ms: u32,
+    ) -> Result<(), JsValue> {
+        use holtburger_core::client::movement_types::PlayerDriveIntent;
+        self.live_drive(PlayerDriveIntent::ManualPulse {
+            state: motion_state_for_input(forward, strafe, turn, run),
+            duration: std::time::Duration::from_millis(u64::from(duration_ms.clamp(50, 5_000))),
+        })
+    }
+
+    /// Absolute pose heading in AC radians (west = 0, north = PI/2).
+    #[wasm_bindgen(js_name = snapFacing)]
+    pub fn snap_facing(&self, heading: f32) -> Result<(), JsValue> {
+        use holtburger_core::client::movement_types::PlayerDriveIntent;
+        if !heading.is_finite() {
+            return Err(JsValue::from_str("Expected a finite heading"));
+        }
+        self.live_drive(PlayerDriveIntent::SnapFacing { heading })
+    }
+
+    /// Explicit stop including timed manual input and pursuit.
+    #[wasm_bindgen(js_name = stopMovement)]
+    pub fn stop_movement(&self) -> Result<(), JsValue> {
+        self.live_drive(holtburger_core::client::movement_types::PlayerDriveIntent::Stop)
+    }
+
     /// Wave-1 step 4 (`?cmdInterp=on` ONLY): forward one raw input-action
     /// edge to the retail `CommandInterpreter` lane. Action ids are the
     /// retail InputAction ordinals (ADJ-4): 0x29=WalkForward,
@@ -46441,7 +46497,7 @@ impl SessionHandle {
             return Err(JsValue::from_str("jump: power must be finite"));
         }
         self.cmd_tx
-            .unbounded_send(SessionCommand::Jump { power })
+            .unbounded_send(SessionCommand::Jump { power, target: None })
             .map_err(|e: TrySendError<_>| {
                 JsValue::from_str(&format!("jump: cmd channel closed ({e})"))
             })
@@ -49392,8 +49448,8 @@ pub async fn start_session(
     let (charlist_tx, charlist_rx) = oneshot::channel::<CharListReady>();
     let queued_events: std::rc::Rc<std::cell::RefCell<Vec<ClientEvent>>> =
         std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let character_list: std::rc::Rc<std::cell::RefCell<Vec<CharacterSummary>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let character_list: std::rc::Rc<std::cell::RefCell<crate::live_api::CharacterRoster>> =
+        Default::default();
     // Guild-moot (2026-07-16): server confirmation dialogs awaiting an
     // answer, stashed for JS polling via `pendingConfirmations()`.
     let pending_confirmations: std::rc::Rc<std::cell::RefCell<Vec<PendingConfirmation>>> =
@@ -49936,6 +49992,7 @@ pub async fn start_session(
 
     mark_player_inventory_dirty();
     Ok(SessionHandle {
+        salvage_review: Default::default(),
         cmd_tx,
         queued_events,
         character_list,
@@ -50146,7 +50203,7 @@ pub async fn prefetch_world_bootstrap() -> Result<(), JsValue> {
 /// Payload the recv loop sends through the initial-CharacterList
 /// oneshot back to the awaiting `start_session` future. The
 /// character list itself is mutated in-place via the shared
-/// `Rc<RefCell<Vec<CharacterSummary>>>` so subsequent re-fires
+/// `Rc<RefCell<crate::live_api::CharacterRoster>>` so subsequent re-fires
 /// (after Create / Delete) update the same buffer.
 #[cfg(target_arch = "wasm32")]
 struct CharListReady {
@@ -52721,7 +52778,7 @@ async fn recv_loop(
     session: net_worker::LoopSession,
     mut cmd_rx: futures::channel::mpsc::UnboundedReceiver<SessionCommand>,
     queued_events: std::rc::Rc<std::cell::RefCell<Vec<ClientEvent>>>,
-    character_list: std::rc::Rc<std::cell::RefCell<Vec<CharacterSummary>>>,
+    character_list: std::rc::Rc<std::cell::RefCell<crate::live_api::CharacterRoster>>,
     entity_updates: std::rc::Rc<std::cell::RefCell<Vec<EntityUpdate>>>,
     charlist_tx: Option<futures::channel::oneshot::Sender<CharListReady>>,
     world_bootstrap: std::rc::Rc<
@@ -53713,6 +53770,9 @@ async fn recv_loop(
         }
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+mod live_api;
 
 /// recv_loop split (2026-10-05): shared loop state + extracted handlers.
 #[cfg(target_arch = "wasm32")]
@@ -61177,7 +61237,7 @@ impl SessionHandle {
 
         let character_slot = payload.character_slot.unwrap_or_else(|| {
             let occupied: Vec<u32> =
-                (0..self.character_list.borrow().len() as u32).collect();
+                (0..self.character_list.borrow().characters.len() as u32).collect();
             first_available_character_slot(&occupied)
         });
 

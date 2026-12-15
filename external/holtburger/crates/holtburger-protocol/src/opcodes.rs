@@ -373,8 +373,8 @@ pub enum GameActionOpcode {
     // SetAfkMessage = 0x0010,
     /// C2S: Send chat message.
     Talk = 0x0015,
-    // /// C2S: Send direct message (similar to TELL).
-    // TalkDirect = 0x0032,
+    /// C2S: Send direct dialogue to a creature.
+    TalkDirect = 0x0032,
     /// C2S: Send direct message/tell.
     Tell = 0x005D,
     // /// C2S: Add a custom chat channel.
@@ -741,6 +741,8 @@ pub enum GameActionOpcode {
     TeleToLifestone = 0x0063,
     // /// C2S: Special advocate-only teleport command.
     // AdvocateTeleport = 0x00D6,
+    /// C2S: Recall to the character's own house.
+    TeleToHouse = 0x0262,
     /// C2S: Teleport to the allegiance mansion or villa.
     TeleToMansion = 0x0278,
     /// C2S: Teleport to the Marketplace.

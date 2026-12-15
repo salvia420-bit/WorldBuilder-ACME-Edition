@@ -2860,6 +2860,7 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
     // post-render promise. Flag off: `film` is never set — one property read,
     // no call. A throwing hook never skips the scheduleNext() that follows.
     try {
+      liveScene3dRef?.liveApiCapture?.(canvas);
       liveScene3dRef?.film?.postRender?.();
     } catch (e) {
       if (liveScene3dRef && !liveScene3dRef._filmPostRenderWarned) {

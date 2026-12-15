@@ -580,6 +580,37 @@ await check("confirmed salvage sends createTinkeringTool(tool, Uint32Array) and 
   assert.match(text("hb-salvage-panel"), /Drag items from your pack here/);
   assert.ok(isOpen("hb-salvage-panel"), "stays open for the next batch (gmSalvageUI::Salvage)");
 });
+await check("reviewed salvage only sends an unchanged batch and keeps rejected items", async () => {
+  let request = null;
+  const saw = [];
+  const receive = ev => { request = ev.detail; };
+  window.addEventListener("hb:salvage-confirm-request", receive);
+  const bag = { materialType: "Iron", units: 5, workmanship: 4 };
+  let accept = false;
+  handle.liveSalvage = async (tool, guids, submit, manual) => {
+    saw.push([tool, [...guids], submit, manual]);
+    return JSON.stringify(submit ? { kind: accept ? "dispatched" : "changed" } :
+      { kind: "ready", bags: [bag] });
+  };
+  try {
+    salvage.addItem(0x80000002, "Iron Dagger");
+    for (accept of [false, true]) {
+      findButton(byId("hb-salvage-panel"), "Salvage").click();
+      await Promise.resolve();
+      assert.deepEqual(request.bags, [bag]);
+      window.dispatchEvent(new FakeCustomEvent("hb:salvage-confirm-result", {
+        detail: { kind: "confirm", toolGuid: request.toolGuid, items: request.items },
+      }));
+      await Promise.resolve();
+      assert.equal(text("hb-salvage-panel").includes("Iron Dagger"), !accept);
+    }
+    assert.deepEqual(saw.map(a => a[2]), [false, true, false, true]);
+    assert.ok(saw.every(([tool, items,, manual]) => tool === 0x80000004 && items[0] === 0x80000002 && manual));
+  } finally {
+    delete handle.liveSalvage;
+    window.removeEventListener("hb:salvage-confirm-request", receive);
+  }
+});
 await check("drops: equipped item refused; a pack adds its contents (gmSalvageUI::_AddContainedItems)", () => {
   inv.push(
     { guid: 0x80000020, wcid: 200, name: "Sack", value: 5, stackSize: 1, itemType: 0x200, iconId: 0, equipMask: 0, containerId: PLAYER },

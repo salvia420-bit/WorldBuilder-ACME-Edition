@@ -696,6 +696,31 @@ await check("ensureLoadout: claim → disengage → wield (in that order), busy 
   assert.equal(w.planner.ensureLoadout(MOSS, NOW), "ok");
 });
 
+await check("busy wield refunds once per send, retries at 1.5 s, caps at six and clears on portal exit", () => {
+  const w = makeWorld({ entries: [E("Drudge Skulker", { weapon: SWORD })] });
+  w.items.add({ guid: SWORD });
+  const step = () => { w.tick(); return w.planner.ensureLoadout(DRUDGE, NOW); };
+  const count = () => w.host.actions.filter(a => a[0] === "wield").length;
+  assert.equal(step(), "busy");
+  for (let i = 1; i <= 6; i++) {
+    if (i % 2) w.emit({ type: "useFailed", code: 0x1d });
+    w.emit({ type: "equip", item: SWORD, failed: true, code: 0 });
+    NOW += 1499;
+    assert.equal(step(), "busy");
+    assert.equal(count(), i);
+    NOW++;
+    assert.equal(step(), "busy");
+    assert.equal(count(), i + 1);
+  }
+  w.emit({ type: "equip", item: SWORD, failed: true, code: 0x1d });
+  NOW += 3100;
+  assert.equal(step(), "ok");
+  assert.equal(count(), 7);
+  w.emit({ type: "portalOut" });
+  assert.equal(step(), "busy");
+  assert.equal(count(), 8);
+});
+
 await check("ensureLoadout: offhand wielded alongside a melee weapon (shield mask); a failed wield is parked 30 s", () => {
   const w = makeWorld({ entries: [E("Drudge Skulker", { weapon: SWORD, offhand: SHIELD })], wielded: [[SWORD, IT.melee, EM.melee]], mode: 2 });
   w.items.add({ guid: SWORD });

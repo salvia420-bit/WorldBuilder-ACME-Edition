@@ -36,6 +36,9 @@ function fakeHandle(soul = {}) {
     sendChat: rec("sendChat"),
     sendTell: rec("sendTell"),
     sendEmote: rec("sendEmote"),
+    teleToLifestone: rec("teleToLifestone"),
+    recallAllegianceHometown: rec("recallAllegianceHometown"),
+    recallDestination: rec("recallDestination"),
     sendSoulEmote: rec("sendSoulEmote"),
     broadcastEmoteMotion: rec("broadcastEmoteMotion"),
     resolveSoulEmote: (token) => soul[String(token).toLowerCase()] ?? null,
@@ -53,6 +56,19 @@ function route(message, soul) {
 }
 
 const WAVE = { pose: "Wave", motionFull: 0x13000087, myEmote: "wave.", otherEmote: "waves.", held: false };
+
+test("retail recall verbs and house subcommands preserve other server verbs", () => {
+  for (const [line, expected] of [
+    ["/lif", ["teleToLifestone"]], ["@LS", ["teleToLifestone"]],
+    ["@MP", ["recallDestination", "marketplace"]], ["/marketplace", ["recallDestination", "marketplace"]],
+    ["@house   recall", ["recallDestination", "house"]], ["/hor", ["recallDestination", "house"]],
+    ["/house mansion_recall", ["recallDestination", "allegiance-housing"]],
+    ["@hou ma", ["recallDestination", "allegiance-housing"]],
+    ["@all ho", ["recallAllegianceHometown"]],
+  ]) assert.deepEqual(route(line).calls, [expected], line);
+  assert.equal(route("@house guest add Someone").r.dispatched, false);
+  assert.match(route("/house recall extra").r.error, /extra arguments/);
+});
 
 test("chat-1: Turbine commands use retail ChatTypeEnum room ids", () => {
   const cases = [
@@ -113,7 +129,8 @@ test("chat-4: '@' reroutes retail client verbs only", () => {
   assert.deepEqual(route("@T Bob, hi").calls, [["sendTell", "Bob", "hi"]]);
   assert.deepEqual(route("@cg wts").calls, [["sendTurbineChannel", 2, "wts"]]);
   const loc = route("@loc");
-  assert.equal(loc.r.dispatched, false);
+  assert.equal(loc.r.dispatched, true);
+  assert.equal(loc.r.echo, "Player location is unavailable.");
   assert.deepEqual(loc.calls, []);
   // A soul-emote token is NOT a retail client verb: `@wave` goes to the server.
   const wave = route("@wave", { wave: WAVE });
@@ -284,4 +301,34 @@ test("pk-4: a pkg without the bindings, or ?retailPkCmds=off, keeps the server f
   } finally {
     if (prev === undefined) delete globalThis.location; else globalThis.location = prev;
   }
+});
+
+test("exact /loc and @loc print the local pose and release its wasm box", () => {
+  const h = fakeHandle();
+  let freed = 0;
+  h.getLocalPlayerPose = () => ({
+    landblockId: 0xda550123, x: 1.234567, y: -0.000001, z: 3, heading: 0,
+    free() { ++freed; },
+  });
+  for (const command of ["/loc", "@LOC"]) {
+    assert.equal(routeSlashCommand(h, command).echo,
+      "Player(AC) cell=0xda550123 pos=(1.235, 0, 3) quat(wxyz)=(1, 0, 0, 0)");
+  }
+  assert.equal(freed, 2);
+  assert.deepEqual(h.calls, []);
+  assert.equal(routeSlashCommand(h, "@location").dispatched, false);
+  routeSlashCommand(h, "/LoC Extra");
+  assert.deepEqual(h.calls, [["sendChat", "@LoC Extra"]]);
+});
+
+test("leading whitespace escapes local command and inline emote parsing, local API controls never leak", async () => {
+  const { buildOutgoingLine } = await import("../app/chat_log.js");
+  const h = fakeHandle();
+  const lines = [" /loc", "  @loc", " :waves", " *wave* ", " /Help  "];
+  for (const line of lines) {
+    const outgoing = buildOutgoingLine({ prefix: "/cg " }, line);
+    assert.equal(routeSlashCommand(h, outgoing).dispatched, true);
+  }
+  for (const cmd of ["/api on", "/bot hello", " /api say test", "@api on", " @bot agent"]) assert.ok(routeSlashCommand(h, cmd).error);
+  assert.deepEqual(h.calls, ["@loc", " @loc", ":waves", "*wave* ", "@Help  "].map(line => ["sendChat", line]));
 });

@@ -1,16 +1,22 @@
 {
   "name": "holtburger-web-tests",
   "private": true,
-  "description": "Node-side dependencies for the headless JS test gate (harness/run-js-headless.mjs). The browser loads these from the import map in index.html, not from here.",
+  "description": "Headless JS tests and the optional loopback Live API relay for holtburger-web.",
   "scripts": {
-    "test": "node harness/run-js-headless.mjs --quiet"
+    "test": "node harness/run-js-headless.mjs --quiet",
+    "live-api": "node live-api/relay.mjs"
   },
   "devDependencies": {
     "@takram/three-atmosphere": "0.19.1",
     "@takram/three-geospatial": "0.9.1",
     "@takram/three-geospatial-effects": "0.6.4",
     "astronomy-engine": "2.1.19",
+    "playwright-core": "1.59.1",
     "postprocessing": "6.39.1",
     "three": "0.184.0"
+  },
+  "dependencies": {
+    "ajv": "8.20.0",
+    "ws": "8.23.2"
   }
 }

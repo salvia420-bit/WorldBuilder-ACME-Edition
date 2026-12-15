@@ -1,4 +1,3 @@
-use crate::pages::selection::creation::CharacterCreationState;
 use crate::pages::selection::{CharacterDashboardEntry, SelectionState};
 use crate::state::AppState;
 use crate::state::EventContext;
@@ -36,16 +35,18 @@ impl AppState {
                     "Page transition: {:?} -> Selection (character list received)",
                     self.page_name()
                 );
-                self.page = Page::Selection(Box::new(SelectionState {
-                    characters: chars,
-                    selected_character_index: 0,
-                    character_preference: self.character_preference.take(),
-                    account_name: self.account_name.clone(),
-                    screen: Default::default(),
-                    creation: CharacterCreationState::from_repository(self.content.as_ref()),
-                    pending_create: None,
-                    delete_confirmation: None,
-                }));
+                if let Page::Selection(selection) = &mut self.page {
+                    let selected = selection.selected_character().map(|e| e.character.guid);
+                    selection.selected_character_index = selected
+                        .and_then(|guid| chars.iter().position(|e| e.character.guid == guid))
+                        .unwrap_or(0);
+                    selection.characters = chars;
+                    selection.delete_confirmation = None;
+                } else {
+                    let mut selection = SelectionState::new(None, self.content.as_ref());
+                    selection.characters = chars;
+                    self.page = Page::Selection(Box::new(selection));
+                }
             }
             ClientViewEvent::ServerTimeUpdated { time } => {
                 let value = Some((*time, std::time::Instant::now()));
@@ -243,8 +244,6 @@ mod tests {
     fn build_test_app_state(client_state: ClientState) -> AppState {
         AppState {
             account_name: "account".to_string(),
-            account_password: "password".to_string(),
-            character_preference: None,
             chat_log: None,
             page: Page::Selection(Box::default()),
             client_state,
@@ -258,6 +257,7 @@ mod tests {
             quit_on_disconnect: false,
             disconnect_reason: None,
             pending_exit_message: None,
+            exit_confirmation_open: false,
             queued_script_startup: None,
             script_host_config: ScriptHostConfig::default(),
         }
@@ -288,6 +288,24 @@ mod tests {
         });
 
         assert!(result.commands.is_empty());
+    }
+
+    #[test]
+    fn a_disconnected_game_stays_visible_unless_quit_was_requested() {
+        let mut app = build_test_app_state(ClientState::InWorld);
+        app.page = Page::Game(Box::new(crate::pages::game::GameState::new(
+            holtburger_common::Guid(0x50000001),
+            "Player".to_string(),
+            "World".to_string(),
+        )));
+        let _ = app.handle_client_view_event(ClientViewEvent::StatusUpdate {
+            state: ClientState::Disconnected,
+        });
+        assert!(app.game_option().is_some());
+        assert!(!app.has_pending_exit());
+        assert!(!app.should_exit_on_disconnect());
+        app.quit_on_disconnect = true;
+        assert!(app.should_exit_on_disconnect());
     }
 
     #[test]
@@ -367,7 +385,7 @@ mod tests {
         match &result.actions[0] {
             AppAction::Log { chat_tags, message } => {
                 assert_eq!(*chat_tags, ChatMessageTags::error());
-                assert_eq!(message, "You don't have all the components.");
+                assert_eq!(message, "You don't have all the components for this spell.");
             }
             other => panic!("expected chat log action, got {:?}", other),
         }
@@ -411,5 +429,37 @@ mod tests {
             last_message.text,
             "Disconnected: Booted from server: Server maintenance"
         );
+    }
+
+    #[test]
+    fn initial_selection_auto_selects_preference_and_preserves_account_in_game() {
+        let mut app_state = build_test_app_state(ClientState::Connected);
+        let guid = holtburger_common::Guid(0x5000_2345);
+        app_state.page = Page::Selection(Box::new(SelectionState::new(
+            Some("Mira".to_string()),
+            None,
+        )));
+
+        let list_result = app_state.handle_client_view_event(ClientViewEvent::CharacterList(vec![
+            holtburger_protocol::messages::CharacterEntry {
+                guid,
+                name: "Mira".to_string(),
+                delete_time: 0,
+            },
+        ]));
+        assert!(matches!(
+            list_result.commands.as_slice(),
+            [ClientCommand::SelectCharacter(selected)] if *selected == guid
+        ));
+
+        let mut enter_result =
+            app_state.handle_client_view_event(ClientViewEvent::CharacterEnterWorldServerReady);
+        app_state.drain_actions(&mut enter_result);
+
+        let Page::Game(game) = &app_state.page else {
+            panic!("expected game page after entering world");
+        };
+        assert_eq!(game.data.account_name, "account");
+        assert_eq!(game.data.character_name.as_deref(), Some("Mira"));
     }
 }

@@ -50,6 +50,7 @@
  *     VendorSellUI::DragItemAcceptable's retail rejection strings.
  */
 
+import { editRestock } from "./component_restock.js";
 import { setAcText } from "../ui/ac_font.js";
 import { formatAppraisalTooltip } from "./inventory_helpers.js";
 import { DropItemFlags } from "./drop_item_flags.js";
@@ -369,6 +370,7 @@ function buildOverlay() {
   const btn = {
     buy: kitButton("Buy", "hbk-btn", handleBuyInstant),
     add: kitButton("Add to List", "hbk-btn", handleAddToBuying),
+    restock: kitButton("Restock", "hbk-btn-small", handleRestock),
     buyAll: kitButton("Buy All", "hbk-btn", handleConfirmBuy),
     sellAll: kitButton("Sell All", "hbk-btn", handleConfirmSell),
     clearBuy: kitButton("Clear List", "hbk-btn-small", () => { state.buyQueue = []; render(); }),
@@ -1008,6 +1010,7 @@ function renderQueuePane(which, cur) {
   repaintTotals();
 
   r.actions.replaceChildren(btnPrimary, buying ? r.btn.clearBuy : r.btn.clearSell);
+  if (buying) r.actions.append(r.btn.restock);
   (buying ? r.btn.clearBuy : r.btn.clearSell).disabled = queue.length === 0;
 }
 
@@ -1123,6 +1126,22 @@ function handleAddToBuying() {
   }
   toast(`Added ${sel.name} to your buying list`);
   render();
+}
+
+async function handleRestock() {
+  const vs = state.vendorState;
+  if (!vs) return;
+  const buys = state.buyQueue.map(i => ({ item: i.itemGuid, amount: i.amount }));
+  try {
+    await editRestock(window.__sessionHandle, vs, inventoryRows(), buys, currencyInfo().balance, result => {
+      if (currentVendor() !== vs.vendorGuid || state.vendorState !== vs) throw new Error("Vendor changed. Reopen Restock.");
+      state.buyQueue = result.draft.buys.map(({ item, amount }) => ({
+        ...vs.items.find(i => i.itemGuid === item), amount,
+      }));
+      render();
+      toast(result.shortfalls.length ? result.shortfalls.length + " targets still short" : "Buying list updated");
+    });
+  } catch (error) { toast(error.message, "err"); }
 }
 
 function handleConfirmBuy() {

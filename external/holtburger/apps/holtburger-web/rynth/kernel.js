@@ -317,7 +317,9 @@ export class RynthBotKernel {
     let s = this._auxPick(live, "beforeCombatPinned", ctx);
     if (s) return s;
     if (ctx.combatPinned) return "Combat";
-    if (this._auxBoostLoot() && (ctx.lootPinned || ctx.corpse) && !ctx.underAttack) return "Loot";
+    if (this._auxBoostLoot() && !ctx.underAttack) {
+      if (ctx.lootPinned || ctx.corpse || this.loot?.awaitingCorpse?.(ctx.now)) return "Loot";
+    }
     s = this._auxPick(live, "beforeCombat", ctx);
     if (s) return s;
     if (ctx.threat) return "Combat";
@@ -391,6 +393,10 @@ export class RynthBotKernel {
 
   tick() {
     if (!this.host.IsPlayerReady()) return;
+    if (this.aux?.policy?.recovering?.()) {
+      this._switchTo("DeathRecovery");
+      return;
+    }
 
     // Finding 2 (b5.md) — UNCONDITIONAL buff heartbeat. The kernel selects
     // ONE loop's tick per kernel-tick; buff.tick() (which owns the B13 30 s
@@ -431,7 +437,8 @@ export class RynthBotKernel {
       return inCombat;
     };
     if (this.vitals && this.vitals.enabled !== false) {
-      if (this.vitals.step(inCombatNow())) {
+      const staminaToHealth = this._auxCall(this.aux?.policy, "staminaToHealth") !== false;
+      if (this.vitals.step(inCombatNow(), staminaToHealth)) {
         this._switchTo("Vitals");
         return;
       }
@@ -544,7 +551,8 @@ export class RynthBotKernel {
 
     switch (next) {
       case "Combat":
-        this.combat.tick();
+        this.combat.tick(this.aux ? at =>
+          this._auxBoostLoot() && !this._underAttack(at) && this.loot?.waitForCorpse?.(at) : undefined);
         return;
       case "Loot":
         this.loot.tick();

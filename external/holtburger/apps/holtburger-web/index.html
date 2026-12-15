@@ -1084,6 +1084,7 @@
     <link rel="modulepreload" href="./app/latency_diag.js">
     <link rel="modulepreload" href="./app/local_auto_motion.js">
     <link rel="modulepreload" href="./app/login_ui_rules.js">
+    <link rel="modulepreload" href="./app/player_location.js">
     <link rel="modulepreload" href="./app/plugin_bar.js">
     <link rel="modulepreload" href="./app/popup_string.js">
     <link rel="modulepreload" href="./app/portal_storm_notice.js">
@@ -4617,6 +4618,7 @@
       };
 
       window.addEventListener("pagehide", () => {
+        window.__hbSessionUiAbort?.abort();
         try {
           const h = window.__sessionHandle;
           __locRecorder.flush(__readLocalPose());
@@ -5400,11 +5402,13 @@
             // The DECODED wire name, as in the Restore branch: escaped below.
             const name = btn.parentElement?.dataset?.name || "<unknown>";
             spawningCharId = id;
+            pairingControl.hidden = true;
             setBootState("spawning", name);
             try {
               handle.selectCharacter(id);
             } catch (err) {
               spawningCharId = null;
+              pairingControl.hidden = false;
               loginStatus.innerHTML =
                 `<span class="fail">[FAIL]</span> selectCharacter rejected: <code>${String(err?.message ?? err)}</code>`;
               setBootState("error", `selectCharacter: ${String(err?.message ?? err)}`);
@@ -5447,13 +5451,71 @@
             }, 3000);
           }, __sessionUiOpts);
 
+          // Explicit, transient opt-in before spawn. Use the same selection
+          // path and one-character-per-session guard as a manual click.
+          const pairingControl = document.createElement("details");
+          pairingControl.id = "character-live-api";
+          pairingControl.style.cssText = "position:fixed;bottom:10px;right:10px;z-index:8050;padding:6px 10px;" +
+            "max-width:22rem;background:#171209ea;color:#e8d5ab;border:1px solid #8a754d;font:13px/1.5 system-ui";
+          pairingControl.innerHTML = '<summary style="cursor:pointer">Live API</summary>' +
+            '<p>Allow local programs to select and control a character on this account until logout.</p>' +
+            '<label>Relay port <input type="number" min="1" max="65535" value="8769" style="width:6em"></label> ' +
+            '<button type="button" data-api="on">Enable</button> <button type="button" data-api="off">Disable</button>' +
+            '<div role="status"></div>';
+          const chooser = document.getElementById("hb-charselect");
+          if (chooser) chooser.append(pairingControl);
+          else characterUl.after(pairingControl);
+          pairingControl.addEventListener("keydown", e => e.stopPropagation());
+          __sessionUiAbort.signal.addEventListener("abort", () => pairingControl.remove(), { once: true });
+          pairingControl.addEventListener("click", async ev => {
+            const op = ev.target.dataset?.api;
+            if (!op || enteredWorld) return;
+            const port = pairingControl.querySelector("input").value;
+            const append = (message, category) => {
+              if (enteredWorld) appendChatLine(message, category);
+              else pairingControl.querySelector('[role="status"]').textContent = message;
+            };
+            try {
+              const entry = new URL("./live-api/browser.js", window.location.href);
+              const api = await import(entry.href);
+              api.runLocal(handle, "/api " + op + " " + port, append, __sessionUiAbort.signal, id => {
+                if (spawningCharId !== null || spawnedPlayerGuid !== null) return false;
+                const select = window.__characterSelect;
+                if (select?.isOpen()) return select.enterCharacter(id);
+                const btn = characterUl.querySelector('button[data-id="' + id + '"]');
+                if (!btn || btn.disabled) return false;
+                btn.click();
+                return spawningCharId === id;
+              });
+            } catch (error) { append(error.message, 10); }
+          });
           const { routeSlashCommand, routePublicChat } = initSlashCommands();
+          let localApi;
 
           chatForm.addEventListener("submit", (ev) => {
             ev.preventDefault();
             if (!activeHandle || !enteredWorld) return;
-            const message = chatInput.value.trim();
+            const rawLine = chatInput.value;
+            const message = rawLine.trim();
             if (!message) return;
+
+            // Session controls and local agent messages never reach chat hooks or ACE.
+            if (/^\/(?:api|bot)(?:\s|$)/i.test(message)) {
+              chatInput.value = "";
+              const run = api => {
+                localApi = api;
+                try { api.runLocal(handle, message, appendChatLine, __sessionUiAbort.signal); }
+                catch (e) { appendChatLine("[API] " + e.message, 10); }
+              };
+              if (localApi) run(localApi);
+              else {
+                // As with /rs, keep opt-in modules out of the startup preload
+                // graph and resolve them against the page even in a bundled shell.
+                const entry = new URL("./live-api/browser.js", window.location.href);
+                import(entry.href).then(run, e => appendChatLine("[API] " + e.message, 10));
+              }
+              return;
+            }
 
             // P6.1 chat hook — retail OnChatCommand parity
             // (IACPlugin::OnChatBarEnter): fires on chat-bar submission
@@ -5474,7 +5536,7 @@
             }
 
             // Try to route via slash-command first.
-            const routed = routeSlashCommand(activeHandle, message);
+            const routed = routeSlashCommand(activeHandle, /^\s/.test(rawLine) ? rawLine : message);
             if (routed.dispatched) {
               if (routed.error) {
                 appendChatLine(`[Chat] ${routed.error}`, 10);
@@ -6628,6 +6690,7 @@
           // Closure deps for app/client_events.js dispatchClientEvent(): consts and
           // functions by value, the session `let`s it reads AND writes via accessors.
           const __clientEventDeps = {
+            pairingControl,
             populateSkyDescFromRegion,
             RANGED_STANCES,
             MAGIC_STANCES,

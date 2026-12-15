@@ -37,6 +37,7 @@ import {
   makeLogger,
   errText,
   optBool,
+  opt,
   call,
   playerGuid,
   inPortal,
@@ -51,6 +52,8 @@ import {
   isContainerRow,
   lc,
 } from "./consumables.js";
+
+import { nextSalvageSale, parsePackRules, sortPacks } from "./pack_jobs.js";
 
 const OWNER = OWNERS.inventory;
 
@@ -150,6 +153,9 @@ export function createInventoryMgr(deps = {}) {
     lastPruneAt: -Infinity,
     stacks: 0,
     crams: 0,
+    sorts: 0,
+    sales: 0,
+    vendor: 0,
     peas: 0,
     failures: 0,
     lastAction: null,
@@ -161,6 +167,8 @@ export function createInventoryMgr(deps = {}) {
     try {
       // Kind 48 (any inventory-action failure) answers our pending action at once.
       unsubs.push(
+        subscribe("vendorOpen", sig => { st.vendor = Number(sig?.guid) >>> 0; }),
+        subscribe("vendorClose", () => { st.vendor = 0; }),
         subscribe("equip", (sig) => {
           const p = st.pending;
           if (!p || !sig || !sig.failed) return;
@@ -185,8 +193,21 @@ export function createInventoryMgr(deps = {}) {
   function peaEntries() {
     return optBool(options, "SplitPeas", false) ? consumableEntries(consumables).filter((e) => e.type === "PeaComponent") : [];
   }
+  let lastRules, rules = [];
+  function sorting() {
+    const input = opt(options, "PackSortRules", "");
+    if (input !== lastRules) {
+      rules = parsePackRules(input);
+      if (input && !rules.length) log("No valid pack sorting rules. Check the JSON and pack numbers.");
+      lastRules = input;
+    }
+    return rules.length > 0;
+  }
+  function selling() {
+    return st.vendor && optBool(options, "SellSalvageBags") && bot?.kernel?.running && deps.getClassify?.();
+  }
   function enabled() {
-    return !st.disposed && (stackOn() || cramOn() || peaEntries().length > 0);
+    return !st.disposed && (!!selling() || sorting() || stackOn() || cramOn() || peaEntries().length > 0);
   }
 
   function blockedKey(key, t) {
@@ -263,6 +284,12 @@ export function createInventoryMgr(deps = {}) {
     if (p.kind === "stack") {
       const s = row(p.src);
       ok = !s || Number(s.stackSize) < p.srcSize;
+    } else if (p.kind === "sort") {
+      ok = row(p.item)?.containerId === p.pack;
+    } else if (p.kind === "identify") {
+      ok = call(host, "HasAppraisalData", p.item) === true;
+    } else if (p.kind === "sell") {
+      ok = inv.length > 0 && !row(p.item);
     } else if (p.kind === "cram") {
       const r = row(p.item);
       ok = !r || (Number(r.containerId) >>> 0) !== 0;
@@ -273,7 +300,9 @@ export function createInventoryMgr(deps = {}) {
       succeed(p.key);
       if (p.kind === "stack") st.stacks++;
       else if (p.kind === "cram") st.crams++;
-      else st.peas++;
+      else if (p.kind === "sort") st.sorts++;
+      else if (p.kind === "sell") st.sales++;
+      else if (p.kind === "pea") st.peas++;
       st.pending = null;
       releaseItem(host, OWNER);
       st.nextAt = t + T.AFTER_ACTION_MS;
@@ -300,10 +329,36 @@ export function createInventoryMgr(deps = {}) {
     return true;
   }
 
-  function stepCram(inv, t) {
-    if (!cramOn()) return false;
+  function stepPacks(inv, t) {
+    const sort = sorting();
+    const classify = selling();
+    if (!sort && !cramOn() && !classify) return false;
     const room = call(host, "TryGetPackRoomCached") ?? call(host, "TryGetPackRoom");
-    const plan = planCram(inv, room, { exclude: itemsTabGuids(), blocked: (g) => blockedKey(`cram:${g}`, t) });
+    const exclude = itemsTabGuids();
+    if (classify) {
+      const sale = nextSalvageSale(host, inv, room, st.vendor, classify, exclude, g => blockedKey("sale:" + g, t));
+      if (sale) {
+        const { kind, item, vendor, price } = sale;
+        const key = "sale:" + item;
+        const send = kind === "identify" ? () => call(host, "RequestId", item) :
+          () => call(host, "SellToVendor", vendor, [{ itemGuid: item, amount: 1 }]);
+        if (!start(kind, { item, vendor, key }, send, t)) fail(key, t);
+        else if (kind === "sell") log("Selling salvage " + item + " for " + price + " pyreals.");
+        return true;
+      }
+    }
+    if (st.vendor) return false;
+    if (sort) {
+      const { move, reserved } = sortPacks(inv, room, rules, exclude, g => blockedKey("sort:" + g, t));
+      if (move) {
+        const key = "sort:" + move.item;
+        if (!start("sort", { ...move, key }, () => call(host, "MoveItemToContainer", move.item, move.pack, 0), t)) fail(key, t);
+        return true;
+      }
+      for (const id of reserved) exclude.add(id);
+    }
+    if (!cramOn()) return false;
+    const plan = planCram(inv, room, { exclude, blocked: (g) => blockedKey(`cram:${g}`, t) });
     if (!plan) return false;
     if (!plan.pack) {
       log(`autocram: ${plan.reason}`);
@@ -374,7 +429,7 @@ export function createInventoryMgr(deps = {}) {
       if ((Number(call(host, "GetGroundContainerId")) >>> 0) !== 0) return;
       if (busyCount(host) !== 0 || itemTokenHeldByOther(host, OWNER) || inPortal(host)) return;
       if (!playerGuid(host)) return;
-      if (stepCram(inv, t) || stepStack(inv, t) || stepPeas(inv, t)) return;
+      if (stepPacks(inv, t) || (!st.vendor && (stepStack(inv, t) || stepPeas(inv, t)))) return;
       st.nextAt = t + T.IDLE_SCAN_MS;
     } catch (e) {
       log(`tick threw: ${errText(e)}`);
@@ -387,6 +442,8 @@ export function createInventoryMgr(deps = {}) {
       pending: st.pending ? { kind: st.pending.kind, key: st.pending.key, at: st.pending.at } : null,
       stacks: st.stacks,
       crams: st.crams,
+      sorts: st.sorts,
+      sales: st.sales,
       peas: st.peas,
       failures: st.failures,
       backoff: st.backoff.size,

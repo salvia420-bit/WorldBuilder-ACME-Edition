@@ -1695,6 +1695,7 @@ mod tests {
             stance: 0x8000_003D,
             base_walk_forward_velocity: Vector3::new(walk_speed, 0.0, 0.0),
             base_run_forward_velocity: Vector3::new(run_speed, 0.0, 0.0),
+            base_sidestep_right_velocity: Vector3::new(1.25, 0.0, 0.0),
             base_turn_left_omega: Vector3::new(0.0, 0.0, -turn_speed_rad_per_sec),
             base_turn_right_omega: Vector3::new(0.0, 0.0, turn_speed_rad_per_sec),
         }

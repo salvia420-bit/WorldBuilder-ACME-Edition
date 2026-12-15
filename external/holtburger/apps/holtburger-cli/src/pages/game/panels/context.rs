@@ -134,11 +134,40 @@ pub fn build_context_display_lines(
 pub fn build_context_panel_content(data: &GameData, view: &ViewState) -> Vec<Line<'static>> {
     match view.context_view {
         ContextView::Assess(target) => {
-            let spell_catalog = data.spell_catalog();
-            if let Some(object) = resolve_inspectable_target(data, view, target) {
-                return assess::get_assess_info(data, &object, spell_catalog.as_deref());
+            use holtburger_world::inspection::{
+                InspectionContext, InspectionSource, ObjectInspection, ObjectInspectionDetails,
+            };
+            let source = match target {
+                InspectTarget::Entity(guid) => {
+                    data.entities.get(&guid).map(InspectionSource::from_entity)
+                }
+                InspectTarget::VendorItem(guid) => view
+                    .vendor
+                    .as_ref()
+                    .and_then(|vendor| vendor.items.iter().find(|item| item.guid == guid))
+                    .map(InspectionSource::from_vendor_item),
+            };
+            let Some(source) = source else { return vec![] };
+            let context =
+                InspectionContext::new(holtburger_content::CharacterTitleCatalog::english());
+            match ObjectInspection::from_object(&source, context) {
+                Ok(inspection) => {
+                    let cooldown = match &inspection.details {
+                        ObjectInspectionDetails::Item(item) => {
+                            item.cooldown.and_then(|definition| {
+                                holtburger_world::item_cooldowns::remaining_seconds(
+                                    &definition,
+                                    &data.resolved_effects().cooldowns,
+                                    0.0,
+                                )
+                            })
+                        }
+                        _ => None,
+                    };
+                    assess::get_assess_info(&inspection, data.spell_catalog.as_deref(), cooldown)
+                }
+                Err(error) => vec![Line::from(error.to_string())],
             }
-            vec![]
         }
         ContextView::Debug(target) => {
             let spell_catalog = data.spell_catalog();

@@ -1,3 +1,4 @@
+pub mod legacy_hash;
 pub mod bake_fingerprint;
 pub mod character;
 pub mod defaults;

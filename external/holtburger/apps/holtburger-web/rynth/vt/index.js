@@ -57,6 +57,7 @@ import {
 } from "./formats/index.js";
 import { MetaEngine, ViewManager, registerViewFunctions, registerMetaFunctions } from "./meta/index.js";
 import { createRsDispatcher, createVtActions, registerHostFunctions, QuestTracker } from "./cmd/index.js";
+import { DeathRecovery } from "./death_recovery.js";
 import { ActiveNav, NavProfiles } from "./nav/index.js";
 import {
   MonsterList,
@@ -529,7 +530,12 @@ export async function createVtLayer(bot, { aux = null, win = globalThis, storage
         }
       });
     fwd("chat", (sig) => meta.pushEvent({ type: "chat", text: sig.text, chatType: sig.chatType, cat: sig.cat }));
+    const recovery = new DeathRecovery(bot, options, printOut);
+    layer.deathRecovery = recovery;
+    fwd("portalIn", () => recovery.portal(true, clock()));
+    fwd("portalOut", () => recovery.portal(false, clock()));
     fwd("death", (sig) => {
+      if (sig.self === true) recovery.arm(clock());
       if (sig.self === true) meta.pushEvent({ type: "death" });
     });
     fwd("portalIn", () => meta.pushEvent({ type: "portalIn" }));
@@ -583,6 +589,7 @@ export async function createVtLayer(bot, { aux = null, win = globalThis, storage
       // local chat alerts (a weapon the helper could not hand back)
       print: (text, category) => printOut(text, category),
       // the bound .utl's SalvageCombine bands (Salvage's CombineSalvage)
+      getClassify: () => layer.loot?.classify,
       lootProfile: () => (session.ext.lootProfile && session.ext.lootProfile.profile) || null,
     });
     Object.assign(layer, { support, consumables: support.consumables });
@@ -997,6 +1004,8 @@ export async function createVtLayer(bot, { aux = null, win = globalThis, storage
       support.idle.rebuffSlot,
     ];
     const ourHooks = [support.idle.peaceHook];
+    const recovering = () => recovery.active;
+    const staminaToHealth = () => safe(() => options.getValue("StaminaToHealthOn") !== false, true);
     const boostLoot = () => safe(() => options.getValue("BoostLootPriority") === true, false) === true;
     // A VT-nav executor in flight (recall cast, portal/NPC use, jump waypoint) keeps the tick ahead of
     // Combat/Loot/Buffing, below only Vitals/Unwedge: a cancel throws the action away (attemptJumpLeg drives
@@ -1008,6 +1017,8 @@ export async function createVtLayer(bot, { aux = null, win = globalThis, storage
       aux.slots.push(...ourSlots);
       aux.idleHooks.push(...ourHooks);
       if (!aux.policy || typeof aux.policy !== "object") aux.policy = {};
+      aux.policy.recovering = recovering;
+      aux.policy.staminaToHealth = staminaToHealth;
       aux.policy.boostLoot = boostLoot;
       aux.policy.pinnedFirst = pinnedFirst;
       undo.push(() => removeAux());
@@ -1026,6 +1037,8 @@ export async function createVtLayer(bot, { aux = null, win = globalThis, storage
           if (i >= 0) aux.idleHooks.splice(i, 1);
         }
       }
+      if (aux.policy?.recovering === recovering) delete aux.policy.recovering;
+      if (aux.policy?.staminaToHealth === staminaToHealth) delete aux.policy.staminaToHealth;
       if (aux.policy && aux.policy.boostLoot === boostLoot) aux.policy.boostLoot = () => false;
       if (aux.policy && aux.policy.pinnedFirst === pinnedFirst) delete aux.policy.pinnedFirst;
     }
@@ -1134,6 +1147,11 @@ export async function createVtLayer(bot, { aux = null, win = globalThis, storage
       } catch (e) {
         say(`signals.sample failed: ${errText(e)}`);
       }
+      if (recovery.active) {
+        try { recovery.tick(t); }
+        catch (error) { recovery.cancel(); say("Death recovery failed. " + errText(error)); }
+        return;
+      }
       try {
         meta.noteKernelAction(k ? k.action : null);
         meta.tick(t, { running: !held });
@@ -1167,7 +1185,7 @@ export async function createVtLayer(bot, { aux = null, win = globalThis, storage
 
     /** After the kernel tick, every POST_TICK_DIVIDER heartbeats (§3.3 gate). */
     layer.postTick = (nowArg) => {
-      if (disposed) return;
+      if (disposed || recovery.active) return;
       postN = (postN + 1) % POST_TICK_DIVIDER;
       if (postN !== 0) return;
       const t = finite(nowArg) ? nowArg : clock();
@@ -1214,6 +1232,7 @@ export async function createVtLayer(bot, { aux = null, win = globalThis, storage
     layer.dispose = () => {
       if (disposed) return;
       disposed = true;
+      safe(() => recovery.cancel());
       safe(() => offOptions());
       safe(() => offMetaChange());
       if (pageHideAttached) safe(() => W.removeEventListener("pagehide", onPageHide));

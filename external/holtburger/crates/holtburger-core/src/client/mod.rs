@@ -410,6 +410,7 @@ impl ClientRuntime {
                 let _ = tx
                     .send(ClientViewEvent::PlayerLevelInfoUpdated {
                         level_info: level_info.clone(),
+                        character_info: std::sync::Arc::new(world.character_info()),
                     });
             }
             WorldEvent::VitalUpdated { vital, .. } => {
@@ -467,6 +468,7 @@ impl ClientRuntime {
                 let _ = tx
                     .send(ClientViewEvent::PlayerLevelInfoUpdated {
                         level_info: data.level_info.clone(),
+                        character_info: std::sync::Arc::new(world.character_info()),
                     });
                 let _ = tx
                     .send(ClientViewEvent::PlayerVitalsUpdated { vitals });

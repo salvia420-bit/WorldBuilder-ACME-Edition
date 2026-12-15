@@ -1,4 +1,7 @@
 mod commands;
+pub(crate) mod fill_components;
+mod location;
+mod recall;
 
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use holtburger_common::ConfirmationType;
@@ -232,13 +235,42 @@ impl GameState {
             KeyCode::Enter => {
                 if self.view.focused_pane == FocusedPane::Input {
                     let command = self.chat_input.input.take_text();
-                    if command.is_empty() {
+                    if command.trim().is_empty() {
                         result.actions.push(AppUiAction::ExitInputMode.into());
                         return result;
                     }
                     self.chat_input.record_history_submission(&command);
-                    if command.starts_with('/') {
-                        return self.handle_slash_command(&command);
+                    // The web client owns this fork's Live API. Never forward
+                    // a private agent message as an unknown server command.
+                    if command
+                        .split_whitespace()
+                        .next()
+                        .and_then(|verb| verb.strip_prefix(['/', '@']))
+                        .is_some_and(|verb| {
+                            verb.eq_ignore_ascii_case("api") || verb.eq_ignore_ascii_case("bot")
+                        })
+                    {
+                        self.chat.log(
+                            crate::types::ChatMessageTags::warning(),
+                            "Live API controls are available in holtburger-web. Use the in-world browser chat bar.".into(),
+                        );
+                        result
+                            .actions
+                            .push(AppUiAction::FinishInputCommandSubmission { command }.into());
+                        return result.with_redraw(true);
+                    }
+                    if let Some(literal) = command.strip_prefix(' ') {
+                        let text = literal
+                            .strip_prefix('/')
+                            .map_or_else(|| literal.to_string(), |body| format!("@{body}"));
+                        result.commands.push(ClientCommand::Talk(text));
+                        result
+                            .actions
+                            .push(AppUiAction::FinishInputCommandSubmission { command }.into());
+                        return result;
+                    }
+                    if command.starts_with(['/', '@']) {
+                        return self.handle_prefixed_command(&command);
                     }
                     if let Some(emote) = command.strip_prefix(':') {
                         result.actions.push(

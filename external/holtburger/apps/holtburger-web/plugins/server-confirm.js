@@ -128,6 +128,7 @@ export function confirmDialogSpec(type, text) {
 export function createServerConfirmController({ show, respond }) {
   /** key `${type}:${context}` → {type, context, spec, handle} */
   const open = new Map();
+  let nextRequestId = 0;
   const key = (type, context) => `${type >>> 0}:${context >>> 0}`;
   return {
     onRequest(type, context, text) {
@@ -137,7 +138,7 @@ export function createServerConfirmController({ show, respond }) {
       if (!spec) return false;
       const k = key(t, c);
       if (open.has(k)) return false; // duplicate delivery
-      const rec = { type: t, context: c, spec, handle: null };
+      const rec = { type: t, context: c, spec, handle: null, requestId: ++nextRequestId, text };
       open.set(k, rec);
       rec.handle = show(spec, (accepted) => {
         if (open.get(k) !== rec) return;
@@ -155,6 +156,20 @@ export function createServerConfirmController({ show, respond }) {
       if (rec.spec.answerOnAbort) {
         try { respond(rec.type, rec.context, false); } catch (_) {}
       }
+      return true;
+    },
+    // Both GUI and localhost API consume the same dialog. Late replies
+    // cannot answer a newer request reusing a server context number.
+    current() {
+      const r = open.values().next().value;
+      return r ? { requestId: r.requestId, context: r.context, type: r.type, text: r.text ?? "" } : null;
+    },
+    answer(requestId, accepted) {
+      const r = open.values().next().value;
+      if (!r || r.requestId !== requestId) return false;
+      open.delete(key(r.type, r.context));
+      try { r.handle?.dismiss?.(); } catch (_) {}
+      respond(r.type, r.context, accepted);
       return true;
     },
     openCount() { return open.size; },

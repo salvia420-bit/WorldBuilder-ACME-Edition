@@ -807,6 +807,15 @@ await check("dispose: idempotent; every hook handed back; ticks after dispose do
   layer.options.set("EnableNavigation", true, { source: "ui" });
   layer.nav.load({ routeType: 1, points: [{ type: 0, ew: 41.5, ns: 33.5, z: 0 }] });
   assert.equal(bot.unwedge.allowEscalation(), false, "VT nav owns a live route ⇒ no recall/@teleloc");
+  assert.equal(bot.kernel.aux.policy.staminaToHealth(), true);
+  layer.options.set("StaminaToHealthAt", 42);
+  layer.options.set("StaminaToHealthMinStamina", 21);
+  layer.options.set("StaminaToHealthOn", false);
+  assert.equal(bot.kernel.aux.policy.staminaToHealth(), false);
+  layer.options.set("StaminaToHealthOn", true);
+  assert.equal(bot.kernel.aux.policy.staminaToHealth(), true);
+  assert.equal(layer.options.getValue("EmergencyHP"), 42);
+  assert.equal(layer.options.getValue("EmergencyStamFloor"), 21);
 
   layer.dispose();
   layer.dispose();
@@ -818,6 +827,7 @@ await check("dispose: idempotent; every hook handed back; ticks after dispose do
   assert.deepEqual(bot.kernel.aux.slots, []);
   assert.deepEqual(bot.kernel.aux.idleHooks, []);
   assert.equal(bot.kernel.aux.policy.boostLoot(), false);
+  assert.equal(bot.kernel.aux.policy.staminaToHealth, undefined);
   assert.equal(bot.kernel.aux.policy.pinnedFirst, undefined, "pinnedFirst handed back on dispose");
   assert.equal(bot.unwedge.allowEscalation, null);
   W.calls.length = 0;

@@ -103,6 +103,8 @@ const EXCLUDE_MS = 10 * 60_000;
 const CAST_ATTRIBUTION_MS = 10_000; // a refusal this soon after our cast is ours
 const SWAP_GATE_MS = 3000; // ≥ 3 s between swaps (REF WeaponSwapGate)
 const SWAP_FAIL_HOLD_MS = 30_000;
+const BUSY_RETRY_MS = 1500;
+const MAX_BUSY_REFUNDS = 6;
 const STANCE_RETRY_MS = 3000;
 const STANCE_WAIT_MS = 6000;
 const RING_REFUSED_HOLD_MS = 10 * 60_000;
@@ -177,6 +179,7 @@ export class AttackPlanner {
     this._lastPlan = null;
     this._ringRefusedUntil = 0;
     this._swap = null; // { op: "wield"|"unwield", item, at, purpose }
+    this._busyWields = new Map(); // item -> { refunds, retryAt }
     this._failedItems = new Map(); // guid -> untilMs
     this._stance = null; // { want, since, lastAt }
     this._warned = new Set();
@@ -203,6 +206,14 @@ export class AttackPlanner {
       on("castLine", (sig) => this._onCastLine(sig));
       on("useFailed", (sig) => this._onUseFailed(sig));
       on("equip", (sig) => this._onEquip(sig));
+      on("portalOut", () => {
+        this._failedItems.clear();
+        this._busyWields.clear();
+        if (this._swap) this._call("releaseItemAction", LOADOUT_OWNER);
+        this._swap = null;
+        this._stance = null;
+        this._perSeq().wielded = undefined;
+      });
     }
     if (this.spells && typeof this.spells.isLoaded === "function" && !this.spells.isLoaded()) this._kickLoad();
   }
@@ -781,6 +792,11 @@ export class AttackPlanner {
   }
 
   _onUseFailed(sig) {
+    const swap = this._swap;
+    if (swap?.op === "wield" && sig?.code === 0x1d && this.now() - swap.at < SWAP_GATE_MS) {
+      this._onEquip({ item: swap.item, failed: true, code: sig.code });
+      return;
+    }
     const last = this._last;
     if (!last || last.resolved) return;
     const t = this.now();
@@ -809,12 +825,23 @@ export class AttackPlanner {
   _onEquip(sig) {
     const s = this._swap;
     if (!s || !sig) return;
-    if ((Number(sig.item) >>> 0) !== s.item) return;
+    if ((Number(sig.item) >>> 0) !== s.item || s.done) return;
+    // RynthAi WeaponSwapTracker.Busy. ACE may send both a busy UseDone
+    // and SaveFailed(0) for one wield. Charge at most one refund per send.
+    s.done = true;
+    if (s.op === "wield" && sig.failed && (sig.code === 0x1d || sig.code === 0)) {
+      const refunds = this._busyWields.get(s.item)?.refunds ?? 0;
+      if (refunds < MAX_BUSY_REFUNDS) {
+        this._busyWields.set(s.item, { refunds: refunds + 1, retryAt: this.now() + BUSY_RETRY_MS });
+        s.purpose = null; // no stance switch until the new item is equipped
+        return;
+      }
+    }
+    this._busyWields.delete(s.item);
     if (sig.failed) {
       this._failedItems.set(s.item, this.now() + SWAP_FAIL_HOLD_MS);
       this._warnOnce(`swapfail:${s.item}`, `${s.op} of ${s.item.toString(16)} failed (code ${sig.code ?? "?"}) — not retried for 30 s`);
     }
-    s.done = true;
   }
 
   _itemOk(guid, now) {
@@ -1012,11 +1039,13 @@ export class AttackPlanner {
 
   _issue(action, t) {
     if (!this._itemOk(action.item, t)) return "ok";
+    const retry = action.op === "wield" && this._busyWields.get(action.item);
+    if (retry && t < retry.retryAt) return "busy";
     const h = this.host;
     if (h && typeof h.tryClaimItemAction === "function") {
       let claimed = false;
       try {
-        claimed = h.tryClaimItemAction(LOADOUT_OWNER, { minIntervalMs: SWAP_GATE_MS });
+        claimed = h.tryClaimItemAction(LOADOUT_OWNER, { minIntervalMs: retry ? BUSY_RETRY_MS : SWAP_GATE_MS });
       } catch (_) {
         claimed = false;
       }

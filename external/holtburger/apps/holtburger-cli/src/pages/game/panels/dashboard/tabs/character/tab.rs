@@ -165,7 +165,12 @@ fn get_selection_at_index(data: &GameData, index: usize) -> Option<CharacterSele
     let lines = get_char_tab_lines(data);
     lines.get(index).map(|line| match line {
         CharTabLine::Enchantment(e) | CharTabLine::Miscellaneous(e) => {
-            CharacterSelection::Enchantment(*e)
+            let raw = data.player_enchantments.iter().find(|sample| {
+                holtburger_world::enchantments::EnchantmentKey::from(*sample) == e.key()
+            });
+            raw.copied()
+                .map(CharacterSelection::Enchantment)
+                .unwrap_or(CharacterSelection::None)
         }
         CharTabLine::Stat {
             stat_type: Some(st),

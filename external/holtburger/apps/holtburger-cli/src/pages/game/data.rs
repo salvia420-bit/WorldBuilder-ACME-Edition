@@ -265,6 +265,8 @@ pub struct GameData {
     pub player_guid: Option<Guid>,
     /// Info about level, luminance, and XP.
     pub level_info: Option<CharacterLevelInfo>,
+    pub character_info: Option<Arc<holtburger_world::player::character_info::CharacterInfo>>,
+    pub enchantment_rules: Arc<holtburger_world::enchantments::EnchantmentRules>,
     /// Base and current values for Strength, Endurance, etc.
     pub attributes: HashMap<AttributeType, Attribute>,
     /// Health, Stamina, and Mana values.
@@ -327,6 +329,8 @@ impl Default for GameData {
             account_name: String::new(),
             player_guid: None,
             level_info: None,
+            character_info: None,
+            enchantment_rules: Arc::default(),
             attributes: HashMap::new(),
             vitals: HashMap::new(),
             skills: HashMap::new(),
@@ -396,6 +400,20 @@ impl GameData {
             }
             stack.extend(children);
         }
+    }
+
+    /// This reducer maintains relative times. Resolve all effects against the same clock.
+    pub fn resolved_effects(&self) -> holtburger_world::enchantments::ResolvedEnchantments {
+        let now = std::time::Instant::now();
+        let samples: Vec<_> = self
+            .player_enchantments
+            .iter()
+            .map(|e| holtburger_world::enchantments::EnchantmentObservation {
+                enchantment: *e,
+                received_at: now,
+            })
+            .collect();
+        holtburger_world::enchantments::resolve_enchantments(&samples, &self.enchantment_rules, now)
     }
 
     pub fn spell_catalog(&self) -> Option<Arc<SpellCatalog>> {

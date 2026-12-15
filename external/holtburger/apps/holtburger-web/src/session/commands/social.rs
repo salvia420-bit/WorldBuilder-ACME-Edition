@@ -144,6 +144,28 @@ pub(super) async fn handle(ctx: &mut LoopCtx, cmd: SessionCommand) -> LoopFlow {
                  low=0x{cmd_u16:04X} style=PreserveServer",
             ));
         }
+        SessionCommand::TellNpc { target, message } => {
+            use holtburger_protocol::messages::chat::actions::TalkDirectActionData;
+            let action = GameAction::TalkDirect(Box::new(TalkDirectActionData { target, message }));
+            send_or_disconnect!(
+                queued_events, e, send_ordered!(movement, session, action),
+                "recv_loop: send_action(TalkDirect): {e}", "talk_direct: {e}", LoopFlow::Exit
+            );
+        }
+        SessionCommand::CorpseConsent { player_name, grant } => {
+            use holtburger_protocol::messages::player::actions::{
+                AddPlayerPermissionActionData, RemovePlayerPermissionActionData,
+            };
+            let action = if grant {
+                GameAction::AddPlayerPermission(Box::new(AddPlayerPermissionActionData { player_name }))
+            } else {
+                GameAction::RemovePlayerPermission(Box::new(RemovePlayerPermissionActionData { player_name }))
+            };
+            send_or_disconnect!(
+                queued_events, e, send_ordered!(movement, session, action),
+                "recv_loop: corpse consent: {e}", "corpse_consent: {e}", LoopFlow::Exit
+            );
+        }
         SessionCommand::SendTell { target, message } => {
             use holtburger_protocol::messages::chat::actions::TellActionData;
             let action = GameAction::Tell(Box::new(TellActionData {

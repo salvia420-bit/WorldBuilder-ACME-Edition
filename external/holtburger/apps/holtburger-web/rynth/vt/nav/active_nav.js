@@ -3,7 +3,7 @@
 // One loaded route (RouteState) + the active waypoint's executor, driven as a
 // KERNEL SLOT ("Navigate") instead of a mover: the kernel keeps running while
 // a VT route is walked, so Vitals/Combat/Loot/Buffing preempt navigation and
-// it resumes at the same waypoint (VTank: nav is the lowest-priority activity,
+// it can resume on the nearest leg after moving (VTank: nav is the lowest-priority activity,
 // U3 §0 / U7b §5.1). With BoostNavPriority the slot ranks before Combat
 // (gentle: yields when attacked; BoostNavStrict: before pinned Combat too) but
 // never before buffing (D39).
@@ -38,6 +38,7 @@
 //
 // Never throws: public commands return {ok, …}; the slot tick is wrapped.
 
+import { indoorWalkLengths } from "../../indoor_walk.js";
 import { portalSpaceActive } from "../../portal_gate.js";
 import { legToNavPoint, RECALL_SPELL_NAMES } from "../../nav_file.js";
 import {
@@ -53,6 +54,8 @@ import {
   normalizeFollowTarget,
   startIndex,
   nearestPointIndex,
+  nearestOnFoot,
+  rejoinIndex,
   isEmpty as routeIsEmpty,
   advance as routeAdvance,
   skipDense,
@@ -336,6 +339,7 @@ export class ActiveNav {
 
   // ── route edits ─────────────────────────────────────────────────────────
   _replaceRoute(r) {
+    this._pauseAnchor = null;
     this._cancelLeg();
     this._stopFollow();
     this._resetExec();
@@ -367,7 +371,10 @@ export class ActiveNav {
       if (r.points.length < pts.length) {
         warnings.push(`${pts.length - r.points.length} waypoint(s) of unknown type or with a non-numeric position dropped`);
       }
-      r.activeIndex = startIndex(r, posWorld(this._pose()));
+      if (this._opt("NavResumeNearest", true) && r.routeType !== ROUTE.Once && r.routeType !== ROUTE.Follow) {
+        const pose = this._pose();
+        r.activeIndex = startIndex(r, posWorld(pose), indoorWalkLengths(this.host, pose));
+      }
       this._replaceRoute(r);
       this.log(
         `loaded ${r.name ? `"${r.name}"` : "route"} (${ROUTE_NAMES[r.routeType]}, ${r.points.length} points${
@@ -841,6 +848,11 @@ export class ActiveNav {
    *  The executor's budget clock stops until it next runs (_resumeClock). */
   yield(reason) {
     try {
+      const r = this.state.route;
+      if (!this._pauseAnchor && r.routeType !== ROUTE.Follow && r.points[r.activeIndex]?.type === POINT.Point) {
+        const here = posWorld(this._pose());
+        if (here) this._pauseAnchor = { here, point: r.points[r.activeIndex] };
+      }
       this._yieldedTo = reason == null ? "other" : String(reason);
       const mem = this.state.exec && this.state.exec.mem;
       if (mem && typeof mem === "object" && !Number.isFinite(mem.awayAt)) mem.awayAt = this.now();
@@ -948,6 +960,20 @@ export class ActiveNav {
     if (st.route.routeType === ROUTE.Follow) {
       this._tickFollow(now);
       return;
+    }
+    const anchor = this._pauseAnchor;
+    this._pauseAnchor = null;
+    const r = st.route;
+    if (anchor && anchor.point === r.points[r.activeIndex] && this._opt("NavResumeNearest", true)) {
+      const here = posWorld(this._pose());
+      const moved = here && Math.hypot(here.wx - anchor.here.wx, here.wy - anchor.here.wy);
+      if (moved >= 10 && moved <= 400) {
+        const i = rejoinIndex(r, here, indoorWalkLengths(this.host, this._pose()));
+        if (i !== r.activeIndex) {
+          this._resetExec();
+          st.route = { ...r, activeIndex: i };
+        }
+      }
     }
     const exec = this._ensureExec();
     if (!exec) return;
@@ -1106,13 +1132,15 @@ export class ActiveNav {
     if (!ext) return;
     if (!w) return; // keep the flag until a pose exists
     this._extTeleport = false;
+    this._pauseAnchor = null;
     if (this._teleportExpected()) return;
     const r = this.state.route;
     if (r.routeType !== ROUTE.Circular && r.routeType !== ROUTE.Linear) {
       this.log(`external teleport: ${ROUTE_NAMES[r.routeType] || "the"} route holds its ${r.routeType === ROUTE.Follow ? "target" : "waypoint"}`);
       return;
     }
-    const i = nearestPointIndex(r, w);
+    const byWalk = nearestOnFoot(r, w, indoorWalkLengths(this.host, this._pose()));
+    const i = byWalk < 0 ? nearestPointIndex(r, w) : byWalk;
     if (i >= 0 && i !== r.activeIndex) {
       this._cancelLeg();
       this._resetExec();

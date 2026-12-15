@@ -229,10 +229,76 @@ export function nearestPointIndex(route, poseWorld) {
   return best;
 }
 
+// RynthSuite NavigationEngine.RepickNearestWaypoint / PassedToward.
+// Compare the two adjoining segments so a passed waypoint never pulls us
+// backwards. Once routes cannot rewind or jump over an action.
+export function rejoinIndex(route, here, walk = null) {
+  const { points, activeIndex: current, routeType } = route;
+  const n = points.length;
+  const at = i => points[i]?.type === POINT.Point ? pointWorld(points[i]) : null;
+  if (!here || route.finished || routeType === ROUTE.Follow || !at(current)) return current;
+  const once = routeType === ROUTE.Once;
+  const onFoot = nearestOnFoot(route, here, walk);
+  if (onFoot >= 0) return onFoot;
+  let best = current, distance = Infinity;
+  for (let i = once ? current : 0; i < n; ++i) {
+    const p = at(i);
+    if (!p) {
+      if (once) break;
+      continue;
+    }
+    const d = dist2(p, here);
+    if (d < distance) { best = i; distance = d; }
+  }
+  const step = routeType === ROUTE.Linear ? route.linearDir : 1;
+  const neighbour = offset => routeType === ROUTE.Circular ? (best + offset + n) % n : best + offset;
+  const a = at(best);
+  const legDistance = b => {
+    if (!b) return distance;
+    const dx = b.wx - a.wx, dy = b.wy - a.wy;
+    const lengthSq = dx * dx + dy * dy;
+    if (!lengthSq) return distance;
+    const t = ((here.wx - a.wx) * dx + (here.wy - a.wy) * dy) / lengthSq;
+    const u = Math.max(0, Math.min(t, 1));
+    return Math.hypot(here.wx - a.wx - u * dx, here.wy - a.wy - u * dy);
+  };
+  const next = neighbour(step);
+  return legDistance(at(next)) < legDistance(at(neighbour(-step))) - 1e-7 ? next : best;
+}
+
+// Compare the five nearest plain waypoints plus the current one. Exclude
+// the rest of a Once route beyond its first unexecuted action.
+export function nearestOnFoot(route, here, walk) {
+  if (!here || !walk || route.routeType === ROUTE.Follow) return -1;
+  const once = route.routeType === ROUTE.Once;
+  const candidates = [];
+  for (let i = once ? route.activeIndex : 0; i < route.points.length; i++) {
+    const p = route.points[i];
+    if (p.type !== POINT.Point) {
+      if (once) break;
+      continue;
+    }
+    const point = pointWorld(p);
+    if (point) candidates.push({ i, point, distance: dist2(point, here) });
+  }
+  candidates.sort((a,b) => a.distance - b.distance);
+  const close = candidates.slice(0, 5);
+  const current = candidates.find(c => c.i === route.activeIndex);
+  if (current && !close.includes(current)) close.push(current);
+  let best = -1, length = Infinity;
+  for (const c of close) {
+    const d = walk(c.point);
+    if (Number.isFinite(d) && d >= 0 && d < length) { length = d; best = c.i; }
+  }
+  return best;
+}
+
 /** Start index on load: 0 for Once/Follow, else the nearest Point (0 if none). */
-export function startIndex(route, poseWorld) {
+export function startIndex(route, poseWorld, walk = null) {
   if (!route || !route.points.length) return 0;
   if (route.routeType === ROUTE.Once || route.routeType === ROUTE.Follow) return 0;
+  const foot = nearestOnFoot(route, poseWorld, walk);
+  if (foot >= 0) return foot;
   const i = nearestPointIndex(route, poseWorld);
   return i >= 0 ? i : 0;
 }

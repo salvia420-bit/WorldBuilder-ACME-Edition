@@ -17,7 +17,7 @@
 //            importmap + SW registration semantics retained.
 //   PART 5 — request arithmetic (STATIC — the RAM-gated browser count is a
 //            separate, labeled measurement): cold shell enumerated from the
-//            artifacts = 8 bare / 9 login / 10 agent-login vs 532 unbundled
+//            artifacts = 8 bare / 9 login / 10 agent-login vs 533 unbundled
 //            (D-12.2 "≈8 cold"; +1 since 2026-10-09: the default-on shard-fetch
 //            worker); warm = 5 no-cache revalidations + 0
 //            immutable re-fetches ("≈1" once pkg is deploy-hashed; the pkg
@@ -399,6 +399,9 @@ console.log("PART 5 — request arithmetic (static; browser count is a separate 
   // 2026-10-31 (round 3 R3-2 HUD diet): + ui/hud_diet.js (ui/hud_scale.js, ui/ac_font.js, plugins/radar.js, plugins/vitals-orbs.js, scene3d/selection_brackets.js, scene3d/index.js) (generator --check: up to date, 469 modules) → 448.
   // 2026-12-13: terrain_paving, heading_tape, precipitation_motion, camera_buildings and graph refresh.
   // gen-modulepreload.mjs --check verifies 527 modules including 21 in app/.
+  // 2026-12-15: /loc adds app/player_location.js. The optional Live API
+  // is imported on first use. Its session and Rynth dependencies stay lazy.
+  check(!mp.some(h => h.startsWith("./live-api/")), "Live API stays out of the startup preload graph");
   const NON_APP_PRELOADS = 506;
   check(mp.length === NON_APP_PRELOADS + appMods, `unbundled modulepreload block == ${NON_APP_PRELOADS} + ${appMods} app/ link elements (got ${mp.length})`);
   // The map and warehouse load on demand. Only count the two boot workers here.
@@ -406,8 +409,8 @@ console.log("PART 5 — request arithmetic (static; browser count is a separate 
   const workersInMp = bootWorkers.filter((name) => mp.includes("./" + WORKER_ENTRIES[name])).length;
   const coldUnbundledBare = 1 + mp.length + 1 + 1 + bootWorkers.length - workersInMp;
   check(
-    coldUnbundledBare === 532,
-    `unbundled cold shell has 532 requests (enumerated ${coldUnbundledBare}, workers preloaded: ${workersInMp})`,
+    coldUnbundledBare === 533,
+    `unbundled cold shell has 533 requests (enumerated ${coldUnbundledBare}, workers preloaded: ${workersInMp})`,
   );
 
   // Warm (bundled): shell/* immutable => 0 refetches; the no-cache revalidate

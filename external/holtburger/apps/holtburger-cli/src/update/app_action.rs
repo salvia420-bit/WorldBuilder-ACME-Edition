@@ -40,20 +40,25 @@ impl AppState {
                 commands: cmds,
                 ..UpdateResult::default()
             },
-            AppAction::TransitionToGame {
-                guid,
-                name,
-                account,
-            } => {
+            AppAction::TransitionToGame { guid, name } => {
                 log::info!(
                     "Page transition: Selection -> Game (character: 0x{:08X}, name: {})",
                     guid,
                     name
                 );
-                let mut game =
-                    GameState::new_with_account(guid, name, account, self.world_name.clone());
+                let mut game = GameState::new_with_account(
+                    guid,
+                    name,
+                    self.account_name.clone(),
+                    self.world_name.clone(),
+                );
                 game.chat.chat_log = self.chat_log.take();
                 game.data.spell_catalog = self.spell_catalog.clone();
+                if let Some(catalog) = &self.spell_catalog {
+                    game.data.enchantment_rules = std::sync::Arc::new(
+                        holtburger_world::enchantments::EnchantmentRules::from_catalog(catalog),
+                    );
+                }
                 game.data.skill_table = self.skill_table.clone();
                 game.script.host_config = self.script_host_config.clone();
                 let queued_script_startup = self.queued_script_startup.take();
@@ -111,8 +116,6 @@ mod tests {
 
         let mut app_state = AppState {
             account_name: "account".to_string(),
-            account_password: "password".to_string(),
-            character_preference: None,
             chat_log,
             page: Page::Selection(Box::default()),
             client_state: ClientState::Connected,
@@ -126,6 +129,7 @@ mod tests {
             quit_on_disconnect: false,
             disconnect_reason: None,
             pending_exit_message: None,
+            exit_confirmation_open: false,
             queued_script_startup: None,
             script_host_config: ScriptHostConfig::default(),
         };
@@ -133,7 +137,6 @@ mod tests {
         let _ = app_state.reduce_app_action(AppAction::TransitionToGame {
             guid: Guid(0x50000001),
             name: "Player".to_string(),
-            account: "account".to_string(),
         });
 
         match &app_state.page {
@@ -152,8 +155,6 @@ mod tests {
     fn transition_to_game_sends_character_enter_world_from_game_page() {
         let mut app_state = AppState {
             account_name: "account".to_string(),
-            account_password: "password".to_string(),
-            character_preference: None,
             chat_log: None,
             page: Page::Selection(Box::default()),
             client_state: ClientState::Connected,
@@ -167,6 +168,7 @@ mod tests {
             quit_on_disconnect: false,
             disconnect_reason: None,
             pending_exit_message: None,
+            exit_confirmation_open: false,
             queued_script_startup: None,
             script_host_config: ScriptHostConfig::default(),
         };
@@ -174,7 +176,6 @@ mod tests {
         let result = app_state.reduce_app_action(AppAction::TransitionToGame {
             guid: Guid(0x50000001),
             name: "Player".to_string(),
-            account: "account".to_string(),
         });
 
         assert!(matches!(
@@ -188,8 +189,6 @@ mod tests {
     fn sequence_preserves_unhandled_inner_actions_for_app_level_draining() {
         let mut app_state = AppState {
             account_name: "account".to_string(),
-            account_password: "password".to_string(),
-            character_preference: None,
             chat_log: None,
             page: Page::Game(Box::new(GameState::new(
                 Guid(0x50000001),
@@ -207,6 +206,7 @@ mod tests {
             quit_on_disconnect: false,
             disconnect_reason: None,
             pending_exit_message: None,
+            exit_confirmation_open: false,
             queued_script_startup: None,
             script_host_config: ScriptHostConfig::default(),
         };
@@ -216,7 +216,6 @@ mod tests {
                 actions: vec![AppAction::TransitionToGame {
                     guid: Guid(0x50000002),
                     name: "New Player".to_string(),
-                    account: "account".to_string(),
                 }],
             }],
             commands: vec![],
@@ -235,8 +234,6 @@ mod tests {
     fn app_level_send_commands_bubble_through_game_page() {
         let mut app_state = AppState {
             account_name: "account".to_string(),
-            account_password: "password".to_string(),
-            character_preference: None,
             chat_log: None,
             page: Page::Game(Box::new(GameState::new(
                 Guid(0x50000001),
@@ -254,6 +251,7 @@ mod tests {
             quit_on_disconnect: false,
             disconnect_reason: None,
             pending_exit_message: None,
+            exit_confirmation_open: false,
             queued_script_startup: None,
             script_host_config: ScriptHostConfig::default(),
         };
@@ -272,8 +270,6 @@ mod tests {
     fn app_level_transition_to_game_bubble_through_game_page() {
         let mut app_state = AppState {
             account_name: "account".to_string(),
-            account_password: "password".to_string(),
-            character_preference: None,
             chat_log: None,
             page: Page::Game(Box::new(GameState::new(
                 Guid(0x50000001),
@@ -291,6 +287,7 @@ mod tests {
             quit_on_disconnect: false,
             disconnect_reason: None,
             pending_exit_message: None,
+            exit_confirmation_open: false,
             queued_script_startup: None,
             script_host_config: ScriptHostConfig::default(),
         };
@@ -298,7 +295,6 @@ mod tests {
         let _ = app_state.reduce_app_action(AppAction::TransitionToGame {
             guid: Guid(0x50000002),
             name: "New Player".to_string(),
-            account: "account".to_string(),
         });
 
         match &app_state.page {
@@ -313,8 +309,6 @@ mod tests {
     fn transition_to_game_transfers_queued_script_startup() {
         let mut app_state = AppState {
             account_name: "account".to_string(),
-            account_password: "password".to_string(),
-            character_preference: None,
             chat_log: None,
             page: Page::Selection(Box::default()),
             client_state: ClientState::Connected,
@@ -328,6 +322,7 @@ mod tests {
             quit_on_disconnect: false,
             disconnect_reason: None,
             pending_exit_message: None,
+            exit_confirmation_open: false,
             queued_script_startup: Some(crate::state::QueuedScriptStartup::new(
                 "fighter",
                 "pick up loot",
@@ -338,7 +333,6 @@ mod tests {
         let _ = app_state.reduce_app_action(AppAction::TransitionToGame {
             guid: Guid(0x50000003),
             name: "Queued Player".to_string(),
-            account: "account".to_string(),
         });
 
         match &app_state.page {

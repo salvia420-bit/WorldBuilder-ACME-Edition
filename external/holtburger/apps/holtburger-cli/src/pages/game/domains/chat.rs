@@ -141,7 +141,7 @@ mod tests {
         assert!(matches!(
             &result.actions[0],
             AppAction::Log { chat_tags, message }
-                if *chat_tags == ChatMessageTags::error() && message == "You don't have all the components."
+                if *chat_tags == ChatMessageTags::error() && message == "You don't have all the components for this spell."
         ));
     }
 

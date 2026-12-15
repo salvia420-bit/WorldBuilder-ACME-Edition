@@ -503,12 +503,18 @@ function onSalvageResult(detail) {
 // R12: the destructive send-ladder, only after the confirm modal returns
 // "confirm". gmSalvageUI::Salvage then flushes the list and keeps the
 // window open for the next batch.
-function commitSalvage(tool, itemGuids) {
+async function commitSalvage(tool, itemGuids, handle) {
   const client = state.client ?? window.__pluginClient ?? null;
-  const handle = window.__sessionHandle ?? null;
   let sent = false;
   try {
-    if (typeof client?.player?.salvageItems === "function") {
+    if (typeof handle?.liveSalvage === "function") {
+      const outcome = JSON.parse(await handle.liveSalvage(tool, Uint32Array.from(itemGuids), true, true));
+      if (outcome.kind !== "dispatched") {
+        state.win?.toast(outcome.reason ?? "The salvage batch changed. Review the items again.", "err");
+        return;
+      }
+      sent = true;
+    } else if (typeof client?.player?.salvageItems === "function") {
       client.player.salvageItems(tool, itemGuids);
       sent = true;
     } else if (typeof handle?.createTinkeringTool === "function") {
@@ -539,18 +545,34 @@ function commitSalvage(tool, itemGuids) {
   state.win?.toast("Salvaging…");
 }
 
-function fireSalvage() {
-  if (state.items.length === 0 || !state.toolGuid) return;
+async function fireSalvage() {
+  if (state.awaitingConfirm || state.items.length === 0 || !state.toolGuid) return;
   const tool = state.toolGuid >>> 0;
   const items = state.items.map((it) => ({ guid: it.guid >>> 0, label: it.label || objectDisplayName(it.guid) }));
-  state.awaitingConfirm = true;
+  const handle = window.__sessionHandle;
+  const approval = { tool, handle, ids: items.map(i => i.guid) };
+  state.awaitingConfirm = approval;
   try {
+    let bags;
+    if (typeof handle?.liveSalvage === "function") {
+      const review = JSON.parse(await handle.liveSalvage(tool, Uint32Array.from(approval.ids), false, true));
+      if (state.awaitingConfirm !== approval) return;
+      if (review.kind !== "ready") {
+        state.awaitingConfirm = false;
+        if (review.kind === "pending-details") {
+          for (const id of review.items) handle.requestAppraisal?.(id);
+        }
+        state.win?.toast(review.reason ?? "Requesting item details. Review again after appraisal.", "err");
+        return;
+      }
+      bags = review.bags;
+    }
     window.dispatchEvent(new CustomEvent("hb:salvage-confirm-request", {
-      detail: { toolGuid: tool, toolLabel: objectDisplayName(tool, "salvaging tool"), items },
+      detail: { toolGuid: tool, toolLabel: objectDisplayName(tool, "salvaging tool"), items, bags },
     }));
-  } catch (_) {
+  } catch (error) {
     state.awaitingConfirm = false;
-    commitSalvage(tool, items.map((i) => i.guid));
+    state.win?.toast(error?.message ?? "Unable to review the salvage batch.", "err");
   }
 }
 
@@ -624,13 +646,19 @@ export function mount(ctx) {
   // R12: commit only after the salvage-confirm bus returns "confirm".
   function onConfirmResult(ev) {
     const d = ev?.detail ?? {};
-    if (!state.awaitingConfirm) return;
+    const approval = state.awaitingConfirm;
+    if (!approval) return;
     state.awaitingConfirm = false;
     if (d.kind !== "confirm") return;
     const items = (Array.isArray(d.items) ? d.items : [])
       .map((it) => (it.guid >>> 0)).filter(Boolean);
-    if (!items.length || !(d.toolGuid >>> 0)) return;
-    commitSalvage(d.toolGuid >>> 0, items);
+    if (approval.handle !== window.__sessionHandle || approval.tool !== (d.toolGuid >>> 0) ||
+        approval.tool !== state.toolGuid || items.length !== approval.ids.length || state.items.length !== items.length ||
+        items.some((id, i) => id !== approval.ids[i] || id !== state.items[i].guid)) {
+      state.win?.toast("The salvage list changed. Review the items again.", "err");
+      return;
+    }
+    void commitSalvage(approval.tool, items, approval.handle);
   }
   window.addEventListener("hb:salvage-confirm-result", onConfirmResult);
 

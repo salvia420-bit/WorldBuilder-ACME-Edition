@@ -284,10 +284,8 @@ const ATTR_ICONS = {
 };
 const VITAL_ICONS = { 1: "0x06004C3B", 3: "0x06004C3C", 5: "0x06004C3D" };
 
-// CharacterTitle display names (ACE CharacterTitle enum 0..30, spelled
-// as the client's CharacterTitle StringTable 0x2300000E shows them).
-// Ids past this range fall back to "Title #N" until the string table is
-// wired (the DAT keys titles by hashed enum name).
+// The session resolves the complete retail title table. Keep common names
+// available before a session is established and for older WASM builds.
 const TITLE_NAMES = {
   1: "Adventurer", 2: "Archer", 3: "Blademaster", 4: "Enchanter",
   5: "Life Mage", 6: "Sorcerer", 7: "Vagabond", 8: "Warrior",
@@ -299,9 +297,9 @@ const TITLE_NAMES = {
   26: "Bookbinder", 27: "Brawler", 28: "Butcher of the North", 29: "Cabalist",
   30: "Carpenter",
 };
-function titleName(id) {
+export function titleName(id) {
   if (!id) return "";
-  return TITLE_NAMES[id] ?? `Title #${id}`;
+  return globalThis.window?.__sessionHandle?.titleName?.(id) ?? TITLE_NAMES[id] ?? `Title #${id}`;
 }
 
 function toArray(a) {

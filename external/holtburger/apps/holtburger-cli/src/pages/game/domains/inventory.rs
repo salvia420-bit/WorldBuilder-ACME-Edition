@@ -42,11 +42,26 @@ pub(super) fn reduce_action(state: &mut GameState, action: AppAction) -> UpdateR
             ust_guid,
             item_guids,
         } => {
-            if !item_guids.is_empty() {
-                result.commands.push(ClientCommand::SalvageItemsWith {
-                    tool: ust_guid,
-                    items: item_guids,
-                });
+            use holtburger_world::crafting::salvage::SalvageEvaluation;
+            match state.data.review_salvage(ust_guid, &item_guids) {
+                SalvageEvaluation::Ready { review, .. } => {
+                    result
+                        .commands
+                        .push(ClientCommand::ReviewedSalvage(Box::new(review)));
+                }
+                SalvageEvaluation::PendingDetails { items, .. } => {
+                    result
+                        .commands
+                        .extend(items.into_iter().map(ClientCommand::Identify));
+                    return result;
+                }
+                SalvageEvaluation::Rejected { reason } => {
+                    result.actions.push(AppAction::Log {
+                        chat_tags: ChatMessageTags::warning(),
+                        message: reason,
+                    });
+                    return result;
+                }
             }
             result.actions.push(AppAction::Notification {
                 notification: AppNotification::ActiveInteractionChanged { interaction: None },

@@ -1138,6 +1138,21 @@ await check("portal space holds every executor (no leg, no use, no cast)", async
   await env.tick();
   assert.equal(env.follows.length, 1);
 });
+await check("NavResumeNearest rejoins a passed leg after displacement and respects Once actions", async () => {
+  for (const enabled of [true, false]) {
+    const env = await makeEnv({ options: fakeOptions({ NavResumeNearest: enabled }) });
+    env.nav.load({ routeType: ROUTE.Once, points: [P(10), P(40), P(70), { type: POINT.Chat, ns: 0, ew: 0, chat: "checkpoint" }, P(100)] });
+    await env.tick();
+    env.nav.slot.onLeave("Combat");
+    env.world.setPoseRel(45);
+    await env.tick(4000);
+    assert.equal(env.nav.route().activeIndex, enabled ? 2 : 0);
+    env.nav.slot.onLeave("Loot");
+    env.world.setPoseRel(96);
+    await env.tick(4000);
+    assert.equal(env.nav.route().activeIndex, enabled ? 2 : 0);
+  }
+});
 await check("slot.onLeave keeps the index and cancels only our leg; re-selection re-issues", async () => {
   const env = await makeEnv();
   env.nav.load({ routeType: ROUTE.Circular, points: [P(0), P(40), P(80)] });

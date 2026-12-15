@@ -88,6 +88,7 @@ const CAPABILITY_CANDIDATES = {
   GetTargetHealthFraction: ["objectHealthFraction"],
   GetObjectIntProperty: ["objectIntProperty"],
   GetObjectQuadProperty: ["objectInt64Property"],
+  GetIndoorCells: ["liveCellGeometry"],
   GetObjectBoolProperty: ["objectBoolProperty"],
   GetObjectDoubleProperty: ["objectFloatProperty"],
   GetObjectStringProperty: ["objectStringProperty"],
@@ -1162,6 +1163,9 @@ export class RynthWebHost {
   }
   TryGetObjectQuadProperty(guid, stype) {
     return this._live("GetObjectQuadProperty", guid, stype);
+  }
+  TryGetIndoorCells(id) {
+    return this._live("GetIndoorCells", id >>> 0);
   }
   TryGetObjectBoolProperty(guid, stype) {
     return this._live("GetObjectBoolProperty", guid, stype);

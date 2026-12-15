@@ -269,6 +269,7 @@ pub enum ClientViewEvent {
         vitae: f32,
     },
     PlayerLevelInfoUpdated {
+        character_info: Arc<holtburger_world::player::character_info::CharacterInfo>,
         level_info: CharacterLevelInfo,
     },
     PlayerVitalsUpdated {
@@ -449,8 +450,18 @@ pub enum ClientViewEvent {
     Disconnected,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RestPosture {
+    Standing = 0x10000094,
+    Crouching,
+    Sitting,
+    Lying,
+}
+
 #[derive(Debug, Clone)]
 pub enum ClientCommand {
+    Rest(RestPosture),
     Login(String),
     SelectCharacter(Guid),
     SendCharacterEnterWorld {
@@ -475,6 +486,9 @@ pub enum ClientCommand {
     Emote(String),
     SoulEmote(String),
     RecallLifestone,
+    RecallHouse,
+    RecallAllegianceHometown,
+    TeleportToPkArena,
     TeleportToPklArena,
     TeleportToMarketplace,
     RecallAllegianceHousing,
@@ -581,6 +595,7 @@ pub enum ClientCommand {
         item: Guid,
         target: Guid,
     },
+    ReviewedSalvage(Box<holtburger_world::crafting::salvage::SalvageReview>),
     SalvageItemsWith {
         tool: Guid,
         items: Vec<Guid>,

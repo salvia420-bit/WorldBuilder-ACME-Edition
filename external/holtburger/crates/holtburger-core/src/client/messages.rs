@@ -1001,7 +1001,7 @@ mod tests {
             if matches!(
                 event,
                 ClientViewEvent::PlayerLevelInfoUpdated {
-                    level_info: CharacterLevelInfo { level: 23, .. }
+                    level_info: CharacterLevelInfo { level: 23, .. }, ..
                 }
             ) {
                 saw_level_info = true;

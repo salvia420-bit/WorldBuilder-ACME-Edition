@@ -14,12 +14,18 @@ use serde::{Deserialize, Serialize};
 pub struct CoreVendorItem {
     pub guid: Guid,
     pub wcid: u32,
+    #[serde(default)]
+    pub public_flags: holtburger_common::properties::ObjectDescriptionFlag,
+    #[serde(default)]
+    pub public_workmanship: Option<f32>,
     pub vendor_supply: Option<u32>,
     pub properties: WorldObjectProperties,
     pub armor_profile: Option<ArmorProfile>,
     pub creature_profile: Option<CreatureProfile>,
     pub weapon_profile: Option<WeaponProfile>,
     pub hook_profile: Option<HookProfile>,
+    #[serde(default)]
+    pub inspection_supplement: Option<crate::inspection::InspectionSupplement>,
     pub armor_levels: Option<ArmorLevels>,
     pub spell_book: Vec<u32>,
     pub armor_highlight: Option<u16>,
@@ -52,12 +58,15 @@ impl CoreVendorItem {
         Self {
             guid: item.description.guid,
             wcid: item.description.wcid,
+            public_flags: item.description.obj_desc_flags,
+            public_workmanship: item.description.workmanship,
             vendor_supply: decode_vendor_item_supply(item.packed_stack_size),
             properties,
             armor_profile: None,
             creature_profile: None,
             weapon_profile: None,
             hook_profile: None,
+            inspection_supplement: None,
             armor_levels: None,
             spell_book: Vec::new(),
             armor_highlight: None,
@@ -81,6 +90,7 @@ impl CoreVendorItem {
                 creature_profile: &mut self.creature_profile,
                 weapon_profile: &mut self.weapon_profile,
                 hook_profile: &mut self.hook_profile,
+                inspection_supplement: &mut self.inspection_supplement,
                 armor_levels: &mut self.armor_levels,
                 spell_book: &mut self.spell_book,
                 armor_highlight: &mut self.armor_highlight,

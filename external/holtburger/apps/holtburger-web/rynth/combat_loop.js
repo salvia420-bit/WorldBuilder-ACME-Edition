@@ -177,6 +177,13 @@ const FACE_SETTLE_MS = 140; // P3 — turn-stop -> cast settle (>=1 server tick)
 const FACE_MAX_WAIT_MS = 2500; // P3 — magic facing safety cap
 
 const ITEM_TYPE_CREATURE = 16;
+
+// PropertyInstanceId.PetOwner, including a summon whose owner arrived
+// after its CreateObject and after we locked it.
+export function isPlayerSummon(host, guid) {
+  const owner = host.TryGetObjectInstanceIdProperty?.(guid, 44) >>> 0;
+  return owner >= PLAYER_GUID_MIN && owner <= PLAYER_GUID_MAX;
+}
 const PLAYER_GUID_MIN = 0x50000000;
 const PLAYER_GUID_MAX = 0x5fffffff;
 
@@ -1132,7 +1139,7 @@ export class RynthCombatLoop {
       // when the desc flags haven't streamed yet (webhost.js), matching C#'s
       // `HasObjectIsAttackable` anti-stall guard (CombatManager.cs:610), so a
       // not-yet-described spawn is engaged instead of stared at (combat T4).
-      if (!h.ObjectIsAttackable(g)) continue;
+      if (!h.ObjectIsAttackable(g) || isPlayerSummon(h, g)) continue;
       const hf = h.TryGetTargetHealthFraction(g);
       if (hf === 0) continue; // dead-not-corpse
       const pos = h.TryGetObjectPosition(g);
@@ -1249,7 +1256,7 @@ export class RynthCombatLoop {
       // now fail OPEN on unknown flags — webhost.js ObjectIsAttackable / C# T4).
       const flags = hasFlagsFn ? h._live("GetObjectDescFlags", g) : null;
       let name = h.TryGetObjectName(g) || "";
-      let neverAttack = dist < minD;
+      let neverAttack = dist < minD || isPlayerSummon(h, g);
       if (vt && !isPlayer && itemType === ITEM_TYPE_CREATURE) {
         const v = this._vtCall("scanVerdict", g, dist);
         if (v && v.ignore) neverAttack = true;
@@ -1707,7 +1714,7 @@ export class RynthCombatLoop {
     j.settleUntil = now + FACE_SETTLE_MS;
   }
 
-  tick() {
+  tick(onKill) {
     const h = this.host;
     if (!h.IsPlayerReady()) return;
     this._ensureEventTap();
@@ -1719,6 +1726,12 @@ export class RynthCombatLoop {
     // resumes (and grace-drops it) once the world is back.
     if (this._portalSpace()) {
       this.state = "PORTAL";
+      return;
+    }
+
+    if (this.locked && isPlayerSummon(h, this.locked)) {
+      this._dropLock("player summon");
+      this._nbCtx = null;
       return;
     }
 
@@ -1759,6 +1772,11 @@ export class RynthCombatLoop {
       h.StopStick();
       this._stuckTo = 0;
       this.state = "ACQUIRE"; // re-stick if selection re-locks below
+      // Let Boost Loot reserve the next tick before the same-tick re-lock.
+      if (typeof onKill === "function" && onKill(now)) {
+        this._nbCtx = null;
+        return;
+      }
     }
 
     // A helper's Healer's Heart swap owns the loadout (read before the

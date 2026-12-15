@@ -235,7 +235,7 @@ await check("defaults() reproduce today's literals; every new toggle is off", ()
   // Owner decision 2026-10-19: the rows made live that day take VTank's /
   // RynthAi's defaults — these start ON.
   const vtankOn = ["DoHelp", "UseHealersHeart", "BuffArmorImpen", "ReadUnknownScrolls", "CombineSalvage",
-    "EnableMissileCrafting", "FollowAroundCorners", "EnableFPSLimit"];
+    "EnableMissileCrafting", "FollowAroundCorners", "NavResumeNearest", "StaminaToHealthOn", "EmergencyHealOn", "EnableFPSLimit"];
   for (const k of vtankOn) {
     assert.equal(d[k], true, `${k} starts on (VTank/RynthAi default)`);
     liveToday.add(k);

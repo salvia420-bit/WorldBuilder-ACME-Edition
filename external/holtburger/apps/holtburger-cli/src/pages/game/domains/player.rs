@@ -70,7 +70,11 @@ pub(super) fn reduce_view_event(state: &mut GameState, event: &ClientViewEvent) 
             state.data.vitae = *vitae;
             handled = true;
         }
-        ClientViewEvent::PlayerLevelInfoUpdated { level_info } => {
+        ClientViewEvent::PlayerLevelInfoUpdated {
+            level_info,
+            character_info,
+        } => {
+            state.data.character_info = Some(character_info.clone());
             state.data.level_info = Some(level_info.clone());
             handled = true;
         }

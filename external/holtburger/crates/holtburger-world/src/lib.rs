@@ -7,12 +7,18 @@
 //! - [`handlers`] owns feature-based protocol orchestration that translates decoded messages into
 //!   narrow state mutations plus [`WorldEvent`] emission.
 
+pub mod entity_facts;
+pub mod inspection;
+pub mod item_progression;
+mod progression;
 pub mod assessment;
 pub mod book;
 pub mod bootstrap;
 pub mod context;
 pub mod crafting;
 pub mod damage;
+pub mod enchantments;
+pub mod item_cooldowns;
 pub mod entity;
 pub mod equip;
 pub mod events;
@@ -31,6 +37,7 @@ pub mod spatial;
 pub mod spell;
 pub mod state;
 pub mod stats;
+pub mod stat_breakdown;
 pub mod vendor;
 
 pub use self::state::WorldState;

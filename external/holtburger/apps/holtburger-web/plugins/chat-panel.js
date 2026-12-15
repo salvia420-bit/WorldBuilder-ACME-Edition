@@ -1011,8 +1011,8 @@ export function mount(_ctx) {
   let historyCursor = -1;
   let historyDraft = "";
   function pushHistory(text) {
-    const t = (text ?? "").trim();
-    if (!t) return;
+    const t = text ?? "";
+    if (!t.trim()) return;
     if (history.length === 0 || history[history.length - 1] !== t) {
       history.push(t);
       if (history.length > HISTORY_MAX) history.shift();
@@ -1058,10 +1058,10 @@ export function mount(_ctx) {
   // path (sent, routed, eaten by a plugin hook) and leaves it untouched when
   // the session is not in world or the send threw — that is our "accepted".
   function submit({ fromKeyboard }) {
-    const typed = input.value.trim();
+    const typed = input.value;
     // Retail ChatInterface::HandleEnterKey (acclient.c:288853): Enter on an
     // empty entry just leaves chat mode.
-    if (!typed) { if (fromKeyboard) deactivate(); return; }
+    if (!typed.trim()) { if (fromKeyboard) deactivate(); return; }
     const outgoing = buildOutgoingLine(activeFocus, typed);
     const srcInput = document.getElementById("chat-input");
     const srcForm = document.getElementById("chat-form");

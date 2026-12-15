@@ -116,6 +116,23 @@ await check("advance on an empty route is a no-op", () => {
 });
 
 // ── start index ────────────────────────────────────────────────────────────
+await check("indoor nearest considers five waypoints and the current one without skipping Once actions", () => {
+  const here = world(33, 42);
+  const points = Array.from({length: 8}, (_,i) => pt(33.01 + i * .01, 42));
+  const linear = { ...makeRoute({ routeType: ROUTE.Linear, points }), activeIndex: 7 };
+  const seen = [];
+  const last = pointWorld(linear.points[7]);
+  assert.equal(RM.rejoinIndex(linear, here, target => {
+    seen.push(target);
+    return target.wx === last.wx ? 2 : 100;
+  }), 7);
+  assert.equal(seen.length, 6);
+  assert.equal(startIndex(linear, here, () => null), 0);
+  const once = makeRoute({ routeType: ROUTE.Once, points: [points[0],
+    { type: POINT.Pause, ew: 33.012, ns: 42, z: 0, pauseMs: 100 }, points[1]] });
+  assert.equal(RM.rejoinIndex(once, here, p => -p.wx + 100000), 0);
+});
+
 await check("start index = nearest Point for Circular/Linear; 0 for Once/Follow", () => {
   const pts = [
     { type: POINT.Chat, ew: 0, ns: 0, z: 0, chat: "/vt echo x" },

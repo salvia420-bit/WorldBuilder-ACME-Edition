@@ -130,6 +130,9 @@ const CORPSE_WCID = 21;
 const LOOTED_TTL_MS = 5 * 60_000;
 const OPEN_TIMEOUT_MS = 6000;
 const PICKUP_TIMEOUT_MS = 6000;
+const CORPSE_REFRESH_MS = 500;
+const MERGE_SETTLE_MS = 1000;
+const BOOST_KILL_WAIT_MS = 4000;
 const REACH_M = 4.0;
 // LootScoring finding #1 (netwasm-spike, fixed 2026-07-17): how long an
 // unappraised item may hold the loot head while its Value(19) streams in
@@ -436,9 +439,20 @@ export class RynthLootLoop {
    *  through the last pickup's return animation, Player_Inventory
    *  EnqueuePickupDone, and refuses a read meanwhile); or a corpse whose
    *  description was asked for and may still come. */
+  waitForCorpse(now) {
+    this._killAt = now;
+    return this.awaitingCorpse(now);
+  }
+
+  awaitingCorpse(now) {
+    return this._killAt != null && now - this._killAt < BOOST_KILL_WAIT_MS &&
+      this.enabled && !this._vtOpts()?.onlyRare && !this._packFull() &&
+      now - this._lastBusyAt > BUSY_WINDOW_MS;
+  }
+
   corpseWorkPending() {
     if (!this.enabled) return false;
-    if (this.state !== "SCAN") return true;
+    if (this.state !== "SCAN" || this.awaitingCorpse(Date.now())) return true;
     const now = Date.now();
     if (now - this.stateSince < SETTLE_AFTER_CORPSE_MS && now >= this.stateSince) return true;
     for (const e of this._book.values()) if (e.desc === undefined && e.descTries > 0 && now - e.descAt < DESC_RETRY_MS) return true;
@@ -928,6 +942,8 @@ export class RynthLootLoop {
   // Pick `item` up and confirm it (CONFIRM). `tag` = { purpose, spellId }: a
   // pickup the support modules salvage / read after the corpse (header).
   _issuePickup(item, me, tag = null) {
+    // PropertyInt.MaxStackSize identifies items ACE may merge on pickup.
+    this._stackable = this.host.TryGetObjectIntProperty?.(item, 11) > 1;
     if (!this._pickup(item, me)) return false;
     this._pickupTries.set(item, (this._pickupTries.get(item) || 0) + 1);
     this.pendingItem = item;
@@ -935,6 +951,28 @@ export class RynthLootLoop {
     this._pendingTag = tag;
     this._setState("CONFIRM");
     return true;
+  }
+
+  // Corpse contents stream after the open. Keep the original order, and
+  // never enqueue the same object twice (including skipped/refused items).
+  _refreshContents(now) {
+    this._lastRefresh = now;
+    for (const id of this.host.GetContainerContents(this.corpse) || []) {
+      const guid = id >>> 0;
+      if (!guid || this._seenContents.has(guid)) continue;
+      this._seenContents.add(guid);
+      this.items.push(guid);
+    }
+  }
+
+  _mergedPickup(age) {
+    const h = this.host;
+    if (this._pendingFailed || age < MERGE_SETTLE_MS || !this._stackable ||
+        h.GetGroundContainerId() !== this.corpse || !h.TryGetObjectOwnershipInfo) return false;
+    const contents = h.GetContainerContents(this.corpse);
+    const owner = h.TryGetObjectOwnershipInfo(this.pendingItem);
+    return contents != null && !contents.includes(this.pendingItem) &&
+      owner?.container === 0 && !owner.wielder;
   }
 
   _issueOpen(countTry) {
@@ -956,6 +994,8 @@ export class RynthLootLoop {
     }
     if (why) this.log(why);
     if (park) this.looted.set(this.corpse, now);
+    if ((this._book.get(this.corpse)?.seenAt ?? now) >= this._killAt) this._killAt = null;
+    this._seenContents = null;
     this._corpseRefusal = null;
     this._pickupTries.clear();
     this.pendingItem = 0;
@@ -1054,14 +1094,12 @@ export class RynthLootLoop {
       }
       case "OPEN": {
         if (h.GetGroundContainerId() === this.corpse) {
-          this.items = Array.from(h.GetContainerContents(this.corpse) || []).map(Number);
+          this.items = [];
+          this._seenContents = new Set();
+          this._openedAt = now;
+          this._refreshContents(now);
           this.log(`opened: ${this.items.length} items`);
-          if (!this.items.length) {
-            this.emptyCorpses++;
-            this._finishCorpse(now);
-          } else {
-            this._setState("LOOT");
-          }
+          this._setState("LOOT");
           return;
         }
         // ACE refused this corpse by name (header, 2026-10-13).
@@ -1094,6 +1132,11 @@ export class RynthLootLoop {
         return;
       }
       case "LOOT": {
+        if (this._seenContents && h.GetGroundContainerId() !== this.corpse) {
+          this._finishCorpse(now, "corpse closed during looting", false);
+          return;
+        }
+        if (this._seenContents && now - this._lastRefresh >= CORPSE_REFRESH_MS) this._refreshContents(now);
         if (h.GetBusyState() !== 0) return;
         if (now < this._nextPickupAt) return;
         if (this._packFull()) {
@@ -1176,15 +1219,22 @@ export class RynthLootLoop {
           if (!this._issuePickup(item, me)) continue;
           return;
         }
+        if (this._seenContents) {
+          if (now - this._openedAt < CORPSE_REFRESH_MS) return;
+          if (this._lastRefresh !== now) this._refreshContents(now);
+          if (this.items.length) return;
+          if (!this._seenContents.size) this.emptyCorpses++;
+        }
         this._assessAt.clear();
         this._finishCorpse(now, `corpse done (${this.lootedCount} looted total)`);
         return;
       }
       case "CONFIRM": {
-        if (this._hasInInventory(this.pendingItem)) {
+        const arrived = this._hasInInventory(this.pendingItem);
+        if (arrived || this._mergedPickup(age)) {
           this.lootedCount++;
           this.log(`picked up ${this.pendingItem.toString(16)} (${this.lootedCount})`);
-          if (this._pendingTag) this._queueWork(this.pendingItem, this._pendingTag, now); // salvaged / read after the corpse
+          if (arrived && this._pendingTag) this._queueWork(this.pendingItem, this._pendingTag, now); // salvaged / read after the corpse
           this._pendingTag = null;
           this.pendingItem = 0;
           this._nextPickupAt = now + NEXT_PICKUP_DELAY_MS;

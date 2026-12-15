@@ -132,6 +132,7 @@ function mountList() {
   const calls = [];
   const loginStatus = { innerHTML: "" };
   const scope = {
+    pairingControl: document.createElement("details"),
     characterUl,
     loginStatus,
     spawningCharId: null,
@@ -153,6 +154,7 @@ function mountList() {
   new Function("__scope", `with (__scope) {\n${SPAWN_CLICK}\n}`)(scope);
   // index.html's __clientEventDeps: the spawn `let`s through live accessors.
   const D = {
+    pairingControl: scope.pairingControl,
     loginStatus,
     characterUl,
     __resetEntDrainPending() {}, setLocalPlayerGuid() {}, getLocalPlayerGuid: () => null,
@@ -207,6 +209,7 @@ console.log("\nSHELL-2: a refused Enter World releases the spawn and the charact
 await check("CharacterError 0x0D after the eager kind=1: latch released for the refused character", () => {
   const L = mountList();
   L.spawn.click();
+  assert.equal(L.scope.pairingControl.hidden, true);
   assert.equal(L.spawn.disabled, true);
   assert.equal(L.spawn.textContent, "Spawning…");
   // The wasm's eager PlayerSpawned (first SelectCharacter of the session).
@@ -215,6 +218,7 @@ await check("CharacterError 0x0D after the eager kind=1: latch released for the 
   assert.equal(L.scope.spawnedPlayerGuid, CHAR.id);
   dispatch(L.D, ClientEventKind.CHARACTER_ERROR, 0x0d, "EnterGameCharacterInWorld");
   assert.equal(L.scope.spawningCharId, null);
+  assert.equal(L.scope.pairingControl.hidden, false);
   assert.equal(L.scope.spawnedPlayerGuid, null, "index.html's spawnedPlayerGuid cleared (kind=7 refills it)");
   assert.equal(L.spawn.disabled, false);
   assert.equal(L.spawn.textContent, "Spawn");

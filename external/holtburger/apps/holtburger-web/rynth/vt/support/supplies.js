@@ -301,7 +301,12 @@ export function createSupplies(deps = {}) {
     const pct = pcts[ax.axis];
     if (pct === undefined) return null;
     const thr = axisThreshold(ax, inCombatOf(ctx));
-    if (!(thr > 0) || !(pct < thr)) {
+    const ordinary = thr > 0 && pct < thr;
+    // The separate emergency line is inclusive, applies to listed health
+    // kits and potions outside magic mode, and leaves normal healing alone.
+    const emergencyAt = !ordinary && ax.axis === "hp" && optBool(options, "EmergencyHealOn", true)
+      ? optNum(options, "EmergencyHealAt", 30) : 0;
+    if (!ordinary && !(emergencyAt > 0 && pct <= emergencyAt && combatMode(host) !== 8)) {
       st.noProgress[ax.axis] = 0;
       st.lastPct[ax.axis] = -1;
       return null;
@@ -309,6 +314,7 @@ export function createSupplies(deps = {}) {
     if (st.parkedUntil[ax.axis] > t) return null;
     const minKit = optNum(options, "MinimumHealKitSuccessChance", 0);
     for (const type of ax.types) {
+      if (!ordinary && type === "HealthFood") continue;
       for (const e of list) {
         if (e.type !== type) continue;
         const g = resolveOwned(host, e, inv);

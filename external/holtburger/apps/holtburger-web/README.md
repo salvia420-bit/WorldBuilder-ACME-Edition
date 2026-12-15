@@ -1,5 +1,8 @@
 # holtburger-web
 
+For local automation, see [pairing the Live API](live-api/README.md).
+The [upstream port checklist](../../docs/upstream-sync.md) records the Holtburger and RynthSuite revisions, completed work and browser-specific limits.
+
 The browser Asheron's Call client. It has two halves:
 
 - **`index.html` + `scene3d/` + `plugins/` + `ui/`**: a three.js 3D client

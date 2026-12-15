@@ -1,21 +1,20 @@
+use holtburger_dat::file_type::skill_table::{SkillFormula, SkillTable};
+use holtburger_world::enchantments::{
+    AffectedStat, EnchantmentKind, EnchantmentOperation, ResistanceStat, ResolvedEnchantment,
+};
+use holtburger_world::stats::{AttributeType, SkillType, TrainingLevel};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph};
-use std::collections::HashMap;
-
-use holtburger_common::properties::EnchantmentTypeFlags;
-use holtburger_common::properties::PropertyFloat;
-use holtburger_dat::file_type::skill_table::{SkillFormula, SkillTable};
-use holtburger_protocol::messages::magic::Enchantment;
-use holtburger_world::stats::{AttributeType, SkillType, TrainingLevel, VitalType};
+use std::collections::{BTreeMap, HashMap};
 
 use super::tab::CharacterTab;
 use crate::pages::game::{GameData, ViewState};
 use crate::theme;
 use crate::types::StatType;
-use crate::utils::format_cost;
+use crate::utils::{format_character_age, format_cost};
 
 pub enum CharTabLine {
     Header(&'static str),
@@ -30,9 +29,29 @@ pub enum CharTabLine {
         stat_type: Option<StatType>,
         training: Option<TrainingLevel>,
     },
-    Enchantment(Enchantment),
-    Miscellaneous(Enchantment),
+    Enchantment(DisplayedEnchantment),
+    Miscellaneous(DisplayedEnchantment),
     Spacer,
+}
+
+#[derive(Clone)]
+pub struct DisplayedEnchantment {
+    instance: ResolvedEnchantment,
+    operation: EnchantmentOperation,
+    remaining_seconds: Option<f64>,
+    overridden: bool,
+}
+
+impl DisplayedEnchantment {
+    pub(super) fn key(&self) -> holtburger_world::enchantments::EnchantmentKey {
+        self.instance.key
+    }
+}
+
+/// Shared stat label and its TUI rows, including overridden contributions.
+struct StatEnchantments {
+    name: String,
+    rows: Vec<DisplayedEnchantment>,
 }
 
 pub fn render_character_tab(
@@ -208,30 +227,34 @@ fn get_stats_list_items(selected_index: usize, data: &GameData) -> Vec<ListItem<
                 list_items.push(ListItem::new(Line::from(spans)).style(style));
             }
             CharTabLine::Enchantment(enchant) => {
-                let flags = EnchantmentTypeFlags::from_bits_truncate(enchant.stat_mod_type);
-                let beneficial = flags.contains(EnchantmentTypeFlags::BENEFICIAL);
-                let multiplicative = flags.contains(EnchantmentTypeFlags::MULTIPLICATIVE);
-
-                let color = if beneficial { Color::Green } else { Color::Red };
+                let color = if enchant.instance.kind == EnchantmentKind::Beneficial {
+                    Color::Green
+                } else {
+                    Color::Red
+                };
                 let highlight_fg = if highlight {
                     Color::White
                 } else {
                     Color::DarkGray
                 };
                 let val_color = if highlight { Color::Cyan } else { color };
-                let time_str = format_duration(enchant.start_time, enchant.duration);
+                let time_str = format_duration(enchant.remaining_seconds);
 
-                let spell_name = data.spell_name_or_fallback(enchant.spell_id as u32);
+                let spell_name = data.spell_name_or_fallback(enchant.instance.key.spell_id as u32);
 
-                let val_str = if multiplicative {
-                    format!("x{:.2}", enchant.stat_mod_value)
+                let val_str = if enchant.operation == EnchantmentOperation::Multiplicative {
+                    format!("x{:.2}", enchant.instance.stat_mod_value)
                 } else {
-                    format!("{:+.2}", enchant.stat_mod_value)
+                    format!("{:+.2}", enchant.instance.stat_mod_value)
                 };
 
                 list_items.push(
                     ListItem::new(Line::from(vec![
-                        Span::raw("    "),
+                        Span::raw(if enchant.overridden {
+                            "      ↳ "
+                        } else {
+                            "    "
+                        }),
                         Span::styled(
                             format!("{} ", spell_name),
                             Style::default()
@@ -248,26 +271,23 @@ fn get_stats_list_items(selected_index: usize, data: &GameData) -> Vec<ListItem<
                 );
             }
             CharTabLine::Miscellaneous(enchant) => {
-                let flags = EnchantmentTypeFlags::from_bits_truncate(enchant.stat_mod_type);
-                let multiplicative = flags.contains(EnchantmentTypeFlags::MULTIPLICATIVE);
-
                 let highlight_fg = if highlight {
                     Color::White
                 } else {
                     Color::DarkGray
                 };
-                let name = data.spell_name_or_fallback(enchant.spell_id as u32);
-                let time_str = format_duration(enchant.start_time, enchant.duration);
+                let name = data.spell_name_or_fallback(enchant.instance.key.spell_id as u32);
+                let time_str = format_duration(enchant.remaining_seconds);
 
-                let val_str = if multiplicative {
-                    format!("x{:.2}", enchant.stat_mod_value)
+                let val_str = if enchant.operation == EnchantmentOperation::Multiplicative {
+                    format!("x{:.2}", enchant.instance.stat_mod_value)
                 } else {
-                    format!("{:+.2}", enchant.stat_mod_value)
+                    format!("{:+.2}", enchant.instance.stat_mod_value)
                 };
 
                 list_items.push(
                     ListItem::new(Line::from(vec![
-                        Span::raw("  "),
+                        Span::raw(if enchant.overridden { "    ↳ " } else { "  " }),
                         Span::styled(format!("{:<15} ", name), Style::default().fg(Color::Yellow)),
                         Span::styled(val_str, Style::default().fg(Color::Cyan)),
                         Span::styled(
@@ -290,112 +310,55 @@ fn get_stats_list_items(selected_index: usize, data: &GameData) -> Vec<ListItem<
 pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
     let mut lines = Vec::new();
 
-    let resists_props = [
-        PropertyFloat::ResistSlash,
-        PropertyFloat::ResistPierce,
-        PropertyFloat::ResistBludgeon,
-        PropertyFloat::ResistFire,
-        PropertyFloat::ResistCold,
-        PropertyFloat::ResistAcid,
-        PropertyFloat::ResistElectric,
-        PropertyFloat::ResistNether,
-    ];
-    let resists_set: std::collections::HashSet<u32> =
-        resists_props.iter().map(|&p| p as u32).collect();
+    let mut grouped: BTreeMap<AffectedStat, StatEnchantments> = BTreeMap::new();
+    let mut vitae_enchants = Vec::new();
 
-    // Group enchantments
-    let mut vital_enchants: HashMap<VitalType, Vec<Enchantment>> = HashMap::new();
-    let mut attr_enchants: HashMap<AttributeType, Vec<Enchantment>> = HashMap::new();
-    let mut skill_enchants: HashMap<SkillType, Vec<Enchantment>> = HashMap::new();
-    let mut float_enchants: HashMap<u32, Vec<Enchantment>> = HashMap::new();
-    let mut armor_enchants: Vec<Enchantment> = Vec::new();
-    let mut vitae_enchants: Vec<Enchantment> = Vec::new();
-    let mut misc_enchants: Vec<Enchantment> = Vec::new();
-
-    for enchant in &data.player_enchantments {
-        let flags = EnchantmentTypeFlags::from_bits_truncate(enchant.stat_mod_type);
-        let mut categorized = true;
-
-        if flags.contains(EnchantmentTypeFlags::VITAE) {
-            vitae_enchants.push(*enchant);
-        } else if flags.contains(EnchantmentTypeFlags::ATTRIBUTE) {
-            if let Some(at) = AttributeType::from_repr(enchant.stat_mod_key) {
-                attr_enchants.entry(at).or_default().push(*enchant);
-            } else {
-                categorized = false;
-            }
-        } else if flags.contains(EnchantmentTypeFlags::SKILL) {
-            if let Some(st) = SkillType::from_repr(enchant.stat_mod_key) {
-                skill_enchants.entry(st).or_default().push(*enchant);
-            } else {
-                categorized = false;
-            }
-        } else if flags.contains(EnchantmentTypeFlags::SECOND_ATT) {
-            let vt = match enchant.stat_mod_key {
-                1 | 2 => Some(VitalType::Health),
-                3 | 4 => Some(VitalType::Stamina),
-                5 | 6 => Some(VitalType::Mana),
-                _ => None,
+    if !data.player_enchantments.is_empty() {
+        let resolved = data.resolved_effects();
+        let instances: HashMap<_, _> = resolved
+            .instances
+            .iter()
+            .map(|instance| (instance.key, instance))
+            .collect();
+        let display =
+            |instance: &ResolvedEnchantment, operation, overridden| DisplayedEnchantment {
+                instance: instance.clone(),
+                operation,
+                remaining_seconds: instance.remaining_seconds,
+                overridden,
             };
-            if let Some(vt) = vt {
-                vital_enchants.entry(vt).or_default().push(*enchant);
-            } else {
-                categorized = false;
+        for instance in &resolved.instances {
+            if instance.kind == EnchantmentKind::Vitae {
+                vitae_enchants.push(display(
+                    instance,
+                    EnchantmentOperation::Multiplicative,
+                    false,
+                ));
             }
-        } else if flags.contains(EnchantmentTypeFlags::FLOAT) {
-            if let Some(pf) = PropertyFloat::from_repr(enchant.stat_mod_key) {
-                if !pf.to_string().contains("WeaponAura")
-                    && resists_set.contains(&enchant.stat_mod_key)
-                {
-                    float_enchants
-                        .entry(enchant.stat_mod_key)
-                        .or_default()
-                        .push(*enchant);
-                } else {
-                    categorized = false;
-                }
-            } else {
-                categorized = false;
+        }
+        for group in &resolved.groups {
+            let section = grouped
+                .entry(group.affected_stat)
+                .or_insert_with(|| StatEnchantments {
+                    name: group.stat_label.clone(),
+                    rows: Vec::new(),
+                });
+            let effective = instances
+                .get(&group.effective)
+                .expect("resolved group references a missing effective enchantment");
+            section
+                .rows
+                .push(display(effective, group.operation, false));
+            for key in &group.overridden {
+                let overridden = instances
+                    .get(key)
+                    .expect("resolved group references a missing overridden enchantment");
+                section
+                    .rows
+                    .push(display(overridden, group.operation, true));
             }
-        } else if flags.contains(EnchantmentTypeFlags::BODY_ARMOR_VALUE) {
-            armor_enchants.push(*enchant);
-        } else {
-            categorized = false;
-        }
-
-        if !categorized {
-            misc_enchants.push(*enchant);
         }
     }
-
-    let sort_enchants = |list: &mut Vec<Enchantment>| {
-        list.sort_by_key(|a| a.spell_id);
-    };
-    for v in vital_enchants.values_mut() {
-        sort_enchants(v);
-    }
-    for v in attr_enchants.values_mut() {
-        sort_enchants(v);
-    }
-    for v in skill_enchants.values_mut() {
-        sort_enchants(v);
-    }
-    for v in float_enchants.values_mut() {
-        sort_enchants(v);
-    }
-    sort_enchants(&mut armor_enchants);
-    sort_enchants(&mut vitae_enchants);
-
-    // Misc are sorted by name then ID
-    let sort_by_name = |list: &mut Vec<Enchantment>| {
-        list.sort_by(|a, b| {
-            let na = data.spell_name_or_fallback(a.spell_id as u32);
-            let nb = data.spell_name_or_fallback(b.spell_id as u32);
-            na.cmp(&nb).then(a.spell_id.cmp(&b.spell_id))
-        });
-    };
-    sort_by_name(&mut misc_enchants);
-
     // 1. Vitals
     lines.push(CharTabLine::Header("VITALS"));
 
@@ -412,7 +375,7 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
             stat_type: None,
             training: None,
         });
-        for &e in &vitae_enchants {
+        for e in vitae_enchants {
             lines.push(CharTabLine::Enchantment(e));
         }
     }
@@ -442,11 +405,11 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
             stat_type: Some(StatType::Vital(v.vital_type)),
             training: None,
         });
-        if let Some(enchants) = vital_enchants.get(&v.vital_type) {
-            for &e in enchants {
-                lines.push(CharTabLine::Enchantment(e));
-            }
-        }
+        append_stat_enchantments(
+            &mut lines,
+            &mut grouped,
+            AffectedStat::Vital(v.vital_type as u32),
+        );
     }
     lines.push(CharTabLine::Spacer);
 
@@ -481,11 +444,11 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
             stat_type: Some(StatType::Attribute(a.attr_type)),
             training: None,
         });
-        if let Some(enchants) = attr_enchants.get(&a.attr_type) {
-            for &e in enchants {
-                lines.push(CharTabLine::Enchantment(e));
-            }
-        }
+        append_stat_enchantments(
+            &mut lines,
+            &mut grouped,
+            AffectedStat::Attribute(a.attr_type as u32),
+        );
     }
     lines.push(CharTabLine::Spacer);
 
@@ -559,20 +522,20 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
             stat_type: Some(StatType::Skill(s.skill_type)),
             training: Some(s.training),
         });
-        if let Some(enchants) = skill_enchants.get(&s.skill_type) {
-            for &e in enchants {
-                lines.push(CharTabLine::Enchantment(e));
-            }
-        }
+        append_stat_enchantments(
+            &mut lines,
+            &mut grouped,
+            AffectedStat::Skill(s.skill_type as u32),
+        );
     }
     lines.push(CharTabLine::Spacer);
 
-    // 4. Resistances
-    lines.push(CharTabLine::Header("RESISTANCES"));
-    if data.player_guid.is_some() {
-        // Armor always first in Resistances
+    // 4. Innate Defenses
+    lines.push(CharTabLine::Header("INNATE DEFENSES"));
+    if data.level_info.is_some() {
+        // Innate Armor always first in Innate Defenses
         lines.push(CharTabLine::Stat {
-            label: "Armor".to_string(),
+            label: "Innate Armor".to_string(),
             value: data.armor.to_string(),
             formula: None,
             xp_cost: None,
@@ -582,25 +545,23 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
             stat_type: None,
             training: None,
         });
-        for &e in &armor_enchants {
-            lines.push(CharTabLine::Enchantment(e));
-        }
+        append_stat_enchantments(&mut lines, &mut grouped, AffectedStat::Armor);
 
         let mut resists = vec![
-            (PropertyFloat::ResistSlash, data.resistances.slash),
-            (PropertyFloat::ResistPierce, data.resistances.pierce),
-            (PropertyFloat::ResistBludgeon, data.resistances.bludgeon),
-            (PropertyFloat::ResistFire, data.resistances.fire),
-            (PropertyFloat::ResistCold, data.resistances.cold),
-            (PropertyFloat::ResistAcid, data.resistances.acid),
-            (PropertyFloat::ResistElectric, data.resistances.electric),
-            (PropertyFloat::ResistNether, data.resistances.nether),
+            (ResistanceStat::Slash, data.resistances.slash),
+            (ResistanceStat::Pierce, data.resistances.pierce),
+            (ResistanceStat::Bludgeon, data.resistances.bludgeon),
+            (ResistanceStat::Fire, data.resistances.fire),
+            (ResistanceStat::Cold, data.resistances.cold),
+            (ResistanceStat::Acid, data.resistances.acid),
+            (ResistanceStat::Electric, data.resistances.electric),
+            (ResistanceStat::Nether, data.resistances.nether),
         ];
-        resists.sort_by_key(|a| a.0.to_string());
+        resists.sort_by_key(|a| a.0.float_property().to_string());
 
-        for (prop, val) in resists {
+        for (resistance, val) in resists {
             lines.push(CharTabLine::Stat {
-                label: format!("{:?}", prop),
+                label: format!("{:?}", resistance.float_property()),
                 value: format!("{:.2}", val),
                 formula: None,
                 xp_cost: None,
@@ -610,26 +571,201 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
                 stat_type: None,
                 training: None,
             });
-            if let Some(enchants) = float_enchants.get(&(prop as u32)) {
-                for &e in enchants {
-                    lines.push(CharTabLine::Enchantment(e));
-                }
-            }
+            append_stat_enchantments(
+                &mut lines,
+                &mut grouped,
+                AffectedStat::Resistance(resistance),
+            );
         }
     }
 
     lines.push(CharTabLine::Spacer);
 
     // 5. Misc
-    if !misc_enchants.is_empty() {
+    if !grouped.is_empty() {
         lines.push(CharTabLine::Header("MISC"));
-        for e in misc_enchants {
-            lines.push(CharTabLine::Miscellaneous(e));
+        for (_affected_stat, section) in grouped {
+            lines.push(CharTabLine::Stat {
+                label: section.name,
+                value: String::new(),
+                formula: None,
+                xp_cost: None,
+                sp_cost: None,
+                has_xp: false,
+                has_sp: false,
+                stat_type: None,
+                training: None,
+            });
+            for enchant in section.rows {
+                lines.push(CharTabLine::Miscellaneous(enchant));
+            }
         }
         lines.push(CharTabLine::Spacer);
     }
 
+    // 6. Character Info (Masteries, Augmentations, Milestones, Fake Skills, Endurance)
+    if let Some(info) = &data.character_info {
+        append_character_info_sections(&mut lines, data, info);
+    }
+
     lines
+}
+
+fn push_info_row(lines: &mut Vec<CharTabLine>, label: impl Into<String>, value: impl Into<String>) {
+    lines.push(CharTabLine::Stat {
+        label: label.into(),
+        value: value.into(),
+        formula: None,
+        xp_cost: None,
+        sp_cost: None,
+        has_xp: false,
+        has_sp: false,
+        stat_type: None,
+        training: None,
+    });
+}
+
+fn append_character_info_sections(
+    lines: &mut Vec<CharTabLine>,
+    data: &GameData,
+    info: &holtburger_world::player::character_info::CharacterInfo,
+) {
+    lines.push(CharTabLine::Header("ENDURANCE"));
+    push_info_row(
+        lines,
+        "Natural Resistance",
+        info.endurance.resistance.label(),
+    );
+    push_info_row(
+        lines,
+        "Natural Regeneration",
+        info.endurance.regeneration.label(),
+    );
+    lines.push(CharTabLine::Spacer);
+
+    lines.push(CharTabLine::Header("MASTERIES"));
+    push_info_row(
+        lines,
+        "Melee",
+        info.masteries
+            .melee
+            .map(|m| m.label().into_owned())
+            .unwrap_or_else(|| "None".to_string()),
+    );
+    push_info_row(
+        lines,
+        "Ranged",
+        info.masteries
+            .ranged
+            .map(|m| m.label().into_owned())
+            .unwrap_or_else(|| "None".to_string()),
+    );
+    push_info_row(
+        lines,
+        "Summoning",
+        info.masteries
+            .summoning
+            .map(|m| m.label().into_owned())
+            .unwrap_or_else(|| "None".to_string()),
+    );
+    lines.push(CharTabLine::Spacer);
+
+    if !info.luminance_augmentations.is_empty() {
+        lines.push(CharTabLine::Header("LUMINANCE AUGS"));
+        for entry in &info.luminance_augmentations {
+            push_info_row(lines, entry.kind.label(), format!("x{}", entry.count));
+        }
+        lines.push(CharTabLine::Spacer);
+    }
+
+    if !info.augmentations.is_empty() {
+        lines.push(CharTabLine::Header("AUGMENTATIONS"));
+        for entry in &info.augmentations {
+            push_info_row(lines, entry.kind.label(), format!("x{}", entry.count));
+        }
+        lines.push(CharTabLine::Spacer);
+    }
+
+    lines.push(CharTabLine::Header("CHARACTER DETAILS"));
+    if let Some(ts) = info.creation_timestamp {
+        push_info_row(lines, "Created", format_unix_utc(ts));
+    }
+    if let Some(age) = info.age_seconds {
+        push_info_row(
+            lines,
+            "Time in Dereth",
+            format_character_age(i64::from(age)),
+        );
+    }
+    push_info_row(
+        lines,
+        "Deaths",
+        if info.deaths == 0 {
+            "Never".to_string()
+        } else {
+            info.deaths.to_string()
+        },
+    );
+    if info.enlightenment > 0 {
+        push_info_row(lines, "Enlightenment", info.enlightenment.to_string());
+    }
+    push_info_row(lines, "Chess Rank", info.chess_rank.to_string());
+    push_info_row(lines, "Fishing Skill", info.fishing_skill.to_string());
+    lines.push(CharTabLine::Spacer);
+
+    if !data.attributes.is_empty() {
+        let innate = [
+            ("Str", AttributeType::StrengthAttr),
+            ("End", AttributeType::EnduranceAttr),
+            ("Co", AttributeType::CoordinationAttr),
+            ("Qu", AttributeType::QuicknessAttr),
+            ("Fo", AttributeType::FocusAttr),
+            ("Se", AttributeType::SelfAttr),
+        ]
+        .into_iter()
+        .filter_map(|(short, attr)| {
+            data.attributes
+                .get(&attr)
+                .map(|stat| format!("{short} {}", stat.start))
+        })
+        .collect::<Vec<_>>()
+        .join(" / ");
+        if !innate.is_empty() {
+            lines.push(CharTabLine::Header("INNATE ATTRIBUTES"));
+            push_info_row(lines, "Starting", innate);
+            lines.push(CharTabLine::Spacer);
+        }
+    }
+}
+
+fn format_unix_utc(timestamp: u32) -> String {
+    let secs = u64::from(timestamp);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    // Civil date from Unix epoch days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+fn append_stat_enchantments(
+    lines: &mut Vec<CharTabLine>,
+    grouped: &mut BTreeMap<AffectedStat, StatEnchantments>,
+    stat: AffectedStat,
+) {
+    if let Some(section) = grouped.remove(&stat) {
+        lines.extend(section.rows.into_iter().map(CharTabLine::Enchantment));
+    }
 }
 
 fn skill_formula_text(skill_table: Option<&SkillTable>, skill_type: SkillType) -> Option<String> {
@@ -667,11 +803,8 @@ fn attribute_abbreviation(attribute_id: u32) -> Option<&'static str> {
     })
 }
 
-fn format_duration(start: f64, duration: f64) -> String {
-    if duration < 0.0 {
-        "Inf".to_string()
-    } else {
-        let remain = start + duration;
+fn format_duration(remaining: Option<f64>) -> String {
+    if let Some(remain) = remaining {
         if remain <= 0.0 {
             "0s".to_string()
         } else if remain > 60.0 {
@@ -679,6 +812,8 @@ fn format_duration(start: f64, duration: f64) -> String {
         } else {
             format!("{}s", remain as u32)
         }
+    } else {
+        "Inf".to_string()
     }
 }
 

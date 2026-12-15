@@ -129,22 +129,29 @@ pub(super) async fn handle(ctx: &mut LoopCtx, cmd: SessionCommand) -> LoopFlow {
             console_log_str("[allegiance/recall]");
         }
         // === Wave 6.B / Agent 6.B — Lifestone bind/recall UI (2026-05-28) ===
-        SessionCommand::TeleToLifestone => {
+        recall @ (SessionCommand::TeleToLifestone
+        | SessionCommand::TeleToHouse
+        | SessionCommand::TeleToMansion
+        | SessionCommand::TeleToMarketPlace) => {
             use holtburger_protocol::messages::{
-                GameAction, TeleToLifestoneActionData,
+                GameAction, TeleToHouseActionData, TeleToLifestoneActionData,
+                TeleToMansionActionData, TeleToMarketPlaceActionData,
             };
-            let action = GameAction::TeleToLifestone(Box::new(
-                TeleToLifestoneActionData,
-            ));
+            let action = match recall {
+                SessionCommand::TeleToHouse => GameAction::TeleToHouse(Box::new(TeleToHouseActionData)),
+                SessionCommand::TeleToMansion => GameAction::TeleToMansion(Box::new(TeleToMansionActionData)),
+                SessionCommand::TeleToMarketPlace => GameAction::TeleToMarketPlace(Box::new(TeleToMarketPlaceActionData)),
+                _ => GameAction::TeleToLifestone(Box::new(TeleToLifestoneActionData)),
+            };
             send_or_disconnect!(
                 queued_events,
                 e,
                 send_ordered!(movement, session, action),
-                "recv_loop: send_action(TeleToLifestone): {e}",
-                "tele_to_lifestone: {e}",
+                "recv_loop: send_action(recall): {e}",
+                "recall: {e}",
                 LoopFlow::Exit
             );
-            console_log_str("[lifestone/recall]");
+            console_log_str("[recall]");
         }
         // pk-4 (2026-10-08 round 5): @pklite / @pkarena / @pklarena.
         SessionCommand::EnterPkLite => {
@@ -532,7 +539,7 @@ pub(super) async fn handle(ctx: &mut LoopCtx, cmd: SessionCommand) -> LoopFlow {
                 );
             }
         }
-        SessionCommand::Jump { power } => {
+        SessionCommand::Jump { power, target } => {
             // Mirror ACE's jump pipeline:
             //   1. Compute upward velocity via
             //      MovementSystem.GetJumpHeight + sqrt(h*19.6)
@@ -654,6 +661,27 @@ pub(super) async fn handle(ctx: &mut LoopCtx, cmd: SessionCommand) -> LoopFlow {
             // G-7 / F1-6 — capture the charge BEFORE begin_jump
             // consumes it; the launch-velocity choice below keys
             // off it.
+            // Recompute from the actual takeoff position. A changed skill,
+            // origin or load can invalidate a previously reachable target.
+            let aimed = if let Some(target) = target {
+                let Some((pose, _, _)) = w.local_player_runtime_kinematics() else {
+                    return LoopFlow::Continue;
+                };
+                let delta = target - pose.global_coords();
+                let discriminant = vz * vz - 19.6 * delta.z;
+                let duration = (vz + discriminant.max(0.0).sqrt()) / 9.8;
+                let speed = w.resolve_self_movement_capabilities().ok()
+                    .map(|c| c.resolved_manual_run_speed()).unwrap_or_default();
+                if burden >= 2.0 || discriminant < -0.0001 || duration <= 0.0
+                    || delta.x.hypot(delta.y) > speed * duration + 0.001 {
+                    queued_events.borrow_mut().push(ClientEvent {
+                        kind: CLIENT_EVENT_KIND_JUMP_REFUSED, string_payload: None,
+                        u32_payload: None, u32_payload_2: None, f32_payload: None,
+                    });
+                    return LoopFlow::Continue;
+                }
+                Some(Vector3::new(delta.x / duration, delta.y / duration, vz))
+            } else { None };
             let charged_long_jump = w.player.standing_long_jump_charge;
             w.player.begin_jump(vz);
             // Wave 1 Phase 1.2 (2026-05-26) deleted the
@@ -704,7 +732,10 @@ pub(super) async fn handle(ctx: &mut LoopCtx, cmd: SessionCommand) -> LoopFlow {
             // also deliberately leaves current_planar_velocity
             // untouched, so install the intent there for the
             // airborne trajectory lock.
-            let lateral_velocity = if charged_long_jump
+            let lateral_velocity = if let Some(launch) = aimed {
+                w.player.current_planar_velocity = Vector3::new(launch.x, launch.y, 0.0);
+                launch
+            } else if charged_long_jump
                 && let Some(intent_v) =
                     movement.charged_jump_launch_velocity(w)
             {
@@ -738,6 +769,11 @@ pub(super) async fn handle(ctx: &mut LoopCtx, cmd: SessionCommand) -> LoopFlow {
             console_log_str(&format!(
                 "[jump] skill={jump_skill} burden={burden:.2} → vz={vz:.2} m/s",
             ));
+        }
+        SessionCommand::LiveDrive(intent) => {
+            if world.borrow().is_some() && *entity_seeded {
+                movement.enqueue_drive_intent(intent, web_time::Instant::now());
+            }
         }
         SessionCommand::SetMovementInput {
             forward,

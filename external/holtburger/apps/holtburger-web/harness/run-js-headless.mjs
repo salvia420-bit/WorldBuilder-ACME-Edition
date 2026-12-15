@@ -939,6 +939,7 @@ const TIER5 = [
   { tier: 5, flag: "pickSphereFallback", file: "tests/pick_math.test.mjs" },
   // 2026-10-08 — R-chat round 2: retail chat command routing (Turbine room
   // ids, @ / : / ; prefixes, verb aliases, inline *pose*, /reply strings).
+  { tier: 5, flag: "liveApi", file: "tests/live_api.test.mjs" },
   { tier: 5, flag: "slashCommands", file: "tests/slash_commands.test.mjs" },
   // 2026-10-08 — R-misc round 2 daytime-1: the moon/star date follows the
   // server-synced sky clock (`?skyServerClock`).
@@ -1078,6 +1079,8 @@ const TIER5 = [
   { tier: 5, flag: "rynthVtHostSignals", file: "tests/rynth_vt_host_signals.test.mjs" },
   { tier: 5, flag: "rynthVtPageSeams", file: "tests/rynth_vt_page_seams.test.mjs" },
   { tier: 5, flag: "rynthVtSupportVitals", file: "tests/rynth_vt_support_vitals.test.mjs" },
+  { tier: 5, flag: "rynthVtDeath", file: "tests/rynth_vt_death.test.mjs" },
+  { tier: 5, flag: "rynthVtPacks", file: "tests/rynth_vt_pack_jobs.test.mjs" },
   { tier: 5, flag: "rynthVtSupportInventory", file: "tests/rynth_vt_support_inventory.test.mjs" },
   { tier: 5, flag: "rynthVtSupportMisc", file: "tests/rynth_vt_support_misc.test.mjs" },
   // Wave 1, last two packages: .met / .af / view XML / .utl formats, and the VT bridge + panel.

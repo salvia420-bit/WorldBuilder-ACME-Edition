@@ -60,8 +60,6 @@ pub struct SelectionState {
     pub selected_character_index: usize,
     /// Automated character dashboard preference via CLI argument.
     pub character_preference: Option<String>,
-    /// Account name used to complete the world-entry handshake.
-    pub account_name: String,
     pub screen: CharacterScreen,
     pub creation: CharacterCreationState,
     pub pending_create: Option<PendingCharacterCreation>,
@@ -69,6 +67,17 @@ pub struct SelectionState {
 }
 
 impl SelectionState {
+    pub fn new(
+        character_preference: Option<String>,
+        repository: Option<&std::sync::Arc<holtburger_content::ContentRepository>>,
+    ) -> Self {
+        Self {
+            character_preference,
+            creation: CharacterCreationState::from_repository(repository),
+            ..Self::default()
+        }
+    }
+
     pub fn selected_character(&self) -> Option<&CharacterDashboardEntry> {
         self.characters.get(self.selected_character_index)
     }
@@ -107,7 +116,7 @@ impl SelectionState {
                     self.selected_character_index = self.characters.len().saturating_sub(1);
                 }
 
-                if let Some(pref) = self.character_preference.as_ref() {
+                if let Some(pref) = self.character_preference.take() {
                     let maybe_guid = if let Ok(idx) = pref.parse::<usize>() {
                         if idx > 0 && idx <= self.characters.len() {
                             Some((self.characters[idx - 1].character.guid, idx - 1))
@@ -125,7 +134,6 @@ impl SelectionState {
 
                     if let Some((guid, char_index)) = maybe_guid {
                         self.selected_character_index = char_index;
-                        self.character_preference = None;
                         let mut result = UpdateResult::new();
                         result.commands.push(ClientCommand::SelectCharacter(guid));
                         return result.with_action(AppAction::Log {
@@ -156,7 +164,6 @@ impl SelectionState {
                     return UpdateResult::new().with_action(AppAction::TransitionToGame {
                         guid: char_info.character.guid,
                         name: char_info.character.name.clone(),
-                        account: self.account_name.clone(),
                     });
                 }
             }
@@ -406,7 +413,6 @@ mod tests {
             }],
             selected_character_index: 0,
             character_preference: None,
-            account_name: "account".to_string(),
             screen: CharacterScreen::Dashboard,
             creation: CharacterCreationState::default(),
             pending_create: None,
@@ -528,8 +534,7 @@ mod tests {
             [AppAction::TransitionToGame {
                 guid: Guid(0x5000_0001),
                 name,
-                account,
-            }] if name == "Sho Girl" && account == "account"
+            }] if name == "Sho Girl"
         ));
     }
 

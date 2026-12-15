@@ -278,12 +278,12 @@ impl GameState {
     fn log_command_help_overview(&mut self) {
         self.chat.log(
             ChatMessageTags::system(),
-            "Available commands: /?, /help, /version, /quit, /exit, /clear, /combat, /scoot, /ls, /lifestone, /arena, /mp, /pkl, /hq, /swear, /unswear, /permit, /unpermit, /rip, /logopolis, /script, /scripts, /run, /unrun, /t, /tell, /r, /reply, /g, /guild, /p, /party, /create-party, /invite, /promote, /leave, /uninvite, /options, /option"
+            "Available commands: /?, /help, /version, /loc, /sit, /stand, /lie, /crouch, /fillcomps, /quit, /exit, /clear, /combat, /scoot, /ls, /lifestone, /arena, /mp, /pkl, /hq, /house recall, /allegiance hometown, /pkarena, /swear, /unswear, /permit, /unpermit, /rip, /logopolis, /script, /scripts, /run, /unrun, /t, /tell, /r, /reply, /g, /guild, /p, /party, /create-party, /invite, /promote, /leave, /uninvite, /options, /option"
                 .to_string(),
         );
         self.chat.log(
             ChatMessageTags::system(),
-            "Chat: /tell <NAME> <MSG>, /reply <MSG>, /g <MSG>, /p <MSG>, :<MSG>".to_string(),
+            "Chat: /tell <NAME>, <MSG>, /reply <MSG>, /g <MSG>, /p <MSG>, :<MSG>. Start with a space to bypass local commands and emotes.".to_string(),
         );
         self.chat.log(
             ChatMessageTags::system(),
@@ -342,15 +342,23 @@ impl GameState {
                     .to_string(),
                 "Examples: /help party, /? create-party, /help options".to_string(),
             ],
+            "sit" | "stand" | "crouch" | "lie" | "lay" | "liedown" => vec![
+                "Rest with /sit, /crouch or /lie. Use /stand to get up.".into(),
+            ],
+            "fillcomps" => vec![super::fill_components::FILL_COMPONENTS_USAGE.into()],
+            "loc" => vec![
+                "Usage: /loc or @loc".to_string(),
+                "Show your AC cell, position and orientation in chat.".to_string(),
+            ],
             "version" => vec![
                 "Usage: /version".to_string(),
                 "Show the current build version and commit hash for this client.".to_string(),
             ],
             "tell" | "t" => vec![
-                "Usage: /tell <NAME> <MSG>".to_string(),
+                "Usage: /tell <NAME>, <MSG>".to_string(),
                 "Send a private message to a specific player.".to_string(),
-                "Alias: /t <NAME> <MSG>".to_string(),
-                "Example: /tell Bestie meet at subway".to_string(),
+                "Alias: /t <NAME>, <MSG>".to_string(),
+                "Example: /tell Bestie, meet at subway".to_string(),
             ],
             "reply" | "r" => vec![
                 "Usage: /reply <MSG>".to_string(),
@@ -510,7 +518,7 @@ impl GameState {
         }
     }
 
-    fn handle_options_command(&mut self, command: &str) -> UpdateResult {
+    fn handle_options_command(&mut self, command: &str, submitted: &str) -> UpdateResult {
         let mut result = UpdateResult::new();
         let parts: Vec<_> = command.split_whitespace().collect();
 
@@ -535,7 +543,7 @@ impl GameState {
                         ),
                     );
                 }
-                result.merge(self.finish_input_command_submission(command));
+                result.merge(self.finish_input_command_submission(submitted));
             }
             ["/option", raw_name, raw_value] => {
                 let Some(option) = CuratedCharacterOption::parse(raw_name) else {
@@ -562,7 +570,7 @@ impl GameState {
                         if value { "on" } else { "off" }
                     ),
                 );
-                result.merge(self.finish_input_command_submission(command));
+                result.merge(self.finish_input_command_submission(submitted));
             }
             _ => {
                 self.log_options_usage();
@@ -573,18 +581,75 @@ impl GameState {
         result
     }
 
-    pub(super) fn handle_slash_command(&mut self, command: &str) -> UpdateResult {
+    pub(super) fn handle_prefixed_command(&mut self, submitted: &str) -> UpdateResult {
+        // Match local verbs using slash syntax and retain the original
+        // prefix in history. Unknown verbs are sent using the server prefix.
+        let normalized = submitted.strip_prefix('@').map(|body| format!("/{body}"));
+        let command = normalized.as_deref().unwrap_or(submitted);
         let mut result = UpdateResult::new();
+
+        if let Some(parsed) = super::recall::parse_recall_command(command).transpose() {
+            match parsed {
+                Ok(cmd) => result.commands.push(cmd),
+                Err(error) => self.chat.log(ChatMessageTags::warning(), error.to_string()),
+            }
+            result.merge(self.finish_input_command_submission(submitted));
+            return result.with_redraw(true);
+        }
+        use holtburger_core::RestPosture;
+        let posture = match command.trim().to_ascii_lowercase().as_str() {
+            "/sit" => Some(RestPosture::Sitting),
+            "/stand" => Some(RestPosture::Standing),
+            "/lie" | "/lay" | "/liedown" => Some(RestPosture::Lying),
+            "/crouch" => Some(RestPosture::Crouching),
+            _ => None,
+        };
+        if let Some(posture) = posture {
+            if posture != RestPosture::Standing
+                && (self.data.player_grounded == Some(false)
+                    || self.data.combat_mode
+                        != holtburger_protocol::messages::combat::CombatMode::NonCombat)
+            {
+                self.chat.log(
+                    ChatMessageTags::warning(),
+                    "Land and leave combat before resting.".into(),
+                );
+            } else {
+                result.commands.push(ClientCommand::Rest(posture));
+            }
+            result.merge(self.finish_input_command_submission(submitted));
+            return result.with_redraw(true);
+        }
+
+        if super::fill_components::handle(self, command) {
+            return self
+                .finish_input_command_submission(submitted)
+                .with_redraw(true);
+        }
+        if super::location::is_location_command(command) {
+            match self.data.runtime_player_position() {
+                Some(position) => self.chat.log(
+                    ChatMessageTags::system(),
+                    super::location::format_player_location(position),
+                ),
+                None => self.chat.log(
+                    ChatMessageTags::warning(),
+                    "Player location is unavailable.".to_string(),
+                ),
+            }
+            result.merge(self.finish_input_command_submission(submitted));
+            return result.with_redraw(true);
+        }
 
         if command.trim() == "/version" {
             self.chat
                 .log(ChatMessageTags::system(), crate::version::display_version());
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
         if command.trim() == "/logopolis" {
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             result.actions.push(
                 AppUiAction::ChangeContextView {
                     view: ContextView::Logopolis,
@@ -599,7 +664,7 @@ impl GameState {
                 basename: basename.to_string(),
                 args: args.to_string(),
             });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -610,7 +675,7 @@ impl GameState {
 
         if command.trim() == "/unrun" {
             result.actions.push(crate::types::AppAction::UnrunScript);
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -618,7 +683,7 @@ impl GameState {
             result.actions.push(crate::types::AppAction::ScriptCommand {
                 msg: message.to_string(),
             });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -629,7 +694,7 @@ impl GameState {
 
         if command.trim() == "/scripts" {
             self.log_scripts_overview();
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -643,7 +708,7 @@ impl GameState {
                     target: target.to_string(),
                     message: message.to_string(),
                 });
-                result.merge(self.finish_input_command_submission(command));
+                result.merge(self.finish_input_command_submission(submitted));
                 return result.with_redraw(true);
             }
             Some(Err(())) => {
@@ -651,16 +716,13 @@ impl GameState {
                     ChatMessageTags::warning(),
                     "Use comma after the name for targeted chat.".to_string(),
                 );
-                result.merge(self.finish_input_command_submission(command));
+                result.merge(self.finish_input_command_submission(submitted));
                 return result.with_redraw(true);
             }
             None => {}
         }
 
-        if matches!(
-            command,
-            "/tell" | "/t" | "/send" | "/whisper" | "/w"
-        ) {
+        if matches!(command, "/tell" | "/t" | "/send" | "/whisper" | "/w") {
             self.log_command_usage("Usage: /tell <NAME>, <MSG>");
             return result.with_redraw(true);
         }
@@ -679,7 +741,7 @@ impl GameState {
                 target,
                 message: message.to_string(),
             });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -703,7 +765,7 @@ impl GameState {
                 target,
                 message: message.to_string(),
             });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -719,7 +781,7 @@ impl GameState {
             result
                 .commands
                 .push(ClientCommand::Talk(message.to_string()));
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -733,7 +795,7 @@ impl GameState {
                 channel: ChatChannelKind::Allegiance,
                 message: message.to_string(),
             });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -761,7 +823,7 @@ impl GameState {
                 ChatMessageTags::system(),
                 format!("Swearing allegiance to {}...", player_name),
             );
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -777,7 +839,7 @@ impl GameState {
             result
                 .actions
                 .push(crate::types::AppUiAction::OpenUnswearConfirmation { target }.into());
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -791,13 +853,13 @@ impl GameState {
                 channel: ChatChannelKind::Fellowship,
                 message: message.to_string(),
             });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
         if command == "/party" {
             result.commands.push(ClientCommand::ShowPartyStatus);
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -815,7 +877,7 @@ impl GameState {
             result
                 .actions
                 .push(crate::types::AppAction::Scoot { distance_m });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -823,7 +885,7 @@ impl GameState {
             result
                 .actions
                 .push(crate::types::AppAction::Scoot { distance_m: 1.0 });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -843,7 +905,7 @@ impl GameState {
                     name.to_string()
                 },
             });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -859,7 +921,7 @@ impl GameState {
             result
                 .actions
                 .push(crate::types::AppAction::InviteToParty { target });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -897,7 +959,7 @@ impl GameState {
                 ChatMessageTags::system(),
                 format!("Promoting {} to party leader...", member.name),
             );
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -908,7 +970,7 @@ impl GameState {
 
         if command == "/leave" {
             result.commands.push(ClientCommand::LeaveParty);
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -924,7 +986,7 @@ impl GameState {
             result
                 .actions
                 .push(crate::types::AppAction::UninviteFromParty { target });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -937,7 +999,7 @@ impl GameState {
             result.commands.push(ClientCommand::AddPlayerPermission {
                 player_name: player_name.to_string(),
             });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -950,7 +1012,7 @@ impl GameState {
             result.commands.push(ClientCommand::RemovePlayerPermission {
                 player_name: player_name.to_string(),
             });
-            result.merge(self.finish_input_command_submission(command));
+            result.merge(self.finish_input_command_submission(submitted));
             return result.with_redraw(true);
         }
 
@@ -983,45 +1045,25 @@ impl GameState {
                 result.actions.push(crate::types::AppAction::SetCombatMode {
                     on: !crate::pages::game::state::domains::is_in_combat_mode(self),
                 });
-                result.merge(self.finish_input_command_submission(command));
-                result.with_redraw(true)
-            }
-            "/ls" | "/lifestone" => {
-                result.commands.push(ClientCommand::RecallLifestone);
-                result.merge(self.finish_input_command_submission(command));
-                result.with_redraw(true)
-            }
-            "/arena" => {
-                result.commands.push(ClientCommand::TeleportToPklArena);
-                result.merge(self.finish_input_command_submission(command));
-                result.with_redraw(true)
-            }
-            "/mp" => {
-                result.commands.push(ClientCommand::TeleportToMarketplace);
-                result.merge(self.finish_input_command_submission(command));
+                result.merge(self.finish_input_command_submission(submitted));
                 result.with_redraw(true)
             }
             "/pkl" => {
                 result.commands.push(ClientCommand::EnterPkLite);
-                result.merge(self.finish_input_command_submission(command));
-                result.with_redraw(true)
-            }
-            "/hq" => {
-                result.commands.push(ClientCommand::RecallAllegianceHousing);
-                result.merge(self.finish_input_command_submission(command));
+                result.merge(self.finish_input_command_submission(submitted));
                 result.with_redraw(true)
             }
             "/rip" => {
                 result.commands.push(ClientCommand::Suicide);
-                result.merge(self.finish_input_command_submission(command));
+                result.merge(self.finish_input_command_submission(submitted));
                 result.with_redraw(true)
             }
-            _ if command.starts_with("/option") => self.handle_options_command(command),
+            _ if command.starts_with("/option") => self.handle_options_command(command, submitted),
             _ => {
-                result.merge(self.finish_input_command_submission(command));
+                result.merge(self.finish_input_command_submission(submitted));
                 result
                     .commands
-                    .push(ClientCommand::Talk(command.to_string()));
+                    .push(ClientCommand::Talk(command.replacen('/', "@", 1)));
                 result.with_redraw(true)
             }
         }
@@ -1112,6 +1154,29 @@ mod tests {
                 .iter()
                 .any(|message| message.text.contains("/pkl"))
         );
+    }
+
+    #[test]
+    fn rest_postures_use_local_actions_and_refuse_midair_rest() {
+        use holtburger_core::RestPosture;
+        let mut state = GameState::new(Guid(1), "Player".into(), "World".into());
+        state.view.focused_pane = FocusedPane::Input;
+        state.update_layout(ratatui::layout::Rect::new(0, 0, 120, 80));
+        state.data.combat_mode = holtburger_protocol::messages::combat::CombatMode::NonCombat;
+        for (text, posture) in [
+            ("/sit", RestPosture::Sitting),
+            ("@crouch", RestPosture::Crouching),
+            ("/lie", RestPosture::Lying),
+            ("/stand", RestPosture::Standing),
+        ] {
+            state.chat_input.input.set_text(text);
+            let result = state.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(matches!(result.commands.as_slice(), [ClientCommand::Rest(p)] if *p == posture), "{text}");
+        }
+        state.data.player_grounded = Some(false);
+        state.chat_input.input.set_text("/sit");
+        let result = state.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(result.commands.is_empty());
     }
 
     #[test]
@@ -1434,9 +1499,13 @@ mod tests {
             "expected no commands; got {:?}",
             result.commands
         );
-        assert!(state.chat.messages.iter().any(|m| {
-            m.text == "Use comma after the name for targeted chat."
-        }));
+        assert!(
+            state
+                .chat
+                .messages
+                .iter()
+                .any(|m| { m.text == "Use comma after the name for targeted chat." })
+        );
     }
 
     #[test]
@@ -1985,6 +2054,82 @@ mod tests {
     }
 
     #[test]
+    fn at_prefix_preserves_multi_word_tell_and_original_history() {
+        let mut state = GameState::new(Guid(0x50000001), "Player".into(), "World".into());
+        state.view.focused_pane = FocusedPane::Input;
+        let submitted = "@tell New Friend, meet in town";
+        state.chat_input.input.set_text(submitted);
+        state.update_layout(ratatui::layout::Rect::new(0, 0, 120, 80));
+        let result = state.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(result.commands.first(), Some(ClientCommand::Tell {target, message})
+            if target == "New Friend" && message == "meet in town")
+        );
+        assert_eq!(state.chat_input.input_history, [submitted]);
+        assert!(
+            matches!(result.actions.first(), Some(AppAction::UiAction { action: AppUiAction::FinishInputCommandSubmission { command } }) if command == submitted)
+        );
+    }
+
+    #[test]
+    fn web_only_agent_commands_stay_local() {
+        for line in [
+            "/api on",
+            "/bot local text",
+            " @BOT local text",
+            "@api status",
+        ] {
+            let mut state = GameState::new(Guid(0x50000001), "Player".into(), "World".into());
+            state.view.focused_pane = FocusedPane::Input;
+            state.chat_input.input.set_text(line);
+            state.update_layout(ratatui::layout::Rect::new(0, 0, 120, 80));
+            let result = state.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(result.commands.is_empty());
+            assert!(
+                state
+                    .chat
+                    .messages
+                    .iter()
+                    .any(|m| m.text.contains("holtburger-web"))
+            );
+        }
+    }
+
+    #[test]
+    fn location_and_escaped_commands_preserve_input_history() {
+        for (text, wire) in [
+            ("@LOC", None),
+            ("/loc", None),
+            ("/loc extra", Some("@loc extra")),
+            (" /loc", Some("@loc")),
+            ("@serverOnly", Some("@serverOnly")),
+            ("  /help", Some(" /help")),
+            (" *wave*  ", Some("*wave*  ")),
+        ] {
+            let mut state = GameState::new(Guid(0x50000001), "Player".into(), "World".into());
+            state.view.focused_pane = FocusedPane::Input;
+            state.chat_input.input.set_text(text);
+            state.update_layout(ratatui::layout::Rect::new(0, 0, 120, 80));
+            let result = state.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(state.chat_input.input_history, [text]);
+            if let Some(expected) = wire {
+                assert!(
+                    matches!(result.commands.first(), Some(ClientCommand::Talk(m)) if m == expected)
+                );
+            } else {
+                assert!(result.commands.is_empty());
+                assert!(
+                    state
+                        .chat
+                        .messages
+                        .iter()
+                        .any(|m| m.text == "Player location is unavailable.")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unknown_slash_command_falls_back_to_talk_submission() {
         let player_guid = Guid(0x50000001);
         let mut state = GameState::new(player_guid, "Player".to_string(), "World".to_string());
@@ -2003,7 +2148,7 @@ mod tests {
         ));
         assert!(matches!(
             result.commands.first(),
-            Some(ClientCommand::Talk(text)) if text == "/wave hello"
+            Some(ClientCommand::Talk(text)) if text == "@wave hello"
         ));
         assert!(result.redraw_requested());
         assert_eq!(state.view.focused_pane, FocusedPane::Input);

@@ -143,6 +143,35 @@ await run.check("no kit → potion (UseObject); no potion → food; kit before p
   assert.deepEqual(w.host.actions("UseObject").at(-1), ["UseObject", FOOD]);
 });
 
+await run.check("emergency kits have an independent switch, with a retained inclusive threshold", () => {
+  const w = world({ values: { HealAt: 0, EmergencyHealAt: 27 }, consumables: [E(KIT, "Healing Kit", "HealthKit")], inv: [kitRow()] });
+  const tick = () => w.tick(F.ctx({ inCombat: true }));
+  w.host.setVital(1, 28);
+  assert.equal(tick(), false);
+  w.host.setVital(1, 27);
+  w.options.set("EmergencyHealOn", false);
+  assert.equal(tick(), false);
+  w.options.set("EmergencyHealOn", true);
+  assert.equal(w.options.getValue("EmergencyHealAt"), 27);
+  w.host.mode = 8;
+  assert.equal(tick(), false);
+  w.host.mode = 2;
+  assert.equal(tick(), true);
+  assert.deepEqual(w.host.calls.at(-1), ["UseItemOnTarget", KIT, ME]);
+});
+
+await run.check("Stamina to Health has its own switch and zero disables conversion", async () => {
+  const { RynthVitals } = await import("../rynth/vitals.js");
+  const loop = new RynthVitals({ s: { playerKnownSpells: () => [1664] } });
+  const f = { hp: 30, stam: 21, mana: 100 };
+  assert.equal(loop._decide(f, true).spell, 1664);
+  assert.equal(loop._decide(f, true, false), null);
+  assert.equal(loop._decide(f, true, true).spell, 1664);
+  assert.equal(loop._decide({ ...f, stam: 20 }, true), null);
+  loop.cfg.emergencyHp = 0;
+  assert.equal(loop._decide({ ...f, hp: 0 }, true), null);
+});
+
 await run.check("in-combat thresholds (HealAt 60) vs idle (TopOffHP 95)", () => {
   const w = world({ consumables: [E(KIT, "Healing Kit", "HealthKit")], inv: [kitRow()] });
   w.host.setVital(1, 70);

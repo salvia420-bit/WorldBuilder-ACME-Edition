@@ -132,6 +132,29 @@ pub(super) async fn handle(ctx: &mut LoopCtx, cmd: SessionCommand) -> LoopFlow {
                 LoopFlow::Exit
             );
         }
+        SessionCommand::ReviewedSalvage { review, result } => {
+            use holtburger_world::crafting::salvage::SalvageEvaluation;
+            let items = review.sources.iter().map(|source| source.guid).collect::<Vec<_>>();
+            let evaluation = world.borrow().as_ref().map(|w| w.evaluate_salvage(review.tool, &items));
+            let Some(evaluation) = evaluation else { return LoopFlow::Continue; };
+            if !matches!(&evaluation, SalvageEvaluation::Ready { review: fresh, .. } if fresh == review.as_ref()) {
+                let _ = result.send(serde_json::json!({
+                    "kind": "changed", "evaluation": crate::live_api::salvage_view(evaluation)
+                }).to_string());
+                return LoopFlow::Continue;
+            }
+            let action = holtburger_protocol::messages::GameAction::SalvageItemsWith(Box::new(
+                holtburger_protocol::messages::SalvageItemsWithActionData {
+                    tool_guid: review.tool.guid,
+                    items,
+                },
+            ));
+            send_or_disconnect!(
+                queued_events, e, send_ordered!(movement, session, action),
+                "recv_loop: send_action(SalvageItemsWith): {e}", "reviewed_salvage: {e}", LoopFlow::Exit
+            );
+            let _ = result.send(r#"{"kind":"dispatched"}"#.to_string());
+        }
         SessionCommand::SalvageItemsWith { tool_guid, items } => {
             // R14: GameActionCreateTinkeringTool (0x027D). The
             // actiondata pack order + parity fixture

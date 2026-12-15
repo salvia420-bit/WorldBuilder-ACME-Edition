@@ -489,6 +489,12 @@ export function initCharacterSelect(deps) {
     },
     isOpen: () => root.dataset.open === "1",
     refresh: render,
+    enterCharacter(id) {
+      if (state.entering || veil.dataset.open === "1" || !state.rows.some(r => r.id === id && !r.greyed)) return false;
+      select(id);
+      enter();
+      return state.entering;
+    },
     /** Test / agent hooks. */
     _state: state,
     _select: select,

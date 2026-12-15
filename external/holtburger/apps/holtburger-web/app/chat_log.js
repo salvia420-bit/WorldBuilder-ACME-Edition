@@ -222,8 +222,12 @@ export function talkFocusById(id) {
  * Returns "" for blank input.
  */
 export function buildOutgoingLine(focus, text) {
-  const t = String(text ?? "").trim();
+  const raw = String(text ?? "");
+  const t = raw.trim();
   if (!t) return "";
+  // A space before a command or pose escapes local interpretation.
+  // Preserve it across the chat-panel -> chat-form handoff.
+  if (/^\s/.test(raw) && (/^[/@:;]/.test(t) || /[*<]/.test(t))) return raw;
   if (/^[/@:;]/.test(t)) return t;
   return `${focus?.prefix ?? ""}${t}`;
 }

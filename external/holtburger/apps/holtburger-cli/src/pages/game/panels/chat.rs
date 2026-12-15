@@ -775,7 +775,10 @@ mod tests {
 
     static TEST_LOGGER: TestLogger = TestLogger;
     static INIT_LOGGER: Once = Once::new();
-    static CAPTURED_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    // Log is installed globally, but assertions belong to the current test.
+    thread_local! {
+        static CAPTURED_LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 
     impl log::Log for TestLogger {
         fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -784,10 +787,9 @@ mod tests {
 
         fn log(&self, record: &log::Record) {
             if self.enabled(record.metadata()) {
-                CAPTURED_LOGS
-                    .lock()
-                    .expect("test logger should lock")
-                    .push(format!("[{}] {}", record.level(), record.args()));
+                CAPTURED_LOGS.with_borrow_mut(|lines| {
+                    lines.push(format!("[{}] {}", record.level(), record.args()));
+                });
             }
         }
 
@@ -800,10 +802,7 @@ mod tests {
             log::set_max_level(log::LevelFilter::Info);
         });
 
-        CAPTURED_LOGS
-            .lock()
-            .expect("test logger should lock")
-            .clear();
+        CAPTURED_LOGS.with_borrow_mut(Vec::clear);
     }
 
     #[test]
@@ -1183,13 +1182,13 @@ mod tests {
         let mut chat = ChatState::new(None);
         chat.log(ChatMessageTags::chat(), "echo this chat line".to_string());
 
-        let captured = CAPTURED_LOGS.lock().expect("test logger should lock");
+        let captured = CAPTURED_LOGS.take();
         assert!(
             captured
                 .iter()
                 .any(|message| message.contains("echo this chat line")),
             "expected chat line to be echoed into the debug log, got {:?}",
-            *captured
+            captured
         );
     }
 
@@ -1203,11 +1202,11 @@ mod tests {
             None,
         );
 
-        let captured = CAPTURED_LOGS.lock().expect("test logger should lock");
+        let captured = CAPTURED_LOGS.take();
         assert!(
             captured.is_empty(),
             "expected no echoed debug log entries, got {:?}",
-            *captured
+            captured
         );
     }
 
@@ -1221,11 +1220,11 @@ mod tests {
             "captured logger line".to_string(),
         );
 
-        let captured = CAPTURED_LOGS.lock().expect("test logger should lock");
+        let captured = CAPTURED_LOGS.take();
         assert!(
             captured.is_empty(),
             "expected no echoed debug log entries, got {:?}",
-            *captured
+            captured
         );
     }
 }

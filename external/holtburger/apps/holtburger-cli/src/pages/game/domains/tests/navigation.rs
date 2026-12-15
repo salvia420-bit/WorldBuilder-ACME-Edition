@@ -125,6 +125,7 @@ fn navigation_snapshot_includes_projected_self_movement_kinematics() {
         stance: 0x8000_003D,
         base_walk_forward_velocity: Vector3::new(1.0, 0.0, 0.0),
         base_run_forward_velocity: Vector3::new(2.0, 0.0, 0.0),
+        base_sidestep_right_velocity: Vector3::new(1.25, 0.0, 0.0),
         base_turn_left_omega: Vector3::new(0.0, 0.0, -1.5),
         base_turn_right_omega: Vector3::new(0.0, 0.0, 1.5),
     };

@@ -24,6 +24,9 @@ pub(crate) async fn handle_command(ctx: &mut LoopCtx, cmd: SessionCommand) -> Lo
         c @ SessionCommand::VehicleSend { .. } => vehicle::handle(ctx, c).await,
         c @ (SessionCommand::PopulateTerrain { .. }
         | SessionCommand::RecallAllegianceHometown { .. }
+        | SessionCommand::TeleToMarketPlace
+        | SessionCommand::TeleToHouse
+        | SessionCommand::TeleToMansion
         | SessionCommand::TeleToLifestone { .. }
         | SessionCommand::EnterPkLite { .. }
         | SessionCommand::TeleToPkArena { .. }
@@ -45,6 +48,7 @@ pub(crate) async fn handle_command(ctx: &mut LoopCtx, cmd: SessionCommand) -> Lo
         | SessionCommand::StopStick { .. }
         | SessionCommand::AnimationDone { .. }
         | SessionCommand::Jump { .. }
+        | SessionCommand::LiveDrive(_)
         | SessionCommand::SetMovementInput { .. }
         | SessionCommand::KeyAction { .. }
         | SessionCommand::TickMovement { .. }) => movement::handle(ctx, c).await,
@@ -62,6 +66,7 @@ pub(crate) async fn handle_command(ctx: &mut LoopCtx, cmd: SessionCommand) -> Lo
         | SessionCommand::RequestAppraisal { .. }
         | SessionCommand::UseWithTarget { .. }
         | SessionCommand::SalvageItemsWith { .. }
+        | SessionCommand::ReviewedSalvage { .. }
         | SessionCommand::GiveObject { .. }
         | SessionCommand::BuyFromVendor { .. }
         | SessionCommand::SellToVendor { .. }
@@ -91,6 +96,8 @@ pub(crate) async fn handle_command(ctx: &mut LoopCtx, cmd: SessionCommand) -> Lo
         | SessionCommand::SendSoulEmote { .. }
         | SessionCommand::BroadcastEmoteMotion { .. }
         | SessionCommand::SendTell { .. }
+        | SessionCommand::TellNpc { .. }
+        | SessionCommand::CorpseConsent { .. }
         | SessionCommand::SendChannel { .. }
         | SessionCommand::SendTurbineChannel { .. }
         | SessionCommand::FellowshipCreate { .. }
