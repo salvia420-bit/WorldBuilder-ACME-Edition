@@ -73,6 +73,8 @@ import { createFxGlowEffect, installFxGlowHandle } from "./vfx/fx_glow_effect.js
 import { createFxDecalEffect, installFxDecalHandle } from "./vfx/fx_decal_effect.js";
 import { fxDecalStats } from "./vfx/fx_decals.js";
 import { particlesOverCloudsEnabled, particlesOverHazeEnabled, collectLateFx, runLateFxBefore, runLateFxAfter } from "./particles_over_clouds.js";
+import { fadeCloseCloudOverlay } from "./cloud_edge_resolve.js";
+import { flightHorizonEnabled, installFlightAir, syncFlightHorizon } from "./flight_horizon.js";
 import { toneCurveName, toneMappingModeFor } from "./tone_curve.js";
 import { createColorGradeEffect, installColorGradeHandle } from "./color_grade.js";
 import { SsaoPass, SsaoCompositeEffect, installSsaoHandle } from "./ssao.js";
@@ -664,8 +666,7 @@ class ParticlesOverCloudsPass extends Pass {
     super(name, lateScene, camera);
     lateScene.name = `${name}.Scene`;
     // No graph walk of its own: `children` is handed the collected objects for
-    // the one render call. They keep their real parents and the matrixWorld the
-    // world pass's updateMatrixWorld computed this frame.
+    // the one render call. They keep their real parents.
     lateScene.matrixWorldAutoUpdate = false;
     this.worldScene = worldScene;
     this.needsSwap = false;
@@ -758,6 +759,11 @@ class ParticlesOverCloudsPass extends Pass {
     }
     const scene = this.scene;
     const cam = this.camera;
+    // The world walk updated the parents, but ?skipHiddenMatrix skipped the
+    // draw objects hidden by beginFrame. A new or resized particle bucket
+    // could therefore keep its identity transform forever. Refresh just the
+    // leaves against their real parents before the late and glow passes.
+    for (let i = 0; i < objs.length; i++) objs[i].updateWorldMatrix(false, false);
     // The SAME Fog object as the world pass ⇒ fogged particle programs keep
     // their fog and see no `materialProperties.fog !== fog` program change.
     scene.fog = this.worldScene?.fog ?? null;
@@ -1546,14 +1552,9 @@ export function createAtmospherePipeline(renderer, scene, camera, opts) {
   } else {
     setDrawSortPhase(renderer, _phaseOf, punchPhaseOpaqueSort);
   }
-  // Compose coarse front-to-back octave depth bands (`depthBandSort`) with
-  // `punchPhase` + `program.id` + `material.id` under reversed-Z when no
-  // explicit `?depthBandSort` URL parameter was supplied.
-  try {
-    if (new URLSearchParams(globalThis.location?.search || "").get("depthBandSort") == null) {
-      globalThis.window?.__depthBandSort?.set?.(1);
-    }
-  } catch (_) {}
+  // installDepthBandSort owns the distance-band setting. Leave the default
+  // opaque order grouped by program and material within each phase. Creating
+  // or rebuilding a composer must preserve any live override as well.
 
   // ?indoorDepthSplit (2026-08-04). Published once per tick by cells.js
   // `tickCellVisibility3D` via `setIndoorSplitArmed`; read by
@@ -1734,7 +1735,10 @@ export function createAtmospherePipeline(renderer, scene, camera, opts) {
   // Screen-space AO (ssao.js): its own half-res pass before the atmosphere
   // pass, composited as the FIRST effect of that pass so aerial perspective
   // (and the clouds) apply on top — distant haze is never darkened.
-  const ssaoPass = ssaoOpt ? new SsaoPass(camera) : null;
+  const ssaoPass = ssaoOpt ? new SsaoPass(camera, {
+    gtao: opts.gtao,
+    sscsStrength: opts.sscs == null ? undefined : (opts.sscs ? 1 : 0),
+  }) : null;
   // 2026-10-08 — ?layerHaze (default 0.4): after the clouds / aerial
   // perspective pass, before bloom + tone mapping (see layered_haze.js); on the
   // split chain also before the late particles (PostChainHazePass, or under
@@ -1884,6 +1888,9 @@ export function createAtmospherePipeline(renderer, scene, camera, opts) {
     cloudOverlayForMain && typeof cloudOverlayForMain.adoptMainPass === "function"
       ? (cloudOverlayForMain.volume?.effect ?? null)
       : null;
+  if (cloudsMain) aerialPerspective.fragmentShader = fadeCloseCloudOverlay(aerialPerspective.fragmentShader);
+  const flightBand = flightHorizonEnabled() ? installFlightAir(aerialPerspective) : null;
+  if (flightBand && layeredHaze) layeredHaze.material.uniforms.uHazeFlight.value = flightBand;
 
   // `?particlesOverClouds` (2026-10-07, DEFAULT ON) — split the post chain
   // around a late particle draw (see ParticlesOverCloudsPass). Only when the
@@ -2086,8 +2093,10 @@ export function createAtmospherePipeline(renderer, scene, camera, opts) {
         depthTexture: stableDepthShare
           ? (composer.depthRenderTarget ? composer.depthRenderTarget.depthTexture : null)
           : composer.inputBuffer.depthTexture,
-        envCubeTexture: opts?.envCubeTexture || scene.environment || null,
-        envCubeSource: () => opts?.envCubeSource?.() || scene.environment || null,
+        terrainMask: !!opts.waterPassMask,
+        envCubeSource: opts.envCubeSource,
+        envCubeTexture: opts.envCubeTexture ?? (scene.environment?.isCubeTexture ? scene.environment : null),
+        waterReflectSource: opts.waterReflectSource,
         waterLevelSource: () => opts?.atmosphereRuntime?.waterLevel ?? 0.0,
       })
     : null;
@@ -2484,7 +2493,7 @@ export function createAtmospherePipeline(renderer, scene, camera, opts) {
      * dispatch — important for the `?nullRender=1` and capture-script
      * cadences that throttle the wasm session.
      */
-    preFrameSkySync(skyDome, mainCamera, atmosphereSky = null) {
+    preFrameSkySync(skyDome, mainCamera, atmosphereSky = null, flightFog = null) {
       // 2026-10-07 `?aerialSun` — AerialPerspective lights its inscatter with
       // the sky's sun (it was (0,0,0); see aerialSunEnabled). Two vec3 compares.
       if (aerialSunOn && atmosphereSky) syncAerialSun(aerialPerspective, atmosphereSky);
@@ -2509,6 +2518,11 @@ export function createAtmospherePipeline(renderer, scene, camera, opts) {
       // SeenOutside) black out exactly as before. Everything else in this
       // method (punch split, layer masks) still keys off `isIndoor`.
       const skyBlocked = landscapeSkip || !!(skyDome?._lastSkyBlocked ?? isIndoor);
+      if (flightBand) {
+        const skyBand = atmosphereSky?.skyMaterial?.uniforms?.hbFlightBand;
+        syncFlightHorizon(flightBand, mainCamera, skyBand && !skyBlocked ? flightFog : null);
+        skyBand?.value.copy(flightBand);
+      }
 
       // Sky-K.2 sky-pass + sky-camera sync (existing behaviour).
       if (skyRenderPass) {
@@ -2772,9 +2786,17 @@ export function createAtmospherePipeline(renderer, scene, camera, opts) {
       if (_unsealedIndoorWipeThisFrame && cloudsMainAdopted && cloudOverlayForMain) {
         cloudOverlayForMain._mainPassArmed = false;
       }
+      // A sealed dungeon has no outdoor geometry in the world pass.
+      // Skip the copy and buffer swap too. Respect a disabled pass on exit.
+      const waterMask = opts?.waterPassMask;
+      const skipWater = waterMask && waterPass?.enabled && opts.waterTerrain?.visible === false;
+      if (skipWater) waterPass.enabled = false;
+      if (waterMask) waterMask.value = waterPass?.enabled ? 1 : 0;
       try {
         composer.render(dt);
       } finally {
+        if (waterMask) waterMask.value = 0;
+        if (skipWater) waterPass.enabled = true;
         if (lateOpen) latePass.endFrame();
       }
     },

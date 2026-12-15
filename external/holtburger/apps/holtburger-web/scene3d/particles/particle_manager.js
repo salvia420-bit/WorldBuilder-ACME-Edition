@@ -75,6 +75,7 @@ import {
   GpParticleEmitter,
   applyGpParticleMaterial,
   gpBeginTick,
+  gpReleaseManager,
   gpConvertToMesh,
   gpEligible,
   gpEndTick,
@@ -587,6 +588,19 @@ function _instGeometryPredict(geometry) {
 }
 
 const _instColor = new THREE.Color();
+
+// InstancedMesh.setMatrixAt calls the slot matrix's toArray for every
+// visible particle. The general Matrix4 writer also serves ordinary arrays,
+// uniform uploads and many other callers. Keep these high-volume Float32
+// copies together, with the usual Matrix4 semantics for other destinations.
+// Only the private, detached slot matrices use this writer.
+function particleMatrixToArray(array, offset = 0) {
+  if (array instanceof Float32Array && offset >= 0 && offset + 16 <= array.length) {
+    array.set(this.elements, offset);
+    return array;
+  }
+  return THREE.Matrix4.prototype.toArray.call(this, array, offset);
+}
 // Tier 2 `?fxMotion`: per-particle velocity scratch (particleFxSlotVelocity).
 const _fxVelOut = [0, 0, 0];
 // ?gpuParticles (DEFAULT OFF): the f64 twin position + the kid push's matrix-shaped
@@ -822,9 +836,7 @@ export class SharedAlphaBuckets {
         // ?gpuParticles: a gpu bucket's instance matrix is never re-uploaded.
         if (gpOn === true && b.gp === true) { if (im.count !== 0) im.count = 0; } else _parkBucket(im);
         if (b.idle >= _INST_BUCKET_IDLE_TICKS) {
-          try { im.parent?.remove(im); } catch (_) {}
-          try { im.material?.dispose?.(); } catch (_) {}
-          try { im.dispose?.(); } catch (_) {}
+          disposeBucket(im);
           this.buckets.delete(key);
           this.stats.reaped++;
         }
@@ -854,6 +866,24 @@ export class SharedAlphaBuckets {
 }
 /** The registry every ParticleManager shares (`?particleSharedAlpha`, default ON; `=off` escape). */
 export const sharedAlphaBuckets = new SharedAlphaBuckets();
+
+// Texture streaming can replace and dispose a preview while a particle
+// bucket, its glow pass or a pooled slot still holds the clone's old map.
+// Follow the cache-owned source at draw time, even if glow renders first.
+// No reverse references from the cache to retired emitters or their slots.
+function syncParticleMap() {
+  const map = this._particleMapSource.map;
+  if (map === this.map) return;
+  if (!map || !this.map || map.channel !== this.map.channel) this.needsUpdate = true;
+  if (this.emissiveMap && this.emissiveMap === this.map) this.emissiveMap = map;
+  this.map = map;
+}
+
+function followParticleMap(mat, base) {
+  if (!base?.map || !mat) return;
+  mat._particleMapSource = base._particleMapSource || base;
+  mat.onBeforeRender = syncParticleMap;
+}
 
 // ── ?particleAlphaRetail (2026-10-19, DEFAULT ON — owner: default-on; `=off` escape) ──
 // Retail draws an Alpha (0x100) particle surface blended with NO alpha test and
@@ -2021,14 +2051,26 @@ function _disposeMaterialIfOwned(mat) {
   } catch (_) {}
 }
 
+// An instance bucket owns its instance attributes and material clones.
+// Its geometry follows the lifetime of the source model (see _instGeometryFor).
+function disposeBucket(im) {
+  try { im.parent?.remove(im); } catch (_) {}
+  try { im.material?.dispose?.(); } catch (_) {}
+  try { im.userData?.__fxGlowMat?.dispose?.(); } catch (_) {}
+  try { im.dispose?.(); } catch (_) {}
+}
+
 export class ParticleManager {
   /**
    * @param {object} opts
+   * @param {() => void} [opts.disposeModels] Release geometry owned by the factories.
    * @param {THREE.Object3D} opts.scene Where active particle meshes are added.
    * @param {(hwGfxObjId:number) => Promise<THREE.BufferGeometry>|THREE.BufferGeometry} opts.geometryFactory
    * @param {(hwGfxObjId:number) => Promise<THREE.Material>|THREE.Material} opts.materialFactory
    */
   constructor(opts) {
+    this._disposed = false;
+    this._disposeModels = opts.disposeModels;
     this.nextEmitterId = 1;
     /** @type {Map<number, ParticleEmitter>} */
     this.particleTable = new Map();
@@ -2363,6 +2405,7 @@ export class ParticleManager {
     // `|sky` keeps patched sky-glow clones out of a world emitter's pool.
     const poolKey = `${(hwGfxObjId >>> 0)}|${baseIsAdditive ? 1 : 0}|${baseMaterial.uuid}${skyGlow ? "|sky" : ""}`;
     const mat = this._takePooledMaterial(poolKey) || baseMaterial.clone();
+    followParticleMap(mat, baseMaterial);
     // Perf FU4 (2026-05-18) — per-emitter Additive vs Alpha branch.
     // E5 (e1339af) shipped a single conservative middle ground for
     // ALL particles because the wasm `ParticleEmitterJs` getter
@@ -2382,11 +2425,11 @@ export class ParticleManager {
       mat.blending = THREE.AdditiveBlending;
       mat.depthWrite = false;
     } else {
+      mat.blending = THREE.NormalBlending;
       // Alpha path — keep E5's conservative middle ground. The
       // alphaTest catches near-zero alpha and enables depth-write
       // for those pixels, which is most of the depth-write win
-      // even on soft-edged sprites. Default `mat.blending` stays
-      // at `THREE.NormalBlending` from the clone.
+      // even on soft-edged sprites.
       // ?particleAlphaRetail (default on): retail's state instead — see
       // `particleAlphaRetailEnabled`.
       const retail = particleAlphaRetailEnabled();
@@ -2517,6 +2560,7 @@ export class ParticleManager {
    *        or, when `blocking`, when the id is already live.
    */
   async addEmitter(req) {
+    if (this._disposed) return 0;
     const {
       emitterInfo,
       parent,
@@ -2586,7 +2630,7 @@ export class ParticleManager {
       this.destroyParticleEmitter(emitterId);
     }
 
-    const info = (emitterInfo instanceof ParticleEmitterInfo)
+    let info = (emitterInfo instanceof ParticleEmitterInfo)
       ? emitterInfo
       : new ParticleEmitterInfo(emitterInfo);
 
@@ -2604,6 +2648,7 @@ export class ParticleManager {
 
     // Build the shared geometry + per-slot material clones.
     const geometry = await this._geometryFactory(info.hwGfxObjId);
+    if (this._disposed) return 0;
 
     // 2026-07-26 null-geometry guard — the TWIN of the 2026-06-20 white-box
     // null-MATERIAL guard at the top of this file, and the fix for the
@@ -2622,9 +2667,7 @@ export class ParticleManager {
     // statics.js `_runStaticParticleChain` skips the `attached += 1`).
     //
     // WHY it resolves null (traced 2026-07-26): both production factories
-    // (statics.js `resolveGfxObj` and entities.js `_ensureWorldParticleManager`
-    // → `resolveGfxObj`) end in `r?.geometry ?? null`, and their shared
-    // resolve chain returns null on FOUR conditions, three of them silent:
+    // (particleModels in model_cache.js) can fail at four stages:
     //   1. `wasmExports.fetchBuildingPlacement(did)` throws — logged upstream.
     //   2. `bundle.partCount === 0` — the SetupModel/GfxObj decoded to no parts.
     //   3. `takePartMeshes()[0]` is absent.
@@ -2677,6 +2720,7 @@ export class ParticleManager {
     }
 
     const baseMaterial = await this._materialFactory(info.hwGfxObjId);
+    if (this._disposed) return 0;
 
     // Perf FU4 (2026-05-18) — classify additive-vs-alpha BEFORE the
     // per-slot clone loop so all slots of one emitter take the same
@@ -2705,6 +2749,25 @@ export class ParticleManager {
           baseIsAdditive = true;
         }
       }
+    }
+
+    // The pool mist expands to 20 m across. At Cragstone more than 140
+    // overlapping additive sprites clipped the entire plunge pool to white.
+    // The overlapping blue sheets also need headroom over the terrain foam.
+    // The fast streaks at Ithaenc share the mist GfxObj but stay additive.
+    // JS slots and the Rust kernel both read these endpoints. Copy the
+    // descriptor so creating a second emitter doesn't scale opacity again.
+    const poolMist = info.id === 0x3200000c && info.hwGfxObjId === 0x0100141c;
+    const streak = info.id === 0x320004a3 && info.hwGfxObjId === 0x0100141c;
+    const sheet = (info.id === 0x32000031 || info.id === 0x320004a2 || info.id === 0x320004a4)
+      && info.hwGfxObjId === 0x0100109e;
+    if (poolMist || sheet || streak) {
+      const opacity = poolMist || streak ? 0.16 : 0.21;
+      if (poolMist) baseIsAdditive = false;
+      info = Object.assign(Object.create(Object.getPrototypeOf(info)), info, {
+        startTrans: 1 - (1 - info.startTrans) * opacity,
+        finalTrans: 1 - (1 - info.finalTrans) * opacity,
+      });
     }
 
     // Instanced path decision — additive-only (see the header note); every
@@ -2773,6 +2836,7 @@ export class ParticleManager {
         // would substitute its default white MeshBasicMaterial (the white
         // box). Render nothing instead via the shared invisible material.
         const mesh = new THREE.Mesh(geometry, mat || noSurfaceParticleMaterial());
+        if (useInst && mesh.matrix?.isMatrix4) mesh.matrix.toArray = particleMatrixToArray;
         // RP6 culls per EMITTER (see tick()), so three's per-object frustum test
         // is redundant here. (The old comment said "sky-cell particles always
         // render" — misleading: this factory serves BOTH world-anchored static
@@ -2849,6 +2913,12 @@ export class ParticleManager {
     emitter._baseIsAdditive = baseIsAdditive;
 
     const ok = await emitter.setInfo(info);
+    if (this._disposed) {
+      // setInfo may have allocated slots over several microtasks, but
+      // initEnd has not registered a GPU row or activated any of them yet.
+      for (const slot of emitter.partStorage || []) _disposeMaterialIfOwned(slot?.material);
+      return 0;
+    }
     if (!ok) {
       return 0;
     }
@@ -2996,6 +3066,7 @@ export class ParticleManager {
 
   /** ACE `UpdateParticles()` (ParticleManager.cs:52-64). Per-frame. */
   tick() {
+    if (this._disposed) return;
     holdTimeLatch();
     try {
       return this._tickLatched();
@@ -3056,6 +3127,7 @@ export class ParticleManager {
     // quads toward the viewer after their per-particle walk. null when disabled
     // (?particleBillboard=off) or no camera is resolvable → leave orientations.
     const bbCamera = BILLBOARD_DISABLED ? null : _rp6ResolveCamera();
+    this._foliage?.tick(bbCamera || camera || _rp6ResolveCamera());
     // ?gpuParticles: this manager's row (clock, dt, the billboard camera) — the
     // camera the CPU billboard pass would have used this tick.
     if (gpOn) gpBeginTick(this, currentTime(), bbCamera);
@@ -3624,6 +3696,7 @@ export class ParticleManager {
   /** One bucket's InstancedMesh (not yet parented) for an emitter's (gfxobj, layer, blend). */
   _makeBucketIm(emitter, gfx, layer, alpha) {
     const mat = emitter._instBaseMat.clone();
+    followParticleMap(mat, emitter._instBaseMat);
     if (alpha) {
       _configureAlphaBucketMaterial(mat);
     } else {
@@ -3768,12 +3841,7 @@ export class ParticleManager {
     if (!want) {
       // Drop the buckets so nothing stale draws; they rebuild on the next tick
       // if we flip back.
-      for (const b of this._instBuckets.values()) {
-        try { b.im.parent?.remove(b.im); } catch (_) {}
-        try { b.im.material?.dispose?.(); } catch (_) {}
-        try { b.im.userData?.__fxGlowMat?.dispose?.(); } catch (_) {}
-        try { b.im.dispose?.(); } catch (_) {}
-      }
+      for (const b of this._instBuckets.values()) disposeBucket(b.im);
       this._instBuckets.clear();
     }
     return { on: want, flipped, ...this.instancingDiag() };
@@ -3828,12 +3896,7 @@ export class ParticleManager {
         if (gpOn === true && b.gp === true) { if (im.count !== 0) im.count = 0; } else _parkBucket(im);
         b.idle = (b.idle | 0) + 1;
         if (b.idle >= _INST_BUCKET_IDLE_TICKS) {
-          try { im.parent?.remove(im); } catch (_) {}
-          // The bucket material is OUR clone (_appendInstances); the geometry
-          // is the shared `_instGeomCache` clone and is NOT disposed here.
-          try { im.material?.dispose?.(); } catch (_) {}
-          try { im.userData?.__fxGlowMat?.dispose?.(); } catch (_) {}
-          try { im.dispose?.(); } catch (_) {}
+          disposeBucket(im);
           this._instBuckets.delete(key);
         }
         continue;
@@ -3854,6 +3917,42 @@ export class ParticleManager {
       // ?particleUploadRange: count = n and upload only [0, n), not the capacity.
       _publishBucket(im, b.n);
     }
+  }
+
+  // Whole scene only. Normal emitter removal keeps the pools for reuse.
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    _allManagers.delete(this);
+    _instManagers.delete(this);
+    this.setCellLookup(null);
+    for (const id of this.particleTable.keys()) {
+      this.destroyParticleEmitter(id);
+      try { this.onEmitterRemoved?.(id, this); } catch (_) {}
+    }
+    this.onEmitterRemoved = null;
+    for (const b of this._instBuckets.values()) disposeBucket(b.im);
+    this._instBuckets.clear();
+
+    // Other managers with the same transform can use buckets hosted
+    // here. Drop only this scene's hosts. Live contributors rebuild in
+    // their own group on the next tick.
+    for (const [key, b] of sharedAlphaBuckets.buckets) {
+      if (b.scene !== this._scene) continue;
+      disposeBucket(b.im);
+      sharedAlphaBuckets.buckets.delete(key);
+    }
+    for (const pool of this._materialPool.values()) {
+      for (const mat of pool) _disposeMaterialIfOwned(mat);
+    }
+    this._materialPool.clear();
+    this._kids?.dispose();
+    this._kids = null;
+    gpReleaseManager(this);
+    this._rust?.sys.free?.();
+    this._rust = null;
+    this._disposeModels?.();
+    this._disposeModels = null;
   }
 
   /** ACE `StopParticleEmitter()` (ParticleManager.cs:66-73). */
@@ -3954,6 +4053,7 @@ registerFxGlowProvider({
     const ud = im.userData || (im.userData = {});
     if (ud.__fxGlowMat === undefined) {
       ud.__fxGlowMat = makeParticleFxGlowMaterial(im.material) || null;
+      followParticleMap(ud.__fxGlowMat, im.material);
       // ?gpuParticles (DEFAULT OFF): the twin shares the bucket's record indices,
       // so its program needs the same vertex patch (first use only).
       if (ud.gp === true && ud.__fxGlowMat) applyGpParticleMaterial(ud.__fxGlowMat, { fx: true });

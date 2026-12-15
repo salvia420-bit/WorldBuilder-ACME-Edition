@@ -447,7 +447,7 @@ export const REGISTRY = Object.freeze([
     name: "__hbFetch",
     status: "current",
     reads: "object",
-    evidence: "scene3d/pack_fetch_controller.js:1033",
+    evidence: "scene3d/pack_fetch_controller.js:1082",
     spec: "pass-10 S3 (pass 3 S9 completed)",
     availability: "flag:?packSource=on",
     note: "PackFetchController surface. wireWaitEvents is THE C5 instrument "
@@ -535,6 +535,10 @@ export const REGISTRY = Object.freeze([
       "ladder.floorLowerings": C("count"),
       "wasm.perInstance": L("json"),
       "wasm.summedBytes": L("bytes", ["wasmLinear", "allocated"]),
+      "wasm.pressurePerInstance": L("json"),
+      "wasm.pressureBytes": L("bytes", ["wasmLinear", "used"], {
+        note: "Live allocations for the pressure ladder, falling back to linear size on legacy instances.",
+      }),
       "wasm.instancesSummed": L("count"),
       tex: L("json", null, { note: "__texStats byClass vs budgets" }),
       "heap.usedJSHeapSize": L("bytes", ["heap", "used"]),

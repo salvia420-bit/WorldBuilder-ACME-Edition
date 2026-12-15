@@ -29,9 +29,8 @@ const DEFAULTS = Object.freeze({
   // No retail equivalent: holtburger's plugin bar (combat/spellbook/settings) is a
   // modern-MMO graft. Per direction 2026-05-22, each plugin is being folded into
   // its retail-equivalent panel (combat → inventory/equipment, spellbook → Magic
-  // Panel, settings → Options Panel). Until those exist, the bar starts minimized
-  // — the existing `≡` pill button (positioned bottom-right by default) keeps
-  // the legacy surfaces reachable.
+  // Panel, settings → Options Panel). The bar starts minimized. Its restore
+  // button sits next to the weather toggle at the top left by default.
   orientation: "v",
   minimized: true,
 });
@@ -373,39 +372,48 @@ const CSS = `
     position: fixed;
     width: 20px;
     height: 20px;
+    box-sizing: border-box;
+    padding: 0;
     display: flex;
     align-items: center;
     justify-content: center;
     background: url("./sprites/acsprites/icon-slot-bg.png") center/100% 100% no-repeat;
     border: none;
-    color: var(--hb-text-cream);
+    color: var(--hb-text-cream, #f0d8a0);
     font-family: var(--hb-font-serif);
     font-size: 11px;
     line-height: 1;
     cursor: pointer;
     z-index: 100;
     user-select: none;
-    opacity: 0.65;
+    opacity: 0.9;
     transition: opacity 120ms ease, filter 120ms ease;
   }
-  .hb-pill:hover {
+  .hb-pill:focus-visible {
+    outline: 2px solid var(--hbk-gold-bright, #f3d27a);
+    outline-offset: 1px;
+  }
+  .hb-pill:hover, .hb-pill:focus-visible {
     opacity: 1;
     filter: brightness(1.2);
   }
-  .hb-bar-weather svg,
-  .hb-weather-pill svg {
+  .hb-bar-weather svg {
     width: 66%;
     height: 66%;
     display: block;
     pointer-events: none;
   }
-  .hb-bar-weather.is-weather-off,
-  .hb-weather-pill.is-weather-off {
-    opacity: 0.52;
-    filter: grayscale(0.45);
+  .hb-pill svg {
+    width: 16px;
+    height: 16px;
+    display: block;
+    pointer-events: none;
   }
-  .hb-weather-pill.active {
-    opacity: 0.86;
+  .hb-bar-weather.is-weather-off {
+    opacity: 0.72;
+  }
+  .hb-weather-pill.is-weather-off {
+    color: var(--hb-text-cream-bright, #f0e8d0);
   }
   .hb-bar-weather .hb-weather-slash,
   .hb-weather-pill .hb-weather-slash {
@@ -1108,7 +1116,8 @@ export function mountBar({ client, root, slots: slotsOpt }) {
       pill.type = "button";
       pill.className = PILL_CLASS;
       pill.setAttribute("aria-label", "Restore bar");
-      pill.textContent = "≡";
+      pill.title = "Restore plugin bar";
+      pill.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path stroke="currentColor" stroke-width="1.6" d="M2 4h12M2 8h12M2 12h12"/></svg>';
       pill.addEventListener("click", restore);
       root.appendChild(pill);
     }

@@ -224,6 +224,27 @@ const posUpd = (guid, landblockId) => ({ kind: 0, guid, landblockId });
     JSON.stringify(emits2));
 }
 
+// A prefetched neighbour becoming the centre must still load the far row.
+// Real route from Holtburg past the south wall and across two more seams.
+{
+  const deps = makeDeps();
+  const ws = createWorldStreamer(deps);
+  ws.onPositionUpdate(posUpd(LOCAL_GUID, 0xa9b40019));
+  for (const cell of [0xa9b30020, 0xaab30001, 0xaab20010]) {
+    const centre = (cell & 0xffff0000) >>> 0;
+    deps.terrainPrefetchedLbs.add(centre);
+    deps.buildingAabbsPopulatedLbs.add(centre);
+    deps.calls.length = 0;
+    ws.onPositionUpdate(posUpd(LOCAL_GUID, cell));
+    ws.onPositionUpdate(posUpd(LOCAL_GUID, cell + 1));
+    for (const name of ["ensureTerrainAroundLandblock", "ensureBuildingAabbsAroundLandblock"]) {
+      const calls = deps.calls.filter(c => c[0] === name);
+      check(`${name} shifts once into resident LB ${centre.toString(16)}`,
+        calls.length === 1 && calls[0][1] === centre, JSON.stringify(calls));
+    }
+  }
+}
+
 // (vi) corner/edge LB → A4: world_stream hands the corner to the batched
 // facade ONCE (clamping moved INTO the facade — proven in
 // test_terrain_ring_batch.mjs). The facade-ABSENT fallback still clamps the

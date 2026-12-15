@@ -8,6 +8,7 @@
 //   - buildScissorLiftTable: <= 4 draw calls unloaded, animated split-rail U-deck (0.000 <-> 0.380 m)
 //   - 0 THREE.Light instances across all builders, AGX HDR PBR + 3-cascade CSM shader patching.
 
+import { FloorLayer, panelGrid } from "./pavement.js";
 import * as THREE_DEFAULT from "three";
 import { installCsmShaderPatch } from "../materials.js";
 import {
@@ -90,18 +91,6 @@ function mountStowedCargo(t, wcid, csmState) {
   return buildPallet(t, "standard", { stowed: true, csmState });
 }
 
-function addOutlineBox(acc, cx, cy, zBot, zTop, w, d, lineW, col) {
-  const cz = 0.5 * (zBot + zTop);
-  const hz = 0.5 * (zTop - zBot);
-  const hw = w * 0.5;
-  const hd = d * 0.5;
-  const lw = lineW * 0.5;
-  acc.box(cx, cy + hd - lw, cz, hw, lw, hz, col, col);
-  acc.box(cx, cy - hd + lw, cz, hw, lw, hz, col, col);
-  acc.box(cx - hw + lw, cy, cz, lw, Math.max(0.02, hd - lineW), hz, col, col);
-  acc.box(cx + hw - lw, cy, cz, lw, Math.max(0.02, hd - lineW), hz, col, col);
-}
-
 function disposeObjectTree(root, extras = []) {
   const disposedG = new Set();
   const disposedM = new Set();
@@ -162,31 +151,14 @@ export function buildConcreteApron(three, layout = null, options = {}) {
 
   // ---- DC 1: Concrete Slab & Expansion Joint Grid ----
   const slabAcc = new GeomAcc(3);
-  const tileW = 15.0;
-  const tileD = 15.0;
-  const nx = Math.max(1, Math.round(slabW / tileW));
-  const ny = Math.max(1, Math.round(slabD / tileD));
-  const stepX = slabW / nx;
-  const stepY = slabD / ny;
-  for (let ix = 0; ix < nx; ix++) {
-    for (let iy = 0; iy < ny; iy++) {
-      const cx = -slabW * 0.5 + (ix + 0.5) * stepX;
-      const cy = -slabD * 0.5 + (iy + 0.5) * stepY;
-      const shadeFactor = ((ix + iy) % 2 === 0) ? 1.0 : 0.96;
-      slabAcc.box(
-        cx,
-        cy,
-        apronZ * 0.5,
-        stepX * 0.5 - 0.015,
-        stepY * 0.5 - 0.015,
-        apronZ * 0.5,
-        cShade(pal.concrete, shadeFactor),
-        cShade(pal.concreteJoint, shadeFactor)
-      );
-    }
-  }
-  // Slab perimeter apron curb band (flush top at apronZ)
-  addOutlineBox(slabAcc, 0, 0, 0.0, apronZ, slabW, slabD, 0.35, pal.concreteBorder);
+  const slab = panelGrid({
+    x0: -slabW / 2, y0: -slabD / 2, x1: slabW / 2, y1: slabD / 2, z: apronZ,
+    columns: Math.max(1, Math.round(slabW / 15)), rows: Math.max(1, Math.round(slabD / 15)),
+    joint: 0.03, jointColor: pal.concreteJoint,
+    tileColor: (i, j) => cShade(pal.concrete, (i + j) % 2 === 0 ? 1 : 0.96),
+  });
+  slab.outline(0, 0, slabW, slabD, 0.35, pal.concreteBorder);
+  slab.emit(slabAcc);
 
   const slabMat = makeDeployablePbrMaterial(t, { roughness: 0.88, metalness: 0.04, csmState });
   slabMat.polygonOffset = true;
@@ -200,10 +172,7 @@ export function buildConcreteApron(three, layout = null, options = {}) {
 
   // ---- DC 2: Safety-Yellow Zone Markings, Drop Pads, Staging Bays & AGF Centerlines ----
   const markAcc = new GeomAcc(3);
-  const zMarkBot = apronZ;
-  const zMarkTop = apronZ + 0.002;
-  const zMarkMid = 0.5 * (zMarkBot + zMarkTop);
-  const zMarkHz = 0.5 * (zMarkTop - zMarkBot);
+  const markPaint = new FloorLayer(apronZ + 0.002);
 
   // Zone A ISO Container Drop Pad outlines & hatch bars
   const pads = Array.isArray(hub.dropPads) ? hub.dropPads : [];
@@ -211,8 +180,8 @@ export function buildConcreteApron(three, layout = null, options = {}) {
     const lx = pad.localPos ? pad.localPos[0] : (pad.pos[0] - ox);
     const ly = pad.localPos ? pad.localPos[1] : (pad.pos[1] - oy);
     const len = pad.containerKind === "20ft" ? 6.06 : 12.20;
-    addOutlineBox(markAcc, lx, ly, zMarkBot, zMarkTop, 2.75, len + 0.30, 0.14, pal.yellow);
-    markAcc.box(lx, ly - len * 0.5 - 0.60, zMarkMid, 1.30, 0.45, zMarkHz, pal.amber, pal.amber);
+    markPaint.outline(lx, ly, 2.75, len + 0.30, 0.14, pal.yellow);
+    markPaint.rect(lx, ly - len * 0.5 - 0.60, 1.30, 0.45, pal.amber);
   }
 
   // Zone B 12 Floor Staging Bay outlines (1.10 x 1.10 m)
@@ -220,7 +189,7 @@ export function buildConcreteApron(three, layout = null, options = {}) {
   for (const sb of staging) {
     const lx = sb.localPos ? sb.localPos[0] : (sb.pos[0] - ox);
     const ly = sb.localPos ? sb.localPos[1] : (sb.pos[1] - oy);
-    addOutlineBox(markAcc, lx, ly, zMarkBot, zMarkTop, 1.24, 1.24, 0.07, pal.yellow);
+    markPaint.outline(lx, ly, 1.24, 1.24, 0.07, pal.yellow);
   }
 
   // Zone C AGF Aisle centerlines & Cross-Aisle Highway borders
@@ -228,15 +197,16 @@ export function buildConcreteApron(three, layout = null, options = {}) {
   for (const ai of aisles) {
     const ly = Number.isFinite(ai.localY) ? ai.localY : (ai.y - oy);
     for (let dx = -16.0; dx <= +7.0; dx += 2.2) {
-      markAcc.box(dx, ly, zMarkMid, 0.65, 0.06, zMarkHz, pal.yellow, pal.yellow);
+      markPaint.rect(dx, ly, 0.65, 0.06, pal.yellow);
     }
   }
   // Main cross-aisle highway (y = +16..+24) & Zone D lane borders (y = -22, -32)
-  markAcc.box(0, +16.0, zMarkMid, 52.0, 0.08, zMarkHz, pal.yellow, pal.yellow);
-  markAcc.box(0, +24.0, zMarkMid, 52.0, 0.08, zMarkHz, pal.yellow, pal.yellow);
-  markAcc.box(0, -22.0, zMarkMid, 52.0, 0.08, zMarkHz, pal.yellow, pal.yellow);
-  markAcc.box(-28.0, -3.0, zMarkMid, 0.08, 19.0, zMarkHz, pal.yellow, pal.yellow);
+  markPaint.rect(0, +16.0, 52.0, 0.08, pal.yellow);
+  markPaint.rect(0, +24.0, 52.0, 0.08, pal.yellow);
+  markPaint.rect(0, -22.0, 52.0, 0.08, pal.yellow);
+  markPaint.rect(-28.0, -3.0, 0.08, 19.0, pal.yellow);
 
+  markPaint.emit(markAcc);
   const markMat = makeDeployablePbrMaterial(t, { roughness: 0.70, metalness: 0.08, csmState });
   markMat.polygonOffset = true;
   markMat.polygonOffsetFactor = -2;
@@ -249,14 +219,11 @@ export function buildConcreteApron(three, layout = null, options = {}) {
 
   // ---- DC 3: AMR QR/Fiducial Floor Markers & White Highway Center Stripes ----
   const fidAcc = new GeomAcc(3);
-  const zFidBot = apronZ + 0.0005;
-  const zFidTop = apronZ + 0.0025;
-  const zFidMid = 0.5 * (zFidBot + zFidTop);
-  const zFidHz = 0.5 * (zFidTop - zFidBot);
+  const fidPaint = new FloorLayer(apronZ + 0.0025);
 
   // Dashed white Zone D AMR highway centerline at y = -29.0
   for (let lx = -48.0; lx <= +32.0; lx += 3.0) {
-    fidAcc.box(lx, -29.0, zFidMid, 0.70, 0.05, zFidHz, pal.white, pal.white);
+    fidPaint.rect(lx, -29.0, 0.70, 0.05, pal.white);
   }
   // AMR QR/fiducial squares at graph nodes in Zone C/D
   const nodes = Array.isArray(hub.graph?.nodes) ? hub.graph.nodes : [];
@@ -264,10 +231,11 @@ export function buildConcreteApron(three, layout = null, options = {}) {
     if (!n.allowedModes || !n.allowedModes.includes("amr")) continue;
     const lx = n.localPos ? n.localPos[0] : (n.x - ox);
     const ly = n.localPos ? n.localPos[1] : (n.y - oy);
-    fidAcc.box(lx, ly, zFidMid, 0.14, 0.14, zFidHz, pal.white, pal.white);
-    fidAcc.box(lx, ly, zFidMid + 0.0003, 0.09, 0.09, zFidHz, pal.qrDark, pal.qrDark);
+    fidPaint.rect(lx, ly, 0.14, 0.14, pal.white);
+    fidPaint.rect(lx, ly, 0.09, 0.09, pal.qrDark);
   }
 
+  fidPaint.emit(fidAcc);
   const fidMat = makeDeployablePbrMaterial(t, { roughness: 0.68, metalness: 0.10, csmState });
   fidMat.polygonOffset = true;
   fidMat.polygonOffsetFactor = -2;

@@ -25,6 +25,7 @@
 //                      inside a batched rig;
 //              front   `?perPolyCull` FrontSide parts (the front class);
 //              flash   a selection-flashed rig (demoted: drawn legacy, lit);
+//              shadow  moving solid casters and legacy cutouts, colour + depth;
 //   overlap  the first frame the batch draws next to the legacy leaves equals
 //            the same frame with the batch meshes hidden (<= 2/255 on <=
 //            0.1%: the overlap is invisible);
@@ -133,6 +134,7 @@ const ARMS = {
   clamp: { status: ["active", "active"], fewerCalls: true },
   mixed: { status: ["active", "active"], legacyLeaves: true, fewerCalls: true },
   front: { status: ["active", "active"], fewerCalls: true },
+  shadow: { status: ["active", "active"], fewerCalls: true, shadow: true },
   flash: { status: ["demoted", "active"], fewerCalls: true }, // one rig still batched
   pom: { status: ["active", "active"], fewerCalls: true, pom: true }, // POM classes (height layers + extension rows)
   maps: { status: ["active", "active"], legacyLeaves: true, fewerCalls: true, maps: true }, // AO / roughness classes (+ the luminous leaf legacy)
@@ -147,6 +149,17 @@ for (const [arm, want] of Object.entries(ARMS)) {
     JSON.stringify({ status: on.status, calls: [off.calls, on.calls], fallbacks: on.stats && on.stats.fallbacks, demotes: on.stats && on.stats.demoteReasons }));
   if (want.legacyLeaves) check(`${arm}: translucent + luminous leaves stayed legacy`, on.stats && on.stats.leafRoutes.translucent >= 2 && (on.stats.leafRoutes["map:emissiveMap"] || on.stats.leafRoutes.luminous) >= 2, JSON.stringify(on.stats && on.stats.leafRoutes));
   check(`${arm}: verify() clean (part rows, state rows, slots, park)`, on.verify && on.verify.rowMismatches === 0 && on.verify.stateMismatches === 0 && on.verify.parkMismatches === 0 && on.verify.attrMismatches === 0, JSON.stringify(on.verify));
+  if (want.shadow) {
+    const { depthDiff } = await import("./interior_batch_lib.mjs");
+    const dd = depthDiff(off.depth || [], on.depth || []);
+    const covered = off.depth?.filter(v => v < 1).length || 0;
+    console.log(`shadow: ${off.shadowDraws} -> ${on.shadowDraws} draws, ${covered} texels covered, depth diff ${JSON.stringify(dd)}`);
+    check("shadow: one solid draw per rig plus independent cutouts",
+      on.rigShadows === 2 && on.shadowDraws === 4 && off.shadowDraws > on.shadowDraws);
+    check("shadow: animated shadow silhouettes and depth match within 4 depth units",
+      dd.sameSize && dd.texels === 256 * 256 && covered > 500 && !dd.over &&
+        off.depth.every(Number.isFinite) && on.depth.every(Number.isFinite), JSON.stringify(dd));
+  }
   if (want.pom) {
     // (three puts the custom key last in a program cache key: the page's 120-char program keys never reach it,
     // so the class keys come from stats().programKeys; every program linked is the arm's "clean" gate below.)

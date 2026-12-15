@@ -247,7 +247,12 @@ fn ensure_surface_height<S: holtburger_dat::ResourceSource + ?Sized>(source: &S,
     if SURFACE_HEIGHT.read().map(|m| m.contains_key(&did)).unwrap_or(false) {
         return;
     }
-    let sp = fetch_surface_pixels_impl(source, did);
+    // A cold discovery pass can see the surface before its texture or
+    // palette. A temporary miss must not install a permanent flat height.
+    let (sp, misses) = fetch_surface_pixels_cached(source, did);
+    if misses != 0 {
+        return;
+    }
     let entry = if sp.width == 0 || sp.height == 0 || sp.pixels.is_empty() {
         None
     } else {
@@ -265,15 +270,12 @@ fn ensure_surface_height<S: holtburger_dat::ResourceSource + ?Sized>(source: &S,
     }
 }
 
-/// Prime the height cache for every surface a model uses. No-op when relief is
-/// off, so the decode cost is never paid on the default path.
+/// Prime textures only when vertices will sample them. The shipped level-0
+/// preset adds architectural trim from mesh edges without displacing faces.
 #[cfg(any(target_arch = "wasm32", test))]
 fn prime_surface_heights<S: holtburger_dat::ResourceSource + ?Sized>(source: &S, surfaces: &[u32]) {
-    if gfx_relief_config().is_none() {
-        return;
-    }
-    for did in surfaces.iter().copied() {
-        ensure_surface_height(source, did);
+    if let Some(cfg) = gfx_relief_config() {
+        cfg.prime_heights(source, surfaces);
     }
 }
 
@@ -306,6 +308,19 @@ pub(crate) struct ReliefCfg {
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl ReliefCfg {
+    #[inline]
+    fn displaces(self) -> bool {
+        self.subdiv.level > 0 && self.amplitude_m > 0.0
+    }
+
+    fn prime_heights<S: holtburger_dat::ResourceSource + ?Sized>(self, source: &S, surfaces: &[u32]) {
+        if self.displaces() {
+            for &did in surfaces {
+                ensure_surface_height(source, did);
+            }
+        }
+    }
+
     #[inline]
     pub fn amplitude_m(&self) -> f32 {
         self.amplitude_m
@@ -345,10 +360,8 @@ pub(crate) fn gfx_relief_config() -> Option<ReliefCfg> {
 /// per instance, so a later flip would leave already-decoded models flat — which
 /// is why this clears the memo rather than trusting call order.
 ///
-/// `subdiv_level` is reserved for the `gfx_subdiv` displacement path and is
-/// stored but not yet consumed. `scale` multiplies the rail dimensions and is
-/// clamped downstream; `0.0` is the A/B control arm (classification still runs,
-/// nothing is emitted).
+/// Level zero adds structural rails only. Higher levels also subdivide
+/// faces and sample texture height. Zero scale disables both paths.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn set_gfx_relief(enabled: bool, subdiv_level: u32, scale: f32) {
@@ -382,8 +395,7 @@ pub fn gfx_relief_diag() -> String {
     )
 }
 
-/// Readback of everything this wasm instance believes about its host-supplied
-/// flags — the query string URL flags parse from, plus the two `js_sys::global()`
+/// Readback of this instance's host-supplied flag count and the two `js_sys::global()`
 /// knobs that historically differed between the main thread and the bake worker
 /// (defects 3 + 4 of `HANDOFF-wasm-threads-SAB-2026-07-24.md`).
 ///
@@ -398,9 +410,16 @@ pub fn gfx_relief_diag() -> String {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn url_flag_diag() -> String {
+    // The original host query can include login credentials, even when
+    // history.replaceState has since removed them from the address bar.
+    let count = flag_search()
+        .trim_start_matches('?')
+        .split('&')
+        .filter(|field| !field.is_empty())
+        .count();
     format!(
-        "{{\"search\":{:?},\"fetchConcurrency\":{},\"verifyShards\":{},\"negFaceRetail\":{},\"negFacePerPolyCull\":{}}}",
-        flag_search(),
+        "{{\"queryParameterCount\":{},\"fetchConcurrency\":{},\"verifyShards\":{},\"negFaceRetail\":{},\"negFacePerPolyCull\":{}}}",
+        count,
         holtburger_resource_http::configured_fetch_concurrency(),
         holtburger_resource_http::shard_verify_enabled(),
         // dat-parser-2: what THIS instance's triangulators resolved (the main
@@ -4459,6 +4478,32 @@ fn scenic_bounds_from_raw(raw: &ScenicPlacementJsonRaw) -> Option<[f32; 6]> {
     }
 }
 
+/// Fold the twelve fields used by the scenery baker in wire order.
+/// The baker already rounded each float to six decimal places. Formatting
+/// a parsed value again would also collapse `-0.000000` (a small negative
+/// rounded by the writer) to positive zero, spuriously failing the check.
+#[cfg(any(target_arch = "wasm32", test))]
+fn fold_scenery_record(mut h: u64, obj_id: u32, r: &ScenicPlacementJsonRaw) -> u64 {
+    use holtburger_common::bake_fingerprint::fnv1a_fold;
+    for word in [
+        obj_id,
+        r.x.to_bits(),
+        r.y.to_bits(),
+        r.z.to_bits(),
+        r.qw.to_bits(),
+        r.qx.to_bits(),
+        r.qy.to_bits(),
+        r.qz.to_bits(),
+        r.scale.to_bits(),
+        r.source_cell_x,
+        r.source_cell_y,
+        r.source_obj_idx,
+    ] {
+        h = fnv1a_fold(h, word);
+    }
+    h
+}
+
 /// Parse a `0xXXXXXXXX` hex string back to u32. The bake CLI emits
 /// `format!("0x{:08X}")` so we accept the `0x` / `0X` prefix and
 /// strict 8-digit hex; anything else is a bake-format violation.
@@ -4653,6 +4698,8 @@ mod scenery_fetch {
         let text =
             std::str::from_utf8(&body).map_err(|e| format!("{url}: body not utf-8: {e}"))?;
         let mut out: Vec<CachedRecord> = Vec::new();
+        let mut fingerprint = crate::freeze_hash_gate_enabled()
+            .then_some(holtburger_common::bake_fingerprint::FNV1A_OFFSET);
         for (lineno, line) in text.lines().enumerate() {
             // Skip blank trailing lines (the bake CLI's `writeln!`
             // adds a final \n; the last `lines()` chunk may be
@@ -4665,6 +4712,9 @@ mod scenery_fetch {
                 .map_err(|e| format!("{url} line {}: {e}", lineno + 1))?;
             let obj_id = obj_id_hex_to_u32(&raw.obj_id)
                 .map_err(|e| format!("{url} line {}: {e}", lineno + 1))?;
+            if let Some(hash) = &mut fingerprint {
+                *hash = super::fold_scenery_record(*hash, obj_id, &raw);
+            }
             // V1 (2026-05-29) — FAIL-SOFT on `default_script_id`. Unlike
             // `obj_id` (a hard-error on malformed hex, since a corrupt
             // obj_id means a broken bake), the ambient-script DID is a
@@ -4717,13 +4767,11 @@ mod scenery_fetch {
         // folded synchronously (cheap, pure CPU); only the sidecar
         // fetch + compare ride a detached task. `?freezeHash=off`
         // skips even that.
-        if crate::freeze_hash_gate_enabled() {
+        if let Some(got) = fingerprint {
+            let count = out.len();
             let base_url_owned = base_url.to_owned();
-            let lb_hex_owned = lb_hex.clone();
-            let records_for_gate = out.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                maybe_gate_freeze_hash(&base_url_owned, &lb_hex_owned, &records_for_gate)
-                    .await;
+                maybe_gate_freeze_hash(&base_url_owned, &lb_hex, got, count).await;
             });
         }
 
@@ -4734,53 +4782,13 @@ mod scenery_fetch {
         Ok(out)
     }
 
-    /// FNV-1a/64 over the FROZEN explicit placement stream — the wasm
-    /// twin of `holtburger_scenery_bake::placements_fingerprint`. Folds
-    /// the SAME twelve wire fields, in the SAME order, with the SAME
-    /// constants, so the value matches the `placements-hash` the bake
-    /// CLI wrote bit-for-bit. The nine float fields are folded through
-    /// `wire_f32_bits` (the post-`{:.6}` bits the JSONL carries — LOSSY
-    /// for f32, so we hash the truncated representation both sides agree
-    /// on, NOT the full-precision in-memory f32), the three `u32` fields
-    /// as-is — exactly the bake side's rule. Identity (E2) is
-    /// intentionally excluded — the JSONL doesn't carry it, so neither
-    /// side can hash it. The fold primitives (`fnv1a_fold`,
-    /// `wire_f32_bits`) are now shared via
-    /// [`holtburger_common::bake_fingerprint`], so both producers fold
-    /// through one definition; the `placements_fingerprint_is_stable`
-    /// golden test pins the bake side and this WARN is advisory either
-    /// way.
-    fn placements_freeze_hash(records: &[CachedRecord]) -> u64 {
-        use holtburger_common::bake_fingerprint::{fnv1a_fold, wire_f32_bits, FNV1A_OFFSET};
-        let mut h = FNV1A_OFFSET;
-        for r in records {
-            for word in [
-                r.obj_id,
-                wire_f32_bits(r.x),
-                wire_f32_bits(r.y),
-                wire_f32_bits(r.z),
-                wire_f32_bits(r.qw),
-                wire_f32_bits(r.qx),
-                wire_f32_bits(r.qy),
-                wire_f32_bits(r.qz),
-                wire_f32_bits(r.scale),
-                r.source_cell_x,
-                r.source_cell_y,
-                r.source_obj_idx,
-            ] {
-                h = fnv1a_fold(h, word);
-            }
-        }
-        h
-    }
-
     /// Advisory E5 freeze-hash gate for one LB. Fetches the per-LB
     /// sidecar, extracts the `placements-hash\t<hex>` line (line 2; the
     /// bake CLI writes sha256 on line 1, this hash on line 2), and WARNs
     /// if the recomputed fingerprint diverges. Silent on any failure
     /// (missing sidecar, pre-E5 bake without the line, unparseable hex)
     /// — the gate is advisory and must never gate the render path.
-    async fn maybe_gate_freeze_hash(base_url: &str, lb_hex: &str, records: &[CachedRecord]) {
+    async fn maybe_gate_freeze_hash(base_url: &str, lb_hex: &str, got: u64, count: usize) {
         let url = format!("{base_url}{lb_hex}.scenery.jsonl.sha256");
         let bytes = match holtburger_resource_http::fetch_bytes(&url).await {
             Ok(b) => b,
@@ -4802,14 +4810,12 @@ mod scenery_fetch {
         let Ok(expected) = u64::from_str_radix(expected_hex, 16) else {
             return;
         };
-        let got = placements_freeze_hash(records);
         if got != expected {
             super::console_log_str(&format!(
                 "fetch_landblock_scenery: WARN {lb_hex}: scenery-bake output diverged \
                  — manual re-bake may be required (placements-hash sidecar={expected:016x}, \
-                 recomputed={got:016x}, {} placements). Advisory only; rendering shipped \
-                 placements as-is.",
-                records.len()
+                 recomputed={got:016x}, {count} placements). Advisory only; rendering shipped \
+                 placements as-is."
             ));
         }
     }
@@ -4890,9 +4896,9 @@ pub use scenery_fetch::{clear_scenery_cache, init_scenery_base_url, scenery_cach
 // parser, no `CachedRecord`, no freeze-hash gate — the renderer (later
 // phases) owns interpreting the bytes.
 //
-// INERT until later phases: nothing in the live page calls
-// `fetch_suite_artifact` yet, so `suite_cache_size()` is `0` at boot and
-// the OFF path is byte-identical to before this module existed.
+// The renderer retains each decoded sidecar (and each 404) in
+// SuiteAssetSource. A second copy of every raw texture in Wasm can
+// outlive the scene. Keep byte caching for standalone callers only.
 #[cfg(target_arch = "wasm32")]
 mod suite_fetch {
     use std::cell::RefCell;
@@ -5022,7 +5028,9 @@ pub use suite_fetch::{clear_suite_cache, init_suite_base_url, suite_cache_size};
 /// 5. On success: cache the bytes + return them.
 ///
 /// wasm-bindgen auto-marshals `Vec<u8>` → `Uint8Array`, so JS receives
-/// a `Promise<Uint8Array>`. INERT until later phases call it.
+/// a `Promise<Uint8Array>`. Pass `false` for `cache_response` if the caller
+/// already caches responses, including missing sidecars. Omitting it
+/// preserves the two-argument API's byte cache.
 ///
 /// JS must call [`init_suite_base_url`] once at page-init before any
 /// `fetch_suite_artifact` call.
@@ -5031,6 +5039,7 @@ pub use suite_fetch::{clear_suite_cache, init_suite_base_url, suite_cache_size};
 pub async fn fetch_suite_artifact(
     did: u32,
     artifact_type: String,
+    cache_response: Option<bool>,
 ) -> Result<Vec<u8>, JsValue> {
     let base_url = suite_fetch::base_url().ok_or_else(|| {
         JsValue::from_str("init_suite_base_url must be called before fetch_suite_artifact")
@@ -5047,13 +5056,17 @@ pub async fn fetch_suite_artifact(
         // 404 → missing sidecar = "no artifact". Fail-soft: cache an
         // empty Vec and return it (must NOT throw).
         Err(holtburger_resource_http::HttpError::Http { status: 404, .. }) => {
-            suite_fetch::cache_put(did, artifact_type, Vec::new());
+            if cache_response.unwrap_or(true) {
+                suite_fetch::cache_put(did, artifact_type, Vec::new());
+            }
             return Ok(Vec::new());
         }
         Err(e) => return Err(JsValue::from_str(&format!("fetch {url}: {e}"))),
     };
 
-    suite_fetch::cache_put(did, artifact_type, bytes.clone());
+    if cache_response.unwrap_or(true) {
+        suite_fetch::cache_put(did, artifact_type, bytes.clone());
+    }
     Ok(bytes)
 }
 
@@ -5068,13 +5081,14 @@ pub async fn fetch_suite_artifact(
 ///
 /// Same fail-soft contract as [`fetch_suite_artifact`]: cache-check
 /// first (empty `Vec` = positive "no sidecar"), 404 → cached empty
-/// `Vec` (never throws), other transport errors → `Err`. INERT until S6
-/// wires a JS caller.
+/// `Vec` (never throws), other transport errors → `Err`. As above, a caller
+/// that owns the cache can pass `false` to avoid retaining another copy.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub async fn fetch_suite_artifact_by_key(
     key: String,
     artifact_type: String,
+    cache_response: Option<bool>,
 ) -> Result<Vec<u8>, JsValue> {
     let base_url = suite_fetch::base_url().ok_or_else(|| {
         JsValue::from_str("init_suite_base_url must be called before fetch_suite_artifact_by_key")
@@ -5088,13 +5102,17 @@ pub async fn fetch_suite_artifact_by_key(
     let bytes = match holtburger_resource_http::fetch_bytes(&url).await {
         Ok(b) => b,
         Err(holtburger_resource_http::HttpError::Http { status: 404, .. }) => {
-            suite_fetch::cache_put_by_key(key, artifact_type, Vec::new());
+            if cache_response.unwrap_or(true) {
+                suite_fetch::cache_put_by_key(key, artifact_type, Vec::new());
+            }
             return Ok(Vec::new());
         }
         Err(e) => return Err(JsValue::from_str(&format!("fetch {url}: {e}"))),
     };
 
-    suite_fetch::cache_put_by_key(key, artifact_type, bytes.clone());
+    if cache_response.unwrap_or(true) {
+        suite_fetch::cache_put_by_key(key, artifact_type, bytes.clone());
+    }
     Ok(bytes)
 }
 
@@ -7356,60 +7374,8 @@ fn resolve_model_color<S: holtburger_dat::ResourceSource + ?Sized>(
     }
 }
 
-/// Read just the `surfaces: Vec<u32>` list from a GfxObj record.
-/// Header layout: `[u32 id][u32 flags][smart_vec u32 surfaces]`. Stops
-/// after the surface list — the rest of the record (vertex array,
-/// polygons, BSP) is irrelevant to step 4.5 and is the source of
-/// failures in the full parser. See `resolve_model_color` doc.
-///
-/// Manual byte parsing (rather than calling through to `holtburger_dat::utils`)
-/// keeps `binrw` out of `holtburger-web`'s dep graph — the format is
-/// fixed, the surface-count varint is well-defined, and the parser
-/// shape is small enough that the dep would be pure overhead.
-#[cfg(target_arch = "wasm32")]
-fn read_gfx_obj_surfaces(bytes: &[u8]) -> Option<Vec<u32>> {
-    if bytes.len() < 9 {
-        return None;
-    }
-    // Skip [u32 id][u32 flags] = 8 bytes.
-    let mut pos = 8usize;
-    let (count, n) = read_compressed_u32(&bytes[pos..])?;
-    pos += n;
-    let count = count as usize;
-    if bytes.len() < pos.checked_add(count * 4)? {
-        return None;
-    }
-    let mut surfaces = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = pos + i * 4;
-        let id = u32::from_le_bytes([
-            bytes[off],
-            bytes[off + 1],
-            bytes[off + 2],
-            bytes[off + 3],
-        ]);
-        surfaces.push(id);
-    }
-    Some(surfaces)
-}
-
-/// Mirrors `holtburger_dat::utils::read_compressed_u32`. Variable-width
-/// 1/2/4-byte little-endian count used by AC's `read_smart_vec`.
-/// Returns `(value, bytes_consumed)`.
-#[cfg(target_arch = "wasm32")]
-fn read_compressed_u32(bytes: &[u8]) -> Option<(u32, usize)> {
-    let b0 = *bytes.first()? as u32;
-    if (b0 & 0x80) == 0 {
-        Some((b0, 1))
-    } else if (b0 & 0x40) == 0 {
-        let b1 = *bytes.get(1)? as u32;
-        Some((((b0 & 0x7F) << 8) | b1, 2))
-    } else {
-        let b1 = *bytes.get(1)? as u32;
-        let s = u16::from_le_bytes([*bytes.get(2)?, *bytes.get(3)?]) as u32;
-        Some(((((b0 & 0x3F) << 8) | b1) << 16 | s, 4))
-    }
-}
+#[cfg(any(target_arch = "wasm32", test))]
+use holtburger_dat::walk::read_gfx_obj_surfaces;
 
 #[cfg(target_arch = "wasm32")]
 fn lookup_surface_color<S: holtburger_dat::ResourceSource + ?Sized>(
@@ -8142,6 +8108,7 @@ fn append_gfx_tris_with_tex_swaps(
     const CULL_CLOCKWISE: i32 = 0x2;
     // Resolved once per model, not per polygon.
     let relief_cfg = gfx_relief_config();
+    let displacement = relief_cfg.filter(|c| c.displaces());
     // dat-parser-2 `?negFace` (see `parse_neg_face_retail_flag`): the retail
     // rules are on by default; `?negFace=off` leaves every branch below on its
     // legacy path. The front copy also needs `?perPolyCull=on` (off).
@@ -8366,10 +8333,10 @@ fn append_gfx_tris_with_tex_swaps(
             // and the band where AC's painted detail lives do not overlap.
             // Fine detail belongs in the (now seam-derived) normal map, which is
             // per-pixel and has no sampling floor.
-            if let (Some(rcfg), Some(hf)) = (
-                relief_cfg.filter(|c| c.subdiv.level > 0 && !front_copy),
-                surface_height(pos_surface_did),
-            ) {
+            if !front_copy
+                && let Some(rcfg) = displacement
+                && let Some(hf) = surface_height(pos_surface_did)
+            {
                 use holtburger_dat::gfx_subdiv::{
                     subdivide_displaced_triangle_sampled, ReliefSampler,
                 };
@@ -8463,15 +8430,25 @@ fn append_gfx_tris_with_tex_swaps(
     // touched. Runs last so it sees the same part-transformed positions the
     // fan loop emitted, and inside the caller's memo so the cost is paid once
     // per distinct model rather than once per placement.
-    if let Some(cfg) = gfx_relief_config() {
+    if let Some(cfg) = relief_cfg {
         use holtburger_dat::gfx_remodel::{ModelGate, ModelTopology};
+        // Most parts are too small for structural trim. Check their actual
+        // transformed bounds first, including the rotation of an animated part.
+        let transformed = |origin| {
+            let p = quat_rotate(part_rot, origin);
+            [p.x + part_offset.x, p.y + part_offset.y, p.z + part_offset.z]
+        };
+        let gate = ModelGate::default();
+        let positions = gfx.vertex_array.vertices.values().map(|v| transformed(v.origin));
+        if !gate.may_pass(&gfx.polygons, positions) {
+            return;
+        }
         let vpos = |raw: i16| -> Option<[f32; 3]> {
             if raw < 0 {
                 return None;
             }
             let v = gfx.vertex_array.vertices.get(&(raw as u16))?;
-            let p = quat_rotate(part_rot, v.origin);
-            Some([p.x + part_offset.x, p.y + part_offset.y, p.z + part_offset.z])
+            Some(transformed(v.origin))
         };
         let vuv = |raw: i16, _ring_idx: usize| -> Option<[f32; 2]> {
             if raw < 0 {
@@ -8481,7 +8458,7 @@ fn append_gfx_tris_with_tex_swaps(
             v.uvs.first().map(|t| [t.u, t.v])
         };
         let topo = ModelTopology::build(&gfx.polygons, &gfx.surfaces, &[], &vpos, &vuv);
-        if topo.passes_gate(&ModelGate::default()) {
+        if topo.passes_gate(&gate) {
             let mut push = |pid: u16, pos: [[f32; 3]; 3], uv: [[f32; 2]; 3], nrm: [f32; 3]| {
                 // Inherit the parent polygon's material identity so the new
                 // tris land in an EXISTING subset — no new surface entry, no
@@ -8931,6 +8908,99 @@ fn resolve_static_placement_frame<'a>(
     }
 }
 
+/// Keep the last assignment to each part, in wire order. The setup
+/// resolver below applies the same rule. Requesting every earlier model
+/// also fetched replaced clothing and hidden body parts before we could
+/// build a single mesh.
+#[cfg(any(target_arch = "wasm32", test))]
+fn effective_model_changes(flat: &[u32]) -> Vec<(u8, u32)> {
+    debug_assert_eq!(flat.len() % 2, 0);
+    if flat.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = [false; 256];
+    let mut parts = Vec::with_capacity((flat.len() / 2).min(seen.len()));
+    for pair in flat.rchunks_exact(2) {
+        let slot = pair[0] as u8;
+        if !seen[slot as usize] {
+            seen[slot as usize] = true;
+            parts.push((slot, pair[1]));
+        }
+    }
+    parts.reverse();
+    parts
+}
+
+/// Resolve substitutions once per part with the same last-writer rule
+/// for both the prefetch walk and the final mesh.
+#[cfg(any(target_arch = "wasm32", test))]
+fn setup_part_id(pi: usize, default_part_id: u32, model_changes: &[(u8, u32)]) -> u32 {
+    model_changes
+        .iter()
+        .rev()
+        .find(|(idx, _)| *idx as usize == pi)
+        .map(|(_, gfx)| *gfx)
+        .unwrap_or(default_part_id)
+}
+
+/// Discover the records that animation assembly will touch. The discarded
+/// mesh used to cost a full vertex/BSP parse, remodelling and triangulation
+/// in every discovery round. The GfxObj header already lists its surfaces.
+/// Only the final, counted build should construct a rig.
+#[cfg(any(target_arch = "wasm32", test))]
+fn walk_animation_model_records<S: holtburger_dat::ResourceSource + ?Sized>(
+    source: &S,
+    model_id: u32,
+    model_changes: &[(u8, u32)],
+    texture_changes: &[(u8, u32, u32)],
+) -> Option<holtburger_dat::file_type::SetupModel> {
+    use holtburger_dat::{file_type::SetupModel, ResourceKey};
+
+    let read = |id| source.get_file_shared(ResourceKey::new("eor/portal", id));
+    let bytes = read(model_id).ok()?;
+    let types = neg_face_retail_enabled();
+    let surfaces = |bytes: &[u8], swaps: bool, relief: bool| {
+        if !(types || swaps || relief) {
+            return;
+        }
+        let Some(ids) = read_gfx_obj_surfaces(bytes) else { return };
+        for did in ids {
+            // The swap and negative-face paths need only the base record.
+            // Relief also reads the texture and possibly a palette.
+            if relief && did != 0
+                && !SURFACE_HEIGHT.read().is_ok_and(|m| m.contains_key(&did))
+                && !surface_memo_contains(did)
+            {
+                walk_surface_pixel_records(source, did);
+            } else if swaps || (types && did != 0) {
+                let _ = read(did);
+            }
+        }
+    };
+    if model_id >> 24 != 0x02 {
+        // A raw GfxObj has no setup, rest pose or relief priming.
+        if model_id >> 24 == 0x01 {
+            surfaces(bytes.as_slice(), false, false);
+        }
+        return None;
+    }
+
+    let setup = SetupModel::unpack(&mut std::io::Cursor::new(bytes.as_slice())).ok()?;
+    let _ = try_resolve_idle_anim_frame_with_override(source, &setup, None);
+    let relief = gfx_relief_config().is_some_and(ReliefCfg::displaces);
+    for (pi, &base) in setup.parts.iter().enumerate() {
+        let id = setup_part_id(pi, base, model_changes);
+        if id >> 24 != 0x01 {
+            continue;
+        }
+        if let Ok(part) = read(id) {
+            let swaps = texture_changes.iter().any(|&(p, _, _)| p as usize == pi);
+            surfaces(part.as_slice(), swaps, relief);
+        }
+    }
+    Some(setup)
+}
+
 /// The frame [`walk_setup_parts`] poses part `pi` with. Pose priority:
 /// explicit Tier-2 pose override (walk-cycle frame) → Phase C idle anim
 /// frame → static placement frame → identity. Mirrors
@@ -9015,12 +9085,7 @@ where
         // sequentially into the part array — the last write renders).
         // First-match picked the base skin under every equipped piece:
         // fully-geared players and NPCs rendered naked.
-        let part_id = model_changes
-            .iter()
-            .rev()
-            .find(|(idx, _)| *idx as usize == pi)
-            .map(|(_, gfx)| *gfx)
-            .unwrap_or(default_part_id);
+        let part_id = setup_part_id(pi, default_part_id, model_changes);
         if (part_id >> 24) as u8 != 0x01 { continue; }
         let Ok(part_bytes) = source.get_file_by_key(ResourceKey::new("eor/portal", part_id))
             else { continue };
@@ -11544,7 +11609,10 @@ mod a15_s2_shared_read_gate {
         );
 
         // Full stack, one call: leaf → DecodeSource → MissCounting → Recording.
-        let stacked = holtburger_resource_http::RecordingSource::new(&counting);
+        let audit = super::DecodeAuditSource::new(&counting);
+        assert!(shares(&audit, &record));
+        assert_eq!(audit.misses(), 0);
+        let stacked = holtburger_resource_http::RecordingSource::new(&audit);
         let got = stacked.get_file_shared(KEY).expect("stacked read");
         assert!(
             Arc::ptr_eq(&got, &record),
@@ -12904,16 +12972,18 @@ fn surface_overrides_map() -> &'static std::collections::HashMap<u32, surface_ov
 /// `Number.isFinite` to decide whether to apply it.
 #[cfg(any(target_arch = "wasm32", test))]
 fn classify_with_overrides(
-    stats: &holtburger_dat::surface_classify::SurfaceStats,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
     surface_type: u32,
     surface_did: u32,
 ) -> (u8, f32, f32) {
-    use holtburger_dat::surface_classify::classify;
+    use holtburger_dat::surface_classify::classify_rgba;
     let overrides = surface_overrides_map();
     let entry = surface_overrides::lookup(overrides, surface_did);
     let category = match entry.and_then(|e| e.category) {
         Some(c) => c.as_u8(),
-        None => classify(stats, surface_type).as_u8(),
+        None => classify_rgba(pixels, width, height, surface_type).as_u8(),
     };
     let roughness = entry.and_then(|e| e.roughness).unwrap_or(f32::NAN);
     let normal_scale = entry.and_then(|e| e.normal_scale).unwrap_or(f32::NAN);
@@ -14381,20 +14451,14 @@ pub fn hb_mem_census() -> String {
             budget: Some(c.budget),
         }
     };
-    // The DAT-record cache — `?shardBudgetMB` UNSET means `usize::MAX`, i.e.
-    // every record ever fetched stays resident. If retention is the answer,
-    // this row is the first place to look.
-    let shard_budget = holtburger_resource_http::configured_shard_budget_bytes();
+    // The active source owns the budget. Scene setup can reconfigure the
+    // global long after this cache was created.
     let shard = {
         let src = global_source::try_global_source();
         MemStoreRow {
             bytes: src.as_ref().map(|s| s.cached_shard_bytes()).unwrap_or(0),
             entries: src.as_ref().map(|s| s.cached_shard_count()).unwrap_or(0),
-            budget: if shard_budget == usize::MAX {
-                None
-            } else {
-                Some(shard_budget)
-            },
+            budget: src.as_ref().and_then(|s| s.shard_cache_budget()),
         }
     };
     // Inert unless `?gfxRelief=on` — but 4 B/px per distinct surface DID with
@@ -14567,6 +14631,16 @@ impl<S: holtburger_dat::ResourceSource + ?Sized> holtburger_dat::ResourceSource
         if r.is_err() && !self.inner.key_known_absent(key) {
             self.misses
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    }
+    fn get_file_shared(
+        &self,
+        key: holtburger_dat::ResourceKey<'_>,
+    ) -> holtburger_dat::Result<std::sync::Arc<Vec<u8>>> {
+        let r = self.inner.get_file_shared(key);
+        if r.is_err() && !self.inner.key_known_absent(key) {
+            self.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         r
     }
@@ -14890,7 +14964,7 @@ fn fetch_surface_pixels_impl<S: holtburger_dat::ResourceSource + ?Sized>(
     surface_did: u32,
 ) -> SurfacePixels {
     use holtburger_dat::file_type::{Palette, Surface, SurfaceTexture, Texture, TextureDecodeError};
-    use holtburger_dat::surface_classify::{compute_stats, surface_type_flags::LUMINOUS, SurfaceCategory};
+    use holtburger_dat::surface_classify::{surface_type_flags::LUMINOUS, SurfaceCategory};
     use holtburger_dat::ResourceKey;
     // Generic (12) is the natural empty / "no opinion" fallback for
     // the JS material decoder.
@@ -14966,9 +15040,8 @@ fn fetch_surface_pixels_impl<S: holtburger_dat::ResourceSource + ?Sized>(
         // surfaces with the Luminous flag set should still hit Lava).
         // Phase 1.5 — consult overrides first, then fall through to
         // the heuristic.
-        let stats = compute_stats(&pixels, 1, 1);
         let (category, roughness_override, normal_scale_override) =
-            classify_with_overrides(&stats, surface_type, surface_did);
+            classify_with_overrides(&pixels, 1, 1, surface_type, surface_did);
         // Phase 1.1 — 1x1 has no gradient → empty normal_pixels → JS
         // skips normalMap assignment, leaving flat shading.
         // Phase 3.1 — same applies to height_pixels; 1x1 has no
@@ -15079,9 +15152,8 @@ fn fetch_surface_pixels_impl<S: holtburger_dat::ResourceSource + ?Sized>(
             // (per §11 open question #1 — decode-time, not bake-time).
             // Phase 1.5 — consult `data/surface_overrides.json` first;
             // fall through to the heuristic when no override applies.
-            let stats = compute_stats(&pixels, tex_w, tex_h);
             let (category, mut roughness_override, normal_scale_override) =
-                classify_with_overrides(&stats, surface_type, surface_did);
+                classify_with_overrides(&pixels, tex_w, tex_h, surface_type, surface_did);
             // X-track override: an authored roughness scalar (from the CC0
             // set's _Roughness map mean) beats the category default.
             if ov_roughness.is_finite() {
@@ -15397,6 +15469,44 @@ mod tests_surface_walk_lite {
             walk_surface_pixel_records(&log, did);
         }
         log.reads.into_inner().unwrap()
+    }
+
+    #[test]
+    fn rails_only_skip_texture_reads_while_displacement_primes_heights() {
+        let src = MockSource { files: HashMap::new() };
+        let log = ReadLog { inner: &src, reads: Mutex::new(Vec::new()) };
+        let id = 0x08DA_47EA;
+        let mut cfg = super::ReliefCfg {
+            remodel: Default::default(),
+            subdiv: holtburger_dat::gfx_subdiv::ReliefConfig { level: 0, scale: 1.0 },
+            amplitude_m: 0.1,
+        };
+        cfg.prime_heights(&log, &[id]);
+        assert!(log.reads.lock().unwrap().is_empty());
+        cfg.subdiv.level = 1;
+        cfg.prime_heights(&log, &[id]);
+        assert_eq!(log.reads.into_inner().unwrap(), [id]);
+    }
+
+    #[test]
+    fn relief_retries_after_missing_records_and_palette() {
+        let id = 0x08DA_46EB;
+        let tex = 0x05DA_46EB;
+        let image = 0x06DA_46EB;
+        let pal = 0x04DA_46EB;
+        let mut src = MockSource { files: HashMap::new() };
+        let cached = || super::SURFACE_HEIGHT.read().unwrap().contains_key(&id);
+        super::ensure_surface_height(&src, id);
+        assert!(!cached(), "cold surface");
+        src.files.insert(id, pack_textured_surface(2, tex, 0));
+        src.files.insert(tex, pack_surface_texture(tex, &[image]));
+        src.files.insert(image, pack_p8_texture_1x1(image, 0, pal));
+        super::ensure_surface_height(&src, id);
+        assert!(!cached(), "a temporary palette miss gives a magenta sentinel");
+        src.files.insert(pal, pack_palette(pal, &[0xFF11_2233]));
+        super::ensure_surface_height(&src, id);
+        assert!(cached(), "complete data can now be cached");
+        super::SURFACE_HEIGHT.write().unwrap().remove(&id);
     }
 
     #[test]
@@ -16953,7 +17063,7 @@ pub async fn fetch_dye_preview_pixels(
 ) -> Result<SurfacePixels, JsValue> {
     use holtburger_dat::file_type::{Palette, SurfaceTexture, Texture, TextureDecodeError};
     use holtburger_dat::{ResourceKey, ResourceSource};
-    use holtburger_dat::surface_classify::{compute_stats, SurfaceCategory};
+    use holtburger_dat::surface_classify::SurfaceCategory;
     let generic_cat = SurfaceCategory::Generic.as_u8();
     let empty = SurfacePixels {
         width: 0,
@@ -17049,8 +17159,7 @@ pub async fn fetch_dye_preview_pixels(
     });
     match rgba {
         Ok(pixels) => {
-            let stats = compute_stats(&pixels, tex_w, tex_h);
-            let (category, _, _) = classify_with_overrides(&stats, 0, surface_texture_did);
+            let (category, _, _) = classify_with_overrides(&pixels, tex_w, tex_h, 0, surface_texture_did);
             Ok(SurfacePixels {
                 width: tex_w,
                 height: tex_h,
@@ -17711,7 +17820,7 @@ fn fetch_entity_surface_pixels_impl<S: holtburger_dat::ResourceSource + ?Sized>(
     sub_palettes: &[(u32, u8, u8)],
 ) -> SurfacePixels {
     use holtburger_dat::file_type::{Palette, Surface, SurfaceTexture, Texture, TextureDecodeError};
-    use holtburger_dat::surface_classify::{compute_stats, surface_type_flags::LUMINOUS, SurfaceCategory};
+    use holtburger_dat::surface_classify::{surface_type_flags::LUMINOUS, SurfaceCategory};
     use holtburger_dat::ResourceKey;
     // === composed-class predicate (2026-07-26, "composed-slim") =============
     // THE gate for the pixels-only store class. A request is COMPOSED iff it
@@ -17790,9 +17899,8 @@ fn fetch_entity_surface_pixels_impl<S: holtburger_dat::ResourceSource + ?Sized>(
         let b = (argb & 0xFF) as u8;
         let pixels = vec![r, g, b, a];
         // Phase 1.5 — overrides apply to entity surfaces too.
-        let stats = compute_stats(&pixels, 1, 1);
         let (category, roughness_override, normal_scale_override) =
-            classify_with_overrides(&stats, surface_type, surface_did);
+            classify_with_overrides(&pixels, 1, 1, surface_type, surface_did);
         return SurfacePixels {
             width: 1,
             height: 1,
@@ -17901,9 +18009,8 @@ fn fetch_entity_surface_pixels_impl<S: holtburger_dat::ResourceSource + ?Sized>(
                 decode_diag_surface_decoded(g2_requested_did);
             }
             // Phase 1.5 — overrides applied via classify_with_overrides.
-            let stats = compute_stats(&pixels, tex_w, tex_h);
             let (category, roughness_override, normal_scale_override) =
-                classify_with_overrides(&stats, surface_type, surface_did);
+                classify_with_overrides(&pixels, tex_w, tex_h, surface_type, surface_did);
             // === composed-slim (2026-07-26) ============================
             // The COMPOSED class stores pixels only. `normal_and_height_
             // pixels` is a full Sobel + gaussian + integrate pass over
@@ -28686,19 +28793,14 @@ pub async fn fetch_entity_model_render(
             "fetch_entity_model_render: texture_changes must be flat [partIndex, oldSurface, newSurface, ...] triples (length % 3 == 0)",
         ));
     }
-    let mc: Vec<(u8, u32)> = model_changes
-        .chunks_exact(2)
-        .map(|c| (c[0] as u8, c[1]))
-        .collect();
+    let mc = effective_model_changes(&model_changes);
     let tc: Vec<(u8, u32, u32)> = texture_changes
         .chunks_exact(3)
         .map(|c| (c[0] as u8, c[1], c[2]))
         .collect();
 
-    // Prefetch: the setup itself, every part the SetupModel references
-    // by default, AND every substituted GfxObj the model_changes table
-    // names. Texture-change targets ride into the prefetch through the
-    // GfxObj surface-DID walk inside ensure_walk_prefetched.
+    // Seed the setup and the winning substitutions. The walk discovers
+    // any remaining default parts and surfaces.
     let source = global_source::global_source();
     let mut initial: Vec<ResourceKey<'_>> = Vec::with_capacity(1 + mc.len());
     initial.push(ResourceKey::new("eor/portal", setup_id));
@@ -28904,13 +29006,13 @@ pub async fn fetch_entity_cycle_frames(
     if (setup_id >> 24) as u8 != 0x02 {
         return Ok(EntityCycleSet::empty());
     }
-    let mc: Vec<(u8, u32)> = model_changes.chunks_exact(2).map(|c| (c[0] as u8, c[1])).collect();
+    let mc = effective_model_changes(&model_changes);
     let tc: Vec<(u8, u32, u32)> = texture_changes
         .chunks_exact(3)
         .map(|c| (c[0] as u8, c[1], c[2]))
         .collect();
 
-    // Prefetch: the setup, every substituted GfxObj, and the
+    // Prefetch: the setup, each final substituted GfxObj, and the
     // MotionTable + Animation reachable from setup.default_motion_table.
     // The MotionTable + Animation DIDs are discovered inside the
     // prefetch closure via try_resolve_cycle_frames, so they ride
@@ -30546,7 +30648,6 @@ pub async fn fetch_entity_animation_keyframes(
     // byte-identical to before.
     urgent: Option<bool>,
 ) -> Result<EntityAnimationData, JsValue> {
-    use holtburger_dat::file_type::SetupModel;
     use holtburger_dat::{ResourceKey, ResourceSource};
 
     let urgent = urgent.unwrap_or(false);
@@ -30574,10 +30675,7 @@ pub async fn fetch_entity_animation_keyframes(
     // F.37 walk-cache key below so palette-distinct invocations
     // don't share a cache slot.
 
-    let mc: Vec<(u8, u32)> = model_changes
-        .chunks_exact(2)
-        .map(|c| (c[0] as u8, c[1]))
-        .collect();
+    let mc = effective_model_changes(&model_changes);
     let tc: Vec<(u8, u32, u32)> = texture_changes
         .chunks_exact(3)
         .map(|c| (c[0] as u8, c[1], c[2]))
@@ -30608,7 +30706,7 @@ pub async fn fetch_entity_animation_keyframes(
         })
         .with_u32(setup_id);
         let walk_raw = as_walk_fn(move |s: &dyn ResourceSource| {
-            let _ = triangulate_model_per_part_buckets(s, setup_id);
+            let _ = walk_animation_model_records(s, setup_id, &[], &[]);
         });
         if urgent {
             prefetch::ensure_walk_prefetched_keyed_urgent(
@@ -30636,7 +30734,7 @@ pub async fn fetch_entity_animation_keyframes(
         return Ok(inner_to_wasm_animation_data(inner));
     }
 
-    // Prefetch: setup, every substituted GfxObj, the MotionTable, and
+    // Prefetch: setup, each final substituted GfxObj, the MotionTable, and
     // (lazily, via the closure) the Animation chain reachable through
     // try_resolve_cycle_frames under the requested (stance, command).
     let mut initial: Vec<ResourceKey<'_>> = Vec::with_capacity(2 + mc.len());
@@ -30650,7 +30748,7 @@ pub async fn fetch_entity_animation_keyframes(
     let mc_for_walk = mc.clone();
     let tc_for_walk = tc.clone();
     // F.37 walk-result dedup. The cache key folds setup_id +
-    // motion + stance + every byte of model_changes/texture_changes
+    // motion + stance + effective models and every texture change
     // so two NPCs spawned in the same tick with the same clothing
     // template share a single prefetch loop. JS-side
     // `AnimationCache.get(setup, mt, cmd, stance)` already dedups
@@ -30672,51 +30770,26 @@ pub async fn fetch_entity_animation_keyframes(
         .with_u32(mtable_id)
         .with_u32(motion_command)
         .with_u32(stance)
+        // The same destination can require different transition frames.
+        // Do not join a walk for a cycle or a different source motion.
+        .with_u32(from_motion_command)
         .with_u32(palette_id)
         .with_u32_slice(&mc_flat)
         .with_u32_slice(&tc_flat)
         .with_u32_slice(&palette_subs_flat);
     let walk_setup = as_walk_fn(move |s: &dyn ResourceSource| {
-        // Touch rest-pose triangulation (warms substituted GfxObjs)
-        // and the cycle frames (warms Animation + chained Anim parts).
-        let _ = triangulate_setup_model_per_part(
-            s, setup_id, &mc_for_walk, &tc_for_walk,
-        );
-        if let Ok(setup_bytes) = s.get_file_by_key(ResourceKey::new("eor/portal", setup_id)) {
-            if let Ok(setup) = SetupModel::unpack(&mut std::io::Cursor::new(&setup_bytes)) {
-                // COMBAT-RADII (2026-07-28): THE live SetupModel parse for
-                // creature rigs. `fetch_entity_model_render` (which stages
-                // the same caches) is NOT on the shipped entity path any
-                // more — scene3d calls `fetchEntityAnimationKeyframes`, so
-                // both `setup_radii` (ACE GetPhysicsRadius) and the new
-                // `setup_part_dims` (CPartArray::GetRadius/GetHeight) went
-                // permanently unpopulated and every combat radius fell back
-                // to PLAYER_CAPSULE_RADIUS. Stage them here; the
-                // TickMovement arm drains both. Cheap and idempotent — the
-                // buffers are drained per tick and `register_*` overwrite.
-                if (setup_id >> 24) == 0x02 {
-                    if let Some(r) = setup_collision_radius(&setup) {
-                        record_setup_radius_pending(setup_id, r);
-                    }
-                    record_setup_part_dims_pending(setup_id, setup.radius, setup.height);
-                    record_setup_shapes_pending(setup_id, &setup);
-                }
-                let _ = try_resolve_cycle_frames(s, &setup, mt_override, stance, motion_command);
-                // 2026-06-19: ALSO warm the LINK transition's anims (attack/cast/eat
-                // one-shots) when a from_motion is supplied. The walk previously followed
-                // ONLY try_resolve_cycle_frames, so a link-only target (e.g. a swing
-                // 0x1000005x and its Animation chain) was never prefetched — the sync
-                // build_concatenated_motion_frames in build_entity_animation_data_inner
-                // then missed those anim shards and returned 0 frames ("no MotionTable
-                // link … swing will not play"), even though the MotionTable + the link
-                // anims are all served. Touching them here pulls them into the shard
-                // cache before the bake. Mirrors the cycle warm above; no-op when
-                // from_motion_command == 0 (the pre-link cycle-only call sites).
-                if from_motion_command != 0 {
-                    let _ = try_resolve_link_frames(
-                        s, &setup, mt_override, stance, from_motion_command, motion_command,
-                    );
-                }
+        if let Some(setup) = walk_animation_model_records(s, setup_id, &mc_for_walk, &tc_for_walk) {
+            // Keep the live physics metadata on both the single and batch paths.
+            if let Some(r) = setup_collision_radius(&setup) {
+                record_setup_radius_pending(setup_id, r);
+            }
+            record_setup_part_dims_pending(setup_id, setup.radius, setup.height);
+            record_setup_shapes_pending(setup_id, &setup);
+            let _ = try_resolve_cycle_frames(s, &setup, mt_override, stance, motion_command);
+            if from_motion_command != 0 {
+                let _ = try_resolve_link_frames(
+                    s, &setup, mt_override, stance, from_motion_command, motion_command,
+                );
             }
         }
     });
@@ -30794,11 +30867,7 @@ async fn build_entity_animation_counted(
             retry_keys.push(ResourceKey::new("eor/portal", *gfx_id));
         }
         let _ = prefetch::ensure_walk_prefetched(source, &retry_keys, |s| {
-            if (setup_id >> 24) as u8 == 0x02 {
-                let _ = triangulate_setup_model_per_part(s, setup_id, mc, tc);
-            } else {
-                let _ = triangulate_model_per_part_buckets(s, setup_id);
-            }
+            let _ = walk_animation_model_records(s, setup_id, mc, tc);
         })
         .await;
         let (r2, m2) = run(source.as_ref());
@@ -31041,7 +31110,9 @@ pub async fn fetch_motion_link_keyframes(
 ///    batch.
 /// 3. After prefetch convergence, build one `EntityAnimationData` per
 ///    input setup_id in the **original input order** (duplicates
-///    produce duplicate outputs).
+///    produce duplicate outputs). With `records_only = true`, stop after
+///    the shared prefetch and return an empty batch. Background warming
+///    has no consumer for the default poses or part meshes.
 ///
 /// **Defaults.** The batch always uses `mtable_id=0`, `motion_command=0`,
 /// `stance=0`, no model/texture changes, no palette substitutions —
@@ -31065,16 +31136,12 @@ pub async fn fetch_motion_link_keyframes(
 #[wasm_bindgen(js_name = fetchEntityAnimationKeyframesBatch)]
 pub async fn fetch_entity_animation_keyframes_batch(
     setup_ids: Vec<u32>,
+    records_only: Option<bool>,
 ) -> Result<EntityAnimationKeyframesBatch, JsValue> {
-    use holtburger_dat::file_type::SetupModel;
-    use holtburger_dat::{ResourceKey, ResourceSource};
+    use holtburger_dat::ResourceKey;
 
     if setup_ids.is_empty() {
-        return Ok(EntityAnimationKeyframesBatch {
-            setup_ids: Vec::new(),
-            payloads: Vec::new(),
-            error_indices: Vec::new(),
-        });
+        return Ok(EntityAnimationKeyframesBatch::default());
     }
 
     // Dedup unique setup_ids while preserving caller order for the
@@ -31118,40 +31185,25 @@ pub async fn fetch_entity_animation_keyframes_batch(
             // RecordingSource collects ALL misses; the next prefetch
             // round resolves them in one shared HTTP batch.
             for &setup_id in &setups_for_walk {
-                if (setup_id >> 24) as u8 != 0x02 {
-                    let _ = triangulate_model_per_part_buckets(s, setup_id);
-                    continue;
-                }
-                // SetupModel path: warm rest-pose + cycle records.
-                let _ = triangulate_setup_model_per_part(s, setup_id, &[], &[]);
-                if let Ok(setup_bytes) =
-                    s.get_file_by_key(ResourceKey::new("eor/portal", setup_id))
-                {
-                    if let Ok(setup) =
-                        SetupModel::unpack(&mut std::io::Cursor::new(&setup_bytes))
-                    {
-                        // COMBAT-RADII (2026-07-28): stage the physics
-                        // dims from the batch walk too — same rationale
-                        // as the single-call path above.
-                        if let Some(r) = setup_collision_radius(&setup) {
-                            record_setup_radius_pending(setup_id, r);
-                        }
-                        record_setup_part_dims_pending(
-                            setup_id, setup.radius, setup.height,
-                        );
-                        record_setup_shapes_pending(setup_id, &setup);
-                        // Stance=0 + motion_command=0 walks the
-                        // default MotionTable's first cycle; that's
-                        // sufficient to prefetch the Animation chain
-                        // so subsequent walks for specific commands
-                        // hit a warm cache.
-                        let _ = try_resolve_cycle_frames(s, &setup, None, 0, 0);
+                if let Some(setup) = walk_animation_model_records(s, setup_id, &[], &[]) {
+                    if let Some(r) = setup_collision_radius(&setup) {
+                        record_setup_radius_pending(setup_id, r);
                     }
+                    record_setup_part_dims_pending(setup_id, setup.radius, setup.height);
+                    record_setup_shapes_pending(setup_id, &setup);
+                    // Warm the default cycle for subsequent commands.
+                    let _ = try_resolve_cycle_frames(s, &setup, None, 0, 0);
                 }
             }
         },
     )
     .await?;
+
+    // Both paths share the same discovery walk and populate the same
+    // pending collision shapes. Only the caller decides whether to bake.
+    if records_only == Some(true) {
+        return Ok(EntityAnimationKeyframesBatch::default());
+    }
 
     // Post-prefetch: build one EntityAnimationData per input
     // setup_id in the ORIGINAL input order. Duplicates produce
@@ -31214,6 +31266,7 @@ pub async fn fetch_entity_animation_keyframes_batch(
 /// consumed exactly once.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
+#[derive(Default)]
 pub struct EntityAnimationKeyframesBatch {
     setup_ids: Vec<u32>,
     payloads: Vec<Option<EntityAnimationData>>,
@@ -31223,15 +31276,15 @@ pub struct EntityAnimationKeyframesBatch {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 impl EntityAnimationKeyframesBatch {
-    /// Number of input setup_ids — equals `payloads.len()`.
-    /// Duplicates are preserved.
+    /// Number of requested poses, including duplicates. Zero for a
+    /// records-only prefetch.
     #[wasm_bindgen(getter)]
     pub fn len(&self) -> usize {
         self.payloads.len()
     }
 
-    /// Echo of the caller-supplied `setup_ids` (post-Uint32Array
-    /// marshalling). Lets the consumer verify ordering / detect
+    /// The caller-supplied IDs in a full bake, or an empty array after
+    /// records-only prefetch. Lets the consumer verify ordering / detect
     /// reordering bugs without storing the input separately.
     #[wasm_bindgen(getter, js_name = setupIds)]
     pub fn setup_ids(&self) -> Vec<u32> {
@@ -55211,6 +55264,52 @@ mod tests_substitution {
         data
     }
 
+    #[test]
+    fn model_prefetch_keeps_the_winning_assignment_per_part() {
+        assert!(effective_model_changes(&[]).is_empty());
+        let flat = [5, 19, 4, 32, 255, 83, 5, 20, 255, 0, 0, 999, 260, 20];
+        let all: Vec<_> = flat.chunks_exact(2).map(|c| (c[0] as u8, c[1])).collect();
+        let kept = effective_model_changes(&flat);
+        // A hidden part keeps its zero. Equal models in distinct slots
+        // stay in both slots. The part index has the wire type u8.
+        assert_eq!(kept, [(5, 20), (255, 0), (0, 999), (4, 20)]);
+        for slot in 0..=256 {
+            assert_eq!(setup_part_id(slot, 17, &all), setup_part_id(slot, 17, &kept));
+        }
+        let unique = [1, 21, 2, 22, 3, 21];
+        assert_eq!(effective_model_changes(&unique), [(1, 21), (2, 22), (3, 21)]);
+    }
+
+    #[test]
+    fn animation_header_walk_matches_full_mesh_dependencies() {
+        let setup = 0x0200_D46A;
+        let (a, b, swapped) = (0x0100_D46A, 0x0100_D46B, 0x0100_D46C);
+        let surface = 0x0800_D46C;
+        let ns = "eor/portal";
+        let mut src = MockSource { files: HashMap::new() };
+        src.files.insert((ns.into(), setup), synth_setup_two_parts(setup, a, b));
+        src.files.insert((ns.into(), swapped), synth_gfx_obj_one_triangle(swapped, surface, 0.));
+        let mc = [(0, a), (0, swapped)];
+        let tc = [(0, 0x0500_D46C, 0x0500_D46D)];
+        let missing = |lite| {
+            let rec = holtburger_resource_http::RecordingSource::new(&src);
+            if lite {
+                let s = walk_animation_model_records(&rec, setup, &mc, &tc).unwrap();
+                assert_eq!(s.parts, vec![a, b]);
+            } else {
+                triangulate_setup_model_per_part(&rec, setup, &mc, &tc).unwrap();
+            }
+            let mut keys = rec.take_misses();
+            keys.sort();
+            keys
+        };
+        assert_eq!(missing(true), missing(false));
+        assert_eq!(missing(true), vec![(ns.into(), b), (ns.into(), surface)]);
+        let rec = holtburger_resource_http::RecordingSource::new(&src);
+        assert!(walk_animation_model_records(&rec, a, &[], &[]).is_none());
+        assert_eq!(rec.take_misses(), vec![(ns.into(), a)]);
+    }
+
     // Wave R3.B — GfxObj with a NON-ZERO sort_center, so the surfacing
     // test can prove the parsed per-part value (not a zeroed placeholder)
     // reaches the collector. Identical to `synth_gfx_obj_one_triangle`
@@ -63685,6 +63784,22 @@ mod tests_dat01_scenery_wire {
     /// The same placement as a PRE-V3 bake writes it (no `stable_id`, no
     /// `aabb_*`) — i.e. what `dist/scenery/` still ships.
     const V1_LINE: &str = r#"{"obj_id":"0x020002D3","x":3.179089,"y":6.491319,"z":88.163773,"qw":0.976121,"qx":0.000000,"qy":0.000000,"qz":0.217229,"scale":0.618017,"source_cell_x":0,"source_cell_y":0,"source_obj_idx":0,"default_script_id":"0x00000000"}"#;
+
+    #[test]
+    fn scenery_hash_keeps_the_sign_of_rounded_negative_rotations() {
+        use holtburger_common::bake_fingerprint::FNV1A_OFFSET;
+        // First twelve fields of a retail 0xE137 placement. The already
+        // parsed negative zero must survive hashing and model construction.
+        let line = r#"{"obj_id":"0x020005C9","x":70.276550,"y":180.980301,"z":62.918308,"qw":-0.000000,"qx":0.000000,"qy":0.000000,"qz":-1.000000,"scale":1.087968,"source_cell_x":3,"source_cell_y":8,"source_obj_idx":1}"#;
+        let mut raw: ScenicPlacementJsonRaw = serde_json::from_str(line).unwrap();
+        let hash =
+            |r: &ScenicPlacementJsonRaw| super::fold_scenery_record(FNV1A_OFFSET, 0x0200_05c9, r);
+        assert_eq!(hash(&raw), 0x888c_7ff7_6750_7db8);
+        raw.qw = 0.0;
+        assert_eq!(hash(&raw), 0x1dd5_47e8_e61a_fd38);
+        raw.source_obj_idx += 1;
+        assert_ne!(hash(&raw), 0x1dd5_47e8_e61a_fd38);
+    }
 
     #[test]
     fn v3_line_parses_with_bounds() {

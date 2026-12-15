@@ -23,6 +23,7 @@
 //     just now its contents are takram's instead of the dome's.
 
 import * as THREE from "three";
+import { flightHorizonEnabled, installFlightSky } from "./flight_horizon.js";
 import { sunDirFromHeadingPitch } from "./sun_direction.js";
 // NIGHT RAMP (2026-08-02, ?nightRamp — DEFAULT ON). Dereth's DayGroup sun never
 // goes below the horizon (dirPitch bottoms at 0.9 deg), so a physical Bruneton
@@ -95,6 +96,7 @@ export class AtmosphereSky {
 
     // === SkyMaterial mesh =================================================
     this.skyMaterial = new SkyMaterial();
+    if (flightHorizonEnabled()) installFlightSky(this.skyMaterial);
     if (this.skyMaterial.worldToECEFMatrix) {
       this.skyMaterial.worldToECEFMatrix.makeTranslation(0, atm.bottomRadius, 0);
     }

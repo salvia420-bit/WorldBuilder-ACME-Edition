@@ -12,7 +12,7 @@
 //   2. GPU buckets hold the static placement and need no per-frame slot write;
 //   3. the injected GLSL: header first, define after the raw-attribute read,
 //      setup call is main's first statement, idempotent, no main → untouched;
-//   4. the material variant: member's chain + injection, key + "|aiGpu1", the
+//   4. the material variant: member's chain + injection, key + "|aiGpu2", the
 //      member's live uniform handles are not stolen, member edits follow;
 //   5. `?animSceneryGpu=off` keeps today's CPU path.
 //
@@ -213,9 +213,9 @@ test("4. material variant: chain, key, handles, sync", () => {
   assert.ok(v && v !== member && v.isMeshStandardMaterial);
   assert.equal(GPU.animInstMaterialFor(member), v, "one variant per member");
   assert.equal(v.userData, member.userData, "userData shared by reference");
-  assert.equal(v.customProgramCacheKey(), "hb|test|0|aiGpu1");
+  assert.equal(v.customProgramCacheKey(), "hb|test|0|aiGpu2");
   member.userData.flag = true;
-  assert.equal(v.customProgramCacheKey(), "hb|test|1|aiGpu1", "key follows the member's flags");
+  assert.equal(v.customProgramCacheKey(), "hb|test|1|aiGpu2", "key follows the member's flags");
   const shader = { vertexShader: "void main() {\n}\n", uniforms: {} };
   v.onBeforeCompile(shader, null);
   assert.equal(hookThis, v, "member chain ran with the variant as `this`");
@@ -238,8 +238,78 @@ test("4. material variant: chain, key, handles, sync", () => {
 test("5. flag off: CPU path, no variant, no pose attribute", async () => {
   const { buckets } = await build(false);
   assert.ok(buckets.every((b) => b.userData.animGpuRow === -1 && !b.geometry.getAttribute("hbAiPose")));
-  assert.ok(buckets.every((b) => !String(b.material.customProgramCacheKey()).endsWith("|aiGpu1")));
+  assert.ok(buckets.every((b) => !String(b.material.customProgramCacheKey()).endsWith("|aiGpu2")));
   AS.disposeAnimatedScenery();
   GPU.__setAnimSceneryGpuForTest(undefined);
   AS.__setAnimSceneryOmegaHzForTest(undefined);
+});
+
+test("6. the post alone carries offsets, including after a batch merge", async () => {
+  const batch = await import("../scene3d/gpu_batch/anim_scenery_batch.js");
+  const g = new THREE.BufferGeometry();
+  const p = [];
+  for (const z of [0, 3.05]) {
+    for (const [x, y] of [[-1, 0], [0, 1], [1, 0], [0, -1]]) p.push(x * 0.0486 + 0.01, y * 0.048, z);
+  }
+  p.push(0.01, 0, 3.39); // a shared, unreferenced finial vertex
+  const index = [4, 5, 6, 6, 7, 4];
+  for (let i = 0; i < 4; i++) {
+    const j = (i + 1) % 4;
+    index.push(i, i + 4, j, j, i + 4, j + 4);
+  }
+  g.setAttribute("position", new THREE.Float32BufferAttribute(p, 3));
+  g.setIndex(index);
+  const parts = (geometry) => [[{ geometry }], [], [], []];
+  assert.equal(GPU.flagpoleProfile(parts(g).slice(0, 2)), null, "no two-part prop");
+  const short = g.clone().scale(1, 1, 0.1);
+  assert.equal(GPU.flagpoleProfile(parts(short)), null);
+  const crooked = g.clone();
+  crooked.attributes.position.setX(6, 0.018);
+  assert.equal(GPU.flagpoleProfile(parts(crooked)), null);
+  const truss = g.clone();
+  truss.attributes.position.setZ(1, 0.4);
+  assert.equal(GPU.flagpoleProfile(parts(truss)), null);
+  for (const shaft of [g.toNonIndexed(), g]) {
+    const post = GPU.flagpoleProfile(parts(shaft));
+    assert.equal(post.geometry, shaft);
+    assert.ok(Math.abs(post.x - 0.01) < 1e-6);
+    assert.equal(post.y, 0);
+    const cloth = shaft.clone();
+    assert.equal(GPU.animPoseAttribute(cloth, 7, null).itemSize, 1, "other models retain scalar rows");
+    shaft.setAttribute("hbAiPose", GPU.animPoseAttribute(shaft, 5, post));
+    cloth.setAttribute("hbAiPose", GPU.animPoseAttribute(cloth, 7, post));
+    assert.equal(batch.geometryMergeReason([shaft, cloth]), null);
+    const { geometry, slices } = batch.mergeGeometriesForBatch([shaft, cloth]);
+    const a = geometry.attributes.hbAiPose;
+    assert.equal(a.itemSize, 3);
+    for (let i = 0; i < a.count; i++) {
+      const onPost = i < slices[1].vertexStart;
+      assert.equal(a.getX(i), onPost ? 5 : 7);
+      const radius = Math.hypot(a.getY(i), a.getZ(i));
+      if (onPost) assert.ok(radius > 0.047 && radius < 0.049);
+      else assert.equal(radius, 0);
+    }
+  }
+});
+
+test("7. the single and batched pose shaders share actual drawing height across resizes", () => {
+  const saved = window.liveScene3d;
+  const member = new THREE.MeshStandardMaterial();
+  try {
+    const v = GPU.animInstMaterialFor(member);
+    const s = { vertexShader: "void main() {}" };
+    const batched = { vertexShader: s.vertexShader, uniforms: {} };
+    v.onBeforeCompile(s, {});
+    GPU.injectAnimInstPose(batched);
+    assert.strictEqual(s.uniforms.hbAiHeight, batched.uniforms.hbAiHeight);
+    for (const h of [720, 1080, 0, 420]) {
+      window.liveScene3d = { renderer: { domElement: { height: h } } };
+      GPU.syncAnimInstMaterials();
+      assert.equal(s.uniforms.hbAiHeight.value, h);
+    }
+  } finally {
+    window.liveScene3d = saved;
+    GPU.syncAnimInstMaterials();
+    member.dispose();
+  }
 });

@@ -1,5 +1,5 @@
 // scene3d/gpu_batch/entity_batch.js — R3-4 stage A: `?entityBatch` (DEFAULT
-// OFF; `=on` opt-in), entity part-surfaces drawn as batched kit draws
+// OFF; `=on` full resolution, `=far` small projected rigs only), entity part-surfaces drawn as batched kit draws
 // (docs/2026-10-29-round3-gpu-driven.md §R3-4; lane design
 // r3-batching/r3-4/design.md). The kit's second consumer; the first one,
 // anim_scenery_batch.js, is the worked example this file copies (status
@@ -26,7 +26,7 @@
 //   - PART ROWS: one mat4 row per (entity, part) in a RowTexture owned here,
 //     composed in JS from the posed part Group (position, quaternion, scale:
 //     three's own updateMatrix arithmetic) at the frame's FIRST batch draw
-//     (`onBeforeRender`, after every pose writer of the frame), uploaded with
+//     (`onBeforeShadow` or `onBeforeRender`, after the pose writers), uploaded with
 //     one texSubImage2D for all entities. `#define instanceMatrix` (the kit's
 //     instanceRedirectChunk) routes every three chunk and every chain patch
 //     through the part row, so the vertex stage computes root x part x vertex
@@ -53,7 +53,7 @@
 // parent is the part Group: picking.js's walk-up is unchanged).
 //
 // WHAT STAYS LEGACY (counted by reason in `__entityBatch.stats()`):
-//   - whole entities: wireframe, shadows / CSM, weaponFx, `?visual` / itemFx
+//   - whole entities: wireframe, weaponFx, `?visual` / itemFx
 //     VFX plans, mapless (spawn race; polled until healed), live fade owners
 //     (camera fade, object translucency, a material ramp tween whose value
 //     moves, texture velocity, ethereal ghost under `?etherealGhost=on`;
@@ -146,8 +146,8 @@
 // extraMaps {aoMap+roughnessMap 47, aoMap+roughnessMap+emissiveMap 1,
 // emissiveMap 2}). The model is interior_batch.js "AO / ROUGHNESS /
 // EMISSIVE MEMBERS", on this consumer's rows. The texchan planes materials.js
-// `_applyRough` attaches to a cache material (aoMap: R8 cavity AO at
-// `aoMapIntensity`; roughnessMap: RGBA8 linear, the value in .g) and an
+// `_applyRough` attaches to a cache material (aoMap: red channel AO at
+// `aoMapIntensity`; roughnessMap: linear value in .g) and an
 // emissiveMap that IS the member's map are accepted (`entityArrayReason`:
 // unitArrayReason judges the member with those three maps hidden, so every
 // other rule still applies; an AO / roughness plane a page cannot hold
@@ -161,8 +161,8 @@
 // with a class of its MAP SET (class_materials.js "EXTRA-MAP MEMBERS": one
 // class and program per set, `|xm<a|r|e>` on the program key, three's own
 // aomap / roughnessmap / emissivemap chunks with the page samples
-// substituted, A1-E2): the AO plane is a kit R8 page layer, the roughness
-// plane an RGBA8 page layer (three's own uploads copied level by level), the
+// substituted, A1-E2): AO and roughness can share an RG8 layer or use
+// separate layers (three's own uploads copied level by level), the
 // emissive layer the map's own layer; the member's EXTENSION ROW (the POM
 // row, now layer_state.js packExtState: POM half and map half, either zero)
 // carries the layers, aoMapIntensity and the emissive uniform, rewritten
@@ -201,7 +201,7 @@ import {
 } from "./kit.js";
 import {
   describeTexture, liveContextGeneration, trackContextGenerations, disposeOnLiveContext, LOST_CONTEXT_GENERATION,
-  contentKeyOf, R8_PLANES,
+  contentKeyOf, mipTail, R8_PLANES,
 } from "./array_pages.js";
 import { pageKeyOf } from "./page_allocator.js";
 import { UPLOAD_KIND, uploadNowMs } from "./upload_budget.js";
@@ -224,13 +224,32 @@ import { registerBatchClassPrewarm, prewarmBatchClasses, programsOf, programPend
 // ===========================================================================
 
 let _flag = null;
-/** `?entityBatch` (DEFAULT OFF; `=on|1|true|yes` enables): read once through rustFlag. */
+export function distantEntityBatch(search = globalThis.location?.search) {
+  return new URLSearchParams(search).get("entityBatch")?.trim().toLowerCase() === "far";
+}
+/** `?entityBatch` (DEFAULT OFF; `=far` limits batching to small opaque rigs). */
 export function entityBatchEnabled() {
-  if (_flag === null) _flag = rustFlag("entityBatch", false);
+  if (_flag === null) _flag = rustFlag("entityBatch", false) || distantEntityBatch();
   return _flag;
 }
 /** Test seam: true / false forces, undefined re-reads the URL. */
 export function __setEntityBatchForTest(v) { _flag = v === undefined ? null : !!v; }
+
+// Far rigs retain at most a 64px long edge in the page. Use the *padded*
+// occlusion box, in drawing-buffer pixels. An outdoor human has ~1.8 m of
+// visible height inside ~3.1 m of padded bounds. Never guess at unmeasured
+// rigs (including the local player), custom cameras, or a missing viewport.
+const FAR_MAP_SIZE = 64;
+export function smallProjectedRig(inst, camera, height, active = false) {
+  const b = inst?._occBox;
+  const root = inst?.root;
+  const view = camera?.matrixWorldInverse?.elements, proj = camera?.projectionMatrix?.elements;
+  if (!b || !root?.matrixWorld || !camera?.isPerspectiveCamera || !view || !proj || !(height > 0)) return false;
+  const m = root.matrixWorld.elements;
+  const span = Math.max(b.hi[0] - b.lo[0], b.hi[1] - b.lo[1], b.hi[2] - b.lo[2]);
+  const depth = -(view[2] * m[12] + view[6] * m[13] + view[10] * m[14] + view[14]) - span;
+  return depth > 0 && span > 0 && proj[5] > 0 && span * height * proj[5] <= 2 * depth * (active ? 64 : 48);
+}
 
 // ===========================================================================
 // Constants.
@@ -273,6 +292,11 @@ export const ENTITY_BATCH_MIN_RADIUS = 6;
 export const ENTITY_BATCH_PAGEFULL_RETRY_FRAMES = 600;
 /** A batched rig whose root stays hidden (culled) this long frees its batch (frames). */
 export const ENTITY_BATCH_HIDDEN_HOLD_FRAMES = 1800;
+// The optional distant path pays the material and leaf checks for every
+// retained rig. Keep brief occlusions cheap, then spread the cleanup of a
+// whole crowd over several frames. Visible rigs never wait for this budget.
+export const ENTITY_BATCH_FAR_HIDDEN_HOLD_FRAMES = 240;
+export const ENTITY_BATCH_HIDDEN_RELEASES_PER_FRAME = 2;
 /**
  * A texchan AO / roughness plane ARRIVING on a batched member (header "AO /
  * ROUGHNESS / EMISSIVE PARTS") hands the rig back to legacy at once and
@@ -405,8 +429,18 @@ export function admitPixelsMismatch(tex) {
 }
 
 /** The `opts` handed to admitPixels for `tex`. */
-export function admitPixelsOpts(tex) {
-  return { colorSpace: tex.colorSpace, anisotropy: tex.anisotropy, wrapS: tex.wrapS, wrapT: tex.wrapT };
+export function admitPixelsOpts(tex, maxMipSize = 0) {
+  const opts = { colorSpace: tex.colorSpace, anisotropy: tex.anisotropy, wrapS: tex.wrapS, wrapT: tex.wrapT };
+  if (maxMipSize) {
+    opts.maxMipSize = maxMipSize;
+    // Avoid splitting one opaque actor across a succession of tiny pages.
+    // Sanamar's 25 distant actors used 179 square and 68/55 portrait and
+    // landscape layers. The allocator still enforces all global caps.
+    const w = tex.image.width, h = tex.image.height;
+    if (w === h) opts.initialLayers = 192;
+    else if (w === 2 * h || h === 2 * w) opts.initialLayers = 96;
+  }
+  return opts;
 }
 
 /** describeTexture of the scratch ArrayPages.admitPixels configures (no pixels). */
@@ -432,8 +466,9 @@ export function scratchDescriptor(width, height, opts) {
  * two surfaces, a layer the pre-2026-10-31 did-keyed scheme duplicated).
  */
 export class PaletteKeys {
-  constructor(hash = hashRgbaBytes) {
+  constructor(hash = hashRgbaBytes, maxMipSize = 0) {
     this._hash = hash;
+    this._maxMipSize = maxMipSize;
     this._byKey = new Map(); // key -> { tex, version, bytes, n, pageKey, did }
     this._memo = new WeakMap(); // tex -> { version, key }
     this.stats = { hashed: 0, joins: 0, crossSurfaceJoins: 0, hashCollisions: 0, compares: 0 };
@@ -441,7 +476,7 @@ export class PaletteKeys {
 
   keyFor(tex, did) {
     const m = this._memo.get(tex);
-    if (m && m.version === tex.version) return m.key;
+    if (m && m.version === tex.version && this._byKey.get(m.key) === m.entry) return m.key;
     const img = tex.image;
     const w = img.width | 0, h = img.height | 0;
     const n = w * h * 4;
@@ -450,7 +485,8 @@ export class PaletteKeys {
     this.stats.hashed += 1;
     const pageKey = pageKeyOf(scratchDescriptor(w, h, admitPixelsOpts(tex)));
     const d = did >>> 0;
-    const base = paletteKeyOf(h1, h2, w, h, pageKey);
+    const suffix = this._maxMipSize && Math.max(w, h) > this._maxMipSize ? "|mip" + this._maxMipSize : "";
+    const base = paletteKeyOf(h1, h2, w, h, pageKey) + suffix;
     let key = base;
     for (let k = 1; ; k += 1) {
       const e = this._byKey.get(key);
@@ -467,7 +503,7 @@ export class PaletteKeys {
       this.stats.hashCollisions += 1;
       key = `${base}#${k}`;
     }
-    this._memo.set(tex, { version: tex.version, key });
+    this._memo.set(tex, { version: tex.version, key, entry: this._byKey.get(key) });
     return key;
   }
 
@@ -607,8 +643,8 @@ export function entityArrayReason(member) {
  * plus (POM parts) the chain fingerprint and the height page key, plus (map
  * parts) the map-set key and the AO / roughness page keys.
  */
-export function entityRunKeyOf(member) {
-  let k = arraySignature(member);
+export function entityRunKeyOf(member, maxMipSize = 0) {
+  let k = arraySignature(member, mipTail(describeTexture(member.map), maxMipSize));
   const v = entityPomVerdict(member);
   if (v && !v.reason) {
     const hd = v.pom ? describeTexture(v.pom.texture, R8_PLANES) : null;
@@ -668,6 +704,22 @@ const _PROTO_KEY = THREE.Material.prototype.customProgramCacheKey;
 const _PROTO_AFTER = THREE.Object3D.prototype.onAfterRender;
 const _PROTO_RAYCAST = THREE.Mesh.prototype.raycast;
 
+// An ordinary solid caster needs the animated part transform but no surface
+// texture in the shadow pass. Leave cutouts, custom casters and receivers
+// on their original meshes, including on rigs with a mix of both kinds.
+function solidCaster(leaf) {
+  const m = leaf.material;
+  // async_link_guard temporarily suppresses castShadow until the program
+  // links. The replacement mesh has its own independent link guard.
+  return (leaf.castShadow || leaf.__hbWantCastShadow === true) &&
+    !leaf.receiveShadow && m.side === THREE.DoubleSide &&
+    m.shadowSide == null && !m.alphaTest && !m.alphaToCoverage && !m.alphaHash &&
+    !m.alphaMap && !m.displacementMap && !m.clipShadows && !m.wireframe &&
+    !leaf.customDepthMaterial && !leaf.customDistanceMaterial &&
+    leaf.onBeforeShadow === THREE.Object3D.prototype.onBeforeShadow &&
+    leaf.onAfterShadow === THREE.Object3D.prototype.onAfterShadow;
+}
+
 /**
  * Why a leaf (a per-surface Mesh under a part Group) stays legacy (null =
  * batchable). `ctx.animated(did)` = the MaterialCache animates that surface.
@@ -686,7 +738,7 @@ export function leafRouteReason(leaf, ctx, scratch) {
   if (ctx && typeof ctx.animated === "function" && ctx.animated(did)) return "animatedSurface";
   if (!_isIdentityTransform(leaf)) return "leafTransform";
   if (leaf.matrixAutoUpdate === false && !_isIdentityMatrix(leaf.matrix)) return "leafTransform";
-  if (leaf.castShadow || leaf.receiveShadow) return "shadow";
+  if (ctx?.shadowCasters ? !solidCaster(leaf) : (leaf.castShadow || leaf.receiveShadow)) return "shadow";
   if (leaf.renderOrder !== 0) return "renderOrder";
   if (leaf.onBeforeRender !== _PROTO_BEFORE || leaf.onAfterRender !== _PROTO_AFTER) return "renderHook";
   if (leaf.raycast !== _PROTO_RAYCAST) return "raycastHook";
@@ -831,6 +883,53 @@ function _warmRegistry() {
   return _warmShared;
 }
 
+// The six-metre warmup sphere can keep an entire rig on screen when every
+// original leaf is outside the frustum. Once the overlap draw has landed,
+// bound the current pose before three culls it. The late pose upload runs
+// after culling, so reading that texture would lag behind moving limbs.
+// Cache part boxes once per shared rig. Several parts have a pivot well
+// outside their own geometry, making origin-centred spheres very loose.
+function boundPosedRig(mesh) {
+  const b = mesh.userData.hbRecord;
+  if (!b || b.status !== "active") return;
+  const parts = b.inst.parts, bounds = b.entry.partBounds;
+  const sphere = mesh.boundingSphere;
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity;
+  let x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  for (let p = 0; p < bounds.length; p++) {
+    if (!bounds[p] || !parts[p]) continue;
+    // Project the local box on each rig axis. Absolute coefficients give
+    // its exact extents even with shear, a pivot or non-uniform scale.
+    const { center: c, half: h } = bounds[p];
+    const e = composePartMatrix(parts[p], b.owner._m).elements;
+    const x = e[0] * c.x + e[4] * c.y + e[8]  * c.z + e[12];
+    const y = e[1] * c.x + e[5] * c.y + e[9]  * c.z + e[13];
+    const z = e[2] * c.x + e[6] * c.y + e[10] * c.z + e[14];
+    const rx = Math.abs(e[0]) * h.x + Math.abs(e[4]) * h.y + Math.abs(e[8])  * h.z;
+    const ry = Math.abs(e[1]) * h.x + Math.abs(e[5]) * h.y + Math.abs(e[9])  * h.z;
+    const rz = Math.abs(e[2]) * h.x + Math.abs(e[6]) * h.y + Math.abs(e[10]) * h.z;
+    x0 = Math.min(x0, x - rx); x1 = Math.max(x1, x + rx);
+    y0 = Math.min(y0, y - ry); y1 = Math.max(y1, y + ry);
+    z0 = Math.min(z0, z - rz); z1 = Math.max(z1, z + rz);
+  }
+  const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+  const d2 = dx * dx + dy * dy + dz * dz;
+  if (!Number.isFinite(d2)) return sphere.copy(mesh.geometry.boundingSphere);
+  sphere.center.set((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5);
+  // Margin for float32 pose and world-matrix precision near the map edges.
+  sphere.radius = 0.5 * Math.sqrt(d2) + 0.02;
+}
+
+function updateBatchMatrixWorld(force) {
+  THREE.InstancedMesh.prototype.updateMatrixWorld.call(this, force);
+  boundPosedRig(this);
+}
+
+function updateBatchWorldMatrix(parents, children) {
+  THREE.InstancedMesh.prototype.updateWorldMatrix.call(this, parents, children);
+  boundPosedRig(this);
+}
+
 /** The shared onBeforeRender of every batch mesh: the frame's part rows, once. */
 function hbEntityBatchBeforeRender() {
   const b = this.userData && this.userData.hbRecord;
@@ -838,6 +937,18 @@ function hbEntityBatchBeforeRender() {
   const eb = b.owner;
   eb._lateRows();
   if (b.drawT0 === -2) b.drawT0 = uploadNowMs();
+}
+// Three can draw the shadow map before any colour draw. Always upload
+// the current pose on the first pass. _lateRows is serial-gated.
+function hbEntityBatchBeforeShadow(renderer) {
+  this.userData.hbRecord?.owner._lateRows(renderer?.shadowMap?.__hbShadowOnlyRoots);
+}
+
+function installPartTransform(shader, rows) {
+  shader.uniforms[ENTITY_PART_SAMPLER] = rows.uniform;
+  injectVertexHeader(shader,
+    instanceRedirectChunk({ sampler: ENTITY_PART_SAMPLER, rowAttr: ENTITY_PART_ATTR, matrixTexel: 0, compose: false }),
+    ROW_REDIRECT_MARKER, "hbBatchRowSetup");
 }
 function hbEntityBatchAfterRender() {
   const b = this.userData && this.userData.hbRecord;
@@ -879,7 +990,9 @@ export class EntityBatch {
     this._classMats = new Map(); // class key -> { key, material, refs, programKey }
     this._warm = _warmRegistry(); // program key -> { material, tries, registered, warmedOn } (page-wide)
     this._rows = new Map();      // member material -> row entry
-    this._palKeys = new PaletteKeys(opts.hash);
+    this._maxMipSize = (opts.distant ?? distantEntityBatch()) ? FAR_MAP_SIZE : 0;
+    this._hiddenHoldFrames = this._maxMipSize ? ENTITY_BATCH_FAR_HIDDEN_HOLD_FRAMES : ENTITY_BATCH_HIDDEN_HOLD_FRAMES;
+    this._palKeys = new PaletteKeys(opts.hash, this._maxMipSize);
     this._partRows = null;
     this._identityIM = null;
     this._frameNo = 0;
@@ -911,7 +1024,7 @@ export class EntityBatch {
       },
       rows: { lateFrames: 0, lateWrites: 0, lateSkips: 0, lateZeros: 0, partRows: 0 },
       // Waits that are not fallbacks (the rig is polled, nothing allocated).
-      waits: { hidden: 0, pageFull: 0, hiddenReleases: 0, pageFullRetries: 0 },
+      waits: { hidden: 0, pageFull: 0, hiddenReleases: 0, pageFullRetries: 0, approaches: 0 },
     };
     // GL-context transitions (see sync / _contextEvent).
     this._ctx = { lost: 0, restored: 0, lossOpen: false, lastResetFrame: -1, lastResetGen: -1, replansSinceReset: 0 };
@@ -919,7 +1032,9 @@ export class EntityBatch {
     const s3 = em && em.scene3d;
     this.inert = null;
     if (opts.wireframe === true || s3?.wireframeMode === true) this.inert = "wireframe";
-    else if (s3?.shadowsEnabled || s3?.csmEnabled) this.inert = "shadowCaster";
+    this._shadowCasters = !!(s3?.shadowsEnabled || s3?.csmEnabled);
+    this._depth = null;
+    this._distance = null;
     if (opts.diagGlobal !== false && typeof window !== "undefined") {
       try {
         window.__entityBatch = {
@@ -1129,6 +1244,9 @@ export class EntityBatch {
     this._entries.clear();
     this._idle.clear();
     this._rows.clear();
+    this._depth?.dispose();
+    this._distance?.dispose();
+    this._depth = this._distance = null;
     if (this._partRows) { try { this._partRows.dispose(); } catch (_) { /* fail-soft */ } this._partRows = null; }
     this._palKeys.clear();
     this._lastPages = null;
@@ -1165,6 +1283,7 @@ export class EntityBatch {
       if (pages) this._pagesGen = pages.generation;
     }
     this._syncMembers();
+    let hiddenReleases = 0;
     for (const b of this._records) {
       // Per-record generation guard: whatever reset the pages (a canvas
       // event, a tick, another consumer), nothing built on an older
@@ -1172,6 +1291,27 @@ export class EntityBatch {
       if (pages && b.plan && b.plan.pagesGen !== pages.generation && b.status !== "pending" && b.status !== "legacy" && b.status !== "released") {
         this._restartRecord(b);
       }
+      // When approaching a batched actor, return the original leaves now,
+      // even during a multi-frame admit, overlap or a material demotion.
+      if (this._maxMipSize && b.plan &&
+          !smallProjectedRig(b.inst, env.camera, renderer?.domElement?.height, true)) {
+        this._stats.waits.approaches += 1;
+        this._release2Pending(b, "near");
+        continue;
+      }
+      // Include partially admitted rigs. Admission pauses while culled, and
+      // overlap only counts visible frames, so neither would otherwise
+      // reach the active-state timeout. Demotion has its own timer.
+      if (b.plan && b.status !== "demoted" && b.inst.root?.visible === false) {
+        if (!(b.hiddenSince >= 0)) b.hiddenSince = this._frameNo;
+        if (this._frameNo - b.hiddenSince >= this._hiddenHoldFrames &&
+            hiddenReleases < ENTITY_BATCH_HIDDEN_RELEASES_PER_FRAME) {
+          hiddenReleases++;
+          this._stats.waits.hiddenReleases++;
+          this._release2Pending(b, "hidden");
+          continue;
+        }
+      } else b.hiddenSince = -1;
       switch (b.status) {
         case "active": this._syncActive(b, pages); break;
         case "overlap": this._syncOverlap(b, env); break;
@@ -1216,6 +1356,11 @@ export class EntityBatch {
         return;
       }
       // A page-full wait re-tries every member (the cap may have room now).
+      if (this._maxMipSize && !smallProjectedRig(b.inst, env.camera, env.renderer?.domElement?.height)) {
+        b.reason = "near";
+        b.retryFrame = this._frameNo + ENTITY_BATCH_POLL_FRAMES;
+        return;
+      }
       if (b.pageFullWait) { b.pageFullWait = false; b.noBatchMats = null; this._stats.waits.pageFullRetries += 1; }
       this._plan(b, env, pages);
     }
@@ -1280,7 +1425,7 @@ export class EntityBatch {
   /** The candidate leaves in (part, children) order + per-leaf route. */
   _collect(inst) {
     const out = [];
-    const ctx = { animated: (d) => this._animatedDid(d) };
+    const ctx = { animated: (d) => this._animatedDid(d), shadowCasters: this._shadowCasters };
     for (let p = 0; p < inst.parts.length; p += 1) {
       this._leafScratch.length = 0;
       const kids = partLeaves(inst.parts[p], this._leafScratch);
@@ -1351,7 +1496,13 @@ export class EntityBatch {
         else if (!firstGeo) firstGeo = c.leaf.geometry;
       }
       if (!c.reason && b.noBatchMats && b.noBatchMats.has(c.leaf.material)) c.reason = "pageFull";
-      if (!c.reason && b.selfCheckSigs && b.selfCheckSigs.has(entityRunKeyOf(c.leaf.material))) c.reason = "class-self-check";
+      if (!c.reason && this._maxMipSize) {
+        const m = c.leaf.material;
+        // No unbounded extra planes, cutouts or shared cache surfaces.
+        if (!this._perEntity(b, m, c.did) || m.alphaTest > 0 || m.normalMap || memberMapSet(m).any ||
+            _pomOf(m) || admitPixelsMismatch(m.map)) c.reason = "far:fullDetail";
+      }
+      if (!c.reason && b.selfCheckSigs && b.selfCheckSigs.has(entityRunKeyOf(c.leaf.material, this._maxMipSize))) c.reason = "class-self-check";
       if (c.reason) {
         legacy.push(c);
         _count(this._stats.leafRoutes, c.reason);
@@ -1382,7 +1533,7 @@ export class EntityBatch {
     // Run order: run key by first appearance, then (part, group).
     const keyOrder = new Map();
     for (const c of batch) {
-      c.runKey = entityRunKeyOf(c.leaf.material);
+      c.runKey = entityRunKeyOf(c.leaf.material, this._maxMipSize);
       if (!keyOrder.has(c.runKey)) keyOrder.set(c.runKey, keyOrder.size);
     }
     batch.sort((x, y) => (keyOrder.get(x.runKey) - keyOrder.get(y.runKey)) || (x.part - y.part) || (x.group - y.group));
@@ -1457,7 +1608,8 @@ export class EntityBatch {
     if (!tex) return null;
     if (this._perEntity(b, member, did) && !admitPixelsMismatch(tex)) {
       const w = tex.image.width | 0, h = tex.image.height | 0;
-      return { desc: scratchDescriptor(w, h, admitPixelsOpts(tex)), key: this._palKeys.keyFor(tex, did) };
+      const opts = admitPixelsOpts(tex, this._maxMipSize);
+      return { desc: mipTail(scratchDescriptor(w, h, opts), this._maxMipSize, opts.initialLayers), key: this._palKeys.keyFor(tex, did) };
     }
     const desc = describeTexture(tex);
     return desc ? { desc, key: contentKeyOf(tex) } : null;
@@ -1481,7 +1633,8 @@ export class EntityBatch {
         const fresh = pages.alloc.needsUpload(ck);
         const w = tex.image.width | 0, h = tex.image.height | 0;
         const fromLegacy = fresh && typeof pages.admitAs === "function" && typeof pages.isResident === "function" && pages.isResident(tex);
-        const r = fromLegacy ? pages.admitAs(tex, ck, budget) : pages.admitPixels(tex.image.data, w, h, admitPixelsOpts(tex), ck, budget);
+        const opts = admitPixelsOpts(tex, this._maxMipSize);
+        const r = fromLegacy ? pages.admitAs(tex, ck, budget, opts) : pages.admitPixels(tex.image.data, w, h, opts, ck, budget);
         if (r && !r.deferred) {
           L.value += 1;
           if (fresh) { L.freshValue += 1; L.freshBytes += r.page.layerBytes; if (fromLegacy) L.fromLegacy += 1; else L.scratch += 1; }
@@ -1516,7 +1669,7 @@ export class EntityBatch {
         // A texchan plane that landed on a member after _plan and before its
         // admit (a deferral or a culled pause in between; no row yet, so no
         // sync saw it) leaves plan.runKeys stale: treat it as the arrival it is.
-        if (entityRunKeyOf(m) !== plan.runKeys[i]) {
+        if (entityRunKeyOf(m, this._maxMipSize) !== plan.runKeys[i]) {
           const ms = memberMapSet(m);
           if (ms.any) this._mapArrival(b, ms.ao ? "drift:ao-map-arrived" : "drift:roughness-map-arrived");
           else this._softReplan(b, "drift:runKey");
@@ -1528,7 +1681,7 @@ export class EntityBatch {
         if (!r) { this._admitRefused(b, m); continue; }
         // The member's further layers, each through the same kit pages: the
         // normal map; (POM parts) the height plane; (map parts) the AO plane
-        // (R8) and the roughness plane (header "AO / ROUGHNESS / EMISSIVE
+        // and the roughness plane (header "AO / ROUGHNESS / EMISSIVE
         // PARTS"). A deferral drops what was taken and retries next frame; a
         // refusal drops it and leaves the member a legacy leaf.
         const held = [r.contentKey];
@@ -1702,7 +1855,7 @@ export class EntityBatch {
         const hd = describeTexture(pom.texture, R8_PLANES);
         if (!hd || !pages.alloc.wouldAcquire(hd, contentKeyOf(pom.texture))) return false;
       }
-      // Map parts: the AO (R8) and roughness planes.
+      // Map parts: the AO and roughness planes.
       if (m.aoMap) {
         const ad = describeTexture(m.aoMap, R8_PLANES);
         if (!ad || !pages.alloc.wouldAcquire(ad, contentKeyOf(m.aoMap))) return false;
@@ -1822,12 +1975,7 @@ export class EntityBatch {
       roughnessUniform: maps && maps.roughnessUniform ? maps.roughnessUniform : null,
       emissive: !!(maps && maps.emissive),
       stateUniform: kitStateTable().rows.uniform,
-      vertexHook: (shader) => {
-        shader.uniforms[ENTITY_PART_SAMPLER] = rows.uniform;
-        injectVertexHeader(shader,
-          instanceRedirectChunk({ sampler: ENTITY_PART_SAMPLER, rowAttr: ENTITY_PART_ATTR, matrixTexel: 0, compose: false }),
-          ROW_REDIRECT_MARKER, "hbBatchRowSetup");
-      },
+      vertexHook: (shader) => installPartTransform(shader, rows),
       vertexHookKey: hookKey,
       base: {
         fog: member.fog, envMapIntensity: member.envMapIntensity, dithering: member.dithering,
@@ -1993,6 +2141,7 @@ export class EntityBatch {
   _restRadius(b, entry) {
     const inst = b.inst;
     const ro = inst._restOrigins;
+    const boxes = [];
     let r = 0;
     for (let i = 0; i < b.plan.batch.length; i += 1) {
       const c = b.plan.batch[i];
@@ -2001,9 +2150,16 @@ export class EntityBatch {
       const bs = geo.boundingSphere;
       let o = 0;
       if (ro && ro.length >= (c.part + 1) * 3) o = Math.hypot(ro[c.part * 3], ro[c.part * 3 + 1], ro[c.part * 3 + 2]);
-      const v = o + bs.center.length() + bs.radius;
+      const extent = bs.center.length() + bs.radius;
+      if (!geo.boundingBox) geo.computeBoundingBox();
+      (boxes[c.part] ??= new THREE.Box3()).union(geo.boundingBox);
+      const v = o + extent;
       if (v > r) r = v;
     }
+    entry.partBounds = boxes.map(box => ({
+      center: box.getCenter(new THREE.Vector3()),
+      half: box.getSize(new THREE.Vector3()).multiplyScalar(0.5),
+    }));
     return r;
   }
 
@@ -2089,14 +2245,48 @@ export class EntityBatch {
     mesh.userData = { hbBatchMesh: true };
     Object.defineProperty(mesh.userData, "hbRecord", { value: b, writable: true, configurable: true, enumerable: false });
     mesh.matrixAutoUpdate = false;
-    mesh.castShadow = false;
+    mesh.castShadow = this._shadowCasters;
+    if (mesh.castShadow) {
+      if (!this._depth) {
+        const rows = this._partRowTex();
+        this._depth = new THREE.MeshDepthMaterial();
+        this._distance = new THREE.MeshDistanceMaterial();
+        for (const m of [this._depth, this._distance]) {
+          m.onBeforeCompile = shader => installPartTransform(shader, rows);
+          m.customProgramCacheKey = () => "hbEntityCaster1";
+        }
+      }
+      mesh.customDepthMaterial = this._depth;
+      mesh.customDistanceMaterial = this._distance;
+      mesh.onBeforeShadow = hbEntityBatchBeforeShadow;
+    }
     mesh.receiveShadow = false;
     mesh.layers.mask = plan.mask;
     // Object-level bounds: an EMPTY box (Box3.expandByObject unions nothing,
-    // so every rig box is exactly the leaves'), a root-local sphere for the
-    // frustum test (>= the rig cull's 6 m, >= 1.5x the rest-pose extent).
+    // so every rig box is exactly the leaves'). Preserve the loose sphere
+    // through warmup so off-axis batches can finish their first draw.
     mesh.boundingBox = new THREE.Box3();
     mesh.boundingSphere = geo.boundingSphere.clone();
+    mesh.updateMatrixWorld = updateBatchMatrixWorld;
+    mesh.updateWorldMatrix = updateBatchWorldMatrix;
+    if (mesh.castShadow && materials.length && geo.groups.length > 1) {
+      // All merged surfaces have identical solid, two-sided shadow state.
+      // One material makes Three draw the entire index range in one call.
+      // Keep this view off the scene graph. It owns no geometry, material,
+      // transform or GPU buffers, and never changes the colour draw groups.
+      const caster = new THREE.InstancedMesh(geo, materials[0], 1);
+      caster.name = mesh.name + "-depth";
+      caster.layers = mesh.layers;
+      caster.matrixWorld = mesh.matrixWorld;
+      caster.instanceMatrix = mesh.instanceMatrix;
+      caster.boundingSphere = mesh.boundingSphere;
+      caster.castShadow = true;
+      caster.customDepthMaterial = mesh.customDepthMaterial;
+      caster.customDistanceMaterial = mesh.customDistanceMaterial;
+      caster.onBeforeShadow = hbEntityBatchBeforeShadow;
+      caster.userData = mesh.userData;
+      mesh.hbSolidShadowMesh = caster;
+    }
     mesh.raycast = hbEntityBatchRaycast;
     mesh.onBeforeRender = hbEntityBatchBeforeRender;
     mesh.onAfterRender = hbEntityBatchAfterRender;
@@ -2202,17 +2392,6 @@ export class EntityBatch {
       b.replans -= 1;
       b.activeSince = this._frameNo;
     }
-    // Hidden (culled) for long: free the batch (layers idle, reclaimable at
-    // the cap); the rig plans again once it is seen.
-    const root = b.inst.root;
-    if (root.visible === false) {
-      if (b.hiddenSince === undefined || b.hiddenSince < 0) b.hiddenSince = this._frameNo;
-      else if (this._frameNo - b.hiddenSince >= ENTITY_BATCH_HIDDEN_HOLD_FRAMES) {
-        this._stats.waits.hiddenReleases += 1;
-        this._release2Pending(b, "hidden");
-        return;
-      }
-    } else b.hiddenSince = -1;
     // Leaves the cap refused: re-try once it could take them all.
     if (b.noBatchMats && this._frameNo - (b.pageFullFrame | 0) >= ENTITY_BATCH_PAGEFULL_RETRY_FRAMES) {
       b.pageFullFrame = this._frameNo;
@@ -2292,6 +2471,7 @@ export class EntityBatch {
     for (let i = 0; i < leaves.length; i += 1) {
       const leaf = leaves[i];
       if (leaf.material !== plan.members[i]) { this.demote(b.inst, "clone:other"); return false; }
+      if (this._shadowCasters && !solidCaster(leaf)) { this._replan(b, "shadow"); return false; }
       if (leaf.geometry !== plan.geometries[i]) { this._replan(b, "geometry"); return false; }
       const ud = leaf.userData;
       if (ud.hbParked === true && leaf.layers.mask !== ENTITY_PARK_MASK) {
@@ -2361,7 +2541,7 @@ export class EntityBatch {
   // The late hook: part rows at the frame's first batch draw.
   // -------------------------------------------------------------------------
 
-  _lateRows() {
+  _lateRows(shadowOnlyRoots) {
     if (this._lateSerial === this._syncSerial) return;
     this._lateSerial = this._syncSerial;
     const rows = this._partRows;
@@ -2373,7 +2553,7 @@ export class EntityBatch {
     for (const b of this._records) {
       if (b.status !== "active" && b.status !== "overlap") continue;
       const inst = b.inst;
-      if (inst.root.visible === false) continue;
+      if (inst.root.visible === false && !shadowOnlyRoots?.includes(inst.root)) continue;
       const plan = b.plan;
       if (!b.lastPose) { b.lastPose = new Float64Array(plan.partHas.length * 10); b.lastPose.fill(NaN); }
       const lp = b.lastPose;
@@ -2486,7 +2666,7 @@ export class EntityBatch {
       // Every leaf qualifies again — its original member too (a shared
       // material can itself have changed while the rig was demoted).
       if (leafRouteReason(leaf, ctx, this._scratchState)) { if (hold) this._release2Pending(b, "hold"); return; } // still faded / lit: wait
-      if (m.map !== plan.maps[i] || m.map.version !== plan.mapVersions[i] || entityRunKeyOf(m) !== plan.runKeys[i]) { this._replan(b, "promote:changed"); return; }
+      if (m.map !== plan.maps[i] || m.map.version !== plan.mapVersions[i] || entityRunKeyOf(m, this._maxMipSize) !== plan.runKeys[i]) { this._replan(b, "promote:changed"); return; }
       // A POM / map member's layers + extension row are its own: re-plan, never adopt.
       if (m !== plan.members[i] && (_pomOf(m) || _pomOf(plan.members[i]) || memberMapSet(m).any || memberMapSet(plan.members[i]).any)) {
         this._replan(b, "promote:changed");
@@ -2661,8 +2841,12 @@ export class EntityBatch {
       if (b.mesh.parent) b.mesh.parent.remove(b.mesh);
       b.mesh.userData.hbRecord = null;
       b.mesh.raycast = _PROTO_RAYCAST;
+      b.mesh.updateMatrixWorld = THREE.InstancedMesh.prototype.updateMatrixWorld;
+      b.mesh.updateWorldMatrix = THREE.InstancedMesh.prototype.updateWorldMatrix;
       b.mesh.onBeforeRender = _PROTO_BEFORE;
       b.mesh.onAfterRender = _PROTO_AFTER;
+      b.mesh.onBeforeShadow = THREE.Object3D.prototype.onBeforeShadow;
+      b.mesh.hbSolidShadowMesh = null;
       // NEVER mesh.dispose(): the identity instanceMatrix is shared.
       b.mesh = null;
     }
@@ -2828,7 +3012,7 @@ export class EntityBatch {
     const s = JSON.parse(JSON.stringify(this._stats));
     return {
       ...s,
-      inert: this.inert,
+      inert: this.inert, maxMipSize: this._maxMipSize,
       entities: this._records.size, byStatus, live, draws,
       leaves: { batched: leaves, parked },
       entries: { ...s.entries, live: liveEntries, idle: this._idle.size, idleBytes: this._idleBytes, sharedBytes },

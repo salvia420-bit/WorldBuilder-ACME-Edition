@@ -32,6 +32,7 @@ import {
   __resetTextureRehydrateForTests,
 } from "./scene3d/texture_rehydrate.js";
 import { initSurfacePlanes, __resetSurfacePlanesForTests } from "./scene3d/surface_planes.js";
+import { buildNraArray, packNraLayer } from "./scene3d/static_atlas.js";
 
 let failed = 0, passed = 0;
 function check(name, ok, detail) {
@@ -154,5 +155,53 @@ console.log("PART 5 — the refill round-trip");
         String(t2.image.data));
 }
 
+console.log("PART 6 — upload before pool admission");
+{
+  reset();
+  const normal = mkTex(64), height = mkTex(16);
+  normal.image.data.fill(143);
+  height.image.data.fill(191);
+  armCpuRelease(normal, "normal", DID);
+  armCpuRelease(height, "height", DID);
+  normal.onUpdate(normal);
+  height.onUpdate(height);
+  const layer = buildNraArray(4, 4, 1);
+  packNraLayer(layer, 0, { normalMap: normal, userData: { surfaceDid: DID } }, 4, 4);
+  check("late material keeps its uploaded normal without a main memo",
+    layer.image.data[0] === 143 && layer.image.data[1] === 143);
+  check("height also survives when the decoder is absent",
+    height.image.data?.[0] === 191 && textureReleaseStats().keptForStaging === 2);
+  check("no restore callback promised for an unavailable decoder", releasedTextureCount() === 0);
+}
+{
+  reset();
+  const bytes = new Uint8Array(64).fill(5);
+  const raw = new Uint8Array(48).fill(7);
+  let resident = false;
+  initSurfacePlanes({
+    surfacePlanesCached: () => resident ? { width: 4, height: 4, pixels: bytes, normalPixels: raw, free() {} } : null,
+    surfacePlanesCachedHas: () => resident,
+    async fetch_surfaces_pixels() { resident = true; return []; },
+  });
+  const t = mkTex(), normal = mkTex();
+  t.image.data.set(bytes);
+  normal.image.data.fill(7);
+  armCpuRelease(t, "albedo", DID);
+  armCpuRelease(normal, "normal", DID);
+  t.onUpdate(t);
+  check("memo miss prevents release", t.image.data?.[0] === 5);
+  resident = true;
+  normal.onUpdate(normal);
+  check("an RGB memo cannot refill a padded RGBA texture", normal.image.data?.byteLength === 64);
+  t.image.data[63] = 13;
+  t.onUpdate(t);
+  check("same-DID edited pixels stay resident", t.image.data?.[63] === 13);
+  t.image.data[63] = 5;
+  t.onUpdate(t);
+  check("matching pixels can still be released", t.image.data === null && releasedTextureCount() === 1);
+  resident = false;
+  await rehydrateReleasedTextures({ reason: "test-refill" });
+  check("the matching source refills after eviction", resident && t.image.data === bytes);
+}
 console.log(`\n${passed} passed / ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

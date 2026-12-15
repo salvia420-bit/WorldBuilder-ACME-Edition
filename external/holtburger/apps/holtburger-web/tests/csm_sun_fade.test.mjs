@@ -357,6 +357,7 @@ function activeLines(src, defines = {}) {
 
 // ============================================================================ T
 console.log("\n-- T terrain.js -------------------------------------------------");
+const { terrainShadowDefines } = await import("../scene3d/terrain.js");
 const TSRC = readFileSync(resolve(ROOT, "scene3d/terrain.js"), "utf8");
 {
   const lines = TSRC.split("\n");
@@ -380,13 +381,13 @@ const TSRC = readFileSync(resolve(ROOT, "scene3d/terrain.js"), "utf8");
   const dir = strip(activeLines(REGION, { HB_TERRAIN_CSM: "", HB_TERRAIN_CSM_DIRECT: "" }));
   check("T2 default (no CSM): none of it is active — csmShadow stays 1.0, Gouraud reads uAcSunColor",
     !/uCsmStrength|uCsmShade|csmSun\b|csmShadowFactor/.test(def) && (def.match(/csmShadow = /g) || []).length === 1 &&
-    /terrainAcGouraud\(modulated, acShadeN, uAcSunVec,\s*uAcSunColor,\s*uAcAmbColor, uAcAmbLevel\);/.test(def));
-  check("T3 legacy CSM: strength-scaled whole multiply, taps skipped at 0, Gouraud untouched",
+    /terrainAcGouraud\(modulated, acShadeN, uAcSunVec,\s*uAcSunColor \* ridgeSun,\s*uAcAmbColor, uAcAmbLevel\);/.test(def));
+  check("T3 legacy CSM scales the whole colour with independent relief and skips taps at zero",
     /if \(uCsmEnabled > 0\.5 && uCsmStrength > 0\.0\) \{\s*float s = csmShadowFactor\(vWorldPos, vViewDepth\);\s*csmShadow = mix\(1\.0 - uCsmShade \* uCsmStrength, 1\.0, s\);\s*\}/.test(leg) &&
-    /uAcSunVec,\s*uAcSunColor,\s*uAcAmbColor/.test(leg) && !/csmSun\b/.test(leg) && (leg.match(/csmShadow = /g) || []).length === 2);
-  check("T4 direct CSM: the sun term of the retail Gouraud carries csmSun (at uCsmShade)",
+    /uAcSunVec,\s*uAcSunColor \* ridgeSun,\s*uAcAmbColor/.test(leg) && !/csmSun\b/.test(leg) && (leg.match(/csmShadow = /g) || []).length === 2);
+  check("T4 direct CSM keeps the stronger terrain or sun shadow on the direct term",
     /csmSun = mix\(1\.0 - uCsmShade \* uCsmStrength, 1\.0, s\);/.test(dir) &&
-    /terrainAcGouraud\(modulated, acShadeN, uAcSunVec,\s*uAcSunColor \* csmSun,\s*uAcAmbColor, uAcAmbLevel\);/.test(dir));
+    /terrainAcGouraud\(modulated, acShadeN, uAcSunVec,\s*uAcSunColor \* min\(csmSun, ridgeSun\),\s*uAcAmbColor, uAcAmbLevel\);/.test(dir));
   check("T4 ...csmShadow keeps the legacy 0.45-floor shape for the glint / sparkles",
     /csmShadow = mix\(1\.0 - 0\.55 \* uCsmStrength, 1\.0, s\);/.test(dir));
   const iFold = dir.indexOf("sandSparkle *= csmShadow;");
@@ -397,9 +398,20 @@ const TSRC = readFileSync(resolve(ROOT, "scene3d/terrain.js"), "utf8");
     iFold > 0 && iNeut > iFold && lastRead > 0 && lastRead < iFold && iNeut < iLit &&
     /if \(acGouraud\) \{\s*sandSparkle \*= csmShadow;\s*csmShadow = 1\.0;\s*\}/.test(dir));
   check("T4 ...the terrainLit statement text is unchanged (shared tail)", iLit > 0 && leg.includes("vec3 terrainLit = terrainApplyLight(modulated, ndotl, cloudShadow, csmShadow)"));
-  check("T5 the define is keyed on csmState.directOnly, next to HB_TERRAIN_CSM",
-    TSRC.includes('...(scene3d?.csmState?.directOnly === true ? { HB_TERRAIN_CSM_DIRECT: "" } : {}),') &&
-    (TSRC.match(/HB_TERRAIN_CSM:/g) || []).length === 1);
+  const single = terrainShadowDefines({ singleShadow: {} });
+  const cascades = terrainShadowDefines({ csmState: { directOnly: true } });
+  const legacy = terrainShadowDefines({ csmState: {} });
+  const count = defs => (activeLines(decl, defs).match(/uniform sampler2DShadow/g) || []).length;
+  check("T5 one ground sampler for a single map and three for cascades",
+    count(single) === 1 && count(cascades) === 3 && count(legacy) === 3);
+  check("T5 single map has no references to the other two cascades",
+    !/uCsm(ShadowMap|Matrix)[12]/.test(activeLines(decl, single)) &&
+    activeLines(decl, single).includes("return csmSampleCascade(uCsmShadowMap0, uCsmMatrix0, worldPos);"));
+  check("T5 the single map and direct-only cascades preserve ambient light",
+    TSRC.includes("...terrainShadowDefines(scene3d)") &&
+    "HB_TERRAIN_CSM_DIRECT" in single && "HB_TERRAIN_CSM_DIRECT" in cascades &&
+    !("HB_TERRAIN_CSM_DIRECT" in legacy) && !("HB_TERRAIN_SINGLE" in cascades));
+  check("T5 disabled shadows keep the sampler budget free", count(terrainShadowDefines({})) === 0);
   check("T5 ...uniform values seeded from csmState (strength / shade), defaults 1 / 0.55",
     /uCsmStrength: \{\s*value: Number\.isFinite\(scene3d\?\.csmState\?\.strength\) \? scene3d\.csmState\.strength : 1,/.test(TSRC) &&
     /uCsmShade: \{\s*value: Number\.isFinite\(scene3d\?\.csmState\?\.shade\) \? scene3d\.csmState\.shade : 0\.55,/.test(TSRC));
@@ -439,9 +451,9 @@ console.log("\n-- D default path untouched -------------------------------------
   const shd = compile(md);
   check("D2 ...with a direct-only csmState the same builder compiles the sun hook (and no whole-colour multiply)",
     md.userData?.csmEnabled === true && shd.fragmentShader.includes("void _hbCsmDirLightInfo(") && !shd.fragmentShader.includes("_csmAtten"));
-  const tdef = TSRC.slice(TSRC.indexOf("    defines: {\n      ...(scene3d?.csmState ? { HB_TERRAIN_CSM"), TSRC.indexOf("    },", TSRC.indexOf("    defines: {\n      ...(scene3d?.csmState ? { HB_TERRAIN_CSM")));
-  check("D3 terrain without csmState: neither CSM define (both keyed on scene3d.csmState)",
-    tdef.includes('...(scene3d?.csmState ? { HB_TERRAIN_CSM: "" } : {}),') && tdef.includes("scene3d?.csmState?.directOnly === true ? { HB_TERRAIN_CSM_DIRECT"));
+  check("D3 ground without either type of shadow gets no shadow defines",
+    Object.keys(terrainShadowDefines({ csmState: null, singleShadow: null })).length === 0);
+
 }
 
 console.log(`\ncsm_sun_fade: ${pass} passed, ${fail} failed`);

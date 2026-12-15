@@ -51,6 +51,19 @@ export const HUD_KIT_CSS = `
     --hbk-font: var(--hb-font-serif, "Times New Roman", serif);
   }
 
+  #hb-frame-meter {
+    position: fixed; inset: var(--hb-frame-meter-inset, 8px 138px auto auto); z-index: 48;
+    display: flex; align-items: baseline; gap: 8px;
+    padding: 4px 8px; color: var(--hbk-text);
+    border: 1px solid var(--hbk-gold-dim);
+    background: rgba(11, 12, 16, 0.89);
+    box-shadow: 0 0 0 1px #000, inset 0 0 0 1px var(--hbk-gold-deep);
+    font: 12px/1.3 system-ui, sans-serif; font-variant-numeric: tabular-nums;
+    pointer-events: none; user-select: none; contain: layout style;
+  }
+  #hb-frame-meter strong { color: var(--hbk-gold-bright); }
+  #hb-frame-meter span { border-left: 1px solid var(--hbk-gold-deep); padding-left: 8px; }
+
   /* ── Window chrome ─────────────────────────────────────────────── */
   .hbk-window {
     position: fixed;

@@ -78,6 +78,7 @@ export { dilateRgbaTexture } from "./materials.js";
 // `decodeMs` (unchanged by construction — it is the same total work).
 
 import { bc7BlocksFor, bc7LevelBytes, flagIsOff } from "./bc7_textures.js";
+import { readSearchParam } from "./search_param.js";
 // ST8 stage A (?frameWork, SPEC §3 T21) — W6 sync-drain adapter for the
 // budgeted FIFO below. Returns false when the flag is OFF (this file keeps
 // its rAF + hidden-tab-guard scheduling, byte-identical).
@@ -97,7 +98,7 @@ export function texXu7Enabled(search) {
   let on = true;
   try {
     const s = search !== undefined ? search : typeof window !== "undefined" ? window.location.search : "";
-    on = !flagIsOff(new URLSearchParams(s).get("texXu7"));
+    on = !flagIsOff(readSearchParam(s, "texXu7"));
   } catch (_) {
     on = true;
   }
@@ -114,13 +115,13 @@ export function texXu7Enabled(search) {
  * divergence this family already paid for once (`texXu7` read `!== "off"` for a
  * day) is exactly the bug a hand-rolled reader reintroduces.
  *
- * Not memoized: the ESM suites re-stub `globalThis.window` per case, and a
- * memo would latch the first case's answer for the whole file.
+ * Read the current search on each call. Tests replace the window between
+ * cases and a live session can change its query without a full reload.
  */
 export function xu7BudgetEnabled(search) {
   try {
     const s = search !== undefined ? search : typeof window !== "undefined" && window.location ? window.location.search : "";
-    return !flagIsOff(new URLSearchParams(s).get("xu7Budget"));
+    return !flagIsOff(readSearchParam(s, "xu7Budget"));
   } catch (_) {
     return true;
   }
@@ -143,7 +144,7 @@ const XU7_BUDGET_MS_DEFAULT = 6;
 function _budgetMs(search) {
   try {
     const s = search !== undefined ? search : typeof window !== "undefined" && window.location ? window.location.search : "";
-    const raw = new URLSearchParams(s).get("xu7BudgetMs");
+    const raw = readSearchParam(s, "xu7BudgetMs");
     if (raw === null) return XU7_BUDGET_MS_DEFAULT;
     const n = Number.parseFloat(raw);
     if (!Number.isFinite(n)) return XU7_BUDGET_MS_DEFAULT;
@@ -703,7 +704,7 @@ export function texWorkersEnabled(search) {
 export function texWorkerEagerEnabled(search) {
   try {
     const s = search !== undefined ? search : typeof window !== "undefined" && window.location ? window.location.search : "";
-    const v = new URLSearchParams(s).get("texWorkerEager");
+    const v = readSearchParam(s, "texWorkerEager");
     if (v == null) return typeof Worker !== "undefined";
     return !flagIsOff(v);
   } catch (_) {
@@ -750,7 +751,7 @@ function _defaultWorkerPoolCount() {
 function _texWorkersRequested(search) {
   try {
     const s = search !== undefined ? search : typeof window !== "undefined" && window.location ? window.location.search : "";
-    const v = new URLSearchParams(s).get("texWorkers");
+    const v = readSearchParam(s, "texWorkers");
     const canWorker = typeof Worker !== "undefined" || _twFactory !== null;
     const defCount = _twFactory !== null ? 1 : _defaultWorkerPoolCount();
     if (v == null) return typeof Worker !== "undefined" ? defCount : 0;
@@ -809,6 +810,8 @@ const _twStats = {
   msAssemble: 0, // OFF-THREAD worker assembly ms
   terrainFallbacks: 0, // terrain assembly rode the main thread while flag ON
   nraDerives: 0,
+  exrDecodes: 0,
+  exrFallbacks: 0,
   // D3-b (`?texWorkerEager`) — diag only.
   eagerStarts: 0, // workers constructed by the eager first evaluation
   eagerWaits: 0, // transcodes that waited for a LOADING worker
@@ -1241,6 +1244,22 @@ export async function workerDeriveNra({ width, height, rgba, strength }) {
     plane: new Uint8Array(res.plane),
     hasRelief: res.hasRelief !== false,
   };
+}
+
+/** Offload the large scattering volumes. Keep the compressed input on
+ * the page (no transfer) so a worker failure can retry with exactly the
+ * same bytes, without another network request. */
+export async function workerDecodeExr(bytes) {
+  if (!texWorkersEnabled()) return null;
+  if (await _twReady(250)) {
+    const res = await _twSubmit({ type: "job", seq: ++_twSeq, kind: "exr", bytes });
+    if (res?.ok && res.image?.data instanceof Uint16Array) {
+      _twStats.exrDecodes++;
+      return res.image;
+    }
+  }
+  _twStats.exrFallbacks++;
+  return null;
 }
 
 /** Test hook: inject a Worker-shaped factory (node has no Worker). */

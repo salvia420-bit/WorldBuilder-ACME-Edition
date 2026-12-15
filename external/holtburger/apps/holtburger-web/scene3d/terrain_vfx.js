@@ -382,12 +382,17 @@ function _groupFor(rec, lbKey, entry) {
   let g = entry.groups.get(rec.id);
   if (!g) {
     g = _makeGroup(`tvfx-${rec.id}-${lbKey.toString(16)}`);
-    if (g) { entry.groups.set(rec.id, g); _attachGroup(g); }
+    if (g) {
+      g.visible = !entry.parked;
+      entry.groups.set(rec.id, g);
+      _attachGroup(g);
+    }
   }
   return g;
 }
 
 function _ctxFor(rec, lbKey, entry) {
+  let group = entry.groups.get(rec.id);
   return {
     lbKey,
     lbX: entry.lbX,
@@ -404,7 +409,15 @@ function _ctxFor(rec, lbKey, entry) {
     // documented `window.liveScene3d` snapshot trap.)
     get oracle() { return _oracle; },
     get trail() { return _trail; },
-    group: _groupFor(rec, lbKey, entry),
+    // Many providers only sample terrain or use a shared draw. Avoid a
+    // matrix update and a scene traversal for each empty provider × tile.
+    // A late callback can still hold the old context after a rebake.
+    get group() {
+      if (group) return group;
+      if (_tracked.get(lbKey) !== entry || _providers.get(rec.id) !== rec || !rec.live.has(lbKey)) return null;
+      group = _groupFor(rec, lbKey, entry);
+      return group;
+    },
     quality: _providerQuality(rec),
   };
 }

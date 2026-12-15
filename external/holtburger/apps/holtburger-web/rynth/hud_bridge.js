@@ -359,6 +359,10 @@ export function buildViewModel(input = {}) {
     phase,
     present: !!bot,
     running: phase === "running",
+    // An operator can load the bot to plan trips with every loop off.
+    // The stop control still owns it, but no work is currently running.
+    idle: phase === "running" && !kernelRunning && !mission && !walking &&
+      !ai.enabled && !ai.busy && !safe(() => bot?.globalRouter?.busy, false),
     stopped: phase === "stopped",
     ready,
     canStart: phase === "stopped" || (phase === "not-started" && ready),
@@ -374,6 +378,8 @@ export function buildViewModel(input = {}) {
     stats,
     mission,
     routeState,
+    routeStep: walking && Number.isInteger(rs?.leg) && Number.isInteger(rs.legs) &&
+      rs.leg >= 0 && rs.leg < rs.legs ? { current: rs.leg + 1, total: rs.legs } : null,
     portalHold,
     inPortalSpace,
     ai,
@@ -435,6 +441,7 @@ export function createHudBridge(env = {}) {
   let opMod = null;
   let opModPromise = null;
   let lastNav = null; // { text, ok, at } — the last goto/route/egress outcome
+  let travelEpoch = 0;
   let catalog = null; // Map id -> {name, level, school, untargeted, duration}
   let catalogPromise = null;
   let buffLib = null; // { m: rynth/buff_loop.js, ladder: spell_ladders.json } (Settings buff picker)
@@ -520,6 +527,13 @@ export function createHudBridge(env = {}) {
     lastNav = { text: String(text), ok: !!okFlag, at: now() };
     note(text);
   };
+  function travelReporter(bot) {
+    const epoch = travelEpoch;
+    lastNav = null;
+    return (text, success) => {
+      if (epoch === travelEpoch && getBot() === bot) navResult(text, success);
+    };
+  }
   const ok = (extra = {}) => ({ ok: true, ...extra });
   const fail = (error, extra = {}) => ({ ok: false, error: String(error), ...extra });
 
@@ -950,6 +964,46 @@ export function createHudBridge(env = {}) {
       .map((r) => ({ id: r.id, name: r.name || r.id, legs: r.legs.length, portals: r.portalsUsed ?? 0 }))
       .sort((a, b) => String(a.name).localeCompare(String(b.name)));
   }
+  async function reviewRoutes(file) {
+    if (!file || !file.size) return fail("Choose a nonempty .nav or .af file.");
+    // The existing parsers keep raw lines as well as parsed points for
+    // round trips. Bound the synchronous work on the game thread.
+    if (file.size > 8 * 1024 * 1024) return fail("Choose a route file of 8 MiB or less.");
+    try {
+      const [nav, bytes] = await Promise.all([importer(moduleUrl("rynth/nav_import.js")), file.arrayBuffer()]);
+      const first = new Uint8Array(bytes, 0, Math.min(2, bytes.byteLength));
+      const encoding = first[0] === 255 && first[1] === 254 ? "utf-16le"
+        : first[0] === 254 && first[1] === 255 ? "utf-16be" : "utf-8";
+      let text;
+      try { text = new TextDecoder(encoding, { fatal: true }).decode(bytes); }
+      catch { text = new TextDecoder("windows-1252").decode(bytes); }
+      return ok({ choices: nav.reviewNavFile(text, file.name) });
+    } catch (e) {
+      return fail(e?.message || "Could not read the route file.");
+    }
+  }
+
+  async function saveReviewedRoute(route, name) {
+    const title = String(name ?? "").trim();
+    if (!title) return fail("Enter a route name.");
+    if (!route?.legs?.length || route.source !== "vtank-nav") return fail("Choose a route to save.");
+    const at = await getAtlas();
+    if (!at?.saveRoute) return fail("Route storage is unavailable.");
+    try {
+      // Never replace an existing route or issue a travel command on import.
+      const saved = at.saveRoute({ ...route, id: null, name: title }, { requireStorage: true });
+      return ok({ name: saved.name, id: saved.id });
+    } catch {
+      return fail("Could not save this route. Check available browser storage and try again.");
+    }
+  }
+
+  async function savedRoute(id) {
+    const at = await getAtlas();
+    const route = safe(() => at?.getRoute?.(id));
+    return route?.legs?.length ? ok({ route }) : fail("This route is no longer available.");
+  }
+
   function selectRoute(id) {
     settings.route = id || null;
     persist();
@@ -961,36 +1015,95 @@ export function createHudBridge(env = {}) {
     if (typeof b.followRoute !== "function") return fail("this bot cannot follow routes");
     const key = idOrName ?? settings.route;
     if (!key) return fail("pick a route first");
+    const epoch = travelEpoch;
+    const signal = b.router?.cancelSignal;
     const at = await getAtlas();
+    if (epoch !== travelEpoch || signal?.aborted || getBot() !== b) return fail("Route cancelled.");
     const route = safe(() => at?.getRoute?.(key) ?? null);
     if (!route) return fail(`route not found: ${key}`);
     settings.route = route.id ?? key;
     persist();
     note(`follow route ${route.name ?? key}`);
+    const report = travelReporter(b);
     // followRoute resolves when the walk ends; the HUD polls bot.mission.
     Promise.resolve(b.followRoute(route.legs, { label: route.name ?? String(key) }))
       .then((r) => {
-        if (r && r.ok === false) navResult(`route ${route.name ?? key}: ${describeNavError(r)}`, false);
-        else if (r && r.ok) navResult(`route ${route.name ?? key}: done`, true);
+        if (r && r.ok === false) report(`route ${route.name ?? key}: ${describeNavError(r)}`, false);
+        else if (r && r.ok) report(`route ${route.name ?? key}: done`, true);
       })
-      .catch((e) => navResult(`route ${route.name ?? key} failed: ${describeNavError(e?.message ?? e)}`, false));
+      .catch((e) => report(`route ${route.name ?? key} failed: ${describeNavError(e?.message ?? e)}`, false));
     return ok();
   }
-  async function gotoLoc(ns, ew) {
+  function destination(ns, ew, options) {
     const b = getBot();
     if (!b) return fail("start the bot first");
+    // Number("") is zero. Never start a trip to the equator just because
+    // one numeric input is empty or contains an unfinished minus sign.
+    if (![ns, ew].every(v => typeof v === "number" || (typeof v === "string" && v.trim()))) {
+      return fail("Enter both N/S and E/W coordinates.");
+    }
     const n = Number(ns);
     const e = Number(ew);
     if (!Number.isFinite(n) || !Number.isFinite(e) || Math.abs(n) > 102 || Math.abs(e) > 102) {
-      return fail("coordinates must be /loc degrees (|deg| ≤ 102; south / west negative)");
+      return fail("Use /loc degrees from −102 to 102. South and west are negative.");
     }
     if (!b.globalRouter) return fail("nav sidecar not configured (page loaded with ?nav=off?)");
-    note(`goto ${n.toFixed(2)} ${e.toFixed(2)}`);
-    Promise.resolve(b.goto({ ns: n, ew: e }))
+    const to = { ns: n, ew: e };
+    if (options?.noPortals === true) to.noPortals = true;
+    return ok({ bot: b, to });
+  }
+
+  // Only ask for a plan. Never acquire a movement lease, start the bot,
+  // change its current mission, or reuse this possibly stale path for Go.
+  async function previewLoc(ns, ew, options) {
+    const dest = destination(ns, ew, options);
+    if (!dest.ok) return dest;
+    const { bot, to } = dest;
+    const planner = bot.globalRouter;
+    if (typeof planner.preview !== "function") return fail("Route previews are unavailable.");
+    try {
+      const res = await planner.preview(to, { includeOrigin: !!options?.map });
+      if (getBot() !== bot || bot.globalRouter !== planner) return fail("Session changed. Preview again.");
+      if (!res?.ok) return fail(describeNavError(res));
+      if (!Array.isArray(res.legs) || !res.legs.length || res.legs.some(leg => !leg || !Number.isInteger(leg.lb) ||
+          ![leg.x, leg.y, leg.z].every(Number.isFinite))) return fail("Planner returned an incomplete route.");
+      const portals = res.legs.filter(leg => leg.portal);
+      const first = portals[0]?.label;
+      const straight = res.legs.filter(leg => leg.stitch).length;
+      // Older sidecars supply a cost in world units that includes teleport
+      // penalties. Don't display that cost as a walking distance.
+      const metres = n => Number.isFinite(n) && n >= 0 ? n : null;
+      return ok({
+        legs: res.legs.length, portals: portals.length,
+        // An older sidecar can plan portal trips without telling us where
+        // each jump lands. Keep the text summary and skip the map overlay.
+        ...(options?.map && res.origin && (!portals.length || res.portalLandings?.length === portals.length)
+          ? { map: { from: res.origin, legs: res.legs, landings: res.portalLandings } } : {}),
+        firstPortal: typeof first === "string" ? first.trim().slice(0, 96) : "",
+        ...(metres(res.exitWalkMetres) !== null ? { exitWalkMetres: res.exitWalkMetres } : {}),
+        walkMetres: metres(res.walkMetres), straightMetres: metres(res.straightMetres),
+        lastBakeGeometry: ["statics+scenery", "terrain-only", "mixed"].includes(res.lastBakeGeometry)
+          ? res.lastBakeGeometry : "unknown",
+        straight, partial: straight > 0 || res.partial === true || res.coverage === "mixed" ||
+          (res.coverage === "straight" && res.walkMetres !== 0),
+        mapped: res.coverage === "detour" && res.partial === false && !straight,
+      });
+    } catch (err) {
+      return fail(describeNavError(err?.message ?? err));
+    }
+  }
+
+  async function gotoLoc(ns, ew, options) {
+    const dest = destination(ns, ew, options);
+    if (!dest.ok) return dest;
+    const { bot: b, to } = dest;
+    note(`goto ${to.ns.toFixed(2)} ${to.ew.toFixed(2)}${to.noPortals ? " on foot" : ""}`);
+    const report = travelReporter(b);
+    Promise.resolve(b.goto(to))
       .then((r) => (r && r.ok
-        ? navResult(`goto arrived (${r.legsWalked ?? "?"} legs)`, true)
-        : navResult(`goto failed: ${describeNavError(r)}`, false)))
-      .catch((err) => navResult(`goto failed: ${describeNavError(err?.message ?? err)}`, false));
+        ? report(`Arrived (${r.legsWalked ?? "?"} ${r.legsWalked === 1 ? "leg" : "legs"})`, true)
+        : report(`goto failed: ${describeNavError(r)}`, false)))
+      .catch((err) => report(`goto failed: ${describeNavError(err?.message ?? err)}`, false));
     return ok();
   }
   async function egress() {
@@ -998,24 +1111,30 @@ export function createHudBridge(env = {}) {
     if (!b) return fail("start the bot first");
     if (typeof b.egress !== "function") return fail("this bot cannot egress");
     note("egress to the nearest exit");
+    const report = travelReporter(b);
     Promise.resolve(b.egress())
       .then((r) => (r && r.ok
-        ? navResult(r.alreadyOutdoors ? "already outdoors" : "egress done", true)
-        : navResult(`egress failed: ${describeNavError(r)}`, false)))
-      .catch((err) => navResult(`egress failed: ${describeNavError(err?.message ?? err)}`, false));
+        ? report(r.alreadyOutdoors ? "already outdoors" : "egress done", true)
+        : report(`egress failed: ${describeNavError(r)}`, false)))
+      .catch((err) => report(`egress failed: ${describeNavError(err?.message ?? err)}`, false));
     return ok();
   }
   async function cancelTravel() {
     const b = getBot();
     if (!b) return fail("start the bot first");
-    await loadOp();
+    // Stop now. Loading the optional operator module must not delay the
+    // cancellation until a pending route has begun to walk.
+    travelEpoch++;
     const c = getControl(b);
     if (c && typeof c.cancelTravel === "function") safe(() => c.cancelTravel());
     else {
+      try { b.vt?.nav?.pause?.("operator cancel"); } catch { /* optional */ }
+      try { b.unwedge?.cancel?.("operator cancel"); } catch { /* optional */ }
       try { b.router?.cancel?.(); } catch { /* ignore */ }
+      try { b.host?.StopStick?.(); } catch { /* ignore */ }
       try { b.host?.StopCompletely?.(); } catch { /* ignore */ }
     }
-    note("travel cancelled");
+    navResult("Travel cancelled", false);
     return ok();
   }
 
@@ -1170,8 +1289,12 @@ export function createHudBridge(env = {}) {
     setPersona,
     restart,
     listRoutes,
+    reviewRoutes,
+    saveReviewedRoute,
+    savedRoute,
     selectRoute,
     followRoute,
+    previewLoc,
     gotoLoc,
     egress,
     cancelTravel,

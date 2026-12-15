@@ -28,6 +28,7 @@
 // clearly the shaded side.
 
 import { nightFactorFromAuthoredPitch, nightRampEnabled } from "./night_ramp.js";
+import { getDaylightFillPercent } from "./visual_options.js";
 
 export const RETAIL_FILL_GAIN_DEFAULT = 4.5;
 /** The pre-2026-10-07 constant (lighting.js HEMI_INTENSITY) — floor + off value. */
@@ -53,36 +54,78 @@ export function retailFillGain(search) {
   }
 }
 
-/** The hemisphere intensity for a SkyState snapshot. Pure. */
-export function retailFillIntensity(state, gain = retailFillGain(), indoor = false, search) {
-  if (!(gain > 0) || indoor || !state) return RETAIL_FILL_BASE;
+function fillNight(state, search) {
+  return Number.isFinite(state.dirPitch) && nightRampEnabled(search)
+    ? nightFactorFromAuthoredPitch(state.dirPitch) : 0;
+}
+
+function intensityAt(state, gain, night) {
   const ab = Number.isFinite(+state.ambBright) ? Math.max(LSCAPE_LIGHT_MINIMUM, +state.ambBright) : LSCAPE_LIGHT_MINIMUM;
-  let night = 0;
-  if (nightRampEnabled(search) && Number.isFinite(state.dirPitch)) night = nightFactorFromAuthoredPitch(state.dirPitch);
   const v = gain * ab * (1 + night * (RETAIL_FILL_NIGHT_SCALE - 1));
   return Math.min(RETAIL_FILL_MAX, Math.max(RETAIL_FILL_BASE, v));
 }
 
+/** The hemisphere intensity for a SkyState snapshot. Pure. */
+export function retailFillIntensity(state, gain = retailFillGain(), indoor = false, search) {
+  if (!(gain > 0) || indoor || !state) return RETAIL_FILL_BASE;
+  return intensityAt(state, gain, fillNight(state, search));
+}
+
+// Vertical surfaces get half sky, half ground from a hemisphere light. The
+// old ground was so dark that a brown outfit in shade could lose both its red
+// and green channels to the toe of the display curve. Add a more neutral
+// bounce in daylight. Interpolate the light colors in linear RGB, keeping the
+// same intensity curve, direct sun, light count and material programs.
+const palettes = new WeakMap();
+function setBounce(light, amount) {
+  let p = palettes.get(light);
+  if (!p) {
+    if (!light.color?.isColor || !light.groundColor?.isColor) return;
+    p = {
+      sky: light.color.clone(), ground: light.groundColor.clone(),
+      fullSky: light.color.clone().setHex(0xcadaff),
+      fullGround: light.groundColor.clone().setHex(0xd3c6bc),
+      amount: 0,
+    };
+    palettes.set(light, p);
+  }
+  if (p.amount === amount) return;
+  light.color.copy(p.sky).lerp(p.fullSky, amount);
+  light.groundColor.copy(p.ground).lerp(p.fullGround, amount);
+  p.amount = amount;
+}
+
 let _hemi = null;
+const sceneLights = new WeakMap();
 let _last = NaN;
 let _gain = null; // parsed once (the URL is fixed for the page); setGain overrides
 
-/** Per sky tick: find the scene's hemisphere light once, then write its intensity. */
+/** Per sky tick, reuse the scene's hemisphere. Lightning has its own light. */
 export function tickRetailFill(scene3d, state) {
   if (!scene3d || !state) return null;
-  if (!_hemi || !_hemi.parent) {
-    _hemi = null;
-    _last = NaN;
-    try { scene3d.scene?.traverse?.((o) => { if (!_hemi && o.isHemisphereLight) _hemi = o; }); } catch (_) { /* none */ }
-    if (!_hemi) return null;
+  const scene = scene3d.scene;
+  let light = scene3d.lighting?.hemisphere || sceneLights.get(scene);
+  if (!light?.parent) {
+    light = null;
+    scene?.traverse?.((o) => {
+      if (!light && o.isHemisphereLight && o.name !== "weather-lightning-hemi-light") light = o;
+    });
+    if (!light) return null;
+    sceneLights.set(scene, light);
   }
+  if (light !== _hemi) { _hemi = light; _last = NaN; }
   if (_gain === null) _gain = retailFillGain();
   // Enclosed cells only — the same flag that mutes the sun (lighting.js sets it
   // false for SeenOutside building interiors, so stepping through a cottage
   // door is no lighting cut; dungeons keep their authored darkness).
   const indoor = scene3d.atmosphereLights?._indoorMute === true;
-  const v = retailFillIntensity(state, _gain, indoor);
+  const active = !indoor && _gain > 0;
+  const night = active ? fillNight(state) : 1;
+  const v = active ? intensityAt(state, _gain, night) : RETAIL_FILL_BASE;
   if (v !== _last) { _hemi.intensity = v; _last = v; }
+  const amount = (1 - night) * getDaylightFillPercent() / 100;
+  setBounce(_hemi, amount);
+  scene3d.atmospherePipeline?.colorGrade?.setDaylightFill?.(amount);
   return v;
 }
 

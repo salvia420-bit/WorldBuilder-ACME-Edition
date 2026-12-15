@@ -99,21 +99,21 @@ const { LandblockLRU } = await import("../scene3d/landblock_lru.js");
 const cellsOn = await R.loadCells("interiorBatch=on");
 const cellsPlan = await R.loadCells("interiorBatch=plan");
 
-// Pass 2 (`materials.js:applyBakedVertexLightPatch`) added `_acBakedRelief`
-// normal-relief modulation to the 8 baked-cell fragment shader variants; the
-// other 12 vertex/depth/prop shader hashes are unchanged from `GOLDEN`.
-const EXPECTED_BAKED_RELIEF_SHADER_SOURCES = [
-  "10a3bc2a", "32021897", "39017bb1", "3fcb0a03", "457cd6af",
-  "48688bb0", "5bac34e8", "7c0657bd", "84d3efc8", "862acaf6",
-  "8c4f2fa8", "9805f7a5", "b5b2d79a", "b8eecb32", "ba06ab80",
-  "bce1a446", "c58f12d3", "c87a35b0", "e1b0addd", "f0180905",
+// Baked relief originally changed eight cell variants. The subsequent
+// patchRetailLightPars change adds the same finite-range falloff and light
+// cap to 14 shaders. The other six sources and all program keys still match.
+const EXPECTED_LIT_SHADER_SOURCES = [
+  "0db64347", "1c4c7e90", "30e14b70", "32021897", "39017bb1",
+  "437bee98", "5668c5f1", "570a7086", "59bd1fd9", "72a156af",
+  "862acaf6", "8b351669", "8c4f2fa8", "ac8dce1a", "bce1a446",
+  "c87a35b0", "cc19b262", "d0ee315f", "f1c27b18", "ff209811",
 ];
 
 await t("L1 flag off: build + 200 ticks equal the pre-change golden; nothing of the batch exists", async () => {
   const golden = JSON.parse(readFileSync(GOLDEN, "utf8"));
   const snap = JSON.parse(JSON.stringify(await R.flagOffSnapshot(cellsOff, deps, KIT)));
   for (const k of Object.keys(golden)) {
-    const expected = k === "shaderSources" ? EXPECTED_BAKED_RELIEF_SHADER_SOURCES : golden[k];
+    const expected = k === "shaderSources" ? EXPECTED_LIT_SHADER_SOURCES : golden[k];
     assert.deepEqual(snap[k], expected, `golden field ${k}`);
   }
   assert.deepEqual(Object.keys(snap).sort(), Object.keys(golden).sort());

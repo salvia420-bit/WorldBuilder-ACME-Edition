@@ -19,10 +19,9 @@ import { lowBandwidth } from './bandwidth_tier.js';
 // `?atmosphereLut=load` — EXR download only (the pre-2026-10-06 behaviour,
 //                         GPU bake only as the failure fallback).
 // `?atmosphereLut=bake` — GPU bake, never download.
-// absent / `auto`       — `?bandwidth` LOW ⇒ bake; otherwise download, but if
-//                         the download is still running after
-//                         ATMOSPHERE_LOAD_TIMEOUT_MS, bake instead (a link the
-//                         tier misjudged must not leave the world skyless).
+// absent / `auto`       — low bandwidth defers generation until in-world.
+// Live rendering also defaults to generation on fast links. Other callers
+// can still race the EXR download against a generous timeout.
 export const ATMOSPHERE_LOAD_TIMEOUT_MS = 15000;
 
 /** `?atmosphereLut` → "load" | "bake" | "auto". */
@@ -43,25 +42,11 @@ export function atmosphereLutMode(search) {
 }
 
 /** Resolve the plan: `{ preferLoad, timeoutMs }`. Pure — the tests drive it. */
-export function atmosphereLutPlan({ mode = atmosphereLutMode(), low = undefined } = {}) {
+export function atmosphereLutPlan({ mode = atmosphereLutMode(), low, autoBake = false } = {}) {
   if (mode === 'load') return { preferLoad: true, timeoutMs: 0, reason: 'url:load' };
   if (mode === 'bake') return { preferLoad: false, timeoutMs: 0, reason: 'url:bake' };
   const isLow = low === undefined ? lowBandwidth() : !!low;
   if (isLow) return { preferLoad: false, timeoutMs: 0, reason: 'bandwidth:low' };
+  if (autoBake) return { preferLoad: false, timeoutMs: 0, reason: 'renderer' };
   return { preferLoad: true, timeoutMs: ATMOSPHERE_LOAD_TIMEOUT_MS, reason: 'bandwidth:high' };
 }
-
-/**
- * Startup convergence plan: in `auto` mode, boot immediately with GPU-baked
- * LUTs (zero 7.4 MB EXR network wait before Frame-1 sky + composer) and upgrade
- * to high-precision EXR LUTs asynchronously in the background on high-bandwidth
- * links. Explicit `?atmosphereLut=load` or `?atmosphereLut=bake` keeps single-path.
- */
-export function atmosphereLutStartupPlan({ mode = atmosphereLutMode(), low = undefined } = {}) {
-  if (mode === 'load') return { useBakedInitial: false, upgradeExrInBackground: false, mode: 'load' };
-  if (mode === 'bake') return { useBakedInitial: true, upgradeExrInBackground: false, mode: 'bake' };
-  const isLow = low === undefined ? lowBandwidth() : !!low;
-  return { useBakedInitial: true, upgradeExrInBackground: !isLow, mode: 'auto' };
-}
-
-

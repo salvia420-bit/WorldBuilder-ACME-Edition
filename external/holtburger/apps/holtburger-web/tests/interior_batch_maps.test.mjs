@@ -22,7 +22,7 @@
 //       (emissive = color * intensity per channel, aoMapIntensity only with
 //       an aoMap).
 //   X2  eligibility of materials.js's own members: the texchan planes
-//       (R8 AO at aoMapIntensityValue(), RGBA8 linear roughness in .g) on the
+//       (RG8 AO at aoMapIntensityValue(), linear roughness in .g) on the
 //       base and both clone families, and the luminous ladder's emissive
 //       alias, are accepted with their map set; the chain fingerprint is the
 //       plane-less family's (a map is program state, not chain text); the
@@ -169,10 +169,11 @@ await t("X2 eligibility of materials.js's own texchan / emissive members: accept
   // Premises: materials.js's _applyRough attached the planes it mints.
   for (const [m, did] of [[plain, 0x08000c01], [lum, 0x08000c02]]) {
     const rec = recs.get(did);
-    assert.ok(m.aoMap && m.aoMap.format === THREE.RedFormat && m.aoMap.colorSpace === THREE.NoColorSpace, "AO: an R8 linear plane");
-    assert.deepEqual(Array.from(m.aoMap.image.data), Array.from(rec.ao), "the record's AO bytes");
+    assert.equal(m.aoMap, m.roughnessMap, "one allocation for both planes");
+    assert.equal(m.aoMap.format, THREE.RGFormat);
+    assert.equal(m.aoMap.colorSpace, THREE.NoColorSpace);
+    assert.deepEqual(Array.from(m.aoMap.image.data.filter((v, i) => !(i & 1))), Array.from(rec.ao), "the record's AO bytes");
     assert.equal(m.aoMapIntensity, aoMapIntensityValue(), "aoMapIntensity from vfx_flags");
-    assert.ok(m.roughnessMap && m.roughnessMap.format === THREE.RGBAFormat && m.roughnessMap.colorSpace === THREE.NoColorSpace, "roughness: RGBA8 linear");
     assert.equal(m.roughnessMap.image.data[1], adapter.roughnessMapByteFromContrast(rec.roughness[0]), "the value in .g");
     assert.ok(m.userData.texchanAo === true && m.userData.texchanRoughness === true);
   }
@@ -390,23 +391,27 @@ await t("X4 a flag-on world: map slots, values = the legacy draw's uniforms, lay
       layerCopies(e.mapRef, glTexOf(w, e.map), "map / emissive");
     }
     if (e.aoTex) {
-      assert.equal(e.aoRef.page.desc.format, "r8", "AO: a kit R8 page");
+      assert.equal(e.aoRef.page.desc.format, "rg8");
       assert.equal(ext.aoLayer, e.aoRef.layer);
       layerCopies(e.aoRef, glTexOf(w, e.aoTex), "AO");
       const [, r] = recOf(e);
       const up = uploads.get(glTexOf(w, e.aoTex));
-      assert.deepEqual(up.slice(0, 8), [w.gl.TEXTURE_2D, 0, 0, 0, r.width, r.height, w.gl.RED, w.gl.UNSIGNED_BYTE], "AO: level 0 as RED / UNSIGNED_BYTE");
-      assert.deepEqual(Array.from(up[8]), Array.from(r.ao), "AO: three uploaded the texchan record's bytes");
+      assert.deepEqual(up.slice(0, 8), [w.gl.TEXTURE_2D, 0, 0, 0, r.width, r.height, w.gl.RG, w.gl.UNSIGNED_BYTE], "packed level 0 as RG / UNSIGNED_BYTE");
+      assert.deepEqual(Array.from(up[8].filter((v, i) => !(i & 1))), Array.from(r.ao), "AO: three uploaded the texchan record's bytes");
     }
     if (e.rghTex) {
-      assert.equal(e.rghRef.page.desc.format, "rgba8");
+      assert.equal(e.rghRef.page.desc.format, "rg8");
+      if (e.aoRef) {
+        assert.equal(e.aoRef.page, e.rghRef.page);
+        assert.equal(e.aoRef.layer, e.rghRef.layer);
+      }
       assert.equal(e.rghRef.page.desc.colorSpace, THREE.NoColorSpace, "roughness: a linear page");
       assert.equal(ext.roughLayer, e.rghRef.layer);
       layerCopies(e.rghRef, glTexOf(w, e.rghTex), "roughness");
       const [, r] = recOf(e);
       const up = uploads.get(glTexOf(w, e.rghTex));
-      const want = new Uint8Array(r.width * r.height * 4);
-      for (let i = 0; i < r.width * r.height; i += 1) { want[i * 4 + 1] = adapter.roughnessMapByteFromContrast(r.roughness[i]); want[i * 4 + 3] = 255; }
+      const want = new Uint8Array(r.width * r.height * 2);
+      for (let i = 0; i < r.width * r.height; i += 1) { want[i * 2] = r.ao[i]; want[i * 2 + 1] = adapter.roughnessMapByteFromContrast(r.roughness[i]); }
       assert.deepEqual(Array.from(up[8]), Array.from(want), "roughness: three uploaded the record's planes (.g)");
     }
   }

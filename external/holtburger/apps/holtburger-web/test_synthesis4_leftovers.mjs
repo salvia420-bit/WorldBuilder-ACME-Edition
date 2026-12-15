@@ -9,7 +9,7 @@
 //      skipped; consumers get pmndrs' StableDepth; setSize path guarded;
 //      flag-off arm keeps every legacy line.
 //   4. dead `shadows` preset key removed everywhere (no reader existed;
-//      `?shadows=on` keeps its own exact-match reader in index.js).
+//      `?shadows=on` keeps its exact-match behavior through getQuality).
 //
 // Runs under plain node: `node test_synthesis4_leftovers.mjs`.
 
@@ -74,8 +74,12 @@ check("BOOL_FLAGS no longer parses shadows (comments excluded)",
   !/BOOL_FLAGS = new Set\(\[[^\]]*"shadows"/.test(
     qualityJs.split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n")
   ));
-check("index.js ?shadows=on reader survives untouched",
-  indexJs.includes('const raw = params.get("shadows");'));
+const singleShadow = (value) =>
+  getQuality("?quality=low&csm=off&shadows=" + value, "test-ua", null).flags.singleShadow;
+check("legacy ?shadows=on selects a single shadow map only on an exact match",
+  singleShadow("on") === true && singleShadow("ON") === false && singleShadow("off") === false);
+check("the renderer consumes the resolved single shadow choice outside wireframe",
+  indexJs.includes("const shadowsEnabled = !wireframeMode && !!quality.flags.singleShadow;"));
 
 // ── docs ───────────────────────────────────────────────────────────────────
 for (const flag of ["canvasMsaa", "stableDepthShare", "retailSun", "terrainGouraud"]) {

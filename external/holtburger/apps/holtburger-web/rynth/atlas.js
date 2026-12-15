@@ -125,7 +125,9 @@ export class Atlas {
       this.storage.setItem(this.key, JSON.stringify(Array.from(this._routes.values())));
     } catch (e) {
       this.log(`persist failed: ${e.message}`);
+      return false;
     }
+    return true;
   }
 
   // Resolve a route by id first, then by name (case-insensitive).
@@ -148,7 +150,7 @@ export class Atlas {
   /** Persist a route (from RouteRecorder.finish or nav_file import). Fills in
    *  id, name, counters, schemaVersion, recordedAt if absent. Returns the
    *  stored route. */
-  saveRoute(route) {
+  saveRoute(route, options) {
     if (!route || !Array.isArray(route.legs) || !route.legs.length) {
       throw new Error("saveRoute: route needs a non-empty legs array");
     }
@@ -170,8 +172,15 @@ export class Atlas {
     r.validated = r.validated ?? null;
     r.source = r.source || "walk";
     r.recordedAt = r.recordedAt || Date.now();
+    // The file picker reports a durable save and must leave the list
+    // untouched when localStorage is full. Existing recorders still
+    // keep their in-memory route when persistence is unavailable.
+    if (options?.requireStorage && this._routes.has(r.id)) throw new Error("Route ID already in use");
     this._routes.set(r.id, r);
-    this._persist();
+    if (!this._persist() && options?.requireStorage) {
+      this._routes.delete(r.id);
+      throw new Error("Could not persist route");
+    }
     this.log(`saved '${r.name}' (${r.legs.length} legs, ${r.estUnits}u)`);
     return r;
   }

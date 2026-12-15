@@ -57,6 +57,7 @@ let _budgetMb = 64;
 export function armStaticGeomCacheDefault(on = true) {
   _armedDefault = !!on;
   _mode = undefined;
+  _budgetMb = 64;
 }
 
 /** `?statGeomCache=on[:<MB>]` (or `=off|0|false|no` escape when armed at boot). */
@@ -65,24 +66,13 @@ export function statGeomCacheEnabled() {
   let on = _armedDefault;
   try {
     if (typeof globalThis !== "undefined" && globalThis.location?.search) {
-      const raw = (new URLSearchParams(globalThis.location.search).get("statGeomCache") || "").toLowerCase();
-      if (raw) {
-        const parts = raw.split(":");
-        if (parts[0] === "on") {
-          on = true;
-          if (parts.length > 1) {
-            const mb = Number(parts[1]);
-            if (Number.isFinite(mb) && mb >= 1 && mb <= 1024) _budgetMb = mb;
-          }
-        } else if (_armedDefault && (parts[0] === "off" || parts[0] === "0" || parts[0] === "false" || parts[0] === "no")) {
-          on = false;
-        } else if (_armedDefault) {
-          const mb = Number(parts[0]);
-          if (Number.isFinite(mb) && mb >= 1 && mb <= 1024) {
-            on = true;
-            _budgetMb = mb;
-          }
-        }
+      const [mode, amount] = (new URLSearchParams(globalThis.location.search).get("statGeomCache") || "").toLowerCase().split(":", 2);
+      if (mode === "off" || mode === "0" || mode === "false" || mode === "no") on = false;
+      else if (mode === "on") on = true;
+      if (on) {
+        // With live defaults a bare number also sets the unowned budget.
+        const mb = Number(mode === "on" ? amount : mode);
+        if (Number.isFinite(mb) && mb >= 1 && mb <= 1024) _budgetMb = mb;
       }
     }
   } catch (_) { on = _armedDefault; }

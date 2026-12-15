@@ -261,7 +261,7 @@ export function writeTerrainRoundNormals(bytes, cols, acLight, gridSize, factor)
         bytes[dst + 1] = 128; // gate is off for an LB without acLightNormal
       }
       bytes[dst + 2] = 0;
-      bytes[dst + 3] = 255;
+      bytes[dst + 3] = 0; // no obstruction until the horizon is known
     }
   }
   return ok;
@@ -288,7 +288,10 @@ export function noteTerrainRoundNormals(lbX, lbY, acLight, gridSize, factor) {
   if (!ok) return;
   let copy = _borderNormals.get(key);
   if (!copy) {
-    if (_borderNormals.size >= 4096) _borderNormals.delete(_borderNormals.keys().next().value);
+    if (_borderNormals.size >= 4096) {
+      const oldest = _borderNormals.keys().next().value;
+      untrackTerrainRoundLandblock(oldest >>> 8, oldest & 255);
+    }
     copy = new Float32Array(81 * 3);
     _borderNormals.set(key, copy);
   }
@@ -331,154 +334,85 @@ export function updateVertexTypesSubImage(gl, webglTexture, x, y, width, height,
   return true;
 }
 
-export function stitchTerrainRoundNormals(lbX, lbY, bytes, cols, texture = null) {
+// Each shared vertex belongs to two or four landblocks. Always include
+// the original normals in world-coordinate order. Blending already stitched
+// pairs would leave the four copies of a corner dependent on arrival order.
+function updateBorderNormals(lbX, lbY) {
+  const targets = [];
+  const offsets = [];
+  const dirty = new Set();
+
+  function blend(x, y) {
+    const x0 = Math.max(0, Math.floor((x - 1) / 8));
+    const x1 = Math.min(255, Math.floor(x / 8));
+    const y0 = Math.max(0, Math.floor((y - 1) / 8));
+    const y1 = Math.min(255, Math.floor(y / 8));
+    let nx = 0, ny = 0, nz = 0, count = 0, n = 0;
+    for (let bx = x0; bx <= x1; bx++) {
+      for (let by = y0; by <= y1; by++) {
+        const key = bx * 256 + by;
+        const source = _borderNormals.get(key);
+        if (!source) continue;
+        const u = x - bx * 8;
+        const v = y - by * 8;
+        const start = (v * 9 + u) * 3;
+        nx += source[start];
+        ny += source[start + 1];
+        nz += source[start + 2];
+        count++;
+        const target = _residentLandblocks.get(key);
+        if (!target) continue;
+        targets[n] = target;
+        offsets[n++] = (v * target.cols + TYPES_COLS_BASE + u) * 4;
+      }
+    }
+    if (!n) return;
+    // A lone survivor recovers its original bytes on eviction.
+    const len = count > 1 ? Math.hypot(nx, ny, nz) || 1 : 1;
+    const r = encodeNormalByte(nx / len);
+    const g = encodeNormalByte(ny / len);
+    for (let i = 0; i < n; i++) {
+      const target = targets[i];
+      const offset = offsets[i];
+      if (target.bytes[offset] === r && target.bytes[offset + 1] === g) continue;
+      target.bytes[offset] = r;
+      target.bytes[offset + 1] = g;
+      if (target.texture) dirty.add(target);
+    }
+  }
+
+  const x = lbX * 8;
+  const y = lbY * 8;
+  for (let i = 0; i <= 8; i++) {
+    blend(x + i, y);
+    blend(x + i, y + 8);
+    if (i === 0 || i === 8) continue;
+    blend(x, y + i);
+    blend(x + 8, y + i);
+  }
+  for (const tile of dirty) {
+    tile.texture.needsUpdate = true;
+    tile.refresh?.(tile.lbX, tile.lbY, tile.texture);
+  }
+}
+
+export function stitchTerrainRoundNormals(lbX, lbY, bytes, cols, texture = null, refresh = null) {
   if (lbX == null || lbY == null || !bytes || cols < 18) return false;
-  const keySelf = ((lbX & 0xff) << 8) | (lbY & 0xff);
-  const selfN = _borderNormals.get(keySelf);
-  if (!selfN) return false;
-
-  // Register self in the resident landblock cache
-  if (_residentLandblocks.size >= 4096) {
-    _residentLandblocks.delete(_residentLandblocks.keys().next().value);
-  }
-  _residentLandblocks.set(keySelf, { bytes, cols, texture });
-
-  // 1. East edge of self (x=8) meets West edge of east neighbour (x=0)
-  const keyEast = (((lbX + 1) & 0xff) << 8) | (lbY & 0xff);
-  const eastN = _borderNormals.get(keyEast);
-  const eastRes = _residentLandblocks.get(keyEast);
-  if (eastN) {
-    for (let y = 0; y <= 8; y++) {
-      const iSelf = (y * 9 + 8) * 3;
-      const iEast = (y * 9 + 0) * 3;
-      const nx = selfN[iSelf] + eastN[iEast];
-      const ny = selfN[iSelf + 1] + eastN[iEast + 1];
-      const nz = selfN[iSelf + 2] + eastN[iEast + 2];
-      const len = Math.hypot(nx, ny, nz) || 1.0;
-      const bx = encodeNormalByte(nx / len);
-      const by = encodeNormalByte(ny / len);
-
-      // Write into Self
-      const dstSelf = (y * cols + TYPES_COLS_BASE + 8) * 4;
-      bytes[dstSelf + 0] = bx;
-      bytes[dstSelf + 1] = by;
-
-      // Retroactively update East neighbour
-      if (eastRes && eastRes.bytes) {
-        const dstEast = (y * eastRes.cols + TYPES_COLS_BASE + 0) * 4;
-        eastRes.bytes[dstEast + 0] = bx;
-        eastRes.bytes[dstEast + 1] = by;
-      }
-    }
-    if (eastRes && eastRes.texture) {
-      eastRes.texture.needsUpdate = true;
-    }
-  }
-
-  // 2. West edge of self (x=0) meets East edge of west neighbour (x=8)
-  const keyWest = (((lbX - 1) & 0xff) << 8) | (lbY & 0xff);
-  const westN = _borderNormals.get(keyWest);
-  const westRes = _residentLandblocks.get(keyWest);
-  if (westN) {
-    for (let y = 0; y <= 8; y++) {
-      const iSelf = (y * 9 + 0) * 3;
-      const iWest = (y * 9 + 8) * 3;
-      const nx = selfN[iSelf] + westN[iWest];
-      const ny = selfN[iSelf + 1] + westN[iWest + 1];
-      const nz = selfN[iSelf + 2] + westN[iWest + 2];
-      const len = Math.hypot(nx, ny, nz) || 1.0;
-      const bx = encodeNormalByte(nx / len);
-      const by = encodeNormalByte(ny / len);
-
-      // Write into Self
-      const dstSelf = (y * cols + TYPES_COLS_BASE + 0) * 4;
-      bytes[dstSelf + 0] = bx;
-      bytes[dstSelf + 1] = by;
-
-      // Retroactively update West neighbour
-      if (westRes && westRes.bytes) {
-        const dstWest = (y * westRes.cols + TYPES_COLS_BASE + 8) * 4;
-        westRes.bytes[dstWest + 0] = bx;
-        westRes.bytes[dstWest + 1] = by;
-      }
-    }
-    if (westRes && westRes.texture) {
-      westRes.texture.needsUpdate = true;
-    }
-  }
-
-  // 3. North edge of self (y=8) meets South edge of north neighbour (y=0)
-  const keyNorth = ((lbX & 0xff) << 8) | (((lbY + 1) & 0xff));
-  const northN = _borderNormals.get(keyNorth);
-  const northRes = _residentLandblocks.get(keyNorth);
-  if (northN) {
-    for (let x = 0; x <= 8; x++) {
-      const iSelf = (8 * 9 + x) * 3;
-      const iNorth = (0 * 9 + x) * 3;
-      const nx = selfN[iSelf] + northN[iNorth];
-      const ny = selfN[iSelf + 1] + northN[iNorth + 1];
-      const nz = selfN[iSelf + 2] + northN[iNorth + 2];
-      const len = Math.hypot(nx, ny, nz) || 1.0;
-      const bx = encodeNormalByte(nx / len);
-      const by = encodeNormalByte(ny / len);
-
-      // Write into Self
-      const dstSelf = (8 * cols + TYPES_COLS_BASE + x) * 4;
-      bytes[dstSelf + 0] = bx;
-      bytes[dstSelf + 1] = by;
-
-      // Retroactively update North neighbour
-      if (northRes && northRes.bytes) {
-        const dstNorth = (0 * northRes.cols + TYPES_COLS_BASE + x) * 4;
-        northRes.bytes[dstNorth + 0] = bx;
-        northRes.bytes[dstNorth + 1] = by;
-      }
-    }
-    if (northRes && northRes.texture) {
-      northRes.texture.needsUpdate = true;
-    }
-  }
-
-  // 4. South edge of self (y=0) meets North edge of south neighbour (y=8)
-  const keySouth = ((lbX & 0xff) << 8) | (((lbY - 1) & 0xff));
-  const southN = _borderNormals.get(keySouth);
-  const southRes = _residentLandblocks.get(keySouth);
-  if (southN) {
-    for (let x = 0; x <= 8; x++) {
-      const iSelf = (0 * 9 + x) * 3;
-      const iSouth = (8 * 9 + x) * 3;
-      const nx = selfN[iSelf] + southN[iSouth];
-      const ny = selfN[iSelf + 1] + southN[iSouth + 1];
-      const nz = selfN[iSelf + 2] + southN[iSouth + 2];
-      const len = Math.hypot(nx, ny, nz) || 1.0;
-      const bx = encodeNormalByte(nx / len);
-      const by = encodeNormalByte(ny / len);
-
-      // Write into Self
-      const dstSelf = (0 * cols + TYPES_COLS_BASE + x) * 4;
-      bytes[dstSelf + 0] = bx;
-      bytes[dstSelf + 1] = by;
-
-      // Retroactively update South neighbour
-      if (southRes && southRes.bytes) {
-        const dstSouth = (8 * southRes.cols + TYPES_COLS_BASE + x) * 4;
-        southRes.bytes[dstSouth + 0] = bx;
-        southRes.bytes[dstSouth + 1] = by;
-      }
-    }
-    if (southRes && southRes.texture) {
-      southRes.texture.needsUpdate = true;
-    }
-  }
+  const key = lbX * 256 + lbY;
+  if (!_borderNormals.has(key)) return false;
+  _residentLandblocks.set(key, { lbX, lbY, bytes, cols, texture, refresh });
+  updateBorderNormals(lbX, lbY);
   return true;
 }
 
-/** Untracks an evicted landblock from normal cache and resident tables. */
-export function untrackTerrainRoundLandblock(lbX, lbY) {
+export function untrackTerrainRoundLandblock(lbX, lbY, texture = null) {
   if (lbX == null || lbY == null) return;
-  const key = ((lbX & 0xff) << 8) | (lbY & 0xff);
-  _borderNormals.delete(key);
+  const key = lbX * 256 + lbY;
+  // A replacement may already own this location when an older texture
+  // returns to the pool. Keep the replacement and its neighbours intact.
+  if (texture && _residentLandblocks.get(key)?.texture !== texture) return;
   _residentLandblocks.delete(key);
+  if (_borderNormals.delete(key)) updateBorderNormals(lbX, lbY);
 }
 
 /** Test reset helper. */
@@ -488,7 +422,8 @@ export function _resetTerrainRoundNormalsForTest() {
 }
 
 /**
- * Milestone 2 Feature 18: Macro Terrain Self-Shadowing.
+ * Legacy four-direction format for tools using a 45-column strip.
+ * Live terrain packs just the east/west pair in terrain_horizon.js.
  * Precomputes and packs 4-azimuth horizon elevation angles (East, South-East, South-West, West)
  * into columns 36..44 of uVertexTypes.
  * Each vertex (x, y) stores RGBA = (thetaE, thetaSE, thetaSW, thetaW) scaled to 0..255 (0..pi/2).

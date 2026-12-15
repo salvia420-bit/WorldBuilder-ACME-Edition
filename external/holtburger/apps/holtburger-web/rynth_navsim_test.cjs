@@ -458,6 +458,36 @@ if (typeof URL.createObjectURL !== "function") URL.createObjectURL = () => "blob
       assert.equal(r.status.stitchBlocked, false);
     });
 
+    await rtest("R14", "only a stationary outdoor portal with a touch assist hands off early", () => {
+      const h = unitHost();
+      const r = new RT.RynthRouter(h, { log: quiet });
+      const gate = [L(0x0101, 5, 0, { portal: true })];
+      h.pose = P(0x0101, 4, 0);
+      r.follow(gate);
+      r.tick();
+      simT += 1500;
+      r.tick();
+      assert.equal(r.status.state, "WALK", "unassisted walks keep their contact deadline");
+      r.follow(gate, { portalAssist: true });
+      r.tick();
+      simT += 800;
+      h.pose = P(0x0101, 4.3, 0);
+      r.tick();
+      simT += 800;
+      r.tick();
+      assert.equal(r.status.state, "WALK", "movement resets the timer");
+      simT += 500;
+      r.tick();
+      assert.equal(r.status.portalBlocked, true);
+      assert.equal(r.status.walked, 0);
+      h.pose.objCellId |= 0x100;
+      r.follow(gate, { portalAssist: true });
+      r.tick();
+      simT += 1500;
+      r.tick();
+      assert.equal(r.status.state, "WALK", "indoor portal still gets its full timeout");
+    });
+
     // ════ G* — GlobalRouter.goto (fake sidecar, ticking world) ════
     const GOPTS = { retries: 2, pollMs: 5, poseTimeoutMs: 400, stallMs: 600 };
 
@@ -781,6 +811,40 @@ if (typeof URL.createObjectURL !== "function") URL.createObjectURL = () => "blob
       } finally {
         st.stopDrive();
       }
+    });
+
+    await t("G14", "route sends current portal eligibility without inventing unknown facts", async () => {
+      const st = world();
+      const gr = new GR.GlobalRouter(st.host, { log: quiet });
+      const bodies = [];
+      sidecar = async (body) => {
+        bodies.push(body);
+        return legsPayload([legAtWorld(st.wx + 30, st.wy)]);
+      };
+      const goal = { ns: 1, ew: 1 };
+      await gr.route(st.cell(), goal);
+      assert.ok(!("traveller" in bodies[0]));
+      st.host.TryGetPortalTraveller = () => ({ level: 11, vitae: true, pkStatus: 2 });
+      await gr.route(st.cell(), goal);
+      assert.deepEqual(bodies[1].traveller, { level: 11, vitae: true, pkStatus: 2 });
+      st.host.TryGetPortalTraveller = () => ({ level: 12, vitae: false });
+      await gr.route(st.cell(), goal, [{ x: 10, y: 20, r: 4 }]);
+      assert.deepEqual(bodies[2].traveller, { level: 12, vitae: false });
+      assert.equal(bodies[2].avoid.length, 1);
+    });
+
+    await t("G15", "portal facts distinguish absent and unreadable vitae", async () => {
+      const { RynthWebHost } = await mod("webhost.js");
+      const host = new RynthWebHost({});
+      assert.equal(host.TryGetPortalTraveller(), null);
+      host.TryGetPlayerStats = () => ({ level: 12 });
+      host.GetPlayerId = () => 0x123;
+      host.TryGetObjectIntProperty = (id, key) => (id === 0x123 && key === 134 ? 2 : undefined);
+      assert.deepEqual(host.TryGetPortalTraveller(), { level: 12, pkStatus: 2 });
+      host.TryGetSelfEnchantments = () => [];
+      assert.equal(host.TryGetPortalTraveller().vitae, false);
+      host.TryGetSelfEnchantments = () => [{ spellId: 666, statValue: 0.95 }];
+      assert.equal(host.TryGetPortalTraveller().vitae, true);
     });
 
     // ════ B*/C* — createGrindBot integration (real webhost heartbeat) ════

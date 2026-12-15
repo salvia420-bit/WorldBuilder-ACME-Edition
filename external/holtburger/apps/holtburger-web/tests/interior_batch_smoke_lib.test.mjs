@@ -22,7 +22,7 @@
 //       browser).
 //   D5  (2026-10-31, POM members) the +pom arms (LIB.POM_ARMS, `&pom=1`: the
 //       rig's POM material cache, cells un-baked): D1's gates, the on load
-//       batched POM members (POM slots next to the flag-only props) with no
+//       batched POM members (height layers on both cells and props) with no
 //       texture re-plan; the pom arm's close camera frames cell 0 (at least a
 //       quarter of the canvas, within the POM band); the layers arm walks the
 //       R8 height layers; the page passes `pom` through and the runner loads
@@ -245,8 +245,8 @@ await t("D5 the +pom arms: the POM cache world batches its POM members; the clos
     assert.ok(on.calls < off.calls, `${arm}: ${on.calls} < ${off.calls} calls`);
     assert.deepEqual(on.visible, off.visible);
     assert.equal(on.settled, true, `${arm}: settled after ${on.ticks} ticks`);
-    assert.ok(on.batch.pomSlots >= 4 && on.batch.slots > on.batch.pomSlots && on.batch.textureReplans === 0,
-      `${arm}: POM members batched next to the flag-only props ${JSON.stringify({ pomSlots: on.batch.pomSlots, slots: on.batch.slots, unit: on.batch.unitReasons })}`);
+    assert.ok(on.batch.pomSlots === 7 && on.batch.slots === on.batch.pomSlots && on.batch.textureReplans === 0,
+      `${arm}: POM on cells and props ${JSON.stringify({ pomSlots: on.batch.pomSlots, slots: on.batch.slots, unit: on.batch.unitReasons })}`);
     if (arm === "pom") {
       for (const r of [off, on]) assert.ok(r.cell0Rect && r.cell0Rect.share >= 0.25, `the close camera frames cell 0: ${JSON.stringify(r.cell0Rect)}`);
     }

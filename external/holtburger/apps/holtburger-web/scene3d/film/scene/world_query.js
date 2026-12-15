@@ -1618,7 +1618,15 @@ export function createWorldQuery(deps = {}) {
     const group = live && live.staticsGroup && typeof live.staticsGroup === "object" ? live.staticsGroup : null;
     const kids = group && Array.isArray(group.children) ? group.children : [];
     const targets = [];
-    for (const node of kids) {
+    // Resolve a grouped outdoor placement to its individual anchor.
+    // Other groups, including LOD levels, retain the usual matching rules.
+    function* placements() {
+      for (const child of kids) {
+        if (child?.userData?.isAnimAnchorGroup) yield* child.children;
+        else yield child;
+      }
+    }
+    for (const node of placements()) {
       if (!node || typeof node !== "object" || node.isLight) continue;
       const ud = node.userData && typeof node.userData === "object" ? node.userData : {};
       if (ud.__particle === true || ud.isParticleInstanced === true || ud.isStaticScriptAnchor === true) continue;

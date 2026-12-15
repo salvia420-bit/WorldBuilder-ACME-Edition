@@ -129,7 +129,8 @@ const EDGE_SNAP_PX = 20;
  *   (ui/ui_lock.js) is set. `onLockChange` and `isLocked()` then report
  *   the effective lock; `getState().locked` stays the per-window flag.
  * @returns {object} A control surface — `getState`, `isLocked`,
- *   `setLocked`, `resetPosition`.
+ *   `setLocked`, `resetPosition`, `reflow` (re-clamp after content size changes)
+ *   and `unregister` (call when permanently removing the window).
  */
 export function attachWindowPosition(element, options) {
   if (!element || !options) {
@@ -214,7 +215,7 @@ export function attachWindowPosition(element, options) {
   let saveDebounce = 0;
   function scheduleSave() {
     clearTimeout(saveDebounce);
-    saveDebounce = setTimeout(() => { persistPosition(); }, 120);
+    saveDebounce = setTimeout(() => { saveDebounce = 0; persistPosition(); }, 120);
   }
   if (dragHandle) {
     dragHandle.style.cursor = dragHandle.style.cursor || "move";
@@ -319,6 +320,17 @@ export function attachWindowPosition(element, options) {
   }
 
   return {
+    reflow: live.reflow,
+    unregister() {
+      // A live HUD style change can remove and recreate the same window
+      // inside the drag debounce interval. Preserve the last drop now.
+      _liveWindows.delete(live);
+      if (saveDebounce) {
+        clearTimeout(saveDebounce);
+        saveDebounce = 0;
+        persistPosition();
+      }
+    },
     getState: () => ({ x: state.x, y: state.y, locked: state.locked }),
     isLocked: () => isEffectivelyLocked(),
     setLocked(locked) {

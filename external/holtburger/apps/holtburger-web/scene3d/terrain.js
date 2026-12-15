@@ -37,7 +37,11 @@ float lagardeSpecularOcclusion(float ndotv, float ao, float roughness) {
 // character-identically into this monolith and into the Far Composite Ring's
 // far-patch shader (scene3d/far_terrain.js), so the near/far seam cannot drift
 // apart. See scene3d/terrain_shared_glsl.js for the full rationale.
-import { TERRAIN_SHARED_TAIL_GLSL } from "./terrain_shared_glsl.js";
+import {
+  TERRAIN_SHARED_TAIL_GLSL, TERRAIN_CLOUD_GLSL, TERRAIN_WATER_BODY_GLSL,
+  TERRAIN_VALUE_NOISE_GLSL, TERRAIN_AERIAL_SAND_GLSL, TERRAIN_FILTERED_WATER_GLSL,
+  terrainCloudCascades,
+} from "./terrain_shared_glsl.js";
 // ?residencyLog (flight-experience Phase 0): the LOD re-bake swap is logged.
 import { rlogEvent, RLOG } from "./residency_log.js";
 // ?radialFog (DEFAULT ON since 2026-10-19, =off escape; added 2026-10-13): retail range
@@ -67,10 +71,10 @@ import {
   buildRoadCanvasFromTile,
   buildTerrainDetailArrayBytes,
   buildAlphaMaskArrayBytes,
+  buildNativeAlphaMaskArrayBytes,
   buildAlphaMaskArrayBytesAsync,
   getAdapterMaxAnisotropy,
   loadPbrTerrainAtlasSet,
-  applyPbrColorOverrides,
   buildPbrNraTexture,
 } from "./adapter.js";
 // ?terrainBc7 (DEFAULT ON 2026-08-04; =off escape) — retail-derived BC7 terrain
@@ -119,6 +123,7 @@ import { CULL_DIST_SQ } from "./culling.js";
 import {
   terrainBatchEnabled,
   tryAbsorbTerrainLbIntoBatch,
+  refreshTerrainBatchStrip,
 } from "./terrain_batch.js";
 // Wave 1B — the sand family LUT (leaf module, imports nothing) + the two flag
 // readers that gate the grain sparkle. `terrain_families.js` is the single
@@ -181,7 +186,6 @@ import {
   writeTerrainRoundNormals,
   noteTerrainRoundNormals,
   stitchTerrainRoundNormals,
-  writeTerrainHorizonElevation,
   installTerrainRoundDiag,
   untrackTerrainRoundLandblock,
 } from "./terrain_round.js";
@@ -203,6 +207,7 @@ import {
   loadWaterFlowTable,
   waterFlowUniforms,
   installWaterFlowDiag,
+  WATER_SWELL_GLSL,
   WATER_BANK_VERTEX_DECL_GLSL,
   WATER_BANK_VERTEX_FN_GLSL,
   WATER_BANK_VERTEX_APPLY_GLSL,
@@ -212,6 +217,7 @@ import {
   WATER_FLOW_MERGE_BASE_GLSL,
   WATER_FLOW_MERGE_SLOT_GLSL,
   WATER_FLOW_BILINEAR_TAPS_GLSL,
+  waterFlowCornerGlsl,
   WATER_FOAM_APPLY_GLSL,
   WATER_FLOW_RIPPLE_SLOPE_GLSL,
 } from "./terrain_water_flow.js";
@@ -277,6 +283,27 @@ const TERRAIN_ROUND_BEVEL_ON = TERRAIN_ROUND.enabled && TERRAIN_ROUND.bevel;
 const WATER_FLOW_ON = WATER_FLOW.flow;
 const WATER_BANK_ON = WATER_FLOW.bank;
 const VERTEX_TYPES_COLS = waterTypesCols(terrainRoundTypesCols());
+import { trackTerrainHorizon, untrackTerrainHorizon } from "./terrain_horizon.js";
+// Keep inactive shadow samplers out of the shader. The single-map
+// receiver shares the terrain PCF and the direct-light split with CSM.
+export function terrainShadowDefines(scene3d) {
+  if (scene3d?.csmState) {
+    const defines = { HB_TERRAIN_CSM: "" };
+    if (scene3d.csmState.directOnly === true) defines.HB_TERRAIN_CSM_DIRECT = "";
+    return defines;
+  }
+  if (scene3d?.singleShadow) {
+    return { HB_TERRAIN_CSM: "", HB_TERRAIN_CSM_DIRECT: "", HB_TERRAIN_SINGLE: "" };
+  }
+  return {};
+}
+
+const TERRAIN_HORIZON_ON = VERTEX_TYPES_COLS >= 18 && (() => {
+  try {
+    const value = new URLSearchParams(globalThis.location?.search || "").get("terrainHorizon");
+    return !/^(?:0|off|no|false)$/i.test(value);
+  } catch (_) { return true; }
+})();
 
 // ----- AC world-coord constants -------------------------------------
 const METERS_PER_LANDBLOCK = 192.0;
@@ -534,8 +561,9 @@ function _installPoolDispose(tex, freeList) {
     // Re-entrancy / double-free guard: only park once per checkout.
     if (tex.userData.__parked) return;
     tex.userData.__parked = true;
+    untrackTerrainHorizon(tex);
     if (tex.userData?.lbX != null && tex.userData?.lbY != null) {
-      untrackTerrainRoundLandblock(tex.userData.lbX, tex.userData.lbY);
+      untrackTerrainRoundLandblock(tex.userData.lbX, tex.userData.lbY, tex);
     }
     freeList.push(tex);
   };
@@ -594,16 +622,16 @@ function acquireVertexTypesTex(terrainCodes, roadCodes, roundNormals, water, hei
  * 2026-10-19 — with ?waterFlow / ?waterBank the texture is 36 wide: columns
  * 18..35 carry this LB's flow, swell weights and whitewater (`water` =
  * { entry, bank } from bakeTerrainForLandblock; scene3d/terrain_water_flow.js).
- * Milestone 2: columns 36..44 carry 4-azimuth horizon elevation angles for
- * zero-draw macro terrain self-shadowing (cols = 45).
+ * The east and west horizons use B/A in the existing normal strip (9..17).
  */
 function acquireWideVertexTypesTex(terrainCodes, roadCodes, roundNormals, water, heights, waterSurfaceMask, lbX, lbY) {
   const cols = VERTEX_TYPES_COLS;
   let tex = _vertexTypesTexFreeList.pop();
   if (!tex) {
     tex = new THREE.DataTexture(new Uint8Array(cols * 9 * 4), cols, 9, THREE.RGBAFormat, THREE.UnsignedByteType);
-    tex.magFilter = THREE.NearestFilter;
-    tex.minFilter = THREE.NearestFilter;
+    // Only the horizon uses filtered lookups. Codes, normals and water
+    // use texelFetch and still read the exact bytes.
+    tex.magFilter = tex.minFilter = THREE.LinearFilter;
     tex.generateMipmaps = false;
     tex.colorSpace = THREE.NoColorSpace;
     _installPoolDispose(tex, _vertexTypesTexFreeList);
@@ -624,10 +652,9 @@ function acquireWideVertexTypesTex(terrainCodes, roadCodes, roundNormals, water,
   writeTerrainRoundNormals(bytes, cols, roundNormals ? roundNormals.acLight : null, f * 8 + 1, f);
   if (lbX != null && lbY != null && roundNormals && roundNormals.acLight) {
     noteTerrainRoundNormals(lbX, lbY, roundNormals.acLight, f * 8 + 1, f);
-    stitchTerrainRoundNormals(lbX, lbY, bytes, cols, tex);
+    stitchTerrainRoundNormals(lbX, lbY, bytes, cols, tex, refreshTerrainBatchStrip);
   }
   writeWaterColumns(bytes, cols, water ? water.entry : null, water ? water.bank : null);
-  writeTerrainHorizonElevation(bytes, cols, heights);
   tex.userData.lbX = lbX;
   tex.userData.lbY = lbY;
   tex.userData.__parked = false; // checked out
@@ -635,32 +662,33 @@ function acquireWideVertexTypesTex(terrainCodes, roadCodes, roundNormals, water,
   return tex;
 }
 
-/**
- * Acquire a 48×8 TexMerge DataTexture for this LB. `mergeBytes` is the wasm
- * `terrainMergeData` block (Uint8Array length 48*8*4 = 1536). Reuses a pooled
- * texture (overwriting all bytes) when one is free, else builds a fresh one
- * with the same params the prior inline `new THREE.DataTexture(...)` used and
- * installs the pool-return dispose wrapper.
- */
-function acquireMergeDataTex(mergeBytes) {
-  const tex = _mergeDataTexFreeList.pop();
-  if (!tex) {
-    const fresh = new THREE.DataTexture(
-      Uint8Array.from(mergeBytes),
-      48,
-      8,
-      THREE.RGBAFormat,
-      THREE.UnsignedByteType
-    );
-    fresh.colorSpace = THREE.NoColorSpace; // packed data, not colour
-    fresh.magFilter = THREE.NearestFilter;
-    fresh.minFilter = THREE.NearestFilter;
-    fresh.generateMipmaps = false;
-    fresh.needsUpdate = true;
-    return _installPoolDispose(fresh, _mergeDataTexFreeList);
+// The base TexMerge layer never rotates. Use its spare B byte in the
+// render copy to mark empty overlay slots, including sparse roads (4,5).
+// Zero is deliberately the legacy encoding: raw bakes and per-LB fixtures
+// still scan all five slots and check their original alpha bytes.
+export function stampEmptyMergeSlots(bytes) {
+  for (let base = 0; base < bytes.length; base += 24) {
+    let empty = 0;
+    for (let slot = 1; slot <= 5; slot++) {
+      if (bytes[base + slot * 4 + 3] < 128) empty |= 1 << (slot - 1);
+    }
+    bytes[base + 2] = empty;
   }
-  // Warm hit — overwrite EVERY byte (full reset).
-  tex.image.data.set(mergeBytes); // both length 1536
+}
+
+/** Acquire a pooled 48×8 RGBA8 render copy. Never write to the wasm record. */
+function acquireMergeDataTex(mergeBytes) {
+  let tex = _mergeDataTexFreeList.pop();
+  if (!tex) {
+    tex = new THREE.DataTexture(new Uint8Array(48 * 8 * 4), 48, 8, THREE.RGBAFormat, THREE.UnsignedByteType);
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    _installPoolDispose(tex, _mergeDataTexFreeList);
+  }
+  tex.image.data.set(mergeBytes);
+  stampEmptyMergeSlots(tex.image.data);
   tex.userData.__parked = false;
   tex.needsUpdate = true;
   return tex;
@@ -1601,10 +1629,7 @@ float valueNoise2D(vec2 p) {
 // 2026-07-31 (water-fix) — the water swell, sampled at an arbitrary
 // WORLD-frame XY (metres). Two sines at ~140 m and ~101 m wavelength;
 // combined envelope ~0.25 m, inside the 0.4 m plan cap.
-float waterSwellAt(vec2 wxy) {
-  return sin(uTime * 0.5 + wxy.x * 0.045) * 0.15
-       + sin(uTime * 0.7 + wxy.y * 0.062) * 0.10;
-}
+${WATER_SWELL_GLSL}
 
 // 2026-07-31 (water-fix) — LOD-safe evaluation of the swell: sample it on
 // the 24 m CONTROL lattice and bilinearly interpolate to the vertex. See
@@ -1616,11 +1641,7 @@ float waterSwellAt(vec2 wxy) {
 float waterSwellLattice(vec2 wxy) {
   vec2 c0 = floor(wxy / 24.0) * 24.0;
   vec2 f = (wxy - c0) / 24.0;
-  float s00 = waterSwellAt(c0);
-  float s10 = waterSwellAt(c0 + vec2(24.0, 0.0));
-  float s01 = waterSwellAt(c0 + vec2(0.0, 24.0));
-  float s11 = waterSwellAt(c0 + vec2(24.0, 24.0));
-  return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+  return waterSwellWeighted(c0, f, vec4(1.0));
 }${WATER_BANK_ON ? WATER_BANK_VERTEX_FN_GLSL.replace(/\n$/, "") : ""}
 
 // 2026-07-31 (water-fix) — same lattice lock for the (currently inactive)
@@ -1736,7 +1757,26 @@ void main() {
 // AFTER the composite, guarded, when it is on (scene3d/terrain_far_simplify.js:
 // the composite overwrote this blend wholesale, so where it runs the four taps
 // were dead work). `out` names the variable the blend writes.
-const TERRAIN_BILINEAR_TAPS_GLSL = `  // 2026-10-07 — atlas taps go through terrainAtlasTex (scene3d/terrain_micro.js):
+// Corner codes select both the atlas layer and the UV (flowing or dry).
+// Reuse the first finished tap, including its second water phase, when
+// either a homogeneous cell or a mixed cell repeats that code. Keep the
+// unconditional first-phase taps with implicit derivatives: sampling in
+// divergent control flow there can change the mip level near a boundary.
+function terrainBilinearCorner(k) {
+  const tap = `c${k} = terrainAtlasTex(clamp(t${k}, 0, 32), uv${k}).rgb;`;
+  const phase = WATER_FLOW_ON ? `
+    if (waterPhaseW < 0.999) {
+      ${waterFlowCornerGlsl(k)}
+    }` : "";
+  if (k === "00") return `  vec3 ${tap}${phase}`;
+  return `  vec3 c${k} = c00;
+  if (t${k} != t00) {
+    ${tap}${phase}
+  }`;
+}
+const TERRAIN_BILINEAR_TAPS_GLSL = TERRAIN_MICRO.gradUv
+  ? ["00", "10", "01", "11"].map(terrainBilinearCorner).join("\n")
+  : `  // 2026-10-07 — atlas taps go through terrainAtlasTex (scene3d/terrain_micro.js):
   // same atlasUvFor address, explicit continuous-UV gradient under ?terrainGradUv.
   vec3 c00 = terrainAtlasTex(clamp(t00, 0, 32), uv00).rgb;
   vec3 c10 = terrainAtlasTex(clamp(t10, 0, 32), uv10).rgb;
@@ -1853,14 +1893,14 @@ precision highp sampler2DArray;
 // Allocated active texture units fit strictly within 0..14 (CSM on: 15 active units;
 // CSM off: 12 active units), leaving unit 15 unallocated as hardware headroom.
 
-uniform sampler2DArray uAtlas;        // 33 layers of 256×256 retail terrain tiles, one per code (0..32). ClampToEdge per layer eliminates the cross-tile bleed that the prior 6×6 packed atlas produced at mip levels ≥3 (the "not flush with vertices" artefact: gutter-less neighbours bled into each other along cell vertex lines).
+// Each terrain code has its own layer and mip chain. Repeating in S
+// and T only mixes texels of that layer, including at the tile edges.
+uniform sampler2DArray uAtlas;
 // T1 (2026-05-29) — per-code base texture tiling (retail TerrainTex.tex_tiling
 // == 2 for all 33). Retail's TexMerge::CopyAndTile→TileCSI replicates the
 // source NxN into the merged tile (acclient.c:304685,365513), so a UV∈[0,1]
 // sample shows N×N copies. atlasUvFor mirrors that with fract(cellUv * tiling).
-// Default 1 (no tiling) when the LUT is unavailable → fail-soft to the prior
-// 1× render. The atlas is ClampToEdge per layer (see uAtlas above), so the
-// fract() wrap is REQUIRED — a raw *tiling would clamp and cut the tile off.
+// The default when the LUT is unavailable is one copy per cell.
 uniform int uBaseTexTiling[33];       // per-code base tex_tiling (retail 2; 1 = off/fallback)
 // T2 (2026-07-28, ?pbrTerrain on by default) -- 33-layer nra array parallel
 // to uAtlas: R/G = CC0 tangent-normal XY (Z reconstructed below), B =
@@ -1880,6 +1920,9 @@ uniform samplerCube uEnvCube;
 uniform float uIblEnabled;            // 0.0 OFF / 1.0 ON (default)
 uniform float uEnvIntensity;
 uniform float uWaterEnvEnabled;       // terrainplan s4 default tier: water sheen gate
+#ifdef HB_TERRAIN_WATER_PASS
+uniform float uWaterPassMask;
+#endif
 uniform float uWaterReflect;          // 2026-10-08 — sky reflection strength over water (?waterReflect, default 0.35)
 uniform vec2 uWaterSheenFade;         // 2026-10-15 — ripple + glint view-depth fade (?waterSheenFade=near,far, default 30,160)${WATER_FLOW_ON ? WATER_FLOW_FRAG_DECL_GLSL.replace(/\n$/, "") : ""}
 uniform float uSunGlint;              // 2026-10-08 — water sun-glint multiplier: 1 by day, 0 once the sky's sun is down (loop.js light tick)
@@ -1976,7 +2019,7 @@ uniform vec4 uPaintLight;
 // road overlays, composited with hand-authored A8 masks selected + rotated
 // per cell. uMergeData is a per-LB 48×8 data texture: 8 EW cells × 6 slots
 // (slot 0 base, 1..3 overlays, 4..5 roads); each texel = [atlasLayer,
-// alphaMaskIdx, rotation(0-3), valid(0/255)] (see
+// alphaMaskIdx, rotation(0-3) or base empty-slot mask, valid(0/255)] (see
 // holtburger_dat::terrain_merge::pack_merge_record). uAlphaMasks is the
 // ordered mask array [corner0..3, side0, road0..2]. Opt-in via
 // ?texMerge=on; uTexMergeEnabled=0 → the bilinear path below runs unchanged.
@@ -2342,22 +2385,24 @@ uniform float uAcAmbLevel;
 // cascade samplers were declared and referenced unconditionally, so a session
 // with NO CSM at all (low/mid preset, ?shadows=off — scene3d.csmState absent,
 // uCsmEnabled hard 0.0) still paid three fragment texture units for maps that
-// were never even bound. HB_TERRAIN_CSM is set at material build from the
-// same scene3d?.csmState test that initialises uCsmEnabled, so the compiled
-// program is unchanged whenever CSM is actually live, and three units come back
-// on every tier that isn't running it.
+// were never even bound. The single-map path needs only the first
+// sampler. Sessions without either shadow path declare none of them.
 #ifdef HB_TERRAIN_CSM
 uniform float uCsmEnabled;
 uniform sampler2DShadow uCsmShadowMap0;
+uniform mat4 uCsmMatrix0;
+#ifdef HB_TERRAIN_SINGLE
+uniform float uSingleShadowBias;
+#else
 uniform sampler2DShadow uCsmShadowMap1;
 uniform sampler2DShadow uCsmShadowMap2;
-uniform mat4 uCsmMatrix0;
 uniform mat4 uCsmMatrix1;
 uniform mat4 uCsmMatrix2;
 uniform vec2 uCsmSplits;
 uniform float uCsmFar;
 uniform float uCsmBlend;
 uniform float uCsmSelDist;
+#endif
 // shadows-restore-5 (csm.js header): time-of-day strength + full-shadow darkness.
 uniform float uCsmStrength;
 uniform float uCsmShade;
@@ -2383,7 +2428,11 @@ float csmSampleCascade(sampler2DShadow sm, mat4 m, vec3 worldPos) {
   // 2026-10-07: hardware depth compare on the cascade's DEPTH texture
   // (sampler2DShadow, LessEqual): 1 = lit, 0 = shadowed, and every tap is
   // already a bilinear 2x2 PCF. Four half-texel taps soften the edge.
+#ifdef HB_TERRAIN_SINGLE
+  float bias = uSingleShadowBias;
+#else
   float bias = 0.0007;
+#endif
 #ifdef USE_REVERSED_DEPTH_BUFFER
   float ref = sc.z + bias;
 #else
@@ -2403,6 +2452,9 @@ float csmSampleCascade(sampler2DShadow sm, mat4 m, vec3 worldPos) {
 }
 
 float csmShadowFactor(vec3 worldPos, float viewDepth) {
+#ifdef HB_TERRAIN_SINGLE
+  return csmSampleCascade(uCsmShadowMap0, uCsmMatrix0, worldPos);
+#else
   // 2026-10-20 (improvement hunt shadows-restore-1, ?csmStable): stable
   // cascades are spheres about the camera — select by distance (materials.js
   // _csmShadowFactor carries the same line). 0 = view depth, the legacy fit.
@@ -2429,10 +2481,16 @@ float csmShadowFactor(vec3 worldPos, float viewDepth) {
     return mix(s1, s2, clamp(t, 0.0, 1.0));
   }
   return csmSampleCascade(uCsmShadowMap2, uCsmMatrix2, worldPos);
+#endif
 }
 #endif  // HB_TERRAIN_CSM
 
 ${TERRAIN_SHARED_TAIL_GLSL}
+${TERRAIN_CLOUD_GLSL}
+${TERRAIN_WATER_BODY_GLSL}
+${TERRAIN_VALUE_NOISE_GLSL}
+${TERRAIN_AERIAL_SAND_GLSL}
+${TERRAIN_FILTERED_WATER_GLSL}
 ${TERRAIN_FX_LIGHTS_ON ? TERRAIN_FX_LIGHT_GLSL : ""}
 ${LAGARDE_SPECULAR_OCCLUSION_GLSL}
 // === FAR COMPOSITE RING — albedo bake gate (2026-08-02) ==================
@@ -2453,6 +2511,7 @@ ${LAGARDE_SPECULAR_OCCLUSION_GLSL}
 // With ?farTerrain=off this uniform is never written and the near path is
 // provably byte-identical.
 uniform float uBakeAlbedo;
+uniform float uTerrainHorizon;
 
 in vec2 vGridUv;
 in vec3 vWorldPos;
@@ -2518,9 +2577,8 @@ in float vIsPerspective;
 // T1 (2026-05-29): apply the retail base tex_tiling (== 2 for all 33 types)
 // as fract(cellUv * tiling) — TexMerge::TileCSI replicates the source N×N
 // into the merged tile (acclient.c:365513), so the merged texture sampled at
-// UV∈[0,1] shows N×N copies. fract() wraps WITHIN the ClampToEdge atlas layer
-// (a raw *tiling would clamp the >1 UVs and cut the extra tiles off). tiling 1
-// (the LUT fallback) makes this an exact no-op → fail-soft to the prior 1×.
+// UV∈[0,1] shows N×N copies. fract() maps coordinates into the tile.
+// RepeatWrapping lets the filter also cross the edge between copies.
 vec3 atlasUvFor(int code, vec2 cellUv) {
   float tiling = float(uBaseTexTiling[clamp(code, 0, 32)]);
   return vec3(fract(cellUv * tiling), float(code));
@@ -3198,14 +3256,29 @@ void main() {
   // unconditionally makes the flow bilinear-continuous across the seam.
   // 2026-07-31 (water-fix) — moved here (post-POM) so it rides the same
   // parallax-adjusted cellUv every other sampler uses.
-  vec3 waterGeomN = normalize(vAcNormal);
+  // Vertex normals at a waterfall lip also include the face below. Using
+  // that slope on the level shelf projects the height of the entire drop
+  // into the flow UVs. Check the undisplaced triangle in local AC metres.
+  // sin²(7°) ≈ 0.015. A degenerate face keeps the interpolated normal.
+  vec3 waterFace = cross(dFdx(vAcPos), dFdy(vAcPos));
+  bool levelWater = cellTouchesWater &&
+      dot(waterFace.xy, waterFace.xy) < 0.015 * dot(waterFace, waterFace);
+  vec3 waterGeomN = levelWater ? vec3(0.0, 0.0, 1.0) : normalize(vAcNormal);
   float waterfallSlope = smoothstep(0.12, 0.45, 1.0 - clamp(waterGeomN.z, 0.0, 1.0));
+  // A nearly vertical cataract has almost no absorption. Leave headroom
+  // for the direct light on its foam and the spray drawn over it.
+  float steepFall = smoothstep(0.32, 0.55, 1.0 - clamp(waterGeomN.z, 0.0, 1.0));
   bool cellTouchesSlime = (t00 == 23) || (t10 == 23) || (t01 == 23) || (t11 == 23);
   bool slimeCascadeCell = cellTouchesSlime && (1.0 - clamp(waterGeomN.z, 0.0, 1.0) > 0.18);
   vec2 waterCellUv = cellUv;
   if (uWaterScrollEnabled > 0.5) {
     waterCellUv = fract(cellUv + vec2(uTime * 0.05, uTime * 0.02));
   }${WATER_FLOW_ON ? WATER_FLOW_MAIN_GLSL : WATERFALL_SCROLL_FALLBACK_GLSL}
+
+  if (uWaterScrollEnabled > 0.5 && cellTouchesWater) {
+    vec2 offsetUv = terrainWaterOffset(vec2(vWorldPos.x, -vWorldPos.z));
+    waterCellUv += offsetUv;${WATER_FLOW_ON ? "\n    waterCellUvB += offsetUv;" : ""}
+  }
 
   // Per-corner cellUv: water-typed corners get the scrolled UV, others
   // stay on the static path. This keeps the blend across the water /
@@ -3236,6 +3309,9 @@ ${TERRAIN_FS_ON ? "" : TERRAIN_BILINEAR_TAPS_GLSL}
   float waterW = clamp(
     (wc00 ? w00 : 0.0) + (wc10 ? w10 : 0.0) +
     (wc01 ? w01 : 0.0) + (wc11 ? w11 : 0.0), 0.0, 1.0);
+  // Continuous across the 24 m lattice. Use it for wave phase, but follow
+  // the actual composited material below for coverage.
+  float waterLatticeW = waterW;
   float slimeW = clamp(
     ((t00 == 23) ? w00 : 0.0) + ((t10 == 23) ? w10 : 0.0) +
     ((t01 == 23) ? w01 : 0.0) + ((t11 == 23) ? w11 : 0.0), 0.0, 1.0);
@@ -3321,6 +3397,7 @@ ${TERRAIN_MICRO.micro ? TERRAIN_MICRO_DECL_GLSL : ""}${TERRAIN_MICRO.heightBlend
     int colBase = iu * 6;${TERRAIN_FS_ON ? TERRAIN_FAR_SIMPLIFY_MERGE_OPEN_GLSL : ""}
     vec4 baseTexel = texelFetch(uMergeData, ivec2(colBase, iv), 0);
     int baseLayer = int(baseTexel.r * 255.0 + 0.5);
+    float mergedWater = float(isWaterCode(baseLayer));
     // 2026-07-31 (water-fix) — THE headline bug. This composite REPLACES the
     // bilinear result wholesale (result = merged, below) and it sampled every
     // slot at the unscrolled cellUv — so with ?texMerge on (the DEFAULT since
@@ -3344,36 +3421,43 @@ ${TERRAIN_MICRO.micro ? TERRAIN_MICRO_DECL_GLSL : ""}${TERRAIN_MICRO.heightBlend
     // anyway -- every overlay slot is invalid -- but the guard documents
     // the Chorizite FindRoadAlpha all-road semantics and avoids three
     // dead texelFetch / mask samples per all-road fragment).
-    // T1 splat-noise: one world-space noise sample shared by every slot
-    // this fragment composites (per-slot noise would decorrelate the same
-    // border across slots and shimmer).
-    float splatN = 0.0;
-    if (uSplatNoiseAmp > 0.0) {
-      if (uSplatMacroAmp > 0.0) {
-        // 2026-08-02 — TWO fixes, both under ?splatMacro (default on; "off"
-        // restores the byte-exact legacy line below).
-        //
-        // (1) SIGN BIAS. fragValueNoise2D ALREADY returns mean-zero
-        //     [-0.5, +0.5] (see its declaration ~line 1544 — it subtracts 0.5
-        //     internally). The legacy expression subtracted 0.5 a SECOND time,
-        //     making splatN one-sided [-1, 0]: every masked border was pushed
-        //     toward the OVERLAY and never toward the base. Half the intended
-        //     perturbation, applied asymmetrically, which is why the borders
-        //     still read as authored edges rather than as organic transitions.
-        // (2) MACRO OCTAVE. See the uSplatMacroAmp/Freq declarations.
-        //
-        // 2026-10-08 — sampled in the AC GROUND plane, three (x, -z). It read
-        // vWorldPos.xy, i.e. (east, HEIGHT): on level ground the border
-        // perturbation was one-dimensional (constant north-south), so masked
-        // borders kept their straight authored runs.
-        vec2 splatXy = vec2(vWorldPos.x, -vWorldPos.z);
-        splatN = fragValueNoise2D(splatXy * uSplatNoiseFreq)
-               + uSplatMacroAmp * fragValueNoise2D(splatXy * uSplatMacroFreq);
-      } else {
-        splatN = fragValueNoise2D(vec2(vWorldPos.x, -vWorldPos.z) * uSplatNoiseFreq) - 0.5;
+    int present = 31 ^ int(baseTexel.b * 255.0 + 0.5);
+    if (baseLayer != 32 && present != 0) {
+      // T1 splat-noise: one world-space noise sample shared by every slot
+      // this fragment composites (per-slot noise would decorrelate the same
+      // border across slots and shimmer).
+      float splatN = 0.0;
+      if (uSplatNoiseAmp > 0.0) {
+        if (uSplatMacroAmp > 0.0) {
+          // 2026-08-02 — TWO fixes, both under ?splatMacro (default on; "off"
+          // restores the byte-exact legacy line below).
+          //
+          // (1) SIGN BIAS. fragValueNoise2D ALREADY returns mean-zero
+          //     [-0.5, +0.5] (see its declaration ~line 1544 — it subtracts 0.5
+          //     internally). The legacy expression subtracted 0.5 a SECOND time,
+          //     making splatN one-sided [-1, 0]: every masked border was pushed
+          //     toward the OVERLAY and never toward the base. Half the intended
+          //     perturbation, applied asymmetrically, which is why the borders
+          //     still read as authored edges rather than as organic transitions.
+          // (2) MACRO OCTAVE. See the uSplatMacroAmp/Freq declarations.
+          //
+          // 2026-10-08 — sampled in the AC GROUND plane, three (x, -z). It read
+          // vWorldPos.xy, i.e. (east, HEIGHT): on level ground the border
+          // perturbation was one-dimensional (constant north-south), so masked
+          // borders kept their straight authored runs.
+          vec2 splatXy = vec2(vWorldPos.x, -vWorldPos.z);
+          splatN = fragValueNoise2D(splatXy * uSplatNoiseFreq)
+                 + uSplatMacroAmp * fragValueNoise2D(splatXy * uSplatMacroFreq);
+        } else {
+          splatN = fragValueNoise2D(vec2(vWorldPos.x, -vWorldPos.z) * uSplatNoiseFreq) - 0.5;
+        }
       }
-    }
-    if (baseLayer != 32) {
+      // Mask coordinates are identical for every active slot.
+      vec2 splatNoisePerturb = vec2(
+        fragValueNoise2D(vec2(vWorldPos.x, -vWorldPos.z) * 0.15),
+        fragValueNoise2D(vec2(vWorldPos.x, -vWorldPos.z) * 0.15 + vec2(17.3, 31.7))
+      ) * (1.6 / 24.0);
+      vec2 perturbedCellUv = clamp(cellUv + splatNoisePerturb, 0.0, 1.0);
       // Slots 1..3 = terrain overlays; slots 4..5 = road overlays. The road
       // slots were abandoned on 2026-06-21 because the masks "decoded to
       // near-full coverage" (two-lane highway) — that was the inverted mask
@@ -3383,7 +3467,8 @@ ${TERRAIN_MICRO.micro ? TERRAIN_MICRO_DECL_GLSL : ""}${TERRAIN_MICRO.heightBlend
       // segment-distance painter below is now the fallback and is gated OFF
       // whenever these slots are active, so the lane is painted once.
       for (int s = 1; s < 6; s++) {
-        if (s >= 4 && uRoadSlotsEnabled < 0.5) break;
+        if ((present >> (s - 1)) == 0 || (s >= 4 && uRoadSlotsEnabled < 0.5)) break;
+        if ((present & (1 << (s - 1))) == 0) continue;
         vec4 t = texelFetch(uMergeData, ivec2(colBase + s, iv), 0);
         if (t.a < 0.5) continue;            // empty slot
         int layer = int(t.r * 255.0 + 0.5);
@@ -3405,12 +3490,6 @@ ${TERRAIN_MICRO.micro ? TERRAIN_MICRO_DECL_GLSL : ""}${TERRAIN_MICRO.heightBlend
         // under ?terrainGradUv it carries the continuous-UV gradient (the
         // cellUv reset at every cell edge was a 1x1-mip line of ~25% overlay
         // on transition cells since ?maskMips).
-        // Milestone 2 Feature 9: Organic 2-octave ALU-noise perturbed splat coordinates
-        vec2 splatNoisePerturb = vec2(
-          fragValueNoise2D(vec2(vWorldPos.x, -vWorldPos.z) * 0.15),
-          fragValueNoise2D(vec2(vWorldPos.x, -vWorldPos.z) * 0.15 + vec2(17.3, 31.7))
-        ) * (1.6 / 24.0);
-        vec2 perturbedCellUv = clamp(cellUv + splatNoisePerturb, 0.0, 1.0);
         float baseW = roundMergeAlpha(
           terrainMaskTex(perturbedCellUv, rot, maskIdx).r,
           uTexMergeAlphaRound
@@ -3433,10 +3512,24 @@ ${TERRAIN_MICRO.micro ? TERRAIN_MICRO_DECL_GLSL : ""}${TERRAIN_MICRO.heightBlend
           baseW = clamp(baseW - cobbleLuma * 0.34 * rEdgeBand, 0.0, 1.0);
           roadCovW = mix(1.0, roadCovW, baseW);
         }${TERRAIN_MICRO.heightBlend ? TERRAIN_HEIGHT_BLEND_MERGE_SLOT_GLSL : ""}${TERRAIN_MICRO.micro ? TERRAIN_MICRO_MERGE_SLOT_GLSL : ""}
+        float overlayWater = float(isWaterCode(layer));
+        // Rotated terrain masks can disagree at the ends of a shoreline
+        // segment. Ease the first land/water split onto a common contour
+        // over the last 3.5 m of each cell. Keep roads and cascades intact.
+        if (s < 4 && abs(mergedWater - overlayWater) == 1.0) {
+          vec2 edgeUv = min(cellUv, 1.0 - cellUv);
+          float edgeW = 1.0 - smoothstep(0.0, 0.145, min(edgeUv.x, edgeUv.y));
+          float coast = smoothstep(0.407, 0.583, waterLatticeW + dot(splatNoisePerturb, vec2(0.4, 0.5)));
+          baseW = mix(baseW, overlayWater > 0.5 ? 1.0 - coast : coast, edgeW * (1.0 - waterfallSlope));
+        }
+        mergedWater = mix(overlayWater, mergedWater, baseW);
         merged = mix(overlayCol, merged, baseW);
         mergedMean = mix(terrainTypeMean(layer), mergedMean, baseW);
       }
     }
+    // This follows the same camera-distance blend as the composite. A
+    // bilinear-only far pixel and a steep waterfall retain their old weight.
+    waterW = mix(waterW, mergedWater, ${TERRAIN_FS_ON ? "fsKeep * " : ""}(1.0 - waterfallSlope));
     result = merged;
     harmSharpMean = mergedMean;${TERRAIN_FS_ON ? TERRAIN_FAR_SIMPLIFY_MERGE_CLOSE_GLSL : ""}
   }${TERRAIN_FS_ON ? terrainFarSimplifyBilinearGlsl(TERRAIN_BILINEAR_TAPS_GLSL, terrainBilinearBlendGlsl("fsBilin")) : ""}${TERRAIN_FS_ON ? "\n  if (fsMergeGate && fsMergeMix < 1.0) roadCovW = mix(fsRoadW, roadCovW, fsMergeMix);" : ""}
@@ -3537,23 +3630,10 @@ ${TERRAIN_MICRO.micro ? TERRAIN_MICRO_DECL_GLSL : ""}${TERRAIN_MICRO.heightBlend
     swampWaterW = clamp(
       float((aux00 >> 4) & 1) * w00 + float((aux10 >> 4) & 1) * w10 +
       float((aux01 >> 4) & 1) * w01 + float((aux11 >> 4) & 1) * w11, 0.0, 1.0);
-    float optDepth = max(waterW * 0.45, waterDepthProxy * 0.48) * waterW * (1.0 - 0.85 * waterfallSlope);
-    vec3 sigmaClean = vec3(0.52, 0.17, 0.075);
-    vec3 sigmaSwamp = vec3(0.62, 0.38, 0.50);
-    vec3 sigma = mix(sigmaClean, sigmaSwamp, swampWaterW);
-    vec3 waterTrans = exp(-optDepth * sigma);
-    float wLuma = dot(result, vec3(0.2126, 0.7152, 0.0722));
-    float wPattern = clamp(0.76 + 0.85 * (wLuma - 0.14), 0.62, 1.38);
-    vec3 shallowBed = result * mix(vec3(1.10, 1.04, 0.90), vec3(0.88, 0.94, 0.72), swampWaterW);
-    float pelagicMix = smoothstep(1.4, 5.4, optDepth);
-    vec3 cleanBody = mix(vec3(0.044, 0.168, 0.230), vec3(0.018, 0.062, 0.145), pelagicMix) * wPattern;
-    vec3 swampBody = mix(vec3(0.068, 0.105, 0.052), vec3(0.036, 0.062, 0.030), pelagicMix) * wPattern;
-    vec3 inScatter = mix(cleanBody, swampBody, swampWaterW);
-    vec3 absorbedWater = shallowBed * waterTrans + inScatter * (vec3(1.0) - waterTrans);
-    float depthFactor = smoothstep(0.02, 0.88, waterW) * (1.0 - 0.85 * waterfallSlope);
-    result = mix(result, absorbedWater, depthFactor);
+    result = terrainWaterBody(result, waterW, waterDepthProxy, swampWaterW, waterfallSlope);
     if (waterfallSlope > 0.01) {
-      vec3 aeratedCascade = mix(result, vec3(0.34, 0.68, 0.76), 0.58);
+      vec3 fallBody = mix(vec3(0.34, 0.68, 0.76), vec3(0.045, 0.115, 0.17), steepFall);
+      vec3 aeratedCascade = mix(result, fallBody, 0.58 + 0.22 * steepFall);
       result = mix(result, aeratedCascade, waterfallSlope * waterW * 0.75);
     }
   }
@@ -3808,6 +3888,18 @@ ${TERRAIN_MICRO.micro ? TERRAIN_MICRO_DECL_GLSL : ""}${TERRAIN_MICRO.heightBlend
     forestRoughDelta = (litterMask * 0.09 + mossMask * 0.05 - humusMask * 0.12) * forestFloorW;
   }
 
+  // In high flight the world grid replaces the patch ring. Fade between
+  // this surface's detail and the same bands as the adjacent world grid.
+  // The composite bake stays independent of the current camera.
+  float beachWeight = 0.0;
+  if (uBakeAlbedo < 0.5 && cameraPosition.y > 720.0) {
+    float beach = (t00 == 10 ? w00 : 0.0) + (t10 == 10 ? w10 : 0.0)
+                + (t01 == 10 ? w01 : 0.0) + (t11 == 10 ? w11 : 0.0);
+    vec3 ac = vec3(vWorldPos.x, -vWorldPos.z, vWorldPos.y);
+    beachWeight = hbBeachWeight(ac, beach, roadCovW, smoothstep(720.0, 1260.0, cameraPosition.y));
+    result *= hbFlightSand(ac.xy, dFdx(ac.xy), dFdy(ac.xy), waterW, beachWeight);
+  }
+
   // =====================================================================
   // FAR MACRO — the "mspaint" fix (2026-08-02, ?terrainMacro, DEFAULT ON)
   // =====================================================================
@@ -3828,7 +3920,7 @@ ${TERRAIN_MICRO.micro ? TERRAIN_MICRO_DECL_GLSL : ""}${TERRAIN_MICRO.heightBlend
     // surface (it has its own scroll/tint/sheen treatment and a macro
     // modulation would fight the swell), and a road is a 5 m lane, not a field.
     if (mSlice < uMacroSliceCount) {
-      float mFade = smoothstep(uMacroFadeStart, uMacroFadeEnd, vViewDepth);
+      float mFade = smoothstep(uMacroFadeStart, uMacroFadeEnd, vViewDepth) * (1.0 - beachWeight);
       if (mFade > 0.0) {
         // 2026-10-08 — the AC GROUND plane, three (x, -z). vWorldPos.xy was
         // (east, height): the macro maps and octaves were smeared into
@@ -4013,34 +4105,24 @@ ${TERRAIN_FS_ON ? TERRAIN_FAR_SIMPLIFY_DETAIL_NORMAL_FADE_GLSL : ""}      // RNM
     ndotl *= mix(0.62, 1.0, pomSelfShadow);
   }
 
-  // Milestone 2 Feature 18: Zero-Draw Macro Terrain Self-Shadowing from packed uVertexTypes cols 36..44
-  vec4 horiz00 = texelFetch(uVertexTypes, ivec2(36 + iu, iv), 0);
-  vec4 horiz10 = texelFetch(uVertexTypes, ivec2(36 + iu + 1, iv), 0);
-  vec4 horiz01 = texelFetch(uVertexTypes, ivec2(36 + iu, iv + 1), 0);
-  vec4 horiz11 = texelFetch(uVertexTypes, ivec2(36 + iu + 1, iv + 1), 0);
-  vec4 horizPacked = mix(mix(horiz00, horiz10, fu), mix(horiz01, horiz11, fu), fv);
-
-  vec2 sunXy = normalize(sunDir.xy + vec2(1e-5, 0.0));
-  float horizElev = 0.0;
-  if (sunXy.x >= 0.0) {
-    if (sunXy.y <= 0.0) {
-      float t = clamp(-sunXy.y / max(sunXy.x - sunXy.y, 1e-4), 0.0, 1.0);
-      horizElev = mix(horizPacked.r, horizPacked.g, t);
-    } else {
-      horizElev = horizPacked.r;
-    }
-  } else {
-    if (sunXy.y <= 0.0) {
-      float t = clamp(-sunXy.x / max(-sunXy.x - sunXy.y, 1e-4), 0.0, 1.0);
-      horizElev = mix(horizPacked.b, horizPacked.a, t);
-    } else {
-      horizElev = horizPacked.a;
-    }
+  // Terrain between the surface and the sun. Interpolate the sine of
+  // each horizon angle with a single linear sample. Skip the 9-column
+  // albedo bake, twilight and near-overhead light. Non-retail azimuths
+  // fade out smoothly since there is no north/south data.
+  float ridgeSun = 1.0;
+#ifdef HB_TERRAIN_HORIZON
+  if (uTerrainHorizon > 0.0 && uBakeAlbedo < 0.5 && sunDir.z > 0.01 && sunDir.z < 0.96) {
+    vec2 ridgeUv = (clamp(grid, vec2(0.0), vec2(8.0)) + vec2(9.5, 0.5))
+                 / vec2(textureSize(uVertexTypes, 0).xy);
+    vec2 ridge = textureLod(uVertexTypes, ridgeUv, 0.0).ba;
+    float limit = sunDir.x >= 0.0 ? ridge.x : ridge.y;
+    float shade = 1.0 - smoothstep(limit - 0.060, limit + 0.060, sunDir.z);
+    shade *= smoothstep(0.025, 0.09, limit) * smoothstep(0.01, 0.08, sunDir.z);
+    shade *= 1.0 - smoothstep(0.02, 0.40, abs(sunDir.y));
+    ridgeSun -= 0.76 * shade * uTerrainHorizon;
   }
-  horizElev *= (3.14159265359 * 0.5);
-  float sunElev = asin(clamp(sunDir.z, 0.0, 1.0));
-  float macroShadow = smoothstep(horizElev - 0.04, horizElev + 0.04, sunElev);
-  ndotl *= mix(0.42, 1.0, macroShadow);
+#endif
+  if (!acGouraud) ndotl *= mix(0.55, 1.0, ridgeSun);
 
   // T2 (?pbrTerrain=on) -- per-pixel material relief from the CC0 set:
   // one uAtlasNormalAo sample at the nearest-corner code (same single-sample
@@ -4089,7 +4171,7 @@ ${TERRAIN_FS_ON ? TERRAIN_FAR_SIMPLIFY_DETAIL_NORMAL_FADE_GLSL : ""}      // RNM
     if (pomSelfShadow < 0.999) {
       pbrNdotl *= mix(0.62, 1.0, pomSelfShadow);
     }
-    pbrNdotl *= mix(0.42, 1.0, macroShadow);
+    pbrNdotl *= mix(0.55, 1.0, ridgeSun);
     // 2026-07-31 (water-fix) — fade the material NdotL + AO back out over
     // water by the bilinear waterW. Strict no-op off water (waterW == 0).
     ndotl = mix(pbrNdotl, ndotl, waterW);
@@ -4189,51 +4271,77 @@ ${TERRAIN_MICRO.gradUv
   // The sun glint is added further down, once the cloud and cast shadows are
   // known (direct sunlight does not glint under a cloud or a roof).
   vec3 waterGlint = vec3(0.0);
+#ifdef HB_TERRAIN_WATER_PASS
+  float waterMarker = 1.0;
+#endif
   if (uWaterEnvEnabled > 0.5 && waterW > 0.0) {
     // View direction in three world space, and the same vector in AC space:
     // world(x,y,z) = ac(x,z,-y) so ac = (w.x, -w.z, w.y).
     vec3 viewW = normalize(vWorldPos - cameraPosition);
     vec3 viewAc = vec3(viewW.x, -viewW.z, viewW.y);
-    vec3 wN = vec3(0.0, 0.0, 1.0);
-    if (sheenFade > 0.001) {
-      // AC ground-plane position (east, north) — the sand sparkle's frame.
-      // 2026-10-19 — ?waterFlow evaluates the ripples at both flow-advected
-      // positions, so they ride the current with the texture.
-      vec2 gp = vec2(vWorldPos.x, -vWorldPos.z);
-      vec2 slope = ${WATER_FLOW_ON ? WATER_FLOW_RIPPLE_SLOPE_GLSL : "waterRippleSlope(gp)"};
-      // AC tangent frame (z-up). The slope is scaled by sheenFade so the
-      // surface relaxes to flat with distance instead of shimmering.
-      wN = normalize(vec3(slope * sheenFade, 1.0));
-    }
-    wN = normalize(mix(wN, geomN, waterfallSlope));
-    // Sun glint (Blinn half-vector), near-camera only. sunDir is the AC-z-up
-    // direction TO the sun; -viewAc is the direction to the eye.
-    vec3 halfAc = normalize(sunDir - viewAc);
-    float glint = pow(clamp(dot(wN, halfAc), 0.0, 1.0), 300.0);
-    // uSunGlint: retail's sun never sets (0.9 deg), so without it the water
-    // drew a sun-glitter path all night under a sky whose sun was down.
-    waterGlint = uAcSunColor * glint * 1.5 * sheenFade * uSunGlint * waterW;
     vec3 waterSpec = vec3(0.0);
-    if (uIblEnabled > 0.5) {
-      vec3 nWorldW = normalize(vec3(wN.x, wN.z, -wN.y));
-      vec3 reflW = reflect(viewW, nWorldW);
-      reflW.y = abs(reflW.y); // a steep ripple never mirrors the ground half
-      // Near camera: low mip, near-mirror sky. Far: a blurred sky — the
-      // ripples the flat normal no longer resolves.
-      vec3 envSample = textureLod(uEnvCube, reflW, mix(2.5, 0.6, sheenFade)).rgb;
-      float fresW = 0.02 + 0.98 * pow(1.0 - clamp(dot(-viewW, nWorldW), 0.0, 1.0), 5.0);
-      fresW *= 1.0 - 0.72 * waterfallSlope;
-      waterSpec += envSample * fresW * uWaterReflect;
+    if (vViewDepth > 200.0 && sheenFade <= 0.001) {
+      waterSpec = terrainWaterReflection(vec2(vWorldPos.x, -vWorldPos.z), vViewDepth,
+                                         viewAc, geomN, waterfallSlope, wFoot,
+                                         sunDir, uSunGlint, waterGlint);
+      waterGlint *= waterW;
     } else {
-      vec3 nWorldW = normalize(vec3(wN.x, wN.z, -wN.y));
-      float fresSky = 0.02 + 0.98 * pow(1.0 - clamp(dot(-viewW, nWorldW), 0.0, 1.0), 5.0);
-      fresSky *= 1.0 - 0.72 * waterfallSlope;
-      vec3 skyFallback = uAcAmbColor * max(uAcAmbLevel, 0.22) * vec3(0.85, 0.98, 1.25);
-      waterSpec += skyFallback * fresSky * uWaterReflect;
+      vec3 wN = vec3(0.0, 0.0, 1.0);
+      if (sheenFade > 0.001) {
+        // AC ground-plane position (east, north) — the sand sparkle's frame.
+        // 2026-10-19 — ?waterFlow evaluates the ripples at both flow-advected
+        // positions, so they ride the current with the texture.
+        vec2 gp = vec2(vWorldPos.x, -vWorldPos.z);
+        vec2 slope = ${WATER_FLOW_ON ? WATER_FLOW_RIPPLE_SLOPE_GLSL : "waterRippleSlope(gp)"};
+        // AC tangent frame (z-up). The slope is scaled by sheenFade so the
+        // surface relaxes to flat with distance instead of shimmering.
+        wN = normalize(vec3(slope * sheenFade, 1.0));
+      }
+      wN = normalize(mix(wN, geomN, waterfallSlope));
+      // Sun glint (Blinn half-vector), near-camera only. sunDir is the AC-z-up
+      // direction TO the sun; -viewAc is the direction to the eye.
+      vec3 halfAc = normalize(sunDir - viewAc);
+      float glint = pow(clamp(dot(wN, halfAc), 0.0, 1.0), 300.0);
+      // uSunGlint: retail's sun never sets (0.9 deg), so without it the water
+      // drew a sun-glitter path all night under a sky whose sun was down.
+      waterGlint = uAcSunColor * glint * 1.5 * sheenFade * uSunGlint * waterW;
+      if (uIblEnabled > 0.5) {
+        vec3 nWorldW = normalize(vec3(wN.x, wN.z, -wN.y));
+        vec3 reflW = reflect(viewW, nWorldW);
+        reflW.y = abs(reflW.y); // a steep ripple never mirrors the ground half
+        // Near camera: low mip, near-mirror sky. Far: a blurred sky — the
+        // ripples the flat normal no longer resolves.
+        vec3 envSample = textureLod(uEnvCube, reflW, mix(2.5, 0.6, sheenFade)).rgb;
+        float fresW = 0.02 + 0.98 * pow(1.0 - clamp(dot(-viewW, nWorldW), 0.0, 1.0), 5.0);
+        fresW *= 1.0 - 0.72 * waterfallSlope;
+        waterSpec += envSample * fresW * uWaterReflect;
+#ifdef HB_TERRAIN_WATER_PASS
+        // Only resolved surface water gets a reflection. Encode the ripple
+        // slope along the eye ray in HDR alpha for the post pass. Fully covered
+        // samples are in [-7.9375,-7.0625], separated from land (1), grass (0)
+        // and partial coverage even at 8x MSAA (7/8 × -7.9375 > -7).
+        // Leave shore foam and cataracts alone.
+        if (uWaterPassMask > 0.5 && uWaterReflect > 0.0 && waterW > 0.85 &&
+            waterfallSlope == 0.0 && viewW.y < 0.0 && vViewDepth < 160.0) {
+          waterMarker = -7.5 - 1.75 * clamp(dot(viewW.xz, nWorldW.xz), -0.25, 0.25);
+        }
+#endif
+      } else {
+        vec3 nWorldW = normalize(vec3(wN.x, wN.z, -wN.y));
+        float fresSky = 0.02 + 0.98 * pow(1.0 - clamp(dot(-viewW, nWorldW), 0.0, 1.0), 5.0);
+        fresSky *= 1.0 - 0.72 * waterfallSlope;
+        vec3 skyFallback = uAcAmbColor * max(uAcAmbLevel, 0.22) * vec3(0.85, 0.98, 1.25);
+        waterSpec += skyFallback * fresSky * uWaterReflect;
+      }
     }
     vec3 cascadeLight = uAcSunColor * max(dot(geomN, sunDir), 0.25) * uSunGlint
                       + uAcAmbColor * max(uAcAmbLevel, 0.28);
-    waterSpec += cascadeLight * vec3(0.42, 0.56, 0.62) * waterfallSlope;
+    // Preserve detail at the crest when the sun faces the fall. Limit
+    // the extra light in linear space, before combining it with foam
+    // and reflections. A single multiplier keeps the original hue.
+    vec3 cascadeBounce = cascadeLight * vec3(0.42, 0.56, 0.62) * waterfallSlope * mix(1.0, 0.07, steepFall);
+    float cascadeLuma = dot(cascadeBounce, vec3(0.2126, 0.7152, 0.0722));
+    waterSpec += cascadeBounce * (1.0 / (1.0 + 20.0 * max(0.0, cascadeLuma - 0.012)));
     iblSpec += waterSpec * waterW;
   }
   if (uWaterEnvEnabled > 0.5 && slimeCascadeW > 0.004) {
@@ -4250,7 +4358,7 @@ ${TERRAIN_MICRO.gradUv
     float shoreBandM = max(0.0, (0.34 - waterW) * 18.0) * tanShoreSlope;
     if (shoreBandM > 0.0 && shoreBandM < 1.2) {
       float wetBand = (1.0 - smoothstep(0.15, 1.2, shoreBandM))
-                    * smoothstep(0.42, 0.24, waterW)
+                    * (1.0 - smoothstep(0.24, 0.42, waterW))
                     * smoothstep(0.005, 0.045, waterW)
                     * (1.0 - snowW * 0.75);
       vec3 wetTint = mix(vec3(0.68, 0.67, 0.65), vec3(0.62, 0.60, 0.57), sandW);
@@ -4332,39 +4440,11 @@ ${TERRAIN_MICRO.gradUv
     }
   }
 
-  // Clouds-L — cloud-shadow modulation. Project world pos into cascade
-  // 0's shadow space; sample the R channel (cloud optical depth along
-  // sun ray); attenuate. Cascade 0 covers the closest ~10% of view
-  // distance so terrain near the camera gets the highest-detail
-  // shadow. Outside cascade 0 (UV outside [0,1]) → no shadow. Real
-  // cascade selection by distance is Clouds-L-extended.
+  // Clouds-L — cloud-shadow modulation. The three terrain rings and
+  // grass all use the same receiver. The lava emission above stays unlit.
   float cloudShadow = 1.0;
   if (uCloudShadowEnabled > 0.5) {
-    vec4 sclip = uCloudShadowMatrix0 * vec4(vWorldPos, 1.0);
-    sclip /= sclip.w;
-    vec2 suv = sclip.xy * 0.5 + 0.5;
-    if (suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0) {
-      // takram shadow buffer channels (vendor shadow.frag):
-      //   .r = frontDepth (DISTANCE to the cloud front, metres — up to
-      //        maxRayDistance ~1e6 when the column is clear),
-      //   .g = meanExtinction, .b = maxOpticalDepth, .a = opticalDepthTail.
-      // The prior code sampled .r and fed that DISTANCE into
-      // exp(-density*strength) as if it were a cloud density — which could
-      // never produce a correct shadow (and a garbage/oversized sample made
-      // exp() explode above 1 → a full-frame milky wash on a real GPU; it
-      // stayed hidden because SwiftShader zero-bakes the cloud pass).
-      //
-      // Terrain sits BELOW the whole cloud column, so its extinction is the
-      // full-column optical depth = .b + .a — exactly takram's own
-      // readShadowOpticalDepth() min-branch for a fully-below receiver
-      // (clouds.frag:172-183). Clear column → sampleCount==0 → .b=.a=0 →
-      // exp(0)=1 (fully lit, no false shadow, no wash).
-      vec4 csSample = texture(uCloudShadowMap, vec3(suv, 0.0));
-      float csOpticalDepth = max(0.0, csSample.b + csSample.a);
-      // Beer-Lambert transmittance, floored to 0.3 (sky ambient still fills
-      // thick cloud) and capped at 1.0 (a shadow must NEVER brighten ground).
-      cloudShadow = clamp(exp(-csOpticalDepth * uCloudShadowStrength), 0.3, 1.0);
-    }
+    cloudShadow = terrainCloudShadow(uCloudShadowMap, uCloudShadowMatrix0, vWorldPos, uCloudShadowStrength);
   }
 
   // CSM-on-terrain — building / static cast shadows now actually land
@@ -4449,9 +4529,9 @@ ${TERRAIN_MICRO.gradUv
     modulated = terrainAcGouraud(modulated, acShadeN, uAcSunVec,
 #ifdef HB_TERRAIN_CSM_DIRECT
                                  // shadows-restore-5: c = min(1, sun * L * csmSun + amb).
-                                 uAcSunColor * csmSun,
+                                 uAcSunColor * min(csmSun, ridgeSun),
 #else
-                                 uAcSunColor,
+                                 uAcSunColor * ridgeSun,
 #endif
                                  uAcAmbColor, uAcAmbLevel);
     if (pomSelfShadow < 0.999) {
@@ -4994,6 +5074,9 @@ ${TERRAIN_MICRO.gradUv
   // Retail range fog. No-op (identity return, no uniforms declared) whenever
   // scene.fog is null — which is the shipped default before ?terrainFog.
 ${TERRAIN_FX_LIGHTS_CALL_GLSL}  fragColor = vec4(terrainApplyFog(terrainLit, vViewDepth), 1.0);
+#ifdef HB_TERRAIN_WATER_PASS
+  fragColor.a = waterMarker;
+#endif
 }
 `;
 
@@ -5130,6 +5213,167 @@ async function fetchRoadCanvasOnly(wasmExports) {
  */
 export function terrainVfxShaderLive() {
   return visualEnabled() === true && terrainVfxEnabled() === true;
+}
+
+// A scene's warm-up, urgent and regular ring builds may overlap. Cache each
+// optional result independently. A failed load releases the pending slot
+// for the next ring, without discarding the other completed textures.
+function optionalTerrainAsset(scene, key, fetcher, load) {
+  if (scene[key] != null || typeof fetcher !== "function") return scene[key];
+  const pendingKey = key + "Promise";
+  return scene[pendingKey] ??= load()
+    .then(value => (scene[key] = value))
+    .catch(error => {
+      console.warn("[terrain] could not load " + key, error);
+      return null;
+    })
+    .finally(() => { delete scene[pendingKey]; });
+}
+
+async function loadBaseTiling(wasmExports) {
+  // Retail stores 2 for all 33 types. Invalid data uses the same fallback.
+  const lut = await wasmExports.fetch_terrain_base_tex_tiling();
+  return lut.length === 33 ? Array.from(lut) : null;
+}
+
+// LScape::GenerateDetailSurface(0) uses one texture for the landscape.
+// Switching at each cell boundary produces visible blocks. Keep per-type
+// sampling available with ?terrainDetailTex=percode.
+async function loadTerrainDetail(wasmExports, detailTexMode) {
+  const bundle = await wasmExports.fetch_terrain_detail_textures();
+  let codeToSlice, codeTiling, built;
+  try {
+    codeToSlice = Array.from(bundle.codeToSlice());
+    codeTiling = Array.from(bundle.codeTiling());
+    built = buildTerrainDetailArrayBytes(bundle.takeSlices());
+  } finally {
+    bundle.free?.();
+  }
+  // Retail-global mode (default):
+  // every code renders TerrainDesc[0]'s landscape detail slice at its
+  // authored tiling — one texture, one frequency, world-wide, exactly
+  // LScape::GenerateDetailSurface(0). baseScale 1.0 = retail's
+  // detail-UV = cellUV x tiling (tiling 4 → 6 m period).
+  // 2026-07-02 rev 3 — retail OP is an alpha CROSSFADE, not a modulate
+  // (crossfade: true → uDetailTexCrossfade; see the shader comment):
+  // blend weight = tile alpha (~0.21 authored) × linear 10→50 m fade.
+  // strength stays 1.0 = "authored weight, unscaled".
+  let detailBaseScale = DEFAULT_DETAIL_TEX_BASE_SCALE;
+  let detailStrength = DEFAULT_DETAIL_TEX_STRENGTH;
+  let detailFadeStart = DEFAULT_DETAIL_TEX_FADE_START;
+  let detailFadeEnd = DEFAULT_DETAIL_TEX_FADE_END;
+  let detailCrossfade = false;
+  if (detailTexMode !== "percode" && codeToSlice[0] !== 255) {
+    const s0 = codeToSlice[0];
+    const t0 = codeTiling[0];
+    for (let i = 0; i < codeToSlice.length; i++) {
+      codeToSlice[i] = TERRAIN_WATER_SURFACE_CODES.has(i) ? 255 : s0;
+      codeTiling[i] = t0;
+    }
+    detailBaseScale = 1.0;
+    detailStrength = 1.0;
+    detailFadeStart = RETAIL_DETAIL_TEX_FADE_START;
+    detailFadeEnd = RETAIL_DETAIL_TEX_FADE_END;
+    detailCrossfade = true;
+  }
+
+  const tex = new THREE.DataArrayTexture(
+    built.detailArrayBytes,
+    built.tileSize,
+    built.tileSize,
+    built.depth
+  );
+  tex.format = THREE.RGBAFormat;
+  tex.type = THREE.UnsignedByteType;
+  // sRGB to match the base atlas colour-space contract (the detail
+  // texel is multiplied with the linearised atlas colour in-shader).
+  tex.colorSpace = THREE.SRGBColorSpace;
+  // Detail repeats at sub-metre frequency across each cell.
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.anisotropy = getAdapterMaxAnisotropy();
+  tex.needsUpdate = true;
+
+  return {
+    array: tex,
+    codeToSlice, // length 33, 255 = no detail
+    codeTiling, // length 33
+    sliceCount: built.depth,
+    baseScale: detailBaseScale,
+    strength: detailStrength,
+    fadeStart: detailFadeStart,
+    fadeEnd: detailFadeEnd,
+    crossfade: detailCrossfade,
+  };
+}
+
+// Keep the selection core's alpha_index order across the material array.
+async function loadTerrainMasks(wasmExports) {
+  const bundle = await wasmExports.fetch_terrain_alpha_masks();
+  const ordered = [];
+  try {
+    ordered.push(...bundle.takeCorner());
+    ordered.push(...bundle.takeSide());
+    ordered.push(...bundle.takeRoad());
+  } catch (e) {
+    for (const m of ordered) m.free?.();
+    throw e;
+  } finally {
+    bundle.free?.();
+  }
+
+  const sliceT0 = performance.now();
+  const slice = readAlphaMaskSliceFlag();
+  const native = slice == null && buildNativeAlphaMaskArrayBytes(ordered);
+  const sliceStats = { sliced: !native && slice !== false, layersMs: [] };
+  const built = native || (sliceStats.sliced
+    ? await buildAlphaMaskArrayBytesAsync(ordered, {
+        onLayer: (i, ms) => { sliceStats.layersMs[i] = Math.round(ms * 10) / 10; },
+      })
+    : buildAlphaMaskArrayBytes(ordered));
+  sliceStats.wallMs = Math.round(performance.now() - sliceT0);
+  sliceStats.tileSize = built.tileSize;
+  sliceStats.format = native ? "R8" : "RGBA8";
+  try { globalThis.__alphaMaskSliceStats = sliceStats; } catch (_) {}
+  const tex = new THREE.DataArrayTexture(
+    built.alphaArrayBytes,
+    built.tileSize,
+    built.tileSize,
+    built.depth
+  );
+  tex.format = native ? THREE.RedFormat : THREE.RGBAFormat;
+  tex.type = THREE.UnsignedByteType;
+  // Masks are weight data, NOT colour — keep them linear (NoColorSpace)
+  // so the sRGB decode three.js applies to the atlas doesn't distort the
+  // blend weight. RepeatWrapping is irrelevant (UVs stay in-cell) but
+  // ClampToEdge avoids any wrap artefact at the rotated mask edges.
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  // 2026-08-02 (?maskMips, DEFAULT ON) — the masks USED to ship with
+  // `minFilter = LinearFilter; generateMipmaps = false` on the reasoning
+  // "a mask is sampled 1:1 per cell". That holds under the camera and is
+  // false everywhere else: a 24 m cell covers a handful of pixels past
+  // ~200 m, so a 256² mask was being point-ish sampled far below its
+  // Nyquist rate. The result is exactly the artefact the user reported —
+  // distant terrain-type borders snapping to hard, hand-drawn-looking
+  // lines that crawl as the camera moves. Mips + anisotropy make the
+  // border resolve to its true area coverage at distance while leaving
+  // mip 0 (i.e. everything near the camera) bit-identical.
+  if (readMaskMipsFlag()) {
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.generateMipmaps = true;
+    tex.anisotropy = getAdapterMaxAnisotropy();
+  } else {
+    tex.minFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+  }
+  tex.needsUpdate = true;
+  return { alphaArray: tex, count: built.depth };
 }
 
 /**
@@ -5332,14 +5576,42 @@ export async function resolveTerrainRingOpts(
   const waterSurfaceCodeMask = computeCodeBitmask(TERRAIN_WATER_SURFACE_CODES);
   const lavaCodeMask = computeCodeBitmask(TERRAIN_LAVA_CODES);
 
-  // Atlas + road textures. Built from `fetch_terrain_textures()` when
-  // the caller didn't pass a previously-baked pair. The lazy LB-entry
-  // path (added in Objective 5/6) will pass the previously-baked
-  // textures here so we don't redo the bake work.
-  let atlasTexture = existing?.atlasTexture ?? null;
-  let roadTexture = existing?.roadTexture ?? null;
-  let roadCanvas = existing?.roadCanvas ?? null;
-  if (!atlasTexture) {
+  // Previews, the asset warm-up and urgent landblocks can all enter before
+  // the first ring resolves. Share the final atlas + road pair, including
+  // the RGBA8 fallback (132 MiB at 1024²). The centre, LOD and optional
+  // detail settings below still belong to each caller.
+  // Once the base request has started, the palette, flow and DAT bundles
+  // can start independently. Even a caller bringing its own base needs
+  // the same auxiliaries. Flow must be ready before vertex textures bake.
+  const detailTexMode = readTerrainDetailTexMode();
+  const [base, palette, baseTilingLut, detailTexState, texMergeState] = await Promise.all([
+    existing?.atlasTexture ? existing : sharedBaseTextures(),
+    loadTerrainPaletteLut().catch(() => null),
+    optionalTerrainAsset(scene3d, "terrainBaseTilingLut", wasmExports.fetch_terrain_base_tex_tiling,
+      () => loadBaseTiling(wasmExports)),
+    detailTexMode === "off" ? null : optionalTerrainAsset(
+      scene3d, "terrainDetailTexState", wasmExports.fetch_terrain_detail_textures,
+      () => loadTerrainDetail(wasmExports, detailTexMode)),
+    !readTexMergeFlag() ? null : optionalTerrainAsset(
+      scene3d, "texMergeAlphaState", wasmExports.fetch_terrain_alpha_masks,
+      () => loadTerrainMasks(wasmExports)),
+    WATER_FLOW_ON && loadWaterFlowTable().catch(() => null),
+  ]);
+  const { atlasTexture, roadTexture = null, roadCanvas = null } = base;
+  const terrainPaletteTexture = palette?.texture ?? null;
+
+  async function sharedBaseTextures() {
+    const pending = scene3d.terrainBasePromise ??= buildBaseTextures();
+    try {
+      return await pending;
+    } catch (err) {
+      if (scene3d.terrainBasePromise === pending) delete scene3d.terrainBasePromise;
+      throw err;
+    }
+  }
+
+  async function buildBaseTextures() {
+    let atlasTexture = null, roadTexture = null, roadCanvas = null;
     // ?terrainBc7 (DEFAULT ON 2026-08-04; =off escape) — retail-derived BC7
     // atlas arm. Resolved
     // FIRST because it is mutually exclusive with the CC0 arm below: both write
@@ -5385,12 +5657,6 @@ export async function resolveTerrainRingOpts(
     let built = null;
     if (bc7Active) {
       roadCanvas = await fetchRoadCanvasOnly(wasmExports);
-    } else {
-      const terrainTextures = await wasmExports.fetch_terrain_textures();
-      built = buildTerrainAtlasArrayBytes(terrainTextures);
-      roadCanvas = built.roadCanvas;
-    }
-    if (bc7Active) {
       // The nra array is derived from the SAME retail albedo (normal XY,
       // roughness, AO), so uPbrEnabled can stay on with everything registered.
       // If the nra channel failed to load we deliberately leave the PBR gate
@@ -5399,42 +5665,38 @@ export async function resolveTerrainRingOpts(
       scene3d.pbrTerrainState = bc7Atlas.nraTexture
         ? { nraTex: bc7Atlas.nraTexture, applied: 33, bc7: true }
         : null;
-    }
-
-    // T2 (?pbrTerrain=on) — curated CC0 layer set. Loaded once per session
-    // and cached on scene3d (the lazy LB-entry path reuses atlasTexture AND
-    // this state). Albedo overrides are written into the atlas bytes BEFORE
-    // the DataArrayTexture upload so every blend path (bilinear / winner /
-    // texMerge / road slots) uses the new colour with zero shader changes;
-    // uncurated layers (water ×6, olthoi) keep their retail bytes. Load
-    // failure → null state → uPbrEnabled 0 → retail render, no-op.
-    if (!bc7Active && readPbrTerrainFlag() && !scene3d.pbrTerrainState) {
-      // 2026-08-03 — promise memo, same concurrent-bake dedupe as bc7 above
-      // (assets/pbr_terrain is up to 162 MB on disk; N× fetches were possible).
-      // The post-await re-check keeps the overrides/NRA build single-shot.
-      scene3d.pbrTerrainPromise ??= loadPbrTerrainAtlasSet({
-        tileSize: built.tileSize,
-      });
-      try {
-        const pbrSet = await scene3d.pbrTerrainPromise;
-        if (pbrSet && !scene3d.pbrTerrainState) {
-          const applied = applyPbrColorOverrides(
-            built.atlasArrayBytes,
-            built.tileSize,
-            pbrSet
-          );
+    } else {
+      // The manifest tells us whether we actually have any high-resolution
+      // sources. Load in parallel with the DAT tiles and decide the atlas
+      // size once. A missing pack leaves all retail layers intact.
+      const wantPbr = readPbrTerrainFlag();
+      if (wantPbr) {
+        scene3d.pbrTerrainPromise ??= loadPbrTerrainAtlasSet().catch(e => {
+          // eslint-disable-next-line no-console
+          console.warn("[pbr-terrain] load failed (retail render):", e);
+          return null;
+        });
+      }
+      const [terrainTextures, pbrSet] = await Promise.all([
+        wasmExports.fetch_terrain_textures(),
+        wantPbr ? scene3d.pbrTerrainPromise : null,
+      ]);
+      built = buildTerrainAtlasArrayBytes(terrainTextures, pbrSet);
+      roadCanvas = built.roadCanvas;
+      if (pbrSet && !scene3d.pbrTerrainState) {
+        try {
           const nraTex = buildPbrNraTexture(pbrSet);
-          scene3d.pbrTerrainState = { nraTex, applied };
+          scene3d.pbrTerrainState = { nraTex, applied: built.applied };
           // eslint-disable-next-line no-console
           console.log(
-            `[pbr-terrain] ${applied} CC0 albedo layers applied, ` +
+            `[pbr-terrain] ${built.applied} CC0 albedo layers applied, ` +
               `normal+AO array ${pbrSet.tileSize}px × 33`
           );
+        } catch (e) {
+          // eslint-disable-next-line no-console
+          console.warn("[pbr-terrain] NRA build failed:", e);
+          scene3d.pbrTerrainState = null;
         }
-      } catch (e) {
-        // eslint-disable-next-line no-console
-        console.warn("[pbr-terrain] load failed (retail render):", e);
-        scene3d.pbrTerrainState = null;
       }
     }
 
@@ -5488,8 +5750,10 @@ export async function resolveTerrainRingOpts(
       // shader's bilinear-on-control corner blend (same colour-space
       // contract the prior CanvasTexture path had).
       atlasTexture.colorSpace = THREE.SRGBColorSpace;
-      atlasTexture.wrapS = THREE.ClampToEdgeWrapping;
-      atlasTexture.wrapT = THREE.ClampToEdgeWrapping;
+      // Linear filtering must include taps on the other side of a
+      // repeated tile. Clamping produced a sharp line every 12 m.
+      atlasTexture.wrapS = THREE.RepeatWrapping;
+      atlasTexture.wrapT = THREE.RepeatWrapping;
       atlasTexture.magFilter = THREE.LinearFilter;
       atlasTexture.minFilter = THREE.LinearMipmapLinearFilter;
       atlasTexture.generateMipmaps = true;
@@ -5513,6 +5777,7 @@ export async function resolveTerrainRingOpts(
       roadTexture.flipY = false;
       roadTexture.needsUpdate = true;
     }
+    return { atlasTexture, roadTexture, roadCanvas };
   }
 
   // world-expand step 1 Objective 7 — distance-keyed subdivision LOD
@@ -5526,246 +5791,6 @@ export async function resolveTerrainRingOpts(
     typeof scene3d?.initialCentreLbKey === "number"
       ? scene3d.initialCentreLbKey
       : null;
-
-  // Wave 2.A — terrain palette LUT. Memoised loadTerrainPaletteLut()
-  // returns a cached `{ texture, rgba }` after the first session-wide
-  // fetch + DataTexture upload, so subsequent ring rebuilds re-use
-  // the same texture. Null on fetch failure → uTerrainPaletteEnabled
-  // falls back to 0 and the atlas-only path renders unchanged.
-  let terrainPaletteTexture = null;
-  try {
-    const paletteLut = await loadTerrainPaletteLut();
-    if (paletteLut?.texture) terrainPaletteTexture = paletteLut.texture;
-  } catch (_) {
-    // Already logged inside the loader; suppress to keep the boot path
-    // resilient.
-  }
-
-  // 2026-10-19 — ?waterFlow: the offline flow table (data/water_flow.bin,
-  // ~210 KB, memoised session-wide) must be resident before the first LB
-  // writes its vertex-types texture. Fail-soft: null = still water everywhere.
-  if (WATER_FLOW_ON) {
-    try {
-      await loadWaterFlowTable();
-    } catch (_) {
-      // Already logged inside the loader.
-    }
-  }
-
-  // T1 (2026-05-29) — base terrain tex_tiling LUT (DEFAULT-ON, fail-soft).
-  // Retail TerrainTex.tex_tiling == 2 for all 33 types; atlasUvFor applies it
-  // as fract(cellUv * tiling) so each base tile shows the retail 2×2 spatial
-  // replication TexMerge::TileCSI bakes (acclient.c:365513) instead of one
-  // ~2×-too-large copy. LB-independent → fetched once + cached on scene3d
-  // (like the detail/palette LUTs). Missing export or fetch failure → null →
-  // the BASE_TEX_TILING_FALLBACK (now all 2, the verified retail value) binds,
-  // so a fetch failure still renders at the correct 2× tiling.
-  let baseTilingLut = scene3d.terrainBaseTilingLut ?? null;
-  if (
-    !baseTilingLut &&
-    typeof wasmExports.fetch_terrain_base_tex_tiling === "function"
-  ) {
-    try {
-      const lut = await wasmExports.fetch_terrain_base_tex_tiling();
-      // Uint32Array(33) → plain number array for the GLSL int[33] uniform.
-      const arr = Array.from(lut);
-      if (arr.length === 33) {
-        baseTilingLut = arr;
-        scene3d.terrainBaseTilingLut = baseTilingLut;
-      }
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.warn("[terrain] fetch_terrain_base_tex_tiling failed:", e);
-      baseTilingLut = null; // → fallback (1×) below
-    }
-  }
-
-  // T7 — terrain detail-diffuse array + per-code LUTs (opt-in
-  // `?terrainDetailTex=on`). Built once per session and cached on scene3d
-  // (like the detail-NORMAL array), so ring rebuilds and lazy LB adds
-  // re-use the same DataArrayTexture — that's why it lives OUTSIDE the
-  // `if (!atlasTexture)` block (the lazy path reuses the atlas but still
-  // wants the detail uniforms). Flag off, fetch missing, or build failure
-  // → null state → `uDetailTexEnabled` 0 → shader branch skipped (no-op).
-  // 2026-07-02 (rev 2, decomp-grounded) — RETAIL GLOBAL DETAIL is the
-  // default. Retail DID ship a terrain detail texture, but NOT per-type:
-  // LScape::GenerateDetailSurface(n) only ever reads TerrainDesc[0..3] as
-  // CATEGORY entries (0=landscape, 1=building, 2=environment, 3=object) —
-  // ONE detail texture + tiling for the whole landscape (on retail Dereth:
-  // TerrainDesc[0].detail_tex_gid = 0x05001786, detail_tex_tiling = 4;
-  // detail UV = cell UV x tiling per D3DPolyRender::SetDetailTiling). The
-  // per-TYPE detail fields in the DAT are packed but never consumed
-  // per-type by the shipped client (same fate as min/max_vert_bright —
-  // dead data, Pack/UnPack only, both 2011 + 2013 decomps).
-  //
-  // The earlier per-code default-on (2026-06-09) FAILED its 1070 eye-test
-  // today: per-code switching stamps pale razor-edged multi-cell blocks at
-  // type boundaries. The retail-global mode cannot produce those by
-  // construction (same texture everywhere). ?terrainDetailTex=percode
-  // keeps the modern per-type variant for A/B; =off kills the layer.
-  const detailTexMode = readTerrainDetailTexMode();
-  const detailTexFlag = detailTexMode !== "off";
-  let detailTexState = scene3d.terrainDetailTexState ?? null;
-  if (
-    detailTexFlag &&
-    !detailTexState &&
-    typeof wasmExports.fetch_terrain_detail_textures === "function"
-  ) {
-    try {
-      const bundle = await wasmExports.fetch_terrain_detail_textures();
-      const slices = bundle.takeSlices();
-      // Uint32Array(33) → plain number arrays for the GLSL int[] uniforms.
-      const codeToSlice = Array.from(bundle.codeToSlice());
-      const codeTiling = Array.from(bundle.codeTiling());
-      if (typeof bundle.free === "function") bundle.free();
-
-      // Retail-global mode (default; see the detailTexMode comment above):
-      // every code renders TerrainDesc[0]'s landscape detail slice at its
-      // authored tiling — one texture, one frequency, world-wide, exactly
-      // LScape::GenerateDetailSurface(0). baseScale 1.0 = retail's
-      // detail-UV = cellUV x tiling (tiling 4 → 6 m period).
-      // 2026-07-02 rev 3 — retail OP is an alpha CROSSFADE, not a modulate
-      // (crossfade: true → uDetailTexCrossfade; see the shader comment):
-      // blend weight = tile alpha (~0.21 authored) × linear 10→50 m fade.
-      // strength stays 1.0 = "authored weight, unscaled".
-      let detailBaseScale = DEFAULT_DETAIL_TEX_BASE_SCALE;
-      let detailStrength = DEFAULT_DETAIL_TEX_STRENGTH;
-      let detailFadeStart = DEFAULT_DETAIL_TEX_FADE_START;
-      let detailFadeEnd = DEFAULT_DETAIL_TEX_FADE_END;
-      let detailCrossfade = false;
-      if (detailTexMode !== "percode" && codeToSlice[0] !== 255) {
-        const s0 = codeToSlice[0];
-        const t0 = codeTiling[0];
-        for (let i = 0; i < codeToSlice.length; i++) {
-          codeToSlice[i] = TERRAIN_WATER_SURFACE_CODES.has(i) ? 255 : s0;
-          codeTiling[i] = t0;
-        }
-        detailBaseScale = 1.0;
-        detailStrength = 1.0;
-        detailFadeStart = RETAIL_DETAIL_TEX_FADE_START;
-        detailFadeEnd = RETAIL_DETAIL_TEX_FADE_END;
-        detailCrossfade = true;
-      }
-
-      const built = buildTerrainDetailArrayBytes(slices);
-      const tex = new THREE.DataArrayTexture(
-        built.detailArrayBytes,
-        built.tileSize,
-        built.tileSize,
-        built.depth
-      );
-      tex.format = THREE.RGBAFormat;
-      tex.type = THREE.UnsignedByteType;
-      // sRGB to match the base atlas colour-space contract (the detail
-      // texel is multiplied with the linearised atlas colour in-shader).
-      tex.colorSpace = THREE.SRGBColorSpace;
-      // RepeatWrapping (unlike the ClampToEdge base atlas): the detail tile
-      // is *meant* to tile at sub-metre frequency across each cell.
-      tex.wrapS = THREE.RepeatWrapping;
-      tex.wrapT = THREE.RepeatWrapping;
-      tex.magFilter = THREE.LinearFilter;
-      tex.minFilter = THREE.LinearMipmapLinearFilter;
-      tex.generateMipmaps = true;
-      tex.anisotropy = getAdapterMaxAnisotropy();
-      tex.needsUpdate = true;
-
-      detailTexState = {
-        array: tex,
-        codeToSlice, // length 33, 255 = no detail
-        codeTiling, // length 33
-        sliceCount: built.depth,
-        baseScale: detailBaseScale,
-        strength: detailStrength,
-        fadeStart: detailFadeStart,
-        fadeEnd: detailFadeEnd,
-        crossfade: detailCrossfade,
-      };
-      scene3d.terrainDetailTexState = detailTexState;
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.warn("[terrain] fetch_terrain_detail_textures failed:", e);
-      detailTexState = null;
-    }
-  }
-
-  // T1 — TexMerge alpha-mask array (opt-in `?texMerge=on`). Built once per
-  // session + cached on scene3d (the 8 retail masks are LB-independent). The
-  // ORDER matters: [corner0..3, side0, road0..2] so the array layer index
-  // equals the `alpha_index` the Rust selection core emits. Off / fetch
-  // failure → null → `uTexMergeEnabled` 0 → the bilinear path runs unchanged.
-  const texMergeFlag = readTexMergeFlag();
-  let texMergeState = scene3d.texMergeAlphaState ?? null;
-  if (
-    texMergeFlag &&
-    !texMergeState &&
-    typeof wasmExports.fetch_terrain_alpha_masks === "function"
-  ) {
-    // 2026-08-03 — promise memo: cap-exempt urgent bakes can enter this
-    // resolve concurrently, and the state only lands after the await, so
-    // each used to run its own fetch + mask-array build. Share one.
-    scene3d.texMergeAlphaPromise ??= (async () => {
-      const bundle = await wasmExports.fetch_terrain_alpha_masks();
-      const corner = bundle.takeCorner();
-      const side = bundle.takeSide();
-      const road = bundle.takeRoad();
-      if (typeof bundle.free === "function") bundle.free();
-      // [corner0..3, side0, road0..2] — matches alpha_index conventions.
-      const ordered = [...corner, ...side, ...road];
-      // ?alphaMaskSlice (default on): one layer per task instead of one
-      // ~273 ms task (1070, inside the academy record walk). Byte-identical.
-      const sliceStats = { sliced: readAlphaMaskSliceFlag(), layersMs: [], wallMs: 0 };
-      const sliceT0 = performance.now();
-      const built = sliceStats.sliced
-        ? await buildAlphaMaskArrayBytesAsync(ordered, { onLayer: (i, ms) => { sliceStats.layersMs[i] = Math.round(ms * 10) / 10; } })
-        : buildAlphaMaskArrayBytes(ordered);
-      sliceStats.wallMs = Math.round(performance.now() - sliceT0);
-      try { globalThis.__alphaMaskSliceStats = sliceStats; } catch (_) {}
-      const tex = new THREE.DataArrayTexture(
-        built.alphaArrayBytes,
-        built.tileSize,
-        built.tileSize,
-        built.depth
-      );
-      tex.format = THREE.RGBAFormat;
-      tex.type = THREE.UnsignedByteType;
-      // Masks are weight data, NOT colour — keep them linear (NoColorSpace)
-      // so the sRGB decode three.js applies to the atlas doesn't distort the
-      // blend weight. RepeatWrapping is irrelevant (UVs stay in-cell) but
-      // ClampToEdge avoids any wrap artefact at the rotated mask edges.
-      tex.colorSpace = THREE.NoColorSpace;
-      tex.wrapS = THREE.ClampToEdgeWrapping;
-      tex.wrapT = THREE.ClampToEdgeWrapping;
-      tex.magFilter = THREE.LinearFilter;
-      // 2026-08-02 (?maskMips, DEFAULT ON) — the masks USED to ship with
-      // `minFilter = LinearFilter; generateMipmaps = false` on the reasoning
-      // "a mask is sampled 1:1 per cell". That holds under the camera and is
-      // false everywhere else: a 24 m cell covers a handful of pixels past
-      // ~200 m, so a 256² mask was being point-ish sampled far below its
-      // Nyquist rate. The result is exactly the artefact the user reported —
-      // distant terrain-type borders snapping to hard, hand-drawn-looking
-      // lines that crawl as the camera moves. Mips + anisotropy make the
-      // border resolve to its true area coverage at distance while leaving
-      // mip 0 (i.e. everything near the camera) bit-identical.
-      if (readMaskMipsFlag()) {
-        tex.minFilter = THREE.LinearMipmapLinearFilter;
-        tex.generateMipmaps = true;
-        tex.anisotropy = getAdapterMaxAnisotropy();
-      } else {
-        tex.minFilter = THREE.LinearFilter;
-        tex.generateMipmaps = false;
-      }
-      tex.needsUpdate = true;
-      return { alphaArray: tex, count: built.depth };
-    })();
-    try {
-      texMergeState = await scene3d.texMergeAlphaPromise;
-      scene3d.texMergeAlphaState = texMergeState;
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.warn("[terrain] fetch_terrain_alpha_masks failed:", e);
-      texMergeState = null;
-    }
-  }
 
   // 2026-08-02 — FAR MACRO array (?terrainMacro, DEFAULT ON). One session-wide
   // load, cached on scene3d like every other ring texture. `undefined` means
@@ -6410,15 +6435,16 @@ function readRoadPaintLegacyFlag() {
   }
 }
 
-// `?alphaMaskSlice` (2026-10-09, default on, `off|0|false|no` escape): build
-// the TexMerge alpha-mask array one layer per task (adapter.js
-// buildAlphaMaskArrayBytesAsync). Diag `__alphaMaskSliceStats`.
+// An explicit ?alphaMaskSlice preserves the old 256² RGBA canvas paths
+// for A/B checks. Otherwise prefer R8 and slice any resize fallback.
 function readAlphaMaskSliceFlag() {
   try {
-    const v = (new URLSearchParams(globalThis.location?.search || "").get("alphaMaskSlice") || "").toLowerCase();
+    const value = new URLSearchParams(globalThis.location?.search || "").get("alphaMaskSlice");
+    if (value == null) return null;
+    const v = value.toLowerCase();
     return !(v === "off" || v === "0" || v === "false" || v === "no");
   } catch (_) {
-    return true;
+    return null;
   }
 }
 
@@ -7295,6 +7321,7 @@ export async function bakeTerrainForLandblock(
       uIblEnabled: { value: 0.0 },
       uEnvIntensity: { value: 1.0 },
       uWaterEnvEnabled: { value: opts.waterEnvEnabled ? 1.0 : 0.0 },
+      ...(scene3d?.waterPassMask ? { uWaterPassMask: scene3d.waterPassMask } : {}),
       // 2026-10-08 — far harmonize (?farHarmonize, default 1.0).
       uFarHarmonize: { value: Number.isFinite(opts.farHarmonize) ? opts.farHarmonize : FAR_HARMONIZE_DEFAULT },
       uFarHarmonizeStart: { value: FAR_HARMONIZE_START_M },
@@ -7738,6 +7765,7 @@ export async function bakeTerrainForLandblock(
       uCloudShadowEnabled: { value: 0.0 },
       uCloudShadowMap: { value: null },
       uCloudShadowMatrix0: { value: new THREE.Matrix4() },
+      ...terrainCloudCascades(scene3d),
       uCloudShadowStrength: { value: 2.0 },
       // Initial sun direction = the prior hardcoded literal so the
       // pre-populator fallback matches old behavior exactly.
@@ -7756,62 +7784,61 @@ export async function bakeTerrainForLandblock(
       uAcSunColor: { value: new THREE.Color(1, 1, 1) },
       uAcAmbColor: { value: new THREE.Color(1, 1, 1) },
       uAcAmbLevel: { value: 0.2 },
-      // CSM-on-terrain. Mirrors materials.js's MeshStandardMaterial
-      // patch. Texture refs + matrices refreshed each frame by
-      // csm.refreshCsmUniforms once the material is registered on
-      // csmState.patchedMaterials below. uCsmEnabled stays 0.0 when
-      // csmState is absent (low/mid quality presets, ?shadows=off);
-      // shader branch around the sampling cost.
+      // Each terrain receiver keeps its own enable switch. All other CSM
+      // slots are shared within the scene, including the ground bias.
       uCsmEnabled: {
-        value: scene3d?.csmState ? 1.0 : 0.0,
+        value: scene3d?.csmState || scene3d?.singleShadow ? 1.0 : 0.0,
       },
-      uCsmShadowMap0: {
-        value: scene3d?.csmState?.lights?.[0]?.shadow?.map?.depthTexture ?? scene3d?.csmState?.uniforms?.uCsmShadowMap0?.value ?? null,
-      },
-      uCsmShadowMap1: {
-        value: scene3d?.csmState?.lights?.[1]?.shadow?.map?.depthTexture ?? scene3d?.csmState?.uniforms?.uCsmShadowMap1?.value ?? null,
-      },
-      uCsmShadowMap2: {
-        value: scene3d?.csmState?.lights?.[2]?.shadow?.map?.depthTexture ?? scene3d?.csmState?.uniforms?.uCsmShadowMap2?.value ?? null,
-      },
-      uCsmMatrix0: {
-        value: scene3d?.csmState?.lights?.[0]?.shadow?.matrix?.clone() ?? new THREE.Matrix4(),
-      },
-      uCsmMatrix1: {
-        value: scene3d?.csmState?.lights?.[1]?.shadow?.matrix?.clone() ?? new THREE.Matrix4(),
-      },
-      uCsmMatrix2: {
-        value: scene3d?.csmState?.lights?.[2]?.shadow?.matrix?.clone() ?? new THREE.Matrix4(),
-      },
-      uCsmSplits: {
-        value: new THREE.Vector2(
-          scene3d?.csmState?.splits?.[0] ?? 30,
-          scene3d?.csmState?.splits?.[1] ?? 100,
-        ),
-      },
-      uCsmFar: {
-        value: scene3d?.csmState?.splits?.[2] ?? 300,
-      },
-      uCsmBlend: {
-        value: scene3d?.csmState?.blendFrac ?? 0.1,
-      },
-      // shadows-restore-1 — cascade selection by distance (1, ?csmStable) or
-      // view depth (0); refreshCsmUniforms keeps it current.
-      uCsmSelDist: {
-        value: scene3d?.csmState?.stable === true ? 1 : 0,
-      },
-      // shadows-restore-5 — time-of-day strength (lighting.js) + full-shadow
-      // darkness; refreshCsmUniforms keeps both current. Only declared in the
-      // GLSL under HB_TERRAIN_CSM, so inert without CSM.
-      uCsmStrength: {
-        value: Number.isFinite(scene3d?.csmState?.strength) ? scene3d.csmState.strength : 1,
-      },
-      uCsmShade: {
-        value: Number.isFinite(scene3d?.csmState?.shade) ? scene3d.csmState.shade : 0.55,
-      },
+      ...(scene3d?.csmState?.terrainUniforms ?? scene3d?.singleShadow?.terrainUniforms ?? {
+        uCsmShadowMap0: {
+          value: scene3d?.csmState?.lights?.[0]?.shadow?.map?.depthTexture ?? scene3d?.csmState?.uniforms?.uCsmShadowMap0?.value ?? null,
+        },
+        uCsmShadowMap1: {
+          value: scene3d?.csmState?.lights?.[1]?.shadow?.map?.depthTexture ?? scene3d?.csmState?.uniforms?.uCsmShadowMap1?.value ?? null,
+        },
+        uCsmShadowMap2: {
+          value: scene3d?.csmState?.lights?.[2]?.shadow?.map?.depthTexture ?? scene3d?.csmState?.uniforms?.uCsmShadowMap2?.value ?? null,
+        },
+        uCsmMatrix0: {
+          value: scene3d?.csmState?.lights?.[0]?.shadow?.matrix?.clone() ?? new THREE.Matrix4(),
+        },
+        uCsmMatrix1: {
+          value: scene3d?.csmState?.lights?.[1]?.shadow?.matrix?.clone() ?? new THREE.Matrix4(),
+        },
+        uCsmMatrix2: {
+          value: scene3d?.csmState?.lights?.[2]?.shadow?.matrix?.clone() ?? new THREE.Matrix4(),
+        },
+        uCsmSplits: {
+          value: new THREE.Vector2(
+            scene3d?.csmState?.splits?.[0] ?? 30,
+            scene3d?.csmState?.splits?.[1] ?? 100,
+          ),
+        },
+        uCsmFar: {
+          value: scene3d?.csmState?.splits?.[2] ?? 300,
+        },
+        uCsmBlend: {
+          value: scene3d?.csmState?.blendFrac ?? 0.1,
+        },
+        // shadows-restore-1 — cascade selection by distance (1, ?csmStable) or
+        // view depth (0); refreshCsmUniforms keeps it current.
+        uCsmSelDist: {
+          value: scene3d?.csmState?.stable === true ? 1 : 0,
+        },
+        // shadows-restore-5 — time-of-day strength (lighting.js) + full-shadow
+        // darkness; refreshCsmUniforms keeps both current. Only declared in the
+        // GLSL under HB_TERRAIN_CSM, so inert without CSM.
+        uCsmStrength: {
+          value: Number.isFinite(scene3d?.csmState?.strength) ? scene3d.csmState.strength : 1,
+        },
+        uCsmShade: {
+          value: Number.isFinite(scene3d?.csmState?.shade) ? scene3d.csmState.shade : 0.55,
+        },
+      }),
       // FAR COMPOSITE RING — 0.0 in every shipped frame. Only the far ring's
       // cloned scratch material ever sets this to 1.0 (see far_terrain.js).
       uBakeAlbedo: { value: 0.0 },
+      uTerrainHorizon: { value: TERRAIN_HORIZON_ON ? 1.0 : 0.0 },
       // Tier-1 terrainLights (scene3d/vfx/fx_lights.js) — shared BY IDENTITY
       // across every terrain material; fx_lights.feedTerrainFxLights rewrites
       // the values each frame from the light pool's nearest lit slots.
@@ -7842,10 +7869,9 @@ export async function bakeTerrainForLandblock(
     // byte-identically to the pre-fix program and only the dead declarations
     // (4 units on a mid-tier / no-CSM session: 18 -> 14) go away.
     defines: {
-      ...(scene3d?.csmState ? { HB_TERRAIN_CSM: "" } : {}),
-      // shadows-restore-5 (?csmDirectOnly, csm.js header): the cast shadow
-      // shades the retail Gouraud SUN term only. Fixed per csmState (per session).
-      ...(scene3d?.csmState?.directOnly === true ? { HB_TERRAIN_CSM_DIRECT: "" } : {}),
+      ...(TERRAIN_HORIZON_ON ? { HB_TERRAIN_HORIZON: "" } : {}),
+      ...(scene3d?.waterPassMask ? { HB_TERRAIN_WATER_PASS: "" } : {}),
+      ...terrainShadowDefines(scene3d),
       ...(terrainTrailEnabled() ? { HB_TERRAIN_TRAIL_MAP: "" } : {}),
     },
     // S1 — participate in scene.fog exactly as statics do. `false` (or a null
@@ -7877,14 +7903,8 @@ export async function bakeTerrainForLandblock(
     scene3d.terrainMaterials.push(material);
   }
 
-  // CSM-on-terrain — register the material on csmState.patchedMaterials
-  // so csm.refreshCsmUniforms walks it each frame and pushes fresh
-  // shadow.matrix + shadow.map.texture refs onto our uniforms. Mirrors
-  // materials.js's MeshStandardMaterial patch but for our raw GLSL3
-  // shader. `csmShaderUniforms = material.uniforms` works because
-  // ShaderMaterial's uniforms ARE the shader's uniforms (no
-  // onBeforeCompile copy). Skipped in wire-agent (no CSM, no shader).
-  if (!scene3d.wireframeMode && scene3d.csmState?.patchedMaterials) {
+  // Only legacy CSM states need an individual update for every material.
+  if (!scene3d.wireframeMode && !scene3d.csmState?.terrainUniforms && scene3d.csmState?.patchedMaterials) {
     material.userData = {
       ...(material.userData || {}),
       csmShaderUniforms: material.uniforms,
@@ -7978,6 +7998,10 @@ export async function bakeTerrainForLandblock(
     waterSurfaceCodeMask: opts.waterSurfaceCodeMask,
     lavaCodeMask: opts.lavaCodeMask,
   };
+
+  if (TERRAIN_HORIZON_ON && !scene3d.wireframeMode) {
+    trackTerrainHorizon(scene3d.terrainGroup, lbMesh.userData, refreshTerrainBatchStrip);
+  }
 
   // ?terrainBatch (2026-07-02, default OFF) — fold this LB's draw into the
   // shared cross-LB BatchedMesh (scene3d/terrain_batch.js). The absorber is

@@ -277,10 +277,10 @@ console.log("-- G8 ?aerialSun --------------------------------------------------
     lib.syncAerialSun(ap, { skyMaterial: { sunDirection: new THREE.Vector3() } }) === false && ap.sunDirection.equals(keep));
   check("null sky is a no-op", lib.syncAerialSun(ap, null) === false);
   check("preFrameSkySync takes the sky and syncs when the flag is on",
-    /preFrameSkySync\(skyDome, mainCamera, atmosphereSky = null\)/.test(PIPE) &&
+    /preFrameSkySync\(skyDome, mainCamera, atmosphereSky = null, flightFog = null\)/.test(PIPE) &&
     /if \(aerialSunOn && atmosphereSky\) syncAerialSun\(aerialPerspective, atmosphereSky\);/.test(PIPE));
-  check("index.js passes liveScene3dRef.atmosphereSky",
-    /preFrameSkySync\(\s*liveScene3dRef\?\.skyDome,\s*activeCam,\s*liveScene3dRef\?\.atmosphereSky/.test(IDX));
+  check("index.js passes the sky and flight fog for the active camera",
+    /preFrameSkySync\(\s*liveScene3dRef\?\.skyDome,\s*activeCam,\s*liveScene3dRef\?\.atmosphereSky,\s*liveScene3dRef\?\._flightFogOverride\s*\)/.test(IDX));
 }
 
 console.log(`\nsky glow + aerial sun: ${passed} passed, ${failed} failed`);

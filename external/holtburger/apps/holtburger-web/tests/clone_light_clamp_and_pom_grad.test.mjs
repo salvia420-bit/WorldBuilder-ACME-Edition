@@ -29,6 +29,8 @@ import {
   _reinstallCloneLightClamp,
 } from "../scene3d/materials.js";
 import { setupCsm } from "../scene3d/csm.js";
+import { patchRetailLightPars } from "../scene3d/light_loops.js";
+import { lightUboChunkText } from "../scene3d/uniform_bind_patch.js";
 
 console.log("================================================================================");
 console.log("Area 4 Verification: Clone Parity, POM textureGrad, & Depth-Bias Consolidation");
@@ -80,6 +82,36 @@ dummyHgt.needsUpdate = true;
 // PART 1: Derived Material Clone Parity (lightClampRetail + CSM)
 // ============================================================================
 console.log("-- Part 1: Derived Material Clone Parity (lightClampRetail + CSM) -------------");
+
+test("Bounded falloff and peak limiting reach both r184 light paths, before or after UBO installation", () => {
+  const stock = THREE.ShaderChunk.lights_pars_begin;
+  const patched = patchRetailLightPars(stock);
+  assert.match(patched, /if \( cutoffDistance > 0\.0 \) return saturate\( 1\.0 - lightDistance \/ cutoffDistance \);/);
+  assert.ok(patched.indexOf("return saturate( 1.0 - lightDistance") < patched.indexOf("float distanceFalloff"));
+  assert.ok(patched.includes("pow( lightDistance, decayExponent )"), "keep physical unbounded falloff");
+  for (const source of ["pointLight", "spotLight"]) {
+    const scaled = patched.indexOf("light.color *= getDistanceAttenuation( lightDistance, " + source);
+    const limited = patched.indexOf("if ( " + source + ".distance > 0.0 ) light.color = hbAcBoundedLight");
+    assert.ok(scaled >= 0 && limited > scaled && limited < patched.indexOf("light.visible =", scaled), source);
+  }
+  assert.equal(patched.match(/hbAcBoundedLight\(/g).length, 3);
+  assert.equal(patchRetailLightPars(patched), patched, "idempotent on the material compile path");
+  assert.equal(lightUboChunkText(patched), patchRetailLightPars(lightUboChunkText(stock)));
+  const material = new THREE.MeshStandardMaterial();
+  installRetailLightClamp(material);
+  assert.ok(compileMaterial(material).fragmentShader.includes(patched));
+});
+
+test("The light patch ignores comment drift and keeps the complete stock response on a missing hook", () => {
+  const stock = THREE.ShaderChunk.lights_pars_begin;
+  const comment = stock.replace("float distanceFalloff", "// changed upstream\n\tfloat distanceFalloff");
+  assert.ok(patchRetailLightPars(comment).includes("hbAcBoundedLight"));
+  for (const token of ["float getDistanceAttenuation", "pointLight.decay", "spotLight.decay"]) {
+    const changed = stock.replace(token, "unknown");
+    assert.notEqual(stock, changed);
+    assert.equal(patchRetailLightPars(changed), changed);
+  }
+});
 
 test("Export installRetailLightClamp exists as alias to installLightClampShaderPatch", () => {
   assert.equal(typeof installRetailLightClamp, "function", "installRetailLightClamp is a function");

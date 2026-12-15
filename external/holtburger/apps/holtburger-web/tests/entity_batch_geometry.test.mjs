@@ -84,6 +84,43 @@ await check("2. one entry for two rigs of one key; a one-float difference is a s
   assert.equal(w.drawsOf().length, 21);
 });
 
+await check("posed bounds contain every part before upload and stay independent across shared rigs", async () => {
+  const w = await R.world(true);
+  const a = await w.spawn(0x50000914);
+  const b = await w.spawn(0x50000915, 11, 10, 0);
+  w.settle();
+  const batch = a._hbBatch, mesh = batch.mesh;
+  assert.equal(batch.entry, b._hbBatch.entry);
+  const other = b._hbBatch.mesh.boundingSphere.clone();
+  const part = a.parts[batch.plan.batch[0].part];
+  assert.ok(mesh.boundingSphere.radius < mesh.geometry.boundingSphere.radius);
+  const v = new THREE.Vector3();
+  const checkBounds = () => {
+    for (const c of batch.plan.batch) {
+      const p = a.parts[c.part];
+      if (p.matrixAutoUpdate) p.updateMatrix();
+      const attr = c.leaf.geometry.attributes.position;
+      for (let i = 0; i < attr.count; i++) {
+        v.fromBufferAttribute(attr, i).applyMatrix4(p.matrix);
+        assert.equal(mesh.boundingSphere.containsPoint(v), true, "a posed vertex escaped the bound");
+      }
+    }
+    assert.ok(b._hbBatch.mesh.boundingSphere.equals(other));
+  };
+  part.pivot = new THREE.Vector3(1, -0.5, 0.6);
+  for (let i = 0; i < 16; i++) {
+    part.position.x = 12 * Math.cos(i);
+    part.rotation.z = i * 0.32;
+    part.scale.set(2.5, 0.5, 0.9);
+    a.root.updateMatrixWorld(true);
+    checkBounds();
+  }
+  part.matrixAutoUpdate = false;
+  part.matrix.makeShear(1, 2, 3, 0, 0, 0).setPosition(-12, 6, 10);
+  a.root.updateWorldMatrix(true, true);
+  checkBounds();
+});
+
 await check("3. hbBatchSlot / hbEntPart per leaf; one group per run", async () => {
   const w = await R.world(true);
   const inst = await w.spawn(0x50000921, 10, 10, 0, { paletteId: 0x04000a01 });

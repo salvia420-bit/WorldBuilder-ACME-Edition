@@ -1082,7 +1082,7 @@ await check("tier1", "T1.R6.4 Real-GPU Headless Chromium EGL Pipeline Contract",
   for (const flag of requiredEglFlags) {
     assert(geminiContent.includes(flag), `GEMINI.md mandates required Chromium flag: ${flag}`);
   }
-  assert(geminiContent.includes("Never pass `--enable-logging`"), "GEMINI.md strictly forbids --enable-logging");
+  assert(/Never (?:pass )?`--enable-logging`/.test(geminiContent), "GEMINI.md strictly forbids --enable-logging");
 });
 
 await check("tier1", "T1.R6.5 External Screenshot Upload & GET Verification Contract", () => {

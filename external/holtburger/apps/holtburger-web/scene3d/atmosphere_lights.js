@@ -418,6 +418,7 @@ export class AtmosphereLights {
   }
 
   dispose() {
+    if (this.sun.castShadow) this.sun.shadow?.dispose();
     if (this.sun.parent) this.sun.parent.remove(this.sun);
     if (this.sun.target.parent) this.sun.target.parent.remove(this.sun.target);
     if (this.skyProbe.parent) this.skyProbe.parent.remove(this.skyProbe);

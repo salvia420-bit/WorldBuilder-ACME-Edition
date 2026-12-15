@@ -87,17 +87,108 @@ export function decodeRegion(buf) {
   const dv = new DataView(buf);
   const pos = new Float32Array(n * 3), sy = new Float32Array(n * 2), model = new Float32Array(n);
   const lbCount = new Map();
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity, maxScale = 0;
   for (let i = 0; i < n; i += 1) {
     const o = i * REC_BYTES;
     const x = dv.getFloat32(o, true), y = dv.getFloat32(o + 4, true), z = dv.getFloat32(o + 8, true);
     pos[i * 3] = x; pos[i * 3 + 1] = y; pos[i * 3 + 2] = z;
     sy[i * 2] = dv.getFloat32(o + 12, true);
+    minX = Math.min(minX, x); minY = Math.min(minY, y); minZ = Math.min(minZ, z);
+    maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); maxZ = Math.max(maxZ, z);
+    maxScale = Math.max(maxScale, Math.abs(sy[i * 2]));
     sy[i * 2 + 1] = (dv.getUint8(o + 17) / 256) * Math.PI * 2;
     model[i] = dv.getUint8(o + 16);
     const k = ((((Math.floor(x / 192)) & 0xff) << 24) | (((Math.floor(y / 192)) & 0xff) << 16)) >>> 0;
     lbCount.set(k, (lbCount.get(k) || 0) + 1);
   }
-  return { n, pos, sy, model, lbCount };
+  const bounds = n ? {
+    x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5, z: (minZ + maxZ) * 0.5,
+    radius: 0.5 * Math.hypot(maxX - minX, maxY - minY, maxZ - minZ), maxScale,
+  } : null;
+  return { n, pos, sy, model, lbCount, bounds };
+}
+
+// A cylindrical card can rotate around its placement. Bound its furthest
+// corner including the offset from terrain to the model's base.
+export function forestCardRadius(halfWidth, height, zMin) {
+  return Math.hypot(halfWidth, Math.max(Math.abs(zMin), Math.abs(zMin + height)));
+}
+
+// Reuse the packed instance buffer through small movements. Each accepted
+// region includes the entire interval of permitted camera motion and zoom.
+const FOREST_MOVE_MARGIN = 128;
+const FOREST_TURN_MARGIN = 0.18;
+
+export class ForestView {
+  constructor() {
+    this.eye = new THREE.Vector3();
+    this.forward = new THREE.Vector3();
+    this.range = -Infinity;
+  }
+
+  update(eye, forward, coneCos, range, maxCardRadius, force = false) {
+    const cone = coneCos > 0 && forward.lengthSq() > 0.25 ? Math.acos(Math.min(1, coneCos)) : Math.PI;
+    const move = FOREST_MOVE_MARGIN - Math.max(0, range - this.range);
+    if (!force && this.cardRadius === maxCardRadius && move >= 0 &&
+        this.eye.distanceToSquared(eye) <= move * move && range >= this.range - REGION_M &&
+        (this.angle === Math.PI ? cone + FOREST_TURN_MARGIN >= Math.PI / 2 :
+          (cone <= this.angle && this.forward.dot(forward) >= Math.cos(this.angle - cone)))) {
+      return false;
+    }
+    this.eye.copy(eye);
+    this.forward.copy(forward).normalize();
+    this.range = range;
+    this.cardRadius = maxCardRadius;
+    this.angle = cone + FOREST_TURN_MARGIN < Math.PI / 2 ? cone + FOREST_TURN_MARGIN : Math.PI;
+    this.cos = Math.cos(this.angle);
+    this.sin = Math.sin(this.angle);
+    return true;
+  }
+
+  accepts(bounds) {
+    if (!bounds) return false;
+    const dx = bounds.x - this.eye.x, dy = bounds.y - this.eye.y, dz = bounds.z - this.eye.z;
+    const r = bounds.radius + bounds.maxScale * this.cardRadius + FOREST_MOVE_MARGIN;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > (this.range + r) ** 2) return false;
+    if (this.angle === Math.PI) return true;
+    const f = this.forward;
+    const along = dx * f.x + dy * f.y + dz * f.z;
+    const across = Math.sqrt(Math.max(0, d2 + dz * dz - along * along));
+    return along >= -r && across * this.cos - along * this.sin <= r;
+  }
+
+  // Nearest regions come first and often keep the same slot through a turn.
+  // Retain those attribute bytes on both sides of the bus. Reset offsets on
+  // rejection and rebuild so re-entering regions cannot reuse overwritten data.
+  pack(listed, geometry, rebuild = false) {
+    const { iPos, iScaleYaw, iModel } = geometry.attributes;
+    let n = 0, first = Infinity, end = 0;
+    for (const d of listed) {
+      if (!this.accepts(d.bounds)) {
+        d.drawOffset = -1;
+        continue;
+      }
+      if (rebuild || d.drawOffset !== n) {
+        first = Math.min(first, n);
+        end = n + d.n;
+        iPos.array.set(d.pos, n * 3);
+        iScaleYaw.array.set(d.sy, n * 2);
+        iModel.array.set(d.model, n);
+        d.drawOffset = n;
+      }
+      n += d.n;
+    }
+    geometry.instanceCount = n;
+    if (!end) return 0;
+    for (const a of [iPos, iScaleYaw, iModel]) {
+      // Three merges outstanding ranges when the mesh becomes drawable.
+      a.addUpdateRange(first * a.itemSize, (end - first) * a.itemSize);
+      a.needsUpdate = true;
+    }
+    return end - first;
+  }
 }
 /** Upper-hemisphere octahedral direction to UV in [0, 1]. */
 export function dirToHemiOctahedral(dir) {
@@ -298,7 +389,11 @@ void main() {
   vec3 albedo = t.rgb / max(t.a, 0.05);
   // live light, canopy-like: a mostly-up normal, the same retail sun / ambient the terrain uses
   float sunL = max(0.0, normalize(uSunDir).z) * 0.75 + 0.25;
-  vec3 lit = albedo * min(vec3(1.25), uAcSunColor * sunL + uAcAmbColor * uAcAmbLevel) * uGain;
+  // The unlit bake has no canopy occlusion. Roll off its brightest texels
+  // before lighting so snow-covered trees retain colour against the skyline.
+  float peak = max(albedo.r, max(albedo.g, albedo.b));
+  vec3 canopy = albedo * (0.62 / (1.0 + 2.5 * peak));
+  vec3 lit = canopy * min(vec3(1.25), uAcSunColor * sunL + uAcAmbColor * uAcAmbLevel) * uGain;
 #ifdef USE_FOG
   lit = mix(lit, fogColor, smoothstep(fogNear, fogFar, vFogDist));
 #endif
@@ -310,7 +405,7 @@ void main() {
 // State
 // ---------------------------------------------------------------------------
 let _st = null;
-const _diag = { enabled: false, models: 0, baked: 0, bakeFailed: 0, regionsLoaded: 0, regionsWanted: 0, instances: 0, rebuilds: 0, wanted: false, rangeM: 0, error: null };
+const _diag = { enabled: false, models: 0, baked: 0, bakeFailed: 0, regionsLoaded: 0, regionsWanted: 0, instances: 0, residentInstances: 0, uploads: 0, rebuilds: 0, wanted: false, rangeM: 0, error: null };
 
 export function farForestDiag() { return { ..._diag }; }
 
@@ -327,6 +422,7 @@ export function initFarForest(scene3d, { parent = null, renderer = null } = {}) 
     index: null, models: null, regions: new Map(), loading: new Set(), wanted: false,
     mesh: null, geo: null, mat: null, atlas: null, bakeQueue: [], baking: false, modelData: new Float32Array(MAX_MODELS * 4),
     sig: null, rangeM: 4500, octahedral: true,
+    view: new ForestView(), maxCardRadius: 0, listed: null,
   };
   if (typeof window !== "undefined") window.__farForest = () => farForestDiag();
   rlogSetFarForestProbe((k) => _ffDrawsLb(k));
@@ -510,12 +606,15 @@ function _bakeViews(st, m, built) {
   if (box.isEmpty()) return false;
   const c = box.getCenter(new THREE.Vector3());
   const halfW = Math.max(box.max.x - c.x, c.x - box.min.x, box.max.y - c.y, c.y - box.min.y) * 1.05;
-  const zMin = box.min.z, zMax = box.max.z;
-  const h = (zMax - zMin) * 1.02;
+  const h = (box.max.z - box.min.z) * 1.02;
+  const zMin = c.z - 0.5 * h;
   if (!(halfW > 0.05) || !(h > 0.1)) return false;
   const scene = new THREE.Scene();
   scene.add(group);
-  const cam = new THREE.OrthographicCamera(-halfW, halfW, h, 0, 0.1, halfW * 8 + 10);
+  // Centre both the aim and the film gate on the tree. A 0..h gate
+  // looking 40% up the trunk used to chop the base off every octahedral view.
+  const dist = Math.max(halfW * 4, h) + 5;
+  const cam = new THREE.OrthographicCamera(-halfW, halfW, h * 0.5, -h * 0.5, 0.1, dist * 2);
   cam.up.set(0, 0, 1);
   const rt = _ensureAtlas(st);
   const prev = {
@@ -528,20 +627,18 @@ function _bakeViews(st, m, built) {
   renderer.setClearColor(0x000000, 0);
   const viewCount = st.octahedral ? OCTAHEDRAL_VIEWS : VIEWS;
   for (let k = 0; k < viewCount; k += 1) {
-    const dist = halfW * 4 + 5;
     if (st.octahedral) {
       const gx = k % OCTAHEDRAL_GRID;
       const gy = Math.floor(k / OCTAHEDRAL_GRID);
       const u = gx / (OCTAHEDRAL_GRID - 1);
       const v = gy / (OCTAHEDRAL_GRID - 1);
       const dir = hemiOctahedralToDir(u, v);
-      cam.position.set(c.x + dir.x * dist, c.y + dir.y * dist, zMin + dir.z * dist);
-      cam.lookAt(c.x, c.y, zMin + h * 0.4);
+      cam.position.copy(c).addScaledVector(dir, dist);
     } else {
       const a = viewAzimuth(k);
-      cam.position.set(c.x + Math.cos(a) * dist, c.y + Math.sin(a) * dist, zMin);
-      cam.lookAt(c.x, c.y, zMin);
+      cam.position.set(c.x + Math.cos(a) * dist, c.y + Math.sin(a) * dist, c.z);
     }
+    cam.lookAt(c);
     cam.updateMatrixWorld(true);
     const [col, row] = atlasCell(m, k, viewCount);
     rt.texture.generateMipmaps = (k === viewCount - 1) && (st.bakeQueue.length === 0 || ((_diag.baked + 1) % 8 === 0));
@@ -560,6 +657,7 @@ function _bakeViews(st, m, built) {
   scene.remove(group);
   // the card at scale 1: half width, height, base offset from the placement's z
   st.modelData.set([halfW, h, zMin, 1], m * 4);
+  st.maxCardRadius = Math.max(st.maxCardRadius, forestCardRadius(halfW, h, zMin));
   st.atlasDirty = true;
   return true;
 }
@@ -768,53 +866,55 @@ function _copyLight(st) {
   if (s.uAcAmbLevel) u.uAcAmbLevel.value = s.uAcAmbLevel.value;
 }
 
-function _rebuildInstances(st, inRange, cx = 0, cy = 0) {
-  const g = st.geo;
-  const pos = g.getAttribute("iPos"), sy = g.getAttribute("iScaleYaw"), md = g.getAttribute("iModel");
-  let n = 0;
+// Select the resident records independently of view direction, including the
+// distance stride and capacity limit. Turning must never reshuffle which trees
+// exist. Cache the strided copy so repacking a turn is three bulk copies per
+// retained region, with no per-tree work in the frame loop.
+function _rebuildInstances(st, inRange, cx, cy) {
+  const listed = [];
+  let total = 0;
   for (const r of st.regions.values()) r.inUse = false;
   for (const { rx, ry } of inRange) {
     const r = st.regions.get(`${rx}_${ry}`);
-    if (!r || !r.data) continue;
-    const d = r.data;
-    const regCx = (rx * 8 + 4) * 192;
-    const regCy = (ry * 8 + 4) * 192;
-    const distM = Math.hypot(regCx - cx, regCy - cy);
+    const d = r?.data;
+    if (!d?.n) continue;
+    const distM = Math.hypot((rx + 0.5) * REGION_M - cx, (ry + 0.5) * REGION_M - cy);
     const stride = farForestRegionStride(distM);
-    if (stride <= 1 && n + d.n <= MAX_INSTANCES) {
-      pos.array.set(d.pos, n * 3);
-      sy.array.set(d.sy, n * 2);
-      md.array.set(d.model, n);
-      n += d.n;
-      r.inUse = true;
+    const n = Math.min(Math.ceil(d.n / stride), MAX_INSTANCES - total);
+    if (stride === 1 && n === d.n) {
+      listed.push(d);
     } else {
-      let added = 0;
-      for (let i = 0; i < d.n && n < MAX_INSTANCES; i += stride) {
-        const p3 = i * 3, n3 = n * 3;
-        pos.array[n3] = d.pos[p3];
-        pos.array[n3 + 1] = d.pos[p3 + 1];
-        pos.array[n3 + 2] = d.pos[p3 + 2];
-        const p2 = i * 2, n2 = n * 2;
-        sy.array[n2] = d.sy[p2];
-        sy.array[n2 + 1] = d.sy[p2 + 1];
-        md.array[n] = d.model[i];
-        n += 1;
-        added += 1;
+      if (r.sample?.stride !== stride || r.sample.n !== n) {
+        const pos = new Float32Array(n * 3), sy = new Float32Array(n * 2), model = new Float32Array(n);
+        for (let i = 0, j = 0; j < n; i += stride, j++) {
+          pos[3 * j] = d.pos[3 * i];
+          pos[3 * j + 1] = d.pos[3 * i + 1];
+          pos[3 * j + 2] = d.pos[3 * i + 2];
+          sy[2 * j] = d.sy[2 * i];
+          sy[2 * j + 1] = d.sy[2 * i + 1];
+          model[j] = d.model[i];
+        }
+        r.sample = { n, stride, pos, sy, model, bounds: d.bounds };
       }
-      if (added > 0) r.inUse = true;
-      if (n >= MAX_INSTANCES) break;
+      listed.push(r.sample);
     }
+    r.inUse = true;
+    total += n;
+    if (total >= MAX_INSTANCES) break;
   }
-  for (const a of [pos, sy, md]) {
-    if (typeof a.clearUpdateRanges === "function" && typeof a.addUpdateRange === "function") {
-      a.clearUpdateRanges();
-      if (n > 0) a.addUpdateRange(0, n * a.itemSize);
-    }
-    a.needsUpdate = true;
-  }
-  g.instanceCount = n;
-  _diag.instances = n;
+  st.listed = listed;
+  _diag.residentInstances = total;
   _diag.rebuilds += 1;
+}
+
+function _submitRegions(st, force = false) {
+  if (!st.listed) return;
+  const u = st.mat.uniforms;
+  if (!st.view.update(u.uCamAc.value, u.uCamForward.value, u.uCamConeCos.value,
+      st.rangeM, st.maxCardRadius, force)) return;
+  const changed = st.view.pack(st.listed, st.geo, force);
+  _diag.instances = st.geo.instanceCount;
+  if (changed) _diag.uploads += 1;
 }
 
 function _fetchRegion(st, rx, ry) {
@@ -905,7 +1005,10 @@ export function tickFarForest(scene3d, camera) {
   // moved to another region or every 250 ms, not per frame: at 400 km/h a region (1.5 km) takes ~14 s, and the
   // per-frame arrays and strings were garbage for the major GCs that stall a frame (1070 arm O: a 0.65 s GC at 5 km).
   const crx = Math.floor(cx / REGION_M), cry = Math.floor(cy / REGION_M);
-  if (crx === st._lastRx && cry === st._lastRy && Math.abs(range - (st._lastRange || 0)) < 250 && nowMs - (st._lastScanMs || 0) < 250) return 0;
+  if (crx === st._lastRx && cry === st._lastRy && Math.abs(range - (st._lastRange || 0)) < 250 && nowMs - (st._lastScanMs || 0) < 250) {
+    _submitRegions(st);
+    return 0;
+  }
   st._lastRx = crx; st._lastRy = cry; st._lastRange = range; st._lastScanMs = nowMs;
   const inRange = regionsInRange(cx, cy, range);
   _diag.regionsWanted = inRange.length;
@@ -933,11 +1036,13 @@ export function tickFarForest(scene3d, camera) {
   const listed = regionsInRange(cx, cy, listRange);
   const sig = listed.filter((r) => st.regions.get(`${r.rx}_${r.ry}`)?.data).map((r) => `${r.rx}_${r.ry}`).sort().join(",");
   const minRebuildMs = st.loading.size > 0 && st.sig ? 2500 : 1500;
-  if (sig !== st.sig && nowMs - (st.lastRebuildMs || 0) >= minRebuildMs) {
+  const rebuild = sig !== st.sig && nowMs - (st.lastRebuildMs || 0) >= minRebuildMs;
+  if (rebuild) {
     st.sig = sig;
     st.lastRebuildMs = nowMs;
     _rebuildInstances(st, listed, cx, cy);
   }
+  _submitRegions(st, rebuild);
   let inUse = 0;
   for (const r of st.regions.values()) if (r.inUse) inUse += 1;
   _diag.regionsLoaded = inUse;

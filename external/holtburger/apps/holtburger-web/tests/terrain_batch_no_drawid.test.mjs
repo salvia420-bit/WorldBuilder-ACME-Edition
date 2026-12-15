@@ -295,6 +295,7 @@ console.log("\n-- N4. attribute writes through the BatchedMesh lifecycle (flag o
   let all = true;
   for (let i = 0; i < 16; i += 1) all = absorb(100 + (i % 4), 50 + Math.floor(i / 4)).ok && all;
   const st = M.__state();
+  check("visible landblocks sort within the existing batch", st.bm.sortObjects && st.bm.perObjectFrustumCulled);
   check("16 LBs absorbed", all && st.byLb.size === 16);
   check("state: noDrawId live, no fallback", st.noDrawId === true && st.noDrawIdFallback === null);
   check("material: no gl_DrawID, reads getBatchingMatrix( aLbIid )",
@@ -440,6 +441,12 @@ console.log("\n-- N6. flag off (=off): the gl_DrawID batch, untouched --");
     && s.iidWrites === 0 && s.iidWriteFails === 0);
   check("verifyIids() reports disabled", win.__terrainBatch.verifyIids().enabled === false);
 
+  for (const flag of ["off", "0", "NO", "False"]) {
+    const { M: unsorted } = loadBatch("?terrainBatchSort=" + flag);
+    const ok = unsorted.tryAbsorbTerrainLbIntoBatch(freshScene(), lbMesh(5, 5), OPTS, EXTRAS);
+    const bm = unsorted.__state()?.bm;
+    check("sort escape preserves batching and culling (" + flag + ")", ok && !bm.sortObjects && bm.perObjectFrustumCulled);
+  }
   const { M: Moff } = loadBatch("?terrainBatch=off&terrainNoDrawId=on");
   check("?terrainBatch=off&terrainNoDrawId=on: nothing absorbs, no state",
     Moff.tryAbsorbTerrainLbIntoBatch(freshScene(), lbMesh(5, 5), OPTS, EXTRAS) === false && Moff.__state() === null);

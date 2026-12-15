@@ -49,6 +49,32 @@ await (async () => {
   check("absent: cached → no re-fetch (fetchCount stays 1)", src.fetchCount === 1);
 })();
 
+// Keep one owner per response, including absent artifacts. Both by-key callers
+// must join the same fetch before the decoded entry is published.
+await (async () => {
+  const requests = [];
+  const fetch = async (key, type, cacheResponse) => {
+    requests.push([key, type, cacheResponse]);
+    return new Uint8Array(type === "testclip" ? [8] : []);
+  };
+  const src = new SuiteAssetSource({
+    wasmExports: { fetch_suite_artifact: fetch, fetch_suite_artifact_by_key: fetch },
+    join: true,
+  });
+  src.get(8, "testclip");
+  src.get(9, "empty");
+  src.getByKey("one", "testclip");
+  const one = await src.getByKeyAsync("one", "testclip");
+  await src.getByKeyAsync("two", "empty");
+  await tick();
+  check("decoded responses cached in JS for DID + string keys",
+    src.get(8, "testclip")?.first === 8 && one?.first === 8 && src.getByKey("one", "testclip") === one);
+  check("both missing sidecars remembered", src.get(9, "empty") === null &&
+    await src.getByKeyAsync("two", "empty") === null && src.absent === 2);
+  check("never allocate a second cache in Wasm",
+    requests.length === 4 && requests.every((r) => r[2] === false) && src.cacheSize === 4);
+})();
+
 // ---- fail-soft: a throwing/rejecting fetch caches null, counts an error, never re-hammers ----
 await (async () => {
   const src = new SuiteAssetSource({ fetchImpl: () => Promise.reject(new Error("boom")) });

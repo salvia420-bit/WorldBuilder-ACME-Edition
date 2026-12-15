@@ -137,6 +137,7 @@ const factory = new Function(
   // enables the baked-material path (materialBakeEnabled() → false), so the
   // SuiteAssetSource / loadTexchanManifest stubs are never actually called.
   "materialBakeEnabled",
+  "packedTexchanEnabled",
   "SuiteAssetSource",
   "loadTexchanManifest",
   // ./luminous_night.js (?lumNight, 2026-10-07) — called on every luminous
@@ -148,6 +149,7 @@ const { MaterialCache, SURFACE_TYPE, applySurfaceRenderState, readSurfaceUnified
   factory(
     THREE,
     () => false,
+    () => true,
     function SuiteAssetSourceStub() {},
     async () => new Map(),
     () => false,

@@ -328,6 +328,8 @@ console.log("\n-- L4: the family gate ⇒ degenerate instances --");
   // Sand everywhere, grass-only pool.
   const sand = makePool({ oracle: makeStubOracle({ codeAt: () => 10 }) }).pool;
   sand.rescatterAll(500, 500, 0);
+  check("empty biome submits zero instances without losing capacity",
+    sand.mesh.count === 0 && sand.mesh.instanceMatrix.count === sand.count);
   check("a non-matching family leaves NOTHING live", sand.stats().live === 0,
     String(sand.stats().live));
   check("every aScale h is exactly 0",
@@ -359,6 +361,14 @@ console.log("\n-- L4: the family gate ⇒ degenerate instances --");
   check("no instance is live over the sand half", wrong === 0, String(wrong));
   check("both halves are represented", liveSeen > 100 && deadSeen > 100,
     `${liveSeen} live / ${deadSeen} dead`);
+  let exact = true;
+  for (const x of [100, 101, 475, 477, 480, 490, 500, 535, 700, 120, 700]) {
+    mixed.update(0.016, x, 500, 0);
+    let end = mixed.count;
+    while (end && !mixed.isLive(end - 1)) end--;
+    if (mixed.mesh.count !== end || mixed.drawCount !== end) exact = false;
+  }
+  check("incremental scrolls and teleports submit through the last live slot", exact && mixed.drawCount > 0);
   check("an all-family pool (no `families`) accepts sand as happily as grass",
     (() => {
       const any = makePool({ families: undefined, oracle: makeStubOracle({ codeAt: () => 10 }) }).pool;

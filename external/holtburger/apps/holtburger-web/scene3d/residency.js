@@ -302,6 +302,15 @@ export function flightLightActive(nowMs = _nowMs()) {
   if (_flightLightFlag === undefined) _flightLightFlag = flightLightEnabled();
   return _flightLightFlag && flightLightFor(getFlightHint(nowMs));
 }
+
+/** When a whole row of distant blocks arrives in flight, admit each build
+ *  through the stream scheduler. A tiny minimum keeps a late grant useful.
+ *  Zero leaves urgent blocks and ordinary ground streaming on their own budget. */
+export function flightScenerySliceMs(urgent, remainingMs = Infinity) {
+  if (urgent || !flightLightActive()) return 0;
+  return Math.max(0.6, Math.min(3, remainingMs));
+}
+
 // for app/ modules that do not import scene3d (landblock_stream.js)
 try { globalThis.__hbFlightLightActive = () => flightLightActive(); } catch (_) { /* no global */ }
 /** The live hint, or null (none / stale). */

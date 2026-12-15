@@ -85,7 +85,9 @@ t("S3 non-texture uniforms stay independent", () => {
 t("S4 ensureBakeRig shares the live textures right after src.clone()", () => {
   const src = readFileSync(new URL("../scene3d/far_terrain.js", import.meta.url), "utf8");
   const body = src.slice(src.indexOf("function ensureBakeRig("));
-  const iClone = body.indexOf("const mat = src.clone();");
+  // The clone is now assigned inside a try/finally that restores live
+  // userData and render targets. The declaration is outside the try.
+  const iClone = body.indexOf("mat = src.clone();");
   const iShare = body.indexOf("shareLiveTextureUniforms(mat, src);");
   assert.ok(iClone > 0 && iShare > iClone, "shareLiveTextureUniforms(mat, src) follows src.clone()");
   assert.ok(iShare < body.indexOf("uBakeAlbedo.value = 1.0"), "before the bake writes its own values");

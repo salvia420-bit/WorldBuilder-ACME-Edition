@@ -76,7 +76,13 @@ export function installDepthBandSort(renderer, { perOctave } = {}) {
       if (renderer.renderLists !== st.lists && renderer.renderLists) wrapLists(renderer.renderLists);
       const prev = st.cam;
       st.cam = camera;
-      try { return render.apply(this, arguments); } finally { st.cam = prev; }
+      // Pending rig buffers get one ordinary three upload. Only expose the
+      // hidden staging group during this render, never to gameplay traversals.
+      const staging = renderer.__hbRigPalette?.stage(_scene, camera);
+      try { return render.apply(this, arguments); } finally {
+        staging?.removeFromParent();
+        st.cam = prev;
+      }
     };
     const prepare = (opaque) => {
       const cam = st.cam;
@@ -107,11 +113,17 @@ export function installDepthBandSort(renderer, { perOctave } = {}) {
           const sort = list.sort;
           list.sort = function sortDepthBanded(opaqueSort, transparentSort) {
             _stats.sorts += 1;
-            if (st.perOctave > 0 && prepare(this.opaque)) {
-              depthBandsLive = true;
-              try { return sort.call(this, opaqueSort, transparentSort); } finally { depthBandsLive = false; }
-            }
-            return sort.call(this, opaqueSort, transparentSort);
+            // Use the camera captured for this exact list. Filtering before
+            // sorting also avoids material sorting and setup for hidden draws.
+            renderer.__hbSceneryCull?.filter(st.cam, scene, this.opaque);
+            const banded = st.perOctave > 0 && prepare(this.opaque);
+            if (banded) depthBandsLive = true;
+            let result;
+            try { result = sort.call(this, opaqueSort, transparentSort); } finally { if (banded) depthBandsLive = false; }
+            // Keep the order chosen by every opaque comparator, including
+            // distance ties between independently animated body parts.
+            if (depth === 0) renderer.__hbRigPalette?.compact(scene, st.cam, this.opaque);
+            return result;
           };
         }
         return list;

@@ -88,6 +88,27 @@ pub fn wrap_slot_to_cell(slot: i64, min_cell: i64, grid: i64) -> i64 {
     min_cell + if m < 0 { m + g } else { m }
 }
 
+// Slots in one window are already in 0..grid. Compute the point where
+// the window wraps once per axis, including for negative coordinates.
+struct WindowAxis {
+    min: i32,
+    grid: usize,
+    first: usize,
+}
+
+impl WindowAxis {
+    fn new(min: i32, grid: usize) -> Self {
+        let first = (min as i64).rem_euclid(grid as i64) as usize;
+        Self { min, grid, first }
+    }
+
+    #[inline]
+    fn cell(&self, slot: usize) -> i32 {
+        let end = if slot < self.first { slot + self.grid } else { slot };
+        self.min.wrapping_add((end - self.first) as i32)
+    }
+}
+
 /// The pool constants the plan depends on (createScatterPool's, after its
 /// own clamping).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,6 +168,8 @@ pub struct ScatterPlanner {
     resolved: Vec<u8>,
     out: Vec<u8>,
     cursor: usize,
+    // Consecutive positions checked without a single write at this centre.
+    clean_scan: usize,
     last_min: Option<(i32, i32)>,
     // The edge FIFO. `lines[k]` carries sequence number `front_seq + k`;
     // `by_slot[axis][slot]` holds the sequence of that slot's queued line.
@@ -185,6 +208,7 @@ impl ScatterPlanner {
             resolved: vec![0; n],
             out: vec![0; n],
             cursor: 0,
+            clean_scan: 0,
             last_min: None,
             lines: VecDeque::new(),
             front_seq: 0,
@@ -207,8 +231,23 @@ impl ScatterPlanner {
     /// window min cells this frame and the pool centre. Returns the first
     /// batch's length (0 = nothing to scatter, the frame is planned).
     pub fn begin(&mut self, cx: f64, cy: f64, gx_min: i32, gy_min: i32) -> usize {
+        // The centre matters even inside a cell. An out-of-range slot can
+        // re-enter the disc without either window boundary moving.
+        if self.fr.cx != cx || self.fr.cy != cy || self.last_min != Some((gx_min, gy_min)) {
+            self.clean_scan = 0;
+        }
         self.fr = Frame { phase: Phase::Edge, cx, cy, gx_min, gy_min, written: 0, edge_written: 0, scanned: 0, scan_i: self.cursor };
         self.batch_len = 0;
+        if self.clean_scan >= self.cfg.count && self.lines.is_empty() {
+            // A whole revolution found no work. Advance the logical scan
+            // exactly as usual so the next invalidation gets the same turn.
+            self.fr.scanned = self.cfg.scan_budget.min(self.cfg.count);
+            self.cursor = (self.cursor + self.fr.scanned) % self.cfg.count;
+            self.fr.scan_i = self.cursor;
+            self.fr.phase = Phase::Done;
+            self.write_stats();
+            return 0;
+        }
         // Edge-first: the lines this scroll re-assigned, before the round-robin.
         if let Some((lx, ly)) = self.last_min {
             self.enqueue_scrolled(0, lx, gx_min);
@@ -216,6 +255,11 @@ impl ScatterPlanner {
         }
         self.last_min = Some((gx_min, gy_min));
         self.run();
+        if self.batch_len == 0 && self.fr.phase == Phase::Done {
+            self.clean_scan += self.fr.scanned;
+        } else {
+            self.clean_scan = 0;
+        }
         self.write_stats();
         self.batch_len
     }
@@ -269,6 +313,7 @@ impl ScatterPlanner {
             self.out[i] = out[i] & 1;
         }
         self.clear_lines();
+        self.clean_scan = 0;
         self.last_min = Some((gx_min, gy_min));
         self.cursor = if cursor < n { cursor } else { 0 };
         self.fr.phase = Phase::Done;
@@ -279,6 +324,7 @@ impl ScatterPlanner {
 
     /// `invalidate()`: every instance unresolved.
     pub fn invalidate(&mut self) {
+        self.clean_scan = 0;
         for r in self.resolved.iter_mut() {
             *r = 0;
         }
@@ -289,6 +335,7 @@ impl ScatterPlanner {
         if resolved.len() < self.cfg.count {
             return false;
         }
+        self.clean_scan = 0;
         for i in 0..self.cfg.count {
             self.resolved[i] = resolved[i] & 1;
         }
@@ -428,7 +475,12 @@ impl ScatterPlanner {
     /// `drainEdgeLines(gxMin, gyMin, edgeBudget)`; false = stopped on a
     /// pending outcome (the front line keeps its position).
     fn drain_edges(&mut self) -> bool {
+        if self.lines.is_empty() {
+            return true;
+        }
         let g = self.cfg.grid;
+        let x = WindowAxis::new(self.fr.gx_min, g);
+        let y = WindowAxis::new(self.fr.gy_min, g);
         let budget = self.cfg.edge_budget;
         while !self.lines.is_empty() && self.fr.edge_written < budget {
             let Line { axis, slot, next } = self.lines[0];
@@ -438,8 +490,8 @@ impl ScatterPlanner {
                 // axis 0 = an x-scroll: slot column sx = slot, every row sy = k.
                 // axis 1 = a y-scroll: slot row sy = slot, every column sx = k.
                 let i = if axis == 0 { k * g + slot } else { slot * g + k };
-                let gx = wrap_slot_to_cell((i % g) as i64, self.fr.gx_min as i64, g as i64) as i32;
-                let gy = wrap_slot_to_cell((i / g) as i64, self.fr.gy_min as i64, g as i64) as i32;
+                let gx = x.cell(if axis == 0 { slot } else { k });
+                let gy = y.cell(if axis == 0 { k } else { slot });
                 match self.test(i, gx, gy) {
                     Test::Pass => {
                         self.scatter(i, gx, gy);
@@ -469,9 +521,13 @@ impl ScatterPlanner {
         let n = self.cfg.count;
         let g = self.cfg.grid;
         let mut i = self.fr.scan_i;
+        let x = WindowAxis::new(self.fr.gx_min, g);
+        let y = WindowAxis::new(self.fr.gy_min, g);
+        let mut col = i % g;
+        let mut row = i / g;
+        let mut gy = y.cell(row);
         while self.fr.scanned < self.cfg.scan_budget && self.fr.written < self.cfg.slice_size && self.fr.scanned < n {
-            let gx = wrap_slot_to_cell((i % g) as i64, self.fr.gx_min as i64, g as i64) as i32;
-            let gy = wrap_slot_to_cell((i / g) as i64, self.fr.gy_min as i64, g as i64) as i32;
+            let gx = x.cell(col);
             match self.test(i, gx, gy) {
                 Test::Pass => {
                     self.scatter(i, gx, gy);
@@ -486,8 +542,15 @@ impl ScatterPlanner {
             }
             self.fr.scanned += 1;
             i += 1;
-            if i >= n {
-                i = 0;
+            col += 1;
+            if col == g {
+                col = 0;
+                row += 1;
+                if row == g {
+                    row = 0;
+                    i = 0;
+                }
+                gy = y.cell(row);
             }
         }
         self.fr.scan_i = i;
@@ -597,6 +660,64 @@ mod tests {
         assert_eq!(p.begin(216.0, 416.0, gx_min as i32, gy_min as i32), 0);
         assert!(p.done());
         assert_eq!(p.stats()[STAT_SCANNED] as usize, c.count);
+    }
+
+    #[test]
+    fn slots_match_the_reference_at_both_ends_of_a_window() {
+        for grid in [1, 2, 3, 8, 45, 95, 346] {
+            for min in [i32::MIN, -137, -2, 0, 1, 27, 45, 10000, i32::MAX] {
+                let axis = WindowAxis::new(min, grid);
+                for slot in 0..grid {
+                    assert_eq!(axis.cell(slot), wrap_slot_to_cell(slot as i64, min as i64, grid as i64) as i32);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clean_revolutions_keep_cursor_and_respond_to_edits() {
+        let mut c = cfg(5);
+        c.scan_budget = 7;
+        let x: Vec<_> = (0..25).map(|i| i % 5).collect();
+        let y: Vec<_> = (0..25).map(|i| i / 5).collect();
+        let mut p = ScatterPlanner::new(c).unwrap();
+        let mut flags = [1; 25];
+        assert!(p.sync_all(&x, &y, &flags, &[0; 25], 0, 0, 22));
+        for frame in 1..=11 {
+            assert_eq!(p.begin(4.5, 4.5, 0, 0), 0);
+            assert!(p.done());
+            assert_eq!(p.stats()[STAT_SCANNED], 7);
+            assert_eq!(p.cursor(), (22 + 7 * frame) % 25);
+        }
+        assert!(p.clean_scan >= c.count);
+        flags[1] = 0;
+        assert!(p.sync_resolved(&flags));
+        assert_eq!(p.begin(4.5, 4.5, 0, 0), 1);
+        assert_eq!(&p.batch()[..3], &[1, 1, 0]);
+        p.outcome_mut()[0] = 1;
+        assert_eq!(p.resume(1), 0);
+        for _ in 0..8 {
+            assert_eq!(p.begin(4.5, 4.5, 0, 0), 0);
+        }
+        let turn = p.cursor();
+        p.invalidate();
+        assert_eq!(p.begin(4.5, 4.5, 0, 0), 7);
+        assert_eq!(p.batch()[0] as usize, turn);
+    }
+
+    #[test]
+    fn a_stationary_disc_can_move_back_in_range_without_scrolling() {
+        let mut p = ScatterPlanner::new(cfg(4)).unwrap();
+        let x: Vec<_> = (0..16).map(|i| i % 4).collect();
+        let y: Vec<_> = (0..16).map(|i| i / 4).collect();
+        let mut outside = [0; 16];
+        outside[5] = 1; // Cell centre (3, 3), re-entry radius 2.
+        assert!(p.sync_all(&x, &y, &[1; 16], &outside, 0, 0, 0));
+        for _ in 0..3 {
+            assert_eq!(p.begin(4.5, 4.5, 0, 0), 0);
+        }
+        assert_eq!(p.begin(4.0, 4.0, 0, 0), 1);
+        assert_eq!(&p.batch()[..3], &[5, 1, 1]);
     }
 
     #[test]

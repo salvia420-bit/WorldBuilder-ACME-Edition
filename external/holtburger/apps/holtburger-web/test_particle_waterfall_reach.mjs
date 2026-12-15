@@ -218,6 +218,29 @@ async function run() {
     for (const id of Object.keys(WATERFALL)) {
       const { mgr, em } = await waterfall(+id, { parentOffset: +id === 0x3200000C
         ? { position: new THREE.Vector3(0, 0, 0.6), quaternion: new THREE.Quaternion() } : null });
+      if (+id === 0x3200000C) {
+        check("pool mist fades from translucent to clear", near(em.info.startTrans, 0.84) && em.info.finalTrans === 1);
+        check("mist uses alpha without changing its source", em._instAlpha && em._baseMat.blending === THREE.AdditiveBlending);
+      } else if (+id === 0x32000031 || +id === 0x320004A4 || +id === 0x320004A2) {
+        check("overlapping sheets leave the foam visible", near(em.info.startTrans, 0.79) && near(em.info.finalTrans, 0.79));
+        const source = em._instBaseMat;
+        source.map = new THREE.Texture();
+        const slot = mgr._makeSlotMaterial(source, false, em.info.hwGfxObjId, false);
+        const bucket = mgr._makeBucketIm(em, em.info.hwGfxObjId, 0, true);
+        const version = bucket.material.version;
+        for (const tier of ["full", "preview"]) {
+          source.map = new THREE.Texture();
+          bucket.material.onBeforeRender();
+          slot.onBeforeRender();
+          check(`${tier} map reaches existing bucket and slot without a shader rebuild`, slot.map === source.map &&
+            bucket.material.map === source.map && bucket.material.version === version);
+        }
+        bucket.dispose();
+        bucket.material.dispose();
+        slot.dispose();
+      }
+      if (+id === 0x320004A3) check("streaks retain their additive fade without white blocks",
+        em._baseIsAdditive && em.info.startTrans === 1 && near(em.info.finalTrans, 0.904));
       let worst = -Infinity, n = 0;
       for (let k = 0; k < 6; k++) {
         tick(mgr, 20);

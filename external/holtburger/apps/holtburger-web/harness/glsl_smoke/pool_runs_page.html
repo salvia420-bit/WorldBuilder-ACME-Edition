@@ -41,8 +41,9 @@ try {
   scene.add(staticsGroup);
 
   // The F-11.3 chain arms the pooled world; this page's own query (e.g.
-  // `?poolRuns=off`) rides along. No ?frameWork: stage-A inline feeds.
-  const ARMED = "?drawPools=on&slotGrid=on&packSource=on&geomBundles=on&texCompressedOnly=on";
+  // `?poolRuns=off`) rides along. Use inline feeds since this fixture
+  // has no frame scheduler to drain the production work queue.
+  const ARMED = "?drawPools=on&slotGrid=on&packSource=on&geomBundles=on&texCompressedOnly=on&frameWork=off";
   const extra = location.search.replace(/^\?/, "");
   out.world = !!initPoolWorld({ THREE, group: staticsGroup, search: ARMED + (extra ? "&" + extra : "") });
 

@@ -324,7 +324,7 @@ export function smokeScene(THREE, width = 192, height = 192) {
     camera.lookAt(p.x + 0.9, p.y + 0.8, p.z);
     camera.updateMatrixWorld();
   };
-  return { scene, camera, entitiesGroup, worldRoot, aim };
+  return { scene, camera, entitiesGroup, worldRoot, aim, sun };
 }
 
 // ===========================================================================
@@ -368,14 +368,24 @@ export async function runEntityArm(THREE, renderer, mods, { arm = "humans", batc
   w.__hbWasm = { ...(w.__hbWasm || {}), MotionSequence: w.__hbWasm?.MotionSequence || SmokeMotionSequence };
   mods.kit.resetKit();
   mods.entityBatch.__setEntityBatchForTest(batch);
-  const { scene, camera, entitiesGroup, aim } = smokeScene(THREE, renderer.domElement?.width || 192, renderer.domElement?.height || 192);
+  const { scene, camera, entitiesGroup, aim, sun } = smokeScene(THREE, renderer.domElement?.width || 192, renderer.domElement?.height || 192);
+  const shadow = arm === "shadow";
+  if (shadow) {
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.BasicShadowMap;
+    sun.castShadow = true;
+    scene.add(sun.target);
+    sun.shadow.mapSize.set(256, 256);
+    Object.assign(sun.shadow.camera, { left: -3, right: 3, bottom: -3, top: 3, near: 0.1, far: 60 });
+    sun.shadow.camera.updateProjectionMatrix();
+  }
   let ts = 1000;
   w.liveScene3d = { renderer, camera, scene, frameTime: { tsMs: ts, tsSec: 1, dt: 0 } };
   const front = arm === "front" ? new Set([1, 2, 6, 10]) : null;
   if (front) globalThis.__perPolyCull = true;
   const mc = materialCacheFor(mods.materials, mods.adapter, { clamp: arm === "clamp" || arm === "maps", pom: pom || arm === "pom", texchan: maps || arm === "maps" });
   const parts = arm === "mixed" || arm === "maps" ? MIXED_PARTS : HUMAN_PARTS;
-  const em = new mods.entities.EntityManager({ entitiesGroup, materialCache: mc }, wasmFor(THREE, parts, front));
+  const em = new mods.entities.EntityManager({ entitiesGroup, materialCache: mc, shadowsEnabled: shadow }, wasmFor(THREE, parts, front));
   em._tweenClockMs = 1000;
   const rigs = [];
   const spawn = async (guid, x, o) => { const inst = await em.spawn(spawnMeta(guid, x, 10, 0, o)); rigs.push(inst); return inst; };
@@ -391,13 +401,18 @@ export async function runEntityArm(THREE, renderer, mods, { arm = "humans", batc
   } finally { if (front) globalThis.__perPolyCull = false; }
   // (pom: 2 rigs -> 3.8 m, inside the POM band; the march runs at full strength.)
   aim(rigs[Math.floor(rigs.length / 2)].root, 2.6 + 0.6 * rigs.length);
+  if (shadow) {
+    rigs[0].root.getWorldPosition(sun.target.position);
+    sun.target.position.add(new THREE.Vector3(1.2, 0.8, 0));
+    sun.position.copy(sun.target.position).add(new THREE.Vector3(3, 10, 13));
+  }
   const step = () => {
     ts += 16.7;
     w.liveScene3d.frameTime = { tsMs: ts, tsSec: ts / 1000, dt: 1 / 60 };
     em.tick(1 / 60);
     renderer.render(scene, camera);
   };
-  const out = { scene, camera, em, rigs, step, overlap: null };
+  const out = { scene, camera, em, rigs, step, sun, overlap: null };
   if (arm === "overlap") {
     // The first frame every rig is built and at least one batch draws NEXT TO
     // its legacy leaves ("overlap"; the others may already be active): that
@@ -416,6 +431,12 @@ export async function runEntityArm(THREE, renderer, mods, { arm = "humans", batc
     out.overlap = { frames: n, overlapRigs: meshes.length, built: rigs.filter((r) => r._hbBatch && r._hbBatch.mesh).length, a, b };
   } else {
     for (let i = 0; i < frames; i += 1) { step(); await pause(); }
+    if (shadow) {
+      // A late pose change must reach the shadow pass before any colour draw.
+      em.tick(1 / 60);
+      rigs[0].parts[0].position.x -= 0.42;
+      rigs[1].parts[3].position.z += 0.51;
+    }
     if (arm === "flash") {
       const { LIGHTING_MODE } = mods.selectionLighting;
       em._applySelectionLighting(rigs[0].guid, LIGHTING_MODE.HIGH);
@@ -466,12 +487,12 @@ export function readbackLayers(eb, pages) {
         out.pom += 1;
         cmp(row.pomPage, row.pomLayer, row.pom.texture, row.pomKey);
       }
-      // Map parts (2026-10-31): the R8 AO layer and the RGBA8 roughness layer
-      // vs the 2D texchan planes the member binds as aoMap / roughnessMap.
+      // Read each physical layer once. A packed RG8 read checks both maps.
       if (row.aoKey && !seen.has(row.aoKey)) {
         seen.add(row.aoKey);
         out.layers += 1;
         out.ao += 1;
+        if (row.aoKey === row.rghKey) out.roughness += 1;
         cmp(row.aoPage, row.aoLayer, row.aoTex, row.aoKey);
       }
       if (row.rghKey && !seen.has(row.rghKey)) {

@@ -12,6 +12,7 @@ import {
   manifest as quayManifest,
   buildPortQuay,
 } from "../scene3d/vehicle/port_quay_model.js";
+import { buildConcreteApron } from "../scene3d/vehicle/warehouse_infra_model.js";
 import {
   manifest as stsManifest,
   buildStsCrane,
@@ -49,6 +50,7 @@ import {
   createYardCraneState,
   stepYardCrane,
   createShuttleState,
+  sampleSideLift,
   createYardStackStore,
 } from "../scene3d/vehicle/port_kinematics.js";
 import { lintManifest, lintSource } from "../scene3d/vfx/lint_caps.js";
@@ -221,6 +223,56 @@ check("T_PM_02 Draw-call budgets, 0 dynamic lights & CSM shader patching across 
 
   for (const obj of [quay, sts, rmg, rtg, pool, shuttle]) {
     obj.dispose();
+  }
+});
+
+check("Pavement and paint have disjoint top faces, filled joints and a visible coping stripe", () => {
+  const quay = buildPortQuay(THREE, buildPortLayout(PORT_ORIGIN));
+  const apron = buildConcreteApron(THREE);
+  // Inspect the actual unindexed rectangles from GeomAcc. Per-height
+  // disjointness plus the full footprint area catches overlaps and holes
+  // independently, even when a hole is compensated by an identical overlap.
+  function checkLayer(mesh, height, area, triangleBudget) {
+    const p = mesh.geometry.getAttribute("position");
+    assert.ok(p.count / 3 <= triangleBudget, mesh.name);
+    const faces = [];
+    let covered = 0;
+    for (let i = 0; i < p.count; i += 6) {
+      if (Math.abs(p.getZ(i) - height) > 1e-6) continue;
+      const x0 = p.getX(i), y0 = p.getY(i);
+      const x1 = p.getX(i + 2), y1 = p.getY(i + 2);
+      assert.ok(x0 < x1 && y0 < y1, `${mesh.name} upward quad ${i}`);
+      for (const f of faces) {
+        assert.ok(x1 <= f.x0 || x0 >= f.x1 || y1 <= f.y0 || y0 >= f.y1, `${mesh.name} overlap at ${i}`);
+      }
+      faces.push({ x0, x1, y0, y1 });
+      covered += (x1 - x0) * (y1 - y0);
+    }
+    assert.ok(faces.length);
+    if (area) near(covered, area, 1e-4);
+  }
+  try {
+    checkLayer(apron.slabMesh, 0.004, 120 * 90, 250);
+    checkLayer(quay.yardApronMesh, 0.004, 400 * 140, 850);
+    checkLayer(apron.markMesh, 0.006, null, 250);
+    checkLayer(apron.fidMesh, 0.0065, null, 750);
+    checkLayer(quay.markingsMesh, 0.0085, null, 1200);
+    checkLayer(quay.markingsMesh, 2.0055, null, 1200);
+    const stripe = quay.markingsMesh.geometry.getAttribute("position");
+    assert.ok(stripe.getZ(0) > QUAY_SPECS.deckZ + 0.02, "paint clears the raised coping");
+    const top = quay.quayMesh.geometry.getAttribute("position");
+    let deck = 0;
+    for (let i = 0; i < top.count; i += 3) {
+      if ([0, 1, 2].some(j => top.getZ(i + j) !== QUAY_SPECS.deckZ)) continue;
+      const x = top.getX(i), y = top.getY(i);
+      const cross = (top.getX(i + 1) - x) * (top.getY(i + 2) - y)
+        - (top.getX(i + 2) - x) * (top.getY(i + 1) - y);
+      deck += Math.max(cross * 0.5, 0);
+    }
+    near(deck, 400 * 46, 1e-4, "unbroken caisson deck");
+  } finally {
+    quay.dispose();
+    apron.dispose();
   }
 });
 
@@ -492,6 +544,33 @@ check("T_PM_07 Port Shuttle articulation, ZYX ramp pitch alignment, deckZ=1.32m 
   near(cargoBox.min.z, 1.32, 0.02, "mounted 40HC rests flush on deckZ = 1.32 m");
   near(cargoBox.max.z, 1.32 + ISO_CONTAINERS[4000022].extH, 0.03, "mounted 40HC top Z = 1.32 + 2.896 m");
 
+  const loadedDraws = countDrawCalls(shuttle.root);
+  assert.equal(shuttle.root.getObjectByName("shuttle-side-lift"), undefined);
+  let boom, freed = 0;
+  for (const wcid of [4000022, 4000020]) {
+    const cargo = { wcid, reefer: true, liveryId: 1 };
+    for (const t of [0.15, 0.48, 0.85]) {
+      const sideLift = sampleSideLift(t);
+      shuttle.update({ cargo, sideLift });
+      shuttle.root.updateMatrixWorld(true);
+      const arms = shuttle.root.getObjectByName("shuttle-side-lift");
+      assert.ok(arms?.isInstancedMesh);
+      if (!boom) {
+        boom = arms;
+        boom.addEventListener("dispose", () => freed++);
+        boom.geometry.addEventListener("dispose", () => freed++);
+      }
+      assert.equal(arms, boom);
+      const box = new THREE.Box3().setFromObject(shuttle.mountedCargo.mesh);
+      near(box.min.z, sideLift.z, 0.02, "bottom stays on the programmed lift path");
+      near(box.getCenter(new THREE.Vector3()).x, sideLift.x, 0.02, "chassis has cleared the load");
+      assert.equal(countDrawCalls(shuttle.root), loadedDraws + 1);
+      assert.ok(countDrawCalls(shuttle.root) <= SHUTTLE_SPECS.maxDrawCalls);
+    }
+    shuttle.update({ cargo, sideLift: null });
+    assert.equal(countDrawCalls(shuttle.root), loadedDraws);
+  }
+
   shuttle.update({ cargo: null });
   assert.equal(shuttle.mountedCargo, null, "cargo detached cleanly");
 
@@ -502,8 +581,36 @@ check("T_PM_07 Port Shuttle articulation, ZYX ramp pitch alignment, deckZ=1.32m 
 
   const spy = spyDisposal(shuttle.root);
   shuttle.dispose();
+  assert.equal(freed, 2, "detached lift buffers and geometry each freed once");
   assert.ok(spy.geoms.every((g) => g.disposed), "shuttle geoms disposed");
   assert.ok(spy.mats.every((m) => m.disposed), "shuttle mats disposed");
+});
+
+check("Port equipment updates only the instance buffers for parts that move", () => {
+  const sts = buildStsCrane(THREE);
+  const yard = buildRtgCrane(THREE);
+  const truck = buildPortShuttle(THREE);
+  const equipment = [sts, yard, truck];
+  const meshes = [sts.stayCablesInst, sts.twistlocksInst, yard.bogiesInst, yard.wheelsInst, yard.twistlocksInst, truck.trailerBogieInst];
+  const start = meshes.map(m => m.instanceMatrix.version);
+  const edits = () => meshes.map((m, i) => m.instanceMatrix.version - start[i]);
+  try {
+    for (const x of equipment) x.update({ x: 10, spreaderZ: 12, trolleyY: 2, timeSec: 5, active: true });
+    truck.update({ steerAngle: 0.2 });
+    assert.deepEqual(edits(), [0, 0, 0, 0, 0, 0]);
+    assert.ok(truck.trailerPivot.rotation.z > 0);
+    assert.equal(yard.spreaderGroup.position.y, 2);
+    sts.update({ boomAngle: 0.5 });
+    yard.update({ wheelSpinRad: 0.2 });
+    truck.update({ wheelSpin: 0.8 });
+    assert.deepEqual(edits(), [1, 0, 0, 1, 0, 1]);
+    yard.update({ wheelSteerRad: 0.1, twistlockAngle: 0.1 });
+    sts.update({ spreaderLen: STS_CRANE_SPECS.spreaderLen20M });
+    for (const x of equipment) x.update();
+    assert.deepEqual(edits(), [1, 1, 1, 2, 1, 1]);
+  } finally {
+    for (const x of equipment) x.dispose();
+  }
 });
 
 check("T_PM_08 Full WebGL2 render pass across combined port terminal scene + CSM lamp shader verification (0 errors)", () => {

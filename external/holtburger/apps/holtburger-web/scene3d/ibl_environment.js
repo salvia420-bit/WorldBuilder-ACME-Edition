@@ -77,8 +77,10 @@ export function readPmremPrecompileFlag(search) {
 export const PMREM_WAIT_MAX_MS = 2000;
 /** The sky is re-warmed this long before a refresh is due (≤ 1 call/s). */
 export const PMREM_WARM_LEAD_MS = 2500;
-/** fromScene's default cube size (three r184) — the size the targets are pre-allocated for. */
-export const PMREM_SIZE = 256;
+// Both the initial scene capture and subsequent filtered cube updates
+// must generate the same CubeUV layout. Its height is part of the shader
+// key for every material using scene.environment.
+export const PMREM_SIZE = 128;
 const _isClipSpaceOverlay = (o) => o?.userData?.__clipSpaceOverlay === true;
 
 export function readIblFlag() {
@@ -107,7 +109,7 @@ export function readIblRefreshMs() {
   }
 }
 
-const ENV_CUBE_SIZE = 128;
+const ENV_CUBE_SIZE = PMREM_SIZE;
 
 /**
  * 2026-10-08 `?waterClouds` (DEFAULT ON; `=off` escape) — composite the
@@ -149,14 +151,14 @@ export function readWaterCloudsFlag(search) {
  * fromScene result is copied into it with `renderer.copyTextureToTexture` and
  * then freed. For a level-0 render-target texture r184 copies with
  * copyTexSubImage2D from a read framebuffer: both targets are built by the same
- * `_createRenderTarget` call shape — 768x1024, RGBA16F half float (copyable
+ * `_createRenderTarget` call shape — 384x512, RGBA16F half float (copyable
  * under EXT_color_buffer_float, which three enables at init and which these
  * half-float targets already need to be rendered at all), same filters, same
  * CubeUV mapping — so it is an exact texel copy and every material samples the
  * same values it sampled from the fresh target before. (The fresh fromScene
  * target is still allocated and freed per refresh, as before: fromScene has no
- * target parameter, and fromCubemap(…, target) — which has one — is a
- * different filter chain, not pixel-identical.)
+ * target parameter.) Sliced outdoor refreshes already use fromCubemap.
+ * There the kept target can receive the filtered image directly.
  * Off, or no copyTextureToTexture / a shape mismatch / a lost-and-restored
  * context (the kept texture has no GL object) / a throw / a GL error on the
  * session's first copy (gl.getError-checked once; then off for the session):
@@ -265,7 +267,7 @@ export class IblEnvironment {
     // (liveScene3d.iblEnvironment.stableEnvStats): refreshes copied into the
     // kept target, and refreshes that had to swap although the flag is on.
     this.stableEnv = readIblStableEnvFlag();
-    this.stableEnvStats = { copies: 0, fallbacks: 0, glError: 0 };
+    this.stableEnvStats = { copies: 0, inPlace: 0, fallbacks: 0, glError: 0 };
     this._copyGlChecks = 0;
 
     // HDR half-float — the takram sky writes physical radiance well above
@@ -352,7 +354,7 @@ export class IblEnvironment {
 
   // three r184 PMREMGenerator builds its GGX + blur materials (and the ping-pong
   // target) lazily in `_allocateTargets()` on the first fromScene; do that now
-  // for fromScene's default size so the very materials the refresh will draw
+  // at the shared capture size so the very materials the refresh will draw
   // exist to be compiled, plus a key-identical proxy of the lazily built
   // PMREM.Background box material (MeshBasic, BackSide, drawn as its own scene).
   // Private API, feature-checked: absent → only the proxy and the sky warm.
@@ -622,7 +624,7 @@ export class IblEnvironment {
     try {
       // PMREM for standard materials. New RT per call (three r184 has no
       // reuse API for fromScene).
-      const rt = this._pmrem.fromScene(this.skyScene, 0.03, 0.1, 1e7, { position: this._viewPos });
+      const rt = this._pmrem.fromScene(this.skyScene, 0.03, 0.1, 1e7, { position: this._viewPos, size: PMREM_SIZE });
       // ?iblStableEnv (default): copy it into the target scene.environment
       // already holds, so the env texture object never changes and no
       // material re-resolves its program. First refresh / off: swap.
@@ -744,6 +746,23 @@ export class IblEnvironment {
     }
   }
 
+  // The outdoor slices already use fromCubemap, which accepts a destination
+  // target. Keep fromScene for the first, cave and immediate sky captures.
+  // Besides using a different filter, it initializes the generator's scratch
+  // buffers for this layout. Never reuse a stale attachment after context loss.
+  _outdoorPmremTarget() {
+    const rt = this._pmremRT;
+    const tex = rt?.texture;
+    if (!this.stableEnv || !tex || this.scene.environment !== tex ||
+        this._cubeRT.width !== PMREM_SIZE ||
+        rt.width !== 3 * PMREM_SIZE || rt.height !== 4 * PMREM_SIZE ||
+        tex.mapping !== THREE.CubeUVReflectionMapping ||
+        tex.type !== THREE.HalfFloatType || tex.format !== THREE.RGBAFormat) return null;
+    const r = this.renderer;
+    if (r.getRenderTarget() === rt || !r.properties?.get?.(tex)?.__webglTexture) return null;
+    return rt;
+  }
+
   _stepSlicedOutdoorRefresh(nowMs) {
     if (this._slicePhase === 1) {
       this._updateViewPos();
@@ -754,8 +773,11 @@ export class IblEnvironment {
       this._slicePhase = 3;
     } else if (this._slicePhase === 3) {
       this._slicePhase = 0;
-      const rt = this._pmrem.fromCubemap(this._cubeRT.texture);
-      if (!this._copyIntoStableEnv(rt)) {
+      const dest = this._outdoorPmremTarget();
+      const rt = this._pmrem.fromCubemap(this._cubeRT.texture, dest);
+      if (dest && rt === dest) {
+        this.stableEnvStats.inPlace += 1;
+      } else if (!this._copyIntoStableEnv(rt)) {
         const old = this._pmremRT;
         this.scene.environment = rt.texture;
         this._pmremRT = rt;
@@ -804,7 +826,7 @@ export class IblEnvironment {
 
   _applyCaveEnvironment() {
     const caveScene = this._ensureCaveScene();
-    const rt = this._pmrem.fromScene(caveScene, 0.04, 0.1, 50);
+    const rt = this._pmrem.fromScene(caveScene, 0.04, 0.1, 50, { size: PMREM_SIZE });
     if (!this._copyIntoStableEnv(rt)) {
       const old = this._pmremRT;
       this.scene.environment = rt.texture;
@@ -839,7 +861,10 @@ export class IblEnvironment {
     }
   }
 
-  tick(nowMs, terrainMaterials) {
+  tick(nowMs, terrainMaterials, camera = this.camera) {
+    // The dome follows the active viewer. Match its origin and the cloud
+    // projection on the next capture, without forcing another refresh.
+    this.camera = camera;
     const sd = globalThis.window?.liveScene3d?.skyDome ?? null;
     const sealedUnderground = !!(sd && sd._lastIsIndoor && sd._lastSkyBlocked);
     if (sealedUnderground) {

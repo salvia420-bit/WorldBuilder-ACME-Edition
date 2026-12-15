@@ -25,6 +25,8 @@ import * as THREE from "three";
 import {
   analyzeGeometryFootprint,
   createInteriorMask,
+  setGroundFloor,
+  nearestTownGround,
   STATIC_FOOTPRINT_MAX_Z,
   BUILDING_FOOTPRINT_MAX_Z,
   HOLLOW_FOOTPRINT_FILL_MAX,
@@ -123,6 +125,25 @@ function check(label, cond, detail = "") {
 function section(title) {
   // eslint-disable-next-line no-console
   console.log(`\n-- ${title} --`);
+}
+
+{
+  const world = {}, p = { x: 41940.8, y: 16419, z: 20 };
+  const root = new THREE.Group();
+  root.position.set(p.x, p.y, p.z);
+  setGroundFloor(world, 1, root, 2.12, 2.12, true);
+  root.position.x += 50;
+  setGroundFloor(world, 2, root, 2.12, 2.12, true);
+  root.position.x -= 49;
+  setGroundFloor(world, 3, root, 2, 3);
+  check("a nearby depot does not override the control node", nearestTownGround(world, p)?.x === p.x);
+  check("teleport overlap uses the closest town independent of packet order",
+    nearestTownGround(world, { ...p, x: p.x + 49 })?.x === p.x + 50);
+  check("distant or other-world fixtures cannot trim this meadow",
+    nearestTownGround(world, { x: 30, y: 90 }) === null && nearestTownGround({}, p) === null);
+  setGroundFloor(world, 1, null);
+  setGroundFloor(world, 2, null);
+  check("town unloading restores ordinary grass", nearestTownGround(world, p) === null);
 }
 
 /** Build an axis-aligned box BufferGeometry spanning [x0..x1] x [y0..y1] x [z0..z1] in AC Z-up local space. */

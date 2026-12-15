@@ -7,6 +7,7 @@
 // (accepts 1/on/true/yes). The try keeps import-stripping source-eval
 // harnesses (no `wireframeFlagOn` binding) at the default (off).
 import { wireframeFlagOn } from "./wireframe_flag.js";
+import { readSearchParam } from "./search_param.js";
 const WIREFRAME_MODE = (() => {
   try {
     return wireframeFlagOn();
@@ -1260,7 +1261,7 @@ import {
 // decode-priority (2026-07-10): tag current/server-LB entity-surface decodes
 // urgent — lane-0 dispatch in the bake-worker queue + fetch-semaphore bypass
 // in the decoding wasm instance, same signal statics/buildings/terrain use.
-import { isNearPlayerLb } from "./landblock_lru.js";
+import { isNearPlayerLb, STREAM_URGENCY_ENABLED } from "./landblock_lru.js";
 // 2026-08-03 residency #9 — reaper keep-zone radius, derived from the one
 // residency policy constant (base 5 + 3 = 8, unchanged). `?entityReapRadius`
 // grammar is preserved verbatim there. See the block near REAP_GRACE_MS above.
@@ -1467,6 +1468,7 @@ import { prewarmSubtree, scheduleArchetypeWarm, ENTITY_WARM_ON } from "./bake_pr
 import {
   materialCanCastShadow,
   SURFACE_TYPE,
+  SURFACE_CATEGORY,
   applySurfaceRenderState,
   applyClipMapRenderState,
   applyRetailSinglePass,
@@ -1594,6 +1596,7 @@ import {
   placeLightInObjectFrame,
   SUPPRESSED_SETUP_LIGHT_MODELS,
 } from "./lighting.js";
+import { entityIsIndoors } from "./viewer_cell.js";
 import {
   waterSubmersionAt,
   isWaterSubmergibleCreature,
@@ -2174,7 +2177,7 @@ function _readIdleDesyncMode() {
 function _readPalettedPbrMode() {
   try {
     if (typeof window === "undefined" || !window.location) return "auto";
-    const raw = new URLSearchParams(window.location.search).get("palettedPbr");
+    const raw = readSearchParam(window.location.search, "palettedPbr");
     if (raw == null || raw === "") return "auto";
     const v = raw.trim().toLowerCase();
     if (v === "off" || v === "0" || v === "false" || v === "no") return "off";
@@ -2185,14 +2188,35 @@ function _readPalettedPbrMode() {
   }
 }
 
-function _palettedSurfaceMaterialProps(did) {
-  const u = (did >>> 0);
-  if (u === 0) return { roughness: 0.80, metalness: 0.02 };
-  const h = (Math.imul(u ^ (u >>> 13), 0x9e3779b1)) >>> 0;
-  const bucket = h & 7;
-  if (bucket === 0) return { roughness: 0.42, metalness: 0.30 }; // metallic armor / trim
-  if (bucket <= 2) return { roughness: 0.64, metalness: 0.04 };  // leather / hide / chitin
-  return { roughness: 0.82, metalness: 0.0 };                    // woven cloth / skin / fur
+// Eyes, nose and mouth are separate texture changes on human part 16.
+// Identify the part by its source textures. A helmet or another creature's
+// part 16 need not be a face. Texture-swap surface IDs are process-local
+// aliases allocated in spawn order, so deriving a finish from them made
+// adjacent strips of a single face switch between skin and polished metal.
+function _faceSurfaces(meta, groups) {
+  const swaps = meta?.textureChanges;
+  const head = groups?.[16];
+  if (!swaps || !head) return null;
+  for (let i = 0; i + 2 < swaps.length; i += 3) {
+    if (swaps[i] !== 16) continue;
+    const src = swaps[i + 1];
+    if (src === 0x0500024c || src === 0x050002f5 || src === 0x0500025c) {
+      // Spawn and redress have the converted parts. The recolor retry
+      // runs after those have become Groups in the live scene.
+      return new Set(head.surfaceDids ?? head.children?.map(c => c.userData?.surfaceDid));
+    }
+  }
+  return null;
+}
+
+function _palettedSurfaceMaterialProps(state, flags) {
+  const matte = state?.face || (flags & SURFACE_TYPE.Diffuse);
+  const metal = !matte && state?.category === SURFACE_CATEGORY.Metal;
+  const hide = !matte && state?.category === SURFACE_CATEGORY.Wood;
+  const override = state?.roughnessOverride;
+  const roughness = Number.isFinite(override) && override >= 0 && override <= 1
+    ? override : metal ? 0.42 : hide ? 0.64 : 0.82;
+  return { roughness, metalness: metal ? 0.30 : 0 };
 }
 
 function _installPalettedWeeniePbrPatch(mat) {
@@ -2639,6 +2663,8 @@ import { castSuppressReason } from "../ui/ac_cast_predict.js";
 // entity resolves warm (table + scripts + emitters already in the DAT
 // caches) instead of paying the full cold async chain at cue time.
 import { fetchPhysicsScriptTable } from "../ui/ac_physics_script_table.js";
+import { lowBandwidth } from "./bandwidth_tier.js";
+import { warmEffectRecords, warmScriptIds, playerGraphics, warmPlayerGraphics, yieldForEffects } from "./effect_prewarm.js";
 // T6: reuse the particle runtime's shared RNG hook so the CallPES delay
 // jitter is the same mockable uniform[0,1) the rest of scene3d/particles
 // draws from (Math.random by default, deterministic under setRng in tests).
@@ -3586,8 +3612,8 @@ export function tickEntityRenderVisibility(scene3d, culler) {
   const frameNo = occ ? occ.frame : 0;
   // ?rigCellGate (cells-portals-1, DEFAULT ON; =off escape) — retail draws an
   // object only through the cells the portal walk reached (PView::DrawCells →
-  // DrawObjCellForDummies, acclient.c:461450), and the indoor ?occlusionCull
-  // is disarmed. Only while the viewer is indoors AND the ?indoorDepthSplit is
+  // DrawObjCellForDummies, acclient.c:461450). Only while the viewer is
+  // indoors AND the ?indoorDepthSplit is
   // armed: its narrowed cell set is our cell_draw_list. See rig_cell_gate.js.
   let cellGated = 0;
   let rigGateArmed = false;
@@ -3696,7 +3722,10 @@ export function tickEntityRenderVisibility(scene3d, culler) {
     // ?occlusionCull (occlusion_cull.js) — a frustum-visible rig whose padded
     // bounds put no sample on screen (behind a building, inside a shop seen
     // from the street) is not submitted: ~40 part draws per humanoid.
-    if (want && occ && occ.armed) {
+    // A sealed dungeon proxy must see the same depth buffer as the rig.
+    // Leave the rig visible if the seal changed since the cell walk.
+    if (want && occ?.armed && (occ.layer === 0 ||
+        (scene3d._indoorLandscapeGate?.skip === true && inst.root.layers?.test(occ.group.layers)))) {
       const b = _occEntityBox(inst, frameNo);
       // String key: cell proxies are keyed by numeric cell id in the same map.
       if (b && !occ.want(inst._occKey ?? (inst._occKey = "e" + (inst.guid >>> 0)), b[0], b[1], b[2], b[3], b[4], b[5])) {
@@ -4869,11 +4898,15 @@ export class EntityManager {
     this._scriptManagersForGuid = new Map();
     /** @type {Set<number>} */
     this._particleChainsAttached = new Set();
-    // Track B7 (2026-06-08): PhysicsScriptTable DIDs already prewarmed
-    // (spawn-time warm of table + scripts + emitters + ParticleManager)
-    // so the same table isn't re-walked for every entity that shares it.
-    /** @type {Set<number>} */
-    this._prewarmedScriptTables = new Set();
+    // Table DID → local player GUID, or zero for an NPC pass. A table
+    // shared by a crowd can be promoted when the player appears later.
+    /** @type {Map<number, number>} */
+    this._prewarmedScriptTables = new Map();
+    // Script → emitter IDs and emitter → graphics ID. In-flight
+    // reads resolve to the IDs before releasing their map slot.
+    this._prewarmedEffectRecords = new Map();
+    this._canonicalCastPrewarm = null;
+    this._worldParticleMaterial = null;
     // F.D-fu3 (2026-05-20): per-guid promise that resolves when the
     // H2 chain walker has fully landed (including all `addEmitter`
     // awaits + setTimeout schedules for Sound hooks). Distinct from
@@ -5145,7 +5178,12 @@ export class EntityManager {
     const lodPoseless =
       ((meta.landblockId ?? 0) >>> 0) === 0 &&
       !(meta.x || meta.y || meta.z);
-    const lodFetch = lodPoseless
+    // The local player stays at full detail in _tickDynamicLod. Apply
+    // that rule at spawn as well. A cold band lookup otherwise blocks the
+    // urgent rig fetch, and the login camera may still be in another town.
+    // Keep the shared distance memo intact for other users of this model.
+    const localFullDetail = this._isLocalPlayerGuid(guid);
+    const lodFetch = localFullDetail || lodPoseless
       ? null
       : this.wasmExports?.fetch_entity_degrade_for_distance;
     if (typeof lodFetch === "function") {
@@ -5281,6 +5319,10 @@ export class EntityManager {
     // BUG-3 urgency centre — the same `(meta.landblockId ?? 0) >>> 0` the
     // recolour fetch at the surfaces stage already measures against.
     const _urgentLb = (meta.landblockId ?? 0) >>> 0;
+    // The player ID arrives before either landblock centre is guaranteed
+    // to exist. Waiting for a proximity match here can put the player
+    // behind the entire town, including the NPCs that follow this spawn.
+    const localUrgent = localFullDetail && STREAM_URGENCY_ENABLED && APPEARANCE_URGENT_ON;
     const bakeOpts = {
       modelChanges,
       textureChanges,
@@ -5297,7 +5339,7 @@ export class EntityManager {
       // own but hangs off a rig that IS near, and "trying gear on" is exactly
       // the latency this flag targets, so treat poseless as urgent too.
       urgent: APPEARANCE_URGENT_ON && (
-        _urgentLb === 0 || isNearPlayerLb(this.scene3d, _urgentLb)
+        localUrgent || _urgentLb === 0 || isNearPlayerLb(this.scene3d, _urgentLb)
       ),
     };
     // P11 (2026-07-04) — the spawn-time bake used to be FATAL on reject: a
@@ -5448,7 +5490,7 @@ export class EntityManager {
     // tick recheck re-queries the band at the live distance and respawns when
     // it crosses. `lodOriginalSetup` is captured BEFORE the spawn-time
     // substitution so the recheck always asks the band table from full detail.
-    inst._lodOriginalSetup = lodOriginalSetup;
+    inst._lodOriginalSetup = localFullDetail ? 0 : lodOriginalSetup;
     inst._lodSub = lodSubstitute;
     // render-perf-2: drop a setup that can never substitute (no chain, or a
     // multi-part rig) from the T9 tick — see `_gateLodChain`.
@@ -5477,6 +5519,7 @@ export class EntityManager {
     const hasPaletteSubs =
       paletteId !== 0 ||
       (subPalettes && subPalettes.length > 0);
+    const faceSurfaces = hasPaletteSubs ? _faceSurfaces(meta, partGroups) : null;
     // R-8 (net-fixwave 2026-07-09) — decode-audit capture for the recolored-path
     // recovery ladder armed at the bottom of this function. `decodeMisses`
     // (P2↔P3 ABI; 0 on legacy wasm) flags an incomplete walk even when every
@@ -5602,7 +5645,7 @@ export class EntityManager {
               fetchDids,
               paletteId,
               subPalettes,
-              isNearPlayerLb(this.scene3d, (meta.landblockId ?? 0) >>> 0)
+              localUrgent || isNearPlayerLb(this.scene3d, _urgentLb)
             );
             // R-8 — call-level decode audit (both fields null/0 on legacy
             // wasm). Proven-absent DIDs seed the per-entity skip set so the
@@ -5666,6 +5709,9 @@ export class EntityManager {
             // afterwards). Fail-soft: missing getters → 0 (opaque).
             const palSurfaceState = {
               surfaceType: (sp.surfaceType ?? 0) >>> 0,
+              category: sp.category,
+              roughnessOverride: sp.roughnessOverride,
+              face: faceSurfaces?.has(did),
               translucency: typeof sp.translucency === "number" ? sp.translucency : 0.0,
               luminosity: typeof sp.luminosity === "number" ? sp.luminosity : 0.0,
               diffuse: typeof sp.diffuse === "number" ? sp.diffuse : 0.0,
@@ -5793,7 +5839,7 @@ export class EntityManager {
         // statics.js:1963-1969 / buildings.js:864-869.
         const spFetchRaw = surfacePixelsFetcher(this.wasmExports);
         const spUrgent = APPEARANCE_URGENT_ON && (
-          _urgentLb === 0 || isNearPlayerLb(this.scene3d, _urgentLb)
+          localUrgent || _urgentLb === 0 || isNearPlayerLb(this.scene3d, _urgentLb)
         );
         await this.materialCache.preload(
           [...allSurfaceDids],
@@ -6831,7 +6877,7 @@ export class EntityManager {
       let tableDid = 0;
       try { tableDid = (this.getPhysicsScriptTableDid(guid) >>> 0); } catch (_) { tableDid = 0; }
       if (tableDid !== 0) {
-        this._prewarmPhysicsScriptTable(tableDid, root).catch(() => {});
+        this._prewarmPhysicsScriptTable(tableDid, root, guid).catch(() => {});
       }
     }
     // Follow-on #10 (3D port state doc) — DOM nameplate overlay. Skip
@@ -7149,6 +7195,7 @@ export class EntityManager {
       // Only a COMPLETE refetch (misses === 0; null = legacy wasm, in which
       // case the sweep can never have been armed) may swap textured meshes.
       const sweepComplete = sweep && !!results && (refetchMisses ?? 0) === 0;
+      const faceSurfaces = _faceSurfaces(inst.meta, inst.parts);
       for (let i = 0; i < fetchDids.length; i += 1) {
         const did = fetchDids[i] >>> 0;
         const sp = results ? results[i] : null;
@@ -7161,6 +7208,9 @@ export class EntityManager {
         // (mirrors the spawn-path twin).
         const palSurfaceState = {
           surfaceType: (sp.surfaceType ?? 0) >>> 0,
+          category: sp.category,
+          roughnessOverride: sp.roughnessOverride,
+          face: faceSurfaces?.has(did),
           translucency: typeof sp.translucency === "number" ? sp.translucency : 0.0,
           luminosity: typeof sp.luminosity === "number" ? sp.luminosity : 0.0,
           diffuse: typeof sp.diffuse === "number" ? sp.diffuse : 0.0,
@@ -7266,7 +7316,7 @@ export class EntityManager {
    * Retail mapping: blend states D3DPolyRender::SetSurface acclient.c:454470
    * (Alpha → SRCALPHA/INVSRCALPHA), :454513 (Translucent), emissive @454688.
    */
-  _applyPalettedWeeniePbrAndCsm(mat, flags, did = 0) {
+  _applyPalettedWeeniePbrAndCsm(mat, flags, state) {
     if (!mat) return;
     const pbrMode = _readPalettedPbrMode();
     if (pbrMode === "off") return;
@@ -7281,7 +7331,7 @@ export class EntityManager {
     if (isAdditive || isTranslucent || isAlpha || isInvAlpha) return;
     if (mat.transparent && !(mat.alphaTest > 0)) return;
 
-    const props = _palettedSurfaceMaterialProps(did);
+    const props = _palettedSurfaceMaterialProps(state, flags);
     mat.roughness = props.roughness;
     mat.metalness = props.metalness;
 
@@ -7297,7 +7347,7 @@ export class EntityManager {
       if (typeof installLightClampShaderPatch === "function") {
         installLightClampShaderPatch(mat);
       }
-      _installPalettedWeeniePbrPatch(mat);
+      if (!state?.face) _installPalettedWeeniePbrPatch(mat);
     }
   }
 
@@ -7308,7 +7358,7 @@ export class EntityManager {
     mat.userData = { ...(mat.userData || {}), surfaceTypeFlags: flags };
     if (flags === 0) {
       if (typeof this?._applyPalettedWeeniePbrAndCsm === "function") {
-        this._applyPalettedWeeniePbrAndCsm(mat, 0, did);
+        this._applyPalettedWeeniePbrAndCsm(mat, 0, state);
       }
       return; // fail-soft: empty/fallback surface stays opaque
     }
@@ -7341,7 +7391,7 @@ export class EntityManager {
         { texture: mat.map ?? null },
       );
       if (typeof this?._applyPalettedWeeniePbrAndCsm === "function") {
-        this._applyPalettedWeeniePbrAndCsm(mat, flags, did);
+        this._applyPalettedWeeniePbrAndCsm(mat, flags, state);
       }
       return;
     }
@@ -7453,7 +7503,7 @@ export class EntityManager {
     // actually made this material transparent.
     applyRetailSinglePass(mat);
     if (typeof this?._applyPalettedWeeniePbrAndCsm === "function") {
-      this._applyPalettedWeeniePbrAndCsm(mat, flags, did);
+      this._applyPalettedWeeniePbrAndCsm(mat, flags, state);
     }
     mat.needsUpdate = true;
   }
@@ -7506,9 +7556,14 @@ export class EntityManager {
       inst._noDrawWeenie ||
       inst._isProjectile ||
       inst._ballistic ||
-      inst._isAirborne ||
-      ((inst._outdoorCellIdx ?? 0) & 0x7fff) >= 0x0100
+      inst._isAirborne
     ) {
+      return z;
+    }
+    // This path handles remote poses. A creature entering a cell under
+    // a lake must leave the water pass even before its next outdoor pose.
+    if (entityIsIndoors(inst)) {
+      if (inst._isWaterSubmerged) unregisterSubmergedEntity(this.scene3d, inst.guid, inst);
       return z;
     }
     const wInfo =
@@ -9453,45 +9508,46 @@ export class EntityManager {
    *      CreateParticle ParticleEmitters (0x32) — the DAT records the
    *      resolver will need. Bounded so a table with many PScriptTypes
    *      doesn't fan out into a huge prefetch storm on every spawn.
+   *   4. On fast connections, shared model geometry and materials for
+   *      common player effects. No emitters or animation state are created.
    *
    * Never throws — every fetch is individually guarded; the caller
    * attaches a `.catch(() => {})` for belt-and-braces.
    *
    * @param {number} tableDid — 0x34xxxxxx PhysicsScriptTable DID (nonzero)
    * @param {THREE.Object3D} rig — the entity rig, for ParticleManager wiring
+   * @param {number} [entityGuid] — spawning entity, when known
    * @returns {Promise<void>}
    */
-  async _prewarmPhysicsScriptTable(tableDid, rig) {
-    const td = (tableDid >>> 0);
-    if (td === 0) return;
-    // Perf (2026-06-27): on the FIRST PhysicsScriptTable prewarm of the
-    // session, also kick off a one-time background warm of the SHARED cast/
-    // effect PhysicsScripts (Launch/Explode/cast-glyphs — the canonical
-    // PlayScript→PhysicsScript map, refCount up to 101 across tables) so the
-    // first war/void cast resolves to real VFX warm instead of paying the cold
-    // fetchPhysicsScript + per-hook fetchParticleEmitter chain ON the cast
-    // frame. That cold chain is the >0.5 s stall that trips the dt-recovery
-    // window (index.js:1763-1776) into freezing the sim — which (pre the
-    // _tickBallisticProjectiles fix) also froze the spell projectile mid-flight.
-    // Chunked + fire-and-forget so the warm itself never stalls a frame.
-    if (!this._canonicalCastPrewarmStarted) {
-      this._canonicalCastPrewarmStarted = true;
-      this._prewarmCanonicalCastScripts().catch(() => {});
-    }
-    // Dedup: only prewarm a given table DID once per session. The DAT
-    // caches make repeat fetches cheap, but skipping the walk entirely
-    // avoids redundant parse cost when many entities share a table.
-    if (this._prewarmedScriptTables.has(td)) return;
-    this._prewarmedScriptTables.add(td);
+  async _prewarmPhysicsScriptTable(tableDid, rig, entityGuid) {
+    const td = tableDid >>> 0;
+    if (!td || this._disposed) return;
+    const guid = this._localPlayerGuid();
+    const previous = this._prewarmedScriptTables.get(td);
+    if (previous !== undefined && (!guid || previous === guid || (entityGuid && entityGuid !== guid))) return;
+    const player = !!guid && (entityGuid === guid || this.getPhysicsScriptTableDid(guid) === td);
+    if (previous !== undefined && !player) return;
+    const owner = player ? guid : 0;
+    this._prewarmedScriptTables.set(td, owner);
+    const current = () => !this._disposed && this._prewarmedScriptTables.get(td) === owner;
+
+    // One shared read of the canonical cast table, outside the spawn
+    // and playback paths. A cast never waits for this background work.
+    this._canonicalCastPrewarm ??= this._prewarmCanonicalCastScripts().catch(() => {});
 
     // 1. Warm the world ParticleManager (idempotent — returns the
     //    existing one when already built).
     try { await this._ensureWorldParticleManager(rig); } catch (_) {}
 
     // 2. Warm the table JSON via the cached facade.
+    if (!current()) return;
     let table;
     try { table = await fetchPhysicsScriptTable(td); } catch (_) { table = null; }
-    if (!table || !table.scripts || typeof table.scripts !== "object") return;
+    if (!current()) return;
+    if (!table || !table.scripts || typeof table.scripts !== "object") {
+      this._prewarmedScriptTables.delete(td);
+      return;
+    }
 
     const wasm = this.wasmExports;
     if (!wasm || typeof wasm.fetchPhysicsScript !== "function") return;
@@ -9499,34 +9555,28 @@ export class EntityManager {
     // 3. Prefetch a bounded set of the resolvable scripts + their
     //    CreateParticle emitters. Collect unique scriptDids first (the
     //    same DID can appear under multiple PScriptTypes), then cap.
-    const PREWARM_SCRIPT_CAP = 16;
-    const scriptDids = new Set();
-    for (const key of Object.keys(table.scripts)) {
-      const entries = table.scripts[key];
-      if (!Array.isArray(entries)) continue;
-      for (const ent of entries) {
-        const did = (ent?.scriptDid >>> 0);
-        if (did !== 0) scriptDids.add(did);
-        if (scriptDids.size >= PREWARM_SCRIPT_CAP) break;
-      }
-      if (scriptDids.size >= PREWARM_SCRIPT_CAP) break;
+    const scriptDids = Array.from(warmScriptIds(table.scripts, player));
+    // Overlap the player's requests in small waves. Keep NPC reads
+    // serial so crowded areas don't flood the background fetch queue.
+    const width = player ? 4 : 1;
+    for (let i = 0; i < scriptDids.length; i += width) {
+      if (!current()) return;
+      await warmEffectRecords(wasm, scriptDids.slice(i, i + width), this._prewarmedEffectRecords);
     }
+    const materialFor = this._worldParticleMaterial;
+    if (!player || !materialFor || WIREFRAME_MODE || lowBandwidth()) return;
+    const active = () => current() && this._localPlayerGuid() === guid;
+    if (!active()) return;
 
-    const canFetchEmitter = (typeof wasm.fetchParticleEmitter === "function");
-    for (const scriptDid of scriptDids) {
-      let ps;
-      try { ps = await wasm.fetchPhysicsScript(scriptDid); } catch (_) { continue; }
-      if (!ps || typeof ps.takeEntries !== "function" || !canFetchEmitter) continue;
-      let entriesJs;
-      try { entriesJs = ps.takeEntries(); } catch (_) { continue; }
-      if (!Array.isArray(entriesJs)) continue;
-      for (const e of entriesJs) {
-        if (e.hookType !== 13 && e.hookType !== 26) continue;
-        const emitterDid = (e.createParticleEmitterId >>> 0);
-        if (emitterDid === 0) continue;
-        try { await wasm.fetchParticleEmitter(emitterDid); } catch (_) { /* warm-only */ }
-      }
-    }
+    // Prepare the first effects as soon as their own records arrive.
+    // Other shapes can use the canonical pass without more script reads.
+    const records = this._prewarmedEffectRecords;
+    const first = playerGraphics(table.scripts, records, true);
+    await warmPlayerGraphics(first, materialFor, active);
+    await this._canonicalCastPrewarm;
+    if (!active()) return;
+    const rest = playerGraphics(table.scripts, records).filter(id => !first.includes(id));
+    await warmPlayerGraphics(rest, materialFor, active);
   }
 
   /**
@@ -9537,16 +9587,13 @@ export class EntityManager {
    * PlayScript map and may be cold until the matching entity happens to spawn.
    * Warming them up front means the player's first war/void cast resolves to
    * real emitters without the cold fetchPhysicsScript + fetchParticleEmitter
-   * chain landing on the cast frame (the >0.5 s hitch). DAT-cache warm only
-   * (no geometry/material build, no manager mutation) → zero visual/behaviour
-   * change. Chunked under a tiny per-slice time budget with a yield between
-   * slices so the warm never itself causes a stall. Fired once per session.
+   * chain landing on the cast frame. Keep only record IDs here. The
+   * player warmer can reuse their links once this job finishes.
    * @private
    */
   async _prewarmCanonicalCastScripts() {
     const wasm = this.wasmExports;
     if (!wasm || typeof wasm.fetchPhysicsScript !== "function") return;
-    const canFetchEmitter = typeof wasm.fetchParticleEmitter === "function";
     // Load the canonical PlayScript→PhysicsScript map (generated data file).
     let canon;
     try {
@@ -9560,79 +9607,20 @@ export class EntityManager {
       return; // data file absent / unreadable → silently skip (warm is opt-in perf)
     }
     if (!canon || typeof canon !== "object") return;
-    // Unique 0x33 PhysicsScript DIDs from the map, skipping any already warmed
-    // by an entity-table prewarm (the DAT cache makes a repeat fetch cheap, but
-    // skipping avoids redundant parse work).
-    const dids = [];
-    const seen = this._prewarmedCanonicalScripts || (this._prewarmedCanonicalScripts = new Set());
-    for (const k of Object.keys(canon)) {
-      const did = (parseInt(canon[k] && canon[k].scriptDid, 16) || 0) >>> 0;
-      if (did && !seen.has(did)) { seen.add(did); dids.push(did); }
-    }
+    const dids = Array.from(new Set(Object.values(canon)
+      .map(entry => parseInt(entry?.scriptDid, 16) >>> 0)
+      .filter(did => did && !this._prewarmedEffectRecords.has(did))));
     if (dids.length === 0) return;
-    const yieldOnce = () =>
-      new Promise((r) =>
-        typeof requestIdleCallback === "function"
-          ? requestIdleCallback(() => r(), { timeout: 250 })
-          : setTimeout(r, 16),
-      );
-    // PREWARM-WIDTH (2026-08-04) — the original driver was a `do…while` whose
-    // exit test is a 3 ms CPU budget (`performance.now() < budgetEnd`), written
-    // when the per-script cost was a synchronous wasm DAT parse. It is not any
-    // more: every iteration now `await`s a NETWORK fetch, and on a 150 ms-RTT
-    // tunnel the very first await blows a 3 ms budget, so the `do…while` ran
-    // EXACTLY ONE script per slice and then paid `yieldOnce()` — a
-    // `requestIdleCallback(timeout: 250)`. Effective rate: one script per
-    // (RTT + up to 250 ms), i.e. ~0.4 s each, so a canonical set of several
-    // dozen scripts took tens of seconds to warm and was still cold when the
-    // player actually cast. That is the "prewarm exists but the first cast is
-    // still cold" gap.
-    //
-    // Fix: keep the yield-between-slices shape (it is what keeps the wasm
-    // PARSES from accumulating into one frame stall — still a real concern),
-    // but make each slice a BOUNDED PARALLEL WAVE so the RTTs overlap instead
-    // of stacking. Per slice: one wave for the scripts, then one wave for every
-    // emitter DID discovered across the whole slice. Cost per slice is ~2 RTT
-    // regardless of width, so the whole canonical set warms in
-    // ceil(N/WIDTH) × (2·RTT + idle) instead of N × (RTT + idle).
-    //
-    // STAYS ON THE NORMAL LANE ON PURPOSE — no `urgent` argument here. This is
-    // speculative background work; letting it bypass the fetch semaphore would
-    // put it in direct contention with the player's actual in-flight cast,
-    // which is the exact starvation the urgent lane exists to prevent.
+    // A wave overlaps up to eight script requests, then reads their
+    // emitters together. Yield between waves and use the normal download
+    // queue so a real cast can still take priority.
     const PREWARM_FETCH_WIDTH = 8;
     let i = 0;
-    while (i < dids.length) {
+    while (!this._disposed && i < dids.length) {
       const slice = dids.slice(i, i + PREWARM_FETCH_WIDTH);
       i += slice.length;
-      const scripts = await Promise.all(
-        slice.map((did) =>
-          Promise.resolve(wasm.fetchPhysicsScript(did)).catch(() => null)),
-      );
-      if (canFetchEmitter) {
-        // Collect this slice's emitter DIDs, then fire them as ONE wave.
-        // Deduped: unlike the cast path these handles are discarded (warm-only,
-        // the DAT/shard cache is the product), so sharing a resolution is free.
-        const emitterDids = new Set();
-        for (const ps of scripts) {
-          if (!ps || typeof ps.takeEntries !== "function") continue;
-          let entries;
-          try { entries = ps.takeEntries(); } catch (_) { continue; }
-          if (!Array.isArray(entries)) continue;
-          for (const e of entries) {
-            if (e.hookType !== 13 && e.hookType !== 26) continue;
-            const emitterDid = (e.createParticleEmitterId >>> 0);
-            if (emitterDid !== 0) emitterDids.add(emitterDid);
-          }
-        }
-        if (emitterDids.size > 0) {
-          await Promise.all(
-            [...emitterDids].map((d) =>
-              Promise.resolve(wasm.fetchParticleEmitter(d)).catch(() => null)),
-          );
-        }
-      }
-      if (i < dids.length) await yieldOnce();
+      await warmEffectRecords(wasm, slice, this._prewarmedEffectRecords);
+      if (i < dids.length) await yieldForEffects();
     }
   }
 
@@ -14195,6 +14183,7 @@ export class EntityManager {
    * @private
    */
   async _applyAppearanceHotSwap(inst, newMeta, guid) {
+    const localUrgent = STREAM_URGENCY_ENABLED && APPEARANCE_URGENT_ON && this._isLocalPlayerGuid(guid);
     const setupId = (newMeta.modelId ?? newMeta.setupId ?? 0) >>> 0;
     if (!setupId) return false;
     const mtableId = (newMeta.mtableId ?? 0) >>> 0;
@@ -14228,7 +14217,7 @@ export class EntityManager {
         // exactly the case `prefetch.rs:375`'s `for _round in 0..8` serialises.
         urgent: APPEARANCE_URGENT_ON && (
           ((newMeta.landblockId ?? 0) >>> 0) === 0
-          || isNearPlayerLb(this.scene3d, (newMeta.landblockId ?? 0) >>> 0)
+          || localUrgent || isNearPlayerLb(this.scene3d, (newMeta.landblockId ?? 0) >>> 0)
         ),
       }
     );
@@ -14282,7 +14271,7 @@ export class EntityManager {
           dids,
           paletteId,
           subPalettes,
-          isNearPlayerLb(this.scene3d, (newMeta.landblockId ?? 0) >>> 0),
+          localUrgent || isNearPlayerLb(this.scene3d, (newMeta.landblockId ?? 0) >>> 0),
         );
         // R-8 — decode audit (see the spawn-path twin): misses arm the
         // ladder's sweep; proven absences join the per-entity skip set.
@@ -14295,6 +14284,7 @@ export class EntityManager {
         entityMaterials = new Map();
         const newOwnedMaterials = [];
         const newOwnedTextures = [];
+        const faceSurfaces = _faceSurfaces(newMeta, newPartGroups);
         for (let i = 0; i < dids.length; i += 1) {
           const did = dids[i] >>> 0;
           const sp = results[i];
@@ -14307,6 +14297,9 @@ export class EntityManager {
           // C1 — snapshot Surface (0x08) render-state BEFORE `sp.free()`.
           const palSurfaceState = {
             surfaceType: (sp.surfaceType ?? 0) >>> 0,
+            category: sp.category,
+            roughnessOverride: sp.roughnessOverride,
+            face: faceSurfaces?.has(did),
             translucency: typeof sp.translucency === "number" ? sp.translucency : 0.0,
             luminosity: typeof sp.luminosity === "number" ? sp.luminosity : 0.0,
             diffuse: typeof sp.diffuse === "number" ? sp.diffuse : 0.0,
@@ -14339,7 +14332,7 @@ export class EntityManager {
         const spFetchRaw = surfacePixelsFetcher(this.wasmExports);
         const hsLb = (newMeta.landblockId ?? 0) >>> 0;
         const hsUrgent = APPEARANCE_URGENT_ON && (
-          hsLb === 0 || isNearPlayerLb(this.scene3d, hsLb)
+          localUrgent || hsLb === 0 || isNearPlayerLb(this.scene3d, hsLb)
         );
         await this.materialCache.preload(
           [...allSurfaceDids],
@@ -15842,74 +15835,27 @@ export class EntityManager {
    */
   async _ensureWorldParticleManager(rig) {
     if (this._worldParticleManager) return this._worldParticleManager;
-    const { ParticleManager } = await import("./particles/index.js");
+    const { ParticleManager, particleModels } = await import("./particles/index.js");
     const adapter = await import("./adapter.js");
-    const meshToGeometryGroups = adapter.meshToGeometryGroups;
+    if (this._disposed || this._worldParticleManager) return this._worldParticleManager;
     const materialCache = this.materialCache;
     const ents_wasm = this.wasmExports;
-    // H3-bugfix (2026-05-12): same fix as sky_dome.js — must run
-    // wasm-side mesh through meshToGeometryGroups to get a real
-    // THREE.BufferGeometry. Otherwise new THREE.Mesh crashes with
-    // "Cannot read properties of null (reading 'morphAttributes')".
-    const resolveGfxObj = async (hwGfxObjId) => {
-      // Skip id 0 (no building/hardware GfxObj — a detach, or an entity with no
-      // placement model): fetchBuildingPlacement(0) always fails wasm-side and
-      // spammed `[entities/H2] fetchBuildingPlacement(0x0) failed` (2026-06-29).
-      if (!(hwGfxObjId >>> 0)) return null;
-      if (!ents_wasm || typeof ents_wasm.fetchBuildingPlacement !== "function") {
-        return null;
-      }
-      let bundle;
+    const models = particleModels(ents_wasm, adapter.meshToGeometryGroups);
+    this._worldParticleMaterial = async (hwGfxObjId) => {
+      if (!materialCache) return null;
+      const r = await models.get(hwGfxObjId);
+      if (this._disposed || !r?.surfaceDid) return null;
       try {
-        bundle = await ents_wasm.fetchBuildingPlacement(hwGfxObjId);
-      } catch (e) {
-        // eslint-disable-next-line no-console
-        console.warn(
-          `[entities/H2] fetchBuildingPlacement(0x${hwGfxObjId.toString(16)}) failed:`,
-          e
+        // 2026-06-20 ParticleViewer parity: UNLIT billboard material
+        // (texture × opacity, additive/alpha from the surface flag), NOT the
+        // lit MeshStandard entity path. `?particleUnlit=off` → legacy lit.
+        return await materialCache.getParticleUnlit(
+          r.surfaceDid,
+          ents_wasm.fetch_surfaces_pixels
         );
+      } catch (_) {
         return null;
       }
-      if ((bundle.partCount | 0) === 0) {
-        if (typeof bundle.free === "function") bundle.free();
-        return null;
-      }
-      const meshes = bundle.takePartMeshes();
-      if (typeof bundle.free === "function") bundle.free();
-      const wasmMesh = meshes[0];
-      if (!wasmMesh) return null;
-      const { groups, surfaceDids } = meshToGeometryGroups(wasmMesh);
-      if (typeof wasmMesh.free === "function") wasmMesh.free();
-      if (!groups || groups.length === 0) return null;
-      return {
-        geometry: groups[0].geometry,
-        surfaceDid: groups[0].surfaceDid || surfaceDids[0] || 0,
-      };
-    };
-    // PART-GEO-MEMO (2026-10-06): ONE geometry per particle GfxObj, shared by
-    // every emitter that draws it. ParticleManager.destroyParticleEmitter never
-    // disposes geometry ("cache-owned by the geometryFactory") — but this factory
-    // had no cache: each addEmitter decoded + uploaded a fresh geometry that was
-    // never freed. Live (1070, warmPark=off, Holtburg<->Yaraq x2): 743 orphaned
-    // particle geometries by the third Holtburg visit. Failed (null) resolves are
-    // not memoized, so a decode-starved miss can retry. `__cacheOwned` keeps the
-    // LB dispose loops off a geometry other emitters still draw.
-    const _resolveMemo = new Map(); // hwGfxObjId -> Promise<{geometry, surfaceDid}|null>
-    const resolveGfxObjShared = (hwGfxObjId) => {
-      const id = hwGfxObjId >>> 0;
-      let p = _resolveMemo.get(id);
-      if (!p) {
-        p = resolveGfxObj(id).then(
-          (r) => {
-            if (!r) { _resolveMemo.delete(id); return r; }
-            try { r.geometry.userData.__cacheOwned = true; } catch (_) {}
-            return r;
-          },
-          (e) => { _resolveMemo.delete(id); throw e; },
-        );
-        _resolveMemo.set(id, p);
-      }
-      return p;
     };
     this._worldParticleManager = new ParticleManager({
       scene: this.scene3d?.entitiesGroup ?? rig?.parent ?? null,
@@ -15918,7 +15864,7 @@ export class EntityManager {
       // blend) instanced buckets too — 107 per-particle draws at Holtburg.
       instancing: true,
       geometryFactory: async (hwGfxObjId) => {
-        const r = await resolveGfxObjShared(hwGfxObjId);
+        const r = await models.get(hwGfxObjId);
         return r?.geometry ?? null;
       },
       // Retail deg_mode facing (2026-07-28) — hw GfxObj → did_degrade chain
@@ -15932,22 +15878,8 @@ export class EntityManager {
         const r = await ents_wasm.fetchModelDidDegrades(new Uint32Array([hwGfxObjId >>> 0]));
         return (r && r[0]) >>> 0;
       },
-      materialFactory: async (hwGfxObjId) => {
-        if (!materialCache) return null;
-        const r = await resolveGfxObjShared(hwGfxObjId);
-        if (!r?.surfaceDid) return null;
-        try {
-          // 2026-06-20 ParticleViewer parity: UNLIT billboard material
-          // (texture × opacity, additive/alpha from the surface flag), NOT the
-          // lit MeshStandard entity path. `?particleUnlit=off` → legacy lit.
-          return await materialCache.getParticleUnlit(
-            r.surfaceDid,
-            ents_wasm.fetch_surfaces_pixels
-          );
-        } catch (_) {
-          return null;
-        }
-      },
+      materialFactory: this._worldParticleMaterial,
+      disposeModels: models.dispose,
     });
     return this._worldParticleManager;
   }
@@ -21205,6 +21137,7 @@ export class EntityManager {
    * re-spawn doesn't pay a cold cache.
    */
   clearWorldEntities() {
+    this._rigPalette?.clear();
     // Invalidate any in-flight spawns whose guid isn't mapped yet, so a
     // late `_spawnImpl` Step-E commit can't re-add a ghost after we clear.
     // (remove() below already bumps the generation for every MAPPED guid;
@@ -21347,6 +21280,9 @@ export class EntityManager {
     // `_spawnImpl` bails at its Step-E liveness guard instead of attaching
     // to a torn-down manager.
     this._disposed = true;
+    this._worldParticleMaterial = null;
+    this._prewarmedEffectRecords.clear();
+    this._prewarmedScriptTables.clear();
     // Route every live entity through `remove(g)` rather than the bare
     // `inst.dispose()`. The old loop disposed each rig's subtree but
     // LEAKED the manager-side bookkeeping `remove()` owns: particle
@@ -21380,7 +21316,10 @@ export class EntityManager {
         ownerRegistry.pruneStaleOwners((ownerKey) => typeof ownerKey !== "number");
       } catch (_) {}
     }
+    this._worldParticleManager?.dispose?.();
+    this._worldParticleManager = null;
     this.animationCache.dispose();
+    this._rigPalette?.dispose();
     if (this._entityBatch) { try { this._entityBatch.dispose(); } catch (_) {} }
     if (this._contactShadows) {
       try { this._contactShadows.dispose(); } catch (_) {}

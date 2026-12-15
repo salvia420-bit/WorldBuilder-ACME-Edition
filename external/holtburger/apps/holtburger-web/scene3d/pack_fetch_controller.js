@@ -247,6 +247,36 @@ export function tilePackOrd(index, tx, ty) {
   return v === TILE_EMPTY ? -1 : v;
 }
 
+/** Map the 11×11 landblock ring directly to unique 2×2 tile coordinates.
+ * Its six-tile span is asymmetric and shifts with landblock parity. */
+export function packTileWindow(lbx, lby, prev = null) {
+  const x0 = Math.max(0, (lbx - 5) >> 1), x1 = Math.min(127, (lbx + 5) >> 1);
+  const y0 = Math.max(0, (lby - 5) >> 1), y1 = Math.min(127, (lby + 5) >> 1);
+  const ptx = lbx >> 1, pty = lby >> 1;
+  const tiles = [], ahead = [];
+  for (let tx = x0; tx <= x1; tx++) {
+    for (let ty = y0; ty <= y1; ty++) {
+      tiles.push({ tx, ty, dist: Math.max(Math.abs(tx - ptx), Math.abs(ty - pty)) });
+    }
+  }
+  tiles.sort((a, b) => a.dist - b.dist);
+  // Predict one strip beyond the actual leading edge. An immediate
+  // backtrack (including jitter at a boundary) gives no new heading.
+  // The entire visible ring is still admitted on every crossing.
+  if (prev && !(lbx === prev.fromX && lby === prev.fromY)) {
+    const dx = Math.sign(lbx - prev.lbx), dy = Math.sign(lby - prev.lby);
+    const tx = dx > 0 ? x1 + 1 : x0 - 1;
+    const ty = dy > 0 ? y1 + 1 : y0 - 1;
+    if (dx && tx >= 0 && tx < 128) {
+      for (let y = y0; y <= y1; y++) ahead.push({ tx, ty: y });
+    }
+    if (dy && ty >= 0 && ty < 128) {
+      for (let x = x0; x <= x1; x++) ahead.push({ tx: x, ty });
+    }
+  }
+  return { tiles, ahead };
+}
+
 // ---------------------------------------------------------------------------
 // controller
 // ---------------------------------------------------------------------------
@@ -286,6 +316,26 @@ export class PackFetchError extends Error {
   }
 }
 
+// Self-contained for the Blob worker, including the insecure-origin fallback.
+function runHashWorker(fallback) {
+  self.onmessage = async ({ data: { seq, bytes } }) => {
+    try {
+      const native = self.crypto?.subtle;
+      let hex;
+      if (native) {
+        const d = await native.digest("SHA-256", bytes);
+        hex = [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, "0")).join("");
+      } else {
+        hex = fallback(new Uint8Array(bytes));
+      }
+      // "wasm" is the existing registry label for the non-native worker.
+      self.postMessage({ seq, hex, bytes, engine: native ? "subtle" : "wasm" }, [bytes]);
+    } catch (e) {
+      self.postMessage({ seq, error: String(e) });
+    }
+  };
+}
+
 export function createPackFetchController(opts = {}) {
   const fetchImpl = opts.fetchImpl || ((...a) => fetch(...a));
   const now = opts.now || (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
@@ -312,7 +362,7 @@ export function createPackFetchController(opts = {}) {
   const diag = {
     enabled: false, // armed state (flag ON + world_index present + booted)
     lanes: { U: laneRow(), B: laneRow(), R: laneRow(), T: laneRow() },
-    verify: { engine: "subtle", ok: 0, mismatch: 0, msTotal: 0 },
+    verify: { engine: "subtle", ok: 0, mismatch: 0, msTotal: 0, workerJobs: 0, workerBytes: 0 },
     retries: 0,
     forgotten: 0, // settled latches dropped by a consuming caller (`forget`)
     quarantined: [], // live tile keys (authoritative; residency never erases)
@@ -344,51 +394,68 @@ export function createPackFetchController(opts = {}) {
       : typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.digest === "function"
         ? crypto.subtle
         : null;
-  let hashWorker; // lazy Blob worker for the non-secure-context fallback
+  // Blink can spend an entire frame in crypto.subtle.digest before it
+  // returns the promise. Send larger bodies to our existing hash worker.
+  // The response owns the same bytes again before the fetch latch opens.
+  const WORKER_MIN_BYTES = 128 * 1024;
+  let hashWorker;
   let hashWorkerSeq = 0;
   const hashWorkerPending = new Map();
   function ensureHashWorker() {
     if (hashWorker !== undefined) return hashWorker;
+    let url;
     try {
-      const src = `${sha256Hex.toString()}\nself.onmessage=(e)=>{const{seq,bytes}=e.data;try{self.postMessage({seq,hex:sha256Hex(new Uint8Array(bytes))});}catch(err){self.postMessage({seq,error:String(err)});}};`;
-      const blobUrl = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
-      hashWorker = new Worker(blobUrl);
-      hashWorker.onmessage = (e) => {
-        const p = hashWorkerPending.get(e.data.seq);
+      const src = `(${runHashWorker.toString()})(${sha256Hex.toString()})`;
+      url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+      hashWorker = new Worker(url);
+      hashWorker.onmessage = ({ data }) => {
+        const p = hashWorkerPending.get(data.seq);
         if (!p) return;
-        hashWorkerPending.delete(e.data.seq);
-        e.data.error ? p.reject(new Error(e.data.error)) : p.resolve(e.data.hex);
+        hashWorkerPending.delete(data.seq);
+        if (data.error) p.reject(new Error(data.error));
+        else p.resolve(data);
       };
-      hashWorker.onerror = () => {
+      hashWorker.onmessageerror = hashWorker.onerror = () => {
+        hashWorker?.terminate();
+        hashWorker = null; // runFetch retries pending requests with the next engine
         for (const p of hashWorkerPending.values()) p.reject(new Error("hash worker died"));
         hashWorkerPending.clear();
-        hashWorker = null; // next digest falls through to main-thread + taint
       };
     } catch (_) {
       hashWorker = null;
+    } finally {
+      if (url) URL.revokeObjectURL(url);
     }
     return hashWorker;
   }
-  /** sha256 hex of an ArrayBuffer via the best available engine. */
-  async function digestHex(buf) {
+  async function digestPack(bytes) {
     const t0 = now();
     try {
-      if (opts.digestImpl) return await opts.digestImpl(buf);
+      if (opts.digestImpl) return { hex: await opts.digestImpl(bytes), bytes };
+      if ((!subtle || bytes.byteLength >= WORKER_MIN_BYTES) &&
+          typeof Worker !== "undefined" && ensureHashWorker()) {
+        const seq = ++hashWorkerSeq;
+        // No consumer has seen these bytes yet. Transfer in both directions
+        // to avoid a main-thread copy of each pack.
+        const reply = await new Promise((resolve, reject) => {
+          hashWorkerPending.set(seq, { resolve, reject });
+          try {
+            hashWorker.postMessage({ seq, bytes }, [bytes]);
+          } catch (e) {
+            hashWorkerPending.delete(seq);
+            reject(e);
+          }
+        });
+        diag.verify.engine = reply.engine;
+        diag.verify.workerJobs++;
+        diag.verify.workerBytes += reply.bytes.byteLength;
+        return reply;
+      }
       if (subtle) {
         diag.verify.engine = "subtle";
-        const d = await subtle.digest("SHA-256", buf);
-        return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
-      }
-      if (typeof Worker !== "undefined" && ensureHashWorker()) {
-        diag.verify.engine = "wasm"; // registry enum: off-main-thread worker engine
-        const seq = ++hashWorkerSeq;
-        // Copy: the buffer is transferred to keep the copy off this thread's
-        // ledger, and the caller still owns `buf` for admission afterwards.
-        const copy = buf.slice(0);
-        return await new Promise((resolve, reject) => {
-          hashWorkerPending.set(seq, { resolve, reject });
-          hashWorker.postMessage({ seq, bytes: copy }, [copy]);
-        });
+        const d = await subtle.digest("SHA-256", bytes);
+        const hex = [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+        return { hex, bytes };
       }
       // Last resort: main-thread JS — counted + tainted, never silent.
       diag.verify.engine = "main-js";
@@ -396,7 +463,7 @@ export function createPackFetchController(opts = {}) {
         diag.taint.push("verifyMainThread");
         warn("no subtle crypto and no Worker — hashing on the MAIN thread (tainted run)");
       }
-      return sha256Hex(new Uint8Array(buf));
+      return { hex: sha256Hex(new Uint8Array(bytes)), bytes };
     } finally {
       diag.verify.msTotal += now() - t0;
     }
@@ -586,9 +653,10 @@ export function createPackFetchController(opts = {}) {
           lastDetail = `http ${res.status}`;
           continue;
         }
-        const buf = await res.arrayBuffer();
+        let buf = await res.arrayBuffer();
         if (verifyOn && entry.expectedHash) {
-          const hex = await digestHex(buf);
+          const { hex, bytes } = await digestPack(buf);
+          buf = bytes;
           if (hex.slice(0, entry.expectedHash.length) !== entry.expectedHash) {
             diag.verify.mismatch += 1;
             if (!entry.forceReload) {
@@ -858,23 +926,6 @@ export function createPackFetchController(opts = {}) {
     if (diag.milestones.inWorldMs == null) diag.milestones.inWorldMs = now() - t0;
   }
 
-  /** Ring tiles for an 11x11-LB ring at 2x2 tiles = the 6x6 tile window. */
-  function ringTiles(lbx, lby) {
-    const tiles = [];
-    const ptx = lbx >> 1, pty = lby >> 1;
-    for (let x = lbx - 5; x <= lbx + 5; x += 1) {
-      for (let y = lby - 5; y <= lby + 5; y += 1) {
-        if (x < 0 || x > 255 || y < 0 || y > 255) continue;
-        const tx = x >> 1, ty = y >> 1;
-        if (!tiles.some((t) => t.tx === tx && t.ty === ty)) {
-          tiles.push({ tx, ty, dist: Math.max(Math.abs(tx - ptx), Math.abs(ty - pty)) });
-        }
-      }
-    }
-    tiles.sort((a, b) => a.dist - b.dist);
-    return tiles;
-  }
-
   /**
    * Player position update (drives D-03.8 ring/lookahead + S4 crossing).
    * `lbId` is the 16-bit landblock key (lbx<<8 | lby) or the 32-bit cell id
@@ -885,14 +936,14 @@ export function createPackFetchController(opts = {}) {
     const lb = lbId > 0xffff ? lbId >>> 16 : lbId;
     const lbx = (lb >> 8) & 0xff, lby = lb & 0xff;
     const prev = lastLb;
-    lastLb = { lbx, lby };
     const first = prev == null;
     const moved = !first && (prev.lbx !== lbx || prev.lby !== lby);
     if (!first && !moved) return;
+    lastLb = { lbx, lby, fromX: prev?.lbx, fromY: prev?.lby };
 
     const keep = new Set();
     const jobs = [];
-    const tiles = ringTiles(lbx, lby);
+    const { tiles, ahead } = packTileWindow(lbx, lby, prev);
     for (const t of tiles) {
       const ord = tilePackOrd(index, t.tx, t.ty);
       if (ord < 0) continue;
@@ -949,25 +1000,13 @@ export function createPackFetchController(opts = {}) {
     }
     // +1-tile DIRECTIONAL lookahead while moving (D-03.8): the next tile
     // row/column beyond the ring in the movement direction.
-    if (moved) {
-      const dx = Math.sign(lbx - prev.lbx), dy = Math.sign(lby - prev.lby);
-      const edge = 3; // ring is 6x6 tiles → edge offset 3 beyond player tile
-      const ptx = lbx >> 1, pty = lby >> 1;
-      const lookTiles = [];
-      if (dx !== 0) {
-        for (let k = -3; k <= 3; k += 1) lookTiles.push({ tx: ptx + dx * edge, ty: pty + k });
-      }
-      if (dy !== 0) {
-        for (let k = -3; k <= 3; k += 1) lookTiles.push({ tx: ptx + k, ty: pty + dy * edge });
-      }
-      for (const { tx, ty } of lookTiles) {
-        const ord = tilePackOrd(index, tx, ty);
-        if (ord < 0) continue;
-        const url = packUrl(index.packs[ord].hash);
-        if (keep.has(url)) continue;
-        keep.add(url);
-        if (!resident.has(url)) jobs.push(needPack(ord, { lane: "R", tileKey: `${tx},${ty}` }).catch(() => {}));
-      }
+    for (const { tx, ty } of ahead) {
+      const ord = tilePackOrd(index, tx, ty);
+      if (ord < 0) continue;
+      const url = packUrl(index.packs[ord].hash);
+      if (keep.has(url)) continue;
+      keep.add(url);
+      if (!resident.has(url)) jobs.push(needPack(ord, { lane: "R", tileKey: `${tx},${ty}` }).catch(() => {}));
     }
     // Preserve any SlotGrid 6x6 window tiles (ptx-3..ptx+2, pty-3..pty+2) in
     // `keep` so odd-LB crossings never drop a pack SlotGrid already admitted.

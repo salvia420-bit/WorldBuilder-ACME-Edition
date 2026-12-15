@@ -138,14 +138,14 @@
 // ultra, `?interiorBatch=on`: extraMaps {aoMap+roughnessMap 364,
 // aoMap+roughnessMap+emissiveMap 14, emissiveMap 14}, i.e. every refused
 // unit but 8 transparent props: the batch batched nothing). The texchan
-// planes materials.js `_applyRough` attaches (aoMap: R8 cavity AO at
-// `aoMapIntensity`; roughnessMap: RGBA8 linear, the value in .g) and the
+// planes materials.js `_applyRough` attaches (aoMap: red channel AO at
+// `aoMapIntensity`; roughnessMap: linear value in .g) and the
 // luminous ladder's emissiveMap (the member's map itself, white emissive x
 // luminosity) are accepted. A member batches with a class of its MAP SET
 // (class_materials.js "EXTRA-MAP MEMBERS": one class and program per set,
 // three's own aomap / roughnessmap / emissivemap chunks with the layer
-// samples substituted, A1-E2): the AO plane is a kit R8 page layer, the
-// roughness plane an RGBA8 page layer (both three's own uploads copied level
+// samples substituted, A1-E2): AO and roughness can share an RG8 layer
+// or use separate layers (three's own uploads copied level
 // by level, array_pages.js), the emissive layer the map's own layer; the
 // slot's extension row carries the layers, aoMapIntensity and the emissive
 // uniform (layer_state.js "EXTRA-MAP FIELDS"), rewritten every sync from the
@@ -655,7 +655,7 @@ export function interiorArrayReason(member) {
   if (member.normalMap && member.normalMapType !== THREE.TangentSpaceNormalMap) return "normal-map-type";
   if (!interiorTextureInfo(member.map).desc) return "map-format";
   if (member.normalMap && !interiorTextureInfo(member.normalMap).desc) return "normal-map-format";
-  // The texchan planes: AO as an R8 (or RGBA8) page layer, roughness as an RGBA8 one.
+  // The texchan planes: the same RG8 layer or separate AO and roughness layers.
   if (member.aoMap && !interiorTextureInfo(member.aoMap, true).desc) return "ao-map-format";
   if (member.roughnessMap && !interiorTextureInfo(member.roughnessMap).desc) return "roughness-map-format";
   return null;

@@ -1202,7 +1202,7 @@ export class AnimationCache {
     /**
      * F.40 (2026-05-14) — batch-prewarm the wasm-side `shards`
      * cache for `setupIds`. ONE
-     * `fetchEntityAnimationKeyframesBatch(union_of_unique_setupIds)`
+     * `fetchEntityAnimationKeyframesBatch(union_of_unique_setupIds, true)`
      * call walks each Setup → default MotionTable → default
      * Animations in a single iterative prefetch loop, populating
      * `ManifestResourceSource::shards` for every transitive record.
@@ -1223,7 +1223,7 @@ export class AnimationCache {
      *   out internally. Empty input is a no-op.
      * @param {Function} fetchKeyframesBatch - the wasm-exported
      *   `fetchEntityAnimationKeyframesBatch` (or a JS shim with the
-     *   same shape). Called as `fetchKeyframesBatch(Uint32Array)`,
+     *   same shape). Called as `fetchKeyframesBatch(Uint32Array, true)`,
      *   resolves to an `EntityAnimationKeyframesBatch` wasm handle.
      * @returns {Promise<{prewarmedCount: number, skippedCount: number}>}
      *   resolves after the batch call completes. `prewarmedCount`
@@ -1231,15 +1231,9 @@ export class AnimationCache {
      *   how many requested IDs were already in `prewarmedSetupIds`
      *   (no-op on those — they were warm from a prior batch).
      *
-     * **Idempotency.** Re-calling for the same setupIds is cheap —
-     * `prewarmedSetupIds` filters them out and the wasm batch sees
-     * an empty Uint32Array (early-return on its side too).
-     *
-     * **Lifetime.** The batch's `EntityAnimationData` payloads are
-     * drained and `.free()`'d here — JS doesn't hold wasm handles
-     * past this call. The cache entries themselves still get
-     * populated lazily via the normal `get(...)` path; the win is
-     * that those `get(...)` calls now hit a warm wasm-side cache.
+     * The second argument requests just the records. The actual spawn
+     * will bake its own appearance and pose. Older bundles ignore the
+     * extra argument and return full poses, which we must still release.
      */
     async getBatch(setupIds, fetchKeyframesBatch) {
         if (typeof fetchKeyframesBatch !== "function") {
@@ -1288,7 +1282,7 @@ export class AnimationCache {
                 }
                 let batch;
                 try {
-                    batch = await fetchKeyframesBatch(new Uint32Array(fresh));
+                    batch = await fetchKeyframesBatch(new Uint32Array(fresh), true);
                 } catch (e) {
                     try { window.__diag?.assets?.onAnimationError?.({ setupIds: fresh, error: e, source: "getBatch" }); } catch (_) {}
                     // Roll back so a retry can re-attempt.
@@ -1297,12 +1291,7 @@ export class AnimationCache {
                     }
                     throw e;
                 }
-                // Drain + free each payload. The wasm-side `shards`
-                // cache is already populated by the batch's
-                // prefetch loop; we don't need the EntityAnimationData
-                // structs to live past this drain. The actual
-                // cache entries land lazily via subsequent get(...)
-                // calls on the now-warm shards.
+                // New batches have zero payloads. Drain older builds too.
                 try {
                     const len = batch.len >>> 0;
                     for (let i = 0; i < len; i += 1) {

@@ -128,6 +128,27 @@ export function nearFadeOpacity(d) {
   return o < 0 ? 0.0 : (o > 1 ? 1.0 : o);
 }
 
+/**
+ * Backing into a wall can put the follow camera inside the player's shoulders
+ * while still well outside the retail fade. A 0.60 m boom in Mud Golem Cave
+ * covered the whole target area. At 1 m the front and back of a torso
+ * still stack in the middle of the view. Use a two-metre ramp to keep
+ * the silhouette faint until there is room to see around the character.
+ *
+ * The ideal eye is centred 0.5 m below the pivot. Only shortening BEYOND
+ * that offset indicates obstruction. This preserves intentional close zoom
+ * at any pitch, including the first notch out of first person.
+ */
+export function obstructedFollowOpacity(d, radius) {
+  const normal = nearFadeOpacity(d);
+  const start = 0.35, span = 2;
+  if (!(d < start + span && radius - d > 0.5)) return normal;
+  const compression = Math.min(1, (radius - d - 0.5) * 2);
+  const t = Math.max(0, (d - start) / span);
+  const clearance = t * t * (3 - 2 * t);
+  return normal * (1 - compression * (1 - clearance));
+}
+
 // ---- C3: stiffness smoothing -----------------------------------------------
 
 /**

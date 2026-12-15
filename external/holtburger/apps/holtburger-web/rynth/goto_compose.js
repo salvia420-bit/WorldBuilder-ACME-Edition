@@ -157,10 +157,24 @@ function poseIsReadable(host) {
   return false;
 }
 
+// One signal belongs to the entire trip. An indoor walk or a portal retry
+// can be between legs when the operator cancels, with no active walk to stop.
+function cancelledTravel(legsWalked = 0) {
+  return { ok: false, state: "CANCELLED", error: "route cancelled", legsWalked };
+}
+
+function tripWalk(deps, defaults) {
+  const signal = deps.router?.cancelSignal;
+  const follow = deps.walk ?? ((legs, options) => walkLegs(deps.router, legs, { ...defaults, ...options }));
+  const walk = (legs, options) => signal?.aborted ? cancelledTravel() : follow(legs, options);
+  return { signal, walk };
+}
+
 // Wait up to timeoutMs for a pose (null during boot / mid-teleport). Never throws.
-async function awaitPose(host, timeoutMs, pollMs) {
+async function awaitPose(host, timeoutMs, pollMs, signal) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
+    if (signal?.aborted) return null;
     let p = null;
     try {
       p = host.TryGetPlayerPose();
@@ -360,6 +374,61 @@ function buildExitLegs(graph, nodes, fromCell, pose, opts = {}) {
   return { legs, path: exit.path, exitCell: exit.exitCell >>> 0, outdoorId };
 }
 
+// Both Go and Preview start at the same doorstep. Retries can choose a
+// different door while walking, so the preview is only a first-pass estimate.
+function planExit(ctx, tune, graph, nodes, fromCell, pose, excludeEdges, label) {
+  const exit = buildExitLegs(graph, nodes, fromCell, pose, {
+    excludeEdges,
+    doorwayApproach: true,
+    doorways: tune.indoorDoorways,
+  });
+  if (!exit) return null;
+  exit.legs = avoidPortalsOnLegs(
+    ctx, tune,
+    exit.legs.map((l) => ({ ...normalizeLegWorldFrame(l), timeoutMs: tune.indoorLegTimeoutMs })),
+    pose,
+    { normalize: true, label },
+  );
+  return exit;
+}
+
+/**
+ * Estimate the walk out of this building. Never touch a door, acquire a
+ * movement lease, or trigger a portal. No nearest-room fallback here: an
+ * incomplete graph could put the estimated starting point across a wall.
+ */
+export async function previewIndoorExit(deps, pose, opts = {}) {
+  const cell = pose.objCellId >>> 0;
+  const graph = await safeBuild(indoorGraphBuilder(deps), cell & 0xffff0000);
+  const nodes = toMap(graph);
+  const missing = { ok: false, error: "Room data unavailable. Preview again when the area loads." };
+  if (!nodes.has(cell)) return missing;
+  const exit = planExit(deps, buildTune(opts), graph, nodes, cell, pose, new Set(), "preview");
+  if (!exit) return { ok: false, error: "No outdoor exit found. Leave by portal first." };
+  // Count horizontal metres in the world frame, like the outdoor planner.
+  // Steps that cross a landblock boundary wrap in local coordinates.
+  let px = worldX(cell, pose.x);
+  let py = worldY(cell, pose.y);
+  let metres = 0;
+  for (const leg of exit.legs) {
+    const x = worldX(leg.lb, leg.x);
+    const y = worldY(leg.lb, leg.y);
+    metres += Math.hypot(x - px, y - py);
+    px = x;
+    py = y;
+  }
+  const last = exit.legs.at(-1);
+  if (!last || ![metres, last.x, last.y, last.z].every(Number.isFinite) ||
+      last.x < 0 || last.x >= 192 || last.y < 0 || last.y >= 192) return missing;
+  return { ok: true, metres, from: { objCellId: last.lb, x: last.x, y: last.y, z: last.z } };
+}
+
+function indoorGraphBuilder(deps) {
+  if (deps.buildGraph) return deps.buildGraph;
+  const opts = deps.fetchEnvCells ? { fetchEnvCells: deps.fetchEnvCells } : {};
+  return (lb) => buildStitchedGraphFromWasm([lb], opts);
+}
+
 async function safeBuild(buildGraph, lbWord) {
   try {
     return await buildGraph(lbWord >>> 0);
@@ -472,9 +541,10 @@ export function findEntityByName(host, name, targetWx, targetWy, maxRangeM) {
 
 // Poll the pose until it jumps >= jumpM in the world frame (a teleport) or the
 // timeout expires. Returns the far-side pose or null. Never throws.
-async function awaitTeleport(host, fromWx, fromWy, timeoutMs, pollMs, jumpM) {
+async function awaitTeleport(host, fromWx, fromWy, timeoutMs, pollMs, jumpM, signal) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
+    if (signal?.aborted) return null;
     let p = null;
     try {
       p = host.TryGetPlayerPose();
@@ -512,7 +582,8 @@ async function attemptPortalTransit(ctx, blockedLeg, tune) {
   const graph = await safeBuild(buildGraph, cell & 0xffff0000);
   const nodes = toMap(graph);
   if (nodes.size === 0) return stage("indoor graph unavailable");
-  let pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs);
+  let pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal);
+  if (ctx.signal?.aborted) return cancelledTravel();
   if (!pose) return stage("no player pose");
   // Transit origin: a portal-jump-sized displacement from here at ANY later
   // stage means the hop already happened (live v11: the walk's final leg
@@ -558,12 +629,14 @@ async function attemptPortalTransit(ctx, blockedLeg, tune) {
       );
     const walkStallMs = tune.indoorLegTimeoutMs + 15_000;
     let w = await walk(buildLegs(path, pose), { label: "portal-approach", stallMs: walkStallMs });
+    if (ctx.signal?.aborted) return cancelledTravel();
     if (!w.ok) {
       // ONE re-walk retry of the REMAINING path from the wedge pose: a fresh
       // MoveToPosition sometimes threads the offset doorway that the first pass
       // ground on (live v11: success is nondeterministic). Re-derive the current
       // cell and re-findPath so a partial first walk shortens the retry.
-      const pr = (await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs)) || pose;
+      const pr = (await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal)) || pose;
+      if (ctx.signal?.aborted) return cancelledTravel();
       if (alreadyHopped(pr)) return { ok: true, portal: "(walk-in hop)", exitCell: targetCell >>> 0 };
       const reFrom = resolveCell(nodes, currentCell(host), pr.objCellId >>> 0, pr.x, pr.y, pr.z);
       if (reFrom && (reFrom >>> 0) !== (targetCell >>> 0)) {
@@ -579,7 +652,8 @@ async function attemptPortalTransit(ctx, blockedLeg, tune) {
       // that threads doorway geometry MoveToPosition wedges on — if the portal
       // entity is findable in extended range, USE it and give the approach a
       // long teleport window before conceding.
-      const p2 = (await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs)) || pose;
+      const p2 = (await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal)) || pose;
+      if (ctx.signal?.aborted) return cancelledTravel();
       if (alreadyHopped(p2)) return { ok: true, portal: "(walk-in hop)", exitCell: targetCell >>> 0 };
       const p2wx = worldX(p2.objCellId >>> 0, p2.x);
       const p2wy = worldY(p2.objCellId >>> 0, p2.y);
@@ -588,13 +662,14 @@ async function attemptPortalTransit(ctx, blockedLeg, tune) {
         let sent2 = false;
         try { sent2 = !!host.UseObject(desperate.guid); } catch (_) { sent2 = false; }
         if (sent2) {
-          const j2 = await awaitTeleport(host, p2wx, p2wy, Math.max(tune.portalTeleportMs, 60_000), tune.teleportPollMs, tune.portalJumpM);
+          const j2 = await awaitTeleport(host, p2wx, p2wy, Math.max(tune.portalTeleportMs, 60_000), tune.teleportPollMs, tune.portalJumpM, ctx.signal);
           if (j2) return { ok: true, portal: desperate.name, exitCell: targetCell >>> 0 };
         }
       }
       return stage(`indoor walk ${(w.state || "failed").toLowerCase()}`);
     }
-    pose = (await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs)) || pose;
+    pose = (await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal)) || pose;
+    if (ctx.signal?.aborted) return cancelledTravel();
   }
   // Walk-in hop: the final approach leg can walk INTO the portal and teleport
   // without any touch — success, no entity search needed (v11: this is how the
@@ -613,7 +688,7 @@ async function attemptPortalTransit(ctx, blockedLeg, tune) {
     sent = false;
   }
   if (!sent) return stage("use rejected");
-  const jumped = await awaitTeleport(host, pwx, pwy, tune.portalTeleportMs, tune.teleportPollMs, tune.portalJumpM);
+  const jumped = await awaitTeleport(host, pwx, pwy, tune.portalTeleportMs, tune.teleportPollMs, tune.portalJumpM, ctx.signal);
   if (!jumped) return stage("no teleport");
   return { ok: true, portal: portal.name, exitCell: targetCell >>> 0 };
 }
@@ -626,15 +701,19 @@ async function attemptPortalTransit(ctx, blockedLeg, tune) {
  * {ok:true,portal} on a hop; {ok:false, noPortal:true} when there is simply no
  * portal in reach (caller keeps the raw failure); honest error otherwise.
  */
-async function attemptOutdoorPortalTouch(ctx, tune) {
+async function attemptOutdoorPortalTouch(ctx, tune, target = null) {
   const { host } = ctx;
   const stage = (s) => ({ ok: false, error: `portal touch failed: ${s}` });
-  const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs);
+  const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal);
+  if (ctx.signal?.aborted) return cancelledTravel();
   if (!pose) return stage("no player pose");
   const pwx = worldX(pose.objCellId >>> 0, pose.x);
   const pwy = worldY(pose.objCellId >>> 0, pose.y);
-  // Target = the pose itself: nearest portal to where the walk stopped.
-  const portal = findNearbyPortal(host, pwx, pwy, pwx, pwy, tune.portalRangeM);
+  // In a cluster the nearest portal to the player can be a different exit.
+  // A blocked portal leg has a more specific target than an ordinary stitch.
+  const tx = target ? worldX(target.lb, target.x) : pwx;
+  const ty = target ? worldY(target.lb, target.y) : pwy;
+  const portal = findNearbyPortal(host, pwx, pwy, tx, ty, tune.portalRangeM);
   if (!portal) return { ok: false, noPortal: true };
   if (typeof host.UseObject !== "function") return stage("use unavailable");
   let sent = false;
@@ -644,7 +723,7 @@ async function attemptOutdoorPortalTouch(ctx, tune) {
     sent = false;
   }
   if (!sent) return stage("use rejected");
-  const jumped = await awaitTeleport(host, pwx, pwy, tune.portalTeleportMs, tune.teleportPollMs, tune.portalJumpM);
+  const jumped = await awaitTeleport(host, pwx, pwy, tune.portalTeleportMs, tune.teleportPollMs, tune.portalJumpM, ctx.signal);
   if (!jumped) return stage("no teleport");
   return { ok: true, portal: portal.name };
 }
@@ -679,7 +758,8 @@ export async function attemptMetaPortalTouch(ctx, leg, tune) {
   const twy = worldY(objPos.lb >>> 0, objPos.y);
 
   const searchAndUse = async () => {
-    const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs);
+    const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal);
+    if (ctx.signal?.aborted) return cancelledTravel();
     if (!pose) return stage("no player pose");
     const pwx = worldX(pose.objCellId >>> 0, pose.x);
     const pwy = worldY(pose.objCellId >>> 0, pose.y);
@@ -694,12 +774,13 @@ export async function attemptMetaPortalTouch(ctx, leg, tune) {
       sent = false;
     }
     if (!sent) return stage("use rejected");
-    const jumped = await awaitTeleport(host, pwx, pwy, tune.portalTeleportMs, tune.teleportPollMs, tune.portalJumpM);
+    const jumped = await awaitTeleport(host, pwx, pwy, tune.portalTeleportMs, tune.teleportPollMs, tune.portalJumpM, ctx.signal);
     if (!jumped) return stage("no teleport");
     return { ok: true, portal: found.name };
   };
 
   let res = await searchAndUse();
+  if (ctx.signal?.aborted) return cancelledTravel();
   if (res) return res;
 
   if (typeof walk === "function") {
@@ -788,7 +869,7 @@ export async function attemptRecallCast(ctx, leg, tune) {
   };
   const aborted = () => ({ ok: false, aborted: true, error: `recall aborted: ${spellName} (cancelled)`, reason: "aborted" });
   if (isAborted()) return aborted();
-  const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs);
+  const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal);
   if (isAborted()) return aborted();
   if (!pose) return unavailable("could not confirm a player pose to detect the teleport");
   const pwx = worldX(pose.objCellId >>> 0, pose.x);
@@ -859,7 +940,7 @@ export async function attemptRecallCast(ctx, leg, tune) {
       sent = false;
     }
     if (!sent) return unavailable("cast was refused");
-    const jumped = await awaitTeleport(host, pwx, pwy, tune.recallTeleportMs, tune.teleportPollMs, tune.portalJumpM);
+    const jumped = await awaitTeleport(host, pwx, pwy, tune.recallTeleportMs, tune.teleportPollMs, tune.portalJumpM, ctx.signal);
     if (!jumped) return unavailable("cast did not produce a teleport in time");
     return { ok: true, portal: spellName };
   } finally {
@@ -972,7 +1053,7 @@ export async function attemptJumpLeg(ctx, leg, tune) {
   //    the .d.ts docblock), so poll + reissue rather than a single call.
   const turnDeadline = Date.now() + tune.jumpTurnTimeoutMs;
   for (;;) {
-    const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs);
+    const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal);
     if (isAborted()) return aborted();
     if (!pose || pose.heading == null) break; // no facing telemetry -> best-effort, never hang here
     let err = headingRad - pose.heading;
@@ -1135,34 +1216,27 @@ async function exitToOutdoors(ctx, tune, phases, { label = "re-exit" } = {}) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const cell = currentCell(host);
     if (!isEnvCellId(cell)) return succeed("DONE", attempt - 1, null); // a prior attempt got us out
-    const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs);
+    const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal);
+    if (ctx.signal?.aborted) return cancelledTravel(legsWalkedTotal);
     if (!pose) return { ok: false, error: "no player pose" };
     const graph = await safeBuild(buildGraph, cell & 0xffff0000);
+    if (ctx.signal?.aborted) return cancelledTravel(legsWalkedTotal);
     const nodes = toMap(graph);
     if (nodes.size === 0) return { ok: false, error: "indoor graph unavailable" };
     const fromCell = resolveCell(nodes, cell, pose.objCellId >>> 0, pose.x, pose.y, pose.z);
     if (!fromCell) return { ok: false, error: "indoor graph unavailable" };
-    const exit = buildExitLegs(graph, nodes, fromCell, pose, {
-      excludeEdges,
-      doorwayApproach: true,
-      doorways: tune.indoorDoorways === true,
-    });
+    const walkLabel = attempt === 1 ? label : `${label}-retry${attempt}`;
+    const exit = planExit(ctx, tune, graph, nodes, fromCell, pose, excludeEdges, walkLabel);
     if (!exit) {
       // No walk ever ran -> genuinely no exit in the graph. After exclusions,
       // prefer the honest walk error (the wedge is the story, not the BFS).
       if (lastError) break;
       return { ok: false, error: "no reachable exit" };
     }
-    const walkLabel = attempt === 1 ? label : `${label}-retry${attempt}`;
-    const legs = avoidPortalsOnLegs(
-      ctx,
-      tune,
-      exit.legs.map((l) => ({ ...normalizeLegWorldFrame(l), timeoutMs: tune.indoorLegTimeoutMs })),
-      pose,
-      { normalize: true, label: walkLabel },
-    );
+    const { legs } = exit;
     const w = await walk(legs, { label: walkLabel, stallMs: tune.indoorLegTimeoutMs + 15_000 });
     legsWalkedTotal += w.legsWalked ?? 0;
+    if (ctx.signal?.aborted) return cancelledTravel(legsWalkedTotal);
     if (w.ok) return succeed(w.state ?? "DONE", attempt, exit);
     lastError = w.error || "exit walk failed";
     lastState = w.state ?? "FAILED";
@@ -1171,7 +1245,8 @@ async function exitToOutdoors(ctx, tune, phases, { label = "re-exit" } = {}) {
     // Remedy 1 — closed door (checked from the FRESH wedge pose: the stalled
     // walk usually parks us right against it). Best-effort; opening a door
     // never hurts egress (attemptDoorOpen skips already-open doors).
-    const doorPose = (await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs)) || pose;
+    const doorPose = (await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal)) || pose;
+    if (ctx.signal?.aborted) return cancelledTravel(legsWalkedTotal);
     const dr = await attemptDoorOpen(host, doorPose, doorOpenOpts(tune));
     if (dr.opened && ctx.log) ctx.log(`${label}: opened closed door ${dr.name} — retrying (attempt ${attempt})`);
     if (dr.unconfirmed && ctx.log) ctx.log(`${label}: door ${dr.name} never reported open (locked?) — leaving it to the edge exclusion`);
@@ -1224,6 +1299,7 @@ async function exitToOutdoors(ctx, tune, phases, { label = "re-exit" } = {}) {
  */
 async function outdoorWithAssist(ctx, to, opts, tune, phases) {
   let transits = 0;
+  const canTouch = typeof ctx.host.UseObject === "function" && typeof ctx.host.NearbyGuids === "function";
   const budgetFail = (why) => ({
     ok: false,
     state: "FAILED",
@@ -1232,7 +1308,10 @@ async function outdoorWithAssist(ctx, to, opts, tune, phases) {
     ...(phases ? { phases } : {}),
   });
   for (;;) {
-    const out = await ctx.outdoorGoto(to, opts);
+    const assist = canTouch && transits < tune.maxTransits && opts.portalAssist !== false;
+    if (ctx.signal?.aborted) return cancelledTravel();
+    const out = await ctx.outdoorGoto(to, assist ? { ...opts, portalAssist: true } : opts);
+    if (ctx.signal?.aborted) return cancelledTravel();
     if (out && out.ok === true) return out;
     if (!out || !out.blockedLeg || transits >= tune.maxTransits) {
       return out;
@@ -1244,9 +1323,11 @@ async function outdoorWithAssist(ctx, to, opts, tune, phases) {
       // blocked leg for older global_router results).
       tr = await attemptPortalTransit(ctx, out.nextPortalLeg || out.blockedLeg, tune);
     } else {
-      tr = await attemptOutdoorPortalTouch(ctx, tune);
+      const target = out.nextPortalLeg && out.nextPortalLeg.index === out.blockedLeg.index ? out.nextPortalLeg : null;
+      tr = await attemptOutdoorPortalTouch(ctx, tune, target);
       if (!tr.ok && tr.noPortal) return out; // genuine obstacle, no portal near
     }
+    if (ctx.signal?.aborted) return cancelledTravel();
     if (phases) phases.push({ phase: "portal-transit", ok: tr.ok, ...(tr.ok ? { portal: tr.portal } : { error: tr.error }) });
     if (ctx.log) ctx.log(tr.ok ? `portal transit via ${tr.portal} — re-planning from the far side` : tr.error);
     if (!tr.ok) return { ...out, ok: false, error: tr.error, portalTransit: false };
@@ -1257,6 +1338,7 @@ async function outdoorWithAssist(ctx, to, opts, tune, phases) {
     while (isEnvCellId(currentCell(ctx.host))) {
       if (transits >= tune.maxTransits) return budgetFail("transit budget exhausted, stranded indoors");
       const ex = await exitToOutdoors(ctx, tune, phases);
+      if (ctx.signal?.aborted) return cancelledTravel();
       transits += 1;
       if (ctx.log) ctx.log(ex.ok ? "re-exit to outdoors — re-composing" : `re-exit failed: ${ex.error}`);
       // A failed exit that is STILL indoors is terminal (re-planning an indoor
@@ -1300,17 +1382,15 @@ export async function composeGoto(deps, to, opts = {}) {
   const stallMs = opts.stallMs ?? 45_000;
   const poseTimeoutMs = opts.poseTimeoutMs ?? 15_000;
   const posePollMs = Math.min(pollMs, 250);
-  const buildGraph =
-    deps.buildGraph ||
-    ((lb) => buildStitchedGraphFromWasm([lb], deps.fetchEnvCells ? { fetchEnvCells: deps.fetchEnvCells } : {}));
-  const walk = deps.walk || ((legs, wopts = {}) => walkLegs(router, legs, { pollMs, stallMs, log, ...wopts }));
+  const buildGraph = indoorGraphBuilder(deps);
+  const { signal, walk } = tripWalk(deps, { pollMs, stallMs, log });
 
   // Portal-transit assist context/tuning (task #14): the OUTDOOR planner fails
   // fast on a straight stitch leg into a dungeon interior; when we are parked in
   // an EnvCell we recover by walking the cell graph to the portal, USE-ing it,
   // and re-planning from the far side. `outdoorWithAssist` is transparent on a
   // plain outdoor success (pure-outdoor stays identical).
-  const ctx = { host, router, outdoorGoto, walk, buildGraph, log };
+  const ctx = { host, router, signal, outdoorGoto, walk, buildGraph, log };
   const tune = {
     poseTimeoutMs,
     posePollMs,
@@ -1350,10 +1430,12 @@ export async function composeGoto(deps, to, opts = {}) {
   // ── Phase A — if indoors, get OUT of the current building first (unless the
   //    goal is in the SAME dungeon landblock: then it's a pure indoor walk). ──
   if (startIndoor) {
-    const pose = await awaitPose(host, poseTimeoutMs, posePollMs);
+    const pose = await awaitPose(host, poseTimeoutMs, posePollMs, ctx.signal);
+    if (ctx.signal?.aborted) return cancelledTravel(legsWalked);
     if (!pose) return fail("no player pose", { phases, legsWalked });
     const startLb = startCell & 0xffff0000;
     const graph = await safeBuild(buildGraph, startLb);
+    if (ctx.signal?.aborted) return cancelledTravel(legsWalked);
     const nodes = toMap(graph);
     if (nodes.size === 0) return fail("indoor graph unavailable", { phases, legsWalked });
     const fromCell = resolveCell(nodes, startCell, pose.objCellId >>> 0, pose.x, pose.y, pose.z);
@@ -1390,6 +1472,7 @@ export async function composeGoto(deps, to, opts = {}) {
     // The ladder re-resolves cell/graph itself, so the graph built above for
     // the Case-2 check is simply the first (cached-by-wasm) build.
     const ex = await exitToOutdoors(ctx, tune, phases, { label: "exit" });
+    if (ctx.signal?.aborted) return cancelledTravel(legsWalked);
     legsWalked += ex.legsWalked ?? 0;
     if (!ex.ok) {
       return {
@@ -1433,6 +1516,7 @@ export async function composeGoto(deps, to, opts = {}) {
   const gwx = worldX(to.lb >>> 0, to.x);
   const gwy = worldY(to.lb >>> 0, to.y);
   const approach = await outdoorWithAssist(ctx, { ns: degFromWorld(gwy), ew: degFromWorld(gwx) }, opts, tune, phases);
+  if (ctx.signal?.aborted) return cancelledTravel(legsWalked);
   phases.push({ phase: "approach", ok: approach.ok, state: approach.state, legsWalked: approach.legsWalked ?? 0 });
   legsWalked += approach.legsWalked ?? 0;
   if (approach.ok !== true) {
@@ -1449,9 +1533,11 @@ export async function composeGoto(deps, to, opts = {}) {
   }
 
   const graph = await safeBuild(buildGraph, goalLb);
+  if (ctx.signal?.aborted) return cancelledTravel(legsWalked);
   const nodes = toMap(graph);
   if (nodes.size === 0) return fail("indoor graph unavailable", { phases, legsWalked, coverage: approach.coverage });
-  const pose = await awaitPose(host, poseTimeoutMs, posePollMs);
+  const pose = await awaitPose(host, poseTimeoutMs, posePollMs, ctx.signal);
+  if (ctx.signal?.aborted) return cancelledTravel(legsWalked);
   if (!pose) return fail("no player pose", { phases, legsWalked, coverage: approach.coverage });
   const entryCell = nearestCell(nodes, worldX(pose.objCellId >>> 0, pose.x), worldY(pose.objCellId >>> 0, pose.y), pose.z);
   const goalCell = resolveCell(nodes, to.lb >>> 0, to.lb >>> 0, to.x, to.y, to.z);
@@ -1503,11 +1589,9 @@ export async function composeEgress(deps, opts = {}) {
   const log = deps.log || (() => {});
   const pollMs = opts.pollMs ?? 500;
   const stallMs = opts.stallMs ?? 45_000;
-  const buildGraph =
-    deps.buildGraph ||
-    ((lb) => buildStitchedGraphFromWasm([lb], deps.fetchEnvCells ? { fetchEnvCells: deps.fetchEnvCells } : {}));
-  const walk = deps.walk || ((legs, wopts = {}) => walkLegs(router, legs, { pollMs, stallMs, log, ...wopts }));
-  const ctx = { host, router, walk, buildGraph, log };
+  const buildGraph = indoorGraphBuilder(deps);
+  const { signal, walk } = tripWalk(deps, { pollMs, stallMs, log });
+  const ctx = { host, router, signal, walk, buildGraph, log };
   // Building egress legs are metres long (cell-to-cell inside one structure),
   // not Town-Network transit strides — default the per-leg watchdog to 60s
   // (vs buildTune's 240s replay default) so a hopeless wedge fails a whole
@@ -1770,9 +1854,11 @@ async function repathIndoor(ctx, tune, target) {
     const cell = currentCell(host);
     if (!isEnvCellId(cell)) return { ok: false, error: lastError };
     const graph = await safeBuild(buildGraph, (cell & 0xffff0000) >>> 0);
+    if (ctx.signal?.aborted) return cancelledTravel();
     const nodes = toMap(graph);
     if (nodes.size === 0) return { ok: false, error: "indoor re-path: graph unavailable" };
-    const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs);
+    const pose = await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal);
+    if (ctx.signal?.aborted) return cancelledTravel();
     if (!pose) return { ok: false, error: "indoor re-path: no player pose" };
     const fromCell = resolveCell(nodes, cell, pose.objCellId >>> 0, pose.x, pose.y, pose.z);
     const toCell = resolveCell(nodes, target.lb >>> 0, target.lb >>> 0, target.x, target.y, target.z);
@@ -1798,6 +1884,7 @@ async function repathIndoor(ctx, tune, target) {
     // Flag-on only: keep out of unrelated portals (the target's own is exempt).
     const rlegs = avoidPortalsOnLegs(ctx, tune, planned, pose, { normalize: true, label });
     const w = await walk(rlegs, { label, stallMs: tune.indoorLegTimeoutMs + 15_000 });
+    if (ctx.signal?.aborted) return cancelledTravel();
     if (w.ok) return { ok: true };
     lastError = `indoor re-path ${(w.state || "failed").toLowerCase()}`;
     // Closed-door check BEFORE edge exclusion: a door standing shut on this
@@ -1805,7 +1892,8 @@ async function repathIndoor(ctx, tune, target) {
     // edge would make findPath detour around (or, with no detour available,
     // give up on) a route that only needed the door opened. Re-resolve the
     // pose fresh — the stalled walk may have moved us right up to the door.
-    const doorPose = (await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs)) || null;
+    const doorPose = (await awaitPose(host, tune.poseTimeoutMs, tune.posePollMs, ctx.signal)) || null;
+    if (ctx.signal?.aborted) return cancelledTravel();
     const dr = await attemptDoorOpen(host, doorPose, doorOpenOpts(tune));
     if (dr.unconfirmed && log) log(`repathIndoor: door ${dr.name} never reported open — treating its edge as blocked`);
     if (dr.opened) {
@@ -1839,11 +1927,9 @@ export async function replayRoute(deps, legs, opts = {}) {
   const log = deps.log || (() => {});
   const pollMs = opts.pollMs ?? 500;
   const timeoutMs = opts.timeoutMs ?? 15 * 60_000;
-  const buildGraph =
-    deps.buildGraph ||
-    ((lb) => buildStitchedGraphFromWasm([lb], deps.fetchEnvCells ? { fetchEnvCells: deps.fetchEnvCells } : {}));
-  const walk = deps.walk || ((wl, wopts = {}) => walkLegs(router, wl, { pollMs, stallMs: 45_000, log, ...wopts }));
-  const ctx = { host, router, buildGraph, walk, log };
+  const buildGraph = indoorGraphBuilder(deps);
+  const { signal, walk } = tripWalk(deps, { pollMs, stallMs: 45_000, log });
+  const ctx = { host, router, signal, buildGraph, walk, log };
   const tune = buildTune(opts, router);
 
   let base = 0; // index of the current sub-follow's first leg within `legs`
@@ -1855,6 +1941,7 @@ export async function replayRoute(deps, legs, opts = {}) {
   router.follow(legs.slice(base));
   for (;;) {
     await new Promise((r) => setTimeout(r, pollMs));
+    if (signal?.aborted) return cancelledTravel(walkedTotal);
     const st = router.status;
     if (st.state === "DONE") return { ok: true, state: "DONE", legsWalked: walkedTotal + (st.walked ?? st.legs) };
     if (st.state === "IDLE") return { ok: false, state: "CANCELLED", legsWalked: walkedTotal + (st.walked ?? 0) };
@@ -1884,10 +1971,10 @@ export async function replayRoute(deps, legs, opts = {}) {
         // newer follow() took the router (as the recall below).
         const jumpAborted = () => {
           const rs = router.status.state;
-          return rs === "IDLE" || rs === "WALK" || rs === "PORTAL";
+          return signal?.aborted || rs === "IDLE" || rs === "WALK" || rs === "PORTAL";
         };
         const jr = await attemptJumpLeg({ ...ctx, isAborted: jumpAborted }, jumpLeg, tune);
-        if (jr.aborted) return { ok: false, state: "CANCELLED", legsWalked: walkedTotal };
+        if (jr.aborted || signal?.aborted) return { ok: false, state: "CANCELLED", legsWalked: walkedTotal };
         if (!jr.ok) {
           return { ok: false, state: "FAILED", error: jr.error, reason: jr.reason, leg: jumpIdx, legsWalked: walkedTotal };
         }
@@ -1913,10 +2000,10 @@ export async function replayRoute(deps, legs, opts = {}) {
         // follow() took the router (WALK/PORTAL — last command wins).
         const recallAborted = () => {
           const rs = router.status.state;
-          return rs === "IDLE" || rs === "WALK" || rs === "PORTAL";
+          return signal?.aborted || rs === "IDLE" || rs === "WALK" || rs === "PORTAL";
         };
         const tr = await attemptRecallCast({ ...ctx, isAborted: recallAborted }, failed, tune);
-        if (tr.aborted) return { ok: false, state: "CANCELLED", legsWalked: walkedTotal };
+        if (tr.aborted || signal?.aborted) return { ok: false, state: "CANCELLED", legsWalked: walkedTotal };
         if (!tr.ok) {
           return { ok: false, state: "FAILED", error: tr.error, reason: tr.reason, leg: failIdx, legsWalked: walkedTotal };
         }
@@ -1934,6 +2021,7 @@ export async function replayRoute(deps, legs, opts = {}) {
         failedMeta && failedMeta.objPos
           ? await attemptMetaPortalTouch(ctx, failed, tune)
           : await attemptOutdoorPortalTouch(ctx, tune);
+      if (signal?.aborted) return cancelledTravel(walkedTotal);
       if (!tr.ok) {
         return {
           ok: false,
@@ -1960,6 +2048,7 @@ export async function replayRoute(deps, legs, opts = {}) {
       wedges += 1;
       log(`replay: indoor wedge at leg ${failIdx} — one re-path`);
       const rr = await repathIndoor(ctx, tune, failed);
+      if (signal?.aborted) return cancelledTravel(walkedTotal);
       if (!rr.ok) return { ok: false, state: "FAILED", error: rr.error, leg: failIdx, legsWalked: walkedTotal };
       base = failIdx + 1;
       if (base >= legs.length) return { ok: true, state: "DONE", legsWalked: walkedTotal };

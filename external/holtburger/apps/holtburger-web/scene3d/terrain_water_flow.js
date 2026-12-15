@@ -57,7 +57,8 @@
 // The swell is evaluated on EVERY vertex as the bilinear blend, over the 24 m
 // lattice, of (swell × weight) at the four lattice corners. Weight = 0 on land
 // and on a water vertex with a lower neighbour (a dam crest, a waterfall lip),
-// else 1. A bilinear function restricted to an axis-aligned edge is linear, so
+// and beside ice or in narrow marsh pools. Swell returns over the next rows of
+// water. A bilinear function restricted to an axis-aligned edge is linear, so
 // every subdivision factor still draws the same surface (crack-free), now at
 // shorelines too; the dam corners stay at retail height. Neighbours are read
 // inside this landblock only — along the edge for an edge vertex, none for a
@@ -154,7 +155,7 @@ export function waterTypesCols(baseCols, cfg = WATER_FLOW) {
 export const WATER_BANK_DROP_M = 0.5;
 
 /**
- * Swell weight (0 or 255) for the 81 lattice vertices of one landblock, index
+ * Swell weight (0, 128 or 255) for the 81 lattice vertices of one landblock, index
  * x*9+y (the wasm `terrainCodes` / `heights` order). `swellMask` is the
  * vertex stage's uWaterCodeMask (bit c = code c swells).
  */
@@ -187,6 +188,26 @@ export function computeWaterBankWeights(codes, heights, swellMask, out) {
       } else if (heights[i - 1] < floor || heights[i + 1] < floor
               || heights[i - 9] < floor || heights[i + 9] < floor) {
         k = 0;
+      }
+      // A mixed ice/sea cell at Fiun Outpost moves the solid ice too.
+      // Anchor the first water row and ramp back to open water. Apply the
+      // same ramp to standing water alongside level MarshSparseSwamp.
+      // The tint's "swamp" flag also covers SeaSlime at dams and moss on
+      // cliffs. Neither should flatten open reservoirs. Read only shared
+      // vertices at landblock borders, exactly as for the drop test.
+      if (k && !(onX && onY)) {
+        const x0 = onX ? x : Math.max(0, x - 2), x1 = onX ? x : Math.min(8, x + 2);
+        const y0 = onY ? y : Math.max(0, y - 2), y1 = onY ? y : Math.min(8, y + 2);
+        for (let u = x0; u <= x1 && k; ++u) {
+          for (let v = y0; v <= y1 && k; ++v) {
+            const j = u * 9 + v;
+            const bank = codes[j];
+            if ((bank === 2 || bank === 27 || (c === 17 && bank === 4)) &&
+                Math.abs(heights[j] - h) <= WATER_BANK_DROP_M) {
+              k = Math.max(Math.abs(u - x), Math.abs(v - y)) === 1 ? 0 : 128;
+            }
+          }
+        }
       }
       w[i] = k;
     }
@@ -542,6 +563,22 @@ export const WATER_BANK_FETCH_BATCHED =
 export const WATER_BANK_VDECL_ANCHOR = "uniform highp sampler2D uVertexTypes;";
 export const WATER_BANK_VDECL_BATCHED = "uniform highp sampler2DArray uVertexTypes;";
 
+// Shared by terrain and floating scenery. The weight belongs to each
+// control vertex, not to the interpolated result.
+export const WATER_SWELL_GLSL = `
+float waterSwellAt(vec2 wxy) {
+  return sin(uTime * 0.5 + wxy.x * 0.045) * 0.15
+       + sin(uTime * 0.7 + wxy.y * 0.062) * 0.10;
+}
+
+float waterSwellWeighted(vec2 c0, vec2 f, vec4 k) {
+  float s00 = waterSwellAt(c0) * k.x;
+  float s10 = waterSwellAt(c0 + vec2(24.0, 0.0)) * k.y;
+  float s01 = waterSwellAt(c0 + vec2(0.0, 24.0)) * k.z;
+  float s11 = waterSwellAt(c0 + vec2(24.0, 24.0)) * k.w;
+  return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}`;
+
 export const WATER_BANK_VERTEX_FN_GLSL = `
 
 // ?waterBank — swell weight of lattice vertex (x, y) of this landblock, 0..1:
@@ -563,12 +600,7 @@ float waterSwellBanked(vec2 lxy, vec2 wxy) {
   float k01 = waterBankWeightAt(i0.x, i0.y + 1);
   float k11 = waterBankWeightAt(i0.x + 1, i0.y + 1);
   if (k00 + k10 + k01 + k11 <= 0.0) return 0.0;
-  vec2 c0 = wxy - f * 24.0;
-  float s00 = waterSwellAt(c0) * k00;
-  float s10 = waterSwellAt(c0 + vec2(24.0, 0.0)) * k10;
-  float s01 = waterSwellAt(c0 + vec2(0.0, 24.0)) * k01;
-  float s11 = waterSwellAt(c0 + vec2(24.0, 24.0)) * k11;
-  return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+  return waterSwellWeighted(wxy - f * 24.0, f, vec4(k00, k10, k01, k11));
 }
 `;
 
@@ -686,12 +718,13 @@ export const WATER_FLOW_MERGE_SLOT_GLSL = `
         }`;
 
 /** Bilinear corner taps (TERRAIN_BILINEAR_TAPS_GLSL): same, per water corner. */
+export function waterFlowCornerGlsl(k) {
+  return `if (wc${k}) c${k} = mix(terrainAtlasTex(clamp(t${k}, 0, 32), waterCellUvB).rgb, c${k}, waterPhaseW);`;
+}
+
 export const WATER_FLOW_BILINEAR_TAPS_GLSL = `
   if (waterPhaseW < 0.999) {
-    if (wc00) c00 = mix(terrainAtlasTex(clamp(t00, 0, 32), waterCellUvB).rgb, c00, waterPhaseW);
-    if (wc10) c10 = mix(terrainAtlasTex(clamp(t10, 0, 32), waterCellUvB).rgb, c10, waterPhaseW);
-    if (wc01) c01 = mix(terrainAtlasTex(clamp(t01, 0, 32), waterCellUvB).rgb, c01, waterPhaseW);
-    if (wc11) c11 = mix(terrainAtlasTex(clamp(t11, 0, 32), waterCellUvB).rgb, c11, waterPhaseW);
+    ${["00", "10", "01", "11"].map(waterFlowCornerGlsl).join("\n    ")}
   }`;
 
 /** After the tint breath: whitewater on the albedo. */
@@ -700,56 +733,95 @@ export const WATER_FOAM_APPLY_GLSL = `
   // ?waterFlow — whitewater: the baked foam (fall faces, the water at a fall's
   // foot, rapids) plus anything running fast, as soft white patches carried by
   // the same two phases as the texture, so they ride the flow downstream.
+  // Compute derivatives before the water and foam branches. At a grazing
+  // angle one pixel can span metres of the falling sheet. Measure each
+  // drift phase separately so a wrapping phase cannot blur the other.
+  vec2 gpFoam = vec2(vWorldPos.x, -vWorldPos.z);
+  vec2 pA = gpFoam - waterOffA;
+  vec2 pB = gpFoam - waterOffB;
+  vec2 foamDxA = dFdx(pA), foamDyA = dFdy(pA);
+  vec2 foamDxB = dFdx(pB), foamDyB = dFdy(pB);
   float effFoamWaterW = clamp(waterW + slimeCascadeW, 0.0, 1.0);
   if (uWaterFoam.x > 0.0 && effFoamWaterW > 0.0) {
     float cascadeSlopeBoost = max(waterfallSlope, slimeCascadeW);
+    // Keep the pool visible through the whitewater even where the baked
+    // plunge mask and fast flow coincide. Shoreline lapping is independent.
     float foamAmt = clamp((waterFoam + smoothstep(uWaterFoam.y, uWaterFoam.z, waterFlowSpeed)
                           + cascadeSlopeBoost * 0.68)
-                          * uWaterFoam.x, 0.0, 1.0);
+                          * (0.38 * uWaterFoam.x), 0.0, 1.0);
     if (foamAmt > 0.004) {
-      vec2 gpFoam = vec2(vWorldPos.x, -vWorldPos.z);
-      vec2 fpA = (gpFoam - waterOffA) * 0.45;
-      vec2 fpB = (gpFoam - waterOffB) * 0.45;
-      float fnA = fragValueNoise2D(fpA) + 0.5 * fragValueNoise2D(fpA * 3.1);
-      float fnB = fragValueNoise2D(fpB) + 0.5 * fragValueNoise2D(fpB * 3.1);
-      float fn = mix(fnB, fnA, waterPhaseW);
-      if (cascadeSlopeBoost > 0.01) {
-        vec2 fAxis = length(waterGeomN.xy) > 1e-4 ? normalize(waterGeomN.xy) : vec2(0.0, -1.0);
-        vec2 fPerp = vec2(-fAxis.y, fAxis.x);
-        vec2 sUvA = vec2(dot(gpFoam - waterOffA, fPerp) * 1.85,
-                         (dot(gpFoam, fAxis) - vWorldPos.y - length(waterOffA)) * 0.24);
-        vec2 sUvB = vec2(dot(gpFoam - waterOffB, fPerp) * 1.85,
-                         (dot(gpFoam, fAxis) - vWorldPos.y - length(waterOffB)) * 0.24);
-        float ribA = fragValueNoise2D(sUvA) + 0.55 * fragValueNoise2D(sUvA * vec2(2.7, 1.4));
-        float ribB = fragValueNoise2D(sUvB) + 0.55 * fragValueNoise2D(sUvB * vec2(2.7, 1.4));
+      // Squared lengths in world metres per pixel, one per texture axis.
+      // The reciprocal falloff approximates the average across the pixel.
+      vec2 spanA = foamDxA * foamDxA + foamDyA * foamDyA;
+      vec2 spanB = foamDxB * foamDxB + foamDyB * foamDyB;
+      vec2 footprint = vec2(spanA.x + spanA.y, spanB.x + spanB.y);
+      const float filterScale = 0.13;
+      const float bodyFreq = 0.53, detailFreq = 2.5;
+      vec2 bodyGain = 1.0 / (1.0 + filterScale * bodyFreq * bodyFreq * footprint);
+      vec2 detailGain = 1.0 / (1.0 + filterScale * detailFreq * detailFreq * footprint);
+      float fine = 1.0 - smoothstep(55.0, 180.0, vViewDepth);
+      float bodyA = fragValueNoise2D(pA * bodyFreq);
+      float bodyB = fragValueNoise2D(pB * bodyFreq);
+      // Absolute noise has a nonzero mean. Fade towards it to keep the
+      // unresolved patches from turning into solid white foam.
+      float patchA = mix(0.19, abs(bodyA), bodyGain.x);
+      float patchB = mix(0.19, abs(bodyB), bodyGain.y);
+      float body = mix(patchB, patchA, waterPhaseW);
+      float detail = mix(fragValueNoise2D(pB * detailFreq) * detailGain.y,
+                         fragValueNoise2D(pA * detailFreq) * detailGain.x, waterPhaseW);
+      float fn = 0.23 - 1.33 * body + (0.32 + 0.30 * fine) * detail;
+      float ribLoss = 0.0;
+      float downhill = smoothstep(0.015, 0.25, 1.0 - clamp(waterGeomN.z, 0.0, 1.0));
+      if (downhill > 0.01) {
+        // Stretch the same two phases downhill. waterOffA/B already include
+        // the vertical drop, so applying height again would shear the foam.
+        // Blend the two axes to avoid rotating large world coordinates with
+        // a varying normal. Bend the streaks around the wider eddies.
+        vec2 slope = abs(waterGeomN.xy);
+        float alongY = smoothstep(0.2, 0.8, slope.y / max(slope.x + slope.y, 1e-4));
+        vec2 bendA = vec2(bodyA * 0.88, 0.0);
+        vec2 bendB = vec2(bodyB * 0.88, 0.0);
+        vec2 band = vec2(1.95, 0.21);
+        float ribA = mix(fragValueNoise2D(pA.yx * band + bendA), fragValueNoise2D(pA * band + bendA), alongY);
+        float ribB = mix(fragValueNoise2D(pB.yx * band + bendB), fragValueNoise2D(pB * band + bendB), alongY);
+        // Long ribbons still resolve along one axis when their edges
+        // are smaller than a pixel along the other.
+        vec2 freq2 = mix(band.yx * band.yx, band * band, alongY);
+        vec2 ribGain = 1.0 / (1.0 + filterScale * vec2(dot(spanA, freq2), dot(spanB, freq2)));
+        ribA *= ribGain.x;
+        ribB *= ribGain.y;
+        ribLoss = 1.0 - mix(ribGain.y, ribGain.x, waterPhaseW);
         float rib = mix(ribB, ribA, waterPhaseW);
-        fn = mix(fn, 0.36 + 0.85 * rib, cascadeSlopeBoost * 0.84);
+        fn = mix(fn, 0.04 + 1.10 * rib + (0.12 + fine * 0.24) * detail, downhill * 0.82);
       }
-      // Coverage grows with the amount (peaks only -> nearly all); the colour
-      // keeps the noise's light and shade so full whitewater is not a flat sheet.
-      float lo = 0.3 - 0.8 * foamAmt;
-      float cover = smoothstep(lo, lo + 0.3, fn);
+      // Soften the coverage threshold only as detail falls below a pixel.
+      float detailLoss = 1.0 - mix(detailGain.y, detailGain.x, waterPhaseW);
+      float soften = mix(detailLoss * (0.10 + 0.08 * fine),
+                         0.035 * detailLoss + 0.23 * ribLoss, downhill * 0.82);
+      float lo = 0.31 - 0.44 * foamAmt;
+      float cover = smoothstep(lo - 0.24 - soften, lo + 0.25 + soften, fn);
       vec3 flatFoamCol = vec3(0.78, 0.84, 0.86) * (0.88 + 0.35 * fn);
-      vec3 cascadeFoamCol = vec3(0.84, 0.95, 0.99) * (0.94 + 0.32 * fn);
+      vec3 cascadeFoamCol = mix(vec3(0.84, 0.95, 0.99), vec3(0.34, 0.52, 0.61), steepFall) * (0.94 + 0.32 * fn);
       vec3 foamCol = mix(flatFoamCol, cascadeFoamCol, cascadeSlopeBoost);
-      result = mix(result, foamCol, cover * foamAmt * 0.92 * effFoamWaterW);
+      result = mix(result, foamCol, cover * foamAmt * mix(0.92, 0.55, steepFall) * effFoamWaterW);
     }
-    // Dual-phase animated shoreline lapping foam where waterW crosses 0.15..0.55.
-    if (uWaterScrollEnabled > 0.5 && waterW > 0.12 && waterW < 0.60 && vViewDepth < 240.0) {
-      float shoreBandW = smoothstep(0.15, 0.27, waterW) * (1.0 - smoothstep(0.36, 0.55, waterW));
+    // The contour follows the visible shore. Driving phase from that sharp
+    // mask too would compress several parallel crests into a few pixels.
+    if (uWaterScrollEnabled > 0.5 && waterW > 0.14 && waterW < 0.97 && vViewDepth < 220.0) {
+      float shoreBandW = smoothstep(0.14, 0.53, waterW) * (1.0 - smoothstep(0.64, 0.97, waterW));
       float shoreDistFade = 1.0 - smoothstep(50.0, 220.0, vViewDepth);
       vec2 gpLap = vec2(vWorldPos.x, -vWorldPos.z);
       float lapWarpA = fragValueNoise2D(gpLap * 0.19 + vec2(uTime * 0.04, -uTime * 0.03));
       float lapWarpB = fragValueNoise2D(gpLap * 0.53 - vec2(uTime * 0.06, uTime * 0.05));
-      float lapCrest1 = pow(0.5 + 0.5 * sin(waterW * 24.0 + uTime * 1.75 + lapWarpA * 3.6), 4.0);
-      float lapCrest2 = pow(0.5 + 0.5 * sin(waterW * 39.0 + uTime * 2.35 - lapWarpB * 3.1 + 2.1), 5.0);
+      float lapCrest1 = pow(0.5 + 0.5 * sin(waterLatticeW * 24.0 + uTime * 1.75 + lapWarpA * 3.6), 4.0);
+      float lapCrest2 = pow(0.5 + 0.5 * sin(waterLatticeW * 39.0 + uTime * 2.35 - lapWarpB * 3.1 + 2.1), 5.0);
       float laceN = 0.5 + fragValueNoise2D(gpLap * 1.35 + waterOffA * 0.35)
                   + 0.5 * fragValueNoise2D(gpLap * 3.6 - waterOffB * 0.35);
       float laceMask = smoothstep(0.30, 0.72, laceN);
       float lapFoam = clamp((0.68 * lapCrest1 + 0.48 * lapCrest2) * laceMask
                             * shoreBandW * shoreDistFade * min(uWaterFoam.x, 1.25), 0.0, 0.85);
       vec3 lapCol = vec3(0.82, 0.87, 0.89) * (0.90 + 0.18 * laceN);
-      result = mix(result, lapCol, lapFoam * 0.68);
+      result = mix(result, lapCol, lapFoam * mix(0.68, 0.35, swampWaterW));
     }
   }`;
 

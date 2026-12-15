@@ -33,10 +33,12 @@ vec2 getCubeSphereUv(const vec3 position) {
   }
 
   vec2 m2 = m * m;
-  float q = dot(m2.xy, vec2(-2.0, 2.0)) - 3.0;
-  float q2 = q * q;
+  // Holtburger: rationalize a - sqrt(a² - 6x²). That subtraction lost
+  // nearly every bit near the face axis, snapping cloud samples to strips
+  // up to 240 m wide over Timaru. Carry the sign in m.x itself.
+  float a = 1.5 + m2.x - m2.y;
   vec2 uv;
-  uv.x = sqrt(1.5 + m2.x - m2.y - 0.5 * sqrt(-24.0 * m2.x + q2)) * (m.x > 0.0 ? 1.0 : -1.0);
+  uv.x = m.x * sqrt(6.0 / (a + sqrt(max(0.0, a * a - 6.0 * m2.x))));
   uv.y = sqrt(6.0 / (3.0 - uv.x * uv.x)) * m.y;
   return uv * 0.5 + 0.5;
 }

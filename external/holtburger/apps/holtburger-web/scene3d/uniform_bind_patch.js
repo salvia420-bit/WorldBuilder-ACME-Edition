@@ -68,11 +68,12 @@
 //    at every render() end, so that draw always refreshes lights).
 //
 // 3. `?lightUploadOnce` (DEFAULT ON, `=off|0|false|no` escape) — the light
-//    uniforms NOT in blocks (ambient, light probe, shadow structs; all of them
+//    uniforms NOT in blocks (ambient, light probe, shadow structs and
+//    directional shadow matrices; all of them
 //    with `?lightUbo=off`) walked once per (program, render(), camera) instead
-//    of on every program switch, same memo key. The skipped walk would have
-//    issued zero GL calls. Built-in lit materials only, whose light uniforms
-//    only three writes.
+//    of on every program switch, same memo key. The shadow matrix array
+//    otherwise gets flattened and uploaded on every material change.
+//    Built-in lit materials only, whose light uniforms only three writes.
 //
 // EXACTNESS of all three is proven draw-by-draw at the GL level in
 // tests/uniform_bind_patch.test.mjs: three r184's real renderer over a fake
@@ -112,6 +113,12 @@ export const LIGHT_UNIFORM_NAMES = Object.freeze([
   "spotLights", "spotLightShadows", "rectAreaLights", "pointLights",
   "pointLightShadows", "hemisphereLights",
 ]);
+
+// r184 does not mark the matrix array clean along with the light structs.
+// WebGLLights supplies it once per render state, before the material draws.
+// A nested render, camera change or replacement array invalidates the memo.
+// Samplers still need to allocate their texture units on every switch.
+const UPLOAD_ONCE = [...LIGHT_UNIFORM_NAMES, "directionalShadowMatrix"];
 
 const LIT_BUILTIN = new Set([
   "MeshStandardMaterial", "MeshPhysicalMaterial", "MeshLambertMaterial",
@@ -301,6 +308,46 @@ function _pinnedSetter(orig, unit) {
   };
 }
 
+// Three uploads both single samplers in seq order on every standard
+// material refresh. Reuse the first unit only for that exact RG8 texture.
+// Keep both stock setters (version checks, context restore, uniform cache)
+// and reserve both positions so subsequent samplers never change units.
+// Checking the actual objects here also handles a map swap without a relink.
+function _pairTexchan(st, type, uniforms) {
+  if (type !== "MeshStandardMaterial" && type !== "MeshPhysicalMaterial") return;
+  const { aoMap: ao, roughnessMap: rg } = uniforms.map || {};
+  if (!ao || !rg || ao.type !== 0x8b5e || rg.type !== 0x8b5e ||
+      ao.size !== undefined || rg.size !== undefined ||
+      st.pinUnits.has(ao.id) || st.pinUnits.has(rg.id)) return;
+  const ai = uniforms.seq.indexOf(ao), ri = uniforms.seq.indexOf(rg);
+  if (ai < 0 || ri < 0) return;
+  const first = ai < ri ? ao : rg, second = ai < ri ? rg : ao;
+  const sendFirst = first.setValue, sendSecond = second.setValue;
+  let pending = null, unit = -1;
+  first.setValue = function bindFirstPlane(gl, v, textures) {
+    pending = null;
+    sendFirst.call(this, gl, v, textures);
+    if (v?.userData?.__hbAoRoughness && textures?.setTextureUnits && textures.getTextureUnits) {
+      unit = textures.getTextureUnits() - 1;
+      pending = v;
+    }
+  };
+  second.setValue = function bindSecondPlane(gl, v, textures) {
+    const shared = pending !== null && pending === v;
+    pending = null;
+    if (!shared) return sendSecond.call(this, gl, v, textures);
+    const next = textures.getTextureUnits();
+    if (unit < 0 || unit >= next) return sendSecond.call(this, gl, v, textures);
+    textures.setTextureUnits(unit);
+    try {
+      sendSecond.call(this, gl, v, textures);
+      st.stats.texchanReuses++;
+    } finally {
+      textures.setTextureUnits(next + 1);
+    }
+  };
+}
+
 function _lightOnceSetter(orig, st) {
   let lastV = null;
   let lastFrame = -1;
@@ -350,7 +397,14 @@ function _uboInit(st) {
   if (gl.shaderSource && gl.shaderSource.__hbLightUbo !== true) {
     const orig = gl.shaderSource;
     const wrapped = function hbLightUboShaderSource(shader, src) {
-      return orig.call(this, shader, injectLightUboDefine(src));
+      const text = injectLightUboDefine(src);
+      const result = orig.call(this, shader, text);
+      // Only skip reflection for sources we observed. A program may
+      // predate the hook or supply a custom light block directly.
+      if (shader && typeof text === "string" && text === src && !text.includes("LightsUbo"))
+        st.noLightBlocks.add(shader);
+      else st.noLightBlocks.delete(shader);
+      return result;
     };
     wrapped.__hbLightUbo = true;
     gl.shaderSource = wrapped;
@@ -499,7 +553,7 @@ function _patchProgramUniforms(st, program, uniforms) {
   let viaUbo = null;
   // Blocks first and on their own: a program that declares them must have
   // them bound before it draws, whatever happens to the optional trims below.
-  if (st.ubo) {
+  if (st.ubo && !(st.noLightBlocks.has(program.vertexShader) && st.noLightBlocks.has(program.fragmentShader))) {
     try {
       viaUbo = _patchUbo(st, program, map, proj);
     } catch (_) {
@@ -508,6 +562,7 @@ function _patchProgramUniforms(st, program, uniforms) {
   }
   if (st.pin) {
     try {
+      _pairTexchan(st, type, uniforms);
       const plan = planProgramPins(uniforms, type, st.pinUnits);
       if (plan.eligible) {
         for (const { u, unit } of plan.pins) u.setValue = _pinnedSetter(u.setValue, unit);
@@ -522,7 +577,7 @@ function _patchProgramUniforms(st, program, uniforms) {
   }
   let once = 0;
   if (st.light && LIT_BUILTIN.has(type) && proj) {
-    for (const name of LIGHT_UNIFORM_NAMES) {
+    for (const name of UPLOAD_ONCE) {
       const u = map[name];
       if (!u || (viaUbo && viaUbo.has(name))) continue;
       // StructuredUniform's setValue is a prototype method; assigning an own
@@ -671,6 +726,7 @@ export function installUniformBindPatch(renderer, opts = {}) {
     cam: null,
     arr: null,
     hooked: new WeakSet(),
+    noLightBlocks: new WeakSet(),
     stats: {
       texUnitPin: pin,
       lightUploadOnce: light,
@@ -679,6 +735,7 @@ export function installUniformBindPatch(renderer, opts = {}) {
       programsPinned: 0,
       programsCrowded: 0,
       samplersPinned: 0,
+      texchanReuses: 0,
       programsLightOnce: 0,
       lightUploads: 0,
       lightSkips: 0,

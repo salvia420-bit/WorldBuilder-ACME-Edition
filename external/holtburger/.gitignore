@@ -23,6 +23,8 @@ dats/*
 # the symlink as a non-directory entry, and `dist/` would only
 # match a real directory.
 dist
+# Browser import-map dependency shipped with the client, not a DAT bake.
+!apps/holtburger-web/vendor/tiny-invariant/dist/
 
 # Logs
 logs/
@@ -81,5 +83,6 @@ tools/bc7cli/bc7cli
 # scripts/README.md), never committed.
 apps/holtburger-web/shell/
 apps/holtburger-web/.shell-build/
+apps/holtburger-web/pkg-node/
 apps/holtburger-web/index-bundled.html
 apps/holtburger-web/shell-manifest.json

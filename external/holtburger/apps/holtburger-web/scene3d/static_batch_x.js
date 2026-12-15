@@ -9,7 +9,7 @@
 // that survives from v1: re-feed idempotence (re-bake REPLACES an LB's
 // contribution) and the per-LB eviction hook machinery.
 //
-// v2: one BatchedMesh per (3x3-LB REGION, surface material). Chunks are
+// v2: one BatchedMesh per (region, surface material). Chunks are
 // spatially bounded, so frustumCulled=true works — off-screen regions cost
 // zero draws AND zero per-instance range-building (three culls the node by
 // its BatchedMesh-level boundingSphere before any instance work). In-frustum
@@ -68,7 +68,10 @@ export function __resetStatBatchXForTest() {
   _dedupStats.adds = 0;
   _dedupStats.keyed = 0;
   _stats.bucketsCreated = 0;
+  _stats.windSingles = 0;
   _stats.bucketsReaped = 0;
+  _stats.geometryResizes = 0;
+  _stats.instanceResizes = 0;
   _stats.parkHidden = 0;
   _stats.unparkShown = 0;
   _stats.gidProbeFailures = 0;
@@ -93,7 +96,7 @@ export function __resetStatBatchXForTest() {
 // placements of a model DO share one object (`fetchPrimaryGeometries` decodes
 // once per unique modelId and `buildSingletonNode` hands the same `g.geometry`
 // to every placement — statics.js :756/:2114), so per-feed identity is enough
-// there. But buckets are PERSISTENT and span a 3x3-LB region: the NEXT LB in
+// there. But buckets are PERSISTENT and span a region: the NEXT LB in
 // the same region re-decodes the same tree/wall/rock into a FRESH
 // BufferGeometry object, which the identity map cannot recognise, so its
 // vertices are copied into the bucket AGAIN. Up to 9 copies of every shared
@@ -169,7 +172,10 @@ const _dedupStats = { hits: 0, adds: 0, keyed: 0 };
 // tracks the three-internals probe below.
 const _stats = {
   bucketsCreated: 0,
+  windSingles: 0,
   bucketsReaped: 0,
+  geometryResizes: 0,
+  instanceResizes: 0,
   // Warm-park instance hides/shows (parkStaticBatchXForLb). Cumulative.
   parkHidden: 0,
   unparkShown: 0,
@@ -1058,6 +1064,8 @@ function _sphereCacheEnsure(bm, st) {
     _sphereStats.bytes += arr.byteLength;
   }
   const arr = c.arr;
+  let maxScale = 0;
+  let safe = true;
   for (let i = 0; i < n; i++) {
     const inf = info[i];
     const b = i * 4;
@@ -1065,6 +1073,9 @@ function _sphereCacheEnsure(bm, st) {
     bm.getMatrixAt(i, _sphM);
     const sph = bm.getBoundingSphereAt(inf.geometryIndex, _sphS);
     if (sph === null) { arr[b + 3] = -1; continue; }
+    const scale = _sphM.getMaxScaleOnAxis();
+    if (!_staticTRS(_sphM.elements, scale)) safe = false;
+    maxScale = Math.max(maxScale, scale);
     sph.applyMatrix4(_sphM);
     arr[b] = sph.center.x;
     arr[b + 1] = sph.center.y;
@@ -1073,6 +1084,8 @@ function _sphereCacheEnsure(bm, st) {
   }
   c.epoch = st.epoch;
   c.n = n;
+  c.maxScale = maxScale;
+  c.safe = safe;
   _sphereStats.builds += 1;
   _sphereStats.slotsBuilt += n;
   return c;
@@ -1184,6 +1197,7 @@ function _buildFromSphereCache(bm, camera, geometry, material, transLocal, rotSl
       s.applyMatrix4(_sphM);
       arr[b] = s.center.x; arr[b + 1] = s.center.y; arr[b + 2] = s.center.z;
       r = arr[b + 3] = s.radius;
+      cache.safe = false; // no bound on the new scale until the next rebuild
       _sphereStats.lateActivations += 1;
     }
     walked++;
@@ -1851,6 +1865,7 @@ function _installMemo(bm) {
   // The epoch lives on `__memo` and is bumped by `_memoInvalidate` regardless of
   // which flag is on, so the sphere cache needs this state even with memo off.
   bm.userData.__memo = _memoStateFor();
+  if (sphere) bm.hbIntersectsFrustum = _hasStaticMemberInView;
   // ?staticEarlyOut=on: a bucket already on three's early-out (set just before
   // this call, `applyStaticEarlyOut`) gets NO own override — every tier below
   // would only add bookkeeping in front of three's immediate return (see the
@@ -1892,7 +1907,7 @@ function _installMemo(bm) {
 // alone [D, BatchedMesh.js read 2026-10-22]); this file nulls it at every
 // membership change (`_memoDirtyBounds`: the feed after its setMatrixAt, both
 // evict paths, optimize), and a building bucket is never mutated after it is
-// built. So the culling unit becomes the 3x3-LB region (576 m) or the
+// built. So the culling unit becomes the region or the
 // landblock (building buckets) instead of the instance.
 //
 // WHY IT IS THE SAME PICTURE [D]. The extra instances drawn are the ones whose
@@ -2695,19 +2710,18 @@ function _materialValueKey(mat) {
 export function __materialValueKeyForTest(mat) { return _materialValueKey(mat); }
 
 const _INIT_VERTS = 1 << 14;      // 16,384 — ceiling for a NEW bucket's first allocation
-const _MIN_INIT_VERTS = 1 << 10;  // 1,024 — floor; both grow via setGeometrySize on demand
-const _INIT_INST = 256;           // chunk-scale; grows via setInstanceCount on demand
+const _MIN_INIT_VERTS = 128;
+const _MIN_INIT_INST = 64;
 
 // First allocation for a NEW bucket, sized from the group that creates it.
 // Every bucket used to start at the 16,384-vert ceiling (+ 32,768 indices,
 // ~0.5 MB) whatever it held: the 1070 census (PERF-LOG 2026-10-06 session 3)
 // found 348 Holtburg buckets holding 3-14 instances each — 182 MB of mostly
 // empty buffers, each uploaded WHOLE on its first draw (31.5 MB of first-sight
-// uploads in one street sweep). Size to twice this group's unique geometry
-// (the other landblocks of the 3x3 region feed the same bucket), rounded up to
-// a power of two and clamped to [_MIN_INIT_VERTS, _INIT_VERTS]; a later feed
-// that outgrows it takes the existing `_addGeometryGrow` doubling. Draws only
-// cover used ranges, so the rendered result is unchanged.
+// uploads in one street sweep). With geometry sharing, neighbouring blocks
+// usually reuse these vertices. Round the first group's unique geometry up
+// once, then grow for new geometry as it arrives. See the scenery replay in
+// docs/2026-12-13-field-notes.md.
 function _initialBucketVerts(group) {
   let verts = 0;
   let indices = 0;
@@ -2717,12 +2731,22 @@ function _initialBucketVerts(group) {
     if (!g || seen.has(g)) continue;
     seen.add(g);
     verts += g.attributes?.position?.count || 0;
-    indices += g.index ? g.index.count : 0;
+    indices += g.index ? g.index.count : g.attributes?.position?.count || 0;
   }
   // Buckets keep indices at 2x verts (see `_addGeometryGrow`).
-  const need = Math.max(verts, Math.ceil(indices / 2)) * 2;
+  const need = Math.max(verts, Math.ceil(indices / 2));
   let size = _MIN_INIT_VERTS;
   while (size < need && size < _INIT_VERTS) size *= 2;
+  return size;
+}
+
+// Neighbours add placements even when they reuse geometry. Leave room for
+// four similar groups, capping speculative space at 256. Always fit the
+// first group so a dense feed needn't replace the textures immediately.
+function _initialBucketInstances(count) {
+  const need = Math.max(count, Math.min(256, count * 4));
+  let size = _MIN_INIT_INST;
+  while (size < need) size *= 2;
   return size;
 }
 const _OPTIMIZE_FRAC = 0.30;      // compact a bucket once >30% of its used extent is dead
@@ -2771,13 +2795,65 @@ function* _eachBucket() {
   for (const bm of _orphanedBuckets) yield bm;
 }
 
-// 3x3-LB region key: spatial chunk this LB's statics batch into. 192 m * 3 =
-// 576 m squares — big enough to dedupe cross-LB, small enough that node-level
-// frustum culling keeps off-screen chunks at zero cost.
-function _regionKeyOfId(id) {
-  const rx = (((id >>> 24) & 0xff) / 3) | 0;
-  const ry = (((id >>> 16) & 0xff) / 3) | 0;
-  return `${rx}x${ry}`;
+// Keep the instance texture in metres around a fixed region centre. Three
+// combines the camera and the regional translation in double precision. The
+// vertex shader then adds a small local offset, even near the map edges.
+const REGION_WIDTH_LB = 8;
+const FALLBACK_WIDTH_LB = 3;
+const _regionLocal = new THREE.Matrix4();
+const _localFloat = new Float32Array(1);
+const _localBits = new Uint32Array(_localFloat.buffer);
+
+// Wind and landblock fade reconstruct world XY on the GPU. Rounding both
+// the local offset and the sum can put a coordinate on the wrong side of
+// a float32 midpoint. In that case take one representable step toward the
+// original offset. Keep it only if it recovers the original world float.
+function _regionOffset(world, origin) {
+  const offset = world - origin;
+  const nearest = Math.fround(offset);
+  const target = Math.fround(world);
+  if (Math.fround(origin + nearest) === target || !Number.isFinite(nearest)) return nearest;
+  _localFloat[0] = nearest;
+  _localBits[0] += (offset > nearest) === (nearest > 0) ? 1 : -1;
+  return Math.fround(origin + _localFloat[0]) === target ? _localFloat[0] : nearest;
+}
+
+function _regionOfId(id, span) {
+  const rx = ((id >>> 24) / span) | 0;
+  const ry = (((id >>> 16) & 0xff) / span) | 0;
+  const width = span * 192;
+  // On each axis leave the first region at zero. Moving its origin inland
+  // would discard precision for geometry close to the map boundary.
+  return {
+    regionKey: span === FALLBACK_WIDTH_LB ? `${rx}x${ry}` : `${rx}x${ry}w${span}`,
+    originX: rx ? (rx + 0.5) * width : 0,
+    originY: ry ? (ry + 0.5) * width : 0,
+  };
+}
+
+// The atlas cannot replay wind on a lone surface. Only reuse a bucket
+// already drawing this material, without extending the value-merge rules.
+// A failed geometry insertion still goes back to the regular singleton path.
+function _windBucket(node, regionKey) {
+  const mat = node.material;
+  const key = mat.userData?.__vfxSetKey;
+  if (typeof key !== "string" || !key.includes("deformation.windSwayGpu") ||
+      mat.transparent || mat.depthWrite === false || mat.depthTest === false || mat.isShaderMaterial ||
+      node.visible === false || node.frustumCulled === false || node.isBatchedMesh ||
+      node.isSkinnedMesh || node.morphTargetInfluences ||
+      node.customDepthMaterial || node.customDistanceMaterial || node.children?.length) return null;
+  // A shared draw would lose callbacks and draw a partial surface in full.
+  const hooks = THREE.Object3D.prototype;
+  if (node.onBeforeRender !== hooks.onBeforeRender || node.onAfterRender !== hooks.onAfterRender ||
+      node.onBeforeShadow !== hooks.onBeforeShadow || node.onAfterShadow !== hooks.onAfterShadow) return null;
+  const range = node.geometry.drawRange;
+  if (range && (range.start !== 0 || range.count !== Infinity)) return null;
+  const bucket = _buckets.get(regionKey)?.get(mat);
+  const bm = bucket?.bm;
+  if (!bm || bm.userData.material !== mat || bm.userData.__statArrayMerged ||
+      bm.castShadow !== !!node.castShadow || bm.receiveShadow !== !!node.receiveShadow ||
+      bm.renderOrder !== node.renderOrder || bm.layers?.mask !== node.layers?.mask) return null;
+  return bucket;
 }
 
 /**
@@ -2793,7 +2869,7 @@ function _regionKeyOfId(id) {
  * buckets sort adjacent — and the frame-cost census measured 71% of draws
  * changing material against 79 distinct programs.
  */
-function _getOrCreateBucket(mat, scene3d, templateNode, regionKey, poolRef, initVerts = _INIT_VERTS) {
+function _getOrCreateBucket(mat, scene3d, group, { regionKey, originX, originY }, poolRef) {
   let region = _buckets.get(regionKey);
   if (!region) { region = new Map(); _buckets.set(regionKey, region); }
   let b = region.get(mat);
@@ -2830,9 +2906,9 @@ function _getOrCreateBucket(mat, scene3d, templateNode, regionKey, poolRef, init
           // as they are not re-derived for a second LB feeding the same material
           // object today. `castShadow` comes from `materialCanCastShadow`, a pure
           // function of `userData.surfaceTypeFlags` — which is in the key, so a
-          // merged member always answers it the same way. `receiveShadow` was
-          // already flattened per bucket (statics sets it per placement from a
-          // distance test); this widens that documented trade by one material.
+          // merged member always answers it the same way. The bucket keeps
+          // the preset's receiveShadow flag. The player's distance gate in
+          // loop.js applies only to individual placements.
           region.set(mat, hit);                   // object fast path for later feeds
           hit.bm.userData.mergedMaterials.add(mat); // strong ref — see OWNERSHIP above
           _stats.valueMerges += 1;
@@ -2849,12 +2925,18 @@ function _getOrCreateBucket(mat, scene3d, templateNode, regionKey, poolRef, init
       }
     }
   }
+  // Only scan for unique geometry after both bucket lookups miss.
+  const templateNode = group[0];
+  const initVerts = _initialBucketVerts(group);
+  const initInst = _initialBucketInstances(group.length);
   // The bucket draws through a variant of `mat` (batched_material_variant.js):
   // reads fall through to `mat`, but three caches the batched program apart so
   // plain-Mesh draws of `mat` stop flipping its program every frame. The
   // region map and `ud.material` stay keyed by the MEMBER `mat`.
-  const bm = new THREE.BatchedMesh(_INIT_INST, initVerts, initVerts * 2,
+  const bm = new THREE.BatchedMesh(initInst, initVerts, initVerts * 2,
     typeof batchedMaterialFor === "function" ? batchedMaterialFor(mat) : mat);
+  bm.position.set(originX, originY, 0);
+  bm.updateMatrix();
   globalThis.__hbRustWorld?.track(bm, "chunk"); // ?rustWorld shadow (scene3d/rust/world.js); off ⇒ nothing evaluated
   // Held until `_reapBucketIfEmpty`: the last release takes the variant out of
   // the per-frame sync set (and stops it pinning `mat`).
@@ -2886,7 +2968,7 @@ function _getOrCreateBucket(mat, scene3d, templateNode, regionKey, poolRef, init
     __statArrayMerged: !!poolRef,
     surfaceDid: surf,
     maxVerts: initVerts,
-    maxInst: _INIT_INST,
+    maxInst: initInst,
     usedVerts: 0,        // used extent ever appended (delete does NOT compact;
                          //   only drops on optimize())
     deadVerts: 0,        // vertices in deleted geometries awaiting optimize()
@@ -2939,7 +3021,7 @@ function _getOrCreateBucket(mat, scene3d, templateNode, regionKey, poolRef, init
   // ?statBatchMemo — install the per-bucket multidraw memo (no-op when off).
   _installMemo(bm);
   try { scene3d?.staticsGroup?.add(bm); } catch (_) { /* fail-soft */ }
-  // ?staticMatrixFreeze (default OFF): the bucket sits at identity for its life.
+  // The bucket keeps this regional translation for its entire lifetime.
   if (bm.parent) freezeStaticNodeMatrices(bm);
   return b;
 }
@@ -2986,7 +3068,7 @@ function _orphanBucket(bm) {
 /**
  * Drop a bucket that no longer holds any geometry.
  *
- * WHY THIS EXISTS (2026-08-03). Buckets are keyed by (3x3-LB region, material)
+ * WHY THIS EXISTS (2026-08-03). Buckets are keyed by (region, material)
  * and were deliberately PERSISTENT — but nothing ever removed one, so a bucket
  * survived in `staticsGroup` with its full GPU allocation for the whole session
  * even after every landblock in its region had been evicted. Each bucket costs
@@ -3058,21 +3140,46 @@ function _reapBucketIfEmpty(bm) {
   return true;
 }
 
+// Three fixes the index layout from the first geometry in a batch. Two
+// placements of the same material can use different layouts. Give a flat
+// triangle list the same vertex order with explicit indices so the order
+// of landblock arrivals never decides which meshes can share the batch.
+// addGeometry copies the data immediately, leaving the original untouched.
+function _indexedGeometry(g) {
+  if (g.index) return g;
+  const count = g.attributes.position.count;
+  const indices = count > 65535 ? new Uint32Array(count) : new Uint16Array(count);
+  for (let i = 0; i < count; i++) indices[i] = i;
+  const view = Object.create(g);
+  view.index = new THREE.BufferAttribute(indices, 1);
+  return view;
+}
+
 // addGeometry with vertex+index headroom growth (delete never reclaims space;
 // optimize() does, lazily). Throws only if _GROW_TRIES doublings still can't
 // fit — the caller fail-softs the node to the passthrough list.
 function _addGeometryGrow(bm, g) {
   const ud = bm.userData;
   const vcount = g.attributes.position.count;
-  const icount = g.index ? g.index.count : 0;
+  const icount = g.index ? g.index.count : vcount;
   let tries = 0;
-  while (bm.unusedVertexCount < vcount || (icount > 0 && bm.unusedIndexCount < icount)) {
+  while (bm.unusedVertexCount < vcount || bm.unusedIndexCount < icount) {
+    // Check before allocating a larger GPU buffer for a geometry that
+    // three would reject. Ordinary inserts already get this check there.
+    for (const key in bm.geometry.attributes) {
+      const dst = bm.geometry.attributes[key], src = g.attributes[key];
+      if (!src || src.itemSize !== dst.itemSize || src.normalized !== dst.normalized) {
+        throw new Error("static_batch_x: incompatible attribute " + key);
+      }
+    }
     if (++tries > _GROW_TRIES) throw new Error("static_batch_x: geometry budget growth exhausted");
-    const newMax = Math.max(ud.maxVerts * 2, ud.maxVerts + vcount + 4096);
+    // The index buffer can fill first, even for a small vertex count.
+    const newMax = Math.max(ud.maxVerts * 2, ud.maxVerts + Math.max(vcount, Math.ceil(icount / 2)));
     bm.setGeometrySize(newMax, newMax * 2);
     ud.maxVerts = newMax;
+    _stats.geometryResizes++;
   }
-  const gid = bm.addGeometry(g);
+  const gid = bm.addGeometry(_indexedGeometry(g));
   ud.gidVerts.set(gid, vcount);
   ud.usedVerts += vcount;
   return gid;
@@ -3114,29 +3221,27 @@ function _addGeometryGrowLayered(bm, g, layer) {
   }
 }
 
-// addInstance, growing the instance capacity on demand (atlas pattern).
-function _addInstanceGrow(bm, gid) {
+// Grow once for the incoming group. three's instanceCount already discounts
+// free ids, so holes left by eviction can be reused before either texture grows.
+function _reserveInstances(bm, count) {
   const ud = bm.userData;
-  try {
-    return bm.addInstance(gid);
-  } catch (_) {
-    const newInst = ud.maxInst * 2;
-    bm.setInstanceCount(newInst);
-    ud.maxInst = newInst;
-    return bm.addInstance(gid);
-  }
+  const need = bm.instanceCount + count;
+  if (need <= ud.maxInst) return;
+  let size = ud.maxInst * 2;
+  while (size < need) size *= 2;
+  bm.setInstanceCount(size);
+  ud.maxInst = size;
+  _stats.instanceResizes++;
 }
 
 /**
  * Cross-LB sibling of statics.js `consolidateStaticSingletons`: consume one
- * LB's plain-Mesh singleton groups (>=2 nodes sharing one material object)
- * into persistent per-material cross-LB BatchedMeshes; LOD wrappers, lone
- * singletons and any node that fails to fit fall through UNCHANGED in the
- * returned list (fail-soft — no vanished props; the statAtlas seam downstream
- * still sees them exactly as it would on the per-LB path).
+ * LB's repeated materials in persistent regional BatchedMeshes. Individual
+ * wind surfaces can join existing groups. Other singletons, LOD wrappers
+ * and nodes that fail to fit remain available to the downstream atlas.
  *
  * NEVER throws. Returns `{ out, bucketsTouched }`, or `null` when nothing was
- * consumed (grouping failed / no >=2 group fed) so the caller can run the
+ * consumed so the caller can run the
  * legacy per-LB consolidation with no double-render risk.
  */
 export function consolidateStaticSingletonsCrossLb(nodes, scene3d, lbId) {
@@ -3171,7 +3276,9 @@ export function consolidateStaticSingletonsCrossLb(nodes, scene3d, lbId) {
       scene3d._unparkStaticBatchXForLb = unparkStaticBatchXForLb;
     }
     const lbKey = _lbKeyOfId(lbId);
-    const regionKey = _regionKeyOfId(lbId);
+    const localRegion = _regionOfId(lbId, FALLBACK_WIDTH_LB);
+    const solidRegion = scene3d?.staticsGroup?.userData?.scenerySupportsInstancedRuns
+      ? _regionOfId(lbId, REGION_WIDTH_LB) : localRegion;
     const touched = new Set();
     // RE-FEED IDEMPOTENCE (2026-07-03 fix): a re-bake of an already-fed LB
     // (LOD/facade re-bakes; any path that re-runs bakeStaticsForLandblock
@@ -3197,7 +3304,8 @@ export function consolidateStaticSingletonsCrossLb(nodes, scene3d, lbId) {
     // per (region, material) — reusing the exact machinery that already batches
     // the >=2 groups in wireframe, and BatchedMesh loses its fill companion
     // automatically (addFillCompanions skips isBatchedMesh, materials.js ~2213).
-    // Keep the punt untouched when wireframe is off (normal mode byte-identical).
+    // In normal mode the atlas rejects wind deformation. Those singletons
+    // can join an existing group with the exact same material and flags.
     const wireframeMode = !!(scene3d && scene3d.wireframeMode);
     // ?statGeomDedup (default OFF) — read ONCE per feed, not per node.
     const dedupOn = statGeomDedupEnabled();
@@ -3212,7 +3320,16 @@ export function consolidateStaticSingletonsCrossLb(nodes, scene3d, lbId) {
       // material value), so grouping by value here would take work away from the
       // better merger to save a bucket the value key is already measured not to
       // be short of.
-      if (group.length < 2 && !wireframeMode) { out.push(...group); continue; } // lone → statAtlas seam (normal mode only)
+      // Keep the original sort boundaries for blended surfaces. Grouping
+      // overlapping canopies across a wider area changes their draw order.
+      const surface = group[0].material;
+      const region = surface.transparent || surface.depthWrite === false || surface.depthTest === false
+        ? localRegion : solidRegion;
+      let bucket = null;
+      if (group.length < 2 && !wireframeMode) {
+        bucket = _windBucket(group[0], region.regionKey);
+        if (!bucket) { out.push(...group); continue; }
+      }
       // ?statArrayMerge (default-OFF) — try to seat this whole group in a SHARED
       // array-texture bucket first. The population split above is untouched, so
       // the merged set is exactly the >=2 groups that are batched today.
@@ -3222,14 +3339,13 @@ export function consolidateStaticSingletonsCrossLb(nodes, scene3d, lbId) {
       // acquire, one release, released in the same eviction sweep that drops the
       // geometry whose `aLayer` addresses it.
       let poolRef = null;
-      let bucket = null;
-      if (_arrayMerge) {
+      if (!bucket && _arrayMerge) {
         try {
           const handle = _arrayMerge.admit(group[0].material, group[0]);
           const ref = handle ? _arrayMerge.acquire(handle) : null;
           if (ref) {
             try {
-              bucket = _getOrCreateBucket(ref.material, scene3d, group[0], regionKey, ref, _initialBucketVerts(group));
+              bucket = _getOrCreateBucket(ref.material, scene3d, group, region, ref);
               poolRef = ref;
               _mergeStats.groupsMerged += 1;
               _mergeStats.layerRefsHeld += 1;
@@ -3244,7 +3360,7 @@ export function consolidateStaticSingletonsCrossLb(nodes, scene3d, lbId) {
       }
       if (!bucket) {
         try {
-          bucket = _getOrCreateBucket(group[0].material, scene3d, group[0], regionKey, null, _initialBucketVerts(group));
+          bucket = _getOrCreateBucket(group[0].material, scene3d, group, region, null);
           _mergeStats.groupsLegacy += 1;
         } catch (_) {
           out.push(...group); // bucket creation failed — whole group stays unbatched
@@ -3330,11 +3446,17 @@ export function consolidateStaticSingletonsCrossLb(nodes, scene3d, lbId) {
           } else {
             rec = recOf.get(gid) || null;
           }
-          const iid = _addInstanceGrow(bm, gid);
+          if (!groupAdded) _reserveInstances(bm, group.length);
+          // The input is a staticsGroup-relative TRS. Leave it untouched
+          // for the singleton fallback and for subsequent feeds.
+          _regionLocal.copy(m.matrix);
+          _regionLocal.elements[12] = _regionOffset(m.matrix.elements[12], bm.position.x);
+          _regionLocal.elements[13] = _regionOffset(m.matrix.elements[13], bm.position.y);
+          const iid = bm.addInstance(gid);
           // Track BEFORE setMatrixAt so a throw there can't orphan an instance
           // that the dedup eviction path would then never reclaim.
           if (rec) rec.iids.push(iid);
-          bm.setMatrixAt(iid, m.matrix); // node is staticsGroup-relative, so is the bucket
+          bm.setMatrixAt(iid, _regionLocal);
           if (rec) globalThis.__hbRustWorld?.attrLb(bm, iid, lbKey); // ?rustWorld: the membership the park seam walks
           ud.instances += 1;
           groupAdded += 1;
@@ -3352,7 +3474,12 @@ export function consolidateStaticSingletonsCrossLb(nodes, scene3d, lbId) {
         try { _arrayMerge?.release(poolRef); _mergeStats.layerRefsReleased += 1; } catch (_) {}
         layerHeld = false;
       }
-      if (groupAdded > 0) { consumed += groupAdded; bucketsTouched += 1; touched.add(bm); }
+      if (groupAdded > 0) {
+        if (group.length === 1 && !wireframeMode) _stats.windSingles += 1;
+        consumed += groupAdded;
+        bucketsTouched += 1;
+        touched.add(bm);
+      }
     }
     // ?statArrayMerge — ONE `needsUpdate` per touched array per feed (the atlas's
     // touchedDiff/touchedNra pattern). `addLayerUpdate` already marked the
@@ -3602,6 +3729,8 @@ function _bucketDrawn(bm) {
 export function getStatBatchXStats() {
   const buckets = [];
   let instances = 0;
+  let geometryBytes = 0;
+  let instanceTextureBytes = 0;
   let deadBuckets = 0;
   let deadTris = 0;
   // ?statArrayMerge before/after. "Before" is what this population would have
@@ -3656,11 +3785,19 @@ export function getStatBatchXStats() {
       if (ud.mergedMats) drawnMerged += 1;
       if (eo) { eoDrawnBuckets += 1; eoDrawnSlots += slots; }
     }
-    // Triangles as verts/3: statics geometries are NON-indexed (adapter.js
-    // `meshToGeometryGroups` emits flat position/normal/uv), so this is exact
-    // for the population that actually reaches these buckets and an
-    // over-estimate for anything indexed that ever does.
-    if (ud.__deadBatch === true) { deadBuckets += 1; deadTris += (ud.usedVerts - ud.deadVerts) / 3; }
+    // Account for actual typed array lengths, including texture padding.
+    // This is base storage, excluding per-camera copies and GPU residency.
+    for (const attr of Object.values(bm.geometry.attributes)) geometryBytes += attr.array.byteLength;
+    geometryBytes += bm.geometry.index?.array.byteLength || 0;
+    instanceTextureBytes += bm._matricesTexture?.image?.data?.byteLength || 0;
+    instanceTextureBytes += bm._indirectTexture?.image?.data?.byteLength || 0;
+    instanceTextureBytes += bm._colorsTexture?.image?.data?.byteLength || 0;
+    if (ud.__deadBatch === true) {
+      deadBuckets += 1;
+      // Each distinct live geometry once. Indexed meshes can have many
+      // more indices than vertices, and unused capacity draws nothing.
+      for (const gid of ud.gidVerts.keys()) deadTris += bm.getGeometryRangeAt(gid).count / 3;
+    }
     const mats = ud.mergedMaterials ? ud.mergedMaterials.size : 1;
     if (mats > 1) { valueMergedBuckets += 1; valueMergedMats += mats - 1; }
     buckets.push({
@@ -3723,9 +3860,17 @@ export function getStatBatchXStats() {
     // Bucket lifecycle. `bucketsCreated - bucketsReaped` MUST equal `buckets`;
     // a `buckets` count that only ever climbs on a long roam is the 2026-08-03
     // leak returning. High churn (reaped ~= created on a short walk) would mean
-    // the 3x3 region granularity is thrashing and wants a hysteresis pass.
+    // the regional grouping is thrashing and wants a hysteresis pass.
     bucketsCreated: _stats.bucketsCreated,
+    windSingles: _stats.windSingles,
     bucketsReaped: _stats.bucketsReaped,
+    capacity: {
+      bytes: geometryBytes + instanceTextureBytes,
+      geometryBytes,
+      instanceTextureBytes,
+      geometryResizes: _stats.geometryResizes,
+      instanceResizes: _stats.instanceResizes,
+    },
     parkHidden: _stats.parkHidden,
     unparkShown: _stats.unparkShown,
     // ?skipDeadBatch census. `armed: false` means statics.js never installed the
@@ -3867,4 +4012,70 @@ export function getStatBatchXStats() {
       degraded: _stats.gidProbeFailures > 0,
     },
   };
+}
+
+// Three has already tested the sphere of the entire regional mesh. It can
+// span hundreds of metres across gaps between trees. On the unsorted path
+// one false hit sends every instance. Only reject when *all* member spheres
+// miss this pass. The draw list stays valid across cameras, including CSM.
+function _hasStaticMemberInView(frustum) {
+  const st = this.userData.__memo;
+  const material = this.material;
+  if (!st || !_onEarlyOut(this) || !material || Array.isArray(material) || material.displacementMap) return true;
+  let deformation = 0;
+  const key = material.userData?.__vfxSetKey;
+  if (key?.includes("deformation.")) {
+    if (!key.includes("deformation.windSwayGpu") || key.indexOf("deformation.") !== key.lastIndexOf("deformation.")) return true;
+    deformation = material.__windDisplacement;
+    if (!Number.isFinite(deformation) || deformation < 0) return true;
+  }
+  const cache = _sphereCacheEnsure(this, st);
+  if (!cache || !cache.safe) return true;
+  const { arr, n, maxScale } = cache;
+  const world = this.matrixWorld;
+  const scale = world.getMaxScaleOnAxis();
+  // The world parent only rotates AC into Three coordinates. Check for
+  // shear and fall back if this or an instance has a non-TRS transform.
+  if (!_staticTRS(world.elements, scale)) return true;
+  const pad = 0.05 + deformation * maxScale * scale;
+  if (!Number.isFinite(pad)) return true;
+  const m = world.elements;
+  const pl = frustum.planes;
+  if (pl?.length !== 6) return true;
+  const p0 = pl[0], p1 = pl[1], p2 = pl[2], p3 = pl[3], p4 = pl[4], p5 = pl[5];
+  const n0 = p0.normal, n1 = p1.normal, n2 = p2.normal;
+  const n3 = p3.normal, n4 = p4.normal, n5 = p5.normal;
+  for (let i = 0; i < n; i++) {
+    const b = i * 4;
+    const radius = arr[b + 3];
+    if (radius < 0) {
+      if (this._instanceInfo[i]?.active) return true;
+      continue;
+    }
+    const cx = arr[b], cy = arr[b + 1], cz = arr[b + 2];
+    const x = m[0] * cx + m[4] * cy + m[8] * cz + m[12];
+    const y = m[1] * cx + m[5] * cy + m[9] * cz + m[13];
+    const z = m[2] * cx + m[6] * cy + m[10] * cz + m[14];
+    const limit = -(radius * scale * 1.00001 + pad);
+    // Strict negatives, so a tangent or invalid distance is not a rejection.
+    if (n0.x*x + n0.y*y + n0.z*z + p0.constant < limit ||
+        n1.x*x + n1.y*y + n1.z*z + p1.constant < limit ||
+        n2.x*x + n2.y*y + n2.z*z + p2.constant < limit ||
+        n3.x*x + n3.y*y + n3.z*z + p3.constant < limit ||
+        n4.x*x + n4.y*y + n4.z*z + p4.constant < limit ||
+        n5.x*x + n5.y*y + n5.z*z + p5.constant < limit) continue;
+    return true;
+  }
+  return false;
+}
+
+// Sphere.applyMatrix4 scales by the largest column length. That bounds
+// orthogonal axes. Allow Float32 rotation roundoff and pad the radii above.
+function _staticTRS(m, scale) {
+  const slack = scale * scale * 1e-6;
+  return Number.isFinite(slack + m[12] + m[13] + m[14]) &&
+    m[3] === 0 && m[7] === 0 && m[11] === 0 && m[15] === 1 &&
+    Math.abs(m[0]*m[4] + m[1]*m[5] + m[2]*m[6]) <= slack &&
+    Math.abs(m[0]*m[8] + m[1]*m[9] + m[2]*m[10]) <= slack &&
+    Math.abs(m[4]*m[8] + m[5]*m[9] + m[6]*m[10]) <= slack;
 }

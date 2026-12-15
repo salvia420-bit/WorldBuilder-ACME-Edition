@@ -105,6 +105,8 @@ if (VARIANT !== null) {
   const C = W.WATER_FLOW;
   const tag = `[${VARIANT || "default"}]`;
   check(`${tag} both stages balanced`, balanced(v) && balanced(f));
+  check(`${tag} only explicit gradients can skip duplicate corner reads`,
+    ["10", "01", "11"].every(k => f.includes(`if (t${k} != t00) {`) === f.includes("textureGrad(uAtlas,")));
   check(`${tag} 16 fragment sampler declarations (no new unit)`, samplerNames(f).length === 16);
   check(`${tag} bank=${C.bank}: vertex sampler + banked swell iff on`,
     C.bank === v.includes("uniform highp sampler2D uVertexTypes;")
@@ -314,6 +316,55 @@ console.log("\n-- 3. data --");
     if (bytes[f] !== 128 || bytes[f + 1] !== 128 || bytes[a] !== 0 || bytes[a + 1] !== 0) still = false;
   }
   check("a null entry rewrites every byte to still / no foam / no swell (pooled reuse)", still);
+  const testShelter = (codes, heights, x, y) => {
+    const w = W.computeWaterBankWeights(codes, heights, SWELL_MASK);
+    W.stampVertexWaterAuxBytes(bytes, cols, codes, heights);
+    W.writeWaterColumns(bytes, cols, entry, w);
+    const pos = (y * cols + x) * 4;
+    return [bytes[pos + 27 * 4], bytes[pos + 27 * 4 + 1], bytes[pos + 18 * 4]];
+  };
+  const marsh = new Uint8Array(81).fill(17), flat = new Float32Array(81).fill(28);
+  marsh[4 * 9 + 3] = 4;
+  const [pad, foam, east] = testShelter(marsh, flat, 4, 4);
+  check("sheltered marsh has no vertical swell and preserves foam and flow",
+    pad === 0 && foam === entry[40 * 3 + 2] && east === entry[40 * 3]);
+  check("deep water beyond marsh recovers full swell", testShelter(marsh, flat, 4, 7)[0] === 255);
+  check("the second row of standing water eases back to open water", testShelter(marsh, flat, 4, 5)[0] === 128);
+  flat[4 * 9 + 3] = 35;
+  check("marsh atop a cliff does not damp the water below", testShelter(marsh, flat, 4, 4)[0] === 255);
+  flat[4 * 9 + 3] = 28;
+  for (const tint of [23, 29]) {
+    marsh[4 * 9 + 3] = tint;
+    check(`tint code ${tint} does not flatten adjacent water`, testShelter(marsh, flat, 4, 4)[0] === 255);
+  }
+  const dam = LB["0x1FBC"];
+  check("East Fork texture retains open water and a dry dam after packing",
+    testShelter(dam.codes, dam.heights, 6, 1)[0] === 255 &&
+    testShelter(dam.codes, dam.heights, 5, 2)[0] === 0);
+  marsh[4 * 9 + 3] = 9;
+  check("ordinary shore has no marsh damping on reuse", testShelter(marsh, flat, 4, 4)[0] === 255);
+  marsh.fill(4);
+  marsh[8 * 9 + 4] = 17;
+  const across = new Uint8Array(81).fill(17);
+  across.set(marsh.subarray(8 * 9));
+  check("shelter agrees on the shared boundary even with different interiors",
+    testShelter(marsh, flat, 8, 4)[0] === 0 && testShelter(across, flat, 0, 4)[0] === 0);
+  // 0x38F7 Fiun Outpost. An ice road at local (91, 54) and the
+  // ocean immediately beyond it share a mixed cell at sea level.
+  for (const ice of [2, 27]) {
+    const codes = new Uint8Array(81), heights = new Float32Array(81);
+    for (let i = 0; i < 81; i++) {
+      const y = i % 9;
+      codes[i] = y < 3 ? ice : y < 5 ? 18 : 20;
+      heights[i] = y < 2 ? 2 : 0;
+    }
+    const w = W.computeWaterBankWeights(codes, heights, SWELL_MASK);
+    check(`ice ${ice}: first row pinned, second half height, offshore full, including shared edges`,
+      [0, 3, 4, 8].every(x => [0, 128, 255].every((v, i) => w[9 * x + 3 + i] === v)));
+    const lb = { lbX: 0x38, lbY: 0xf7 };
+    check(`ice ${ice}: a full swell cycle never lifts the town floor`,
+      Array.from({ length: 24 }, (_, i) => swellBanked(i * 20 * Math.PI / 24, 91, 54, lb, w)).every(v => v === 0));
+  }
   const [e, n] = W.decodeFlowBytes(128 + 127, 128 - 127, 4.0);
   check("decode: +-127 = +-full scale, 128 = still", e === 4 && n === -4 && W.decodeFlowBytes(128, 128, 4)[0] === 0);
 
@@ -385,6 +436,23 @@ const SRC = readFileSync(resolvePath(__dirname, "scene3d/terrain.js"), "utf8");
 const BSRC = readFileSync(resolvePath(__dirname, "scene3d/terrain_batch.js"), "utf8");
 const FAR = readFileSync(resolvePath(__dirname, "scene3d/far_terrain.js"), "utf8");
 {
+  // Every pattern of the five overlay slots, including a lone road in
+  // slot 5 and no terrain overlays. Reverse the pattern on pool reuse.
+  const bytes = new Uint8Array(48 * 8 * 4);
+  for (const flip of [0, 31]) {
+    for (let cell = 0; cell < 64; cell++) {
+      for (let s = 1; s <= 5; s++) {
+        const off = cell * 24 + s * 4;
+        bytes.set([s >= 4 ? 32 : 17, s, s % 4, (cell ^ flip) & (1 << (s - 1)) ? 255 : 0], off);
+      }
+    }
+    const before = bytes.slice();
+    T.stampEmptyMergeSlots(bytes);
+    check(`all slot occupancy patterns including sparse roads (reuse=${!!flip})`,
+      bytes.every((v, i) => i % 24 === 2 ? (v ^ 31) === (((i / 24) | 0) & 31 ^ flip) : v === before[i]));
+  }
+}
+{
   const v = stripC(VERT), f = stripC(FRAG);
   const MODULE_GLSL = [W.WATER_BANK_VERTEX_DECL_GLSL, W.WATER_BANK_VERTEX_FN_GLSL, W.WATER_BANK_VERTEX_APPLY_GLSL,
     W.WATER_FLOW_FRAG_DECL_GLSL, W.WATER_FLOW_FRAG_GLSL, W.WATER_FLOW_MAIN_GLSL, W.WATER_FLOW_MERGE_BASE_GLSL,
@@ -420,12 +488,33 @@ const FAR = readFileSync(resolvePath(__dirname, "scene3d/far_terrain.js"), "utf8
   const iSlot = at("overlayCol = mix(terrainAtlasTex(clamp(layer, 0, 32), waterCellUvB).rgb, overlayCol, waterPhaseW);");
   const iTint = at("result *= mix(vec3(1.0), tint, waterW);");
   const iFoam = at("float foamAmt = clamp(");
+  const iPresence = at("int present = 31 ^ int(baseTexel.b * 255.0 + 0.5)");
+  const iMerge = at("mergedWater = mix(overlayWater, mergedWater, baseW)");
+  check("empty overlays bypass noise and fetches, raw zero metadata keeps the legacy alpha check",
+    iPresence > 0 && at("present != 0") > iPresence && at("present != 0") < at("float splatN = 0.0;")
+      && at("if (t.a < 0.5) continue;") > at("if ((present & (1 << (s - 1))) == 0) continue;"));
+  check("shore effects follow final material weights and use continuous lattice phase",
+    iMerge > iSlot && iMerge < at("waterW = mix(waterW, mergedWater, fsKeep * (1.0 - waterfallSlope))")
+      && at("waterW = mix(waterW, mergedWater") < iTint && at("sin(waterLatticeW * 24.0") > iFoam);
   const iSheen = at("vec2 slope = mix(waterRippleSlope(gp - waterOffB), waterRippleSlope(gp - waterOffA), waterPhaseW);");
   check("fragment helpers: fragValueNoise2D < waterRippleSlope < waterFlowAt < main",
     iNoise > 0 && iNoise < iRipple && iRipple < iFlowAt && iFlowAt < iFMain);
   check("flow block: after the old scroll, before the per-corner UVs", iScroll > iFMain && iScroll < iFlow && iFlow < iUv00);
   check("both TexMerge slots take the second phase; foam after the tint; ripples ride the phases",
     iBase > iFlow && iSlot > iBase && iTint > 0 && iFoam > iTint && iSheen > iFoam);
+  const iCoords = at("vec2 gpFoam = vec2(");
+  const foam = f.slice(iCoords, at("vec3 flatFoamCol"));
+  const iGate = at("if (uWaterFoam.x > 0.0 && effFoamWaterW > 0.0)");
+  check("phase footprints precede the varying foam branch",
+    iCoords > iTint && iGate < iFoam &&
+    ["dFdx(pA)", "dFdx(pB)", "dFdy(pA)", "dFdy(pB)"].every((op) =>
+      f.indexOf(op, iCoords) > iCoords && f.indexOf(op, iCoords) < iGate));
+  check("foam follows both advected phases without subtracting the vertical drop twice",
+    foam.includes("gpFoam - waterOffA") && foam.includes("gpFoam - waterOffB") &&
+    foam.includes("mix(ribB, ribA, waterPhaseW)") && !foam.includes("vWorldPos.y"));
+  check("wave edges blend between phases without cancellation at the midpoint",
+    foam.includes("abs(bodyA), bodyGain.x") && foam.includes("abs(bodyB), bodyGain.y") &&
+    foam.includes("mix(patchB, patchA, waterPhaseW)"));
   check("the bilinear corner taps take the second phase (per water corner)",
     f.includes("if (wc00) c00 = mix(terrainAtlasTex(clamp(t00, 0, 32), waterCellUvB).rgb, c00, waterPhaseW);"));
   check("the flow state is declared at main() scope (before the gate), so later splices see it",
@@ -476,7 +565,13 @@ const FAR = readFileSync(resolvePath(__dirname, "scene3d/far_terrain.js"), "utf8
   check("the bake passes this LB's table entry (16-bit key) and its bank weights",
     SRC.includes("waterFlowEntry(waterFlowTable(), (lbX << 8) | lbY)")
     && SRC.includes("computeWaterBankWeights(terrainCodesCopy, wasmMesh.heights, opts.waterCodeMask)"));
-  check("the ring resolve awaits the table before any LB bakes", /if \(WATER_FLOW_ON\) \{\s*\n\s*try \{\s*\n\s*await loadWaterFlowTable\(\);/.test(SRC));
+  const resolveStart = SRC.indexOf("export async function resolveTerrainRingOpts(");
+  const baseReady = SRC.indexOf("const { atlasTexture, roadTexture", resolveStart);
+  const assets = SRC.slice(resolveStart, baseReady).match(/await Promise\.all\(\[([\s\S]*?)\]\);/);
+  check("the ring awaits the flow table alongside the base textures before baking",
+    resolveStart >= 0 && baseReady > resolveStart && assets &&
+    assets[1].includes("sharedBaseTextures()") &&
+    assets[1].includes("WATER_FLOW_ON && loadWaterFlowTable().catch(() => null)"));
   check("material spreads the water-flow uniforms", SRC.includes("...waterFlowUniforms(THREE.Vector4),"));
   check("far-terrain bake rig: flow, whitewater and swell off (its scratch texture is 9 wide)",
     FAR.includes("mat.uniforms.uWaterFlow.value.x = 0.0;") && FAR.includes("mat.uniforms.uWaterFoam.value.x = 0.0;")
@@ -489,7 +584,7 @@ const FAR = readFileSync(resolvePath(__dirname, "scene3d/far_terrain.js"), "utf8
 
 // ---------------------------------------------------------------------------
 console.log("\n-- 5. flag variants (each escape compiles its own program) --");
-for (const v of ["", "?waterFlow=off", "?waterBank=off", "?waterFlow=off&waterBank=off", "?terrainRound=off", "?terrainFarSimplify=off&texMerge=off"]) {
+for (const v of ["", "?waterFlow=off", "?waterBank=off", "?waterFlow=off&waterBank=off", "?terrainRound=off", "?terrainFarSimplify=off&texMerge=off", "?terrainGradUv=off"]) {
   const r = spawnSync(process.execPath, [__filename, "--variant", v], { cwd: __dirname, encoding: "utf8", timeout: 120000 });
   const tail = (r.stdout || "").trim().split("\n").pop();
   check(`variant ${JSON.stringify(v || "default")}: ${tail}`, r.status === 0,

@@ -744,24 +744,24 @@ export function runTests() {
   });
 
   runTestCase("F6.2: Ground tint lerp (70% pickup) and root-to-tip AO factor [0, 1] range", () => {
-    // Formula from scene3d/terrain_grass.js:883-885:
+    // Fallback tint when the live biome field is unavailable. Root AO
+    // is applied once at the vertex, before the fragment pickup mix.
     // diffuseColor.rgb = mix(vGrassTint * 0.70 + diffuseColor.rgb * 0.30, diffuseColor.rgb, smoothstep(0.0, 0.70, vGrassBladeT));
-    // hbRootAo = smoothstep(0.0, 0.45, vGrassBladeT) * 0.58 + 0.42;
+    // hbBaseTint = aTint * mix(uGrassAoBase, 1.0, hbH);
 
     const groundTint = new THREE.Color(0.2, 0.15, 0.05); // brown soil
     const bladeColor = new THREE.Color(0.3, 0.7, 0.2);   // bright green blade
 
+    const evalRootAo = (t) => 0.42 + 0.58 * t;
     const evalTint = (t) => {
-      const baseMix = groundTint.clone().multiplyScalar(0.70).add(bladeColor.clone().multiplyScalar(0.30));
+      const baseMix = groundTint.clone().multiplyScalar(0.70 * evalRootAo(t)).add(bladeColor.clone().multiplyScalar(0.30));
       const factor = smoothstep(0.0, 0.70, t);
       return baseMix.lerp(bladeColor, factor);
     };
 
-    const evalRootAo = (t) => smoothstep(0.0, 0.45, t) * 0.58 + 0.42;
-
     // Base (T = 0.0)
     const tintBase = evalTint(0.0);
-    checkNear(tintBase.r, 0.2 * 0.7 + 0.3 * 0.3, 1e-4, "Base has 70% ground tint + 30% blade color");
+    checkNear(tintBase.r, 0.2 * 0.42 * 0.7 + 0.3 * 0.3, 1e-4, "Base has 70% shaded ground tint + 30% blade color");
     checkEqual(evalRootAo(0.0), 0.42, "Base AO is exactly 0.42");
 
     // Mid-pickup (T = 0.35 => smoothstep = 0.5)
@@ -772,8 +772,7 @@ export function runTests() {
     const tintTip = evalTint(0.70);
     checkNear(tintTip.g, bladeColor.g, 1e-4, "T=0.70 has 100% blade color");
 
-    // AO tip (T >= 0.45)
-    checkEqual(evalRootAo(0.45), 1.0, "T=0.45 reaches 100% ambient illumination");
+    checkNear(evalRootAo(0.5), 0.71, 1e-4, "Half height receives 71% of the tint");
     checkEqual(evalRootAo(1.0), 1.0, "Blade tip T=1.0 is 100% unoccluded");
 
     // In-range guarantee across all T in [0, 1]
@@ -784,24 +783,17 @@ export function runTests() {
     }
   });
 
-  runTestCase("F6.3: Wrap subsurface scattering energy conservation (dot(V, -L - N*0.35))", () => {
-    // Formula from scene3d/terrain_grass.js:895-897:
-    // float hbFwd = pow(clamp(dot(hbViewDir, -uGrassSunDirWorld - hbGrassGroundN * 0.35), 0.0, 1.0), 3.0);
-    // vec3 hbTrans = diffuseColor.rgb * vec3(0.30, 0.34, 0.09) * uGrassSunColor * (hbFwd * hbSunElevGate * hbUnocc * smoothstep(0.25, 1.0, vGrassBladeT) * 0.45);
-
+  runTestCase("F6.3: Backlit grass energy conservation in world space", () => {
     const sunDir = new THREE.Vector3(0, 0.7071, 0.7071).normalize();
-    const groundN = new THREE.Vector3(0, 0, 1);
-    const viewBacklit = sunDir.clone().negate(); // looking directly into the sun
-
-    // Backlit forward transmission
-    const wrapVec = sunDir.clone().negate().addScaledVector(groundN, -0.35);
-    const hbFwdMax = Math.pow(clamp(viewBacklit.dot(wrapVec), 0.0, 1.0), 3.0);
-    check(hbFwdMax > 0.0 && hbFwdMax <= 1.0, `Backlit transmission factor in [0, 1]: ${hbFwdMax}`);
-
-    // Frontlit (looking away from the sun)
-    const viewFrontlit = sunDir.clone();
-    const hbFwdMin = Math.pow(clamp(viewFrontlit.dot(wrapVec), 0.0, 1.0), 3.0);
-    checkEqual(hbFwdMin, 0.0, "Frontlit grass has zero forward subsurface transmission");
+    const blade = new THREE.Vector3(41940, 20, -16420);
+    const transmission = (eye) => {
+      const toEye = eye.clone().sub(blade).normalize();
+      return Math.pow(clamp(-toEye.dot(sunDir), 0.0, 1.0), 3.0);
+    };
+    check(transmission(blade.clone().addScaledVector(sunDir, -4)) > 0.999,
+      "Looking toward the sun gives full forward transmission");
+    checkEqual(transmission(blade.clone().addScaledVector(sunDir, 4)), 0.0,
+      "Frontlit grass has zero forward transmission");
 
     // Energy conservation: Max transmittance weight
     const transTensor = new THREE.Vector3(0.30, 0.34, 0.09).multiplyScalar(0.45);

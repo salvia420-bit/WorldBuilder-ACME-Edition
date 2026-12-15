@@ -33,6 +33,7 @@
 import { BlendFunction, Effect } from "postprocessing";
 import * as THREE from "three";
 import { nightFactorFromAuthoredPitch } from "./night_ramp.js";
+import { toneCurveName } from "./tone_curve.js";
 
 /** `?grade` — default ON; `=off`/`0`/`false` disables. */
 export function colorGradeEnabled(search) {
@@ -82,9 +83,35 @@ uniform float uPivot;
 uniform float uSat;
 uniform float uVib;
 uniform float uMix;
+uniform float uDaylightFill;
+uniform float uDungeonLight;
 
 void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
-  vec3 lin = max(inputColor.rgb, vec3(0.0)) * uWB;
+  vec3 lin = max(inputColor.rgb, vec3(0.0));
+  if (uDungeonLight > 0.0) {
+    // Neutral takes up to 0.04 out of every channel (see below). Lift
+    // the missing component and scale the remaining colour together.
+    // A little of the peak helps saturated walls whose lowest channel
+    // is already zero. Black stays black. The fourth power rolls the
+    // lift off well before lit ice, lamps and spell highlights.
+    float peak = max(lin.r, max(lin.g, lin.b));
+    float toe = min(0.04, min(lin.r, min(lin.g, lin.b)));
+    float neutral = 0.37 * sqrt(toe) + 0.03 * sqrt(peak) - toe;
+    float fade = max(0.0, 1.0 - 1.8 * peak);
+    fade *= fade;
+    lin += (3.0 * lin + neutral) * (uDungeonLight * fade * fade);
+  } else if (uDaylightFill > 0.0) {
+    // Neutral subtracts the same offset from all channels. At the dark
+    // end the lowest channel x becomes 6.25*x*x (tone_curve.js), so
+    // 0.4*sqrt(lo) - lo is the missing neutral component. Restore a share
+    // of it, tapering out in the midtones. A black texel stays black.
+    float hi = max(lin.r, max(lin.g, lin.b));
+    float lo = min(lin.r, min(lin.g, lin.b));
+    float weight = 1.0 - smoothstep(0.01, 0.26, hi);
+    float loss = max(0.4 * sqrt(lo) - lo, 0.0);
+    lin += loss * weight * uDaylightFill;
+  }
+  lin *= uWB;
   vec3 g = pow(lin, vec3(1.0 / 2.2));
   g = g * uGain + uLift * (1.0 - g);
   g = pow(max(g, vec3(0.0)), uGammaInv);
@@ -131,7 +158,7 @@ export function blendGrade(day, night, t, out = gradeOut()) {
 }
 
 export class ColorGradeEffect extends Effect {
-  constructor({ day = GRADE_DAY, night = GRADE_NIGHT, nightSource = null } = {}) {
+  constructor({ day = GRADE_DAY, night = GRADE_NIGHT, nightSource = null, curve = toneCurveName() } = {}) {
     super("ColorGradeEffect", GRADE_FRAG, {
       blendFunction: BlendFunction.SRC,
       uniforms: new Map([
@@ -145,18 +172,32 @@ export class ColorGradeEffect extends Effect {
         ["uSat", new THREE.Uniform(1)],
         ["uVib", new THREE.Uniform(0)],
         ["uMix", new THREE.Uniform(1)],
+        ["uDaylightFill", new THREE.Uniform(0)],
+        ["uDungeonLight", new THREE.Uniform(0)],
       ]),
     });
     // Mutable copies: `__grade.day.contrast = 1.1` takes effect next frame.
     this.day = structuredClone({ ...day });
     this.night = structuredClone({ ...night });
     this.off = false;
+    this._neutral = curve === "neutral";
     // Night fraction source; default reads the sky controller's authored pitch
     // through the same remap the sky / moons / ground dim use.
     this._nightSource = nightSource;
     this._night = null;
     // The per-frame blend result, reused (blendGrade fills it in place).
     this._blend = gradeOut();
+  }
+
+  setDaylightFill(amount) {
+    this.uniforms.get("uDaylightFill").value = this._neutral ? amount : 0;
+  }
+
+  // Return false when the light itself needs to supply the extra fill.
+  setDungeonLight(amount) {
+    const active = this._neutral && !this.off;
+    this.uniforms.get("uDungeonLight").value = active ? amount : 0;
+    return active;
   }
 
   _nightNow() {

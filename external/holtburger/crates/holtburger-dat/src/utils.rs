@@ -378,6 +378,24 @@ pub fn decrypt_spell_components(
     out
 }
 
+/// Compressed B-tree records made by DatReaderWriter have a little-endian
+/// decoded length followed by a zlib stream. Recognize the wrapper before
+/// interpreting its header as legacy LRS control bits. A bad checksum or
+/// incomplete decode must never reach a texture parser.
+pub(crate) fn decompress_dat_record(input: &[u8]) -> Option<Vec<u8>> {
+    let (size, payload) = input.split_first_chunk::<4>()?;
+    let size = u32::from_le_bytes(*size) as usize;
+    let zlib = payload.first_chunk::<2>().is_some_and(|&[cmf, flg]| {
+        cmf & 0x0f == 8 && cmf >> 4 <= 7 && u16::from_be_bytes([cmf, flg]) % 31 == 0
+    });
+    let bytes = if zlib {
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(payload, size).ok()?
+    } else {
+        decompress_lrs(input)
+    };
+    (bytes.len() == size).then_some(bytes)
+}
+
 pub fn decompress_lrs(input: &[u8]) -> Vec<u8> {
     if input.len() < 4 {
         return input.to_vec();
@@ -386,7 +404,7 @@ pub fn decompress_lrs(input: &[u8]) -> Vec<u8> {
     let output_size = u32::from_le_bytes(input[0..4].try_into().unwrap()) as usize;
     let compressed_data = &input[4..];
 
-    let mut output = Vec::with_capacity(output_size);
+    let mut output = Vec::with_capacity(output_size.min(compressed_data.len()));
     let mut control_byte: u8 = 0;
     let mut control_bit: u8 = 0;
     let mut input_idx = 0;
@@ -409,7 +427,7 @@ pub fn decompress_lrs(input: &[u8]) -> Vec<u8> {
             let offset = b1 | ((b2 & 0xF0) << 4);
             let length = (b2 & 0x0F) + 2;
 
-            if offset == 0 {
+            if offset == 0 || offset > output.len() {
                 break;
             }
 
@@ -417,12 +435,15 @@ pub fn decompress_lrs(input: &[u8]) -> Vec<u8> {
                 if output.len() >= output_size {
                     break;
                 }
-                let copy_idx = output.len().saturating_sub(offset);
+                let copy_idx = output.len() - offset;
                 let byte = output[copy_idx];
                 output.push(byte);
             }
         } else {
-            output.push(compressed_data[input_idx]);
+            let Some(&byte) = compressed_data.get(input_idx) else {
+                break;
+            };
+            output.push(byte);
             input_idx += 1;
         }
 
@@ -617,6 +638,39 @@ mod tests {
 
         assert_eq!(values.get(&1), Some(&0x0000_AAAA));
         assert_eq!(values.get(&2), Some(&0x0000_BBBB));
+    }
+
+    #[test]
+    fn dat_zlib_reads_complete_stream_and_checks_size_and_checksum() {
+        // Python zlib.compress(b"ABCABC", 9) with a DAT length prefix.
+        let mut record = [
+            6, 0, 0, 0, 120, 218, 115, 116, 114, 118, 116, 114, 6, 0, 5, 108, 1, 141,
+        ];
+        assert_eq!(decompress_dat_record(&record).unwrap(), b"ABCABC");
+        for n in 0..record.len() {
+            assert!(decompress_dat_record(&record[..n]).is_none());
+        }
+        for size in [5, 7] {
+            record[0] = size;
+            assert!(decompress_dat_record(&record).is_none());
+        }
+        record[0] = 6;
+        *record.last_mut().unwrap() ^= 1;
+        assert!(decompress_dat_record(&record).is_none());
+    }
+
+    #[test]
+    fn dat_lrs_rejects_short_tokens_and_impossible_copies() {
+        for tail in [&[0x00][..], &[0x80, 1], &[0x80, 1, 0], &[0x40, b'A', 2, 0]] {
+            let mut record = 3u32.to_le_bytes().to_vec();
+            record.extend_from_slice(tail);
+            assert!(decompress_dat_record(&record).is_none());
+        }
+        // Overlapping copies remain legal.
+        assert_eq!(
+            decompress_dat_record(&[4, 0, 0, 0, 0x40, b'A', 1, 1]).unwrap(),
+            b"AAAA"
+        );
     }
 
     #[test]

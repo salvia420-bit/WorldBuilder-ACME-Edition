@@ -8,6 +8,7 @@
 
 import * as THREE_DEFAULT from "three";
 import { installCsmShaderPatch } from "../materials.js";
+import { addContainerRoof } from "./container_panels.js";
 import {
   buildPallet,
   buildDeployable,
@@ -530,18 +531,18 @@ export function buildIsoContainer(three, typeOrWcid = CONTAINER_WCID.IsoContaine
     } else {
       const roofThick = 0.035;
       // Inset cleanly inside top rails/headers (W - 0.12 x L - 0.12) and recessed 2 mm below top rails (6 mm below castings)
-      bodyParts.push(zBox(t, W - 0.12, L - 0.12, roofThick, baseHex, 0, 0, spec.roofZ - 0.006 - roofThick / 2));
+      if (variant === "reefer" || variant === "dryBulk") {
+        bodyParts.push(zBox(t, W - 0.12, L - 0.12, roofThick, baseHex, 0, 0, spec.roofZ - 0.006 - roofThick / 2));
+      } else {
+        const roof = new GeomAcc(3);
+        addContainerRoof(roof, W - 0.12, L - 0.12, spec.roofZ - 0.006,
+          roofThick, is20Size ? 20 : 40, baseColor.toArray(), new t.Color(ribColor).toArray());
+        bodyParts.push(roof.toBufferGeometry(t));
+      }
       if (variant === "dryBulk") {
         // 22B0 3 roof circular loading hatches seated flush on recessed roof sheet
         for (const hy of [-1.65, 0, 1.65]) {
           bodyParts.push(zCyl(t, 0.34, 0.08, 12, 0x2b3136, 0, hy, spec.roofZ - 0.006 + 0.04, { rx: Math.PI * 0.5 }));
-        }
-      } else if (variant !== "reefer") {
-        const roofRibs = is20Size ? 20 : 40;
-        const roofStep = (L - 0.3) / roofRibs;
-        for (let r = 0; r < roofRibs; r++) {
-          const ry = -halfL + 0.15 + r * roofStep;
-          bodyParts.push(zBox(t, W - 0.14, 0.04, 0.006, ribColor, 0, ry, spec.roofZ - 0.004));
         }
       }
     }

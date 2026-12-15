@@ -415,13 +415,22 @@ const pin = (name, hash, len, text, opts = {}) => {
 };
 {
   const ft = await import(v("scene3d/far_terrain.js"));
-  pin("far terrain vertex", "ddfe3fb4", 1508, ft.FAR_VERTEX_GLSL);
+  // The live cloud receiver also interpolates terrain elevation in both arms.
+  pin("far terrain vertex", "a55c85ec", 1551, ft.FAR_VERTEX_GLSL);
   const gf = await import(v("scene3d/ground_fog.js"));
   pin("ground fog fragment", "b1eaa3e2", 2144, gf.GROUND_FOG_FRAGMENT_GLSL);
   const sg = await import(v("scene3d/sky_glow.js"));
   pin("sky glow fragment body", "8d027088", 395, sg.SKY_GLOW_FRAGMENT_BODY);
   const lh = await import(v("scene3d/layered_haze.js"));
-  pin("layered haze", "c1b709ba", 1048, lh.LAYER_HAZE_FRAG);
+  // The flight horizon fade follows the depth decoder in both paths.
+  pin("layered haze", "fc0895b5", 1353, lh.LAYER_HAZE_FRAG);
+  for (const shader of [lh.LAYER_HAZE_FRAG, lh.LAYER_HAZE_EFFECT_FRAG]) {
+    const sky = shader.indexOf("if (w >= uSkyM)");
+    const fade = shader.indexOf("smoothstep(0.60 * endM, endM, w)");
+    check("flight haze fades after both depth decoders",
+      sky > shader.indexOf("#endif") && shader.indexOf("#endif") >= 0 && fade > sky &&
+      Z.stripReversedZBranches(shader).includes("min(uSkyM, uHazeFlight.y)"));
+  }
   const hh = await import(v("scene3d/vfx/heat_haze_effect.js"));
   // Re-pinned 2026-10-23 (desert mirage): the ground shimmer + inferior-mirage
   // terms and their 7 uniforms, then the mirage's receding-ground test (one more
@@ -430,8 +439,9 @@ const pin = (name, hash, len, text, opts = {}) => {
   const fd = await import(v("scene3d/vfx/fx_distort_effect.js"));
   pin("fx distort effect", "2df31453", 2926, new fd.FxDistortEffect({}).getFragmentShader());
   const ss = await import(v("scene3d/ssao.js"));
-  // Re-pinned 2026-11-15 (Milestone 3): GTAO bent-normal output & octahedral encoding added to SAO pass.
-  pin("ssao (SAO pass)", "e366a9ef", 5537, new ss.SsaoPass(new THREE.PerspectiveCamera()).saoMat.fragmentShader);
+  // 2026-12-13: depth samples and reconstruction rays share a texel center.
+  // ssao_plane_smoke.mjs checks actual flat and stepped surfaces in both depth modes.
+  pin("ssao (SAO pass)", "137eb289", 6708, new ss.SsaoPass(new THREE.PerspectiveCamera()).saoMat.fragmentShader);
   const pp = await import(v("scene3d/portal_punch.js"));
   pin("portal punch", "70abf2c8", 135, new pp.PortalPunchPass(null, new THREE.PerspectiveCamera())._punchMat.fragmentShader);
   pin("portal seal (armed)", "cd68919a", 487, new pp.PortalPunchPass(null, new THREE.PerspectiveCamera(), "seal")._punchMat.fragmentShader);

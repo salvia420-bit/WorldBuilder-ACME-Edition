@@ -77,6 +77,7 @@ import { BAKE_PREWARM, prewarmSubtree } from "./bake_prewarm.js";
 import { meshToGeometryGroups } from "./adapter.js";
 import { createPartFramesProxy } from "./setup_rig.js";
 import { registerStaticPortalAnchor } from "./vfx/portal_registry.js";
+import { onPavement, terrainPaving } from "./terrain_paving.js";
 // T13 (ST3, `?geomBundles`): HBG1 bundle consumption — armed only by
 // index.html's initGeomBundles (requires ?packSource); every reader below
 // is behind geomBundlesActive(), so the OFF arm is byte-identical legacy.
@@ -99,7 +100,9 @@ import * as partDegradeNs from "./part_degrade.js";
 // it returns EXACTLY the `new Promise(r => setTimeout(r, 0))` macrotask
 // yield the F3/B3 time-slices use today (byte-identical scheduling); flag
 // ON the continuation resumes inside the global P4 stream slot.
-import { frameWorkW6Yield } from "./frame_work.js";
+import { frameWorkEnabled, frameWorkSlotRemainingMs, frameWorkW6Yield } from "./frame_work.js";
+import { flightScenerySliceMs } from "./residency.js";
+import { StaticFoliage, canStreamFoliage, foliageResidencyEnabled, staticParticleParent } from "./static_foliage.js";
 // A7-F1 (2026-07-11 s13) — shared per-cellId LandblockInfo fetch (buildings.js
 // runs the SAME fetch_landblock_objects for this LB). See lb_objects_shared.js.
 import { fetchLandblockObjectsShared } from "./lb_objects_shared.js";
@@ -133,7 +136,7 @@ import { statAtlasEnabled, addSingletonsToCrossLbAtlas, hasAtlasLb, isBc7AtlasTe
 // per-material BatchedMeshes spanning the ring instead of one per (LB, surface).
 import { statBatchChunkEnabled, consolidateStaticSingletonsCrossLb, stampStaticContentKeys, setDeadBatchPredicate, setStatArrayMergeProvider, freezeStaticNodeMatrices, tickStaticMatrixFreeze } from "./static_batch_x.js";
 import { getStaticGeomCache } from "./static_geom_cache.js";
-import { STAT_ARRAY_MERGE_PROVIDER } from "./static_array_pool.js";
+import { STAT_ARRAY_MERGE_PROVIDER, rememberStatArrayVariant, statArrayVariantToken } from "./static_array_pool.js";
 // 2026-10-07 — terrain rounding step 3: ground-standing placements are baked
 // onto the ROUNDED drawn ground (z += visualZ - physicsZ), `?terrainRoundObjects=off`.
 import { applyVisualGroundToPlacements, visualGroundEnabled } from "./visual_ground.js";
@@ -161,6 +164,7 @@ import { readParticleEnv } from "./vfx/particle_env.js"; // P3.7 derived day/wea
 import { fragPlanForDid } from "./vfx/frag_attach.js";
 // ?canopySoften (2026-10-07): crown-radial normals for wind-responsive foliage.
 import { softenCanopyGroups } from "./canopy_soften.js";
+import { canopyDrawGroups } from "./canopy_faces.js";
 import { buildFragVariant } from "./vfx/frag_install.js";
 import { ensureVfxHashVarying } from "./vfx/per_instance.js";
 // Barrel — registers ALL Phase-1 frag/light components so fragPlanForDid can
@@ -190,6 +194,7 @@ function _fragMat(base, materialCache, surfaceDid, fragPlan) {
   if (v !== base) {
     v.userData = v.userData || {};
     v.userData.__vfxPoolAdmit = true;
+    if (typeof rememberStatArrayVariant === "function") rememberStatArrayVariant(v, fragPlan.entries);
     if (Array.isArray(fragPlan.entries)) {
       for (let i = 0; i < fragPlan.entries.length; i += 1) {
         const e = fragPlan.entries[i];
@@ -244,61 +249,12 @@ function applyPlacementOrientation(outQuat, placement, axisZ) {
   return outQuat.setFromAxisAngle(axisZ, placement.rotationZ ?? 0);
 }
 
-// FU2 (perf follow-on 2026-05-18) — distance-tier follow-on for C2's
-// `low`-preset receiveShadow gate. At mid/high/ultra a placement gets
-// `receiveShadow = true` only when its world-space distance to the
-// reference point is under SHADOW_RECEIVE_RANGE_M. Beyond that it
-// falls back to `receiveShadow = false`. Reasoning:
-//
-//   - CSM frustum-test cost scales linearly with receiver count; the
-//     audit measured a meaningful win when distant statics were
-//     dropped (~16,700 placements over a 13×13 ring with most >60 m
-//     from the reference point).
-//   - 80 m gives ~1.3× the half-LB radius — comfortably inside the
-//     CSM mid-cascade reach (DEFAULT_CSM_SPLITS[1]=100 m in csm.js)
-//     AND the Phase-0.1 single-shadow sun frustum (sceneSize=600 m in
-//     lighting.js), so shadows up to 80 m always have a covering
-//     cascade.
-//
-// Wave 1.E (2026-05-28) — bake-time tagging stays spawn-anchored as
-// the warm cache seed; per-frame `tickShadowReceiveGate` (loop.js)
-// re-tags `receiveShadow` from the LIVE player position so distant
-// statics light up / dim out as the player traverses landblock
-// boundaries instead of staying frozen at the spawn-anchored snapshot.
-// Bumped 60→80 m so the warm cache covers the player's first wander
-// before the gate first ticks.
+// Plain meshes and LODs start with the preset's shadow setting. In
+// loop.js, tickShadowReceiveGate checks the actual player's distance at
+// most five times a second, after at least 4 m of movement. A merged or
+// instanced group keeps the preset setting across all of its placements.
 export const SHADOW_RECEIVE_RANGE_M = 80.0;
 export const SHADOW_RECEIVE_RANGE_SQ_M = SHADOW_RECEIVE_RANGE_M * SHADOW_RECEIVE_RANGE_M;
-// SPAWN_REF_X/Y retired (spawn-driven-boot): no hardcoded spawn anchor. The live
-// tickShadowReceiveGate (loop.js) culls receive-shadow by distance from the real
-// player position every frame.
-
-/**
- * FU2 — per-placement receive-shadow predicate. Extends C2's
- * `staticsReceiveShadow` (the low-preset gate) with a distance check
- * against the spawn point. Applied ONLY to plain `THREE.Mesh`
- * singletons (and their degraded LOD leaves). `InstancedMesh` keeps the
- * simple low-preset gate per the audit's option (b) — per-instance
- * `receiveShadow` isn't a thing in three.js, and splitting each
- * InstancedMesh by tier is deferred.
- *
- *   staticsReceiveShadow: the C2 low-preset bool — already false at low.
- *   worldX, worldY: placement world-space position (LB origin + local).
- *
- * Returns false at low (matches C2 behaviour), false beyond the range,
- * true within the range at mid/high/ultra.
- */
-function staticsReceiveShadowForPlacement(
-  staticsReceiveShadow,
-  worldX,
-  worldY
-) {
-  // Spawn-driven boot: the bake-time Holtburg distance gate is retired. The live
-  // tickShadowReceiveGate (loop.js) re-tags receive-shadow from the real player
-  // position every frame, so just honour the preset bool here. (worldX/worldY
-  // retained for caller/signature parity.)
-  return !!staticsReceiveShadow;
-}
 
 // F#5 — distance at which the renderer swaps from full to degraded
 // geometry. AC retail used ~100m for distant-scenery LOD (trees, hill
@@ -845,7 +801,7 @@ function _collectParticlePlacements(statics, scene3d) {
 // So the emitter anchors where the gem/brazier mesh actually stands. partFrames are
 // omitted (root/model-offset anchoring) — a future geometryFor can add per-part bboxes.
 const _PARTICLE_PARENT_AXISZ = new THREE.Vector3(0, 0, 1);
-function _buildStaticParticleParent(p) {
+function _buildStaticParticleParent(p, group) {
   if (!p) return null;
   const lbX = (p.landblockId >>> 24) & 0xff;
   const lbY = (p.landblockId >>> 16) & 0xff;
@@ -856,14 +812,24 @@ function _buildStaticParticleParent(p) {
   );
   const quaternion = new THREE.Quaternion();
   applyPlacementOrientation(quaternion, p, _PARTICLE_PARENT_AXISZ);
-  return { position, quaternion };
+  return staticParticleParent(position, quaternion, group);
 }
 
 /** opts passed to attachParticleEmitters at BOTH static seams (per-LB + ring). */
 function _staticParticleOpts(scene3d) {
   return {
     ensureManager: _ensureStaticParticleManager,
-    buildParent: _buildStaticParticleParent,
+    buildParent: (p) => _buildStaticParticleParent(p, scene3d.staticsGroup),
+    deferEmitter: foliageResidencyEnabled() ? (component, key, manager, req, placement) => {
+      if (!canStreamFoliage(component, req)) return false;
+      // A previous placement may have awaited a sprite past eviction.
+      const lb = lbKeyOf(placement.landblockId);
+      if (scene3d.staticsBakedLbs instanceof Set && !scene3d.staticsBakedLbs.has(lb)) return true;
+      if (scene3d.landblockLru?.isParked?.(lb)) return true;
+      manager._foliage ??= new StaticFoliage(manager, ownerRegistry);
+      manager._foliage.add(key, req);
+      return true;
+    } : null,
     env: readParticleEnv(scene3d),
     clockNow: () => (scene3d.frameTime && scene3d.frameTime.tsSec) || 0,
   };
@@ -2027,15 +1993,6 @@ function buildSingletonNode({
       : 1;
   const source = placement.source || "landblockinfo";
 
-  // FU2 — per-placement receive-shadow decision. Singleton path uses
-  // the distance-tier predicate; falls back to false at `low` preset
-  // (C2) OR beyond SHADOW_RECEIVE_RANGE_M from spawn.
-  const placementReceiveShadow = staticsReceiveShadowForPlacement(
-    staticsReceiveShadow,
-    worldX,
-    worldY
-  );
-
   const mesh = new THREE.Mesh(geom, mat);
   mesh.name = `static-${placementKey}`;
   mesh.position.set(worldX, worldY, placement.z);
@@ -2059,15 +2016,7 @@ function buildSingletonNode({
   };
   if (staticsShadow) {
     mesh.castShadow = staticsMatCastsShadow;
-    // FU2 (perf follow-on 2026-05-18) — distance-tier gate on top of
-    // C2's low-preset gate. Foreground (<SHADOW_RECEIVE_RANGE_M from
-    // the reference point) at mid/high/ultra keeps receiveShadow=true;
-    // everything else (low preset OR beyond range) gets false. Bake-
-    // time tag is spawn-anchored as the warm cache seed; per-frame
-    // `tickShadowReceiveGate` (loop.js, Wave 1.E 2026-05-28) re-tags
-    // from the LIVE player position so the gate tracks the player
-    // across landblock boundaries instead of staying frozen at spawn.
-    mesh.receiveShadow = placementReceiveShadow;
+    mesh.receiveShadow = !!staticsReceiveShadow;
   }
 
   // R-JS-T4a (render-audit G2) — `degradedLevels` is the ordered band
@@ -2076,6 +2025,13 @@ function buildSingletonNode({
   // bare geometry for back-compat with any caller that still passes one.
   const levels = normalizeDegradedLevels(degradedLevels);
   if (levels.length === 0) {
+    // Static script anchors (e.g. waterfall spouts) are separate objects.
+    // Keep their authored locator in the graph but don't submit its fully
+    // transparent surface every frame. Never hide a shadow caster.
+    if (mat?.transparent && !mesh.castShadow && _batchRendersNothing(mat)) {
+      mesh.userData.__deadStatic = true;
+      mesh.visible = false;
+    }
     return { node: mesh, isLod: false };
   }
 
@@ -2122,8 +2078,7 @@ function buildSingletonNode({
     degradedMesh.name = `static-degraded${li}-${placementKey}`;
     if (staticsShadow) {
       degradedMesh.castShadow = staticsMatCastsShadow;
-      // FU2 — same per-placement distance gate as the full-detail leaf.
-      degradedMesh.receiveShadow = placementReceiveShadow;
+      degradedMesh.receiveShadow = !!staticsReceiveShadow;
     }
     // Child of the LOD — identity local transform (the LOD owns placement).
     degradedMesh.position.set(0, 0, 0);
@@ -2609,20 +2564,7 @@ setDeadBatchPredicate(_batchRendersNothing);
 // config rides UNIFORMS bound at compile time from whichever member built the
 // pool, so two DIDs sharing a set but not a config must not share a material.
 STAT_ARRAY_MERGE_PROVIDER.setVfxHook({
-  tokenFor(mat) {
-    try {
-      const setKey = mat?.userData?.__vfxSetKey;
-      if (typeof setKey !== "string" || setKey === "") return null; // plain surface
-      const did = (mat.userData?.surfaceDid >>> 0) || 0;
-      if (!did) return false;
-      const plan = fragPlanForDid(did);
-      const entries = plan && plan.entries;
-      if (!entries || entries.length === 0) return false;
-      for (const e of entries) if (!e || !e.comp || e.comp.mech !== "B") return false;
-      const cfg = entries.map((e) => e.comp.id + "=" + JSON.stringify(e.config ?? null)).join("&");
-      return { token: `${setKey}#${cfg}`, setKey, entries };
-    } catch (_) { return false; } // unresolvable ⇒ keep the member's own bucket
-  },
+  tokenFor: statArrayVariantToken,
   decorate(poolMaterial, token) {
     try {
       if (!_vfxFragDeps) {
@@ -3087,17 +3029,7 @@ export async function bakeStaticsForLandblock(
   // multi-surface model emits one node per surface so each polygon gets
   // its correct texture.
   const staticsShadow = !!scene3d.shadowsEnabled || !!scene3d.csmEnabled;
-  // C2 (perf plan 2026-05-18) — at the `low` quality preset every
-  // static skips receiveShadow (CSM frustum-test cost scales linearly
-  // with receiver count, ~16,700 placements in Holtburg). mid/high/ultra
-  // keep today's all-receivers behaviour. Read mirrors the convention
-  // used elsewhere in scene3d (e.g. terrain.js `scene3d.quality?.flags`).
-  // FU2 (perf follow-on 2026-05-18) — this is the C2 low-preset bool;
-  // the per-placement distance-tier predicate
-  // (`staticsReceiveShadowForPlacement`) consumes it inside
-  // `buildSingletonNode` for plain `THREE.Mesh` singletons + LOD leaves.
-  // InstancedMesh (not on this path — the per-LB baker only emits
-  // singletons) keeps the simple low-preset gate.
+  // Distance filtering of individual placements happens in the live loop.
   const staticsReceiveShadow = scene3d.quality?.preset !== "low";
   let objectCount = 0;
   let singletonCount = 0;
@@ -3115,8 +3047,8 @@ export async function bakeStaticsForLandblock(
   // accumulated and attached AFTER the loop (rather than added in-loop) so an
   // eviction mid-build — the LB dropping out of the LRU while we yield across
   // frames — can be cancelled cleanly. Default ON; `?noStaticsTimeSlice=1`
-  // disables. setTimeout (NOT rIC — `_ric_shim` poisons it; NOT rAF — dies
-  // under renderOnDemand). Wasm placements were already drained in
+  // disables. A timer also works during continuous load or when on-demand
+  // rendering pauses. Wasm placements were already drained in
   // drainPlacements/fetchAndDrainScenery above, so no wasm memory is held here.
   let staticsTimeSlice = true;
   try {
@@ -3127,7 +3059,15 @@ export async function bakeStaticsForLandblock(
   } catch (_) {
     staticsTimeSlice = true;
   }
-  const STATICS_BUILD_BUDGET_MS = 6;
+  // An airborne crossing can resolve six blocks' fetches together. If only
+  // the second chunk yields, all six get a private 6 ms slice in one frame.
+  // Queue the first chunk too, keeping urgent ground arrivals synchronous.
+  const flightSlice = staticsTimeSlice && typeof flightScenerySliceMs === "function"
+    && flightScenerySliceMs(urgent);
+  const paceFlight = flightSlice && frameWorkEnabled();
+  if (paceFlight) await frameWorkW6Yield("staticsFlight", flightSlice);
+  const chunkBudget = () => (paceFlight && flightScenerySliceMs(urgent, frameWorkSlotRemainingMs())) || 6;
+  let budgetMs = chunkBudget();
   const addedNodes = [];
   let _chunkStart = performance.now();
   // ?walkInInstance (default-OFF) — pre-group this LB's placements by modelId so
@@ -3173,7 +3113,7 @@ export async function bakeStaticsForLandblock(
     // ⇒ byte-identical. One program per component-SET (every surface of this DID
     // shares the SAME setKey, so a multi-surface model adds clones, not programs).
     const fragPlan = visualEnabled() ? fragPlanForDid(placement.modelId) : null;
-    for (const g of groups) {
+    for (const g of canopyDrawGroups(groups, materialCache, fragPlan, degradedBySurface)) {
       let mat = _fragMat(materialCache.getCached(g.surfaceDid), materialCache, g.surfaceDid, fragPlan);
       // Pair the LOD with the degraded surface group of the SAME
       // (surfaceDid, doubleSided) bucket; a group with no degraded
@@ -3212,11 +3152,10 @@ export async function bakeStaticsForLandblock(
     else landblockInfoObjectCount += 1;
 
     // F3 time-slice: yield once the chunk has spent its frame budget.
-    // ST8 W6 registration: the internal 6 ms chunk loop is UNCHANGED; only
-    // the yield's resume moves under the global cap when ?frameWork=on (the
-    // spent-chunk ms rides along as the scheduler's cost estimate).
-    if (staticsTimeSlice && (performance.now() - _chunkStart) > STATICS_BUILD_BUDGET_MS) {
+    // The spent time prices the next chunk. Refresh its budget on resume.
+    if (staticsTimeSlice && (performance.now() - _chunkStart) > budgetMs) {
       await frameWorkW6Yield("staticsBuild", performance.now() - _chunkStart);
+      budgetMs = chunkBudget();
       _chunkStart = performance.now();
     }
   }
@@ -3241,7 +3180,7 @@ export async function bakeStaticsForLandblock(
       if (!group || !surfaceGroups || surfaceGroups.length === 0) continue;
       const degradedBySurface = degradedGeomByModel.get(modelId) || null;
       const fragPlan = visualEnabled() ? fragPlanForDid(modelId) : null;
-      for (const sg of surfaceGroups) {
+      for (const sg of canopyDrawGroups(surfaceGroups, materialCache, fragPlan, degradedBySurface)) {
         let mat = _fragMat(materialCache.getCached(sg.surfaceDid), materialCache, sg.surfaceDid, fragPlan);
         const staticsMatCastsShadow = materialCanCastShadow(mat);
         const degradedLevels =
@@ -3280,8 +3219,9 @@ export async function bakeStaticsForLandblock(
         else landblockInfoObjectCount += 1;
       }
       // ST8 W6 registration — same adapter as the singleton loop above.
-      if (staticsTimeSlice && (performance.now() - _chunkStart) > STATICS_BUILD_BUDGET_MS) {
+      if (staticsTimeSlice && (performance.now() - _chunkStart) > budgetMs) {
         await frameWorkW6Yield("staticsBuild", performance.now() - _chunkStart);
+        budgetMs = chunkBudget();
         _chunkStart = performance.now();
       }
     }
@@ -3974,18 +3914,7 @@ export async function bakeStaticsRing(
 
   const placementMatrix = makePlacementMatrixHelper();
   const staticsShadow = !!scene3d.shadowsEnabled || !!scene3d.csmEnabled;
-  // C2 (perf plan 2026-05-18) — at the `low` quality preset every
-  // static skips receiveShadow (CSM frustum-test cost scales linearly
-  // with receiver count, ~16,700 placements in Holtburg). mid/high/ultra
-  // keep today's all-receivers behaviour. Read mirrors the convention
-  // used elsewhere in scene3d (e.g. terrain.js `scene3d.quality?.flags`).
-  // FU2 (perf follow-on 2026-05-18) — the per-placement distance-tier
-  // predicate (`staticsReceiveShadowForPlacement`) consumes this bool
-  // inside `buildSingletonNode` for plain `THREE.Mesh` singletons
-  // (group.length === 1 + the LOD leaf). `InstancedMesh` (group.length
-  // >= 2, via `buildInstancedNode`) keeps the simple low-preset gate
-  // because `THREE.InstancedMesh.receiveShadow` is per-mesh, not
-  // per-instance — see the comment block in `buildInstancedNode`.
+  // Distance filtering of individual placements happens in the live loop.
   const staticsReceiveShadow = scene3d.quality?.preset !== "low";
   let objectCount = 0;
   let skippedNoMesh = 0;
@@ -4067,7 +3996,7 @@ export async function bakeStaticsRing(
     // covers both the InstancedMesh and Singleton branches (both read `mat`).
     // ?visual off / no plan ⇒ _fragMat keeps base ⇒ byte-identical.
     const fragPlan = visualEnabled() ? fragPlanForDid(modelId) : null;
-    for (const sg of surfaceGroups) {
+    for (const sg of canopyDrawGroups(surfaceGroups, materialCache, fragPlan, degradedBySurface)) {
       let mat = _fragMat(materialCache.getCached(sg.surfaceDid), materialCache, sg.surfaceDid, fragPlan);
       const staticsMatCastsShadow = materialCanCastShadow(mat);
       // Pair the LOD with the degraded surface group of the SAME
@@ -4942,6 +4871,10 @@ function _cullStaticsWalk(group, children, culler) {
     // ?staticAnchorFreeze: a frozen script anchor stays hidden (it draws
     // nothing; with no cull sphere the restore below would re-show it).
     if (ud && ud.__anchorFrozen === true) continue;
+    if (ud && ud.__deadStatic === true) {
+      if (node.visible !== false) node.visible = false;
+      continue;
+    }
     // Animated-scenery buckets own their visibility (?animSceneryBucketVis,
     // animated_scenery.js): their instances span every visited landblock, so
     // the sphere cached here on first sight went stale and hid every critter.
@@ -5042,6 +4975,7 @@ function _cullClassifyNode(node, out) {
   const ud = node.userData;
   if (ud && (ud.__particle === true || ud.isParticleInstanced === true)) return _CK_SKIP;
   if (ud && ud.__anchorFrozen === true) return _CK_SKIP;
+  if (ud && ud.__deadStatic === true) return _CK_HIDE;
   if (ud && ud.isAnimatedSceneryInstanced === true && animSceneryBucketVisEnabled()) return _CK_SKIP;
   if (node.isBatchedMesh) return (ud && ud.__deadBatch === true) ? _CK_HIDE : _CK_SHOW;
   if (ud && ud.__filmHidden === true) return _CK_HIDE_COUNTED;
@@ -5066,6 +5000,7 @@ function _cullDecideForVerify(node, culler) {
   const ud = node.userData;
   if (ud && (ud.__particle === true || ud.isParticleInstanced === true)) return null;
   if (ud && ud.__anchorFrozen === true) return null;
+  if (ud && ud.__deadStatic === true) return false;
   if (ud && ud.isAnimatedSceneryInstanced === true && animSceneryBucketVisEnabled()) return null;
   if (node.isBatchedMesh) {
     if (ud && ud.__deadBatch === true) return false;
@@ -5929,79 +5864,20 @@ const _staticParticleMgrPending = new WeakMap();
 
 /** The construction half of `_ensureStaticParticleManager` (its first await on). */
 async function _buildStaticParticleManager(scene3d, wasmExports) {
-  const { ParticleManager } = await import("./particles/index.js");
+  const { ParticleManager, particleModels } = await import("./particles/index.js");
   const adapter = await import("./adapter.js");
-  const meshToGeometryGroups = adapter.meshToGeometryGroups;
   const materialCache = getOrCreateMaterialCache(scene3d);
-
-  // hwGfxObjId → { geometry, surfaceDid }. Same resolve path as the
-  // entity world-particle manager (entities.js:5584). Must run the
-  // wasm-side part mesh through meshToGeometryGroups to get a real
-  // THREE.BufferGeometry (raw wasm mesh crashes new THREE.Mesh on
-  // morphAttributes).
-  const resolveGfxObj = async (hwGfxObjId) => {
-    let bundle;
-    try {
-      bundle = await wasmExports.fetchBuildingPlacement(hwGfxObjId);
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.warn(
-        `[scene3d.statics/V1] fetchBuildingPlacement(0x${hwGfxObjId.toString(16)}) failed:`,
-        e
-      );
-      return null;
-    }
-    if ((bundle.partCount | 0) === 0) {
-      if (typeof bundle.free === "function") bundle.free();
-      return null;
-    }
-    const meshes = bundle.takePartMeshes();
-    if (typeof bundle.free === "function") bundle.free();
-    const wasmMesh = meshes[0];
-    if (!wasmMesh) return null;
-    const { groups, surfaceDids } = meshToGeometryGroups(wasmMesh);
-    if (typeof wasmMesh.free === "function") wasmMesh.free();
-    if (!groups || groups.length === 0) return null;
-    return {
-      geometry: groups[0].geometry,
-      surfaceDid: groups[0].surfaceDid || surfaceDids[0] || 0,
-    };
-  };
-
-  // PART-GEO-MEMO (2026-10-06): ONE geometry per particle GfxObj, shared by
-  // every emitter that draws it. ParticleManager.destroyParticleEmitter never
-  // disposes geometry ("cache-owned by the geometryFactory") — but this factory
-  // had no cache: each addEmitter decoded + uploaded a fresh geometry that was
-  // never freed. Live (1070, warmPark=off, Holtburg<->Yaraq x2): 743 orphaned
-  // particle geometries by the third Holtburg visit. Failed (null) resolves are
-  // not memoized, so a decode-starved miss can retry. `__cacheOwned` keeps the
-  // LB dispose loops off a geometry other emitters still draw.
-  const _resolveMemo = new Map(); // hwGfxObjId -> Promise<{geometry, surfaceDid}|null>
-  const resolveGfxObjShared = (hwGfxObjId) => {
-    const id = hwGfxObjId >>> 0;
-    let p = _resolveMemo.get(id);
-    if (!p) {
-      p = resolveGfxObj(id).then(
-        (r) => {
-          if (!r) { _resolveMemo.delete(id); return r; }
-          try { r.geometry.userData.__cacheOwned = true; } catch (_) {}
-          return r;
-        },
-        (e) => { _resolveMemo.delete(id); throw e; },
-      );
-      _resolveMemo.set(id, p);
-    }
-    return p;
-  };
+  const models = particleModels(wasmExports, adapter.meshToGeometryGroups);
   scene3d._staticParticleManager = new ParticleManager({
     scene: scene3d.staticsGroup ?? null,
+    disposeModels: models.dispose,
     // ?particleInstancing (DEFAULT ON 2026-10-06; `=off` escapes) — collapse
     // this manager's default_script billboards (fountains/braziers/torches,
     // additive AND alpha since 2026-10-06) to 1 draw per (gfxobj, layer,
     // blend). Measured ~627 of 808 draws/frame at Cragstone.
     instancing: true,
     geometryFactory: async (hwGfxObjId) => {
-      const r = await resolveGfxObjShared(hwGfxObjId);
+      const r = await models.get(hwGfxObjId);
       return r?.geometry ?? null;
     },
     // Retail deg_mode facing (2026-07-28) — hw GfxObj → did_degrade chain DID
@@ -6029,7 +5905,7 @@ async function _buildStaticParticleManager(scene3d, wasmExports) {
     },
     materialFactory: async (hwGfxObjId) => {
       if (!materialCache) return null;
-      const r = await resolveGfxObjShared(hwGfxObjId);
+      const r = await models.get(hwGfxObjId);
       if (!r?.surfaceDid) return null;
       try {
         // 2026-06-20 ParticleViewer parity: UNLIT scenery-particle billboard
@@ -6151,6 +6027,15 @@ function _scheduleStaticCallPes(manager, anchor, scriptId, entry, wasmExports, o
  */
 async function _staticCreateFromDecoded(manager, anchor, hook, emitterInfo, ownerKey) {
   try {
+    // Desert scenery 0x33000455 repeatedly triggers the ground dust swarm.
+    // Keep its timer alive across construction so removing the slab restores
+    // the next cycle. Limit this to the outdoor static effect.
+    if (hook.emitterId === 0x320002b5 && anchor?.userData?.isStaticScriptAnchor &&
+        !anchor.userData.isCellStaticScriptAnchor) {
+      const world = manager._scene?.parent;
+      const p = anchor.position;
+      if (world && p && onPavement(terrainPaving(world), p.x, p.y)) return 0;
+    }
     const req = {
       emitterInfo,
       parent: anchor, // THREE.Group at the static's world transform.
@@ -6729,11 +6614,17 @@ export async function attachStaticDefaultScriptsWorld(scene3d, items, wasmExport
  * `static:<lbKey>` — which the default_script seams always do for a keyed emitter
  * (see the `_runStaticParticleChain` gate).
  */
-export function _evictStaticParticlesForLb(lbKeyOrId) {
+export function _evictStaticParticlesForLb(lbKeyOrId, park = false) {
   // D7 — the SAME single-source helper the attach seams use, so the teardown key
   // is char-for-char identical to the attach key (no drift → no persistent leak).
   const key = staticOwnerKeyForLb(lbKeyOrId);
+  const restore = [];
+  for (const mgr of _staticParticleMgrs) {
+    const resume = mgr._foliage?.detach(key, park);
+    if (resume) restore.push(resume);
+  }
   try { ownerRegistry.destroyAllForOwner(key); } catch (_) { /* fail-soft */ }
+  if (restore.length) return () => { for (const resume of restore) resume(); };
 }
 
 /**
@@ -6838,7 +6729,9 @@ export function disposeStaticParticles(scene3d) {
     _staticParticleMgrs.delete(mgr);
     if (_staticParticleMgrRef === mgr) _staticParticleMgrRef = null;
   }
-  if (mgr && typeof mgr.particleTable?.forEach === "function") {
+  if (typeof mgr?.dispose === "function") {
+    mgr.dispose();
+  } else if (mgr && typeof mgr.particleTable?.forEach === "function") {
     try {
       const ids = [...mgr.particleTable.keys()];
       for (const id of ids) mgr.destroyParticleEmitter(id);

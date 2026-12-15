@@ -13,6 +13,7 @@ using DotRecast.Detour.Io;
 using RynthCore.TerrainData;
 using RynthNav.Baker;
 using RynthNav.Sidecar;
+using RynthNav.Routing;
 
 string? GetArg(string name)
 {
@@ -113,14 +114,15 @@ if (cmd == "bake")
             vertsPerPoly = 6, cellSize = 0.5, tileSize = 384, cellHeight = 0.20,
             agentHeight = 2.0, agentRadius = radius, agentMaxClimb = 1.0,
             agentMaxSlope = Math.Acos(TerrainSampler.FloorZ) * 180.0 / Math.PI,
-            partitioning = "WATERSHED",
+            partitioning = "WATERSHED", edgeMaxError = NavBake.EdgeMaxError(radius),
         },
-        terrainOnly = geo == null,
-        geometry = geo != null ? "statics+scenery" : "terrain-only",
+        terrainOnly = geo == null || geo.TrianglesServed == 0,
+        geometry = geo == null || geo.TrianglesServed == 0 ? "terrain-only" :
+            (geo.MissingLandblocks > 0 || geo.MalformedRows > 0 ? "mixed" : "statics+scenery"),
         geomDir = geo != null ? geomDir : null,
         source = ac,
         timestamp = DateTime.UtcNow.ToString("o"),
-        toolRev = "rynthsuite@bf1fb52 vendored into rynthnav-sidecar",
+        toolRev = "RynthSuite@960cd8e terrain, Holtburger water-aware NavBake",
     };
     File.WriteAllText(Path.Combine(outDir, "bake-params.json"),
         JsonSerializer.Serialize(bakeParams, new JsonSerializerOptions { WriteIndented = true }));
@@ -185,7 +187,8 @@ if (cmd == "bake")
     }
 
     app.MapGet("/health", (HttpContext ctx) =>
-        WriteJson(ctx, 200, new { ok = true, tiles = router.AvailableTileCount(), portals = router.PortalCount }));
+        WriteJson(ctx, 200, new { ok = true, tiles = router.AvailableTileCount(), portals = router.PortalCount,
+            lastBakeGeometry = router.LastBakeGeometry }));
 
     // ── /route request validation ─────────────────────────────────────────────
     // Contract: only a malformed REQUEST is a 400; planning failures stay HTTP 200
@@ -240,9 +243,21 @@ if (cmd == "bake")
                toEl.TryGetProperty("noPortals", out var np2) && np2.ValueKind == JsonValueKind.True;
     }
 
-    // Optional "avoid":[{x,y,r}] — world-frame metres (lbX*192+local, same frame the router uses
-    // internally), r > 0. Absent field => empty list => today's behavior exactly. A malformed
-    // entry is a 400 (like any bad request field), never a silent drop.
+    static string? ParseTraveller(JsonElement root, out Traveller value)
+    {
+        value = default;
+        if (!root.TryGetProperty("traveller", out var t)) return null;
+        if (t.ValueKind != JsonValueKind.Object) return "'traveller' must be an object";
+        int level = t.TryGetProperty("level", out var l) ? l.GetInt32() : 0;
+        if (level < 0) return "'traveller.level' must be nonnegative";
+        uint status = t.TryGetProperty("pkStatus", out var pk) ? pk.GetUInt32() : 0;
+        bool olthoi = t.TryGetProperty("olthoi", out var o) && o.GetBoolean();
+        bool? vitae = t.TryGetProperty("vitae", out var v) ? v.GetBoolean() : null;
+        value = new Traveller(level, status, olthoi, vitae);
+        return null;
+    }
+
+    // Optional world-frame circles in metres. A malformed entry is a 400.
     static string? ParseAvoid(JsonElement root, out List<AvoidCircle> avoid)
     {
         avoid = new List<AvoidCircle>();
@@ -314,7 +329,16 @@ if (cmd == "bake")
         List<AvoidCircle> avoid;
         string? bad;
         bool noPortals = false;
-        try { using (doc) { bad = ParseRouteRequest(doc.RootElement, out start, out goal, out avoid); noPortals = ReadNoPortals(doc.RootElement); } }
+        Traveller traveller = default;
+        try
+        {
+            using (doc)
+            {
+                bad = ParseRouteRequest(doc.RootElement, out start, out goal, out avoid);
+                if (bad == null) bad = ParseTraveller(doc.RootElement, out traveller);
+                noPortals = ReadNoPortals(doc.RootElement);
+            }
+        }
         catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException or OverflowException)
         {
             // Belt-and-braces: ParseRouteRequest is TryGet-based and shouldn't throw.
@@ -340,7 +364,11 @@ if (cmd == "bake")
                 ok = true,
                 legs = new[] { new { lb = arrive.Lb, x = arrive.X, y = arrive.Y, z = arrive.Z, portal = false, stitch = false, label = "" } },
                 estUnits = 0.0,
+                walkMetres = 0.0,
+                lastBakeGeometry = router.LastBakeGeometry,
+                straightMetres = 0.0,
                 portalsUsed = 0,
+                portalLandings = Array.Empty<object>(),
                 coverage = "straight",
                 stitchedLegs = 0,
                 partial = false,
@@ -350,7 +378,7 @@ if (cmd == "bake")
         }
 
         RouteOutcome outcome;
-        try { outcome = router.Route(start, goal, avoid, noPortals); }
+        try { outcome = router.Route(start, goal, avoid, noPortals, traveller); }
         catch (Exception ex)
         {
             Console.WriteLine($"[route] planner exception: {ex}");
@@ -371,7 +399,11 @@ if (cmd == "bake")
             ok = true,
             legs = outcome.Legs.Select(l => new { lb = l.Lb, x = l.X, y = l.Y, z = l.Z, portal = l.Portal, stitch = l.Stitch, label = l.Label }),
             estUnits = outcome.EstUnits,
+            walkMetres = outcome.WalkMetres,
+            lastBakeGeometry = router.LastBakeGeometry,
+            straightMetres = outcome.StraightMetres,
             portalsUsed = outcome.PortalsUsed,
+            portalLandings = outcome.PortalLandings.Select(p => new { leg = p.Leg, ns = p.Ns, ew = p.Ew }),
             coverage = outcome.Coverage,
             stitchedLegs = outcome.StitchedLegs,
             partial = outcome.Partial,

@@ -6,6 +6,7 @@
 //   node test_nra_pack_lut.mjs
 
 import { packNraLayer, buildNraArray } from "./scene3d/static_atlas.js";
+import { initSurfacePlanes, __resetSurfacePlanesForTests } from "./scene3d/surface_planes.js";
 
 let failed = 0, passed = 0;
 function check(name, ok, detail) {
@@ -36,7 +37,11 @@ function reference(mat, w, h) {
     dst[o + 3] = ao ? ao[i] : 255; }
   return dst;
 }
+const shared = tex(33, 47, 2);
 const cases = [
+  ["resampled shared RG and XY", { normalMap: tex(48, 39, 2), roughnessMap: shared, aoMap: shared, roughness: 0.32 }],
+  ["independent interleaved planes", { normalMap: tex(64, 64, 3), roughnessMap: tex(64, 64, 2), aoMap: tex(64, 64, 4), roughness: 0 }],
+  ["mixed sizes, no normal", { roughnessMap: tex(13, 11, 4), aoMap: tex(64, 64, 2) }],
   ["all channels, same size", { normalMap: tex(64, 64, 4), roughnessMap: tex(64, 64, 4), aoMap: tex(64, 64, 1), roughness: 0.83, userData: { normalScaleEffective: 0.7 } }],
   ["resampled roughness/AO (32→64)", { normalMap: tex(64, 64, 4), roughnessMap: tex(32, 32, 4), aoMap: tex(48, 40, 1), roughness: 0.5, normalScale: { x: 1.6 }, userData: {} }],
   ["normal only, scale > 1 clamps", { normalMap: tex(64, 64, 4), roughness: 1, userData: { normalScaleEffective: 2.5 } }],
@@ -51,6 +56,36 @@ for (const [name, mat] of cases) {
   check(name + " — byte-identical", diff === 0, diff ? `${diff} bytes differ` : "");
   const l0 = arr.image.data.subarray(0, 64 * 64 * 4);
   check(name + " — neighbouring layer untouched", l0.every((v, i) => v === [128, 128, 255, 255][i & 3]));
+}
+{
+  const arr = buildNraArray(17, 5, 3);
+  const prefix = tex(17, 5 * 3, 4).image.data;
+  arr.image.data.set(prefix);
+  const grown = buildNraArray(17, 5, 5, arr.image.data);
+  const bytes = grown.image.data;
+  arr.image.data.fill(0);
+  check("growth copies packed layers independently", prefix.every((b, i) => bytes[i] === b));
+  check("growth fills all new layers with the neutral texel",
+    bytes.subarray(prefix.length).every((b, i) => b === [128, 128, 255, 255][i % 4]));
+}
+{
+  const n = tex(21, 19, 4), hgt = tex(21, 19, 1);
+  let reads = 0, frees = 0;
+  initSurfacePlanes({ surfacePlanesCached: () => {
+    reads++;
+    return { width: 21, height: 19, normalPixels: n.image.data, heightPixels: hgt.image.data, free() { frees++; } };
+  } });
+  try {
+    const mat = { userData: { surfaceDid: 0x08000001 }, normalMap: { image: { data: null } },
+      roughnessMap: shared, aoMap: shared, roughness: 0.89 };
+    const arr = buildNraArray(32, 29, 1);
+    packNraLayer(arr, 0, mat, 32, 29, null);
+    const want = reference({ ...mat, normalMap: n, aoMap: hgt }, 32, 29);
+    check("recovered XY and height override shared AO", want.every((b, i) => arr.image.data[i] === b));
+    check("one handle for the normal pair, one for height", reads === 2 && frees === reads);
+  } finally {
+    __resetSurfacePlanesForTests();
+  }
 }
 console.log(`\n${passed} passed / ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

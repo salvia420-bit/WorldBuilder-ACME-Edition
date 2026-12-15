@@ -189,13 +189,13 @@ function scanAfSections(text) {
       const navLines = [];
       for (let k = 0; k < count && i < lines.length; k++) navLines.push(lines[i++]);
       if (i < lines.length && lines[i].trim() === "~~ }") i++;
-      if (name) out.set(name, { kind: "NAVDATA", navLines, flw: null, fixes: [] });
+      if (name) out.set(name, { kind: "NAVDATA", navLines, count, flw: null, fixes: [] });
       continue;
     }
     if (t.startsWith("NAV:")) {
       const parts = stripComment(t.slice("NAV:".length)).trim().split(/\s+/).filter(Boolean);
       const name = parts[0] || "";
-      const sec = { kind: "NAV", flw: null, fixes: [], prt: [] };
+      const sec = { kind: "NAV", flw: null, fixes: [], prt: [], records: 0 };
       i++;
       while (i < lines.length) {
         const b = lines[i].trimStart();
@@ -204,6 +204,7 @@ function scanAfSections(text) {
           break;
         }
         if (b && !b.startsWith("~~")) {
+          sec.records++;
           const tok = splitNavTokens(b);
           if (tok[0] === "flw" && tok.length >= 3) {
             const g = parseInt(tok[1], 16);
@@ -242,8 +243,12 @@ function scanAfSections(text) {
  * (`warnings`: points dropped for a non-numeric position, a NAVDATA block's
  * parse stop — RYNTH-2 follow-up, 2026-10-18).
  */
-export function parseAfNavsVt(text) {
-  const out = {};
+export function parseAfNavsVt(text, options) {
+  // In the file picker every section can be selected independently.
+  // Keep a failed entry visible and explain incomplete routes before
+  // they can be saved. Existing profile readers remain permissive.
+  const review = options?.review;
+  const out = review ? Object.create(null) : {};
   if (typeof text !== "string" || !text) return out;
   const src = stripBom(text);
   let base = {};
@@ -258,11 +263,16 @@ export function parseAfNavsVt(text) {
     const sec = sections.get(name) || null;
     if (sec && sec.kind === "NAVDATA") {
       const r = parseNavVt(sec.navLines.join("\r\n") + "\r\n");
-      if (r.ok) out[name] = { routeType: r.route.routeType, points: r.route.points, followTarget: r.route.followTarget, warnings: r.warnings };
+      if (review && (!r.ok || sec.navLines.length !== sec.count)) {
+        out[name] = { points: [], warnings: [r.error || "Incomplete NAVDATA section."] };
+      } else if (r.ok) out[name] = { routeType: r.route.routeType, points: r.route.points, followTarget: r.route.followTarget, warnings: r.warnings };
       continue;
     }
     const parsed = base[name];
-    if (!parsed && !(sec && sec.flw)) continue;
+    if (!parsed && !(sec && sec.flw)) {
+      if (review) out[name] = { points: [], warnings: ["Could not read this route section."] };
+      continue;
+    }
     const fixes = sec ? sec.fixes.slice() : [];
     const prts = sec && Array.isArray(sec.prt) ? sec.prt.slice() : [];
     const points = [];
@@ -288,6 +298,9 @@ export function parseAfNavsVt(text) {
     });
     const followTarget = sec && sec.flw ? normalizeFollowTarget(sec.flw) : null;
     const routeType = followTarget ? ROUTE.Follow : normalizeRouteType(parsed ? parsed.routeType : ROUTE.Circular);
+    if (review && sec && !followTarget && points.length !== sec.records) {
+      warnings.push("One or more route records are incomplete or unsupported.");
+    }
     out[name] = { routeType, points, followTarget, warnings };
   }
   return out;

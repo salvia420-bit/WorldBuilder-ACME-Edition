@@ -28,6 +28,7 @@ import {
 import {
   createShipControls,
   createShipCameraRig,
+  freightCamera,
   SHIP_VIEW_MODES,
   SHIP_MAX_RUDDER_RAD,
   shipLocalToWorld,
@@ -526,6 +527,7 @@ check("T_SM_04 ship_fx.js <= 4 DC, 0 lights, wake/prop/thruster/spray emissions 
   cam.lookAt(44880, 47940, 0);
   scene.add(fx.root);
   renderer.render(scene, cam);
+  assert.equal(renderer.info.render.calls, 4, "one draw for each flat, double-sided foam pool");
   renderer.dispose();
 
   // Reset zeroes all active counts cleanly
@@ -541,6 +543,27 @@ check("T_SM_04 ship_fx.js <= 4 DC, 0 lights, wake/prop/thruster/spray emissions 
   // Safe no-op after dispose
   fx.update(underwayState, 0.05, 99);
   assert.equal(fx.getTotalActiveCount(), 0);
+});
+
+check("Ship wake density stays stable across frame rates and fades after stopping", () => {
+  const cruising = { surgeU: 4.69, throttle: 0.65, bowThruster: 0.5, sternThruster: -0.3 };
+  const samples = [20, 30, 60, 144].map((hz) => {
+    const fx = createShipFx(THREE);
+    try {
+      for (let i = 0; i < 6 * hz; ++i) fx.update(cruising, 1 / hz, i / hz);
+      const counts = fx.getActiveCounts();
+      for (let i = 0; i < 6 * hz; ++i) fx.update({}, 1 / hz, 6 + i / hz);
+      assert.equal(fx.getTotalActiveCount(), 0, `no residual foam at ${hz} Hz`);
+      return counts;
+    } finally {
+      fx.dispose();
+    }
+  });
+  for (const [key, capacity] of [["wake", 96], ["propWash", 64], ["thrusters", 96], ["spray", 64]]) {
+    const sizes = samples.map((sample) => sample[key]);
+    assert.ok(Math.max(...sizes) < capacity && Math.min(...sizes) > 0, `${key} never saturates at cruise`);
+    assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 2, `${key} rate dependence: ${sizes}`);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -729,7 +752,7 @@ check("T_SM_06 4-mode nautical camera rig geometry (chase / bridge / wing / over
   assert.ok(cChase.cam.pos[0] < pose.x - 50, "chase sits astern of ship");
   assert.ok(cChase.cam.pos[2] > 18, "chase elevated above deck");
 
-  // 2. Bridge: inside wheelhouse looking East (+X)
+  // 2. Bridge: at the forward window, looking East (+X)
   rig.setView("bridge");
   const cBridge = rig.step({ pose, dt: 0.016, berth });
   const expectedBridge = shipLocalToWorld(pose, SHIP_SPECS.cameraAnchors.bridge.x, SHIP_SPECS.cameraAnchors.bridge.y, SHIP_SPECS.cameraAnchors.bridge.z);
@@ -749,6 +772,72 @@ check("T_SM_06 4-mode nautical camera rig geometry (chase / bridge / wing / over
   const cOver = rig.step({ pose, dt: 0.016, berth });
   assert.ok(cOver.cam.pos[2] > 85, "overhead altitude > 85 m");
   assert.ok(cOver.cam.p < -1.1, "overhead pitched steep down");
+  const halfFov = cOver.cam.fov * Math.PI / 360;
+  for (const end of [-39, 39]) {
+    const downAngle = Math.atan2(-cOver.cam.pos[2], end);
+    assert.ok(Math.abs(downAngle - cOver.cam.p) < halfFov * 0.75, "hull clears the edges of the overhead view");
+  }
+});
+
+check("Follow view tracks only the assigned ship's truck, yard crane or quay spreader", () => {
+  const job = { shipId: "B", subjectId: "T" };
+  const truck = { x: 104, y: 83, z: 2 };
+  const terminal = {
+    activeTransfer: job,
+    shuttles: new Map([["T", { state: truck }]]),
+    sts: new Map([["S", { state: { spreaderWorldPos: [90, 120, 21] } }]]),
+    yardCranes: new Map([["Y", { state: { spreaderWorldPos: [40, 55, 10] } }]]),
+  };
+  assert.equal(freightCamera(terminal, "A"), null);
+  const road = freightCamera(terminal, "B");
+  assert.deepEqual(road.pos, [88, 77, 17]);
+  truck.heading = Math.PI;
+  assert.deepEqual(freightCamera(terminal, "B"), road);
+  truck.origin = [0, 0, 4];
+  for (const rise of [0, 0.5, 1, 1.5, 2]) {
+    truck.z = truck.origin[2] + rise;
+    const cam = freightCamera(terminal, "B");
+    assert.equal(cam.pos[2], 19, "level eye through the ramp and under the crane");
+    near(cam.pos[2] + Math.hypot(16, 6) * Math.tan(cam.p), truck.z + 2);
+  }
+  truck.sideLift = { x: -1 };
+  const lift = freightCamera(terminal, "B");
+  assert.ok(lift.pos[2] < road.pos[2] && lift.p < 0);
+  for (const id of ["Y", "S"]) {
+    job.subjectId = id;
+    const cam = freightCamera(terminal, "B");
+    const [x, y, z] = (terminal.sts.get(id) || terminal.yardCranes.get(id)).state.spreaderWorldPos;
+    const distance = Math.hypot(x - cam.pos[0], y - cam.pos[1]);
+    near(cam.pos[0] + distance * Math.sin(cam.h), x);
+    near(cam.pos[1] + distance * Math.cos(cam.h), y);
+    near(cam.pos[2] + distance * Math.tan(cam.p), z - 1.2);
+    if (id === "S") assert.ok(cam.pos[2] < 26 && Math.abs(cam.pos[0] - x) < 4);
+  }
+  terminal.activeTransfer = null;
+  assert.equal(freightCamera(terminal, "B"), null);
+});
+
+check("Bridge and both wing sight lines clear the ship's solid model", () => {
+  const ship = buildContainerShip(THREE);
+  try {
+    ship.root.updateMatrixWorld(true);
+    const rig = createShipCameraRig();
+    const pose = { x: 0, y: 0, z: 0, heading: 0 };
+    for (const view of ["bridge", "port", "starboard"]) {
+      rig.setView(view === "bridge" ? "bridge" : "wing");
+      if (view !== "bridge") rig.setWingSide(view);
+      const { cam } = rig.step({ pose, dt: 0.016 });
+      for (const yaw of [-0.35, 0, 0.35]) {
+        const h = cam.h + yaw;
+        const dir = new THREE.Vector3(Math.sin(h) * Math.cos(cam.p), Math.cos(h) * Math.cos(cam.p), Math.sin(cam.p));
+        const ray = new THREE.Raycaster(new THREE.Vector3(...cam.pos), dir, 0, 3);
+        const hits = ray.intersectObject(ship.root, true);
+        assert.equal(hits.length, 0, `${view} at ${yaw} blocked by ${hits[0]?.object.name}`);
+      }
+    }
+  } finally {
+    ship.dispose();
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -771,6 +860,7 @@ check("T_SM_07 ship_osd.js #hb-ship-osd DOM rendering, dirty-checked updates & z
     yawRateR: 0.02,
     ukcM: 10.2,
     cargoCount: 24,
+    teuCount: 39,
     rudderRad: 0.35,
     bowThruster: 0.6,
     sternThruster: -0.4,
@@ -790,6 +880,12 @@ check("T_SM_07 ship_osd.js #hb-ship-osd DOM rendering, dirty-checked updates & z
   assert.ok(dom.byId.has(SHIP_OSD_ID), "#hb-ship-osd created in DOM");
   assert.ok(dom.byId.has(SHIP_PROMPT_ID), "#hb-ship-prompt created in DOM");
   assert.equal(dom.byId.get(SHIP_OSD_ID).style.display, "block");
+  const flatten = (node) => [node, ...node.children.flatMap(flatten)];
+  const nodes = flatten(dom.byId.get(SHIP_OSD_ID));
+  assert.ok(nodes.some((node) => node.textContent === "24 BOX · 39 TEU"));
+  const tape = nodes.find((node) => node.className === "hb-ship-hdg-tape");
+  assert.equal(tape.children[7].textContent, "E");
+  assert.equal(tape.style.transform, "translateX(-270px)");
 
   // Dirty-checking: identical update must cause 0 DOM mutations!
   dom.resetMutations();
@@ -829,6 +925,60 @@ check("T_SM_07 ship_osd.js #hb-ship-osd DOM rendering, dirty-checked updates & z
 // ---------------------------------------------------------------------------
 // 7. Procedural Spatial Maritime Audio (port_audio.js)
 // ---------------------------------------------------------------------------
+check("Bridge dispatch reflects live pad occupancy and locks out duplicate jobs", () => {
+  const dom = makeFakeDom();
+  const sent = [];
+  let toggles = 0;
+  const osd = createShipOsd({
+    document: dom.doc,
+    requestTransfer: (...args) => sent.push(args),
+    toggleFreightView: () => toggles++,
+  });
+  const load = { bic: "HLT U 500082-0" };
+  const ops = { shipId: "B", pads: { getPad: id => id === "C3" ? load : null }, busy: false };
+  const snap = { moored: true, cargoCount: 3, cargoOps: ops };
+  osd.update(snap);
+  const flatten = n => [n, ...n.children.flatMap(flatten)];
+  const group = flatten(osd.element).find(n => n.className === "hb-ship-dispatch");
+  const [c1, , c3, watch, action] = group.children;
+  assert.equal(action.textContent, "Unload to C1");
+  assert.equal(c3.className, "full");
+  assert.ok(c3.title.includes(load.bic));
+  c3.onclick();
+  action.onclick();
+  assert.equal(sent.length, 0, "ignore actions before updated direction is displayed");
+  osd.update(snap);
+  assert.equal(action.textContent, "Load from C3");
+  dom.resetMutations();
+  osd.update(snap);
+  assert.equal(dom.mutations, 0);
+  ops.busy = true;
+  ops.transfer = { shipId: "B", subjectId: "TT-3", step: 1, total: 3, label: "Lifting", padId: "C3" };
+  osd.update(snap);
+  assert.equal(c1.disabled, true);
+  assert.equal(action.disabled, true);
+  assert.equal(action.textContent, "1/3 · Lifting");
+  watch.onclick();
+  assert.equal(toggles, 1);
+  ops.watching = true;
+  osd.update(snap);
+  assert.equal(watch.textContent, "Back to ship");
+  ops.transfer = null;
+  ops.busy = false;
+  osd.update(snap);
+  watch.onclick();
+  assert.equal(toggles, 1);
+  action.onclick();
+  action.onclick();
+  assert.deepEqual(sent, [["B", "C3", load]]);
+  osd.update({ ...snap, cargoOps: null });
+  assert.equal(group.style.display, "none");
+  osd.dispose();
+  assert.equal(c1.onclick, null);
+  assert.equal(watch.onclick, null);
+  assert.equal(action.onclick, null);
+});
+
 check("T_SM_08 port_audio.js headless safety, acoustic curves, mock WebAudio synthesis, stop & dispose", () => {
   assert.equal(portAudioEnabled("?vehicles=on"), true);
   assert.equal(portAudioEnabled("?portAudio=off"), false);

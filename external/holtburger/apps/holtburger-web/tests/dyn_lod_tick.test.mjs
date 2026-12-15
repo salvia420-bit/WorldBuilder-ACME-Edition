@@ -202,7 +202,7 @@ test("D5: lod_chain_memo dedupes in-flight probes and never memoises a non-answe
 
 test("D6: _spawnImpl gates the chain right after stamping the T9 LOD fields", () => {
   const src = readFileSync(new URL("../scene3d/entities.js", import.meta.url), "utf8");
-  const i = src.indexOf("inst._lodOriginalSetup = lodOriginalSetup;");
+  const i = src.indexOf("inst._lodOriginalSetup = localFullDetail ? 0 : lodOriginalSetup;");
   assert.ok(i > 0);
   const near = src.slice(i, i + 400);
   assert.ok(near.indexOf("inst._lodSub = lodSubstitute;") > 0);

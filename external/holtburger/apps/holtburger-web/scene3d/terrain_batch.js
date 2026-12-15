@@ -176,6 +176,15 @@ export function terrainBatchEnabled() {
   return (_flag = on);
 }
 
+function terrainBatchSortEnabled() {
+  try {
+    const value = new URLSearchParams(window.location.search).get("terrainBatchSort");
+    return !/^(off|0|false|no)$/i.test(value ?? "");
+  } catch {
+    return true;
+  }
+}
+
 let _noDrawIdFlag;
 /** `?terrainNoDrawId` — the batch program without gl_DrawID (see NO-gl_DrawID
  *  PROGRAM in the header). DEFAULT ON since 2026-10-23 (owner, ahead of its 1070
@@ -525,12 +534,11 @@ function _buildBatchedGlsl(vertexGlsl, fragmentGlsl, noDrawId = null) {
     f = _replaceOnce(f, WATER_FOAM_FETCH_ANCHOR, WATER_FOAM_FETCH_BATCHED, "frag water foam fetch");
     if (f == null) return null;
   }
-  // 11. 2026-11-15 — Horizon elevation shadows: packed columns 36..44
-  if (f.includes("texelFetch(uVertexTypes, ivec2(36 + iu, iv), 0)")) {
-    f = f.replace(/texelFetch\(uVertexTypes,\s*ivec2\(36\s*\+\s*iu,\s*iv\),\s*0\)/g, "texelFetch(uVertexTypes, ivec3(36 + iu, iv, int(vLbSlot + 0.5)), 0)");
-    f = f.replace(/texelFetch\(uVertexTypes,\s*ivec2\(36\s*\+\s*iu\s*\+\s*1,\s*iv\),\s*0\)/g, "texelFetch(uVertexTypes, ivec3(36 + iu + 1, iv, int(vLbSlot + 0.5)), 0)");
-    f = f.replace(/texelFetch\(uVertexTypes,\s*ivec2\(36\s*\+\s*iu,\s*iv\s*\+\s*1\),\s*0\)/g, "texelFetch(uVertexTypes, ivec3(36 + iu, iv + 1, int(vLbSlot + 0.5)), 0)");
-    f = f.replace(/texelFetch\(uVertexTypes,\s*ivec2\(36\s*\+\s*iu\s*\+\s*1,\s*iv\s*\+\s*1\),\s*0\)/g, "texelFetch(uVertexTypes, ivec3(36 + iu + 1, iv + 1, int(vLbSlot + 0.5)), 0)");
+  // 11. Same normal strip and east/west horizons, in the current layer.
+  if (f.includes("textureLod(uVertexTypes, ridgeUv,")) {
+    f = _replaceOnce(f, "textureLod(uVertexTypes, ridgeUv, 0.0)",
+        "textureLod(uVertexTypes, vec3(ridgeUv, vLbSlot), 0.0)", "terrain horizon");
+    if (f == null) return null;
   }
 
   return { vertexShader: v, fragmentShader: f };
@@ -570,16 +578,36 @@ function _writeVtLayer(state, slot, vtTex, mergeValid, gouraudValid) {
   dst.set(src, slot * stride);
   const b = mergeValid ? 255 : 0;
   const a = gouraudValid ? 255 : 0;
-  // B/A of EVERY texel carry the two validity bits; the bevel's normal texels
-  // (columns 9..17) and the water flow / swell-weight / whitewater texels
-  // (columns 18..35) only use R/G, so this overwrite is harmless to them.
-  for (let i = 0; i < vtW * VT_H; i += 1) {
-    dst[slot * stride + i * 4 + 2] = b;
-    dst[slot * stride + i * 4 + 3] = a;
+  // Only the 9x9 type grid carries validity. Keep all four channels of
+  // columns 9..17, which pack normals and east/west horizons.
+  for (let row = 0; row < VT_H; row++) {
+    let off = slot * stride + row * vtW * 4;
+    for (let col = 0; col < VT_W; col++, off += 4) {
+      dst[off + 2] = b;
+      dst[off + 3] = a;
+    }
   }
   state.vtArray.addLayerUpdate(slot);
   state.vtArray.needsUpdate = true;
   return true;
+}
+
+// Stitching a late neighbour changes the CPU copy. A batched proxy is
+// hidden, so updating only the proxy would leave its GPU layer stale.
+export function refreshTerrainBatchStrip(x, y, texture) {
+  const state = _state;
+  const entry = state?.byLb.get(_lbKeyOf(x, y));
+  if (!entry || entry.vtTex !== texture || state.vtW < VT_W * 2) return;
+  const { width, data } = texture.image;
+  const dst = state.vtArray.image.data;
+  if (width !== state.vtW) return;
+  const offset = entry.slot * width * VT_H * 4;
+  for (let row = 0; row < VT_H; row++) {
+    const start = (row * width + VT_W) * 4;
+    dst.set(data.subarray(start, start + VT_W * 4), offset + start);
+  }
+  state.vtArray.addLayerUpdate(entry.slot);
+  state.vtArray.needsUpdate = true;
 }
 
 // Zero-filled `acLightNormal` stand-in for a landblock whose geometry has none
@@ -654,6 +682,13 @@ function _cloneUniformValue(v) {
 function _buildBatchMaterial(srcMaterial, glsl, state, opts, extras) {
   const uniforms = {};
   for (const [name, u] of Object.entries(srcMaterial.uniforms || {})) {
+    // The cloud pass updates these typed arrays in place once per scene.
+    // A slice would freeze the batch at its first (often empty) projection.
+    // The water marker is also live, enabled only during composer.render.
+    if (name === "uCloudShadowMatrix1" || name === "uCloudShadowMatrix2" || name === "uWaterPassMask") {
+      uniforms[name] = u;
+      continue;
+    }
     uniforms[name] = { value: _cloneUniformValue(u ? u.value : null) };
   }
   // `?terrainLights` (vfx/fx_lights.js): the FX light feed is three typed arrays the loop
@@ -833,6 +868,8 @@ function _createState(scene3d, lbMesh, opts, extras) {
     iidWriteFails: 0,
   };
 
+  // texelFetch still reads exact bytes. Only the horizon interpolates.
+  if (vtW >= VT_W * 2) state.vtArray.minFilter = state.vtArray.magFilter = THREE.LinearFilter;
   state.material = _buildBatchMaterial(lbMesh.material, glsl, state, opts, extras);
 
   const bm = new THREE.BatchedMesh(
@@ -841,9 +878,10 @@ function _createState(scene3d, lbMesh, opts, extras) {
     state.maxIndices,
     state.material,
   );
-  // OPAQUE terrain: skip the per-frame instance depth sort. Per-object frustum
-  // culling keeps per-LB cull granularity inside the single multidraw.
-  bm.sortObjects = false;
+  // Three already computes one sphere per visible landblock for culling.
+  // Order the opaque ranges front to back within the same multidraw so a
+  // nearby hill can reject hidden terrain before the fragment shader runs.
+  bm.sortObjects = terrainBatchSortEnabled();
   bm.perObjectFrustumCulled = true;
   bm.frustumCulled = false; // spans the resident ring; never cull as one
   bm.castShadow = false;    // terrain never casts (matches the per-LB meshes)
@@ -871,9 +909,14 @@ function _createState(scene3d, lbMesh, opts, extras) {
       live.terrainMaterials.push(state.material);
     }
   } catch (_) { /* fail-soft: water waves lose time updates, nothing breaks */ }
-  // 2. CSM refresh walks csmState.patchedMaterials (quality high/ultra only).
+  // 2. Bind the same ground matrices as the individual landblocks. The
+  // material builder clones mutable uniforms, so restore these shared slots.
   try {
-    if (scene3d.csmState?.patchedMaterials) {
+    if (scene3d.csmState?.terrainUniforms) {
+      Object.assign(state.material.uniforms, scene3d.csmState.terrainUniforms);
+    } else if (scene3d.singleShadow?.terrainUniforms) {
+      Object.assign(state.material.uniforms, scene3d.singleShadow.terrainUniforms);
+    } else if (scene3d.csmState?.patchedMaterials) {
       state.material.userData = {
         ...(state.material.userData || {}),
         csmShaderUniforms: state.material.uniforms,
@@ -1273,7 +1316,7 @@ function _absorbMeshIntoState(state, lbMesh) {
 
   state.gidVerts.set(gid, vcount);
   state.usedVerts += vcount;
-  state.byLb.set(lbKey, { gid, iid, slot });
+  state.byLb.set(lbKey, { gid, iid, slot, vtTex: ud.vertexTypesTexture });
   // A fresh row always starts visible: an absorb only ever happens for an LB
   // the loaders just made (or re-made) resident.
   state.parkedLbs.delete(lbKey);

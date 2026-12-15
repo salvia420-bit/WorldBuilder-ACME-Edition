@@ -639,7 +639,7 @@ export class PoolRegistry {
        *  FNV fingerprint existed to guard partial decodes, a failure class
        *  --verify-closure deletes — D-07.7). */
       geomByContent: new Map(),
-      /** gid -> {refs, contentKey, verts, indices} */
+      /** gid -> {refs, contentKey, layer, verts, indices} */
       gids: new Map(),
       instances: 0,
       deadInstances: 0,
@@ -773,7 +773,7 @@ export class PoolRegistry {
     const room = this._ensureGeometryRoom(p, geometry);
     const gid = p.mesh.addGeometry(geometry);
     p.geomByContent.set(ck, gid);
-    p.gids.set(gid, { refs: 1, contentKey: ck, verts: room.verts, indices: room.indices });
+    p.gids.set(gid, { refs: 1, contentKey: ck, layer, verts: room.verts, indices: room.indices });
     p.usedVerts += room.verts;
     p.usedIndices += room.indices;
     this._stats.geometryAdds += 1;
@@ -791,6 +791,23 @@ export class PoolRegistry {
     p.usedIndices -= g.indices;
     p.freedVerts += g.verts;
     try { p.mesh.deleteGeometry(gid); } catch (e) { this._stats.lastError = String(e && e.message || e); }
+  }
+
+  // A resident geometry can still draw even when the tile is parked, the
+  // cell is hidden by a portal or the other LOD band is currently selected.
+  // Inspect the unique geometries, never just the visible instance list.
+  residentLayers(classKey) {
+    const used = new Set();
+    const cls = this.classes.get(classKey);
+    if (cls) for (const key of cls.pools) {
+      const pool = this.pools.get(key);
+      if (pool) for (const g of pool.gids.values()) used.add(g.layer);
+    }
+    return used;
+  }
+
+  get layerReleaseVersion() {
+    return this._stats.instanceDeletes + this._stats.unresolvedGeometry;
   }
 
   // ── STAGED → LIVE (the feed; pass-07 S2 row 2) ───────────────────────────

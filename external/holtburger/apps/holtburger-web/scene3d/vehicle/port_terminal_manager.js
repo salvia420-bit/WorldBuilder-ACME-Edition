@@ -49,10 +49,15 @@ import {
   findRoadPath,
   PortReservationGrid,
   createShuttleState,
+  shuttleDeckCenter,
+  shuttlePadPose,
+  stagePadApproach,
+  sampleSideLift,
   stepShuttle,
   createYardStackStore,
 } from "./port_kinematics.js";
 import { buildPortQuay } from "./port_quay_model.js";
+import { setPavingBounds } from "../terrain_paving.js";
 import { buildStsCrane } from "./port_sts_crane_model.js";
 import { buildYardCrane, createContainerStackPool } from "./port_yard_crane_model.js";
 import { buildPortShuttle } from "./port_shuttle_model.js";
@@ -197,11 +202,32 @@ function defaultPalletSlots(wcid, seedIdx = 0) {
   ];
 }
 
+// A visibly empty chassis may still be the rollback destination for a
+// suspended load. Both kinds of crane share the same tractor fleet.
+function requireFreeDeck(shuttle) {
+  if (shuttle?.lifted) throw new Error(`Shuttle ${shuttle.id} reserved by crane`);
+  if (shuttle?.state.cargo) throw new Error("Destination shuttle already loaded");
+}
+
+function liftFromShuttle(shuttle, source) {
+  if (shuttle.lifted || shuttle.state.sideLift || !source || shuttle.state.cargo !== source) {
+    throw new Error("Shuttle cargo changed before lift");
+  }
+  shuttle.lifted = source;
+  shuttle.state.cargo = null;
+  return (restore = false) => {
+    if (shuttle.lifted !== source) return;
+    if (restore) shuttle.state.cargo = source;
+    shuttle.lifted = null;
+  };
+}
+
 function rejectPendingQueue(queue, reason) {
   if (!Array.isArray(queue)) return;
   const err = reason instanceof Error ? reason : new Error(String(reason));
   while (queue.length > 0) {
     const item = queue.shift();
+    if (item.started) item.job.onAbort?.();
     try { item?.reject?.(err); } catch (_) {}
   }
 }
@@ -342,6 +368,7 @@ export function createPortTerminalManager(deps = {}) {
   const shuttlesPublic = new Map();
   /** @type {Map<string, object>} padId ("C1"|"C2"|"C3") -> promoted container metadata */
   const promotedPadContainers = new Map();
+  const padsInTransfer = new Set();
   /** @type {Map<number, object>} guid >>> 0 -> server DeployableKind 23..29 record */
   const serverDeployables = new Map();
 
@@ -496,6 +523,7 @@ export function createPortTerminalManager(deps = {}) {
     const pid = String(padId || "C1").toUpperCase();
     const pad = layout.warehouseDropPads[pid];
     if (!pad) throw new RangeError(`Unknown warehouse drop pad: ${padId} (expected C1, C2, or C3)`);
+    if (padsInTransfer.has(pid)) throw new Error(`Warehouse pad ${pid} reserved by side lift`);
 
     // Demote any previous promoted container on this pad cleanly
     if (promotedPadContainers.has(pid)) {
@@ -540,6 +568,8 @@ export function createPortTerminalManager(deps = {}) {
       liveryId,
       serialNumber,
       bic,
+      reefer: Boolean(containerMeta.reefer),
+      weightTonnes: containerMeta.weightTonnes,
       pos,
       heading: pad.heading ?? 0.0,
       entry,
@@ -574,8 +604,70 @@ export function createPortTerminalManager(deps = {}) {
       liveryId: rec.liveryId,
       serialNumber: rec.serialNumber,
       bic: rec.bic,
+      reefer: rec.reefer,
+      weightTonnes: rec.weightTonnes,
       slots: latestSlots,
     };
+  }
+
+  function transferAtPad(shuttle, padId, loading) {
+    const rec = shuttleEntries.get(shuttle.id);
+    const state = rec.state;
+    const pose = shuttlePadPose(layout.warehouseDropPads[padId]);
+    if (rec.queue.length || rec.lifted || state.sideLift || padsInTransfer.has(padId)) {
+      throw new Error(`Warehouse transfer at ${padId} is busy`);
+    }
+    if (Math.hypot(state.x - pose.x, state.y - pose.y) > 0.05 || Math.cos(state.heading - pose.heading) < 0.9999) {
+      throw new Error(`Shuttle not aligned with ${padId}`);
+    }
+    const original = promotedPadContainers.get(padId);
+    if (loading ? !original || state.cargo : original || !state.cargo) {
+      throw new Error(`Warehouse cargo changed at ${padId}`);
+    }
+    const cargo = loading ? pickupFromWarehousePad(padId) : state.cargo;
+    padsInTransfer.add(padId);
+    state.cargo = cargo;
+    state.sideLift = sampleSideLift(loading ? 1 : 0);
+    // Promise continuations run between simulation ticks. Keep the visible
+    // container at its last position when ownership changes on that frame.
+    rec.model?.update?.({ ...state, timeSec: simTimeSec });
+    function release() {
+      padsInTransfer.delete(padId);
+      state.sideLift = null;
+      state.status = "IDLE";
+    }
+    return new Promise((resolve, reject) => {
+      let elapsed = 0;
+      const job = {
+        type: "sideLift",
+        advance(dt) {
+          elapsed += dt;
+          const t = Math.min(elapsed / SHUTTLE_SPECS.sideLiftSec, 1);
+          sampleSideLift(loading ? 1 - t : t, state.sideLift);
+          state.status = "TRANSFERRING";
+          if (t < 1) return false;
+          release();
+          if (loading) resolve(cargo);
+          else {
+            const pad = deliverToWarehousePad(padId, { ...cargo, doorProgress: 1 });
+            state.cargo = null;
+            resolve(pad);
+          }
+          return true;
+        },
+        onAbort() {
+          release();
+          if (loading) {
+            deliverToWarehousePad(padId, { ...cargo, doorProgress: original.entry?.currentDoorProgress });
+            state.cargo = null;
+          }
+          rec.model?.update?.({ ...state, timeSec: simTimeSec });
+        },
+      };
+      // The load is already attached at t=0, even if cancellation happens
+      // before the first simulated step.
+      rec.queue.push({ job, reject, started: true });
+    });
   }
 
   function clearWarehousePads() {
@@ -618,10 +710,22 @@ export function createPortTerminalManager(deps = {}) {
   function findMooredShipAtBerth(berthId) {
     if (!shipManager || typeof shipManager.list !== "function") return null;
     const all = shipManager.list();
-    return all.find((s) => s.moored && s.mooredBerthId === berthId) || all.find((s) => s.moored) || null;
+    return all.find((s) => s.moored && s.mooredBerthId === berthId) || null;
+  }
+
+  function selectShipAndCrane(requestedId) {
+    const shipId = requestedId || findMooredShipAtBerth("B1")?.id || findMooredShipAtBerth("B2")?.id;
+    const ship = shipId && shipManager?.get?.(shipId);
+    const crane = ship?.state.moored && [...stsPublic.values()].find(sts => sts.berthId === ship.state.mooredBerthId);
+    if (!crane) throw new Error("Cargo transfer requires a moored ship");
+    return { shipId, ship, crane, laneId: `quay_lane_${crane.berthId.toLowerCase()}` };
   }
 
   function makeStsPublicHandle(rec) {
+    function atBerth(ship) {
+      return ship.state.moored && ship.state.mooredBerthId === rec.state.berthId &&
+        shipManager.get(ship.id)?.cargo === ship.cargo;
+    }
     function enqueue(job) {
       if (!built || disposed) return Promise.reject(new Error("Terminal not built or disposed"));
       return new Promise((resolve, reject) => {
@@ -637,7 +741,7 @@ export function createPortTerminalManager(deps = {}) {
           const found = findMooredShipAtBerth(rec.state.berthId);
           return found ? shipManager?.get?.(found.id) : null;
         })();
-      if (!shipSnap) {
+      if (!shipSnap || !atBerth(shipSnap)) {
         return Promise.reject(new Error(`STS ${rec.id}: no moored ship found for discharge`));
       }
 
@@ -666,9 +770,12 @@ export function createPortTerminalManager(deps = {}) {
 
       const spec = resolvePortContainerSpec(slotEntry.wcid);
       const shuttle = opts.shuttleId ? shuttleEntries.get(opts.shuttleId) : null;
+      if (opts.shuttleId && !shuttle) return Promise.reject(new Error(`Unknown shuttle ${opts.shuttleId}`));
+      if (shuttle?.lifted) return Promise.reject(new Error(`Shuttle ${shuttle.id} reserved by crane`));
       const laneLocalY = QUAY_SPECS.portalLaneLocalYs[1]; // -13.0 m (main portal transfer lane)
-      const apronY = fin(opts.apronY) ? opts.apronY : (shuttle ? shuttle.state.y : layout.origin[1] + laneLocalY);
-      const apronX = fin(opts.apronX) ? opts.apronX : (shuttle ? shuttle.state.x : slotWorld.top[0]);
+      const deck = shuttle && shuttleDeckCenter(shuttle.state);
+      const apronY = fin(opts.apronY) ? opts.apronY : (deck?.y ?? layout.origin[1] + laneLocalY);
+      const apronX = fin(opts.apronX) ? opts.apronX : (deck?.x ?? slotWorld.top[0]);
       const apronZ = layout.bounds.quayDeckZ + (shuttle ? SHUTTLE_SPECS.deckZ : 0.0) + spec.extH;
 
       const containerMeta = {
@@ -678,9 +785,11 @@ export function createPortTerminalManager(deps = {}) {
         liveryId: slotEntry.liveryId,
         bic: slotEntry.bic,
         reefer: slotEntry.reefer,
+        weightTonnes: slotEntry.weightTonnes,
         slots: Array.isArray(slotEntry.slots) ? slotEntry.slots.map((s) => ({ ...s })) : [],
       };
 
+      let lifted = null;
       return enqueue({
         type: "shipToApron",
         shipId: shipSnap.id,
@@ -692,12 +801,23 @@ export function createPortTerminalManager(deps = {}) {
         placePos: [apronX, apronY, apronZ],
         container: containerMeta,
         onPicked() {
-          shipManager.unloadContainer(shipSnap.id, bay, row, tier);
+          requireFreeDeck(shuttle);
+          if (!atBerth(shipSnap)) throw new Error("Ship left berth before discharge");
+          const discharge = shipManager.unloadContainer(shipSnap.id, bay, row, tier, slotEntry);
+          if (!discharge.ok) throw new Error(discharge.reason);
+          lifted = discharge.entry;
         },
         onPlaced() {
-          if (shuttle) {
-            shuttle.state.cargo = { ...containerMeta };
-          }
+          requireFreeDeck(shuttle);
+          if (!shipManager.finishDischarge(shipSnap.id, lifted)) throw new Error("Missing ship lift");
+          if (shuttle) shuttle.state.cargo = { ...containerMeta };
+          lifted = null;
+        },
+        onAbort() {
+          if (lifted) shipManager.finishDischarge(shipSnap.id, lifted, true);
+          lifted = null;
+          rec.state.carriedContainer = null;
+          rec.state.phase = STS_PHASE.IDLE;
         },
       });
     }
@@ -710,14 +830,21 @@ export function createPortTerminalManager(deps = {}) {
           const found = findMooredShipAtBerth(rec.state.berthId);
           return found ? shipManager?.get?.(found.id) : null;
         })();
-      if (!shipSnap) {
+      if (!shipSnap || !atBerth(shipSnap)) {
         return Promise.reject(new Error(`STS ${rec.id}: no moored ship found for loading`));
       }
 
       const shuttle = opts.shuttleId ? shuttleEntries.get(opts.shuttleId) : null;
-      const containerMeta = opts.container || shuttle?.state?.cargo;
+      if (opts.shuttleId && !shuttle) return Promise.reject(new Error(`Unknown shuttle ${opts.shuttleId}`));
+      const containerMeta = shuttle ? shuttle.state.cargo : opts.container;
+      if (shuttle && opts.container && opts.container.bic !== containerMeta?.bic) {
+        return Promise.reject(new Error("Shuttle cargo does not match lift"));
+      }
       if (!containerMeta) {
         return Promise.reject(new Error(`STS ${rec.id}: no container supplied for apron-to-ship load`));
+      }
+      if (shipSnap.cargo.hasBic(containerMeta.bic)) {
+        return Promise.reject(new Error(`Container ${containerMeta.bic} already aboard`));
       }
       const spec = resolvePortContainerSpec(containerMeta);
 
@@ -738,10 +865,12 @@ export function createPortTerminalManager(deps = {}) {
       }
 
       const laneLocalY = QUAY_SPECS.portalLaneLocalYs[1];
-      const pickX = fin(opts.pickX) ? opts.pickX : (shuttle ? shuttle.state.x : slotWorld.top[0]);
-      const pickY = fin(opts.pickY) ? opts.pickY : (shuttle ? shuttle.state.y : layout.origin[1] + laneLocalY);
+      const deck = shuttle && shuttleDeckCenter(shuttle.state);
+      const pickX = fin(opts.pickX) ? opts.pickX : (deck?.x ?? slotWorld.top[0]);
+      const pickY = fin(opts.pickY) ? opts.pickY : (deck?.y ?? layout.origin[1] + laneLocalY);
       const pickZ = layout.bounds.quayDeckZ + (shuttle ? SHUTTLE_SPECS.deckZ : 0.0) + spec.extH;
 
+      let finishLift;
       return enqueue({
         type: "apronToShip",
         shipId: shipSnap.id,
@@ -753,10 +882,19 @@ export function createPortTerminalManager(deps = {}) {
         placePos: slotWorld.top,
         container: { ...containerMeta, wcid: spec.wcid, kind: spec.kind, sizeFt: spec.sizeFt },
         onPicked() {
-          if (shuttle) shuttle.state.cargo = null;
+          if (!atBerth(shipSnap)) throw new Error("Ship left berth before loading");
+          if (shuttle) finishLift = liftFromShuttle(shuttle, containerMeta);
         },
         onPlaced() {
-          shipManager.loadContainer(shipSnap.id, bay, row, tier, containerMeta);
+          if (!atBerth(shipSnap)) throw new Error("Ship left berth before placement");
+          const load = shipManager.loadContainer(shipSnap.id, bay, row, tier, containerMeta);
+          if (!load.ok) throw new Error(load.reason);
+          finishLift?.();
+        },
+        onAbort() {
+          finishLift?.(true);
+          rec.state.carriedContainer = null;
+          rec.state.phase = STS_PHASE.IDLE;
         },
       });
     }
@@ -805,8 +943,12 @@ export function createPortTerminalManager(deps = {}) {
       const block = layout.blocks[blockId];
       if (!block) return Promise.reject(new Error(`YardCrane ${rec.id}: unknown block ${blockId}`));
       const shuttle = opts.shuttleId ? shuttleEntries.get(opts.shuttleId) : null;
-      const containerMeta = opts.container || shuttle?.state?.cargo;
+      if (opts.shuttleId && !shuttle) return Promise.reject(new Error(`Unknown shuttle ${opts.shuttleId}`));
+      const containerMeta = shuttle ? shuttle.state.cargo : opts.container;
       if (!containerMeta) return Promise.reject(new Error(`YardCrane ${rec.id}: no container supplied`));
+      if (shuttle && opts.container && opts.container.bic !== containerMeta.bic) {
+        return Promise.reject(new Error("Shuttle cargo does not match lift"));
+      }
       const spec = resolvePortContainerSpec(containerMeta);
 
       let bay = opts.bay;
@@ -814,6 +956,8 @@ export function createPortTerminalManager(deps = {}) {
       let tier = opts.tier;
       let pose;
       if (Number.isInteger(bay) && Number.isInteger(row) && Number.isInteger(tier)) {
+        const check = yardStore.checkPlacement(blockId, bay, row, tier, spec.wcid, containerMeta.bic);
+        if (!check.ok) return Promise.reject(new Error(check.reason));
         pose = computeYardSlotWorldPose(blockId, bay, row, tier, spec.wcid, (b, r, t) => yardStore.get(blockId, b, r, t), layout.origin);
       } else {
         const free = yardStore.findFreeSlot(blockId, spec.wcid);
@@ -824,9 +968,10 @@ export function createPortTerminalManager(deps = {}) {
         pose = free.pose;
       }
 
-      const pickX = fin(opts.ttlX) ? opts.ttlX : (shuttle ? shuttle.state.x : pose.x);
+      const pickX = fin(opts.ttlX) ? opts.ttlX : (shuttle ? shuttleDeckCenter(shuttle.state).x : pose.x);
       const pickY = block.ttlY;
       const pickZ = layout.bounds.yardZ + SHUTTLE_SPECS.deckZ + spec.extH;
+      let finishLift;
 
       return enqueue({
         type: "ttlToYard",
@@ -838,10 +983,19 @@ export function createPortTerminalManager(deps = {}) {
         placePos: [pose.x, pose.y, pose.z + spec.extH],
         container: { ...containerMeta, wcid: spec.wcid, kind: spec.kind, sizeFt: spec.sizeFt },
         onPicked() {
-          if (shuttle) shuttle.state.cargo = null;
+          const check = yardStore.checkPlacement(blockId, bay, row, tier, spec.wcid, containerMeta.bic);
+          if (!check.ok) throw new Error(check.reason);
+          if (shuttle) finishLift = liftFromShuttle(shuttle, containerMeta);
         },
         onPlaced() {
-          yard.place(blockId, bay, row, tier, containerMeta);
+          const res = yard.place(blockId, bay, row, tier, containerMeta);
+          if (!res.ok) throw new Error(res.reason);
+          finishLift?.();
+        },
+        onAbort() {
+          finishLift?.(true);
+          rec.state.carriedContainer = null;
+          rec.state.phase = YARD_CRANE_PHASE.IDLE;
         },
       });
     }
@@ -852,6 +1006,9 @@ export function createPortTerminalManager(deps = {}) {
       const block = layout.blocks[blockId];
       if (!block) return Promise.reject(new Error(`YardCrane ${rec.id}: unknown block ${blockId}`));
       const shuttle = opts.shuttleId ? shuttleEntries.get(opts.shuttleId) : null;
+      if (opts.shuttleId && !shuttle) return Promise.reject(new Error(`Unknown shuttle ${opts.shuttleId}`));
+      if (shuttle?.lifted) return Promise.reject(new Error(`Shuttle ${shuttle.id} reserved by crane`));
+      if (shuttle?.state.cargo) return Promise.reject(new Error("Destination shuttle already loaded"));
 
       let entry = null;
       if (Number.isInteger(opts.bay) && Number.isInteger(opts.row) && Number.isInteger(opts.tier)) {
@@ -860,8 +1017,12 @@ export function createPortTerminalManager(deps = {}) {
         entry = yardStore.findTopContainer(blockId);
       }
       if (!entry) return Promise.reject(new Error(`YardCrane ${rec.id}: no removable container in block ${blockId}`));
+      if (yardStore.hasContainerAbove(blockId, entry.bay, entry.row, entry.tier)) {
+        return Promise.reject(new Error(`Cannot remove ${entry.key}: container stacked above`));
+      }
+      let lifted = false;
 
-      const placeX = fin(opts.ttlX) ? opts.ttlX : (shuttle ? shuttle.state.x : entry.x);
+      const placeX = fin(opts.ttlX) ? opts.ttlX : (shuttle ? shuttleDeckCenter(shuttle.state).x : entry.x);
       const placeY = block.ttlY;
       const placeZ = layout.bounds.yardZ + SHUTTLE_SPECS.deckZ + entry.extH;
       const snapshot = {
@@ -871,6 +1032,7 @@ export function createPortTerminalManager(deps = {}) {
         liveryId: entry.liveryId,
         bic: entry.bic,
         reefer: entry.reefer,
+        weightTonnes: entry.weightTonnes,
         slots: Array.isArray(entry.slots) ? entry.slots.map((s) => ({ ...s })) : [],
       };
 
@@ -884,10 +1046,22 @@ export function createPortTerminalManager(deps = {}) {
         placePos: [placeX, placeY, placeZ],
         container: snapshot,
         onPicked() {
-          yard.remove(blockId, entry.bay, entry.row, entry.tier);
+          requireFreeDeck(shuttle);
+          yardStore.lift(entry);
+          lifted = true;
+          syncYardPool();
         },
         onPlaced() {
+          requireFreeDeck(shuttle);
+          if (!lifted || !yardStore.finishLift(entry)) throw new Error("Missing yard lift");
+          lifted = false;
           if (shuttle) shuttle.state.cargo = { ...snapshot };
+        },
+        onAbort() {
+          if (lifted && yardStore.finishLift(entry, true)) syncYardPool();
+          lifted = false;
+          rec.state.carriedContainer = null;
+          rec.state.phase = YARD_CRANE_PHASE.IDLE;
         },
       });
     }
@@ -932,13 +1106,41 @@ export function createPortTerminalManager(deps = {}) {
       if (!built || !layout) return Promise.reject(new Error("Terminal not built"));
       const startNode = findNearestRoadNode(rec.state.x, rec.state.y);
       if (!startNode) return Promise.reject(new Error("Road graph empty"));
-      const path = findRoadPath(layout.graph, startNode.id, goalNodeId);
-      if (path.length === 0) return Promise.reject(new Error(`No road path from ${startNode.id} to ${goalNodeId}`));
+      const stops = opts.sideLoadPad && startNode.id === "marshal_w" ? ["ramp_bot_mid"] : opts.via ?? [];
+      const path = [];
+      let from = startNode.id;
+      for (const to of [...stops, goalNodeId]) {
+        const leg = findRoadPath(layout.graph, from, to);
+        if (!leg.length) return Promise.reject(new Error(`No road path from ${from} to ${to}`));
+        // After crossing the apron the first marker on the straight
+        // is inside our turning circle. Aim farther down the same lane.
+        if (path.length) {
+          leg.shift();
+          if (from === "ramp_bot_mid" && leg[0]?.id === "marshal_mid" && leg[1]?.id === "yard_n_mid") leg.shift();
+        }
+        path.push(...leg);
+        from = to;
+      }
+      // A parked shuttle is beside the pad. Never drive through a ground
+      // container to get back onto the centreline of the first road.
+      if (path.length > 1 && startNode.id.startsWith("wh_pad_")) path.shift();
+      const pad = layout.warehouseDropPads[opts.sideLoadPad];
+      if (pad) stagePadApproach(path, rec.state, pad);
+      else if (opts.reverseFinal && path.length > 1) {
+        const turn = path[path.length - 2];
+        const sx = Math.sin(opts.finalHeading), sy = Math.cos(opts.finalHeading);
+        path.splice(-1, 0, { x: turn.x + 18 * sx, y: turn.y + 18 * sy });
+        if (opts.stageBeforeM > 0) {
+          const goal = path[path.length - 1];
+          path[path.length - 1] = { x: goal.x + opts.stageBeforeM * sx, y: goal.y + opts.stageBeforeM * sy };
+        }
+      }
       return enqueue({
         type: "drive",
         waypoints: path,
-        finalHeading: opts.finalHeading,
-        goalTolM: opts.goalTolM ?? 0.75,
+        reverseFinal: !!pad || !!opts.reverseFinal,
+        finalHeading: pad?.heading ?? opts.finalHeading,
+        goalTolM: opts.goalTolM ?? (pad || opts.reverseFinal ? 0.22 : 0.75),
         onArrive: opts.onArrive || null,
       });
     }
@@ -951,6 +1153,7 @@ export function createPortTerminalManager(deps = {}) {
       return enqueue({
         type: "drive",
         waypoints: norm,
+        reverseFinal: !!opts.reverseFinal,
         finalHeading: opts.finalHeading,
         goalTolM: opts.goalTolM ?? 0.75,
         onArrive: opts.onArrive || null,
@@ -965,11 +1168,14 @@ export function createPortTerminalManager(deps = {}) {
       enqueue,
       driveToNode,
       drivePath,
+      get reservedForLift() { return !!(rec.lifted || rec.state.sideLift); },
       setCargo(cargo) {
+        if (rec.lifted || rec.state.sideLift) throw new Error(`Shuttle ${rec.id} reserved by crane`);
         rec.state.cargo = cargo ? { ...cargo } : null;
         rec.model?.update?.({ ...rec.state, timeSec: simTimeSec });
       },
       setPoseImmediate(pose = {}) {
+        if (rec.lifted || rec.state.sideLift) throw new Error(`Shuttle ${rec.id} reserved by crane`);
         if (fin(pose.x)) rec.state.x = pose.x;
         if (fin(pose.y)) rec.state.y = pose.y;
         if (fin(pose.heading)) rec.state.heading = pose.heading;
@@ -1067,7 +1273,7 @@ export function createPortTerminalManager(deps = {}) {
         origin: layout.origin,
         x: startN.x,
         y: startN.y,
-        heading: Math.PI * 0.5,
+        heading: def.heading ?? Math.PI * 0.5,
       });
       let model = null;
       if (THREE && rootGroup) {
@@ -1085,6 +1291,7 @@ export function createPortTerminalManager(deps = {}) {
     }
     syncYardPool();
 
+    setPavingBounds(terminalRoot?.parent, "terminal", layout.bounds);
     built = true;
     for (const rec of [...serverDeployables.values()]) {
       onDeployableState({ ...rec, deployable: rec.guid }, [rec.x, rec.y, rec.z]);
@@ -1104,6 +1311,7 @@ export function createPortTerminalManager(deps = {}) {
   }
 
   function clearTerminal() {
+    setPavingBounds(terminalRoot?.parent, "terminal", null);
     stopScenarios();
     clearWarehousePads();
     clearServerDeployables();
@@ -1174,61 +1382,145 @@ export function createPortTerminalManager(deps = {}) {
     const promise = new Promise((res, rej) => { resolveSc = res; rejectSc = rej; });
     const sc = { name: String(name), stopped: false, resolve: resolveSc, reject: rejectSc };
     activeScenario = sc;
+    // Published only at handoffs. The bridge HUD can read this without
+    // allocating a full port snapshot or walking the yard on every frame.
+    const stage = (shipId, padId, step, total, label, subject, requiresShip = false) => {
+      const holdsBerth = requiresShip || sc.name === "port-outbound-to-ship";
+      sc.transfer = { shipId, padId, step, total, label, subjectId: subject.id, holdsBerth };
+    };
 
     const runAsync = async () => {
       try {
         if (sc.name === "port-import-to-warehouse") {
-          const sts1 = stsPublic.get("STS-1");
+          const { shipId, ship, crane, laneId } = selectShipAndCrane(opts.shipId);
           const rmg1 = yardCranesPublic.get("RMG-1");
-          const tt1 = shuttlesPublic.get("TT-1");
-          const tt3 = shuttlesPublic.get("TT-3");
-          const padId = opts.padId || "C1";
+          // Reuse the tractor already at the quay after an export. Sending
+          // the other tractor to the same lane creates a head-on standoff.
+          const first = shuttlesPublic.get("TT-1"), second = shuttlesPublic.get("TT-3");
+          const apron = first.state.y >= second.state.y ? first : second;
+          const delivery = apron === first ? second : first;
+          const receivingBay = layout.graph.nodes.find(n => n.id === "ttl_A1_mid");
+          const crossroad = layout.graph.nodes.find(n => n.id === "yard_n_mid");
+          const waitingBay = layout.graph.nodes.find(n => n.id === "marshal_w");
+          const rampFoot = layout.graph.nodes.find(n => n.id === "ramp_bot_mid");
+          const padId = String(opts.padId || "C1").toUpperCase();
+          if (!layout.warehouseDropPads[padId]) throw new Error(`Unknown warehouse drop pad: ${padId}`);
+          if (promotedPadContainers.has(padId)) throw new Error(`Warehouse drop pad ${padId} already occupied`);
+          if (apron.state.cargo || delivery.state.cargo) throw new Error("Import shuttles already carrying cargo");
+          const pad = layout.warehouseDropPads[padId];
+          const box = [opts.bay, opts.row, opts.tier].every(Number.isInteger)
+            ? ship.cargo.get(opts.bay, opts.row, opts.tier)
+            : ship.cargo.findNextDischargeable(opts.preferredBay ?? null, pad.wcid);
+          if (!box) throw new Error(`No accessible container for ${padId} (${pad.containerKind})`);
 
-          // 1. Position TT-1 under STS-1 portal & discharge container from ship at Berth 1
-          await tt1.driveToNode("quay_lane_b1", { finalHeading: Math.PI * 0.5 });
+          // 1. Meet the ship at its own berth before starting discharge.
+          stage(shipId, padId, 1, 7, "To berth", apron, true);
+          // The waiting bay faces the west ramp. Take it to the quay
+          // instead of turning through the end stack at A1.
+          const start = findNearestRoadNode(apron.state.x, apron.state.y);
+          const onLane = start.id === "quay_lane_b1" || start.id === "quay_lane_b2";
+          const westbound = onLane && Math.sin(apron.state.heading) < 0;
+          const heading = Math.PI * (westbound ? 1.5 : 0.5);
+          if (onLane && start.id !== laneId) {
+            // After loading the other ship, keep the chassis parallel
+            // to both sets of rails. A U-turn here hits the crane sill.
+            const lane = layout.graph.nodes.find(n => n.id === laneId);
+            await apron.drivePath([lane], {
+              reverseFinal: (lane.x - start.x) * Math.sin(heading) < 0, finalHeading: heading,
+            });
+          } else {
+            await apron.driveToNode(laneId, {
+              via: start === waitingBay ? ["quay_w"] : null, finalHeading: heading,
+            });
+          }
           if (sc.stopped) return;
-          const discharged = await sts1.transferShipToApron({
-            shipId: opts.shipId,
-            shuttleId: "TT-1",
-            bay: opts.bay,
-            row: opts.row,
-            tier: opts.tier,
+          if (shipManager.get(shipId)?.cargo?.get(box.bay, box.row, box.tier) !== box) {
+            throw new Error("Ship cargo changed before discharge");
+          }
+          stage(shipId, padId, 2, 7, "Unloading", crane, true);
+          const restage = Math.hypot(delivery.state.x - waitingBay.x, delivery.state.y - waitingBay.y) < 1;
+          const stagingGap = SHUTTLE_SPECS.slowDistM + 4;
+          const discharged = await crane.transferShipToApron({
+            shipId, shuttleId: apron.id, bay: box.bay, row: box.row, tier: box.tier,
           });
           if (sc.stopped) return;
 
-          // 2. Drive TT-1 down the 4.76 deg quay approach ramp to Block A1 TTL
-          await tt1.driveToNode("ttl_A1_mid", { finalHeading: Math.PI * 0.5 });
+          // 2. Drive the loaded tractor down the 4.76 deg quay approach ramp to Block A1 TTL
+          const inbound = apron.state.cargo;
+          stage(shipId, padId, 3, 7, "To yard", apron);
+          // A tractor returning from an export at B1 still points west.
+          // Back clear of the sill before turning south at the centre ramp.
+          if (westbound && crane.berthId === "B1") {
+            await apron.drivePath([layout.graph.nodes.find(n => n.id === "quay_mid")], {
+              reverseFinal: true, finalHeading: Math.PI * 1.5,
+            });
+            if (sc.stopped) return;
+          }
+          // Eastbound from B2 the shortest road doubles back through
+          // the waterside sill. Clear the portal and take the east ramp.
+          await apron.driveToNode("ttl_A1_mid", {
+            via: [crane.berthId === "B2" && !westbound ? "yard_n_e" : "yard_n_mid"],
+            finalHeading: Math.PI * 1.5,
+          });
           if (sc.stopped) return;
+          if (!inbound || inbound.bic !== discharged.container.bic || apron.state.cargo !== inbound) {
+            throw new Error("Shuttle cargo changed before yard placement");
+          }
 
-          // 3. RMG-1 lifts discharged container off TT-1 into ISO 9711 yard stack A1
-          const stacked = await rmg1.transferTtlToYard({ blockId: "A1", shuttleId: "TT-1" });
-          if (sc.stopped) return;
-
-          // 4. TT-1 clears Block A1 TTL while TT-3 arrives; RMG-1 removes the exact stacked box
-          //    from Block A1 onto TT-3 (conserving BIC — zero duplication in A1!), then TT-3
-          //    delivers it onto Warehouse Zone A Drop Pad C1 (promoted to __vehicles.containers!)
-          await Promise.all([
-            tt1.driveToNode("yard_n_w", { finalHeading: Math.PI * 1.5 }),
-            tt3.driveToNode("ttl_A1_mid", { finalHeading: Math.PI * 0.5 }),
+          // 3. RMG-1 lifts discharged container off the chassis into ISO 9711 yard stack A1
+          stage(shipId, padId, 4, 7, "Stacking", rmg1);
+          // Reverse the receiving tractor down the approach while the
+          // gantry is stacking. Stop outside the fleet's slow-down radius.
+          // On alternating trips the receiving tractor waits at the west
+          // ramp. Approach along the empty apron, just beyond the traffic
+          // stop radius north of the occupied lane, then reverse into A1.
+          const backIn = { finalHeading: Math.PI * 0.5, reverseFinal: true, goalTolM: 0.22 };
+          const [stacked] = await Promise.all([
+            rmg1.transferTtlToYard({ blockId: "A1", shuttleId: apron.id }),
+            restage
+              ? delivery.drivePath([
+                { x: receivingBay.x, y: rampFoot.y },
+                { x: receivingBay.x + 50, y: rampFoot.y },
+                { x: crossroad.x - 18, y: receivingBay.y },
+                { x: receivingBay.x + stagingGap, y: receivingBay.y },
+              ], backIn)
+              : delivery.driveToNode(receivingBay.id, { ...backIn, stageBeforeM: stagingGap }),
           ]);
           if (sc.stopped) return;
-          const pickedFromYard = await rmg1.transferYardToTtl({
+          const stored = yardStore.get("A1", stacked.bay, stacked.row, stacked.tier);
+
+          // 4. Clear the lane, collect the exact box and deliver it to the pad.
+          stage(shipId, padId, 5, 7, "Handoff", delivery);
+          await Promise.all([
+            // Begin turning before the nose reaches the western boundary.
+            apron.drivePath([{ x: waitingBay.x + 8, y: receivingBay.y }, waitingBay], { finalHeading: 0 }),
+            delivery.drivePath([receivingBay], backIn),
+          ]);
+          if (sc.stopped) return;
+          if (!stored || stored.bic !== inbound.bic || stored !== yardStore.get("A1", stacked.bay, stacked.row, stacked.tier)) {
+            throw new Error("Yard cargo changed before warehouse pickup");
+          }
+          stage(shipId, padId, 6, 7, "Retrieving", rmg1);
+          await rmg1.transferYardToTtl({
             blockId: "A1",
             bay: stacked?.bay,
             row: stacked?.row,
             tier: stacked?.tier,
-            shuttleId: "TT-3",
+            shuttleId: delivery.id,
           });
           if (sc.stopped) return;
 
-          await tt3.driveToNode(`wh_pad_${padId}`, { finalHeading: 0.0 });
+          const handoffMeta = delivery.state.cargo;
+          stage(shipId, padId, 7, 7, `To ${padId}`, delivery);
+          await delivery.driveToNode(`wh_pad_${padId}`, { sideLoadPad: padId });
           if (sc.stopped) return;
-          const handoffMeta = pickedFromYard?.container || tt3.state.cargo || discharged?.container;
-          tt3.setCargo(null);
-          const promoted = deliverToWarehousePad(padId, {
-            ...handoffMeta,
-            doorProgress: 1.0,
-          });
+          if (!handoffMeta || handoffMeta.bic !== inbound.bic || delivery.state.cargo !== handoffMeta) {
+            throw new Error("Shuttle cargo changed before warehouse delivery");
+          }
+          if (promotedPadContainers.has(padId)) throw new Error(`Warehouse drop pad ${padId} already occupied`);
+          stage(shipId, padId, 7, 7, "Lowering", delivery);
+          const promoted = await transferAtPad(delivery, padId, false);
+          if (sc.stopped) return;
 
           if (activeScenario === sc) activeScenario = null;
           resolveSc({
@@ -1236,25 +1528,85 @@ export function createPortTerminalManager(deps = {}) {
             name: sc.name,
             padId,
             promotedGuid: promoted.guid,
+            shipId,
+            craneId: crane.id,
             bic: promoted.bic,
             stackedSlot: stacked ? { blockId: stacked.blockId, bay: stacked.bay, row: stacked.row, tier: stacked.tier } : null,
           });
         } else if (sc.name === "port-outbound-to-ship") {
-          const padId = opts.padId || "C1";
-          const tt1 = shuttlesPublic.get("TT-1");
-          const sts1 = stsPublic.get("STS-1");
-          const picked = pickupFromWarehousePad(padId);
-          if (!picked) throw new Error(`No container on warehouse drop pad ${padId} for outbound pickup`);
-          tt1.setCargo(picked);
-          await tt1.driveToNode("quay_lane_b1", { finalHeading: Math.PI * 0.5 });
-          if (sc.stopped) return;
-          await sts1.transferApronToShip({ shipId: opts.shipId, shuttleId: "TT-1", container: picked });
-          if (sc.stopped) return;
-          if (opts.departShip && opts.shipId) {
-            shipManager?.commandDepart?.(opts.shipId);
+          const padId = String(opts.padId || "C1").toUpperCase();
+          const pad = promotedPadContainers.get(padId);
+          if (!pad) throw new Error(`No container on warehouse drop pad ${padId} for outbound pickup`);
+          const { shipId, ship, crane, laneId } = selectShipAndCrane(opts.shipId);
+          if (ship.cargo.hasBic(pad.bic)) throw new Error(`Container ${pad.bic} already aboard`);
+          if (!ship.cargo.findFreeDeckSlot(pad.wcid)) throw new Error("No free ship deck slot for outbound container");
+
+          // Reuse the shuttle that just delivered an import when it's still
+          // at the pad. Keep the live warehouse slots available until arrival.
+          let shuttle = null;
+          let nearest = Infinity;
+          for (const tt of shuttlesPublic.values()) {
+            if (tt.queueLength || tt.state.cargo || tt.reservedForLift) continue;
+            const distance = Math.hypot(tt.state.x - pad.pos[0], tt.state.y - pad.pos[1]);
+            if (distance < nearest) {
+              nearest = distance;
+              shuttle = tt;
+            }
           }
+          if (!shuttle) throw new Error("No empty shuttle available for outbound pickup");
+          // Clear a parked tractor before the two vehicles meet nose to
+          // nose. Once inside the stop radius neither has room to turn.
+          const lane = layout.graph.nodes.find((n) => n.id === laneId);
+          const parked = [...shuttlesPublic.values()].find((tt) =>
+            tt !== shuttle && Math.hypot(tt.state.x - lane.x, tt.state.y - lane.y) < reservationGrid.stopDistM);
+          if (parked && (parked.state.cargo || parked.queueLength || parked.reservedForLift)) throw new Error(`Transfer lane at ${crane.berthId} is busy`);
+          // On consecutive exports, send the same empty chassis back
+          // for the next box. Parking the whole fleet along one rail
+          // blocks the next loaded departure, even after the queue ends.
+          const holdingDistance = 2 * reservationGrid.slowDistM;
+          const returning = parked && nearest > holdingDistance;
+          if (returning) shuttle = parked;
+          stage(shipId, padId, 1, 3, `To ${padId}`, shuttle);
+          if (returning && crane.berthId === "B1" && Math.sin(shuttle.state.heading) < 0) {
+            await shuttle.drivePath([layout.graph.nodes.find(n => n.id === "quay_mid")], {
+              reverseFinal: true, finalHeading: Math.PI * 1.5,
+            });
+            if (sc.stopped) return;
+          }
+          await Promise.all([
+            shuttle.driveToNode(`wh_pad_${padId}`, {
+              sideLoadPad: padId, via: returning && crane.berthId === "B2" ? ["yard_n_e", "yard_n_mid"] : null,
+            }),
+            parked && !returning && parked.drivePath([{
+              x: lane.x + (crane.berthId === "B1" ? -holdingDistance : holdingDistance), y: lane.y,
+            }], { reverseFinal: crane.berthId === "B1" && Math.sin(parked.state.heading) > 0 }),
+          ]);
+          if (sc.stopped) return;
+          if (promotedPadContainers.get(padId) !== pad || shuttle.state.cargo || shuttle.reservedForLift) {
+            throw new Error(`Outbound cargo changed before pickup at ${padId}`);
+          }
+          if (!ship.state.moored || ship.state.mooredBerthId !== crane.berthId) {
+            throw new Error("Ship left berth before outbound pickup");
+          }
+          stage(shipId, padId, 1, 3, "Lifting", shuttle);
+          const picked = await transferAtPad(shuttle, padId, true);
+          if (sc.stopped) return;
+          const outbound = shuttle.state.cargo;
+          stage(shipId, padId, 2, 3, "To berth", shuttle);
+          await shuttle.driveToNode(laneId, { finalHeading: Math.PI * (crane.berthId === "B1" ? 1.5 : 0.5) });
+          if (sc.stopped) return;
+          if (shuttle.state.cargo !== outbound) throw new Error("Shuttle cargo changed before outbound loading");
+          if (!ship.state.moored || ship.state.mooredBerthId !== crane.berthId) {
+            throw new Error("Ship left berth before outbound loading");
+          }
+          stage(shipId, padId, 3, 3, "Loading", crane);
+          await crane.transferApronToShip({ shipId, shuttleId: shuttle.id });
+          if (sc.stopped) return;
           if (activeScenario === sc) activeScenario = null;
-          resolveSc({ ok: true, name: sc.name, padId, loadedBic: picked.bic });
+          if (opts.departShip) {
+            shipManager.commandDepart(shipId);
+          }
+          resolveSc({ ok: true, name: sc.name, padId, shipId, craneId: crane.id, shuttleId: shuttle.id, loadedBic: picked.bic });
         } else {
           // "full-port-ops": parallel shuttle loop + yard crane move
           const rmg1 = yardCranesPublic.get("RMG-1");
@@ -1630,14 +1982,18 @@ export function createPortTerminalManager(deps = {}) {
           rec.state.phase = STS_PHASE.IDLE;
         }
         const res = stepStsTransferCycle(rec.state, cur.job, stepDt);
-        if (res.pickedEvent) {
-          try { cur.job.onPicked?.(); } catch (_) {}
-          portAudio?.playTwistlockClunk?.(rec.state.spreaderWorldPos, true);
+        try {
+          if (res.pickedEvent) cur.job.onPicked?.();
+          if (res.placedEvent) cur.job.onPlaced?.();
+        } catch (err) {
+          cur.job.onAbort?.();
+          rec.state.carriedContainer = null;
+          rec.state.phase = STS_PHASE.IDLE;
+          rec.queue.shift();
+          cur.reject(err);
+          continue;
         }
-        if (res.placedEvent) {
-          try { cur.job.onPlaced?.(); } catch (_) {}
-          portAudio?.playTwistlockClunk?.(rec.state.spreaderWorldPos, false);
-        }
+        if (res.pickedEvent || res.placedEvent) portAudio?.playTwistlockClunk?.(rec.state.spreaderWorldPos, res.pickedEvent);
         if (res.done) {
           rec.state.phase = STS_PHASE.IDLE;
           rec.queue.shift();
@@ -1672,14 +2028,18 @@ export function createPortTerminalManager(deps = {}) {
           rec.state.phase = YARD_CRANE_PHASE.IDLE;
         }
         const res = stepYardTransferCycle(rec.state, cur.job, stepDt);
-        if (res.pickedEvent) {
-          try { cur.job.onPicked?.(); } catch (_) {}
-          portAudio?.playTwistlockClunk?.(rec.state.spreaderWorldPos, true);
+        try {
+          if (res.pickedEvent) cur.job.onPicked?.();
+          if (res.placedEvent) cur.job.onPlaced?.();
+        } catch (err) {
+          cur.job.onAbort?.();
+          rec.state.carriedContainer = null;
+          rec.state.phase = YARD_CRANE_PHASE.IDLE;
+          rec.queue.shift();
+          cur.reject(err);
+          continue;
         }
-        if (res.placedEvent) {
-          try { cur.job.onPlaced?.(); } catch (_) {}
-          portAudio?.playTwistlockClunk?.(rec.state.spreaderWorldPos, false);
-        }
+        if (res.pickedEvent || res.placedEvent) portAudio?.playTwistlockClunk?.(rec.state.spreaderWorldPos, res.pickedEvent);
         if (res.done) {
           rec.state.phase = YARD_CRANE_PHASE.IDLE;
           rec.queue.shift();
@@ -1714,12 +2074,21 @@ export function createPortTerminalManager(deps = {}) {
 
     // 4. Step Autonomous Terminal Tractor Shuttles (TT-1..TT-3) with Reservation Grid
     for (const rec of shuttleEntries.values()) {
-      const cur = rec.queue[0];
-      if (cur) {
+      const cur = rec.lifted ? null : rec.queue[0];
+      if (cur?.job.type === "sideLift") {
+        try {
+          if (cur.job.advance(stepDt)) rec.queue.shift();
+        } catch (err) {
+          rec.queue.shift();
+          cur.job.onAbort();
+          cur.reject(err);
+        }
+      } else if (cur) {
         const res = stepShuttle(rec.state, cur.job.waypoints, stepDt, {
           origin: layout.origin,
           reservationGrid,
           waypointIndex: cur.waypointIndex,
+          reverseFinal: cur.job.reverseFinal,
           finalHeading: cur.job.finalHeading,
           goalTolM: cur.job.goalTolM,
         });
@@ -1733,7 +2102,7 @@ export function createPortTerminalManager(deps = {}) {
             const fx = Math.sin(rec.state.heading);
             const fy = Math.cos(rec.state.heading);
             for (const other of shuttleEntries.values()) {
-              if (other.id === rec.id || other.queue.length > 0) continue;
+              if (other.id === rec.id || other.queue.length > 0 || other.lifted || other.state.sideLift || other.state.cargo) continue;
               const dx = other.state.x - rec.state.x;
               const dy = other.state.y - rec.state.y;
               const d = Math.hypot(dx, dy);
@@ -1895,6 +2264,14 @@ export function createPortTerminalManager(deps = {}) {
     getQuayModel: () => quayModel,
     runScenario,
     stopScenarios,
+    get activeTransfer() { return activeScenario?.transfer ?? null; },
+    get busy() {
+      if (activeScenario) return true;
+      for (const rec of stsEntries.values()) if (rec.queue.length) return true;
+      for (const rec of yardCraneEntries.values()) if (rec.queue.length) return true;
+      for (const rec of shuttleEntries.values()) if (rec.queue.length) return true;
+      return false;
+    },
     getState,
     get stats() {
       return {

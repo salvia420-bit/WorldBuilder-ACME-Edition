@@ -218,6 +218,7 @@ console.log("-- D6 wiring ------------------------------------------------------
     /if \(a\.renderOrder !== b\.renderOrder\) return a\.renderOrder - b\.renderOrder;\s*if \(depthBandsLive && a\.__hbBand !== b\.__hbBand\) return a\.__hbBand - b\.__hbBand;\s*if \(a\.material\.id !== b\.material\.id\) \{\s*const pa = programKey/.test(dsp) &&
     /import \{ depthBandsLive \} from "\.\/depth_band_sort\.js";/.test(dsp));
   const ap = src("scene3d/atmosphere_pipeline.js");
+  check("composer leaves the parsed setting and live overrides alone", !ap.includes("__depthBandSort"));
   check("phase-only sort (?drawSortProgram=off arm): the same band key",
     /function punchPhaseOpaqueSort\(a, b\) \{[\s\S]{0,400}if \(a\.renderOrder !== b\.renderOrder\) return a\.renderOrder - b\.renderOrder;\s*if \(depthBandsLive && a\.__hbBand !== b\.__hbBand\) return a\.__hbBand - b\.__hbBand;\s*if \(a\.material\.id !== b\.material\.id\)/.test(ap) &&
     /import \{ depthBandsLive \} from "\.\/depth_band_sort\.js";/.test(ap));

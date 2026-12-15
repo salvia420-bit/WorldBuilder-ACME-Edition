@@ -374,6 +374,11 @@ export class LightningEffect {
     this.hemiFlashLight = new THREE.HemisphereLight(0xc8dcff, 0x28344c, 0);
     this.hemiFlashLight.name = 'weather-lightning-hemi-light';
     this.group.add(this.hemiFlashLight);
+    // Warmup sees both layers. A sealed dungeon draws only layer 1. Keep
+    // the same light counts so those draws can reuse the warmed programs.
+    // _applyActiveEnvelope zeros both lights indoors, even mid-strike.
+    this.strikeLight.layers.enable(1);
+    this.hemiFlashLight.layers.enable(1);
 
     if (this.scene && typeof this.scene.add === 'function') {
       this.scene.add(this.group);

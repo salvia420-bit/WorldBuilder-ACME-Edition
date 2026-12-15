@@ -93,6 +93,7 @@
 import * as THREE from "three";
 // ?swayShadow (2026-10-07): swaying trees cast swaying shadows.
 import { applySwayShadow } from "./sway_shadow.js";
+import { createRigShadowBatch } from "./rig_shadow_batch.js";
 
 const FLAG = (() => {
   try {
@@ -133,7 +134,7 @@ export function shadowCasterSortEnabled() {
   return SORT_FLAG;
 }
 
-const ctl = { off: false, sortOff: !SORT_FLAG, programStats: shadowProgramStatsFlag() };
+const ctl = { off: false, sortOff: !SORT_FLAG, programStats: shadowProgramStatsFlag(), rigOff: false };
 const stats = {
   walks: 0,        // rasters served from the candidate list
   passthrough: 0,  // rasters handed to three unchanged (off / type change)
@@ -158,6 +159,7 @@ const stats = {
   // shadows-restore-8 — ?csmOffscreenCasters (lighting.js stamps the roots).
   lastShadowOnly: 0, // shadow-only rig roots collected by the last raster
   shadowOnly: 0,     // cumulative
+  lastRigReduction: 0, // candidates combined, before per-light frustum culling
 };
 
 // renderer -> the shadow map its wrapper is on / its restore listener.
@@ -171,7 +173,9 @@ const _restoreHooks = new WeakMap();
 function collect(o, camLayers, vsm, out) {
   if (o.visible === false) return 1;
   if ((o.isMesh || o.isLine || o.isPoints) && (o.castShadow || (vsm && o.receiveShadow)) && o.layers.test(camLayers)) {
-    out.push(o);
+    // A grouped character can supply a single solid depth draw over
+    // the same geometry. Visibility, casting and layers still come from o.
+    out.push(o.hbSolidShadowMesh || o);
     // The walk already touches every caster each shadow pass: hand a
     // wind-swaying one its sway-aware depth material (once; sway_shadow.js).
     if (o.customDepthMaterial === undefined) applySwayShadow(o);
@@ -195,7 +199,7 @@ function collectSplit(o, camLayers, vsm, out, dynRoot, found) {
     return 1;
   }
   if ((o.isMesh || o.isLine || o.isPoints) && (o.castShadow || (vsm && o.receiveShadow)) && o.layers.test(camLayers)) {
-    out.push(o);
+    out.push(o.hbSolidShadowMesh || o);
     if (o.customDepthMaterial === undefined) applySwayShadow(o);
     return 1;
   }
@@ -406,6 +410,7 @@ function _hookRestore(renderer) {
     const sm = renderer.shadowMap;
     const old = _wrappedMap.get(renderer);
     if (!sm || sm === old || sm.__hbCasterList) return;
+    old?.__hbCasterList?.rigs?.clear();
     // lighting.js re-stamps it every gate tick; carried so the first restored
     // raster already has it.
     if (old && old.__hbShadowDynamicRoot && !sm.__hbShadowDynamicRoot) sm.__hbShadowDynamicRoot = old.__hbShadowDynamicRoot;
@@ -434,10 +439,17 @@ function _wrapShadowMap(renderer, sm, prevType) {
   root.matrixWorldAutoUpdate = false;
   root.children = list;
   let lastType = prevType;
+  const rigs = createRigShadowBatch();
+  function compactRigs(candidates, lights) {
+    stats.lastRigReduction = 0;
+    if (ctl.rigOff || (sm.type !== THREE.PCFShadowMap && sm.type !== THREE.BasicShadowMap)) return rigs.clear();
+    for (let i = 0; i < lights.length; ++i) if (!lights[i].isDirectionalLight) return rigs.clear();
+    stats.lastRigReduction = rigs.compact(candidates);
+  }
   // ?shadowStaticCache context: three's method, the two walkers, and three
   // stand-in roots (static + dynamic, static only, dynamic only).
   const cacheCtx = {
-    renderer, sm, orig, collect, collectSplit,
+    renderer, sm, orig, collect, collectSplit, compactRigs,
     roots: { full: standInRoot("shadow-caster-list-full"), stat: standInRoot("shadow-caster-list-static"), dyn: standInRoot("shadow-caster-list-dynamic") },
   };
   sm.render = function (lights, scene, camera) {
@@ -448,6 +460,8 @@ function _wrapShadowMap(renderer, sm, prevType) {
       return orig.call(this, lights, scene, camera);
     }
     if (ctl.off || !scene || !camera || !camera.layers || sm.type !== lastType) {
+      rigs.clear();
+      stats.lastRigReduction = 0;
       lastType = sm.type;
       stats.passthrough += 1;
       return orig.call(this, lights, scene, camera);
@@ -469,6 +483,7 @@ function _wrapShadowMap(renderer, sm, prevType) {
         visited = collect(scene, camera.layers, vsm, list);
         // shadows-restore-8 (?csmOffscreenCasters=on): shadow-only rigs.
         if (sm.__hbShadowOnlyRoots) collectShadowOnly(sm, scene, camera.layers, vsm, list);
+        compactRigs(list, lights);
         // shadows-restore-6: one run per depth-program kind.
         maybeSort(list, vsm);
       } catch (_) {
@@ -490,7 +505,7 @@ function _wrapShadowMap(renderer, sm, prevType) {
       if (endCount) endCount();
     }
   };
-  Object.defineProperty(sm, "__hbCasterList", { value: { orig, root }, configurable: true });
+  Object.defineProperty(sm, "__hbCasterList", { value: { orig, root, rigs }, configurable: true });
   if (typeof window !== "undefined") {
     try {
       window.__shadowCasterList = {
@@ -498,6 +513,8 @@ function _wrapShadowMap(renderer, sm, prevType) {
         stats,
         get off() { return ctl.off; },
         set off(v) { ctl.off = !!v; },
+        get rigOff() { return ctl.rigOff; },
+        set rigOff(v) { ctl.rigOff = !!v; },
         // shadows-restore-6: live A/B of the kind sort, and the opt-in
         // re-resolve counter (stats.programChanges / lastProgramChanges).
         sortEnabled: SORT_FLAG,
@@ -522,9 +539,11 @@ export function uninstallShadowCasterList(renderer) {
   const sm = renderer?.shadowMap;
   const saved = sm && sm.__hbCasterList;
   if (!saved) return;
+  saved.rigs.clear();
   sm.render = saved.orig;
   delete sm.__hbCasterList;
   ctl.off = false;
+  ctl.rigOff = false;
 }
 
 export function getShadowCasterListStats() {
@@ -943,6 +962,7 @@ export function shadowStaticCacheRender(ctx, smThis, lights, scene, camera) {
       // shadows-restore-8 (?csmOffscreenCasters=on): rigs hidden only for
       // being off the screen still cast (lighting.js stamps the roots).
       if (sm.__hbShadowOnlyRoots) collectShadowOnly(sm, scene, camLayers, false, _dynList);
+      ctx.compactRigs?.(_dynList, lights);
       maybeSort(_dynList, false);
     }
     sscStats.lastDynamic = _dynList.length;

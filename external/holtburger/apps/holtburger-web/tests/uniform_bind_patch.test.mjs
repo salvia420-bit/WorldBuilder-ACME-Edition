@@ -231,6 +231,47 @@ function firstDiff(a, b) {
 
 const binds = (c) => (c.bindTexture || 0) + (c.activeTexture || 0);
 
+// Alternate shared and separate planes on one program. Also change the
+// pairing between frames without requesting a shader recompile.
+function runTexchan(pin) {
+  const { renderer, gl, api } = makeRenderer({ pin });
+  const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera();
+  const mats = [], planes = [], box = new THREE.BoxGeometry();
+  const plane = () => {
+    const t = new THREE.DataTexture(new Uint8Array(32), 4, 4, THREE.RGFormat);
+    t.userData.__hbAoRoughness = true;
+    t.needsUpdate = true;
+    return t;
+  };
+  for (let i = 0; i < 12; i++) {
+    const ao = plane(), rg = plane();
+    planes.push(rg);
+    const m = new THREE.MeshStandardMaterial({ aoMap: ao, roughnessMap: ao, normalMap: dataTex(), metalnessMap: dataTex() });
+    mats.push(m);
+    const mesh = new THREE.Mesh(box, m);
+    mesh.position.z = -5;
+    scene.add(mesh);
+  }
+  const render = () => renderer.render(scene, camera);
+  render();
+  gl.__fake.reset();
+  gl.__fake.startSnapshots();
+  const initial = api?.stats.texchanReuses;
+  for (let pass = 0; pass < 4; pass++) {
+    mats.forEach((m, i) => { m.roughnessMap = (pass + i) % 2 ? planes[i] : m.aoMap; });
+    render();
+  }
+  return { snaps: gl.__fake.takeSnapshots(), reuses: api && api.stats.texchanReuses - initial,
+    conflicts: gl.__fake.unitConflicts, binds: binds(gl.__fake.counts) };
+}
+{
+  const a = runTexchan(false), b = runTexchan(true);
+  const d = firstDiff(normalizeSnaps(a.snaps), normalizeSnaps(b.snaps));
+  check("RG8 shares a unit only on paired draws", b.reuses === 24 && b.snaps.length === 48, String(b.reuses));
+  check("RG8 shared and split draws preserve every binding without a relink", !d && !b.conflicts, d);
+  check("RG8 reduces GL bind traffic", b.binds < a.binds, `${a.binds} -> ${b.binds}`);
+}
+
 // ---------------------------------------------------------------------------
 console.log("PART 1 — flags and planning (pure)");
 // ---------------------------------------------------------------------------
@@ -393,12 +434,20 @@ console.log("PART 3 — multi-pass frames, painter sort, camera change inside a 
     scene.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } if (o.isDirectionalLight) o.castShadow = true; });
     for (let f = 0; f < 3; f++) { moveCamera(camera, f); renderer.render(scene, camera); }
     gl.__fake.reset(); gl.__fake.startSnapshots();
-    moveCamera(camera, 3); renderer.render(scene, camera);
-    return { s: normalizeSnaps(gl.__fake.takeSnapshots()), c: gl.__fake.unitConflicts, e: gl.__fake.uboErrors, b: binds(gl.__fake.counts) };
+    for (let f = 3; f < 5; f++) {
+      scene.traverse(o => { if (o.isDirectionalLight) o.position.x += 5; });
+      moveCamera(camera, f);
+      renderer.render(scene, camera);
+    }
+    const matrices = Object.entries(gl.__fake.uniformCallsByName)
+      .reduce((n, [k, v]) => n + (k.startsWith("directionalShadowMatrix") ? v : 0), 0);
+    return { s: normalizeSnaps(gl.__fake.takeSnapshots()), c: gl.__fake.unitConflicts, e: gl.__fake.uboErrors, b: binds(gl.__fake.counts), matrices };
   };
   const s0 = mkShadow({}), s1 = mkShadow({ pin: true, light: true, ubo: true });
   const ds = firstDiff(s0.s, s1.s);
   check("with three shadow maps + depth pass: identical, no unit collision", ds === null && s1.c === 0 && s1.e === 0, ds || `binds ${s0.b} -> ${s1.b}`);
+  check("moving lights retain fresh shadows with fewer matrix uploads",
+    s1.matrices > 0 && s1.matrices < s0.matrices, `${s0.matrices} -> ${s1.matrices}`);
 
   // A light-count change mid-session (three relinks for the new NUM_*): the
   // block grows and the layout extends.
@@ -473,6 +522,37 @@ if (!process.env.UBP_BENCH_REPS) {
   console.log(`    min ms/frame (2 renders of ~370 draws, ${reps} reps): ${Object.keys(arms).map((k) => `${k} ${mn(res[k]).toFixed(3)}`).join(", ")}`);
   console.log(`    median: ${Object.keys(arms).map((k) => `${k} ${med(res[k]).toFixed(3)}`).join(", ")}`);
   check("timing ran", Number.isFinite(med(res.all)));
+}
+
+
+// Program hooks must not infer the absence of a block from the material
+// type. The shader can predate the hook, declare a custom block or change.
+{
+  const { gl, renderer, api } = makeRenderer({ ubo: true });
+  const vs = gl.createShader(gl.VERTEX_SHADER), fs = gl.createShader(gl.FRAGMENT_SHADER);
+  const orig = gl.getUniformBlockIndex;
+  let probes = 0;
+  gl.getUniformBlockIndex = () => { ++probes; return gl.INVALID_INDEX; };
+  const inspect = () => {
+    const p = { program: {}, vertexShader: vs, fragmentShader: fs, getUniforms: () => ({ map: {} }) };
+    renderer.info.programs.push(p);
+    probes = 0;
+    p.getUniforms();
+    renderer.info.programs.pop();
+    return probes;
+  };
+  const plain = "void main() {}";
+  gl.shaderSource(vs, plain);
+  check("unknown fragment source keeps block reflection", inspect() === 4);
+  gl.shaderSource(fs, plain);
+  check("known unlit pair skips block reflection", inspect() === 0);
+  gl.shaderSource(vs, "layout(std140) uniform hbPointLightsUbo { vec3 p; };");
+  check("custom vertex block after a source change keeps reflection", inspect() === 4);
+  gl.shaderSource(vs, plain);
+  gl.shaderSource(fs, THREE.ShaderChunk.lights_pars_begin);
+  check("rewritten light chunk keeps reflection", inspect() === 4 && !api.stats.patchErrors);
+  gl.getUniformBlockIndex = orig;
+  renderer.dispose();
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -389,6 +389,20 @@ test('[Item 9] RainEffect renders streaks + splashes in 2 draw calls and lazily 
   assert.ok(tierCounts[1] >= 1800, 'mid fine rain streaks');
   assert.ok(tierCounts[2] > 200, 'distant valley storm-curtain sheets');
   assert.match(rain.streakMaterial.vertexShader, /cross\(viewDir, velDir\)/);
+  // A 70% render target needs a wider footprint even when the canvas
+  // and its CSS size stay fixed. Exclude the large mist sheets.
+  const rainCamera = new THREE.PerspectiveCamera(54, 16 / 9, 0.1, 5000);
+  const footprint = (height, cam = rainCamera) => {
+    const renderer = { getCurrentViewport: v => v.set(0, 0, 1280, height) };
+    rain.streaksMesh.onBeforeRender(renderer, scene, cam);
+    return rain.uniforms.uRainPixelSq.value;
+  };
+  const pixel = footprint(720);
+  assert.ok(pixel > 0 && Math.abs(footprint(504) / pixel - 1 / 0.49) < 1e-6);
+  assert.equal(footprint(0), 0);
+  assert.equal(footprint(720, new THREE.OrthographicCamera()), 0);
+  assert.match(rain.streakMaterial.vertexShader, /if \(tier < 1\.5\) \{\s*vec3 viewZ/);
+  assert.match(rain.streakMaterial.vertexShader, /baseAlpha \*= widthM \/ max\(filtered, 1e-6\)/);
 
   let sampleCalls = 0;
   const sampleSurface = (wx, wz, out) => {
@@ -518,6 +532,15 @@ test('[Item 10] LightningEffect builds 3D forked bolts, multi-pulse directional/
 
   assert.equal(lightning.boltMesh.visible, true);
   assert.ok(lightning.strikeLight.intensity > 1.0, 'directional strike light active');
+  for (const light of [lightning.strikeLight, lightning.hemiFlashLight]) {
+    assert.equal(light.layers.mask, 3, 'compile and indoor draw use the same light set');
+  }
+  assert.equal(lightning.boltMesh.layers.mask, 1, 'bolt geometry stays outdoors');
+  lightning.tick(0, { enabled: true, cameraPos: { x: 100, y: 50, z: -200 }, isIndoor: true });
+  assert.equal(lightning.strikeLight.intensity, 0);
+  assert.equal(lightning.hemiFlashLight.intensity, 0);
+  assert.equal(lightning.boltMesh.visible, false);
+  lightning.tick(0, { enabled: true, cameraPos: { x: 100, y: 50, z: -200 }, isIndoor: false });
   assert.ok(lightning.strikeLight.position.x > 200, 'directional light aimed from East (+X) strike azimuth');
   assert.ok(lightning.cloudSheetFlash > 0.4, 'cloudSheetFlash exposed for volumetric clouds');
   assert.equal(played.length, 0, 'thunder has not arrived yet at 12 ms');
@@ -631,7 +654,7 @@ test('[Item 11] Bidirectional Cloud <-> Weather association modulates precipitat
   const vol = new CloudVolume({ camera: cam });
   assert.equal(vol.getOverheadCloudFactor(0, 0), 1.0, 'falls back to 1.0 when weather texture absent/disabled');
 
-  // Populate a synthetic 4x4 RGBA DataTexture (west half clear=0, east half stormy=255)
+  // The +Y face reflects X. Eastward travel moves to smaller U.
   const texData = new Uint8Array(4 * 4 * 4);
   for (let y = 0; y < 4; y++) {
     for (let x = 0; x < 4; x++) {
@@ -645,12 +668,33 @@ test('[Item 11] Bidirectional Cloud <-> Weather association modulates precipitat
   }
   const dataTex = new THREE.DataTexture(texData, 4, 4, THREE.RGBAFormat);
   vol.effect.localWeatherTexture = dataTex;
-  vol.effect.localWeatherRepeat.set(1, 1);
+  vol.effect.localWeatherRepeat.set(100, 100);
   vol.effect.localWeatherOffset.set(0, 0);
 
-  const clearFactor = vol.getOverheadCloudFactor(10000, 10000);   // u ~ 0.11 (west clear half)
-  const denseFactor = vol.getOverheadCloudFactor(70000, 10000);   // u ~ 0.78 (east storm half)
+  const clearFactor = vol.getOverheadCloudFactor(70000, 10000);   // u ~ 0.22
+  const denseFactor = vol.getOverheadCloudFactor(10000, 10000);   // u ~ 0.89
   assert.ok(denseFactor > clearFactor + 0.5, `dense cloud cell (${denseFactor}) > clear cell (${clearFactor})`);
+  assert.equal(vol.getOverheadCloudFactor(10900, 10000), denseFactor, 'no spurious 900 m repeat');
+  vol.effect.localWeatherOffset.x = -0.5;
+  assert.equal(vol.getOverheadCloudFactor(10000, 10000), clearFactor, 'negative drift wraps');
+  vol.effect.localWeatherOffset.x = 0;
+  const grid = new Uint8Array(64 * 64 * 4);
+  grid.fill(255, 64 * 32 * 4);
+  dataTex.userData.hbWeatherGrid = grid;
+  assert.ok(vol.getOverheadCloudFactor(0, -10000) > clearFactor + 0.5, 'unflipped data uses shader V');
+  dataTex.flipY = true;
+  assert.ok(vol.getOverheadCloudFactor(0, -10000) < denseFactor - 0.5, 'source rows honour texture Y flip');
+  dataTex.flipY = false;
+  vol.effect.localWeatherOffset.set(0.1, 0.25);
+  const original = vol.getOverheadCloudFactor(4000, -112420);
+  cam.position.set(4000, 700, -112420);
+  vol.syncWorldECEF(cam);
+  assert.equal(vol.effect.localWeatherOffset.x, 0.1, 'rebasing in Z keeps weather X anchored');
+  assert.ok(Math.abs(vol.getOverheadCloudFactor(4000, -112420) - original) < 0.01,
+    'the weather cell stays in place across the northward ECEF rebase');
+  cam.position.set(0, 0, 0);
+  vol.syncWorldECEF(cam);
+  assert.ok(Math.abs(vol.effect.localWeatherOffset.y - 0.25) < 1e-12, 'return restores drift');
 
   // Internal electric blue-white sheet lightning radiance in cloud_night & CloudsMaterial
   const rad = cloudLightningSheetRadiance(0.9, 10);
@@ -839,4 +883,97 @@ test('[Item 11] WeatherSystem + HUD Bar + Graphics Settings + Options Panel (0x0
   wxSys.dispose();
   _resetVisualOptionsForTest();
   _resetWeatherStateForTest();
+});
+
+test('precipitation submits the ranked prefix without rewriting instance buffers', () => {
+  const scene = new THREE.Scene();
+  const rain = new RainEffect({ scene, preset: 'high', seed: 456 });
+  const snow = new SnowEffect({ scene, preset: 'high', seed: 789 });
+  const batches = [
+    [rain.streakGeometry, 'aSeed'],
+    [rain.splashGeometry, 'aSplash'],
+    [snow.geometry, 'aSeed'],
+  ].map(([g, name]) => {
+    const rank = g.getAttribute(name);
+    for (let i = 1; i < rank.count; ++i) assert.ok(rank.getW(i) >= rank.getW(i - 1));
+    return { g, rank, version: rank.version };
+  });
+  for (const intensity of [0.45, 1, 0.7312, 0.004, 0]) {
+    for (const effect of [rain, snow]) effect.tick(0.016, { intensity, immediate: true });
+    for (const { g, rank, version } of batches) {
+      assert.equal(g.instanceCount, Math.ceil(rank.count * intensity));
+      assert.equal(rank.version, version);
+      if (g.instanceCount < rank.count) assert.ok(rank.getW(g.instanceCount) >= intensity);
+    }
+  }
+  rain.dispose();
+  snow.dispose();
+});
+
+test('changing wind after a long session only affects the next displacement', async () => {
+  const { advanceDrift } = await import('../scene3d/weather/precipitation_motion.js');
+  for (const snow of [true, false]) {
+    const wind = { x: 2.5, z: -1.2 };
+    const drift = new THREE.Vector3();
+    for (let i = 0; i < 7600; ++i) advanceDrift(drift, wind, 0.25, snow, 0.15);
+    const turn = { x: -1, z: 3 };
+    const fine = drift.clone(), before = drift.clone();
+    advanceDrift(drift, turn, 0.2, snow, 0.5);
+    for (let i = 0; i < 20; ++i) advanceDrift(fine, turn, 0.01, snow, 0.5);
+    assert.ok(drift.distanceTo(fine) < 1e-9);
+    assert.ok(Math.abs(drift.x - before.x + 0.2 * (snow ? 0.78 : 0.82)) < 1e-9);
+    assert.ok(Math.abs(drift.y - before.y - 0.2 * (snow ? 1.16 : 1)) < 1e-9);
+    const period = snow ? 29120 : 792;
+    const wrap = new THREE.Vector3(period - 0.01, 4095.99, -period + 0.01);
+    advanceDrift(wrap, wind, 0.1, snow, 0);
+    assert.ok(wrap.x > 0 && wrap.x < 1 && wrap.z < 0 && wrap.z > -1);
+    assert.ok(Math.abs(wrap.y - 0.09) < 1e-9);
+  }
+});
+
+test('no floating splashes while terrain streams, even with a stationary camera', () => {
+  const rain = new RainEffect({ scene: new THREE.Scene(), preset: 'high', seed: 11 });
+  let ready = false;
+  const sampleSurface = (x, z, out) => {
+    out.valid = ready;
+    out.height = x > 0 ? 0 : z > 0 ? NaN : 3;
+    out.isWater = x > 0;
+  };
+  const tick = () => rain.tick(0.25, { immediate: true, intensity: 0.8, sampleSurface });
+  tick();
+  assert.equal(rain.stats().splashesVisible, false);
+  assert.ok(rain.uniforms.uSplashWater.value.every(v => v === -1));
+  ready = true;
+  tick();
+  assert.equal(rain.stats().splashGridUpdates, 1);
+  tick();
+  assert.equal(rain.stats().splashGridUpdates, 2);
+  assert.equal(rain.stats().splashesVisible, true);
+  const cells = rain.uniforms.uSplashWater.value;
+  for (const flag of [-1, 0, 1]) assert.ok(cells.includes(flag));
+  rain.dispose();
+});
+
+test('weather respects the live sky owner, standalone wrapper lifetime and authored pitch', () => {
+  const weather = new WeatherSystem({ scene: new THREE.Scene() });
+  let reads = 0, releases = 0, frees = 0;
+  const handle = {
+    getSkyState() {
+      reads++;
+      return { dayGroupIndex: 0, free: () => releases++ };
+    },
+    getSkyObjectStates() { return [{ free: () => frees++ }, { free: () => frees++ }]; },
+  };
+  const sky = { _lastState: { dirPitch: 0.9, sunPitchDeg: 90 } };
+  const s3d = { skyLightingController: sky, renderer: { toneMappingExposure: 2 } };
+  weather._syncStandaloneSkyState(s3d, handle);
+  assert.equal(reads, 0);
+  weather._syncStandaloneSkyState({}, handle);
+  assert.deepEqual([reads, releases, frees], [1, 1, 2]);
+  assert.equal(weather._resolveLightingAndExposure(s3d), 2);
+  const night = weather._rainRgb[0];
+  sky._lastState.dirPitch = 85;
+  weather._resolveLightingAndExposure(s3d);
+  assert.ok(night < weather._rainRgb[0] * 0.6);
+  weather.dispose();
 });

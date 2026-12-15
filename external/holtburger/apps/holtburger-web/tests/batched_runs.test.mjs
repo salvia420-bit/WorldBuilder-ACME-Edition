@@ -25,7 +25,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
   patchBatchingChunks, installBatchedRunsChunks, buildRuns, makeRunBuffers, RUN_MARKER,
-  installBatchedRuns, uninstallBatchedRuns, markBatchedRuns, isBatchedRunsMarked, prepareRunDraw,
+  installBatchedRuns, uninstallBatchedRuns, supportsBatchedRuns, markBatchedRuns, isBatchedRunsMarked, prepareRunDraw,
   getBatchedRunsStats, __setBatchedRunsOffForTest, __setBatchedRunsChunksForTest, __pendingForTest,
   __setBatchedRunsSortedOffForTest,
 } from "../scene3d/batched_runs.js";
@@ -192,7 +192,18 @@ function makeBucket(placements) {
   __setBatchedRunsChunksForTest(true);
   const ext = makeExt();
   const r = makeRenderer(ext);
+  check("renderer alone cannot instance regional scenery", !supportsBatchedRuns(r));
   check("wrapper: installs", installBatchedRuns(r) === true);
+  check("multi-draw and patched shaders can instance scenery", supportsBatchedRuns(r));
+  __setBatchedRunsChunksForTest(false);
+  check("unpatched shaders keep small scenery groups", !supportsBatchedRuns(r));
+  __setBatchedRunsChunksForTest(true);
+  for (const limited of [null, { multiDrawElementsWEBGL() {} }, Object.freeze(makeExt())]) {
+    const other = makeRenderer(limited);
+    installBatchedRuns(other);
+    check("missing or read-only extension keeps small groups", !supportsBatchedRuns(other));
+    uninstallBatchedRuns(other);
+  }
   check("wrapper: idempotent", installBatchedRuns(r) === true);
   {
     // `=off` arm: chunks unpatched => the wrapper only COUNTS (three's draw, untouched).

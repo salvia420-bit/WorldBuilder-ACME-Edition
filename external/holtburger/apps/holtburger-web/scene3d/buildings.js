@@ -93,6 +93,7 @@ import { batchedMaterialFor, holdBatchedMaterial, releaseBatchedMaterial } from 
 import { markBatchedRuns } from "./batched_runs.js";
 import { applyStaticEarlyOut, freezeStaticNodeMatrices } from "./static_batch_x.js";
 import { buildingBakeAllowed, buildingRadiusHides } from "./object_radius.js";
+import { registerBuildingShell } from "./camera_buildings.js";
 
 const METERS_PER_LANDBLOCK = 192.0;
 // HOLTBURG_X/HOLTBURG_Y retired (spawn-driven-boot): the bake-time shadow gate
@@ -181,8 +182,8 @@ const BUILDING_BATCH = (() => {
 // `userData.landblockId`, and the bucket carries it. The bucket is anchored at
 // its landblock's origin so instance matrices stay small: float32 vertex
 // precision within ~1e-5 m of the singleton path, instead of the ~2 mm
-// camera-relative jitter a world-origin bucket gets at 31 km (as the 3x3-region
-// statics buckets do).
+// camera-relative jitter a world-origin bucket gets at 31 km. The regional
+// statics buckets similarly use a fixed local origin.
 // See `consolidateBuildingSurfaces` for the exact admission rules.
 let _matBatchFlag;
 let _matBatchForced;
@@ -230,7 +231,50 @@ function _matBatchActive(scene3d) {
 // A building bucket owns its batch geometry + per-instance DataTextures and holds
 // its member's batched variant; every teardown (LRU evict, disposeParked, a
 // failed build) ends in dispose(), so the release rides it. Idempotent.
+// The outer sphere can bridge several buildings or enclose the street
+// between long, thin walls. Refine a hit against each part's own box.
+// These batches are small, so read the matrices the renderer uses. Three
+// already caches the box per geometry. No list or visibility state changes.
+const _partBox = new THREE.Box3();
+const _partMatrix = new THREE.Matrix4();
+
+// Test the support point furthest inside each plane without transforming
+// all eight corners. Plane normals have unit length. Allow five centimetres
+// for shader rounding near a frustum edge, even at the far end of the map.
+function _partInFrustum(planes, box, e) {
+  const lo = box.min, hi = box.max;
+  for (let j = 0; j < 6; j++) {
+    const { normal: { x, y, z }, constant } = planes[j];
+    const a = e[0] * x + e[1] * y + e[2] * z;
+    const b = e[4] * x + e[5] * y + e[6] * z;
+    const c = e[8] * x + e[9] * y + e[10] * z;
+    const d = e[12] * x + e[13] * y + e[14] * z + constant;
+    if (d + a * (a < 0 ? lo.x : hi.x) + b * (b < 0 ? lo.y : hi.y) +
+        c * (c < 0 ? lo.z : hi.z) < -0.05) return false;
+  }
+  return true;
+}
+
 class _BuildingBatch extends THREE.BatchedMesh {
+  hbIntersectsFrustum(frustum) {
+    const m = this.material;
+    if (!m || Array.isArray(m) || m.isShaderMaterial || m.displacementMap ||
+        m.userData?.__vfxSetKey?.includes("deformation.") || this.customDepthMaterial ||
+        this.customDistanceMaterial || m.wireframe) return true;
+    const n = this.instanceCount;
+    // Created densely and then replaced as a unit. Avoid walking holes in
+    // an incomplete batch or a batch that has started recycling slots.
+    if (n !== this.maxInstanceCount || !(n > 0) || frustum?.planes?.length !== 6) return true;
+    for (let i = 0; i < n; i++) {
+      if (!this.getVisibleAt(i)) continue;
+      if (!this.getBoundingBoxAt(this.getGeometryIdAt(i), _partBox) || _partBox.isEmpty()) return true;
+      this.getMatrixAt(i, _partMatrix);
+      _partMatrix.premultiply(this.matrixWorld);
+      if (_partInFrustum(frustum.planes, _partBox, _partMatrix.elements)) return true;
+    }
+    return false;
+  }
+
   dispose() {
     if (this.userData && this.userData.__disposed) return this;
     if (this.userData) this.userData.__disposed = true;
@@ -1122,6 +1166,7 @@ function buildOneBuilding(
     placementGroup.userData.partGroups.push(hingeWrapper);
   }
 
+  registerBuildingShell(placementGroup);
   return { group: placementGroup, surfaceMeshCount: partsAdded };
 }
 

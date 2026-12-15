@@ -140,6 +140,7 @@ import {
   terrainRockDensity,
   grassOffRoadEnabled,
 } from "./vfx_flags.js";
+import { TERRAIN_CLOUD_GLSL, terrainCloudReceiver } from "./terrain_shared_glsl.js";
 import { withLogDepth } from "./shader_logdepth.js";
 
 export const METERS_PER_LANDBLOCK = 192;
@@ -166,21 +167,12 @@ export const ROCK_AMBIENT_MINIMUM = 0.2;
 // directly-tested surface.
 // ---------------------------------------------------------------------------
 
-/** The three pebble silhouettes (plan §3.3: "3 pebble shapes chosen by hash").
+/**
+ * One indexed mesh serves all three shapes in one draw. The hash picks a
+ * profile, then varies the proportions, tilt and yaw independently.
  *
- *  ⚠ HOW "THREE MESHES" IS SPENT AS ONE DRAW CALL. The plan words this as "a
- *  different instance mesh (3 pebble shapes chosen by hash)". Three geometries
- *  means either three `InstancedMesh`es (three draw calls, and — because the
- *  scatter pool's slot grid is a pure function of the world cell — three pools
- *  each burning 2/3 of their slots on degenerate instances) or a merged
- *  geometry the vertex shader collapses. Neither is worth it: the shapes here
- *  are ONE faceted octahedron under three PROPORTION profiles plus a per-shape
- *  TILT off the ground plane, which is what actually separates a flat shale
- *  plate lying flush from an angular shard jutting out of the dirt. One
- *  geometry, one draw call, no wasted slots, and the hash still chooses.
- *
- *  `scale` is the (along, across, up) half-extent multiplier applied to the
- *  variant's `sizeM`; `jitter` is the per-instance ±fraction on each axis;
+ *  `scale` multiplies the full size of the variant on each axis.
+ *  `jitter` is the per-instance ±fraction on each axis.
  *  `tilt` is the maximum lean away from the ground normal, in radians. */
 export const PEBBLE_SHAPE_ROUND = 0;
 export const PEBBLE_SHAPE_PLATE = 1;
@@ -203,9 +195,9 @@ export const PEBBLE_SHAPE_PROFILES = Object.freeze([
  *
  *   density  keep-probability for a pebble on this code, 0..1. It biases
  *            WITHIN the pool rather than resizing it, so the tier keeps owning
- *            the instance count (§5.8) and a rejected pebble costs one vertex
- *            invocation (the pool writes it degenerate).
- *   sizeM    base half-extent, metres, before the shape profile and the jitter.
+ *            the instance count (§5.8) and the shader skips the lighting
+ *            work for rejected instances.
+ *   sizeM    base size, metres, before the shape profile and the jitter.
  *   shape    the [round, plate, shard] weights the hash draws against. 13/14
  *            shed flatter SHALE PLATES; 30 throws angular SHARDS (plan §3.3).
  *   tint     linear RGB albedo.
@@ -228,7 +220,7 @@ export const ROCK_VARIANTS = Object.freeze({
   // SemiBarrenRock — the same beds, partly covered, so fewer of everything.
   14: Object.freeze({
     density: 0.7, sizeM: 0.2, shape: [0.35, 0.55, 0.1],
-    tint: [0.28, 0.27, 0.24], emissive: 0, grit: 0.8, olthoi: false,
+    tint: [0.28, 0.26, 0.205], emissive: 0, grit: 0.8, olthoi: false,
   }),
   // olthoi — chitinous shards over a sour, dark ground; the only emissive row.
   30: Object.freeze({
@@ -284,9 +276,8 @@ export const ROCK_TUNING = Object.freeze({
   pebbleSinkFraction: 0.42,
   // Per-instance albedo brightness spread, ±fraction.
   pebbleTintJitter: 0.18,
-  // Pre-exposure HDR Lambertian calibration (INV_PI * rockExposure ~= 0.248,
-  // matching terrain.js / MeshStandardMaterial under composer exposure = 5.0).
-  rockExposure: 0.78,
+  // Calibrated against the sunlit ground with contact shading.
+  rockExposure: 0.84,
   // The olthoi glow breathes on a long, slow cycle so a shard field shimmers
   // rather than strobes. Hz.
   emissivePulseHz: 0.09,
@@ -515,7 +506,7 @@ export function pebbleShapeFor(code, r01) {
 }
 
 /**
- * The (along, across, up) half-extents in metres for one pebble.
+ * The (along, across, up) full dimensions in metres for one pebble.
  *
  * PURE. `rSize` scales the whole pebble; `rJx/rJy/rJz` are the per-axis jitter
  * draws. Zero-alloc when `out` is supplied.
@@ -678,7 +669,7 @@ precision highp float;
 
 // Per-instance (written by terrain_scatter.js; see the schema below).
 attribute vec3 aOffset;   // AC world position of the anchor (x, y, z=ground)
-attribute vec3 aScale;    // (along, across, up) half-extents in metres
+attribute vec3 aScale;    // (along, across, up) full dimensions in metres
 attribute vec3 aNormal;   // GROUND normal at the anchor, AC frame (+Z up)
 attribute vec3 aTint;     // linear RGB albedo for this pebble
 attribute vec3 aRock;     // (yaw, tilt, emissive)
@@ -689,17 +680,20 @@ uniform vec3  uSunColour; // dirColor * dirBright (0 at night, on purpose)
 uniform vec3  uAmbColour;
 uniform float uAmbLevel;  // floored at LSCAPE_LIGHT_MINIMUM
 uniform float uPulseHz;   // olthoi emissive breath
-uniform float uRockExposure; // pre-exposure HDR calibration (INV_PI * uRockExposure ~= 0.248)
+uniform float uRockExposure;
+uniform float uRockSink;  // sink as a fraction of the full height
 
 const float INV_PI = 0.318309886;
 
 varying vec3 vLight;
 varying vec3 vTint;
 varying float vEmissive;
+varying vec3 vRockWorld;
+varying vec3 vStone;  // grain coordinates and height above the contact plane
 
 ${SCATTER_FADE_GLSL}
 
-void main() {
+void placePebble() {
   // --- the per-instance basis: the JS twin is terrain_rock.js::pebbleBasis ---
   vec3 up = aNormal;
   float nl = length(up);
@@ -717,35 +711,32 @@ void main() {
   vec3 up2 = up * ct + ex * st;
   vec3 ex2 = ex * ct - up * st;
 
-  // --- distance blend: a SHRINK, not an alpha ramp -------------------------
-  // Pebbles are OPAQUE. Fading them with alpha would drag the whole field into
-  // the transparent pass and its sorting; shrinking to zero scale costs one
-  // degenerate vertex invocation, exactly like the pool own family reject.
-  // The centre is the pool LIVE uniform, so the blend is exact for THIS frame
-  // rather than the value baked at scatter time.
+  // Keep the anchor on the ground. Both the height and the embedded
+  // part shrink with distance, so thin plates cannot vanish early.
   vec3 anchor = (instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
   float fade = hbScatterFade(anchor.xy);
   vec3 s = aScale * fade;
 
   vec3 local = ex2 * (position.x * s.x) + ey * (position.y * s.y) + up2 * (position.z * s.z);
 
-  // instanceMatrix carries the anchor translation AND the pool 0/1 live scale,
-  // so a degenerate (wrong-family / unbaked / out-of-range / density-rejected)
-  // instance collapses to a point and is zero-area for this material too.
+  local -= up * (s.z * uRockSink);
   vec4 placed = instanceMatrix * vec4(local, 1.0);
+  vRockWorld = (modelMatrix * placed).xyz;
+  vec2 grain = position.xy + vec2(0.35, 0.62) * position.z + vec2(0.3, 0.35) * aRock.xy;
+  vStone = vec3(grain, dot(local, up) / max(s.z, 1e-4));
 
   // --- lighting: AC Gouraud, no light object, no light-count change --------
   // Inverse-transpose of a diagonal scale in the rotated frame.
   vec3 inv = 1.0 / max(s, vec3(1e-4));
   vec3 nAc = normalize(ex2 * (normal.x * inv.x) + ey * (normal.y * inv.y) + up2 * (normal.z * inv.z));
   float ndl = clamp(dot(nAc, uSunDir), 0.0, 1.0);
-  // Grounded 3D facet AO: steep side / underside facets and the embedded lower
-  // skirt darken into soil crevices, while sun-facing facets catch calibrated
-  // Lambertian (INV_PI * uRockExposure ~= 0.248) reflectance without HDR blowout.
+  // The surrounding ground contributes some fill at steep edges.
+  // Keep the contact shading in the fragment so it follows the slope.
+  ndl = mix(max(0.0, dot(up, uSunDir)), ndl, 0.7);
   float upDot = dot(nAc, up);
   float baseAo = smoothstep(-0.5, 0.22, position.z);
-  float faceAo = mix(0.32, 0.94, smoothstep(-0.25, 0.78, upDot)) * mix(0.58, 1.0, baseAo);
-  float sunAo = smoothstep(-0.1, 0.45, upDot) * mix(0.68, 1.0, baseAo);
+  float faceAo = mix(0.68, 1.0, smoothstep(-0.25, 0.78, upDot)) * mix(0.84, 1.0, baseAo);
+  float sunAo = mix(0.56, 1.0, smoothstep(-0.15, 0.45, upDot));
   vec3 ambIrr = uAmbColour * uAmbLevel;
   vLight = (ambIrr * faceAo + uSunColour * (ndl * sunAo)) * (INV_PI * uRockExposure);
 
@@ -754,7 +745,17 @@ void main() {
   // of strobing in lockstep.
   vEmissive = aRock.z * (0.72 + 0.28 * sin(uTime * uPulseHz * 6.2831853 + aRock.x));
 
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(placed.xyz, 1.0);
+  gl_Position = projectionMatrix * modelViewMatrix * placed;
+}
+
+void main() {
+  // The scatter pool zeroes the scale of every rejected slot. Skip
+  // basis construction and lighting but still reach the log-depth tail.
+  if (instanceMatrix[0][0] == 0.0) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  } else {
+    placePebble();
+  }
 }
 `;
 
@@ -766,11 +767,41 @@ uniform vec3 uEmissiveColour;
 varying vec3 vLight;
 varying vec3 vTint;
 varying float vEmissive;
+varying vec3 vRockWorld;
+varying vec3 vStone;  // grain coordinates and height above the contact plane
+
+uniform float uCloudShadowEnabled;
+uniform highp sampler2DArray uCloudShadowMap;
+uniform mat4 uCloudShadowMatrix0;
+uniform float uCloudShadowStrength;
+${TERRAIN_CLOUD_GLSL}
+
+float stoneHash(vec2 p) {
+  vec3 v = fract(p.xyx * vec3(0.1031, 0.1030, 0.0973));
+  v += dot(v, v.yzx + 33.33);
+  return fract((v.x + v.y) * v.z);
+}
+
+float stoneGrain(vec2 p) {
+  vec2 a = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(stoneHash(a), stoneHash(a + vec2(1.0, 0.0)), f.x),
+             mix(stoneHash(a + vec2(0.0, 1.0)), stoneHash(a + vec2(1.0)), f.x), f.y);
+}
 
 void main() {
-  // Opaque and lit. The emissive term is ADDED after the light term, so it
-  // survives the night - which is the entire point of the olthoi variant.
-  vec3 c = vTint * vLight + uEmissiveColour * max(vEmissive, 0.0);
+  // Grain is fixed to the stone. Fade the smaller features first as
+  // their projected size approaches a pixel.
+  float width = max(length(dFdx(vStone.xy)), length(dFdy(vStone.xy)));
+  float shade = mix(0.63, 1.0, smoothstep(-0.035, 0.15, vStone.z));
+  shade *= 1.0
+    + 0.33 * (stoneGrain(vStone.xy * 6.0) - 0.5) * (1.0 - smoothstep(0.08, 0.25, width))
+    + 0.40 * (stoneGrain(vStone.xy * 17.0) - 0.5) * (1.0 - smoothstep(0.036, 0.10, width));
+  // Read the same cascades as the ground. Keep the chitin glow independent.
+  if (uCloudShadowEnabled > 0.5) {
+    shade *= terrainCloudShadow(uCloudShadowMap, uCloudShadowMatrix0, vRockWorld, uCloudShadowStrength);
+  }
+  vec3 c = shade * vTint * vLight + uEmissiveColour * max(vEmissive, 0.0);
   gl_FragColor = vec4(c, 1.0);
 }
 `;
@@ -893,44 +924,28 @@ export const ROCK_GRIT_SCHEMA = Object.freeze([
 // ---------------------------------------------------------------------------
 
 /**
- * A faceted unit octahedron: 8 triangles, NON-indexed (24 vertices) so every
- * face carries its own normal and the pebble shades as chipped stone rather
- * than as a smooth ball. Half-extent 0.5 on each axis, so the per-instance
- * `aScale` reads directly as the pebble's full size.
+ * An asymmetric rim, a short ridge and a buried tip. The closed hull
+ * lets steep shards lean either way. Scale the unit widths per instance.
  */
 function _pebbleGeometry(THREE) {
   const geom = new THREE.BufferGeometry();
-  const px = 0.5;
-  const verts = [
-    [px, 0, 0], [-px, 0, 0], [0, px, 0], [0, -px, 0], [0, 0, px], [0, 0, -px],
-  ];
-  const faces = [
-    [0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4],
-    [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5],
-  ];
-  const pos = new Float32Array(faces.length * 9);
-  const nrm = new Float32Array(faces.length * 9);
-  let w = 0;
-  for (const f of faces) {
-    const a = verts[f[0]];
-    const b = verts[f[1]];
-    const c = verts[f[2]];
-    // Face normal = normalize(cross(b - a, c - a)).
-    const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
-    const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
-    let nx = uy * vz - uz * vy;
-    let ny = uz * vx - ux * vz;
-    let nz = ux * vy - uy * vx;
-    const l = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
-    nx /= l; ny /= l; nz /= l;
-    for (const v of [a, b, c]) {
-      pos[w] = v[0]; pos[w + 1] = v[1]; pos[w + 2] = v[2];
-      nrm[w] = nx; nrm[w + 1] = ny; nrm[w + 2] = nz;
-      w += 3;
-    }
-  }
-  geom.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-  geom.setAttribute("normal", new THREE.BufferAttribute(nrm, 3));
+  geom.setAttribute("position", new THREE.BufferAttribute(new Float32Array([
+     0.50,  0.10, -0.11,
+     0.24,  0.50,  0.07,
+    -0.27,  0.37,  0.16,
+    -0.50, -0.08, -0.08,
+    -0.18, -0.50,  0.09,
+     0.37, -0.32,  0.18,
+     0.17, -0.035, 0.50,
+    -0.24, -0.13,  0.39,
+    -0.01, -0.10, -0.50,
+  ]), 3));
+  geom.setIndex([
+    0, 1, 6,  0, 6, 5,  1, 2, 6,  2, 3, 7,
+    2, 7, 6,  3, 4, 7,  4, 5, 6,  4, 6, 7,
+    0, 8, 1,  0, 5, 8,  1, 8, 2,  2, 8, 3,  3, 8, 4,  4, 8, 5,
+  ]);
+  geom.computeVertexNormals();
   geom.name = "rock-pebble";
   return geom;
 }
@@ -1028,6 +1043,8 @@ export function createPebbleField(opts = {}) {
     uAmbLevel: { value: ROCK_AMBIENT_MINIMUM },
     uPulseHz: { value: tuning.emissivePulseHz },
     uRockExposure: { value: tuning.rockExposure },
+    uRockSink: { value: 0.5 * tuning.pebbleSinkFraction },
+    ...terrainCloudReceiver(opts.scene3d),
     uEmissiveColour: { value: null },
     // Adopted + populated by the pool below (never placeholders to re-point).
     uScatterCenter: { value: null },
@@ -1084,9 +1101,7 @@ export function createPebbleField(opts = {}) {
     attributes: ROCK_PEBBLE_SCHEMA.map((a) => ({ ...a })),
     uniforms,
     // PER-CODE DENSITY. The pool has already written ctx.code from the oracle
-    // when `accept` runs. A rejected pebble is written degenerate (zero-area),
-    // i.e. one vertex invocation and nothing else — the tier keeps owning the
-    // instance count (§5.8) while barren rock still reads denser than olthoi.
+    // when accept runs. The tier keeps its slot count even on sparse terrain.
     accept(sample, ctx) {
       const v = ROCK_VARIANTS[ctx.code];
       if (!v) return false;
@@ -1097,9 +1112,6 @@ export function createPebbleField(opts = {}) {
       const shape = pebbleShapeFor(ctx.code, ctx.rand(3));
       pebbleDimensions(ctx.code, shape, ctx.rand(4), ctx.rand(5), ctx.rand(6), ctx.rand(7), dims);
       ctx.set("aScale", dims.x, dims.y, dims.z);
-      // SINK. A pebble resting exactly on the surface reads as dropped; push
-      // it into the ground by a fraction of its own height.
-      ctx.z -= dims.z * tuning.pebbleSinkFraction;
       const yaw = ctx.rand(8) * Math.PI * 2;
       const tiltMax = (PEBBLE_SHAPE_PROFILES[shape] || PEBBLE_SHAPE_PROFILES[0]).tilt;
       const tilt = (ctx.rand(10) - 0.5) * 2 * tiltMax;
@@ -1516,6 +1528,7 @@ function _pebbleProvider() {
         const count = Math.round(tier * _rock.density);
         if (count <= 0) return;
         _rock.pebbles = createPebbleField({
+          scene3d: _rock.scene3d,
           THREE: _rock.THREE,
           parent: _rock.parent,
           globals: _rock.globals,

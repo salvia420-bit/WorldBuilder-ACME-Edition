@@ -118,6 +118,7 @@ const materials = loadModule("scene3d/materials.js", {
   armCpuRelease: () => false,
   PLANE: { ALBEDO: "albedo", NORMAL: "normal", HEIGHT: "height", ROUGHNESS: "roughness", AO: "ao" },
   materialBakeEnabled: () => false,
+  packedTexchanEnabled: () => true,
   SuiteAssetSource: function SuiteAssetSourceStub() {},
   loadTexchanManifest: async () => null,
   // 2026-08-05: the bc7_textures.js import is stripped like every other relative

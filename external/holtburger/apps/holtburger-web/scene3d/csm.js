@@ -378,6 +378,7 @@ export function csmBackDistance(radius, sinElev) {
  *   csmGroup: THREE.Group,
  *   patchedMaterials: Set<THREE.Material>,
  *   uniforms: Object<string, {value: *}>,
+ *   terrainUniforms: Object<string, {value: *}>,
  *   dispose: () => void
  * }}
  */
@@ -701,6 +702,15 @@ export function setupCsm(scene, opts = {}) {
     },
   };
 
+  // All landblocks and the terrain batch receive the same shadow data.
+  // Ground never casts, so its bias needs three matrices of its own. The
+  // depth textures, splits and day/night settings can share the caster slots.
+  state.terrainUniforms = { ...state.uniforms };
+  state._groundMatrices = [0, 1, 2].map(i => {
+    const value = new THREE.Matrix4();
+    state.terrainUniforms[`uCsmMatrix${i}`] = { value };
+    return value;
+  });
   globalThis.__hbCsmState = state;
   return state;
 }
@@ -1103,6 +1113,12 @@ export function refreshCsmUniforms(csmState) {
   if (csmState.uniforms) {
     if (!csmState._uniformRefs) csmState._uniformRefs = _refsOf(csmState.uniforms);
     _writeCsmRefs(csmState._uniformRefs, csmState, fold ? fold.caster : null, null);
+  }
+  if (csmState._groundMatrices) {
+    for (let i = 0; i < 3; i++) {
+      const matrix = fold ? fold.ground[i] : lights?.[i]?.shadow?.matrix;
+      if (matrix) csmState._groundMatrices[i].copy(matrix);
+    }
   }
   if (!csmState.patchedMaterials) return;
   const shared = fold ? csmState._uniformRefs || null : null;

@@ -122,6 +122,19 @@ console.log("merge");
   check("merging again is a no-op", again.props === 0 && again.meshes === 0 && drawsOf(c) === 2);
 }
 
+{
+  const c = new THREE.Group();
+  const origin = [32448, 34560, 0];
+  const pos = [origin[0] + 10.001, origin[1] + 90.001, 4];
+  c.add(prop("lantern", quad(), matA, pos, 0, [1, 1, 1]));
+  mergeCellStatics(THREE, c, { origin });
+  c.updateMatrixWorld(true);
+  const mesh = c.children.find(x => x.userData?.isCellStaticMerged);
+  const p = new THREE.Vector3().fromBufferAttribute(mesh.geometry.attributes.position, 0).applyMatrix4(mesh.matrixWorld);
+  check("far-world detail stays within ten microns of the light anchor",
+    p.distanceTo(c.getObjectByName("lantern").position) < 1e-5 && Math.abs(Math.fround(pos[1]) - pos[1]) > 0.0009);
+}
+
 console.log("\nunsupported props are left alone");
 {
   const c = new THREE.Group(); c.userData = { cellId: 1 };

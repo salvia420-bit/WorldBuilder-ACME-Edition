@@ -61,6 +61,9 @@ import {
 import { materialCanCastShadow, VERTEX_BAKE } from "./materials.js";
 import { fuseSurfaceGroups } from "./cell_fusion.js";
 import { mergeCellStatics, cellStaticMergeEnabled } from "./cell_static_merge.js";
+import { syncCellStaticGroups } from "./cell_static_groups.js";
+import { readSearchParam } from "./search_param.js";
+import { landblockOrigin } from "./gpu_batch/row_texture.js";
 // ST9 (`?drawPools`, ENVCELL-POOL-SWAP): the interior producer swap. Every
 // reader below is behind `envCellPoolsActive()`, which is false unless the full
 // F-11.3 chain armed the pooled world (index.js `initPoolWorld`) AND
@@ -83,6 +86,9 @@ import { interiorCastWanted, syncCellShadowCast, requestShadowRaster } from "./i
 import { interiorBatchMode, noteInteriorBatchBuilt, ibNoteVisible, syncInteriorBatches, ibNotePooled } from "./gpu_batch/interior_batch.js";
 const IB_MODE = interiorBatchMode();
 const IB_ON = IB_MODE !== "off";
+const CELL_STATIC_GROUPS = !IB_ON && cellStaticMergeEnabled() &&
+  !["off", "0", "false", "no"].includes(
+    (readSearchParam(globalThis.location?.search ?? "", "cellStaticGroups") || "").trim().toLowerCase());
 // ?interiorApertureCull (perf 2026-10-17): outdoors, an interior room is drawn
 // only when a door/window it can be seen through is in view.
 import {
@@ -105,6 +111,11 @@ import { objectBakeAllowed, buildingBakeAllowed, tickObjectRadius } from "./obje
 // ?flightResidency (flight experience Phase 1): the object window follows the flight-biased centre.
 import { flightResidencyEnabled, residencyCentreLbKey, flightLightActive } from "./residency.js";
 const FLIGHT_RESIDENCY_ON = flightResidencyEnabled();
+// Non-solid arrival gizmo. In the Olthoi nest (02fd03a6) this two-metre
+// red arrow shares the exact drop point with the player. Keep it available
+// to map authors, and skip only this Setup in the EnvCell static list.
+const SHOW_DROP_MARKERS = new URLSearchParams(globalThis.location?.search || "").get("cellDropMarkers") === "on";
+const renderCellStatic = (did) => did !== 0x02000c39 || SHOW_DROP_MARKERS;
 // ?objWindowRig (flight experience, 2026-11-01; DEFAULT ON, `=off` escape). The object window (?objRadius) and
 // the static-script radius were centred on the wasm RENDER SET. In flight that set stops following the aircraft
 // (the 1070 tour A residency log: 603 of 641 object-window hides fired at Chebyshev 4 from the aircraft — inside
@@ -1202,7 +1213,7 @@ function _kickInteriorEarlyDeps(kick, scene3d, lbKey, lbHex, t0, wasmExports, mm
     try {
       const deps = typeof json === "string" ? JSON.parse(json) : json;
       surfaceDids = Array.isArray(deps?.cellSurfaceDids) ? deps.cellSurfaceDids.map((d) => d >>> 0) : [];
-      stabIds = Array.isArray(deps?.stabIds) ? deps.stabIds.map((d) => d >>> 0) : [];
+      stabIds = Array.isArray(deps?.stabIds) ? deps.stabIds.map((d) => d >>> 0).filter(renderCellStatic) : [];
       numCells = Number(deps?.numCells) || 0;
     } catch (e) {
       onFailed(e);
@@ -1834,9 +1845,8 @@ export async function buildEnvCellsForLandblock(scene3d, landblockId, wasmExport
   // GPU.) Builds in ~6ms chunks, yielding to the event loop between chunks.
   // Default ON; disable with `?noEnvcellTimeSlice=1`. Safe to yield here: Pass 1
   // already drained+freed every wasm handle, so no wasm linear memory is held
-  // across the await. Uses setTimeout — NOT requestIdleCallback (the `_ric_shim`
-  // replaces rIC with a microtask) and NOT rAF (never re-arms under
-  // `?renderOnDemand=1`).
+  // across the await. A timer works even when on-demand rendering
+  // pauses and there are no idle slots during streaming.
   let envcellTimeSlice = true;
   try {
     if (typeof globalThis !== "undefined" && globalThis.location && globalThis.location.search) {
@@ -1914,6 +1924,7 @@ export async function buildEnvCellsForLandblock(scene3d, landblockId, wasmExport
   // in-flight marker. A number that is never reissued cannot alias.
   const buildGen = ++_envCellBuildSeq;
   scene3d.envCellBuildGen.set(lbKey, buildGen);
+  const ownsBuild = () => scene3d.envCellBuildGen.get(lbKey) === buildGen;
   // `?interiorWallsFirst` timing base (console + counters only).
   const buildT0 = _earlyBakeNowMs();
   // `?interiorEarlyBake` kick handle (null when off / not the player's LB /
@@ -1944,7 +1955,7 @@ export async function buildEnvCellsForLandblock(scene3d, landblockId, wasmExport
     // Legit no-interior LB (open countryside) — mark loaded so the
     // per-position-update re-fires stay cheap. A prefetch ERROR throws
     // out of this function instead (not marked → retried).
-    scene3d.envCellLoadedLbs.add(lbKey);
+    if (ownsBuild()) scene3d.envCellLoadedLbs.add(lbKey);
     return {
       landblockId: lbKey,
       cellCount: 0,
@@ -2033,6 +2044,10 @@ export async function buildEnvCellsForLandblock(scene3d, landblockId, wasmExport
     const stPlacements = pl.takeStaticObjects();
     for (const so of stPlacements) {
       const did = so.did >>> 0;
+      if (!renderCellStatic(did)) {
+        so.free?.();
+        continue;
+      }
       uniqueStaticDids.add(did);
       staticSnaps.push({
         did,
@@ -2278,7 +2293,9 @@ export async function buildEnvCellsForLandblock(scene3d, landblockId, wasmExport
   // rebuilds from scratch); feeding again without releasing would DOUBLE every
   // interior surface. The grid's own release is TILE-scoped (2×2 LBs) and
   // cannot stand in. No-op unless the pooled world is armed and this LB fed.
-  releasePooledCellsForLb(lbKey);
+  // A suspended fetch may resume after its replacement has started feeding
+  // the same cells. Only the current build may release or submit surfaces.
+  if (ownsBuild()) releasePooledCellsForLb(lbKey);
   const envCellPools = envCellPoolsActive();
   let cellCount = 0;
   let staticObjectCount = 0;
@@ -2316,6 +2333,7 @@ export async function buildEnvCellsForLandblock(scene3d, landblockId, wasmExport
   const deferredCellStatics = [];
   let _chunkStart = performance.now();
   for (const snap of snapshots) {
+    if (!ownsBuild()) break; // also covers re-entry during frameWorkW6Yield
     const cellContainer = new THREE.Group();
     cellContainer.name = `envcell-${snap.cellId.toString(16).padStart(8, "0")}`;
     const l2sh = computeEnvCellL2Sh(snap);
@@ -2593,7 +2611,10 @@ export async function buildEnvCellsForLandblock(scene3d, landblockId, wasmExport
     // the entire landblock without redundant per-cell buffer copies).
     if ((!IB_ON || scene3d.csmEnabled) && cellStaticMergeEnabled()) {
       try {
-        const r = mergeCellStatics(THREE, target, { shadow: cellsShadow, canCastShadow: materialCanCastShadow });
+        const r = mergeCellStatics(THREE, target, {
+          origin: landblockOrigin(snap.cellId),
+          shadow: cellsShadow, canCastShadow: materialCanCastShadow,
+        });
         for (const g of r.geometries) lbDisposableGeometries.push(g);
         cellContainer.userData.mergedStatics = r.props;
         _cellStaticMergeStats.props += r.props;
@@ -2637,7 +2658,7 @@ export async function buildEnvCellsForLandblock(scene3d, landblockId, wasmExport
   // parent so we hand compileAsync a single subtree.
   const renderer = scene3d.renderer;
   const camera = scene3d.camera;
-  if (newCells.length > 0 && renderer && camera && typeof renderer.compile === "function") {
+  if (ownsBuild() && newCells.length > 0 && renderer && camera && typeof renderer.compile === "function") {
     const tempParent = new THREE.Group();
     for (const { container } of newCells) tempParent.add(container);
     try {
@@ -3599,7 +3620,7 @@ export function tickCellVisibility3D(scene3d, sessionHandle) {
   // outdoors, a room stays in the set only if its screen rect touches a
   // front-facing, on-screen door/window aperture (retail reaches interiors
   // from outside only through building portals). 141 interior draws were in
-  // view at LB 0xE632. Same arming as the occlusion culler: never indoors /
+  // view at LB 0xE632. Same arming as the cell proxies: never indoors /
   // split-armed / under ?cellBugParity. A throw steps aside for the frame.
   if (!isIndoor && !splitArmed && !CELL_BUG_PARITY && visibleSet.size > 0 && interiorApertureCullActive()) {
     try {
@@ -3613,12 +3634,20 @@ export function tickCellVisibility3D(scene3d, sessionHandle) {
   // interior cells whose (shrunk) bounds put no sample on screen last frame:
   // the walls hide them. Through a doorway/window, or over an open courtyard
   // wall, the box shows and the cell stays. The current cell is never a
-  // candidate. Indoors / split-armed the culler is disarmed (all visible).
+  // candidate. In a sealed dungeon the portal walk owns the rooms. Rigs may
+  // still be behind walls in those rooms. Test them in the cells pass with
+  // the walls, only once the landscape pass is reliably empty.
   const occ = getOcclusionCuller(scene3d, THREE);
   if (occ) {
     const occCam = scene3d.cameraSwitcher?.activeCamera ?? scene3d.camera ?? null;
-    occ.beginFrame(occCam, !isIndoor && !splitArmed);
-    if (occ.armed && !CELL_BUG_PARITY) {
+    // The seal runs later this tick. Require both its last verdict and this
+    // tick's residency, then recheck the final verdict in entities.js.
+    const indoorRigs = sealed && splitArmed && !CELL_BUG_PARITY &&
+      scene3d._indoorLandscapeGate?.skip === true &&
+      _lsCellState?.allResident === true && _lsCellState.bfsOutdoor === false;
+    occ.beginFrame(occCam, (!isIndoor && !splitArmed) || indoorRigs,
+      indoorRigs ? RENDER_LAYER_INDOOR : RENDER_LAYER_WORLD);
+    if (occ.armed && !indoorRigs && !CELL_BUG_PARITY) {
       for (const cid of visibleSet) {
         if (cid === (cellId >>> 0)) continue;
         const container = registry.get(cid);
@@ -3704,6 +3733,9 @@ export function tickCellVisibility3D(scene3d, sessionHandle) {
   if (castChanged) requestShadowRaster(scene3d.renderer, scene3d);
   // R3-5 `?interiorBatch`: cast rows, drift, plan / build / activate, one bits upload.
   if (IB_ON) syncInteriorBatches(scene3d, isIndoor, castOn);
+  if (CELL_STATIC_GROUPS && (sealed || scene3d._cellStaticGroups)) {
+    syncCellStaticGroups(scene3d, viewerCell, visibleSet, sealed && !CELL_BUG_PARITY && !scene3d._portalStencilPass);
+  }
 
   // Wave-3 diag hook: post-flip notify so diag.pvs can detect transitions
   // against the just-applied visibility state. Reuses `cellId` resolved

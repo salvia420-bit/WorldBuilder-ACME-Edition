@@ -65,6 +65,15 @@ function _ensureVertexDecl(vertexShader, decl) {
     : vertexShader;
 }
 
+// Maximum local displacement of the shear and frond terms in _windSwaySnippet.
+// The cantilever rises up to span 4, where it is below 29. The combined
+// tangential and vertical frond multiplier is below 14 even at height 30.
+// Add both maxima so visibility stays conservative at every phase.
+export function windDisplacementLimit(amplitude, flutter) {
+  const f = Math.abs(flutter);
+  return Math.abs(amplitude) * (29 * (1 + f) + 14 * (0.45 + 0.85 * f));
+}
+
 // The vertex displacement snippet. Config-INVARIANT GLSL (amp/freq/dir/base/
 // flutter all ride uniforms) so every config compiles to ONE program. Spliced
 // AFTER the per-instance-hash assignment so `vVfxHash` is written before read.
@@ -226,12 +235,19 @@ export const windSwayGpu = {
    * the color shader is edited — the shadow/depth pass uses a separate, unpatched
    * material, so casters keep rest-pose geometry (acceptable sub-degree shadow
    * drift for a gentle sway).
-   * @param {{vertexShader:string}} shader
+   * @param {{vertexShader:string, uniforms?:object}} shader
+   * @param {{material?:object}} [context]
    */
-  inject(shader) {
+  inject(shader, { material } = {}) {
     let vs = shader.vertexShader || "";
     if (vs.indexOf(WINDSWAY_MARKER) !== -1) return;           // already patched (recompile)
     if (vs.indexOf("#include <begin_vertex>") === -1) return; // non-standard material — inert
+
+    if (material) {
+      material.__windDisplacement = windDisplacementLimit(
+        shader.uniforms?.uWindAmp?.value, shader.uniforms?.uWindFlutter?.value,
+      );
+    }
 
     // 1) Declare uniforms (uTime shared; the rest windSway-private).
     vs = _ensureVertexDecl(vs, "uniform float uTime;");
@@ -240,6 +256,7 @@ export const windSwayGpu = {
     vs = _ensureVertexDecl(vs, "uniform vec2 uWindDir2;");
     vs = _ensureVertexDecl(vs, "uniform float uWindBaseZ;");
     vs = _ensureVertexDecl(vs, "uniform float uWindFlutter;");
+    vs = _ensureVertexDecl(vs, "#define HB_WIND_WORLD_XY");
     shader.vertexShader = vs;
 
     // 2) Guarantee the per-instance hash varying + its derivation are present AND

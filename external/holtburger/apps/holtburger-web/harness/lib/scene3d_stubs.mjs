@@ -14,19 +14,19 @@
 import { readFileSync } from "node:fs";
 import { stripExports } from "./splice_module.mjs";
 
-// ./shader_logdepth.js is pure (no imports): suites get its GENUINE exports, so
-// a suite asserting on a depth-bias patch sees the production GLSL.
-const genuineShaderLogdepth = (name) =>
+// For import-free helpers, load the real flag readers and shader patches.
+// Keep their module state local to the same spliced material cache.
+const pureExport = (file, name) =>
   "(() => {\n" +
-  stripExports(readFileSync(new URL("../../scene3d/shader_logdepth.js", import.meta.url), "utf8")) +
+  stripExports(readFileSync(new URL(`../../scene3d/${file}.js`, import.meta.url), "utf8")) +
   `\nreturn ${name};\n})()`;
 
 /** Stubs for every module `scene3d/materials.js` statically imports. */
 export const MATERIALS_JS_STUBS = Object.freeze({
-  // ./shader_logdepth.js — `?reversedZ=on` vertex twins of the log-depth biases
-  // (2026-10-17). Genuine (see genuineShaderLogdepth).
-  reversedBiasScale: genuineShaderLogdepth("reversedBiasScale"),
-  reversedDepthBiasVertexGlsl: genuineShaderLogdepth("reversedDepthBiasVertexGlsl"),
+  reversedBiasScale: pureExport("shader_logdepth", "reversedBiasScale"),
+  reversedDepthBiasVertexGlsl: pureExport("shader_logdepth", "reversedDepthBiasVertexGlsl"),
+  patchRetailLightPars: pureExport("light_loops", "patchRetailLightPars"),
+  readSearchParam: pureExport("search_param", "readSearchParam"),
   // ./adapter.js — pixel→texture uploads. Suites that need a real texture
   // override these; the default is "no texture produced".
   surfacePixelsToTexture: "() => null",
@@ -37,6 +37,7 @@ export const MATERIALS_JS_STUBS = Object.freeze({
   // ./vfx_flags.js
   aoMapIntensityValue: "() => 0.6",
   materialBakeEnabled: "() => false",
+  packedTexchanEnabled: "() => true",
   // ./quality.js
   getQuality: "() => null",
   // ./batched_material_variant.js

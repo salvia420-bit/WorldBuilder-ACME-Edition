@@ -93,7 +93,10 @@ in GroundIrradiance vGroundIrradiance;
 in CloudsIrradiance vCloudsIrradiance;
 
 layout(location = 0) out vec4 outputColor;
-layout(location = 1) out vec3 outputDepthVelocity;
+layout(location = 1) out vec4 outputDepthVelocity;
+#ifdef HB_CLOUD_TAPS
+uniform float hbCloseDepth;
+#endif
 #ifdef SHADOW_LENGTH
 layout(location = 2) out float outputShadowLength;
 #endif // SHADOW_LENGTH
@@ -355,12 +358,17 @@ float marchOpticalDepth(
     max(0.0, remap(mipLevel, 0.0, 1.0, float(maxIterationCount + 1), 1.0) - jitter)
   );
   if (iterationCount == 0) {
+    // This is an out parameter. The shadow lookup still uses it when
+    // there were no local samples on the ray to the sun.
+    rayDistance = 0.0;
     // Fudge factor to approximate the mean optical depth.
     // TODO: Remove it.
     return 0.5;
   }
   float stepSize = minSecondaryStepSize / float(iterationCount);
-  float nextDistance = stepSize * jitter;
+  // Keep the stochastic iteration count above. Centre the short light
+  // ray within its first segment so its shadow does not pulse as much.
+  float nextDistance = stepSize * (0.4 + 0.2 * jitter);
   float opticalDepth = 0.0;
   for (int i = 0; i < iterationCount; ++i) {
     rayDistance = nextDistance;
@@ -486,10 +494,25 @@ vec4 marchClouds(
 
   float maxRayDistance = rayNearFar.y - rayNearFar.x;
   float stepSize = minStepSize + (perspectiveStepScale - 1.0) * rayNearFar.x;
-  // I don't understand why spatial aliasing remains unless doubling the jitter.
-  float rayDistance = stepSize * jitter * 2.0;
+  // Keep the first sample inside its segment. Doubling jitter skipped
+  // whole cloud banks on alternate frames. At cloud entry use shorter,
+  // centred segments, clipping the last one at scene depth. Recover
+  // the regular step by sample five.
+  float hbEntry = 1.0 - smoothstep(0.0, 250.0, rayNearFar.x);
+  float hbEntryStep = stepSize * mix(1.0, 0.2, hbEntry);
+  float hbFullStep = stepSize;
+  float hbPhase = mix(jitter, 0.45 + 0.1 * jitter, hbEntry);
+  float hbStart = 0.0;
+  float rayDistance = stepSize * hbPhase;
 
   for (int i = 0; i < maxIterationCount; ++i) {
+    if (i < 5 && hbEntry > 0.0) {
+      stepSize = min(hbEntryStep, maxRayDistance - hbStart);
+      if (stepSize <= 0.0) break;
+      rayDistance = hbStart + hbPhase * stepSize;
+      hbStart += stepSize;
+      hbEntryStep = min(hbFullStep, hbEntryStep * 1.5);
+    }
     if (rayDistance > maxRayDistance) {
       break; // Termination
     }
@@ -810,7 +833,8 @@ vec2 getHazeRayNearFar(const IntersectionResult intersections) {
 #endif // HAZE
 
 float getRayDistanceToScene(const vec3 rayDirection, out float viewZ) {
-  float depth = readDepthValue(depthBuffer, vUv * targetUvScale + temporalJitter);
+  vec2 depthUv = clamp((vUv + temporalJitter) * targetUvScale, vec2(0.0), min(targetUvScale, vec2(1.0)));
+  float depth = readDepthValue(depthBuffer, depthUv);
   if (depth < 1.0 - 1e-7) {
     depth = reverseLogDepth(depth, cameraNear, cameraFar);
     viewZ = getViewZ(depth);
@@ -823,7 +847,7 @@ float getRayDistanceToScene(const vec3 rayDirection, out float viewZ) {
 void main() {
   #ifdef DEBUG_SHOW_SHADOW_MAP
   outputColor = getCascadedShadowMaps(vUv);
-  outputDepthVelocity = vec3(0.0);
+  outputDepthVelocity = vec4(0.0);
   #ifdef SHADOW_LENGTH
   outputShadowLength = 0.0;
   #endif // SHADOW_LENGTH
@@ -872,7 +896,7 @@ void main() {
     vec2 globeUv = getGlobeUv(rayOrigin);
     #ifdef DEBUG_SHOW_UV
     outputColor = vec4(vec3(checker(globeUv, localWeatherRepeat + localWeatherOffset)), 1.0);
-    outputDepthVelocity = vec3(0.0);
+    outputDepthVelocity = vec4(0.0);
     #ifdef SHADOW_LENGTH
     outputShadowLength = 0.0;
     #endif // SHADOW_LENGTH
@@ -897,7 +921,7 @@ void main() {
 
     #ifdef DEBUG_SHOW_SAMPLE_COUNT
     outputColor = vec4(vec3(sampleCount) / vec3(500.0, 5.0, 5.0), 1.0);
-    outputDepthVelocity = vec3(0.0);
+    outputDepthVelocity = vec4(0.0);
     #ifdef SHADOW_LENGTH
     outputShadowLength = 0.0;
     #endif // SHADOW_LENGTH
@@ -976,7 +1000,7 @@ void main() {
 
   #ifdef DEBUG_SHOW_FRONT_DEPTH
   outputColor = vec4(turbo(frontDepth / maxRayDistance), 1.0);
-  outputDepthVelocity = vec3(0.0);
+  outputDepthVelocity = vec4(0.0);
   #ifdef SHADOW_LENGTH
   outputShadowLength = 0.0;
   #endif // SHADOW_LENGTH
@@ -984,19 +1008,35 @@ void main() {
   #endif // DEBUG_SHOW_FRONT_DEPTH
 
   #ifdef HAZE
-  vec4 haze = approximateHaze(
-    cameraNear * rayDirection + cameraPosition,
-    rayDirection,
-    hazeRayNearFar.y - hazeRayNearFar.x,
-    cosTheta,
-    shadowLength
-  );
-  color.rgb = mix(color.rgb, haze.rgb, haze.a);
-  color.a = color.a * (1.0 - haze.a) + haze.a;
+  if (hitClouds || (!intersectsScene && rayDistanceToScene <= 0.0)) {
+    vec4 haze = approximateHaze(
+      cameraNear * rayDirection + cameraPosition,
+      rayDirection,
+      hazeRayNearFar.y - hazeRayNearFar.x,
+      cosTheta,
+      shadowLength
+    );
+    color.rgb = mix(color.rgb, haze.rgb, haze.a);
+    color.a = color.a * (1.0 - haze.a) + haze.a;
+  }
   #endif // HAZE
 
   outputColor = color;
-  outputDepthVelocity = depthVelocity;
+  // The motion target already has four half-float channels. The spare
+  // one carries the original scene class and whether this march contributed.
+  // Classify here so the long march need not keep another value alive.
+  // getRayDistanceToScene sets sceneViewZ to zero for sky.
+  float depthClass = 0.0;
+  #ifdef HB_CLOUD_TAPS
+  float closeViewZ = getViewZ(reverseLogDepth(hbCloseDepth, cameraNear, cameraFar));
+  depthClass = sceneViewZ == 0.0 ? 3.0 : (sceneViewZ > closeViewZ ? 1.0 : 0.0);
+  if (any(notEqual(color, vec4(0.0)))) depthClass += 4.0;
+  // Bit 3 identifies sky and terrain beyond the local silhouettes.
+  // Keep it separate from the active-march bit. The upscaler may
+  // then share a cloud across the edge of the distant landscape.
+  if (sceneViewZ == 0.0 || sceneViewZ < -7500.0) depthClass += 8.0;
+  #endif
+  outputDepthVelocity = vec4(depthVelocity, depthClass);
   #ifdef SHADOW_LENGTH
   outputShadowLength = shadowLength * METER_TO_LENGTH_UNIT;
   #endif // SHADOW_LENGTH

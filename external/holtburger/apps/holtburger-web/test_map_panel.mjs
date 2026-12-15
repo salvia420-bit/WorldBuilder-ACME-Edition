@@ -176,6 +176,30 @@ check("MAP_LOCATIONS: 53 retail notes; every Locations.txt landing point within 
   if (exact < 45) throw new Error(`only ${exact} exact entries`);
 });
 
+check("NPC targets use the dots at their current positions", () => {
+  const pointer = { x: 62, y: 94 };
+  const a = { x: 63, y: 94, guid: 7 };
+  const b = { x: 60, y: 92, guid: 11 };
+  const dots = [b, a];
+  assertEq(M.mapDotAt(dots, pointer), a, "closest");
+  a.x += 32;
+  assertEq(M.mapDotAt(dots, pointer), b, "a moved away");
+  b.y -= 12;
+  assertEq(M.mapDotAt(dots, pointer), null, "clear space");
+  assertEq(M.mapDotAt(null, pointer), null, "no layer");
+});
+
+check("the detailed map uses a fixed hit radius around actual town destinations", () => {
+  for (const name of ["Holtburg", "Sanamar", "Frore"]) {
+    const town = M.ALL_MAP_LOCATIONS.find(t => t.name === name);
+    const { x, y } = coordsToMapPx(town.ew, town.ns);
+    for (const scale of [16, 64, 384]) {
+      assertEq(M.localTownAtMapPx(x, y + 9 / scale, scale)?.name, name, "on marker");
+      assertEq(M.localTownAtMapPx(x, y + 11 / scale, scale), null, "free pin outside marker");
+    }
+  }
+});
+
 check("locationAtMapPx hits Holtburg's rect, misses open water", () => {
   assertEq(locationAtMapPx(168, 81)?.name, "Holtburg", "holtburg");
   assertEq(locationAtMapPx(3, 3), null, "corner");
@@ -251,11 +275,54 @@ check("waypointVector: distance in coords/metres + bearing", () => {
   assertEq([formatDistance(240), formatDistance(1234), formatDistance(25000)], ["240 m", "1.2 km", "25 km"], "fmt");
 });
 
+check("recorded waypoints leave an open gap after a portal", () => {
+  const from = { lb: 0xa9b40019, x: 84, y: 7 };
+  const gate = { ...from, x: 140, portal: true };
+  const landing = { ...from, lb: 0x83700017 };
+  const last = { ...landing, y: 151 };
+  const p = { from, legs: [from, gate, landing, last], recorded: true };
+  const r = M.projectMapRoute(p);
+  assertEq(r.runs.map(t => t.kind), ["recorded", "portal", "recorded"], "portal marker only");
+  assertEq(r.runs[1].points.length, 1, "no line through the portal");
+  assertEq(r.runs[2].points[0], M.projectMapRoute({ from: landing, legs: [last] }).start, "separate walk");
+  assertEq(M.projectMapRoute({ ...p, legacy: true }).runs[0].points.at(-1), r.start, "legacy arrival");
+  assertEq(M.projectMapRoute({ ...p, legs: [{ ...gate, indoor: true }] }), null, "interior");
+});
+
+check("route preview follows each landing, including a terminal portal", () => {
+  const from = { lb: 0xa9b40019, x: 84, y: 7 };
+  const gate = { ...from, x: 140, portal: true };
+  const p = { from, legs: [{ ...gate, portal: false, x: 104 }, { ...gate, stitch: true }, gate],
+    landings: [{ leg: 2, ns: 0, ew: 0 }, { leg: 1, ns: 8.1, ew: -97.1 }] };
+  const r = M.projectMapRoute(p);
+  assertEq(r.runs.map(t => t.kind), ["walk", "gap", "portal", "walk", "portal"], "segments");
+  assertEq(r.runs[3].points[0], coordsToMapPx(-97.1, 8.1), "start of second walk");
+  assertEq(r.end, coordsToMapPx(0, 0), "terminal portal");
+  for (const [w, h] of [[342, 192], [850, 540]]) {
+    const view = M.fitMapRoute(r, w, h);
+    for (const run of r.runs) for (const q of run.points) {
+      const { x, y } = toLocalPx(view, q.x, q.y);
+      assertEq(x > 32 && x < w - 32 && y > 32 && y < h - 32, true, "inside viewport");
+    }
+  }
+  assertEq(M.projectMapRoute({ ...p, landings: [] }), null, "no made-up landing");
+  assertEq(M.projectMapRoute({ ...p, legs: [gate, {}] }), null, "invalid leg");
+  assertEq(M.projectMapRoute({ ...p, landings: [p.landings[0], p.landings[0]] }), null, "wrong index");
+  const adjacent = M.projectMapRoute({ from, legs: [from] });
+  assertEq(M.fitMapRoute(adjacent, 420, 300).scale, 64, "small route stays at max zoom");
+  assertEq(M.fitMapRoute(adjacent, 420, 300, 384).scale, 384, "fit short walks on the detailed map");
+});
+
 check("sanitizeWaypoint rejects junk and clamps labels", () => {
   assertEq(sanitizeWaypoint({ ew: 1, ns: 2, label: "x".repeat(60) })?.label.length, 48, "label clamp");
   assertEq(sanitizeWaypoint({ ew: "a", ns: 2 }), null, "nan");
   assertEq(sanitizeWaypoint({ ew: 500, ns: 2 }), null, "range");
   assertEq(sanitizeWaypoint(null), null, "null");
+  for (const coord of [null, false, [], "", "  "]) {
+    assertEq(sanitizeWaypoint({ ns: coord, ew: 3 }), null, "missing northing");
+    assertEq(sanitizeWaypoint({ ns: 0, ew: coord }), null, "missing easting");
+  }
+  assertEq(sanitizeWaypoint({ ns: "0", ew: -2 })?.ns, 0, "a genuine zero survives");
 });
 
 console.log("\n===========================================================");
@@ -330,6 +397,21 @@ check("calendarFromHandle falls back to the hardcoded tables", () => {
 console.log("\n===========================================================");
 console.log("Expanded map — view maths");
 console.log("===========================================================\n");
+
+check("pinch translates the midpoint and never exceeds zoom limits", () => {
+  const v = {scale: 16, ox: -92, oy: -481};
+  const a = {x: 110, y: 40}, b = {x: 210, y: 40};
+  const focus = toMapPx(v, 160, 40);
+  const p = {x: 95, y: 130}, q = {x: 295, y: 130};
+  for (const max of [384, 24]) {
+    const moved = M.pinchView(v, a, b, p, q, 1, max);
+    assertEq(moved.scale, Math.min(32, max), "zoom range");
+    const after = toMapPx(moved, 195, 130);
+    assertNear(after.x, focus.x, 1e-8, "x anchor");
+    assertNear(after.y, focus.y, 1e-8, "y anchor");
+  }
+  assertEq(M.pinchView(v, a, b, p, p, 3, 384).scale, 3, "coincident contacts");
+});
 
 check("zoomAt keeps the map point under the cursor fixed", () => {
   const v0 = { scale: 2, ox: 30, oy: -40 };

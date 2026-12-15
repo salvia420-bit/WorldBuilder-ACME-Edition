@@ -54,6 +54,17 @@ console.log("\n-- 1. flag reader (default OFF; exact-match `on`) --");
     check(`1.${search || "(absent)"} -> ${want}, ${mb} MB`, got === want && M.statGeomCacheBudgetMb() === mb,
       `${got} ${M.statGeomCacheBudgetMb()}`);
   }
+  for (const [search, want, mb] of [
+    ["?statGeomCache=on:128", true, 128], ["", true, 64], ["?statGeomCache=32", true, 32],
+    ["?statGeomCache=on:1025", true, 64], ["?statGeomCache=OFF", false, 64],
+    ["?statGeomCache=0", false, 64], ["?statGeomCache=false", false, 64], ["?statGeomCache=no", false, 64],
+  ]) {
+    globalThis.location = { search };
+    M.armStaticGeomCacheDefault(true);
+    check(`1.live ${search || "(absent)"} -> ${want}, ${mb} MB`,
+      M.statGeomCacheEnabled() === want && M.statGeomCacheBudgetMb() === mb);
+  }
+  M.armStaticGeomCacheDefault(false);
   if (_l === undefined) delete globalThis.location; else globalThis.location = _l;
   M.__setStatGeomCacheForTest(false, 64);
   M.__resetStaticGeomCacheForTest();

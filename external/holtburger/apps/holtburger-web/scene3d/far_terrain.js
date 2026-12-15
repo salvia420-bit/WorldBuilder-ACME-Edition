@@ -28,7 +28,7 @@
 // WHAT THIS DELIBERATELY IS NOT
 // ===========================================================================
 //   * It does NOT touch terrain_batch.js. Far patches are this module's own
-//     merged meshes with their own 1-sampler material. TB_SLOT_CAPACITY = 256
+//     merged meshes with their own composite material. TB_SLOT_CAPACITY = 256
 //     bounds only the NEAR monolith ring (121 slots at R_near=5).
 //   * It does NOT fetch statics, buildings, scenery, spawns or cells for far
 //     landblocks, does NOT enter the terrain LRU, and does NOT create a per-LB
@@ -60,6 +60,7 @@
 // ===========================================================================
 
 import * as THREE from "three";
+import { readSearchParam } from "./search_param.js";
 import {
   cellSwToNeCut,
   triangleGradInCell,
@@ -67,6 +68,9 @@ import {
 } from "./terrain_oracle.js";
 import {
   TERRAIN_SHARED_TAIL_GLSL,
+  TERRAIN_CLOUD_GLSL,
+  TERRAIN_DISTANT_WATER_GLSL,
+  terrainCloudReceiver,
   glslFingerprint,
 } from "./terrain_shared_glsl.js";
 import { radialFogTerrainGlsl } from "./radial_fog.js";
@@ -75,7 +79,7 @@ import { REVERSED_BIAS_NOMINAL_FAR } from "./shader_logdepth.js";
 // landblocks the far ring draws and which it discards (rlogSetFarProbe below).
 import { residencyLogEnabled, rlogSetFarProbe } from "./residency_log.js";
 // ?lbFade (flight experience Phase 1): the near ring's per-landblock presence replaces the discard SQUARE.
-import { lbFadeOn, lbFadeUniforms, lbBandDefines, LB_HANDOFF_GLSL } from "./lb_presence.js";
+import { lbFadeOn, lbFadeUniforms, lbBandDefines, LB_BAND_ALL, LB_HANDOFF_GLSL, WIN } from "./lb_presence.js";
 import { stampVertexWaterAuxBytes } from "./terrain_water_flow.js";
 import {
   farTerrainEnabled,
@@ -393,7 +397,7 @@ export function retailLandNormals(heights, lbX, lbY) {
 }
 
 // ===========================================================================
-// The far-patch shader — 1 sampler, ~30 instructions
+// The far-patch shader — baked terrain, live clouds and reflected sky
 // ===========================================================================
 
 export const FAR_VERTEX_GLSL = /* glsl */ `
@@ -412,6 +416,7 @@ out vec2 vTileUv;
 out vec3 vAcNormal;
 out vec3 vAcLightNormal;
 out vec2 vWorldXy;
+out float vWorldZ;
 out float vViewDepth;
 
 #if defined( USE_LOGARITHMIC_DEPTH_BUFFER ) || defined( USE_LOGDEPTHBUF )
@@ -433,6 +438,7 @@ void main() {
   vAcNormal = acNormal;
   vAcLightNormal = acLightNormal;
   vWorldXy = uPatchOriginXy + position.xy;
+  vWorldZ = position.z;
 
   vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
   vViewDepth = -mvPos.z;
@@ -458,6 +464,7 @@ in vec2 vTileUv;
 in vec3 vAcNormal;
 in vec3 vAcLightNormal;
 in vec2 vWorldXy;
+in float vWorldZ;
 in float vViewDepth;
 
 out vec4 fragColor;
@@ -468,8 +475,7 @@ in float vFragDepth;
 in float vIsPerspective;
 #endif
 
-// THE one sampler. The monolith runs 16 (the WebGL2 guaranteed minimum) on
-// these same pixels today.
+// One albedo sample replaces the detailed terrain layer and mask taps.
 uniform sampler2D uComposite;
 
 // Live lighting — pushed every tick from the SAME per-LB terrain material the
@@ -483,9 +489,16 @@ uniform vec3 uAcAmbColor;
 uniform float uAcAmbLevel;
 uniform float uDetailNormalEnabled;
 uniform float uSlopeShadingEnabled;
-uniform vec3 uCamAc;
+uniform highp samplerCube uEnvCube;
+uniform float uIblEnabled;
+uniform float uWaterEnvEnabled;
 uniform float uWaterReflect;
+uniform float uTime;
 uniform float uSunGlint;
+uniform highp sampler2DArray uCloudShadowMap;
+uniform float uCloudShadowEnabled;
+uniform mat4 uCloudShadowMatrix0;
+uniform float uCloudShadowStrength;
 
 // Near-ring handoff. uPlayerLbXy is the player's integer landblock; uNearFadeLb
 // is the near ring's EFFECTIVE radius (governor-aware) + a half-LB so the
@@ -511,8 +524,12 @@ ${LB_HANDOFF_GLSL}
 uniform float uFarDepthBias;
 
 ${TERRAIN_SHARED_TAIL_GLSL}
+${TERRAIN_CLOUD_GLSL}
+${TERRAIN_DISTANT_WATER_GLSL}
 
 void main() {
+  // Derivatives must be evaluated before the landblock discard.
+  float wFoot = max(length(dFdx(vWorldXy)), length(dFdy(vWorldXy)));
   // --- near-ring handoff --------------------------------------------------
   // The near ring is OPAQUE and fully covers d < uNearFadeLb, so a discarded
   // far fragment there costs nothing and is never seen. discard (not alpha
@@ -572,26 +589,21 @@ void main() {
   if (uSlopeShadingEnabled > 0.5 && !acGouraud) {
     ndotl *= terrainSunNdotl(normalize(vAcNormal), sunDir);
   }
-  // cloudShadow and csmShadow are structurally 1.0 out here: the cloud-shadow
-  // matrix covers cascade 0 (~10% of view distance) and csmShadowFactor returns
-  // 1.0 for viewDepth > uCsmFar (~300 m). Passing the literals keeps the shared
-  // expression identical while spending no sampler on a term that cannot fire.
-  vec3 lit = terrainApplyLight(albedo, ndotl, 1.0, 1.0);
-  if (waterW > 0.005) {
-    vec3 viewAc = normalize(vec3(vWorldXy, 0.0) - uCamAc);
-    vec3 farWN = normalize(mix(vec3(0.0, 0.0, 1.0), farGeomN, farWaterfallSlope));
-    float cosT = clamp(dot(-viewAc, farWN), 0.0, 1.0);
-    float fresW = (0.02 + 0.98 * pow(1.0 - cosT, 5.0)) * (1.0 - 0.72 * farWaterfallSlope);
-    vec3 skyCol = uAcAmbColor * max(uAcAmbLevel, 0.22) * vec3(0.85, 0.98, 1.25);
-#ifdef USE_FOG
-    skyCol = mix(skyCol, fogColor, 0.60);
-#endif
-    vec3 halfAc = normalize(sunDir - viewAc);
-    float farGlint = pow(clamp(dot(farWN, halfAc), 0.0, 1.0), 96.0) * uSunGlint
-                   * smoothstep(0.05, 0.25, sunDir.z) * min(length(uAcSunVec) * 1.25, 1.0);
+  // The composite stores albedo only. Continue the live cloud shadow across
+  // both patch borders, evaluating it at the terrain height even on slopes.
+  float cloudShadow = 1.0;
+  if (uCloudShadowEnabled > 0.5) {
+    vec3 worldPos = vec3(vWorldXy.x, vWorldZ, -vWorldXy.y);
+    cloudShadow = terrainCloudShadow(uCloudShadowMap, uCloudShadowMatrix0, worldPos, uCloudShadowStrength);
+  }
+  vec3 lit = terrainApplyLight(albedo, ndotl, cloudShadow, 1.0);
+  if (waterW > 0.005 && uWaterEnvEnabled > 0.5) {
+    vec3 eye = vec3(cameraPosition.x, -cameraPosition.z, cameraPosition.y);
+    vec3 viewAc = normalize(vec3(vWorldXy, vWorldZ) - eye);
+    vec3 sheen = terrainWaterLight(viewAc, farGeomN, farWaterfallSlope, wFoot, sunDir, uSunGlint, cloudShadow);
     vec3 farCascade = (uAcSunColor * max(dot(farGeomN, sunDir), 0.25)
                      + uAcAmbColor * max(uAcAmbLevel, 0.28)) * vec3(0.38, 0.52, 0.58) * farWaterfallSlope;
-    lit += (skyCol * fresW * uWaterReflect + uAcSunColor * farGlint * 0.45 + farCascade) * waterW;
+    lit += (sheen + farCascade) * waterW;
   }
 
   fragColor = vec4(terrainApplyFog(lit, vViewDepth), 1.0);
@@ -633,7 +645,7 @@ export function _farGlslForTest() {
  * 24/48/96/192 m tiers with TransAdjust edge stitching — but that was a 1999
  * hardware concession that throws away the mountain silhouette, which is THE
  * far-field read in Dereth. 625 far LBs at subdiv 1 is ~80 k triangles through
- * a 1-sampler shader; measured terrain cost at 441 full-fat LBs was 9-11 ms
+ * a composite shader; measured terrain cost at 441 full-fat LBs was 9-11 ms
  * standalone, so this rounds to zero.)
  *
  * @param {Map<number, object>} lbData lbKey -> { positions, indices, acNormals, acLightNormals }
@@ -1136,8 +1148,11 @@ function ensureFarMaterial(scene3d) {
       uAcAmbLevel: { value: 0.2 },
       uDetailNormalEnabled: { value: 0.0 },
       uSlopeShadingEnabled: { value: 0.0 },
-      uCamAc: { value: new THREE.Vector3(0, 0, 120) },
+      uEnvCube: { value: null },
+      uIblEnabled: { value: 0.0 },
+      uWaterEnvEnabled: { value: 1.0 },
       uWaterReflect: { value: 0.35 },
+      uTime: { value: 0.0 },
       uSunGlint: { value: 1.0 },
       uPlayerLbXy: { value: new THREE.Vector2(0, 0) },
       uNearFadeLb: { value: 5.5 },
@@ -1185,6 +1200,9 @@ function ensureFarMaterial(scene3d) {
 function makePatchMaterial(scene3d, patch) {
   const base = ensureFarMaterial(scene3d);
   const mat = base.clone();
+  // Bind live render targets after cloning the template. Three clears
+  // render-target textures when cloning a ShaderMaterial.
+  Object.assign(mat.uniforms, terrainCloudReceiver(scene3d));
   // ?lbFade: clone() deep-copies uniforms (a cloned Texture would never see the field's updates) — share them.
   if (base.uniforms.hbLbPresence) {
     mat.uniforms.hbLbPresence = base.uniforms.hbLbPresence;
@@ -1275,9 +1293,6 @@ function assertRadiusPolicy(scene3d) {
   const plb = playerLb(scene3d);
   if (!plb) return;
 
-  if (st.horizonSkirt) {
-    st.horizonSkirt.position.set(plb.x * METERS_PER_LANDBLOCK, plb.y * METERS_PER_LANDBLOCK, 0);
-  }
   // ⚠ THE FAR RING HAS NO INNER HOLE — it is baked and drawn across the whole
   // radius INCLUDING under the player (that is what saves you when the geometry
   // governor collapses the near ring), and a per-fragment discard hides it
@@ -1444,6 +1459,7 @@ export function initFarTerrain(scene3d, { parent, renderer } = {}) {
     texels: farTexelsPerLb(),
     texMergeEnabled: scene3d?.terrainOpts?.texMergeEnabled !== false,
     patches: new Map(),      // patchKey -> patch record
+    coverageVersion: -1,
     farLbKeys: new Set(),    // the LBs of the live patches (a retired patch drops its own)
     nearSeenLbs: new Set(),  // ?farDiag: LBs within the gate of the player (notePlayerNear)
     nearSeenAt: -1,
@@ -1490,6 +1506,12 @@ export function initFarTerrain(scene3d, { parent, renderer } = {}) {
 }
 
 const _patchKey = (px, py) => (((px & 0xff) << 8) | (py & 0xff)) >>> 0;
+
+// The fallback ring sits at sea level. Once the world grid is drawing it
+// would win the depth test against the ocean and cut a circle at 2 km.
+export function setFarHorizonCovered(covered) {
+  if (_state?.horizonSkirt) _state.horizonSkirt.visible = !covered;
+}
 
 /**
  * Per-frame driver. Cheap early-out when the ring is off.
@@ -1773,6 +1795,7 @@ function finishPatch(scene3d, patch) {
     mesh.userData = { __farTerrainPatch: true };
     patch.mesh = mesh;
     st.group.add(mesh);
+    st.coverageVersion = -1; // A mesh can arrive on a frame with no presence changes.
   }
   patch.state = "baked";
   // The per-LB bake geometry has done its job; the merged patch geometry owns
@@ -1789,6 +1812,46 @@ function finishPatch(scene3d, patch) {
     d.acLightNormals = null;
   }
   patch.lbData.clear();
+}
+
+// The fragment shader discards the ground under the near ring. Skip the
+// entire draw only when every block in the patch and a one-block border
+// (including all four diagonals) passes the shader's G > 0.5 test. The
+// border keeps the transition strip at an open edge, including during a
+// teleport, parking or a rebake. Partial coverage stays on the shader path.
+function coveredByNear(patch, bytes, origin) {
+  const x = patch.px * PATCH_LB - origin.x - 1;
+  const y = patch.py * PATCH_LB - origin.y - 1;
+  const n = PATCH_LB + 2;
+  if (x < 0 || y < 0 || x + n > WIN || y + n > WIN) return false;
+  for (let row = y; row < y + n; row++) {
+    const start = (row * WIN + x) * 2 + 1;
+    for (let i = start; i < start + 2 * n; i += 2) {
+      if (bytes[i] < 128) return false;
+    }
+  }
+  return true;
+}
+
+/** Run immediately after the presence upload. tickFarTerrain precedes it. */
+export function updateFarCoverage(st = _state) {
+  if (!st?.group.visible || !st.material) return;
+  const { uniforms, defines } = st.material;
+  const texture = uniforms.hbLbPresence?.value;
+  const bytes = texture?.image?.data, origin = uniforms.hbLbPresenceOrigin?.value;
+  const enabled = defines?.HB_FAR_PRESENCE !== undefined && defines.HB_LB_BAND !== LB_BAND_ALL
+    && !!origin && bytes?.length === WIN * WIN * 2;
+  const version = enabled ? texture.version : -2;
+  if (st.coverageVersion === version && st.coverageTexture === texture) return;
+  for (const patch of st.patches.values()) {
+    if (!patch.mesh) continue;
+    const covered = enabled && coveredByNear(patch, bytes, origin);
+    if (covered === !!patch.coveredByNear || (covered && !patch.mesh.visible)) continue;
+    patch.mesh.visible = !covered;
+    patch.coveredByNear = covered;
+  }
+  st.coverageVersion = version;
+  st.coverageTexture = texture;
 }
 
 function disposePatch(patch) {
@@ -1844,10 +1907,18 @@ function publishFarUniforms(scene3d) {
   st.nearEffectiveR = nearR;
   st.lastPlb = plb; // ?residencyLog: the centre the discard square uses this frame
 
+  const ts = scene3d?.frameTime?.tsSec;
+  const time = (Number.isFinite(ts) ? ts : performance.now() * 0.001) % 3600;
   const apply = (mat) => {
     const u = mat.uniforms;
+    u.uTime.value = time;
     if (src) {
       const s = src.uniforms;
+      if (mat !== st.material && s.uEnvCube) {
+        u.uEnvCube.value = s.uEnvCube.value;
+        u.uIblEnabled.value = u.uEnvCube.value ? (s.uIblEnabled?.value ?? 0) : 0;
+      }
+      if (s.uWaterEnvEnabled) u.uWaterEnvEnabled.value = s.uWaterEnvEnabled.value;
       if (s.uSunDir) u.uSunDir.value.copy(s.uSunDir.value);
       if (s.uAcGouraudEnabled) u.uAcGouraudEnabled.value = s.uAcGouraudEnabled.value;
       if (s.uAcSunVec) u.uAcSunVec.value.copy(s.uAcSunVec.value);
@@ -1865,10 +1936,6 @@ function publishFarUniforms(scene3d) {
       if (s.uSunGlint && u.uSunGlint) {
         u.uSunGlint.value = s.uSunGlint.value;
       }
-    }
-    const camPos = scene3d?.camera?.position;
-    if (camPos && u.uCamAc) {
-      u.uCamAc.value.set(camPos.x, -camPos.z, camPos.y);
     }
     if (plb) u.uPlayerLbXy.value.set(plb.x, plb.y);
     u.uNearFadeLb.value = fade;
@@ -1948,7 +2015,10 @@ export function farTerrainState(scene3d) {
   }
 
   let baked = 0; let ready = 0; let fetching = 0; let idle = 0;
+  let visible = 0, covered = 0;
   for (const p of st.patches.values()) {
+    if (p.mesh?.visible && st.group.visible) visible++;
+    if (p.coveredByNear) covered++;
     if (p.state === "baked") baked += 1;
     else if (p.state === "ready") ready += 1;
     else if (p.state === "fetching") fetching += 1;
@@ -1961,7 +2031,8 @@ export function farTerrainState(scene3d) {
     texelsPerLb: st.texels,
     patchLb: PATCH_LB,
     patches: st.patches.size,
-    patchesVisible: st.group.children.length,
+    patchesVisible: visible,
+    patchesCoveredByNear: covered,
     patchesBaked: baked,
     patchesReady: ready,
     patchesFetching: fetching,
@@ -1995,6 +2066,7 @@ export function farTerrainState(scene3d) {
  * is the entire point of baking albedo only.
  */
 export function bumpFarCompositeEpoch() {
+  if (_nearRvtState) _nearRvtState.baked = false;
   if (!_state) return 0;
   _state.epoch += 1;
   for (const patch of _state.patches.values()) disposePatch(patch);
@@ -2005,10 +2077,16 @@ export function bumpFarCompositeEpoch() {
 
 /** Full teardown (context loss / test seam). */
 export function disposeFarTerrain() {
+  if (_nearRvtState) {
+    _nearRvtState.target.dispose();
+    _nearRvtState = null;
+  }
   _disabled = false;
   if (!_state) return;
   for (const patch of _state.patches.values()) disposePatch(patch);
   _state.patches.clear();
+  _state.horizonSkirt.geometry.dispose();
+  _state.horizonSkirt.material.dispose();
   try { _state.group.parent?.remove(_state.group); } catch (_) { /* detached */ }
   try { _state.vtTex?.dispose(); _state.mergeTex?.dispose(); } catch (_) { /* nothing */ }
   try { _state.material?.dispose(); } catch (_) { /* nothing */ }
@@ -2027,7 +2105,7 @@ export const NEAR_RVT_GRID_SNAP_M = 16.0;
 export function nearRvtEnabled(search) {
   try {
     const s = search ?? globalThis.location?.search ?? "";
-    const v = (new URLSearchParams(s).get("nearRvt") || "").toLowerCase();
+    const v = (readSearchParam(s, "nearRvt") || "").toLowerCase();
     return !(v === "off" || v === "0" || v === "false" || v === "no");
   } catch (_) {
     return true;
@@ -2047,8 +2125,6 @@ export function getNearRvtState(scene3d) {
     depthBuffer: true,
   });
   target.texture.name = "near-rvt-albedo";
-  target.texture.wrapS = THREE.RepeatWrapping;
-  target.texture.wrapT = THREE.RepeatWrapping;
 
   const cam = new THREE.OrthographicCamera(
     -NEAR_RVT_EXTENT_M / 2, NEAR_RVT_EXTENT_M / 2,
@@ -2069,26 +2145,31 @@ export function getNearRvtState(scene3d) {
 }
 
 export function tickNearRvt(scene3d, renderer) {
-  if (!nearRvtEnabled() || !scene3d) return;
+  // Only the legacy CSM <map_fragment> patch in materials.js samples this
+  // texture. In direct-light mode a tile crossing used to submit the terrain
+  // again (including a separate shader variant on the first such crossing).
+  const csm = scene3d?.csmState ?? scene3d?.lighting?.csmState;
+  if (!csm) return;
+  if (csm.directOnly === true || !nearRvtEnabled()) {
+    if (csm.nearRvtEnabled) csm.nearRvtEnabled.value = 0;
+    return;
+  }
   const rend = renderer || scene3d.renderer;
   if (!rend) return;
   const st = getNearRvtState(scene3d);
-  if (!scene3d.nearRvt) {
+  if (scene3d.nearRvt?.target !== st.target) {
     scene3d.nearRvt = {
       target: st.target,
       texture: st.target.texture,
       params: st.params,
     };
   }
-  const csm = scene3d.csmState || scene3d.lighting?.csmState;
-  if (csm) {
-    if (!csm.nearRvtTexture) csm.nearRvtTexture = { value: st.target.texture };
-    else csm.nearRvtTexture.value = st.target.texture;
-    if (!csm.nearRvtParams) csm.nearRvtParams = { value: st.params };
-    else csm.nearRvtParams.value = st.params;
-    if (!csm.nearRvtEnabled) csm.nearRvtEnabled = { value: nearRvtEnabled() ? 1.0 : 0.0 };
-    else csm.nearRvtEnabled.value = nearRvtEnabled() ? 1.0 : 0.0;
-  }
+  csm.nearRvtTexture ??= { value: null };
+  csm.nearRvtParams ??= { value: null };
+  csm.nearRvtEnabled ??= { value: 0 };
+  csm.nearRvtTexture.value = st.target.texture;
+  csm.nearRvtParams.value = st.params;
+  csm.nearRvtEnabled.value = st.baked ? 1 : 0;
 
   const cam = scene3d?.cameraSwitcher?.activeCamera ?? scene3d?.camera ?? null;
   if (!cam) return;
@@ -2106,35 +2187,47 @@ export function tickNearRvt(scene3d, renderer) {
   const originZ = gridZ - NEAR_RVT_EXTENT_M * 0.5;
   st.params.set(originX, originZ, NEAR_RVT_EXTENT_M, 1.0 / NEAR_RVT_EXTENT_M);
 
-  const rig = ensureBakeRig(scene3d);
-  if (!rig || !rig.scene || !rig.mat) {
-    st.baked = true;
-    return;
+  st.baked = false;
+  csm.nearRvtEnabled.value = 0;
+  if (!_state || !scene3d.terrainGroup) return;
+  // This render uses the live group (including its BatchedMesh). The far
+  // composite's cloned material never participates. Request albedo on the
+  // actual materials so the skirt doesn't receive sunlight a second time.
+  const albedo = new Map(), gouraud = new Map();
+  for (const mat of scene3d.terrainMaterials ?? []) {
+    const mode = mat?.uniforms?.uBakeAlbedo;
+    if (!mode) continue;
+    albedo.set(mode, mode.value);
+    // The retail sun term precedes the albedo return in terrain.js.
+    const lighting = mat.uniforms.uAcGouraudEnabled;
+    if (lighting) gouraud.set(lighting, lighting.value);
   }
+  if (!albedo.size) return;
 
   st.cam.position.set(gridX, 1000, gridZ);
   st.cam.lookAt(gridX, 0, gridZ);
   st.cam.up.set(0, 0, -1);
   st.cam.updateMatrixWorld(true);
 
-  if (typeof rend.getRenderTarget === "function") {
-    const prevTarget = rend.getRenderTarget();
-    const prevAutoClear = rend.autoClear;
+  const prevTarget = rend.getRenderTarget();
+  const prevAutoClear = rend.autoClear;
+  const colour = rend.getClearColor(new THREE.Color());
+  const alpha = rend.getClearAlpha();
+  try {
+    for (const mode of albedo.keys()) mode.value = 1;
+    for (const lighting of gouraud.keys()) lighting.value = 0;
     rend.setRenderTarget(st.target);
+    rend.setClearColor(0, 0);
     rend.autoClear = false;
-    if (typeof rend.clear === "function") rend.clear(true, true, false);
-
-    if (scene3d.terrainGroup && typeof rend.render === "function") {
-      const origOverride = rig.scene.overrideMaterial;
-      rig.scene.overrideMaterial = rig.mat;
-      try {
-        rend.render(scene3d.terrainGroup, st.cam);
-      } catch (_) {}
-      rig.scene.overrideMaterial = origOverride;
-    }
-
-    rend.setRenderTarget(prevTarget);
+    rend.clear(true, true, false);
+    rend.render(scene3d.terrainGroup, st.cam);
+    st.baked = true;
+    csm.nearRvtEnabled.value = 1;
+  } finally {
+    for (const [mode, value] of albedo) mode.value = value;
+    for (const [lighting, value] of gouraud) lighting.value = value;
     rend.autoClear = prevAutoClear;
+    rend.setClearColor(colour, alpha);
+    rend.setRenderTarget(prevTarget);
   }
-  st.baked = true;
 }

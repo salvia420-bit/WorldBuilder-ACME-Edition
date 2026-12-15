@@ -873,6 +873,22 @@ await test("Fix 12A: EntityManager pose updates maintain submersion on water, un
     camera: { position: new THREE.Vector3(wxWater, 55, -wyWater) },
   });
   assert.equal(drawnShadows, 1, "only dry-land creature casts a contact shadow; water monster must cast 0");
+  // Enter a room whose XY projects into that same water cell, without
+  // a new ObjectCreate. The server's indoor pose must survive unchanged.
+  inst._wireCellIdx = 0x114;
+  em.setPose(guid, wxWater, wyWater, 50.0, 1, 0, 0, 0);
+  assert.equal(root.position.z, 50);
+  assert.equal(s3d._submergedWaterEntities.size, 0);
+  assert.equal(s3d._submergedWaterMeshes.size, 0);
+  const camera = { position: new THREE.Vector3(wxWater, 55, -wyWater) };
+  assert.equal(shadows.update(em, { camera }), 2);
+  // An outdoor update also supersedes an indoor spawn stamp.
+  inst._outdoorCellIdx = 0x114;
+  inst._wireCellIdx = 10;
+  em.setPose(guid, wxWater, wyWater, 50.0, 1, 0, 0, 0);
+  assert.ok(root.position.z < 50);
+  assert.equal(s3d._submergedWaterEntities.size, 1);
+  assert.equal(shadows.update(em, { camera }), 1);
   shadows.dispose();
 
   // Creature chases player onto dry shore -> automatically unregisters from underwater submersion pass!

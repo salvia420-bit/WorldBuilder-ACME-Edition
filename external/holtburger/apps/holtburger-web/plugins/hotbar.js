@@ -483,7 +483,7 @@ function ensureStyles() {
          (or right/bottom) on drag and never clears a translateX(-50%),
          which made the old hotbar jump half its width on first drag.
          left:50% resolves in HUD space under the zoom, so this centres. */
-      left: calc(50% - ${WIDTH / 2}px);
+      left: var(--hb-hotbar-left, calc(50% - ${WIDTH / 2}px));
       bottom: 8px;
       z-index: 50;
       width: ${WIDTH}px;

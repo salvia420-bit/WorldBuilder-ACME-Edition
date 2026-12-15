@@ -22,6 +22,7 @@
 
 import * as THREE_DEFAULT from "three";
 import { installCsmShaderPatch } from "../materials.js";
+import { addHighCubeBands, addStowedContainer, refreshCargoBounds } from "./container_panels.js";
 import {
   GeomAcc,
   makeLinearPalette,
@@ -122,28 +123,16 @@ function buildInstancedContainerGeoms(t, spec) {
   const ribBot = [0.68, 0.68, 0.68];
   const railCol = [0.72, 0.72, 0.72];
 
-  // Core corrugated box inset slightly inside castings
-  bodyAcc.box(0, 0, H * 0.5, hw - 0.012, hl - 0.012, H * 0.5 - 0.008, baseTop, baseBot);
+  const short = spec.sizeFt === 20;
+  addStowedContainer(bodyAcc, spec, {
+    ship: true, wallCount: short ? 10 : 18, roofCount: short ? 6 : 12,
+    upper: baseTop, lower: baseBot, ribTop, ribBase: ribBot,
+  });
   // Top & bottom side rails
   bodyAcc.box(-hw + 0.025, 0, 0.08, 0.028, hl - 0.16, 0.075, railCol, cShade(railCol, 0.82));
   bodyAcc.box(+hw - 0.025, 0, 0.08, 0.028, hl - 0.16, 0.075, railCol, cShade(railCol, 0.82));
   bodyAcc.box(-hw + 0.025, 0, H - 0.04, 0.028, hl - 0.16, 0.040, railCol, cShade(railCol, 0.88));
   bodyAcc.box(+hw - 0.025, 0, H - 0.04, 0.028, hl - 0.16, 0.040, railCol, cShade(railCol, 0.88));
-
-  // Side vertical corrugation ribs (crisp sunlight relief under CSM)
-  const ribCount = spec.sizeFt === 20 ? 10 : 18;
-  const ribSpan = L - 0.65;
-  for (let i = 0; i < ribCount; i++) {
-    const ry = -ribSpan * 0.5 + (i + 0.5) * (ribSpan / ribCount);
-    bodyAcc.box(-hw + 0.004, ry, H * 0.5, 0.014, 0.095, H * 0.42, ribTop, ribBot);
-    bodyAcc.box(+hw - 0.004, ry, H * 0.5, 0.014, 0.095, H * 0.42, ribTop, ribBot);
-  }
-  // Roof transverse corrugation ribs
-  const roofRibs = spec.sizeFt === 20 ? 6 : 12;
-  for (let i = 0; i < roofRibs; i++) {
-    const ry = -ribSpan * 0.5 + (i + 0.5) * (ribSpan / roofRibs);
-    bodyAcc.box(0, ry, H + 0.004, hw - 0.12, 0.08, 0.009, ribTop, ribTop);
-  }
 
   // Hardware & decals (fixed realistic colors, NOT multiplied by container livery)
   const trimPal = makeLinearPalette(t, {
@@ -165,9 +154,9 @@ function buildInstancedContainerGeoms(t, spec) {
     }
   }
   // Rear (-Y) twin door seam & 4 galvanized vertical locking rods
-  trimAcc.box(0, -hl - 0.003, H * 0.5, 0.016, 0.008, H - 0.24, trimPal.gasket, trimPal.gasket);
+  trimAcc.box(0, -hl + 0.007, H * 0.5, 0.016, 0.008, (H - 0.24) * 0.5, trimPal.gasket, trimPal.gasket);
   for (const bx of [-0.72, -0.34, +0.34, +0.72]) {
-    trimAcc.box(bx, -hl - 0.012, H * 0.5, 0.018, 0.016, H - 0.22, trimPal.lockBar, cShade(trimPal.lockBar, 0.82));
+    trimAcc.box(bx, -hl + 0.008, H * 0.5, 0.018, 0.016, (H - 0.22) * 0.5, trimPal.lockBar, cShade(trimPal.lockBar, 0.82));
   }
   // Side white ISO 6346 BIC markings
   for (const sx of [-1, 1]) {
@@ -176,14 +165,7 @@ function buildInstancedContainerGeoms(t, spec) {
   }
   // 40HC top corner yellow/black high-cube hazard chevrons
   if (spec.wcid === 4000022) {
-    for (const sx of [-1, 1]) {
-      for (const sy of [-1, 1]) {
-        const cx = sx * (hw - 0.04);
-        const cy = sy * (hl - 0.08);
-        trimAcc.box(cx, cy, H - 0.11, 0.048, 0.085, 0.075, trimPal.chevronYellow, trimPal.chevronYellow);
-        trimAcc.box(cx, cy, H - 0.26, 0.048, 0.085, 0.075, trimPal.chevronBlack, trimPal.chevronBlack);
-      }
-    }
+    addHighCubeBands(trimAcc, spec, trimPal.chevronYellow, trimPal.chevronBlack);
   }
 
   return {
@@ -830,14 +812,12 @@ export function buildContainerShip(three, options = {}) {
     const bodyInst = new t.InstancedMesh(bodyGeom, containerBodyMat, MAX_STOWED_PER_SIZE);
     bodyInst.name = `ship-containers-body-${poolKey}`;
     bodyInst.count = 0;
-    bodyInst.frustumCulled = false;
     bodyInst.castShadow = true;
     bodyInst.receiveShadow = true;
 
     const trimInst = new t.InstancedMesh(trimGeom, containerTrimMat, MAX_STOWED_PER_SIZE);
     trimInst.name = `ship-containers-trim-${poolKey}`;
     trimInst.count = 0;
-    trimInst.frustumCulled = false;
     trimInst.castShadow = true;
     trimInst.receiveShadow = true;
 
@@ -963,7 +943,9 @@ export function buildContainerShip(three, options = {}) {
       if (!item || typeof item !== "object") continue;
 
       const spec = resolvePortContainerSpec(item);
-      const poolKey = spec.key === "40hc" ? "40hc" : (spec.sizeFt === 20 ? "20ft" : "40ft");
+      // Both 45G1 and 45R1 are tall boxes. Match the stacking height
+      // used by computeShipSlotLocalPose, including refrigerated cargo.
+      const poolKey = spec.isoType === "1AAA" ? "40hc" : (spec.sizeFt === 20 ? "20ft" : "40ft");
       const pool = containerPools[poolKey];
       if (!pool || pool.count >= MAX_STOWED_PER_SIZE) continue;
 
@@ -1004,6 +986,8 @@ export function buildContainerShip(three, options = {}) {
     for (const pool of Object.values(containerPools)) {
       pool.bodyInst.count = pool.count;
       pool.trimInst.count = pool.count;
+      refreshCargoBounds(t, pool.bodyInst);
+      refreshCargoBounds(t, pool.trimInst);
       pool.bodyInst.instanceMatrix.needsUpdate = true;
       pool.trimInst.instanceMatrix.needsUpdate = true;
       if (pool.bodyInst.instanceColor) pool.bodyInst.instanceColor.needsUpdate = true;
@@ -1067,7 +1051,9 @@ export function buildContainerShip(three, options = {}) {
       const thickness = 0.85 + tension * 0.35;
       _scale.set(thickness, thickness, len);
       _mat4.compose(_pos, _quat, _scale);
-      mooringLinesMesh.setMatrixAt(count, _mat4);
+      // Even at rest the water moves both ships every frame. Copy
+      // directly into this private instance buffer before one upload.
+      mooringLinesMesh.instanceMatrix.array.set(_mat4.elements, count * 16);
       count++;
     }
 

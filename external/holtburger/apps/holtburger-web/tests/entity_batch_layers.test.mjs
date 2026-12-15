@@ -38,6 +38,39 @@ const { check, done } = R.suite("entity_batch_layers");
 
 await check("0. the batch module exists", () => R.requireBatch());
 
+await check("paletted material finish follows the source and keeps the face together", async () => {
+  const w = await R.world(true, { scene3d: { quality: "high" } });
+  const fetch = w.wasm.fetchEntitySurfacesPixels;
+  const { Metal, Wood, Generic } = R.M.SURFACE_CATEGORY;
+  w.wasm.fetchEntitySurfacesPixels = async (dids, ...args) => {
+    const surfaces = await fetch(dids, ...args);
+    surfaces.forEach((s, i) => {
+      const id = dids[i];
+      s.category = id === D.H1 || id === D.B ? Metal : id === D.H2 ? Wood : Generic;
+      s.roughnessOverride = id === D.C ? 0.51 : NaN;
+    });
+    return surfaces;
+  };
+  const meta = R.spawnMeta(0x50000ab1, 10, 10, 0, { paletteId: 0x0400007e });
+  meta.textureChanges = new Uint32Array([16, 0x0500024c, 0x05001131, 16, 0x050002f5, 0x0500117f]);
+  const inst = await w.em.spawn(meta);
+  w.aim(inst);
+  w.settle();
+  for (const d of [D.H1, D.H2, D.A]) {
+    const m = inst._entityMaterials.get(d);
+    assert.equal(m.metalness, 0);
+    assert.equal(m.roughness, 0.82);
+  }
+  assert.equal(inst._entityMaterials.get(D.B).metalness, 0.3);
+  assert.equal(inst._entityMaterials.get(D.C).roughness, 0.51);
+  assert.equal(w.em._entityBatch.verify().stateMismatches, 0);
+  for (const id of [0x08f00028, 0x08f00029, 0x08f0002a]) {
+    const mat = new THREE.MeshStandardMaterial();
+    w.em._applyPalettedSurfaceRenderState(mat, { category: Generic, surfaceType: 2 }, id);
+    assert.deepEqual([mat.metalness, mat.roughness], [0, 0.82]);
+  }
+});
+
 function glWorld() {
   const calls = [];
   const gl = createFakeWebGL2({ onCall: (n) => calls.push(n) });
@@ -125,6 +158,144 @@ await check("c. the admitPixels scratch names the legacy texture's page; mismatc
     assert.equal(EB.admitPixelsMismatch(t), null, `${name}: the scratch follows`);
     assert.equal(pageKeyOf(EB.scratchDescriptor(16, 16, EB.admitPixelsOpts(t))), pageKeyOf(describeTexture(t)), name);
   }
+});
+
+await check("far: isolated content keys and safe re-admission after a swept collision", () => {
+  const sameHash = () => [7, 8];
+  const full = new EB.PaletteKeys(sameHash), far = new EB.PaletteKeys(sameHash, 64);
+  const a = tex(bytes(128, 64, 1), 128, 64), b = tex(bytes(128, 64, 2), 128, 64);
+  const k = far.keyFor(a, D.A);
+  assert.notEqual(k, full.keyFor(a, D.A));
+  far.sweep(() => false);
+  assert.equal(far.keyFor(b, D.B), k);
+  assert.notEqual(far.keyFor(a, D.A), k, "stale memo cannot alias the new resident");
+});
+
+await check("far: projected size, hysteresis, and original leaves back in the first close frame", async () => {
+  assert.equal(EB.distantEntityBatch("?entityBatch=far"), true);
+  assert.equal(EB.distantEntityBatch("?entityBatch=on"), false);
+  const save = globalThis.location;
+  globalThis.location = { search: "?entityBatch=far" };
+  try {
+    const w = await R.world(true);
+    const inst = await w.spawn(0x50000a07, 10, 10, 0, { paletteId: 0x04000a07 });
+    const b = inst._hbBatch;
+    const em = w.em._entityBatch;
+    w.renderer.setSize(1280, 720, false);
+    assert.equal(EB.smallProjectedRig(inst, w.camera, 720), false);
+    inst._occBox = { lo: [-1, -0.5, -1], hi: [1, 2.5, 1] };
+    const maps = new Set(R.leavesOf(inst).map(l => l.material.map));
+    for (const [i, m] of [...inst._entityMaterials.values()].entries()) {
+      if (maps.has(m.map)) {
+        const size = i % 2 ? 128 : 256;
+        m.map = tex(bytes(size, size, i), size, size);
+      }
+    }
+    w.frame(3);
+    assert.equal(b.reason, "near");
+    w.aim(inst, 36);
+    assert.equal(EB.smallProjectedRig(inst, w.camera, 720, true), true);
+    assert.equal(EB.smallProjectedRig(inst, w.camera, 720, false), false);
+    w.aim(inst, 80);
+    w.settle();
+    assert.equal(b.status, "active");
+    assert.ok(b.plan.memberRefs.size > 1);
+    for (const r of b.plan.memberRefs.values()) {
+      assert.equal(r.page.desc.width, 64);
+      assert.ok(r.member.map.image.width >= 128);
+    }
+    const leaves = b.leaves.slice();
+    w.aim(inst, 36);
+    w.frame();
+    assert.equal(b.status, "active");
+    w.aim(inst, 10);
+    w.frame();
+    assert.equal(b.reason, "near");
+    assert.equal(b.plan, null);
+    assert.ok(leaves.every(l => !l.userData.hbParked && l.layers.test(w.camera.layers)));
+    assert.equal(em.stats().stateRows, 0);
+    w.aim(inst, 90);
+    w.settle();
+    assert.equal(b.status, "active");
+    w.renderer.setSize(5120, 2880, false);
+    w.frame();
+    assert.equal(b.reason, "near", "resolution increase also restores full detail");
+    assert.equal(em.stats().waits.approaches, 2);
+  } finally { globalThis.location = save; }
+});
+
+await check("far: brief occlusion keeps the rig, long occlusion releases a crowd gradually", async () => {
+  KIT.resetKit();
+  const save = globalThis.location;
+  globalThis.location = { search: "?entityBatch=far" };
+  try {
+    const w = await R.world(true);
+    w.renderer.setSize(1280, 720, false);
+    const rigs = [], guids = [];
+    const limit = EB.ENTITY_BATCH_HIDDEN_RELEASES_PER_FRAME;
+    for (let i = 0; i < limit + 2; i++) {
+      const id = 0x50000b01 + i;
+      const inst = await w.spawn(id, 10 + i, 10, 0, { paletteId: 0x04000b01 + i });
+      inst._occBox = { lo: [-1, -0.5, -1], hi: [1, 2.5, 1] };
+      rigs.push(inst);
+      guids.push(id);
+    }
+    const batch = w.em._entityBatch;
+    w.aim(rigs[0], 80);
+    w.settle(120);
+    assert.equal(batch.stats().byStatus.active, rigs.length);
+    const builds = batch.stats().builds;
+    const hold = EB.ENTITY_BATCH_FAR_HIDDEN_HOLD_FRAMES;
+    const show = (visible) => guids.forEach(id => w.em.setVisibility(id, visible));
+    show(false);
+    w.frame(hold, 1 / 60, false);
+    show(true);
+    w.frame();
+    assert.equal(batch.stats().byStatus.active, rigs.length);
+    assert.equal(batch.stats().builds, builds);
+    show(false);
+    w.frame(hold, 1 / 60, false);
+    assert.equal(batch.stats().waits.hiddenReleases, 0, "returning reset the countdown");
+    w.tickOnly();
+    assert.equal(batch.stats().waits.hiddenReleases, limit);
+    w.frame(rigs.length, 1 / 60, false);
+    assert.equal(batch.stats().waits.hiddenReleases, rigs.length);
+    assert.equal(batch.stats().rows.partRows, 0);
+    assert.equal(batch.stats().stateRows, 0);
+    for (const inst of rigs) {
+      assert.equal(inst._hbBatch.plan, null);
+      assert.ok(R.leavesOf(inst).every(l => !l.userData.hbParked));
+    }
+    show(true);
+    assert.ok(w.drawsOf().length >= rigs.length, "originals are visible before readmission");
+    w.settle(120);
+    assert.equal(batch.stats().byStatus.active, rigs.length);
+    assert.deepEqual(batch.verify().details, []);
+  } finally { globalThis.location = save; KIT.resetKit(); }
+});
+
+await check("far: a half-admitted hidden rig gives back its material slots", async () => {
+  KIT.resetKit();
+  const save = globalThis.location;
+  globalThis.location = { search: "?entityBatch=far&gpuBatchAdmits=1" };
+  try {
+    const w = await R.world(true);
+    w.renderer.setSize(1280, 720, false);
+    const inst = await w.spawn(0x50000b10, 10, 10, 0, { paletteId: 0x04000b10 });
+    inst._occBox = { lo: [-1, -0.5, -1], hi: [1, 2.5, 1] };
+    w.aim(inst, 80);
+    w.frame(3);
+    assert.equal(inst._hbBatch.status, "admitting");
+    assert.ok(w.em._entityBatch.stats().stateRows > 0);
+    w.em.setVisibility(0x50000b10, false);
+    w.frame(EB.ENTITY_BATCH_FAR_HIDDEN_HOLD_FRAMES + 1, 1 / 60, false);
+    assert.equal(inst._hbBatch.status, "pending");
+    assert.equal(inst._hbBatch.plan, null);
+    assert.equal(w.em._entityBatch.stats().stateRows, 0);
+    w.em.setVisibility(0x50000b10, true);
+    w.settle(120);
+    assert.equal(inst._hbBatch.status, "active");
+  } finally { globalThis.location = save; KIT.resetKit(); }
 });
 
 await check("d. a real plan hands admitPixels the composite's own bytes; a mismatching one is admitted by identity", async () => {

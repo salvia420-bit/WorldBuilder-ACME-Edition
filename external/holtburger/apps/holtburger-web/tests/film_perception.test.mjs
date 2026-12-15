@@ -1228,6 +1228,15 @@ await check("W10 describeHit gives PLACED tree / prop placements of known size a
     ["node", animInstanced],
     ["node", windTree],
   ], "only that tree: one instance of the shared forest, every instanced-LOD level, the visible batch instances, the animated anchors — never a shared animated bucket");
+  const grouped = new THREE.Group();
+  grouped.visible = false;
+  grouped.userData = { isAnimAnchorGroup: true, __anchorFrozen: true, landblockId: LB(5, 5) };
+  grouped.add(animInstanced);
+  staticsGroup.add(grouped);
+  const groupedTargets = wq.staticFadeTargets(TREE_KEY).targets;
+  assert.equal(groupedTargets.length, tt.targets.length);
+  assert.ok(groupedTargets.some(t => t.node === animInstanced));
+  assert.ok(!groupedTargets.some(t => t.node === grouped || t.node === bucket));
   // v1: a scenery key resolves to NOTHING, even with a live draw on its origin (forest instance 2 stands on
   // the scenery oak) and even once cached — so a take can never hide procedural scenery.
   assert.equal(wq.staticFadeTargets(SCENERY_TREE_KEY), null, "a hand-made scenery key hides nothing");

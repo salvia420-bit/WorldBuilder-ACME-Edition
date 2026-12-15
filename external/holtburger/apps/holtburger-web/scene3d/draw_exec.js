@@ -1040,6 +1040,9 @@ export function installDrawExec(renderer, getMainScene, opts = {}) {
     // which the record refuses as "drawShape".)
     const rs = resolveRoots();
     if (rs === null) return undefined;
+    // A sorted rig replacement is detached by design. Only claim actual
+    // meshes from this renderer, subject to the same checks as the originals.
+    if (rigsOn && !object.parent && renderer.__hbRigPalette?.owns(object)) return null;
     for (let p = object.parent; p !== null && p !== undefined; p = p.parent) {
       if (rs.has(p)) return null;
       if (p.parent === mainScene && SCENE_ROOT_NAMES.includes(p.name)) return null;

@@ -1,6 +1,5 @@
-// vendored from /mnt/wbterminal1/ac-refs/rynthsuite/Shared/RynthCore.TerrainData/TerrainSampler.cs @ bf1fb52 on 2026-07-16; upstream is read-only reference
+// Vendored from tombohar/RynthSuite @ 960cd8eab974cbb4c50c0b555ed938a9cecdabbe (Shared/RynthCore.TerrainData/TerrainSampler.cs). See vendor/rynthsuite/LICENSE.
 using System;
-using System.Collections.Generic;
 using System.IO;
 using RynthCore.Plugin.RynthAi.Raycasting;
 
@@ -31,8 +30,15 @@ public sealed class TerrainSampler : IDisposable
     private float[]? _landHeightTable;
     private bool _ready;
 
-    private readonly Dictionary<uint, LandblockData?> _cache = new();
-    private const int MaxCache = 30;
+    // Parsed landblocks, least-recently-used first out. RynthVision calls
+    // LoadLandblock only from the plugin pump thread (its engine panels reach
+    // it through the pump too), but this class is shared, so the cache stays
+    // behind a lock that is uncontended in that case. The capacity holds a
+    // whole 7×7-landblock overlay window (radius 24 cells = ±3 landblocks)
+    // plus headroom, so a tick never evicts what the next tick needs.
+    private readonly object _cacheGate = new();
+    private readonly LruCache<uint, LandblockData?> _cache = new(MaxCache);
+    private const int MaxCache = 64;
 
     public bool IsReady => _ready;
     public string Status { get; private set; } = "uninitialized";
@@ -41,11 +47,14 @@ public sealed class TerrainSampler : IDisposable
     /// Opens the AC .dat files and loads the land-height table. Idempotent. When
     /// acFolderPath is null, uses the running process's directory — inside an
     /// injected plugin that's acclient.exe's folder, where the active client's
-    /// .dat files live.
+    /// .dat files live. Cheap: the dats' B-trees are searched on demand, so
+    /// this reads two headers and the RegionDesc record. A failed attempt
+    /// closes whatever it opened, so calling it again doesn't leak handles.
     /// </summary>
     public bool Initialize(string? acFolderPath = null)
     {
         if (_ready) return true;
+        bool ok = false;
         try
         {
             string? folder = acFolderPath;
@@ -82,6 +91,7 @@ public sealed class TerrainSampler : IDisposable
 
             _ready = true;
             Status = "ready";
+            ok = true;
             return true;
         }
         catch (Exception ex)
@@ -89,18 +99,67 @@ public sealed class TerrainSampler : IDisposable
             Status = ex.Message;
             return false;
         }
+        finally
+        {
+            if (!ok)
+            {
+                _portalDat.Close();
+                _cellDat.Close();
+                _landHeightTable = null;
+            }
+        }
     }
 
     /// <summary>Parsed landblock (heights + terrain words), cached. Null if unavailable.</summary>
     public LandblockData? LoadLandblock(uint landblockKey)
     {
         if (!_ready || _landHeightTable == null) return null;
-        if (_cache.TryGetValue(landblockKey, out var cached)) return cached;
+        lock (_cacheGate)
+        {
+            if (_cache.TryGet(landblockKey, out var cached)) return cached;
+        }
 
         LandblockData? data = LandblockData.Load(_cellDat, landblockKey, _landHeightTable);
-        if (_cache.Count >= MaxCache) _cache.Clear();
-        _cache[landblockKey] = data;
+        lock (_cacheGate)
+        {
+            _cache.Set(landblockKey, data);
+        }
         return data;
+    }
+
+    /// <summary>
+    /// Terrain Z at landblock-local (lx, ly) in [0, 192], on the triangle AC
+    /// actually uses for that cell (<see cref="SwToNeCut"/>). Unlike
+    /// LandblockData.GetTerrainZLocal, which always splits SW→NE, this matches
+    /// the rendered ground on every cell. Coordinates are clamped to the block.
+    /// </summary>
+    public static float GetTerrainZ(LandblockData lb, float lx, float ly)
+    {
+        const float block = CellLength * 8f;
+        if (lx < 0f) lx = 0f; else if (lx > block) lx = block;
+        if (ly < 0f) ly = 0f; else if (ly > block) ly = block;
+
+        int cx = Math.Min((int)(lx / CellLength), 7);
+        int cy = Math.Min((int)(ly / CellLength), 7);
+        float u = (lx - cx * CellLength) / CellLength;
+        float v = (ly - cy * CellLength) / CellLength;
+
+        float h00 = lb.GetVertexZ(cx,     cy);     // SW
+        float h10 = lb.GetVertexZ(cx + 1, cy);     // SE
+        float h01 = lb.GetVertexZ(cx,     cy + 1); // NW
+        float h11 = lb.GetVertexZ(cx + 1, cy + 1); // NE
+
+        if (SwToNeCut(lb.LandblockKey, cx, cy))
+        {
+            // SE half (SW,SE,NE) when v <= u, NW half (SW,NE,NW) otherwise.
+            return v <= u
+                ? h00 + u * (h10 - h00) + v * (h11 - h10)
+                : h00 + v * (h01 - h00) + u * (h11 - h01);
+        }
+        // SW half (SW,SE,NW) when u + v <= 1, NE half (SE,NE,NW) otherwise.
+        return u + v <= 1f
+            ? h00 + u * (h10 - h00) + v * (h01 - h00)
+            : h11 + (1f - u) * (h01 - h11) + (1f - v) * (h10 - h11);
     }
 
     /// <summary>
@@ -201,6 +260,27 @@ public sealed class TerrainSampler : IDisposable
         return (words[idx] >> 2) & 0x1F;
     }
 
+    /// <summary>EnvCell flag: the cell sees outside (a building's room), from the cell's dat entry.</summary>
+    public const uint EnvCellSeenOutside = 0x01;
+
+    /// <summary>
+    /// The flags word of EnvCell <paramref name="cellId"/> (0xLLLLCCCC, CCCC 0x0100 and up) from the
+    /// cell dat: the uint after the cell's id (<see cref="EnvCellSeenOutside"/> = 0x01, static objects
+    /// 0x02, weenies 0x04, restriction 0x08; the same read as RynthNav.Baker's AppendCells). AC itself
+    /// lights an EnvCell from the sky when SeenOutside is set and with its flat dungeon ambient when
+    /// not (CellManager::ChangePosition). False for an outdoor cell id, before
+    /// <see cref="Initialize"/>, or when the cell isn't in the dat. Any thread (the dat reader locks).
+    /// </summary>
+    public bool TryGetEnvCellFlags(uint cellId, out uint flags)
+    {
+        flags = 0;
+        if (!_ready || (cellId & 0xFFFF) < 0x100 || (cellId & 0xFFFF) >= 0xFFFE) return false;
+        byte[]? data = _cellDat.GetFileData(cellId);
+        if (data == null || data.Length < 8) return false;
+        flags = BitConverter.ToUInt32(data, 4);
+        return true;
+    }
+
     private static string? FindDat(string folder, params string[] names)
     {
         foreach (var n in names)
@@ -253,8 +333,11 @@ public sealed class TerrainSampler : IDisposable
 
     public void Dispose()
     {
+        _ready = false;
         _portalDat.Dispose();
         _cellDat.Dispose();
-        _ready = false;
+        _landHeightTable = null;
+        lock (_cacheGate) _cache.Clear();
+        Status = "closed";
     }
 }

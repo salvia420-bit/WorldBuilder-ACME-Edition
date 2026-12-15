@@ -55,6 +55,17 @@ export function isIndoorCellId(cell) {
   return ((cell >>> 0) & 0x7fff) >= 0x100;
 }
 
+/**
+ * The player's pose can cross a doorway or teleport without a new spawn.
+ * The camera may be on the other side. For other actors the most recent
+ * server position supersedes the spawn-time landcell.
+ */
+export function entityIsIndoors(inst, isLocal = false) {
+  if (isLocal && _state.valid) return _state.playerIndoor;
+  return isIndoorCellId(inst._currentCellId ?? inst._wireCellIdx ?? inst._wireCellId
+    ?? inst._outdoorCellIdx ?? inst.meta?.landblockId);
+}
+
 const _state = {
   valid: false,
   cell: 0,

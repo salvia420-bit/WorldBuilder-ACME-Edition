@@ -9,6 +9,7 @@
 //   - AGX HDR PBR MeshStandardMaterial + 3-cascade CSM shader patching
 //   - AC Z-up coordinates (+X East, +Y North/Seaward, +Z Up), anchored at PORT_ORIGIN [44960, 47880, 0].
 
+import { FloorLayer, panelGrid } from "./pavement.js";
 import * as THREE_DEFAULT from "three";
 import { installCsmShaderPatch } from "../materials.js";
 import {
@@ -215,20 +216,31 @@ export function buildPortQuay(three, layoutIn = null, options = {}) {
   const caissonStep = (maxX - minX) / caissonSegs;
   const fullH = deckZ - wallBotZ; // 4.50 m
   const fullCz = 0.5 * (deckZ + wallBotZ); // -0.25 m
-  for (let i = 0; i < caissonSegs; i++) {
-    const cx = minX + (i + 0.5) * caissonStep;
-    const colTop = i % 2 === 0 ? pal.concreteQuay : pal.concreteQuayAlt;
-    quayAcc.box(cx, 0.5 * apronMinY, fullCz, caissonStep * 0.5 - 0.03, QUAY_SPECS.apronDepthM * 0.5, fullH * 0.5, colTop, pal.concreteSeawall);
-    // Caisson seawall vertical pilaster buttresses along seaward face (y = 0.0), strictly inside [minX, maxX]
-    if (i > 0) {
-      quayAcc.box(minX + i * caissonStep, -0.05, fullCz, 0.40, 0.14, fullH * 0.5 - 0.05, pal.concreteDark, pal.tideMark);
-    }
+  const deck = panelGrid({
+    x0: minX, y0: apronMinY, x1: maxX, y1: 0, z: deckZ,
+    columns: caissonSegs, rows: 1, joint: 0.06, jointColor: pal.concreteJoint,
+    tileColor: i => i % 2 === 0 ? pal.concreteQuay : pal.concreteQuayAlt,
+  });
+  deck.emit(quayAcc);
+  // Close the outside of the seawall once. No water or sky can show
+  // through the expansion joints between adjacent caisson sections.
+  const base = [[minX, apronMinY, wallBotZ], [maxX, apronMinY, wallBotZ],
+    [maxX, 0, wallBotZ], [minX, 0, wallBotZ]];
+  quayAcc.quad(base[0], base[3], base[2], base[1], pal.concreteSeawall);
+  for (let i = 0; i < 4; i++) {
+    const a = base[i], b = base[(i + 1) % 4];
+    quayAcc.quad(a, b, [b[0], b[1], deckZ], [a[0], a[1], deckZ],
+      pal.concreteSeawall, pal.concreteSeawall, pal.concreteQuay, pal.concreteQuay);
+  }
+  for (let i = 1; i < caissonSegs; i++) {
+    quayAcc.box(minX + i * caissonStep, -0.05, fullCz, 0.40, 0.14, fullH * 0.5 - 0.05, pal.concreteDark, pal.tideMark);
   }
   quayAcc.box(minX + 0.40, -0.05, fullCz, 0.40, 0.14, fullH * 0.5 - 0.05, pal.concreteDark, pal.tideMark);
   quayAcc.box(maxX - 0.40, -0.05, fullCz, 0.40, 0.14, fullH * 0.5 - 0.05, pal.concreteDark, pal.tideMark);
 
   // Heavy concrete quay coping beam along North edge (y in [-0.85, 0.04], z in [1.65, 2.02])
-  quayAcc.box(centerX, -0.40, 1.835, halfW, 0.44, 0.185, pal.concreteDark, pal.concreteSeawall);
+  const copingTop = deckZ + 0.02;
+  quayAcc.box(centerX, -0.40, copingTop - 0.185, halfW, 0.44, 0.185, pal.concreteDark, pal.concreteSeawall);
   // Waterline dark bio-fouling tide mark strip along seaward seawall face (z in [-0.40, +0.42])
   quayAcc.box(centerX, 0.02, 0.01, halfW, 0.03, 0.41, pal.tideMark, cShade(pal.tideMark, 0.72));
   // Recessed stainless seawall safety rescue ladders (every 48 m between fenders)
@@ -293,31 +305,19 @@ export function buildPortQuay(three, layoutIn = null, options = {}) {
   //       Flush with immutable Warehouse North slab edge at Y = 47670 (localY = -210)
   // =========================================================================
   const yardAcc = new GeomAcc(3);
-  const nxYard = 20; // 20 x 20 m tiles = 400 m
-  const nyYard = 7;  // 7 x 20 m tiles = 140 m
-  const stepX = (maxX - minX) / nxYard;
-  const stepY = (rampMinY - yardMinY) / nyYard;
-  for (let ix = 0; ix < nxYard; ix++) {
-    for (let iy = 0; iy < nyYard; iy++) {
-      const cx = minX + (ix + 0.5) * stepX;
-      const cy = yardMinY + (iy + 0.5) * stepY;
-      // Distinct road-corridor asphalt-concrete tint vs container-stack concrete pad tint
-      const isRoadBand = cy < -184.0 || (cy > -138.0 && cy < -118.0) || cy > -82.0;
-      const baseCol = isRoadBand ? pal.asphaltRoad : pal.concreteYard;
-      const sf = (ix + iy) % 2 === 0 ? 1.0 : 0.96;
-      yardAcc.box(
-        cx, cy, yardZ * 0.5,
-        stepX * 0.5 - 0.02, stepY * 0.5 - 0.02, yardZ * 0.5,
-        cShade(baseCol, sf), cShade(pal.concreteJoint, sf)
-      );
-    }
+  const yard = panelGrid({
+    x0: minX, y0: yardMinY, x1: maxX, y1: rampMinY, z: yardZ,
+    columns: 20, rows: 7, joint: 0.04, jointColor: pal.concreteJoint,
+    tileColor(i, j, y) {
+      const road = y < -184 || (y > -138 && y < -118) || y > -82;
+      return cShade(road ? pal.asphaltRoad : pal.concreteYard, (i + j) % 2 === 0 ? 1 : 0.96);
+    },
+  });
+  for (const y of [YARD_BLOCK_SPECS.B1.southRailLocalY, YARD_BLOCK_SPECS.B1.northRailLocalY]) {
+    yard.rect(centerX - 10, y, 165, 1.35, pal.runwayConcrete);
   }
-  // Reinforced RTG concrete wheel runway strips along South Yard Block B1/B2/REEFER
-  for (const rwyY of [YARD_BLOCK_SPECS.B1.southRailLocalY, YARD_BLOCK_SPECS.B1.northRailLocalY]) {
-    yardAcc.box(centerX - 10.0, rwyY, yardZ * 0.5 + 0.0005, 165.0, 1.35, yardZ * 0.5, pal.runwayConcrete, pal.concreteJoint);
-  }
-  // Perimeter border curb
-  addOutlineBox(yardAcc, centerX, 0.5 * (yardMinY + rampMinY), 0.0, yardZ, maxX - minX, rampMinY - yardMinY, 0.40, pal.concreteDark);
+  yard.outline(centerX, 0.5 * (yardMinY + rampMinY), maxX - minX, rampMinY - yardMinY, 0.40, pal.concreteDark);
+  yard.emit(yardAcc);
 
   const yardMat = makeDeployablePbrMaterial(t, { roughness: 0.88, metalness: 0.04, csmState });
   yardMat.polygonOffset = true;
@@ -333,31 +333,32 @@ export function buildPortQuay(three, layoutIn = null, options = {}) {
   // DC 3: High-Visibility Painted Berth, Lane, Bay, Ramp & Safety Markings
   // =========================================================================
   const markAcc = new GeomAcc(3);
-  const zQuayMark = deckZ + 0.004;
-  const zYardMark = yardZ + 0.003;
-  const hzMark = 0.0015;
+  const quayPaint = new FloorLayer(deckZ + 0.0055);
+  const yardPaint = new FloorLayer(yardZ + 0.0045);
 
-  // 3a. Quay coping safety edge stripe & Berth 1 / Berth 2 limit markers
-  markAcc.box(centerX, -0.55, zQuayMark, halfW - 1.0, 0.16, hzMark, pal.yellow, pal.yellow);
+  // Paint the edge stripe on the raised coping, 2 cm above the deck.
+  const edgePaint = new FloorLayer(copingTop + 0.004);
+  edgePaint.rect(centerX, -0.55, halfW - 1.0, 0.16, pal.yellow);
+  edgePaint.emit(markAcc);
   for (const bid of ["B1", "B2"]) {
     const b = BERTH_SPECS[bid];
     // Berth boundary transverse ticks & center alignment arrow at coping
-    markAcc.box(b.localXMin, -1.8, zQuayMark, 0.20, 1.40, hzMark, pal.white, pal.white);
-    markAcc.box(b.localXMax, -1.8, zQuayMark, 0.20, 1.40, hzMark, pal.white, pal.white);
-    markAcc.box(b.localX, -2.0, zQuayMark, 1.80, 0.25, hzMark, pal.amber, pal.amber);
-    markAcc.box(b.localX, -1.3, zQuayMark, 0.30, 0.90, hzMark, pal.amber, pal.amber);
+    quayPaint.rect(b.localXMin, -2.02, 0.20, 1.18, pal.white);
+    quayPaint.rect(b.localXMax, -2.02, 0.20, 1.18, pal.white);
+    quayPaint.rect(b.localX, -2.0, 1.80, 0.25, pal.amber);
+    quayPaint.rect(b.localX, -1.52, 0.30, 0.68, pal.amber);
     // Backreach hatch-cover buffer pad outline
-    addOutlineBox(markAcc, b.localX, QUAY_SPECS.hatchBufferLocalY, deckZ + 0.002, deckZ + 0.006, 46.0, 13.0, 0.18, pal.yellow);
+    quayPaint.outline(b.localX, QUAY_SPECS.hatchBufferLocalY, 46.0, 13.0, 0.18, pal.yellow);
   }
 
   // 3b. 4 under-portal truck transfer lanes (localY = -9, -13, -17, -21)
   for (const laneY of QUAY_SPECS.portalLaneLocalYs) {
     for (let lx = -168.0; lx <= 208.0; lx += 8.0) {
-      markAcc.box(lx, laneY, zQuayMark, 2.2, 0.08, hzMark, pal.white, pal.white);
+      quayPaint.rect(lx, laneY, 2.2, 0.08, pal.white);
     }
   }
-  markAcc.box(centerX, -7.0, zQuayMark, 192.0, 0.10, hzMark, pal.yellow, pal.yellow);
-  markAcc.box(centerX, -23.0, zQuayMark, 192.0, 0.10, hzMark, pal.yellow, pal.yellow);
+  quayPaint.rect(centerX, -7.0, 192.0, 0.10, pal.yellow);
+  quayPaint.rect(centerX, -23.0, 192.0, 0.10, pal.yellow);
 
   // 3c. Ramp slope warning chevrons along the 3 shuttle ramp connectors (lx = -174, 0, +174)
   for (const rlx of [-174.0, 0.0, +174.0]) {
@@ -384,32 +385,34 @@ export function buildPortQuay(three, layoutIn = null, options = {}) {
     const bd = (blk.rowCount - 1) * YARD_CRANE_SPECS.rowPitchM + 2.80;
     const bcy = blk.row0LocalY + 0.5 * (blk.rowCount - 1) * YARD_CRANE_SPECS.rowPitchM;
     const col = blk.reefer ? pal.amber : pal.yellow;
-    addOutlineBox(markAcc, bcx, bcy, yardZ + 0.001, yardZ + 0.005, bw + 0.6, bd + 0.4, 0.16, col);
+    yardPaint.outline(bcx, bcy, bw + 0.6, bd + 0.4, 0.16, col);
     // Bay boundary tick dashes along north & south edges of block
     for (let k = 1; k < blk.evenBayCount; k++) {
       const bx = blk.localMinX + k * YARD_CRANE_SPECS.bayPitch40M;
-      markAcc.box(bx, bcy + bd * 0.5 - 0.5, zYardMark, 0.08, 0.5, hzMark, pal.white, pal.white);
-      markAcc.box(bx, bcy - bd * 0.5 + 0.5, zYardMark, 0.08, 0.5, hzMark, pal.white, pal.white);
+      yardPaint.rect(bx, bcy + bd * 0.5 - 0.5, 0.08, 0.5, pal.white);
+      yardPaint.rect(bx, bcy - bd * 0.5 + 0.5, 0.08, 0.5, pal.white);
     }
   }
 
   // 3e. Yard shuttle lanes: North TTL (-88.5), Cross-Aisle (-127.0), South TTL (-146.5), Corridor (-196.0)
   for (const [laneY, col] of [[-88.5, pal.white], [-127.0, pal.yellow], [-146.5, pal.white], [-196.0, pal.yellow]]) {
     for (let lx = -170.0; lx <= 170.0; lx += 8.0) {
-      markAcc.box(lx, laneY, zYardMark, 2.2, 0.09, hzMark, col, col);
+      yardPaint.rect(lx, laneY, 2.2, 0.09, col);
     }
   }
   // Warehouse Zone A Drop Pad handoff lane spurs pointing South across Y = 47670 seam (lx = -40, -24, -8)
   for (const spurX of [-40.0, -24.0, -8.0]) {
-    markAcc.box(spurX, -203.0, zYardMark, 0.14, 6.8, hzMark, pal.yellow, pal.yellow);
-    markAcc.box(spurX - 1.5, -209.5, zYardMark, 0.10, 0.6, hzMark, pal.white, pal.white);
-    markAcc.box(spurX + 1.5, -209.5, zYardMark, 0.10, 0.6, hzMark, pal.white, pal.white);
+    yardPaint.rect(spurX, -203.0, 0.14, 6.8, pal.yellow);
+    yardPaint.rect(spurX - 1.5, -209.5, 0.10, 0.6, pal.white);
+    yardPaint.rect(spurX + 1.5, -209.5, 0.10, 0.6, pal.white);
   }
   // West Semi-379 / Sidelifter Chassis Staging stalls (localX in [-170, -72], localY in [-206, -184])
   for (let sx = -164.0; sx <= -84.0; sx += 16.0) {
-    addOutlineBox(markAcc, sx, -196.0, yardZ + 0.001, yardZ + 0.005, 13.5, 4.2, 0.12, pal.white);
+    yardPaint.outline(sx, -196.0, 13.5, 4.2, 0.12, pal.white);
   }
 
+  quayPaint.emit(markAcc);
+  yardPaint.emit(markAcc);
   const markMat = makeDeployablePbrMaterial(t, { roughness: 0.72, metalness: 0.08, csmState });
   markMat.polygonOffset = true;
   markMat.polygonOffsetFactor = -2;
@@ -674,12 +677,14 @@ export function buildPortQuay(three, layoutIn = null, options = {}) {
   // =========================================================================
   const towerPositions = [
     // 4 along quay apron landside edge (localY = -44.2, z = +2.00; clear of STS backreach -40.5)
-    [-176.0, -44.2, deckZ],
+    [-166.0, -44.2, deckZ],
     [-32.0, -44.2, deckZ],
     [+46.0, -44.2, deckZ],
     [+214.0, -44.2, deckZ],
     // 4 along yard perimeter (z = yardZ)
-    [-178.0, -127.0, yardZ],
+    // East of the west road, between the cross-aisle and south rail.
+    // The cargo view follows the spare tractor from the west.
+    [-167.0, -134.0, yardZ],
     [+214.0, -127.0, yardZ],
     [-178.0, -207.0, yardZ],
     [+70.0, -207.0, yardZ],

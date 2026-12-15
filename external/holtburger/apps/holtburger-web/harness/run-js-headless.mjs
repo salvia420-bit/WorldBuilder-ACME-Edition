@@ -85,6 +85,7 @@ import os from "node:os";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { xu7Fixture, packRegion } from "./lib/asset_fixtures.mjs";
 import { acquireHeavyLockSync, childHeapArgs, availableMemoryBytes, DEFAULT_MIN_FREE_MB, DEFAULT_TEST_HEAP_MB } from "./lib/heavy_lock.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -213,13 +214,17 @@ const TIER4 = [
   { flag: "vehiclePalletJackIntegration", file: "tests/vehicle_pallet_jack_integration.test.mjs" },
   { flag: "vehicleWarehouseSpecsKinematics", file: "tests/vehicle_warehouse_specs_kinematics.test.mjs" },
   { flag: "vehicleWarehouseModels", file: "tests/vehicle_warehouse_models.test.mjs" },
-  { flag: "vehicleWarehouseManager", file: "tests/vehicle_warehouse_manager.test.mjs" },
-  { flag: "vehicleWarehouseTier5", file: "tests/vehicle_warehouse_tier5.test.mjs" },
+  { flag: "warehouseRoutes", file: "tests/warehouse_routes.test.mjs" },
+  // Multi-agent routing sweeps simulate thousands of ticks per case.
+  // Both can run past ten minutes on a CPU-limited host.
+  { flag: "vehicleWarehouseManager", file: "tests/vehicle_warehouse_manager.test.mjs", timeoutMs: 1800000 },
+  { flag: "vehicleWarehouseTier5", file: "tests/vehicle_warehouse_tier5.test.mjs", timeoutMs: 1800000 },
   { flag: "vehiclePortSpecsKinematics", file: "tests/vehicle_port_specs_kinematics.test.mjs" },
   { flag: "vehicleShipKinematics", file: "tests/vehicle_ship_kinematics.test.mjs" },
   { flag: "vehiclePortModels", file: "tests/vehicle_port_models.test.mjs" },
   { flag: "vehicleShipModelUx", file: "tests/vehicle_ship_model_ux.test.mjs" },
   { flag: "vehiclePortIntegration", file: "tests/vehicle_port_integration.test.mjs" },
+  { flag: "vehicleShipDispatch", file: "tests/vehicle_ship_dispatch.test.mjs" },
   { flag: "vehicleEconomyModels", file: "tests/vehicle_economy_models.test.mjs" },
   { flag: "vehicleEconomyHudWire", file: "tests/vehicle_economy_hud_wire.test.mjs" },
   { flag: "vehicleLogisticsNavGraph", file: "tests/vehicle_logistics_nav_graph.test.mjs", timeoutMs: 60000 },
@@ -246,7 +251,7 @@ const TIER5 = [
   // `requires`: a LOCAL data fixture outside the repo. Absent → NO-FIXTURE row
   // (not run, not a pass; fails only under --strict-fixtures). See runOne.
   { tier: 5, flag: "xu7_transcode", file: "test_xu7_transcode.mjs",
-    requires: "/mnt/wbterminal2/xubc7-corpus/statics-lossless/0x06003789.ktx2" },
+    requires: xu7Fixture },
   // 2026-08-08 — the transcode BUDGET (`?xu7Budget`). Sibling of the above and
   // deliberately separate: that suite needs the real transcoder and the
   // /mnt corpus fixture, this one needs neither and pins the scheduler.
@@ -269,6 +274,13 @@ const TIER5 = [
   { tier: 5, flag: "r10_index_orchestrator", file: "test_r10_index_orchestrator.mjs" },
   { tier: 5, flag: "portal_space_sequencer", file: "test_portal_space_sequencer.mjs" },
   { tier: 5, flag: "rig_indoor_layer", file: "test_rig_indoor_layer.mjs" },
+  { tier: 5, flag: "rig_palette", file: "tests/rig_palette.test.mjs" },
+  { tier: 5, flag: "animation_records", file: "tests/animation_records.test.mjs" },
+  { tier: 5, flag: "effect_prewarm", file: "tests/effect_prewarm.test.mjs" },
+  { tier: 5, flag: "occlusion_setup", file: "tests/occlusion_setup.test.mjs" },
+  { tier: 5, flag: "particle_models", file: "tests/particle_models.test.mjs" },
+  { tier: 5, flag: "container_panels", file: "tests/container_panels.test.mjs" },
+  { tier: 5, flag: "contact_shadow_updates", file: "tests/contact_shadow_updates.test.mjs" },
   { tier: 5, flag: "c1_facing_camera", file: "tests/test_c1_facing_camera.cjs" },
   { tier: 5, flag: "cast_busy_clock", file: "tests/test_cast_busy_clock.mjs" },
   // 2026-10-08 — spell-cast parity: formula-untargeted rings/walls cast without
@@ -330,7 +342,7 @@ const TIER5 = [
   { tier: 5, flag: "plugin_query_wire", file: "tests/plugin_query_wire.test.cjs" },
   { tier: 5, flag: "rust_pose", file: "tests/rust_pose.test.cjs" },
   { tier: 5, flag: "soa_aos_parity", file: "tests/soa_aos_parity.test.cjs",
-    requires: "/mnt/wbterminal2/holtburger-dist" },
+    requires: () => process.env.HOLTBURGER_DIST_V2_MANIFEST || process.env.HOLTBURGER_DIST || "/mnt/wbterminal2/holtburger-dist" },
   { tier: 5, flag: "spellbook_wasm_record", file: "tests/spellbook_wasm_record.test.cjs" },
   { tier: 5, flag: "target_cycle", file: "tests/target_cycle.test.cjs" },
   { tier: 5, flag: "test_ws14_cast_cooldown", file: "tests/test_ws14_cast_cooldown.test.mjs" },
@@ -458,6 +470,7 @@ const TIER5 = [
   // the local locomotion set baked at rig commit (?locoPrewarm), and a remote's
   // pure strafe / turn played as its substate (?remoteSubstate).
   { tier: 5, flag: "camTerrainSweep", file: "tests/cam_terrain_sweep.test.mjs" },
+  { tier: 5, flag: "camBuildingSight", file: "tests/cam_building_sight.test.mjs" },
   { tier: 5, flag: "locoPrewarm", file: "tests/loco_prewarm.test.mjs" },
   { tier: 5, flag: "remoteSubstate", file: "tests/remote_substate.test.mjs" },
   // 2026-10-08 — playhead parity: retail hook timing on the real EntityManager
@@ -653,10 +666,18 @@ const TIER5 = [
   // 2026-10-23 — the desert arm of the heat shimmer + mirage (terrain_desert_haze.js).
   { tier: 5, flag: "terrain_desert_haze", file: "test_terrain_desert_haze.mjs" },
   { tier: 5, flag: "terrain_water", file: "test_terrain_water.mjs" },
+  { tier: 5, flag: "terrain_base_sharing", file: "tests/terrain_base_sharing.test.mjs" },
+  { tier: 5, flag: "terrain_resolution", file: "tests/terrain_resolution.test.mjs" },
+  { tier: 5, flag: "terrain_layers", file: "tests/terrain_layers.test.mjs" },
+  { tier: 5, flag: "terrain_horizon", file: "tests/terrain_horizon.test.mjs" },
+  { tier: 5, flag: "terrain_corners", file: "tests/terrain_corners.test.mjs" },
+  { tier: 5, flag: "water_coordinates", file: "tests/water_coordinates.test.mjs" },
+  { tier: 5, flag: "near_terrain_cache", file: "tests/near_terrain_cache.test.mjs" },
   // 2026-10-19 — water flows downstream (?waterFlow) + banked swell (?waterBank):
   // real-DAT Marae Lassel dam decks, crack-free shores, the shipped flow table,
   // the real batched derivation, flag variants.
   { tier: 5, flag: "terrain_water_flow", file: "test_terrain_water_flow.mjs" },
+  { tier: 5, flag: "water_pad", file: "tests/water_pad.test.mjs" },
   { tier: 5, flag: "tradeskill", file: "test_tradeskill.mjs" },
   { tier: 5, flag: "trail_map", file: "test_trail_map.mjs" },
   { tier: 5, flag: "trail_map_stamp_falloff", file: "test_trail_map_stamp_falloff.mjs" },
@@ -664,6 +685,8 @@ const TIER5 = [
   { tier: 5, flag: "vertex_bake_flags", file: "test_vertex_bake_flags.mjs" },
   { tier: 5, flag: "vfx_emissive_compose", file: "test_vfx_emissive_compose.mjs" },
   { tier: 5, flag: "vfx_foliage", file: "test_vfx_foliage.mjs" },
+  { tier: 5, flag: "staticFoliage", file: "tests/static_foliage.test.mjs" },
+  { tier: 5, flag: "staticWindGroup", file: "tests/static_wind_group.test.mjs" },
   { tier: 5, flag: "vfx_item_fx", file: "test_vfx_item_fx.mjs" },
   { tier: 5, flag: "vfx_particle_install", file: "test_vfx_particle_install.mjs" },
   { tier: 5, flag: "vfx_review_lowsev", file: "test_vfx_review_lowsev.mjs" },
@@ -698,6 +721,7 @@ const TIER5 = [
   { tier: 5, flag: "light_loops", file: "test_light_loops.mjs" },
   { tier: 5, flag: "part_degrade", file: "test_part_degrade.mjs" },
   { tier: 5, flag: "cell_static_merge", file: "test_cell_static_merge.mjs" },
+  { tier: 5, flag: "cellStaticGroups", file: "tests/cell_static_groups.test.mjs" },
   { tier: 5, flag: "particle_shared_alpha", file: "test_particle_shared_alpha.mjs" },
   // 2026-10-07 code review: a transient PhysicsScriptTable failure is retried, not cached.
   { tier: 5, flag: "ac_physics_script_table", file: "test_ac_physics_script_table.mjs" },
@@ -784,6 +808,7 @@ const TIER5 = [
   { tier: 5, flag: "canvasDepth", file: "tests/canvas_depth.test.mjs" },
   { tier: 5, flag: "static_atlas_growth", file: "test_static_atlas_growth.mjs" },
   { tier: 5, flag: "static_atlas_pages", file: "test_static_atlas_pages.mjs" },
+  { tier: 5, flag: "texturePacking", file: "tests/texture_packing.test.mjs" },
   { tier: 5, flag: "static_geom_cache", file: "test_static_geom_cache.mjs" },
   { tier: 5, flag: "static_merge_projection", file: "test_static_merge_projection.mjs" },
   { tier: 5, flag: "surface_planes", file: "test_surface_planes.mjs" },
@@ -814,7 +839,7 @@ const TIER5 = [
   { tier: 5, flag: "harness_nra_derive", file: "harness/test_nra_derive.mjs" },
   { tier: 5, flag: "harness_pack_fetch_controller", file: "harness/test_pack_fetch_controller.mjs" },
   { tier: 5, flag: "harness_pack_fetch_region", file: "harness/test_pack_fetch_region.mjs",
-    requires: "/mnt/wbterminal2/reeng/T10/ci-run1/manifest.json" },
+    requires: () => path.join(packRegion(), "manifest.json") },
   { tier: 5, flag: "harness_page_resample_texref", file: "harness/test_page_resample_texref.mjs" },
   // 2026-10-25: the pipeline chain went DEFAULT-ON — one reader + the kill cascade.
   { tier: 5, flag: "harness_pipeline_flags", file: "harness/test_pipeline_flags.mjs" },
@@ -850,17 +875,27 @@ const TIER5 = [
   // registry, wasm preload stamp, proxy shell gate, regional cell catalogs.
   { tier: 5, flag: "bandwidth_tier", file: "test_bandwidth_tier.mjs" },
   { tier: 5, flag: "atmosphere_lut_plan", file: "test_atmosphere_lut_plan.mjs" },
+  { tier: 5, flag: "atmosphere_exr", file: "tests/atmosphere_exr.test.mjs" },
+  { tier: 5, flag: "single_shadow", file: "tests/single_shadow.test.mjs" },
+  { tier: 5, flag: "canopy_matte", file: "tests/canopy_matte.test.mjs" },
+  { tier: 5, flag: "options_display", file: "tests/options_display.test.mjs" },
+  { tier: 5, flag: "display_preferences", file: "tests/display_preferences.test.mjs" },
+  { tier: 5, flag: "sky_startup", file: "tests/sky_startup.test.mjs" },
+  { tier: 5, flag: "flight_horizon", file: "tests/flight_horizon.test.mjs" },
+  { tier: 5, flag: "static_group_frustum", file: "tests/static_group_frustum.test.mjs" },
+  { tier: 5, flag: "texture_warmup", file: "tests/texture_warmup.test.mjs" },
+  { tier: 5, flag: "pack_digest", file: "tests/pack_digest.test.mjs" },
   { tier: 5, flag: "plugin_manifest_parallel", file: "test_plugin_manifest_parallel.mjs" },
   { tier: 5, flag: "wasm_preload_stamp", file: "test_wasm_preload_stamp.mjs" },
   { tier: 5, flag: "harness_shell_gate", file: "harness/test_shell_gate.mjs" },
   { tier: 5, flag: "harness_catalog_regions", file: "harness/test_catalog_regions.mjs",
-    requires: "/mnt/wbterminal2/holtburger-dist" },
+    requires: path.resolve(APP_ROOT, "../../dist/manifest/eor-cell.bin") },
   { tier: 5, flag: "harness_tex_compressed_only", file: "harness/test_tex_compressed_only.mjs" },
   { tier: 5, flag: "harness_texchan_decode", file: "harness/test_texchan_decode.mjs",
-    requires: "/mnt/wbterminal2/holtburger-dist/suite/texchan-manifest.json" },
+    requires: () => path.join(process.env.HOLTBURGER_DIST || "/mnt/wbterminal2/holtburger-dist", "suite/texchan-manifest.json") },
   { tier: 5, flag: "harness_texture_worker", file: "harness/test_texture_worker.mjs" },
   { tier: 5, flag: "harness_texture_worker_real", file: "harness/test_texture_worker_real.mjs",
-    requires: "/mnt/wbterminal2/xubc7-corpus/statics-lossless/0x06003789.ktx2" },
+    requires: xu7Fixture },
   { tier: 5, flag: "harness_wind_fallback_peel", file: "harness/test_wind_fallback_peel.mjs" },
   // 2026-10-05 — un-QUARANTINED: each was repaired (stale assertion or rotted
   // loader — per-file comments carry the evidence) and now passes.
@@ -1138,6 +1173,8 @@ const TIER5 = [
   { tier: 5, flag: "character_creation_colors", file: "tests/character_creation_colors.test.mjs" },
   { tier: 5, flag: "character_creation_attr_balance", file: "tests/character_creation_attr_balance.test.mjs" },
   { tier: 5, flag: "map_house_marker", file: "tests/map_house_marker.test.mjs" },
+  { tier: 5, flag: "map_relief", file: "tests/map_relief.test.mjs" },
+  { tier: 5, flag: "rynth_route_files", file: "tests/rynth_route_files.test.mjs" },
   { tier: 5, flag: "inventoryActionFailed(attemptFailedLine)", file: "tests/rejection_feedback_attempt_failed.test.mjs" },
   { tier: 5, flag: "house_slumlord_range", file: "tests/house_slumlord_range.test.mjs" },
   { tier: 5, flag: "camFadeHier", file: "tests/cam_fade_hierarchical.test.mjs" },
@@ -1205,6 +1242,8 @@ const TIER5 = [
   { tier: 5, flag: "lintEventConsumers", file: "tests/lint_event_consumers.test.mjs" },
   { tier: 5, flag: "harness_suite_hygiene", file: "harness/test_suite_hygiene.mjs" },
   { tier: 5, flag: "harness_perf_ratchet", file: "harness/test_perf_ratchet.mjs" },
+  { tier: 5, flag: "field_survey", file: "harness/test_field_survey.mjs" },
+  { tier: 5, flag: "search_param", file: "tests/search_param.test.mjs" },
   { tier: 5, flag: "sceneryBakeFlag", file: "tests/scenery_bake_flag.test.mjs" },
   // 2026-10-17 Linvak Tukal fps: frozen static script anchors + the static emitter radius.
   { tier: 5, flag: "staticAnchorRadius", file: "tests/static_anchor_radius.test.mjs" },
@@ -1329,6 +1368,8 @@ const TIER5 = [
   { tier: 5, flag: "asyncLink+texUnitPin+unitLimit+drawSortProgram", file: "tests/webgl_restore_render_patches.test.mjs" },
   // RENDER-3: occlusion proxies reset on a context restore.
   { tier: 5, flag: "occlusionCull", file: "tests/occlusion_cull_restore.test.mjs" },
+  { tier: 5, flag: "sceneryOcclusion", file: "tests/scenery_occlusion.test.mjs" },
+  { tier: 5, flag: "canopyFaces", file: "tests/canopy_faces.test.mjs" },
   // RENDER-4: ?farFogFence re-arms after a restore; a dead probe falls back to the authored hex.
   { tier: 5, flag: "farFogFence", file: "tests/far_fog_fence_restore.test.mjs" },
   // RENDER-5: requestShadowRaster re-rasters the managed lights under the mover-scope gate.
@@ -1382,6 +1423,7 @@ const TIER5 = [
   // RYNTH-1..4: meta disable releases keys, truncated .nav / .met rows rejected, jump abort.
   { tier: 5, flag: "rynthMetaDisable", file: "tests/rynth_meta_disable_release.test.mjs" },
   { tier: 5, flag: "rynthNavTruncated", file: "tests/rynth_nav_truncated.test.mjs" },
+  { tier: 5, flag: "rynthCancelTrip", file: "tests/rynth_cancel_trip.test.mjs" },
   { tier: 5, flag: "rynthMetRowBound", file: "tests/rynth_met_row_bound.test.mjs" },
   { tier: 5, flag: "rynthJumpAbort", file: "tests/rynth_jump_abort.test.mjs" },
   // RYNTH-4 leftover: a /rs jump stops when its slot leaves or ActiveNav is disposed.
@@ -1407,6 +1449,7 @@ const TIER5 = [
   // Render restore gap: ?shadowCasterList / ?shadowStaticCache re-wrap the shadow map a
   // context restore builds.
   { tier: 5, flag: "shadowCasterList+shadowStaticCache(restore)", file: "tests/shadow_caster_list_restore.test.mjs" },
+  { tier: 5, flag: "shadowCasterList(rig)", file: "tests/rig_shadow_batch.test.mjs" },
   // §7 stream-terrain: the ?farDiag radius policy holds after a walk or a teleport; the far
   // ring forgets the landblocks of retired patches.
   { tier: 5, flag: "farDiag", file: "tests/far_radius_policy.test.mjs" },
@@ -1638,6 +1681,7 @@ const TIER5 = [
   { tier: 5, flag: "domSinkSanitization", file: "tests/dom_sink_sanitization.test.mjs" },
   { tier: 5, flag: "entityHotloopVelAttach", file: "tests/entity_hotloop_vel_and_attach.test.mjs" },
   { tier: 5, flag: "envcellPoolReoffer", file: "tests/envcell_pool_reoffer.test.mjs" },
+  { tier: 5, flag: "poolLayerReclaim", file: "tests/pool_layer_reclaim.test.mjs" },
   { tier: 5, flag: "farTerrainMemory", file: "tests/far_terrain_memory.test.mjs" },
   { tier: 5, flag: "fullscreenViewportSizing", file: "tests/fullscreen_viewport_sizing.test.mjs" },
   { tier: 5, flag: "graphicsHudOptionsSync", file: "tests/graphics_and_hud_options_sync.test.mjs" },
@@ -1717,6 +1761,8 @@ const NEEDS_BROWSER = [
   { file: "harness/glsl_smoke/static_early_out_smoke.mjs", why: `staticEarlyOut / B9a building runs — ${BROWSER_WHY}` },
   { file: "harness/glsl_smoke/vertex_pull_smoke.mjs", why: `vertexPullSpike (handoff P4, harness only) — ${BROWSER_WHY}` },
   { file: "harness/glsl_smoke/terrain_no_drawid_smoke.mjs", why: `terrainNoDrawId — ${BROWSER_WHY}` },
+  { file: "harness/glsl_smoke/terrain_joins_smoke.mjs", why: `flight terrain LOD boundary readback — ${BROWSER_WHY}` },
+  { file: "harness/glsl_smoke/terrain_water_smoke.mjs", why: `water, shorelines and floating scenery — ${BROWSER_WHY}` },
   { file: "harness/glsl_smoke/fps_arms_smoke.mjs", why: `canvasDepth / depthBandSort / freezeWorldRoots — ${BROWSER_WHY}` },
   { file: "harness/glsl_smoke/reversed_z_smoke.mjs", why: `reversedZ — ${BROWSER_WHY}` },
   { file: "harness/glsl_smoke/water_flow_smoke.mjs", why: `waterFlow / waterBank — ${BROWSER_WHY}` },
@@ -1736,6 +1782,8 @@ const NEEDS_BROWSER = [
   // 2026-10-31 — ?orbRender=canvas look parity: the real plugin mounted SVG then canvas at frozen
   // identical state (11 cases x 3 vessels x 2 backdrops x DPR 1/2), screenshot pixel diffs, --png strips.
   { file: "harness/glsl_smoke/orb_canvas_parity_smoke.mjs", why: `orbRender (SVG vs canvas vessel pixel diff) — ${BROWSER_WHY}` },
+  { file: "harness/glsl_smoke/ssao_plane_smoke.mjs", why: `SSAO plane and step depth readback at odd and even sizes — ${BROWSER_WHY}` },
+  { file: "harness/glsl_smoke/cloud_shadow_smoke.mjs", why: `Cloud shadow history recovery in a layered half-float target — ${BROWSER_WHY}` },
 ];
 const BROWSER_ONLY = new Set(NEEDS_BROWSER.map((q) => q.file));
 

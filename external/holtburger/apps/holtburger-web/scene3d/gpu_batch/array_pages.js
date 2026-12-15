@@ -145,14 +145,17 @@ export function describeTexture(tex, opts = null) {
     return { format: "bc7", levels: mips.length, ...base };
   }
   if (!tex.isDataTexture) return null;
-  if (opts && opts.r8 === true && tex.format === THREE.RedFormat && tex.type === THREE.UnsignedByteType) {
+  // A packed texchan texture supplies both bindings. Each takes one
+  // reference to the same layer and each releases its own reference.
+  const paired = tex.format === THREE.RGFormat && tex.userData?.__hbAoRoughness === true;
+  if ((paired || (opts && opts.r8 === true && tex.format === THREE.RedFormat)) && tex.type === THREE.UnsignedByteType) {
     // R8: linear only (three allocates R8 for NoColorSpace / LinearSRGB; an
     // sR8 plane would need an extension three does not use for RedFormat).
     if (tex.colorSpace !== THREE.NoColorSpace && tex.colorSpace !== THREE.LinearSRGBColorSpace) return null;
     const levelsR = tex.generateMipmaps
       ? fullMipLevels(w, h)
       : (Array.isArray(tex.mipmaps) && tex.mipmaps.length > 0 ? tex.mipmaps.length : 1);
-    return { format: "r8", levels: levelsR, ...base };
+    return { format: paired ? "rg8" : "r8", levels: levelsR, ...base };
   }
   if (tex.format !== THREE.RGBAFormat || tex.type !== THREE.UnsignedByteType) return null;
   // Unpack flags (flipY, premultiplyAlpha, unpackAlignment) shape the bytes
@@ -166,6 +169,24 @@ export function describeTexture(tex, opts = null) {
   return { format: "rgba8", levels, ...base };
 }
 const _IDENTITY3 = new THREE.Matrix3();
+
+/**
+ * The resident end of a generated RGBA mip chain. For a source whose next
+ * level is W/2 x H/2, normalized UV + implicit derivatives still select the
+ * same texels at distance. The only difference is the finest available mip.
+ * The original texture and its sampler are never changed.
+ */
+export function mipTail(desc, maxSize, initialLayers = 0) {
+  if (!desc || !(maxSize > 0) || desc.format !== "rgba8" ||
+      desc.levels !== fullMipLevels(desc.width, desc.height)) return desc;
+  let offset = 0, width = desc.width, height = desc.height;
+  while (offset + 1 < desc.levels && Math.max(width, height) > maxSize) {
+    ++offset;
+    [width, height] = levelSize(desc.width, desc.height, offset);
+  }
+  const result = offset ? { ...desc, width, height, levels: desc.levels - offset } : desc;
+  return initialLayers > 0 ? { ...result, initialLayers } : result;
+}
 
 /** Content key: a texture's bytes change only with a new upload (version). */
 export function contentKeyOf(tex) {
@@ -309,7 +330,8 @@ export class ArrayPages {
    */
   wouldAdmit(tex, opts = null, contentKey = null) {
     if (this.contextLost()) return false;
-    const desc = describeTexture(tex, opts);
+    const source = describeTexture(tex, opts);
+    const desc = contentKey != null ? mipTail(source, opts?.maxMipSize, opts?.initialLayers) : source;
     if (!desc || !this.internalFormatOf(desc)) return false;
     const ck = contentKey === null || contentKey === undefined ? contentKeyOf(tex) : contentKey;
     return this.alloc.wouldAcquire(desc, ck);
@@ -342,6 +364,7 @@ export class ArrayPages {
     }
     const gl = this.gl;
     if (desc.format === "r8") return gl.R8 ?? 0x8229;
+    if (desc.format === "rg8") return gl.RG8 ?? 0x822b;
     return _isSrgb(desc.colorSpace) ? (gl.SRGB8_ALPHA8 ?? 0x8c43) : (gl.RGBA8 ?? 0x8058);
   }
 
@@ -463,7 +486,10 @@ export class ArrayPages {
     // Lost (or restored onto a new generation): wait, nothing is uploaded
     // into a dead page; the consumer resets and re-plans.
     if (this.contextLost()) return { deferred: true, lost: true };
-    const desc = describeTexture(tex, opts);
+    const source = describeTexture(tex, opts);
+    // A caller cropping a mip chain supplies a distinct content key. Never
+    // alias an identity layer (also shared by the other kit consumers).
+    const desc = contentKey != null ? mipTail(source, opts?.maxMipSize, opts?.initialLayers) : source;
     if (!desc || !this.internalFormatOf(desc)) { this.stats.unsupported += 1; this.lastRefusal = "unsupported"; return null; }
     const ck = contentKey === null || contentKey === undefined ? contentKeyOf(tex) : contentKey;
     if (!this.alloc.needsUpload(ck)) {
@@ -471,12 +497,13 @@ export class ArrayPages {
       return { page: e.page, layer: e.layer, contentKey: ck };
     }
     const bytes = layerBytesOf(desc);
-    if (!this._budgetOpen(budget, bytes)) return { deferred: true };
+    const cost = source !== desc && !this.isResident(tex) ? layerBytesOf(source) : bytes;
+    if (!this._budgetOpen(budget, cost)) return { deferred: true };
     const t0 = uploadNowMs();
     const e = this.alloc.acquire(desc, ck);
     if (!e) { this.stats.capRefused += 1; this.lastRefusal = "cap"; return null; }
-    if (budget) budget.trySpend(bytes, UPLOAD_KIND.LAYER); // room checked above, nothing booked since
-    const ok = desc.format === "bc7" ? this._uploadBc7(tex, e.page, e.layer) : this._copyRgba8(tex, e.page, e.layer);
+    if (budget) budget.trySpend(cost, UPLOAD_KIND.LAYER); // room checked above, nothing booked since
+    const ok = desc.format === "bc7" ? this._uploadBc7(tex, e.page, e.layer) : this._copyRgba8(tex, e.page, e.layer, source.levels - desc.levels);
     if (!ok) { this.alloc.abandon(ck); this.stats.failed += 1; this.lastRefusal = "failed"; return null; }
     this.stats.admits += 1;
     this.stats.admitBytes += bytes;
@@ -506,19 +533,22 @@ export class ArrayPages {
     scratch.wrapS = opts?.wrapS ?? THREE.RepeatWrapping;
     scratch.wrapT = opts?.wrapT ?? THREE.RepeatWrapping;
     scratch.needsUpdate = true;
-    const desc = describeTexture(scratch);
+    const source = describeTexture(scratch);
+    const desc = mipTail(source, opts?.maxMipSize, opts?.initialLayers);
     if (!desc) { this.stats.unsupported += 1; this.lastRefusal = "unsupported"; return null; }
     if (!this.alloc.needsUpload(contentKey)) {
       const e = this.alloc.acquire(desc, contentKey);
       return { page: e.page, layer: e.layer, contentKey };
     }
-    const bytes = layerBytesOf(desc);
-    if (!this._budgetOpen(budget, bytes)) return { deferred: true };
+    // The scratch upload always includes the full source. Charge it even
+    // though only the copied subset contributes to the resident footprint.
+    const bytes = layerBytesOf(desc), cost = source !== desc ? layerBytesOf(source) : bytes;
+    if (!this._budgetOpen(budget, cost)) return { deferred: true };
     const t0 = uploadNowMs();
     const e = this.alloc.acquire(desc, contentKey);
     if (!e) { this.stats.capRefused += 1; this.lastRefusal = "cap"; return null; }
-    if (budget) budget.trySpend(bytes, UPLOAD_KIND.LAYER); // room checked above, nothing booked since
-    const ok = this._copyRgba8(scratch, e.page, e.layer);
+    if (budget) budget.trySpend(cost, UPLOAD_KIND.LAYER); // room checked above, nothing booked since
+    const ok = this._copyRgba8(scratch, e.page, e.layer, source.levels - desc.levels);
     try { scratch.dispose(); } catch (_) { /* fail-soft */ }
     this.stats.scratch += 1;
     if (!ok) { this.alloc.abandon(contentKey); this.stats.failed += 1; this.lastRefusal = "failed"; return null; }
@@ -543,8 +573,8 @@ export class ArrayPages {
     return props.__webglTexture || null;
   }
 
-  /** Per-level GPU copy of three's own 2D upload of `tex` into (layer, level): RGBA8 and R8 pages. */
-  _copyRgba8(tex, page, layer) {
+  /** Per-level GPU copy of three's own 2D upload of `tex` into (layer, level): RGBA8, RG8 and R8 pages. */
+  _copyRgba8(tex, page, layer, firstLevel = 0) {
     const gl = this.gl;
     const src = this._webglTextureOf(tex);
     if (!src || !page.gl) return false;
@@ -556,7 +586,7 @@ export class ArrayPages {
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, page.gl.tex);
     for (let l = 0; l < d.levels; l += 1) {
       const [w, h] = levelSize(d.width, d.height, l);
-      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, src, l);
+      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, src, firstLevel + l);
       gl.copyTexSubImage3D(gl.TEXTURE_2D_ARRAY, l, 0, 0, layer, 0, 0, w, h);
       this.stats.copiedLevels += 1;
     }
@@ -600,7 +630,7 @@ export class ArrayPages {
     return out;
   }
 
-  /** Read one level of a resident RGBA8 (or R8) 2D texture back (the legacy side of the comparison). */
+  /** Read one level of a resident RGBA8, RG8 or R8 2D texture back (the legacy side of the comparison). */
   readTexture2D(tex, level = 0) {
     const gl = this.gl;
     const src = this._webglTextureOf(tex);

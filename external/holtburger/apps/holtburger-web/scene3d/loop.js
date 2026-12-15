@@ -63,7 +63,7 @@ import { statBatchChunkEnabled, tickStatBatchXOptimize } from "./static_batch_x.
 // fix 2026-08-03) — lazy buffer compaction for the cross-LB terrain
 // BatchedMesh; both imports are inert when the flag is off.
 import { terrainBatchEnabled, tickTerrainBatchOptimize } from "./terrain_batch.js";
-import { tickLightingForCellState } from "./lighting.js";
+import { tickAtmosphereShadow, tickLightingForCellState } from "./lighting.js";
 import { tickFlameFlicker } from "./vfx/components/flameFlicker.js";
 // Tier-1 particle upgrade (2026-10-10) — FX light sources + terrain light feed.
 import { tickFxLights, feedTerrainFxLights } from "./vfx/fx_lights.js";
@@ -182,6 +182,7 @@ import { tickWeatherInputs } from "./vfx/weather_inputs.js";
 // Returns immediately with no providers registered, and is never even reached
 // under `?terrainVfx=off` / `?wireframe=1`.
 import { terrainVfxTick } from "./terrain_vfx.js";
+import { tickWaterPads } from "./vfx/components/waterPad.js";
 setMasterClock(VFX_GLOBALS.uTime);
 
 // A15-Q4 (2026-06-12 unification survey) — the renderer-neutral
@@ -2805,11 +2806,8 @@ function _tickDistanceFogDay(scene3d) {
 //   - Walks `scene3d.buildingsGroup.children` (per-placement
 //     `THREE.Group`s — see `buildOneBuilding` topology) and
 //     `scene3d.staticsGroup.children` (plain `THREE.Mesh` singletons,
-//     `THREE.LOD` LOD-wrapped singletons). Skips `THREE.InstancedMesh`
-//     and LOD-wrapped InstancedMesh entirely — per the FU2 doc those
-//     have uniform `.receiveShadow` across the batch (per-instance
-//     receiveShadow isn't a thing in three.js), so the distance gate
-//     can't discriminate without splitting the InstancedMesh.
+//     `THREE.LOD` singletons). Skip geometry that represents multiple
+//     placements. It has one shadow flag shared by the whole batch.
 //   - Skips when `shadowsEnabled || csmEnabled` is false (no shadow
 //     map at all → tag is moot) and when `quality.preset === "low"`
 //     (the C2/C3 gates already force receiveShadow=false bake-time).
@@ -2841,19 +2839,11 @@ const SHADOW_GATE_TICK_INTERVAL_S = 0.2;
 const SHADOW_GATE_PLAYER_DELTA_SQ_M = 16; // 4 m
 
 function _isShadowReceiveCandidate(node) {
-  // Skip InstancedMesh + LOD-wrapped InstancedMesh — uniform
-  // receiveShadow across the batch (FU2 doc). Plain Mesh + plain LOD
-  // (whose children are plain Mesh) are the only per-placement
-  // singletons the gate can discriminate.
-  if (!node) return false;
-  if (node.isInstancedMesh) return false;
-  if (node.isLOD) {
-    // Could still be LOD-wrapping an InstancedMesh — peek at the
-    // first level.
-    const child = node.levels?.[0]?.object;
-    if (child?.isInstancedMesh) return false;
-  }
-  return true;
+  // A collection of placements can sit at (0, 0) with its vertices or
+  // matrices in world coordinates. Its origin says nothing about the
+  // distance to the player. Keep the batch's configured shadow setting.
+  const mesh = node?.isLOD ? node.levels?.[0]?.object : node;
+  return !!mesh && !mesh.isInstancedMesh && !mesh.isBatchedMesh && !mesh.userData?.__statAtlas;
 }
 
 function _setReceiveShadowForBuildings(group, withinRange, counters) {
@@ -2884,7 +2874,7 @@ function _setReceiveShadowForBuildings(group, withinRange, counters) {
 
 function _setReceiveShadowForStaticsNode(node, withinRange, counters) {
   // Statics: plain THREE.Mesh OR THREE.LOD wrapping two plain
-  // Meshes (full + degraded). InstancedMesh path is filtered out by
+  // Meshes (full + degraded). Shared groups are filtered out by
   // _isShadowReceiveCandidate; here we only see per-placement nodes.
   if (node.isLOD) {
     const levels = node.levels;
@@ -2917,7 +2907,7 @@ function _staticsNodeWorldXY(node) {
   // Both plain Mesh + plain LOD carry the world XY in `.position`
   // (`buildSingletonNode` sets `mesh.position.set(worldX, worldY, z)`
   // before optionally wrapping in LOD whose `position.copy(mesh.position)`
-  // also runs). InstancedMesh path is excluded upstream.
+  // also runs). Shared geometry is excluded upstream.
   return [node.position.x, node.position.y];
 }
 
@@ -2969,10 +2959,7 @@ export function tickShadowReceiveGate(scene3d) {
   const py = pos.y;
   if (!Number.isFinite(px) || !Number.isFinite(py)) return;
 
-  // Player-move guard. First call has NaN cached → dx/dy NaN →
-  // comparison false → falls through to walk (correct: bake-time
-  // tag is stale by definition once the player spawns somewhere
-  // other than the Holtburg LB centre).
+  // The first known player position always gets a distance check.
   const dx = px - st.lastPlayerX;
   const dy = py - st.lastPlayerY;
   if (Number.isFinite(st.lastPlayerX) && (dx * dx + dy * dy) < SHADOW_GATE_PLAYER_DELTA_SQ_M) {
@@ -3008,12 +2995,7 @@ export function tickShadowReceiveGate(scene3d) {
     }
   }
 
-  // Statics — per-placement Mesh / LOD under staticsGroup. The
-  // InstancedMesh path (ring driver) is filtered by
-  // _isShadowReceiveCandidate; the per-LB lazy baker emits plain
-  // Mesh + LOD only (see statics.js `bakeStaticsForLandblock`
-  // doc-comment), and the ring driver's singletons (modelIds with
-  // only one instance) are also plain Mesh + LOD.
+  // Statics can be individual meshes, LODs or shared batches.
   const staticsGroup = scene3d.staticsGroup;
   if (staticsGroup?.children?.length) {
     for (const child of staticsGroup.children) {
@@ -3219,6 +3201,51 @@ function _rp3NowMs() {
     : Date.now();
 }
 
+// Update the sky that the environment map will sample before taking
+// either the PMREM or the terrain reflection. Programs can already be
+// warm on the first frame. Capturing the initial zero sun vector there
+// would keep a dark map until the next change in sun direction.
+export function tickSkyAndReflections(scene3d, dt, nowMs) {
+  const activeCam = scene3d?.cameraSwitcher?.activeCamera ?? scene3d?.camera;
+  const state = scene3d?.skyLightingController?._lastState ?? null;
+  if (scene3d?.atmosphereSky) {
+    try {
+      scene3d.atmosphereSky.tick(state);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      if (!scene3d._atmosphereSkyTickWarned) {
+        scene3d._atmosphereSkyTickWarned = true;
+        console.warn("[sky-k.4] atmosphereSky.tick threw:", e);
+      }
+    }
+  }
+  if (scene3d?.skyDome) {
+    try {
+      scene3d.skyDome.tick(dt, activeCam);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      if (!scene3d._skyDomeTickWarned) {
+        scene3d._skyDomeTickWarned = true;
+        console.warn("[sky-d] skyDome.tick threw:", e);
+      }
+    }
+  }
+  // A physical sky has no direction to capture until the first
+  // snapshot. The fallback dome works without a physical sky.
+  if (scene3d?.iblEnvironment && (!scene3d.atmosphereSky || state)) {
+    try {
+      // Use the live frame clock even while render-on-demand parks rAF.
+      scene3d.iblEnvironment.tick(nowMs, scene3d.terrainMaterials, activeCam);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      if (!scene3d._iblTickWarned) {
+        scene3d._iblTickWarned = true;
+        console.warn("[t3-ibl] tick threw:", e);
+      }
+    }
+  }
+}
+
 // One `getLocalPlayerPose()` wasm crossing per frame (scene3d/frame_pose.js):
 // the body is synchronous and the pose cell is only written by the async recv
 // loop, so every reader inside sees the same values it would have read
@@ -3375,6 +3402,7 @@ function _tickPerFrameBody(scene3d, sessionHandle, dt) {
   // in try/catch + one-shot warn so a thrown push never kills the tick.
   try {
     tickTerrainUTime(scene3d);
+    tickWaterPads(scene3d, THREE);
   } catch (e) {
     // eslint-disable-next-line no-console
     if (!scene3d._terrainUTimeTickWarned) {
@@ -3606,67 +3634,8 @@ function _tickPerFrameBody(scene3d, sessionHandle, dt) {
       }
     }
   }
-  // T3 (?ibl=on) — sky IBL tick. Runs right after atmosphereLights.tick so
-  // `lastProbeIntensity` (the retail diurnal ambient term) is fresh for the
-  // environmentIntensity drive. Refreshes the PMREM + terrain env cube at
-  // its own low cadence (default 15 s — the retail light tick); on other
-  // frames it only writes environmentIntensity + terrain uniforms.
-  if (_rp3RunSky && scene3d?.iblEnvironment) {
-    try {
-      // LIVE monotonic clock (`_rp3FrameStartMs`), NOT scene3d.frameTime.tsSec
-      // — the same defect round 1 #14 fixed for the 15 s terrain light tick.
-      // frameTime is stamped ONLY by the rAF tick, which idles under
-      // `?renderOnDemand=1`, so tsSec FREEZES and the `nowMs - _lastRefreshMs
-      // >= refreshMs` compare inside IblEnvironment.tick can never fire again:
-      // scene.environment + the terrain uEnvCube stay pinned to the boot sky
-      // for the whole bot session while environmentIntensity keeps moving.
-      // The RP3 gate above already runs on this clock, so the tick itself was
-      // reached — only its cadence compare was dead.
-      scene3d.iblEnvironment.tick(_rp3FrameStartMs, scene3d.terrainMaterials);
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      if (!scene3d._iblTickWarned) {
-        scene3d._iblTickWarned = true;
-        console.warn("[t3-ibl] tick threw:", e);
-      }
-    }
-  }
-  // Sky-K.4 — takram SkyMaterial + stars. Same SkyState source as the
-  // physical lights so sun position in the sky matches the sunlight
-  // direction. Stars are a fixed celestial backdrop (no per-frame
-  // motion); only sun direction needs updating.
-  if (_rp3RunSky && scene3d?.atmosphereSky) {
-    try {
-      const state = scene3d.skyLightingController?._lastState ?? null;
-      scene3d.atmosphereSky.tick(state);
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      if (!scene3d._atmosphereSkyTickWarned) {
-        scene3d._atmosphereSkyTickWarned = true;
-        console.warn("[sky-k.4] atmosphereSky.tick threw:", e);
-      }
-    }
-  }
-  // Workstream Sky-D — sky dome + celestial body renderer. Runs AFTER
-  // Sky-C so the freshly-written `skyBackgroundColor` (Sky-C's horizon
-  // color sink) + `skyLightingController._lastState.ambColorArgb`
-  // (zenith color source) land on the dome's shader uniforms in the
-  // same frame. Camera-parented; reads `cameraSwitcher.activeCamera`
-  // (Phase 7.5) so the dome translates with whichever camera the
-  // user has toggled to. No-op pre-construction or pre-populate.
-  if (_rp3RunSky && scene3d?.skyDome) {
-    try {
-      const activeCam =
-        scene3d.cameraSwitcher?.activeCamera ?? scene3d.camera;
-      scene3d.skyDome.tick(dt, activeCam);
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      if (!scene3d._skyDomeTickWarned) {
-        scene3d._skyDomeTickWarned = true;
-        console.warn("[sky-d] skyDome.tick threw:", e);
-      }
-    }
-  }
+  if (scene3d?.lighting?.singleShadow) tickAtmosphereShadow(scene3d);
+  if (_rp3RunSky) tickSkyAndReflections(scene3d, dt, _rp3FrameStartMs);
   // W3 (2026-05-29) — clouds-independent weather-state tick. Runs AFTER
   // skyDome.tick so `skyDome._lastIsIndoor` is the freshly-read value for
   // this frame, and after skyLightingController.tick so `_lastState` is
@@ -4088,9 +4057,8 @@ function _wireDiagTap(upd) {
 // The per-tick COUNT (not a time budget like statics F3) is the lever: each
 // kicked-off `em.spawn` schedules its own heavy geometry-assembly continuation
 // when its async fetches resolve, so bounding kick-offs/tick bounds how many
-// continuations land per yield-interval. setTimeout(0) between ticks (NOT
-// rIC — `_ric_shim` poisons it; NOT rAF — dies under renderOnDemand), same
-// rationale as the statics F3 time-slice.
+// continuations land per yield-interval. Timer ticks work during
+// continuous streaming and when on-demand rendering pauses.
 const _deferredSpawns = new Map(); // guid → {scene3d, em, meta}; FIFO + dedup + O(1) cancel
 let _spawnPumpArmed = false;
 function _readSpawnSliceFlag(name, dflt, max) {

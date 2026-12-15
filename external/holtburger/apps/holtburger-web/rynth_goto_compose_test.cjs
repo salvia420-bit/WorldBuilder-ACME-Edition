@@ -309,6 +309,29 @@ const isOutdoorLeg = (leg) => ((leg.lb >>> 0) & 0xffff) > 0 && ((leg.lb >>> 0) &
   // portal. Recovery walks the cell graph to the portal, USE()s it, waits for
   // the hop, and re-plans from the far side.
   const ITEM_TYPE_PORTAL = 0x00010000;
+  // Two portals in reach. The walker stopped a metre short of its planned
+  // gate and the other one is physically closer to the player.
+  {
+    const cell = 0x01010001;
+    let pose = poseAt(cell, 202, 202);
+    const gate = { index: 0, lb: cell, x: 11.3, y: 10, z: 0 };
+    let used, calls = 0, assist;
+    const host = {
+      ...mkHost(cell, pose),
+      TryGetPlayerPose: () => pose,
+      NearbyGuids: () => [1, 2],
+      TryGetObjectIntProperty: () => ITEM_TYPE_PORTAL,
+      TryGetObjectPosition: (id) => poseAt(cell, id === 1 ? 202.5 : 203.3, 202),
+      UseObject: (id) => { used = id; pose = poseAt(cell, 270, 202); return true; },
+    };
+    const outdoorGoto = async (_, opts) => {
+      if (calls++ > 0) return { ok: true, state: "DONE" };
+      assist = opts.portalAssist;
+      return { ok: false, blockedLeg: gate, nextPortalLeg: gate };
+    };
+    const r = await composeGoto({ host, router: null, outdoorGoto }, { ns: 1, ew: 1 }, { ...OPTS, portalTeleportMs: 100 });
+    check("cluster: touch assist enabled and uses planned exit", r.ok && assist && used === 2 && calls === 2, JSON.stringify(r));
+  }
   const LP = 0x00070000, NA = LP | 0x143, NB = LP | 0x120, NC = LP | 0x121; // spawn / portal / mid cell
   const PORTAL_GUID = 0x7000abcd;
   // Live blocked-leg (bucketed into an outdoor-format lb by WorldToLeg): its

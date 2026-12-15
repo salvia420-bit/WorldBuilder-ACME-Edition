@@ -677,6 +677,49 @@ export function createTerrainFieldGpu(opts = {}) {
   }
 
   /**
+   * Conservative height range for scatter tiles. A blade picks one of
+   * four terrain codes, so it can only grow in a cell with a matching
+   * corner. Bound BOTH triangles of that cell, including heights at
+   * non-matching corners. This also keeps tiles below a distant ridge
+   * from inheriting the ridge's height just because they share an LB.
+   */
+  function heightRangeForCodes(x0, y0, x1, y1, mask, out) {
+    if (centerX === null || disposed || !mask) return null;
+    if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) return null;
+    // Include cells either side of an edge that can round onto a different
+    // terrain sample in the shader's float32 jitter and grid arithmetic.
+    const pad = Math.max(0.0625, Math.max(Math.abs(x0), Math.abs(x1), Math.abs(y0), Math.abs(y1)) * 2 ** -21);
+    const left = Math.max(0, (centerX - radius) * GRID_CELLS, Math.floor((Math.min(x0, x1) - pad) / VERT_M));
+    const right = Math.min(256 * GRID_CELLS - 1, (centerX + radius + 1) * GRID_CELLS - 1,
+      Math.floor((Math.max(x0, x1) + pad) / VERT_M));
+    const bottom = Math.max(0, (centerY - radius) * GRID_CELLS, Math.floor((Math.min(y0, y1) - pad) / VERT_M));
+    const top = Math.min((MAX_LB_Y + 1) * GRID_CELLS - 1, (centerY + radius + 1) * GRID_CELLS - 1,
+      Math.floor((Math.max(y0, y1) + pad) / VERT_M));
+    let mn = Infinity, mx = -Infinity;
+    for (let y = bottom; y <= top; y++) {
+      const ly = y >> 3;
+      const row = ((ly & 15) * FIELD_TILE + (y & 7)) * FIELD_TEX_SIZE;
+      for (let x = left; x <= right; x++) {
+        const lx = x >> 3;
+        const slot = (ly & 15) * FIELD_SLOTS + (lx & 15);
+        if (!slotValid[slot] || !slotHasHeights[slot] || slotLbX[slot] !== lx || slotLbY[slot] !== ly) continue;
+        const sw = (row + (lx & 15) * FIELD_TILE + (x & 7)) * 4;
+        const nw = sw + FIELD_TEX_SIZE * 4;
+        const codes = (1 << fieldData[sw + 1]) | (1 << fieldData[sw + 5])
+                    | (1 << fieldData[nw + 1]) | (1 << fieldData[nw + 5]);
+        if (!(codes & mask)) continue;
+        mn = Math.min(mn, fieldData[sw], fieldData[sw + 4], fieldData[nw], fieldData[nw + 4]);
+        mx = Math.max(mx, fieldData[sw], fieldData[sw + 4], fieldData[nw], fieldData[nw + 4]);
+      }
+    }
+    if (mn === Infinity) return null;
+    const r = out || {};
+    r.min = mn;
+    r.max = mx;
+    return r;
+  }
+
+  /**
    * JS port of `hbFieldSample` over the same arrays the textures hold.
    * @returns {null | {height:number, normal:{x,y,z}, cornerCodes:Int32Array,
    *   roadEdgeM:number}} `roadEdgeM` is HB_ROAD_NONE (1e9) where the oracle
@@ -720,6 +763,7 @@ export function createTerrainFieldGpu(opts = {}) {
     uniforms,
     update,
     heightRange,
+    heightRangeForCodes,
     /** A stamp that changes whenever heightRange() could answer differently
      *  (unique across fields). `?hotGrassCull` keys its tile memo on it. */
     generation: () => gen,

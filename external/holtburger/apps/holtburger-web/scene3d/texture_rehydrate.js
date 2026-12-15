@@ -332,6 +332,8 @@ let _chain = Promise.resolve();
  * @param {string} [opts.reason] — what triggered the pass (goes in the log line).
  * @param {number} [opts.timeoutMs] — hard deadline for the WHOLE pass.
  * @param {number} [opts.concurrency]
+ * @param {(checked:number, total:number) => void} [opts.onProgress] — entries
+ *   checked, including skipped or disposed textures. No promise of success.
  * @param {() => boolean} [opts.isStale] — checked between entries; return true
  *   to abandon the pass (the caller uses it to bail when a SECOND context loss
  *   has already superseded this restore — finishing would be wasted decode and
@@ -351,6 +353,7 @@ async function _runPass({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   concurrency = DEFAULT_CONCURRENCY,
   isStale = null,
+  onProgress = null,
 } = {}) {
   const started = _now();
   const deadline = started + timeoutMs;
@@ -381,8 +384,13 @@ async function _runPass({
   );
 
   let cursor = 0;
+  let checked = 0;
+  const complete = () => {
+    try { onProgress?.(++checked, queue.length); } catch (_) { /* optional UI */ }
+  };
   const runner = async () => {
-    for (;;) {
+    // The loop increment also runs on continue, never on an early return.
+    for (;; complete()) {
       if (summary.aborted) return;
       if (isStale && isStale()) {
         summary.aborted = true;

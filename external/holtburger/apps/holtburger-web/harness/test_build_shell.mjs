@@ -3,23 +3,21 @@
 //
 // WHAT IS UNDER TEST (SPEC §3 T11; pass-12 D-12.2):
 //   PART 1 — entry coverage: the file-backed `new Worker(new URL(...))` site
-//            scan finds EXACTLY the 5 verified workers (bake/net/texture/
-//            keepalive + shard_fetch, 2026-10-09) + refuses drift; the
-//            flag-default premises of the
-//            request arithmetic are pinned against the *Enabled() readers
+//            scan finds all seven workers including map relief and routing.
+//            The request counts use defaults from the *Enabled() readers
 //            (MEMORY flag-default-footgun: trust readers, not comments).
 //   PART 2 — determinism: two builds into fresh out-roots are byte-identical
 //            (tree compare, every file), and building never edits index.html.
-//   PART 3 — output contract: 6 hashed entries + external maps; hashed names
+//   PART 3 — output contract: 8 hashed entries + external maps; hashed names
 //            match content (workers-first substitution => a worker change
 //            renames app); keepalive stays classic-worker-safe (no module
-//            syntax); worker bundles import nothing but ../pkg/*.
+//            syntax). Workers can import pkg and the checked local EXR loader.
 //   PART 4 — loader page: single module script -> shell/app-<hash8>.js;
 //            modulepreload collapsed to pkg passthroughs + the app bundle;
 //            importmap + SW registration semantics retained.
 //   PART 5 — request arithmetic (STATIC — the RAM-gated browser count is a
 //            separate, labeled measurement): cold shell enumerated from the
-//            artifacts = 8 bare / 9 login / 10 agent-login vs ~270 unbundled
+//            artifacts = 8 bare / 9 login / 10 agent-login vs 532 unbundled
 //            (D-12.2 "≈8 cold"; +1 since 2026-10-09: the default-on shard-fetch
 //            worker); warm = 5 no-cache revalidations + 0
 //            immutable re-fetches ("≈1" once pkg is deploy-hashed; the pkg
@@ -77,17 +75,21 @@ try {
 
 // ---------------------------------------------------------------------------
 console.log("PART 1 — entry coverage + arithmetic premises");
+const workerNames = [
+  "bake_worker", "keepalive_worker", "map-relief-worker", "net_worker",
+  "shard_fetch_worker", "texture_worker", "warehouse_route_worker",
+];
 // ---------------------------------------------------------------------------
 {
   const sites = scanWorkerSites();
   const names = sites.map((s) => path.basename(s.specifier, ".js")).sort();
   // 2026-10-09: + shard_fetch_worker (Workstream B, `?shardFetchWorker`,
   // scene3d/shard_fetch_client.js — an import-free module worker).
-  check(sites.length === 5, `worker-site count == 5 (got ${sites.length}: ${JSON.stringify(sites)})`);
+  check(sites.length === workerNames.length, `worker-site count == ${workerNames.length} (got ${sites.length}: ${JSON.stringify(sites)})`);
   check(
     JSON.stringify(names) ===
-      JSON.stringify(["bake_worker", "keepalive_worker", "net_worker", "shard_fetch_worker", "texture_worker"]),
-    `worker-site names == the D-12.2 four + shard_fetch_worker (got ${names})`,
+      JSON.stringify(workerNames),
+    `worker-site names cover the browser and vehicle workers (got ${names})`,
   );
   check(
     JSON.stringify(Object.keys(WORKER_ENTRIES).sort()) === JSON.stringify(names),
@@ -112,8 +114,9 @@ console.log("PART 1 — entry coverage + arithmetic premises");
   );
   const xu7Src = read(path.join(APP_ROOT, "scene3d", "xu7_textures.js"));
   check(
-    /if \(v == null\) return canWorker \? 1 : 0;/.test(xu7Src),
-    "texWorkers absent => 1 worker (xu7_textures.js) — texture worker IS a cold-boot request (DEFAULT ON 2026-10-06; built lazily on the first xu7 job)",
+    /if \(v == null\) return typeof Worker !== "undefined" \? defCount : 0;/.test(xu7Src) &&
+      /return hc >= 4 \? 2 : 1;/.test(xu7Src),
+    "without texWorkers, first XU7 job starts one or two workers when supported",
   );
   const shardSrc = read(path.join(APP_ROOT, "scene3d", "shard_fetch_client.js"));
   check(
@@ -164,11 +167,12 @@ const shellDir = path.join(A, "shell");
   const names = Object.keys(manifest.entries).sort();
   check(
     JSON.stringify(names) ===
-      JSON.stringify(["app", "bake_worker", "keepalive_worker", "net_worker", "shard_fetch_worker", "texture_worker"]),
-    `manifest entries == main + 5 workers (got ${names})`,
+      JSON.stringify(["app", ...workerNames]),
+    `manifest entries == main + ${workerNames.length} workers (got ${names})`,
   );
   for (const [name, e] of Object.entries(manifest.entries)) {
-    check(/^[a-z_]+-[0-9a-f]{8}\.js$/.test(e.file), `${name} filename is <name>-<hash8>.js (${e.file})`);
+    check(e.file.startsWith(name + "-") && /^[0-9a-f]{8}\.js$/.test(e.file.slice(name.length + 1)),
+      `${name} filename is <name>-<hash8>.js (${e.file})`);
     check(sha(path.join(shellDir, e.file)) === e.sha256, `${name} manifest sha matches tree`);
     check(fs.existsSync(path.join(shellDir, `${e.file}.map`)), `${name} external source map present`);
   }
@@ -185,7 +189,13 @@ const shellDir = path.join(A, "shell");
     "keepalive worker output has no module syntax (constructed WITHOUT {type:'module'} — classic-worker-safe)",
   );
   check(!appText.includes("__SHELL_WORKER__"), "no unsubstituted worker placeholders");
-  // Worker bundles: only ../pkg/* externals (workers cannot see the importmap).
+  const exr = "vendor/three/examples/jsm/loaders/EXRLoader.js";
+  const textureWorker = read(path.join(shellDir, manifest.entries.texture_worker.file));
+  check(textureWorker.includes(`import("../${exr}")`), "worker loads EXR from the local vendor path on demand");
+  for (const file of [exr, "vendor/three/build/three.core.js", "vendor/three/examples/jsm/libs/fflate.module.js"]) {
+    check(manifest.inputs[file] === sha(path.join(APP_ROOT, file)), `worker dependency checked for freshness: ${file}`);
+  }
+  // Static imports must remain independent of the document import map.
   for (const name of Object.keys(WORKER_ENTRIES)) {
     const t = read(path.join(shellDir, manifest.entries[name].file));
     const bad = [...t.matchAll(/from"([^"]+)"/g)].filter((m) => !m[1].startsWith("../pkg/"));
@@ -387,15 +397,17 @@ console.log("PART 5 — request arithmetic (static; browser count is a separate 
   // 2026-10-31 (round 3 R3-4 + R3-5): + scene3d/gpu_batch/entity_batch.js (entities.js) and
   // scene3d/gpu_batch/interior_batch.js (cells.js) (generator --check: up to date, 468 modules) → 447.
   // 2026-10-31 (round 3 R3-2 HUD diet): + ui/hud_diet.js (ui/hud_scale.js, ui/ac_font.js, plugins/radar.js, plugins/vitals-orbs.js, scene3d/selection_brackets.js, scene3d/index.js) (generator --check: up to date, 469 modules) → 448.
-  const NON_APP_PRELOADS = 448;
+  // 2026-12-13: terrain_paving, heading_tape, precipitation_motion, camera_buildings and graph refresh.
+  // gen-modulepreload.mjs --check verifies 527 modules including 21 in app/.
+  const NON_APP_PRELOADS = 506;
   check(mp.length === NON_APP_PRELOADS + appMods, `unbundled modulepreload block == ${NON_APP_PRELOADS} + ${appMods} app/ link elements (got ${mp.length})`);
-  const workersInMp = mp.filter((h) => /(?:bake|net|texture|keepalive)_worker\.js/.test(h)).length;
-  // html + 266 modules + wasm + SW + workers not in the preload list (bake + shard fetch;
-  // keepalive on login)
-  const coldUnbundledBare = 1 + mp.length + 1 + 1 + (workersInMp ? 0 : 2);
+  // The map and warehouse load on demand. Only count the two boot workers here.
+  const bootWorkers = ["bake_worker", "shard_fetch_worker"];
+  const workersInMp = bootWorkers.filter((name) => mp.includes("./" + WORKER_ENTRIES[name])).length;
+  const coldUnbundledBare = 1 + mp.length + 1 + 1 + bootWorkers.length - workersInMp;
   check(
-    coldUnbundledBare >= 265,
-    `unbundled cold shell ≈ 270 requests (enumerated ${coldUnbundledBare}; workers preloaded: ${workersInMp})`,
+    coldUnbundledBare === 532,
+    `unbundled cold shell has 532 requests (enumerated ${coldUnbundledBare}, workers preloaded: ${workersInMp})`,
   );
 
   // Warm (bundled): shell/* immutable => 0 refetches; the no-cache revalidate
@@ -440,7 +452,7 @@ console.log("PART 5 — request arithmetic (static; browser count is a separate 
     arm: "cold-unbundled-bare",
     verdict: "USABLE",
     metrics: { "requests@wire": coldUnbundledBare },
-    note: "derived from the committed index.html (266 modulepreload links [M] + html + wasm + SW + bake + shard-fetch workers)",
+    note: `derived from index.html (${mp.length} modulepreload links + html + wasm + SW + bake + shard-fetch workers)`,
   });
   report.setNotes(
     "T11 ST-SHELL static request arithmetic (SPEC §3 T11 / D-12.2). EXPLORATORY: B2/B5 absolutes bind at " +

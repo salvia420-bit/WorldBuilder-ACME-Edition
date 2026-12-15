@@ -61,6 +61,12 @@ void cascade(const int cascadeIndex, out vec4 outputColor) {
   }
 
   vec4 history = texture(historyBuffer, vec3(prevUv, float(cascadeIndex)));
+  // One non-finite texel spreads through bilinear reprojection every frame.
+  // Variance clipping and mixing can't recover it. Reseed this texel only.
+  if (any(isnan(history)) || any(isinf(history))) {
+    outputColor = current;
+    return;
+  }
   vec4 clippedHistory = varianceClipping(inputBuffer, coord, current, history, varianceGamma);
   outputColor = mix(clippedHistory, current, temporalAlpha);
 }

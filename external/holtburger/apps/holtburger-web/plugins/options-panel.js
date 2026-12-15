@@ -44,7 +44,8 @@
 
 import * as graphicsSettings from "../ui/graphics_settings.js";
 import * as cameraSettings from "../ui/camera_settings.js";
-import { isVitalsOrbsActive, setVitalsOrbsActive, getOrbScale, setOrbScale } from "./vitals-orbs.js";
+import { HUD_PREFERENCE_KEYS } from "../ui/hud_preferences.js";
+import { BANDWIDTH_SETTING_KEY } from "../scene3d/bandwidth_tier.js";
 import {
   LOCAL_ACTIONS,
   getKeybindings,
@@ -330,9 +331,15 @@ function ensureStyles() {
       color: var(--hbk-gold-bright); font-size: 11px;
     }
     .hb-opt-root .hb-graphics-resetrow { display: flex; justify-content: flex-end; gap: 6px; padding: 6px 6px 2px; margin: 0; }
+    .hb-opt-root .hb-graphics-note {
+      color: var(--hbk-gold-bright);
+      font-size: 12px;
+      padding: 1px 6px 5px;
+      line-height: 1.35;
+    }
     .hb-opt-root .hb-graphics-fullscreen { flex-wrap: wrap; row-gap: 3px; }
     .hb-opt-root .hb-graphics-fullscreen > .hb-graphics-note {
-      flex: 1 1 100%; color: var(--hbk-text-dim); font-size: 11px; font-style: italic;
+      flex: 1 1 100%; padding: 0; color: var(--hbk-text-dim); font-size: 11px; font-style: italic;
     }
     .hb-opt-root .hb-graphics-fullscreen:hover { background: transparent; }
 
@@ -441,6 +448,8 @@ const LS_CHAR_OPTIONS_KEY = "holtburger_character_options_v1";
 const LS_AUDIO_KEY = "hb.options.audio.v1";
 const SNAPSHOT_KEYS = Object.freeze([
   "holtburger_graphics_v1",
+  ...HUD_PREFERENCE_KEYS,
+  BANDWIDTH_SETTING_KEY,
   "holtburger_camera_v1",
   LS_AUDIO_KEY,
   LS_WEATHER_ENABLED_KEY,
@@ -493,7 +502,12 @@ function revertSession(session) {
   for (const [idx, orig] of session.charOptions) {
     saveCharacterOption(idx, orig);
     try { handle?.setCharacterOption?.(idx >>> 0, orig); } catch (_) {}
-    noteCharacterOptionSent(idx, orig);
+    // The individual preference may originally have been absent.
+    if (idx === CHARACTER_OPTION_DISABLE_WEATHER) {
+      setWeatherEnabled(!orig, { persist: false, syncServer: false });
+    } else {
+      noteCharacterOptionSent(idx, orig);
+    }
   }
   session.charOptions.clear();
 }
@@ -1248,31 +1262,7 @@ function renderInterfaceSection(bodyEl, env) {
   btnRow.appendChild(resetPos);
   bodyEl.appendChild(btnRow);
 
-  const orbsActive = isVitalsOrbsActive();
-  const orbsRow = graphicsSettings.boolRow("Vitals orbs", orbsActive, (v) => {
-    setVitalsOrbsActive(v);
-    const gfx = graphicsSettings.loadGraphicsState();
-    graphicsSettings.setExtra(gfx, "vitalsOrbs", v);
-    env.setStatus?.("Vitals display style will update on next reload.");
-  }, { hint: "Show health/stamina/mana as liquid orbs instead of classic bars (reload to apply)." });
-  bodyEl.appendChild(orbsRow);
-
-  const curOrbScale = getOrbScale();
-  const orbScaleRow = graphicsSettings.rangeRow({
-    label: "Orb scale",
-    min: 0.5, max: 1.5, step: 0.05,
-    value: curOrbScale,
-    format: (v) => `${Math.round(v * 100)}%`,
-    hint: "Size multiplier for vitals orbs.",
-    onInput: (v) => {
-      setOrbScale(v);
-      const gfx = graphicsSettings.loadGraphicsState();
-      graphicsSettings.setExtra(gfx, "orbScale", v);
-      const orbsRoot = document.getElementById("hb-vitals-orbs");
-      if (orbsRoot) orbsRoot.style.transform = `scale(${v})`;
-    },
-  });
-  bodyEl.appendChild(orbScaleRow);
+  graphicsSettings.appendVitalsControls(bodyEl, graphicsSettings.loadGraphicsState());
 }
 
 function resetWindowPositions(env) {
@@ -1368,28 +1358,7 @@ function renderChatTab(bodyEl, env) {
   renderCharacterOptionGroups(bodyEl, CHAT_OPTION_GROUPS, ctx, env);
 
   bodyEl.appendChild(sectionTitle("Chat Display"));
-  const isFade = (() => {
-    try {
-      const p = new URLSearchParams(window.location.search).get("chatFade");
-      if (p === "1") return true;
-      if (p === "0") return false;
-      const raw = localStorage.getItem("hb_chat_panel_fade");
-      if (raw === "1") return true;
-      const gfx = graphicsSettings.loadGraphicsState();
-      return gfx?.extras?.chatFade === true;
-    } catch (_) { return false; }
-  })();
-  const fadeRow = graphicsSettings.boolRow("Fade chat at rest", isFade, (v) => {
-    try {
-      if (v) localStorage.setItem("hb_chat_panel_fade", "1");
-      else localStorage.removeItem("hb_chat_panel_fade");
-      const gfx = graphicsSettings.loadGraphicsState();
-      graphicsSettings.setExtra(gfx, "chatFade", v);
-      const overlay = document.getElementById("hb-chat-overlay");
-      if (overlay) overlay.dataset.fade = v ? "1" : "0";
-    } catch (_) {}
-  }, { hint: "Fades chat to 45% opacity at rest, opaque on hover or while typing." });
-  bodyEl.appendChild(fadeRow);
+  bodyEl.appendChild(graphicsSettings.chatFadeRow(graphicsSettings.loadGraphicsState(), "Fade chat at rest"));
 }
 
 function renderConfigTab(bodyEl, env) {
@@ -1400,7 +1369,14 @@ function renderConfigTab(bodyEl, env) {
   const gfx = document.createElement("div");
   gfx.className = "hb-opt-graphics";
   bodyEl.appendChild(gfx);
-  const first = graphicsSettings.renderGraphicsTab(gfx, {});
+  const first = graphicsSettings.renderGraphicsTab(gfx, {
+    onWeatherEdit(enabled) {
+      const options = env.session.charOptions;
+      if (!options.has(CHARACTER_OPTION_DISABLE_WEATHER)) {
+        options.set(CHARACTER_OPTION_DISABLE_WEATHER, !enabled);
+      }
+    },
+  });
   // A preset click re-renders in place and swaps the dispose hook — always
   // dispose whichever render is current.
   env.addCleanup(() => (gfx.__hbGraphicsDispose || first)?.());

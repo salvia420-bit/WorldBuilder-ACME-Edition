@@ -57,7 +57,7 @@ import { visualEnabled } from "./vfx_catalog.js";
 import { softenCanopyGroups } from "./canopy_soften.js";
 // ?animSceneryGpu (2026-10-17): the instanced pose is composed in the vertex shader.
 import {
-  animSceneryGpuEnabled, animInstMaterialFor, poseRowFor, poseRows, writePoseRow,
+  animSceneryGpuEnabled, animInstMaterialFor, animPoseAttribute, flagpoleProfile, poseRowFor, poseRows, writePoseRow,
   flushPoseTable, syncAnimInstMaterials, animSceneryGpuDiag, disposeAnimSceneryGpu, posedMatrixFromRow,
   copyPoseRowFrom,
 } from "./anim_scenery_gpu.js";
@@ -660,7 +660,7 @@ function _isParkedLbMemo(node) {
 //     anchor with no parent is its own root, and anchors are THREE.Group,
 //     never a Scene, so it is orphaned.
 //   - root / visibility of the parent chain: walked once per distinct parent
-//     per frame (every instanced anchor shares staticsGroup); nothing inside
+//     per frame (staticsGroup or an outdoor block's anchor group); nothing inside
 //     the synchronous loop changes the graph or a `visible` flag.
 //   - parked: the landblock id is read once at registration (`_glb`; an
 //     anchor's userData.landblockId is written once, at build, and never
@@ -668,8 +668,8 @@ function _isParkedLbMemo(node) {
 //     record stamped with the loop's frame, so the LRU is still asked once
 //     per landblock per frame.
 //   - the parked majority is not even touched: an instance the loop left
-//     DETACHED (parent null, the LRU's park), parked and collapsed is marked
-//     stable in a flat array parallel to `_instances`. Until an anchor gets an
+//     DETACHED (the anchor or its block group has no parent), parked and
+//     collapsed is marked stable in a flat array. Until that root gets an
 //     'added' event (the only way out of "detached") or its landblock stops
 //     being parked, the loop's whole work for it is "parked → already
 //     collapsed → next", so a stable entry whose landblock record still reads
@@ -683,6 +683,12 @@ export function animSceneryGateEnabled() {
 }
 /** Test seam: true/false forces, undefined re-reads the URL. */
 export function __setAnimSceneryGateForTest(v) { _gateFlag = v === undefined ? null : !!v; }
+
+let _anchorGroups;
+export function animSceneryGroupsEnabled() {
+  return _anchorGroups ??= rustFlag("animSceneryGroups", true);
+}
+export function __setAnimSceneryGroupsForTest(v) { _anchorGroups = v; }
 
 // ?animSceneryBatch (R3-3 K3, 2026-10-30, DEFAULT OFF; `=on` opt-in). Read once
 // through rustFlag. `_batchArmed` turns true only when an instance registered
@@ -767,7 +773,7 @@ function _gateChain(P) {
     let root = P;
     while (root.parent) root = root.parent;
     let vis = true;
-    for (let o = P; o; o = o.parent) if (o.visible === false) { vis = false; break; }
+    for (let o = P; o; o = o.parent) if (_hidesPlacement(o)) { vis = false; break; }
     if (e === undefined) {
       e = { stamp: _poseFrame, root: root.isScene === true, vis };
       _gateChains.set(P, e);
@@ -1065,6 +1071,8 @@ export async function attachAnimatedScenery(scene3d, placements, wasmExports, op
 
   let built = 0;
   let dropped = 0;
+  const attachAnchor = !resolveParent && animSceneryInstancedEnabled() && animSceneryGroupsEnabled()
+    ? makeOutdoorAnchorAttacher(scripted) : null;
   // Placements that could NOT become a live animated node — re-frozen by the caller.
   const failed = [];
   for (const p of scripted) {
@@ -1087,7 +1095,8 @@ export async function attachAnimatedScenery(scene3d, placements, wasmExports, op
     });
     if (r) {
       const parent = (resolveParent && resolveParent(p)) || scene3d.staticsGroup;
-      parent.add(r.node);
+      if (attachAnchor && r.instanced) attachAnchor(parent, r.node);
+      else parent.add(r.node);
       const g = _didGroups.get(r.animId);
       if (g) g.refCount += 1;
       if (r.instanced) {
@@ -1110,6 +1119,45 @@ export async function attachAnimatedScenery(scene3d, placements, wasmExports, op
       (dropped > 0 ? `; DROPPED ${dropped} over the ${maxAnimated()} cap (?animSceneryMax) → re-frozen` : ""));
   }
   return { built, failed };
+}
+
+// Keep the listener independent of the attach call's maps. One remaining
+// landblock must not keep the other landblocks from that build alive.
+function onAnchorGroupAdded() {
+  _gateAddedSince = true;
+  this.updateWorldMatrix(true, true);
+}
+
+// Each instanced placement has an empty, static Group. Only the shared
+// bucket renders. In dense blocks let the render and culling walks skip
+// those anchors together. The group carries the original landblockId
+// for park, unpark and eviction. Meshes and indoor props stay separate.
+function makeOutdoorAnchorAttacher(placements) {
+  const minCount = 8;
+  if (placements.length < minCount) return null;
+  const counts = new Map(), groups = new Map();
+  for (const p of placements) {
+    const id = p.landblockId >>> 0;
+    if (id) counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  return (parent, node) => {
+    const landblockId = node.userData.landblockId;
+    if ((counts.get(landblockId) || 0) < minCount) return parent.add(node);
+    let group = groups.get(landblockId);
+    // A park or eviction can occur between asynchronous placement builds.
+    if (!group || group.parent !== parent) {
+      group = new THREE.Group();
+      group.name = `anim-anchors-0x${landblockId.toString(16)}`;
+      group.userData = { landblockId, isAnimAnchorGroup: true, __anchorFrozen: true };
+      group.visible = false;
+      group.matrixAutoUpdate = false;
+      group.addEventListener("added", onAnchorGroupAdded);
+      groups.set(landblockId, group);
+      parent.add(group);
+    }
+    group.add(node);
+    node.updateWorldMatrix(false, false);
+  };
 }
 
 // ===========================================================================
@@ -1240,7 +1288,7 @@ function _getSharedSetupGeom(setupId, wasmExports, animId) {
       parts.push(groups);
     }
     const unbakeMats = _unbakeMatsFor(await _fetchBakePose(setupId >>> 0, wasmExports, animId), hinge, partCount, setupId);
-    return { partCount, parts, hingeMats, unbakeMats };
+    return { partCount, parts, hingeMats, unbakeMats, post: flagpoleProfile(parts) };
   })();
   _geomCache.set(setupId, p);
   return p;
@@ -1249,20 +1297,19 @@ function _getSharedSetupGeom(setupId, wasmExports, animId) {
 // ?animSceneryGpu: give the bucket geometry its constant per-vertex pose row.
 // A bucket's geometry is its own (one per setup/part/group) unless one setup
 // is placed with two animation DIDs — then the second bucket gets a copy.
-function _geometryWithPoseRow(geometry, row) {
+function _geometryWithPoseRow(geometry, row, post) {
   const ud = geometry.userData || (geometry.userData = {});
   let geo = geometry;
   if (ud.__hbAiRow !== undefined && ud.__hbAiRow !== row) {
     geo = geometry.clone();
     _geomList.push(geo);
   }
-  const n = geo.getAttribute("position")?.count | 0;
-  geo.setAttribute("hbAiPose", new THREE.BufferAttribute(new Float32Array(n).fill(row), 1));
+  geo.setAttribute("hbAiPose", animPoseAttribute(geometry, row, post));
   geo.userData.__hbAiRow = row;
   return geo;
 }
 
-function _getOrCreateBucket(scene3d, setupId, partIdx, gIdx, geometry, surfaceDid, materialCache, spFetch, animId, hingeMat, unbake) {
+function _getOrCreateBucket(scene3d, setupId, partIdx, gIdx, geometry, surfaceDid, materialCache, spFetch, animId, hingeMat, unbake, post) {
   // GPU buckets are per animation DID too: the pose row rides the geometry.
   const gpu = animSceneryGpuEnabled();
   const key = gpu ? `${setupId}:${animId}:${partIdx}:${gIdx}` : `${setupId}:${partIdx}:${gIdx}`;
@@ -1283,7 +1330,7 @@ function _getOrCreateBucket(scene3d, setupId, partIdx, gIdx, geometry, surfaceDi
         gpuRow = unbake
           ? poseRowFor(animId, partIdx, null, `s${setupId >>> 0}`, unbake)
           : poseRowFor(animId, partIdx, hingeMat);
-        geo = _geometryWithPoseRow(geometry, gpuRow);
+        geo = _geometryWithPoseRow(geometry, gpuRow, post);
         drawMat = v;
       }
     }
@@ -1380,7 +1427,7 @@ async function buildOneInstanced(p, scene3d, wasmExports, materialCache, spFetch
     for (let g = 0; g < groups.length; g++) {
       // eslint-disable-next-line no-await-in-loop
       const bucket = await _getOrCreateBucket(scene3d, setupId, i, g, groups[g].geometry, groups[g].surfaceDid,
-        materialCache, spFetch, animId, shared.hingeMats[i], unbake);
+        materialCache, spFetch, animId, shared.hingeMats[i], unbake, shared.post);
       if (!bucket) continue;
       const index = _registerSlot(bucket, inst);
       if (bucket.gpu) {
@@ -1517,9 +1564,14 @@ const _collapseStats = { collapses: 0, restores: 0 };
 /** Diag: how often instanced props were collapsed/restored (park, ?objRadius). */
 export function animatedSceneryCollapseStats() { return { ..._collapseStats }; }
 
-/** False when the anchor or any ancestor is hidden (visible === false). */
+// The group suppresses traversal only. A hidden placement, a film hide
+// and the visibility of every other ancestor still control the GPU slots.
+function _hidesPlacement(o) {
+  return o.visible === false && !o.userData?.isAnimAnchorGroup;
+}
+
 function _anchorVisible(node) {
-  for (let o = node; o; o = o.parent) if (o.visible === false) return false;
+  for (let o = node; o; o = o.parent) if (_hidesPlacement(o)) return false;
   return true;
 }
 
@@ -2113,7 +2165,8 @@ function _ensureRaf() {
         // See `_isParkedLb`.
         if (gate ? _gateParked(inst) : _isParkedLbMemo(inst.node)) {
           if (inst.instanced) _collapseInstanced(inst);
-          if (gx && inst._gp === null && inst._lbRec) _gxState[i] = GX_STABLE;
+          if (gx && inst._lbRec && (inst._gp === null ||
+              (inst._gp?.userData?.isAnimAnchorGroup && !inst._gp.parent))) _gxState[i] = GX_STABLE;
           continue;
         }
         if (inst.instanced) _reclaimInstancedSlots(inst); // shared geometry — reclaim slots, dispose nothing
@@ -2224,6 +2277,7 @@ export function animatedSceneryDiag() {
   return {
     instances: _instances.length,
     instanced,
+    anchorGroups: animSceneryGroupsEnabled(),
     orbitingDids,
     buckets: _bucketList.length,
     gpuBuckets,
@@ -2276,7 +2330,9 @@ export function disposeAnimatedScenery(_scene3d) {
   _rafId = 0;
   for (const inst of _instances) {
     try {
-      inst.node.parent?.remove(inst.node);
+      const parent = inst.node.parent;
+      parent?.remove(inst.node);
+      if (parent?.userData?.isAnimAnchorGroup && !parent.children.length) parent.removeFromParent();
       inst.node.traverse((o) => { if (o.isMesh) o.geometry?.dispose?.(); });
     } catch (_) {}
   }

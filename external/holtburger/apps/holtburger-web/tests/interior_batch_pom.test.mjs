@@ -22,10 +22,9 @@
 //   P3  eligibility: a real POM chain (base material) is accepted with its
 //       dry run's POM verdict (the very height texture, the scalars
 //       materials.js recorded); the fingerprint leaves POM values out (two
-//       depths, one class); flag-only p1 clones (static bias, cell baked) are
-//       accepted with no POM, key as the p0 chain they run and share the p0
-//       family's fingerprint; no normal map / a mangled POM text / a non-POM
-//       texture uniform still refuse.
+//       depths, one class). Static-bias and baked-cell clones retain their
+//       height texture. A synthetic flag without a hook still runs as p0.
+//       Missing normals, mangled POM code and unexpected samplers are refused.
 //   P4  the class program equals the member's program MODULO the documented
 //       substitutions (P1-P4, the class patch, the cell-bit hook): every one
 //       of them undone on the class text gives the member's text back,
@@ -33,14 +32,14 @@
 //       exactly the POM uniforms out and the kit samplers in; the key gains
 //       `|pom1`; the member's live uniform handle is untouched.
 //   P5  a flag-on POM world (three r184 + the recording fake WebGL2; cells
-//       drawn with the POM base materials, props with flag-only p1 clones):
+//       drawn with the POM base materials, props with POM-enabled clones):
 //       the chunk goes active with POM slots; each POM slot's extension row
 //       equals the uniforms three bound for that member's LEGACY draw (the
 //       fake GL's draw snapshot), its height layer is a per-level copy of the
 //       very 2D texture the legacy draw bound to uPomMap; the class draws
 //       bind the height page and no uPomMap; the POM text three compiled for
 //       the class (march, self-shadow, the POM block) equals the legacy
-//       program's modulo P2-P4; the flag-only props batch as p0.
+//       program's modulo P2-P4; the props also carry their height layers.
 //   P6  drift + release: a height re-upload re-plans (texture cap, once the
 //       swap settled: interior_batch.js "TEXTURE SWAPS") onto a fresh copy;
 //       dispose frees every POM extension row and height layer.
@@ -238,7 +237,8 @@ await t("P3 eligibility of materials.js's own POM members: the real chain, flag-
   M.installPomShaderPatch(b, hgt(16, 16, 5), { depth: 0.05, steps: 12 });
   assert.equal(IB.chainFingerprintId(a).id, IB.chainFingerprintId(b).id, "two depths / step counts / height maps: one fingerprint");
   assert.ok(IB.chainFingerprint(a).fp.includes("uPomDepth=slot") && IB.chainFingerprint(a).fp.includes("uPomMap=slot"));
-  // Flag-only p1: the clone families cells.js draws with.
+  // The cache now reinstalls POM on clones. The program probe must see
+  // the same clone flags and height plane as the direct draw.
   const mc0 = new M.MaterialCache();
   mc0.materials.set(did, mc0._materialFromFlags(0x2, tex(), M.SURFACE_CATEGORY.Stone, nrm(), undefined, null, FLOATS));
   for (const fam of ["getCachedStaticBias", "getCachedCellBaked"]) {
@@ -246,10 +246,24 @@ await t("P3 eligibility of materials.js's own POM members: the real chain, flag-
     const plain = mc0[fam](did);
     assert.match(memberProgramKey(clone), /\|p1\|/, `${fam}: premise, the clone's key copied p1`);
     assert.equal(IB.interiorArrayReason(clone), null, `${fam}: accepted`);
+    const prior = Object.getOwnPropertyDescriptors(clone.userData);
     const cf = IB.chainFingerprintId(clone);
-    assert.ok(cf.id && cf.pom && cf.pom.pom === false, `${fam}: no POM in the chain it runs`);
-    assert.equal(cf.id, IB.chainFingerprintId(plain).id, `${fam}: the p0 family's fingerprint (one class, one draw)`);
-    assert.equal(IB.interiorChainKey(clone, cf.pom), memberProgramKey(plain), `${fam}: keyed as the p0 chain it runs`);
+    assert.ok(cf.id && cf.pom.pom, `${fam}: real POM chain`);
+    assert.equal(cf.pom.texture, h, `${fam}: original height texture`);
+    assert.deepEqual(Object.getOwnPropertyDescriptors(clone.userData), prior, "probe preserves the clone's live handles");
+    assert.notEqual(cf.id, IB.chainFingerprintId(plain).id);
+    assert.equal(IB.interiorChainKey(clone, cf.pom), memberProgramKey(clone));
+    // Also exercise an actual flag-only member by marking a plain
+    // material, with no hook and no height plane added.
+    const plainKey = memberProgramKey(plain);
+    const plainId = IB.chainFingerprintId(plain).id;
+    plain.userData.pomEnabled = true;
+    plain.needsUpdate = true;
+    const flag = IB.chainFingerprintId(plain);
+    assert.match(memberProgramKey(plain), /\|p1\|/);
+    assert.equal(flag.pom.pom, false);
+    assert.equal(flag.id, plainId);
+    assert.equal(IB.interiorChainKey(plain, flag.pom), plainKey);
   }
   // Refusals.
   const bare = new THREE.MeshStandardMaterial({ map: tex() });
@@ -348,7 +362,7 @@ await t("P5 a flag-on POM world: rows = the legacy draw's uniforms, height layer
   IB.__setInteriorBatchEnvForTest({ mode: "on", now: R.FROZEN_CLOCK });
   const w = await R.makeWorld({ M, adapter }, { recordShaders: true, recordCalls: true, pom: true });
   world = w;
-  await R.build(cellsOn, w, { baked: false }); // cells: the POM base materials; props: their static-bias clones (flag-only p1)
+  await R.build(cellsOn, w, { baked: false }); // cells: the POM base materials; props: their static-bias clones with POM
   const st = { player: R.CELL(0), indoor: true, frustum: R.CELL_IDS, walk: R.CELL_IDS, bfs: [] };
   const sh = R.makeSession(st);
   const legacy = [];
@@ -392,7 +406,8 @@ await t("P5 a flag-on POM world: rows = the legacy draw's uniforms, height layer
     assert.equal(pages.alloc.refCount(e.pomRef.contentKey) >= 1, true);
   }
   assert.ok(checked >= 4);
-  // The class draws: the height page bound, no uPomMap, no legacy POM draw left (every visible cell handed over).
+  // The class draws use height pages. The multi-surface prop in cell 3
+  // stays entirely outside the batch because one surface is translucent.
   w.gl.__fake.startSnapshots();
   R.renderPass(w, R.MASK_BOTH);
   const snaps = w.gl.__fake.takeSnapshots().filter((s) => /^draw/.test(s.kind));
@@ -400,7 +415,11 @@ await t("P5 a flag-on POM world: rows = the legacy draw's uniforms, height layer
   const classDraws = snaps.filter((s) => s.uniforms.hbBatchPomArr !== undefined);
   assert.ok(classDraws.length >= 2, `POM class draws: ${classDraws.length}`);
   for (const s of classDraws) assert.ok(pomPages.has(s.uniforms.hbBatchPomArr), "a POM class samples a height page of its slots");
-  assert.equal(snaps.filter((s) => s.uniforms.uPomMap !== undefined).length, 0, "no legacy POM draw left");
+  assert.equal(d.unitReasons["props:transparent"], 1);
+  const unbatched = w.scene3d.materialCache.getCachedStaticBias(0x08000111);
+  const height = w.renderer.properties.get(M.heightTexForMaterial(unbatched)).__webglTexture;
+  assert.deepEqual(snaps.filter(s => s.uniforms.uPomMap !== undefined).map(s => s.uniforms.uPomMap),
+    [`tex#${height.__id}`], "only the excluded prop's opaque face keeps its standalone POM draw");
   // The programs three built: the class POM text equals the legacy one modulo P2-P4.
   const fragOf = (pred) => w.sources.find((s) => pred(s) && s.includes("_pomPerturbedUv"));
   const legacyFs = fragOf((s) => s.includes("uniform sampler2D uPomMap;"));
@@ -411,15 +430,14 @@ await t("P5 a flag-on POM world: rows = the legacy draw's uniforms, height layer
   assert.equal(block(classFs).replace(CM.POM_MAP_SAMPLE_BATCH, CM.POM_MAP_SAMPLE), block(legacyFs), "the POM block, the diffuse sample redirected only");
   for (const [n] of S_FIELDS) assert.ok(classFs.includes(`#define ${n} ${CM.POM_SCALAR_SOURCE[n]}`), `${n} from the POM row`);
   assert.ok(w.sources.some((s) => s.includes("vHbP1 = texelFetch(hbBatchStateTex, ivec2(1, hbP), 0);")), "the vertex stage fetches the POM row");
-  // The flag-only props: batched as the p0 chain they run.
-  const props = [...S.slots.values()].filter((e) => !e.pom);
+  const props = [...S.slots.values()].filter((e) => e.member.userData.__staticBiased);
   assert.ok(props.length >= 1);
   for (const e of props) {
     assert.match(e.programKey, /\|p1\|.*\|s1\|/, "premise: a static-bias clone keyed p1");
-    assert.equal(e.pomRow, 0);
+    assert.ok(e.pom && e.pomRow > 0);
   }
   const pk = [...S.classMats.values()].map((ce) => ce.material.customProgramCacheKey());
-  assert.ok(pk.some((k) => /\|p0\|l1\|a0\|b0\|f0\|s1\|/.test(k) && !k.endsWith("|pom1")), `a p0 static-bias class: ${pk}`);
+  assert.ok(pk.some((k) => /\|p1\|l1\|a0\|b0\|f0\|s1\|/.test(k) && k.endsWith("|pom1")), `a POM static-bias class: ${pk}`);
   assert.ok(pk.some((k) => /\|p1\|/.test(k) && k.endsWith("|pom1")), "a POM class");
 });
 

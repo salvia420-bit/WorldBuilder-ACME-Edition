@@ -14,27 +14,31 @@ Consumed at init by: `apps/holtburger-web/scene3d/index.js` (stored on
 ?quality=<preset>[&<flag>=<value>]...
 ```
 
-- `<preset>` — one of `low`, `mid`, `high`, `ultra`. Default is `mid`
-  (or `low` on mobile UAs, see below). Unknown values fall through to
-  the default.
-- Per-feature override — any flag listed in the preset table can be
-  passed as a URL param to flip it on top of the preset. Boolean flags
-  accept `on|off|true|false|1|0|yes|no`. Integer flags accept any
-  parseable integer.
+- `<preset>` accepts `low`, `mid`, `high` or `ultra`. Without a valid
+  override the client checks the saved preset, the GPU probe, then the
+  desktop or mobile default.
+- Most Boolean flags accept `on`, `off`, `true`, `false`, `1`, `0`, `yes` and
+  `no`. Use exact lowercase `on` and `off` for the legacy `shadows` switch
+  and terrain family switches. The integer settings use the limits in
+  `quality.js` and the feature-specific readers.
 
 ### Examples
 
 | URL | Resolved |
 |---|---|
-| `?renderer=3d` | `mid` (desktop default) |
+| `?renderer=3d` | `mid` on desktop when the probe abstains and no preset is saved |
 | `?renderer=3d&quality=low` | `low` |
 | `?renderer=3d&quality=ultra` | `ultra` |
-| `?renderer=3d&quality=mid&pom=on` | `mid` with POM overridden on |
+| `?renderer=3d&quality=mid&pom=off` | `mid` with POM turned off |
 | `?renderer=3d&quality=high&csm=off&subdivLevel=2` | `high` with CSM off + subdiv lowered to 2 |
-| `?renderer=3d` (mobile UA) | `low` (mobile-default downgrade) |
+| `?renderer=3d` (mobile UA) | `low` when the probe abstains and no preset is saved |
 | `?renderer=3d&quality=high` (mobile UA) | `high` (user opt-in overrides mobile default) |
 
-## Mobile auto-detection
+## GPU and mobile auto-detection
+
+A recognized high-end GPU selects `ultra`. A low-end match selects `low`.
+The probe runs once per page. If it has no recommendation, the client
+uses the browser user agent.
 
 If `navigator.userAgent` matches the mobile UA regex
 (`/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i`),
@@ -47,35 +51,35 @@ they accept the perf cost.
 | Flag | low | mid | high | ultra | Source phase |
 |---|---|---|---|---|---|
 | `antialias` | off | on | on | on | A1 (FPS plan) |
-| `shadows` | off | on | on | on | 0.1 |
+| `singleShadow` | off | off | off | off | Nearby sun shadows |
 | `normalMaps` | on | on | on | on | 1.1 |
 | `detailFlag` | off | on | on | on | 0.2 |
 | `terrainDetailNormal` | off | on | on | on | 1.2 |
 | `triplanar` | off | on | on | on | 1.3 |
 | `subdivLevel` | 1 | 2 | 4 | 8 | 2.1 |
-| `pom` | off | off | on | on | 3.1 |
+| `pom` | off | on | on | on | 3.1 |
 | `ssao` | off | off | on | on | 3.2 |
 | `csm` | off | off | on | on | 3.3 |
-| `terrainGrass` | off | off | off | off | Terrain VFX Wave 1A |
+| `terrainGrass` | off | off | on | on | Terrain VFX Wave 1A |
 | `terrainGrassBlades` | 0 | 24336 | 60025 | 119716 | Terrain VFX Wave 1A |
-| `terrainGrassRadius` | 32 | 32 | 48 | 64 | Terrain VFX Wave 1A |
+| `terrainGrassRadius` | 32 | 24 | 32 | 40 | Terrain VFX Wave 1A |
 | `terrainGrassStomp` | off | off | on | on | Terrain VFX Wave 1A |
-| `terrainSand` | off | off | off | off | Terrain VFX Wave 1B |
+| `terrainSand` | off | off | on | on | Terrain VFX Wave 1B |
 | `terrainSandStreamerCount` | 0 | 800 | 2000 | 3000 | Terrain VFX Wave 1B |
 | `terrainSandDevilCount` | 0 | 0 | 1 | 2 | Terrain VFX Wave 1B |
 | `terrainSandSparkle` | off | on | on | on | Terrain VFX Wave 1B |
 | `terrainSandRadius` | 32 | 48 | 64 | 80 | Terrain VFX Wave 1B |
-| `terrainSnow` | off | off | off | off | Terrain VFX Wave 2A |
+| `terrainSnow` | off | off | on | on | Terrain VFX Wave 2A |
 | `terrainSnowSpindriftCount` | 0 | 0 | 1200 | 2500 | Terrain VFX Wave 2A |
 | `terrainSnowSparkle` | off | on | on | on | Terrain VFX Wave 2A |
 | `terrainSnowPrints` | off | off | on | on | Terrain VFX Wave 2A |
-| `terrainSnowRadius` | 32 | 48 | 64 | 80 | Terrain VFX Wave 2A |
-| `terrainIce` | off | off | off | off | Terrain VFX Wave 2A |
+| `terrainSnowRadius` | 32 | 48 | 48 | 64 | Terrain VFX Wave 2A |
+| `terrainIce` | off | off | on | on | Terrain VFX Wave 2A |
 | `terrainIceRefraction` | off | off | off | on | Terrain VFX Wave 2A |
-| `terrainVolcano` | off | off | off | off | Terrain VFX Wave 2B |
+| `terrainVolcano` | off | off | on | on | Terrain VFX Wave 2B |
 | `terrainHaze` | off | off | on | on | Terrain VFX Wave 2B |
 | `terrainCrackGlow` | off | on | on | on | Terrain VFX Wave 2B |
-| `terrainVolcanoEmberCount` | 0 | 0 | 1 | 3 | Terrain VFX Wave 2B |
+| `terrainVolcanoEmberCount` | 0 | 0 | 2 | 4 | Terrain VFX Wave 2B |
 | `terrainHazeStrength` | 0 | 0 | 1 | 1.25 | Terrain VFX Wave 2B |
 | `terrainVolcanoRadius` | 0 | 0 | 160 | 220 | Terrain VFX Wave 2B |
 | `terrainDirt` | off | off | off | off | Terrain VFX Wave 3B |
@@ -84,7 +88,7 @@ they accept the perf cost.
 | `terrainMudWetness` | off | off | off | on | Terrain VFX Wave 3B |
 | `terrainDirtDustCount` | 0 | 0 | 800 | 2000 | Terrain VFX Wave 3B |
 | `terrainDirtRadius` | 32 | 40 | 56 | 72 | Terrain VFX Wave 3B |
-| `terrainSwamp` | off | off | off | off | Terrain VFX Wave 3A |
+| `terrainSwamp` | off | off | on | on | Terrain VFX Wave 3A |
 | `terrainGroundFogCount` | 0 | 8 | 16 | 24 | Terrain VFX Wave 3A |
 | `terrainGroundFogRadius` | 32 | 40 | 56 | 72 | Terrain VFX Wave 3A |
 | `terrainMarshGasCount` | 0 | 0 | 2 | 3 | Terrain VFX Wave 3A |
@@ -141,8 +145,12 @@ they accept the perf cost.
   saves ~25 % frametime on weaker GPUs (MSAA 4× cost). Toggling
   this flag requires a page reload — the renderer's antialias state
   is fixed at construction.
-- **`shadows`** — Phase 0.1. Enable three.js shadow maps (sun-cast
-  building shadows). Free win, costs ~3–5 ms / frame.
+- **`singleShadow`** enables one 2048 × 2048 sun shadow map near the
+  character. Select **Options → Config → Shadows → Sun shadows → Nearby**
+  and reload. The menu saves both `singleShadow` and `csm` together.
+  For one launch, use `?singleShadow=on`. The legacy `?shadows=on` selects
+  one map only when cascades are off. Exact `?shadows=off` turns both
+  modes off. The retired `flags.shadows` storage key is ignored.
 - **`normalMaps`** — Phase 1.1. Procedural normal maps derived from
   diffuse luminance. Already on by default at every tier (cheap).
 - **`detailFlag`** — Phase 0.2. Honour the surface `Detail (0x20000)`
@@ -162,17 +170,16 @@ they accept the perf cost.
 - **`pom`** — Phase 3.1. Parallax occlusion mapping on stone
   surfaces.
 - **`ssao`** — Phase 3.2. Screen-space ambient occlusion post pass.
-- **`csm`** — Phase 3.3. Cascaded shadow maps.
+- **`csm`** selects three cascades. An explicit `?csm=on` takes priority
+  over `singleShadow=on`. Choose **Off** in the menu to disable both.
+  Changing the preset clears both saved overrides.
 - **`terrainGrass`** — Terrain VFX Wave 1A
   (`apps/holtburger-web/docs/2026-07-31-terrain-vfx-plan.md` §3.1). The GRASS
   family (`scene3d/terrain_grass.js`): one camera-scoped instanced blade field
   over terrain codes 1/3/9/21/28/29, wind-bent off the tree-wind gust function
-  and crushed flat by the trail map. **OFF on every tier today** (§5.9 ship-OFF;
-  the promotion target is `high`/`ultra` on). ⚠ Deliberately **NOT** in
-  `BOOL_FLAGS`, for the `gfxRelief`/`terrainTrail` reason: `parseBool` would
-  widen the exact-`on` opt-in its decisive reader
-  (`scene3d/vfx_flags.js::terrainGrassEnabled`) requires. URL override
-  `?terrainGrass=on` / `=off`; anything else warns and does not enable.
+  and bent by the trail map. High and Ultra enable the field by default.
+  Use `?terrainGrass=on` or `?terrainGrass=off` to override it. The reader in
+  `scene3d/vfx_flags.js` warns on other spellings and checks the preset.
 - **`terrainGrassBlades`** — Terrain VFX Wave 1A. Instances in the blade pool,
   and **THE degrade lever for this effect**: grass is VERTEX-bound, so 25 %
   render scale buys it nothing and `adaptive_render_scale.js` must never drive
@@ -199,9 +206,7 @@ they accept the perf cost.
   10/11/12: camera-scoped wind-advected streamer field, landblock-scoped dust
   devils (existing particle system, `staticOwnerKeyForLb(lb) + ":sand"`
   owners), and a grazing-angle grain sparkle term in the terrain fragment
-  shader (reads `uVertexTypes`; no new geometry attribute). **OFF on every
-  tier today** (§5.9 ship-OFF; promotion target `mid`+ on). Not in
-  `BOOL_FLAGS` (same exact-`on` rule as `terrainGrass`). URL override
+  shader using `uVertexTypes`. High and Ultra enable it. Use
   `?terrainSand=on` / `=off`; the three sub-effects gate further via
   `?terrainSandStreamers` / `?terrainSandDevils` / `?terrainSandSparkle`.
 - **`terrainSandStreamerCount`** — Terrain VFX Wave 1B. Instances in the
@@ -219,14 +224,10 @@ they accept the perf cost.
   (`apps/holtburger-web/docs/2026-07-31-terrain-vfx-plan.md` §3.4). The SNOW
   family master (`scene3d/terrain_snow.js`) over terrain codes 2/15/27
   (`FAM_SNOWICE`): slope-biased spindrift ribbons, the terrain-shader crystal
-  sparkle, and persistent footprints. **OFF on every tier today** (§5.9
-  ship-OFF; the promotion target is `high`/`ultra` on). Deliberately NOT in
-  `BOOL_FLAGS`, for the `gfxRelief`/`terrainTrail` reason: `parseBool` would
-  widen the exact-`on` opt-in its decisive reader
-  (`scene3d/vfx_flags.js::terrainSnowEnabled`) requires. URL override
-  `?terrainSnow=on` / `=off`; the sub-effects gate further via
-  `?terrainSnowSpindrift` / `?terrainSnowSparkle` / `?terrainSnowPrints`.
-  It does **not** gate `terrainIce` — see that key.
+  sparkle and persistent footprints. High and Ultra enable snow.
+  Use `?terrainSnow=on` or `?terrainSnow=off`. Separate controls for
+  `terrainSnowSpindrift`, `terrainSnowSparkle` and `terrainSnowPrints`
+  refine the effect. Ice has an independent switch.
 - **`terrainSnowSpindriftCount`** — Terrain VFX Wave 2A. Instances in the
   spindrift ribbon pool, THE degrade lever for the ribbons (the pool rounds any
   count up to a perfect square; 2500 = 50² already is one). `low` and `mid` are
@@ -258,8 +259,8 @@ they accept the perf cost.
   A SEPARATE master from `terrainSnow` on purpose (plan §3.4): one is
   particles+shader, the other a material change, and bisecting them separately
   matters. Explicitly NOT `MeshTransmissionMaterial`, and it changes no light
-  count (it is a fragment term). **OFF on every tier today** (§5.9). Not in
-  `BOOL_FLAGS` (exact-`on` rule). `?terrainIce=on` / `=off`.
+  count. High and Ultra enable the effect. Use `?terrainIce=on` or
+  `?terrainIce=off`.
 - **`terrainIceRefraction`** — Terrain VFX Wave 2A. The fake refraction inside
   the ice treatment: ONE extra atlas tap at a view-offset UV, applied after the
   POM march at a third of `uPomScale`. **ULTRA ONLY** — it is the only part of
@@ -273,10 +274,9 @@ they accept the perf cost.
   `vfx/components/brazierEmbers.js` (owners
   `staticOwnerKeyForLb(lb) + ":volcano"`), and a crack-glow + obsidian-specular
   term in the terrain fragment shader (reads `uVertexTypes`; no new geometry
-  attribute). **OFF on every tier today** (§5.9 ship-OFF; promotion target
-  `high`/`ultra` on). Not in `BOOL_FLAGS` (same exact-`on` rule as
-  `terrainGrass`). URL override `?terrainVolcano=on` / `=off`; the three
-  sub-effects gate further via `?terrainHaze` / `?terrainEmbers` /
+  attribute). High and Ultra enable this effect. Use
+  `?terrainVolcano=on` or `?terrainVolcano=off`. The master switch comes first,
+  then adjust individual effects with `?terrainHaze` / `?terrainEmbers` /
   `?terrainCrackGlow`.
 - **`terrainHaze`** — Terrain VFX Wave 2B. The heat-shimmer `Effect`.
   ⚠ **The flag name is SHARED with the sand family by design** (plan §3.2 item
@@ -364,8 +364,8 @@ they accept the perf cost.
   components. Terrain code 4 (`MarshSparseSwamp`) = `FAM_SWAMP`, derived from
   `scene3d/terrain_families.js`. ⚠ Code 23 (`SeaSlime`) is WATER by default
   (plan §3.8.3) and joins this family ONLY under `?strictWaterCodes` — nothing
-  in the swamp code lists it. Ships **off on every tier** (§5.9) exactly like
-  `terrainGrass`/`terrainSand`/`terrainSnow`/`terrainVolcano`; `low` is `null`
+  in the swamp code lists it. High and Ultra enable the swamp effects.
+  `low` is `null`
   in the plan's tier table, so every knob below is 0/false at `low` and even
   `?terrainSwamp=on` there renders nothing. Nothing in this family touches the
   terrain fragment shader. URL override `?terrainSwamp=on` / `=off`; the five
@@ -495,18 +495,18 @@ they accept the perf cost.
 > window.__quality
 {
   preset: "mid",
-  flags: { shadows: true, normalMaps: true, ..., subdivLevel: 2, ... },
+  flags: { singleShadow: false, csm: false, normalMaps: true, subdivLevel: 2 /* … */ },
   source: "default"
 }
 ```
 
 `source` is `"url"` (preset explicitly requested), `"localstorage"`
 (set from the Graphics tab in the bar), `"mobile-default"`
-(downgraded from mid), or `"default"` (desktop default).
+(downgraded from mid), `"gpu-probe"`, or `"default"` (desktop default).
 
 ## Graphics settings tab
 
-The bar's gear icon (⚙) now has a **Graphics** tab that persists a
+The **Options → Config** controls and the gear menu share a
 `holtburger_graphics_v1` localStorage payload:
 
 ```js
@@ -518,7 +518,7 @@ The bar's gear icon (⚙) now has a **Graphics** tab that persists a
 ```
 
 `getQuality()` merges in this order (highest wins): URL params →
-localStorage overrides → mobile-UA default → desktop default. Most
+localStorage overrides → GPU recommendation → mobile or desktop fallback. Most
 flag changes take effect on reload because consumers cache flag
 values at init.
 

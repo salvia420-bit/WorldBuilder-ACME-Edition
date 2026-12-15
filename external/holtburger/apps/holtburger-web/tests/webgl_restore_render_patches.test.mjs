@@ -286,5 +286,71 @@ console.log("PART 3 — ?drawSortProgram across a restore (extra)");
     `sort(A,B)=${sort(item(a, 0), item(b, 1))}`);
 }
 
+// Surface data, instance buffers and composer targets usually outlive
+// their GL context. Exercise the browser build, not the npm test copy.
+{
+  const T = await import("../vendor/three/build/three.module.js");
+  const gl = createFakeWebGL2(), canvas = restorableCanvas(gl);
+  const owners = new WeakMap(), released = new Set(), stale = [];
+  let generation = 0;
+  for (const kind of ["Texture", "Buffer", "VertexArray", "Renderbuffer", "Framebuffer"]) {
+    const create = gl["create" + kind], remove = gl["delete" + kind];
+    gl["create" + kind] = function (...args) {
+      const handle = create.apply(this, args);
+      owners.set(handle, generation);
+      return handle;
+    };
+    gl["delete" + kind] = function (handle) {
+      if (handle) {
+        if (owners.get(handle) !== generation) stale.push(kind);
+        else released.add(kind);
+      }
+      return remove.call(this, handle);
+    };
+  }
+  const bind = gl.bindFramebuffer;
+  const oldBindings = [];
+  gl.bindFramebuffer = function (target, handle) {
+    if (handle && owners.get(handle) !== generation) oldBindings.push(target);
+    return bind.call(this, target, handle);
+  };
+  const renderer = new T.WebGLRenderer({ canvas, context: gl });
+  const target = new T.WebGLRenderTarget(16, 16, { generateMipmaps: true });
+  const copy = new T.WebGLRenderTarget(16, 16);
+  const map = new T.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  map.needsUpdate = true;
+  const scene = new T.Scene(), camera = new T.PerspectiveCamera();
+  const mesh = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshBasicMaterial({ map }), 1);
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+  const draw = () => {
+    renderer.setRenderTarget(copy);
+    renderer.setRenderTarget(target);
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(target, 0, 1);
+    renderer.setRenderTarget(null);
+    renderer.copyTextureToTexture(target.texture, copy.texture);
+  };
+  draw();
+  for (let pass = 0; pass < 2; pass++) {
+    generation++;
+    quietRestore(canvas);
+    target.setSize(17 + pass, 16);
+    draw();
+  }
+  released.clear();
+  copy.dispose();
+  target.dispose();
+  mesh.geometry.dispose();
+  mesh.dispose();
+  mesh.material.dispose();
+  map.dispose();
+  check("resizing and freeing restored objects never deletes a lost handle", !stale.length, stale.join(", "));
+  check("mip rendering and texture copies bind only current framebuffers",
+    oldBindings.length === 0, oldBindings.join(", "));
+  check("ordinary disposal still frees the current handles",
+    ["Texture", "Framebuffer", "VertexArray", "Buffer"].every(kind => released.has(kind)), [...released].join(", "));
+}
+
 console.log(`\n${passed} passed / ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

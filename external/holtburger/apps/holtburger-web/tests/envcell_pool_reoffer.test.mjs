@@ -93,7 +93,10 @@ console.log("TEST: EnvCell Shell Pooling & Warm-Parked Static Drop Fix");
     cellContainers3d: new Map(),
   };
 
-  initPoolWorld({ THREE, group: staticsGroup, search: ARMED_FLAGS });
+  const worldRoot = new THREE.Group();
+  new THREE.Scene().add(worldRoot);
+  worldRoot.add(cellsGroup);
+  initPoolWorld({ THREE, group: staticsGroup, search: ARMED_FLAGS + "&frameWork=on" });
   armEnvCellPoolGroups({ staticsGroup, cellsGroup, indoorLayer: 1 });
 
   const RS_EC = 0x06001001;
@@ -114,6 +117,8 @@ console.log("TEST: EnvCell Shell Pooling & Warm-Parked Static Drop Fix");
   const geom = makeTriGeom();
   const cellContainer = new THREE.Group();
   const meshGroup = new THREE.Group();
+  meshGroup.position.set(70, -60, 12);
+  meshGroup.updateMatrix();
   cellContainer.add(meshGroup);
   cellsGroup.add(cellContainer);
   scene3d.cellContainers3d.set(CELL_ID, cellContainer);
@@ -129,7 +134,7 @@ console.log("TEST: EnvCell Shell Pooling & Warm-Parked Static Drop Fix");
   const pooledFlags = offerCellSurfacesToPools(scene3d, {
     lbKey: LB_EC,
     cellId: CELL_ID,
-    cellMatrix: new THREE.Matrix4(),
+    cellMatrix: meshGroup.matrix,
     meshGroup,
     entries,
   });
@@ -143,7 +148,7 @@ console.log("TEST: EnvCell Shell Pooling & Warm-Parked Static Drop Fix");
   assert.equal(meshGroup.children.length, 1, "meshGroup received temporary singleton mesh");
   const heldMesh = meshGroup.children[0];
   assert.equal(heldMesh.isMesh, true, "is a THREE.Mesh");
-  assert.equal(heldMesh.parent, meshGroup, "parent is meshGroup");
+  assert.ok(heldMesh.parent === meshGroup, "parent is meshGroup");
 
   // pooledFlags returns true so cells.js does NOT fuse it into opaqueMesh
   assert.deepEqual(pooledFlags, [true], "pooledFlags is true so cells.js skips legacy fusion");
@@ -158,8 +163,23 @@ console.log("TEST: EnvCell Shell Pooling & Warm-Parked Static Drop Fix");
   assert.equal(world.stats.refeedRehomed, 1, "refeedRehomed incremented");
 
   // The held-out mesh was removed from meshGroup when admitted to pool
-  assert.equal(heldMesh.parent, null, "held mesh removed from meshGroup");
+  assert.ok(world.controller && heldMesh.parent === meshGroup, "queued replacement keeps the original visible");
+  assert.deepEqual(heldMesh.position.toArray(), [0, 0, 0], "no second translation during the queued feed");
+  const sched = getFrameWorkScheduler();
+  for (let i = 0; i < 4; i++) {
+    world.controller.tickP4();
+    sched.run({});
+    assert.equal(world.registry.hasCell(CELL_ID), heldMesh.parent === null, "atomic handoff each frame");
+  }
+  assert.ok(heldMesh.parent === null, "held mesh removed from meshGroup");
   assert.equal(meshGroup.children.length, 0, "meshGroup is now empty (pool renders it!)");
+  poolCellVisibilityTick(new Set());
+  const state = {};
+  world.registry.readCellState(CELL_ID, state);
+  assert.equal(state.hidden, 1, "newly added wall respects the current portal set");
+  poolCellVisibilityTick(new Set([CELL_ID]));
+  world.registry.readCellState(CELL_ID, state);
+  assert.equal(state.hidden, 0, "re-entered room shows the new wall");
 
   console.log("  ok - 1. Cold-boot EnvCell pending-BC7 holdouts rehomed into draw pools");
 }
@@ -353,7 +373,7 @@ console.log("TEST: EnvCell Shell Pooling & Warm-Parked Static Drop Fix");
   const cellsGroup = new THREE.Group();
   const scene3d = { staticsGroup, cellsGroup, cellContainers3d: new Map() };
 
-  initPoolWorld({ THREE, group: staticsGroup, search: ARMED_FLAGS });
+  initPoolWorld({ THREE, group: staticsGroup, search: ARMED_FLAGS + "&frameWork=off" });
   armEnvCellPoolGroups({ staticsGroup, cellsGroup, indoorLayer: 1 });
 
   const RS_XFORM = 0x06005005;
@@ -412,7 +432,7 @@ console.log("TEST: EnvCell Shell Pooling & Warm-Parked Static Drop Fix");
   delete mat.userData.__bc7Pending;
   const rehomed = poolAtlasRefeed(RS_XFORM);
   assert.equal(rehomed >= 1, true, "rehomed into pool");
-  assert.equal(heldMesh.parent, null, "removed from meshGroup");
+  assert.ok(heldMesh.parent === null, "removed from meshGroup");
   assert.ok(Math.abs(heldMesh.position.x - 70) < 1e-6, "restored cell X=70 for pool admission");
   assert.ok(Math.abs(heldMesh.position.y - (-60)) < 1e-6, "restored cell Y=-60 for pool admission");
   assert.ok(Math.abs(heldMesh.position.z - 12) < 1e-6, "restored cell Z=12 for pool admission");

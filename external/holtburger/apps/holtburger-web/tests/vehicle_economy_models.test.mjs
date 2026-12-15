@@ -20,6 +20,7 @@ import {
   PROSPECTING_WCID,
   INDUSTRIAL_SKID_WCID,
   CIVIC_WCID,
+  TOWN_FLOORS,
   ECONOMY_KIND_TO_WCID,
   ECONOMY_WCID_TO_KIND,
   resolveEconomyWcid,
@@ -40,6 +41,8 @@ import {
 import { manifest as prospectingManifest } from "../scene3d/vehicle/prospecting_models.js";
 import { manifest as industryManifest } from "../scene3d/vehicle/industry_models.js";
 import { manifest as civicManifest } from "../scene3d/vehicle/civic_models.js";
+import { cellSwToNeCut } from "../scene3d/terrain_oracle.js";
+import { createInteriorMask, setGroundFloor } from "../scene3d/grass_interior_mask.js";
 import { resolveContainerLogisticsSpec } from "../scene3d/vehicle/container_logistics.js";
 import { resolvePortContainerSpec } from "../scene3d/vehicle/port_specs.js";
 import { computeCraneSpanY, CRANE_SPAN_Y_20FT, CRANE_SPAN_Y_40FT } from "../scene3d/vehicle/sidelifter_kinematics.js";
@@ -197,7 +200,27 @@ await check("ECON_03 Prospecting Pallets (4000070..4000074): ISO 6780 pallet, st
     unit.root.updateMatrixWorld(true);
     const deployedBox = new THREE.Box3().setFromObject(unit.root);
 
+    const lights = [];
+    unit.root.traverse(o => {
+      if (o.material?.userData?.__vfxSetKey === "lamps") lights.push(o.material);
+    });
+    if (wcid !== PROSPECTING_WCID.CoreSampleCrate) {
+      assert.ok(lights.length > 0);
+      const lit = () => lights.every(m => m.emissiveIntensity > 0 && m.color.r === 1);
+      assert.ok(lit());
+      unit.update({ onlineFlags: 2, stowed: false });
+      assert.ok(lights.every(m => m.emissiveIntensity === 0 && m.color.r < 0.1));
+      if (wcid === PROSPECTING_WCID.GprScanner) {
+        assert.equal(unit.root.getObjectByName("gpr-sled-pivot").position.y, 0.78);
+      }
+      if (wcid === PROSPECTING_WCID.DiamondCoreDrill) {
+        assert.equal(unit.root.getObjectByName("core-drill-chuck").position.z, 0.22);
+      }
+      unit.update({ onlineFlags: 3, stowed: false });
+      assert.ok(lit());
+    }
     unit.setStowed(true);
+    assert.ok(lights.every(m => m.emissiveIntensity === 0));
     unit.root.updateMatrixWorld(true);
     const stowedBox = new THREE.Box3().setFromObject(unit.root);
     assert.ok(stowedBox.min.x >= -0.555 && stowedBox.max.x <= 0.555, `${wcid} stowed X`);
@@ -235,6 +258,55 @@ await check("ECON_04 Industrial Skids (4000075..4000087) & Civic Structures (400
     const unit = buildDeployable(THREE, wcid, { stowed: false });
     assert.equal(unit.wcid, wcid);
     assert.equal(countLights(unit.root), 0, `${wcid} has 0 dynamic lights`);
+    if (wcid === INDUSTRIAL_SKID_WCID.IndustrialGenset150kW) {
+      const fan = unit.root.getObjectByName("genset-150kw-fan").parent;
+      const lamp = unit.root.getObjectByName("genset-150kw-lamps");
+      assert.equal(lamp.visible, false);
+      unit.update({ onlineFlags: 3, simTimeSec: 1, powerWatts: 150000 });
+      assert.equal(lamp.visible, true);
+      assert.equal(countDrawCalls(unit.root), 3);
+      const phase = fan.rotation.y;
+      assert.notEqual(phase, 0);
+      unit.update({ onlineFlags: 3, simTimeSec: 2, powerWatts: 0, fuelSecondsRemaining: 60 });
+      assert.equal(lamp.visible, false);
+      assert.equal(fan.rotation.y, phase, "grid connection alone does not spin an idle fan");
+      unit.update({ onlineFlags: 0, simTimeSec: 3, powerWatts: 150000 });
+      assert.equal(lamp.visible, false);
+      assert.equal(fan.rotation.y, phase);
+    }
+    if (wcid === INDUSTRIAL_SKID_WCID.IndustrialBess18MJ) {
+      assert.equal(countDrawCalls(unit.root), 1, "no lit bars without a reading");
+      for (const bufferJoules of [3600000, 7200000, 10800000, 14400000, 18000000]) {
+        unit.update({ online: true, bufferJoules });
+        assert.equal(countDrawCalls(unit.root), 2, "one draw for the enclosure and one for all lit bars");
+      }
+      renderWithFakeGl(unit.root);
+    }
+    if (wcid === CIVIC_WCID.TownWorkshop || wcid === CIVIC_WCID.TownMint) {
+      const mint = wcid === CIVIC_WCID.TownMint;
+      const lamp = unit.root.getObjectByName(mint ? "town-mint-lamps" : "town-workshop-lamps");
+      const wheel = unit.root.getObjectByName("town-mint-flywheel")?.parent;
+      assert.equal(lamp.visible, false);
+      assert.equal(countDrawCalls(unit.root), mint ? 2 : 1);
+      unit.update({ onlineFlags: 1, simTimeSec: 0.3 });
+      assert.equal(lamp.visible, true);
+      assert.equal(countDrawCalls(unit.root), mint ? 3 : 2);
+      const phase = wheel?.rotation.x;
+      if (mint) assert.ok(phase > 0);
+      for (const flags of [0, 2, 0x11]) {
+        unit.update({ onlineFlags: flags, simTimeSec: 2 });
+        assert.equal(lamp.visible, false);
+        assert.equal(wheel?.rotation.x, phase);
+      }
+      unit.setStowed(true);
+      unit.update({ online: true, simTimeSec: 2.1 });
+      assert.equal(lamp.visible, false);
+      assert.equal(wheel?.rotation.x, phase);
+      unit.setDeployed(true);
+      unit.update({ online: true, simTimeSec: 2.2 });
+      assert.equal(lamp.visible, true);
+      if (mint) assert.notEqual(wheel.rotation.x, phase);
+    }
     const dc = countDrawCalls(unit.root);
     assert.ok(dc >= 2 && dc <= 10, `${wcid} draw calls (${dc}) <= 10`);
     assert.doesNotThrow(() => unit.update(null), `${wcid} update(null) safe`);
@@ -243,6 +315,312 @@ await check("ECON_04 Industrial Skids (4000075..4000087) & Civic Structures (400
     renderWithFakeGl(unit.root);
     spySingleDispose(unit.root, () => unit.dispose());
   }
+});
+
+await check("The town marker clears the avatar without hiding the compass or post lights", () => {
+  const unit = buildDeployable(THREE, CIVIC_WCID.TownControlNode);
+  const player = new THREE.Vector3(9851.1, 41764.3, 52);
+  unit.root.position.copy(player);
+  const crown = unit.root.getObjectByName("tcn-transponder-ring").parent;
+  const lamps = unit.root.getObjectByName("tcn-sovereign-lamps");
+  const base = unit.root.getObjectByName("tcn-compass");
+  function testEye(east, north, height, hidden, avatar = player) {
+    const eye = new THREE.Vector3(player.x + east, player.z + height, -player.y - north);
+    unit.setSightline(avatar, eye);
+    assert.equal(crown.visible, !hidden);
+    assert.ok(base.visible && lamps.visible);
+    const g = lamps.geometry;
+    // The last twelve triangles make the crystal. The four tips stay lit.
+    assert.equal(g.drawRange.count, hidden ? g.attributes.position.count - 36 : Infinity);
+  }
+  testEye(0, -5, 2.78, true);
+  testEye(0, -10.25, 1.0, true);
+  testEye(0, -10.6, 1.0, false);
+  testEye(0, -10.25, 1.0, false);
+  testEye(0, -10, 1.0, true);
+  testEye(0, -12, 1.0, false);
+  testEye(0, -10 * Math.cos(0.3), 1 + 10 * Math.sin(0.3), true);
+  const edge = player.clone();
+  edge.y += 1.56;
+  testEye(0, -5, 2.8, true, edge);
+  edge.y += 0.2;
+  testEye(0, -5, 2.8, false, edge);
+  edge.y -= 0.2;
+  testEye(0, -5, 2.8, false, edge);
+  edge.y -= 0.2;
+  testEye(0, -5, 2.8, true, edge);
+  testEye(0, -6, 2.8, false, null);
+  const below = player.clone();
+  below.z -= 3;
+  testEye(0, -6, -0.2, false, below);
+  testEye(-0.99, -1.87, 5.53, true);
+  testEye(0, 0, 300, true);
+  testEye(0, 0, 300, false, null);
+  const away = player.clone();
+  away.y += 4;
+  testEye(0, -4, 5.6, true, away);
+  testEye(0, 1, 6, false, away);
+  testEye(0, 0, 300, false, away);
+  testEye(0, 0, 300, true);
+  const original = lamps.geometry;
+  assert.ok(unit.fitGround(x => player.z + (x - player.x) / 5));
+  assert.notEqual(lamps.geometry, original);
+  testEye(0, 0, 300, true);
+  testEye(0, -6, 2.8, true);
+  testEye(0, -12, 2.8, false);
+
+  // At Nanto the glowing ground ring crosses a terrain seam. Fitting
+  // splits those triangles before appending the four pinned lights.
+  player.set(44257, 11941.7, 74.575);
+  unit.root.position.copy(player);
+  assert.ok(unit.fitGround(x => player.z + (x - player.x) / 5));
+  assert.ok(lamps.geometry.attributes.position.count > original.attributes.position.count);
+  testEye(0, -6, 2.8, true);
+  testEye(0, -12, 2.8, false);
+  unit.dispose();
+});
+
+await check("The west-side kiosk clears the avatar while keeping its base and loading guides", () => {
+  const model = buildDeployable(THREE, CIVIC_WCID.TownDepotApron);
+  const root = model.root;
+  const x = 35681.6, y = 22087.5, z = 40;
+  const player = root.position.set(x, y, z).clone();
+  const apron = root.getObjectByName("town-depot-apron-body");
+  const lamps = root.getObjectByName("town-depot-lamps");
+  let upper;
+  function view(u, v, h, hidden, avatar = player) {
+    const c = Math.cos(root.rotation.z), s = Math.sin(root.rotation.z);
+    const eye = new THREE.Vector3(x + u * c - v * s, z + h, -y - u * s - v * c);
+    model.setSightline(avatar, eye);
+    assert.equal(lamps.visible, !hidden);
+    assert.ok(apron.visible);
+    const g = apron.geometry;
+    if (hidden) {
+      const end = g.drawRange.count;
+      assert.ok(end > 0 && end < g.attributes.position.count && end % 3 === 0);
+      upper ??= g.attributes.position.count - end;
+      assert.equal(g.attributes.position.count - end, upper);
+      // On level ground all the guide strips and the kiosk foot should remain.
+      if (!model.floorRange) {
+        const p = g.attributes.position;
+        let peak = 0;
+        for (let i = 0; i < end; i++) peak = Math.max(peak, p.getZ(i));
+        assert.ok(peak > 0.25 && peak < 0.27);
+        // At Al-Jalima the nearest gate post starts at y = -1.865 m
+        // relative to this pad. Allow at least 10 cm beside the roof.
+        for (let i = end; i < p.count; i++) {
+          assert.ok(p.getX(i) < -1.3 && p.getY(i) <= -1.965 && p.getY(i) >= -3.6);
+        }
+      }
+    } else {
+      assert.equal(g.drawRange.count, Infinity);
+    }
+  }
+  const u = -1.77, v = -2.68;
+  view(u * 2, v * 2, 2.67, true);
+  view(0, -6, 2.67, false);
+  view(-u * 2, -v * 2, 2.67, false);
+  view(u / 2, v / 2, 2, false);
+  view(u * 2, v * 2, 2.67, true);
+  view(u * 2, v * 2, 2.67, false, null);
+  view(u * 2, v * 2, 7, false);
+  view(0, 0, 80, false);
+  // A player standing in the kiosk's footprint viewed from straight above.
+  const inside = player.clone().add(new THREE.Vector3(u, v, 0));
+  view(u, v, 80, true, inside);
+  view(0, 0, 80, false);
+  root.rotation.z = Math.PI / 2;
+  view(u * 2, v * 2, 2.67, true);
+  assert.ok(model.fitGround(px => z - (px - x) * 0.6));
+  // On this bank the kiosk sits 1.61 m lower. The old view clears the roof.
+  view(u * 2, v * 2, 2.67, false);
+  view(u * 2, v * 2, 0.1, true);
+  root.rotation.z = 0;
+  assert.ok(model.fitGround(() => z));
+  view(u * 2, v * 2, 2.67, true);
+  model.dispose();
+});
+
+await check("A hillside apron excludes grass across the fitted floor when the tile arrives late", () => {
+  const wcid = CIVIC_WCID.TownDepotApron;
+  const model = buildDeployable(THREE, wcid);
+  const worldRoot = new THREE.Group();
+  const scene = { worldRoot, cellContainers3d: new Map() };
+  const mask = createInteriorMask({ gpu: true, THREE, checkFrames: 1 });
+  const x = 44265, y = 11949.7, z = 73;
+  const hill = (_x, py) => z + (py - y) * 0.25;
+  model.root.position.set(x, y, z);
+  mask.setGpuCenter(x, y, z, 200);
+  const publish = () => {
+    setGroundFloor(worldRoot, 1, model.root, ...TOWN_FLOORS[wcid], false, model.floorRange);
+    return mask.sync(scene);
+  };
+  const sample = (dx, dy, expected) => {
+    const p = [x + dx, y + dy, hill(x + dx, y + dy)];
+    assert.equal(mask.contains(...p), expected, "CPU placement");
+    assert.equal(mask.gpuContainsMirror(...p), expected, "GPU mask");
+  };
+  assert.equal(model.fitGround(() => NaN), false);
+  assert.equal(publish(), true);
+  sample(0, 0, true);
+  sample(0, 3.5, false);
+  assert.ok(model.fitGround(hill));
+  assert.ok(Math.abs(model.floorRange.high - 0.9) < 1e-5);
+  assert.ok(Math.abs(model.floorRange.low + 0.9) < 1e-5);
+  assert.equal(publish(), true, "new height range invalidates the same footprint");
+  for (const dy of [-3.5, 0, 3.5]) {
+    sample(0, dy, true);
+    sample(2.1, dy, true);
+    sample(2.6, dy, false);
+  }
+  assert.equal(publish(), false, "steady floor reuses the mask");
+  assert.equal(mask.contains(x, y, z + 3), false, "clear space above the floor");
+  model.root.position.z += 5;
+  assert.ok(model.fitGround(hill));
+  assert.equal(model.floorRange, null, "clear the old grade on an elevated platform");
+  assert.ok(publish());
+  sample(0, 0, false);
+  mask.dispose();
+  model.dispose();
+});
+
+await check("Town platforms follow cell edges and diagonals at arbitrary headings, without moving the interaction anchor", () => {
+  const x0 = 30816, y0 = 31608;
+  const hill = (x, y) => 60 - (x - x0) / (x < x0 ? 4 : 6) + (y - y0) / (y < y0 ? 10 : 7);
+  const cases = [[x0 + 0.3, y0 - 0.2, hill]];
+  for (const cut of [false, true]) {
+    let i = 200;
+    while (cellSwToNeCut(i, 81) !== cut) i++;
+    const cx = i * 24 + 12, cy = 81 * 24 + 12;
+    cases.push([cx, cy, (x, y) => 40 + 0.15 * Math.abs(x - cx + (cut ? -1 : 1) * (y - cy))]);
+  }
+  for (const wcid of [CIVIC_WCID.TownControlNode, CIVIC_WCID.TownDepotApron]) {
+    const node = wcid === CIVIC_WCID.TownControlNode;
+    const m = buildDeployable(THREE, wcid);
+    const base = m.root.children[0], orig = base.geometry, draws = countDrawCalls(m.root);
+    assert.equal(m.fitGround(() => NaN), false, "retry before terrain arrives");
+    assert.equal(base.geometry, orig);
+    m.root.rotation.z = 0.73;
+    const ray = new THREE.Raycaster(), down = new THREE.Vector3(0, 0, -1);
+    for (const [x, y, h] of cases) {
+      const z = h(x, y);
+      m.root.position.set(x, y, z);
+      let reads = 0;
+      assert.equal(m.fitGround((a, b) => { reads++; return h(a, b); }), true);
+      assert.ok(reads >= 4 && reads <= 9);
+      assert.ok(m.fitGround(() => { throw new Error("re-read at same pose"); }));
+      assert.deepEqual(m.root.position.toArray(), [x, y, z]);
+      assert.equal(countDrawCalls(m.root), draws);
+      m.root.updateMatrixWorld(true);
+      assertNoNaN(m.root, "graded platform");
+      for (let i = -14; i <= 14; i++) for (let j = -14; j <= 14; j++) {
+        const u = i * 0.14, v = j * (node ? 0.14 : 0.19);
+        if (node && (Math.hypot(u, v) > 2.05 || Math.hypot(Math.abs(u) - 1.216, Math.abs(v) - 1.216) < 0.28)) continue;
+        if (!node && u < -1.30 && v < -1.49) continue;
+        const pt = new THREE.Vector3(u, v, 5).applyMatrix4(m.root.matrixWorld);
+        ray.set(pt, down);
+        const hit = ray.intersectObject(base, false)[0];
+        assert.ok(hit, "no holes at the crease");
+        const dz = hit.point.z - h(pt.x, pt.y);
+        assert.ok(dz >= 0.015 && dz < (node ? 0.031 : 0.065), `floor offset ${dz} at ${u}, ${v}`);
+      }
+    }
+    m.root.position.set(0, 0, 3);
+    assert.ok(m.fitGround(() => 0));
+    assert.deepEqual(base.geometry.attributes.position.array, orig.attributes.position.array, "elevated placements keep the authored deck");
+    spySingleDispose(m.root, () => m.dispose());
+  }
+});
+
+// A duplicate-index check misses a small face laid over part of a larger
+// one. Compare triangles on each plane in 2D using their separating axes.
+// A shared vertex or shared edge has no area and is fine.
+function separated(a, b) {
+  return a.some((p, i) => {
+    const q = a[(i + 1) % 3];
+    const side = v => (q[0] - p[0]) * (v[1] - p[1]) - (q[1] - p[1]) * (v[0] - p[0]);
+    const sign = Math.sign(side(a[(i + 2) % 3]));
+    return b.every(v => sign * side(v) <= 1e-7);
+  });
+}
+
+await check("Civic fixtures have no coincident surface area across their material groups", () => {
+  for (const id of Object.values(CIVIC_WCID)) {
+    const m = buildDeployable(THREE, id);
+    m.update({ online: true, simTimeSec: 0 });
+    m.root.updateMatrixWorld(true);
+    const planes = new Map();
+    m.root.traverseVisible(mesh => {
+      if (!mesh.isMesh) return;
+      const { index, attributes: { position } } = mesh.geometry;
+      for (let i = 0; i < (index?.count ?? position.count); i += 3) {
+        const points = [i, i + 1, i + 2].map(j => new THREE.Vector3()
+          .fromBufferAttribute(position, index ? index.getX(j) : j).applyMatrix4(mesh.matrixWorld));
+        const tri = new THREE.Triangle(...points);
+        assert.ok(tri.getArea() > 1e-9, `${mesh.name} degenerate triangle ${i / 3}`);
+        const normal = tri.getNormal(new THREE.Vector3());
+        const abs = normal.toArray().map(Math.abs), axis = abs.indexOf(Math.max(...abs));
+        if (normal.getComponent(axis) < 0) normal.negate();
+        const key = [...normal.toArray(), normal.dot(points[0])].map(x => Math.round(x * 1e5)).join(",");
+        const face = points.map(p => p.toArray().filter((_, j) => j !== axis));
+        const group = planes.get(key) ?? [];
+        const name = `${mesh.name} triangle ${i / 3}`;
+        for (const other of group) {
+          if (!separated(face, other.face) && !separated(other.face, face)) {
+            assert.fail(`${id} overlap between ${name} and ${other.name}`);
+          }
+        }
+        group.push({ face, name });
+        planes.set(key, group);
+      }
+    });
+    assert.ok(planes.size > 0);
+    m.dispose();
+  }
+});
+
+await check("Starter hearth keeps the coals level and clear of sloping ground in two draws", () => {
+  const m = buildDeployable(THREE, CIVIC_WCID.PublicCommonsStarterHearth);
+  const fire = m.root.getObjectByName("starter-hearth-embers"), base = m.root.getObjectByName("starter-hearth-masonry");
+  const old = [base, fire].map(mesh => mesh.geometry.attributes.position);
+  assert.equal(countDrawCalls(m.root), 2);
+  assert.equal(countLights(m.root), 0);
+  assert.ok(old[0].count + old[1].count <= 1500 * 3);
+  m.update({ simTimeSec: 0 });
+  const start = fire.material.emissiveIntensity;
+  m.update({ simTimeSec: 0.2 });
+  assert.ok(fire.material.emissiveIntensity > start && start > 1, "the fire has its own pulse");
+  m.update({ simTimeSec: 0 });
+  assert.equal(fire.material.emissiveIntensity, start);
+
+  const hill = (x, y) => 20 + x * 0.31 - y * 0.22;
+  m.root.position.set(0, 0, 20);
+  m.root.rotation.z = 0.57;
+  assert.ok(m.fitGround(hill));
+  m.root.updateMatrixWorld(true);
+  const dz = fire.geometry.attributes.position.getZ(0) - old[1].getZ(0);
+  assert.ok(dz > 0);
+  let feet = 0;
+  for (const [idx, mesh] of [base, fire].entries()) {
+    const attr = mesh.geometry.attributes.position;
+    assert.equal(attr.count, old[idx].count);
+    for (let i = 0; i < attr.count; i++) {
+      const p = new THREE.Vector3().fromBufferAttribute(attr, i).applyMatrix4(mesh.matrixWorld);
+      const z = old[idx].getZ(i), above = p.z - hill(p.x, p.y);
+      if (z < -0.1) {
+        assert.ok(Math.abs(above - z) < 1e-5);
+        feet++;
+      } else {
+        assert.ok(above > 0.04 && Math.abs(attr.getZ(i) - z - dz) < 1e-5);
+      }
+    }
+  }
+  assert.ok(feet >= 12);
+  const z0 = fire.geometry.boundingBox.min.z;
+  m.update({ simTimeSec: 0.15 });
+  assert.ok(fire.scale.z > 1);
+  assert.ok(Math.abs(z0 * fire.scale.z + fire.position.z - z0) < 1e-6, "the coals stay on the raised sill");
+  spySingleDispose(m.root, () => m.dispose());
 });
 
 await check("ECON_05 index.js buildEconomyModel & buildDeployableModel return THREE.Group directly or null for 9999999", () => {

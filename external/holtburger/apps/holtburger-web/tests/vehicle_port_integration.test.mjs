@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import * as THREE from "three";
 
 import { initVehicles } from "../scene3d/vehicle/index.js";
+import { onPavement, terrainPaving } from "../scene3d/terrain_paving.js";
 import {
   PORT_ORIGIN,
   WAREHOUSE_PORT_ORIGIN,
@@ -80,6 +81,14 @@ check("1. window.__vehicles.{terminal,ship} & window.__port facade + buildPortAn
 
     for (let i = 0; i < 30; i++) rig.tick(33.333);
     assertNoNaNDeep(rig.win.__port.getState(), "port-full-state");
+    const paving = terrainPaving(rig.worldRoot);
+    assert.ok(onPavement(paving, PORT_ORIGIN[0], PORT_ORIGIN[1] - 100));
+    assert.ok(onPavement(paving, ...WAREHOUSE_PORT_ORIGIN.slice(0, 2)));
+    rig.api.terminal.clearTerminal();
+    assert.ok(!onPavement(paving, PORT_ORIGIN[0], PORT_ORIGIN[1] - 100));
+    assert.ok(onPavement(paving, ...WAREHOUSE_PORT_ORIGIN.slice(0, 2)));
+    rig.api.warehouse.clearHub();
+    assert.ok(!onPavement(paving, ...WAREHOUSE_PORT_ORIGIN.slice(0, 2)));
   } finally {
     rig.cleanup();
   }
@@ -440,6 +449,12 @@ check("9. Regression: port-import-to-warehouse conserves container BIC (0 duplic
     port.buildPortAndWarehouse({ origin: PORT_ORIGIN, populateYard: true, populateDemoCargo: false });
     const initYardCount = port.terminal.yard.count();
     const tt3 = port.terminal.shuttles.get("TT-3");
+    const ship = port.ship.get("MV-DERETH-1");
+    const original = ship.cargo.list().map((e) => e.bic).sort();
+    const freight = ship.cargo.findNextDischargeable();
+    freight.reefer = true;
+    freight.weightTonnes = 25.125;
+    const initialTeu = ship.cargo.teuCount();
 
     const scRes = await driveVehiclesPromise(
       rig,
@@ -448,6 +463,10 @@ check("9. Regression: port-import-to-warehouse conserves container BIC (0 duplic
     );
     assert.equal(scRes.value.ok, true, "port-import-to-warehouse completed cleanly");
     assert.ok(scRes.value.bic, "promoted container BIC returned");
+    assert.equal(scRes.value.bic, freight.bic);
+    const promoted = port.terminal.warehouseBridge.getPad("C1");
+    assert.equal(promoted.reefer, true);
+    assert.equal(promoted.weightTonnes, freight.weightTonnes);
 
     // Yard count must return to initYardCount (stacked into A1, then picked out of A1 onto TT-3!)
     assert.equal(port.terminal.yard.count(), initYardCount, "container removed from A1 when loaded onto TT-3");
@@ -455,9 +474,301 @@ check("9. Regression: port-import-to-warehouse conserves container BIC (0 duplic
     assert.equal(dupInA1.length, 0, `no duplicate BIC ${scRes.value.bic} left in yard block A1`);
     assert.equal(tt3.state.cargo, null, "TT-3 chassis cargo cleared upon Drop Pad C1 handoff");
     assert.equal(rig.api.containers.list().length, 1, "only promoted Drop Pad C1 container registered in __vehicles.containers");
+    const opts = { shipId: ship.id, padId: "C1" };
+    await assert.rejects(port.terminal.runScenario("port-import-to-warehouse", opts), /already occupied/);
+    assert.equal(ship.cargo.count(), original.length - 1, "occupied pad rejects another import before discharge");
+    const outbound = await driveVehiclesPromise(rig, port.terminal.runScenario("port-outbound-to-ship", opts), { maxSteps: 5400 });
+    assert.equal(outbound.value.shuttleId, "TT-3", "reuse the empty shuttle still at C1");
+    assert.equal(outbound.value.loadedBic, scRes.value.bic);
+    assert.equal(rig.api.containers.list().length, 0);
+    assert.deepEqual(ship.cargo.list().map((e) => e.bic).sort(), original, "round trip restores the original manifest");
+    const delivered = ship.cargo.list().find(e => e.bic === freight.bic);
+    assert.equal(delivered.weightTonnes, freight.weightTonnes);
+    assert.equal(delivered.reefer, true);
+    assert.deepEqual(delivered.slots, freight.slots);
+    assert.equal(ship.cargo.teuCount(), initialTeu);
   } finally {
     rig.cleanup();
   }
+});
+
+check("10. Outbound dispatch picks up on location and preserves pad cargo when cancelled or replaced", async () => {
+  const rig = makePortTestRig(THREE, initVehicles);
+  try {
+    const port = rig.win.__port;
+    port.buildPortAndWarehouse({ origin: PORT_ORIGIN, populateYard: false, populateDemoCargo: false });
+    const terminal = port.terminal;
+    const opts = { shipId: "MV-DERETH-1", padId: "c2" };
+    const send = () => terminal.runScenario("port-outbound-to-ship", opts);
+    const existing = port.ship.get(opts.shipId).cargo.list()[0];
+    terminal.deliverToWarehousePad("C2", existing);
+    await assert.rejects(send(), /already aboard/);
+    assert.equal(terminal.pickupFromWarehousePad("C2").bic, existing.bic, "duplicate refused at the pad");
+    const pad = terminal.deliverToWarehousePad("C2", { wcid: 4000022, slots: [] });
+    await assert.rejects(terminal.runScenario("port-outbound-to-ship", { ...opts, shipId: "missing" }), /moored ship/);
+    const cancelled = send();
+    terminal.stopScenarios();
+    assert.ok((await cancelled).stopped);
+    assert.equal(terminal.warehouseBridge.getPad("C2"), pad);
+
+    const changed = send();
+    const replacement = terminal.deliverToWarehousePad("C2", { wcid: 4000022, slots: [] });
+    await assert.rejects(driveVehiclesPromise(rig, changed, { maxSteps: 1200 }), /changed before pickup/);
+    assert.equal(terminal.warehouseBridge.getPad("C2"), replacement);
+    assert.ok([...terminal.shuttles.values()].every((tt) => !tt.state.cargo));
+    const job = send();
+    assert.equal(terminal.warehouseBridge.getPad("C2"), replacement, "container stays registered while the shuttle is en route");
+    let firstLoadDistance;
+    const trip = await driveVehiclesPromise(rig, job, {
+      maxSteps: 5400,
+      onStep() {
+        if (firstLoadDistance !== undefined) return;
+        for (const { state, model } of terminal.shuttles.values()) {
+          if (state.cargo?.bic !== replacement.bic) continue;
+          // Measure the actual side lift on the chassis, not the cab.
+          // The parked tractor must be BESIDE the ground container.
+          model.trailerPivot.updateMatrix();
+          model.root.updateMatrix();
+          const pos = model.cargoMount.position.clone().applyMatrix4(model.trailerPivot.matrix).applyMatrix4(model.root.matrix);
+          firstLoadDistance = pos.distanceTo(new THREE.Vector3(...replacement.pos));
+          assert.ok(Math.abs(state.x - replacement.pos[0]) >= 4);
+          assert.equal(terminal.warehouseBridge.getPad("C2"), null);
+        }
+      },
+    });
+    assert.ok(firstLoadDistance < 0.05, `first cargo position is ${firstLoadDistance} m from the pad`);
+    assert.equal(trip.value.loadedBic, replacement.bic);
+  } finally {
+    rig.cleanup();
+  }
+});
+
+check("11. Cancelling mid-lift restores ship, shuttle or stack without duplicating cargo", async () => {
+  const rig = makePortTestRig(THREE, initVehicles);
+  try {
+    const port = rig.win.__port;
+    const terminal = port.terminal;
+    const opts = { shipId: "MV-DERETH-1", padId: "C1" };
+    // Stop immediately on the first loaded frame at each handoff. In the
+    // second yard operation the crane is returning the box to another tractor.
+    for (const stage of ["ship", "shuttle", "stack", "outbound"]) {
+      port.buildPortAndWarehouse({ origin: PORT_ORIGIN, populateYard: false, populateDemoCargo: false });
+      const ship = port.ship.get(opts.shipId);
+      const manifest = () => ship.cargo.list().map(e => [e.bic, e.wcid, e.bay, e.row, e.tier]).sort();
+      const original = manifest();
+      const initialTeu = ship.cargo.teuCount();
+      const outbound = stage === "outbound";
+      const crane = outbound || stage === "ship" ? terminal.sts.get("STS-1") : terminal.yardCranes.get("RMG-1");
+      const pad = outbound && terminal.deliverToWarehousePad("C1", { wcid: 4000022, slots: [{ slotIndex: 3 }] });
+      const scenario = outbound ? "port-outbound-to-ship" : "port-import-to-warehouse";
+      let target, stack;
+      const res = await driveVehiclesPromise(rig, terminal.runScenario(scenario, opts), {
+        maxSteps: 10000,
+        onStep() {
+          if (stage === "stack" && !stack) stack = terminal.yard.list("A1")[0];
+          if (stage === "stack" && !stack) return;
+          if (!crane.state.carriedContainer || target) return;
+          target = crane.state.carriedContainer.bic;
+          if (stage === "shuttle" || outbound) {
+            const held = [...terminal.shuttles.values()].find(tt => tt.reservedForLift);
+            assert.ok(held && !held.state.cargo, "source chassis is empty and reserved");
+            assert.throws(() => held.setCargo({ bic: "REPLACEMENT" }), /reserved/);
+            assert.throws(() => held.setPoseImmediate({ cargo: null }), /reserved/);
+          }
+          terminal.stopScenarios();
+        },
+      });
+      assert.ok(res.value.stopped && target, `${stage}: stopped under load`);
+      assert.ok([...terminal.shuttles.values()].every(tt => !tt.reservedForLift));
+      assert.equal(crane.state.carriedContainer, null);
+      const aboard = manifest();
+      const trucks = [...terminal.shuttles.values()].map(tt => tt.state.cargo).filter(Boolean);
+      const stacked = terminal.yard.list();
+      const all = [...aboard.map(e => e[0]), ...trucks.map(e => e.bic), ...stacked.map(e => e.bic)];
+      const expected = original.map(e => e[0]);
+      if (outbound) expected.push(pad.bic);
+      assert.deepEqual(all.sort(), expected.sort(), `${stage}: no losses or duplicates`);
+      if (stage === "ship" || outbound) {
+        assert.deepEqual(aboard, original);
+        assert.equal(ship.cargo.teuCount(), initialTeu);
+      }
+      if (stage === "stack") assert.equal(stacked[0], stack);
+      if (stage === "shuttle" || outbound) assert.equal(trucks[0].bic, target);
+      if (outbound) assert.equal(terminal.warehouseBridge.getPad("C1"), null);
+    }
+  } finally {
+    rig.cleanup();
+  }
+});
+
+check("11b. Stop a side lift halfway through loading or unloading without losing freight", async () => {
+  const rig = makePortTestRig(THREE, initVehicles);
+  try {
+    const port = rig.win.__port;
+    const terminal = port.terminal;
+    const opts = { shipId: "MV-DERETH-1", padId: "C3" };
+    for (const loading of [true, false]) {
+      port.buildPortAndWarehouse({ origin: PORT_ORIGIN, populateYard: false, populateDemoCargo: false });
+      const original = loading && terminal.deliverToWarehousePad(opts.padId, {
+        wcid: 4000020, slots: [{ slotIndex: 3 }], weightTonnes: 14, reefer: true,
+      });
+      const name = loading ? "port-outbound-to-ship" : "port-import-to-warehouse";
+      let truck, freight;
+      const res = await driveVehiclesPromise(rig, terminal.runScenario(name, opts), {
+        maxSteps: 6500, dtMs: 50,
+        onStep() {
+          if (truck) return;
+          truck = [...terminal.shuttles.values()].find(({ state }) => {
+            const lift = state.sideLift;
+            return lift && lift.x < -1 && lift.x > -3;
+          });
+          if (!truck) return;
+          freight = truck.state.cargo;
+          assert.ok(truck.reservedForLift);
+          assert.equal(terminal.warehouseBridge.getPad(opts.padId), null);
+          assert.throws(() => terminal.deliverToWarehousePad(opts.padId, {}), /reserved/);
+          assert.throws(() => truck.setCargo(null), /reserved/);
+          terminal.stopScenarios();
+        },
+      });
+      assert.ok(res.value.stopped && freight?.bic);
+      assert.equal(terminal.busy, false);
+      assert.equal(terminal.activeTransfer, null);
+      assert.equal(truck.reservedForLift, false);
+      assert.equal(truck.state.sideLift, null);
+      const restored = terminal.warehouseBridge.getPad(opts.padId);
+      if (loading) {
+        assert.equal(truck.state.cargo, null);
+        assert.equal(truck.model.mountedCargo, null);
+        assert.equal(restored.guid, original.guid);
+        assert.equal(restored.bic, freight.bic);
+        assert.equal(restored.weightTonnes, 14);
+        assert.equal(restored.reefer, true);
+        assert.deepEqual(terminal.pickupFromWarehousePad(opts.padId).slots, freight.slots);
+      } else {
+        assert.equal(restored, null);
+        assert.equal(truck.state.cargo, freight);
+        assert.ok(truck.model.mountedCargo);
+        assert.equal(truck.model.cargoMount.position.x, 0);
+      }
+    }
+  } finally {
+    rig.cleanup();
+  }
+});
+
+check("12. A conflicting yard placement rejects the transfer and preserves both loads", async () => {
+  const rig = makePortTestRig(THREE, initVehicles);
+  try {
+    const port = rig.win.__port;
+    port.buildPortAndWarehouse({ origin: PORT_ORIGIN, populateYard: false, populateDemoCargo: false });
+    const { shuttles, yardCranes, yard } = port.terminal;
+    const crane = yardCranes.get("RMG-1"), tractor = shuttles.get("TT-1");
+    const opts = { shuttleId: tractor.id, blockId: "A1", bay: 2, row: 1, tier: 1 };
+    tractor.setCargo({ wcid: 4000022, bic: "TSTU 010101-0", slots: [{ slotIndex: 5 }] });
+    const source = tractor.state.cargo;
+    let other;
+    const raise = driveVehiclesPromise(rig, crane.transferTtlToYard(opts), {
+      onStep() {
+        if (!other && crane.state.carriedContainer) other = yard.place("A1", 2, 1, 1, { wcid: 4000021 }).entry;
+      },
+    });
+    await assert.rejects(raise, /occupied/);
+    assert.equal(tractor.state.cargo, source);
+    assert.equal(yard.get("A1", 2, 1, 1), other);
+    assert.equal(crane.state.carriedContainer, null);
+    await assert.rejects(crane.transferYardToTtl(opts), /already loaded/);
+    tractor.setCargo(null);
+    const lower = driveVehiclesPromise(rig, crane.transferYardToTtl(opts), {
+      onStep() { if (!tractor.state.cargo && crane.state.carriedContainer) tractor.setCargo(source); },
+    });
+    await assert.rejects(lower, /already loaded/);
+    assert.equal(yard.get("A1", 2, 1, 1), other);
+    assert.deepEqual(tractor.state.cargo, source);
+    assert.equal(crane.state.carriedContainer, null);
+  } finally {
+    rig.cleanup();
+  }
+});
+
+check("13. Berth 2 import and return use the correct crane, leaving the other vessel untouched", async () => {
+  const rig = makePortTestRig(THREE, initVehicles);
+  try {
+    const port = rig.win.__port;
+    port.buildPortAndWarehouse({ origin: PORT_ORIGIN, populateYard: false, populateDemoCargo: false });
+    const first = port.ship.get("MV-DERETH-1");
+    const second = port.ship.spawnShip("SECOND", { spawnAtBerth: "B2", moored: true, populateCargo: true });
+    const manifest = s => s.cargo.list().map(e => e.bic).sort();
+    const before = [manifest(first), manifest(second)];
+    const terminal = port.terminal;
+    const opts = { shipId: second.id, padId: "C3" };
+    await assert.rejects(terminal.sts.get("STS-1").transferShipToApron(opts), /moored ship/);
+    await assert.rejects(terminal.sts.get("STS-2").transferShipToApron({ ...opts, shuttleId: "missing" }), /Unknown shuttle/);
+    const job = terminal.runScenario("port-import-to-warehouse", opts);
+    assert.equal(terminal.activeTransfer?.subjectId, "TT-1");
+    assert.equal(second.commandDepart().ok, false);
+    assert.equal(second.commandGoToBerth("B1").ok, false);
+    assert.equal(second.unmoor().ok, false);
+    const inbound = await driveVehiclesPromise(rig, job, { maxSteps: 12000 });
+    assert.equal(inbound.value.craneId, "STS-2");
+    assert.equal(terminal.warehouseBridge.getPad("C3").sizeFt, 20);
+    assert.equal(second.cargo.count(), before[1].length - 1);
+    assert.deepEqual(manifest(first), before[0]);
+    const outbound = await driveVehiclesPromise(rig, terminal.runScenario("port-outbound-to-ship", opts), { maxSteps: 9000 });
+    assert.equal(outbound.value.craneId, "STS-2");
+    assert.equal(outbound.value.loadedBic, inbound.value.bic);
+    assert.deepEqual([manifest(first), manifest(second)], before);
+    assert.ok([...terminal.shuttles.values()].every(tt => !tt.state.cargo && !tt.reservedForLift));
+
+    // A second transfer used to deadlock with the empty return shuttle
+    // parked at the same berth. Verify both travel directions at 15 Hz.
+    const next = { ...opts, padId: "C2" };
+    const again = terminal.runScenario("port-import-to-warehouse", next);
+    assert.equal(terminal.activeTransfer.subjectId, outbound.value.shuttleId);
+    const step = { dtMs: 1000 / 15, maxSteps: 6000 };
+    const repeat = await driveVehiclesPromise(rig, again, step);
+    assert.equal(terminal.warehouseBridge.getPad(next.padId).wcid, 4000022);
+    const load = terminal.runScenario("port-outbound-to-ship", next);
+    assert.equal(second.unmoor().ok, false);
+    const returned = await driveVehiclesPromise(rig, load, step);
+    assert.equal(returned.value.loadedBic, repeat.value.bic);
+    assert.deepEqual([manifest(first), manifest(second)], before);
+    assert.equal(terminal.busy, false);
+    assert.ok(second.unmoor().ok);
+  } finally { rig.cleanup(); }
+});
+
+check("14. Replacing a queued source with the same BIC cannot transfer stale freight", async () => {
+  const rig = makePortTestRig(THREE, initVehicles);
+  try {
+    const port = rig.win.__port;
+    port.buildPortAndWarehouse({ origin: PORT_ORIGIN, populateYard: false, populateDemoCargo: false });
+    const terminal = port.terminal;
+    const ship = port.ship.get("MV-DERETH-1");
+    const count = ship.cargo.count();
+    const crane = terminal.sts.get("STS-1");
+    const truck = terminal.shuttles.get("TT-1");
+    const opts = { shipId: ship.id, shuttleId: truck.id };
+    const job = { bic: "TSTU 000090-1", wcid: 4000022, slots: [{ slotIndex: 1 }] };
+    truck.setCargo(job);
+    const load = crane.transferApronToShip(opts);
+    truck.setCargo({ ...job, slots: [{ slotIndex: 4 }] });
+    const replacement = truck.state.cargo;
+    await assert.rejects(driveVehiclesPromise(rig, load), /changed before lift/);
+    assert.equal(truck.state.cargo, replacement);
+    assert.equal(ship.cargo.count(), count);
+    assert.equal(crane.state.carriedContainer, null);
+    truck.setCargo(null);
+    const box = ship.cargo.findNextDischargeable();
+    const unload = crane.transferShipToApron(opts);
+    assert.ok(ship.unloadContainer(box.bay, box.row, box.tier).ok);
+    const changed = ship.loadContainer(box.bay, box.row, box.tier, { ...box, weightTonnes: 23 });
+    assert.ok(changed.ok);
+    await assert.rejects(driveVehiclesPromise(rig, unload), /changed before lift/);
+    assert.equal(ship.cargo.get(box.bay, box.row, box.tier), changed.entry);
+    assert.equal(ship.cargo.count(), count);
+    assert.equal(truck.state.cargo, null);
+  } finally { rig.cleanup(); }
 });
 
 async function main() {

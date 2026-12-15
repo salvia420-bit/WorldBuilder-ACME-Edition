@@ -297,7 +297,7 @@ console.log("\n-- E7 node cull kept: lazy bounding sphere ----------------------
     new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
   bm.updateMatrixWorld(true);
   check("node test computes it (Frustum.intersectsObject) and the node is in view", frustum.intersectsObject(bm) && bm.boundingSphere !== null);
-  const s = bm.boundingSphere;
+  const s = bm.boundingSphere.clone().applyMatrix4(bm.matrixWorld);
   check("it covers every active instance, the off-screen one included",
     s.containsPoint(new THREE.Vector3(0, 0, 0)) && s.containsPoint(new THREE.Vector3(FAR_X, 0, 0)), `r=${s.radius}`);
   // A second LB feeding the same region bucket nulls it again (membership change).

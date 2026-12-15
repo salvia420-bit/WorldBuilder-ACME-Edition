@@ -11,10 +11,8 @@
 // needed. Values persist to `holtburger_camera_v1` and are re-applied at
 // construction on the next load.
 //
-// DEFAULTS deliberately match the pre-existing camera behaviour (stiffness 1.0
-// = hard-lock, smoothing off, sensitivity 1.0, no auto-follow) so an untouched
-// install is unchanged; retail's own default stiffness is ~0.44 (noted in the
-// UI as a hint). Ranges follow the decomp: Camera.Stiffness ∈ [0.2857, 1.0].
+// Defaults mirror the follow camera in scene3d/camera.js. Retail's own
+// default stiffness is ~0.44. Camera.Stiffness ranges from 0.2857 to 1.0.
 //
 // models-camera-2 (2026-10-13): the retail Field of View preference
 // (Render.FieldOfView, 10..160, default 90) is listed and applied by default:
@@ -46,6 +44,7 @@ const DEFAULTS = Object.freeze({
   mouseSmooth: 0.0,    // [0..1], 0 = off
   invertY: false,
   autoFollow: true,    // trailing camera behind the character (retail-default)
+  fadeNearWalls: true,
   autoFollowRate: 4.0, // ease speed (1/s)
   fieldOfView: RETAIL_GAME_FOV_DEFAULT_DEG, // degrees; ignored under `?retailFov=off`
 });
@@ -107,6 +106,7 @@ export function applyCameraState(s) {
   applyCam("__setAutoFollow", st.autoFollow);
   applyCam("__setAutoFollowRate", st.autoFollowRate);
   applyCam("__setCamDistance", st.distance);
+  applyCam("__setFadeNearWalls", st.fadeNearWalls);
   applyCam("__setCamStiffness", st.stiffness);
   applyCam("__setMouseSens", st.mouseSens);
   applyCam("__setMouseSmooth", st.mouseSmooth);
@@ -140,6 +140,14 @@ export function renderCameraTab(containerEl, { onAnyChange, extraMouseRows } = {
       applyCam("__setAutoFollow", v);
     }),
   );
+  if (new URLSearchParams(globalThis.location?.search).get("retailCamZoom")?.toLowerCase() !== "off") {
+    containerEl.appendChild(
+      boolRow("Fade character near walls", state.fadeNearWalls, (v) => {
+        set("fadeNearWalls", v);
+        applyCam("__setFadeNearWalls", v);
+      }, { hint: "See through your character when a wall pushes the follow camera in close." }),
+    );
+  }
   containerEl.appendChild(
     rangeRow({
       label: "Follow speed",

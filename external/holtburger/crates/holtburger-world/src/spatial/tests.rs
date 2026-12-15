@@ -2174,6 +2174,109 @@ mod cell_graph {
         assert!(miss.is_none());
     }
 
+    #[test]
+    fn sweep_triangles_does_not_lose_the_near_wall_when_zooming_out() {
+        use crate::spatial::sweep_sphere_against_triangles as sweep;
+        use holtburger_common::Triangle;
+
+        // A 45-degree wall at x + y = 0 (local). In an Olthoi dungeon
+        // one world-space Y step is ~3.9 mm, larger than the old 1 mm
+        // acceptance window. Extending a boom must keep its first hit.
+        for offset in [
+            Vector3::zero(),
+            Vector3::new(492.0, 47964.0, 0.0),
+            Vector3::new(46080.0, 47964.0, 0.0),
+        ] {
+            let wall = Triangle::new(
+                offset + Vector3::new(-5.0, 5.0, 0.0),
+                offset + Vector3::new(5.0, -5.0, 0.0),
+                offset + Vector3::new(0.0, 0.0, 6.0),
+            );
+            let start = offset + Vector3::new(1.25, 0.75, 1.0);
+            for len in [2.0, 3.0, 4.0, 6.0, 8.0, 10.0] {
+                let end = start + Vector3::new(0.0, -len, 0.25 * len);
+                let hit = sweep(&[wall], start, end, 0.3).expect("lost diagonal wall");
+                let expected = 2.0 - 0.3 * 2.0_f32.sqrt();
+                assert!(
+                    (hit.t * len - expected).abs() < 1e-5,
+                    "{offset:?} {len} {hit:?}"
+                );
+                assert!((hit.point - offset).z > 1.0);
+                assert!(hit.normal.x > 0.7 && hit.normal.y > 0.7);
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_triangles_finds_rounded_edges_and_vertices_after_plane_entry() {
+        use crate::spatial::sweep_sphere_against_triangles as sweep;
+        use holtburger_common::Triangle;
+
+        let wall = Triangle::new(
+            Vector3::zero(),
+            Vector3::new(0.0, 0.0, 5.0),
+            Vector3::new(3.0, 0.0, 0.0),
+        );
+        let across = |x, z| {
+            sweep(
+                &[wall],
+                Vector3::new(x, 2.0, z),
+                Vector3::new(x, -2.0, z),
+                0.3,
+            )
+        };
+        let edge = across(-0.24, 1.0).unwrap();
+        assert!((edge.t * 4.0 - 1.82).abs() < 1e-5, "{edge:?}");
+        assert!((edge.normal - Vector3::new(-0.8, 0.6, 0.0)).length() < 1e-5);
+        assert!((edge.point - Vector3::new(0.0, 0.0, 1.0)).length() < 1e-5);
+        let corner = across(-0.12, -0.16).unwrap();
+        assert!((corner.t * 4.0 - (2.0 - 0.05_f32.sqrt())).abs() < 1e-5);
+        assert_eq!(corner.point, Vector3::zero());
+        assert!(across(-0.25, -0.25).is_none());
+        let along = |end| {
+            sweep(
+                &[wall],
+                Vector3::new(-2.0, 0.18, 1.0),
+                Vector3::new(end, 0.18, 1.0),
+                0.3,
+            )
+        };
+        assert!((along(2.0).unwrap().t * 4.0 - 1.76).abs() < 1e-5);
+        assert!(along(-0.25).is_none());
+    }
+
+    #[test]
+    fn sweep_triangles_keeps_face_hits_on_wide_surfaces_and_long_booms() {
+        use crate::spatial::sweep_sphere_against_triangles as sweep;
+        use holtburger_common::Triangle;
+
+        // Reduced cases from a double-precision sweep comparison. Both
+        // touch the face before the rim. A single-precision closest point
+        // put the first contact on an edge and missed the second entirely.
+        for (a, b, c, end, expected) in [
+            (
+                Vector3::new(-22.0, -35.0, -65.3),
+                Vector3::new(-30.8, -46.9, -86.8),
+                Vector3::new(14.4, 19.4, 41.8),
+                Vector3::new(1.9, 0.4, 6.4),
+                0.595_379_95,
+            ),
+            (
+                Vector3::new(-14.44, 66.77, -60.92),
+                Vector3::new(-14.98, 62.86, -64.04),
+                Vector3::new(-10.04, 68.65, -64.63),
+                Vector3::new(-15.46, 70.95, -69.56),
+                0.907_894_9,
+            ),
+        ] {
+            for tri in [Triangle::new(a, b, c), Triangle::new(b, a, c)] {
+                let hit = sweep(&[tri], Vector3::zero(), end, 0.3).unwrap();
+                assert!((hit.t - expected).abs() < 1e-6, "{hit:?}");
+                assert!((end * hit.t - hit.point - hit.normal * 0.3).length() < 1e-5);
+            }
+        }
+    }
+
     /// Workstream C: `sweep_sphere_against_triangles` finds the
     /// earliest contact against a vertical wall triangle.
     #[test]
@@ -2331,6 +2434,42 @@ mod cell_graph {
         let miss = scene
             .sweep_sphere_against_statics(&pose, Vector3::new(10.0, 0.0, 0.0), 0.4);
         assert!(miss.is_none(), "post-clear sweep should miss");
+    }
+
+    #[test]
+    fn scene_sweep_cell_mesh_bounds_follow_append_replace_and_unload() {
+        use holtburger_common::Triangle;
+        let cell = 0x02FD_03C8;
+        let mut scene = SpatialScene::new();
+        let wall = |y| {
+            Triangle::new(
+                Vector3::new(0.0, y, 0.0),
+                Vector3::new(0.0, y, 4.0),
+                Vector3::new(4.0, y, 0.0),
+            )
+        };
+        let cast = |s: &SpatialScene| {
+            s.sweep_sphere_against_cell_mesh(
+                &[cell],
+                Vector3::new(1.0, 0.0, 1.0),
+                Vector3::new(1.0, 1.0, 1.0),
+                0.25,
+            )
+        };
+        scene.replace_cell_triangles(cell, vec![wall(30.0)]);
+        assert!(cast(&scene).is_none());
+        scene.insert_cell_triangle(cell, wall(1.25));
+        assert_eq!(cast(&scene).unwrap().t, 1.0, "touching bounds");
+        let snapshot = scene.clone();
+        scene.replace_cell_triangles(cell, vec![wall(0.75)]);
+        assert_eq!(cast(&scene).unwrap().t, 0.5);
+        assert_eq!(cast(&snapshot).unwrap().t, 1.0);
+        scene.replace_cell_triangles(cell, Vec::new());
+        assert!(cast(&scene).is_none());
+        scene.insert_cell_triangle(cell, wall(0.25));
+        assert_eq!(cast(&scene).unwrap().t, 0.0);
+        scene.clear_cells_for_landblock(cell & 0xFFFF_0000);
+        assert!(cast(&scene).is_none());
     }
 
     /// Workstream C: `sweep_sphere_against_cell_mesh` (via Scene)

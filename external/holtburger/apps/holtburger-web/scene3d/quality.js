@@ -109,13 +109,8 @@ export function terrainMaster(family, tier) {
 export const PRESETS = {
     low: {
         antialias: false,
-        // `shadows` preset keys removed 2026-08-01 (perf-synthesis §4 dead
-        // config): nothing ever read `flags.shadows` — plain shadow maps are
-        // the independent `?shadows=on` opt-in (index.js `shadowsEnabled`)
-        // and real shadows at high tiers are the `csm` flag below. The
-        // Phase 0.1 "collapse into quality.flags.shadows" follow-on never
-        // happened; wiring it now would silently default shadow maps ON at
-        // mid+ — a deliberate NON-change without a 1070 measurement.
+        // Keep the old, unused flags.shadows key inert. A single sun
+        // map now has a separate opt-in on all four presets.
         // Wave 2.B (2026-05-28): procedural normal maps off on `low`.
         // Saves +texture memory and sampler bandwidth on integrated /
         // mobile GPUs where the Sobel-derived bumps don't visibly beat
@@ -188,6 +183,7 @@ export const PRESETS = {
         // measurement is a weak instrument for the marginal cost. `?statPom=off` is the
         // escape hatch and restores the previous behaviour exactly.
         statPom: true,
+        singleShadow: false,
         csm: false,
         bloom: false,
         vignette: false,
@@ -378,6 +374,7 @@ export const PRESETS = {
         // everything-on arm FASTER than bare default (BC7 bandwidth pays for
         // the fragment work). `?statPom=off` escapes.
         statPom: true,
+        singleShadow: false,
         csm: false,
         bloom: true,
         vignette: false,
@@ -502,6 +499,7 @@ export const PRESETS = {
         statPom: true,
         // Promoted default ON for Milestone 1 with Static CSM decoupling (dynamic casters excluded).
         // ?csm=off restores unshadowed mode.
+        singleShadow: false,
         csm: true,
         bloom: true,
         vignette: true,
@@ -631,6 +629,7 @@ export const PRESETS = {
         statPom: true,
         // Promoted default ON for Milestone 1 with Static CSM decoupling (dynamic casters excluded).
         // ?csm=off restores unshadowed mode.
+        singleShadow: false,
         csm: true,
         bloom: true,
         vignette: true,
@@ -740,19 +739,9 @@ export const BANDWIDTH_LOW_FLAG_OFFS = Object.freeze(["terrainDetailNormal"]);
 // → false. Used by parseOverrides to coerce per-feature URL params.
 export const BOOL_FLAGS = new Set([
     "antialias",
-    // "shadows" removed 2026-08-01 — see the PRESETS.low note: flags.shadows
-    // had no reader; `?shadows=on` keeps its own exact-match reader in
-    // index.js, unaffected by this parser.
-    //
-    // TOMBSTONE (2026-08-03): that 08-01 removal checked for READERS but not
-    // for WRITERS, so `ui/graphics_settings.js` kept rendering a "Shadows"
-    // checkbox writing `flags.shadows` into localStorage for the sanitizer
-    // below to silently drop. The checkbox is now GONE, and the rule it left
-    // behind is the reason this note stays: a dead flag must be REMOVED from
-    // the panel, never rewired. Rewiring would honour a `flags.shadows` that
-    // every already-saved `holtburger_graphics_v1` blob still contains as
-    // `true`, silently switching shadow maps on for returning users.
-    // `warnOnDeadFlag` below now names any future saved key with no reader.
+    // Older clients stored flags.shadows even though it had no effect.
+    // Never accept that saved key. getQuality reads the legacy URL only.
+    "singleShadow",
     "normalMaps",
     "detailFlag",
     "terrainDetailNormal",
@@ -1147,7 +1136,8 @@ function readLocalGraphicsOverrides() {
 //
 // The returned `flags` is a fresh object — callers can mutate without
 // affecting `PRESETS`.
-export function getQuality(url, userAgent) {
+// The options panel can pass the pending settings to preview a reload.
+export function getQuality(url, userAgent, settings = readLocalGraphicsOverrides()) {
     const resolvedUrl =
         url ??
         (typeof window !== "undefined" && window.location
@@ -1170,7 +1160,7 @@ export function getQuality(url, userAgent) {
 
     const requested = params.get("quality");
     const mobile = isMobileUA(resolvedUa);
-    const lsState = readLocalGraphicsOverrides();
+    const lsState = settings;
 
     let preset;
     let source;
@@ -1245,6 +1235,18 @@ export function getQuality(url, userAgent) {
     // URL per-flag overrides win.
     const overrides = parseOverrides(params);
     Object.assign(flags, overrides);
+
+    // Exactly one directional shadow mode. An explicit single-map URL
+    // can override a preset with cascades. Keep the legacy "shadows"
+    // query case-sensitive. "on" provides a map when CSM is off.
+    if (overrides.singleShadow && overrides.csm !== true) flags.csm = false;
+    const shadows = params.get("shadows");
+    if (shadows === "off") {
+        flags.csm = false;
+        flags.singleShadow = false;
+    } else {
+        flags.singleShadow = !flags.csm && (shadows === "on" || flags.singleShadow);
+    }
 
     return { preset, flags, source };
 }

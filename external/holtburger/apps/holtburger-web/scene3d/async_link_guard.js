@@ -418,7 +418,15 @@ export function installAsyncLinkGuard(renderer, getMainScene) {
     }
     return standIn;
   };
-  // One compile() per drain over EVERY queued object: compile() walks its
+  // A shadow draw passes a null scene and keeps the world's lights. Fog
+  // adds a program key even on materials which never sample it. Warming
+  // against the colour scene therefore compiled unused variants and left
+  // a synchronous link on the first shadow. Share only the light list.
+  const shadowTarget = {
+    isScene: true, fog: null, environment: null,
+    traverseVisible(cb) { for (const light of lightCache) cb(light); },
+  };
+  // One compile per target. compile() walks the
   // first argument with traverse/traverseVisible only, so a duck-typed root over
   // the queued meshes compiles them all at once. Readiness is then polled PER
   // MATERIAL, so a cache hit unblocks next frame instead of waiting on the
@@ -473,7 +481,7 @@ export function installAsyncLinkGuard(renderer, getMainScene) {
   const drain = () => {
     drainArmed = false;
     stats.drains += 1;
-    const objs = [];
+    const objs = [], depths = [];
     const mats = [];
     let camera = null, scene = null, n = 0;
     for (const [qm, ctx] of queue) {
@@ -498,7 +506,8 @@ export function installAsyncLinkGuard(renderer, getMainScene) {
       // is the color material — wrap in a prototype proxy so `renderer.compile`
       // actually compiles `qm` rather than `ctx.object.material`!
       const obj = ctx.object;
-      objs.push(
+      const bucket = obj?.customDepthMaterial === qm && obj.material !== qm ? depths : objs;
+      bucket.push(
         obj && obj.material !== qm
           ? Object.create(obj, { material: { value: qm, enumerable: true, configurable: true } })
           : obj
@@ -508,20 +517,24 @@ export function installAsyncLinkGuard(renderer, getMainScene) {
         const dm = obj.customDepthMaterial;
         if (dm && dm !== qm && asyncLinkEligible(dm)) {
           st.depthMatAtQueue = dm;
-          objs.push(Object.create(obj, { material: { value: dm, enumerable: true, configurable: true } }));
+          depths.push(Object.create(obj, { material: { value: dm, enumerable: true, configurable: true } }));
         }
       }
       mats.push(qm);
       camera = camera || ctx.camera;
       scene = scene || ctx.scene;
     }
-    if (objs.length) {
-      const root = {
-        traverse(cb) { for (const o of objs) cb(o); },
-        traverseVisible(cb) { for (const o of objs) cb(o); },
-      };
+    if (objs.length || depths.length) {
+      const root = (list) => ({
+        traverse(cb) { for (const o of list) cb(o); },
+        traverseVisible(cb) { for (const o of list) cb(o); },
+      });
       try {
-        withWarmTarget(renderer, () => renderer.compile(root, camera, scene && scene.isScene ? targetFor(scene) : scene));
+        const target = scene?.isScene ? targetFor(scene) : scene;
+        withWarmTarget(renderer, () => {
+          if (objs.length) renderer.compile(root(objs), camera, target);
+          if (depths.length) renderer.compile(root(depths), camera, scene?.isScene ? shadowTarget : target);
+        });
       } catch (_) {
         stats.failed += 1;
       }
@@ -667,6 +680,29 @@ export function installAsyncLinkGuard(renderer, getMainScene) {
     get pending() { return queue.size; },
     /** Does the guard (while on) defer this material's unlinked main-scene draws? */
     guards: (m) => !ctl.off && asyncLinkEligible(m),
+    // A replacement draw has an already visible fallback. Preflight its private,
+    // immutable material through the same off-frame queue. Do not suppress the
+    // original draws (or their shadows) while this program is still linking.
+    prepareReplacement(object, camera, scene) {
+      const m = object.material;
+      if (ctl.off || !asyncLinkEligible(m)) return true;
+      const combo = objectCombo(object, m);
+      if (m.__hbLinkOkOwner === m && m.__hbLinkOk === m.version && m.__hbLinkOkCombo === (combo | comboEpoch)) return true;
+      const d = linkDecision(m, propsOf(m), combo, slow.get(m));
+      if (d === 0) return true;
+      if (d !== 2 && !queue.has(m)) {
+        queue.set(m, { object, camera, scene, combo });
+        stats.queued += 1;
+        arm();
+      }
+      return false;
+    },
+    // The replacement can leave view or be invalidated before the queue drains.
+    cancelReplacement(m) {
+      queue.delete(m);
+      if (pollPending.delete(m)) stats.inFlight -= 1;
+      slow.delete(m);
+    },
     /** Test seam: the slow-path state of a material (undefined if none). */
     stateOf: (m) => slow.get(m),
     uninstall() {

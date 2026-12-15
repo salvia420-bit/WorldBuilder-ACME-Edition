@@ -8,23 +8,10 @@
 //   if (!Array.isArray(t) || t.length === 0)
 // + a message hardened with `t?.length`.
 //
-// adapter.js can't be imported under node (bare `three` specifier), so we
-// extract just buildTerrainAtlasArrayBytes from the source and evaluate it
-// with stub module constants + a minimal document/ImageData stub. This
-// exercises the REAL guard text from the file.
-//
 // Run from apps/holtburger-web:
 //   node test_adapter_atlas_guard.mjs
 
-import { fileURLToPath } from "node:url";
-import { dirname, resolve as resolvePath } from "node:path";
-import { readFileSync } from "node:fs";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const adapterSrc = readFileSync(
-  resolvePath(__dirname, "scene3d", "adapter.js"),
-  "utf8"
-);
+import { buildTerrainAtlasArrayBytes as builder } from "./scene3d/adapter.js";
 
 let failed = 0;
 let passed = 0;
@@ -37,16 +24,7 @@ function check(name, ok, detail) {
 
 console.log("== adapter-guard buildTerrainAtlasArrayBytes ==");
 
-// Extract the function body verbatim from the real source.
-const fnMatch = adapterSrc.match(
-  /export function buildTerrainAtlasArrayBytes\(terrainTextures\)\s*\{([\s\S]*?)\n\}/
-);
-if (!fnMatch) {
-  console.log("  [FAIL] could not locate buildTerrainAtlasArrayBytes in adapter.js");
-  process.exit(1);
-}
-
-// Minimal stubs for the module-level constants the body references + DOM.
+// Dimensions of a complete set of retail tiles.
 const ATLAS_TILE_PX = 512;
 const ATLAS_DEPTH = 33;
 
@@ -71,24 +49,10 @@ const documentStub = {
   },
 };
 
-// 2026-10-06: the road tile moved into its own exported helper (the BC7
-// terrain arm fetches ONLY that tile), so splice it in alongside.
-const roadMatch = adapterSrc.match(
-  /export function buildRoadCanvasFromTile\(tex\)\s*\{([\s\S]*?)\n\}/
-);
-if (!roadMatch) {
-  console.log("  [FAIL] could not locate buildRoadCanvasFromTile in adapter.js");
-  process.exit(1);
-}
-
-const builder = new Function(
-  "ATLAS_TILE_PX",
-  "ATLAS_DEPTH",
-  "document",
-  "ImageData",
-  `function buildRoadCanvasFromTile(tex) {${roadMatch[1]}\n}\n` +
-  `return function buildTerrainAtlasArrayBytes(terrainTextures) {${fnMatch[1]}\n};`
-)(ATLAS_TILE_PX, ATLAS_DEPTH, documentStub, ImageDataStub);
+// Use the same module as the game, including its size selection and
+// road helper. Only the browser canvas and ImageData need stubs.
+globalThis.document = documentStub;
+globalThis.ImageData = ImageDataStub;
 
 const GUARD_RE = /not a non-empty array/;
 

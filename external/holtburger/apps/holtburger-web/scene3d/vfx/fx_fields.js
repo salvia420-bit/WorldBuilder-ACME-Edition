@@ -43,6 +43,7 @@
 
 import * as THREE from "three";
 import { registerTerrainVfx, wireframeActive } from "../terrain_vfx.js";
+import { onPavement, terrainPaving } from "../terrain_paving.js";
 import { FAM_GRASS, FAM_SAND, FAM_SWAMP, FAM_SNOWICE, FAM_VOLCANO, FAM_ASH, FAM_WATER, TERRAIN_CODE_TO_FAMILY } from "../terrain_families.js";
 import { fxTier2Enabled } from "./fx_tier2.js";
 import { TERRAIN_FX_LIGHT_UNIFORMS } from "./fx_lights.js";
@@ -164,6 +165,8 @@ const VERT = /* glsl */`
 attribute vec4 aSeed;      // x, y, z position seeds, w = phase / density rank
 uniform vec3 uCam;         // camera, AC-local (the mesh sits at identity under worldRoot)
 uniform vec3 uBox;
+uniform vec4 uTerminalSlab;
+uniform vec4 uWarehouseSlab;
 uniform vec3 uWind;        // drift, m/s, AC
 uniform float uTime;
 uniform float uKind;
@@ -182,6 +185,11 @@ varying vec2 vUv;
 varying float vBright;
 varying float vDepth;
 varying float vKind;
+float hbFieldSandFade( vec2 xy, vec4 slab ) {
+	if ( slab.z <= slab.x ) return 1.0;
+	vec2 d = max( slab.xy - xy, xy - slab.zw );
+	return smoothstep( 1.0, 2.5, max( d.x, d.y ) );
+}
 float hbFieldHgt( vec2 xy ) {
 	vec2 g = clamp( ( xy - uHgtGrid.xy ) / uHgtGrid.z, vec2( 0.0 ), vec2( ${GRID - 1}.0 - 1e-3 ) );
 	ivec2 i = ivec2( floor( g ) );
@@ -291,6 +299,10 @@ void main() {
 	float edge = 1.0 - smoothstep( 0.34, 0.5, ex );
 	float nearF = smoothstep( 0.45, 1.35, length( dc ) );
 	br *= edge * nearF * band;
+	if ( uKind > 5.5 && uKind < 6.5 && uSubMode > 2.5 ) {
+		// Fade whole sand wisps before their leading edge reaches concrete.
+		br *= min( hbFieldSandFade( w.xy, uTerminalSlab ), hbFieldSandFade( w.xy, uWarehouseSlab ) );
+	}
 	if ( uKind > 1.5 && uKind < 2.5 ) {
 		// dust shows only in the pool lights reach
 		vec3 wpw = ( modelMatrix * vec4( w, 1.0 ) ).xyz;
@@ -402,6 +414,8 @@ export const FX_FIELDS_GLSL = Object.freeze({ vertex: VERT, fragment: FRAG });
 
 const _hgt = new Float32Array(GRID * GRID);
 const _shared = {
+  uTerminalSlab: { value: new Float32Array(4) },
+  uWarehouseSlab: { value: new Float32Array(4) },
   uTime: { value: 0 },
   uWind: { value: new THREE.Vector3() },
   uCam: { value: new THREE.Vector3() },
@@ -457,6 +471,7 @@ function _makeField(f) {
   };
   const uniforms = {
     ...own,
+    uTerminalSlab: _shared.uTerminalSlab, uWarehouseSlab: _shared.uWarehouseSlab,
     uTime: _shared.uTime, uWind: _shared.uWind, uCam: _shared.uCam, uHgt: _shared.uHgt, uHgtGrid: _shared.uHgtGrid,
     uLight: _shared.uLight, uViewH: _shared.uViewH,
     uFxLightPos: TERRAIN_FX_LIGHT_UNIFORMS.uFxLightPos, uFxLightCol: TERRAIN_FX_LIGHT_UNIFORMS.uFxLightCol,
@@ -714,6 +729,9 @@ export function createFxFieldsProvider() {
         _stats.built = true;
       }
       if (_group.parent !== root) root.add(_group);
+      const paving = terrainPaving(root);
+      _shared.uTerminalSlab.value = paving.terminal;
+      _shared.uWarehouseSlab.value = paving.warehouse;
       cam.getWorldPosition(_camW);
       root.worldToLocal(_camW);
       const tSec = Number.isFinite(ctx.tSec) ? ctx.tSec : (typeof performance !== "undefined" ? performance.now() / 1000 : 0);
@@ -767,7 +785,10 @@ export function createFxFieldsProvider() {
         f.density += (d - f.density) * ease;
         if (f.density < 0.002 && d === 0) f.density = 0;
         f.own.uDensity.value = f.density;
-        f.mesh.visible = f.density > 0.002;
+        const sand = f.def.id === "ash" && f.own.uSubMode.value === 3;
+        const box = f.own.uBox.value;
+        f.mesh.visible = f.density > 0.002 && !(sand &&
+          onPavement(paving, _camW.x, _camW.y, Math.max(box.x, box.y) * 0.5));
       }
       _stats.densities = dens;
       _stats.coverage = _coverage;

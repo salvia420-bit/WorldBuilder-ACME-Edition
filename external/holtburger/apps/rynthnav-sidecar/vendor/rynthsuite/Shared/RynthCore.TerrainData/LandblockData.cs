@@ -1,4 +1,4 @@
-// vendored from /mnt/wbterminal1/ac-refs/rynthsuite/Shared/RynthCore.TerrainData/LandblockData.cs @ bf1fb52 on 2026-07-16; upstream is read-only reference
+// Vendored from tombohar/RynthSuite @ 960cd8eab974cbb4c50c0b555ed938a9cecdabbe (Shared/RynthCore.TerrainData/LandblockData.cs). See vendor/rynthsuite/LICENSE.
 using System;
 using System.IO;
 

@@ -45,6 +45,7 @@ globalThis.location = globalThis.location || { search: "", href: "http://127.0.0
 
 const {
   applyShardBudget,
+  applyPageShardBudget,
   parseShardMinAgeS,
   DEFAULT_SHARD_MIN_AGE_S,
   BakeWorkerClient,
@@ -143,6 +144,38 @@ await t("S3 fractional seconds become whole ms", () => {
   g = fakeGlobal("?shardBudgetMB=24&shardMinAgeS=1.0004");
   applyShardBudget(g);
   assert.equal(g.__hbShardMinAgeMs, 1000);
+});
+
+await t("page sets the main cache before boot and forwards the same policy to the worker", () => {
+  const html = readFileSync(path.join(APP, "index.html"), "utf8");
+  const setup = html.indexOf("applyPageShardBudget()");
+  assert.ok(setup >= 0 && setup < html.indexOf("await init_resource_source("));
+  const g = fakeGlobal("");
+  const configured = applyPageShardBudget(g);
+  assert.deepEqual(configured, { mb: 160, bytes: 160 * MB, minAgeS: 20 });
+  assert.equal(g.__hbShardBudgetBytes, 160 * MB);
+  assert.equal(g.__hbShardMinAgeMs, 20_000);
+  const init = initMessageWith(g);
+  assert.equal(init.shardBudgetBytes, g.__hbShardBudgetBytes);
+  assert.equal(init.shardMinAgeMs, g.__hbShardMinAgeMs);
+});
+
+await t("page preserves explicit budgets, fractional floors and both off switches", () => {
+  const g = fakeGlobal("?shardBudgetMB=192.5&shardMinAgeS=0.75");
+  applyPageShardBudget(g);
+  assert.equal(g.__hbShardBudgetBytes, 192.5 * MB);
+  assert.equal(g.__hbShardMinAgeMs, 750);
+  for (const floor of ["off", "0"]) {
+    g.location.search = "?shardMinAgeS=" + floor;
+    applyPageShardBudget(g);
+    assert.equal(g.__hbShardMinAgeMs, 0);
+  }
+  for (const mb of ["off", "no", "false", "0"]) {
+    g.location.search = "?shardBudgetMB=" + mb;
+    applyPageShardBudget(g);
+    assert.equal(g.__hbShardBudgetBytes, undefined);
+    assert.equal(g.__hbShardMinAgeMs, undefined);
+  }
 });
 
 // ---- S4 worker forward ----

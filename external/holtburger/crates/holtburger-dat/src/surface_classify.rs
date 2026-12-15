@@ -150,6 +150,28 @@ pub mod surface_type_flags {
 /// (callers should already have errored upstream when [`Texture::to_rgba8`]
 /// failed, so this is a defensive fallback rather than the hot path).
 pub fn compute_stats(rgba: &[u8], w: u32, h: u32) -> SurfaceStats {
+    measure::<true>(rgba, w, h)
+}
+
+/// Classify decoded pixels directly. The rules need luminance variance
+/// but never the second pass over RGB for per-channel standard deviation.
+pub fn classify_rgba(rgba: &[u8], w: u32, h: u32, flags: u32) -> SurfaceCategory {
+    classify(&measure::<false>(rgba, w, h), flags)
+}
+
+// Use the same f64 division as the original classifier for every possible
+// input byte. Multiplying by a reciprocal changes some threshold cases.
+static CHANNEL: [f64; 256] = {
+    let mut values = [0.0; 256];
+    let mut i = 0;
+    while i < values.len() {
+        values[i] = i as f64 / 255.0;
+        i += 1;
+    }
+    values
+};
+
+fn measure<const INCLUDE_STD_DEV: bool>(rgba: &[u8], w: u32, h: u32) -> SurfaceStats {
     let pixel_count = (w as usize).saturating_mul(h as usize);
     let needed = pixel_count.saturating_mul(4);
     if pixel_count == 0 || rgba.len() < needed {
@@ -170,10 +192,10 @@ pub fn compute_stats(rgba: &[u8], w: u32, h: u32) -> SurfaceStats {
     let mut sum_b = 0.0f64;
     let mut sum_lum = 0.0f64;
     let mut sum_lum_sq = 0.0f64;
-    for i in 0..pixel_count {
-        let r = rgba[i * 4] as f64 / 255.0;
-        let g = rgba[i * 4 + 1] as f64 / 255.0;
-        let b = rgba[i * 4 + 2] as f64 / 255.0;
+    for pixel in rgba[..needed].chunks_exact(4) {
+        let r = CHANNEL[pixel[0] as usize];
+        let g = CHANNEL[pixel[1] as usize];
+        let b = CHANNEL[pixel[2] as usize];
         let lum = 0.299 * r + 0.587 * g + 0.114 * b;
         sum_r += r;
         sum_g += g;
@@ -188,24 +210,28 @@ pub fn compute_stats(rgba: &[u8], w: u32, h: u32) -> SurfaceStats {
     let mean_lum = sum_lum / n;
     let lum_variance = (sum_lum_sq / n - mean_lum * mean_lum).max(0.0);
 
-    // Second pass — per-channel std-dev.
-    let mut ssr = 0.0f64;
-    let mut ssg = 0.0f64;
-    let mut ssb = 0.0f64;
-    for i in 0..pixel_count {
-        let r = rgba[i * 4] as f64 / 255.0;
-        let g = rgba[i * 4 + 1] as f64 / 255.0;
-        let b = rgba[i * 4 + 2] as f64 / 255.0;
-        let dr = r - mean_r;
-        let dg = g - mean_g;
-        let db = b - mean_b;
-        ssr += dr * dr;
-        ssg += dg * dg;
-        ssb += db * db;
-    }
-    let std_r = (ssr / n).sqrt() as f32;
-    let std_g = (ssg / n).sqrt() as f32;
-    let std_b = (ssb / n).sqrt() as f32;
+    let std_dev = if INCLUDE_STD_DEV {
+        let mut ssr = 0.0f64;
+        let mut ssg = 0.0f64;
+        let mut ssb = 0.0f64;
+        for pixel in rgba[..needed].chunks_exact(4) {
+            let r = CHANNEL[pixel[0] as usize];
+            let g = CHANNEL[pixel[1] as usize];
+            let b = CHANNEL[pixel[2] as usize];
+            let dr = r - mean_r;
+            let dg = g - mean_g;
+            let db = b - mean_b;
+            ssr += dr * dr;
+            ssg += dg * dg;
+            ssb += db * db;
+        }
+        let std_r = (ssr / n).sqrt() as f32;
+        let std_g = (ssg / n).sqrt() as f32;
+        let std_b = (ssb / n).sqrt() as f32;
+        [std_r, std_g, std_b]
+    } else {
+        [0.0; 3]
+    };
 
     let mean = [mean_r as f32, mean_g as f32, mean_b as f32];
     let lum_mean = mean_lum as f32;
@@ -216,7 +242,7 @@ pub fn compute_stats(rgba: &[u8], w: u32, h: u32) -> SurfaceStats {
 
     SurfaceStats {
         mean,
-        std_dev: [std_r, std_g, std_b],
+        std_dev,
         luminance: lum_mean,
         variance: lum_variance as f32,
         dominant_hue: h_deg,
@@ -405,6 +431,24 @@ mod tests {
     }
 
     // ----- compute_stats ---------------------------------------------------
+
+    #[test]
+    fn direct_classification_matches_full_stats() {
+        let mut state = 13_u32;
+        let mut rgba = vec![0; 67 * 31 * 4];
+        for size in [0, 1, 2, 17, 101, 67 * 31, 67 * 31 + 1] {
+            for _ in 0..32 {
+                for byte in &mut rgba {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *byte = (state >> 24) as u8;
+                }
+                let stats = compute_stats(&rgba, size, 1);
+                for flags in [0, 4, 16, 64, 65536] {
+                    assert_eq!(classify_rgba(&rgba, size, 1, flags), classify(&stats, flags));
+                }
+            }
+        }
+    }
 
     #[test]
     fn compute_stats_solid_mid_gray() {

@@ -121,8 +121,13 @@ check("the fragment stage never reads a terrainCode attribute",
   !/\bin float terrainCode\b/.test(FRAG) && !/\battribute float terrainCode\b/.test(FRAG));
 check("the VERTEX stage still reads terrainCode (the water/lava branch is untouched)",
   /in float terrainCode;/.test(VERT));
-check("no hardcoded sand range anywhere in the fragment stage",
-  !/c >= 10 && c <= 12/.test(FRAG) && !/t00 == 10/.test(FRAG));
+// Only the high-flight shoreline isolates yellow sand to match world_terrain.
+// Grain sparkle must still use the entire sand family, including codes 11 and 12.
+const shore = FRAG.match(/if \(uBakeAlbedo < 0\.5 && cameraPosition\.y > 720\.0\) \{\s*float beach = ([^;]+);/);
+check("the flight beach mask weights all four yellow sand corners",
+  shore && ["00", "10", "01", "11"].every(k => shore[1].includes("t" + k + " == 10 ? w" + k + " : 0.0")));
+check("no hardcoded sand range or corner outside the flight beach mask",
+  !/c >= 10 && c <= 12/.test(FRAG) && !/\bt[01]{2}\s*==\s*1[012]\b/.test(FRAG.replace(shore?.[0] ?? "", "")));
 check("sandW uses the SAME four bilinear corner weights as the texture blend "
   + "(so it feathers at a type boundary instead of stepping — plan §8 risk 2)",
   /sandW = clamp\(\s*\n\s*\(isSandCode\(t00\) \? w00 : 0\.0\) \+ \(isSandCode\(t10\) \? w10 : 0\.0\) \+\s*\n\s*\(isSandCode\(t01\) \? w01 : 0\.0\) \+ \(isSandCode\(t11\) \? w11 : 0\.0\), 0\.0, 1\.0\);/.test(FRAG));

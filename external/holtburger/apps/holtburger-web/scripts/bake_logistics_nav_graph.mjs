@@ -55,8 +55,7 @@ export const OUTER_OCEAN_PORTS = Object.freeze([
   { portId: 11, id: "port_singularity_caul", name: "Port Singularity Caul", lb: "0x0610", landblockId: 0x0610, continent: "Dereth", continentId: 0, x: 1152, y: 3192 },
 ]);
 
-// Canonical 60 Dereth towns (aligned 1:1 with TownRegistry.cs lines 60..119).
-// TownId 59 preserves anchorLandblock "0xB9730001" while spatial snapping uses (35676.6, 21712.5, 22.0).
+// Canonical 60 Dereth towns, aligned with TownRegistry.cs through ACE patch 0032.
 const DERETH_TOWNS = Object.freeze([
   [1, "Holtburg", "0xA9B40001", 32532.0, 34567.1, 94.0, 38, 3],
   [2, "Sanamar", "0x33D90001", 9851.1, 41764.3, 52.0, 34, 3],
@@ -116,7 +115,7 @@ const DERETH_TOWNS = Object.freeze([
   [56, "Nanto South Camp", "0xE3370001", 43738.1, 10694.2, 104.0, 3, 1],
   [57, "Neydisa South Camp", "0x8CDD0001", 26988.2, 42587.1, 70.7, 3, 1],
   [58, "Sanamar West Outpost", "0x3ED50001", 12082.0, 40990.8, 1.0, 3, 1],
-  [59, "Yanshi North Outpost", "0xB9730001", 35676.6, 21712.5, 22.0, 3, 1],
+  [59, "Yanshi North Outpost", "0xB9730001", 35676.6, 22096.5, 40.0, 3, 1],
   [60, "Tou-Tou", "0xF5590001", 47192.6, 17168.8, 20.0, 0, 1],
 ]);
 
@@ -292,6 +291,16 @@ function buildCanonicalTowns() {
   }
 
   assert.equal(towns.length, 101);
+  // A valid road snap in a different block can silently route a convoy to
+  // an empty site. Hydration uses the anchor, routing uses global metres.
+  for (const town of towns) {
+    const blockX = Math.floor(town.x / 192);
+    const blockY = Math.floor((town.y - town.continentId * DERICOST_Y_OFFSET) / 192);
+    const anchor = town.anchorLandblockId;
+    assert.equal(blockX, anchor >>> 24, `${town.name} east coordinate disagrees with ${town.anchorLandblock}`);
+    assert.equal(blockY, (anchor >>> 16) & 255, `${town.name} north coordinate disagrees with ${town.anchorLandblock}`);
+    assert.equal(town.continentId, (anchor >>> 15) & 1, `${town.name} continent disagrees with ${town.anchorLandblock}`);
+  }
   return towns;
 }
 

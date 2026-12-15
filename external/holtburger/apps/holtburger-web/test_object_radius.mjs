@@ -45,6 +45,24 @@ console.log("=========================");
   if (_l === undefined) delete globalThis.location; else globalThis.location = _l;
 }
 
+{
+  const prev = globalThis.location;
+  M.__setObjRadiusForTest(undefined);
+  globalThis.location = { search: "?bldRadius=6&objRadius=7" };
+  check("building radius overrides the object radius", M.bldRadiusSetting() === 6);
+  M.setBldRadiusPolicy(2);
+  check("flight narrows a cached building setting", M.bldRadiusSetting() === 2);
+  M.setBldRadiusPolicy(null);
+  check("landing restores the building setting", M.bldRadiusSetting() === 6);
+  globalThis.location.search = "?objRadius=7";
+  check("replaced URL takes effect", M.bldRadiusSetting() === 7);
+  globalThis.location.search = "?bldRadius=off";
+  M.setBldRadiusPolicy(2);
+  check("flight respects disabled building radius", M.bldRadiusSetting() === null);
+  M.setBldRadiusPolicy(null);
+  if (prev === undefined) delete globalThis.location; else globalThis.location = prev;
+}
+
 // ---- 2. off = no-op ----
 {
   M.__setObjRadiusForTest(null);

@@ -176,9 +176,23 @@ check("importing light_loops.js changes no chunk; it only registers the hook",
       [0, 1, 2].every((i) => zero(st.directional[i].color)) && [3, 4].every((i) => !zero(st.directional[i].color)) &&
       Math.abs(st.directional[3].color.r - sun.color.r) < 1e-12 && Math.abs(st.directional[4].color.r - 3) < 1e-12);
   }
-  const lightingSrc = readFileSync(path.join(APP, "scene3d/lighting.js"), "utf8");
-  check("lighting.js: the sun casts only without csm (the only `sun.castShadow = true`)",
-    count(lightingSrc, "sun.castShadow = true") === 1 && /if \(castShadow && !csmEnabled\) \{\s*sun\.castShadow = true;/.test(lightingSrc));
+  // Once the physical sun comes online, a CSM session must still have
+  // exactly the original three shadow casters, all of intensity zero.
+  const { setupSceneLighting, tickLightingForCellState, tickAtmosphereShadow } = await import("../scene3d/lighting.js");
+  const world = new THREE.Scene();
+  const lighting = setupSceneLighting(world, { castShadow: true, csm: true });
+  const physical = new THREE.DirectionalLight();
+  world.add(physical);
+  const state = { scene: world, lighting, atmosphereLights: { sun: physical } };
+  lighting.sun.intensity = 0;
+  tickLightingForCellState(state, null);
+  tickAtmosphereShadow(state);
+  const casters = [];
+  world.traverse(o => { if (o.isDirectionalLight && o.castShadow) casters.push(o); });
+  check("cascades alone cast after the physical sun takes over",
+    casters.length === 3 && casters.every(o => lighting.csmState.lights.includes(o) && o.intensity === 0) &&
+    !lighting.sun.castShadow && !physical.castShadow);
+  lighting.dispose();
   check("getDirectionalLightInfo writes colour, direction and visible of its out param",
     /void getDirectionalLightInfo\( const in DirectionalLight directionalLight, out IncidentLight light \) \{\s*light\.color = directionalLight\.color;\s*light\.direction = directionalLight\.direction;\s*light\.visible = true;\s*\}/
       .test(THREE.ShaderChunk.lights_pars_begin));

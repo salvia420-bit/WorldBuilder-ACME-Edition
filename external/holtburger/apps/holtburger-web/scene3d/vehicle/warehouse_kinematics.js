@@ -46,6 +46,7 @@ export function wrapHeading(h) {
   if (!Number.isFinite(h)) {
     return 0.0;
   }
+  if (h >= 0 && h < TAU) return h;
   let a = h % TAU;
   if (a < 0.0) {
     a += TAU;
@@ -195,7 +196,20 @@ function isAgfInsideContainer(x, y, heading, containerDesc) {
   return checkPt(x, y) || checkPt(tipX, tipY) || checkPt(rearX, rearY);
 }
 
+export const AGF_LIDAR_RAD_PER_SEC = 4.0 * Math.PI;
+
 export function stepAgfKinematics(state = {}, cmd = {}, dt = 1 / 60, context = {}) {
+  return integrateAgf(state, cmd, dt, context, false);
+}
+
+// Arc checks run the same motion and interlocks as the live AGF, but keep a
+// private pose for each trial. Reuse it without copying telemetry at every
+// simulated tick. Never pass a live fleet entry to this function.
+export function advanceAgfProjection(pose, cmd, dt, context) {
+  integrateAgf(pose, cmd, dt, context, true);
+}
+
+function integrateAgf(state, cmd, dt, context, projection) {
   const s = state && typeof state === "object" ? state : {};
   const c = cmd && typeof cmd === "object" ? cmd : {};
   const ctx = context && typeof context === "object" ? context : {};
@@ -226,7 +240,6 @@ export function stepAgfKinematics(state = {}, cmd = {}, dt = 1 / 60, context = {
   const steerRate = 3.2;
   const sideShiftRate = 0.25;
   const tiltRate = 10.0 * RAD_PER_DEG;
-  const lidarSpinRate = 4.0 * Math.PI;
 
   let x = finiteOr(s.x, 0.0);
   let y = finiteOr(s.y, 0.0);
@@ -236,8 +249,6 @@ export function stepAgfKinematics(state = {}, cmd = {}, dt = 1 / 60, context = {
   const curForkZ = clamp(finiteOr(s.forkHeightM, forkMinZ), forkMinZ, forkMaxZ);
   const curSideShift = clamp(finiteOr(s.sideShiftM, 0.0), -sideShiftMax, sideShiftMax);
   const curTilt = clamp(finiteOr(s.mastTiltRad, 0.0), tiltMin, tiltMax);
-  let wheelSpinRad = finiteOr(s.wheelSpinRad, 0.0);
-  let lidarSpinRad = wrapHeading(finiteOr(s.lidarSpinRad, 0.0));
 
   const isLoaded = Boolean(s.loaded || (s.carriedWcid && s.carriedWcid !== 0));
   let waypointIndex = Number.isInteger(c.waypointIndex)
@@ -248,7 +259,7 @@ export function stepAgfKinematics(state = {}, cmd = {}, dt = 1 / 60, context = {
 
   // 1. Container BBox Check
   let insideContainer = Boolean(ctx.insideContainer);
-  if (!insideContainer) {
+  if (!insideContainer && (ctx.container || ctx.containers)) {
     const candidates = [];
     if (ctx.container) candidates.push(ctx.container);
     if (Array.isArray(ctx.containers)) {
@@ -320,6 +331,7 @@ export function stepAgfKinematics(state = {}, cmd = {}, dt = 1 / 60, context = {
   const hasWaypoints = Array.isArray(c.waypoints) && c.waypoints.length > 0;
   let activeTarget = null;
   let isLastTarget = true;
+  let waypointDistance;
 
   if (hasWaypoints) {
     if (waypointIndex >= c.waypoints.length) {
@@ -331,9 +343,11 @@ export function stepAgfKinematics(state = {}, cmd = {}, dt = 1 / 60, context = {
           waypointIndex++;
           continue;
         }
-        if (Math.hypot(wp.x - x, wp.y - y) <= 0.45) {
+        const distance = Math.hypot(wp.x - x, wp.y - y);
+        if (distance <= 0.45) {
           waypointIndex++;
         } else {
+          waypointDistance = distance;
           break;
         }
       }
@@ -414,7 +428,7 @@ export function stepAgfKinematics(state = {}, cmd = {}, dt = 1 / 60, context = {
     speed = 0.0;
     steerTarget = 0.0;
   } else if (activeTarget && targetLoc) {
-    distToTarget = Math.hypot(activeTarget.x - x, activeTarget.y - y);
+    distToTarget = waypointDistance ?? Math.hypot(activeTarget.x - x, activeTarget.y - y);
     const loc = targetLoc;
     const isReverse = targetIsReverse;
     isDocking = Boolean(
@@ -536,7 +550,12 @@ export function stepAgfKinematics(state = {}, cmd = {}, dt = 1 / 60, context = {
       y += Math.cos(heading) * speed * stepDt;
 
       if (activeTarget && Number.isFinite(activeTarget.x) && Number.isFinite(activeTarget.y)) {
-        distToTarget = Math.hypot(activeTarget.x - x, activeTarget.y - y);
+        // The live driver reports distance. The planner only needs it
+        // inside the arrival box, where the exact radial test still applies.
+        const dx = activeTarget.x - x, dy = activeTarget.y - y;
+        const tol = isLastTarget ? dockPosTol : 0.45;
+        distToTarget = projection && (Math.abs(dx) > tol || Math.abs(dy) > tol)
+          ? Infinity : Math.hypot(dx, dy);
         if (hasWaypoints && !isLastTarget && distToTarget <= 0.45) {
           waypointIndex++;
         } else if (isLastTarget && distToTarget <= dockPosTol) {
@@ -559,8 +578,24 @@ export function stepAgfKinematics(state = {}, cmd = {}, dt = 1 / 60, context = {
     );
   }
 
+  if (projection) {
+    s.x = x;
+    s.y = y;
+    s.heading = heading;
+    s.speed = speed;
+    s.steerAngleRad = steerAngleRad;
+    s.forkHeightM = forkHeightM;
+    s.sideShiftM = sideShiftM;
+    s.mastTiltRad = mastTiltRad;
+    s.waypointIndex = waypointIndex;
+    s.arrived = arrived;
+    return;
+  }
+
+  let wheelSpinRad = finiteOr(s.wheelSpinRad, 0.0);
+  let lidarSpinRad = wrapHeading(finiteOr(s.lidarSpinRad, 0.0));
   wheelSpinRad += (speed * stepDt) / frontWheelRadius;
-  lidarSpinRad = wrapHeading(lidarSpinRad + lidarSpinRate * stepDt);
+  lidarSpinRad = wrapHeading(lidarSpinRad + AGF_LIDAR_RAD_PER_SEC * stepDt);
 
   const mastMoving = Math.abs(effectiveTargetForkZ - forkHeightM) > 1e-3;
   const statusMode =

@@ -16,8 +16,8 @@
 //   2. flag ON: two plain rigs and two recolored ones 76 -> 28 draws (each
 //      rig: 19 legacy leaves -> 7 batch runs), every rig active, the leaves
 //      parked on layer 31, verify() clean (part rows, state rows, slots).
-//   3. qualification: wireframe / shadows keep the batch inert (nothing
-//      allocated); weaponFx and a VFX-plan leaf keep their rig legacy for
+//   3. qualification: wireframe keeps the batch inert. Solid casters use
+//      the same pose for colour and shadow. FX plans keep their rig legacy for
 //      life; a mapless (spawn-race fallback) leaf waits, and the rig batches
 //      once the leaf heals; a single-surface rig stays legacy
 //      (`nothingToBatch`).
@@ -137,17 +137,65 @@ await check("2. flag ON: four rigs 76 -> 28 draws, all active, leaves parked, ve
   assert.equal(typeof globalThis.window.__entityBatch?.stats, "function", "diag global with the flag on");
 });
 
-await check("3a. wireframe / shadows: the batch is inert (nothing allocated, legacy draws)", async () => {
-  for (const [s3, why] of [[{ wireframeMode: true }, "wireframe"], [{ shadowsEnabled: true }, "shadowCaster"], [{ csmEnabled: true }, "shadowCaster"]]) {
-    const w = await R.world(true, { scene3d: s3 });
-    const inst = await w.spawn(0x50000301);
-    w.settle(8);
-    const st = w.em._entityBatch.stats();
-    assert.equal(st.inert, why);
-    assert.equal(inst._hbBatch, undefined);
-    assert.equal(st.entities, 0);
-    assert.equal(KIT.kitSummary().pages, null, `${why}: no array pages`);
-    assert.equal(w.drawsOf().length, 19);
+await check("3a. wireframe keeps the batch inert (nothing allocated, legacy draws)", async () => {
+  const w = await R.world(true, { scene3d: { wireframeMode: true } });
+  const inst = await w.spawn(0x50000301);
+  w.settle(8);
+  const st = w.em._entityBatch.stats();
+  assert.equal(st.inert, "wireframe");
+  assert.equal(inst._hbBatch, undefined);
+  assert.equal(st.entities, 0);
+  assert.equal(KIT.kitSummary().pages, null, "wireframe: no array pages");
+  assert.equal(w.drawsOf().length, 19);
+});
+
+await check("3a2. solid casters share the current pose on the first shadow pass, cutouts stay independent", async () => {
+  for (const scene3d of [{ shadowsEnabled: true }, { csmEnabled: true }]) {
+    const w = await R.world(true, { scene3d });
+    const inst = await w.spawn(0x50000302);
+    w.settle();
+    const eb = w.em._entityBatch;
+    const { mesh, status, plan } = inst._hbBatch;
+    assert.equal(status, "active");
+    assert.ok(mesh.castShadow && !mesh.receiveShadow);
+    assert.ok(mesh.customDepthMaterial.isMeshDepthMaterial);
+    assert.ok(mesh.customDistanceMaterial.isMeshDistanceMaterial);
+    const caster = mesh.hbSolidShadowMesh;
+    assert.ok(caster && !caster.parent && !Array.isArray(caster.material));
+    for (const key of ["geometry", "instanceMatrix", "matrixWorld", "layers", "boundingSphere", "customDepthMaterial"]) {
+      assert.equal(caster[key], mesh[key], `shared ${key}`);
+    }
+    for (const leaf of R.leavesOf(inst)) {
+      const eligible = ![D.CLIP, D.NOTHING].includes(leaf.userData.surfaceDid);
+      assert.equal(leaf.userData.hbParked === true, eligible);
+    }
+    w.tickOnly();
+    const frames = eb.stats().rows.lateFrames;
+    inst.parts[0].position.x += 0.1875;
+    caster.onBeforeShadow();
+    assert.equal(eb._partRows.data[plan.partRow[0] * 16 + 12], Math.fround(inst.parts[0].position.x));
+    mesh.onBeforeShadow();
+    w.drawsOf();
+    assert.equal(eb.stats().rows.lateFrames, frames + 1);
+    assert.equal(eb.verify().rowMismatches, 0);
+    w.tickOnly();
+    inst.root.visible = false;
+    inst.parts[0].position.z -= 0.25;
+    caster.onBeforeShadow({ shadowMap: { __hbShadowOnlyRoots: [inst.root] } });
+    assert.equal(eb._partRows.data[plan.partRow[0] * 16 + 14], Math.fround(inst.parts[0].position.z));
+    inst.root.visible = true;
+    const leaf = R.leavesOf(inst)[0];
+    leaf.castShadow = false;
+    leaf.__hbWantCastShadow = true;
+    w.frame(2);
+    assert.equal(inst._hbBatch.mesh, mesh, "a temporary program link hold must not rebuild the batch");
+    leaf.__hbWantCastShadow = false;
+    leaf.castShadow = true;
+    leaf.customDepthMaterial = new THREE.MeshDepthMaterial();
+    w.tickOnly();
+    assert.ok(!leaf.userData.hbParked, "a newly custom caster must immediately resume its own draws");
+    w.settle();
+    assert.ok(!leaf.userData.hbParked && inst._hbBatch.status === "active");
   }
 });
 

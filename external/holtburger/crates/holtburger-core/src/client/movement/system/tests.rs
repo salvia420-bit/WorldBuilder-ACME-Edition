@@ -12935,6 +12935,92 @@ fn test_autonomous_drive_descends_and_lands_on_downward_terrain() {
     );
 }
 
+// On the route south of Holtburg a MoveTo slice reached AAB2 one tick
+// before its terrain did. The mover stopped issuing commands while waiting
+// for ground contact. No input or sticky target should be needed to land.
+#[test]
+fn idle_fall_regains_contact_after_late_landblock() {
+    use crate::client::simulation::ClientSimulationSystem;
+
+    let mut world = WorldState::synthetic();
+    let guid = Guid(0x5000_0F82);
+    world.player.guid = guid;
+    seed_self_movement_capabilities_override(&mut world, 1.0, 2.0, 4.0, 1.5);
+    let pose = WorldPosition {
+        landblock_id: Guid(0xAAB2_0010),
+        coords: Vector3::new(30.91211, 191.96484, 106.58362),
+        rotation: Quaternion::from_heading(3.40836),
+    };
+    seed_local_player(&mut world, guid, pose);
+    let _ = world.set_player_position(pose);
+    world.player.begin_fall();
+    let mut movement = MovementSystem::new();
+    let mut simulation = ClientSimulationSystem::new();
+    simulation.track_body(SpatialBodyId::LocalPlayer(guid));
+    let dt = Duration::from_millis(25);
+    for _ in 0..8 {
+        let _ = simulation.tick(Instant::now(), dt, &mut world, &mut movement);
+    }
+    assert!(world.player.is_airborne);
+    assert_eq!(
+        world.local_player_runtime_pose().unwrap().coords.z,
+        pose.coords.z
+    );
+
+    // The four corners of cell 0x10 from the crossing.
+    let mut heights = [106.0; 81];
+    heights[9 + 7] = 104.0;
+    heights[18 + 8] = 108.0;
+    world.populate_terrain_heights_scene_resident(0xAAB2_0000, heights);
+    for _ in 0..4 {
+        let _ = simulation.tick(Instant::now(), dt, &mut world, &mut movement);
+    }
+    assert!(!world.player.is_airborne);
+    assert_eq!(world.player.vertical_velocity, 0.0);
+    assert!(movement.active_drive.is_none());
+    let p = world.local_player_runtime_pose().unwrap();
+    assert!((p.coords.z - 106.57308).abs() < 0.02);
+}
+
+#[test]
+fn drive_ending_above_a_drop_keeps_the_fall_until_landing() {
+    use crate::client::simulation::ClientSimulationSystem;
+
+    let mut world = WorldState::synthetic();
+    let guid = Guid(0x5000_0F82);
+    world.player.guid = guid;
+    seed_self_movement_capabilities_override(&mut world, 1.0, 2.0, 4.0, 1.5);
+    world.populate_terrain_heights_scene_resident(0xA9B4_0000, [80.0; 81]);
+    let pose = WorldPosition {
+        landblock_id: Guid(0xA9B4_001C),
+        coords: Vector3::new(84.0, 84.0, 85.0),
+        rotation: Quaternion::identity(),
+    };
+    seed_local_player(&mut world, guid, pose);
+    let _ = world.set_player_position(pose);
+    world.player.begin_fall();
+    world.player.current_planar_velocity = Vector3::new(2.0, 0.0, 0.0);
+    let mut movement = MovementSystem::new();
+    let mut simulation = ClientSimulationSystem::new();
+    simulation.track_body(SpatialBodyId::LocalPlayer(guid));
+    for i in 0..60 {
+        let _ = simulation.tick(
+            Instant::now(),
+            Duration::from_millis(25),
+            &mut world,
+            &mut movement,
+        );
+        if i == 19 {
+            let p = world.local_player_runtime_pose().unwrap();
+            assert!(world.player.is_airborne && world.player.vertical_velocity < 0.0);
+            assert!((p.coords.z - 83.8).abs() < 0.2);
+            assert!((p.coords.x - 85.0).abs() < 0.1);
+        }
+    }
+    assert!(!world.player.is_airborne);
+    assert!((world.local_player_runtime_pose().unwrap().coords.z - 80.0).abs() < 0.02);
+}
+
 /// Test 2: Verify ledge step-off fall, acceleration, and settle-land touchdown.
 /// When an autonomous character steps off a 5-meter cliff/ledge, they must enter
 /// an airborne fall, accelerate downwards under gravity, land on the lower terrain,

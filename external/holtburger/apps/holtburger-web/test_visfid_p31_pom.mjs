@@ -38,6 +38,7 @@ function check(name, ok, detail) {
 // This used to be a THREE_PATH-env-only lookup that exit-0'd when unset, so the
 // invocation in this file's own header asserted nothing. See F2.
 import { locateThree, requireThree } from "./harness/lib/locate_three.mjs";
+import { patchRetailLightPars } from "./scene3d/light_loops.js";
 
 const threePath = locateThree();
 const THREE = await requireThree("Phase 3.1 POM ESM test");
@@ -71,6 +72,7 @@ const matsStubbed =
     "const aoMapIntensityValue = () => 0.6;\n" +
     "const getQuality = () => null;\n" +
     "const materialBakeEnabled = () => false;\n" +
+    "const packedTexchanEnabled = () => true;\n" +
     "const SuiteAssetSource = class {};\n" +
     "const loadTexchanManifest = () => null;\n" +
     "const bc7Available = () => false;\n" +
@@ -80,11 +82,12 @@ const matsStubbed =
 
 const matsFactory = new Function(
     "THREE",
+    "patchRetailLightPars",
     matsStubbed +
         "\n; return { MaterialCache, SURFACE_TYPE, SURFACE_CATEGORY, installPomShaderPatch };"
 );
 const { MaterialCache, SURFACE_TYPE, SURFACE_CATEGORY, installPomShaderPatch } =
-    matsFactory(THREE);
+    matsFactory(THREE, patchRetailLightPars);
 
 // ---- Stage 1: pomEnabled=false → no patch (low/mid preset) ----
 function makeStubTex(name) {

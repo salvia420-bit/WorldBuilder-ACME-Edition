@@ -10,7 +10,7 @@
 
 import {
   visualEnabled, parseDescriptorsJsonl, setVfxCatalog, _resetVfxCatalog,
-  vfxDescriptorFor, hasWindBend, descriptorMechs,
+  vfxDescriptorFor, hasWindBend, descriptorMechs, windResponds, windRespondsGpu,
 } from "./scene3d/vfx_catalog.js";
 import { treeWindEnabled, isTreeDid, _resetTreeWindFlags } from "./scene3d/tree_wind.js";
 
@@ -100,6 +100,40 @@ globalThis.window = { location: { search: "?treeWind=on&visual=off" } }; _resetT
 check("?treeWind=on (visual off): isWind uses the hardcoded allowlist (isTreeDid)",
   placements.filter(isWind).map((p) => p.modelId).join() === String(0x02001063));
 
+clearWindow();
+const pollen = { source: "classifier", archetype: "foliage-pollen", components: [{ name: "particle.foliagePollen" }],
+  signals: { category: "Scenery", maxDimension: 5, partCount: 2 } };
+const canopy = { source: "classifier-low", archetype: "trunk-canopy", components: ["deformation.windBend"] };
+const reviewed = parseDescriptorsJsonl([
+  { ...pollen, did: "0x02000248" }, // Arwic wall
+  { ...pollen, did: "0x020003c7" }, // Holtburg column
+  { ...canopy, did: "0x02000a7e" }, // gate
+  { ...pollen, did: "0x02001294" }, // shrub
+  { ...pollen, did: "0x020007a4" },
+  { ...canopy, did: "0x02000c67" }, // large pine
+  { ...pollen, did: "0x02100248" }, // different setup with the same low bits
+  { ...pollen, did: "0x02000429", source: "allowlist" },
+  { ...pollen, did: "0x020001ec", components: ["particle.foliagePollen", "deformation.windSwayGpu"] },
+  { ...canopy, did: "0x02000222", modifiers: ["leaves"] },
+  { ...canopy, did: "0x02000224", sidecars: { wind: "custom" } },
+  { ...pollen, did: "0x020003c8", components: ["particle.gemSparkle"] },
+].map(o => JSON.stringify(o)).join("\n"));
+setVfxCatalog(reviewed);
+for (const id of [0x02000248, 0x020003c7, 0x02000a7e]) {
+  const d = vfxDescriptorFor(id);
+  check(`rigid setup ${id.toString(16)} stays in the raw catalog`, reviewed.has(id));
+  check(`rigid setup ${id.toString(16)} gets neither pollen nor CPU/GPU sway`,
+    d === null && descriptorMechs(d).size === 0 && !windResponds(d) && !windRespondsGpu(d, id));
+}
+for (const id of [0x02001294, 0x02000c67, 0x02100248, 0x02000429, 0x020001ec, 0x02000222, 0x02000224, 0x020003c8]) {
+  check(`preserve foliage and authored effects on ${id.toString(16)}`,
+    reviewed.has(id) && vfxDescriptorFor(id) === reviewed.get(id));
+}
+for (const id of [0x02001294, 0x020007a4]) {
+  const d = vfxDescriptorFor(id);
+  check(`shrub ${id.toString(16)} keeps both pollen and GPU wind`,
+    descriptorMechs(d).has("particle") && windRespondsGpu(d, id));
+}
 clearWindow();
 console.log(`\nVFX catalog + router: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

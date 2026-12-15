@@ -78,9 +78,14 @@ import {
 import { RadarScopeHud } from "./radar_scope.js";
 import {
   ECONOMY_KIND_TO_WCID,
+  ECONOMY_UNIT_SPECS,
+  CIVIC_WCID,
+  TOWN_FLOORS,
   resolveEconomyWcid,
 } from "./economy_specs.js";
+import { setGroundFloor } from "../grass_interior_mask.js";
 import { createEconomyHud } from "./economy_hud.js";
+import { townAtFixture, townName } from "./town_registry.js";
 
 export { vehicleAudioEnabled };
 export const CAP_OBSERVE = 0x1;
@@ -496,9 +501,25 @@ export function installVehicles(deps = {}) {
     orders: new Map(),
     lastUpdatedAt: 0,
   };
-  const economyHud = createEconomyHud({ document: win.document });
+  let economyDismissed = false;
+  const economyHud = createEconomyHud({
+    document: win.document, snapshot: economySnapshot,
+    onHide() { economyDismissed = true; },
+  });
+  // Map.set leaves an existing key in its old position. The HUD shows
+  // the latest report, including updates to an existing order or truck.
+  function rememberReport(records, key, value) {
+    records.delete(key);
+    records.set(key, value);
+    economyState.lastUpdatedAt = nowSec();
+  }
+  // Stay focused on a requested town through other towns' broadcasts and
+  // out-of-order replies. A late reply may fill the cache after dismissal.
+  let townFocus = null;
   function economySnapshot() {
     return {
+      focusTownId: townFocus?.id,
+      townRequest: townFocus?.status,
       towns: [...economyState.towns.values()],
       siegeEvents: economyState.siegeEvents.slice(),
       surveys: [...economyState.surveys.values()],
@@ -509,9 +530,25 @@ export function installVehicles(deps = {}) {
     };
   }
   function refreshEconomyHud(autoShow = false) {
-    const snap = economySnapshot();
-    if (autoShow && !economyHud.isVisible()) economyHud.show(snap);
-    else economyHud.update(snap);
+    if (economyHud.isVisible()) economyHud.update(economySnapshot());
+    else if (autoShow && !economyDismissed) economyHud.show();
+  }
+  function inspectTown(id) {
+    if (disposed || !(caps.granted & CAP_OBSERVE) || !Number.isInteger(id) || !townName(id)) return false;
+    const now = nowSec();
+    if (townFocus?.id === id && now - townFocus.at < 1) {
+      economyHud.show(economySnapshot());
+      return true;
+    }
+    const h = sh();
+    if (typeof h?.economySiegeAction !== "function") return false;
+    try {
+      // ACE GameActionVehicle action 0 is a read-only town query.
+      h.economySiegeAction(id, 0, 0, 0, 0, 0);
+    } catch (_) { return false; }
+    townFocus = { id, at: now, status: "pending" };
+    economyHud.show();
+    return true;
   }
   function toU64BigInt(v) {
     if (typeof v === "bigint") return v < 0n ? 0n : v;
@@ -543,6 +580,20 @@ export function installVehicles(deps = {}) {
     ...Object.fromEntries(Object.entries(ECONOMY_KIND_TO_WCID).filter(([k]) => Number(k) >= 38)),
   });
 
+  function syncTownFloor(entry) {
+    const size = TOWN_FLOORS[entry.wcid];
+    if (!size) return;
+    // Terrain streams separately from actors. Cache successful fits in the
+    // model and retry an unavailable tile at most twice a second.
+    if (entry.model.fitGround && !(entry.floorRetryAt > nowSec())) {
+      entry.floorRetryAt = entry.model.fitGround(ground) ? 0 : nowSec() + 0.5;
+    }
+    // The anchor can remain unchanged when the first terrain tile arrives.
+    // Register a flat mask until the current pose has a fitted surface.
+    setGroundFloor(live.worldRoot, entry.guid, entry.model.root, ...size,
+      entry.wcid === CIVIC_WCID.TownControlNode, entry.floorRetryAt ? null : entry.model.floorRange);
+  }
+
   function ensureDeployableEntry(guid, kindOrWcid, initialFlags = 0) {
     if (!THREE || !live?.worldRoot) return null;
     const g = guid >>> 0;
@@ -550,6 +601,7 @@ export function installVehicles(deps = {}) {
     const wcid = kindOrWcid >= 4000000 ? kindOrWcid : (KIND_TO_WCID[kindOrWcid] || (kindOrWcid === 1 ? 4000002 : 0));
     if (!wcid) return null;
     if (entry && entry.wcid !== wcid) {
+      if (TOWN_FLOORS[entry.wcid]) setGroundFloor(live.worldRoot, g, null);
       try { if (entry.model?.root?.parent) entry.model.root.parent.remove(entry.model.root); entry.model?.dispose?.(); } catch (_) {}
       deployables.delete(g);
       entry = null;
@@ -590,6 +642,7 @@ export function installVehicles(deps = {}) {
     const entry = deployables.get(g);
     try { deployableAudio?.stopGeneratorHum?.(g); } catch (_) {}
     if (!entry) return;
+    if (TOWN_FLOORS[entry.wcid]) setGroundFloor(live.worldRoot, g, null);
     try { if (entry.model?.root?.parent) entry.model.root.parent.remove(entry.model.root); entry.model?.dispose?.(); } catch (_) {}
     if (entry.standInHidden) {
       try { em()?.setFilmHidden?.(g, false); } catch (_) {}
@@ -1583,6 +1636,7 @@ export function installVehicles(deps = {}) {
       }
     }
     for (const entry of deployables.values()) {
+      if (entry.floorRetryAt && entry.floorRetryAt <= simT) syncTownFloor(entry);
       const inEm = em()?.entityMap?.get(entry.guid);
       if (inEm) {
         entry.seenInEm = true;
@@ -1592,6 +1646,13 @@ export function installVehicles(deps = {}) {
       }
       const st = entry.last || {};
       const isStowed = Boolean((st.onlineFlags ?? 0) & 0x10);
+      if (entry.model.setSightline) {
+        const cs = live.cameraSwitcher;
+        const onFoot = !pilot && !passenger && !fall && !live.filmViewer &&
+          (cs?.mode === "follow" || cs?.mode === "topDown");
+        const player = onFoot ? em()?.entityMap?.get(localGuid())?.root?.position : null;
+        entry.model.setSightline(player, cs?.activeCamera?.position);
+      }
       if (entry.wcid === 4000002) {
         if (!isStowed) hasActiveAirRadar = true;
       } else if (entry.wcid === DEPLOYABLE_WCID.GroundRadar) {
@@ -1611,6 +1672,7 @@ export function installVehicles(deps = {}) {
             fuelSecondsRemaining: st.fuelSec ?? st.fuelSecondsRemaining ?? 0,
             online: st.onlineFlags !== undefined ? Boolean(st.onlineFlags & 1) : Boolean(st.online),
             capacitorJoules: st.energyJoules ?? st.capacitorJoules ?? 0,
+            capacityJoules: st.energyCapacity ?? st.capacityJoules,
             deployElevation: st.elevation ?? st.deployElevation,
             riseTimeSec: st.riseTimeSec,
             yawRad: st.yaw ?? st.yawRad,
@@ -1619,7 +1681,7 @@ export function installVehicles(deps = {}) {
             ammoCount: st.ammo ?? st.ammoCount,
             recoilSec: st.recoilSec ?? 0,
             powerWatts: st.powerWatts,
-            bufferJoules: st.bufferJoules,
+            bufferJoules: st.bufferJoules ?? st.energyJoules,
             progressPct: st.progressPct,
             recipeId: st.recipeId,
             status: st.status,
@@ -1708,6 +1770,7 @@ export function installVehicles(deps = {}) {
     promptText = null;
     try { osd.prompt(null); osd.hide(); } catch (_) {}
     economyState.towns.clear();
+    townFocus = null;
     economyState.siegeEvents.length = 0;
     economyState.surveys.clear();
     economyState.facilities.clear();
@@ -1715,6 +1778,7 @@ export function installVehicles(deps = {}) {
     economyState.orders.clear();
     economyState.lastUpdatedAt = 0;
     try { economyHud.hide(); } catch (_) {}
+    economyDismissed = false;
     latestAirContacts = [];
     latestGroundContacts = [];
     try {
@@ -2282,8 +2346,15 @@ export function installVehicles(deps = {}) {
           flashPrompt(msg, 2600);
         } else if (m.kind === 25) { // palletJackEvent
           const code = Number.isFinite(m.aux) ? (m.aux >>> 0) : 0;
-          const msg = m.reason || PALLET_JACK_EVENT_REASONS[code] || PALLET_JACK_EVENT_REASONS[0];
-          flashPrompt(msg, 2200);
+          // On foot ACE echoes the deployable GUID in vehicle. Let the
+          // state update show the next action without covering it with a
+          // generic jack confirmation. Always keep refusal details.
+          const stowAck = !code && !m.reason && m.value === PALLET_JACK_ACTION.ToggleDeployableStow &&
+            deployables.has(m.vehicle >>> 0);
+          if (!stowAck) {
+            const msg = m.reason || PALLET_JACK_EVENT_REASONS[code] || PALLET_JACK_EVENT_REASONS[0];
+            flashPrompt(msg, 2200);
+          }
         } else if (m.kind === 2) { // aircraft landed
           try {
             const p0 = Number.isFinite(m.cell) && m.cell ? FM.toGlobal(m.cell, m.x, m.y, m.z) : (v?.last ? stateFromMsg(v.last) : null);
@@ -2431,7 +2502,13 @@ export function installVehicles(deps = {}) {
         if (entry) {
           entry.model.root.position.set(wx, wy, wz);
           if (Number.isFinite(m.heading)) entry.model.root.rotation.z = -m.heading;
-          entry.last = m;
+          syncTownFloor(entry);
+          // A deployment update carries the current charge, but no recipe
+          // or progress. Keep those from the matching facility report.
+          const report = economyState.facilities.get(dGuid);
+          entry.last = report && report.kind === m.kind
+            ? { ...report, ...m, bufferJoules: m.energyJoules ?? report.bufferJoules }
+            : m;
           const tNow = nowSec();
           entry.lastSeenAt = tNow;
           entry.lastMsgAt = tNow;
@@ -2706,9 +2783,10 @@ export function installVehicles(deps = {}) {
       }
       case "economy_town_state": {
         const tid = (m.townId ?? 0) >>> 0;
-        economyState.towns.set(tid, { ...m, townId: tid });
-        economyState.lastUpdatedAt = nowSec();
-        refreshEconomyHud(true);
+        // Keep the most recently received town last for the unfocused HUD.
+        rememberReport(economyState.towns, tid, { ...m, townId: tid });
+        if (townFocus?.id === tid) townFocus.status = "ready";
+        refreshEconomyHud(!townFocus);
         break;
       }
       case "economy_siege_event": {
@@ -2728,30 +2806,18 @@ export function installVehicles(deps = {}) {
       }
       case "industry_survey_result": {
         const key = String(m.depositId ?? 0);
-        economyState.surveys.set(key, { ...m });
-        economyState.lastUpdatedAt = nowSec();
+        rememberReport(economyState.surveys, key, { ...m });
         refreshEconomyHud(true);
         break;
       }
       case "industry_facility_state": {
         const fGuid = (m.facilityGuid ?? 0) >>> 0;
-        economyState.facilities.set(fGuid, { ...m, facilityGuid: fGuid });
-        economyState.lastUpdatedAt = nowSec();
+        rememberReport(economyState.facilities, fGuid, { ...m, facilityGuid: fGuid });
         const dEntry = deployables.get(fGuid);
-        if (dEntry) {
-          dEntry.last = { ...(dEntry.last || {}), ...m };
-          try {
-            dEntry.model?.update?.({
-              simTimeSec: nowSec(),
-              online: Boolean((m.onlineFlags ?? 0) & 1),
-              onlineFlags: m.onlineFlags ?? 0,
-              powerWatts: m.powerWatts ?? 0,
-              bufferJoules: m.bufferJoules ?? 0,
-              progressPct: m.progressPct ?? 0,
-              recipeId: m.recipeId ?? 0,
-              status: m.status ?? 0,
-            });
-          } catch (_) {}
+        if (dEntry && ECONOMY_UNIT_SPECS[dEntry.wcid]?.kind === m.kind) {
+          // tickDeployables runs after the inbox drains. Apply the newest
+          // reading once, even if both message types arrived in this frame.
+          dEntry.last = { ...dEntry.last, ...m, energyJoules: m.bufferJoules ?? dEntry.last?.energyJoules };
         }
         refreshEconomyHud(true);
         break;
@@ -2766,8 +2832,7 @@ export function installVehicles(deps = {}) {
         const [wx, wy, wz] = cell
           ? FM.toGlobal(cell, posArr[0] ?? 0, posArr[1] ?? 0, posArr[2] ?? 0)
           : [posArr[0] ?? 0, posArr[1] ?? 0, posArr[2] ?? 0];
-        economyState.convoys.set(key, { ...m, worldPos: [wx, wy, wz] });
-        economyState.lastUpdatedAt = nowSec();
+        rememberReport(economyState.convoys, key, { ...m, worldPos: [wx, wy, wz] });
         if ((m.vehicleClass | 0) === PORT_VEHICLE_CLASS.ContainerShipFeeder) {
           try { shipManager?.syncFromConvoyState?.(m, [wx, wy, wz]); } catch (_) {}
         }
@@ -2776,8 +2841,7 @@ export function installVehicles(deps = {}) {
       }
       case "economy_monarch_order_state": {
         const key = String(m.orderId ?? 0);
-        economyState.orders.set(key, { ...m });
-        economyState.lastUpdatedAt = nowSec();
+        rememberReport(economyState.orders, key, { ...m });
         refreshEconomyHud(true);
         break;
       }
@@ -4629,17 +4693,87 @@ export function installVehicles(deps = {}) {
     return best;
   }
 
+  // ACE rejects the pallet-jack stow action for stationary equipment.
+  // Older local fixtures can omit the wire pallet size.
+  function fixedFacility(entry) {
+    const spec = ECONOMY_UNIT_SPECS[entry?.wcid];
+    if (!spec) return null;
+    if (spec.category === "industry" || entry.wcid === CIVIC_WCID.TownMint ||
+        entry.wcid === CIVIC_WCID.TownWorkshop || entry.last?.palletSize === 0) return spec;
+    return null;
+  }
+
+  function facilityPrompt(spec, state) {
+    const parts = [spec.name];
+    const capacity = Number.isFinite(state.energyCapacity) && state.energyCapacity > 0
+      ? state.energyCapacity : spec.capacityJoules;
+    if (capacity) {
+      const joules = state.bufferJoules ?? state.energyJoules;
+      if (Number.isFinite(joules)) {
+        const stored = Math.max(0, Math.min(capacity, joules));
+        // Each lit segment is a completed fifth. Keep the readout on
+        // the same side of the threshold, especially just before full.
+        const pct = Math.floor(stored * 100 / capacity);
+        const percent = stored > 0 && pct === 0 ? "<1" : pct;
+        // A grid can stop when the next tick would exceed the remaining
+        // charge. Preserve that small balance instead of rounding it away.
+        const amount = stored > 0 && stored < 100000
+          ? `${+(stored / 1000).toFixed(2)} kJ` : `${Math.floor(stored / 10000) / 100} MJ`;
+        parts.push(`${percent}% charged`, `${amount} stored`);
+      } else {
+        parts.push("Charge unavailable");
+      }
+    } else if (spec.powerKw && Number.isFinite(state.powerWatts)) {
+      const kw = +(Math.abs(state.powerWatts) / 1000).toFixed(2);
+      parts.push(`${kw} kW ${spec.powerKw > 0 ? "output" : "demand"}`);
+      if (spec.powerKw > 0 && Number.isFinite(state.fuelSec)) {
+        const fuel = Math.max(0, state.fuelSec);
+        if (fuel >= 60) parts.push(`${Math.floor(fuel / 60)} min of fuel`);
+        else if (fuel > 0) parts.push(`${Math.ceil(fuel)} s of fuel`);
+        else if (!kw) parts.push("Out of fuel");
+      }
+    }
+    if (state.onlineFlags === 0) parts.push("Offline");
+    else if (spec.powerKw < 0 && Number.isFinite(state.onlineFlags) &&
+             !(state.onlineFlags & 1)) parts.push("No power");
+    if (state.progressPct > 0 && state.progressPct <= 100) parts.push(`${Math.round(state.progressPct)}% complete`);
+    return parts.join(" · ");
+  }
+
+  function townFor(entry) {
+    if (!TOWN_FLOORS[entry?.wcid]) return null;
+    return townAtFixture(entry.last?.cell, em()?.entityMap?.get(entry.guid)?.meta?.name);
+  }
+
+  function toggleTown(town) {
+    if (townFocus?.id === town.id && economyHud.isVisible()) economyHud.hide();
+    else if (!inspectTown(town.id)) flashPrompt("Town status unavailable", 2000);
+  }
+
+  function onTownClick(ev) {
+    ev.stopPropagation?.();
+    if (disposed || pilot || passenger || fall || handoff || palletJackController?.isActive?.()) return;
+    if (inOpenModal(ev, win.document, win) || !(caps.granted & CAP_OBSERVE)) return;
+    const town = townFor(nearestGroundDeployable());
+    if (town) toggleTown(town);
+  }
+
   function tickPrompt() {
+    if (townFocus?.status === "pending" && nowSec() - townFocus.at >= 5) {
+      townFocus.status = "timeout";
+      refreshEconomyHud();
+    }
     if (promptTimer) return; // a transient prompt is showing
     // never while falling / in the bail hand-off / walking a pallet jack
-    if (pilot || passenger || fall || handoff || palletJackController?.isActive?.() || caps.granted === null || !(caps.granted & CAP_PILOT)) {
+    const canPilot = Boolean(caps.granted & CAP_PILOT);
+    if (pilot || passenger || fall || handoff || palletJackController?.isActive?.() || !(caps.granted & (CAP_PILOT | CAP_OBSERVE))) {
       if (promptVehicle || promptText) { promptVehicle = null; promptText = null; osd.prompt(null); }
       return;
     }
-    const v = nearestBoardable();
-    const pj = nearestPalletJack(3.0);
-    const sl = nearestSidelifter(12.0);
-    const cont = nearestGroundedContainer(4.0);
+    const v = canPilot ? nearestBoardable() : null;
+    const pj = canPilot ? nearestPalletJack(3.0) : null;
+    const sl = canPilot ? nearestSidelifter(12.0) : null;
+    const cont = canPilot ? nearestGroundedContainer(4.0) : null;
     const dep = nearestGroundDeployable(3.5);
 
     const parts = [];
@@ -4667,9 +4801,22 @@ export function installVehicles(deps = {}) {
       const isOpen = cont.currentDoorProgress >= 0.5;
       parts.push(`[E] ${isOpen ? "Close" : "Open"} Container Doors`);
     }
-    if (dep) {
-      const stowed = Boolean((dep.last?.onlineFlags ?? 0) & 0x10);
-      parts.push(`[R] ${stowed ? "Unstow" : "Stow"} Deployable`);
+    if (TOWN_FLOORS[dep?.wcid]) {
+      const town = townFor(dep);
+      if (town && (caps.granted & CAP_OBSERVE)) {
+        const open = townFocus?.id === town.id && economyHud.isVisible();
+        parts.push(open ? "[R] Close town status" : `[R] Inspect ${town.name}`);
+      }
+    } else if (dep) {
+      const spec = fixedFacility(dep);
+      if (spec) {
+        parts.push(facilityPrompt(spec, dep.last ?? {}));
+      } else if (canPilot) {
+        const stowed = Boolean((dep.last?.onlineFlags ?? 0) & 0x10);
+        const unit = ECONOMY_UNIT_SPECS[dep.wcid];
+        const label = unit && !stowed ? facilityPrompt(unit, dep.last ?? {}) : unit?.name ?? "Deployable";
+        parts.push(`[R] ${stowed ? "Unstow" : "Stow"} ${label}`);
+      }
     }
 
     const text = parts.length > 0 ? parts.join(" | ") : null;
@@ -4684,14 +4831,30 @@ export function installVehicles(deps = {}) {
     if (v !== promptVehicle || text !== promptText) {
       promptVehicle = v;
       promptText = text;
-      osd.prompt(text);
+      const townOnly = parts.length === 1 && TOWN_FLOORS[dep?.wcid] && (caps.granted & CAP_OBSERVE) && townFor(dep);
+      osd.prompt(text, townOnly ? onTownClick : null);
     }
   }
 
   const onLogisticsKeyDown = (ev) => {
     if (!ev || ev.repeat || ev.ctrlKey || ev.altKey || ev.metaKey) return;
     if (isTypingTarget(ev, win.document) || inOpenModal(ev, win.document, win)) return;
+    if (ev.code === "Escape" && economyHud.isVisible()) {
+      ev.preventDefault?.();
+      ev.stopImmediatePropagation?.();
+      economyHud.hide();
+      return;
+    }
     if (pilot || passenger || fall || handoff || palletJackController?.isActive?.()) return;
+    const dep = ev.code === "KeyR" ? nearestGroundDeployable(3.5) : null;
+    if (TOWN_FLOORS[dep?.wcid]) {
+      const town = townFor(dep);
+      if (!town || !(caps.granted & CAP_OBSERVE)) return;
+      ev.preventDefault?.();
+      ev.stopImmediatePropagation?.();
+      toggleTown(town);
+      return;
+    }
     if (caps.granted !== null && !(caps.granted & CAP_PILOT)) return;
 
     const code = ev.code;
@@ -4764,8 +4927,7 @@ export function installVehicles(deps = {}) {
     }
 
     if (code === "KeyR") {
-      const dep = nearestGroundDeployable(3.5);
-      if (!dep) return;
+      if (!dep || fixedFacility(dep)) return;
       ev.preventDefault?.();
       ev.stopImmediatePropagation?.();
       try { live.audioManager?.notifyUserGesture?.(); } catch (_) {}
@@ -4962,6 +5124,7 @@ export function installVehicles(deps = {}) {
         entry.localOnly = true;
         entry.model.root.position.set(worldPos[0], worldPos[1], worldPos[2]);
         entry.model.root.rotation.z = -heading;
+        syncTownFloor(entry);
         entry.last = { ...state };
         return entry;
       },
@@ -5438,6 +5601,7 @@ export function installVehicles(deps = {}) {
       orders: () => [...economyState.orders.values()],
       state: () => economySnapshot(),
       hud: economyHud,
+      inspectTown,
       siegeAction(opts) {
         try {
           if (!opts || typeof opts !== "object" || Array.isArray(opts)) return false;

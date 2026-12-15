@@ -32,6 +32,7 @@
 // mounts a new HUD root gets scaled for free by following the
 // `#hb-*` id convention.
 
+import { DEFAULT_ORB_SCALE, orbScale } from "./hud_preferences.js";
 import { installHudBisect } from "./hud_diet.js";
 
 const LS_KEY = "hb.hudScale.v1";
@@ -92,6 +93,9 @@ export function computeAutoScale(viewportHeight) {
 const MIN_HUD_W = 1024;
 const MIN_HUD_H = 640;
 const MIN_SCALE = 0.6;
+// The minimized bar and weather buttons occupy x=4..24 and x=28..48.
+export const STATUS_DOCK_LEFT = 56;
+const STATUS_DOCK_END = STATUS_DOCK_LEFT + 162; // seven icons including Log off
 
 /** Effective scale for a viewport + user multiplier (pure, exported for tests). */
 export function computeEffectiveScale(viewportWidth, viewportHeight, mult = 1) {
@@ -108,6 +112,25 @@ function computeScale() {
   const w = typeof window !== "undefined" ? window.innerWidth : 1280;
   const h = typeof window !== "undefined" ? window.innerHeight : BASE_HEIGHT;
   return computeEffectiveScale(w, h, _mult);
+}
+
+/** Default docks in unzoomed HUD pixels. Stored positions still win via
+ *  inline styles. Narrow windows can hit MIN_SCALE well before everything
+ *  fits in its usual place, especially a portrait phone. */
+export function computeHudDocks(width, requestedScale = DEFAULT_ORB_SCALE) {
+  // Keep the three 196px vitals together, clear of the 120px radar.
+  const pitch = requestedScale === DEFAULT_ORB_SCALE ? 141 : Math.ceil(196 * requestedScale);
+  const step = Math.max(1, Math.min(pitch, Math.floor((width - 144) / 3)));
+  const scale = step < pitch ? step / 196 : requestedScale;
+  const left = Math.max(8, Math.min(260, Math.floor(width - 136 - step * 3)));
+  const top = left < STATUS_DOCK_END + 8 ? 40 : 6; // second row below the status strip
+  // Chat needs 260px. Slide the 310px toolbar right before stacking.
+  const stack = width < 260 + 310 + 24;
+  return {
+    left, top, step, scale,
+    hotbarLeft: stack ? (width - 310) / 2 : Math.max(276, (width - 310) / 2),
+    chatLift: stack ? 108 : 0,
+  };
 }
 
 /** Current HUD zoom factor (1 = retail pixel size). */
@@ -153,6 +176,29 @@ export function onHudScaleChange(cb) {
   return () => _listeners.delete(cb);
 }
 
+function applyDocks(root, width) {
+  const docks = computeHudDocks(width, orbScale());
+  root.style.setProperty("--hb-vitals-left", `${docks.left}px`);
+  root.style.setProperty("--hb-vitals-top", `${docks.top}px`);
+  root.style.setProperty("--hb-vitals-step", `${docks.step}px`);
+  root.style.setProperty("--hb-vitals-scale", String(docks.scale));
+  // Between the status strip and radar on narrow screens, beside the
+  // radar on desktop. When the vitals occupy that gap, use the space
+  // below the strip. The ship and flight instruments use the bottom row.
+  const meterUnderStrip = docks.top === 6 && (width < MIN_HUD_W || docks.left + 3 * docks.step > width - 300);
+  root.style.setProperty("--hb-frame-meter-inset", meterUnderStrip ? "44px auto auto 8px" : "8px 138px auto auto");
+  root.style.setProperty("--hb-hotbar-left", `${docks.hotbarLeft}px`);
+  root.style.setProperty("--hb-chat-lift", `${docks.chatLift}px`);
+}
+
+// Update the three default docks without modifying saved drag positions
+// or forcing the rest of the HUD to re-render every label.
+export function refreshVitalDocks() {
+  if (!_installed || typeof document === "undefined") return;
+  applyDocks(document.documentElement, window.innerWidth / _scale);
+  document.dispatchEvent(new CustomEvent("hb-vitals-scale-changed"));
+}
+
 function apply() {
   const next = computeScale();
   const changed = next !== _scale;
@@ -164,6 +210,7 @@ function apply() {
   // replaces `92vw` inside a zoomed root.
   root.style.setProperty("--hb-hud-vw", `${window.innerWidth / _scale / 100}px`);
   root.style.setProperty("--hb-hud-vh", `${window.innerHeight / _scale / 100}px`);
+  applyDocks(root, window.innerWidth / _scale);
   if (!changed) return;
   for (const cb of _listeners) {
     try { cb(_scale); } catch (e) { console.error("[hud_scale] listener", e); }

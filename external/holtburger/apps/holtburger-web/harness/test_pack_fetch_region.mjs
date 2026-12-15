@@ -1,13 +1,13 @@
 // harness/test_pack_fetch_region.mjs — T12 GATE-WIRE-BOOT local battery
-// (node arm): the REAL PackFetchController booting the REAL T10 baked
-// region end-to-end — manifest → verified+pinned index → boot waves
+// (node arm): PackFetchController booting the T10 region or a complete
+// world bake end-to-end — manifest → verified+pinned index → boot waves
 // (CORE/commons/PVW/t128) → spawn ring + crossing — with hash-on-receipt
 // via node's webcrypto for every CAS object and a mock wasm namespace
 // capturing admissions.
 //
 // GATE-WIRE-BOOT criteria scored here at node/localhost scale:
 //   0 hash mismatches, 0 terminal quarantines over the battery.
-// Wire figures printed at the end are @scale:wire (T10 bounded region,
+// Wire figures printed at the end are @scale:wire (selected pack bake,
 // file-backed fetch — NOT a T3-line measurement; those arms are
 // DEFERRED-TO-BATCH per the T12 report).
 //
@@ -19,9 +19,10 @@ import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { createPackFetchController } from "../scene3d/pack_fetch_controller.js";
 
-const REGION = "/mnt/wbterminal2/reeng/T10/ci-run1";
+import { packRegion } from "./lib/asset_fixtures.mjs";
+const REGION = packRegion();
 if (!existsSync(path.join(REGION, "manifest.json"))) {
-  console.error(`FAIL: T10 baked region missing at ${REGION} — mount /mnt/wbterminal2`);
+  console.error(`FAIL: T10 baked region missing at ${REGION} — set HB_PACK_REGION to a pack bake`);
   process.exit(1);
 }
 
@@ -111,6 +112,7 @@ const report = JSON.parse(readFileSync(path.join(REGION, "pack-report.json"), "u
   ok(delta <= 12, `crossing request budget C1-class (${delta} ≤ 12)`);
   // Same hop again: everything resident → zero network (C3 shape).
   const before2 = wire.requests;
+  ctl.notePlayerLandblock(0xa8b40016); // a pose update within the same LB must retain heading history
   ctl.notePlayerLandblock(0xa9b4);
   ctl.notePlayerLandblock(0xa8b4);
   await ctl._idle();
@@ -130,7 +132,7 @@ const report = JSON.parse(readFileSync(path.join(REGION, "pack-report.json"), "u
   ok([...inserted.keys()].every((h) => known.has(h)), "every admission is index-listed");
   ok(inserted.size >= 40, `admissions pushed to the wasm seam (${inserted.size} packs)`);
 
-  console.log("\n[RESULTS] pack-fetch region battery (T10 bounded region, file-backed):");
+  console.log(`\n[RESULTS] pack-fetch region battery (file-backed, ${REGION}):`);
   console.log(`  requests@wire@boot+ring+crossing = ${wire.requests}`);
   console.log(`  bytes@wire@boot+ring+crossing    = ${wire.bytes} (${(wire.bytes / 1048576).toFixed(2)} MiB)`);
   console.log(`  verify.ok=${d.verify.ok} mismatch=${d.verify.mismatch} quarantinedTotal=${d.quarantinedTotal}`);

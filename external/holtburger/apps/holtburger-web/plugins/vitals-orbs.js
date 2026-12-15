@@ -32,12 +32,8 @@
 // block in styleText() for the design and its perf contract.
 //
 // === Selection ===
-// STRICT opt-in: `?vitalsOrbs=on` (exact match — see the url-flags
-// "the `!== off` idiom is default-ON by design" box; an opt-in must
-// never use it). When on, `plugins/vitals-hud.js` mounts a no-op via
-// the shared `isVitalsOrbsActive()` reader exported below, so exactly
-// one vitals presentation is ever in the DOM. Off = the bars, byte-
-// identical to before this plugin existed.
+// Orbs are the default. Gameplay and Config can select the classic bars.
+// Both plugins use hud_preferences.js to keep this choice in sync.
 //
 // === Provenance ===
 // Design card:  scratchpad ds-bundle/concepts/orb-b-empyrean-relief/
@@ -140,6 +136,8 @@
 // CV_SKIP_PX device px is not drawn at all. See the "?orbRender=canvas" block
 // below and docs/url-flags.md.
 
+import { DEFAULT_ORB_SCALE as DEFAULT_SCALE, bindVitalsStyle, orbScale } from "../ui/hud_preferences.js";
+export { getOrbScale, isVitalsOrbsActive, orbScale, setOrbScale, setVitalsOrbsActive } from "../ui/hud_preferences.js";
 import { attachWindowPosition, WINDOW_ID } from "../ui/ac_window_position.js";
 import { hudDietOn } from "../ui/hud_diet.js";
 
@@ -173,18 +171,20 @@ const GLARE_MS = 1150;        // one cycle of the hb-glare keyframe
 // card value. 0.72 lands a pane at ~141×121.
 const PANE_W = 196;
 const PANE_H = 168;
-const DEFAULT_SCALE = 0.72;
 const DEFAULT_HZ = 30;
 
 // Where each pane sits the first time it is ever mounted. Side by side,
 // spanning roughly the region the old combined panel occupied
 // (left 260, top 6, 445×163) so an existing session sees the badges in
 // the same place — just with the stone gone from between them.
-const DEFAULT_POS = {
-  hp:   { left: "260px", top: "6px" },
-  stam: { left: "401px", top: "6px" },
-  mana: { left: "542px", top: "6px" },
-};
+function defaultPosition(kind) {
+  const i = KINDS.indexOf(kind);
+  if (!window.__hudScale) return { left: `${260 + i * 141}px`, top: "6px" };
+  return {
+    left: `calc(var(--hb-vitals-left, 260px) + ${i} * var(--hb-vitals-step, 141px))`,
+    top: "var(--hb-vitals-top, 6px)",
+  };
+}
 // Independent m_eWindowID surrogates: one saved position per vital.
 const PANE_WINDOW_ID = {
   hp: WINDOW_ID.VITALS_ORB_HP,
@@ -193,7 +193,7 @@ const PANE_WINDOW_ID = {
 };
 
 // ── URL flags ────────────────────────────────────────────────────────
-// Exact-match reads. `vitalsOrbs` is the opt-in; `orbCaustics` and
+// Exact-match reads. `orbCaustics` and
 // `orbAnimSync` are ESCAPES from default-on sub-features, so they are the
 // flags here allowed to read an off-form for their negative.
 function urlParam(name) {
@@ -202,43 +202,6 @@ function urlParam(name) {
   } catch (_) {
     return null;
   }
-}
-
-/** Single source of truth for "are the orbs replacing the bars?".
- *  `plugins/vitals-hud.js` imports this and returns a no-op unmount
- *  when it is true — that is the whole mutual-exclusion mechanism. */
-export function isVitalsOrbsActive() {
-  // DEFAULT ON — USER 1070 SIGN-OFF 2026-08-01 (in-person vistest).
-  // `?vitalsOrbs=off` restores the classic bars (vitals-hud.js reads this
-  // same function for its no-op mount, so the exclusion stays two-sided).
-  const url = urlParam("vitalsOrbs");
-  if (url === "off" || url === "0" || url === "false" || url === "no") return false;
-  if (url === "on" || url === "1" || url === "true" || url === "yes") return true;
-  try {
-    const raw = localStorage.getItem("hb_vitals_orbs");
-    if (raw === "0" || raw === "false" || raw === "off" || raw === "no") return false;
-    if (raw === "1" || raw === "true" || raw === "on" || raw === "yes") return true;
-    const gfx = JSON.parse(localStorage.getItem("holtburger_graphics_v1") || "{}");
-    if (gfx?.extras?.vitalsOrbs === false) return false;
-    if (gfx?.extras?.vitalsOrbs === true) return true;
-  } catch (_) {}
-  return true;
-}
-
-export function setVitalsOrbsActive(active) {
-  try {
-    localStorage.setItem("hb_vitals_orbs", active ? "1" : "0");
-  } catch (_) {}
-}
-
-export function setOrbScale(scale) {
-  try {
-    localStorage.setItem("hb_orb_scale", String(scale));
-  } catch (_) {}
-}
-
-export function getOrbScale() {
-  return orbScale();
 }
 
 /** Caustics are the priciest layer (two feTurbulence + one
@@ -269,19 +232,6 @@ export function __setOrbAnimSyncForTest(v) { _animSyncFlag = v; }
 function orbHz() {
   const v = parseFloat(urlParam("orbHz") ?? "");
   return Number.isFinite(v) && v >= 5 && v <= 120 ? v : DEFAULT_HZ;
-}
-
-export function orbScale() {
-  const v = parseFloat(urlParam("orbScale") ?? "");
-  if (Number.isFinite(v) && v > 0.2 && v <= 2) return v;
-  try {
-    const raw = parseFloat(localStorage.getItem("hb_orb_scale") ?? "");
-    if (Number.isFinite(raw) && raw > 0.2 && raw <= 2) return raw;
-    const gfx = JSON.parse(localStorage.getItem("holtburger_graphics_v1") || "{}");
-    const s = parseFloat(gfx?.extras?.orbScale);
-    if (Number.isFinite(s) && s > 0.2 && s <= 2) return s;
-  } catch (_) {}
-  return DEFAULT_SCALE;
 }
 
 /** `?orbRender` — the vessel renderer. DEFAULT "canvas" (Canvas2D cores;
@@ -1284,7 +1234,7 @@ function createDriver(orbs, reducedMotion, hz, syncRoots = null) {
 //   → fracture web + glints + bloom (low HP).
 // That is the SVG vessel's paint order, layer for layer. The canvas box IS
 // the core box (registration identical to the <svg>), its backing store is
-// supersampled (W = 92 x orbScale x HUD zoom x DPR x cvSupersample()). PRE-
+// device sized (W = 92 x orbScale x HUD zoom x DPR x cvSupersample()). PRE-
 // BAKED once per backing size (re-baked on resize / hb-hud-scale-changed / a
 // DPR change, only if the size changed): the glass plate and the
 // caustics (drawn from the SAME 240 px bitmaps the SVG path bakes from
@@ -1323,15 +1273,11 @@ function createDriver(orbs, reducedMotion, hz, syncRoots = null) {
 //     sampled the same way.
 const CV_SKIP_PX = 0.125;
 const CV_SKIP_A = 1 / 255;
-// Backing-store supersampling (canvas px per device px). The canvas is drawn
-// into the core's device rect, which sits at a fractional position, so the
-// compositor resamples it once (bilinear). At 1x that adds a ~1 px tent on
-// top of the content's own antialiasing (sigma ~0.5 px: thin strokes read
-// thinner and paler than the SVG's); at 2x (1.5x on DPR >= 1.5 screens,
-// whose device px are already small) the total is about the SVG's own
-// antialiasing footprint (sigma ~0.25-0.33 vs ~0.29). Cost: 4x (2.25x) the
-// raster area of a 1x canvas.
-function cvSupersample(dpr) { return dpr >= 1.5 ? 1.5 : 2; }
+// Match the device grid on low-density screens. A double-sized canvas at
+// DPR 1 costs four times the raster area and the compositor's resampling
+// shifts the heartbeat's fine fracture strokes against the SVG reference.
+// Keep the denser backing used by the high-DPI glass and caustic layers.
+function cvSupersample(dpr) { return dpr >= 1.5 ? 1.5 : 1; }
 const CV_TAU = Math.PI * 2;
 const DEG = Math.PI / 180;
 
@@ -1599,7 +1545,7 @@ function svgBitmap(url, w, h = w) {
 // drawn live. The crack web is the one baked layer the SVG vessel draws as
 // LIVE VECTORS (glass and caustics are 240 px bitmaps there too), so it is
 // rasterized ON THE CANVAS'S OWN PIXEL GRID: intrinsic size = the canvas
-// (W x H, supersampled), viewBox = the 0..120 user space. The browser's SVG
+// (W x H, canvas pixels), viewBox = the 0..120 user space. The browser's SVG
 // engine draws every stroke, the #hbRefract displacement included, at the
 // canvas's scale and the result is blitted 1:1. (2026-10-31 look review: a
 // 240 px bake scaled down 1.8x / 3.6x blurred the cracks; the web is a
@@ -1801,10 +1747,7 @@ function createCanvasVessel(kind, canvas, pane, opts = {}) {
   // left/top drifted 0.3-0.7 device px, because Blink pixel-snaps a canvas's
   // box in the pane's LOCAL, pre-scale space; every crack read thinner and
   // paler. Do not re-add sub-pixel CSS offsets.)
-  // SHARPNESS: that rect sits at a fractional device position, so the bitmap
-  // is always resampled once; the backing store is SUPERSAMPLED (see
-  // cvSupersample) so that resample costs about what the SVG's own
-  // antialiasing does. Size = the core's device width (the pane's rect width
+  // Size = the core's device width (the pane's rect width
   // carries orbScale, the HUD zoom and the DPR) x the factor. Read only on a
   // size invalidation (resize / HUD zoom / DPR change).
   function measure() {
@@ -2191,7 +2134,8 @@ function buildPane(kind, canvasMode = false) {
   // its 300 px guess, which drags a saved position left by up to ~160 px
   // on every reload. (Caught by the persistence test: 829 -> 800.)
   const scale = orbScale();
-  if (scale !== DEFAULT_SCALE) pane.style.setProperty("--hbo-scale", String(scale));
+  if (window.__hudScale) pane.style.setProperty("--hbo-scale", "var(--hb-vitals-scale, 0.72)");
+  else if (scale !== DEFAULT_SCALE) pane.style.setProperty("--hbo-scale", String(scale));
   pane.innerHTML = HERALDRY[kind]
     + `<div class="hbo-core">${canvasMode ? orbCanvasMarkup(kind) : orbSvg(kind)}</div>`
     + `<div class="orb-read" style="--hbo-read:var(--hb-orb-read-${kind})">`
@@ -2370,6 +2314,7 @@ function installHitGate(paneList) {
   document.addEventListener("pointercancel", onUp, true);
   window.addEventListener("resize", onResize);
   document.addEventListener("hb-hud-scale-changed", onResize);
+  document.addEventListener("hb-vitals-scale-changed", onResize);
 
   // Exposed for the headless tests: "is (x, y) over art?" without a
   // synthetic pointer event.
@@ -2382,6 +2327,7 @@ function installHitGate(paneList) {
     document.removeEventListener("pointercancel", onUp, true);
     window.removeEventListener("resize", onResize);
     document.removeEventListener("hb-hud-scale-changed", onResize);
+    document.removeEventListener("hb-vitals-scale-changed", onResize);
     installHitGate.probe = null;
   };
 }
@@ -2592,14 +2538,14 @@ export const manifest = {
   icon: "🔮",
   iconHidden: true,
   version: "0.1.0",
-  description: "Empyrean Relief vitals orbs (?vitalsOrbs=on; replaces the bars)",
+  description: "Empyrean Relief vitals orbs",
 };
 
 export function mount(ctx) {
-  // Strict opt-in. When absent the plugin costs one URLSearchParams
-  // read and nothing else — no DOM, no styles, no rAF.
-  if (!isVitalsOrbsActive()) return () => {};
+  return bindVitalsStyle(true, () => mountOrbs(ctx));
+}
 
+function mountOrbs(ctx) {
   // R3-2 HUD diet levers (ui/hud_diet.js; default off), read once per mount.
   const dietSync = hudDietOn("orbSync");
   ensureStyles({ orbLayer: hudDietOn("orbLayer") });
@@ -2612,6 +2558,7 @@ export function mount(ctx) {
 
   const panes = {};
   const paneList = [];
+  const positions = [];
   for (const kind of KINDS) {
     const old = document.getElementById(PANE_ID[kind]);
     if (old) old.remove();
@@ -2621,11 +2568,11 @@ export function mount(ctx) {
     // lets a pointer reach it when it is over visible art, so "drag it
     // by the orb or by Asheron" works without a titlebar and without a
     // rectangle of dead space that swallows clicks meant for the world.
-    attachWindowPosition(pane, {
+    positions.push(attachWindowPosition(pane, {
       windowId: PANE_WINDOW_ID[kind],
       dragHandle: pane,
-      defaultPos: DEFAULT_POS[kind],
-    });
+      defaultPos: defaultPosition(kind),
+    }));
     pane.hidden = true;  // see buildPane: measured first, then hidden
     panes[kind] = pane;
     paneList.push(pane);
@@ -2679,9 +2626,11 @@ export function mount(ctx) {
     watchDpr();
     window.addEventListener("resize", invalidate);
     document.addEventListener("hb-hud-scale-changed", invalidate);
+    document.addEventListener("hb-vitals-scale-changed", invalidate);
     stopSizeWatch = () => {
       window.removeEventListener("resize", invalidate);
       document.removeEventListener("hb-hud-scale-changed", invalidate);
+      document.removeEventListener("hb-vitals-scale-changed", invalidate);
       try { mq?.removeEventListener?.("change", onDpr); } catch (_) {}
       for (const o of orbs) o.cv.destroy();
     };
@@ -2711,7 +2660,9 @@ export function mount(ctx) {
   let pollTimer = null;
   let unsubscribe = null;
 
+  let disposed = false;
   function tryHook() {
+    if (disposed || unsubscribe) return true;
     const client = ctx?.client ?? window.__pluginClient ?? null;
     if (!client?.events?.on || !client?.player) return false;
 
@@ -2864,6 +2815,7 @@ export function mount(ctx) {
   } catch (_) {}
 
   return () => {
+    disposed = true;
     if (pollTimer) clearInterval(pollTimer);
     if (unsubscribe) unsubscribe();
     document.removeEventListener("visibilitychange", onVisibility);
@@ -2872,6 +2824,7 @@ export function mount(ctx) {
     if (stopSizeWatch) stopSizeWatch();
     stopHitGate();
     try { delete window.__diag?.vitalsOrbs; } catch (_) {}
+    for (const position of positions) position.unregister();
     for (const p of paneList) p.remove();
     document.getElementById(DEFS_ID)?.remove();
   };

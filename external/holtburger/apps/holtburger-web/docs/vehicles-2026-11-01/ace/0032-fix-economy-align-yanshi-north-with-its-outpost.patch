@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Holtburger Contributors <holtburger@example.invalid>
+Date: Mon, 14 Dec 2026 15:34:00 +0000
+Subject: [PATCH] fix(economy) Align Yanshi North with its outpost
+
+Town 59 had an anchor in B973 but coordinates in B971, 384 m to the
+south. Restore the outpost beside its Life Stone and avoid placing the
+depot through the ruins. Check both continents against global positions,
+hydrate both fixtures and sample the end of a delivery to town 59.
+
+Install the matching holtburger-web/data/logistics_nav_graph.json.
+HB_LOGISTICS_NAV_GRAPH can point directly at that file for the server
+and the tests. No database or protocol changes are required.
+
+---
+diff --git a/Source/ACE.Server/Economy/SiegeManager.cs b/Source/ACE.Server/Economy/SiegeManager.cs
+index 2a47633..40a6f10 100644
+--- a/Source/ACE.Server/Economy/SiegeManager.cs
++++ b/Source/ACE.Server/Economy/SiegeManager.cs
+@@ -377,6 +377,7 @@ namespace ACE.Server.Economy
+                 55u => ( -3,   0,   0,  17), // Highlands Trading Post
+                 56u => (  0,   9,   9,  10), // Nanto South Camp
+                 57u => (  0,  -8, -10,   8), // Neydisa South Camp
++                59u => (  0,  -1,   5,  -9), // Yanshi North Outpost
+                 _ => (0, 0, (def.WorldX % 192.0) < 176.0 ? 8 : -8, (def.WorldY % 192.0) < 176.0 ? 8 : -8),
+             };
+         }
+diff --git a/Source/ACE.Server/Economy/TownRegistry.cs b/Source/ACE.Server/Economy/TownRegistry.cs
+index c59e1a8..48d09c1 100644
+--- a/Source/ACE.Server/Economy/TownRegistry.cs
++++ b/Source/ACE.Server/Economy/TownRegistry.cs
+@@ -115,7 +115,7 @@ namespace ACE.Server.Economy
+             New(56, "Nanto South Camp", "Dereth", 0, 0xE3370001u, 43738.1, 10694.2, 104.0, 3, TownTier.Village, "Dereth"),
+             New(57, "Neydisa South Camp", "Dereth", 0, 0x8CDD0001u, 26988.2, 42587.1, 70.7, 3, TownTier.Village, "Dereth"),
+             New(58, "Sanamar West Outpost", "Dereth", 0, 0x3ED50001u, 12082.0, 40990.8, 1.0, 3, TownTier.Village, "Dereth"),
+-            New(59, "Yanshi North Outpost", "Dereth", 0, 0xB9730001u, 35676.6, 21712.5, 22.0, 3, TownTier.Village, "Dereth"),
++            New(59, "Yanshi North Outpost", "Dereth", 0, 0xB9730001u, 35676.6, 22096.5, 40.0, 3, TownTier.Village, "Dereth"),
+             New(60, "Tou-Tou", "Dereth", 0, 0xF5590001u, 47192.6, 17168.8, 20.0, 0, TownTier.Village, "Dereth"),
+
+             // 61..101: Dericost (41 towns from dericost_towns_index.json across 6 provinces)
+diff --git a/Source/ACE.Server.Tests/Economy/PhaseAEconomyCoreTests.cs b/Source/ACE.Server.Tests/Economy/PhaseAEconomyCoreTests.cs
+index 5e3177f..247bad5 100644
+--- a/Source/ACE.Server.Tests/Economy/PhaseAEconomyCoreTests.cs
++++ b/Source/ACE.Server.Tests/Economy/PhaseAEconomyCoreTests.cs
+@@ -79,6 +79,18 @@ namespace ACE.Server.Tests.Economy
+             }
+         }
+
++        [TestMethod]
++        public void TownRegistry_GlobalCoordinatesMatchAnchorBlockAndContinent()
++        {
++            foreach (var town in TownRegistry.AllTowns)
++            {
++                var site = ACE.Server.Vehicles.Vehicle.ToPosition(town.WorldX, town.WorldY, town.WorldZ, System.Numerics.Quaternion.Identity);
++                // The bottom 15 bits select the cell inside the block. Bit 15 selects the continent.
++                Assert.AreEqual(town.AnchorLandblock >> 15, site.Cell >> 15, town.Name);
++                Assert.AreEqual(town.TownId, TownRegistry.ResolveTown(site)?.TownId, town.Name);
++            }
++        }
++
+         [TestMethod]
+         public void F2_TownRegistry_HasExact101UniqueTownsWithCorrectContinentsAndTiers()
+         {
+diff --git a/Source/ACE.Server.Tests/Economy/PhaseBSiegeGovernanceTests.cs b/Source/ACE.Server.Tests/Economy/PhaseBSiegeGovernanceTests.cs
+index c2fd3f7..640c304 100644
+--- a/Source/ACE.Server.Tests/Economy/PhaseBSiegeGovernanceTests.cs
++++ b/Source/ACE.Server.Tests/Economy/PhaseBSiegeGovernanceTests.cs
+@@ -231,6 +231,7 @@ namespace ACE.Server.Tests.Economy
+             Check(42u, 0, -30, 9, -30);  // Linvak Tukal gate
+             Check(47u, 1, 3, 10, -1);    // Merwart camp
+             Check(53u, 0, -6, 9, -8);    // Fiun Layeel and ice
++            Check(59u, 0, -1, 5, -9);    // Yanshi North Outpost ruins
+         }
+
+         [TestMethod]
+diff --git a/Source/ACE.Server.Tests/Economy/PhaseDLogisticsTests.cs b/Source/ACE.Server.Tests/Economy/PhaseDLogisticsTests.cs
+index eea81fb..0ee8fcc 100644
+--- a/Source/ACE.Server.Tests/Economy/PhaseDLogisticsTests.cs
++++ b/Source/ACE.Server.Tests/Economy/PhaseDLogisticsTests.cs
+@@ -121,6 +121,27 @@ namespace ACE.Server.Tests.Economy
+             return item;
+         }
+
++        [TestMethod]
++        public void NavGraph_DeliversToRegistrySitesIncludingYanshiNorth()
++        {
++            var nav = LogisticsNavGraph.LoadDefault();
++            foreach (var site in TownRegistry.AllTowns)
++            {
++                var town = nav.GetTown(site.TownId);
++                Assert.IsNotNull(town, site.Name);
++                Assert.AreEqual(site.AnchorLandblock, town.AnchorLandblockId, site.Name);
++                Assert.AreEqual(site.WorldX, town.X, 0.01, site.Name);
++                Assert.AreEqual(site.WorldY, town.Y, 0.01, site.Name);
++                Assert.AreEqual(site.WorldZ, town.Z, 0.01, site.Name);
++            }
++
++            var outpost = TownRegistry.GetById(59u);
++            Assert.IsTrue(nav.TryFindOverlandRoute(1u, 59u, allowFourWdLow: false, out var route));
++            var delivery = LogisticsNavGraph.SamplePoseAtDistance(route, route.TotalLengthM);
++            Assert.AreEqual(outpost.WorldX, delivery.X, 0.01);
++            Assert.AreEqual(outpost.WorldY, delivery.Y, 0.01);
++        }
++
+         [TestMethod]
+         public void F14_NavGraph_101Towns_11OuterPorts_Item2Exclusion_AndMultimodalRouting()
+         {

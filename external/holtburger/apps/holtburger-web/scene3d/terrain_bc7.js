@@ -784,11 +784,10 @@ function _makeCompressedArrayTexture(mipmaps, size, chLevels, opts = {}) {
   // height into alpha safe (terrain.js:1123 "sRGB decode never touches A").
   // NoColorSpace for nra ⇒ COMPRESSED_RGBA_BPTC_UNORM_EXT, raw vector/scalar data.
   tex.colorSpace = opts.colorSpace ?? THREE.SRGBColorSpace;
-  // Same addressing contract as the RGBA8 DataArrayTexture this replaces:
-  // ClampToEdge per layer, with the shader's atlasUvFor fract() supplying the
-  // retail 2x tiling. RepeatWrapping here would double-wrap.
-  tex.wrapS = THREE.ClampToEdgeWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
+  // Both arrays must filter across the same tile boundaries as the
+  // uncompressed paths. S and T wrapping never changes the layer.
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
   tex.magFilter = THREE.LinearFilter;
   // LEGAL ONLY BECAUSE THE CHAIN IS COMPLETE. mipmaps.length >= 2 is enforced by
   // the manifest check; with levels == 1 this line would make the texture

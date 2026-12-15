@@ -287,6 +287,74 @@ export function buildRackRow(three, config = {}, options = {}) {
   root.add(cargoGroup);
 
   const loadedSlots = new Map();
+  const cargoBatches = new Map();
+  const partMatrix = new t.Matrix4();
+
+  // Stowed pallets do not articulate. Share one model per type per row and
+  // draw repeated rigid parts in slot order. Glass still needs Three's
+  // per-object transparency sort, while additive glows can be instanced.
+  function makeCargoBatch(wcid) {
+    const source = mountStowedCargo(t, wcid, csmState);
+    const parts = [];
+    source.root.position.set(0, 0, 0);
+    source.root.rotation.set(0, 0, 0);
+    source.root.updateMatrixWorld(true);
+    const meshes = [];
+    source.root.traverseVisible(o => { if (o.isMesh) meshes.push(o); });
+    for (const o of meshes) {
+      const mat = o.material;
+      if (o.isInstancedMesh || o.isSkinnedMesh || o.morphTargetInfluences || Array.isArray(mat) ||
+          (mat.transparent && (mat.blending !== t.AdditiveBlending || mat.depthWrite))) continue;
+      const mesh = new t.InstancedMesh(o.geometry, mat, maxSlots);
+      mesh.name = `rack-cargo-${wcid}-${o.name}`;
+      mesh.castShadow = o.castShadow;
+      mesh.receiveShadow = o.receiveShadow;
+      mesh.renderOrder = o.renderOrder;
+      mesh.layers.mask = o.layers.mask;
+      mesh.count = 0;
+      cargoGroup.add(mesh);
+      parts.push({ mesh, local: o.matrixWorld.clone() });
+      o.visible = false; // vfx-lint-allow: rendered by the row's instanced mesh
+    }
+    if (parts.length === meshes.length) source.root.visible = false; // vfx-lint-allow: all parts instanced
+    const batch = { source, parts, slots: [] };
+    cargoBatches.set(wcid, batch);
+    return batch;
+  }
+
+  function writeCargoInstance(batch, entry) {
+    const i = entry.instanceIndex;
+    for (const { mesh, local } of batch.parts) {
+      partMatrix.multiplyMatrices(entry.slotGroup.matrix, local);
+      mesh.setMatrixAt(i, partMatrix);
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.count = batch.slots.length;
+      // Recompute once on demand after a burst of loads, not per inserted slot.
+      mesh.boundingBox = null;
+      mesh.boundingSphere = null;
+    }
+  }
+
+  function releaseCargo(entry) {
+    const batch = cargoBatches.get(entry.wcid);
+    const last = batch.slots.pop();
+    entry.slotGroup.removeFromParent();
+    if (!batch.slots.length) {
+      cargoBatches.delete(entry.wcid);
+      for (const { mesh } of batch.parts) {
+        mesh.removeFromParent();
+        mesh.dispose();
+      }
+      // The template owns the geometry and material of every instance.
+      batch.source.dispose();
+    } else if (last !== entry) {
+      last.instanceIndex = entry.instanceIndex;
+      batch.slots[last.instanceIndex] = last;
+      writeCargoInstance(batch, last);
+    } else {
+      for (const { mesh } of batch.parts) mesh.count = batch.slots.length;
+    }
+  }
 
   function makeSlotKey(bay, tier, side, slotInBay) {
     const sSide = doubleSided && side === 1 ? 1 : 0;
@@ -345,6 +413,10 @@ export function buildRackRow(three, config = {}, options = {}) {
   }
 
   function setCargoLodDistance(camPosOrDist) {
+    // Called every frame. Slot mutations refresh an active proxy immediately,
+    // and the matrices are row-local, so moving the camera or row cannot
+    // invalidate them. Empty rows need no world matrix or distance test.
+    if (!loadedSlots.size && !lodActive) return false;
     let dist = Infinity;
     if (typeof camPosOrDist === "number") {
       dist = camPosOrDist;
@@ -380,6 +452,7 @@ export function buildRackRow(three, config = {}, options = {}) {
     }
 
     const nextLod = Number.isFinite(dist) && dist > 120.0 && loadedSlots.size > 0;
+    if (nextLod === lodActive) return nextLod;
     lodActive = nextLod;
     if (nextLod) {
       syncLodProxyMatrices();
@@ -445,31 +518,7 @@ export function buildRackRow(three, config = {}, options = {}) {
     const key = makeSlotKey(bay, tier, sSide, slotInBay);
     const entry = loadedSlots.get(key);
     if (!entry) return false;
-    if (entry.slotGroup && entry.slotGroup.parent) {
-      entry.slotGroup.parent.remove(entry.slotGroup);
-    }
-    try {
-      if (typeof entry.model?.dispose === "function") {
-        entry.model.dispose();
-      }
-      const seenG = new Set();
-      const seenM = new Set();
-      entry.slotGroup.traverse((o) => {
-        if (o.geometry && !seenG.has(o.geometry)) {
-          seenG.add(o.geometry);
-          o.geometry.dispose();
-        }
-        if (o.material) {
-          const mats = Array.isArray(o.material) ? o.material : [o.material];
-          for (const m of mats) {
-            if (m && !seenM.has(m)) {
-              seenM.add(m);
-              m.dispose();
-            }
-          }
-        }
-      });
-    } catch (_) {}
+    releaseCargo(entry);
     loadedSlots.delete(key);
     if (lodActive && !keepLod) {
       if (loadedSlots.size === 0) {
@@ -505,13 +554,12 @@ export function buildRackRow(three, config = {}, options = {}) {
     slotGroup.position.set(lp.x, lp.y, lp.z);
     slotGroup.rotation.z = sSide === 1 ? Math.PI : 0.0;
 
-    const model = mountStowedCargo(t, nextWcid, csmState);
-    if (model?.root) {
-      model.root.position.set(0, 0, 0);
-      model.root.rotation.set(0, 0, 0);
-      slotGroup.add(model.root);
-    }
-
+    const batch = cargoBatches.get(nextWcid) ?? makeCargoBatch(nextWcid);
+    // Preserve slot-local bounds and unbatched parts for existing consumers.
+    // Three's clone shares the template's geometry and materials.
+    const model = { root: batch.source.root.clone() };
+    slotGroup.add(model.root);
+    slotGroup.updateMatrix();
     cargoGroup.add(slotGroup);
     const entry = {
       key,
@@ -523,7 +571,10 @@ export function buildRackRow(three, config = {}, options = {}) {
       lp,
       slotGroup,
       model,
+      instanceIndex: batch.slots.length,
     };
+    batch.slots.push(entry);
+    writeCargoInstance(batch, entry);
     loadedSlots.set(key, entry);
     if (lodActive) {
       syncLodProxyMatrices();

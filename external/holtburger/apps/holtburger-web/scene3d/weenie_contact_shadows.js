@@ -17,10 +17,15 @@
 //     is partially stubbed.
 
 import * as THREE from "three";
+import { readSearchParam } from "./search_param.js";
+import { entityIsIndoors } from "./viewer_cell.js";
 import { waterSubmersionAt } from "./underwater_submersion.js";
 
 export const WEENIE_CONTACT_SHADOW_MAX = 256;
 export const WEENIE_CONTACT_SHADOW_RANGE_M = 55.0;
+// Missing heights at login must not leave a stationary actor on an
+// invented flat surface. Avoid querying the same unloaded tile every frame.
+const RETRY_SAMPLE_TICKS = 12;
 const FADE_START_M = 42.0;
 const AIRBORNE_ATTEN_START_M = 0.25;
 const AIRBORNE_ATTEN_SPAN_M = 2.75; // full fade by 3.0 m airborne
@@ -47,10 +52,9 @@ export function weenieContactShadowsEnabled(search) {
       ? search
       : (typeof globalThis !== "undefined" && globalThis.location ? globalThis.location.search || "" : "");
     if (!s) return true;
-    const params = new URLSearchParams(s);
-    const v1 = params.get("contactShadows");
+    const v1 = readSearchParam(s, "contactShadows");
     if (v1 !== null && OFF_VALUES.has(String(v1).trim().toLowerCase())) return false;
-    const v2 = params.get("weenieContactShadows");
+    const v2 = readSearchParam(s, "weenieContactShadows");
     if (v2 !== null && OFF_VALUES.has(String(v2).trim().toLowerCase())) return false;
     return true;
   } catch (_) {
@@ -90,7 +94,10 @@ void main() {
   float rim = 1.0 - smoothstep(0.42, 1.0, r2);
   float ao = gauss * rim * vShadowAlpha;
   if (ao <= 0.002) discard;
-  gl_FragColor = vec4(0.012, 0.014, 0.024, clamp(ao, 0.0, 0.68));
+  // A constant tint can be brighter than the dungeon floor. Attenuate
+  // the existing light without adding colour. Leave some indirect light
+  // beneath the actor even where a cast shadow overlaps the contact.
+  gl_FragColor = vec4(0.0, 0.0, 0.0, clamp(ao * 0.65, 0.0, 0.68));
 }
 `;
 
@@ -129,6 +136,23 @@ function _terrainZAt(sh, wx, wy, s3d = null) {
   return null;
 }
 
+// The visibility test and the render may be several updates apart. Merge
+// unsent changes so a hidden mesh never loses the first edit to a slot.
+function markSlots(attr, first, last) {
+  if (!attr || last < first) return;
+  if (attr.addUpdateRange && attr.clearUpdateRanges) {
+    let start = first * attr.itemSize;
+    let end = (last + 1) * attr.itemSize;
+    for (const range of attr.updateRanges) {
+      start = Math.min(start, range.start);
+      end = Math.max(end, range.start + range.count);
+    }
+    attr.clearUpdateRanges();
+    attr.addUpdateRange(start, end - start);
+  }
+  attr.needsUpdate = true;
+}
+
 export class WeenieContactShadows {
   /**
    * @param {object} scene3d
@@ -145,6 +169,7 @@ export class WeenieContactShadows {
     this.alphaAttr = null;
     this.activeCount = 0;
     this._disposed = false;
+    this._sampleTick = 0;
     this._explicitParent = opts.parent ?? null;
     this._candidates = [];
     this._pool = [];
@@ -191,10 +216,12 @@ export class WeenieContactShadows {
       mesh.renderOrder = 1;
       mesh.count = 0;
       mesh.raycast = () => {};
+      // Draw with the actors. In a dungeon, the world pass can be
+      // entirely skipped and its depth is cleared before drawing cells.
       if (mesh.layers && typeof mesh.layers.set === "function") {
-        mesh.layers.set(0);
+        mesh.layers.set(1);
       } else if (mesh.layers && typeof mesh.layers.enable === "function") {
-        mesh.layers.enable(0);
+        mesh.layers.enable(1);
       }
       if (mesh.instanceMatrix && typeof mesh.instanceMatrix.setUsage === "function" && THREE.DynamicDrawUsage !== undefined) {
         mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -204,6 +231,10 @@ export class WeenieContactShadows {
       this.material = mat;
       this.alphaAttr = alphaAttr;
       this.mesh = mesh;
+      // Track the actual slot, not the entity. Inserting a nearer actor
+      // can move every later stamp. The positive radius flags an occupied
+      // slot, even when the actor stands at (0, 0, 0).
+      this._stamps = new Float64Array(this.maxCount * 7);
       this._mat4 = new THREE.Matrix4();
       this._pos = new THREE.Vector3();
       this._quat = new THREE.Quaternion();
@@ -362,6 +393,10 @@ export class WeenieContactShadows {
     const limit = Math.min(candidates.length, this.maxCount);
     const sepRadii = em._separationRadii ?? null;
     const alphaArr = this.alphaAttr.array;
+    const tick = ++this._sampleTick;
+    const stamps = this._stamps;
+    let firstMatrix = limit, lastMatrix = -1;
+    let firstAlpha = limit, lastAlpha = -1;
     let outIdx = 0;
 
     for (let i = 0; i < limit; i++) {
@@ -370,8 +405,7 @@ export class WeenieContactShadows {
       c.inst = null;
       const p = inst.root.position;
       const meta = inst.meta || {};
-      const cellIdx = ((inst._currentCellId ?? meta.landblockId ?? 0) >>> 0) & 0xffff;
-      const isIndoor = (cellIdx & 0x7fff) >= 0x0100;
+      const isIndoor = entityIsIndoors(inst, c.priority === 2);
       const airborne = Boolean(inst._isAirborne || inst._jumpPoseTween);
 
       let terrainZ = null;
@@ -382,7 +416,8 @@ export class WeenieContactShadows {
           typeof inst._csSampleX === "number" &&
           Math.abs(p.x - inst._csSampleX) < 0.08 &&
           Math.abs(p.y - inst._csSampleY) < 0.08 &&
-          inst._csTerrainZ !== undefined
+          inst._csTerrainZ !== undefined &&
+          (!inst._csRetry || (tick < inst._csRetry && inst._csRetry - tick < RETRY_SAMPLE_TICKS))
         ) {
           terrainZ = inst._csTerrainZ;
           cachedSlopeValid = typeof inst._csNz === "number";
@@ -391,6 +426,7 @@ export class WeenieContactShadows {
           inst._csSampleX = p.x;
           inst._csSampleY = p.y;
           inst._csTerrainZ = terrainZ;
+          inst._csRetry = terrainZ === null ? tick + RETRY_SAMPLE_TICKS : 0;
           inst._csNz = undefined;
           inst._csOverWater = Boolean(waterSubmersionAt(s3d, p.x, p.y)?.overWater);
         }
@@ -455,16 +491,16 @@ export class WeenieContactShadows {
       let nx = 0;
       let ny = 0;
       let nz = 1;
-      if (onTerrainSurface && sh) {
+      if (onTerrainSurface) {
         if (cachedSlopeValid) {
           nx = inst._csNx;
           ny = inst._csNy;
           nz = inst._csNz;
         } else {
-          const zxPos = _terrainZAt(sh, p.x + SLOPE_SAMPLE_STEP_M, p.y);
-          const zxNeg = _terrainZAt(sh, p.x - SLOPE_SAMPLE_STEP_M, p.y);
-          const zyPos = _terrainZAt(sh, p.x, p.y + SLOPE_SAMPLE_STEP_M);
-          const zyNeg = _terrainZAt(sh, p.x, p.y - SLOPE_SAMPLE_STEP_M);
+          const zxPos = _terrainZAt(sh, p.x + SLOPE_SAMPLE_STEP_M, p.y, s3d);
+          const zxNeg = _terrainZAt(sh, p.x - SLOPE_SAMPLE_STEP_M, p.y, s3d);
+          const zyPos = _terrainZAt(sh, p.x, p.y + SLOPE_SAMPLE_STEP_M, s3d);
+          const zyNeg = _terrainZAt(sh, p.x, p.y - SLOPE_SAMPLE_STEP_M, s3d);
           if (zxPos !== null && zxNeg !== null && zyPos !== null && zyNeg !== null) {
             const dzdx = (zxPos - zxNeg) / (2 * SLOPE_SAMPLE_STEP_M);
             const dzdy = (zyPos - zyNeg) / (2 * SLOPE_SAMPLE_STEP_M);
@@ -472,6 +508,8 @@ export class WeenieContactShadows {
             nx = -dzdx * invLen;
             ny = -dzdy * invLen;
             nz = invLen;
+          } else {
+            inst._csRetry = tick + RETRY_SAMPLE_TICKS;
           }
           inst._csNx = nx;
           inst._csNy = ny;
@@ -479,18 +517,36 @@ export class WeenieContactShadows {
         }
       }
 
-      this._norm.set(nx, ny, nz);
-      this._quat.setFromUnitVectors(this._up, this._norm);
-      this._pos.set(
-        p.x + nx * NORMAL_LIFT_M,
-        p.y + ny * NORMAL_LIFT_M,
-        footZ + nz * NORMAL_LIFT_M,
-      );
       const r = Math.max(0.18, baseRadius * airScale);
-      this._scale.set(r, r, 1);
-      this._mat4.compose(this._pos, this._quat, this._scale);
-      this.mesh.setMatrixAt(outIdx, this._mat4);
-      alphaArr[outIdx] = finalAlpha;
+      const b = outIdx * 7;
+      if (stamps[b] !== p.x || stamps[b + 1] !== p.y || stamps[b + 2] !== footZ ||
+          stamps[b + 3] !== nx || stamps[b + 4] !== ny || stamps[b + 5] !== nz || stamps[b + 6] !== r) {
+        this._norm.set(nx, ny, nz);
+        this._quat.setFromUnitVectors(this._up, this._norm);
+        this._pos.set(
+          p.x + nx * NORMAL_LIFT_M,
+          p.y + ny * NORMAL_LIFT_M,
+          footZ + nz * NORMAL_LIFT_M,
+        );
+        this._scale.set(r, r, 1);
+        this._mat4.compose(this._pos, this._quat, this._scale);
+        this.mesh.setMatrixAt(outIdx, this._mat4);
+        stamps[b] = p.x;
+        stamps[b + 1] = p.y;
+        stamps[b + 2] = footZ;
+        stamps[b + 3] = nx;
+        stamps[b + 4] = ny;
+        stamps[b + 5] = nz;
+        stamps[b + 6] = r;
+        firstMatrix = Math.min(firstMatrix, outIdx);
+        lastMatrix = outIdx;
+      }
+      const alpha = Math.fround(finalAlpha);
+      if (alphaArr[outIdx] !== alpha) {
+        alphaArr[outIdx] = alpha;
+        firstAlpha = Math.min(firstAlpha, outIdx);
+        lastAlpha = outIdx;
+      }
       outIdx++;
     }
 
@@ -502,10 +558,8 @@ export class WeenieContactShadows {
     this.mesh.count = outIdx;
     this.mesh.visible = outIdx > 0;
     this.activeCount = outIdx;
-    if (outIdx > 0) {
-      if (this.mesh.instanceMatrix) this.mesh.instanceMatrix.needsUpdate = true;
-      this.alphaAttr.needsUpdate = true;
-    }
+    markSlots(this.mesh.instanceMatrix, firstMatrix, lastMatrix);
+    markSlots(this.alphaAttr, firstAlpha, lastAlpha);
     return outIdx;
   }
 
@@ -529,6 +583,7 @@ export class WeenieContactShadows {
       this.material = null;
     }
     this.alphaAttr = null;
+    this._stamps = null;
     this._candidates.length = 0;
   }
 }

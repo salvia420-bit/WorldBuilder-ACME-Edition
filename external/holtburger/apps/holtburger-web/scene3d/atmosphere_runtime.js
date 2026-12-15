@@ -6,14 +6,10 @@
 // `SkyLightProbe`, `AerialPerspectiveEffect`. Without them all of those
 // degenerate to black.
 //
-// Two paths:
-//   1. FAST — `PrecomputedTexturesLoader` fetches pre-baked EXRs from
-//      `./assets/atmosphere/` (vendored from takram's published assets at
-//      commit eac10398). ~150-300 ms HTTP+parse on cold network; ~5 ms on
-//      warm cache. This is the happy path for every cold boot.
-//   2. SLOW (FALLBACK) — `PrecomputedTexturesGenerator` runs the GPU bake
-//      against `AtmosphereParameters.DEFAULT` (~8-22 s on the main thread).
-//      Only fires if the EXR load failed.
+// Live rendering generates LUTs in bounded idle callbacks while the user
+// logs in. Explicit ?atmosphereLut=load uses the pre-baked EXRs in
+// ./assets/atmosphere/ (upstream eac10398), decoding the two large 3D
+// volumes on texture workers. A failed download falls back to generation.
 //
 // Determinism: both paths produce the same LUTs for `AtmosphereParameters.DEFAULT`
 // — the EXR files ARE the canonical output of the generator for that constant.
@@ -27,7 +23,6 @@
 
 import {
   PrecomputedTexturesGenerator,
-  PrecomputedTexturesLoader,
   AtmosphereParameters,
 } from '@takram/three-atmosphere';
 import { atmosphereLutPlan } from './atmosphere_lut_plan.js';
@@ -71,12 +66,13 @@ export class AtmosphereRuntime {
    * @param {AtmosphereParameters} [opts.atmosphere] — defaults to
    *   `AtmosphereParameters.DEFAULT` (same constant cloud_volume.js uses for
    *   the ECEF transform's bottomRadius)
+   * @param {boolean} [opts.autoBake] — generate locally for live rendering
    * @param {boolean} [opts.preferLoad] — false forces the bake path
    *   (debug / determinism testing). Absent ⇒ `atmosphereLutPlan()`.
    * @param {number} [opts.loadTimeoutMs] — race the download against a GPU
    *   bake after this long (0 = wait for the download). Absent ⇒ the plan.
    */
-  constructor({ renderer, atmosphere, preferLoad, loadTimeoutMs } = {}) {
+  constructor({ renderer, atmosphere, preferLoad, autoBake, loadTimeoutMs } = {}) {
     if (!renderer) throw new Error('AtmosphereRuntime: opts.renderer is required');
     this.renderer = renderer;
     this.atmosphere = atmosphere ?? AtmosphereParameters.DEFAULT;
@@ -84,14 +80,12 @@ export class AtmosphereRuntime {
     this._textures = null;
     this.ready = false;
     this.error = null;
-    // `bakeMs` is populated when the GPU fallback ran; `loadMs` when the
-    // EXR fast path won. Callers check `source` to know which.
     this.bakeMs = null;
     this.loadMs = null;
     this.source = null; // "load" | "bake"
-    // Why this source was chosen ("url:load" | "url:bake" | "bandwidth:low" |
-    // "bandwidth:high" | "explicit") and whether the download lost the race.
-    const plan = preferLoad === undefined ? atmosphereLutPlan() : { preferLoad: !!preferLoad, timeoutMs: 0, reason: 'explicit' };
+    const plan = preferLoad === undefined
+      ? atmosphereLutPlan({ autoBake })
+      : { preferLoad: !!preferLoad, timeoutMs: 0, reason: 'explicit' };
     this.plan = plan.reason;
     this.loadTimedOut = false;
     const timeoutMs = Number.isFinite(loadTimeoutMs) ? loadTimeoutMs : plan.timeoutMs;
@@ -106,16 +100,9 @@ export class AtmosphereRuntime {
     return typeof performance !== 'undefined' ? performance.now() : Date.now();
   }
 
-  _loadExr() {
-    const loader = new PrecomputedTexturesLoader({
-      format: 'exr',
-      combinedScattering: true,
-      higherOrderScattering: true,
-    });
-    loader.setPath(LOCAL_LUT_URL);
-    return new Promise((resolve, reject) => {
-      loader.load('', resolve, undefined, reject);
-    });
+  async _loadExr() {
+    const { loadAtmosphereLuts } = await import('./atmosphere_exr.js');
+    return loadAtmosphereLuts(LOCAL_LUT_URL);
   }
 
   async _init(preferLoad, timeoutMs = 0) {
@@ -150,7 +137,7 @@ export class AtmosphereRuntime {
       } catch (err) {
         if (timer) clearTimeout(timer);
         // eslint-disable-next-line no-console
-        console.warn('[sky-k.1] PrecomputedTexturesLoader failed, falling back to GPU bake:', err);
+        console.warn('[sky-k.1] atmosphere EXR load failed, falling back to GPU bake:', err);
       }
     }
 

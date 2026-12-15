@@ -735,7 +735,7 @@ export function gpTables() { return _recs === null ? null : { records: _recs, ro
  * emitter; null when all 8 manager rows are taken.
  */
 export function gpManagerState(mgr) {
-  if (!mgr) return null;
+  if (!mgr || mgr._disposed) return null;
   if (mgr._gpState) return mgr._gpState;
   if (_gpManagers === null) _gpManagers = new Array(GP_ROW.MANAGERS).fill(null);
   let slot = -1;
@@ -755,6 +755,16 @@ export function gpManagerState(mgr) {
   };
   mgr._gpState = st;
   return st;
+}
+
+// The table is shared across scenes and has just eight manager rows.
+// Release only this owner's slot after its last emitter is gone.
+export function gpReleaseManager(mgr) {
+  const st = mgr?._gpState;
+  if (!st || _gpManagers?.[st.slot] !== mgr) return;
+  for (const emitter of st.emitters) emitter._gpRelease();
+  _gpManagers[st.slot] = null;
+  mgr._gpState = undefined;
 }
 
 // ---------------------------------------------------------------------------

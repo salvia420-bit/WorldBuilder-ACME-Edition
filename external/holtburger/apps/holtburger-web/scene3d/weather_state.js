@@ -11,6 +11,8 @@
 // units — converted at the boundary. Espy's LCL formula is in feet by
 // tradition; we convert.
 
+import { readSearchParam } from "./search_param.js";
+
 // --- Constants ---------------------------------------------------------
 
 const M_PER_FT = 0.3048;
@@ -409,7 +411,7 @@ function _recomputeDerivedWeather() {
   const cloudWeatherDecoupled = (function() {
     try {
       const s = typeof window !== 'undefined' && window.location ? String(window.location.search || '') : '';
-      const v = new URLSearchParams(s).get('cloudWeather');
+      const v = readSearchParam(s, "cloudWeather");
       return v === 'off' || v === '0' || v === 'false' || v === 'no';
     } catch (_) {
       return false;

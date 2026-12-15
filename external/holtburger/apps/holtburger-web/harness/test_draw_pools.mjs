@@ -1106,6 +1106,28 @@ console.log("PART 15: stage B — P4 relocation + bake dispatch (F-11.19)");
 
   const st = ctl.stats_();
   check(typeof st.dispatch.depth === "number" && typeof st.feedsInFlight === "number", "controller stats shape");
+
+  // Two room builds can share a tile with each other and with outdoor
+  // scenery. Replace just A while it is waiting for a texture upload.
+  const tile = T(3, 3), roomA = 0x06060100, roomB = 0x06070100;
+  const wall = (cellId, rsId = 0) => member({ cellId, rsId, axes: { domain: "ec" } });
+  ctl.onPlanReady(plan(tile, [wall(roomA, 0x06004567)]), gs);
+  sched.run({});
+  ctl.tickP4(); sched.run({});
+  ctl.onPlanReady(plan(tile, [wall(roomB)]), gs);
+  ctl.onPlanReady(plan(tile, [member({ rsId: 0 })]), gs);
+  ctl.onPlanReady(plan(tile, [wall(roomA)]), gs);
+  const abandoned = ctl.stats.feedsAbandoned;
+  ctl.cancelCellFeeds(tile, new Set([roomA]));
+  check(ctl.stats.feedsAbandoned === abandoned + 2, "cancel only the old room's waiting and queued feeds");
+  ctl.onPlanReady(plan(tile, [wall(roomA)]), gs);
+  for (let i = 0; i < 4; ++i) { ctl.tickP4(); sched.run({}); }
+  const a = {}, b = {};
+  reg.readCellState(roomA, a);
+  reg.readCellState(roomB, b);
+  check(a.instances === 1 && b.instances === 1, "replacement commits once and the other room survives");
+  check([...reg.tiles.get(tile).values()].reduce((n, m) => n + m.instanceIds.length, 0) === 3 &&
+    ctl.stats_().feedsInFlight === 0, "scenery on the same tile finishes and no stale upload blocks the queue");
 }
 
 

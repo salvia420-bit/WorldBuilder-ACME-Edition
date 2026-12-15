@@ -48,6 +48,8 @@ public sealed class GeometryLoader : IDisposable
     private readonly HashSet<uint> _warnedMissing = new();
     public int TrianglesServed { get; private set; }
     public int LandblocksServed { get; private set; }
+    public int MissingLandblocks => _warnedMissing.Count;
+    public int MalformedRows { get; private set; }
 
     public string StatusMessage { get; private set; } =
         "GeometryLoaderShim: no --geom dir given — TERRAIN-ONLY bake (no building/scatter obstacles)";
@@ -91,6 +93,7 @@ public sealed class GeometryLoader : IDisposable
             try { doc = JsonDocument.Parse(line); }
             catch (JsonException)
             {
+                MalformedRows++;
                 Console.WriteLine($"[geom] WARN: malformed line in {path} — skipped");
                 continue;
             }

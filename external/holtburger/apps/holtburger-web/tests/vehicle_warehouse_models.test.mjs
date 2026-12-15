@@ -360,7 +360,10 @@ check("T_WM_04 AGF Forklift kinematics bounds, 3-stage mast, supportSurfaceZ & 9
   // Null / partial update safety
   agf.update(null);
   agf.update(undefined);
+  agf.update({ dt: 0.016, statusMode: "planning" });
+  assert.equal(agf.statusMode, "planning");
   agf.update({ dt: 0.016, statusMode: "transit" });
+  assert.equal(agf.statusMode, "transit");
 
   // Mount all 9 stowed deployable WCIDs
   for (const wcid of ALL_9_WCIDS) {
@@ -791,6 +794,33 @@ check("T_WM_10 Regression: Rack loadSlot preserves active >120 m LOD when replac
   rack.dispose();
 });
 
+check("Distant racks upload only on LOD entry and slot changes", () => {
+  const rack = buildRackRow(THREE, { id: "R-static", bayCount: 4, doubleSided: true });
+  rack.loadSlot(0, 0, 0, 0, 4000010);
+  rack.setCargoLodDistance(200);
+  const { instanceMatrix } = rack.proxyMesh;
+  const initial = instanceMatrix.version;
+  for (let i = 0; i < 60; i++) assert.equal(rack.setCargoLodDistance(200 + i), true);
+  assert.equal(instanceMatrix.version, initial);
+  rack.loadSlot(2, 1, 1, 0, 4000017);
+  assert.equal(rack.proxyMesh.count, 2);
+  const second = new THREE.Matrix4();
+  rack.proxyMesh.getMatrixAt(1, second);
+  rack.unloadSlot(0, 0, 0, 0);
+  assert.equal(instanceMatrix.version, initial + 2);
+  assert.equal(rack.proxyMesh.count, 1);
+  const remaining = new THREE.Matrix4();
+  rack.proxyMesh.getMatrixAt(0, remaining);
+  assert.ok(remaining.equals(second));
+  assert.equal(rack.setCargoLodDistance(120), false);
+  rack.loadSlot(1, 2, 0, 0, 4000010);
+  assert.equal(instanceMatrix.version, initial + 2);
+  assert.equal(rack.setCargoLodDistance(121), true);
+  assert.equal(rack.proxyMesh.count, 2);
+  assert.equal(instanceMatrix.version, initial + 3);
+  rack.dispose();
+});
+
 check("T_WM_11 Regression: setCargoLodDistance matches AC cameraPos under worldRoot.rotation.x = -PI/2 and 0", () => {
   const scene = new THREE.Scene();
   const worldRoot = new THREE.Group();
@@ -841,6 +871,69 @@ check("T_WM_11 Regression: setCargoLodDistance matches AC cameraPos under worldR
   assert.equal(rackNoWr.setCargoLodDistance([wc.x, wc.y - 10, 3.8]), false, "translated hubRoot under Scene without worldRoot: near10 must disable LOD");
   assert.equal(rackNoWr.setCargoLodDistance([wc.x, wc.y - 200, 3.8]), true, "translated hubRoot under Scene without worldRoot: far200 must enable LOD");
   rackNoWr.dispose();
+});
+
+check("Near rack batches keep both orientations, exact poses and shared resource lifetimes", () => {
+  const rack = buildRackRow(THREE, { bayCount: 4, doubleSided: true });
+  const add = (b, side) => rack.loadSlot(b, 1, side, 0, 4000012);
+  const first = add(0, 0), middle = add(1, 0), last = add(2, 1);
+  const parts = rack.cargoGroup.children.filter(o => o.isInstancedMesh);
+  assert.ok(parts.length > 0);
+  const actual = new THREE.Matrix4();
+  function verify(pallet) {
+    rack.root.updateMatrixWorld(true);
+    for (const mesh of parts) {
+      const local = pallet.model.root.getObjectByProperty("geometry", mesh.geometry);
+      assert.ok(local);
+      mesh.getMatrixAt(pallet.instanceIndex, actual);
+      actual.premultiply(mesh.matrixWorld);
+      for (let k = 0; k < 16; k++) near(actual.elements[k], local.matrixWorld.elements[k], 2e-6, "slot transform");
+      assert.equal(mesh.material, local.material);
+      assert.equal(mesh.castShadow, local.castShadow);
+      assert.equal(mesh.receiveShadow, local.receiveShadow);
+    }
+  }
+  verify(first);
+  verify(middle);
+  verify(last);
+  let released = 0;
+  parts[0].geometry.addEventListener("dispose", () => released++);
+  assert.equal(rack.unloadSlot(1, 1, 0, 0), true);
+  assert.equal(last.instanceIndex, 1);
+  assert.ok(parts.every(m => m.count === 2));
+  verify(last);
+  assert.equal(released, 0, "removing a middle slot must not free another pallet's geometry");
+  rack.setCargoLodDistance(140);
+  rack.loadSlot(2, 1, 1, 0, 4000011);
+  assert.ok(parts.every(m => m.count === 1));
+  assert.equal(rack.proxyMesh.count, 2);
+  rack.setCargoLodDistance(10);
+  verify(first);
+  rack.unloadSlot(0, 1, 0, 0);
+  assert.equal(released, 1);
+  assert.ok(parts.every(m => m.parent === null));
+  rack.dispose();
+  assert.equal(released, 1);
+});
+
+check("Repeated rack cargo uses a bounded draw budget and leaves alpha sorting to Three", () => {
+  const row = buildRackRow(THREE, { bayCount: 8, doubleSided: true });
+  for (let i = 0; i < 128; ++i) {
+    row.loadSlot(i >> 4, (i >> 2) & 3, (i >> 1) & 1, i & 1, ALL_9_WCIDS[i % ALL_9_WCIDS.length]);
+  }
+  let draws = 0, sorted = 0, rendered = 0;
+  row.cargoGroup.traverseVisible(o => {
+    if (!o.isMesh) return;
+    draws++;
+    rendered += o.isInstancedMesh ? o.count : 1;
+    if (o.material.transparent && o.material.blending === THREE.NormalBlending) {
+      assert.ok(!o.isInstancedMesh);
+      sorted++;
+    }
+  });
+  assert.ok(sorted > 0);
+  assert.ok(rendered >= 128 * 6 && draws < 100, `${draws} draws for ${rendered} parts`);
+  row.dispose();
 });
 
 console.log(`Summary: ${passed} passed, ${failed} failed`);

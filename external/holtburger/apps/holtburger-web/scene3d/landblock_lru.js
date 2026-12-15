@@ -568,7 +568,7 @@ function lbChebyshev(a, b) {
 // fresh across teleports, unlike `scene3d.playerLbKey` which is stamped by
 // the terrain reconcile). Fail-soft `false` (normal lane) when the LRU/pose
 // isn't wired (unit tests, capture paths) or `?streamFix=off`.
-const STREAM_URGENCY_ENABLED = (() => {
+export const STREAM_URGENCY_ENABLED = (() => {
   try {
     const v = new URLSearchParams(window.location?.search || "").get("streamFix");
     return v !== "off" && v !== "0" && v !== "false";
@@ -995,7 +995,7 @@ export class LandblockLRU {
         if (t) {
           d.textures.push(t);
           if (t.isTexture && !t.isDataArrayTexture && !t.userData?.__rp4Pooled) {
-            armLandscapeTexture(t, t.userData?.surfaceDid || 0x06000001);
+            armLandscapeTexture(t, t.userData?.surfaceDid);
           }
         }
       }
@@ -2506,7 +2506,7 @@ export class LandblockLRU {
     // rebuild on unpark from the stashed anchors (they carry
     // defaultScriptId + particleOwnerKey + landblockId in userData).
     if (typeof s._evictStaticParticlesForLb === "function") {
-      try { s._evictStaticParticlesForLb(lbKey); } catch (_) {}
+      try { p.restoreFoliage = s._evictStaticParticlesForLb(lbKey, true); } catch (_) {}
     }
     // ?statAtlas members: hide, keep membership (nothing deleted → the
     // optimize() compactor is untouched). Facade installed by index.js.
@@ -2678,6 +2678,9 @@ export class LandblockLRU {
     if (typeof s._objRadiusAfterUnpark === "function") {
       try { s._objRadiusAfterUnpark(lbKey); } catch (_) {}
     }
+    // Synthesized foliage has no script anchors. Restore its source requests
+    // even on a tile without a single default_script.
+    if (typeof p.restoreFoliage === "function") p.restoreFoliage();
     // Rebuild the static script emitters from the stashed anchors (statics
     // children AND interior anchors inside cell containers — both stamp
     // userData.isStaticScriptAnchor). Fire-and-forget: the rebuild is

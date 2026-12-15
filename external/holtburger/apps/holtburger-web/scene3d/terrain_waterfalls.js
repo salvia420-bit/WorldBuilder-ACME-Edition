@@ -225,12 +225,11 @@ export async function loadWaterfallSites(opts = {}) {
       }
     }
     if (!fetched && typeof process !== "undefined" && process.versions?.node) {
-      const fsMod = await import("node:fs/promises");
-      const pathMod = await import("node:path");
-      const fileUrlMod = await import("node:url");
-      const here = pathMod.dirname(fileUrlMod.fileURLToPath(import.meta.url));
-      const resolved = pathMod.isAbsolute(url) ? url : pathMod.resolve(here, "..", url);
-      const txt = await fsMod.readFile(resolved, "utf8");
+      // Keep this headless-only dependency out of the browser bundle.
+      const fsModule = "node:fs/promises";
+      const { readFile } = await import(fsModule);
+      const resolved = new URL(url, new URL("../", import.meta.url));
+      const txt = await readFile(resolved, "utf8");
       payload = JSON.parse(txt);
     }
   }
@@ -1165,115 +1164,101 @@ function _syncLightingUniforms(state, scene3d) {
 }
 
 /**
- * When resident static waterfall anchors (`0x020003c5` / `0x020003e4` / `0x02000859` /
- * `0x0200085a` / `0x02000b4e`) stream into `scene3d.staticsGroup` near an active
- * `anchors > 0` waterfall site, snap the curtain's lip XY/Z and lateral width to
- * the exact authored spout cluster once so close-range curtains align to the
- * real cliff waterfall (e.g. Nanto Blue Ghost Falls & Cragstone Falls).
+ * Refine a single distant ribbon with a local lip and plunge pool. A catalog
+ * site can cover several waterfalls. At Nanto, for example, the highest
+ * spout is 120 m upstream of the lowest pool. A curtain between them cuts
+ * through the bank. Use the pool nearest the catalog outlet and a nearby
+ * row of spouts feeding it. Leave the other tiers to their own emitters.
  */
-function _tryRefineSiteWithResidentStatics(state, scene3d, rec) {
-  if (!rec || rec.anchorRefined || !(rec.site.anchors > 0) || rec.site.isMaraeCascade) return;
-
-  const midX = rec.site.mid[0];
-  const midY = rec.site.mid[1];
-  const found = [];
-
-  // 1. Check live static waterfall particle emitters (works with ?anchorOffGraph=on).
-  const pTable = scene3d?._staticParticleManager?.particleTable;
-  if (pTable && typeof pTable.values === "function") {
-    for (const em of pTable.values()) {
-      const eid = (em?.emitterInfo?.id ?? em?.info?.id ?? 0) >>> 0;
-      if (!WATERFALL_EMITTER_INFO_IDS.has(eid)) continue;
-      let anchor = em.parent;
-      while (anchor && !anchor.userData?.isStaticScriptAnchor && anchor.parent) {
-        anchor = anchor.parent;
-      }
-      const pos = anchor?.position || em?.parent?.position;
-      if (!pos) continue;
-      const ax = pos.x;
-      const ay = pos.y;
-      const az = pos.z;
-      if (Number.isFinite(ax) && Number.isFinite(ay) && Math.hypot(ax - midX, ay - midY) <= 220) {
-        found.push([ax, ay, Number.isFinite(az) ? az : rec.site.lip[2]]);
-      }
+export function fitWaterfallAnchors(site, spouts, pools) {
+  if (!spouts.length || !pools.length || site.isMaraeCascade) return null;
+  let lip, pool, best = Infinity;
+  for (const p of pools) {
+    // Mist anchors sit at the waterline, within a few metres of the pool.
+    if (Math.abs(p.z - site.foot[2]) > 5) continue;
+    const outletDist = Math.hypot(p.x - site.foot[0], p.y - site.foot[1]);
+    for (const s of spouts) {
+      const drop = s.z - p.z;
+      const run = Math.hypot(p.x - s.x, p.y - s.y);
+      if (drop < 2 || run < 2 || run > Math.max(45, drop * 0.7)) continue;
+      // Prefer the crest over an intermediate spray outlet on the same face.
+      const score = outletDist + Math.hypot(s.x - site.lip[0], s.y - site.lip[1],
+        s.z - site.rawLipZ) + 0.25 * run;
+      if (score < best) { best = score; lip = s; pool = p; }
     }
   }
+  if (!lip) return null;
+  const run = Math.hypot(pool.x - lip.x, pool.y - lip.y);
+  const fx = (pool.x - lip.x) / run, fy = (pool.y - lip.y) / run;
+  // Project only the matching row across the flow. Limit to one 66 m
+  // curtain even if several arms of a river share the same water level.
+  let low = 0, high = 0;
+  for (const s of spouts) {
+    const x = s.x - lip.x, y = s.y - lip.y;
+    if (Math.abs(s.z - lip.z) > 6 || Math.abs(x * fx + y * fy) > 8) continue;
+    const across = y * fx - x * fy;
+    if (Math.abs(across) > 33) continue;
+    low = Math.min(low, across);
+    high = Math.max(high, across);
+  }
+  const widthM = Math.min(66, high - low + 10);
+  const center = 0.5 * (low + high);
+  const x = lip.x - center * fy, y = lip.y + center * fx;
+  // The primary ribbon bows downstream by this much at its impact centre.
+  const curtainHorizSpanM = Math.max(1, run - 0.85 - Math.min(widthM * 0.13, 5.5) * 0.6);
+  return {
+    ...site, curtainLip: [x, y, lip.z], foot: [x + fx * run, y + fy * run, pool.z],
+    flowDir: [fx, fy], acrossDir: [-fy, fx], dropM: lip.z - pool.z,
+    curtainHorizSpanM, isChute: false, widthM,
+  };
+}
 
-  // 2. Fallback: walk staticsGroup nodes when modelId/setupId is tagged directly.
-  const sg = scene3d?.staticsGroup;
-  if (found.length === 0 && sg && Array.isArray(sg.children) && sg.children.length > 0) {
-    const stack = sg.children.slice();
-    while (stack.length > 0) {
+function _tryRefineSiteWithResidentStatics(state, scene3d, rec, site) {
+  if (!rec || !(site.anchors > 0) || site.isMaraeCascade) return;
+  const table = scene3d?._staticParticleManager?.particleTable;
+  const statics = scene3d?.staticsGroup?.children;
+  // Anchors arrive over several ticks. Do not lock the curtain to whichever
+  // emitter streamed in first, or rebuild unchanged geometry each poll.
+  if (rec.anchorTableSize === table?.size && rec.staticCount === statics?.length) return;
+  const spouts = [], pools = [];
+  const add = (pos, mist) => {
+    if (!pos || !Number.isFinite(pos.z) ||
+        !(Math.hypot(pos.x - site.mid[0], pos.y - site.mid[1]) <= 220)) return;
+    (mist ? pools : spouts).push(pos);
+  };
+  if (table && typeof table.values === "function") {
+    for (const em of table.values()) {
+      const eid = (em?.emitterInfo?.id ?? em?.info?.id ?? 0) >>> 0;
+      if (eid !== 0x3200000c && !WATERFALL_EMITTER_INFO_IDS.has(eid)) continue;
+      let anchor = em.parent;
+      while (anchor && !anchor.userData?.isStaticScriptAnchor && anchor.parent) anchor = anchor.parent;
+      add(anchor?.userData?.isStaticScriptAnchor ? anchor.position : em.parent?.position, eid === 0x3200000c);
+    }
+  }
+  if (!spouts.length && !pools.length && Array.isArray(statics)) {
+    const stack = statics.slice();
+    while (stack.length) {
       const obj = stack.pop();
       if (!obj) continue;
-      const mid = (obj.userData?.modelId ?? obj.userData?.setupId ?? 0) >>> 0;
-      if (STATIC_WATERFALL_MODEL_IDS.has(mid) && obj.position) {
-        const ax = obj.position.x;
-        const ay = obj.position.y;
-        const az = obj.position.z;
-        if (Number.isFinite(ax) && Number.isFinite(ay) && Math.hypot(ax - midX, ay - midY) <= 210) {
-          found.push([ax, ay, Number.isFinite(az) ? az : rec.site.lip[2]]);
-        }
-      }
-      if (Array.isArray(obj.children) && obj.children.length > 0 && stack.length < 4096) {
-        for (let i = 0; i < obj.children.length; i += 1) stack.push(obj.children[i]);
+      const model = (obj.userData?.modelId ?? obj.userData?.setupId ?? 0) >>> 0;
+      if (STATIC_WATERFALL_MODEL_IDS.has(model)) add(obj.position, model === 0x020003c5);
+      if (obj.children && stack.length < 4096) {
+        for (const child of obj.children) stack.push(child);
       }
     }
   }
-
-  if (found.length === 0) return;
-  rec.anchorRefined = true;
-
-  // Sort descending by Z so top quartile defines the true cliff crest!
-  found.sort((a, b) => b[2] - a[2]);
-  const topN = Math.max(1, Math.ceil(found.length * 0.45));
-  let cx = 0;
-  let cy = 0;
-  let maxZ = -Infinity;
-  for (let i = 0; i < topN; i += 1) {
-    cx += found[i][0];
-    cy += found[i][1];
-    if (found[i][2] > maxZ) maxZ = found[i][2];
-  }
-  cx /= topN;
-  cy /= topN;
-
-  const axDir = rec.site.acrossDir[0];
-  const ayDir = rec.site.acrossDir[1];
-  let minLat = Infinity;
-  let maxLat = -Infinity;
-  for (let i = 0; i < found.length; i += 1) {
-    const lat = (found[i][0] - cx) * axDir + (found[i][1] - cy) * ayDir;
-    if (lat < minLat) minLat = lat;
-    if (lat > maxLat) maxLat = lat;
-  }
-  const latMid = 0.5 * (minLat + maxLat);
-  const refinedLipX = cx + axDir * latMid;
-  const refinedLipY = cy + ayDir * latMid;
-  const refinedLipZ = Math.max(rec.site.foot[2] + 2.0, Number.isFinite(maxZ) ? maxZ : rec.site.lip[2]);
-  const refinedDropM = Math.max(MIN_WATERFALL_DROP_M, refinedLipZ - rec.site.foot[2]);
-  const spanWidth = Math.max(rec.site.widthM, (maxLat - minLat) + 11.0);
-  const refinedWidthM = Math.min(66.0, Math.max(8.5, spanWidth));
-  const refinedSpanM = Math.min(20.0, Math.max(8.5, refinedDropM * 0.34));
-
-  const refinedSite = {
-    ...rec.site,
-    curtainLip: [refinedLipX, refinedLipY, refinedLipZ],
-    foot: [
-      refinedLipX + rec.site.flowDir[0] * refinedSpanM,
-      refinedLipY + rec.site.flowDir[1] * refinedSpanM,
-      rec.site.foot[2],
-    ],
-    dropM: refinedDropM,
-    curtainHorizSpanM: refinedSpanM,
-    isChute: false,
-    widthM: refinedWidthM,
-  };
-
-  const rebuilt = _buildSiteAssembly(state, refinedSite);
-  rebuilt.anchorRefined = true;
+  rec.anchorTableSize = table?.size;
+  rec.staticCount = statics?.length;
+  const count = spouts.length + pools.length;
+  if (count <= (rec.anchorCount || 0)) return;
+  const fitted = fitWaterfallAnchors(site, spouts, pools);
+  if (!fitted) return;
+  const rebuilt = _buildSiteAssembly(state, fitted);
+  rebuilt.anchorCount = count;
+  rebuilt.anchorTableSize = rec.anchorTableSize;
+  rebuilt.staticCount = rec.staticCount;
   _disposeSiteAssembly(state, rec);
-  state.active.set(rec.site.id, rebuilt);
+  state.active.set(site.id, rebuilt);
 }
 
 function _tickWaterfalls(dt, frameCtx) {
@@ -1314,7 +1299,7 @@ function _tickWaterfalls(dt, frameCtx) {
       _wf.active.set(item.site.id, _buildSiteAssembly(_wf, item.site));
     }
     if (item.distM <= 420 && (_stats.ticks % 30) === 1) {
-      _tryRefineSiteWithResidentStatics(_wf, scene3d, _wf.active.get(item.site.id));
+      _tryRefineSiteWithResidentStatics(_wf, scene3d, _wf.active.get(item.site.id), item.site);
     }
   }
 

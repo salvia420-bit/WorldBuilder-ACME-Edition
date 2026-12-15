@@ -23,7 +23,7 @@
 // one ROW per (animation DID, part): texels 0-3 = P's columns, 4-6 = R_o's
 // columns. The instance attribute keeps N_i (written once, at registration
 // and when a collapsed instance is shown again); each bucket's geometry
-// carries a constant per-vertex `hbAiPose` = its row. The vertex shader
+// carries a constant per-vertex `hbAiPose.x` = its row. The vertex shader
 // rebuilds the very same matrix and `#define`s `instanceMatrix` to it, so
 // every downstream use — three's project/worldpos/normal chunks AND every
 // patch in the material's own chain (CSM, POM, light clamp, …) — reads the
@@ -36,7 +36,7 @@
 // member's BY REFERENCE (same hidden class, same textures / userData /
 // defines — the batched_material_variant.js recipe), kept in sync once per
 // frame, with `onBeforeCompile` = the member's chain + this injection and
-// `customProgramCacheKey` = the member's key + "|aiGpu1". Buckets of the same
+// `customProgramCacheKey` = the member's key + "|aiGpu2". Buckets of the same
 // surface share the variant (the pose index rides the geometry, not a
 // uniform), so the draw/material-switch count is unchanged.
 //
@@ -232,6 +232,56 @@ export function __poseRowForTest(row) {
 // ===========================================================================
 export const ANIM_GPU_MARKER = "HB_ANIM_SCENERY_GPU";
 
+// A banner has a tall diamond-section post in part zero, plus hinged
+// fabric. Check just the referenced corners. Indexed surface groups can
+// share a position buffer with the finial above the post.
+export function flagpoleProfile(parts) {
+  if (parts.length !== 4) return null;
+  for (const { geometry } of parts[0]) {
+    const p = geometry.getAttribute("position");
+    const index = geometry.index;
+    const n = (index || p)?.count;
+    if (!p || n !== 30) continue;  // four sides and a cap
+    const box = new THREE.Box3();
+    const v = new THREE.Vector3();
+    for (let i = 0; i < n; ++i) box.expandByPoint(v.fromBufferAttribute(p, index ? index.getX(i) : i));
+    const { x: w, y: d, z: h } = box.getSize(v);
+    if (h < 2 || w < 0.04 || d < 0.04 || Math.max(w, d) > Math.min(0.2, h / 15)
+        || Math.abs(w - d) > 0.05 * w) continue;
+    const { x, y } = box.getCenter(v);
+    let mask = 0;
+    for (let i = 0; i < n; ++i) {
+      v.fromBufferAttribute(p, index ? index.getX(i) : i);
+      const dx = (v.x - x) * 2 / w, dy = (v.y - y) * 2 / d;
+      let corner;
+      if (Math.abs(dx) < 0.01 && Math.abs(dy) > 0.99) corner = dy > 0 ? 0 : 1;
+      else if (Math.abs(dy) < 0.01 && Math.abs(dx) > 0.99) corner = dx > 0 ? 2 : 3;
+      else { mask = 0; break; }
+      if (v.z === box.max.z) corner += 4;
+      else if (v.z !== box.min.z) { mask = 0; break; }
+      mask |= 1 << corner;
+    }
+    if (mask === 255) return { geometry, x, y };
+  }
+  return null;
+}
+
+// All parts of one setup must have the same attribute layout so the batch
+// can still concatenate their geometry. Only the shaft has nonzero offsets.
+// Ordinary scenery keeps the single float stream (GL supplies y = z = 0).
+export function animPoseAttribute(geometry, row, post) {
+  const p = geometry.getAttribute("position");
+  const n = p?.count | 0;
+  if (!post) return new THREE.BufferAttribute(new Float32Array(n).fill(row), 1);
+  const a = new THREE.BufferAttribute(new Float32Array(3 * n), 3);
+  for (let i = 0; i < n; ++i) {
+    if (geometry === post.geometry) a.setXYZ(i, row, p.getX(i) - post.x, p.getY(i) - post.y);
+    else a.setX(i, row);
+  }
+  return a;
+}
+
+const _drawHeight = { value: 0 };
 const _HEADER = [
   "#ifdef USE_INSTANCING",
   "// ---- " + ANIM_GPU_MARKER + " (anim_scenery_gpu.js ?animSceneryGpu) ----",
@@ -240,10 +290,11 @@ const _HEADER = [
   "// R_o (texels 4-6). Posed matrix = T * R_o * (R*S) * P, exactly the matrix",
   "// the CPU path wrote. Everything below the define reads the posed matrix.",
   "uniform highp sampler2D hbAiPoseTex;",
-  "attribute float hbAiPose;",
+  "uniform float hbAiHeight;",
+  "attribute vec3 hbAiPose;",
   "mat4 hbAiInstanceMatrix;",
   "void hbAiPoseSetup() {",
-  "  int hbRow = int(hbAiPose + 0.5);",
+  "  int hbRow = int(hbAiPose.x + 0.5);",
   "  mat4 hbP = mat4(texelFetch(hbAiPoseTex, ivec2(0, hbRow), 0), texelFetch(hbAiPoseTex, ivec2(1, hbRow), 0),",
   "                  texelFetch(hbAiPoseTex, ivec2(2, hbRow), 0), texelFetch(hbAiPoseTex, ivec2(3, hbRow), 0));",
   "  mat3 hbRo = mat3(texelFetch(hbAiPoseTex, ivec2(4, hbRow), 0).xyz,",
@@ -252,6 +303,21 @@ const _HEADER = [
   "  mat4 hbN = instanceMatrix;",
   "  mat4 hbM = mat4(hbRo * mat3(hbN)) * hbP;",
   "  hbM[3].xyz += hbN[3].xyz;",
+  // A subpixel post can disappear for entire rows of samples as the camera
+  // turns. Keep its diamond just over a pixel wide in perspective. Expand
+  // around its own axis after posing. Cap the change on distant silhouettes.
+  "  if (dot(hbAiPose.yz, hbAiPose.yz) > 0.0 && hbAiHeight > 0.0 && projectionMatrix[3][3] == 0.0) {",
+  "    vec3 off = mat3(hbM) * vec3(hbAiPose.yz, 0.0);",
+  "    vec3 centre = (modelViewMatrix * (hbM * vec4(position, 1.0) - vec4(off, 0.0))).xyz;",
+  "    vec3 axis = mat3(modelViewMatrix) * hbM[2].xyz;",
+  "    vec3 n = cross(axis, centre);",
+  "    vec3 perp = mat3(hbM) * vec3(-hbAiPose.z, hbAiPose.y, 0.0);",
+  "    mat3 eye = mat3(modelViewMatrix);",
+  "    float radius = max(abs(dot(n, eye * off)), abs(dot(n, eye * perp)));",
+  "    float pixel = (-2.0 * centre.z) / (abs(projectionMatrix[1][1]) * hbAiHeight);",
+  "    float scale = clamp(0.52 * pixel * length(n.xy) / max(radius, 1e-6), 1.0, 8.0);",
+  "    hbM[3].xyz += (scale - 1.0) * off;",
+  "  }",
   "  hbAiInstanceMatrix = hbM;",
   "}",
   "#define instanceMatrix hbAiInstanceMatrix",
@@ -276,6 +342,8 @@ export function injectAnimInstPose(shader) {
   const withCall = vs.slice(0, at)
     + "void main() {\n#ifdef USE_INSTANCING\n  hbAiPoseSetup();\n#endif"
     + vs.slice(at + "void main() {".length);
+  shader.uniforms = shader.uniforms || {};
+  shader.uniforms.hbAiHeight = _drawHeight;
   shader.vertexShader = _HEADER + withCall;
   return true;
 }
@@ -285,7 +353,7 @@ export function injectAnimInstPose(shader) {
 // ===========================================================================
 const _variantOf = new WeakMap(); // member -> variant
 const _live = new Map();          // variant -> entry
-const _KEY_SUFFIX = "|aiGpu1";
+const _KEY_SUFFIX = "|aiGpu2";
 // Non-enumerable live uniform handles the member's own hooks stash on the
 // (shared) userData. The variant's compile restores them so it never steals
 // the member's handle (materials.js `_LIVE_USERDATA_KEYS`).
@@ -387,6 +455,7 @@ function _drop(v) {
 /** Once per frame: bring every variant up to its member (fades, re-seated maps, needsUpdate). */
 export function syncAnimInstMaterials() {
   if (_live.size === 0) return;
+  _drawHeight.value = globalThis.window?.liveScene3d?.renderer?.domElement?.height || 0;
   _sweepPhase = (_sweepPhase + 1) % FULL_SWEEP_DIV;
   let i = 0;
   for (const [v, e] of _live) {

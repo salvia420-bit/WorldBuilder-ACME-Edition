@@ -483,7 +483,8 @@ console.log("\n-- L14 dusk: fog probe vs the sun, night glint ------------------
 console.log("\n-- L15 reflection cube: viewer position + clouds ------------------");
 {
   const ibl = src("scene3d/ibl_environment.js");
-  check("the PMREM renders from the viewer", ibl.includes("this._pmrem.fromScene(this.skyScene, 0.03, 0.1, 1e7, { position: this._viewPos })"));
+  check("the PMREM renders from the viewer at the shared capture size",
+    ibl.includes("this._pmrem.fromScene(this.skyScene, 0.03, 0.1, 1e7, { position: this._viewPos, size: PMREM_SIZE })"));
   check("...and so does the terrain cube camera",
     /this\._cubeCam\.position\.copy\(this\._viewPos\);\s*this\._cubeCam\.updateMatrixWorld\(true\);\s*this\._cubeCam\.update\(this\.renderer, this\.skyScene\);/.test(ibl));
   check("?waterClouds: default on, =off escape",

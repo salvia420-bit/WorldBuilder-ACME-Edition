@@ -8,7 +8,7 @@
 //! slot of the per-object offset chain (`UpdatePositionInternal`
 //! acclient.c:319989 → `StickyManager::adjust_offset` :388519, planar only,
 //! z zeroed :388557 → `UpdatePhysicsInternal` adds gravity → the transition
-//! validates the move). `step_local_sticky_idle_slice_via_transition` runs
+//! validates the move). `step_local_idle_slice_via_transition` runs
 //! the manual slice's transition pass for those frames instead.
 //!
 //! These pin the fix against the legacy step on the same fixtures: a stuck
@@ -107,7 +107,7 @@ fn stuck_attacker_in_the_air_falls_and_lands() {
     let mut landed_at = None;
     for i in 0..8 {
         assert!(
-            movement.step_local_sticky_idle_slice_via_transition(&mut world, SLICE),
+            movement.step_local_idle_slice_via_transition(&mut world, SLICE),
             "a live sticky target with the chain armed claims the slice ({i})"
         );
         if !world.player.is_airborne {
@@ -137,7 +137,7 @@ fn stuck_attacker_in_the_air_falls_and_lands() {
         stuck_attacker([ground; 81], start, Vector3::new(93.0, 96.0, ground));
     legacy.player.begin_fall();
     movement.set_sticky_idle_transition(false);
-    assert!(!movement.step_local_sticky_idle_slice_via_transition(&mut legacy, SLICE));
+    assert!(!movement.step_local_idle_slice_via_transition(&mut legacy, SLICE));
     for _ in 0..4 {
         movement.step_local_sticky_idle_slice(&mut legacy, SLICE);
     }
@@ -178,7 +178,7 @@ fn stuck_attacker_pulled_uphill_follows_the_ground() {
 
     for i in 0..8 {
         assert!(
-            movement.step_local_sticky_idle_slice_via_transition(&mut world, SLICE),
+            movement.step_local_idle_slice_via_transition(&mut world, SLICE),
             "claims slice {i}"
         );
     }
@@ -225,13 +225,13 @@ fn sticky_idle_transition_is_inert_without_target_or_chain() {
     );
     world.scene.set_local_retail_leash(false);
     assert!(
-        !movement.step_local_sticky_idle_slice_via_transition(&mut world, SLICE),
+        !movement.step_local_idle_slice_via_transition(&mut world, SLICE),
         "chain off"
     );
     world.scene.set_local_retail_leash(true);
     let _ = world.scene.unstick_local_player();
     assert!(
-        !movement.step_local_sticky_idle_slice_via_transition(&mut world, SLICE),
+        !movement.step_local_idle_slice_via_transition(&mut world, SLICE),
         "no target"
     );
 }

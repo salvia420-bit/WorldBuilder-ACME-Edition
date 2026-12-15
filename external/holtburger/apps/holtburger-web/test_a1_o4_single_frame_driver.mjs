@@ -223,8 +223,8 @@ check("claim point is AFTER installSharedDrainHook (no dropped updates during ha
   /installSharedDrainHook\(liveScene3d\);[\s\S]{0,800}?liveScene3d\.singleDriverOn\s*=\s*true;/.test(idxSrc));
 check("claim arms loop.js phase #0 via liveScene3d.singleDriverOn",
   /liveScene3d\.singleDriverOn\s*=\s*true;/.test(idxSrc));
-check("stop() releases the claim",
-  /stop\(\)\s*\{[^}]*_releaseFrameDriverClaim\(\);\s*\}/.test(idxSrc));
+check("stop() releases the claim and removes the frame meter",
+  /stop\(\)\s*\{[^}]*_releaseFrameDriverClaim\(\);\s*removeFrameMeter\(\);\s*\}/.test(idxSrc));
 check("onPause releases the claim",
   /onPause:\s*\(\)\s*=>\s*\{[^}]*_releaseFrameDriverClaim\(\);\s*\}/.test(idxSrc));
 check("onResume re-claims",
@@ -234,6 +234,11 @@ check("onResume re-claims",
   // net-only 2D driver collapsed PVS/scenery streaming (scene3d/index.js
   // _releaseFrameDriverClaim header). onResume re-claims.
   const a = idxSrc.indexOf("function _releaseFrameDriverClaim() {");
+  // A declaration inside preInit3D passes the call-site checks above
+  // but throws when the later init3D callbacks run in the browser.
+  const init = idxSrc.indexOf("export async function init3D(");
+  check("stop and context loss can reach the release helper",
+    init > 0 && a > init && a < idxSrc.indexOf("stop() { running = false;"));
   const body = a >= 0 ? idxSrc.slice(a, idxSrc.indexOf("\n  }\n", a) + 4) : "";
   check("release helper un-claims and does NOT resume the retired 2D driver",
     /__scene3dFrameDriverActive\s*=\s*false;/.test(body) && !body.includes("__resume2dFrameDriver"));

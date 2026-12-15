@@ -27,6 +27,7 @@
 
 import { getFlightHint } from "./residency.js";
 import { setWorldTierWanted, tickWorldTerrain, worldGroundHeight, worldTerrainDiag, prefetchWorldTier } from "./world_terrain.js";
+import { setFarHorizonCovered } from "./far_terrain.js";
 import { setFarForestWanted, tickFarForest, farForestDiag, prefetchFarForest } from "./far_forest.js";
 import { tickDericostWorld } from "./dericost_world.js";
 import { setObjRadiusPolicy, setBldRadiusPolicy } from "./object_radius.js";
@@ -250,7 +251,9 @@ export function tickAltitudePolicy(scene3d, camera, { nowMs, groundAt = null, su
   tickDericostWorld(scene3d, camera, nowMs);
   // the weight opens only once the world tier is actually on screen
   const wd = worldTerrainDiag();
-  _st.worldFrames = wd.active && wd.nodes > 0 ? _st.worldFrames + 1 : 0;
+  const worldReady = wd.active && wd.nodes > 0;
+  setFarHorizonCovered(worldReady);
+  _st.worldFrames = worldReady ? _st.worldFrames + 1 : 0;
   const wTarget = _st.wanted && _st.worldFrames > 6 ? 1 : 0;
   const step = dt / W_RAMP_S;
   _st.w = wTarget > _st.w ? Math.min(wTarget, _st.w + step) : Math.max(wTarget, _st.w - step);

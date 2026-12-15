@@ -73,6 +73,7 @@ uniform sampler2D inputBuffer;
 uniform sampler2D tDepth;
 uniform float uLogFar;
 uniform float uSkyM;
+uniform vec3 uHazeFlight;
 uniform mat4 uInvProj;
 uniform mat4 uCamWorld;
 uniform vec3 uHazeColor;
@@ -99,6 +100,12 @@ void main() {
   float far = 1.0 - exp(-max(length(vpos) - uHaze.y, 0.0) / max(uHaze.z, 1.0));
   float low = exp(-max(wpos.y, 0.0) / max(uHaze.w, 1.0));
   float h = clamp(uHaze.x * far * mix(0.3, 1.0, low), 0.0, uHazeTone.y);
+  // Fade the haze with the distant terrain. Otherwise a straight line
+  // survives the aerial pass wherever the camera clips the haze.
+  if (uHazeFlight.z > 0.0) {
+    float endM = min(uSkyM, uHazeFlight.y);
+    h *= 1.0 - uHazeFlight.z * smoothstep(0.60 * endM, endM, w);
+  }
   vec3 hc = mix(uHazeColor, uHazeColor * vec3(0.80, 0.93, 1.20), uHazeTone.x);
   gl_FragColor = vec4(mix(src.rgb, hc, h), src.a);
 }`;
@@ -127,6 +134,7 @@ export class LayeredHazePass extends Pass {
         // ?reversedZ=on only (declared under USE_REVERSED_DEPTH_BUFFER).
         uNearFar: { value: new THREE.Vector2(0.1, 5000) },
         uSkyM: { value: 4500 },
+        uHazeFlight: { value: new THREE.Vector3() },
         uInvProj: { value: new THREE.Matrix4() },
         uCamWorld: { value: new THREE.Matrix4() },
         uHazeColor: { value: new THREE.Color(0.6, 0.7, 0.85) },
@@ -210,6 +218,7 @@ export class LayeredHazePass extends Pass {
 export const LAYER_HAZE_EFFECT_FRAG = /* glsl */ `
 uniform float uLogFar;
 uniform float uSkyM;
+uniform vec3 uHazeFlight;
 uniform mat4 uInvProj;
 uniform mat4 uCamWorld;
 uniform vec3 uHazeColor;
@@ -235,13 +244,19 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
   float far = 1.0 - exp(-max(length(vpos) - uHaze.y, 0.0) / max(uHaze.z, 1.0));
   float low = exp(-max(wpos.y, 0.0) / max(uHaze.w, 1.0));
   float h = clamp(uHaze.x * far * mix(0.3, 1.0, low), 0.0, uHazeTone.y);
+  // Fade the haze with the distant terrain. Otherwise a straight line
+  // survives the aerial pass wherever the camera clips the haze.
+  if (uHazeFlight.z > 0.0) {
+    float endM = min(uSkyM, uHazeFlight.y);
+    h *= 1.0 - uHazeFlight.z * smoothstep(0.60 * endM, endM, w);
+  }
   vec3 hc = mix(uHazeColor, uHazeColor * vec3(0.80, 0.93, 1.20), uHazeTone.x);
   outputColor = vec4(mix(src.rgb, hc, h), src.a);
 }`;
 
 /** The pass uniforms the effect shares BY REFERENCE (not inputBuffer, not tDepth). */
 export const LAYER_HAZE_EFFECT_UNIFORMS = Object.freeze([
-  "uLogFar", "uNearFar", "uSkyM", "uInvProj", "uCamWorld", "uHazeColor", "uHaze", "uHazeTone",
+  "uLogFar", "uNearFar", "uSkyM", "uHazeFlight", "uInvProj", "uCamWorld", "uHazeColor", "uHaze", "uHazeTone",
 ]);
 
 /**

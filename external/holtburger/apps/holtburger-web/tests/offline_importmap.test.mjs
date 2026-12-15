@@ -75,6 +75,14 @@ await test("scripts/sync-vendor.mjs --check succeeds and all vendor files exist"
   }
 });
 
+await test("the cloud dependency loads without a Node process global", async () => {
+  const src = fs.readFileSync(path.join(VENDOR_DIR, "tiny-invariant/dist/esm/tiny-invariant.js"), "utf8");
+  const { default: invariant } = await import("data:text/javascript," +
+    encodeURIComponent("const process = undefined;\n" + src));
+  invariant(true);
+  assert.throws(() => invariant(false), /Invariant failed/);
+});
+
 // 3. scripts/gen-modulepreload.mjs generates preloads for vendor files and passes --check
 await test("scripts/gen-modulepreload.mjs --check passes and includes vendor modules", () => {
   // gen-modulepreload outputs info to stderr

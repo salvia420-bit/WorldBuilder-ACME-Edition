@@ -22,8 +22,8 @@
 // start inside a disk if it heads away" rule), AGPL-3.0.
 //
 // Pure apart from portalHazards (host reads, never throws) and import-free.
-// The recorded-route legs (replayRoute's main follow, VT nav) and the sidecar
-// requests never pass through here.
+// Recorded-route legs (replayRoute's main follow, VT nav) skip this.
+// Explicit noPortals outdoor trips use the sidecar helpers below.
 
 const ITEM_TYPE_PORTAL = 0x00010000; // ACE ItemType.Portal (PropertyInt 1)
 const ODF_PORTAL = 0x40000; //          ACE ObjectDescriptionFlag.Portal
@@ -98,6 +98,7 @@ export function isPortalObject(host, guid) {
  *   center       {wx, wy}; default the player pose. Portals beyond maxM are dropped.
  *   maxM         default 80
  *   reachM, clearanceM   r = reach + clearance (default 1.5 + 0.8)
+ *   outdoorsOnly ignore EnvCells and positions without a known cell
  *   excludeGuids iterable of guids (the walk's own portal, when known)
  *   target       {wx, wy, maxM?}: the walk's own portal given as a point (a
  *                transit leg); the nearest portal within maxM (25) of it is dropped
@@ -143,6 +144,7 @@ export function portalHazards(host, opts = {}) {
       p = null;
     }
     if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    if (opts.outdoorsOnly && (!p.objCellId || (p.objCellId & 0xffff) >= 0x100)) continue;
     const wx = lbBaseX(p.objCellId) + p.x;
     const wy = lbBaseY(p.objCellId) + p.y;
     if (center && Math.hypot(wx - center.wx, wy - center.wy) > maxM) continue;
@@ -375,8 +377,7 @@ export function originalLegsWalked(legs, walked) {
 }
 
 /**
- * Outdoor half (NOT WIRED yet: global_router.js sends `avoid` only after a
- * blocked leg; seeding its first request is a follow-up). The sidecar contract
+ * For outdoor walking-only requests, the sidecar contract
  * v2 `avoid` circles [{x, y, r}] for the disks within `corridorM` of the
  * straight from -> to line ({wx, wy}), so a request carries `avoid` only when
  * a portal is actually near the way. Disks containing either end are skipped.
@@ -398,6 +399,19 @@ export function sidecarAvoidCircles(disks, from, to, opts = {}) {
   return out;
 }
 
+/** True when a walk enters a known outdoor portal disk between waypoints.
+ * The sidecar uses the same horizontal frame. Both inputs use its wire format. */
+export function crossesPortalCircle(legs, from, circles) {
+  const disks = circles.map(({ x, y, r }) => ({ wx: x, wy: y, r }));
+  let prev = legWorld(from);
+  for (const leg of legs) {
+    const next = legWorld(leg);
+    if (firstBlockingDisk(prev, next, disks, Infinity)) return true;
+    prev = next;
+  }
+  return false;
+}
+
 export default {
   portalAvoidEnabled,
   resolvePortalAvoid,
@@ -406,4 +420,5 @@ export default {
   avoidPortalDisks,
   originalLegsWalked,
   sidecarAvoidCircles,
+  crossesPortalCircle,
 };

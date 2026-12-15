@@ -67,7 +67,7 @@
 // EXTRA-MAP MEMBERS (2026-10-31; realboot census, Holtburg ultra,
 // `?interiorBatch=on`: 364 members carry aoMap + roughnessMap, 14 add an
 // emissiveMap, 14 an emissiveMap alone). The texchan planes materials.js
-// `_applyRough` attaches (an R8 cavity-AO `aoMap`, an RGBA8 linear
+// `_applyRough` attaches (a cavity-AO `aoMap` in .r and a linear
 // `roughnessMap` with the value in .g) and the luminous ladder's `emissiveMap`
 // (materials.js applyFloatLumDiffuse: the diffuse map itself, white emissive
 // times the luminosity) are per surface. A class with a MAP SET (`mapSetOf`:
@@ -159,7 +159,7 @@ export function dummyNormalMap() {
 // Extra-map sets (header "EXTRA-MAP MEMBERS").
 // ===========================================================================
 
-/** The class sampler of the AO page (R8 layers) and of the roughness page (RGBA8 linear layers). */
+/** AO and roughness samplers may reference the same linear RG8 page. */
 export const AO_PAGE_SAMPLER = "hbBatchAoArr";
 export const ROUGH_PAGE_SAMPLER = "hbBatchRghArr";
 

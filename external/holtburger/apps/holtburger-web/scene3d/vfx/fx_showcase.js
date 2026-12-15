@@ -494,6 +494,14 @@ function _build() {
   return mesh;
 }
 
+// Compile through a detached proxy. The live mesh may already belong to a
+// portal or an aura when the login timer fires. Only the tick attaches it.
+export function prepareShowcaseMaterials() {
+  if (!fxTier2Enabled("fxShowcase")) return null;
+  const mesh = _mesh || _build();
+  return { geometry: mesh.geometry, world: mesh.material, glow: _glowMat };
+}
+
 // Late particle pass: with the particles, after the cloud composite.
 registerLateFxSource((out) => { if (_mesh && _mesh.visible && _mesh.parent) out.push(_mesh); });
 // The flares glow (`?fxGlow`): the glow pass draws only them, occluded.

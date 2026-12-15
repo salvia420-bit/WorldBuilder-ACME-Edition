@@ -492,6 +492,24 @@ export class SlotGrid {
 // PressureLadder — the 4-rung degradation ladder (D-06.6/S4)
 // ---------------------------------------------------------------------------
 
+/**
+ * WebAssembly.Memory only grows. Bytes returned to dlmalloc can be reused
+ * without growing it again. Keep the full page count for diagnostics, but
+ * let the ladder release after live allocations fall. Older workers may
+ * report only memoryBytes. A failed poll leaves the previous sample intact.
+ */
+export function recordWasmUsage(reserved, pressure, instance, json) {
+  try {
+    const { memoryBytes, allocLive } = JSON.parse(json);
+    if (!Number.isSafeInteger(memoryBytes) || memoryBytes <= 0) return;
+    reserved[instance] = memoryBytes;
+    pressure[instance] =
+      Number.isSafeInteger(allocLive) && allocLive >= 0 && allocLive <= memoryBytes
+        ? allocLive
+        : memoryBytes;
+  } catch (_) { /* unavailable instance or malformed worker reply */ }
+}
+
 export class PressureLadder {
   /**
    * @param {object} deps
@@ -735,6 +753,14 @@ export class GridResidencyAdapter {
     }
   }
 
+  _resumeParkedTile(tile) {
+    this.grid.setState(tile, SLOT_STATE.LIVE);
+    for (const lbKey of tileLbKeys(tile)) {
+      try { if (this.lru.isParkedLb(lbKey)) this.lru.unparkLb(lbKey); } catch (_) {}
+    }
+    this._stats.reAdopts += 1;
+  }
+
   _admit(tile, opts = {}) {
     const g = this.grid;
     const st = g.stateOf(tile);
@@ -742,11 +768,7 @@ export class GridResidencyAdapter {
     if (st === SLOT_STATE.PARKED) {
       // PARKED → LIVE: pointer re-adopt — zero fetch, zero decode. The
       // loaders' unpark fast-path does the re-attach when feeds re-fire.
-      g.setState(tile, SLOT_STATE.LIVE);
-      for (const lbKey of tileLbKeys(tile)) {
-        try { if (this.lru.isParkedLb(lbKey)) this.lru.unparkLb(lbKey); } catch (_) {}
-      }
-      this._stats.reAdopts += 1;
+      this._resumeParkedTile(tile);
       if (deferStatics) {
         this._stats.feedsFired += 1;
         this._fireTileFastBakes(tile);
@@ -1095,16 +1117,25 @@ export class GridResidencyAdapter {
   sealedEnter(entryLbKey) {
     const entryTile = tileOfLb((entryLbKey >>> 24) & 0xff, (entryLbKey >>> 16) & 0xff);
     if (this.sealedCore && this._sealedEntryTile === entryTile) return;
+    // A direct dungeon hop can temporarily use a parked tile beyond the
+    // frozen window. The window drain below cannot see that previous tile.
+    if (this.sealed) this._parkTile(this._sealedEntryTile);
     this._sealedEntryTile = entryTile;
     this.sealedCore = new Set();
     this.grid.frozen = true;
     this._stats.sealedFreezes += 1;
     this.parkSched.reset();
-    // All outdoor window slots go PARKED via the (amortized) drain path;
-    // the ≤9 tiles within Chebyshev 1 of the entry tile are the pinned
-    // return core — exempt from pressure rungs R1–R3 for the dwell.
+    // The entry tile owns the *indoor* pool ranges too. Parking it cancels
+    // the ongoing room build and makes even a later commit invisible. Keep
+    // that one tile resident while the outdoor groups are hidden. A hop to
+    // a parked neighbour needs only the pointer re-adopt, no outdoor feeds.
+    if (this.grid.stateOf(entryTile) === SLOT_STATE.PARKED) {
+      this._resumeParkedTile(entryTile);
+    }
+    // The surrounding return core stays parked and exempt from R1–R3.
     const toPark = [];
     for (const tile of this.grid.windowTiles) {
+      if (tile === entryTile) continue;
       const st = this.grid.stateOf(tile);
       if (tileChebyshev(tile, entryTile) <= SEALED_CORE_RADIUS_T) {
         this.sealedCore.add(tile);
@@ -1149,6 +1180,9 @@ export class GridResidencyAdapter {
     // Pins release; re-seed is the wiring's job (grid.anchor = null →
     // next update seeds at the exit position; core tiles re-adopt via the
     // PARKED→LIVE pointer path when re-admitted).
+    // A reseed vacates the old window. A direct hop outside that window
+    // must return its borrowed tile too (_parkTile skips window members).
+    if (this.sealed) this._parkTile(this._sealedEntryTile);
     this.sealedCore = null;
     this._sealedEntryTile = -1;
     this._sealedDrainList = null;

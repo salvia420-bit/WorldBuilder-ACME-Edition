@@ -1007,16 +1007,17 @@ export function createLandblockStream(D) {
       // Emit `landblockChanged` on the first known LB and on any
       // subsequent LB transition. Plugins subscribe to clear
       // zone-scoped state (e.g. combat-bar's armed spell).
-      if (lbId !== 0 && lbId !== D.lastLocalPlayerLb) {
+      const collisionShift = lbId !== D.lastLocalPlayerLb;
+      if (lbId !== 0 && collisionShift) {
         const prevLb = D.lastLocalPlayerLb;
         D.lastLocalPlayerLb = lbId;
         if (window.__pluginClient) {
           window.__pluginClient.events.emit("landblockChanged", { prevLb, lbId });
         }
       }
-      if (terrainLbId !== 0 && !terrainPrefetchedLbs.has(terrainLbId)) {
-        // Fire-and-forget; the integrator preserves pose Z on
-        // cache miss until the prefetch lands.
+      // Re-centre the collision rings even if the previous ring already
+      // supplied this tile. The next row across the seam can still be new.
+      if (terrainLbId !== 0 && (collisionShift || !terrainPrefetchedLbs.has(terrainLbId))) {
         ensureTerrainAroundLandblock(terrainLbId);
       }
       // Phase 6 step B follow-up: mirror the terrain prefetch
@@ -1026,8 +1027,8 @@ export function createLandblockStream(D) {
       // walls outside the spawn neighbourhood.
       if (
         lbId !== 0
-        && !buildingAabbsPopulatedLbs.has(lbId)
-        && (!isDericostOutdoor || !buildingAabbsPopulatedLbs.has((lbId & 0xffff0000) >>> 0))
+        && (collisionShift || (!buildingAabbsPopulatedLbs.has(lbId)
+          && (!isDericostOutdoor || !buildingAabbsPopulatedLbs.has((lbId & 0xffff0000) >>> 0))))
       ) {
         ensureBuildingAabbsAroundLandblock(lbId);
       }

@@ -73,6 +73,8 @@ import {
   Bc7RecordSource,
   HBC7_HEADER_BYTES,
   registerFullTierMirror,
+  invalidateFullTierUploads,
+  bc7ClipAlphaGateFor,
   releaseFullTierMirror,
   unregisterFullTierMirror,
   fullTierMirrorStats,
@@ -542,6 +544,15 @@ console.log("PART 7 — materials vertical: PVW build, lane-T upgrade, demote");
   // program already has USE_NORMALMAP and the NRA attach below swaps a texture, not a program.
   check("born with the shared flat-normal placeholder", isFlatNormalPlaceholder(mat.normalMap));
   const versionAtBirth = mat.version;
+  const preview = mat.map;
+  const wind = mc.getCachedVariant(DID, "deformation.windSwayGpu", "tree", () => {});
+  const otherDid = DID + 1;
+  const other = mat.clone();
+  mc.materials.set(otherDid, other);
+  const otherWind = mc.getCachedVariant(otherDid, "deformation.windSwayGpu", "other", () => {});
+  check("two wind variants can start on the same pending preview",
+    wind.map === preview && otherWind.map === preview &&
+    wind.userData.__texFullPending && otherWind.userData.__texFullPending);
 
   // Let the async upgrade settle (worker mock answers in microtasks; the
   // controller + JSON hops need a few macrotask turns).
@@ -552,11 +563,28 @@ console.log("PART 7 — materials vertical: PVW build, lane-T upgrade, demote");
   check("full tier swapped in (32x32)", mat.map.image.width === 32 && mat.userData.__bc7 === true);
   check("fullSwaps counted, pending cleared",
     bc7Stats().fullSwaps === 1 && mat.userData.__texFullPending === undefined);
+  check("only the upgraded surface's wind variant follows the new map",
+    wind.map === mat.map && !wind.userData.__texFullPending &&
+    otherWind.map === preview && otherWind.userData.__texFullPending);
+  check("upgrading a preview with a normal placeholder keeps its material program",
+    mat.version === versionAtBirth, `version ${versionAtBirth} -> ${mat.version}`);
+  const originalFetch = mc._fetchFullTierParsed;
+  mc._fetchFullTierParsed = async () => null;
+  try {
+    const ok = await mc._upgradeCompressedFull(otherDid, other, RS);
+    check("a missing full texture releases both waiters and leaves their preview visible",
+      !ok && !other.userData.__texFullPending && !otherWind.userData.__texFullPending &&
+      other.map === preview && otherWind.map === preview && wind.map === mat.map);
+  } finally {
+    mc._fetchFullTierParsed = originalFetch;
+    mc.materials.delete(otherDid);
+    mc.vfxVariants.delete(`${otherDid}|deformation.windSwayGpu|other`);
+    other.dispose();
+    otherWind.dispose();
+  }
   check("worker NRA attached as normalMap", !!mat.normalMap && bc7Stats().nraAttached === 1);
   check("…replacing the placeholder", !isFlatNormalPlaceholder(mat.normalMap));
-  // The attach in isolation: over the placeholder it must not flag the material (the albedo swap's
-  // own needsUpdate keeps the program key, so three reuses the program; only USE_NORMALMAP changing
-  // would compile, and the placeholder pinned it from birth).
+  // Attaching over the placeholder leaves USE_NORMALMAP enabled.
   {
     const realNormal = mat.normalMap;
     mat.normalMap = flatNormalPlaceholder();
@@ -569,7 +597,7 @@ console.log("PART 7 — materials vertical: PVW build, lane-T upgrade, demote");
     mat.normalMap = null;
     mc._attachWorkerNra(DID, mat, { width: 2, height: 2, plane });
     check("a material born WITHOUT a normal map still flags its recompile", mat.version === v1 + 1);
-    void realNormal; void versionAtBirth;
+    void realNormal;
   }
   check("atlasRefeed fired with the rsId", refeedRs === RS);
   check("record adopted into the budgeted cache", (bc7Source()?.recordCacheStats().records ?? 0) === 1);
@@ -800,6 +828,12 @@ console.log("PART 8 — T15R: rehydrate-v3 full-tier mirror seam + demote rung")
       `fullSwaps=${bc7Stats().fullSwaps} fullFailed=${bc7Stats().fullFailed}`);
     check("no lane-T fetch failure on the second consumer of the same url",
       bc7Stats().fullFailed === 0, `fullFailed=${bc7Stats().fullFailed}`);
+    matS2.map.onUpdate(matS2.map);
+    mcS._evictMatEntry(DID);
+    check("evicting an older DID leaves the other DID's mirror armed",
+      fullTierMirrorStats().armed === 1 && releaseFullTierMirror(RS) > 0);
+    check("one released map does not invalidate its sibling",
+      !textureHasPixels(matS2.map) && textureHasPixels(matS1.map));
   }
 
   // ---- eviction drives the release (the D-05.7 identity) -----------------
@@ -818,6 +852,70 @@ console.log("PART 8 — T15R: rehydrate-v3 full-tier mirror seam + demote rung")
     relE.freed === 1 && relE.bytesFreed > 0, JSON.stringify(relE));
   check("evicted-and-released texture still has a way back",
     releasedTextureCount() === 1 && textureHasPixels(matE.map) === false);
+  // A static batch can still hold matE after its DID leaves the cache.
+  const held = matE.map;
+  mcE._matHandedOut.add(DID);
+  mcE._evictMatEntry(DID);
+  check("a live batch keeps the reload path after material eviction",
+    !mcE.materials.has(DID) && releasedTextureCount() === 1 && !textureHasPixels(held));
+  const restored = await rehydrateReleasedTextures({ reason: "retained", timeoutMs: 5000 });
+  check("all mip levels of an evicted but live map can upload after restore",
+    restored.rehydrated === 1 && restored.failed === 0 && held.mipmaps.every(
+      m => m.data?.byteLength === bc7LevelBytes(m.width, m.height)));
+  held.dispose();
+  check("actual texture disposal drops its restore registration", releasedTextureCount() === 0);
+
+  armAll();
+  const shared = parseHbc7(makeHbc7(64, 64, 0x17));
+  const first = makeBc7Texture(shared), other = makeBc7Texture(shared);
+  registerFullTierMirror(RS, first, async () => shared);
+  first.onUpdate(first);
+  releaseFullTierMirror(RS);
+  check("release leaves shared record descriptors and sibling texture intact",
+    shared.levels[0].data.byteLength > 0 && textureHasPixels(other) && !textureHasPixels(first));
+  const reloaded = await rehydrateReleasedTextures({ reason: "shared" });
+  check("a successful reload waits for the new upload before releasing again",
+    reloaded.rehydrated === 1 && textureHasPixels(first) && releaseFullTierMirror(RS) === 0);
+  first.onUpdate(first);
+  check("the new upload permits a second release", releaseFullTierMirror(RS) > 0);
+  first.dispose();
+  other.dispose();
+
+  armAll();
+  const retained = makeBc7Texture(parseHbc7(makeHbc7(64, 64, 0x11)));
+  registerFullTierMirror(RS, retained, async () => null);
+  retained.onUpdate(retained);
+  invalidateFullTierUploads();
+  check("a pre-loss upload cannot authorize release during a new restore",
+    releaseFullTierMirror(RS) === 0 && textureHasPixels(retained));
+  retained.dispose();
+
+  // A full swap that needed a cutout-preserving BC7 replacement must
+  // also reload that replacement. The original payload would be opaque.
+  armAll();
+  const gate = bc7ClipAlphaGateFor.compressedUpgradeAdmitted;
+  const twin = parseHbc7(makeHbc7(64, 64, 0x29));
+  const owner = new MaterialCache();
+  const source = bc7Source();
+  const fallback = source.hbc7Fallback;
+  let twins = 0;
+  try {
+    bc7ClipAlphaGateFor.compressedUpgradeAdmitted = (_old, proposed) => proposed === twin;
+    source.hbc7Fallback = async () => { twins++; return twin; };
+    const target = await owner.get(DID, async () => [null]);
+    await new Promise(r => setTimeout(r, 50));
+    const bytes = Array.from(target.map.mipmaps[0].data);
+    target.map.onUpdate(target.map);
+    const dropped = releaseFullTierMirror(RS);
+    const pass = await rehydrateReleasedTextures({ reason: "cutout" });
+    check("a compressed cutout reloads from the admitted BC7 twin",
+      twins === 2 && dropped > 0 && pass.rehydrated === 1 &&
+      bytes.every((b, i) => b === target.map.mipmaps[0].data[i]));
+    target.map.dispose();
+  } finally {
+    bc7ClipAlphaGateFor.compressedUpgradeAdmitted = gate;
+    source.hbc7Fallback = fallback;
+  }
 
   // ---- demote rung --------------------------------------------------------
   armAll();

@@ -15,7 +15,9 @@ import {
   flightViewEnabled, viewDistanceM, flightFogBand, quantizedFar, hazeScale, radialAltitude, ecefAnchorForWorld, FLY_ENTER_AGL, FLY_EXIT_AGL,
   highSubjectAgl, objRadiusForAgl, bldRadiusForAgl, flightPrewarmEnabled,
 } from "../scene3d/altitude_policy.js";
-import { TERRAIN_SHARED_TAIL_GLSL } from "../scene3d/terrain_shared_glsl.js";
+import {
+  TERRAIN_SHARED_TAIL_GLSL, terrainCloudReceiver, terrainCloudCascades, publishTerrainCloud,
+} from "../scene3d/terrain_shared_glsl.js";
 import { LB_HANDOFF_GLSL } from "../scene3d/lb_presence.js";
 
 let passed = 0, failed = 0;
@@ -58,11 +60,12 @@ console.log("-- W2 CDLOD selection ---------------------------------------------
   check("...and the count drops", high.length < nodes.length, `${high.length} vs ${nodes.length}`);
   // the level ranges double
   check("ranges double per level", DEFAULT_RANGE0_M === 2304 && levelRange(3) === 2304 * 8 && levelRange(0, 2000) === 2000);
-  // a neighbour is never more than one level apart along the camera's row (CDLOD property)
+  // At the default range this row changes by one level at a time.
+  // terrain_joins_smoke.mjs also checks two-level jumps on a shorter range.
   const row = nodes.filter((n) => cam.y >= n.y0 && cam.y < n.y0 + n.size).sort((a, b) => a.x0 - b.x0);
   let maxJump = 0;
   for (let i = 1; i < row.length; i += 1) maxJump = Math.max(maxJump, Math.abs(row[i].level - row[i - 1].level));
-  check("adjacent nodes differ by at most one level (morph is crack-free)", maxJump <= 1, String(maxJump));
+  check("adjacent nodes in this row differ by at most one level", maxJump <= 1, String(maxJump));
   // frustum hook: rejecting everything west of the camera removes those nodes
   const east = selectNodes(cam, { visible: (x0, y0, s) => x0 + s > cam.x - 1 });
   check("visible() culls nodes", east.length < nodes.length && east.every((n) => n.x0 + n.size > cam.x - 1));
@@ -95,6 +98,29 @@ check("fragment: takram cloud shadow cascade sampling (uCloudShadowMap + uCloudS
   /uniform sampler2DArray uCloudShadowMap;/.test(WORLD_FRAGMENT_GLSL) && /uCloudShadowMatrix0/.test(WORLD_FRAGMENT_GLSL)
   && /terrainApplyLight\(albedo, ndotl, cloudShadow, 1\.0\)/.test(WORLD_FRAGMENT_GLSL));
 check("fragment: the SHARED lighting + fog tail, verbatim", WORLD_FRAGMENT_GLSL.includes(TERRAIN_SHARED_TAIL_GLSL));
+{
+  const scene = {}, other = {}, texture = {}, nextFrame = {};
+  const world = terrainCloudReceiver(scene), near = terrainCloudCascades(scene);
+  const matrix = x => ({ elements: new Float32Array(16).fill(x) });
+  const transforms = [matrix(10), matrix(20), matrix(30)];
+  publishTerrainCloud(scene, texture, transforms, 0.75);
+  const patch = { ...terrainCloudReceiver(scene) };
+  transforms[1].elements.fill(45);
+  check("a patch streamed between shadow passes starts with the entire current frame",
+    patch.uCloudShadowMap.value === texture && patch.uCloudShadowEnabled.value === 1 &&
+    patch.uCloudShadowStrength.value === 0.75 && patch.uCloudShadowMatrix0.value[4] === 10 &&
+    patch.uCloudShadowMatrix1.value[4] === 20 && patch.uCloudShadowMatrix2.value[4] === 30 &&
+    near.uCloudShadowMatrix1 === patch.uCloudShadowMatrix1);
+  publishTerrainCloud(scene, nextFrame, transforms.slice(0, 2), 1);
+  check("ping-pong swap and quality change reach every receiver together",
+    world.uCloudShadowMap.value === nextFrame && patch.uCloudShadowMap.value === nextFrame &&
+    near.uCloudShadowMatrix1.value[4] === 45 && patch.uCloudShadowStrength.value === 1 &&
+    near.uCloudShadowMatrix2.value.every(v => v === 0) &&
+    terrainCloudReceiver(other).uCloudShadowMap.value === null);
+  publishTerrainCloud(scene, null);
+  check("indoor, night and teardown release the render target", patch.uCloudShadowEnabled.value === 0 &&
+    world.uCloudShadowMap.value === null);
+}
 check("no backticks inside the GLSL", !WORLD_VERTEX_GLSL.slice(1).includes("`") && !WORLD_FRAGMENT_GLSL.slice(1).includes("`"));
 
 console.log("-- W5 altitude terms ----------------------------------------------------");

@@ -178,6 +178,9 @@ function lbMesh(lbX, lbY, subdiv, gouraudFlagOn = true) {
     uniforms: {
       // terrain.js seeds this as TERRAIN_GOURAUD_ON && geom.getAttribute(...)
       uAcGouraudEnabled: { value: (gouraudFlagOn && subdiv) ? 1.0 : 0.0 },
+      uCloudShadowMatrix1: { value: new Float32Array(16) },
+      uCloudShadowMatrix2: { value: new Float32Array(16) },
+      uWaterPassMask: { value: 0 },
       uSunDir: { value: new THREE.Vector3(0, 0, 1) },
       uTime: { value: 0 },
     },
@@ -219,6 +222,19 @@ for (const order of ["subdiv-first", "base-first"]) {
   check("passthroughCount is 0", st && st.passthroughCount === 0,
     `passthrough=${st ? st.passthroughCount : "?"}`);
   check("attrMismatches is 0", st && st.attrMismatches === 0);
+  for (const name of ["uCloudShadowMatrix1", "uCloudShadowMatrix2"]) {
+    const shared = meshes[0].material.uniforms[name];
+    shared.value[1] = 0.25;
+    check(`${name} receives projection updates after batch creation`,
+      st?.material.uniforms[name] === shared && st.material.uniforms[name].value[1] === 0.25);
+  }
+  const marker = meshes[0].material.uniforms.uWaterPassMask;
+  marker.value = 1;
+  check("the batch sees the water marker while the composer runs",
+    st?.material.uniforms.uWaterPassMask === marker && st.material.uniforms.uWaterPassMask.value === 1);
+  marker.value = 0;
+  check("the batch stops marking water after the composer returns",
+    st?.material.uniforms.uWaterPassMask?.value === 0);
   check("uAcGouraudEnabled promoted to 1 (a subdivided LB proved the flag is on)",
     st && st.material.uniforms.uAcGouraudEnabled.value === 1.0,
     `value=${st ? st.material.uniforms.uAcGouraudEnabled.value : "?"}`);

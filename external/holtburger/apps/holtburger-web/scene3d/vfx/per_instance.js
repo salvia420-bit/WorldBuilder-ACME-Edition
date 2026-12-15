@@ -25,9 +25,8 @@
 // variant material):
 //   - singleton THREE.Mesh        -> modelMatrix[3].xy   (node at placement)
 //   - THREE.InstancedMesh         -> instanceMatrix[3].xy (setMatrixAt placement)
-//   - THREE.BatchedMesh           -> batchingMatrix[3].xy (setMatrixAt placement)
-// All three place world XY in the matrix translation, so the hash input is
-// distinct per object and frame-stable (the placement never moves at render time).
+//   - THREE.BatchedMesh           -> placement plus the bucket's AC XY origin
+// The hash stays fixed per placement while nearby regions load and unload.
 //
 // USAGE: a frag component calls ensureVfxHashVarying(shader) FIRST inside its
 // inject(shader, ctx), then reads `vVfxHash` in its fragment GLSL. The helper is
@@ -94,9 +93,15 @@ export const VFX_HASH_PARS_VERTEX = [
 // scope; instanceMatrix is a USE_INSTANCING attribute; modelMatrix is a uniform.
 export const VFX_HASH_ASSIGN_VERTEX = [
   "#ifdef USE_BATCHING",
-  "  vVfxHash = vfxHash01(batchingMatrix[3].xy);",
+  // AC X/Y are Three X/-Z. Add the origin in the same frame as the instance
+  // so two parts of a tree retain the same wind phase across material groups.
+  "  vVfxHash = vfxHash01(batchingMatrix[3].xy + vec2(modelMatrix[3].x, -modelMatrix[3].z));",
   "#elif defined( USE_INSTANCING )",
   "  vVfxHash = vfxHash01(instanceMatrix[3].xy);",
+  "#elif defined( HB_WIND_WORLD_XY )",
+  // Plain foliage and its batched neighbours need the same AC coordinates
+  // in both colour and shadow passes. Three's Y is height in this scene.
+  "  vVfxHash = vfxHash01(vec2(modelMatrix[3].x, -modelMatrix[3].z));",
   "#else",
   "  vVfxHash = vfxHash01(modelMatrix[3].xy);",
   "#endif",

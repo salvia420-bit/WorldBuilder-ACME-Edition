@@ -155,10 +155,11 @@
 // centred on the player before each sync.
 
 import { registerTerrainVfx, wireframeActive } from "./terrain_vfx.js";
+import { TERRAIN_CLOUD_GLSL, terrainCloudReceiver } from "./terrain_shared_glsl.js";
 import { SSAO_GRASS_MARKER } from "./ssao_marker.js";
 // 2026-10-08 — no blades inside building interiors (owner: "grass poking
 // through the building interior cells").
-import { createInteriorMask, grassIndoorCullEnabled, INTERIOR_MASK_GLSL } from "./grass_interior_mask.js";
+import { createInteriorMask, grassIndoorCullEnabled, INTERIOR_MASK_GLSL, nearestTownGround } from "./grass_interior_mask.js";
 // 2026-10-23 — `?terrainGrassGpu`. grass_gpu_place.js imports THIS module back
 // (GRASS_VARIANTS / GRASS_DEFAULTS), so its CONSTANT exports are read only
 // inside functions here, never at module top level (ESM cycle, see its header).
@@ -182,6 +183,8 @@ import { createScatterPool, SCATTER_FADE_GLSL, scatterHash01 } from "./terrain_s
 // from Rust (scene3d/rust/terrain_fx.js); null when off = terrain_scatter.js's own scan.
 import { rustScatterPlanner } from "./rust/terrain_fx.js";
 import { ensureVfxHashVarying, VFX_HASH_ASSIGN_VERTEX } from "./vfx/per_instance.js";
+import { TERRAIN_FX_LIGHT_GLSL, TERRAIN_FX_LIGHT_UNIFORMS } from "./vfx/fx_lights.js";
+import { fxTier1UrlValue } from "./vfx/fx_tier1.js";
 import { treeWindStrength, treeWindDir } from "./tree_wind.js";
 import {
   terrainGrassEnabled,
@@ -215,7 +218,7 @@ export const GRASS_DEFAULTS = Object.freeze({
   windFreqHz: 0.15,
   windFlutter: 0.3,
   windWave: 0.06,         // radians of phase per metre downwind — rolling gusts
-  bowAmount: 0.12,        // static forward bow, fraction of blade height
+  bowAmount: 0.24,        // static forward bow, fraction of blade height
   lean: 0.35,             // how far a blade leans downhill with the ground normal
   aoBase: 0.42,           // root-of-blade earthy soil/humus AO (0.42x at vBladeT = 0)
   stompBend: 0.88,        // fraction of height removed at full stomp
@@ -284,6 +287,7 @@ export const GRASS_VARIANTS = Object.freeze({
 export const GRASS_CODES = Object.freeze(
   Object.keys(GRASS_VARIANTS).map((k) => k | 0).sort((a, b) => a - b),
 );
+const GRASS_CODE_MASK = GRASS_CODES.reduce((bits, code) => bits | (1 << code), 0);
 
 // ---------------------------------------------------------------------------
 // Blade geometry — authored ONCE, in UNIT space.
@@ -307,8 +311,8 @@ const _GRASS_U_MARGIN = 1.5 / 64.0;
 export const GRASS_BLADE_POSITIONS = Object.freeze([
   -0.5, 0.0, 0.0,
   0.5, 0.0, 0.0,
-  -0.35, 0.08, 0.55,
-  0.35, 0.08, 0.55,
+  -0.28, 0.08, 0.55,
+  0.28, 0.08, 0.55,
   0.0, 0.22, 1.0,
 ]);
 export const GRASS_BLADE_INDICES = Object.freeze([0, 1, 2, 2, 1, 3, 2, 3, 4]);
@@ -388,6 +392,7 @@ const GRASS_VERTEX_DECLS = [
   "uniform vec2 uGrassLodScale;",
   "uniform float uGrassLodSoft;",
   "uniform float uGrassEnvLive;",
+  "uniform vec4 uGrassTown;",
   "uniform float uGrassWaterLevel;",
   "uniform float uGrassCamCull;",
   "uniform vec3 uGrassCamPos;",
@@ -401,6 +406,7 @@ const GRASS_VERTEX_DECLS = [
   "attribute float aRank;",
   "varying vec3 vGrassTint;",
   "varying float vGrassBladeT;",
+  "varying float vGrassX;",
   "varying vec3 vGrassWorldPos;",
   "varying float vGrassViewDepth;",
   "varying vec3 vGrassAcNrm;",
@@ -409,6 +415,7 @@ const GRASS_VERTEX_DECLS = [
 const GRASS_FRAGMENT_DECLS = [
   "varying vec3 vGrassTint;",
   "varying float vGrassBladeT;",
+  "varying float vGrassX;",
   "varying vec3 vGrassWorldPos;",
   "varying float vGrassViewDepth;",
   "varying vec3 vGrassAcNrm;",
@@ -567,6 +574,7 @@ const GRASS_GPU_LIVE_KEEP_GLSL = [
 const GRASS_FRAGMENT_HELPERS_GLSL = [
   "#ifdef HB_GRASS_CLOUD",
   "uniform highp sampler2DArray uGrassCloudMap;",
+  TERRAIN_CLOUD_GLSL,
   "#endif",
   "#ifdef HB_GRASS_CSM",
   "uniform highp sampler2DShadow uGrassCsmMap0;",
@@ -651,6 +659,21 @@ function _grassVertexSnippet(gpu = false) {
     "        hbS.y *= 1.28;",
     "      }",
     "      hbS.x = min(hbS.x, aScale.x * uGrassLodScale.x * 2.25);",
+    "    }",
+    "    // A worn turf around the public square. Use the rooted position",
+    "    // and the same clump field across all rings. Moss stays a mat.",
+    "    if (uGrassTown.w > 0.0) {",
+    "      float dTown = length(vec3(hbWorld, hbGroundZ) - uGrassTown.xyz);",
+    "      hbTown = (1.0 - smoothstep(9.0, 47.0, dTown + 6.0 * (0.5 - hbClump)))",
+    "             * (1.0 - smoothstep(0.65, 0.99, aFamilyParam));",
+    "      hbS *= mix(vec2(1.0), vec2(0.43, 0.80), hbTown);",
+    "    }",
+    "    // A distant ring widens blades so they still cover a pixel. Limit",
+    "    // that gain near a detached camera, leaving its placement unchanged.",
+    "    if (uGrassCamCull > 0.5 && uGrassLodScale.y > 3.0) {",
+    "      vec3 toBlade = vec3(hbWorld, hbGroundZ) - uGrassCamPos;",
+    "      float nearView = 1.0 - smoothstep(36.0, 576.0, dot(toBlade, toBlade));",
+    "      hbS *= mix(vec2(1.0), min(vec2(1.0), vec2(1.35, 3.0) / uGrassLodScale), nearView);",
     "    }",
     "    vec3 hbP = vec3(transformed.x * hbS.y, transformed.y * hbS.y, transformed.z * hbS.x);",
     "    // Static forward bow & per-blade posture/arch curve (stiff shoots + graceful arches).",
@@ -760,6 +783,7 @@ function _grassVertexSnippet(gpu = false) {
     "    // Authored blade height runs 0..1, so position.z IS the normalised",
     "    // height along the blade — no uniform, no per-model constant.",
     "    float hbH = clamp(position.z, 0.0, 1.0);",
+    "    float hbTown = 0.0;",
     ...(gpu ? [
       "    // 2026-10-23: a dead blade (not placed, or zero size: see the gpu",
       "    // placement block) skips the look. Every vertex goes onto its origin,",
@@ -785,8 +809,9 @@ function _grassVertexSnippet(gpu = false) {
       "      hbBaseTint = hbGrassVarietyTint(hbWorld, hbH, aTint, aNormal, aFamilyParam, vVfxHash, aRot);",
       "    }",
     ]),
-    "    vGrassTint = hbBaseTint;",
+    "    vGrassTint = hbBaseTint * mix(1.0, 0.88, hbTown);",
     "    vGrassBladeT = hbH;",
+    "    vGrassX = position.x;",
     "    vGrassAcNrm = dot(aNormal, aNormal) > 1e-6 ? normalize(aNormal) : vec3(0.0, 0.0, 1.0);",
     ...(gpu ? [
       "    vec4 hbWPos4 = modelMatrix * vec4(transformed, 1.0);",
@@ -830,7 +855,12 @@ function _grassGroundNormalSnippet() {
 function _grassMarkerSnippet() {
   return [
     "  // ---- " + GRASS_MARKER + " (terrain_grass.js, ssao marker) ----",
+    "  #ifdef ALPHA_TO_COVERAGE",
+    "  // The sample mask consumes this alpha. Blending writes the zero AO marker.",
+    "  gl_FragColor.a = hbGrassCoverage;",
+    "  #else",
     "  gl_FragColor.a = mix(gl_FragColor.a, 0.0, uSsaoGrassMarker);",
+    "  #endif",
     "  // ---- " + GRASS_END + " ----",
   ].join("\n");
 }
@@ -848,10 +878,44 @@ function _grassNormalSnippet() {
 function _grassFragmentSnippet() {
   return [
     "  // ---- " + GRASS_MARKER + " (terrain_grass.js, fragment) ----",
+    "  // Signed distance to a centre leaf and two shorter leaves on either",
+    "  // side. Widen the leaves until they meet as the card recedes.",
+    "  float hbLeafLight = 1.0;",
+    "  float hbSpan = fwidth(vGrassX);",
+    "  float hbDetail = 1.0 - smoothstep(0.04, 0.192, hbSpan);",
+    "  float hbGrassCoverage = 1.0;",
+    "  if (hbDetail > 0.001) {",
+    "    float t = vGrassBladeT;",
+    "    float arch = t * (1.0 - t);",
+    "    float x = vGrassX - arch * (vVfxHash - 0.5) * 0.92;",
+    "    float u = abs(x);",
+    "    float seed = fract(vVfxHash * 11.41 + sign(x) * 0.321);",
+    "    float low = fract(vVfxHash * 5.21 - sign(x) * 0.11);",
+    "    float h1 = 0.42 + seed * 0.35;",
+    "    float h2 = 0.23 + low * 0.20;",
+    "    float s1 = 0.115 + arch * (0.77 - 0.74 * seed);",
+    "    float s2 = 0.238 + arch * (0.53 + 0.35 * low);",
+    "    float centre = u - 0.099 * (1.0 - t * t);",
+    "    float side = abs(u - s1) - 0.095 * (1.0 - t / h1);",
+    "    float outer = abs(u - s2) - 0.084 * (1.0 - t / h2);",
+    "    float gap = min(centre, min(side, outer));",
+    "    float edge = 0.23 * (1.0 - hbDetail) - gap;",
+    "    #ifdef ALPHA_TO_COVERAGE",
+    "    hbGrassCoverage = clamp(0.5 + edge / max(0.001, hbSpan), 0.0, 1.0);",
+    "    if (hbGrassCoverage <= 0.0) discard;",
+    "    #else",
+    "    if (edge < 0.0) discard;",
+    "    #endif",
+    "    float ridge = 1.0 - smoothstep(0.0, 0.055, abs(x + 0.02));",
+    "    float tone = centre < min(side, outer) ? 0.90 + 0.29 * ridge : mix(0.71, 1.16, seed);",
+    "    hbLeafLight = mix(1.0, tone, hbDetail);",
+    "  }",
     "  diffuseColor.rgb *= vGrassTint;",
     "  // ---- " + GRASS_END + " ----",
   ].join("\n");
 }
+
+const grassFxLights = fxTier1UrlValue("terrainLights") !== false;
 
 function _grassLightSyncSnippet() {
   return [
@@ -859,14 +923,7 @@ function _grassLightSyncSnippet() {
     "    float hbCloudSh = 1.0;",
     "    #ifdef HB_GRASS_CLOUD",
     "      if (uGrassCloudOn > 0.5) {",
-    "        vec4 hbCsClip = uGrassCloudMat0 * vec4(vGrassWorldPos, 1.0);",
-    "        hbCsClip /= max(abs(hbCsClip.w), 1e-6);",
-    "        vec2 hbCsUv = hbCsClip.xy * 0.5 + 0.5;",
-    "        if (hbCsUv.x >= 0.0 && hbCsUv.x <= 1.0 && hbCsUv.y >= 0.0 && hbCsUv.y <= 1.0) {",
-    "          vec4 hbCsTap = texture(uGrassCloudMap, vec3(hbCsUv, 0.0));",
-    "          float hbCsOd = max(0.0, hbCsTap.b + hbCsTap.a);",
-    "          hbCloudSh = clamp(exp(-hbCsOd * uGrassCloudStrength), 0.3, 1.0);",
-    "        }",
+    "        hbCloudSh = terrainCloudShadow(uGrassCloudMap, uGrassCloudMat0, vGrassWorldPos, uGrassCloudStrength);",
     "      }",
     "    #endif",
     "    float hbCsmRaw = 1.0;",
@@ -875,27 +932,32 @@ function _grassLightSyncSnippet() {
     "        hbCsmRaw = hbGrassCsmFactor(vGrassWorldPos, vGrassViewDepth);",
     "      }",
     "    #endif",
-    "    float hbCsmSh = mix(1.0 - uGrassCsmShade * uGrassCsmStrength, 1.0, hbCsmRaw);",
-    "    float hbCsmDir = mix(1.0 - 0.85 * uGrassCsmStrength, 1.0, hbCsmRaw);",
-    "    // Cohesive grass shading: blade base normal (65%) and color (70%) pickup from underlying ground",
-    "    vec3 hbGrassGroundN = normalize(vGrassAcNrm);",
-    "    vec3 hbNrmAc = normalize(mix(hbGrassGroundN, normal, 0.35 + 0.65 * vGrassBladeT));",
+    "    // A full-strength cascade removes the direct sun only. Multiplying",
+    "    // the final colour again also removed the ambient in shaded tufts.",
+    "    float hbCsmDir = mix(1.0 - uGrassCsmShade * uGrassCsmStrength, 1.0, hbCsmRaw);",
+    "    // vNormal is view-space. Mixing it with AC terrain normals made",
+    "    // whole fields change brightness as the camera turned.",
+    "    vec3 hbNrmAc = normalize(vGrassAcNrm);",
     "    diffuseColor.rgb = mix(vGrassTint * 0.70 + diffuseColor.rgb * 0.30, diffuseColor.rgb, smoothstep(0.0, 0.70, vGrassBladeT));",
-    "    // Root-to-tip AO (darken blade base by 40-50%)",
-    "    float hbRootAo = smoothstep(0.0, 0.45, vGrassBladeT) * 0.58 + 0.42;",
+    "    // vGrassTint already includes root shading. Apply the same single",
+    "    // cosine as terrainAcGouraud and let night colour come from ambient.",
     "    float hbSunMag = length(uGrassSunVec);",
     "    vec3 hbSunDirAc = hbSunMag > 1e-4 ? (uGrassSunVec / hbSunMag) : vec3(0.0, 0.0, 1.0);",
-    "    float hbNdotl = mix(0.65, 1.0, clamp(dot(hbNrmAc, hbSunDirAc), 0.0, 1.0));",
     "    float hbAcL = max(0.0, dot(hbNrmAc, uGrassSunVec));",
     "    vec3 hbAcC = min(vec3(1.0), uGrassSunColor * (hbAcL * hbCsmDir) + uGrassAmbColor * uGrassAmbLevel);",
-    "    vec3 hbBaseLit = diffuseColor.rgb * 0.34 * hbAcC * hbNdotl * hbCloudSh * hbCsmSh * hbRootAo;",
+    "    float hbGrassGain = mix(0.36, 0.68, smoothstep(0.0, 0.35, hbSunMag));",
+    "    vec3 hbBaseLit = diffuseColor.rgb * hbGrassGain * hbAcC * hbCloudSh;",
+    ...(grassFxLights ? [
+      "    vec3 hbGrassNWorld = vec3(hbNrmAc.x, hbNrmAc.z, -hbNrmAc.y);",
+      "    hbBaseLit += hbTerrainFxLights(vGrassWorldPos, hbGrassNWorld, diffuseColor.rgb);",
+    ] : []),
     "    float hbSunElevGate = smoothstep(0.06, 0.22, hbSunDirAc.z) * clamp(hbSunMag * 1.25, 0.0, 1.0);",
     "    float hbUnocc = clamp((hbCloudSh - 0.3) / 0.7, 0.0, 1.0) * hbCsmRaw;",
-    "    vec3 hbViewDir = normalize(vGrassWorldPos - cameraPosition);",
-    "    // Wrap subsurface scattering (SSS) for backlit sun translucency",
-    "    float hbFwd = pow(clamp(dot(hbViewDir, -uGrassSunDirWorld - hbGrassGroundN * 0.35), 0.0, 1.0), 3.0);",
+    "    vec3 hbViewDir = normalize(cameraPosition - vGrassWorldPos);",
+    "    // Forward scattering for backlit sun translucency, both vectors in world space.",
+    "    float hbFwd = pow(clamp(dot(hbViewDir, -uGrassSunDirWorld), 0.0, 1.0), 3.0);",
     "    vec3 hbTrans = diffuseColor.rgb * vec3(0.30, 0.34, 0.09) * uGrassSunColor * (hbFwd * hbSunElevGate * hbUnocc * smoothstep(0.25, 1.0, vGrassBladeT) * 0.45);",
-    "    outgoingLight = hbBaseLit + hbTrans;",
+    "    outgoingLight = (hbBaseLit + hbTrans) * hbLeafLight;",
     "  }",
   ].join("\n");
 }
@@ -1048,6 +1110,10 @@ function _injectGrass(shader, gpu) {
   for (const decl of GRASS_FRAGMENT_DECLS) fs = _ensureDecl(fs, decl, "void main() {");
   if (fs.indexOf("hbGrassCsmTap") === -1 && fs.indexOf("HB_GRASS_CLOUD") === -1) {
     fs = fs.replace("void main() {", GRASS_FRAGMENT_HELPERS_GLSL + "\nvoid main() {");
+  }
+  if (grassFxLights) {
+    Object.assign(shader.uniforms ??= {}, TERRAIN_FX_LIGHT_UNIFORMS);
+    fs = fs.replace("void main() {", TERRAIN_FX_LIGHT_GLSL + "\nvoid main() {");
   }
   shader.fragmentShader = fs;
 
@@ -1393,6 +1459,7 @@ export function createTerrainGrassProvider(opts = {}) {
   // Uniform bag — one `{value}` object per uniform, bound BY REFERENCE into the
   // compiling shader (plan §5.6) so the per-frame writes below reach the GPU
   // with no material rebuild and no recompile.
+  const clouds = terrainCloudReceiver(opts.scene3d);
   const uniforms = {
     uTime: { value: 0 },
     uGrassWindAmp: { value: GRASS_DEFAULTS.windAmp },
@@ -1422,6 +1489,7 @@ export function createTerrainGrassProvider(opts = {}) {
     uGrassLodSoft: { value: GRASS_DEFAULTS.lodSoft },
     // Live environmental exclusions, camera frustum-cone discard, terrain sky/dusk sync, cloud + CSM shadows.
     uGrassEnvLive: { value: 0 },
+    uGrassTown: { value: { x: 0, y: 0, z: 0, w: 0 } },
     uGrassWaterLevel: { value: -1e9 },
     uGrassCamCull: { value: 0 },
     uGrassCamPos: { value: THREE && typeof THREE.Vector3 === "function" ? new THREE.Vector3(0, 0, 0) : { x: 0, y: 0, z: 0 } },
@@ -1433,10 +1501,12 @@ export function createTerrainGrassProvider(opts = {}) {
     uGrassAmbColor: { value: THREE && typeof THREE.Vector3 === "function" ? new THREE.Vector3(0.5, 0.5, 0.55) : { x: 0.5, y: 0.5, z: 0.55 } },
     uGrassAmbLevel: { value: 0.25 },
     uGrassSunDirWorld: { value: THREE && typeof THREE.Vector3 === "function" ? new THREE.Vector3(0, 1, 0) : { x: 0, y: 1, z: 0 } },
-    uGrassCloudOn: { value: 0 },
-    uGrassCloudMap: { value: null },
-    uGrassCloudMat0: { value: THREE && typeof THREE.Matrix4 === "function" ? new THREE.Matrix4() : { elements: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] } },
-    uGrassCloudStrength: { value: 1 },
+    uGrassCloudOn: clouds.uCloudShadowEnabled,
+    uGrassCloudMap: clouds.uCloudShadowMap,
+    uGrassCloudMat0: clouds.uCloudShadowMatrix0,
+    uCloudShadowMatrix1: clouds.uCloudShadowMatrix1,
+    uCloudShadowMatrix2: clouds.uCloudShadowMatrix2,
+    uGrassCloudStrength: clouds.uCloudShadowStrength,
     uGrassCsmOn: { value: 0 },
     uGrassCsmMap0: { value: null },
     uGrassCsmMap1: { value: null },
@@ -1476,6 +1546,21 @@ export function createTerrainGrassProvider(opts = {}) {
     uniforms.uGrassWindAmp.value = GRASS_DEFAULTS.windAmp * treeWindStrength();
   }
 
+  // Let MSAA smooth the cut edges on targets where the AO pass consumes
+  // grass alpha. Coverage is evaluated before blending. Copy RGB exactly,
+  // then write alpha zero on covered samples so the AO marker survives.
+  // Single-sample and ordinary alpha targets use the opaque cutout.
+  function grassBeforeRender(renderer) {
+    const cover = SSAO_GRASS_MARKER.value === 1 && renderer.getRenderTarget()?.samples > 1;
+    if (this.alphaToCoverage === cover) return;
+    this.alphaToCoverage = cover;
+    this.blending = cover ? THREE.CustomBlending : THREE.NormalBlending;
+    this.blendSrc = cover ? THREE.OneFactor : THREE.SrcAlphaFactor;
+    this.blendDst = cover ? THREE.ZeroFactor : THREE.OneMinusSrcAlphaFactor;
+    this.blendSrcAlpha = this.blendDstAlpha = cover ? THREE.ZeroFactor : null;
+    this.needsUpdate = true;
+  }
+
   // One material per ring, all with the SAME onBeforeCompile source — three's
   // default program cache key — so the rings share one program (plan §5.4)
   // while each binds its own uniform bag.
@@ -1485,11 +1570,12 @@ export function createTerrainGrassProvider(opts = {}) {
     const m = new THREE.MeshLambertMaterial({
       color: 0xffffff,
       side: THREE.DoubleSide !== undefined ? THREE.DoubleSide : undefined,
-      // Blades are opaque geometry; no alpha test, no blending, no sorting cost.
+      // Keep opaque draw ordering and ordinary depth writes.
       transparent: false,
       fog: true,
     });
     m.name = "terrain-grass";
+    m.onBeforeRender = grassBeforeRender;
     m.onBeforeCompile = (shader) => {
       shader.uniforms = shader.uniforms || {};
       for (const key of Object.keys(bag)) shader.uniforms[key] = bag[key];
@@ -1510,6 +1596,7 @@ export function createTerrainGrassProvider(opts = {}) {
       fog: true,
     });
     m.name = "terrain-grass";
+    m.onBeforeRender = grassBeforeRender;
     m.onBeforeCompile = (shader) => {
       shader.uniforms = shader.uniforms || {};
       for (const key of Object.keys(bag)) shader.uniforms[key] = bag[key];
@@ -1539,10 +1626,9 @@ export function createTerrainGrassProvider(opts = {}) {
     if (canDraw) {
       gpuScratch = { m: new THREE.Matrix4(), inv: new THREE.Matrix4(), frustum: new THREE.Frustum(), cam: new THREE.Vector3() };
     }
-    // Tile z extents from the field's per-landblock min/max (null = no resident
-    // ground under the tile: every blade there is dead, so it is culled).
+    // Null when none of the cells under the tile can grow a blade.
     const zOut = { min: 0, max: 0 };
-    const zRange = (x0, y0, x1, y1) => (field ? field.heightRange(x0, y0, x1, y1, zOut) : null);
+    const zRange = (x0, y0, x1, y1) => field?.heightRangeForCodes(x0, y0, x1, y1, GRASS_CODE_MASK, zOut);
     try {
       for (const ring of layout) {
         const st = grassGpuRingState(ring, cfg);
@@ -1724,6 +1810,10 @@ export function createTerrainGrassProvider(opts = {}) {
 
   function syncLiveScene(ctx) {
     const sc = (ctx && ctx.scene3d) || opts.scene3d || null;
+    const town = nearestTownGround(sc?.worldRoot, ctx?.playerPos);
+    const lawn = uniforms.uGrassTown.value;
+    lawn.w = town ? 1 : 0;
+    if (town) { lawn.x = town.x; lawn.y = town.y; lawn.z = town.z; }
     if (!sc) {
       uniforms.uGrassEnvLive.value = 0;
       uniforms.uGrassSkySync.value = 0;
@@ -1775,20 +1865,10 @@ export function createTerrainGrassProvider(opts = {}) {
       }
       uniforms.uGrassSkySync.value = 1;
 
-      const csTex = tu.uCloudShadowEnabled?.value > 0.5 ? (tu.uCloudShadowMap?.value || null) : null;
-      if (csTex && tu.uCloudShadowMatrix0?.value) {
-        uniforms.uGrassCloudMap.value = csTex;
-        _copyMat4Like(uniforms.uGrassCloudMat0.value, tu.uCloudShadowMatrix0.value);
-        uniforms.uGrassCloudStrength.value = Number.isFinite(tu.uCloudShadowStrength?.value) ? tu.uCloudShadowStrength.value : 1;
-        uniforms.uGrassCloudOn.value = 1;
-        _ensureRingDefine("HB_GRASS_CLOUD", true);
-      } else {
-        uniforms.uGrassCloudOn.value = 0;
-      }
     } else {
       uniforms.uGrassSkySync.value = 0;
-      uniforms.uGrassCloudOn.value = 0;
     }
+    if (uniforms.uGrassCloudOn.value > 0.5) _ensureRingDefine("HB_GRASS_CLOUD", true);
 
     const csm = sc.csmState || null;
     const dt0 = tu?.uCsmShadowMap0?.value || csm?.lights?.[0]?.shadow?.map?.depthTexture || null;

@@ -283,3 +283,85 @@ test("4. drawn every frame: one bufferSubData per frame over that frame's dirty 
   AS.disposeAnimatedScenery();
   AS.__setAnimSceneryBucketVisForTest(undefined);
 });
+
+// Only dense outdoor blocks should be grouped. Replay the same visibility
+// and LRU events against individual and grouped anchors, comparing the
+// actual slot contents as well as the visible draw and live instance count.
+async function anchorLifeCycle(gate, grouped) {
+  AS.__setAnimSceneryBucketVisForTest(true);
+  AS.__setAnimSceneryGateForTest(gate);
+  AS.__setAnimSceneryGroupsForTest(grouped);
+  S.__setStaticsCullGateForTest(false);
+  const parked = new Set(), old = window.__landblockLru;
+  window.__landblockLru = { isParked: lb => parked.has(lb) };
+  const { scene3d, cull } = world();
+  const sg = scene3d.staticsGroup;
+  try {
+    const props = Array.from({ length: 16 }, (_, i) => place(LB_A, i, 10 + 5 * i, 50));
+    props.push(place(LB_B, 1, 80, 80), place(LB_B, 2, 70, 70));
+    await AS.attachAnimatedScenery(scene3d, props, wasm(), {});
+    const roots = sg.children.filter(o => o.userData.landblockId === LB_A);
+    assert.equal(roots.length, grouped ? 1 : 16);
+    assert.equal(sg.children.filter(o => o.userData.landblockId === LB_B).length, 2);
+    const anchors = grouped ? roots[0].children : roots;
+    assert.equal(anchors.length, 16);
+    const bucket = sg.children.find(o => o.isInstancedMesh);
+    assert.equal(bucket.count, 18);
+    lookAtAc(scene3d.camera, acX(LB_A, 50), acY(LB_A, 50), 40);
+    cull();
+    if (grouped) assert.equal(roots[0].visible, false, "keep the empty subtree out of render walks");
+
+    const snapshots = [];
+    const step = (label, instances = 18, visible = true) => {
+      pendingRaf();
+      const diag = AS.animatedSceneryDiag();
+      assert.equal(diag.instances, instances, label);
+      assert.equal(bucket.visible, visible, label);
+      snapshots.push({ label, count: bucket.count, active: diag.bucketsActive,
+        slots: Array.from(bucket.instanceMatrix.array.slice(0, bucket.count * 16)) });
+    };
+    step("attached");
+    anchors[0].visible = false;
+    step("hide one placement");
+    assert.notDeepEqual(snapshots[0].slots, snapshots[1].slots);
+    anchors[0].visible = true;
+    sg.visible = false;
+    step("hide parent", 18, false);
+    sg.visible = true;
+    step("show parent");
+    parked.add(LB_A);
+    sg.remove(...roots);
+    step("park");
+    step("still parked");
+    parked.delete(LB_A);
+    sg.add(...roots);
+    step("unpark");
+    assert.deepEqual(snapshots[6].slots, snapshots[0].slots, "restore every slot");
+    parked.add(LB_A);
+    sg.remove(...roots);
+    step("park again");
+    step("stable");
+    parked.delete(LB_A);
+    step("evict from park", 2);
+    await AS.attachAnimatedScenery(scene3d, props.slice(0, 16), wasm(), {});
+    step("rebuild");
+    return snapshots;
+  } finally {
+    AS.disposeAnimatedScenery();
+    AS.__setAnimSceneryBucketVisForTest(undefined);
+    AS.__setAnimSceneryGateForTest(undefined);
+    AS.__setAnimSceneryGroupsForTest(undefined);
+    S.__setStaticsCullGateForTest(undefined);
+    if (old === undefined) delete window.__landblockLru;
+    else window.__landblockLru = old;
+    assert.equal(sg.children.some(o => o.userData.isAnimAnchorGroup), false);
+  }
+}
+
+for (const gate of [false, true]) {
+  test(`grouped anchor slots match direct placements through park, unpark and eviction (gate=${gate})`, async () => {
+    const flat = await anchorLifeCycle(gate, false);
+    const grouped = await anchorLifeCycle(gate, true);
+    assert.deepEqual(grouped, flat);
+  });
+}

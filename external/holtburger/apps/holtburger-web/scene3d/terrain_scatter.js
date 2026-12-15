@@ -573,6 +573,7 @@ export function createScatterPool(opts = {}) {
     fullRescatters: 0,
     teleports: 0,
     liveCount: 0,
+    drawEnd: 0,
     nullSamples: 0,
     familyRejects: 0,
     roadRejects: 0,
@@ -670,6 +671,12 @@ export function createScatterPool(opts = {}) {
 
   function flushRanges() {
     if (runCount === 0 && !runOverflow) return;
+    // Torus slots stay in place for the incremental planner. Drop only
+    // trailing degenerate slots, including the entire draw in biomes that
+    // have none of this family. Trim once after all writes in the slice.
+    if (!state.liveCount) state.drawEnd = 0;
+    while (state.drawEnd && !liveFlags[state.drawEnd - 1]) state.drawEnd--;
+    if (mesh) mesh.count = state.drawEnd;
     for (const rec of attrs) pushRanges(rec.attr, rec, rec.itemSize);
     pushRanges(matrixAttr, matrixRec, 16);
     runCount = 0;
@@ -917,7 +924,11 @@ export function createScatterPool(opts = {}) {
       if (offsetRec.itemSize > 2) offsetRec.array[base + 2] = _ctx.z;
     }
     if (writeInstanceMatrix) writeMatrix(i, _ctx.x, _ctx.y, _ctx.z, true);
-    if (!liveFlags[i]) { liveFlags[i] = 1; state.liveCount += 1; }
+    if (!liveFlags[i]) {
+      liveFlags[i] = 1;
+      state.liveCount += 1;
+      if (i >= state.drawEnd) state.drawEnd = i + 1;
+    }
   }
 
   function windowMinCell(v) {
@@ -1294,6 +1305,7 @@ export function createScatterPool(opts = {}) {
     seed,
     randSalt,
     get mesh() { return mesh; },
+    get drawCount() { return state.drawEnd; },
     uniforms,
     arrays,
     attributes,
@@ -1302,9 +1314,6 @@ export function createScatterPool(opts = {}) {
     rescatterAll,
     invalidate,
     invalidateRegion,
-    // Test seams (read-only by convention): the per-instance cell indices.
-    _cellX: cellX,
-    _cellY: cellY,
     setOffRoad,
     dispose,
     stats,

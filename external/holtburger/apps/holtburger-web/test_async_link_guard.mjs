@@ -124,6 +124,51 @@ console.log("PART 2 — the renderBufferDirect wrapper");
   delete globalThis.window;
 }
 
+// A shadow pass compiles without fog even when the colour pass has it.
+{
+  const light = { isLight: true };
+  const scene = {
+    isScene: true, fog: {}, environment: {},
+    traverseVisible(visit) { visit(light); visit({ isMesh: true }); },
+  };
+  const props = new WeakMap(), targets = new Map();
+  const colour = { type: "MeshStandardMaterial", version: 0, userData: {} };
+  const depth = { type: "MeshDepthMaterial", version: 0, userData: {} };
+  const mesh = { material: colour, customDepthMaterial: depth, castShadow: true };
+  let ready = false;
+  const renderer = {
+    properties: { get(m) {
+      if (!props.has(m)) props.set(m, {});
+      return props.get(m);
+    } },
+    renderBufferDirect() {},
+    compile(root, camera, target) {
+      const visible = [];
+      target.traverseVisible(o => visible.push(o));
+      root.traverse(({ material }) => {
+        targets.set(material, { visible, fog: target.fog, environment: target.environment });
+        this.properties.get(material).currentProgram = { isReady: () => material !== depth || ready };
+      });
+    },
+  };
+  const api = installAsyncLinkGuard(renderer, () => scene);
+  try {
+    renderer.renderBufferDirect({}, scene, {}, colour, mesh, null);
+    await sleep(30);
+    const c = targets.get(colour), d = targets.get(depth);
+    check("colour compile preserves world fog and environment", c?.fog === scene.fog && c?.environment === scene.environment);
+    check("custom depth uses the shadow pass program key", d?.fog === null && d?.environment === null);
+    check("both compiles reuse the same lights", [c, d].every(v => v?.visible.length === 1 && v.visible[0] === light));
+    check("waiting for the depth program holds the cast", !mesh.castShadow && api.stateOf(colour)?.pending);
+    ready = true;
+    await sleep(60);
+    check("completing both programs releases the cast", mesh.castShadow && !api.stateOf(colour)?.pending);
+  } finally {
+    ready = true;
+    api.uninstall();
+  }
+}
+
 console.log("PART 3 — version churn that never needs a link (three's transparent DoubleSide two-pass)");
 {
   check(`${VERSION_NOOP_TRUST} no-op version compiles in a row ⇒ a moved version draws through`,

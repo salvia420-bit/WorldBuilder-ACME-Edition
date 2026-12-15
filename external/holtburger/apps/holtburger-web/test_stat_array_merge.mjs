@@ -75,6 +75,8 @@ import {
 import {
   STAT_ARRAY_MERGE_PROVIDER,
   admitToArrayPool,
+  rememberStatArrayVariant,
+  statArrayVariantToken,
   statArrayMergeEnabled,
   __setStatArrayMergeForTest,
   __setStatArrayVfxHookForTest,
@@ -85,6 +87,7 @@ import {
 import { makeArrayMaterial, _stateKeyOf } from "./scene3d/static_atlas.js";
 import { installVfxComponentPatch, VFX_GLOBALS } from "./scene3d/materials.js";
 import { windSwayGpu } from "./scene3d/vfx/components/windSwayGpu.js";
+import { bc7LevelBytes } from "./scene3d/bc7_textures.js";
 
 let failed = 0, passed = 0;
 const check = (n, ok, d) => { console.log(`  [${ok ? "OK" : "FAIL"}] ${n}${d ? " — " + d : ""}`); ok ? passed++ : failed++; };
@@ -187,6 +190,8 @@ console.log("\nPART 2 — admission: every rejection keeps today's bucket, never
     admitToArrayPool(ok, node(ok, triGeom(), LB1)) !== null);
 
   const cases = [
+    ["a temporary preview owned by the full-resolution loader",
+      () => surfaceMat({ apply: (m) => { m.userData.__texFullPending = true; } })],
     ["a MeshBasic (wireframe mode routes here deliberately)", () => {
       const m = new THREE.MeshBasicMaterial(); m.map = surfaceTex(); m.userData = {}; return m;
     }],
@@ -231,6 +236,60 @@ console.log("\nPART 2 — admission: every rejection keeps today's bucket, never
 }
 
 // ===========================================================================
+{
+  const s = freshScene();
+  const compressed = (id, n = 4) => {
+    const levels = [8, 4, 2, 1].slice(0, n).map((size, i) => ({
+      width: size, height: size, data: new Uint8Array(bc7LevelBytes(size, size)).fill(id * 4 + i),
+    }));
+    const map = new THREE.CompressedTexture(levels, 8, 8, THREE.RGBA_BPTC_Format);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.minFilter = THREE.LinearMipmapLinearFilter;
+    return surfaceMat({ map });
+  };
+  const mats = Array.from({ length: 10 }, (_, i) => compressed(i));
+  const corrupt = compressed(25);
+  corrupt.map.mipmaps[2].data = new Uint8Array(0);
+  feed(s, LB1, [corrupt]);
+  check("a bad compressed level frees the unused pool and keeps the material",
+    legacyBuckets(s).length === 1 && _statArrayPoolsForTest().size === 0);
+  const topOnly = compressed(40, 1);
+  topOnly.map.minFilter = THREE.LinearFilter;
+  feed(s, LB2, [...mats, compressed(36, 3), compressed(38, 1), topOnly]);
+  const pools = [..._statArrayPoolsForTest().values()];
+  const pool = pools.find(p => p.diffArray.mipmaps.length === 4);
+  check("single-level sampling stays separate and a missing tail is rejected",
+    pools.length === 2 && pools.some(p => p.diffArray.minFilter === THREE.LinearFilter) &&
+    getStatArrayPoolStats().rejectBc7Mips === 2 && legacyBuckets(s).length === 3);
+  check("every compressed mip of every layer survives array growth", pool &&
+    pool.layerOf.size === mats.length && pool.diffArray.minFilter === THREE.LinearMipmapLinearFilter &&
+    getStatArrayPoolStats().layerGrows > 0 && mats.every((mat, i) => {
+      const layer = pool.layerOf.get(mat.map.uuid).layer;
+      return pool.diffArray.mipmaps.every(({ data, width, height }, j) => {
+        const stride = bc7LevelBytes(width, height);
+        return data.subarray(layer * stride, (layer + 1) * stride).every(byte => byte === i * 4 + j);
+      });
+    }));
+}
+{
+  freshScene();
+  const variant = (baseAmp, comp = windSwayGpu) => {
+    const m = surfaceMat({ did: 0x08000008 });
+    m.userData.__vfxSetKey = comp.id;
+    rememberStatArrayVariant(m, [{ comp, config: { baseAmp } }]);
+    return m;
+  };
+  const a = variant(0.1), b = variant(0.2), c = variant(0.1);
+  __setStatArrayVfxHookForTest({ tokenFor: statArrayVariantToken, decorate: () => true });
+  const handle = (m) => admitToArrayPool(m, node(m, triGeom(), LB1));
+  check("model wind plans sharing one surface stay separated by their uniforms",
+    handle(a)?.vfx.entries[0].config.baseAmp === 0.1 &&
+    handle(a)?.poolKey !== handle(b)?.poolKey && handle(a)?.poolKey === handle(c)?.poolKey);
+  c.userData.__vfxSetKey = "emissive.glint";
+  check("unknown, modified and fragment variants cannot borrow a wind plan",
+    !handle(a.clone()) && !handle(c) && !handle(variant(1, { id: "emissive.glint", mech: "frag" })));
+  __setStatArrayVfxHookForTest(null);
+}
 console.log("\nPART 3 — the collapse, and the census that reports it");
 // ===========================================================================
 {

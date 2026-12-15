@@ -36,15 +36,8 @@
 //                                the meter, x/w differs per bar)
 
 // === 2026-07-28 — mutual exclusion with the orb HUD ===
-// `plugins/vitals-orbs.js` renders the same three vitals as the
-// accepted "Empyrean Relief" liquid-orb concept. Exactly one vitals
-// presentation may be in the DOM, so both plugins read ONE selector
-// (`isVitalsOrbsActive()`, the strict `?vitalsOrbs=on` opt-in) and the
-// loser returns a no-op unmount from `mount()`. Importing the reader
-// rather than re-deriving the flag here is deliberate: two copies of a
-// flag check is how the two HUDs end up both-on or both-off. The import
-// is side-effect-free — vitals-orbs.js touches no DOM until mount().
-import { isVitalsOrbsActive } from "./vitals-orbs.js";
+// A style change releases these subscriptions and mounts the orb display.
+import { bindVitalsStyle } from "../ui/hud_preferences.js";
 import { applyLayoutRegions } from "../ui/ac_layout.js";
 import { attachDefaultTopDragHandle, WINDOW_ID } from "../ui/ac_window_position.js";
 
@@ -432,12 +425,10 @@ export const manifest = {
 };
 
 export function mount(ctx) {
-  // `?vitalsOrbs=on` hands the vitals slot to plugins/vitals-orbs.js.
-  // Return before ensureStyles() so not even the bar stylesheet is
-  // injected — the orb arm must be a clean room, and the flag-off arm
-  // must be byte-identical to the pre-orb client.
-  if (isVitalsOrbsActive()) return () => {};
+  return bindVitalsStyle(false, () => mountBars(ctx));
+}
 
+function mountBars(ctx) {
   ensureStyles();
   const existing = document.getElementById(OVERLAY_ID);
   if (existing) existing.remove();
@@ -446,7 +437,7 @@ export function mount(ctx) {
   overlay.hidden = true;
   document.body.appendChild(overlay);
   // gmFloatyVitalsUI::UpdateLockedStatus reads the global LockUI (ui/ui_lock.js).
-  attachDefaultTopDragHandle(overlay, WINDOW_ID.VITALS, { obeysGlobalLock: true });
+  const position = attachDefaultTopDragHandle(overlay, WINDOW_ID.VITALS, { obeysGlobalLock: true });
 
   // Size the overlay to retail dimensions on first mount. Bar rows
   // are positioned by `renderVitals` as they're added; layout sticks
@@ -482,7 +473,9 @@ export function mount(ctx) {
     } catch (_) {}
   }
 
+  let disposed = false;
   function tryHook() {
+    if (disposed || unsubscribe) return true;
     const client = ctx?.client ?? window.__pluginClient ?? null;
     if (!client?.events?.on || !client?.player) {
       return false;
@@ -570,9 +563,11 @@ export function mount(ctx) {
   }
 
   return () => {
+    disposed = true;
     if (pollTimer) clearInterval(pollTimer);
     if (visMo) { try { visMo.disconnect(); } catch (_) {} visMo = null; }
     if (unsubscribe) unsubscribe();
+    position.unregister();
     overlay.remove();
   };
 }

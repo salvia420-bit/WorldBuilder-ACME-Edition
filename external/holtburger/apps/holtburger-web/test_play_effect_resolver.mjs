@@ -250,6 +250,7 @@ function makePhysicsScript(entries) {
   return {
     takeEntries: () => entries.map((e) => ({
       hookType: e.hookType ?? 13,
+      startTime: e.startTime ?? 0,
       createParticleEmitterId: e.emitterDid ?? 0x32000001,
       createParticleOffsetX: e.ox ?? 0,
       createParticleOffsetY: e.oy ?? 0,
@@ -369,9 +370,8 @@ check("VFX_COVERAGE.realVfxAttempts is a getter (number)", typeof VFX_COVERAGE.r
 check("VFX_COVERAGE.realVfxResolved is a getter (number)", typeof VFX_COVERAGE.realVfxResolved === "number");
 check("pickScriptEntry is exported", typeof pickScriptEntry === "function");
 
-// Track B7 (2026-06-08): the resolver schedules each CreateParticle spawn on
-// a StartTime setTimeout (0 ms here) and addEmitter resolves asynchronously,
-// so a case must let those land before counting addEmitter calls.
+// The queue drains zero-offset hooks after the resolver has set up ownership.
+// Allow the asynchronous addEmitter callbacks to complete too.
 async function resolveAndSettle(...args) {
   const r = await __test.tryResolveRealVfx(...args);
   await new Promise((res) => setTimeout(res, 5));
@@ -640,9 +640,6 @@ async function resolveAndSettle(...args) {
 
   // Capture the scheduled cleanup callback. The resolver calls setTimeout
   // (global, not window) — patch the global.
-  // Track B7 (2026-06-08): every hook's spawn is ALSO a setTimeout (its
-  // StartTime delay, 0 here), so record every scheduled callback, run the
-  // spawn timers first, then pick out the one-shot cleanup (2500 ms).
   const scheduled = [];
   let captured = null;
   let capturedDelay = 0;
@@ -650,8 +647,8 @@ async function resolveAndSettle(...args) {
   globalThis.setTimeout = (cb, delay) => { scheduled.push([cb, delay]); return 0; };
   try {
     const result = await __test.tryResolveRealVfx(TARGET, 0x04, 1.0);
-    for (const [cb, delay] of scheduled.slice()) if (delay < 2500) cb();
     await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    check("Case H: zero-offset hooks run without a frame timer", !scheduled.some(([, ms]) => ms < 2500));
     const cleanup = scheduled.find(([, delay]) => delay >= 2500);
     if (cleanup) { captured = cleanup[0]; capturedDelay = cleanup[1]; }
     check("Case H: resolver returns true", result === true);
@@ -666,6 +663,47 @@ async function resolveAndSettle(...args) {
       `got destroyed=${particleManager.destroyed.length}`);
   } finally {
     globalThis.setTimeout = origSetTimeout;
+  }
+}
+
+// Force matching readings of the game clock. Only the first hook is due.
+// A second script must stay behind the first even if its own offset is zero.
+{
+  const { setCurrentTime } = await import("./scene3d/particles/time_rng.js");
+  const guid = 0xC0000123, tableDid = 0x34000123, did = 0x33000123;
+  const wasmExports = makeWasmStubs({
+    physicsScriptTable: { id: tableDid, scripts: { "4": [{ mod: 1, scriptDid: did }] } },
+    physicsScript: makePhysicsScript([{ partIndex: 17 }, { partIndex: 19, startTime: 0.125 }]),
+    particleEmitter: { emitterId: 0x32000001 },
+  });
+  const { particleManager } = setupLiveScene3d({ tableDid, wasmExports, targetGuid: guid });
+  const order = () => particleManager.calls.map(c => c.partIndex).join(",");
+  const timers = [];
+  let time = 50;
+  const orig = globalThis.setTimeout;
+  try {
+    setCurrentTime(() => time);
+    globalThis.setTimeout = (fn, ms) => {
+      if (ms < 2500) timers.push(fn);
+      return timers.length;
+    };
+    await __test.tryResolveRealVfx(guid, 4, 1);
+    await __test.tryResolveRealVfx(guid, 4, 1);
+    check("Case H2: only the due hook ran and the FIFO has one timer", order() === "17" && timers.length === 1);
+    time += 0.1;
+    timers.shift()?.();
+    check("Case H2: an early timer cannot start the later hook", order() === "17" && timers.length === 1);
+    time = 50.125;
+    timers.shift()?.();
+    check("Case H2: the next script starts at the head's end", order() === "17,19,17" && timers.length === 1);
+    time = 50.25;
+    timers.shift()?.();
+    check("Case H2: both scripts drain once", order() === "17,19,17,19" && !timers.length);
+    await Promise.resolve();
+  } finally {
+    globalThis.setTimeout = orig;
+    setCurrentTime(null);
+    _clearPhysicsScriptTableCache();
   }
 }
 

@@ -10451,26 +10451,39 @@ impl MovementSystem {
     ///
     /// Returns `true` when it claimed the slice: the local body is resolved
     /// and the caller must keep it out of the legacy solve (the manual
-    /// slice's contract). `false` (no target, chain off, escape set) leaves
-    /// the slice to the legacy step.
-    pub(crate) fn step_local_sticky_idle_slice_via_transition(
+    /// slice's contract). An airborne player without a drive needs this
+    /// pass too. MoveTo waits for contact before supplying its next drive.
+    pub(crate) fn step_local_idle_slice_via_transition(
         &self,
         world: &mut WorldState,
         dt: Duration,
     ) -> bool {
-        if !USE_STICKY_MANAGER
-            || !self.sticky_idle_step_enabled()
-            || !self.sticky_idle_transition_enabled()
-            || !world.scene.local_retail_leash()
-        {
-            return false;
-        }
-        if world.scene.local_sticky_target().is_none() {
+        let sticky = world.scene.local_sticky_target().is_some();
+        if sticky {
+            // The plain fall path must not enable a pull when the user
+            // has selected the legacy sticky solver.
+            if !USE_STICKY_MANAGER
+                || !self.sticky_idle_step_enabled()
+                || !self.sticky_idle_transition_enabled()
+                || !world.scene.local_retail_leash()
+            {
+                return false;
+            }
+        } else if !world.player.is_airborne {
             return false;
         }
         let Some(pose) = world.local_player_runtime_pose() else {
             return false;
         };
+        // The last driven slice can cross the edge of the loaded terrain.
+        // Keep the unpowered body at its last Z until its floor streams in.
+        // The normal transition will then distinguish a slope from a drop.
+        if !sticky && !pose.is_indoors() {
+            let g = pose.global_coords();
+            if world.terrain_height_at(g.x, g.y).is_none() {
+                return false;
+            }
+        }
         let Ok(capabilities) = world.resolve_self_movement_capabilities() else {
             return false;
         };

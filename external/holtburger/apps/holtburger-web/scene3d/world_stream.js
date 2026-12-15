@@ -220,6 +220,8 @@ export function createWorldStreamer(deps) {
   // legacy flag-off block keeps its own copy; the two never run in the
   // same session (the flag is read once at load).
   let lastLb = 0;
+  // The ocean corridor can change the reported LB without streaming land.
+  let lastCollisionLb = 0;
   // PHY-25 effect (B): the LB the outdoor ring was last actually evaluated
   // for — retail's `LScape` load point, which only moves when the ring is
   // rebuilt. Distinct from `lastLb` on purpose: walking OUT of a dungeon
@@ -369,9 +371,13 @@ export function createWorldStreamer(deps) {
         lastLb = lbId;
         emitLandblockChanged(prevLb, lbId);
       }
-      if (terrainLbId !== 0 && !oceanHeld && !terrainPrefetchedLbs.has(terrainLbId)) {
-        // Fire-and-forget; the integrator preserves pose Z on
-        // cache miss until the prefetch lands.
+      // A walk usually enters a tile already in the previous 3×3. Its
+      // far neighbours are still missing. Shift both collision rings here
+      // so the NEXT seam has a floor and walls before the player reaches it.
+      // The loaders filter out resident and in-flight neighbours.
+      const collisionShift = lbId !== lastCollisionLb;
+      lastCollisionLb = oceanHeld ? 0 : lbId;
+      if (terrainLbId !== 0 && !oceanHeld && (collisionShift || !terrainPrefetchedLbs.has(terrainLbId))) {
         ensureTerrainAroundLandblock(terrainLbId);
       }
       // Mirror the terrain prefetch for building AABBs. Same trigger
@@ -381,8 +387,8 @@ export function createWorldStreamer(deps) {
       if (
         lbId !== 0
         && !oceanHeld
-        && !buildingAabbsPopulatedLbs.has(lbId)
-        && (!isDericostOutdoor || !buildingAabbsPopulatedLbs.has((lbId & 0xffff0000) >>> 0))
+        && (collisionShift || (!buildingAabbsPopulatedLbs.has(lbId)
+          && (!isDericostOutdoor || !buildingAabbsPopulatedLbs.has((lbId & 0xffff0000) >>> 0))))
       ) {
         ensureBuildingAabbsAroundLandblock(lbId);
       }

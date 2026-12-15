@@ -188,6 +188,9 @@ export class CloudsPass extends PassBase {
     this.resolveMaterial.uniforms.frame.value = frame
 
     this.copyCameraSettings(this.mainCamera)
+    const { cameraFar, targetUvScale } = this.currentMaterial.uniforms
+    this.resolveMaterial.uniforms.cameraFar.value = cameraFar.value
+    this.resolveMaterial.uniforms.targetUvScale.value.copy(targetUvScale.value)
     this.copyShadow()
 
     this.currentPass.render(renderer, null, this.currentRenderTarget)
@@ -220,6 +223,9 @@ export class CloudsPass extends PassBase {
     }
     this.resolveRenderTarget.setSize(width, height)
     this.resolveMaterial.setSize(width, height)
+    this.resolveMaterial.uniforms.targetUvScale.value.copy(
+      this.currentMaterial.uniforms.targetUvScale.value
+    )
     this.historyRenderTarget.setSize(width, height)
   }
 

@@ -95,7 +95,7 @@ const lostEvent = { preventDefault() {} };
 
 /** Install a recovery handle over fresh fakes, recording resume/pause order. */
 function makeRecovery(extra = {}) {
-  const canvas = makeCanvas();
+  const canvas = extra.canvas ?? makeCanvas();
   const log = [];
   const live = {};
   const handle = installWebglContextRecovery({
@@ -371,6 +371,52 @@ console.log("PART 6 — no double-fire");
     check("the abandoned pass is recorded as such, not as a success",
           textureRehydrateStats().aborted === 1, String(textureRehydrateStats().aborted));
   }
+}
+
+console.log("Recovery status follows actual completions and the latest loss");
+{
+  __resetTextureRehydrateForTests();
+  const view = makeCanvas();
+  const frames = [];
+  const label = {}, progress = { removeAttribute(key) { delete this[key]; } };
+  const panel = {
+    hidden: true,
+    querySelector: key => key === "span" ? label : progress,
+  };
+  view.parentElement = { querySelector: key => key === "#graphics-recovery" ? panel : null };
+  view.ownerDocument = { defaultView: { requestAnimationFrame: fn => frames.push(fn) } };
+  let finish;
+  const gate = new Promise(resolve => { finish = resolve; });
+  const slow = makeTex(), fast = makeTex();
+  releaseTextureDataForTest(slow, () => gate, { label: "slow" });
+  releaseTextureDataForTest(fast, () => ({ data: new Uint8Array(64) }), { label: "fast" });
+  const { canvas, log, live, handle } = makeRecovery({ canvas: view });
+  await captureConsole(async () => {
+    check("normal play has no recovery status", panel.hidden);
+    canvas.fire("webglcontextlost", lostEvent);
+    check("loss shows indeterminate device wait",
+          !panel.hidden && /device/.test(label.textContent) && progress.value === undefined);
+    canvas.fire("webglcontextrestored");
+    await turn();
+    check("the two parallel refills have one completion",
+          progress.value === 1 && progress.max === 2 && /textures/.test(label.textContent));
+    canvas.fire("webglcontextlost", lostEvent);
+    check("the next loss clears the previous progress",
+          progress.value === undefined && !handle.isRehydrating() && !live.__webglRehydrating);
+    canvas.fire("webglcontextrestored");
+    finish({ data: new Uint8Array(64) });
+    await turn();
+    check("overlapping restores schedule one resume",
+          frames.length === 1 && log.join(",") === "pause,pause,resume");
+    check("status covers the wait for paint", !panel.hidden && /scene/.test(label.textContent));
+    canvas.fire("webglcontextlost", lostEvent);
+    frames.shift()();
+    check("an old paint callback cannot dismiss a new loss", !panel.hidden && /device/.test(label.textContent));
+    canvas.fire("webglcontextrestored");
+    await turn();
+    frames.shift()();
+    check("status clears on resume", panel.hidden);
+  });
 }
 
 console.log("PART 7 — no deadlock: a wedged rehydrator resumes the pump anyway");

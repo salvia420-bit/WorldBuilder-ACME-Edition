@@ -431,6 +431,7 @@ export function buildStsCrane(three, options = {}) {
   let curTwistlockAngle = 0.0;
   let mountedCargoKey = null;
   let mountedCargo = null;
+  let drawnBoom = NaN, drawnLength = NaN, drawnLock = NaN;
 
   function syncStayCables() {
     const cosB = Math.cos(curBoomAngle);
@@ -466,8 +467,11 @@ export function buildStsCrane(three, options = {}) {
   }
 
   function syncBoomTrolleySpreader() {
-    boomPivot.rotation.set(curBoomAngle, 0, 0);
-    syncStayCables();
+    if (drawnBoom !== curBoomAngle) {
+      drawnBoom = curBoomAngle;
+      boomPivot.rotation.set(curBoomAngle, 0, 0);
+      syncStayCables();
+    }
 
     const maxAllowedTrolley = curBoomAngle > 0.05 ? 8.0 : TROLLEY_MAX_Y;
     const effTrolleyY = clamp(curTrolleyY, TROLLEY_MIN_Y, maxAllowedTrolley);
@@ -479,6 +483,11 @@ export function buildStsCrane(three, options = {}) {
     const wireLen = Math.max(0.25, hoistTopZ - (localSpreaderZ + 0.96));
     hoistWiresMesh.scale.set(1, 1, wireLen);
 
+    // Pins ride the spreader. Only length or lock angle changes their
+    // local matrices, even with the trolley and hoist both moving.
+    if (drawnLength === curSpreaderLen && drawnLock === curTwistlockAngle) return;
+    drawnLength = curSpreaderLen;
+    drawnLock = curTwistlockAngle;
     const halfLen = clamp(curSpreaderLen, S.spreaderLen20M, S.spreaderLen40M) * 0.5;
     const armX = halfLen - 0.105;
     leftArmMesh.position.set(-armX, 0, 0);

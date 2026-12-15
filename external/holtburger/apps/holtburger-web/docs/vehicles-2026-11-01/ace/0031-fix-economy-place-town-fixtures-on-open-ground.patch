@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Holtburger Contributors <holtburger@example.invalid>
+Date: Sun, 13 Dec 2026 19:42:00 +0000
+Subject: [PATCH] fix(economy) Place town fixtures on open ground
+
+ACE rejected 13 town control or logistics spawns at surveyed Dereth
+anchors. Other markers overlapped buildings, NPCs, the Dryreach well
+and the Eastwatch Life Stone. Give 27 towns stable local positions
+for their fixtures, with separate ground queries for each placement.
+Keep registry anchors, ownership, travel and routing unchanged.
+
+Exercise hydration, position, landblock and GUID reuse for affected
+towns and for two existing default sites near different block edges.
+
+---
+diff --git a/Source/ACE.Server/Economy/SiegeManager.cs b/Source/ACE.Server/Economy/SiegeManager.cs
+index c5b3553..2a47633 100644
+--- a/Source/ACE.Server/Economy/SiegeManager.cs
++++ b/Source/ACE.Server/Economy/SiegeManager.cs
+@@ -250,11 +250,12 @@ namespace ACE.Server.Economy
+             }
+
+             var entry = hydratedEntities.GetOrAdd(townId, _ => new HydratedTownEntities());
++            var site = TownFixtureOffsets(def);
+
+             var nodeExisting = entry.NodeGuid != 0 ? DeployableManager.GetDeployable(entry.NodeGuid) as TownControlNodeDeployable : null;
+             if (nodeExisting == null || nodeExisting.IsDestroyed)
+             {
+-                var nodePos = ComputeTownGroundPosition(def, 0.0, 0.0);
++                var nodePos = ComputeTownGroundPosition(def, site.NodeX, site.NodeY);
+                 var guid = AllocateDynamicGuidSafe();
+                 var node = new TownControlNodeDeployable(TownControlNodeDeployable.BuildWeenie(def.TownId, def.Name), guid)
+                 {
+@@ -275,9 +276,7 @@ namespace ACE.Server.Economy
+             var depotExisting = entry.DepotGuid != 0 ? DeployableManager.GetDeployable(entry.DepotGuid) as TownDepotDeployable : null;
+             if (depotExisting == null || depotExisting.IsDestroyed)
+             {
+-                double offsetX = (def.WorldX % 192.0) < 176.0 ? 8.0 : -8.0;
+-                double offsetY = (def.WorldY % 192.0) < 176.0 ? 8.0 : -8.0;
+-                var depotPos = ComputeTownGroundPosition(def, offsetX, offsetY);
++                var depotPos = ComputeTownGroundPosition(def, site.DepotX, site.DepotY);
+                 var guid = AllocateDynamicGuidSafe();
+                 var depot = new TownDepotDeployable(TownDepotDeployable.BuildWeenie(def.TownId, def.Name), guid)
+                 {
+@@ -343,6 +342,45 @@ namespace ACE.Server.Economy
+             return entry;
+         }
+
++        // East/north offsets in metres from the unmodified registry anchor.
++        // Surveyed against the Dereth terrain, buildings, scenery and spawns.
++        // Use a fixed site so that first load order and nearby players cannot
++        // move an interaction target. Each fixture gets its own ground height.
++        private static (double NodeX, double NodeY, double DepotX, double DepotY) TownFixtureOffsets(TownDefinition def)
++        {
++            return def.TownId switch
++            {
++                 6u => (  0,   0,   9,  11), // Cragstone
++                 8u => (  0,   0,  11,   6), // Glenden Wood
++                10u => (  0,   0, -16,  -4), // Rithwic
++                14u => ( -1,   2,   8,   8), // Yanshi
++                17u => ( -4,   2,  13,   6), // Baishi
++                19u => (  0,   0,  11,  -1), // Candeth Keep
++                24u => (  0,   0, -14,  -5), // Ayan Baqur
++                25u => ( -2,  -2,   8,   8), // Dryreach
++                27u => (  0,   0,  12,   6), // Mayoi
++                29u => ( 13,   0,  14,  11), // Xarabydun
++                31u => (  0,   0,   2,  11), // Stonehold
++                32u => ( -3,   0,   8,   8), // Wai Jhou
++                33u => (  0,   0,  -4,  10), // Kryst
++                35u => (  0,   0,   2,  11), // Eastwatch
++                40u => (  0,   0,   9,  10), // Bluespire
++                41u => (  0,   0,  14,   6), // Timaru
++                42u => (  0, -30,   9, -30), // Linvak Tukal
++                43u => (  0,   0,  10,   3), // Oolutanga's Refuge
++                46u => (  0,   0,  11,   2), // MacNiall's Freehold
++                47u => (  1,   3,  10,  -1), // Merwart Village
++                51u => (  0,   0,   0,  11), // Beach Fort
++                52u => (  1, -10,  13,   4), // Crater Lake Village
++                53u => (  0,  -6,   9,  -8), // Fiun Outpost
++                54u => (  0,   0,  12,  -3), // Yanshi South Outpost
++                55u => ( -3,   0,   0,  17), // Highlands Trading Post
++                56u => (  0,   9,   9,  10), // Nanto South Camp
++                57u => (  0,  -8, -10,   8), // Neydisa South Camp
++                _ => (0, 0, (def.WorldX % 192.0) < 176.0 ? 8 : -8, (def.WorldY % 192.0) < 176.0 ? 8 : -8),
++            };
++        }
++
+         private static Position ComputeTownGroundPosition(TownDefinition def, double offsetX, double offsetY)
+         {
+             double gx = def.WorldX + offsetX;
+diff --git a/Source/ACE.Server.Tests/Economy/PhaseBSiegeGovernanceTests.cs b/Source/ACE.Server.Tests/Economy/PhaseBSiegeGovernanceTests.cs
+index 4a3d6f5..c2fd3f7 100644
+--- a/Source/ACE.Server.Tests/Economy/PhaseBSiegeGovernanceTests.cs
++++ b/Source/ACE.Server.Tests/Economy/PhaseBSiegeGovernanceTests.cs
+@@ -199,6 +199,40 @@ namespace ACE.Server.Tests.Economy
+             Assert.IsFalse(beacon.IsDynamicThatShouldPersistToShard(), "ForwardSiegeBeacon must stay excluded from ace_shard biota persistence");
+         }
+
++        [TestMethod]
++        public void TownFixtureSites_AvoidLandmarksAndPreserveDefaultPlacement()
++        {
++            void Check(uint id, double nodeX, double nodeY, double depotX, double depotY)
++            {
++                var def = TownRegistry.GetById(id);
++                var pair = SiegeManager.EnsureTownEntitiesHydrated(id);
++                Assert.IsNotNull(pair);
++                var node = DeployableManager.GetDeployable(pair.NodeGuid) as TownControlNodeDeployable;
++                var depot = DeployableManager.GetDeployable(pair.DepotGuid) as TownDepotDeployable;
++                Assert.IsNotNull(node);
++                Assert.IsNotNull(depot);
++                Assert.AreEqual(def.WorldX + nodeX, (double)node.GlobalPosition.X, 0.01, def.Name);
++                Assert.AreEqual(def.WorldY + nodeY, (double)node.GlobalPosition.Y, 0.01, def.Name);
++                Assert.AreEqual(def.WorldX + depotX, (double)depot.GlobalPosition.X, 0.01, def.Name);
++                Assert.AreEqual(def.WorldY + depotY, (double)depot.GlobalPosition.Y, 0.01, def.Name);
++                Assert.AreEqual(def.AnchorLandblock >> 16, node.Location.LandblockId.Raw >> 16, def.Name);
++                Assert.AreEqual(def.AnchorLandblock >> 16, depot.Location.LandblockId.Raw >> 16, def.Name);
++                var again = SiegeManager.EnsureTownEntitiesHydrated(id);
++                Assert.AreEqual(pair.NodeGuid, again.NodeGuid);
++                Assert.AreEqual(pair.DepotGuid, again.DepotGuid);
++            }
++
++            Check(1u, 0, 0, 8, 8);       // Holtburg (unchanged)
++            Check(10u, 0, 0, -16, -4);    // Rithwic building
++            Check(25u, -2, -2, 8, 8);    // Dryreach well
++            Check(29u, 13, 0, 14, 11);   // Xarabydun entrance
++            Check(30u, 0, 0, -8, 8);     // Kara (unchanged near east edge)
++            Check(35u, 0, 0, 2, 11);     // Eastwatch Life Stone
++            Check(42u, 0, -30, 9, -30);  // Linvak Tukal gate
++            Check(47u, 1, 3, 10, -1);    // Merwart camp
++            Check(53u, 0, -6, 9, -8);    // Fiun Layeel and ice
++        }
++
+         [TestMethod]
+         public void F6_Rehydration_DerethAndDericost_IdempotentAndReflectsOwnerFlip()
+         {

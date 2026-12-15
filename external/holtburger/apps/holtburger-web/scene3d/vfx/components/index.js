@@ -9,6 +9,8 @@
 // a component object directly (e.g. test_vfx_firewall, the legacy-safety audit).
 export { windBend } from "./windBend.js";              // deformation (Phase 0, MECH-A keyframe peel)
 export { windSwayGpu } from "./windSwayGpu.js";        // deformation (2026-06-29, MECH-B vertex, default-on instanced tree sway)
+export { canopyMatte } from "./canopyMatte.js";
+export { waterPad } from "./waterPad.js";
 export { tipFlex } from "./tipFlex.js";                // deformation (Phase 2, MECH-B vertex)
 export { weaponFlex } from "./weaponFlex.js";          // deformation (2026-10-10, MECH-B vertex, per-weapon inertial bend)
 export { tarnish } from "./tarnish.js";                // weathering / frag
@@ -31,6 +33,8 @@ export { breathFog } from "./breathFog.js";            // particle (Phase 3 / P3
 export const TIER1_COMPONENT_IDS = Object.freeze([
   "deformation.windBend",
   "deformation.windSwayGpu",
+  "deformation.waterPad",
+  "texture.canopyMatte",
   "deformation.tipFlex",
   "deformation.weaponFlex",
   "weathering.tarnish",

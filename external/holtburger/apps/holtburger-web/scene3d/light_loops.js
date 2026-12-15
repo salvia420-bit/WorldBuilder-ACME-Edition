@@ -206,6 +206,41 @@ export function patchLightLoopsChunk(chunk, opts = {}) {
   return { text: g.text, patched, reason: null, skips: [...patched.map((n) => `${n}-range`), ...g.gated], skipReason: g.reason };
 }
 
+// A bounded AC light has a linear falloff. The previous material-local
+// replacement matched the entire three function, comments included. r184
+// ships without those comments, so it silently left inverse-square falloff
+// in place. Share the same correction with plain paletted actor programs.
+//
+// Three has folded intensity into the RGB uniform. With intensities up to
+// 100, even clamping the BRDF delta to that uniform still blows out rock and
+// skin. Apply a smooth limit to incoming radiance AFTER distance and cone
+// attenuation. One factor for all channels preserves the source hue. The
+// limit of 6 in three's linear units (before the Lambert 1/pi) kept the
+// player lit while recovering the fire and acid golem surfaces. Unbounded
+// lights and the sun retain their physical response.
+const AC_LIGHT_MARK = "hbAcBoundedLight";
+export function patchRetailLightPars(chunk) {
+  if (typeof chunk !== "string" || chunk.includes(AC_LIGHT_MARK)) return chunk;
+  const signature = /float\s+getDistanceAttenuation\s*\(\s*const in float lightDistance,\s*const in float cutoffDistance,\s*const in float decayExponent\s*\)\s*\{/;
+  if (!signature.test(chunk)) return chunk;
+  const body = chunk.replace(signature, `vec3 hbAcBoundedLight( vec3 radiance ) {
+  float peak = max( max( radiance.r, radiance.g ), radiance.b ) * ( 1.0 / 6.0 );
+  return radiance * inversesqrt( 1.0 + peak * peak );
+}
+$&
+  if ( cutoffDistance > 0.0 ) return saturate( 1.0 - lightDistance / cutoffDistance );`);
+  const seen = new Set();
+  const text = body.replace(
+    /light\.color\s*\*=\s*getDistanceAttenuation\(\s*lightDistance,\s*(pointLight|spotLight)\.distance,\s*\1\.decay\s*\);/g,
+    (call, light) => {
+      seen.add(light);
+      return call + "\n\t\tif ( " + light + ".distance > 0.0 ) light.color = hbAcBoundedLight( light.color );";
+    },
+  );
+  // Never apply the brighter falloff when either limiter site is missing.
+  return seen.size === 2 ? text : chunk;
+}
+
 /** `?lightLoops=off` restores three's stock (fully unrolled) light loops. DEFAULT ON. */
 export function lightLoopsEnabled() {
   try {

@@ -195,5 +195,30 @@ console.log("S3 — a pending deferred create is dropped on teardown");
     !callFor(w.calls, 0x32000002), `calls=${w.calls.length}`);
 }
 
+{
+  const { setPavingBounds } = await import("../scene3d/terrain_paving.js");
+  const w = makeWorld();
+  const world = new THREE.Group();
+  world.add(w.scene3d.staticsGroup);
+  w.scene3d._staticParticleManager._scene = w.scene3d.staticsGroup;
+  w.anchor.position.set(44983.44, 47657.52, 0);
+  w.anchor.userData.isStaticScriptAnchor = true;
+  const swarm = 0x320002b5, script = 0x33000455;
+  SCRIPTS.set(script, () => [createHook(0, swarm, 0), createHook(0, 0x32000001, 0)]);
+  const cycle = () => ON.attachSkyParticleChain(w.scene3d, w.anchor, script, fakeWasm);
+  setPavingBounds(world, "warehouse", { minX: 44900, maxX: 45020, minY: 47580, maxY: 47670 });
+  await cycle();
+  check("S4 outdoor swarm waits under pavement while other hooks run",
+    !callFor(w.calls, swarm) && !!callFor(w.calls, 0x32000001));
+  w.anchor.userData.isCellStaticScriptAnchor = true;
+  await cycle();
+  check("S4 interior swarm unaffected", !!callFor(w.calls, swarm));
+  w.calls.length = 0;
+  w.anchor.userData.isCellStaticScriptAnchor = false;
+  setPavingBounds(world, "warehouse", null);
+  await cycle();
+  check("S4 clearing the slab restores the next outdoor cycle", !!callFor(w.calls, swarm));
+}
+
 console.log(`\nstatic script hook time: ${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

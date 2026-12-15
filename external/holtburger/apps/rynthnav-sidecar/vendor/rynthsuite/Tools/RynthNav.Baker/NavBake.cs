@@ -91,6 +91,10 @@ internal static class NavBake
         return true;
     }
 
+    // RynthSuite 960cd8e. Keep contours inside the radius eroded by Recast,
+    // especially for narrow agents crossing doors or passing close to walls.
+    internal static float EdgeMaxError(float radius) => Math.Min(1.3f, radius + 0.15f);
+
     private static RcNavMeshBuildSettings Settings(float radius, bool tiled, float cellSize)
     {
         float slopeDeg = (float)(Math.Acos(TerrainSampler.FloorZ) * 180.0 / Math.PI);
@@ -100,7 +104,7 @@ internal static class NavBake
             agentHeight = 2.0f, agentRadius = radius, agentMaxClimb = 1.0f, agentMaxSlope = slopeDeg,
             minRegionSize = 8, mergedRegionSize = 20, partitioning = (int)RcPartition.WATERSHED,
             filterLowHangingObstacles = true, filterLedgeSpans = true, filterWalkableLowHeightSpans = true,
-            edgeMaxLen = 12f, edgeMaxError = 1.3f, vertsPerPoly = VertsPerPoly, detailSampleDist = 6f, detailSampleMaxError = 1f,
+            edgeMaxLen = 12f, edgeMaxError = EdgeMaxError(radius), vertsPerPoly = VertsPerPoly, detailSampleDist = 6f, detailSampleMaxError = 1f,
             tiled = tiled, tileSize = tiled ? TiledTileSize : 0, keepInterResults = true, buildAll = true,
         };
     }

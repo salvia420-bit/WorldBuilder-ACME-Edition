@@ -41,11 +41,8 @@ export { dilateRgbaTexture } from "./materials.js";
 // +1/3 on compressed array bytes, priced there — memory/quality grounds,
 // never an fps claim). The OFF arm (flag absent) allocates level 0 only,
 // byte-identical to the pre-ST5 path — that is the kill path (I7).
-// KNOWN COST, read-verified in three r184: with a mip chain + layerUpdates,
-// three clears `layerUpdates` after mip 0, so a marked-layer write uploads
-// marked layers at level 0 but the FULL depth at levels 1+ (~1/3 of the
-// array's bytes per write). Correct output; counted; P4 upload staging
-// (ST9) restructures it.
+// The r184 mip loop clears the layer set after the first level. The
+// array factory below defers that clear until all levels have uploaded.
 //
 // FEATURE DETECTION IS MANDATORY, NOT OPTIONAL
 // `EXT_texture_compression_bptc` is absent on plenty of real devices. (It is
@@ -513,18 +510,36 @@ export function registerFullTierMirror(rsId, tex, restore) {
   return true;
 }
 
-/** Drop the arming (the texture is being disposed — demote, eviction,
- *  teardown). Also clears any live rehydrate registration. */
-export function unregisterFullTierMirror(rsId) {
+/** Detach a mirror from the record budget. A surface cache eviction
+ *  may leave a live batch holding the material. Keep its reload path
+ *  until the texture itself is disposed or collected. */
+export function unregisterFullTierMirror(rsId, { texture, keepRestore = false } = {}) {
   const id = rsId >>> 0;
   const e = _fullMirrors.get(id);
   if (!e) return false;
-  _fullMirrors.delete(id);
   const tex = e.ref.deref();
-  if (tex) {
+  // Different surface DIDs can use the same RenderSurface.
+  if (texture && tex && tex !== texture) return false;
+  _fullMirrors.delete(id);
+  if (tex && !(keepRestore && e.released)) {
     try { unregisterReleasedTexture(tex); } catch (_) { /* fail-soft */ }
   }
   return true;
+}
+
+function removeMirrorRestore(event) {
+  event.target.removeEventListener("dispose", removeMirrorRestore);
+  unregisterReleasedTexture(event.target);
+}
+
+// Before the first upload in a restored context the old handle is
+// worthless. Cache churn during reload must not drop those levels again.
+export function invalidateFullTierUploads() {
+  for (const [id, entry] of _fullMirrors) {
+    const tex = entry.ref.deref();
+    if (tex) tex.__hbUploaded = false;
+    else _fullMirrors.delete(id);
+  }
 }
 
 /** Re-supply a released mirror in place: same dims, same level count, same
@@ -537,10 +552,10 @@ function _relevelInPlace(tex, parsed) {
   for (let i = 0; i < mips.length; i += 1) {
     const src = parsed.levels[i];
     const dst = mips[i];
-    if (!src || !src.data || !dst) return false;
+    if (!src || !src.data || !dst || src.data.byteLength !== bc7LevelBytes(dst.width, dst.height)) return false;
     if ((dst.width | 0) !== (src.width | 0) || (dst.height | 0) !== (src.height | 0)) return false;
-    dst.data = src.data;
   }
+  for (let i = 0; i < mips.length; i += 1) mips[i].data = parsed.levels[i].data;
   return true;
 }
 
@@ -575,9 +590,12 @@ export function releaseFullTierMirror(rsId) {
           return false;
         }
         e.released = false;
+        t.__hbUploaded = false;
         // The mirror is the record again (D-05.7's identity) — re-adopt so
         // the budget keeps governing it.
-        try { _source?.adoptParsed(id, parsed); } catch (_) { /* best-effort */ }
+        if (_fullMirrors.get(id) === e) {
+          try { _source?.adoptParsed(id, parsed); } catch (_) { /* best-effort */ }
+        }
         _stats.mirrorRestores += 1;
         return true;
       },
@@ -586,7 +604,10 @@ export function releaseFullTierMirror(rsId) {
   } catch (_) {
     return 0; // a registration we could not make is a release we must not do
   }
-  for (const m of tex.mipmaps) { if (m) m.data = _EMPTY_LEVEL; }
+  tex.addEventListener?.("dispose", removeMirrorRestore);
+  // The original descriptors can still belong to another texture or a
+  // pending record consumer. Detach just this map, without copying pixels.
+  tex.mipmaps = tex.mipmaps.map(m => ({ ...m, data: _EMPTY_LEVEL }));
   // `textureHasPixels` reads `image` FIRST and treats an object with no
   // `data` KEY as element-backed ("canvas/ImageBitmap carry their own
   // pixels") — a compressed texture's `image` is the bare `{width,height}`
@@ -762,6 +783,13 @@ export function makeBc7Texture(parsed, opts = {}) {
   return tex;
 }
 
+// Only arrays with the deferred clear above and no custom completion
+// callback can safely be staged one layer at a time.
+const stageable = new WeakSet();
+export function bc7LayerStagingSafe(tex) {
+  return stageable.has(tex);
+}
+
 /**
  * Allocate an EMPTY `THREE.CompressedArrayTexture` of `depth` BC7 layers at
  * fixed `w`x`h` — the statics-atlas bucket array.
@@ -835,6 +863,7 @@ export function makeBc7ArrayTexture(w, h, depth, opts = {}) {
   };
 
   let customOnUpdate = typeof opts.onUpdate === "function" ? opts.onUpdate : null;
+  if (!customOnUpdate) stageable.add(arr);
   Object.defineProperty(arr, "onUpdate", {
     get() {
       return function (t) {
@@ -850,6 +879,7 @@ export function makeBc7ArrayTexture(w, h, depth, opts = {}) {
       };
     },
     set(fn) {
+      stageable.delete(arr);
       customOnUpdate = typeof fn === "function" ? fn : null;
     },
     configurable: true,

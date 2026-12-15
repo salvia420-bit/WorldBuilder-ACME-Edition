@@ -150,6 +150,7 @@ import { movementKeyOf, isCameraModeKey } from "../ui/movement_keys.js";
 import {
   retailZoomStep,
   nearFadeOpacity,
+  obstructedFollowOpacity,
   stiffnessFrac,
   filterMouseDelta,
   clampInHeadDirZ,
@@ -175,6 +176,7 @@ import {
 // camera-4 (2026-10-08 round 2): one viewer sphere + pivot for the clip
 // chain and the viewer-cell walk (cells.js).
 import { VIEWER_SPHERE_RADIUS_M, VIEWER_PIVOT_Z_M } from "./viewer_cell.js";
+import { buildingSightlineT, cellSightlineT } from "./camera_buildings.js";
 // F17 (2026-07-03, physics-parity dossier A row 42) — `?rustPose=on`
 // (default OFF): camera framing reads the wasm integrator pose directly
 // (`_safePlayerPos` short-circuit below), matching loop.js's rig bypass so
@@ -482,6 +484,7 @@ export class CameraSwitcher {
     this.followYaw = 0.0;
     this.followPitch = 0.3;
     this.followDistance = 6.0; // metres behind player
+    this.fadeNearWalls = true;
 
     // Per-mode controller (PointerLock for follow, Orbit for orbit,
     // null for topDown). Constructed lazily in `switchMode` to avoid
@@ -655,6 +658,8 @@ export class CameraSwitcher {
       // restores the old behaviour for A/B.
       this._camAabbSweepOn =
         params?.get("camAabbSweep")?.toLowerCase() === "on";
+      this._camBuildingSightOn = !camFlagOff(params?.get("camBuildingSight"));
+      this._camCellSightOn = !camFlagOff(params?.get("camCellSight"));
       // Step 6 of the clip chain — cell-space containment walk (CAM-SEAM,
       // 2026-08-02). Retail's camera is a physics transit and can only
       // change cells through portals; our triangle sweeps have no such
@@ -865,6 +870,10 @@ export class CameraSwitcher {
         if (Number.isFinite(f) && f > 0) this.followDistance = f;
         return this.followDistance;
       };
+      window.__setFadeNearWalls = (on) => {
+        this.fadeNearWalls = !!on;
+        return this.fadeNearWalls;
+      };
     }
 
     // Layer saved Camera-tab preferences over the URL-param defaults. Only
@@ -889,6 +898,7 @@ export class CameraSwitcher {
           }
           if (typeof c.invertY === "boolean") this._mouseInvertY = c.invertY;
           if (typeof c.autoFollow === "boolean") this._autoFollowOn = c.autoFollow;
+          if (typeof c.fadeNearWalls === "boolean") this.fadeNearWalls = c.fadeNearWalls;
           if (typeof c.autoFollowRate === "number" && c.autoFollowRate > 0) {
             this._autoFollowRate = c.autoFollowRate;
           }
@@ -1695,7 +1705,9 @@ export class CameraSwitcher {
         const ddy = this.persp.position.y - pvy;
         const ddz = this.persp.position.z - pvz;
         const d = Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
-        this._applyCameraPlayerFade(nearFadeOpacity(d));
+        this._applyCameraPlayerFade(this.fadeNearWalls
+          ? obstructedFollowOpacity(d, this.followDistance)
+          : nearFadeOpacity(d));
       }
     } else if (this.mode === "orbit") {
       // A12-C2: a mid-fade player must not stay ghosted when the user
@@ -1763,6 +1775,8 @@ export class CameraSwitcher {
    *      same flag). Closed doors — server weenies, so invisible to both
    *      cell layers. Creatures are excluded, matching retail's viewer
    *      exemption (`CPhysicsObj::FindObjCollisions` acclient.c:316195).
+   *   5d. Check the remaining outdoor sightline against opaque single-part
+   *      building surfaces. Some eaves extend beyond their collision mesh.
    *   6. **Cell-space containment walk** (`clipCameraToCellSpace`,
    *      CAM-SEAM 2026-08-02, indoors only, `?camCellClamp=off` escape).
    *      Retail-style cur_cell continuity from the player's cell: the
@@ -1974,6 +1988,13 @@ export class CameraSwitcher {
       } catch (_) {}
     }
 
+    if (this._camBuildingSightOn && !indoor && landblockId && (landblockId & 0x7fff) < 0x100) {
+      const t = buildingSightlineT(
+        this.scene3d, startX, startY, startZ, finalX, finalY, finalZ, CAM_RADIUS,
+      );
+      if (t != null) clipFinalTo({ t });
+    }
+
     // ---- 6. Cell-space containment walk (indoors only; CAM-SEAM) ----
     // Runs AFTER the triangle sweeps so it walks the already-clipped
     // segment: it only ever tightens, catching what the sweeps missed
@@ -1995,6 +2016,13 @@ export class CameraSwitcher {
           }
         }
       } catch (_) {}
+    }
+
+    if (indoor && this._camIndoorObjectsOn && this._camCellSightOn && cellArr) {
+      const t = cellSightlineT(
+        this.scene3d, cellArr, startX, startY, startZ, finalX, finalY, finalZ, CAM_RADIUS,
+      );
+      if (t != null) clipFinalTo({ t });
     }
 
     this._clipTerrainBound = terrainT != null &&

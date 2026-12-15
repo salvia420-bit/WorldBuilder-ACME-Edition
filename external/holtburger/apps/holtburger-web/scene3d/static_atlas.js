@@ -33,8 +33,7 @@
 //   B    <- `material.roughness` * `material.roughnessMap.g` (Phase-5 texchan
 //           bake) — the bucket material's own `roughness` stays 1.0 so the
 //           multiply reproduces the member's value exactly.
-//   A    <- `material.aoMap.r` (Phase-5 texchan cavity AO), applied with the
-//           singleton path's 0.6 `aoMapIntensity`.
+//   A    <- seam height or `material.aoMap.r` (Phase-5 texchan cavity AO).
 // Layers with no source read the flat texel (128,128,255,255) = flat normal,
 // roughness 1.0, no occlusion — i.e. byte-identical shading to albedo-only v1.
 // NOT carried: per-member `metalness` (no free channel; every atlas bucket has
@@ -369,8 +368,8 @@ export function atlasGeomDedupEnabled() {
 // `makeArrayMaterial` marches it per-fragment: a correct POM (derivative
 // tangent frame via three's own `getTangentFrame` — NOT the legacy
 // view-space fabrication that swam with the camera), a self-shadow ray toward
-// the REAL sun (`directionalLights[0]`), and cavity AO derived from the same
-// texel applied to indirect AND direct light. Costs 0 extra bytes, 0 extra
+// the REAL sun (`directionalLights[0]`), and indirect cavity AO derived
+// from the same texel. Costs 0 extra bytes, 0 extra
 // samplers, 0 capacity change: the alpha channel was already allocated.
 //
 // Resolution is (URL `?statPom=on|off` > quality preset `statPom` > off),
@@ -530,14 +529,16 @@ const _NRA_FLAT_N = 128; // 0.5 -> tangent normal (0,0,1) after decode
 const _NRA_FLAT_R = 255; // roughness multiplier 1.0 (bucket material roughness = 1.0)
 const _NRA_FLAT_A = 255; // AO 1.0 = unoccluded
 
-export function buildNraArray(w, h, layerCount) {
+// Read the RGBA bytes in native word order so the fill works on either
+// endianness. On growth the prefix already holds packed texels.
+const _NRA_FLAT_WORD = new Uint32Array(Uint8Array.of(
+  _NRA_FLAT_N, _NRA_FLAT_N, _NRA_FLAT_R, _NRA_FLAT_A,
+).buffer)[0];
+
+export function buildNraArray(w, h, layerCount, prefix = null) {
   const data = new Uint8Array(w * h * 4 * layerCount);
-  for (let i = 0; i < data.length; i += 4) {
-    data[i] = _NRA_FLAT_N;
-    data[i + 1] = _NRA_FLAT_N;
-    data[i + 2] = _NRA_FLAT_R;
-    data[i + 3] = _NRA_FLAT_A;
-  }
+  if (prefix) data.set(prefix);
+  new Uint32Array(data.buffer).fill(_NRA_FLAT_WORD, (prefix?.length ?? 0) / 4);
   const arr = new THREE.DataArrayTexture(data, w, h, layerCount);
   arr.format = THREE.RGBAFormat;
   arr.type = THREE.UnsignedByteType;
@@ -553,35 +554,16 @@ export function buildNraArray(w, h, layerCount) {
   return arr;
 }
 
-// Nearest-neighbour channel lift. The normalMap matches the RGBA8 albedo's
-// dimensions (both go through adapter.js `downscaleRgba` with the same divisor),
-// but the Phase-5 texchan roughness/AO come from a SEPARATE bake whose tile size
-// need not match — resample instead of dropping them. Runs once per unique
-// surface, never per frame.
-// memory-1 (2026-10-20): that "always matches" stopped being true once the BC7
-// swap made `mat.map` the x4 full tier — every plane here is DAT size. With
-// `?nraSourceRes` (default) the layer IS the planes' size (`_nraDimsFor`), so
-// the common case is the `sw === dw` copy below and this lift only resamples
-// a plane whose size genuinely differs from its siblings.
-function _liftChannel(src, sw, sh, srcStride, ch, dw, dh) {
-  const out = new Uint8Array(dw * dh);
-  if (sw === dw && sh === dh) {
-    for (let i = 0, n = dw * dh; i < n; i++) out[i] = src[i * srcStride + ch];
-    return out;
-  }
-  // Column map hoisted out of the row loop (same nearest-neighbour picks).
-  const col = new Int32Array(dw);
-  for (let x = 0; x < dw; x++) col[x] = Math.min(sw - 1, ((x * sw) / dw) | 0) * srcStride + ch;
-  for (let y = 0; y < dh; y++) {
-    const sy = Math.min(sh - 1, ((y * sh) / dh) | 0);
-    const row = sy * sw * srcStride, orow = y * dw;
-    for (let x = 0; x < dw; x++) out[orow + x] = src[row + col[x]];
-  }
-  return out;
+// Source pixel offsets for nearest-neighbour sampling at a different
+// resolution. Only allocate a row of indices, even for a 2048² layer.
+function _planeColumns(srcWidth, width) {
+  const col = new Uint32Array(width);
+  for (let x = 0; x < width; x++) col[x] = Math.floor(x * srcWidth / width);
+  return col;
 }
 
-// Pull one channel out of a THREE texture's CPU-side image, or null.
-function _texChannel(tex, ch, w, h, plane, surfaceDid) {
+// Acquire a plane once, including both channels of a released normal map.
+function _texPlane(tex, w, h, plane, surfaceDid) {
   const img = tex && tex.image;
   // 2026-08-05 (task 2) — the texture's own bytes are the FIRST source, not the
   // only one. This read is why the 1,332 MB of CPU copies cannot simply be
@@ -600,8 +582,8 @@ function _texChannel(tex, ch, w, h, plane, surfaceDid) {
   }
   if (!data || !sw || !sh) return null;
   const stride = Math.floor(data.length / (sw * sh));
-  if (stride < 1 || ch >= stride) return null;
-  return { px: _liftChannel(data, sw, sh, stride, ch, w, h), resampled: sw !== w || sh !== h };
+  if (stride < 1) return null;
+  return { data, sw, sh, stride, resampled: sw !== w || sh !== h };
 }
 
 /**
@@ -610,6 +592,8 @@ function _texChannel(tex, ch, w, h, plane, surfaceDid) {
  * previous surface's relief. `stats` is the module tally (mutated).
  * Returns true when at least one real source was found.
  */
+const _nraMissing = Uint8Array.of(0, 0); // index the constant entry in each LUT
+const _nraWhite = Uint8Array.of(_NRA_FLAT_A);
 const _nraLut = new Uint8Array(256);
 const _nraRoughLut = new Uint8Array(256);
 export function packNraLayer(nraArray, layer, mat, w, h, stats) {
@@ -627,25 +611,25 @@ export function packNraLayer(nraArray, layer, mat, w, h, stats) {
   if (!Number.isFinite(scale)) scale = 1.0;
 
   // `surfaceDid` is stamped by `MaterialCache._installCacheEntry`; it is what the
-  // wasm fallback inside `_texChannel` needs to re-ask for a released plane.
+  // wasm fallback inside `_texPlane` needs to re-ask for a released plane.
   // Roughness and AO deliberately get no plane hint: they are texchan sidecars,
   // absent from the decode memo, so a fallback could only invent zeros — and
   // task 4 correspondingly never releases them.
   const did = mat.userData?.surfaceDid >>> 0;
-  const nR = _texChannel(mat.normalMap, 0, w, h, PLANE.NORMAL, did);
-  const nG = nR ? _texChannel(mat.normalMap, 1, w, h, PLANE.NORMAL, did) : null;
-  const rgh = _texChannel(mat.roughnessMap, 1, w, h); // three reads roughnessMap.g
-  const ao = _texChannel(mat.aoMap, 0, w, h);         // three reads aoMap.r (RedFormat)
+  const normal = _texPlane(mat.normalMap, w, h, PLANE.NORMAL, did);
+  const hasNormal = normal?.stride >= 2;
+  const rough = _texPlane(mat.roughnessMap, w, h);
+  const rgh = rough?.stride >= 2 ? rough : null; // three reads roughnessMap.g
+  const ao = _texPlane(mat.aoMap, w, h);         // three reads aoMap.r (RedFormat)
   // S3 — the seam-height field (materials.js stashes it per material; 255 =
   // proud face, grooves dip). When present it OWNS the alpha channel: the
-  // bucket shader both marches it (statPom) and derives cavity AO from it
-  // (`ao = 1 - k*(1 - h)` — a groove darkens across its full width, which the
-  // 1-texel texchan luminance cavity never did). Surfaces with NO seam field
+  // bucket shader both marches it (statPom) and shades the bottom of grooves.
+  // Surfaces with NO seam field
   // (constant-luminance ⇒ wasm returns empty heightPixels) fall back to the
   // texchan AO exactly as before — under the same shader formula both
   // semantics shade correctly, and a near-flat AO field makes the POM march a
   // no-op, so the fallback can never invent relief.
-  const hgt = _texChannel(heightTexForMaterial(mat), 0, w, h, PLANE.HEIGHT, did);
+  const hgt = _texPlane(heightTexForMaterial(mat), w, h, PLANE.HEIGHT, did);
 
   const roughScalar = Math.min(1, Math.max(0, Number.isFinite(mat.roughness) ? mat.roughness : 1));
   const roughFlat = Math.round(roughScalar * 255);
@@ -659,37 +643,66 @@ export function packNraLayer(nraArray, layer, mat, w, h, stats) {
   //           the wasm normal-gen emits and three decodes with `* 2.0 - 1.0`)
   //   rough:  roughScalar * texchan roughness
   const nLut = _nraLut, rLut = _nraRoughLut;
-  if (nR && nG) {
+  if (hasNormal) {
     for (let v = 0; v < 256; v++) {
       const x = ((v / 255) * 2 - 1) * scale;
       nLut[v] = Math.max(0, Math.min(255, Math.round((x * 0.5 + 0.5) * 255)));
     }
+  } else {
+    nLut[0] = _NRA_FLAT_N;
   }
-  if (rgh) for (let v = 0; v < 256; v++) rLut[v] = Math.round(roughScalar * v);
-  const nRp = nR && nG ? nR.px : null, nGp = nR && nG ? nG.px : null;
-  const rp = rgh ? rgh.px : null, ap = hgt ? hgt.px : (ao ? ao.px : null);
-  for (let i = 0, o = base; i < px; i++, o += 4) {
-    if (nRp !== null) {
-      dst[o] = nLut[nRp[i]];
-      dst[o + 1] = nLut[nGp[i]];
-    } else {
-      dst[o] = _NRA_FLAT_N;
-      dst[o + 1] = _NRA_FLAT_N;
+  if (rgh) {
+    for (let v = 0; v < 256; v++) rLut[v] = Math.round(roughScalar * v);
+  } else {
+    rLut[0] = roughFlat;
+  }
+
+  // Missing fields use a constant texel (stride zero). A height map
+  // overrides AO. Sample the original interleaved bytes directly and
+  // preserve the Uint8 conversion of the old planar channel lifts.
+  const np = hasNormal ? normal : null, alpha = hgt || ao;
+  const nb = np?.data || _nraMissing;
+  const rb = rgh?.data || _nraMissing;
+  const ab = alpha?.data || _nraWhite;
+  const ns = np?.stride ?? 0, rs = rgh?.stride ?? 0, as = alpha?.stride ?? 0;
+  if (!np?.resampled && !rgh?.resampled && !alpha?.resampled) {
+    for (let i = 0, o = base; i < px; i++, o += 4) {
+      dst[o] = nLut[nb[i * ns] & 255];
+      dst[o + 1] = nLut[nb[i * ns + 1] & 255];
+      dst[o + 2] = rLut[rb[i * rs + 1] & 255];
+      dst[o + 3] = ab[i * as];
     }
-    dst[o + 2] = rp !== null ? rLut[rp[i]] : roughFlat;
-    dst[o + 3] = ap !== null ? ap[i] : _NRA_FLAT_A;
+  } else {
+    const nw = np?.sw || w, nh = np?.sh || h;
+    const rw = rgh?.sw || w, rh = rgh?.sh || h;
+    const aw = alpha?.sw || w, ah = alpha?.sh || h;
+    const nc = _planeColumns(nw, w);
+    const rc = nw === rw ? nc : _planeColumns(rw, w);
+    const ac = nw === aw ? nc : rw === aw ? rc : _planeColumns(aw, w);
+    for (let y = 0, o = base; y < h; y++) {
+      const nr = Math.floor(y * nh / h) * nw;
+      const rr = Math.floor(y * rh / h) * rw;
+      const ar = Math.floor(y * ah / h) * aw;
+      for (let x = 0; x < w; x++, o += 4) {
+        const n = (nr + nc[x]) * ns;
+        dst[o] = nLut[nb[n] & 255];
+        dst[o + 1] = nLut[nb[n + 1] & 255];
+        dst[o + 2] = rLut[rb[(rr + rc[x]) * rs + 1] & 255];
+        dst[o + 3] = ab[(ar + ac[x]) * as];
+      }
+    }
   }
 
   if (stats) {
     stats.nraLayersPacked++;
-    if (nR && nG) stats.nraWithNormal++;
+    if (hasNormal) stats.nraWithNormal++;
     if (rgh) stats.nraWithRough++;
     if (ao) stats.nraWithAo++;
     if (hgt) stats.nraWithHeight++;
-    if ((nR && nR.resampled) || (rgh && rgh.resampled) || (ao && ao.resampled) || (hgt && hgt.resampled)) stats.nraResampled++;
+    if (normal?.resampled || rgh?.resampled || ao?.resampled || hgt?.resampled) stats.nraResampled++;
     if ((mat.metalness || 0) > 0.01) stats.nraMetalDropped++;
   }
-  return !!(nR || rgh || ao || hgt);
+  return !!(normal || rgh || ao || hgt);
 }
 
 // === RND-08/33 (2026-07-27) — buckets must carry the EXACT source render state.
@@ -746,6 +759,13 @@ function _applyStateKey(m, stateKey) {
   return m;
 }
 
+// Keep the same mutable pair as the shader, even while it is awaiting
+// compilation. A grow swaps the textures in this holder, never the pair.
+const arrayTextures = new WeakMap();
+export function staticArraysForMaterial(material) {
+  return arrayTextures.get(material);
+}
+
 // MeshStandardMaterial whose `map` is replaced by a sampler2DArray indexed per
 // vertex (aLayer). Shares ONE compiled program across buckets (customProgramCacheKey)
 // so the array variant compiles once; the array uniform differs per material.
@@ -775,6 +795,7 @@ export function makeArrayMaterial(diffArray, stateKey, nraArray, arrays, csmStat
     roughness: 1.0,
     metalness: 0.0,
   });
+  arrayTextures.set(m, bound);
   _applyStateKey(m, stateKey);
   // X5 — the SAME 1x1 white dummy trick as `map`: assigning `normalMap` is what
   // makes three define USE_NORMALMAP_TANGENTSPACE, which is what emits the
@@ -829,7 +850,11 @@ export function makeArrayMaterial(diffArray, stateKey, nraArray, arrays, csmStat
       shader.uniforms.uStatPomShadowSteps = { value: pc.shadowSteps };
       shader.uniforms.uStatPomShadowDark = { value: pc.shadowDark };
       // Micro-surface enhancement uniforms
-      shader.uniforms.uStatCreviceAo = { value: 1.0 };
+      // Height is not a visibility fraction. In the Tusker and Moarsman
+      // tunnels most of a whole stone surface can be below 0.2. Match the
+      // singleton contrast at default intensity and preserve indirect light
+      // even at the highest ?aoIntensity. A zero override disables this term.
+      shader.uniforms.uStatCreviceAo = { value: Math.min(0.8, aoMapIntensityValue() * 0.5) };
       shader.uniforms.uStatMicroShadow = { value: 1.0 };
       shader.uniforms.uStatEdgeRim = { value: 0.08 };
       m.userData._statPomUniforms = shader.uniforms;
@@ -1022,9 +1047,10 @@ export function makeArrayMaterial(diffArray, stateKey, nraArray, arrays, csmStat
         .replace(
           "#include <aomap_fragment>",
           [
-            // Micro-crevice cavity AO: operates at all distances independent of POM raymarching
-            "\tfloat _statCavity = clamp( 1.0 - uStatCreviceAo * 2.0 * smoothstep( 0.4, 0.0, _statNraTexel.a ), 0.0, 1.0 );",
-            "\tfloat ambientOcclusion = _statCavity;",
+            // GLSL requires increasing smoothstep edges. Keep flat (A=1)
+            // layers neutral and leave direct shading to the sun probes.
+            "\tfloat _statCavity = 1.0 - smoothstep( 0.0, 0.4, _statNraTexel.a );",
+            "\tfloat ambientOcclusion = 1.0 - uStatCreviceAo * _statCavity;",
             "\treflectedLight.indirectDiffuse *= ambientOcclusion;",
             "\t#if defined( USE_ENVMAP ) && defined( STANDARD )",
             "\t\tfloat dotNV = saturate( dot( normal, geometryViewDir ) );",
@@ -1227,7 +1253,7 @@ export function consolidateSingletonsViaTexArray(nodes) {
 // spike measured max 123 layers (128×128) and only 353 unique textures total, so
 // a memory-bounded capacity comfortably covers every bucket; overflow is fail-soft
 // (the offending node falls back to an unbatched singleton — never vanishes).
-const _ATLAS_LAYER_BUDGET_BYTES = 32 * 1024 * 1024;
+export const _ATLAS_LAYER_BUDGET_BYTES = 32 * 1024 * 1024;
 const _ATLAS_MIN_LAYERS = 32;
 const _ATLAS_MAX_LAYERS = 256;
 // X5 — the budget above is a per-bucket TEXTURE budget, and with ?statNra=on a
@@ -1854,11 +1880,8 @@ function _growBucketLayers(b, needed) {
         ud.diffArray.image.data.subarray(0, ud.allocLayers * rgbaStride), 0);
     }
     if (ud.nraArray) {
-      // buildNraArray pre-fills the FLAT texel, so the tail beyond the copied
-      // prefix keeps the "unpacked layer shades like albedo-only v1" contract.
-      newNra = buildNraArray(nw, nh, target);
-      newNra.image.data.set(
-        ud.nraArray.image.data.subarray(0, ud.allocLayers * nraStride), 0);
+      newNra = buildNraArray(nw, nh, target,
+        ud.nraArray.image.data.subarray(0, ud.allocLayers * nraStride));
     }
   } catch (e) {
     // Out of memory / allocation refused: drop the partial pair and leave the
@@ -2211,7 +2234,10 @@ export function addSingletonsToCrossLbAtlas(nodes, scene3d) {
       // material kept) while the foliage singleton landed here. Pass it
       // through instead; the singleton keeps its swaying variant. Frag-only
       // (color-effect) sets still atlas — match the deformation prefix only.
-      if (typeof mat.userData?.__vfxSetKey === "string" && mat.userData.__vfxSetKey.includes("deformation.")) {
+      // Singletons have no patch replay. Keep the canopy correction even
+      // with wind disabled. The regional array pool can replay both.
+      if (typeof mat.userData?.__vfxSetKey === "string" &&
+          /deformation\.|texture\.canopyMatte/.test(mat.userData.__vfxSetKey)) {
         _atlasStats.ptDeformed++; passthrough.push(n); continue;
       }
       const w = img.width | 0, h = img.height | 0;
@@ -2278,7 +2304,7 @@ export function addSingletonsToCrossLbAtlas(nodes, scene3d) {
           }
         } else {
           const stride = w * h * 4;
-          // Same two-source rule as `_texChannel` above: the texture's bytes
+          // Same two-source rule as `_texPlane` above: the texture's bytes
           // first, the wasm decode memo when they have been released.
           let src = img.data;
           if (!src) {
@@ -2850,7 +2876,7 @@ export function tickStatAtlasOptimize() {
 // Hence `snapped`: the same projection with tile sizes SNAPPED to a small set of
 // canonical tiers before keying. Because each layer holds exactly one surface
 // addressed by normalized UV, resampling a surface to another tile size is a
-// pure RESOLUTION change with no UV math anywhere (and `_liftChannel` above
+// pure RESOLUTION change with no UV math anywhere (and `packNraLayer` above
 // already resamples nra channels for precisely this reason). So the tier sets
 // are a real, implementable dial, and `snapped` prices each setting in buckets
 // AND in array-texture megabytes — the two halves of that trade.

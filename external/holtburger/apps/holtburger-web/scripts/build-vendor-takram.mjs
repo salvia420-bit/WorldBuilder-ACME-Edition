@@ -91,4 +91,63 @@ for (const [spec, entry, out] of targets) {
     console.log("  patched readDepthValue (reversed-Z) -> vendor/takram/three-geospatial-shaders.js");
   }
 }
+// Keep the depth-aware cloud overlay in the generated bundle. The
+// in-game edge filter in cloud_edge_resolve.js extends this same guard.
+// Fail on upstream drift instead of silently losing either correction.
+{
+  const { readFileSync, writeFileSync } = await import("node:fs");
+  const file = resolve(root, "vendor/takram/three-atmosphere.js");
+  let src = readFileSync(file, "utf8");
+  const replaceOnce = (anchor, replacement) => {
+    if (src.split(anchor).length !== 2) {
+      throw new Error("Review the atmosphere patch for this dependency version. Expected one " + anchor.slice(0, 60));
+    }
+    src = src.replace(anchor, replacement);
+  };
+
+  // The LUT generator advances one iteration per idle callback. A busy
+  // login can keep it waiting for tens of seconds. Limit the wait for
+  // this iterator only. Preserve the browser's scheduler and cancellation
+  // for the rest of the app, and the library's timer fallback elsewhere.
+  replaceOnce(
+    "? window.requestIdleCallback : function(a, e2 = {}) {",
+    "? (callback) => window.requestIdleCallback(callback, { timeout: 80 }) : function(a, e2 = {}) {"
+  );
+
+  // Evaluate depth and derivatives before the optional early return. An
+  // opaque cloud can replace the entire pixel only against the sky.
+  const overlay = `  #ifdef HAS_OVERLAY
+  vec4 overlay = texture(overlayBuffer, uv);
+  if (overlay.a == 1.0) {
+    outputColor = overlay;
+    return;
+  }
+  #endif // HAS_OVERLAY`;
+  const depth = "  float depth = readDepthValue(depthBuffer, uv);";
+  replaceOnce(overlay + "\n\n", "");
+  replaceOnce(depth + "\n  if (depth >= 1.0 - 1e-8) {", `${depth}
+  bool isSkyDepth = depth >= 1.0 - 1e-8;
+
+${overlay.replace("if (overlay.a", "if (isSkyDepth && overlay.a")}
+
+  if (isSkyDepth) {`);
+  const position = "  positionECEF = positionECEF * METER_TO_LENGTH_UNIT + vGeometryAltitudeCorrection;";
+  replaceOnce(position + "\n\n  vec3 viewNormal;", `${position}
+
+  #ifdef HAS_OVERLAY
+  // Sub-cloud terrain silhouette guard: when both camera and surface sit below the
+  // lowest cloud base (~600 m storm / 750 m fair), sphere convexity guarantees no
+  // cloud can lie on the camera-to-surface segment; suppress bilinear upsample bleed.
+  float hbCameraHeightM = (length(vCameraPosition) - ATMOSPHERE.bottom_radius) / METER_TO_LENGTH_UNIT;
+  float hbSurfaceHeightM = (length(positionECEF) - ATMOSPHERE.bottom_radius) / METER_TO_LENGTH_UNIT;
+  if (max(hbCameraHeightM, hbSurfaceHeightM) < 550.0) {
+    overlay = vec4(0.0);
+  }
+  #endif // HAS_OVERLAY
+
+  vec3 viewNormal;`);
+
+  writeFileSync(file, src);
+  console.log("  patched LUT scheduling and cloud occlusion -> vendor/takram/three-atmosphere.js");
+}
 console.log("done");

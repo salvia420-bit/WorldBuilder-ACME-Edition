@@ -115,6 +115,17 @@ async function run() {
   // ---- 2. data ----------------------------------------------------------------------------
   const row = (did) => prof.FX_DID_ROWS.get(did >>> 0);
   const T2 = (did) => fx.particleFxTier2(row(did));
+  const overrides = JSON.parse(src("./tools/particle-fx/tier2_overrides.json")).emitters;
+  const stale = [];
+  for (const [did, { sprite, halo }] of Object.entries(overrides)) {
+    if (!sprite || halo == null) continue;
+    const live = T2(Number(did));
+    if (!live.shape || live.halo !== halo || sprite.some((x, i) => Math.abs(live.sprite[i] - x) > 1e-6) ||
+        tier2.emitters[did]?.halo !== halo || sprite.some((x, i) => tier2.emitters[did].sprite[i] !== x)) stale.push(did);
+  }
+  check("2. crowded level, dispel and buff sprites retain their authored colour and falloff",
+    overrides["0x320003AE"]?.halo === 15 && overrides["0x32000506"]?.halo === 16 &&
+    overrides["0x3200003D"]?.halo === 10 && stale.length === 0, stale.join(", "));
   const buffOrbs = T2(0x3200003C), rim = T2(0x320002D6), star4 = T2(0x3200005D), star6 = T2(0x32000056);
   const blood = T2(0x32000237), debris = T2(0x3200024B), specks = T2(0x3200000B), spray = T2(0x3200000C);
   const sparkStar = T2(0x32000093), bouncer = T2(0x32000174);
@@ -673,6 +684,19 @@ async function run() {
   for (const s of poc.fxGlowExtraSources()) s.collect(gx);
   check("9. fireflies send light to the glow buffer (a glow extra with its own depth-occluded variant)",
     gx.some((e) => e.object === ff && "HB_FIELD_GLOW" in e.material.defines));
+  const { setPavingBounds, terrainPaving } = await import("./scene3d/terrain_paving.js");
+  const sandField = fieldMeshes.find(m => m.userData.field === "ash");
+  const tickSand = tSec => prov.update(0.5, { camera: fcam, scene3d: s3dF, oracle, tSec });
+  oracle.sample = (_x, _y, o) => { o.code = 10; o.hasHeight = true; o.height = 0; return o; };
+  tickSand(121);
+  check("9. desert wisps set the sand sub-mode", sandField.visible && sandField.material.uniforms.uSubMode.value === 3);
+  setPavingBounds(worldRoot, "warehouse", { minX: -30, maxX: 50, minY: -20, maxY: 60 });
+  tickSand(122);
+  check("9. skip the whole sand field over the paved slab", !sandField.visible &&
+    sandField.material.uniforms.uWarehouseSlab.value === terrainPaving(worldRoot).warehouse);
+  setPavingBounds(worldRoot, "warehouse", null);
+  tickSand(123);
+  check("9. clearing pavement restores the field without reloading", sandField.visible);
   t2f.setFxTier2Flag("fxFields", false);
   check("9. ?fxFields=off: initFxFields registers nothing", fields.initFxFields() === null);
   t2f.setFxTier2Flag("fxFields", null);

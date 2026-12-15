@@ -389,6 +389,10 @@ async function world(batch, opts = {}) {
 }
 const buckets = (g) => g.staticsGroup.children.filter((o) => o.isInstancedMesh && /^anim-inst-/.test(o.name));
 const batchMeshes = (g) => g.staticsGroup.children.filter((o) => o.isInstancedMesh && o.userData?.animSceneryBatch);
+// Dense blocks parent their anchors under a hidden landblock group.
+const anchorsOf = (w, setup) => w.staticsGroup
+  .getObjectsByProperty("name", `anim-scenery-0x${setup.toString(16)}`)
+  .filter(o => o.isGroup && o.userData.isAnimatedScenery);
 function drawsOf(w) {
   w.gl.__fake.startSnapshots();
   w.renderer.render(w.scene, w.camera);
@@ -515,7 +519,7 @@ async function mergedEqualsLegacy(fx) {
               assert.equal(m.array[(sl.vertexStart + v) * a.itemSize + c], a.array[sv * a.itemSize + c], `${g.key} ${name} vertex ${v}`);
             }
           }
-          assert.equal(pose.array[sl.vertexStart + v], sl.bucket.mesh.userData.animGpuRow);
+          assert.equal(pose.getX(sl.vertexStart + v), sl.bucket.mesh.userData.animGpuRow);
         }
         if (mi) {
           for (let k = 0; k < sl.count; k++) {
@@ -653,7 +657,7 @@ test("7. a member map swap (BC7 upgrade) tears down in the same frame and rebuil
 test("8. park / hide: no live instance -> the batch hides; shown again -> whole-attribute upload", async () => {
   const w = await activeWorld();
   const g = ASB.__animSceneryBatchGroupsForTest().find((x) => x.setupId === BUTTERFLY);
-  const anchors = w.staticsGroup.children.filter((o) => o.isGroup && o.name === `anim-scenery-0x${BUTTERFLY.toString(16)}`);
+  const anchors = anchorsOf(w, BUTTERFLY);
   assert.equal(anchors.length, 3);
   for (const a of anchors) a.visible = false;
   frame(w, 1);
@@ -694,7 +698,7 @@ test("11. the class programs are registered and compiled at the first registrati
   const w = await world(true);
   const keys = await ASB.__animSceneryBatchCanonicalForTest();
   assert.ok(Array.isArray(keys));
-  const all = SP.batchClassPrewarmKeys().filter((k) => k.includes("|hbBatch1|") && k.includes("|aiPose|"));
+  const all = SP.batchClassPrewarmKeys().filter((k) => k.includes("|hbBatch1|") && k.includes("|aiPose2|"));
   assert.equal(all.length, 8, "opaque / alphaTest x double / front x n0 / n1");
   assert.ok(all.every((k) => k.startsWith("hb|d0|c0|p0|l1|")), "with the members' default light-clamp chain key in front");
   frame(w, 6);
@@ -710,7 +714,6 @@ test("11. the class programs are registered and compiled at the first registrati
 
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const insectBuckets = (w) => buckets(w).filter((b) => b.name.includes(INSECTS.toString(16)));
-const anchorsOf = (w, setup) => w.staticsGroup.children.filter((o) => o.isGroup && o.name === `anim-scenery-0x${setup.toString(16)}`);
 const reasonDelta = (now, before) => {
   const out = {};
   for (const [k, n] of Object.entries(now)) if (n !== (before[k] || 0)) out[k] = n - (before[k] || 0);

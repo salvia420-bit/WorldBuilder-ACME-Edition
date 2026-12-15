@@ -665,12 +665,26 @@ export class CloudOverlay {
       if (wx === 'nasa') wxMapName = 'local_weather_nasa.png';
       else if (wx === 'dereth') wxMapName = 'local_weather_dereth.png';
     } catch (_) {}
+    // Canvas premultiplies by the storm channel. This erases the lower
+    // decks across most of the Dereth and NASA maps. Load the matching
+    // 16 KiB grid in parallel, without delaying display of the clouds.
+    // Custom asset packs without a grid keep the canvas fallback.
+    const loadWeather = async (name) => {
+      const pending = fetch(url(name.replace(/\.png$/, '.grid.bin')))
+        .then(res => res.ok ? res.arrayBuffer() : null)
+        .then(buf => buf?.byteLength === 64 * 64 * 4 ? new Uint8Array(buf) : undefined)
+        .catch(() => undefined);
+      const tex = await load2D(name);
+      tex.userData.hbWeatherGrid = null;
+      pending.then(grid => { tex.userData.hbWeatherGrid = grid; });
+      return tex;
+    };
     const [localWeather, turbulence, shape, shapeDetail, stbn] = await Promise.all([
-      load2D(wxMapName).catch((e) => {
+      loadWeather(wxMapName).catch((e) => {
         if (wxMapName === 'local_weather.png') throw e;
         // eslint-disable-next-line no-console
-        console.warn('[clouds] wxMap=nasa load failed → default weather map:', e);
-        return load2D('local_weather.png');
+        console.warn('[clouds] ' + wxMapName + ' load failed → default weather map:', e);
+        return loadWeather('local_weather.png');
       }),
       load2D('turbulence.png'),
       load3D('shape.bin', 128),

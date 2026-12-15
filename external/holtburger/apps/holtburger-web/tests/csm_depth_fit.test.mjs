@@ -354,12 +354,27 @@ console.log("\n-- D9 receiver classes in refreshCsmUniforms --------------------
   CSM.refreshCsmUniforms(st);
   const f = st._biasFold;
   check("D9 shared set = caster fold", [0, 1, 2].every((i) => st.uniforms[`uCsmMatrix${i}`].value.equals(f.caster[i])));
+  check("D9 ground receivers share maps and controls with casters", Object.keys(st.uniforms).every(key =>
+    key.startsWith("uCsmMatrix") || st.terrainUniforms[key] === st.uniforms[key]));
+  check("D9 new and legacy terrain get the same ground bias on separate matrices", [0, 1, 2].every(i => {
+    const key = `uCsmMatrix${i}`;
+    const ground = st.terrainUniforms[key].value;
+    return ground !== st.uniforms[key].value && ground.equals(terr.userData.csmShaderUniforms[key].value);
+  }));
   check("D9 terrain ShaderMaterial = ground fold", [0, 1, 2].every((i) => terr.userData.csmShaderUniforms[`uCsmMatrix${i}`].value.equals(f.ground[i])));
   check("D9 a registered materials.js receiver (csmEnabled) = caster fold", [0, 1, 2].every((i) => legacyStd.userData.csmShaderUniforms[`uCsmMatrix${i}`].value.equals(f.caster[i])));
   check("D9 shared matrix objects are never overwritten with the ground fold", [0, 1, 2].every((i) => st.uniforms[`uCsmMatrix${i}`].value.equals(f.caster[i])));
   check("D9 the folds differ from the raw matrix only in the z translation",
     [0, 1, 2].every((i) => f.ground[i].elements.every((v, k) => k === 14 || v === st.lights[i].shadow.matrix.elements[k]) &&
       f.ground[i].elements[14] !== st.lights[i].shadow.matrix.elements[14]));
+  const held = st.terrainUniforms.uCsmMatrix0.value;
+  st.patchedMaterials.clear();
+  st.depthFit = false;
+  st.strength = 0.25;
+  CSM.refreshCsmUniforms(st);
+  check("D9 fixed bias refreshes the live ground slot even without legacy receivers",
+    held === st.terrainUniforms.uCsmMatrix0.value && held.equals(st.lights[0].shadow.matrix)
+      && st.terrainUniforms.uCsmStrength.value === 0.25);
 }
 
 // ============================================================================ D10

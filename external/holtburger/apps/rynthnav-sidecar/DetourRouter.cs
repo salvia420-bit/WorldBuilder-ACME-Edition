@@ -5,7 +5,7 @@
 //   LoadCorridorTo :222-239  (bounding-box corridor load, MaxCorridorTiles=220)
 //   Replan         :595-627  (FindNearestPoly half-extents start (8,64,8) target (12,256,12),
 //                             FindPath Span<long>[512], FindStraightPath Span<DtStraightPath>[512])
-//   TSV parse      :562-568  (5 cols SrcNs SrcEw DstNs DstEw Name)
+//   TSV parse upgraded to PortalLink.TryParseTsv at 960cd8e (optional rules and exact spots).
 //   coord formulas :128-130,:295-296,:585-586,:707
 // CRITICAL invariant carried over (:188,:237,:600): construct a NEW DtNavMeshQuery
 // after ANY tile add/remove.
@@ -28,6 +28,7 @@
 // coverage become straight-line legs split at landblock seams (<= ~40 m strides).
 
 using System.Globalization;
+using System.Text.Json;
 using DotRecast.Core.Numerics;
 using DotRecast.Detour;
 using DotRecast.Detour.Io;
@@ -42,53 +43,70 @@ public readonly record struct WorldPt(double Wx, double Wy, double Z);
 /// world metres — same lbX*192+local frame DetourRouter uses internally — R radius in metres.
 /// A poly touched by any of these is rejected from the Detour FindPath (see AvoidCircleFilter),
 /// so a replan steers AROUND a physically blocked stitch instead of re-emitting it.</summary>
-public readonly record struct AvoidCircle(double Wx, double Wy, double R);
+public readonly record struct AvoidCircle(double Wx, double Wy, double R)
+{
+    // The walker can leave a corner before reaching it. An offset of up
+    // to s at the start shrinks to zero as the walker aims for the next
+    // target. Minimise |p - t*d|² - (R + s*(1-t))² over the whole edge.
+    // For an edge shorter than s the start disk covers the entire sweep.
+    public bool Touches(WorldPt a, WorldPt b, double startSlack = 0)
+    {
+        double dx = b.Wx - a.Wx, dy = b.Wy - a.Wy, px = Wx - a.Wx, py = Wy - a.Wy;
+        double denom = dx * dx + dy * dy - startSlack * startSlack;
+        double projection = dx * px + dy * py - (R + startSlack) * startSlack;
+        double t = denom <= 0 ? 0 : Math.Clamp(projection / denom, 0, 1);
+        double ex = px - t * dx, ey = py - t * dy;
+        double radius = R + startSlack * (1 - t);
+        return ex * ex + ey * ey <= radius * radius;
+    }
+}
 
-/// <summary>An <see cref="IDtQueryFilter"/> that layers over an inner filter and ALSO rejects any
-/// poly with a vertex OR its centroid inside one of the world-frame avoid circles. Recast tile
+/// <summary>An <see cref="IDtQueryFilter"/> that also rejects polygons intersecting an avoid
+/// circle, including contacts between corners and circles inside a wide polygon. Recast tile
 /// verts are Y-up packed as (wx, z_up, wy), so a vertex's world XY is (verts[3i], verts[3i+2]).
 /// Used for FindPath only — start/goal snapping (FindNearestPoly) keeps the default filter so a
 /// pose sitting next to the blockage still resolves onto the mesh.</summary>
 internal sealed class AvoidCircleFilter : IDtQueryFilter
 {
     private readonly IDtQueryFilter _inner;
-    private readonly (double x, double y, double r2)[] _circles;
+    private readonly IReadOnlyList<AvoidCircle> _circles;
 
     public AvoidCircleFilter(IDtQueryFilter inner, IReadOnlyList<AvoidCircle> circles)
     {
         _inner = inner;
-        _circles = new (double, double, double)[circles.Count];
-        for (int i = 0; i < circles.Count; i++)
-            _circles[i] = (circles[i].Wx, circles[i].Wy, circles[i].R * circles[i].R);
+        _circles = circles;
     }
 
     public bool PassFilter(long refs, DtMeshTile tile, DtPoly poly)
     {
         if (!_inner.PassFilter(refs, tile, poly)) return false;
-        var verts = tile.data.verts;
+        for (int i = 0; i < _circles.Count; i++)
+            if (Touches(tile.data.verts, poly, _circles[i])) return false;
+        return true;
+    }
+
+    private static bool Touches(float[] verts, DtPoly poly, AvoidCircle circle)
+    {
         int n = poly.vertCount;
-        double cx = 0, cy = 0;
+        if (n == 0) return false;
+        bool left = false, right = false;
+        int previous = poly.verts[n - 1] * 3;
+        double ax = verts[previous], ay = verts[previous + 2];
         for (int i = 0; i < n; i++)
         {
             int vi = poly.verts[i] * 3;
-            double vx = verts[vi], vy = verts[vi + 2];
-            cx += vx; cy += vy;
-            foreach (var (ax, ay, r2) in _circles)
-            {
-                double dx = vx - ax, dy = vy - ay;
-                if (dx * dx + dy * dy <= r2) return false;   // a vertex is inside an avoid circle
-            }
+            double bx = verts[vi], by = verts[vi + 2];
+            if (circle.Touches(new WorldPt(ax, ay, 0), new WorldPt(bx, by, 0))) return true;
+
+            // Detour polygons are convex. If the centre is inside, it
+            // lies on the same side of every edge, in either winding.
+            double side = (bx - ax) * (circle.Wy - ay) - (by - ay) * (circle.Wx - ax);
+            left |= side > 0;
+            right |= side < 0;
+            ax = bx;
+            ay = by;
         }
-        if (n > 0)
-        {
-            cx /= n; cy /= n;
-            foreach (var (ax, ay, r2) in _circles)
-            {
-                double dx = cx - ax, dy = cy - ay;
-                if (dx * dx + dy * dy <= r2) return false;    // the centroid is inside an avoid circle
-            }
-        }
-        return true;
+        return n >= 3 && left != right;
     }
 
     public float GetCost(RcVec3f pa, RcVec3f pb, long prevRef, DtMeshTile prevTile, DtPoly prevPoly,
@@ -112,7 +130,14 @@ public sealed class RouteOutcome
     public string Error = "";
     public List<Leg> Legs = new();
     public double EstUnits;
+    // Horizontal distance along the returned waypoints. The planner's EstUnits
+    // includes a portal penalty and uses straight lines before Detour refinement.
+    public double WalkMetres;
+    public double StraightMetres; // portion of WalkMetres following stitch legs
     public int PortalsUsed;
+    // Keep arrivals separate from movement waypoints. A final portal can
+    // land exactly at the destination, leaving no subsequent walking leg.
+    public readonly List<(int Leg, double Ns, double Ew)> PortalLandings = new();
     public string Coverage = "detour"; // "detour" | "straight" | "mixed"
     // contract v2:
     public int StitchedLegs;           // count of legs with Stitch==true
@@ -152,6 +177,8 @@ public sealed class DetourRouter
     private int _corMinX, _corMaxX = -1, _corMinY, _corMaxY = -1; // current request's corridor bbox (lb coords, incl. +1 margin)
 
     public int PortalCount => _portals.Count;
+    /// <summary>Directory-level hint only. The directory can contain tiles from older runs.</summary>
+    public string LastBakeGeometry { get; }
     public int LoadedTileCount { get { lock (_gate) return _loadedTiles.Count; } }
     public int MaxTilesConfigured => _maxTiles;
     public int TileHighWater => _highWater;
@@ -165,9 +192,30 @@ public sealed class DetourRouter
     public DetourRouter(string navDir, string portalsTsv)
     {
         _navDir = navDir;
+        LastBakeGeometry = ReadBakeGeometry(navDir);
         _maxTiles = Math.Max(2, ReadEnvInt("RYNTHNAV_MAX_TILES", DefaultMaxTiles));
         _highWater = Math.Clamp(ReadEnvInt("RYNTHNAV_TILE_HIGH_WATER", _maxTiles - 64), 1, _maxTiles - 1);
         LoadPortals(portalsTsv);
+    }
+
+    // Older tile sets can lack this diagnostic. Never return file paths or
+    // other operator metadata from bake-params.json through the HTTP API.
+    private static string ReadBakeGeometry(string dir)
+    {
+        try
+        {
+            using var file = File.OpenRead(Path.Combine(dir, "bake-params.json"));
+            using var data = JsonDocument.Parse(file);
+            var root = data.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return "unknown";
+            if (root.TryGetProperty("terrainOnly", out var only) && only.ValueKind == JsonValueKind.True)
+                return "terrain-only";
+            if (root.TryGetProperty("geometry", out var field) && field.ValueKind == JsonValueKind.String &&
+                field.GetString() is string value && value is "statics+scenery" or "terrain-only" or "mixed")
+                return value;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
+        return "unknown";
     }
 
     /// <summary>Positive-integer env override; unset/garbage/non-positive => fallback.</summary>
@@ -185,16 +233,22 @@ public sealed class DetourRouter
     private void LoadPortals(string path)
     {
         if (!File.Exists(path)) { Console.WriteLine($"[router] portals.tsv not found at {path} — portal routing off"); return; }
-        foreach (var line in File.ReadAllLines(path))
+        static bool ValidDegrees(double degrees) => DegToWorld(degrees) is >= -192 and <= 49344;
+        foreach (var line in File.ReadLines(path))
         {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            var f = line.Split('\t');
-            if (f.Length < 4) continue;
-            if (!double.TryParse(f[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double sns)) continue;
-            if (!double.TryParse(f[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double sew)) continue;
-            if (!double.TryParse(f[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double dns)) continue;
-            if (!double.TryParse(f[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double dew)) continue;
-            _portals.Add(new PortalLink(sns, sew, dns, dew, f.Length > 4 ? f[4] : ""));
+            if (!PortalLink.TryParseTsv(line, out var link, out var hasRules)) continue;
+            // A malformed rules extension must not turn a restricted portal
+            // into an unrestricted one. Original five-column rows still work.
+            int columns = line.Count(c => c == '\t') + 1;
+            if (columns > 5 && (!hasRules || link.MinLevel < 0 || link.MaxLevel < 0 || link.Bitmask < 0)) continue;
+            if (columns > 8 && !link.HasSpot) continue;
+            if (!ValidDegrees(link.SrcNs) || !ValidDegrees(link.SrcEw)
+                || !ValidDegrees(link.DstNs) || !ValidDegrees(link.DstEw)) continue;
+            if (link.HasSpot && (link.Indoor || !double.IsFinite(link.Z)
+                || !(link.X >= 0 && link.X < 192 && link.Y >= 0 && link.Y < 192)
+                || Math.Abs(link.WorldEast - DegToWorld(link.SrcEw)) > 1
+                || Math.Abs(link.WorldNorth - DegToWorld(link.SrcNs)) > 1)) continue;
+            _portals.Add(link);
         }
         Console.WriteLine($"[router] loaded {_portals.Count} portals from {path}");
     }
@@ -231,7 +285,7 @@ public sealed class DetourRouter
         if (_navMesh != null) return;
         var nav = new DtNavMesh();
         var p = new DtNavMeshParams { orig = new RcVec3f(0, 0, 0), tileWidth = 192f, tileHeight = 192f, maxTiles = _maxTiles, maxPolys = 1 << 16 };
-        nav.Init(ref p, VertsPerPoly);
+        nav.Init(in p, VertsPerPoly);
         _navMesh = nav;
         _query = new DtNavMeshQuery(nav);
     }
@@ -281,6 +335,57 @@ public sealed class DetourRouter
         return true;
     }
 
+    // A long overland preview can cover 65,536 positions when the operator
+    // has baked only one town. Bound the directory scan too: a dense bake or
+    // an unlistable directory can still use the normal per-tile probes.
+    private SortedSet<uint>? SparseCandidates(uint first, int remaining)
+    {
+        int budget = Math.Min(4096, remaining / 4);
+        var candidates = new SortedSet<uint>();
+        try
+        {
+            foreach (string path in Directory.EnumerateFileSystemEntries(_navDir))
+            {
+                if (--budget < 0) return null;
+                var name = Path.GetFileName(path.AsSpan());
+                if (name.Length == 13 && name.StartsWith("nav_", StringComparison.OrdinalIgnoreCase)
+                    && name.EndsWith(".tile", StringComparison.OrdinalIgnoreCase)
+                    && uint.TryParse(name.Slice(4, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint lb)
+                    && lb >= first && InCorridor(lb))
+                    candidates.Add(lb);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+        // Resident tiles still count toward the cap and must get their LRU
+        // touch even if the corresponding file was moved after loading.
+        foreach (uint lb in _loadedTiles.Keys)
+            if (lb >= first && InCorridor(lb)) candidates.Add(lb);
+        return candidates;
+    }
+
+    private IEnumerable<uint> CorridorTiles()
+    {
+        int x0 = Math.Max(0, _corMinX), x1 = Math.Min(255, _corMaxX);
+        int y0 = Math.Max(0, _corMinY), y1 = Math.Min(255, _corMaxY);
+        int area = (x1 - x0 + 1) * (y1 - y0 + 1);
+        int probed = 0;
+        for (int x = x0; x <= x1; x++)
+            for (int y = y0; y <= y1; y++)
+            {
+                uint lb = (uint)((x << 8) | y);
+                // Fully covered routes can satisfy the cap before a scan.
+                // Ascending landblock order preserves both the cap and LRU.
+                if (probed == MaxCorridorTiles && area - probed >= 512
+                    && SparseCandidates(lb, area - probed) is { } sparse)
+                {
+                    foreach (uint candidate in sparse) yield return candidate;
+                    yield break;
+                }
+                yield return lb;
+                probed++;
+            }
+    }
+
     /// <summary>Load every tile in the bounding box between two world points (+1 lb margin),
     /// LRU-evict past the high-water mark, then rebuild the query.</summary>
     private void LoadCorridor(WorldPt a, WorldPt b)
@@ -296,12 +401,8 @@ public sealed class DetourRouter
         int minY = Math.Min(aY, bY) - 1, maxY = Math.Max(aY, bY) + 1;
         _corMinX = minX; _corMaxX = maxX; _corMinY = minY; _corMaxY = maxY; // eviction protection
         int count = 0;
-        for (int x = minX; x <= maxX && count < MaxCorridorTiles; x++)
-            for (int y = minY; y <= maxY && count < MaxCorridorTiles; y++)
-            {
-                if (x < 0 || x > 255 || y < 0 || y > 255) continue;
-                if (EnsureTile((uint)((x << 8) | y))) count++;
-            }
+        foreach (uint lb in CorridorTiles())
+            if (EnsureTile(lb) && ++count == MaxCorridorTiles) break;
         // High-water LRU sweep: shed tiles from previous corridors, never the current one.
         while (_loadedTiles.Count > _highWater && TryEvictLruOutsideCorridor()) { }
         // CRITICAL: new query after any tile add/remove (RynthNavPlugin.cs:188,:237,:600).
@@ -314,7 +415,8 @@ public sealed class DetourRouter
     // `avoid` (contract v2, optional): world-frame circles the Detour FindPath must route around.
     // Null/empty => byte-identical to the pre-avoid behavior (default filter only, AvoidApplied 0).
     // `noPortals`: skip the portal Dijkstra (overland-only planning; diagnostic escape hatch).
-    public RouteOutcome Route(WorldPt start, WorldPt goal, IReadOnlyList<AvoidCircle>? avoid = null, bool noPortals = false)
+    public RouteOutcome Route(WorldPt start, WorldPt goal, IReadOnlyList<AvoidCircle>? avoid = null, bool noPortals = false,
+        Traveller traveller = default)
     {
         lock (_gate)
         {
@@ -323,55 +425,83 @@ public sealed class DetourRouter
             double sNs = WorldToDeg(start.Wy), sEw = WorldToDeg(start.Wx);
             double gNs = WorldToDeg(goal.Wy), gEw = WorldToDeg(goal.Wx);
 
-            var steps = PortalRoute.Plan(noPortals ? _noPortalList : _portals, null, sNs, sEw, gNs, gEw, out double est, out int used);
+            var eligible = noPortals ? _noPortalList
+                : _portals.FindAll(p => !p.HasRules || PortalRules.Refusal(p, traveller).Length == 0);
+            var steps = PortalRoute.Plan(eligible, null, sNs, sEw, gNs, gEw, out double est, out int used);
             if (steps.Count == 0) { res.Error = "portal planner returned no steps"; return res; }
             res.EstUnits = est;
             res.PortalsUsed = used;
 
-            bool anyDetour = false, anyStraight = false, anyPartial = false;
             var cur = start;
             for (int i = 0; i < steps.Count; i++)
             {
                 var stp = steps[i];
                 if (stp.UseRecall) { res.Error = "recall steps unsupported (no recalls configured)"; return res; }
                 // Final step targets GOAL exactly; use the caller's coords, not the rounded degrees.
-                var target = (i == steps.Count - 1)
+                var target = (i == steps.Count - 1 && !stp.UsePortal)
                     ? goal
                     : new WorldPt(DegToWorld(stp.Ew), DegToWorld(stp.Ns), cur.Z);
 
-                cur = AppendSegment(cur, target, res.Legs, stp.UsePortal, stp.Label, ref anyDetour, ref anyStraight, ref anyPartial, avoid);
+                // A portal landing at the goal can leave a zero-length final
+                // walk. It emits no legs and needs no destination mesh coverage.
+                if (!stp.UsePortal && i > 0 && steps[i - 1].UsePortal && Dist2D(cur, target) < 0.01) continue;
 
+                // Via identifies the exact portal in this plan's eligible
+                // list. Names and source coordinates can repeat.
+                bool exactSpot = false;
+                if (stp.UsePortal && stp.Via is { Length: > 1 } key && key[0] == 'p'
+                    && int.TryParse(key.AsSpan(1), out int index) && (uint)index < (uint)eligible.Count)
+                {
+                    var portal = eligible[index];
+                    exactSpot = portal.HasSpot;
+                    if (exactSpot) target = new WorldPt(portal.WorldEast, portal.WorldNorth, portal.Z);
+                }
+
+                var previous = cur;
+                int first = res.Legs.Count;
+                cur = AppendSegment(cur, target, res.Legs, stp.UsePortal, stp.Label, avoid);
                 if (stp.UsePortal)
                 {
-                    var p = MatchPortal(stp);
-                    if (p == null) { res.Error = $"portal step '{stp.Label}' has no matching portals.tsv row"; return res; }
-                    // Teleport: next walk segment starts at the portal destination.
-                    cur = new WorldPt(DegToWorld(p.Value.DstEw), DegToWorld(p.Value.DstNs), cur.Z);
+                    // Mesh samples can sit above or just beside a portal.
+                    if (exactSpot)
+                    {
+                        var trigger = WorldToLeg(target);
+                        trigger.Portal = true;
+                        trigger.Label = stp.Label;
+                        trigger.Stitch = res.Legs[^1].Stitch;
+                        res.Legs[^1] = trigger;
+                    }
+                    res.PortalLandings.Add((res.Legs.Count - 1, stp.LandNs, stp.LandEw));
+                    cur = new WorldPt(DegToWorld(stp.LandEw), DegToWorld(stp.LandNs), cur.Z);
+                }
+                // Measure after substituting the precise trigger position. Each
+                // segment starts afresh at its own landing, excluding the jump.
+                for (int j = first; j < res.Legs.Count; j++)
+                {
+                    var leg = res.Legs[j];
+                    var point = LbLocalToWorld(leg.Lb, leg.X, leg.Y, leg.Z);
+                    // FindPath accepts its start polygon and can finish inside
+                    // that same polygon without ever invoking PassFilter. Check
+                    // the actual segment, including any snap or portal offset.
+                    if (avoid is { Count: > 0 } && Blocked(previous, point, avoid)) leg.Stitch = true;
+                    double length = Dist2D(previous, point);
+                    res.WalkMetres += length;
+                    if (leg.Stitch) res.StraightMetres += length;
+                    previous = point;
                 }
             }
             if (res.Legs.Count == 0) { res.Error = "plan produced no legs (start == goal?)"; return res; }
-            // Any stitch present => at least "mixed"; the terminal-gap fix flips a would-be
-            // "detour" plan to "mixed" the moment it gains a terminal stitch (anyStraight set).
-            res.Coverage = anyDetour && anyStraight ? "mixed" : anyDetour ? "detour" : "straight";
             res.StitchedLegs = res.Legs.Count(l => l.Stitch);
-            res.Partial = anyPartial;
+            res.Partial = res.StitchedLegs != 0;
+            res.Coverage = !res.Partial ? "detour" : res.StitchedLegs == res.Legs.Count ? "straight" : "mixed";
             res.Ok = true;
             return res;
         }
     }
 
-    private PortalLink? MatchPortal(RouteStep stp)
-    {
-        foreach (var p in _portals)
-            if (Math.Abs(p.SrcNs - stp.Ns) < 1e-6 && Math.Abs(p.SrcEw - stp.Ew) < 1e-6 &&
-                (string.IsNullOrEmpty(stp.Label) || p.Name == stp.Label))
-                return p;
-        return null;
-    }
-
     /// <summary>Fine-path one walk segment. Returns the actual segment end point.</summary>
     private WorldPt AppendSegment(WorldPt from, WorldPt to, List<Leg> legs, bool portalArrival, string label,
-        ref bool anyDetour, ref bool anyStraight, ref bool anyPartial, IReadOnlyList<AvoidCircle>? avoid)
+        IReadOnlyList<AvoidCircle>? avoid)
     {
         LoadCorridor(from, to);
         var filter = new DtQueryDefaultFilter();
@@ -398,8 +528,11 @@ public sealed class DetourRouter
         }
 
         int before = legs.Count;
-        WorldPt end;
-        if (sRef != 0 && gRef != 0)
+        WorldPt end = from;
+        bool bypass = sRef != 0 && gRef != 0 && avoid is { Count: > 0 }
+            && TryLocalBypass(_query!, filter, (sRef, sPt), (gRef, gPt), avoid, legs);
+        if (bypass) end = World(gPt);
+        else if (sRef != 0 && gRef != 0)
         {
             Span<long> path = new long[512];
             _query!.FindPath(sRef, gRef, sPt, gPt, pathFilter, path, out int pc, 512);
@@ -408,42 +541,23 @@ public sealed class DetourRouter
             if (pc > 0) _query.FindStraightPath(sPt, gPt, path[..pc], pc, sp, out spc, 512, 0);
             if (spc >= 2)
             {
-                anyDetour = true;
-                var prev = new WorldPt(sPt.X, sPt.Z, sPt.Y);
+                end = World(sPt);
                 for (int i = 1; i < spc; i++)
                 {
-                    var wp = new WorldPt(sp[i].pos.X, sp[i].pos.Z, sp[i].pos.Y);
-                    EmitStride(legs, prev, wp);
-                    prev = wp;
+                    var next = World(sp[i].pos);
+                    EmitStride(legs, end, next);
+                    end = next;
                 }
-                // Partial corridor (target tile missing / FindPath partial / carved-obstacle
-                // island edge): the string-pulled endpoint sits short of the segment goal.
-                // Contract v2: close the remainder with a FLAGGED straight stitch whenever the
-                // gap exceeds the arrival radius, instead of silently returning the short
-                // endpoint as ok Detour coverage (defect 1). A sub-4 m gap is within the
-                // client's arrival tolerance and is accepted as-is.
-                if (Dist2D(prev, to) > TerminalStitchGapM)
-                {
-                    EmitStraightSeamSplit(legs, prev, to);
-                    anyStraight = true;
-                    anyPartial = true;   // a Detour segment ended short and was closed by a stitch
-                    prev = to;
-                }
-                end = prev;
-            }
-            else
-            {
-                anyStraight = true;
-                anyPartial = true;       // no usable Detour path: whole segment is an out-of-coverage stitch
-                EmitStraightSeamSplit(legs, from, to);
-                end = to;
             }
         }
-        else
+
+        // Close an uncovered corridor or a partial path with a flagged
+        // straight stitch. Keep the usual arrival tolerance unless a portal
+        // needs contact or it would conceal an obstruction at the goal.
+        if (legs.Count == before || Dist2D(end, to) > (portalArrival ? 0.15 : TerminalStitchGapM)
+            || (avoid is { Count: > 0 } && Blocked(end, to, avoid)))
         {
-            anyStraight = true;
-            anyPartial = true;           // start/goal off-mesh: whole segment is an out-of-coverage stitch
-            EmitStraightSeamSplit(legs, from, to);
+            EmitStraightSeamSplit(legs, legs.Count == before ? from : end, to);
             end = to;
         }
 
@@ -457,6 +571,99 @@ public sealed class DetourRouter
             if (!string.IsNullOrEmpty(label)) last.Label = label;
         }
         return end;
+    }
+
+    private static WorldPt World(RcVec3f p) => new(p.X, p.Z, p.Y);
+
+    private static bool Blocked(WorldPt a, WorldPt b, IReadOnlyList<AvoidCircle> avoid, double startSlack = 0)
+    {
+        for (int i = 0; i < avoid.Count; i++)
+            if (avoid[i].Touches(a, b, startSlack)) return true;
+        return false;
+    }
+
+    // Rejecting a whole polygon can seal off the start or goal. Try the
+    // direct line, then each side of a box around the obstructions.
+    // Near the rim it may take two corners. Every edge must be walkable in
+    // Detour and clear of ALL circles. Otherwise use the corridor search.
+    private static bool TryLocalBypass(DtNavMeshQuery query, IDtQueryFilter filter,
+        (long Id, RcVec3f Pt) start, (long Id, RcVec3f Pt) goal,
+        IReadOnlyList<AvoidCircle> avoid, List<Leg> legs)
+    {
+        // Match SIDE_STEP_ARRIVE_M in rynth/portal_hazards.js. Only the
+        // outgoing leg starts at a corner the walker can round early.
+        const double turnSlack = 1.5;
+        bool Walkable((long Id, RcVec3f Pt) a, (long Id, RcVec3f Pt) b, double slack = 0)
+        {
+            if (Blocked(World(a.Pt), World(b.Pt), avoid, slack)) return false;
+            if (a.Id == b.Id) return true; // convex polygon
+            Span<long> path = stackalloc long[512];
+            var status = query.Raycast(a.Id, a.Pt, b.Pt, filter, out float t, out _, path, out int n, path.Length);
+            return status.Succeeded() && t > 1 && n > 0 && path[n - 1] == b.Id;
+        }
+
+        WorldPt a = World(start.Pt), b = World(goal.Pt);
+        double distance = Dist2D(a, b);
+        if (distance < 0.01) return false;
+        if (Walkable(start, goal))
+        {
+            EmitStride(legs, a, b);
+            return true;
+        }
+
+        double ux = (b.Wx - a.Wx) / distance, uy = (b.Wy - a.Wy) / distance;
+        // Bound the intersected circles in the frame of the direct walk.
+        // This keeps the number of mesh probes constant even for overlapping
+        // circles. Leave two metres for the walker to round a corner.
+        double lo = distance, hi = 0, left = 0, right = 0;
+        foreach (var c in avoid)
+        {
+            if (!c.Touches(a, b)) continue;
+            if (c.Touches(a, a) || c.Touches(b, b) || c.R > MaxStrideM) return false;
+            double dx = c.Wx - a.Wx, dy = c.Wy - a.Wy;
+            double along = dx * ux + dy * uy, side = dy * ux - dx * uy;
+            lo = Math.Min(lo, along - c.R);
+            hi = Math.Max(hi, along + c.R);
+            left = Math.Max(left, side + c.R);
+            right = Math.Min(right, side - c.R);
+        }
+        if (lo >= hi) return false;
+        bool Sample(double along, double side, out (long Id, RcVec3f Pt) corner)
+        {
+            var point = new RcVec3f((float)(a.Wx + ux * along - uy * side), start.Pt.Y,
+                (float)(a.Wy + uy * along + ux * side));
+            query.FindNearestPoly(point, new RcVec3f(0.2f, 256, 0.2f), filter,
+                out corner.Id, out corner.Pt, out bool over);
+            return corner.Id != 0 && over;
+        }
+        // Try the narrower side first.
+        foreach (double side in left <= -right ? new[] { left + 2, right - 2 } : new[] { right - 2, left + 2 })
+        {
+            // Prefer one corner. If the walker could cut inside the circle,
+            // try moving the turning point out before adding a second turn.
+            for (int i = 0; i < 2; ++i)
+            {
+                double offset = side + Math.CopySign(i * turnSlack, side);
+                if (!Sample((lo + hi) / 2, offset, out var turn)
+                    || !Walkable(start, turn) || !Walkable(turn, goal, turnSlack)) continue;
+                EmitStride(legs, a, World(turn.Pt));
+                EmitStride(legs, World(turn.Pt), b);
+                return true;
+            }
+            if (!Sample(lo, side, out var first) || !Walkable(start, first)) continue;
+            // Near the far rim, turning early can push the approach back
+            // into the circle. Allow the walker to pass the rim first.
+            for (int i = 0; i < 2; ++i)
+            {
+                if (!Sample(hi + i * turnSlack, side, out var last)
+                    || !Walkable(first, last, turnSlack) || !Walkable(last, goal, turnSlack)) continue;
+                EmitStride(legs, a, World(first.Pt));
+                EmitStride(legs, World(first.Pt), World(last.Pt));
+                EmitStride(legs, World(last.Pt), b);
+                return true;
+            }
+        }
+        return false;
     }
 
     private static double Dist2D(WorldPt a, WorldPt b)

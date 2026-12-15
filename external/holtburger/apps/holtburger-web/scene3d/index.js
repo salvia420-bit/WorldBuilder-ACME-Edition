@@ -13,15 +13,6 @@
 // three.js world coordinates (x east, z south, y up) without inverting
 // any winding orders. See migration plan §"Strategic decisions" item 4.
 
-// Sky-K post-RIC-shim (2026-05-16) — MUST be the first import. Installs
-// a microtask-driven shim for `window.requestIdleCallback` before any
-// downstream module evaluates @takram/three-atmosphere's shared bundle,
-// which snapshots `window.requestIdleCallback` into a private const at
-// module-load time. Without the shim, takram's PrecomputedTextures
-// generator hangs in-game (the busy render loop never goes idle, so
-// the snapshot's rIC never fires, so the bake never resolves).
-// See scene3d/_ric_shim.js header for the full rationale.
-import "./_ric_shim.js";
 import * as THREE from "three";
 import { applyBatchedMeshColorTextureFix } from "./three_batchedmesh_colortexture_fix.js";
 // World-expand step 1 Objective 8 — `bakeXRing` are imported here +
@@ -36,6 +27,7 @@ import {
   resolveTerrainRingOpts,
   tickTerrainLodRebake,
 } from "./terrain.js?v=phase-d-batch";
+import { waterPassEnabled } from "./terrain_water_flow.js";
 import { auditTerrainRing } from "./terrain_hole_audit.js";
 // Bug 5 (2026-10-07): 1 Hz terrain self-heal audit. Default ON.
 const TERRAIN_AUDIT_ON = (() => {
@@ -59,6 +51,7 @@ import {
 // evict always finds it (closes the boot-ring-before-first-per-LB-feed identity gap).
 import {
   evictStaticAtlasForLb,
+  staticArraysForMaterial,
   parkStaticAtlasForLb,
   unparkStaticAtlasForLb,
 } from "./static_atlas.js";
@@ -72,6 +65,7 @@ import { residencyLogEnabled, tickResidencyLog, installResidencyLogProbe, rlogSe
 // ?lbFade (flight experience Phase 1, DEV opt-in): the per-landblock presence field.
 // ?worldTier / ?flightView (flight experience Phase 4): the world tier + the altitude-driven view policy.
 import { initWorldTerrain } from "./world_terrain.js";
+import { initSurfacePlanes } from "./surface_planes.js";
 import { initDericostWorld } from "./dericost_world.js";
 import { initFarForest, farForestEnabled } from "./far_forest.js";
 import { flightViewEnabled, tickAltitudePolicy, flightViewDiag, altitudeGridFreeze } from "./altitude_policy.js";
@@ -98,16 +92,18 @@ import "./stall_probe.js";
 // app's real WebGL context before any BC7 texture is constructed: without the
 // extension three's `convert()` yields a null gl format and warns per texture,
 // so the whole path gates on this one probe (see bc7_textures.js header).
-import { initBc7, bc7RecordCacheBytes } from "./bc7_textures.js";
+import {
+  initBc7, bc7Available, bc7LayerStagingSafe, bc7RecordCacheBytes, invalidateFullTierUploads,
+} from "./bc7_textures.js";
+import { createTextureWarmup, textureSlotFree, textureWarmupEnabled } from "./texture_warmup.js";
 import { buildEnvCellsForLandblock, objectWindowCentres, OBJ_WINDOW_RIG_ON } from "./cells.js";
 // Phase D.1 — synthetic ACE entity-spawn injector. The third
 // placement stream (after `fetch_landblock_objects` DAT-explicit and
 // `fetch_landblock_scenery` DAT-baked). See `scene3d/spawns.js`'s
 // header for the dispatch-surface contract.
 import { ensureSpawnsForLandblock } from "./spawns.js";
-import { getBakeWorkerClient, applyShardBudget } from "./bake_worker_client.js"; // __diag.datDecode worker relay (A07 §3.6)
+import { getBakeWorkerClient, applyPageShardBudget } from "./bake_worker_client.js"; // __diag.datDecode worker relay (A07 §3.6)
 import { getPackFetchController } from "./pack_fetch_controller.js";
-import { atmosphereLutStartupPlan } from "./atmosphere_lut_plan.js";
 import { summarizeMemCensus, memCensusVerdict } from "./mem_census.js"; // __diag.wasmMem page roll-up (2026-08-05)
 import {
   texCensusEnabled,
@@ -170,7 +166,7 @@ if (typeof window !== "undefined") {
     armStaticGeomCacheDefault(true);
     armStaticBatchXDefaults(true);
     armWalkInInstanceDefault(false);
-    applyShardBudget(window, { defaultMb: 128 });
+    applyPageShardBudget(window);
     window.__hbGetPackIndexBytes = () => {
       try {
         const ctl = getPackFetchController();
@@ -206,12 +202,14 @@ import { PVS_RING_RADIUS, LRU_SIZING_RADIUS, flightResidencyEnabled, residencyCe
 import { CameraSwitcher, createOrthoCamera } from "./camera.js";
 import { retailFovEnabled, clampGameFovDeg, applyRetailFov, RETAIL_GAME_FOV_DEFAULT_DEG } from "./camera_math.js";
 import { setupSceneLighting, attachSetupModelLights } from "./lighting.js";
+import { getDungeonLightPercent } from "./visual_options.js";
 import { withWarmTarget, installLinkProbe, SHADER_PREWARM_ON } from "./shader_prewarm.js";
 import { guardedCompileAsync } from "./bake_prewarm.js";
+import { createSkyFallback, observeSkyStartup, renderFallbackSky, matchFallbackFog, sceneExposure } from "./sky_startup.js";
 import { installDrawSortProgram } from "./draw_sort_program.js";
 import { installAsyncLinkGuard } from "./async_link_guard.js";
 import { retainNewPrograms } from "./program_retention.js";
-import { installLightLoops } from "./light_loops.js";
+import { installLightLoops, patchRetailLightPars } from "./light_loops.js";
 import { installRadialFog } from "./radial_fog.js";
 import {
   reversedZRequested,
@@ -227,10 +225,11 @@ import { installSkipHiddenMatrix } from "./skip_hidden_matrix.js";
 import { installBatchedIndirectPerCamera } from "./batched_indirect_per_camera.js";
 import { installShadowCasterList } from "./shadow_caster_list.js";
 import { installSkipEmptyMultiDraw } from "./skip_empty_multidraw.js";
-import { installBatchedRunsChunks, installBatchedRuns, batchedRunsFrameTotals } from "./batched_runs.js";
+import { installBatchedRunsChunks, installBatchedRuns, supportsBatchedRuns, batchedRunsFrameTotals } from "./batched_runs.js";
 import { installDrawExec } from "./draw_exec.js";
 import { parseCloudResScale, applyCloudResScale } from "./cloud_res_scale.js";
 import { installDepthBandSort } from "./depth_band_sort.js";
+import { installRigPalette } from "./rig_palette.js";
 import { freezeWorldRoots, installFreezeWorldRootsSeam } from "./freeze_world_roots.js";
 import { resolveCanvasDepth, installCanvasDepthSeam, screenTarget, presentScreenTarget } from "./canvas_depth.js";
 import { installUniformBindPatch, uniformBindPatchTick, installLightUboChunks } from "./uniform_bind_patch.js";
@@ -245,6 +244,7 @@ import {
   createFenceGpuProbe,
   AdaptiveRenderScaleController,
 } from "./adaptive_render_scale.js";
+import { readDisplayPreferences, resizeSceneTargets, resolutionSession } from "./display_preferences.js";
 import { SkyLightingController } from "./sky_lighting.js";
 import { SkyDome } from "./sky_dome.js";
 // T3 (terrainplan.md) — sky IBL, opt-in ?ibl=on.
@@ -264,6 +264,7 @@ import {
 } from "./adapter.js";
 import { createNameplateOverlay } from "./hud.js";
 import { hudDietOn, makeCanvasCssSize } from "../ui/hud_diet.js";
+import { recordRenderedFrame, removeFrameMeter } from "../ui/frame_meter.js";
 // Retail target indicator (2026-08-02) — VividTargetIndicator corner
 // brackets, replacing the vibe-coded selection torus. See
 // scene3d/selection_brackets.js for the acclient.c chain.
@@ -331,7 +332,7 @@ function acFogLerpEnabled() {
     return false;
   }
 }
-import { initFarTerrain } from "./far_terrain.js";
+import { initFarTerrain, updateFarCoverage } from "./far_terrain.js";
 // S15b (2026-07-11) — ?fixedGrid player-centered TERRAIN slot-grid residency
 // driver (docs/PLAN-fixed-slot-grid-residency-2026-07-11.md §2, landing §5.3).
 // Pure injected-deps core; the loadTerrainRing facade below injects the live
@@ -405,7 +406,7 @@ import { initTerrainSwamp } from "./terrain_swamp.js";
 // nothing).
 import { initTerrainRock } from "./terrain_rock.js";
 import { initShoreScatter } from "./terrain_shore.js";
-import { VFX_GLOBALS } from "./materials.js";
+import { readLightClampRetailFlag, VFX_GLOBALS } from "./materials.js";
 import { readParticleEnv } from "./vfx/particle_env.js";
 import { pipelineStageEnabled, pipelinePrereqConflicts, pipelineFlagIsOn } from "./pipeline_flags.js";
 
@@ -760,6 +761,7 @@ function _ensureRenderDiagAccumulator(renderer) {
   Object.defineProperty(renderer, "__hbDiagWrapped", { value: true, configurable: true });
 }
 function recordRenderDiag(renderer, scene) {
+  recordRenderedFrame();
   // ?vfxGauge=on (build-spec §11.7) — close the T_cpu/T_gpu window opened by
   // vfxGaugeBeginFrame just before the render submission. Independent of the
   // ?renderDiag flag below; itself a no-op when ?vfxGauge is off (so this line
@@ -1249,22 +1251,6 @@ export async function preInit3D(canvas) {
     // eslint-disable-next-line no-console
     console.log("[singleDriver] ?singleDriver=on — scene3d will claim the frame pump after the drain hook installs");
   }
-  // Un-claim helper for every path that stops the 3D cadence (stop(),
-  // onPause, mirrored by the index.html heartbeat watchdog): release the
-  // claim only. Post-2D-retire we deliberately do NOT resume the old 2D
-  // rAF driver — it was net-only and could not drive PVS/scenery
-  // streaming (tickPvsLoadExpansion runs only in the 3D loop), so on a
-  // context-loss pause resuming it collapsed the world to the narrow
-  // neighborhood. The 3D loop is the sole streaming driver; onResume
-  // re-claims and revives it. Idempotent — only acts on a held claim, so
-  // flag-off paths are byte-identical no-ops.
-  function _releaseFrameDriverClaim() {
-    if (typeof window === "undefined") return;
-    if (window.__scene3dFrameDriverActive) {
-      window.__scene3dFrameDriverActive = false;
-    }
-  }
-
   // 2026-05-23 — Tier-3 ?nullRender=1: skip the renderer.render() call in
   // tick(). Sim/protocol/state-propagation still runs (cell visibility,
   // PVS, entity drain, animation mixers); GPU work is zero. Pairs with
@@ -1363,6 +1349,11 @@ export async function preInit3D(canvas) {
   // ?lightLoops (2026-10-06): point / spot light loops stay real loops, so a lit program is
   // ~4x less fragment code (D3DCompile ~3 s per program on the 1070). Must precede every compile.
   installLightLoops(THREE);
+  // Include plain MeshStandardMaterial rigs as well as cached world surfaces.
+  // Apply before the light UBO rewrite and the first shader compile.
+  if (readLightClampRetailFlag()) {
+    THREE.ShaderChunk.lights_pars_begin = patchRetailLightPars(THREE.ShaderChunk.lights_pars_begin);
+  }
   // ?batchedRuns (2026-10-19, DEFAULT ON, `=off` escape): the batching chunks
   // learn the instanced RUN layout (scene3d/batched_runs.js), so an opted-in
   // static bucket draws one range per geometry, not per instance. Inert for
@@ -1568,62 +1559,38 @@ export async function preInit3D(canvas) {
   // Wire-agent: skip atmosphere entirely. Render falls back to direct
   // renderer.render at L1218 when atmospherePipeline stays null, which
   // is the path we want for the wireframe scene.
-  const _lutStartup = atmosphereLutStartupPlan();
   const atmosphereRuntimePromise = wireframeMode
     ? Promise.resolve(null)
     : import("./atmosphere_runtime.js?v=lutbake").then(
-        ({ AtmosphereRuntime }) =>
-          new AtmosphereRuntime({
-            renderer,
-            ...(_lutStartup.useBakedInitial && !nullRender ? { preferLoad: false } : {}),
-          })
+        // A live renderer can generate the LUTs during login, saving a
+        // 7.4 MiB transfer. Explicit choices and the low-bandwidth hold
+        // are resolved in one place by atmosphereLutPlan.
+        ({ AtmosphereRuntime }) => new AtmosphereRuntime({ renderer, autoBake: !nullRender })
       );
+  observeSkyStartup(atmosphereRuntimePromise);
   // Cap DPR at 2 — beyond that the cost outpaces the visual gain on
   // a textured-mesh scene of this complexity.
-  let _renderScale = 1;
-  let _explicitRenderScale = false;
-  try {
-    const _params = new URLSearchParams(window.location.search);
-    const _raw = parseFloat(_params.get("renderScale") ?? "");
-    if (Number.isFinite(_raw) && _raw > 0 && _raw <= 2) {
-      _renderScale = _raw;
-      _explicitRenderScale = true; // user override → no adaptive / smart default
-    } else if (typeof localStorage !== "undefined") {
-      try {
-        const rawStored = localStorage.getItem("holtburger_graphics_v1");
-        if (rawStored) {
-          const parsed = JSON.parse(rawStored);
-          const storedScale = parseFloat(parsed?.extras?.renderScale);
-          if (Number.isFinite(storedScale) && storedScale > 0 && storedScale <= 2) {
-            _renderScale = storedScale;
-            _explicitRenderScale = true;
-          }
-        }
-      } catch (_) {}
-    }
-  } catch (_) { /* default 1 */ }
+  const browserSearch = typeof window !== "undefined" ? window.location?.search : "";
+  const display = readDisplayPreferences(browserSearch);
   const _basePixelRatio = Math.min(window.devicePixelRatio || 1, 2);
-  // Adaptive-resolution SMART DEFAULT (2026-07-08): cap the INITIAL rendered
-  // pixels so a HiDPI / OS-scaled display (devicePixelRatio 2 → 4K on a 1080p
-  // monitor at 200%) starts near 1080p instead of 4K — the R9 290 "~4 s per
-  // turn" case. The adaptive controller (below) then refines from here. Skipped
-  // for an explicit ?renderScale and in headless (?nullRender) mode.
-  if (!_explicitRenderScale && adaptiveResEnabled() && !nullRender) {
+  // Start near the pixel budget on HiDPI displays. Render-on-demand
+  // previews also get the initial cap, without a running controller.
+  const autoAllowed = adaptiveResEnabled() && !nullRender && typeof window !== "undefined";
+  function initialScale() {
+    if (!autoAllowed) return 1;
     try {
-      const _init = computeInitialRenderScale({
-        basePixelRatio: _basePixelRatio,
+      return computeInitialRenderScale({
+        basePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
         cssW: canvas.clientWidth || cssW,
         cssH: canvas.clientHeight || cssH,
         maxScale: 1,
       });
-      if (_init < _renderScale) _renderScale = _init;
-    } catch (_) { /* keep default */ }
+    } catch (_) { return 1; }
   }
+  let _renderScale = display.autoResolution ? initialScale() : display.renderScale;
   renderer.setPixelRatio(_basePixelRatio * _renderScale);
   // Expose a live setter so the user can sweep render scale from
-  // devtools without reloading. Re-applies pixel ratio and re-fires
-  // setSize on the renderer + atmosphere pipeline + cloud overlay so
-  // every RT in the chain rebuilds at the new resolution.
+  // devtools without reloading. Resize each target once per change.
   if (typeof window !== "undefined") {
     window.__setRenderScale = (scale, opt = {}) => {
       const n = Number(scale);
@@ -1634,13 +1601,15 @@ export async function preInit3D(canvas) {
       }
       _renderScale = n;
       const pr = Math.min(window.devicePixelRatio || 1, 2) * n;
-      renderer.setPixelRatio(pr);
-      const ccW = canvas.clientWidth || canvas.width;
-      const ccH = canvas.clientHeight || canvas.height;
-      renderer.setSize(ccW, ccH, false);
-      const lp = (typeof window !== "undefined") ? window.liveScene3d : null;
-      try { lp?.atmospherePipeline?.setSize?.(ccW, ccH); } catch (_) {}
-      try { lp?.cloudOverlay?.setSize?.(ccW, ccH); } catch (_) {}
+      if (renderer.getPixelRatio() !== pr) {
+        // Three's setPixelRatio already calls setSize with the current
+        // logical size. Reading clientHeight here can force layout and
+        // lose a pixel to a CSS border on every scale change.
+        const size = renderer.getSize(new THREE.Vector2());
+        renderer.setPixelRatio(pr);
+        const scene = window.liveScene3d;
+        try { resizeSceneTargets(scene, scene?.atmospherePipeline, size.x, size.y); } catch (_) {}
+      }
       if (opt.manual || opt.user) {
         window.__adaptiveRenderScale?.notifyManual?.(n);
       }
@@ -1650,50 +1619,40 @@ export async function preInit3D(canvas) {
   }
   renderer.setSize(cssW, cssH, false);
   renderer.setClearColor(0x101418, 1);
-  // Adaptive-resolution controller (2026-07-08): drives `__setRenderScale` from
-  // its own rAF loop — lowers renderScale when the GPU drops frames, raises it
-  // back when it has headroom (hysteresis + cooldown). Kills the "4 s per turn"
-  // on weak/HiDPI GPUs without the user knowing `?renderScale` exists. Skipped
-  // for an explicit ?renderScale (fixed) and headless/agent modes (no render).
-  // `adaptiveGpuProbe` is handed to init3D, whose scheduleNext() feeds it once
-  // per frame after the frame's GL submission (?adaptiveResGpuCheck).
+  // The frame callback keeps this handle across preview, Apply and
+  // Cancel. Only the active automatic mode owns a probe and rAF loop.
   let adaptiveGpuProbe = null;
-  if (
-    !_explicitRenderScale &&
-    adaptiveResEnabled() &&
-    !nullRender &&
-    !renderOnDemand &&
-    typeof window !== "undefined"
-  ) {
-    try {
-      if (adaptiveResGpuCheckEnabled()) adaptiveGpuProbe = createFenceGpuProbe(renderer.getContext());
-      const _adaptive = new AdaptiveRenderScaleController({
-        getScale: () => _renderScale,
-        applyScale: (s) => {
-          try { window.__setRenderScale(s); } catch (_) { /* best-effort */ }
-        },
-        minScale: 0.35,
-        maxScale: 1,
-        // 2026-07-28 — oscillation damper (`?adaptiveResSettle`, default ON;
-        // `=off` escape). Stops the endless up/down resolution churn on GPUs
-        // whose frame time jumps across the stable band (R9 290 @ 4K).
-        settle: adaptiveResSettleEnabled(),
-        // 2026-10-07 — lower only when the GPU is actually behind; hold or
-        // raise when frames are main-thread bound (see adaptiveResGpuCheckEnabled).
-        gpuProbe: adaptiveGpuProbe,
-        // 2026-10-07 (later) — boot grace: no lowering / no settle latch until
-        // the scene has been `ready` for BOOT_GRACE_MS (the 0.52-for-5-minutes
-        // latch on the 1070; see adaptiveResBootGraceEnabled).
-        isBooting: adaptiveResBootGraceEnabled()
-          ? () => bootGraceActive(window.__bootStateHistory)
-          : null,
-        log: (m) => {
-          try { console.log(m); } catch (_) { /* best-effort */ }
-        },
-      });
-      _adaptive.start();
-      window.__adaptiveRenderScale = _adaptive;
-    } catch (_) { /* controller is best-effort; never break boot */ }
+  if (typeof window !== "undefined") {
+    window.__displayResolution?.dispose?.();
+    const applyScale = (n) => {
+      try { window.__setRenderScale(n); } catch (_) { /* best-effort */ }
+    };
+    const readScale = () => _renderScale;
+    adaptiveGpuProbe = resolutionSession({
+      enabled: autoAllowed && !renderOnDemand,
+      initialScale,
+      readScale,
+      applyScale,
+      onController: (controller) => { window.__adaptiveRenderScale = controller; },
+      create() {
+        const probe = adaptiveResGpuCheckEnabled() ? createFenceGpuProbe(renderer.getContext()) : null;
+        const controller = new AdaptiveRenderScaleController({
+          getScale: readScale,
+          applyScale,
+          minScale: 0.35,
+          maxScale: 1,
+          settle: adaptiveResSettleEnabled(),
+          gpuProbe: probe,
+          isBooting: adaptiveResBootGraceEnabled()
+            ? () => bootGraceActive(window.__bootStateHistory)
+            : null,
+          log: (m) => { try { console.log(m); } catch (_) {} },
+        });
+        return { controller, probe };
+      },
+    });
+    window.__displayResolution = adaptiveGpuProbe;
+    adaptiveGpuProbe.set(display);
   }
 
   // Texture quality — anisotropic texture filtering. The 2026-05-20
@@ -1748,41 +1707,22 @@ export async function preInit3D(canvas) {
         console.log(`[adapter] atlasTilePx=${n}`);
       }
     } else {
-      // T2 1K tier (2026-07-28): high/ultra boots get the 1024 atlas —
-      // uAtlas + nra ≈ 350 MiB with mips (vs ~88 MiB at 512), fine on a
-      // real GPU, deliberately NOT default for low/mid. `?atlasTilePx=512`
-      // is the explicit escape at any quality.
-      // 2026-08-01 — gate on the RESOLVED preset, not the raw ?quality param:
-      // a gpu-probe- or localStorage-resolved high/ultra boot (no ?quality in
-      // the URL) was keeping the 512 atlas (perf-synthesis §0). Explicit
-      // `?atlasTilePx=512` above remains the escape at any tier.
+      // Use the resolved preset, including hardware detection or a saved
+      // choice. A 1K pack stays at full resolution. If only the original
+      // 512px tiles are available the adapter can use their native size.
       const _q = quality.preset;
       if (_q === "high" || _q === "ultra") {
-        setAtlasTilePx(1024);
+        setAtlasTilePx(1024, { preferNative: true });
         // eslint-disable-next-line no-console
-        console.log("[adapter] atlasTilePx=1024 (quality " + _q + " 1K tier)");
+        console.log("[adapter] atlasTilePx up to 1024 (quality " + _q + " 1K tier)");
       }
     }
   } catch (_) { /* default off */ }
 
-  // Visual-fidelity Phase 0.1 — opt-in shadow maps via `?shadows=on`.
-  const shadowsParam = (() => {
-    try {
-      if (typeof window === "undefined" || !window.location?.search) return null;
-      const params = new URLSearchParams(window.location.search);
-      const raw = params.get("shadows");
-      if (raw === "on") return "on";
-      if (raw === "off") return "off";
-      return null;
-    } catch (_) {
-      return null;
-    }
-  })();
-  // Wire-agent skips ALL shadow paths (CSM + single). No fragment-side
-  // lighting at all in MeshBasicMaterial; shadow maps would just be
-  // wasted GPU work.
-  const shadowsEnabled = !wireframeMode && shadowsParam === "on";
-  const csmEnabled = !wireframeMode && !!quality?.flags?.csm && shadowsParam !== "off";
+  // getQuality resolves the saved mode, preset and URL together.
+  // The unlit wire renderer has no shadow receivers.
+  const shadowsEnabled = !wireframeMode && !!quality.flags.singleShadow;
+  const csmEnabled = !wireframeMode && !!quality.flags.csm;
 
   if (shadowsEnabled || csmEnabled) {
     renderer.shadowMap.enabled = true;
@@ -1927,6 +1867,9 @@ export async function preInit3D(canvas) {
   const terrainGroup = new THREE.Group(); terrainGroup.name = "terrain";
   const buildingsGroup = new THREE.Group(); buildingsGroup.name = "buildings";
   const staticsGroup = new THREE.Group(); staticsGroup.name = "statics";
+  // The boot and streaming builders share this group. Pick one region size
+  // for its lifetime, including across a graphics context restore.
+  staticsGroup.userData.scenerySupportsInstancedRuns = supportsBatchedRuns(renderer);
   const cellsGroup = new THREE.Group(); cellsGroup.name = "cells";
   const entitiesGroup = new THREE.Group(); entitiesGroup.name = "entities";
   worldRoot.add(terrainGroup, buildingsGroup, staticsGroup, cellsGroup, entitiesGroup);
@@ -1994,9 +1937,12 @@ export async function preInit3D(canvas) {
   const lighting = wireframeMode
     ? { sun: null, ambient: null, hemisphere: null, lightsGroup: null, csmState: null, dispose: () => {} }
     : setupSceneLighting(scene, {
-        sceneSize: 600,
+        // Half the width of the single shadow map. The cascaded
+        // path fits its own projection for each viewer distance.
+        sceneSize: 128,
         castShadow: shadowsEnabled,
         csm: csmEnabled,
+        getDungeonLightPercent,
       });
   const csmState = lighting.csmState ?? null;
 
@@ -2124,10 +2070,13 @@ export async function preInit3D(canvas) {
     diagMode,
     audioConstructable,
     adaptiveGpuProbe,
+    textureWarmupChoice: display.textureWarmup,
   };
 }
 
 export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) {
+  // Both atlas staging and context recovery consult the main-thread DAT memo.
+  initSurfacePlanes(wasmExports);
   // 2026-05-21 cold-boot Phase G — reuse the eager-init handle from
   // page-init when it was built ahead of time, otherwise build it
   // inline now (preserves the Phase 7.0 hello-cube capture path that
@@ -2275,30 +2224,7 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
         orthoCamera.right = halfW;
         orthoCamera.updateProjectionMatrix();
       }
-      if (atmospherePipeline) {
-        atmospherePipeline.setSize(newW, newH);
-        // Re-wire the cloud overlay's depth-sampling uniform — the
-        // pipeline disposed the old depth texture on resize and built
-        // a fresh one of the new dimensions.
-        if (
-          liveScene3d?.cloudOverlay &&
-          typeof liveScene3d.cloudOverlay.setSceneDepthTexture === "function" &&
-          typeof atmospherePipeline.getSceneDepthTexture === "function"
-        ) {
-          liveScene3d.cloudOverlay.setSceneDepthTexture(
-            atmospherePipeline.getSceneDepthTexture()
-          );
-        }
-      }
-      // Clouds-D: keep the cloud effect's internal RTs in sync with the
-      // canvas. The CloudsEffect resolution-scale machinery handles the
-      // ratio internally.
-      if (liveScene3d?.cloudOverlay) {
-        liveScene3d.cloudOverlay.setSize(newW, newH);
-      }
-      if (!atmospherePipeline && liveScene3d?.underwaterSubmersion) {
-        liveScene3d.underwaterSubmersion.setSize(newW, newH);
-      }
+      resizeSceneTargets(liveScene3d, atmospherePipeline, newW, newH);
     }, 150);
   };
   window.addEventListener("resize", handleResize);
@@ -2318,7 +2244,12 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
 
   // Construct a stub scene3d shape early so the per-phase builders
   // can share state (`materialCache`, `buildingMap3d`).
+  // Keep the post-opaque water pass opt-in. Terrain can compile before the
+  // atmosphere is ready, and may outlive its composer across a context reset.
+  const waterPassMask = waterPassEnabled() ? { value: 0 } : null;
   const scene3dForBuilders = {
+    singleShadow: lighting.singleShadow,
+    waterPassMask,
     // Render-completeness audit (2026-05-29): expose wasm exports on the
     // scene3d object so getOrCreateMaterialCache can hand the MaterialCache
     // the `fetchSurfaceAnimFrames` getter for animated-SurfaceTexture cycling.
@@ -2744,6 +2675,22 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
   // triggers exactly ONE deferred GL realloc instead of a synchronous
   // realloc per event on top of the debounced one.
 
+  // Un-claim helper for every path that stops the 3D cadence (stop(),
+  // onPause, mirrored by the index.html heartbeat watchdog): release the
+  // claim only. Post-2D-retire we deliberately do NOT resume the old 2D
+  // rAF driver — it was net-only and could not drive PVS/scenery
+  // streaming (tickPvsLoadExpansion runs only in the 3D loop), so on a
+  // context-loss pause resuming it collapsed the world to the narrow
+  // neighborhood. The 3D loop is the sole streaming driver; onResume
+  // re-claims and revives it. Idempotent — only acts on a held claim, so
+  // flag-off paths are byte-identical no-ops.
+  function _releaseFrameDriverClaim() {
+    if (typeof window === "undefined") return;
+    if (window.__scene3dFrameDriverActive) {
+      window.__scene3dFrameDriverActive = false;
+    }
+  }
+
   // Render loop. Phase 7.0 was a thin rAF wrapper; Phase 7.3 wires
   // `tickPerFrame` from `./loop.js` so cell-visibility flips happen
   // every frame. Later phases append entity mixers / camera ticks /
@@ -2787,6 +2734,16 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
   // one passed into `init3D`; capture scripts can stub it post-init
   // by setting `window.liveScene3d.sessionHandle = mock`.
   let liveScene3dRef = null;
+  const fallbackTint = new THREE.Color();
+  const fallbackExposure = sceneExposure(globalThis.location?.search, 3.5);
+  const skyFallback = createSkyFallback((stage) => {
+    if (!liveScene3dRef || typeof window === "undefined" || window.liveScene3d !== liveScene3dRef) return;
+    if (window.__bootState === "error") return;
+    liveScene3dRef.skyFallback = stage;
+    try {
+      window.__setBootState?.("ready", `scene ready with fallback lighting (${stage})`);
+    } catch (_) { /* optional boot observer */ }
+  }, nullRender);
   // 2026-05-23 — render-cadence scheduler. Replaces bare rAF re-arms
   // so the loop honours ?targetFps=N (pace) and ?renderOnDemand=1
   // (idle until window.__renderOnce()). On targetFps, we measure the
@@ -2862,9 +2819,31 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
   let _schedRafId = null;
   // F4 one-shot warn flag for the direct (non-composer) render path.
   let _directRenderWarned = false;
-  // ST8 stage A — ?frameWork (DEFAULT OFF). Memoized for the loop's lifetime
+  // ST8 stage A — ?frameWork (default on). Memoized for the loop's lifetime
   // (session-stable flag; the per-frame path must not re-parse the URL).
   const _frameWorkOn = frameWorkEnabled();
+  const textureWarmup = _frameWorkOn && !renderOnDemand && !wireframeMode && !nullRender &&
+    textureWarmupEnabled(
+      pre.textureWarmupChoice,
+      quality.preset, bc7Available(), window.navigator?.deviceMemory,
+    )
+    ? createTextureWarmup(renderer, { staticsGroup, buildingsGroup, cellsGroup, entitiesGroup }, {
+        arraysForMaterial: staticArraysForMaterial,
+        canSlice: bc7LayerStagingSafe,
+      })
+    : null;
+
+  function warmIdleTextures() {
+    const live = liveScene3dRef;
+    const cameraNow = live?.cameraSwitcher?.activeCamera ?? camera;
+    const scheduler = getFrameWorkScheduler();
+    const eligible = window.__sceneReadyEverFired && !document.hidden &&
+      !live?.film && !live?._slotGridContextLoss && !live?._slotGridCtl?.ladder?.rung &&
+      scheduler.mode === "NORMAL" && !portalSpaceOwnsFrame();
+    const spare = eligible && lastFrameTs && textureSlotFree(scheduler, performance.now() - lastFrameTs);
+    textureWarmup.tick(cameraNow, !!eligible, spare ? 0.6 : 0);
+  }
+
   let _frameWorkWarned = false;
   // P4 STREAM SLOT (pass-08 S1: post-render, inside the same rAF task). Every
   // render-path exit calls this before scheduleNext(). Flag OFF: only the
@@ -2916,6 +2895,7 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
         console.warn("[frameWork] P4 slot threw (loop unaffected):", e);
       }
     }
+    if (textureWarmup) warmIdleTextures();
     Promise.resolve().then(() => {
       framePhaseCut(4);
       framePhaseCommit();
@@ -3306,6 +3286,7 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
               terDrawn: (k) => (s3.terrainBakedLbs?.has?.(k) || s3._lodRebakeInFlight?.has?.(k)) && !parkedP(k),
             });
             flushLbPresence();
+            updateFarCoverage();
           } catch (e) {
             if (!liveScene3dRef._lbPresenceWarned) {
               liveScene3dRef._lbPresenceWarned = true;
@@ -3447,7 +3428,8 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
           atmospherePipeline.preFrameSkySync(
             liveScene3dRef?.skyDome,
             activeCam,
-            liveScene3dRef?.atmosphereSky // 2026-10-07 ?aerialSun: AP takes the sky's sun
+            liveScene3dRef?.atmosphereSky,
+            liveScene3dRef?._flightFogOverride
           );
           const cloudOverlay = liveScene3dRef?.cloudOverlay;
           const cloudActive =
@@ -3465,6 +3447,7 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
           // ?portalFovFade=off; a no-op otherwise.
           renderPortalSpaceOverlay(renderer);
           recordRenderDiag(renderer, scene);
+          if (skyFallback.pending) skyFallback.presented();
         } catch (e) {
           // eslint-disable-next-line no-console
           if (!liveScene3dRef._atmRenderWarned) {
@@ -3484,8 +3467,7 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
     //      ~8 s on a real-GPU GTX 1070, ~43 s on the R9 290 per the
     //      2026-05-18 cloudflare-tunnel session. atmospherePipeline
     //      is null during that window so this branch renders.
-    //   2. `?atmosphere=off` — explicit opt-out for parametric-sky
-    //      capture flows.
+    //   2. Wireframe mode skips the atmosphere entirely.
     //   3. Atmosphere init failure — defensive fallback.
     // Cloud occlusion is depth-correct here too: the cloud overlay
     // quad is attached to skyDome.skyScene by setCloudOverlay() (see
@@ -3508,12 +3490,21 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
     // canvas_depth.js's offscreen stand-in (null — the canvas — otherwise) and
     // presents it before the portal fade below. The two seal calls that drew to
     // the canvas (`null`) take `directTarget` instead.
-    const directTarget = screenTarget(renderer);
+    // The composer normally applies exposure and output encoding. Only
+    // replace it on failure, leaving startup and wireframe captures alone.
+    const directExposure = !wireframeMode && (skyFallback.pending || liveScene3dRef?.skyFallback)
+      ? fallbackExposure : 0;
+    const directTarget = screenTarget(renderer, directExposure > 0);
     if (directTarget) renderer.setRenderTarget(directTarget);
     let skyRendered = false;
     if (liveScene3dRef?.skyDome) {
       try {
-        liveScene3dRef.skyDome.renderSkyPass(renderer, activeCam, dt);
+        if (directExposure) {
+          renderFallbackSky(liveScene3dRef.skyDome, renderer, activeCam, dt,
+            liveScene3dRef.skyLightingController?._lastState, fallbackTint);
+        } else {
+          liveScene3dRef.skyDome.renderSkyPass(renderer, activeCam, dt);
+        }
         skyRendered = liveScene3dRef.skyDome.wasSkyRenderedLastFrame();
       } catch (e) {
         // eslint-disable-next-line no-console
@@ -3567,7 +3558,12 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
     // unhandled rejection with `running` still true — the world froze and
     // streaming stopped with no console signal. INVARIANT: every exit restores
     // renderer + camera state and re-arms the loop.
+    const outdoorFog = directExposure && skyRendered ? scene.fog : null;
+    let originalFogColor = null;
     try {
+      if (outdoorFog) {
+        originalFogColor = matchFallbackFog(outdoorFog, liveScene3dRef.skyDome, fallbackTint);
+      }
       if (splitArmed) {
         // Retail `PView::DrawCells` (acclient.c:461450) in the direct path:
         // (1) landscape, (2) depth wipe, (3) everything else.
@@ -3660,12 +3656,13 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
           (typeof performance !== "undefined" ? performance.now() : 0) * 0.001,
         );
       }
-      if (directTarget) presentScreenTarget(renderer, directTarget);
+      if (directTarget) presentScreenTarget(renderer, directTarget, directExposure);
       // WORLD_FADEIN: one black reveal frame under the default ?portalFovFade
       // zoom (DEFAULT ON 2026-10-19), the black fade with ?portalFovFade=off;
       // a no-op otherwise.
       renderPortalSpaceOverlay(renderer);
       recordRenderDiag(renderer, scene);
+      if (skyFallback.pending) skyFallback.presented();
     } catch (e) {
       // One-shot, on a closure flag rather than `liveScene3dRef` — this path
       // also runs on the capture route where that ref is null.
@@ -3675,6 +3672,7 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
         console.warn("[scene3d] direct-path renderer.render threw (loop re-armed):", e);
       }
     } finally {
+      if (originalFogColor) outdoorFog.color = originalFogColor;
       renderer.autoClear = prevAutoClear;
       if (directTarget && renderer.getRenderTarget() === directTarget) renderer.setRenderTarget(null);
       // Restore the camera's layer mask so downstream consumers
@@ -4009,6 +4007,7 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
   // constructor parses both this and `?wieldedSpawn` (same `!== "off"`
   // default-ON readers); this scope reuses the manager's parsed value.
   const entityManager = new EntityManager(scene3dForBuilders, wasmExports);
+  if (!wireframeMode && !entityManager._entityBatch) entityManager._rigPalette = installRigPalette(renderer, scene);
   const wieldHandAttach = entityManager._wieldHandAttach;
   // held-6 (2026-10-08): `?heldMountStrict` (DEFAULT ON), parsed by the
   // EntityManager (entities.js readHeldMountStrictFlag) — see flushWieldedDirty.
@@ -4417,6 +4416,8 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
   scene3dForBuilders.cameraSwitcher = cameraSwitcher;
 
   const liveScene3d = {
+    singleShadow: lighting.singleShadow,
+    waterPassMask,
     // Phase X.1 — resolved quality preset. `{ preset, flags, source }`.
     // Each visual-fidelity phase reads its gate from `quality.flags.<flag>`.
     quality,
@@ -4596,7 +4597,7 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
     // A1-O4: a stopped 3D loop must hand the frame pump back to the 2D
     // driver (un-claim + queued resume) or chat/net would freeze until
     // the heartbeat watchdog fires (~4 s).
-    stop() { running = false; _cancelSchedule(); _releaseFrameDriverClaim(); },
+    stop() { running = false; _cancelSchedule(); _releaseFrameDriverClaim(); removeFrameMeter(); },
     // Render-completeness audit (2026-05-29) — GAP 2: re-attach SetupModel
     // lights for geometry that streamed in after the initial boot scan
     // (interior cell lanterns via GAP 1, plus newly-baked buildings/statics).
@@ -5174,6 +5175,10 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
     wasmExports,
     sessionHandle,
   };
+  // Streaming creates the active placement map on the live scene after
+  // login. The builder passed to the constructor can still have a null
+  // buildingMap3d, even though the entity manager is already shared.
+  cameraSwitcher.scene3d = liveScene3d;
   window.liveScene3d = liveScene3d;
   // ── Dismemberment (Phase 3, ?dismember=off escape) ───────────────────
   // DEFAULT-ON since the 2026-08-02 owner flip: the reader is `!== "off"`, so
@@ -6062,6 +6067,8 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
       return { main, worker, page, missing, verdict: memCensusVerdict(page) };
     };
 
+    window.__diag.textureWarmup = () => textureWarmup ? { ...textureWarmup.stats } : null;
+
     // 2026-08-05 — the JS-heap half of the OOM. `__diag.wasmMem` accounts for
     // wasm linear memory (630 MB, attributed, not the crash); this accounts for
     // the 2.5 GB the tab actually dies of.
@@ -6338,7 +6345,13 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
     // 2D-retire we no longer resume the old net-only 2D driver here (it
     // can't stream PVS/scenery — see _releaseFrameDriverClaim); the sim
     // simply pauses until onResume re-claims and revives the sole 3D loop.
-    onPause: () => { running = false; _cancelSchedule(); _releaseFrameDriverClaim(); },
+    onPause: () => {
+      running = false;
+      removeFrameMeter();
+      _cancelSchedule();
+      invalidateFullTierUploads();
+      _releaseFrameDriverClaim();
+    },
     onResume: () => {
       running = true;
       if (singleDriverOn && liveScene3d?.singleDriverOn && typeof window !== "undefined") {
@@ -6790,6 +6803,11 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
               // relying on the window.liveScene3d lookup.
               cloudOverlay: liveScene3d?.cloudOverlay ?? null,
               underwaterSubmersion: liveScene3d?.underwaterSubmersion ?? null,
+              waterPass: !!waterPassMask,
+              waterPassMask,
+              waterTerrain: liveScene3d.terrainGroup,
+              envCubeSource: () => liveScene3d.iblEnvironment?.envCubeTexture,
+              waterReflectSource: () => liveScene3d.terrainOpts?.waterReflect,
               skyScene: skyDome?.skyScene,
               skyCamera: skyDome?.skyCamera,
               atmosphereRuntime,
@@ -6798,6 +6816,8 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
               // 2026-10-07 — screen-space AO (ssao.js); `?ssao=on|off` rides
               // quality.js BOOL_FLAGS, so the preset value already folds it in.
               ssao: !!quality.flags.ssao,
+              gtao: quality.flags.gtao,
+              sscs: quality.flags.sscs,
               // 2026-08-05 — MSAA on the composer RTs (see `msaaSampleCount`).
               // Preset-gated: `low` sets antialias false and gets 0 samples.
               msaa: quality.flags.antialias ? msaaSampleCount() : 0,
@@ -7133,17 +7153,7 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
             // instead of only through the live `__setExposure(v)` handle.
             // Absent / non-numeric ⇒ 5, the calibrated default. Bounded [0.1,20]
             // so a typo can't black or blow the frame.
-            {
-              let _exp = 5;
-              try {
-                const raw = new URLSearchParams(window.location.search || "").get("exposure");
-                if (raw != null && raw !== "") {
-                  const v = Number(raw);
-                  if (Number.isFinite(v)) _exp = Math.min(20, Math.max(0.1, v));
-                }
-              } catch (_) { /* no window.location in the Node harness */ }
-              renderer.toneMappingExposure = _exp;
-            }
+            renderer.toneMappingExposure = sceneExposure(globalThis.location?.search);
 
             // Sky-K.6 follow-on — bind real Bruneton tables on the
             // cloud material. Replaces the 5 DayGroup uniforms with
@@ -7323,17 +7333,23 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
           } catch (e2) {
             // eslint-disable-next-line no-console
             console.warn("[sky-k.2/k.3] atmospherePipeline/lights init failed:", e2);
+            skyFallback.failed("pipeline");
           }
+        }, (error) => {
+          console.warn("[sky-k.1] Atmosphere tables failed:", error);
+          skyFallback.failed("tables");
         });
       }
     } catch (e) {
       // eslint-disable-next-line no-console
       console.warn("[sky-k.1] AtmosphereRuntime init failed:", e);
+      skyFallback.failed("atmosphere");
     }
 
   } catch (e) {
     // eslint-disable-next-line no-console
     console.warn("[sky-d] SkyDome init failed:", e);
+    skyFallback.failed("dome");
   }
 
   // H3 (2026-05-12): AudioManager. AudioContext creation is deferred
@@ -7957,30 +7973,20 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
           // (main sync; bake/net workers via their census relays, cached —
           // F-11.12's every-existing-instance rule).
           const wasmCensus = { main: 0, worker: 0, net: 0, lastMs: -Infinity };
+          const wasmPressure = { main: 0, worker: 0, net: 0 };
+          const recordWasm = (instance, json) => rg.recordWasmUsage(wasmCensus, wasmPressure, instance, json);
+          const wasmPressureBytes = () => wasmPressure.main + wasmPressure.worker + wasmPressure.net;
           const refreshWasmCensus = () => {
-            try {
-              const j = JSON.parse(wasmExports.hb_mem_census());
-              wasmCensus.main = j.memoryBytes || 0;
-            } catch (_) {}
+            try { recordWasm("main", wasmExports.hb_mem_census()); } catch (_) {}
             try {
               const client = getBakeWorkerClient();
               if (client?.active) {
-                client.wasmMemCensus().then((s) => {
-                  if (s) {
-                    try { wasmCensus.worker = JSON.parse(s).memoryBytes || 0; } catch (_) {}
-                  }
-                }).catch(() => {});
+                client.wasmMemCensus().then((s) => recordWasm("worker", s)).catch(() => {});
               }
             } catch (_) {}
-            try {
-              import("./net_worker_client.js").then((nwc) => {
-                nwc.netWorkerMemCensus?.(1500).then((s) => {
-                  if (s) {
-                    try { wasmCensus.net = JSON.parse(s).memoryBytes || 0; } catch (_) {}
-                  }
-                }).catch(() => {});
-              }).catch(() => {});
-            } catch (_) {}
+            import("./net_worker_client.js").then((nwc) => {
+              nwc.netWorkerMemCensus?.(1500).then((s) => recordWasm("net", s)).catch(() => {});
+            }).catch(() => {});
           };
           // Context-loss feeds the ladder trigger (S4.3).
           try {
@@ -7992,7 +7998,7 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
             now,
             sample: () => ({
               heapBytes: (typeof performance !== "undefined" && performance.memory?.usedJSHeapSize) || 0,
-              wasmBytes: wasmCensus.main + wasmCensus.worker + wasmCensus.net,
+              wasmBytes: wasmPressureBytes(),
               contextLoss: liveScene3d._slotGridContextLoss === true,
             }),
             onRung: (rung, engaged) => {
@@ -8203,6 +8209,8 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
                 wasm: {
                   perInstance: { ...wasmCensus },
                   summedBytes: wasmCensus.main + wasmCensus.worker + wasmCensus.net,
+                  pressureBytes: wasmPressureBytes(),
+                  pressurePerInstance: { ...wasmPressure },
                   instancesSummed:
                     1 + (wasmCensus.worker > 0 ? 1 : 0) + (wasmCensus.net > 0 ? 1 : 0),
                 },
@@ -8743,6 +8751,8 @@ export async function init3D(canvas, sessionHandle, wasmExports, preInitHandle) 
       return { ok: true, heading: +heading.toFixed(3), pose: { x: +px.toFixed(2), y: +py.toFixed(2), z: +pz.toFixed(2) } };
     };
   }
+
+  skyFallback.initialized();
 
   // 2026-05-21 wire-agent — fire the terminal `ready` boot-state
   // signal. The normal path fires it inside the atmosphereRuntime

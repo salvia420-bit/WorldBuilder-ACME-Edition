@@ -132,6 +132,35 @@ pub(crate) fn aabbs_overlap(a: &Aabb, b: &Aabb) -> bool {
         && a.max.z >= b.min.z
 }
 
+/// Keep the broad-phase bounds with the triangles they enclose. Render
+/// cell bounds can be missing or smaller than the collision geometry.
+#[derive(Clone, Debug)]
+struct CellPhysicsMesh {
+    bounds: Aabb,
+    triangles: Vec<Triangle>,
+}
+
+impl CellPhysicsMesh {
+    fn new(triangles: Vec<Triangle>) -> Self {
+        let mut bounds = Aabb::empty();
+        for tri in &triangles {
+            Self::include(&mut bounds, tri);
+        }
+        Self { bounds, triangles }
+    }
+
+    fn include(bounds: &mut Aabb, tri: &Triangle) {
+        bounds.expand_to_include_point(tri.v0);
+        bounds.expand_to_include_point(tri.v1);
+        bounds.expand_to_include_point(tri.v2);
+    }
+
+    fn push(&mut self, tri: Triangle) {
+        Self::include(&mut self.bounds, &tri);
+        self.triangles.push(tri);
+    }
+}
+
 /// PORTAL-GRAPH-SPLIT (2026-08-11): append the directed edge `from → to`
 /// to one of the two cell graphs, deduping within the source cell's
 /// adjacency list. Shared by [`SpatialScene::insert_cell_portal`] (which
@@ -1387,7 +1416,7 @@ pub struct SpatialScene {
     /// EnvCell's `position` frame so the per-tick swept-capsule
     /// kernel doesn't have to redo the cell-frame rotation each
     /// frame. Cleared on landblock unload alongside `cell_aabbs`.
-    cell_physics_index: Arc<HashMap<u32, Vec<Triangle>>>,
+    cell_physics_index: Arc<HashMap<u32, CellPhysicsMesh>>,
     /// BSP collision (PASS 1, 2026-06-02): per-cell physics BSP tree +
     /// resolved physics polygons + cell frame, keyed by full 32-bit
     /// cell id (parallel to `cell_physics_index`). Populated by
@@ -3446,7 +3475,10 @@ impl SpatialScene {
     /// fan-style for `num_pts > 3`. Stored by full 32-bit cell id
     /// to mirror `cell_aabbs`.
     pub fn insert_cell_triangle(&mut self, cell_id: u32, tri: Triangle) {
-        Arc::make_mut(&mut self.cell_physics_index).entry(cell_id).or_default().push(tri);
+        Arc::make_mut(&mut self.cell_physics_index)
+            .entry(cell_id)
+            .or_insert_with(|| CellPhysicsMesh::new(Vec::new()))
+            .push(tri);
     }
 
     /// S14 (1120-appendix A5): REPLACE a cell's physics triangles wholesale.
@@ -3458,7 +3490,7 @@ impl SpatialScene {
     /// byte-identical content instead of appending it (idempotent, matching
     /// every sibling insert — `insert_cell_physics_bsp` et al.).
     pub fn replace_cell_triangles(&mut self, cell_id: u32, tris: Vec<Triangle>) {
-        Arc::make_mut(&mut self.cell_physics_index).insert(cell_id, tris);
+        Arc::make_mut(&mut self.cell_physics_index).insert(cell_id, CellPhysicsMesh::new(tris));
     }
 
     /// 2026-05-10 indoor collision: read access to the world-space
@@ -3471,7 +3503,7 @@ impl SpatialScene {
     pub fn cell_triangles(&self, cell_id: u32) -> &[Triangle] {
         self.cell_physics_index
             .get(&cell_id)
-            .map(|v| v.as_slice())
+            .map(|mesh| mesh.triangles.as_slice())
             .unwrap_or(&[])
     }
 
@@ -5881,22 +5913,24 @@ impl SpatialScene {
         end: Vector3,
         radius: f32,
     ) -> Option<crate::spatial::GenericSweptHit> {
-        // Build a working triangle list from every cell the caller
-        // gave us. We don't merge into a single Vec ahead of time
-        // because the per-cell counts are small and most cells in a
-        // depth=1 render set are reachable but currently empty
-        // (portal-only frontier). Iterate by cell so empty buckets
-        // cost a single HashMap probe.
+        // A dungeon render set can contain nearly a hundred rooms.
+        // Reject whole rooms before visiting their triangle arrays.
+        let mut segment = Aabb::new(start, start);
+        segment.expand_to_include_point(end);
+        let swept = segment.inflate(radius);
         let mut best: Option<crate::spatial::GenericSweptHit> = None;
         for &cell_id in cell_ids {
-            let tris = self.cell_triangles(cell_id);
-            if tris.is_empty() {
+            let Some(mesh) = self.cell_physics_index.get(&cell_id) else { continue };
+            if !aabbs_overlap(&swept, &mesh.bounds) {
                 continue;
             }
             if let Some(hit) = crate::spatial::sweep_sphere_against_triangles(
-                tris, start, end, radius,
+                &mesh.triangles, start, end, radius,
             ) && (best.is_none() || hit.t < best.unwrap().t)
             {
+                if hit.t == 0.0 {
+                    return Some(hit);
+                }
                 best = Some(hit);
             }
         }

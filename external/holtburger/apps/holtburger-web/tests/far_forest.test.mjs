@@ -7,9 +7,11 @@
 //   node tests/far_forest.test.mjs
 
 import { readFileSync } from "node:fs";
+import { InstancedBufferAttribute, InstancedBufferGeometry, Vector3 } from "three";
 import {
   farForestEnabled, regionOf, regionsInRange, decodeRegion, atlasCell, viewAzimuth, farForestRegionStride, FF_VERTEX_GLSL, FF_FRAGMENT_GLSL,
   OCTAHEDRAL_VIEWS, OCTAHEDRAL_GRID, dirToHemiOctahedral, hemiOctahedralToDir,
+  ForestView, forestCardRadius,
 } from "../scene3d/far_forest.js";
 import { farForestRangeM } from "../scene3d/altitude_policy.js";
 
@@ -48,6 +50,86 @@ console.log("-- F3 record decode -----------------------------------------------
   check("yaw u8 → radians (64 = π/2)", Math.abs(d.sy[1] - Math.PI / 2) < 1e-6);
   const k = (((10 & 0xff) << 24) | ((20 & 0xff) << 16)) >>> 0;
   check("per-landblock counts (the residency coverage probe)", d.lbCount.get(k) === 2);
+  check("region bounds include its actual scaled placements, including height",
+    d.bounds.maxScale === 2 && d.bounds.z === 57.75 &&
+    Math.abs(d.bounds.radius - Math.hypot(45, 2, 4.5) * 0.5) < 1e-6);
+  check("empty regions have no bounding sphere", decodeRegion(new ArrayBuffer(0)).bounds === null);
+}
+
+{
+  const view = new ForestView();
+  const eye = new Vector3(32000, 36000, 270);
+  const forward = new Vector3(0, 1, 0);
+  const rad = forestCardRadius(3, 7, -3);
+  const cone = Math.cos(0.75);
+  check("card radius covers the base and the tip", rad === 5 && forestCardRadius(3, 1, -4) === 5);
+  check("initial placement pack", view.update(eye, forward, cone, 4000, rad));
+  const region = (x, y, z = 0) => ({ x: eye.x + x, y: eye.y + y, z: eye.z + z, radius: 12, maxScale: 3 });
+  check("far, rear and lateral regions drop out of the draw",
+    !view.accepts(region(0, 5000)) && !view.accepts(region(0, -1700)) && !view.accepts(region(2200, 0)));
+  check("near and straddling regions kept", view.accepts(region(0, -12)) && view.accepts(region(0, 4150)));
+  check("minor motion, zoom and heading changes reuse a pack",
+    !view.update(eye.clone().addScalar(30), new Vector3(Math.sin(0.1), Math.cos(0.1), 0), cone, 4060, rad));
+  check("resident changes and newly taller models invalidate a stationary pack",
+    view.update(eye, forward, cone, 4000, rad, true) && view.update(eye, forward, cone, 4000, 70));
+  check("a snap turn submits trees previously behind the camera",
+    view.update(eye, forward.clone().negate(), cone, 4000, 70) && view.accepts(region(0, -1700)));
+  check("no cone for orthographic and unavailable camera directions",
+    view.update(eye, forward, -1, 4000, 70) && view.accepts(region(0, -3200)) &&
+    view.update(eye, new Vector3(), cone, 4000, 70, true) && view.accepts(region(3200, 0)));
+
+  // Trace a climb, a turn through 360 degrees, and a varying zoom and range.
+  // Every region whose outermost card could enter the current cone must be
+  // present, including on frames that reuse a previously packed buffer.
+  let missed = 0, uploads = 0, tested = 0;
+  const up = new Vector3(0, 0, 1);
+  for (let i = 0; i < 720; ++i) {
+    const a = i * Math.PI / 360;
+    const origin = eye.clone().add(new Vector3(0, i, i * 0.6));
+    const dir = new Vector3(Math.sin(a), Math.cos(a), 0.25 * Math.sin(a * 4)).normalize();
+    const side = new Vector3().crossVectors(dir, up).normalize();
+    const angle = 0.81 + 0.13 * Math.cos(a * 3), range = 4000 + i;
+    if (view.update(origin, dir, Math.cos(angle), range, 60, i === 0)) uploads++;
+    for (const offset of [-angle, 0, angle]) {
+      const ray = dir.clone().multiplyScalar(Math.cos(offset)).addScaledVector(side, Math.sin(offset));
+      const p = origin.clone().addScaledVector(ray, range);
+      const q = p.clone().addScaledVector(side, Math.sign(offset) * 279);
+      if (!view.accepts({ ...q, radius: 100, maxScale: 3 })) ++missed;
+      ++tested;
+    }
+  }
+  check("all swept cone edges stay resident", tested === 2160 && missed === 0, String(missed));
+  check("a full turn reuses the pack for most frames", uploads > 20 && uploads < 90, String(uploads));
+}
+
+{
+  const view = new ForestView(), geo = new InstancedBufferGeometry();
+  for (const [k, item] of [["iPos", 3], ["iScaleYaw", 2], ["iModel", 1]]) {
+    geo.setAttribute(k, new InstancedBufferAttribute(new Float32Array(3 * item), item));
+  }
+  const regions = [0, 1500, -1500].map((y, i) => ({
+    n: 1, bounds: { x: 0, y, z: 0, radius: 1, maxScale: 1 },
+    pos: [i, y, 0], sy: [1, 2 * i], model: [i + 5],
+  }));
+  const orient = (dir) => view.update(new Vector3(), new Vector3(0, dir, 0), 0.7, 3000, 50);
+  const { iPos, iScaleYaw, iModel } = geo.attributes;
+  orient(1);
+  check("pack submits the near region and the one in front", view.pack(regions, geo, true) === 2 &&
+    geo.instanceCount === 2 && iPos.getY(1) === 1500 && iModel.getX(1) === 6);
+  const version = iPos.version;
+  check("rechecking an unchanged region list costs no upload",
+    view.pack(regions, geo) === 0 && iPos.version === version);
+  orient(-1);
+  check("about face leaves the first region in place and replaces the second",
+    view.pack(regions, geo) === 1 && iPos.updateRanges.at(-1).start === 3 &&
+    iScaleYaw.updateRanges.at(-1).count === 2 && iModel.getX(1) === 7 && iScaleYaw.getY(1) === 4);
+  orient(1);
+  check("re-entry restores the original attributes even at the old offset",
+    view.pack(regions, geo) === 1 && iPos.getY(1) === 1500 && iModel.getX(1) === 6);
+  view.update(new Vector3(7000, 0, 0), new Vector3(), -1, 3000, 50);
+  check("empty view drops the draw without rewriting buffers", view.pack(regions, geo) === 0 && geo.instanceCount === 0);
+  orient(1);
+  check("camera teleport restores every region that re-enters", view.pack(regions, geo) === 2 && geo.instanceCount === 2);
 }
 
 console.log("-- F4 atlas + views ----------------------------------------------------");

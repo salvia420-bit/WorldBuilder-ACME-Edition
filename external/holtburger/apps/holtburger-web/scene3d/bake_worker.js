@@ -59,6 +59,7 @@ import init, {
 // stale pkg/; via the namespace the loader bails loudly instead.
 import * as __wasmNs from "../pkg/holtburger_web.js?v=wasmrev-20261029b";
 import { installTextureOverrides } from "./tex_overrides.js";
+import { formatFlagDiagnostics } from "./search_param.js";
 import { applyGfxReliefToWasm, GFX_RELIEF_FALLBACK } from "./gfx_relief.js";
 
 import { runTileBakeJob } from "./tile_plan.js";
@@ -230,7 +231,7 @@ async function handleInit(msg) {
   // `init_resource_source`). This is the evidence that defects 1 + 4 are fixed.
   try {
     if (typeof url_flag_diag === "function") {
-      console.log("[bake_worker] flags:", url_flag_diag());
+      console.log("[bake_worker] flags:", formatFlagDiagnostics(url_flag_diag()));
     }
   } catch (_) {
     /* diagnostics must never fail init */

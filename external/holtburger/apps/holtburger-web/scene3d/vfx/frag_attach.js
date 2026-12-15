@@ -84,11 +84,20 @@ export function fragEntriesForDescriptor(descriptor, did = 0) {
   // coastal shrubs (`partCount >= 1`, `maxDimension >= 0.8m`), and allowlisted
   // unclassified/stolen palms (e.g. `0x02000325`, `0x02001065`) all receive
   // GPU vertex sway without altering legacy CPU `hasWindBend`.
-  if (windSwayGpuEnabled() && windRespondsGpu(descriptor, did)) {
+  // Floating lily pad, plain and flowering. All surfaces of the flower
+  // must lift together. They are classified as foliage in the catalog.
+  if (did === 0x020003d1 || did === 0x020003d2) {
+    const pad = getComponent("deformation.waterPad");
+    if (pad) out.push({ comp: pad, config: mergeComponentConfig(pad, split) });
+  } else if (windSwayGpuEnabled() && windRespondsGpu(descriptor, did)) {
     const ws = getComponent("deformation.windSwayGpu");
     if (ws && (typeof ws.enabled !== "function" || ws.enabled()) && !out.some((e) => e.comp === ws)) {
       out.push({ comp: ws, config: mergeComponentConfig(ws, split) });
     }
+  }
+  if (did === 0x020007d4) {
+    const matte = getComponent("texture.canopyMatte");
+    if (matte && !out.some((e) => e.comp === matte)) out.push({ comp: matte, config: {} });
   }
   if (out.length === 0) return out;
   // FAMILY_ORDER-major, id-minor — stable + matches the chain composition order.

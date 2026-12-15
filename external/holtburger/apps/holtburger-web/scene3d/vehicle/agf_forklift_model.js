@@ -40,6 +40,7 @@ const DECK_UNDERSIDE_Z = 0.123;
 
 const STATUS_COLORS = Object.freeze({
   idle: 0xffa010,
+  planning: 0x8673ff,
   transit: 0x22ee66,
   docking: 0x22d8ff,
   lifting: 0xffb018,

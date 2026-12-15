@@ -238,6 +238,33 @@ console.log("\n-- L1/L2: ready once, park is NOT gone --");
 }
 
 // ---------------------------------------------------------------------------
+console.log("\n-- shared providers and late group access --");
+{
+  const { worldRoot, scene3d } = fresh();
+  initTerrainVfx({ THREE: FakeTHREE, scene3d, parent: worldRoot });
+  const p = recorder("t.shared", { families: [FAM_GRASS], scope: "landblock" });
+  registerTerrainVfx(p);
+  const key = lbKeyFromXY(0x12, 0x34);
+  const note = () => terrainVfxNoteLandblockMesh(scene3d, makeLbMesh(0x12, 0x34, 1));
+  note();
+  const stale = p.lastCtx;
+  note();
+  check("sample-only providers leave the scene empty across a rebake", p.ready === 2 && groupsMade === 1);
+  check("the old context cannot add a group to a reloaded tile", stale.group === null && groupsMade === 1);
+  terrainVfxLandblockPark(key);
+  const g = p.lastCtx.group;
+  check("first access while parked creates a hidden group", groupsMade === 2 && g.visible === false);
+  let resumed;
+  p.onLandblockUnpark = (_, ctx) => { resumed = ctx.group; };
+  terrainVfxLandblockUnpark(key);
+  check("the ready and unpark contexts share the same group", g.visible && resumed === g && g === p.lastCtx.group);
+  note();
+  const unloaded = p.lastCtx;
+  unregisterTerrainVfx(p.id);
+  registerTerrainVfx(recorder(p.id, { families: [FAM_GRASS], scope: "landblock" }));
+  check("an old callback cannot allocate for a replacement provider", unloaded.group === null && groupsMade === 2);
+}
+
 console.log("\n-- L7: family gating --");
 {
   const { worldRoot, scene3d } = fresh();

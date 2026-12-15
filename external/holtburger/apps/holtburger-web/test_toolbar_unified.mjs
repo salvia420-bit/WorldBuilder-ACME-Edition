@@ -323,7 +323,8 @@ check("no translateX(-50%) centring on #hb-hotbar (drag jumped half a width)", (
   const m = /#\$\{OVERLAY_ID\} \{([\s\S]*?)\n    \}/.exec(hbSrc);
   ok(m, "root rule found");
   ok(!/transform/.test(m[1]), "root must not be transform-centred");
-  ok(/left: calc\(50% - \$\{WIDTH \/ 2\}px\)/.test(m[1]), "centred with calc(50% - 155px)");
+  ok(/left: var\(--hb-hotbar-left, calc\(50% - \$\{WIDTH \/ 2\}px\)\);/.test(m[1]),
+    "responsive dock with the centred 155px offset as fallback");
 });
 
 check("non-retail strip icons are gone (pack button = inventory; train skills / fellowship via panels)", () => {

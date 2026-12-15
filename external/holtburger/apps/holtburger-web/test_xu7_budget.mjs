@@ -151,6 +151,29 @@ async function run() {
   check("garbage ⇒ the default, not NaN", xu7Stats().budgetMs === 6);
   withSearch("?xu7BudgetMs=99999");
   check("absurd values clamp to 1000", xu7Stats().budgetMs === 1000);
+  const NativeParams = globalThis.URLSearchParams;
+  let parses = 0;
+  try {
+    globalThis.URLSearchParams = class extends NativeParams {
+      constructor(...args) { super(...args); parses++; }
+    };
+    withSearch("?xu7Budget=0&xu7BudgetMs=3&xu7BudgetMs=4");
+    const first = xu7Stats();
+    for (let i = 0; i < 100; i++) xu7Stats();
+    check("a stable query parses once across render passes", parses === 1);
+    check("both flags come from the same query and keep the first value",
+      !first.budgetEnabled && first.budgetMs === 3);
+    globalThis.window.location.search = "?xu7Budget=on&xu7BudgetMs=12";
+    const next = xu7Stats();
+    check("changes on the same window are immediate",
+      parses === 2 && next.budgetEnabled && next.budgetMs === 12);
+    const mutable = new NativeParams("xu7Budget=off");
+    check("an explicit params object overrides the current search", !xu7BudgetEnabled(mutable));
+    mutable.set("xu7Budget", "on");
+    check("object identity does not hide mutations", xu7BudgetEnabled(mutable));
+  } finally {
+    globalThis.URLSearchParams = NativeParams;
+  }
   noWindow();
 
   // ---------------------------------------------------------------- PART 2 --

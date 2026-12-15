@@ -488,6 +488,15 @@ export function hasConsecutiveRepeat(starts, counts, ids, n) {
 // ---------------------------------------------------------------------------
 // The draw half.
 // ---------------------------------------------------------------------------
+// Wider regions pay off when the driver can instance repeated geometry.
+// Use the same checks as the draw path. A missing or read-only extension
+// can still fall back to one draw per instance in the renderer.
+export function supportsBatchedRuns(renderer) {
+  if (!FLAG || !_chunksPatched || !renderer?.__hbBatchedRuns || ctl.off) return false;
+  try { return !!_extensionFor(renderer); }
+  catch { return false; }
+}
+
 function _patchExtension(ext) {
   if (!ext) return false;
   if (ext.__hbBatchedRuns === true) return true;

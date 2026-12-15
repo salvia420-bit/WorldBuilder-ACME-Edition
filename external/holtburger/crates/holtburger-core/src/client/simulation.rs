@@ -616,7 +616,9 @@ impl ClientSimulationSystem {
         // uphill one. That pass resolves the local body, so it is fed
         // through `apply_solve_batch` exactly like the manual arm above and
         // kept out of the legacy solve.
-        if movement.step_local_sticky_idle_slice_via_transition(world, slice_dt) {
+        // A dropped drive during a fall still needs gravity and a contact
+        // test. Waiting for MoveTo's next intent here would wait forever.
+        if movement.step_local_idle_slice_via_transition(world, slice_dt) {
             if let Some(pose) = world.local_player_runtime_pose() {
                 let planar = world.player.current_planar_velocity;
                 let solved = SolvedBodyKinematics {

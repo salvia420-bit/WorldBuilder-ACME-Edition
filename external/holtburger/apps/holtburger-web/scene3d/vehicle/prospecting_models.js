@@ -29,6 +29,20 @@ function makeLampMesh(t, acc, emissiveIntensity, csmState, name) {
   return { mesh, mat };
 }
 
+function isOperating(s, stowed) {
+  if (stowed) return false;
+  return s.online !== undefined ? Boolean(s.online) : Boolean((s.onlineFlags ?? 1) & 1);
+}
+
+// The lamp lens is also a bright vertex color. Extinguish its emission
+// and tint the lens when stowed or without power, even in direct sun.
+function setIndicator(mat, intensity) {
+  if ((mat.emissiveIntensity > 0) !== (intensity > 0)) {
+    mat.color.setScalar(intensity > 0 ? 1 : 0.035);
+  }
+  mat.emissiveIntensity = intensity;
+}
+
 function makeBodyMesh(t, acc, opts, name) {
   const mat = makeDeployablePbrMaterial(t, opts);
   const mesh = new t.Mesh(acc.toBufferGeometry(t), mat);
@@ -107,6 +121,7 @@ export function buildGprScanner(three, options = {}) {
   root.add(lampMesh);
 
   function applyStow() {
+    if (isStowed) setIndicator(lampMat, 0);
     if (isStowed) {
       sledPivot.position.set(0, 0.16, DECK_Z + 0.04);
       sledPivot.rotation.set(0, 0, 0);
@@ -128,6 +143,7 @@ export function buildGprScanner(three, options = {}) {
     palletSize: "full",
     get stowed() { return isStowed; },
     setStowed(v) {
+      if (isStowed === Boolean(v)) return;
       isStowed = Boolean(v);
       pallet.setStowed(isStowed);
       applyStow();
@@ -137,10 +153,11 @@ export function buildGprScanner(three, options = {}) {
       const s = state && typeof state === "object" ? state : {};
       if (s.stowed !== undefined) this.setStowed(s.stowed);
       const tSec = Number.isFinite(s.simTimeSec) ? s.simTimeSec : 0;
-      const active = !isStowed && (s.online !== false);
-      lampMat.emissiveIntensity = active ? 0.85 + 0.25 * Math.sin(tSec * 4.0) : 0.25;
-      if (active && Number.isFinite(s.progressPct)) {
-        sledPivot.position.y = 0.78 + 0.12 * Math.sin(tSec * 2.5);
+      const active = isOperating(s, isStowed);
+      setIndicator(lampMat, active ? 0.85 + 0.25 * Math.sin(tSec * 4.0) : 0);
+      if (!isStowed) {
+        const scan = active && Number.isFinite(s.progressPct) ? 0.12 * Math.sin(tSec * 2.5) : 0;
+        sledPivot.position.y = 0.78 + scan;
       }
     },
     dispose() {
@@ -202,6 +219,7 @@ export function buildVibroseisSeismic(three, options = {}) {
   root.add(lampMesh);
 
   function applyStow() {
+    if (isStowed) setIndicator(lampMat, 0);
     shakerPivot.position.set(0, 0, isStowed ? DECK_Z + 0.05 : 0.01);
   }
   applyStow();
@@ -213,6 +231,7 @@ export function buildVibroseisSeismic(three, options = {}) {
     palletSize: "full",
     get stowed() { return isStowed; },
     setStowed(v) {
+      if (isStowed === Boolean(v)) return;
       isStowed = Boolean(v);
       pallet.setStowed(isStowed);
       applyStow();
@@ -222,9 +241,9 @@ export function buildVibroseisSeismic(three, options = {}) {
       const s = state && typeof state === "object" ? state : {};
       if (s.stowed !== undefined) this.setStowed(s.stowed);
       const tSec = Number.isFinite(s.simTimeSec) ? s.simTimeSec : 0;
-      const active = !isStowed && (s.online !== false);
+      const active = isOperating(s, isStowed);
       shakerPivot.position.z = isStowed ? DECK_Z + 0.05 : (active ? 0.01 + 0.015 * Math.abs(Math.sin(tSec * 28.0)) : 0.01);
-      lampMat.emissiveIntensity = active ? 0.90 + 0.30 * Math.sin(tSec * 6.0) : 0.25;
+      setIndicator(lampMat, active ? 0.90 + 0.30 * Math.sin(tSec * 6.0) : 0);
     },
     dispose() {
       pallet.dispose();
@@ -300,6 +319,7 @@ export function buildDiamondCoreDrill(three, options = {}) {
   root.add(lampMesh);
 
   function applyStow() {
+    if (isStowed) setIndicator(lampMat, 0);
     if (isStowed) {
       mastPivot.position.set(0, -0.02, DECK_Z + 0.72);
       mastPivot.rotation.set(0.20, 0, 0);
@@ -319,6 +339,7 @@ export function buildDiamondCoreDrill(three, options = {}) {
     palletSize: "full",
     get stowed() { return isStowed; },
     setStowed(v) {
+      if (isStowed === Boolean(v)) return;
       isStowed = Boolean(v);
       pallet.setStowed(isStowed);
       applyStow();
@@ -328,14 +349,15 @@ export function buildDiamondCoreDrill(three, options = {}) {
       const s = state && typeof state === "object" ? state : {};
       if (s.stowed !== undefined) this.setStowed(s.stowed);
       const tSec = Number.isFinite(s.simTimeSec) ? s.simTimeSec : 0;
-      const active = !isStowed && (s.online !== false);
+      const active = isOperating(s, isStowed);
       if (active) {
         chuckGroup.rotation.z = tSec * 10.0;
         chuckGroup.position.z = 0.22 - 0.18 * (0.5 + 0.5 * Math.sin(tSec * 1.2));
       } else {
         chuckGroup.rotation.z = 0;
+        if (!isStowed) chuckGroup.position.z = 0.22;
       }
-      lampMat.emissiveIntensity = active ? 0.90 : 0.20;
+      setIndicator(lampMat, active ? 0.90 : 0);
     },
     dispose() {
       pallet.dispose();
@@ -395,6 +417,7 @@ export function buildMobileAssayLab(three, options = {}) {
   root.add(lampMesh);
 
   function applyStow() {
+    if (isStowed) setIndicator(lampMat, 0);
     if (isStowed) {
       hoodPivot.position.set(-0.18, 0.12, DECK_Z + 0.88);
       hoodPivot.rotation.set(0, 0, 0);
@@ -412,6 +435,7 @@ export function buildMobileAssayLab(three, options = {}) {
     palletSize: "full",
     get stowed() { return isStowed; },
     setStowed(v) {
+      if (isStowed === Boolean(v)) return;
       isStowed = Boolean(v);
       pallet.setStowed(isStowed);
       applyStow();
@@ -421,8 +445,8 @@ export function buildMobileAssayLab(three, options = {}) {
       const s = state && typeof state === "object" ? state : {};
       if (s.stowed !== undefined) this.setStowed(s.stowed);
       const tSec = Number.isFinite(s.simTimeSec) ? s.simTimeSec : 0;
-      const active = !isStowed && (s.online !== false);
-      lampMat.emissiveIntensity = active ? 0.90 + 0.25 * Math.sin(tSec * 3.0) : 0.25;
+      const active = isOperating(s, isStowed);
+      setIndicator(lampMat, active ? 0.90 + 0.25 * Math.sin(tSec * 3.0) : 0);
     },
     dispose() {
       pallet.dispose();
@@ -494,6 +518,7 @@ export function buildCoreSampleCrate(three, options = {}) {
     palletSize: "full",
     get stowed() { return isStowed; },
     setStowed(v) {
+      if (isStowed === Boolean(v)) return;
       isStowed = Boolean(v);
       pallet.setStowed(isStowed);
       applyStow();

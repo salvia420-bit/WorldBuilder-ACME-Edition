@@ -117,6 +117,20 @@ export function setBldRadiusPolicy(n, scene3d = null) {
   }
   return true;
 }
+// The building gate runs once per candidate landblock. Cache only the URL
+// setting, never the altitude policy which can change during flight.
+let _bldSearch, _bldSetting;
+function buildingRadiusFromUrl(search) {
+  if (search === _bldSearch) return _bldSetting;
+  const ps = new URLSearchParams(search);
+  const raw = ((ps.get("bldRadius") || "").trim() || ps.get("objRadius") || "").trim().toLowerCase();
+  let n = DEFAULT_BLD_RADIUS;
+  if (["off", "0", "false", "no"].includes(raw)) n = null;
+  else if (/^[0-9]+$/.test(raw) && +raw >= OBJ_RADIUS_MIN && +raw <= OBJ_RADIUS_MAX) n = +raw;
+  _bldSearch = search;
+  _bldSetting = n;
+  return n;
+}
 export function bldRadiusSetting() {
   if (_bldTestOverride !== undefined) {
     if (_bldTestOverride == null) return null;
@@ -128,17 +142,7 @@ export function bldRadiusSetting() {
   }
   let n = DEFAULT_BLD_RADIUS;
   try {
-    if (typeof globalThis !== "undefined" && globalThis.location?.search) {
-      const ps = new URLSearchParams(globalThis.location.search);
-      const rawBld = (ps.get("bldRadius") || "").trim().toLowerCase();
-      const rawObj = (ps.get("objRadius") || "").trim().toLowerCase();
-      const raw = rawBld || rawObj;
-      if (raw === "off" || raw === "0" || raw === "false" || raw === "no") n = null;
-      else if (/^[0-9]+$/.test(raw)) {
-        const v = Number(raw);
-        if (v >= OBJ_RADIUS_MIN && v <= OBJ_RADIUS_MAX) n = v;
-      }
-    }
+    n = buildingRadiusFromUrl(globalThis.location?.search || "");
   } catch (_) { n = DEFAULT_BLD_RADIUS; }
   if (n == null) return null;
   return _policyBldRadius == null ? n : Math.min(n, _policyBldRadius);

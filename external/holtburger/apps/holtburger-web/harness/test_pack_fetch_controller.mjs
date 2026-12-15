@@ -16,7 +16,7 @@ import { createHash, webcrypto } from "node:crypto";
 import {
   packSourceEnabled, fetchCapConfigured, packVerifyEnabled,
   sha256Hex, casHashFromUrl, createPackFetchController, PackFetchError,
-  parseHbsi1, tilePackOrd,
+  parseHbsi1, tilePackOrd, packTileWindow,
 } from "../scene3d/pack_fetch_controller.js";
 import { getSurface } from "./lib/diag_schema.mjs";
 
@@ -26,6 +26,39 @@ const ok = (cond, label) => {
   if (cond) { passed += 1; }
   else { failed += 1; console.error(`  FAIL ${label}`); }
 };
+
+// Compare the new tile iteration against enumerating each covered LB.
+// Retain order within each priority, including clipped world edges.
+{
+  const coords = [0, 1, 4, 5, 6, 7, 126, 127, 128, 129, 248, 249, 250, 251, 254, 255];
+  const pair = ({ tx, ty }) => tx * 128 + ty;
+  for (const x of coords) for (const y of coords) {
+    const ref = new Map();
+    for (let i = x - 5; i <= x + 5; i++) for (let j = y - 5; j <= y + 5; j++) {
+      if (i < 0 || j < 0 || i > 255 || j > 255) continue;
+      const tx = i >> 1, ty = j >> 1;
+      const dist = Math.max(Math.abs(tx - (x >> 1)), Math.abs(ty - (y >> 1)));
+      ref.set(pair({ tx, ty }), { tx, ty, dist });
+    }
+    const expected = [...ref.values()].sort((a, b) => a.dist - b.dist);
+    const boot = packTileWindow(x, y);
+    ok(!boot.ahead.length && JSON.stringify(boot.tiles) === JSON.stringify(expected), `ring at ${x},${y}`);
+    const xs = new Set(expected.map(t => t.tx)), ys = new Set(expected.map(t => t.ty));
+    for (const dx of [-1, 0, 1]) for (const dy of [-1, 0, 1]) {
+      const prev = { lbx: x - dx, lby: y - dy };
+      const { ahead } = packTileWindow(x, y, prev);
+      const strip = [];
+      const sx = dx > 0 ? Math.max(...xs) + 1 : Math.min(...xs) - 1;
+      const sy = dy > 0 ? Math.max(...ys) + 1 : Math.min(...ys) - 1;
+      if (dx && sx >= 0 && sx <= 127) for (const ty of ys) strip.push(pair({ tx: sx, ty }));
+      if (dy && sy >= 0 && sy <= 127) for (const tx of xs) strip.push(pair({ tx, ty: sy }));
+      ok(ahead.length === strip.length && ahead.every(t => strip.includes(pair(t)) && !ref.has(pair(t))) &&
+        new Set(ahead.map(pair)).size === strip.length, `unique leading strips at ${x},${y} direction ${dx},${dy}`);
+    }
+  }
+  const back = packTileWindow(169, 180, { lbx: 168, lby: 180, fromX: 169, fromY: 180 });
+  ok(!back.ahead.length && back.tiles.length === 36, "backtrack suppresses only the speculative strip");
+}
 
 // ── PART 1: flag grammar (audit-flag-defaults contract) ────────────────────
 {

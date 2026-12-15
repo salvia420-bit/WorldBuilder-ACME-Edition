@@ -190,7 +190,9 @@ export function getAdapterTextureDownscale() {
  * cost ~30-50ms each, dominating phase7 over ~200 surfaces. The
  * decimation loop below is ~10× faster (~1-3ms per 512² → 64²).
  */
-function downscaleRgba(rgba, width, height, div) {
+// A three-channel input is a packed RGB normal map. When decimating, add
+// alpha only for the selected texels. An unchanged input keeps its stride.
+function downscaleRgba(rgba, width, height, div, stride = 4) {
   if (div <= 1) return { rgba, width, height };
   const newW = Math.max(1, Math.floor(width / div));
   const newH = Math.max(1, Math.floor(height / div));
@@ -200,12 +202,12 @@ function downscaleRgba(rgba, width, height, div) {
     const srcRow = y * div * width;
     const dstRow = y * newW;
     for (let x = 0; x < newW; x += 1) {
-      const s = (srcRow + x * div) * 4;
+      const s = (srcRow + x * div) * stride;
       const d = (dstRow + x) * 4;
       out[d] = rgba[s];
       out[d + 1] = rgba[s + 1];
       out[d + 2] = rgba[s + 2];
-      out[d + 3] = rgba[s + 3];
+      out[d + 3] = stride === 3 ? 255 : rgba[s + 3];
     }
   }
   return { rgba: out, width: newW, height: newH };
@@ -230,32 +232,26 @@ function downscaleRgba(rgba, width, height, div) {
 // entirely. Code 32 (RoadType, DID 0x05001458) also stays in the
 // array (layer 32) and is independently extracted as a standalone
 // `RepeatWrapping` road texture for the overlay path.
-// 2026-05-21 — low-agentic-mode override. `ATLAS_TILE_PX` was bumped
-// from 256 to 512 on 2026-05-20 to match native DAT resolution. For
-// fast-boot low-agentic experiments, `setAtlasTilePx(N)` can shrink it
-// back down (32-256 all work; the existing canvas-side downscale at
-// L~340 handles any native→target ratio). Drop = ~4× faster atlas
-// build per halving + ~4× less GPU upload + ~4× less mip-chain memory.
+// The requested resolution is a ceiling for quality presets and an
+// exact size for a manual override. A 512² tile costs 1 MiB before mips.
 let ATLAS_TILE_PX = 512;
+let preferNativeTiles = false;
 const ATLAS_DEPTH = 33;
 
 /**
  * Override the terrain atlas tile-pixel size. Must be a power of two
- * between 16 and 512. Call from `preInit3D` after parsing URL/quality
+ * between 16 and 1024. Call from `preInit3D` after parsing URL/quality
  * flags but BEFORE `bakeTerrainRing` runs. No-op if N is invalid.
  */
-export function setAtlasTilePx(n) {
-  // 2026-07-28 — cap raised 512 → 1024 for the T2 1K tier (quality
-  // high/ultra; the pbr_terrain bake ships _1k variants). Retail 512 tiles
-  // upscale through the canvas slow path at 1024 — the CC0 layers are the
-  // ones that gain real detail.
+export function setAtlasTilePx(n, { preferNative = false } = {}) {
   const v = Number(n);
-  if (Number.isFinite(v) && v >= 16 && v <= 1024 && (v & (v - 1)) === 0) {
+  if (Number.isInteger(v) && v >= 16 && v <= 1024 && (v & (v - 1)) === 0) {
     ATLAS_TILE_PX = v;
+    preferNativeTiles = preferNative;
   }
 }
 
-/** Read the current terrain atlas tile size. */
+/** Read the configured size. The actual resolution is returned by the builder. */
 export function getAtlasTilePx() {
   return ATLAS_TILE_PX;
 }
@@ -401,32 +397,6 @@ export function subdividedLandblockMeshToGeometry(wasmSub) {
 }
 
 /**
- * Build a `THREE.DataArrayTexture`-ready byte block + the standalone
- * road tile from a wasm `TerrainTexture[]` (33 entries, terrainType
- * 0..32).
- *
- * Each terrain code becomes one 512×512 RGBA8 layer in the returned
- * `atlasArrayBytes` (layer stride `ATLAS_TILE_PX² × 4 = 1 048 576 bytes`,
- * total 33 × 1 048 576 ≈ 33 MiB). The caller wraps the
- * block as `new THREE.DataArrayTexture(bytes, tileSize, tileSize,
- * depth)` and picks the colour-space / filter / mipmap policy.
- *
- * Returns:
- *   - `atlasArrayBytes`: Uint8Array of length `tileSize² × 4 × depth`
- *     with layer `i` occupying bytes `[i*stride, (i+1)*stride)`.
- *   - `tileSize`: 256 (per-layer width = height).
- *   - `depth`: 33 (one layer per terrain code 0..32).
- *   - `roadCanvas`: the code-32 RoadType tile copied to its own canvas
- *     at native resolution, so the road overlay sampler can use
- *     `RepeatWrapping` at the texture's true dimensions instead of the
- *     downsampled layer size.
- *
- * Memory: each tile is decoded through a working `<canvas>` to handle
- * variable native sizes (wasm gives us per-tile width/height); the
- * canvas is then `getImageData`'d at the uniform 256×256 layer size
- * and the bytes are copied directly into the array texture buffer.
- */
-/**
  * The RoadType (code 32) tile as its own canvas, at native resolution —
  * preserves the texture's true dimensions for `RepeatWrapping` UVs in the
  * road overlay (the road sampler wraps at the tile's authored period, not the
@@ -448,7 +418,13 @@ export function buildRoadCanvasFromTile(tex) {
   return canvas;
 }
 
-export function buildTerrainAtlasArrayBytes(terrainTextures) {
+/**
+ * Pack the 33 terrain codes from the WASM TerrainTexture array into
+ * successive RGBA8 layers. Each layer starts at code × tileSize² × 4.
+ * The road overlay keeps its own native canvas. Return the final tile
+ * size and count of curated layers along with the bytes for upload.
+ */
+export function buildTerrainAtlasArrayBytes(terrainTextures, pbrSet = null) {
   if (!Array.isArray(terrainTextures) || terrainTextures.length === 0) {
     throw new Error(
       `buildTerrainAtlasArrayBytes: terrainTextures is not a non-empty array (got ${typeof terrainTextures}, length ${terrainTextures?.length})`
@@ -460,11 +436,18 @@ export function buildTerrainAtlasArrayBytes(terrainTextures) {
     );
   }
 
-  const layerStride = ATLAS_TILE_PX * ATLAS_TILE_PX * 4;
+  // A quality preset chooses the largest useful atlas. Preserve
+  // actual 1K sources and explicit size overrides. With only retail
+  // 512² art, sampling the original pixels avoids a second filter
+  // pass and 99 MiB of unnecessary RGBA8 data before mipmaps.
+  const native = preferNativeTiles && ATLAS_TILE_PX === 1024 && !pbrSet &&
+    terrainTextures.every(tex => tex.width === 512 && tex.height === 512);
+  const tileSize = native ? 512 : ATLAS_TILE_PX;
+  const layerStride = tileSize * tileSize * 4;
   const atlasArrayBytes = new Uint8Array(layerStride * ATLAS_DEPTH);
 
   // Lazily-allocated resize scratch — only constructed if a tile comes
-  // in at a non-`ATLAS_TILE_PX` native size and needs canvas-side
+  // in at a non-`tileSize` native size and needs canvas-side
   // resampling. The fast path (every retail tile is 512×512 per the
   // wasm decoder) skips canvas entirely and memcpy's the wasm RGBA
   // bytes straight into the array-texture buffer, which avoids the
@@ -481,8 +464,8 @@ export function buildTerrainAtlasArrayBytes(terrainTextures) {
     tileCanvas = document.createElement("canvas");
     tctx = tileCanvas.getContext("2d");
     layerCanvas = document.createElement("canvas");
-    layerCanvas.width = ATLAS_TILE_PX;
-    layerCanvas.height = ATLAS_TILE_PX;
+    layerCanvas.width = tileSize;
+    layerCanvas.height = tileSize;
     lctx = layerCanvas.getContext("2d", { willReadFrequently: true });
   };
 
@@ -510,38 +493,26 @@ export function buildTerrainAtlasArrayBytes(terrainTextures) {
     }
     const w = tex.width;
     const h = tex.height;
-    const px = tex.pixels; // wasm-bindgen Uint8Array, length w*h*4
     const dstOffset = code * layerStride;
 
-    if (w === ATLAS_TILE_PX && h === ATLAS_TILE_PX) {
-      // Fast path: byte-exact copy of the wasm-decoded RGBA into the
-      // array-texture buffer. No canvas, no resample, no sRGB
-      // roundtrip — the bytes Three.js uploads are the same bytes the
-      // DAT decoder produced.
-      atlasArrayBytes.set(px, dstOffset);
-    } else {
-      // Slow path: resample non-512x512 tiles down/up to the layer
-      // size via canvas. Defensive — retail emits 512x512 for all 33
-      // codes today, but a future palette change or non-retail mod
-      // could land a differently-sized tile and we'd rather render it
-      // resampled than crash the array-texture upload.
+    // Do not read and resize a retail tile that will be completely
+    // overwritten. The separate road overlay still uses its own tile.
+    const covered = pbrSet?.tileSize === tileSize &&
+      pbrSet.layers.get(code)?.colorRgba?.length === layerStride;
+    if (!covered && w === tileSize && h === tileSize) {
+      atlasArrayBytes.set(tex.pixels, dstOffset);
+    } else if (!covered) {
+      // Mixed sources, uncurated layers in a 1K pack and explicit
+      // resolution overrides all use the same browser resampling path.
       ensureResizeScratch();
-      tileCanvas.width = w;
-      tileCanvas.height = h;
-      // COPY, not a view over `px.buffer` (AUDIT-sab-views-2026-07-24
-      // must-fix 3): `ImageData` HARD-REJECTS a shared-backed
-      // `Uint8ClampedArray`, and under a threaded wasm build `px` could be a
-      // view into shared linear memory. The TypedArray-from-TypedArray
-      // constructor copies element-wise into a fresh non-shared buffer.
-      const clamped = new Uint8ClampedArray(px);
+      if (tileCanvas.width !== w) tileCanvas.width = w;
+      if (tileCanvas.height !== h) tileCanvas.height = h;
+      // ImageData rejects views into shared WASM memory.
+      const clamped = new Uint8ClampedArray(tex.pixels);
       tctx.putImageData(new ImageData(clamped, w, h), 0, 0);
-      lctx.clearRect(0, 0, ATLAS_TILE_PX, ATLAS_TILE_PX);
-      lctx.drawImage(
-        tileCanvas, 0, 0, w, h,
-        0, 0, ATLAS_TILE_PX, ATLAS_TILE_PX
-      );
-      const layerImg = lctx.getImageData(0, 0, ATLAS_TILE_PX, ATLAS_TILE_PX);
-      atlasArrayBytes.set(layerImg.data, dstOffset);
+      lctx.clearRect(0, 0, tileSize, tileSize);
+      lctx.drawImage(tileCanvas, 0, 0, w, h, 0, 0, tileSize, tileSize);
+      atlasArrayBytes.set(lctx.getImageData(0, 0, tileSize, tileSize).data, dstOffset);
     }
 
     if (code === 32) {
@@ -553,9 +524,10 @@ export function buildTerrainAtlasArrayBytes(terrainTextures) {
 
   return {
     atlasArrayBytes,
-    tileSize: ATLAS_TILE_PX,
+    tileSize,
     depth: ATLAS_DEPTH,
     roadCanvas,
+    applied: applyPbrColorOverrides(atlasArrayBytes, tileSize, pbrSet),
   };
 }
 
@@ -608,46 +580,79 @@ export function buildTerrainDetailArrayBytes(slices) {
     lctx = layerCanvas.getContext("2d", { willReadFrequently: true });
   };
 
-  for (const tex of slices) {
-    const sliceIdx = tex.terrainType; // repurposed as slice index in wasm
-    if (!Number.isInteger(sliceIdx) || sliceIdx < 0 || sliceIdx >= depth) {
-      throw new Error(
-        `buildTerrainDetailArrayBytes: slice index ${sliceIdx} out of range [0, ${depth})`
-      );
-    }
-    const w = tex.width;
-    const h = tex.height;
-    const px = tex.pixels;
-    const dstOffset = sliceIdx * layerStride;
+  try {
+    for (const tex of slices) {
+      const sliceIdx = tex.terrainType; // repurposed as slice index in wasm
+      if (!Number.isInteger(sliceIdx) || sliceIdx < 0 || sliceIdx >= depth) {
+        throw new Error(
+          `buildTerrainDetailArrayBytes: slice index ${sliceIdx} out of range [0, ${depth})`
+        );
+      }
+      const w = tex.width;
+      const h = tex.height;
+      const px = tex.pixels;
+      const dstOffset = sliceIdx * layerStride;
 
-    if (w === DETAIL_TILE_PX && h === DETAIL_TILE_PX) {
-      detailArrayBytes.set(px, dstOffset);
-    } else {
-      ensureResizeScratch();
-      tileCanvas.width = w;
-      tileCanvas.height = h;
-      // COPY, not a view: `ImageData` rejects shared-backed arrays and `px`
-      // may be a wasm-memory view under a threaded build (AUDIT-sab-views).
-      const clamped = new Uint8ClampedArray(px);
-      tctx.putImageData(new ImageData(clamped, w, h), 0, 0);
-      lctx.clearRect(0, 0, DETAIL_TILE_PX, DETAIL_TILE_PX);
-      lctx.drawImage(tileCanvas, 0, 0, w, h, 0, 0, DETAIL_TILE_PX, DETAIL_TILE_PX);
-      const layerImg = lctx.getImageData(0, 0, DETAIL_TILE_PX, DETAIL_TILE_PX);
-      detailArrayBytes.set(layerImg.data, dstOffset);
+      if (w === DETAIL_TILE_PX && h === DETAIL_TILE_PX) {
+        detailArrayBytes.set(px, dstOffset);
+      } else {
+        ensureResizeScratch();
+        tileCanvas.width = w;
+        tileCanvas.height = h;
+        // COPY, not a view: `ImageData` rejects shared-backed arrays and `px`
+        // may be a wasm-memory view under a threaded build (AUDIT-sab-views).
+        const clamped = new Uint8ClampedArray(px);
+        tctx.putImageData(new ImageData(clamped, w, h), 0, 0);
+        lctx.clearRect(0, 0, DETAIL_TILE_PX, DETAIL_TILE_PX);
+        lctx.drawImage(tileCanvas, 0, 0, w, h, 0, 0, DETAIL_TILE_PX, DETAIL_TILE_PX);
+        const layerImg = lctx.getImageData(0, 0, DETAIL_TILE_PX, DETAIL_TILE_PX);
+        detailArrayBytes.set(layerImg.data, dstOffset);
+      }
     }
 
-    if (typeof tex.free === "function") tex.free();
+    return { detailArrayBytes, tileSize: DETAIL_TILE_PX, depth };
+  } finally {
+    freeTerrainLayers(slices);
   }
-
-  return { detailArrayBytes, tileSize: DETAIL_TILE_PX, depth };
 }
 
-// T1 — alpha-mask array layer size. Retail TexMerge alpha masks are A8 at
-// the Region's base_tex_size; normalise to a uniform layer for the
-// DataArrayTexture. 256 keeps the masks crisp (they're sampled with their
-// hand-authored boundaries intact, so a slightly higher res than the 64 px
-// detail tile is worth it; mips are off — see the loader).
+function freeTerrainLayers(layers) {
+  for (const layer of layers) layer?.free?.();
+}
+
+// Legacy size for mixed-size arrays and the explicit ?alphaMaskSlice paths.
 const ALPHA_MASK_TILE_PX = 256;
+
+/**
+ * Retail masks arrive as 512² A8 weights expanded to RGBA by the decoder.
+ * Terrain, roads and the gradient path sample only .r. A native R8 layer
+ * costs the same as a 256² RGBA layer and preserves the original edges,
+ * without a canvas readback per layer. Keep the existing order and row
+ * orientation. An unsupported size returns null WITHOUT consuming the
+ * wrappers, so the caller can resample the whole array consistently.
+ */
+export function buildNativeAlphaMaskArrayBytes(orderedMasks) {
+  if (!Array.isArray(orderedMasks)) return null;
+  const tileSize = orderedMasks[0]?.width;
+  if ((tileSize !== 512 && tileSize !== 256) ||
+      orderedMasks.some(m => m?.width !== tileSize || m.height !== tileSize)) {
+    return null;
+  }
+  try {
+    const stride = tileSize * tileSize;
+    const depth = orderedMasks.length;
+    const alphaArrayBytes = new Uint8Array(stride * depth);
+    let dst = 0;
+    for (const mask of orderedMasks) {
+      const pixels = mask.pixels;
+      if (pixels.length !== 4 * stride) throw new Error("Invalid terrain mask byte count");
+      for (let src = 0; src < pixels.length; src += 4) alphaArrayBytes[dst++] = pixels[src];
+    }
+    return { alphaArrayBytes, tileSize, depth };
+  } finally {
+    freeTerrainLayers(orderedMasks);
+  }
+}
 
 /**
  * T1 — build a `THREE.DataArrayTexture`-ready byte block from the ORDERED
@@ -664,9 +669,13 @@ const ALPHA_MASK_TILE_PX = 256;
  * Returns `{ alphaArrayBytes, tileSize: ALPHA_MASK_TILE_PX, depth }`.
  */
 export function buildAlphaMaskArrayBytes(orderedMasks) {
-  const b = _alphaMaskArrayBuilder(orderedMasks);
-  for (let i = 0; i < b.depth; i++) b.layer(i);
-  return b.result();
+  try {
+    const b = _alphaMaskArrayBuilder(orderedMasks);
+    for (let i = 0; i < b.depth; i++) b.layer(i);
+    return b.result();
+  } finally {
+    if (Array.isArray(orderedMasks)) freeTerrainLayers(orderedMasks);
+  }
 }
 
 /**
@@ -679,18 +688,22 @@ export function buildAlphaMaskArrayBytes(orderedMasks) {
  * throws (bad input).
  */
 export async function buildAlphaMaskArrayBytesAsync(orderedMasks, opts = {}) {
-  const b = _alphaMaskArrayBuilder(orderedMasks);
-  const yieldFn = typeof opts.yieldFn === "function"
-    ? opts.yieldFn
-    : () => new Promise((r) => setTimeout(r, 0));
-  const onLayer = typeof opts.onLayer === "function" ? opts.onLayer : null;
-  for (let i = 0; i < b.depth; i++) {
-    if (i > 0) await yieldFn();
-    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
-    b.layer(i);
-    if (onLayer) onLayer(i, (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0);
+  try {
+    const b = _alphaMaskArrayBuilder(orderedMasks);
+    const yieldFn = typeof opts.yieldFn === "function"
+      ? opts.yieldFn
+      : () => new Promise((r) => setTimeout(r, 0));
+    const onLayer = typeof opts.onLayer === "function" ? opts.onLayer : null;
+    for (let i = 0; i < b.depth; i++) {
+      if (i > 0) await yieldFn();
+      const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      b.layer(i);
+      if (onLayer) onLayer(i, (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0);
+    }
+    return b.result();
+  } finally {
+    if (Array.isArray(orderedMasks)) freeTerrainLayers(orderedMasks);
   }
-  return b.result();
 }
 
 // Shared by the sync and the sliced build: validation, the output buffer, the
@@ -740,7 +753,6 @@ function _alphaMaskArrayBuilder(orderedMasks) {
       const layerImg = lctx.getImageData(0, 0, ALPHA_MASK_TILE_PX, ALPHA_MASK_TILE_PX);
       alphaArrayBytes.set(layerImg.data, dstOffset);
     }
-    if (typeof m.free === "function") m.free();
   };
 
   return {
@@ -1222,7 +1234,10 @@ export function surfaceRgbaToNormalTexture(normalRgba, width, height) {
           c.set(normalRgba.subarray(0, expected));
           return c;
         })();
-  const ds = downscaleRgba(owned, width, height, _textureDownscaleDiv);
+  return makeNormalTexture(downscaleRgba(owned, width, height, _textureDownscaleDiv));
+}
+
+function makeNormalTexture(ds) {
   const tex = new THREE.DataTexture(
     ds.rgba,
     ds.width,
@@ -1243,6 +1258,8 @@ export function surfaceRgbaToNormalTexture(normalRgba, width, height) {
   return tex;
 }
 
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
 export function surfacePixelsToNormalTexture(normalRgb8, width, height) {
   if (!normalRgb8 || normalRgb8.byteLength === 0 || width === 0 || height === 0) {
     return null;
@@ -1254,35 +1271,28 @@ export function surfacePixelsToNormalTexture(normalRgb8, width, height) {
   if (normalRgb8.byteLength < expected) {
     return null;
   }
-  // Pad RGB → RGBA. Allocating fresh also detaches from wasm memory.
-  const rgba = new Uint8Array(width * height * 4);
-  for (let i = 0; i < width * height; i += 1) {
-    rgba[i * 4 + 0] = normalRgb8[i * 3 + 0];
+  if (_textureDownscaleDiv > 1) {
+    const reduced = downscaleRgba(normalRgb8, width, height, _textureDownscaleDiv, 3);
+    if (reduced.rgba !== normalRgb8) return makeNormalTexture(reduced);
+  }
+  // Read three bytes plus the next red channel in one unaligned load.
+  // Overwrite that extra channel with opaque alpha. The last pixel must
+  // never read past the end of the view, even for a single-pixel map.
+  const count = width * height;
+  const rgba = new Uint8Array(count * 4);
+  let i = 0;
+  if (LITTLE_ENDIAN && normalRgb8.BYTES_PER_ELEMENT === 1) {
+    const src = new DataView(normalRgb8.buffer, normalRgb8.byteOffset, expected);
+    const dst = new Uint32Array(rgba.buffer);
+    for (; i < count - 1; i++) dst[i] = src.getUint32(i * 3, true) | 0xff000000;
+  }
+  for (; i < count; i++) {
+    rgba[i * 4] = normalRgb8[i * 3];
     rgba[i * 4 + 1] = normalRgb8[i * 3 + 1];
     rgba[i * 4 + 2] = normalRgb8[i * 3 + 2];
     rgba[i * 4 + 3] = 255;
   }
-  // 2026-05-21 — match diffuse path's optional downscale.
-  const ds = downscaleRgba(rgba, width, height, _textureDownscaleDiv);
-  const tex = new THREE.DataTexture(
-    ds.rgba,
-    ds.width,
-    ds.height,
-    THREE.RGBAFormat,
-    THREE.UnsignedByteType
-  );
-  // CRITICAL: NoColorSpace. sRGB would corrupt the normal vectors.
-  tex.colorSpace = THREE.NoColorSpace;
-  tex.unpackAlignment = 1;
-  tex.flipY = false;
-  tex.magFilter = THREE.LinearFilter;
-  tex.minFilter = THREE.LinearMipmapLinearFilter;
-  tex.generateMipmaps = true;
-  tex.anisotropy = _maxAnisotropy;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.needsUpdate = true;
-  return tex;
+  return makeNormalTexture({ rgba, width, height });
 }
 
 /**
@@ -1357,32 +1367,47 @@ export function roughnessMapByteFromContrast(c) {
   return 255 - Math.round((c & 0xff) * 0.2);
 }
 
+// Exact scalar curve for all contrast bytes. In a little-endian RG8
+// texture the green byte is the upper half of a two-byte texel.
+const ROUGH_GREEN = Uint16Array.from({ length: 256 }, (_, c) => roughnessMapByteFromContrast(c) << 8);
+
 /**
- * Phase-5 — build an RGBA `DataTexture` whose GREEN channel carries the
- * conservative baked roughness (R/B = 0, A = 255), for
+ * Phase-5 — build a linear `DataTexture` whose GREEN channel carries the
+ * conservative baked roughness. With a matching AO plane use RG8 and store
+ * AO in red. Otherwise keep the standalone RGBA8 layout (R/B = 0, A = 255).
+ * Both layouts work for
  * `MeshStandardMaterial.roughnessMap` (three samples `.g`). Uses uv1 (the main
  * map UV) — no geometry change. `NoColorSpace` (scalar data, not colour).
  * Returns null on malformed input. `roughR8` is the texchan roughness channel.
  */
-export function surfacePixelsToRoughnessTexture(roughR8, width, height) {
+export function surfacePixelsToRoughnessTexture(roughR8, width, height, aoR8 = null) {
   if (!roughR8 || roughR8.byteLength === 0 || width === 0 || height === 0) {
     return null;
   }
   const px = width * height;
   if (roughR8.byteLength < px) return null;
-  const rgba = new Uint8Array(px * 4);
-  for (let i = 0; i < px; i++) {
-    const j = i * 4;
-    rgba[j + 1] = roughnessMapByteFromContrast(roughR8[i]); // green = roughness
-    rgba[j + 3] = 255; // opaque alpha (R/B left 0)
+  const pair = !!(aoR8 && aoR8.length >= px && THREE.RGFormat !== undefined);
+  const data = new Uint8Array(px * (pair ? 2 : 4));
+  if (pair && LITTLE_ENDIAN) {
+    const rg = new Uint16Array(data.buffer);
+    for (let i = 0; i < px; i++) rg[i] = aoR8[i] | ROUGH_GREEN[roughR8[i]];
+  } else {
+    const stride = pair ? 2 : 4;
+    for (let i = 0; i < px; i++) {
+      const j = i * stride;
+      data[j + 1] = ROUGH_GREEN[roughR8[i]] >>> 8;
+      if (pair) data[j] = aoR8[i];
+      else data[j + 3] = 255;
+    }
   }
   const tex = new THREE.DataTexture(
-    rgba,
+    data,
     width,
     height,
-    THREE.RGBAFormat,
+    pair ? THREE.RGFormat : THREE.RGBAFormat,
     THREE.UnsignedByteType
   );
+  if (pair) tex.userData.__hbAoRoughness = true;
   tex.colorSpace = THREE.NoColorSpace;
   tex.unpackAlignment = 1;
   tex.flipY = false;
@@ -1798,24 +1823,24 @@ export function buildPbrNraTexture(pbrSet, ThreeOverride) {
   const size = pbrSet.tileSize;
   const layerStride = size * size * 4;
   const data = new Uint8Array(layerStride * ATLAS_DEPTH);
-  for (let i = 0; i < data.length; i += 4) {
-    data[i] = 128;
-    data[i + 1] = 128;
-    data[i + 2] = 230;
-    data[i + 3] = 255;
-  }
-  for (const [idx, layer] of pbrSet.layers) {
-    data.set(layer.nraRgba, idx * layerStride);
+  // One fill per uncurated layer. Compute the word in native byte
+  // order so the RGBA sequence is identical on either endianness.
+  const words = new Uint32Array(data.buffer);
+  const flat = new Uint32Array(Uint8Array.of(128, 128, 230, 255).buffer)[0];
+  for (let idx = 0; idx < ATLAS_DEPTH; idx++) {
+    const pixels = pbrSet.layers.get(idx)?.nraRgba;
+    if (pixels?.length !== layerStride) {
+      words.fill(flat, idx * size * size, (idx + 1) * size * size);
+    }
+    if (pixels) data.set(pixels, idx * layerStride);
   }
   const tex = new T.DataArrayTexture(data, size, size, ATLAS_DEPTH);
   tex.format = T.RGBAFormat;
   tex.type = T.UnsignedByteType;
   tex.colorSpace = T.NoColorSpace;
-  // Same addressing contract as uAtlas: ClampToEdge per layer + the
-  // shader's fract() tiling wrap (atlasUvFor) — RepeatWrapping here
-  // would double-wrap.
-  tex.wrapS = T.ClampToEdgeWrapping;
-  tex.wrapT = T.ClampToEdgeWrapping;
+  // Filter across tile edges just like the matching colour array.
+  tex.wrapS = T.RepeatWrapping;
+  tex.wrapT = T.RepeatWrapping;
   tex.magFilter = T.LinearFilter;
   tex.minFilter = T.LinearMipmapLinearFilter;
   tex.generateMipmaps = true;

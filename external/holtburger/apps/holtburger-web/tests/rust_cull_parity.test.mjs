@@ -279,6 +279,14 @@ function buildWorld() {
     im.computeBoundingSphere();
     g.add(im);
   }
+  // A streaming unpark may re-show an invisible particle locator. Both
+  // walks must suppress it independently of its position in the frustum.
+  const locator = named(at(new THREE.Mesh(box(0.2), mat), 0, 5), "locator");
+  locator.userData.__deadStatic = true;
+  g.add(locator);
+  const hooks = S.__rustCullHooksForTest;
+  check("dead singleton is a permanent hide", hooks.classify(locator, {}) === S.__cullKindsForTest.HIDE &&
+    hooks.decide(locator, null) === false);
   // BatchedMesh: live, dead, and two that flip (via the marker writer's notify)
   const bmOf = (name, dead) => {
     const bm = named(new THREE.BatchedMesh(4, 64, 128, mat), name);

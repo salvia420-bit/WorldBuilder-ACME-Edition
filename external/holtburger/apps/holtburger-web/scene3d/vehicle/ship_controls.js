@@ -24,7 +24,7 @@
 import { isTypingTarget } from "../drone/controls.js";
 import { cancelJumpCharge, jumpChargePending } from "../../ui/escape_action.js";
 import { createCameraOwner } from "../film/runtime/camera_owner.js";
-import { SHIP_SPECS, SHIP_EOT_NOTCHES, SHIP_CAMERA_MODES } from "./port_specs.js";
+import { SHIP_SPECS, SHIP_EOT_NOTCHES, SHIP_CAMERA_MODES, SHUTTLE_SPECS } from "./port_specs.js";
 
 export const SHIP_VIEW_MODES = SHIP_CAMERA_MODES;
 
@@ -56,6 +56,7 @@ export const SHIP_CAMERA_PRESETS = Object.freeze({
   chase: Object.freeze({
     back: SHIP_SPECS.cameraAnchors.chase.back,
     up: SHIP_SPECS.cameraAnchors.chase.up,
+    azimuth: SHIP_SPECS.cameraAnchors.chase.azimuth,
     lookAhead: SHIP_SPECS.cameraAnchors.chase.lookAhead,
     pitch: -0.26,
     fov: SHIP_SPECS.cameraAnchors.chase.fov,
@@ -67,7 +68,7 @@ export const SHIP_CAMERA_PRESETS = Object.freeze({
       SHIP_SPECS.cameraAnchors.bridge.y,
       SHIP_SPECS.cameraAnchors.bridge.z,
     ]),
-    pitch: -0.09,
+    pitch: -0.125,
     fov: SHIP_SPECS.cameraAnchors.bridge.fov,
   }),
   wing: Object.freeze({
@@ -75,13 +76,13 @@ export const SHIP_CAMERA_PRESETS = Object.freeze({
     localY: SHIP_SPECS.cameraAnchors.wingStarboard.y,
     localZ: SHIP_SPECS.cameraAnchors.wingStarboard.z,
     yawBiasRad: 0.14,
-    pitch: -0.28,
+    pitch: -0.44,
     fov: SHIP_SPECS.cameraAnchors.wingStarboard.fov,
   }),
   overhead: Object.freeze({
     back: SHIP_SPECS.cameraAnchors.overhead.back,
     up: SHIP_SPECS.cameraAnchors.overhead.up,
-    pitch: -1.36,
+    pitch: -1.518,
     fov: SHIP_SPECS.cameraAnchors.overhead.fov,
   }),
 });
@@ -224,6 +225,46 @@ export function shipLocalToWorld(pose, lx, ly, lz) {
   return [wx, wy, wz];
 }
 
+// Live terminal cameras use a fixed world bearing so that reversing a
+// tractor or turning across the ramp never swings the eye through a load.
+export function freightCamera(terminal, shipId) {
+  const job = terminal?.activeTransfer;
+  if (!job || job.shipId !== shipId) return null;
+  const id = job.subjectId;
+  const truck = terminal.shuttles.get(id)?.state;
+  const quay = terminal.sts.get(id)?.state;
+  const crane = quay ?? terminal.yardCranes.get(id)?.state;
+  let x, y, z, dx, dy, dz;
+  if (truck) {
+    const lift = !!truck.sideLift;
+    x = truck.x - (lift ? SHUTTLE_SPECS.sideReachM * 0.5 : 0);
+    y = truck.y + (lift ? SHUTTLE_SPECS.cargoCenterY : 0);
+    z = truck.z + 2;
+    dx = 16;
+    // Keep the road view 15 m above the yard, even on the raised
+    // quay. This clears the outermost stack and passes below the
+    // crane tie beams. Keep looking at the deck as it climbs the ramp.
+    dy = lift ? 14 : 6;
+    dz = lift ? 6 : fin(truck.origin?.[2]) ? truck.origin[2] + 15 - z : 13;
+  } else if (crane) {
+    [x, y, z] = crane.spreaderWorldPos;
+    z -= 1.2;
+    // Keep the eye between the ship crane legs and below its boom.
+    dx = quay ? 3.3 : 19;
+    dy = quay ? 9.5 : -14;
+    dz = quay ? Math.min(10, 24.4 - z) : 14;
+  } else {
+    return null;
+  }
+  return {
+    pos: [x - dx, y - dy, z + dz],
+    h: wrapHeading(Math.atan2(dx, dy)),
+    p: -Math.atan2(dz, Math.hypot(dx, dy)),
+    r: 0,
+    fov: SHIP_CAMERA_PRESETS.wing.fov,
+  };
+}
+
 /**
  * 4-Mode Nautical Camera Rig:
  *   - "chase":    Elevated stern-quartering follow camera with smooth heading lag + freelook orbit
@@ -337,7 +378,7 @@ export function createShipCameraRig(opts = {}) {
         const a = 1 - Math.exp(-stepDt / cfg.headingTau);
         camHeading = wrapHeading(camHeading + wrapPi(hdg - camHeading) * a);
       }
-      const orbH = wrapHeading(camHeading + flYaw);
+      const orbH = wrapHeading(camHeading + cfg.azimuth + flYaw);
       const ex = (fin(p.x) ? p.x : 0) - Math.sin(orbH) * cfg.back;
       const ey = (fin(p.y) ? p.y : 0) - Math.cos(orbH) * cfg.back;
       const ez = Math.max(4.0, (fin(p.z) ? p.z : 0) + cfg.up);
@@ -846,8 +887,8 @@ export function createShipControls(deps = {}) {
   /**
    * Step the 4-mode nautical camera rig and write it to createCameraOwner (respecting _camDebugParked).
    */
-  function updateCamera(pose, dt = 1 / 60, berth = null) {
-    const res = camRig.step({
+  function updateCamera(pose, dt = 1 / 60, berth = null, freight = null) {
+    const res = freight ? { cam: freight, view: "cargo" } : camRig.step({
       pose,
       dt,
       berth,

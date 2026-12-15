@@ -21,7 +21,7 @@
 //      three's own path: getParameters calls material.customProgramCacheKey()
 //      exactly once per getProgram.
 //   3. the copy at the GL level: one copyTexSubImage2D per refresh, level 0,
-//      the full 768x1024 region, read attachment = THIS refresh's fresh texture,
+//      the full 384x512 region, read attachment = THIS refresh's fresh texture,
 //      bound destination = the kept env texture, both allocated with the same
 //      internal format and size; and on the three side the two textures agree on
 //      size / format / type / filters / mapping / colour space.
@@ -183,11 +183,16 @@ function makeArm(search = "") {
 const REFRESHES = 4;
 function runArm(search) {
   const a = makeArm(search);
+  const scratch = a.ibl._pmrem._pingPongRenderTarget;
   const phases = [];
   for (let k = 1; k <= REFRESHES; k++) {
     a.gl.__fake.startSnapshots();
     const logFrom = a.T.log.length;
     a.ibl.tick(k * 1000, []); // refreshMs 1000 ⇒ due every call
+    if (k === 1) {
+      check("the first capture reuses the prewarmed target",
+        !!scratch && a.ibl._pmrem._pingPongRenderTarget === scratch);
+    }
     const before = a.mats.map((m) => m.__getProgram);
     a.renderer.render(a.world, a.camera);
     const getProgram = a.mats.map((m, i) => m.__getProgram - before[i]);
@@ -227,8 +232,8 @@ const L = runArm("?iblStableEnv=off");
 console.log("PART 1 — scene.environment identity + target lifetime");
 {
   const env1 = S.phases[0].env;
-  check("default: the first refresh sets a PMREM texture (CubeUV, 768x1024)",
-    !!env1 && env1.mapping === THREE.CubeUVReflectionMapping && env1.image.width === 768 && env1.image.height === 1024);
+  check("default: the first refresh sets a PMREM texture (CubeUV, 384x512)",
+    !!env1 && env1.mapping === THREE.CubeUVReflectionMapping && env1.image.width === 384 && env1.image.height === 512);
   check(`default: scene.environment is the SAME object across all ${REFRESHES} refreshes`,
     S.phases.every((p) => p.env === env1), S.phases.map((p) => p.env?.uuid?.slice(0, 8)).join(" "));
   check("default: the kept target is the first refresh's own fromScene target, never disposed",
@@ -281,7 +286,7 @@ console.log("PART 3 — the copy, at the GL level");
     check(`refresh ${k}: exactly one copyTexSubImage2D (no blit)`, copies.length === 1 && !p.log.some((e) => e.op === "blit"));
     check(`refresh ${k}: level 0 → level 0, full ${ka?.w}x${ka?.h} region at the origin`,
       !!c && c.level === 0 && c.srcLevel === 0 && c.x === 0 && c.y === 0 && c.sx === 0 && c.sy === 0 &&
-      c.w === 768 && c.h === 1024 && ka?.w === 768 && ka?.h === 1024, JSON.stringify(c && { ...c, dst: c.dst?.__id, src: c.src?.__id }));
+      c.w === 384 && c.h === 512 && ka?.w === 384 && ka?.h === 512, JSON.stringify(c && { ...c, dst: c.dst?.__id, src: c.src?.__id }));
     check(`refresh ${k}: destination = the kept env texture; source = this refresh's fresh texture`,
       !!c && c.dst === keptGl && S.a.T.content.get(c.src.__id) === k && c.src !== keptGl);
     check(`refresh ${k}: both GL textures allocated with the same internal format and size`,
@@ -415,6 +420,145 @@ console.log("PART 5 — fallbacks, render-target restore, dispose");
   // dispose() frees the kept target.
   a.ibl.dispose();
   check("dispose() frees the kept target and clears scene.environment", a.fresh[0].__disposed === true && a.world.environment === null);
+}
+
+
+// The timer-driven outdoor path uses fromCubemap, while the first frame,
+// a cave and the return outdoors use fromScene. A change of atlas height
+// creates new shader variants even if the underlying sky is unchanged.
+{
+  const a = makeArm();
+  const { ibl, world } = a;
+  ibl.refresh(100);
+  const kept = world.environment;
+  const before = a.renderer.info.memory.textures;
+  const baseline = ibl.stableEnvStats.copies;
+  const dest = ibl._pmremRT;
+  const calls = [];
+  const fromCube = ibl._pmrem.fromCubemap.bind(ibl._pmrem);
+  ibl._pmrem.fromCubemap = (cube, rt) => {
+    calls.push(rt);
+    return fromCube(cube, rt);
+  };
+  const other = new THREE.WebGLRenderTarget(16, 16);
+  a.renderer.setRenderTarget(other);
+  for (const time of [200, 300]) {
+    ibl._slicePhase = 1;
+    for (let i = 0; i < 3; i++) ibl._stepSlicedOutdoorRefresh(time + i);
+    check("sliced refresh retains the initial lighting texture", world.environment === kept && !ibl._slicePhase);
+  }
+  check("both outdoor filters write directly into the same texture",
+    calls.length === 2 && calls.every(t => t === dest) &&
+    ibl.stableEnvStats.inPlace === 2 && ibl.stableEnvStats.copies === baseline);
+  check("outdoor filtering leaves the active framebuffer and target alone",
+    a.renderer.getRenderTarget() === other &&
+    a.renderer.properties.get(other).__webglFramebuffer === a.T.drawFb);
+  a.renderer.setRenderTarget(null);
+  other.dispose();
+  check("outdoor filtering has no extra retained textures", a.renderer.info.memory.textures === before);
+  ibl._applyCaveEnvironment();
+  check("entering a sealed cave retains the lighting texture", world.environment === kept);
+  ibl.refresh(400);
+  check("returning outdoors keeps the same atlas with four successful updates",
+    world.environment === kept && ibl.stableEnvStats.copies === baseline + 2 &&
+    ibl.stableEnvStats.inPlace === 2 && ibl.stableEnvStats.fallbacks === 0);
+  ibl.dispose();
+}
+{
+  // If the renderer has to replace its target, the normal fresh-target
+  // path must still work. It also covers a user-supplied environment.
+  for (const [label, change] of [
+    ["stable environment disabled", a => { a.ibl.stableEnv = false; }],
+    ["world environment replaced", a => { a.world.environment = new THREE.Texture(); }],
+    ["no GPU allocation", a => { a.renderer.properties.remove(a.world.environment); }],
+    ["mismatched dimensions", a => { a.ibl._pmremRT.width++; }],
+    ["unexpected mapping", a => { a.world.environment.mapping = THREE.UVMapping; }],
+    ["destination bound for drawing", a => { a.renderer.setRenderTarget(a.ibl._pmremRT); }],
+  ]) {
+    const a = makeArm();
+    a.ibl.refresh(100);
+    const rt = a.ibl._pmremRT;
+    check("compatible target can be reused, " + label, a.ibl._outdoorPmremTarget() === rt);
+    change(a);
+    check("refuse direct filter, " + label, a.ibl._outdoorPmremTarget() === null);
+    a.renderer.setRenderTarget(null);
+    a.ibl.dispose();
+  }
+}
+
+{
+  const { ibl, world } = makeArm("?iblStableEnv=off");
+  ibl.refresh(100);
+  const before = world.environment;
+  ibl._slicePhase = 1;
+  for (let i = 0; i < 3; i++) ibl._stepSlicedOutdoorRefresh(200 + i);
+  check("the stable environment opt-out still replaces the filtered cube",
+    before !== world.environment && !ibl.stableEnvStats.inPlace && !ibl.stableEnvStats.copies);
+  ibl.dispose();
+}
+
+// The first capture can run synchronously when the sky programs are
+// already compiled. Observe what both consumers actually receive.
+{
+  window.__playEffectVfxBound = true;
+  const { tickSkyAndReflections } = await import("../scene3d/loop.js");
+  const { ibl, camera } = makeArm("?pmremPrecompile=off");
+  const snapshots = [];
+  let active, sealed = false, sun;
+  for (const [object, method] of [[ibl._pmrem, "fromScene"], [ibl, "_renderTerrainCube"]]) {
+    const call = object[method].bind(object);
+    object[method] = (...args) => {
+      // Record the origin the generator receives, including on a camera switch.
+      const origin = method === "fromScene" ? args[4]?.position : ibl._viewPos;
+      snapshots.push({ method, active, sun, view: origin?.clone() });
+      return call(...args);
+    };
+  }
+  const u = { uIblEnabled: {}, uEnvCube: {}, uEnvIntensity: {} };
+  const scene = {
+    camera, iblEnvironment: ibl, terrainMaterials: [{ uniforms: u }],
+    skyLightingController: { _lastState: null },
+    atmosphereSky: { tick(state) { sun = state?.dirPitch; } },
+    skyDome: {
+      tick(_dt, cam) {
+        active = cam;
+        this._lastIsIndoor = this._lastSkyBlocked = sealed;
+      },
+    },
+  };
+  const previous = window.liveScene3d;
+  try {
+    window.liveScene3d = scene;
+    tickSkyAndReflections(scene, 0.02, 1000);
+    check("no first physical sky capture until a snapshot arrives", snapshots.length === 0);
+    scene.skyLightingController._lastState = { dirPitch: 50 };
+    tickSkyAndReflections(scene, 0.02, 1020);
+    check("both sky captures use the current sun and camera",
+      ibl.refreshCount === 1 && snapshots.length === 2 &&
+      snapshots.every(s => s.sun === 50 && s.active === camera && s.view?.equals(camera.position)) && u.uIblEnabled.value === 1);
+
+    sealed = true;
+    tickSkyAndReflections(scene, 0.02, 3500);
+    check("the first sealed frame skips the outdoor capture", ibl.refreshCount === 1 && u.uIblEnabled.value === 0);
+    sealed = false;
+    const chase = new THREE.PerspectiveCamera();
+    chase.position.set(27, 4, -81);
+    scene.cameraSwitcher = { activeCamera: chase };
+    scene.skyLightingController._lastState = { dirPitch: 19 };
+    snapshots.length = 0;
+    tickSkyAndReflections(scene, 0.02, 3520);
+    check("the first outdoor frame uses the new sky and active camera",
+      ibl.refreshCount === 2 && snapshots.length === 2 &&
+      snapshots.every(s => s.sun === 19 && s.active === chase && s.view?.equals(chase.position)) && u.uIblEnabled.value === 1);
+
+    scene.atmosphereSky = null;
+    scene.skyLightingController = null;
+    tickSkyAndReflections(scene, 0.02, 5500);
+    check("the fallback dome updates without a physical sky snapshot", ibl.refreshCount === 3);
+  } finally {
+    window.liveScene3d = previous;
+    ibl.dispose();
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

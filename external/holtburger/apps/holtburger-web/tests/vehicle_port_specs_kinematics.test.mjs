@@ -27,6 +27,7 @@ import {
   estimateChartDepthM,
   QUAY_SPECS,
   SHIP_SPECS,
+  SHUTTLE_SPECS,
   BERTH_SPECS,
   STS_CRANE_SPECS,
   YARD_CRANE_SPECS,
@@ -63,6 +64,9 @@ import {
   PortReservationGrid,
   createShuttleState,
   stepShuttle,
+  shuttlePadPose,
+  shuttleDeckCenter,
+  sampleSideLift,
   createYardStackStore,
 } from "../scene3d/vehicle/port_kinematics.js";
 
@@ -194,6 +198,31 @@ check("ISO 6346 BIC formatting matches container_models.js check digit algorithm
 });
 
 // 3. ISO 9711 Yard & Ship Addressing / Structural Stacking Rules
+check("Yard lifts reserve their ISO footprint, support and identifier until handoff", () => {
+  const store = createYardStackStore(PORT_ORIGIN);
+  const high = { wcid: 4000022, slots: [{ slotIndex: 3 }] };
+  const small = { wcid: 4000020 };
+  assert.ok(store.place("A1", 1, 1, 1, small).ok);
+  assert.ok(store.place("A1", 3, 1, 1, small).ok);
+  const box = store.place("A1", 2, 1, 2, high).entry;
+  assert.equal(store.place("B1", 2, 1, 1, box).ok, false, "BIC already in another block");
+  store.lift(box);
+  assert.equal(store.count(), 2);
+  assert.equal(store.place("B1", 2, 1, 1, box).ok, false, "BIC suspended");
+  assert.equal(store.place("A1", 2, 1, 2, high).ok, false);
+  for (const bay of [1, 3]) {
+    assert.equal(store.place("A1", bay, 1, 2, small).ok, false, "half-slot reserved");
+    assert.equal(store.remove("A1", bay, 1, 1).ok, false, "support retained");
+  }
+  assert.equal(store.finishLift(box, true), true);
+  assert.equal(store.get("A1", 2, 1, 2), box, "cancellation restores metadata and slots");
+  assert.equal(store.finishLift(box), false, "cannot commit twice");
+  store.lift(box);
+  store.finishLift(box);
+  assert.ok(store.place("B1", 2, 1, 1, box).ok, "identifier released on handoff");
+  assert.throws(() => store.lift(box), /changed before lift/);
+});
+
 check("ISO 9711 BRT format/parse and Yard structural stacking rules", () => {
   assert.equal(formatBrtCode(4, 2, 82), "040282");
   const p = parseBrtCode("040282");
@@ -363,6 +392,7 @@ check("Terminal shuttle routes from Quay Berth 1 down ramp to Warehouse Drop Pad
   near(shuttle.z, 0.0, 1e-4, "arrived at warehouse floor z=0.0m");
   near(shuttle.x, WAREHOUSE_DROP_PADS.C1.pos[0], 0.65, "aligned with C1 X");
   near(shuttle.y, WAREHOUSE_DROP_PADS.C1.pos[1], 0.65, "aligned with C1 Y");
+  near(Math.cos(shuttle.heading), 1, 1e-6, "arrives facing the requested docking heading");
 });
 
 check("PortReservationGrid yields trailing shuttle before collision", () => {
@@ -372,6 +402,56 @@ check("PortReservationGrid yields trailing shuttle before collision", () => {
   const midF = grid.speedFactorFor("TT-2", 44877, 47750, Math.PI * 0.5);
   assert.ok(midF > 0.0 && midF < 1.0, `slows in buffer zone (factor=${midF.toFixed(2)})`);
   assert.equal(grid.speedFactorFor("TT-2", 44850, 47750, Math.PI * 0.5), 1.0, "full speed when >28 m clear");
+});
+
+check("Side lift clears the chassis and deposits the box at the exact pad pose", () => {
+  const { deckZ, sideReachM } = SHUTTLE_SPECS;
+  const out = {};
+  const from = sampleSideLift(0);
+  near(from.x, 0, 1e-6);
+  near(from.z, deckZ, 1e-6);
+  assert.equal(from.support, 0);
+  let previous = 0;
+  for (let i = 0; i <= 270; i++) {
+    assert.equal(sampleSideLift(i / 270, out), out);
+    assert.ok(out.x <= previous && out.x >= -sideReachM);
+    assert.ok(out.z >= 0 && out.support >= 0 && out.support <= 1);
+    if (out.x < 0 && out.x > -sideReachM) {
+      assert.ok(out.z > deckZ && out.support === 1);
+    }
+    previous = out.x;
+  }
+  assert.equal(out.support, 0);
+  near(out.z, 0, 1e-6);
+  for (const pad of [...Object.values(WAREHOUSE_DROP_PADS), { heading: 1.3, pos: [25, 30] }]) {
+    const pose = shuttlePadPose(pad);
+    const centre = shuttleDeckCenter(pose);
+    near(centre.x + out.x * Math.cos(pose.heading), pad.pos[0], 1e-6);
+    near(centre.y - out.x * Math.sin(pose.heading), pad.pos[1], 1e-6);
+  }
+});
+
+check("Backing into a loading lane respects traffic behind the trailer", () => {
+  const grid = new PortReservationGrid();
+  const start = { id: "TT-3", x: 44900, y: 47750, heading: 0 };
+  const tt = createShuttleState(start);
+  const path = [{ x: start.x, y: start.y - 20 }];
+  const step = () => stepShuttle(tt, path, 1 / 30, { reverseFinal: true, finalHeading: 0, reservationGrid: grid });
+  grid.updateAgent("TT-1", start.x, start.y - 10, 0, 0);
+  for (let i = 0; i < 30; i++) step();
+  assert.equal(tt.speed, 0);
+  assert.equal(tt.y, start.y);
+  grid.updateAgent("TT-1", start.x, start.y + 10, 0, 0);
+  for (let i = 0; i < 500; i++) {
+    const r = step();
+    assert.ok(tt.speed <= SHUTTLE_SPECS.vReverseMps);
+    near(Math.cos(tt.heading), 1, 1e-6);
+    if (r.arrived) break;
+    assert.equal(tt.reversing, true);
+  }
+  assert.equal(tt.status, "ARRIVED");
+  assert.equal(tt.reversing, false);
+  near(tt.y, path[0].y, 1e-6);
 });
 
 console.log(`\nResult: ${passed} passed, ${failed} failed`);

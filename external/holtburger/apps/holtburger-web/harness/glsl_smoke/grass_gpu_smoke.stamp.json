@@ -1,15 +1,15 @@
 {
- "fingerprint": "9dc824ba5c1ce8bab342d626dcdaa722cdfe7ca30cd0a2bc68b4d12972b70821",
+ "fingerprint": "f3c6fb3ad74a50ab19564f0425fef70df99f3ddf827caf7ed2f4ed0db07ddb30",
  "fingerprintVersion": 1,
  "parts": {
   "hash": "0c333ece4301ba2b413b93fe4f8069c5ef07bdfb69afc139e8798b383e3ed0cc",
   "field": "2991f0b780af391990615ad9b816017c40c0a894eca2963f08eb3870cb118143",
   "mask": "696d6b71f160b0cad1bd5dfe1c09f5e506d4108983801350f6fd81cfa127730a",
   "place": "5e37e571567ed396a2f78f583cbe5fcbbea38d0153af199df4d0b543901737b2",
-  "vertex": "0c484993ca7b4f083b4cd49a822c3bb6adca809d2eccd929234d780a475208c9",
-  "fragment": "dc7ef99c4c1bfc0a742d6849cbffd1a11ca28216e149dc8abfa45cb1d2863a15"
+  "vertex": "b804dd73ad2bbed8ac84e6b0ad1e036cae4350f53474d1149a758b9f7dad09ef",
+  "fragment": "8080fef8fe5f7cd0ea6c2bf839833c04e0ceab66853273a8715396a62f6f4a7d"
  },
- "passedAt": "2026-11-14T19:01:07.034Z",
+ "passedAt": "2026-12-15T13:29:23.778Z",
  "renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
  "summary": {
   "readback": [
@@ -202,8 +202,8 @@
    }
   ],
   "frame": {
-   "fracOver8": 0.00197,
-   "fracOver8Tolerant": 0.00046,
+   "fracOver8": 0.00192,
+   "fracOver8Tolerant": 0.00061,
    "maxDiff": 79
   }
  }

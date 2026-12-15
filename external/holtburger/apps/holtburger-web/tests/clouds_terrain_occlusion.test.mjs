@@ -42,6 +42,7 @@
 //   node tests/clouds_terrain_occlusion.test.mjs
 
 import { register } from "node:module";
+import { fadeCloseCloudOverlay } from "../scene3d/cloud_edge_resolve.js";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -126,7 +127,7 @@ console.log("-- T1 GLSL & runtime source invariants ----------------------------
   const patched = patchCloudsResolveSource(RESOLVE_FRAG);
   check("patchCloudsResolveSource succeeds on updated cloudsResolve.frag", typeof patched === "string");
   if (patched) {
-    const iHb = patched.indexOf("if (hbEdgeResolve(lowResCoord, depthVelocity, hbColor))");
+    const iHb = patched.indexOf("if (hbEdgeResolve(lowResCoord, depthVelocity, hbColor, hbShadowUv))");
     const iCur = patched.indexOf("if (currentFrame)");
     check("patched hbEdgeResolve runs BEFORE if (currentFrame)", iHb > 0 && iCur > iHb);
     check("patched shader declares hbLogDepth, hbCameraNear, hbCameraFar, hbProjScale, hbTargetUvScale",
@@ -153,6 +154,13 @@ console.log("-- T1 GLSL & runtime source invariants ----------------------------
   const iFinalBlend = AERIAL_MAIN.lastIndexOf("outputColor.rgb = outputColor.rgb * (1.0 - overlay.a) + overlay.rgb;");
   check("AerialPerspectiveEffect computes unflattened surface altitude BEFORE correctGeometricError and zeroes sub-cloud overlay before final blend",
     iSubCloudGuard > iReadDepth && iSubCloudGuard < iCorrectGeo && iFinalBlend > iSubCloudGuard);
+  const guarded = fadeCloseCloudOverlay(AERIAL_MAIN);
+  const iFade = guarded.indexOf("overlay *= smoothstep(18.0, 65.0, length(viewPosition));");
+  check("short rays attenuate premultiplied colour and alpha only after the sky path",
+    iFade > guarded.indexOf("vec3 viewPosition = screenToView(") && iFade > iOverlayRet &&
+    iFade < guarded.indexOf("correctGeometricError(positionECEF, normalECEF);"));
+  check("close cloud receiver is idempotent and leaves unrelated shaders alone",
+    fadeCloseCloudOverlay(guarded) === guarded && fadeCloseCloudOverlay("void main(){}") === "void main(){}");
 
   // 4. clouds.frag #ifdef HAZE & depthUv clamp invariants
   check("clouds.frag clamps depthUv to min(targetUvScale, vec2(1.0))",
@@ -388,8 +396,10 @@ console.log("-- T3 CPU model: hbEdgeResolve across hilltops, spires & odd viewpo
   function hbReadDepth01(raw, reversedZ) {
     return reversedZ ? (1.0 - raw) : raw;
   }
-  function hbIsSky(raw, reversedZ) {
-    return hbReadDepth01(raw, reversedZ) >= 1.0 - 1e-7;
+  function hbDepthClass(raw, reversedZ, logDepth) {
+    const d = hbReadDepth01(raw, reversedZ);
+    const cut = hbReadDepth01(encodeRawDepth(90, reversedZ, logDepth), reversedZ);
+    return d >= 1 - 1e-7 ? 3 : d < cut ? 1 : 0;
   }
   function hbSceneRayDist(raw, u, v, reversedZ, logDepth) {
     const d = hbReadDepth01(raw, reversedZ);
@@ -424,22 +434,23 @@ console.log("-- T3 CPU model: hbEdgeResolve across hilltops, spires & odd viewpo
   // Faithful port of hbEdgeResolve from scene3d/cloud_edge_resolve.js
   function evalHbEdgeResolve({
     x, y, W, H, LW, LH, frame, jitterOffset, uvScale,
-    sampleRawDepthAtUv, samplePrevSkyAtUv, colorFetch, dvFetch, colorBilinear, historyBilinear,
-    reversedZ, logDepth, edgeGamma = 2.0,
+    sampleRawDepthAtUv, samplePrevClassAtUv, colorFetch, dvFetch, colorBilinear, historyBilinear,
+    reversedZ, logDepth, edgeGamma = 2.0, skyCoverage = () => 1,
   }) {
     const u = (x + 0.5) / W, v = (y + 0.5) / H;
     const minUvX = 0.5 / W, minUvY = 0.5 / H;
     const maxUvX = 1.0 - minUvX, maxUvY = 1.0 - minUvY;
     const rawSelf = sampleRawDepthAtUv(u, v);
-    const selfSky = hbIsSky(rawSelf, reversedZ);
+    const selfClass = hbDepthClass(rawSelf, reversedZ, logDepth);
+    const selfSky = selfClass === 3;
     const selfRayDist = selfSky ? 1e7 : hbSceneRayDist(rawSelf, u, v, reversedZ, logDepth);
     const lowResX = x >> 2, lowResY = y >> 2;
     const lowUvX = clampF(u / uvScale[0], 0, 1), lowUvY = clampF(v / uvScale[1], 0, 1);
     const hbCurrent = BAYER[(y % 4) * 4 + (x % 4)] === (frame % 16);
 
-    const nSky = new Array(9);
+    const tapClass = new Array(9);
     let other = 0;
-    let centerRaySky = false;
+    let centerMismatch = false;
     for (let i = 0; i < 9; i++) {
       const ncx = clampI(lowResX + OFFS[i][0], 0, LW - 1);
       const ncy = clampI(lowResY + OFFS[i][1], 0, LH - 1);
@@ -447,14 +458,14 @@ console.log("-- T3 CPU model: hbEdgeResolve across hilltops, spires & odd viewpo
       const lowMarchY = (ncy + 0.5 + jitterOffset[1] * 0.25) / LH;
       const marchU = clampF(lowMarchX * uvScale[0], minUvX, maxUvX);
       const marchV = clampF(lowMarchY * uvScale[1], minUvY, maxUvY);
-      nSky[i] = hbIsSky(sampleRawDepthAtUv(marchU, marchV), reversedZ);
+      tapClass[i] = hbDepthClass(sampleRawDepthAtUv(marchU, marchV), reversedZ, logDepth);
       if (i === 4) {
-        centerRaySky = nSky[4];
-        if (!centerRaySky && (uvScale[0] > 1.0001 || uvScale[1] > 1.0001)) {
-          centerRaySky = hbIsSky(sampleRawDepthAtUv(clampF(lowMarchX, minUvX, maxUvX), clampF(lowMarchY, minUvY, maxUvY)), reversedZ);
+        centerMismatch = tapClass[4] !== selfClass;
+        if (!centerMismatch && (uvScale[0] > 1.0001 || uvScale[1] > 1.0001)) {
+          centerMismatch = hbDepthClass(sampleRawDepthAtUv(clampF(lowMarchX, minUvX, maxUvX), clampF(lowMarchY, minUvY, maxUvY)), reversedZ, logDepth) !== selfClass;
         }
       }
-      if (nSky[i] !== selfSky) other += 1;
+      if (tapClass[i] !== selfClass) other += 1;
     }
 
     let closest = [1e7, 0, 0];
@@ -463,32 +474,25 @@ console.log("-- T3 CPU model: hbEdgeResolve across hilltops, spires & odd viewpo
       if (dv[0] < closest[0]) closest = dv;
     }
 
-    if (hbCurrent) {
-      if (selfSky) {
-        const cLowX = clampF((lowResX + 0.5 + jitterOffset[0] * 0.25) / LW, minUvX, maxUvX);
-        const cLowY = clampF((lowResY + 0.5 + jitterOffset[1] * 0.25) / LH, minUvY, maxUvY);
-        const rayAlsoSky = (uvScale[0] <= 1.0001 && uvScale[1] <= 1.0001) || hbIsSky(sampleRawDepthAtUv(cLowX, cLowY), reversedZ);
-        if (nSky[4] && rayAlsoSky) return { handled: false, color: null };
-      } else {
-        const curCol = colorFetch(lowResX, lowResY);
-        const curFront = dvFetch(lowResX, lowResY)[0];
-        if (!nSky[4] && !centerRaySky && (curCol[3] <= 1e-4 || curFront <= selfRayDist + 8.0)) {
-          return { handled: false, color: null };
-        }
+    const openSky = selfSky && other === 0;
+    let cloudOverGround = false;
+    if (!selfSky && (hbCurrent || other === 0)) {
+      const alpha = colorFetch(lowResX, lowResY)[3];
+      const front = dvFetch(lowResX, lowResY)[0];
+      const behind = alpha > 1e-4 && front > selfRayDist + 8;
+      cloudOverGround = !centerMismatch && other === 0 && selfRayDist > 120 &&
+        alpha > 1e-4 && front >= 0 && front + 24 < selfRayDist;
+      const farEdge = selfClass === 0 && tapClass.includes(1);
+      if (hbCurrent && !farEdge && !centerMismatch && !behind && !cloudOverGround) {
+        return { handled: false, color: null };
       }
+      if (!hbCurrent && behind) return { handled: true, color: [0, 0, 0, 0] };
     }
 
-    if (other < 0.5 && !hbCurrent) {
-      if (!selfSky) {
-        const centerCol = colorFetch(lowResX, lowResY);
-        const centerFront = dvFetch(lowResX, lowResY)[0];
-        if (centerCol[3] > 1e-4 && centerFront > selfRayDist + 8.0) {
-          return { handled: true, color: [0, 0, 0, 0] };
-        }
-      }
+    if (!selfSky && other === 0 && !hbCurrent && !cloudOverGround) {
       const prevU = u - closest[1], prevV = v - closest[2];
       if (prevU < 0 || prevU > 1 || prevV < 0 || prevV > 1) return { handled: false, color: null };
-      if (samplePrevSkyAtUv(prevU, prevV) === selfSky) return { handled: false, color: null };
+      if (samplePrevClassAtUv(prevU, prevV) === selfClass) return { handled: false, color: null };
       const c = colorBilinear(lowUvX, lowUvY);
       if (!selfSky && c[3] > 1e-4 && closest[0] > selfRayDist + 8.0) return { handled: true, color: [0, 0, 0, 0] };
       return { handled: true, color: c };
@@ -496,14 +500,19 @@ console.log("-- T3 CPU model: hbEdgeResolve across hilltops, spires & odd viewpo
 
     const m1 = [0, 0, 0, 0], m2 = [0, 0, 0, 0];
     let n = 0;
-    let best = [1e7, 0, 0];
+    let best = [1e7, 0, 0], minAlpha = 1, maxAlpha = 0;
     for (let i = 0; i < 9; i++) {
-      if (nSky[i] !== selfSky) continue;
+      if (tapClass[i] !== selfClass) continue;
       const ncx = clampI(lowResX + OFFS[i][0], 0, LW - 1);
       const ncy = clampI(lowResY + OFFS[i][1], 0, LH - 1);
       let c = colorFetch(ncx, ncy);
       const dv = dvFetch(ncx, ncy);
-      if (!selfSky && c[3] > 1e-4 && dv[0] > selfRayDist + 8.0) c = [0, 0, 0, 0];
+      if (!selfSky && c[3] > 1e-4 && dv[0] > selfRayDist + 8.0) {
+        cloudOverGround = false;
+        c = [0, 0, 0, 0];
+      }
+      minAlpha = Math.min(minAlpha, c[3]);
+      maxAlpha = Math.max(maxAlpha, c[3]);
       for (let k = 0; k < 4; k++) { m1[k] += c[k]; m2[k] += c[k] * c[k]; }
       n += 1;
       if (dv[0] < best[0]) best = dv;
@@ -527,15 +536,133 @@ console.log("-- T3 CPU model: hbEdgeResolve across hilltops, spires & odd viewpo
       return { handled: false, color: null };
     }
     const mean = m1.map((s) => s / n);
+    const fresh = (openSky || cloudOverGround)
+      ? colorBilinear(lowUvX - jitterOffset[0] * 0.25 / LW, lowUvY - jitterOffset[1] * 0.25 / LH)
+      : mean;
     const prevU = u - best[1], prevV = v - best[2];
-    if (prevU < 0 || prevU > 1 || prevV < 0 || prevV > 1 || samplePrevSkyAtUv(prevU, prevV) !== selfSky) {
-      return { handled: true, color: mean };
+    if (prevU < 0 || prevU > 1 || prevV < 0 || prevV > 1 || samplePrevClassAtUv(prevU, prevV) !== selfClass) {
+      return { handled: true, color: fresh };
     }
-    const ext = mean.map((mu, k) => Math.sqrt(Math.max(m2[k] / n - mu * mu, 0)) * edgeGamma);
+    if (selfSky && !openSky) {
+      const hist = skyCoverage(prevU, prevV) > 0.999
+        ? historyBilinear(prevU, prevV)
+        : historyBilinear((Math.floor(prevU * W) + 0.5) / W, (Math.floor(prevV * H) + 0.5) / H);
+      return { handled: true, color: hist.map((v, i) => v * 0.84 + mean[i] * 0.16) };
+    }
+    const ext = mean.map((mu, k) => Math.sqrt(Math.max(m2[k] / n - mu * mu, 0)) * (openSky || cloudOverGround ? 4 : edgeGamma));
     const hist = historyBilinear(prevU, prevV);
     const vv = hist.map((hv, k) => hv - mean[k]);
     const mu = Math.max(...vv.map((d, k) => Math.abs(d) / (ext[k] + 1e-7)));
-    return { handled: true, color: mu > 1 ? mean.map((mm, k) => mm + vv[k] / mu) : hist };
+    const clipped = mu > 1 ? mean.map((mm, k) => mm + vv[k] / mu) : hist;
+    if (cloudOverGround) {
+      const speed = Math.hypot(best[1] * W, best[2] * H);
+      const t = clampF((speed - 1) / 5, 0, 1), blend = 0.14 - 0.075 * t * t * (3 - 2 * t);
+      const color = clipped.map((c, k) => 0.84 * c + 0.16 * fresh[k]);
+      color[3] = clampF(hist[3], minAlpha, maxAlpha) * (1 - blend) + fresh[3] * blend;
+      return { handled: true, color };
+    }
+    return { handled: true, color: openSky ? clipped.map((c, k) => 0.84 * c + 0.16 * fresh[k]) : clipped };
+  }
+
+  // For odd target sizes, a fresh sky pixel lands on its own march texel.
+  // Reject history from a foreground silhouette even in this frame's Bayer slot.
+  for (const [W, H] of [[1279, 719], [1280, 720]]) {
+    const LW = Math.ceil(W / 4), LH = Math.ceil(H / 4);
+    let worst = 0;
+    for (let i = 0; i < 16; i++) {
+      const x = 80 + (i & 3), y = 80 + (i >> 2);
+      const result = evalHbEdgeResolve({
+        x, y, W, H, LW, LH, frame: BAYER[i],
+        uvScale: [4 * LW / W, 4 * LH / H],
+        jitterOffset: [(x % 4) - 1.5, (y % 4) - 1.5],
+        sampleRawDepthAtUv: () => 0, reversedZ: true, logDepth: false,
+        samplePrevClassAtUv: () => 0,
+        colorFetch: () => [0, 0, 0, 0], dvFetch: () => [4000, 0, 0],
+        colorBilinear: (u, v) => [u * LW, v * LH, 1, 1],
+        historyBilinear: () => { throw Error("sampled foreground history"); },
+      });
+      worst = result.handled ? Math.max(worst, ...result.color.slice(0, 2).map(c => Math.abs(c - 20.5))) : Infinity;
+    }
+    check(`all 16 sky slots recenter and reject foreground history at ${W}×${H}`, worst < 1e-6);
+    // At altitude a ray can see a cloud and terrain. Exercise the actual
+    // Bayer slot and a slot that would normally rely entirely on history.
+    let good = 0;
+    for (let i = 0; i < 16; i++) {
+      const x = 80 + (i & 3), y = 80 + (i >> 2);
+      const field = {
+        x, y, W, H, LW, LH, frame: BAYER[i],
+        uvScale: [4 * LW / W, 4 * LH / H], jitterOffset: [(x % 4) - 1.5, (y % 4) - 1.5],
+        sampleRawDepthAtUv: () => encodeRawDepth(700, true, false), reversedZ: true, logDepth: false,
+        samplePrevClassAtUv: () => 0,
+        colorFetch: (px) => [0.5, 0.5, 0.5, px === 20 ? 0.8 : 0.2],
+        dvFetch: () => [250, 0, 0],
+        colorBilinear: (u, v) => [u * LW, v * LH, 0.5, 0.8],
+        historyBilinear: () => [0.5, 0.5, 0.5, 0.01],
+      };
+      const still = evalHbEdgeResolve(field);
+      const moving = evalHbEdgeResolve({ ...field, frame: (field.frame + 1) % 16, dvFetch: () => [250, 8 / W, 0] });
+      const revealed = evalHbEdgeResolve({ ...field, samplePrevClassAtUv: () => 3,
+        historyBilinear: () => { throw Error("sampled stale sky"); } });
+      const close = evalHbEdgeResolve({ ...field, dvFetch: () => [4, 0, 0],
+        sampleRawDepthAtUv: () => encodeRawDepth(48, true, false) });
+      const blocked = evalHbEdgeResolve({ ...field, dvFetch: (px) => [px === 20 ? 250 : 3000, 0, 0],
+        samplePrevClassAtUv: () => 3, colorBilinear: () => { throw Error("mixed occluded taps"); } });
+      if (still.handled && Math.abs(still.color[3] - (0.2 + 0.6 * 0.14)) < 1e-6 &&
+          moving.handled && Math.abs(moving.color[3] - (0.2 + 0.6 * 0.065)) < 1e-6 &&
+          revealed.handled && revealed.color.slice(0, 2).every(c => Math.abs(c - 20.5) < 1e-6) &&
+          !close.handled && blocked.handled && Math.abs(blocked.color[3] - 0.8 / 3) < 1e-6) good++;
+    }
+    check(`all 16 slots smooth clouds over terrain, preserve close geometry and reject occluded taps at ${W}×${H}`, good === 16, good);
+    // Look down across a wing at a cloud bank with terrain underneath.
+    // Every tap has scene depth. Only the bank's motion should determine
+    // which history texel to test, including a freshly uncovered pixel.
+    for (const [mode, reversedZ, logDepth] of [
+      ["perspective", false, false], ["reversed", true, false], ["log", false, true],
+    ]) {
+      let accepted = 0;
+      for (let i = 0; i < 16; ++i) {
+        const x = 80 + (i & 3), y = 80 + (i >> 2);
+        const field = {
+          x, y, W, H, LW, LH, frame: BAYER[i], reversedZ, logDepth,
+          uvScale: [4 * LW / W, 4 * LH / H],
+          jitterOffset: [(x % 4) - 1.5, (y % 4) - 1.5],
+          sampleRawDepthAtUv: u => encodeRawDepth(u * W < 80 ? 16 : 1100, reversedZ, logDepth),
+          samplePrevClassAtUv: (u) => {
+            if (Math.abs(u * W - x + 2.5) > 1e-6) throw Error("used the aircraft velocity");
+            return 1;
+          },
+          dvFetch: px => px < 20 ? [10, 40 / W, 0] : [240, 3 / W, 0],
+          colorFetch: px => px < 20 ? [0, 0, 0, 0.05] : [0.6, 0.6, 0.6, 0.7],
+          colorBilinear: () => { throw Error("interpolated across the wing"); },
+          historyBilinear: () => { throw Error("used the previous wing pixel"); },
+        };
+        for (const frame of [field.frame, (field.frame + 1) % 16]) {
+          const result = evalHbEdgeResolve({ ...field, frame });
+          if (result.handled && Math.abs(result.color[3] - 0.7) < 1e-6) ++accepted;
+        }
+      }
+      check(`all wing slots preserve the bank with ${mode} depth at ${W}×${H}`, accepted === 32, accepted);
+    }
+    // A one-pixel gap supplies just one sky tap. Its variance is zero.
+    // The history footprint touches foreground, but the nearest pixel is sky.
+    // The fresh slot must still blend instead of copying the full noisy tap.
+    let mixed = 0;
+    for (let i = 0; i < 16; ++i) {
+      const x = 80 + (i & 3), y = 80 + (i >> 2);
+      const result = evalHbEdgeResolve({
+        x, y, W, H, LW, LH, frame: BAYER[i],
+        uvScale: [4 * LW / W, 4 * LH / H],
+        jitterOffset: [(x % 4) - 1.5, (y % 4) - 1.5],
+        sampleRawDepthAtUv: (u, v) => Math.floor(u * W) === x && Math.floor(v * H) === y ? 0 : 0.5,
+        reversedZ: true, logDepth: false, samplePrevClassAtUv: () => 3, skyCoverage: () => 0.7,
+        colorFetch: () => [0.95, 0.95, 0.95, 0.95], dvFetch: () => [4000, 0.3 / W, 0],
+        colorBilinear: () => { throw Error("mixed scene and sky"); },
+        historyBilinear: (u, v) => Math.abs(u * W - x - 0.5) < 1e-6 && Math.abs(v * H - y - 0.5) < 1e-6
+          ? [0.7, 0.7, 0.7, 0.7] : [0, 0, 0, 0],
+      });
+      if (result.handled && result.color.every(c => Math.abs(c - 0.74) < 1e-6)) mixed++;
+    }
+    check(`all 16 slots blend sky history through a one-pixel gap at ${W}×${H}`, mixed === 16, mixed);
   }
 
   // 3B. Sub-4px narrow hilltop / spire / tree branch (2 px wide at 280 m) surrounded by 2400 m clouds:
@@ -559,7 +686,7 @@ console.log("-- T3 CPU model: hbEdgeResolve across hilltops, spires & odd viewpo
         jitterOffset: [sx + 0.5 - 2, sy + 0.5 - 2],
         uvScale: [1, 1],
         sampleRawDepthAtUv: rawDepthAtUv,
-        samplePrevSkyAtUv: () => true,
+        samplePrevClassAtUv: () => 3,
         colorFetch: () => [0.9, 0.92, 0.95, 0.96],
         dvFetch: () => [2400, 0, 0],
         colorBilinear: () => [0.9, 0.92, 0.95, 0.96],
@@ -587,7 +714,7 @@ console.log("-- T3 CPU model: hbEdgeResolve across hilltops, spires & odd viewpo
           ? encodeRawDepth(terrainViewDist, false, true) // test LogDepth path too!
           : encodeRawDepth(Infinity, false, true);
       },
-      samplePrevSkyAtUv: () => true,
+      samplePrevClassAtUv: () => 3,
       colorFetch: () => [0.72, 0.75, 0.80, 0.85],
       dvFetch: () => [1100.0, 0, 0], // foreground low cloud at 1100 m
       colorBilinear: () => [0.72, 0.75, 0.80, 0.85],
@@ -624,7 +751,7 @@ console.log("-- T3 CPU model: hbEdgeResolve across hilltops, spires & odd viewpo
         const py = clampI(Math.floor(v * H), 0, H - 1);
         return encodeRawDepth(py <= 38 ? 320.0 : Infinity, true, false);
       },
-      samplePrevSkyAtUv: (_u, v) => Math.floor(v * H) > 38,
+      samplePrevClassAtUv: (_u, v) => Math.floor(v * H) > 38 ? 3 : 0,
       // Simulate non-div-4 ray mismatch where lowResCoord (12, 9) marched a sky cloud 1.5 px above crest:
       colorFetch: (_lx, ly) => (ly >= 9 ? [0.9, 0.92, 0.96, 1.0] : [0, 0, 0, 0]),
       dvFetch: (_lx, ly) => (ly >= 9 ? [2100.0, 0, 0] : [320.0, 0, 0]),
@@ -792,9 +919,20 @@ console.log("-- T6 live CloudsEffect / CloudsMaterial / AerialPerspectiveEffect 
   cp.setDepthTexture(dummyDepth, 0);
   const handle = installCloudEdgeResolve(effect, THREE);
   check("installCloudEdgeResolve succeeds on a real CloudsEffect instance", !!handle);
+  check("the running march and resolve use the same depth cutoff and spare motion channel",
+    handle?.stats().packedTaps === true && cm.defines.HB_CLOUD_TAPS === 1 && rm.defines.HB_CLOUD_TAPS === 1 &&
+    cm.uniforms.hbCloseDepth === rm.uniforms.hbCloseDepth &&
+    cp.currentRenderTarget.depthVelocity.format === THREE.RGBAFormat &&
+    cp.currentRenderTarget.depthVelocity.type === THREE.HalfFloatType);
+  check("blank foreground still reprojects shafts and skips colour history",
+    rm.fragmentShader.includes("if (!activeMarch && !selfSky && other < 0.5)") &&
+    rm.fragmentShader.includes("hbPreviousClass(prevUv) == selfClass) {\n      shadowUv = prevUv;\n    }\n    return true;"));
+  check("only distant taps in a distant view share the centre class",
+    rm.fragmentShader.includes("bool distant = hbCameraFar > 12000.0 && selfRayDist > 7500.0;") &&
+    rm.fragmentShader.includes("tapClass[i] = distant && (code & 8) != 0 ? selfClass : (code & 3);"));
   check("real resolveMaterial compiled source has hbEdgeResolve BEFORE if (currentFrame)",
-    rm.fragmentShader.indexOf("if (hbEdgeResolve(lowResCoord, depthVelocity, hbColor))") > 0 &&
-    rm.fragmentShader.indexOf("if (currentFrame)") > rm.fragmentShader.indexOf("if (hbEdgeResolve(lowResCoord, depthVelocity, hbColor))"));
+    rm.fragmentShader.indexOf("if (hbEdgeResolve(lowResCoord, depthVelocity, hbColor, hbShadowUv))") > 0 &&
+    rm.fragmentShader.indexOf("if (currentFrame)") > rm.fragmentShader.indexOf("if (hbEdgeResolve(lowResCoord, depthVelocity, hbColor, hbShadowUv))"));
 
   // 4. Verify real AerialPerspectiveEffect fragmentShader carries our depth-first + sub-cloud guard
   const aerial = new AerialPerspectiveEffect(cam);

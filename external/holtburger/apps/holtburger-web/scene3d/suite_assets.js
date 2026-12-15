@@ -8,7 +8,7 @@
 // pre-Phase-4 (off-trace L-OFF: stats().fetchCount === 0, cacheSize === 0).
 //
 // Mirrors scene3d/audio/baked_ambient_source.js, re-keyed (did,type). The fetch engine is
-// the wasm `mod suite_fetch` (init_suite_base_url + fetch_suite_artifact(did,type) →
+// the wasm `mod suite_fetch` (init_suite_base_url + fetch_suite_artifact(did,type,false) →
 // Uint8Array); the per-type DECODE lives in JS via a registry, so Phase-5 texture channels
 // add a decoder, not a fetch path. Tests inject `fetchImpl` instead of the wasm.
 
@@ -86,6 +86,8 @@ export class SuiteAssetSource {
     this._fetchImpl = opts.fetchImpl || null;
     this._queue = opts.queue && typeof opts.queue.admit === "function" ? opts.queue : null;
     this._join = opts.join !== undefined ? !!opts.join : texchanJoinEnabled();
+    // We retain both hits and misses. Pass cache_response=false to the
+    // transport on both paths so Wasm can release the encoded payload.
     this._cache = new Map();   // "type:0xDID" -> decoded | null(absent)
     this._inflight = new Set();
     // Promise-per-key for `getByKeyAsync` (2026-08-12). Separate from
@@ -115,7 +117,7 @@ export class SuiteAssetSource {
     const bytesP = this._fetchImpl
       ? Promise.resolve(this._fetchImpl(did, type))
       : (this._wasm && typeof this._wasm.fetch_suite_artifact === "function"
-          ? (ensureSuiteInit(this._wasm), Promise.resolve(this._wasm.fetch_suite_artifact(did, type)))
+          ? (ensureSuiteInit(this._wasm), Promise.resolve(this._wasm.fetch_suite_artifact(did, type, false)))
           : Promise.resolve(null));
     bytesP.then((bytes) => {
       if (!bytes || bytes.length === 0) { this._cache.set(k, null); this.absent += 1; return; } // absent == off/default
@@ -189,7 +191,7 @@ export class SuiteAssetSource {
     const fetchNow = () => (this._fetchImpl
       ? Promise.resolve(this._fetchImpl(key, type))
       : (this._wasm && typeof this._wasm.fetch_suite_artifact_by_key === "function"
-          ? (ensureSuiteInit(this._wasm), Promise.resolve(this._wasm.fetch_suite_artifact_by_key(key, type)))
+          ? (ensureSuiteInit(this._wasm), Promise.resolve(this._wasm.fetch_suite_artifact_by_key(key, type, false)))
           : Promise.resolve(null)));
     // `?interiorHold` (2026-10-09): texchan sidecars (roughness/AO planes,
     // applied after the material is built) wait while an indoor player's

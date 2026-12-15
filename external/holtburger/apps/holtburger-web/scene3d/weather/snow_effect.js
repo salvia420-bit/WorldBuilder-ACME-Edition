@@ -12,6 +12,7 @@
 //   - Smooth 0.35s doorway fade when entering/exiting indoor EnvCells
 
 import * as THREE from 'three';
+import { advanceDrift, PRECIPITATION_FALL_GLSL } from './precipitation_motion.js';
 import { TERRAIN_FX_LIGHT_UNIFORMS } from '../vfx/fx_lights.js';
 
 export const SNOW_PRESET_COUNTS = Object.freeze({
@@ -64,6 +65,8 @@ varying float vBokeh;
 varying float vGlint;
 varying vec3 vLanternRgb;
 
+${PRECIPITATION_FALL_GLSL}
+
 void main() {
   vUv = position.xy * 2.0;
   vLayer = aFlake.x;
@@ -89,7 +92,7 @@ void main() {
   float spin = aFlake.w;
 
   // Terminal fall speed scales with flake size & blizzard gustiness (0.85 .. 2.25 m/s)
-  float fallSpeed = (0.88 + 0.72 * aFlake.y) * (1.0 + 0.32 * uGustStrength);
+  float fallSpeed = 0.88 + 0.72 * aFlake.y;
 
   // Coherent spatial wind + gust corridor wave
   float wMag = length(uWind.xz);
@@ -97,10 +100,10 @@ void main() {
   vec2 wPerp = vec2(-wDir.y, wDir.x);
 
   vec3 baseAnchor = aSeed.xyz * box;
-  float corridorPhase = dot(baseAnchor.xz, wDir) * 0.075 - uTime * (1.25 + 0.85 * uGustStrength);
+  float corridorPhase = dot(baseAnchor.xz, wDir) * 0.075 - uTime * 1.6;
   float crossPhase = dot(baseAnchor.xz, wPerp) * 0.11 - uTime * 0.85;
-  float gustWave = 0.78 + (0.28 + 0.34 * uGustStrength) * sin(corridorPhase)
-                        + 0.16 * uGustStrength * cos(crossPhase + phase);
+  float gustOffset = (0.28 + 0.34 * uGustStrength) * cos(corridorPhase) / 1.6
+                   - 0.16 * uGustStrength * sin(crossPhase + phase) / 0.85;
 
   // Individual 3D helical flutter + cross-wind eddy swirl
   float flutterFreq = 1.35 + 0.65 * fract(phase * 0.37);
@@ -111,11 +114,9 @@ void main() {
     cos(uTime * flutterFreq * 0.86 + phase * 1.13) * flutterAmp + wPerp.y * sin(crossPhase) * 0.45 * uGustStrength
   );
 
-  vec3 simPos = baseAnchor + vec3(
-    uWind.x * uTime * gustWave,
-    -fallSpeed * uTime,
-    uWind.z * uTime * gustWave
-  ) + flutter;
+  vec3 simPos = baseAnchor + flutter;
+  simPos.xz += uDrift.xz + uWind.xz * gustOffset;
+  simPos.y -= fallDistance(fallSpeed, heightSpan);
 
   // Camera-centred toroidal wrap in eye-relative world offsets (immune to large-coord fp32 jitter)
   vec3 boxOrigin = uCamPos - vec3(radius, heightSpan * 0.42, radius);
@@ -287,6 +288,7 @@ export class SnowEffect {
       uIndoorFade: { value: 1 },
       uCamPos: { value: new THREE.Vector3() },
       uWind: { value: new THREE.Vector3(1.2, 0, 0.8) },
+      uDrift: { value: new THREE.Vector3() },
       uGustStrength: { value: 0.2 },
       uViewH: { value: 1080 },
       uSnowAmbient: { value: new THREE.Vector3(0.84, 0.88, 0.95) },
@@ -442,6 +444,9 @@ export class SnowEffect {
       ? 0.78 / Math.min(20, exp)
       : 0.78;
 
+    advanceDrift(this.uniforms.uDrift.value, this.uniforms.uWind.value, stepDt, true, this.uniforms.uGustStrength.value);
+    // aSeed.w increases monotonically. The GPU tests the final jittered rank.
+    this.geometry.instanceCount = Math.ceil(this._density * this.maxInstances);
     this.uniforms.uDensity.value = this._density;
     this.uniforms.uIndoorFade.value = this._indoorFade;
     this.mesh.visible = this._density > 0.002 && this._indoorFade > 0.002;

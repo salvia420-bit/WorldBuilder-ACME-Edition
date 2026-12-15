@@ -205,6 +205,14 @@ for (const fx of [false, true]) {
     `${opacities.size} distinct`);
   check(`${tag}: precondition — lazy slot growth happened`, lE._createdSlots > 9, `slots ${lE._createdSlots}`);
   check(`${tag}: instance buffers identical across 30 ticks`, mismatches.length === 0, mismatches.slice(0, 4).join("; "));
+  const source = carrier.mgr.particleTable.get(carrier.idAdd).parts.find(Boolean).matrix;
+  check(`${tag}: slot writer stays local to the detached mesh`, source.toArray !== THREE.Matrix4.prototype.toArray);
+  const dst = new Float32Array(48).fill(-7), expected = dst.slice();
+  THREE.Matrix4.prototype.toArray.call(source, expected, 16);
+  check(`${tag}: offset matrix copy matches three, including the adjacent slots`,
+    source.toArray(dst, 16) === dst && Buffer.from(dst.buffer).equals(Buffer.from(expected.buffer)));
+  check(`${tag}: ordinary arrays retain full precision`,
+    source.toArray().every((v, i) => Object.is(v, source.elements[i])));
   if (fx) {
     const anyFx = Object.values(legacySnaps[29]).some((s) => s.fx);
     check(`${tag}: precondition — the buckets really are FX buckets`, anyFx);

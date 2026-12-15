@@ -120,6 +120,7 @@ import {
 } from "./scene3d/terrain_families.js";
 // The 2026-10-24 exports, read off the NAMESPACE so this suite still links
 // against a pre-fix module and the R14 regressions fail on their merits there.
+import { terrainCloudReceiver, publishTerrainCloud } from "./scene3d/terrain_shared_glsl.js";
 import * as ROCK_MODULE from "./scene3d/terrain_rock.js";
 import { instanceCountFor } from "./scene3d/terrain_scatter.js";
 import { writeWindVector } from "./scene3d/vfx/weather_inputs.js";
@@ -1080,8 +1081,9 @@ console.log("\n-- R13 the live family, headless and with THREE -----------------
   // With real THREE: the meshes, the shadow rule and the clock binding.
   const globals = { uTime: { value: 7 }, uWindDir: { value: { x: 1, y: 0 } } };
   const parent = new THREE.Object3D();
+  const scene3d = {};
   const f = createPebbleField({
-    THREE, parent, globals, oracle: fakeOracle(() => 0), count: 64, radiusM: 16,
+    scene3d, THREE, parent, globals, oracle: fakeOracle(() => 0), count: 64, radiusM: 16,
   });
   check("THREE: the pebble field built an InstancedMesh", !!f.mesh && f.mesh.isInstancedMesh);
   check("THREE: castShadow === false (§5.7 — added geometry is paid twice)",
@@ -1094,9 +1096,40 @@ console.log("\n-- R13 the live family, headless and with THREE -----------------
     f.material.uniforms.uTime === globals.uTime && f.ownsClock === false);
   check("THREE: the pool published its LIVE centre into the material's bag",
     f.material.uniforms.uScatterCenter === f.pool.uniforms.uScatterCenter);
-  check("THREE: the geometry is the faceted octahedron (8 tris, non-indexed)",
-    f.geometry.getAttribute("position").count === 24 && f.geometry.index === null
-    && f.geometry.getAttribute("normal").count === 24);
+  const position = f.geometry.getAttribute("position");
+  const normal = f.geometry.getAttribute("normal");
+  const indices = f.geometry.index?.array ?? [];
+  check("THREE: one indexed stone shares fewer vertices than the old 8 flat faces",
+    position.count === normal.count && position.count < 24 && indices.length > 0);
+  const p = Array.from({ length: position.count }, (_, i) =>
+    new THREE.Vector3().fromBufferAttribute(position, i));
+  const edges = new Map();
+  let closed = indices.length % 3 === 0;
+  let convex = true;
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = p[indices[i]];
+    const b = p[indices[i + 1]];
+    const c = p[indices[i + 2]];
+    const face = new THREE.Vector3().crossVectors(b.clone().sub(a), c.clone().sub(a));
+    if (face.dot(a) <= 0 || p.some((pt) => face.dot(pt.clone().sub(a)) > 1e-6)) convex = false;
+    for (let j = 0; j < 3; j++) {
+      const x = indices[i + j];
+      const y = indices[i + ((j + 1) % 3)];
+      const key = x * p.length + y;
+      if (edges.has(key) || x === y) closed = false;
+      edges.set(key, y * p.length + x);
+    }
+  }
+  check("THREE: convex with faces wound outwards", convex && indices.length > 0);
+  check("THREE: edges pair in opposite directions with no holes or duplicate triangles",
+    closed && edges.size > 0 && Array.from(edges.values()).every((key) => edges.has(key)));
+  check("THREE: dimensions are full widths, extent on every axis is [-0.5, 0.5]",
+    ["x", "y", "z"].every((axis) =>
+      Math.min(...p.map((v) => v[axis])) === -0.5 && Math.max(...p.map((v) => v[axis])) === 0.5));
+  check("THREE: unit length normals point away from the centre", p.every((point, i) => {
+    const n = new THREE.Vector3().fromBufferAttribute(normal, i);
+    return Math.abs(n.length() - 1) < 1e-6 && n.dot(point) > 0;
+  }));
   check("THREE: every schema attribute reached the geometry as an instanced attribute",
     ROCK_PEBBLE_SCHEMA.every((a) => {
       const at = f.geometry.getAttribute(a.name);
@@ -1107,6 +1140,29 @@ console.log("\n-- R13 the live family, headless and with THREE -----------------
     dirHeading: 10, dirPitch: 20, dirBright: 0.5,
     dirColorArgb: 0xffffffff, ambColorArgb: 0xffffffff, ambBright: 0.3,
   });
+  const matrices = f.mesh.instanceMatrix.array;
+  let grounded = 0;
+  for (let i = 0; i < f.mesh.count; i++) {
+    if (matrices[i * 16]) {
+      if (matrices[i * 16 + 14] !== 10) grounded = -Infinity;
+      grounded++;
+    }
+  }
+  check("THREE: every live instance stays on the sampled ground through the fade", grounded > 0);
+  check("THREE: sink fraction uses half the full height",
+    f.uniforms.uRockSink.value === 0.5 * ROCK_TUNING.pebbleSinkFraction
+    && ROCK_PEBBLE_VERTEX_GLSL.includes("s.z * uRockSink"));
+  const clouds = terrainCloudReceiver(scene3d);
+  const cloudMap = new THREE.DataArrayTexture();
+  publishTerrainCloud(scene3d, cloudMap, [new THREE.Matrix4()], 1.5);
+  check("THREE: follow the live terrain cloud texture, transforms and strength",
+    Object.keys(clouds).every((key) => f.material.uniforms[key] === clouds[key])
+    && f.uniforms.uCloudShadowMap.value === cloudMap && f.uniforms.uCloudShadowEnabled.value === 1
+    && f.uniforms.uCloudShadowStrength.value === 1.5);
+  publishTerrainCloud(scene3d, null);
+  check("THREE: disabling clouds unbinds the texture", f.uniforms.uCloudShadowMap.value === null
+    && f.uniforms.uCloudShadowEnabled.value === 0);
+  cloudMap.dispose();
   check("THREE: the adopted clock is NOT overwritten by the field",
     globals.uTime.value === 7);
   check("THREE: the sun uniform was pushed as a Vector3",

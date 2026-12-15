@@ -713,6 +713,53 @@ export class PortReservationGrid {
   }
 }
 
+// The tractor pose is neither the mount nor the container centre. Use
+// explicitly AC (+Y north, heading clockwise) coordinates for all handoffs.
+export function shuttleDeckCenter(state) {
+  const offset = SHUTTLE_SPECS.cargoCenterY;
+  return {
+    x: state.x + Math.sin(state.heading) * offset,
+    y: state.y + Math.cos(state.heading) * offset,
+  };
+}
+
+export function shuttlePadPose(pad) {
+  const s = Math.sin(pad.heading), c = Math.cos(pad.heading);
+  return {
+    x: pad.pos[0] + c * SHUTTLE_SPECS.sideReachM - s * SHUTTLE_SPECS.cargoCenterY,
+    y: pad.pos[1] - s * SHUTTLE_SPECS.sideReachM - c * SHUTTLE_SPECS.cargoCenterY,
+    heading: pad.heading,
+  };
+}
+
+// Modify a fresh A* path, never the graph's shared node objects. Pull past
+// the pad entrance before backing down the final, parallel loading lane.
+export function stagePadApproach(path, state, pad) {
+  const end = shuttlePadPose(pad);
+  const last = path.length - 1;
+  if (last > 0) {
+    const entry = path[last - 1];
+    const eastbound = last === 1 ? Math.sin(state.heading) >= 0 : entry.x > path[last - 2].x;
+    const turn = { x: end.x + (eastbound ? 7 : -7), y: entry.y };
+    if (last === 1) path.splice(last, 0, turn);
+    else path[last - 1] = turn;
+  }
+  path[path.length - 1] = end;
+}
+
+// Normalised travel from deck (0) to pad (1). Run backwards for loading.
+// Do not lower the load until its entire width has cleared the chassis.
+export function sampleSideLift(progress, out = {}) {
+  const ease = (lo, hi) => {
+    const t = clamp((progress - lo) / (hi - lo), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  out.x = -SHUTTLE_SPECS.sideReachM * ease(0.25, 0.63);
+  out.z = SHUTTLE_SPECS.deckZ + 0.55 * ease(0.10, 0.25) - (SHUTTLE_SPECS.deckZ + 0.55) * ease(0.63, 0.90);
+  out.support = ease(0, 0.10) * (1 - ease(0.90, 1));
+  return out;
+}
+
 export function createShuttleState(opts = {}) {
   const origin = Array.isArray(opts.origin) ? opts.origin : PORT_ORIGIN;
   const x = finiteOr(opts.x, origin[0]);
@@ -731,6 +778,8 @@ export function createShuttleState(opts = {}) {
     steerAngle: 0.0,
     wheelSpin: 0.0,
     cargo: opts.cargo || null,
+    sideLift: null,
+    reversing: false,
     status: "IDLE",
     origin: [origin[0], origin[1], origin[2]],
   };
@@ -746,6 +795,7 @@ export function stepShuttle(state, waypoints, dt = 1 / 30, opts = {}) {
   const grid = opts.reservationGrid || null;
 
   if (!Array.isArray(waypoints) || waypoints.length === 0) {
+    state.reversing = false;
     state.speed = moveToward(state.speed, 0.0, SHUTTLE_SPECS.decelMps2 * stepDt);
     state.steerAngle = moveToward(state.steerAngle, 0.0, 2.5 * stepDt);
     state.z = quayRampZ(state.y, origin);
@@ -761,8 +811,9 @@ export function stepShuttle(state, waypoints, dt = 1 / 30, opts = {}) {
   let dy = target.y - state.y;
   let dist = Math.hypot(dx, dy);
 
-  const tol = idx === waypoints.length - 1 ? finiteOr(opts.goalTolM, 0.6) : 2.5;
-  while (dist <= tol && idx < waypoints.length - 1) {
+  const last = waypoints.length - 1;
+  const goalTol = finiteOr(opts.goalTolM, 0.6);
+  while (idx < last && dist <= (opts.reverseFinal && idx === last - 1 ? 0.65 : 2.5)) {
     idx++;
     target = waypoints[idx];
     dx = target.x - state.x;
@@ -770,37 +821,50 @@ export function stepShuttle(state, waypoints, dt = 1 / 30, opts = {}) {
     dist = Math.hypot(dx, dy);
   }
 
-  if (idx === waypoints.length - 1 && dist <= finiteOr(opts.goalTolM, 0.6)) {
+  const reverse = !!opts.reverseFinal && idx === last;
+  if (idx === last && dist <= goalTol) {
     state.x = target.x;
     state.y = target.y;
     state.speed = 0.0;
+    state.reversing = false;
     state.steerAngle = 0.0;
-    if (Number.isFinite(opts.finalHeading)) {
-      state.heading = wrapHeading(state.heading + clamp(angleDiff(opts.finalHeading, state.heading), -2.0 * stepDt, 2.0 * stepDt));
-    }
+    // Keep the job active until the chassis is parallel with the
+    // container. Resolving on the first frame left it broadside.
+    const turn = Number.isFinite(opts.finalHeading) ? angleDiff(opts.finalHeading, state.heading) : 0;
+    const aligned = Math.abs(turn) <= 2.0 * stepDt;
+    state.heading = wrapHeading(state.heading + clamp(turn, -2.0 * stepDt, 2.0 * stepDt));
     state.z = quayRampZ(state.y, origin);
     state.pitch = quayRampPitch(state.y, state.heading, origin);
-    state.status = "ARRIVED";
+    state.status = aligned ? "ARRIVED" : "ALIGNING";
     if (grid) grid.updateAgent(state.id, state.x, state.y, state.heading, 0.0);
-    return { arrived: true, waypointIndex: idx };
+    return { arrived: aligned, waypointIndex: idx };
   }
 
-  const desiredHeading = wrapHeading(Math.atan2(dx, dy));
+  if (state.reversing !== reverse) {
+    // Finish braking before changing gear. Follow the last leg with the
+    // trailer leading so the cab faces out of the pad at pickup.
+    state.speed = 0;
+    state.steerAngle = 0;
+    state.reversing = reverse;
+  }
+  const direction = reverse ? -1 : 1;
+  const desiredHeading = wrapHeading(Math.atan2(dx, dy) + (reverse ? Math.PI : 0));
   const hErr = angleDiff(desiredHeading, state.heading);
-  const steerCmd = clamp(hErr * 1.4, -SHUTTLE_SPECS.maxSteerRad, SHUTTLE_SPECS.maxSteerRad);
+  const steerCmd = clamp(direction * hErr * 1.4, -SHUTTLE_SPECS.maxSteerRad, SHUTTLE_SPECS.maxSteerRad);
   state.steerAngle = moveToward(state.steerAngle, steerCmd, 3.0 * stepDt);
 
   const onRamp = Math.abs(quayRampPitch(state.y, state.heading, origin)) > 0.01;
   let vMax = state.cargo ? SHUTTLE_SPECS.vMaxLoadedMps : SHUTTLE_SPECS.vMaxEmptyMps;
   if (onRamp) vMax = Math.min(vMax, SHUTTLE_SPECS.vRampMps);
-  if (idx === waypoints.length - 1 && dist < 10.0) {
+  if (reverse) vMax = Math.min(vMax, SHUTTLE_SPECS.vReverseMps);
+  if ((idx === last || (opts.reverseFinal && idx === last - 1)) && dist < 10.0) {
     vMax = Math.min(vMax, Math.max(SHUTTLE_SPECS.vDockingMps, dist * 0.5));
   }
   if (Math.abs(hErr) > 0.65) {
     vMax = Math.min(vMax, 2.4);
   }
   if (grid) {
-    const sf = grid.speedFactorFor(state.id, state.x, state.y, state.heading);
+    const sf = grid.speedFactorFor(state.id, state.x, state.y, state.heading + (reverse ? Math.PI : 0));
     vMax *= sf;
   }
 
@@ -808,14 +872,14 @@ export function stepShuttle(state, waypoints, dt = 1 / 30, opts = {}) {
   state.speed = moveToward(state.speed, vMax, rate * stepDt);
 
   // Turn rate: bicycle kinematics + low-speed pivot assist for tight yard corners
-  const yawRate = (state.speed / SHUTTLE_SPECS.wheelbaseM) * Math.tan(state.steerAngle);
+  const yawRate = (direction * state.speed / SHUTTLE_SPECS.wheelbaseM) * Math.tan(state.steerAngle);
   const clampedYaw = clamp(yawRate, -1.6, 1.6);
   state.heading = wrapHeading(state.heading + clampedYaw * stepDt);
   // Prevent overshoot on tight corners when nearly aligned
-  const stepDist = Math.min(dist, state.speed * stepDt);
+  const stepDist = direction * Math.min(dist, state.speed * stepDt);
   state.x += Math.sin(state.heading) * stepDist;
   state.y += Math.cos(state.heading) * stepDist;
-  state.wheelSpin = (state.wheelSpin + stepDist / SHUTTLE_SPECS.wheelRadiusM) % TAU;
+  state.wheelSpin = wrapHeading(state.wheelSpin + stepDist / SHUTTLE_SPECS.wheelRadiusM);
   state.z = quayRampZ(state.y, origin);
   state.pitch = quayRampPitch(state.y, state.heading, origin);
   state.status = state.speed < 0.05 && vMax < 0.05 ? "YIELDING" : "TRANSIT";
@@ -834,6 +898,10 @@ export function createYardStackStore(origin = PORT_ORIGIN) {
   const oz = finiteOr(origin[2], PORT_ORIGIN[2]);
   const storeOrigin = [ox, oy, oz];
   const entries = new Map(); // key = `${blockId}:${brt}` -> entry
+  const identifiers = new Set();
+  // A box hanging from a crane leaves the rendered stacks. Keep its
+  // footprint and supports reserved until handoff or rollback.
+  const lifted = new Map();
   let nextSerial = 200001;
 
   function keyOf(blockId, bay, row, tier) {
@@ -848,25 +916,46 @@ export function createYardStackStore(origin = PORT_ORIGIN) {
     const block = YARD_BLOCK_SPECS[blockId];
     if (!block || tier >= block.maxTiers) return false;
     const aboveT = tier + 1;
-    if (entries.has(keyOf(blockId, bay, row, aboveT))) return true;
+    const occupied = b => {
+      const key = keyOf(blockId, b, row, aboveT);
+      return entries.has(key) || lifted.has(key);
+    };
+    if (occupied(bay)) return true;
     if (isEvenBay(bay)) {
       const [oW, oE] = yardOddPairForEvenBay(bay);
-      return entries.has(keyOf(blockId, oW, row, aboveT)) || entries.has(keyOf(blockId, oE, row, aboveT));
+      return occupied(oW) || occupied(oE);
     }
     const parentEven = yardEvenBayForOddBay(bay);
-    return entries.has(keyOf(blockId, parentEven, row, aboveT));
+    return occupied(parentEven);
+  }
+
+  function checkPlacement(blockId, bay, row, tier, kindOrWcid, bic) {
+    if (bic && identifiers.has(bic)) return { ok: false, reason: `Container ${bic} already in yard or in transit` };
+    const check = validateYardPlacement(blockId, bay, row, tier, kindOrWcid, entries);
+    if (check.ok && lifted.size) {
+      for (const e of lifted.values()) {
+        if (blockId !== e.blockId || tier !== e.tier || row !== e.row) continue;
+        if (bay === e.bay || yardEvenBayForOddBay(bay) === e.bay || yardEvenBayForOddBay(e.bay) === bay) {
+          return { ok: false, reason: `Yard slot ${e.key} reserved by crane` };
+        }
+      }
+    }
+    return check;
   }
 
   function place(blockId, bay, row, tier, containerMeta = {}) {
     const kindOrWcid = containerMeta.wcid ?? containerMeta.kind ?? containerMeta.containerKind ?? (isEvenBay(bay) ? "40ft" : "20ft");
-    const check = validateYardPlacement(blockId, bay, row, tier, kindOrWcid, entries);
+    const check = checkPlacement(blockId, bay, row, tier, kindOrWcid, containerMeta.bic);
     if (!check.ok) return { ok: false, reason: check.reason, entry: null };
 
     const pose = computeYardSlotWorldPose(blockId, bay, row, tier, check.spec.wcid, stackLookup(blockId), storeOrigin);
     const liveryId = Number.isInteger(containerMeta.liveryId)
       ? ((containerMeta.liveryId % PORT_LIVERY_KEYS.length) + PORT_LIVERY_KEYS.length) % PORT_LIVERY_KEYS.length
       : (nextSerial % PORT_LIVERY_KEYS.length);
-    const bic = containerMeta.bic || formatIso6346Bic(nextSerial++);
+    let bic = containerMeta.bic;
+    if (!bic) {
+      do { bic = formatIso6346Bic(nextSerial++); } while (identifiers.has(bic));
+    }
     const key = keyOf(blockId, bay, row, tier);
 
     const entry = {
@@ -892,9 +981,11 @@ export function createYardStackStore(origin = PORT_ORIGIN) {
       liveryId,
       bic,
       reefer: Boolean(containerMeta.reefer ?? YARD_BLOCK_SPECS[blockId]?.reefer),
+      weightTonnes: containerMeta.weightTonnes,
       slots: Array.isArray(containerMeta.slots) ? containerMeta.slots : [],
     };
     entries.set(key, entry);
+    identifiers.add(entry.bic);
     return { ok: true, entry, reason: null };
   }
 
@@ -906,7 +997,24 @@ export function createYardStackStore(origin = PORT_ORIGIN) {
       return { ok: false, reason: `Cannot remove ${key}: container stacked above on tier ${tier + 1}`, entry: null };
     }
     entries.delete(key);
+    identifiers.delete(entry.bic);
     return { ok: true, entry, reason: null };
+  }
+
+  function lift(entry) {
+    if (!entry || entries.get(entry.key) !== entry) throw new Error("Yard cargo changed before lift");
+    const res = remove(entry.blockId, entry.bay, entry.row, entry.tier);
+    if (!res.ok) throw new Error(res.reason);
+    lifted.set(entry.key, entry);
+    identifiers.add(entry.bic);
+  }
+
+  function finishLift(entry, restore = false) {
+    if (!entry || lifted.get(entry.key) !== entry) return false;
+    lifted.delete(entry.key);
+    if (restore) entries.set(entry.key, entry);
+    else identifiers.delete(entry.bic);
+    return true;
   }
 
   function get(blockId, bay, row, tier) {
@@ -925,7 +1033,7 @@ export function createYardStackStore(origin = PORT_ORIGIN) {
         for (let k = 0; k < block.evenBayCount; k++) {
           const bays = is20 ? [4 * k + 1, 4 * k + 3] : [(k + 1) * 2];
           for (const bay of bays) {
-            const v = validateYardPlacement(blockId, bay, row, tier, spec.wcid, entries);
+            const v = checkPlacement(blockId, bay, row, tier, spec.wcid);
             if (v.ok) {
               const pose = computeYardSlotWorldPose(blockId, bay, row, tier, spec.wcid, stackLookup(blockId), storeOrigin);
               return { blockId, bay, row, tier, brt: v.brt, pose };
@@ -958,11 +1066,16 @@ export function createYardStackStore(origin = PORT_ORIGIN) {
 
   function clear() {
     entries.clear();
+    lifted.clear();
+    identifiers.clear();
   }
 
   return {
+    checkPlacement,
     place,
     remove,
+    lift,
+    finishLift,
     get,
     hasContainerAbove,
     findFreeSlot,

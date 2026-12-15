@@ -164,10 +164,8 @@ fn walk_texture<S: ResourceSource + ?Sized>(
 /// Header layout: `[u32 id][u32 flags][smart_vec u32 surfaces]`.
 /// Stops after the surface list — the rest of the record (vertex
 /// array, polygons, BSP) is irrelevant to the boot-pack walk and
-/// is the source of failures in the full GfxObj parser. Mirrors
-/// the wasm-side `read_gfx_obj_surfaces` in
-/// `apps/holtburger-web/src/lib.rs`; both lifted from this same
-/// minimal-byte-parsing observation.
+/// is the source of failures in the full GfxObj parser. The browser
+/// also uses this reader when discovering animation dependencies.
 pub fn read_gfx_obj_surfaces(bytes: &[u8]) -> Option<Vec<u32>> {
     if bytes.len() < 9 {
         return None;

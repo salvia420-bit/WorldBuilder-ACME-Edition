@@ -21,6 +21,11 @@ const require = createRequire(import.meta.url);
 let failed = 0, passed = 0;
 const check = (n, ok, d) => { console.log(`  [${ok?"OK":"FAIL"}] ${n}${d?" — "+d:""}`); ok?passed++:failed++; };
 
+function placementInGroup(batch, id, out) {
+  batch.getMatrixAt(id, out);
+  return out.premultiply(batch.matrix);
+}
+
 function locateThree() {
   if (process.env.THREE_PATH && existsSync(process.env.THREE_PATH)) return process.env.THREE_PATH;
   try { return require.resolve("three"); } catch (_) { return null; }
@@ -55,8 +60,8 @@ const M = factory(THREE, batchedMaterialFor, holdBatchedMaterial, releaseBatched
 M.__setStaticEarlyOutForTest(false);
 
 // ---- mock singleton nodes (mirrors test_static_batch.mjs) ----
-// Statics singleton geometries are NON-indexed {position, uv, normal} (adapter.js
-// meshToGeometryGroups) — model that exactly.
+// Flat {position, uv, normal} fixture. The mixed-layout case below also
+// exercises indexed statics arriving in the same material group.
 function triGeom(tris = 1) {
   const g = new THREE.BufferGeometry();
   const pos = new Float32Array(tris * 9);
@@ -135,10 +140,10 @@ check("6: surf-B bucket holds 3 instances over 3 geometries",
 check("7: three.js instanceCount agrees (5 + 3)",
   bmA && bmB && bmA.instanceCount === 5 && bmB.instanceCount === 3,
   `A=${bmA && bmA.instanceCount} B=${bmB && bmB.instanceCount}`);
-// matrices carried: surf-A instance 0 at x=0, instance 4 at x=4
+// Compare each placement in the parent group after the region transform.
 {
   const m0 = new THREE.Matrix4(), m4 = new THREE.Matrix4();
-  bmA.getMatrixAt(0, m0); bmA.getMatrixAt(4, m4);
+  placementInGroup(bmA, 0, m0); placementInGroup(bmA, 4, m4);
   check("8: per-instance matrices carried (x=0 .. x=4)",
     Math.abs(m0.elements[12] - 0) < 1e-6 && Math.abs(m4.elements[12] - 4) < 1e-6,
     `x0=${m0.elements[12]}, x4=${m4.elements[12]}`);
@@ -189,7 +194,7 @@ check("14: LB2 survivor matrices intact (x=100..103)", (() => {
   const mtmp = new THREE.Matrix4();
   const info = bmA._instanceInfo;
   for (let i = 0; i < info.length; i++) {
-    if (info[i] && info[i].active) { bmA.getMatrixAt(i, mtmp); xs.push(Math.round(mtmp.elements[12])); }
+    if (info[i] && info[i].active) { placementInGroup(bmA, i, mtmp); xs.push(Math.round(mtmp.elements[12])); }
   }
   xs.sort((a, b) => a - b);
   return xs.length === 4 && xs[0] === 100 && xs[3] === 103;
@@ -232,7 +237,7 @@ check("18: survivors still render-valid after optimize (instanceCount 4, matrice
   const info = bmA._instanceInfo;
   const xs = [];
   for (let i = 0; i < info.length; i++) {
-    if (info[i] && info[i].active) { bmA.getMatrixAt(i, mtmp); xs.push(Math.round(mtmp.elements[12])); }
+    if (info[i] && info[i].active) { placementInGroup(bmA, i, mtmp); xs.push(Math.round(mtmp.elements[12])); }
   }
   xs.sort((a, b) => a - b);
   return xs[0] === 100 && xs[3] === 103;
@@ -252,7 +257,7 @@ const loneOnly = [singleton(0x0F00, 1, LB1, triGeom(1), mockMat())];
 const r4 = M.consolidateStaticSingletonsCrossLb(loneOnly, scene3d, LB1);
 check("20: all-lone feed returns null (legacy per-LB fallback, no double-render)", r4 === null);
 
-// ===== 8. instance-capacity growth past _INIT_INST (512) =====
+// ===== 8. dense first feed above the speculative instance budget =====
 M.__resetStatBatchXForTest();
 {
   const s2 = { staticsGroup: new THREE.Group() };
@@ -431,7 +436,7 @@ for (const dedup of [false, true]) {
     const mtx = new THREE.Matrix4(), v = new THREE.Vector3();
     bm._instanceInfo.forEach((inst, i) => {
       if (!inst.active || !inst.visible) return;
-      bm.getMatrixAt(i, mtx); v.setFromMatrixPosition(mtx); xs.push(v.x);
+      placementInGroup(bm, i, mtx); v.setFromMatrixPosition(mtx); xs.push(v.x);
     });
     return xs.sort((a, b) => a - b).join(",");
   };
@@ -478,14 +483,15 @@ M.__setStatGeomDedupForTest(false);
   M.consolidateStaticSingletonsCrossLb(
     [singleton(0x08000101, 0, LBs, small, matS), singleton(0x08000101, 1, LBs, small, matS)], sc, LBs);
   const bmS = sc.staticsGroup.children[0];
-  check("S1: a 12-vert group gets the 1,024-vert floor, not 16,384",
-    bmS?.isBatchedMesh && bmS.userData.maxVerts === 1024 && bmS.geometry.attributes.position.count === 1024,
+  check("S1: a 12-vert group starts with 128 vertices and 64 matrices",
+    bmS?.isBatchedMesh && bmS.userData.maxVerts === 128 && bmS.geometry.attributes.position.count === 128 &&
+    bmS.maxInstanceCount === 64 && bmS._matricesTexture.image.data.length === 64 * 16,
     `maxVerts=${bmS?.userData.maxVerts} attr=${bmS?.geometry.attributes.position.count}`);
 
   // A later neighbour feed that outgrows the small first allocation still lands
   // every instance (the existing doubling growth path).
   const LBs2 = 0x4f4f0000 >>> 0; // (79,79) -> same 3x3 region (26,26)
-  const big = triGeom(700); // 2,100 verts > 1,024
+  const big = triGeom(700); // 2,100 verts > 128
   M.consolidateStaticSingletonsCrossLb(
     [singleton(0x08000101, 5, LBs2, big, matS), singleton(0x08000101, 6, LBs2, big, matS)], sc, LBs2);
   check("S2: a later feed grows the small bucket and all 4 instances land in it",
@@ -503,6 +509,119 @@ M.__setStatGeomDedupForTest(false);
   check("S3: an 18,000-vert first feed fits (clamped start, grown past 16,384)",
     bmL?.isBatchedMesh && bmL.userData.instances === 2 && bmL.userData.maxVerts > 16384,
     `inst=${bmL?.userData.instances} maxVerts=${bmL?.userData.maxVerts}`);
+}
+
+// A single index-heavy arrival should grow once and leave the old geometry,
+// matrix ids and parked visibility intact. All four blocks share one region.
+{
+  M.__resetStatBatchXForTest();
+  const sc = { staticsGroup: new THREE.Group() };
+  const mat = mockMat();
+  const [a, b, c, d] = [0x4e4e0000, 0x4e4f0000, 0x4f4e0000, 0x4f4f0000];
+  const tri = triGeom();
+  tri.setIndex([0, 1, 2]);
+  const make = (lb, n, x, g = tri) =>
+    Array.from({ length: n }, (_, j) => singleton(0x08000101, x + j, lb, g, mat));
+  const feed = (lb, nodes) => M.consolidateStaticSingletonsCrossLb(nodes, sc, lb);
+  feed(a, make(a, 2, 10));
+  const bm = sc.staticsGroup.children[0];
+  sc.staticsGroup.updateMatrixWorld(true);
+  M.parkStaticBatchXForLb(a);
+  const camera = new THREE.OrthographicCamera(-500, 500, 50, -50, 0.1, 50);
+  camera.position.z = 5;
+  camera.updateMatrixWorld();
+  const submit = () => bm.onBeforeRender({}, null, camera, bm.geometry, bm.material);
+  submit();
+  const originalMatrices = bm._matricesTexture;
+  const originalIds = bm._indirectTexture;
+  let geomResizes = 0, instResizes = 0;
+  const setGeom = bm.setGeometrySize.bind(bm), setInst = bm.setInstanceCount.bind(bm);
+  bm.setGeometrySize = (...args) => { geomResizes++; return setGeom(...args); };
+  bm.setInstanceCount = (...args) => { instResizes++; return setInst(...args); };
+  const indexed = triGeom();
+  indexed.setIndex(Array.from({ length: 2400 }, (_, i) => i % 3));
+  const incompatible = make(b, 2, 800, triGeom(1500).deleteAttribute("uv"));
+  const res = feed(b, [...make(b, 300, 100, indexed), ...incompatible]);
+  check("S4: index demand grows both buffers once, preserving triangle indices",
+    geomResizes === 1 && bm.geometry.index.count >= 2403 &&
+    bm.geometry.index.array[2] === 2 && bm.geometry.index.array[2402] === 5);
+  check("S5: a missing UV attribute reaches fallback without growing the batch",
+    res?.out.length === 2 && res.out.every((m, i) => m === incompatible[i]));
+  const matrix = new THREE.Matrix4();
+  placementInGroup(bm, 0, matrix);
+  check("S6: one resize for the whole feed keeps the parked placement and its transform",
+    instResizes === 1 && bm.instanceCount === 302 && bm.maxInstanceCount === 512 &&
+    matrix.elements[12] === 10 && !bm.getVisibleAt(0) && bm.getVisibleAt(301));
+  const cap = M.getStatBatchXStats().capacity;
+  check("S6a: capacity measures actual buffers including index bytes and texture padding",
+    cap.geometryResizes === 1 && cap.instanceResizes === 1 &&
+    cap.geometryBytes === bm.userData.maxVerts * (32 + 2 * 2) &&
+    cap.instanceTextureBytes === 48 * 48 * 16 + 23 * 23 * 4 &&
+    cap.bytes === cap.geometryBytes + cap.instanceTextureBytes);
+  // setInstanceCount replaces both textures at version 0. The first placement
+  // and the next visibility pass must queue uploads even with a stationary view.
+  submit();
+  check("S6b: growth requests fresh matrix and integer draw-ID uploads",
+    originalMatrices !== bm._matricesTexture && bm._matricesTexture.version > 0 &&
+    originalIds !== bm._indirectTexture && bm._indirectTexture.version > 0 &&
+    bm._multiDrawCount === 300 &&
+    bm._indirectTexture.image.data.slice(0, 300).every(id => id >= 2 && id < 302));
+  feed(c, make(c, 200, 400));
+  M.evictStaticBatchXForLb(b);
+  feed(d, make(d, 300, 700));
+  placementInGroup(bm, 302, matrix);
+  check("S7: eviction holes satisfy the next feed without moving a surviving neighbour",
+    bm.instanceCount === 502 && instResizes === 1 && matrix.elements[12] === 400 &&
+    M.unparkStaticBatchXForLb(a) === 2 && bm.getVisibleAt(0));
+  for (const lb of [a, c, d]) M.evictStaticBatchXForLb(lb);
+  check("S8: all grown resources leave the group after the last eviction",
+    sc.staticsGroup.children.length === 0 && M.getStatBatchXStats().buckets === 0 &&
+    M.getStatBatchXStats().capacity.bytes === 0);
+}
+
+// Each feed and its neighbour should see the same explicit triangle order
+// regardless of which layout reaches the shared material first.
+for (const flatFirst of [true, false]) {
+  M.__resetStatBatchXForTest();
+  const sc = { staticsGroup: new THREE.Group() }, mat = mockMat();
+  const flat = triGeom(2), indexed = triGeom();
+  indexed.setIndex([2, 1, 0]);
+  const first = flatFirst ? flat : indexed, second = flatFirst ? indexed : flat;
+  const feed = (block, g) => M.consolidateStaticSingletonsCrossLb(
+    [singleton(0x0812, 1, block, g, mat), singleton(0x0812, 2, block, g, mat)], sc, block);
+  const a = feed(LB1, first), b = feed(LB2, second);
+  const mesh = sc.staticsGroup.children[0];
+  const prefix = "mixed layouts, " + (flatFirst ? "flat" : "indexed") + " first";
+  check(prefix + " share a single batch",
+    sc.staticsGroup.children.length === 1 && mesh.instanceCount === 4 && !a.out.length && !b.out.length);
+  const expected = flatFirst ? [0, 1, 2, 3, 4, 5, 8, 7, 6] : [2, 1, 0, 3, 4, 5, 6, 7, 8];
+  check(prefix + " preserve vertex offsets and winding",
+    expected.every((n, i) => mesh.geometry.index.array[i] === n));
+  check(prefix + " leave shared source indices alone",
+    flat.index === null && indexed.index.array.join() === "2,1,0");
+  M.evictStaticBatchXForLb(LB1);
+  M.tickStatBatchXOptimize();
+  const again = feed(LB1, first);
+  check(prefix + " survive eviction, compaction and return",
+    !again.out.length && mesh.instanceCount === 4 && sc.staticsGroup.children.length === 1);
+  M.evictStaticBatchXForLb(LB1);
+  M.evictStaticBatchXForLb(LB2);
+  check(prefix + " release all storage", M.getStatBatchXStats().capacity.bytes === 0);
+}
+
+// A large flat list needs an identity index wider than sixteen bits.
+// Check the 0xffff boundary as well as the last vertex of the last face.
+{
+  M.__resetStatBatchXForTest();
+  const sc = { staticsGroup: new THREE.Group() };
+  const mat = mockMat(), big = triGeom(21846);
+  const r = M.consolidateStaticSingletonsCrossLb(
+    [singleton(0x0813, 1, LB1, big, mat), singleton(0x0813, 2, LB1, big, mat)], sc, LB1);
+  const index = sc.staticsGroup.children[0]?.geometry?.index;
+  check("large flat geometry preserves vertices beyond index 65535", r?.out.length === 0 &&
+    big.index === null && index?.array instanceof Uint32Array &&
+    index.array[65535] === 65535 && index.array[65537] === 65537);
+  M.evictStaticBatchXForLb(LB1);
 }
 
 // ===== a reaped bucket gives back its batched-material variant (2026-10-07) =====

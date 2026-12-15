@@ -460,22 +460,24 @@ impl ManifestResourceSource {
         }
     }
 
-    /// Total record bytes resident in the shard cache (excludes the boot
-    /// pack). A15 §1 "not transient": this map has only `insert` / `get` /
-    /// `len` — **no eviction, no budget, ever** — so every DAT record the
-    /// session touches stays resident for the page lifetime, in EACH of the
-    /// two wasm instances. That is a memory ratchet independent of the
-    /// transient decode peak, and A15's instrumentation must be able to tell
-    /// them apart before a disappointing bounded-decode result is blamed on
-    /// the decode bound. Reported as `shardCacheBytes` by `dat_decode_diag()`.
-    ///
-    /// O(n) over resident records per call — fine for a diag poll (seconds
-    /// apart), deliberately not a running counter so it cannot drift from the
-    /// map it describes.
+    /// Resident record bytes, excluding the boot pack. V1 sums the records.
+    /// V2 tracks the total as records are inserted, replaced and evicted.
     pub fn cached_shard_bytes(&self) -> usize {
         match self {
             Self::V1(s) => s.cached_shard_bytes(),
             Self::V2(s) => s.cached_shard_bytes(),
+        }
+    }
+
+    /// Byte budget captured at construction. The host may change the global
+    /// setting later, which only affects subsequently created caches.
+    pub fn shard_cache_budget(&self) -> Option<usize> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(s) => {
+                let bytes = s.shards.lock().expect("shard cache mutex poisoned").budget();
+                (bytes != usize::MAX).then_some(bytes)
+            }
         }
     }
 

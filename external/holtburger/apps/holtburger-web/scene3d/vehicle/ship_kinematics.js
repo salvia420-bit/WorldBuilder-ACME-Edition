@@ -912,26 +912,40 @@ export function computeMooringLines(state, layout = null) {
 // 4. Shipboard ISO 9711 Cargo Stowage Store
 // ---------------------------------------------------------------------------
 
-export function createShipCargoStore() {
-  const slots = new Map(); // key = 6-digit BRT string -> entry
-  let nextSerial = 500001;
+export function createShipCargoStore(serial = { next: 500001 }) {
+  return makeCargoStore(serial, new Map(), new Map(), new Set(), 0);
+}
+
+// A planning copy owns its slot maps, lift reservations, BIC set and
+// counters. Loading or unloading a slot never edits an existing entry.
+function makeCargoStore(serial, slots, lifted, identifiers, teu) {
+  let revision = 0;
+  // A load on a crane is off the ship for rendering, stability and TEU.
+  // Until placement, its original footprint and BIC must remain available
+  // for an exact rollback. It cannot support a new box in the tier above.
+  function copyForPlanning() {
+    return makeCargoStore({ next: serial.next }, new Map(slots), new Map(lifted), new Set(identifiers), teu);
+  }
 
   function lookup(bay, row, tier) {
     return slots.get(formatBrtCode(bay, row, tier)) ?? null;
   }
 
+  function occupied(brt) {
+    return slots.has(brt) || lifted.has(brt);
+  }
   function hasAbove(bay, row, tier) {
     if (SHIP_TIER_DEFS.hold.includes(tier)) return false; // deck hatch separates hold from deck
     const idx = SHIP_TIER_DEFS.deck.indexOf(tier);
     if (idx < 0 || idx >= SHIP_TIER_DEFS.deck.length - 1) return false;
     const aboveT = SHIP_TIER_DEFS.deck[idx + 1];
-    if (slots.has(formatBrtCode(bay, row, aboveT))) return true;
+    if (occupied(formatBrtCode(bay, row, aboveT))) return true;
     if (isEvenBay(bay)) {
       const pair = shipOddPairForEvenBay(bay);
-      return Boolean(pair && (slots.has(formatBrtCode(pair[0], row, aboveT)) || slots.has(formatBrtCode(pair[1], row, aboveT))));
+      return Boolean(pair && (occupied(formatBrtCode(pair[0], row, aboveT)) || occupied(formatBrtCode(pair[1], row, aboveT))));
     }
     const parentEven = shipEvenBayForOddBay(bay);
-    return Boolean(parentEven && slots.has(formatBrtCode(parentEven, row, aboveT)));
+    return Boolean(parentEven && occupied(formatBrtCode(parentEven, row, aboveT)));
   }
 
   function hasDeckCargoOverHold(evenBay) {
@@ -940,23 +954,43 @@ export function createShipCargoStore() {
     for (const b of bays) {
       for (const r of SHIP_ROW_DEFS) {
         for (const t of SHIP_TIER_DEFS.deck) {
-          if (slots.has(formatBrtCode(b, r.row, t))) return true;
+          if (occupied(formatBrtCode(b, r.row, t))) return true;
         }
       }
     }
     return false;
   }
 
+  function checkPlacement(bay, row, tier, kindOrWcid) {
+    const check = validateShipPlacement(bay, row, tier, kindOrWcid, slots);
+    if (!check.ok || !lifted.size) return check;
+    for (const e of lifted.values()) {
+      if (check.hatchBay !== e.hatchBay) continue;
+      // No crossing an open hatch, or reusing either half of a reserved
+      // forty-foot footprint. Two independent twenty-foot slots are fine.
+      if (check.inHold !== e.inHold || (row === e.row && tier === e.tier &&
+          (bay === e.bay || isEvenBay(bay) || isEvenBay(e.bay)))) {
+        return { ok: false, reason: `Ship slot ${e.brt} reserved by crane` };
+      }
+    }
+    return check;
+  }
   function load(bay, row, tier, meta = {}) {
     const kindOrWcid = meta.wcid ?? meta.kind ?? meta.containerKind ?? (isEvenBay(bay) ? "40ft" : "20ft");
-    const check = validateShipPlacement(bay, row, tier, kindOrWcid, slots);
+    const check = checkPlacement(bay, row, tier, kindOrWcid);
     if (!check.ok) return { ok: false, reason: check.reason, entry: null };
 
     const localPose = computeShipSlotLocalPose(bay, row, tier, check.spec.wcid, lookup);
     const liveryId = Number.isInteger(meta.liveryId)
       ? ((meta.liveryId % PORT_LIVERY_KEYS.length) + PORT_LIVERY_KEYS.length) % PORT_LIVERY_KEYS.length
-      : (nextSerial % PORT_LIVERY_KEYS.length);
-    const bic = meta.bic || formatIso6346Bic(nextSerial++);
+      : (serial.next % PORT_LIVERY_KEYS.length);
+    let bic = meta.bic;
+    if (bic && identifiers.has(bic)) return { ok: false, reason: `Container ${bic} already aboard`, entry: null };
+    if (!bic) {
+      do {
+        bic = formatIso6346Bic(serial.next++);
+      } while (identifiers.has(bic));
+    }
 
     const entry = {
       brt: localPose.brt,
@@ -983,12 +1017,16 @@ export function createShipCargoStore() {
       slots: Array.isArray(meta.slots) ? meta.slots : [],
     };
     slots.set(entry.brt, entry);
+    identifiers.add(entry.bic);
+    teu += entry.teu;
+    revision++;
     return { ok: true, entry, reason: null };
   }
 
-  function unload(bay, row, tier) {
+  function unload(bay, row, tier, lift = null) {
     const brt = formatBrtCode(bay, row, tier);
     const entry = slots.get(brt);
+    if (lift && lift !== entry) return { ok: false, reason: "Ship cargo changed before lift", entry: null };
     if (!entry) return { ok: false, reason: `Ship slot ${brt} is empty`, entry: null };
     if (hasAbove(bay, row, tier)) {
       return { ok: false, reason: `Cannot unload ${brt}: container stacked above`, entry: null };
@@ -997,7 +1035,24 @@ export function createShipCargoStore() {
       return { ok: false, reason: `Cannot unload hold slot ${brt}: deck containers still atop hatch bay ${entry.hatchBay}`, entry: null };
     }
     slots.delete(brt);
+    if (lift) lifted.set(brt, entry);
+    else identifiers.delete(entry.bic);
+    teu -= entry.teu;
+    revision++;
     return { ok: true, entry, reason: null };
+  }
+
+  function finishLift(entry, restore = false) {
+    if (!entry || lifted.get(entry.brt) !== entry) return false;
+    lifted.delete(entry.brt);
+    revision++;
+    if (restore) {
+      slots.set(entry.brt, entry);
+      teu += entry.teu;
+    } else {
+      identifiers.delete(entry.bic);
+    }
+    return true;
   }
 
   /**
@@ -1028,9 +1083,12 @@ export function createShipCargoStore() {
     return [...slots.values()];
   }
 
-  function findNextDischargeable(preferredBay = null) {
-    // Prefer highest on-deck tier first, then open holds
-    const candidates = list().filter((e) => !hasAbove(e.bay, e.row, e.tier) && (!e.inHold || !hasDeckCargoOverHold(e.hatchBay)));
+  function findNextDischargeable(preferredBay = null, padWcid = null) {
+    // The pad's centre is offset from the forklift aisle by half the box
+    // length. A regular 40 and a high cube can share the same approach.
+    const pad = padWcid === null ? null : resolvePortContainerSpec(padWcid);
+    const candidates = list().filter((e) => (!pad || e.sizeFt === pad.sizeFt) &&
+      !hasAbove(e.bay, e.row, e.tier) && (!e.inHold || !hasDeckCargoOverHold(e.hatchBay)));
     candidates.sort((a, b) => {
       if (preferredBay !== null) {
         const aP = (a.hatchBay === preferredBay ? 0 : 1);
@@ -1038,6 +1096,7 @@ export function createShipCargoStore() {
         if (aP !== bP) return aP - bP;
       }
       if (a.inHold !== b.inHold) return a.inHold ? 1 : -1;
+      if (pad && (a.wcid === pad.wcid) !== (b.wcid === pad.wcid)) return a.wcid === pad.wcid ? -1 : 1;
       return b.tier - a.tier;
     });
     return candidates[0] || null;
@@ -1055,7 +1114,7 @@ export function createShipCargoStore() {
     for (const tier of SHIP_TIER_DEFS.deck) {
       for (const bay of bays) {
         for (const r of SHIP_ROW_DEFS) {
-          const v = validateShipPlacement(bay, r.row, tier, spec.wcid, slots);
+          const v = checkPlacement(bay, r.row, tier, spec.wcid);
           if (v.ok) {
             return { bay, row: r.row, tier, brt: v.brt, pose: computeShipSlotLocalPose(bay, r.row, tier, spec.wcid, lookup) };
           }
@@ -1067,11 +1126,16 @@ export function createShipCargoStore() {
 
   function clear() {
     slots.clear();
+    lifted.clear();
+    identifiers.clear();
+    teu = 0;
+    revision++;
   }
 
   return {
     load,
     unload,
+    finishLift,
     get,
     list,
     hasAbove,
@@ -1079,8 +1143,12 @@ export function createShipCargoStore() {
     computeStabilitySummary,
     findNextDischargeable,
     findFreeDeckSlot,
+    get revision() { return revision; },
+    copyForPlanning,
     clear,
     count: () => slots.size,
+    hasBic: (bic) => identifiers.has(bic),
+    teuCount: () => teu,
     slots,
   };
 }

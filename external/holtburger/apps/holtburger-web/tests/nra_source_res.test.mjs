@@ -86,6 +86,8 @@ function bc7Map(w, h) {
   const data = new Uint8Array(bc7LevelBytes(w, h));
   for (let i = 0; i < data.length; i++) data[i] = rnd();
   const t = new THREE.CompressedTexture([{ data, width: w, height: h }], w, h, THREE.RGBA_BPTC_Format);
+  // This fixture supplies only level zero, so it must use a non-mip filter.
+  t.minFilter = THREE.LinearFilter;
   t.needsUpdate = true;
   return t;
 }
@@ -360,6 +362,10 @@ console.log("N8 — static_array_pool.js twin");
 
   _resetStatAtlasForTest({ nra: true, grow: true, nraSourceRes: true });
   _resetStatArrayPoolForTest();
+  const incomplete = hdMat(256, 64);
+  incomplete.map.minFilter = THREE.LinearMipmapLinearFilter;
+  check("incomplete mip chain stays out of the pool when the sampler needs mipmaps",
+    admitToArrayPool(incomplete, fakeNode) === null);
   const mat = hdMat(256, 64);
   const h = admitToArrayPool(mat, fakeNode);
   check("admitted", !!h);

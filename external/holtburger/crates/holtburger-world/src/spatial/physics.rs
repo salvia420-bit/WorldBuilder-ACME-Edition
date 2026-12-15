@@ -3,6 +3,7 @@ use super::{
     SolveBodyInput, SolveProjectionBasis, SolvedBodyKinematics, SpatialSampleMode, SpatialScene,
     SpatialSolveBatch, SpatialSolveRequest,
 };
+use glam::DVec3;
 use holtburger_common::position::{METERS_PER_LANDBLOCK, WorldPosition};
 use holtburger_common::{Aabb, Guid, Quaternion, Vector3};
 use std::f32::consts::{PI, TAU};
@@ -1682,166 +1683,124 @@ pub fn sweep_sphere_against_static_aabbs(
     Some(GenericSweptHit { t, point, normal })
 }
 
-/// Workstream C: sweep a sphere of `radius` from `start` to `end`
-/// against a bag of world-space triangles and return the earliest
-/// contact, or `None` for a clean miss.
-///
-/// Algorithm: per-triangle conservative AABB pre-cull, then a
-/// parametric solve for the moving-sphere-vs-triangle test based on
-/// the swept-sphere kernel in Real-Time Collision Detection §5.5.3
-/// (Christer Ericson) — but simplified for the camera path:
-///
-///   1. Pre-reject: triangle AABB (inflated by radius) doesn't
-///      intersect the sweep AABB → skip.
-///   2. Compute the sphere-to-plane signed distance at `start` and
-///      `end`. Both same sign + both > radius → no contact.
-///   3. Otherwise solve for `t` where `signed_distance(t) = radius`
-///      (sphere just touching the plane). Linear interp because
-///      the centre moves linearly. Clamp to `[0, 1]`.
-///   4. At `t`, project the sphere centre onto the triangle's plane
-///      and clamp to the triangle interior via `Triangle::closest_point`.
-///      If the projected-onto-triangle distance ≤ radius, this is a
-///      valid hit; otherwise the sphere grazed past the triangle
-///      (corner / edge case) — keep the `t` but use the closest-point
-///      direction for the normal so the slide reads cleanly.
-///
-/// Returns the smallest-`t` hit across all triangles. Per-triangle
-/// cost is dominated by the closest_point evaluation (the AABB pre-
-/// cull rejects ~99% of indoor triangles for typical sweep lengths).
-/// Tested in cargo with grazing + inside-out cases; live cost on a
-/// Holtburg dungeon cell with ~120 triangles is well under 100 µs
-/// per sweep (measured 2026-05-11 against Mite Maze).
+/// First entry of a point moving from zero into a ball at `centre`. Also
+/// works for the cylindrical part of an edge after projecting off its axis.
+/// Keep initial overlaps and use the small-root form for close contacts.
+fn camera_entry(delta: DVec3, centre: DVec3, radius: f64) -> Option<f64> {
+    let c = centre.length_squared() - radius * radius;
+    if c <= 0.0 {
+        return Some(0.0);
+    }
+    let b = centre.dot(delta);
+    let disc = b * b - delta.length_squared() * c;
+    if b <= 0.0 || disc < 0.0 {
+        return None;
+    }
+    let t = c / (b + disc.sqrt());
+    (t <= 1.0).then_some(t)
+}
+
+/// Earliest camera contact with a set of triangles. At the north end of
+/// the map one world-space f32 step is 3.9 mm. Rounding the centre and
+/// closest point independently used to lose a wall at some zoom levels.
+/// Keep the broad phase in world space, then solve only the candidates
+/// relative to the pivot in f64 (including wide faces and long booms).
 pub fn sweep_sphere_against_triangles(
     triangles: &[Triangle],
     start: Vector3,
     end: Vector3,
     radius: f32,
 ) -> Option<GenericSweptHit> {
-    if triangles.is_empty() {
+    if triangles.is_empty()
+        || !start.is_finite()
+        || !end.is_finite()
+        || !radius.is_finite()
+        || radius < 0.0
+    {
         return None;
     }
-    let delta = end - start;
-    let delta_len = delta.length();
-    if delta_len <= 1e-6 {
-        // Degenerate sweep (zero motion): check for static-overlap
-        // with any triangle and return t=0 if so.
-        for tri in triangles {
-            let cp = tri.closest_point(start);
-            let dx = cp.x - start.x;
-            let dy = cp.y - start.y;
-            let dz = cp.z - start.z;
-            if dx * dx + dy * dy + dz * dz <= radius * radius {
-                let mut normal = Vector3::new(start.x - cp.x, start.y - cp.y, start.z - cp.z);
-                let n_len = normal.length();
-                if n_len > 1e-6 {
-                    normal = Vector3::new(normal.x / n_len, normal.y / n_len, normal.z / n_len);
-                } else if let Some(plane) = tri.plane() {
-                    normal = plane.normal;
-                } else {
-                    continue;
-                }
-                return Some(GenericSweptHit {
-                    t: 0.0,
-                    point: cp,
-                    normal,
-                });
-            }
-        }
-        return None;
-    }
-
-    // Sweep AABB (start-to-end inflated by radius) for pre-cull.
-    let mut sweep_min = Vector3::new(
-        start.x.min(end.x) - radius,
-        start.y.min(end.y) - radius,
-        start.z.min(end.z) - radius,
-    );
-    let mut sweep_max = Vector3::new(
-        start.x.max(end.x) + radius,
-        start.y.max(end.y) + radius,
-        start.z.max(end.z) + radius,
-    );
-    // Defend against NaN (we read these every iter).
-    if !sweep_min.x.is_finite() || !sweep_max.x.is_finite() {
-        sweep_min = Vector3::new(f32::MIN, f32::MIN, f32::MIN);
-        sweep_max = Vector3::new(f32::MAX, f32::MAX, f32::MAX);
-    }
-
-    let mut best_t = f32::INFINITY;
-    let mut best_point = Vector3::zero();
-    let mut best_normal = Vector3::new(0.0, 0.0, 1.0);
-
+    let mut segment = Aabb::new(start, start);
+    segment.expand_to_include_point(end);
+    let bounds = segment.inflate(radius);
+    let wide = |p: Vector3| DVec3::new(p.x.into(), p.y.into(), p.z.into());
+    let narrow = |p: DVec3| Vector3::new(p.x as f32, p.y as f32, p.z as f32);
+    let origin = wide(start);
+    let delta = wide(end) - origin;
+    let radius = f64::from(radius);
+    let mut best_t = f64::INFINITY;
+    let mut best = None;
     for tri in triangles {
-        let tri_aabb = tri.aabb();
-        // Pre-cull: triangle AABB doesn't overlap sweep AABB → skip.
-        if tri_aabb.max.x < sweep_min.x
-            || tri_aabb.min.x > sweep_max.x
-            || tri_aabb.max.y < sweep_min.y
-            || tri_aabb.min.y > sweep_max.y
-            || tri_aabb.max.z < sweep_min.z
-            || tri_aabb.min.z > sweep_max.z
-        {
+        if !super::scene::aabbs_overlap(&bounds, &tri.aabb()) {
             continue;
         }
-        let Some(plane) = tri.plane() else { continue };
-        let dist_start = plane.distance_to_point(&start);
-        let dist_end = plane.distance_to_point(&end);
-        // Both on same side, both farther than radius → no contact.
-        if dist_start.abs() > radius && dist_end.abs() > radius && dist_start.signum() == dist_end.signum() {
+        let a = wide(tri.v0) - origin;
+        let b = wide(tri.v1) - origin;
+        let c = wide(tri.v2) - origin;
+        let cross = (b - a).cross(c - a);
+        if cross.length_squared() < 1e-12 {
             continue;
         }
-        // Compute t for sphere-touches-plane: dist(t) = ±radius.
-        // Pick the target sign matching dist_start so we hit the
-        // *near* side first.
-        let target = if dist_start.abs() <= radius {
-            // Already inside the radius shell at t=0 — sphere starts
-            // touching the plane. Use t=0.
-            0.0_f32
+        let face = cross.normalize();
+        let distance = -a.dot(face);
+        let normal = face * distance.signum();
+        let gap = distance.abs() - radius;
+        let t = if gap <= 0.0 {
+            0.0
         } else {
-            let target_signed = radius * dist_start.signum();
-            let denom = dist_end - dist_start;
-            if denom.abs() < 1e-9 {
+            let speed = -normal.dot(delta);
+            if speed < gap {
                 continue;
             }
-            let t = (target_signed - dist_start) / denom;
-            if !(0.0..=1.0).contains(&t) {
-                continue;
-            }
-            t
+            gap / speed
         };
-        let centre_at_t = start + delta * target;
-        // Project onto the triangle (clamped to interior).
-        let cp = tri.closest_point(centre_at_t);
-        let dx = cp.x - centre_at_t.x;
-        let dy = cp.y - centre_at_t.y;
-        let dz = cp.z - centre_at_t.z;
-        let dist_sq = dx * dx + dy * dy + dz * dz;
-        // Tolerance: parametric solve can land a hair outside the
-        // triangle (grazing edge) — accept up to radius + ε so the
-        // camera sweep doesn't miss a wall by f32 noise.
-        if dist_sq > (radius + 1e-3) * (radius + 1e-3) {
+        if t >= best_t {
             continue;
         }
-        if target < best_t {
-            best_t = target;
-            best_point = cp;
-            // Normal points from triangle surface back toward sweep
-            // origin so the camera-pullback math reads consistently
-            // with the building-sweep path. Derive from the start-
-            // side of the plane.
-            let plane_n = plane.normal;
-            let signed = dist_start.signum();
-            best_normal = Vector3::new(plane_n.x * signed, plane_n.y * signed, plane_n.z * signed);
+
+        // Entry into the plane slab is a lower bound for every contact.
+        // If the projection is inside the face, it is the earliest hit.
+        let point = t * delta - normal * radius.min(distance.abs());
+        let edges = [(a, b), (b, c), (c, a)];
+        if edges
+            .iter()
+            .all(|&(p, q)| (q - p).cross(point - p).dot(face) >= 0.0)
+        {
+            best_t = t;
+            best = Some((point, normal));
+        } else {
+            // A glancing boom may touch the rim later, even while parallel
+            // to the plane. Test each vertex once and its finite cylinder.
+            for (p, q) in edges {
+                if let Some(t) = camera_entry(delta, p, radius)
+                    && t < best_t
+                {
+                    best_t = t;
+                    best = Some((p, (delta * t - p).normalize_or(normal)));
+                }
+                let edge = q - p;
+                let inv_len_sq = edge.length_squared().recip();
+                let along = delta.dot(edge) * inv_len_sq;
+                let offset = p.dot(edge) * inv_len_sq;
+                if let Some(t) = camera_entry(delta - edge * along, p - edge * offset, radius)
+                    && t < best_t
+                {
+                    let u = t * along - offset;
+                    if (0.0..=1.0).contains(&u) {
+                        let contact = p + edge * u;
+                        best_t = t;
+                        best = Some((contact, (delta * t - contact).normalize_or(normal)));
+                    }
+                }
+            }
+        }
+        if best_t == 0.0 {
+            break;
         }
     }
-
-    if best_t == f32::INFINITY {
-        return None;
-    }
-    Some(GenericSweptHit {
-        t: best_t,
-        point: best_point,
-        normal: best_normal,
+    best.map(|(point, normal)| GenericSweptHit {
+        t: best_t as f32,
+        point: narrow(origin + point),
+        normal: narrow(normal),
     })
 }
 

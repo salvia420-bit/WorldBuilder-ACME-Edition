@@ -440,5 +440,105 @@ await check("C4 composeGoto indoor -> indoor: flag ON walks the doorways to the 
   assert.deepEqual(offDoors.walks[0].legs, [...IR.toLegs(tavern(), [BAR, COUNTER, HALL], { midpoints: true }), to]);
 });
 
+const { GlobalRouter } = await import("../rynth/global_router.js");
+const overland = { ns: 42.1, ew: -33.5, noPortals: true };
+
+function indoorPreview(world, opts = { indoorDoorways: true }) {
+  const { host } = world.deps;
+  const router = new GlobalRouter(host, {
+    previewExit: (pose) => GC.previewIndoorExit(world.deps, pose, opts),
+    onPlan: () => assert.fail("no plan hook in preview"),
+  });
+  router.route = async () => assert.fail("unexpected sidecar call");
+  return router;
+}
+
+await check("Preview measures the first tavern walk and plans outdoors without starting Go", async () => {
+  for (const indoorDoorways of [true, false]) {
+    const tw = tavernWorld({ barWindow: true });
+    const preview = indoorPreview(tw, { indoorDoorways });
+    const saved = preview.lastPlan = { coverage: "straight" };
+    preview._active = true;
+    let from;
+    preview.route = async (point, dest) => {
+      assert.deepEqual(dest, overland);
+      from = point;
+      return { ok: true, walkMetres: 41, legs: [{ lb: id(5), x: 0, y: 100, z: 94 }] };
+    };
+    const plan = await preview.preview(overland, { includeOrigin: true });
+    assert.deepEqual(plan.origin, { lb: from.objCellId >>> 0, x: from.x, y: from.y });
+    assert.equal(plan.ok, true, plan.error);
+    assert.equal(plan.walkMetres, 41);
+    assert.equal(plan.legs.length, 1);
+    assert.equal(preview.lastPlan, saved);
+    assert.equal(preview.busy, true);
+    assert.equal(tw.state.walks.length, 0);
+    assert.equal(tw.state.cell, BAR);
+    let p = { x: tw.state.pos.wx, y: tw.state.pos.wy };
+    await GC.composeEgress(tw.deps, { ...EOPTS, indoorDoorways });
+    const { legs } = tw.state.walks[0];
+    let metres = 0;
+    for (const l of legs) {
+      const next = worldOf(l);
+      metres += Math.hypot(next.x - p.x, next.y - p.y);
+      p = next;
+    }
+    const last = legs.at(-1);
+    assert.deepEqual(from, { objCellId: last.lb, x: last.x, y: last.y, z: last.z });
+    assert.ok(Math.abs(plan.exitWalkMetres - metres) < 1e-6);
+    if (indoorDoorways) assert.ok(from.x > 122, "doorway walk avoids both counter and window");
+  }
+});
+
+await check("Preview crosses a block seam at the doorstep in world metres", async () => {
+  const tw = tavernWorld();
+  tw.state.cell = VEST;
+  tw.state.pos.wx = BX + 191;
+  const node = tw.graph.get(VEST);
+  node.pos.x = tw.state.pos.wx;
+  node.doors.find(d => d.other === OUTSIDE).at.x = BX + 191.5;
+  const planner = indoorPreview(tw);
+  planner.route = async (point) => {
+    assert.equal(point.objCellId >>> 16, 0xaab4);
+    assert.equal(point.x, 3.5);
+    return { ok: true };
+  };
+  const plan = await planner.preview(overland);
+  assert.ok(plan.exitWalkMetres >= 4.5 && plan.exitWalkMetres < 9, plan.exitWalkMetres);
+});
+
+await check("Preview distinguishes a sealed dungeon from missing room data", async () => {
+  const tw = tavernWorld();
+  const planner = indoorPreview(tw);
+  tw.graph.get(VEST).exits.length = 0;
+  assert.match((await planner.preview(overland)).error, /portal first/);
+  tw.graph.delete(BAR);
+  assert.match((await planner.preview(overland)).error, /Room data/);
+  tw.deps.buildGraph = () => { throw Error("unavailable"); };
+  assert.match((await planner.preview(overland)).error, /Room data/);
+  assert.equal(tw.state.walks.length, 0);
+});
+
+await check("Moving during graph or route lookup invalidates a preview", async () => {
+  const tw = tavernWorld();
+  const planner = indoorPreview(tw);
+  tw.deps.buildGraph = async () => {
+    tw.state.cell = FRAME_E;
+    return tw.graph;
+  };
+  assert.match((await planner.preview(overland)).error, /starting point/);
+  tw.deps.buildGraph = async () => tw.graph;
+  planner.route = async () => {
+    tw.state.pos.wy += 4;
+    return { ok: true };
+  };
+  assert.match((await planner.preview(overland)).error, /starting point/);
+  tw.state.cell = id(0x0001);
+  assert.match((await planner.preview(overland)).error, /starting point/);
+  tw.deps.host.s.getCurrentCellId = () => 0xaab40001;
+  assert.match((await planner.preview(overland)).error, /settle/);
+  assert.equal(tw.state.walks.length, 0);
+});
+
 console.log(`\nrynth_indoor_doorways: ${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);

@@ -323,8 +323,6 @@ var FrustumCorners = class _FrustumCorners {
   setFromCamera(camera, far) {
     const isOrthographic = camera.isOrthographicCamera === true;
     const inverseProjectionMatrix = camera.projectionMatrixInverse;
-    // holtburger `?reversedZ=on` (2026-10-17): three's reversed projection puts
-    // the near plane at NDC z = 1 and the far plane at z = 0, not -1 / 1.
     const reversed = camera.reversedDepth === true;
     const nearZ = reversed ? 1 : -1;
     const farZ = reversed ? 0 : 1;
@@ -894,7 +892,10 @@ in GroundIrradiance vGroundIrradiance;
 in CloudsIrradiance vCloudsIrradiance;
 
 layout(location = 0) out vec4 outputColor;
-layout(location = 1) out vec3 outputDepthVelocity;
+layout(location = 1) out vec4 outputDepthVelocity;
+#ifdef HB_CLOUD_TAPS
+uniform float hbCloseDepth;
+#endif
 #ifdef SHADOW_LENGTH
 layout(location = 2) out float outputShadowLength;
 #endif // SHADOW_LENGTH
@@ -1156,12 +1157,17 @@ float marchOpticalDepth(
     max(0.0, remap(mipLevel, 0.0, 1.0, float(maxIterationCount + 1), 1.0) - jitter)
   );
   if (iterationCount == 0) {
+    // This is an out parameter. The shadow lookup still uses it when
+    // there were no local samples on the ray to the sun.
+    rayDistance = 0.0;
     // Fudge factor to approximate the mean optical depth.
     // TODO: Remove it.
     return 0.5;
   }
   float stepSize = minSecondaryStepSize / float(iterationCount);
-  float nextDistance = stepSize * jitter;
+  // Keep the stochastic iteration count above. Centre the short light
+  // ray within its first segment so its shadow does not pulse as much.
+  float nextDistance = stepSize * (0.4 + 0.2 * jitter);
   float opticalDepth = 0.0;
   for (int i = 0; i < iterationCount; ++i) {
     rayDistance = nextDistance;
@@ -1287,10 +1293,25 @@ vec4 marchClouds(
 
   float maxRayDistance = rayNearFar.y - rayNearFar.x;
   float stepSize = minStepSize + (perspectiveStepScale - 1.0) * rayNearFar.x;
-  // I don't understand why spatial aliasing remains unless doubling the jitter.
-  float rayDistance = stepSize * jitter * 2.0;
+  // Keep the first sample inside its segment. Doubling jitter skipped
+  // whole cloud banks on alternate frames. At cloud entry use shorter,
+  // centred segments, clipping the last one at scene depth. Recover
+  // the regular step by sample five.
+  float hbEntry = 1.0 - smoothstep(0.0, 250.0, rayNearFar.x);
+  float hbEntryStep = stepSize * mix(1.0, 0.2, hbEntry);
+  float hbFullStep = stepSize;
+  float hbPhase = mix(jitter, 0.45 + 0.1 * jitter, hbEntry);
+  float hbStart = 0.0;
+  float rayDistance = stepSize * hbPhase;
 
   for (int i = 0; i < maxIterationCount; ++i) {
+    if (i < 5 && hbEntry > 0.0) {
+      stepSize = min(hbEntryStep, maxRayDistance - hbStart);
+      if (stepSize <= 0.0) break;
+      rayDistance = hbStart + hbPhase * stepSize;
+      hbStart += stepSize;
+      hbEntryStep = min(hbFullStep, hbEntryStep * 1.5);
+    }
     if (rayDistance > maxRayDistance) {
       break; // Termination
     }
@@ -1625,7 +1646,7 @@ float getRayDistanceToScene(const vec3 rayDirection, out float viewZ) {
 void main() {
   #ifdef DEBUG_SHOW_SHADOW_MAP
   outputColor = getCascadedShadowMaps(vUv);
-  outputDepthVelocity = vec3(0.0);
+  outputDepthVelocity = vec4(0.0);
   #ifdef SHADOW_LENGTH
   outputShadowLength = 0.0;
   #endif // SHADOW_LENGTH
@@ -1674,7 +1695,7 @@ void main() {
     vec2 globeUv = getGlobeUv(rayOrigin);
     #ifdef DEBUG_SHOW_UV
     outputColor = vec4(vec3(checker(globeUv, localWeatherRepeat + localWeatherOffset)), 1.0);
-    outputDepthVelocity = vec3(0.0);
+    outputDepthVelocity = vec4(0.0);
     #ifdef SHADOW_LENGTH
     outputShadowLength = 0.0;
     #endif // SHADOW_LENGTH
@@ -1699,7 +1720,7 @@ void main() {
 
     #ifdef DEBUG_SHOW_SAMPLE_COUNT
     outputColor = vec4(vec3(sampleCount) / vec3(500.0, 5.0, 5.0), 1.0);
-    outputDepthVelocity = vec3(0.0);
+    outputDepthVelocity = vec4(0.0);
     #ifdef SHADOW_LENGTH
     outputShadowLength = 0.0;
     #endif // SHADOW_LENGTH
@@ -1778,7 +1799,7 @@ void main() {
 
   #ifdef DEBUG_SHOW_FRONT_DEPTH
   outputColor = vec4(turbo(frontDepth / maxRayDistance), 1.0);
-  outputDepthVelocity = vec3(0.0);
+  outputDepthVelocity = vec4(0.0);
   #ifdef SHADOW_LENGTH
   outputShadowLength = 0.0;
   #endif // SHADOW_LENGTH
@@ -1800,7 +1821,21 @@ void main() {
   #endif // HAZE
 
   outputColor = color;
-  outputDepthVelocity = depthVelocity;
+  // The motion target already has four half-float channels. The spare
+  // one carries the original scene class and whether this march contributed.
+  // Classify here so the long march need not keep another value alive.
+  // getRayDistanceToScene sets sceneViewZ to zero for sky.
+  float depthClass = 0.0;
+  #ifdef HB_CLOUD_TAPS
+  float closeViewZ = getViewZ(reverseLogDepth(hbCloseDepth, cameraNear, cameraFar));
+  depthClass = sceneViewZ == 0.0 ? 3.0 : (sceneViewZ > closeViewZ ? 1.0 : 0.0);
+  if (any(notEqual(color, vec4(0.0)))) depthClass += 4.0;
+  // Bit 3 identifies sky and terrain beyond the local silhouettes.
+  // Keep it separate from the active-march bit. The upscaler may
+  // then share a cloud across the edge of the distant landscape.
+  if (sceneViewZ == 0.0 || sceneViewZ < -7500.0) depthClass += 8.0;
+  #endif
+  outputDepthVelocity = vec4(depthVelocity, depthClass);
   #ifdef SHADOW_LENGTH
   outputShadowLength = shadowLength * METER_TO_LENGTH_UNIT;
   #endif // SHADOW_LENGTH
@@ -1808,7 +1843,7 @@ void main() {
 `;
 
 // raw-text:/home/wbterminal/WorldBuilder-ACME-Edition/external/holtburger/apps/holtburger-web/vendor/takram-three-clouds/src/shaders/clouds.glsl
-var clouds_default2 = "float getSTBN() {\n  ivec3 size = textureSize(stbnTexture, 0);\n  vec3 scale = 1.0 / vec3(size);\n  return texture(stbnTexture, vec3(gl_FragCoord.xy, float(frame % size.z)) * scale).r;\n}\n\n// Straightforward spherical mapping\nvec2 getSphericalUv(const vec3 position) {\n  vec2 st = normalize(position.yx);\n  float phi = atan(st.x, st.y);\n  float theta = asin(normalize(position).z);\n  return vec2(phi * RECIPROCAL_PI2 + 0.5, theta * RECIPROCAL_PI + 0.5);\n}\n\nvec2 getCubeSphereUv(const vec3 position) {\n  // Cube-sphere relaxation by: http://mathproofs.blogspot.com/2005/07/mapping-cube-to-sphere.html\n  // TODO: Tile and fix seams.\n  // Possible improvements:\n  // https://iquilezles.org/articles/texturerepetition/\n  // https://gamedev.stackexchange.com/questions/184388/fragment-shader-map-dot-texture-repeatedly-over-the-sphere\n  // https://github.com/mmikk/hextile-demo\n\n  vec3 n = normalize(position);\n  vec3 f = abs(n);\n  vec3 c = n / max(f.x, max(f.y, f.z));\n  vec2 m;\n  if (all(greaterThan(f.yy, f.xz))) {\n    m = c.y > 0.0 ? vec2(-n.x, n.z) : n.xz;\n  } else if (all(greaterThan(f.xx, f.yz))) {\n    m = c.x > 0.0 ? n.yz : vec2(-n.y, n.z);\n  } else {\n    m = c.z > 0.0 ? n.xy : vec2(n.x, -n.y);\n  }\n\n  vec2 m2 = m * m;\n  float q = dot(m2.xy, vec2(-2.0, 2.0)) - 3.0;\n  float q2 = q * q;\n  vec2 uv;\n  uv.x = sqrt(1.5 + m2.x - m2.y - 0.5 * sqrt(-24.0 * m2.x + q2)) * (m.x > 0.0 ? 1.0 : -1.0);\n  uv.y = sqrt(6.0 / (3.0 - uv.x * uv.x)) * m.y;\n  return uv * 0.5 + 0.5;\n}\n\nvec2 getGlobeUv(const vec3 position) {\n  return getCubeSphereUv(position);\n}\n\nfloat getMipLevel(const vec2 uv) {\n  const float mipLevelScale = 0.1;\n  vec2 coord = uv * resolution;\n  vec2 ddx = dFdx(coord);\n  vec2 ddy = dFdy(coord);\n  float deltaMaxSqr = max(dot(ddx, ddx), dot(ddy, ddy)) * mipLevelScale;\n  return max(0.0, 0.5 * log2(max(1.0, deltaMaxSqr)));\n}\n\nbool insideLayerIntervals(const float height) {\n  bvec3 gt = greaterThan(vec3(height), minIntervalHeights);\n  bvec3 lt = lessThan(vec3(height), maxIntervalHeights);\n  return any(bvec3(gt.x && lt.x, gt.y && lt.y, gt.z && lt.z));\n}\n\nstruct WeatherSample {\n  vec4 heightFraction; // Normalized height of each layer\n  vec4 density;\n};\n\nvec4 shapeAlteringFunction(const vec4 heightFraction, const vec4 bias) {\n  // Apply a semi-circle transform to round the clouds towards the top.\n  vec4 biased = pow(heightFraction, bias);\n  vec4 x = clamp(biased * 2.0 - 1.0, -1.0, 1.0);\n  return 1.0 - x * x;\n}\n\nWeatherSample sampleWeather(const vec2 uv, const float height, const float mipLevel) {\n  WeatherSample weather;\n  weather.heightFraction = remapClamped(vec4(height), minLayerHeights, maxLayerHeights);\n\n  vec4 localWeather = pow(\n    textureLod(\n      localWeatherTexture,\n      uv * localWeatherRepeat + localWeatherOffset,\n      mipLevel\n    ).LOCAL_WEATHER_CHANNELS,\n    weatherExponents\n  );\n  #ifdef SHADOW\n  localWeather *= shadowLayerMask;\n  #endif // SHADOW\n\n  vec4 heightScale = shapeAlteringFunction(weather.heightFraction, shapeAlteringBiases);\n\n  // Modulation to control weather by coverage parameter.\n  // Reference: https://github.com/Prograda/Skybolt/blob/master/Assets/Core/Shaders/Clouds.h#L63\n  vec4 factor = 1.0 - coverage * heightScale;\n  weather.density = remapClamped(\n    mix(localWeather, vec4(1.0), coverageFilterWidths),\n    factor,\n    factor + coverageFilterWidths\n  );\n\n  return weather;\n}\n\nvec4 getLayerDensity(const vec4 heightFraction) {\n  // prettier-ignore\n  return densityProfile.expTerms * exp(densityProfile.exponents * heightFraction) +\n    densityProfile.linearTerms * heightFraction +\n    densityProfile.constantTerms;\n}\n\nstruct MediaSample {\n  float density;\n  vec4 weight;\n  float scattering;\n  float extinction;\n};\n\nMediaSample sampleMedia(\n  const WeatherSample weather,\n  const vec3 position,\n  const vec2 uv,\n  const float mipLevel,\n  const float jitter,\n  out ivec3 sampleCount\n) {\n  vec4 density = weather.density;\n\n  // TODO: Define in physical length.\n  vec3 surfaceNormal = normalize(position);\n  float localWeatherSpeed = length(localWeatherOffset);\n  vec3 evolution = -surfaceNormal * localWeatherSpeed * 2e4;\n\n  vec3 turbulence = vec3(0.0);\n  #ifdef TURBULENCE\n  vec2 turbulenceUv = uv * localWeatherRepeat * turbulenceRepeat;\n  turbulence =\n    turbulenceDisplacement *\n    (texture(turbulenceTexture, turbulenceUv).rgb * 2.0 - 1.0) *\n    dot(density, remapClamped(weather.heightFraction, vec4(0.3), vec4(0.0)));\n  #endif // TURBULENCE\n\n  vec3 shapePosition = (position + evolution + turbulence) * shapeRepeat + shapeOffset;\n  float shape = texture(shapeTexture, shapePosition).r;\n  density = remapClamped(density, vec4(1.0 - shape) * shapeAmounts, vec4(1.0));\n\n  #ifdef DEBUG_SHOW_SAMPLE_COUNT\n  ++sampleCount.y;\n  #endif // DEBUG_SHOW_SAMPLE_COUNT\n\n  #ifdef SHAPE_DETAIL\n  if (mipLevel * 0.5 + (jitter - 0.5) * 0.5 < 0.5) {\n    vec3 detailPosition = (position + turbulence) * shapeDetailRepeat + shapeDetailOffset;\n    float detail = texture(shapeDetailTexture, detailPosition).r;\n    // Fluffy at the top and whippy at the bottom.\n    vec4 modifier = mix(\n      vec4(pow(detail, 6.0)),\n      vec4(1.0 - detail),\n      remapClamped(weather.heightFraction, vec4(0.2), vec4(0.4))\n    );\n    modifier = mix(vec4(0.0), modifier, shapeDetailAmounts);\n    density = remapClamped(density * 2.0, vec4(modifier * 0.5), vec4(1.0));\n\n    #ifdef DEBUG_SHOW_SAMPLE_COUNT\n    ++sampleCount.z;\n    #endif // DEBUG_SHOW_SAMPLE_COUNT\n  }\n  #endif // SHAPE_DETAIL\n\n  // Apply the density profiles.\n  density = saturate(density * densityScales * getLayerDensity(weather.heightFraction));\n\n  MediaSample media;\n  float densitySum = density.x + density.y + density.z + density.w;\n  media.weight = density / densitySum;\n  media.scattering = densitySum * scatteringCoefficient;\n  media.extinction = densitySum * absorptionCoefficient + media.scattering;\n  return media;\n}\n\nMediaSample sampleMedia(\n  const WeatherSample weather,\n  const vec3 position,\n  const vec2 uv,\n  const float mipLevel,\n  const float jitter\n) {\n  ivec3 sampleCount;\n  return sampleMedia(weather, position, uv, mipLevel, jitter, sampleCount);\n}\n";
+var clouds_default2 = "float getSTBN() {\n  ivec3 size = textureSize(stbnTexture, 0);\n  vec3 scale = 1.0 / vec3(size);\n  return texture(stbnTexture, vec3(gl_FragCoord.xy, float(frame % size.z)) * scale).r;\n}\n\n// Straightforward spherical mapping\nvec2 getSphericalUv(const vec3 position) {\n  vec2 st = normalize(position.yx);\n  float phi = atan(st.x, st.y);\n  float theta = asin(normalize(position).z);\n  return vec2(phi * RECIPROCAL_PI2 + 0.5, theta * RECIPROCAL_PI + 0.5);\n}\n\nvec2 getCubeSphereUv(const vec3 position) {\n  // Cube-sphere relaxation by: http://mathproofs.blogspot.com/2005/07/mapping-cube-to-sphere.html\n  // TODO: Tile and fix seams.\n  // Possible improvements:\n  // https://iquilezles.org/articles/texturerepetition/\n  // https://gamedev.stackexchange.com/questions/184388/fragment-shader-map-dot-texture-repeatedly-over-the-sphere\n  // https://github.com/mmikk/hextile-demo\n\n  vec3 n = normalize(position);\n  vec3 f = abs(n);\n  vec3 c = n / max(f.x, max(f.y, f.z));\n  vec2 m;\n  if (all(greaterThan(f.yy, f.xz))) {\n    m = c.y > 0.0 ? vec2(-n.x, n.z) : n.xz;\n  } else if (all(greaterThan(f.xx, f.yz))) {\n    m = c.x > 0.0 ? n.yz : vec2(-n.y, n.z);\n  } else {\n    m = c.z > 0.0 ? n.xy : vec2(n.x, -n.y);\n  }\n\n  vec2 m2 = m * m;\n  // Holtburger: rationalize a - sqrt(a\xB2 - 6x\xB2). That subtraction lost\n  // nearly every bit near the face axis, snapping cloud samples to strips\n  // up to 240 m wide over Timaru. Carry the sign in m.x itself.\n  float a = 1.5 + m2.x - m2.y;\n  vec2 uv;\n  uv.x = m.x * sqrt(6.0 / (a + sqrt(max(0.0, a * a - 6.0 * m2.x))));\n  uv.y = sqrt(6.0 / (3.0 - uv.x * uv.x)) * m.y;\n  return uv * 0.5 + 0.5;\n}\n\nvec2 getGlobeUv(const vec3 position) {\n  return getCubeSphereUv(position);\n}\n\nfloat getMipLevel(const vec2 uv) {\n  const float mipLevelScale = 0.1;\n  vec2 coord = uv * resolution;\n  vec2 ddx = dFdx(coord);\n  vec2 ddy = dFdy(coord);\n  float deltaMaxSqr = max(dot(ddx, ddx), dot(ddy, ddy)) * mipLevelScale;\n  return max(0.0, 0.5 * log2(max(1.0, deltaMaxSqr)));\n}\n\nbool insideLayerIntervals(const float height) {\n  bvec3 gt = greaterThan(vec3(height), minIntervalHeights);\n  bvec3 lt = lessThan(vec3(height), maxIntervalHeights);\n  return any(bvec3(gt.x && lt.x, gt.y && lt.y, gt.z && lt.z));\n}\n\nstruct WeatherSample {\n  vec4 heightFraction; // Normalized height of each layer\n  vec4 density;\n};\n\nvec4 shapeAlteringFunction(const vec4 heightFraction, const vec4 bias) {\n  // Apply a semi-circle transform to round the clouds towards the top.\n  vec4 biased = pow(heightFraction, bias);\n  vec4 x = clamp(biased * 2.0 - 1.0, -1.0, 1.0);\n  return 1.0 - x * x;\n}\n\nWeatherSample sampleWeather(const vec2 uv, const float height, const float mipLevel) {\n  WeatherSample weather;\n  weather.heightFraction = remapClamped(vec4(height), minLayerHeights, maxLayerHeights);\n\n  vec4 localWeather = pow(\n    textureLod(\n      localWeatherTexture,\n      uv * localWeatherRepeat + localWeatherOffset,\n      mipLevel\n    ).LOCAL_WEATHER_CHANNELS,\n    weatherExponents\n  );\n  #ifdef SHADOW\n  localWeather *= shadowLayerMask;\n  #endif // SHADOW\n\n  vec4 heightScale = shapeAlteringFunction(weather.heightFraction, shapeAlteringBiases);\n\n  // Modulation to control weather by coverage parameter.\n  // Reference: https://github.com/Prograda/Skybolt/blob/master/Assets/Core/Shaders/Clouds.h#L63\n  vec4 factor = 1.0 - coverage * heightScale;\n  weather.density = remapClamped(\n    mix(localWeather, vec4(1.0), coverageFilterWidths),\n    factor,\n    factor + coverageFilterWidths\n  );\n\n  return weather;\n}\n\nvec4 getLayerDensity(const vec4 heightFraction) {\n  // prettier-ignore\n  return densityProfile.expTerms * exp(densityProfile.exponents * heightFraction) +\n    densityProfile.linearTerms * heightFraction +\n    densityProfile.constantTerms;\n}\n\nstruct MediaSample {\n  float density;\n  vec4 weight;\n  float scattering;\n  float extinction;\n};\n\nMediaSample sampleMedia(\n  const WeatherSample weather,\n  const vec3 position,\n  const vec2 uv,\n  const float mipLevel,\n  const float jitter,\n  out ivec3 sampleCount\n) {\n  vec4 density = weather.density;\n\n  // TODO: Define in physical length.\n  vec3 surfaceNormal = normalize(position);\n  float localWeatherSpeed = length(localWeatherOffset);\n  vec3 evolution = -surfaceNormal * localWeatherSpeed * 2e4;\n\n  vec3 turbulence = vec3(0.0);\n  #ifdef TURBULENCE\n  vec2 turbulenceUv = uv * localWeatherRepeat * turbulenceRepeat;\n  turbulence =\n    turbulenceDisplacement *\n    (texture(turbulenceTexture, turbulenceUv).rgb * 2.0 - 1.0) *\n    dot(density, remapClamped(weather.heightFraction, vec4(0.3), vec4(0.0)));\n  #endif // TURBULENCE\n\n  vec3 shapePosition = (position + evolution + turbulence) * shapeRepeat + shapeOffset;\n  float shape = texture(shapeTexture, shapePosition).r;\n  density = remapClamped(density, vec4(1.0 - shape) * shapeAmounts, vec4(1.0));\n\n  #ifdef DEBUG_SHOW_SAMPLE_COUNT\n  ++sampleCount.y;\n  #endif // DEBUG_SHOW_SAMPLE_COUNT\n\n  #ifdef SHAPE_DETAIL\n  if (mipLevel * 0.5 + (jitter - 0.5) * 0.5 < 0.5) {\n    vec3 detailPosition = (position + turbulence) * shapeDetailRepeat + shapeDetailOffset;\n    float detail = texture(shapeDetailTexture, detailPosition).r;\n    // Fluffy at the top and whippy at the bottom.\n    vec4 modifier = mix(\n      vec4(pow(detail, 6.0)),\n      vec4(1.0 - detail),\n      remapClamped(weather.heightFraction, vec4(0.2), vec4(0.4))\n    );\n    modifier = mix(vec4(0.0), modifier, shapeDetailAmounts);\n    density = remapClamped(density * 2.0, vec4(modifier * 0.5), vec4(1.0));\n\n    #ifdef DEBUG_SHOW_SAMPLE_COUNT\n    ++sampleCount.z;\n    #endif // DEBUG_SHOW_SAMPLE_COUNT\n  }\n  #endif // SHAPE_DETAIL\n\n  // Apply the density profiles.\n  density = saturate(density * densityScales * getLayerDensity(weather.heightFraction));\n\n  MediaSample media;\n  float densitySum = density.x + density.y + density.z + density.w;\n  media.weight = density / densitySum;\n  media.scattering = densitySum * scatteringCoefficient;\n  media.extinction = densitySum * absorptionCoefficient + media.scattering;\n  return media;\n}\n\nMediaSample sampleMedia(\n  const WeatherSample weather,\n  const vec3 position,\n  const vec2 uv,\n  const float mipLevel,\n  const float jitter\n) {\n  ivec3 sampleCount;\n  return sampleMedia(weather, position, uv, mipLevel, jitter, sampleCount);\n}\n";
 
 // raw-text:/home/wbterminal/WorldBuilder-ACME-Edition/external/holtburger/apps/holtburger-web/vendor/takram-three-clouds/src/shaders/clouds.vert
 var clouds_default3 = 'precision highp float;\nprecision highp sampler3D;\n\n#include "atmosphere/bruneton/definitions"\n\nuniform AtmosphereParameters ATMOSPHERE;\nuniform vec3 SUN_SPECTRAL_RADIANCE_TO_LUMINANCE;\nuniform vec3 SKY_SPECTRAL_RADIANCE_TO_LUMINANCE;\n\nuniform sampler2D transmittance_texture;\nuniform sampler3D scattering_texture;\nuniform sampler2D irradiance_texture;\nuniform sampler3D single_mie_scattering_texture;\nuniform sampler3D higher_order_scattering_texture;\n\n#include "atmosphere/bruneton/common"\n#include "atmosphere/bruneton/runtime"\n\n#include "types"\n\nuniform mat4 inverseProjectionMatrix;\nuniform mat4 inverseViewMatrix;\nuniform vec3 cameraPosition;\nuniform mat4 worldToECEFMatrix;\nuniform vec3 altitudeCorrection;\n\n// Atmosphere\nuniform float bottomRadius;\nuniform vec3 sunDirection;\n\n// Cloud layers\nuniform float minHeight;\nuniform float maxHeight;\n\nlayout(location = 0) in vec3 position;\n\nout vec2 vUv;\nout vec3 vCameraPosition;\nout vec3 vCameraDirection; // Direction to the center of screen\nout vec3 vRayDirection; // Direction to the texel\nout vec3 vViewPosition;\n\nout GroundIrradiance vGroundIrradiance;\nout CloudsIrradiance vCloudsIrradiance;\n\nvoid sampleSunSkyIrradiance(const vec3 positionECEF) {\n  vGroundIrradiance.sun = GetSunAndSkyScalarIrradiance(\n    positionECEF * METER_TO_LENGTH_UNIT,\n    sunDirection,\n    vGroundIrradiance.sky\n  );\n\n  vec3 surfaceNormal = normalize(positionECEF);\n  vec2 radii = (bottomRadius + vec2(minHeight, maxHeight)) * METER_TO_LENGTH_UNIT;\n  vCloudsIrradiance.minSun = GetSunAndSkyScalarIrradiance(\n    surfaceNormal * radii.x,\n    sunDirection,\n    vCloudsIrradiance.minSky\n  );\n  vCloudsIrradiance.maxSun = GetSunAndSkyScalarIrradiance(\n    surfaceNormal * radii.y,\n    sunDirection,\n    vCloudsIrradiance.maxSky\n  );\n}\n\nvoid main() {\n  vUv = position.xy * 0.5 + 0.5;\n\n  vec3 viewPosition = (inverseProjectionMatrix * vec4(position, 1.0)).xyz;\n  vec3 worldDirection = (inverseViewMatrix * vec4(viewPosition.xyz, 0.0)).xyz;\n  vec3 cameraDirection = normalize((inverseViewMatrix * vec4(0.0, 0.0, -1.0, 0.0)).xyz);\n  vCameraPosition = (worldToECEFMatrix * vec4(cameraPosition, 1.0)).xyz;\n  vCameraDirection = (worldToECEFMatrix * vec4(cameraDirection, 0.0)).xyz;\n  vRayDirection = (worldToECEFMatrix * vec4(worldDirection, 0.0)).xyz;\n  vViewPosition = viewPosition;\n\n  sampleSunSkyIrradiance(vCameraPosition + altitudeCorrection);\n\n  gl_Position = vec4(position.xy, 1.0, 1.0);\n}\n';
@@ -2692,8 +2727,9 @@ var CloudsPass = class extends PassBase {
     this.currentMaterial.uniforms.frame.value = frame;
     this.resolveMaterial.uniforms.frame.value = frame;
     this.copyCameraSettings(this.mainCamera);
-    this.resolveMaterial.uniforms.cameraFar.value = this.currentMaterial.uniforms.cameraFar.value;
-    this.resolveMaterial.uniforms.targetUvScale.value.copy(this.currentMaterial.uniforms.targetUvScale.value);
+    const { cameraFar, targetUvScale } = this.currentMaterial.uniforms;
+    this.resolveMaterial.uniforms.cameraFar.value = cameraFar.value;
+    this.resolveMaterial.uniforms.targetUvScale.value.copy(targetUvScale.value);
     this.copyShadow();
     this.currentPass.render(renderer, null, this.currentRenderTarget);
     this.resolvePass.render(renderer, null, this.resolveRenderTarget);
@@ -2719,7 +2755,9 @@ var CloudsPass = class extends PassBase {
     }
     this.resolveRenderTarget.setSize(width, height);
     this.resolveMaterial.setSize(width, height);
-    this.resolveMaterial.uniforms.targetUvScale.value.copy(this.currentMaterial.uniforms.targetUvScale.value);
+    this.resolveMaterial.uniforms.targetUvScale.value.copy(
+      this.currentMaterial.uniforms.targetUvScale.value
+    );
     this.historyRenderTarget.setSize(width, height);
   }
   setShadowSize(width, height, depth2) {
@@ -2780,23 +2818,22 @@ import { ShaderPass as ShaderPass2 } from "postprocessing";
 
 // src/helpers/setArrayRenderTargetLayers.ts
 function setArrayRenderTargetLayers(renderer, outputBuffer) {
-  const property = renderer.properties.get(outputBuffer.texture);
-  const glTexture = property.__webglTexture;
   const gl = renderer.getContext();
   invariant(gl instanceof WebGL2RenderingContext);
   renderer.setRenderTarget(outputBuffer);
+  const property = renderer.properties.get(outputBuffer.texture);
+  const glTexture = property.__webglTexture;
+  invariant(glTexture != null);
   const drawBuffers = [];
-  if (glTexture != null) {
-    for (let layer = 0; layer < outputBuffer.depth; ++layer) {
-      gl.framebufferTextureLayer(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT0 + layer,
-        glTexture,
-        0,
-        layer
-      );
-      drawBuffers.push(gl.COLOR_ATTACHMENT0 + layer);
-    }
+  for (let layer = 0; layer < outputBuffer.depth; ++layer) {
+    gl.framebufferTextureLayer(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0 + layer,
+      glTexture,
+      0,
+      layer
+    );
+    drawBuffers.push(gl.COLOR_ATTACHMENT0 + layer);
   }
   gl.drawBuffers(drawBuffers);
 }
@@ -2831,7 +2868,7 @@ import {
 import { math as math2, raySphereIntersection as raySphereIntersection2 } from "@takram/three-geospatial/shaders";
 
 // raw-text:/home/wbterminal/WorldBuilder-ACME-Edition/external/holtburger/apps/holtburger-web/vendor/takram-three-clouds/src/shaders/shadow.frag
-var shadow_default = 'precision highp float;\nprecision highp sampler3D;\n\n#include <common>\n\n#include "core/math"\n#include "core/raySphereIntersection"\n#include "types"\n#include "parameters"\n#include "structuredSampling"\n#include "clouds"\n\nuniform mat4 inverseShadowMatrices[CASCADE_COUNT];\nuniform mat4 reprojectionMatrices[CASCADE_COUNT];\n\n// Primary raymarch\nuniform int maxIterationCount;\nuniform float minStepSize;\nuniform float maxStepSize;\nuniform float opticalDepthTailScale;\n\nin vec2 vUv;\n\nlayout(location = 0) out vec4 outputColor[CASCADE_COUNT];\n\n// Redundant notation for prettier.\n#if CASCADE_COUNT == 1\nlayout(location = 1) out vec3 outputDepthVelocity[CASCADE_COUNT];\n#elif CASCADE_COUNT == 2\nlayout(location = 2) out vec3 outputDepthVelocity[CASCADE_COUNT];\n#elif CASCADE_COUNT == 3\nlayout(location = 3) out vec3 outputDepthVelocity[CASCADE_COUNT];\n#elif CASCADE_COUNT == 4\nlayout(location = 4) out vec3 outputDepthVelocity[CASCADE_COUNT];\n#endif // CASCADE_COUNT\n\nvec4 marchClouds(\n  const vec3 rayOrigin,\n  const vec3 rayDirection,\n  const float maxRayDistance,\n  const float jitter,\n  const float mipLevel\n) {\n  // Setup structured volume sampling (SVS).\n  // While SVS introduces spatial aliasing, it is indeed temporally stable,\n  // which is important for lower-resolution shadow maps where a flickering\n  // single pixel can be highly noticeable.\n  vec3 normal = getStructureNormal(rayDirection, jitter);\n  float rayDistance;\n  float stepSize;\n  intersectStructuredPlanes(\n    normal,\n    rayOrigin,\n    rayDirection,\n    clamp(maxRayDistance / float(maxIterationCount), minStepSize, maxStepSize),\n    rayDistance,\n    stepSize\n  );\n\n  #ifdef TEMPORAL_JITTER\n  rayDistance -= stepSize * jitter;\n  #endif // TEMPORAL_JITTER\n\n  float extinctionSum = 0.0;\n  float maxOpticalDepth = 0.0;\n  float maxOpticalDepthTail = 0.0;\n  float transmittanceIntegral = 1.0;\n  float weightedDistanceSum = 0.0;\n  float transmittanceSum = 0.0;\n\n  int sampleCount = 0;\n  for (int i = 0; i < maxIterationCount; ++i) {\n    if (rayDistance > maxRayDistance) {\n      break; // Termination\n    }\n\n    vec3 position = rayDistance * rayDirection + rayOrigin;\n    float height = length(position) - bottomRadius;\n\n    #if !defined(DEBUG_MARCH_INTERVALS)\n    if (insideLayerIntervals(height)) {\n      rayDistance += stepSize;\n      continue;\n    }\n    #endif // !defined(DEBUG_MARCH_INTERVALS)\n\n    // Sample rough weather.\n    vec2 uv = getGlobeUv(position);\n    WeatherSample weather = sampleWeather(uv, height, mipLevel);\n\n    if (any(greaterThan(weather.density, vec4(minDensity)))) {\n      // Sample detailed participating media.\n      // Note this assumes an homogeneous medium.\n      MediaSample media = sampleMedia(weather, position, uv, mipLevel, jitter);\n      if (media.extinction > minExtinction) {\n        extinctionSum += media.extinction;\n        maxOpticalDepth += media.extinction * stepSize;\n        transmittanceIntegral *= exp(-media.extinction * stepSize);\n        weightedDistanceSum += rayDistance * transmittanceIntegral;\n        transmittanceSum += transmittanceIntegral;\n        ++sampleCount;\n      }\n    }\n\n    if (transmittanceIntegral <= minTransmittance) {\n      // A large amount of optical depth accumulates in the tail, beyond the\n      // point of minimum transmittance. The expected optical depth seems to\n      // decrease exponentially with the number of samples taken before reaching\n      // the minimum transmittance.\n      // See the discussion here: https://x.com/shotamatsuda/status/1886259549931520437\n      maxOpticalDepthTail = min(\n        opticalDepthTailScale * stepSize * exp(float(1 - sampleCount)),\n        stepSize * 0.5 // Excessive optical depth only introduces aliasing.\n      );\n      break; // Early termination\n    }\n    rayDistance += stepSize;\n  }\n\n  if (sampleCount == 0) {\n    return vec4(maxRayDistance, 0.0, 0.0, 0.0);\n  }\n  float frontDepth = min(weightedDistanceSum / transmittanceSum, maxRayDistance);\n  float meanExtinction = extinctionSum / float(sampleCount);\n  return vec4(frontDepth, meanExtinction, maxOpticalDepth, maxOpticalDepthTail);\n}\n\nvoid getRayNearFar(\n  const vec3 sunPosition,\n  const vec3 rayDirection,\n  out float rayNear,\n  out float rayFar\n) {\n  vec4 firstIntersections = raySphereFirstIntersection(\n    sunPosition,\n    rayDirection,\n    vec3(0.0),\n    bottomRadius + vec4(shadowTopHeight, shadowBottomHeight, 0.0, 0.0)\n  );\n  rayNear = max(0.0, firstIntersections.x);\n  rayFar = firstIntersections.y;\n  if (rayFar < 0.0) {\n    rayFar = 1e6;\n  }\n}\n\nvoid cascade(\n  const int cascadeIndex,\n  const float mipLevel,\n  out vec4 outputColor,\n  out vec3 outputDepthVelocity\n) {\n  vec2 clip = vUv * 2.0 - 1.0;\n  vec4 point = inverseShadowMatrices[cascadeIndex] * vec4(clip.xy, -1.0, 1.0);\n  point /= point.w;\n  vec3 sunPosition = (worldToECEFMatrix * vec4(point.xyz, 1.0)).xyz + altitudeCorrection;\n\n  vec3 rayDirection = normalize(-sunDirection);\n  float rayNear;\n  float rayFar;\n  getRayNearFar(sunPosition, rayDirection, rayNear, rayFar);\n\n  vec3 rayOrigin = rayNear * rayDirection + sunPosition;\n  float stbn = getSTBN();\n  vec4 color = marchClouds(rayOrigin, rayDirection, rayFar - rayNear, stbn, mipLevel);\n  outputColor = color;\n\n  // Velocity for temporal resolution.\n  #ifdef TEMPORAL_PASS\n  vec3 frontPosition = color.x * rayDirection + rayOrigin;\n  vec3 frontPositionWorld = (ecefToWorldMatrix * vec4(frontPosition - altitudeCorrection, 1.0)).xyz;\n  vec4 prevClip = reprojectionMatrices[cascadeIndex] * vec4(frontPositionWorld, 1.0);\n  prevClip /= prevClip.w;\n  vec2 prevUv = prevClip.xy * 0.5 + 0.5;\n  vec2 velocity = (vUv - prevUv) * resolution;\n  outputDepthVelocity = vec3(color.x, velocity);\n  #else // TEMPORAL_PASS\n  outputDepthVelocity = vec3(0.0);\n  #endif // TEMPORAL_PASS\n}\n\n// TODO: Calculate from the main camera frustum perhaps?\nconst float mipLevels[4] = float[4](0.0, 0.5, 1.0, 2.0);\n\nvoid main() {\n  #pragma unroll_loop_start\n  for (int i = 0; i < 4; ++i) {\n    #if UNROLLED_LOOP_INDEX < CASCADE_COUNT\n    cascade(UNROLLED_LOOP_INDEX, mipLevels[i], outputColor[i], outputDepthVelocity[i]);\n    #endif // UNROLLED_LOOP_INDEX < CASCADE_COUNT\n  }\n  #pragma unroll_loop_end\n}\n';
+var shadow_default = 'precision highp float;\nprecision highp sampler3D;\n\n#include <common>\n\n#include "core/math"\n#include "core/raySphereIntersection"\n#include "types"\n#include "parameters"\n#include "structuredSampling"\n#include "clouds"\n\nuniform mat4 inverseShadowMatrices[CASCADE_COUNT];\nuniform mat4 reprojectionMatrices[CASCADE_COUNT];\n\n// Primary raymarch\nuniform int maxIterationCount;\nuniform float minStepSize;\nuniform float maxStepSize;\nuniform float opticalDepthTailScale;\n\nin vec2 vUv;\n\nlayout(location = 0) out vec4 outputColor[CASCADE_COUNT];\n\n// Redundant notation for prettier.\n#if CASCADE_COUNT == 1\nlayout(location = 1) out vec3 outputDepthVelocity[CASCADE_COUNT];\n#elif CASCADE_COUNT == 2\nlayout(location = 2) out vec3 outputDepthVelocity[CASCADE_COUNT];\n#elif CASCADE_COUNT == 3\nlayout(location = 3) out vec3 outputDepthVelocity[CASCADE_COUNT];\n#elif CASCADE_COUNT == 4\nlayout(location = 4) out vec3 outputDepthVelocity[CASCADE_COUNT];\n#endif // CASCADE_COUNT\n\nvec4 marchClouds(\n  const vec3 rayOrigin,\n  const vec3 rayDirection,\n  const float maxRayDistance,\n  const float jitter,\n  const float mipLevel\n) {\n  // Setup structured volume sampling (SVS).\n  // While SVS introduces spatial aliasing, it is indeed temporally stable,\n  // which is important for lower-resolution shadow maps where a flickering\n  // single pixel can be highly noticeable.\n  vec3 normal = getStructureNormal(rayDirection, jitter);\n  float rayDistance;\n  float stepSize;\n  intersectStructuredPlanes(\n    normal,\n    rayOrigin,\n    rayDirection,\n    clamp(maxRayDistance / float(maxIterationCount), minStepSize, maxStepSize),\n    rayDistance,\n    stepSize\n  );\n\n  #ifdef TEMPORAL_JITTER\n  rayDistance -= stepSize * jitter;\n  #endif // TEMPORAL_JITTER\n\n  float extinctionSum = 0.0;\n  float maxOpticalDepth = 0.0;\n  float maxOpticalDepthTail = 0.0;\n  float transmittanceIntegral = 1.0;\n  float weightedDistanceSum = 0.0;\n  float transmittanceSum = 0.0;\n\n  int sampleCount = 0;\n  for (int i = 0; i < maxIterationCount; ++i) {\n    if (rayDistance > maxRayDistance) {\n      break; // Termination\n    }\n\n    vec3 position = rayDistance * rayDirection + rayOrigin;\n    float height = length(position) - bottomRadius;\n\n    #if !defined(DEBUG_MARCH_INTERVALS)\n    if (insideLayerIntervals(height)) {\n      rayDistance += stepSize;\n      continue;\n    }\n    #endif // !defined(DEBUG_MARCH_INTERVALS)\n\n    // Sample rough weather.\n    vec2 uv = getGlobeUv(position);\n    WeatherSample weather = sampleWeather(uv, height, mipLevel);\n\n    if (any(greaterThan(weather.density, vec4(minDensity)))) {\n      // Sample detailed participating media.\n      // Note this assumes an homogeneous medium.\n      MediaSample media = sampleMedia(weather, position, uv, mipLevel, jitter);\n      if (media.extinction > minExtinction) {\n        extinctionSum += media.extinction;\n        maxOpticalDepth += media.extinction * stepSize;\n        transmittanceIntegral *= exp(-media.extinction * stepSize);\n        weightedDistanceSum += rayDistance * transmittanceIntegral;\n        transmittanceSum += transmittanceIntegral;\n        ++sampleCount;\n      }\n    }\n\n    if (transmittanceIntegral <= minTransmittance) {\n      // A large amount of optical depth accumulates in the tail, beyond the\n      // point of minimum transmittance. The expected optical depth seems to\n      // decrease exponentially with the number of samples taken before reaching\n      // the minimum transmittance.\n      // See the discussion here: https://x.com/shotamatsuda/status/1886259549931520437\n      maxOpticalDepthTail = min(\n        opticalDepthTailScale * stepSize * exp(float(1 - sampleCount)),\n        stepSize * 0.5 // Excessive optical depth only introduces aliasing.\n      );\n      break; // Early termination\n    }\n    rayDistance += stepSize;\n  }\n\n  if (sampleCount == 0) {\n    return vec4(maxRayDistance, 0.0, 0.0, 0.0);\n  }\n  // A dense first step can extinguish the ray completely (exp underflow).\n  // That sample IS the front. Avoid 0/0, including subnormal reciprocals.\n  float frontDepth = transmittanceSum > 1e-30\n    ? min(weightedDistanceSum / transmittanceSum, maxRayDistance)\n    : rayDistance;\n  float meanExtinction = extinctionSum / float(sampleCount);\n  return vec4(frontDepth, meanExtinction, maxOpticalDepth, maxOpticalDepthTail);\n}\n\nvoid getRayNearFar(\n  const vec3 sunPosition,\n  const vec3 rayDirection,\n  out float rayNear,\n  out float rayFar\n) {\n  vec4 firstIntersections = raySphereFirstIntersection(\n    sunPosition,\n    rayDirection,\n    vec3(0.0),\n    bottomRadius + vec4(shadowTopHeight, shadowBottomHeight, 0.0, 0.0)\n  );\n  rayNear = max(0.0, firstIntersections.x);\n  rayFar = firstIntersections.y;\n  if (rayFar < 0.0) {\n    rayFar = 1e6;\n  }\n}\n\nvoid cascade(\n  const int cascadeIndex,\n  const float mipLevel,\n  out vec4 outputColor,\n  out vec3 outputDepthVelocity\n) {\n  vec2 clip = vUv * 2.0 - 1.0;\n  vec4 point = inverseShadowMatrices[cascadeIndex] * vec4(clip.xy, -1.0, 1.0);\n  point /= point.w;\n  vec3 sunPosition = (worldToECEFMatrix * vec4(point.xyz, 1.0)).xyz + altitudeCorrection;\n\n  vec3 rayDirection = normalize(-sunDirection);\n  float rayNear;\n  float rayFar;\n  getRayNearFar(sunPosition, rayDirection, rayNear, rayFar);\n\n  vec3 rayOrigin = rayNear * rayDirection + sunPosition;\n  float stbn = getSTBN();\n  vec4 color = marchClouds(rayOrigin, rayDirection, rayFar - rayNear, stbn, mipLevel);\n  // Half-float attachments. Empty columns may span up to 1e6 m at\n  // sunset and jitter can put the first sample just ahead of the ray.\n  // Keep the unquantized distance for the reprojection below.\n  outputColor = vec4(clamp(color.x, 0.0, 65504.0), color.yzw);\n\n  // Velocity for temporal resolution.\n  #ifdef TEMPORAL_PASS\n  vec3 frontPosition = color.x * rayDirection + rayOrigin;\n  vec3 frontPositionWorld = (ecefToWorldMatrix * vec4(frontPosition - altitudeCorrection, 1.0)).xyz;\n  vec4 prevClip = reprojectionMatrices[cascadeIndex] * vec4(frontPositionWorld, 1.0);\n  prevClip /= prevClip.w;\n  vec2 prevUv = prevClip.xy * 0.5 + 0.5;\n  vec2 velocity = (vUv - prevUv) * resolution;\n  outputDepthVelocity = vec3(outputColor.x, clamp(velocity, -65504.0, 65504.0));\n  #else // TEMPORAL_PASS\n  outputDepthVelocity = vec3(0.0);\n  #endif // TEMPORAL_PASS\n}\n\n// TODO: Calculate from the main camera frustum perhaps?\nconst float mipLevels[4] = float[4](0.0, 0.5, 1.0, 2.0);\n\nvoid main() {\n  #pragma unroll_loop_start\n  for (int i = 0; i < 4; ++i) {\n    #if UNROLLED_LOOP_INDEX < CASCADE_COUNT\n    cascade(UNROLLED_LOOP_INDEX, mipLevels[i], outputColor[i], outputDepthVelocity[i]);\n    #endif // UNROLLED_LOOP_INDEX < CASCADE_COUNT\n  }\n  #pragma unroll_loop_end\n}\n';
 
 // raw-text:/home/wbterminal/WorldBuilder-ACME-Edition/external/holtburger/apps/holtburger-web/vendor/takram-three-clouds/src/shaders/shadow.vert
 var shadow_default2 = "precision highp float;\n\nlayout(location = 0) in vec3 position;\n\nout vec2 vUv;\n\nvoid main() {\n  vUv = position.xy * 0.5 + 0.5;\n  gl_Position = vec4(position.xy, 1.0, 1.0);\n}\n";
@@ -2939,7 +2976,89 @@ import {
 } from "@takram/three-geospatial";
 
 // raw-text:/home/wbterminal/WorldBuilder-ACME-Edition/external/holtburger/apps/holtburger-web/vendor/takram-three-clouds/src/shaders/shadowResolve.frag
-var shadowResolve_default = 'precision highp float;\nprecision highp sampler2DArray;\n\n#define VARIANCE_9_SAMPLES 1\n#define VARIANCE_SAMPLER_ARRAY 1\n\n#include "varianceClipping"\n\nuniform sampler2DArray inputBuffer;\nuniform sampler2DArray historyBuffer;\n\nuniform vec2 texelSize;\nuniform float varianceGamma;\nuniform float temporalAlpha;\n\nin vec2 vUv;\n\nlayout(location = 0) out vec4 outputColor[CASCADE_COUNT];\n\nconst ivec2 neighborOffsets[9] = ivec2[9](\n  ivec2(-1, -1),\n  ivec2(-1, 0),\n  ivec2(-1, 1),\n  ivec2(0, -1),\n  ivec2(0, 0),\n  ivec2(0, 1),\n  ivec2(1, -1),\n  ivec2(1, 0),\n  ivec2(1, 1)\n);\n\nvec4 getClosestFragment(const ivec3 coord) {\n  vec4 result = vec4(1e7, 0.0, 0.0, 0.0);\n  vec4 neighbor;\n  #pragma unroll_loop_start\n  for (int i = 0; i < 9; ++i) {\n    neighbor = texelFetchOffset(\n      inputBuffer,\n      coord + ivec3(0, 0, CASCADE_COUNT),\n      0,\n      neighborOffsets[i]\n    );\n    if (neighbor.r < result.r) {\n      result = neighbor;\n    }\n  }\n  #pragma unroll_loop_end\n  return result;\n}\n\nvoid cascade(const int cascadeIndex, out vec4 outputColor) {\n  ivec3 coord = ivec3(gl_FragCoord.xy, cascadeIndex);\n  vec4 current = texelFetch(inputBuffer, coord, 0);\n\n  vec4 depthVelocity = getClosestFragment(coord);\n  vec2 velocity = depthVelocity.gb * texelSize;\n  vec2 prevUv = vUv - velocity;\n  if (prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0) {\n    outputColor = current;\n    return; // Rejection\n  }\n\n  vec4 history = texture(historyBuffer, vec3(prevUv, float(cascadeIndex)));\n  vec4 clippedHistory = varianceClipping(inputBuffer, coord, current, history, varianceGamma);\n  outputColor = mix(clippedHistory, current, temporalAlpha);\n}\n\nvoid main() {\n  #pragma unroll_loop_start\n  for (int i = 0; i < 4; ++i) {\n    #if UNROLLED_LOOP_INDEX < CASCADE_COUNT\n    cascade(UNROLLED_LOOP_INDEX, outputColor[i]);\n    #endif // UNROLLED_LOOP_INDEX < CASCADE_COUNT\n  }\n  #pragma unroll_loop_end\n}\n';
+var shadowResolve_default = `precision highp float;
+precision highp sampler2DArray;
+
+#define VARIANCE_9_SAMPLES 1
+#define VARIANCE_SAMPLER_ARRAY 1
+
+#include "varianceClipping"
+
+uniform sampler2DArray inputBuffer;
+uniform sampler2DArray historyBuffer;
+
+uniform vec2 texelSize;
+uniform float varianceGamma;
+uniform float temporalAlpha;
+
+in vec2 vUv;
+
+layout(location = 0) out vec4 outputColor[CASCADE_COUNT];
+
+const ivec2 neighborOffsets[9] = ivec2[9](
+  ivec2(-1, -1),
+  ivec2(-1, 0),
+  ivec2(-1, 1),
+  ivec2(0, -1),
+  ivec2(0, 0),
+  ivec2(0, 1),
+  ivec2(1, -1),
+  ivec2(1, 0),
+  ivec2(1, 1)
+);
+
+vec4 getClosestFragment(const ivec3 coord) {
+  vec4 result = vec4(1e7, 0.0, 0.0, 0.0);
+  vec4 neighbor;
+  #pragma unroll_loop_start
+  for (int i = 0; i < 9; ++i) {
+    neighbor = texelFetchOffset(
+      inputBuffer,
+      coord + ivec3(0, 0, CASCADE_COUNT),
+      0,
+      neighborOffsets[i]
+    );
+    if (neighbor.r < result.r) {
+      result = neighbor;
+    }
+  }
+  #pragma unroll_loop_end
+  return result;
+}
+
+void cascade(const int cascadeIndex, out vec4 outputColor) {
+  ivec3 coord = ivec3(gl_FragCoord.xy, cascadeIndex);
+  vec4 current = texelFetch(inputBuffer, coord, 0);
+
+  vec4 depthVelocity = getClosestFragment(coord);
+  vec2 velocity = depthVelocity.gb * texelSize;
+  vec2 prevUv = vUv - velocity;
+  if (prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0) {
+    outputColor = current;
+    return; // Rejection
+  }
+
+  vec4 history = texture(historyBuffer, vec3(prevUv, float(cascadeIndex)));
+  // One non-finite texel spreads through bilinear reprojection every frame.
+  // Variance clipping and mixing can't recover it. Reseed this texel only.
+  if (any(isnan(history)) || any(isinf(history))) {
+    outputColor = current;
+    return;
+  }
+  vec4 clippedHistory = varianceClipping(inputBuffer, coord, current, history, varianceGamma);
+  outputColor = mix(clippedHistory, current, temporalAlpha);
+}
+
+void main() {
+  #pragma unroll_loop_start
+  for (int i = 0; i < 4; ++i) {
+    #if UNROLLED_LOOP_INDEX < CASCADE_COUNT
+    cascade(UNROLLED_LOOP_INDEX, outputColor[i]);
+    #endif // UNROLLED_LOOP_INDEX < CASCADE_COUNT
+  }
+  #pragma unroll_loop_end
+}
+`;
 
 // raw-text:/home/wbterminal/WorldBuilder-ACME-Edition/external/holtburger/apps/holtburger-web/vendor/takram-three-clouds/src/shaders/shadowResolve.vert
 var shadowResolve_default2 = "precision highp float;\n\nlayout(location = 0) in vec3 position;\n\nout vec2 vUv;\n\nvoid main() {\n  vUv = position.xy * 0.5 + 0.5;\n  gl_Position = vec4(position.xy, 1.0, 1.0);\n}\n";

@@ -3,7 +3,7 @@
 // WHAT THIS IS (SPEC §1.3 / pass-05 D-05.4 + S3; task T14). One Web Worker,
 // count 1, WASM-FREE BY DESIGN (pass-05: deliberately topology-neutral — it
 // must never couple texture throughput to bake jobs or to the wasm-instance
-// census), owning three CPU-side jobs:
+// census), owning these CPU-side jobs:
 //
 //   kind:"xu7"              XUBC7 (basisu KTX2) → BC7 transcode, on this
 //                           worker's OWN transcoder instance (1.04 MB wasm per
@@ -18,10 +18,13 @@
 //   kind:"nra-derive"       standalone NRA derivation from an RGBA8 plane
 //                           (the ST5 consumer's seam; no transcoder needed).
 //
+//   kind:"exr"              OpenEXR sky volume → half-float pixels. Imports
+//                           the CPU parser lazily, only on the EXR path.
+//
 // RESULTS-ENQUEUE-ONLY (pass-08 D-08.4/D-08.5): this worker produces CPU-side
-// transferable results ONLY. It never creates GPU objects, never touches
-// three.js, and NEVER FETCHES — bytes are handed in by the main thread (the
-// fetch authority, pass-03 D-03.3). The main thread reconstructs `parseHbc7`-
+// transferable results ONLY. It creates no GPU objects and never fetches
+// texture data. The main thread supplies the bytes (pass-03 D-03.3).
+// The main thread reconstructs `parseHbc7`-
 // shaped subarray views over the returned buffer and uploads on its existing
 // schedule.
 //
@@ -873,6 +876,17 @@ export async function handleTextureWorkerMessage(data, post) {
         }
       }
       post(reply, transfers);
+      return;
+    }
+    if (kind === "exr") {
+      // The vendor sync pins EXRLoader to three.core.js with a relative
+      // import so this also resolves without the page's import map.
+      const { EXRLoader } = await import("../vendor/three/examples/jsm/loaders/EXRLoader.js");
+      const { width, height, data: pixels, type, format, colorSpace } = new EXRLoader().parse(data.bytes);
+      post(
+        { type: "result", seq, kind, ok: true, image: { width, height, data: pixels, type, format, colorSpace } },
+        [pixels.buffer],
+      );
       return;
     }
     if (kind === "terrain-assemble") {

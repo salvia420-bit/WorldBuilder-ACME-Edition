@@ -124,6 +124,7 @@ import { createScatterPool, SCATTER_FADE_GLSL, scatterHash01 } from "./terrain_s
 // ?rustTerrainFx (2026-10-26, lane E, default OFF): the pool's per-frame
 // re-scatter plan from Rust (null with the flag off ⇒ the pool's own loops).
 import { rustScatterPlanner } from "./rust/terrain_fx.js";
+import { onPavement, terrainPaving } from "./terrain_paving.js";
 import { registerTerrainVfx, unregisterTerrainVfx, lbKeyFromXY } from "./terrain_vfx.js";
 import {
   terrainSandEnabled,
@@ -702,6 +703,8 @@ uniform vec2  uPulseOffset; // integral of dir x sheet drift dt (AC metres, DOWN
 uniform float uPulseThreshold;
 uniform float uPulseSoft;
 uniform float uGate;       // weather gate (dry x wind), CPU side
+uniform vec4 uTerminalSlab;
+uniform vec4 uWarehouseSlab;
 uniform vec3  uLightDir;   // terrain light: uAcSunVec (AC, to the sun)
 uniform vec3  uLightSun;   // terrain light: uAcSunColor
 uniform vec3  uLightAmb;   // terrain light: uAcAmbColor * uAcAmbLevel
@@ -726,6 +729,14 @@ float sandNoise2D(vec2 p) {
   float d = sandHash21(i + vec2(1.0, 1.0));
   vec2 u = f * f * (3.0 - 2.0 * f);
   return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// One weight for the entire ribbon. Include the ends and the meander
+// so a moving ribbon never gets clipped into a long screen-space triangle.
+float sandOffSlab(vec2 xy, vec4 slab, float reach) {
+  if (slab.z <= slab.x) return 1.0;
+  vec2 d = max(slab.xy - xy, xy - slab.zw);
+  return smoothstep(reach, reach + 1.5, max(d.x, d.y));
 }
 
 void main() {
@@ -795,6 +806,9 @@ void main() {
   // (LINEAR). Instance-constant on purpose: the collapse test below must treat
   // every vertex of one ribbon alike.
   float fade = hbScatterFade(centreXy);
+  float reach = 0.5 * aScale.x + abs(uWaveAmp) + aScale.y;
+  fade *= min(sandOffSlab(centreXy, uTerminalSlab, reach),
+              sandOffSlab(centreXy, uWarehouseSlab, reach));
   float a = pulse * lifeFade * fade * aStreak.w * uGate * liveScale;
 
   // Lit like the ground it blows over: the retail per-vertex Gouraud term the
@@ -924,6 +938,7 @@ function _set3(dst, x, y, z) {
  * @param {object} [opts.tuning]   a LIVE tuning object (read at fill + apply).
  */
 export function createSandStreamerField(opts = {}) {
+  const paving = terrainPaving(opts.parent);
   const THREE = opts.THREE || null;
   const count = Math.max(1, Math.round(Number.isFinite(opts.count) ? opts.count : 2000));
   const radiusM = Math.min(512, Math.max(8, Number.isFinite(opts.radiusM) ? opts.radiusM : 64));
@@ -959,6 +974,8 @@ export function createSandStreamerField(opts = {}) {
     uPulseThreshold: { value: tuning.pulseThreshold },
     uPulseSoft: { value: tuning.pulseSoft },
     uGate: { value: streamerGate(null, tuning) },
+    uTerminalSlab: { value: paving.terminal },
+    uWarehouseSlab: { value: paving.warehouse },
     uLightDir: { value: null },
     uLightSun: { value: null },
     uLightAmb: { value: null },
@@ -1175,6 +1192,12 @@ export function createSandStreamerField(opts = {}) {
       const po = uniforms.uPulseOffset.value;
       if (po) { po.x = state.pulseX; po.y = state.pulseY; }
       state.lastRescattered = pool.update(dt, px, py, pz);
+      // Keep the planner and wind advancing even when no ribbon can be
+      // seen. Clearing the slab restores the draw without a rescan.
+      if (mesh) {
+        mesh.count = uniforms.uGate.value <= 0 || onPavement(paving, px, py, radiusM)
+          ? 0 : pool.drawCount;
+      }
       return state.lastRescattered;
     },
     /**
@@ -1625,6 +1648,7 @@ function _devilPosition(sl, progress) {
   devilWanderOffset(sl.seed, sl.lifeIdx, progress, _wind.x, _wind.y, _L, _wander);
   const x = sl.homeX + _wander.x;
   const y = sl.homeY + _wander.y;
+  if (_sand && onPavement(_sand.paving, x, y)) return null;
   const oracle = _sand ? _sand.oracleRef() : null;
   const s = oracle && typeof oracle.sample === "function" ? oracle.sample(x, y, _sampleScratch) : null;
   if (!s || s.family !== FAM_SAND || s.hasHeight === false || !Number.isFinite(s.height)) return null;
@@ -2104,10 +2128,12 @@ export function initTerrainSand(opts = {}) {
   const devilsOn = terrainSandDevilsEnabled();
   if (!streamersOn && !devilsOn) return null;      // sparkle is terrain.js's
 
+  const parent = opts.parent || scene3d?.terrainGroup?.parent || null;
   _sand = {
     THREE: opts.THREE || null,
     scene3d,
-    parent: opts.parent || scene3d?.terrainGroup?.parent || null,
+    parent,
+    paving: terrainPaving(parent),
     globals: opts.globals || null,
     readEnv: typeof opts.readEnv === "function" ? opts.readEnv : null,
     getParticleManager: typeof opts.getParticleManager === "function"

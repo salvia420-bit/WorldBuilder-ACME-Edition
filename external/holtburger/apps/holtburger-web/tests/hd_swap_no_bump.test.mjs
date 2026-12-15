@@ -217,7 +217,9 @@ function repointRun(search) {
   const base = new THREE.MeshStandardMaterial({ map: old });
   base.emissiveMap = old; // the Luminous alias (applyFloatLumDiffuse)
   cache.materials.set(D, base);
-  const clones = [cache.getCachedFloorBias(D), cache.getCachedStaticBias(D), cache.getCachedCellBaked(D)];
+  const particle = new THREE.MeshBasicMaterial({ map: old });
+  cache.particleUnlitMaterials.set(D, particle);
+  const clones = [cache.getCachedFloorBias(D), cache.getCachedStaticBias(D), cache.getCachedCellBaked(D), particle];
   // a clone whose map slot is EMPTY: re-pointing it is a presence change
   const empty = new THREE.MeshStandardMaterial();
   cache.frontSideMaterials.set(D, empty);
@@ -234,14 +236,14 @@ function repointRun(search) {
     clonesBumped: clones.every((c, i) => c.version > before.clones[i]),
     baseBumped: base.version > before.base,
     disposed,
-    distinctClones: new Set(clones).size === 3 && !clones.includes(base),
+    distinctClones: new Set(clones).size === 4 && !clones.includes(base),
   };
   clearWindow();
   return out;
 }
 {
   const d = repointRun(null);
-  check("premise: three distinct per-DID clones", d.distinctClones);
+  check("premise: four distinct per-DID clones including particle unlit", d.distinctClones);
   check("default: every clone re-pointed to the new texture", d.clonesRepointed);
   check("default: the emissive alias re-pointed", d.aliasRepointed);
   check("default: no clone version moved", d.clonesKept);

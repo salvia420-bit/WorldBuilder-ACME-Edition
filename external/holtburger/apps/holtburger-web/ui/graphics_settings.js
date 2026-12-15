@@ -7,28 +7,36 @@
 // value. Most consumers cache at init, so a "Reload" pill appears after
 // the first persisted change in a session.
 
+import { displayPreferences } from "../scene3d/display_preferences.js";
+import { adaptiveResEnabled } from "../scene3d/adaptive_render_scale.js";
+import { textureWarmupMode } from "../scene3d/texture_warmup.js";
+import { getQuality } from "../scene3d/quality.js";
+import { refreshVitalDocks } from "./hud_scale.js";
+import {
+  DEFAULT_ORB_SCALE, HUD_PREFERENCE_KEYS, chatFadeEnabled, isVitalsOrbsActive, orbScale,
+  refreshVitalsStyle, setChatFade, setOrbScale, setVitalsOrbsActive,
+} from "./hud_preferences.js";
 import { mountFullscreenControl } from "./fullscreen_toggle.js";
+import { frameMeterEnabled, setFrameMeterEnabled } from "./frame_meter.js";
 import { bandwidthSetting, setBandwidthSetting, bandwidthTier } from "../scene3d/bandwidth_tier.js";
 import {
   isWeatherEnabled,
   setWeatherEnabled,
   onWeatherEnabledChange,
+  DAYLIGHT_FILL_DEFAULT,
+  getDaylightFillPercent,
+  setDaylightFillPercent,
+  getDungeonLightPercent,
+  setDungeonLightPercent,
 } from "../scene3d/visual_options.js";
 
 const LS_KEY = "holtburger_graphics_v1";
 const QUALITY_EVENT = "hb-quality-changed";
 
-// Mirrors quality.js BOOL_FLAGS + INT_FLAGS so the tab can render
-// controls without importing the renderer side. Kept in sync by the
-// docs/quality-presets.md table — if you add a flag in quality.js,
-// add it here too.
+// Controls that write renderer flags. Tests check these against quality.js.
 const QUALITY_BOOL_FLAGS = [
   "antialias",
-  // R9 (2026-08-03), task #153 — "shadows" removed. quality.js dropped it
-  // from BOOL_FLAGS on 2026-08-01 (no reader), so its sanitizer silently
-  // discards `flags.shadows`; listing it here only made setQualityFlag write
-  // a key that nothing consumes. The live gate is the default-OFF
-  // `?shadows=on` opt-in with its own exact-match reader in scene3d/index.js.
+  "singleShadow",
   "csm",
   "normalMaps",
   "detailFlag",
@@ -44,15 +52,14 @@ const QUALITY_BOOL_FLAGS = [
 ];
 const QUALITY_INT_FLAGS = ["subdivLevel", "anisotropy"];
 
-// Non-quality extras persisted alongside the flags. Only `renderScale`
-// (live, window.__setRenderScale) and `castStabilityRing` (live,
-// scene3d/spell_shape_preview.js) have readers today; the rest have NO
-// consumer and their controls were removed from the panel (HUD overhaul
-// 2026-10-05). The keys stay so previously-saved blobs keep their shape
-// and a future wiring has a place to land — re-add a control only
-// together with its reader.
+// Non-quality extras persisted alongside the flags. Keep unused legacy
+// keys to preserve older saved settings. Controls need a live consumer.
 const EXTRA_DEFAULTS = Object.freeze({
   renderScale: 1.0,
+  autoResolution: true,
+  textureWarmup: "auto",
+  daylightFill: DAYLIGHT_FILL_DEFAULT,
+  dungeonLight: 0,
   toneMapping: "default",
   exposure: 1.0,
   shadowMapSize: 2048,
@@ -72,14 +79,13 @@ const EXTRA_DEFAULTS = Object.freeze({
   castStabilityRing: false,
   // HUD & Interface options (Area 10 parity)
   vitalsOrbs: true,
-  orbScale: 0.72,
+  orbScale: DEFAULT_ORB_SCALE,
   chatFade: false,
   // Live cloud-associated weather effects toggle (snow, rain, lightning)
   weatherEffects: true,
 });
 
 export function loadGraphicsState() {
-  if (typeof localStorage === "undefined") return emptyState();
   try {
     const raw = localStorage.getItem(LS_KEY);
     if (!raw) return emptyState();
@@ -88,7 +94,7 @@ export function loadGraphicsState() {
     return {
       preset: typeof parsed.preset === "string" ? parsed.preset : null,
       flags: (parsed.flags && typeof parsed.flags === "object") ? parsed.flags : {},
-      extras: { ...EXTRA_DEFAULTS, ...(parsed.extras || {}) },
+      extras: { ...EXTRA_DEFAULTS, ...(parsed.extras || {}), ...displayPreferences(parsed.extras) },
     };
   } catch (_e) {
     return emptyState();
@@ -100,7 +106,6 @@ function emptyState() {
 }
 
 function saveGraphicsState(state) {
-  if (typeof localStorage === "undefined") return;
   try {
     localStorage.setItem(LS_KEY, JSON.stringify(state));
   } catch (_e) {
@@ -156,20 +161,22 @@ function clearOverrides(state) {
   state.flags = {};
   state.extras = { ...EXTRA_DEFAULTS };
   saveGraphicsState(state);
+  try {
+    for (const key of HUD_PREFERENCE_KEYS) localStorage.removeItem(key);
+  } catch (_) {}
+  setBandwidthSetting("auto");
+  applyChatFade();
+  refreshVitalsStyle();
+  refreshVitalDocks();
   dispatchQualityChanged({ kind: "clear" });
 }
 
 // Live-applyable changes — these don't require reload.
-function applyRenderScaleLive(scale) {
+function applyRenderScaleLive(extras) {
   if (typeof window === "undefined") return;
-  if (typeof window.__setRenderScale === "function") {
-    try {
-      window.__setRenderScale(scale, { manual: true });
-    } catch (_e) { /* live setter may not be ready yet */ }
-  }
   try {
-    window.__adaptiveRenderScale?.notifyManual?.(scale);
-  } catch (_) {}
+    window.__displayResolution?.set(displayPreferences(extras, window.location?.search));
+  } catch (_) { /* the renderer may still be starting */ }
 }
 
 /**
@@ -180,7 +187,10 @@ function applyRenderScaleLive(scale) {
  */
 export function reapplyLiveGraphics() {
   const s = loadGraphicsState();
-  applyRenderScaleLive(Number(s.extras.renderScale) || 1);
+  applyRenderScaleLive(s.extras);
+  setFrameMeterEnabled(s.extras.fpsCounter);
+  setDaylightFillPercent(s.extras.daylightFill);
+  setDungeonLightPercent(s.extras.dungeonLight);
   try {
     if (typeof localStorage !== "undefined" && localStorage) {
       const rawW = localStorage.getItem("holtburger_weather_enabled_v1");
@@ -189,17 +199,46 @@ export function reapplyLiveGraphics() {
       }
     }
   } catch (_) {}
-  if (typeof document !== "undefined") {
-    const orbsRoot = document.getElementById("hb-vitals-orbs");
-    if (orbsRoot && s.extras.orbScale) {
-      orbsRoot.style.transform = `scale(${s.extras.orbScale})`;
-    }
-    const overlay = document.getElementById("hb-chat-overlay");
-    if (overlay && s.extras.chatFade !== undefined) {
-      overlay.dataset.fade = s.extras.chatFade ? "1" : "0";
-    }
-  }
+  applyChatFade();
+  refreshVitalsStyle();
+  refreshVitalDocks();
   dispatchQualityChanged({ kind: "restore" });
+}
+
+// ---------------------------------------------------------------------------
+// Gameplay and Chat use these same controls. Write both the shared
+// options blob and the individual preferences read by older clients.
+function applyChatFade() {
+  if (typeof document === "undefined") return;
+  const panel = document.getElementById("hb-chat-panel");
+  if (panel) panel.dataset.fade = chatFadeEnabled() ? "1" : "0";
+}
+
+export function appendVitalsControls(container, state) {
+  container.appendChild(boolRow("Vitals orbs", isVitalsOrbsActive(), (v) => {
+    setVitalsOrbsActive(v);
+    setExtra(state, "vitalsOrbs", v);
+  }, { hint: "Show health, stamina and mana as orbs. Turn off for classic bars." }));
+  container.appendChild(rangeRow({
+    label: "Orb scale",
+    min: 0.5, max: 1.5, step: 0.01,
+    value: orbScale(),
+    format: (v) => `${Math.round(v * 100)}%`,
+    hint: "Adjusts the three orbs together. Narrow windows limit their maximum size.",
+    onInput: (v) => {
+      setOrbScale(v);
+      setExtra(state, "orbScale", v);
+      refreshVitalDocks();
+    },
+  }));
+}
+
+export function chatFadeRow(state, label = "Fade chat window") {
+  return boolRow(label, chatFadeEnabled(), (v) => {
+    setChatFade(v);
+    setExtra(state, "chatFade", v);
+    applyChatFade();
+  }, { hint: "Fades chat to 45% opacity at rest. Hover or type to bring it back." });
 }
 
 // ---------------------------------------------------------------------------
@@ -215,17 +254,21 @@ export function reapplyLiveGraphics() {
 // toggles were persisted into `extras` but no consumer ever read them
 // (`?exposure=` / `?targetFps=` / `?wireframe=` are URL-only gates in
 // scene3d), so the panel advertised settings that silently did nothing.
-// EXTRA_DEFAULTS keeps their keys so saved blobs stay well-formed.
+// EXTRA_DEFAULTS keeps their keys so saved blobs stay well-formed. The
+// frame counter now samples completed game renders and can be used live.
 
 const SUBDIV_OPTIONS = [1, 2, 4, 8];
 
-export function renderGraphicsTab(containerEl, { onAnyChange } = {}) {
+export function renderGraphicsTab(containerEl, { onAnyChange, onWeatherEdit } = {}) {
   // A preset click / reset re-renders in place — dispose the previous
   // render's document-level listeners (fullscreenchange) first so they
   // don't stack up one per re-render.
   try { containerEl.__hbGraphicsDispose?.(); } catch (_e) { /* stale */ }
   const state = loadGraphicsState();
-  const activePreset = currentActivePreset(state);
+  // The running renderer still has the previous preset. Resolve the
+  // pending settings with the same defaults and URL overrides as startup.
+  const preview = getQuality(undefined, undefined, state);
+  const activePreset = preview.preset;
   let dirty = false;
   const markDirty = () => {
     if (dirty) return;
@@ -257,7 +300,7 @@ export function renderGraphicsTab(containerEl, { onAnyChange } = {}) {
     btn.addEventListener("click", () => {
       setPreset(state, p);
       // Re-render the controls so toggles reflect the new preset defaults.
-      renderGraphicsTab(containerEl, { onAnyChange });
+      renderGraphicsTab(containerEl, { onAnyChange, onWeatherEdit });
       containerEl.__hbGraphicsMarkDirty?.();
     });
     presetRow.appendChild(btn);
@@ -266,15 +309,25 @@ export function renderGraphicsTab(containerEl, { onAnyChange } = {}) {
 
   // Snapshot the effective flag values (preset+overrides) so toggles
   // start in the right position even when nothing is in localStorage yet.
-  const effective = effectiveFlags(state);
+  const effective = preview.flags;
+  if (preview.source === "url" && state.preset && state.preset !== activePreset) {
+    const note = document.createElement("div");
+    note.className = "hb-graphics-note";
+    note.textContent = `Saved ${capitalize(state.preset)}. The launch link selects ${capitalize(activePreset)}.`;
+    containerEl.appendChild(note);
+  }
 
   // --- Renderer ------------------------------------------------------------
   containerEl.appendChild(makeSectionHeader("Renderer"));
+  containerEl.appendChild(boolRow("Show frame rate", frameMeterEnabled(), (v) => {
+    setFrameMeterEnabled(v);
+    setExtra(state, "fpsCounter", v);
+  }, { hint: "Shows frames per second and p95. During each sample, 95% of frame times were at or below the displayed value." }));
   containerEl.appendChild(boolRow("Antialiasing", effective.antialias, (v) => {
     setQualityFlag(state, "antialias", v);
     markDirty();
   }));
-  containerEl.appendChild(rangeRow({
+  const scaled = rangeRow({
     label: "Render scale",
     min: 0.5, max: 1.5, step: 0.05,
     value: state.extras.renderScale,
@@ -282,27 +335,72 @@ export function renderGraphicsTab(containerEl, { onAnyChange } = {}) {
     hint: "Applies immediately",
     onInput: (v) => {
       setExtra(state, "renderScale", v);
-      applyRenderScaleLive(v);
+      applyRenderScaleLive(state.extras);
     },
+  });
+  const refreshScale = () => { scaled.style.display = state.extras.autoResolution ? "none" : ""; };
+  containerEl.appendChild(selectRow({
+    label: "Resolution",
+    options: [["auto", "Automatic"], ["fixed", "Fixed scale"]],
+    value: state.extras.autoResolution ? "auto" : "fixed",
+    onChange: (mode) => {
+      setExtra(state, "autoResolution", mode === "auto");
+      refreshScale();
+      applyRenderScaleLive(state.extras);
+    },
+    hint: "Automatic adapts to GPU load. Fixed scale holds the percentage you choose.",
   }));
+  refreshScale();
+  containerEl.appendChild(scaled);
+  const search = typeof window !== "undefined" ? window.location?.search : "";
+  const link = displayPreferences({}, search);
+  if (!link.autoResolution || !adaptiveResEnabled()) {
+    const note = document.createElement("div");
+    note.className = "hb-graphics-note";
+    note.textContent = !link.autoResolution
+      ? `This link keeps render scale at ${Math.round(link.renderScale * 100)}%.`
+      : "Automatic resolution is off for this link.";
+    containerEl.appendChild(note);
+  }
+  containerEl.appendChild(selectRow({
+    label: "Texture uploads",
+    options: [["auto", "Automatic"], ["on", "While idle"], ["off", "On demand"]],
+    value: state.extras.textureWarmup,
+    onChange: (v) => {
+      setExtra(state, "textureWarmup", v);
+      markDirty();
+    },
+    hint: "Preparing textures while idle can smooth camera turns. On demand uses less graphics memory. Reload to apply.",
+  }));
+  if (new URLSearchParams(search).has("textureWarmup")) {
+    const note = document.createElement("div");
+    note.className = "hb-graphics-note";
+    const mode = textureWarmupMode(link.textureWarmup);
+    note.textContent = mode === "on" ? "This link uploads textures while idle."
+      : mode === "off" ? "This link loads textures on demand."
+      : "This link selects automatic texture uploads.";
+    containerEl.appendChild(note);
+  }
 
   // --- Shadows -------------------------------------------------------------
-  // R9 (2026-08-03), task #153 — the master "Shadows" checkbox that used to
-  // live here has been REMOVED, not rewired. It wrote `flags.shadows` into
-  // `holtburger_graphics_v1`, but `scene3d/quality.js`'s sanitizer drops that
-  // key (it is in none of BOOL_FLAGS / INT_FLAGS / STR_FLAGS — see the
-  // decision block under BOOL_FLAGS there), so the control was inert end to
-  // end and displayed `true` while the live gate is the default-OFF
-  // `?shadows=on` opt-in with its own exact-match reader in scene3d/index.js.
-  //
-  // Rewiring is NOT on the table: the panel has been writing `shadows: true`
-  // into localStorage since it shipped, so honouring the key would silently
-  // switch shadow maps ON for every returning user — a ship-visible render
-  // change with no GPU measurement behind it. Removal is the no-op.
-  // CSM below is a real, sanitizer-backed control and stays.
+  // Store the mode in one write so observers never see both paths on
+  // or a transient Off. Do not consult the retired flags.shadows key.
   containerEl.appendChild(makeSectionHeader("Shadows"));
-  containerEl.appendChild(boolRow("Cascaded shadows (CSM)", effective.csm, (v) => {
-    setQualityFlag(state, "csm", v); markDirty();
+  containerEl.appendChild(selectRow({
+    label: "Sun shadows",
+    options: [["off", "Off"], ["single", "Nearby"], ["csm", "Cascaded (CSM)"]],
+    value: effective.csm ? "csm" : effective.singleShadow ? "single" : "off",
+    hint: "Nearby uses one shadow map. Cascaded covers a wider area with three maps. Reload to apply.",
+    onChange: (mode) => {
+      state.flags.csm = mode === "csm";
+      state.flags.singleShadow = mode === "single";
+      saveGraphicsState(state);
+      for (const flag of ["csm", "singleShadow"]) mirrorOntoWindowQuality(flag, state.flags[flag]);
+      for (const flag of ["csm", "singleShadow"]) {
+        dispatchQualityChanged({ kind: "flag", flag, value: state.flags[flag] });
+      }
+      markDirty();
+    },
   }));
 
   // --- Materials -----------------------------------------------------------
@@ -355,6 +453,7 @@ export function renderGraphicsTab(containerEl, { onAnyChange } = {}) {
     setQualityFlag(state, "clouds", v); markDirty();
   }, { hint: "Enables volumetric cloud raymarching (required for light shafts)." }));
   const weatherRow = boolRow("Weather effects", isWeatherEnabled(), (v) => {
+    onWeatherEdit?.(isWeatherEnabled());
     setExtra(state, "weatherEffects", v);
     setWeatherEnabled(v);
   }, { hint: "Snow, rain, lightning, and storm effects (applies immediately)." });
@@ -365,6 +464,28 @@ export function renderGraphicsTab(containerEl, { onAnyChange } = {}) {
     if (weatherCb) weatherCb.checked = !!enabled;
   });
   containerEl.appendChild(weatherRow);
+  containerEl.appendChild(rangeRow({
+    label: "Daylight in shade",
+    min: 0, max: 100, step: 5,
+    value: getDaylightFillPercent(),
+    format: v => v ? `${v}%` : "Off",
+    hint: "Brings out detail on shaded characters and buildings. Fades at dusk and stays off in dungeons.",
+    onInput: v => {
+      setDaylightFillPercent(v);
+      setExtra(state, "daylightFill", getDaylightFillPercent());
+    },
+  }));
+  containerEl.appendChild(rangeRow({
+    label: "Extra dungeon light",
+    min: 0, max: 100, step: 5,
+    value: getDungeonLightPercent(),
+    format: v => v ? `${v}%` : "Off",
+    hint: "Reveals detail in dark rooms. The default tone curve preserves bright lights. Areas open to daylight stay unchanged.",
+    onInput: v => {
+      setDungeonLightPercent(v);
+      setExtra(state, "dungeonLight", getDungeonLightPercent());
+    },
+  }));
 
   // --- Post-processing -----------------------------------------------------
   containerEl.appendChild(makeSectionHeader("Post-processing"));
@@ -383,33 +504,8 @@ export function renderGraphicsTab(containerEl, { onAnyChange } = {}) {
 
   // --- Interface -----------------------------------------------------------
   containerEl.appendChild(makeSectionHeader("Interface"));
-  containerEl.appendChild(boolRow("Vitals orbs", state.extras.vitalsOrbs, (v) => {
-    setExtra(state, "vitalsOrbs", v);
-    try { localStorage.setItem("hb_vitals_orbs", v ? "1" : "0"); } catch (_) {}
-    markDirty();
-  }, { hint: "Show health/stamina/mana as liquid orbs instead of classic bars (reload to apply)." }));
-  containerEl.appendChild(rangeRow({
-    label: "Orb scale",
-    min: 0.5, max: 1.5, step: 0.05,
-    value: Number(state.extras.orbScale) || 1.0,
-    format: (v) => `${Math.round(v * 100)}%`,
-    hint: "Size multiplier for vitals orbs.",
-    onInput: (v) => {
-      setExtra(state, "orbScale", v);
-      try { localStorage.setItem("hb_orb_scale", String(v)); } catch (_) {}
-      const orbsRoot = document.getElementById("hb-vitals-orbs");
-      if (orbsRoot) orbsRoot.style.transform = `scale(${v})`;
-    },
-  }));
-  containerEl.appendChild(boolRow("Fade chat window", state.extras.chatFade, (v) => {
-    setExtra(state, "chatFade", v);
-    try {
-      if (v) localStorage.setItem("hb_chat_panel_fade", "1");
-      else localStorage.removeItem("hb_chat_panel_fade");
-      const overlay = document.getElementById("hb-chat-overlay");
-      if (overlay) overlay.dataset.fade = v ? "1" : "0";
-    } catch (_) {}
-  }, { hint: "Fades chat to 45% opacity at rest, opaque on hover or while typing." }));
+  appendVitalsControls(containerEl, state);
+  containerEl.appendChild(chatFadeRow(state));
 
   // --- Combat --------------------------------------------------------------
   // Cast-stability ring applies live (no reload) — spell_shape_preview.js
@@ -479,10 +575,14 @@ export function renderGraphicsTab(containerEl, { onAnyChange } = {}) {
   resetBtn.className = "hbk-btn-small hbk-brown";
   resetBtn.textContent = "Restore defaults";
   resetBtn.addEventListener("click", () => {
+    onWeatherEdit?.(isWeatherEnabled());
     clearOverrides(state);
-    applyRenderScaleLive(EXTRA_DEFAULTS.renderScale);
+    applyRenderScaleLive(state.extras);
+    setFrameMeterEnabled(EXTRA_DEFAULTS.fpsCounter);
+    setDaylightFillPercent(EXTRA_DEFAULTS.daylightFill);
+    setDungeonLightPercent(EXTRA_DEFAULTS.dungeonLight);
     setWeatherEnabled(EXTRA_DEFAULTS.weatherEffects);
-    renderGraphicsTab(containerEl, { onAnyChange });
+    renderGraphicsTab(containerEl, { onAnyChange, onWeatherEdit });
     containerEl.__hbGraphicsMarkDirty?.();
   });
   resetRow.appendChild(resetBtn);
@@ -617,62 +717,11 @@ function capitalize(s) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-// Best-effort "what preset is currently active" for the highlighted
-// button. URL > localStorage > mobile default > "mid". This is purely
-// presentational; the actual resolution happens in quality.js.
-function currentActivePreset(state) {
-  try {
-    if (typeof window !== "undefined" && window.__quality?.preset) {
-      return window.__quality.preset;
-    }
-  } catch (_e) { /* fallthrough */ }
-  if (state.preset) return state.preset;
-  return "mid";
-}
-
-// Resolve the effective flag values used to seed the UI controls.
-// Prefers the live `window.__quality.flags` mirror (most accurate),
-// falling back to per-preset defaults baked here.
-function effectiveFlags(state) {
-  // If quality.js has already exposed window.__quality, use it.
-  if (typeof window !== "undefined" && window.__quality?.flags) {
-    return { ...window.__quality.flags, ...(state.flags || {}) };
-  }
-  // Fallback: minimal hardcoded preset defaults (mirrors quality.js).
-  // Used only during early init before quality.js has run; the real
-  // values land on the next render.
-  const fallback = {
-    antialias: true,
-    // R9 (2026-08-03), task #153 — `shadows: true` deleted. There is no
-    // longer a control reading it, and the value was WRONG: shadow maps are
-    // gated by the default-OFF `?shadows=on` opt-in (exact-match reader in
-    // scene3d/index.js), so this fallback advertised the opposite of the
-    // shipped default on every pre-quality.js render.
-    csm: false,
-    // Wave 2.B (2026-05-28): mirrors the `mid` preset (false). Users on
-    // `high`/`ultra` see this overridden after quality.js boots.
-    normalMaps: false,
-    detailFlag: true,
-    triplanar: true,
-    pom: false,
-    statPom: false,
-    clouds: false,
-    ssao: false,
-    anisotropy: 4,
-    terrainDetailNormal: true,
-    bloom: true,
-    vignette: false,
-    lightShafts: false,
-    subdivLevel: 2,
-  };
-  return { ...fallback, ...(state.flags || {}) };
-}
-
 // Exposed so bar.js (or anywhere else) can re-read the persisted
 // state if needed.
 export const __test_only = {
   QUALITY_BOOL_FLAGS,
   QUALITY_INT_FLAGS,
   EXTRA_DEFAULTS,
-  effectiveFlags,
+  effectiveFlags: (state) => getQuality(undefined, undefined, state).flags,
 };

@@ -518,6 +518,11 @@ await check("routes: list + follow through the shared atlas; goto validates and 
   await new Promise((r) => setTimeout(r, 0));
   assert.deepStrictEqual(bot.calls.find((c) => Array.isArray(c) && c[0] === "followRoute"), ["followRoute", 2, "Holtburg loop"]);
   assert.equal((await br.gotoLoc(200, 0)).ok, false);
+  for (const bad of ["", " ", "-", "NaN", null, undefined, false, [], Infinity]) {
+    assert.equal((await br.gotoLoc(bad, 0)).ok, false);
+    assert.equal((await br.previewLoc(0, bad)).ok, false);
+  }
+  assert.equal(bot.calls.some(c => Array.isArray(c) && c[0] === "goto"), false);
   assert.equal((await br.gotoLoc("42.1", "-33.5")).ok, true);
   await new Promise((r) => setTimeout(r, 0));
   assert.deepStrictEqual(bot.calls.find((c) => Array.isArray(c) && c[0] === "goto"), ["goto", { ns: 42.1, ew: -33.5 }]);
@@ -529,6 +534,68 @@ await check("routes: list + follow through the shared atlas; goto validates and 
   assert.match((await br2.gotoLoc(1, 1)).error, /sidecar not configured/);
   assert.equal((await br.cancelTravel()).ok, true);
   assert.ok(bot.calls.includes("router.cancel"));
+});
+
+await check("preview uses the current outdoor pose without disturbing an active mission", async () => {
+  const { GlobalRouter } = await import("../rynth/global_router.js");
+  const bot = fakeBot();
+  const win = { __bot: bot, __sessionHandle: fakeHandle() };
+  const bridge = createHudBridge(env(win));
+  const pose = { objCellId: 0xa9b40019, x: 84, y: 7, z: 94 };
+  bot.host.TryGetPlayerPose = () => pose;
+  const router = bot.globalRouter = new GlobalRouter(bot.host, { onPlan() { assert.fail("no plan hook"); } });
+  const mission = bot.mission = { kind: "goto", label: "Holtburg" };
+  const saved = router.lastPlan = { portalsUsed: 2 };
+  router._active = true;
+  const legs = [{ lb: 0xa9b40019, x: 85, y: 8, z: 96, portal: true, label: "Twin Gate" }];
+  let calls = 0;
+  router.route = async (from, to) => {
+    calls++;
+    assert.equal(from, pose);
+    assert.deepEqual(to, { ns: 0, ew: -38.5 });
+    return { ok: true, legs, walkMetres: 1.414, straightMetres: 0, coverage: "detour", partial: false };
+  };
+  const preview = () => bridge.previewLoc("0", "-38.5");
+  assert.deepEqual(await preview(), { ok: true, portals: 1, firstPortal: "Twin Gate", legs: 1,
+    straight: 0, partial: false, mapped: true, walkMetres: 1.414, straightMetres: 0, lastBakeGeometry: "unknown" });
+  assert.equal(bot.mission, mission);
+  assert.equal(router.lastPlan, saved);
+  assert.equal(router.busy, true);
+  assert.equal(bot.calls.length, 0);
+  bot.host.IsPortalSpaceActive = () => true;
+  assert.match((await preview()).error, /settle/);
+  bot.host.IsPortalSpaceActive = () => false;
+  pose.objCellId = 0xa9b40101;
+  assert.match((await preview()).error, /outside/);
+  bot.host.TryGetPlayerPose = () => null;
+  assert.match((await preview()).error, /settle/);
+  assert.equal(calls, 1);
+  bot.host.TryGetPlayerPose = () => ({ ...pose, objCellId: 0xa9b40019 });
+  router.route = async () => ({ ok: true, legs, estUnits: 300, coverage: "straight" });
+  const mapOptions = { map: true };
+  assert.equal((await bridge.previewLoc(0, -38.5, mapOptions)).map, undefined, "legacy portal without landing");
+  const landings = [{ leg: 0, ns: 0, ew: -38.5 }];
+  router.route = async () => ({ ok: true, legs, portalLandings: landings });
+  const plotted = await bridge.previewLoc(0, -38.5, mapOptions);
+  assert.deepEqual(plotted.map, { from: { lb: 0xa9b40019, x: 84, y: 7 }, legs, landings });
+  router.route = async () => ({ ok: true, legs, estUnits: 300, coverage: "straight" });
+  const older = await preview();
+  assert.equal(older.walkMetres, null);
+  assert.equal(older.partial, true);
+  router.route = async () => ({ ok: true, legs: [{}] });
+  assert.equal((await preview()).ok, false);
+  router.route = async () => { win.__bot = null; return { ok: true, legs }; };
+  assert.match((await preview()).error, /Session changed/);
+});
+
+await check("a walking or portal leg has a one-based progress label", () => {
+  const bot = fakeBot();
+  bot.router.status = { state: "WALK", leg: 2, legs: 10 };
+  assert.deepEqual(buildViewModel({ bot }).routeStep, { current: 3, total: 10 });
+  bot.router.status = { state: "PORTAL", leg: 9, legs: 10 };
+  assert.deepEqual(buildViewModel({ bot }).routeStep, { current: 10, total: 10 });
+  bot.router.status = { state: "DONE", leg: 10, legs: 10 };
+  assert.equal(buildViewModel({ bot }).routeStep, null);
 });
 
 await check("START with no bot: clears a persisted bot stop, boots with the HUD settings, resumes if held", async () => {

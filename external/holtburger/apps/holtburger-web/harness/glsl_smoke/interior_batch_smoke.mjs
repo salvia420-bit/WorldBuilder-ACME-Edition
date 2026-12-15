@@ -44,7 +44,7 @@
 //             ~4 m off cell 0, the POM march at full strength) and shadowmap
 //             arms on the POM material cache (`&pom=1`, interior_batch_lib.mjs
 //             POM_ARMS: cells draw materials.js's real POM chain, props their
-//             flag-only p1 clones): every gate above, plus the on load batched
+//             POM-enabled static-bias clones): every gate above, plus the on load batched
 //             the POM members (POM slots with height layers, every POM program
 //             linked) — legacy vs batch at the same 2/255 on 0.1% bar;
 //   +maps    (2026-10-31) `layers&maps=1` (every R8 AO and RGBA8 roughness
@@ -193,13 +193,18 @@ for (const arm of LIB.POOL_ARMS) {
   console.log(`${name} pools on-load:  ${JSON.stringify(on.pools)}; batch.pools ${JSON.stringify(on.batch && on.batch.pools)}`);
   for (const [lbl, r] of [["off", off], ["on", on]]) {
     const p = r.pools;
-    check(`${name} ${lbl}: the pools armed and took the page-dim shell surfaces`, r.poolsArmed === true && p && p.active === true && p.surfacesPooled === 4 && p.cells.length === 3,
+    // Browser resampling admits the sub-page images too. The headless
+    // Node rig lacks a canvas and exercises the page-sized subset.
+    check(`${name} ${lbl}: the pools armed and took the page-dim shell surfaces and resized images`,
+      r.poolsArmed === true && p && p.active === true && p.surfacesPooled === 11
+      && JSON.stringify(p.cells.map(c => c[1])) === "[4,3,2,2]",
       JSON.stringify(p));
     check(`${name} ${lbl}: every pool a cellsGroup child on layer 1, none sentinelled`, p && p.meshes.length > 0 && p.meshes.every((m) => m.cellsChild && m.mask === 2 && !m.sentinel),
       JSON.stringify(p && p.meshes));
   }
   check(`${name}: the batch is not disarmed and reads the pools (no split refused, no divergence)`,
-    on.batch && JSON.stringify(on.batch.disarmed) === "{}" && on.batch.pools && on.batch.pools.active === true && on.batch.pools.cells === 3
+    on.batch && JSON.stringify(on.batch.disarmed) === "{}" && on.batch.pools && on.batch.pools.active === true && on.batch.pools.cells === 4
+    && on.batch.pools.surfacesPooled === 11 && on.batch.pools.surfacesLegacy === 0
     && on.batch.pools.partitionRefused === 0 && on.batch.pools.visDiverged === 0, JSON.stringify(on.batch && { disarmed: on.batch.disarmed, pools: on.batch.pools }));
   check(`${name}: the pools read the same in both loads (per-cell instances / hides, pool instances)`,
     off.pools && on.pools && JSON.stringify(off.pools.cells) === JSON.stringify(on.pools.cells)
@@ -220,7 +225,7 @@ for (const arm of LIB.POM_ARMS) {
   // (Every program linked, the POM ones included, is gateArm's "clean" gate: three puts the custom key last in a
   // program cache key, past the page's 120 characters, so the POM programs are told apart by the batch diag.)
   check(`${name}: the POM members batched (real POM chains on height layers, no texture re-plan)`,
-    on.batch && on.batch.pomSlots >= 4 && on.batch.slots > on.batch.pomSlots && on.batch.textureReplans === 0,
+    on.batch && on.batch.pomSlots === 7 && on.batch.slots === on.batch.pomSlots && on.batch.textureReplans === 0,
     JSON.stringify(on.batch && { pomSlots: on.batch.pomSlots, slots: on.batch.slots, unitReasons: on.batch.unitReasons, textureReplans: on.batch.textureReplans }));
 }
 

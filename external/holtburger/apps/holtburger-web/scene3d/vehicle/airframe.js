@@ -542,92 +542,93 @@ function fuselageTricolor(P, x, y, z, nz = 0) {
   return cLerp(belly, P.seaBlue, hi);
 }
 
-/**
- * Emit a crisp 1944 USN White Star-and-Bars geometry appliqué decal offset 3-4.4 mm above a curved skin surface.
- * Automatically enforces outward CCW triangle winding relative to `normal`, and optionally conforms via `conformFn`.
- */
-function addStarAndBars(acc, center, uAxis, vAxis, normal, radius, P, conformFn = null) {
-  let u = vNorm(uAxis);
-  const v = vNorm(vAxis);
-  const n = vNorm(normal);
-  const cr = vCross(u, v);
-  if (cr[0] * n[0] + cr[1] * n[1] + cr[2] * n[2] < 0) u = vScale(u, -1);
-
-  const pt = (du, dv, lift) => {
-    const raw = [
-      center[0] + u[0] * du + v[0] * dv,
-      center[1] + u[1] * du + v[1] * dv,
-      center[2] + u[2] * du + v[2] * dv,
-    ];
-    const base = conformFn ? conformFn(raw) : raw;
-    return [base[0] + n[0] * lift, base[1] + n[1] * lift, base[2] + n[2] * lift];
-  };
-  const blueLift = 0.0032;
-  const whiteLift = 0.0046;
-  const rBlue = radius * 1.12;
-  const barW = radius * 1.88;
-  const barH = radius * 0.54;
-  const barBorder = radius * 0.11;
-
-  // 1. Dark Insignia Blue rectangular bar backing (subdivided across span/chord so it hugs curved camber) + 20-gon disc
-  const subU = 4, subV = 2;
-  const uMin = -barW - barBorder, uMax = barW + barBorder;
-  const vMin = -barH * 0.5 - barBorder, vMax = barH * 0.5 + barBorder;
-  for (let iu = 0; iu < subU; iu++) {
-    const aU = uMin + ((uMax - uMin) * iu) / subU;
-    const bU = uMin + ((uMax - uMin) * (iu + 1)) / subU;
-    for (let iv = 0; iv < subV; iv++) {
-      const aV = vMin + ((vMax - vMin) * iv) / subV;
-      const bV = vMin + ((vMax - vMin) * (iv + 1)) / subV;
-      acc.quad(
-        pt(aU, aV, blueLift),
-        pt(bU, aV, blueLift),
-        pt(bU, bV, blueLift),
-        pt(aU, bV, blueLift),
-        P.insigniaBlue, P.insigniaBlue, P.insigniaBlue, P.insigniaBlue, n, n, n, n
-      );
-    }
+// Paint the insignia into the original loft triangles at template build time.
+// A separate curved decal can cut through the skin between stations, and
+// millimetre offsets disappear in world coordinates. Partition each face in
+// the marking's local plane, retaining its exact depth and smooth normals.
+function loftWithInsignia(acc, rings, P, project) {
+  const rect = (x0, x1, h) => [[x0, -h], [x1, -h], [x1, h], [x0, h]];
+  const polar = (i, n, r) => [Math.cos(i * 2 * Math.PI / n) * r, Math.sin(i * 2 * Math.PI / n) * r];
+  // Convex masks, front to back, in units of star radius. Each portion
+  // claimed by one mask is removed before the next one is applied.
+  const masks = [];
+  for (let i = 0; i < 5; i++) {
+    const tip = i + 1.25;
+    masks.push([[0, 0], polar(tip - 0.5, 5, 0.382), polar(tip, 5, 1), polar(tip + 0.5, 5, 0.382)]);
   }
-  const discSegs = 20;
-  const cDisc = pt(0, 0, blueLift + 0.0003);
-  for (let i = 0; i < discSegs; i++) {
-    const a0 = (i / discSegs) * Math.PI * 2;
-    const a1 = ((i + 1) / discSegs) * Math.PI * 2;
-    acc.tri(
-      cDisc,
-      pt(Math.cos(a0) * rBlue, Math.sin(a0) * rBlue, blueLift + 0.0003),
-      pt(Math.cos(a1) * rBlue, Math.sin(a1) * rBlue, blueLift + 0.0003),
-      P.insigniaBlue, P.insigniaBlue, P.insigniaBlue, n, n, n
-    );
-  }
+  masks.push(rect(-1.88, -1.1, 0.27), rect(1.1, 1.88, 0.27));
+  const whiteCount = masks.length;
+  masks.push(rect(-1.99, 1.99, 0.38), Array.from({ length: 24 }, (_, i) => polar(i, 24, 1.12)));
 
-  // 2. Port & Starboard Insignia White horizontal bars
-  for (const s of [-1, 1]) {
-    const x0 = s > 0 ? radius * 0.88 : -barW;
-    const x1 = s > 0 ? barW : -radius * 0.88;
-    const xm = 0.5 * (x0 + x1);
-    for (const [xa, xb] of [[x0, xm], [xm, x1]]) {
-      acc.quad(
-        pt(xa, -barH * 0.5, whiteLift),
-        pt(xb, -barH * 0.5, whiteLift),
-        pt(xb, barH * 0.5, whiteLift),
-        pt(xa, barH * 0.5, whiteLift),
-        P.starWhite, P.starWhite, P.starWhite, P.starWhite, n, n, n, n
-      );
+  // Each vertex carries [u,v, position, normal, colour]. Interpolate all
+  // attributes with the same edge parameter, including the original paint.
+  function emit(poly, paint) {
+    for (let i = 2; i < poly.length; i++) {
+      const a = poly[0], b = poly[i - 1], c = poly[i];
+      // Adjacent star arms meet exactly on their shared clipping edge.
+      // Drop zero-area fragments before the Float32 conversion.
+      const area2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+      if (Math.abs(area2) < 1e-9) continue;
+      for (const v of [a, b, c]) {
+        acc.pushVert(v.slice(2, 5), vNorm(v.slice(5, 8)), paint || v.slice(8));
+      }
     }
   }
 
-  // 3. Crisp 5-point Insignia White star (top point straight along +vAxis)
-  const rInner = radius * 0.382;
-  const cStar = pt(0, 0, whiteLift + 0.0004);
-  const starPts = [];
-  for (let i = 0; i < 10; i++) {
-    const ang = Math.PI * 0.5 + (i * Math.PI) / 5;
-    const rr = i % 2 === 0 ? radius : rInner;
-    starPts.push(pt(Math.cos(ang) * rr, Math.sin(ang) * rr, whiteLift + 0.0004));
+  function paintFace(poly, index) {
+    if (poly.length < 3) return;
+    if (index === masks.length) return emit(poly, null);
+    const mask = masks[index];
+    let inside = poly;
+    const pieces = [];
+    for (let i = 0; i < mask.length; i++) {
+      const [x, y] = mask[i], [x1, y1] = mask[(i + 1) % mask.length];
+      const distance = v => (x1 - x) * (v[1] - y) - (y1 - y) * (v[0] - x);
+      const kept = [], outside = [];
+      let a = inside[inside.length - 1], da = distance(a);
+      for (const b of inside) {
+        const db = distance(b);
+        if (da * db < 0) {
+          const t = da / (da - db);
+          const cut = a.map((value, j) => value + (b[j] - value) * t);
+          kept.push(cut);
+          outside.push(cut);
+        }
+        if (db >= 0) kept.push(b);
+        if (db <= 0) outside.push(b);
+        a = b;
+        da = db;
+      }
+      // A miss needs no cuts at all, including any earlier trial cuts.
+      if (kept.length < 3) return paintFace(poly, index + 1);
+      if (outside.length >= 3) pieces.push(outside);
+      inside = kept;
+    }
+    emit(inside, index < whiteCount ? P.starWhite : P.insigniaBlue);
+    for (const piece of pieces) paintFace(piece, index + 1);
   }
-  for (let i = 0; i < 10; i++) {
-    acc.tri(cStar, starPts[i], starPts[(i + 1) % 10], P.starWhite, P.starWhite, P.starWhite, n, n, n);
+
+  const skin = new GeomAcc();
+  skin.loft(rings);
+  const { pos, nor, col } = skin;
+  for (let i = 0; i < pos.length; i += 9) {
+    const vertices = [i, i + 3, i + 6].map(j => project(pos[j], pos[j + 1], pos[j + 2]));
+    // A projection can reject the reverse side of a wing via its third component.
+    if (vertices.every(v => v[2] <= 0) ||
+        vertices.every(v => v[0] < -2) || vertices.every(v => v[0] > 2) ||
+        vertices.every(v => v[1] < -1.12) || vertices.every(v => v[1] > 1.12)) {
+      // Almost all faces miss the bounding box. Copy those untouched.
+      for (let j = i; j < i + 9; j++) {
+        acc.pos.push(pos[j]);
+        acc.nor.push(nor[j]);
+        acc.col.push(col[j]);
+      }
+    } else {
+      paintFace(vertices.map(([u, v], k) => {
+        const j = i + k * 3;
+        return [u, v, ...pos.slice(j, j + 3), ...nor.slice(j, j + 3), ...col.slice(j, j + 3)];
+      }), 0);
+    }
   }
 }
 
@@ -687,7 +688,7 @@ function buildStaticAirframe(acc, P, profile) {
     }
     return { pts, cols };
   });
-  acc.loft(fuseRings, true);
+  loftWithInsignia(acc, fuseRings, P, (x, y, z) => [(y + 3.35) / 0.34, (z - 2.74) / 0.34, 1]);
 
   // Rolled inward cowling mouth baffle + "smiling" lower chin oil-cooler intake scoop (y = 3.72 -> 3.34)
   const mouthRim = fuseRings[fuseRings.length - 1];
@@ -928,7 +929,11 @@ function buildStaticAirframe(acc, P, profile) {
       if (Math.abs(x - F6F_FOLD_X) < 0.01) r.cols = r.cols.map((c) => cShade(c, 0.78));
       return r;
     });
-    acc.loft(wRings, true);
+    // Port upper, starboard lower. Project along Z onto the real airfoil.
+    loftWithInsignia(acc, wRings, P, (x, y, z) => [
+      (Math.abs(x) - 4.30) / (0.48 * Math.cos(F6F_DIHEDRAL)), (y - 0.68) / 0.48,
+      -side * (z - wingZAt(Math.abs(x))),
+    ]);
     // Cap wingtip cleanly
     const tipPts = wRings[wRings.length - 1].pts;
     const tipN = [side, 0, 0];
@@ -973,54 +978,7 @@ function buildStaticAirframe(acc, P, profile) {
     }
   }
 
-  // ---- 6. Four Authentic 1944 USN White Star-and-Bars Geometry Appliqué Insignia ----
-  const cDih = Math.cos(F6F_DIHEDRAL), sDih = Math.sin(F6F_DIHEDRAL);
-  const sampleProfile = (tbl, uf) => {
-    const u = clamp(uf, 0, 1);
-    for (let i = 0; i < tbl.length - 1; i++) {
-      const [u0, z0] = tbl[i], [u1, z1] = tbl[i + 1];
-      if (u <= u0 && u >= u1) return z1 + ((u - u1) / (u0 - u1 || 1)) * (z0 - z1);
-    }
-    return 0;
-  };
-  const upperTbl = [[1.0, 0], [0.92, 0.285], [0.72, 0.495], [0.44, 0.460], [0.16, 0.245], [0.0, 0]];
-  const lowerTbl = [[1.0, 0], [0.92, -0.220], [0.72, -0.370], [0.44, -0.340], [0.16, -0.185], [0.0, 0]];
-  const conformWing = (isUpper) => ([px, py]) => {
-    const xa = clamp(Math.abs(px), 2.12, 6.22);
-    const yL = xa <= 4.20 ? 1.87 - ((xa - 2.12) / 2.08) * 0.25 : 1.62 - ((xa - 4.20) / 2.02) * 0.34;
-    const yT = xa <= 4.20 ? -0.49 + ((xa - 2.12) / 2.08) * 0.25 : -0.24 + ((xa - 4.20) / 2.02) * 0.34;
-    const th = xa <= 4.20 ? 0.38 - ((xa - 2.12) / 2.08) * 0.11 : 0.27 - ((xa - 4.20) / 2.02) * 0.12;
-    const uf = (py - yT) / (yL - yT || 1);
-    const zf = sampleProfile(isUpper ? upperTbl : lowerTbl, uf);
-    return [px, py, wingZAt(xa) + zf * th];
-  };
-  const conformFuse = (side) => ([, py, pz]) => {
-    const yc = clamp(py, -4.95, -1.45);
-    let hw = 0.50, zt = 0.60, zb = 0.62;
-    for (let i = 0; i < stations.length - 1; i++) {
-      if (yc >= stations[i][0] && yc <= stations[i + 1][0]) {
-        const t = (yc - stations[i][0]) / (stations[i + 1][0] - stations[i][0] || 1);
-        hw = stations[i][1] + (stations[i + 1][1] - stations[i][1]) * t;
-        zt = stations[i][2] + (stations[i + 1][2] - stations[i][2]) * t;
-        zb = stations[i][3] + (stations[i + 1][3] - stations[i][3]) * t;
-        break;
-      }
-    }
-    const rz = pz - F6F_ZC;
-    const ca = rz >= 0 ? clamp(Math.pow(rz / (zt || 1), 1 / 0.88), 0, 0.96) : -clamp(Math.pow(-rz / (zb || 1), 1 / 0.86), 0, 0.96);
-    const sa = Math.sqrt(Math.max(0.04, 1 - ca * ca));
-    const pear = 1 + 0.11 * Math.max(0, -ca) * (1 - sa * 0.35);
-    return [side * hw * sa * pear, py, pz];
-  };
 
-  // Port upper outer wing (x = -4.30, y = 0.68)
-  addStarAndBars(acc, [-4.30, 0.68, wingZAt(4.30) + 0.12], [cDih, 0, -sDih], [0, 1, 0], [sDih, 0, cDih], 0.48, P, conformWing(true));
-  // Starboard lower outer wing (x = +4.30, y = 0.68)
-  addStarAndBars(acc, [4.30, 0.68, wingZAt(4.30) - 0.09], [cDih, 0, sDih], [0, 1, 0], [sDih, 0, -cDih], 0.48, P, conformWing(false));
-  // Port aft fuselage side (y = -3.35, z = 2.74)
-  addStarAndBars(acc, [-0.52, -3.35, 2.74], [0, 1, 0], [0, 0, 1], [-0.99, -0.12, 0.04], 0.34, P, conformFuse(-1));
-  // Starboard aft fuselage side (y = -3.35, z = 2.74)
-  addStarAndBars(acc, [0.52, -3.35, 2.74], [0, 1, 0], [0, 0, 1], [0.99, -0.12, 0.04], 0.34, P, conformFuse(1));
 }
 
 /** Fixed armored front windscreen + instrument coaming + illuminated Mk 8 Reflector Gunsight (RGBA vertex colors). */

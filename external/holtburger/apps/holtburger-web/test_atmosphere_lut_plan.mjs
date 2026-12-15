@@ -30,6 +30,11 @@ check("explicit load beats a low tier", JSON.stringify(atmosphereLutPlan({ mode:
 check("explicit bake beats a high tier", atmosphereLutPlan({ mode: "bake", low: false }).preferLoad === false);
 check("auto + low ⇒ bake, no download", JSON.stringify(atmosphereLutPlan({ mode: "auto", low: true })) ===
   JSON.stringify({ preferLoad: false, timeoutMs: 0, reason: "bandwidth:low" }));
+const live = (mode, low) => atmosphereLutPlan({ mode, low, autoBake: true });
+check("live rendering on high bandwidth generates locally", !live("auto", false).preferLoad);
+check("live rendering on low bandwidth keeps the in-world hold", live("auto", true).reason === "bandwidth:low");
+check("explicit load still wins in game", live("load", true).preferLoad && live("load", false).timeoutMs === 0);
+check("explicit bake skips the hold", live("bake", true).reason === "url:bake");
 const hi = atmosphereLutPlan({ mode: "auto", low: false });
 check("auto + high ⇒ download with the race armed",
   hi.preferLoad === true && hi.timeoutMs === ATMOSPHERE_LOAD_TIMEOUT_MS && hi.reason === "bandwidth:high");

@@ -12,6 +12,7 @@
 // `rng()` is `Math.random()` (uniform [0,1)).
 
 import { ParticleType } from "./particle.js";
+export { particleModels } from "./model_cache.js";
 import { ParticleManager } from "./particle_manager.js";
 import { ParticleEmitterInfo } from "./particle_emitter_info.js";
 import { ParticleEmitter } from "./particle_emitter.js";

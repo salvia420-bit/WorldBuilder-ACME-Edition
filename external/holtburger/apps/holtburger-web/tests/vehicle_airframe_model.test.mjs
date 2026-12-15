@@ -206,6 +206,49 @@ await check("non-empty vertex-colored buffers, USN tricolor + yellow tips, <= 24
   assert(worldRoot.children.length === 0, "cleanly removed from worldRoot on dispose");
 });
 
+await check("four complete insignia share the curved skin without overlapping faces", () => {
+  const tpl = AF.buildProceduralHellcatTemplate(THREE, { parts: [], weapons: [] }, { worldRoot: new THREE.Group() });
+  const g = tpl.geometries.static;
+  const { position, color } = g.attributes;
+  const white = new THREE.Color(AF.HELLCAT_PALETTE.starWhite);
+  const blue = new THREE.Color(AF.HELLCAT_PALETTE.insigniaBlue);
+  const ink = new THREE.Color();
+  const matches = (i, c) => {
+    ink.fromBufferAttribute(color, i);
+    return Math.max(Math.abs(ink.r - c.r), Math.abs(ink.g - c.g), Math.abs(ink.b - c.b)) < 1e-6;
+  };
+  const areas = [0, 0, 0, 0];
+  for (let i = 0; i < position.count; i += 3) {
+    if (!matches(i, white) && !matches(i, blue)) continue;
+    const a = new THREE.Vector3().fromBufferAttribute(position, i);
+    const b = new THREE.Vector3().fromBufferAttribute(position, i + 1);
+    const c = new THREE.Vector3().fromBufferAttribute(position, i + 2);
+    const cross = b.sub(a).cross(c.sub(a));
+    assert(cross.length() > 1e-10, "no zero-area paint fragments");
+    if (!matches(i, white)) continue;
+    const wing = Math.abs(a.x) > 2;
+    if (wing) assert(cross.z * a.x < 0, "upper port / lower starboard only");
+    areas[(wing ? 2 : 0) + Number(a.x > 0)] += Math.abs(wing ? cross.z : cross.x) / 2;
+  }
+  const starAndBars = 5 * 0.382 * Math.sin(Math.PI / 5) + 2 * 0.78 * 0.54;
+  for (const side of [0, 1]) {
+    near(areas[side], starAndBars * 0.34 ** 2, 1e-5, "fuselage paint area");
+    near(areas[side + 2], starAndBars * 0.48 ** 2 * Math.cos(6.5 * DEG), 1e-5, "wing paint area");
+  }
+  // From either side a ray through a star or bar should meet just one
+  // outward-facing surface. An offset decal would give two close hits.
+  const mesh = new THREE.Mesh(g, new THREE.MeshBasicMaterial());
+  for (const side of [-1, 1]) {
+    for (const x of [3.61, 4.32, 4.98]) {
+      const ray = new THREE.Raycaster(new THREE.Vector3(side * x, 0.71, 2 - side * 4),
+        new THREE.Vector3(0, 0, side));
+      const hits = ray.intersectObject(mesh);
+      assert(hits.length === 1 && matches(hits[0].face.a, white), `one white skin hit at x=${side * x}`);
+    }
+  }
+  mesh.material.dispose();
+});
+
 // ----------------------------------------------------------------------------- M3: Dynamic Articulation & FX in pose()
 console.log("M3 dynamic animations in afs.pose(...)");
 await check("prop blur, sliding canopy, twist-and-turn gear, control surfaces, flaps, tailhook & WEP exhaust", () => {

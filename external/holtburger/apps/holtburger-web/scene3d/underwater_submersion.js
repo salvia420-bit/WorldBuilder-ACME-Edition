@@ -16,7 +16,9 @@
 //          hardware `SrcAlpha, OneMinusSrcAlpha` composite (alpha capped <= 0.78)
 //          into the scene color buffer while leaving scene depth untouched.
 
+import { entityIsIndoors } from "./viewer_cell.js";
 import * as THREE from "three";
+import { readSearchParam } from "./search_param.js";
 import {
   VERTEX_GRID,
   VERTEX_SPACING_M,
@@ -61,7 +63,7 @@ export function underwaterSubmersionEnabled(search) {
       ? search
       : (typeof globalThis !== "undefined" && globalThis.location ? globalThis.location.search || "" : "");
     if (!s) return true;
-    const v = new URLSearchParams(s).get("underwaterSubmersion");
+    const v = readSearchParam(s, "underwaterSubmersion");
     if (v === null) return true;
     return !OFF_VALUES.has(String(v).trim().toLowerCase());
   } catch (_) {
@@ -493,8 +495,7 @@ function _collectEntityMeshes(inst) {
 export function syncEntityWaterSubmersion(scene3d, inst, wx, wy, z, precomputedWater = undefined) {
   if (!scene3d || !inst || inst._disposed) return false;
   const guid = (inst.guid >>> 0);
-  const cellIdx = ((inst._currentCellId ?? inst._outdoorCellIdx ?? inst.meta?.landblockId ?? 0) >>> 0) & 0xffff;
-  if ((cellIdx & 0x7fff) >= 0x0100) {
+  if (entityIsIndoors(inst)) {
     if (inst._isWaterSubmerged) unregisterSubmergedEntity(scene3d, guid, inst);
     return false;
   }

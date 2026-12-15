@@ -61,5 +61,22 @@ console.log("PART 2 — the controller lowers once the capped grace has ended");
   check("past it with still no ready: the scale comes down", scale < 1, JSON.stringify({ scale, holds: c.bootHolds }));
 }
 
+console.log("PART 3 — initial headroom and sustained frame rate");
+{
+  let scale = 0.668, t = 0, loading = true;
+  const c = new AdaptiveRenderScaleController({
+    getScale: () => scale, applyScale: (s) => { scale = s; },
+    now: () => t, isBooting: () => loading, gpuProbe: { sample: () => false },
+  });
+  for (let i = 0; i < 100; i++) { t += 115; c.recordFrame(); }
+  check("a free GPU during slow loading frames leaves the initial size alone", scale === 0.668);
+  for (let i = 0; i < 190; i++) { t += 16; c.recordFrame(); }
+  check("a sustained 60 Hz window can raise while loading", scale > 0.668 && scale < 1);
+  const before = scale;
+  loading = false;
+  for (let i = 0; i < 60; i++) { t += 115; c.recordFrame(); }
+  check("CPU-bound frames can recover quality after the grace", scale > before);
+}
+
 console.log(`\n${passed} passed / ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

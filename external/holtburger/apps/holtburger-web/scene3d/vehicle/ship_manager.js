@@ -44,7 +44,8 @@ import {
 } from "./ship_kinematics.js";
 import { buildContainerShip } from "./ship_model.js";
 import { createShipFx } from "./ship_fx.js";
-import { createShipControls, shipLocalToWorld } from "./ship_controls.js";
+import { createShipControls, freightCamera, shipLocalToWorld } from "./ship_controls.js";
+import { createShipDispatch } from "./ship_dispatch.js";
 import { createShipOsd } from "./ship_osd.js";
 import { isTypingTarget } from "../drone/controls.js";
 
@@ -284,7 +285,9 @@ export function createShipManager(deps = {}) {
   let simTimeSec = 0.0;
   let tickCount = 0;
   let shipSeq = 0;
+  const cargoSerial = { next: 500001 };
   let boardedShipId = null;
+  let freightView = null;
   let prevHelm = null;
   let nearestGangwayShipId = null;
   let lastPromptText = null;
@@ -302,7 +305,32 @@ export function createShipManager(deps = {}) {
 
   const _oracleScratch = { cornerCodes: [20, 20, 20, 20], hasHeight: true, height: 0 };
 
-  const shipOsd = createShipOsd({ document: doc });
+  // Only local demo freight is dispatched by this bridge. Server convoy
+  // ships have their own replicated order and cargo lifecycle.
+  function hasLocalCargoOps(entry) {
+    return !!(entry && !entry.serverDriven && entry.state.moored &&
+      terminalManager?.getLayout?.()?.warehouseDropPads && terminalManager.warehouseBridge);
+  }
+
+  const freight = createShipDispatch(shipId => {
+    const entry = ships.get(shipId);
+    return boardedShipId === shipId && hasLocalCargoOps(entry) ? entry : null;
+  }, () => terminalManager);
+
+  function toggleFreightView() {
+    if (boardedShipId && terminalManager?.activeTransfer?.shipId === boardedShipId) {
+      freightView = freightView ? null : freightCamera(terminalManager, boardedShipId);
+    }
+  }
+
+  function cargoHoldsBerth(id) {
+    const run = freight.active;
+    if (run?.shipId === id && !run.stopping && run.index + 1 < run.moves.length) return true;
+    const job = terminalManager?.activeTransfer;
+    return job?.shipId === id && job.holdsBerth;
+  }
+
+  const shipOsd = createShipOsd({ document: doc, freight, toggleFreightView });
   const shipControls = createShipControls({
     window: win,
     document: doc,
@@ -363,14 +391,6 @@ export function createShipManager(deps = {}) {
       entry.model.setContainers(entry.cargo);
     }
     return summary;
-  }
-
-  function computeTeuCount(entry) {
-    let teu = 0;
-    for (const item of entry.cargo.list()) {
-      teu += fin(item.teu) ? item.teu : (item.sizeFt === 20 ? 1 : 2);
-    }
-    return teu;
   }
 
   function resolveEffectiveOrigin(entry) {
@@ -481,7 +501,7 @@ export function createShipManager(deps = {}) {
       hatchCovers: { ...s.hatchCovers },
       targetHatchCovers: { ...s.targetHatchCovers },
       cargoCount: entry.cargo.count(),
-      teuCount: computeTeuCount(entry),
+      teuCount: entry.cargo.teuCount(),
       waterDepthM: s.waterDepthM,
       ukcM: s.ukcM,
       grounded: s.grounded,
@@ -518,7 +538,9 @@ export function createShipManager(deps = {}) {
       id: shipId,
       origin: effOrigin,
     });
-    const cargo = createShipCargoStore();
+    // Named ships share the same terminal. Generated BICs must stay
+    // distinct even when both berths receive their default manifests.
+    const cargo = createShipCargoStore(cargoSerial);
 
     let model = null;
     let fx = null;
@@ -687,6 +709,7 @@ export function createShipManager(deps = {}) {
   function commandGoToBerth(id, berthId = "B1", opts = {}) {
     const entry = ships.get(String(id || ""));
     if (!entry) return { ok: false, reason: `Unknown ship ${id}` };
+    if (cargoHoldsBerth(entry.id)) return { ok: false, reason: "Cargo transfer in progress" };
     const bid = BERTH_SPECS[berthId] ? berthId : "B1";
     entry.manualOverrideActive = false;
     commandShipGoToBerth(entry.state, bid, { origin: resolveEffectiveOrigin(entry), ...opts });
@@ -696,6 +719,7 @@ export function createShipManager(deps = {}) {
   function commandDepart(id, opts = {}) {
     const entry = ships.get(String(id || ""));
     if (!entry) return { ok: false, reason: `Unknown ship ${id}` };
+    if (cargoHoldsBerth(entry.id)) return { ok: false, reason: "Cargo transfer in progress" };
     entry.manualOverrideActive = false;
     commandShipDepart(entry.state, { origin: resolveEffectiveOrigin(entry), ...opts });
     soundFoghorn(entry.id, { short: true });
@@ -725,6 +749,7 @@ export function createShipManager(deps = {}) {
   function unmoor(id) {
     const entry = ships.get(String(id || ""));
     if (!entry) return { ok: false, reason: `Unknown ship ${id}` };
+    if (cargoHoldsBerth(entry.id)) return { ok: false, reason: "Cargo transfer in progress" };
     if (!entry.state.moored) {
       return { ok: true, moored: false, already: true };
     }
@@ -769,7 +794,7 @@ export function createShipManager(deps = {}) {
     return res;
   }
 
-  function unloadContainer(id, bay, row, tier) {
+  function unloadContainer(id, bay, row, tier, lift = null) {
     const entry = ships.get(String(id || ""));
     if (!entry) return { ok: false, reason: `Unknown ship ${id}`, entry: null };
     const existing = entry.cargo.get(bay, row, tier);
@@ -781,10 +806,17 @@ export function createShipManager(deps = {}) {
         entry.model?.setHatchCover?.(existing.hatchBay, 1.0);
       }
     }
-    const res = entry.cargo.unload(bay, row, tier);
+    const res = entry.cargo.unload(bay, row, tier, lift);
     if (!res.ok) return res;
     syncCargoStabilityAndVisuals(entry);
     return res;
+  }
+
+  function finishDischarge(id, box, restore = false) {
+    const entry = ships.get(id);
+    if (!entry?.cargo.finishLift(box, restore)) return false;
+    if (restore) syncCargoStabilityAndVisuals(entry);
+    return true;
   }
 
   function getCargoSlotWorldPos(id, bay, row, tier, containerKindOrWcid = "40ft") {
@@ -843,7 +875,7 @@ export function createShipManager(deps = {}) {
       autopilot: s.mode === SHIP_MODE.AUTONOMOUS,
       mode: s.moored ? "MOORED" : (s.mode === SHIP_MODE.AUTONOMOUS ? "AUTONOMOUS" : "MANUAL"),
       phase: s.captainState,
-      viewMode: shipControls.getViewMode(),
+      viewMode: freightView ? "cargo" : shipControls.getViewMode(),
       heading: s.heading,
       eot: s.eotNotch,
       surgeSpeed: s.surgeU,
@@ -852,7 +884,15 @@ export function createShipManager(deps = {}) {
       yawRate: s.yawRateR,
       rotDegMin: s.rotDegPerMin,
       ukcM: s.ukcM,
-      teuCount: computeTeuCount(entry),
+      cargoCount: entry.cargo.count(),
+      teuCount: entry.cargo.teuCount(),
+      cargoOps: hasLocalCargoOps(entry) ? {
+        shipId: entry.id,
+        pads: terminalManager.warehouseBridge,
+        busy: terminalManager.busy,
+        transfer: terminalManager.activeTransfer,
+        watching: !!freightView,
+      } : null,
       rudderAngleRad: s.rudderRad,
       bowThruster: s.bowThruster,
       sternThruster: s.sternThruster,
@@ -919,7 +959,9 @@ export function createShipManager(deps = {}) {
 
   function exit() {
     const prev = boardedShipId;
+    freight.stopAfterCurrent();
     boardedShipId = null;
+    freightView = null;
     prevHelm = null;
     shipControls.restore();
     shipOsd.update(null);
@@ -945,6 +987,8 @@ export function createShipManager(deps = {}) {
       } else if (fin(ev.eot)) {
         entry.manualInput.throttle = eotNotchToThrottle(ev.eot);
       }
+    } else if (ev.type === "camera") {
+      freightView = null;
     } else if (ev.type === "toggleMoor") {
       if (entry.state.moored) unmoor(entry.id);
       else moor(entry.id);
@@ -1099,7 +1143,16 @@ export function createShipManager(deps = {}) {
 
       if (boardedShipId === entry.id) {
         const bTarget = resolveBerthTarget(st.targetBerthId || "B1", st.origin);
-        shipControls.updateCamera(st, stepDt, bTarget);
+        if (freightView) {
+          // A simulation tick can fall between the end of one transfer
+          // and the dispatch of the next. Hold the last view through that
+          // gap so the camera stays with the queue until it finishes.
+          const pending = freight.active?.shipId === entry.id && !terminalManager?.activeTransfer;
+          freightView = hasLocalCargoOps(entry)
+            ? freightCamera(terminalManager, entry.id) ?? (pending ? freightView : null)
+            : null;
+        }
+        shipControls.updateCamera(st, stepDt, bTarget, freightView);
         shipOsd.update(buildOsdPayload(entry));
       }
     }
@@ -1432,7 +1485,7 @@ export function createShipManager(deps = {}) {
       shipCount: ships.size,
       serverConvoyCount: serverConvoys.size,
       boardedShipId,
-      viewMode: shipControls.getViewMode(),
+      viewMode: freightView ? "cargo" : shipControls.getViewMode(),
       ships: out,
       convoys: getConvoyStates(),
     };
@@ -1466,7 +1519,10 @@ export function createShipManager(deps = {}) {
     getBoardedShipId: () => boardedShipId,
     setHelmInput,
     setMode,
-    setCameraView: (m) => shipControls.setViewMode(m),
+    setCameraView: (m) => {
+      freightView = null;
+      return shipControls.setViewMode(m);
+    },
     commandGoToBerth,
     commandDepart,
     moor,
@@ -1474,6 +1530,7 @@ export function createShipManager(deps = {}) {
     setHatchCover,
     loadContainer,
     unloadContainer,
+    finishDischarge,
     getCargoSlotWorldPos,
     signalCargoOpsComplete: signalCargoOpsCompleteById,
     soundFoghorn,
@@ -1485,7 +1542,10 @@ export function createShipManager(deps = {}) {
     dispatchConvoyOrder,
     getConvoyStates,
     getOuterOceanPorts: () => OUTER_OCEAN_PORTS,
-    linkTerminalManager(tm) { terminalManager = tm; },
+    linkTerminalManager(tm) {
+      if (terminalManager !== tm) freight.stopAfterCurrent();
+      terminalManager = tm;
+    },
     getRoot: () => shipsRoot,
     getControls: () => shipControls,
     getOsd: () => shipOsd,

@@ -24,6 +24,11 @@ const require = createRequire(import.meta.url);
 let failed = 0, passed = 0;
 const check = (n, ok, d) => { console.log(`  [${ok ? "OK" : "FAIL"}] ${n}${d ? " — " + d : ""}`); ok ? passed++ : failed++; };
 
+function placementInGroup(batch, id, out) {
+  batch.getMatrixAt(id, out);
+  return out.premultiply(batch.matrix);
+}
+
 function locateThree() {
   if (process.env.THREE_PATH && existsSync(process.env.THREE_PATH)) return process.env.THREE_PATH;
   try { return require.resolve("three"); } catch (_) { return null; }
@@ -211,7 +216,7 @@ let bmA;
     const xs = [];
     for (let i = 0; i < bmA._instanceInfo.length; i++) {
       if (bmA._instanceInfo[i] && bmA._instanceInfo[i].active) {
-        bmA.getMatrixAt(i, mtmp); xs.push(Math.round(mtmp.elements[12]));
+        placementInGroup(bmA, i, mtmp); xs.push(Math.round(mtmp.elements[12]));
       }
     }
     xs.sort((a, b) => a - b);
@@ -275,7 +280,7 @@ let bmA;
     const xs = [];
     for (let i = 0; i < bmA._instanceInfo.length; i++) {
       if (bmA._instanceInfo[i] && bmA._instanceInfo[i].active) {
-        bmA.getMatrixAt(i, mtmp); xs.push(Math.round(mtmp.elements[12]));
+        placementInGroup(bmA, i, mtmp); xs.push(Math.round(mtmp.elements[12]));
       }
     }
     xs.sort((a, b) => a - b);

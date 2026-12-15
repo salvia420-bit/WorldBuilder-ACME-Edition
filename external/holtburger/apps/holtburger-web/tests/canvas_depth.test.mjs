@@ -96,6 +96,31 @@ console.log("-- C3 presentScreenTarget -----------------------------------------
   check("nothing to present -> false", C.presentScreenTarget(r, null) === false);
 }
 
+console.log("-- Presentation after a sky failure");
+{
+  const r = fakeRenderer();
+  r.toneMapping = THREE.NoToneMapping;
+  r.toneMappingExposure = 1;
+  const rt = C.screenTarget(r, true);
+  check("linear scene uses a target even with canvas depth", rt?.isRenderTarget && rt.depthTexture?.isDepthTexture);
+  check("a normal frame still uses the canvas", C.screenTarget(r) === null);
+  const seen = [];
+  r.setRenderTarget(rt);
+  r.render = () => seen.push([r.toneMapping, r.toneMappingExposure]);
+  C.presentScreenTarget(r, rt, 4.5);
+  check("fallback applies display exposure", seen[0][0] === THREE.NeutralToneMapping && seen[0][1] === 4.5);
+  C.presentScreenTarget(r, rt);
+  check("portal tunnel unaffected", seen[1][0] === THREE.NoToneMapping && seen[1][1] === 1);
+  r.render = () => { throw Error("fixture"); };
+  let threw = false;
+  try { C.presentScreenTarget(r, rt, 6); } catch (_) { threw = true; }
+  check("failed presentation restores state", threw && r.toneMapping === THREE.NoToneMapping &&
+    r.toneMappingExposure === 1 && r.autoClear && r.getRenderTarget() === null);
+  const limited = fakeRenderer();
+  limited.extensions = { has: () => false };
+  check("works without renderable float colours", C.screenTarget(limited, true).texture.type === THREE.UnsignedByteType);
+}
+
 console.log("-- C4 seam ---------------------------------------------------------------------");
 {
   globalThis.window = {};
@@ -116,10 +141,10 @@ console.log("-- C5 wiring ------------------------------------------------------
   check("…and both renderer constructions request it",
     (idx.match(/new THREE\.WebGLRenderer\(\{\s*canvas,\s*antialias: [^\n]+\n\s*depth: _canvasDepth\.depth,\s*\.\.\.depthRendererParams\(/g) || []).length === 2);
   check("direct path: binds screenTarget before the sky pass, the seal calls take it, presents before the portal fade, restores in finally",
-    /const directTarget = screenTarget\(renderer\);\s*if \(directTarget\) renderer\.setRenderTarget\(directTarget\);\s*let skyRendered = false;/.test(idx) &&
+    /const directTarget = screenTarget\(renderer, directExposure > 0\);\s*if \(directTarget\) renderer\.setRenderTarget\(directTarget\);\s*let skyRendered = false;/.test(idx) &&
     /sealPassPre\.drawOutdoorRemainder\(renderer, activeCam, directTarget\);/.test(idx) &&
     /sealPass\.render\(renderer, directTarget\);/.test(idx) &&
-    /if \(directTarget\) presentScreenTarget\(renderer, directTarget\);\s*(\/\/[^\n]*\n\s*)+renderPortalSpaceOverlay\(renderer\);/.test(idx) &&
+    /if \(directTarget\) presentScreenTarget\(renderer, directTarget, directExposure\);\s*(\/\/[^\n]*\n\s*)+renderPortalSpaceOverlay\(renderer\);/.test(idx) &&
     /if \(directTarget && renderer\.getRenderTarget\(\) === directTarget\) renderer\.setRenderTarget\(null\);/.test(idx));
   check("no `null` target left in the direct path's seal calls", !/drawOutdoorRemainder\(renderer, activeCam, null\)|sealPass\.render\(renderer, null\)/.test(idx));
   const ps = src("scene3d/portal_space.js");

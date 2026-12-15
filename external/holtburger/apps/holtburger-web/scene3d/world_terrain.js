@@ -32,10 +32,13 @@
 // RULES IT KEEPS: one program, no per-instance program key, no light-count change, opaque + depthWrite (every
 // depth consumer — aerial perspective, cloud march, soft particles — must see it as WORLD, not sky), never
 // touches statics / buildings / the LRU / per-landblock materials (the far ring's radius-policy rule).
-// `?worldTier` absent: nothing is created, fetched or compiled.
+// The flight view enables this tier by default. `?worldTier=off` skips it.
 
 import * as THREE from "three";
-import { TERRAIN_SHARED_TAIL_GLSL } from "./terrain_shared_glsl.js";
+import {
+  TERRAIN_SHARED_TAIL_GLSL, TERRAIN_CLOUD_GLSL, TERRAIN_WATER_BODY_GLSL,
+  TERRAIN_DISTANT_WATER_GLSL, TERRAIN_AERIAL_SAND_GLSL, terrainCloudReceiver,
+} from "./terrain_shared_glsl.js";
 import { radialFogTerrainGlsl } from "./radial_fog.js";
 import { REVERSED_BIAS_NOMINAL_FAR } from "./shader_logdepth.js";
 import { lbFadeUniforms, lbFadeOn, lbBandDefines, LB_HANDOFF_GLSL } from "./lb_presence.js";
@@ -60,7 +63,7 @@ const ROOT_ORIGIN = -96 * LEAF_M;             // −73,728 m: the root grid alig
 const MAX_NODES = 2048;
 const WATER_MIN = 16, WATER_MAX = 20;         // AC terrain codes 16..20 are water
 
-/** `?worldTier` — DEV opt-in until the 1070 eye test: on / 1 / true / yes → ON. */
+/** Follow flightView unless the URL explicitly selects a world tier. */
 export function worldTierEnabled(search) {
   try {
     const s = search !== undefined ? search : (globalThis.location?.search || "");
@@ -208,8 +211,25 @@ void main() {
   vec2 odd = fract(gridPos * 0.5) * 2.0;
   xy -= odd * quad * morph;
   float h = hbHeightAt(xy);
-  // normal from the node's own vertex spacing (so a coarse level is lit by its coarse surface)
-  float e = max(quad, 24.0);
+  // A collapsed vertex lands on the parent grid. A parent vertex may
+  // itself be sliding, including on the shared edge with a coarser node.
+  // Follow that slide too, or the two edges have different tessellation.
+  // Two extra levels cover the smallest supported range (800 m).
+  // Use the same spacing for the normal samples on both sides.
+  float e = quad * (1.0 + morph);
+  float collapse = morph;
+  for (int layer = 0; layer < 2; ++layer) {
+    if (collapse < 1.0) break;
+    quad *= 2.0;
+    range *= 2.0;
+    float dist = distance(uCamAc, vec3(xy, h));
+    if (dist <= 0.75 * range) break;
+    collapse = clamp((dist - 0.75 * range) / (0.25 * range), 0.0, 1.0);
+    vec2 parentOdd = mod(round(xy / quad), 2.0);
+    xy -= parentOdd * quad * collapse;
+    h = hbHeightAt(xy);
+    e = quad * (1.0 + collapse);
+  }
   float hx = hbHeightAt(xy + vec2(e, 0.0)) - hbHeightAt(xy - vec2(e, 0.0));
   float hy = hbHeightAt(xy + vec2(0.0, e)) - hbHeightAt(xy - vec2(0.0, e));
   vAcNormal = normalize(vec3(-hx, -hy, 2.0 * e));
@@ -255,6 +275,14 @@ in float vIsPerspective;
 uniform usampler2D uTypes;          // R8UI 2041x2041: code (bits 0-4) | road (5-6) | no-record (7)
 uniform usampler2D uTypesDericost;  // R8UI 2041x2041: Dericost terrain types
 uniform sampler2DArray uAtlas;      // the near ring's terrain atlas (one layer per code 0..32)
+uniform sampler2D uTerrainPalette;
+uniform float uTerrainPaletteEnabled;
+uniform float uTerrainPaletteStrength;
+uniform highp samplerCube uEnvCube;
+uniform float uIblEnabled;
+uniform float uWaterEnvEnabled;
+uniform float uWaterReflect;
+uniform float uWaterScrollEnabled;
 uniform int uBaseTexTiling[33];     // the near ring's per-code tiling (texture repeats per cell)
 uniform sampler2D uTrees;           // R8 255x255: tall-tree density per landblock (0..255)
 uniform sampler2D uTreesDericost;   // R8 255x255: Dericost tall-tree density per landblock
@@ -281,6 +309,17 @@ ${LB_HANDOFF_GLSL}
 #endif
 
 ${TERRAIN_SHARED_TAIL_GLSL}
+${TERRAIN_CLOUD_GLSL}
+${TERRAIN_DISTANT_WATER_GLSL}
+${TERRAIN_AERIAL_SAND_GLSL}
+${TERRAIN_WATER_BODY_GLSL}
+
+// Mirror the base depths of stampVertexWaterAuxBytes. Close to the
+// player the finer ring can also resolve bank distance and waterfalls.
+float hbOpenWaterDepth(uint c) {
+  if (c < 16u || c > 20u) return 0.0;
+  return c == 20u ? 14.0 : c >= 18u ? 9.0 : c == 17u ? 7.0 : 5.0;
+}
 
 uint hbType(ivec2 v) {
   if (v.x < 0 || v.x > 2040) return 20u | 128u;
@@ -298,25 +337,36 @@ uint hbType(ivec2 v) {
   return 20u | 128u;
 }
 
-vec3 hbAtlas(uint t, vec2 cellUv, vec2 gx, vec2 gy) {
-  int code = int(t & 31u);
-  float tiling = float(uBaseTexTiling[clamp(code, 0, 32)]);
+uint hbOceanEdge(ivec2 v, uint t) {
+  if (t == 11u && min(v.x, v.y) == 0 && texelFetch(uTypes, max(v, ivec2(1)), 0).r == 20u)
+    return 20u;
+  return t;
+}
+
+// The atlas takes a decoded layer, including the separate road layer 32.
+// Only the packed terrain bytes in uTypes have a five-bit base code.
+vec3 hbAtlas(uint layer, vec2 cellUv, vec2 gx, vec2 gy) {
+  int code = int(layer);
+  float tiling = float(uBaseTexTiling[code]);
   return textureGrad(uAtlas, vec3(fract(cellUv * tiling), float(code)), gx * tiling, gy * tiling).rgb;
 }
 
-vec3 hbCornerSample(uint t, vec2 cellUv, vec2 gx, vec2 gy) {
-  uint c = t & 31u;
-  if (c >= 16u && c <= 20u) {
-    vec2 wUvA = cellUv + vec2(uTime * 0.042, uTime * 0.019);
-    vec3 colA = hbAtlas(t, wUvA, gx, gy);
+vec3 hbCornerSample(uint c, vec2 cellUv, vec2 gx, vec2 gy) {
+  if (c >= 16u && c <= 20u && uWaterScrollEnabled > 0.5) {
+    vec2 offsetUv = terrainWaterOffset(vWorldXy);
+    vec2 wUvA = cellUv + offsetUv + vec2(uTime * 0.05, uTime * 0.02);
+    vec3 colA = hbAtlas(c, wUvA, gx, gy);
     if (vViewDepth < 950.0) {
-      vec2 wUvB = cellUv * 1.37 + vec2(-uTime * 0.027, uTime * 0.034) + vec2(0.37, 0.61);
-      vec3 colB = hbAtlas(t, wUvB, gx * 1.37, gy * 1.37);
+      // The secondary layer has non-integral tiling. Resetting to the
+      // fractional part at each cell edge cuts the ripple there.
+      vec2 wUvB = (vWorldXy / 24.0 + offsetUv) * 1.37
+                + vec2(-uTime * 0.027, uTime * 0.034) + vec2(0.37, 0.61);
+      vec3 colB = hbAtlas(c, wUvB, gx * 1.37, gy * 1.37);
       return mix(colA, 0.52 * (colA + colB), 1.0 - smoothstep(350.0, 950.0, vViewDepth));
     }
     return colA;
   }
-  return hbAtlas(t, cellUv, gx, gy);
+  return hbAtlas(c, cellUv, gx, gy);
 }
 
 vec3 hbCellHash3(vec2 cell, uint salt) {
@@ -327,93 +377,123 @@ vec3 hbCellHash3(vec2 cell, uint salt) {
   return vec3(v) * (1.0 / 4294967295.0);
 }
 
-float hbValueNoise2D(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  float a = fract(sin(dot(i, vec2(127.1, 311.7))) * 43758.5453);
-  float b = fract(sin(dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
-  float c = fract(sin(dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
-  float d = fract(sin(dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) - 0.5;
-}
-
 void main() {
-#if defined( USE_LOGARITHMIC_DEPTH_BUFFER ) || defined( USE_LOGDEPTHBUF )
-  // the log-buffer twin of the vertex stage's reversed-Z push: the near rings win ties in the hand-off band
-  gl_FragDepth = min(1.0, gl_FragDepth + 2.0e-6);
-#endif
+  // Derivatives must be available across the entire quad at the ring edge.
+  vec2 cell = vWorldXy / 24.0;
+  vec2 gx = dFdx(cell), gy = dFdy(cell);
+  vec2 dWorldDx = dFdx(vWorldXy);
+  vec2 dWorldDy = dFdy(vWorldXy);
+  float dZdx = dFdx(vWorldZ);
+  float dZdy = dFdy(vWorldZ);
 #ifdef HB_WORLD_PRESENCE
   // per landblock: the near ring draws here (a 10 m band stays under it only where it ends: lb_presence.js)
   if (vWorldXy.y <= 48960.0) {
     if (hbNearCovers(vWorldXy / 192.0)) discard;
   }
 #endif
-  vec2 cell = vWorldXy / 24.0;
   vec2 c0 = floor(cell);
   vec2 f = cell - c0;
   ivec2 i0 = ivec2(c0);
   uint t00 = hbType(i0), t10 = hbType(i0 + ivec2(1, 0)), t01 = hbType(i0 + ivec2(0, 1)), t11 = hbType(i0 + ivec2(1, 1));
-  vec2 gx = dFdx(cell), gy = dFdy(cell);
-  vec3 a00 = hbCornerSample(t00, f, gx, gy), a10 = hbCornerSample(t10, f, gx, gy), a01 = hbCornerSample(t01, f, gx, gy), a11 = hbCornerSample(t11, f, gx, gy);
-  vec3 albedo = mix(mix(a00, a10, f.x), mix(a01, a11, f.x), f.y);
-  // roads: blend toward the road layer (code 32) by the corners that carry one
-  float r00 = float((t00 >> 5u) & 3u) > 0.0 ? 1.0 : 0.0, r10 = float((t10 >> 5u) & 3u) > 0.0 ? 1.0 : 0.0;
-  float r01 = float((t01 >> 5u) & 3u) > 0.0 ? 1.0 : 0.0, r11 = float((t11 >> 5u) & 3u) > 0.0 ? 1.0 : 0.0;
-  float road = mix(mix(r00, r10, f.x), mix(r01, r11, f.x), f.y);
-  // (a road crosses a cell diagonally through two corners, so the bilinear ridge peaks at 0.5: a low threshold
-  // keeps it a continuous line instead of a row of dots at each road vertex)
-  if (road > 0.0) albedo = mix(albedo, hbAtlas(32u, f, gx, gy), smoothstep(0.12, 0.45, road));
-  // water weight (codes 16..20, and the ocean beyond the records)
-  float w00 = float((t00 & 31u) >= 16u && (t00 & 31u) <= 20u), w10 = float((t10 & 31u) >= 16u && (t10 & 31u) <= 20u);
-  float w01 = float((t01 & 31u) >= 16u && (t01 & 31u) <= 20u), w11 = float((t11 & 31u) >= 16u && (t11 & 31u) <= 20u);
-  float water = mix(mix(w00, w10, f.x), mix(w01, w11, f.x), f.y);
+  // A one-vertex strip of unflagged terrain separates deep water
+  // from the ocean on the west and south map edges. Only inspect
+  // the adjacent cells, including the ocean side of the boundary.
+  if (min(abs(vWorldXy.x), abs(vWorldXy.y)) <= 24.0 && vWorldZ < 0.15) {
+    t00 = hbOceanEdge(i0, t00);
+    t10 = hbOceanEdge(i0 + ivec2(1, 0), t10);
+    t01 = hbOceanEdge(i0 + ivec2(0, 1), t01);
+    t11 = hbOceanEdge(i0 + ivec2(1, 1), t11);
+  }
+  uint c00 = t00 & 31u, c10 = t10 & 31u, c01 = t01 & 31u, c11 = t11 & 31u;
+  // Every corner samples the same coordinates. Over open sea and broad
+  // swathes of land, all four layers agree and no road crosses the cell.
+  // Ignore only the no-record bit. Either this covers the whole cell, or
+  // we use the original bilinear order including all four road flags.
+  vec3 albedo = hbCornerSample(c00, f, gx, gy);
+  float road = 0.0, water = 0.0, depth = 0.0, swampAdj = 0.0;
+  bool palette = uTerrainPaletteEnabled > 0.5;
+  vec3 tint = vec3(1.0);
+  if (palette) tint = texelFetch(uTerrainPalette, ivec2(int(c00), 0), 0).rgb;
+  if (all(equal(uvec4(t00, t10, t01, t11) & 127u, uvec4(c00)))) {
+    if (c00 >= 16u && c00 <= 20u) {
+      water = 1.0;
+      depth = hbOpenWaterDepth(c00);
+    }
+  } else {
+    vec3 a10 = c10 == c00 ? albedo : hbCornerSample(c10, f, gx, gy);
+    vec3 a01 = c01 == c00 ? albedo : c01 == c10 ? a10 : hbCornerSample(c01, f, gx, gy);
+    vec3 a11 = c11 == c00 ? albedo : c11 == c10 ? a10 : c11 == c01 ? a01 : hbCornerSample(c11, f, gx, gy);
+    albedo = mix(mix(albedo, a10, f.x), mix(a01, a11, f.x), f.y);
+    // roads: blend toward the road layer (code 32) by the corners that carry one
+    float r00 = float((t00 >> 5u) & 3u) > 0.0 ? 1.0 : 0.0, r10 = float((t10 >> 5u) & 3u) > 0.0 ? 1.0 : 0.0;
+    float r01 = float((t01 >> 5u) & 3u) > 0.0 ? 1.0 : 0.0, r11 = float((t11 >> 5u) & 3u) > 0.0 ? 1.0 : 0.0;
+    road = mix(mix(r00, r10, f.x), mix(r01, r11, f.x), f.y);
+    // (a road crosses a cell diagonally through two corners, so the bilinear ridge peaks at 0.5: a low threshold
+    // keeps it a continuous line instead of a row of dots at each road vertex)
+    if (road > 0.0) albedo = mix(albedo, hbAtlas(32u, f, gx, gy), smoothstep(0.12, 0.45, road));
+    if (palette) {
+      vec3 p10 = texelFetch(uTerrainPalette, ivec2(int(c10), 0), 0).rgb;
+      vec3 p01 = texelFetch(uTerrainPalette, ivec2(int(c01), 0), 0).rgb;
+      vec3 p11 = texelFetch(uTerrainPalette, ivec2(int(c11), 0), 0).rgb;
+      tint = mix(mix(tint, p10, f.x), mix(p01, p11, f.x), f.y);
+    }
+    // water weight (codes 16..20, and the ocean beyond the records)
+    float w00 = float(c00 >= 16u && c00 <= 20u), w10 = float(c10 >= 16u && c10 <= 20u);
+    float w01 = float(c01 >= 16u && c01 <= 20u), w11 = float(c11 >= 16u && c11 <= 20u);
+    water = mix(mix(w00, w10, f.x), mix(w01, w11, f.x), f.y);
+    if (water > 0.01) {
+      float sw00 = float(c00 == 4u || c00 == 23u || c00 == 29u);
+      float sw10 = float(c10 == 4u || c10 == 23u || c10 == 29u);
+      float sw01 = float(c01 == 4u || c01 == 23u || c01 == 29u);
+      float sw11 = float(c11 == 4u || c11 == 23u || c11 == 29u);
+      swampAdj = clamp(max(max(sw00, sw10), max(sw01, sw11)), 0.0, 1.0);
+      depth = mix(mix(hbOpenWaterDepth(c00), hbOpenWaterDepth(c10), f.x),
+                  mix(hbOpenWaterDepth(c01), hbOpenWaterDepth(c11), f.x), f.y);
+    }
+  }
+  // Apply the tint after roads, as on the detailed grid.
+  if (palette) albedo *= mix(vec3(1.0), tint, clamp(uTerrainPaletteStrength, 0.0, 1.0));
   // Beer-Lambert shallow-to-pelagic depth absorption + wet shoreline darkening
   if (water > 0.01) {
-    float ds00 = float((t00 & 31u) == 20u), ds10 = float((t10 & 31u) == 20u);
-    float ds01 = float((t01 & 31u) == 20u), ds11 = float((t11 & 31u) == 20u);
-    float deepSeaW = mix(mix(ds00, ds10, f.x), mix(ds01, ds11, f.x), f.y);
-    float sw00 = float((t00 & 31u) == 4u || (t00 & 31u) == 23u || (t00 & 31u) == 29u);
-    float sw10 = float((t10 & 31u) == 4u || (t10 & 31u) == 23u || (t10 & 31u) == 29u);
-    float sw01 = float((t01 & 31u) == 4u || (t01 & 31u) == 23u || (t01 & 31u) == 29u);
-    float sw11 = float((t11 & 31u) == 4u || (t11 & 31u) == 23u || (t11 & 31u) == 29u);
-    float swampAdj = clamp(max(max(sw00, sw10), max(sw01, sw11)), 0.0, 1.0);
-    float depthM = pow(clamp(water, 0.0, 1.0), 1.35) * (2.6 + 3.8 * deepSeaW);
-    vec3 sigma = mix(vec3(0.46, 0.16, 0.075), vec3(0.55, 0.34, 0.42), swampAdj);
-    vec3 trans = exp(-depthM * sigma);
-    vec3 deepScatter = mix(
-      mix(vec3(0.038, 0.145, 0.205), vec3(0.020, 0.068, 0.148), deepSeaW),
-      vec3(0.048, 0.078, 0.042),
-      swampAdj
-    );
-    float waveLuma = clamp(dot(albedo, vec3(0.299, 0.587, 0.114)) * 2.1, 0.68, 1.35);
-    vec3 waterBody = mix(deepScatter * waveLuma, albedo * vec3(0.95, 1.02, 0.98), trans);
-    albedo = mix(albedo, waterBody, smoothstep(0.08, 0.65, water));
+    albedo = terrainWaterBody(albedo, water, depth, swampAdj, 0.0);
+    // Mean of the near ring's animated wave modulation after filtering.
+    if (uWaterScrollEnabled > 0.5) albedo *= mix(vec3(1.0), vec3(0.95, 0.975, 1.025), water);
     float wetBand = smoothstep(0.02, 0.22, water) * (1.0 - smoothstep(0.28, 0.52, water));
     albedo *= 1.0 - 0.22 * wetBand;
   }
-  // canopy: retail forests read as a darker, greener ground from the air (per-landblock density, bilinear)
-  float trees = 0.0;
-  if (vWorldXy.y <= 48960.0) {
-    trees = texture(uTrees, (vWorldXy / 192.0) / 255.0).r;
-  } else if (vWorldXy.y >= 68928.0 && vWorldXy.y <= 117888.0) {
-    vec2 dericostLb = vec2(vWorldXy.x, vWorldXy.y - 68928.0) / 192.0;
-    trees = texture(uTreesDericost, dericostLb / 255.0).r;
-    // Close-up micro-detail for ground-level Dericost rendering
-    float dMicro1 = fract(sin(dot(floor(vWorldXy * 1.5), vec2(12.9898, 78.233))) * 43758.5453);
-    float dMicro2 = fract(sin(dot(floor(vWorldXy * 0.25), vec2(39.346, 11.135))) * 24634.6345);
-    float detailFade = 1.0 - smoothstep(40.0, 450.0, vViewDepth);
-    albedo *= mix(1.0, 0.86 + 0.18 * dMicro1 + 0.10 * dMicro2, detailFade * (1.0 - water));
+  // The canopy and beach weights vanish for full water coverage.
+  if (water < 1.0) {
+    // canopy: retail forests read as a darker, greener ground from the air (per-landblock density, bilinear)
+    float trees = 0.0;
+    if (vWorldXy.y <= 48960.0) {
+      trees = textureLod(uTrees, (vWorldXy / 192.0) / 255.0, 0.0).r;
+    } else if (vWorldXy.y >= 68928.0 && vWorldXy.y <= 117888.0) {
+      vec2 dericostLb = vec2(vWorldXy.x, vWorldXy.y - 68928.0) / 192.0;
+      trees = textureLod(uTreesDericost, dericostLb / 255.0, 0.0).r;
+      // Close-up micro-detail for ground-level Dericost rendering
+      float dMicro1 = fract(sin(dot(floor(vWorldXy * 1.5), vec2(12.9898, 78.233))) * 43758.5453);
+      float dMicro2 = fract(sin(dot(floor(vWorldXy * 0.25), vec2(39.346, 11.135))) * 24634.6345);
+      float detailFade = 1.0 - smoothstep(40.0, 450.0, vViewDepth);
+      albedo *= mix(1.0, 0.86 + 0.18 * dMicro1 + 0.10 * dMicro2, detailFade * (1.0 - water));
+    }
+    float canopy = uCanopy * smoothstep(0.08, 0.55, trees) * (1.0 - water);
+    albedo = mix(albedo, albedo * vec3(0.42, 0.55, 0.36), canopy * 0.85);
+
+    // Distant shorelines. Leave roads, inland dunes and the ocean alone.
+    // The altitude ramp starts above the patch ring's 700 m cutoff. Farther
+    // out, beyond the patches, even a low flight can see the offshore islands.
+    if (vWorldZ < 3.75 && (c00 == 10u || c10 == 10u || c01 == 10u || c11 == 10u)) {
+      float sand = mix(mix(float(c00 == 10u), float(c10 == 10u), f.x),
+                       mix(float(c01 == 10u), float(c11 == 10u), f.x), f.y);
+      float amount = max(smoothstep(720.0, 1260.0, uCamAc.z),
+                         smoothstep(3150.0, 6500.0, distance(vWorldXy, uCamAc.xy)));
+      float weight = hbBeachWeight(vec3(vWorldXy, vWorldZ), sand, smoothstep(0.12, 0.45, road), amount);
+      albedo *= hbFlightSand(vWorldXy, dWorldDx, dWorldDy, water, weight);
+    }
   }
-  float canopy = uCanopy * smoothstep(0.08, 0.55, trees) * (1.0 - water);
-  albedo = mix(albedo, albedo * vec3(0.42, 0.55, 0.36), canopy * 0.85);
 
   vec3 n = normalize(vAcNormal);
   vec3 sunDir = normalize(uSunDir);
-  vec2 dWorldDx = dFdx(vWorldXy);
-  vec2 dWorldDy = dFdy(vWorldXy);
-  float dZdx = dFdx(vWorldZ);
-  float dZdy = dFdy(vWorldZ);
   float wFoot = max(length(dWorldDx), length(dWorldDy));
   vec3 iblSpec = vec3(0.0);
   vec3 sandSparkle = vec3(0.0);
@@ -422,8 +502,7 @@ void main() {
     float dSlope = clamp(1.0 - n.z, 0.0, 1.0);
     float dCliffW = smoothstep(0.28, 0.58, dSlope) * (1.0 - road);
     if (dCliffW > 0.005) {
-      uint dCode0 = t00 & 31u;
-      uint dCliffCode = (dCode0 >= 10u && dCode0 <= 13u) ? 13u : 0u;
+      uint dCliffCode = (c00 >= 10u && c00 <= 13u) ? 13u : 0u;
       vec2 triAxis = abs(n.xy);
       triAxis /= max(triAxis.x + triAxis.y, 1e-4);
       vec3 cYz = hbAtlas(dCliffCode, vec2(vWorldXy.y, vWorldZ) / 24.0, vec2(dWorldDx.y, dZdx) / 24.0, vec2(dWorldDy.y, dZdy) / 24.0);
@@ -434,7 +513,6 @@ void main() {
     }
   }
   if (vWorldXy.y >= 68928.0 && vWorldXy.y <= 117888.0 && water < 0.5) {
-    uint c00 = t00 & 31u, c10 = t10 & 31u, c01 = t01 & 31u, c11 = t11 & 31u;
     float s00 = float(c00 >= 10u && c00 <= 12u), s10 = float(c10 >= 10u && c10 <= 12u);
     float s01 = float(c01 >= 10u && c01 <= 12u), s11 = float(c11 >= 10u && c11 <= 12u);
     float sandW = mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
@@ -629,44 +707,16 @@ void main() {
   float cloudShadow = 1.0;
   if (uCloudShadowEnabled > 0.5) {
     vec3 worldPos3 = vec3(vWorldXy.x, vWorldZ, -vWorldXy.y);
-    vec4 csClip = uCloudShadowMatrix0 * vec4(worldPos3, 1.0);
-    vec2 csUv = (csClip.xy / csClip.w) * 0.5 + 0.5;
-    vec2 csEdge = smoothstep(vec2(0.0), vec2(0.08), csUv)
-                * smoothstep(vec2(0.0), vec2(0.08), vec2(1.0) - csUv);
-    float csInBounds = csEdge.x * csEdge.y;
-    if (csInBounds > 0.001) {
-      vec4 bsm = texture(uCloudShadowMap, vec3(csUv, 0.0));
-      float opticalDepth = bsm.b + bsm.a;
-      float shadowTrans = max(exp(-opticalDepth * uCloudShadowStrength), 0.25);
-      cloudShadow = mix(1.0, shadowTrans, csInBounds);
-    }
+    cloudShadow = terrainCloudShadow(uCloudShadowMap, uCloudShadowMatrix0, worldPos3, uCloudShadowStrength);
   }
   vec3 lit = terrainApplyLight(albedo, ndotl, cloudShadow, 1.0);
   lit += iblSpec + sandSparkle * cloudShadow;
   // water seen from the air and on Dericost: animated dual-swell wave normals, Schlick Fresnel sky reflection,
   // shoreline lapping foam, and sun specular glint
-  if (water > 0.0 && uWaterGlint > 0.0) {
-    vec3 hbP = vec3(vWorldXy, vWorldZ);
-    vec3 v = normalize(uCamAc - hbP);
-    float waveFade = 1.0 - smoothstep(18.0, 140.0, wFoot);
-    vec2 wp1 = vWorldXy * 0.16 + vec2(uTime * 0.55, uTime * 0.23);
-    vec2 wp2 = vWorldXy * 0.43 + vec2(-uTime * 0.38, uTime * 0.61);
-    float wnx = sin(wp1.x + 0.7 * sin(wp1.y * 0.8)) * 0.055 + hbValueNoise2D(wp2) * 0.065;
-    float wny = cos(wp1.y + 0.7 * cos(wp1.x * 0.8)) * 0.055 + hbValueNoise2D(wp2 + vec2(5.2, 1.3)) * 0.065;
-    vec3 waterN = normalize(vec3(wnx * waveFade, wny * waveFade, 1.0));
-    float cosTheta = clamp(dot(v, waterN), 0.0, 1.0);
-    float fres = 0.02 + 0.98 * pow(1.0 - cosTheta, 5.0);
-    vec3 skyZenith = uAcAmbColor * max(uAcAmbLevel, 0.30) * vec3(0.68, 0.86, 1.18);
-#ifdef USE_FOG
-    vec3 skyReflect = mix(skyZenith, fogColor * 0.93, smoothstep(0.15, 0.88, 1.0 - cosTheta));
-#else
-    vec3 skyReflect = skyZenith;
-#endif
-    lit = mix(lit, skyReflect, water * fres * 0.68);
-    vec3 r = reflect(-sunDir, waterN);
-    float s = max(dot(r, v), 0.0);
-    float glint = (0.10 * pow(s, 48.0) + 2.35 * pow(s, 720.0)) * (0.18 + fres);
-    lit += water * uWaterGlint * glint * uAcSunColor * max(sunDir.z, 0.0) * cloudShadow;
+  if (water > 0.0 && uWaterEnvEnabled > 0.5) {
+    vec3 viewAc = normalize(vec3(vWorldXy, vWorldZ) - uCamAc);
+    lit += water * terrainWaterLight(viewAc, vec3(0.0, 0.0, 1.0), 0.0, wFoot,
+                                     sunDir, uWaterGlint, cloudShadow);
     if (water > 0.12 && water < 0.58 && vViewDepth < 650.0) {
       float foamFade = 1.0 - smoothstep(220.0, 650.0, vViewDepth);
       float coastWarp = hbValueNoise2D(vWorldXy * 0.11 + vec2(uTime * 0.04, -uTime * 0.03)) * 0.10;
@@ -739,6 +789,7 @@ export function loadWorldData(base = WORLD_BASE_URL) {
     _diag.loadMs = Math.round(((typeof performance !== "undefined") ? performance.now() : Date.now()) - t0);
     return {
       meta, hIdx, types, trees, table,
+      hasDericost: hIdxDericost?.length === hIdx.length && typesDericost?.length === types.length,
       hIdxDericost: hIdxDericost || new Uint8Array(WORLD_VERTS * WORLD_VERTS),
       typesDericost: typesDericost || new Uint8Array(WORLD_VERTS * WORLD_VERTS),
       treesDericost: treesDericost || new Uint8Array(255 * 255),
@@ -850,10 +901,6 @@ function _makeMaterial(scene3d, data) {
     ? scene3d.terrainMaterials.find((m) => m && m.uniforms && m.uniforms.uAtlas && m.uniforms.uBaseTexTiling)
     : null;
   const tiling = src?.uniforms?.uBaseTexTiling?.value ?? new Array(33).fill(1);
-  const dummyShadowArr = new THREE.DataArrayTexture(new Uint8Array(4), 1, 1, 1);
-  dummyShadowArr.format = THREE.RGBAFormat;
-  dummyShadowArr.type = THREE.UnsignedByteType;
-  dummyShadowArr.needsUpdate = true;
   const mat = new THREE.ShaderMaterial(withLogDepth({
     uniforms: {
       uHeightIdx: { value: hTex },
@@ -862,6 +909,14 @@ function _makeMaterial(scene3d, data) {
       uTypes: { value: tTex },
       uTypesDericost: { value: tDericostTex },
       uAtlas: { value: src?.uniforms?.uAtlas?.value ?? null },
+      uTerrainPalette: { value: null },
+      uTerrainPaletteStrength: { value: 0.0 },
+      uTerrainPaletteEnabled: { value: 0.0 },
+      uEnvCube: { value: null },
+      uIblEnabled: { value: 0.0 },
+      uWaterEnvEnabled: { value: 1.0 },
+      uWaterScrollEnabled: { value: 1.0 },
+      uWaterReflect: { value: 0.35 },
       uBaseTexTiling: { value: tiling },
       uTrees: { value: treeTex },
       uTreesDericost: { value: treeDericostTex },
@@ -878,11 +933,11 @@ function _makeMaterial(scene3d, data) {
       uWaterGlint: { value: 1.0 },
       uCanopy: { value: 1.0 },
       uTime: { value: 0.0 },
-      uCloudShadowEnabled: { value: 0.0 },
-      uCloudShadowMap: { value: dummyShadowArr },
-      uCloudShadowMatrix0: { value: new THREE.Matrix4() },
-      uCloudShadowStrength: { value: 2.0 },
-      uWorldDepthBias: { value: 2.5e-6 },
+      ...terrainCloudReceiver(scene3d),
+      // At grazing angles the 24 m patch grid and the morphing grid can
+      // disagree by several millimetres even at sea level. Keep the world
+      // behind the finer mesh (about 17 cm of view depth per kilometre).
+      uWorldDepthBias: { value: 2.0e-5 },
       fogColor: { value: new THREE.Color(0xc3c8dc) },
       fogNear: { value: 150 },
       fogFar: { value: 2400 },
@@ -895,6 +950,9 @@ function _makeMaterial(scene3d, data) {
     transparent: false,
     depthWrite: true,
     depthTest: true,
+    // Cached patches draw first. They own exact ties on 24-bit targets.
+    // Three maps LessDepth to GREATER when reversed depth is active.
+    depthFunc: THREE.LessDepth,
     fog: true,
   }));
   if (lbFadeOn()) {
@@ -920,6 +978,9 @@ export function initWorldTerrain(scene3d, { parent = null } = {}) {
   group.userData.__punchPhase = 0;
   (parent ?? scene3d.terrainGroup?.parent ?? scene3d.terrainGroup).add(group);
   _st = { group, mesh: null, data: null, mats: null, geo: null, wanted: false, frustum: new THREE.Frustum(), m4: new THREE.Matrix4(), box: new THREE.Box3() };
+  // Read-only access for close-up navigation. Don't start the lazy
+  // fetch or retain a disposed world from the map panel.
+  scene3d.worldTerrainGrid = () => _st?.data ?? null;
   if (typeof window !== "undefined") window.__worldTerrain = () => worldTerrainDiag();
   // ?residencyLog: wherever the tier is drawing, every landblock has ground (it discards only under the rings)
   rlogSetWorldTierProbe(() => !!(_st && _st.mesh && _st.mesh.visible));
@@ -948,25 +1009,20 @@ function _copyLighting(scene3d, u) {
   } else if (u.uTime && typeof performance !== "undefined") {
     u.uTime.value = (performance.now() * 0.001) % 3600;
   }
-  const vol = scene3d?.cloudOverlay?.volume;
-  const cp = vol?.effect?.cloudsPass;
-  const shadowTex = cp?.shadowBuffer;
-  const shadowMats = vol?.material?.uniforms?.shadowMatrices?.value;
-  if (shadowTex && shadowMats && shadowMats[0] && !scene3d?.__cloudShadowDisabled) {
-    u.uCloudShadowEnabled.value = 1.0;
-    u.uCloudShadowMap.value = shadowTex;
-    u.uCloudShadowMatrix0.value.copy(shadowMats[0]);
-    if (Number.isFinite(scene3d.__cloudShadowStrength)) {
-      u.uCloudShadowStrength.value = scene3d.__cloudShadowStrength;
-    }
-  } else if (scene3d?.__cloudShadowDisabled) {
-    u.uCloudShadowEnabled.value = 0.0;
-  }
   const src = Array.isArray(scene3d?.terrainMaterials)
     ? scene3d.terrainMaterials.find((m) => m && m.uniforms && m.uniforms.uSunDir)
     : null;
   if (!src) return;
   const s = src.uniforms;
+  if (s.uTerrainPalette) u.uTerrainPalette.value = s.uTerrainPalette.value;
+  if (s.uTerrainPaletteStrength) u.uTerrainPaletteStrength.value = s.uTerrainPaletteStrength.value;
+  u.uTerrainPaletteEnabled.value = u.uTerrainPalette.value ? (s.uTerrainPaletteEnabled?.value ?? 0) : 0;
+  if (s.uWaterEnvEnabled) u.uWaterEnvEnabled.value = s.uWaterEnvEnabled.value;
+  if (s.uWaterScrollEnabled) u.uWaterScrollEnabled.value = s.uWaterScrollEnabled.value;
+  if (s.uWaterReflect) u.uWaterReflect.value = s.uWaterReflect.value;
+  if (s.uSunGlint) u.uWaterGlint.value = s.uSunGlint.value;
+  if (s.uEnvCube) u.uEnvCube.value = s.uEnvCube.value;
+  u.uIblEnabled.value = u.uEnvCube.value ? (s.uIblEnabled?.value ?? 0) : 0;
   if (s.uSunDir && s.uSunDir.value.lengthSq() > 1e-4) u.uSunDir.value.copy(s.uSunDir.value);
   const hasLiveGouraud = s.uAcSunVec && s.uAcSunVec.value && s.uAcSunVec.value.lengthSq() > 1e-4;
   if (hasLiveGouraud) {
@@ -1105,4 +1161,6 @@ export function disposeWorldTerrain() {
     st.mats?.hDericostTex?.dispose(); st.mats?.tDericostTex?.dispose(); st.mats?.treeDericostTex?.dispose();
   } catch (_) { /* best effort */ }
   _st = null;
+  _diag.active = false;
+  _diag.nodes = 0;
 }

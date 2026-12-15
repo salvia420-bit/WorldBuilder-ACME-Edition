@@ -14,6 +14,7 @@
 //        splash crowns on solid ground (!isIndoor).
 
 import * as THREE from 'three';
+import { advanceDrift, PRECIPITATION_FALL_GLSL } from './precipitation_motion.js';
 
 export const RAIN_PRESET_COUNTS = Object.freeze({
   low: Object.freeze({ streaks: 1000, splashes: 140 }),
@@ -50,12 +51,15 @@ uniform float uIndoorFade;
 uniform vec3 uCamPos;
 uniform vec3 uWind;         // XZ wind velocity (m/s)
 uniform float uGustStrength;
-uniform float uShutterSec;  // velocity-streak shutter integration (~0.042s)
+uniform float uShutterSec;
+uniform float uRainPixelSq;  // velocity-streak shutter integration (~0.042s)
 
 varying vec2 vUv;
 varying float vAlpha;
 varying float vTier;
 varying float vFresnel;
+
+${PRECIPITATION_FALL_GLSL}
 
 void main() {
   vUv = position.xy; // [-0.5 .. 0.5]
@@ -77,9 +81,9 @@ void main() {
   float baseAlpha;
 
   // Spatial gust wave along wind direction
-  float wMag = length(uWind.xz);
-  vec2 wDir = wMag > 1e-4 ? (uWind.xz / wMag) : vec2(0.7071, 0.7071);
-  float gustWave = 0.82 + (0.25 + 0.35 * uGustStrength) * sin(uTime * 2.1 + phase);
+  float gustPhase = uTime * 2.1 + phase;
+  float gustAmp = 0.25 + 0.35 * uGustStrength;
+  float gustWave = 0.82 + gustAmp * sin(gustPhase);
   vec2 gustWind = uWind.xz * gustWave;
 
   if (tier < 1.5) {
@@ -90,7 +94,10 @@ void main() {
     float fallSpeed = (tier < 0.5 ? 14.5 : 12.8) + 3.8 * aDrop.y;
 
     vel = vec3(gustWind.x, -fallSpeed, gustWind.y);
-    vec3 simPos = aSeed.xyz * box + vel * uTime;
+    // Integral of the sinusoidal gust. Its derivative matches the tilt.
+    vec3 simPos = aSeed.xyz * box;
+    simPos.xz += uDrift.xz - uWind.xz * (gustAmp / 2.1 * cos(gustPhase));
+    simPos.y -= fallDistance(fallSpeed, heightSpan);
     vec3 origin = uCamPos - vec3(radius, heightSpan * 0.45, radius);
     relWorld = mod(simPos - origin, box) + origin - uCamPos;
 
@@ -116,7 +123,7 @@ void main() {
     float fallSpeed = 9.5 + 3.0 * aDrop.y;
     vel = vec3(gustWind.x * 0.9, -fallSpeed, gustWind.y * 0.9);
 
-    float yWrapped = mod(aSeed.z * hSpan - fallSpeed * uTime, hSpan) - hSpan * 0.38;
+    float yWrapped = mod(aSeed.z * hSpan - fallDistance(fallSpeed, hSpan), hSpan) - hSpan * 0.38;
     relWorld = vec3(cos(angle) * rRing, yWrapped, sin(angle) * rRing);
 
     float vertFade = 1.0 - smoothstep(0.65, 1.0, abs(yWrapped) / (hSpan * 0.5));
@@ -133,6 +140,19 @@ void main() {
   vec3 side = cross(viewDir, velDir);
   float sideLen = length(side);
   side = sideLen > 1e-4 ? (side / sideLen) : vec3(1.0, 0.0, 0.0);
+
+  // A streak narrower than a pixel can turn into a row of bright
+  // dots. Include the pixel footprint perpendicular to the projected
+  // streak in the width of the Gaussian. Conserve the integrated light.
+  if (tier < 1.5) {
+    vec3 viewZ = vec3(viewMatrix[0].z, viewMatrix[1].z, viewMatrix[2].z);
+    float depth = dot(viewZ, relWorld);
+    float tilt = dot(viewZ, side);
+    float pixelSq = uRainPixelSq * depth * depth * max(0.0, 1.0 - tilt * tilt);
+    float filtered = sqrt(widthM * widthM + 4.2 * pixelSq);
+    baseAlpha *= widthM / max(filtered, 1e-6);
+    widthM = filtered;
+  }
 
   // Position vertex on the wind-tilted velocity ribbon (vUv.y = -0.5 is leading bottom tip)
   vec3 cornerRel = relWorld + side * (position.x * widthM) - velDir * (position.y * lengthM);
@@ -176,7 +196,8 @@ void main() {
     // Crisp cylindrical droplet profile + bright leading refractive bead + tapered motion tail
     float cyl = exp(-u * u * 5.2);
     float tail = pow(1.0 - clamp(v, 0.0, 1.0), 1.35) * smoothstep(0.0, 0.08, v);
-    float bead = exp(-pow((v - 0.10) * 9.5, 2.0)) * 0.55;
+    float beadY = (v - 0.10) * 9.5;
+    float bead = exp(-beadY * beadY) * 0.55;
     a = cyl * (tail + bead) * vAlpha * (0.75 + 0.45 * vFresnel);
     specBoost = 1.0 + bead * 0.65;
   }
@@ -224,7 +245,9 @@ void sampleSplashSurface(vec2 worldXZ, out float hgt, out float waterFlag) {
   float w10 = uSplashWater[i00 + 1];
   float w01 = uSplashWater[i00 + ${SPLASH_GRID_N}];
   float w11 = uSplashWater[i00 + ${SPLASH_GRID_N} + 1];
-  waterFlag = mix(mix(w00, w10, f.x), mix(w01, w11, f.x), f.y);
+  // Never interpolate a missing tile into a surface beneath the camera.
+  waterFlag = min(min(w00, w10), min(w01, w11)) < 0.0
+    ? -1.0 : mix(mix(w00, w10, f.x), mix(w01, w11, f.x), f.y);
 }
 
 void main() {
@@ -250,6 +273,11 @@ void main() {
   float waterW;
   sampleSplashSurface(worldXZ, surfY, waterW);
   vWater = waterW;
+  if (waterW < 0.0) {
+    vAlpha = 0.0;
+    gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+    return;
+  }
 
   vec3 centerRel = vec3(worldXZ.x - uCamPos.x, (surfY + 0.03) - uCamPos.y, worldXZ.y - uCamPos.z);
   float distXZ = length(centerRel.xz);
@@ -258,19 +286,23 @@ void main() {
   vec3 cornerRel;
   if (waterW > 0.45) {
     // Horizontal expanding concentric water ripple quad
-    float rippleR = mix(0.08, 0.54, age);
+    float rippleR = mix(0.035, 0.32, age) * (0.75 + 0.45 * aSplash.x);
     cornerRel = centerRel + vec3(position.x * rippleR * 2.0, 0.0, position.y * rippleR * 2.0);
-    vAlpha = (1.0 - age) * (1.0 - age) * edgeFade * uIndoorFade * 0.92;
+    vAlpha = (1.0 - age) * (1.0 - age) * edgeFade * uIndoorFade * 0.58;
   } else {
-    // Upward micro-crown ground splash billboard
-    float crownW = mix(0.06, 0.22, sqrt(age));
-    float crownH = sin(age * 3.14159265) * 0.18;
+    // Vary impulse and spread per impact. Droplets follow a short ballistic
+    // arc and disappear before the next cycle.
+    float duration = 0.16 + 0.12 * aSplash.y;
+    float t = min(age * period, duration);
+    vAge = t / duration;
+    float crownW = 0.028 + t * (0.26 + 0.24 * aSplash.x);
+    float crownH = 4.905 * t * (duration - t);
     vec3 viewDir = normalize(vec3(centerRel.x, 0.0, centerRel.z) + vec3(1e-4, 0.0, 0.0));
     vec3 right = vec3(-viewDir.z, 0.0, viewDir.x);
     cornerRel = centerRel
       + right * (position.x * crownW * 2.0)
-      + vec3(0.0, (position.y + 0.5) * (0.05 + crownH), 0.0);
-    vAlpha = (1.0 - age) * edgeFade * uIndoorFade * 0.78;
+      + vec3(0.0, (position.y + 0.5) * (0.022 + crownH), 0.0);
+    vAlpha = (1.0 - vAge * vAge) * edgeFade * uIndoorFade * 0.43;
   }
 
   vec4 mv = vec4(mat3(viewMatrix) * cornerRel, 1.0);
@@ -300,18 +332,18 @@ void main() {
   if (vWater > 0.45) {
     float r = length(vUv);
     if (r > 1.0) discard;
-    // Two concentric expanding capillary rings
-    float ring1 = exp(-pow((r - 0.82) * 9.5, 2.0));
-    float ring2 = exp(-pow((r - 0.46) * 8.0, 2.0)) * 0.55;
-    a = (ring1 + ring2) * vAlpha;
+    // Signed distances can be negative, where GLSL pow is undefined.
+    vec2 dr = (r - vec2(0.80, 0.45)) * vec2(12.0, 10.0);
+    a = dot(exp(-dr * dr), vec2(1.0, 0.48)) * vAlpha;
   } else {
-    // Upward crown droplets fan
-    float x = vUv.x;
-    float y = vUv.y * 0.5 + 0.5; // [0..1] bottom to top
-    float fan = exp(-pow(abs(x) - (0.25 + 0.45 * y), 2.0) * 14.0);
-    float spokes = 0.55 + 0.45 * cos(x * 15.0);
-    float rim = (1.0 - smoothstep(0.75, 1.0, y)) * smoothstep(0.0, 0.2, y);
-    a = fan * spokes * rim * vAlpha;
+    // Three separate beads and a soft contact fan within one quad.
+    vec2 p = vec2(vUv.x, vUv.y * 0.5 + 0.5);
+    vec2 left  = (p - vec2(-0.64, 0.56)) * vec2(5.2, 6.8);
+    vec2 mid   = (p - vec2(0.05, 0.80)) * vec2(6.0, 8.0);
+    vec2 right = (p - vec2(0.58, 0.41)) * vec2(4.5, 6.0);
+    float d2 = min(dot(mid, mid), min(dot(left, left), dot(right, right)));
+    float fan = exp(-dot(p * p, vec2(3.2, 11.0))) * (1.0 - vAge);
+    a = (exp(-d2) + 0.48 * fan) * vAlpha;
   }
 
   if (a < 0.003) discard;
@@ -351,6 +383,8 @@ export class RainEffect {
     this._lastSplashCamX = NaN;
     this._lastSplashCamZ = NaN;
     this._splashGridUpdates = 0;
+    this._gridRetry = 0;
+    this._validSamples = 0;
 
     this._splashHgt = new Float32Array(SPLASH_GRID_N * SPLASH_GRID_N);
     this._splashWater = new Float32Array(SPLASH_GRID_N * SPLASH_GRID_N);
@@ -369,8 +403,10 @@ export class RainEffect {
       uIndoorFade: sharedIndoor,
       uCamPos: sharedCamPos,
       uWind: { value: new THREE.Vector3(2.2, 0, 1.4) },
+      uDrift: { value: new THREE.Vector3() },
       uGustStrength: { value: 0.35 },
       uShutterSec: { value: 0.042 },
+      uRainPixelSq: { value: 0 },
       uRainColor: sharedRainColor,
       uLightningFlash: sharedLightning,
       uExposureCal: sharedExpCal,
@@ -401,6 +437,14 @@ export class RainEffect {
     this.streaksMesh.renderOrder = 2;
     this.streaksMesh.visible = false;
     this.streaksMesh.userData = { isWeatherRainStreaks: true };
+    // The composer and the screen can use different resolutions.
+    // Use physical pixels at the actual draw, including render scaling.
+    const viewport = new THREE.Vector4();
+    this.streaksMesh.onBeforeRender = (renderer, _scene, camera) => {
+      const height = renderer.getCurrentViewport(viewport).w;
+      const focal = camera.isPerspectiveCamera ? Math.abs(camera.projectionMatrix.elements[5]) * height * 0.5 : 0;
+      this.uniforms.uRainPixelSq.value = focal > 0 ? 1 / (focal * focal) : 0;
+    };
 
     this.splashGeometry = this._buildSplashGeometry(Math.max(1, this.maxSplashes));
     this.splashMaterial = new THREE.ShaderMaterial({
@@ -527,6 +571,8 @@ export class RainEffect {
     this._lastSplashCamX = camX;
     this._lastSplashCamZ = camZ;
     this._splashGridUpdates += 1;
+    this._validSamples = 0;
+    this._gridRetry = 0.5;
 
     const step = SPLASH_GRID_SPAN_M / (SPLASH_GRID_N - 1);
     const ox = camX - SPLASH_GRID_SPAN_M * 0.5;
@@ -545,11 +591,13 @@ export class RainEffect {
           scratch.isWater = false;
           scratch.height = fallbackY;
           sampleSurface(wx, wz, scratch);
-          this._splashHgt[idx] = Number.isFinite(scratch.height) ? scratch.height : fallbackY;
-          this._splashWater[idx] = scratch.isWater ? 1.0 : 0.0;
+          const valid = scratch.valid && Number.isFinite(scratch.height);
+          this._splashHgt[idx] = valid ? scratch.height : fallbackY;
+          this._splashWater[idx] = valid ? (scratch.isWater ? 1 : 0) : -1;
+          if (valid) this._validSamples++;
         } else {
           this._splashHgt[idx] = fallbackY;
-          this._splashWater[idx] = 0.0;
+          this._splashWater[idx] = -1;
         }
       }
     }
@@ -589,8 +637,10 @@ export class RainEffect {
     const cz = params.cameraPos?.z || 0;
     this.uniforms.uCamPos.value.set(cx, cy, cz);
 
-    if (this._density > 0.002 && !params.isIndoor) {
-      this.updateSplashGridIfNeeded(cx, cy, cz, params.sampleSurface);
+    if (this._density > 0.002 && !params.isIndoor && this.maxSplashes > 0) {
+      this._gridRetry -= stepDt;
+      const incomplete = this._validSamples < this._splashHgt.length && this._gridRetry <= 0;
+      this.updateSplashGridIfNeeded(cx, cy, cz, params.sampleSurface, incomplete);
     }
 
     if (params.wind) {
@@ -615,12 +665,17 @@ export class RainEffect {
       ? 0.86 / Math.min(20, exp)
       : 0.86;
 
+    advanceDrift(this.uniforms.uDrift.value, this.uniforms.uWind.value, stepDt, false, this.uniforms.uGustStrength.value);
+    // Ranks are (i + jitter) / capacity. Only the last submitted rank can
+    // straddle the cutoff and the existing shader handles that boundary.
+    this.streakGeometry.instanceCount = Math.ceil(this._density * this.maxStreaks);
+    this.splashGeometry.instanceCount = Math.ceil(this._density * this.maxSplashes);
     this.uniforms.uDensity.value = this._density;
     this.uniforms.uIndoorFade.value = this._indoorFade;
 
     const active = this._density > 0.002 && this._indoorFade > 0.002;
     this.streaksMesh.visible = active;
-    this.splashesMesh.visible = active && !params.isIndoor && this.maxSplashes > 0;
+    this.splashesMesh.visible = active && !params.isIndoor && this.maxSplashes > 0 && this._validSamples > 0;
   }
 
   stats() {

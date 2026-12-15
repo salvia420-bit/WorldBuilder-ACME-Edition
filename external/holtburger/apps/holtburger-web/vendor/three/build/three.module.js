@@ -4213,14 +4213,33 @@ function WebGLExtensions( gl ) {
 
 }
 
+// Holtburger: the canvas and its resources can outlive a GL context.
+// The old dispose listeners would still delete handles (even attached
+// depth textures) after initGLContext built a new set of managers.
+// Revoke the five shared callbacks on loss, releasing their references to
+// those managers. No per-resource registry or GL checks in the draw loop.
+const contextDisposers = new WeakMap();
+
+function contextDisposeListener( info, release ) {
+
+	if ( ! contextDisposers.has( info ) ) contextDisposers.set( info, [] );
+	contextDisposers.get( info ).push( () => { release = null; } );
+
+	return function dispose( event ) {
+
+		event.target.removeEventListener( 'dispose', dispose );
+		if ( release !== null ) release( event.target );
+
+	};
+
+}
+
 function WebGLGeometries( gl, attributes, info, bindingStates ) {
 
 	const geometries = {};
 	const wireframeAttributes = new WeakMap();
 
-	function onGeometryDispose( event ) {
-
-		const geometry = event.target;
+	const onGeometryDispose = contextDisposeListener( info, geometry => {
 
 		if ( geometry.index !== null ) {
 
@@ -4233,8 +4252,6 @@ function WebGLGeometries( gl, attributes, info, bindingStates ) {
 			attributes.remove( geometry.attributes[ name ] );
 
 		}
-
-		geometry.removeEventListener( 'dispose', onGeometryDispose );
 
 		delete geometries[ geometry.id ];
 
@@ -4259,7 +4276,7 @@ function WebGLGeometries( gl, attributes, info, bindingStates ) {
 
 		info.memory.geometries --;
 
-	}
+	} );
 
 	function get( object, geometry ) {
 
@@ -4760,11 +4777,7 @@ function WebGLObjects( gl, geometries, attributes, bindingStates, info ) {
 
 	}
 
-	function onInstancedMeshDispose( event ) {
-
-		const instancedMesh = event.target;
-
-		instancedMesh.removeEventListener( 'dispose', onInstancedMeshDispose );
+	const onInstancedMeshDispose = contextDisposeListener( info, instancedMesh => {
 
 		bindingStates.releaseStatesOfObject( instancedMesh );
 
@@ -4772,7 +4785,7 @@ function WebGLObjects( gl, geometries, attributes, bindingStates, info ) {
 
 		if ( instancedMesh.instanceColor !== null ) attributes.remove( instancedMesh.instanceColor );
 
-	}
+	} );
 
 	return {
 
@@ -9068,6 +9081,16 @@ const _projScreenMatrix = /*@__PURE__*/ new Matrix4();
 const _lightPositionWorld = /*@__PURE__*/ new Vector3();
 const _lookTarget = /*@__PURE__*/ new Vector3();
 
+// Holtburger: a regional batch or instance pool may refine the outer sphere hit.
+// Ask separately for each colour and shadow frustum, before list insertion.
+function intersectsMesh( frustum, object ) {
+
+	if ( ! frustum.intersectsObject( object ) ) return false;
+	if ( ! object.isBatchedMesh && ! object.isInstancedMesh ) return true;
+	return ! object.hbIntersectsFrustum || object.hbIntersectsFrustum( frustum );
+
+}
+
 function WebGLShadowMap( renderer, objects, capabilities ) {
 
 	let _frustum = new Frustum();
@@ -9548,7 +9571,7 @@ function WebGLShadowMap( renderer, objects, capabilities ) {
 
 		if ( visible && ( object.isMesh || object.isLine || object.isPoints ) ) {
 
-			if ( ( object.castShadow || ( object.receiveShadow && type === VSMShadowMap ) ) && ( ! object.frustumCulled || _frustum.intersectsObject( object ) ) ) {
+			if ( ( object.castShadow || ( object.receiveShadow && type === VSMShadowMap ) ) && ( ! object.frustumCulled || intersectsMesh( _frustum, object ) ) ) {
 
 				object.modelViewMatrix.multiplyMatrices( shadowCamera.matrixWorldInverse, object.matrixWorld );
 
@@ -11313,11 +11336,7 @@ function WebGLTextures( _gl, extensions, state, properties, capabilities, utils,
 
 	//
 
-	function onTextureDispose( event ) {
-
-		const texture = event.target;
-
-		texture.removeEventListener( 'dispose', onTextureDispose );
+	const onTextureDispose = contextDisposeListener( info, texture => {
 
 		deallocateTexture( texture );
 
@@ -11333,17 +11352,13 @@ function WebGLTextures( _gl, extensions, state, properties, capabilities, utils,
 
 		}
 
-	}
+	} );
 
-	function onRenderTargetDispose( event ) {
-
-		const renderTarget = event.target;
-
-		renderTarget.removeEventListener( 'dispose', onRenderTargetDispose );
+	const onRenderTargetDispose = contextDisposeListener( info, renderTarget => {
 
 		deallocateRenderTarget( renderTarget );
 
-	}
+	} );
 
 	//
 
@@ -15906,11 +15921,7 @@ function WebGLUniformsGroups( gl, info, capabilities, state ) {
 
 	}
 
-	function onUniformsGroupsDispose( event ) {
-
-		const uniformsGroup = event.target;
-
-		uniformsGroup.removeEventListener( 'dispose', onUniformsGroupsDispose );
+	const onUniformsGroupsDispose = contextDisposeListener( info, uniformsGroup => {
 
 		const index = allocatedBindingPoints.indexOf( uniformsGroup.__bindingPointIndex );
 		allocatedBindingPoints.splice( index, 1 );
@@ -15920,7 +15931,7 @@ function WebGLUniformsGroups( gl, info, capabilities, state ) {
 		delete buffers[ uniformsGroup.id ];
 		delete updateList[ uniformsGroup.id ];
 
-	}
+	} );
 
 	function dispose() {
 
@@ -16360,6 +16371,7 @@ class WebGLRenderer {
 		let background, morphtargets, bufferRenderer, indexedBufferRenderer;
 
 		let utils, bindingStates, uniformsGroups;
+		let _scratchFrameBuffer, _srcFramebuffer, _dstFramebuffer;
 
 		function initGLContext() {
 
@@ -16371,6 +16383,12 @@ class WebGLRenderer {
 			capabilities = new WebGLCapabilities( _gl, extensions, parameters, utils );
 
 			state = new WebGLState( _gl, extensions );
+
+			// These handles belong to this context generation too. A copy to
+			// a retained IBL texture may happen long after the first restored frame.
+			_scratchFrameBuffer = _gl.createFramebuffer();
+			_srcFramebuffer = _gl.createFramebuffer();
+			_dstFramebuffer = _gl.createFramebuffer();
 
 			if ( capabilities.reversedDepthBuffer && reversedDepthBuffer ) {
 
@@ -17009,6 +17027,11 @@ class WebGLRenderer {
 			canvas.removeEventListener( 'webglcontextrestored', onContextRestore, false );
 			canvas.removeEventListener( 'webglcontextcreationerror', onContextCreationError, false );
 
+			if ( _scratchFrameBuffer ) _gl.deleteFramebuffer( _scratchFrameBuffer );
+			if ( _srcFramebuffer ) _gl.deleteFramebuffer( _srcFramebuffer );
+			if ( _dstFramebuffer ) _gl.deleteFramebuffer( _dstFramebuffer );
+			_scratchFrameBuffer = _srcFramebuffer = _dstFramebuffer = null;
+
 			background.dispose();
 			renderLists.dispose();
 			renderStates.dispose();
@@ -17037,6 +17060,10 @@ class WebGLRenderer {
 			log( 'WebGLRenderer: Context Lost.' );
 
 			_isContextLost = true;
+			_scratchFrameBuffer = _srcFramebuffer = _dstFramebuffer = null;
+
+			for ( const revoke of contextDisposers.get( info ) || [] ) revoke();
+			contextDisposers.delete( info );
 
 		}
 
@@ -17814,7 +17841,7 @@ class WebGLRenderer {
 
 				} else if ( object.isMesh || object.isLine || object.isPoints ) {
 
-					if ( ! object.frustumCulled || _frustum.intersectsObject( object ) ) {
+					if ( ! object.frustumCulled || intersectsMesh( _frustum, object ) ) {
 
 						const geometry = objects.update( object );
 						const material = object.material;
@@ -18810,8 +18837,6 @@ class WebGLRenderer {
 
 		};
 
-		const _scratchFrameBuffer = _gl.createFramebuffer();
-
 		/**
 		 * Sets the active rendertarget.
 		 *
@@ -19186,9 +19211,6 @@ class WebGLRenderer {
 			state.unbindTexture();
 
 		};
-
-		const _srcFramebuffer = _gl.createFramebuffer();
-		const _dstFramebuffer = _gl.createFramebuffer();
 
 		/**
 		 * Copies data of the given source texture into a destination texture.

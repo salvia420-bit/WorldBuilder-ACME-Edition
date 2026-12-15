@@ -13,6 +13,7 @@
 //   PART 3 — guardedCompileAsync compiles while the warm target is bound
 //   PART 4 — link probe bucketing (LINK_STATUS vs COMPLETION_STATUS_KHR)
 //   PART 5 — wiring + docs source-text checks
+//   PART 6 — match the late particle and glow program variants
 //
 // Runs under plain node (no GPU): `node test_shader_prewarm.mjs`.
 
@@ -295,6 +296,65 @@ function mockRenderer() {
   const urlFlags = readFileSync(joinPath(__dirname, "docs", "url-flags.md"), "utf8");
   check("PART5: docs/url-flags.md documents shaderPrewarm", urlFlags.includes("`shaderPrewarm`"));
   check("PART5: docs/url-flags.md documents linkProbe", urlFlags.includes("`linkProbe`"));
+}
+
+{
+  const THREE = await import("three");
+  const fx = await import("./scene3d/play_effect_burst_fx.js");
+  const { prepareShowcaseMaterials, fxShowcaseStats } = await import("./scene3d/vfx/fx_showcase.js");
+  const { setFxTier2Flag } = await import("./scene3d/vfx/fx_tier2.js");
+  const timeout = globalThis.setTimeout;
+  try {
+    for (const mode of ["late", "noFog", "world", "flat", "low"]) {
+      const arm = await import(`./scene3d/bake_prewarm.js?case=${mode}`);
+      const renderer = mockRenderer(), scene = new THREE.Scene(), camera = new THREE.Camera();
+      if (mode !== "noFog") scene.fog = new THREE.Fog(0xffffff, 10, 100);
+      scene.add(new THREE.DirectionalLight());
+      const host = { renderer, scene, camera, atmospherePipeline: {
+        particlesOverCloudsPass: mode === "world" ? null : {},
+        fxGlow: mode === "world" ? null : {},
+      } };
+      const enabled = mode !== "low";
+      fx.setBurstFxFlag(mode !== "flat" && enabled);
+      setFxTier2Flag("fxShowcase", enabled);
+      const calls = [], pieces = [];
+      renderer.compileAsync = async () => {};
+      renderer.compile = (group, cam, target) => {
+        const bursts = group.children.filter(m => m.material?.userData.__burstFx);
+        if (bursts.length) calls.push({ target, bursts });
+        for (const m of group.children) {
+          if (m.material?.name.startsWith("fx-showcase")) pieces.push({ target, mesh: m });
+        }
+        return new Set();
+      };
+      // Dispatch the login warm, leaving unrelated blood pool retry timers idle.
+      globalThis.setTimeout = (cb, ms) => { if (ms === 0) queueMicrotask(cb); return 1; };
+      arm.scheduleArchetypeWarm(host, 0);
+      await new Promise(setImmediate);
+      const parked = host._archetypeWarmGroup?.children || [];
+      check(`PART6: ${mode} compiles and retains the right number of burst proxies`,
+        calls.length === (mode === "late" ? 2 : mode === "flat" || !enabled ? 0 : 1) &&
+        parked.length > 0 && calls.every(c => c.bursts.length === 3 && c.bursts.every((mesh, i) =>
+          parked.includes(mesh) && mesh.material.userData.__burstFx.shape === i)));
+      const shared = prepareShowcaseMaterials();
+      check(`PART6: ${mode} warms only the enabled showcase passes without creating a live effect`,
+        pieces.length === (!enabled ? 0 : mode === "world" ? 1 : 2) &&
+        !!shared === enabled && fxShowcaseStats().drawn === 0 &&
+        pieces.every(({ target, mesh }, i) => mesh.geometry === shared.geometry &&
+          mesh.material === (i ? shared.glow : shared.world) &&
+          target.fog === (i ? null : scene.fog) && !scene.children.includes(mesh)));
+      if (mode === "late") {
+        check("PART6: late burst uses world fog, glow does not, neither target has lights",
+          calls[0]?.target.fog === scene.fog && calls[1]?.target.fog === null &&
+          calls.every(c => c.target.children.length === 0));
+      }
+      if (mode === "world") check("PART6: unsplit opaque scene retains its lights", calls[0]?.target === scene);
+    }
+  } finally {
+    fx.setBurstFxFlag(null);
+    setFxTier2Flag("fxShowcase", null);
+    globalThis.setTimeout = timeout;
+  }
 }
 
 console.log("");

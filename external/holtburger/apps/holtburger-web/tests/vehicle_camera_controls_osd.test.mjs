@@ -414,6 +414,76 @@ await check("T1.14 Passenger (Seats 1..3) Control Isolation: locked driving, sea
   c.dispose();
 });
 
+await check("Bank scale covers both turns, and descent labels remain distinct without colour", () => {
+  const { doc } = makeFakeHudDom();
+  const osd = OSD.createVehicleOsd({ document: doc });
+  const find = (o, cls) => o.className === cls ? o : o.children.map(c => find(c, cls)).find(Boolean);
+  osd.update({ heading: 0, pitch: -Math.PI / 18, bank: Math.PI / 6, speed: 50 });
+  const arc = find(doc.body, "hb-hud-bank-arc");
+  const ticks = arc.children.filter(n => n.className.startsWith("hb-hud-bank-tick"));
+  assert(ticks.length === 9 && ticks.every((n, i) => n.style.transform === `rotate(${15 * i - 60}deg)`));
+  const pointer = find(arc, "hb-hud-bank-ptr");
+  assert(pointer.style.transform === "rotate(-30.0deg)");
+  assert(find(doc.body, "hb-hud-rung neg").children.every(n => n.textContent === "-20"));
+  assert(find(doc.body, "hb-hud-rung").children.every(n => n.textContent === "10"));
+  const ladder = find(doc.body, "hb-hud-att-pitch");
+  const rungs = ladder.children.filter(n => n.className.startsWith("hb-hud-rung"));
+  const labels = rungs.map(n => Number(n.children[0].textContent)).sort((a, b) => a - b);
+  assert(labels.join() === "-40,-30,-20,-10,10,20,30,40");
+  for (const rung of rungs) {
+    const [left, right] = rung.children;
+    assert(left.textContent === right.textContent);
+    assert(rung.className.endsWith(" neg") === (Number(left.textContent) < 0));
+    assert(rung.style.transform.includes(-Number(left.textContent) + " * var(--hb-pitch-step"));
+  }
+  osd.update({ heading: 0, pitch: Math.PI / 18, bank: -Math.PI / 6, speed: 50 });
+  assert(pointer.style.transform === "rotate(30.0deg)" && arc.children.length === 10);
+  osd.dispose();
+});
+
+await check("Flight instruments keep the main readings on separate lines and follow vehicle changes", () => {
+  const { doc } = makeFakeHudDom();
+  const osd = OSD.createVehicleOsd({ document: doc });
+  const find = (o, cls) => o.className === cls ? o : o.children.map(c => find(c, cls)).find(Boolean);
+  const state = { speed: 69, vCap: 69, agl: 1282, msl: 1350, vsi: -27, gLoad: 1.4, pitch: Math.PI / 18 };
+  osd.update(state);
+  const air = find(doc.body, "hb-hud-flight");
+  const speed = find(find(air, "hb-hud-left"), "hb-hud-box").children;
+  const height = find(find(air, "hb-hud-right"), "hb-hud-box").children;
+  assert(speed[0].textContent === "SPD 248 km/h");
+  assert(speed[1].textContent === "134 kt · cap 248");
+  assert(height[0].textContent === "ALT 1282 m AGL");
+  assert(height[1].textContent === "1350 m MSL");
+  assert(height[2].textContent === "VSI -27 m/s · 1.4 G");
+  const pitch = find(air, "hb-hud-att-pitch").style.transform;
+  const mark = find(air, "hb-hud-rung").style.transform;
+  assert(pitch.includes("10.00 * var(--hb-pitch-step") && mark.includes("-10 * var(--hb-pitch-step"));
+
+  osd.update({ locomotion: 2, speed: 0 });
+  assert(air.style.display === "none");
+  osd.update({ ...state, speed: 25, agl: 12, msl: 80 });
+  assert(air.style.display === "block" && find(doc.body, "hb-hud-flight") === air);
+  assert(speed[0].textContent === "SPD 90 km/h" && height[0].textContent === "ALT 12 m AGL");
+  assert(height[1].textContent === "80 m MSL");
+  osd.dispose();
+});
+
+await check("Heading tape and numeric compass wrap through north after multiple turns", () => {
+  const { doc } = makeFakeHudDom();
+  const osd = OSD.createVehicleOsd({ document: doc });
+  const find = (o, cls) => o.className === cls ? o : o.children.map(c => find(c, cls)).find(Boolean);
+  for (const [deg, label] of [[0, "000° N"], [810, "090° E"], [-810, "270° W"], [-1080, "000° N"]]) {
+    const heading = deg * Math.PI / 180;
+    osd.update({ heading, speed: 20, altitude: 100 });
+    assert(OSD.compass(heading) === label, `heading ${deg}`);
+    const strip = find(doc.body, "hb-hud-hdg-strip");
+    const center = 4 + Number(label.slice(0, 3)) / 30;
+    assert(strip.children[center].textContent === label.at(-1), "center tick matches heading");
+    assert(strip.style.transform === `translateX(${-(center + 0.5) * 36}px)`, "center of tick lies at center of window");
+  }
+  osd.dispose();
+});
+
 console.log("=== TIER 1: Feature Coverage (osd.js WWII Ground Vehicle HUD) ===");
 
 await check("T1.15 Ground HUD Zero Flight Clutter: no flight ladder, altitude, VSI, or sights", () => {

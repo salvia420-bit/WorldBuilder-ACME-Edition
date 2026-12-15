@@ -644,7 +644,97 @@ console.log("\n-- B10 source wiring --------------------------------------------
       /for \(const c of p\.buildings \|\| \[\]\) \{\s*\n\s*if \(c\?\.isBatchedMesh/.test(LRU));
 }
 
-BC7._setBc7SupportForTest(null);
+BC7._setBc7SupportForTest(null);// A landblock batch can include parts on opposite sides of a narrow view.
+// Use the same hook as the eye and light passes, including under transforms.
+{
+  const geometry = new THREE.BoxGeometry(2, 4, 1);
+  geometry.clearGroups();
+  const material = new THREE.MeshStandardMaterial();
+  const parts = [-8, 8].map(x => {
+    const m = new THREE.Mesh(geometry, material);
+    m.userData.landblockId = 0;
+    m.position.set(x, 0, -10);
+    return m;
+  });
+  const [batch] = B.consolidateBuildingSurfaces(parts).batches;
+  const frustum = new THREE.Frustum();
+  const matrix = new THREE.Matrix4();
+  const look = (camera) => {
+    camera.updateMatrixWorld();
+    matrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    frustum.setFromProjectionMatrix(matrix, camera.coordinateSystem, camera.reversedDepth);
+  };
+  look(new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 50));
+  const hit = () => batch.hbIntersectsFrustum(frustum);
+  check("street between two parts passes the sphere but misses both boxes",
+    frustum.intersectsObject(batch) && !hit());
+  batch.setMatrixAt(0, matrix.makeTranslation(2.04, 0, -10));
+  check("pad retains a part within five centimetres of a plane", hit());
+  batch.setMatrixAt(0, matrix.makeTranslation(2.1, 0, -10));
+  check("past the safety margin the view is empty", !hit());
+  batch.setMatrixAt(0, matrix.makeTranslation(0, 0, -10));
+  check("moving a part into view is immediate", hit());
+  batch.setVisibleAt(0, false);
+  check("hidden members do not keep the draw alive", !hit());
+  batch.setVisibleAt(0, true);
+  check("visibility changes take effect for the next frustum", hit());
+  batch.setMatrixAt(0, matrix.makeTranslation(-8, 0, -10));
+  for (const [owner, key, value] of [
+    [batch.material, "displacementMap", {}],
+    [batch.material.userData, "__vfxSetKey", "deformation.windSwayGpu"],
+    [batch, "customDepthMaterial", {}],
+  ]) {
+    const prior = owner[key];
+    owner[key] = value;
+    check("unbounded vertex movement falls back for " + key, hit());
+    owner[key] = prior;
+  }
+
+  // Independent corner test using the rounded instance matrices.
+  const local = new THREE.Box3(), world = new THREE.Matrix4();
+  const camera = new THREE.PerspectiveCamera(55, 1.6, 0.1, 150);
+  const light = new THREE.OrthographicCamera(-7, 7, 6, -6, 0.1, 120);
+  const point = new THREE.Vector3();
+  let rejected = 0, visible = 0, errors = 0;
+  const cornerHit = (j) => {
+    batch.getBoundingBoxAt(batch.getGeometryIdAt(j), local);
+    batch.getMatrixAt(j, world);
+    return frustum.planes.every(plane => {
+      for (let k = 0; k < 8; k++) {
+        point.set((k & 1 ? local.max : local.min).x, (k & 2 ? local.max : local.min).y,
+          (k & 4 ? local.max : local.min).z);
+        point.applyMatrix4(world).applyMatrix4(batch.matrixWorld);
+        if (plane.distanceToPoint(point) >= -0.05) return true;
+      }
+      return false;
+    });
+  };
+  batch.position.set(45285, 73, -48192);
+  batch.scale.set(1.2, 0.88, 1.05);
+  for (let i = 0; i < 192; i++) {
+    batch.rotation.set(i * 0.02, i * 0.052, i * 0.19);
+    batch.updateMatrixWorld(true);
+    batch.setMatrixAt(0, matrix.makeRotationZ(i * 0.13).scale(new THREE.Vector3(1, 2, 1))
+      .setPosition(-8, 0, -10));
+    for (const eye of [camera, light]) {
+      eye.position.copy(batch.position);
+      eye.position.z += 3;
+      eye.rotation.set(0.2 * Math.cos(i), i * 0.16, 0);
+      look(eye);
+      const expected = cornerHit(0) || cornerHit(1);
+      if (expected) visible++; else rejected++;
+      if (hit() !== expected) errors++;
+    }
+  }
+  check("camera and light agree with the transformed corners at map scale",
+    visible > 30 && rejected > 30 && !errors, JSON.stringify({ visible, rejected, errors }));
+  batch.deleteInstance(1);
+  check("sparse slots fall back to the outer sphere", hit());
+  batch.dispose();
+  material.dispose();
+  geometry.dispose();
+}
+
 B.__setBuildingMatBatchForTest(undefined);
 console.log(`\nbuilding_mat_batch: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

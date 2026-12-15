@@ -241,6 +241,34 @@ export class PoolStreamController {
     this._vacated.delete(tileKey);
   }
 
+  // The interior producer submits one landblock's cells per plan. A new
+  // build can replace them while their feed is waiting on textures. Cancel
+  // those jobs only. Other rooms and scenery can share this 2×2 tile.
+  cancelCellFeeds(tileKey, cellIds) {
+    const jobs = this._feeds.get(tileKey);
+    if (!jobs || !cellIds.size) return;
+    let keep = 0;
+    for (const job of jobs) {
+      const members = job.tilePlan?.members;
+      if (members?.length && members.every(m => m.cellId != null && cellIds.has(m.cellId >>> 0))) {
+        job.abandon(); // any scheduled step will see job.committed
+        this.stats.feedsAbandoned += 1;
+      } else {
+        jobs[keep++] = job;
+      }
+    }
+    jobs.length = keep;
+    if (!keep) this._feeds.delete(tileKey);
+  }
+
+  /** Queued members already own their layer, even before step() creates
+   *  geometry. Only consulted when a texture page runs out of space. */
+  collectPendingLayers(classKey, used) {
+    for (const jobs of this._feeds.values()) for (const job of jobs) {
+      for (const m of job.tilePlan.members) if (m.classKey === classKey) used.add(m.layer);
+    }
+  }
+
   /** Drop one finished/abandoned job from its tile's list. */
   _forgetJob(tileKey, job) {
     const jobs = this._feeds.get(tileKey);
@@ -264,9 +292,9 @@ export class PoolStreamController {
    *   — the caller must render its nodes another way (pool_producer.js hands
    *   them back as passthrough).
    */
-  onPlanReady(tilePlan, geometrySource, { urgent = false } = {}) {
+  onPlanReady(tilePlan, geometrySource, { urgent = false, onCommit = null, viewedInterior = false } = {}) {
     const tileKey = tilePlan.tile;
-    if (this._vacated.has(tileKey)) {
+    if (this._vacated.has(tileKey) && !viewedInterior) {
       // Vacated while the job was in flight: never fed, never drawn.
       this.stats.feedsAbandoned += 1;
       return false;
@@ -277,6 +305,10 @@ export class PoolStreamController {
       onLayer: (rsId) => { if (this.uploads) this._noteLayer(rsId, job); },
     });
     job.tilePlan = tilePlan;
+    // Exemption belongs to this feed alone. A subsequent onVacate or
+    // cancelCellFeeds still abandons it synchronously, like every other job.
+    job.viewedInterior = viewedInterior;
+    job.onCommit = onCommit;
     job._cls = urgent ? "W1" : "W3";
     job._needsMore = false;
     let jobs = this._feeds.get(tileKey);
@@ -317,7 +349,7 @@ export class PoolStreamController {
   _runFeedStep(tileKey, job) {
     job._needsMore = false;
     if (job.committed) return; // already abandoned (a vacate) or committed
-    if (this._vacated.has(tileKey)) { job.abandon(); this._forgetJob(tileKey, job); return; }
+    if (!job.viewedInterior && this._vacated.has(tileKey)) { job.abandon(); this._forgetJob(tileKey, job); return; }
     if (!job.done) {
       job.step(this.feedChunk);
       job._needsMore = true;
@@ -337,6 +369,7 @@ export class PoolStreamController {
     job.commit();
     this._forgetJob(tileKey, job);
     this.stats.feedsCommitted += 1;
+    job.onCommit?.();
   }
 
   // ── W4: park / adopt / release ──────────────────────────────────────────

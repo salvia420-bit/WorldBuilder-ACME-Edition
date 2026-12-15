@@ -354,7 +354,7 @@ impl DatDatabase {
         let data = self.read_file_data(entry.offset, entry.size)?;
 
         if entry.is_compressed() {
-            Ok(utils::decompress_lrs(&data))
+            utils::decompress_dat_record(&data).ok_or(DatError::DecompressionFailed(id))
         } else {
             Ok(data)
         }

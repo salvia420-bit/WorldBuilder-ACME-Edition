@@ -42,6 +42,8 @@ export interface CloudsResolveMaterialUniforms {
   jitterOffset: Uniform<Vector2>
   varianceGamma: Uniform<number>
   temporalAlpha: Uniform<number>
+  cameraFar: Uniform<number>
+  targetUvScale: Uniform<Vector2>
 }
 
 export class CloudsResolveMaterial extends RawShaderMaterial {
@@ -75,7 +77,9 @@ export class CloudsResolveMaterial extends RawShaderMaterial {
         frame: new Uniform(0),
         jitterOffset: new Uniform(new Vector2()),
         varianceGamma: new Uniform(2),
-        temporalAlpha: new Uniform(0.1)
+        temporalAlpha: new Uniform(0.1),
+        cameraFar: new Uniform(5000),
+        targetUvScale: new Uniform(new Vector2(1, 1))
       } satisfies CloudsResolveMaterialUniforms
     })
   }

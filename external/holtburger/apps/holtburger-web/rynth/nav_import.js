@@ -56,8 +56,9 @@
 // and a truncated points list — never a thrown exception and never a silent
 // drop of the rest of the file's meaning.
 
-import { parseNav, parseAfNavs, navPointToLeg, NavPointType, NavPointTypeToken, RECALL_SPELL_NAMES } from "./nav_file.js";
+import { parseNav, parseAfNavs, navPointToLeg, NavRouteType, NavPointType, NavPointTypeToken, RECALL_SPELL_NAMES } from "./nav_file.js";
 import { deriveRouteFlags } from "./route_flags.js";
+import { parseAfNavsVt } from "./vt/nav/nav_profiles.js";
 
 const PORTAL_TYPES = new Set([NavPointType.PortalLegacy, NavPointType.Recall, NavPointType.PortalNPC]);
 
@@ -360,6 +361,35 @@ export function importAfText(text, { atlas, fileName, namePrefix } = {}) {
     return { name: routeName, route, warnings: w };
   });
   return { routes, warnings };
+}
+
+// A file preview does not touch the Atlas or load any VTank automation.
+// Parse NAVDATA and NAV sections only. A partially parsed route must not
+// quietly save a path that stops short of its destination.
+export function reviewNavFile(source, fileName = "route.nav") {
+  const text = String(source).replace(/^\uFEFF/, "").trimStart();
+  const plain = /^uTank2 NAV 1\.2[ \t]*(?:\r|\n|$)/i.test(text);
+  const sections = plain
+    ? [[fileName.replace(/\.nav$/i, "") || "Route", parseNav(text)]]
+    : Object.entries(parseAfNavsVt(text, { review: true }));
+  if (!sections.length) throw new Error("Choose a uTank2 NAV 1.2 file or an .af file with route sections.");
+  return sections.map(([name, parsed]) => {
+    const { points, warning, pointCount } = parsed;
+    if (parsed.routeType === NavRouteType.Follow ||
+        (plain && Number(text.split(/\r\n|\r|\n/, 2)[1]) === NavRouteType.Follow)) {
+      return { name, error: "Follow profiles name a player and have no fixed route to import." };
+    }
+    const issue = warning || parsed.warnings?.[0];
+    if (issue) return { name, error: issue };
+    if (pointCount != null && points.length !== pointCount) {
+      return { name, error: `Found ${points.length} of the ${pointCount} expected waypoints.` };
+    }
+    if (!points.some(p => !isNoPositionSentinel(p))) return { name, error: "No waypoints with a position." };
+    const { legs, portalsUsed, warnings, navType } = parsedNavToLegs(parsed);
+    const route = legsToRoute(legs, portalsUsed, { name, fileName, navType });
+    route.provenance = { source: route.source, importedAt: route.importedAt, fileName };
+    return { name, route, warnings };
+  });
 }
 
 export default { importNavText, importAfText, parsedNavToLegs };

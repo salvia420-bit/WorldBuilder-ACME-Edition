@@ -57,6 +57,7 @@ const {
   WATER_SHEEN_FADE_DEFAULT,
   PHASE_2_2_WATER_CODES,
   WATER_SURFACE_CODES,
+  _terrainGlslForTest,
 } = await import(terrainUrl);
 
 let failed = 0;
@@ -67,10 +68,8 @@ function check(name, ok, detail) {
   else failed++;
 }
 
-// Slice the two GLSL template literals out of the module source so the
-// assertions below can distinguish "present in the vertex stage" from
-// "present in the fragment stage" (a helper declared in one is NOT visible in
-// the other — the bug that once rendered the whole terrain black).
+// Check the assembled vertex shader (the oscillators are shared with
+// floating scenery) and the fragment template's source anchors separately.
 function glslBlock(marker) {
   const lines = SRC.split("\n");
   const i = lines.indexOf(marker);
@@ -79,7 +78,7 @@ function glslBlock(marker) {
   while (j < lines.length && lines[j] !== "`;") j++;
   return lines.slice(i + 1, j).join("\n");
 }
-const VERT = glslBlock("const TERRAIN_VERTEX_GLSL = `");
+const VERT = _terrainGlslForTest().vertex;
 const FRAG = glslBlock("const TERRAIN_FRAGMENT_GLSL = `");
 
 console.log("Test 1: both water animations exist and are independently gated");

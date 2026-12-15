@@ -302,6 +302,7 @@ export function offerCellSurfacesToPools(scene3d, args) {
       domain: "ec",
       lbKey: lbKey >>> 0,
       urgent: args.urgent === true,
+      onCellRehomed,
     });
     passthrough = r.passthrough || [];
   } catch (e) {
@@ -388,9 +389,16 @@ export function offerCellSurfacesToPools(scene3d, args) {
     // A pooled instance is born VISIBLE at the LIVE flip (S2.4). Under stage B
     // the flip happens LATER (a W3 item), so the cell cannot be hidden here —
     // it is queued and hidden by the next PVS tick that sees it committed.
-    if (!s.lastVisible.has(cid)) s.pending.set(cid, 0);
+    if (pooled > 0 && !s.lastVisible.has(cid)) s.pending.set(cid, 0);
   }
   return out;
+}
+
+// A delayed texture verdict can append surfaces to an already committed
+// but hidden room. Check that new range against the current portal set too.
+function onCellRehomed(cid) {
+  const s = _st();
+  if (!s.lastVisible.has(cid)) s.pending.set(cid, 0);
 }
 
 function _controllerFeedingCell(controller, cellId) {
@@ -481,6 +489,7 @@ export function reofferParkedCellsIfReleased(scene3d, lbKey) {
       domain: "ec",
       lbKey: key >>> 0,
       urgent: true,
+      onCellRehomed,
     });
     passthrough = r.passthrough || [];
   } catch (e) {
@@ -671,6 +680,9 @@ export function releasePooledCellsForLb(lbKey) {
   s.replayByLb.delete(key);
   const set = s.cellsByLb.get(key);
   if (!set || set.size === 0) return 0;
+  // releaseCells covers committed memberships. In-flight plans must not
+  // resurrect a second copy of the same wall when their uploads finish.
+  w.controller?.cancelCellFeeds?.(tileOfLb(key >>> 24, (key >>> 16) & 0xff), set);
   let n = 0;
   try {
     n = reg.releaseCells(set);

@@ -49,6 +49,24 @@ export function setBurstFxFlag(on) { _on = on == null ? null : !!on; }
 
 export const BURST_SHAPE_NAMES = Object.freeze(["sphere", "ring", "cube"]);
 
+/** The warmup proxies and pooled cues must use identical program keys. */
+export function prepareBurstMaterial(three, shape, color = 0xffffff, reuse = null) {
+  const mat = reuse || new three.MeshBasicMaterial({ color });
+  if (reuse) mat.color.set(color);
+  mat.opacity = 1;
+  mat.transparent = true;
+  mat.blending = three.AdditiveBlending;
+  mat.depthWrite = false;
+  mat.side = shape === 1 ? three.DoubleSide : three.FrontSide;
+  // The additive ring sums both faces without writing depth. One draw
+  // handles both sides, including in the glow pass.
+  mat.forceSinglePass = true;
+  if (burstFxEnabled()) {
+    applyBurstFxMaterial(mat, shape, (x, y, z, w) => new three.Vector4(x, y, z, w));
+  }
+  return mat;
+}
+
 // gain, rim (boost), pow (rim power), heart (opacity inside the rim),
 // swirl, freq, speed, flicker, hz, tint [r,g,b] (multiplier at end of life),
 // fade (opacity exponent), edge (cube edge width in UV).
@@ -101,7 +119,8 @@ export const BURST_LOOKS = Object.freeze({
   // status / events
   specialState: L({ gain: 1.6, rim: 1.2, pow: 2.0, heart: 0.2, swirl: 0.2, freq: 3.0, speed: 1.0, fade: 1.2 }),
   specialStateBlack: L({ gain: 1.2, rim: 1.4, pow: 2.4, heart: 0.3, swirl: 0.3, freq: 3.0, speed: -1.0, fade: 1.2 }),
-  levelUp: L({ gain: 1.35, rim: 1.8, pow: 2.0, heart: 0.12, swirl: 0.3, freq: 3.0, speed: 2.0, flicker: 0.1, hz: 4, tint: [1.1, 1.0, 0.75], fade: 0.9 }),
+  // This shell overlaps three bright rings and the showcase shaft.
+  levelUp: L({ gain: 0.67, rim: 1.4, pow: 2.0, heart: 0.075, swirl: 0.3, freq: 3.0, speed: 2.0, flicker: 0.1, hz: 4, tint: [1.1, 1.0, 0.75], fade: 1.45 }),
   augmentation: L({ gain: 1.15, rim: 1.1, pow: 2.0, heart: 0.12, swirl: 0.5, freq: 3.0, speed: 2.5, flicker: 0.08, hz: 4, tint: [1.1, 1.0, 0.8], fade: 0.95 }),
   aetheria: L({ gain: 1.8, rim: 1.4, pow: 2.2, heart: 0.15, swirl: 0.5, freq: 4.0, speed: 3.0, flicker: 0.1, hz: 6, fade: 1.1 }),
   restriction: L({ gain: 1.5, rim: 1.4, pow: 2.6, heart: 0.1, swirl: 0.3, freq: 5.0, speed: 0.5, fade: 1.2 }),

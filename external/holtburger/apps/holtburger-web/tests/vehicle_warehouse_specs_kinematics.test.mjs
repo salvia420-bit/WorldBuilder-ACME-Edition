@@ -11,6 +11,7 @@ import * as WS from "../scene3d/vehicle/warehouse_specs.js";
 import * as WK from "../scene3d/vehicle/warehouse_kinematics.js";
 import * as CL from "../scene3d/vehicle/container_logistics.js";
 import { ISO_CONTAINER_SPECS } from "../scene3d/vehicle/container_models.js";
+import { warehouseObstacleSnapshot } from "../scene3d/vehicle/warehouse_manager.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SPECS_PATH = join(HERE, "../scene3d/vehicle/warehouse_specs.js");
@@ -31,6 +32,34 @@ function check(name, fn) {
     );
   }
 }
+
+check("reuse unchanged obstacle bounds, detect moves, rotations, replacement and removal", () => {
+  const stand = { id: "S1", pos: [1, 2], heading: 0 };
+  const container = { guid: 123, kind: 10, rawPos: [10, 20, 0], heading: Math.PI / 4 };
+  const hub = { racks: [], stands: [stand], liftTables: [], chargers: [], containers: [container] };
+  const first = warehouseObstacleSnapshot(hub);
+  assert.equal(warehouseObstacleSnapshot(hub, {}, first), first);
+  container.heading *= -1;
+  const turned = warehouseObstacleSnapshot(hub, {}, first);
+  assert.notEqual(turned, first);
+  assert.equal(turned[1].x0, first[1].x0, "opposite diagonals have equal AABBs");
+  assert.equal(turned[1].obb.heading, -first[1].obb.heading);
+  container.model = { root: { position: { x: 12, y: 20 } } };
+  const moved = warehouseObstacleSnapshot(hub, {}, turned);
+  assert.equal(moved[1].obb.cx, 12);
+  assert.equal(turned[1].obb.cx, 10, "the earlier snapshot stays valid");
+  stand.pos[1] += 2;
+  const shifted = warehouseObstacleSnapshot(hub, {}, moved);
+  near(shifted[0].y1, moved[0].y1 + 2);
+  assert.equal(shifted[1], moved[1]);
+  container.guid = 345;
+  const replaced = warehouseObstacleSnapshot(hub, {}, shifted);
+  assert.equal(replaced[1].id, 345);
+  assert.deepEqual(warehouseObstacleSnapshot(hub, { ignoreContainerGuid: 345 }, replaced), [shifted[0]]);
+  hub.containers.length = 0;
+  assert.deepEqual(warehouseObstacleSnapshot(hub, {}, replaced), [shifted[0]]);
+  assert.equal(replaced.length, 2);
+});
 
 function near(a, b, eps = 1e-6, msg = "near") {
   if (!Number.isFinite(a) || Math.abs(a - b) > eps) {
@@ -353,6 +382,38 @@ check("computeMastStages freelift continuity, telescopic stages, and clamping", 
   assert.deepEqual(WK.computeMastStages(-5), low);
   assert.deepEqual(WK.computeMastStages(99), top);
   assert.deepEqual(WK.computeMastStages(NaN), low);
+});
+
+check("projected forklift poses match every live step through stops, roof limits, reverse and docking", () => {
+  const motion = [
+    "x", "y", "heading", "speed", "steerAngleRad", "forkHeightM", "sideShiftM",
+    "mastTiltRad", "waypointIndex", "arrived", "carriedWcid",
+  ];
+  for (const dt of [1 / 60, 1 / 30]) {
+    for (const carriedWcid of [0, 4000010]) {
+      let live = { agentId: 7, x: 0, y: 0, heading: 0, speed: 0, carriedWcid, wheelSpinRad: 1 };
+      const projection = { ...live };
+      const waypoints = [{ x: 0, y: 4 }, { x: 1, y: 9, heading: 0, docking: true }];
+      const cmd = { waypoints, targetForkHeightM: 1.8, sideShiftM: 0.08, mastTiltRad: 0.06 };
+      const back = { targetPose: { x: 1, y: 5, heading: 0 }, reverse: true, targetForkHeightM: 0.15 };
+      for (const leg of [cmd, back]) {
+        let arrived = false;
+        for (let i = 0; i < 40 / dt && !arrived; ++i) {
+          const ctx = {
+            insideContainer: i * dt < 2,
+            grid: { queryProximity: () => ({ stop: i < 10, slow: i >= 10 && i < 45 }) },
+          };
+          live = WK.stepAgfKinematics(Object.freeze(live), leg, dt, ctx);
+          WK.advanceAgfProjection(projection, leg, dt, ctx);
+          for (const key of motion) assert.equal(projection[key], live[key], `tick ${i} at dt=${dt} for ${key}`);
+          arrived = live.arrived;
+        }
+        assert.ok(arrived, "both directions must finish the approach");
+      }
+      assert.equal(projection.wheelSpinRad, 1, "a projection does not animate the wheels");
+      assert.equal(projection.statusMode, undefined);
+    }
+  }
 });
 
 check("stepAgfKinematics speed caps, steer clamp, forward & reverse convergence", () => {

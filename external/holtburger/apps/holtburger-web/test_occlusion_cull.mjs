@@ -62,7 +62,9 @@ function setup() {
       m.onBeforeRender(renderer, scene, camera);
       m.onAfterRender(renderer, scene, camera);
     }
-    for (const p of occ.proxies.values()) if (p.query) p.query.pendingFrames = (p.query.pendingFrames ?? 0) - 1;
+    for (const p of [...occ.proxies.values(), ...occ._groups]) {
+      if (p.query) p.query.pendingFrames = (p.query.pendingFrames ?? 0) - 1;
+    }
   };
   return { gl, renderer, scene, camera, occ, render };
 }
@@ -116,7 +118,99 @@ console.log("PART 2 — query lifecycle");
   check("a passing query shows it on the next frame", occ.want(7, ...box) === true);
 }
 
-console.log("PART 3 — guards");
+{
+  const { gl, occ, camera, render } = setup();
+  const frame = () => {
+    occ.beginFrame(camera, true);
+    let visible = 0;
+    for (let k = 0; k < 8; k++) visible += +occ.want(k, 10, -1, -1, 12, 1, 1);
+    render();
+    return visible;
+  };
+  for (let i = 0; i < 3; i++) frame();
+  const counts = [];
+  for (let i = 0; i < 8; i++) {
+    const before = occ.stats.issued;
+    if (frame() !== 8) throw new Error("visible object dropped");
+    counts.push(occ.stats.issued - before);
+  }
+  check("stable visible queries evenly staggered", counts.every(n => n === 2), counts.join(","));
+  gl.nextResult = () => 0;
+  for (let i = 0; i < HIDE_AFTER + 3; i++) frame();
+  check("all proxies hide after the stagger and consecutive misses", frame() === 0);
+  gl.nextResult = () => 1;
+  frame();
+  check("hidden proxies reveal without staggering", frame() === 8);
+  for (let i = 0; i < 5; i++) frame();
+  occ.contextRestored();
+  const before = occ.stats.issued;
+  frame();
+  check("restore discards the old pass streaks", occ.stats.issued === before + 8);
+}
+
+console.log("PART 3 — grouped hidden boxes");
+{
+  const { gl, occ, camera, render } = setup();
+  camera.position.x = 40000;
+  gl.nextResult = () => false;
+  const frame = (count = 17, armed = true) => {
+    occ.beginFrame(camera, armed);
+    const visible = [];
+    for (let k = 0; k < count; k++) {
+      if (occ.want(k, 40000.001 + k, -2, 2, 40001.001 + k, 2, 4)) visible.push(k);
+    }
+    render();
+    return visible;
+  };
+  for (let i = 0; i < 10; i++) frame();
+  const before = occ.stats.issued;
+  check("17 hidden proxies take three queries", frame().length === 0 &&
+    occ.stats.issued === before + 3 && occ.groupStats.boxes === 17 && occ.groupStats.draws === 3);
+  const [first, second, tail] = occ._groups;
+  const matrix = new THREE.Matrix4();
+  first.mesh.getMatrixAt(0, matrix);
+  matrix.premultiply(first.mesh.matrixWorld);
+  check("camera-relative boxes preserve millimetres at 40 km",
+    Math.abs(matrix.elements[12] - 40000.501) < 1e-6 && matrix.elements[14] === 3);
+  check("last batch only draws active instances", tail.mesh.count === 1 && first.mesh.count === 8);
+  first.query.pendingFrames = 1;
+  second.query.result = true;
+  check("one pass reveals the entire passing group immediately", frame().join() === "8,9,10,11,12,13,14,15");
+  check("pending members stay put and are not reissued",
+    first.members.length === 8 && !first.mesh.visible && !occ.proxies.get(0).mesh.visible);
+  for (let i = 0; i < 10; i++) frame();
+  check("grazing group stays on individual tests at the same angle",
+    occ.groupStats.boxes === 9 && occ.proxies.get(8).mesh.visible);
+  camera.position.x += 0.1;
+  frame();
+  check("camera movement resumes individual tests", occ.groupStats.boxes === 0 && occ.proxies.get(0).mesh.visible);
+  frame();
+  check("new stationary view can regroup every hidden box", occ.groupStats.boxes === 17);
+  camera.fov += 1;
+  camera.updateProjectionMatrix();
+  frame();
+  check("projection changes also resume individual tests", occ.groupStats.boxes === 0);
+  frame();
+  frame(16);
+  check("re-entry after a frame outside the render set starts visible", frame().includes(16));
+  check("disarming with grouped queries resets hidden verdicts", frame(17, false).length === 17 && occ.stats.hidden === 0);
+  check("prior batches cannot hide on re-arm", frame().length === 17);
+  for (let i = 0; i < 10; i++) frame();
+  const oldQuery = first.query;
+  occ.contextRestored();
+  check("context restore releases every membership", frame().length === 17 &&
+    !first.query && !occ.proxies.get(0).batch);
+  for (let i = 0; i < 10; i++) frame();
+  check("new context creates fresh batch queries", first.query && first.query !== oldQuery);
+  let disposed = 0;
+  first.mesh.addEventListener("dispose", () => disposed++);
+  for (let i = 0; i < 35; i++) frame(0);
+  check("idle batch instances, queries and proxies retire", disposed === 1 &&
+    occ.group.children.length === 0 && occ._groups.length === 0 && gl.deleted >= 20);
+  occ.dispose();
+}
+
+console.log("PART 4 — guards");
 {
   const { gl, occ, camera, render } = setup();
   gl.nextResult = () => 0;
@@ -136,7 +230,7 @@ console.log("PART 3 — guards");
   check("disarmed ⇒ proxy group not drawn", occ.group.visible === false);
 }
 
-console.log("PART 4 — re-arm invalidates verdicts; retirement");
+console.log("PART 5 — re-arm invalidates verdicts; retirement");
 {
   const { gl, occ, camera, render } = setup();
   gl.nextResult = () => 0;
@@ -151,7 +245,38 @@ console.log("PART 4 — re-arm invalidates verdicts; retirement");
   check("its mesh left the proxy group", occ.group.children.length === 0);
 }
 
-console.log("PART 5 — proxy box placement");
+console.log("PART 5b — sealed dungeon layer and camera cuts");
+{
+  const { gl, occ, camera, render } = setup();
+  gl.nextResult = () => 0;
+  function frame(layer, count = 9) {
+    occ.beginFrame(camera, true, layer);
+    let drawn = 0;
+    for (let i = 0; i < count; i++) {
+      if (occ.want("e" + i, 10 + i, -1, -1, 12 + i, 1, 1)) drawn++;
+    }
+    render();
+    return drawn;
+  }
+  for (let f = 0; f < 12; f++) frame(0);
+  check("world layer has hidden groups", occ.groupStats.boxes === 9);
+  const old = occ._groups[0];
+  old.query.pendingFrames = 2;
+  check("entering the cells pass reveals every rig immediately", frame(1, 10) === 10);
+  check("both existing and new proxies use the indoor layer", occ.group.layers.mask === 2 &&
+    occ.group.children.every(m => m.layers.mask === 2));
+  check("delayed results from outdoors cannot hide a rig", frame(1) === 9);
+  for (let f = 0; f < 12; f++) frame(1);
+  check("sealed dungeon rigs group against the cells pass", occ.groupStats.boxes === 9);
+  camera.position.x += 20;
+  check("a camera cut starts visible without waiting for the GPU", frame(1) === 9);
+  for (let f = 0; f < 12; f++) frame(1);
+  check("leaving the dungeon restores every world layer", frame(0) === 9 &&
+    occ.group.children.every(m => m.layers.mask === 1));
+  occ.dispose();
+}
+
+console.log("PART 6 — proxy box placement");
 {
   const { occ, camera } = setup();
   occ.beginFrame(camera, true);

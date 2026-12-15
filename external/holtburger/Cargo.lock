@@ -1517,6 +1517,7 @@ dependencies = [
  "holtburger-suite-bake",
  "jpeg-decoder",
  "log",
+ "miniz_oxide 0.8.9",
  "rand 0.10.0",
  "rayon",
  "ruzstd",

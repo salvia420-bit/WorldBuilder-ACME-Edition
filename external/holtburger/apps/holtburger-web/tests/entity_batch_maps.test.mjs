@@ -22,8 +22,8 @@
 //       (planes, the luminous alias, a late plane landing) fingerprint equal
 //       what the PRE-change tree produced; nothing of the batch or the kit
 //       is created.
-//   EM1 routing: materials.js's texchan members (R8 AO at aoMapIntensity,
-//       RGBA8 linear roughness) are batchable with their map set (`|xmar`),
+//   EM1 routing: materials.js's texchan members (RG8 AO at aoMapIntensity,
+//       linear roughness in green) are batchable with their map set (`|xmar`),
 //       plain and ClipMap, POM ones too; their run key gains the set and the
 //       AO / roughness page keys (a plane-less run key is unchanged); the kit
 //       array rule itself still refuses them (anim scenery untouched); the
@@ -43,7 +43,7 @@
 //       active, no `map:` route left, the luminous leaf legacy; per map row
 //       the slot's roughness, the extension row's aoMapIntensity and emissive
 //       equal the uniforms three bound for that member's LEGACY draw; the AO
-//       layer (an R8 page) and the roughness layer (a linear RGBA8 page) are
+//       and roughness maps share one RG8 layer, both channels are
 //       per-level copies of the very 2D planes the legacy draw bound, whose
 //       level 0 three uploaded from the texchan record's bytes; the emissive
 //       layer is the map layer; the class draws bind the row pages and no
@@ -169,6 +169,7 @@ function snapJson(snaps) {
 /** A flag-off texchan scenario: a cache rig with planes (the luminous one too) + a recolored rig, walking, a late plane landing. */
 async function mapsFlagOffFingerprint() {
   const mc = texCache({ texchan: { late: true, dids: [D.A, D.B, D.C, D.LUM] } });
+  mc.packTexchan = false; // Legacy allocation IDs are part of this original golden.
   const w = await R.world(false, { materialCache: mc, parts: LIB.MIXED_PARTS });
   await w.spawn(0x50000e31, 10, 10, 0);
   await w.spawn(0x50000e32, 11, 10, 0, PAL);
@@ -211,15 +212,46 @@ await check("EM0 flag OFF: the shared and the texchan scenario equal the pre-cha
 
 // ---------------------------------------------------------------------------
 
+await check("Paired planes match the original static atlas and pay once on warm and late installs", async () => {
+  const { packNraLayer } = await import("../scene3d/static_atlas.js");
+  const record = {
+    width: 3, height: 2,
+    ao: Uint8Array.of(0, 97, 226, 21, 200, 255),
+    roughness: Uint8Array.of(255, 230, 0, 66, 180, 1),
+  };
+  let reference;
+  for (const pack of [false, true]) for (const late of [false, true]) {
+    const mc = new M.MaterialCache();
+    mc.packTexchan = pack;
+    const tex = smallTex(), mat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.8 });
+    if (!late) mc._applyRough(mat, record, D.A);
+    mc._installCacheEntry(D.A, mat, tex, null, null);
+    if (late) mc._applyRough(mat, record, D.A);
+    assert.equal(mc._matLruBytes, M.estimateMatEntryBytes(tex) + 6 * (pack ? 2 : 5));
+    assert.equal(mc._texchanTextures.get(D.A).length, pack ? 1 : 2);
+    const dst = new Uint8Array(4 * 8 * 8);
+    assert.ok(packNraLayer({ image: { data: dst } }, 0, mat, 8, 8));
+    reference ??= dst;
+    assert.deepEqual(dst, reference);
+    let released = 0;
+    mat.aoMap.addEventListener("dispose", () => released++);
+    mc._evictMatEntry(D.A);
+    assert.equal(released, 1);
+    assert.equal(mc._matLruBytes, 0);
+    assert.equal(mc._texchanTextures.size, 0);
+  }
+});
+
 await check("EM1 routing: texchan members batch with their map set; the luminous one stays legacy; every other map still refuses", () => {
   const mc = texCache();
   const a = mc.materials.get(D.A);
   const rec = mc.__texchan.records.get(D.A);
   // Premises: materials.js's _applyRough attached the planes it mints.
-  assert.ok(a.aoMap && a.aoMap.format === THREE.RedFormat && a.aoMap.colorSpace === THREE.NoColorSpace, "AO: an R8 linear plane");
-  assert.deepEqual(Array.from(a.aoMap.image.data), Array.from(rec.ao), "the record's AO bytes");
+  assert.equal(a.aoMap, a.roughnessMap, "one allocation for both planes");
+  assert.equal(a.aoMap.format, THREE.RGFormat);
+  assert.equal(a.aoMap.colorSpace, THREE.NoColorSpace);
+  assert.deepEqual(Array.from(a.aoMap.image.data.filter((v, i) => !(i & 1))), Array.from(rec.ao), "the record's AO bytes");
   assert.equal(a.aoMapIntensity, aoMapIntensityValue(), "aoMapIntensity from vfx_flags");
-  assert.ok(a.roughnessMap && a.roughnessMap.format === THREE.RGBAFormat && a.roughnessMap.colorSpace === THREE.NoColorSpace, "roughness: RGBA8 linear");
   assert.equal(a.roughnessMap.image.data[1], ADAPTER.roughnessMapByteFromContrast(rec.roughness[0]), "the value in .g");
   assert.ok(ASB.memberProgramKey(a).includes("hb|d0|c0|p0|l1|a0|b0|f0|s0|k0|"), "the realboot cache chain (light clamp)");
   assert.equal(ASB.unitArrayReason(a), "map:aoMap", "the kit array rule itself still refuses it (anim scenery untouched)");
@@ -231,7 +263,8 @@ await check("EM1 routing: texchan members batch with their map set; the luminous
   assert.equal(ASB.memberClass(mc.materials.get(D.CLIP)).blend, "alphaTest", "a ClipMap part too");
   // Run keys: the set and the AO / roughness page keys; a plane-less member's key is unchanged.
   const ad = AP.describeTexture(a.aoMap, AP.R8_PLANES), rd = AP.describeTexture(a.roughnessMap);
-  assert.equal(ad.format, "r8");
+  assert.equal(ad.format, "rg8");
+  assert.deepEqual(ad, rd);
   assert.equal(EB.entityRunKeyOf(a), ASB.arraySignature(a) + "|xmar|a:" + PA.pageKeyOf(ad) + "|r:" + PA.pageKeyOf(rd));
   const h1 = mc.materials.get(D.H1);
   assert.ok(!h1.aoMap && EB.entityArrayReason(h1) === null && EB.entityRunKeyOf(h1) === ASB.arraySignature(h1), "a plane-less run key is unchanged");
@@ -445,17 +478,18 @@ await check("EM3 a flag-on world: map rows = the legacy draw's uniforms, layers 
     else assert.deepEqual([...ext.emissive, ext.emissiveLayer], [0, 0, 0, 0]);
     assert.equal(ext.aoLayer, row.aoLayer);
     assert.equal(ext.roughLayer, row.rghLayer);
-    assert.equal(row.aoPage.desc.format, "r8", "AO: a kit R8 page");
-    assert.equal(row.rghPage.desc.format, "rgba8");
+    assert.equal(row.aoPage.desc.format, "rg8");
+    assert.equal(row.aoPage, row.rghPage);
+    assert.equal(row.aoLayer, row.rghLayer);
     assert.equal(row.rghPage.desc.colorSpace, THREE.NoColorSpace, "roughness: a linear page");
     layerCopies(row.aoPage, row.aoLayer, glTexOf(w, row.aoTex), "AO");
     layerCopies(row.rghPage, row.rghLayer, glTexOf(w, row.rghTex), "roughness");
     const r = mc.__texchan.records.get(did);
     const up = uploads.get(glTexOf(w, row.aoTex));
-    assert.deepEqual(up.slice(0, 8), [w.gl.TEXTURE_2D, 0, 0, 0, r.width, r.height, w.gl.RED, w.gl.UNSIGNED_BYTE], "AO: level 0 as RED / UNSIGNED_BYTE");
-    assert.deepEqual(Array.from(up[8]), Array.from(r.ao), "AO: three uploaded the texchan record's bytes");
-    const want = new Uint8Array(r.width * r.height * 4);
-    for (let i = 0; i < r.width * r.height; i += 1) { want[i * 4 + 1] = ADAPTER.roughnessMapByteFromContrast(r.roughness[i]); want[i * 4 + 3] = 255; }
+    assert.deepEqual(up.slice(0, 8), [w.gl.TEXTURE_2D, 0, 0, 0, r.width, r.height, w.gl.RG, w.gl.UNSIGNED_BYTE], "packed level 0 as RG / UNSIGNED_BYTE");
+    assert.deepEqual(Array.from(up[8].filter((v, i) => !(i & 1))), Array.from(r.ao), "AO: three uploaded the texchan record's bytes");
+    const want = new Uint8Array(r.width * r.height * 2);
+    for (let i = 0; i < r.width * r.height; i += 1) { want[i * 2] = r.ao[i]; want[i * 2 + 1] = ADAPTER.roughnessMapByteFromContrast(r.roughness[i]); }
     assert.deepEqual(Array.from(uploads.get(glTexOf(w, row.rghTex))[8]), Array.from(want), "roughness: three uploaded the record's plane (.g)");
   }
   // The class draws: the row pages bound; no legacy draw with a plane is left.
@@ -656,9 +690,9 @@ await check("EM7 page-full: a refused AO layer keeps its member a legacy leaf (n
   const pages = KIT.kitPages(w.renderer);
   const admit = pages.admit;
   let block = true;
-  // The kit's byte cap refusing every R8 plane (array_pages.js admit -> null, lastRefusal "cap").
+  // The kit's byte cap refusing every RG8 plane (array_pages.js admit -> null, lastRefusal "cap").
   pages.admit = function blockedAdmit(tex, budget, opts) {
-    if (block && opts && opts.r8 && tex.format === THREE.RedFormat) { this.lastRefusal = "cap"; return null; }
+    if (block && opts && opts.r8 && tex.format === THREE.RGFormat) { this.lastRefusal = "cap"; return null; }
     return admit.call(this, tex, budget, opts);
   };
   const inst = await w.spawn(0x50000e21);
@@ -675,7 +709,7 @@ await check("EM7 page-full: a refused AO layer keeps its member a legacy leaf (n
   for (const did of PLANE_DIDS) assert.ok(pages.alloc.refCount(AP.contentKeyOf(mc.materials.get(did).map)) <= 0, `${did.toString(16)}: its map layer released`);
   // The retry check reads the planes.
   const wa = pages.alloc.wouldAcquire;
-  pages.alloc.wouldAcquire = function (desc, key) { return desc.format === "r8" ? false : wa.call(this, desc, key); };
+  pages.alloc.wouldAcquire = function (desc, key) { return desc.format === "rg8" ? false : wa.call(this, desc, key); };
   assert.equal(eb._refusedWouldFit(b, pages), false, "an AO plane the cap cannot take: no retry");
   pages.alloc.wouldAcquire = wa;
   assert.equal(eb._refusedWouldFit(b, pages), true);

@@ -10,8 +10,8 @@
 // runs), so their triangles can be baked into cell-local space once, per material.
 //
 // WHAT. For one cell container: every visible `userData.isCellStatic` Mesh child is split
-// into its geometry groups, each group's triangles are transformed into the container's
-// space (positions by the prop's placement matrix, normals by its normal matrix), and
+// into its geometry groups, each group's triangles are transformed into landblock-local
+// space (positions relative to the origin, normals by the placement's normal matrix), and
 // appended to a bucket keyed by (material, attribute layout). Each bucket becomes ONE Mesh.
 // The original Mesh is replaced IN PLACE by an empty Group carrying the same name,
 // transform and userData — lighting.js anchors a prop's Setup lights (lanterns, braziers) on
@@ -40,7 +40,7 @@ export function cellStaticMergeEnabled(search) {
 const SUPPORTED = ["position", "normal", "uv", "uv1", "color", "acBakedLight"];
 
 /** Attribute layout key: the attributes a merged bucket carries, with their shape. */
-function layoutOf(geometry) {
+export function layoutOf(geometry) {
   const parts = [];
   for (const name of SUPPORTED) {
     const a = geometry.getAttribute(name);
@@ -95,6 +95,7 @@ function rangesOf(m) {
  * @param {typeof import("three")} THREE
  * @param {import("three").Object3D} container the cell container (props are its direct children)
  * @param {object} [o]
+ * @param {number[]} [o.origin] landblock origin in the container's AC coordinates
  * @param {(mat:object)=>boolean} [o.canCastShadow] cast-shadow predicate per material
  * @param {boolean} [o.shadow] shadows enabled (receiveShadow on merged meshes, cast per material)
  * @param {(m:object)=>boolean} [o.renderable] extra filter (default: every material renders)
@@ -107,6 +108,11 @@ export function mergeCellStatics(THREE, container, o = {}) {
   const take = [];
   for (const m of props) { if (mergeable(m)) take.push(m); else stats.skipped++; }
   if (take.length === 0) return stats;
+  // Keep the last few millimetres of shelf edges, lanterns and trim. At
+  // 34 km a float32 step is 3.9 mm. Subtract the origin while the placement
+  // is still double precision and put it back in the mesh transform, as in
+  // interior_batch.mergeChunk. Light anchors stay in the original frame.
+  const [ox, oy, oz] = o.origin || [0, 0, 0];
 
   // bucket key: material object + attribute layout (a bucket's attributes must line up)
   const buckets = new Map();
@@ -151,7 +157,7 @@ export function mergeCellStatics(THREE, container, o = {}) {
           const a = g.getAttribute(n), s = a.itemSize, dst = out[n].array, src = a.array;
           if (n === "position") {
             _v.set(src[v * 3], src[v * 3 + 1], src[v * 3 + 2]).applyMatrix4(_m);
-            dst[w * 3] = _v.x; dst[w * 3 + 1] = _v.y; dst[w * 3 + 2] = _v.z;
+            dst[w * 3] = _v.x - ox; dst[w * 3 + 1] = _v.y - oy; dst[w * 3 + 2] = _v.z - oz;
           } else if (n === "normal") {
             _v.set(src[v * 3], src[v * 3 + 1], src[v * 3 + 2]).applyMatrix3(_n).normalize();
             dst[w * 3] = _v.x; dst[w * 3 + 1] = _v.y; dst[w * 3 + 2] = _v.z;
@@ -167,6 +173,7 @@ export function mergeCellStatics(THREE, container, o = {}) {
     geom.computeBoundingBox();
     geom.userData = { __cellStaticMerged: true };
     const mesh = new THREE.Mesh(geom, b.material);
+    mesh.position.set(ox, oy, oz);
     mesh.name = `cellstatic-merged-${container.userData?.cellId != null ? (container.userData.cellId >>> 0).toString(16).padStart(8, "0") : "x"}-${stats.meshes}`;
     mesh.userData = { isCellStaticMerged: true, cellId: container.userData?.cellId, props: new Set(b.items.map((it) => it.mesh)).size };
     if (o.shadow) {

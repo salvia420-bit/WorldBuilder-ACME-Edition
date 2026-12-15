@@ -4,8 +4,8 @@
 //
 //   M1  merged vertices vs ?cellStaticMerge (scene3d/cell_static_merge.js
 //       mergeCellStatics) on the SAME built containers: per prop group the
-//       same triangles in the same order; position + landblock origin within
-//       one f32 ulp of the merge's container-space f32; positions BIT-EXACT
+//       same triangles in the same order, same local positions and origins.
+//       Positions BIT-EXACT
 //       against fround(f64 M * v - origin); normals and uvs exactly the
 //       merge's. Shapes: multi-surface fused props, single-surface props,
 //       legacy non-indexed cell slabs, T13 indexed shared-stream cells
@@ -119,7 +119,7 @@ function checkMerged(entries, merged) {
   if (B) assert.equal(g.attributes.acBakedLight.normalized, true);
 }
 
-await t("M1 props: merged triangles = mergeCellStatics', positions f32-exact + within an ulp of its container-space f32, normals / uvs equal", async () => {
+await t("M1 props match mergeCellStatics with bit-exact local positions, normals, UVs and origin", async () => {
   KIT.resetKit();
   const w = await R.makeWorld(deps);
   await R.build(cellsOff, w);
@@ -135,7 +135,7 @@ await t("M1 props: merged triangles = mergeCellStatics', positions f32-exact + w
     // the props in place), bucketed by (material, layout) in prop order.
     const clone = container.clone();
     const propsClone = clone.children.filter((c) => c.userData?.isCellStatic && c.isMesh);
-    const r = mergeCellStatics(THREE, clone, { shadow: false });
+    const r = mergeCellStatics(THREE, clone, { shadow: false, origin: ORIGIN });
     assert.equal(r.props, propsClone.length);
     const mergedMeshes = clone.children.filter((c) => c.userData?.isCellStaticMerged);
     // Reconstruct bucket offsets exactly as mergeCellStatics fills them.
@@ -150,6 +150,7 @@ await t("M1 props: merged triangles = mergeCellStatics', positions f32-exact + w
     let bi = 0;
     for (const [mat, items] of buckets) {
       const mm = mergedMeshes[bi++];
+      assert.deepEqual(mm.position.toArray(), ORIGIN);
       assert.equal(mm.material, mat, "bucket order = first use");
       const P2 = mm.geometry.attributes.position.array, N2 = mm.geometry.attributes.normal.array, U2 = mm.geometry.attributes.uv.array;
       let wv = 0;
@@ -162,8 +163,7 @@ await t("M1 props: merged triangles = mergeCellStatics', positions f32-exact + w
         for (let j = 0; j < it.count; j += 1, wv += 1) {
           const mv = I[s.indexStart + j];
           for (let c = 0; c < 3; c += 1) {
-            const back = P[mv * 3 + c] + ORIGIN[c];
-            assert.ok(Math.abs(back - P2[wv * 3 + c]) <= ulp(P2[wv * 3 + c]), `vs mergeCellStatics: ${back} vs ${P2[wv * 3 + c]}`);
+            assert.equal(P[mv * 3 + c], P2[wv * 3 + c], "position = the merge's");
             assert.equal(N[mv * 3 + c], N2[wv * 3 + c], "normal = the merge's");
           }
           assert.equal(U[mv * 2], U2[wv * 2]); assert.equal(U[mv * 2 + 1], U2[wv * 2 + 1]);

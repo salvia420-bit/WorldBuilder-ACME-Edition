@@ -82,6 +82,11 @@ export function materialBakeEnabled() {
   return (_materialBake = on);
 }
 
+/** Read once per MaterialCache. Keep the original two uploads for comparisons. */
+export function packedTexchanEnabled() {
+  return _boolFlag("packedTexchan", true);
+}
+
 let _aoIntensity;
 /** Cavity-AO strength for the Phase-5 texchan `aoMap` (materials.js
  *  `_applyRough`) and the statics-atlas nra alpha channel (static_atlas.js).

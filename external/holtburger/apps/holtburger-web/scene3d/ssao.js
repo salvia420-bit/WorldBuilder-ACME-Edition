@@ -129,6 +129,7 @@ uniform float uProjScale;
 uniform vec2 uFade;
 uniform vec3 uSunViewDir;
 uniform float uSscsStrength;
+uniform bool uGtao;
 varying vec2 vUv;
 #ifdef USE_REVERSED_DEPTH_BUFFER
 // ?reversedZ=on: raw reversed depth (1 near, 0 far / cleared) -> metres.
@@ -148,7 +149,17 @@ vec3 viewPos(vec2 uv, float w) {
   vec2 ndc = uv * 2.0 - 1.0;
   return vec3(ndc.x * w / uProj.x, ndc.y * w / uProj.y, -w);
 }
-vec3 viewPosAt(vec2 uv) { return viewPos(uv, viewW(uv)); }
+// Depth is nearest-filtered at the full render resolution. Reconstruct each
+// point on the ray through the texel we actually read. At half resolution
+// vUv lies *between* texels. Pairing that ray with a neighbouring depth
+// produced false slopes, visible as stripes across flat floors and roads.
+vec2 depthTexelCenter(vec2 uv, vec2 size) {
+  return (clamp(floor(uv * size), vec2(0.0), size - 1.0) + 0.5) / size;
+}
+vec3 viewPosAt(vec2 uv) {
+  vec2 center = depthTexelCenter(uv, vec2(textureSize(tDepth, 0)));
+  return viewPos(center, viewW(center));
+}
 
 vec2 octWrap(vec2 v) {
   return (1.0 - abs(v.yx)) * (vec2(greaterThanEqual(v.xy, vec2(0.0))) * 2.0 - 1.0);
@@ -159,7 +170,11 @@ vec2 octEncode(vec3 n) {
 }
 
 void main() {
-  float d = texture2D(tDepth, vUv).r;
+  vec2 size = vec2(textureSize(tDepth, 0));
+  // Multiply by the resolution ratio first. For an even viewport this is
+  // exactly 2, independent of raster interpolation and UV rounding.
+  vec2 centerUv = (floor(gl_FragCoord.xy * (size / uRes)) + 0.5) / size;
+  float d = texture2D(tDepth, centerUv).r;
   // Sky: no AO, and a far sentinel distance for the blur weights. It must fit
   // the RG16F target (max 65504): a larger value may be stored as +Inf, and
   // Inf - Inf in the blur turns the whole sky's AO into NaN.
@@ -171,16 +186,18 @@ void main() {
   float w = exp2(d * uLogFC) - 1.0;
 #endif
   if (w > uFade.y) { gl_FragColor = vec4(1.0, w, 0.0, 1.0); return; }
-  vec3 P = viewPos(vUv, w);
+  vec3 P = viewPos(centerUv, w);
   // Normal from the nearer neighbour per axis (avoids smearing across an edge).
   vec2 t = 1.0 / uRes;
-  vec3 pr = viewPosAt(vUv + vec2(t.x, 0.0));
-  vec3 pl = viewPosAt(vUv - vec2(t.x, 0.0));
-  vec3 pu = viewPosAt(vUv + vec2(0.0, t.y));
-  vec3 pd = viewPosAt(vUv - vec2(0.0, t.y));
-  vec3 dx = abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl;
-  vec3 dy = abs(pu.z - P.z) < abs(P.z - pd.z) ? pu - P : P - pd;
-  vec3 N = normalize(cross(dx, dy));
+  vec3 pr = viewPosAt(centerUv + vec2(t.x, 0.0));
+  vec3 pl = viewPosAt(centerUv - vec2(t.x, 0.0));
+  vec3 pu = viewPosAt(centerUv + vec2(0.0, t.y));
+  vec3 pd = viewPosAt(centerUv - vec2(0.0, t.y));
+  // At the border a clamped tap can be P itself. Prefer the inward tap.
+  vec3 dx = centerUv.x < t.x || (centerUv.x + t.x < 1.0 && abs(pr.z - P.z) < abs(P.z - pl.z)) ? pr - P : P - pl;
+  vec3 dy = centerUv.y < t.y || (centerUv.y + t.y < 1.0 && abs(pu.z - P.z) < abs(P.z - pd.z)) ? pu - P : P - pd;
+  vec3 gradient = cross(dx, dy);
+  vec3 N = dot(gradient, gradient) > 0.0 ? normalize(gradient) : vec3(0.0, 0.0, 1.0);
   if (dot(N, -P) < 0.0) N = -N;
 
   // Interleaved gradient noise rotates the spiral per pixel.
@@ -193,7 +210,7 @@ void main() {
     float a = (float(i) + 0.5) / float(K);
     float ang = a * 6.2831853 * 7.0 + rnd * 6.2831853;
     vec2 off = vec2(cos(ang), sin(ang)) * (rss * a);
-    vec2 suv = vUv + off * t;
+    vec2 suv = centerUv + off * t;
     if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) continue;
     vec3 Q = viewPosAt(suv);
     vec3 v = Q - P;
@@ -206,46 +223,48 @@ void main() {
 
   // Milestone 3 — 2-slice x 4-step Ground-Truth Ambient Occlusion (GTAO) with bent normals
   vec3 bentNormal = N;
-  float gtaoVis = 0.0;
-  const int NUM_SLICES = 2;
-  const int STEPS_PER_SLICE = 4;
-  for (int s = 0; s < NUM_SLICES; s++) {
-    float phi = float(s) * 1.57079632 + rnd * 3.14159265;
-    vec2 sliceDir = vec2(cos(phi), sin(phi));
-    float maxH1 = 0.0;
-    float maxH2 = 0.0;
-    for (int j = 1; j <= STEPS_PER_SLICE; j++) {
-      float stepFrac = (float(j) - 0.5 + rnd * 0.25) / float(STEPS_PER_SLICE);
-      float stepR = stepFrac * rss;
-      vec2 suv1 = vUv + sliceDir * (stepR * t);
-      vec2 suv2 = vUv - sliceDir * (stepR * t);
-      if (suv1.x >= 0.0 && suv1.x <= 1.0 && suv1.y >= 0.0 && suv1.y <= 1.0) {
-        vec3 Q1 = viewPosAt(suv1);
-        vec3 delta1 = Q1 - P;
-        float d1Len = length(delta1);
-        if (d1Len > 0.01 && d1Len < uRadius) {
-          float sinH1 = clamp(dot(delta1, N) / d1Len, 0.0, 1.0);
-          maxH1 = max(maxH1, sinH1);
+  if (uGtao) {
+    float gtaoVis = 0.0;
+    const int NUM_SLICES = 2;
+    const int STEPS_PER_SLICE = 4;
+    for (int s = 0; s < NUM_SLICES; s++) {
+      float phi = float(s) * 1.57079632 + rnd * 3.14159265;
+      vec2 sliceDir = vec2(cos(phi), sin(phi));
+      float maxH1 = 0.0;
+      float maxH2 = 0.0;
+      for (int j = 1; j <= STEPS_PER_SLICE; j++) {
+        float stepFrac = (float(j) - 0.5 + rnd * 0.25) / float(STEPS_PER_SLICE);
+        float stepR = stepFrac * rss;
+        vec2 suv1 = centerUv + sliceDir * (stepR * t);
+        vec2 suv2 = centerUv - sliceDir * (stepR * t);
+        if (suv1.x >= 0.0 && suv1.x <= 1.0 && suv1.y >= 0.0 && suv1.y <= 1.0) {
+          vec3 Q1 = viewPosAt(suv1);
+          vec3 delta1 = Q1 - P;
+          float d1Len = length(delta1);
+          if (d1Len > 0.01 && d1Len < uRadius) {
+            float sinH1 = clamp(dot(delta1, N) / d1Len, 0.0, 1.0);
+            maxH1 = max(maxH1, sinH1);
+          }
+        }
+        if (suv2.x >= 0.0 && suv2.x <= 1.0 && suv2.y >= 0.0 && suv2.y <= 1.0) {
+          vec3 Q2 = viewPosAt(suv2);
+          vec3 delta2 = Q2 - P;
+          float d2Len = length(delta2);
+          if (d2Len > 0.01 && d2Len < uRadius) {
+            float sinH2 = clamp(dot(delta2, N) / d2Len, 0.0, 1.0);
+            maxH2 = max(maxH2, sinH2);
+          }
         }
       }
-      if (suv2.x >= 0.0 && suv2.x <= 1.0 && suv2.y >= 0.0 && suv2.y <= 1.0) {
-        vec3 Q2 = viewPosAt(suv2);
-        vec3 delta2 = Q2 - P;
-        float d2Len = length(delta2);
-        if (d2Len > 0.01 && d2Len < uRadius) {
-          float sinH2 = clamp(dot(delta2, N) / d2Len, 0.0, 1.0);
-          maxH2 = max(maxH2, sinH2);
-        }
-      }
+      float sliceVis = 1.0 - 0.25 * (maxH1 + maxH2);
+      gtaoVis += sliceVis;
+      bentNormal += vec3(sliceDir * (maxH1 - maxH2), 0.0) * 0.5;
     }
-    float sliceVis = 1.0 - 0.25 * (maxH1 + maxH2);
-    gtaoVis += sliceVis;
-    bentNormal += vec3(sliceDir * (maxH1 - maxH2), 0.0) * 0.5;
+    gtaoVis /= float(NUM_SLICES);
+    bentNormal = normalize(bentNormal);
+    float gtaoAo = clamp(gtaoVis, 0.0, 1.0);
+    ao = min(ao, gtaoAo);
   }
-  gtaoVis /= float(NUM_SLICES);
-  bentNormal = normalize(bentNormal);
-  float gtaoAo = clamp(gtaoVis, 0.0, 1.0);
-  ao = min(ao, gtaoAo);
 
   // Milestone 1 — 12-step screen-space contact shadow raymarch (SSCS)
   // Marches along view-space sun vector uSunViewDir in half-res log depth.
@@ -322,7 +341,11 @@ export class SsaoPass extends Pass {
     this.needsSwap = false;
     this.needsDepthTexture = true;
     this.camera = camera;
-    this.params = { ...SSAO_DEFAULTS, ...opts };
+    this.params = {
+      ...SSAO_DEFAULTS, ...opts,
+      gtao: opts.gtao ?? gtaoEnabled(),
+      sscsStrength: opts.sscsStrength ?? (sscsEnabled() ? 1.0 : 0.0),
+    };
     this.enabled = true;
     const rtOpts = { type: THREE.HalfFloatType, format: THREE.RGBAFormat, depthBuffer: false, stencilBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter };
     this.rtA = new THREE.WebGLRenderTarget(1, 1, rtOpts);
@@ -341,7 +364,8 @@ export class SsaoPass extends Pass {
       uFade: { value: new THREE.Vector2(this.params.fadeStart, this.params.fadeEnd) },
       // Milestone 1 — SSCS uniforms
       uSunViewDir: { value: new THREE.Vector3(0, 1, 0) },
-      uSscsStrength: { value: sscsEnabled() ? 1.0 : 0.0 },
+      uSscsStrength: { value: this.params.sscsStrength },
+      uGtao: { value: this.params.gtao },
       // ?reversedZ=on only (the uniform is declared under USE_REVERSED_DEPTH_BUFFER).
       uNearFar: { value: new THREE.Vector2(0.1, 5000) },
     });
@@ -398,7 +422,8 @@ export class SsaoPass extends Pass {
       _sunViewScratch.copy(sunWorld).transformDirection(this.camera.matrixWorldInverse).normalize();
       u.uSunViewDir.value.copy(_sunViewScratch);
     }
-    u.uSscsStrength.value = this.params.sscsStrength !== undefined ? this.params.sscsStrength : (sscsEnabled() ? 1.0 : 0.0);
+    u.uSscsStrength.value = p.sscsStrength;
+    u.uGtao.value = p.gtao;
 
     const prevTarget = renderer.getRenderTarget();
     const prevAutoClear = renderer.autoClear;

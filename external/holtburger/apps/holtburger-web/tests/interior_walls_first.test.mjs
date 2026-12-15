@@ -474,6 +474,29 @@ await t("W12 ON: park → NEW build attaches its walls → unpark: the stale wal
   assert.equal(s.envCellLoadedLbs.has(LB), true);
 }));
 
+await t("W13 a superseded surface preload cannot build or prewarm a second copy of the room", quiet(async () => {
+  const old = rig({ mm: "now" });
+  const s = old.scene3d;
+  const wait = deferred();
+  const started = deferred();
+  s.materialCache.preload = async () => { started.resolve(); await wait.promise; };
+  const stale = on.buildEnvCellsForLandblock(s, LB, old.wasm);
+  await started.promise;
+  s.landblockLru.evict(LB);
+  const fresh = rig({ mm: "now", scene: old });
+  await on.buildEnvCellsForLandblock(s, LB, fresh.wasm);
+  const walls = s.cellContainers3d.get(CELL_A);
+  const compiles = old.compiles.length;
+  let materialLookups = 0;
+  s.materialCache.getCached = () => { ++materialLookups; return MAT; };
+  wait.resolve();
+  assert.equal((await stale).evictedDuringBuild, true);
+  assert.equal(materialLookups, 0, "stale build never enters the surface loop");
+  assert.equal(old.compiles.length, compiles);
+  assert.ok(walls && walls === s.cellContainers3d.get(CELL_A));
+  assert.equal(s.cellsGroup.children.length, 2);
+}));
+
 await t("W7 ON: unexpected throw after the walls attached → walls removed, rejects, same end state as =off", async () => {
   const run = async (mod) => quiet(async () => {
     const r = rig({ mm: "bad" });

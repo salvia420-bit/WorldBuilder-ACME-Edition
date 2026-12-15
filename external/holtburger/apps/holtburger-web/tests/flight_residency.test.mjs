@@ -10,6 +10,7 @@
 import {
   flightResidencyEnabled, setFlightHint, clearFlightHint, getFlightHint, FLIGHT_HINT_STALE_MS,
   flightBiasLb, flightBiasEnabled, flightLightEnabled, flightLightFor, flightLightActive, FLIGHT_LIGHT_AGL,
+  flightScenerySliceMs,
 } from "../scene3d/residency.js";
 
 let passed = 0, failed = 0;
@@ -53,7 +54,15 @@ console.log("-- FR4 the light band (no interiors / wall AABBs while airborne) --
     && flightLightFor(null) === false);
   setFlightHint({ x: 1, y: 1, vx: 50, vy: 0, agl: 120 });
   check("live: an airborne hint → active", flightLightActive() === true);
+  check("urgent scenery never waits for flight work", flightScenerySliceMs(true) === 0);
+  check("the first distant block requests only 3 ms",
+    flightScenerySliceMs(false) === 3 && flightScenerySliceMs(false, 8) === 3);
+  check("a resumed build uses the remaining slice", flightScenerySliceMs(false, 1.2) === 1.2);
+  check("late grants keep making progress", flightScenerySliceMs(false, -1) === 0.6);
+  setFlightHint({ x: 1, y: 1, vx: 50, vy: 0, agl: FLIGHT_LIGHT_AGL });
+  check("the landing band uses ordinary streaming", flightScenerySliceMs(false, 2) === 0);
   clearFlightHint();
+  check("clearing the hint releases a queued build to the ground budget", flightScenerySliceMs(false, 1) === 0);
   check("live: no hint (on foot, landed, bailed) → inactive", flightLightActive() === false);
   check("the app/ bridge is installed (landblock_stream.js reads it)", typeof globalThis.__hbFlightLightActive === "function"
     && globalThis.__hbFlightLightActive() === false);

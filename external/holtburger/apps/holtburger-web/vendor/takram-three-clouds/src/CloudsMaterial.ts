@@ -285,8 +285,10 @@ export class CloudsMaterial extends AtmosphereMaterialBase {
     if (nextLogarithmicDepthBuffer !== prevLogarithmicDepthBuffer) {
       if (nextLogarithmicDepthBuffer) {
         this.defines.USE_LOGARITHMIC_DEPTH_BUFFER = '1'
+        this.needsUpdate = true
       } else {
         delete this.defines.USE_LOGARITHMIC_DEPTH_BUFFER
+        this.needsUpdate = true
       }
     }
 
@@ -323,7 +325,7 @@ export class CloudsMaterial extends AtmosphereMaterialBase {
       this.uniforms.groundBounceScale.value > 0 &&
       this.uniforms.maxIterationCountToGround.value > 0
     if (nextGroundIrradiance !== prevGroundIrradiance) {
-      if (nextPowder) {
+      if (nextGroundIrradiance) {
         this.defines.GROUND_BOUNCE = '1'
       } else {
         delete this.defines.GROUND_BOUNCE

@@ -60,6 +60,7 @@ import {
 } from './cloud_night.js';
 import { rustFlag } from './rust/scene_core.js';
 import { ecefAnchorForWorld } from './altitude_policy.js';
+import { publishTerrainCloud } from './terrain_shared_glsl.js';
 import { cloudEdgeResolveEnabled, cloudEdgeGamma, installCloudEdgeResolve } from './cloud_edge_resolve.js';
 // Lane F2 (2026-10-26) — `?hotTerrainShared` (DEFAULT OFF): the terrain cloud
 // shadow uniforms as one shared `{value}` each (scene3d/terrain_shared_uniforms.js).
@@ -140,6 +141,22 @@ function _cloudShadowsPushFast(terrainMats, shadowTex, src, strength) {
     }
   }
   return true;
+}
+
+// Sample the weather field 1 km above the sphere, in the lower cloud
+// decks. Dereth and Dericost are both on the +Y cube-sphere face.
+const WEATHER_ALTITUDE = 1000;
+
+function weatherAnchorOffset(z, bottomRadius, repeat) {
+  // At the moving anchor z_ecef is fixed at -36 km. Cancel the resulting
+  // movement of the map with the local derivative of getCubeSphereUv.
+  return z * (repeat?.y ?? 1) / (Math.SQRT2 * (bottomRadius + WEATHER_ALTITUDE));
+}
+
+function weatherChannel(grid, row0, row1, x0, x1, fx, fy, c) {
+  const a = grid[row0 + x0 + c] * (1 - fx) + grid[row0 + x1 + c] * fx;
+  const b = grid[row1 + x0 + c] * (1 - fx) + grid[row1 + x1 + c] * fx;
+  return (a * (1 - fy) + b * fy) / 255;
 }
 
 // Storm-reactive cloud look (default ON; `?cloudWeather=off` freezes the
@@ -737,9 +754,8 @@ export class CloudVolume {
       this.effect.shapeDetailOffset.y += dY * this.effect.shapeDetailRepeat.y;
       this.effect.shapeDetailOffset.z += dZ * this.effect.shapeDetailRepeat.z;
     }
-    if (!this._driftWobble && this.effect.localWeatherOffset) {
-      this.effect.localWeatherOffset.x += (-dZ / 90000) * 0.35;
-      this.effect.localWeatherOffset.y += (-dZ / 90000) * 0.65;
+    if (dZ && this.effect.localWeatherOffset) {
+      this.effect.localWeatherOffset.y += weatherAnchorOffset(dZ, this._bottomRadius, this.effect.localWeatherRepeat);
     }
   }
 
@@ -836,7 +852,8 @@ export class CloudVolume {
       const amp = (18 / 512) * this._driftScale;   // ±18 texels ≈ ±3.2 km
       this.effect.localWeatherOffset.set(
         amp * Math.sin((2 * Math.PI * t) / 420),
-        amp * Math.sin((2 * Math.PI * t) / 660 + 1.3)
+        amp * Math.sin((2 * Math.PI * t) / 660 + 1.3) +
+          weatherAnchorOffset(this._anchorZ, this._bottomRadius, this.effect.localWeatherRepeat)
       );
     }
 
@@ -1019,6 +1036,9 @@ export class CloudVolume {
   _ensureCpuWeatherGrid() {
     const tex = this.effect?.localWeatherTexture ?? null;
     if (!tex) return null;
+    const supplied = tex.userData?.hbWeatherGrid;
+    if (supplied === null) return null; // optional grid still in flight
+    if (supplied?.length === this._cpuWxSize ** 2 * 4) return supplied;
     if (tex === this._cpuWxTex && this._cpuWxGrid) return this._cpuWxGrid;
     const img = tex.image;
     if (!img) return null;
@@ -1079,9 +1099,18 @@ export class CloudVolume {
     const offY = eff?.localWeatherOffset?.y ?? 0;
     const repX = eff?.localWeatherRepeat?.x ?? 1;
     const repY = eff?.localWeatherRepeat?.y ?? 1;
-    // Matches takram local_weather tile scale (~90 km per tile, north = -worldZ)
-    let u = ((worldX / 90000) * repX + offX) % 1;
-    let v = (((-worldZ) / 90000) * repY + offY) % 1;
+    // Same projection and repeat as getCubeSphereUv + sampleWeather.
+    // The default 100 repeats already produce a ~90 km tile. Apply the
+    // texture upload's Y flip *after* drift, in source-image coordinates.
+    const radius = this._bottomRadius + WEATHER_ALTITUDE;
+    const mx = -worldX / radius;
+    const my = (worldZ - this._anchorZ) / radius;
+    const a = 1.5 + mx * mx - my * my;
+    const s = mx * Math.sqrt(6 / (a + Math.sqrt(Math.max(0, a * a - 6 * mx * mx))));
+    const t = my * Math.sqrt(6 / (3 - s * s));
+    let u = ((0.5 + 0.5 * s) * repX + offX) % 1;
+    let v = ((0.5 + 0.5 * t) * repY + offY) % 1;
+    if (eff.localWeatherTexture.flipY) v = -v;
     if (u < 0) u += 1;
     if (v < 0) v += 1;
     const gx = u * N - 0.5;
@@ -1096,16 +1125,12 @@ export class CloudVolume {
     const wR = layers?.[0]?.densityScale > 0 ? 0.40 : 0.25;
     const wG = layers?.[1]?.densityScale > 0 ? 0.35 : 0.25;
     const wA = layers?.[3]?.densityScale > 0.01 ? 0.55 : 0.15;
-    const cellVal = (ix, iy) => {
-      const idx = (iy * N + ix) * 4;
-      const r = grid[idx] / 255;
-      const g = grid[idx + 1] / 255;
-      const a = grid[idx + 3] / 255;
-      return Math.max(r * wR + g * wG, a * wA + 0.5 * (r + g) * 0.5);
-    };
-    const c00 = cellVal(x0, y0), c10 = cellVal(x1, y0);
-    const c01 = cellVal(x0, y1), c11 = cellVal(x1, y1);
-    const raw = (c00 * (1 - fx) + c10 * fx) * (1 - fy) + (c01 * (1 - fx) + c11 * fx) * fy;
+    // Filter the channels before combining them, just like textureLod.
+    const row0 = y0 * N * 4, row1 = y1 * N * 4;
+    const red = weatherChannel(grid, row0, row1, x0 * 4, x1 * 4, fx, fy, 0);
+    const green = weatherChannel(grid, row0, row1, x0 * 4, x1 * 4, fx, fy, 1);
+    const storm = weatherChannel(grid, row0, row1, x0 * 4, x1 * 4, fx, fy, 3);
+    const raw = Math.max(red * wR + green * wG, storm * wA + 0.25 * (red + green));
     // Remap by active cloud coverage so higher coverage yields denser overhead factor
     return Math.min(1, Math.max(0, (raw * 1.15 + (cov - 0.30) * 0.85)));
   }
@@ -1218,10 +1243,13 @@ export class CloudVolume {
     const ls = typeof window !== 'undefined' ? window.liveScene3d : null;
     const terrainMats = ls?.terrainMaterials;
     const shared = hotTerrainSharedOn();
-    if (!Array.isArray(terrainMats) || terrainMats.length === 0) {
-      if (shared) sharedReleaseCloud();
-      return;
+    const hasTerrain = Array.isArray(terrainMats) && terrainMats.length > 0;
+    if (!hasTerrain && shared) sharedReleaseCloud();
+    if (this._shadowScene !== ls) {
+      publishTerrainCloud(this._shadowScene, null);
+      this._shadowScene = ls;
     }
+    if (!ls) return;
     // Clouds-L URL knob — `?cloudShadow=off` (or runtime
     // `window.__setCloudShadowEnabled(false)`) flips uCloudShadowEnabled
     // to 0 once and skips the per-frame texture/matrix copy. Cheaper
@@ -1238,6 +1266,8 @@ export class CloudVolume {
     const disabled = ls?.__cloudShadowDisabled === true || sunSet || sealedUnderground;
     const fast = hotCloudPushEnabled();
     if (disabled) {
+      publishTerrainCloud(ls, null);
+      if (!hasTerrain) return;
       if (shared && sharedPushCloudOff(terrainMats)) return;
       if (fast) { _cloudShadowsOffFast(terrainMats); return; }
       for (const m of terrainMats) {
@@ -1252,7 +1282,8 @@ export class CloudVolume {
     const shadowTex = cp?.shadowBuffer;
     const mats = this.material?.uniforms?.shadowMatrices?.value;
     if (!shadowTex || !mats || !mats[0]) {
-      if (shared) sharedObserveCloud(terrainMats);
+      publishTerrainCloud(ls, null);
+      if (shared && hasTerrain) sharedObserveCloud(terrainMats);
       return;
     }
     // Optional per-frame strength override (drives `?cloudShadowStrength=N`
@@ -1269,6 +1300,8 @@ export class CloudVolume {
     const strength = dayScaled
       ? (Number.isFinite(strengthOverride) ? strengthOverride : CLOUD_SHADOW_STRENGTH_DEFAULT) * cn.directFactor
       : strengthOverride;
+    publishTerrainCloud(ls, shadowTex, mats, strength);
+    if (!hasTerrain) return;
     if (shared && sharedPushCloudOn(terrainMats, shadowTex, mats[0], strength)) return;
     if (fast && _cloudShadowsPushFast(terrainMats, shadowTex, mats[0], strength)) return;
     for (const m of terrainMats) {
@@ -1384,6 +1417,8 @@ export class CloudVolume {
     this.effect = null;
     this.material = null;
     this._lastState = null;
+    publishTerrainCloud(this._shadowScene, null);
+    this._shadowScene = null;
     // ?hotTerrainShared: no further pushes — every terrain material back on its
     // own cloud uniforms (frozen at the values it shows now), nothing retained.
     if (hotTerrainSharedOn()) {

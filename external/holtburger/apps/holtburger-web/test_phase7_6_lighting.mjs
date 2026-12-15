@@ -255,6 +255,19 @@ check(
     `sunVisible=${sun.visible}, ambient=${ambient.intensity}`
 );
 
+scene3d.atmosphereLights = { iblOwnsDiffuse: true };
+mockIsIndoor = true;
+tickLightingForCellState(scene3d, mockSession);
+check("Enclosed IBL cells retain a modest fill", ambient.intensity === 0.35);
+tickLightingForCellState(scene3d, { ...mockSession, isCurrentCellSeenOutside: () => true });
+check("An open doorway removes the fill", ambient.intensity === 0);
+scene3d.atmosphereLights.iblOwnsDiffuse = false;
+tickLightingForCellState(scene3d, mockSession);
+check("No extra ambient over the sky probe", ambient.intensity === 0);
+delete scene3d.atmosphereLights;
+mockIsIndoor = false;
+tickLightingForCellState(scene3d, mockSession);
+
 // ---- Assert 10: attachSetupModelLights (Phase 7.6.1) — no wasm export → short-circuits ---
 const noExportResult = await attachSetupModelLights(
     { activeLights: [], buildingsGroup: new THREE.Group(), staticsGroup: new THREE.Group() },

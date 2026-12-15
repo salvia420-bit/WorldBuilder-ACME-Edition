@@ -47,7 +47,7 @@
 // ClipMap surface, normal + seam-height planes) with the cells built
 // un-baked, so the cell surfaces draw with the POM BASE materials (the real
 // chain: height layers + POM extension rows in the batch) and the props with
-// their static-bias clones (flag-only p1: batched as p0). `pom` is the close
+// their static-bias clones with the same POM patch. `pom` is the close
 // indoor arm (camera ~4 m off cell 0: the march at full strength, the LOD
 // fade band around it); `layers&pom=1` reads every R8 height layer back.
 // MAPS (`&maps=1`, 2026-10-31; MAP_ARMS): the rig's texchan + luminous
@@ -143,7 +143,7 @@ export async function smokeWorld(THREE, renderer, mods, opts = {}) {
   console.log = () => {};
   let built;
   const wasmOpts = opts.pools ? { table: R.POOL_CELLS } : {};
-  if (opts.pom) wasmOpts.baked = false; // cells draw the POM base materials (getCached), props their flag-only clones
+  if (opts.pom) wasmOpts.baked = false; // cells draw the POM base materials (getCached), props their static-bias clones
   try { built = await mods.cells.buildEnvCellsForLandblock(scene3d, R.LB, R.fakeWasm(wasmOpts)); } finally { console.log = quiet; }
   let punch = null;
   if (opts.roof && mods.PP) {
@@ -466,7 +466,7 @@ export function layerReadback(w) {
   let layers = 0, levels = 0, mismatched = 0, first = null, pomLayers = 0, mapLayers = 0;
   for (const e of S.slots.values()) {
     for (const [ref, tex, kind] of [[e.mapRef, e.map, "map"], [e.nrmRef, e.normalMap, "map"], [e.pomRef, e.pomTex, "pom"], [e.aoRef, e.aoTex, "extra"], [e.rghRef, e.rghTex, "extra"]]) {
-      if (!ref || !tex || (ref.page.desc.format !== "rgba8" && ref.page.desc.format !== "r8")) continue;
+      if (!ref || !tex || !["rgba8", "rg8", "r8"].includes(ref.page.desc.format)) continue;
       layers += 1;
       if (kind === "pom") pomLayers += 1;
       if (kind === "extra") mapLayers += 1;

@@ -280,10 +280,12 @@ console.log("\n--- Section 3: Headless WebGL Compilation & Execution Matrix ---"
 
 async function runBrowserSmoke(query) {
   const browser = await chromium.launch({
-    executablePath: "/usr/bin/chromium",
+    executablePath: process.env.HB_CHROME || "/usr/bin/chromium",
     headless: true,
     args: [
       "--use-angle=swiftshader",
+      "--mute-audio",
+      "--window-position=-32000,-32000",
       "--enable-unsafe-swiftshader",
       "--no-sandbox",
     ],

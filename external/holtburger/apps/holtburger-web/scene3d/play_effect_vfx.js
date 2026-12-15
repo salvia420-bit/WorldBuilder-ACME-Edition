@@ -129,7 +129,7 @@ import { fireFxShowcaseCue } from "./vfx/fx_showcase.js";
 // 2026-10-09 `?burstFx` (DEFAULT ON) — per-family energy-form upgrade of the
 // placeholder bursts below (sphere shell / ring filament / crystal cube).
 import {
-  applyBurstFxMaterial,
+  prepareBurstMaterial,
   burstFxEnabled,
   burstFxFrame,
   setBurstAge,
@@ -163,17 +163,27 @@ function _getScriptManagerForEntity(em, guid) {
 }
 
 function _ensureManagerPump(mgr) {
-  if (mgr._pumpTimer || !mgr.active) return;
+  if (mgr._pumpPending || !mgr.active) return;
   const now = currentTime();
   const nextTime = mgr._nextHookTime;
-  const delayMs = Number.isFinite(nextTime)
-    ? Math.max(0, Math.min(50, Math.round(((nextTime - now) * 1000) || 16)))
-    : 16;
-  mgr._pumpTimer = setTimeout(() => {
+  const run = () => {
+    mgr._pumpPending = false;
     mgr._pumpTimer = null;
     mgr.update();
     if (mgr.active) _ensureManagerPump(mgr);
-  }, delayMs);
+  };
+  if (Number.isFinite(nextTime) && nextTime <= now) {
+    // Zero-offset hooks are common. Finish registering owner and cleanup
+    // state first, then let the same FIFO drain only the hooks already due.
+    // A timer here could cost a frame, especially when both clocks match.
+    // The entity tick may have consumed the head before its timer fired.
+    if (mgr._pumpTimer != null) clearTimeout(mgr._pumpTimer);
+    mgr._pumpPending = true;
+    queueMicrotask(run);
+  } else if (mgr._pumpTimer == null) {
+    const delay = Number.isFinite(nextTime) ? Math.min(50, Math.ceil((nextTime - now) * 1000)) : 16;
+    mgr._pumpTimer = setTimeout(run, delay);
+  }
 }
 
 export function getPlayEffectScriptManager(emOrGuid, maybeGuid) {
@@ -271,9 +281,25 @@ const _HEALTH_DOWN_IDS = new Set([
   PLAY_SCRIPT.HealthDownYellow, PLAY_SCRIPT.HealthDownVoid,
 ]);
 
-// Shield family — 14 IDs, 0x2B-0x38 (Red/Orange/Yellow/Green/Blue/
-// Purple/Grey × Up/Down). All collapsed to one blue ring; per-color
-// fidelity is a PhysicsScript port concern.
+// A buff can show a short cue while the particle script loads. Match its
+// hue from the first frame. Use motion for direction even on the grey and
+// white variants. Pure black is invisible under additive blending.
+const _CUE_HUE = Object.freeze({
+  Red: 0xff4444, Orange: 0xff9933, Yellow: 0xffee44, Green: 0x66ee66,
+  Blue: 0x6688ff, Purple: 0xbb66ff, Grey: 0xa6a6a6, White: 0xeeeeee,
+  Black: 0x76628e, Void: 0x9466dd,
+});
+const _colorCues = new Map();
+for (const [name, id] of Object.entries(PLAY_SCRIPT)) {
+  const parts = /^(Shield|Attrib|Skill|Enchant)(Up|Down)([A-Za-z]+)$/.exec(name);
+  if (!parts) continue;
+  const color = _CUE_HUE[parts[3]];
+  if (color !== undefined) {
+    _colorCues.set(id, { family: parts[1], down: parts[2] === "Down", color });
+  }
+}
+
+// Shield family — 14 IDs, 0x2B-0x38.
 const _SHIELD_IDS = new Set([
   PLAY_SCRIPT.ShieldUpRed, PLAY_SCRIPT.ShieldDownRed,
   PLAY_SCRIPT.ShieldUpOrange, PLAY_SCRIPT.ShieldDownOrange,
@@ -297,38 +323,21 @@ const _DEATH_IDS = new Set([
 // =====================================================================
 // Phase 47 — additional family ID sets (Wave 15).
 // =====================================================================
-// Same Set-membership pattern as Phase 37. Each cluster maps a color/
-// up-down semantic to a single visual treatment; per-color (Red/Orange/
-// Yellow/...) directional fidelity is a PhysicsScript port concern and
-// stays out of scope here.
-
-// AttribUp family (0x06-0x10 every-other-even) — buff applied to a
-// primary attribute (Strength/Endurance/Coordination/Quickness/Focus/
-// Self). Six color variants in ACE but all read as "stat buff" — green-
-// yellow `0xc8ff44` is the positive-change cue (matches HUD level-up
-// flash convention; green = beneficial in nearly every RPG).
+// AttribUp (0x06-0x10 every other even ID) raises a primary attribute.
 const _ATTRIB_UP_IDS = new Set([
   PLAY_SCRIPT.AttribUpRed, PLAY_SCRIPT.AttribUpOrange,
   PLAY_SCRIPT.AttribUpYellow, PLAY_SCRIPT.AttribUpGreen,
   PLAY_SCRIPT.AttribUpBlue, PLAY_SCRIPT.AttribUpPurple,
 ]);
 
-// AttribDown family (0x07-0x11 every-other-odd) — debuff applied to a
-// primary attribute. Six color variants collapse to red-orange
-// `0xff6633` (negative-change cue; distinct from Splatter's brighter
-// pure-red and HealthDown's dim red so the player can tell "your stat
-// was reduced" from "you took a hit").
+// AttribDown (0x07-0x11 every other odd ID) lowers a primary attribute.
 const _ATTRIB_DOWN_IDS = new Set([
   PLAY_SCRIPT.AttribDownRed, PLAY_SCRIPT.AttribDownOrange,
   PLAY_SCRIPT.AttribDownYellow, PLAY_SCRIPT.AttribDownGreen,
   PLAY_SCRIPT.AttribDownBlue, PLAY_SCRIPT.AttribDownPurple,
 ]);
 
-// SkillUp family (0x12-0x1C every-other-even) — buff applied to a
-// skill. Same green-yellow palette as Attrib so the player learns one
-// "stat went up" color, but uses a small cube (via _spawnCubeBurst) so
-// they get geometric distinction between attribute vs skill changes —
-// attributes are "core" (sphere), skills are "trained" (cube).
+// SkillUp (0x12-0x1C every other even ID) raises a skill.
 const _SKILL_UP_IDS = new Set([
   PLAY_SCRIPT.SkillUpRed, PLAY_SCRIPT.SkillUpOrange,
   PLAY_SCRIPT.SkillUpYellow, PLAY_SCRIPT.SkillUpGreen,
@@ -339,8 +348,7 @@ const _SKILL_UP_IDS = new Set([
 // late-additions in the enum: `SkillDownBlack (0x1E)` (the seventh
 // "color" — only present in Down direction, no SkillUpBlack exists)
 // and `SkillDownVoid (0xA9)` from the Void cluster (gameplay-equivalent
-// to the regular skill debuff per ACE source). All collapse to the red-
-// orange Attrib-down color.
+// to the regular skill debuff per ACE source).
 const _SKILL_DOWN_IDS = new Set([
   PLAY_SCRIPT.SkillDownRed, PLAY_SCRIPT.SkillDownOrange,
   PLAY_SCRIPT.SkillDownYellow, PLAY_SCRIPT.SkillDownGreen,
@@ -351,8 +359,7 @@ const _SKILL_DOWN_IDS = new Set([
 // EnchantUp family — enchantment applied (spell buff). 0x39-0x43
 // covers the 6 color cycle; 0x8B (EnchantUpGrey) and 0x8E
 // (EnchantUpWhite) are late-additions for two additional palette
-// slots ACE added for late-Throne-of-Destiny enchantments. All collapse
-// to a gold `0xffd966` brief flash (gold = magical-aura convention).
+// slots ACE added for late-Throne-of-Destiny enchantments.
 const _ENCHANT_UP_IDS = new Set([
   PLAY_SCRIPT.EnchantUpRed, PLAY_SCRIPT.EnchantUpOrange,
   PLAY_SCRIPT.EnchantUpYellow, PLAY_SCRIPT.EnchantUpGreen,
@@ -361,9 +368,7 @@ const _ENCHANT_UP_IDS = new Set([
 ]);
 
 // EnchantDown family — enchantment expired / dispelled. Same 8-color
-// layout as EnchantUp. Muted purple `0x9966dd` (de-magic / fade-out
-// convention; distinct from EnchantUp's gold so dispel reads
-// differently from apply at a glance).
+// layout as EnchantUp.
 const _ENCHANT_DOWN_IDS = new Set([
   PLAY_SCRIPT.EnchantDownRed, PLAY_SCRIPT.EnchantDownOrange,
   PLAY_SCRIPT.EnchantDownYellow, PLAY_SCRIPT.EnchantDownGreen,
@@ -668,15 +673,6 @@ const _BURST_POOL_MAX = 24;
 const _liveBursts = new Set();
 registerLateFxSource((out) => { for (const m of _liveBursts) out.push(m); });
 
-/**
- * Acquire a burst mesh of `shape`, applying all per-burst properties.
- * Reuses a pooled mesh+material when available; otherwise allocates one
- * around the shared geometry. The returned mesh is fully reset — no
- * stale position/scale/rotation/opacity/parent from a prior burst.
- *
- * `side` differs per shape (sphere/cube = FrontSide, ring = DoubleSide),
- * so it's passed explicitly to keep the reset complete.
- */
 export const FX_GLOW_LAYER = 3;
 
 function _resolveFxGlowLayer() {
@@ -684,36 +680,20 @@ function _resolveFxGlowLayer() {
   return Number.isInteger(g) && g >= 0 && g < 31 ? g : FX_GLOW_LAYER;
 }
 
-function _acquireBurstMesh(shape, parent, position, scaleFrom, color, side) {
+/** Reuse a pooled mesh when available. Reset all material and transform state. */
+function _acquireBurstMesh(shape, parent, position, scaleFrom, color) {
   const pool = _burstPool[shape];
   let mesh = pool.pop() || null;
+  const material = prepareBurstMaterial(THREE, shape, color, mesh?.material);
   if (mesh) {
-    // Reuse: reset material + transform fully.
-    const mat = mesh.material;
-    mat.color.set(color);
-    mat.opacity = 1.0;
-    mat.transparent = true;
-    mat.blending = THREE.AdditiveBlending;
-    mat.depthWrite = false;
-    mat.side = side;
-    mesh.scale.setScalar(scaleFrom);
-    mesh.position.copy(position);
     mesh.rotation.set(0, 0, 0);
     mesh.quaternion.set(0, 0, 0, 1);
     mesh.visible = true;
   } else {
-    const material = new THREE.MeshBasicMaterial({
-      color,
-      transparent: true,
-      opacity: 1.0,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side,
-    });
     mesh = new THREE.Mesh(_getSharedGeometry(shape), material);
-    mesh.position.copy(position);
-    mesh.scale.setScalar(scaleFrom);
   }
+  mesh.position.copy(position);
+  mesh.scale.setScalar(scaleFrom);
   let rawExp = NaN;
   try {
     rawExp = Number(globalThis.window?.liveScene3d?.renderer?.toneMappingExposure);
@@ -732,10 +712,8 @@ function _acquireBurstMesh(shape, parent, position, scaleFrom, color, side) {
     mesh.layers.enable(_resolveFxGlowLayer());
   }
   mesh.renderOrder = 950;
-  // `?burstFx`: patch once per pooled material (constant per shape → one
-  // program per shape), then set this burst's look + seed (uniforms only).
+  // Look and seed are per-cue uniforms on the prepared shape material.
   if (burstFxEnabled()) {
-    applyBurstFxMaterial(mesh.material, shape, (x, y, z, w) => new THREE.Vector4(x, y, z, w));
     _burstSeedN = (_burstSeedN + 1) | 0;
     setBurstLook(mesh.material, _currentBurstLook, (_burstSeedN * 0.6180339887) % 1);
     setBurstAge(mesh.material, 0);
@@ -1015,7 +993,7 @@ function _spawnBurst(parent, position, scaleFrom, scaleTo, color, durationMs, mo
   // + material come from / return to the shape pool. depthWrite:false
   // (set in _acquireBurstMesh) means we don't occlude later geometry.
   const mesh = _acquireBurstMesh(
-    _BURST_SHAPE.SPHERE, parent, position, scaleFrom, color, THREE.FrontSide,
+    _BURST_SHAPE.SPHERE, parent, position, scaleFrom, color,
   );
   mesh.name = "playEffectBurst";
 
@@ -1084,7 +1062,7 @@ function _spawnRingBurst(
   // the shared material uses DoubleSide for visibility at any camera
   // angle to the torus's XY plane.
   const mesh = _acquireBurstMesh(
-    _BURST_SHAPE.RING, parent, position, scaleFrom, color, THREE.DoubleSide,
+    _BURST_SHAPE.RING, parent, position, scaleFrom, color,
   );
   mesh.name = "playEffectRing";
 
@@ -1135,7 +1113,7 @@ function _spawnCubeBurst(
   // RP6 (2026-06-08): pooled box (1×1×1, 12 tris). Scale-driven sizing
   // matches the other burst helpers' invariants.
   const mesh = _acquireBurstMesh(
-    _BURST_SHAPE.CUBE, parent, position, scaleFrom, color, THREE.FrontSide,
+    _BURST_SHAPE.CUBE, parent, position, scaleFrom, color,
   );
   mesh.name = "playEffectCube";
 
@@ -3947,25 +3925,28 @@ function _runPlaceholderDispatch(targetGuid, scriptId) {
         return;
       }
 
-      // Shield family (0x2B-0x38) — defensive buff. Blue `0x4080ff` is
-      // the universal "ward / protection / barrier" color (sky blue =
-      // defensive in fantasy convention; matches Three.js demos of
-      // shield bubble effects). Uses TorusGeometry instead of a sphere
-      // for clear visual distinction from damage/heal bursts — this
-      // pops as a ring around the defended entity. Rotates 360° over
-      // 600ms for added visual interest.
-      if (_SHIELD_IDS.has(scriptId)) {
+      // Matching hues prevent a flash of a different colour when the
+      // scripted particles arrive. Gains expand and losses contract.
+      const cue = _colorCues.get(scriptId);
+      if (cue) {
         if (!placement) {
           // eslint-disable-next-line no-console
           console.debug(
-            `[play-effect-vfx] Shield target 0x${targetGuid.toString(16)} not in entityMap — skipping ring`,
+            `[play-effect-vfx] ${cue.family} target 0x${targetGuid.toString(16)} not in entityMap — skipping burst`,
           );
           return;
         }
-        _spawnRingBurst(
-          placement.parent, placement.position,
-          1.0, 1.5, 0x4080ff, 600, Math.PI * 2,
-        );
+        const { family, down, color } = cue;
+        const { parent, position } = placement;
+        if (family === "Shield") {
+          _spawnRingBurst(parent, position, down ? 1.5 : 1, down ? 1 : 1.5, color, 600, Math.PI * 2);
+        } else if (family === "Skill") {
+          _spawnCubeBurst(parent, position, down ? 0.4 : 0.1, down ? 0.1 : 0.4, color, 400);
+        } else if (family === "Attrib") {
+          _spawnBurst(parent, position, down ? 0.5 : 0.15, down ? 0.15 : 0.5, color, 400);
+        } else {
+          _spawnBurst(parent, position, down ? 0.4 : 0.1, down ? 0.1 : 0.4, color, 300);
+        }
         return;
       }
 
@@ -4006,102 +3987,6 @@ function _runPlaceholderDispatch(targetGuid, scriptId) {
       // ---------------------------------------------------------------
       // Phase 47 (Wave 15) — extended family coverage continued.
       // ---------------------------------------------------------------
-
-      // AttribUp (0x06,0x08,0x0A,0x0C,0x0E,0x10) — attribute buff. Green-
-      // yellow `0xc8ff44` sphere; positive stat-change cue. 400ms reads
-      // as "your stat went up" — long enough to register but doesn't
-      // linger when multiple buffs land in rapid succession.
-      if (_ATTRIB_UP_IDS.has(scriptId)) {
-        if (!placement) {
-          // eslint-disable-next-line no-console
-          console.debug(
-            `[play-effect-vfx] AttribUp target 0x${targetGuid.toString(16)} not in entityMap — skipping burst`,
-          );
-          return;
-        }
-        _spawnBurst(placement.parent, placement.position, 0.15, 0.5, 0xc8ff44, 400);
-        return;
-      }
-
-      // AttribDown (0x07,0x09,0x0B,0x0D,0x0F,0x11) — attribute debuff.
-      // Red-orange `0xff6633` sphere (distinct from Splatter/HealthDown
-      // so the player learns three distinct red cues: bright = hit,
-      // dim = HP loss, orange = stat debuff).
-      if (_ATTRIB_DOWN_IDS.has(scriptId)) {
-        if (!placement) {
-          // eslint-disable-next-line no-console
-          console.debug(
-            `[play-effect-vfx] AttribDown target 0x${targetGuid.toString(16)} not in entityMap — skipping burst`,
-          );
-          return;
-        }
-        _spawnBurst(placement.parent, placement.position, 0.15, 0.5, 0xff6633, 400);
-        return;
-      }
-
-      // SkillUp (0x12,0x14,0x16,0x18,0x1A,0x1C) — skill buff. Same
-      // green-yellow palette as AttribUp but via the cube helper for
-      // geometric distinction (attribute = sphere, skill = cube).
-      if (_SKILL_UP_IDS.has(scriptId)) {
-        if (!placement) {
-          // eslint-disable-next-line no-console
-          console.debug(
-            `[play-effect-vfx] SkillUp target 0x${targetGuid.toString(16)} not in entityMap — skipping burst`,
-          );
-          return;
-        }
-        _spawnCubeBurst(placement.parent, placement.position, 0.1, 0.4, 0xc8ff44, 400);
-        return;
-      }
-
-      // SkillDown (0x13,0x15,0x17,0x19,0x1B,0x1D,0x1E,0xA9) — skill
-      // debuff. Red-orange cube. 0x1E = SkillDownBlack (the 7th color
-      // unique to Down direction); 0xA9 = SkillDownVoid (Void-cluster
-      // late-addition; gameplay-equivalent to a normal skill debuff).
-      if (_SKILL_DOWN_IDS.has(scriptId)) {
-        if (!placement) {
-          // eslint-disable-next-line no-console
-          console.debug(
-            `[play-effect-vfx] SkillDown target 0x${targetGuid.toString(16)} not in entityMap — skipping burst`,
-          );
-          return;
-        }
-        _spawnCubeBurst(placement.parent, placement.position, 0.1, 0.4, 0xff6633, 400);
-        return;
-      }
-
-      // EnchantUp (0x39-0x43 cycle + 0x8B Grey + 0x8E White) — enchant
-      // applied. Gold `0xffd966` brief flash (300ms; magical-aura
-      // convention — gold pulses around an entity gaining a spell
-      // effect). Smaller scale than Attrib/Skill since enchants land
-      // frequently in combat (every spell cast on you).
-      if (_ENCHANT_UP_IDS.has(scriptId)) {
-        if (!placement) {
-          // eslint-disable-next-line no-console
-          console.debug(
-            `[play-effect-vfx] EnchantUp target 0x${targetGuid.toString(16)} not in entityMap — skipping burst`,
-          );
-          return;
-        }
-        _spawnBurst(placement.parent, placement.position, 0.1, 0.4, 0xffd966, 300);
-        return;
-      }
-
-      // EnchantDown (0x3A-0x44 cycle + 0x8C Grey + 0x8F White) — enchant
-      // expired/dispelled. Muted purple `0x9966dd` — visually contrasts
-      // with EnchantUp's gold so the two read as opposite events at a
-      // glance.
-      if (_ENCHANT_DOWN_IDS.has(scriptId)) {
-        if (!placement) {
-          // eslint-disable-next-line no-console
-          console.debug(
-            `[play-effect-vfx] EnchantDown target 0x${targetGuid.toString(16)} not in entityMap — skipping burst`,
-          );
-          return;
-        }
-        _spawnBurst(placement.parent, placement.position, 0.1, 0.4, 0x9966dd, 300);
-        return;
-      }
 
       // Hide (0x74) — stealth engaged. Gray `0x666666` sphere fades-IN
       // (scaleFrom > scaleTo so the visual shrinks/dissolves as the
@@ -4311,13 +4196,13 @@ function _runPlaceholderDispatch(targetGuid, scriptId) {
           return;
         }
         let color = 0xffffff;
-        if (scriptId === PLAY_SCRIPT.SpecialStateRed) color = 0xff4444;
-        else if (scriptId === PLAY_SCRIPT.SpecialStateOrange) color = 0xff9933;
-        else if (scriptId === PLAY_SCRIPT.SpecialStateYellow) color = 0xffee44;
-        else if (scriptId === PLAY_SCRIPT.SpecialStateGreen) color = 0x66ee66;
-        else if (scriptId === PLAY_SCRIPT.SpecialStateBlue) color = 0x6688ff;
-        else if (scriptId === PLAY_SCRIPT.SpecialStatePurple) color = 0xbb66ff;
-        else if (scriptId === PLAY_SCRIPT.SpecialStateWhite) color = 0xeeeeee;
+        if (scriptId === PLAY_SCRIPT.SpecialStateRed) color = _CUE_HUE.Red;
+        else if (scriptId === PLAY_SCRIPT.SpecialStateOrange) color = _CUE_HUE.Orange;
+        else if (scriptId === PLAY_SCRIPT.SpecialStateYellow) color = _CUE_HUE.Yellow;
+        else if (scriptId === PLAY_SCRIPT.SpecialStateGreen) color = _CUE_HUE.Green;
+        else if (scriptId === PLAY_SCRIPT.SpecialStateBlue) color = _CUE_HUE.Blue;
+        else if (scriptId === PLAY_SCRIPT.SpecialStatePurple) color = _CUE_HUE.Purple;
+        else if (scriptId === PLAY_SCRIPT.SpecialStateWhite) color = _CUE_HUE.White;
         else if (scriptId === PLAY_SCRIPT.SpecialStateBlack) color = 0x222222;
         _spawnBurst(placement.parent, placement.position, 0.1, 0.4, color, 250);
         return;

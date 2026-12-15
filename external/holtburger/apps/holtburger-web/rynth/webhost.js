@@ -2442,6 +2442,20 @@ export class RynthWebHost {
     return v ? v.statValue : null;
   }
 
+  /** Only send known facts. An unreadable enchantment list and an empty one
+   * have different meanings for portals that bar players with vitae. */
+  TryGetPortalTraveller() {
+    const info = {};
+    const level = this.TryGetPlayerStats()?.level;
+    if (level > 0 && level <= 0x7fffffff) info.level = level;
+    const id = this.GetPlayerId();
+    const status = id && this.TryGetObjectIntProperty(id, 134); // PlayerKillerStatus
+    if (Number.isInteger(status) && status > 0 && status <= 0xffffffff) info.pkStatus = status;
+    const effects = this.TryGetSelfEnchantments();
+    if (effects) info.vitae = effects.some((e) => e.spellId === SPELL_ID_VITAE && e.statValue < 1);
+    return Object.keys(info).length ? info : null;
+  }
+
   // ── A7 instance-id properties ──────────────────────────────────────
   /** Generic PropertyInstanceId read (PetOwner 44, Wielder 3, Container 2…);
    *  `undefined` when unknown / capability absent (as the other Try*Property). */

@@ -79,6 +79,11 @@ const csm = setupCsm(scene, {
   check("makeArrayMaterial with CSM customProgramCacheKey ends with |c2", keyCsm.includes("|c2"), keyCsm);
 
   const compiledCsm = compile(matCsm);
+  check("the deepest seam retains 70% of indirect light at default AO",
+    compiledCsm.uniforms.uStatCreviceAo?.value === 0.3 &&
+    compiledCsm.fragmentShader.includes("ambientOcclusion = 1.0 - uStatCreviceAo * _statCavity"));
+  check("cavity falloff is defined in GLSL and reaches zero on flat layers",
+    compiledCsm.fragmentShader.includes("_statCavity = 1.0 - smoothstep( 0.0, 0.4, _statNraTexel.a )"));
   check(
     "makeArrayMaterial with CSM binds uCsmShadowMap0 uniform by reference",
     compiledCsm.uniforms.uCsmShadowMap0 === csm.uniforms.uCsmShadowMap0

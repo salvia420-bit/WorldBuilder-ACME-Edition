@@ -11,10 +11,12 @@
 //
 //   shell/app-<hash8>.js              main app (the inline module script's graph)
 //   shell/bake_worker-<hash8>.js         \
-//   shell/net_worker-<hash8>.js           | the 5 read-verified
+//   shell/net_worker-<hash8>.js           | the 7 read-verified
 //   shell/texture_worker-<hash8>.js       | `new Worker(new URL(...))` entries
 //   shell/keepalive_worker-<hash8>.js     |
-//   shell/shard_fetch_worker-<hash8>.js  /
+//   shell/shard_fetch_worker-<hash8>.js   |
+//   shell/map-relief-worker-<hash8>.js    |
+//   shell/warehouse_route_worker-<hash8>.js /
 //   shell/*.js.map                    external source maps (not on the boot path)
 //
 // plus a loader page `index-bundled.html` (index.html with the inline module
@@ -48,7 +50,7 @@
 //      "./statics.js?v=phase7-par" as DISTINCT module instances (both exist on
 //      HEAD: statics.js, buildings.js, scene3d/index.js); the bundle collapses
 //      each pair to one instance, as any bundler must (see task-T11-report).
-//   2. the 5 worker `new URL("./x.js", import.meta.url)` sites become
+//   2. the worker `new URL("./x.js", import.meta.url)` sites become
 //      placeholders substituted post-bundle with the hashed sibling filenames.
 //   3. remaining scene3d `new URL("./X", import.meta.url)` asset bases (e.g.
 //      "./assets/moons/", "./transcoder/") are re-based to "../scene3d/X" —
@@ -104,6 +106,8 @@ export const WORKER_ENTRIES = Object.freeze({
   texture_worker: "scene3d/texture_worker.js",
   keepalive_worker: "scene3d/keepalive_worker.js",
   shard_fetch_worker: "scene3d/shard_fetch_worker.js",
+  "map-relief-worker": "plugins/map-relief-worker.js",
+  warehouse_route_worker: "scene3d/vehicle/warehouse_route_worker.js",
 });
 
 const BUNDLED_DIRS = ["scene3d", "plugins", "ui", "rynth", "app"];
@@ -246,10 +250,11 @@ export function stripQueryFromRelativeImports(text) {
     .replace(/(\bimport\s*\(\s*)(["'])([^"']+)\2/g, (a, p, q, s) => `${p}${q}${fix(s)}${q}`);
 }
 
-/** scene3d-only: placeholder the worker URL sites. */
-function placeholderWorkerUrls(text) {
+/** Substitute a worker URL only in the directory containing its entry. */
+function placeholderWorkerUrls(text, relDir) {
   let out = text;
-  for (const name of Object.keys(WORKER_ENTRIES)) {
+  for (const [name, entry] of Object.entries(WORKER_ENTRIES)) {
+    if (path.dirname(path.normalize(entry)) !== relDir) continue;
     out = out.replace(
       new RegExp(
         `new URL\\(\\s*(["'])\\./${name}\\.js\\1\\s*,\\s*import\\.meta\\.url\\s*\\)`,
@@ -307,7 +312,7 @@ function stageTree(appRoot, stageSrc) {
       const rel = path.relative(appRoot, file);
       let text = fs.readFileSync(file, "utf8");
       text = stripQueryFromRelativeImports(text);
-      if (rel.startsWith("scene3d" + path.sep)) text = placeholderWorkerUrls(text);
+      text = placeholderWorkerUrls(text, path.dirname(rel));
       text = rebaseImportMetaUrls(text, path.dirname(rel));
       const dest = path.join(stageSrc, rel);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -367,7 +372,8 @@ export function buildShell(opts = {}) {
 
   const { bin, version } = resolveEsbuild();
   const html = fs.readFileSync(path.join(appRoot, "index.html"), "utf8");
-  const externals = [...extractImportmapExternals(html), "../pkg/*", "./pkg/*"];
+  const exrEntry = "vendor/three/examples/jsm/loaders/EXRLoader.js";
+  const externals = [...extractImportmapExternals(html), "../pkg/*", "./pkg/*", "../" + exrEntry];
   const workerSites = assertWorkerCoverage(appRoot);
 
   // -- stage ----------------------------------------------------------------
@@ -413,15 +419,30 @@ export function buildShell(opts = {}) {
   const meta = JSON.parse(fs.readFileSync(path.join(stage, "meta.json"), "utf8"));
 
   // -- metafile guards: worker graphs must stay importmap-free --------------
+  // Keep the EXR decoder lazy. Both scene3d/ and shell/ are siblings of
+  // vendor/. A worker cannot resolve the page's bare "three" import.
+  const exrMeta = path.join(stage, "exr-meta.json");
+  const exrCheck = spawnSync(bin, [
+    exrEntry, "--bundle", "--platform=browser", "--format=esm", "--packages=external",
+    `--metafile=${exrMeta}`, `--outfile=${path.join(stage, "exr-check.js")}`,
+  ], { cwd: appRoot, encoding: "utf8" });
+  if (exrCheck.status !== 0) throw new Error(`EXR worker dependency check failed: ${exrCheck.stderr}`);
+  const exrGraph = JSON.parse(fs.readFileSync(exrMeta, "utf8"));
+  for (const [file, input] of Object.entries(exrGraph.inputs)) {
+    if (!file.startsWith("vendor/three/") || input.imports.some(i => i.external)) {
+      throw new Error(`EXR worker dependency must use local Three.js files: ${file}`);
+    }
+  }
   const outKey = (n) => Object.keys(meta.outputs).find((k) => k.endsWith(`/${n}.js`) || k === `${n}.js`);
   for (const name of Object.keys(WORKER_ENTRIES)) {
     const o = meta.outputs[outKey(name)];
     const bad = (o.imports || []).filter(
-      (i) => i.kind !== "sourcemap" && !i.path.startsWith("../pkg/") && !i.path.startsWith("./pkg/"),
+      (i) => i.kind !== "sourcemap" && !i.path.startsWith("../pkg/") && !i.path.startsWith("./pkg/") &&
+        !(name === "texture_worker" && i.kind === "dynamic-import" && i.path === "../" + exrEntry),
     );
     if (bad.length) {
       throw new Error(
-        `worker bundle ${name} has non-pkg external imports ${JSON.stringify(bad)} — ` +
+        `worker bundle ${name} has unverified external imports ${JSON.stringify(bad)} — ` +
           `workers cannot use the document importmap; this would break at runtime.`,
       );
     }
@@ -501,6 +522,7 @@ export function buildShell(opts = {}) {
     addInput(k);
   }
   for (const k of registry.sources) addInput(k);
+  for (const k of Object.keys(exrGraph.inputs)) addInput(k);
   const manifest = {
     schema: "hb-shell-manifest-v1",
     tool: { name: "esbuild", version },

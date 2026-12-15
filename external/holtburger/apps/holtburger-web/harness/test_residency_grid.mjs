@@ -49,6 +49,7 @@ import {
   slotGridEnabled,
   SlotGrid,
   GridResidencyAdapter,
+  recordWasmUsage,
   PressureLadder,
   SLOT_STATE,
   W_T,
@@ -661,6 +662,35 @@ await (async () => {
 // ---------------------------------------------------------------------------
 console.log("PART 9: ladder");
 {
+  const reserved = {}, used = {};
+  const report = (id, memoryBytes, allocLive) =>
+    recordWasmUsage(reserved, used, id, JSON.stringify({ memoryBytes, allocLive }));
+  const mb = 1024 * 1024;
+  report("main", 450 * mb, 370 * mb);
+  report("worker", 160 * mb, 110 * mb);
+  report("net", 12 * mb); // older worker
+  const ladder = new PressureLadder({
+    sample: () => ({ wasmBytes: used.main + used.worker + used.net }),
+  });
+  const step = LADDER_RUNG_DWELL_MS;
+  for (let i = 0; i < 4; i++) ladder.tick(i * step);
+  check(ladder.rung === 4, "all three instances count, with full bytes from a legacy worker");
+  recordWasmUsage(reserved, used, "worker", "{");
+  recordWasmUsage(reserved, used, "net", null);
+  check(used.worker === 110 * mb && used.net === 12 * mb, "a failed poll does not clear a live sample");
+  report("main", 450 * mb, 240 * mb);
+  for (let i = 4; i < 8; i++) ladder.tick(i * step);
+  check(ladder.rung === 0 && reserved.main === 450 * mb && used.main === 240 * mb,
+    "frees allow reverse release while the linear high water mark stays visible");
+  for (const bad of [-1, 501, "50", null, 7.5]) {
+    report("main", 500, bad);
+    check(used.main === 500, "invalid live data falls back to reserved bytes");
+  }
+  report("main", 500, 0);
+  check(used.main === 0, "zero live bytes is a valid sample");
+}
+
+{
   const c = mockClock(0);
   const sample = { heapBytes: 0, wasmBytes: 0, contextLoss: false };
   const rungLog = [];
@@ -769,14 +799,36 @@ await (async () => {
     f.adapter.tickSealedDrain();
   }
   check(f.grid.counts().parked > 0, "sealed drain parks the outdoor set");
+  const roomTile = tileOfLb(100, 100);
+  check(f.grid.stateOf(roomTile) === "LIVE" && f.lru.live.has(keepLb),
+    "the occupied dungeon's room geometry and in-flight build stay live");
+  check(f.grid.counts().live === 1, "only the occupied tile stays live");
   check(f.grid.audit().ok === true, "frozen-window PARKED is audit-legal");
   // Pressure R1–R3 never sheds the core, even aged.
   f.clock.advance(PARK_FLOOR_MS + 1000);
   for (let i = 0; i < 100; i += 1) f.adapter.tickPressure(false);
   const coreStillParked = [...f.adapter.sealedCore].every((t) => f.grid.stateOf(t) === "PARKED");
   check(coreStillParked, "R1–R3 pressure never sheds the sealed core");
+  const calls = f.feedCalls.length;
+  const neighbour = lbKeyFromXY(102, 100);
+  f.adapter.sealedEnter(neighbour);
+  f.adapter.tickSealedDrain();
+  check(f.lru.live.has(neighbour) && f.grid.stateOf(roomTile) === "PARKED",
+    "direct dungeon hop adopts a parked neighbour and parks the old interior");
+  f.adapter.sealedEnter(keepLb);
+  f.adapter.tickSealedDrain();
+  check(f.lru.live.has(keepLb) && f.feedCalls.length === calls,
+    "returning to a sealed room needs no outdoor feeds");
+  const remote = tileOfLb(200, 200);
+  f.grid.setState(remote, SLOT_STATE.STAGED);
+  f.grid.setState(remote, SLOT_STATE.LIVE);
+  f.grid.setState(remote, SLOT_STATE.PARKED);
+  f.adapter.sealedEnter(lbKeyFromXY(200, 200));
+  f.adapter.tickSealedDrain();
+  check(f.grid.stateOf(remote) === "LIVE", "a parked dungeon outside the frozen window can be visited");
   // Exit: unfreeze + re-seed re-adopts the core.
   f.adapter.sealedExit();
+  check(f.grid.stateOf(remote) === "PARKED", "leaving the remote dungeon returns its borrowed tile");
   check(f.grid.frozen === false, "unfrozen at exit");
   f.grid.anchor = null; // the wiring's re-seed trigger
   const res = f.grid.update(100, 100);
@@ -784,6 +836,7 @@ await (async () => {
   const core = tileOfLb(100, 100);
   check(f.grid.stateOf(core) === "LIVE", "core tile re-adopted LIVE at exit");
   check(f.adapter.getStats().reAdopts > 0, "exit re-adopts counted");
+  check(f.grid.getStats().slotDesyncs === 0, "direct sealed hops use legal slot transitions");
 })();
 
 // ---------------------------------------------------------------------------

@@ -708,6 +708,42 @@ if (!haveDat) {
 }
 
 // ---------------------------------------------------------------------------
+console.log("\n-- F8b. scatter cell height bounds --");
+{
+  const oracle = createTerrainOracle();
+  const field = createTerrainFieldGpu({ oracle });
+  const x = HX * 192, y = HY * 192;
+  const codes = new Uint8Array(81).fill(17);
+  const heights = new Float32Array(81).fill(6);
+  codes[10] = 29;
+  heights[10] = 18;
+  heights[1] = 24; // Higher non-grass corner still affects every blade in this cell.
+  heights[80] = 500;
+  noteLb(oracle, { lbX: HX, lbY: HY, codes, heights });
+  const scratch = {};
+  const query = (a,b,c,d) => field.heightRangeForCodes(x+a, y+b, x+c, y+d, 1 << 29, scratch);
+  check("no field before a sync", query(1, 1, 2, 2) === null);
+  field.update(x+12, y+12);
+  check("one matching corner keeps both triangles without the distant peak",
+    query(5, 5, 1, 1) === scratch && scratch.min === 6 && scratch.max === 24);
+  check("a patch with four water corners is skipped", query(51, 51, 185, 185) === null);
+  check("GPU rounding across the grid line keeps the adjacent grass cell",
+    query(48.001, 12, 49, 14)?.max === 18 && query(48.25, 12, 49, 14) === null);
+  check("a rectangle spanning the block still ignores unrelated high cells",
+    query(0, 0, 192, 192)?.max === 24);
+  const west = { lbX: HX - 1, lbY: HY, codes: new Uint8Array(81).fill(29), heights: new Float32Array(81).fill(55) };
+  noteLb(oracle, west);
+  field.update(x+12, y+12);
+  check("a seam keeps both blocks' corners", query(-1, 4, 1, 5)?.max === 55 && scratch.min === 6);
+  check("a mask may include the highest terrain code",
+    field.heightRangeForCodes(x+1,y+1,x+3,y+3,(1 << 31) | (1 << 29))?.max === 24);
+  noteLb(oracle, west, { heights: undefined });
+  field.update(x+12, y+12);
+  check("invalidated heights release the tile", query(-18, 10, -1, 18) === null);
+  field.dispose();
+  check("disposed field has no remaining cells", query(5, 5, 8, 8) === null);
+}
+
 console.log("\n-- F9. GPU objects (real three) / no THREE --");
 {
   const o = createTerrainOracle();

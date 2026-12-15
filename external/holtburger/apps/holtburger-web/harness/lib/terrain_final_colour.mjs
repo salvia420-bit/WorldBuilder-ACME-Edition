@@ -48,7 +48,12 @@ export function checkTerrainFinalColour(frag) {
   if (!withoutComments.startsWith(TERRAIN_LIT_STMT)) {
     return { ok: false, why: `terrainLit statement drifted: ${JSON.stringify(flat.slice(0, 200))}`, finalBlock };
   }
-  if (!withoutComments.endsWith(FINAL_FRAGCOLOR_STMT)) {
+  // The optional water pass carries its mask in alpha after the fogged
+  // colour write. Allow only this guarded suffix. Keep the colour, bake
+  // return and write count checks identical with and without the mask.
+  const marker = "#ifdef HB_TERRAIN_WATER_PASS fragColor.a = waterMarker; #endif";
+  if (!withoutComments.endsWith(FINAL_FRAGCOLOR_STMT) &&
+      !withoutComments.endsWith(`${FINAL_FRAGCOLOR_STMT} ${marker}`)) {
     return { ok: false, why: `final fragColor statement drifted: ${JSON.stringify(flat.slice(-160))}`, finalBlock };
   }
   const writes = (frag.match(/fragColor = vec4\(/g) || []).length;

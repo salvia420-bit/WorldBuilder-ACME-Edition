@@ -40,6 +40,7 @@ import { createTerrainOracle } from '../terrain_oracle.js';
 import { ensureOracle, terrainVfxOracle } from '../terrain_vfx.js';
 import { viewerIndoorOr } from '../viewer_cell.js';
 import { nightFactorFromAuthoredPitch } from '../night_ramp.js';
+import { freeSkyObjectStates, SKY_OBJECT_FREE_ENABLED } from '../sky_object_free.js';
 
 const BIOME_GRID_N = 5;
 const BIOME_SPAN_M = 64.0;
@@ -277,10 +278,9 @@ export class WeatherSystem {
   }
 
   _syncStandaloneSkyState(s3d, handle, weatherOff = false) {
-    // When CloudOverlay is active, CloudVolume.tick already feeds DayGroup + SkyObject
-    // scans into weather_state.js. When volumetric clouds are disabled (e.g. low/mid
-    // presets or ?clouds=off), sync DayGroup + SkyObject weather directly here!
-    if (s3d?.cloudOverlay?.volume) return;
+    // loop.js tickWeatherState drives the live scene with or without clouds.
+    // Standalone consumers without a sky controller own any wrappers they fetch.
+    if (s3d?.skyLightingController?._lastState || s3d?.cloudOverlay?.volume) return;
     if (!handle || typeof handle.getSkyState !== 'function') return;
     let skyState = null;
     try {
@@ -289,20 +289,26 @@ export class WeatherSystem {
       return;
     }
     if (!skyState) return;
-    let rawObjects = skyState.skyObjects;
-    if (!Array.isArray(rawObjects) && typeof handle.getSkyObjectStates === 'function') {
-      try { rawObjects = handle.getSkyObjectStates(); } catch (_) {}
-    }
-    const skyObjects = weatherOff ? dropWeatherSkyObjects(rawObjects) : rawObjects;
-    const scan = scanWeatherSkyObjects(skyObjects);
-    const dgIdx = Number.isFinite(skyState.dayGroupIndex) ? skyState.dayGroupIndex : null;
-    const dgKey = `${dgIdx ?? ''}:${skyState.dayGroupName ?? ''}`;
-    const isStorm = weatherOff ? false : !!scan.is_storm;
-    if (dgKey !== this._lastDayGroupKey || isStorm !== this._lastStormScan) {
-      this._lastDayGroupKey = dgKey;
-      this._lastStormScan = isStorm;
-      const profile = weatherForState(skyState, dgIdx, skyObjects);
-      updateFromDayGroup(weatherOff ? { ...profile, is_storm: false } : profile);
+    let fetched = null;
+    try {
+      let rawObjects = skyState.skyObjects;
+      if (!Array.isArray(rawObjects) && typeof handle.getSkyObjectStates === 'function') {
+        try { fetched = rawObjects = handle.getSkyObjectStates(); } catch (_) {}
+      }
+      const skyObjects = weatherOff ? dropWeatherSkyObjects(rawObjects) : rawObjects;
+      const scan = scanWeatherSkyObjects(skyObjects);
+      const dgIdx = Number.isFinite(skyState.dayGroupIndex) ? skyState.dayGroupIndex : null;
+      const dgKey = `${dgIdx ?? ''}:${skyState.dayGroupName ?? ''}`;
+      const isStorm = weatherOff ? false : !!scan.is_storm;
+      if (dgKey !== this._lastDayGroupKey || isStorm !== this._lastStormScan) {
+        this._lastDayGroupKey = dgKey;
+        this._lastStormScan = isStorm;
+        const profile = weatherForState(skyState, dgIdx, skyObjects);
+        updateFromDayGroup(weatherOff ? { ...profile, is_storm: false } : profile);
+      }
+    } finally {
+      if (SKY_OBJECT_FREE_ENABLED) freeSkyObjectStates(fetched);
+      skyState.free?.();
     }
   }
 
@@ -313,8 +319,9 @@ export class WeatherSystem {
 
     const skyState = s3d?.skyLightingController?._lastState;
     let night = 0;
-    if (skyState && Number.isFinite(skyState.sunPitchDeg)) {
-      night = nightFactorFromAuthoredPitch(skyState.sunPitchDeg);
+    const pitch = skyState?.dirPitch ?? skyState?.sunPitchDeg;
+    if (Number.isFinite(pitch)) {
+      night = nightFactorFromAuthoredPitch(pitch);
     } else if (Number.isFinite(s3d?.skyDome?._lastSunPitchDeg)) {
       night = nightFactorFromAuthoredPitch(s3d.skyDome._lastSunPitchDeg);
     }

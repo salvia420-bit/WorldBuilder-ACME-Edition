@@ -69,6 +69,8 @@ const DEFAULT_SUN_POS = { x: 60, y: 80, z: 30 };
 // boost, dungeon corridors would crush to near-black.
 const AMBIENT_INTENSITY_OUTDOOR = 0.5;
 const AMBIENT_INTENSITY_INDOOR = 0.7;
+// From the 0.35 IBL baseline up to 1.4 in the darkest caves.
+const MAX_DUNGEON_LIGHT_BOOST = 1.05;
 
 // Warm tint on the ambient — matches AC's pre-lit terrain textures
 // which carry a faintly warm bias. 0xfff0e0 is roughly Kelvin ~5500K
@@ -410,15 +412,8 @@ export function setupSceneLighting(scene, opts = {}) {
   const csmEnabled = !!csm || midPromoteCsm;
   if (castShadow && !csmEnabled) {
     sun.castShadow = true;
-    // Visual-fidelity Phase 0.1 — shadow camera frustum sized so its
-    // half-extent equals `sceneSize`. At the default sceneSize=600,
-    // the frustum is a 1200 m square (sceneSize each direction from
-    // the centre); per-frame `updateShadowCameraTarget` recentres
-    // that box on the player so the 3x3 LB ring (~576 m square)
-    // stays well inside. Texel size at 2048^2 / 1200 m ≈ 0.59 m,
-    // which renders building-scale shadows cleanly; sub-meter detail
-    // (NPC armour creases) blurs but never disappears. Phase 3.3
-    // swaps this for CSM if shadow resolution becomes a complaint.
+    // The standalone viewer controls the extent. Gameplay uses a
+    // 256 m square for the single map on both lighting paths.
     const halfSize = sceneSize;
     const shadowCam = sun.shadow.camera;
     shadowCam.left = -halfSize;
@@ -429,7 +424,7 @@ export function setupSceneLighting(scene, opts = {}) {
     shadowCam.far = sceneSize * 4;
     shadowCam.updateProjectionMatrix();
     sun.shadow.mapSize.set(2048, 2048);
-    sun.shadow.bias = -0.0005;
+    sun.shadow.bias = -0.00008;
     // Soft-shadow bleed reduction — PCFSoftShadowMap reads radius=4
     // texels by default; nudging the normalBias keeps the shadow
     // tight against the caster's silhouette so building corners don't
@@ -516,6 +511,7 @@ export function setupSceneLighting(scene, opts = {}) {
   }
 
   function dispose() {
+    bundle.singleShadow?.dummy.dispose();
     if (sun.shadow && sun.shadow.map && typeof sun.shadow.map.dispose === "function") {
       sun.shadow.map.dispose();
     }
@@ -538,80 +534,151 @@ export function setupSceneLighting(scene, opts = {}) {
   }
 
   const bundle = { sun, ambient, hemisphere, lightsGroup, csmState, lightPool, dispose };
+  if (sun.castShadow && !csmState) bundle.singleShadow = makeSingleShadow(sun);
+  if (typeof opts.getDungeonLightPercent === "function") {
+    bundle.getDungeonLightPercent = opts.getDungeonLightPercent;
+  }
   return bundle;
 }
 
 /**
- * Visual-fidelity Phase 0.1 — recentre the directional light's shadow
- * camera frustum on a follow point each frame. The orthographic
- * shadow frustum is configured with extent `[-sceneSize, +sceneSize]`
- * in each axis, so a fixed target at world origin would lose any
- * caster more than `sceneSize` metres away from origin. Holtburg's
- * LB is at AC world (0xA9 * 192, 0xB4 * 192) ≈ (32,448, 34,560) — vastly
- * outside the default frustum. Recentring the sun's `target` on the
- * player's three.js-world position keeps the frustum tracking
- * wherever the player goes.
- *
- * The sun's `position` is also translated by the same delta so the
- * light direction stays constant (translating both the source and the
- * target by the same vector preserves the direction unit vector). For
- * an orthographic shadow camera, only the direction matters for
- * shadow projection; preserving direction means shadow angles match
- * across the world.
- *
- * @param {{sun: THREE.DirectionalLight}} lighting - the bundle from
- *   setupSceneLighting. Caller is responsible for ensuring `sun
- *   .castShadow === true` before calling.
- * @param {{x: number, y: number, z: number} | null | undefined} targetThreePos -
- *   the recenter point in three.js world space (Y-up). The sun's
- *   target moves to (x, 0, z) ignoring the input y — we keep the
- *   target at ground level so the shadow frustum's near/far slice
- *   is always anchored on the terrain plane.
- * @returns {boolean} RP5 — true when the shadow frustum actually moved
- *   this call (the texel-snapped target changed), false when it was
- *   already at the snapped position. The single-shadow static-scene
- *   raster gate consumes this as its "camera moved → re-raster" signal.
+ * Centre the fixed-direction light on the player (three.js world space).
+ * The old target at y=0 put high terrain behind the light. Preserve the
+ * direction, leave depth for nearby hills and snap the projection, just
+ * as we do with the atmospheric sun. Return whether to redraw the map.
  */
 export function updateShadowCameraTarget(lighting, targetThreePos) {
-  if (!lighting || !targetThreePos) return false;
-  const sun = lighting.sun;
-  if (!sun || !sun.castShadow) return false;
-  const target = sun.target;
-  if (!target) return false;
-  // Cache the original light direction (computed lazily once; the
-  // sun's initial position vs. its target.position is the direction
-  // vector we want to preserve as the target slides under the player).
+  const sun = lighting?.sun;
+  if (!sun?.castShadow || !targetThreePos || !sun.target) return false;
+  const { x, y, z } = targetThreePos;
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
   if (!lighting._shadowSunDir) {
-    const dx = sun.position.x - target.position.x;
-    const dy = sun.position.y - target.position.y;
-    const dz = sun.position.z - target.position.z;
-    lighting._shadowSunDir = { x: dx, y: dy, z: dz };
+    const offset = new THREE.Vector3().subVectors(sun.position, sun.target.position);
+    if (!offset.lengthSq()) return false;
+    if (offset.lengthSq() < 400 * 400) offset.setLength(400);
+    lighting._shadowSunDir = offset;
   }
-  const tx = targetThreePos.x;
-  const tz = targetThreePos.z;
-  // Snap the target to texel-aligned increments to reduce shimmer as
-  // the player walks. PCF reads ±2 texels; an integer-texel-rounded
-  // target keeps the depth lookup stable frame-to-frame. Texel size
-  // is (frustum width) / mapSize.
-  const frustumW = sun.shadow.camera.right - sun.shadow.camera.left;
-  const mapW = sun.shadow.mapSize.x || 2048;
-  const texelM = frustumW / mapW;
-  const snapTx = Math.round(tx / texelM) * texelM;
-  const snapTz = Math.round(tz / texelM) * texelM;
-  if (target.position.x !== snapTx || target.position.z !== snapTz) {
-    target.position.set(snapTx, 0, snapTz);
-    // Translate the sun source by the same delta so the direction
-    // stays fixed. Re-anchor by re-applying the cached dir to the
-    // (new) target.
-    const dir = lighting._shadowSunDir;
-    sun.position.set(snapTx + dir.x, dir.y, snapTz + dir.z);
-    // three.js needs `target.updateMatrixWorld` so the shadow camera
-    // re-derives its view matrix this frame.
-    target.updateMatrixWorld();
-    sun.shadow.camera.updateProjectionMatrix();
-    return true; // RP5 — frustum moved this frame.
+  sun.target.position.set(x, Number.isFinite(y) ? y : 0, z);
+  sun.position.copy(sun.target.position).add(lighting._shadowSunDir);
+  sun.target.updateMatrixWorld();
+  return lighting.singleShadow ? fitSingleSun(lighting.singleShadow) : true;
+}
+
+// ?shadows=on with cascades disabled. The direct sun can change during
+// boot, after the ground receivers have been created. Keep their uniform
+// objects stable across this handoff and bind only one depth comparison.
+function makeSingleShadow(sun) {
+  const dummy = new THREE.DepthTexture(1, 1);
+  dummy.compareFunction = THREE.LessEqualCompare;
+  dummy.minFilter = dummy.magFilter = THREE.LinearFilter;
+  dummy.generateMipmaps = false;
+  dummy.needsUpdate = true;
+  return {
+    sun, dummy, faded: false, dirty: true,
+    half: (sun.shadow.camera.right - sun.shadow.camera.left) * 0.5,
+    axis: new THREE.Vector3(),
+    right: new THREE.Vector3(),
+    up: new THREE.Vector3(),
+    previous: new THREE.Vector3(),
+    terrainUniforms: {
+      uCsmShadowMap0: { value: dummy },
+      uCsmMatrix0: { value: sun.shadow.matrix },
+      uCsmStrength: { value: 0 },
+      uCsmShade: { value: 0.55 },
+      uSingleShadowBias: { value: 0.0007 },
+    },
+  };
+}
+
+function useAtmosphereShadow(state, sun) {
+  // Keep the physical light's own shadow. Sharing the legacy map or
+  // camera would let retiring one light invalidate the other.
+  const sh = sun.shadow;
+  sh.mapSize.copy(state.sun.shadow.mapSize);
+  sh.normalBias = 0.05;
+  sh.bias = -0.00008;
+  state.sun = sun;
+  state.dirty = true;
+  sun.castShadow = true;
+  sh.needsUpdate = true;
+}
+
+// The atmosphere's light uses the eye position for the transmittance
+// lookup. Leave both it and the target alone. Snap the projection in
+// the shadow camera's own axes so a stationary wall stays on the same
+// texels as the eye moves, including under a slanted sun.
+function fitSingleSun(state) {
+  const { sun, axis, right, up } = state;
+  const target = sun.target.position;
+  const sh = sun.shadow;
+  const cam = sh.camera;
+  axis.subVectors(sun.position, target);
+  const distance = axis.length();
+  if (!(distance > 0) || !Number.isFinite(distance)) return false;
+  axis.multiplyScalar(1 / distance);
+  right.crossVectors(cam.up, axis);
+  if (right.lengthSq() < 1e-12) right.set(1, 0, 0);
+  else right.normalize();
+  up.crossVectors(axis, right);
+  // Static receivers are gated at 80 m. Leave room for the follow
+  // camera and nearby casters, with 12.5 cm per texel at 2048.
+  const { half } = state;
+  const texel = 2 * half / sh.mapSize.x;
+  const px = right.dot(target);
+  const py = up.dot(target);
+  const x = Math.round(px / texel);
+  const y = Math.round(py / texel);
+  const z = Math.round(axis.dot(target) / texel);
+  const dx = x * texel - px;
+  const dy = y * texel - py;
+  const near = Math.max(0.1, distance - 384);
+  const far = distance + 384;
+  if (cam.left !== dx - half || cam.bottom !== dy - half || cam.near !== near || cam.far !== far) {
+    cam.left = dx - half;
+    cam.right = dx + half;
+    cam.bottom = dy - half;
+    cam.top = dy + half;
+    cam.near = near;
+    cam.far = far;
+    cam.updateProjectionMatrix();
   }
-  return false; // RP5 — already texel-snapped; nothing moved.
+  if (state.x === x && state.y === y && state.z === z &&
+      axis.distanceToSquared(state.previous) < 1e-10) return false;
+  state.previous.copy(axis);
+  state.x = x;
+  state.y = y;
+  state.z = z;
+  return true;
+}
+
+function refreshSingleShadow(scene3d, state) {
+  const { sun, terrainUniforms: u } = state;
+  const sh = sun.shadow;
+  const depth = sh.map?.depthTexture;
+  const muted = sun.visible === false || sun.intensity <= 0 ||
+    scene3d._poolSunIndoor === true || scene3d.atmosphereLights?._indoorMute === true;
+  const pitch = _csmSunPitchDeg(scene3d);
+  const strength = Number.isFinite(pitch) ? csmSunStrength(pitch) : 1;
+  u.uCsmShadowMap0.value = depth ?? state.dummy;
+  // three updates this matrix in place before drawing the ground.
+  u.uCsmMatrix0.value = sh.matrix;
+  u.uCsmStrength.value = muted || !depth ? 0 : strength;
+  u.uSingleShadowBias.value = 0.10 / (sh.camera.far - sh.camera.near);
+  const wasFaded = state.faded;
+  state.faded = muted && !!depth;
+  return wasFaded && !state.faded;
+}
+
+// The sky tick writes the sun direction, intensity and anchor after the
+// cell tick. Finish the single map here even on held sky frames.
+export function tickAtmosphereShadow(scene3d) {
+  const lighting = scene3d?.lighting;
+  const state = lighting?.singleShadow;
+  if (!state || state.sun === lighting.sun || lighting.csmState) return;
+  const moved = fitSingleSun(state);
+  const resume = refreshSingleShadow(scene3d, state);
+  applyStaticShadowGate(scene3d, lighting, state.dirty || moved || resume);
+  state.dirty = false;
 }
 
 // Maximum number of per-SetupModel lights allowed to render in any
@@ -1255,7 +1322,24 @@ export function syncAndCheckLightOwnerHidden(light, scene3d = null) {
   const ud = light.userData;
   const ownerInst = (ud && ud.__ownerInst) || light._ownerInst || null;
   if (ownerInst) {
-    const rawCid = ((ownerInst._wireCellId ?? ownerInst._spawnCellId ?? ownerInst.meta?.landblockId ?? 0) >>> 0);
+    // A wielded item's position is hand-local. Its cell can be zero (Ember's
+    // Ball of fire) or the room it occupied before pickup. Only the carrier
+    // participates in cell culling. Follow live mounts on every pool feed so
+    // a portal crossing or handoff also takes effect between selection passes.
+    let carrier = ownerInst;
+    let hidden = false;
+    for (let depth = 0; ; depth++) {
+      if (carrier._disposed || carrier._leftWorld || carrier._stateVisible === false ||
+          carrier._noDrawWeenie || (carrier.root?.visible === false &&
+          !carrier._renderCullHidden && !carrier._filmHidden)) hidden = true;
+      if (carrier._attachedParentGuid == null) break;
+      const entities = scene3d?.entityManager?.entityMap;
+      if (!entities) break;
+      if (depth >= 8) return true; // malformed mount cycle
+      carrier = entities.get(carrier._attachedParentGuid >>> 0);
+      if (!carrier) return true;
+    }
+    const rawCid = (carrier._wireCellId ?? carrier._spawnCellId ?? carrier.meta?.landblockId ?? 0) >>> 0;
     if (ud) {
       if ((rawCid & 0xffff) >= 0x0100) {
         ud.__cellId = rawCid;
@@ -1263,18 +1347,7 @@ export function syncAndCheckLightOwnerHidden(light, scene3d = null) {
         delete ud.__cellId;
       }
     }
-    if (
-      ownerInst._disposed === true ||
-      ownerInst._stateVisible === false ||
-      ownerInst._culledByCell === true ||
-      ownerInst._noDrawWeenie === true ||
-      (ownerInst.root &&
-        ownerInst.root.visible === false &&
-        ownerInst._renderCullHidden !== true &&
-        ownerInst._filmHidden !== true)
-    ) {
-      return true;
-    }
+    if (hidden || carrier._culledByCell === true) return true;
   }
   for (let o = light.parent; o; o = o.parent) {
     if (ownerInst && o === ownerInst.root) continue;
@@ -1609,9 +1682,9 @@ function resolveSourcePosition(src, out) {
  * reference point, or +Infinity for an unusable source (non-finite / absurd
  * position, detached rig) so pickSelectedSources skips it.
  */
-function candidateDistSq(light, tmp, refX, refY, refZ, scene3d = null) {
+function candidateDistSq(light, tmp, refX, refY, refZ, scene3d = null, ownerChecked = false) {
   if (isLightSourceDetached(light)) return Infinity;
-  if (syncAndCheckLightOwnerHidden(light, scene3d)) return Infinity;
+  if (!ownerChecked && syncAndCheckLightOwnerHidden(light, scene3d)) return Infinity;
   if (resolveSourcePosition(light, tmp)) return Infinity;
   const dx = tmp.x - refX;
   const dy = tmp.y - refY;
@@ -2148,16 +2221,21 @@ export function tickLightingForCellState(scene3d, sessionHandle) {
             shadowDirty = true;
           }
         }
-        // === L1 (waves-2, 2026-05-29) — AC diurnal ambient on the legacy
-        // path ==========================================================
-        // When the takram/Bruneton atmosphere is active, `atmosphereLights`
-        // owns ambient (the SkyLightProbe — driven with the L1 amb term in
-        // atmosphere_lights.js's tick) and the legacy AmbientLight is zeroed
-        // at boot (index.js:2702). Leave it zeroed here so we don't double-
-        // count with the probe. Only drive the legacy AmbientLight on the
-        // non-atmosphere path.
-        const atmosphereActive = !!scene3d.atmosphereLights;
-        if (!atmosphereActive) {
+        // With Neutral, lift shadows in the existing colour pass so the
+        // slider doesn't overexpose already bright crystals and lamps.
+        // Keep the ambient fallback for other curves and disabled grading.
+        // Always send zero on leaving, including SeenOutside doorways.
+        const indoorFill = isIndoor ? (lighting.getDungeonLightPercent?.() ?? 0) / 100 : 0;
+        const graded = scene3d.atmospherePipeline?.colorGrade?.setDungeonLight?.(indoorFill);
+        const extra = graded ? 0 : indoorFill * MAX_DUNGEON_LIGHT_BOOST;
+        // The sky probe is muted when IBL owns diffuse. In enclosed cells
+        // the sun is also off and the environment alone crushes dark textures.
+        // Reuse the existing warm light at half the legacy indoor fill.
+        // SeenOutside rooms retain the outdoor lighting at their doorways.
+        if (scene3d.atmosphereLights) {
+          ambient.intensity = extra + (isIndoor && scene3d.atmosphereLights.iblOwnsDiffuse
+            ? AMBIENT_INTENSITY_INDOOR * 0.5 : 0);
+        } else {
           // Outdoor: drive ambient.intensity (floored at 0.2) + ambient.color
           // from the SkyState snapshot so dawn/dusk tint the scene the way
           // retail's ambColor·ambient_level term does. Indoor: keep the legacy
@@ -2172,7 +2250,7 @@ export function tickLightingForCellState(scene3d, sessionHandle) {
           const wantIntensity = diurnal
             ? diurnal.intensity
             : isIndoor
-              ? AMBIENT_INTENSITY_INDOOR
+              ? AMBIENT_INTENSITY_INDOOR + extra
               : AMBIENT_INTENSITY_OUTDOOR;
           if (Math.abs(ambient.intensity - wantIntensity) > 1e-4) {
             ambient.intensity = wantIntensity;
@@ -2205,13 +2283,16 @@ export function tickLightingForCellState(scene3d, sessionHandle) {
     }
   }
 
-  // Prevent wasted single-shadow rasterisation when CSM is active OR when
-  // AtmosphereLights owns direct sun (`lighting.sun.intensity === 0`).
+  // Retire the legacy shadow when cascades or the physical sun take
+  // over. The explicit single-map option follows the active light.
   if (
     lighting &&
     lighting.sun?.castShadow &&
     (lighting.csmState || (scene3d.atmosphereLights && lighting.sun.intensity === 0))
   ) {
+    if (lighting.singleShadow && !lighting.csmState && scene3d.atmosphereLights?.sun?.shadow) {
+      useAtmosphereShadow(lighting.singleShadow, scene3d.atmosphereLights.sun);
+    }
     lighting.sun.castShadow = false;
     if (lighting.sun.shadow?.map && typeof lighting.sun.shadow.map.dispose === "function") {
       lighting.sun.shadow.map.dispose();
@@ -2325,7 +2406,14 @@ export function tickLightingForCellState(scene3d, sessionHandle) {
   // re-rendering all (1 or 3) shadow maps. Runs AFTER both shadow paths
   // have updated their frusta this frame. See applyStaticShadowGate (and,
   // per cascade by default, applyMoverScopedShadowGate).
-  applyStaticShadowGate(scene3d, lighting, shadowDirty, csmRefitMask);
+  const single = lighting?.singleShadow;
+  if (single && single.sun !== lighting.sun) {
+    // AtmosphereLights updates the physical sun later in this frame.
+    single.dirty ||= shadowDirty;
+  } else {
+    if (single && refreshSingleShadow(scene3d, single)) shadowDirty = true;
+    applyStaticShadowGate(scene3d, lighting, shadowDirty, csmRefitMask);
+  }
 
   // === Per-SetupModel light cap (top-32 by squared distance) ==========
   // We cap regardless of whether the indoor toggle ran (capture scripts
@@ -2429,7 +2517,8 @@ function applyStaticShadowGate(scene3d, lighting, shadowDirty, csmRefitMask = 0)
   // Is there actually a shadow caster wired this session? Single-shadow
   // path = sun.castShadow; CSM path = a csmState. If neither, there are
   // no shadow maps to raster, so leave three's defaults untouched.
-  const hasSingleShadow = !!(lighting && lighting.sun && lighting.sun.castShadow);
+  const sun = lighting?.singleShadow?.sun ?? lighting?.sun;
+  const hasSingleShadow = !!sun?.castShadow;
   const hasCsm = !!(lighting && lighting.csmState);
   if (!hasSingleShadow && !hasCsm) return;
   // 2026-10-20 (improvement hunt shadows-restore-5, ?csmSunFade) — the CSM sun
@@ -2438,12 +2527,12 @@ function applyStaticShadowGate(scene3d, lighting, shadowDirty, csmRefitMask = 0)
   // the AC day. Skipped through THIS gate only (needsUpdate never armed), never
   // by toggling castShadow (that relinks every lit material). The lighting tick
   // forces a full raster the frame the strength leaves 0.
-  const csmFaded = hasCsm && lighting.csmState.strength === 0;
+  const csmFaded = hasCsm ? lighting.csmState.strength === 0 : !!lighting.singleShadow?.faded;
 
   // fps wave 1 (2026-10-17) — per-cascade mover scope (default). The RP5
   // body below stays as the `?shadowMoverScope=off` escape, byte-identical.
   if (cfg.shadowMoverScope) {
-    const lights = hasCsm ? lighting.csmState.lights : [lighting.sun];
+    const lights = hasCsm ? lighting.csmState.lights : [sun];
     applyMoverScopedShadowGate(scene3d, lighting, shadowDirty, renderer, lights, cfg, hasCsm ? csmRefitMask : 0, csmFaded);
     return;
   }
@@ -3356,7 +3445,7 @@ function selectCellScopedSources(scene3d, pool, lights, renderSetArr, viewerSrc)
     const ud = light.userData;
     const cellId = ud && ud.__cellId != null ? ud.__cellId >>> 0 : null;
     if (cellId != null) {
-      if (!cellSet.has(cellId) || !isIndoorCellDrawn(scene3d, cellId)) continue; // out-of-scope or undrawn room
+      if (!cellSet.has(cellId)) continue; // undrawn rooms rejected by owner check above
     } else if (ud && ud.__lbKey != null) {
       if (enclosed) continue; // outdoor lamp can't reach an enclosed cell
     }
@@ -3364,7 +3453,7 @@ function selectCellScopedSources(scene3d, pool, lights, renderSetArr, viewerSrc)
     // LIGHT-GUARD — unusable sources (non-finite / absurd position, detached
     // rig) are counted and dropped here so they can neither be selected nor
     // scramble the sort (a NaN key made Array.sort order arbitrary).
-    let distSq = candidateDistSq(light, tmp, refX, refY, refZ, scene3d);
+    let distSq = candidateDistSq(light, tmp, refX, refY, refZ, scene3d, true);
     if (!(distSq < Infinity)) {
       rejected += 1;
       continue;

@@ -39,8 +39,16 @@ revision, because they share the HBV1 wire format, its byte fixtures and the fli
 | `0028-fix-economy-disable-HttpListener-keep-alive-on-gatew.patch` | Set `resp.KeepAlive = false` in `AgentGatewayService.WriteJsonAsync` to prevent pooled HTTP/1.1 keep-alive `ECONNRESET` across long test pauses, and annotate WCIDs `4000090–4000092` in `DeployableManager.cs` (`ac72ef66`; `PhaseEAgentGatewayTests\|EconomyE2E` 39/39). |
 | `0029-fix-economy-Tier-5-adversarial-fixes-across-siege-co.patch` | Tier 5 adversarial fixes & E2E coverage across siege/commerce/economy/wire/gateway: `[CRIT-01]` `GameActionVehicle` `DepositSupply` physical cargo consumption & server-derived provenance; `[CRIT-02]` `SiegeManager` live 30m ring-holder enforcement & active landblock retention; `[HIGH-01]` `WorldObject_Tick` powered Reefer check; `[HIGH-02]` `TownEconomyManager` `TillCapPyreals` restore + `hasNotes` cap enforcement; `[HIGH-03]` atomic inventory-full rollback in `Player_Inventory`, `AgentGatewayService`, and `IndustryManager.TryMintBullion`; `[HIGH-04]` `WithdrawEscrow` (`Action=4`) physical withdrawal + Pyreal delivery; `[MED-09..11]` 16-bit cross-continent distance fix, `GeologyService` `NaN`/`Infinity` rejection, and `HandleLogisticsConvoyOrder` `CapObserve` check; `[LOW-01]` JS `2^53 - 1` ID ceiling; plus `Tier5AdversarialE2ETests` (`71cc14dc`; `Economy\|VehicleWire` 154/154, `Vehicles\|Landblock` 367/367, `EconomyE2E` 45/45). |
 | `0030-fix-economy-fix-R2-HIGH-01-02-and-R2-MED-01-siege-bu.patch` | Round-2 Tier 5 challenger fixes & adversarial tests: `[R2-HIGH-01]` pre-check player burden capacity in `IndustryManager.TryMintBullion` and add `TownEconomyManager.RefundWarehouseStock` + `ConsumedWarehouseSlice` additive rollback so overburdened failures never wipe warehouse stock or clear `InactivityElapsedSec`; `[R2-HIGH-02]` enforce Allegiance ownership parity + `DoorProgress >= 0.8f` on `0x0912 DepositSupply` container unloading, restrict standalone `DeployableBase` supply consumption in `DepositSupply` to owned `CoreSampleCrate` (`4000074`), and exclude deployed turrets/radars/grid/industrial/infrastructure units; `[R2-MED-01]` pre-validate via `SiegeManager.CanDeliverSiegeSupply` and verify consumption before calling `TryAcceptProvenanceDelivery` in `ForwardSiegeBeaconDeployable.TryAcceptInventoryItem`; plus `Tier5_R2HIGH01`, `Tier5_R2HIGH02`, and `Tier5_R2MED01` (`98f02d61`; `Economy\|VehicleWire` 157/157, `Vehicles\|Landblock` 367/367). |
+| `0031-fix-economy-place-town-fixtures-on-open-ground.patch` | Optional local follow-up to 0030. Moves control nodes and depots in 27 Dereth towns to surveyed sites. Keeps the registry, wire protocol and database unchanged. |
+| `0032-fix-economy-align-yanshi-north-with-its-outpost.patch` | Moves town 59 to the registered block and keeps the depot clear of the ruins. Includes placement and delivery tests against the matching freight graph. |
 
-On this laptop the same commits are on the local branch `Dericost` of `~/ace-server` (its `origin` is
+Patches 0031 and 0032 are optional additions to the fork. On a checkout through 0030, apply them in that order. The server sets the new positions when it next creates town entities with the physical economy enabled. The client also supports earlier placements. See the [field checks](../../2026-12-13-field-notes.md#town-status).
+
+For 0032, install the matching [freight graph](../../../data/logistics_nav_graph.json) with ACE. Set `HB_LOGISTICS_NAV_GRAPH` to its absolute path for tests and for the server, especially when `HOLTBURGER_DIST/world` contains an older copy. If you stay on 0030 or 0031, keep the earlier graph with that server.
+
+The registry now places Yanshi North Outpost in B973, 384 m north of the old coordinates. Its town ID and anchor remain the same. Saved convoys rebuild their paths from town or port IDs and keep the distance travelled. A convoy on a changed road can resume at a different point on the new route. Let affected deliveries finish before the switch if continuity matters.
+
+The original series is on the local branch `Dericost` of `~/ace-server` (its `origin` is
 upstream ACE, so they are not pushed anywhere else; fork pushes go to remote `fork`).
 
 ## Apply
@@ -77,8 +85,8 @@ Verified 2026-11-01 (again after 0003): the patches apply to `a8ff29f` and repro
 1. Commit in `~/ace-server` on `Dericost`.
 2. If the wire fixtures or the flight golden changed, run `../protocol/sync-ace-fixtures.sh` first (it copies them into
    `ACE.Server.Tests/Vehicles/`), and commit those too.
-3. Regenerate the patches here (delete the old ones first):
-   `rm -f *.patch && git -C ~/ace-server format-patch a8ff29f..Dericost -o .`
+3. Regenerate the patches in a temporary directory and compare before replacing the series here. Keep any local follow-ups that the fork does not yet contain.
+   `git -C ~/ace-server format-patch a8ff29f..Dericost -o "$(mktemp -d)"`
 4. Commit the new patches together with the client change that needs them.
 
 ## Moving to a newer upstream ACE

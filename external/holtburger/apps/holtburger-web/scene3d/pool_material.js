@@ -58,7 +58,7 @@ import {
   isBc7AtlasTexture,
   bc7AtlasShouldDefer,
   _stateKeyOf,
-  _perLayerBytesFor,
+  _ATLAS_LAYER_BUDGET_BYTES,
   _layerCapacityFor,
   _atlasStartLayersFor,
   _atlasGrowTargetFor,
@@ -168,9 +168,9 @@ function _bc7LostCutout(tex, mat) {
  * A class page has ONE material, so it cannot split by nra size the way the atlas buckets do
  * (`|n<w>x<h>`). Instead the page holds the per-axis MAX of its members' asks and grows when a
  * larger member arrives (`_fitNra`), repacking every live layer from its retained material. It never
- * shrinks and never stores a plane below its own size; a member with smaller planes is lifted up,
- * as every member was before. Capacity and growth keep the page-dims arithmetic, so no class holds
- * more bytes than it did. `?nraSourceRes=off` asks for the page itself: the old sizing exactly.
+ * shrinks. A member with smaller planes is lifted up. The pre-sized BC7 path can spend the saved
+ * bytes on additional layers within the page budget (see _pageCapacity). `?nraSourceRes=off`
+ * asks for the page itself and keeps the original sizing.
  */
 function _texDims(tex) {
   const img = tex && tex.image;
@@ -179,7 +179,7 @@ function _texDims(tex) {
   return w > 0 && h > 0 ? [w, h] : null;
 }
 // The packer's own fallback for a normal / height plane the material does not carry: the wasm decode
-// memo, asked the way `_texChannel` (static_atlas.js) asks it.
+// memo, asked the way `_texPlane` (static_atlas.js) asks it.
 function _memoDims(plane, did) {
   if (!did) return null;
   const p = planeFor({ map: null, normalMap: null, roughnessMap: null, aoMap: null }, plane, did);
@@ -207,6 +207,19 @@ export function _nraAskFor(mat, w, h) {
   return { w: Math.min(w, nw), h: Math.min(h, nh) };
 }
 
+// On the compressed-only path a 512² BC7 diffuse with 256² relief occupied
+// just 14.6 MiB at the old 25-layer limit. Count every mip, including the
+// padded 2x2 and 1x1 blocks. Keep existing floors for very large textures,
+// and never use speculative savings on a page that starts with 1x1 relief.
+function _pageCapacity(c, nw, nh) {
+  if (!c.preSized) return c.baseCapacity;
+  const cost = c.diffBytes + nw * nh * 4;
+  return Math.max(c.baseCapacity, Math.min(
+    _layerCapacityFor(c.w, c.h, true, nw, nh),
+    Math.floor(_ATLAS_LAYER_BUDGET_BYTES / cost),
+  ));
+}
+
 export class ClassMaterialRegistry {
   /**
    * @param {object} deps
@@ -214,18 +227,21 @@ export class ClassMaterialRegistry {
    * @param {object} [deps.csmState]
    * @param {object} [deps.stager]
    * @param {boolean} [deps.preSizeBc7Nra]
+   * @param {(page:object,placements:object[])=>Set<number>|null} [deps.layersInUse]
    */
-  constructor({ warn, csmState, stager = null, preSizeBc7Nra = false } = {}) {
+  constructor({ warn, csmState, stager = null, preSizeBc7Nra = false, layersInUse = null } = {}) {
     this.warn = typeof warn === "function" ? warn : (m, d) => { try { console.warn(m, d); } catch (_) { /* fail-soft */ } };
     this.csmState = csmState ?? null;
     this.stager = stager || null;
     this.preSizeBc7Nra = preSizeBc7Nra === true;
+    this.layersInUse = layersInUse;
     this._nraPending = [];
     /** classKey -> class page record */
     this.classes = new Map();
     this.stats = {
       classes: 0,
       layerAllocs: 0, layerHits: 0, layerRecycles: 0, layerGrows: 0, layerGrowFails: 0,
+      layerSweeps: 0, layerReclaims: 0, nraBudgetSkips: 0,
       bc7Layers: 0, rgbaLayers: 0, nraLayers: 0, nraRepacks: 0, nraPendingDropped: 0, nraResizes: 0, nraResizeFails: 0,
       refeedDimMismatch: 0, refeedFormatMismatch: 0, refeedAlphaVetoed: 0,
       refused: { noTexture: 0, needsResample: 0, offPage: 0, bc7Pending: 0, deformed: 0, layerFull: 0, layerWriteFail: 0, noPixels: 0 },
@@ -258,9 +274,10 @@ export class ClassMaterialRegistry {
    * @param {string} classKey
    * @param {object} material  the member's resolved THREE material
    * @param {object} rec       the member's axis record (`axisRecordOf` shape)
+   * @param {object[]} [placements] earlier admissions in the unfinished plan
    * @returns {{ok:true, layer:number} | {ok:false, reason:string}}
    */
-  admit(classKey, material, rec) {
+  admit(classKey, material, rec, placements = []) {
     const tex = material && material.map;
     if (!tex || !tex.image) return this._refuse(REFUSE.NO_TEXTURE);
     // MECH-B vertex-deformed variants (e.g. `deformation.windSwayGpu`) are
@@ -312,10 +329,36 @@ export class ClassMaterialRegistry {
       return { ok: true, layer: hit.layer };
     }
 
+    // Admission counts outlive the tiles that originally used a texture.
+    // Reclaim only on pressure, before allocating a larger page or spilling
+    // to separate draws. Keep the cache warm for all other admissions.
+    if (this.layersInUse && !c.freeLayers.length && c.nextLayer >= c.allocLayers) {
+      const used = this.layersInUse(c, placements);
+      if (used) {
+        this.stats.layerSweeps += 1;
+        for (const [key, old] of c.layerOf) {
+          if (used.has(old.layer)) continue;
+          old.refs = 0;
+          c.layerOf.delete(key);
+          c.freeLayers.push(old.layer);
+          this.stats.layerReclaims += 1;
+        }
+      }
+    }
+    // Reserve a larger incoming relief plane before deciding how far to
+    // grow. If it cannot fit, the original mesh keeps its full-resolution map.
+    let maxDepth = c.capacity;
+    if (c.preSized && c.capacity > c.baseCapacity) {
+      const ask = _nraAskFor(material, c.w, c.h);
+      if (ask && (ask.w > c.nw || ask.h > c.nh)) {
+        maxDepth = _pageCapacity(c, Math.max(ask.w, c.nw), Math.max(ask.h, c.nh));
+        if (maxDepth < c.allocLayers) return this._refuse(REFUSE.LAYER_FULL);
+      }
+    }
     let layer;
     if (c.freeLayers.length > 0) { layer = c.freeLayers.pop(); this.stats.layerRecycles += 1; }
     else if (c.nextLayer < c.allocLayers) layer = c.nextLayer++;
-    else if (c.nextLayer < c.capacity && this._grow(c, c.nextLayer + 1)) layer = c.nextLayer++;
+    else if (c.nextLayer < maxDepth && this._grow(c, c.nextLayer + 1, maxDepth)) layer = c.nextLayer++;
     else return this._refuse(REFUSE.LAYER_FULL);
 
     // LAYER-WRITE INVARIANT (static_atlas.js:1586): a layer index is RECYCLED,
@@ -474,6 +517,8 @@ export class ClassMaterialRegistry {
 
   _resolvePendingEntry(p) {
     if (!p || !p.c || !p.c.layerOf) return null;
+    // An old async callback may have the same rsId and slot as a new tenant.
+    if (p.entry && p.entry.refs <= 0) return null;
     const byUuid = p.mat?.map?.uuid ? p.c.layerOf.get(p.mat.map.uuid) : null;
     if (byUuid && byUuid.layer === p.layer) return byUuid;
     if (p.entry && p.entry.refs > 0 && p.entry.layer === p.layer) {
@@ -533,7 +578,7 @@ export class ClassMaterialRegistry {
     let allocated = 0;
     let used = 0;
     for (const [k, c] of this.classes) {
-      const per = _perLayerBytesFor(c.w, c.h, c.bc7, c.nw, c.nh);
+      const per = c.diffBytes + (c.arrays.nra ? c.nw * c.nh * 4 : 0);
       allocated += per * c.allocLayers;
       used += per * (c.nextLayer - c.freeLayers.length);
       byClass[k] = {
@@ -548,6 +593,7 @@ export class ClassMaterialRegistry {
       layers: {
         allocs: this.stats.layerAllocs, hits: this.stats.layerHits,
         recycles: this.stats.layerRecycles, grows: this.stats.layerGrows,
+        sweeps: this.stats.layerSweeps, reclaims: this.stats.layerReclaims, nraBudgetSkips: this.stats.nraBudgetSkips,
         growFails: this.stats.layerGrowFails, nra: this.stats.nraLayers,
         nraRepacks: this.stats.nraRepacks, nraPendingDropped: this.stats.nraPendingDropped,
         nraResizes: this.stats.nraResizes, nraResizeFails: this.stats.nraResizeFails,
@@ -659,9 +705,11 @@ export class ClassMaterialRegistry {
     // carries them, so the material's own shadow-side settings are class-wide.
     c = {
       classKey, w, h, nw, nh, bc7, stateKey, arrays, material: material2,
-      layerOf: new Map(), freeLayers: [], nextLayer: 0,
-      allocLayers: alloc, capacity,
+      layerOf: new Map(), freeLayers: [], nextLayer: 0, checkedRelease: 0,
+      allocLayers: alloc, capacity, baseCapacity: capacity, preSized: preSize,
+      diffBytes: bc7 ? diff.mipmaps.reduce((sum, mip) => sum + mip.data.byteLength, 0) / alloc : w * h * 4,
     };
+    c.capacity = _pageCapacity(c, nw, nh);
     this.classes.set(classKey, c);
     this.stats.classes += 1;
     return c;
@@ -680,7 +728,7 @@ export class ClassMaterialRegistry {
       if (ok) {
         this.stats.bc7Layers += 1;
         _queueLayerUpload(c.arrays.diff, layer);
-        this._stageDiff(c.arrays.diff, rsId, bc7LevelBytes(w, h));
+        this._stageDiff(c.arrays.diff, rsId, c.diffBytes);
       }
       return ok === true;
     }
@@ -706,8 +754,8 @@ export class ClassMaterialRegistry {
   /** Grow the class page's arrays (×1.5 under ST5, ×2 otherwise — the atlas's
    *  own `_atlasGrowTargetFor`), copying the live prefix. A refused growth
    *  leaves the page EXACTLY as it was and the member routes legacy. */
-  _grow(c, needed) {
-    const target = _atlasGrowTargetFor(c.allocLayers, needed, c.capacity);
+  _grow(c, needed, maxDepth = c.capacity) {
+    const target = _atlasGrowTargetFor(c.allocLayers, needed, maxDepth);
     if (target <= c.allocLayers) return false;
     const w = c.w;
     const h = c.h;
@@ -729,8 +777,8 @@ export class ClassMaterialRegistry {
         newDiff.image.data.set(c.arrays.diff.image.data.subarray(0, c.allocLayers * rgbaStride), 0);
       }
       if (c.arrays.nra) {
-        newNra = _noMipNra(buildNraArray(c.nw, c.nh, target));
-        newNra.image.data.set(c.arrays.nra.image.data.subarray(0, c.allocLayers * c.nw * c.nh * 4), 0);
+        newNra = _noMipNra(buildNraArray(c.nw, c.nh, target,
+          c.arrays.nra.image.data.subarray(0, c.allocLayers * c.nw * c.nh * 4)));
       }
     } catch (_) {
       try { newDiff && newDiff.dispose && newDiff.dispose(); } catch (__) { /* fail-soft */ }
@@ -749,7 +797,7 @@ export class ClassMaterialRegistry {
     c.allocLayers = target;
     newDiff.needsUpdate = true;
     if (newNra) newNra.needsUpdate = true;
-    this._stageDiff(newDiff, 0, _perLayerBytesFor(w, h, c.bc7, 0, 0) * c.nextLayer);
+    this._stageDiff(newDiff, 0, c.diffBytes * c.nextLayer);
     if (newNra) this._stageNra(newNra, c.nw * c.nh * 4 * c.nextLayer);
     // Re-point the live uniform objects (three keeps
     // materialProperties.uniforms === parameters.uniforms), then dispose.
@@ -776,6 +824,13 @@ export class ClassMaterialRegistry {
    *  (the same source `refeedRsId` reads). A refused allocation leaves the page EXACTLY as it was;
    *  the caller then packs at the old size, lifted as before. */
   _resizeNra(c, nw, nh) {
+    const capacity = _pageCapacity(c, nw, nh);
+    if (capacity < c.allocLayers) {
+      // Only possible for a late asynchronous upgrade. Preserve the live
+      // array and resample into it as for a refused allocation.
+      this.stats.nraBudgetSkips += 1;
+      return false;
+    }
     let next = null;
     try {
       next = _noMipNra(buildNraArray(nw, nh, c.allocLayers));
@@ -791,6 +846,7 @@ export class ClassMaterialRegistry {
     c.arrays.nra = next;
     c.nw = nw;
     c.nh = nh;
+    c.capacity = capacity;
     next.needsUpdate = true;
     this._stageNra(next, nw * nh * 4 * c.layerOf.size);
     const u = c.material && c.material.userData && c.material.userData._statArrayUniforms;

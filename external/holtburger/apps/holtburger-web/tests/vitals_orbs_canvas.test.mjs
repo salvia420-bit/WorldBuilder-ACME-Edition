@@ -539,9 +539,9 @@ function srcName(src) {
 
 /** The geometry the renderer must pick: the canvas box is the core box, so
  *  only the SIZE matters (never the position): backing = the core's device
- *  width x the supersample (2, or 1.5 at DPR >= 1.5); s = canvas px per user
+ *  width x the backing factor (1, or 1.5 at DPR >= 1.5); s = canvas px per user
  *  unit, dev = device px per user unit. */
-const SS = (dpr) => (dpr >= 1.5 ? 1.5 : 2);
+const SS = (dpr) => (dpr >= 1.5 ? 1.5 : 1);
 function geom(_left, _top, { scale = 0.72, zoom = 1, dpr = 1 } = {}) {
   const dev = 92 * scale * zoom * dpr / 120;
   const W = Math.round(120 * dev * SS(dpr));
@@ -587,8 +587,8 @@ check("[3] per tick: zero DOM writes; the canvas box IS the core box; backing = 
   assertEq(domWrites, [], "no DOM write in 60 vsyncs");
   assert(draws(cvOf(m, "hp")).length > 0, "hp drew");
   const g = geom(...HP);
-  assertEq([cvOf(m, "hp").width, cvOf(m, "hp").height], [g.W, g.H], "core 66.24 device px x 2 → 132x132");
-  assertEq(g.W, 132, "the DPR-1 backing");
+  assertEq([cvOf(m, "hp").width, cvOf(m, "hp").height], [g.W, g.H], "core 66.24 device px → 66x66");
+  assertEq(g.W, 66, "the DPR-1 backing");
   // REGISTRATION (2026-10-31 look review): no CSS offset / size on the canvas
   // (Blink pixel-snaps a canvas box in the pane's pre-scale space; a nudged
   // canvas drifted 0.3-0.7 device px). The box is the markup's, = the core's.
@@ -795,7 +795,7 @@ check("[5] low HP: the crack web is rasterized on the canvas's own pixel grid wi
     const sx = g.W / vw, sy = g.H / vh;  // the bake's device px per user unit
     assert(Math.abs(sx - g.s) < 1e-5 && Math.abs(sy - g.s) < 1e-5, `DPR ${dpr}: bake scale ${sx} = the vessel's ${g.s}`);
     assertEq([vx, vy], [0, 0], `DPR ${dpr}: bake origin = the canvas origin`);
-    assert(sx / g.dev >= 1.5 - 1e-9, `DPR ${dpr}: rasterized supersampled (${(sx / g.dev).toFixed(3)} canvas px per device px)`);
+    assert(Math.abs((sx - g.dev * SS(dpr)) * vw) <= 0.5, `DPR ${dpr}: crack-web resolution tracks the device grid within half a pixel`);
     for (const cls of ["fx-dark", "fx-refract", "fx-main"]) {
       const pw = widths(fxHtml, cls), bw = widths(svg, cls);
       assertEq(bw.length, 32, `${cls}: 32 strokes`);
@@ -1007,7 +1007,7 @@ check("[6] waves only: every tick the drawn surface is within CV_SKIP_PX of the 
   const { I, v, o, canvas } = bareVessel("hp");
   assert(v.frame(o, 1.6, o.phase + o.seed, 1000), "first frame draws");
   const s = v.deviceScale, tolU = 0.125 / s;
-  assert(Math.abs(s - 0.552) < 1e-9 && Math.abs(v.s - 1.1) < 1e-9, `device px per unit (${s}), canvas px per unit (${v.s})`);
+  assert(Math.abs(s - 0.552) < 1e-9 && Math.abs(v.s - 0.55) < 1e-9, `device px per unit (${s}), canvas px per unit (${v.s})`);
   const exact = new Float64Array(21);
   let drawn = 0, ticks = 0, worst = 0;
   let shown = bodies(ops(draws(canvas).pop()))[1].pts.slice(0, 21).map((p) => p[1]);

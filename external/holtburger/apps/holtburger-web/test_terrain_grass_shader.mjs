@@ -1,8 +1,7 @@
 // test_terrain_grass_shader.mjs — §3.1 GRASS shader injection (Wave 1A;
 // `scene3d/terrain_grass.js::injectTerrainGrassShader`).
 //
-// PURE-ESM, NO THREE (plan §6 tier 1): the injector is string surgery, so this
-// test needs no GL context, no `node_modules` and no stub loader.
+// Tests shader string injection and shared uniforms without a GL context.
 //
 // Locks (docs/2026-07-31-terrain-vfx-plan.md §3.1, §5.1, §5.2, §5.4, §5.6, §6):
 //   S1  Every uniform/attribute/varying is declared EXACTLY ONCE — including
@@ -37,6 +36,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { lintSource } from "./scene3d/vfx/lint_caps.js";
 import { VFX_HASH_ASSIGN_VERTEX } from "./scene3d/vfx/per_instance.js";
+import { TERRAIN_FX_LIGHT_UNIFORMS } from "./scene3d/vfx/fx_lights.js";
 import {
   GRASS_MARKER,
   GRASS_END,
@@ -44,6 +44,7 @@ import {
   GRASS_FRAGMENT_SEAM,
   GRASS_ATTRIBUTES,
   injectTerrainGrassShader,
+  injectTerrainGrassGpuShader,
   hasTerrainGrassShader,
 } from "./scene3d/terrain_grass.js";
 
@@ -76,6 +77,8 @@ function fakeShader() {
       "void main() {",
       "  vec4 diffuseColor = vec4( diffuse, opacity );",
       "  #include <color_fragment>",
+      "  vec3 outgoingLight = diffuseColor.rgb;",
+      "  #include <opaque_fragment>",
       "  gl_FragColor = diffuseColor;",
       "}",
     ].join("\n"),
@@ -85,10 +88,32 @@ function fakeShader() {
 
 // ---------------------------------------------------------------------------
 console.log("\n-- S1: every declaration lands exactly once --");
+for (const inject of [injectTerrainGrassShader, injectTerrainGrassGpuShader]) {
+  const s = fakeShader();
+  inject(s);
+  inject(s);
+  check("root pickup already contains vertex AO, with no second fragment multiplier",
+    s.vertexShader.includes("aTint * mix(uGrassAoBase, 1.0, hbH)") &&
+    !/hbRootAo|uGrassAoBase/.test(s.fragmentShader));
+  check("ground and blades share the live light uniforms",
+    Object.entries(TERRAIN_FX_LIGHT_UNIFORMS).every(([k, v]) => s.uniforms[k] === v));
+  check("exactly one FX light sum, using Y-up normals",
+    s.fragmentShader.includes("vec3(hbNrmAc.x, hbNrmAc.z, -hbNrmAc.y)") &&
+    s.fragmentShader.split("hbBaseLit += hbTerrainFxLights(").length === 2);
+}
 {
   const s = fakeShader();
   injectTerrainGrassShader(s);
   check("patched (marker present in BOTH stages)", hasTerrainGrassShader(s));
+  check("the AC sun uses a terrain normal in AC space through the tip",
+    s.fragmentShader.includes("vec3 hbNrmAc = normalize(vGrassAcNrm);")
+    && s.fragmentShader.includes("dot(hbNrmAc, uGrassSunVec)"));
+  check("full cascade shade removes direct light, preserving ambient",
+    s.fragmentShader.includes("(hbAcL * hbCsmDir) + uGrassAmbColor * uGrassAmbLevel")
+    && !/vec3 hbBaseLit = .*hbCsm/.test(s.fragmentShader));
+  check("forward scattering points from blade to camera in world space",
+    s.fragmentShader.includes("normalize(cameraPosition - vGrassWorldPos)")
+    && s.fragmentShader.includes("dot(hbViewDir, -uGrassSunDirWorld)"));
   check("uniform float uTime; declared exactly once (it was pre-declared)",
     countOf(s.vertexShader, /uniform float uTime;/g) === 1,
     String(countOf(s.vertexShader, /uniform float uTime;/g)));

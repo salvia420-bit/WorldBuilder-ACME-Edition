@@ -337,8 +337,17 @@ const STEP4 = [
   const iDx = mainBody.indexOf("gTerrainGridDx = dFdx(vGridUv);");
   const iDy = mainBody.indexOf("gTerrainGridDy = dFdy(vGridUv);");
   check("dFdx/dFdy of vGridUv taken at the top of main (uniform control flow)", iDx > 0 && iDy > iDx && iDy < iFirstIf);
-  const derivCount = (CODE.match(/\bdFd[xy]\(/g) || []).length;
-  check("no other derivative call in the program", (derivCount === 2 || derivCount === 4) && !/\bfwidth\(/.test(CODE));
+  // The face normal, both foam phases, flight sand and normal filtering
+  // also take gradients. None can introduce another atlas derivative.
+  const derivatives = [...CODE.matchAll(/\b(?:dFd[xy]|fwidth)\s*\([^)]*\)/g)].map(m => m[0]);
+  const allowed = ["vGridUv", "vAcPos", "pA", "pB", "ac.xy", "pbrN"]
+    .flatMap(v => ["dFdx(" + v + ")", "dFdy(" + v + ")"]);
+  check("exactly one gradient pair per terrain input",
+    derivatives.sort().join("|") === allowed.sort().join("|"), derivatives.join(", "));
+  const foamGate = mainBody.indexOf("if (uWaterFoam.x > 0.0");
+  check("both foam gradient pairs precede the per-pixel foam branch",
+    foamGate > 0 && ["pA", "pB"].every(v =>
+      ["dFdx", "dFdy"].every(f => mainBody.slice(0, foamGate).includes(f + "(" + v + ")"))));
 
   // Definition before use (the class of compile error that turns terrain black).
   const defIdx = (name) => CODE.search(new RegExp(`\\b(?:vec[234]|float|int|bool|void)\\s+${name}\\s*\\(`));

@@ -5,7 +5,7 @@
 
 import * as THREE_DEFAULT from "three";
 import { installCsmShaderPatch } from "../materials.js";
-import { INDUSTRIAL_SKID_WCID } from "./economy_specs.js";
+import { ECONOMY_UNIT_SPECS, INDUSTRIAL_SKID_WCID } from "./economy_specs.js";
 import {
   GeomAcc,
   cShade,
@@ -416,6 +416,24 @@ function buildIndustrialGenset150kW(t, csmState) {
   // 20ft acoustic container enclosure
   acc.box(0, 0, z0 + 1.05, 1.05, 2.75, 1.05, P.yellow);
   acc.box(0, 0, z0 + 2.12, 1.08, 2.78, 0.06, P.skid);
+  // Air intake at the service end and two access panels per side.
+  acc.box(0, -2.768, z0 + 1.25, 0.72, 0.036, 0.51, P.dark);
+  for (let i = 0; i < 6; i++) {
+    acc.box(0, -2.816, z0 + 0.87 + i * 0.15, 0.67, 0.024, 0.031, P.steel);
+  }
+  const panel = cShade(P.yellow, 0.78);
+  for (const side of [-1, 1]) {
+    for (const y of [-0.58, 0.58]) {
+      acc.box(side * 1.053, y, z0 + 1.02, 0.023, 0.55, 0.88, P.skid);
+      acc.box(side * 1.078, y, z0 + 1.02, 0.016, 0.515, 0.845, panel);
+      acc.box(side * 1.111, y * 0.36, z0 + 1.03, 0.023, 0.046, 0.14, P.dark);
+    }
+    acc.box(side * 1.054, 1.93, z0 + 1.05, 0.03, 0.55, 0.82, P.skid);
+    for (let i = 0; i < 7; i++) {
+      acc.box(side * 1.1, 1.93, z0 + 0.42 + i * 0.21, 0.026, 0.50, 0.037, P.steel);
+    }
+    acc.box(side * 1.054, -1.83, z0 + 1.42, 0.03, 0.31, 0.14, P.dark);
+  }
   // Roof exhaust muffler & stack
   acc.cylinder(-0.35, -1.2, z0 + 2.38, 0.22, 1.40, 12, P.steel, "y");
   acc.cylinder(-0.35, -1.9, z0 + 2.70, 0.11, 0.65, 10, P.dark, "z");
@@ -424,20 +442,33 @@ function buildIndustrialGenset150kW(t, csmState) {
   root.add(makeBodyMesh(t, acc, { roughness: 0.45, metalness: 0.48, csmState }, "genset-150kw-housing").mesh);
 
   const fanGroup = new t.Group();
-  fanGroup.position.set(0, 2.84, z0 + 1.05);
+  fanGroup.position.set(0, 2.92, z0 + 1.05);
   const fanAcc = new GeomAcc();
-  fanAcc.box(0, 0, 0, 0.68, 0.03, 0.08, P.steel);
-  fanAcc.box(0, 0, 0, 0.08, 0.03, 0.68, P.steel);
+  // The old crossed bars overlapped in the same plane at the centre.
+  // Tilt each blade and bury its root inside the hub.
+  fanAcc.cylinder(0, 0, 0, 0.17, 0.18, 12, P.steel, "y");
+  for (let i = 0; i < 6; i++) {
+    const a = i * Math.PI / 3, c = Math.cos(a), s = Math.sin(a);
+    fanAcc.box(0.415, 0, 0, 0.285, 0.022, 0.075, P.stainless, P.steel,
+      ([x, y, z]) => [c * x - s * z, y + 0.45 * z, s * x + c * z]);
+  }
   fanGroup.add(makeBodyMesh(t, fanAcc, { roughness: 0.38, metalness: 0.65, csmState }, "genset-150kw-fan").mesh);
   root.add(fanGroup);
 
   const lampAcc = new GeomAcc();
-  lampAcc.box(1.07, -1.8, z0 + 1.45, 0.02, 0.20, 0.08, P.lampGreen);
+  for (const side of [-1, 1]) {
+    lampAcc.box(side * 1.091, -1.83, z0 + 1.42, 0.014, 0.25, 0.08, P.lampGreen);
+  }
   const { mesh: lampMesh, mat: lampMat } = makeLampMesh(t, lampAcc, 0.90, csmState, "genset-150kw-lamps");
   root.add(lampMesh);
 
-  return makeSkidController(root, INDUSTRIAL_SKID_WCID.IndustrialGenset150kW, lampMat, (_s, tSec, online) => {
-    if (online) fanGroup.rotation.y = tSec * 14.0;
+  lampMesh.visible = false; // vfx-lint-allow: unlit indicator mesh until the first output reading
+  return makeSkidController(root, INDUSTRIAL_SKID_WCID.IndustrialGenset150kW, lampMat, (s, tSec, online) => {
+    // A connected unit may have an empty tank. Only show actual output.
+    const running = online && (Number.isFinite(s.powerWatts)
+      ? s.powerWatts !== 0 : s.fuelSecondsRemaining > 0);
+    lampMesh.visible = running; // vfx-lint-allow: status mesh only, no dynamic lights
+    if (running) fanGroup.rotation.y = tSec * 14.0;
   });
 }
 
@@ -450,25 +481,56 @@ function buildIndustrialBess18MJ(t, csmState) {
   const z0 = addIsoSkidBase(acc, P, 6.058);
   // 20ft containerized battery enclosure
   acc.box(0, 0, z0 + 1.05, 1.05, 2.75, 1.05, P.blue);
-  // 4 side cabinet doors
+  // Handles and vent slots distinguish the access doors even when the
+  // battery is in shadow. Bake them into the enclosure.
   for (const dy of [-1.8, -0.6, 0.6, 1.8]) {
-    acc.box(-1.07, dy, z0 + 1.05, 0.03, 0.48, 0.88, P.steel);
-    acc.box(1.07, dy, z0 + 1.05, 0.03, 0.48, 0.88, P.steel);
+    for (const side of [-1, 1]) {
+      acc.box(side * 1.07, dy, z0 + 1.05, 0.03, 0.48, 0.88, P.steel);
+      acc.box(side * 1.12, dy - 0.34, z0 + 1.05, 0.03, 0.035, 0.14, P.yellow);
+      const x = side * 1.117, a = dy - side * 0.31, b = dy + side * 0.31;
+      for (let i = 0; i < 3; i++) {
+        const z = z0 + 1.48 + i * 0.10;
+        acc.quad([x, a, z], [x, b, z], [x, b, z + 0.045], [x, a, z + 0.045], P.skid);
+      }
+    }
   }
-  // Dual roof HVAC chillers & HV busbar conduit
-  acc.box(0, -1.35, z0 + 2.28, 0.72, 0.55, 0.20, P.stainless);
-  acc.box(0, 1.35, z0 + 2.28, 0.72, 0.55, 0.20, P.stainless);
-  root.add(makeBodyMesh(t, acc, { roughness: 0.42, metalness: 0.52, csmState }, "bess-18mj-enclosure").mesh);
-
-  // 5-bar SoC LED meter
+  // Dual roof HVAC chillers
+  for (const y of [-1.35, 1.35]) {
+    acc.box(0, y, z0 + 2.28, 0.72, 0.55, 0.20, P.stainless);
+    acc.cylinder(0, y, z0 + 2.48, 0.39, 0.075, 12, P.deck, "z");
+    acc.cylinder(0, y, z0 + 2.52, 0.12, 0.05, 8, P.steel, "z");
+  }
+  // Recesses stay dark at low charge. Keep them in the enclosure draw
+  // and put all five lit segments in one contiguous range, bottom first.
+  const count = 5;
   const lampAcc = new GeomAcc();
-  for (let i = 0; i < 5; i++) {
-    lampAcc.box(0, -2.77, z0 + 0.65 + i * 0.22, 0.28, 0.02, 0.06, P.lampGreen);
+  acc.box(0, -2.76, z0 + 1.09, 0.38, 0.03, 0.65, P.stainless);
+  acc.box(0, -2.76, z0 + 1.79, 0.16, 0.024, 0.06, P.stainless);
+  for (let i = 0; i < count; i++) {
+    const z = z0 + 0.65 + i * 0.22;
+    acc.box(0, -2.798, z, 0.30, 0.008, 0.074, P.dark);
+    lampAcc.box(0, -2.814, z, 0.28, 0.008, 0.056, P.lampGreen);
   }
+  root.add(makeBodyMesh(t, acc, { roughness: 0.42, metalness: 0.52, csmState }, "bess-18mj-enclosure").mesh);
   const { mesh: lampMesh, mat: lampMat } = makeLampMesh(t, lampAcc, 0.85, csmState, "bess-18mj-soc");
   root.add(lampMesh);
 
-  return makeSkidController(root, INDUSTRIAL_SKID_WCID.IndustrialBess18MJ, lampMat, null);
+  const wcid = INDUSTRIAL_SKID_WCID.IndustrialBess18MJ;
+  const perBar = lampMesh.geometry.getAttribute("position").count / count;
+  let shown = -1;
+  function updateBars(s) {
+    const capacity = Number.isFinite(s.capacityJoules) && s.capacityJoules > 0
+      ? s.capacityJoules : ECONOMY_UNIT_SPECS[wcid].capacityJoules;
+    const energy = s.bufferJoules ?? s.energyJoules;
+    const fraction = Number.isFinite(energy) ? Math.max(0, Math.min(1, energy / capacity)) : 0;
+    const bars = Math.floor(fraction * count + 1e-9);
+    if (bars === shown) return;
+    shown = bars;
+    lampMesh.visible = bars > 0; // vfx-lint-allow: skip the empty meter mesh draw. No light count changes.
+    lampMesh.geometry.setDrawRange(0, bars * perBar);
+  }
+  updateBars({});
+  return makeSkidController(root, wcid, lampMat, updateBars);
 }
 
 export function buildIndustryDeployable(three, wcid, options = {}) {

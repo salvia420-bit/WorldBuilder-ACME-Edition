@@ -67,16 +67,25 @@ function _state(renderer) {
 /**
  * The target a frame that draws 3D "to the canvas" must use: null when the
  * canvas has a depth buffer (the default), otherwise the offscreen stand-in,
- * (re)sized to the drawing buffer.
+ * (re)sized to the drawing buffer. Also use it for final colour conversion
+ * when the sky composer fails. Terrain and particle shaders output linear
+ * light that would otherwise land directly on the sRGB display.
  */
-export function screenTarget(renderer) {
+export function screenTarget(renderer, linearOutput = false) {
   if (!renderer) return null;
   const st = _state(renderer);
-  if (st.depth) return null;
+  if (st.depth && !linearOutput) return null;
   renderer.getDrawingBufferSize(_size);
   const w = Math.max(1, _size.x | 0), h = Math.max(1, _size.y | 0);
   if (!st.rt) {
-    st.rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, depthBuffer: true, stencilBuffer: false });
+    // A missing float attachment can itself be why the sky failed.
+    const ext = renderer.extensions;
+    const hdr = !ext?.has || ext.has("EXT_color_buffer_float") || ext.has("EXT_color_buffer_half_float");
+    st.rt = new THREE.WebGLRenderTarget(w, h, {
+      type: hdr ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
     st.rt.depthTexture = new THREE.DepthTexture(w, h, THREE.FloatType);
     st.rt.texture.name = "canvas-depth-screen";
   } else if (st.rt.width !== w || st.rt.height !== h) {
@@ -88,7 +97,7 @@ export function screenTarget(renderer) {
 }
 
 /** Copy `target` (from screenTarget) to the canvas: colour-space encode, no blend, no depth. */
-export function presentScreenTarget(renderer, target) {
+export function presentScreenTarget(renderer, target, exposure = 0) {
   if (!renderer || !target) return false;
   const st = _state(renderer);
   if (!st.quad) {
@@ -107,7 +116,14 @@ export function presentScreenTarget(renderer, target) {
   }
   const prevTarget = renderer.getRenderTarget();
   const prevAutoClear = renderer.autoClear;
+  const tone = Number.isFinite(exposure) && exposure > 0;
+  const oldMapping = renderer.toneMapping;
+  const oldExposure = renderer.toneMappingExposure;
   try {
+    if (tone) {
+      renderer.toneMapping = THREE.NeutralToneMapping;
+      renderer.toneMappingExposure = exposure;
+    }
     st.quad.mesh.material.map = target.texture;
     renderer.setRenderTarget(null);
     renderer.autoClear = false;
@@ -115,6 +131,10 @@ export function presentScreenTarget(renderer, target) {
     _stats.presents += 1;
     return true;
   } finally {
+    if (tone) {
+      renderer.toneMapping = oldMapping;
+      renderer.toneMappingExposure = oldExposure;
+    }
     renderer.autoClear = prevAutoClear;
     renderer.setRenderTarget(prevTarget === target ? null : prevTarget);
   }

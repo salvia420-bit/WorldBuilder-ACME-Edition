@@ -3,18 +3,7 @@
 import * as THREE from "three";
 import { Pass } from "postprocessing";
 
-export function waterPassEnabled(qualityFlags, search) {
-  try {
-    const s = search ?? (typeof window !== "undefined" ? window.location?.search : "") ?? "";
-    const v = new URLSearchParams(s).get("waterPass");
-    if (v != null) {
-      const lv = String(v).toLowerCase();
-      if (lv === "off" || lv === "0" || lv === "false" || lv === "no") return false;
-      if (lv === "on" || lv === "1" || lv === "true" || lv === "yes") return true;
-    }
-  } catch (_) {}
-  return !!qualityFlags?.waterPass;
-}
+export { waterPassEnabled } from "./terrain_water_flow.js";
 
 const WATER_PASS_VERT = /* glsl */ `
 varying vec2 vUv;
@@ -62,8 +51,86 @@ vec3 viewPos(vec2 uv, float w) {
   return vec3(ndc.x * w / uProj[0][0], ndc.y * w / uProj[1][1], -w);
 }
 
-// 16-step screen-space reflection raymarch with hierarchical traversal fallback
 #define MAX_SSR_STEPS 16
+#ifdef HB_TERRAIN_WATER_PASS
+uniform float uWaterReflect;
+
+vec2 projectUV(vec3 p) {
+  return 0.5 - (p.xy * vec2(uProj[0][0], uProj[1][1])) * (0.5 / p.z);
+}
+
+// The terrain surface itself wrote depth. Only reflect objects behind it
+// along the reflected ray. Work in metres for either depth encoding.
+vec4 surfaceHit(vec3 start, vec3 dir) {
+  float reach = min(60.0, 10.0 - start.z * 1.7);
+  float lo = 0.0;
+  for (int i = 1; i <= MAX_SSR_STEPS; ++i) {
+    float stepT = float(i) / float(MAX_SSR_STEPS);
+    float hi = reach * stepT * stepT;
+    vec3 p = start + dir * hi;
+    vec2 uv = projectUV(p);
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;
+    // At grazing angles several steps can still sample the starting
+    // texel. Its own depth is not an obstruction along the reflected ray.
+    float sceneDepth = viewW(uv);
+    if (sceneDepth > -start.z && -p.z > sceneDepth) {
+      // Refine grazing hits. Reject foreground discontinuities, water
+      // reflecting itself, and the last few pixels along a screen edge.
+      for (int j = 0; j < 3; ++j) {
+        float mid = (lo + hi) * 0.5;
+        vec3 probe = start + dir * mid;
+        float probeDepth = viewW(projectUV(probe));
+        if (probeDepth > -start.z && -probe.z > probeDepth) hi = mid;
+        else lo = mid;
+      }
+      p = start + dir * hi;
+      uv = projectUV(p);
+      float dz = -p.z - viewW(uv);
+      if (dz > 0.25 + hi * 0.035) break;
+      vec4 hit = texture2D(tOpaqueColor, uv);
+      if (hit.a < 0.0) break;
+      vec2 edge = smoothstep(vec2(0.0), vec2(0.06), min(uv, 1.0 - uv));
+      float weight = edge.x * edge.y * smoothstep(0.05, 0.7, hi)
+                     * (1.0 - smoothstep(0.72, 1.0, hi / reach));
+      return vec4(hit.rgb, weight);
+    }
+    lo = hi;
+  }
+  return vec4(0.0);
+}
+
+void main() {
+  vec4 src = texelFetch(tOpaqueColor, ivec2(gl_FragCoord.xy), 0);
+  // Preserve non-water (including the grass AO marker) bit for bit.
+  gl_FragColor = src;
+  if (src.a >= 0.0) return;
+  gl_FragColor.a = 1.0;
+  if (src.a > -7.0 || src.a < -8.0 || uWaterReflect <= 0.0) return;
+  float depth = viewW(vUv);
+  if (depth <= 0.0 || depth >= 160.0) return;
+  vec3 start = viewPos(vUv, depth);
+  vec3 eye = normalize(start);
+  vec3 up = uViewMatrix[1].xyz;
+  float incidence = -dot(eye, up);
+  float slope = (-src.a - 7.5) / 1.75;
+  float ndotv = clamp(incidence - slope, 0.0, 1.0);
+  vec3 ray = normalize(eye + 2.0 * ndotv * up);
+  float lift = dot(ray, up);
+  if (ray.z >= -0.01 || lift < 0.015 || incidence <= 0.0) return;
+  vec4 hit = surfaceHit(start, ray);
+  if (hit.a <= 0.0) return;
+  // The stock shader already added the reflected sky and sun glitter.
+  // Substitute a local reflection only where we can see the obstruction.
+  float fade = 1.0 - smoothstep(30.0, 160.0, depth);
+  vec3 sky = textureLod(uEnvCube, mat3(uInvView) * ray, mix(2.5, 0.6, fade)).rgb;
+  float fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+  float weight = hit.a * smoothstep(0.015, 0.1, lift) * fade * uWaterReflect * fresnel;
+  // One slope represents a two-axis ripple. The exact sky texel can
+  // differ near sunset, so keep some of the lit body in every channel.
+  gl_FragColor.rgb = max(src.rgb * 0.15, src.rgb + (hit.rgb - sky) * weight);
+}
+#else
+// Standalone flat-water preview, where the input depth is the seabed.
 vec4 marchHiZRay(vec3 rayOrigin, vec3 rayDir, sampler2D depthMap, mat4 projMatrix) {
   vec3 pos = rayOrigin;
   vec3 stepVec = rayDir * (1.0 / float(MAX_SSR_STEPS));
@@ -182,6 +249,7 @@ void main() {
 
   gl_FragColor = vec4(litWater, sceneColor.a);
 }
+#endif
 `;
 
 export class WaterPass extends Pass {
@@ -191,6 +259,7 @@ export class WaterPass extends Pass {
     this.camera = camera;
     this.options = options;
     this.needsSwap = true;
+    this.needsDepthTexture = true;
 
     this.renderTarget = new THREE.WebGLRenderTarget(1, 1, {
       minFilter: THREE.LinearFilter,
@@ -201,12 +270,14 @@ export class WaterPass extends Pass {
 
     const ext = options.waterExtinction || [0.22, 0.10, 0.04];
     this.material = new THREE.ShaderMaterial({
+      defines: options.terrainMask ? { HB_TERRAIN_WATER_PASS: 1 } : {},
       vertexShader: WATER_PASS_VERT,
       fragmentShader: WATER_PASS_FRAG,
       uniforms: {
         tOpaqueColor: { value: null },
         tDepth: { value: options.depthTexture || null },
-        uEnvCube: { value: options.envCubeTexture || null },
+        uEnvCube: { value: options.envCubeTexture?.isCubeTexture ? options.envCubeTexture : null },
+        uWaterReflect: { value: 0 },
         uRes: { value: new THREE.Vector2(1, 1) },
         uNearFar: { value: new THREE.Vector2(camera?.near || 0.1, camera?.far || 5000.0) },
         uLogFC: { value: Math.log2((camera?.far || 5000.0) + 1.0) },
@@ -243,6 +314,10 @@ export class WaterPass extends Pass {
     this.material.uniforms.uRes.value.set(width, height);
   }
 
+  setDepthTexture(depthTexture) {
+    this.material.uniforms.tDepth.value = depthTexture ?? null;
+  }
+
   render(renderer, inputBuffer, outputBuffer) {
     const u = this.material.uniforms;
     u.tOpaqueColor.value = inputBuffer.texture;
@@ -251,12 +326,12 @@ export class WaterPass extends Pass {
     } else if (this.options.depthTexture) {
       u.tDepth.value = this.options.depthTexture;
     }
-    if (typeof this.options.envCubeSource === "function") {
-      const cube = this.options.envCubeSource();
-      if (cube) u.uEnvCube.value = cube;
-    } else if (this.options.envCubeTexture) {
-      u.uEnvCube.value = this.options.envCubeTexture;
-    }
+    // scene.environment is normally a 2D PMREM atlas. A samplerCube
+    // must bind the live sky cube, including after IBL rebuilds.
+    const cube = this.options.envCubeSource ? this.options.envCubeSource() : this.options.envCubeTexture;
+    u.uEnvCube.value = cube?.isCubeTexture ? cube : null;
+    u.uWaterReflect.value = u.uEnvCube.value && u.tDepth.value
+      ? this.options.waterReflectSource?.() ?? 0.35 : 0;
     if (typeof this.options.waterLevelSource === "function") {
       u.uWaterLevel.value = this.options.waterLevelSource();
     } else if (this.options.waterLevel !== undefined) {

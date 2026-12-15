@@ -24,6 +24,7 @@
 
 import { withWarmTarget } from "./shader_prewarm.js";
 import { ensureBloodDecalPool } from "./blood_decals.js";
+import { BURST_SHAPE_NAMES, burstFxEnabled, prepareBurstMaterial } from "./play_effect_burst_fx.js";
 
 export const BAKE_PREWARM = (() => {
   try {
@@ -285,6 +286,48 @@ async function _runArchetypeWarm(scene3d) {
     if (tries > 0 && typeof setTimeout === "function") setTimeout(() => warmBlood(tries - 1), 10000);
   };
   warmBlood(6);
+  // Keep the showcase dependencies out of the world bake's import graph.
+  // Its shared materials are also used for portals when bursts are disabled.
+  let showcase;
+  try {
+    const fx = await import("./vfx/fx_showcase.js");
+    showcase = fx.prepareShowcaseMaterials();
+  } catch (_) { /* lazy compile on the first effect */ }
+  const burstsOn = burstFxEnabled();
+  if (burstsOn || showcase) {
+    // The late particle pass uses world fog in an unlit scene. The glow
+    // pass has neither fog nor lights. Compiling only in host.scene would
+    // miss both sets of shader programs on the first cast.
+    const pipeline = host.atmospherePipeline;
+    const late = pipeline?.particlesOverCloudsPass || pipeline?.particlesOverHazePass;
+    const world = late ? new THREE.Scene() : host.scene;
+    if (late) world.fog = host.scene?.fog || null;
+    const bursts = [];
+    if (burstsOn) {
+      for (let shape = 0; shape < BURST_SHAPE_NAMES.length; shape++) {
+        bursts.push(new THREE.Mesh(geom, prepareBurstMaterial(THREE, shape)));
+        count++;
+      }
+    }
+    for (const glow of pipeline?.fxGlow ? [false, true] : [false]) {
+      const proxies = new THREE.Group();
+      // Without fog or lights the two burst keys coincide. The showcase
+      // glow has its own fragment shader define in either case.
+      if (!glow || !late || world.fog) {
+        for (const mesh of bursts) proxies.add(mesh);
+      }
+      if (showcase) {
+        proxies.add(new THREE.Mesh(showcase.geometry, glow ? showcase.glow : showcase.world));
+        count++;
+      }
+      if (!proxies.children.length) continue;
+      try {
+        await guardedCompileAsync(renderer, proxies, camera, glow ? new THREE.Scene() : world);
+      } catch (_) { /* compile on the first cue */ }
+    }
+    // The showcase owns its materials. Only the burst proxies need parking.
+    for (const mesh of bursts) group.add(mesh);
+  }
   // Park (never dispose) — see the refcount note above. Parked on the HOST
   // (the facade probes read) as well as the caller's bag.
   host._archetypeWarmGroup = group;

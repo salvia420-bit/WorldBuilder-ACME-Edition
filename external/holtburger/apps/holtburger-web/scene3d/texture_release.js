@@ -9,7 +9,7 @@
 // single lever in the whole investigation — bigger than every cache budget in
 // this codebase put together.
 //
-// WHY IT IS DEFAULT-OFF, AND WHAT HAS TO BE TRUE BEFORE IT IS NOT.
+// Release is enabled by default for recoverable planes.
 // Releasing is only safe once nothing else needs those bytes back:
 //
 //   (a) the statics atlas must stage layers from somewhere else. It reads
@@ -17,7 +17,7 @@
 //       (`:297-341`), and "uploaded first, atlased later" is routine — LRU
 //       evict → re-enter frees the layer while the texture survives
 //       (`landblock_lru.js:1730` skips `__cacheOwned`). `scene3d/surface_planes.js`
-//       is that somewhere else; the atlas call sites are the remaining work.
+//       provides the synchronous read path.
 //   (b) the BATCHING gates must ask "can pixels be supplied", not "does this
 //       texture still carry bytes". `statics.js` was converted 2026-08-05; the
 //       twin at `static_atlas.js:1121` is the other half. Miss this and every
@@ -28,10 +28,9 @@
 //       ~7× per session on the 1070. `scene3d/texture_rehydrate.js` is that
 //       path, and this module is its first real caller.
 //
-// (c) is done. (a) and (b) are in flight. Until they land, `?texFreeCpu=on` is
-// the only way to turn this on, and turning it on before (a)/(b) WILL unbatch
-// statics. That is written here rather than in a ticket because the flag is one
-// keystroke and the failure is silent.
+// At upload we verify the actual plane in the main-thread memo. A worker
+// result or a transformed map can have the same DID as a different DAT
+// image. Keep the originals when recovery cannot reproduce them.
 //
 // ST5 RE-SCOPE (2026-08-09, T15 `?texCompressedOnly`): on the compressed-only
 // arm this module's population shrinks to the legacy-RGBA8 residue. A
@@ -58,7 +57,7 @@
 //     a context loss.
 
 import { registerReleasedTexture, unregisterReleasedTexture } from "./texture_rehydrate.js";
-import { PLANE, planeFor, warmPlanes } from "./surface_planes.js";
+import { PLANE, canRefillPlane, planeFor, warmPlanes } from "./surface_planes.js";
 
 let _landscapeCpuReleaseEnabled = false;
 
@@ -93,7 +92,7 @@ export function texFreeCpuEnabled(
   }
 }
 
-const _stats = { released: 0, bytesReleased: 0, refilled: 0, refillFailed: 0, skipped: 0 };
+const _stats = { released: 0, bytesReleased: 0, refilled: 0, refillFailed: 0, skipped: 0, keptForStaging: 0 };
 
 /** Bytes a plane holds, for the diag and for the rehydrate registry's report. */
 function planeBytes(tex) {
@@ -134,6 +133,11 @@ export function armCpuRelease(tex, plane, surfaceDid, opts = {}) {
   const prevOnUpdate = typeof tex.onUpdate === "function" ? tex.onUpdate : null;
   tex.onUpdate = function (t) {
     try { prevOnUpdate?.call(this, t); } catch (_) { /* never break an upload */ }
+    if (!tex.__cpuReleaseArmed || !planeBytes(tex)) return;
+    if (!opts.force && !canRefillPlane(tex, plane, surfaceDid)) {
+      _stats.keptForStaging++;
+      return;
+    }
     releaseNow(tex, plane, surfaceDid);
   };
   return true;
@@ -141,7 +145,7 @@ export function armCpuRelease(tex, plane, surfaceDid, opts = {}) {
 
 /** Convenience armer for streamed landscape textures. */
 export function armLandscapeTexture(tex, surfaceDid, plane = "albedo") {
-  return armCpuRelease(tex, plane, surfaceDid, { landscape: true, force: true });
+  return armCpuRelease(tex, plane, surfaceDid, { landscape: true });
 }
 
 /**

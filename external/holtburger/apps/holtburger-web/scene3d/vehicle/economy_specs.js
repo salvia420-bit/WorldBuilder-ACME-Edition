@@ -90,6 +90,14 @@ export const CIVIC_KIND = Object.freeze({
   PublicCommonsStarterHearth: 61,
 });
 
+// Fixed public fixtures spawned by the town registry. Their clearance is
+// specified in local metres from the centre, before the heading is applied.
+export const TOWN_FLOORS = Object.freeze({
+  [CIVIC_WCID.TownControlNode]: Object.freeze([2.12, 2.12]),
+  [CIVIC_WCID.TownDepotApron]: Object.freeze([2.20, 3.60]),
+  [CIVIC_WCID.PublicCommonsStarterHearth]: Object.freeze([1.60, 1.60]),
+});
+
 export const ECONOMY_DEPLOYABLE_WCID = Object.freeze({
   ...PROSPECTING_WCID,
   ...INDUSTRIAL_SKID_WCID,
@@ -386,30 +394,30 @@ export const SPECIALIZED_CONTAINER_SPECS = Object.freeze({
 });
 
 export const ECONOMY_UNIT_SPECS = Object.freeze({
-  4000070: Object.freeze({ wcid: 4000070, kind: 38, key: "GprScanner", category: "prospecting", powerKw: -1.5, footprint: "pallet" }),
-  4000071: Object.freeze({ wcid: 4000071, kind: 39, key: "VibroseisSeismic", category: "prospecting", powerKw: -4.0, footprint: "pallet" }),
-  4000072: Object.freeze({ wcid: 4000072, kind: 40, key: "DiamondCoreDrill", category: "prospecting", powerKw: -18.0, footprint: "pallet" }),
-  4000073: Object.freeze({ wcid: 4000073, kind: 41, key: "MobileAssayLab", category: "prospecting", powerKw: -6.0, footprint: "pallet" }),
-  4000074: Object.freeze({ wcid: 4000074, kind: 42, key: "CoreSampleCrate", category: "prospecting", powerKw: 0.0, footprint: "pallet" }),
-  4000075: Object.freeze({ wcid: 4000075, kind: 43, key: "BoreholeMiner", category: "industry", powerKw: -28.0, footprint: "20ft" }),
-  4000076: Object.freeze({ wcid: 4000076, kind: 44, key: "JawCrusher", category: "industry", powerKw: -45.0, footprint: "20ft" }),
-  4000077: Object.freeze({ wcid: 4000077, kind: 45, key: "Concentrator", category: "industry", powerKw: -35.0, footprint: "20ft" }),
-  4000078: Object.freeze({ wcid: 4000078, kind: 46, key: "RotaryOilRig", category: "industry", powerKw: -85.0, footprint: "40ft" }),
-  4000079: Object.freeze({ wcid: 4000079, kind: 47, key: "PumpjackTree", category: "industry", powerKw: -15.0, footprint: "20ft" }),
-  4000080: Object.freeze({ wcid: 4000080, kind: 48, key: "ThreePhaseSeparator", category: "industry", powerKw: -12.0, footprint: "20ft" }),
-  4000081: Object.freeze({ wcid: 4000081, kind: 49, key: "AduRefinery", category: "industry", powerKw: -60.0, footprint: "20ft" }),
-  4000082: Object.freeze({ wcid: 4000082, kind: 50, key: "HdtVduDewaxer", category: "industry", powerKw: -55.0, footprint: "20ft" }),
-  4000083: Object.freeze({ wcid: 4000083, kind: 51, key: "PyroSmelter", category: "industry", powerKw: -75.0, footprint: "20ft" }),
-  4000084: Object.freeze({ wcid: 4000084, kind: 52, key: "ContactAcidWorks", category: "industry", powerKw: -40.0, footprint: "20ft" }),
-  4000085: Object.freeze({ wcid: 4000085, kind: 53, key: "BioProcessorTannery", category: "industry", powerKw: -18.0, footprint: "20ft" }),
-  4000086: Object.freeze({ wcid: 4000086, kind: 54, key: "IndustrialGenset150kW", category: "industry", powerKw: 150.0, footprint: "20ft" }),
-  4000087: Object.freeze({ wcid: 4000087, kind: 55, key: "IndustrialBess18MJ", category: "industry", powerKw: 0.0, capacityJoules: 18000000, footprint: "20ft" }),
-  4000090: Object.freeze({ wcid: 4000090, kind: 56, key: "TownControlNode", category: "civic", powerKw: 0.0, footprint: "civic" }),
-  4000091: Object.freeze({ wcid: 4000091, kind: 57, key: "TownDepotApron", category: "civic", powerKw: 0.0, footprint: "civic" }),
-  4000092: Object.freeze({ wcid: 4000092, kind: 58, key: "ForwardSiegeBeacon", category: "civic", powerKw: 0.0, footprint: "civic" }),
-  4000093: Object.freeze({ wcid: 4000093, kind: 59, key: "TownMint", category: "civic", powerKw: -30.0, footprint: "20ft" }),
-  4000094: Object.freeze({ wcid: 4000094, kind: 60, key: "TownWorkshop", category: "civic", powerKw: -25.0, footprint: "20ft" }),
-  4000095: Object.freeze({ wcid: 4000095, kind: 61, key: "PublicCommonsStarterHearth", category: "civic", powerKw: 0.0, footprint: "civic" }),
+  4000070: Object.freeze({ wcid: 4000070, kind: 38, key: "GprScanner", name: "GPR scanner", category: "prospecting", powerKw: -1.5, footprint: "pallet" }),
+  4000071: Object.freeze({ wcid: 4000071, kind: 39, key: "VibroseisSeismic", name: "Seismic survey unit", category: "prospecting", powerKw: -4.0, footprint: "pallet" }),
+  4000072: Object.freeze({ wcid: 4000072, kind: 40, key: "DiamondCoreDrill", name: "Diamond core drill", category: "prospecting", powerKw: -18.0, footprint: "pallet" }),
+  4000073: Object.freeze({ wcid: 4000073, kind: 41, key: "MobileAssayLab", name: "Mobile assay lab", category: "prospecting", powerKw: -6.0, footprint: "pallet" }),
+  4000074: Object.freeze({ wcid: 4000074, kind: 42, key: "CoreSampleCrate", name: "Core sample crate", category: "prospecting", powerKw: 0.0, footprint: "pallet" }),
+  4000075: Object.freeze({ wcid: 4000075, kind: 43, key: "BoreholeMiner", name: "Borehole miner", category: "industry", powerKw: -28.0, footprint: "20ft" }),
+  4000076: Object.freeze({ wcid: 4000076, kind: 44, key: "JawCrusher", name: "Jaw crusher", category: "industry", powerKw: -45.0, footprint: "20ft" }),
+  4000077: Object.freeze({ wcid: 4000077, kind: 45, key: "Concentrator", name: "Concentrator", category: "industry", powerKw: -35.0, footprint: "20ft" }),
+  4000078: Object.freeze({ wcid: 4000078, kind: 46, key: "RotaryOilRig", name: "Rotary oil rig", category: "industry", powerKw: -85.0, footprint: "40ft" }),
+  4000079: Object.freeze({ wcid: 4000079, kind: 47, key: "PumpjackTree", name: "Pumpjack", category: "industry", powerKw: -15.0, footprint: "20ft" }),
+  4000080: Object.freeze({ wcid: 4000080, kind: 48, key: "ThreePhaseSeparator", name: "Three-phase separator", category: "industry", powerKw: -12.0, footprint: "20ft" }),
+  4000081: Object.freeze({ wcid: 4000081, kind: 49, key: "AduRefinery", name: "ADU refinery", category: "industry", powerKw: -60.0, footprint: "20ft" }),
+  4000082: Object.freeze({ wcid: 4000082, kind: 50, key: "HdtVduDewaxer", name: "Dewaxer", category: "industry", powerKw: -55.0, footprint: "20ft" }),
+  4000083: Object.freeze({ wcid: 4000083, kind: 51, key: "PyroSmelter", name: "Smelter", category: "industry", powerKw: -75.0, footprint: "20ft" }),
+  4000084: Object.freeze({ wcid: 4000084, kind: 52, key: "ContactAcidWorks", name: "Acid works", category: "industry", powerKw: -40.0, footprint: "20ft" }),
+  4000085: Object.freeze({ wcid: 4000085, kind: 53, key: "BioProcessorTannery", name: "Tannery", category: "industry", powerKw: -18.0, footprint: "20ft" }),
+  4000086: Object.freeze({ wcid: 4000086, kind: 54, key: "IndustrialGenset150kW", name: "150 kW generator", category: "industry", powerKw: 150.0, footprint: "20ft" }),
+  4000087: Object.freeze({ wcid: 4000087, kind: 55, key: "IndustrialBess18MJ", name: "18 MJ battery", category: "industry", powerKw: 0.0, capacityJoules: 18000000, footprint: "20ft" }),
+  4000090: Object.freeze({ wcid: 4000090, kind: 56, key: "TownControlNode", name: "Town compass", category: "civic", powerKw: 0.0, footprint: "civic" }),
+  4000091: Object.freeze({ wcid: 4000091, kind: 57, key: "TownDepotApron", name: "Depot pad", category: "civic", powerKw: 0.0, footprint: "civic" }),
+  4000092: Object.freeze({ wcid: 4000092, kind: 58, key: "ForwardSiegeBeacon", name: "Siege beacon", category: "civic", powerKw: 0.0, footprint: "civic" }),
+  4000093: Object.freeze({ wcid: 4000093, kind: 59, key: "TownMint", name: "Town mint", category: "civic", powerKw: -30.0, footprint: "20ft" }),
+  4000094: Object.freeze({ wcid: 4000094, kind: 60, key: "TownWorkshop", name: "Town workshop", category: "civic", powerKw: -25.0, footprint: "20ft" }),
+  4000095: Object.freeze({ wcid: 4000095, kind: 61, key: "PublicCommonsStarterHearth", name: "Public hearth", category: "civic", powerKw: 0.0, footprint: "civic" }),
 });
 
 export function resolveEconomyWcid(wcidOrKind) {

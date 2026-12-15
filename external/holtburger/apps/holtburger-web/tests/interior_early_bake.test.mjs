@@ -40,6 +40,8 @@ globalThis.location = { search: "?noEnvcellTimeSlice=1" };
 const on = await import("../scene3d/cells.js");
 globalThis.location = { search: "?noEnvcellTimeSlice=1&interiorEarlyBake=off" };
 const off = await import("../scene3d/cells.js?interiorEarlyBake=off");
+globalThis.location = { search: "?noEnvcellTimeSlice=1&cellDropMarkers=on" };
+const showMarkers = await import("../scene3d/cells.js?cellDropMarkers=on");
 globalThis.location = { search: "?noEnvcellTimeSlice=1" };
 
 const LB = 0x86020000;
@@ -231,6 +233,22 @@ await t("E2 ON: no duplicate Step B/C work (one mesh fetch, each surface decoded
   assert.ok(r.meshesHandedOut.every((m) => m.freed === 1), "every early mesh consumed (freed) exactly once");
   const stats = globalThis.window?.__interiorEarlyBake;
   if (stats) assert.ok(stats.staticsJoined >= 1);
+}));
+
+await t("drop markers skip both mesh paths, while adjacent props and the editor opt-in still draw", quiet(async () => {
+  const marker = 0x02000c39;
+  for (const mod of [on, off, showMarkers]) {
+    const r = rig({ stabs: [STAB_A, marker, STAB_B] });
+    const p = mod.buildEnvCellsForLandblock(r.scene3d, LB, r.wasm);
+    await settle();
+    r.placementsGate.resolve();
+    const sum = await p;
+    const ids = mod === showMarkers ? [STAB_A, marker, STAB_B] : [STAB_A, STAB_B];
+    assert.equal(r.mmCalls(), 1);
+    assert.ok(r.log.some(l => l.startsWith("mm:" + ids.map(hex).join(",") + ":")), r.log.join(" "));
+    assert.equal(sum.staticObjectCount, ids.length);
+    assert.equal(sum.skippedNoMesh, 0);
+  }
 }));
 
 await t("E3 ON: the deps call rejects → the build completes the old way", quiet(async () => {

@@ -421,6 +421,9 @@ export async function attachParticleEmitters(scene3d, placements, wasmExports, o
           blocking: spec.blocking === true,        // Phase-3 ambient: false
         };
         let id = 0;
+        // Static foliage can keep the exact request until the camera is
+        // close. It acquires an owner-scoped ID only when actually built.
+        if (useReg && opts.deferEmitter?.(comp.id, ownerKey, manager, req, p)) continue;
         try {
           // eslint-disable-next-line no-await-in-loop
           id = useReg

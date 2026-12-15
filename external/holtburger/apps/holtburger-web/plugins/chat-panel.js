@@ -43,6 +43,7 @@
 // URL knob: `?chatFade=1` (persisted `hb_chat_panel_fade`) — retail default/
 // active opacity: 45% at rest, opaque on hover or while typing.
 
+import { chatFadeEnabled, setChatFade } from "../ui/hud_preferences.js";
 import { setAcText } from "../ui/ac_font.js";
 import {
   attachWindowPosition, attachEdgeResizers, persistWindowSize, WINDOW_ID,
@@ -73,7 +74,6 @@ const BUTTON_FONT_ID = 0x40000002;  // ChatTargetButtonText / SendButton (16×16
 const LABEL_COLOR = "#fff4dc";
 const LS_FILTER = "hb_chat_panel_filter";
 const LS_SAVED_HEIGHT = "hb_chat_panel_saved_height";   // maximise sentinel (pre-overhaul key)
-const LS_FADE = "hb_chat_panel_fade";
 const LS_CHAR_OPTIONS = "holtburger_character_options_v1"; // options-panel local cache
 const OPT_STAY_IN_CHAT = 0x0B;   // CharacterOption StayInChatModeAfterSendingMessage
 const OPT_TIMESTAMPS = 0x21;     // CharacterOption DisplayTimestamps
@@ -85,7 +85,7 @@ const CSS = `
     --hb-chat-text-font: "Times New Roman", Times, "Liberation Serif", "Nimbus Roman", serif;
     position: fixed;
     left: 8px;
-    bottom: 8px;
+    bottom: calc(8px + var(--hb-chat-lift, 0px));
     z-index: 50;
     /* Retail 410, but never into the centred toolbar (310 wide) on a
        narrow HUD viewport (HUD overhaul 2026-10-05; a persisted user size
@@ -427,10 +427,9 @@ export function mount(_ctx) {
   // Opt-in fade: `?chatFade=1` or persisted `hb_chat_panel_fade=1`.
   try {
     const p = new URLSearchParams(window.location.search).get("chatFade");
-    if (p === "1") writeLocal(LS_FADE, "1");
-    else if (p === "0") writeLocal(LS_FADE, null);
+    if (p === "1" || p === "0") setChatFade(p === "1");
   } catch (_) {}
-  if (readLocal(LS_FADE) === "1") overlay.dataset.fade = "1";
+  if (chatFadeEnabled()) overlay.dataset.fade = "1";
 
   // ── Body: gutter + log + maximize + pill + empty state ────────────────
   const body = document.createElement("div");

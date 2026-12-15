@@ -211,6 +211,19 @@ export function zoomAt(view, ax, ay, nextScale) {
   return { scale: nextScale, ox: ax - (ax - view.ox) * k, oy: ay - (ay - view.oy) * k };
 }
 
+/** Keep the map location between two fingers attached to their midpoint
+ * through simultaneous zoom and pan, including a zoom-limit clamp. */
+export function pinchView(view, a, b, p, q, minScale, maxScale) {
+  const distance = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+  const ratio = Math.hypot(p.x - q.x, p.y - q.y) / distance;
+  const next = Math.min(maxScale, Math.max(minScale, view.scale * ratio));
+  const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
+  const out = zoomAt(view, x, y, next);
+  out.ox += (p.x + q.x) / 2 - x;
+  out.oy += (p.y + q.y) / 2 - y;
+  return out;
+}
+
 /** Whole map centred in a w×h viewport. */
 export function fitView(w, h, pad = 0.96) {
   const scale = Math.max(0.05, Math.min(w / MAP_W, h / MAP_H) * pad);
@@ -297,9 +310,83 @@ export function placeLabels(items, viewW, viewH, pad = 2) {
   return out;
 }
 
+// End a walk at its trigger. Only resume it at the landing identified
+// by that leg index. Names can repeat and the last leg can be a portal.
+export function projectMapRoute({ from, legs, landings, recorded, legacy } = {}) {
+  const xy = p => {
+    if (!p || !Number.isInteger(p.lb) || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+    const { ew, ns } = lbToCoords(p.lb, p.x, p.y);
+    return coordsToMapPx(ew, ns);
+  };
+  const start = xy(from);
+  if (!start || !Array.isArray(legs) || !legs.length) return null;
+  const arrivals = new Map();
+  for (const p of Array.isArray(landings) ? landings : []) {
+    if (!Number.isInteger(p?.leg) || !legs[p.leg]?.portal || arrivals.has(p.leg) ||
+        !Number.isFinite(p.ew) || !Number.isFinite(p.ns) || Math.abs(p.ew) > 103 || Math.abs(p.ns) > 103) return null;
+    arrivals.set(p.leg, coordsToMapPx(p.ew, p.ns));
+  }
+  const runs = [];
+  let last = start, run;
+  function extend(kind, point) {
+    if (run?.kind !== kind) {
+      run = { kind, points: [last] };
+      runs.push(run);
+    }
+    run.points.push(point);
+    last = point;
+  }
+  // Saved routes record samples, not the planner's verified portal
+  // landings. Start a separate line after each portal, so an unknown
+  // crossing never appears as a walk across the continent. Legacy
+  // recordings put the flag on arrival and need a break on both sides.
+  if (recorded) {
+    let skip = false;
+    for (const leg of legs) {
+      const p = xy(leg);
+      if (!p || leg.indoor) return null;
+      if (skip || (legacy && leg.portal)) {
+        last = p;
+        run = null;
+      }
+      extend("recorded", p);
+      if (leg.portal) runs.push({ kind: "portal", points: [p] });
+      skip = !!leg.portal;
+    }
+    return { start, runs, end: last };
+  }
+  for (let i = 0; i < legs.length; i++) {
+    const leg = legs[i], p = xy(leg);
+    if (!p) return null;
+    extend(leg.stitch ? "gap" : "walk", p);
+    if (leg.portal) {
+      if (!arrivals.has(i)) return null;
+      extend("portal", arrivals.get(i));
+    }
+  }
+  return { start, runs, end: last };
+}
+
+export function fitMapRoute(route, width, height, maxScale = MAX_SCALE) {
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const { points } of route.runs) {
+    for (const { x, y } of points) {
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+      y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+    }
+  }
+  const scale = Math.min(maxScale,
+    Math.max(1, width - 72) / Math.max(x1 - x0, 0.01),
+    Math.max(1, height - 72) / Math.max(y1 - y0, 0.01));
+  return centreView(scale, width, height, (x0 + x1) / 2, (y0 + y1) / 2);
+}
+
 /** Validate a persisted waypoint. Allows coordinates across Dereth and Dericost (-110..410 NS). */
 export function sanitizeWaypoint(raw) {
   if (!raw || typeof raw !== "object") return null;
+  // A pinned destination can be used for travel. Reject empty coordinates
+  // before Number() can turn them into a valid-looking zero.
+  if (![raw.ew, raw.ns].every(n => typeof n === "number" || (typeof n === "string" && n.trim()))) return null;
   const ew = Number(raw.ew);
   const ns = Number(raw.ns);
   if (!Number.isFinite(ew) || !Number.isFinite(ns) || Math.abs(ew) > 110 || ns < -110 || ns > 410) return null;
@@ -868,7 +955,11 @@ function ensureStyles() {
     /* ── Expanded world map (#hb-map-overlay) ── */
     #${OVERLAY_ID} {
       display: flex; flex-direction: column;
-      z-index: 600; min-width: 360px; min-height: 320px;
+      z-index: 600; box-sizing: border-box;
+      --map-width-limit: calc(100 * var(--hb-hud-vw, 1vw) - 8px);
+      --map-height-limit: calc(100 * var(--hb-hud-vh, 1vh) - 8px);
+      min-width: min(360px, var(--map-width-limit)); max-width: var(--map-width-limit);
+      min-height: min(320px, var(--map-height-limit)); max-height: var(--map-height-limit);
     }
     #${OVERLAY_ID}[hidden] { display: none; }
     #${OVERLAY_ID}:focus { outline: none; }
@@ -881,6 +972,14 @@ function ensureStyles() {
     #${OVERLAY_ID} .hb-wm-toolbar .hbk-icon-btn { font-size: 15px; line-height: 1; font-family: var(--hbk-font); }
     #${OVERLAY_ID} .hb-wm-sep { width: 1px; align-self: stretch; margin: 2px 2px; background: var(--hbk-gold-deep); }
     #${OVERLAY_ID} .hb-wm-date { flex: 1 1 160px; min-width: 0; overflow: hidden; display: flex; justify-content: flex-end; }
+    #${OVERLAY_ID} .hb-wm-route { color: var(--hbk-text); gap: 5px 12px; background: #191611; font-size: 12px; }
+    #${OVERLAY_ID} .hb-wm-route, #${OVERLAY_ID} .hb-wm-route span { align-items: center; }
+    #${OVERLAY_ID} .hb-wm-route[hidden], #${OVERLAY_ID} .hb-wm-route span[hidden] { display: none; }
+    #${OVERLAY_ID} .hb-wm-route span { display: inline-flex; gap: 5px; }
+    #${OVERLAY_ID} .hb-wm-route span::before { content: ""; width: 20px; border-top: 3px solid currentColor; }
+    #${OVERLAY_ID} .hb-wm-route [data-kind="gap"]::before { border-top-style: dashed; }
+    #${OVERLAY_ID} .hb-wm-route [data-kind="portal"]::before { border-top-style: dotted; }
+
     #${OVERLAY_ID} .hb-wm-stage { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; background: #16110a; }
     #${OVERLAY_ID} .hb-wm-canvas { position: absolute; left: 0; top: 0; display: block; cursor: grab; touch-action: none; }
     #${OVERLAY_ID} .hb-wm-canvas.is-dragging { cursor: grabbing; }
@@ -894,6 +993,56 @@ function ensureStyles() {
     #${OVERLAY_ID} .hb-wm-pin { display: inline-flex; align-items: center; gap: 4px; }
     #${OVERLAY_ID} .hb-wm-pin .hbk-icon-btn { width: 16px; height: 16px; font-size: 11px; }
     #${OVERLAY_ID} .hb-wm-pin[hidden] { display: none; }
+    #${OVERLAY_ID} .hb-wm-route button { margin-left: auto; min-height: 24px; padding: 0 8px; }
+    #${OVERLAY_ID} .hb-wm-me, #${OVERLAY_ID} .hb-wm-pin { flex-shrink: 0; max-width: 100%; }
+    #${OVERLAY_ID}.hb-wm-narrow .hb-wm-status { flex-wrap: wrap; gap: 4px 8px; }
+    #${OVERLAY_ID}.hb-wm-narrow .hb-wm-pin {
+      flex: 1 0 100%; justify-content: space-between; min-width: 0;
+    }
+    #${OVERLAY_ID}.hb-wm-narrow .hb-wm-cursor { flex: 1; text-align: right; }
+    @media (max-width: 820px), (max-height: 540px), (pointer: coarse) {
+      /* Keep targets usable even when the HUD shrinks to 60 percent. */
+      #${OVERLAY_ID} {
+        --map-target: max(26px, calc(28px / var(--hb-ui-scale, 1)));
+        --map-font: max(13px, calc(12px / var(--hb-ui-scale, 1)));
+      }
+      #${OVERLAY_ID} .hb-wm-toolbar { gap: 3px 8px; }
+      #${OVERLAY_ID} .hb-wm-toolbar button,
+      #${OVERLAY_ID} .hb-wm-toolbar label,
+      #${OVERLAY_ID} .hb-wm-pin .hbk-icon-btn {
+        min-height: var(--map-target);
+        min-width: var(--map-target);
+        font-size: var(--map-font);
+      }
+      #${OVERLAY_ID} .hb-wm-toolbar label { gap: 6px; }
+      #${OVERLAY_ID} > .hbk-titlebar {
+        height: var(--map-target); font-size: var(--map-font);
+      }
+      #${OVERLAY_ID} > .hbk-titlebar .hbk-close {
+        width: var(--map-target); height: var(--map-target);
+      }
+      #${OVERLAY_ID} .hb-wm-toolbar .hbk-icon-btn {
+        font-size: max(18px, calc(17px / var(--hb-ui-scale, 1)));
+      }
+      #${OVERLAY_ID} .hb-wm-toolbar label input {
+        width: var(--map-font); height: var(--map-font); flex-basis: var(--map-font);
+      }
+      #${OVERLAY_ID} .hb-wm-tip.hbk-tooltip {
+        font-size: var(--map-font); max-width: 90%; white-space: normal;
+      }
+      #${OVERLAY_ID} .hb-wm-route, #${OVERLAY_ID} .hb-wm-status { font-size: var(--map-font); }
+      #${OVERLAY_ID} .hb-wm-route strong, #${OVERLAY_ID} .hb-wm-date { display: none; }
+      #${OVERLAY_ID} .hb-wm-pin > span { overflow: hidden; text-overflow: ellipsis; }
+      #${OVERLAY_ID} .hb-wm-pin button { flex-shrink: 0; }
+    }
+    #${OVERLAY_ID}.hb-wm-two-rows .hb-wm-toolbar:not(.hb-wm-route) {
+      row-gap: 1.5px;
+    }
+    #${OVERLAY_ID}.hb-wm-two-rows .hb-wm-sep { flex: 0 0 100%; margin: 0; height: 0; }
+    #${OVERLAY_ID}.hb-wm-two-rows .hb-wm-toolbar:not(.hb-wm-route) .hbk-btn {
+      flex: 1;
+    }
+    #${OVERLAY_ID}.hb-wm-two-rows .hb-wm-toolbar label { flex: 1; justify-content: center; }
   `;
   document.head.appendChild(style);
 }
@@ -1158,6 +1307,8 @@ export const view = {
 // player; 64 puts a landblock at ~60 px and the radar's 75 m range at
 // ~24 px — the "coordinate sheet" end of the range.
 const MAX_SCALE = 64;
+const RELIEF_SCALE = 16;
+const LOCAL_SCALE = 384; // about 1.9 screen pixels per metre
 const FOLLOW_SCALE = 8;
 const BLIP_MIN_SCALE = 16;
 const LB_LINES_MIN_SCALE = 10;
@@ -1167,7 +1318,7 @@ const wm = {
   root: null, stage: null, canvas: null, ctx: null, tipEl: null,
   dateEl: null, meEl: null, cursorEl: null, pinWrap: null, pinEl: null,
   chk: {}, imgs: null,
-  w: 0, h: 0, k: 1, view: null,
+  w: 0, h: 0, k: 1, symbolScale: 1, narrow: false, view: null,
   open: false, raf: 0, drag: null, hover: null, cursor: null,
   prefs: null, sizer: null, font: '"Times New Roman", serif',
   lastSig: "", lastDate: "", lastMe: "", lastPin: null,
@@ -1177,6 +1328,7 @@ function loadPrefs() {
   const raw = lsGet(LS_PREFS) || {};
   return {
     grid: raw.grid === true,
+    relief: raw.relief !== false,
     towns: raw.towns !== false,
     blips: raw.blips !== false,
     follow: raw.follow !== false,
@@ -1184,7 +1336,7 @@ function loadPrefs() {
   };
 }
 function savePrefs() {
-  if (!wm.prefs) return;
+  if (!wm.prefs || wm.preview) return;
   if (wm.view) wm.prefs.scale = wm.view.scale;
   lsSet(LS_PREFS, wm.prefs);
 }
@@ -1199,19 +1351,39 @@ function loadImg(src) {
 
 function overlayDefaultSize() {
   const vp = hudViewport();
+  // Short landscape screens have usable space either side of a square.
+  // In portrait, give the canvas more of the available height. These are
+  // HUD coordinates, so convert the edge margin and limits exactly once.
+  const k = getHudScale();
+  if (vp.width * k <= 820 || vp.height * k <= 540) {
+    return {
+      w: Math.max(360, Math.round(Math.min(vp.width - 16 / k, 960 / k))),
+      h: Math.max(320, Math.round(Math.min(vp.height - 16 / k, 760 / k))),
+    };
+  }
   const h = Math.max(320, Math.min(vp.height - 40, 760));
   const w = Math.max(360, Math.min(vp.width - 40, Math.round(h * 1.2)));
   return { w, h };
 }
 
-function clampOverlayToViewport() {
+// The title bar helper preserves dragged positions. An untouched map uses
+// the centre of the *current* HUD viewport, even when resized while closed.
+// Leave the user's preferred size intact under the CSS viewport limits.
+function fitOverlayToViewport() {
+  if (!wm.open) return;
   const el = wm.root;
-  if (!el) return;
-  const vp = hudViewport();
-  const w = el.offsetWidth;
-  const h = el.offsetHeight;
-  if (w > vp.width - 8) el.style.width = `${Math.max(360, vp.width - 8)}px`;
-  if (h > vp.height - 8) el.style.height = `${Math.max(320, vp.height - 8)}px`;
+  const size = wm.sizer?.getSize();
+  const initial = overlayDefaultSize();
+  if (!size?.width) el.style.width = `${initial.w}px`;
+  if (!size?.height) el.style.height = `${initial.h}px`;
+  if (wm.position?.getState().x != null) {
+    wm.position.reflow();
+  } else {
+    const vp = hudViewport();
+    el.style.left = `${Math.max(0, Math.round((vp.width - el.offsetWidth) / 2))}px`;
+    el.style.top = `${Math.max(0, Math.round((vp.height - el.offsetHeight) / 2))}px`;
+  }
+  resizeCanvas();
 }
 
 function minScale() {
@@ -1259,6 +1431,14 @@ function ensureOverlay() {
     span.textContent = label;
     input.addEventListener("change", () => {
       wm.prefs[key] = input.checked;
+      if (key === "relief" && wm.view) {
+        wm.hover = null;
+        wm.tipEl.style.display = "none";
+        if (wm.preview && wm.fitRoute) wm.view = fitMapRoute(wm.preview, wm.w, wm.h, zoomLimit());
+        else if (wm.view.scale > zoomLimit()) {
+          setView(zoomAt(wm.view, wm.w / 2, wm.h / 2, zoomLimit()));
+        }
+      }
       savePrefs();
       wm.lastSig = "";
       // Hand focus back to the window so M / Esc keep working.
@@ -1267,18 +1447,33 @@ function ensureOverlay() {
     wm.chk[key] = input;
   };
   mkCheck("towns", "Towns", "Show town and outpost names");
+  mkCheck("relief", "Terrain", "Show roads, slopes and nearby building outlines when zoomed in");
   mkCheck("grid", "Grid", "Coordinate grid (landblock lines when zoomed in)");
   mkCheck("blips", "Nearby", "Show nearby players, NPCs and creatures when zoomed in");
   wm.dateEl = makeEl("div", "hb-wm-date", tb);
 
+  wm.legend = makeEl("div", "hb-wm-toolbar hb-wm-route", root);
+  wm.legend.hidden = true;
+  makeEl("strong", "", wm.legend).textContent = "Route preview";
+  for (const [kind, style] of Object.entries(ROUTE_STYLE)) {
+    const sample = makeEl("span", "", wm.legend);
+    sample.dataset.kind = kind;
+    sample.style.color = style.color;
+    sample.textContent = style.label;
+  }
+  const dismiss = makeEl("button", "hbk-btn-small", wm.legend);
+  dismiss.type = "button";
+  dismiss.textContent = "Hide route";
+  dismiss.addEventListener("click", () => clearRoutePreview());
+
   const stage = makeEl("div", "hb-wm-stage", root);
   const canvas = makeEl("canvas", "hb-wm-canvas", stage);
-  canvas.setAttribute("aria-label", "World map. Scroll to zoom, drag to pan, click to drop a waypoint, right-click to clear it.");
+  canvas.setAttribute("aria-label", "World map. Scroll or pinch to zoom, drag to pan, tap to set a waypoint. Tap the pin to clear it.");
   const tipEl = makeEl("div", "hbk-tooltip hb-wm-tip", stage);
 
   const status = makeEl("div", "hbk-footer hb-wm-status", root);
-  wm.meEl = makeEl("span", "", status);
-  wm.cursorEl = makeEl("span", "", status);
+  wm.meEl = makeEl("span", "hb-wm-me", status);
+  wm.cursorEl = makeEl("span", "hb-wm-cursor", status);
   wm.pinWrap = makeEl("span", "hb-wm-pin", status);
   wm.pinEl = makeEl("span", "", wm.pinWrap);
   const pinClear = makeEl("button", "hbk-icon-btn", wm.pinWrap);
@@ -1292,6 +1487,7 @@ function ensureOverlay() {
   zoomIn.addEventListener("click", () => zoomBy(1.5));
   zoomOut.addEventListener("click", () => zoomBy(1 / 1.5));
   centreBtn.addEventListener("click", () => {
+    wm.fitRoute = false;
     const fix = shared.fix;
     if (!fix || !Number.isFinite(fix.ew)) {
       // Nothing to centre on (pre-login / underground with no outdoor
@@ -1321,23 +1517,16 @@ function ensureOverlay() {
   if (typeof ResizeObserver === "function") {
     new ResizeObserver(() => resizeCanvas()).observe(stage);
   }
-  onHudScaleChange(() => { if (wm.open) { clampOverlayToViewport(); resizeCanvas(); } });
-  window.addEventListener("resize", () => { if (wm.open) clampOverlayToViewport(); });
+  onHudScaleChange(fitOverlayToViewport);
+  window.addEventListener("resize", fitOverlayToViewport);
 }
 
 function attachOverlayPosition() {
-  if (wm.positioned) return;
-  wm.positioned = true;
-  const vp = hudViewport();
-  const r = { w: wm.root.offsetWidth, h: wm.root.offsetHeight };
-  attachWindowPosition(wm.root, {
+  if (wm.position) return;
+  wm.position = attachWindowPosition(wm.root, {
     windowId: OVERLAY_WINDOW_ID,
     dragHandle: wm.root.querySelector(".hbk-titlebar"),
     ignoreSelector: "button",
-    defaultPos: {
-      left: `${Math.max(0, Math.round((vp.width - r.w) / 2))}px`,
-      top: `${Math.max(0, Math.round((vp.height - r.h) / 2))}px`,
-    },
   });
 }
 
@@ -1354,12 +1543,20 @@ function resizeCanvas() {
   wm.canvas.style.width = `${w}px`;
   wm.canvas.style.height = `${h}px`;
   // Keep the map point at the centre stable across a resize.
-  if (wm.view && wm.w) {
+  if (wm.preview && wm.fitRoute) {
+    wm.view = fitMapRoute(wm.preview, w, h, zoomLimit());
+  } else if (wm.view && wm.w) {
     wm.view = { ...wm.view, ox: wm.view.ox + (w - wm.w) / 2, oy: wm.view.oy + (h - wm.h) / 2 };
   }
   wm.w = w;
   wm.h = h;
   wm.k = bw / w;
+  // Keep text and the hit regions of the main markers legible on a
+  // scaled-down HUD. Canvas pixels account for DPR separately.
+  wm.symbolScale = Math.max(1, 1 / getHudScale());
+  wm.narrow = w / wm.symbolScale < 560;
+  wm.root.classList.toggle("hb-wm-narrow", wm.narrow);
+  wm.root.classList.toggle("hb-wm-two-rows", w / wm.symbolScale < 420);
   wm.lastSig = "";
 }
 
@@ -1370,13 +1567,14 @@ function localPoint(ev) {
 }
 
 function setView(v) {
+  wm.fitRoute = false;
   wm.view = clampView(v, wm.w, wm.h);
   wm.lastSig = "";
 }
 
 function zoomBy(factor, anchor) {
   if (!wm.view) return;
-  const next = Math.max(minScale(), Math.min(MAX_SCALE, wm.view.scale * factor));
+  const next = Math.max(minScale(), Math.min(zoomLimit(), wm.view.scale * factor));
   // Following: zoom about the player (the view centre) so it stays centred.
   const a = (!anchor || wm.prefs.follow) ? { x: wm.w / 2, y: wm.h / 2 } : anchor;
   setView(zoomAt(wm.view, a.x, a.y, next));
@@ -1388,44 +1586,79 @@ function waypointHit(lx, ly) {
   if (!wp || !wm.view) return false;
   const p = coordsToMapPx(wp.ew, wp.ns);
   const q = toLocalPx(wm.view, p.x, p.y);
-  return Math.abs(lx - q.x) <= 7 && ly <= q.y + 2 && ly >= q.y - 17;
+  const s = wm.symbolScale;
+  return Math.abs(lx - q.x) <= 7 * s && ly <= q.y + 2 * s && ly >= q.y - 17 * s;
 }
 
 function wireCanvas() {
   const c = wm.canvas;
+  function begin(id, point, touch, moved = false) {
+    return { id, point, touch, moved, sx: point.x, sy: point.y, ox: wm.view.ox, oy: wm.view.oy };
+  }
+  function pan(d) {
+    d.moved = true;
+    wm.prefs.follow = false;
+    c.classList.add("is-dragging");
+    wm.hover = null;
+    wm.tipEl.style.display = "none";
+  }
   c.addEventListener("pointerdown", (ev) => {
     if (ev.button !== 0 || !wm.view) return;
     const p = localPoint(ev);
-    wm.drag = { sx: p.x, sy: p.y, ox: wm.view.ox, oy: wm.view.oy, moved: false };
+    const d = wm.drag;
+    if (d) {
+      if (!d.touch || ev.pointerType !== "touch" || d.pinch || d.id === ev.pointerId) return;
+      d.pinch = { id: ev.pointerId, point: p, start: wm.view, a: d.point, b: p };
+      pan(d);
+    } else {
+      wm.drag = begin(ev.pointerId, p, ev.pointerType === "touch");
+    }
     try { c.setPointerCapture(ev.pointerId); } catch (_) {}
   });
   c.addEventListener("pointermove", (ev) => {
     const p = localPoint(ev);
-    wm.cursor = p;
     const d = wm.drag;
     if (d) {
+      const pinch = d.pinch;
+      if (ev.pointerId === d.id) d.point = p;
+      else if (ev.pointerId === pinch?.id) pinch.point = p;
+      else return;
+      if (pinch) {
+        wm.cursor = null;
+        setView(pinchView(pinch.start, pinch.a, pinch.b, d.point, pinch.point, minScale(), zoomLimit()));
+        return;
+      }
+      wm.cursor = p;
       const dx = p.x - d.sx;
       const dy = p.y - d.sy;
-      if (!d.moved && Math.hypot(dx, dy) > 3) {
-        d.moved = true;
-        wm.prefs.follow = false;
-        c.classList.add("is-dragging");
-        wm.tipEl.style.display = "none";
-      }
+      if (!d.moved && Math.hypot(dx, dy) > (d.touch ? 8 : 3)) pan(d);
       if (d.moved) setView({ scale: wm.view.scale, ox: d.ox + dx, oy: d.oy + dy });
       return;
     }
+    wm.cursor = p;
     updateHover(p);
   });
   const endDrag = (ev) => {
     const d = wm.drag;
-    wm.drag = null;
-    c.classList.remove("is-dragging");
+    if (!d || (d.id !== ev.pointerId && d.pinch?.id !== ev.pointerId)) return;
+    if (d.pinch) {
+      // Resume a one-finger pan from here. Neither release is a tap.
+      const remaining = ev.pointerId === d.id ? d.pinch : d;
+      wm.drag = begin(remaining.id, remaining.point, true, true);
+    } else {
+      wm.drag = null;
+      c.classList.remove("is-dragging");
+      if (!d.moved && ev.type === "pointerup") {
+        const p = localPoint(ev);
+        if (d.touch) updateHover(p);
+        clickAt(p);
+      }
+    }
     try { c.releasePointerCapture(ev.pointerId); } catch (_) {}
-    if (d && !d.moved && ev.type === "pointerup") clickAt(localPoint(ev));
   };
   c.addEventListener("pointerup", endDrag);
   c.addEventListener("pointercancel", endDrag);
+  c.addEventListener("lostpointercapture", endDrag);
   c.addEventListener("pointerleave", () => {
     if (wm.drag) return;
     wm.cursor = null;
@@ -1447,16 +1680,36 @@ function wireCanvas() {
   });
 }
 
+// Resolve against the last painted dots. A wheel zoom or a moving
+// creature can change the target without another pointermove event.
+export function mapDotAt(dots, p, scale = 1) {
+  let nearest = null;
+  let best = (7 * scale) ** 2;
+  if (dots) {
+    for (const dot of dots) {
+      const dx = p.x - dot.x;
+      const dy = p.y - dot.y;
+      const distance = dx * dx + dy * dy;
+      if (distance < best) {
+        nearest = dot;
+        best = distance;
+      }
+    }
+  }
+  return nearest;
+}
+
 function clickAt(p) {
   if (!wm.view) return;
   if (waypointHit(p.x, p.y)) { setWaypoint(null); updateHover(p); return; }
   // Clicking a nearby blip selects it, like a gmRadarUI blip click.
-  if (wm.hover?.kind === "dot" && wm.hover.guid) {
-    try { window.liveScene3d?.entityManager?.setSelectedTarget?.(wm.hover.guid >>> 0); } catch (_) {}
+  const dot = mapDotAt(wm.dots, p, wm.symbolScale);
+  if (dot?.guid) {
+    try { window.liveScene3d?.entityManager?.setSelectedTarget?.(dot.guid >>> 0); } catch (_) {}
     return;
   }
   const m = toMapPx(wm.view, p.x, p.y);
-  const loc = locationAtMapPx(m.x, m.y, Math.max(1, 4 / wm.view.scale));
+  const loc = overlayTown(m);
   if (loc) {
     setWaypoint({ ew: loc.ew, ns: loc.ns, label: loc.name });
   } else {
@@ -1467,7 +1720,7 @@ function clickAt(p) {
   updateHover(p);
 }
 
-function updateHover(p) {
+function updateHover(p, stationary = false) {
   if (!wm.view) return;
   const m = toMapPx(wm.view, p.x, p.y);
   let hover = null;
@@ -1475,19 +1728,20 @@ function updateHover(p) {
     const wp = shared.waypoint;
     hover = { kind: "pin", title: wp.label ? `Waypoint: ${wp.label}` : "Waypoint", sub: `${formatCoords(wp.ew, wp.ns)} · click to remove` };
   }
-  if (!hover && wm.dots) {
-    let best = null;
-    let bestD = 7;
-    for (const dot of wm.dots) {
-      const dd = Math.hypot(p.x - dot.x, p.y - dot.y);
-      if (dd < bestD) { best = dot; bestD = dd; }
-    }
+  if (!hover) {
+    const best = mapDotAt(wm.dots, p, wm.symbolScale);
     if (best) hover = { kind: "dot", title: best.name, sub: best.sub, guid: best.guid };
   }
   if (!hover) {
-    const loc = locationAtMapPx(m.x, m.y, Math.max(1, 4 / wm.view.scale));
+    const loc = overlayTown(m);
     if (loc) hover = { kind: "town", loc, title: loc.name, sub: `${townSub(loc)} · click to set a waypoint` };
   }
+  const prev = wm.hover;
+  // A stationary mouse should not force tooltip layout every time a
+  // live layer refreshes. Only redraw the canvas for town highlighting.
+  if (stationary && prev?.kind === hover?.kind && prev?.guid === hover?.guid &&
+      prev?.title === hover?.title && prev?.sub === hover?.sub && prev?.loc === hover?.loc) return;
+  if (prev?.loc !== hover?.loc) wm.lastSig = "";
   wm.hover = hover;
   wm.canvas.classList.toggle("is-over-target", !!hover);
   const tip = wm.tipEl;
@@ -1505,7 +1759,6 @@ function updateHover(p) {
     tip.style.left = `${Math.max(4, x)}px`;
     tip.style.top = `${Math.max(4, y)}px`;
   }
-  wm.lastSig = "";
 }
 
 export function isWorldMapOpen() { return wm.open; }
@@ -1516,11 +1769,8 @@ export function openWorldMap(opts = {}) {
   const wasOpen = wm.open;
   wm.open = true;
   wm.root.hidden = false;
-  if (!wasOpen) {
-    clampOverlayToViewport();
-    attachOverlayPosition();
-  }
-  resizeCanvas();
+  if (!wasOpen) attachOverlayPosition();
+  fitOverlayToViewport();
   const now = performance.now();
   const fix = sampleFix(now);
   if (opts.centreMapPx) {
@@ -1543,8 +1793,15 @@ export function openWorldMap(opts = {}) {
 
 export function closeWorldMap() {
   if (!wm.open) return;
+  clearRoutePreview();
   wm.open = false;
+  wm.layer?.dispose();
+  wm.layer = null;
+  wm.local = false;
   wm.root.hidden = true;
+  wm.cursor = null;
+  wm.dots = null;
+  wm.canvas.classList.remove("is-over-target", "is-dragging");
   wm.drag = null;
   wm.hover = null;
   wm.tipEl.style.display = "none";
@@ -1571,6 +1828,7 @@ function overlayTick(now) {
   }
   // Live layers (blips, roster) refresh at ~10 Hz; everything else only
   // redraws when the signature changes.
+  updateRelief();
   const live = Math.floor(now / 100);
   const v = wm.view;
   const sig = [
@@ -1579,10 +1837,12 @@ function overlayTick(now) {
     fix.bearing == null ? "-" : fix.bearing.toFixed(0), fix.place, shared.waypointRev,
     wm.prefs.blips && v.scale >= BLIP_MIN_SCALE ? live : (shared.roster.size ? Math.floor(now / 1000) : 0),
     wm.imgs.map.complete ? 1 : 0,
+    v.scale >= RELIEF_SCALE && localGrid() ? window.liveScene3d?.buildingMap3d?.size ?? 0 : -1,
   ].join("|");
   if (sig !== wm.lastSig) {
     wm.lastSig = sig;
     drawWorldMap(fix);
+    if (!wm.drag && wm.cursor) updateHover(wm.cursor, true);
   }
   updateStatus(fix);
 }
@@ -1590,7 +1850,7 @@ function overlayTick(now) {
 function updateStatus(fix) {
   const me = `You: ${describeFix(fix)}`;
   if (me !== wm.lastMe) { wm.lastMe = me; wm.meEl.textContent = me; }
-  let cur = "Scroll to zoom · drag to pan · click to drop a waypoint";
+  let cur = wm.narrow ? "Pinch · drag · tap to pin" : "Scroll or pinch to zoom · drag to pan · tap to pin";
   if (wm.cursor && wm.view) {
     const m = toMapPx(wm.view, wm.cursor.x, wm.cursor.y);
     if (m.x >= 0 && m.y >= MAP_NORTH_Y && m.x <= MAP_W && m.y <= MAP_H) {
@@ -1624,28 +1884,105 @@ function updateStatus(fix) {
 
 // ── Canvas drawing ──────────────────────────────────────────────────
 
+// Read only the world grid already owned by the renderer. A map preview
+// must not start an out-of-band terrain download or block opening the UI.
+function localGrid() {
+  return wm.prefs?.relief ? window.liveScene3d?.worldTerrainGrid?.() : null;
+}
+
+function zoomLimit() {
+  return localGrid() && wm.reliefFactory ? LOCAL_SCALE : MAX_SCALE;
+}
+
+// Lazy import keeps the renderer independent of the HUD on startup.
+function updateRelief() {
+  if (wm.view.scale < RELIEF_SCALE || !localGrid() || wm.loadingRelief) return;
+  wm.loadingRelief = true;
+  import("./map-relief.js").then(({ createMapRelief }) => {
+    wm.reliefFactory = createMapRelief;
+    wm.lastSig = "";
+    if (wm.open && wm.preview && wm.fitRoute) {
+      wm.view = fitMapRoute(wm.preview, wm.w, wm.h, zoomLimit());
+    }
+  }).catch(() => {}); // keep the original map if the layer is unavailable
+}
+
+function disableRelief() {
+  wm.layer = wm.reliefFactory = null;
+  if (wm.preview && wm.fitRoute) wm.view = fitMapRoute(wm.preview, wm.w, wm.h);
+  else if (wm.view?.scale > MAX_SCALE) setView(zoomAt(wm.view, wm.w / 2, wm.h / 2, MAX_SCALE));
+  wm.lastSig = "";
+}
+
+function drawRelief() {
+  if (!wm.reliefFactory || wm.view.scale < RELIEF_SCALE) return false;
+  const grid = localGrid();
+  if (!grid) return false;
+  const m = toMapPx(wm.view, 0, 0);
+  const c = mapPxToCoords(m.x, m.y);
+  const { wx, wy } = coordsToWorld(c.ew, c.ns);
+  const sx = wm.view.scale * MAP_PX_PER_COORD / METRES_PER_COORD;
+  const sy = sx * (MAP_MARKER_AREA.y1 - MAP_MARKER_AREA.y0 + 1) /
+    (MAP_MARKER_AREA.x1 - MAP_MARKER_AREA.x0 + 1);
+  const live = window.liveScene3d;
+  if (!wm.layer) {
+    try {
+      wm.layer = wm.reliefFactory({
+        invalidate: () => { wm.lastSig = ""; },
+        unavailable: disableRelief,
+      });
+    } catch (_) {
+      disableRelief();
+      return false;
+    }
+  }
+  return wm.layer.draw(wm.ctx, grid, live?.buildingMap3d, wx, wy, sx, sy, wm.w, wm.h, live?.buildingBakeCache);
+}
+
+// A town covers up to nine pixels of the old map bitmap. In the local
+// view that spans nearly 2 km. Only the drawn marker is a target here.
+export function localTownAtMapPx(x, y, scale) {
+  let nearest = null;
+  let distance = 10 / scale;
+  for (const loc of ALL_MAP_LOCATIONS) {
+    const p = coordsToMapPx(loc.ew, loc.ns);
+    const d = Math.hypot(x - p.x, y - p.y);
+    if (d <= distance) { nearest = loc; distance = d; }
+  }
+  return nearest;
+}
+
+function overlayTown(m) {
+  return wm.local
+    ? wm.prefs.towns && localTownAtMapPx(m.x, m.y, wm.view.scale / wm.symbolScale)
+    : locationAtMapPx(m.x, m.y, Math.max(1, 4 / wm.view.scale));
+}
+
 function drawWorldMap(fix) {
   const { ctx, w, h, k, view } = wm;
   ctx.setTransform(k, 0, 0, k, 0, 0);
   ctx.fillStyle = "#16110a";
   ctx.fillRect(0, 0, w, h);
   const map = wm.imgs.map;
-  if (map.complete && map.naturalWidth) {
+  wm.local = drawRelief();
+  if (!wm.local && map.complete && map.naturalWidth) {
     ctx.imageSmoothingEnabled = !mapIsCrisp(view.scale * k);
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(map, view.ox, view.oy, MAP_W * view.scale, MAP_H * view.scale);
   }
   ctx.imageSmoothingEnabled = true;
-  drawDericostLandmass();
+  if (!wm.local) drawDericostLandmass();
   if (wm.prefs.grid) drawGrid();
   wm.dots = []; // hover targets collected while drawing (local px)
+  if (wm.local && wm.prefs.towns) drawTownLabels();
+  if (wm.preview) drawRoutePreview(wm.preview);
   drawHouse();
   drawRoster();
   if (wm.prefs.blips && view.scale >= BLIP_MIN_SCALE && fix.live) drawBlips();
   drawWaypoint(fix);
   drawPlayer(fix);
-  if (wm.prefs.towns) drawTownLabels();
-  if (wm.hover?.kind === "town") {
+  if (!wm.local && wm.prefs.towns) drawTownLabels();
+  if (!wm.local && wm.hover?.kind === "town") {
     const l = wm.hover.loc;
     const a = toLocalPx(view, l.x, l.y);
     ctx.strokeStyle = "rgba(243, 210, 122, 0.95)";
@@ -1737,7 +2074,7 @@ function drawGrid() {
   // Labelled coordinate graticule.
   const step = gridStep(pxPerCoord);
   const dec = step < 1 ? 1 : 0;
-  ctx.font = `11px ${wm.font}`;
+  ctx.font = `${11 * wm.symbolScale}px ${wm.font}`;
   ctx.lineWidth = 1;
   ctx.textBaseline = "top";
   const label = (txt, x, y, align) => {
@@ -1771,24 +2108,42 @@ function drawGrid() {
 function drawTownLabels() {
   const { ctx, w, h, view } = wm;
   const showOutposts = view.scale >= 3.5;
-  ctx.font = `12px ${wm.font}`;
+  const unit = wm.symbolScale;
+  ctx.font = `${12 * unit}px ${wm.font}`;
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
   const items = [];
   const metas = [];
   for (const loc of ALL_MAP_LOCATIONS) {
     if (loc.tier === 2 && !showOutposts) continue;
-    const a = toLocalPx(view, loc.x + loc.w, loc.cy);
+    const p = wm.local ? coordsToMapPx(loc.ew, loc.ns) : null;
+    const a = p ? toLocalPx(view, p.x, p.y) : toLocalPx(view, loc.x + loc.w, loc.cy);
+    if (wm.local) {
+      if (a.x < -12 || a.x > w + 12 || a.y < -12 || a.y > h + 12) continue;
+      const r = (loc.tier === 1 ? 6 : 4) * unit;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y - r);
+      ctx.lineTo(a.x + r, a.y);
+      ctx.lineTo(a.x, a.y + r);
+      ctx.lineTo(a.x - r, a.y);
+      ctx.closePath();
+      ctx.strokeStyle = "#2c1e15";
+      ctx.lineWidth = 3 * unit;
+      ctx.stroke();
+      ctx.fillStyle = wm.hover?.loc === loc ? "#fff6bd" : "#d8af57";
+      ctx.fill();
+      a.x += 6 * unit;
+    }
     const tw = ctx.measureText(loc.name).width;
     // Islands and the big 9×8 town icons claim space first, outposts last.
-    items.push({ x: a.x + 3, y: a.y - 8, w: tw + 4, h: 16, priority: (loc.tier === 1 ? 0 : 10) + (16 - loc.w) });
-    metas.push({ loc, tx: a.x + 4, ty: a.y });
+    items.push({ x: a.x + 3 * unit, y: a.y - 8 * unit, w: tw + 4 * unit, h: 16 * unit, priority: (loc.tier === 1 ? 0 : 10) + (16 - loc.w) });
+    metas.push({ loc, tx: a.x + 4 * unit, ty: a.y });
   }
   const keep = placeLabels(items, w, h);
   ctx.lineJoin = "round";
   for (const i of keep) {
     const { loc, tx, ty } = metas[i];
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 3 * unit;
     ctx.strokeStyle = "rgba(10, 6, 0, 0.88)";
     ctx.strokeText(loc.name, tx, ty);
     ctx.fillStyle = loc.tier === 1 ? "#f6e7b6" : "#d8c99c";
@@ -1852,7 +2207,7 @@ function drawBlips() {
     // gmRadarUI::DrawBlip: |Δz| ≥ 5 m draws at 0.65 intensity.
     ctx.globalAlpha = Number.isFinite(myZ) && Math.abs((pos.z ?? myZ) - myZ) >= 5 ? 0.65 : 1;
     ctx.beginPath();
-    ctx.arc(a.x, a.y, 2.4, 0, Math.PI * 2);
+    ctx.arc(a.x, a.y, 2.4 * wm.symbolScale, 0, Math.PI * 2);
     ctx.fill();
     ctx.globalAlpha = 1;
     ctx.strokeStyle = "rgba(0, 0, 0, 0.8)";
@@ -1865,13 +2220,90 @@ function drawBlips() {
 }
 
 let pinPath = null;
+const ROUTE_STYLE = {
+  recorded: { color: "#7ddffc", dash: [8, 3], label: "Waypoints" },
+  walk: { color: "#94ffce", dash: [], label: "Mapped" },
+  gap: { color: "#ffca5a", dash: [6, 5], label: "Straight" },
+  portal: { color: "#d9b5ff", dash: [1, 6], label: "Portal" },
+};
+
+// A preview is a temporary map view. Restore the previous zoom, centre
+// and follow setting even when the map was resized during inspection.
+function showRoutePreview(data) {
+  const route = projectMapRoute(data);
+  if (!route) return false;
+  openWorldMap();
+  if (!wm.preview) wm.beforeRoute = { view: wm.view, follow: wm.prefs.follow, w: wm.w, h: wm.h };
+  wm.prefs.follow = false;
+  route.owner = data;
+  wm.preview = route;
+  const kinds = new Set(route.runs.map(r => r.kind));
+  for (const el of wm.legend.querySelectorAll("[data-kind]")) el.hidden = !kinds.has(el.dataset.kind);
+  wm.legend.hidden = false;
+  resizeCanvas();
+  setView(fitMapRoute(route, wm.w, wm.h, zoomLimit()));
+  wm.fitRoute = true;
+  return true;
+}
+
+function clearRoutePreview(owner) {
+  if (!wm.preview || (owner && owner !== wm.preview.owner)) return;
+  const { view, follow, w, h } = wm.beforeRoute;
+  wm.legend.hidden = true;
+  wm.preview = wm.beforeRoute = null;
+  wm.prefs.follow = follow;
+  resizeCanvas();
+  setView({ ...view, ox: view.ox + (wm.w - w) / 2, oy: view.oy + (wm.h - h) / 2 });
+}
+
+function drawRoutePreview(route) {
+  const { ctx, view } = wm;
+  ctx.save();
+  ctx.lineJoin = ctx.lineCap = "round";
+  for (const { kind, points } of route.runs) {
+    const { color, dash } = ROUTE_STYLE[kind];
+    ctx.beginPath();
+    for (let i = 0; i < points.length; i++) {
+      const { x, y } = toLocalPx(view, points[i].x, points[i].y);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.setLineDash([]);
+    ctx.strokeStyle = "rgba(18,11,7,.90)";
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.setLineDash(dash);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  function mark(p, color, size) {
+    const { x, y } = toLocalPx(view, p.x, p.y);
+    ctx.beginPath();
+    ctx.arc(x, y, size, 0, Math.PI * 2);
+    ctx.strokeStyle = "#170e09";
+    ctx.lineWidth = 6;
+    ctx.stroke();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+  for (const run of route.runs) {
+    if (run.kind === "portal") for (const p of run.points) mark(p, ROUTE_STYLE.portal.color, 5);
+  }
+  mark(route.start, ROUTE_STYLE.walk.color, 6);
+  mark(route.end, "#fff3ba", 9);
+  ctx.restore();
+}
+
 function drawWaypoint(fix) {
   const wp = shared.waypoint;
   if (!wp) return;
   const { ctx, view } = wm;
   const p = coordsToMapPx(wp.ew, wp.ns);
   const a = toLocalPx(view, p.x, p.y);
-  if (fix.live && Number.isFinite(fix.ew)) {
+  if (!wm.preview && fix.live && Number.isFinite(fix.ew)) {
     const q = coordsToMapPx(fix.ew, fix.ns);
     const b = toLocalPx(view, q.x, q.y);
     ctx.save();
@@ -1887,7 +2319,9 @@ function drawWaypoint(fix) {
   if (!pinPath && typeof Path2D === "function") pinPath = new Path2D(PIN_PATH);
   if (!pinPath) return;
   ctx.save();
-  ctx.translate(a.x - 7.33, a.y - 19.33);
+  ctx.translate(a.x, a.y);
+  ctx.scale(wm.symbolScale, wm.symbolScale);
+  ctx.translate(-7.33, -19.33);
   ctx.scale(2 / 3, 2 / 3);
   ctx.fillStyle = "#f3d27a";
   ctx.strokeStyle = "#1a1208";
@@ -1905,20 +2339,21 @@ function drawPlayer(fix) {
   const p = coordsToMapPx(fix.ew, fix.ns);
   const a = toLocalPx(view, p.x, p.y);
   ctx.save();
+  ctx.translate(a.x, a.y);
+  ctx.scale(wm.symbolScale, wm.symbolScale);
   ctx.globalAlpha = fix.live ? 1 : 0.45;
   if (fix.live) {
     ctx.fillStyle = "rgba(140, 255, 90, 0.18)";
-    ctx.beginPath(); ctx.arc(a.x, a.y, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(0, 0, 13, 0, Math.PI * 2); ctx.fill();
   }
   const ring = wm.imgs.ring;
   if (ring.complete && ring.naturalWidth) {
-    ctx.drawImage(ring, a.x - 8.5, a.y - 8, 17, 16);
+    ctx.drawImage(ring, -8.5, -8, 17, 16);
   } else {
     ctx.strokeStyle = "#5c9"; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(a.x, a.y, 7, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(0, 0, 7, 0, Math.PI * 2); ctx.stroke();
   }
   if (fix.bearing != null) {
-    ctx.translate(a.x, a.y);
     ctx.rotate((fix.bearing * Math.PI) / 180);
     ctx.beginPath();
     ctx.moveTo(0, -17); ctx.lineTo(5, -9); ctx.lineTo(-5, -9); ctx.closePath();
@@ -1942,7 +2377,7 @@ function drawScaleBar() {
   ctx.lineWidth = 2;
   ctx.strokeStyle = "#f3d27a";
   ctx.beginPath(); ctx.moveTo(x, y - 4); ctx.lineTo(x, y); ctx.lineTo(x + sb.px, y); ctx.lineTo(x + sb.px, y - 4); ctx.stroke();
-  ctx.font = `11px ${wm.font}`;
+  ctx.font = `${11 * wm.symbolScale}px ${wm.font}`;
   ctx.textBaseline = "bottom";
   ctx.textAlign = "left";
   ctx.lineWidth = 3;
@@ -1986,6 +2421,8 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
     open: openWorldMap, close: closeWorldMap, toggle: toggleWorldMap, isOpen: isWorldMapOpen,
     setWaypoint: (ew, ns, label = "") => setWaypoint({ ew, ns, label }),
     clearWaypoint: () => setWaypoint(null),
+    waypoint: () => (shared.waypoint ? { ...shared.waypoint } : null),
+    showRoutePreview, clearRoutePreview,
     fix: () => (shared.fix ? { ...shared.fix } : null),
   };
 }

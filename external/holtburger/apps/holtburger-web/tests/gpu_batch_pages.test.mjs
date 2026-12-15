@@ -352,6 +352,37 @@ test("6b. admitPixels: a scratch texture configured like surfacePixelsToTexture,
   pages.dispose();
 });
 
+test("6c. distant layers copy the GPU mip chain at an offset, including rectangular tails", () => {
+  const { renderer, calls } = glRig();
+  const pages = new AP.ArrayPages(renderer);
+  const px = new Uint8Array(512 * 256 * 4).fill(87);
+  const tex = surfacePixelsToTexture(px, 512, 256);
+  const d = AP.describeTexture(tex), tail = AP.mipTail(d, 64);
+  assert.deepEqual(tail, { ...d, width: 64, height: 32, levels: 7 });
+  assert.equal(AP.mipTail(d, 512), d);
+  for (const v of [{ ...d, levels: 1 }, { ...d, format: "bc7" }, { ...d, format: "r8" }]) {
+    assert.equal(AP.mipTail(v, 64), v);
+  }
+  const budget = new UB.UploadBudget({ bytesPerFrame: 4 << 20 });
+  const opts = { maxMipSize: 64 };
+  budget.beginFrame(1);
+  renderer.initTexture(tex);
+  for (const resident of [false, true]) {
+    const before = budget.stats.byKind.layer || 0;
+    calls.length = 0;
+    const result = resident ? pages.admitAs(tex, "far:resident", budget, opts)
+      : pages.admitPixels(px, 512, 256, opts, "far:scratch", budget);
+    assert.deepEqual(result.page.desc, tail);
+    assert.equal(budget.stats.byKind.layer - before, PA.layerBytesOf(resident ? tail : d));
+    assert.deepEqual(calls.filter(([n, a]) => n === "framebufferTexture2D" && a[3]).map(([, a]) => a[4]), [3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(calls.filter(([n]) => n === "copyTexSubImage3D").map(([, a]) => [a[1], a[7], a[8]]),
+      [[0, 64, 32], [1, 32, 16], [2, 16, 8], [3, 8, 4], [4, 4, 2], [5, 2, 1], [6, 1, 1]]);
+  }
+  assert.deepEqual(pages.admit(tex, budget, opts).page.desc, d, "identity stays full-size");
+  assert.equal(pages.stats.admitBytes, PA.layerBytesOf(d) + 2 * PA.layerBytesOf(tail));
+  pages.dispose();
+});
+
 test("7. BC7 admit: one compressedTexSubImage3D per baked level", () => {
   const { gl, calls, renderer } = glRig({ bptc: true });
   const pages = new AP.ArrayPages(renderer);

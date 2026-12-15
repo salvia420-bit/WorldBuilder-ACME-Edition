@@ -197,6 +197,38 @@ export function setStatArrayVfxHook(h) {
 /** Test seam. */
 export function __setStatArrayVfxHookForTest(h) { _vfxHook = h || null; }
 
+// Descriptors belong to MODELS. Multiple models can use the same surface
+// with different deformation, and a surface lookup can return no plan at
+// all. Remember the actual compiled variant without serializing functions
+// onto userData (three clones it) or retaining evicted materials.
+const variantTokens = new WeakMap();
+export function rememberStatArrayVariant(mat, entries) {
+  if (!statArrayMergeEnabled() || !mat || variantTokens.has(mat)) return;
+  const setKey = mat.userData?.__vfxSetKey;
+  if (!setKey || !entries?.length) return;
+  try {
+    // The canopy correction also handles the atlas's inline map multiply.
+    // Other fragment patches still require the original shader includes.
+    for (const e of entries) {
+      if (e?.comp?.mech !== "B" && e?.comp?.id !== "texture.canopyMatte") return;
+    }
+    // Only the set installed on this instance is safe. An unknown link
+    // variant or different config cannot borrow another model's uniforms.
+    const ids = entries.map(({ comp, config }) => {
+      const suffix = comp.linkVariant?.(config);
+      return suffix ? comp.id + ":" + suffix : comp.id;
+    });
+    if (ids.join("+") !== setKey) return;
+    const cfg = entries.map(e => e.comp.id + "=" + JSON.stringify(e.config ?? null)).join("&");
+    variantTokens.set(mat, { token: setKey + "#" + cfg, setKey, entries });
+  } catch (_) { /* unsupported config keeps the ordinary material */ }
+}
+
+export function statArrayVariantToken(mat) {
+  const token = variantTokens.get(mat);
+  return token && token.setKey === mat.userData?.__vfxSetKey ? token : false;
+}
+
 // poolKey -> pool. GLOBAL, never region-scoped (see the header memory argument).
 const _pools = new Map();
 
@@ -211,6 +243,7 @@ const _stats = {
   rejectNoPixels: 0,
   rejectNoWH: 0,
   rejectBc7Pending: 0,  // BC7 verdict in flight — committing now pins the wrong tile
+  rejectBc7Mips: 0,
   // A VFX component set the pool material cannot reproduce (no hook installed,
   // no resolvable plan, or a "frag" component whose fragment seam the array
   // material has already consumed). NOT the deformed population — that is
@@ -229,7 +262,7 @@ const _stats = {
   layerAllocs: 0,
   layerHits: 0,
   layerRecycles: 0,
-  layerWriteZeroed: 0,
+  layerWriteZeroed: 0, // Missing sources now take the per-material fallback.
   poolsCreated: 0,
   poolsDisposed: 0,
   // Pools whose shared material carries a reproduced VFX set (the sway half).
@@ -308,7 +341,13 @@ export function admitToArrayPool(mat, node) {
     // committing a quarter-res PRE record pins that surface at quarter
     // resolution until its LB re-streams (the 2026-08-05 P1 hole). Same gate,
     // same predicate object, as the atlas — imported, not transcribed.
-    if (bc7AtlasShouldDefer(mat)) { _stats.rejectBc7Pending++; return null; }
+    // The singleton atlas re-homes preview layers on upgrade. Region
+    // batches don't carry those refeed records. Leave them on the live
+    // material while an albedo swap is pending, including the NRA rider.
+    if (mat.userData?.__texFullPending || bc7AtlasShouldDefer(mat)) {
+      _stats.rejectBc7Pending++;
+      return null;
+    }
     // A VFX variant material (windSwayGpu and friends). The pool material
     // REPLACES the member's material wholesale, so the set has to be reproduced
     // on it — or the member keeps its own bucket. Never merged silently: a
@@ -325,6 +364,17 @@ export function admitToArrayPool(mat, node) {
     const w = (img && img.width) | 0;
     const h = (img && img.height) | 0;
     if (!w || !h) { _stats.rejectNoWH++; return null; }
+    if (bc7) {
+      const levels = tex.mipmaps.length;
+      const full = 1 + Math.floor(Math.log2(Math.max(w, h)));
+      // A mipmapped sampler on a level-zero array can return black.
+      // Keep a deliberate single level only with a compatible filter.
+      if (levels !== full && (levels !== 1 ||
+          (tex.minFilter !== THREE.LinearFilter && tex.minFilter !== THREE.NearestFilter))) {
+        _stats.rejectBc7Mips++;
+        return null;
+      }
+    }
     // Ask whether pixels CAN be supplied, not whether this texture still carries
     // them: an `img.data` test answers no for every released texture (the LRU
     // frees CPU copies while the texture survives) and would route the whole
@@ -373,6 +423,7 @@ export function admitToArrayPool(mat, node) {
     const strict = _strictStateKeyOf(mat, node);
     const vfxTok = vfx ? `|x${vfx.token}` : "|x-";
     const stateStrict = strict + vfxTok;
+    const mipToken = bc7 && tex.mipmaps.length > 1 ? "|mips" : "";
     // memory-1 (2026-10-20, `?nraSourceRes`) — the atlas twin: the pool's nra
     // array is sized at the member's PLANES (`_nraDimsFor`, the same function
     // the atlas keys on), so that size must be in the pool key too. The token
@@ -386,7 +437,7 @@ export function admitToArrayPool(mat, node) {
     // Otherwise the SAME key function the read-only projection uses for its
     // `regionStrict` row, so the live collapse this ships can be compared
     // against the number that justified it without a transcription in between.
-    const poolKey = _bucketKeyFor(w, h, strict + _nraKeyToken(w, h, nraDims.w, nraDims.h) + vfxTok, bc7);
+    const poolKey = _bucketKeyFor(w, h, strict + _nraKeyToken(w, h, nraDims.w, nraDims.h) + vfxTok + mipToken, bc7);
     _stats.admitted++;
     return { poolKey, w, h, nw: nraDims.w, nh: nraDims.h, bc7, stateStrict, mat, node, vfx };
   } catch (_) {
@@ -434,7 +485,9 @@ function _createPool(handle) {
   // allocated now. Disarmed (`?statAtlasGrow=off`) the two are equal and
   // `_growPoolLayers` is unreachable.
   const alloc = statAtlasGrowEnabled() ? _atlasStartLayersFor(w, h, bc7, capacity, nw, nh) : capacity;
-  const diffArray = bc7 ? makeBc7ArrayTexture(w, h, alloc) : buildDiffuseArray([], w, h, alloc);
+  const diffArray = bc7
+    ? makeBc7ArrayTexture(w, h, alloc, { mipChain: mat.map.mipmaps.length > 1 })
+    : buildDiffuseArray([], w, h, alloc);
   const nraArray = statNraEnabled() ? buildNraArray(nw, nh, alloc) : null;
   // The strict key carries the member's sampler filtering, so REPLICATE it
   // rather than merely fragmenting on it: a surface authored at anisotropy 16
@@ -564,19 +617,17 @@ function _growPoolLayers(pool, needed) {
   let newNra = null;
   try {
     if (pool.bc7) {
-      const blockStride = bc7LevelBytes(w, h);
-      newDiff = makeBc7ArrayTexture(w, h, target);
-      newDiff.mipmaps[0].data.set(
-        pool.diffArray.mipmaps[0].data.subarray(0, pool.allocLayers * blockStride), 0);
+      const levels = pool.diffArray.mipmaps;
+      newDiff = makeBc7ArrayTexture(w, h, target, { mipChain: levels.length > 1 });
+      for (let i = 0; i < levels.length; ++i) newDiff.mipmaps[i].data.set(levels[i].data);
     } else {
       newDiff = buildDiffuseArray([], w, h, target);
       newDiff.image.data.set(
         pool.diffArray.image.data.subarray(0, pool.allocLayers * rgbaStride), 0);
     }
     if (pool.nraArray) {
-      newNra = buildNraArray(nw, nh, target);
-      newNra.image.data.set(
-        pool.nraArray.image.data.subarray(0, pool.allocLayers * nraStride), 0);
+      newNra = buildNraArray(nw, nh, target,
+        pool.nraArray.image.data.subarray(0, pool.allocLayers * nraStride));
     }
   } catch (_) {
     try { newDiff && newDiff.dispose && newDiff.dispose(); } catch (_2) {}
@@ -664,12 +715,13 @@ export function acquireArrayPoolLayer(handle) {
   if (pool.bc7) {
     const ok = writeBc7ArrayLayer(pool.diffArray, layer, {
       width: w, height: h,
-      levels: [{ data: tex.mipmaps[0].data, width: w, height: h }],
+      levels: tex.mipmaps,
     });
     if (!ok) {
       // A compressed layer cannot be cleared in place — release it.
       pool.freeLayers.push(layer);
       _stats.spillWriteFail++;
+      _maybeDisposePool(pool);
       return null;
     }
   } else {
@@ -682,8 +734,10 @@ export function acquireArrayPoolLayer(handle) {
     if (src && src.length === stride) {
       pool.diffArray.image.data.set(src, layer * stride);
     } else {
-      pool.diffArray.image.data.fill(0, layer * stride, (layer + 1) * stride);
-      _stats.layerWriteZeroed++;
+      pool.freeLayers.push(layer);
+      _stats.spillWriteFail++;
+      _maybeDisposePool(pool);
+      return null;
     }
     if (typeof pool.diffArray.addLayerUpdate === "function") pool.diffArray.addLayerUpdate(layer);
   }
@@ -803,14 +857,18 @@ export function getStatArrayPoolStats() {
   let layers = 0, allocLayers = 0, layerBytes = 0, allocBytes = 0, buckets = 0;
   const pools = [];
   for (const p of _pools.values()) {
-    const per = _perLayerBytesFor(p.w, p.h, p.bc7, p.nw ?? p.w, p.nh ?? p.h); // memory-1
+    let per = _perLayerBytesFor(p.w, p.h, p.bc7, p.nw ?? p.w, p.nh ?? p.h);
+    if (p.bc7) {
+      const levels = p.diffArray.mipmaps;
+      for (let i = 1; i < levels.length; ++i) per += bc7LevelBytes(levels[i].width, levels[i].height);
+    }
     layers += p.layerOf.size;
     allocLayers += p.allocLayers;
     layerBytes += p.layerOf.size * per;
     allocBytes += p.allocLayers * per;
     buckets += p.buckets.size;
     pools.push({
-      key: p.key, w: p.w, h: p.h, bc7: p.bc7,
+      key: p.key, w: p.w, h: p.h, bc7: p.bc7, levels: p.bc7 ? p.diffArray.mipmaps.length : 1,
       nraW: p.nraArray ? (p.nw ?? p.w) : null, nraH: p.nraArray ? (p.nh ?? p.h) : null,
       layersUsed: p.layerOf.size, alloc: p.allocLayers, capacity: p.capacity,
       free: p.freeLayers.length, buckets: p.buckets.size,

@@ -7,6 +7,10 @@
 // DOM test harnesses, and guarantees zero DOM creation or mutation after dispose().
 
 import { MODE, MODE_NAMES } from "./flight_model.js";
+import { readSearchParam } from "../search_param.js";
+import { compass, createHeadingTicks, headingOffset } from "./heading_tape.js";
+
+export { compass };
 
 export const OSD_ID = "hb-vehicle-osd";
 export const PROMPT_ID = "hb-vehicle-prompt";
@@ -44,8 +48,12 @@ const CARGO_WCID_NAMES = Object.freeze({
   4000017: "HEAVY LASER TURRET",
 });
 
-const PITCH_RUNGS_DEG = [-20, -10, 10, 20];
-const PX_PER_PITCH_DEG = 3.8;
+const PITCH_RUNGS_DEG = [-20, -10, 10, 20, -30, 30, -40, 40];
+
+// The ladder and its ticks must share a scale as the available height changes.
+function pitchOffset(degrees) {
+  return `translateY(calc(${degrees} * var(--hb-pitch-step,3.8px)))`;
+}
 
 const CSS = `
 @keyframes hb-hud-blink{0%,49%{opacity:1}50%,100%{opacity:.28}}
@@ -55,7 +63,7 @@ const CSS = `
   text-shadow:0 1px 2px rgba(0,0,0,.92),0 0 6px rgba(40,180,80,.22)}
 #${OSD_ID}.warn .hb-hud-bottom{border-color:rgba(255,190,90,.65)}
 .hb-ground-dashboard{position:fixed;inset:0;pointer-events:none;display:none}
-.hb-ground-left{position:fixed;left:32px;bottom:36px;display:flex;flex-direction:column;gap:8px;pointer-events:none}
+.hb-ground-left{position:fixed;left:12px;bottom:calc(116px + var(--hb-chat-lift,0px));display:flex;flex-direction:column;gap:8px;pointer-events:none}
 .hb-ground-speed-box{background:rgba(6,16,11,.75);border:1.5px solid rgba(150,235,155,.45);border-radius:8px;padding:10px 16px;min-width:170px;box-shadow:0 4px 12px rgba(0,0,0,.5)}
 .hb-ground-speed-num{font-size:28px;font-weight:800;color:#f0fff0;line-height:1}
 .hb-ground-speed-unit{font-size:13px;font-weight:700;color:#a2f0a8;margin-left:4px}
@@ -65,7 +73,7 @@ const CSS = `
 .hb-ground-gear-box{display:flex;align-items:center;gap:10px;margin-top:6px}
 .hb-ground-gear-badge{padding:3px 10px;background:rgba(16,40,24,.85);border:1.5px solid #85e08c;border-radius:4px;font-size:16px;font-weight:800;color:#eaffea}
 .hb-ground-4wd-badge{padding:3px 8px;background:rgba(80,50,10,.85);border:1.5px solid #ffbe55;border-radius:4px;font-size:11px;font-weight:800;color:#ffd878;display:none}
-.hb-ground-right{position:fixed;right:32px;bottom:36px;display:flex;flex-direction:column;gap:8px;align-items:flex-end;pointer-events:none}
+.hb-ground-right{position:fixed;right:12px;bottom:calc(116px + var(--hb-chat-lift,0px));display:flex;flex-direction:column;gap:8px;align-items:flex-end;pointer-events:none}
 .hb-ground-drivetrain-box{background:rgba(6,16,11,.75);border:1.5px solid rgba(150,235,155,.45);border-radius:8px;padding:10px 16px;min-width:170px;box-shadow:0 4px 12px rgba(0,0,0,.5)}
 .hb-ground-rpm-title{font-size:12px;color:rgba(195,240,195,.85)}
 .hb-ground-rpm-val{font-size:16px;font-weight:700;color:#f0fff0;margin-left:6px}
@@ -79,57 +87,152 @@ const CSS = `
 .hb-ground-seat-card.you{background:rgba(28,80,38,.85);border-color:#52e668;color:#eaffea;font-weight:800;box-shadow:0 0 6px rgba(82,230,104,.4)}
 .hb-ground-seat-card.teammate{background:rgba(30,60,70,.85);border-color:#5edfe0;color:#d6faff;font-weight:700}
 .hb-ground-seat-card.empty{background:rgba(10,18,12,.4);border-color:rgba(150,235,155,.15);color:rgba(180,210,180,.4)}
-.hb-ground-center{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none}
-.hb-ground-status-bar{display:flex;gap:8px;align-items:center}
+.hb-ground-center{position:fixed;left:50%;bottom:calc(116px + var(--hb-chat-lift,0px));transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none;width:min(980px,calc(100vw - 540px))}
+.hb-ground-status-bar{display:flex;gap:6px;align-items:center;justify-content:center;flex-wrap:wrap;text-align:center}
 .hb-ground-status-item{padding:2px 8px;border-radius:3px;font-size:11px;font-weight:800;background:rgba(12,28,18,.72);border:1px solid rgba(150,235,155,.3);color:rgba(180,220,180,.4)}
 .hb-ground-status-item.active-lights{background:rgba(30,90,40,.85);border-color:#52e668;color:#f0fff0;box-shadow:0 0 8px rgba(82,230,104,.5)}
 .hb-ground-status-item.active-brake{background:rgba(140,30,20,.85);border-color:#ff5545;color:#fff0ed;box-shadow:0 0 8px rgba(255,85,69,.5)}
 .hb-ground-status-item.active-horn{background:rgba(135,100,10,.85);border-color:#ffd878;color:#fffde0;box-shadow:0 0 8px rgba(255,216,120,.5)}
 .hb-ground-status-item.caution{background:rgba(135,82,10,.85);border-color:#ffbe55;color:#ffe6b3}
 .hb-ground-status-item.crit{background:rgba(165,24,18,.88);border-color:#ff6b5b;color:#fff0ed;animation:hb-hud-blink .42s infinite}
-.hb-ground-keybind-bar{background:rgba(6,14,10,.7);border:1px solid rgba(160,230,150,.36);border-radius:6px;padding:5px 14px;font-size:11px;color:rgba(200,240,200,.85);white-space:nowrap;text-align:center}
-.hb-hud-top{position:fixed;left:50%;top:11%;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:4px}
+.hb-ground-keybind-bar{background:rgba(6,14,10,.8);border:1px solid rgba(160,230,150,.36);border-radius:6px;padding:5px 14px;font-size:11px;color:rgba(200,240,200,.9);text-wrap:balance;text-align:center}
+@media(max-width:900px){
+  .hb-ground-left{transform:scale(.85);transform-origin:left bottom}
+  .hb-ground-right{transform:scale(.85);transform-origin:right bottom}
+  .hb-ground-center{width:calc(100vw - 460px)}
+}
+@media(max-width:700px){
+  .hb-ground-keybind-bar{display:none}
+  .hb-ground-center{width:calc(100vw - 430px);left:calc(50% - 16px)}
+}
+@media(max-width:610px){
+  .hb-ground-center{bottom:284px;left:50%;width:96vw}
+  .hb-ground-speed-box,.hb-ground-drivetrain-box{min-width:0;padding:8px}
+  .hb-ground-crew-grid{width:min(210px,49vw)}
+  .hb-ground-crew-box{padding:6px}
+  .hb-ground-seat-card{padding:4px 2px}
+}
+/* Aircraft instruments use the zoomed HUD rectangle as their reference. */
+.hb-hud-flight{position:absolute;inset:0;container:flight / size}
+/* Apparent wingspan follows the viewport height in a chase view.
+   Reserve the gauge width, bars and a margin on narrow displays. */
+.hb-hud-left,.hb-hud-right,.hb-hud-pills{
+  --hb-wing-gap:clamp(140px,32cqh,calc(50cqw - max(240px,136px / var(--hb-ui-scale,1) + 50px)))}
+.hb-hud-top{position:absolute;left:50%;top:clamp(calc(128px + var(--hb-vitals-top,6px)),18cqh,184px);transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:4px}
 .hb-hud-hdg-box{padding:2px 10px;background:rgba(6,16,11,.62);border:1px solid rgba(150,240,155,.45);border-radius:4px;
-  font-size:13px;letter-spacing:.06em;color:#e6ffe0}
-.hb-hud-hdg-window{width:220px;height:16px;overflow:hidden;position:relative;border-bottom:1px solid rgba(150,240,155,.3);
+  font-size:max(13px,calc(11px / var(--hb-ui-scale,1)));letter-spacing:.06em;line-height:1.05;color:#e6ffe0;white-space:nowrap}
+.hb-hud-hdg-window{width:220px;height:19px;overflow:hidden;position:relative;border-bottom:1px solid rgba(150,240,155,.6);
+  background:rgba(6,16,11,.63);
   mask-image:linear-gradient(90deg,transparent,#000 18%,#000 82%,transparent)}
-.hb-hud-hdg-strip{position:absolute;left:50%;top:0;white-space:nowrap;font-size:10px;color:rgba(195,245,190,.82);will-change:transform}
-.hb-hud-bank-arc{position:relative;width:140px;height:22px;border-top:1.5px solid rgba(150,240,155,.38);border-radius:70px 70px 0 0}
-.hb-hud-bank-ptr{position:absolute;left:50%;top:2px;margin-left:-5px;width:10px;height:14px;text-align:center;font-size:10px;
-  line-height:10px;color:#ffd878;transform-origin:50% 62px;will-change:transform}
-.hb-hud-att{position:fixed;left:50%;top:50%;width:260px;height:210px;margin:-105px 0 0 -130px;overflow:hidden}
+.hb-hud-hdg-window:after{content:"";position:absolute;left:50%;bottom:0;width:2px;height:4px;margin-left:-1px;background:#ffd878}
+.hb-hud-hdg-strip{position:absolute;left:50%;top:0;display:flex;font-size:max(11px,calc(9px / var(--hb-ui-scale,1)));line-height:16px;color:#d9ffda;will-change:transform}
+.hb-hud-hdg-strip span{text-align:center}
+.hb-hud-bank-arc{position:relative;width:140px;height:22px}
+.hb-hud-bank-tick{position:absolute;left:50%;top:0;margin-left:-1px;width:2px;height:4px;
+  transform-origin:50% 62px;background:#c7f9c8;box-shadow:0 0 1px 1px rgba(5,21,15,.65)}
+.hb-hud-bank-tick.major{height:7px}
+.hb-hud-bank-ptr{position:absolute;left:50%;top:8px;margin-left:-6px;width:12px;height:12px;text-align:center;font-size:12px;
+  line-height:12px;color:#ffd878;transform-origin:50% 54px;will-change:transform;
+  text-shadow:0 0 2px #06100b,0 0 2px #06100b,0 1px 2px #06100b}
+.hb-hud-att{position:absolute;left:50%;top:50%;width:260px;height:210px;margin:-105px 0 0 -130px;overflow:hidden;
+  mask-image:linear-gradient(transparent 5px,#000 min(19px,22%),#000 max(78%,100% - 19px),transparent calc(100% - 5px)),
+    linear-gradient(90deg,transparent,#000 10px,#000 calc(100% - 10px),transparent);
+  mask-composite:intersect}
 .hb-hud-att-rot{position:absolute;inset:0;transform-origin:50% 50%;will-change:transform}
 .hb-hud-att-pitch{position:absolute;left:50%;top:50%;width:0;height:0;will-change:transform}
-.hb-hud-horizon{position:absolute;left:-96px;top:-1px;width:192px;height:2px;
-  background:linear-gradient(90deg,rgba(160,250,165,.85) 0 36%,transparent 36% 64%,rgba(160,250,165,.85) 64% 100%)}
-.hb-hud-rung{position:absolute;left:-58px;width:116px;height:0;border-top:1.5px solid rgba(165,245,170,.78);
-  display:flex;justify-content:space-between;font-size:9px;color:rgba(195,250,195,.85)}
-.hb-hud-rung.neg{border-top-style:dashed;border-color:rgba(255,200,120,.75);color:rgba(255,210,140,.85)}
-.hb-hud-rung span{transform:translateY(-6px);padding:0 2px}
-.hb-hud-left{position:fixed;right:calc(50% + 162px);top:50%;transform:translateY(-50%);display:flex;align-items:center;gap:8px}
+.hb-hud-horizon{position:absolute;left:-96px;top:-1px;width:192px;height:2px}
+.hb-hud-horizon:before,.hb-hud-horizon:after{content:"";position:absolute;width:36%;height:100%;
+  background:#b6ffbc;box-shadow:0 0 1px 1px rgba(6,16,11,.72)}
+.hb-hud-horizon:after{right:0}
+.hb-hud-rung{position:absolute;left:-82px;width:164px;height:0;display:flex;align-items:center;
+  justify-content:space-between;font-size:max(11px,calc(10px / var(--hb-ui-scale,1)));line-height:1.2;color:#c7ffcb}
+.hb-hud-rung.neg{color:#ffda94}
+.hb-hud-rung span{padding:0 3px;background:rgba(6,16,11,.68);border-radius:3px}
+.hb-hud-rung:before,.hb-hud-rung:after{content:"";position:absolute;top:-1px;width:26px;
+  border-top:2px solid currentColor;box-shadow:0 0 1px 1px rgba(6,16,11,.62)}
+.hb-hud-rung:before{right:calc(50% + 19px)}
+.hb-hud-rung:after{left:calc(50% + 19px)}
+.hb-hud-rung.neg:before,.hb-hud-rung.neg:after{border-top-style:dashed}
+.hb-hud-left{position:absolute;right:calc(50% + var(--hb-wing-gap));top:50%;transform:translateY(-50%);display:flex;align-items:center;gap:8px}
 .hb-hud-bars{display:flex;gap:5px;align-items:flex-end}
 .hb-hud-vbar{position:relative;width:9px;height:108px;background:rgba(6,16,11,.62);border:1px solid rgba(150,235,155,.38);border-radius:3px;overflow:hidden}
 .hb-hud-vbar-fill{position:absolute;left:0;right:0;bottom:0;height:0%;background:linear-gradient(180deg,#9ef7a4,#42b868)}
 .hb-hud-vbar-fill.wep{background:linear-gradient(180deg,#ffe082,#ff7b1c);box-shadow:0 0 8px rgba(255,145,35,.85)}
 .hb-hud-stall-band{position:absolute;left:0;right:0;bottom:0;background:rgba(255,70,55,.45);border-top:1px solid rgba(255,95,80,.85)}
 .hb-hud-cap-tick{position:absolute;left:0;right:0;height:2px;background:#ffd878}
-.hb-hud-box{background:rgba(6,16,11,.6);border:1px solid rgba(150,235,155,.38);border-radius:5px;padding:5px 9px;min-width:116px}
-.hb-hud-primary{font-size:15px;font-weight:700;color:#eaffea}
+.hb-hud-box{box-sizing:border-box;width:max(190px,calc(136px / var(--hb-ui-scale,1)));padding:6px 10px;
+  border:1px solid rgba(150,235,155,.46);border-radius:5px;background:rgba(5,17,11,.77);white-space:nowrap}
+.hb-hud-primary{font-size:max(18px,calc(14px / var(--hb-ui-scale,1)));font-weight:800;color:#f3fff1;line-height:1.25}
+.hb-hud-box .hb-hud-sub{font-size:max(12px,calc(10px / var(--hb-ui-scale,1)));color:#c4e7ca;line-height:1.3}
 .hb-hud-sub{font-size:11px;color:rgba(195,240,195,.82)}
 .hb-hud-wep-tag{display:inline-block;margin-left:5px;padding:0 5px;border-radius:3px;background:rgba(255,135,25,.28);
   border:1px solid #ff9e2c;color:#ffd180;font-weight:700}
-.hb-hud-right{position:fixed;left:calc(50% + 162px);top:50%;transform:translateY(-50%);display:flex;flex-direction:column;gap:5px;min-width:136px}
-.hb-hud-pills{display:flex;flex-wrap:wrap;gap:4px;max-width:185px}
-.hb-hud-pill{padding:1px 6px;border-radius:3px;font-size:11px;font-weight:700;background:rgba(12,28,18,.72);
+.hb-hud-right{position:absolute;left:calc(50% + var(--hb-wing-gap));top:50%;transform:translateY(-50%);display:flex;flex-direction:column;gap:5px;min-width:136px}
+.hb-hud-pills{position:absolute;top:calc(50% + max(42px,28px / var(--hb-ui-scale,1)));left:calc(50% + var(--hb-wing-gap));width:max(190px,calc(136px / var(--hb-ui-scale,1)));display:flex;flex-wrap:wrap;gap:4px}
+.hb-hud-pill{padding:1px 6px;border-radius:3px;font-size:max(11px,calc(10px / var(--hb-ui-scale,1)));font-weight:700;background:rgba(12,28,18,.72);
   border:1px solid rgba(150,235,155,.45);color:#d8f8d2}
 .hb-hud-pill.crit{background:rgba(165,24,18,.78);border-color:#ff6b5b;color:#fff0ed;animation:hb-hud-blink .42s infinite}
 .hb-hud-pill.caution{background:rgba(135,82,10,.74);border-color:#ffbe55;color:#ffe6b3}
-.hb-hud-bottom{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:rgba(6,14,10,.6);
+.hb-hud-bottom{position:absolute;right:12px;bottom:12px;width:min(420px,calc(50% - 236px));background:rgba(6,14,10,.82);
   border:1px solid rgba(160,230,150,.36);border-radius:6px;padding:6px 14px;text-align:center;white-space:pre}
+.hb-hud-bottom>div{white-space:pre-wrap;overflow-wrap:anywhere}
+/* Read the size after HUD zoom. The short layout keeps the heading above
+   the ladder and the lower panel clear of the hotbar. */
+@container flight (max-width:1120px){
+  .hb-hud-bottom{box-sizing:border-box;right:50%;transform:translateX(50%);bottom:calc(116px + var(--hb-chat-lift,0px));width:min(700px,96%)}
+}
+@container flight (max-height:700px){
+  .hb-hud-top{top:calc(128px + var(--hb-vitals-top,6px));gap:6px;display:grid;
+    width:min(504px,94%);grid-template-columns:1fr min(220px,36cqw) 1fr}
+  .hb-hud-hdg-box{justify-self:end}
+  .hb-hud-hdg-window{width:100%}
+  .hb-hud-att{width:210px;height:178px;margin:-89px 0 0 -105px}
+  .hb-hud-keys{display:none}
+}
+@container flight (max-width:866px){
+  .hb-hud-left{left:10px;right:auto}
+  .hb-hud-right,.hb-hud-pills{right:10px;left:auto}
+  .hb-hud-bars{gap:3px}
+  .hb-hud-vbar{width:7px;height:84px}
+  .hb-hud-box{padding:5px 7px}
+  .hb-hud-bank-arc{width:118px}
+}
+@container flight (max-width:795px){
+  .hb-hud-att{width:182px;margin-left:-91px}
+}
+@container flight (max-height:565px){
+  .hb-hud-top{top:calc(124px + var(--hb-vitals-top,6px));gap:4px}
+  .hb-hud-att{height:80px;margin-top:-40px;--hb-pitch-step:2.5px}
+  .hb-hud-box{padding:3px 7px}
+  .hb-hud-box .hb-hud-sub{line-height:1.16}
+  .hb-hud-vbar{height:74px}
+  .hb-hud-pill{padding:0 6px;line-height:1.18}
+  .hb-hud-pills{top:calc(50% + 44px);left:2%;width:96%;justify-content:center}
+}
+@container flight (max-width:753px) and (min-height:747px){
+  .hb-hud-left,.hb-hud-right{top:calc(50% + 115px);transform:none}
+  .hb-hud-pills{top:auto;bottom:calc(50% + 115px);left:2%;width:96%;justify-content:center}
+  .hb-hud-vbar{height:78px}
+}
+@container flight (max-width:753px) and (min-height:747px) and (max-height:1050px){
+  .hb-hud-keys{display:none}
+  .hb-hud-left,.hb-hud-right{top:calc(50% + 78px)}
+  .hb-hud-att{height:144px;margin-top:-72px;--hb-pitch-step:2.9px}
+  .hb-hud-pills{bottom:calc(50% + 78px)}
+}
+@container flight (max-width:753px) and (min-height:747px) and (max-height:890px){
+  .hb-hud-left,.hb-hud-right{top:calc(50% + 41px)}
+  .hb-hud-att{height:74px;margin-top:-37px;--hb-pitch-step:2.4px}
+  .hb-hud-pills{bottom:calc(50% + 41px)}
+}
 .hb-hud-keys{margin-top:2px;font-size:10.5px;color:rgba(195,235,195,.76)}
-#${PROMPT_ID}{position:fixed;left:50%;bottom:154px;transform:translateX(-50%);z-index:61;pointer-events:none;
+#${PROMPT_ID}{position:fixed;left:50%;bottom:calc(154px + var(--hb-chat-lift,0px));transform:translateX(-50%);z-index:61;pointer-events:none;
+  width:max-content;max-width:calc(96 * var(--hb-hud-vw,1vw));text-align:center;appearance:none;
   font:600 14px/1.3 system-ui,sans-serif;color:#fff;background:rgba(0,0,0,.65);border:1px solid rgba(255,255,255,.2);
   border-radius:6px;padding:6px 14px}
+#${PROMPT_ID}:enabled{pointer-events:auto;cursor:pointer;color:#ffe9b2;background:#171d20ed;
+  border-color:#b8985c;font-size:max(14px,calc(13px / var(--hb-ui-scale,1)));min-height:max(34px,calc(38px / var(--hb-ui-scale,1)))}
+#${PROMPT_ID}:enabled:hover,#${PROMPT_ID}:focus-visible{background:#293b3c;border-color:#ffe9b2}
 #${PALLETJACK_HUD_ID}{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:60;pointer-events:none;
   font:600 12px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#ccf7c4;
   background:rgba(6,16,11,.78);border:1.5px solid rgba(150,235,155,.45);border-radius:8px;padding:8px 16px;
@@ -206,12 +309,6 @@ function nowMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 
-export function compass(rad) {
-  const deg = ((rad * 180) / Math.PI + 360) % 360;
-  const names = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
-  return `${String(Math.round(deg) % 360).padStart(3, "0")}° ${names[Math.round(deg / 45) % 8]}`;
-}
-
 /** "◆◆◇◆◆◆": one mark per rail / station, filled while loaded (bit i of `mask`). */
 export function maskMarks(mask, n, full = "◆", empty = "◇") {
   let s = "";
@@ -234,7 +331,7 @@ export function armamentLine(a) {
 function hasUrlDebugFlag(doc) {
   try {
     const search = doc?.defaultView?.location?.search ?? "";
-    return new URLSearchParams(search).get("vehicleDebug") === "on";
+    return readSearchParam(search, "vehicleDebug") === "on";
   } catch (_) {
     return false;
   }
@@ -274,12 +371,7 @@ export function createVehicleOsd(deps = {}) {
   let vignetteEl = null;
 
   // Aircraft wrapper nodes
-  let topWrap = null;
-  let attWrap = null;
-  let leftWrap = null;
-  let rightWrap = null;
-  let botWrap = null;
-
+  let flight = null;
   // Ground dashboard nodes (locomotion === 2)
   let groundWrap = null;
   let gSpeedNumEl = null;
@@ -317,10 +409,11 @@ export function createVehicleOsd(deps = {}) {
   let spdStallEl = null;
   let spdCapEl = null;
   let spdTextEl = null;
+  let knotsTextEl = null;
   let thrTextEl = null;
   let altTextEl = null;
   let vsiTextEl = null;
-  let gTextEl = null;
+  let mslTextEl = null;
   let pillsBoxEl = null;
   let pillNodes = [];
   let headerTextEl = null;
@@ -339,7 +432,7 @@ export function createVehicleOsd(deps = {}) {
     ret: null, pip: null, pipLabel: null, fpm: null, aim: null, fall: null,
     hdgBox: null, hdgTx: null, bankTx: null, attRotTx: null, attPitchTx: null,
     thrH: null, thrCls: null, spdH: null, stallH: null, capB: null,
-    spdTxt: null, thrTxt: null, altTxt: null, vsiTxt: null, gTxt: null,
+    spdTxt: null, knotsTxt: null, thrTxt: null, altTxt: null, vsiTxt: null, mslTxt: null,
     pillsSig: null, headerTxt: null, armsTxt: null, dbgTxt: null, keysTxt: null,
     vigSig: null, hitDisp: null, hitOp: null, hitTx: null, hitDmg: null,
     pjSig: null, pjShown: null,
@@ -365,8 +458,8 @@ export function createVehicleOsd(deps = {}) {
       append(doc.head, st);
     }
 
-    const mkRoot = (id) => {
-      const d = mkEl(doc, "div", "", id);
+    const mkRoot = (id, tag = "div") => {
+      const d = mkEl(doc, tag, "", id);
       d.style.display = "none";
       append(doc.body, d);
       return d;
@@ -374,7 +467,9 @@ export function createVehicleOsd(deps = {}) {
 
     vignetteEl = mkRoot(VIGNETTE_ID);
     el = mkRoot(OSD_ID);
-    promptEl = mkRoot(PROMPT_ID);
+    promptEl = mkRoot(PROMPT_ID, "button");
+    promptEl.type = "button";
+    promptEl.disabled = true;
     palletJackEl = mkRoot(PALLETJACK_HUD_ID);
     palletJackTopEl = append(palletJackEl, mkEl(doc, "div", "hb-pj-top"));
     palletJackKeysEl = append(palletJackEl, mkEl(doc, "div", "hb-pj-keys"));
@@ -393,33 +488,39 @@ export function createVehicleOsd(deps = {}) {
     append(hitEl, hitDmgEl);
 
     // 1. Center-top Heading Ribbon & Bank Angle Pointer
-    topWrap = append(el, mkEl(doc, "div", "hb-hud-top"));
+    flight = append(el, mkEl(doc, "div", "hb-hud-flight"));
+    const topWrap = append(flight, mkEl(doc, "div", "hb-hud-top"));
     hdgBoxEl = append(topWrap, mkEl(doc, "div", "hb-hud-hdg-box"));
     const hdgWin = append(topWrap, mkEl(doc, "div", "hb-hud-hdg-window"));
     hdgStripEl = append(hdgWin, mkEl(doc, "div", "hb-hud-hdg-strip"));
-    hdgStripEl.textContent = "W · 300 · 330 · N · 030 · 060 · E · 120 · 150 · S · 210 · 240 · W · 300 · 330 · N · 030 · 060 · E";
+    createHeadingTicks(doc, hdgStripEl);
     const bankArc = append(topWrap, mkEl(doc, "div", "hb-hud-bank-arc"));
+    // Static scale and moving index share the same centre of rotation.
+    for (let deg = -60; deg <= 60; deg += 15) {
+      const tick = append(bankArc, mkEl(doc, "div", deg % 30 ? "hb-hud-bank-tick" : "hb-hud-bank-tick major"));
+      tick.style.transform = `rotate(${deg}deg)`;
+    }
     bankPtrEl = append(bankArc, mkEl(doc, "div", "hb-hud-bank-ptr"));
     bankPtrEl.textContent = "▲";
 
     // 2. Center Attitude Pitch Ladder & Artificial Horizon
-    attWrap = append(el, mkEl(doc, "div", "hb-hud-att"));
+    const attWrap = append(flight, mkEl(doc, "div", "hb-hud-att"));
     attRotEl = append(attWrap, mkEl(doc, "div", "hb-hud-att-rot"));
     attPitchEl = append(attRotEl, mkEl(doc, "div", "hb-hud-att-pitch"));
     const horizon = append(attPitchEl, mkEl(doc, "div", "hb-hud-horizon"));
     horizon.style.transform = "translateY(0px)";
     for (const deg of PITCH_RUNGS_DEG) {
       const rung = append(attPitchEl, mkEl(doc, "div", deg < 0 ? "hb-hud-rung neg" : "hb-hud-rung"));
-      rung.style.transform = `translateY(${Math.round(-deg * PX_PER_PITCH_DEG)}px)`;
+      rung.style.transform = pitchOffset(-deg);
       const l = append(rung, mkEl(doc, "span"));
       const r = append(rung, mkEl(doc, "span"));
-      const lbl = String(Math.abs(deg));
+      const lbl = String(deg);
       l.textContent = lbl;
       r.textContent = lbl;
     }
 
     // 3. Left Airspeed Gauge + Throttle / WEP Bar
-    leftWrap = append(el, mkEl(doc, "div", "hb-hud-left"));
+    const leftWrap = append(flight, mkEl(doc, "div", "hb-hud-left"));
     const barsWrap = append(leftWrap, mkEl(doc, "div", "hb-hud-bars"));
     const thrBar = append(barsWrap, mkEl(doc, "div", "hb-hud-vbar"));
     thrFillEl = append(thrBar, mkEl(doc, "div", "hb-hud-vbar-fill"));
@@ -429,15 +530,16 @@ export function createVehicleOsd(deps = {}) {
     spdCapEl = append(spdBar, mkEl(doc, "div", "hb-hud-cap-tick"));
     const leftBox = append(leftWrap, mkEl(doc, "div", "hb-hud-box"));
     spdTextEl = append(leftBox, mkEl(doc, "div", "hb-hud-primary"));
+    knotsTextEl = append(leftBox, mkEl(doc, "div", "hb-hud-sub"));
     thrTextEl = append(leftBox, mkEl(doc, "div", "hb-hud-sub"));
 
     // 4. Right Altitude (AGL + MSL), VSI, Live G-Meter & Status Pills
-    rightWrap = append(el, mkEl(doc, "div", "hb-hud-right"));
+    const rightWrap = append(flight, mkEl(doc, "div", "hb-hud-right"));
     const rightBox = append(rightWrap, mkEl(doc, "div", "hb-hud-box"));
     altTextEl = append(rightBox, mkEl(doc, "div", "hb-hud-primary"));
+    mslTextEl = append(rightBox, mkEl(doc, "div", "hb-hud-sub"));
     vsiTextEl = append(rightBox, mkEl(doc, "div", "hb-hud-sub"));
-    gTextEl = append(rightBox, mkEl(doc, "div", "hb-hud-sub"));
-    pillsBoxEl = append(rightWrap, mkEl(doc, "div", "hb-hud-pills"));
+    pillsBoxEl = append(flight, mkEl(doc, "div", "hb-hud-pills"));
     pillNodes = [];
     for (let i = 0; i < 6; i++) {
       const pn = append(pillsBoxEl, mkEl(doc, "span", "hb-hud-pill"));
@@ -446,7 +548,7 @@ export function createVehicleOsd(deps = {}) {
     }
 
     // 5. Bottom Armament, Debug Telemetry & Compact Keybind Bar
-    botWrap = append(el, mkEl(doc, "div", "hb-hud-bottom"));
+    const botWrap = append(flight, mkEl(doc, "div", "hb-hud-bottom"));
     headerTextEl = append(botWrap, mkEl(doc, "div", "hb-hud-sub"));
     armsTextEl = append(botWrap, mkEl(doc, "div", ""));
     debugTextEl = append(botWrap, mkEl(doc, "div", "hb-hud-sub"));
@@ -658,15 +760,14 @@ export function createVehicleOsd(deps = {}) {
       }
 
       const speed = Number.isFinite(s.speed) ? s.speed : 0;
-      if (s.locomotion === 2) {
-        if (topWrap) topWrap.style.display = "none";
-        if (attWrap) attWrap.style.display = "none";
-        if (leftWrap) leftWrap.style.display = "none";
-        if (rightWrap) rightWrap.style.display = "none";
-        if (botWrap) botWrap.style.display = "none";
+      const ground = s.locomotion === 2;
+      if (last.ground !== ground) {
+        last.ground = ground;
+        if (groundWrap) groundWrap.style.display = ground ? "block" : "none";
+        if (flight) flight.style.display = ground ? "none" : "block";
+      }
+      if (ground) {
         hideAllSights();
-
-        if (groundWrap) groundWrap.style.display = "block";
 
         const isSemi = s.vehicleClass === 3 || s.profileKey === "semi-379";
         const vMaxRoad = (Number.isFinite(s.vMaxRoad) && s.vMaxRoad > 0) ? s.vMaxRoad : (isSemi ? 27.0 : 29.0);
@@ -863,13 +964,6 @@ export function createVehicleOsd(deps = {}) {
         return;
       }
 
-      if (groundWrap) groundWrap.style.display = "none";
-      if (topWrap) topWrap.style.display = "flex";
-      if (attWrap) attWrap.style.display = "block";
-      if (leftWrap) leftWrap.style.display = "flex";
-      if (rightWrap) rightWrap.style.display = "flex";
-      if (botWrap) botWrap.style.display = "block";
-
       const kmh = Math.round(speed * 3.6);
       const kt = Math.round(speed * 1.94384);
       const vCapMs = Number.isFinite(s.vCap) && s.vCap > 0 ? s.vCap : 97;
@@ -902,8 +996,7 @@ export function createVehicleOsd(deps = {}) {
       // Heading ribbon & bank pointer
       const hdgTxt = compass(heading);
       setTxt(hdgBoxEl, "hdgBox", hdgTxt);
-      const hdgDeg = ((heading * 180) / Math.PI + 360) % 360;
-      const stripShift = -Math.round(hdgDeg * 1.15) - 110;
+      const stripShift = headingOffset(heading);
       setStyle(hdgStripEl, "transform", "hdgTx", `translateX(${stripShift}px)`);
       const bankDeg = (bank * 180) / Math.PI;
       setStyle(bankPtrEl, "transform", "bankTx", `rotate(${(-bankDeg).toFixed(1)}deg)`);
@@ -911,7 +1004,7 @@ export function createVehicleOsd(deps = {}) {
       // Attitude pitch ladder & horizon
       const pitchDeg = clamp((pitch * 180) / Math.PI, -45, 45);
       setStyle(attRotEl, "transform", "attRotTx", `rotate(${(-bankDeg).toFixed(1)}deg)`);
-      setStyle(attPitchEl, "transform", "attPitchTx", `translateY(${(pitchDeg * PX_PER_PITCH_DEG).toFixed(1)}px)`);
+      setStyle(attPitchEl, "transform", "attPitchTx", pitchOffset(pitchDeg.toFixed(2)));
 
       // Left airspeed & throttle/WEP bars
       setStyle(thrFillEl, "height", "thrH", `${boost ? 100 : thrPct}%`);
@@ -926,17 +1019,20 @@ export function createVehicleOsd(deps = {}) {
       setStyle(spdStallEl, "height", "stallH", `${stallPct}%`);
       setStyle(spdCapEl, "bottom", "capB", `${capPct}%`);
 
-      const spdLine = `SPD ${String(kmh).padStart(3)} km/h  (${kt} kt · cap ${cap})`;
+      const spdLine = `SPD ${kmh} km/h`;
+      const knotsLine = `${kt} kt · cap ${cap}`;
       const thrLine = `THR ${String(thrPct).padStart(3)}%${boost ? "  WEP" : ""}`;
       setTxt(spdTextEl, "spdTxt", spdLine);
+      setTxt(knotsTextEl, "knotsTxt", knotsLine);
       setTxt(thrTextEl, "thrTxt", thrLine);
 
       // Right altitude, VSI, G-meter & status pills
-      const altLine = `ALT ${agl} m AGL  (${msl} m MSL)`;
-      const vsiLine = `VSI ${vsiStr}`;
+      const altLine = `ALT ${agl} m AGL`;
+      const mslLine = `${msl} m MSL`;
+      const vsiLine = `VSI ${vsiStr} · ${gStr}`;
       setTxt(altTextEl, "altTxt", altLine);
       setTxt(vsiTextEl, "vsiTxt", vsiLine);
-      setTxt(gTextEl, "gTxt", gStr);
+      setTxt(mslTextEl, "mslTxt", mslLine);
 
       const pills = [];
       if (pullUp) pills.push(["PULL UP", "hb-hud-pill crit"]);
@@ -985,7 +1081,7 @@ export function createVehicleOsd(deps = {}) {
       if (!el.nodeType) {
         const summaryLines = [
           headerLine,
-          `${spdLine}   ${altLine}   HDG ${hdgTxt}   ${vsiLine}   ${gStr}`,
+          `${spdLine}  (${knotsLine})   ${altLine}  (${mslLine})   HDG ${hdgTxt}   ${vsiLine}`,
           thrLine + (pills.length ? "   " + pills.map((p) => p[0]).join(" ") : ""),
         ];
         if (armsStr) summaryLines.push(armsStr);
@@ -1048,13 +1144,16 @@ export function createVehicleOsd(deps = {}) {
       syncHit();
     },
 
-    prompt(text) {
+    prompt(text, activate = null) {
       if (disposed) return;
       ensure();
       if (!promptEl) return;
       const t = text || null;
-      if (t === last.prompt) return;
+      const action = t && typeof activate === "function" ? activate : null;
+      if (t === last.prompt && promptEl.onclick === action) return;
       last.prompt = t;
+      promptEl.onclick = action;
+      promptEl.disabled = !action;
       if (!t) {
         promptEl.style.display = "none";
         return;
@@ -1125,6 +1224,8 @@ export function createVehicleOsd(deps = {}) {
       }
       if (promptEl) {
         promptEl.style.display = "none";
+        promptEl.onclick = null;
+        promptEl.disabled = true;
         last.prompt = null;
       }
       if (reticle) hideAllSights();
@@ -1135,6 +1236,7 @@ export function createVehicleOsd(deps = {}) {
       hitState = null;
       try {
         el?.remove?.();
+        if (promptEl) promptEl.onclick = null;
         promptEl?.remove?.();
         palletJackEl?.remove?.();
         reticle?.remove?.();
@@ -1157,11 +1259,7 @@ export function createVehicleOsd(deps = {}) {
       hitDmgEl = null;
       vignetteEl = null;
       pillNodes = [];
-      topWrap = null;
-      attWrap = null;
-      leftWrap = null;
-      rightWrap = null;
-      botWrap = null;
+      flight = null;
       groundWrap = null;
       gSpeedNumEl = null;
       gSpeedUnitEl = null;

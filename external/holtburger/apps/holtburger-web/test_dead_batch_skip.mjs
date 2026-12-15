@@ -314,6 +314,20 @@ check("L4: a bucket whose material BECAME invisible is hidden on the optimize ti
     `marked=${st.deadBatch.marked} unmarked=${st.deadBatch.unmarked}`);
 }
 
+// ---- indexed meshes count submitted indices rather than unique vertices ----
+{
+  BX.__resetStatBatchXForTest();
+  const indexed = triGeom(1);
+  indexed.setIndex([0, 1, 2, 2, 1, 0]);
+  const mat = deadMaterial();
+  BX.consolidateStaticSingletonsCrossLb(
+    [singleton(0x0A00, 6, LB1, indexed, mat), singleton(0x0A00, 7, LB1, indexed, mat)],
+    { staticsGroup: new THREE.Group() }, LB1);
+  check("L6: a shared two-triangle indexed geometry adds two triangles to the census",
+    BX.getStatBatchXStats().deadBatch.triangles === 2);
+  BX.evictStaticBatchXForLb(LB1);
+}
+
 // ---- shadows: a shadow-casting bucket is never hidden ----
 {
   BX.__resetStatBatchXForTest();

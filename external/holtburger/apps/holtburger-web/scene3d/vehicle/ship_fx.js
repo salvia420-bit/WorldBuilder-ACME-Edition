@@ -48,14 +48,25 @@ function fin(v) {
  */
 export function makeSeaFoamTexture(THREE, n = 64) {
   const data = new Uint8Array(n * n * 4);
+  // Bake broken patches of foam once. Keep clear water between the
+  // patches even when several wash sprites overlap in the same wake.
+  const rand = mulberry32(hashString("ship-foam"));
+  const noise = new Float32Array(32 * 32);
+  for (let i = 0; i < noise.length; i++) noise[i] = rand();
+  function sample(x, y) {
+    const i = Math.floor(x), j = Math.floor(y);
+    const u = x - i, v = y - j, k = j * 32 + i;
+    return (noise[k] * (1 - u) + noise[k + 1] * u) * (1 - v)
+      + (noise[k + 32] * (1 - u) + noise[k + 33] * u) * v;
+  }
   for (let j = 0; j < n; j++) {
     for (let i = 0; i < n; i++) {
-      const u = ((i + 0.5) / n) * 2 - 1;
-      const v = ((j + 0.5) / n) * 2 - 1;
-      const r = Math.hypot(u, v);
-      const ang = Math.atan2(v, u);
-      const froth = 0.85 + 0.15 * Math.sin(ang * 5 + r * 9) * Math.cos(ang * 3 - r * 7);
-      const edge = Math.pow(Math.max(0, 1 - r), 1.55) * froth;
+      const u = (i + 0.5) / n, v = (j + 0.5) / n;
+      const r = 2 * Math.hypot(u - 0.5, v - 0.5);
+      const turbulence = sample(u * 6, v * 6) * 0.46 + sample(u * 14, v * 14) * 0.34
+        + sample(u * 30, v * 30) * 0.20;
+      const foam = clamp((turbulence - 0.36) * 3.5, 0, 1);
+      const edge = Math.pow(Math.max(0, 1 - r * r), 1.6) * (0.04 + 0.96 * foam * foam);
       const k = (j * n + i) * 4;
       data[k] = 242;
       data[k + 1] = 250;
@@ -65,7 +76,8 @@ export function makeSeaFoamTexture(THREE, n = 64) {
   }
   const tex = new THREE.DataTexture(data, n, n, THREE.RGBAFormat);
   tex.magFilter = THREE.LinearFilter;
-  tex.minFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.needsUpdate = true;
   return tex;
 }
@@ -74,6 +86,8 @@ export function makeSeaFoamTexture(THREE, n = 64) {
  * Allocate a typed-array particle pool backing a single InstancedMesh (1 draw call, 0 runtime allocations).
  */
 function createInstancedPool(t, name, capacity, geom, mat, renderOrder) {
+  // Flat, double-sided quads have no separate back surface to sort.
+  mat.forceSinglePass = true;
   const mesh = new t.InstancedMesh(geom, mat, capacity);
   mesh.name = name;
   mesh.count = 0;
@@ -147,7 +161,7 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
     color: 0xffffff,
     map: foamTex,
     transparent: true,
-    opacity: 0.72,
+    opacity: 0.38,
     depthWrite: false,
     side: t.DoubleSide,
   });
@@ -155,7 +169,7 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
     color: 0xe2f7ff,
     map: foamTex,
     transparent: true,
-    opacity: 0.78,
+    opacity: 0.31,
     depthWrite: false,
     side: t.DoubleSide,
   });
@@ -163,7 +177,7 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
     color: 0xf4fcff,
     map: foamTex,
     transparent: true,
-    opacity: 0.88,
+    opacity: 0.39,
     depthWrite: false,
     side: t.DoubleSide,
   });
@@ -171,7 +185,7 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
     color: 0xffffff,
     map: foamTex,
     transparent: true,
-    opacity: 0.62,
+    opacity: 0.36,
     depthWrite: false,
     side: t.DoubleSide,
   });
@@ -191,12 +205,13 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
   const _axisZ = new t.Vector3(0, 0, 1);
   const _col = new t.Color();
 
-  // Emission accumulators
-  let wakeAccum = 0.25;
-  let propAccum = 0.12;
-  let bowThrAccum = 0.08;
-  let sternThrAccum = 0.08;
-  let sprayAccum = 0.15;
+  // Fractional emissions carried between frames. Each rate is bounded
+  // by the pool capacity and the longest lifetime in that pool.
+  let wakeAccum = 0;
+  let propAccum = 0;
+  let bowThrAccum = 0;
+  let sternThrAccum = 0;
+  let sprayAccum = 0;
   let disposed = false;
 
   function spawnInPool(p, x, y, z, vx, vy, vz, sx0, sx1, sy0, sy1, yaw, life, drag, cr, cg, cb) {
@@ -320,9 +335,9 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
 
     // 1. Kelvin V-Bow Wake & Hull Shoulder Foam Sheets
     if (absSurge > 0.30) {
-      wakeAccum += dt * (1.5 + absSurge * 1.4);
-      if (wakeAccum >= 0.22) {
-        wakeAccum = 0;
+      wakeAccum += dt * Math.min(8.5, 1.5 + absSurge * 1.4);
+      while (wakeAccum >= 1) {
+        wakeAccum -= 1;
         const speedFrac = clamp(absSurge / 6.5, 0.15, 1.25);
         const dirSign = surgeSpeed >= 0 ? 1 : -1;
         const bowY = dirSign > 0 ? 35.5 : -36.5;
@@ -339,7 +354,7 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
           const outSpeed = (1.1 + absSurge * 0.38) * (0.9 + rng() * 0.2);
           const vx = stbdX * side * outSpeed - fwdX * dirSign * (absSurge * 0.12);
           const vy = stbdY * side * outSpeed - fwdY * dirSign * (absSurge * 0.12);
-          const armYaw = heading + side * KELVIN_HALF_ANGLE * dirSign;
+          const armYaw = heading - side * KELVIN_HALF_ANGLE * dirSign;
 
           spawnInPool(
             wakePool,
@@ -359,12 +374,12 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
     // 2. Stern Propeller Wash Plume (scaled by |throttle| & |surgeSpeed|, deflected by rudderRad)
     const propPower = Math.max(Math.abs(throttle), clamp(absSurge / 6.2, 0, 1) * 0.65);
     if (propPower > 0.06) {
-      propAccum += dt * (3.0 + propPower * 8.0);
-      if (propAccum >= 0.14) {
-        propAccum = 0;
+      propAccum += dt * (4.0 + propPower * 11.0);
+      while (propAccum >= 1) {
+        propAccum -= 1;
         const wx = px + (S.propellerY - 2.6) * sh;
         const wy = py + (S.propellerY - 2.6) * ch;
-        const jetAngle = heading + Math.PI - rudderRad * 0.65 + (rng() - 0.5) * 0.14;
+        const jetAngle = heading + Math.PI - rudderRad * 0.65 + (rng() - 0.5) * 0.55;
         const jetSpd = (2.2 + propPower * 4.8) * (throttle < -0.05 ? 0.55 : 1.0);
         const vx = Math.sin(jetAngle) * jetSpd;
         const vy = Math.cos(jetAngle) * jetSpd;
@@ -392,8 +407,8 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
     const absBow = Math.abs(bowThr);
     if (absBow > 0.04) {
       bowThrAccum += dt * (4.0 + absBow * 14.0);
-      if (bowThrAccum >= 0.12) {
-        bowThrAccum = 0;
+      while (bowThrAccum >= 1) {
+        bowThrAccum -= 1;
         const jetSide = bowThr > 0 ? -1 : +1; // opposite thrust direction
         const tunnelX = jetSide * (S.halfBeamM * 0.76);
         const wx = px + tunnelX * ch + S.bowThrusterY * sh;
@@ -421,8 +436,8 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
     const absStern = Math.abs(sternThr);
     if (absStern > 0.04) {
       sternThrAccum += dt * (4.0 + absStern * 14.0);
-      if (sternThrAccum >= 0.12) {
-        sternThrAccum = 0;
+      while (sternThrAccum >= 1) {
+        sternThrAccum -= 1;
         const jetSide = sternThr > 0 ? -1 : +1;
         const tunnelX = jetSide * (S.halfBeamM * 0.72);
         const wx = px + tunnelX * ch + S.sternThrusterY * sh;
@@ -449,9 +464,9 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
 
     // 4. Bow Wave Spray & Waterline Foam Puffs
     if (absSurge > 0.8) {
-      sprayAccum += dt * (2.0 + absSurge * 2.2);
-      if (sprayAccum >= 0.18) {
-        sprayAccum = 0;
+      sprayAccum += dt * Math.min(25, 2.0 + absSurge * 2.2);
+      while (sprayAccum >= 1) {
+        sprayAccum -= 1;
         const speedFrac = clamp(absSurge / 6.2, 0.1, 1.2);
         const side = rng() < 0.5 ? -1 : +1;
         const lx = side * (1.2 + rng() * 1.4);
@@ -483,6 +498,7 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
   }
 
   function reset() {
+    wakeAccum = propAccum = bowThrAccum = sternThrAccum = sprayAccum = 0;
     for (const p of [wakePool, propPool, thrusterPool, sprayPool]) {
       p.active.fill(0);
       p.activeCount = 0;
@@ -507,6 +523,7 @@ export function createShipFx(threeOrOpts, rootOpt, extraOpts) {
     reset();
     for (const p of [wakePool, propPool, thrusterPool, sprayPool]) {
       if (p.mesh.parent) p.mesh.parent.remove(p.mesh);
+      p.mesh.dispose();
     }
     quadGeom.dispose();
     wakeMat.dispose();

@@ -325,9 +325,15 @@ console.log("\n-- L2 terrain.js: same taps, all inside #ifdef HB_TERRAIN_CSM ---
   check("terrain: no implicit-LOD texture(sm, ...) tap left", !/\btexture\(\s*sm\b/.test(FRAG));
   check("terrain: every textureLod(sm ...) sits inside the HB_TERRAIN_CSM block",
     (FRAG.match(/textureLod\(sm,/g) || []).length === lod.length);
-  check("terrain: HB_TERRAIN_CSM is defined only when scene3d.csmState exists",
-    SRC.includes('...(scene3d?.csmState ? { HB_TERRAIN_CSM: "" } : {}),') &&
-    (SRC.match(/HB_TERRAIN_CSM:/g) || []).length === 1);
+  const { terrainShadowDefines } = await import("../scene3d/terrain.js");
+  const off = terrainShadowDefines({});
+  const single = terrainShadowDefines({ singleShadow: {} });
+  const csm = terrainShadowDefines({ csmState: {} });
+  check("terrain allocates comparison samplers only for active directional maps",
+    SRC.includes("...terrainShadowDefines(scene3d)") &&
+    !("HB_TERRAIN_CSM" in off) && !("HB_TERRAIN_SINGLE" in off) &&
+    "HB_TERRAIN_CSM" in single && "HB_TERRAIN_SINGLE" in single &&
+    "HB_TERRAIN_CSM" in csm && !("HB_TERRAIN_SINGLE" in csm));
 }
 
 // ---------------------------------------------------------------------------

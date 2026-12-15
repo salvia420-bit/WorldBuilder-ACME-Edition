@@ -813,6 +813,58 @@ function buildUprightBoxFromLocalSubBoxes(subBoxes, frameInfo, rootInv, indoorFl
   };
 }
 
+// Streamed public structures live directly under worldRoot, outside both
+// static groups. Register their AC-space floor once, so GPU placement, CPU
+// scatter and dust share the same buckets without a per-blade building loop.
+const groundFloors = new WeakMap();
+
+export function setGroundFloor(world, id, root, halfX, halfY, townCenter = false, floorRange = null) {
+  if (!world) return;
+  let floors = groundFloors.get(world);
+  if (!root) {
+    if (floors?.entries.delete(id)) floors.version++;
+    return;
+  }
+  const { x, y, z } = root.position;
+  const angle = root.rotation.z;
+  if (![x, y, z, angle, halfX, halfY].every(Number.isFinite) || halfX <= 0 || halfY <= 0) return;
+  if (!floors) {
+    floors = { entries: new Map(), version: 0 };
+    groundFloors.set(world, floors);
+  }
+  // Hills can put the high side of a draped apron above the ceiling of
+  // a flat exclusion box. Only extend the affected floor in local Z.
+  const low = Number.isFinite(floorRange?.low) ? Math.min(0, floorRange.low) : 0;
+  const high = Number.isFinite(floorRange?.high) ? Math.max(0, floorRange.high) : 0;
+  const prev = floors.entries.get(id);
+  if (prev && prev.x === x && prev.y === y && prev.z === z && prev.angle === angle
+    && prev.halfX === halfX && prev.halfY === halfY && prev.townCenter === townCenter
+    && prev.low === low && prev.high === high) return;
+  const c = Math.cos(angle), s = Math.sin(angle);
+  const frame = [c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, x, y, z, 1];
+  const sub = { x0: -halfX, x1: halfX, y0: -halfY, y1: halfY, z0: low, z1: high + 0.1 };
+  const box = buildUprightBoxFromLocalSubBoxes([{ mw: frame, sub }],
+    { frame, inv: mat4AffineInverse(frame) }, null, false, false, INDOOR_CULL_WALL_MARGIN_M);
+  if (!box) return;
+  floors.entries.set(id, { x, y, z, angle, halfX, halfY, low, high, box, townCenter });
+  floors.version++;
+}
+
+// Old and new fixtures may coexist briefly during a teleport. Use only
+// the closest control node in this world, independent of packet order.
+export function nearestTownGround(world, player) {
+  const floors = groundFloors.get(world);
+  if (!floors || !player) return null;
+  let nearest = null, best = 256 * 256;
+  for (const f of floors.entries.values()) {
+    if (!f.townCenter) continue;
+    const dx = f.x - player.x, dy = f.y - player.y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < best) { nearest = f; best = d2; }
+  }
+  return nearest;
+}
+
 const _FENCE_FOLIAGE_NAME_RE = /(tree|palm|bush|shrub|flora|plant|fern|reed|grass|flower|hedge|fence|rail|post|sign|banner|lamp|torch)/i;
 
 function isFoliageOrFenceObject(obj) {
@@ -1316,7 +1368,7 @@ export function createInteriorMask(opts = {}) {
       cachedExtSig = exteriorSigPart(scene3d);
       lastExtSigFrame = frame;
     }
-    return `${cellOnly}${cachedExtSig}`;
+    return `${cellOnly}${cachedExtSig}:${groundFloors.get(scene3d?.worldRoot)?.version ?? 0}`;
   }
 
   function addBoxBuckets(box, nextBuckets) {
@@ -1366,6 +1418,12 @@ export function createInteriorMask(opts = {}) {
       }
     }
     const extBoxes = [];
+    // The box is its own stable key until the floor moves. A move invalidates
+    // both the old and the new scatter bounds in lastChanged().
+    const floors = groundFloors.get(root);
+    if (floors) {
+      for (const { box } of floors.entries.values()) extBoxes.push({ key: box, box });
+    }
     if (scene3d) collectExteriorBoxes(scene3d, rootInv, extBoxes, extBoxCache, rKey);
     for (let i = 0; i < extBoxes.length; i += 1) {
       const { key, box } = extBoxes[i];
@@ -1414,6 +1472,7 @@ export function createInteriorMask(opts = {}) {
     const hasExt = !!(
       (Array.isArray(scene3d?.buildingsGroup?.children) && scene3d.buildingsGroup.children.length > 0)
       || (Array.isArray(scene3d?.staticsGroup?.children) && scene3d.staticsGroup.children.length > 0)
+      || groundFloors.get(scene3d?.worldRoot)?.entries.size
     );
     if (!hasMap && !hasExt) {
       if (entries.length === 0 && signature === "") return false;

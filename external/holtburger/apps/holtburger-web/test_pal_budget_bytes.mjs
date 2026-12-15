@@ -109,6 +109,7 @@ const materials = loadModule("scene3d/materials.js", {
   surfacePixelsToRoughnessTexture: () => null,
   surfacePixelsToAoTexture: () => null,
   materialBakeEnabled: () => false,
+  packedTexchanEnabled: () => true,
   SuiteAssetSource: function SuiteAssetSourceStub() {},
   loadTexchanManifest: async () => null,
 });

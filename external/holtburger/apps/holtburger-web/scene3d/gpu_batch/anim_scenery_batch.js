@@ -184,6 +184,7 @@ const ARRAY_CHAIN_KEY = /^hb\|d0\|c0\|p0\|l[01]\|a0\|b0\|f0\|s0\|k0(?:\|mc[01]\|
 const LIVE_HANDLE_KEYS = [
   "acBakedLightUniforms", "detailShaderUniforms", "csmShaderUniforms",
   "pomShaderUniforms", "lightClampShaderUniforms",
+  "creviceAoShaderUniforms", "microSurfaceShaderUniforms", "depthBiasUniforms",
 ];
 
 /** The member's program-key string ("" = stock: no chain, no custom key; null = unknown). */
@@ -206,7 +207,10 @@ export function memberChainHook(member) {
     const saved = [];
     if (ud) for (const k of LIVE_HANDLE_KEYS) saved.push(Object.getOwnPropertyDescriptor(ud, k));
     try {
-      member.onBeforeCompile.call(this, shader, renderer);
+      // Clone hooks inspect this.userData for the light clamp and POM.
+      // The fingerprint probe and the class material don't have those
+      // flags. Compile exactly as the source mesh does in both paths.
+      member.onBeforeCompile(shader, renderer);
     } finally {
       if (ud) {
         for (let i = 0; i < LIVE_HANDLE_KEYS.length; i += 1) {
@@ -260,9 +264,8 @@ export function memberClass(member) {
  * its non-slot uniforms (the slot row carries the rest), plus the pages their
  * textures land in.
  */
-export function arraySignature(member) {
+export function arraySignature(member, mapD = describeTexture(member.map)) {
   const r = member.envMapRotation;
-  const mapD = describeTexture(member.map);
   const nrmD = member.normalMap ? describeTexture(member.normalMap) : null;
   return [
     classKeyOf(memberClass(member)), memberProgramKey(member), member.fog, member.envMapIntensity, member.dithering, member.toneMapped,
@@ -561,7 +564,7 @@ function _classOpts(member, cls, mapUniform, normalUniform) {
       shader.uniforms.hbAiPoseTex = animPoseTexUniform();
       injectAnimInstPose(shader);
     },
-    vertexHookKey: "aiPose",
+    vertexHookKey: "aiPose2",
     base: {
       fog: member.fog, envMapIntensity: member.envMapIntensity, dithering: member.dithering,
       toneMapped: member.toneMapped, depthTest: member.depthTest,

@@ -82,10 +82,12 @@ vec3 hbTerrainFxLights(vec3 posW, vec3 nW, vec3 albedo) {
   vec3 e = vec3(0.0);
   for (int i = 0; i < HB_FX_LIGHTS; i++) {
     vec4 lp = uFxLightPos[i];
-    if (lp.w <= 0.0) continue;
+    // feedTerrainFxLights packs active slots first, then clears the tail.
+    if (lp.w <= 0.0) break;
     vec3 l = lp.xyz - posW;
-    float d = length(l);
-    if (d >= lp.w) continue;
+    float d2 = dot(l, l);
+    if (d2 >= lp.w * lp.w) continue;
+    float d = sqrt(d2);
     // retail light law (calc_point_light): linear falloff to the range, and
     // the statics' half-Lambert wrap (materials.js ?lightClamp)
     float att = 1.0 - d / lp.w;

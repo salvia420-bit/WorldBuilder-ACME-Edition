@@ -238,20 +238,40 @@ check("shipboard ISO 9711 cargo store enforces hold/deck interlocks & computes t
   assert.equal(cargo.load(4, 1, 82, { wcid: 4000021 }).ok, true, "load deck tier 82");
   assert.equal(cargo.load(4, 1, 84, { wcid: 4000022 }).ok, true, "load deck tier 84");
   assert.equal(cargo.count(), 3);
+  assert.equal(cargo.teuCount(), 6);
+  assert.equal(cargo.load(4, 1, 84, { wcid: 4000022 }).ok, false);
 
   // Cannot unload hold while deck cargo sits atop hatch bay 04
   assert.equal(cargo.unload(4, 1, 2).ok, false, "hold blocked by deck cargo over hatch");
   // Cannot unload tier 82 while tier 84 sits above
   assert.equal(cargo.unload(4, 1, 82).ok, false, "tier 82 blocked by tier 84");
+  assert.equal(cargo.teuCount(), 6, "blocked loads and unloads preserve TEU");
 
   const next = cargo.findNextDischargeable(4);
   assert.equal(next.tier, 84, "findNextDischargeable picks highest deck tier first");
+  assert.equal(cargo.findNextDischargeable(null, 4000020), null, "a 40-foot box cannot go to a short pad");
+  assert.equal(cargo.findNextDischargeable(null, 4000021), next, "a high cube fits C1 when no regular 40 is exposed");
 
   // Unload top-down: 84 -> 82 -> hold 02
   assert.equal(cargo.unload(4, 1, 84).ok, true);
   assert.equal(cargo.unload(4, 1, 82).ok, true);
   assert.equal(cargo.unload(4, 1, 2).ok, true, "hold tier 02 unlocked once deck cleared");
   assert.equal(cargo.count(), 0);
+  assert.equal(cargo.teuCount(), 0);
+  assert.equal(cargo.load(9, 3, 82, { wcid: 4000020 }).ok, true);
+  assert.equal(cargo.teuCount(), 1);
+  const id = cargo.get(9, 3, 82).bic;
+  assert.equal(cargo.hasBic(id), true);
+  assert.match(cargo.load(11, 3, 82, { wcid: 4000020, bic: id }).reason, /already aboard/);
+  assert.equal(cargo.teuCount(), 1, "duplicate container cannot inflate the manifest");
+  const high = cargo.load(4, 1, 82, { wcid: 4000022 }).entry;
+  const regular = cargo.load(6, 2, 82, { wcid: 4000021 }).entry;
+  assert.equal(cargo.findNextDischargeable(null, 4000020).bic, id);
+  assert.equal(cargo.findNextDischargeable(null, 4000021), regular);
+  assert.equal(cargo.findNextDischargeable(null, 4000022), high);
+  cargo.clear();
+  assert.equal(cargo.hasBic(id), false);
+  assert.equal(cargo.teuCount(), 0);
 
   // Asymmetric starboard cargo induces subtle positive list
   cargo.load(2, 3, 82, { wcid: 4000021, weightTonnes: 28 });
@@ -265,6 +285,36 @@ check("shipboard ISO 9711 cargo store enforces hold/deck interlocks & computes t
 });
 
 // 9. Berth-to-Berth Autonomous Shift (B1 -> B2) & Port-Side-To Berthing
+check("suspended ship cargo reserves its footprint, identity and supports without adding ship weight", () => {
+  const store = createShipCargoStore();
+  const lower = store.load(2, 1, 82, { wcid: 4000021 }).entry;
+  const load = store.load(2, 1, 84, { wcid: 4000022, weightTonnes: 25.5, reefer: true }).entry;
+  const before = store.computeStabilitySummary();
+  assert.equal(store.unload(2, 1, 84, { ...load }).ok, false);
+  assert.equal(store.unload(2, 1, 84, load).entry, load);
+  assert.equal(store.get(2, 1, 84), null);
+  assert.equal(store.teuCount(), lower.teu);
+  assert.equal(store.hasBic(load.bic), true);
+  assert.equal(store.unload(2, 1, 82).ok, false);
+  assert.equal(store.load(2, 1, 86).ok, false);
+  assert.match(store.load(2, 1, 84).reason, /reserved/);
+  assert.equal(store.load(4, 2, 82, { bic: load.bic }).ok, false);
+  assert.equal(store.finishLift(load, true), true);
+  assert.equal(store.finishLift(load, true), false);
+  assert.equal(store.get(2, 1, 84), load);
+  assert.deepEqual(store.computeStabilitySummary(), before);
+  assert.equal(store.teuCount(), 4);
+
+  store.clear();
+  const small = store.load(1, 1, 82, { wcid: 4000020 }).entry;
+  assert.ok(store.unload(1, 1, 82, small).ok);
+  assert.match(store.load(2, 1, 82).reason, /reserved/);
+  assert.ok(store.load(3, 1, 82, { wcid: 4000020 }).ok);
+  assert.ok(store.finishLift(small));
+  assert.equal(store.hasBic(small.bic), false);
+  assert.ok(store.load(1, 1, 82, small).ok);
+});
+
 check("autonomous captain shifts seamlessly from Berth 1 to Berth 2 and supports port-side-to berthing", () => {
   const ship = createShipState({ id: "SHIP-SHIFT", spawnAtBerth: "B1", moored: true });
   commandShipGoToBerth(ship, "B2", { side: "port" });

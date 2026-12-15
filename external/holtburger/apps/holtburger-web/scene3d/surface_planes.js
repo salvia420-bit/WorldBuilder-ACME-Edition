@@ -153,6 +153,25 @@ export function canSupplyPlanes(mat, surfaceDid) {
   return false;
 }
 
+// A live texture can be its own only copy. An upload can give that copy
+// back only if the main-thread memo also holds the same pixels and can
+// fetch them again on context restore. Worker and main memo ownership
+// are independent. A matching DID alone does not imply matching pixels.
+export function canRefillPlane(tex, which, surfaceDid) {
+  if (!_wasm || !surfaceDid || typeof _wasm.surfacePlanesCached !== "function" ||
+      (typeof _wasm.fetch_surfaces_pixels !== "function" && typeof _wasm.fetch_surface_pixels !== "function")) return false;
+  if (!canSupplyPlanes(null, surfaceDid)) return false;
+  const image = tex?.image;
+  const p = planeFor(null, which, surfaceDid);
+  if (!p || !image?.data || p.width !== image.width || p.height !== image.height ||
+      p.data.byteLength !== image.data.byteLength) return false;
+  // Excludes padded RGB normals, rescaled textures and authored edits.
+  const a = image.data, b = p.data;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; ++i) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 /**
  * Warm the wasm memo for these DIDs so a later `planeFor` can answer
  * synchronously. Fire-and-forget; never throws.

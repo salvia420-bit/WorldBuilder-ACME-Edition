@@ -44,6 +44,7 @@
 // screen-edge pulse (#hb-portal-storm-pulse) instead of a phantom slot.
 
 import { attachWindowPosition, WINDOW_ID } from "../ui/ac_window_position.js";
+import { STATUS_DOCK_LEFT } from "../ui/hud_scale.js";
 import { ETF } from "../ui/enchantment_constants.js";
 import { hudKeyActivates, releaseMouseFocus } from "../ui/hud_focus.js";
 import { logOffAvailable, requestEndCharacterSession } from "../ui/end_character_session.js";
@@ -300,7 +301,7 @@ function ensureStyles() {
     #${OVERLAY_ID} {
       position: fixed;
       top: 4px;
-      left: 32px;          /* clear the ≡ pill (20px + 8px gap) */
+      left: ${STATUS_DOCK_LEFT}px;
       z-index: 50;
       width: ${width}px;
       height: ${FRAME * 2 + ICON_SIZE}px;

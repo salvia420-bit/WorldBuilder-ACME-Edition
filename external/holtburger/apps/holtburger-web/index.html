@@ -178,6 +178,30 @@
          remains a sibling flex item to the right (or wraps below
          the column on narrow viewports). */
       #canvas-column { display: flex; flex-direction: column; align-items: flex-start; gap: 0; position: relative; }
+      /* DOM stays paintable while WebGL and the in-game HUD are paused. */
+      #canvas-column:has(> #graphics-recovery:not([hidden])) {
+        background: radial-gradient(ellipse, #211d16, #101010 70%) !important;
+      }
+      /* Some drivers present a solid white framebuffer during the loss. */
+      #canvas:has(+ #graphics-recovery:not([hidden])) { opacity: 0; }
+      #graphics-recovery {
+        position: absolute; z-index: 12; top: 50%; left: 50%;
+        transform: translate(-50%, -50%); pointer-events: none;
+        width: min(17rem, 85%); box-sizing: border-box;
+        color: var(--hb-text-body); text-align: center;
+        font: 13px/1.5 system-ui, sans-serif; padding: 16px 20px;
+        background: linear-gradient(var(--hb-bg-stone-top), var(--hb-bg-stone-bottom));
+        border: 1px solid var(--hb-border-brass); border-radius: 4px;
+        box-shadow: inset 0 0 0 2px var(--hb-edge-light), 0 6px 24px #0008;
+      }
+      #graphics-recovery strong {
+        display: block; margin-bottom: 4px;
+        color: var(--hb-text-cream); font: bold 18px/1.25 var(--hb-font-serif);
+      }
+      #graphics-recovery progress {
+        display: block; margin: 10px auto 0; width: 100%; height: 8px;
+        accent-color: var(--hb-text-gold); color-scheme: dark;
+      }
       /* Fullscreen toggle — top-right of the canvas. Stays a tiny
          floating affordance so it doesn't fight the keypad below or
          the stage-info to the right. Inside :fullscreen the canvas
@@ -207,6 +231,15 @@
       html:fullscreen #canvas {
         width: 100vw !important;
         height: 100vh !important;
+      }
+      /* With no page chrome the canvas fills its column. A border on
+         this flex item shifts pointer coordinates and can shrink the
+         picture by a pixel when the backing texture changes size. */
+      html.agent-mode body #canvas,
+      #canvas-column:fullscreen #canvas,
+      html:fullscreen #canvas {
+        border: 0;
+        flex: none;
       }
       html:fullscreen #stage {
         position: fixed !important;
@@ -525,6 +558,7 @@
          the #canvas-column > *:not(#canvas) hide rule (equal specificity,
          source order wins). */
       html.agent-mode body #canvas-column > #selection-brackets-3d { display: block !important; }
+      html.agent-mode body #canvas-column > #graphics-recovery:not([hidden]) { display: block !important; }
 
       /* ?hud=none — strips EVERY overlay (the PR-Z hb-* HUDs that
          agent-mode allowlists by default, plus the 3D nameplate layer
@@ -954,6 +988,13 @@
       <div id="canvas-column">
         <button id="fullscreen-btn" type="button" title="Fullscreen viewport (F11-style)" aria-label="Toggle fullscreen viewport">⛶</button>
         <canvas id="canvas" width="512" height="512"></canvas>
+        <div id="graphics-recovery" hidden>
+          <div role="status" aria-atomic="true">
+            <strong>Restoring graphics</strong>
+            <span></span>
+          </div>
+          <progress aria-label="Graphics recovery"></progress>
+        </div>
         <!-- Virtual keypad: lets the page be playable on touch-
              screens (the Tailscale-served URL is opened from a
              phone/tablet without a physical keyboard). Mirrors
@@ -1082,7 +1123,6 @@
     <link rel="modulepreload" href="./plugins/spellbook.js">
     <link rel="modulepreload" href="./plugins/stance-toggle.js">
     <link rel="modulepreload" href="./plugins/train-skills.js">
-    <link rel="modulepreload" href="./plugins/vitals-orbs.js">
     <link rel="modulepreload" href="./plugins/webhost.js">
     <link rel="modulepreload" href="./plugins/weenie_error_messages.js">
     <link rel="modulepreload" href="./plugins/world-objects/armor.js">
@@ -1123,7 +1163,6 @@
     <link rel="modulepreload" href="./plugins/world-state.js">
     <link rel="modulepreload" href="./rynth/boot.js">
     <link rel="modulepreload" href="./rynth/webhost.js">
-    <link rel="modulepreload" href="./scene3d/_ric_shim.js">
     <link rel="modulepreload" href="./scene3d/ac_moons.js">
     <link rel="modulepreload" href="./scene3d/adapter.js">
     <link rel="modulepreload" href="./scene3d/adaptive_render_scale.js">
@@ -1160,10 +1199,13 @@
     <link rel="modulepreload" href="./scene3d/buildings.js">
     <link rel="modulepreload" href="./scene3d/bulk_child_remove.js">
     <link rel="modulepreload" href="./scene3d/camera.js">
+    <link rel="modulepreload" href="./scene3d/camera_buildings.js">
     <link rel="modulepreload" href="./scene3d/camera_math.js">
+    <link rel="modulepreload" href="./scene3d/canopy_faces.js">
     <link rel="modulepreload" href="./scene3d/canopy_soften.js">
     <link rel="modulepreload" href="./scene3d/canvas_depth.js">
     <link rel="modulepreload" href="./scene3d/cell_fusion.js">
+    <link rel="modulepreload" href="./scene3d/cell_static_groups.js">
     <link rel="modulepreload" href="./scene3d/cell_static_merge.js">
     <link rel="modulepreload" href="./scene3d/cells.js">
     <link rel="modulepreload" href="./scene3d/client_event_kinds.js">
@@ -1203,8 +1245,10 @@
     <link rel="modulepreload" href="./scene3d/diag/slow_run.js">
     <link rel="modulepreload" href="./scene3d/diag/strings.js">
     <link rel="modulepreload" href="./scene3d/diag/wire.js">
+    <link rel="modulepreload" href="./scene3d/display_preferences.js">
     <link rel="modulepreload" href="./scene3d/draw_exec.js">
     <link rel="modulepreload" href="./scene3d/draw_sort_program.js">
+    <link rel="modulepreload" href="./scene3d/effect_prewarm.js">
     <link rel="modulepreload" href="./scene3d/entities.js">
     <link rel="modulepreload" href="./scene3d/entity_backlog.js">
     <link rel="modulepreload" href="./scene3d/entity_dispatch.js">
@@ -1217,6 +1261,7 @@
     <link rel="modulepreload" href="./scene3d/far_terrain_flags.js">
     <link rel="modulepreload" href="./scene3d/film/flags.js">
     <link rel="modulepreload" href="./scene3d/fixed_grid.js">
+    <link rel="modulepreload" href="./scene3d/flight_horizon.js">
     <link rel="modulepreload" href="./scene3d/flight_view_flag.js">
     <link rel="modulepreload" href="./scene3d/frame_pose.js">
     <link rel="modulepreload" href="./scene3d/frame_split.js">
@@ -1312,6 +1357,8 @@
     <link rel="modulepreload" href="./scene3d/residency_log.js">
     <link rel="modulepreload" href="./scene3d/retail_light_tick.js">
     <link rel="modulepreload" href="./scene3d/rig_cell_gate.js">
+    <link rel="modulepreload" href="./scene3d/rig_palette.js">
+    <link rel="modulepreload" href="./scene3d/rig_shadow_batch.js">
     <link rel="modulepreload" href="./scene3d/rust/anim_scenery.js">
     <link rel="modulepreload" href="./scene3d/rust/cull.js">
     <link rel="modulepreload" href="./scene3d/rust/rig.js">
@@ -1319,7 +1366,9 @@
     <link rel="modulepreload" href="./scene3d/rust/terrain_fx.js">
     <link rel="modulepreload" href="./scene3d/rust/world.js">
     <link rel="modulepreload" href="./scene3d/rust_pose.js">
+    <link rel="modulepreload" href="./scene3d/scenery_occlusion.js">
     <link rel="modulepreload" href="./scene3d/script_manager.js">
+    <link rel="modulepreload" href="./scene3d/search_param.js">
     <link rel="modulepreload" href="./scene3d/selection_brackets.js">
     <link rel="modulepreload" href="./scene3d/selection_lighting.js">
     <link rel="modulepreload" href="./scene3d/server_turn.js">
@@ -1335,6 +1384,8 @@
     <link rel="modulepreload" href="./scene3d/sky_game_date.js">
     <link rel="modulepreload" href="./scene3d/sky_glow.js">
     <link rel="modulepreload" href="./scene3d/sky_lighting.js">
+    <link rel="modulepreload" href="./scene3d/sky_object_free.js">
+    <link rel="modulepreload" href="./scene3d/sky_startup.js">
     <link rel="modulepreload" href="./scene3d/spawns.js">
     <link rel="modulepreload" href="./scene3d/speech_bubble.js">
     <link rel="modulepreload" href="./scene3d/spell_range.js">
@@ -1346,6 +1397,7 @@
     <link rel="modulepreload" href="./scene3d/static_array_pool.js">
     <link rel="modulepreload" href="./scene3d/static_atlas.js">
     <link rel="modulepreload" href="./scene3d/static_batch_x.js">
+    <link rel="modulepreload" href="./scene3d/static_foliage.js">
     <link rel="modulepreload" href="./scene3d/static_geom_cache.js">
     <link rel="modulepreload" href="./scene3d/statics.js">
     <link rel="modulepreload" href="./scene3d/stream_bake_guard.js">
@@ -1365,11 +1417,14 @@
     <link rel="modulepreload" href="./scene3d/terrain_field_gpu.js">
     <link rel="modulepreload" href="./scene3d/terrain_grass.js">
     <link rel="modulepreload" href="./scene3d/terrain_hole_audit.js">
+    <link rel="modulepreload" href="./scene3d/terrain_horizon.js">
     <link rel="modulepreload" href="./scene3d/terrain_macro.js">
     <link rel="modulepreload" href="./scene3d/terrain_micro.js">
     <link rel="modulepreload" href="./scene3d/terrain_obsidian.js">
     <link rel="modulepreload" href="./scene3d/terrain_oracle.js">
+    <link rel="modulepreload" href="./scene3d/terrain_paving.js">
     <link rel="modulepreload" href="./scene3d/terrain_ring.js">
+    <link rel="modulepreload" href="./scene3d/terrain_road.js">
     <link rel="modulepreload" href="./scene3d/terrain_rock.js">
     <link rel="modulepreload" href="./scene3d/terrain_round.js">
     <link rel="modulepreload" href="./scene3d/terrain_sand.js">
@@ -1389,6 +1444,7 @@
     <link rel="modulepreload" href="./scene3d/texture_census.js">
     <link rel="modulepreload" href="./scene3d/texture_rehydrate.js">
     <link rel="modulepreload" href="./scene3d/texture_release.js">
+    <link rel="modulepreload" href="./scene3d/texture_warmup.js">
     <link rel="modulepreload" href="./scene3d/three_batchedmesh_colortexture_fix.js">
     <link rel="modulepreload" href="./scene3d/tile_plan.js">
     <link rel="modulepreload" href="./scene3d/tone_curve.js">
@@ -1399,6 +1455,7 @@
     <link rel="modulepreload" href="./scene3d/upload_stage.js">
     <link rel="modulepreload" href="./scene3d/vfx/components/brazierEmbers.js">
     <link rel="modulepreload" href="./scene3d/vfx/components/breathFog.js">
+    <link rel="modulepreload" href="./scene3d/vfx/components/canopyMatte.js">
     <link rel="modulepreload" href="./scene3d/vfx/components/enchantShimmer.js">
     <link rel="modulepreload" href="./scene3d/vfx/components/flameFlicker.js">
     <link rel="modulepreload" href="./scene3d/vfx/components/foliageAmbient.js">
@@ -1413,6 +1470,7 @@
     <link rel="modulepreload" href="./scene3d/vfx/components/terrainSwampAmbient.js">
     <link rel="modulepreload" href="./scene3d/vfx/components/terrainVolcanoEmbers.js">
     <link rel="modulepreload" href="./scene3d/vfx/components/tipFlex.js">
+    <link rel="modulepreload" href="./scene3d/vfx/components/waterPad.js">
     <link rel="modulepreload" href="./scene3d/vfx/components/weaponAura.js">
     <link rel="modulepreload" href="./scene3d/vfx/components/weaponFlex.js">
     <link rel="modulepreload" href="./scene3d/vfx/components/wetness.js">
@@ -1459,6 +1517,7 @@
     <link rel="modulepreload" href="./scene3d/wasm_manifest_version.js">
     <link rel="modulepreload" href="./scene3d/water_pass.js">
     <link rel="modulepreload" href="./scene3d/weather/lightning_effect.js">
+    <link rel="modulepreload" href="./scene3d/weather/precipitation_motion.js">
     <link rel="modulepreload" href="./scene3d/weather/rain_effect.js">
     <link rel="modulepreload" href="./scene3d/weather/snow_effect.js">
     <link rel="modulepreload" href="./scene3d/weather/weather_system.js">
@@ -1510,11 +1569,13 @@
     <link rel="modulepreload" href="./ui/emote_keys.js">
     <link rel="modulepreload" href="./ui/end_character_session.js">
     <link rel="modulepreload" href="./ui/escape_action.js">
+    <link rel="modulepreload" href="./ui/frame_meter.js">
     <link rel="modulepreload" href="./ui/fullscreen_toggle.js">
     <link rel="modulepreload" href="./ui/graphics_settings.js">
     <link rel="modulepreload" href="./ui/hud_diet.js">
     <link rel="modulepreload" href="./ui/hud_focus.js">
     <link rel="modulepreload" href="./ui/hud_kit.js">
+    <link rel="modulepreload" href="./ui/hud_preferences.js">
     <link rel="modulepreload" href="./ui/hud_scale.js">
     <link rel="modulepreload" href="./ui/input-funnel.js">
     <link rel="modulepreload" href="./ui/keymap.js">
@@ -1764,10 +1825,11 @@
         configureBakeWorker,
         getBakeWorkerClient,
         applyFetchConcurrencySplit,
-        applyShardBudget,
+        applyPageShardBudget,
         applySurfaceBudget,
         applyDecodeAdmission,
       } from "./scene3d/bake_worker_client.js";
+      import { formatFlagDiagnostics } from "./scene3d/search_param.js";
       // Workstream B (`?shardFetchWorker`, default on, 2026-10-09): the MAIN wasm
       // instance's shard bodies are fetched, read and sha256-verified in a module
       // worker and handed back in batches (installed right after
@@ -2553,15 +2615,14 @@
         // from `__hbFetchConcurrency`. The page runs two resource sources (here
         // + the bake worker); without the split each took the full 32 and the
         // real page cap was 64, half defeating the F1 stutter fix.
-        // A15 §1 (2026-07-25) — MUST precede `init_resource_source`, which
-        // sizes this instance's shard-record cache. Unbounded unless
-        // `?shardBudgetMB=N` is authored, so the default path is unchanged.
+        // Install the same per-instance policy as the scene and bake
+        // worker before the main source captures its cache settings.
         try {
-          const budget = applyShardBudget();
+          const budget = applyPageShardBudget();
           console.log(
             budget.mb > 0
               ? `[A15] shard cache budget: ${budget.mb} MB/instance (${budget.bytes} bytes), soft cap: min age ${budget.minAgeS} s, trim to 85%`
-              : "[A15] shard cache budget: unbounded (default)"
+              : "[A15] shard cache budget: unbounded"
           );
         } catch (e) {
           console.warn("[A15] shard budget setup failed (non-fatal):", e);
@@ -2816,7 +2877,7 @@
           // of a module-link error.
           try {
             if (typeof __hbWasmNs.url_flag_diag === "function") {
-              console.log("[main] flags:", __hbWasmNs.url_flag_diag());
+              console.log("[main] flags:", formatFlagDiagnostics(__hbWasmNs.url_flag_diag()));
             }
           } catch (_) {
             /* diagnostics must never break boot */
@@ -3123,18 +3184,9 @@
           // files plus CDN deps; loading them in parallel with the
           // user reading the login form is free latency.
           //
-          // Idempotency: dynamic import is cached by URL. Calling
-          // `import("./scene3d/index.js")` here and then again at
-          // line ~5340 returns the same module instance. The
-          // **side effect** of evaluating the module is the rIC-shim
-          // installation (see `_ric_shim.js`), which is itself
-          // idempotent (microtask poll-driver guard). No renderer is
-          // built here — init3D() is what builds Three.js objects
-          // and that still waits for Connect.
-          //
-          // requestIdleCallback so the form stays interactive on
-          // weak hardware; setTimeout(0) fallback for Safari/Firefox
-          // that lack rIC pre-shim.
+          // Importing a second time on Connect reuses the same module.
+          // init3D() still waits for Connect. Give the login form priority
+          // and use a timer where requestIdleCallback is unavailable.
           try {
             if (new URLSearchParams(window.location.search).get("renderer") === "2d") {
               console.warn("[renderer] ?renderer=2d is retired and deprecated; booting 3D renderer");
@@ -4716,7 +4768,7 @@
         // manual retry. The autonomous orchestrator below overrides
         // this with 'kicking' / 'reconnecting' immediately AFTER this
         // handler completes when it's driving the flow.
-        setBootState("connecting", `${serverHost}:${serverPort} as ${account}`);
+        setBootState("connecting", `${serverHost}:${serverPort}`);
         // Persist the account name (NOT password) so a future cold
         // boot can pre-fill the form even without URL params.
         try { localStorage.setItem(LOGIN_LAST_ACCOUNT_KEY, account); } catch {}

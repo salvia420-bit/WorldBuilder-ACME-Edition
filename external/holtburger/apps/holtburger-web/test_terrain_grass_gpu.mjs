@@ -74,11 +74,12 @@
 
 import { existsSync, openSync, readSync, closeSync, readFileSync } from "node:fs";
 import * as THREE from "three";
+import { SSAO_GRASS_MARKER } from "./scene3d/ssao_marker.js";
 
 // terrain_grass.js FIRST (the app's order; grass_gpu_place.js imports it back).
 import {
   createTerrainGrassProvider, resolveGrassConfig, injectTerrainGrassShader, injectTerrainGrassGpuShader,
-  initTerrainGrass, _resetTerrainGrass, GRASS_MARKER, GRASS_END, GRASS_ATTRIBUTES, GRASS_DEFAULTS, grassLodKeep,
+  initTerrainGrass, _resetTerrainGrass, GRASS_MARKER, GRASS_END, GRASS_ATTRIBUTES, GRASS_DEFAULTS, GRASS_CODES, grassLodKeep,
 } from "./scene3d/terrain_grass.js";
 import {
   GRASS_GPU_HASH_GLSL, buildGrassPlaceGlsl, grassGpuPlaceMirror, makeGrassGpuBlade, grassGpuWindowMin,
@@ -710,6 +711,32 @@ let gpuObcSrc = null;
     && new Set(bags.map((u) => u.uGrassLodBand)).size === bags.length && new Set(bags.map((u) => u.uScatterCenter)).size === bags.length
     && p._uniforms.uScatterCenter === bags[0].uScatterCenter);
   const mats = p._materials;
+  {
+    const m = mats[0], saved = SSAO_GRASS_MARKER.value;
+    const target = { samples: 2 };
+    const renderer = { getRenderTarget: () => target };
+    try {
+      SSAO_GRASS_MARKER.value = 1;
+      m.onBeforeRender(renderer);
+      check("multisampled grass uses sample coverage and writes the AO marker on covered samples",
+        m.alphaToCoverage && !m.transparent && m.depthWrite && m.blending === THREE.CustomBlending
+        && m.blendSrc === THREE.OneFactor && m.blendDst === THREE.ZeroFactor
+        && m.blendSrcAlpha === THREE.ZeroFactor && m.blendDstAlpha === THREE.ZeroFactor);
+      const version = m.version;
+      m.onBeforeRender(renderer);
+      check("no program churn for the same pass", m.version === version);
+      target.samples = 0;
+      m.onBeforeRender(renderer);
+      check("single-sample targets keep opaque cutouts",
+        !m.alphaToCoverage && m.blending === THREE.NormalBlending && m.blendSrcAlpha === null);
+      target.samples = 4;
+      SSAO_GRASS_MARKER.value = 0;
+      m.onBeforeRender(renderer);
+      check("no zero-alpha writes to ordinary alpha targets", !m.alphaToCoverage && m.blending === THREE.NormalBlending);
+    } finally {
+      SSAO_GRASS_MARKER.value = saved;
+    }
+  }
   check("one MeshLambertMaterial per ring, all with the SAME onBeforeCompile source (= the same program cache key)",
     mats.every((m) => m && m.isMeshLambertMaterial) && new Set(mats).size === mats.length
     && new Set(mats.map((m) => m.onBeforeCompile.toString())).size === 1
@@ -719,6 +746,9 @@ let gpuObcSrc = null;
   gpuShaders = shaders;
   gpuObcSrc = mats[0].onBeforeCompile.toString();
   const vs = shaders[0].vertexShader, fs = shaders[0].fragmentShader;
+  check("the alpha mask consumes leaf coverage before the AO marker fallback",
+    fs.includes("float hbSpan = fwidth(vGrassX)") && fs.includes("if (edge < 0.0) discard;")
+    && fs.includes("gl_FragColor.a = hbGrassCoverage;") && fs.includes("uSsaoGrassMarker"));
   check("every ring compiles the IDENTICAL vertex + fragment source (one program)",
     shaders.every((s) => s.vertexShader === vs && s.fragmentShader === fs));
   check("the vertex stage holds the hash, TERRAIN_FIELD_GLSL, INTERIOR_MASK_GLSL and the placement GLSL exactly once",
@@ -870,7 +900,29 @@ console.log("\n-- G3. onBeforeRender: per-draw tile cull with a real Perspective
   };
   const proj = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
   const worldFrustum = new THREE.Frustum().setFromProjectionMatrix(proj, THREE.WebGLCoordinateSystem, false);
-  const field = p._field;
+  // Independent reference in the oracle's column-major format. Enumerate
+  // the plantable cells once, then intersect each tile with their boxes.
+  const cells = [];
+  for (let x = 0xa9 - 3; x <= 0xa9 + 3; x++) for (let y = 0xb4 - 3; y <= 0xb4 + 3; y++) {
+    const lb = TERRAIN.lookup(lbKeyFromXY(x, y));
+    if (!lb?.heights) continue;
+    for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) {
+      const corners = [0, 1, 9, 10].map(d => i * 9 + j + d);
+      if (corners.some(c => GRASS_CODES.includes(lb.codes[c]))) {
+        const z = corners.map(c => lb.heights[c]);
+        cells.push({ x: x*192 + i*24, y: y*192 + j*24, low: Math.min(...z), high: Math.max(...z) });
+      }
+    }
+  }
+  function grassCellBounds(x0, y0, x1, y1) {
+    let min = Infinity, max = -Infinity;
+    for (const c of cells) {
+      if (c.x > x1+0.0625 || c.x+24 <= x0-0.0625 || c.y > y1+0.0625 || c.y+24 <= y0-0.0625) continue;
+      min = Math.min(min, c.low);
+      max = Math.max(max, c.high);
+    }
+    return min <= max ? { min, max } : null;
+  }
   const layout = p._layout;
   /**
    * Draw every ring with `camera` and check each tile verdict against the
@@ -902,7 +954,7 @@ console.log("\n-- G3. onBeforeRender: per-draw tile cull with a real Perspective
         const y0 = (st.winMin[1] + oy0) * st.cell, y1 = (st.winMin[1] + oy1) * st.cell;
         const nearD = Math.hypot(Math.max(x0 - PX, 0, PX - x1), Math.max(y0 - PY, 0, PY - y1));
         const farD = Math.hypot(Math.max(Math.abs(x0 - PX), Math.abs(x1 - PX)), Math.max(Math.abs(y0 - PY), Math.abs(y1 - PY)));
-        const zr = field.heightRange(x0, y0, x1, y1);
+        const zr = grassCellBounds(x0, y0, x1, y1);
         let want = nearD <= st.radiusM && !(hole > 0 && farD < hole) && !!zr;
         if (want) {
           preFrustum += 1;
@@ -926,7 +978,8 @@ console.log("\n-- G3. onBeforeRender: per-draw tile cull with a real Perspective
         const ox0 = (t % 8) * st.ts, oy0 = Math.floor(t / 8) * st.ts;
         const x0 = (st.winMin[0] + ox0) * st.cell, x1 = (st.winMin[0] + Math.min(ox0 + st.ts, st.g)) * st.cell;
         const y0 = (st.winMin[1] + oy0) * st.cell, y1 = (st.winMin[1] + Math.min(oy0 + st.ts, st.g)) * st.cell;
-        const zr = field.heightRange(x0, y0, x1, y1);
+        const zr = grassCellBounds(x0, y0, x1, y1);
+        if (!zr) { out.sortOk = false; continue; }
         const dz = Math.max(zr.min - GRASS_GPU_CULL_BELOW_M - camAcL.z, 0, camAcL.z - zr.max - za);
         const d = Math.max(x0 - camAcL.x, 0, camAcL.x - x1) ** 2 + Math.max(y0 - camAcL.y, 0, camAcL.y - y1) ** 2 + dz * dz;
         if (d < last - 1e-6) out.sortOk = false;

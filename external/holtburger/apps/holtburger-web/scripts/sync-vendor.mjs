@@ -10,7 +10,7 @@
 //   node scripts/sync-vendor.mjs          # sync from node_modules to vendor/
 //   node scripts/sync-vendor.mjs --check  # verify vendored files exist
 
-import { existsSync, mkdirSync, copyFileSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, copyFileSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -119,7 +119,21 @@ for (const entry of SYNC_SPEC) {
       process.exit(1);
     }
     mkdirSync(dirname(targetPath), { recursive: true });
-    copyFileSync(srcPath, targetPath);
+    if (entry.pkg === "tiny-invariant" && srcRel.endsWith(".js")) {
+      // Its ESM build expects a bundler to fold NODE_ENV. The browser
+      // consumes the import map directly and has no Node process global.
+      const src = readFileSync(srcPath, "utf8");
+      writeFileSync(targetPath, src.replace("process.env.NODE_ENV === 'production'", "true"));
+    } else if (targetRel === "three/examples/jsm/loaders/EXRLoader.js") {
+      // Module workers do not inherit the HTML import map. Keep the
+      // page and the sky texture worker on the same vendored decoder.
+      const src = readFileSync(srcPath, "utf8");
+      const relative = src.replace(/from ['"]three['"];/, "from '../../../build/three.core.js';");
+      if (relative === src) throw new Error("Review EXRLoader imports after the three update");
+      writeFileSync(targetPath, relative);
+    } else {
+      copyFileSync(srcPath, targetPath);
+    }
     totalCopied++;
   }
 }

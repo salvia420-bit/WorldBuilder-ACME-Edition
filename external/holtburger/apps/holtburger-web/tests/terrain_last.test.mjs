@@ -71,8 +71,11 @@ console.log("-- T3 source wiring -----------------------------------------------
       && /function punchPhaseOpaqueSort\(a, b\) \{\s*const pa = _phaseOf\(a\.object\);\s*const pb = _phaseOf\(b\.object\);/.test(src));
   check("terrain-last is read once and only under reversed-Z",
     /const terrainLastOn = reversedZ && terrainLastEnabled\(\);/.test(src));
+  const frameStart = src.indexOf("render(cam, dt = 0) {");
+  const firstDraw = src.indexOf("composer.render(dt);", frameStart);
   check("set per frame before composer.render, off whenever a punch aperture draws",
-    /_terrainLastNow = terrainLastOn && !\(portalPunchPass && portalPunchPass\.hasApertures\);[\s\S]{0,1600}composer\.render\(dt\);/.test(src));
+    frameStart >= 0 && firstDraw > frameStart &&
+    src.slice(frameStart, firstDraw).includes("_terrainLastNow = terrainLastOn && !(portalPunchPass && portalPunchPass.hasApertures);"));
 }
 
 console.log(`\nterrain last: ${passed} passed, ${failed} failed`);

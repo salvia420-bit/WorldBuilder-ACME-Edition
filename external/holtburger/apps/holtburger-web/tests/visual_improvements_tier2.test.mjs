@@ -37,7 +37,7 @@ import { computeEnvCellL2Sh, evaluateRamamoorthiSh } from "../scene3d/cells.js";
 import {
   NEAR_RVT_EXTENT_M, NEAR_RVT_SIZE, NEAR_RVT_GRID_SNAP_M,
   nearRvtEnabled, getNearRvtState, tickNearRvt,
-  initFarTerrain, disposeFarTerrain
+  initFarTerrain, disposeFarTerrain, setFarHorizonCovered
 } from "../scene3d/far_terrain.js";
 import {
   farRingEnabled, farRadiusLb, farTerrainEnabled,
@@ -433,6 +433,11 @@ console.log("Starting Tier 2: 150 Boundary & Corner Tests...");
     skirt.geometry?.parameters?.innerRadius === 2000 &&
     skirt.geometry?.parameters?.outerRadius === 12000
   );
+  setFarHorizonCovered(true);
+  check("The world ocean replaces the fallback horizon without hiding the cached patches",
+    !skirt.visible && ftState.group.visible);
+  setFarHorizonCovered(false);
+  check("The horizon returns when world coverage ends", skirt.visible);
   disposeFarTerrain();
 }
 

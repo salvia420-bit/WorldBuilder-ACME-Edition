@@ -85,31 +85,14 @@ export function _setBakeTimeoutForTest(fn) {
   _bakeTimeoutFn = fn || globalThis.setTimeout;
 }
 
-// A15 §1 shard-cache budget (2026-07-25).
+// V2Source reads a per-instance soft limit when it opens the manifest.
+// Set both globals before init_resource_source, then pass those same
+// values to the worker. Records used in the last shardMinAgeS seconds
+// can temporarily take each cache above its budget. Older records are
+// evicted in LRU order toward 85% of the limit.
 //
-// `V2Source::shards` — the resource source's DAT-record cache — never evicted:
-// S1/S2 measured it ratcheting to ~58 MB (main) + ~21 MB (worker) over four town
-// hops and never falling, the dominant tracked RSS ratchet. Rust now backs it
-// with a byte-budgeted LRU whose DEFAULT budget is unbounded, so nothing changes
-// until a host sets `globalThis.__hbShardBudgetBytes` (read by
-// `configured_shard_budget_bytes()` in `manifest_source.rs`, exactly like
-// `__hbFetchConcurrency`).
-//
-// The knob is authored as `?shardBudgetMB=N` and is PER wasm INSTANCE (each of
-// the two instances owns a separate cache), so the page total is at most 2N.
-// Deliberately NOT split like the fetch cap: that budget is a page-wide browser
-// resource, this one is per-instance working set and halving it would starve
-// both caches. Absent / 0 / non-numeric → unbounded (pre-A15 behaviour).
-//
-// MUST be called before `init_resource_source` on the main thread; that call
-// sizes this instance's cache.
-//
-// streaming-residency-2: an armed budget is a SOFT cap — a record read or
-// landed less than `?shardMinAgeS=S` seconds ago is never evicted, and an
-// over-budget pass trims to 85% of the budget in one batch (shard_cache.rs).
-// Absent / garbage → leave `__hbShardMinAgeMs` unset → Rust's 120 s default;
-// `0` / `off` → 0 (no floor). Inert while the budget is unbounded. Rides the
-// worker `init` message beside the budget (same per-instance value).
+// Hosts using applyShardBudget() without options retain the unbounded
+// Rust default. The web app supplies its own defaults in one place.
 export const DEFAULT_SHARD_MIN_AGE_S = 120; // mirrors shard_cache.rs DEFAULT_MIN_AGE_MS
 
 function _modelMeshPayloadBytes(p) {
@@ -164,6 +147,10 @@ export function parseShardMinAgeS(raw) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
+export function applyPageShardBudget(g = globalThis) {
+  return applyShardBudget(g, { defaultMb: 160, defaultMinAgeS: 20 });
+}
+
 export function applyShardBudget(g = globalThis, opts = undefined) {
   let mb = 0;
   let minAgeS = null;
@@ -182,6 +169,7 @@ export function applyShardBudget(g = globalThis, opts = undefined) {
       }
     }
     minAgeS = parseShardMinAgeS(params.get("shardMinAgeS"));
+    if (mb > 0 && minAgeS === null) minAgeS = parseShardMinAgeS(opts?.defaultMinAgeS);
   } catch (_) {
     /* unbounded */
   }

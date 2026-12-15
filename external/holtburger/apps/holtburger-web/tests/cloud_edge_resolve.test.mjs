@@ -39,6 +39,45 @@ check("gamma parse + junk", cloudEdgeGamma("?cloudEdgeGamma=3.5") === 3.5 && clo
 
 console.log("-- E2 patch vs the vendored takram resolve shader --------------------------");
 const build = readFileSync(path.join(APP, "vendor/takram-three-clouds/build/index.js"), "utf8");
+{
+  const glsl = readFileSync(path.join(APP, "vendor/takram-three-clouds/src/shaders/clouds.glsl"), "utf8");
+  const rational = "uv.x = m.x * sqrt(6.0 / (a + sqrt(max(0.0, a * a - 6.0 * m2.x))));";
+  check("cloud weather UV uses the rationalized root", glsl.includes(rational));
+  check("the bundled shader has the same projection", build.includes(rational));
+  let maxError = 0;
+  for (let i = -100; i <= 100; i++) {
+    for (let j = -100; j <= 100; j++) {
+      const x = i / 100, y = j / 100;
+      const d = Math.hypot(1, x, y), mx = x / d, my = y / d;
+      const a = 1.5 + mx * mx - my * my;
+      const root = Math.sqrt(Math.max(0, a * a - 6 * mx * mx));
+      const u = mx * Math.sqrt(6 / (a + root));
+      const v = Math.sqrt(6 / (3 - u * u)) * my;
+      maxError = Math.max(maxError, Math.abs(u - Math.sign(mx) * Math.sqrt(a - root)),
+        Math.abs(u * Math.sqrt((3 - v * v) / 6) - mx));
+    }
+  }
+  check("the projection agrees across the face, including both signs and the axis", maxError < 1e-11, String(maxError));
+  const entry = readFileSync(path.join(APP, "vendor/takram-three-clouds/src/shaders/clouds.frag"), "utf8");
+  check("the source and browser pack matching depth, contribution and distance bits",
+    [entry, build].every(s => s.includes("out vec4 outputDepthVelocity;") &&
+      s.includes("float closeViewZ = getViewZ(reverseLogDepth(hbCloseDepth, cameraNear, cameraFar));") &&
+      s.includes("depthClass = sceneViewZ == 0.0 ? 3.0 : (sceneViewZ > closeViewZ ? 1.0 : 0.0);") &&
+      s.includes("if (any(notEqual(color, vec4(0.0)))) depthClass += 4.0;") &&
+      s.includes("if (sceneViewZ == 0.0 || sceneViewZ < -7500.0) depthClass += 8.0;") &&
+      s.includes("outputDepthVelocity = vec4(depthVelocity, depthClass);")));
+  check("the near entry uses bounded optical steps",
+    entry.includes("i < 5 && hbEntry > 0.0") && entry.includes("min(hbEntryStep, maxRayDistance - hbStart)") &&
+    entry.includes("exp(-media.extinction * stepSize)"));
+  check("both builds start inside the segment and jitter light samples independently of the iteration budget",
+    [entry, build].every(src => src.includes("float hbPhase = mix(jitter, 0.45 + 0.1 * jitter, hbEntry);") &&
+      src.includes("float rayDistance = stepSize * hbPhase;") &&
+      src.includes("float nextDistance = stepSize * (0.4 + 0.2 * jitter);") &&
+      src.includes("float(maxIterationCount + 1), 1.0) - jitter")));
+  check("the shipped browser build uses the same entry steps",
+    build.includes("hbEntryStep = min(hbFullStep, hbEntryStep * 1.5)") &&
+    build.includes("stepSize = min(hbEntryStep, maxRayDistance - hbStart)"));
+}
 const m = build.match(/var cloudsResolve_default = `([\s\S]*?)`;/);
 check("found takram's cloudsResolve.frag in the vendored build", !!m);
 const src = m ? m[1] : "";
@@ -51,7 +90,7 @@ if (patched) {
   const iFn = patched.indexOf("bool hbEdgeResolve(");
   const iTU = patched.indexOf(ANCHOR_FUNC);
   const iTA = patched.indexOf("void temporalAntialiasing(");
-  const iCall = patched.indexOf("if (hbEdgeResolve(lowResCoord, depthVelocity, hbColor))");
+  const iCall = patched.indexOf("if (hbEdgeResolve(lowResCoord, depthVelocity, hbColor, hbShadowUv))");
   const iClosest = patched.indexOf(ANCHOR_CLOSEST);
   const iCurrentFrame = patched.indexOf("if (currentFrame)");
   const iGetClosest = patched.indexOf("vec4 getClosestFragment(");
@@ -60,22 +99,50 @@ if (patched) {
   check("call sits in temporalUpscale right after the closest fragment", iCall > iClosest && iCall > iTU && iCall < iTA);
   check("call runs BEFORE if (currentFrame) so non-divisible-by-4 Bayer sky taps never copy onto hills",
     iCurrentFrame > iCall && iCall > iClosest);
+  check("open sky recenters every sample, sky edges blend the same-side mean even in the current slot",
+    patched.includes("bool openSky = selfSky && other < 0.5;") &&
+    patched.includes("if (hbCurrent && !farEdge && !centerMismatch && !behind && !cloudOverGround)") &&
+    patched.includes("lowUv - jitterOffset * 0.25 / vec2(lowSize)") &&
+    patched.includes("color = mix(history, mean, 0.16)") &&
+    patched.includes("color = mix(color, fresh, vec4(vec3(0.16), alphaBlend))"));
+  check("clouds over distant ground share the recentered reconstruction and keep opacity within visible samples",
+    patched.includes("front + 24.0 < selfRayDist") && patched.includes("bool smoothCloud = openSky || cloudOverGround") &&
+    patched.includes("color.a = clamp(history.a, minAlpha, maxAlpha)") &&
+    patched.includes("length(best.gb / texelSize)"));
+  check("a fractional silhouette sample excludes foreground history",
+    patched.includes("texelFetch(hbPrevSky, hbHistoryPixel(uv), 0)") &&
+    patched.includes("texture(hbPrevSky, prevUv).r > 0.999") &&
+    patched.includes("texelFetch(colorHistoryBuffer, hbHistoryPixel(prevUv), 0)"));
+  check("light shaft history retained only for a valid reprojected cloud pixel",
+    patched.includes("shadowUv = vec2(-1.0)") && patched.includes("shadowUv = prevUv") &&
+    patched.includes("if (!currentFrame && hbShadowUv.x >= 0.0)") &&
+    patched.includes("texture(shadowLengthHistoryBuffer, hbShadowUv)"));
   check("idempotent (second patch refused)", patchCloudsResolveSource(patched) === null);
   check("missing anchor -> null", patchCloudsResolveSource(src.replace(ANCHOR_CLOSEST, "")) === null && patchCloudsResolveSource(null) === null);
   // Every identifier the injection relies on is takram's.
   for (const id of ["in vec2 vUv;", "uniform sampler2D colorBuffer;", "uniform sampler2D depthVelocityBuffer;",
     "uniform sampler2D colorHistoryBuffer;", "uniform vec2 texelSize;", "uniform vec2 jitterOffset;",
+    "uniform float varianceGamma;", "uniform sampler2D shadowLengthHistoryBuffer;",
     "const ivec2 neighborOffsets[9]", "vec4 currentShadowLength =", "out float outputShadowLength"]) {
     check(`takram declares ${id}`, src.includes(id));
   }
   // Balanced delimiters in the injected text (a cheap GLSL sanity check).
   const added = patched.length - src.length;
-  const inj = patched.slice(iUni, iUni + 1) + patched.slice(iFn - 2000 < 0 ? 0 : patched.indexOf("bool hbIsSky("), iTU) +
+  const inj = patched.slice(iUni, iUni + 1) + patched.slice(iFn - 2000 < 0 ? 0 : patched.indexOf("int hbDepthClass("), iTU) +
     patched.slice(iClosest, patched.indexOf("vec2 velocity = depthVelocity.gb;"));
   const bal = (o, c) => inj.split(o).length === inj.split(c).length;
   check("injected GLSL: braces/parens/brackets balanced", bal("{", "}") && bal("(", ")") && bal("[", "]"), `added ${added} chars`);
   check("no backticks in injected GLSL (project rule)", !/`/.test(inj));
   check("class pass shader writes one channel from the same test", /d >= 1\.0 - 1e-7/.test(CLASS_FRAG) && /1\.0 - d/.test(CLASS_FRAG));
+  check("inactive remote taps stay inactive even with bit 3 set",
+    patched.includes("activeMarch || (code & 4) != 0") &&
+    patched.includes("hbCameraFar > 12000.0 && selfRayDist > 7500.0") &&
+    patched.includes("distant && (code & 8) != 0 ? selfClass : (code & 3)"));
+  check("the R8 pass and resolve agree on the three depth classes",
+    patched.includes(CLASS_FRAG.slice(CLASS_FRAG.indexOf("const int HB_FAR"), CLASS_FRAG.indexOf("void main()"))) &&
+    CLASS_FRAG.includes("float(hbDepthClass(vUv)) / 3.0") &&
+    patched.includes("hbPreviousClass(prevUv) != selfClass") &&
+    patched.includes("bool farEdge = selfClass == HB_FAR && nearTap;"));
 }
 
 console.log("-- E3 install wiring (mock THREE + mock takram pass) ------------------------");
@@ -102,6 +169,7 @@ console.log("-- E3 install wiring (mock THREE + mock takram pass) --------------
   const renderer = { _rt: "PREV", getRenderTarget() { return this._rt; }, setRenderTarget(t) { this._rt = t; }, state: { buffers: { depth: { getReversed: () => true } } } };
   const h = installCloudEdgeResolve(effect, THREE, { gamma: 3, warn() {} });
   check("installs", !!h);
+  check("older builds still classify via scene depth", h.stats().packedTaps === false);
   const u = cp.resolveMaterial.uniforms;
   check("resolve shares the clouds' depth Uniform object", u.hbSceneDepth === depthUniform);
   check("resolve source patched + needsUpdate", cp.resolveMaterial.fragmentShader.includes("hbEdgeResolve") && cp.resolveMaterial.needsUpdate === true);
@@ -111,6 +179,9 @@ console.log("-- E3 install wiring (mock THREE + mock takram pass) --------------
   check("render target restored after the class pass", renderer._rt === "PREV");
   check("class target sized to the clouds pass", log[1][1].width === 1280 && log[1][1].height === 720);
   check("reversed-Z mirrored from the renderer", u.hbReversedDepth.value === 1 && u.hbLogDepth.value === 0);
+  check("threshold decodes to 90 m after the reversed-Z flip",
+    Math.abs(u.hbCameraFar.value * u.hbCameraNear.value /
+      (u.hbCameraFar.value - u.hbCloseDepth.value * (u.hbCameraFar.value - u.hbCameraNear.value)) - 90) < 1e-6);
   check("scene-ray occlusion uniforms wired (logDepth, near/far, projScale, targetUvScale)",
     u.hbCameraNear.value > 0 && u.hbCameraFar.value > u.hbCameraNear.value &&
     u.hbProjScale.value.x > 0 && u.hbTargetUvScale.value.x >= 1);
@@ -126,6 +197,13 @@ console.log("-- E3 install wiring (mock THREE + mock takram pass) --------------
     u.hbReversedDepth.value === 0 && u.hbLogDepth.value === 1 &&
     Math.abs(u.hbTargetUvScale.value.x - 1368 / 1366) < 1e-6 &&
     Math.abs(u.hbTargetUvScale.value.y - 768 / 765) < 1e-6);
+  check("logarithmic cutoff tracks the camera far plane",
+    Math.abs((1 + u.hbCameraFar.value) ** u.hbCloseDepth.value - 91) < 1e-6);
+  cp.mainCamera = { isOrthographicCamera: true, near: 0.25, far: 1200 };
+  cp.update(renderer, 11);
+  check("orthographic depth uses a linear cutoff",
+    Math.abs(0.25 + u.hbCloseDepth.value * 1199.75 - 90) < 1e-6);
+  delete cp.mainCamera;
   cp.width = 1280; cp.height = 720;
   depthUniform.value = null;
   log.length = 0;
@@ -142,6 +220,25 @@ console.log("-- E3 install wiring (mock THREE + mock takram pass) --------------
   cp.update(renderer, 9);
   check("packed depth: disabled (raw .r read would be wrong)", log.length === 1 && u.hbEdgeEnable.value === 0 && h.stats().packedDepthSkips === 1);
   cp.currentMaterial.depthPacking = 0;
+  cp.update(renderer, 12);
+  check("packed depth did not seed the next history", !u.hbHistoryValid.value);
+  cp.update(renderer, 13);
+  check("same-size adjacent frames accept history", u.hbHistoryValid.value);
+  cp.resolveMaterial.temporalUpscale = false;
+  log.length = 0;
+  cp.update(renderer, 14);
+  check("full march skips the classification draw", log.length === 1 && log[0][0] === "takram" &&
+    h.stats().fullMarchSkips === 1 && !u.hbHistoryValid.value);
+  cp.resolveMaterial.temporalUpscale = true;
+  log.length = 0;
+  cp.update(renderer, 15);
+  check("on descent reject stale classes and capture fresh ones",
+    !u.hbHistoryValid.value && log.length === 2 && log[1][0] === "class");
+  cp.update(renderer, 16);
+  check("second frame after descent accepts the fresh classes", u.hbHistoryValid.value);
+  cp.width = 1920;
+  cp.update(renderer, 17);
+  check("resizing invalidates the previous classification", !u.hbHistoryValid.value);
   h.dispose();
   log.length = 0;
   cp.update(renderer, 10);
@@ -223,7 +320,8 @@ console.log("-- E4 CPU model: takram resolve vs patched, moving balloon over noi
         const u = (x + 0.5) / W, v = (y + 0.5) / H;
         const cur = lowTex(lx, ly);
         let res;
-        if (BAYER[(y % 4) * 4 + (x % 4)] === f % 16) {
+        const current = BAYER[(y % 4) * 4 + (x % 4)] === f % 16;
+        if (current && !patchOn) {
           res = cur;
         } else {
           let closest = [1e7, 0, 0];
@@ -238,7 +336,10 @@ console.log("-- E4 CPU model: takram resolve vs patched, moving balloon over noi
             });
             const other = nSky.filter((s) => s !== selfSky).length;
             const wasSky = (pu, pv) => prevSky[clampI(Math.floor(pv * H), 0, H - 1) * W + clampI(Math.floor(pu * W), 0, W - 1)] === 1;
-            if (other === 0) {
+            const openSky = selfSky && other === 0;
+            if (current && !selfSky) {
+              res = cur; handled = true;
+            } else if (!selfSky && other === 0) {
               const pu = u - closest[1], pv = v - closest[2];
               if (!(pu < 0 || pu > 1 || pv < 0 || pv > 1) && wasSky(pu, pv) !== selfSky) {
                 res = bilinear(color, LW, LH, u, v); handled = true;
@@ -255,15 +356,24 @@ console.log("-- E4 CPU model: takram resolve vs patched, moving balloon over noi
               });
               if (n > 0) {
                 const mean = m1.map((s) => s / n);
+                const fresh = openSky ? bilinear(color, LW, LH, u - jitter[0] / W, v - jitter[1] / H) : mean;
                 const pu = u - best[1], pv = v - best[2];
                 if (pu < 0 || pu > 1 || pv < 0 || pv > 1 || wasSky(pu, pv) !== selfSky) {
-                  res = mean;
+                  res = fresh;
+                } else if (selfSky && !openSky) {
+                  // This model moves horizontally only. The two contributing
+                  // samples straddle a silhouette if either one was foreground.
+                  const mixable = wasSky(pu - 0.5 / W, pv) && wasSky(pu + 0.5 / W, pv);
+                  const px = (Math.floor(pu * W) + 0.5) / W;
+                  const hist = bilinear(history, W, H, mixable ? pu : px, pv);
+                  res = hist.map((hv, k) => hv * 0.84 + mean[k] * 0.16);
                 } else {
-                  const ext = mean.map((mu, k) => Math.sqrt(Math.max(m2[k] / n - mu * mu, 0)) * EDGE_GAMMA);
+                  const ext = mean.map((mu, k) => Math.sqrt(Math.max(m2[k] / n - mu * mu, 0)) * (openSky ? GAMMA : EDGE_GAMMA));
                   const hist = bilinear(history, W, H, pu, pv);
                   const vv = hist.map((hv, k) => hv - mean[k]);
                   const mu = Math.max(...vv.map((d, k) => Math.abs(d) / (ext[k] + 1e-7)));
                   res = mu > 1 ? mean.map((mm, k) => mm + vv[k] / mu) : hist;
+                  if (openSky) res = res.map((c, k) => c * 0.84 + fresh[k] * 0.16);
                 }
                 handled = true;
               }
@@ -319,7 +429,7 @@ console.log("-- E4 CPU model: takram resolve vs patched, moving balloon over noi
   check("model reproduces a silhouette artifact (band error >> far-sky error)", base.band > 2 * base.far, `${f3(base.band)} vs ${f3(base.far)}`);
   check("patched: silhouette band error at least halved", fix.band <= 0.5 * base.band, `${f3(base.band)} -> ${f3(fix.band)}`);
   check("patched: trail error at least 40% lower", fix.trail <= 0.6 * base.trail, `${f3(base.trail)} -> ${f3(fix.trail)}`);
-  check("patched: sky the balloon never crossed is identical (takram path)", Math.abs(fix.far - base.far) <= 1e-9, `${base.far} -> ${fix.far}`);
+  check("patched: open sky error at least halved while the camera moves", fix.far <= 0.5 * base.far, `${base.far} -> ${fix.far}`);
 }
 
 console.log("-- E5 wiring + docs -------------------------------------------------------");

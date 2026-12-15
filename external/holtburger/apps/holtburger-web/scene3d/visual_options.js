@@ -47,6 +47,40 @@ export const FOG_DISABLED_FAR_M = 2e7;
 export const LS_WEATHER_ENABLED_KEY = "holtburger_weather_enabled_v1";
 const LS_CHAR_OPTS_KEY = "holtburger_character_options_v1";
 
+// The graphics tab saves these two local preferences. Read each once, even
+// when a scene appears before the tab has been opened.
+export const DAYLIGHT_FILL_DEFAULT = 35;
+function savedLightPreference(key) {
+  try {
+    const raw = globalThis.localStorage?.getItem("holtburger_graphics_v1");
+    return raw ? JSON.parse(raw)?.extras?.[key] : undefined;
+  } catch (_) { return undefined; }
+}
+
+function lightPercent(value, fallback) {
+  return Number.isFinite(value)
+    ? Math.min(100, Math.max(0, Math.round(value / 5) * 5)) : fallback;
+}
+
+let daylightFillPercent;
+export function setDaylightFillPercent(value) {
+  daylightFillPercent = lightPercent(value, DAYLIGHT_FILL_DEFAULT);
+}
+export function getDaylightFillPercent() {
+  if (daylightFillPercent === undefined) setDaylightFillPercent(savedLightPreference("daylightFill"));
+  return daylightFillPercent;
+}
+
+let dungeonLightPercent;
+export function setDungeonLightPercent(value) {
+  dungeonLightPercent = lightPercent(value, 0);
+}
+
+export function getDungeonLightPercent() {
+  if (dungeonLightPercent === undefined) setDungeonLightPercent(savedLightPreference("dungeonLight"));
+  return dungeonLightPercent;
+}
+
 function _query() {
   try {
     if (typeof window !== "undefined" && window.location) return new URLSearchParams(window.location.search);
@@ -255,6 +289,8 @@ export function disableFogBand(fog) {
 
 /** Test seam: forget the cached poll and transient local override. */
 export function _resetVisualOptionsForTest() {
+  daylightFillPercent = undefined;
+  dungeonLightPercent = undefined;
   _state.weatherOff = false;
   _state.fogOff = false;
   _state.nextPollMs = -Infinity;

@@ -141,14 +141,20 @@ function ensureStyles() {
   const st = document.createElement("style");
   st.id = STYLE_ID;
   st.textContent = `
-  #${ROOT_ID} { right: 12px; top: 176px; width: 340px; z-index: 60; background: transparent; isolation: isolate; contain: layout style; font-variant-numeric: tabular-nums; }
+  #${ROOT_ID} {
+    --rhud-height: calc(100 * var(--hb-hud-vh, 1dvh));
+    --rhud-top: clamp(8px, var(--rhud-height) - 610px, 176px);
+    right: 12px; top: var(--rhud-top); width: min(340px, 100 * var(--hb-hud-vw, 1vw) - 20px);
+    max-height: calc(var(--rhud-height) - 16px); display: flex; flex-direction: column;
+    z-index: 60; background: transparent; isolation: isolate; contain: layout style; font-variant-numeric: tabular-nums;
+  }
   #${ROOT_ID}[data-open="0"] { display: none; }
   #${ROOT_ID}::before {
     content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none;
     background: url("${SP}/0x06004CC2.png") repeat, var(--hbk-ink, #0b0c10);
     opacity: var(--rhud-alpha, 0.95);
   }
-  #${ROOT_ID} .hbk-titlebar { gap: 3px; }
+  #${ROOT_ID} .hbk-titlebar { gap: 3px; flex-shrink: 0; }
   #${ROOT_ID} .hbk-titlebar > .hbk-title { flex: 1 1 auto; min-width: 0; text-align: center; }
   #${ROOT_ID} .rhud-hdr-btn {
     min-width: 18px; height: 16px; padding: 0 4px; margin: 0 1px;
@@ -156,12 +162,16 @@ function ensureStyles() {
     color: var(--hbk-gold, #d9b45a); font: 11px/14px var(--hbk-font); cursor: pointer;
   }
   #${ROOT_ID} .rhud-hdr-btn:hover { color: var(--hbk-gold-bright, #f3d27a); border-color: var(--hbk-gold-dim, #8a7544); }
-  #${ROOT_ID} .rhud-body { padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
+  #${ROOT_ID} .rhud-body {
+    padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 6px;
+    overflow-y: auto; overscroll-behavior: contain; container-type: inline-size;
+  }
+  #${ROOT_ID} .rhud-body > * { flex-shrink: 0; }
   #${ROOT_ID}[data-min="1"] .rhud-body { display: none; }
   #${ROOT_ID} .rhud-mini { display: none; align-items: center; gap: 8px; padding: 4px 8px 6px; }
   #${ROOT_ID}[data-min="1"] .rhud-mini { display: flex; }
   #${ROOT_ID} .rhud-mini .rhud-run { width: 74px; height: 20px; font-size: 11px; }
-  #${ROOT_ID} .rhud-head { display: grid; grid-template-columns: 136px 1fr; gap: 3px 8px; align-items: start; }
+  #${ROOT_ID} .rhud-head { display: grid; grid-template-columns: min(136px, 42%) minmax(0, 1fr); gap: 3px 8px; align-items: start; }
   #${ROOT_ID} .rhud-runwrap { display: flex; align-items: center; gap: 8px; }
   #${ROOT_ID} .rhud-run {
     width: 112px; height: 28px; padding: 0; border: 1px solid #000; border-radius: 4px;
@@ -181,7 +191,7 @@ function ensureStyles() {
   #${ROOT_ID} .rhud-kv { font-size: 11px; line-height: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #${ROOT_ID} .rhud-kv > span:first-child { color: var(--hbk-text-dim, #a8a090); margin-right: 5px; }
   #${ROOT_ID} .rhud-kv > span:last-child { color: #f0b84a; }
-  #${ROOT_ID} .rhud-selectors { display: grid; grid-template-columns: 44px 1fr auto; gap: 3px 4px; align-items: center; font-size: 11px; }
+  #${ROOT_ID} .rhud-selectors { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 3px 4px; align-items: center; font-size: 11px; }
   #${ROOT_ID} .rhud-selectors > label { color: var(--hbk-text-dim, #a8a090); }
   #${ROOT_ID} .rhud-selectors select, #${ROOT_ID} .rhud-selectors input { width: 100%; min-height: 18px; font-size: 11px; padding: 1px 4px; }
   #${ROOT_ID} .rhud-selectors .rhud-span2 { grid-column: span 2; }
@@ -218,7 +228,7 @@ function ensureStyles() {
   #${ROOT_ID} .rhud-hold[hidden] { display: none; }
   #${ROOT_ID} .rhud-msg { min-height: 14px; font-size: 11px; color: var(--hbk-gold-bright, #f3d27a); }
   #${ROOT_ID} .rhud-msg[data-kind="error"] { color: var(--hbk-warn, #ff6a50); }
-  #${ROOT_ID} .rhud-launch { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; }
+  #${ROOT_ID} .rhud-launch { display: grid; grid-template-columns: 1.17fr 1.1fr 1.41fr .62fr .7fr; gap: 3px; }
   #${ROOT_ID} .rhud-launch .hbk-btn-brass { min-width: 0; width: 100%; padding: 0 2px; font-size: 11px; }
   #${ROOT_ID} .rhud-section { border-top: 1px solid var(--hbk-gold-deep, #4e3f1f); padding-top: 6px; max-height: 270px; overflow-y: auto; font-size: 11px; }
   #${ROOT_ID} .rhud-section[hidden] { display: none; }
@@ -226,12 +236,92 @@ function ensureStyles() {
   #${ROOT_ID} .rhud-row > .rhud-grow { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #${ROOT_ID} .rhud-row input.hbk-input { min-height: 18px; font-size: 11px; padding: 1px 4px; }
   #${ROOT_ID} .rhud-num { width: 52px; }
+  #${ROOT_ID} .rhud-destination { flex-wrap: wrap; }
+  #${ROOT_ID} .rhud-destination input { width: 72px; }
+  #${ROOT_ID} .rhud-route-options { justify-content: space-between; flex-wrap: wrap; }
+  #${ROOT_ID} [data-section="nav"] button[hidden] { display: none; }
+  #${ROOT_ID} .rhud-destination button { min-height: 20px; min-width: 42px; }
+  @container (max-width: 295px) {
+    #${ROOT_ID} .rhud-destination { display: grid; grid-template-columns: auto 1fr auto 1fr; }
+    #${ROOT_ID} .rhud-destination input { width: 100%; min-width: 0; }
+    #${ROOT_ID} .rhud-destination button { grid-column: span 2; }
+    #${ROOT_ID} .rhud-launch { grid-template-columns: repeat(3, 1fr); }
+  }
+  #${ROOT_ID} .rhud-preview {
+    margin: 4px 0; padding: 5px 7px; line-height: 1.4; border-left: 2px solid #819f73;
+    background: rgba(0,0,0,.22); color: var(--hbk-text, #d7cab0); overflow-wrap: anywhere;
+    white-space: pre-line;
+  }
+  #${ROOT_ID} .rhud-file [hidden], #${ROOT_ID} .rhud-file[hidden] { display: none; }
+  #${ROOT_ID} .rhud-file select, #${ROOT_ID} .rhud-file input {
+    width: 100%; min-width: 0; box-sizing: border-box; margin: 2px 0;
+  }
+  #${ROOT_ID} .rhud-file details { color: #efd093; }
+  #${ROOT_ID} .rhud-file summary { cursor: pointer; }
+  #${ROOT_ID} .rhud-file .rhud-row button { flex: 1 1 auto; }
+  #${ROOT_ID} .rhud-file details div {
+    max-height: 7em; overflow: auto; line-height: 1.3; padding: 4px 0;
+  }
+  #${ROOT_ID} .rhud-saved-status { overflow-wrap: anywhere; }
+  #${ROOT_ID} .rhud-saved-status.is-caution { color: #efd093; }
+  #${ROOT_ID} .rhud-route-list .rhud-row button { flex: 0 0 auto; }
+  #${ROOT_ID} .rhud-preview.is-caution { border-color: #e0a74a; color: #efd093; }
   #${ROOT_ID} .rhud-grid2 { display: grid; grid-template-columns: 1fr 56px; gap: 3px 6px; align-items: center; }
   #${ROOT_ID} .rhud-note { color: var(--hbk-text-faint, #77705f); font-style: italic; margin: 2px 0 4px; }
   #${ROOT_ID} .rhud-buff-group { margin: 5px 0 1px; font-size: 10px; letter-spacing: 1px; text-transform: uppercase; color: var(--hbk-text-dim, #a8a090); }
   #${ROOT_ID} .rhud-buff-tier { flex: 0 0 auto; min-width: 30px; text-align: right; color: var(--hbk-value, #8aef6d); }
   #${ROOT_ID} .rhud-loglist { font-family: var(--hb-font-mono, ui-monospace, Menlo, Consolas, monospace); font-size: 10px; line-height: 14px; white-space: pre-wrap; word-break: break-word; }
   #${ROOT_ID} .rhud-ai-host > div { position: static !important; width: auto !important; right: auto !important; bottom: auto !important; z-index: auto !important; background: transparent !important; border: 0 !important; padding: 0 !important; }
+
+  /* The HUD scale can drop to 60%. Keep forms readable in a narrow window
+     without changing the zoom or the saved drag coordinates of the desktop. */
+  @media (max-width: 880px), (max-height: 540px) {
+    #${ROOT_ID} {
+      /* Interact prompts occupy layers 61 to 63. */
+      z-index: 64;
+      max-height: calc(var(--rhud-height) - var(--rhud-top) - 8px);
+      --rhud-fit: max(1, 1 / var(--hb-ui-scale, 1));
+      --rhud-top: clamp(8px, var(--rhud-height) - 610px * var(--rhud-fit), 176px);
+      width: min(352px * var(--rhud-fit), 100 * var(--hb-hud-vw, 1vw) - 20px);
+    }
+    #${ROOT_ID} > .hbk-titlebar, #${ROOT_ID} .rhud-body, #${ROOT_ID} .rhud-mini { zoom: var(--rhud-fit); }
+    #${ROOT_ID} .rhud-section[data-section="nav"] {
+      max-height: none; overflow: visible; font-size: 13px;
+    }
+    #${ROOT_ID} .rhud-destination {
+      display: grid; grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr);
+    }
+    #${ROOT_ID} .rhud-destination input.hbk-input {
+      width: 100%; min-width: 0; min-height: 26px; font-size: 14px;
+    }
+    #${ROOT_ID} .rhud-destination button { grid-column: span 2; }
+    #${ROOT_ID} [data-section="nav"] .hbk-btn-small { min-height: 28px; font-size: 12px; }
+    #${ROOT_ID} [data-section="nav"] .rhud-row.hbk-label { min-height: 26px; font-size: 13px; }
+    #${ROOT_ID} .rhud-preview { font-size: 13px; }
+    /* Opening the navigation panel trades the target meters for route details.
+       Close Navigation to see the dashboard again. */
+    #${ROOT_ID} .rhud-body:has([data-section="nav"]:not([hidden])) > :is(.rhud-panel, .rhud-stats) {
+      display: none;
+    }
+    #${ROOT_ID} .rhud-note { color: #c2b598; }
+    #${ROOT_ID} .rhud-msg:empty { display: none; }
+    #${ROOT_ID} .rhud-body { gap: 4px; }
+    #${ROOT_ID} .rhud-launch { grid-template-columns: 1.17fr 1.1fr 1.41fr .62fr .7fr; }
+    #${ROOT_ID} .rhud-launch .hbk-btn-brass { min-height: 24px; padding: 0; font-size: 10px; }
+    #${ROOT_ID} .rhud-section[data-section="nav"] .rhud-row input { box-sizing: border-box; }
+    #${ROOT_ID} .rhud-section[data-section="nav"] button { padding: 2px 6px; }
+    #${ROOT_ID} [data-section="nav"] .rhud-row button { flex: 1; }
+    #${ROOT_ID} .rhud-launch .hbk-btn-brass.is-active { outline: 1px solid #f3d27a; }
+  }
+  @media (max-height: 440px) {
+    #${ROOT_ID} .rhud-body:has([data-section="nav"]:not([hidden])) .rhud-selectors,
+    #${ROOT_ID} .rhud-body:has([data-section="nav"]:not([hidden])) .rhud-kv { display: none; }
+    #${ROOT_ID} .rhud-body:has([data-section="nav"]:not([hidden])) .rhud-head { display: block; }
+  }
+  #${ROOT_ID} [data-section="nav"] :focus-visible {
+    outline: 2px solid var(--hbk-gold-bright, #f3d27a);
+    outline-offset: -2px;
+  }
 
   /* Toolbar launcher (inside #hb-hotbar .hb-hotbar-addons). */
   .rhud-launcher {
@@ -245,6 +335,9 @@ function ensureStyles() {
   .rhud-launcher.is-open { box-shadow: 0 0 0 1px #000, 0 0 7px rgba(243, 210, 122, 0.65); }
   .rhud-launcher-dot { position: absolute; right: 2px; bottom: 2px; width: 7px; height: 7px; border-radius: 50%; background: #555; box-shadow: 0 0 0 1px #000; pointer-events: none; }
   .rhud-launcher[data-state="running"] .rhud-launcher-dot { background: #6fe36f; box-shadow: 0 0 0 1px #000, 0 0 5px #6fe36f; }
+  #${ROOT_ID} .rhud-run[data-state="idle"] { background: linear-gradient(#475c67, #15232d); }
+  #${ROOT_ID} .rhud-dot[data-state="idle"],
+  .rhud-launcher[data-state="idle"] .rhud-launcher-dot { background: #98cfe7; }
   .rhud-launcher[data-state="stopped"] .rhud-launcher-dot { background: #c85040; }
   .rhud-launcher[data-state="booting"] .rhud-launcher-dot { background: #e0b040; }
   #${FLOAT_ID} { position: fixed; right: 12px; bottom: 120px; z-index: 55; }
@@ -306,7 +399,7 @@ function buildWindow() {
   mini.append(miniRun, miniState);
   root.appendChild(mini);
 
-  const body = el("div", "rhud-body");
+  const body = el("div", "rhud-body hbk-scroll");
   root.appendChild(body);
 
   // Header: macro button + state lines | selectors.
@@ -423,6 +516,9 @@ function buildWindow() {
   for (const s of SECTIONS) {
     const sec = el("div", "rhud-section hbk-scroll");
     sec.dataset.section = s.id;
+    sec.id = `${ROOT_ID}-${s.id}`;
+    tabBtns[s.id].setAttribute("aria-controls", sec.id);
+    tabBtns[s.id].setAttribute("aria-expanded", "false");
     sec.hidden = true;
     sections[s.id] = sec;
     body.appendChild(sec);
@@ -432,17 +528,24 @@ function buildWindow() {
 
   // Drag by the titlebar; lock + position persisted (zoom-aware).
   try {
-    attachWindowPosition(root, {
+    const position = attachWindowPosition(root, {
       windowId: RYNTH_HUD_WINDOW_ID,
       dragHandle: bar,
       lockButton: lockBtn,
       ignoreSelector: "button, input, select, .hbk-close",
-      defaultPos: { right: "12px", top: "176px", left: "auto", bottom: "auto" },
+      defaultPos: { right: "12px", top: "var(--rhud-top)", left: "auto", bottom: "auto" },
       onLockChange: (locked) => {
         setText(lockBtn, locked ? "Unlk" : "Lock");
         setTitle(lockBtn, locked ? "Unlock the window" : "Lock the window in place");
       },
     });
+    // A saved position can fit the minimized row but strand the expanded controls.
+    if (typeof ResizeObserver !== "undefined") {
+      S.windowObserver = new ResizeObserver(() => {
+        if (root.dataset.open === "1") position.reflow();
+      });
+      S.windowObserver.observe(root);
+    }
   } catch (e) {
     console.warn("[rynth-hud] window position attach failed:", e);
   }
@@ -544,6 +647,7 @@ function closeSection() {
   for (const s of SECTIONS) {
     S.refs.sections[s.id].hidden = true;
     S.refs.tabBtns[s.id].classList.remove("is-active");
+    S.refs.tabBtns[s.id].setAttribute("aria-expanded", "false");
   }
   if (S.ui.section === "ai") destroyAiPanel();
   S.ui.section = null;
@@ -556,6 +660,7 @@ function openSection(id) {
     const on = s.id === id;
     S.refs.sections[s.id].hidden = !on;
     S.refs.tabBtns[s.id].classList.toggle("is-active", on);
+    S.refs.tabBtns[s.id].setAttribute("aria-expanded", String(on));
   }
   S.ui.section = id;
   saveUi(S.ui);
@@ -566,6 +671,7 @@ function openSection(id) {
   else if (id === "ai") buildAi(sec);
   else if (id === "log") buildLog(sec);
   refresh();
+  sec.scrollIntoView?.({ block: "nearest" });
 }
 
 // Monsters — RynthAi's Monsters window: name-substring → priority.
@@ -750,57 +856,321 @@ function buildSettings(sec) {
   sec._inputs = inputs;
 }
 
+function previewText(plan) {
+  if (!plan.ok) return plan.error;
+  const distance = m => m >= 1000 ? `${(m / 1000).toFixed(2)} km` : m > 0 && m < 1 ? "<1 m" : `${Math.round(m)} m`;
+  const indoor = plan.exitWalkMetres != null;
+  if (plan.walkMetres === 0 && !plan.portals) {
+    return indoor ? `About ${distance(plan.exitWalkMetres)} to the exit at your destination.` : "Already at this location.";
+  }
+  const parts = [`${plan.legs} ${plan.legs === 1 ? "leg" : "legs"}`,
+    `${plan.portals} ${plan.portals === 1 ? "portal" : "portals"}`];
+  if (plan.walkMetres != null) parts.unshift(`${distance(plan.walkMetres)} on foot`);
+  const lines = indoor
+    ? [`About ${distance(plan.exitWalkMetres)} to the exit.`, `Outdoors · ${parts.join(" · ")}`]
+    : [parts.join(" · ")];
+  if (plan.firstPortal) lines.push(`First portal · ${plan.firstPortal}`);
+  if (plan.partial) {
+    const gap = plan.straightMetres > 0 ? `${distance(plan.straightMetres)} outside mapped paths` : "Gaps in mapped paths";
+    lines.push(`${gap}. Straight sections may cross obstacles.`);
+  } else if (plan.lastBakeGeometry === "terrain-only") {
+    lines.push("Terrain only. Buildings and trees may block this route.");
+  } else if (plan.lastBakeGeometry === "mixed") {
+    lines.push("Some obstacles are missing from this map.");
+  } else {
+    lines.push(plan.mapped ? "Mapped paths throughout." : "Path coverage unknown.");
+  }
+  return lines.join("\n");
+}
+
+// File review and travel use separate state. Loading a file, inspecting
+// its map or saving one section must never change the active route.
+function buildRouteFiles(sec, list) {
+  const refresh = btn("hbk-btn-small", "Refresh routes");
+  refresh.addEventListener("click", () => fillRoutes(true));
+  const pick = btn("hbk-btn-small", "Import route", "Review a VTank .nav or the routes from an .af file");
+  const file = el("input");
+  file.type = "file";
+  file.accept = ".nav,.af";
+  file.hidden = true;
+  file.setAttribute("aria-label", "Choose a route file");
+  const tools = el("div", "rhud-row");
+  tools.append(pick, refresh, file);
+  const message = el("div", "rhud-saved-status");
+  message.setAttribute("role", "status");
+  const panel = el("div", "rhud-preview rhud-file");
+  panel.hidden = true;
+  const source = el("div");
+  const sections = el("select", "hbk-select");
+  sections.setAttribute("aria-label", "Route in file");
+  const title = el("input", "hbk-input");
+  title.type = "text";
+  title.setAttribute("aria-label", "Route name");
+  const summary = el("div");
+  const notices = el("details");
+  const count = el("summary");
+  const warnings = el("div");
+  notices.append(count, warnings);
+  const save = btn("hbk-btn-small", "Save route");
+  const map = btn("hbk-btn-small", "Map");
+  const cancel = btn("hbk-btn-small", "Cancel");
+  const buttons = el("div", "rhud-row");
+  buttons.append(save, map, cancel);
+  panel.append(source, sections, title, summary, notices, buttons);
+  sec.append(el("div", "hbk-divider"), el("div", "hbk-section-title", "Saved routes"), tools, message, panel, list);
+
+  let choices = [], revision = 0, mapRevision = 0, recording;
+  const current = () => choices[Number(sections.value)];
+  const say = (text, error = false) => {
+    message.classList.toggle("is-caution", error);
+    setText(message, text);
+  };
+  const closeMap = () => {
+    ++mapRevision;
+    if (recording) window.__worldMap?.clearRoutePreview?.(recording);
+    recording = null;
+  };
+  const show = (route) => {
+    ++mapRevision;
+    const data = { from: route.from ?? route.legs[0], legs: route.legs, recorded: true, legacy: !(route.fmt >= 2) };
+    if (!window.__worldMap?.showRoutePreview?.(data)) {
+      say("The map needs an outdoor route with valid waypoints.", true);
+      return;
+    }
+    recording = data;
+  };
+  sec._mapSaved = async id => {
+    const request = ++mapRevision;
+    const result = await S.bridge.savedRoute(id);
+    if (request !== mapRevision) return;
+    if (result.ok) show(result.route);
+    else say(result.error, true);
+  };
+  const reset = () => {
+    ++revision;
+    closeMap();
+    choices = [];
+    panel.hidden = true;
+    sections.textContent = "";
+    title.value = "";
+    setText(source, "");
+    setText(summary, "");
+    setText(warnings, "");
+    say("");
+  };
+  const review = () => {
+    closeMap();
+    const { name, route, error, warnings: notes = [] } = current();
+    say("");
+    title.hidden = save.hidden = !route;
+    map.hidden = !route || !window.__worldMap?.showRoutePreview;
+    title.value = name;
+    const portals = route?.portalsUsed;
+    setText(summary, error || `${route.legs.length} waypoints · ${portals} portal${portals === 1 ? "" : "s"}`);
+    notices.hidden = !notes.length;
+    notices.open = false;
+    setText(count, `${notes.length} warning${notes.length === 1 ? "" : "s"}`);
+    setText(warnings, notes.join("\n"));
+    panel.classList.toggle("is-caution", !!error);
+    panel.scrollIntoView?.({ block: "nearest" });
+  };
+  sections.addEventListener("change", review);
+  pick.addEventListener("click", () => file.click());
+  file.addEventListener("change", async () => {
+    const selected = file.files?.[0];
+    file.value = "";
+    if (!selected) return;
+    reset();
+    const request = revision;
+    say("Reading route file…");
+    const result = await S.bridge.reviewRoutes(selected);
+    if (request !== revision) return;
+    if (!result.ok) { say(result.error, true); return; }
+    choices = result.choices;
+    setText(source, selected.name);
+    for (const [i, item] of choices.entries()) {
+      const option = el("option", null, item.name);
+      option.value = String(i);
+      sections.appendChild(option);
+    }
+    sections.value = String(Math.max(0, choices.findIndex(c => c.route)));
+    sections.hidden = choices.length === 1;
+    panel.hidden = false;
+    review();
+  });
+  map.addEventListener("click", () => show(current().route));
+  save.addEventListener("click", async () => {
+    if (save.disabled || !current()?.route) return;
+    const request = ++revision;
+    save.disabled = pick.disabled = cancel.disabled = sections.disabled = title.disabled = true;
+    const result = await S.bridge.saveReviewedRoute(current().route, title.value);
+    save.disabled = pick.disabled = cancel.disabled = sections.disabled = title.disabled = false;
+    if (request !== revision) return;
+    if (!result.ok) { say(result.error, true); return; }
+    reset();
+    say(`Saved “${result.name}”.`);
+    await fillRoutes(true);
+  });
+  cancel.addEventListener("click", () => { reset(); pick.focus(); });
+  sec._closeRecording = closeMap;
+  sec._discardFile = reset;
+}
+
 // Navigation — routes, goto, egress, stop.
 function buildNav(sec) {
   sec.textContent = "";
   const status = el("div", "rhud-note", "");
   sec.appendChild(status);
-  sec.appendChild(el("div", "hbk-section-title", "Saved routes"));
-  const list = el("div", "rhud-route-list");
-  sec.appendChild(list);
-  const refreshBtn = btn("hbk-btn-small", "Refresh routes");
-  refreshBtn.addEventListener("click", () => fillRoutes(true));
-  sec.appendChild(refreshBtn);
-  sec.appendChild(el("div", "hbk-divider"));
   sec.appendChild(el("div", "hbk-section-title", "Go to (/loc)"));
-  const go = el("div", "rhud-row");
+  const go = el("div", "rhud-row rhud-destination");
   const ns = el("input", "hbk-input rhud-num");
   ns.type = "number";
-  ns.step = "0.1";
+  ns.step = "any";
   ns.placeholder = "N/S";
   ns.title = "North positive, south negative (e.g. 42.1 or -33.5)";
   const ew = el("input", "hbk-input rhud-num");
   ew.type = "number";
-  ew.step = "0.1";
+  ew.step = "any";
   ew.placeholder = "E/W";
   ew.title = "East positive, west negative";
+  ns.setAttribute("aria-label", "North or south in degrees");
+  ew.setAttribute("aria-label", "East or west in degrees");
+  const previewBtn = btn("hbk-btn-small", "Preview", "Press Enter in a coordinate field to plan without moving. Go requests a fresh route.");
   const goBtn = btn("hbk-btn-small", "Go");
-  go.append(el("span", null, "N/S"), ns, el("span", null, "E/W"), ew, goBtn);
-  sec.appendChild(go);
-  const row = el("div", "rhud-row");
+  go.append(el("span", null, "N/S"), ns, el("span", null, "E/W"), ew, previewBtn, goBtn);
+  const preview = el("div", "rhud-preview");
+  preview.setAttribute("role", "status");
+  preview.hidden = true;
+  const walking = el("label", "hbk-label rhud-row");
+  const noPortals = el("input", "hbk-check");
+  noPortals.type = "checkbox";
+  walking.append(noPortals, el("span", null, "Skip portal shortcuts"));
+  walking.title = "Plan the outdoor trip on foot. The map may have gaps on long walks.";
+  const actions = el("div", "rhud-row");
+  const mapRoute = btn("hbk-btn-small", "Map route", "Inspect this outdoor route on the world map without moving.");
+  mapRoute.hidden = true;
+  let currentMap = null;
+  const hideMap = () => {
+    if (currentMap) window.__worldMap?.clearRoutePreview?.(currentMap);
+    currentMap = null;
+    mapRoute.hidden = true;
+  };
+  mapRoute.addEventListener("click", () => {
+    if (currentMap && !window.__worldMap?.showRoutePreview?.(currentMap)) {
+      report({ ok: false, error: "Route positions are incomplete." });
+    }
+  });
+  const options = () => ({ noPortals: noPortals.checked });
+  const routeOptions = el("div", "rhud-row rhud-route-options");
+  const pin = btn("hbk-btn-small", "Pin on map");
+  routeOptions.append(walking, pin);
+  sec.append(go, el("div", "rhud-note", "Negative for south or west. Enter previews."), routeOptions, preview);
+  let revision = 0;
+  const clearPreview = () => {
+    ++revision;
+    hideMap();
+    preview.hidden = true;
+    preview.textContent = "";
+    sec._previewPending = false;
+    previewBtn.disabled = goBtn.disabled;
+    sec._refreshPin();
+  };
+  const requestPreview = async () => {
+    if (previewBtn.disabled) return;
+    const id = ++revision;
+    hideMap();
+    sec._closeRecording?.();
+    sec._previewPending = previewBtn.disabled = true;
+    sec._refreshPin();
+    preview.classList.remove("is-caution");
+    preview.textContent = "Planning from here…";
+    preview.hidden = false;
+    const plan = await S.bridge.previewLoc(ns.value, ew.value, {
+      ...options(), map: !!window.__worldMap?.showRoutePreview,
+    });
+    if (revision !== id) return;
+    sec._previewPending = false;
+    previewBtn.disabled = goBtn.disabled;
+    sec._refreshPin();
+    preview.classList.toggle("is-caution", !plan.ok || plan.partial ||
+      plan.lastBakeGeometry === "terrain-only" || plan.lastBakeGeometry === "mixed");
+    preview.textContent = previewText(plan);
+    currentMap = plan.map;
+    mapRoute.hidden = !currentMap;
+    // A wrapped route can push Stop below the fold on short screens.
+    actions.scrollIntoView?.({ block: "nearest" });
+  };
+  // Read the live pin (including unsaved changes when storage is blocked).
+  // Copy only on request. Moving the pin must never retarget Go silently.
+  const waypoint = () => window.__worldMap?.waypoint?.();
+  sec._refreshPin = () => {
+    const wp = waypoint();
+    pin.hidden = !wp && !window.__worldMap?.open;
+    pin.disabled = !!wp && previewBtn.disabled;
+    setText(pin, wp ? "Preview pin" : "Pin on map");
+    setTitle(pin, wp
+      ? [wp.label, `Preview the map pin at ${wp.ns.toFixed(4)}, ${wp.ew.toFixed(4)} without moving.`].filter(Boolean).join(" · ")
+      : "Open the world map and click a destination. Then return here to preview the pin.");
+  };
+  pin.addEventListener("click", () => {
+    const wp = waypoint();
+    if (!wp) { window.__worldMap?.open(); return; }
+    if (previewBtn.disabled) return;
+    ns.value = String(wp.ns);
+    ew.value = String(wp.ew);
+    requestPreview();
+  });
+  previewBtn.addEventListener("click", requestPreview);
+  noPortals.addEventListener("change", clearPreview);
+  for (const input of [ns, ew]) {
+    input.enterKeyHint = "search";
+    input.addEventListener("input", clearPreview);
+    input.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) requestPreview();
+    });
+  }
   const egressBtn = btn("hbk-btn-small", "Exit building", "Walk out to the nearest outdoor exit");
   const stopBtn = btn("hbk-btn-small", "Stop moving", "Cancel any route / goto / egress (the bot keeps running)");
-  row.append(egressBtn, stopBtn);
-  sec.appendChild(row);
-  goBtn.addEventListener("click", async () => report(await S.bridge.gotoLoc(ns.value, ew.value), () => "Routing…"));
-  egressBtn.addEventListener("click", async () => report(await S.bridge.egress(), () => "Heading for the exit…"));
-  stopBtn.addEventListener("click", async () => report(await S.bridge.cancelTravel(), () => "Stopped moving"));
+  actions.append(egressBtn, stopBtn, mapRoute);
+  sec.appendChild(actions);
+  const list = el("div", "rhud-route-list");
+  buildRouteFiles(sec, list);
+  goBtn.addEventListener("click", async () => {
+    clearPreview();
+    sec._closeRecording?.();
+    report(await S.bridge.gotoLoc(ns.value, ew.value, options()), () => "Routing…");
+  });
+  egressBtn.addEventListener("click", async () => {
+    clearPreview();
+    sec._closeRecording?.();
+    report(await S.bridge.egress(), () => "Heading for the exit…");
+  });
+  stopBtn.addEventListener("click", async () => {
+    clearPreview();
+    sec._closeRecording?.();
+    report(await S.bridge.cancelTravel(), () => "Stopped moving");
+  });
   sec._status = status;
   sec._list = list;
   sec._goBtn = goBtn;
+  sec._previewBtn = previewBtn;
+  sec._clearPreview = clearPreview;
   fillRoutes(true);
 }
 async function fillRoutes(force = false) {
   const now = Date.now();
   if (!force && now - S.routesAt < 5000) return;
   S.routesAt = now;
+  const request = S.routeRequest = {};
   let routes = [];
   try { routes = await S.bridge.listRoutes(); } catch { routes = []; }
-  if (!S.refs) return;
-  // Header selector.
+  if (!S.refs || S.routeRequest !== request) return;
   const sel = S.refs.route;
   const want = S.bridge.getSettings().route || sel.value || "";
-  const sig = JSON.stringify(routes.map((r) => [r.id, r.name]));
+  const sig = JSON.stringify(routes.map((r) => [r.id, r.name, r.legs, r.portals]));
   if (sel._sig !== sig) {
     sel._sig = sig;
     sel.textContent = "";
@@ -818,16 +1188,26 @@ async function fillRoutes(force = false) {
   const sec = S.refs.sections.nav;
   if (!sec || sec.hidden || !sec._list) return;
   const list = sec._list;
+  // Polling must leave keyboard focus on the chosen button.
+  if (list._sig === sig) return;
+  list._sig = sig;
   list.textContent = "";
   if (!routes.length) {
-    list.appendChild(el("div", "hbk-empty", "No saved routes. The bot records them as it travels; import a VTank .nav with rynthImportNav()."));
+    list.appendChild(el("div", "hbk-empty", "No saved routes. Import a VTank .nav or .af file to review its waypoints."));
     return;
   }
   for (const r of routes) {
     const row = el("div", "rhud-row");
     row.appendChild(el("span", "rhud-grow", `${r.name} — ${r.legs} legs${r.portals ? `, ${r.portals} portal(s)` : ""}`));
+    if (window.__worldMap?.showRoutePreview) {
+      const map = btn("hbk-btn-small", "Map", `Inspect ${r.name} without moving`);
+      map.addEventListener("click", () => sec._mapSaved(r.id));
+      row.appendChild(map);
+    }
     const f = btn("hbk-btn-small", "Follow");
     f.addEventListener("click", async () => {
+      sec._clearPreview();
+      sec._closeRecording?.();
       S.bridge.selectRoute(r.id);
       report(await S.bridge.followRoute(r.id), () => `Following ${r.name}`);
     });
@@ -921,7 +1301,8 @@ function render(vm) {
   let runState;
   let runText;
   let runTip;
-  if (vm.phase === "running") { runState = "running"; runText = "RUNNING"; runTip = "Click to stop the bot and take back control"; }
+  if (vm.idle) { runState = "idle"; runText = "IDLE"; runTip = "Bot loaded with no active task. Click to stop the bot"; }
+  else if (vm.phase === "running") { runState = "running"; runText = "RUNNING"; runTip = "Click to stop the bot and take back control"; }
   else if (vm.phase === "stopped") { runState = "stopped"; runText = "STOPPED"; runTip = "Click to resume the bot"; }
   else if (vm.phase === "booting") { runState = "booting"; runText = "STARTING…"; runTip = "The bot is starting"; }
   else if (vm.phase === "not-started") { runState = "start"; runText = "START"; runTip = vm.ready ? "Start the bot on this character" : "Waiting for the world to load"; }
@@ -929,10 +1310,12 @@ function render(vm) {
   for (const b of [R.run, R.miniRun]) {
     if (b.dataset.state !== runState) b.dataset.state = runState;
     setTitle(b, runTip);
+    const label = vm.running ? "Stop bot" : vm.stopped ? "Resume bot" : runTip;
+    if (b.getAttribute("aria-label") !== label) b.setAttribute("aria-label", label);
     b.disabled = !(vm.phase === "running" || vm.phase === "stopped" || (vm.phase === "not-started" && vm.ready));
   }
   setText(R.run, runText);
-  setText(R.miniRun, vm.phase === "running" ? "ON" : vm.phase === "booting" ? "…" : "OFF");
+  setText(R.miniRun, vm.idle ? "IDLE" : vm.phase === "running" ? "ON" : vm.phase === "booting" ? "…" : "OFF");
   if (R.dot.dataset.state !== runState) R.dot.dataset.state = runState;
   setText(R.stateV, vm.stateLine);
   setText(R.actV, vm.activityLine);
@@ -1016,11 +1399,16 @@ function render(vm) {
       const parts = [];
       if (vm.mission) parts.push(`Travelling — ${vm.mission.kind}: ${vm.mission.label}${vm.mission.sinceMs != null ? ` (${fmtDur(vm.mission.sinceMs)})` : ""}`);
       else if (vm.routeState && vm.routeState !== "IDLE") parts.push(`Router: ${vm.routeState.toLowerCase()}`);
+      if (vm.routeStep) parts.push(`Leg ${vm.routeStep.current} of ${vm.routeStep.total}`);
       if (vm.portalHold) parts.push("holding in portal space");
       if (vm.lastNav) parts.push(`Last: ${vm.lastNav.text}`);
       setText(sec._status, parts.join(" · ") || (vm.present ? "Not travelling." : "Start the bot to travel."));
       if (sec._goBtn) {
-        sec._goBtn.disabled = !vm.present || !vm.gotoAvailable;
+        const disabled = !vm.present || !vm.gotoAvailable;
+        if (disabled && !sec._goBtn.disabled) sec._clearPreview();
+        sec._goBtn.disabled = disabled;
+        sec._previewBtn.disabled = sec._goBtn.disabled || !!sec._previewPending;
+        sec._refreshPin();
         setTitle(sec._goBtn, vm.gotoAvailable ? "Plan and walk there (RynthNav sidecar)" : "Needs the nav sidecar (page loaded with ?nav=off, or start the bot first)");
       }
     } else if (S.ui.section === "ai") {
@@ -1114,6 +1502,7 @@ function buildLauncher() {
   b._hbTip = () => {
     const st = b.dataset.state;
     const sub = st === "running" ? "Bot running — click for the dashboard"
+      : st === "idle" ? "Bot idle — click for the dashboard"
       : st === "stopped" ? "Bot stopped — click for the dashboard"
       : st === "booting" ? "Bot starting…"
       : "Bot dashboard — start, stop and configure the bot";
@@ -1160,7 +1549,10 @@ function launcherTick() {
       const vm = S.lastVm;
       const fresh = !!(vm && vm.present && Date.now() - (S.lastVmAt || 0) < 3 * REFRESH_MS);
       const stopped = fresh ? vm.stopped === true : bot.kernel?.operatorHeld === true;
-      state = stopped ? "stopped" : "running";
+      const idle = fresh ? vm.idle : !stopped && bot.kernel?.running === false &&
+        !bot.mission && !bot.globalRouter?.busy && !bot.ai?.director?.enabled &&
+        !bot.ai?.director?.isBusy?.() && !["WALK", "PORTAL"].includes(bot.router?.status?.state);
+      state = stopped ? "stopped" : idle ? "idle" : "running";
     }
   } catch { state = "off"; }
   if (b.dataset.state !== state) b.dataset.state = state;
@@ -1297,6 +1689,9 @@ export function mount() {
     destroyAiPanel();
     disposeVtPanelIfLoaded();
     try { S.vtDisplay?.dispose?.(); } catch { /* ignore */ }
+    S.windowObserver?.disconnect();
+    S.windowObserver = null;
+    S.refs?.sections?.nav?._discardFile?.();
     try { S.root?.remove(); } catch { /* ignore */ }
     try { S.launcher?.remove(); } catch { /* ignore */ }
     try { document.getElementById(FLOAT_ID)?.remove(); } catch { /* ignore */ }

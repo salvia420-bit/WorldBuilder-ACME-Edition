@@ -134,13 +134,13 @@ await check("3. 101 towns (60 Dereth + 41 Dericost) align 1:1 with dericost_town
   assert.equal(t61.anchorLandblock, "0x2CB28001");
   assert.equal(t61.anchorLandblockId, 0x2cb28001);
 
-  // TownId 59 preserves TownRegistry anchorLandblock 0xB9730001 while snapping at (35676.6, 21712.5, 22.0)
+  // ACE patch 0032 moves the route from a boulder in B971 to the outpost in B973.
   const t59 = graph.towns.find((t) => t.townId === 59);
   assert.equal(t59.name, "Yanshi North Outpost");
   assert.equal(t59.anchorLandblock, "0xB9730001");
   assert.equal(t59.x, 35676.6);
-  assert.equal(t59.y, 21712.5);
-  assert.equal(t59.z, 22.0);
+  assert.equal(t59.y, 22096.5);
+  assert.equal(t59.z, 40);
 });
 
 await check("4. Strictly 11 Outer Ocean ports with (terrainCode & 0x1F) == 20 & NE<->Dericost sea lane", () => {

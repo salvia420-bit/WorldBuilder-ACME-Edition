@@ -78,8 +78,8 @@ export function adaptiveResSettleEnabled() {
  * frame, the GPU is the bottleneck. Measured live on the 1070: the GPU was
  * behind on 5% of frames at scale 1 (CPU-bound) and 99% at scale 2
  * (GPU-bound). The controller now lowers resolution only when the GPU is
- * behind. When the GPU keeps up, it raises back toward full resolution even if
- * frames are over the band, because there resolution costs nothing. With no
+ * behind. Once loading settles, a free GPU can restore detail even when
+ * the main thread keeps frames over budget. With no
  * fence support (WebGL1, lost context) samples are null and the old rAF-only
  * behaviour applies.
  */
@@ -105,7 +105,7 @@ export function adaptiveResGpuCheckEnabled() {
  * `__setRenderScale(1)`). Boot frames say nothing about steady-state fill
  * cost: they are bakes, decodes and first-use shader links. So until the
  * world has reported `ready` and settled for BOOT_GRACE_MS the controller
- * never lowers and never latches (raises still apply). The HiDPI case this
+ * never lowers or latches and only raises on fast frames. The HiDPI case this
  * module exists for is already handled at boot by computeInitialRenderScale.
  */
 export const BOOT_GRACE_MS = 30_000;
@@ -425,7 +425,7 @@ export class AdaptiveRenderScaleController {
   }
 
   /**
-   * Manual slider input in graphics_settings.js: resets any active settle latch,
+   * Manual command via __setRenderScale: resets any active settle latch,
    * updates raiseCeiling, clears oscillation history, and starts a cooldown so
    * adaptive resolution does not fight the user's explicit preference.
    */
@@ -555,7 +555,11 @@ export class AdaptiveRenderScaleController {
       if (next < s) this._apply(next, t, p75, "down", why);
       return;
     }
-    if (s < this._maxScale && (p75 < this._lowMs || gpuKeptUp)) {
+    // A fence can clear during a long texture upload or shader compile.
+    // Raising then reallocates every target while the scene is loading
+    // and the boot grace prevents a corresponding drop. Allow a raise
+    // on fast frames throughout, and on GPU headroom once settled.
+    if (s < this._maxScale && (p75 < this._lowMs || (gpuKeptUp && !booting))) {
       // Settle cap: headroom only raises up to the ceiling left by the last
       // failed raise (raising past it is exactly what re-enters the
       // dropped-frames side of the churn). Lowering stays allowed above.
@@ -610,31 +614,37 @@ export class AdaptiveRenderScaleController {
   }
 
   /**
-   * Couple volumetric cloud internal resolutionScale to sustained GPU-bound
-   * render-scale changes when `?cloudResScale` was not explicitly pinned and
-   * high-altitude full-march (`_hbFull`) is not owning resolutionScale.
-   * Under heavy GPU pressure (`scale < 0.82 * maxScale`) steps cloud march
-   * resolution to 0.75 (~44% fewer cloud march/upsample pixels), restoring 1.0
-   * with hysteresis once renderScale recovers (`>= 0.88 * maxScale`).
+   * Heavy GPU pressure reduces cloud resolution until scale recovers.
+   * While flying above the deck, the half-resolution high band owns the
+   * live effect. Modify only the value it will restore on descent.
    */
   _syncCloudResolutionScale(scale) {
     try {
       if (typeof window === "undefined") return;
-      const ps = window.location?.search ? new URLSearchParams(window.location.search) : null;
-      if (ps && ps.get("cloudResScale") != null) return;
-      const vol = window.liveScene3d?.cloudOverlay?.volume;
-      const eff = vol?.effect;
-      if (!eff || vol._hbFull) return;
+      if (new URLSearchParams(window.location?.search).has("cloudResScale")) return;
+      const volume = window.liveScene3d?.cloudOverlay?.volume;
+      const effect = volume?.effect;
+      if (!effect) return;
+      const above = volume._hbFull;
+      const current = above ? volume._hbBaseRes : effect.resolutionScale;
       const ratio = this._maxScale > 0 ? scale / this._maxScale : 1;
-      if (ratio < 0.82 && eff.resolutionScale > 0.75) {
-        this._cloudBaseResScale = eff.resolutionScale;
-        eff.resolutionScale = 0.75;
-      } else if (ratio >= 0.88 && this._cloudBaseResScale != null) {
-        eff.resolutionScale = this._cloudBaseResScale;
-        this._cloudBaseResScale = null;
+      const saved = this._cloudOverride;
+      let target;
+      if (ratio < 0.82 && current > 0.75) {
+        this._cloudOverride = { effect, base: current };
+        target = 0.75;
+      } else if (ratio >= 0.88 && saved) {
+        // A new effect or an independent cloud-quality change wins.
+        this._cloudOverride = null;
+        if (effect !== saved.effect || current !== 0.75) return;
+        target = saved.base;
+      } else {
+        return;
       }
+      if (above) volume._hbBaseRes = target;
+      else effect.resolutionScale = target;
     } catch (_) {
-      /* never let cloud coupling interfere with render-scale adjustments */
+      /* Never let cloud coupling interfere with a resolution change. */
     }
   }
 
@@ -665,6 +675,8 @@ export class AdaptiveRenderScaleController {
   /** Production: drive `recordFrame` from its own rAF loop. */
   start() {
     if (typeof requestAnimationFrame !== "function") return;
+    // Cancel can resume an automatic scale that was already under load.
+    try { this._syncCloudResolutionScale(this._getScale()); } catch (_) {}
     const loop = () => {
       this.recordFrame();
       this._raf = requestAnimationFrame(loop);
@@ -673,6 +685,8 @@ export class AdaptiveRenderScaleController {
   }
 
   stop() {
+    // A fixed scale must receive the same cloud detail as a fixed launch.
+    if (this._cloudOverride) this._syncCloudResolutionScale(this._maxScale);
     if (this._raf != null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(this._raf);
     }

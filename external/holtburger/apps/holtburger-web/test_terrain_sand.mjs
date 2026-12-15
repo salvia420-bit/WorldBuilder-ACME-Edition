@@ -107,6 +107,7 @@ const { _resetVfxFlags, terrainSandEnabled, terrainSandStreamersEnabled,
   VFX_EFFECT_FLAGS } = await import("./scene3d/vfx_flags.js");
 
 const sand = await import("./scene3d/terrain_sand.js");
+const { terrainPaving, onPavement, setPavingBounds } = await import("./scene3d/terrain_paving.js");
 const { terrainDustDevil, dustDevilGate, devilHash01 } =
   await import("./scene3d/vfx/components/terrainDustDevil.js");
 const vfx = await import("./scene3d/terrain_vfx.js");
@@ -369,6 +370,29 @@ check("headless (no THREE): no mesh, no material, full CPU bookkeeping",
 const gpuField = sand.createSandStreamerField({
   THREE, oracle: makeOracle(() => 12), count: 100, radiusM: 24, seed: 5,
 });
+{
+  const world = new THREE.Group();
+  const field = sand.createSandStreamerField({
+    THREE, parent: world, oracle: makeOracle(() => 10), count: 256, radiusM: 24,
+  });
+  field.update(0.016, 1, 1000, 1000, 0);
+  const before = field.mesh.count;
+  const areas = terrainPaving(world);
+  setPavingBounds(world, "terminal", { minX: 950, maxX: 1050, minY: 950, maxY: 1050 });
+  field.update(0.016, 2, 1000, 1000, 0);
+  check("apron covers all visible ribbon centres, no draw or reallocation",
+    before > 0 && field.mesh.count === 0 && field.pool.drawCount === before);
+  check("apron uniforms remain live even when built after the field",
+    field.material.uniforms.uTerminalSlab.value === areas.terminal
+    && field.material.uniforms.uWarehouseSlab.value === areas.warehouse
+    && onPavement(areas, 1000, 1000) && !onPavement(areas, 1051, 1000)
+    && !onPavement(terrainPaving({}), 1000, 1000));
+  setPavingBounds(world, "terminal", null);
+  field.update(0.016, 3, 1000, 1000, 0);
+  check("clearing a terminal restores the field while stationary",
+    field.mesh.count === before && !onPavement(areas, 1000, 1000));
+  field.dispose();
+}
 check("with THREE: an InstancedMesh is built", !!gpuField.mesh && gpuField.mesh.isInstancedMesh === true);
 check("castShadow === false on the streamer mesh (§5.7)", gpuField.mesh.castShadow === false);
 check("frustumCulled === false (the window follows the player)", gpuField.mesh.frustumCulled === false);

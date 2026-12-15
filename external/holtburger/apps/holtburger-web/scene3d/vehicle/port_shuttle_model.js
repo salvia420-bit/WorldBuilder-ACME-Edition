@@ -83,6 +83,64 @@ function buildSteerWheelGeom(t, sideSign, r, pal) {
   return acc.toBufferGeometry(t);
 }
 
+// Twin sideloader arms at the container ends. The support legs, rams,
+// booms and rigging share a single instanced draw while operating.
+function buildSideLift(t, material, pal) {
+  const acc = new GeomAcc(3);
+  acc.bevelBox(0, 0, 0, 0.5, 0.5, 0.5, 0.055, [1, 1, 1], [0.74, 0.74, 0.74]);
+  const mesh = new t.InstancedMesh(acc.toBufferGeometry(t), material, 26);
+  mesh.name = "shuttle-side-lift";
+  mesh.castShadow = mesh.receiveShadow = true;
+  mesh.frustumCulled = false;
+  const mat = new t.Matrix4(), scale = new t.Vector3(), color = new t.Color();
+  const pos = new t.Vector3(), rot = new t.Quaternion(), axis = new t.Vector3(0, 1, 0);
+  let i = 0, painted = false;
+  function member(x, y, z, w, d, h, rgb, angle = 0) {
+    mat.compose(pos.set(x, y, z), rot.setFromAxisAngle(axis, angle), scale.set(w, d, h));
+    mesh.setMatrixAt(i, mat);
+    if (!painted) mesh.setColorAt(i, color.setRGB(rgb[0], rgb[1], rgb[2]));
+    ++i;
+  }
+  function beam(y, x0, z0, x1, z1, size, rgb) {
+    const dx = x1 - x0, dz = z1 - z0;
+    member((x0+x1)*0.5, y, (z0+z1)*0.5, Math.hypot(dx,dz), size, size, rgb, -Math.atan2(dz,dx));
+  }
+  function update(lift, spec) {
+    i = 0;
+    const k = lift.support;
+    const foot = -1.15 - 2.10 * k;
+    const x = -1.15 + (lift.x + 1.15) * k;
+    const top = lift.z + spec.extH;
+    const high = 1.40 + k * (top + 0.84 - 1.40);
+    const elbow = -1.15 + k * (lift.x * 0.35 - 0.38);
+    const bendZ = 1.55 + k * (high - 2.08);
+    const corner = (spec.extW * 0.5 - 0.10) * k;
+    for (let end = -1; end <= 1; end += 2) {
+      const y = end * (spec.extL * 0.5 + 0.13);
+      // Outrigger, jack, foot, trunnion and a two-link hydraulic boom.
+      beam(y, -0.95, 1.04, foot, 1.04, 0.20, pal.cabYellow);
+      member(foot, y, 1.04 - 0.46*k, 0.15, 0.15, 0.28 + 0.76*k, pal.steelMid);
+      member(foot, y, 0.90 - 0.85*k, 0.54, 0.39, 0.10, pal.frameDark);
+      member(-1.15, y, 1.27, 0.35, 0.33, 0.47, pal.steelDark);
+      beam(y, -1.15, 1.38, elbow, bendZ, 0.27, pal.cabYellow);
+      beam(y, elbow, bendZ, x, high, 0.22, pal.cabYellowDark);
+      beam(y - end * 0.10, -0.86, 1.33, elbow, bendZ - 0.20, 0.078, pal.chrome);
+      member(elbow, y, bendZ, 0.33, 0.35, 0.31, pal.frameDark);
+      member(x, y, high, 0.24, 0.26, 0.22, pal.steelMid);
+      // Slings terminate in the upper corner castings at full extension.
+      for (let side = -1; side <= 1; side += 2) {
+        beam(y, x, high, x+side*corner, high-0.84*k, 0.042, pal.steelDark);
+        member(x+side*corner, y - end*0.10, high-0.84*k, 0.15, 0.42, 0.13, pal.cabYellow);
+      }
+    }
+    mesh.count = i;
+    if (!painted) mesh.instanceColor.needsUpdate = true;
+    painted = true;
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+  return { mesh, update };
+}
+
 function buildDualAxleGeom(t, r, pal) {
   const acc = new GeomAcc(3);
   acc.cylinder(0, 0, 0, 0.075, 2.34, 12, pal.steelDark, "x");
@@ -103,7 +161,7 @@ export function buildPortShuttle(three, options = {}) {
   const deckZ = S.deckZ; // 1.32 m
   const kingpinY = +3.10; // Fifth-wheel pivot directly over tractor drive axle
   const frontAxleY = kingpinY + S.wheelbaseM; // +6.90 m (exact 3.80 m wheelbase, tire maxY 7.41 < 7.60 bumper!)
-  const chassisCenterY = -1.40; // Chassis spans [-7.60, +4.80] = 12.40 m; tractor front +7.60 -> exact 15.20 m overall!
+  const chassisCenterY = S.cargoCenterY; // chassis spans [-7.60, +4.80]
 
   const pal = makeLinearPalette(t, {
     cabYellow: opts.bodyHex ?? 0xf0ad10,
@@ -247,7 +305,7 @@ export function buildPortShuttle(three, options = {}) {
   root.add(trailerPivot);
 
   const chAcc = new GeomAcc(3);
-  const chLocalCenterY = chassisCenterY - kingpinY; // -4.75 m
+  const chLocalCenterY = chassisCenterY - kingpinY;
   const chHalfL = S.chassisLengthM * 0.5; // 6.20 m -> local Y in [-10.95, +1.45] (world [-7.60, +4.80])
   const railZ = deckZ - 0.19; // 1.13 m
 
@@ -317,6 +375,7 @@ export function buildPortShuttle(three, options = {}) {
   cargoMount.name = "shuttle-cargo-mount";
   cargoMount.position.set(0, chLocalCenterY, deckZ);
   trailerPivot.add(cargoMount);
+  let sideLift = null;
 
   // =========================================================================
   // DC 8: Emissive Headlights, Rear Tail Lamps, Side Markers & Roof Amber Hazard Beacon (0 lights!)
@@ -353,6 +412,7 @@ export function buildPortShuttle(three, options = {}) {
   const _e = new t.Euler(0, 0, 0, "XYZ");
 
   let curWheelSpin = 0.0;
+  let drawnSpin = NaN;
   let curSteerAngle = 0.0;
   let curArticulation = 0.0;
   let curHeading = 0.0;
@@ -363,11 +423,13 @@ export function buildPortShuttle(three, options = {}) {
   function syncWheelsAndChassis() {
     frontLeftSteerPivot.rotation.set(0, 0, -curSteerAngle);
     frontRightSteerPivot.rotation.set(0, 0, -curSteerAngle);
+    trailerPivot.rotation.set(0, 0, curArticulation);
+
+    if (drawnSpin === curWheelSpin) return;
+    drawnSpin = curWheelSpin;
     frontLeftWheel.rotation.set(-curWheelSpin, 0, 0);
     frontRightWheel.rotation.set(-curWheelSpin, 0, 0);
     driveAxleGroup.rotation.set(-curWheelSpin, 0, 0);
-
-    trailerPivot.rotation.set(0, 0, curArticulation);
 
     _e.set(-curWheelSpin, 0, 0);
     _q.setFromEuler(_e);
@@ -437,6 +499,18 @@ export function buildPortShuttle(three, options = {}) {
       if (state.cargo !== undefined) {
         syncCargo(state.cargo);
       }
+      const lift = state.sideLift;
+      cargoMount.position.set(lift?.x ?? 0, chLocalCenterY, lift?.z ?? deckZ);
+      if (lift?.support > 0 && mountedCargo?.spec) {
+        if (!sideLift) {
+          sideLift = buildSideLift(t, chassisMat, pal);
+          sideLift.mesh.position.y = chLocalCenterY;
+        }
+        if (!sideLift.mesh.parent) trailerPivot.add(sideLift.mesh);
+        sideLift.update(lift, mountedCargo.spec);
+      } else if (sideLift?.mesh.parent) {
+        trailerPivot.remove(sideLift.mesh);
+      }
       if (Number.isFinite(state.timeSec) || Number.isFinite(state.speed)) {
         const tSec = Number.isFinite(state.timeSec) ? state.timeSec : 0;
         const moving = Number.isFinite(state.speed) && Math.abs(state.speed) > 0.1;
@@ -453,7 +527,7 @@ export function buildPortShuttle(three, options = {}) {
     if (disposed) return;
     disposed = true;
     syncCargo(null);
-    disposeObjectTree(root);
+    disposeObjectTree(root, sideLift && !sideLift.mesh.parent ? [sideLift.mesh] : []);
   }
 
   return {

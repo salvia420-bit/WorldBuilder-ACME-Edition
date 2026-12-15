@@ -26,7 +26,7 @@ globalThis.location = { search: "?rustPose=off" };
 globalThis.window = globalThis;
 
 const { CameraSwitcher } = await import("../scene3d/camera.js");
-const { stiffnessFrac } = await import("../scene3d/camera_math.js");
+const { stiffnessFrac, nearFadeOpacity, obstructedFollowOpacity } = await import("../scene3d/camera_math.js");
 
 let groups = 0;
 let failures = 0;
@@ -299,6 +299,55 @@ await t("S6 charopt-2 ViewCombatTarget swings toward the attack target", () => {
   em.attackable = true;
   window.__setCombatTargetView(false);
   assert.equal(cs._updateCombatTargetTracking(DT), false, "=off escape");
+});
+
+await t("a wall reveals the target through the avatar and the preference reverses live", () => {
+  const h = makeHandle();
+  const fades = [];
+  const cs = makeSwitcher(h, { entityManager: {
+    setLocalPlayerCameraOpacity(id, opacity) { fades.push([id, opacity]); },
+  } });
+  window.getLocalPlayerGuid = () => 123;
+  try {
+    cs.positionCamera(DT);
+    h.wallY = P.y - 0.9;
+    cs.positionCamera(DT);
+    const clipped = eyeAc(cs);
+    const [id, opacity] = fades.at(-1);
+    assert.equal(id, 123);
+    assert.ok(opacity > 0 && opacity < 0.35, `expected faint outline, got ${opacity}`);
+    window.__setFadeNearWalls(false);
+    cs.positionCamera(DT);
+    assert.equal(fades.at(-1)[1], 1);
+    assert.deepEqual(eyeAc(cs), clipped);
+    window.__setFadeNearWalls(true);
+    cs.positionCamera(DT);
+    assert.equal(fades.at(-1)[1], opacity);
+    h.wallY = null;
+    for (let i = 0; i < 60; i++) cs.positionCamera(DT);
+    assert.equal(fades.at(-1)[1], 1);
+  } finally { delete window.getLocalPlayerGuid; }
+});
+
+await t("close manual zoom retains retail opacity and wall fade is monotone", () => {
+  let previous = 0;
+  for (let i = 0; i <= 300; i++) {
+    const d = i / 100;
+    const next = obstructedFollowOpacity(d, 6);
+    assert.ok(next >= previous && next <= 1, `opacity at ${d} m`);
+    assert.equal(obstructedFollowOpacity(d, d + 0.4), nearFadeOpacity(d));
+    previous = next;
+  }
+  // A single solid body can cover the centre twice. At one metre the
+  // player should retain a silhouette while the corridor shows through.
+  const torso = obstructedFollowOpacity(1, 6);
+  assert.ok(torso > 0.2 && 1 - (1 - torso) ** 2 < 0.5);
+  assert.equal(obstructedFollowOpacity(1.35, 6), 0.5);
+  assert.equal(obstructedFollowOpacity(2.35, 6), 1);
+  assert.equal(obstructedFollowOpacity(1, 1.5), 1);
+  assert.equal(obstructedFollowOpacity(1, 1.75), (1 + torso) / 2);
+  assert.equal(obstructedFollowOpacity(20, 6), 1);
+  assert.equal(obstructedFollowOpacity(NaN, 6), 1);
 });
 
 console.log(`camera viewer step: ${groups} groups ok, ${failures} failed`);

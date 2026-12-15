@@ -92,7 +92,7 @@ check("layers: the scratch path (admitPixels) byte-equal to a legacy texture", L
 check("layers: clean", clean(L) && L.layers.glError === 0, JSON.stringify({ errors: L.errors, pageErrors: L.pageErrors, glError: L.glError, missing: L.missing }));
 
 // --- texel ----------------------------------------------------------------------
-const off = await run("?arm=texel");
+const off = await run("?arm=texel&animSceneryBatch=off");
 const on = await run("?arm=texel&animSceneryBatch=on");
 const td = diff(on.frame || [], off.frame || []);
 console.log(`texel off: ${JSON.stringify({ calls: off.calls, lit: off.lit, built: off.built, batch: off.batch })}`);

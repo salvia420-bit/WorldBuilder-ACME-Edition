@@ -63,6 +63,10 @@ const STITCH_TIMEOUT_MS = 15_000; // watchdog for stitch legs (sidecar contract 
 // space — a physical obstacle there never resolves, so fail it fast)
 const REISSUE_MS = 3000; // re-issue moveTo if not closing
 const PORTAL_SETTLE_MS = 4000; // after a real portal hop, let streaming catch up
+// The mover can stop 1–1.5m shy of an outdoor trigger. Give a contact hop time
+// to arrive, then hand a stationary leg to an available USE assist early.
+const PORTAL_STOP_MS = 1250;
+const PORTAL_STOP_RANGE_M = 1.75;
 const SEAM_JUMP_M = 30; // world-frame jump vs last known pose >= this = teleport
 
 // World-frame (metres) from a full objCellId + landblock-local x,y — the ONE
@@ -114,8 +118,9 @@ export class RynthRouter {
   }
 
   /** Begin following `route` (array of {lb,x,y,z,portal?}). */
-  follow(route) {
+  follow(route, { portalAssist = false } = {}) {
     this.route = route.slice();
+    this._portalAssist = portalAssist;
     this.leg = 0;
     this.walked = 0;
     this.failedLegStitch = false;
@@ -126,9 +131,20 @@ export class RynthRouter {
     return this;
   }
 
+  // Hold this signal across async planning, portal waits and indoor graph
+  // loads. "IDLE" alone cannot distinguish a cancelled plan from a new one
+  // that has yet to issue its first movement command.
+  get cancelSignal() {
+    this._cancellation ??= new AbortController();
+    return this._cancellation.signal;
+  }
+
   cancel() {
+    const pending = this._cancellation;
+    this._cancellation = null;
     this.state = "IDLE";
     this._clearPortalHold();
+    pending?.abort();
     this.host.StopCompletely();
   }
 
@@ -209,6 +225,7 @@ export class RynthRouter {
       ? l.timeoutMs // per-leg override (goto_compose indoor transit legs)
       : l.stitch ? Math.min(this.legTimeoutMs, this.stitchTimeoutMs) : this.legTimeoutMs;
     this.portalArrivedAt = 0; // portal-leg contact window anchor (set on first arrival)
+    this._portalStop = null;
     this.host.MoveToPosition(l.lb, l.x, l.y, l.z, true);
     this.log(`leg ${this.leg + 1}/${this.route.length} -> lb=0x${(l.lb >>> 0).toString(16)} (${l.x.toFixed(0)},${l.y.toFixed(0)})`);
   }
@@ -282,6 +299,7 @@ export class RynthRouter {
     if (!pose) {
       // Null-pose ticks neither advance nor fake a portal, but the leg
       // watchdog still runs — a dead pose source must fail, not stall.
+      this._portalStop = null;
       if (now - this.legStartAt > this.legDeadlineMs) {
         this.log(`leg ${this.leg + 1} timed out (no pose)`);
         this.state = "FAILED";
@@ -330,6 +348,11 @@ export class RynthRouter {
     const arriveM = Number.isFinite(l.arriveM) ? l.arriveM : this.arriveM;
     const [lwx, lwy] = worldXY(l.lb, l.x, l.y);
     const d = Math.hypot(wx - lwx, wy - lwy);
+    const inReach = this._portalAssist && l.portal && d <= Math.min(arriveM, PORTAL_STOP_RANGE_M)
+      && pose.objCellId && (pose.objCellId & 0xffff) < 0x100;
+    if (!inReach) this._portalStop = null;
+    else if (!this._portalStop || Math.hypot(wx - this._portalStop.x, wy - this._portalStop.y) > 0.1)
+      this._portalStop = { x: wx, y: wy, at: now };
     if (d <= arriveM) {
       if (l.portal) {
         // A portal leg's completion condition is the HOP (teleport detection
@@ -341,8 +364,9 @@ export class RynthRouter {
         // goto_compose portal-touch assist then USEs the portal we are
         // standing on.
         if (!this.portalArrivedAt) this.portalArrivedAt = now;
-        if (now - this.portalArrivedAt > this.portalContactMs) {
-          this.log(`portal leg ${this.leg + 1} arrived but no hop in ${this.portalContactMs}ms — failing for the touch assist`);
+        const stopped = this._portalStop && now - this._portalStop.at >= PORTAL_STOP_MS;
+        if (stopped || now - this.portalArrivedAt > this.portalContactMs) {
+          this.log(`portal leg ${this.leg + 1} arrived but no hop in ${now - this.portalArrivedAt}ms — handing off to touch assist`);
           this.failedLegPortal = true;
           this.state = "FAILED";
           h.StopCompletely();

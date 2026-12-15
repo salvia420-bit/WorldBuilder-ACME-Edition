@@ -53,9 +53,29 @@ try {
   } else if (arm === "overlap") {
     out.overlap = r.overlap;
   } else {
+    if (arm === "shadow") {
+      const { installShadowCasterList } = await import("/app/scene3d/shadow_caster_list.js");
+      installShadowCasterList(renderer);
+      const draw = renderer.renderBufferDirect;
+      out.shadowDraws = out.rigShadows = 0;
+      renderer.renderBufferDirect = function (camera, scene, geometry, material, object, group) {
+        if (material.isMeshDepthMaterial) {
+          out.shadowDraws++;
+          if (object.userData.hbBatchMesh) out.rigShadows++;
+        }
+        return draw.apply(this, arguments);
+      };
+    }
     renderer.render(r.scene, r.camera);
     out.calls = renderer.info.render.calls;
     out.frame = readFrame();
+    if (arm === "shadow") {
+      // The test changes two parts after the final tick. Verify the rows
+      // that the renderer actually consumed on this first shadow draw.
+      out.verify = r.em._entityBatch?.verify() ?? null;
+      const { readShadowDepth } = await import("/app/harness/glsl_smoke/interior_batch_lib.mjs");
+      out.depth = Array.from(readShadowDepth({ renderer, THREE, sun: r.sun }));
+    }
   }
   out.glError = gl.getError();
   out.programs = renderer.info.programs.map((p) => ({ key: String(p.cacheKey || "").slice(0, 120), linked: gl.getProgramParameter(p.program, gl.LINK_STATUS) }));

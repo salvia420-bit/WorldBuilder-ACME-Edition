@@ -171,6 +171,27 @@ const labels = (host) => host.querySelectorAll("label").map((l) => l.textContent
 const fovCalls = [];
 globalThis.__setGameFov = (v) => { fovCalls.push(v); return v; };
 
+check("wall fade defaults on, persists and responds to a camera settings rollback", () => {
+  const calls = [];
+  globalThis.__setFadeNearWalls = v => calls.push(v);
+  const host = document.createElement("div");
+  const original = S.loadCameraState();
+  S.renderCameraTab(host);
+  const label = host.querySelectorAll("label").find(l => l.textContent === "Fade character near walls");
+  const toggle = label.parentNode.querySelector("input");
+  assert.equal(toggle.checked, true);
+  toggle.click();
+  assert.equal(S.loadCameraState().fadeNearWalls, false);
+  S.applyCameraState(original);
+  assert.deepEqual(calls, [false, true]);
+  globalThis.location = { search: "?retailCamZoom=off" };
+  S.renderCameraTab(host);
+  assert.ok(!labels(host).includes("Fade character near walls"));
+  globalThis.location = { search: "" };
+  delete globalThis.__setFadeNearWalls;
+  localStorage.removeItem("holtburger_camera_v1");
+});
+
 check("loadCameraState default carries fieldOfView 90", () => {
   localStorage.removeItem("holtburger_camera_v1");
   assert.equal(S.loadCameraState().fieldOfView, 90);

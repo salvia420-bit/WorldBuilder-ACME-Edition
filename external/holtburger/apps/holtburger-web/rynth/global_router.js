@@ -6,7 +6,8 @@
 //
 // Contract (both sides must match EXACTLY — see rynthnav-sidecar):
 //   GET  /health -> {ok, tiles, portals}
-//   POST /route {from:{lb,x,y,z}, to:{lb,x,y,z}|{ns,ew}, avoid?:[{x,y,r}]}
+//   POST /route {from:{lb,x,y,z}, to:{lb,x,y,z}|{ns,ew}, avoid?:[{x,y,r}],
+//                traveller?:{level?,pkStatus?,vitae?,olthoi?}}
 //     -> {ok:true, legs:[{lb,x,y,z,portal,stitch,label}], estUnits, portalsUsed,
 //         coverage, stitchedLegs, partial, avoidApplied} | {ok:false, error}
 //         (planning failure is still HTTP 200; from==to yields ok:true + one
@@ -15,8 +16,9 @@
 //         any non-200 as {ok:false} (route()). `avoid` is world-frame circles
 //         the sidecar routes around; omitted/empty => byte-identical to v1.
 //         goto() uses it to replan around a blocked stitch leg (avoidRetries).
+//         Explicit walking-only plans also skirt nearby outdoor portals.
 // Legs are already in router.js's frame (full 32-bit objCellId, landblock-
-// local AC Z-up metres) — they feed router.follow() untouched.
+// local AC Z-up metres). Approach corners near an exclusion more closely.
 //
 // goto() lifecycle hardening:
 // - ONE goto at a time: a second goto() while one is active returns
@@ -59,9 +61,39 @@ function classifyOffMesh({ coverage, stitchedLegs, partial, legCount }) {
 // World-frame (metres) from a full objCellId + landblock-local x,y — the ONE
 // copy now lives in nav_frame.js (avoid circles are placed at a blocked leg's
 // world pose). C3 Stage-0 dedup.
-import { worldXY } from "./nav_frame.js";
+import { worldXY, isIndoorCell } from "./nav_frame.js";
+import { degToWorld } from "./nav_file.js";
+import { portalHazards, sidecarAvoidCircles, crossesPortalCircle, SIDE_STEP_ARRIVE_M } from "./portal_hazards.js";
+
+// Look only on an explicit walk without portal shortcuts. An ordinary
+// plan may deliberately pass through one of these portals.
+function walkingHazards(host, pose, to) {
+  if (!pose.objCellId || isIndoorCell(pose.objCellId)) return [];
+  const [wx, wy] = worldXY(pose.objCellId, pose.x, pose.y);
+  const from = { wx, wy };
+  let goal;
+  if (Number.isFinite(to.ns) && Number.isFinite(to.ew)) goal = degToWorld(to.ew, to.ns);
+  else if (to.lb && !isIndoorCell(to.lb)) {
+    const [x, y] = worldXY(to.lb, to.x, to.y);
+    goal = { wx: x, wy: y };
+  } else return [];
+  const disks = portalHazards(host, { center: from, outdoorsOnly: true });
+  return sidecarAvoidCircles(disks, from, goal);
+}
+
+function approachTurns(legs, circles) {
+  return legs.map((leg, i) => {
+    if (i === legs.length - 1 || leg.portal || leg.stitch || Number.isFinite(leg.arriveM)) return leg;
+    const [x, y] = worldXY(leg.lb, leg.x, leg.y);
+    // Include both corners of the sidestep box plus the walker's
+    // usual arrival allowance. Distant strides retain their tolerance.
+    if (circles.some(c => Math.hypot(x - c.x, y - c.y) <= Math.SQRT2 * (c.r + 2) + 3))
+      return { ...leg, arriveM: SIDE_STEP_ARRIVE_M };
+    return leg;
+  });
+}
 // Portal-space hold liveness for the walk poll's stall deadline (router.js).
-import { holdIsAlive } from "./portal_gate.js";
+import { holdIsAlive, portalSpaceActive } from "./portal_gate.js";
 
 // Two plans are "identical" (=> a v1 sidecar ignored our "avoid") when they have
 // the same leg count and each leg's lb + x/y agree within epsilon. Used to abort
@@ -77,9 +109,10 @@ function plansIdentical(a, b, eps = 0.5) {
 
 export class GlobalRouter {
   /** @param host RynthWebHost (pose source); opts { endpoint, log } */
-  constructor(host, { endpoint = DEFAULT_ENDPOINT, log, onPlan, requestTimeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  constructor(host, { endpoint = DEFAULT_ENDPOINT, log, onPlan, previewExit, requestTimeoutMs = REQUEST_TIMEOUT_MS } = {}) {
     this.host = host;
     this.endpoint = endpoint.replace(/\/+$/, "");
+    this.previewExit = previewExit;
     this.requestTimeoutMs = requestTimeoutMs; // per sidecar request (0 = none)
     this.log = log || ((m) => console.log(`[gnav] ${m}`));
     this._active = false; // the one-goto-at-a-time busy latch
@@ -93,6 +126,52 @@ export class GlobalRouter {
   /** True while a goto() is planning/walking — a second goto() is refused. */
   get busy() {
     return this._active;
+  }
+
+  // Match the composer's carried cell. Wait across a landblock change
+  // until the per-tick local coordinates belong to the new block too.
+  _previewPose() {
+    try {
+      const pose = this.host.TryGetPlayerPose();
+      if (!pose?.objCellId || ![pose.x, pose.y, pose.z].every(Number.isFinite) || portalSpaceActive(this.host)) return null;
+      const cell = this.host.s?.getCurrentCellId?.() >>> 0;
+      if (!cell || cell === pose.objCellId) return pose;
+      if ((cell >>> 16) !== (pose.objCellId >>> 16)) return null;
+      return { ...pose, objCellId: cell };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Plan without touching the active walk, lastPlan, onPlan, or the goto
+   *  latch. A later goto always replans. Outdoor coverage and distances
+   *  describe only the sidecar route, after the optional indoor walk. */
+  async preview(to, { includeOrigin = false } = {}) {
+    const pose = this._previewPose();
+    if (!pose) return { ok: false, error: "Wait for your position to settle and try again." };
+    const { objCellId, x, y, z } = pose;
+    const moved = () => {
+      const p = this._previewPose();
+      return !p || p.objCellId !== objCellId || Math.hypot(p.x - x, p.y - y, p.z - z) > 2;
+    };
+    const stale = { ok: false, error: "Your starting point changed. Preview again." };
+    let exit;
+    if (isIndoorCell(objCellId)) {
+      if (!this.previewExit) return { ok: false, error: "Step outside to preview an overland route." };
+      exit = await this.previewExit({ objCellId, x, y, z });
+      if (moved()) return stale;
+      if (!exit.ok) return exit;
+    }
+    const from = exit ? exit.from : pose;
+    const origin = includeOrigin && { lb: from.objCellId >>> 0, x: from.x, y: from.y };
+    const plan = await this.route(from, to);
+    if (moved()) return stale;
+    if (!plan.ok || (!origin && !exit)) return plan;
+    return {
+      ...plan,
+      ...(exit && { exitWalkMetres: exit.metres }),
+      ...(origin && { origin }),
+    };
   }
 
   /** GET /health -> {ok, tiles, portals} (throws on network failure or on
@@ -109,13 +188,17 @@ export class GlobalRouter {
    *  connection but never answered left goto() awaiting forever with the busy
    *  latch set and the kernel stopped, so every later goto was refused and the
    *  bot stood still until a reload). The deadline covers the body read too. */
-  async _withTimeout(fn) {
+  async _withTimeout(fn, cancelSignal) {
     const ctl = typeof AbortController === "function" ? new AbortController() : null;
     const ms = this.requestTimeoutMs;
     const timer = ctl && ms > 0 ? setTimeout(() => ctl.abort(), ms) : null;
+    const stop = () => ctl?.abort();
+    if (cancelSignal?.aborted) stop();
+    else cancelSignal?.addEventListener("abort", stop, { once: true });
     try {
       return await fn(ctl ? ctl.signal : undefined);
     } finally {
+      cancelSignal?.removeEventListener("abort", stop);
       if (timer) clearTimeout(timer);
     }
   }
@@ -124,16 +207,25 @@ export class GlobalRouter {
    * POST /route per the contract. fromPose = host.TryGetPlayerPose() shape
    * ({objCellId,x,y,z}); to = {lb,x,y,z} or {ns,ew} (/loc degrees). Optional
    * `avoid` = [{x,y,r}] world-frame circles the sidecar routes around (contract
-   * v2). When `avoid` is empty/absent the body carries NO "avoid" key, so the
-   * request is byte-identical to the pre-avoid contract.
+   * v2). Omit empty avoid lists and unknown portal eligibility fields.
    * Never throws — network/HTTP failures come back as {ok:false, error}.
    */
-  async route(fromPose, to, avoid = null) {
+  async route(fromPose, to, avoid = null, cancelSignal) {
     const body = {
       from: { lb: fromPose.objCellId >>> 0, x: fromPose.x, y: fromPose.y, z: fromPose.z },
       to,
     };
     if (Array.isArray(avoid) && avoid.length) body.avoid = avoid;
+    const portals = to?.noPortals === true ? walkingHazards(this.host, fromPose, to) : [];
+    if (portals.length) body.avoid = (body.avoid || []).concat(portals);
+    if (to?.noPortals === true) {
+      body.noPortals = true;
+      body.to = { ...to };
+      delete body.to.noPortals;
+    }
+    // Re-read on a replan. A level or vitae change can open a different route.
+    const traveller = this.host.TryGetPortalTraveller?.();
+    if (traveller) body.traveller = traveller;
     const timedOut = (e) => e && (e.name === "AbortError" || e.name === "TimeoutError");
     return this._withTimeout(async (signal) => {
       let r;
@@ -152,19 +244,34 @@ export class GlobalRouter {
       }
       if (!r.ok) return { ok: false, error: `HTTP ${r.status}` };
       try {
-        return await r.json();
+        const plan = await r.json();
+        // A sidecar that ignores the option must not send a walking trip
+        // into a portal. Check every response, including replans.
+        if (body.noPortals && plan?.ok &&
+            (plan.portalsUsed > 0 || (Array.isArray(plan.legs) && plan.legs.some(l => l?.portal)))) {
+          return { ok: false, error: "Planner included a portal. Update RynthNav or allow portal shortcuts." };
+        }
+        if (body.avoid && plan?.ok && Array.isArray(plan.legs)) {
+          // A missing tile can produce a straight stitch through a portal.
+          // Check older sidecars too, including when both endpoints are clear.
+          if (portals.length && crossesPortalCircle(plan.legs, body.from, portals))
+            return { ok: false, error: "Walk crosses a nearby portal. Pick a different waypoint or allow portal shortcuts." };
+          return { ...plan, legs: approachTurns(plan.legs, body.avoid) };
+        }
+        return plan;
       } catch (e) {
         if (timedOut(e)) return { ok: false, error: `sidecar timed out after ${this.requestTimeoutMs}ms at ${this.endpoint}` };
         return { ok: false, error: `bad JSON from sidecar (${e.message})` };
       }
-    });
+    }, cancelSignal);
   }
 
   /** Wait up to timeoutMs for the host to produce a pose (null during boot
    *  and for a few ticks mid-teleport). Returns the pose or null. */
-  async _awaitPose(timeoutMs, pollMs) {
+  async _awaitPose(timeoutMs, pollMs, cancelSignal) {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
+      if (cancelSignal?.aborted) return null;
       const pose = this.host.TryGetPlayerPose();
       if (pose) return pose;
       if (Date.now() >= deadline) return null;
@@ -193,14 +300,14 @@ export class GlobalRouter {
     }
   }
 
-  async _goto(router, to, { retries = 2, pollMs = 500, poseTimeoutMs = 15_000, stallMs = 45_000, avoidRetries = 1, avoidRadiusM = 6 } = {}) {
+  async _goto(router, to, { retries = 2, pollMs = 500, poseTimeoutMs = 15_000, stallMs = 45_000, avoidRetries = 1, avoidRadiusM = 6, portalAssist = false } = {}) {
     let replans = 0;
     let legsWalked = 0;
     // Avoid-list replanning (task #12): when a stitch leg is physically blocked,
     // push a world-frame circle at the blockage and re-query so the sidecar's
     // Detour routes AROUND it (instead of the terminal fail-fast). Accumulated
     // across the goto and carried out as `avoidTried`. Empty while nothing blocks,
-    // so the FIRST plan request is byte-identical to the pre-avoid contract.
+    // except for nearby portals on explicit walking-only requests.
     const avoid = [];
     let avoidUsed = 0;
     // Set right after we push an avoid circle: holds the just-failed plan so the
@@ -216,10 +323,19 @@ export class GlobalRouter {
     // Contract v2 (sidecar): per-leg {stitch:true} + top-level stitchedLegs/
     // partial. Absent on a v1 sidecar -> null, all new behavior inert.
     let stitchedLegs = null, partial = null;
+    const signal = router.cancelSignal;
+    const cancelled = () => ({
+      ok: false, state: "CANCELLED", error: "route cancelled", legsWalked, replans,
+      coverage, estUnits, portalsUsed, stitchedLegs, partial,
+    });
     for (let attempt = 0; ; attempt++) {
-      const pose = await this._awaitPose(poseTimeoutMs, pollMs);
+      const pose = await this._awaitPose(poseTimeoutMs, pollMs, signal);
+      if (signal?.aborted) return cancelled();
       if (!pose) return { ok: false, error: "no player pose", legsWalked, replans, coverage, estUnits, portalsUsed, stitchedLegs, partial };
-      const res = await this.route(pose, to, avoid);
+      const res = await this.route(pose, to, avoid, signal);
+      // A late response (including a provider which ignored abort) cannot
+      // publish a plan or start a walk after the operator stopped movement.
+      if (signal?.aborted) return cancelled();
       if (!res || res.ok !== true || !Array.isArray(res.legs) || !res.legs.length) {
         return { ok: false, error: (res && res.error) || "empty route", legsWalked, replans, coverage, estUnits, portalsUsed, stitchedLegs, partial };
       }
@@ -276,7 +392,8 @@ export class GlobalRouter {
           `portals=${res.portalsUsed}, coverage=${res.coverage}` +
           (straight ? " — STRAIGHT-LINE (unbaked region), expect obstacles" : "")
       );
-      router.follow(res.legs);
+      if (signal?.aborted) return cancelled();
+      router.follow(res.legs, { portalAssist });
       // Walk poll with a stall deadline + external-cancel detection. A
       // portal-space hold the router is still ticking through counts as
       // progress (holdIsAlive) — it can outlast stallMs on a slow build.
@@ -285,6 +402,7 @@ export class GlobalRouter {
       let lastTicks = null;
       for (;;) {
         const st = router.status;
+        if (signal?.aborted) return { ...cancelled(), legsWalked: legsWalked + (st.walked ?? 0) };
         if (st.state === "DONE" || st.state === "FAILED") break;
         if (st.state !== "WALK" && st.state !== "PORTAL") {
           // cancel()ed or re-follow()ed out from under us — abort, no replan.

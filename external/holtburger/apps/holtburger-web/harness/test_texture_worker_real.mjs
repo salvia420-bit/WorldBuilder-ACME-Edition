@@ -32,7 +32,8 @@ import {
   _resetTextureWorkerForTest,
 } from "../scene3d/texture_worker.js";
 
-const KTX2 = "/mnt/wbterminal2/xubc7-corpus/statics-lossless/0x06003789.ktx2";
+import { xu7Fixture } from "./lib/asset_fixtures.mjs";
+const KTX2 = xu7Fixture();
 
 let passed = 0;
 let failed = 0;
@@ -51,8 +52,7 @@ async function run() {
   if (!fs.existsSync(KTX2)) {
     console.error(
       `FAIL: corpus fixture missing: ${KTX2}\n` +
-        "      /mnt/wbterminal2 is an external mount — check it is mounted " +
-        "(the xu7 corpus lives there; see docs/HANDOFF-texture-pipeline-2026-08-04.md).",
+        "      Mount the xu7 corpus, set HB_XU7_KTX2 to the record, or point HB_CLIP_DIST at an xu7 bake.",
     );
     process.exit(1);
   }

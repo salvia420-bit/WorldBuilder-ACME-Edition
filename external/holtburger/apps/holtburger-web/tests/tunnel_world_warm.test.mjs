@@ -415,7 +415,11 @@ function makeIbl(r, extra = {}) {
   sky.add(skyMesh, overlay);
   const ibl = new IblEnvironment({ renderer: r, scene, skyScene: sky, ...extra });
   const counts = { fromScene: 0, cube: 0 };
-  ibl._pmrem.fromScene = () => { counts.fromScene += 1; return { texture: { isTexture: true }, dispose() {} }; };
+  ibl._pmrem.fromScene = (...args) => {
+    counts.fromScene += 1;
+    counts.captureSize = args[4]?.size;
+    return { texture: { isTexture: true }, dispose() {} };
+  };
   ibl._renderTerrainCube = (now) => { counts.cube += 1; ibl._lastCubeMs = now; };
   return { ibl, sky, skyMesh, overlay, counts };
 }
@@ -434,8 +438,11 @@ function makeIbl(r, extra = {}) {
   check("PMREM.Background proxy is drawn on a box (normal attribute ⇒ same vertexNormals key bit as three's)",
     !!geomOf(t.ibl._bgProxy).normal && !!geomOf(t.ibl._bgProxy).position);
   check("…GGX / blur proxies carry no normal (as three's lod planes)", !geomOf(pm._ggxMaterial).normal && !geomOf(pm._blurMaterial).normal);
-  check("the pre-allocated targets are the ones fromScene will reuse (768×1024 ping-pong)",
-    pm._pingPongRenderTarget?.width === 768 && pm._pingPongRenderTarget?.height === 1024);
+  const scratch = pm._pingPongRenderTarget;
+  t.ibl.tick(1000, []);
+  check("the warm target matches the first fromScene capture and the terrain cube",
+    t.counts.captureSize === 128 && t.ibl._cubeRT.width === t.counts.captureSize &&
+    scratch?.width === 3 * t.counts.captureSize && scratch.height === 4 * t.counts.captureSize);
 }
 {
   const r = makeRenderer();

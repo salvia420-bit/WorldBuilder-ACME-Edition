@@ -51,7 +51,7 @@ function G(t2, a) {
     throw new Error(e2);
   }
 }
-var H = typeof window < "u" && window.requestIdleCallback != null ? window.requestIdleCallback : function(a, e2 = {}) {
+var H = typeof window < "u" && window.requestIdleCallback != null ? (callback) => window.requestIdleCallback(callback, { timeout: 80 }) : function(a, e2 = {}) {
   const n2 = e2.timeout ?? 1, o = performance.now();
   return setTimeout(() => {
     a({

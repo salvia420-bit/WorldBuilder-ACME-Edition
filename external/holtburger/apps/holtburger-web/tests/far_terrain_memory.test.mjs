@@ -8,7 +8,9 @@ import {
   disposeFarTerrain,
   _finishPatchForTest,
   _bakePatchForTest,
+  updateFarCoverage,
 } from "../scene3d/far_terrain.js";
+import { WIN, LB_BAND_OPEN, LB_BAND_ALL, LB_BAND_NONE } from "../scene3d/lb_presence.js";
 import { loadTerrainDetailNormalArray, TERRAIN_DETAIL_KEYS } from "../scene3d/adapter.js";
 
 let passed = 0;
@@ -136,6 +138,63 @@ console.log("TEST: Far Terrain & Terrain Detail VRAM Footprint Trim");
 }
 
 // ---------------------------------------------------------------------------
+// The near-ring texture changes after the far ring ticks. Check the
+// uploaded byte threshold and all 20 blocks in the border of a 4x4 patch.
+{
+  const bytes = new Uint8Array(WIN * WIN * 2);
+  const texture = new THREE.DataTexture(bytes, WIN, WIN, THREE.RGFormat);
+  const origin = new THREE.Vector2(67, 82);
+  const patch = { px: 20, py: 24, mesh: new THREE.Mesh() };
+  const material = {
+    defines: { HB_FAR_PRESENCE: "", HB_LB_BAND: LB_BAND_OPEN },
+    uniforms: { hbLbPresence: { value: texture }, hbLbPresenceOrigin: { value: origin } },
+  };
+  const st = { group: new THREE.Group(), patches: new Map([[0, patch]]), material };
+  const submit = () => {
+    texture.needsUpdate = true;
+    updateFarCoverage(st);
+    return patch.mesh.visible;
+  };
+  const green = (x, y) => ((y - 82) * WIN + x - 67) * 2 + 1;
+  for (let i = 0; i < bytes.length; i += 2) bytes[i] = 255;
+  check("object presence alone keeps the distant patch", submit());
+  const indices = [];
+  for (let y = 95; y <= 100; y++) for (let x = 79; x <= 84; x++) indices.push(green(x, y));
+  for (const i of indices) bytes[i] = 128;
+  check("fully surrounded patch skips the far draw", !submit());
+  for (const i of indices) {
+    bytes[i] = 127;
+    assert.equal(submit(), true, `uncovered or fading block at ${i}`);
+    bytes[i] = 128;
+    assert.equal(submit(), false);
+  }
+  origin.x++;
+  check("moving the presence window immediately restores the patch", submit());
+  bytes.fill(255);
+  origin.x = 80;
+  check("a missing neighbor outside the window keeps the patch", submit());
+  origin.x = 67;
+  material.defines.HB_LB_BAND = LB_BAND_NONE;
+  check("the no-band path can skip fully covered ground", !submit());
+  material.defines.HB_LB_BAND = LB_BAND_ALL;
+  updateFarCoverage(st);
+  check("all bands must retain their distant surface", patch.mesh.visible);
+  material.defines.HB_LB_BAND = LB_BAND_OPEN;
+  submit();
+  st.group.visible = false;
+  bytes.fill(0);
+  submit();
+  st.group.visible = true;
+  updateFarCoverage(st);
+  check("returning from the high-altitude view picks up coverage changes", patch.mesh.visible);
+  bytes.fill(255);
+  submit();
+  delete material.defines.HB_FAR_PRESENCE;
+  updateFarCoverage(st);
+  check("the distance-only shader keeps the patch", patch.mesh.visible);
+  texture.dispose();
+}
+
 // 2. adapter.js: loadTerrainDetailNormalArray packs RG8 (THREE.RGFormat)
 // ---------------------------------------------------------------------------
 {

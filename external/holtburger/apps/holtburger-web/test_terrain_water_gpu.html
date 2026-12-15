@@ -1,8 +1,12 @@
 <!doctype html>
 <meta charset="utf-8">
+<link rel="icon" href="./favicon.ico">
 <title>water shader harness</title>
 <style>body{margin:0;background:#111}canvas{display:block}</style>
 <canvas id="c" width="256" height="256"></canvas>
+<script type="importmap">
+{"imports":{"three":"./vendor/three/build/three.module.js","three/addons/":"./vendor/three/examples/jsm/","postprocessing":"./vendor/postprocessing/build/index.js"}}
+</script>
 <script type="module">
 // GPU regression harness for the terrain WATER animation (2026-07-31).
 //
@@ -29,26 +33,26 @@
 //   sheen_contribution_land  0   -- and contributes nothing off water
 //   swell_only_seg8 ~= swell_only_seg64 -- swell is subdivision-independent
 //   all_three                >  any single effect (they compose)
-//   lod_identity_t3          <= lod_identity_flat_baseline
-//                                -- the swell adds NO level-dependent
-//                                   difference: factor 1 and factor 8 render
-//                                   the same surface at the same instant.
-import * as THREE from "/apps/holtburger-web/node_modules/three/build/three.module.js";
+//   lod_silhouette_t3        report absolute raster disagreement and any
+//                            changed pixels away from the outer silhouette
+//   lod_identity_t3          colour error including nearest-texel differences
+//   marsh_swell / dry_merge  0   -- calm marsh and fully covered ground stay put
+//   merge_skip               0   -- all sparse road/overlay patterns match
+//   pad_max_error_px         <= 1 across single, instanced and batched models
+import * as THREE from "three";
+import { _terrainGlslForTest, stampEmptyMergeSlots, WATER_REFLECT_DEFAULT, WATER_SHEEN_FADE_DEFAULT } from "./scene3d/terrain.js";
+import { tickWaterPads, waterPad } from "./scene3d/vfx/components/waterPad.js";
+import { WORLD_FRAGMENT_GLSL } from "./scene3d/world_terrain.js";
+import { FAR_FRAGMENT_GLSL, FAR_VERTEX_GLSL } from "./scene3d/far_terrain.js";
+import {
+  TERRAIN_CLOUD_GLSL, TERRAIN_DISTANT_WATER_GLSL, terrainCloudCascades, terrainCloudReceiver, publishTerrainCloud,
+} from "./scene3d/terrain_shared_glsl.js";
+import { stampVertexWaterAuxBytes, writeWaterColumns, computeWaterBankWeights } from "./scene3d/terrain_water_flow.js";
+import { WaterPass } from "./scene3d/water_pass.js";
 
-// ---- pull the two GLSL literals straight out of the module source --------
-const src = await (await fetch("/apps/holtburger-web/scene3d/terrain.js")).text();
-function glslBlock(marker) {
-  const lines = src.split("\n");
-  const i = lines.indexOf(marker);
-  let j = i + 1;
-  while (lines[j] !== "`;") j++;
-  return lines.slice(i + 1, j).join("\n");
-}
-let VERT = glslBlock("const TERRAIN_VERTEX_GLSL = `");
-let FRAG = glslBlock("const TERRAIN_FRAGMENT_GLSL = `");
-// Substitute the JS template interpolations with their real numeric values.
-VERT = VERT.replace(/\$\{[^}]*\}/g, "0.0100000000");
-FRAG = FRAG.replace(/\$\{[^}]*\}/g, "0.700");
+// Use assembled shader strings so template substitutions, flow and the
+// batch-independent feature gates match the program in the game.
+const { vertex: VERT, fragment: FRAG } = _terrainGlslForTest();
 
 // ---- auto-build a uniforms map from the declarations --------------------
 const TEX = {};
@@ -70,10 +74,19 @@ function makeAtlas(depth, size) {
   t.needsUpdate = true;
   return t;
 }
-function makeVertexTypes(code) {
-  const d = new Uint8Array(9 * 9 * 4);
-  for (let i = 0; i < 9 * 9; i++) { d[i * 4] = code; d[i * 4 + 3] = 255; }
-  const t = new THREE.DataTexture(d, 9, 9);
+const WATER_MASK = 31 << 16;
+function makeVertexTypes(code, codes = new Uint8Array(81).fill(code)) {
+  const cols = 36;
+  const d = new Uint8Array(cols * 9 * 4);
+  const heights = new Float32Array(81);
+  for (let row = 0; row < 9; row++) for (let x = 0; x < 9; x++) {
+    const i = (row * cols + x) * 4;
+    d[i] = codes[x * 9 + row];
+    d[i + 3] = 255;
+  }
+  stampVertexWaterAuxBytes(d, cols, codes, heights);
+  writeWaterColumns(d, cols, null, computeWaterBankWeights(codes, heights, WATER_MASK));
+  const t = new THREE.DataTexture(d, cols, 9);
   t.minFilter = t.magFilter = THREE.NearestFilter; t.needsUpdate = true;
   return t;
 }
@@ -145,6 +158,7 @@ function buildUniforms(code) {
       else if (type === "int") v = 0;
       else if (type === "vec2") v = new THREE.Vector2();
       else if (type === "vec3") v = new THREE.Vector3(0, 0, 1);
+      else if (type === "vec4") v = new THREE.Vector4();
       else if (type === "mat4") v = new THREE.Matrix4();
       else v = null;
       if (n) v = new Array(n).fill(type === "int" ? 255 : 0);
@@ -152,6 +166,11 @@ function buildUniforms(code) {
     }
   }
   // Samplers.
+  const shadow = new THREE.DepthTexture(4, 4);
+  shadow.compareFunction = THREE.LessEqualCompare;
+  if (u.uWaterFlow) u.uWaterFlow.value = new THREE.Vector4(1, 4.8, 1.6, 0.35);
+  if (u.uWaterFoam) u.uWaterFoam.value = new THREE.Vector4(1, 3.5, 7, 0);
+  if (u.uFarSimplify) u.uFarSimplify.value = new THREE.Vector2(240, 300);
   u.uAtlas.value = TEX.atlas;
   u.uAtlasNormalAo.value = TEX.nra;
   u.uAlphaMasks.value = TEX.masks;
@@ -159,20 +178,22 @@ function buildUniforms(code) {
   u.uTerrainDetailTex.value = TEX.detailTex;
   u.uEnvCube.value = TEX.cube;
   u.uTerrainPalette.value = TEX.pal;
+  u.uMacroTex.value = TEX.atlas;
+  u.uSnowTrailMap.value = TEX.pal;
   u.uRoadTexture.value = TEX.road;
   u.uVertexTypes.value = makeVertexTypes(code);
   u.uMergeData.value = makeMergeData(code);
   u.uCloudShadowMap.value = TEX.detailArr;
-  u.uCsmShadowMap0.value = TEX.pal;
-  u.uCsmShadowMap1.value = TEX.pal;
-  u.uCsmShadowMap2.value = TEX.pal;
+  u.uCsmShadowMap0.value = shadow;
+  u.uCsmShadowMap1.value = shadow;
+  u.uCsmShadowMap2.value = shadow;
   // Integer LUT arrays the shader indexes.
   u.uBaseTexTiling.value = new Array(33).fill(2);
   u.uCodeToSlice.value = new Array(32).fill(255);
   u.uCodeToDetailTexSlice.value = new Array(33).fill(255);
   u.uDetailTexTiling.value = new Array(33).fill(1);
   // Live-session defaults (measured off a real material, 2026-07-31).
-  u.uWaterCodeMask.value = (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+  u.uWaterCodeMask.value = WATER_MASK;
   // The wider SURFACE set: adds 22 FauxWaterRunning (same retail RenderSurface
   // as 16 WaterRunning), which must FLOW without BOBBING.
   u.uWaterSurfaceCodeMask.value = u.uWaterCodeMask.value | (1 << 22);
@@ -189,6 +210,9 @@ function buildUniforms(code) {
   u.uIblEnabled.value = 1.0;
   u.uEnvIntensity.value = 1.0;
   u.uWaterEnvEnabled.value = 1.0;
+  u.uSunGlint.value = 1.0;
+  u.uWaterReflect.value = WATER_REFLECT_DEFAULT;
+  u.uWaterSheenFade.value = new THREE.Vector2(...WATER_SHEEN_FADE_DEFAULT);
   u.uWaterScrollEnabled.value = 1.0;
   u.uDisplacementEnabled.value = 1.0;
   u.uLbOriginXy.value = new THREE.Vector2(0, 33408);
@@ -232,13 +256,15 @@ const cam = new THREE.PerspectiveCamera(50, 1, 0.1, 2000);
 cam.position.set(96, 26, 60);
 cam.lookAt(96, 0, -130);
 
-function render(mesh) {
+function render(mesh, camera = cam) {
   worldRoot.clear();
   worldRoot.add(mesh);
-  renderer.render(scene, cam);
+  renderer.render(scene, camera);
   const buf = new Uint8Array(256 * 256 * 4);
   const gl = renderer.getContext();
   gl.readPixels(0, 0, 256, 256, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+  const error = gl.getError();
+  if (error !== gl.NO_ERROR) throw new Error(`Water shader readback failed (${error})`);
   return buf;
 }
 function diff(a, b) {
@@ -247,7 +273,7 @@ function diff(a, b) {
     const d = (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2])) / 3;
     sum += d; n++; if (d > 2) moved++;
   }
-  return { mean: +(sum / n).toFixed(4), pct: +(100 * moved / n).toFixed(2) };
+  return { mean: +(sum / n).toFixed(4), pct: +(100 * moved / n).toFixed(2), moved };
 }
 
 const results = {};
@@ -295,6 +321,22 @@ arm("faux22_no_swell", 22, 8, (u) => { u.uWaterScrollEnabled.value = 0; u.uWater
 // 10. Code 23 SeaSlime is in neither set: nothing may animate.
 arm("slime23_static", 23, 8, () => {});
 
+// A one-vertex-wide channel of standing water with marsh on both sides.
+// Leave the surface animation enabled for the dry-coverage test. A fully
+// opaque ground material must not get phantom lapping foam from the corners.
+const channel = new Uint8Array(81).fill(4);
+channel.fill(17, 36, 45);
+arm("marsh_swell", 17, 8, (u) => {
+  u.uVertexTypes.value = makeVertexTypes(17, channel);
+  u.uWaterScrollEnabled.value = 0;
+  u.uWaterEnvEnabled.value = 0;
+});
+arm("dry_merge", LAND, 8, (u) => {
+  u.uVertexTypes.value = makeVertexTypes(17, channel);
+  u.uDisplacementEnabled.value = 0;
+  if (u.uFarSimplify) u.uFarSimplify.value.set(400, 500);
+});
+
 // LOD-identity check: render the SAME frame (fixed t) at factor 1 and factor
 // 8 with only the swell on. If the swell is lattice-locked the two surfaces
 // are identical, so the images match to within rasterisation noise.
@@ -314,6 +356,280 @@ function stillFlat(code, seg) {
   return render(new THREE.Mesh(makeGeom(code, seg), mat));
 }
 results.lod_identity_flat_baseline = diff(stillFlat(WATER, 8), stillFlat(WATER, 64));
+
+// The atlas deliberately uses high-contrast nearest taps. Near a texel
+// boundary even subpixel differences can switch the sample. Measure actual
+// geometry coverage independently, keeping the textured readbacks above.
+function silhouette(seg, displacement) {
+  const u = buildUniforms(WATER);
+  u.uTime.value = 3;
+  u.uDisplacementEnabled.value = displacement;
+  const mat = new THREE.ShaderMaterial({
+    uniforms: u, vertexShader: VERT, glslVersion: THREE.GLSL3, side: THREE.DoubleSide,
+    fragmentShader: "out vec4 fragColor; void main() { fragColor = vec4(1.0); }",
+  });
+  return render(new THREE.Mesh(makeGeom(WATER, seg), mat));
+}
+function coverage(a, b) {
+  // A solid patch seen from above has a contiguous interval in every
+  // covered column. Detect even a single crack separately from rounding
+  // of the projected outside edges at the rasterizer's subpixel precision.
+  let interior = 0, maxEdgeShift = 0;
+  function bounds(pixels, x) {
+    let top = -1, bottom = 256, count = 0;
+    for (let y = 0; y < 256; ++y) if (pixels[(y * 256 + x) * 4]) {
+      bottom = Math.min(bottom, y);
+      top = y;
+      count++;
+    }
+    if (count) interior += top - bottom + 1 - count;
+    return [bottom, top];
+  }
+  for (let x = 0; x < 256; ++x) {
+    const [a0, a1] = bounds(a, x), [b0, b1] = bounds(b, x);
+    maxEdgeShift = Math.max(maxEdgeShift, Math.abs(a0-b0), Math.abs(a1-b1));
+  }
+  return { ...diff(a, b), interior, maxEdgeShift };
+}
+results.lod_silhouette_flat_baseline = coverage(silhouette(8, 0), silhouette(64, 0));
+results.lod_silhouette_t3 = coverage(silhouette(8, 1), silhouette(64, 1));
+
+// Render all 32 occupancy patterns twice, including holes and lone road
+// slots. The unmarked texture exercises the original per-slot alpha checks.
+{
+  const u = buildUniforms(LAND);
+  const merge = u.uMergeData.value;
+  const data = merge.image.data;
+  for (let i = 0; i < 64; i++) {
+    data[i * 24] = i > 31 ? WATER : LAND;
+    for (let s = 1; s < 6; s++) {
+      const layer = s >= 4 ? 32 : s === 1 ? WATER : 3 * s;
+      data.set([layer, s, s % 4, i & (1 << (s-1)) ? 255 : 0], i * 24 + 4 * s);
+    }
+  }
+  const top = new THREE.OrthographicCamera(-96, 96, 96, -96, 0.1, 500);
+  top.position.set(96, 100, -96);
+  top.up.set(0, 0, -1);
+  top.lookAt(96, 0, -96);
+  const mat = new THREE.ShaderMaterial({ uniforms: u, vertexShader: VERT, fragmentShader: FRAG,
+    glslVersion: THREE.GLSL3, side: THREE.DoubleSide });
+  const mesh = new THREE.Mesh(makeGeom(LAND, 16), mat);
+  const before = render(mesh, top);
+  stampEmptyMergeSlots(data);
+  merge.needsUpdate = true;
+  results.merge_skip = diff(before, render(mesh, top));
+  // An empty reference would pass the equality check. Removing all active
+  // overlays must visibly change this exact fixture.
+  for (let i = 0; i < 64; i++) data[i * 24 + 2] = 31;
+  merge.needsUpdate = true;
+  results.merge_skip_control = diff(before, render(mesh, top));
+}
+
+// The far blend may reuse the first tap iff the corner type (and thus its
+// UV and flow phase) is identical. Force separate reads in the reference.
+{
+  const ref = FRAG.replace(/if \(t(10|01|11) != t00\) \{/g, "{");
+  if (ref === FRAG && FRAG.includes("textureGrad(uAtlas,")) throw new Error("Missing tap reuse guard");
+  const codes = new Uint8Array(81);
+  for (let i = 0; i < codes.length; i++) codes[i] = [LAND, WATER, 17, 17, WATER, LAND, LAND][i % 7];
+  const u = buildUniforms(WATER);
+  u.uTexMergeEnabled.value = 0;
+  u.uTime.value = 3.1;
+  u.uVertexTypes.value = makeVertexTypes(WATER, codes);
+  const mesh = new THREE.Mesh(makeGeom(WATER, 16), new THREE.ShaderMaterial({
+    uniforms: u, vertexShader: VERT, fragmentShader: ref, glslVersion: THREE.GLSL3, side: THREE.DoubleSide,
+  }));
+  const before = render(mesh);
+  mesh.material.fragmentShader = FRAG;
+  mesh.material.needsUpdate = true;
+  results.tap_reuse = diff(before, render(mesh));
+  u.uTime.value = 7.3;
+  results.tap_reuse_control = diff(before, render(mesh));
+}
+
+// Sweep outside all four edges of cascade zero. R exercises the ambient
+// floor, G a partial shadow, B the zero-W projection guard.
+{
+  const sceneKey = {};
+  const cascades = terrainCloudCascades(sceneKey);
+  const matrices = [new THREE.Matrix4(), new THREE.Matrix4().makeScale(0.9, 0.9, 1), new THREE.Matrix4().makeScale(0.5, 0.5, 1)];
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+    uniforms: { cloud: { value: null }, ...cascades },
+    vertexShader: "void main() { gl_Position = vec4(position, 1.0); }",
+    fragmentShader: `
+      uniform highp sampler2DArray cloud;
+      out vec4 fragColor;
+      ${TERRAIN_CLOUD_GLSL}
+      void main() {
+        vec2 uv = gl_FragCoord.xy / 256.0 * 1.2 - 0.1;
+        vec3 p = vec3(uv * 2.0 - 1.0, 0.0);
+        fragColor = vec4(terrainCloudShadow(cloud, mat4(1.0), p, 2.0),
+                         terrainCloudShadow(cloud, mat4(1.0), p, 0.4),
+                         terrainCloudShadow(cloud, mat4(0.0), p, 1.0), 1.0);
+      }`,
+    glslVersion: THREE.GLSL3,
+  }));
+  mesh.frustumCulled = false;
+  const edge = (i, scale) => {
+    const uv = 0.5 + ((i + 0.5) / 256 - 0.5) * 1.2 * scale;
+    const t = Math.max(0, Math.min(1, Math.min(uv, 1 - uv) / 0.08));
+    return t * t * (3 - 2 * t);
+  };
+  const stats = { mismatched: 0, feather: 0, maxStep: 0, pixels: 0 };
+  // Include live quality reductions. A stale matrix must never cause an
+  // out-of-range layer read, and a missing matrix cannot cast a shadow.
+  for (const [layers, active] of [[3, 3], [2, 3], [3, 1], [1, 1]]) {
+    const data = new Uint8Array([255, 0, 204, 204, 255, 0, 51, 0, 255, 0, 51, 51]);
+    const shadow = new THREE.DataArrayTexture(data.subarray(0, layers * 4), 1, 1, layers);
+    shadow.needsUpdate = true;
+    mesh.material.uniforms.cloud.value = shadow;
+    publishTerrainCloud(sceneKey, shadow, matrices.slice(0, active), 2);
+    const pixels = render(mesh);
+    const count = Math.min(layers, active);
+    for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
+      const i = (y * 256 + x) * 4;
+      const a = edge(x, 1) * edge(y, 1);
+      const b = count > 1 ? edge(x, 0.9) * edge(y, 0.9) : 0;
+      if (a > 0 && a < 1) stats.feather++;
+      const predicted = (strength, inner) => {
+        const c = count > 2 ? Math.exp(-0.4 * strength) : 1;
+        const mid = c + b * (Math.exp(-0.2 * strength) - c);
+        return 255 * (mid + inner * (Math.max(0.3, Math.exp(-1.6 * strength)) - mid));
+      };
+      stats.pixels++;
+      if (Math.abs(pixels[i] - predicted(2, a)) > 1 ||
+          Math.abs(pixels[i + 1] - predicted(0.4, a)) > 1 ||
+          Math.abs(pixels[i + 2] - predicted(1, 0)) > 1) stats.mismatched++;
+      if (x > 0) stats.maxStep = Math.max(stats.maxStep, Math.abs(pixels[i] - pixels[i - 4]));
+    }
+    shadow.dispose();
+  }
+  stats.shared = [FRAG, FAR_FRAGMENT_GLSL, WORLD_FRAGMENT_GLSL].every(s => s.includes(TERRAIN_CLOUD_GLSL));
+  results.cloud_edge = stats;
+  mesh.material.dispose(); mesh.geometry.dispose();
+}
+
+// Draw a cached 768 m tile at sea level with the camera 2.16 km away.
+// The same wave must be visible at a small footprint and filtered to a
+// steady reflection when a pixel spans tens of metres along the water.
+{
+  const g = new THREE.PlaneGeometry(768, 768).translate(384, 384, 0);
+  g.setAttribute("acNormal", g.attributes.normal);
+  g.setAttribute("acLightNormal", g.attributes.normal);
+  const tile = new THREE.DataTexture(new Uint8Array([8, 19, 30, 0]), 1, 1);
+  tile.needsUpdate = true;
+  const cube = new THREE.CubeTexture(Array.from({ length: 6 }, () =>
+    new THREE.DataTexture(new Uint8Array([255, 8, 1, 255]), 1, 1)));
+  cube.needsUpdate = true;
+  const u = {
+    uComposite: { value: tile }, uPatchOriginXy: { value: new THREE.Vector2() },
+    uPatchSizeM: { value: 768 }, uPlayerLbXy: { value: new THREE.Vector2() },
+    uNearFadeLb: { value: 0 }, uSunDir: { value: new THREE.Vector3(0, 0, 1) },
+    uAcAmbColor: { value: new THREE.Color(1, 1, 1) }, uAcAmbLevel: { value: 0.45 },
+    uWaterEnvEnabled: { value: 1 }, uWaterReflect: { value: 1 }, uTime: { value: 0 },
+    uEnvCube: { value: cube }, uIblEnabled: { value: 0 }, ...terrainCloudReceiver({}),
+  };
+  const mat = new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3, uniforms: u,
+    vertexShader: FAR_VERTEX_GLSL, fragmentShader: FAR_FRAGMENT_GLSL,
+  });
+  const mesh = new THREE.Mesh(g, mat);
+  const eye = new THREE.OrthographicCamera(-128, 128, 128, -128, 1, 5000);
+  eye.position.set(384, 350, 1750);
+  eye.lookAt(384, 0, -384);
+  const first = render(mesh, eye);
+  u.uTime.value = 5;
+  const second = render(mesh, eye);
+  u.uIblEnabled.value = 1;
+  const redSky = render(mesh, eye);
+  u.uWaterEnvEnabled.value = 0;
+  const plain = render(mesh, eye);
+  eye.zoom = 0.25;
+  eye.updateProjectionMatrix();
+  u.uWaterEnvEnabled.value = 1;
+  const broad = render(mesh, eye);
+  u.uTime.value = 10;
+  const center = 4 * (128 * 256 + 128);
+  results.distant_water = {
+    shared: [FAR_FRAGMENT_GLSL, WORLD_FRAGMENT_GLSL].every(s => s.includes(TERRAIN_DISTANT_WATER_GLSL)),
+    resolved: diff(first, second), filtered: diff(broad, render(mesh, eye)),
+    sky: diff(second, redSky), disabled: diff(plain, second),
+    red: redSky[center], blue: redSky[center + 2], albedo: plain[center],
+  };
+  mat.dispose(); g.dispose(); tile.dispose(); cube.dispose();
+}
+
+// The world tier's packed byte has 5 base bits, two road bits and one
+// missing-data bit. The separate atlas layer 32 must survive the decode.
+// Read the shader just before water and lighting. One pixel per cell
+// samples its four corners with equal weights, including mixed road masks.
+{
+  const bytes = new Uint8Array(257 * 257);
+  for (let y = 0; y < 257; y++) {
+    for (let x = 0; x < 257; x++) bytes[y * 257 + x] = y < 128 ? x + y * 9 : x ^ y;
+  }
+  const types = new THREE.DataTexture(bytes, 257, 257, THREE.RedIntegerFormat, THREE.UnsignedByteType);
+  types.needsUpdate = true;
+  const atlas = makeAtlas(33, 2);
+  for (let i = 0; i < 33; i++) atlas.image.data.fill(i * 7, i * 16, i * 16 + 16);
+  const palette = new THREE.DataTexture(Uint8Array.from({ length: 32 * 4 }, (_, i) => (i >> 2) * 8), 32, 1);
+  palette.needsUpdate = true;
+  const fragmentShader = WORLD_FRAGMENT_GLSL.slice(0, WORLD_FRAGMENT_GLSL.indexOf("// Beer-Lambert shallow")) +
+    "fragColor = vec4(albedo, 1.0); }";
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+    uniforms: {
+      uAtlas: { value: atlas }, uTypes: { value: types }, uTypesDericost: { value: types },
+      uTerrainPalette: { value: palette }, uTerrainPaletteEnabled: { value: 0 },
+      uSampleHeight: { value: 5 },
+      uTerrainPaletteStrength: { value: 0.25 }, uWaterScrollEnabled: { value: 1 },
+      uBaseTexTiling: { value: Array(33).fill(1) }, uTime: { value: 0 },
+    },
+    vertexShader: `
+      uniform float uSampleHeight;
+      out vec2 vWorldXy;
+      out float vWorldZ, vViewDepth, vMorph;
+      out vec3 vAcNormal;
+      void main() {
+        vWorldXy = uv * (256.0 * 24.0);
+        vWorldZ = uSampleHeight; vViewDepth = 1800.0; vMorph = 0.0; vAcNormal = vec3(0, 0, 1);
+        gl_Position = vec4(position, 1.0);
+      }`,
+    fragmentShader, glslVersion: THREE.GLSL3,
+  }));
+  mesh.frustumCulled = false;
+  const pixels = render(mesh);
+  mesh.material.uniforms.uTerrainPaletteEnabled.value = 1;
+  const tinted = render(mesh);
+  const stats = { road: 0, base: 0, mixed: 0, mismatched: 0, paletteErrors: 0 };
+  for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
+    const i = y * 257 + x;
+    const corners = [bytes[i], bytes[i + 1], bytes[i + 257], bytes[i + 258]];
+    const base = corners.reduce((sum, t) => sum + (t & 31), 0) / 4;
+    const road = corners.filter(t => t & 96).length / 4;
+    const t = Math.max(0, Math.min(1, (road - .12) / (.45 - .12)));
+    const wanted = (base + (32 - base) * t * t * (3 - 2 * t)) * 7;
+    stats[t === 0 ? "base" : t === 1 ? "road" : "mixed"]++;
+    if (Math.abs(pixels[(y * 256 + x) * 4] - wanted) > 1) stats.mismatched++;
+    const expectedTint = 0.75 + 0.25 * (base * 8 / 255);
+    if (Math.abs(tinted[(y * 256 + x) * 4] - wanted * expectedTint) > 1) stats.paletteErrors++;
+  }
+  results.world_roads = stats;
+  // Put rows of plain 11, flagged 11, and ordinary land on the border.
+  // Only a plain 11 against a 20 at sea level should become open water.
+  bytes.fill(20);
+  for (let i = 0; i < 257; i++) {
+    bytes[i] = bytes[i * 257] = i < 64 ? 11 : i < 128 ? 11 | 128 : i < 192 ? 11 : 10;
+    if (i >= 128 && i < 192) bytes[257 + i] = bytes[i * 257 + 1] = 10;
+  }
+  types.needsUpdate = true;
+  mesh.material.uniforms.uTerrainPaletteEnabled.value = 0;
+  const raised = render(mesh);
+  mesh.material.uniforms.uSampleHeight.value = 0;
+  const sea = render(mesh);
+  const checkEdge = p => [raised[p * 4], sea[p * 4]];
+  results.ocean_edges = [32, 96, 160, 224].map(i => [checkEdge(i), checkEdge(i * 256)]);
+  mesh.material.dispose(); mesh.geometry.dispose(); types.dispose(); atlas.dispose(); palette.dispose();
+}
 
 // Sheen CONTRIBUTION in retail-Gouraud mode: same still frame with the sheen
 // on vs off. Pre-fix this delta was exactly 0 (unreachable branch).
@@ -338,6 +654,152 @@ function stillSheenLand(on) {
   return render(new THREE.Mesh(makeGeom(LAND, 8), mat));
 }
 results.sheen_contribution_land = diff(stillSheenLand(true), stillSheenLand(false));
+
+// Render a narrow white leaf edge-on, 6 m into a mixed shoreline cell
+// at East Fork. The projected centroid must agree with an independent CPU
+// evaluation of the terrain's four weighted sines throughout the wave.
+{
+  const x = 31 * 192 + 126, y = 188 * 192 + 42, z = 82;
+  const eye = new THREE.OrthographicCamera(-0.4, 0.4, 0.4, -0.4, 0.1, 5);
+  eye.position.set(x, z, -y + 2);
+  const terrainGroup = new THREE.Group(), lb = new THREE.Object3D();
+  const t = makeVertexTypes(WATER);
+  const bank = new Uint8Array(81);
+  bank[6*9+1] = 128; bank[5*9+2] = 255; bank[6*9+2] = 255;
+  writeWaterColumns(t.image.data, 36, null, bank);
+  lb.userData = { lbX: 31, lbY: 188, vertexTypesTexture: t, displacementEnabled: true };
+  terrainGroup.add(lb);
+  const globals = { uTime: { value: 0 } };
+  const geom = new THREE.PlaneGeometry(0.08, 0.012).rotateX(Math.PI/2);
+  const transform = new THREE.Matrix4().makeRotationZ(0.41);
+  transform.scale(new THREE.Vector3(1.34, 1.34, 1.34)).setPosition(x, y, z);
+  const errs = results.pad_max_error_px = {};
+  for (const mode of ["single", "instanced", "batched"]) {
+    const mat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
+    mat.onBeforeCompile = shader => {
+      waterPad.declareUniforms(shader, {}, globals);
+      tickWaterPads({ terrainGroup, camera: eye }, THREE);
+      waterPad.inject(shader);
+    };
+    let mesh;
+    if (mode === "batched") {
+      mesh = new THREE.BatchedMesh(1, 4, 6, mat);
+      mesh.setMatrixAt(mesh.addInstance(mesh.addGeometry(geom)), transform);
+    } else if (mode === "instanced") {
+      mesh = new THREE.InstancedMesh(geom, mat, 1);
+      mesh.setMatrixAt(0, transform);
+    } else {
+      mesh = new THREE.Mesh(geom, mat);
+      mesh.applyMatrix4(transform);
+    }
+    let maxError = 0;
+    for (let phase = 0; phase < 16; phase++) {
+      const sec = globals.uTime.value = phase * Math.PI * 20 / 16;
+      const pixels = render(mesh, eye);
+      let sum = 0, n = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i]) { sum += (i >> 10) + 0.5; n++; }
+      }
+      if (!n) throw new Error("Missing pad " + mode);
+      const wave = (dx, dy) => 0.15 * Math.sin(sec*0.5 + (x+dx)*0.045) +
+        0.10 * Math.sin(sec*0.7 + (y+dy)*0.062);
+      const height = 0.01 + wave(18,-18)*(128/255)*0.25*0.25 +
+        wave(-6,6)*0.75*0.75 + wave(18,6)*0.25*0.75;
+      maxError = Math.max(maxError, Math.abs(sum / n - (128 + height * 320)));
+    }
+    errs[mode] = +maxError.toFixed(3);
+  }
+}
+
+// Read the real terrain shader into the same signed half-float buffer as
+// the world pass. Only the active composer may ask for a marker.
+function terrainMask(code, active) {
+  const rt = new THREE.WebGLRenderTarget(256, 256, { type: THREE.HalfFloatType });
+  const uniforms = buildUniforms(code);
+  uniforms.uWaterPassMask.value = active ? 1 : 0;
+  const material = new THREE.ShaderMaterial({
+    defines: { HB_TERRAIN_WATER_PASS: "" },
+    uniforms, vertexShader: VERT, fragmentShader: FRAG, glslVersion: THREE.GLSL3, side: THREE.DoubleSide,
+  });
+  const patch = new THREE.Mesh(makeGeom(code, 8), material);
+  worldRoot.clear();
+  worldRoot.add(patch);
+  renderer.setRenderTarget(rt);
+  renderer.render(scene, cam);
+  const rgba = new Uint16Array(256 * 256 * 4);
+  renderer.readRenderTargetPixels(rt, 0, 0, 256, 256, rgba);
+  renderer.setRenderTarget(null);
+  let marked = 0;
+  for (let i = 3; i < rgba.length; i += 4) {
+    const a = THREE.DataUtils.fromHalfFloat(rgba[i]);
+    if (a >= -7.9375 && a <= -7.0625) marked++;
+    else if (a !== 1) throw new Error("Invalid terrain marker " + a);
+  }
+  worldRoot.clear();
+  patch.geometry.dispose();
+  material.dispose();
+  rt.dispose();
+  return marked;
+}
+results.water_marker = {
+  land: terrainMask(LAND, true), off: terrainMask(WATER, false), water: terrainMask(WATER, true),
+};
+
+// A red wall 24 m from the camera should be visible in the pool. The
+// left edge represents grass, partial coverage at 8x MSAA and dry land.
+// Repeat above and below sea level with both client depth encodings.
+function reflectionTest(reversed, elevation) {
+  const w = 127, h = 73, near = 0.1, far = 5000;
+  const camera = new THREE.PerspectiveCamera(54, w / h, near, far);
+  camera.position.y = elevation + 2;
+  camera.updateMatrixWorld();
+  const rgba = new Uint16Array(w * h * 4);
+  const z = new Float32Array(w * h);
+  const half = THREE.DataUtils.toHalfFloat;
+  for (let y = 0; y < h; y++) {
+    const dy = ((y + 0.5) * 2 / h - 1) / camera.projectionMatrix.elements[5];
+    const depth = dy < 0 ? Math.min(-2 / dy, 24) : 24;
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const alpha = x < 8 ? 0 : x < 16 ? -6.9453125 : x < 24 ? 1 : -7.5;
+      rgba.set((depth < 24 ? [0.25, 0.5, 0.75, alpha] : [1.5, 0.125, 0.125, 1]).map(half), i * 4);
+      z[i] = reversed ? (near * far / depth - near) / (far - near) : Math.log2(depth + 1) / Math.log2(far + 1);
+    }
+  }
+  const texture = new THREE.DataTexture(rgba, w, h, THREE.RGBAFormat, THREE.HalfFloatType);
+  const depth = new THREE.DataTexture(z, w, h, THREE.RedFormat, THREE.FloatType);
+  texture.needsUpdate = depth.needsUpdate = true;
+  const rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, depthBuffer: false });
+  let cube = TEX.cube;
+  const pass = new WaterPass(camera, { terrainMask: true, envCubeSource: () => cube });
+  pass.setDepthTexture(depth);
+  pass.setSize(w, h);
+  if (reversed) pass.material.defines.USE_REVERSED_DEPTH_BUFFER = 1;
+  const out = new Uint16Array(rgba.length);
+  const changed = [];
+  for (cube of [TEX.cube, null, TEX.pal, TEX.cube]) {
+    pass.render(renderer, { texture }, rt);
+    renderer.readRenderTargetPixels(rt, 0, 0, w, h, out);
+    let count = 0;
+    for (let i = 0; i < rgba.length; i += 4) {
+      const a = THREE.DataUtils.fromHalfFloat(rgba[i + 3]);
+      if (out[i + 3] !== half(a < 0 ? 1 : a)) throw new Error("Unrestored alpha");
+      if (out[i] === rgba[i] && out[i + 1] === rgba[i + 1] && out[i + 2] === rgba[i + 2]) continue;
+      if (a !== -7.5 || out[i] < rgba[i]) throw new Error("Unexpected reflection");
+      // At the very edge, half-float rounding may leave red unchanged.
+      if (out[i] > rgba[i]) count++;
+    }
+    changed.push(count);
+    if (renderer.getContext().getError()) throw new Error("WaterPass GL error");
+  }
+  renderer.setRenderTarget(null);
+  pass.dispose();
+  rt.dispose();
+  texture.dispose();
+  depth.dispose();
+  return changed;
+}
+results.water_pass = [true, false].flatMap(rev => [-30, 280].map(y => reflectionTest(rev, y)));
 
 window.__waterHarness = results;
 window.__waterHarnessDone = true;

@@ -120,6 +120,7 @@ export function levelSize(width, height, level) {
 export function levelBytes(format, width, height) {
   if (format === "bc7") return Math.ceil(width / 4) * Math.ceil(height / 4) * 16;
   if (format === "r8") return width * height; // R8: one byte a texel
+  if (format === "rg8") return width * height * 2; // packed AO + roughness
   return width * height * 4; // rgba8
 }
 

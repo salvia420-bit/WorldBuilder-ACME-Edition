@@ -268,6 +268,11 @@ const describe = (pass) => pass.name + (Array.isArray(pass.effects) ? `[${pass.e
 function frame(p) {
   tickAll();
   scene.updateMatrixWorld(true);
+  // Model a newly grown bucket and a moving slot skipped by the hidden
+  // subtree optimization. Only the original parent matrices are current.
+  imAlpha.matrixWorld.makeTranslation(501, 502, 503);
+  const slot = meshParts()[0];
+  if (slot) slot.matrixWorld.makeTranslation(504, 505, 506);
   tracked = [imAdd, imAlpha, imSky, terrain, ...meshParts()];
   calls.length = 0;
   p.preFrameSkySync(skyDome, camera);
@@ -377,6 +382,9 @@ const A = build();
     late.children.length === objs.length && objs.every((o) => late.children.includes(o)) && !late.children.includes(imSky),
     `late=${late.children.length} want=${objs.length}`);
   check("late pass: with both world layers on the camera", (late.mask & 3) === 3);
+  check("late pass updates new buckets and moving slots through their original parents",
+    [imAlpha, meshParts()[0]].every(o =>
+      o.matrixWorld.equals(new THREE.Matrix4().multiplyMatrices(o.parent.matrixWorld, o.matrix))));
   // No double draw: each particle object is drawn by exactly one of the two renders.
   const drawnWorld = (o) => w.visible.get(o) === true;
   const drawnLate = (o) => late.children.includes(o);

@@ -176,6 +176,27 @@ await check("RUNNING / state / activity / target / vitals / stats render", () =>
   assert.ok(q(".rhud-stats", root).textContent.includes("Kills 3"));
 });
 
+await check("a loaded bot with every loop off shows IDLE and retains its stop control", async () => {
+  const root = document.getElementById("hb-rynth-hud");
+  const run = q(".rhud-body .rhud-run", root);
+  const locked = bot.combat.locked;
+  bot.combat.locked = 0;
+  bot.kernel.stop();
+  bot.ai.director.stop();
+  await tick(320);
+  assert.equal(run.textContent, "IDLE");
+  assert.equal(run.disabled, false);
+  assert.equal(run.getAttribute("aria-label"), "Stop bot");
+  bot.mission = { kind: "goto", label: "Holtburg" };
+  await tick(320);
+  assert.equal(run.textContent, "RUNNING");
+  bot.mission = null;
+  bot.combat.locked = locked;
+  bot.ai.director.start();
+  bot.kernel.start();
+  await tick(320);
+});
+
 await check("RUNNING → STOPPED → RUNNING drives the real OperatorControl", async () => {
   const root = document.getElementById("hb-rynth-hud");
   const run = q(".rhud-body .rhud-run", root);
@@ -269,12 +290,208 @@ await check("Navigation: saved routes list + Follow; goto inputs", async () => {
   click(qa(".rhud-launch .hbk-btn-brass", root)[2]);
   await tick(20);
   const sec = q('.rhud-section[data-section="nav"]', root);
+  const navButton = qa(".rhud-launch .hbk-btn-brass", root)[2];
+  assert.equal(navButton.getAttribute("aria-controls"), sec.id);
+  assert.equal(navButton.getAttribute("aria-expanded"), "true");
   assert.ok(sec.textContent.includes("Holtburg loop — 3 legs, 1 portal(s)"), sec.textContent);
   click(qa("button", sec).find((b) => b.textContent === "Follow"));
   await tick(20);
   assert.deepStrictEqual(bot.calls.find((c) => Array.isArray(c) && c[0] === "followRoute"), ["followRoute", 3, "Holtburg loop"]);
   const routeSel = qa(".rhud-selectors select", root)[1];
   assert.ok(routeSel.textContent.includes("Holtburg loop"), "header route selector filled");
+  const preview = qa("button", sec).find(b => b.textContent === "Preview");
+  const result = q(".rhud-preview", sec);
+  const [ns, ew, walk] = qa("input", sec);
+  assert.equal(ns.step, "any");
+  assert.equal(ew.step, "any");
+  assert.ok(sec.textContent.indexOf("Go to (/loc)") < sec.textContent.indexOf("Saved routes"));
+  click(preview);
+  await tick();
+  assert.match(result.textContent, /Enter both/);
+  let finish;
+  bot.globalRouter.preview = () => new Promise(resolve => { finish = resolve; });
+  ns.value = "0"; ew.value = "-4";
+  click(preview);
+  assert.equal(preview.disabled, true);
+  ns.value = "1"; ns.dispatchEvent(new FakeEvent("input"));
+  assert.equal(result.hidden, true);
+  const plan = { ok: true, legs: [{ lb: 0xa9b40001, x: 1, y: 1, z: 0, portal: true, label: "Twin Gate", stitch: true }],
+    walkMetres: 1300, straightMetres: 28, partial: true, coverage: "mixed" };
+  finish(plan);
+  await tick();
+  assert.equal(result.textContent, "", "edited coordinates invalidate the pending response");
+  bot.globalRouter.preview = async () => plan;
+  click(preview);
+  await tick();
+  assert.equal(preview.disabled, false);
+  assert.match(result.textContent, /1.30 km on foot · 1 leg · 1 portal/);
+  assert.match(result.textContent, /Twin Gate/);
+  assert.match(result.textContent, /28 m outside mapped paths/);
+  assert.ok(result.classList.contains("is-caution"));
+  bot.globalRouter.preview = async () => ({ ...plan, legs: [{ ...plan.legs[0], stitch: false }],
+    straightMetres: 0, partial: false, coverage: "detour", lastBakeGeometry: "terrain-only" });
+  click(preview);
+  await tick();
+  assert.match(result.textContent, /Terrain only.*Buildings/);
+  assert.ok(result.classList.contains("is-caution"));
+  bot.globalRouter.preview = async () => ({ ...plan, exitWalkMetres: 27.9 });
+  click(preview);
+  await tick();
+  assert.match(result.textContent, /About 28 m to the exit.\nOutdoors · 1.30 km on foot/);
+  assert.match(result.textContent, /Twin Gate/);
+  bot.globalRouter.preview = async () => ({
+    ...plan, exitWalkMetres: 14, walkMetres: 0, legs: [{ ...plan.legs[0], portal: false }],
+  });
+  click(preview);
+  await tick();
+  assert.match(result.textContent, /14 m to the exit at your destination/);
+  assert.doesNotMatch(result.textContent, /Already/);
+  assert.equal(walk.type, "checkbox");
+  assert.ok(!walk.checked);
+  walk.checked = true;
+  walk.dispatchEvent(new FakeEvent("change"));
+  assert.equal(result.hidden, true, "changing portal policy invalidates the preview");
+  let previewTo, goTo;
+  bot.globalRouter.preview = async to => {
+    previewTo = to;
+    return { ok: true, legs: [{ ...plan.legs[0], portal: false, stitch: false }], walkMetres: 26 };
+  };
+  const oldGoto = bot.goto;
+  bot.goto = async to => { goTo = to; return { ok: true, legsWalked: 1 }; };
+  const repeat = new FakeEvent("keydown", { key: "Enter" });
+  repeat.repeat = true;
+  ns.dispatchEvent(repeat);
+  await tick();
+  assert.equal(previewTo, undefined);
+  ew.dispatchEvent(new FakeEvent("keydown", { key: "Enter" }));
+  await tick();
+  assert.equal(goTo, undefined, "Enter previews without moving");
+  assert.deepStrictEqual(previewTo, { ns: 1, ew: -4, noPortals: true });
+  assert.match(result.textContent, /26 m on foot/);
+  click(qa("button", sec).find(b => b.textContent === "Go"));
+  await tick();
+  assert.deepStrictEqual(goTo, previewTo);
+  goTo = previewTo = undefined;
+  let wp, opened = false;
+  const worldMap = window.__worldMap;
+  window.__worldMap = { waypoint: () => wp, open: () => { opened = true; } };
+  try {
+    ns.dispatchEvent(new FakeEvent("input"));
+    const pin = qa("button", sec).find(b => b.textContent === "Pin on map");
+    click(pin);
+    assert.ok(opened);
+    assert.equal(previewTo, undefined);
+    wp = { ns: -23.125624, ew: 0, label: "Harbour" };
+    ns.dispatchEvent(new FakeEvent("input"));
+    assert.equal(pin.textContent, "Preview pin");
+    assert.match(pin.title, /Harbour/);
+    click(pin);
+    await tick();
+    assert.equal(goTo, undefined);
+    assert.deepStrictEqual(previewTo, { ns: wp.ns, ew: wp.ew, noPortals: true });
+    const map = qa("button", sec).find(b => b.textContent === "Map route");
+    assert.ok(map.hidden);
+    let drawn = null;
+    window.__worldMap.showRoutePreview = route => { drawn = route; return true; };
+    window.__worldMap.clearRoutePreview = () => { drawn = null; };
+    const origin = { lb: 0xa9b40001, x: 10, y: 20 };
+    const legs = [{ lb: 0xa9b40002, x: 18, y: 22, z: 24 }];
+    bot.globalRouter.preview = async (to, options) => {
+      assert.equal(options.includeOrigin, true);
+      previewTo = to;
+      return { ok: true, origin, legs };
+    };
+    click(preview);
+    await tick();
+    assert.equal(map.hidden, false);
+    click(map);
+    assert.deepStrictEqual(drawn.legs, legs);
+    assert.equal(goTo, undefined);
+    ns.dispatchEvent(new FakeEvent("input"));
+    assert.equal(drawn, null);
+    assert.ok(map.hidden);
+    wp = { ns: 295, ew: 15, label: "Vasm" };
+    assert.equal(Number(ns.value), previewTo.ns);
+    click(qa("button", sec).find(b => b.textContent === "Go"));
+    await tick();
+    assert.deepStrictEqual(goTo, previewTo, "a newer pin must not retarget Go");
+    goTo = previewTo = undefined;
+    click(pin);
+    await tick();
+    assert.match(result.textContent, /102/);
+    assert.equal(previewTo, undefined);
+    assert.equal(goTo, undefined);
+  } finally {
+    window.__worldMap = worldMap;
+  }
+  bot.goto = oldGoto;
+});
+
+await check("A newer file wins and only Save writes the selected route", async () => {
+  const sec = q('.rhud-section[data-section="nav"]');
+  const panel = q(".rhud-file", sec);
+  const rows = q(".rhud-route-list", sec);
+  const pick = qa("input", sec).find(b => b.type === "file");
+  const save = qa("button", panel).find(b => b.textContent === "Save route");
+  const cancel = qa("button", panel).find(b => b.textContent === "Cancel");
+  const name = q("input", panel);
+  const source = new TextEncoder().encode("uTank2 NAV 1.2\n1\n1\n0\n3\n4\n5\n0\n");
+  const select = (name, read = () => source.buffer) => {
+    pick.files = [{ name, size: source.length, arrayBuffer: read }];
+    pick.dispatchEvent(new FakeEvent("change"));
+  };
+  const old = window.__atlas, oldMap = window.__worldMap;
+  const oldBot = window.__bot;
+  let recording = null;
+  window.__worldMap = {
+    showRoutePreview(data) { recording = data; return true; },
+    clearRoutePreview(data) { if (!data || recording === data) recording = null; },
+  };
+  window.__bot = null;
+  const saved = [];
+  window.__atlas = {
+    listRoutes() { return saved; },
+    saveRoute(route) {
+      saved.push({ ...route, id: "new" });
+      return saved[0];
+    },
+  };
+  const before = bot.calls.filter(c => Array.isArray(c) && c[0] === "followRoute").length;
+  try {
+    let finish;
+    select("first.nav", () => new Promise(resolve => { finish = resolve; }));
+    select("chosen.nav");
+    await tick(30);
+    assert.equal(name.value, "chosen");
+    finish(source.buffer);
+    await tick(20);
+    assert.equal(name.value, "chosen");
+    click(qa("button", panel).find(b => b.textContent === "Map"));
+    await tick(320); // The refresh tick disables travel, even with a recording open.
+    assert.ok(recording?.recorded, "a file preview must work without the bot");
+    click(cancel);
+    assert.equal(recording, null);
+    assert.equal(panel.hidden, true);
+    assert.equal(saved.length, 0);
+    select("chosen.nav");
+    await tick(20);
+    assert.equal(panel.hidden, false);
+    name.value = "East path";
+    click(save);
+    click(save);
+    await tick(20);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].name, "East path");
+    assert.equal(panel.hidden, true);
+    assert.ok(rows.textContent.includes("East path"));
+    assert.equal(bot.calls.filter(c => Array.isArray(c) && c[0] === "followRoute").length, before);
+  } finally {
+    window.__atlas = old;
+    window.__worldMap = oldMap;
+    window.__bot = oldBot;
+    click(qa("button", sec).find(b => b.textContent === "Refresh routes"));
+    await tick();
+  }
 });
 
 await check("AI: the director panel (rynth/ai/ui.js) mounts INSIDE the section", async () => {

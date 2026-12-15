@@ -10,6 +10,7 @@
 
 import * as THREE_DEFAULT from "three";
 import { installCsmShaderPatch } from "../materials.js";
+import { addHighCubeBands, addStowedContainer, refreshCargoBounds } from "./container_panels.js";
 import {
   GeomAcc,
   makeLinearPalette,
@@ -19,7 +20,6 @@ import {
 } from "./deployable_models.js";
 import {
   PORT_WCID,
-  PORT_CONTAINER_WCID,
   ISO_CONTAINERS,
   PORT_CONTAINER_LIVERIES,
   PORT_LIVERY_KEYS,
@@ -39,6 +39,10 @@ export const manifest = Object.freeze({
 });
 
 const HALF_PI = Math.PI * 0.5;
+function hasCoolingUnit(item, spec) {
+  return Boolean(item.reefer) || spec.isoGroup === "22R1" || spec.isoGroup === "45R1";
+}
+
 const HC_SCALE_Z = ISO_CONTAINERS[4000022].extH / ISO_CONTAINERS[4000021].extH; // 2.896 / 2.591
 
 function clamp(v, lo, hi) {
@@ -97,7 +101,7 @@ export function buildCompactIsoContainer(three, containerMeta = {}, options = {}
   const meta = containerMeta && typeof containerMeta === "object" ? containerMeta : { kind: containerMeta };
   const spec = resolvePortContainerSpec(meta.wcid ?? meta.kind ?? meta.containerKind ?? meta.sizeFt ?? "40ft");
   const liveryHex = resolvePortLiveryHex(meta.livery ?? meta.liveryId ?? meta.liveryKey ?? 0);
-  const isReefer = Boolean(meta.reefer);
+  const isReefer = hasCoolingUnit(meta, spec);
 
   const pal = makeLinearPalette(t, {
     body: liveryHex,
@@ -123,26 +127,14 @@ export function buildCompactIsoContainer(three, containerMeta = {}, options = {}
   // Core corrugated box shell (inset slightly so ribs & castings read cleanly)
   const ribCol = cShade(pal.body, 0.88);
   const railCol = cShade(pal.body, 0.78);
-  acc.box(0, 0, H * 0.5, hw - 0.025, hl - 0.025, H * 0.5 - 0.015, pal.body, cShade(pal.body, 0.84));
-
-  // Side vertical corrugation ribs (authentic shipping container texture under sun/CSM)
-  const ribCount = spec.sizeFt === 20 ? 12 : 24;
-  const ribSpanY = L - 0.52;
-  for (let i = 0; i < ribCount; i++) {
-    const ry = -ribSpanY * 0.5 + ((i + 0.5) / ribCount) * ribSpanY;
-    acc.box(-hw + 0.012, ry, H * 0.5, 0.012, 0.065, H * 0.5 - 0.16, ribCol, cShade(ribCol, 0.84));
-    acc.box(+hw - 0.012, ry, H * 0.5, 0.012, 0.065, H * 0.5 - 0.16, ribCol, cShade(ribCol, 0.84));
-  }
-  // Roof transverse corrugation ribs
-  const roofRibs = spec.sizeFt === 20 ? 8 : 16;
-  for (let i = 0; i < roofRibs; i++) {
-    const ry = -ribSpanY * 0.5 + ((i + 0.5) / roofRibs) * ribSpanY;
-    acc.box(0, ry, H - 0.008, hw - 0.12, 0.06, 0.008, ribCol, ribCol);
-  }
+  addStowedContainer(acc, spec, {
+    wallCount: spec.sizeFt === 20 ? 12 : 24, roofCount: spec.sizeFt === 20 ? 8 : 16,
+    upper: pal.body, lower: cShade(pal.body, 0.84), ribTop: ribCol, ribBase: cShade(ribCol, 0.84),
+  });
   // Top & bottom side rails + 4 corner posts
   for (const sx of [-1, 1]) {
-    acc.box(sx * (hw - 0.05), 0, 0.075, 0.05, hl - 0.14, 0.075, railCol, cShade(railCol, 0.8));
-    acc.box(sx * (hw - 0.045), 0, H - 0.045, 0.045, hl - 0.14, 0.045, railCol, cShade(railCol, 0.85));
+    acc.box(sx * (hw - 0.05), 0, 0.075, 0.05, hl - 0.15, 0.075, railCol, cShade(railCol, 0.8));
+    acc.box(sx * (hw - 0.045), 0, H - 0.045, 0.045, hl - 0.15, 0.045, railCol, cShade(railCol, 0.85));
     for (const sy of [-1, 1]) {
       acc.box(sx * (hw - 0.075), sy * (hl - 0.075), H * 0.5, 0.075, 0.075, H * 0.5 - 0.118, railCol, cShade(railCol, 0.82));
     }
@@ -178,13 +170,8 @@ export function buildCompactIsoContainer(three, containerMeta = {}, options = {}
   }
 
   // 40HC yellow/black corner hazard chevrons
-  if (spec.wcid === PORT_CONTAINER_WCID.IsoContainer40HC) {
-    for (const sx of [-1, 1]) {
-      for (const sy of [-1, 1]) {
-        acc.box(sx * (hw - 0.045), sy * (hl - 0.08), H - 0.16, 0.045, 0.08, 0.07, pal.chevronYellow, pal.chevronYellow);
-        acc.box(sx * (hw - 0.045), sy * (hl - 0.08), H - 0.30, 0.045, 0.08, 0.07, pal.chevronBlack, pal.chevronBlack);
-      }
-    }
+  if (spec.isoType === "1AAA") {
+    addHighCubeBands(acc, spec, pal.chevronYellow, pal.chevronBlack);
   }
 
   // Optional Reefer Refrigeration Unit bulkhead at +Y front wall
@@ -241,23 +228,13 @@ function buildInstancedBodyGeom(t, sizeFt) {
   const railTop = [0.80, 0.80, 0.80];
   const railBot = [0.66, 0.66, 0.66];
 
-  acc.box(0, 0, H * 0.5, hw - 0.025, hl - 0.025, H * 0.5 - 0.015, panelTop, panelBot);
-
-  const ribCount = sizeFt === 20 ? 12 : 24;
-  const ribSpanY = L - 0.52;
-  for (let i = 0; i < ribCount; i++) {
-    const ry = -ribSpanY * 0.5 + ((i + 0.5) / ribCount) * ribSpanY;
-    acc.box(-hw + 0.012, ry, H * 0.5, 0.012, 0.068, H * 0.5 - 0.16, ribTop, ribBot);
-    acc.box(+hw - 0.012, ry, H * 0.5, 0.012, 0.068, H * 0.5 - 0.16, ribTop, ribBot);
-  }
-  const roofRibs = sizeFt === 20 ? 8 : 14;
-  for (let i = 0; i < roofRibs; i++) {
-    const ry = -ribSpanY * 0.5 + ((i + 0.5) / roofRibs) * ribSpanY;
-    acc.box(0, ry, H - 0.008, hw - 0.12, 0.06, 0.008, ribTop, ribTop);
-  }
+  addStowedContainer(acc, spec, {
+    wallCount: sizeFt === 20 ? 12 : 24, roofCount: sizeFt === 20 ? 8 : 14,
+    upper: panelTop, lower: panelBot, ribTop, ribBase: ribBot,
+  });
   for (const sx of [-1, 1]) {
-    acc.box(sx * (hw - 0.05), 0, 0.075, 0.05, hl - 0.14, 0.075, railTop, railBot);
-    acc.box(sx * (hw - 0.045), 0, H - 0.045, 0.045, hl - 0.14, 0.045, railTop, railBot);
+    acc.box(sx * (hw - 0.05), 0, 0.075, 0.05, hl - 0.15, 0.075, railTop, railBot);
+    acc.box(sx * (hw - 0.045), 0, H - 0.045, 0.045, hl - 0.15, 0.045, railTop, railBot);
     for (const sy of [-1, 1]) {
       acc.box(sx * (hw - 0.075), sy * (hl - 0.075), H * 0.5, 0.075, 0.075, H * 0.5 - 0.118, railTop, railBot);
     }
@@ -312,17 +289,9 @@ function buildInstancedHardwareGeom(t, sizeFt) {
 
 function build40HcChevronGeom(t) {
   const spec = ISO_CONTAINERS[4000022];
-  const hw = spec.extW * 0.5;
-  const hl = spec.extL * 0.5;
-  const H = spec.extH;
   const pal = makeLinearPalette(t, { yellow: 0xf4b20c, black: 0x16181b });
   const acc = new GeomAcc(3);
-  for (const sx of [-1, 1]) {
-    for (const sy of [-1, 1]) {
-      acc.box(sx * (hw - 0.042), sy * (hl - 0.08), H - 0.16, 0.046, 0.084, 0.072, pal.yellow, pal.yellow);
-      acc.box(sx * (hw - 0.042), sy * (hl - 0.08), H - 0.30, 0.046, 0.084, 0.072, pal.black, pal.black);
-    }
-  }
+  addHighCubeBands(acc, spec, pal.yellow, pal.black);
   return acc.toBufferGeometry(t);
 }
 
@@ -368,7 +337,6 @@ export function createContainerStackPool(three, options = {}) {
     mesh.name = name;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
-    mesh.frustumCulled = false;
     if (withInstanceColor) {
       mesh.setColorAt(0, new t.Color(0xffffff));
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
@@ -420,7 +388,7 @@ export function createContainerStackPool(three, options = {}) {
       wcid: spec.wcid,
       kind: spec.kind,
       sizeFt: spec.sizeFt,
-      is40Hc: spec.wcid === PORT_CONTAINER_WCID.IsoContainer40HC,
+      is40Hc: spec.isoType === "1AAA",
       extL: spec.extL,
       extH: spec.extH,
       x: rx,
@@ -431,7 +399,7 @@ export function createContainerStackPool(three, options = {}) {
       lz,
       heading,
       liveryHex,
-      reefer: Boolean(e.reefer),
+      reefer: hasCoolingUnit(e, spec),
     };
   }
 
@@ -496,6 +464,7 @@ export function createContainerStackPool(three, options = {}) {
     reeferMesh.count = iRf;
 
     for (const m of [body20Mesh, hw20Mesh, body40Mesh, hw40Mesh, chev40HcMesh, reeferMesh]) {
+      refreshCargoBounds(t, m);
       m.instanceMatrix.needsUpdate = true;
       if (m.instanceColor) m.instanceColor.needsUpdate = true;
     }
@@ -956,9 +925,17 @@ export function buildYardCrane(three, typeOrOpts = "RMG", options = {}) {
   let curWheelSpinRad = 0.0;
   let mountedCargoKey = null;
   let mountedCargo = null;
+  // Wheel matrices are local to the chassis. Travelling the rail or
+  // animating the hoist alone doesn't change a bogie's steering.
+  let drawnSteer = NaN, drawnSpin = NaN;
+  let drawnLength = NaN, drawnLock = NaN;
 
   function syncBogiesAndWheels() {
     const steer = isRtg ? clamp(curWheelSteerRad, -HALF_PI, HALF_PI) : 0.0;
+    const steering = steer !== drawnSteer;
+    if (!steering && drawnSpin === curWheelSpinRad) return;
+    drawnSpin = curWheelSpinRad;
+    drawnSteer = steer;
     const wheelZ = isRtg ? 0.85 : 0.42;
     const bogieZ = isRtg ? 0.85 : 0.42;
     const dualOffsets = isRtg ? [-0.52, +0.52] : [-0.72, +0.72]; // RTG: side-by-side along Y; RMG: tandem along X
@@ -969,11 +946,13 @@ export function buildYardCrane(three, typeOrOpts = "RMG", options = {}) {
     let wIdx = 0;
     for (let b = 0; b < 4; b++) {
       const [bx, by] = bogiePositions[b];
-      _e.set(0, 0, -steer);
-      _q.setFromEuler(_e);
-      _p.set(bx, by, bogieZ);
-      _m.compose(_p, _q, _s);
-      bogiesInst.setMatrixAt(b, _m);
+      if (steering) {
+        _e.set(0, 0, -steer);
+        _q.setFromEuler(_e);
+        _p.set(bx, by, bogieZ);
+        _m.compose(_p, _q, _s);
+        bogiesInst.setMatrixAt(b, _m);
+      }
 
       for (let d = 0; d < 2; d++) {
         const off = dualOffsets[d];
@@ -992,7 +971,7 @@ export function buildYardCrane(three, typeOrOpts = "RMG", options = {}) {
         wheelsInst.setMatrixAt(wIdx++, _m);
       }
     }
-    bogiesInst.instanceMatrix.needsUpdate = true;
+    if (steering) bogiesInst.instanceMatrix.needsUpdate = true;
     wheelsInst.instanceMatrix.needsUpdate = true;
   }
 
@@ -1004,6 +983,9 @@ export function buildYardCrane(three, typeOrOpts = "RMG", options = {}) {
     const wireLen = Math.max(0.20, hoistTopZ - (localSpreaderZ + 0.92));
     hoistWiresMesh.scale.set(1, 1, wireLen);
 
+    if (drawnLength === curSpreaderLen && drawnLock === curTwistlockAngle) return;
+    drawnLength = curSpreaderLen;
+    drawnLock = curTwistlockAngle;
     const halfLen = clamp(curSpreaderLen, STS_CRANE_SPECS.spreaderLen20M, STS_CRANE_SPECS.spreaderLen40M) * 0.5;
     const armX = halfLen - 0.105; // places twistlock pins at exact ISO 1161 casting centers (+-2.9265 / +-5.9925)
     leftArmMesh.position.set(-armX, 0, 0);

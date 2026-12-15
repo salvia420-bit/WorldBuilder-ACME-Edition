@@ -46,6 +46,8 @@
 // out highlights.
 
 import * as THREE from "three";
+import { patchRetailLightPars } from "./light_loops.js";
+import { readSearchParam } from "./search_param.js";
 import {
   surfacePixelsToTexture,
   surfacePixelsToNormalTexture,
@@ -54,7 +56,7 @@ import {
   surfacePixelsToAoTexture,
   getAdapterMaxAnisotropy,
 } from "./adapter.js";
-import { aoMapIntensityValue, materialBakeEnabled } from "./vfx_flags.js";
+import { aoMapIntensityValue, materialBakeEnabled, packedTexchanEnabled } from "./vfx_flags.js";
 import { getQuality } from "./quality.js";
 import { memberMaterialOf } from "./batched_material_variant.js";
 import { SuiteAssetSource, loadTexchanManifest } from "./suite_assets.js";
@@ -113,7 +115,7 @@ import { transcodeXu7WithNra, warmTextureWorker } from "./xu7_textures.js";
 // texchan fetches of the production cache are admitted by one visibility-
 // ordered queue (scene3d/tex_upgrade_queue.js), injected into the sources.
 import { texUpgradeQueueEnabled, getTexUpgradeQueue } from "./tex_upgrade_queue.js";
-// Task 4 (2026-08-05): release the CPU-side copy after upload. Default OFF —
+// Task 4 (2026-08-05): release recoverable CPU copies after upload.
 // see `texture_release.js` for the preconditions that gate the flag.
 import { armCpuRelease } from "./texture_release.js";
 import { PLANE } from "./surface_planes.js";
@@ -882,7 +884,7 @@ export function readDepthBiasConsolidatedFlag() {
   if (_depthBiasConsolidatedOverride !== null) return _depthBiasConsolidatedOverride;
   try {
     if (typeof window !== "undefined" && window.location) {
-      const v = new URLSearchParams(window.location.search).get("depthBiasConsolidated");
+      const v = readSearchParam(window.location.search, "depthBiasConsolidated");
       if (v === "on" || v === "1" || v === "true") return true;
       if (v === "off" || v === "false" || v === "0") return false;
     }
@@ -1865,11 +1867,19 @@ varying float vSkirtHeight;`
         `#include <map_fragment>
 {
   if (uNearRvtEnabled > 0.5) {
-    vec2 _rvtUv = fract((vCsmWorldPos.xz - uNearRvtParams.xy) * uNearRvtParams.w);
-    vec4 _rvtSample = texture2D(tNearRvt, _rvtUv);
-    float _h = vSkirtHeight;
-    float _skirt = 1.0 - smoothstep(0.0, 0.55, max(0.0, _h));
-    diffuseColor.rgb = mix(diffuseColor.rgb, _rvtSample.rgb, _skirt * 0.7);
+    // The tile camera looks down -Y with up = -Z. Its top row has
+    // the smallest world Z. Anchor the fade to the eye, so it stays
+    // continuous when the grid snaps. At 47 m a sample is still inside
+    // the 64 m half-width even with the full 16 m offset from centre.
+    vec2 _tile = (vCsmWorldPos.xz - uNearRvtParams.xy) * uNearRvtParams.w;
+    vec2 _rvtUv = vec2(_tile.x, 1.0 - _tile.y);
+    vec2 _offset = vCsmWorldPos.xz - cameraPosition.xz;
+    float _valid = 1.0 - smoothstep(32.0 * 32.0, 47.0 * 47.0, dot(_offset, _offset));
+    float _skirt = 1.0 - smoothstep(0.0, 0.55, max(0.0, vSkirtHeight));
+    // Uncovered texels have zero alpha. Keep their contribution zero
+    // after bilinear filtering, including at streaming boundaries.
+    vec4 _ground = texture2D(tNearRvt, _rvtUv);
+    diffuseColor.rgb += (_ground.rgb - diffuseColor.rgb * _ground.a) * (_valid * _skirt * 0.7);
   }
   if (uWetness > 0.0) {
     float _wetFactor = uWetness * smoothstep(0.2, 0.7, vNormal.y);
@@ -2842,23 +2852,10 @@ export const installMicroSurfaceEnhancement = applyMicroSurfaceEnhancement;
 
 // === "Retail light response" combined patch — R2.B + L3 (2026-05-29) ===
 //
-// One `onBeforeCompile` patch behind ONE flag (`?lightClamp=retail`) that
-// applies BOTH retail point/spot-light fidelity changes, so there is no
-// competing second onBeforeCompile chain (per the waves-2 doc's R2.B
-// fold-in coordination rule):
-//   - L3 (waves-2): point/spot LINEAR distance falloff. Retail
-//     `attenuation = clamp(1 - dist/range, 0, 1)` (acclient.c:454615,
-//     guarded by `if (dist < range)`), vs three's physical inverse-square
-//     (LIGHT_DECAY = 2.0). `range` = the three `distance` cutoff, which L2
-//     already scaled by static_light_factor 1.3 in lighting.js. Redefines
-//     `getDistanceAttenuation` (lives in <lights_pars_begin>) to the AC law.
-//   - R2.B (2026-05-28): per-RGB light-color clamp in the direct-lighting
-//     accumulation (acclient.c:454616-454627).
-//
-// Parse `?lightClamp=retail` from the page URL. Default OFF (anything
-// other than the literal "retail", or the flag absent, returns false →
-// the standard THREE PBR lighting accumulation is untouched and the
-// emitted shader string is byte-identical to the shipped baseline).
+// The shared light chunk supplies linear falloff and a hue-preserving
+// highlight limit for point and spot lights, including plain actor rigs.
+// MaterialCache surfaces also receive the diffuse wrap and BRDF clamp.
+// Both are on by default. `off` and `physical` keep three's stock response.
 //
 // IMPORTANT (scope): callers read this flag by invoking THIS helper
 // directly at the consumption site (the install-decision point inside
@@ -3674,7 +3671,7 @@ export function dilateRgbaTexture(data, width, height, alphaThreshold = 128) {
 export function readParticleUnlitFlag() {
   try {
     if (typeof window === "undefined" || !window.location) return true;
-    const v = new URLSearchParams(window.location.search).get("particleUnlit");
+    const v = readSearchParam(window.location.search, "particleUnlit");
     if (typeof v !== "string") return true;
     const lv = v.toLowerCase();
     return !(lv === "off" || lv === "0" || lv === "false");
@@ -3736,12 +3733,8 @@ const FLAT_DIFFUSE_CATEGORIES = Object.freeze({
 // the light-uniform layout. So our cap is against the *attenuated*
 // color: the per-light diffuse/specular delta is capped at the light's
 // current (attenuated, intensity-scaled) color rather than its base
-// color. The VISIBLE behavior — colored lights retain tone instead of
-// blowing to white — matches retail's intent; the exact engage threshold
-// differs (ours engages when the BRDF*dotNL gain pushes a channel past
-// the attenuated light color, retail's when coeff>1). This is the best
-// safe per-light reachable surgery without re-authoring three's light
-// uniforms; flagged off by default so the standard PBR path is unchanged.
+// color. patchRetailLightPars limits this input before the BRDF, which
+// keeps a high-intensity coloured source from washing the surface white.
 //
 // We also expose `uLightColorClamp` (default 1.0) so an A/B can fade the
 // effect in the shader without recompiling the material (0.0 = stock
@@ -3762,42 +3755,9 @@ function _installLightClampShaderPatch(material) {
   _chainBeforeCompile(material, (shader) => {
     shader.uniforms.uLightColorClamp = { value: 1.0 };
 
-    // === L3 (waves-2, 2026-05-29) — AC LINEAR point/spot falloff =========
-    // Retail `calc_point_light` (acclient.c:454605-454615) uses a LINEAR
-    // distance attenuation `clamp(1 - dist/range, 0, 1)` (guarded by
-    // `if (dist < range)`), where `range = falloff * static_light_factor`
-    // (the 1.3× L2 already baked into three's `distance`/cutoffDistance).
-    // three's `getDistanceAttenuation` (defined inside <lights_pars_begin>)
-    // is physical inverse-square (Frostbite eq.26). We expand that chunk and
-    // replace the stock function body with the AC linear law. We keep three's
-    // exact signature so every call site (getPointLightInfo / getSpotLightInfo)
-    // is unchanged. When `cutoffDistance <= 0` (infinite-reach light) we fall
-    // back to the stock inverse-square so unbounded lights still behave.
-    // Skipped harmlessly if the chunk text ever changes shape (split/join
-    // no-ops, leaving the stock function intact).
-    const stockParsBegin = THREE.ShaderChunk.lights_pars_begin;
-    const stockAttenFn =
-      "float getDistanceAttenuation( const in float lightDistance, const in float cutoffDistance, const in float decayExponent ) {\n\n" +
-      "\t// based upon Frostbite 3 Moving to Physically-based Rendering\n" +
-      "\t// page 32, equation 26: E[window1]\n" +
-      "\t// https://seblagarde.files.wordpress.com/2015/07/course_notes_moving_frostbite_to_pbr_v32.pdf\n" +
-      "\tfloat distanceFalloff = 1.0 / max( pow( lightDistance, decayExponent ), 0.01 );\n\n" +
-      "\tif ( cutoffDistance > 0.0 ) {\n\n" +
-      "\t\tdistanceFalloff *= pow2( saturate( 1.0 - pow4( lightDistance / cutoffDistance ) ) );\n\n" +
-      "\t}\n\n" +
-      "\treturn distanceFalloff;\n\n" +
-      "}";
-    const acLinearAttenFn =
-      "float getDistanceAttenuation( const in float lightDistance, const in float cutoffDistance, const in float decayExponent ) {\n" +
-      "\t// L3 (waves-2): AC linear falloff clamp(1 - dist/range, 0, 1).\n" +
-      "\t// acclient.c:454615. range = cutoffDistance (= AC falloff * 1.3).\n" +
-      "\tif ( cutoffDistance > 0.0 ) {\n" +
-      "\t\treturn saturate( 1.0 - lightDistance / cutoffDistance );\n" +
-      "\t}\n" +
-      "\t// Infinite-reach light (cutoffDistance == 0): keep physical falloff.\n" +
-      "\treturn 1.0 / max( pow( lightDistance, decayExponent ), 0.01 );\n" +
-      "}";
-    const patchedParsBegin = stockParsBegin.split(stockAttenFn).join(acLinearAttenFn);
+    // The main renderer already patched the chunk at boot. Standalone
+    // material compilers can also reach this path before index.js runs.
+    const patchedParsBegin = patchRetailLightPars(THREE.ShaderChunk.lights_pars_begin);
     shader.fragmentShader = shader.fragmentShader.replace(
       "#include <lights_pars_begin>",
       patchedParsBegin,
@@ -4366,9 +4326,6 @@ export function _reinstallClonePom(clone, base, opts) {
   clone.onBeforeCompile = prev;
   _chainBeforeCompile(clone, function clonePomGate(shader, renderer) {
     if (this && this.userData && this.userData.pomEnabled) {
-      if (this.userData.__staticBiased && typeof window !== "undefined" && window.__interiorBatch) {
-        return;
-      }
       pomHook.call(this, shader, renderer);
     }
   });
@@ -4559,9 +4516,9 @@ export class MaterialCache {
     // `materialBakeEnabled()` (`?material=off` escape). The wasm namespace is
     // threaded in for the by-key suite fetch; the SuiteAssetSource + manifest
     // are built lazily on first gated use. Normal stays runtime-generated
-    // (byte-identical to the bake); only roughness is sourced from the sidecar.
-    // aoMap is baked-and-ready but deferred (needs a uv2 the geometry lacks).
+    // (byte-identical to the bake). Baked AO and roughness share the main UV.
     this.materialBakeEnabled = materialBakeEnabled();
+    this.packTexchan = packedTexchanEnabled();
     this._texchanWasm = opts.wasmExports || null;
     this._texchanSource = null;
     this._texchanManifest = null;
@@ -5053,10 +5010,9 @@ export class MaterialCache {
     // into clones (`:2501`), and a clone SHOULD inherit the DID — it samples the
     // same surface.
     mat.userData = { ...(mat.userData || {}), surfaceDid: did >>> 0 };
-    // Task 4 (2026-08-05) — arm the CPU-copy release. Inert unless
-    // `?texFreeCpu=on`, and see that module's header for the preconditions:
-    // turning it on before the atlas stages through `surface_planes.js` will
-    // silently UNBATCH statics. Armed HERE because this is the one place that
+    // Task 4 (2026-08-05) — arm the CPU-copy release. The post-upload
+    // hook checks the available sources before releasing any plane.
+    // Armed HERE because this is the one place that
     // has both the DID and all three planes, and because arming the albedo
     // without the DID would produce a texture that cannot be refilled.
     //
@@ -5072,7 +5028,11 @@ export class MaterialCache {
     if (normalTex) this.normalTextures.set(did, normalTex);
     if (heightTex) this.heightTextures.set(did, heightTex);
     this.materials.set(did, mat);
-    const bytes = estimateMatEntryBytes(tex, normalTex, heightTex);
+    let bytes = estimateMatEntryBytes(tex, normalTex, heightTex);
+    // A warm texchan lookup attaches before this entry exists. Charge its
+    // owned textures here just as the asynchronous path does on arrival.
+    const sidecars = this._texchanTextures.get(did);
+    if (sidecars) for (const t of sidecars) bytes += estimateTextureBytes(t);
     const prev = this._matLru.get(did);
     if (prev !== undefined) this._matLruBytes -= prev;
     this._matLru.delete(did);
@@ -5167,6 +5127,7 @@ export class MaterialCache {
 
     // 1. Remove from all resident maps FIRST so `_isTextureHeldByResident` only
     //    sees OTHER still-resident / leased DIDs.
+    const fullMap = this.materials.get(d)?.map;
     takeMat(this.materials);
     takeTex(this.textures);
     takeTex(this.normalTextures);
@@ -5215,7 +5176,10 @@ export class MaterialCache {
       const rsFull = this._fullTierDids.get(d);
       if (rsFull !== undefined) {
         this._fullTierDids.delete(d);
-        try { unregisterFullTierMirror(rsFull); } catch (_) { /* fail-soft */ }
+        // Static batches may still own this map after it leaves this cache.
+        if (fullMap) {
+          try { unregisterFullTierMirror(rsFull, { texture: fullMap, keepRestore: true }); } catch (_) { /* fail-soft */ }
+        }
       }
     }
 
@@ -6338,7 +6302,7 @@ export class MaterialCache {
       if (!t) return;
       // 2026-08-03 identity guard (the sibling pattern at `_maybeUpgradeToBc7` /
       // `_maybeSetupSurfaceAnimation`): an evict+re-install across the fetch
-      // would otherwise attach two fresh GPU textures to a dead material.
+      // would otherwise attach new GPU textures to a dead material.
       if (this.materials.get(key) !== mat) return;
       this._applyRough(mat, t, key);
       this._reseatVariantsForDid(key);
@@ -6353,20 +6317,24 @@ export class MaterialCache {
     if (!tc) return;
     let touched = false;
     let bytes = 0;
+    // Both scalar maps use linear data, uv0, repeated trilinear sampling
+    // and the same anisotropy. Share one allocation, upload and mip chain.
+    let packed = null;
     if (tc.roughness) {
-      const rtex = surfacePixelsToRoughnessTexture(tc.roughness, tc.width, tc.height);
+      const rtex = surfacePixelsToRoughnessTexture(tc.roughness, tc.width, tc.height, this.packTexchan ? tc.ao : null);
       if (rtex) { mat.roughnessMap = rtex; touched = true; bytes += this._trackTexchanTexture(did, rtex); }
+      if (rtex?.userData?.__hbAoRoughness) packed = rtex;
     }
     // F1 — baked cavity AO. r184 lets aoMap use the main "uv" (channel 0); reads
-    // .r (RedFormat). Conservative intensity so the darkening stays subtle (AO
+    // .r (RG8 or R8). Conservative intensity so the darkening stays subtle (AO
     // can only darken, never chrome). Look-polish owed to a 1070 eye-test.
     if (tc.ao) {
-      const atex = surfacePixelsToAoTexture(tc.ao, tc.width, tc.height);
+      const atex = packed || surfacePixelsToAoTexture(tc.ao, tc.width, tc.height);
       if (atex) {
         mat.aoMap = atex;
         mat.aoMapIntensity = aoMapIntensityValue();
         touched = true;
-        bytes += this._trackTexchanTexture(did, atex);
+        if (!packed) bytes += this._trackTexchanTexture(did, atex);
       }
     }
     if (!touched) return;
@@ -7865,39 +7833,19 @@ export class MaterialCache {
       mat.emissiveMap = tex;
       if (hdSwapNeedsUpdate(old, tex)) mat.needsUpdate = true;
     }
-    for (const m of [
-      this.frontSideMaterials,
-      this.floorBiasMaterials,
-      this.staticBiasMaterials,
-      this.cellBakedMaterials,
-    ]) {
-      const clone = m && m.get(d);
-      if (!clone) continue;
+    this._visitAlbedoVariants(d, (clone) => {
       if (clone.map === old) {
         clone.map = tex;
+        if (!mat.userData?.__texFullPending && clone.userData?.__texFullPending) {
+          delete clone.userData.__texFullPending;
+        }
         if (hdSwapNeedsUpdate(old, tex)) clone.needsUpdate = true;
       }
       if (clone.emissiveMap === old) {
         clone.emissiveMap = tex;
         if (hdSwapNeedsUpdate(old, tex)) clone.needsUpdate = true;
       }
-    }
-    // VFX component variants are keyed by a composite `(did|setKey|configKey)`
-    // string rather than the bare DID, so they have to be scanned. Dormant
-    // (size 0) unless a frag/MECH-B component built one for this surface.
-    if (this.vfxVariants && typeof this.vfxVariants.values === "function") {
-      for (const v of this.vfxVariants.values()) {
-        if (!v) continue;
-        if (v.map === old) {
-          v.map = tex;
-          if (hdSwapNeedsUpdate(old, tex)) v.needsUpdate = true;
-        }
-        if (v.emissiveMap === old) {
-          v.emissiveMap = tex;
-          if (hdSwapNeedsUpdate(old, tex)) v.needsUpdate = true;
-        }
-      }
-    }
+    });
     // Re-point cache ownership + rebalance the `?matBudgetMB` accounting
     // before freeing: `textures` is what `dispose()` walks at teardown and
     // `_matLru` is what the budget enforcer reads. BC7 is always SMALLER
@@ -8046,7 +7994,7 @@ export class MaterialCache {
     this._maybeSetupSurfaceAnimation(d, mat, map);
     if ((tierBits & 0x2) !== 0) {
       this._upgradeCompressedFull(d, mat, rs).catch(() => {
-        /* fail-soft: the surface keeps its preview */
+        if (mat.userData?.__texFullPending) this._keepPreview(d, mat, rs);
       });
     }
     return mat;
@@ -8139,15 +8087,43 @@ export class MaterialCache {
     return null;
   }
 
+  _visitAlbedoVariants(d, visit) {
+    for (const map of [
+      this.frontSideMaterials, this.floorBiasMaterials, this.staticBiasMaterials,
+      this.cellBakedMaterials, this.particleUnlitMaterials,
+    ]) {
+      const variant = map?.get(d);
+      if (variant) visit(variant);
+    }
+    // Preview objects (and null fallback maps) can be shared across DIDs.
+    // Only the upgraded surface owns this swap.
+    if (this.vfxVariants?.size) {
+      const prefix = `${d >>> 0}|`;
+      for (const [key, v] of this.vfxVariants) {
+        if (v && typeof key === "string" && key.startsWith(prefix)) visit(v);
+      }
+    }
+  }
+
+  _keepPreview(d, mat, rs) {
+    if (mat.userData) delete mat.userData.__texFullPending;
+    if (this.materials.get(d) !== mat) return false;
+    this._visitAlbedoVariants(d, (v) => {
+      if (v.map === mat.map && v.userData?.__texFullPending) delete v.userData.__texFullPending;
+    });
+    // Pending atlas members must be released even on a failed download.
+    try { atlasRefeed(rs); } catch (_) { /* keep the preview visible */ }
+    return false;
+  }
+
   async _upgradeCompressedFull(did, mat, rs) {
     const d = did >>> 0;
     const wantNra = this.normalMapsEnabled ? "half" : null;
     const out = await this._fetchFullTierParsed(rs, wantNra);
     const ud = mat.userData || {};
-    delete ud.__texFullPending;
     if (!out || !out.parsed) {
       _bumpBc7Stat("fullFailed");
-      return false;
+      return this._keepPreview(d, mat, rs);
     }
     // Evicted/replaced while in flight: drop the result (the new material
     // has its own ask).
@@ -8173,10 +8149,7 @@ export class MaterialCache {
       } else {
         // Keep the cutout-preserving PVW texture rather than replacing a
         // wildflower/foliage ClipMap cutout with an opaque xu7 quad.
-        try {
-          atlasRefeed(rs);
-        } catch (_) { /* producer seam is fail-soft */ }
-        return false;
+        return this._keepPreview(d, mat, rs);
       }
     }
 
@@ -8191,8 +8164,11 @@ export class MaterialCache {
       colorSpace: old && old.colorSpace ? old.colorSpace : undefined,
       anisotropy: getAdapterMaxAnisotropy(),
     });
+    // The clip-preserving fallback above can itself be asynchronous.
+    // Only clear the marker when the chosen texture is ready to install.
+    delete ud.__texFullPending;
     mat.map = tex;
-    mat.needsUpdate = true;
+    if (hdSwapNeedsUpdate(old, tex)) mat.needsUpdate = true;
     ud.__bc7 = true;
     ud.__bc7RsId = rs;
     // dispose:false — `old` is the retained preview object (`_pvwTexByDid`),
@@ -8205,9 +8181,12 @@ export class MaterialCache {
     // lets go too. Arm the release seam with a source-keyed way back (the
     // very fetch+transcode that produced these bytes) and track the DID for
     // the pressure ladder's demote rung.
-    registerFullTierMirror(rs, tex, () =>
-      this._fetchFullTierParsed(rs, null).then((o) => (o ? o.parsed : null)),
-    );
+    // If the xu7 upgrade lost a cutout, restoring from that same rejected
+    // payload would turn the leaves opaque after a context loss.
+    const restore = usedTwin
+      ? () => bc7Source()?.hbc7Fallback?.(rs)
+      : () => this._fetchFullTierParsed(rs, null).then(o => o?.parsed ?? null);
+    registerFullTierMirror(rs, tex, restore);
     this._fullTierDids || (this._fullTierDids = new Map());
     this._fullTierDids.delete(d); // re-insert = youngest (Map keeps order)
     this._fullTierDids.set(d, rs);
@@ -8321,7 +8300,8 @@ export class MaterialCache {
           htex.wrapT = ntex.wrapT;
           this.heightTextures.set(d, htex);
           _heightTexByMaterial.set(mat, htex);
-          try { armCpuRelease(htex, PLANE.HEIGHT, d); } catch (_) {}
+          // Worker relief comes from the upgraded albedo, outside the DAT
+          // memo. Keep its staging bytes for late pool admits and restores.
           this._addMatEntryBytes(d, estimateTextureBytes(htex));
         }
       }
@@ -8386,7 +8366,7 @@ export class MaterialCache {
       }
 
       this.normalTextures.set(d, ntex);
-      try { armCpuRelease(ntex, PLANE.NORMAL, d); } catch (_) {}
+      // The worker normal has the same staging lifetime as its height map.
       this._addMatEntryBytes(d, estimateTextureBytes(ntex));
       if (oldNormal && oldNormal !== ntex && !isFlatNormalPlaceholder(oldNormal) && !this._isTextureHeldByResident(oldNormal)) {
         try { oldNormal.dispose?.(); } catch (_) {}
@@ -8417,7 +8397,7 @@ export class MaterialCache {
     const old = mat.map;
     pvw.needsUpdate = true; // GPU handle may have been released — re-upload
     mat.map = pvw;
-    mat.needsUpdate = true;
+    if (hdSwapNeedsUpdate(old, pvw)) mat.needsUpdate = true;
     delete ud.__bc7;
     this._repointAlbedoForDid(d, mat, old); // disposes the full texture
     if (rs) {
@@ -8428,7 +8408,7 @@ export class MaterialCache {
       // any rehydrate registration standing against it) must go with it: a
       // restore pass that re-supplied a disposed texture would decode for
       // nothing and count a phantom success.
-      try { unregisterFullTierMirror(rs); } catch (_) { /* fail-soft */ }
+      try { unregisterFullTierMirror(rs, { texture: old }); } catch (_) { /* fail-soft */ }
     }
     if (this._fullTierDids) this._fullTierDids.delete(d);
     _bumpBc7Stat("demotions");

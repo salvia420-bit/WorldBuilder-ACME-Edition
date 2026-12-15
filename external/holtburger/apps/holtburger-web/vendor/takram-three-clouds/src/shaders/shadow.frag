@@ -120,7 +120,11 @@ vec4 marchClouds(
   if (sampleCount == 0) {
     return vec4(maxRayDistance, 0.0, 0.0, 0.0);
   }
-  float frontDepth = min(weightedDistanceSum / transmittanceSum, maxRayDistance);
+  // A dense first step can extinguish the ray completely (exp underflow).
+  // That sample IS the front. Avoid 0/0, including subnormal reciprocals.
+  float frontDepth = transmittanceSum > 1e-30
+    ? min(weightedDistanceSum / transmittanceSum, maxRayDistance)
+    : rayDistance;
   float meanExtinction = extinctionSum / float(sampleCount);
   return vec4(frontDepth, meanExtinction, maxOpticalDepth, maxOpticalDepthTail);
 }
@@ -163,7 +167,10 @@ void cascade(
   vec3 rayOrigin = rayNear * rayDirection + sunPosition;
   float stbn = getSTBN();
   vec4 color = marchClouds(rayOrigin, rayDirection, rayFar - rayNear, stbn, mipLevel);
-  outputColor = color;
+  // Half-float attachments. Empty columns may span up to 1e6 m at
+  // sunset and jitter can put the first sample just ahead of the ray.
+  // Keep the unquantized distance for the reprojection below.
+  outputColor = vec4(clamp(color.x, 0.0, 65504.0), color.yzw);
 
   // Velocity for temporal resolution.
   #ifdef TEMPORAL_PASS
@@ -173,7 +180,7 @@ void cascade(
   prevClip /= prevClip.w;
   vec2 prevUv = prevClip.xy * 0.5 + 0.5;
   vec2 velocity = (vUv - prevUv) * resolution;
-  outputDepthVelocity = vec3(color.x, velocity);
+  outputDepthVelocity = vec3(outputColor.x, clamp(velocity, -65504.0, 65504.0));
   #else // TEMPORAL_PASS
   outputDepthVelocity = vec3(0.0);
   #endif // TEMPORAL_PASS

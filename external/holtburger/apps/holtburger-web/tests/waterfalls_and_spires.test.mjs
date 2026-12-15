@@ -27,6 +27,8 @@ import { dirname, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { checkTerrainFinalColour } from "../harness/lib/terrain_final_colour.mjs";
+import { _terrainGlslForTest } from "../scene3d/terrain.js";
+import { FAR_FRAGMENT_GLSL } from "../scene3d/far_terrain.js";
 import { PRESETS as QUALITY_PRESETS, getQuality } from "../scene3d/quality.js";
 import {
   _resetVfxFlags,
@@ -60,6 +62,7 @@ import {
   MARAE_DAM_CLEARANCE_MAX_Z,
   loadWaterfallSites,
   classifyWaterfallSite,
+  fitWaterfallAnchors,
   activeWaterfallSitesNear,
   buildWaterfallCurtainData,
   buildPlungeMistData,
@@ -139,11 +142,29 @@ function setSearch(search) {
 console.log("\n-- 1. Fix 4A: Slope-aware terrain & far-terrain waterfall shading --");
 {
   const terrainSrc = readFileSync(resolvePath(ROOT, "scene3d/terrain.js"), "utf8");
-  const farSrc = readFileSync(resolvePath(ROOT, "scene3d/far_terrain.js"), "utf8");
+  // Absorption and distant reflections live in shared GLSL. Check both
+  // the call sites and the functions in the assembled fragment programs.
+  const near = _terrainGlslForTest().fragment;
 
   check(
     "terrain.js final fragColor line passes checkTerrainFinalColour byte-lock",
     checkTerrainFinalColour(terrainSrc).ok,
+  );
+  const alphaMarker = "#ifdef HB_TERRAIN_WATER_PASS\n  fragColor.a = waterMarker;\n#endif";
+  check(
+    "only the optional water mask may follow the final colour write",
+    terrainSrc.includes(alphaMarker) &&
+      checkTerrainFinalColour(terrainSrc.replace(alphaMarker, "")).ok &&
+      !checkTerrainFinalColour(terrainSrc.replace(alphaMarker, "fragColor.a = waterMarker;")).ok &&
+      !checkTerrainFinalColour(terrainSrc.replace(alphaMarker, alphaMarker.replace(".a =", ".r ="))).ok &&
+      !checkTerrainFinalColour(terrainSrc.replace(alphaMarker, alphaMarker.replace("waterMarker", "0.0"))).ok,
+  );
+  check(
+    "a level water triangle beside a drop gets no downhill UV shift or streaks",
+    terrainSrc.includes("vec3 waterFace = cross(dFdx(vAcPos), dFdy(vAcPos));") &&
+      terrainSrc.includes("bool levelWater = cellTouchesWater &&") &&
+      terrainSrc.includes("dot(waterFace.xy, waterFace.xy) < 0.015 * dot(waterFace, waterFace)") &&
+      terrainSrc.includes("waterGeomN = levelWater ? vec3(0.0, 0.0, 1.0) : normalize(vAcNormal)"),
   );
   check(
     "terrain.js computes waterfallSlope = smoothstep(0.12, 0.45, 1.0 - clamp(waterGeomN.z, ...))",
@@ -157,7 +178,16 @@ console.log("\n-- 1. Fix 4A: Slope-aware terrain & far-terrain waterfall shading
   check(
     "terrain_water_flow.js adds striated vertical whitewater ribbons in WATER_FOAM_APPLY_GLSL",
     WATER_FOAM_APPLY_GLSL.includes("effFoamWaterW = clamp(waterW + slimeCascadeW, 0.0, 1.0)") &&
-      WATER_FOAM_APPLY_GLSL.includes("(dot(gpFoam, fAxis) - vWorldPos.y - length(waterOffA))"),
+      WATER_FOAM_APPLY_GLSL.includes("vec2 pA = gpFoam - waterOffA;") &&
+      WATER_FOAM_APPLY_GLSL.includes("vec2 pB = gpFoam - waterOffB;") &&
+      WATER_FOAM_APPLY_GLSL.includes("vec2 band = vec2(1.95, 0.21);") &&
+      WATER_FOAM_APPLY_GLSL.includes("mix(ribB, ribA, waterPhaseW)") &&
+      !WATER_FOAM_APPLY_GLSL.includes("- vWorldPos.y"),
+  );
+  check(
+    "steep whitewater attenuates both the specular boost and foam coverage",
+    terrainSrc.includes("waterfallSlope * mix(1.0, 0.07, steepFall)") &&
+      WATER_FOAM_APPLY_GLSL.includes("mix(0.92, 0.55, steepFall)"),
   );
   check(
     "terrain.js blends wN toward geomN and attenuates grazing mirror Fresnel by 0.72 * waterfallSlope",
@@ -166,7 +196,9 @@ console.log("\n-- 1. Fix 4A: Slope-aware terrain & far-terrain waterfall shading
   );
   check(
     "terrain.js attenuates Beer-Lambert depth darkening by (1.0 - 0.85 * waterfallSlope)",
-    terrainSrc.includes("(1.0 - 0.85 * waterfallSlope)"),
+    near.includes("result = terrainWaterBody(result, waterW, waterDepthProxy, swampWaterW, waterfallSlope)") &&
+      /float optDepth = [^;]*\(1\.0 - 0\.85 \* waterfallSlope\)/.test(near) &&
+      near.includes("exp(-optDepth * sigma)"),
   );
   check(
     "terrain.js promotes Marae Lassel steep code-23 (SeaSlime) cascades & suppresses cliff rock overwrite",
@@ -174,10 +206,11 @@ console.log("\n-- 1. Fix 4A: Slope-aware terrain & far-terrain waterfall shading
       terrainSrc.includes("(1.0 - waterW) * (1.0 - slimeCascadeW)"),
   );
   check(
-    "far_terrain.js renders bright whitewater foam & attenuates fresW on steep distant falls",
-    farSrc.includes("farWaterfallSlope") &&
-      farSrc.includes("(1.0 - 0.72 * farWaterfallSlope)") &&
-      farSrc.includes("farCascade"),
+    "far_terrain.js renders bright whitewater foam and attenuates Fresnel on steep distant falls",
+    FAR_FRAGMENT_GLSL.includes("mix(albedo, farFoamCol, farWaterfallSlope * waterW") &&
+      FAR_FRAGMENT_GLSL.includes("terrainWaterLight(viewAc, farGeomN, farWaterfallSlope,") &&
+      /float fres = [^;]*\(1\.0 - 0\.72 \* slope\)/.test(FAR_FRAGMENT_GLSL) &&
+      FAR_FRAGMENT_GLSL.includes("lit += (sheen + farCascade) * waterW"),
   );
 }
 
@@ -247,6 +280,28 @@ console.log("\n-- 2. Fix 4B: Site-driven 1,800 m 3D waterfall curtains, mist & b
 
   // Verify 1,800 m engagement + 1,980 m hysteresis at Nanto Blue Ghost Falls (0xE43D).
   const nanto = byLb.get("0XE43D")[0];
+  // Two independent tiers recorded at Blue Ghost Falls. Never stretch the
+  // upper waterfall over the intervening hillside to reach the lower pool.
+  const spouts = [
+    { x: 43828.3, y: 11893.2, z: 136.4 }, { x: 43817, y: 11884.7, z: 125.5 },
+    { x: 43854, y: 11771.3, z: 92.6 }, { x: 43845.2, y: 11770.1, z: 90 },
+  ];
+  const pools = [
+    { x: 43818.3, y: 11877.6, z: 119.6 }, { x: 43854.1, y: 11755.5, z: 70 },
+    { x: 43843.6, y: 11754.9, z: 70 },
+  ];
+  const paired = fitWaterfallAnchors(nanto, spouts, pools);
+  check("Nanto spouts connect only to the lower local pool",
+    paired && Math.abs(paired.dropM - 22.6) < 0.01 && paired.widthM < 20 && paired.flowDir[1] < -0.99);
+  const curtain = buildWaterfallCurtainData(paired);
+  check("the lower curtain neither crosses the upper pool nor the bank",
+    curtain.positions.every((v, i) => i % 3 === 0 ? v > 43835 && v < 43865 :
+      i % 3 === 1 ? v < 11775 && v > 11750 : v <= 93 && v >= 69));
+  check("a partial load cannot connect distant tiers",
+    !fitWaterfallAnchors(nanto, spouts.slice(0, 2), pools) && !fitWaterfallAnchors(nanto, spouts, []));
+  check("anchor fitting leaves the catalog intact", nanto.rawLipZ === 120 && nanto.foot[2] === 70);
+  check("pool order cannot change the selected Nanto tier",
+    fitWaterfallAnchors(nanto, [...spouts].reverse(), [...pools].reverse()).dropM === paired.dropM);
   check("WATERFALL_ENGAGE_M === 1800 & WATERFALL_DROP_M === 1980", WATERFALL_ENGAGE_M === 1800 && WATERFALL_DROP_M === 1980);
   const eyeAt1650 = { x: nanto.lip[0] - 1650, y: nanto.lip[1], z: nanto.lip[2] };
   const eyeAt1900 = { x: nanto.lip[0] - 1900, y: nanto.lip[1], z: nanto.lip[2] };

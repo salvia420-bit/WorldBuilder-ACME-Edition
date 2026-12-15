@@ -104,6 +104,54 @@ async function run() {
     check("5. every mapped look exists", missingLook.length === 0, missingLook.join(","));
     const used = new Set(Object.values(PLAY_SCRIPT).map((id) => vfx.burstLookForPlayScript(id)));
     check("5. families get distinct looks", used.size >= 30, `${used.size} looks in use`);
+
+    // Run the no-table path with a deterministic clock. Let each cue expire
+    // so a later colour reuses the very same pooled material.
+    const group = window.liveScene3d.entitiesGroup = new THREE.Group();
+    const targetGuid = 1234;
+    window.liveScene3d.entityManager.entityMap.set(targetGuid, { root: new THREE.Group() });
+    const clock = globalThis.performance, raf = globalThis.requestAnimationFrame;
+    let now = 100, tick;
+    const colors = {
+      Red: 0xff4444, Orange: 0xff9933, Yellow: 0xffee44, Green: 0x66ee66, Blue: 0x6688ff,
+      Purple: 0xbb66ff, Grey: 0xa6a6a6, White: 0xeeeeee, Black: 0x76628e, Void: 0x9466dd,
+    };
+    const miscolored = [], wrongMotion = [], wrongShape = [], materials = new Set();
+    let cues = 0;
+    try {
+      globalThis.performance = { now: () => now };
+      globalThis.requestAnimationFrame = (callback) => { tick = callback; return 1; };
+      for (const [name, scriptId] of Object.entries(PLAY_SCRIPT)) {
+        const match = /^(Shield|Attrib|Skill|Enchant)(Up|Down)(\w+)$/.exec(name);
+        if (!match) continue;
+        const [, family, dir, hue] = match;
+        vfx.__test.onPlayEffect({ detail: { targetGuid, scriptId, speed: 1 } });
+        const mesh = group.children[0];
+        const shape = family === "Shield" ? 1 : family === "Skill" ? 2 : 0;
+        const mat = mesh?.material;
+        if (group.children.length !== 1 || mat?.userData.__burstFx?.shape !== shape ||
+            mat.side !== (shape === 1 ? THREE.DoubleSide : THREE.FrontSide) ||
+            mat.blending !== THREE.AdditiveBlending || mat.depthWrite || !mat.forceSinglePass) {
+          wrongShape.push(name);
+        }
+        if (mat?.color.getHex() !== colors[hue] || mat.opacity !== 1) miscolored.push(name);
+        materials.add(mat);
+        const start = mesh?.scale.x;
+        now += 100; tick?.();
+        if (!(dir === "Up" ? mesh?.scale.x > start : mesh?.scale.x < start)) wrongMotion.push(name);
+        now += 1000; tick?.();
+        cues++;
+      }
+    } finally {
+      globalThis.performance = clock;
+      globalThis.requestAnimationFrame = raf;
+    }
+    check("6. 56 status cues match their wire colours across pool reuse",
+      cues === 56 && !miscolored.length, miscolored.join(","));
+    check("6. rising and falling stats stay distinct in motion", !wrongMotion.length, wrongMotion.join(","));
+    check("6. shape and single-pass state survive pool reuse", !wrongShape.length, wrongShape.join(","));
+    check("6. exactly three pooled materials and no lingering meshes",
+      materials.size === 3 && group.children.length === 0 && vfx.__test.activeBurstCount() === 0);
   } else if (vfx) {
     check("5. burstLookForPlayScript exported", false);
   }

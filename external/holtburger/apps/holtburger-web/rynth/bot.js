@@ -238,6 +238,7 @@ export async function createGrindBot(sessionHandle, config = {}) {
     globalRouter = new gr.GlobalRouter(host, {
       endpoint: config.nav.endpoint,
       onPlan,
+      previewExit: (pose) => gcMod.previewIndoorExit({ host, fetchEnvCells: config.nav.fetchEnvCells }, pose),
       ...(Number.isFinite(config.nav.requestTimeoutMs) ? { requestTimeoutMs: config.nav.requestTimeoutMs } : {}),
     });
     composeGoto = gcMod.composeGoto;
@@ -313,7 +314,7 @@ export async function createGrindBot(sessionHandle, config = {}) {
       return r;
     } finally {
       composeActive = false;
-      if (wasRunning) kernel.start();
+      if (wasRunning && !vtStopped) kernel.start();
       const m = bot.mission;
       bot.mission = null;
       if (m) bot.lastMission = { ...m, endedAt: Date.now(), result: r ? { ok: r.ok === true, state: r.state ?? null, coverage: r.coverage ?? null } : null };
@@ -381,7 +382,7 @@ export async function createGrindBot(sessionHandle, config = {}) {
       return r;
     } finally {
       composeActive = false;
-      if (wasRunning) kernel.start();
+      if (wasRunning && !vtStopped) kernel.start();
       const m = bot.mission;
       bot.mission = null;
       if (m) bot.lastMission = { ...m, endedAt: Date.now(), result: r ? { ok: r.ok === true, state: r.state ?? null, coverage: "indoor" } : null };
@@ -518,7 +519,7 @@ export async function createGrindBot(sessionHandle, config = {}) {
       }
     } finally {
       followBusy = false;
-      if (wasRunning) kernel.start();
+      if (wasRunning && !vtStopped) kernel.start();
       const m = bot.mission;
       bot.mission = null;
       if (m) bot.lastMission = { ...m, endedAt: Date.now(), result: { ok: result.ok, state: result.state, coverage: null } };
@@ -674,7 +675,7 @@ export async function createGrindBot(sessionHandle, config = {}) {
             // over) — that mover captured its own wasRunning and owns the
             // restore now; restoring here too would race it (05 C1's
             // two-writer class), so yield silently.
-            if (composeActive || followBusy || (globalRouter && globalRouter.busy)) return;
+            if (vtStopped || composeActive || followBusy || (globalRouter && globalRouter.busy)) return;
             // Tolerant of kernel.js's operator-hold latch (prior-agent change):
             // start() returning false just means the operator/pause authority
             // wins — log it, never loop/retry.

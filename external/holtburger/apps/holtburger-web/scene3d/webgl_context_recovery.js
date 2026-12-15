@@ -122,6 +122,20 @@ export function installWebglContextRecovery({
   // `webglcontextrestored` for the same loss cannot start a second pass.
   let restoredEpoch = -1;
   let rehydrating = false;
+  const status = canvas.parentElement?.querySelector?.("#graphics-recovery");
+  const label = status?.querySelector("span");
+  const progress = status?.querySelector("progress");
+  function showStatus(message, total = 0) {
+    if (!label || !progress) return;
+    label.textContent = message;
+    if (total) {
+      progress.max = total;
+      progress.value = 0;
+    } else {
+      progress.removeAttribute("value");
+    }
+    status.hidden = false;
+  }
   // Set by the devtools-helper block below (no-op when `window` is absent, e.g.
   // under node). A restore builds a NEW context, so the cached
   // WEBGL_lose_context handle has to be re-taken on the way out of recovery or
@@ -148,8 +162,13 @@ export function installWebglContextRecovery({
     lostAtMs = (typeof performance !== "undefined" && performance.now)
       ? performance.now() : 0;
     lossCount++;
+    rehydrating = false;
     const live = getLiveScene3d?.();
-    if (live) live.__webglContextLost = true;
+    if (live) {
+      live.__webglContextLost = true;
+      if (live.__webglRehydrating) live.__webglRehydrating = false;
+    }
+    showStatus("Waiting for the graphics device");
     record("lost", { count: lossCount });
     try { onPause?.(); } catch (e2) {
       // eslint-disable-next-line no-console
@@ -266,6 +285,7 @@ export function installWebglContextRecovery({
     // missing. The cost is a stalled restore; the alternative is a black one.
     rehydrating = true;
     if (live) live.__webglRehydrating = true;
+    showStatus("Reloading world textures", pending);
     record("restored", { downMs, count: lossCount, rehydratePending: pending });
     rehydrateReleasedTextures({
       reason: `context-restore #${myEpoch}`,
@@ -273,6 +293,12 @@ export function installWebglContextRecovery({
       // A second loss while we are decoding: abandon rather than finish work
       // for a GL context that is already gone again.
       isStale: () => lossCount !== myEpoch,
+      onProgress: (checked, total) => {
+        if (progress && lossCount === myEpoch) {
+          progress.max = total;
+          progress.value = checked;
+        }
+      },
     })
       .catch((e) => {
         // rehydrateReleasedTextures is documented never to throw; if it does,
@@ -282,8 +308,6 @@ export function installWebglContextRecovery({
         return { failed: -1, rehydrated: 0, aborted: false };
       })
       .then((sum) => {
-        rehydrating = false;
-        if (live) live.__webglRehydrating = false;
         if (lossCount !== myEpoch) {
           // Superseded. The newer loss already paused the pump (or is about
           // to); resuming here would race it back on with a dead context.
@@ -295,6 +319,8 @@ export function installWebglContextRecovery({
           record("rehydrate-superseded", { epoch: myEpoch, count: lossCount });
           return;
         }
+        rehydrating = false;
+        if (live) live.__webglRehydrating = false;
         record("rehydrated", {
           count: lossCount,
           ok: sum?.rehydrated ?? 0,
@@ -306,9 +332,19 @@ export function installWebglContextRecovery({
   }
 
   function _resume() {
+    const epoch = lossCount;
+    showStatus("Preparing the scene");
     try { onResume?.(); } catch (e2) {
       // eslint-disable-next-line no-console
       console.warn("[webgl-recovery] onResume threw:", e2);
+    }
+    if (status) {
+      // Dismiss on the next paint, after onResume schedules the frame.
+      // Never hide a more recent loss if it arrived between frames.
+      const dismiss = () => { if (epoch === lossCount) status.hidden = true; };
+      const view = canvas.ownerDocument?.defaultView;
+      if (view?.requestAnimationFrame) view.requestAnimationFrame(dismiss);
+      else dismiss();
     }
   }
 

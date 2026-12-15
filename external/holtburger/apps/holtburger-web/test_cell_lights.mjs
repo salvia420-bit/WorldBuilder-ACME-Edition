@@ -447,6 +447,57 @@ function freshWorld({ pointCount = 4, viewerLight = false } = {}) {
   );
 }
 
+// 10. Entity lights on an attachment inherit the physical carrier's room.
+// Ember's held effect spawns in cell 0. After a teleport its root can still
+// be visible while the parent rig has been culled by the cell gate.
+{
+  const w = freshWorld({ pointCount: 1 });
+  const child = { root: new THREE.Group(), _spawnCellId: 0, _attachedParentGuid: 0x80001234 };
+  const ember = { root: new THREE.Group(), _spawnCellId: ROOM_A };
+  const entityMap = new Map([[child._attachedParentGuid, ember]]);
+  w.scene3d.entityManager = { entityMap };
+  const held = makeLamp("held", 1, 0, 0);
+  held.userData.__ownerInst = child;
+  w.scene.add(ember.root);
+  ember.root.add(child.root);
+  child.root.add(held);
+  w.scene3d.activeLights.push(held, makeLamp("local", 3, 0, 0, ROOM_A));
+  const step = () => capActiveLightsByDistance(w.scene3d, w.session);
+  step();
+  check("10a: cell-zero attachment takes carrier's room and nearest slot",
+    held.userData.__cellId === ROOM_A && w.pool.selPoint[0] === held);
+  ember._wireCellId = ROOM_C;
+  ember._culledByCell = true;
+  step();
+  check("10b: carrier crossing parks the selected slot immediately",
+    held.userData.__cellId === ROOM_C && w.scene3d._cellLightsStats.dirty);
+  step();
+  check("10c: an available local light fills the released slot",
+    selectedNames(w.pool).join() === "local");
+  ember._culledByCell = false;
+  child._spawnCellId = ROOM_A;
+  w.setRenderSet([ROOM_A, ROOM_B]);
+  step();
+  check("10d: old pickup room never overrides the carrier's live room",
+    selectedNames(w.pool).join() === "local");
+  w.setRenderSet([ROOM_C]);
+  step();
+  check("10e: carrier's room becoming visible restores the light",
+    w.pool.selPoint[0] === held);
+  entityMap.clear();
+  step();
+  check("10f: missing carrier cannot leak a stale light", w.scene3d._cellLightsStats.dirty);
+  entityMap.set(child._attachedParentGuid, child);
+  step();
+  check("10g: a malformed mount cycle terminates and stays dark", !w.pool.selPoint.includes(held));
+  child._attachedParentGuid = null;
+  child._wireCellId = 0x01210002;
+  w.setRenderSet([]);
+  step();
+  check("10h: detaching outdoors clears the inherited stamp",
+    held.userData.__cellId === undefined && w.pool.selPoint[0] === held);
+}
+
 // ---- summary --------------------------------------------------------
 console.log("=========================");
 console.log(`cell-lights test: ${passed} passed, ${failed} failed`);

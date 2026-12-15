@@ -156,6 +156,47 @@ impl Default for ModelGate {
     }
 }
 
+impl ModelGate {
+    /// Quick conservative rejection before collecting faces, UV fits or edge
+    /// adjacency. Supply every vertex in the same space used by the builder.
+    /// Excluded polygons can only shrink that bounding box. The sidedness
+    /// denominator includes even excluded polygons, just as in `build`.
+    pub fn may_pass(
+        &self,
+        polygons: &HashMap<u16, Polygon>,
+        positions: impl IntoIterator<Item = [f32; 3]>,
+    ) -> bool {
+        if self.min_bbox_extent_m > 0.0 {
+            let mut lo = [f32::MAX; 3];
+            let mut hi = [f32::MIN; 3];
+            let reaches_min = positions.into_iter().any(|p| {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                    if hi[k] - lo[k] >= self.min_bbox_extent_m {
+                        return true;
+                    }
+                }
+                false
+            });
+            if !reaches_min {
+                return false;
+            }
+        }
+        let mut total = 0;
+        let mut double = 0;
+        for p in polygons.values().filter(|p| p.vertex_ids.len() >= 3) {
+            total += 1;
+            double += usize::from(p.sides_type == SIDES_CULL_NONE);
+        }
+        double_sided_fraction(double, total) <= self.max_double_sided_frac
+    }
+}
+
+fn double_sided_fraction(double: usize, total: usize) -> f32 {
+    if total == 0 { 0.0 } else { double as f32 / total as f32 }
+}
+
 #[inline]
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -287,11 +328,28 @@ fn solve_affine(st: &[[f32; 2]], w: &[f32]) -> Option<[f32; 3]> {
     Some(out)
 }
 
+// Only an interior edge shared by exactly two faces can emit rails. Keep
+// the pair inline and stop storing IDs once an edge is non-manifold.
+enum EdgeFaces {
+    Boundary(u16),
+    Pair([u16; 2]),
+    NonManifold,
+}
+
+impl EdgeFaces {
+    fn add(&mut self, pid: u16) {
+        *self = match *self {
+            Self::Boundary(first) => Self::Pair([first, pid]),
+            _ => Self::NonManifold,
+        };
+    }
+}
+
 /// Everything OP1 needs about a model, built once and reused for every edge.
 pub struct ModelTopology {
     faces: HashMap<u16, FaceRec>,
     /// `(min_vid, max_vid) -> polygon ids sharing it`.
-    edges: HashMap<(u16, u16), Vec<u16>>,
+    edges: HashMap<(u16, u16), EdgeFaces>,
     /// Vertices touched by an excluded polygon; any edge using one is skipped.
     pinned: HashSet<u16>,
     /// Resolved positions for every vertex referenced by an included polygon,
@@ -321,11 +379,15 @@ impl ModelTopology {
         vertex_uv: &dyn Fn(i16, usize) -> Option<[f32; 2]>,
     ) -> Self {
         let portals: HashSet<u16> = portal_poly_ids.iter().copied().collect();
-        let mut faces: HashMap<u16, FaceRec> = HashMap::new();
-        let mut edges: HashMap<(u16, u16), Vec<u16>> = HashMap::new();
+        let mut faces = HashMap::with_capacity(polygons.len());
+        let mut edges: HashMap<(u16, u16), EdgeFaces> = HashMap::with_capacity(2 * polygons.len());
         let mut pinned: HashSet<u16> = HashSet::new();
-        let mut verts: HashMap<u16, [f32; 3]> = HashMap::new();
-        let mut lens: Vec<f32> = Vec::new();
+        let mut verts = HashMap::with_capacity(polygons.len());
+        let mut lens = Vec::with_capacity(3 * polygons.len());
+        let mut ring = Vec::new();
+        let mut st = Vec::new();
+        let mut us = Vec::new();
+        let mut vs = Vec::new();
         let mut lo = [f32::MAX; 3];
         let mut hi = [f32::MIN; 3];
         let mut area_sum = 0.0f32;
@@ -360,7 +422,7 @@ impl ModelTopology {
                 continue;
             }
 
-            let mut ring: Vec<[f32; 3]> = Vec::with_capacity(poly.vertex_ids.len());
+            ring.clear();
             let mut ok = true;
             for &raw in &poly.vertex_ids {
                 match if raw < 0 { None } else { vertex_pos(raw) } {
@@ -412,9 +474,9 @@ impl ModelTopology {
                 None => continue,
             };
 
-            let mut st: Vec<[f32; 2]> = Vec::with_capacity(ring.len());
-            let mut us: Vec<f32> = Vec::with_capacity(ring.len());
-            let mut vs: Vec<f32> = Vec::with_capacity(ring.len());
+            st.clear();
+            us.clear();
+            vs.clear();
             let mut uv_min = [f32::MAX; 2];
             let mut uv_max = [f32::MIN; 2];
             for (i, p) in ring.iter().enumerate() {
@@ -464,10 +526,11 @@ impl ModelTopology {
                     continue;
                 }
                 let (a, b) = (a as u16, b as u16);
-                edges.entry((a.min(b), a.max(b))).or_default().push(pid);
-                if let (Some(pa), Some(pb)) = (vertex_pos(a as i16), vertex_pos(b as i16)) {
-                    lens.push(dot(sub(pb, pa), sub(pb, pa)).sqrt());
-                }
+                edges.entry((a.min(b), a.max(b)))
+                    .and_modify(|edge| edge.add(pid))
+                    .or_insert(EdgeFaces::Boundary(pid));
+                let delta = sub(ring[(i + 1) % ring.len()], ring[i]);
+                lens.push(dot(delta, delta).sqrt());
             }
         }
 
@@ -487,7 +550,7 @@ impl ModelTopology {
             median_edge_m,
             bbox_extent_m,
             total_area_m2: area_sum,
-            double_sided_frac: if total == 0 { 0.0 } else { dbl as f32 / total as f32 },
+            double_sided_frac: double_sided_fraction(dbl, total),
         }
     }
 
@@ -524,12 +587,7 @@ impl ModelTopology {
         keys.sort_unstable();
 
         for key in keys {
-            let pids = &self.edges[&key];
-            // Manifold interior edges only. A boundary edge (1 face) has no
-            // dihedral; >2 is non-manifold and its "outward" is undefined.
-            if pids.len() != 2 {
-                continue;
-            }
+            let EdgeFaces::Pair(pids) = &self.edges[&key] else { continue };
             if self.pinned.contains(&key.0) || self.pinned.contains(&key.1) {
                 continue;
             }
@@ -652,10 +710,7 @@ impl ModelTopology {
         keys.sort_unstable();
 
         for key in keys {
-            let pids = &self.edges[&key];
-            if pids.len() != 2 {
-                continue;
-            }
+            let EdgeFaces::Pair(pids) = &self.edges[&key] else { continue };
             if self.pinned.contains(&key.0) || self.pinned.contains(&key.1) {
                 continue;
             }
@@ -925,6 +980,43 @@ mod tests {
             polys.insert(i as u16, poly(ring.to_vec(), 0, 0));
         }
         (polys, v)
+    }
+
+    #[test]
+    fn early_gate_uses_render_space_and_includes_boundary_values() {
+        let gate = ModelGate::default();
+        let (mut polys, v) = cube(1.8);
+        assert!(!gate.may_pass(&polys, v.iter().copied()));
+        // This same part reaches the threshold when turned 45 degrees.
+        let rotated: Vec<_> = v.iter().map(|&[x, y, z]| {
+            let c = std::f32::consts::FRAC_1_SQRT_2;
+            [(x - y) * c, (x + y) * c, z]
+        }).collect();
+        assert!(gate.may_pass(&polys, rotated.iter().copied()));
+        assert!(topo_for(&polys, &rotated).passes_gate(&gate));
+
+        let limit = [[0.0; 3], [gate.min_bbox_extent_m, 0.0, 0.0]];
+        for id in 6..8 {
+            polys.insert(id, poly(vec![0, 1, 2], SIDES_CULL_NONE, 0));
+        }
+        // Two of eight double-sided faces are allowed. Short rings do not count.
+        polys.insert(8, poly(vec![0, 1], SIDES_CULL_NONE, 0));
+        assert!(gate.may_pass(&polys, limit));
+        polys.insert(9, poly(vec![0, 1, 2], SIDES_CULL_NONE, 0));
+        assert!(!gate.may_pass(&polys, limit));
+    }
+
+    #[test]
+    fn edges_with_more_than_two_faces_stay_non_manifold() {
+        let (mut polys, v) = split_wall(0, 1);
+        let cfg = RemodelConfig::default();
+        let triangle = poly(vec![3, 2, 0], 0, 0);
+        for pid in 2..5 {
+            polys.insert(pid, triangle.clone());
+            let t = topo_for(&polys, &v);
+            assert!(matches!(t.edges[&(2, 3)], EdgeFaces::NonManifold));
+            assert_eq!(t.emit_material_rails(&cfg, &mut |_, _, _, _| {}), 0);
+        }
     }
 
     #[test]

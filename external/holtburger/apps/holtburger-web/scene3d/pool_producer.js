@@ -178,6 +178,19 @@ export function initPoolWorld({ THREE, group, groups, layers, renderer = null, n
     stager: uploads,
     preSizeBc7Nra: true,
     csmState,
+    layersInUse(page, placements) {
+      // A full page can turn down thousands of surfaces between evictions.
+      // Only scan again when an owner could have gone away.
+      const version = registry.layerReleaseVersion + (controller?.stats.feedsAbandoned || 0)
+        + _world.stats.planErrors;
+      if (version === page.checkedRelease) return null;
+      const used = registry.residentLayers(page.classKey);
+      controller?.collectPendingLayers(page.classKey, used);
+      // These admissions have not even reached buildTilePlan yet.
+      for (const p of placements) if (p.__classKey === page.classKey) used.add(p.layer);
+      page.checkedRelease = version;
+      return used;
+    },
   });
   const registry = initDrawPools({
     THREE,
@@ -322,7 +335,7 @@ export function addSingletonsToPools(nodes, scene3d, opts = {}) {
     // the SAME way (tile_plan.js:157) — resolved here only because a member's
     // LAYER is part of its plan row and the layer comes from its class page.
     const classKey = classKeyOf({ ...rec, domain, castShadow: cast, receiveShadow: recv });
-    const admit = w.classMats.admit(classKey, mat, { ...rec, castShadow: cast, receiveShadow: recv });
+    const admit = w.classMats.admit(classKey, mat, { ...rec, castShadow: cast, receiveShadow: recv }, placements);
     if (!admit.ok) {
       // Counted in `classMats.stats.refused[reason]`; RENDERED by the legacy
       // producer. `needsResample` is the D2 residue and is expected to be the
@@ -362,6 +375,7 @@ export function addSingletonsToPools(nodes, scene3d, opts = {}) {
       castShadow: cast,
       receiveShadow: recv,
       __contentKey: contentKey,
+      __classKey: classKey,
       __node: n,
     });
   }
@@ -406,9 +420,25 @@ export function addSingletonsToPools(nodes, scene3d, opts = {}) {
     },
   };
 
+  // Keep each temporary wall until its replacement actually draws. A
+  // queued feed may still be waiting on its texture, or be abandoned.
+  const onCommit = domain === "ec" && opts.__poolReoffer ? () => {
+    for (const p of placements) {
+      const node = p.__node;
+      if (node.parent) node.parent.remove(node);
+      if (p.cellId != null) opts.onCellRehomed?.(p.cellId >>> 0);
+    }
+  } : null;
   if (w.controller) {
     // Stage B: the feed becomes a RESUMABLE W3 (or W1) item under the P4 budget.
-    if (!w.controller.onPlanReady(plan, geometrySource, { urgent: opts.urgent === true })) {
+    // A sealed-to-sealed teleport can enter a previously vacated tile with
+    // the outdoor grid frozen. It stays EMPTY for the entire visit. This
+    // room still has a live owner, even in the first PVS pass before the
+    // sealed flag settles. Do not reopen the tile for old outdoor work.
+    const viewer = scene3d?._viewerCell >>> 0;
+    const viewedInterior = domain === "ec" && (viewer & 0xffff) >= 0x100
+      && (viewer >>> 16) === (lbKey >>> 16);
+    if (!w.controller.onPlanReady(plan, geometrySource, { urgent: opts.urgent === true, onCommit, viewedInterior })) {
       // REFUSED — the grid emptied this tile while the LB was baking (2026-10-23
       // review). Every caller drops whatever it does not get back from the
       // legacy path, so a refused plan returned as "pooled" would vanish; it
@@ -422,6 +452,7 @@ export function addSingletonsToPools(nodes, scene3d, opts = {}) {
   } else {
     // Stage A: feed on the caller's cadence (legal without ?frameWork).
     w.registry.feedTile(plan, geometrySource);
+    onCommit?.();
   }
   w.stats.plans += 1;
   w.stats.pooled += placements.length;
@@ -541,6 +572,7 @@ function _holdOut(node, scene3d, opts, mat, reason) {
     node,
     scene3d,
     opts,
+    buildGen: opts?.domain === "ec" ? scene3d?.envCellBuildGen?.get(opts.lbKey >>> 0) : undefined,
     reason,
     pvwMap: mat?.map || null,
     hadCutout: _holdoutHasCutout(mat),
@@ -911,13 +943,23 @@ function _isHoldoutStale(h) {
     const s3d = h.scene3d
       || (typeof window !== "undefined" && (window.liveScene3d || window.__scene3d))
       || null;
-    if (s3d?.cellContainers3d instanceof Map && cellId != null) {
-      if (!s3d.cellContainers3d.has(cellId)) return true;
+    // A pending build can still be under the temporary compile group.
+    const lb = h.opts.lbKey >>> 0;
+    if (h.buildGen !== undefined) {
+      if (s3d?.envCellBuildGen?.get(lb) !== h.buildGen) return true;
+      if (s3d.envCellBuildInFlight?.has(lb)) return false;
     }
-    let cur = h.node.parent;
-    while (cur && cur.parent) cur = cur.parent;
-    if (s3d?.cellsGroup && cur !== s3d.cellsGroup) return true;
-    return false;
+    // cellsGroup sits under worldRoot and Scene in-game. Check membership
+    // along the path, including the registered cell's identity on rebuild.
+    const registered = s3d?.cellContainers3d;
+    const checkCell = registered instanceof Map && cellId != null;
+    const container = checkCell ? registered.get(cellId >>> 0) : null;
+    let foundCell = !checkCell;
+    for (let cur = h.node.parent; cur; cur = cur.parent) {
+      if (cur === container) foundCell = true;
+      if (cur === s3d?.cellsGroup) return !foundCell;
+    }
+    return !!s3d?.cellsGroup || !foundCell;
   }
   return false;
 }
@@ -1036,8 +1078,11 @@ export function poolAtlasRefeed(rsId) {
       }
       const pt = new Set(passthrough);
       for (const n of g.nodes) {
-        if (pt.has(n)) {
-          if (isEcGroup && n.parent && n.userData && n.userData.__poolCellPos) {
+        if (isEcGroup) {
+          // Accepted cells detach in onCommit. Until then the cell parent
+          // supplies their transform (the plan has already copied it).
+          if (!pt.has(n)) rehomed += 1;
+          if (n.parent && n.userData?.__poolCellPos) {
             n.position.set(0, 0, 0);
             n.quaternion.identity();
             n.scale.set(1, 1, 1);
@@ -1045,6 +1090,7 @@ export function poolAtlasRefeed(rsId) {
           }
           continue;
         }
+        if (pt.has(n)) continue;
         rehomed += 1;
         // The held-out node WAS scene-resident (it rendered as passthrough);
         // now that a pool owns its geometry it must leave the graph.

@@ -637,11 +637,12 @@ export const SHIP_SPECS = Object.freeze({
   }),
   // Camera anchor offsets (ship-local [x, y, z])
   cameraAnchors: Object.freeze({
-    chase: Object.freeze({ back: 62.0, up: 22.0, lookAhead: 12.0, fov: 62 }),
-    bridge: Object.freeze({ x: 0.0, y: -24.2, z: 15.6, fov: 72 }),
-    wingStarboard: Object.freeze({ x: 7.0, y: -25.0, z: 15.2, fov: 68 }),
-    wingPort: Object.freeze({ x: -7.0, y: -25.0, z: 15.2, fov: 68 }),
-    overhead: Object.freeze({ up: 92.0, back: 10.0, fov: 56 }),
+    chase: Object.freeze({ back: 80, up: 37, azimuth: 0.52, lookAhead: 0, fov: 62 }),
+    // Forward of the solid wheelhouse fascia, outboard of the wing consoles.
+    bridge: Object.freeze({ x: 0, y: -21.9, z: 15.85, fov: 72 }),
+    wingStarboard: Object.freeze({ x: 8.15, y: -23.55, z: 16, fov: 68 }),
+    wingPort: Object.freeze({ x: -8.15, y: -23.55, z: 16, fov: 68 }),
+    overhead: Object.freeze({ up: 136, back: 0, fov: 56 }),
   }),
 });
 
@@ -904,6 +905,10 @@ export const SHUTTLE_SPECS = Object.freeze({
   maxDrawCalls: 10,
   tractorLengthM: 5.2,
   chassisLengthM: 12.4,
+  cargoCenterY: -1.40, // cargo mount behind the tractor's pose, along chassis +Y
+  sideReachM: 4.2,
+  sideLiftSec: 9,
+  vReverseMps: 3.5,
   overallLengthM: 15.2,
   widthM: 2.55,
   deckZ: 1.32, // Exact match to TRAILER_SPECS CHASSIS_DECK_Z
@@ -921,7 +926,7 @@ export const SHUTTLE_SPECS = Object.freeze({
   slowDistM: 26.0,
   defaultShuttles: Object.freeze([
     Object.freeze({ id: "TT-1", startNode: "quay_lane_b1" }),
-    Object.freeze({ id: "TT-2", startNode: "yard_mid_w" }),
+    Object.freeze({ id: "TT-2", startNode: "yard_mid_w", heading: Math.PI }),
     Object.freeze({ id: "TT-3", startNode: "corridor_c2" }),
   ]),
 });
@@ -1424,6 +1429,9 @@ export function buildPortLayout(origin = PORT_ORIGIN) {
   }
 
   // 3. North Yard TTL (A1 & A2, localY = -88.5)
+  // An empty truck leaving the west waiting bay can cross the open
+  // marshalling apron before turning down the central spine.
+  addEdge("ramp_bot_w", "ramp_bot_mid");
   addNode("ttl_A1_mid", -90.0, -88.5, "yard_north", "ttl");
   addNode("ttl_A2_mid", +86.0, -88.5, "yard_north", "ttl");
   linkChain(["yard_n_w", "ttl_A1_mid", "yard_n_mid", "ttl_A2_mid", "yard_n_e"]);

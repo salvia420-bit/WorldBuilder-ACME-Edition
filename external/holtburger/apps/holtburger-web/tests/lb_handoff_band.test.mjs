@@ -238,7 +238,10 @@ console.log("-- B6 why the band showed: the depth numbers ----------------------
   const hFar = h / kFar, hWorld = h / kWorld;
   console.log(`    far push ${kFar.toExponential(3)} of distance → near wins above ${hFar.toFixed(0)} m; world ${kWorld.toExponential(3)} → ${hWorld.toFixed(0)} m`);
   check("far ring: the band beats the near ring below ~1.2 km of camera height", hFar > 1000 && hFar < 1400);
-  check("world tier: below ~470 m (the whole low flight band)", hWorld > 400 && hWorld < 550);
+  check("world tier yields to the 1 cm lower near mesh above ~59 m", hWorld > 55 && hWorld < 65);
+  check("at a grazing angle the cached patch has at least 15 cm/km of separation and wins depth ties",
+    (kWorld - kFar) * 1000 > 0.15 && (kWorld - kFar) * 1000 < 0.18 &&
+    /depthFunc: THREE.LessDepth/.test(SRC("scene3d/world_terrain.js")));
   check("the world vertex stage still pushes by the same twin", /gl_Position\.z \*= exp2\(-uWorldDepthBias \*/.test(WORLD_VERTEX_GLSL));
 }
 
