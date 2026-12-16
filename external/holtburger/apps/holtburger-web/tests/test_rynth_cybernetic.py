@@ -127,6 +127,40 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(report["events"]["pathChecks"], 2)
         self.assertEqual(report["movement"]["returnPercent"], 50)
 
+    def test_report_separates_stamina_rest_from_health_and_held_kits_from_spent_charges(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(1, "kit-reserve", dict(at=1)),
+                (2, "kit-exhausted", dict(at=2)),
+                (9002, "stamina-rest", dict(at=9002, outcome="superseded", change=2, elapsedMs=9000)),
+                (20902, "stamina-rest", dict(at=20902, outcome="success", change=8, elapsedMs=11900)),
+                (21002, "rest-result", dict(at=21002, outcome="success", change=1, elapsedMs=100))]
+        r = review.summarize(prior, rows, 21002)
+        self.assertEqual(r["seconds"]["staminaRest"], 20.9)
+        self.assertEqual(r["events"]["staminaRests"], 2)
+        self.assertEqual(r["events"]["staminaRestsImproved"], 1)
+        self.assertEqual(r["events"]["restStaminaChange"], 8)
+        self.assertEqual(r["events"]["restHpChange"], 1)
+        self.assertEqual(r["events"]["kitHolds"], 1)
+        self.assertEqual(r["events"]["kitTopOffHolds"], 1)
+        self.assertNotIn("kitCharges", r["events"])
+
+    def test_requested_sitting_is_separate_from_observed_sitting(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(30000, "rest-result", dict(at=30000, outcome="success", change=2, elapsedMs=30000,
+                                          requested="standing", measured=True, verifiedMs=30000)),
+                (60000, "rest-result", dict(at=60000, outcome="success", change=6, elapsedMs=30000,
+                                          requested="sitting", measured=True, verifiedMs=28000)),
+                (62000, "posture-unavailable", dict(at=62000, reason="unconfirmed")),
+                (90000, "rest-result", dict(at=90000, outcome="success", change=3, elapsedMs=30000,
+                                          requested="sitting", measured=False, verifiedMs=0))]
+        r = review.summarize(prior, rows, 90000)
+        self.assertEqual(r["seconds"]["sittingTrial"], 30)
+        self.assertEqual(r["events"]["sittingTrials"], 2)
+        self.assertEqual(r["events"]["sittingMeasured"], 1)
+        self.assertEqual(r["events"]["sittingHp"], 6)
+        self.assertEqual(r["events"]["standingHp"], 2)
+        self.assertEqual(r["events"]["postureUnavailable"], 1)
+
     def test_changed_routes_and_recovery_have_independent_receipts(self):
         prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
         rows = [(0, "comparison-start", dict(at=0, ctx="field/short")),

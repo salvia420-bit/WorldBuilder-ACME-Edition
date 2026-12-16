@@ -8,9 +8,14 @@ const cooking = 0x400000;
 // Local ACE caps a heal at five points per remaining stamina before
 // ratings. At zero a kit can lose a charge without restoring any HP.
 // A missing or incomplete vitals snapshot is not evidence of exhaustion.
-export function exhausted(stats) {
+export function staminaFraction(stats) {
   const stamina = stats?.vitals?.[VITAL.STAMINA];
-  return stamina?.max > 0 && stamina.current === 0;
+  if (Number.isFinite(stamina?.max) && stamina.max > 0 && Number.isFinite(stamina.current) &&
+      stamina.current >= 0 && stamina.current <= stamina.max) return stamina.current / stamina.max;
+}
+
+export function exhausted(stats) {
+  return staminaFraction(stats) === 0;
 }
 
 const axes = {
@@ -47,7 +52,7 @@ export function provision(c) {
   const { bot, memory, emit } = c;
   const h = bot.host;
   const requested = new Map(), assessed = new Map(), logged = new Set();
-  let nextId = 0, lastAction, pending, receipt, kitHeld = false;
+  let nextId = 0, lastAction, pending, receipt, kitHeld = false, reserving = false;
   const previousVital = {};
   const charges = new Map();
   c.supplyMessage = text => {
@@ -108,6 +113,15 @@ export function provision(c) {
     const held = new Set();
     const dry = c.variant === "adaptive" && exhausted(c.stats);
     const hp = vitals[VITAL.HEALTH];
+    // The idle top-off can use a charge at 94% health. Keep enough
+    // stamina to attempt a useful heal when the next encounter begins.
+    // Below the ordinary 60% threshold even a small heal may matter.
+    const stamina = vitals[VITAL.STAMINA]?.current;
+    const reserve = c.variant === "adaptive" && staminaFraction(c.stats) > 0 &&
+      hp?.max > 0 && hp.current >= hp.max * .60 && stamina * 5 <= hp.max * .10;
+    const topOff = reserve && hp.current < hp.max * .95 && items.some(healingKit);
+    if (topOff && !reserving) emit("kit-reserve", { hp: hp.current, max: hp.max, stamina });
+    reserving = topOff;
     const hold = dry && hp?.current > 0 && hp.current < hp.max * .60 && items.some(healingKit);
     if (hold && !kitHeld) emit("kit-exhausted", { hp: hp.current, max: hp.max });
     kitHeld = hold;
@@ -115,7 +129,7 @@ export function provision(c) {
       const { guid, wcid } = item;
       if (!guid || !wcid || item.equipMask || item.stackSize < 1) continue;
       if (healingKit(item)) {
-        if (!dry) rows.push({ guid, wcid, type: "HealthKit" });
+        if (!dry && !reserve) rows.push({ guid, wcid, type: "HealthKit" });
         continue;
       }
       if (c.variant !== "adaptive" || ![IT.FOOD, IT.MISC, cooking].includes(item.itemType) || item.attuned || item.bonded ||

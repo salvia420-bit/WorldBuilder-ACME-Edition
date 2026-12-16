@@ -7,6 +7,7 @@ import { progressHistory } from "./evidence.mjs";
 import { replayTrail } from "./trail.js";
 import { replayGrounds } from "./grounds.js";
 import { replayYields } from "./yields.js";
+import { replayProspects } from "./prospect.js";
 import { observeMarket } from "./economy.js";
 
 export function campaignFolder(root, id) {
@@ -91,6 +92,13 @@ export class Store {
       if (this.config.variant === "adaptive" && this.memory && !this.memory.yields) {
         this.memory.yields = replayYields(this.db.prepare(`SELECT type,data FROM events
           WHERE type IN ('session','xp','hunt-result','combat-yield') ORDER BY seq`).iterate());
+      }
+      if (this.config.variant === "adaptive" && this.memory?.quests?.earlyExit && !this.memory.prospects) {
+        const rows = this.db.prepare(`SELECT type, CASE WHEN type='sample'
+          THEN json_object('at',data->>'at','pose',data->'pose','hp',data->>'hp')
+          ELSE data END data FROM events
+          WHERE type IN ('sample','combat-yield','xp','session','death','arrival') ORDER BY seq`).iterate();
+        this.memory.prospects = replayProspects(rows);
       }
       if (this.config.variant === "adaptive" && this.memory?.quests?.earlyExit && !("streetPose" in this.memory)) {
         // Recover a pre-existing shop entrance from observations. A

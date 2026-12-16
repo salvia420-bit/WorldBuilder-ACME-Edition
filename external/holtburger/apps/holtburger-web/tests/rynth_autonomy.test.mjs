@@ -17,7 +17,9 @@ import { steepTerrain, fieldRoutes } from "../rynth/cybernetic/terrain.js";
 import { streetPlan } from "../rynth/cybernetic/streets.js";
 import { worldX, worldY } from "../rynth/nav_frame.js";
 import { supportsAutonomy } from "../rynth/cybernetic/store.mjs";
-import { fieldRest, fieldWithdrawal } from "../rynth/cybernetic/recovery.js";
+import { fieldRest, fieldWithdrawal, fieldFatigue } from "../rynth/cybernetic/recovery.js";
+import { choosePosture, postureStudy } from "../rynth/cybernetic/posture.js";
+import { evidence, replayProspects, destination, fieldStudy } from "../rynth/cybernetic/prospect.js";
 
 const pose = { objCellId: 0xabcd0001, x: 6, y: 12, z: 4 };
 const stats = { level: 5, vitals: { 1: { current: 50, max: 50 } }, skills: {}, attributes: {} };
@@ -34,6 +36,132 @@ function fixture() {
   const lab = laboratory(c);
   return { c, lab, memory, events, inputs };
 }
+
+test("only a timely outdoor sample can locate an older unpositioned yield", () => {
+  const row = (type, at, data) => ({ type, data: JSON.stringify({ at, ...data }) });
+  const kill = row("combat-yield", 10, { wcid: 8, gain: 1000 });
+  const landed = row("sample", 3010, { pose, hp: 5 });
+  const rows = [kill, landed, landed, kill, row("arrival", 30), landed, kill, row("session", 20), landed,
+    kill, row("death", 30, { pose }), landed, kill, row("sample", 6011, { pose, hp: 10 }),
+    kill, row("sample", 2500, { pose: { ...pose, objCellId: 0xabc00100 }, hp: 10 }), landed,
+    kill, row("sample", 3000, { pose, hp: 0 }), landed,
+    row("combat-yield", 7010, { wcid: 10, gain: 2100, pose }), landed, row("xp", 8000, { gain: 20000 })];
+  const s = replayProspects(rows);
+  assert.deepEqual(s.recent.map(r => r.gain), [1000,2100]);
+  assert.equal(Object.values(s.places)[0].second, 1000);
+  assert.equal(s.losses.length, 1);
+  assert.equal(s.receipts[0].gain,20000);
+});
+
+function rangeFixture() {
+  const { c, memory: m, events } = fixture();
+  c.stats = { vitals: { 1: { current: 50, max: 50 }, 3: { current: 35, max: 40 } } };
+  m.elapsed = 2160000;
+  const study = fieldStudy(c), s = m.prospects;
+  const target = { ...pose, objCellId: pose.objCellId + 3 * 0x1000000 };
+  for (let i = 0; i < 6; i++)
+    evidence(s, "combat-yield", { at: i * 5000, pose: target, gain: 3000, wcid: 44 });
+  for (let i = 0; i < 12; i++) {
+    const at = m.elapsed - 12000 * i;
+    evidence(s, "combat-yield", { at, pose, gain: 1000, wcid: 8 });
+    evidence(s, "xp", { at, gain: 1000 });
+  }
+  const leg = x => ({ ...pose, kind: "scout", x, distance: 48 });
+  const options = [{ ...pose, kind: "hunt", guid: 41, score: 80 }, leg(-42), leg(54)];
+  return { c, m, study, s, target, events, options };
+}
+
+test("journeys need repeated better yields, a healthy traveller and no recent loss or urgent job", () => {
+  const { c, m, study, s, target, options } = rangeFixture();
+  assert.equal(destination(s,pose,m.elapsed).samples,6);
+  c.stats.vitals[3].current = 2;
+  assert.equal(study.steer(options,pose),options);
+  c.stats.vitals[3].current = 30;
+  for (const first of [{ kind: "shop", distance: 3 }, { kind: "recover" }, { kind: "talk", quest: "a" },
+    { kind: "shop", distance: 28, priority: 100 }]) {
+    const urgent = [first, ...options];
+    assert.equal(study.steer(urgent,pose),urgent);
+  }
+  s.losses.push({ at: m.elapsed, here: destination(s,pose,m.elapsed).center });
+  assert.equal(destination(s,pose,m.elapsed),undefined);
+  s.losses = [];
+  const r = s.places[destination(s,pose,m.elapsed).key];
+  r.second = 1000;
+  assert.equal(destination(s,pose,m.elapsed),undefined);
+  assert.equal(destination(s,target,m.elapsed),undefined);
+  assert.equal(study.active,false);
+});
+
+test("a journey uses local legs, releases at arrival and charges travel against the preceding rate", () => {
+  const { m, study, target, options, events } = rangeFixture();
+  const selected = study.steer(options,pose);
+  assert.ok(selected[0].journey);
+  assert.equal(selected[0].x,54);
+  assert.ok(study.travelling);
+  m.elapsed += 45000;
+  study.observe({ ...pose, x: 46 });
+  m.elapsed += 45000;
+  study.observe(target);
+  assert.ok(study.active && !study.travelling);
+  assert.equal(events.at(-1).type,"journey-arrival");
+  m.yields = { 44: { n: 4, sum: 12000 } };
+  const high = { ...target, kind: "hunt", distance: 30, wcid: 44, score: 65 };
+  assert.equal(study.steer([...options,high],target)[0],options[0]);
+  high.guid = 23;
+  assert.equal(study.steer([...options,high],target)[0],high);
+  m.elapsed += 300000;
+  m.lastXp = 6000;
+  study.observe(target);
+  const result = events.at(-1);
+  assert.equal(result.previousRate,1000);
+  assert.equal(result.travelMs,90000);
+  assert.equal(result.fieldXp,6000);
+  assert.equal(result.better,false);
+  assert.equal(study.active,false);
+  assert.equal(study.steer(options,pose),options);
+});
+
+test("a completed downhill leg does not immediately reverse back to its starting cell", () => {
+  const { m, study, options } = rangeFixture();
+  study.steer(options,pose);
+  m.elapsed += 7000;
+  const ridge = { ...pose, x: 54 };
+  study.observe(ridge);
+  const downhill = { ...options[2], x: 54, y: 60 };
+  const retreat = { ...options[1], x: 6 };
+  assert.equal(study.steer([downhill,retreat],ridge)[0].y,60);
+  m.elapsed += 7000;
+  study.observe(downhill);
+  const along = { ...options[2], x: 54, y: 108 };
+  const reverse = { ...options[2], x: 54, y: 12 };
+  assert.equal(study.steer([reverse,along],downhill)[0].y,108);
+});
+
+test("a better encounter on the way can earn XP without broadening the lock radius or turning back", () => {
+  const { m, study, options } = rangeFixture();
+  study.steer(options,pose);
+  m.yields = { 44: { n: 4, sum: 12000 } };
+  const forward = { ...pose, kind: "hunt", wcid: 44, guid: 51, x: 44, distance: 38, score: 81 };
+  const back = { ...forward, guid: 52, x: -32 };
+  assert.equal(study.steer([back, ...options, forward],pose)[0].guid,51);
+  assert.ok(study.travelling);
+  assert.equal(study.steer([back, ...options, { ...forward, guid: undefined }],pose)[0].kind,"scout");
+});
+
+test("a journey cannot keep steering through a stall, withdrawal, death or client restart", () => {
+  for (const reason of ["stalled","withdrawal","death","session"]) {
+    const { c, m, study, options, events } = rangeFixture();
+    study.steer(options,pose);
+    if (reason === "stalled") m.elapsed += 60001;
+    if (reason === "withdrawal") m.withdrawing = true;
+    if (reason === "death") study.finish(reason);
+    const current = reason === "session" ? fieldStudy(c) : study;
+    current.observe(pose);
+    assert.equal(events.at(-1).reason,reason);
+    assert.equal(current.active,false);
+    assert.equal(m.prospects.open,undefined);
+  }
+});
 
 test("an existing adaptive character can opt in only after its prescribed Academy exit is confirmed", () => {
   const config = { variant: "adaptive", academy: "exit" };
@@ -637,6 +765,226 @@ test("clear endpoints permit bounded recovery, cancelled by contact, movement, d
     if (!done) assert.ok(m.cooldown["recover::field"] > c.now);
     if (outcome === "success") assert.equal(row.change, 3);
   }
+});
+
+test("only complete, independently observed posture intervals influence rest choices", () => {
+  const { c, memory: m } = fixture();
+  const keys = [];
+  let word = 0;
+  c.bot = { host: { snap: { combatMode: 1 }, s: { handleKeyAction(id, down) { keys.push([id, down]); } } } };
+  const study = postureStudy(c, { castArbitrationDiag: () => word });
+  const run = (sitting, change) => {
+    const goal = { start: c.now };
+    study.observe(false, true);
+    study.begin(goal);
+    study.begin(goal);
+    assert.equal(goal.postureTrial.choice, sitting ? "sitting" : "standing");
+    if (sitting) word = (0x13 << 16) | 0x30;
+    m.elapsed += 600;
+    study.observe(goal, true);
+    for (let i = 0; i < 49; i++) {
+      m.elapsed += 600;
+      study.observe(goal, true);
+    }
+    const row = study.finish(goal, "success", change);
+    assert.ok(row.measured);
+    assert.equal(row.verifiedMs, sitting ? 29400 : 30000);
+    word = 0;
+    study.observe(false, false);
+  };
+  run(false, 2);
+  run(true, 5);
+  run(false, 2);
+  run(true, 6);
+  const pair = [[0x10000096, true], [0x10000094, true]];
+  assert.deepEqual(keys, [...pair, ...pair]);
+  assert.equal(m.restStudy.standing.n, 2);
+  assert.ok(m.restStudy.sitting.rate > 5);
+  assert.equal(choosePosture(m.restStudy), "standing"); // recheck every fifth trial
+  run(false, 2);
+  assert.equal(choosePosture(m.restStudy), "sitting");
+  m.restStudy.sitting.rate = 2.1;
+  assert.equal(choosePosture(m.restStudy), "standing");
+});
+
+test("a posture trial yields to another action, never displaces movement, and disables unconfirmed input", () => {
+  for (const test of ["preempt", "beforeAck", "contact", "busy", "unknown", "pending", "depleted", "unsupported",
+    "other", "blocked", "unconfirmed", "fast", "gap", "retry", "lost"]) {
+    const { c, memory: m, events } = fixture();
+    const keys = [];
+    let word = test === "busy" ? 0x20 : 0;
+    m.restStudy = { standing: { n: 1, rate: 2 }, sitting: { n: 0 } };
+    c.bot = { host: { snap: { combatMode: 1 }, s: { handleKeyAction(id) {
+      if (test === "blocked") throw new Error("not ready");
+      keys.push(id);
+    } } } };
+    const goal = { start: 0 };
+    if (test === "pending") m.pending = {};
+    if (test === "depleted") goal.initialStamina = 0;
+    if (test === "unsupported") delete c.bot.host.s.handleKeyAction;
+    const study = postureStudy(c, test === "unknown" ? {} : { castArbitrationDiag: () => word });
+    study.observe(false, true);
+    study.begin(goal);
+    if (["busy", "unknown", "pending", "depleted", "unsupported", "blocked"].includes(test)) {
+      assert.deepEqual(keys, [], test);
+      continue;
+    }
+    assert.deepEqual(keys, [0x10000096]);
+    if (test !== "unconfirmed" && test !== "beforeAck") word = (0x13 << 16) | 0x30;
+    m.elapsed = 1000;
+    study.observe(goal, true);
+    m.elapsed = test === "gap" ? 30000 : 3000;
+    if (test === "other") word = 0x10;
+    if (test === "lost") c.bot.host.s = {};
+    if (test === "preempt" || test === "beforeAck") study.interrupt(goal);
+    else study.observe(goal, test !== "contact");
+    const row = study.finish(goal, "success", 2);
+    assert.equal(row.measured, false);
+    assert.equal(m.restStudy.sitting.n, 0);
+    if (test === "retry") {
+      m.elapsed += 1800;
+      study.observe(false, true);
+      study.observe(false, true);
+      assert.deepEqual(keys, [0x10000096, 0x10000094, 0x10000094]);
+    } else if (test === "other" || test === "lost") assert.deepEqual(keys, [0x10000096]);
+    else assert.deepEqual(keys, [0x10000096, 0x10000094]);
+    if (test === "unconfirmed") assert.equal(events.at(-1).reason, "unconfirmed");
+  }
+});
+
+test("a rapid stamina drain clears the group before health collapses, then releases after recovery", () => {
+  const { c, memory: m, events } = fixture();
+  const stamina = { current: 33, max: 198 };
+  c.stats = { vitals: { 1: { current: 138, max: 138 }, 3: stamina } };
+  const fatigue = fieldFatigue(c);
+  assert.equal(fatigue.observe(pose),false);
+  m.elapsed += 6200;
+  stamina.current = 21;
+  assert.equal(fatigue.observe(pose),true);
+  assert.equal(events.at(-1).type,"fatigue");
+  c.bot = { combat: { locked: 42 } };
+  assert.equal(fatigue.clearing(),false);
+  m.elapsed += 9000;
+  stamina.current = 29;
+  assert.equal(fatigue.observe(pose),true);
+  c.bot.combat.locked = 0;
+  assert.equal(fatigue.clearing(),true);
+  m.elapsed += 9000;
+  assert.equal(fatigue.clearing(),false);
+  stamina.current = 46;
+  assert.equal(fatigue.observe(pose),false);
+  assert.equal(events.at(-1).reason,"recovered");
+  assert.equal(events.at(-1).change,25);
+  assert.equal(m.withdrawing,undefined);
+});
+
+test("stamina clearing needs evidence of depletion and yields to a health withdrawal", () => {
+  const { c, memory: m, events } = fixture();
+  const stamina = { current: 11, max: 100 };
+  c.stats = { vitals: { 1: { current: 88, max: 100 }, 3: stamina } };
+  const fatigue = fieldFatigue(c);
+  assert.equal(fatigue.observe(pose),false);
+  stamina.current = 4;
+  m.assignment = {};
+  assert.equal(fatigue.observe(pose),false);
+  delete m.assignment;
+  m.elapsed += 1000;
+  assert.equal(fatigue.observe(pose),true);
+  m.withdrawing = true;
+  assert.equal(fatigue.observe(pose),false);
+  assert.equal(events.at(-1).reason,"withdrawal");
+});
+
+test("a dry attempt to regain stamina cannot hold the field planner indefinitely", () => {
+  const { c, memory: m, events } = fixture();
+  c.stats = { vitals: { 1: { current: 88, max: 100 }, 3: { current: 3, max: 100 } } };
+  const fatigue = fieldFatigue(c);
+  assert.equal(fatigue.observe(pose),true);
+  m.elapsed += 90000;
+  assert.equal(fatigue.observe(pose),false);
+  assert.equal(events.at(-1).reason,"timeout");
+  m.elapsed += 59999;
+  assert.equal(fatigue.observe(pose),false);
+  m.elapsed++;
+  assert.equal(fatigue.observe(pose),true);
+});
+
+test("autonomous stamina recovery needs a clear endpoint and ends on contact or the first limit", () => {
+  for (const test of ["unknown", "legacy", "departure", "task", "pending", "supplies", "regular", "indoors",
+    "hurt", "threat", "contact", "hit", "moved", "lost", "target", "dry", "timed"]) {
+    const { c, memory: m, events } = fixture();
+    const host = { nearbyRangeM: 60, snap: { combatMode: 1 } };
+    c.bot = { host, combat: { underAttack: () => false }, kernel: {} };
+    const hp = { current: 88, max: 100 }, st = { current: 5, max: 100 };
+    c.stats = { vitals: { 1: hp, 3: st } };
+    if (test === "unknown") delete st.max;
+    if (test === "legacy") delete c.research;
+    if (test === "departure") m.roaming = { departing: true };
+    if (test === "task") m.assignment = {};
+    if (test === "pending") m.pending = {};
+    if (test === "supplies") c.bot.kernel.action = "Supplies";
+    if (test === "regular") st.current = 6;
+    if (test === "hurt") hp.current = 59;
+    const p = test === "indoors" ? { ...pose, objCellId: 0xabcd0111 } : pose;
+    const rest = fieldRest(c);
+    c.finish = status => { rest.finish(c.goal, status); c.goal = null; };
+    rest.observe(p, [], false);
+    m.elapsed = 4999;
+    assert.equal(rest.option(p), undefined);
+    m.elapsed++;
+    rest.observe(p, [], false);
+    const candidate = rest.option(p);
+    if (["unknown", "legacy", "departure", "task", "pending", "supplies", "regular", "indoors", "hurt"].includes(test)) {
+      assert.equal(candidate, undefined, test);
+      continue;
+    }
+    assert.equal(candidate.key, "recover::stamina");
+    c.goal = { ...candidate, start: c.now };
+    st.current = 6;
+    m.elapsed += 1000;
+    rest.observe(pose, [], false);
+    assert.equal(c.goal.key, candidate.key);
+    if (test === "threat") c.bot.combat.underAttack = () => true;
+    if (test === "hit") hp.current--;
+    if (test === "lost") delete st.max;
+    if (test === "target") st.current = 10;
+    if (test === "dry") st.current = 5;
+    if (test === "timed" || test === "dry") m.elapsed += 19000;
+    rest.observe(test === "moved" ? { ...p, y: 19 } : p, test === "contact" ? [{ ...p, kind: "creature" }] : [], false);
+    const expected = ["target", "timed"].includes(test) ? "success" : test === "dry" ? "dry" : "superseded";
+    assert.equal(events.at(-1).type, "stamina-rest", test);
+    assert.equal(events.at(-1).outcome, expected, test);
+    assert.equal(events.at(-1).change, test === "lost" ? undefined : st.current - 5);
+    assert.equal(m.cooldown[candidate.key], c.now + 120000);
+    assert.equal(m.cooldown["recover::field"], undefined);
+  }
+});
+
+test("stamina fatigue separates estimates and measures the break before further travel", () => {
+  const { c, lab, inputs, memory: m, events } = fixture();
+  const st = { current: 0, max: 100 };
+  c.stats = inputs.stats = { ...stats, vitals: { ...stats.vitals, 3: st } };
+  assert.equal(context(needs(m, c.stats, pack, []), m), "field/tired");
+  const pause = { ...pose, key: "recover::stamina", kind: "recover", initialStamina: 0, score: 60, distance: 0 };
+  const scout = { ...pose, key: "scout::next", kind: "scout", score: 50, distance: 36 };
+  const ranked = lab.rank(inputs, [scout, pause]);
+  assert.equal(ranked[0].test.name, "recover/stamina");
+  lab.begin(ranked[0], ranked, pose);
+  m.elapsed += 15000;
+  st.current = 10;
+  lab.event("stamina-rest", { change: 10 });
+  lab.finish("success", pose);
+  st.current = 8;
+  lab.rank(inputs, [scout]);
+  const e = events.find(e => e.type === "experiment-result");
+  assert.equal(e.recoveredStamina, 10);
+  assert.equal(e.recoveredHp, undefined);
+  assert.equal(e.failures, 0);
+  const score = (name, consumed) => learn(newResearch(), { ...trial, name, rate: 200 },
+    { ...result, recoveredStamina: 10, outcome: "success", consumed }, "field/short", 30000);
+  assert.equal(score("recover/stamina", 0).opportunityXp, 100);
+  assert.equal(score("recover/stamina", 1).failures, 1);
+  assert.equal(score("recover", 0).failures, 1);
 });
 
 test("recovery measures net health in the survival context while retaining opportunity costs", () => {

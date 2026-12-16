@@ -97,9 +97,9 @@ export function observer(model, record = () => {}, lastXp = 0) {
     if (type === "xp") lastXp = e.at;
     if (type === "decision") {
       pending = null;
-      // A withdrawal deliberately avoids XP opportunities. Its outcome
-      // belongs to survival learning, outside the field XP model.
-      if (e.retreat) return;
+      // Both a withdrawal and a directed journey deliberately pass up
+      // local XP. Their outcomes belong to the longer experiments.
+      if (e.retreat || e.journey || e.conserve) return;
       const ctx = context(e, e.source, e.at - lastXp);
       if (ctx) pending = { ...ctx, ...estimate(model, ctx), at: e.at, key: e.key };
       return;

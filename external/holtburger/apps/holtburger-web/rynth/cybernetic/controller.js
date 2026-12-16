@@ -6,6 +6,7 @@ import { assignment, newExperience, observer } from "./learning.js";
 import { portalSpaceActive } from "../portal_gate.js";
 import { INCAPABLE_NO_MODE } from "../combat_loop.js";
 import { learnYield } from "./yields.js";
+import { evidence, replayProspects } from "./prospect.js";
 import { observeMarket } from "./economy.js";
 
 // Standing at a block boundary can legitimately change the next pose's
@@ -25,6 +26,9 @@ export function installController(bot, options = {}) {
   const emit = (type, data = {}) => {
     const e = { at: memory.elapsed, type, ...data };
     if (variant === "adaptive") observeMarket(memory, type, e);
+    if (variant === "adaptive" && memory.quests.earlyExit &&
+        (type === "xp" || type === "death" || type === "combat-yield"))
+      evidence(memory.prospects ??= replayProspects([]), type, e);
     events.push(e);
     if (events.length > 1000) events.shift();
     controller.researchEvent?.(type, e);
@@ -208,7 +212,7 @@ export function installController(bot, options = {}) {
         const gain = memory.lastXp - previousXp;
         if (wcid) {
           learnYield(memory.yields ??= {}, wcid, gain);
-          emit("combat-yield", { wcid, gain, level: stats.level });
+          emit("combat-yield", { wcid, gain, level: stats.level, pose: host.snap.pose });
         }
       }
       memory.metrics.kills += status.kills - kills;

@@ -58,6 +58,40 @@ class BroadcastTest(unittest.TestCase):
         self.assertGreater(solo.getpixel((600, 150))[2], 230)
         self.assertEqual(feed.views(8.1), [])
 
+    def test_single_camera_reconnects_only_to_selected_port(self):
+        # Run the listener synchronously with a simulated disconnect.
+        with patch.object(self.mod.threading.Thread, "start") as start:
+            group = self.mod.CameraGroup(8770, None, ("First", "Second"))
+            start.assert_called_once()
+        self.assertEqual(group.titles, ("First",))
+        self.assertEqual(group.cameras, [None])
+        picture = SimpleNamespace(latest=(100, object()), stats={"hp": 12},
+                                  ended=SimpleNamespace(is_set=lambda: True), close=lambda: None)
+        def wait(delay):
+            if delay == .25:
+                self.assertEqual(group.views(100.5)[0][2], "First")
+                self.assertEqual(group.views(104), [])
+            if delay == 1:
+                group.ended.set()
+            return False
+        with patch.object(group.ended, "wait", side_effect=wait), \
+                patch.object(self.mod, "Feed", side_effect=[ConnectionError(), picture]) as connect:
+            group.connect(0, 8770)
+        self.assertEqual([call.args[0] for call in connect.call_args_list], [8770, 8770])
+        self.assertIsNone(group.latest)
+
+    def test_bounded_youtube_uses_one_reconnecting_camera_without_a_second_port(self):
+        argv = ["broadcast", "--youtube", "--seconds", "45", "--title", "First", "--port", "8772"]
+        with patch.object(sys, "argv", argv), patch.object(self.mod, "key_value", return_value="test"), \
+                patch.object(self.mod, "publish") as publish, patch.object(self.mod, "Feed") as direct, \
+                patch.object(self.mod, "CameraGroup") as group:
+            self.mod.main()
+            direct.assert_not_called()
+            group.assert_called_once_with(8772, None, ("First", "Second"))
+            self.assertIs(publish.call_args.args[0], group.return_value)
+            self.assertEqual(publish.call_args.args[2], 45)
+            group.return_value.close.assert_called_once()
+
     def test_reject_same_port_or_unsafe_label_before_connecting(self):
         for options in (["--inset-port", "8770"], ["--title", "private/message"]):
             with patch.object(sys, "argv", ["broadcast", "--youtube", *options]), \

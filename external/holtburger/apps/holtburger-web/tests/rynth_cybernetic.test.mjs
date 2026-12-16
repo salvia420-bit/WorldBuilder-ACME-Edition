@@ -350,6 +350,9 @@ test("online feedback distinguishes earnings during a trip from a target-specifi
   event("xp", { at: 80000, gain: 1500 });
   event("decision", { at: 82000, kind: "scout", key: "b", distance: 48, objCellId: 0x32d90004, retreat: true });
   event("outcome", { at: 90000, key: "b", outcome: "success" });
+  event("decision", { at: 92000, kind: "scout", key: "c", distance: 48, objCellId: 0x32d90004, journey: "7,3" });
+  event("xp", { at: 93500, gain: 1250 });
+  event("outcome", { at: 99000, key: "c", outcome: "success" });
   assert.deepEqual(episodes.map(e => e.reward), [1, 0, 0]);
   assert.equal(model.count, 3);
   assert.equal(model.hits, 1);
@@ -682,6 +685,36 @@ test("zero stamina withholds only the session kit, keeps usable food and restore
   assert.deepEqual(rows.at(-1), ["HealthKit"]);
 });
 
+test("a nearly empty stamina bar defers only optional kit top-offs and keeps food available", () => {
+  const events = [], actions = [];
+  const supplies = { status: () => ({}), setSessionItems(rows) { actions.push(rows.map(r => r.type)); } };
+  const items = [{ guid: 1, wcid: 628, stackSize: 1 },
+    { guid: 3, wcid: 262, stackSize: 1, itemType: 0x400000 }];
+  const host = { TryGetObjectDescFlags: () => 32784, TryGetObjectIntProperty: (id, key) => key === 89 ? 4 : 10 };
+  const hp = { current: 116, max: 123 }, stamina = { current: 2, max: 170 };
+  const c = { bot: { host, vt: { support: { supplies } } }, memory: { loot: { 3: 262 } },
+    stats: { vitals: { 1: hp, 3: stamina } }, variant: "adaptive", now: 0,
+    emit(type, data) { events.push({ type, ...data }); } };
+  const refresh = provision(c);
+  const offer = () => { refresh(items, items); return actions.at(-1); };
+  assert.deepEqual(offer(), ["StaminaFood"]);
+  hp.current = 74;
+  assert.deepEqual(offer(), ["StaminaFood"]);
+  assert.equal(events.filter(e => e.type === "kit-reserve").length, 1);
+  hp.current = 73;
+  assert.deepEqual(offer(), ["HealthKit", "StaminaFood"]);
+  hp.current = 90;
+  stamina.current = 3;
+  assert.deepEqual(offer(), ["HealthKit", "StaminaFood"]);
+  for (const missing of [{ current: 0 }, { current: null, max: 171 }, { current: 1, max: 0 }]) {
+    c.stats.vitals[3] = missing;
+    assert.ok(offer().includes("HealthKit"));
+  }
+  c.variant = "baseline";
+  c.stats.vitals[3] = { current: 1, max: 170 };
+  assert.deepEqual(offer(), ["HealthKit"]);
+});
+
 test("healing requires a matching receipt and a spent charge even when health rises", () => {
   for (const [before, after, message, restored, failed] of [
     [3, 2, "You expertly heal yourself for 12 Health points. Your Handy Healing Kit has 2 uses left.", 12, false],
@@ -958,6 +991,68 @@ test("a wounded character keeps an active lock, cancels a fresh hunt and recover
   assert.equal(bot.loot.deferNewCorpses, false);
   assert.deepEqual(events.filter(t => t.startsWith("retreat")), ["retreat", "retreat-end"]);
   ctx.detach();
+});
+
+test("the field planner separates stamina recovery from a seated health trial and stands on preemption", () => {
+  const saved = globalThis.__hbSceneWasm;
+  let word = 0;
+  globalThis.__hbSceneWasm = { castArbitrationDiag: () => word };
+  try {
+    for (const mode of ["stamina", "health", "preempt"]) {
+      const memory = freshMemory(23);
+      memory.quests.earlyExit = true;
+      memory.lastXp = 200;
+      memory.level = 5;
+      memory.restStudy = { standing: { n: 1, rate: 2 }, sitting: { n: 0 } };
+      const from = { objCellId: 0x33d9000a, x: 35, y: 34, z: 52 };
+      const keys = [], events = [];
+      const hp = { current: mode === "stamina" ? 90 : 18, max: 100 };
+      const stamina = { current: mode === "stamina" ? 0 : 75, max: 100 };
+      word = 0;
+      const host = { snap: { pose: from, combatMode: 1 }, TryGetPlayerInventory: () => [], NearbyGuids: () => [],
+        nearbyRangeM: 60, TryGetPackRoom: () => null,
+        s: { handleKeyAction(action) { keys.push(action); word = action === 0x10000096 ? 0x130030 : 0; } } };
+      const bot = { host, combat: { kills: 0, locked: 0, underAttack: () => false }, router: {}, kernel: { aux: { slots: [] } } };
+      const ctx = { bot, memory, stats: { ...stats, vitals: { 1: hp, 3: stamina } }, variant: "adaptive", now: 0,
+        research: { grounds: [], offers: [], evidence: [], listed: {}, supplies: [] },
+        emit(type, data) { events.push({ type, ...data }); ctx.researchEvent?.(type, data); } };
+      drive(ctx);
+      const step = dt => { ctx.now = memory.elapsed += dt; ctx.observe(); };
+      step(0);
+      if (mode === "stamina") assert.equal(bot.combat.acquireRangeFn(24), 0);
+      step(5500);
+      const slot = bot.kernel.aux.slots[0];
+      slot.tick();
+      assert.deepEqual(events.filter(e => e.type === "error"), []);
+      assert.equal(ctx.goal?.key, mode === "stamina" ? "recover::stamina" : "recover::field");
+      assert.deepEqual(keys, mode === "stamina" ? [] : [0x10000096]);
+      step(500);
+      if (mode === "preempt") slot.onLeave("Combat");
+      if (mode === "stamina") {
+        stamina.current = 10;
+        step(500);
+        assert.ok(ctx.goal.conserve);
+        assert.equal(bot.combat.acquireRangeFn(24), 4);
+        stamina.current = 20;
+        step(500);
+        assert.equal(events.find(e => e.type === "stamina-rest").change, 20);
+        assert.equal(events.find(e => e.type === "fatigue-end").reason, "recovered");
+        assert.equal(bot.combat.acquireRangeFn(24), 12);
+      } else {
+        hp.current += 5;
+        for (let n = 0; n < 59; n++) step(500);
+        const result = events.find(e => e.type === "rest-result");
+        assert.equal(result.measured, mode === "health");
+        assert.equal(memory.restStudy.sitting.n, mode === "health" ? 1 : 0);
+        assert.deepEqual(keys, [0x10000096, 0x10000094]);
+      }
+      assert.equal(ctx.goal, null);
+      ctx.detach();
+    }
+  } finally {
+    if (saved === undefined) delete globalThis.__hbSceneWasm;
+    else globalThis.__hbSceneWasm = saved;
+  }
 });
 
 test("a bounded rest survives XP replans while its own observer can still interrupt it", () => {

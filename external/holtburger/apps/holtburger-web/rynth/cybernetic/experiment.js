@@ -5,6 +5,7 @@ import { isEnvCellId, worldX, worldY } from "../nav_frame.js";
 import { compareOptions, beginComparison, endComparison } from "./comparison.js";
 import { reviewContract } from "./contracts.js";
 import { missions } from "./planning.js";
+import { staminaFraction } from "./provision.js";
 import { distance } from "./trail.js";
 
 const clip = n => Math.max(0, Math.min(1, n));
@@ -22,23 +23,26 @@ export function needs(m, stats, pack, worn) {
   const load = clip(((pack?.burdenPercent ?? 100) - 115) / 65);
   const capacity = clip(1 - (pack?.free ?? 12) / 12);
   const survival = clip(1.4 * (1 - health) + loss * .6);
-  const resources = Math.max(capacity, pack?.kits ? .15 : .8);
+  const fatigue = clip(1 - (staminaFraction(stats) ?? 1) / .20);
+  const resources = Math.max(capacity, pack?.kits ? .15 : .8, fatigue);
   const protection = worn.reduce((n, p) => n + Math.min(100, p.armor || 0), 0);
   const equipment = clip(1 - protection / (100 + 15 * m.level) + survival * .25);
   const mobility = Math.max(load, clip((m.elapsed - m.taskProgress) / 90000));
   const exploration = clip(.25 + stagnation * .75 + (m.research?.dry || 0) * .15 - survival * .6);
   const progression = clip(.55 + (m.elapsed - (m.metrics.lastXpMs || 0)) / 180000 - survival * .55);
-  return { survival, equipment, resources, mobility, exploration, progression, stagnation };
+  return { survival, equipment, resources, mobility, exploration, progression, stagnation, fatigue };
 }
 
 export function context(d, m) {
-  const pressure = d.survival > .55 ? "hurt" : d.resources > .75 || d.mobility > .65 ? "short" :
+  const pressure = d.survival > .55 ? "hurt" : d.fatigue >= .75 ? "tired" :
+    d.resources > .75 || d.mobility > .65 ? "short" :
     d.stagnation > .5 ? "dry" : "steady";
   return (m.quests.earlyExit ? "field" : "start") + "/" + pressure;
 }
 
 function arm(g) {
   if (g.investigation) return "quest/" + g.investigation.effect;
+  if (g.kind === "recover" && g.initialStamina != null) return "recover/stamina";
   if (g.kind === "hunt") return "hunt/" + g.wcid;
   if (g.kind === "revisit") return "ground/" + patch(g);
   if (g.kind === "shop") return "vendor/" + g.wcid;
@@ -67,13 +71,15 @@ export function learn(state, trial, result, nextContext, now) {
   const production = limit((result.xp - opportunityXp) / Math.max(100, trial.rate * .5));
   // Recovery has an observed benefit even when it earns no XP. Measure
   // the net change during the rest itself, before any following combat.
-  const relief = name === "recover" && !result.death && result.outcome === "success" ?
-    clip((result.recoveredHp || 0) / 5) : 0;
+  const recovered = name === "recover" ? (result.recoveredHp || 0) / 5 :
+    name === "recover/stamina" && !result.consumed ? (result.recoveredStamina || 0) / 10 : 0;
+  const relief = !result.death && result.outcome === "success" ? clip(recovered) : 0;
   // A deliberate escape and a search for creatures have different
   // objectives. Charge the travel and opportunity cost of both, but
   // only count actual outward movement or a first visit as progress.
   const moved = !result.death && result.outcome === "success" &&
-    ((name === "depart" && result.outwardM >= 12) || (name === "scout" && result.newTiles > 0));
+    ((name === "depart" && result.outwardM >= 12) ||
+      (["scout","journey"].includes(name) && result.newTiles > 0));
   const useful = result.newEvidence > 0 || result.upgrades > 0 || result.trades > 0 || result.milestones > 0 ||
     relief > 0 || moved;
   const information = (useful ? .55 : result.death || result.failure ? .22 : 0) / Math.sqrt(1 + trial.n);
@@ -155,7 +161,7 @@ export function laboratory(c, clothes) {
       outcome: t.outcome, death: t.diedAt != null, failure: ["blocked", "unreachable", "timeout", "error", "failure", "missing", "unavailable"].includes(t.outcome),
       xp: after.xp - t.before.xp, kills: after.kills - t.before.kills,
       consumed: t.consumed, spent: t.spent, coins: (after.coins ?? 0) - (t.before.coins ?? 0),
-      recoveredHp: t.recoveredHp,
+      recoveredHp: t.recoveredHp, recoveredStamina: t.recoveredStamina,
       outwardM: t.outwardM, newTiles: t.newTiles,
       newEvidence: t.newEvidence, trades: after.trades - t.before.trades, upgrades: after.upgrades - t.before.upgrades,
       milestones: Math.max(after.rewards - t.before.rewards, +(t.outcome === "success" && t.remaining === 1)),
@@ -183,11 +189,12 @@ export function laboratory(c, clothes) {
   function event(type, e) {
     if (!trial) return;
     if (type === "rest-result" && trial.name === "recover") trial.recoveredHp = e.change;
+    if (type === "stamina-rest" && trial.name === "recover/stamina") trial.recoveredStamina = e.change;
     if (type === "supply-outcome" && e.reduced) trial.consumed++;
     if (type === "confirmed" && e.kind === "buy") trial.spent += Math.max(0, e.spent || 0);
     if (type === "combat-yield" && m.yields?.[e.wcid]?.n === 1) trial.newEvidence++;
   }
-  function rank(inputs, base) {
+  function rank(inputs, base, skipComparison = false) {
     drives = read(inputs.items);
     const { pose } = inputs, ctx = context(drives, m), ability = strength(m);
     const extra = missions(rules, inputs, base);
@@ -230,7 +237,8 @@ export function laboratory(c, clothes) {
         merit += 18 * drives.progression + 8 * drives.equipment + (known ? 5 : 0) -
           drives.survival * 12 * Math.max(0, (g.level || m.level) - m.level);
         if (!m.yields?.[g.wcid] && rules.listed[g.wcid]) merit += Math.min(8, Math.log2(rules.listed[g.wcid]));
-      } else if (g.kind === "scout") merit += 38 * drives.exploration + 25 * drives.stagnation;
+      } else if (name === "recover/stamina") merit += 50 * drives.fatigue;
+      else if (g.kind === "scout") merit += 38 * drives.exploration + 25 * drives.stagnation;
       else if (g.kind === "revisit") merit += 28 * drives.stagnation + 12 * drives.progression;
       else if (g.kind === "leave") merit += 35 * drives.mobility;
       // All the old goals remain in reserve, even if all experimental
@@ -244,9 +252,14 @@ export function laboratory(c, clothes) {
     }
     const unique = new Map();
     for (const g of options.sort((a,b) => b.score - a.score)) if (!unique.has(g.key)) unique.set(g.key, g);
-    return compareOptions([...unique.values()], m, emit, drives, c.pack());
+    return skipComparison ? [...unique.values()] : compareOptions([...unique.values()], m, emit, drives, c.pack());
   }
   function begin(g, options, pose) {
+    if (g.journey && g.kind === "scout") {
+      const name = "journey";
+      g = { ...g, comparison: undefined, test: { ...g.test, name,
+        ...estimate(state, g.test.ctx, name, c.now, g.test.ability) } };
+    }
     if (trial && g.test.name === trial.name && g.investigation?.plan.length < trial.remaining) {
       trial.remaining = g.investigation.plan.length;
       trial.outcome = null;
@@ -266,7 +279,7 @@ export function laboratory(c, clothes) {
       trial.center = m.roaming.center;
       trial.initialRadius = radius(pose, trial.center);
     }
-    if (trial.name === "scout" && pose?.objCellId && !isEnvCellId(pose.objCellId))
+    if (["scout","journey"].includes(trial.name) && pose?.objCellId && !isEnvCellId(pose.objCellId))
       trial.visits = m.metrics.discoveries;
     emit("experiment", { id: trial.id, ...g.test, rate, key: g.key, drives, score: g.score,
       evidence: g.via, comparison: g.comparison?.id, mode: g.comparison ? "compare" : g.test.revisit ? "revisit" :

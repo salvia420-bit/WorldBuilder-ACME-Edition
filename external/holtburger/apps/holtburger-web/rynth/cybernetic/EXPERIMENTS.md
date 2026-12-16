@@ -838,3 +838,62 @@ free space went from two to one. Two confirmed uses reduced its charges
 from 20 to 18. The use receipts reported 65 and 15 HP restored. The
 observed health changes were +65 and +14. This is evidence of a working
 pickup and use, with too few trials to estimate the impact on deaths.
+
+### Recovery cost and stamina
+
+After the 13:52 UTC Sanamar restart, the first eight verified charges
+initiated with one or two stamina produced four positive receipts
+totalling 25 health, two zero heals and two failed skill checks.
+The combined net health change was −1. Incoming damage can overlap the
+receipt. There was no charge initiated at an observed zero. Sanamar
+withdrew at 38 of 123 HP and zero stamina. Several attempted detours
+failed to move it off the same spot and it died 27.1 played seconds
+after withdrawal began. This is one encounter. It does not establish
+that a different healing policy would have prevented the death.
+
+Shortly before 14:06 Holtburg left a corpse approach at 41 of 137 HP.
+The sampled position moved up to 269 m from the first sample after the
+release. The minimum recorded health was 11. Fourteen health breaks
+took 410.3 seconds and measured a combined increase of 34 HP. The bot
+resumed ordinary travel at 48 HP, then earned XP 10.8 seconds later.
+The escape and recovery took 484.4 played seconds in total.
+
+Over 580 played minutes sampled around 14:11 UTC, 103 complete
+Sanamar health breaks of at least 29 seconds took 3,116 seconds and
+restored a net 241 HP. They used the previous peace-mode policy.
+No posture telemetry was recorded then. The next autonomous experiment
+compares verified local standing and sitting intervals on the same
+character. It separately measures shorter stamina breaks, optional
+top-offs withheld at low stamina, kit charges consumed and health gained.
+
+### Finding better returns further away
+
+Holtburg earned 1,040 XP on 83 of 87 recently attributed kills.
+Earlier outdoor rewards reached 3,640 and 5,200 XP. The local planner
+discarded distant contacts before the character could investigate them.
+The new trial uses the character's own earnings to estimate the value
+of visiting an area. It only approaches a specific creature on live
+evidence. A completed scouting leg does not establish profitability.
+
+On December 16 at 14:45 UTC, Sanamar chose a site 1,350 m away. Several
+successful 48 m legs went back and forth on a slope. A minute without
+closing 12 m stopped the attempt. It took 139.4 seconds and earned
+1,664 XP, or 716 per minute compared with 3,320 before departure. The
+next policy discounts endpoints close to the last ten leg origins. It
+also permits a short detour to a better live encounter ahead.
+
+Holtburg chose a site 902 m away. It closed to 70 m in 139.4 seconds,
+earning 3,199 XP on the way. Its three new transit locks were all
+within 2 m. At the site it earned another 17,606 XP in 123.5 seconds,
+including a 3,640 XP receipt. Stamina reached zero. Falling health
+stopped the trial. The total rate to that point was 4,748 XP per minute
+compared with 5,018 in the previous twelve minutes. The character died
+about nine seconds after the trial ended and lost 19 coins. The site
+was deferred. This rate excludes the subsequent death and recovery.
+
+The existing quiet-endpoint rule had no chance to run while surrounded.
+Replaying the observed vitals alone with the added fatigue condition
+detects the drop at 138 HP and 21 stamina, 34.6 seconds before death.
+The same replay signals 42.2 and 51.0 seconds before two recent Sanamar
+deaths. Only the next field trials can test whether moving clear at
+that point improves survival and XP per played minute.

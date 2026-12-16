@@ -20,8 +20,9 @@ import { laboratory } from "./experiment.js";
 import { abandonOnWithdrawal, blockedScout, fieldRange, fieldStranded, observeRoaming, repeatedPull,
   retreatOptions, roamOptions, turnScout } from "./roaming.js";
 import { fieldRoutes } from "./terrain.js";
+import { fieldStudy } from "./prospect.js";
 import { origin, prioritize } from "./learning.js";
-import { fieldRest, fieldWithdrawal } from "./recovery.js";
+import { fieldRest, fieldWithdrawal, fieldFatigue } from "./recovery.js";
 
 function nearby(h) {
   const rows = [];
@@ -54,6 +55,9 @@ export function drive(c) {
     c.confirmRaise = growth?.confirmed;
   }
   const trip = expedition(c, c.expedition);
+  const study = lab && !trip ? fieldStudy(c) : null;
+  const fatigue = lab && !trip ? fieldFatigue(c) : null;
+  let conserving = false;
   const search = adaptive && !trip ? supplySearch(c) : null;
   const streets = streetRouter();
   let region;
@@ -156,10 +160,15 @@ export function drive(c) {
     m.objective = null;
   };
   c.leave = reason => {
+    rest.interrupt(c.goal);
     stopWalk();
     if (reason === "Unwedge") c.finish("blocked");
   };
   c.died = () => {
+    study?.finish("death");
+    fatigue?.finish("death");
+    conserving = false;
+    rest.interrupt(c.goal);
     delete m.roaming;
     lab?.finish("death");
     trip?.died();
@@ -184,6 +193,7 @@ export function drive(c) {
     emit("diagnostic", { state, objective: m.objective, pending: m.pending, pose: h.snap.pose,
       nearby: live.slice(0, 20), equipment: items.filter(i => i.equipMask).map(i => i.wcid) });
     if (trip && ["hub", "outside"].includes(m.trip.phase) && c.now - m.trip.at < 90000) return;
+    if (study?.travelling && c.goal?.journey) return;
     // The XP watchdog can fire in the middle of a productive rest,
     // label it a failure and block recovery for another two minutes.
     // Its own observer checks the 30 s bound and threats on this tick.
@@ -249,6 +259,8 @@ export function drive(c) {
     if (adaptive && m.quests.earlyExit && !trip) {
       if (withdrawing && withdrawal.clearing()) return 0;
       const acquisition = fieldRange(normal, h.snap?.pose, c.goal, m.roaming, withdrawing);
+      if (conserving && fatigue.clearing()) return 0;
+      if (conserving || study?.travelling) return Math.min(acquisition, 4);
       // Let the current encounter resolve. Only the next acquisition on
       // this walk has to wait until we are within the transit perimeter.
       return c.goal?.closeApproach && !combat.locked ? Math.min(acquisition, 5) : acquisition;
@@ -287,7 +299,8 @@ export function drive(c) {
       }
     }
     lastLoot = m.metrics.loot;
-    bot.loot.deferNewCorpses = hold || withdrawing || !!m.roaming?.departing || m.deferLootUntil > c.now || (m.pending?.kind === "unwear") ||
+    bot.loot.deferNewCorpses = hold || withdrawing || conserving || !!study?.travelling ||
+      !!m.roaming?.departing || m.deferLootUntil > c.now || (m.pending?.kind === "unwear") ||
       !!m.headChange || m.pending?.kind === "removeHead" ||
       m.recoveringSince != null || m.pending?.kind === "recall" || !!trip?.focus();
   }
@@ -330,6 +343,9 @@ export function drive(c) {
     const hp = c.stats?.vitals?.[1];
     withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,
       items.length > 0 && !items.some(healingKit));
+    conserving = !!fatigue?.observe(pose);
+    if (conserving && study.travelling) study.finish("fatigue");
+    study?.observe(pose);
     checkLoot(pose);
     search?.(pose, hp, items);
     // Item GUIDs can eventually be reused by the server. Forget a removed
@@ -419,11 +435,14 @@ export function drive(c) {
     tx.reconcile(pose, items);
     if (adaptive && m.quests.earlyExit && !trip) {
       rest.observe(pose, live, withdrawing);
+      if (conserving && !combat.locked && !m.pending && !c.goal?.conserve &&
+          abandonOnWithdrawal(c.goal, pose)) c.finish("superseded");
       if (withdrawing && !combat.locked && !m.pending && abandonOnWithdrawal(c.goal, pose)) {
         if (c.goal.kind === "shop") emit("defer-sale", { metres: distance(pose, c.goal) });
         c.finish("superseded");
       }
-      const ready = hp?.current >= hp?.max * .55 && !(lab && m.assignment) && !(m.danger?.until > c.now) &&
+      const ready = hp?.current >= hp?.max * .55 && !conserving && !study?.travelling &&
+        !(lab && m.assignment) && !(m.danger?.until > c.now) &&
         !c.goal?.quest && !c.goal?.investigation && !c.goal?.search && !c.goal?.nest;
       const departing = m.roaming?.departing;
       observeRoaming(m, pose, ready, emit);
@@ -505,15 +524,17 @@ export function drive(c) {
     tasks.push(...nestGoals(c.townTasks?.nest, m, pose, live));
     const candidates = trip?.goals(pose, items, live, c.atlas) ??
       [...tasks, ...(eligible ? prioritize(fallback, m.experience, gap, experiment.active) : fallback)];
-    const pause = withdrawing && rest.option(pose);
+    const pause = adaptive && !trip && m.quests.earlyExit && rest.option(pose);
     if (pause) candidates.push(pause);
     const routes = adaptive && m.quests.earlyExit && !trip && h.s?.terrainHeightAt
       ? fieldRoutes(candidates, pose, (x,y) => h.s.terrainHeightAt(x,y)) : candidates;
-    const rankedOptions = lab ? lab.rank(inputs, routes) : routes;
+    const rankedOptions = lab ? lab.rank(inputs, routes, study?.active || conserving) : routes;
     const preferred = withdrawing ? retreatOptions(rankedOptions, pose, live, m)
+      : conserving ? retreatOptions(rankedOptions.filter(g => g.kind !== "shop" || g.distance <= 5), pose, live, m)
       : adaptive && !trip ? roamOptions(rankedOptions, m, pose) : rankedOptions;
-    const options = adaptive && m.quests.earlyExit && !trip && !withdrawing
-      ? turnScout(preferred, m, pose) : preferred;
+    const directed = study && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose) : preferred;
+    const options = adaptive && m.quests.earlyExit && !trip && !withdrawing && !conserving
+      ? turnScout(directed, m, pose) : directed;
     const blocked = exclusions();
     for (const g of options) {
       const legs = plan(pose, g, blocked);
@@ -521,8 +542,9 @@ export function drive(c) {
       if (!legs) continue;
       if (g.kind !== "scout") m.exploreUntil = 0;
       c.goal = { ...g, start: c.now, initialXp: m.lastXp, initialKills: m.metrics.kills, attempts: 0 };
-      if (preferred !== options && g === options[0]) c.goal.turned = true;
+      if (directed !== options && g === options[0]) c.goal.turned = true;
       if (withdrawing) c.goal.retreat = true;
+      if (conserving) c.goal.conserve = true;
       if ((seekXp || g.extended) && g.kind === "revisit") {
         c.goal.committed = true;
         c.goal.departure = { ...pose };
@@ -534,6 +556,8 @@ export function drive(c) {
       lab?.begin(g, options, pose);
       emit("decision", { ...m.objective, score: g.score, distance: g.distance, counter: c.goal.counter?.counter,
         retreat: withdrawing || undefined,
+        conserve: conserving || undefined,
+        journey: g.journey,
         turned: c.goal.turned,
         steepSkipped: candidates.length - routes.length || undefined,
         diverted: g.diverted,
@@ -946,6 +970,7 @@ export function drive(c) {
   };
   kernel.aux.slots.push(slot, invest);
   c.detach = () => {
+    rest.interrupt(c.goal);
     trip?.detach();
     bot.vt?.support?.supplies?.setSessionItems?.([]);
     combat.acquireRangeFn = oldRange;

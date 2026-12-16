@@ -53,7 +53,7 @@ def journal(db, before, through):
          'activity','sample','xp','field-lock','hunt-result','outcome','decision','combat-yield',
          'departure','departure-result','detour','confirmed','unconfirmed','development',
          'experiment-result','comparison-start','comparison-result','comparison-censored','supply-outcome','supply-search','kit-exhausted',
-         'door-blocked','diagnostic','load-hold','load-clear','refresh','mode-refused','retreat','retreat-end','shop-quote',
+         'kit-reserve','stamina-rest','posture-unavailable','door-blocked','diagnostic','load-hold','load-clear','refresh','mode-refused','retreat','retreat-end','shop-quote',
          'rest-result','continue-rest','approach-step','repeated-pull','retreat-stall','retreat-loot','retire-trail','defer-sale')
         ORDER BY seq""", (before, through))
     return prior, ((wall, kind, json.loads(raw)) for wall, kind, raw in rows)
@@ -260,10 +260,19 @@ def summarize(prior, rows, end):
             farthest = max(farthest, e.get("metres", 0))
         elif kind == "approach-step" and e.get("kind") in ("shop", "revisit"):
             counts[e["kind"] + "Steps"] += 1
+        elif kind == "posture-unavailable":
+            counts["postureUnavailable"] += 1
         elif kind == "rest-result":
             counts["rests"] += 1
             counts["restHpChange"] += e.get("change", 0)
             clocks["rest"] += e.get("elapsedMs", 0)
+            if e.get("requested") in ("sitting", "standing"):
+                posture = e["requested"]
+                counts[posture + "Trials"] += 1
+                if e.get("measured") and (e.get("verifiedMs") or 0) >= 25000:
+                    counts[posture + "Measured"] += 1
+                    counts[posture + "Hp"] += e.get("change", 0)
+                    clocks[posture + "Trial"] += e.get("elapsedMs", 0)
             if e.get("outcome") == "success":
                 counts["restsImproved"] += 1
             if e.get("outcome") == "timeout":
@@ -292,6 +301,14 @@ def summarize(prior, rows, end):
                     counts["reportedHp"] += e["restored"]
         elif kind == "kit-exhausted":
             counts["kitHolds"] += 1
+        elif kind == "kit-reserve":
+            counts["kitTopOffHolds"] += 1
+        elif kind == "stamina-rest":
+            counts["staminaRests"] += 1
+            clocks["staminaRest"] += e.get("elapsedMs", 0)
+            if e.get("outcome") == "success" and (e.get("change") or 0) > 0:
+                counts["staminaRestsImproved"] += 1
+                counts["restStaminaChange"] += e["change"]
         elif kind == "supply-search":
             counts["supplySearches"] += 1
             clocks["supplySearch"] += e.get("duration", 0)

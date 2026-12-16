@@ -70,15 +70,16 @@ class Feed:
         self.thread.join(timeout=4)
 
 
-class TwoViews:
-    """Decode two local game cameras without blocking the main video thread."""
+class CameraGroup:
+    """Reconnect only the selected game cameras while the encoder keeps time."""
 
     def __init__(self, port, inset_port, titles):
-        self.titles = titles
-        self.cameras = [None, None]
+        ports = (port,) if inset_port is None else (port, inset_port)
+        self.titles = titles[:len(ports)]
+        self.cameras = [None] * len(ports)
         self.ended = threading.Event()
         self.threads = [threading.Thread(target=self.connect, args=(i, p), daemon=True)
-                        for i, p in enumerate((port, inset_port))]
+                        for i, p in enumerate(ports)]
         for thread in self.threads:
             thread.start()
 
@@ -120,6 +121,10 @@ class TwoViews:
         self.ended.set()
         for thread in self.threads:
             thread.join(timeout=6)
+
+
+# Older local launchers can subclass the original two-camera reader.
+TwoViews = CameraGroup
 
 
 def key_value(path):
@@ -215,7 +220,7 @@ def encode(feed, destination, seconds, live, *, stop_at=None):
             now = time.monotonic()
             if (seconds and now - start >= seconds) or (stop_at is not None and now >= stop_at):
                 break
-            views = feed.views(now) if isinstance(feed, TwoViews) else None
+            views = feed.views(now) if isinstance(feed, CameraGroup) else None
             latest = feed.latest if views is None else (views[0][0] if views else None)
             inset = views[1] if views and len(views) > 1 else None
             secondary = inset[0][1] if inset else None
@@ -226,7 +231,7 @@ def encode(feed, destination, seconds, live, *, stop_at=None):
             source = latest[1] if latest and now - last_seen < 4 else None
             if source is not last_source or secondary is not last_inset or last_frame is None:
                 last_frame = (overlay.paint(source, views[0][1], views[0][2], inset)
-                              if views else overlay.paint(source, feed.stats))
+                              if views else overlay.paint(source, feed.stats, getattr(feed, "title", "Dereth")))
                 last_source, last_inset = source, secondary
             last_frame.pts = frames
             last_frame.time_base = Fraction(1, RATE)
@@ -283,7 +288,7 @@ def main():
     mode.add_argument("--youtube", action="store_true", help="Publish immediately to YouTube Live")
     parser.add_argument("--port", type=int, default=8770)
     parser.add_argument("--inset-port", type=int, help="Second local camera, promoted if the first is offline")
-    parser.add_argument("--title", default="Dereth", help="Primary label in two-view mode")
+    parser.add_argument("--title", default="Dereth", help="Public primary camera label")
     parser.add_argument("--inset-title", default="Second")
     parser.add_argument("--seconds", type=int, help="Default to 15 for preview, otherwise until the campaign ends")
     parser.add_argument("--key-file", type=Path, help="Optional owner-only file instead of a hidden prompt")
@@ -300,8 +305,11 @@ def main():
     # An FFmpeg diagnostic can include the output URL. Never forward it.
     av.logging.set_level(av.logging.PANIC)
     output = ENDPOINT + key_value(args.key_file) if args.youtube else str(args.preview.resolve())
-    feed = (TwoViews(args.port, args.inset_port, (args.title, args.inset_title))
-            if args.inset_port else Feed(args.port))
+    if args.inset_port or (args.youtube and args.seconds):
+        feed = CameraGroup(args.port, args.inset_port, (args.title, args.inset_title))
+    else:
+        feed = Feed(args.port)
+        feed.title = args.title
     try:
         deadline = time.monotonic() + 60
         while not feed.latest or not feed.stats:

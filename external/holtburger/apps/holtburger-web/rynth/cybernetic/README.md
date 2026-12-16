@@ -176,6 +176,37 @@ cannot be distinguished by the hashes alone.
    walk is excluded from completed trials. Raw journals contain private
    positions and local identifiers. Share only the filtered export.
 
+### Longer field trials
+
+In autonomous play, `prospect.js` groups this character's confirmed
+outdoor combat yields into 144 m squares. It retains up to 512 squares.
+For older receipts without a position, only a living outdoor sample
+within six seconds of the same encounter can supply it. A session,
+teleport or death breaks the link. A quest XP receipt can affect the
+previous earning rate but cannot identify a hunting ground.
+
+After the Academy, a healthy traveller with stamina can investigate a
+square 240–2,400 m away. It needs at least two kills worth 1.5 times
+the recent mean. The planner discounts sparse evidence, deaths and
+estimated walking time. It compares the resulting surplus over a proposed
+15 minutes of hunting against travel at an assumed 7 m/s. These estimates
+only choose a trial. The actual result uses played time and XP receipts.
+
+The character chooses a new heading at each 48 m scouting step. It
+penalizes turning back toward the last ten starting points, preserves
+terrain checks and limits new locks to 4 m even between steps. A better
+live target ahead can justify a detour of up to 24 m. Directed scouting
+legs are excluded from the short-term XP predictor.
+
+`journey` records the hypothesis. Within 72 m, `journey-arrival`
+releases the heading and restores ordinary acquisition. The experiment
+can favor eligible live sightings for five minutes. `journey-result`
+compares XP per played minute since departure with the preceding twelve
+minutes. No arrival alone counts as a win. A full minute without closing
+12 m, an unsafe encounter or leaving the area can end a trial early.
+The same area is unavailable for 30 minutes after a win or two hours
+otherwise. Only the private journal stores the destination.
+
 ### Combat during travel
 
 Adaptive field play after the early exit now caps new acquisition at 5 m
@@ -194,8 +225,9 @@ or a different target. Current locks and tighter limits are preserved.
 The event `repeated-pull` records the response without a target identity.
 
 In ordinary outdoor play after the Academy, a character at or below 20%
-health stops starting hunts and new loot walks. Rapid health loss without
-kits can initiate withdrawal earlier. The planner favors nearby healers and
+health stops starting hunts and new loot walks. Losing ten percentage
+points of health in ten seconds can start withdrawal at or below 32%
+when the pack has no kit or the sheet shows zero stamina. The planner favors nearby healers and
 scouting legs clear of visible creatures. The acquisition cap is 4 m and
 falls to zero for the first step and while making progress toward safety.
 Existing locks, ongoing transactions and
@@ -212,6 +244,34 @@ delays the next test by two played minutes. The observer reports net health
 change, including any supplies used during the interval. The autonomous
 model scores relief alongside time and resource costs. Withdrawal trips
 are excluded from the ordinary XP model.
+
+For an autonomous character, `posture.js` compares standing and sitting
+during health breaks. The area must be clear to 60 m to start a posture
+trial. It uses the web client's Sitting and Ready keys. Leaving the
+progression slot or losing clearance releases its own sitting request.
+Samples of the local movement state must confirm at least 25 seconds
+of the posture in a 29–32 second break. Gaps above 2.5 seconds and
+interrupted trials receive no credit for the missing time. This verifies
+the local posture. Health changes come from the sheet and may include
+other effects. The character keeps separate rates per 30 seconds. After
+two samples of each it prefers sitting only for a gain over 20% above
+standing and rechecks the alternative every fifth trial. Unsupported
+clients keep the ordinary break.
+
+Stamina below 20% raises resource pressure. At 5% or less the autonomous
+model separates tired field decisions from routine comparisons. It can
+also act at 12% or less after a loss of at least five percentage points
+in 20 seconds. The character finishes its current encounter, gets four
+seconds to move clear, then limits new locks to 4 m. The attempt ends
+at 20% stamina, after 90 seconds or on an interruption. A timeout delays
+the next attempt for a minute. A health withdrawal takes priority.
+
+At 60% health or higher the player can try a stamina break at a clear
+endpoint. It lasts up to 20 seconds with a two-minute cooldown. The
+target is 20% stamina while clearing a group or 10% for an ordinary
+break. The controller scores net stamina gain separately from health,
+rejects relief credit if the trial consumed supplies and counts the time
+away from earning XP. It keeps walking during a forced departure.
 
 After a death, three distinct kernel stand-downs for failure to enter
 combat over at least two played minutes can request one client refresh.
@@ -444,10 +504,13 @@ Room for preview, Go Live and End Stream. Ctrl+C in the encoder terminal
 stops sending video without stopping the player. After a live output
 error the encoder can retry after 3, 6 and 9 seconds. A minute of steady
 output resets this allowance. Retries keep the original stop time.
-The encoder also stops when the viewer socket closes or the source is missing
-for 90 seconds.
-Use `--port` to match a custom viewer port. A preview defaults to 15 seconds.
-Without a duration, the YouTube encoder runs until stopped or disconnected.
+A timed YouTube run can reconnect to the same camera if the viewer socket
+closes. When the feed is missing the encoder displays a waiting screen and
+stops after 90 seconds without frames. Use `--port` to select the local
+viewer and `--title` for a short public label. A preview defaults to 15
+seconds. Without a duration, a single camera stops on disconnect.
+An optional `--inset-port` adds a second viewer. Only that mode can
+promote another camera when the primary goes offline.
 
 ## Compare policies
 
@@ -642,7 +705,11 @@ trip. Reconnecting within a launch preserves its schedule. A later
   A healing kit has charges. A successful heal or a failed skill check
   requires a matching message, a decrease by one charge and agreement
   on how many are left. The reported amount and the observed net HP
-  change can differ.
+  change can differ. E3 withholds session kits at known zero stamina.
+  With health at 60% or higher, it also defers top-offs when five times
+  the remaining stamina cannot exceed 10% of maximum health. This keeps
+  the kit available at lower health and preserves other consumable options.
+  The review counts entries into these holds separately from spent charges.
 * `memory.js` distinguishes task activity from strategic progress. A kill alone,
   walking, opening doors and spending banked XP cannot reset the strategic
   clock. At two minutes the planner reevaluates, at five it tries a different
