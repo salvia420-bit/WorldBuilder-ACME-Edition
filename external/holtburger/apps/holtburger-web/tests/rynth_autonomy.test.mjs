@@ -827,6 +827,35 @@ test("withdrawal only retires an XP trail starting near the group being left", (
   }
 });
 
+test("a long retreat protects the origin for five minutes after release, including bent retraces", () => {
+  const { c, memory: m } = fixture();
+  c.bot = { combat: {} };
+  const w = fieldWithdrawal(c);
+  const here = { ...pose, x: pose.x+405 };
+  const next = { ...here, kind:"scout", distance:48, x:here.x+48 };
+  const danger = { ...pose, kind:"revisit", distance:405 };
+  const back = g => roamOptions([g,next],m,here)[0];
+  w.observe(pose,{ current:19,max:100 },true,true);
+  m.elapsed += 540000;
+  w.observe(here,{ current:35,max:100 },true,true);
+  observeRoaming(m,here,false,()=>{});
+  assert.equal(back(danger).diverted,"withdrawal");
+  for (const change of [{guid:42},{quest:"required"},{kind:"shop"},{kind:"scout",x:here.x+48}]) {
+    const g = { ...danger,...change };
+    assert.equal(back(g),g);
+  }
+  const far = { ...pose, x:pose.x-100 };
+  const retrace = { ...far, kind:"retrace", distance:505, trail:[far,pose,here] };
+  assert.equal(back(retrace).diverted,"withdrawal");
+  const safe = { ...retrace, trail:[far,{ ...far,y:100 },{ ...here,y:100 },here] };
+  assert.equal(back(safe),safe);
+  assert.equal(roamOptions([danger],m,here)[0],danger);
+  m.elapsed += 300000;
+  assert.equal(back(danger),danger);
+  w.observe(here,{ current:40,max:100 },true,true);
+  assert.equal(m.withdrawalOrigin,undefined);
+});
+
 test("a distant sale yields to withdrawal, including a fresh movement tick after each confirmed kill", () => {
   const { c, memory: m } = fixture();
   c.bot = { combat: { kills: 10 } };
@@ -941,6 +970,64 @@ test("the street search can go around steep ground with no wall mesh", () => {
   const legs = streetPlan([], p, target, cliff);
   assert.ok(legs?.some(l => l.y <= 48 || l.y >= 120));
   assert.deepEqual(streetPlan([], p, target, () => undefined), []);
+});
+
+test("a quiet endpoint can finish the five-second check without another lap or a premature rest", () => {
+  for (const test of ["clear","contact","movement","damage","supply","assignment","legacy","busy","expired"]) {
+    const { c, events, memory: m } = fixture();
+    const hp = { current: 18, max: 100 };
+    m.withdrawing = true;
+    c.stats = { vitals: { 1: hp } };
+    c.bot = { host: { snap: { combatMode: 1 }, nearbyRangeM: 60 }, combat: { underAttack: () => false } };
+    if (test === "legacy") c.research = undefined;
+    const rest = fieldRest(c), next = { kind: "scout" };
+    rest.observe(pose,[],true);
+    m.elapsed = 2400;
+    if (test === "assignment") m.assignment = {};
+    if (test === "busy") m.pending = { kind:"shop" };
+    if (test === "supply") next.kind = "shop";
+    if (["assignment","busy","supply","legacy"].includes(test)) {
+      assert.equal(rest.settle(pose,next),false,test);
+      continue;
+    }
+    assert.ok(rest.settle(pose,next));
+    assert.equal(rest.option(pose),undefined);
+    m.elapsed = 4999;
+    if (test === "damage") hp.current--;
+    if (test === "expired") m.elapsed += 4000;
+    rest.observe(test === "movement" ? { ...pose, x: 10 } : pose,
+      test === "contact" ? [{ ...pose, kind:"creature" }] : [],true);
+    if (test === "clear") {
+      assert.equal(rest.option(pose),undefined);
+      assert.ok(rest.settle(pose,next));
+      m.elapsed++;
+      rest.observe(pose,[],true);
+      assert.equal(rest.option(pose).kind,"recover");
+      assert.equal(events.at(-1).elapsedMs,2600);
+    }
+    assert.equal(events.at(-1).type,"rest-probe");
+    assert.equal(events.at(-1).ready,test === "clear");
+    assert.equal(rest.settle(pose,next),false);
+  }
+});
+
+test("retreat avoids a recently passed group only among similarly safe paths", () => {
+  const { memory: m } = fixture();
+  m.elapsed = 100000;
+  m.withdrawalOrigin = { pose };
+  const a = { ...pose, kind: "scout", x: pose.x + 48, distance: 48 };
+  const b = { ...a, x: pose.x - 48 };
+  m.seen["1"] = { ...a, x: a.x + 14, kind: "creature", at: 90000 };
+  const choice = (live=[]) => retreatOptions([a,b],pose,live,m)[0];
+  assert.equal(choice().x,b.x);
+  assert.ok(choice().clearance);
+  assert.equal(choice([{ ...b,kind:"creature" }]),a);
+  m.elapsed += 21000;
+  assert.equal(choice(),a);
+  m.roaming = { recent: [{ xy:[worldX(a.objCellId,a.x),worldY(a.objCellId,a.y)], at:m.elapsed-10000 }] };
+  assert.equal(choice().x,b.x);
+  const supply = { ...a, kind: "shop", supplier: true };
+  assert.equal(retreatOptions([a,supply,b],pose,[],m)[0],supply);
 });
 
 test("clear endpoints permit bounded recovery, cancelled by contact, movement, damage or failed stance", () => {

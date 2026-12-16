@@ -144,6 +144,37 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(r["events"]["kitTopOffHolds"], 1)
         self.assertNotIn("kitCharges", r["events"])
 
+    def test_open_and_crossing_are_independent_and_the_report_does_not_export_door_ids(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(1, "issue", dict(at=1, kind="door", source="physics", registered=True, guid=1987600123)),
+                (2, "unconfirmed", dict(at=2, kind="door")),
+                (3, "issue", dict(at=3, kind="door", source="portal")),
+                (4, "confirmed", dict(at=4, kind="door")),
+                (5, "door-crossed", dict(at=5, confirmed=True)),
+                (6, "door-crossed", dict(at=6, confirmed=False)),
+                (7, "issue", dict(at=7, kind="shop", source="other")),
+                (8, "door-avoid", dict(at=8)),
+                (9, "issue", dict(at=9, kind="door", source="private-label")),
+                (10, "decision", dict(at=10, kind="scout", wallsSkipped=5, shortStep=True, diverted="withdrawal")),
+                (11, "retreat-xp", dict(at=11)),
+                (12, "journey", dict(at=12)),
+                (13, "journey-arrival", dict(at=13)),
+                (14, "journey-result", dict(at=14, reason="withdrawal", better=True)),
+                (15, "journey-result", dict(at=15, reason="measured", better=True)),
+                (16, "rest-probe", dict(at=16, ready=True, elapsedMs=2600))]
+        report = review.summarize(prior, rows, 16)
+        for metric in ("doorPartMatches", "doorPortal", "doorPhysics", "doorOpens", "doorUnconfirmed",
+                       "doorsAvoided", "openCrossings", "wallDecisions", "shortScouts", "avoidedWithdrawal",
+                       "retreatReceipts", "journeys", "journeyArrivals", "journeysMeasured", "journeysBetter",
+                       "restChecks", "clearForRest"):
+            self.assertEqual(report["events"][metric], 1, metric)
+        self.assertEqual(report["events"]["doorRequests"], 3)
+        self.assertEqual(report["events"]["doorCrossings"], 2)
+        self.assertEqual(report["events"]["journeyResults"], 2)
+        self.assertEqual(report["seconds"]["checkingRest"], 2.6)
+        self.assertNotIn("1987600123", str(report))
+        self.assertNotIn("private", str(report).lower())
+
     def test_requested_sitting_is_separate_from_observed_sitting(self):
         prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
         rows = [(30000, "rest-result", dict(at=30000, outcome="success", change=2, elapsedMs=30000,

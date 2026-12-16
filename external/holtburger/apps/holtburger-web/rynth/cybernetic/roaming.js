@@ -164,8 +164,25 @@ export function retreatOptions(options, pose, live, m) {
     const best = safety.get(scouts[0]);
     const minimum = best < 12 ? best : Math.max(best * .9, best - 3);
     const safe = scouts.filter(g => safety.get(g) >= minimum);
+    // A 48 m leg back into the last cluster can appear entirely clear
+    // as soon as that cluster leaves the scan. Break close safety ties
+    // using recent sightings and the path actually walked.
+    if ((m.withdrawalOrigin || m.fatigue) && safe.length > 1) {
+      const recent = Object.values(m.seen || {}).filter(p => p.kind === "creature" &&
+        m.elapsed - p.at <= 30000 && !isEnvCellId(p.objCellId)).map(point);
+      const past = (m.roaming?.recent || []).filter(p => m.elapsed - p.at <= 60000);
+      const merit = new Map();
+      for (const g of safe) {
+        const to = point(g);
+        const gap = Math.min(60,...recent.map(p => separation(to,p)),...threats.map(p => separation(to,p)));
+        const novelty = Math.min(48,...past.map(p => separation(to,p.xy)));
+        merit.set(g,gap + .25 * novelty);
+      }
+      safe.sort((a,b) => merit.get(b) - merit.get(a));
+    }
     const [next] = turnScout(safe, m, pose);
-    if (next && next !== scouts[0]) return [{ ...next, turned: true }, ...scouts.filter(g => g !== next)];
+    if (next && next !== scouts[0]) return [{ ...next, turned: next !== safe[0],
+      clearance: safe[0] !== scouts[0] }, ...scouts.filter(g => g !== next)];
   }
   return [...priority, ...scouts];
 }
@@ -224,11 +241,11 @@ function preferRoute(options, next) {
 
 // Test the line to a destination. An endpoint beyond a recently cleared
 // loop can send the character directly back through its middle.
-function crosses(from, to, center) {
+function crosses(from, to, center, radius = 96) {
   const dx = to[0] - from[0], dy = to[1] - from[1];
   const f = ((center[0] - from[0]) * dx + (center[1] - from[1]) * dy) / (dx * dx + dy * dy);
   if (!(f > 0)) return false;
-  return separation([from[0] + Math.min(f, 1) * dx, from[1] + Math.min(f, 1) * dy], center) < 96;
+  return separation([from[0] + Math.min(f, 1) * dx, from[1] + Math.min(f, 1) * dy], center) < radius;
 }
 
 // A single hunt leg has a 30 s deadline. A speculative spawn across
@@ -237,8 +254,21 @@ function crosses(from, to, center) {
 function fieldLegs(options, m, pose) {
   if (!pose?.objCellId || isEnvCellId(pose.objCellId) || !m.roaming) return options;
   const here = point(pose), cleared = m.roaming.cleared;
+  const danger = m.withdrawalOrigin?.until > m.elapsed && point(m.withdrawalOrigin.pose);
   const reason = g => {
     if (!field(g) || g.guid || g.distance <= 12 || !g.objCellId || isEnvCellId(g.objCellId)) return;
+    if (danger) {
+      // A retrace follows actual corners, not a straight line to the
+      // last reward. Spare a safe route passing around a danger zone.
+      if (g.kind === "retrace" && g.trail?.length) {
+        let from = here;
+        for (let i = g.trail.length-2; i >= 0; i--) {
+          const to = point(g.trail[i]);
+          if (crosses(from,to,danger,48)) return "withdrawal";
+          from = to;
+        }
+      } else if (crosses(here,point(g),danger,48)) return "withdrawal";
+    }
     if (g.kind === "hunt" && g.distance > 192) return "long-hunt";
     if (cleared?.until > m.elapsed && g.kind !== "retrace" && crosses(here, point(g), cleared.center))
       return "recent-loop";

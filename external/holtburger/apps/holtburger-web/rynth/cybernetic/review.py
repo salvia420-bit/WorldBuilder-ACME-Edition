@@ -51,7 +51,8 @@ def journal(db, before, through):
     rows = db.execute("""SELECT time,type,data FROM events WHERE seq>? AND seq<=? AND type IN
         ('controller-build','session','run','disconnect','error','death','respawn','arrival',
          'activity','sample','xp','field-lock','hunt-result','outcome','decision','combat-yield',
-         'departure','departure-result','detour','confirmed','unconfirmed','development',
+         'departure','departure-result','detour','issue','confirmed','unconfirmed','development',
+         'door-avoid','door-crossed','retreat-xp','rest-probe','fatigue','fatigue-end','journey','journey-arrival','journey-result',
          'experiment-result','comparison-start','comparison-result','comparison-censored','supply-outcome','supply-search','kit-exhausted',
          'kit-reserve','stamina-rest','posture-unavailable','door-blocked','diagnostic','load-hold','load-clear','refresh','mode-refused','retreat','retreat-end','shop-quote',
          'rest-result','continue-rest','approach-step','repeated-pull','retreat-stall','retreat-loot','retire-trail','defer-sale')
@@ -188,6 +189,42 @@ def summarize(prior, rows, end):
             counts["repeatedPulls"] += 1
         elif kind == "retire-trail":
             counts["unsafeTrails" if e.get("reason") == "withdrawal" else "emptyTrails"] += 1
+        elif kind == "retreat-xp":
+            counts["retreatReceipts"] += 1
+        elif kind == "rest-probe":
+            counts["restChecks"] += 1
+            if e.get("ready"):
+                counts["clearForRest"] += 1
+            clocks["checkingRest"] += e.get("elapsedMs", 0)
+        elif kind == "fatigue":
+            counts["fatigue"] += 1
+        elif kind == "fatigue-end":
+            clocks["fatigue"] += e.get("elapsedMs", 0)
+            if e.get("reason") == "recovered":
+                counts["fatigueRecovered"] += 1
+        elif kind == "journey":
+            counts["journeys"] += 1
+        elif kind == "journey-arrival":
+            counts["journeyArrivals"] += 1
+        elif kind == "journey-result":
+            counts["journeyResults"] += 1
+            if e.get("reason") == "measured":
+                counts["journeysMeasured"] += 1
+                if e.get("better"):
+                    counts["journeysBetter"] += 1
+        elif kind == "issue" and e.get("kind") == "door":
+            counts["doorRequests"] += 1
+            if e.get("registered"):
+                counts["doorPartMatches"] += 1
+            source = e.get("source")
+            if source in ("physics", "portal", "building", "segment"):
+                counts["door" + source.capitalize()] += 1
+        elif kind == "door-avoid":
+            counts["doorsAvoided"] += 1
+        elif kind == "door-crossed":
+            counts["doorCrossings"] += 1
+            if e.get("confirmed"):
+                counts["openCrossings"] += 1
         elif kind == "hunt-result":
             counts["matched" if e.get("matched") else "unmatched"] += 1
         elif kind == "decision":
@@ -197,6 +234,12 @@ def summarize(prior, rows, end):
                 remembered = e
             if e.get("steepSkipped"):
                 counts["slopeDecisions"] += 1
+            if e.get("wallsSkipped"):
+                counts["wallDecisions"] += 1
+            if e.get("shortStep"):
+                counts["shortScouts"] += 1
+            if e.get("diverted") == "withdrawal":
+                counts["avoidedWithdrawal"] += 1
             if e.get("diverted") in ("long-hunt", "recent-loop"):
                 counts["avoidedLongHunt" if e["diverted"] == "long-hunt" else "avoidedLoop"] += 1
             if e.get("kind") == "hunt" and (e.get("distance") or 0) > 192:
@@ -217,6 +260,8 @@ def summarize(prior, rows, end):
                 counts["retreatDecisions"] += 1
                 if e.get("kind") == "hunt":
                     counts["retreatHunts"] += 1
+            if e.get("clearance"):
+                counts["clearerEndpoints"] += 1
             if (e.get("kind") == "hunt" and e.get("source") == "memory"
                     and isinstance(e.get("distance"), (float, int)) and 28 <= e["distance"] < 54
                     and 1 <= ((e.get("objCellId") or 0) & 65535) <= 64):
@@ -284,9 +329,13 @@ def summarize(prior, rows, end):
             if (e.get("kitCost") or 0) > 0:
                 counts["kitOffers"] += 1
         elif kind == "confirmed":
+            if e.get("kind") == "door":
+                counts["doorOpens"] += 1
             if e.get("kind") in ("raise", "sell", "buy", "equip", "recall", "cram", "merge"):
                 counts[e["kind"]] += 1
         elif kind == "unconfirmed":
+            if e.get("kind") == "door":
+                counts["doorUnconfirmed"] += 1
             counts["unconfirmed"] += 1
         elif kind == "supply-outcome" and e.get("reduced"):
             counts["consumed"] += 1

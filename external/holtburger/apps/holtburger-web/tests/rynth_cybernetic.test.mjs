@@ -1151,6 +1151,40 @@ test("after five unproductive minutes retrace the actual walk, discarding loops 
   assert.deepEqual(trace(m.trail, end, true), [end]);
 });
 
+test("a final XP receipt after withdrawal starts cannot recreate a retired trail", () => {
+  const memory = freshMemory(15);
+  const from = { objCellId: 0x33d9000a, x: 35, y: 34, z: 52 };
+  memory.quests.earlyExit = true;
+  memory.lastXp = 30;
+  memory.trail = [from];
+  const hp = { current: 20, max: 100 };
+  const host = { snap: { pose: from }, TryGetPlayerInventory: () => [], NearbyGuids: () => [] };
+  const bot = { host, combat: { kills: 0 }, router: {}, kernel: { aux: { slots: [] } } };
+  const events = [];
+  const ctx = { bot, memory, stats:{ ...stats, vitals:{ 1:hp } }, variant:"adaptive",
+    get now() { return memory.elapsed; }, emit(t) { events.push(t); } };
+  drive(ctx);
+  memory.elapsed = 10000;
+  ctx.observe();
+  assert.equal(memory.trail,null);
+  memory.elapsed += 13000;
+  memory.metrics.lastXpMs = memory.elapsed;
+  memory.lastXp += 1040;
+  ctx.observe();
+  assert.ok(events.includes("retreat-xp"));
+  assert.equal(memory.trail,null);
+  memory.elapsed += 540000;
+  hp.current = 35;
+  ctx.observe();
+  assert.equal(memory.trail,null);
+  memory.elapsed++;
+  memory.metrics.lastXpMs = memory.elapsed;
+  memory.lastXp += 1040;
+  ctx.observe();
+  assert.deepEqual(memory.trail,[from]);
+  ctx.detach();
+});
+
 test("an empty retrace is used once and never consumes a newer earned trail", () => {
   for (const earned of [true, false]) {
     const memory = freshMemory(15);

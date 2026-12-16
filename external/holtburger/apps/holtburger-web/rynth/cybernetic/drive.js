@@ -315,7 +315,11 @@ export function drive(c) {
     const pose = h.snap.pose;
     m.startCell ??= pose.objCellId;
     if (adaptive && m.recoveringSince == null) {
-      m.trail = trace(m.trail, pose, m.metrics.lastXpMs === c.now);
+      // A kill while escaping still earns XP. It must not recreate
+      // the destination that withdrawal just retired.
+      const earned = m.metrics.lastXpMs === c.now;
+      if (earned && m.withdrawing) emit("retreat-xp", {});
+      m.trail = trace(m.trail, pose, earned && !m.withdrawing);
       if (m.quests.earlyExit && !isEnvCellId(pose.objCellId)) m.streetPose = { ...pose, at: c.now };
     }
     // Returning to the lifestone resets location, not quest completion.
@@ -557,6 +561,7 @@ export function drive(c) {
     const directed = study && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose) : preferred;
     const options = adaptive && m.quests.earlyExit && !trip && !withdrawing && !conserving
       ? turnScout(directed, m, pose) : directed;
+    if ((withdrawing || conserving) && rest.settle(pose,options[0])) return;
     const blocked = exclusions();
     for (const g of options) {
       const legs = plan(pose, g, blocked);
@@ -579,6 +584,7 @@ export function drive(c) {
       emit("decision", { ...m.objective, score: g.score, distance: g.distance, counter: c.goal.counter?.counter,
         retreat: withdrawing || undefined,
         conserve: conserving || undefined,
+        clearance: g.clearance || undefined,
         journey: g.journey,
         turned: c.goal.turned,
         steepSkipped: skipped.steep || undefined,

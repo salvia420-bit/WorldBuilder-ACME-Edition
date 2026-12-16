@@ -27,6 +27,11 @@ export function fieldWithdrawal(c) {
     const retreat = !!field && (active ? hp.current < hp.max * .35 : hp.current <= hp.max * .20 || falling);
     if (active !== retreat) {
       m.withdrawing = retreat;
+      // Long retreats can outlast every ordinary destination cooldown.
+      // Count the return delay from recovery, even across a reconnect.
+      if (retreat) m.withdrawalOrigin = { pose: { ...pose } };
+      else if (!field) delete m.withdrawalOrigin;
+      else if (m.withdrawalOrigin) m.withdrawalOrigin.until = c.now + 300000;
       // Do not let the five-minute XP rule send the character back to
       // the very group it just escaped. More distant trails stay useful.
       if (retreat && m.trail?.length && distance(m.trail[0], pose) <= 48) {
@@ -38,6 +43,7 @@ export function fieldWithdrawal(c) {
         early: (retreat && hp.current > hp.max * .20) || undefined });
     }
     if (!retreat) {
+      if (m.withdrawalOrigin?.until <= c.now) delete m.withdrawalOrigin;
       step = wedge = undefined;
       waitForUnlock = false;
       clearUntil = 0;
@@ -153,7 +159,13 @@ export function fieldFatigue(c) {
 export function fieldRest(c) {
   const { host, combat } = c.bot;
   const posture = postureStudy(c);
-  let quietSince, lastHp, reason;
+  let quietSince, lastHp, reason, probe, checkAfter = 0;
+  function finishProbe(ready) {
+    if (!probe) return;
+    c.emit("rest-probe", { ready, elapsedMs: c.now - probe.at });
+    probe = null;
+    if (!ready) checkAfter = c.now + 15000;
+  }
   function observe(pose, live, withdrawing) {
     const hp = c.stats?.vitals?.[1]?.current, m = c.memory;
     const goal = c.goal?.kind === "recover" && c.goal;
@@ -177,6 +189,11 @@ export function fieldRest(c) {
     reason = purpose;
     if (quiet) quietSince ??= c.now;
     else quietSince = undefined;
+    if (probe) {
+      if (!quiet || reason !== probe.reason || m.pending || m.assignment || goal ||
+          distance(pose,probe.pose) > 2 || c.now - probe.at > 5500) finishProbe(false);
+      else if (c.now - quietSince >= 5000) finishProbe(true);
+    }
     if (!goal) return;
     // A lock, hit, movement or a new arrival ends a rest as soon as the
     // observer sees it, even while another kernel slot owns the actions.
@@ -195,6 +212,21 @@ export function fieldRest(c) {
     if (reason === staminaKey) return { ...pose, key: staminaKey, kind: "recover", score: 60,
       distance: 0, initialStamina: c.stats.vitals[3].current };
     return { ...pose, key, kind: "recover", score: 40, distance: 0, initialHp: lastHp };
+  }
+  // A 48 m walk takes about seven seconds. A quiet endpoint may be lost
+  // before the next decision if we immediately start another walk. Wait
+  // only for the remainder of the existing five-second safety check.
+  function settle(pose, first) {
+    const m = c.memory;
+    if (!c.research || !(m.withdrawing || m.fatigue) || quietSince == null ||
+        c.now - quietSince >= 5000 || c.now < checkAfter || m.cooldown[reason] > c.now ||
+        m.assignment || m.pending || c.goal || first?.kind !== "scout" ||
+        first.quest || first.investigation || first.search || first.nest) {
+      finishProbe(false);
+      return false;
+    }
+    probe ??= { at: c.now, reason, pose: { ...pose } };
+    return true;
   }
   function tick(goal) {
     if (host.snap.combatMode === 1) return posture.begin(goal);
@@ -219,5 +251,5 @@ export function fieldRest(c) {
     c.emit("rest-result", { outcome, elapsedMs: c.now - goal.start, change,
       ...posture.finish(goal, outcome, change) });
   }
-  return { observe, option, tick, finish, interrupt: posture.interrupt };
+  return { observe, option, settle, tick, finish, interrupt: posture.interrupt };
 }
