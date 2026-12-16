@@ -92,7 +92,7 @@ export function fieldWithdrawal(c) {
 export function fieldFatigue(c) {
   const m = c.memory;
   const readings = [];
-  let unlock, clearUntil = 0;
+  let unlock, step, clearUntil = 0;
   function finish(reason) {
     const run = m.fatigue;
     if (!run) return;
@@ -101,6 +101,7 @@ export function fieldFatigue(c) {
       change: Number.isFinite(value) ? value - run.before : undefined });
     delete m.fatigue;
     unlock = false;
+    step = null;
     clearUntil = 0;
     readings.length = 0;
     if (reason === "timeout") m.fatigueAfter = c.now + 60000;
@@ -115,6 +116,13 @@ export function fieldFatigue(c) {
       return false;
     }
     if (m.fatigue) {
+      // While the bot actually walks away, avoid acquiring successive
+      // groups at arm's length. A stall or a combat lock ends the renewal.
+      if (c.goal?.conserve && c.bot?.router?.state === "WALK" && !c.bot.combat.locked &&
+          (!step || distance(pose,step) >= 2)) {
+        step = { ...pose };
+        clearUntil = c.now + 4000;
+      }
       if (fraction >= .20) finish("recovered");
       else if (c.now - m.fatigue.start >= 90000) finish("timeout");
       return !!m.fatigue;
@@ -126,6 +134,7 @@ export function fieldFatigue(c) {
     if (m.pending || m.fatigueAfter > c.now || fraction > .12 || (fraction > .05 && !rapid) ||
         c.goal?.quest || c.goal?.search || c.goal?.investigation || c.goal?.nest) return false;
     m.fatigue = { start: c.now, before: c.stats.vitals[3].current };
+    step = { ...pose };
     unlock = true;
     c.emit("fatigue", { stamina: m.fatigue.before, fraction, rapid, hp: hp.current });
     return true;

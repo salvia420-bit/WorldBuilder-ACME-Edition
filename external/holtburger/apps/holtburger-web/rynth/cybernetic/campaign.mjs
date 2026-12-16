@@ -49,7 +49,7 @@ class ElevatedAccount extends Error {}
 function policyDigest() {
   const base = fileURLToPath(new URL(".", import.meta.url));
   const hash = createHash("sha256");
-  const dependencies = ["../bot.js", "../webhost.js", "../loot_loop.js", "../combat_loop.js", "../supervisor.cjs",
+  const dependencies = ["../bot.js", "../webhost.js", "../loot_loop.js", "../combat_loop.js", "../indoor_router.js", "../supervisor.cjs",
     "../vt/support/consumables.js", "../vt/support/supplies.js"];
   for (const file of [...readdirSync(base).filter(f => /\.(m?js|py)$/.test(f) || f === "protocol.html").sort(), ...dependencies])
     hash.update(file).update(readFileSync(join(base, file)));

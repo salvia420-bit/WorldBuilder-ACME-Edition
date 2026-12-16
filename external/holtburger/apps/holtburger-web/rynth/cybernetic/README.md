@@ -204,6 +204,10 @@ can favor eligible live sightings for five minutes. `journey-result`
 compares XP per played minute since departure with the preceding twelve
 minutes. No arrival alone counts as a win. A full minute without closing
 12 m, an unsafe encounter or leaving the area can end a trial early.
+After four minutes on site, a departure beyond 240 m freezes site XP
+and releases all steering. The full five-minute comparison still runs,
+including any time and earnings outside the site. `awayMs` records the
+time after departure. Earlier departures stay inconclusive.
 The same area is unavailable for 30 minutes after a win or two hours
 otherwise. Only the private journal stores the destination.
 
@@ -262,7 +266,8 @@ Stamina below 20% raises resource pressure. At 5% or less the autonomous
 model separates tired field decisions from routine comparisons. It can
 also act at 12% or less after a loss of at least five percentage points
 in 20 seconds. The character finishes its current encounter, gets four
-seconds to move clear, then limits new locks to 4 m. The attempt ends
+seconds to move clear, then limits new locks to 4 m. Each 2 m of movement
+on a stamina recovery walk renews the four seconds. The attempt ends
 at 20% stamina, after 90 seconds or on an interruption. A timeout delays
 the next attempt for a minute. A health withdrawal takes priority.
 
@@ -376,6 +381,11 @@ the same walkable slope threshold as the indoor router. If a clear scout
 is available it sets aside candidates that cross steep ground. Close
 contacts, quest steps, unknown terrain and an otherwise empty set retain
 their fallbacks. The street search can detour around the same steep cells.
+Autonomous scouts check each straight walk against loaded building walls.
+If at most three headings remain and at least four failed, the planner
+also tries distinct 24 m destinations on the rejected headings. Each
+shorter walk has its own visit history and cooldown. `wallsSkipped` and
+`shortStep` distinguish these decisions from rejected slopes.
 After two minutes without progress near a vendor, ordinary hunting and
 scouting also use the street search to leave town. `slopeDecisions` records
 decisions with at least one candidate set aside.
@@ -659,7 +669,24 @@ trip. Reconnecting within a launch preserves its schedule. A later
   away from the destination. The controller waits at most ten played
   seconds for these meshes, then falls back to the local preview. The
   controller checks for newly loaded meshes again on a measured stall.
-  The grid does not represent moving objects, slopes or gate states.
+  A* on this grid uses terrain slopes where available and charges for
+  crossing a registered closed door. The last few metres through narrow
+  openings use the EnvCell portal polygons.
+* `doors.js` joins a live ACE door to a floor-level portal or to the
+  placed building's exact model, origin and part index. A single GfxObj
+  may represent a whole shop. Only a separate part that fits inside the
+  door area can leave the wall grid. Locked leaves stay solid. A closed
+  usable leaf adds 12 m of equivalent travel cost plus 8 m per recent
+  failed attempt. Indoor A* ranks distinct openings even when they share
+  a neighbour. These costs are initial estimates.
+  The controller checks the walk ahead in world coordinates. An entity
+  physics sweep can corroborate the live door, but a contact alone has
+  no GUID. After stopping, the controller checks the live state again
+  before issuing a normal use. `issue.source` records the evidence for
+  each door request. The ethereal physics bit confirms opening, and
+  `door-crossed` records subsequent movement beyond the doorway. A
+  use-done response alone confirms neither. All decisions run on the
+  client and use the same interfaces in protocol and rendered sessions.
 * `compile_world.py` checks landblock IDs and entity references before atomic
   replacement. WCID/name conflicts go into a separate table. `store.mjs`
   supplies the current indoor block or a seven-by-seven outdoor neighborhood,

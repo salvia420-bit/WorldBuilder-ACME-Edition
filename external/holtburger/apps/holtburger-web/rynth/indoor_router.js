@@ -427,7 +427,7 @@ export function nearestCell(graph, x, y, z = NaN) {
 }
 
 // Minimal binary min-heap keyed on f-score (replaces C# PriorityQueue, :288).
-class MinHeap {
+export class MinHeap {
   constructor() {
     this.a = [];
   }
@@ -566,7 +566,11 @@ function aStarCells(nodes, fromCell, toCell, opts, bodySized) {
       if (bodySized && edgeTooLow(nodes, current, nbId)) continue;
       if (edgeIsDrop(overrides, current, nbId, curNode, nbNode)) continue;
       if (nbId !== to && hazards && hazards.has(nbId)) continue;
-      const tentG = gCur + dist2d(curNode, nbNode);
+      // Optional observed door-use cost in metres. A nonnegative
+      // penalty preserves the straight-line lower bound.
+      const extra = opts.edgePenalty?.(current, nbId) ?? 0;
+      if (!Number.isFinite(extra)) continue;
+      const tentG = gCur + dist2d(curNode, nbNode) + Math.max(0, extra);
       if (tentG < (gScore.has(nbId) ? gScore.get(nbId) : Infinity)) {
         cameFrom.set(nbId, current);
         gScore.set(nbId, tentG);
@@ -659,6 +663,7 @@ export function toLegs(graph, path, opts = {}) {
       const after = Math.min(DOORWAY_STEP_M, gap(i, i + 1) / 2);
       legs.push({ ...local(aId, d.at.x - nx * before, d.at.y - ny * before, d.bottom), arriveM: DOORWAY_ARRIVE_M, doorway: true });
       legs.push({ ...local(bId, d.at.x + nx * after, d.at.y + ny * after, d.bottom), arriveM: DOORWAY_ARRIVE_M, doorway: true });
+      if (d.passage) legs.at(-2).passage = legs.at(-1).passage = d.passage;
     }
     if (!exitDoor && opts.lastCentre !== false) {
       const lastId = ids[ids.length - 1];

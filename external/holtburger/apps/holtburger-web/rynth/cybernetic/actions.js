@@ -60,6 +60,7 @@ export function transactions(c) {
   c.message = text => {
     if (c.research) hearContract(c, text);
     const p = m.pending;
+    if (p?.kind === "door" && /^The door is locked!$/i.test(text.trim())) p.locked = true;
     if (p?.kind === "talk" && text.startsWith(p.name + " tells you,")) p.answered = true;
     if (p?.quest === "polarStart" && /^Alessandro Mardor tells you,.*polardillo/i.test(text)) p.accepted = true;
     if (p?.quest === "mukkirStart" && /^Royal Guard tells you,.*mukkir/i.test(text)) p.accepted = true;
@@ -141,7 +142,7 @@ export function transactions(c) {
     // Hold the next order until it settles. A missing reward must not cause
     // an accomplished transfer to be sent again.
     if (ok && p.quest === "earlyExit" && m.lastXp <= p.before && c.now - p.at < wait) return;
-    if (!ok && p.sent && c.now - p.at < wait) return;
+    if (!ok && p.sent && !(p.kind === "door" && p.locked) && c.now - p.at < wait) return;
     h.releaseItemAction(owner);
     m.pending = null;
     if (p.kind === "talk" && p.quest?.startsWith("warden-") && m.trip) {
@@ -178,11 +179,13 @@ export function transactions(c) {
       const previous = m.places[p.key];
       if (previous && p.at - previous.at >= 120000) previous.streak = 0;
       record(m, p.key, ok ? "success" : "unconfirmed", c.now - p.at);
-      if (!ok && m.places[p.key].streak >= 3) {
+      if (!ok && (p.locked || m.places[p.key].streak >= 3)) {
+        if (p.locked) m.cooldown[p.key] = c.now + 120000;
         if (c.variant === "adaptive" && c.goal?.kind === "leave") m.cooldown[p.key] = c.now + 30000;
         if (c.expedition && m.trip?.phase === "hub") m.cooldown[p.key] = c.now + 20000;
+        if (p.locked) m.places[p.key].lockedUntil = m.cooldown[p.key];
         if (p.edge) (m.edges ??= {})[p.edge] = m.cooldown[p.key];
-        emit("door-blocked", { key: p.key, edge: p.edge, until: m.cooldown[p.key] });
+        emit("door-blocked", { key: p.key, edge: p.edge, until: m.cooldown[p.key], locked: p.locked });
         c.finish("blocked");
         return;
       }

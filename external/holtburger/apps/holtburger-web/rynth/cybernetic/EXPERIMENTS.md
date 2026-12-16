@@ -897,3 +897,40 @@ detects the drop at 138 HP and 21 stamina, 34.6 seconds before death.
 The same replay signals 42.2 and 51.0 seconds before two recent Sanamar
 deaths. Only the next field trials can test whether moving clear at
 that point improves survival and XP per played minute.
+
+On December 16, the next Sanamar trial covered 486 m in 141 seconds
+and earned 1,664 XP on the way. It earned 30,640 more over the next
+291 seconds. The previous policy classified the trial as a departure
+nine seconds short of the comparison. Keep that historical result.
+New trials retain a five-minute comparison after at least four minutes
+on site and stop attributing site earnings when the character leaves.
+
+The next Holtburg trial covered 1,949 m in 310 seconds. The 4,128 XP
+in transit and 33,443 at the site yielded 4,155 XP per minute until
+withdrawal, compared with 3,687 before departure. The character had
+already exhausted its stamina, so subsequent recovery time makes that
+rate optimistic. The initial four-second pause in acquisition had
+expired during the walk to safety. The next policy renews the pause
+only during an observed recovery walk that continues making progress.
+
+### Door passages and street routing
+
+A twelve-hour sample per character ending near 15:17 UTC on December
+16 included 216 door requests. The client received 212 use-done events
+on those requests but only 11 confirmations of the ethereal physics
+state. The next trial measures opening and physical passage separately.
+The opening bit can arrive before a crossing and can clear on its own.
+
+The Sanamar healer has two entrances to one outdoor cell and a high
+sill between them. Its entire building shell is a single GfxObj.
+A local replay with real DAT portal geometry and simulated door states
+selected the west entrance on the observed approach. A west cooldown
+redirected the route north. With the west door open, the controller
+walked toward it without issuing another use. The same replay preserves
+the neighbouring walls. A live crossing still needs field evidence.
+
+The Sanamar client resumed at 15:18 UTC with 1,953,947 XP. Its first
+street route used nine intermediate points to exit a recurring doorway
+loop. The following hunt registered a lock within 2 m and the character
+reached 1,955,153 XP. Route completion alone does not establish a
+successful door interaction.

@@ -2230,7 +2230,7 @@ test("street geometry uses the placed yaw, ignores roofs and drains each WASM ha
   const { blockWalls } = await import("../rynth/cybernetic/streets.js");
   let releases = 0, loads = 0;
   const free = () => { releases++; };
-  const placement = { isBuilding: true, x: 4, y: 6, qx: 0, qy: 0, qz: Math.SQRT1_2,
+  const placement = { isBuilding: true, x: 4, y: 6, z: 50, qx: 0, qy: 0, qz: Math.SQRT1_2,
     qw: Math.SQRT1_2, modelId: 42, free };
   const positions = [0, 0, 0, 0, 0, 2, 4, 0, 0, 0, 0, 4, 4, 0, 4, 4, 1, 4];
   const walls = await blockWalls({
@@ -2247,7 +2247,9 @@ test("street geometry uses the placed yaw, ignores roofs and drains each WASM ha
   }, 0x8102);
   assert.equal(loads, 1);
   assert.equal(releases, 5);
-  assert.deepEqual(walls, [[[24772, 390], [24772, 392]], [[24792, 390], [24792, 392]]]);
+  assert.deepEqual(walls.map(line => [...line]), [[[24772, 390], [24772, 392]], [[24792, 390], [24792, 392]]]);
+  assert.deepEqual(walls.map(line => line.part), [24772,24792].map(originX => ({
+    landblockId: 0x81020000, modelId: 42, originX, originY: 390, z: 50, partIndex: 0 })));
 });
 
 test("street fetches yield after ten seconds without repeatedly starting more loads", async () => {
@@ -2536,7 +2538,7 @@ test("street visits cross a measured threshold in both directions and reject win
   assert.equal(route(graph, keeper, leave).at(-2).lb, next);
 });
 
-test("two entrances sharing a Sanamar outdoor cell are distinct attempts, with the real door legs", () => {
+test("two entrances sharing a Sanamar outdoor cell are distinct attempts, with the real door legs", async () => {
   const start = { objCellId: 0x32d9003c, x: 182.9, y: 89.92, z: 52 };
   const healer = { objCellId: 0x32d90131, x: 152.9, y: 59.9, z: 52,
     kind: "vendor", wcid: 30039, name: "Healer Deme du Laur" };
@@ -2555,6 +2557,21 @@ test("two entrances sharing a Sanamar outdoor cell are distinct attempts, with t
   const first = next();
   const north = route(graph, start, first);
   assert.ok(Math.abs(north[0].y - 67.49) < .01 && north[1].y > north[2].y);
+  const { doorGraph, senseDoors } = await import("../rynth/cybernetic/doors.js");
+  const host = { TryGetObjectState: id => id === 11 ? 0x10008 : 0x1000c,
+    TryGetObjectBoolProperty: () => false };
+  const leaves = [{ ...start, x: 152.85, y: 65.3, guid: 11, kind: "door" },
+    { ...start, x: 148.54, y: 61.2, guid: 12, kind: "door" }];
+  const observed = () => doorGraph(graph,senseDoors(host,leaves,memory));
+  const openWest = route(observed(),start,first);
+  assert.equal(openWest[1].passage.guid,12);
+  assert.equal(openWest[1].passage.mode,"open");
+  host.TryGetObjectState = () => 0x10008;
+  host.TryGetObjectBoolProperty = (id,key) => id === 11 && key === 3;
+  assert.equal(route(observed(),start,first)[1].passage.guid,12);
+  host.TryGetObjectBoolProperty = (_,key) => key === 3;
+  assert.equal(route(observed(),start,first),null);
+  assert.deepEqual(route(graph,start,first),north);
   record(memory, first.key, "blocked", 23000);
   memory.places[first.key].failedEntrance = { ...north[0], objCellId: north[0].lb, at: 0 };
   memory.elapsed = 130000;
@@ -2640,6 +2657,42 @@ test("an optional shop door waits for a close first attempt but retains a fallba
     tick();
     assert.equal(memory.pending.kind,"door");
     assert.equal(memory.pending.range,attempts ? 3.5 : 1.5);
+    ctx.detach();
+  }
+});
+
+test("a door that opens, locks, vanishes or moves off the route during the stop never receives a stale use", () => {
+  for (const change of ["open","locked","gone","aside","other"]) {
+    const memory = freshMemory(1);
+    memory.quests.earlyExit = true;
+    memory.elapsed = 10000;
+    const p = { objCellId: 0x33d90001, x:16.5, y:8, z:52 };
+    let changed = false, uses = 0;
+    const host = { snap:{ pose:p, combatMode:1 }, TryGetPackRoom:()=>null,
+      TryGetPlayerInventory:()=>[], NearbyGuids:()=>changed && change==="gone" ? [] : [37], ObjectIsPlayer:()=>false,
+      TryGetObjectDescFlags:()=>changed && change==="other" ? 0 : 0x1000,
+      TryGetObjectPosition:()=>({ ...p, x:18, y:changed && change==="aside" ? 10 : 8 }),
+      TryGetObjectWcid:()=>1, TryGetObjectIntProperty:()=>0, TryGetObjectName:()=>"Door",
+      TryGetObjectState:()=>changed && change==="open" ? 4 : 0,
+      TryGetObjectBoolProperty:(_,id)=>changed && change==="locked" && id===3,
+      tryClaimItemAction:()=>true, UseObject:()=>{ uses++; return true; } };
+    const router = { follow(legs) { this.route=legs; this.state="WALK"; this.leg=0; },
+      cancel() { this.state="IDLE"; } };
+    const bot = { host, combat:{kills:0}, router, kernel:{aux:{slots:[]}} };
+    const errors = [];
+    const ctx = { bot, memory, stats, variant:"adaptive", requestFact(){},
+      get now() { return memory.elapsed; }, emit(kind,e) { if (kind==="error") errors.push(e); } };
+    drive(ctx);
+    const tick = () => { ctx.observe(); bot.kernel.aux.slots[0].tick(); };
+    ctx.goal = { ...p, x:30, kind:"shop", key:"shop:100:1,1", attempts:0, start:10000, initialXp:0 };
+    tick();
+    assert.equal(router.state,"IDLE");
+    changed = true;
+    memory.elapsed += 800;
+    tick();
+    assert.deepEqual(errors,[]);
+    assert.equal(uses,0);
+    assert.equal(memory.pending,null);
     ctx.detach();
   }
 });

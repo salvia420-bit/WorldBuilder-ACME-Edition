@@ -28,23 +28,64 @@ export function steepTerrain(height) {
   };
 }
 
-export function fieldRoutes(options, pose, height) {
-  if (!height || !pose?.objCellId || isEnvCellId(pose.objCellId)) return options;
+// Intersect the actual walk with the torso-height slice of each wall.
+// Grid rounding alone misses the first metre beside an arbitrary facade.
+export function crossesWall(x, y, dx, dy, walls) {
+  for (const [[a,b],[c,d]] of walls) {
+    const u = c-a, v = d-b;
+    const det = dx*v - dy*u;
+    if (Math.abs(det) < 1e-8) continue;
+    const s = ((a-x)*dy - (b-y)*dx) / det;
+    if (s < 0 || s > 1) continue;
+    const t = ((a-x)*v - (b-y)*u) / det;
+    if (t > 0 && t <= 1) return true;
+  }
+  return false;
+}
+
+export function fieldRoutes(options, pose, height, walls = [], shorter, skipped) {
+  if ((!height && !walls.length) || !pose?.objCellId || isEnvCellId(pose.objCellId)) return options;
   const steep = steepTerrain(height);
   const x = worldX(pose.objCellId, pose.x), y = worldY(pose.objCellId, pose.y);
-  let alternative = false;
-  const passable = options.filter(g => {
-    if (!["scout","hunt","revisit"].includes(g.kind) || g.quest || g.search || g.nest ||
-        g.investigation || !g.objCellId || isEnvCellId(g.objCellId) || g.distance <= 12) return true;
+  let wallsHit = 0;
+  const open = (g, original) => {
     const dx = worldX(g.objCellId, g.x) - x, dy = worldY(g.objCellId, g.y) - y;
     const metres = Math.hypot(dx, dy);
+    if (g.kind === "scout" && crossesWall(x,y,dx,dy,walls)) {
+      if (original) wallsHit++;
+      return false;
+    }
     for (let d = 2; d < Math.min(120, metres); d += 2) {
       if (steep(x + dx * d / metres, y + dy * d / metres)) return false;
     }
-    if (g.kind === "scout") alternative = true;
     return true;
+  };
+  let count = 0;
+  const blocked = [];
+  const passable = options.filter(g => {
+    if (!["scout","hunt","revisit"].includes(g.kind) || g.quest || g.search || g.nest ||
+        g.investigation || !g.objCellId || isEnvCellId(g.objCellId) || g.distance <= 12) return true;
+    const good = open(g, true);
+    if (g.kind === "scout") {
+      if (good) count++;
+      else if (g.distance > 36) blocked.push(g);
+    }
+    return good;
   });
+  const removed = options.length - passable.length;
+  if (shorter && count <= 3 && blocked.length >= 4) {
+    const keys = new Set(passable.map(g => g.key));
+    for (const g of blocked) {
+      const step = shorter(g);
+      if (!step || keys.has(step.key) || !open(step)) continue;
+      keys.add(step.key);
+      passable.push(step);
+      count++;
+    }
+  }
   // A route across a bridge or a floor above the terrain can still be
   // possible. Leave the original fallback intact if every scout fails.
-  return alternative && passable.length < options.length ? passable : options;
+  if (!count || !removed) return options;
+  if (skipped) Object.assign(skipped, { walls: wallsHit, steep: removed - wallsHit });
+  return passable;
 }

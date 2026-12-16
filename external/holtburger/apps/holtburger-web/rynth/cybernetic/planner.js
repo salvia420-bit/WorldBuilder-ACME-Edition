@@ -7,6 +7,7 @@ import { utility, random } from "./memory.js";
 import { distance } from "./trail.js";
 import { productiveAreas } from "./grounds.js";
 import { yieldBonus } from "./yields.js";
+import { doorCost } from "./doors.js";
 export { distance };
 
 // Random outdoor frontiers have no authoritative elevation. The shared
@@ -19,6 +20,23 @@ export function distanceToGoal(pose, goal) {
 export function tile(p) {
   return isEnvCellId(p.objCellId) ? String(p.objCellId)
     : [Math.floor(worldX(p.objCellId, p.x) / 24), Math.floor(worldY(p.objCellId, p.y) / 24)].join(",");
+}
+
+// A short alternative gets its own tile, visit history and utility.
+// Never inherit the cooldown or prediction of an unreachable endpoint.
+export function shortScout(pose, far, m) {
+  const x = worldX(pose.objCellId, pose.x), y = worldY(pose.objCellId, pose.y);
+  const dx = worldX(far.objCellId, far.x) - x, dy = worldY(far.objCellId, far.y) - y;
+  const metres = Math.hypot(dx,dy);
+  if (!(metres > 36)) return;
+  const p = worldToOutdoorCell(x + 24*dx/metres, y + 24*dy/metres, pose.z);
+  const dest = { ...p, objCellId: p.lb };
+  const id = tile(dest);
+  if (id === tile(pose)) return;
+  const g = { ...dest, kind: "scout", key: "scout::" + id,
+    priority: m.visits[id] ? -16 : 6, reward: 10, distance: 24, shortStep: true };
+  g.score = utility(g, m, true);
+  if (Number.isFinite(g.score)) return g;
 }
 
 export function advancement(stats, memory, loadout) {
@@ -72,21 +90,34 @@ function street(graph, cell, excludeEdges, approachFrom, avoid) {
   }
   const exit = findExitPath(grounded, cell, { bodySized: true, excludeEdges });
   if (!exit?.exitDoor) return null;
-  const room = grounded.get(exit.exitCell);
   let best;
-  // The healer's two doors lead to the SAME outdoor cell. Rank the
-  // actual openings, preserving the selected polygon for both leg lists.
-  for (const door of room.doors) {
-    if (!room.exits.includes(door.other)) continue;
-    const { at, normal, bottom } = door;
-    const scale = 2.5 / Math.hypot(normal.x, normal.y);
-    if (!Number.isFinite(scale)) continue;
-    const outside = worldToOutdoorCell(at.x + normal.x * scale, at.y + normal.y * scale, bottom);
-    const point = { ...outside, objCellId: outside.lb };
-    const retry = avoid && distance(avoid, point) < 1;
-    const score = (approachFrom ? distance(approachFrom, point) : 0) + (retry ? 1000 : 0);
-    if (!best || score < best.score)
-      best = { ...exit, exitDoor: door, outside: { ...outside, arriveM: 1 }, score };
+  const sensed = [...grounded.values()].some(n => n.doors?.some(d => d.passage));
+  const exits = sensed ? [...grounded.keys()].filter(id => grounded.get(id).exits?.length) : [exit.exitCell];
+  for (const exitCell of exits) {
+    const room = grounded.get(exitCell);
+    const path = sensed ? findPath(grounded, cell, exitCell, { bodySized: true, excludeEdges,
+      edgePenalty: (a,b) => doorCost(grounded,a,b) }) : exit.path;
+    if (!path) continue;
+    let travel = 0;
+    for (let i = 1; i < path.length; i++) {
+      const a = grounded.get(path[i-1]).pos, b = grounded.get(path[i]).pos;
+      travel += Math.hypot(a.x-b.x,a.y-b.y) + doorCost(grounded,path[i-1],path[i]);
+    }
+    // The healer's two doors lead to the SAME outdoor cell. Rank the
+    // actual openings, preserving the selected polygon for both leg lists.
+    for (const door of room.doors) {
+      if (!room.exits.includes(door.other)) continue;
+      const { at, normal, bottom } = door;
+      const scale = 2.5 / Math.hypot(normal.x, normal.y);
+      if (!Number.isFinite(scale)) continue;
+      const outside = worldToOutdoorCell(at.x + normal.x * scale, at.y + normal.y * scale, bottom);
+      const point = { ...outside, objCellId: outside.lb };
+      const retry = avoid && distance(avoid, point) < 1;
+      const score = travel + (door.passage?.cost ?? 0) +
+        (approachFrom ? distance(approachFrom, point) : 0) + (retry ? 1000 : 0);
+      if (!best || score < best.score)
+        best = { path, exitCell, exitDoor: door, outside: { ...outside, arriveM: 1 }, score };
+    }
   }
   return best ?? null;
 }
@@ -170,6 +201,7 @@ function counter(graph, vendor, pose) {
 }
 
 export function route(graph, pose, goal, excludeEdges) {
+  const edgePenalty = (a,b) => doorCost(graph,a,b);
   if (goal.kind === "retrace") {
     return goal.trail.slice(0, -1).reverse().map(p =>
       ({ lb: p.objCellId, x: p.x, y: p.y, z: p.z, arriveM: 1.5 }));
@@ -182,7 +214,7 @@ export function route(graph, pose, goal, excludeEdges) {
     if (window) return window;
     const entry = street(graph, goal.objCellId, excludeEdges, pose, goal.avoidEntrance);
     if (!entry) return null;
-    const path = findPath(graph, entry.exitCell, goal.objCellId, { bodySized: true, excludeEdges });
+    const path = findPath(graph, entry.exitCell, goal.objCellId, { bodySized: true, excludeEdges, edgePenalty });
     if (!path) return null;
     // Build the doorway sequence together. Two faces of a thin vestibule
     // can be closer together than the router's usual approach distance.
@@ -194,18 +226,20 @@ export function route(graph, pose, goal, excludeEdges) {
     const exit = street(graph, pose.objCellId, excludeEdges, goal);
     return exit && [...toLegs(graph, exit.path, { doorways: true, exitDoor: exit.exitDoor }), exit.outside];
   }
-  let path = findPath(graph, pose.objCellId, goal.objCellId, { bodySized: true, excludeEdges });
+  let path = findPath(graph, pose.objCellId, goal.objCellId, { bodySized: true, excludeEdges, edgePenalty });
   // The Hub starts in a loft. Its open shaft connects the upper and
   // lower cells at the same horizontal centre. Never plan its reverse.
   if (!path && pose.objCellId >>> 16 === 0x8a02 && goal.objCellId >>> 16 === 0x8a02 && pose.z > goal.z + 4) {
     const shafts = [[0x8a020211, 0x8a0201c9], [0x8a0201c1, 0x8a02015f]];
     const descent = findPath(graph, pose.objCellId, goal.objCellId,
-      { bodySized: true, excludeEdges, walkableOverrides: new Set(shafts.map(([a, b]) => edgeKey(a, b))) });
+      { bodySized: true, excludeEdges, edgePenalty, walkableOverrides: new Set(shafts.map(([a, b]) => edgeKey(a, b))) });
     if (descent && shafts.every(([top, below]) =>
         !descent.some((a, k) => a === below && descent[k + 1] === top))) path = descent;
   }
   if (!path) return null;
   if (goal.kind === "shop") return [...toLegs(graph, path, { doorways: true, lastCentre: false }), end];
+  if (path.some((id,i) => i && doorCost(graph,path[i-1],id)))
+    return [...toLegs(graph, path, { doorways: true, lastCentre: false }),end];
   const legs = toLegs(graph, path).slice(1).map(l => ({ ...l, arriveM: 1.65 }));
   if (goal.kind !== "scout" || !legs.length) legs.push(end);
   return legs;

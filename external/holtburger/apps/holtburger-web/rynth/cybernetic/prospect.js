@@ -103,7 +103,8 @@ export function fieldStudy(c) {
     const better = reason === "measured" && rate > run.rate;
     emit("journey-result", { key: run.key, reason, duration, xp, rate, previousRate: run.rate, better,
       travelMs: (run.arrived ?? c.now) - run.start, remaining: run.remaining,
-      fieldXp: run.arrived == null ? undefined : m.lastXp - run.landingXp });
+      awayMs: run.left == null ? undefined : c.now - run.left,
+      fieldXp: run.arrived == null ? undefined : (run.departureXp ?? m.lastXp) - run.landingXp });
     s.after = c.now + (better ? 1200000 : 600000);
     s.cooldowns.push({ center: run.center, until: c.now + (better ? 1800000 : 7200000) });
     delete s.open;
@@ -121,7 +122,13 @@ export function fieldStudy(c) {
     if (m.withdrawing || hp.current < hp.max * .45) return finish("withdrawal");
     run.remaining = gap(xy(pose), run.center);
     if (run.arrived != null) {
-      if (run.remaining > 240) return finish("left");
+      // A late departure counts against the full five-minute comparison.
+      // Stop steering and freeze the site's own receipts at the boundary.
+      if (run.remaining > 240 && run.left == null) {
+        if (c.now - run.arrived < 240000) return finish("left");
+        run.left = c.now;
+        run.departureXp = m.lastXp;
+      }
       if (c.now - run.arrived >= 300000) finish("measured");
       return;
     }
@@ -136,7 +143,7 @@ export function fieldStudy(c) {
     }
   }
   function steer(options, pose) {
-    if (!options.length || !ordinary(options[0]) || m.roaming?.departing || m.assignment ||
+    if (!options.length || !ordinary(options[0]) || run?.left != null || m.roaming?.departing || m.assignment ||
         m.withdrawing || m.pending || !outside(pose)) return options;
     if (run) {
       // Consider only live, eligible sightings. An encounter in transit

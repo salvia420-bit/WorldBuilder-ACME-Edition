@@ -14,7 +14,9 @@ import { headOrder, upgrade } from "../rynth/cybernetic/outfit.js";
 import { abandonOnWithdrawal, blockedScout, fieldRange, fieldStranded, observeRoaming, repeatedPull, retreatOptions,
   roamOptions, turnScout } from "../rynth/cybernetic/roaming.js";
 import { steepTerrain, fieldRoutes } from "../rynth/cybernetic/terrain.js";
-import { streetPlan } from "../rynth/cybernetic/streets.js";
+import { streetPlan, streetRouter } from "../rynth/cybernetic/streets.js";
+import { shortScout, route } from "../rynth/cybernetic/planner.js";
+import { senseDoors, doorGraph, doorWalls, doorOnPath, crossedDoor } from "../rynth/cybernetic/doors.js";
 import { worldX, worldY } from "../rynth/nav_frame.js";
 import { supportsAutonomy } from "../rynth/cybernetic/store.mjs";
 import { fieldRest, fieldWithdrawal, fieldFatigue } from "../rynth/cybernetic/recovery.js";
@@ -51,6 +53,144 @@ test("only a timely outdoor sample can locate an older unpositioned yield", () =
   assert.equal(Object.values(s.places)[0].second, 1000);
   assert.equal(s.losses.length, 1);
   assert.equal(s.receipts[0].gain,20000);
+});
+
+function doorFixture() {
+  const m = freshMemory(4);
+  const base = pose.objCellId & 0xffff0000;
+  const x = worldX(base,0), y = worldY(base,0);
+  const part = { landblockId: base >>> 0, modelId: 0x2001032, originX: x, originY: y, partIndex: 0 };
+  const leaf = { ...pose, kind: "door", guid: 46, x: 9 };
+  const host = { TryGetObjectState: () => 0x10018, TryGetObjectBoolProperty: () => false };
+  const scan = (...live) => senseDoors(host,live.length ? live : [leaf],m);
+  const legs = [{ lb: pose.objCellId, x: 42, y: 12, z: 4 }];
+  return { m, host, leaf, part, x, y, scan, legs };
+}
+
+test("a server door midway along a walk needs a live GUID, a matching floor and a forward crossing", () => {
+  const { host, leaf, scan, legs, x, y } = doorFixture();
+  let frees = 0;
+  host.s = { sweepSphereAgainstEntities(a,b,c,u,v,w,r,range) {
+    assert.deepEqual([a,b,c,u,v,w],[x+6,y+12,5,x+11,y+12,5]);
+    assert.ok(r < .5 && range >= 5);
+    return { t: .54, free() { frees++; } };
+  } };
+  const near = { ...leaf, guid: 99, x: 7, y: 14 };
+  const above = { ...leaf, guid: 100, z: 8 };
+  const behind = { ...leaf, guid: 101, x: 4 };
+  const prop = { ...leaf, guid: 102, kind: "other", name: "Door" };
+  const hit = doorOnPath(host,pose,legs,scan(near,above,behind,prop,leaf));
+  assert.equal(hit.door.guid,46);
+  assert.equal(hit.source,"physics");
+  assert.equal(frees,1);
+  assert.equal(crossedDoor(hit,pose),false);
+  assert.equal(crossedDoor(hit,{ ...pose, x: 11, y: 16 }),false);
+  assert.equal(crossedDoor(hit,{ ...pose, x: 11 }),true);
+  assert.equal(doorOnPath(host,pose,legs,scan(near,above,behind,prop)),undefined);
+  assert.equal(doorOnPath(host,pose,legs,scan(leaf,{ ...leaf, guid: 9, x: 9.1 })),undefined);
+  assert.equal(doorOnPath(host,pose,legs,scan(),true),undefined);
+  host.s.sweepSphereAgainstEntities = () => ({ t: .04, free() { frees++; } });
+  assert.equal(doorOnPath(host,pose,legs,scan()),undefined);
+  host.s.sweepSphereAgainstEntities = () => null;
+  assert.equal(doorOnPath(host,pose,legs,scan()),undefined);
+  assert.equal(doorOnPath(host,pose,[{ ...legs[0], passage: { guid: 46 } }],scan()).source,"portal");
+});
+
+test("door state is live across a landblock seam and a delayed open never becomes another use", () => {
+  const { host, m, leaf, scan } = doorFixture();
+  const from = { ...pose, x: 190 };
+  const other = { ...leaf, x: 1, objCellId: pose.objCellId + 0x1000000 };
+  const path = [{ lb: other.objCellId, x: 26, y: 12, z: 4 }];
+  const mode = () => doorOnPath(host,from,path,scan(other))?.door.mode;
+  assert.equal(mode(),"use");
+  host.TryGetObjectBoolProperty = (_,key) => key === 2;
+  assert.equal(mode(),"wait");
+  host.TryGetObjectBoolProperty = (_,key) => key === 3;
+  assert.equal(mode(),"blocked");
+  host.TryGetObjectState = () => 0x1001c;
+  assert.equal(mode(),undefined);
+  host.TryGetObjectState = () => 0x10018;
+  host.TryGetObjectBoolProperty = () => undefined;
+  m.cooldown["door:46"] = 1000;
+  assert.equal(mode(),"wait");
+  m.places["door:46"] = { streak: 3, at: 0 };
+  assert.equal(mode(),"blocked");
+  m.elapsed = 2000;
+  assert.equal(mode(),undefined); // closer retry required
+  m.elapsed = 121000;
+  assert.equal(mode(),"use");
+});
+
+test("the registered GfxObj leaf can move independently of adjacent walls, instances and floors", () => {
+  const { host, part, scan, x, y } = doorFixture();
+  let freed = 0;
+  host.GetBuildingPartForDoor = () => ({ ...part, free() { freed++; } });
+  const line = p => Object.assign([[x+9,y+11],[x+9,y+13]], { part: p });
+  const leaf = line({ ...part, z: 4 });
+  const fixed = [{ partIndex: 1 }, { originX: x+12 }, { z: 8 }, { modelId: part.modelId+1 },
+    { landblockId: 0x11110000 }].map(change => line({ ...part, z: 4, ...change }));
+  const walls = [...fixed,leaf];
+  const { solid, gates } = doorWalls(walls,scan());
+  assert.equal(freed,1);
+  assert.deepEqual(solid,fixed);
+  assert.deepEqual(gates.get(46).lines,[leaf]);
+  host.TryGetObjectState = () => 0x1001c;
+  assert.equal(doorWalls(walls,scan()).gates.size,0);
+  const building = Object.assign([[x+9,y+13],[x+9,y+50]], { part: leaf.part });
+  assert.deepEqual(doorWalls([leaf,building],scan()).solid,[leaf,building]);
+  assert.equal(walls.length,6);
+  host.TryGetObjectState = () => 0x10018;
+  host.TryGetObjectBoolProperty = (_,key) => key === 3;
+  assert.equal(doorWalls(walls,scan()).solid,walls);
+});
+
+test("street A* weighs a closed leaf against a cheaper walk around it without smoothing back through it", () => {
+  const { host, scan, leaf, x, y, part, legs } = doorFixture();
+  host.GetBuildingPartForDoor = () => part;
+  const line = Object.assign([[x+18,y+11],[x+18,y+13]],{ part: { ...part, z: 4 } });
+  const plan = () => streetPlan([line],pose,legs[0],null,scan({ ...leaf, x: 18 }));
+  const detour = plan();
+  assert.ok(detour.some(p => p.y !== pose.y));
+  host.TryGetObjectState = () => 4;
+  assert.deepEqual(plan(),[]);
+});
+
+test("portal A* prefers an open detour, pays for a necessary door and excludes both sides on a lock", () => {
+  const { host, scan, x, y } = doorFixture();
+  const a = 0xabcd0101, b = a+1, c = a+2;
+  const through = { other: b, height: 2.5, bottom: 4, at: { x: x+9,y: y+12,z: 5.25 },
+    normal: { x: 1,y: 0,z: 0 } };
+  const node = (u,v,neighbors,doors=[]) => ({ pos: { x: x+u, y: y+v, z: 4 }, neighbors, exits: [], doors });
+  const graph = new Map([[a,node(6,12,[b,c],[through])],[b,node(12,12,[a,c])],[c,node(9,15,[a,b])]]);
+  const from = { ...pose, objCellId: a }, goal = { ...pose, objCellId: b, kind: "hunt", x: 12 };
+  const choose = () => route(doorGraph(graph,scan()),from,goal);
+  assert.equal(choose()[0].lb,c);
+  graph.delete(c);
+  assert.deepEqual(choose().slice(0,2).map(l => l.passage.guid),[46,46]);
+  host.TryGetObjectBoolProperty = (_,key) => key === 3;
+  assert.equal(choose(),null);
+  assert.equal(route(doorGraph(graph,scan()),goal,from),null);
+  host.TryGetObjectState = () => 4;
+  assert.ok(choose());
+  assert.equal(through.passage,undefined);
+  assert.deepEqual(graph.get(a).neighbors,[b,c]);
+});
+
+test("a server lock response retires only the pending use and does not retry it after 1.5 seconds", () => {
+  const { c, memory: m, events } = fixture();
+  c.bot = { host: { releaseItemAction(){}, TryGetObjectState: () => 0x10018 } };
+  c.finish = outcome => { assert.equal(outcome,"blocked"); };
+  const tx = transactions(c);
+  m.pending = { kind: "door", key: "door:46", guid: 46, at: 0, sent: true };
+  c.message("Someone says, The door is locked!");
+  tx.reconcile(pose,[]);
+  assert.ok(m.pending);
+  c.message("The door is locked!");
+  tx.reconcile(pose,[]);
+  assert.equal(m.pending,null);
+  assert.equal(events.at(-1).type,"door-blocked");
+  assert.equal(events.at(-1).locked,true);
+  assert.ok(m.places["door:46"].lockedUntil >= 30000);
 });
 
 function rangeFixture() {
@@ -119,6 +259,37 @@ test("a journey uses local legs, releases at arrival and charges travel against 
   assert.equal(result.better,false);
   assert.equal(study.active,false);
   assert.equal(study.steer(options,pose),options);
+});
+
+test("a late departure finishes the full comparison without steering or crediting out-of-area XP to the site", () => {
+  for (const seconds of [239, 240, 291]) {
+    const { m, study, target, options, events } = rangeFixture();
+    study.steer(options,pose);
+    m.elapsed += 90000;
+    study.observe(target);
+    m.elapsed += seconds * 1000;
+    m.lastXp = 8800;
+    study.observe(pose);
+    if (seconds < 240) {
+      assert.equal(events.at(-1).reason,"left");
+      assert.equal(study.active,false);
+      continue;
+    }
+    assert.equal(study.active,true);
+    m.yields = { 44: { n: 4, sum: 12000 } };
+    const choices = [...options, { ...pose, kind: "hunt", guid: 19, wcid: 44, distance: 18, score: 72 }];
+    assert.equal(study.steer(choices,pose),choices);
+    m.lastXp += 1200;
+    m.elapsed += (300 - seconds) * 1000;
+    study.observe(pose);
+    const result = events.at(-1);
+    assert.equal(result.reason,"measured");
+    assert.equal(result.better,true);
+    assert.equal(result.awayMs,(300-seconds)*1000);
+    assert.equal(result.duration,390000);
+    assert.equal(result.fieldXp,8800);
+    assert.equal(result.xp,10000);
+  }
 });
 
 test("a completed downhill leg does not immediately reverse back to its starting cell", () => {
@@ -707,6 +878,61 @@ test("a passable scout prevents a cliff crossing without losing close contact, h
   assert.equal(fieldRoutes(blocked,p,() => undefined), blocked);
 });
 
+test("a wall less than a metre away rejects a straight scout but keeps an open exit and interaction", () => {
+  const p = { ...pose, x: 80, y: 81.12 };
+  const x = worldX(p.objCellId,p.x), y = worldY(p.objCellId,p.y);
+  const wall = [[x-60,y+.48],[x+60,y+.48]];
+  const into = { ...p, kind:"scout", distance:48, y:p.y+48 };
+  const along = { ...p, kind:"scout", distance:48, x:p.x-48 };
+  const job = { ...into, quest:"task" };
+  const skipped = {};
+  assert.deepEqual(fieldRoutes([into,along,job],p,null,[wall],null,skipped),[along,job]);
+  assert.deepEqual(skipped,{ walls:1, steep:0 });
+  assert.deepEqual(fieldRoutes([into,along],p,null,[wall.toReversed()]),[along]);
+  assert.deepEqual(fieldRoutes([into],p,null,[wall]),[into]);
+  assert.deepEqual(fieldRoutes([into,along],p,null,[[[x-50,y+.48],[x-3,y+.48]]]),[into,along]);
+});
+
+test("scouting near a cliff can shorten a leg without inheriting its forecast, visits or cooldown", () => {
+  const p = { ...pose, x: 84, y: 84 }, m = freshMemory(2);
+  const x = worldX(p.objCellId,p.x);
+  const cliff = u => Math.max(0,u-x-36)*2;
+  const long = { ...p, x:132, distance:48, kind:"scout", key:"long", forecast:{ adjustment:4 } };
+  const step = shortScout(p,long,m);
+  assert.equal(step.distance,24);
+  assert.equal(step.x,108);
+  assert.equal(step.forecast,undefined);
+  assert.notEqual(step.key,long.key);
+  const options = [long, ...[.2,-.2,.3,-.3].map(a => ({ ...long, x:p.x+48*Math.cos(a),y:p.y+48*Math.sin(a) }))];
+  const skipped = {};
+  const narrow = fieldRoutes(options,p,cliff,[],g => shortScout(p,g,m),skipped);
+  assert.ok(narrow.length && narrow.every(g => g.shortStep));
+  assert.deepEqual(skipped,{ walls:0, steep:5 });
+  assert.equal(new Set(narrow.map(g => g.key)).size,narrow.length);
+  m.cooldown[step.key] = 50000;
+  assert.equal(shortScout(p,long,m),undefined);
+  assert.equal(fieldRoutes(options,p,()=>0,[],g=>shortScout(p,g,m)),options);
+});
+
+test("field wall observations reuse the street cache and never wait for mesh data", async () => {
+  const p = { ...pose,x:70,y:82 }, route = streetRouter();
+  let reads=0;
+  const wasm = {
+    fetch_landblock_objects: async () => {
+      reads++;
+      return [{ isBuilding:true,x:80,y:88,qx:0,qy:0,qz:0,qw:1,modelId:3,free(){} }];
+    },
+    fetchBuildingPlacement: async () => ({ free(){},takePartMeshes:()=>[{
+      positions:[-5,0,0, 5,0,0, 0,0,3],free(){} }] }),
+  };
+  assert.deepEqual(route.nearby(wasm,p,100),[]);
+  assert.deepEqual(route.nearby(wasm,p,200),[]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(route.nearby(wasm,p,300).length,1);
+  route(wasm,p,{ lb:p.objCellId,x:110,y:85,z:4 },400);
+  assert.equal(reads,1);
+});
+
 test("the street search can go around steep ground with no wall mesh", () => {
   const p = { ...pose, x: 36, y: 84 };
   const target = { lb: pose.objCellId, x: 132, y: 84, z: 0 };
@@ -876,6 +1102,27 @@ test("a rapid stamina drain clears the group before health collapses, then relea
   assert.equal(events.at(-1).reason,"recovered");
   assert.equal(events.at(-1).change,25);
   assert.equal(m.withdrawing,undefined);
+});
+
+test("movement during a stamina retreat keeps new engagements clear only while making progress", () => {
+  const { c, memory: m } = fixture();
+  c.stats = { vitals: { 1: { current: 88, max: 100 }, 3: { current: 4, max: 100 } } };
+  c.bot = { router: { state: "WALK" }, combat: { locked: 0 } };
+  const fatigue = fieldFatigue(c);
+  assert.ok(fatigue.observe(pose));
+  assert.ok(fatigue.clearing());
+  c.goal = { kind: "scout", conserve: true };
+  for (let i = 1; i <= 6; i++) {
+    m.elapsed += 3000;
+    fatigue.observe({ ...pose, x: pose.x + i * 12 });
+    assert.ok(fatigue.clearing());
+  }
+  m.elapsed += 4100;
+  fatigue.observe({ ...pose, x: pose.x + 72.5 });
+  assert.equal(fatigue.clearing(),false);
+  c.bot.combat.locked = 9;
+  fatigue.observe({ ...pose, x: pose.x + 76 });
+  assert.equal(fatigue.clearing(),false);
 });
 
 test("stamina clearing needs evidence of depletion and yields to a health withdrawal", () => {

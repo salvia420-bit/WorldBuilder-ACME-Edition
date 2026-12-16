@@ -1,9 +1,10 @@
 import { buildStitchedGraphFromWasm, edgeKey } from "../indoor_router.js";
 import { approach, approachStep, detour } from "./outdoor.js";
 import { streetRouter } from "./streets.js";
+import { senseDoors, doorOnPath, doorGraph, doorWalls, crossedDoor } from "./doors.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { portalSpaceActive } from "../portal_gate.js";
-import { distance, distanceToGoal, goals, tile, route, sidestep, advancement, sealedFloor, stranded } from "./planner.js";
+import { distance, distanceToGoal, goals, shortScout, tile, route, sidestep, advancement, sealedFloor, stranded } from "./planner.js";
 import { record, progress } from "./memory.js";
 import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, reserveSlots, roomForKit, shopOrder, surplus, tradeRoom } from "./economy.js";
 import { transactions } from "./actions.js";
@@ -60,6 +61,12 @@ export function drive(c) {
   let conserving = false;
   const search = adaptive && !trip ? supplySearch(c) : null;
   const streets = streetRouter();
+  let doors = [], views = new Map(), passageAttempt;
+  function observed(graph) {
+    if (!graph || !doors.length) return graph;
+    if (!views.has(graph)) views.set(graph,doorGraph(graph,doors));
+    return views.get(graph);
+  }
   let region;
   const buildings = new Map();
   function geometry(cell) {
@@ -82,7 +89,7 @@ export function drive(c) {
     // A hunt can start immediately while the preferred shop is still
     // loading. A brief wait avoids abandoning the trip on the first tick.
     if (entry?.loadingUntil > c.now && !entry.graph) return undefined;
-    return route(entry?.graph, pose, goal, blocked);
+    return route(observed(entry?.graph), pose, goal, blocked);
   }
   let items = [], live = [], next = 0, nextRaise = 0, lastTaskKill, previousLock;
   c.killed = id => live.find(p => p.guid === id && p.kind === "creature")?.wcid || h.TryGetObjectWcid(id);
@@ -381,6 +388,17 @@ export function drive(c) {
     const taskKill = combat.lastKillGuid && combat.lastKillGuid !== lastTaskKill ? c.killed(combat.lastKillGuid) : null;
     lastTaskKill = combat.lastKillGuid;
     live = nearby(h);
+    doors = senseDoors(h,live,m);
+    views.clear();
+    if (passageAttempt) {
+      const duration = c.now - passageAttempt.at;
+      if (duration > 15000 || m.recoveringSince != null) passageAttempt = null;
+      else if (crossedDoor(passageAttempt,pose)) {
+        emit("door-crossed", { duration, source: passageAttempt.source,
+          confirmed: !!(h.TryGetObjectState(passageAttempt.door.guid) & 4) });
+        passageAttempt = null;
+      }
+    }
     if (adaptive && m.quests.earlyExit && combat.locked !== previousLock) {
       previousLock = combat.locked;
       const target = previousLock && live.find(p => p.guid === previousLock);
@@ -495,7 +513,7 @@ export function drive(c) {
   }
 
   function choose(pose) {
-    const graph = buildings.get(region)?.graph;
+    const graph = observed(buildings.get(region)?.graph);
     const experiment = c.experiment;
     const gap = c.now - (m.metrics.lastXpMs || 0);
     const health = c.stats.vitals[1];
@@ -526,8 +544,12 @@ export function drive(c) {
       [...tasks, ...(eligible ? prioritize(fallback, m.experience, gap, experiment.active) : fallback)];
     const pause = adaptive && !trip && m.quests.earlyExit && rest.option(pose);
     if (pause) candidates.push(pause);
-    const routes = adaptive && m.quests.earlyExit && !trip && h.s?.terrainHeightAt
-      ? fieldRoutes(candidates, pose, (x,y) => h.s.terrainHeightAt(x,y)) : candidates;
+    const survey = !!lab && !trip && m.quests.earlyExit && !isEnvCellId(pose.objCellId);
+    const walls = survey ? doorWalls(streets.nearby(globalThis.__hbSceneWasm, pose, c.now),doors).solid : [];
+    const skipped = {};
+    const routes = adaptive && m.quests.earlyExit && !trip && (h.s?.terrainHeightAt || walls.length)
+      ? fieldRoutes(candidates, pose, (x,y) => h.s?.terrainHeightAt?.(x,y), walls,
+        survey ? g => shortScout(pose, g, m) : undefined, skipped) : candidates;
     const rankedOptions = lab ? lab.rank(inputs, routes, study?.active || conserving) : routes;
     const preferred = withdrawing ? retreatOptions(rankedOptions, pose, live, m)
       : conserving ? retreatOptions(rankedOptions.filter(g => g.kind !== "shop" || g.distance <= 5), pose, live, m)
@@ -559,7 +581,9 @@ export function drive(c) {
         conserve: conserving || undefined,
         journey: g.journey,
         turned: c.goal.turned,
-        steepSkipped: candidates.length - routes.length || undefined,
+        steepSkipped: skipped.steep || undefined,
+        wallsSkipped: skipped.walls || undefined,
+        shortStep: g.shortStep,
         diverted: g.diverted,
         avoidedPath: c.goal.avoidedPath,
         supplier: g.supplier, buyer: g.buyer,
@@ -577,7 +601,7 @@ export function drive(c) {
   }
 
   const streetVia = (pose, leg) => streets(globalThis.__hbSceneWasm, pose, leg, c.now,
-    (x, y) => h.s?.terrainHeightAt?.(x, y));
+    (x, y) => h.s?.terrainHeightAt?.(x, y),doors);
   function follow(pose) {
     const goal = c.goal;
     if (goal.kind === "recover") return rest.tick(goal);
@@ -716,13 +740,17 @@ export function drive(c) {
       return;
     }
     if (waitingDoor) {
-      const { guid, edge } = waitingDoor;
-      const door = live.find(p => p.guid === guid);
+      const { guid, edge, legs } = waitingDoor;
       waitingDoor = null;
-      if (door && distance(pose, door) < 5 && !(h.TryGetObjectState(door.guid) & 4)) {
-        tx.issue({ kind: "door", state: h.TryGetObjectState(door.guid), range: distance(pose, door),
-          open: h.TryGetObjectBoolProperty?.(door.guid, 2), locked: h.TryGetObjectBoolProperty?.(door.guid, 3),
-          mode: h.snap.combatMode, edge, key: "door:" + door.guid, guid: door.guid });
+      // Recheck the same segment after stopping. Another user can open
+      // the door or the server can report a lock during this pause.
+      const match = doorOnPath(h,pose,legs,senseDoors(h,live,m));
+      const door = match?.door;
+      if (door?.guid === guid && door.mode === "use" && (h.TryGetObjectDescFlags(guid) & 0x1000)) {
+        if (tx.issue({ kind: "door", state: door.state, range: distance(pose, door),
+          open: door.open, locked: door.locked, source: match.source, registered: !!door.part,
+          mode: h.snap.combatMode, edge, key: "door:" + guid, guid }))
+          passageAttempt = { ...match, at: c.now };
         return;
       }
     }
@@ -762,19 +790,23 @@ export function drive(c) {
     }
     if (router.state !== "WALK") return c.finish("blocked");
     const remaining = walk.slice(router.leg);
-    const door = live.find(p => p.kind === "door" && !(h.TryGetObjectState(p.guid) & 4)
-      // All observed shop openings came on close approaches. Keep
-      // the usual range for other goals and an obstructed first walk.
-      && distance(pose, p) < ((adaptive && goal.kind === "shop" && !goal.attempts) ||
-        (m.places["door:" + p.guid]?.streak && c.now - m.places["door:" + p.guid].at < 120000) ? 1.9 : 4.5)
-      && remaining.slice(0, 4).some(l =>
-        Math.hypot(l.x - p.x, l.y - p.y, l.z - p.z) < 3));
-    if (door && !(m.cooldown["door:" + door.guid] > c.now)) {
+    const match = doorOnPath(h,pose,remaining,doors,adaptive && goal.kind === "shop" && !goal.attempts);
+    const door = match?.door;
+    if (door?.mode === "blocked") {
+      stopWalk();
+      if (goal.blockedDoor === door.guid) return c.finish("blocked");
+      goal.blockedDoor = door.guid;
+      emit("door-avoid", { source: match.source, locked: !!door.locked });
+      return;
+    }
+    if (door?.mode === "use") {
       stopWalk();
       // A stop sent in the same tick can cancel the server's move-to-use.
       if (h.snap.combatMode !== 1) h.ChangeCombatMode(1);
-      const leg = remaining.find(l => l.lb !== pose.objCellId);
-      waitingDoor = { guid: door.guid, edge: leg && edgeKey(pose.objCellId, leg.lb) };
+      const leg = isEnvCellId(pose.objCellId) &&
+        remaining.find(l => isEnvCellId(l.lb) && l.lb !== pose.objCellId);
+      waitingDoor = { guid: door.guid, legs: remaining.slice(0,4),
+        edge: leg ? edgeKey(pose.objCellId, leg.lb) : undefined };
       next = c.now + 750;
       return;
     }
