@@ -30,6 +30,15 @@ Every module is independently live-verified against local ACE — the harnesses 
 `../rynth_*_smoke.cjs` files (run with `NODE_PATH=<playwright> node rynth_<x>_smoke.cjs`
 against serve.py + wsbridge + ACE; boot via `rynth_boot_helper.cjs`).
 
+## Model-free experiments
+
+[Cybernetic campaigns](cybernetic/README.md) run a dedicated local ACE
+character with Rynth, VTank, the Live API collision preview, the ACC atlas
+and WorldBuilder enrichment. The runner supports pause, resume, comparison
+and a local event journal. Use [`--autonomous`](cybernetic/README.md#self-directed-campaigns)
+to let a new character choose its own goals and compare alternatives.
+See [live trial results](cybernetic/EXPERIMENTS.md).
+
 ## One-call entrypoint
 
 ```js

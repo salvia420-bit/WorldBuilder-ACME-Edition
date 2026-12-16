@@ -1,0 +1,349 @@
+"""Offline campaign fixtures. Run with python3 tests/test_rynth_cybernetic.py."""
+import json
+import importlib.util
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from zipfile import ZipFile
+
+COMPILER = Path(__file__).resolve().parents[1] / "rynth/cybernetic/compile_world.py"
+spec = importlib.util.spec_from_file_location("campaign_visits", COMPILER.with_name("visits.py"))
+study = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(study)
+spec = importlib.util.spec_from_file_location("research", COMPILER.with_name("research.py"))
+research = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(research)
+spec = importlib.util.spec_from_file_location("review", COMPILER.with_name("review.py"))
+review = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(review)
+
+
+class ReviewTest(unittest.TestCase):
+    def test_split_launches_with_identical_wall_clock_boundaries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / "player").mkdir()
+            db = sqlite3.connect(home / "player" / "campaign.sqlite")
+            db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, time, type, data)")
+            for wall, kind, fields in [
+                    (10, "run", {}), (11, "sample", dict(at=1000)),
+                    (12, "run", dict(autonomous=False, credentials="PRIVATE")),
+                    (13, "xp", dict(at=1500, gain=10)), (13, "sample", dict(at=2000)),
+                    (13, "end", {"name": "PRIVATE"}), (13, "run", dict(autonomous=True)),
+                    (14, "xp", dict(at=3000, gain=12)), (14, "sample", dict(at=4000)),
+                    (15, "end", {})]:
+                db.execute("INSERT INTO events(time,type,data) VALUES(?,?,?)", (wall, kind, json.dumps(fields)))
+            db.commit()
+            db.close()
+            runs = review.review(home, "player", 10, 14, by_run=True)
+            self.assertNotIn("PRIVATE", json.dumps(runs))
+            self.assertEqual([r["finished"] for r in runs], [True, False])
+            self.assertEqual([r["playedSec"] for r in runs], [1, 2])
+            self.assertEqual([r["events"]["xp"] for r in runs], [10, 12])
+            self.assertEqual([r["lastRun"]["autonomous"] for r in runs], [False, True])
+            self.assertEqual(review.review(home, "player", 13, 15, by_run=True), [])
+
+    def test_interval_receipts_session_resets_and_redaction(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / "player").mkdir()
+            db = sqlite3.connect(home / "player" / "campaign.sqlite")
+            db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, time, type, data)")
+
+            def add(wall, event, at, **fields):
+                db.execute("INSERT INTO events(time,type,data) VALUES(?,?,?)",
+                           (wall, event, json.dumps(dict(fields, at=at))))
+
+            pose = dict(x=40, y=50, objCellId=0x80120003)
+            add(10, "session", 0)
+            add(11, "run", 0, config={"name": "PRIVATE"}, autonomous=True)
+            add(20, "activity", 3000, kills=10, loot=15)
+            add(25, "sample", 3000, hp=50, pose=pose, action="Loot", xp=40)
+            add(30, "xp", 3000, gain=40)
+            add(31, "outcome", 3500, key="hunt:22:PRIVATE", outcome="dry")
+            add(32, "xp", 4000, gain=60)
+            add(32, "combat-yield", 4000, wcid=22)
+            add(33, "activity", 4000, kills=11, loot=16)
+            add(34, "sample", 4000, hp=50, pose=dict(pose, x=45), action="Combat", xp=100)
+            add(35, "session", 4000)
+            add(36, "sample", 9000, hp=50, pose=dict(pose, x=95), xp=100, pack={"free": 2, "name": "PRIVATE"})
+            add(40, "activity", 9000, kills=1, loot=0)
+            add(41, "death", 10000)
+            db.commit()
+            db.close()
+            row = review.review(home, "player", 30, 40)
+            self.assertNotIn("PRIVATE", json.dumps(row))
+            self.assertEqual(row["events"], {"xp": 60, "kills": 2, "loot": 1, "session": 1,
+                                               "dryThenKill": 1, "dryThenSameType": 1})
+            self.assertEqual(row["playedSec"], 6)
+            self.assertEqual(row["seconds"]["Loot"], 1)
+            self.assertEqual(row["movement"]["walkedM"], 5)
+            self.assertEqual(row["pack"], {"free": 2})
+            self.assertEqual(review.review(home, "player", 50, 60)["playedSec"], 0)
+            with self.assertRaises(ValueError):
+                review.review(home, "../player", 50, 60)
+
+    def test_health_samples_and_mode_stalls_are_distinct_from_decision_counts(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(0, "run", dict(autonomous=False)), (0, "sample", dict(at=0, hp=12, maxHp=100,
+                       combat={"incapable": "combat mode will not establish"})),
+                (0, "shop-quote", dict(at=0, spares=3, accepted=0, kitCost=70)),
+                (0, "shop-quote", dict(at=0, spares=2)),
+                (1, "retreat", dict(at=0)), (2, "decision", dict(at=1, kind="scout", retreat=True)),
+                (1000, "sample", dict(at=1000, hp=26, maxHp=100)), (2000, "retreat-end", dict(at=2000)),
+                (2200, "run", dict(autonomous=True)), (2300, "session", dict(at=2300)),
+                (3000, "sample", dict(at=3000, hp=50, maxHp=100))]
+        report = review.summarize(prior, rows, 3000)
+        self.assertEqual(report["seconds"]["critical"], 1)
+        self.assertEqual(report["seconds"]["modeBlocked"], 1)
+        self.assertEqual(report["events"]["retreatDecisions"], 1)
+        self.assertEqual(report["events"]["quotes"], 2)
+        self.assertEqual(report["events"]["kitOffers"], 1)
+        self.assertEqual(report["events"]["noBuyer"], 1)
+        self.assertNotIn("retreatHunts", report["events"])
+        self.assertEqual(report["modes"], [{"autonomous": False}, {"autonomous": True}])
+
+    def test_returns_use_old_outdoor_path_and_ignore_transitions(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        def sample(at, x):
+            return (at, "sample", dict(at=at, pose=dict(objCellId=0x80120004, x=x, y=10), hp=50))
+        def decision(at, source, distance):
+            return (at, "decision", dict(at=at, source=source, kind="hunt", key="hunt:1:area",
+                                         objCellId=0x80120004, distance=distance))
+        rows = [sample(0, 20), decision(100, "live", 44), decision(200, "memory", 54),
+                decision(300, "memory", 28), (2800, "outcome", dict(at=2800, key="hunt:1:area", outcome="dry")),
+                sample(5000, 50), sample(299000, 30), sample(305000, 160), sample(310000, 15),
+                (311000, "arrival", dict(at=311000)), sample(320000, 40)]
+        report = review.summarize(prior, rows, 320000)
+        self.assertEqual(report["events"]["shortMemoryWalks"], 1)
+        self.assertEqual(report["seconds"]["shortMemory"], 2.5)
+        self.assertEqual(report["events"]["memoryHunts"], 2)
+        self.assertEqual(report["events"]["memoryFinished"], 1)
+        self.assertEqual(report["events"]["memoryDry"], 1)
+        self.assertEqual(report["seconds"]["memoryHunts"], 2.5)
+        self.assertEqual(report["events"]["pathChecks"], 2)
+        self.assertEqual(report["movement"]["returnPercent"], 50)
+
+    def test_changed_routes_and_recovery_have_independent_receipts(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(0, "comparison-start", dict(at=0, ctx="field/short")),
+                (1, "decision", dict(at=1, kind="scout", turned=True, retreat=True)),
+                (2, "outcome", dict(at=2, key="scout::a", turned=True, outcome="success")),
+                (3, "retreat", dict(at=3, early=True)),
+                (4, "sample", dict(at=4, action="Unwedge", hp=13)),
+                (6204, "sample", dict(at=6204, hp=9)), (6205, "retreat-stall", dict(at=6205)),
+                (6206, "field-lock", dict(at=6206, withdrawing=True, metres=3.5)),
+                (6207, "retreat-loot", dict(at=6207, state="APPROACH", hp=9)),
+                (6300, "continue-rest", dict(at=6300)),
+                (6301, "rest-result", dict(at=6301, outcome="timeout", change=1)),
+                (6350, "decision", dict(at=6350, kind="scout", avoidedPath=True, steepSkipped=3)),
+                (6351, "decision", dict(at=6351, kind="shop", buyer="title")),
+                (6352, "defer-sale", dict(at=6352)),
+                (6390, "departure-result", dict(at=6390, outcome="separated", metres=145, priorPathM=31)),
+                (6400, "departure-result", dict(at=6400, outcome="timeout", metres=45, priorPathM=22))]
+        r = review.summarize(prior, rows, 6400)
+        self.assertEqual(r["research"], {"comparison-start": 1, "shortStarts": 1})
+        self.assertEqual(r["seconds"]["Unwedge"], 6.2)
+        for metric in ("scoutTurns", "retreatTurns", "turnsFinished", "turnsSucceeded", "retreat-stall",
+                       "earlyRetreats", "withdrawLocks", "retreat-loot", "continue-rest", "restTimeouts",
+                       "avoidedPath", "pathExits", "nearPathExits", "slopeDecisions", "buyerTitle", "defer-sale"):
+            self.assertEqual(r["events"][metric], 1)
+
+    def test_report_distinguishes_scans_from_departures_and_proposed_routes_from_walks(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(0, "decision", dict(at=0, kind="scout", diverted="long-hunt")),
+                (1, "decision", dict(at=1, kind="hunt", distance=35, diverted="recent-loop")),
+                (2, "decision", dict(at=2, kind="hunt", distance=223)),
+                (3, "decision", dict(at=3, kind="shop", counter=True, distance=235)),
+                (4, "experiment-result", dict(at=4, name="depart", outcome="success", outwardM=46)),
+                (5, "experiment-result", dict(at=5, name="depart", outcome="blocked", outwardM=32)),
+                (6, "experiment-result", dict(at=6, name="scout", outcome="success", newTiles=3))]
+        report = review.summarize(prior, rows, 7)
+        for metric in ("longHunts", "avoidedLongHunt", "avoidedLoop", "counters"):
+            self.assertEqual(report["events"][metric], 1)
+        self.assertEqual(report["research"], {"completed": 3, "departureLegs": 2, "outwardLegs": 1, "newWalks": 1})
+
+    def test_kit_outcomes_and_observed_exhaustion_are_separate(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        def charge(at, **kw):
+            return (at, "supply-outcome", dict(at=at, kind="HealthKit", reduced=True, **kw))
+        rows = [(0, "sample", dict(at=0, hp=27)), charge(100, restored=20), charge(200, restored=0),
+                charge(300, failed=True), charge(400), (500, "kit-exhausted", dict(at=500)),
+                (1000, "sample", dict(at=1000, hp=24, stamina=0, maxStamina=50)),
+                (1100, "retreat", dict(at=1100, stamina=0, early=True)),
+                (4000, "sample", dict(at=4000, hp=18, stamina=7, maxStamina=50)),
+                (6000, "sample", dict(at=6000, hp=17, stamina=8, maxStamina=50))]
+        r = review.summarize(prior, rows, 6000)
+        self.assertEqual(r["events"]["kitCharges"], 4)
+        self.assertEqual(r["events"]["reportedHp"], 20)
+        for k in ("kitHeals", "zeroHeals", "kitFailures", "kitHolds", "exhaustedRetreats"):
+            self.assertEqual(r["events"][k], 1)
+        self.assertEqual(r["seconds"]["exhausted"], 3)
+        self.assertEqual(r["seconds"]["staminaObserved"], 5)
+
+    def test_supply_search_requires_receipts_not_sightings(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(1, "supply-search", dict(at=1, sawKit=True, duration=500, cancelled=True)),
+                (2, "supply-search", dict(at=2, sawKit=True, duration=500, sent=True, kit=True)),
+                (3, "supply-search", dict(at=3, sawCoins=True, duration=1500, sent=True, coins=38))]
+        r = review.summarize(prior, rows, 4)
+        self.assertEqual(r["events"], {"supplySearches": 3, "searchCancelled": 1, "searchSent": 2,
+                                       "searchSawKit": 2, "searchSawCoins": 1, "foundKits": 1, "foundCoins": 38})
+        self.assertEqual(r["seconds"]["supplySearch"], 2.5)
+
+    def test_stationary_walks_exclude_fights_and_reset_on_real_motion_rewards_and_gaps(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        def sample(t, action="Progression", x=12):
+            return (t, "sample", dict(at=t, hp=20, action=action, router={"state": "WALK"},
+                                      pose={"objCellId": 0xabc10010, "x": x, "y": 14}))
+        rows = [sample(5000*i, "Combat") for i in range(20)]
+        rows += [sample(100000+i*5000, "Unwedge") for i in range(14)]
+        rows += [sample(200000+i*5000) for i in range(11)]
+        rows += [(251000, "xp", dict(at=251000, gain=10))]
+        rows += [sample(252000+i*5000) for i in range(9)]
+        rows += [sample(315000+i*5000) for i in range(10)]
+        r = review.summarize(prior, rows, 360000)
+        self.assertEqual(r["events"]["stationaryWalks"], 1)
+        self.assertEqual(r["seconds"]["stationaryWalk"], 65)
+        self.assertEqual(r["movement"]["longestHoldSec"], 65)
+
+    def test_lock_run_resets_on_earnings_close_contact_and_long_gaps(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        def lock(at, metres=10):
+            return (at, "field-lock", dict(at=at, metres=metres, goal="hunt"))
+        rows = [lock(5), lock(10), lock(15, 4), lock(20), lock(25), lock(30),
+                (31, "repeated-pull", dict(at=31)), (32, "xp", dict(at=32, gain=10)),
+                lock(42), lock(49), lock(15000), lock(17000)]
+        r = review.summarize(prior, rows, 18000)
+        self.assertEqual(r["movement"]["longestLockRun"], 3)
+        self.assertEqual(r["events"]["repeatedPulls"], 1)
+
+    def test_dry_contact_cannot_cross_another_decision_or_portal(self):
+        for event in ("decision", "session", "arrival", "death", "disconnect"):
+            prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+            rows = [(1, "outcome", dict(at=100, key="hunt:22:here", outcome="dry")),
+                    (2, event, dict(at=110)), (3, "combat-yield", dict(at=600, wcid=22)),
+                    (4, "field-lock", dict(at=800, metres=7.45, goal="hunt")),
+                    (5, "departure-result", dict(at=800, outcome="separated", metres=147))]
+            result = review.summarize(prior, rows, 10)
+            self.assertNotIn("dryThenKill", result["events"])
+            self.assertEqual(result["movement"]["separated"], 1)
+            self.assertEqual(result["movement"]["maxLockM"], 7.45)
+
+
+class ResearchTest(unittest.TestCase):
+    def test_local_reference_keeps_provenance_and_refuses_to_write(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "index.db"
+            with sqlite3.connect(source) as db:
+                for table, fields in [("qa_fts", "question,answer"), ("claims_fts", "id,statement"),
+                                      ("chunks_fts", "chunk_id,text")]:
+                    db.execute(f"CREATE VIRTUAL TABLE {table} USING fts5({fields})")
+                db.execute("INSERT INTO claims_fts VALUES(?,?)", ("appendix-experience-tables-test-19",
+                    "Level 20 begins at a cumulative experience total of 1,084,206."))
+                db.execute("INSERT INTO qa_fts VALUES(?,?)", ("Where is Lorca?", "Sanamar"))
+            db.close()
+            path = base / "acc.zip"
+            with ZipFile(path, "w") as archive:
+                archive.write(source, "release/rag/index/ac_rag.db")
+            with research.reference(path) as db:
+                self.assertEqual(research.search(db, "Lorca", 1)["qa_fts"][0]["excerpt"], "Sanamar")
+                self.assertEqual(research.milestone(db, 19, 1000000)["remaining"], 84206)
+                self.assertIsNone(research.milestone(db, 18, 1000000))
+                with self.assertRaises(sqlite3.OperationalError):
+                    db.execute("DROP TABLE qa_fts")
+
+    def test_kill_rewards_are_grouped_by_activation_and_character_evidence(self):
+        with sqlite3.connect(":memory:") as db:
+            db.execute("CREATE TABLE entity(wcid,name,level,kind)")
+            db.execute("INSERT INTO entity VALUES (7,'Drudge Skulker',8,'creature')")
+            db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY,type TEXT,data TEXT)")
+            for kind, data in [("trinket", {"active": False}), ("combat-yield", {"wcid": 7, "gain": 1000}),
+                               ("xp", {"gain": 12500}), ("trinket", {"active": True}),
+                               ("combat-yield", {"wcid": 7, "gain": 1040}), ("session", {}),
+                               ("combat-yield", {"wcid": 7, "gain": 1040})]:
+                db.execute("INSERT INTO events(type,data) VALUES(?,?)", (kind, json.dumps(data)))
+            groups = research.yields(db, db)
+            self.assertEqual([(r["active"], r["samples"], r["median"]) for r in groups],
+                             [(False, 1, 1000), (True, 1, 1040), (None, 1, 1040)])
+
+
+class VisitTest(unittest.TestCase):
+    def test_held_out_history_and_nonoverlapping_windows(self):
+        home = (0x33D90002, 22, 35, "Progression")
+        away = (0x33D90022, 110, 35, "Progression")
+        samples = [(50000, *home), (58000, *home), (70000, *away),
+                   (130000, *home), (134000, *away), (160000, *home), (165000, *home)]
+        kills = [48000, 55000, 150000]
+        groups = study.visits(samples, kills, [], start=120000)
+        self.assertEqual(groups["twoOrMore"], {"visits": 1, "withKill": 1})
+        self.assertEqual(groups["none"], {"visits": 1, "withKill": 1})
+        unique = study.visits(samples, kills, [], start=120000, separate=True)
+        self.assertEqual(unique["none"]["visits"], 0)
+        self.assertEqual(study.visits(samples, kills, [145000], start=120000)["twoOrMore"]["visits"], 0)
+        self.assertEqual(study.visits(samples, kills, [], start=120000, end=159999)["twoOrMore"]["visits"], 0)
+
+    def test_resets_and_inventory_activity_cannot_create_extra_kills(self):
+        with sqlite3.connect(":memory:") as db:
+            db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY,type TEXT,data TEXT)")
+            for at, kind, kills in [(0, "session", 0), (1000, "activity", 2),
+                                    (1500, "activity", 2), (2500, "session", 0), (5000, "activity", 1)]:
+                db.execute("INSERT INTO events(type,data) VALUES(?,?)", (kind, json.dumps({"at": at, "kills": kills})))
+            self.assertEqual(study.observations(db), ([], [1000, 1000, 5000], [0, 2500]))
+
+
+class CompilerTest(unittest.TestCase):
+    def test_join_and_safe_rebuild(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive = root / "release.zip"
+            ontology = root / "ontology.json"
+            world = root / "world.sqlite"
+            ontology.write_text(json.dumps({"entries": [
+                {"name": "rat", "wcid": 1, "creature_family": "rat"},
+                {"name": "Old Name", "wcid": 2, "behavior": "Mixed"},
+                {"name": "Lost Necklace", "wcid": 3, "weenieType": 1},
+            ]}))
+
+            def build(lb):
+                with ZipFile(archive, "w") as z:
+                    z.writestr("data/bot/entities.json", json.dumps({
+                        "1": {"name": "Rat", "kind": "creature", "level": 1},
+                        "2": {"name": "Mouse", "kind": "creature"},
+                    }))
+                    z.writestr("data/bot/placements.jsonl", json.dumps({
+                        "wcid": 1, "cell": "860201ad", "landblock": lb,
+                        "x": 12, "y": -28, "z": 0, "via": "placed",
+                    }))
+                    z.writestr("data/bot/dungeons.json", "[]")
+                    data = [{"name": "Token", "attributes": {
+                        "effect": [{"value": "test", "claim_ids": ["proof"]}],
+                    }}]
+                    for kind in ("quest", "vendor", "item", "creature", "npc", "skill", "spell", "recipe"):
+                        z.writestr(f"data/entities/{kind}.json", json.dumps(data if kind == "item" else []))
+                return subprocess.run([sys.executable, COMPILER, archive, world, "--ontology", ontology],
+                                      capture_output=True, text=True)
+
+            result = build("8602")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["conflict"], 1)
+            saved = world.read_bytes()
+            self.assertNotEqual(build("8000").returncode, 0)
+            self.assertEqual(saved, world.read_bytes())
+            db = sqlite3.connect(world)
+            try:
+                self.assertEqual(db.execute("SELECT family FROM entity WHERE wcid=1").fetchone(), ("rat",))
+                self.assertEqual(db.execute("SELECT behavior FROM entity WHERE wcid=2").fetchone(), (None,))
+                self.assertEqual(db.execute("SELECT * FROM extra").fetchall(), [(3, "Lost Necklace", 1)])
+                self.assertEqual(db.execute("SELECT y FROM placement").fetchone(), (-28,))
+                self.assertEqual(db.execute("SELECT refs FROM claim").fetchone(), ('["proof"]',))
+            finally:
+                db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

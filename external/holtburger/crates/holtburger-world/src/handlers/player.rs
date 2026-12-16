@@ -88,35 +88,18 @@ pub(crate) fn handle_message(
                         old_force_position_sequence,
                     );
                     let snap = teleport_advance || force_advance;
-                    // Soak-11 Layer-1 (2026-07-20): consume the teleport-arrival
-                    // latch (armed by the `PlayerTeleport` arm below). Because
-                    // that arm pre-mirrors `teleport_sequence`, the destination
-                    // `UpdatePosition` reads EQUAL (`snap == false`) and lands via
-                    // the `body_suspended` branch below on `Snapshot` — which hard-
-                    // snaps the body but NEVER latches `pending_arrival_placement`,
-                    // so retail's arrival PLACEMENT (`find_placement_position`,
-                    // acclient.c:313341) is skipped and an env-cell-wall landing
-                    // stays embedded. Consume-once here (clears whether or not it
-                    // fires); when set it latches `pending_arrival_placement`
-                    // directly, at the bottom of this arm.
-                    //
-                    // CORRECTION (Rust review 2026-08-03): this used to read
-                    // "it upgrades the suspended-arrival apply to `Reset` so the
-                    // placement latches", and so did the arming site's comment.
-                    // No such upgrade exists or ever existed in this code — the
-                    // `body_suspended || body_cell_null` branch below is a
-                    // hard-coded `AuthoritativeBodySync::Snapshot`, and the flag's
-                    // ONLY effect is the bare `latch_arrival_placement()` call at
-                    // the end of this arm. The net placement latch is the same
-                    // either way, but `Reset` and `Snapshot` are materially
-                    // different body syncs (`Reset` hard-snaps + constrains,
-                    // `Snapshot` blends), so nobody should read the old wording as
-                    // a description of the live trajectory. Only a `PlayerTeleport`
-                    // arms THIS flag — login placement is latched directly in the
-                    // self-`ObjectCreate` arm instead (task-#12, 2026-07-20:
-                    // retail's enter_world runs `find_placement_position` on
-                    // login exactly as on teleport, acclient.c:145981/:319175).
-                    let teleport_arrival_pending = state.player.take_teleport_arrival();
+                    // Only an accepted, non-null self position can consume
+                    // the arrival armed by PlayerTeleport. ACE can first
+                    // send a null cell with the new teleport stamp. Leave
+                    // the latch armed for the actual destination even if
+                    // movement already resumed at the old location.
+                    // A suspended body lands via
+                    // Snapshot, with placement latched at the bottom of this
+                    // arm. A body that resumed prediction needs a Reset.
+                    // Login placement is latched separately on ObjectCreate.
+                    let teleport_arrival_pending = data.pos.pos.landblock_id
+                        != holtburger_common::Guid::NULL
+                        && state.player.take_teleport_arrival();
                     // Teleport-destination landing (2026-07-02): the
                     // `PlayerTeleport` arm below pre-advances
                     // `teleport_sequence` AND parks the runtime body
@@ -179,7 +162,15 @@ pub(crate) fn handle_message(
                             Some(body) => body.pose.landblock_id == holtburger_common::Guid::NULL,
                             None => true,
                         });
-                    events.extend(if snap {
+                    // Movement can republish the source pose between
+                    // PlayerTeleport and the destination UpdatePosition.
+                    // In that case the body is no longer suspended, and
+                    // an equal teleport stamp would look like a routine
+                    // echo. Apply the accepted arrival exactly once. Keep
+                    // the existing de-suspend and null-cell paths below.
+                    let resumed_arrival =
+                        teleport_arrival_pending && !body_suspended && !body_cell_null;
+                    events.extend(if snap || resumed_arrival {
                         // Forced reposition: hard-snap the runtime body.
                         // FU4: teleport keeps Reset (constrain + zero-vel
                         // under ?retailLeash); a force-only advance takes
@@ -190,7 +181,7 @@ pub(crate) fn handle_message(
                         crate::pose_snap_diag::record(3, snap_delta_m);
                         state.set_player_position_with_sync(
                             data.pos.pos,
-                            if teleport_advance {
+                            if teleport_advance || resumed_arrival {
                                 AuthoritativeBodySync::Reset
                             } else {
                                 AuthoritativeBodySync::ForceBlip
@@ -238,8 +229,7 @@ pub(crate) fn handle_message(
                     // (only Reset|ForceBlip do). Retail runs `find_placement_position`
                     // on EVERY teleport arrival (acclient.c:313341) to de-embed an
                     // env-cell-wall landing; latch it here so the movement tick's
-                    // `consume_pending_arrival_placement` runs. Additive: the body
-                    // sync/mode trajectory is unchanged; Reset|ForceBlip arrivals
+                    // `consume_pending_arrival_placement` runs. Reset|ForceBlip
                     // already latch (this is idempotent for them). Login arrivals
                     // latch separately in the self-`ObjectCreate` arm (task-#12,
                     // 2026-07-20) — retail places on login exactly as on teleport.

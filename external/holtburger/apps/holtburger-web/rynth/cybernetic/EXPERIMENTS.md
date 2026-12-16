@@ -1,0 +1,840 @@
+# Field journal, 15–16 December 2026
+
+These were experiments in a local ACE world. Each character used the normal
+Aluvian Soldier starter, seed 1, Rynth and VTank in headless Chromium. The
+character had player access. No model or privileged movement was used.
+[Run instructions and measurement definitions](README.md) cover replication.
+The [trial summaries](trials.json) include hashes, counters and timestamped
+milestones. Times ending in `Ms` and event times (`at`) are milliseconds of
+played time. Login, portal loading and pauses are excluded. Each ten-minute
+window uses increases in the cumulative XP record, so a partial login snapshot
+in `adaptive-b` cannot count a second time.
+
+## What changed after each trial
+
+| Trial | Observed result | Follow-up |
+| --- | --- | --- |
+| E0, control-a | 340 played seconds at the entrance, 0 XP, no kills. | Give the kernel a goal even when it sees no nearby fight. |
+| Startup and door probes | Checking health before the first web host snapshot produced false disconnects. The initial ACE process also crashed in multithreaded landblock processing. | Wait for an in-world pose and the first snapshot. Run subsequent trials with single-threaded landblock processing in a temporary local server configuration. |
+| E3, adaptive-b, Holtburg | 637 seconds across manual pauses and policy changes. First XP at 83.7 seconds. Finished level 2 with 1,196 total XP, 25 combat confirmations, eight loot pickups, 19 verified raises and one turn-in. | The first golems kept respawning before the character could return. Restrict indoor acquisition, allow looting after a kill, and give the return trip priority when the item arrives. |
+| Same character, Foreman branch | Confirmed the 1,000 XP Training Master reward, portal, NPC reply and Carpenter Wasp Wing acquisition. Death at 369.9 seconds, respawn at 375.2. The wing handoff did not complete. | Keep quest items and history across death, separate current location from completed quests, and cap attempts at a shared obstacle. |
+| E3, adaptive-d, fresh Holtburg | Token collected at 49.6 seconds. The 1,000 XP handoff finished at 55.2, total 1,024 XP. Portal contact occurred between samples. The bot inferred the wrong location and tried to shop. | Consume the explicit teleport-arrival event. Defer shopping during training. |
+| E3, adaptive-e and adaptive-f | Shoushi opened the first two doors, failed on the third, excluded the edge and changed routes. 0 XP in 100 seconds. Yaraq earned 160 XP in 115 seconds, with seven kills but no token pickup during observation. | Move closer on the second door attempt. Compare another route out of training. |
+| E3, exit-a, Sanamar | Jonathan offered the token at 9.3 seconds. The character gave it back, received items and arrived outside by 16.8. After 243 seconds it had reached level 5, earned 14,209 XP including 11,000 for the exit, killed four creatures and made two pickups. | Separate exit XP from later earnings. Restrict vendor selection after an attempt to buy kits at a scrivener. Use collision previews for wider outdoor detours. |
+| E3, exit-b, Holtburg | Arrival confirmed at 11.4 seconds. XP followed at 12.6. At 41.4 the atlas selected The Chicken about 117 metres away. The client subsequently saw it and a regular Chicken nearby. The character died at 223.4, respawned at 228.7, earned XP again at 253.4, and reached level 6 by 336 seconds. | Wait for late rewards. Attribute a hunt to the defeated GUID or a nearby same-WCID target. Check outdoor frontier arrival horizontally and verify vital ranks against the host's XP table. |
+
+The first trial predates the stable server configuration. The table is a
+development log. Changes to policy, world state, elapsed time and starting town
+prevent a causal ranking of E0–E3. Older hunt completions could coincide with
+an incidental nearby kill. Earlier counters also included a transient XP
+snapshot on relog and credited spending to the strategic clock. Use the
+high-water total and the timestamped XP and inventory events for comparisons.
+The reporting code reconstructs a delayed exit reward for the first two exit
+journals.
+
+## Sustained play in Holtburg
+
+The `exit-b` diagnostic ran for 602 played seconds in one session. It ended
+at level 6 with 24,676 XP, including 13,676 earned after the exit. The bot
+recorded 20 kills, 22 pickups, 50 confirmed raises and 32 discovered tiles.
+It earned XP 30 seconds after dying. The longest gap in strategic progress
+was 96.2 seconds, below the two-minute stall threshold. The planner picked
+two atlas hunts, ten live hunts, 31 hunts from memory and five scouting trips.
+This run shows that returning to productive play after death is possible.
+It does not isolate the effect of any single feature.
+
+## Matched starts in Sanamar
+
+Each arm had a fresh character, seed 1, explicit Academy exit and a budget of
+60 played seconds. The last sample can exceed the budget by a few seconds.
+All four `pilot-*` arms earned zero XP on a shared server. The three active
+policies repeatedly failed at the same door. In a separate diagnostic
+server copy the door broadcast still targeted the disconnected baseline
+character. This made the comparison unreliable.
+
+For `clean-*` the original ACE executable was restarted before each trial,
+clearing in-memory landblocks. The world database was retained. Each arm
+used the same policy digest within the series. All three active controllers
+passed the door. This result motivated a default wait for landblock unload
+and a single-arm mode for externally managed resets.
+
+| Trial | Played seconds | Exit reward | Other XP | Kills | Pickups |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| clean-baseline | 61 | 0 | 0 | 0 | 0 |
+| clean-explore | 61 | 11,000 | 1,679 | 2 | 2 |
+| clean-atlas | 62 | 0 | 12 | 0 | 0 |
+| clean-adaptive | 61 | 11,000 | 1,608 | 2 | 0 |
+
+In `clean-atlas` the controller tried to return Jonathan's token on the tick
+that it appeared. The transfer remained unconfirmed for 20 seconds. The
+character then resumed training. The subsequent policy waits 1.5 seconds
+after receiving the token and allows one retry per goal if the original
+item is still present and no reward or arrival was seen. The cause of the
+missed handoff is uncertain. These short trials do not rank the policies.
+For `clean-adaptive` the matched observation ends at the **first stop**,
+61,237 ms. The following merchant trials resumed that same character.
+
+## Long experiment and camera rehearsal
+
+`field-holt` used the revised Jonathan timing. The character obtained the
+token at 8.3 seconds, attempted the handoff at 10.0, arrived at 17.2 and
+received 11,000 XP at 18.0. The first launch ran for 5,966 played seconds,
+including an automatic reconnect. It reached level 12 with 181,448 XP
+including 170,448 beyond the exit reward, 186 kills, 96 pickups, 207 raises
+and six deaths. All six deaths were followed by a confirmed respawn and
+further XP. Death-to-earning times ranged from 28 to 95 seconds. The longest
+strategic gap was 374.9 seconds. The controller spent 775.1 seconds (13.0%)
+beyond the two-minute threshold.
+
+Three problems influenced the next iteration.
+
+* Combat and looting excluded the progression slot for over six minutes.
+  The character held 33,344 unspent XP immediately before its first death.
+  One tick at a time can now go to advancement while preserving the lock.
+* Between played minutes 60 and 70, samples attributed 558 seconds to
+  Loot with zero pickups. Another dry spell triggered relocation after five
+  minutes. The controller now pauses fresh searches after 45 seconds of
+  unproductive loot activity while allowing a pickup to finish.
+* A kill granted XP 1.1 seconds after the third death while the character
+  was still dead. The first gain after the respawn came 39.5 seconds after
+  death. The report now requires an intervening respawn for this measure.
+
+The initial launch did not meet the two-hour uninterrupted target. The
+web server stopped briefly and was restarted. At about 98 minutes the
+WebSocket bridge stopped and required an external restart. The player
+supervisor detected the stale connection, logged in again and saw another
+2,000 XP. I paused the campaign for the rendered follow-up. The recovery
+demonstrates reconnect behavior once the service is restored.
+
+There was a short overlap near minute 96. I resumed the earlier `exit-a`
+character in Sanamar to test the camera. Its first stop was 243 seconds
+and its second 376 seconds, at level 6 with 19,423 XP, nine kills and
+12 pickups. The characters were in different towns sharing an ACE process
+and compute resources. This rehearsal was separate from the matched starts.
+The first view was dark. After warm-up the local viewer received 17–29
+distinct frames per second. I pinned the client sky to daylight and used
+the GTX 1080 for WebGL and CPU encoding for the next session. Output at
+30 fps can repeat frames when the game runs slower.
+
+## Shop access and recovery in Sanamar
+
+The unrendered Sanamar character and the rendered field character shared
+one local world and the same host during these trials. The first attempt
+at a fresh account triggered the server's first-administrator rule after a
+restart. The runner detected elevated flags before installing the bot.
+I removed the accidental grant from that one new account and excluded it
+from play. I used the existing player account for `clean-adaptive` instead.
+Later probes ran on one CPU core to limit contention with video encoding.
+The candidate browser modules were served only to that test client.
+
+* In Holtburg the outdoor planner ignored Hudriffa about 36 metres away
+  inside a building and had tried Wantorth 515 metres away. Using the real
+  EnvCell data, an outdoor approach to Hudriffa can pass through a 2.5 m
+  opening. A different shop's shortest raw route used a 1.5 m window.
+  The search now considers nearby indoor vendors and filters the exits
+  before the graph search.
+* In Sanamar the first three sidesteps returned to the same corner near
+  (183, 90) in landblock `32d9`. The client sometimes reported a clear
+  segment across an obstacle. A bounded search for multiple turns, using
+  collision previews and the observed stall, reached the healer. Actual
+  use requests at both doors yielded no observed opening. The planner
+  now gives each failed shop its own cooldown.
+* The first approach to Tod Burgni stopped beside an opening 1.83 m tall,
+  starting 1.14 m above the floor. Checking the sill revealed a floor-level
+  entrance two rooms away. The shopkeeper also stood directly behind an
+  open counter. At 1,866.7 played seconds a normal use from the pavement
+  opened the shop. The bot checked 59 stock rows, found no healing kits
+  and bought nothing. A counter is only a destination on the street.
+* The bot earned no XP from 728.1 through 1,982.7 seconds. It tried new
+  goals after two minutes, changed areas after five and refreshed its
+  browser session after fifteen. Its first further gain was 808 XP after
+  a 1,254.7-second gap, still on the earlier policy. The refresh alone
+  did not resolve the stall.
+* This motivated retracing the observed walk to the last outdoor XP gain.
+  I replayed the stored samples up to the two diagnostic events, with the
+  nearest previous checkpoint, recorded local observations and atlas.
+  The new planner chose to retrace 12 legs (231 m) at the five-minute
+  mark and 24 legs (348 m) at fifteen minutes. The replay establishes
+  the decision only. Sparse samples can miss a bend around a wall.
+* The next launch started at 2,106 played seconds with 28,681 XP. It
+  recovered from a browser disconnect and reached 3,188 seconds with
+  58,347 XP, level 8, 30 additional kills and 69 additional pickups.
+  After its two deaths it earned XP again in 31.9 and 15.2 seconds.
+  The total recorded stall time stayed at 1,298.5 seconds, so the new
+  retracing behavior never triggered in this live interval. I paused this
+  planned 45-minute run after about 20 minutes of wall time as combined
+  memory use approached the host limit.
+* The resumed character earned 3,238 XP in 289 more played seconds. It
+  reached level 9 before a memory guard paused the second browser. The
+  follow-ups used shorter launches with the same guard. At 3,621 seconds
+  the character had 34 free slots and 174% burden. Empty slots had proved
+  a poor estimate of capacity for movement.
+
+## Payment and inventory
+
+At 9,420.7 played seconds in `field-holt`, the shop opened and the bot
+requested a sale. It still had 31 pyreals and the item after the server
+acknowledgement. The pack had zero free slots. In this ACE build,
+`Player_Commerce.HandleActionSellItem` checks `ItemsToReceive` for room
+for the coin stacks before removing sold merchandise. A positive payout
+needs at least one slot. The next policy reserves two during looting,
+can merge compatible stacks and checks both sides of a merge. A later
+sighting within reach can clear a failed travel cooldown. It cannot clear
+a rejected transaction. Tests cover these changes. No sale was inferred
+from the acknowledgement.
+
+In Sanamar I raised the priority of merchants when a character at 150%
+burden or higher has eligible duplicates. At 3,671.3 seconds the planner
+selected Blacksmith Karlus Loc from the atlas and the walk failed. It
+then reached the pavement at Tod Burgni's counter. This browser process
+ended unexpectedly at 3,787.5 seconds, with no clean stop record. The
+subsequent login acquired the shopkeeper at 2.61 m, opened the shop and
+sold one looted duplicate pair of Chainmail Gauntlets (WCID 55). At
+3,791.6 seconds the item was gone and the balance had risen from 1,290
+to 8,300 pyreals. The first subsequent samples showed 32 slots free and
+burden declining from 177% to 174%. Further pickups raised it to 183%.
+I added a pause on new corpse searches at 175%, released below 160%.
+
+## Reading supplies
+
+The first food probe produced no assessments. A second probe checked the
+actual rows. Chicken (262) and Rabbit Carcass (5633) were cooking ingredients
+and Mana Potion (379) was miscellaneous. All three had the Food description
+flag. An appraisal of each returned Stamina +10, Stamina +1 and Mana +25,
+respectively. Peppermint Stick (13222) and Brown Beans (7825) lacked that
+flag. None was a verified source of health. I changed the controller to
+use the observed vital and magnitude, then let the VTank supplies loop
+decide when to use an item. A decrease in inventory, change in the vital
+and a matching restoration message are three separate observations.
+
+## A stale position after death
+
+The rendered character walked into the Drudge Hideout while scouting.
+At 14,703.8 played seconds it died. At 14,706.0 the client received an
+arrival in `a9b4` but its pose stayed in `019e`. Health returned at the
+old position. The existing respawn counter advanced. The rendered scene
+remained in the dungeon. At both the two-minute replan and five-minute
+relocation, all 20 objects in the diagnostic snapshot were in `a9b4`.
+This was a mismatch between two available observations. A healthy
+connection, movement and positive HP together could not establish a
+successful return.
+
+I compared the 26 distinct sampled arrivals available at this point,
+counting repeated events for a cell at the same played time once. In
+25 cases the client's next pose in the destination block or an immediate
+neighbor came within 1.210 seconds. I replayed the 18 returns after death
+through the revised controller, feeding the recorded poses, times and HP.
+For 17 it made no request. For the mismatch it requested one clean login
+at the first recorded sample beyond the eight-second limit, 9.803 seconds
+after arrival. The timer uses played time, excluding portal presentation.
+This replays the detection decision. The original live session retained
+its fifteen-minute timer.
+
+I closed the stuck game browser manually at 23:34:23 UTC, leaving the
+supervisor, server and encoder running. The supervisor logged the same
+character back into the lifestone area at 23:35:02, about 39 seconds later.
+The fresh session loaded the revised controller at 15,381.8 played seconds.
+It confirmed two inventory merges and resumed earning XP at 23:36:55.
+The 790-second interval from death to renewed earnings includes manual
+intervention. It cannot count as an autonomous recovery.
+
+I reproduced the same mismatch in a native Holtburger test by letting
+movement restore prediction of the dungeon position between `PlayerTeleport`
+and the destination `UpdatePosition`. The pending arrival now resets a
+body that resumed prediction. A stale packet cannot consume that arrival
+and a later ordinary echo leaves prediction alone. The test failed on the
+old code and passed with all 1,213 world tests after the change. The live
+incident had no packet trace to establish this particular ordering. The
+rendered session continued using its original WebAssembly build.
+
+A second failing test gave the predicting body a self update with a
+null cell, followed by the real destination at the same teleport sequence.
+The null update had consumed the pending arrival. A null cell now leaves
+the arrival pending. Both regressions passed with all 1,214 world tests.
+The second release WebAssembly module has SHA-256
+`f7c5250f6a69498b43b95e0f6b908285c4a7d52b5a4ad53e13a7e74b6d93b6f6`.
+The generated JS bindings matched the installed set. The experiment runner
+can now serve an alternate module to a single browser with `--wasm` and
+records its digest with the controller installation.
+
+## Returning to productive areas
+
+I compared outdoor observations through 15,600 played seconds in Holtburg
+and 4,203 in Sanamar. Each visit started with the first sample in a 48 m
+square, including a return after at least a minute away. I skipped combat
+and looting at entry, the stale dungeon interval, sessions, deaths or
+teleports within five seconds before or 30 seconds after entry, and visits
+without a sample 30–38 seconds later. A kill was assigned to the location
+of the first sample after it. Outcomes count visits followed by at least
+one kill within 30 seconds, anywhere.
+
+| Prior kills in that square 1–60 minutes earlier | Holtburg, rendered | Sanamar |
+| --- | ---: | ---: |
+| None | 156 / 263 | 10 / 42 |
+| One | 16 / 21 | 3 / 5 |
+| Two or more | 30 / 37 | 6 / 9 |
+
+Time windows can overlap. Travel direction, nearby spawns, equipment and
+level were uncontrolled. I also tried 96 m and 192 m squares. They gave
+smaller differences in the rendered run. These data suggested a candidate
+action to test. Deliberately going back could still waste time or lead to
+a blocked route.
+
+Discarding overlapping 30-second windows in order of entry still gave
+20 / 24 for two or more earlier kills and 62 / 105 with none in Holtburg.
+This removes double counting of outcomes but cannot control for location.
+The following commands reproduce the comparison from the private journals.
+Add `--separate` to discard overlapping windows.
+
+```bash
+python3 rynth/cybernetic/visits.py "$DERETH_HOME/field-holt/campaign.sqlite" --start 5966 --end 15600
+python3 rynth/cybernetic/visits.py "$DERETH_HOME/clean-adaptive/campaign.sqlite" --end 4203
+```
+
+## Live return trips in Sanamar
+
+I built the Rust fix for WebAssembly in a separate target directory and
+served the result to the second browser only. The JavaScript bindings
+and TypeScript definitions matched the original files byte for byte.
+The new binary's SHA-256 was
+`7fe39df24d635f426d1deb1abf25960c0719e6ab8bceef76fb2e9456d817e0cf`.
+The first test of that build started at 4,203.2 played seconds, using the
+original character and its journal. Replaying the preceding hour found
+19 outdoor areas with kills, including 13 with two or more.
+
+* The character was inside a shop with one usable exit. Three door uses
+  before login had produced acknowledgements without an observed opening.
+  After another failed walk the planner spent two minutes waiting for the
+  exit cooldown. The fourth use opened the door at 4,354.8 seconds. No
+  special movement was used.
+* At 4,356.5 seconds the character chose an 84 m trip to an area where it
+  had made earlier kills. It closed about 52 m in 13 seconds. The five-minute
+  relocation timer canceled that trip and retraced a path to the same area,
+  first walking about 20 m back toward the shop. The character earned
+  828 XP at 4,393.8 seconds. I count this as a timeout on the first trip.
+  The next version allows a return to continue through that timer if it
+  has closed at least 12 m, has at most 48 m remaining and began less than
+  a minute ago. The usual two-minute goal timeout still applies.
+* The 95 m trip at 4,526.7 seconds ended with a nearby kill and 800 XP
+  after 44.002 seconds. This satisfies the controller's trip condition.
+  The earlier 30-second comparison starts on entry to a square, whereas
+  trip duration includes the approach.
+* Tod Burgni displayed 59, 60 and 59 stock rows on three visits without
+  a kit. The next policy remembers this result for buying trips.
+* At another exit the position crossed between the indoor and outdoor
+  cells 57 times in 66 samples over 107.5 seconds. Of 32 combat samples
+  there, 29 had the same target and three had no target. None earned XP.
+  This motivated giving the crossing priority over new target acquisition
+  for up to eight seconds. The door retry and recall changes also came
+  after this trial.
+
+I resumed the same character at 4,735.7 seconds with the revised policy.
+It was still inside that doorway when the client loaded. The first exit
+decision at 4,743.1 seconds succeeded 1.8 seconds later. The next samples
+stayed outdoors, then a 25 m revisit at 4,756.8 seconds earned 800 XP
+after about 30 seconds. The restart could have changed the availability
+of targets. This was a live demonstration of escape on the revised policy,
+with a new session as a possible confounder.
+
+At 5,593 seconds the character reached level 10, with 90,502 XP and 90
+kills. This interval added 15,271 XP, 17 kills and four deaths. Across
+the first six deliberate returns, three produced both a nearby kill and XP,
+two arrived empty, and one timed out. With the rebuilt client, all four
+landings after death agreed with the lifestone position. The next XP gains
+were 26.933, 15.317, 47.282 and 92.571 played seconds after death. The
+last interval crossed a manual pause. These landings do not establish
+whether movement resumed before any particular destination packet.
+
+## A controlled recall and observed consumption
+
+I resumed the earlier camera character, `exit-a`, in a separate unrendered
+browser. At 416.631 seconds I requested a single standard lifestone recall
+via the controller's transaction path. This is marked `operator-probe` in
+the results. The arrival event came at 431.631 seconds and the matching
+outdoor position at 432.205 seconds. The character moved from landblock
+`33db` to `33d9`. The probe verifies the request and its confirmation.
+The rule that selects recall after repeated exit failures has a simulated
+test. It did not autonomously trigger in this experiment.
+
+The same session recorded seven healing-kit uses with matching receipts
+and charge counts. For example, at 378.783 seconds WCID 628 went from 17
+to 16 charges and the player gained the reported 13 HP. WCID 629 went
+from 25 to 24 charges at 560.731 seconds with 14 HP restored. At the
+700-second stop the character had reached level 7 with 26,870 XP, 16 kills,
+30 pickups and 78 verified increases, without a death.
+
+The rendered character used a stamina potion at 17,089.521 seconds.
+The count decreased, the message reported 25 points and the net change
+was 23. At 18,014.858 seconds a health potion disappeared, the receipt
+said 10 and health rose by 10. In Sanamar, at 4,852.697 seconds a rabbit
+carcass was consumed with a one-point stamina receipt and a net change
+of minus one. Chicken disappeared at 4,875.852 seconds with a net gain
+of 13 and no matching receipt. The measurements support keeping these
+columns separate.
+
+## Town walls and interrupted walks
+
+At 5,078 seconds in `clean-adaptive` the healer was 119 metres away.
+The local sphere sweep returned an empty list of intermediate waypoints.
+The walk from approximately (218, 159), relative to block `32d9`, stopped
+near (183, 90). The three local detours did not find the gate. I compared
+the stopped pose with the town geometry in the client DATs. Two walls meet
+there. They have openings near (252, 84) and (180, 60), one outside the
+destination block. A replay with a four-metre grid found both openings.
+Once the character was wedged in the corner the grid found no path.
+
+I repeated the search in a fresh browser using the normal resource
+loader. From the original start it took 3.85 seconds to fetch and plan
+through both gates. The route uses building triangles cut at one metre,
+so a roof over an opening does not obstruct a gate. It also ranks separate
+door polygons when both open onto the same cell. The healer's west
+threshold accounted for five earlier failures within two metres. This
+replay established a candidate route, with actual passage still to test.
+
+The first continuation reached 5,910 seconds with 96,556 XP, 96 kills and
+eight deaths. At 5,692.380 seconds the burden fell to 158% and the controller
+resumed new loot searches. The first return in this interval ran into a
+wall, and an incidental kill on the next trip was too far from the goal
+to count as a success. No healer trip was selected. Two further deaths
+revealed that a pending attempt to open a distant corpse could survive
+teleportation. In one case it held Loot for about 19 seconds while the
+character moved 54 metres away from the lifestone. The camera character
+also remained in the approach state for 20 seconds and moved 104 metres
+after the controlled recall. The next version releases those two states
+at arrival. It preserves pending pickups and defers new targets during a
+recall. I also measured 135 metres from the lifestone to the healer. This
+was outside the 120-metre search. The revised policy considers an indoor
+shop up to 180 metres away when the character has run out of healing kits
+and can pay.
+
+## From a death to a purchase in Sanamar
+
+The first login of the next run timed out waiting for readiness. The
+supervisor retried. I increased the initial player-snapshot timeout from
+15 to 30 seconds and poll every 250 ms. During the run the ninth death
+at 5,993.119 seconds interrupted a corpse approach. The arrival at
+5,994.818 also produced `loot-walk-ended`. The position agreed with the
+destination. At 6,001.2 the bot chose Blacksmith Karlus Loc, 161 m away.
+The first collision preview produced no intermediate steps. On resuming
+the trip after combat and again after looting, the route used the placed
+buildings. The latter calculation returned nine intermediate points.
+
+Four samples trace the actual crossing in metres relative to `32d9`.
+
+| Played seconds | East | North |
+| ---: | ---: | ---: |
+| 6,061.8 | 249.7 | 90.1 |
+| 6,067.3 | 243.2 | 76.2 |
+| 6,079.8 | 190.6 | 62.6 |
+| 6,086.8 | 165.2 | 56.3 |
+
+The bot opened the blacksmith's shop and sold spare Leather Pauldrons
+(WCID 25648) at 6,097.88. The balance went from 89 to 2,705 pyreals.
+It had 22 free slots across the packs, only one in the main pack. A kit
+purchase also needed room for change. I paused at 6,129.3 to add a
+VTank pack move and let the controller wait for the next trade before
+starting a walk. The building planner now waits up to ten seconds on a
+cold load. The earlier six-second limit had expired during the first trip.
+
+After the restart the bot moved WCID 31785 to a side pack, approached
+Healer Deme du Laur through the north doorway and used the live vendor
+at 6,162.98. It bought a Handy Healing Kit at 6,169.23, moved WCID 3830
+at 6,172.04 and bought a second kit at 6,173.43. In order, the kit count
+was 0, 1, 2 and the balance was 2,705, 2,691, 2,677. The ACC claims for
+WCID 628 give a value of 10 and 20 uses. The actual price was 14 each.
+The bot used the live stock and price for the purchase.
+
+Five attempts to leave by the west door failed between 6,175 and 6,295.
+I paused at 6,300.85 to retain the last outdoor pose and try different
+door polygons even if they share a destination cell. After the restart
+the north door blocked the first attempt. The next attempt used the west
+door at 6,363.03 and got outside at 6,366.33. The restart could itself
+have changed door behavior. The first return to hunting grounds ran into
+the shop wall. The next crossed the gates and earned XP at 6,422.09.
+The next policy also searches the building map on return trips starting
+near a recently observed vendor.
+
+| Played seconds | Observed kit charges | Net health change | Credited restoration |
+| ---: | ---: | ---: | ---: |
+| 6,534.98 | 20 → 19 | +6 | 6 |
+| 6,554.35 | 19 → 18 | +12 | 12 |
+| 6,573.75 | 18 → 16 | +25 | Unresolved |
+
+The first two changes each matched a message and one charge spent. The
+last sample covered two charges. I added a regression test that withholds
+credit in this case even when the last remaining count matches the message.
+
+At 6,840.36 the two-minute replan interrupted a 38-second approach to
+the blacksmith after the bot had covered 89 of 99 metres. A return to
+the field then earned XP at 6,866.99. The bot finished this segment at
+6,960 seconds with 109,268 XP, 110 kills, nine deaths, two sales and two
+purchases. A replay of that close approach now keeps the shop goal
+without resetting the clock. A distant goal, older trip or five-minute
+relocation still cancels it. The replay does not establish that a sale
+would have been preferable to returning to the field.
+
+## The rebuilt client and the second town gate
+
+At 6,960.05 the Sanamar browser reported the second WebAssembly digest
+above. The process exited without a clean stop at 7,008.61. The cause
+was not recorded. I resumed from that checkpoint with the same module.
+The client first waited ten seconds for the town map, then fell back to
+a straight preview. It got stuck around (177, 143). Three short detours
+failed. The subsequent trip at 7,071.9 used the loaded buildings to reach
+the gate by (176, 60) and then (252, 88). An incidental kill paid 800 XP
+at 7,120.9, too far from the return goal for a confirmed visit. The bot
+went back to the blacksmith and sold a spare Smock for 35 pyreals.
+
+I replayed the stalled positions with the recorded building cuts for
+the four-block district and varied the time at which they became available.
+The revised controller found the two gates both on immediate load and
+after the preview had already sent the character into the wall. When the
+meshes never arrived, only local detours were available. This is a route
+test. It cannot establish that ACE would accept every leg.
+
+Three more verified heals reported 21, 25 and 23 health. The middle
+sample had zero net gain. At 7,816.80 the character died in `33da`. At
+7,818.99 the reported destination was `33d90008`, also the first sampled
+pose 0.53 seconds later. At 7,822.27 it had 40 HP. It earned 800 XP at
+7,834.10 and reached level 11. There was no login between death and XP.
+This tests a real landing with the rebuilt client. The incident in the
+Hideout involved a much longer teleport.
+
+## Choosing where to spend the next minute
+
+I read four projects and tested their ideas against the existing journals.
+The in-browser implementation uses small JavaScript arrays and the existing
+SQLite checkpoint. The projects below were references. No third-party
+runtime or learning service was added.
+
+* [Homeostatic Agents, option-duration trials](https://github.com/AdarshArunEire/homeostatic-agents/blob/ca78cd5ae0624ccc195bff9499e267460fb69687/RESULTS.md)
+  tested holding travel choices across an area without a sensory signal.
+  Longer commitments helped only up to a point. I used the local time
+  since XP to bring forward a return and required actual motion to
+  keep it across a replan. Immediate health needs take priority.
+* [RillML's online scoring](https://github.com/hello-yunshu/rill-ml/blob/63e81ad3c7c2223398ab93ffef33b6a5679c566f/src/bandit/linucb.rs)
+  and [drift detector](https://github.com/hello-yunshu/rill-ml/blob/63e81ad3c7c2223398ab93ffef33b6a5679c566f/src/drift/page_hinkley.rs)
+  informed the regularized fit and per-source monitoring. The detector
+  watches for persistent overprediction, then discounts old evidence.
+* [TrashPanda's contextual policy](https://github.com/mjkoo/trashpanda/blob/66f92a5ce7e296300bb76eea2785d7a575df8027/src/policies/linucb.rs)
+  fits one regression per arm. I treated the source of a destination as
+  the arm and bounded the adjustment to existing eligible goals.
+* [Rurel's Q update](https://github.com/milanboers/rurel/blob/3509c6a83f8f4e26e73cf6db539449a0220bccf2/src/strategy/learn/q.rs)
+  motivated the tabular comparison. Each selected trip is terminal for
+  this comparison. The update uses a learning rate of 0.15, initial
+  estimate 0.5 and zero future discount. This does not test multi-step
+  Q-learning over a full quest.
+
+In an exploratory check of the rendered run, 201 of 214 approaches to
+visible creatures from at least 24 m ended as `dry` yet earned XP before
+the next decision. The label means the target was unconfirmed. Counting
+it as missing all XP would suppress productive trips. I therefore scored
+the more restrictive outcome of an XP increase strictly after selecting
+a field trip and within 30 seconds while that goal was still open.
+
+| Journal cutoff in played seconds | Hits / scored | Running mean | Per source | One-step Q | Contextual |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Holtburg 15,600 | 277 / 863 | .2196 | .2003 | .1825 | .1688 |
+| Holtburg 20,700 | 399 / 1,292 | .2147 | .1997 | .1757 | .1648 |
+| Sanamar 6,960 | 58 / 208 | .2064 | .2002 | .2072 | .1993 |
+
+The entries are cumulative Brier scores, lower being better. Each estimate
+precedes its own label. The second Holtburg row includes the first. The
+advantage in Sanamar was small. This comparison evaluates logged choices.
+It cannot recover the consequences of unchosen alternatives.
+
+```bash
+npm run --silent campaign -- evaluate field-holt --through 20700
+npm run --silent campaign -- evaluate clean-adaptive --through 6960
+```
+
+Before the switchback, ten completed merchant approaches over 300 m
+across the two characters had ended without a sale or purchase. One
+285 m trip succeeded. The active treatment limits speculative shopping
+to 300 m. It also uses bounded contextual scores and the earlier field
+return described in the [run instructions](README.md). The comparator
+logs predictions but leaves choices alone. I chose three-minute blocks
+in shadow, active, active, shadow order before starting the test. Compare
+XP per played minute and seconds beyond a minute without XP in whole
+pairs. Keep the terminal incomplete pair separate. Each treatment inherits
+the character and the world from the previous block. This trial measures
+the combined change and cannot isolate the effect of any single component.
+
+## Evidence and unresolved questions
+
+* The tested [ACC release](https://accwiki.pages.dev/downloads/data) yielded
+  12,319 entities, 123,008 placements, 1,103 dungeons and 26,072 structured
+  claims. Of 7,633 matching WCIDs in WorldBuilder enrichment, 7,113 also
+  matched by case-folded name. The other 520 were isolated. A second build
+  produced a byte-identical SQLite file. The exit hint came from the
+  Academy Exit Token claim `expansion-throne-of-destiny-20261103f-80`. The
+  handoff requires a live Jonathan and an observed token.
+* The local ACE server acknowledged unsuccessful approaches. Separate
+  diagnostic logging in a temporary server copy also showed a door state
+  broadcast with no recipients. Repeatedly toggling the door or relogging
+  did not reliably restore passage. The controller uses the observed physics
+  bit and temporarily excludes the route edge. A sole unavailable exit can
+  still block training. The log did not establish why recipients were missing.
+* The complete Academy sequence, reliable routing around other towns and
+  overnight autonomy require further trials. Sanamar demonstrated sale,
+  restocking and consumption on a single character across policy changes.
+  The manual pauses prevent treating this as one autonomous supply cycle.
+* For the next comparison keep town, explicit Academy mode and played time
+  fixed. Run a series across multiple seeds with the same code and data.
+  Examine the slowest goal failures, XP after recovery and time without
+  progress before changing policy. Keep negative results. Save a new prefix
+  for the retest.
+
+## Self-directed field tests, 16 December
+
+The [filtered journals](autonomy-trials.json) preserve the data hashes,
+installed controller digests, counters, decisions and unresolved trials.
+Each fresh run used the local player account and creation wizard defaults.
+The runner received an ID, a wall-time limit, the matching WASM override,
+`--autonomous` and `--protocol`. No destination, route, quest selection,
+loadout or runtime language model was supplied. The characters could use the
+existing ACC and WorldBuilder release and verified observations from older
+characters. These trials test transfer, not a cold start without prior knowledge.
+
+| ID | Played seconds | Level | XP | Kills | Pickups | Confirmed raises | Upgrades | Deaths |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| study-control | 174 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| inquiry-one | 423 | 7 | 31,487 | 9 | 19 | 42 | 3 | 0 |
+| inquiry-two | 643 | 8 | 41,567 | 21 | 34 | 68 | 3 | 1 |
+
+The adaptive control includes failed browser starts while bringing up the
+low-memory client. In the one playable session, six uses of the first door
+failed to produce the open state. It was paused. Shared world state and
+different builds, durations and opportunities prevent a causal comparison.
+The first self-directed run was paused around seven played minutes. The
+second used its eleven-minute wall budget. Neither needed a player to steer.
+
+* Both chose the early exit over the training handoff. The first earned
+  11,000 XP by 12.0 seconds, then 12,500 during the Pathwarden exchange
+  and chest sequence. It improved Arcane Lore and activated the trinket.
+  Its first investment window overlapped the delayed reward. The next build
+  grouped consecutive prerequisites into one trial when observed inventory
+  shortened the plan. It censored investment windows that overlapped a mission.
+  The second character's two plans measured 11,000 and 12,500 XP. The two
+  runs earned another 7,987 and 18,067 XP respectively beyond those amounts.
+* The first character observed two dry attempts at the same hunting strategy.
+  It deferred it and tried again with improved ability. A 206 armor level cap
+  replaced a 20 cap after removal. Direct equip over an occupied shoe slot
+  failed. Exact-coverage apparel now uses the same remove, verify, replace
+  and restore procedure. A test exercises failed replacement and rollback.
+  The second character successfully changed its cap. It did not repeat the
+  same footwear opportunity.
+* The second character settled 35 of 36 trials with 230.14 seconds of
+  observed travel and seven confirmed supply reductions. One unfinished
+  trial accounts for 1,664 XP outside the settled total. Two paired tests
+  completed and two were censored. Both completed pairs earned zero XP on
+  both sides. Their cost differences cannot establish a productive winner.
+  The contextual forecast's Brier score was 0.221 over 33 decisions versus
+  0.219 for the constant predictor, where lower is better. We retained the
+  earlier controllers and kept the new experimental policy opt-in.
+* At 407.1 seconds the second character died after two incidental kills.
+  It respawned after 5.2 seconds and earned XP again 34.4 seconds after
+  death. Its purse fell from 10,000 to 5,000. The trial recorded this loss
+  but still returned positive utility. Future trials also charge a bounded
+  penalty for net coins lost on death after subtracting any purchase costs.
+* The same shop approach ended at an unconfirmed door after 28.4 and
+  27.5 seconds. Three earlier or current characters independently recorded
+  that obstruction. Future optional trips use a discount per vendor and
+  placement with counterevidence from actual shop openings. This change was
+  checked with journal extraction and tests. It postdates the fresh runs.
+* The release and journal join yielded seven grounded kill contracts. The
+  short runs exercised dialogue, exchange, unlock, retrieval and leveling.
+  Generic trophy and quota completion have fixture coverage. They still
+  need an eligible live encounter and a verified handoff before counting
+  as field successes.
+
+### Combat range and repeated returns
+
+An earlier thirty-minute sample included 38 unmatched kills among 54
+hunt-result records at Holtburg and 21 among 41 at Sanamar. The records
+cover kills during planned walks, a subset of combat. The previous
+24-metre outdoor perimeter could divert a walk to unrelated targets. An
+old hunt could then resume. XP from incidental kills reset the ordinary
+stagnation timer even while the character returned to the same small area.
+
+We reduced outdoor acquisition during travel, ended ordinary walks on a
+different kill, dropped nearby missing spawn estimates and added a path
+history independent of XP. Both ongoing campaigns resumed in sequence on
+build `79edbae5` with their existing active learning, outfit and local task
+settings. Their creation policies predate self-directed mode. These are
+checks of the shared movement code. The stream kept one view while the
+other reconnected. ACE relocated the Sanamar character on login. Holtburg
+needed one retry before entering the world.
+
+Sanamar detected three returns over 155.7 seconds, superseded an old return
+walk and chose two scouting legs. It crossed 144.1 metres from the center
+in 17.1 seconds and then confirmed a successful hunt. This movement happened
+after the login relocation. It was measured from the subsequently sampled
+path. Neither the server relocation nor a teleport counted as scouting.
+
+Holtburg detected nine returns after 152.4 seconds. Three scouting legs
+took it 145.6 metres from its prior center in 20.4 seconds. In the
+[first 180 played seconds on each reloaded client](autonomy-movement.json),
+the largest sampled new lock distances were 12.0 m for Holtburg and
+11.3 m for Sanamar. They earned 11,440 and 2,496 XP, respectively, with
+no deaths or controller errors in those windows. These short observations
+establish that both can break a loop while gaining XP. They cannot tell
+us how often the same areas will attract either character over a full day.
+
+## Half-hour monitoring from 03:22 UTC on 16 December
+
+The two continuing characters kept their inventories and histories. The
+first hour included the end of the broadcast and a switch to the local
+protocol client. The following launches reversed the controller assignments
+and used the same local server. Each row below comes from a complete
+launch in `review.py --by-run`. XP/h uses played time. The last column
+counts successful separations of at least 144 m over completed attempts.
+
+| Start UTC | Build | Character | Controller | Played s | XP gained | XP/h | Deaths | Separated |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 04:23 | 70d77273 | Holtburg | Autonomous | 3,497.8 | 217,835 | 224,201 | 1 | 13/13 |
+| 04:25 | 70d77273 | Sanamar | Adaptive | 3,379.7 | 106,561 | 113,508 | 1 | 5/8 |
+| 05:22 | eb990672 | Holtburg | Adaptive | 3,539.7 | 190,612 | 193,860 | 1 | 8/9 |
+| 05:22 | eb990672 | Sanamar | Autonomous | 3,540.3 | 122,035 | 124,093 | 0 | 4/4 |
+| 06:22 | 757e503e | Holtburg | Autonomous | 3,540.2 | 204,489 | 207,944 | 0 | 9/10 |
+| 06:22 | 757e503e | Sanamar | Adaptive | 3,538.9 | 97,030 | 98,706 | 1 | 3/6 |
+| 07:22 | 63a9e32b | Holtburg | Adaptive | 3,539.0 | 214,339 | 218,035 | 1 | 12/13 |
+| 07:22 | 63a9e32b | Sanamar | Autonomous | 3,539.2 | 103,911 | 105,697 | 1 | 7/10 |
+| 08:22 | 7baabea6 | Holtburg | Autonomous | 3,486.3 | 163,166 | 168,488 | 1 | 9/9 |
+| 08:22 | 7baabea6 | Sanamar | Adaptive | 3,499.6 | 133,075 | 136,894 | 0 | 2/2 |
+| 09:22 | 7baabea6 | Holtburg | Adaptive | 3,543.9 | 253,898 | 257,919 | 1 | 13/13 |
+| 09:22 | 7baabea6 | Sanamar | Autonomous | 3,472.5 | 122,897 | 127,410 | 1 | 1/1 |
+
+Builds, levels, starting health and surroundings differed between launches.
+These observations do not isolate a controller effect. Several individual
+failures could be reproduced across both clients.
+
+* Holtburg registered 40 locks without a productive break during a single
+  hunt. After the range change, Sanamar triggered it on the eleventh
+  sampled lock. The last three met the same-target conditions within
+  5.7 seconds and 0.58 m displacement. The next lock was at 3.3 m
+  after 1.2 seconds. The bot earned 1,040 XP after 3.5 seconds.
+* In one Sanamar half hour, all 11 immediate scouting retries in similar
+  directions failed. They took 156 seconds. Directions were estimated
+  from 24 m destination tiles. In the 06:22 build Sanamar finished seven
+  of nine redirected scouting walks successfully. Terrain differed.
+* During Sanamar's first autonomous hour, four XP replans interrupted
+  rests that had gained health. Each caused a two-minute retry delay.
+  In the next hour both characters together continued three rests across
+  XP replans. No rest timed out. An active threat still interrupts rest.
+* The first 336 Holtburg trials yielded no matched comparisons because
+  scarce kit supplies or pack space kept the character out of the steady
+  context. With the low-risk local comparison rule, Holtburg later
+  completed ten pairs with unchanged context. Two others expired.
+
+Two empty slots still left Holtburg with zero main slots and Sanamar with
+one. Both players had many jewelry duplicates and had recently been quoted
+terms excluding that category. On the 07:22 launch each player verified
+one pack move without changing the total number of free slots. At 08:26
+Sanamar opened a healer's shop and confirmed its first kit purchase in
+more than five hours. Specialist buyer attempts still stalled at entrances.
+
+Deaths in the table count direct receipts. At 08:22 Sanamar returned
+approximately 330 m away with 78 HP and 1,330 coins. Its last sample before
+logout had 10 HP and 2,660 coins. This looks like an additional death in
+the gap. At the next handoff both clients left between encounters and
+returned with their previous balances and no such displacement.
+
+In Sanamar, blocked and timed-out scout, hunt and revisit walks fell from
+38 of 231 in the 07:22 run to 10 of 236 in the 08:22 run. The planner
+filtered steep options on four decisions. It also traversed different
+terrain. In Holtburg, failures rose from 5 of 367 to 19 of 268. The
+character cleared the loop radius nine times but spent 40.9% of eligible
+samples within 48 m of a position from five to ten minutes earlier.
+An escape by itself says little about a subsequent return.
+
+The completed Holtburg walks reviewed at 08:53 included 19 hunt targets
+over 220 m away. Fourteen walks ended blocked, thirteen within roughly
+one second of the 30 s leg timeout. None ended in a successful hunt,
+although five earned incidental XP. An earlier departure could leave
+every scout direction on cooldown for the experiment planner. In a
+230-minute sample of Holtburg play, 29 of 52 successful steps away from
+a loop counted as empty searches. Sixteen of those deferred scouting.
+The next tests track the route across a cleared loop as well as the
+destination, and separate deliberate movement from unsuccessful searches.
+
+On build `7baabea6`, the autonomous controller earned less XP per played
+hour on each character than the adaptive control. On Holtburg it chose
+19 hunts beyond 192 m against one in adaptive mode. On Sanamar it chose
+83 hunts from local memory, with 54 empty arrivals and five matches.
+Adaptive Sanamar chose 12, with eight empty arrivals and no matches.
+The characters and surroundings changed during the crossover. Late in
+the autonomous run the Sanamar character entered a portal while
+scouting. It explored several indoor cells and emerged in the Holtburg
+area. Character labels throughout this report follow the starting town.
+
+In six hours reviewed around 09:53, 301 remembered walks began within
+four minutes of a successful hunt for that creature type on that tile.
+Only seven matched the original type again. Fresh sightings were possible
+and many walks earned incidental XP. The next comparison requires a
+newer sighting during that interval after an empty or successful hunt.
+
+### Two kinds of movement stall
+
+At the 10:52 check Holtburg had gained 86,936 XP and its half-hour
+return rate was 19.1%. Twelve decisions diverted a path across an earlier
+loop. Five redirected scouts failed to free it from a fixed point. At
+logout it had gone 613 played seconds without XP. On reconnect at 10:54
+it acquired a creature 1.64 m away, earned 1,093 XP and moved 205 m from
+the stall. It spent no mana on recall. This suggests a fresh view can
+help. It does not establish what caused the blockage. In the next
+completed interval Holtburg gained 123,018 XP including that recovery.
+
+The Sanamar character walked into another portal and reached a dungeon
+floor below the visible return portal. Two small adjacent cells across
+the corridor registered 34 successful scout visits between them without
+a sample ever entering either. On the 71-cell graph, the lower floor
+had no walkable path to the upper portal. The controller now checks
+actual cell entry. After verifying the reachable area was exhausted it
+requested ordinary Lifestone Recall. Both the arrival event and an
+outdoor pose in Sanamar confirmed the move after about 16 played seconds.
+This use spent mana. The two clients experienced different interruptions
+in this period and the journal splits their launch receipts.
+
+### Getting inside range and getting away
+
+In the two hours ending at 12:22, seventeen first attempts at shop doors
+produced no confirmed opening. Six other doors opened during scouting.
+After shortening the final approach Holtburg opened a healer's door on
+the first attempt at 0.88 m. It had one coin. The offered kit cost 186.
+Sanamar initially stopped 2.744 m from a jeweler. A subsequent approach
+reached 2.665 m. Three trades were confirmed from that position, taking
+the balance from 1,619 to 2,794. The 2.7 m limit was unchanged.
+
+Just before 13:00 Holtburg spent 238 seconds within a metre of a single
+location, including 116 seconds trying to backtrack. It tried ten blocked
+or timed-out routes before moving again. It earned 4,464 XP over the next
+minute without a refresh. The report separates this pattern from repeated
+combat locks and from returning to a previous path. A stationary walk
+requires at least a minute within a metre outdoors and thirty seconds of
+actual walking or recovery commands. Combat, new earnings, inventory
+activity, a long sample gap or a loading transition break the track.
+
+At 13:07 Sanamar began withdrawing at 24 of 120 HP. A corpse approach was
+already active. Suspending new searches left that approach in control,
+including after the movement recovery reflex stopped. It overlapped about
+24 seconds of the withdrawal. Sanamar died and returned with 1,397 coins.
+A similar overlap occurred in one earlier Holtburg death. Neither case
+establishes that an earlier withdrawal would have prevented the death.
+
+The next build releases an approach, open retry or unsent pickup during
+withdrawal. A pending transfer keeps its confirmation step. This also
+applies to an experiment with the two reserved inventory slots. After a
+kill the controller may inspect one permitted corpse already within reach
+for a missing kit or coins that fit an existing stack. It must leave
+room for payment in the main pack. Empty results increase the wait between
+checks from 45 to 90 and then 135 seconds. A pickup needs confirmation
+and a matching inventory change to count. Sanamar's kit on rejoining
+at 13:10 was already in inventory before this change.
+
+The first two reserve checks on Holtburg took 1.602 and 3.302 seconds.
+The second yielded a kit. Main space stayed at one slot while total
+free space went from two to one. Two confirmed uses reduced its charges
+from 20 to 18. The use receipts reported 65 and 15 HP restored. The
+observed health changes were +65 and +14. This is evidence of a working
+pickup and use, with too few trials to estimate the impact on deaths.

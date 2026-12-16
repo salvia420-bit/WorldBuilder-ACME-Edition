@@ -1,0 +1,714 @@
+# Cybernetic campaigns
+
+This is an opt-in controller for a normal local ACE character. It uses the same
+Holtburger session, Rynth kernel and VTank layer as the web client. There is no
+model call, model key, TUI process or API relay in the control loop. The
+[experiment journal](EXPERIMENTS.md) records what actually happened in ACE.
+
+The [Live API command list](../../live-api/contract.mjs) exposes the sheet
+through `GET /v1/self/sheet` and update events. It has no XP-spending command.
+Inside the browser the [Rynth web host](../webhost.js) reads ranks, unspent
+XP and next-rank costs and can raise attributes, vitals and skills. The
+controller confirms each increase against a later snapshot. It leaves new
+skill training with credits alone. The [native CLI character tab](../../../holtburger-cli/src/pages/game/panels/dashboard/tabs/character/tab.rs)
+also has its own Level Up and Train actions.
+
+## Run a campaign
+
+Work from `external/holtburger/apps/holtburger-web`. Use Node 22.13 or newer,
+Python 3.10+, the app's installed dependencies (`npm ci` on a clean checkout),
+and Chromium for Playwright. Set `CHROME_PATH` to a local executable if
+Playwright has no installed browser.
+
+Use the existing local web build with its WASM and DAT assets, wsbridge
+on loopback port 8080 and a **private local ACE test world** with automatic
+account creation. The web server defaults to
+`http://127.0.0.1:8765/apps/holtburger-web/index.html` and can be started with
+`python3 ../../scripts/serve.py --bind 127.0.0.1 --port 8765`. Use `RYNTH_URL`
+for a different loopback HTTP path. Check that the bridge targets the local
+test world and the server grants player access. This ACE build promotes the
+first new account after a server restart if it has no administrator, even
+when player accounts already exist. Initialize the world separately before
+starting experiments. The runner pauses on elevated flags reported by the
+client. These flags alone cannot establish the server's account policy.
+
+The [ACC download page](https://accwiki.pages.dev/downloads/data) lists the
+Data and RAG archive. The compiler reads it directly and joins it with
+`pipeline_data/enrichment/canonical_enrichment.json` from the repository.
+The following commands pin the tested release.
+
+```bash
+export DERETH_HOME="${DERETH_HOME:-$HOME/.local/share/dereth}"
+mkdir -p -m 700 "$DERETH_HOME"
+curl -fsSL https://pub-d84ffcb0a3124c60afcb42bc52b4da21.r2.dev/release/2026/02-Data-Files/ACC-2026-Data-and-RAG.zip -o "$DERETH_HOME/acc.zip"
+echo "cf093522357bc94be388baec37c72acdc68b2c0e49e704778db57223ce242f36  $DERETH_HOME/acc.zip" | sha256sum -c -
+python3 rynth/cybernetic/compile_world.py "$DERETH_HOME/acc.zip" "$DERETH_HOME/world.sqlite"
+npm run campaign -- start field-one --town Holtburg --academy exit --minutes 10
+```
+
+Each new ID creates a private directory and a dedicated account with a random
+password. The runner uses the regular creation wizard's Aluvian Soldier template.
+It only selects the expected character on a one-character account. Keep the
+whole directory private, especially `login.json`. The bot never reads ACE
+databases. Use `inspect` or `pause` in a second shell.
+
+```bash
+npm run campaign -- inspect field-one
+npm run campaign -- report field-one
+npm run campaign -- pause field-one
+npm run campaign -- resume field-one --minutes 120
+```
+
+Single runs budget wall time including boot. A resume adds another session
+to the same character with its saved settings. The CLI uses the current code
+and atlas on each launch. Each run records the Git revision, a policy digest
+and source hashes. Pause and SIGINT finish the current sample, release
+movement, disconnect and close the browser. An unclean process exit can be
+resumed once the old PID is gone. The runner retries lost sessions, with a
+20-second backoff and a limit of four consecutive boot failures.
+
+To test a rebuilt client on a single character while others use the served
+package, add `--wasm /path/to/holtburger_web_bg.wasm` to `start`, `resume` or
+`series`. Use a trusted module built with matching wasm-bindgen JS bindings.
+The runner checks the binary before creating a campaign and intercepts the
+module request only in this browser. It does not overwrite the served file.
+The option applies to this invocation. Pass it again on a later resume.
+Each successful controller installation logs a `controller-build` event with
+the current policy digest and, for an override, the SHA-256 of the module.
+These appear under `installs` in the evidence export. Older journals may
+only have a policy digest for the start of each run.
+
+Outside self-directed campaigns, `--academy auto` starts training and considers Jonathan's early
+exit after two minutes without strategic progress if the compiled ACC claim
+supports it. `--academy train` disables this alternative. `--academy exit`
+requests it immediately. Leaving the Academy is a **one-way in-game choice**.
+The offer requires one of the four Academy Jonathan identities and the actual
+token. The bot waits for the transfer and teleport. The 11,000 XP seen in
+these trials is a measured outcome and is excluded from the field rate.
+The baseline issues no campaign goals, including when an exit is requested.
+
+## Self-directed campaigns
+
+After compiling the atlas above, choose a new ID for the local test world.
+
+```bash
+npm run campaign -- world "Academy Token"
+npm run campaign -- start learner-one --autonomous --protocol --minutes 11
+npm run campaign -- report learner-one
+node rynth/cybernetic/campaign.mjs evidence learner-one > learner-one.json
+npm run campaign -- resume learner-one --protocol --minutes 20
+```
+
+The ordinary creation defaults are a Soldier and the Holtburg starter.
+The character chooses the route, goals, purchases, equipment and raises.
+**It can choose the one-way Academy exit immediately.** A new
+`--autonomous` character saves this setting. It requires adaptive play and
+automatic Academy selection, enables active learning and automatic outfit
+assessment, and cannot be combined with `--town-tasks` or `--expedition`.
+Use the older modes for prescribed expeditions and controlled comparisons.
+Adding `--autonomous` only on a compatible resume enables it for that run.
+An adaptive character originally created with `--academy exit` can also
+try this after its journal confirms the one-way exit. Omit the flag on
+a later resume to restore its earlier policy. Character progress and
+the private experimental record survive both transitions.
+
+`--protocol` is independent of the policy. It uses the ordinary browser
+WASM session, events, movement, terrain and collision data without the
+3D scene. It expects the default local app path, bridge and private ACE
+ports. Repeat it on resume for a lower memory footprint. Omit it for
+`--watch` or `--headed`. Never point multiple campaigns at one account.
+Keep one `DERETH_HOME` per world. Two worlds with identical data releases
+cannot be distinguished by the hashes alone.
+
+### What the character learns
+
+1. `knowledge.mjs` joins the ACC release and WorldBuilder by WCID. The
+   `world` command accepts an exact name, ignoring case. It separates
+   catalog entries and placements, attributed claims, inferred relations
+   and observations. It exposes conflicts and the source IDs of assumptions.
+   On launch, it reads other local journals with matching source hashes.
+   It shares coarse outdoor sightings, evidence of XP awards, verified
+   exchanges, assignment cues, transfers, and shop access or stock. A blocked
+   approach counts once per character and location. A later opening can
+   reverse that vote. Only optional shopping trips are discounted.
+   The new character starts with its own prices, eligibility, performance,
+   danger memory, bandit, investment history and learned values.
+2. `experiment.js` recomputes progression, survival, equipment, resources,
+   mobility, exploration and stagnation from the sheet, pack, appraisals and
+   played clock. It compares local opportunities, observed habitats, goals
+   from the atlas and the existing planner's eligible alternatives.
+   `planning.js` searches backwards from each objective through producers,
+   prerequisites and consumed inputs. It dispatches one reachable step and
+   replans against the next observation. `contracts.js` requires dialogue,
+   a personal kill count and a separate reward receipt. Free text cannot
+   authorize an item handoff. A typed lead still needs a supported action,
+   a matching actor and the right inventory identity. Unbound leads stay
+   queryable. The earlier explicit Academy and expedition handlers remain.
+3. The existing LinUCB model learns whether XP follows a field decision
+   within 30 seconds. A separate temporal-difference update learns longer
+   strategy values by context. The measurement extends to the next decision
+   or verified recovery. A shorter plan after a successful prerequisite can
+   continue the same trial. Time walking, recovery, stalled time, consumed
+   supplies, money and XP are observed separately. Opportunity XP is the
+   pre-decision earning estimate times elapsed time. A gain during a trip can
+   include an incidental encounter. It does not prove the target paid it.
+4. First discoveries carry a diminishing bonus. A death records information
+   and a cost. Repeated failures impose longer delays. A level increase,
+   verified upgrade or twelve more ranks can reopen a failed strategy.
+   A forced walk out of a loop has a separate strategy called `depart`.
+   A successful leg needs at least 12 m of net outward movement to count
+   as progress on its own. A voluntary scout can make progress by reaching
+   a previously unseen tile. Both still pay travel and opportunity costs.
+   A Page-Hinkley change detector discounts stale estimates after a sustained
+   decline. `comparison.js` alternates the ordering of two comparably ranked
+   nearby field options. The second must qualify again within 90 seconds.
+   When short of space or supplies, it compares only visible hunts within
+   60 m under low survival, mobility and stagnation pressure, with room
+   in the pack. This leaves the normal scoring of a higher priority shop
+   or handoff intact. Death, changed context, level or upgrades, drift and
+   reconnects can censor a pair.
+   `development.js` uses confirmed XP costs to apportion feedback across
+   investments within a minute. It also searches for affordable prerequisites
+   to an appraised upgrade. Mixed windows cannot isolate a single rank's effect.
+5. `report` and the stopped-run `evidence` export include `research` for
+   these characters. Check `plans`, `strategies`, `comparisons`,
+   `investments`, censored counts and unresolved walks. The final unfinished
+   walk is excluded from completed trials. Raw journals contain private
+   positions and local identifiers. Share only the filtered export.
+
+### Combat during travel
+
+Adaptive field play after the early exit now caps new acquisition at 5 m
+in transit and 12 m while idle or near the selected quarry. It keeps tighter
+VT limits, the 3.5 m indoor cap, and the existing special travel rules.
+An unrelated kill ends an ordinary hunt walk. An absent nearby spawn
+cannot pull the player back using only remembered coordinates. For an
+ordinary remembered outdoor target, the planner now respects an empty
+scan out to 54 m on a 60 m client. A live sighting still takes precedence.
+
+The planner also checks whether the same creature keeps drawing the
+player off course. Three fresh locks beyond 5 m within 12 seconds and
+5 m of the starting position can reduce the next acquisition range to
+5 m for this hunt. The check resets on observed damage, health progress
+or a different target. Current locks and tighter limits are preserved.
+The event `repeated-pull` records the response without a target identity.
+
+In ordinary outdoor play after the Academy, a character at or below 20%
+health stops starting hunts and new loot walks. Rapid health loss without
+kits can initiate withdrawal earlier. The planner favors nearby healers and
+scouting legs clear of visible creatures. The acquisition cap is 4 m and
+falls to zero for the first step and while making progress toward safety.
+Existing locks, ongoing transactions and
+the supplies loop keep their normal behavior. Ordinary planning resumes at
+35% health or when the player leaves the field. The state survives a
+client refresh. A manual expedition keeps its existing rules.
+
+If the 48 m vicinity stays clear for five seconds and there is no recent
+attack, the player can stop at the next clear endpoint, go to peace mode
+and test 30 seconds of recovery. A lock, nearby creature, loss of health
+or displacement ends the test. Two- and five-minute XP replans leave that
+short test running under its own deadline. A failed mode change or no health gain
+delays the next test by two played minutes. The observer reports net health
+change, including any supplies used during the interval. The autonomous
+model scores relief alongside time and resource costs. Withdrawal trips
+are excluded from the ordinary XP model.
+
+After a death, three distinct kernel stand-downs for failure to enter
+combat over at least two played minutes can request one client refresh.
+The check ends on a successful stance or kill. Only the progression slot
+can request it with no pending action or active lock. It shares the
+15-minute cooldown used for persistent stagnation.
+
+`roaming.js` samples the outdoor path about every five played seconds.
+After at least 30 samples concentrated within 112 m of their center, two
+nearby samples more than a minute old indicate a return. Even if XP keeps
+arriving, a healthy character can try successive outward scouting legs
+with a 4 m acquisition cap and no new corpse approaches. The attempt ends
+at 144 m from the center, after 90 seconds or on an interruption. For the
+next 150 seconds the planner prefers alternatives outside the old area.
+It also keeps up to ten minutes of five-second outdoor samples across
+successive departures. When two field trips score similarly, the planner
+can prefer one that avoids going back to a route from 2.5 to 10 minutes
+earlier. `avoidedPath` counts changed choices. `nearPathExits` counts
+successful separations which still ended within 48 m of that older path,
+out of `pathExits` with enough history. This is independent of the
+five-to-ten-minute return rate measured throughout the entire walk.
+Recovery, danger, active assignments, urgent trade and quest actions retain
+priority. Death and teleport clear the path. The private log records
+`departure`, `departure-result` and `field-lock`. Lock distances come from
+the next observed snapshot and may differ from the exact acquisition range.
+
+The [fresh-character results](autonomy-trials.json) predate the narrower
+range. See the [field journal](EXPERIMENTS.md) for observations after reload.
+
+### Inspect a running pair
+
+Run a single read-only check over the most recent half hour from the app root.
+
+```bash
+python3 rynth/cybernetic/review.py field-holt clean-adaptive --minutes 30
+```
+
+Use `--end` with Unix seconds to reproduce a window or compare adjacent
+ones. The interval counts receipts after the start through the end, in UTC.
+Played time uses the two journal sample boundaries. Rate calculations
+exclude login, pauses and portal holds. A missing sample yields a null
+rate. Check sample age, played seconds and the list of installed builds
+before comparing runs. `lastRun` describes the last invocation in the window.
+A reload can mix multiple policies and shorten exposure.
+
+Add `--by-run` to compare launches that began during the interval.
+Each launch ends at its own closing receipt, the next launch or the
+specified time limit. The report sets `finished` only for a closing
+receipt. A session that started before the window is omitted in this
+view. Choose a window long enough to include the first launch you want
+to compare. Login delays within a run do not add to played time.
+
+The report counts new XP, confirmed raises and transactions, kills,
+deaths, supplies used and pickups. Quiet time starts after 120 played
+seconds without XP. Walking and action times are sample estimates and
+can overlap. Outdoor motion is straight-line distance between adjacent
+samples with long gaps, teleports and implausible jumps excluded.
+`zones48m` counts distinct 48 m squares. A departure is counted as
+separated only after reaching the distance threshold.
+
+`returnPercent` measures how often a five-second outdoor position came
+within 48 m of the path from five to ten played minutes earlier in the same
+window. Only samples with enough history count. Sessions, transitions,
+indoor samples and deaths reset this history. A return can be useful,
+especially for shops and quests. `shortMemoryWalks` counts hunts begun
+from remembered outdoor coordinates between 28 m and 54 m (exclusive of
+54 m). `seconds.shortMemory` totals those completed in the same window.
+
+For four played minutes after a successful or empty hunt, the same old
+sighting at that tile no longer suggests another walk. A new observation,
+including a live target, remains eligible under the usual checks. The
+character can still choose a productive area based on its history.
+`memoryHunts` counts decisions using a remembered sighting. The report
+tracks completed walks within the window in `memoryFinished`, matched
+targets in `memoryMatched` and empty arrivals in `memoryDry`.
+
+A speculative hunt beyond 192 m can outlast the 30 s leg budget. When a
+local scouting direction is available, set aside these distant estimates.
+For five minutes after clearing a loop, also test whether a direct route
+to a field destination cuts back through its inner 96 m. Keep live targets,
+quest steps and supplies eligible. `avoidedLongHunt` and `avoidedLoop`
+count replacement choices. `longHunts` counts hunt decisions beyond 192 m.
+
+`longestLockRun` counts successive observed locks beyond 5 m on one hunt,
+with at most 12 seconds between them. Activity, XP or a new goal ends
+the run. The metric can include different creatures. The live controller
+requires the same creature before shortening its acquisition range.
+
+A scout that fails after a detour leaves a temporary record of the blocked
+heading. Within 14 m of the obstruction for the next 75 played seconds,
+the next scout prefers a direction at least 75 degrees away. A stall
+on a cell boundary also discounts attempts to cross the same edge
+within 36 m along it. Withdrawal checks this only among routes of
+similar clearance. Interactions and named objectives keep priority.
+`scoutTurns` counts changed decisions. `turnsSucceeded` and
+`turnsFinished` count the corresponding outcomes, which can arrive in
+a later window.
+
+On a resident outdoor height map the planner samples floor normals in
+each triangle crossed by the first 120 m of ordinary field walks. It uses
+the same walkable slope threshold as the indoor router. If a clear scout
+is available it sets aside candidates that cross steep ground. Close
+contacts, quest steps, unknown terrain and an otherwise empty set retain
+their fallbacks. The street search can detour around the same steep cells.
+After two minutes without progress near a vendor, ordinary hunting and
+scouting also use the street search to leave town. `slopeDecisions` records
+decisions with at least one candidate set aside.
+
+`seconds.modeBlocked` estimates time in the kernel's failed mode
+stand-down. `seconds.critical` measures time at or below 20% health on
+clients that report maximum health. `retreatDecisions` counts replans
+during withdrawal. `retreatHunts` should remain absent.
+
+The usual withdrawal threshold is 20% health. Without a kit, losing at
+least 10% of maximum health in ten seconds can start withdrawal at up to
+32%. At 35% health normal planning resumes. The first unlocked step has
+three seconds to start moving before the 4 m close defense limit applies.
+Each 2 m of observed movement on a withdrawal walk renews the three
+seconds. `retreat-stall` counts interruptions of a breadcrumb retreat
+after damage and at least six seconds without 1.5 m of displacement.
+The controller leaves active locks, recalls and pending operations alone.
+
+After a confirmed shop opening, `shop-quote` records observable terms,
+eligible spares, how many pass the price and category checks, and the
+cheapest quoted healing kit. `noBuyer` counts quotes for which the current
+spares all fail those checks. A missing buyer profile is inconclusive.
+Only a later inventory and currency change confirms a trade.
+
+When the pack holds duplicates that ordinary shops refuse, the planner
+can test a specialist whose title fits the category, such as a jeweler
+for jewelry. A recent quote can also identify a buyer regardless of
+title. The indoor approach limit for matching leads is 240 m.
+`buyerTitle` and `buyerQuote` count trips, not sales. Every transaction
+still checks the current vendor profile, the actual spare and a positive
+credit. With two total slots left the controller may move an ordinary
+item into the final empty side slot to put space for the first kit or
+sale proceeds in the main pack. Repacking preserves total free space.
+
+Each character remembers shop terms and successful transactions by
+vendor type **and placement**. A recent quote can cancel a trip if none
+of the current spares qualify and there is no affordable kit to buy.
+It expires in one played hour. Three consecutive travel failures delay a
+new approach from over 60 m away for 15 minutes. Further failures double
+the wait up to one hour at an unproven location. A previous trade caps
+the wait at 15 minutes. A confirmed opening clears the streak. Nearby
+and live observations remain subject to the ordinary action cooldowns.
+Injured characters retain the 300 m limit on speculative shopping even
+while field learning is suspended.
+
+Long outdoor approaches to merchants and previously productive areas
+can exceed the router's 30-second limit for a single leg. Beyond 96 m,
+the adaptive planner now tries a 72 m intermediate point, then checks the
+real destination again with the newly loaded terrain. The intermediate
+arrival does not count as a successful visit. Original per-leg deadlines,
+the 120-second goal limit, portal and indoor rules still apply.
+
+`dryThenSameType` flags a dry hunt followed within 1.2 played seconds by
+a same-type XP and kill observation without an intervening decision or
+transition. This is a timing diagnostic. It cannot establish the exact
+spawn that paid out. The controller now waits for the next observed sheet
+when the kernel's session kill count is ahead of the observer's counter.
+
+## Watch gameplay
+
+Use `--watch` at launch or resume. It enables the 3D renderer and starts a
+read-only viewer at `http://127.0.0.1:8770/`. The default experiment disables
+rendering. Changing modes takes a new session. Use a full Chromium executable
+with WebGL2, WebCodecs and canvas capture. On a Linux GPU server the runner
+uses headless EGL. On a workstation with a desktop, `--headed` opens the
+game window. Use both flags for a visible game and a separate viewer.
+
+```bash
+npm run campaign -- resume field-one --watch --minutes 120
+```
+
+For a remote host, forward the viewer through SSH from the viewing machine.
+Substitute the same SSH destination and connection options you normally
+use for the host. Choose `--watch-port` to change the port on both sides.
+
+```bash
+ssh -N -L 127.0.0.1:8770:127.0.0.1:8770 your-ssh-host
+```
+
+Open `http://127.0.0.1:8770/` in Chromium or add it as an OBS Browser
+Source at 1280 × 720. Use `/?hud=0` for clean gameplay. If the OBS browser
+lacks WebCodecs, capture a Chromium window displaying **only the viewer**.
+The feed uses VP8 at up to 30 frames per second and targets 4 Mbit/s.
+Watch mode caps the game renderer at 30 fps, uses high quality at 720p
+and pins the client sky to 10 AM. Server time is unaffected.
+It sends the game's WebGL canvas and selected counters. The optional bar
+shows played time, level, current health, XP excluding the Academy exit,
+kills, deaths and activity. It omits login UI, desktop, chat panels and audio.
+The game world can still display names and effects. Review a preview first.
+Encoding starts when a viewer connects. The feed closes with the campaign.
+
+The viewer is available to processes on the host. Keep it on loopback.
+For YouTube, follow [YouTube's encoder guide](https://support.google.com/youtube/answer/2907883?hl=en).
+Keep the stream key in OBS when using OBS. The campaign and its viewer
+never receive a YouTube key or publish a stream.
+
+### Optional direct encoder on a Linux host
+
+`broadcast.py` runs in a second terminal on the rendering host. It reads
+the same local video and stats as the browser viewer. Install Python 3.12,
+DejaVu fonts and the following Python packages in a separate environment.
+Check a local preview before broadcasting.
+
+```bash
+python3 -m venv "$HOME/.local/share/dereth/encoder"
+source "$HOME/.local/share/dereth/encoder/bin/activate"
+python3 -m pip install 'av==19.1.0' 'websocket-client==1.9.2' Pillow
+python3 rynth/cybernetic/broadcast.py --preview "$HOME/dereth-preview.mp4" --seconds 15
+```
+
+**The next command can go live immediately.** Check the event, title,
+visibility and auto-start setting in YouTube Studio first. The encoder
+prompts for the key without echo. For unattended launches, `--key-file`
+accepts a private owner-only file outside the checkout. Never pass a key
+as an argument. [Reset an exposed key in Live Control Room](https://support.google.com/youtube/answer/9854503?hl=en).
+
+```bash
+python3 rynth/cybernetic/broadcast.py --youtube --seconds 3600
+```
+
+The encoder uses RTMPS, H.264 at 720p30 with a target of 8 Mbit/s, a
+two-second keyframe interval, a separate stats overlay and silent stereo
+AAC. Allow about 3.6 GB of outgoing data per hour. It does not manage
+channel metadata, visibility or the broadcast lifecycle. Check Live Control
+Room for preview, Go Live and End Stream. Ctrl+C in the encoder terminal
+stops sending video without stopping the player. After a live output
+error the encoder can retry after 3, 6 and 9 seconds. A minute of steady
+output resets this allowance. Retries keep the original stop time.
+The encoder also stops when the viewer socket closes or the source is missing
+for 90 seconds.
+Use `--port` to match a custom viewer port. A preview defaults to 15 seconds.
+Without a duration, the YouTube encoder runs until stopped or disconnected.
+
+## Compare policies
+
+```bash
+npm run campaign -- series round-one --seed 1 --academy train --minutes 10
+npm run campaign -- compare round-one-baseline round-one-explore round-one-atlas round-one-adaptive
+npm run campaign -- report round-one-adaptive
+npm run --silent campaign -- evidence round-one-baseline round-one-explore round-one-atlas round-one-adaptive > round-one.json
+```
+
+`report` breaks the session into ten-minute windows of played time, including
+quiet windows. XP includes the exit grant in the window where it occurred.
+`lootMs` estimates time in the loot loop from adjacent action samples.
+`evidence` exports a [compact journal](trials.json) for stopped campaigns.
+The export omits character names, positions, credentials and raw messages.
+It keeps all short timelines. With more than 60 milestones it retains
+level changes, the first and last XP gain and the first gain after each
+respawn, along with arrivals, deaths, respawns, stall stages, supply
+observations and confirmed exchanges.
+In `afterDeaths`, use `nextXpMs - deathMs` to measure time to productive
+play. A null `nextXpMs` means the bot has yet to earn XP after respawning
+or died again first. A delayed reward while dead still counts as earned XP.
+If a new login intervened, `resumedMs` records the first such session.
+Check the journal for the reason before counting an autonomous recovery.
+When a campaign spans several launches with recorded policies, `stops`
+lists cumulative counters at each clean shutdown and the digest at launch.
+Check `installs` for controller changes during the run before attributing
+differences between stops to one policy. A resumed character retains its
+level, inventory, location and history.
+
+A series runs one fresh character per policy sequentially. Each gets the
+same budget of **played time**. Seed rotates the order and determines scout
+headings. The server, spawn times, latency and appearance generation remain
+uncontrolled. Pause the active ID to stop the series. Repeating the same
+command resumes its unfinished trials. The runner waits 360 seconds between
+new characters because the local ACE build retains inactive landblocks for
+five minutes. This reduces carryover without proving the world is reset.
+For a separately managed fresh world per trial use `--one --settle-seconds 0`
+and repeat the series command after each reset. The campaign process never
+restarts a server. Use distinct prefixes for new seeds,
+changed policies or world resets. A single ID cannot be claimed twice.
+
+| Variant | Information and control |
+| --- | --- |
+| E0 `baseline` | Rynth and VTank with model control off. Observation only from this module. |
+| E1 `explore` | Adds starter equipment, advancement, visible targets, quest predicates, frontier search and recovery. |
+| E2 `atlas` | Adds ACC placements, claims and WCID facts enriched by WorldBuilder. |
+| E3 `adaptive` | Also uses recent sightings and measured travel cost, reward, failures and risk. |
+
+For matched ablations select the same explicit Academy mode. A series with
+`auto` also tests the exit claim in E2 and E3. Compare several seeds. Report
+time to first XP, post-exit XP per hour, longest gap, stalled share, confirmed
+purchases and rewards, deaths, subsequent recovery and interventions.
+Check the journal for interrupted runs or policy changes before pooling.
+Use 10–30 minute diagnostics to select a change, then two hours without an
+intervention, then an overnight run (`--minutes 480`) and another town.
+Do not treat an extrapolated rate from the first few minutes as steady state.
+
+## Test online learning on an adaptive character
+
+```bash
+npm run --silent campaign -- evaluate field-one
+npm run --silent campaign -- evaluate field-one --through 3600
+npm run campaign -- resume field-one --minutes 40 --learning switchback
+```
+
+The default is `--learning off`. The option is per launch and requires
+the adaptive controller. `shadow` records predictions without changing
+choices. `active` also applies them during eligible outdoor travel after
+the Academy. `switchback` alternates three-minute blocks of shadow and
+active in AB, BA pairs. A block boundary does not interrupt an ongoing
+trip. Reconnecting within a launch preserves its schedule. A later
+`resume` starts a new schedule. The four-policy `series` keeps learning off.
+
+* An observation begins when a character selects a field goal. The five
+  possible sources are visible creatures, remembered sightings, atlas
+  placements, scouting and returns to hunting grounds. Credit the first
+  XP increase after the decision, within 30 played seconds while the
+  goal is still open. A goal ending without this evidence scores zero,
+  including a death. A session change or arrival discards an unresolved
+  observation. The XP may be incidental. Target confirmation remains
+  separate.
+* `learning.js` fits a separate regularized linear predictor for each
+  source. The inputs are a constant, distance under 24 m, distance scaled
+  to 120 m and time since XP scaled to two minutes. Scaled values saturate
+  at one. LinUCB adds uncertainty to the mean for action selection. The
+  adjustment is limited to ±12 planner points. A Page-Hinkley detector
+  discounts older evidence for one source if it persistently overpredicts.
+  The five small matrices live in the checkpoint. On login the runner
+  reconstructs them from the character's private event journal so later
+  launches include play with learning off. It never trains on other
+  characters or on hypothetical outcomes.
+* Active mode limits speculative shopping trips to 300 m and gives
+  field work priority after a minute without XP. If a
+  live target within 72 m or a productive return is eligible it can defer
+  a longer shopping trip. A return that has moved 12 m and lasted under
+  a minute can cross the two-minute replan threshold. Stuck detection
+  remains enabled. The policy does not rerank travel below 40% health,
+  at or above 185% burden, indoors or during forced exploration.
+* `evaluate` replays the logged actions in order. `--through` limits the
+  evaluation to that many played seconds. The Brier score is mean squared
+  error on a zero-or-one outcome. Lower is better. It compares a running
+  average, an average per source, a tabular one-step Q update and the
+  contextual predictor. Every prediction precedes its own update. This
+  measures predictive accuracy on selected actions. A separate live
+  comparison is needed to establish whether choosing differently helps.
+* For switchbacks the untruncated report includes XP, kills, deaths,
+  trades, decisions, changes in first choice and time more than a minute
+  past the last XP gain (`xpDryMs`) per block. The ordinary stagnation
+  counter uses two minutes and also credits milestones. Compare complete
+  adjacent pairs. Check for carryover from earlier trips, gear, spawn
+  cycles and level changes before drawing conclusions.
+
+## How decisions work
+
+* `controller.js` samples the web host every half second. `drive.js` registers
+  a progression slot and an advancement slot. Both yield to pending actions
+  and urgent needs. During a fight the advancement slot can borrow a tick
+  without releasing the combat lock. A short loot
+  window and a change of priority once the required item is held prevent a
+  busy spawn from permanently preempting a turn-in. Outdoors, 45 seconds
+  spent looting without a pickup pauses new searches for 45 seconds.
+  The current transaction can finish. On teleport arrival a campaign
+  drops an old corpse approach or open retry. A pickup awaiting confirmation
+  keeps its claim. During a recall it defers new targets and corpses.
+  The controller cancels
+  only its own router walk. Operator hold remains authoritative.
+* `planner.js` scores candidates using distance, need, known difficulty,
+  behavior and, for E3, measured outcomes. The indoor router searches the
+  client's EnvCell graph. To approach a shop, look for a floor-level door
+  or a merchant standing directly behind an open counter. Stop outside a
+  counter. An ordinary use requires a matching live merchant within reach.
+  A recessed counter can use a closer waypoint on the pavement, at least
+  0.4 m outside the sill. The approach lines up with the center of the
+  opening from 4.5 m away. The normal 2.7 m use range still applies.
+  On an unobstructed shopping walk the controller approaches within
+  1.9 m of a door before stopping for a first use attempt. Other walks
+  and stalled approaches keep the previous fallback.
+  Outdoor recovery uses the Live API's local sphere sweeps, with a bounded
+  search around multiple corners for shop visits. A clear preview still
+  requires observed displacement. In E3, `streets.js` also looks for paths
+  through town gates on trips to a merchant and on return trips to hunting
+  grounds from within 96 metres of an observed vendor. It samples placed building
+  triangles at torso height and looks for a clear route across a four-metre
+  grid in at most four blocks. A route through a gate can start by walking
+  away from the destination. The controller waits at most ten played
+  seconds for these meshes, then falls back to the local preview. The
+  controller checks for newly loaded meshes again on a measured stall.
+  The grid does not represent moving objects, slopes or gate states.
+* `compile_world.py` checks landblock IDs and entity references before atomic
+  replacement. WCID/name conflicts go into a separate table. `store.mjs`
+  supplies the current indoor block or a seven-by-seven outdoor neighborhood,
+  indoor vendors in the surrounding three-by-three area and facts for newly
+  seen WCIDs. The planner considers indoor merchants within 120 metres.
+  E3 extends this to 180 metres after the Academy if the pack has no kit,
+  funds for a shopping trip and at least two free main slots. Static rows
+  suggest destinations. All
+  interactions resolve a live target near the character. Quest rules are
+  explicit predicates for a small part of the Academy. Imported text never
+  executes as commands.
+* `actions.js` allows one pending transaction. It checks effects such as rank
+  increases, actual inventory transfers, currency changes, door physics and
+  teleport arrival. An unconfirmed gift can be retried once per goal while
+  the exact item remains in the pack and the recipient is still nearby.
+  A pending order is reconciled after reconnect. A crash
+  between sending and saving is still possible. `economy.js` considers only
+  identified spare loot in narrow categories for sale. ACE requires room
+  for payment before removing sold items. Outside training, the controller
+  keeps two slots free while looting. It can combine compatible stacks
+  through VTank and verifies both stack counts. Burden at 150% or above
+  also prioritizes selling eligible duplicates. Outside training, E3 pauses
+  fresh corpse searches at 175% burden and favors Strength increases until
+  burden drops below 160%. When there is room in a side pack but fewer
+  than two free main slots, E3 can move an ordinary piece of unequipped,
+  unbound loot to make room for a kit and change. It verifies the new
+  container before acting again. It reserves 50 pyreals for
+  other expenses and checks live stock and prices before buying a kit.
+  A nonempty stock list with no kits suppresses E3 buying trips to that
+  vendor for one played hour. The character can still sell eligible loot
+  there. A new observation of kits immediately clears the restriction.
+  After a successful trade E3 waits out the 1.5-second shop cooldown
+  before selecting another walk.
+* `provision.js` offers VTank the healing kits currently in the pack. E3 also
+  examines unbound consumables acquired by looting, including potions and
+  edible cooking ingredients. It requires an explicit positive health,
+  stamina or mana boost and rejects known spells and quest flags. It can request one
+  appraisal per item type per session, at most one every two seconds. The
+  offers are tied to the individual items and expire without changing the
+  user's profile. `supply-outcome` records a stack decrease and vital change
+  separately. Regeneration and incoming damage can affect the same sample.
+  `restored` also requires a matching restoration message during the use.
+  A healing kit has charges. A successful heal or a failed skill check
+  requires a matching message, a decrease by one charge and agreement
+  on how many are left. The reported amount and the observed net HP
+  change can differ.
+* `memory.js` distinguishes task activity from strategic progress. A kill alone,
+  walking, opening doors and spending banked XP cannot reset the strategic
+  clock. At two minutes the planner reevaluates, at five it tries a different
+  area and at fifteen it saves diagnostics and requests a clean session refresh.
+  E3 can keep a shopping trip across the two-minute check if it started
+  less than a minute ago, closed at least 12 metres and has at most 12
+  metres left. The usual walk and goal timeouts still apply. This does
+  not reset the clock.
+  During a dry spell, E3 can return to an outdoor area within 192 metres
+  where this character recorded at least two kills in the past hour.
+  `grounds.js` groups positions into 48 m squares and requires a minute away.
+  It avoids recent death sites. A nearby kill and an XP increase during
+  that trip are required for a successful `revisit`. An empty visit parks
+  the goal for three minutes. The movement target carries no object ID.
+  In E3, `trail.js` remembers the walk from the last outdoor XP gain. After
+  five minutes it can retrace that walk. Reaching the site without earning
+  XP retires the trail until another gain. Withdrawal also retires a trail
+  that begins within 48 m of the group being left. A death, teleport or gap
+  over 40 metres invalidates the route. Older journals can reconstruct the trail from
+  samples. Reaching the old location alone never counts as restored earnings.
+  Three failed uses park the shared door edge for two minutes. A death
+  cancels movement and pending work, keeps learned state, and temporarily
+  lowers nearby hunt scores. Recovery waits for a live pose and positive HP.
+  If the destination reported after death and the client pose stay in
+  nonadjacent landblocks for eight played seconds, it requests a clean
+  login before attempting another trip.
+* When several doorways share an outdoor cell, the controller prefers the
+  opening closest to its last nearby outdoor pose. It remembers a blocked
+  opening for five minutes so it can try another. In E3, repeated failures
+  at a building exit retry after 30 seconds.
+  Near the doorway the controller gives the walk up to eight seconds
+  to clear the threshold before acquiring a new target. After the Academy
+  exit, five minutes without progress and at least three failed attempts
+  at the current exit can trigger ordinary Lifestone Recall. This costs
+  half the character's current mana in the test world. It requires a
+  stationary character, remains subject to the server's restrictions and
+  has a fifteen-minute retry interval. It checks for an arrival event and
+  a new outdoor position. A recall does not reset the strategic clock.
+  In the field the same fallback needs five minutes without progress,
+  three continuous minutes within one metre of the same point and at
+  least four distinct failed walks during that period. Movement, a gap
+  in observations, a creature within 24 m, health below 55%, active
+  assignments, pending orders or withdrawal preclude this field check.
+  The supervisor first refreshes the session to check for stale client
+  state. The field check shares the fifteen-minute refresh cooldown.
+  Recall is eligible only after at least 30 further played seconds
+  and continued immobility during that cooldown.
+  A separate check covers an indoor floor with no reachable street
+  exit and only unreachable portals in view. With no active assignment
+  or creature present, it checks that every reachable room was visited
+  or repeatedly tried, including a recent repeated attempt. Ordinary
+  indoor scout goals require entry to the destination cell.
+
+Each campaign has a SQLite database with current state, one-minute checkpoints
+and ordered events. For long sessions, `--checkpoint-minutes 5` reduces space
+used by historical copies of the entire growing memory. The first and final
+snapshots, current state saves and event journal keep their normal behavior.
+`events.jsonl` mirrors committed records. SQLite is the
+source of truth after a crash. Inspect `decision`, `hunt-result`, `outcome`,
+`confirmed`, `unconfirmed`, `death`, `respawn` and `diagnostic` records to
+choose the next experiment. The bot does not rewrite its code. Improvements
+are made between experiments and measured on new starts.
+
+```bash
+node --test tests/rynth_cybernetic.test.mjs tests/rynth_autonomy.test.mjs
+python3 tests/test_rynth_cybernetic.py
+python3 tests/test_rynth_broadcast.py
+node harness/run-js-headless.mjs --only=rynth --quiet
+```

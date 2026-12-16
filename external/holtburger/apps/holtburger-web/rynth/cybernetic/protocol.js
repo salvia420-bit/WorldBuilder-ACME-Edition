@@ -1,0 +1,38 @@
+// Low-memory local campaigns share the ordinary browser WASM session,
+// collision streaming and Rynth event tap. No scene, HUD or frame capture.
+import * as wasm from "../../pkg/holtburger_web.js";
+import { createLandblockStream } from "../../app/landblock_stream.js";
+import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
+
+export async function connect(account, password) {
+  await wasm.default();
+  await wasm.init_resource_source("../../dist/manifest.json");
+  window.__hbSceneWasm = window.__hbWasm = wasm;
+  const h = window.__sessionHandle = await wasm.start_session("ws://127.0.0.1:8080/", "127.0.0.1", 9000, account, password);
+  // start_session resolves only after receiving the character list.
+  window.__bootState = "char-list-ready";
+  const stream = createLandblockStream({ ...wasm, __hbWasmNs: wasm, METERS_PER_LANDBLOCK: 192, entityMap: new Map() });
+  let region, retry = 0;
+  function pump() {
+    for (const event of h.poll_events()) {
+      try {
+        if (event.kind === K.ENTERED_WORLD) window.__bootState = "in-world";
+        window.__rynthOnEvent?.(event);
+      } finally { event.free(); }
+    }
+    for (const update of h.pollEntityUpdates()) update.free();
+    h.tickMovement();
+    const pose = h.getLocalPlayerPose();
+    if (!pose) return;
+    const cell = pose.landblockId >>> 0;
+    pose.free();
+    if (!cell || (cell >>> 16 === region && performance.now() < retry)) return;
+    region = cell >>> 16;
+    retry = performance.now() + 10000;
+    for (const load of [stream.ensureCellContainersForLandblock, stream.ensureTerrainAroundLandblock,
+      stream.ensureBuildingAabbsAroundLandblock]) load(cell).catch(() => { retry = performance.now() + 2000; });
+  }
+  window.__netFramePump = pump;
+  setInterval(pump, 1000 / 30);
+  setInterval(() => h.sendKeepalive(), 2500);
+}

@@ -261,6 +261,12 @@ export class RynthLootLoop {
     // combat_loop's `enabled` hunt toggle. `!== false` so any truthy/absent
     // opts.enabled keeps the ON default.
     this.enabled = opts.enabled !== false;
+    // A planner can pause new scans while the current transaction finishes.
+    this.deferNewCorpses = false;
+    this.reserveSlots = 0;
+    // Optional one-item exception at the reserve. The planner supplies
+    // a filter and owns the lifetime of the request. No extra approach.
+    this.reservePickup = null;
     // VTank layer hooks (PLAN §3.14; inert at their defaults):
     //   corpseRangeM  how far a corpse may be to be looted (VTank
     //                 CorpseApproachRange-Max, a live settings cell); 30 m is
@@ -329,6 +335,36 @@ export class RynthLootLoop {
   }
   stop() {
     this._running = false;
+  }
+
+  // A campaign may land hundreds of metres from a corpse. Both a walk
+  // and a retry of Use can send us back to it. Leave an actual pickup
+  // alone for reconciliation. A nearby corpse can be selected again.
+  abandonApproach() {
+    if ((this.state !== "APPROACH" && this.state !== "OPEN") || this.pendingItem) return false;
+    this.corpse = 0;
+    this._openRetryAt = 0;
+    this._killAt = null;
+    this._lastApproachD = undefined;
+    this._corpseRefusal = null;
+    this._setState("SCAN");
+    return true;
+  }
+
+  // Deferring new corpses leaves a walk or an open container pinned.
+  // Give up this visit without blacklisting it. Never interrupt an
+  // issued transfer, or stop movement that belongs to another loop.
+  yieldForRetreat(ownsMovement) {
+    const state = this.state;
+    if (this.pendingItem || !["APPROACH", "OPEN", "LOOT"].includes(state)) return;
+    if (state === "APPROACH" && ownsMovement) this.host.StopCompletely?.();
+    if (this.reservePickup && !this.reservePickup.sent) this.reservePickup.cancelled = true;
+    this._finishCorpse(Date.now(), null, false);
+    this._lastApproachD = undefined;
+    this._killAt = null;
+    this.corpse = 0;
+    this.items = [];
+    return state;
   }
 
   _setState(s) {
@@ -446,7 +482,7 @@ export class RynthLootLoop {
 
   awaitingCorpse(now) {
     return this._killAt != null && now - this._killAt < BOOST_KILL_WAIT_MS &&
-      this.enabled && !this._vtOpts()?.onlyRare && !this._packFull() &&
+      this.enabled && !this.deferNewCorpses && !this._vtOpts()?.onlyRare && !this._packFull() &&
       now - this._lastBusyAt > BUSY_WINDOW_MS;
   }
 
@@ -818,6 +854,16 @@ export class RynthLootLoop {
   // full. Cached: the kernel asks every tick.
   _packFull() {
     const h = this.host;
+    // ACE checks room for payment before it removes an item being sold.
+    // With a reserve use the current snapshot even during a multi-item
+    // pickup. A two-second cached verdict can spend the last slot.
+    if (this.reserveSlots > 0) {
+      const free = h.TryGetPackRoomCached?.()?.freeItemSlots ?? h.TryGetFreeSlots?.();
+      const request = this.reservePickup;
+      if (request) return free !== this.reserveSlots || !(free >= 2) ||
+        !!request.sent || (this.state === "SCAN" && !!request.started);
+      if (Number.isFinite(free)) return free <= this.reserveSlots;
+    }
     if (typeof h.TryGetFreeSlots !== "function") return false;
     const now = Date.now();
     if (now - this._pack.at < PACK_CHECK_MS) return this._pack.full;
@@ -836,13 +882,15 @@ export class RynthLootLoop {
   // `o` = _vtOpts() (header, 2026-10-19): with the layer, a corpse counts
   // only when VTank's ownership rule takes it now.
   _findCorpse(o = this._vtOpts()) {
+    if (this.deferNewCorpses) return null;
     if (!this.enabled) return null; // looting OFF — kernel _corpseAvailable() stays false, never routes to Loot
     if (this._packFull()) return null;
     const h = this.host;
     const me = h.TryGetPlayerPose();
     if (!me) return null;
     const now = Date.now();
-    const maxD = Number.isFinite(this.corpseRangeM) ? this.corpseRangeM : 30;
+    const normal = Number.isFinite(this.corpseRangeM) ? this.corpseRangeM : 30;
+    const maxD = this.reservePickup ? Math.min(normal, this._reachM(), REACH_M) : normal;
     let best = null;
     // Refusal memory is pruned on every call, as before; the layer's corpse
     // book once a second, through one reused Set (the kernel asks every tick).
@@ -914,12 +962,17 @@ export class RynthLootLoop {
   // TryGetPackRoom / inventory not streamed) -> the main pack, as before.
   _pickupDest(me) {
     const h = this.host;
-    if (typeof h.TryGetPackRoom !== "function") return me;
+    if (typeof h.TryGetPackRoom !== "function") return this.reservePickup ? 0 : me;
     let room = null;
     try {
       room = h.TryGetPackRoom();
     } catch {
       room = null;
+    }
+    if (this.reservePickup) {
+      if (room?.freeItemSlots !== this.reserveSlots || !(room?.main?.free >= 1)) return 0;
+      if (room.main.free > 1) return me;
+      return room.packs?.find(p => p?.free > 0 && p.guid)?.guid >>> 0;
     }
     if (!room || !room.main || room.main.free > 0) return me;
     const side = Array.isArray(room.packs) ? room.packs.find((p) => p && p.free > 0 && p.guid) : null;
@@ -929,6 +982,7 @@ export class RynthLootLoop {
   _pickup(item, me) {
     const h = this.host;
     const dest = this._pickupDest(me);
+    if (this.reservePickup && !dest) return false;
     if (typeof h.MoveItemToContainer === "function") return h.MoveItemToContainer(item, dest, 0) !== false;
     try {
       h.s.moveItem(item, dest, 0); // MoveItemExternal parity (0x0019)
@@ -945,6 +999,7 @@ export class RynthLootLoop {
     // PropertyInt.MaxStackSize identifies items ACE may merge on pickup.
     this._stackable = this.host.TryGetObjectIntProperty?.(item, 11) > 1;
     if (!this._pickup(item, me)) return false;
+    if (this.reservePickup) this.reservePickup.sent = true;
     this._pickupTries.set(item, (this._pickupTries.get(item) || 0) + 1);
     this.pendingItem = item;
     this._pendingFailed = null;
@@ -1033,6 +1088,17 @@ export class RynthLootLoop {
     const now = Date.now();
     const gap = this._lastTickAt ? now - this._lastTickAt : 0;
     this._lastTickAt = now;
+    // A reserve search never reopens a corpse we have left. A pickup
+    // already sent must still go through the usual confirmation path.
+    if (this.reservePickup && (this.state === "OPEN" || this.state === "LOOT")) {
+      const me = h.TryGetPlayerPose(), pos = h.TryGetObjectPosition(this.corpse);
+      const d = me && pos ? horizontalDistance(me, pos) : null;
+      if (this.reservePickup.sent || this.reservePickup.cancelled ||
+          !(d != null && d <= Math.min(REACH_M, this._reachM()))) {
+        this._finishCorpse(now, "supply search ended");
+        return;
+      }
+    }
     if (gap > PREEMPT_GAP_MS && this.state !== "SCAN") this._resume(now, gap);
     const age = now - this.stateSince;
 
@@ -1040,6 +1106,7 @@ export class RynthLootLoop {
       case "SCAN": {
         const c = this._findCorpse();
         if (!c) return;
+        if (this.reservePickup) this.reservePickup.started = true;
         this.corpse = c.guid;
         this._corpseRefusal = null;
         this._openTries = 0;
@@ -1149,6 +1216,11 @@ export class RynthLootLoop {
         const o = this._ownCorpse ? null : this._vtOpts();
         while (this.items.length) {
           const item = this.items[0];
+          if (this.reservePickup && !this.reservePickup.accept(item)) {
+            this.items.shift();
+            this._assessAt.delete(item);
+            continue;
+          }
           // VT loot profile verdict first (null = today's Value rule below).
           if (this.classify) {
             const out = o ? {} : null;
@@ -1233,6 +1305,7 @@ export class RynthLootLoop {
         const arrived = this._hasInInventory(this.pendingItem);
         if (arrived || this._mergedPickup(age)) {
           this.lootedCount++;
+          if (arrived) this.lastPickup = this.pendingItem;
           this.log(`picked up ${this.pendingItem.toString(16)} (${this.lootedCount})`);
           if (arrived && this._pendingTag) this._queueWork(this.pendingItem, this._pendingTag, now); // salvaged / read after the corpse
           this._pendingTag = null;

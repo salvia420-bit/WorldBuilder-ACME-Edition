@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dereth · Live gameplay</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin:0; background:#050807; color:#f9f2dc; overflow:hidden; font-family:system-ui,sans-serif }
+  main { position:absolute; inset:0; margin:auto; width:min(100vw,177.778vh); height:min(100vh,56.25vw);
+    background:radial-gradient(ellipse at 50% 85%,#213b36,#0b1716 70%); font-size:min(1vw,1.778vh) }
+  canvas { width:100%; height:100%; display:block }
+  #waiting { position:absolute; inset:0; display:grid; place-content:center; text-align:center;
+    background:#08120fe6; font:2em Georgia,serif; letter-spacing:.04em }
+  #waiting::before { content:"◆"; font-size:.7em; color:#e1bd73; margin-bottom:1em }
+  aside { position:absolute; display:flex; align-items:center; gap:1.65em; left:2.5%; bottom:4%;
+    background:linear-gradient(100deg,#091611f5,#081410ce); padding:1em 1.55em;
+    border-left:.22em solid #e2ba71; box-shadow:0 .3em 1.6em #0004; font-variant-numeric:tabular-nums }
+  strong, b, small { display:block; line-height:1.2; white-space:nowrap }
+  strong { font:normal 1.95em Georgia,serif; color:#f5d08c }
+  small, time { color:#d7ceaf; font-weight:600; text-transform:uppercase; font-size:.82em; letter-spacing:.13em }
+  time { font-size:.92em; letter-spacing:.09em; color:#bbe9d7 }
+  b { font-size:1.5em; font-weight:550; margin-top:.14em }
+  .identity { padding-right:1.55em; border-right:1px solid #e1c38459 }
+  #health { color:#a5edc3 }
+  #activity { font-size:1.24em; margin-top:.35em; min-width:6.7em }
+  [hidden] { display:none!important }
+</style>
+<main>
+  <canvas width="1280" height="720"></canvas>
+  <aside hidden>
+    <div class="identity"><strong>Dereth</strong><time></time></div>
+    <div><small>Level</small><b id="level"></b></div>
+    <div><small>Health</small><b id="health"></b></div>
+    <div><small>Earned XP</small><b id="xp"></b></div>
+    <div><small>Kills</small><b id="kills"></b></div>
+    <div><small>Deaths</small><b id="deaths"></b></div>
+    <div><small>Activity</small><b id="activity"></b></div>
+  </aside>
+  <div id="waiting">Waiting for gameplay</div>
+</main>
+<script>
+  const el = selector => document.querySelector(selector);
+  const ctx = el("canvas").getContext("2d", { alpha: false });
+  const waiting = el("#waiting");
+  let last = 0;
+  function update(stats) {
+    for (const key of ["level", "xp", "kills", "deaths"])
+      el("#" + key).textContent = stats[key]?.toLocaleString("en-US") ?? "–";
+    el("#health").textContent = stats.hp ?? "–";
+    el("#activity").textContent = stats.state === "work" ? stats.action : stats.state;
+    const t = stats.seconds;
+    el("time").textContent = [Math.floor(t / 3600), Math.floor(t / 60) % 60, t % 60]
+      .map(i => String(i).padStart(2, "0")).join(":");
+    el("aside").hidden = new URLSearchParams(location.search).get("hud") === "0";
+  }
+  function connect() {
+    const ws = new WebSocket("ws://" + location.host + "/watch");
+    ws.binaryType = "arraybuffer";
+    const decoder = new VideoDecoder({
+      output(frame) {
+        try { ctx.drawImage(frame, 0, 0, 1280, 720); }
+        finally { frame.close(); }
+        last = performance.now();
+        waiting.hidden = true;
+      },
+      error() { ws.close(); },
+    });
+    decoder.configure({ codec: "vp8", optimizeForLatency: true });
+    ws.onmessage = e => {
+      if (typeof e.data === "string") {
+        if (e.data === "offline") waiting.hidden = false;
+        else update(JSON.parse(e.data));
+        return;
+      }
+      if (decoder.decodeQueueSize > 12) return ws.close();
+      decoder.decode(new EncodedVideoChunk({ type: new Uint8Array(e.data)[0] ? "key" : "delta",
+        timestamp: Math.round(performance.now() * 1000), data: new Uint8Array(e.data, 1) }));
+    };
+    ws.onclose = () => {
+      if (decoder.state !== "closed") decoder.close();
+      waiting.hidden = false;
+      setTimeout(connect, 2000);
+    };
+  }
+  if (window.VideoDecoder) connect();
+  else waiting.textContent = "Use a browser with WebCodecs support";
+  setInterval(() => { if (performance.now() - last > 5000) waiting.hidden = false; }, 1000);
+</script>
+</html>

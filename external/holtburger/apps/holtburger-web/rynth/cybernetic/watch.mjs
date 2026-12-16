@@ -1,0 +1,158 @@
+// Read-only canvas feed for a local browser / OBS. This server has no game
+// handle, HTTP control endpoints, YouTube credentials or access to login data.
+import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { WebSocketServer, WebSocket } from "ws";
+
+export function browserOptions(render, headed = false) {
+  const args = ["--mute-audio"];
+  if (!render) args.push("--disable-gpu");
+  else {
+    args.push("--disable-renderer-backgrounding", "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows", "--window-size=1280,720");
+    if (!headed && process.platform === "linux")
+      args.push("--headless=new", "--use-gl=angle", "--use-angle=gl-egl", "--ignore-gpu-blocklist");
+  }
+  return { executablePath: process.env.CHROME_PATH, headless: !headed, args };
+}
+
+export function overlayData({ memory, hp, action, state }) {
+  const { elapsed, level, metrics: m } = memory;
+  return { level, hp, action, state, seconds: Math.floor(elapsed / 1000),
+    xp: m.xp - (m.exitXp || 0), kills: m.kills, deaths: m.deaths };
+}
+
+export async function openViewer(port, gameOrigin, inset = false) {
+  const html = readFileSync(new URL("viewer.html", import.meta.url));
+  const viewers = new Set();
+  const ws = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+  const publishPath = "/canvas/" + randomBytes(24).toString("hex");
+  let producer, latest;
+  const local = req => ["127.0.0.1", "localhost"].some(host => req.headers.host === host + ":" + port);
+  const server = createServer((req, res) => {
+    if (!local(req) || req.url !== "/" || req.method !== "GET") return res.writeHead(404).end();
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+        "connect-src ws://127.0.0.1:" + port + " ws://localhost:" + port + "; frame-ancestors 'none'",
+    }).end(html);
+  });
+  server.on("upgrade", (req, socket, head) => {
+    const publishing = req.url === publishPath && req.headers.origin === gameOrigin;
+    const viewing = req.url === "/watch" && req.headers.origin === "http://" + req.headers.host;
+    if (!local(req) || !(publishing || viewing)) return socket.destroy();
+    ws.handleUpgrade(req, socket, head, client => {
+      client.on("error", () => client.terminate());
+      if (viewing) {
+        viewers.add(client);
+        client.on("message", () => client.terminate());
+        client.once("close", () => {
+          viewers.delete(client);
+          if (!viewers.size && producer?.readyState === WebSocket.OPEN) producer.send("idle");
+        });
+        if (latest) client.send(latest);
+        if (producer?.readyState === WebSocket.OPEN) producer.send("start");
+        return;
+      }
+      producer?.terminate();
+      producer = client;
+      client.once("close", () => {
+        if (producer !== client) return;
+        producer = null;
+        latest = null;
+        for (const out of viewers) out.send("offline");
+      });
+      client.on("message", (frame, binary) => {
+        if (!binary || frame.length < 2 || frame[0] > 1) return client.terminate();
+        for (const out of viewers) {
+          // Slow viewers must not back up the game. Wait for the next key
+          // frame after a drop because a delta depends on earlier frames.
+          if (out.bufferedAmount > 1024 * 1024) out.synced = false;
+          else if (frame[0] || out.synced) {
+            out.synced = true;
+            out.send(frame, { binary: true });
+          }
+        }
+      });
+      if (viewers.size) client.send("start");
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", resolve);
+  });
+  port = server.address().port;
+  return {
+    url: "http://127.0.0.1:" + port + "/",
+    get connected() { return producer?.readyState === WebSocket.OPEN; },
+    attach: page => page.evaluate(publishCanvas, { url: "ws://127.0.0.1:" + port + publishPath, inset }),
+    update(sample) {
+      latest = JSON.stringify(overlayData(sample));
+      for (const client of viewers) if (client.bufferedAmount < 1024 * 1024) client.send(latest);
+    },
+    close() {
+      for (const client of ws.clients) client.terminate();
+      ws.close();
+      server.close();
+      server.closeAllConnections();
+    },
+  };
+}
+
+// Runs inside the game tab after entering the world. Capture just the 3D
+// canvas, never the page, other windows, system audio or microphone.
+async function publishCanvas({ url, inset }) {
+  const canvas = document.getElementById("canvas");
+  if (!canvas?.captureStream || !window.VideoEncoder || !window.MediaStreamTrackProcessor)
+    throw new Error("Canvas capture requires Chromium with WebCodecs");
+  const gl = canvas.getContext("webgl2");
+  const info = gl?.getExtension("WEBGL_debug_renderer_info");
+  if (!gl) throw new Error("3D game canvas has no WebGL2 context");
+  const config = { codec: "vp8", width: inset ? 640 : 1280, height: inset ? 360 : 720,
+    bitrate: inset ? 1100000 : 4000000, framerate: inset ? 12 : 30,
+    latencyMode: "realtime" };
+  if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("VP8 encoder unavailable");
+  const socket = new WebSocket(url);
+  await new Promise((resolve, reject) => {
+    socket.onopen = resolve;
+    socket.onerror = () => reject(new Error("Could not connect to local viewer"));
+  });
+  let active = false, key = true, index = 0;
+  socket.onmessage = e => { active = e.data === "start"; key = true; };
+  const track = canvas.captureStream(config.framerate).getVideoTracks()[0];
+  const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+  const encoder = new VideoEncoder({
+    output(chunk) {
+      if (!active || socket.readyState !== WebSocket.OPEN) return;
+      const frame = new Uint8Array(1 + chunk.byteLength);
+      frame[0] = Number(chunk.type === "key");
+      chunk.copyTo(frame.subarray(1));
+      socket.send(frame);
+    },
+    error: () => socket.close(),
+  });
+  encoder.configure(config);
+  socket.onclose = () => { track.stop(); reader.cancel().catch(() => {}); };
+  async function pump() {
+    try {
+      while (socket.readyState === WebSocket.OPEN) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        try {
+          if (!active || encoder.encodeQueueSize > 2 || socket.bufferedAmount > 1048576) continue;
+          encoder.encode(value, { keyFrame: key || index % config.framerate === 0 });
+          index++;
+          key = false;
+        } finally { value.close(); }
+      }
+    } finally {
+      track.stop();
+      if (encoder.state !== "closed") encoder.close();
+      socket.close();
+    }
+  }
+  pump().catch(() => {});
+  return { renderer: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+    width: config.width, height: config.height, codec: config.codec };
+}

@@ -1056,6 +1056,8 @@ const TIER5 = [
   // commands, and the HUD DOM smoke.
   { tier: 5, flag: "rynthWebhostSeam", file: "rynth/test_webhost_seam_update.mjs" },
   { tier: 5, flag: "rynthBootConfig", file: "tests/rynth_boot_config.test.mjs" },
+  { tier: 5, flag: "rynthAutonomy", file: "tests/rynth_autonomy.test.mjs" },
+  { tier: 5, flag: "rynthCybernetic", file: "tests/rynth_cybernetic.test.mjs" },
   { tier: 5, flag: "rynthHudBridge", file: "tests/rynth_hud_bridge.test.mjs" },
   { tier: 5, flag: "rynthHudDom", file: "tests/rynth_hud_dom.test.mjs" },
   // 2026-10-12 RynthSuite VTank features, Wave 1 (rynth/vt/**, not yet wired into the bot):

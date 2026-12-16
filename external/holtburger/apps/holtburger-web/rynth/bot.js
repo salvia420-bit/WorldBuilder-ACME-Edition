@@ -27,6 +27,12 @@ import { worldX, worldY, worldToOutdoorCell, normalizeLegWorldFrame } from "./na
 import { portalSpaceActive } from "./portal_gate.js";
 
 export async function createGrindBot(sessionHandle, config = {}) {
+  const cybernetic = config.controller === "cybernetic";
+  if (cybernetic) {
+    // One authority, even with a saved provider key or a URL exploration flag.
+    config = { ...config, ai: false, explorePressure: false, netBrain: "off", control: false,
+      unwedge: config.unwedge === false ? false : { ...config.unwedge, adminTeleFallback: false } };
+  }
   // Sibling-module base derived from THIS module's URL: identical to the
   // old hardcoded "/apps/holtburger-web/rynth" when served from the page,
   // and additionally resolves under file:// (node fixture tests).
@@ -52,6 +58,7 @@ export async function createGrindBot(sessionHandle, config = {}) {
     config.vt === false ? Promise.resolve(null) : import(`${base}/vt/index.js`).catch(() => null),
   ]);
 
+  const feedback = cybernetic ? await import(`${base}/cybernetic/controller.js`) : null;
   const host = new wh.RynthWebHost(sessionHandle, config.hostOpts || {});
   host.nearbyRangeM = config.nearbyRangeM ?? 60;
 
@@ -120,6 +127,7 @@ export async function createGrindBot(sessionHandle, config = {}) {
   } catch (_) {
     vtAux = undefined;
   }
+  if (cybernetic) vtAux ??= { slots: [], idleHooks: [] };
   const kernel = new kn.RynthBotKernel(host, { combat, buff, loot, vitals, unwedge, aux: vtAux });
 
   // netBrain (D1 path A′): opt-in .NET-wasm brain slices behind the same
@@ -739,6 +747,7 @@ export async function createGrindBot(sessionHandle, config = {}) {
       // The VTank layer first (PLAN §5): flush its session, detach its hooks
       // and listeners; a layer still booting is disposed when it lands.
       vtStopped = true;
+      bot.cybernetic?.dispose();
       try { bot.vt?.dispose?.(); } catch { /* best-effort teardown */ }
       kernel.stop();
       router.cancel();
@@ -875,6 +884,14 @@ export async function createGrindBot(sessionHandle, config = {}) {
     };
   }
 
+  if (feedback) {
+    try {
+      bot.cybernetic = feedback.installController(bot, config.campaign);
+    } catch (e) {
+      bot.stop();
+      throw e;
+    }
+  }
   return bot;
 }
 

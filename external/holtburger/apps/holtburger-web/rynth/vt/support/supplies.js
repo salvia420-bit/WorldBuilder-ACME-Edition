@@ -193,8 +193,17 @@ export function createSupplies(deps = {}) {
   function combat() {
     return loopOf(bot, "combat");
   }
+  // An opt-in controller can offer the exact items in the current pack.
+  // These never edit the user's profile or authorize a same-name substitute.
+  let sessionItems = [];
+  function setSessionItems(rows) {
+    sessionItems = rows.filter(e => e.guid && e.wcid && VITAL_TYPE_SET.has(e.type))
+      .map(({ guid, wcid, type }) => ({ guid, wcid, type, sessionOnly: true }));
+    st.plan = null;
+  }
   function entries() {
-    return consumableEntries(consumables);
+    const configured = consumableEntries(consumables);
+    return sessionItems.length ? configured.concat(sessionItems) : configured;
   }
 
   function useDispelItems() {
@@ -317,6 +326,7 @@ export function createSupplies(deps = {}) {
       if (!ordinary && type === "HealthFood") continue;
       for (const e of list) {
         if (e.type !== type) continue;
+        if (e.sessionOnly && !inv.some(i => i.guid === e.guid && i.wcid === e.wcid)) continue;
         const g = resolveOwned(host, e, inv);
         if (!g || itemParked(g, t)) continue;
         if (sharedCooldownActive(host, g, rows)) continue;
@@ -667,7 +677,7 @@ export function createSupplies(deps = {}) {
     }
   }
 
-  return { slot, status, dispose, _state: st };
+  return { slot, status, dispose, setSessionItems, _state: st };
 }
 
 export default createSupplies;

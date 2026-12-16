@@ -174,13 +174,15 @@ function box(fields) {
       skills: [33, 28, 28, 0, 2, 90],
       vitals: [1, 30, 30, 30],
       vitalXp: [1, 4, 0, 400, 88],
-      levelInfo: [7, 0, 0, 1000, 0, 0, 0],
+      levelInfo: [7, 17, 2, 1000, 0, 0, 0],
     })),
   });
   const st = h.TryGetPlayerStats();
   check("E1 attribute nextCost/spentXp from attributeXp", st.attributes[2].nextCost === 567 && st.attributes[2].spentXp === 1234 && st.attributes[6].nextCost === 0,
     JSON.stringify(st.attributes));
   check("E2 vital nextCost from vitalXp", st.vitals[1].nextCost === 88, JSON.stringify(st.vitals));
+  check("vital ranks available for raise confirmation", st.vitals[1].ranks === 4);
+  check("total XP combines high and low words", st.totalXp === 2 * 4294967296 + 17);
   check("E3 skills + level unchanged", st.skills[33].nextCost === 90 && st.level === 7 && st.unspentXp === 1000);
   check("D5 PlayerStatsSnapshot box freed once", statsBox.freedCount === 1);
   const old = mk({ playerStats: () => ({ attributes: [2, 60, 50, 10], skills: [], vitals: [1, 30, 30, 30], levelInfo: [1, 0, 0, 0, 0] }) }).TryGetPlayerStats();
@@ -300,7 +302,11 @@ function box(fields) {
   globalThis.document = { hidden: true }; // hidden tab: rAF stopped
   const pumps = [];
   let ticks = 0;
+  const realPerformance = globalThis.performance;
   try {
+    // Set the age explicitly. A busy worker can otherwise turn two
+    // consecutive ticks into a stale pump while the test is descheduled.
+    globalThis.performance = { now: () => 10_000 };
     globalThis.__netFramePump = () => { pumps.push(1); globalThis.__lastPumpMs = performance.now(); };
     const h = mk({ tickMovement: () => { ticks += 1; } });
     globalThis.__lastPumpMs = performance.now() - 500;
@@ -332,6 +338,7 @@ function box(fields) {
     h._tick();
     check("L8 visible page, pump stalled 1.5 s: pumped", vis === 1);
   } finally {
+    globalThis.performance = realPerformance;
     delete globalThis.__netFramePump;
     delete globalThis.__lastPumpMs;
     if (!hadWindow) delete globalThis.window;

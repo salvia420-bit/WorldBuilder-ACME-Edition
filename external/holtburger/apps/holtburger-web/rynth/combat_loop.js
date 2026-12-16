@@ -154,7 +154,7 @@ const INCAPABLE_PARK_MS = 60_000; // stand-down window when this character can't
 // The two stand-downs judged on the loadout in hand (a helper's Healer's Heart
 // swap clears them when it ends — _loadoutHeld; the VT ammo slot the second).
 const INCAPABLE_NO_WAR_SPELL = "no war spell known — cannot fight in Magic mode";
-const INCAPABLE_NO_MODE = "combat mode will not establish";
+export const INCAPABLE_NO_MODE = "combat mode will not establish";
 const DEATH_SEEN_TTL_MS = 10_000; // kind=29 victim memory for the kill confirm
 const MODE_TOGGLE_LIMIT = 5; // combat-mode toggles before standing down
 const WE_MISSILE_OUT_OF_RANGE = 0x0550; // WeenieError.MissileOutOfRange (missile + spell range refusals)
@@ -1753,6 +1753,7 @@ export class RynthCombatLoop {
     if (this.locked && (h.TryGetTargetHealthFraction(this.locked) === 0 || this._deathSeen(this.locked, now))) {
       this.log(`kill confirmed ${this.locked.toString(16)} (${this.kills + 1})`);
       this.kills++;
+      this.lastKillGuid = this.locked;
       this._markKilledAt(this.locked, now);
       this.damageModel.delete(this.locked);
       if (this._engage && this._engage.target === this.locked) {

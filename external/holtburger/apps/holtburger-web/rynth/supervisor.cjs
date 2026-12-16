@@ -34,7 +34,15 @@
 //   heartbeat keeps the snapshot "fresh"; a link silent for LINK_DEAD_MS
 //   (sessionLastRecvAgeMs) is dead.
 
-const { chromium } = require("playwright");
+// A standalone web checkout includes playwright-core. Fleet hosts may
+// already have the full Playwright installation and its paired browser.
+const { chromium } = (() => {
+  try { return require("playwright"); }
+  catch (e) {
+    if (e.code !== "MODULE_NOT_FOUND") throw e;
+    return require("playwright-core");
+  }
+})();
 
 const BASE_URL =
   process.env.RYNTH_URL ||
@@ -82,7 +90,7 @@ function bootUrl(cfg) {
     autoLogin: "1",
     account: cfg.account,
     password: cfg.password,
-    autoSpawn: "first",
+    autoSpawn: cfg.autoSpawn ?? "first",
   });
   return `${BASE_URL}?${q}&v=${Date.now()}`;
 }
@@ -268,7 +276,7 @@ async function runFleet(configs, opts = {}) {
   return { browser, bots, summary };
 }
 
-module.exports = { runFleet, bootBot, installBot, health, sidecarHealth, pollTrulyInWorld, retirePage, botConfig };
+module.exports = { bootUrl, runFleet, bootBot, installBot, health, sidecarHealth, pollTrulyInWorld, retirePage, botConfig };
 
 if (require.main === module) {
   const configs = JSON.parse(process.argv[2] || "[]");

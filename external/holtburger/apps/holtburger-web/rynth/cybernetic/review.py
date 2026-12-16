@@ -1,0 +1,406 @@
+"""One read-only, shareable field report for a UTC interval of local gameplay.
+
+An event belongs to the interval in which its receipt was journaled. Played
+time comes from adjacent samples, not the process clock. No login data,
+character names, chat, spawn identities or positions are exported.
+"""
+from argparse import ArgumentParser
+from collections import Counter, deque
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+from math import dist, isfinite
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+
+
+def utc(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="seconds")
+
+
+def waypoint(s):
+    p = s.get("pose") or {}
+    c = p.get("objCellId", 0)
+    if not 1 <= (c & 65535) <= 64 or not all(isinstance(p.get(k), (float, int)) and isfinite(p[k]) for k in ("x", "y")):
+        return None
+    return ((c >> 24) * 192 + p["x"], ((c >> 16) & 255) * 192 + p["y"])
+
+
+def include(row, fields):
+    return {k: row[k] for k in fields.split() if row.get(k) is not None}
+
+
+def boundary(db, ms):
+    row = db.execute("SELECT seq FROM events WHERE time<=? ORDER BY seq DESC LIMIT 1", (ms,)).fetchone()
+    return row[0] if row else 0
+
+
+def journal(db, before, through):
+    """Read the opening counters and a fixed prefix, even with a writer."""
+
+    def last(types):
+        marks = ",".join(["?"] * len(types))
+        entry = db.execute(f"""SELECT type,data FROM events
+            WHERE seq<=? AND type IN ({marks}) ORDER BY seq DESC LIMIT 1""", (before, *types)).fetchone()
+        return (entry[0], json.loads(entry[1])) if entry else ("", {})
+
+    prior = {key: last(key.split()) for key in ("sample", "activity session", "xp", "controller-build", "run")}
+    rows = db.execute("""SELECT time,type,data FROM events WHERE seq>? AND seq<=? AND type IN
+        ('controller-build','session','run','disconnect','error','death','respawn','arrival',
+         'activity','sample','xp','field-lock','hunt-result','outcome','decision','combat-yield',
+         'departure','departure-result','detour','confirmed','unconfirmed','development',
+         'experiment-result','comparison-start','comparison-result','comparison-censored','supply-outcome','supply-search','kit-exhausted',
+         'door-blocked','diagnostic','load-hold','load-clear','refresh','mode-refused','retreat','retreat-end','shop-quote',
+         'rest-result','continue-rest','approach-step','repeated-pull','retreat-stall','retreat-loot','retire-trail','defer-sale')
+        ORDER BY seq""", (before, through))
+    return prior, ((wall, kind, json.loads(raw)) for wall, kind, raw in rows)
+
+
+def summarize(prior, rows, end):
+    prev = prior["sample"][1]
+    first = prev.get("at")
+    last_xp = prior["xp"][1].get("at", 0)
+    activity = prior["activity session"][1]
+    run = prior["run"][1]
+    build = prior["controller-build"][1]
+    current = {}
+    session_changed = False
+    zones, builds, modes = set(), [], []
+    track = deque()
+    anchor = None
+    trying = longest_hold = 0
+    last_wall = pending = near_walk = remembered = None
+    clocks, counts, outcomes = Counter(), Counter(), Counter()
+    motion = farthest = 0
+    max_gap = 0
+    locks, exits = [], []
+    burst = longest_burst = 0
+    last_lock = None
+    matched = Counter()
+    sheet = {}
+    for wall, kind, e in rows:
+        at = e.get("at")
+        if kind in ("session", "arrival", "death", "disconnect", "decision", "outcome", "xp", "activity"):
+            last_lock = None
+        if kind in ("session", "arrival", "death", "disconnect", "xp", "activity"):
+            anchor = None
+        if kind == "run":
+            run = e
+        elif kind == "controller-build":
+            build = e
+        elif kind in ("session", "arrival", "death", "disconnect"):
+            counts[kind] += 1
+            session_changed = True
+            pending = near_walk = remembered = None
+            track.clear()
+            if kind == "session":
+                activity = {}
+        elif kind == "sample":
+            if first is None:
+                first = at
+            dt = max(0, at - prev.get("at", at))
+            stamp = (build.get("policy") or "")[:12]
+            if re.fullmatch("[a-f0-9]{12}", stamp) and stamp not in builds:
+                builds.append(stamp)
+            mode = include(run, "learning outfit protocol autonomous townTasks watch")
+            if mode and mode not in modes:
+                modes.append(mode)
+            if prev and not session_changed and dt <= 10000:
+                clocks["observed"] += dt
+                if (prev.get("router") or {}).get("state") == "WALK":
+                    clocks["walk"] += dt
+                if prev.get("action") in ("Combat", "Loot", "Supplies", "Unwedge"):
+                    clocks[prev["action"]] += dt
+                if (prev.get("combat") or {}).get("incapable") == "combat mode will not establish":
+                    clocks["modeBlocked"] += dt
+                if prev.get("maxHp") and 0 < (prev.get("hp") or 0) <= prev["maxHp"] * .2:
+                    clocks["critical"] += dt
+                if (prev.get("maxStamina") or 0) > 0 and (prev.get("hp") or 0) > 0:
+                    clocks["staminaObserved"] += dt
+                    if prev.get("stamina") == 0:
+                        clocks["exhausted"] += dt
+                a, b = waypoint(prev), waypoint(e)
+                if a and b and 0 < dt and dist(a, b) <= 20 * dt / 1000 + 5:
+                    motion += dist(a, b)
+            point = waypoint(e)
+            if point and (e.get("hp") or 0) > 0:
+                # Separate a collision or stale view from a return trip.
+                # Require at least a minute in one metre AND half a minute
+                # of attempted motion. Exclude loading gaps and earnings.
+                if e.get("action") not in ("Progression", "Unwedge", "Idle", "Advancement"):
+                    anchor = None
+                elif not anchor or dt > 10000 or dist(point, anchor[0]) > 1:
+                    anchor = point, at
+                    trying = 0
+                else:
+                    elapsed = at - anchor[1]
+                    counted = elapsed - dt >= 60000 and trying >= 30000
+                    if prev.get("action") == "Unwedge" or (prev.get("action") == "Progression"
+                            and (prev.get("router") or {}).get("state") == "WALK"):
+                        trying += dt
+                    if elapsed >= 60000 and trying >= 30000:
+                        if not counted:
+                            counts["stationaryWalks"] += 1
+                        clocks["stationaryWalk"] += dt if counted else elapsed
+                        longest_hold = max(longest_hold, elapsed)
+                zones.add(tuple(int(v // 48) for v in point))
+                # Five-second samples keep repeated turns from getting extra
+                # weight at higher frame rates. Never match across a loading
+                # screen, recovery, restart or the start of this interval.
+                if not track or at - track[-1][0] >= 5000:
+                    while track and at - track[0][0] > 600000:
+                        track.popleft()
+                    if track and at - track[0][0] >= 300000:
+                        counts["pathChecks"] += 1
+                        if any(at - t >= 300000 and dist(point, p) <= 48 for t, p in track):
+                            counts["pathReturns"] += 1
+                    track.append((at, point))
+            else:
+                track.clear()
+                anchor = None
+            session_changed = False
+            gap = max(0, at - last_xp)
+            max_gap = max(max_gap, gap)
+            clocks["quiet"] += min(dt, max(0, gap - 120000))
+            last_wall, current, prev = wall, e, e
+        elif kind == "activity":
+            for metric in ("kills", "loot"):
+                counts[metric] += max(0, e.get(metric, 0) - activity.get(metric, 0))
+            activity = e
+        elif kind == "xp":
+            counts["xp"] += e.get("gain", 0)
+            max_gap = max(max_gap, at - last_xp)
+            last_xp = at
+        elif kind == "field-lock" and isinstance(e.get("metres"), (int, float)) and isfinite(e["metres"]):
+            locks.append(e["metres"])
+            if e.get("withdrawing"):
+                counts["withdrawLocks"] += 1
+            if e.get("goal") == "hunt" and e["metres"] > 5:
+                burst = burst + 1 if last_lock is not None and at - last_lock <= 12000 else 1
+                longest_burst = max(longest_burst, burst)
+                last_lock = at
+            else:
+                last_lock = None
+        elif kind == "repeated-pull":
+            counts["repeatedPulls"] += 1
+        elif kind == "retire-trail":
+            counts["unsafeTrails" if e.get("reason") == "withdrawal" else "emptyTrails"] += 1
+        elif kind == "hunt-result":
+            counts["matched" if e.get("matched") else "unmatched"] += 1
+        elif kind == "decision":
+            pending = near_walk = remembered = None
+            if e.get("kind") == "hunt" and e.get("source") == "memory":
+                counts["memoryHunts"] += 1
+                remembered = e
+            if e.get("steepSkipped"):
+                counts["slopeDecisions"] += 1
+            if e.get("diverted") in ("long-hunt", "recent-loop"):
+                counts["avoidedLongHunt" if e["diverted"] == "long-hunt" else "avoidedLoop"] += 1
+            if e.get("kind") == "hunt" and (e.get("distance") or 0) > 192:
+                counts["longHunts"] += 1
+            if e.get("turned"):
+                counts["scoutTurns"] += 1
+                if e.get("retreat"):
+                    counts["retreatTurns"] += 1
+            if e.get("avoidedPath"):
+                counts["avoidedPath"] += 1
+            if e.get("kind") in ("hunt", "shop", "revisit", "scout", "retrace"):
+                counts[e["kind"]] += 1
+            if e.get("kind") == "shop" and e.get("buyer") in ("title", "quote"):
+                counts["buyerTitle" if e["buyer"] == "title" else "buyerQuote"] += 1
+            if e.get("kind") == "shop" and e.get("counter"):
+                counts["counters"] += 1
+            if e.get("retreat"):
+                counts["retreatDecisions"] += 1
+                if e.get("kind") == "hunt":
+                    counts["retreatHunts"] += 1
+            if (e.get("kind") == "hunt" and e.get("source") == "memory"
+                    and isinstance(e.get("distance"), (float, int)) and 28 <= e["distance"] < 54
+                    and 1 <= ((e.get("objCellId") or 0) & 65535) <= 64):
+                counts["shortMemoryWalks"] += 1
+                near_walk = e
+        elif kind == "outcome":
+            if remembered and remembered.get("key") == e.get("key"):
+                counts["memoryFinished"] += 1
+                clocks["memoryHunts"] += max(0, at - remembered["at"])
+                if e.get("outcome") == "dry":
+                    counts["memoryDry"] += 1
+                if e.get("outcome") == "success":
+                    counts["memoryMatched"] += 1
+                remembered = None
+            if e.get("turned"):
+                counts["turnsFinished"] += 1
+                if e.get("outcome") == "success":
+                    counts["turnsSucceeded"] += 1
+            if near_walk and near_walk.get("key") == e.get("key"):
+                clocks["shortMemory"] += max(0, at - near_walk["at"])
+                near_walk = None
+            parts = e.get("key", "").split(":")
+            if parts[0] in ("hunt", "shop", "scout", "revisit", "retrace"):
+                status = e.get("outcome")
+                if status in ("dry", "success", "timeout", "blocked", "unavailable", "superseded", "failure"):
+                    outcomes[parts[0] + "/" + status] += 1
+                if parts[0] == "hunt" and status == "dry" and len(parts) > 1 and parts[1].isdigit():
+                    pending = (at, int(parts[1]))
+        elif kind == "combat-yield":
+            if pending and 0 <= at - pending[0] <= 1200:
+                counts["dryThenKill"] += 1
+                if e.get("wcid") == pending[1]:
+                    counts["dryThenSameType"] += 1
+            pending = None
+        elif kind == "departure-result":
+            exits.append(include(e, "outcome metres elapsedMs"))
+            if e.get("outcome") == "separated" and e.get("priorPathM") is not None:
+                counts["pathExits"] += 1
+                if e["priorPathM"] < 48:
+                    counts["nearPathExits"] += 1
+            farthest = max(farthest, e.get("metres", 0))
+        elif kind == "approach-step" and e.get("kind") in ("shop", "revisit"):
+            counts[e["kind"] + "Steps"] += 1
+        elif kind == "rest-result":
+            counts["rests"] += 1
+            counts["restHpChange"] += e.get("change", 0)
+            clocks["rest"] += e.get("elapsedMs", 0)
+            if e.get("outcome") == "success":
+                counts["restsImproved"] += 1
+            if e.get("outcome") == "timeout":
+                counts["restTimeouts"] += 1
+        elif kind == "shop-quote":
+            counts["quotes"] += 1
+            if e.get("spares") and e.get("accepted") == 0:
+                counts["noBuyer"] += 1
+            if (e.get("kitCost") or 0) > 0:
+                counts["kitOffers"] += 1
+        elif kind == "confirmed":
+            if e.get("kind") in ("raise", "sell", "buy", "equip", "recall", "cram", "merge"):
+                counts[e["kind"]] += 1
+        elif kind == "unconfirmed":
+            counts["unconfirmed"] += 1
+        elif kind == "supply-outcome" and e.get("reduced"):
+            counts["consumed"] += 1
+            if e.get("kind") == "HealthKit":
+                counts["kitCharges"] += 1
+                if e.get("failed"):
+                    counts["kitFailures"] += 1
+                elif e.get("restored") == 0:
+                    counts["zeroHeals"] += 1
+                elif (e.get("restored") or 0) > 0:
+                    counts["kitHeals"] += 1
+                    counts["reportedHp"] += e["restored"]
+        elif kind == "kit-exhausted":
+            counts["kitHolds"] += 1
+        elif kind == "supply-search":
+            counts["supplySearches"] += 1
+            clocks["supplySearch"] += e.get("duration", 0)
+            for key in ("sawKit", "sawCoins", "cancelled", "sent"):
+                if e.get(key):
+                    counts["search" + key[0].upper() + key[1:]] += 1
+            if e.get("kit"):
+                counts["foundKits"] += 1
+            if e.get("coins"):
+                counts["foundCoins"] += e["coins"]
+        elif kind == "development":
+            sheet = include(e, "health stamina endurance quickness defense heavy shield")
+        elif kind == "experiment-result":
+            matched["completed"] += 1
+            if e.get("name") == "depart":
+                matched["departureLegs"] += 1
+                if e.get("outcome") == "success" and (e.get("outwardM") or 0) >= 12:
+                    matched["outwardLegs"] += 1
+            if e.get("name") == "scout" and e.get("outcome") == "success" and (e.get("newTiles") or 0) > 0:
+                matched["newWalks"] += 1
+            if e.get("until", 0) > at:
+                matched["deferred"] += 1
+            if e.get("drift"):
+                matched["shifts"] += 1
+        elif kind in ("comparison-start", "comparison-result", "comparison-censored"):
+            matched[kind] += 1
+            if kind == "comparison-start" and e.get("ctx") == "field/short":
+                matched["shortStarts"] += 1
+        elif kind in ("error", "door-blocked", "detour", "respawn", "departure", "diagnostic", "load-hold", "load-clear",
+                      "refresh", "mode-refused", "retreat", "retreat-end", "retreat-stall", "retreat-loot", "continue-rest", "defer-sale"):
+            counts[kind] += 1
+            if kind == "retreat" and e.get("early"):
+                counts["earlyRetreats"] += 1
+                if e.get("stamina") == 0:
+                    counts["exhaustedRetreats"] += 1
+    played = current["at"] - first if current else 0
+    return {
+        "policy": builds,
+        "modes": modes,
+        "lastRun": include(run, "learning outfit protocol autonomous townTasks watch"),
+        "lastSampleAgeSec": round((end - last_wall) / 1000, 1) if last_wall is not None else None,
+        "playedSec": round(played / 1000, 1),
+        "level": current.get("level"),
+        "totalXp": current.get("xp"),
+        "xpPerPlayedHour": round(counts["xp"] * 3600000 / played) if played > 0 else None,
+        "lastXpAgeSec": round((current["at"] - last_xp) / 1000, 1) if current else None,
+        "maxXpAgeSec": round(max_gap / 1000, 1),
+        "seconds": {k: round(v / 1000, 1) for k, v in clocks.items()},
+        "pack": include(current.get("pack") or {}, "free mainFree kits burdenPercent pyreals spares"),
+        "sheet": sheet,
+        "events": dict(counts),
+        "outcomes": dict(outcomes),
+        "movement": {"walkedM": round(motion), "zones48m": len(zones),
+                     "longestHoldSec": round(longest_hold / 1000, 1),
+                     "returnPercent": (round(100 * counts["pathReturns"] / counts["pathChecks"], 1)
+                                       if counts["pathChecks"] else None),
+                     "locks": len(locks), "maxLockM": round(max(locks), 2) if locks else None,
+                     "longestLockRun": longest_burst,
+                     "separated": sum(row.get("outcome") == "separated" for row in exits),
+                     "departuresFinished": len(exits), "maxSeparationM": round(farthest, 1)},
+        "research": dict(matched),
+    }
+
+
+def launches(db, before, through, end):
+    """Include launches in the interval only, cutting at exact receipt boundaries."""
+    markers = db.execute("""SELECT seq,time,type FROM events
+        WHERE seq>? AND seq<=? AND type IN ('run','end') ORDER BY seq""", (before, through)).fetchall()
+    result = []
+    for i, (seq, wall, kind) in enumerate(markers):
+        if kind != "run":
+            continue
+        limit, until, terminal = markers[i + 1] if i + 1 < len(markers) else (through + 1, end, None)
+        prior, rows = journal(db, seq - 1, limit - 1)
+        result.append({"start": utc(wall), "end": utc(until), "finished": terminal == "end",
+                       **summarize(prior, rows, until)})
+    return result
+
+
+def review(home, name, start, end, by_run=False):
+    if not re.fullmatch("[a-z][a-z0-9-]{0,38}", name):
+        raise ValueError("Invalid campaign ID")
+    path = home / name / "campaign.sqlite"
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        through = boundary(db, end)
+        before = min(through, boundary(db, start))
+        if by_run:
+            return launches(db, before, through, end)
+        prior, rows = journal(db, before, through)
+        return summarize(prior, rows, end)
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("ids", nargs="+")
+    parser.add_argument("--home", type=Path, default=os.getenv("DERETH_HOME") or Path.home() / ".local/share/dereth")
+    parser.add_argument("--minutes", type=int, default=30)
+    parser.add_argument("--end", type=int, help="end of interval in Unix seconds (default now)")
+    parser.add_argument("--by-run", action="store_true", help="separate launches begun in this interval")
+    args = parser.parse_args()
+    if not 1 <= args.minutes <= 1440:
+        parser.error("Specify 1 to 1440 minutes")
+    end = args.end * 1000 if args.end is not None else int(time.time() * 1000)
+    start = end - args.minutes * 60000
+    print(json.dumps({"start": utc(start), "end": utc(end), "campaigns":
+                      {name: review(args.home, name, start, end, args.by_run) for name in args.ids}}, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

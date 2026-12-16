@@ -2053,6 +2053,74 @@ fn post_teleport_update_position_with_equal_teleport_sequence_snaps_suspended_bo
     );
 }
 
+/// A movement tick can publish an old indoor pose after PlayerTeleport
+/// suspended the body but before the first accepted destination packet.
+#[test]
+fn teleport_arrival_overrides_resumed_source_prediction_once() {
+    check_predicted_teleport_arrival(false);
+}
+
+#[test]
+fn teleport_arrival_after_null_cell_overrides_resumed_source_prediction_once() {
+    check_predicted_teleport_arrival(true);
+}
+
+fn check_predicted_teleport_arrival(transient_null: bool) {
+    let mut state = WorldState::synthetic();
+    let guid = Guid(0x5000_0113);
+    let dungeon = WorldPosition {
+        landblock_id: Guid(0x019E_0102),
+        coords: Vector3::new(1.4, -18.7, 0.0),
+        rotation: holtburger_common::math::Quaternion::identity(),
+    };
+    let lifestone = WorldPosition {
+        landblock_id: Guid(0xA9B4_0019),
+        coords: Vector3::new(82.0, 14.0, 66.0),
+        ..dungeon
+    };
+    state.seed_local_player_entity(guid, "Player", dungeon);
+    state.handle_message(&GameMessage::PlayerTeleport(Box::new(PlayerTeleportData {
+        teleport_sequence: 7,
+    })));
+    state.set_local_player_runtime_pose(dungeon);
+    let position = |sequence, teleport, pos| {
+        GameMessage::UpdatePosition(Box::new(UpdatePositionData {
+            guid,
+            pos: PositionPack {
+                pos,
+                instance_sequence: 1,
+                position_sequence: sequence,
+                teleport_sequence: teleport,
+                ..PositionPack::default()
+            },
+        }))
+    };
+
+    // Old traffic cannot consume the arrival or change the camera.
+    state.handle_message(&position(1, 6, lifestone));
+    assert!(state.player.teleport_arrival_pending);
+    assert_eq!(state.local_player_runtime_pose(), Some(dungeon));
+    // A pre-settle update can have the new stamp and no destination.
+    // The following valid position must still replace the old dungeon.
+    if transient_null {
+        let mut empty = lifestone;
+        empty.landblock_id = Guid::NULL;
+        state.handle_message(&position(2, 7, empty));
+        assert!(state.player.teleport_arrival_pending);
+    }
+    state.handle_message(&position(3, 7, lifestone));
+    assert_eq!(state.local_player_runtime_pose(), Some(lifestone));
+    assert!(state.player.pending_arrival_placement);
+    assert!(!state.player.teleport_arrival_pending);
+
+    // The next ordinary echo must still allow local prediction.
+    let mut walked = lifestone;
+    walked.coords.x += 3.0;
+    state.set_local_player_runtime_pose(walked);
+    state.handle_message(&position(4, 7, lifestone));
+    assert_eq!(state.local_player_runtime_pose(), Some(walked));
+}
+
 /// Death-respawn cell-0 movement paralysis regression (2026-07-21, live on
 /// the stream bot). ACE's teleport (death included) sends TWO UpdatePosition
 /// packets sharing one teleport-sequence epoch: posA (pre-settle, can carry

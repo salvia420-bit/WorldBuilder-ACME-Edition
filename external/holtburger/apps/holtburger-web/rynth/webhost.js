@@ -1934,6 +1934,7 @@ export class RynthWebHost {
     const vitals = {};
     let level = 0;
     let unspentXp = 0;
+    let totalXp = null;
     try {
       const a = ps.attributes || [];
       for (let i = 0; i + 3 < a.length; i += 4) attributes[a[i]] = { current: a[i + 1], base: a[i + 2], ranks: a[i + 3] };
@@ -1957,16 +1958,17 @@ export class RynthWebHost {
       const vx = ps.vitalXp || [];
       for (let i = 0; i + 4 < vx.length; i += 5) {
         const row = vitals[vx[i]];
-        if (row) { row.spentXp = vx[i + 3]; row.nextCost = vx[i + 4]; }
+        if (row) { row.ranks = vx[i + 1]; row.spentXp = vx[i + 3]; row.nextCost = vx[i + 4]; }
       }
     } catch (_) {}
     try {
       const li = ps.levelInfo || [];
       level = li[0] >>> 0;
+      if (li.length >= 3) totalXp = (li[1] >>> 0) + (li[2] >>> 0) * 4294967296;
       unspentXp = (li[3] >>> 0) + (li[4] >>> 0) * 4294967296;
     } catch (_) {}
     try { ps.free?.(); } catch (_) { /* already released */ }
-    return { level, unspentXp, attributes, skills, vitals };
+    return { level, totalXp, unspentXp, attributes, skills, vitals };
   }
   /// Available (unspent) skill credits — SessionHandle.playerSkillCredits.
   /// null when the getter is absent/unready. (advancement.js train_skill.)

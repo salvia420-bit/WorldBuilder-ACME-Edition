@@ -4,6 +4,7 @@
   "description": "Headless JS tests and the optional loopback Live API relay for holtburger-web.",
   "scripts": {
     "test": "node harness/run-js-headless.mjs --quiet",
+    "campaign": "node rynth/cybernetic/campaign.mjs",
     "live-api": "node live-api/relay.mjs"
   },
   "devDependencies": {

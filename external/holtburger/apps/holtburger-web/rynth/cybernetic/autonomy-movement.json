@@ -1,0 +1,187 @@
+{
+  "sample": "First 180 seconds of played time on each resumed adaptive campaign. Distances are in metres at observation time.",
+  "campaigns": [
+    {
+      "id": "field-holt",
+      "policy": "79edbae532e8de92cef1d0144770a6c54bc7da7df7592845b8eb0e63b1021679",
+      "playedMs": 180000,
+      "initialPlayedMs": 27809102,
+      "xp": 11440,
+      "deaths": 0,
+      "controllerErrors": 0,
+      "fieldLocks": [
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 3045,
+          "metres": 11.32667161650328,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 14762,
+          "metres": 1.1195233860576967,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 31132,
+          "metres": 8.476498273070408,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 47004,
+          "metres": 11.329053684052084,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 58427,
+          "metres": 6.504634088774417,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 75524,
+          "metres": 1.8650149958168112,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 86032,
+          "metres": 1.51147878829891,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 99326,
+          "metres": 9.928135775414983,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 110731,
+          "metres": 6.846637399829306,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 128540,
+          "metres": 11.995964377219533,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 145131,
+          "metres": 9.271788050885954,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 179536,
+          "metres": 10.998862779729743,
+          "goal": "hunt",
+          "departing": false
+        }
+      ],
+      "movement": [
+        {
+          "event": "departure",
+          "sinceInstallMs": 152445,
+          "seconds": 152.445,
+          "returns": 9
+        },
+        {
+          "event": "decision",
+          "kind": "scout",
+          "sinceInstallMs": 152445
+        },
+        {
+          "event": "decision",
+          "kind": "scout",
+          "sinceInstallMs": 160736
+        },
+        {
+          "event": "decision",
+          "kind": "scout",
+          "sinceInstallMs": 167930
+        },
+        {
+          "event": "departure-result",
+          "sinceInstallMs": 172854,
+          "metres": 145.56537000210892,
+          "elapsedMs": 20409,
+          "outcome": "separated"
+        }
+      ]
+    },
+    {
+      "id": "clean-adaptive",
+      "policy": "79edbae532e8de92cef1d0144770a6c54bc7da7df7592845b8eb0e63b1021679",
+      "playedMs": 180000,
+      "initialPlayedMs": 14098730,
+      "xp": 2496,
+      "deaths": 0,
+      "controllerErrors": 0,
+      "fieldLocks": [
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 95269,
+          "metres": 4.964822180975158,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 104082,
+          "metres": 11.303205039111383,
+          "goal": "hunt",
+          "departing": false
+        },
+        {
+          "event": "field-lock",
+          "sinceInstallMs": 113999,
+          "metres": 6.144306447188995,
+          "goal": "hunt",
+          "departing": false
+        }
+      ],
+      "movement": [
+        {
+          "event": "departure",
+          "sinceInstallMs": 155674,
+          "seconds": 155.674,
+          "returns": 3
+        },
+        {
+          "event": "decision",
+          "kind": "scout",
+          "sinceInstallMs": 155674
+        },
+        {
+          "event": "decision",
+          "kind": "scout",
+          "sinceInstallMs": 171074
+        },
+        {
+          "event": "departure-result",
+          "sinceInstallMs": 172761,
+          "metres": 144.13165119197615,
+          "elapsedMs": 17087,
+          "outcome": "separated"
+        }
+      ]
+    }
+  ]
+}
