@@ -57,7 +57,7 @@ const twoHand=i=>i.itemType===1 && i.validLocations===0x2000000 &&
   twoHanded.has(i.wcid) && twoHanded.get(i.wcid)===i.name;
 
 export function townGuide(spells) {
-  const scrolls={},effects={},weaponEffects={},wearable={};
+  const scrolls={},effects={},weaponEffects={},wearable={},enchantment={};
   for(const [id,s] of Object.entries(spells)) {
     // Wearable spells need their own check. Ordinary scroll tiers also
     // occur on rings, necklaces and the clothing under a suit of armor.
@@ -65,6 +65,9 @@ export function townGuide(spells) {
     if ([2,4].includes(s.school) && s.level>0 &&
         /^(?:(?:Blade|Bludgeoning|Piercing|Fire|Cold|Acid|Lightning) Protection|Armor|Regeneration|Rejuvenation|Mana Renewal|Invulnerability|Magic Resistance|Missile Defense|Strength|Endurance|Quickness|Coordination|Focus|Willpower|Arcane Enlightenment|(?:Healing|Heavy Weapon|Mana Conversion|Item Enchantment|Shield) Mastery)$/.test(buff))
       wearable[id]={family:buff,tier:s.level};
+    if (s.school===3 && s.level>0 &&
+        /^(?:Impenetrability|(?:Blade|Bludgeon|Piercing|Flame|Frost|Acid|Lightning) Bane|Aura of (?:Heart Seeker|Defender|Blood Drinker|Swift Killer) Self) [IV]+$/.test(s.name))
+      enchantment[id]=true;
     // An untrained Frost Spear carried Defender V. Keep a very narrow
     // extension for ordinary weapon auras, separate from scroll offers.
     if (+id>0 && +id<2500 && s.school===3 && s.level===5 &&
@@ -77,7 +80,7 @@ export function townGuide(spells) {
     const skill=({1:34,4:31,5:43})[s.school];
     if (skill) scrolls["Scroll of "+s.name.replace(/ I$/,"")]=skill;
   }
-  return {effects,scrolls,weaponEffects,wearable};
+  return {effects,scrolls,weaponEffects,wearable,enchantment};
 }
 
 export function tradeAppraisal(i) {

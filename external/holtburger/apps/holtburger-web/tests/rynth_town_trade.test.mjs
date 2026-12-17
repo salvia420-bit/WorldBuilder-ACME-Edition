@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {townGuide,tradeAppraisal} from "../rynth/cybernetic/town_trade.js";
-import {accessories,appraisal,headOrder,upgrade} from "../rynth/cybernetic/outfit.js";
+import {accessories,appraisal,gearRank,headOrder,outfit,upgrade} from "../rynth/cybernetic/outfit.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
 import {tradeRoom,shopOrder,needsShop,observeMarket} from "../rynth/cybernetic/economy.js";
@@ -394,6 +394,83 @@ test("find useful packed jewelry and clothing, respect Lore and reserve them bef
   assert.equal(next(),undefined);
   left.equipMask=0;
   assert.equal(next(),undefined);
+});
+
+function loreStudy() {
+  const env=setup(),{c,m,h,stats}=env;
+  stats.skills[14]={training:2,current:16,ranks:8,nextCost:257};
+  stats.skills[32].nextCost=12500;
+  stats.unspentXp=1000;
+  m.auraAt=c.now-1;
+  Object.assign(c,{outfit:"auto",life:{conversion:{training:2}},health:{pressure:0,deficit:0,load:{percent:97}}});
+  h.TryGetPackRoomCached=h.TryGetPackRoom;
+  return env;
+}
+
+test("pace Lore ranks against real, reachable effects and stop as soon as the slot is usable",()=>{
+  const {c,m,h,stats,items,room,add,tx}=loreStudy();
+  const necklace=add(622,"Necklace",8,{validLocations:0x8000,spells:[275],containerId:451});
+  const seen=new Map(),rank=()=>gearRank(items,seen,c,room());
+  assert.equal(rank(),undefined);
+  const row={...appraisal(h,necklace),difficulty:54,mana:650};
+  seen.set(necklace.guid,row);
+  for(const [field,value] of Object.entries({mana:1,limit:2,restricted:true,useSkill:44,specialized:7,level:50,book:[703]})) {
+    seen.set(necklace.guid,{...row,[field]:value,useLevel:900});
+    assert.equal(rank(),undefined,field);
+  }
+  seen.set(necklace.guid,row);
+  const other=add(294,"Amulet",8,{validLocations:0x8000,equipMask:0x8000});
+  assert.equal(rank(),undefined);
+  other.equipMask=0;
+  c.health.load.percent=101;
+  assert.equal(rank(),undefined);
+  c.health.load.percent=92;
+  c.health.pressure=.8;
+  assert.equal(rank(),undefined);
+  c.health.pressure=0;
+  assert.deepEqual(rank(),{group:"skills",key:"skills:14",id:14,unlock:622,difficulty:54,before:8,cost:257});
+  h.RaiseSkill=()=>true;
+  tx.issue({kind:"raise",...rank()});
+  stats.skills[14].ranks++;
+  tx.reconcile({},items);
+  assert.equal(m.gearAfter,c.now+12000);
+  assert.equal(rank(),undefined);
+  c.now=m.gearAfter;
+  assert.ok(rank());
+  stats.skills[14].current=54;
+  assert.equal(rank(),undefined);
+  assert.equal(accessories(items,seen,c,room()).item,necklace.guid);
+});
+
+test("a known blocked armor spell is retried once at the actual Lore and skill limits",()=>{
+  const {c,m,h,stats,items,add,tx}=loreStudy();
+  const mask=0x1000,armor=add(101,"Chainmail Bracers",2,{validLocations:mask,equipMask:mask,spells:[1482]});
+  h.TryGetObjectIntProperty=(g,k)=>g===armor.guid ? ({28:168,109:38,107:501,115:116,176:6})[k]:undefined;
+  h.UnwieldItem=()=>{ armor.equipMask=0; return true; };
+  h.SetWielded=()=>{ armor.equipMask=mask; return true; };
+  const clothes=outfit(c),order=()=>clothes.order(items);
+  stats.skills[6].current=115;
+  clothes.survey(items);
+  assert.equal(gearRank(items,clothes.known,c),undefined);
+  stats.skills[6].current++;
+  c.now+=2000;
+  clothes.survey(items);
+  assert.equal(gearRank(items,clothes.known,c).difficulty,38);
+  assert.equal(order(),undefined);
+  stats.skills[14].current=38;
+  c.bot.combat={locked:true};
+  assert.equal(order(),undefined);
+  c.bot.combat.locked=false;
+  const clear=order();
+  assert.equal(clear.item,armor.guid);
+  assert.equal(clear.next.awaken,true);
+  tx.issue(clear);
+  tx.reconcile({},items);
+  tx.issue(order());
+  tx.reconcile({},items);
+  assert.equal(armor.equipMask,mask);
+  assert.equal(order(),undefined);
+  assert.equal(m.metrics.upgrades ?? 0,0);
 });
 
 test("boots coexist with trousers, and an inactive coif can give way to an appraised cap",()=>{

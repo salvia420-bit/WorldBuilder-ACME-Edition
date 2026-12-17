@@ -318,11 +318,12 @@ export function transactions(c) {
       return;
     }
     if (p.kind === "removeHead" && ok) {
+      if (p.next.awaken && m.dormant) delete m.dormant[p.item];
       m.headChange = { previous: { item: p.item, wcid: p.wcid, mask:p.mask }, next: p.next };
       if (p.next.rest) m.headChange.parts=[];
     }
     if (p.change || p.restore) {
-      if (ok && p.change && p.mask === 1) m.headUpgradeAt = c.now;
+      if (ok && p.change && p.mask === 1 && !p.awaken) m.headUpgradeAt = c.now;
       if (!ok) m.cooldown.headChange = c.now + 900000;
       if (ok && p.change && p.rest?.length) {
         m.headChange.parts.push({item:p.item,wcid:p.wcid,mask:p.mask});
@@ -439,6 +440,7 @@ export function transactions(c) {
     if (p.kind === "cram") m.metrics.packMoves = (m.metrics.packMoves || 0) + 1;
     if (p.kind === "raise") {
       m.metrics.raises++;
+      if (p.unlock && p.group==="skills" && p.id===14) m.gearAfter=c.now+12000;
       if (p.group==="skills" && p.id===32 || p.practice) {
         m.practiceAfter=c.now+9000;
         m.practiceXp=m.lastXp;

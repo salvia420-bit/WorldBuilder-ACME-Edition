@@ -19,8 +19,10 @@ export function appraisal(host, item) {
   return { guid, wcid, name, equipMask, validLocations, itemType, requirements,
     spells: reply.spellBook?.length, book: reply.spellBook, armor: prop(28), burden: prop(5),
     coverage:prop(4), set:prop(265), difficulty:prop(109), mana:prop(107),
-    limit:prop(115), limitSkill:host.TryGetObjectDataIdProperty?.(guid,37),
-    useSkill:prop(366), useLevel:prop(367),
+    // ACE sends ItemSkillLimit (DID 37) as AppraisalItemSkill (int 176).
+    limit:prop(115), limitSkill:prop(176) || host.TryGetObjectDataIdProperty?.(guid,37),
+    useSkill:prop(366), useLevel:prop(367), specialized:prop(368), level:prop(369),
+    restricted:!!(prop(188) || prop(257) || prop(259)),
     ...(trinket(item) && { xpSpell: reply.spellBook?.includes(5154) }),
     skill: w?.weapon_skill || prop(48) || item.weaponSkill,
     ...(w && { damage: w.damage, variance: w.damage_variance, delay: w.weapon_time, offense: w.weapon_offense }),
@@ -198,13 +200,22 @@ function extraSlots(i) {
     return [i.validLocations];
 }
 
-export function accessories(items,known,c,room) {
+function usable(a,stats) {
+  return !a.restricted && a.mana>1 && Number.isInteger(a.difficulty) && a.difficulty>=0 &&
+    (!a.limit || stats.skills?.[a.limitSkill]?.current>=a.limit) &&
+    (!a.useSkill || stats.skills?.[a.useSkill]?.training>=2 &&
+      stats.skills[a.useSkill].current>=(a.useLevel || 0)) &&
+    (!a.specialized || stats.skills?.[a.specialized]?.training===3) &&
+    (!a.level || stats.level>=a.level);
+}
+
+export function accessories(items,known,c,room,study=false) {
   const {stats,memory:m,now}=c, buffs=c.research?.trade?.wearable;
   if (!buffs || !m.meleeBuild) return;
   const worn=items.filter(i=>i.equipMask),families=new Set();
   for (const i of worn) {
     const a=known.get(i.guid);
-    if (!a || unavailable(a,stats)) continue;
+    if (!a || unavailable(a,stats) || !usable(a,stats)) continue;
     for (const id of a.book || []) if (buffs[id]) families.add(buffs[id].family);
   }
   let best;
@@ -217,32 +228,77 @@ export function accessories(items,known,c,room) {
     if (i.validLocations===cloak) {
       // Ordinary Weaves start at level 30. Favor an appropriate set
       // while the slot is empty. No unearned set bonus is assumed.
-      if (!(stats.level>=30 && i.wcid>=44840 && i.wcid<=44858 && /\bCloak$/.test(i.name) &&
+      if (study || !(stats.level>=30 && i.wcid>=44840 && i.wcid<=44858 && /\bCloak$/.test(i.name) &&
           a.requirements.some(([type,,level])=>type===7 && level>=30))) continue;
       value=[50,61,62,65,68,70,71,72,76,84,86,87,88].includes(a.set) ? 1:.5;
     } else {
-      if (!(a.mana>1 && a.difficulty>=0 && a.difficulty!=null && stats.skills?.[14]?.current>=a.difficulty) ||
-          a.limit && !(stats.skills?.[a.limitSkill]?.current>=a.limit) ||
-          a.useSkill && !(stats.skills?.[a.useSkill]?.training>=2 &&
-            stats.skills[a.useSkill].current>=(a.useLevel || 0))) continue;
+      const lore=stats.skills?.[14]?.current;
+      if (!usable(a,stats) || !(study ? a.difficulty>lore : lore>=a.difficulty)) continue;
       for (const id of a.book || []) {
         const spell=buffs[id];
         if (spell && !families.has(spell.family)) value+=spell.tier;
       }
     }
-    if (!(value>0 && (!best || value>best.value))) continue;
+    if (!(value>0 && (!best || (study ? a.difficulty<best.difficulty : value>best.value)))) continue;
     for (const mask of slots) {
       const overlap=worn.filter(p=>overlaps(p.equipMask,mask)), old=overlap[0];
       if (old && !(i.itemType===4 && mask!==cloak && overlap.length===1 &&
           slot(old.equipMask)===slot(mask) && old.validLocations===old.equipMask && old.itemType===4 &&
           known.get(old.guid)?.spells===0 && !known.get(old.guid).armor &&
           room?.main?.free>=1 && !(m.cooldown.headChange>now))) continue;
-      best={kind:"equip",item:i.guid,wcid:i.wcid,key,mask,upgrade:true,value,before:0,
+      best=study ? a : {kind:"equip",item:i.guid,wcid:i.wcid,key,mask,upgrade:true,value,before:0,
         ...(old && {replace:{item:old.guid,wcid:old.wcid,mask:old.equipMask}})};
       break;
     }
   }
   return best;
+}
+
+// Only train for an actual spell on a worn piece or a usable layer with
+// room to wear it. Re-evaluate after every purchase and equipment change.
+function enchanted(i,known,c) {
+  const a=known.get(i.guid), guide=c.research?.trade;
+  return i.equipMask && i.equipMask===i.validLocations && (i.equipMask & (BODY|SHIELD|HAND)) &&
+    a?.name===i.name && a.wcid===i.wcid && a.validLocations===i.validLocations &&
+    meets(a.requirements,c.stats) && usable(a,c.stats) &&
+    a.book?.some(id=>guide?.wearable?.[id] || guide?.enchantment?.[id]) ? a : null;
+}
+
+export function gearRank(items,known,c,room) {
+  const {memory:m,stats,now,health}=c, lore=stats.skills?.[14],key="skills:14";
+  if (!m.meleeBuild || !(lore?.training>=2 && Number.isInteger(lore.ranks) && lore.current>=15 &&
+      Number.isSafeInteger(lore.nextCost) && lore.nextCost>0 && lore.nextCost<=stats.unspentXp &&
+      lore.nextCost<=stats.skills?.[32]?.nextCost && m.auraAt<=now && m.auraAt!=null &&
+      c.life?.conversion?.training>=2 && c.kitUses>=6 && health?.pressure<=.3 && health.deficit<3 &&
+      health.load?.percent<=100) || health.vitae || m.fatigue || m.withdrawing || m.magicSwap ||
+      m.headChange || m.cooldown[key]>now || m.gearAfter>now || m.creditAfter>now) return;
+  let target=accessories(items,known,c,room,true);
+  for (const i of items) {
+    const a=enchanted(i,known,c);
+    if (a && a.difficulty>lore.current && (!target || a.difficulty<target.difficulty)) target=a;
+  }
+  if (target) return {key,group:"skills",id:14,before:lore.ranks,cost:lore.nextCost,
+    unlock:target.wcid,difficulty:target.difficulty};
+}
+
+// ACE activates item spells on equip. A new Lore rank alone leaves a
+// previously blocked item dormant. Only retry the same observed piece
+// once, using the ordinary remove, wear and restore transaction.
+function awaken(items,known,c,room) {
+  const {memory:m,stats,now}=c;
+  if (!m.dormant || !(room?.main?.free>=1) || m.cooldown.headChange>now ||
+      m.creditAfter>now || c.health?.vitae || c.bot.combat?.locked) return;
+  for (const i of items) {
+    if (m.dormant[i.guid]!==i.wcid) continue;
+    const a=enchanted(i,known,c);
+    if (!a || !(stats.skills?.[14]?.current>=a.difficulty)) continue;
+    if (c.bot.host.TryGetSelfEnchantments?.()?.some(e=>e.casterGuid===i.guid && a.book.includes(e.spellId))) {
+      delete m.dormant[i.guid];
+      continue;
+    }
+    const piece={item:i.guid,wcid:i.wcid,mask:i.equipMask};
+    return {...piece,kind:"equip",awaken:true,replace:piece};
+  }
 }
 
 export function loreOrder(stats, memory) {
@@ -328,6 +384,16 @@ export function outfit(c) {
         c.emit("appraisal", row);
       } else if (!request && !(asked.get(item.guid) > c.now)) request = item;
     }
+    const m=c.memory;
+    if (c.research?.trade && m.meleeBuild && !m.pending && !m.headChange && !m.magicSwap &&
+        !c.health?.vitae && c.stats.skills?.[14]?.current>=15) {
+      for (const id of Object.keys(m.dormant || {}))
+        if (!list.some(i=>i.equipMask && i.guid===+id && i.wcid===m.dormant[id])) delete m.dormant[id];
+      for (const i of list) {
+        const a=enchanted(i,known,c);
+        if (a && a.difficulty>c.stats.skills[14].current) (m.dormant ??= {})[i.guid]=i.wcid;
+      }
+    }
     const charm = list.find(trinket);
     if (c.memory.restoreCharm && c.memory.restoreCharm !== charm?.guid &&
         since + 10000 < c.now && !c.memory.pending) delete c.memory.restoreCharm;
@@ -381,7 +447,7 @@ export function outfit(c) {
       }
       if (this.ready()) {
         const result = upgrade(items, known, c.stats, m, room, !!c.research) ||
-          accessories(items,known,c,room);
+          accessories(items,known,c,room) || awaken(items,known,c,room);
         if (!result?.replace) return result;
         if (!host.UnwieldItem || host.snap.busy || host.snap.castBusy ||
             c.bot.combat?.underAttack?.() || m.withdrawing || m.fatigue || m.magicSwap) return;

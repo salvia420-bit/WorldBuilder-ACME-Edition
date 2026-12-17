@@ -16,7 +16,7 @@ import { trace } from "./trail.js";
 import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
 import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, shopArrival, protectSupplyRoom, returningStall, stallHeading, townCounters } from "./resupply.js";
-import { outfit, loreOrder } from "./outfit.js";
+import { outfit, loreOrder, gearRank } from "./outfit.js";
 import { expedition, isProof } from "./expedition.js";
 import { fieldGoals, supplyKey, trinket } from "./fieldwork.js";
 import { nestGoals, noteNest } from "./nest.js";
@@ -1509,6 +1509,8 @@ export function drive(c) {
         support : magicRank(c) || support || rationRank(c,items,h.TryGetPackRoomCached?.());
       if (rank?.saving) return;
       if (rank) return rank;
+      const lore=clothes.ready() && gearRank(items,clothes.known,c,h.TryGetPackRoomCached?.());
+      if (lore) return lore;
     }
     const shield = items.find(i => i.equipMask === 0x200000);
     const known = shield && clothes.known.get(shield.guid);
