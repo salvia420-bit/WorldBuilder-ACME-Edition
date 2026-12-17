@@ -20,7 +20,7 @@ function activity(sample,phase,casting,resting) {
   if (phase==="return") return "Return";
   if (safeKey(sample.goal) || phase==="shop") return "Trade";
   if (phase==="inside") return "Explore inside";
-  if (phase==="travel" || phase==="transit" || phase==="hub") return "Travel";
+  if (["travel","transit","hub","home","approach","prepare","linked"].includes(phase)) return "Travel";
   return "Explore";
 }
 
@@ -35,7 +35,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
   const trips=[], attempts=[], segments=[], moves=[], choices=[], builds=[], receipts=[];
   let valid=false, session, build, mode, epoch, time, seq=0, at, state={}, sample={}, here;
   let trip, phase, casting, resting, level, visit, progress=0, near=0, lastSample, disconnected;
-  let active=0, lastReview, recovery, withdrawal, magic, route;
+  let active=0, lastReview, recovery, withdrawal, magic, route, shopRest;
   const pending=[], crossing=new Set(), trophies=new Map();
   const stamp=()=>({pilot,session,seq,build,epoch,mode,source});
   const identity=()=>[pilot,session,seq].join("/");
@@ -50,7 +50,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     const partial=incomplete.has(reason);
     Object.assign(trip,{reason,partial,end:at,time,after:state,...extra});
     if (trip.ms || trip.route || trip.xp || trip.deaths || trip.near) trips.push(trip);
-    trip=phase=route=recovery=withdrawal=undefined;
+    trip=phase=route=recovery=withdrawal=shopRest=undefined;
   }
   function advance(next) {
     if (!Number.isFinite(next) || next<0) return;
@@ -62,7 +62,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       if (detail) {
         const prev=segments.at(-1);
         if (prev && prev.trip===t.id && prev.kind===kind && prev.area===here && prev.time===time) prev.ms+=ms;
-        else segments.push({pilot,trip:t.id,area:here,kind,time,at,ms});
+        else segments.push({pilot,session,trip:t.id,area:here,kind,time,at,ms,level:state.level});
       }
       active+=ms;
       t.ms+=ms;
@@ -85,6 +85,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       attempts.push(record);
       pending.push(record);
     }
+    if (a.action==="door" && ok===false) crossing.delete(a.target);
     if (!ok) return;
     const t=current();
     if (a.action==="door" && !crossing.has(a.target)) {
@@ -122,6 +123,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       t.planSeq=seq;
     }
     t.route=route=key;
+    if (e.gate) t.entrance=area(e.gate);
     t.via=via || t.via;
     t.name=e.name || e.destination || t.name;
     t.connecting=false;
@@ -218,6 +220,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     if (type==="dungeon-review") lastReview=e;
     if ((detail || onChoice) && ["route-choice","field-transit-plan","journey","dungeon-plan","decision"].includes(type))
       logChoice(type,e);
+    if (type==="shop-rest") shopRest={at,scroll:e.scroll};
     if (type==="field-transit-plan") {
       const key=keyOf(e);
       if (e.creature || e.dungeon) {
@@ -229,7 +232,8 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
         t.preparing=key;
         t.shopTown=e.viaTown;
         t.scroll=e.scroll;
-        t.prepareAt=at;
+        t.prepareAt=e.scroll && e.scroll===shopRest?.scroll && at-shopRest.at<=170000 ? shopRest.at : at;
+        t.shopDepart=at;
         phase="travel";
       }
     }
@@ -334,6 +338,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     }
     if (type==="death") {
       current().deaths++;
+      trip.lossArea=here;
       finish("death");
       visit=casting=resting=magic=undefined;
       disconnected=true;

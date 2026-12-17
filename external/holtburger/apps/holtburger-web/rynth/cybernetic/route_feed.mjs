@@ -11,7 +11,7 @@ import { comparable, edgeWeight, publicTrip, rate, repeatedRoutes, reviewMs } fr
 const kinds=`run session end disconnect controller-build sample decision outcome death arrival xp combat-yield
   field-transit-plan field-transit-result field-transit-phase dungeon-plan dungeon-review dungeon-phase
   dungeon-result journey journey-arrival journey-result route-choice item-magic aura-plan aura-result aura-restore
-  issue confirmed unconfirmed interrupted shop-quote door-state door-appraisal door-blocked door-crossed
+  issue confirmed unconfirmed interrupted shop-quote shop-reroute door-state door-appraisal door-blocked door-crossed
   trophy-pickup trophy-result contract-accepted contract-completed task-count retreat retreat-end fatigue
   fatigue-end rest-result stamina-rest dungeon-rest dungeon-recovery journey-rest journey-resume
   shop-rest journey-prepare field-transit-rest`.split(/\s+/);
@@ -110,8 +110,23 @@ export function routeSnapshot(journals,pilot,{time=Date.now(),epoch,here,at,stat
       add(trips,j.open.route,publicTrip(j.open,index));
     for (const a of j.attempts) {
       if (!available(a) || !publicActions.has(a.action) || !a.target || !a.origin) continue;
-      if (name===pilot && a.action==="approach" && !a.ok &&
-          ["blocked","timeout","unreachable"].includes(a.result)) blocked.set(a.target,a);
+      if (a.action==="approach") {
+        const failed=a.ok===false && ["blocked","timeout","unreachable"].includes(a.result);
+        if (name===pilot && failed) blocked.set(a.target,a);
+        // Share evidence about the physical entrance across levels,
+        // never another character's inventory, prices or cooldown.
+        if (a.entrance && (a.inside || failed && a.close) && time-a.time<=21600000 &&
+            a.epoch===epoch && /^shop:\d+:\d+$/.test(a.target)) {
+          const site=counters[a.target] ??= {sales:0,sold:0,purchases:0,stock:{}};
+          const sides=site.sides ??= {};
+          const row=sides[a.entrance] ??= {resolved:0,successes:0,lastSuccess:0,lastFailure:0};
+          row.resolved++;
+          if (a.inside) {
+            row.successes++;
+            row.lastSuccess=Math.max(a.time,row.lastSuccess);
+          } else row.lastFailure=Math.max(a.time,row.lastFailure);
+        }
+      }
       if (a.action==="door" && !a.verifiedSide) continue;
       if (a.action==="portal" && a.ok!==true && !a.placement) continue;
       if (["buy","sell","quote"].includes(a.action)) {
@@ -160,7 +175,8 @@ export function routeSnapshot(journals,pilot,{time=Date.now(),epoch,here,at,stat
     const discount=failures.filter(r=>epoch && epoch!==r.epoch).reduce((ms,a)=>ms+.75*a.ms,0);
     const effectiveMs=e.successes ? (e.elapsed-discount)/e.successes : null;
     edges[key]={attempts:e.attempts,resolved:e.resolved,successes:e.successes,pilots:e.pilots,
-      lastSuccess:e.lastSuccess,costMs:effectiveMs,rawCostMs:e.costMs,medianMs:e.medianMs};
+      lastSuccess:e.lastSuccess,costMs:effectiveMs,rawCostMs:e.costMs,medianMs:e.medianMs,
+      failedMs:failures.reduce((ms,a)=>ms+a.ms,0)-discount};
   }
   const window=self.receipts.filter(r=>r.time<time && r.at<=at && at-r.at<windowMs);
   const recent=window.filter(r=>r.near).length, elapsed=Math.min(windowMs,self.active);

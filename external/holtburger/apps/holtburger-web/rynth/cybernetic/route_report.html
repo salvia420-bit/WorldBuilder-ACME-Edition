@@ -1,0 +1,489 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>Holtburger · Hunt quality</title>
+<style>
+:root{color-scheme:dark;--bg:#101719;--card:#172124;--ink:#f3f3eb;--hint:#a3b3b8;--line:#304145;--acc:#8de2c4;--amber:#efbd77;--bad:#f49886;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.48 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main,header{width:min(1440px,94%);margin:auto}
+header,.bar,.nav,.row,.hero,.badge,.controls,.key{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+header,.bar,.hero{justify-content:space-between}
+header{border-bottom:1px solid var(--line);padding:17px 0}
+header strong{font-weight:720;letter-spacing:-.4px;font-size:16px}
+a{color:var(--hint);text-decoration:none}
+a:hover{color:var(--acc)}
+.nav{gap:22px;font-size:13px}
+.badge{font-size:12px;color:var(--acc);letter-spacing:.5px}
+.badge svg{width:32px;height:32px}
+.hero{margin:26px 0 20px;gap:22px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(30px,3vw,45px);line-height:1.24;letter-spacing:-1.5px;font-weight:670}
+h2{font-size:19px;letter-spacing:-.45px;font-weight:650}
+h3{font-size:15px;font-weight:610;margin-top:14px}
+p,.note,small{color:var(--hint);font-size:13px}
+p{margin-top:6px}
+.eyebrow,label{color:var(--hint);text-transform:uppercase;font:11px/1.8 var(--mono);letter-spacing:1.35px}
+.eyebrow{color:var(--acc)}
+select,button{border-radius:7px;background:#1c292d;color:var(--ink);border:1px solid #415459;font:inherit;padding:8px 12px;cursor:pointer}
+select{max-width:100%;display:block;margin-top:3px;letter-spacing:normal;font:13px system-ui,sans-serif;text-transform:none}
+button:hover,select:hover,button.selected{border-color:var(--acc);color:var(--acc)}
+button:focus-visible,a:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--amber);outline-offset:3px}
+.controls{gap:18px}
+section,.panel{background:var(--card);border:1px solid #2a393d;border-radius:13px;padding:20px 22px;min-width:0;scroll-margin-top:20px}
+section,.grid{margin-bottom:16px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.split{grid-template-columns:minmax(0,1.85fr) minmax(300px,1fr)}
+.kpis{grid-template-columns:1.4fr repeat(4,1fr);gap:12px}
+.kpi{background:#172224;border-radius:10px;padding:17px 19px 15px;outline:1px solid #2a393d}
+.kpi:first-child{background:#18312e;outline-color:#346358}
+.kpi strong{display:block;font:600 clamp(24px,2.25vw,36px)/1.6 var(--mono);letter-spacing:-1.3px}
+.kpi:first-child strong,.positive{color:var(--acc)}
+.warning{color:var(--amber)}
+.bad{color:var(--bad)}
+.kpi small{font-size:12px}
+.wrap{overflow-x:auto;max-width:100%;scrollbar-width:thin}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font:13px/1.5 var(--mono);margin:12px 0 4px;text-align:right}
+td,th{padding:9px 11px;border-bottom:1px solid var(--line)}
+th{font:500 12px/1.35 system-ui,sans-serif;color:var(--hint)}
+tr:last-child td{border-bottom:0}
+td:first-child,th:first-child,.left{text-align:left}
+td:first-child{font:530 13px/1.5 system-ui,sans-serif}
+tr.total td{background:#1b302e;color:var(--acc);font-weight:650}
+tr:hover td{background:#253539}
+td small{font:11px system-ui,sans-serif}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px}
+.key{gap:14px;color:var(--hint);font-size:12px}
+svg.chart{display:block;width:100%;height:auto;font:11px var(--mono);overflow:visible}
+svg text{fill:var(--hint);pointer-events:none}
+svg .bright{fill:var(--ink)}
+svg .death,svg .failed{fill:var(--bad);font-size:17px;font-weight:bold;stroke:#132224;stroke-width:2;paint-order:stroke}
+svg .failed{fill:var(--amber)}
+#time rect[data-w],#map rect[data-cell]{cursor:pointer}
+#time rect[data-w]:hover{fill:#92dbc91a}
+#map rect[data-cell]:hover{stroke:var(--ink);stroke-width:1.8px}
+#map{padding:8px 6px 0}
+#time{padding:6px 4px 0}
+#flow{min-width:750px}
+#flow path{cursor:crosshair}
+#flow path:hover{opacity:.93}
+#floors td:not(:first-child){text-align:center;border:3px solid var(--card)}
+.tight{margin:0;white-space:normal}
+.tight td{padding:7px;text-align:right}
+.tight td:first-child{text-align:left}
+.side{max-height:425px;overflow:auto}
+.slim{padding:5px 10px;font-size:12px}
+.caption{font:12px var(--mono);color:var(--hint);padding:9px 0 2px}
+.legend{height:9px;width:104px;display:inline-block;border-radius:3px;background:linear-gradient(to right,#34464f,#1d756b,#96f1c6)}
+.statline{display:flex;justify-content:space-between;gap:16px;align-items:baseline;padding:11px 0;border-bottom:1px solid var(--line)}
+.statline strong{font:600 17px var(--mono)}
+.statline:last-child{border:0}
+.notice{font-size:13px;padding:12px 14px;border-radius:7px;background:#1e3034;margin:12px 0 0;color:#c5d5da}
+.notice b{color:var(--ink)}
+details{margin-top:13px}
+summary{cursor:pointer;color:var(--acc);font-weight:500}
+details .wrap{max-height:460px}
+details th{position:sticky;top:0;background:#172124}
+hr{border:0;border-top:1px solid var(--line);margin:19px 0}
+footer{padding:8px 0 36px;color:var(--hint);font-size:12px}
+#tip{position:fixed;z-index:10;background:#070e11f5;border-radius:7px;border:1px solid #4b6469;max-width:min(350px,92vw);padding:10px 12px;font-size:12px;line-height:1.65;pointer-events:none;white-space:pre-line;box-shadow:0 6px 20px #0003}
+@media(max-width:960px){.grid{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(3,1fr)}.kpi:first-child{grid-column:span 2}.hero{gap:14px}.side{max-height:330px}}
+@media(max-width:600px){header{gap:12px}.nav{font-size:12px;gap:13px}main,header{width:94%}.kpis{grid-template-columns:1fr 1fr}.kpi{padding:13px}.kpi small{font-size:11px}section,.panel{padding:15px 12px}.controls{gap:10px}.eyebrow,label{font-size:10px}.controls label{max-width:100%}td,th{padding:8px}.hero{margin-top:18px}h2{font-size:17px}select{padding:8px;font-size:12px}}
+@media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+</style>
+<header>
+<div class="badge"><svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="14" stroke="currentColor" fill="none"/><path d="M18 0v7M18 29v7M0 18h7M29 18h7" stroke="currentColor"/><path d="M11 26 15 14 26 9 21 21Z" fill="currentColor"/><circle cx="18" cy="18" r="2" fill="#122526"/></svg><strong>Holtburger</strong> / ROUTE REVIEW</div>
+<nav class="nav"><a href="#activity">Time</a><a href="#geography">Map</a><a href="#movements">Trips</a><a href="#choices">Decisions</a><a href="#advice">Jev</a></nav>
+</header>
+<main>
+<div class="hero">
+<div><div id="dates" class="eyebrow"></div><h1>Hunt quality</h1><p>Near-level fights per active minute include time spent travelling, trading and recovering.</p></div>
+<div class="controls"><label>Pilot<select id="pilot"></select></label><label>25-minute window · UTC<select id="period"></select></label></div>
+</div>
+<div id="kpis" class="grid kpis"></div>
+<section id="activity">
+<div class="bar"><h2>Encounter rate over time</h2><div id="keys" class="key"></div></div>
+<div class="wrap"><div id="time"></div></div>
+<div class="bar"><p id="hint">Select a column to inspect that window. The strips below the lines show active coverage.</p><button id="reset" class="slim">All windows</button></div>
+<div id="pilotTable"></div>
+<details><summary>Build changes and observation coverage</summary><div id="changes"></div></details>
+</section>
+<section id="geography">
+<div class="bar"><div><h2>Where fights pay off</h2><p id="mapNote"></p></div>
+<div class="controls"><label>Place<select id="layer"><option value="field">Surface</option><option value="inside">Interiors</option></select></label><label>Character level<select id="band"></select></label><button class="slim" id="zoom">Full map</button></div></div>
+<div class="grid split" style="margin:14px 0 0"><div><div id="map"></div><div class="bar"><div class="key">0 <span class="legend"></span> 1+ near/min <span class="bad">× Death</span><span class="warning">◇ Failed entrance</span></div><span id="mapSize" class="caption"></span></div></div>
+<div><div class="bar"><h3>Observed areas</h3><label>Sort<select id="sort"><option value="near">Near fights</option><option value="ms">Time spent</option><option value="rate">Rate</option><option value="failed">Failures</option></select></label></div>
+<div id="areas" class="side"></div></div></div>
+</section>
+<section id="movements"><div class="bar"><h2>Where the active minutes went</h2><div id="flowtotal" class="caption"></div></div>
+<p>Ribbon width represents pilot-minutes. Each segment has one activity and one trip outcome at the report cutoff.</p>
+<div class="wrap"><div id="flow"></div></div>
+<details><summary>Minutes by origin, activity and outcome</summary><div id="flowTable"></div></details>
+</section>
+<div class="eyebrow">Whole report · all pilots</div>
+<section id="choices"><div class="bar"><h2>Decisions and rollout</h2><div id="decisionCount" class="caption"></div></div>
+<p>A suggestion only changes the controller in its selected trial mode. Unchosen outcomes remain unknown.</p>
+<div id="gate"></div><div id="decisions"></div>
+<details><summary>Why the choices differed</summary><div id="diff"></div></details>
+<details><summary>Most recent retained choices</summary><div id="retained"></div></details>
+</section>
+<section><div class="bar"><h2>Travel and preparation</h2><label>Action<select id="edgeFilter"></select></label></div>
+<p>Trip rates include failed approaches. The cost per success includes all resolved retries. Open attempts have no outcome.</p>
+<div id="trips"></div><div id="edges"></div><div id="cases"></div>
+</section>
+<section id="advice"><h2>Jev review</h2><p>Forecasts cover the next three minutes. The local baseline uses only earlier observations. Lower Brier scores indicate better probability forecasts.</p>
+<div id="jev"></div></section>
+<footer id="foot"></footer>
+</main>
+<div id="tip" role="tooltip" hidden></div>
+<script id="data" type="application/json"><!--DATA--></script>
+<script>
+"use strict";
+const D=JSON.parse(document.getElementById("data").textContent), all=D.windows;
+const $=id=>document.getElementById(id), put=(id,html)=>$(id).innerHTML=html;
+const esc=x=>String(x??"—").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const num=(x,d=0)=>Number.isFinite(x)?x.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d}):"—";
+const div=(a,b)=>b>0?a/b:null, pct=(a,b=1)=>num(a==null||!b?null:100*a/b,1)+(a!=null&&b?"%":"");
+const time=x=>new Date(x).toISOString().slice(11,16), stamp=x=>new Date(x).toISOString().slice(5,16).replace("T"," ");
+const sum=(rows,k)=>rows.reduce((s,r)=>s+(+r[k]||0),0), minute=x=>num(x/60,1);
+const one=(id,options)=>put(id,options.map(([k,v])=>'<option value="'+esc(k)+'">'+esc(v)+'</option>').join(""));
+const name=n=>n.split("-")[0][0].toUpperCase()+n.split("-")[0].slice(1);
+const palette=["#85dec4","#f6c078","#b3afff","#79c8f7","#f99eaf","#dbdb87"];
+const color=n=>n==="all"?"#f3f3eb":palette[D.names.indexOf(n)%palette.length];
+const table=(heads,rows,classes="")=>'<div class="wrap"><table class="'+classes+'"><thead><tr>'+heads.map(h=>"<th>"+esc(h)+"</th>").join("")+"</tr></thead><tbody>"+rows.join("")+"</tbody></table></div>";
+const tr=(cells,c="")=>'<tr class="'+c+'">'+cells.map(x=>"<td>"+x+"</td>").join("")+"</tr>";
+const none=text=>'<p class="notice">'+esc(text)+'</p>';
+const detail=(label,body,open=false)=>'<details '+(open?"open":"")+'><summary>'+esc(label)+'</summary>'+body+'</details>';
+const tag=(n)=>'<span class="dot" style="background:'+color(n)+'"></span>'+esc(n==="all"?"Pooled":name(n));
+const active=()=>+$("period").value<0?all:[all[+$("period").value]];
+const selected=()=>$("pilot").value==="all"?D.names:[$("pilot").value];
+const projected=()=>active().flatMap(w=>selected().map(n=>w.routes[n]));
+function summary(names,series=active()){
+ const rows=series.flatMap(w=>names.map(n=>w.campaigns[n]));
+ const r=Object.fromEntries(["near","matched","unmatched","xp","death","playedSec","staminaObservedSec","burdenObservedSec","overCapacitySec","exhaustedSec","doorRequests","doorCrossings","below60","above120"].map(k=>[k,sum(rows,k)]));
+ return {...r,rate:div(60*r.near,r.playedSec),xpRate:div(60*r.xp,r.playedSec),coverage:div(r.playedSec,1500*rows.length)};
+}
+function totals(){
+ const r=summary(selected()), kpi=(k,v,n)=>'<div class="kpi"><div class="eyebrow">'+k+'</div><strong>'+v+'</strong><small>'+n+'</small></div>';
+ put("kpis",kpi("Fights near level / min",num(r.rate,3),num(r.near)+" fights · "+minute(r.playedSec)+" min")+
+ kpi("Near-level share",pct(r.near,r.matched),num(r.matched)+" matched · "+num(r.unmatched)+" unknown")+
+ kpi("XP / minute",num(r.xpRate),num(r.xp)+" total XP")+
+ kpi("Deaths",num(r.death),num(r.exhaustedSec,1)+" s at zero stamina")+
+ kpi("Over 100% load",num(r.overCapacitySec,1)+" s",pct(r.coverage)+" active coverage"));
+ let rows=[...D.names,"all"].map(n=>{
+  const r=summary(n==="all"?D.names:[n]);
+  return tr([tag(n),num(r.rate,3),num(r.near)+" / "+num(r.matched),pct(r.near,r.matched),num(r.unmatched),num(r.xpRate),num(r.death),minute(r.playedSec),num(r.exhaustedSec,1)+" / "+num(r.staminaObservedSec,1),num(r.overCapacitySec,1)+" / "+num(r.burdenObservedSec,1)],n==="all"?"total":"");
+ });
+ put("pilotTable",table(["Pilot","Near/min","Near / matched","Share","Unknown","XP/min","Deaths","Minutes","Zero / observed s","Over / observed s"],rows));
+}
+
+const svg=(w,h,label,markup)=>'<svg class="chart" role="img" aria-label="'+esc(label)+'" viewBox="0 0 '+w+" "+h+'">'+markup+'</svg>';
+const text=(x,y,value,anchor="start",cl="")=>'<text x="'+x+'" y="'+y+'" class="'+cl+'" text-anchor="'+anchor+'">'+esc(value)+'</text>';
+function rect(x,y,w,h,c,attrs=""){
+ return '<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" fill="'+c+'" '+attrs+'/>';
+}
+const tip=s=>' data-tip="'+esc(s)+'"';
+function lineChart(){
+ const ids=selected(),names=ids.length>1?[...ids,"all"]:ids;
+ put("keys",names.map(n=>"<span>"+tag(n)+"</span>").join("")+'<span>┆ Build change</span>');
+ const w=Math.min(1160,Math.max(280,$("time").clientWidth-8)),L=48,R=w-20,W=R-L;
+ const H=165,T=22,B=T+H,step=W/all.length,cx=i=>L+step*(i+.5);
+ const labelEvery=Math.max(1,Math.ceil(51/step));
+ const series=names.map(n=>({n,data:all.map(a=>summary(n==="all"?ids:[n],[a]))}));
+ const hi=Math.ceil(Math.max(.6,...series.flatMap(s=>s.data.map(x=>x.rate||0)))*5)/5;
+ const y=v=>B-H*v/hi,strip=12,head=B+43;
+ let html="";
+ for(let i=0;i<=4;i++){
+  const v=i*hi/4;
+  html+=rect(L,y(v),W,1,"#314346")+text(L-10,y(v)+4,num(v,2),"end");
+ }
+ const builds=[];
+ for(let i=0;i<all.length;i++){
+  const a=all[i],left=L+step*i;
+  if(i===+$("period").value)html+=rect(left,T,step,H,"#83c3bd15");
+  const deploy=[];
+  ids.forEach((n,j)=>{
+   const r=a.routes[n],cov=summary([n],[a]).coverage;
+   html+=rect(left+1,head+j*strip,Math.max(1,step-2),8,"#314246");
+   if(cov>0)html+=rect(left+1,head+j*strip,Math.max(1,step-2)*Math.min(cov,1),8,color(n),"opacity='.72'");
+   if(!i)html+=text(L-8,head+j*strip+8,name(n).slice(0,6),"end");
+   for(const b of r.builds){
+    if(i && b.time<=Date.parse(a.start))continue;
+    const tx=L+W*(b.time-D.start)/(D.end-D.start);
+    if(tx>=L && tx<R)deploy.push(tx);
+    builds.push(tr([tag(n),stamp(b.time),esc(b.build),esc(b.mode),esc(b.epoch)]));
+   }
+  });
+  let last=-10;
+  for(const x of deploy.sort((a,b)=>a-b)){
+   if(x-last<6)continue;
+   html+='<path d="M'+x+' '+(T-6)+'v'+(H+6)+'" stroke="#9daeb4" stroke-dasharray="3 5" opacity=".55"/>';
+   last=x;
+  }
+  if((all.length-1-i)%labelEvery===0)html+=text(cx(i),B+20,time(a.end),"middle");
+ }
+ for(const {n,data} of series){
+  const pool=n==="all";
+  let path="",nodes="";
+  for(let i=0;i<data.length;i++){
+   const r=data[i];
+   if(r.rate==null)continue;
+   const x=cx(i),yy=y(r.rate);
+   path+=(data[i-1]?.rate!=null?"L":"M")+x+" "+yy;
+   nodes+='<circle cx="'+x+'" cy="'+yy+'" fill="'+color(n)+'" stroke="#162224" stroke-width="1.6" r="'+(pool?4.6:3.7)+'"/>';
+  }
+  html+='<path d="'+path+'" stroke="'+color(n)+'" stroke-width="'+(pool?2.8:2)+'" fill="none" />'+nodes;
+ }
+ const ht=head+ids.length*strip+7;
+ for(let i=0;i<all.length;i++){
+  const note=stamp(all[i].start)+" – "+time(all[i].end)+" UTC\n"+series.map(s=>{
+   const r=s.data[i],n=s.n;
+   return (n==="all"?"Pooled":name(n))+" · "+num(r.rate,3)+" near/min · "+pct(r.coverage)+" active"+(n==="all"?"":" · "+all[i].routes[n].mode);
+  }).join("\n");
+  html+=rect(L+step*i,T,step,ht-T,"transparent",'data-w="'+i+'"'+tip(note));
+ }
+ put("time",svg(w,ht,"Near-level fights per active minute and active coverage",html));
+ put("changes",table(["Pilot","UTC","Build","Mode","Routing epoch"],builds)+
+  table(["Ending UTC","Pilot","Active","Stamina observed","Load observed","Deaths","Unmatched","Mode","Actions"],
+  all.flatMap(a=>ids.map(n=>{
+   const r=a.campaigns[n],s=a.routes[n];
+   return tr([stamp(a.end),tag(n),pct(r.playedSec,1500),pct(r.staminaObservedSec,r.playedSec),pct(r.burdenObservedSec,r.playedSec),r.death,r.unmatched,esc(s.mode),s.applied]);
+  }))));
+}
+const numbers=["ms","visits","near","matched","unknown","deaths","failed"];
+function bin(dest,k,v,seed){
+ if(!dest.has(k))dest.set(k,{...seed,...Object.fromEntries(numbers.map(k=>[k,0]))});
+ const row=dest.get(k);
+ for(const key of numbers)row[key]+=v[key]||0;
+ row.rate=div(60000*row.near,row.ms);
+ return row;
+}
+function shade(r){
+ const v=Math.sqrt(Math.min(1,r.rate||0));
+ const low=[52,70,79],high=[141,233,194];
+ return "rgb("+low.map((k,i)=>Math.round(k+(high[i]-k)*v)).join(",")+")";
+}
+const areaTip=r=>r.name+"\n"+num(r.rate,3)+" near/min · "+r.near+" of "+r.matched+" matched\n"+minute(r.ms/1000)+" min · "+r.visits+" visits · "+r.deaths+" deaths · "+r.failed+" failed entrances";
+let zoom=null,tiles=[];
+function drawMap(){
+ const layer=$("layer").value;
+ const data=new Map(),band=+$("band").value;
+ for(const r of projected().flatMap(s=>s.cells))if(r.key.startsWith(layer+":")&&(!band||r.band===band))
+  bin(data,r.key,r,{key:r.key,name:r.name,x:r.x,y:r.y});
+ let cells=[...data.values()];
+ const inside=layer==="inside";
+ $("zoom").disabled=inside||!zoom;
+ $("mapNote").textContent=inside?"Interiors are grouped by landblock and rounded elevation. Height is an estimate of floor, in metres.":
+ "North is up. Select a coloured square to zoom. Cells show near-level fights divided by active time in that area.";
+ if(!inside&&zoom)cells=cells.filter(c=>c.x>=zoom.x&&c.x<zoom.x+zoom.step&&c.y>=zoom.y&&c.y<zoom.y+zoom.step);
+ cells.sort((a,b)=>(b[$("sort").value]||0)-(a[$("sort").value]||0)||b.ms-a.ms);
+ put("areas",table(["Area","Visits","Near","Min","Rate","×","◇"],cells.map(c=>tr([esc(c.name),c.visits,c.near,minute(c.ms/1000),num(c.rate,2),c.deaths,c.failed])),"tight"));
+ if(!cells.length){
+  put("map",none("No recorded visits for this selection."));put("mapSize","");return;
+ }
+ if(inside){
+  const sites=new Map(),tiers=new Set();
+  for(const c of cells){
+   const [site,h]=c.key.split("@");
+   if(!sites.has(site))sites.set(site,new Map());
+   sites.get(site).set(h,c);tiers.add(h);
+  }
+  const heights=[...tiers].sort((a,b)=>Number(b)-Number(a));
+  const rows=[...sites.values()].map(cells=>tr([esc([...cells.values()][0].name.split(" · ")[0]),...heights.map(h=>{
+   const c=cells.get(h);
+   if(!c)return "";
+   return '<span style="display:block;min-width:62px;padding:9px;background:'+shade(c)+';color:'+(c.rate>.26?"#0d2725":"white")+'"'+tip(areaTip(c))+'>'+num(c.rate,2)+'</span>';
+  })]));
+  put("map",'<div class="side" id="floors">'+table(["Interior",...heights.map(h=>h+" m")],rows)+'</div>');
+  put("mapSize",sites.size+" interiors");
+  return;
+ }
+ const xvals=cells.map(c=>c.x),yvals=cells.map(c=>c.y),minX=Math.min(...xvals),maxX=Math.max(...xvals),minY=Math.min(...yvals),maxY=Math.max(...yvals);
+ const step=Math.max(1,Math.ceil((maxX-minX+1)/38),Math.ceil((maxY-minY+1)/21));
+ const width=760,height=427,scale=Math.min(694/(maxX-minX+step+1),360/(maxY-minY+step+1));
+ const left=53+(694-(maxX-minX+step)*scale)/2,base=378-(360-(maxY-minY+step)*scale)/2;
+ const bins=new Map();
+ for(const c of cells){
+  const x=minX+Math.floor((c.x-minX)/step)*step,y=minY+Math.floor((c.y-minY)/step)*step;
+  const row=bin(bins,x+","+y,c,{x,y,step,name:c.name});
+  if(step>1)row.name="Region near "+c.name;
+ }
+ const degree=(i,ns)=>{const n=i*.6-101.95;return num(Math.abs(n),1)+(ns?n>0?"N":"S":n>0?"E":"W");};
+ let html=rect(48,10,704,377,"#121c1f",'rx="6"');
+ for(let i=0;i<8;i++){
+  const x=66+96*i;
+  html+=rect(x,14,1,369,"#263439")+text(x,407,degree(minX+(x-left)/scale,false),"middle");
+ }
+ for(let i=0;i<6;i++){
+  const y=25+i*68;
+  html+=rect(48,y,704,1,"#263439")+text(42,y+4,degree(minY+(base-y)/scale,true),"end");
+ }
+ tiles=[...bins.values()];
+ tiles.forEach((r,i)=>{
+  const x=left+(r.x-minX)*scale,y=base-(r.y-minY+step)*scale;
+  const h=Math.max(2,step*scale-1);
+  html+=rect(x,y,h,h,shade(r),'rx="1" data-cell="'+i+'"'+tip(areaTip(r)));
+  if(r.deaths||r.failed)html+=text(x+h/2,y+h/2+5,r.deaths?"×":"◇","middle",r.deaths?"death":"failed");
+ });
+ put("map",svg(width,height,"Geographic heatmap of level-appropriate fights",html));
+ put("mapSize",num(step*144)+" m per square");
+}
+
+function flowChart(){
+ const paths=projected().flatMap(r=>r.flows);
+ const totals=new Map();
+ for(const r of paths)totals.set(r.path[0],(totals.get(r.path[0])||0)+r.ms);
+ const keep=[...totals].sort((a,b)=>b[1]-a[1]).slice(0,6).map(([k])=>k);
+ const reduced=new Map();
+ for(const {path:[a,b,c],ms} of paths){
+  const path=[keep.includes(a)?a:"Other origins",b,c],key=JSON.stringify(path);
+  if(!reduced.has(key))reduced.set(key,{path,ms:0});
+  reduced.get(key).ms+=ms;
+ }
+ const rows=[...reduced.values()].sort((a,b)=>b.ms-a.ms),ms=sum(rows,"ms");
+ put("flowtotal",num(ms/60000,2)+" active minutes");
+ put("flowTable",table(["Departure","Activity","Trip outcome","Minutes","Share"],rows.map(r=>tr([...r.path.map(esc),num(r.ms/60000,2),pct(r.ms,ms)]))));
+ if(!ms){put("flow",none("No active intervals."));return;}
+ const cols=[new Map(),new Map(),new Map()];
+ for(const r of rows)r.path.forEach((v,i)=>{
+  const col=cols[i];
+  if(!col.has(v))col.set(v,{label:v,ms:0});
+  col.get(v).ms+=r.ms;
+ });
+ const x=[158,561,958],bg=13,H=398,pad=25,offset=40;
+ const scale=(H-pad*(Math.max(...cols.map(c=>c.size))-1))/ms;
+ let nodes="",links="";
+ cols.forEach((group,i)=>{
+  const sorted=[...group.values()].sort((a,b)=>b.ms-a.ms);
+  let top=offset+(H-(ms*scale+pad*(group.size-1)))/2;
+  nodes+=text(x[i]+6,19,["DEPARTURE","ACTIVITY","OUTCOME"][i],"middle");
+  sorted.forEach((r,j)=>{
+   r.idx=j;
+   r.h=r.ms*scale;
+   r.start=top;
+   r.color=i===1?palette[j%palette.length]:i===0?"#618799":r.label==="Death"?"#f49886":r.label==="Near-level fight"?"#8de2c4":r.label==="Failed entry"?"#efbd77":"#8899a3";
+   const x0=x[i],y=top+r.h/2;
+   const label=r.label.length>22?r.label.slice(0,21)+"…":r.label;
+   nodes+=rect(x0,top,bg,Math.max(r.h,.9),r.color,tip(r.label+" · "+num(r.ms/60000,2)+" min"));
+   const tx=i===0?x0-8:i===1?x0-9:x0+bg+9,anchor=i===2?"start":"end";
+   if(i===1)nodes+=rect(tx-143,y-13,148,27,"#172124","rx='4' opacity='.91'");
+   nodes+=text(tx,y-2,label,anchor,"bright")+text(tx,y+11,num(r.ms/60000,1)+" min",anchor);
+   top+=r.h+pad;
+  });
+ });
+ for(let i=0;i<2;i++){
+  const list=new Map(),a=cols[i],b=cols[i+1];
+  for(const {path:p,ms} of rows){
+   const k=JSON.stringify(p.slice(i,i+2));
+   if(!list.has(k))list.set(k,{l:a.get(p[i]),r:b.get(p[i+1]),ms:0});
+   list.get(k).ms+=ms;
+  }
+  for(const v of a.values())v.pos=v.start;
+  for(const v of b.values())v.pos=v.start;
+  const pairs=[...list.values()].sort((a,b)=>a.l.idx-b.l.idx||a.r.idx-b.r.idx);
+  for(const {l,r,ms:part} of pairs){
+   const h=part*scale,x1=x[i]+bg,x2=x[i+1],m=(x1+x2)/2,u=l.pos,v=r.pos;
+   const d=["M",x1,u,"C",m,u,m,v,x2,v,"v",h,"C",m,v+h,m,u+h,x1,u+h,"Z"].join(" ");
+   const note=l.label+" → "+r.label+"\n"+num(part/60000,2)+" min · "+pct(part,ms);
+   links+='<path d="'+d+'" opacity=".36" fill="'+(i?l:r).color+'"'+tip(note)+'/>';
+   l.pos+=h;r.pos+=h;
+  }
+ }
+ put("flow",svg(1156,H+offset+19,"Sankey diagram of active pilot-minutes from origin through activity to outcome",links+nodes));
+}
+function choices(){
+ const c=D.comparisons;
+ put("decisionCount",num(sum(c.scopes,"n"))+" comparisons · "+sum(c.scopes,"disagreements")+" disagreements");
+ const rows=Object.entries(D.rollout).map(([n,r])=>tr([tag(n),esc(r.mode||"—"),esc(r.state),
+  (r.control?.windows??"—")+" / "+(r.trial?.windows??"—"),num(r.control?.rate,3),num(r.trial?.rate,3),num(r.trial?.applied),num(r.trial?.deaths)]));
+ put("gate",table(["Pilot","Scope","Status","Control / trial","Control rate","Trial rate","Changes","Deaths"],rows)+
+  none("Review requires a change and three comparable full windows in each mode on the same build. A higher rate with no rise in deaths per minute, exhaustion or overload qualifies for review. The graph never expands its own permissions."));
+ put("decisions",table(["Scope","Compared","Historic","Uncertain","Guarded","Disagreed","Changed","Discounted","No comparison"],c.scopes.map(r=>tr(
+  [esc(r.scope),r.n,r.legacy,r.uncertain,r.guarded,r.disagreements,r.changes,r.discounted,r.missing]))));
+ const explain=items=>items.length?table(["UTC","Pilot","Scope","Controller","Suggested","Choice in log","Reason","Guard","Changed"],
+  [...items].reverse().map(r=>tr([stamp(r.time),tag(r.pilot),esc(r.scope),esc(r.baseline)+(r.baselineVia?" via "+esc(r.baselineVia):""),
+   esc(r.suggested)+(r.suggestedVia?" via "+esc(r.suggestedVia):""),esc(r.actual)+(r.actualVia?" via "+esc(r.actualVia):""),esc(r.reason),esc(r.guard),r.applied?"Yes":"No"])))+
+  detail("Eligible alternatives and exclusions",table(["UTC","Pilot","Destination","Via","Resolved / attempted","Successes","Pilots","Near/min","Est. s","Offers","Excluded","Observed outcome"],
+  [...items].reverse().flatMap(r=>r.alternatives.map(a=>tr([stamp(r.time),tag(r.pilot),esc(a.name),esc(a.via),num(a.resolved)+" / "+num(a.attempts),num(a.successes),num(a.pilots),
+   num(a.rate,3),num(a.estimatedMs/1000),num(a.offers),esc(a.excluded),a.observed?a.observed.near!=null?a.observed.near+" near in "+num(a.observed.ms/60000,1)+" min":
+   a.observed.reached==null?"Pending":(a.observed.reached?"Reached · "+num(a.observed.sold)+" sold · "+num(a.observed.elixirs)+" elixirs":"Failed")+
+   " · "+num(a.observed.ms/1000,1)+" s":"Unknown"]))))):none("No choices in this group.");
+ put("diff",explain(c.exceptions));
+ put("retained",explain(c.examples));
+}
+function routes(){
+ const ready=b=>b.length?(+b[0]*5+1)+"–"+(+b[0]*5+5)+" · "+esc(b.slice(1).join(" ")):"—";
+ put("trips",detail("Trip estimates by origin and readiness",table(
+  ["Hunt","Via","From","Readiness","Resolved","Open","Pilots","Min","Near","Near/min","Deaths","Failed","Safe exits"],
+  D.trips.map(t=>tr([esc(t.name),esc(t.via),esc(t.from),ready(t.bands),t.resolved,t.partial,t.pilots,num(t.ms/60000,1),t.near,num(t.rate,3),t.deaths,t.failed,t.exits]))))+
+  '<p>Readiness shows level range, HP reserve, stamina reserve, overload, usable kit, elixir, magic and quest stage. A question mark means unavailable.</p>');
+ const filtered=D.edges.filter(e=>e.action===$("edgeFilter").value);
+ put("edges",detail("Directed attempts · "+filtered.length+" groups",table(
+  ["Action","From","To","Readiness","Success / resolved","Pending","Pilots","Median s","Cost/success s","Latest success","Results","Typical supply change"],
+  filtered.map(e=>tr([esc(e.action),esc(e.from),esc(e.to),ready(e.bands),e.successes+" / "+e.resolved,e.attempts-e.resolved,e.pilots,
+   e.medianMs==null?"—":num(e.medianMs/1000,1),e.costMs==null?"—":num(e.costMs/1000,1),e.lastSuccess?stamp(e.lastSuccess):"—",
+   esc(Object.entries(e.results).map(([k,v])=>v+" "+k).join(" · ")),esc(Object.entries(e.deltas).filter(([,v])=>v).map(([k,v])=>k+" "+(v>0?"+":"")+v).join(", ")||"—")]))),true));
+ const order=D.cases.filter(c=>c.scroll);
+ const bought=D.cases.flatMap(c=>c.counters.map(x=>tr([stamp(c.time),tag(c.pilot),esc(x.shop),x.sold,x.bought,x.kits,x.elixirs,x.potions,num(x.coins),num(x.before)+" → "+num(x.after)])));
+ put("cases",detail("Verified transactions and weapon preparation",table(["Trip UTC","Pilot","Counter","Sold","Bought","Kits","+65","+25","Net coin","Load %"],bought)+
+  table(["Trip UTC","Pilot","Apprentice","Learned","First aura (s)","Equipped","Next hunt","Near / matched","Combat XP"],
+  order.map(c=>tr([stamp(c.time),tag(c.pilot),esc(c.preparation),c.studied,num(c.firstAuraMs/1000,1),c.equipmentVerified?"Yes":"Unknown",
+   esc(c.hunt),num(c.afterNear)+" / "+num(c.afterMatched),num(c.afterCombatXp)])))+
+   '<p>Aura timing starts at preparation. Encounters follow the first confirmed aura in the same trip. Older sessions lack explicit equipment confirmation.</p>'));
+}
+
+function jev(){
+ const j=D.jev,b=j.budget;
+ const money=(v,d=3)=>"$"+num(+v,d);
+ const groups=[...D.names.map(n=>[tag(n),j.campaigns[n]]),["All live",j.live],["Uncertain routes",j.routes]];
+ const rows=groups.map(([name,g])=>tr([name,g.rows,g.scored,g.overlap,g.pending,g.censored,money(g.usd,5)]));
+ const scores=groups.slice(-2).flatMap(([name,g])=>["peer","risk","progress"].map(k=>{
+  const s=g[k];
+  return tr([name,esc(k),s.n,pct(s.accuracy),pct(s.baselineAccuracy),s.jevOnly,s.baselineOnly,s.probabilityN,num(s.brier,3),num(s.baselineBrier,3)]);
+ }));
+ put("jev",'<div class="notice"><b>'+money(b.confirmedLast24hUsd)+' confirmed</b> and '+money(b.reservedLast24hUsd)+' reserved of '+money(b.rollingDayLimit,2)+' in the trailing day. All-time spend is '+money(b.confirmedUsd)+' with '+b.unresolved+' unresolved reservations worth '+money(b.reservedUsd)+' under the '+money(b.totalLimit,2)+' cap. The last hour projects to '+money(b.lastHourExtrapolatedDailyUsd,2)+' per day.</div>'+
+  table(["Pilot","Live","Scorable","Overlapping","Pending","Censored","Live cost"],rows)+
+  table(["Subset","Forecast","Paired","Jev correct","Local correct","Jev alone","Local alone","Prob. pairs","Jev Brier","Local Brier"],scores)+
+  '<p>Scorable reviews have at least one paired label in a disjoint horizon per pilot. Uncertain routes use their own disjoint subset and cannot be added to all live reviews. The local forecast is binary. '+num(j.replay)+' replays and '+num(j.delayed)+' delayed replies are excluded. The budget covers all shared requests initiated through cutoff, using current ledger settlement.</p>');
+}
+function render(){
+ totals();lineChart();drawMap();flowChart();
+ const gaps=projected().filter(p=>!p.covered);
+ $("hint").textContent=gaps.length?gaps.length+" pilot intervals have incomplete route coverage. The monitor supplies the comparison rates.":
+ "Select a column to inspect that window. Coverage strips show active time. Every receipt and active interval reconciles to the monitor within rounding.";
+}
+one("pilot",[["all","All pilots"],...D.names.map(n=>[n,n])]);
+one("period",[[-1,"All "+all.length+" windows"],...all.map((w,i)=>[i,stamp(w.start)+" – "+time(w.end)])]);
+one("edgeFilter",[...new Set(["door",...D.edges.map(e=>e.action)])].map(k=>[k,k[0].toUpperCase()+k.slice(1)]));
+const levels=[...new Set(all.flatMap(a=>Object.values(a.routes).flatMap(r=>r.cells.map(c=>c.band))).filter(Boolean))].sort((a,b)=>a-b);
+one("band",[[0,"All levels"],...levels.map(l=>[l,l+" – "+(l+4)])]);
+$("dates").textContent=stamp(D.start)+" – "+stamp(D.end)+" UTC  /  "+all.length+" × 25 min";
+$("foot").textContent="Local journal snapshot · "+new Date(D.end).toISOString().slice(0,16).replace("T"," ")+" UTC · Near means 80–120% of pilot level at award. Counts and seconds are pooled before division. A dash marks unavailable evidence.";
+for(const id of ["pilot","period"])$(id).onchange=()=>{zoom=null;render();};
+for(const id of ["layer","band","sort"])$(id).onchange=()=>{zoom=null;drawMap();};
+$("edgeFilter").onchange=routes;
+$("reset").onclick=()=>{$("period").value="-1";zoom=null;render();};
+$("zoom").onclick=()=>{zoom=null;drawMap();};
+$("time").onclick=e=>{if(e.target.dataset.w!=null){$("period").value=e.target.dataset.w;zoom=null;render();}};
+$("map").onclick=e=>{if(e.target.dataset.cell!=null){const r=tiles[+e.target.dataset.cell];if(r.step>1){zoom=r;drawMap();}}};
+const box=$("tip");
+document.addEventListener("pointermove",e=>{
+ const v=e.target.closest("[data-tip]")?.dataset.tip;
+ box.hidden=!v;
+ if(v){
+  box.textContent=v;
+  box.style.left=Math.max(5,Math.min(innerWidth-box.offsetWidth-8,e.clientX+15))+"px";
+  box.style.top=Math.max(5,Math.min(innerHeight-box.offsetHeight-8,e.clientY+15))+"px";
+ }
+});
+document.addEventListener("scroll",()=>box.hidden=true);
+render();choices();routes();jev();
+let width=$("time").clientWidth;
+window.addEventListener("resize",()=>{
+ const current=$("time").clientWidth;
+ if(width!==current){width=current;lineChart();}
+});
+</script>
+</html>

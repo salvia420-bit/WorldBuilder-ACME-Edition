@@ -300,7 +300,8 @@ test("pool time once including failures, never count a pending trip or add timed
   assert.equal(assess().estimatedMs,230000);
 });
 
-import { buyerOrder, selectRoute } from "../rynth/cybernetic/route_policy.js";
+import { buyerEntrance, buyerOrder, selectRoute } from "../rynth/cybernetic/route_policy.js";
+import { shopSide } from "../rynth/cybernetic/route_graph.js";
 const home={objCellId:0x01010003,x:35,y:30,z:0};
 function planner() {
   const rows=[], g=graph();
@@ -360,6 +361,63 @@ test("the same vendor type at a different counter can accept the unsold armor",(
   assert.deepEqual(choose(),[a,b]);
   a.priority=260;
   assert.deepEqual(choose(),[a,b]);
+});
+
+test("counter reopens do not erase the cost of failed walks",()=>{
+  const {j,send}=replay();
+  const key="shop:718:123",objCellId=123;
+  for (const at of [100,5100]) {
+    send(at,"decision",{kind:"shop",key,objCellId,distance:24});
+    send(at+3000,"outcome",{key,outcome:"blocked"});
+  }
+  send(9000,"decision",{kind:"shop",key,objCellId,distance:1.8});
+  send(9500,"outcome",{key,outcome:"success"});
+  const snapshot=routeSnapshot(new Map([["a",j]]),"a",{time:1010000});
+  const edge=Object.values(snapshot.edges)[0];
+  assert.deepEqual([edge.resolved,edge.successes,edge.failedMs],[2,0,6000]);
+  const {c,g,rows}=planner();
+  c.routeMode="buyer";
+  g.edges=snapshot.edges;
+  g.counters={[key]:{sales:3,mask:4}};
+  const good={key:"shop:712:456",errand:"sell",priority:160,distance:33,offers:1};
+  const bad={...good,key,objCellId,distance:12,offers:6};
+  const plan=buyerOrder(c,field,[good,bad],{goods:[{itemType:4}]});
+  assert.equal(plan[0],good);
+  assert.equal(rows[0].options[1].estimatedMs,13400);
+});
+
+test("a paid counter can be reached through another street entrance on the live map",()=>{
+  const {j,send}=replay();
+  const key="shop:2304:"+floor.objCellId, goal={kind:"shop",key,objCellId:floor.objCellId,
+    errand:"sell",distance:90,offers:8};
+  const east={lb:field.objCellId,x:161.5,y:135.7,z:66};
+  const west={...east,x:146.8,y:129.9};
+  for (const [at,x] of [[10,155],[400,32],[800,154]]) {
+    send(at,"decision",{...goal,entrance:east});
+    send(at+150,"outcome",{key,outcome:"blocked",pose:{...field,x,y:139,z:66}});
+  }
+  send(1000,"decision",{...goal,entrance:east});
+  send(1020,"shop-reroute",{key,from:east,to:west});
+  send(1080,"issue",{kind:"shop",key,guid:9,sent:true});
+  send(1100,"confirmed",{kind:"shop",key});
+  send(1200,"outcome",{key,outcome:"success",pose:floor});
+  const snapshot=(time,epoch)=>routeSnapshot(new Map([["a",j]]),"a",{time:1000000+time,epoch}).counters;
+  assert.equal(snapshot(1300,"new")[key],undefined);
+  const {c,g,rows}=planner();
+  g.counters=snapshot(1150);
+  const legs=[east,{}],alternative=[west,{}];
+  const pick=()=>buyerEntrance(c,field,goal,legs,a=>a.avoidEntrance ? alternative:null);
+  assert.equal(pick(),legs);
+  assert.equal(rows.length,0);
+  g.counters=snapshot(1300);
+  assert.equal(g.counters[key].sides[shopSide(east)].resolved,2);
+  assert.equal(pick(),legs);
+  assert.equal(rows[0].suggestedVia,shopSide(west));
+  c.routeMode="buyer";
+  assert.equal(buyerEntrance(c,field,goal,legs,()=>null),legs);
+  assert.equal(pick(),alternative);
+  assert.equal(goal.avoidEntrance.x,east.x);
+  assert.equal(pick(),legs);
 });
 
 test("pooled evidence respects the decision time and does not copy a pilot's resources",()=>{
@@ -483,6 +541,44 @@ test("a fixed paged prefix releases the writer and refresh never reimports a rec
   assert.equal(j.open.unmatched,1);
 });
 
+test("one departure owns its sale, even after loading twice or transferring towns",t=>{
+  const {db,root,send}=journalFixture(t);
+  const key="shop:12308:2120483097";
+  const choice={scope:"buyer",mode:"buyer",actual:key,suggested:key,baseline:"shop:712:1",
+    applied:true,options:[{key:"shop:712:1"},{key}]};
+  send(100,"route-choice",choice);
+  send(700,"route-choice",choice);
+  send(700,"decision",{key,kind:"shop",distance:45});
+  send(820,"outcome",{key,outcome:"blocked"});
+  send(950,"route-choice",{...choice,baseline:"continue",actualVia:"Yaraq",suggestedVia:"Yaraq",
+    options:[{key:"continue"},{key,via:"Yaraq"}]});
+  send(950,"field-transit-plan",{pawn:key,viaTown:"Yaraq"});
+  send(1150,"field-transit-result",{reached:true});
+  send(1250,"decision",{key,kind:"shop",distance:228});
+  const paid=(at,kind,order={},result={})=>{
+    const e={kind,key,sent:true,guid:9,...order};
+    send(at,"issue",e);
+    send(at+10,"confirmed",{...e,...result});
+  };
+  paid(1350,"shop");
+  paid(1400,"sell",{wcid:42,quoted:200},{received:200});
+  send(1410,"outcome",{key,outcome:"success"});
+  send(1450,"decision",{key,kind:"shop",distance:1});
+  paid(1460,"shop");
+  paid(1490,"buy",{wcid:2470,quoted:750,amount:3},{spent:750,added:3});
+  send(1500,"outcome",{key,outcome:"success"});
+  send(1650,"decision",{key:"leave:1",kind:"leave"});
+  paid(1700,"shop");
+  paid(1750,"buy",{wcid:2470,quoted:250},{spent:250,added:1});
+  const rows=replayRoutes(root,["solo"],db,{start:1000000,end:1002000}).reviews;
+  assert.deepEqual(rows.map(r=>r.applied),[false,true,true]);
+  assert.equal(rows[0].options[1].observed,undefined);
+  assert.equal(rows[1].options[1].observed.reached,false);
+  // 410 ms to verified contact, before the sale itself.
+  assert.deepEqual(rows[2].options[1].observed,{reached:true,ms:410,sold:1,elixirs:3});
+  assert.equal(rows[2].options[0].observed,undefined);
+});
+
 test("replay labels only the chosen connection, after the trip resolves",t=>{
   const {db,root,send}=journalFixture(t);
   const key="dungeon:12";
@@ -501,4 +597,64 @@ test("replay labels only the chosen connection, after the trip resolves",t=>{
   assert.equal(result.options[0].observed,undefined);
   assert.equal(result.options[1].observed.near,1);
   assert.equal(result.options[1].observed.ms,400);
+});
+
+import { projectWindow, rollout, render } from "../rynth/cybernetic/route_report.mjs";
+
+test("geography and Sankey paths each conserve time across a window cut and an unfinished exit",()=>{
+  const {j,sample,send}=replay();
+  const plan={lb:22345,gate:field};
+  send(200,"dungeon-plan",plan);
+  send(800,"dungeon-result",{lb:22345,reason:"blocked",entered:false});
+  sample(1000);
+  send(1100,"dungeon-plan",plan);
+  send(1400,"dungeon-phase",{phase:"inside"});
+  sample(1500,floor,{}, {action:"Combat"});
+  send(1800,"combat-yield",{wcid:11,gain:600,level:25,pose:floor});
+  send(2000,"death");
+  sample(2100,field);
+  sample(2300,field);
+  const windows=[projectWindow(j,1000000,1001000),projectWindow(j,1001000,1002300)];
+  assert.deepEqual(windows.map(w=>w.ms),[1000,1300]);
+  for(const w of windows) {
+    assert.equal(total(w.cells,"ms"),w.ms);
+    assert.equal(total(w.flows,"ms"),w.ms);
+    assert.equal(total(w.cells,"near"),w.near);
+  }
+  assert.equal(windows[0].cells.find(c=>c.key===area(field)).failed,1);
+  assert.equal(windows[1].cells.find(c=>c.key===area(floor)).deaths,1);
+  assert.equal(windows[1].flows.find(f=>f.path[1]==="Fight").path[2],"Death");
+  assert.equal(total(windows[1].flows.filter(f=>f.path[2]==="In progress"),"ms"),300);
+});
+
+test("trial comparisons need observed, comparable, same-build windows plus a real change and no added risk",()=>{
+  const make=(mode,near,overrides={})=>({campaigns:{a:{playedSec:1500,near,death:0,exhaustedSec:0,
+    overCapacitySec:0,burdenObservedSec:1400,staminaObservedSec:1450}},routes:{a:{
+    mode,level:25,applied:mode==="buyer"?1:0,covered:true,builds:[{build:"abc",mode,epoch:"x"}],...overrides}}});
+  const run=(trial,control)=>rollout([make("buyer",5),make("buyer",5),trial,make("shadow",3),
+    make("shadow",3),control||make("shadow",3)],"a");
+  assert.equal(run(make("buyer",5)).state,"review");
+  for (const v of [{level:36},{covered:false},{builds:[{mode:"shadow",build:"def",epoch:"x"}]}])
+    assert.equal(run(make("buyer",5),make("shadow",2,v)).state,"collecting");
+  for (const k of ["death","exhaustedSec","overCapacitySec"]) {
+    const worse=make("buyer",8);
+    worse.campaigns.a[k]=1;
+    assert.equal(run(worse).state,"hold");
+  }
+  const rows=Array.from({length:3},()=>[make("shadow",1),make("buyer",4,{applied:0})]).flat();
+  assert.equal(rollout(rows,"a").state,"collecting");
+  assert.equal(rollout([make("mixed",1,{builds:[{mode:"buyer",build:"abc"}]})],"a").state,"collecting");
+});
+
+test("a single productive run and a failed attempt are insufficient support",()=>{
+  const g=graph();
+  g.trips[alt.key][1].near=0;
+  assert.equal(compareRoutes(g,[base,alt],full).index,0);
+});
+
+test("the local dashboard embeds data without allowing markup to close its data element",()=>{
+  const label="</script><script>test()</script>";
+  const html=render({label});
+  assert.equal(html.includes(label),false);
+  assert.deepEqual(JSON.parse(html.match(/type="application\/json">(.+?)<\/script>/)[1]),{label});
 });

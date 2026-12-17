@@ -30,6 +30,14 @@ export function doorSide({guid,pose,bearing,edge}) {
   return "door:"+guid+":"+from+">"+side;
 }
 
+// Multiple street entrances can open onto the same outdoor cell.
+// This is a comparison key only. Legs always come from the live map.
+export function shopSide(p) {
+  const cell=p?.objCellId ?? p?.lb;
+  if (cell && (cell&65535)>=1 && (cell&65535)<=64 && [p.x,p.y,p.z].every(Number.isFinite))
+    return cell.toString(16)+"@"+[p.x,p.y,p.z].map(v=>v.toFixed(1)).join(",");
+}
+
 export function readiness(s) {
   const {level,hp,maxHp,stamina,maxStamina,mana,maxMana}=s;
   const {kits,kitUses,burdenPercent,free,pyreals}=s.pack || {};
@@ -145,12 +153,13 @@ const similar=(a,b)=>a>0 && b>0 && Math.abs(a-b)<=Math.max(1,.12*Math.min(a,b));
 export function tripWeight(rows,{time,epoch}={}) {
   // Raw receipts are the reported rate. Recency and changes to access
   // affect the forecast only. Never add edge costs to a timed trip.
-  let ms=0,near=0,minutes=0,hits=0,deaths=0,exhausted=0,overload=0,risky=0,resolved=0,latest;
+  let ms=0,near=0,minutes=0,hits=0,deaths=0,exhausted=0,overload=0,risky=0,resolved=0,productive=0,latest;
   const pilots=new Set();
   for (const r of rows) {
     if (r.partial || !(r.ms>0)) continue;
     pilots.add(r.pilot);
     resolved++;
+    if (r.near>0) productive++;
     latest=Math.max(latest || 0,r.time);
     const stale=epoch && r.epoch!==epoch && (r.failedEntry || !r.near);
     const weight=(stale ? .25 : 1)*(time ? Math.pow(.5,Math.max(0,time-r.time)/day) : 1);
@@ -163,7 +172,7 @@ export function tripWeight(rows,{time,epoch}={}) {
     overload+=r.overload || 0;
     if (r.deaths || r.closeCall || r.overload || r.exhausted) risky++;
   }
-  return {attempts:rows.length,resolved,pilots:pilots.size,latest,ms,near,rate:rate(near,ms),
+  return {attempts:rows.length,resolved,productive,pilots:pilots.size,latest,ms,near,rate:rate(near,ms),
     forecast:minutes ? hits/minutes : null,deaths,exhausted,overload,risky};
 }
 
@@ -191,7 +200,7 @@ function estimate(graph,choice,state) {
   const local=history.filter(t=>t.launch===graph.here);
   const exact=local.some(t=>!t.partial);
   const row=tripWeight(exact ? local : history,graph);
-  const supported=row.resolved>=2 && (exact || row.pilots>=2 || row.resolved>=3);
+  const supported=row.productive>=2 && (exact || row.pilots>=2 || row.resolved>=3);
   const safe=row.risky===0;
   const riskFree=choice.safe!==false && safe;
   const flag=graph.loops.find(l=>l.route===key && l.origin===graph.here &&

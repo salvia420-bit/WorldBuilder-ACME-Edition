@@ -34,6 +34,37 @@ function legacyChoices(e,sites) {
   }
 }
 
+// Earlier controllers could ask twice while waiting on a building mesh.
+// Only the tick which actually launches the walk can own its outcome.
+function buyerOutcome(j,r,selected) {
+  if (!selected || r.actual==="continue") return;
+  const remote=r.baseline==="continue";
+  const departure=j.choices.find(e=>e.session===r.session && e.at===r.at &&
+    e.seq>r.seq && e.type===(remote ? "field-transit-plan":"decision") && e.actual===r.actual);
+  if (!departure) {
+    if (r.applied) {
+      r.applied=false;
+      r.guard="no-departure";
+    }
+    return;
+  }
+  const trip=remote && [...j.trips,j.open].find(t=>t && t.session===r.session &&
+    t.shopDepart===r.at && t.preparing===r.actual && t.shopTown===r.actualVia);
+  const a=j.attempts.find(a=>a.session===r.session && a.target===r.actual &&
+    a.action==="approach" && (remote ? a.trip===trip?.id && a.start>=r.at : a.seq===departure.seq));
+  if (!a) {
+    if (trip?.failedEntry && !trip.partial) selected.observed={reached:false,ms:trip.end-r.at};
+    return;
+  }
+  if (!remote && r.actualVia && r.actualVia!==a.entrance) return;
+  const leave=j.choices.find(e=>e.session===r.session && e.seq>a.seq &&
+    e.type==="decision" && e.actual!==a.target);
+  const paid=j.attempts.filter(p=>p.session===a.session && p.target===a.target && p.counter &&
+    p.ok && p.seq>a.seq && (!leave || p.seq<leave.seq));
+  const quantity=(kind,wcid)=>paid.reduce((n,p)=>n+(p.action===kind && (!wcid || p.wcid===wcid) ? p.amount:0),0);
+  selected.observed={reached:a.ok,ms:a.end-r.at,sold:quantity("sell"),elixirs:quantity("buy",2470)};
+}
+
 export function replayRoutes(root,names,db,{start,end,warmup=12*3600000}={}) {
   const sites=dungeons(db), reviews=[];
   const feed=routeFeed(root,names,{...routeWorld(db),onChoice:e=>{
@@ -69,11 +100,7 @@ export function replayRoutes(root,names,db,{start,end,warmup=12*3600000}={}) {
     const selected=r.options.find(o=>!o.excluded && o.key===r.actual && o.via===r.actualVia);
     if (t && !t.partial && t.ms>0 && selected)
       selected.observed={trip:t.id,near:t.near,ms:t.ms,deaths:t.deaths,exhausted:t.exhausted,overload:t.overload};
-    if (r.scope==="buyer") {
-      const a=j.attempts.find(a=>a.session===r.session && a.action==="approach" &&
-        a.start>=r.at && a.start-r.at<=1000);
-      if (a && a.target===r.actual && selected) selected.observed={reached:a.ok,ms:a.ms};
-    }
+    if (r.scope==="buyer") buyerOutcome(j,r,selected);
   }
   return {journals,reviews};
 }

@@ -29,7 +29,7 @@ import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_s
 import { lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
 import { rationNeeds, rationOrder, rationTraining, rationRank, rationCraft } from "./rations.js";
 import { weaponMagic, weaponReadiness } from "./weapon_magic.js";
-import { buyerOrder, scoutOrder } from "./route_policy.js";
+import { buyerEntrance, buyerOrder, scoutOrder } from "./route_policy.js";
 import { dungeonStudy } from "./dungeons.js";
 import { rampDetour } from "./rooms.js";
 import { laboratory } from "./experiment.js";
@@ -899,16 +899,23 @@ export function drive(c) {
     const safe = survey && !dungeon?.active ? saferHeading(c,pose,live,turned) : turned;
     const handIn=study && !study.active && !lab.onMission && !conserving && !withdrawing &&
       trophyGoal(c,pose,items);
+    // Geometry can take several ticks to load. Record this comparison
+    // only when the selected walk actually starts.
+    let buyerChoice;
     const options=trading && !withdrawing && !conserving && !handIn && !retry && counters ?
-      buyerOrder(c,pose,safe,room) : safe;
+      buyerOrder(c,pose,safe,room,(_,e)=>{buyerChoice=e;}) : safe;
     if ((withdrawing || conserving) && rest.settle(pose,options[0])) return;
     for (const g of handIn ? [handIn,...options] : options) {
-      const legs = plan(pose, g, blocked);
+      let legs = plan(pose, g, blocked);
       if (legs === undefined) return;
       if (g.dungeon && graph?.has(pose.objCellId) && (g.kind === "portal" || g.inquiry))
         dungeon?.path(g,pose,!!legs);
       if (!legs) continue;
+      if (trading && !withdrawing && !conserving && !retry && !handIn && options===safe &&
+          g===safe[0] && g.kind==="shop" && !isEnvCellId(pose.objCellId) && isEnvCellId(g.objCellId))
+        legs=buyerEntrance(c,pose,g,legs,alt=>plan(pose,alt,blocked));
       if (g.magicShop && !tryShopStairs(m,g,legs)) continue;
+      if (buyerChoice && g===options[0]) emit("route-choice",buyerChoice);
       if (g.kind === "shop" && g.restock && study?.active) study.finish("resupply");
       if (g.stallApproach && g.stallApproach===m.resupply?.key) m.resupply.walkAt ??= c.now;
       if (g.kind !== "scout") m.exploreUntil = 0;

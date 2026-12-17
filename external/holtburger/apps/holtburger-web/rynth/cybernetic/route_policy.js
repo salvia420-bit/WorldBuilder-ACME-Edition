@@ -1,7 +1,7 @@
 // The bridge between existing feasibility checks and route estimates.
 // Only reorder the actual alternatives supplied by the planner. No host
 // commands, automatic override of safety rules or persisted peer state.
-import { area, compareRoutes, readiness, reviewMs } from "./route_graph.js";
+import { area, compareRoutes, readiness, reviewMs, shopSide } from "./route_graph.js";
 import { fieldStep } from "./awareness.js";
 
 export const routeModes=["off","shadow","field","dungeon","town","buyer","scout"];
@@ -17,6 +17,13 @@ export function liveReadiness(c) {
 // declining this cargo has no bearing on the contents of another pack.
 // Observed terms can lower expectations, never authorize a sale.
 function buyers(g,choices,canTrial) {
+  if (choices[0]?.side) {
+    const rows=choices.map(({key,via,side,offers})=>({key,via,offers,...side}));
+    const trial=rows[1].successes<2;
+    const use=!trial || canTrial;
+    return {rows,index:use ? 1:0,trial:trial && use,uncertain:trial,
+      reason:use ? "buyer-entrance":"trial-cooldown"};
+  }
   if (choices[1]?.retry) {
     const {key,via,offers}=choices[1], shop=g.counters[key];
     const trial=canTrial && shop?.reopenedAfter!=null;
@@ -28,9 +35,13 @@ function buyers(g,choices,canTrial) {
     const edge=g.edges[["approach",g.here,c.key,c.cell].join("|")];
     const offers=c.known || !Number.isInteger(shop?.mask) ? c.offers :
       Math.min(c.offers,c.categories.filter(k=>k & shop.mask).length);
-    const seconds=Math.max(1,(edge?.costMs ?? c.walkMs)/1000);
-    const supported=!!shop?.sales && (c.known || Number.isInteger(shop.mask));
+    // A sale can prove what a shop buys even when all approaches
+    // from this direction failed. Include those minutes in the cost.
+    const seconds=Math.max(c.walkMs,edge?.costMs ?? c.walkMs+(edge?.failedMs || 0))/1000;
+    const supported=!!shop?.sales && (c.known || Number.isInteger(shop.mask)) &&
+      (!edge?.resolved || edge.successes>0);
     return {key:c.key,offers,supported,sales:shop?.sales,refused:shop?.declined,score:offers/seconds,
+      resolved:edge?.resolved,
       estimatedMs:seconds*1000,attempts:edge?.attempts,successes:edge?.successes,pilots:edge?.pilots};
   });
   const best=rows.reduce((a,b)=>b.supported && b.offers>0 &&
@@ -39,7 +50,7 @@ function buyers(g,choices,canTrial) {
     uncertain:rows.some(r=>!r.supported)};
 }
 
-export function selectRoute(c,scope,pose,choices) {
+export function selectRoute(c,scope,pose,choices,emit=c.emit) {
   const first=choices[0]?.plan, here=area(pose), snapshot=c.routes;
   if (!first || !snapshot || !here || c.routeMode==="off") return first;
   const m=c.memory,state=liveReadiness(c);
@@ -61,14 +72,14 @@ export function selectRoute(c,scope,pose,choices) {
   // Limit the diagnostic payload without hiding either of the two
   // compared choices. Unchosen options have no observed outcome.
   const options=rows.flatMap((r,i)=>i<6 || i===index ? [r] : []);
-  c.emit("route-choice",{scope,mode:c.routeMode,baseline:choices[0].key,actual:choices[actual].key,
+  emit("route-choice",{scope,mode:c.routeMode,baseline:choices[0].key,actual:choices[actual].key,
     baselineVia:choices[0].via,actualVia:choices[actual].via,suggestedVia:choices[index].via,
     suggested:choices[index].key,applied:use,reason,guard,trial,missing,discount,uncertain,
     count:rows.length,options,level:state.level,here,reference:g.recent});
   return choices[actual].plan;
 }
 
-export function buyerOrder(c,pose,options,room) {
+export function buyerOrder(c,pose,options,room,emit) {
   const [head]=options;
   if (!c.routes || head?.errand!=="sell" || head.distance<=5 || head.priority>=250 ||
       !room?.goods?.length) return options;
@@ -79,8 +90,28 @@ export function buyerOrder(c,pose,options,room) {
       categories:room.goods.map(i=>i.itemType),walkMs:1000*(5+p.distance/5),plan:p});
   }
   if (choices.length<2) return options;
-  const selected=selectRoute(c,"buyer",pose,choices);
+  const selected=selectRoute(c,"buyer",pose,choices,emit);
   return selected===head ? options : [selected,...options.filter(o=>o!==selected)];
+}
+
+// Try one other legal street approach to this same buyer. A later
+// success can supersede an old preference, never a locked door, an
+// edge exclusion, a hazard check or a missing path.
+export function buyerEntrance(c,pose,goal,legs,replan) {
+  const {key,offers}=goal,sides=c.routes?.counters?.[key]?.sides;
+  if (!sides || goal.errand!=="sell" || !offers || goal.distance<=5 || legs.at(-1)?.counter ||
+      goal.magicShop && c.memory.markets?.[key]?.blocked>=4) return legs;
+  const via=shopSide(legs[0]),side=sides[via];
+  if (!side || side.resolved-side.successes<2 || side.lastFailure<=side.lastSuccess) return legs;
+  const avoidEntrance={...legs[0],objCellId:legs[0].lb};
+  const alternate=replan({...goal,avoidEntrance});
+  if (!alternate?.length || alternate.at(-1).counter) return legs;
+  const other=shopSide(alternate[0]),next=sides[other];
+  if (!next || next.lastSuccess<=next.lastFailure || other===via) return legs;
+  const chosen=selectRoute(c,"buyer",pose,[{key,via,side,offers,plan:legs},
+    {key,via:other,side:next,offers,plan:alternate}]);
+  if (chosen===alternate) goal.avoidEntrance=avoidEntrance;
+  return chosen;
 }
 
 // At the boundary between prospect squares compare short, ordinary

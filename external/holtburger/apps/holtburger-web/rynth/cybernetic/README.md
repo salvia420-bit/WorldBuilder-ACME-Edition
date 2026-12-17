@@ -607,8 +607,65 @@ logged level that disagrees with the atlas is excluded. `near` counts
 creatures at 80–120% of the player's level at the time of that receipt.
 This is a working comparison band. Read it alongside `matched`, the
 number of direct awards, all kills, deaths and XP per played minute.
-The combined rate divides total XP by total character time. A trip can
-earn XP even when the client cannot identify an individual kill.
+The main rate is `60 × near / playedSec`. Pool counts and seconds before
+dividing. Travel, trade, recovery and failed approaches all cost time.
+A trip can earn XP even when the client cannot identify an individual
+kill. Keep unmatched awards and the observed seconds at zero stamina
+or over 100% burden visible when comparing policies.
+
+### Review the route graph
+
+[Holtburger route learning](ROUTE_GRAPH.md) describes the experiment.
+Use the existing campaign journals and world database. The following
+read-only command produces a self-contained report and the equivalent
+JSON for six complete 25-minute windows. Set `--end` to a completed
+Unix second to reproduce the same boundaries. The report needs no
+model key and makes no paid requests.
+
+```bash
+node --no-warnings rynth/cybernetic/route_report.mjs \
+  field-holt clean-adaptive fresh-depth ward-study \
+  --windows 6 --warmup 12 --html /tmp/routes.html --json /tmp/routes.json
+```
+
+* Inspect each pilot's rate and coverage first. Select a window to
+  filter its map, floors and flow of active minutes. The detailed trip,
+  decision and Jev tables cover the full interval. Partial trips keep
+  their time in the monitor and stay outside completed-trip averages.
+  The map groups outdoor observations into 144 m squares and indoor
+  observations by landblock and elevation. The flow assigns one activity
+  and one eventual trip outcome to each observed segment.
+* `route_feed.mjs` reads a fixed prefix of each compatible journal in time
+  order. The warmup is in hours. Decisions use evidence available at that
+  time. A later outcome can label only the chosen route. Old journals
+  with missing alternatives, personal buffs or equipment evidence cannot
+  reconstruct those facts. Build markers identify a change or restart.
+* The live supervisor uses twelve hours of observations. It shares
+  verified, directed access and trade evidence and comparable trip
+  totals. Keep each pilot's portal links, obligations and inventory
+  local. A counter reopening is a separate transaction. A paid sale
+  establishes a buyer, while the walk and each door side have their own
+  success counts and durations. The cost per successful crossing includes
+  the time spent on failed attempts.
+* Autonomous runs default to `--routes shadow`. Use `off` to skip loading
+  the graph. A bounded trial may enable **one** of `buyer`, `scout`,
+  `field`, `town` or `dungeon` on one pilot. The ordinary controller still
+  checks the current map, threats, inventory, prices, stamina and HP.
+  A missing or stale graph leaves the ordinary choice in force.
+  `route-choice` logs alternatives, estimates, disagreements and guards.
+  Set a shared `--route-epoch` after an actual access or routing change
+  to reduce the weight of earlier failures. Raw counts stay intact.
+* A repeated transition requires a recent strongly connected component,
+  three actual returns with similar readiness in 25 active minutes and
+  no intervening progress. A poor rate can favor a safer supported
+  alternative. When evidence runs out the controller may test one
+  untried eligible route per window. Emergency exits remain available.
+* For rollout, collect at least three comparable windows on the same
+  pilot, build and epoch in each mode, with at least 20 active minutes
+  and 80% observation coverage for both stamina and burden. A trial needs
+  a real changed choice. Inspect the rate, deaths per minute, exhaustion
+  and overload before extending its scope. The report never switches
+  a pilot's mode. Treat short observational comparisons as provisional.
 
 ### Dungeon trophies
 
@@ -721,8 +778,9 @@ Never resubmit an unknown request or discard the ledger to clear it.
 
 The monitor sends numeric projections and limited event categories to
 the TypeSafe zero-retention endpoint. It excludes account details,
-campaign names, coordinates, chat and raw identifiers. The active
-pilot with the oldest fresh review gets the next useful slot. Changes
+campaign names, coordinates, chat and raw identifiers. Uncertain route
+comparisons get priority for 15 seconds, once per decision. Other slots
+go first to pilots that have waited longest for a fresh review. Changes
 to the clock alone do not qualify. Unused capacity can test older
 decisions with future events hidden. `--no-replay` disables this.
 
@@ -1228,21 +1286,20 @@ trip. Reconnecting within a launch preserves its schedule. A later
   After a successful trade E3 waits out the 1.5-second shop cooldown
   before selecting another walk.
   Autonomous pilots at level 10 or above aim to leave a proven counter
-  with up to **12 Handy Healing Kits**. After buying the second, they
-  can continue one confirmed purchase at a time at the same live stall.
-  Each extra kit needs a matching price of at most 20 pyreals, 100
-  pyreals left over, burden below 149%, and at least five free slots
-  including three in the main pack before buying. The bot can move
-  ordinary loot or a spare Handy kit into a side pack for change.
-  The target alone never triggers a shopping trip. With four charges
-  or fewer and poor field returns, a healthy pilot can take a quiet
-  nearby gate to a personally paid outdoor supplier. A local shop,
-  recent injury, travel cooldown or unsafe approach can rule this out.
+  with up to **12 healing kits**. Use the remaining field supply before
+  making a dedicated kit trip. A convenient town stop can top up to 12
+  with Handy Healing Kits. The ordinary batch checks a price of at most
+  20 pyreals per kit, 100 pyreals left over, free slots and projected
+  burden of at most 98% without relying on boosted Strength.
+  Recompute sale offers after each receipt and try another suitable
+  buyer for the unsold categories. Keep quest items, casting supplies,
+  equipment and possible upgrades. Seek +65 elixirs even when a previous
+  seller offered only +25 potions. Verify the inventory and coin change.
 * `provision.js` offers VTank the healing kits currently in the pack. E3 also
   examines unbound consumables acquired by looting, including potions and
   edible cooking ingredients. It requires an explicit positive health,
-  stamina or mana boost and rejects known spells and quest flags. It can request one
-  appraisal per item type per session, at most one every two seconds. The
+  stamina or mana boost and rejects known spells and quest flags. Request one
+  appraisal per paid stack or incidental loot type, at most one every two seconds. The
   offers are tied to the individual items and expire without changing the
   user's profile. `supply-outcome` records a stack decrease and vital change
   separately. Regeneration and incoming damage can affect the same sample.

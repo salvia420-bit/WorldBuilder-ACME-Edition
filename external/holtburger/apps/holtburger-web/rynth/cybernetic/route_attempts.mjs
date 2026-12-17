@@ -1,6 +1,6 @@
 // Reconstruct the controller's receipts. Keep proof of each stage separate
 // from the outcome of the whole trip. An interrupted order has no label.
-import { doorSide } from "./route_graph.js";
+import { doorSide, shopSide } from "./route_graph.js";
 import { isEnvCellId, landblockOf } from "../nav_frame.js";
 
 const trades=["buy","sell"];
@@ -60,16 +60,27 @@ export function actions(begin,finish) {
     door=undefined;
   }
   function reset(reason) {
+    if (walk?.reachedAt!=null) stop("walk",true,"reached",{end:walk.reachedAt});
     for (const slot of waiting.keys()) stop(slot,null,reason);
     order=door=aura=shop=walk=undefined;
   }
   function observe(type,e,at) {
     if (door && (at-door.at>15000 || door.failedAt<at)) endDoor(undefined,door.failedAt ?? door.at+15000);
     if (type==="decision") {
+      if (walk?.reachedAt!=null) stop("walk",true,"reached",{end:walk.reachedAt});
       walk={...e};
-      const action=e.kind==="shop" ? "approach" : e.kind==="portal" ? "portal" : "walk";
+      // Selling eight items and reopening the counter for the next
+      // batch does not establish another route into the building.
+      const action=e.kind==="shop" ? e.distance<=5 && !e.entrance ? "reopen":"approach" :
+        e.kind==="portal" ? "portal" : "walk";
       const a=start("walk",action,e.key);
       a.placement=e.objCellId;
+      a.distance=e.distance;
+      if (e.kind==="shop") a.entrance=shopSide(e.entrance);
+    }
+    if (type==="shop-reroute" && walk?.kind==="shop" && walk.key===e.key) {
+      walk.entrance=e.to;
+      waiting.get("walk").entrance=shopSide(e.to);
     }
     if (type==="outcome" && walk?.key===e.key) {
       const success=e.outcome==="success";
@@ -81,6 +92,15 @@ export function actions(begin,finish) {
           landblockOf(cell)===landblockOf(actual) && isEnvCellId(cell)===isEnvCellId(actual);
         stop("walk",landed ? true : success ? null : false,
           landed ? "landed" : success ? "unknown-landing" : e.outcome,{cell});
+      } else if (walk.kind==="shop" && shopSide(walk.entrance)) {
+        // Only a stall at the building is evidence about the last
+        // approach. A missed gate 200 m away cannot condemn this side.
+        const p=walk.entrance, q=e.pose, cell=q?.objCellId;
+        const close=!!cell && !isEnvCellId(cell) && landblockOf(cell)===landblockOf(p.objCellId ?? p.lb) &&
+          Math.hypot(q.x-p.x,q.y-p.y,q.z-p.z)<=12;
+        const reached=walk.reachedAt!=null;
+        const inside=(success || reached) && isEnvCellId(cell) && cell===walk.objCellId;
+        stop("walk",success || reached,reached ? "reached":e.outcome,{close,inside,end:walk.reachedAt});
       } else stop("walk",success,e.outcome);
       walk=undefined;
     }
@@ -148,7 +168,12 @@ export function actions(begin,finish) {
         } else {
           if (p.kind==="shop") {
             shop={key:p.key,guid:p.guid,at:e.at};
-            if (walk?.key===e.key) stop("walk",true,"reached");
+            if (walk?.key===e.key) {
+              // Preserve time to first contact. The following outcome
+              // supplies the actual room, even if checkout fails.
+              if (walk.entrance) walk.reachedAt ??= at;
+              else stop("walk",true,"reached");
+            }
           }
           stop("order",true,p.kind==="study" ? "learned" : "confirmed",{spell:e.spell});
         }
