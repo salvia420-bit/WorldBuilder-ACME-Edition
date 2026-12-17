@@ -718,7 +718,8 @@ export function drive(c) {
       if (!(m.cooldown[key] > c.now) ||
           !["blocked", "unreachable", "timeout"].includes(m.places[key]?.outcome)) continue;
       const room = tradeRoom(h, items, m);
-      if (!needsShop(items, m, room) || !marketRoute(p, key, distance(pose, p), room, adaptive ? m : undefined, items).priority) continue;
+      if (!needsShop(items,m,room,c.kitUses) ||
+          !marketRoute(p,key,distance(pose,p),room,adaptive ? m:undefined,items,c.kitUses).priority) continue;
       delete m.cooldown[key];
       emit("shop-in-reach", { key });
       c.finish("superseded");

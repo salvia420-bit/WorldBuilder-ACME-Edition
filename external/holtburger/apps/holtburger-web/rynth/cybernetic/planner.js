@@ -424,7 +424,7 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
   // cross the edge between scans, so leave a margin and cap the inference
   // at the normal scan size even on clients that track a larger area.
   const scanned = Number.isFinite(nearbyRangeM) ? Math.min(60, nearbyRangeM) - 6 : 0;
-  const shop = needsShop(items, memory, room) && (!q.training || q.wasp || !indoor);
+  const shop = needsShop(items, memory, room,autonomous ? kitUses:undefined) && (!q.training || q.wasp || !indoor);
   // One unreachable merchant can lead straight to a second and third,
   // even with a full supply of kits. Keep observed in-reach stock usable.
   const delayed = shop && adaptive && limitTravel && !indoor && shoppingDelay(memory);
@@ -554,7 +554,7 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       continue;
     }
     const market = shop && p.kind === "vendor" && marketRoute(p, "shop:" + id, distance(pose, p), room,
-      adaptive ? memory : undefined, items);
+      adaptive ? memory : undefined, items,autonomous ? kitUses:undefined);
     // A newly proven indoor source deserves a return trip as well.
     // Keep it local and drop the extension after any failed entrance.
     const shopSite=market && memory.markets?.["shop:" + id];
@@ -585,7 +585,7 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       const { priority, supplier, buyer } = market;
       if (autonomous && buyer && priority && memory.saleVisit?.key==="shop:"+id &&
           memory.saleVisit.until>memory.elapsed && !indoor && !isEnvCellId(p.objCellId) &&
-          distance(pose,p)<=120 && hp?.max>0 && hp.current>=.75*hp.max && !items.some(healingKit) &&
+          distance(pose,p)<=120 && hp?.max>0 && hp.current>=.75*hp.max && (!items.some(healingKit) || market.funding) &&
           !(memory.danger?.until>memory.elapsed) && !shopSite?.blocked) {
         add(p,"shop",182,10,{buyer});
         continue;

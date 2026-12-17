@@ -263,23 +263,24 @@ export function buyerReturn(c,pose,items,live) {
       !pose?.objCellId || isEnvCellId(pose.objCellId) || !home?.objCellId || isEnvCellId(home.objCellId) ||
       !(now>=home.at && now-home.at<7200000 && distance(home,pose)>420 &&
         stats.level>=10 && hp.current>=.9*hp.max && staminaFraction(stats)>=.55 &&
-        c.kitUses===0 && count(items,273)<100) || items.some(healingKit) ||
+        (c.kitUses===0 && !items.some(healingKit) || c.kitUses===1 && lowKit(items,1)) &&
+        count(items,273)<100) ||
       !bot.host.RecallToLifestone || !(bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0) ||
       bot.combat.locked || bot.combat.underAttack?.()!==false ||
       !Array.isArray(live) || live.some(p=>p.kind==="creature" && distance(pose,p)<=48)) return;
   const room=bot.host.TryGetPackRoomCached?.();
-  if (!(room?.main?.free>=1 && room.freeItemSlots>=1 && room.freeItemSlots<10) ||
+  if (!(room?.main?.free>=1 && room.freeItemSlots>=1) ||
       !surplus(items,m).some(i=>i.itemType===8)) return;
   const failed=Object.entries(m.markets || {}).some(([k,v])=>/^shop:\d+:\d+$/.test(k) &&
     v.blocked>=3 && v.failedAt<=now && now-v.failedAt<7200000);
-  if (!failed) return;
   for(const p of buyers) {
     if(p.kind!=="vendor" || p.via!=="placed" || isEnvCellId(p.objCellId) ||
         !(distance(home,p)<=100 && distance(pose,p)>360)) continue;
     const key="shop:"+p.wcid+":"+tile(p);
     if (m.markets[key]?.blocked || m.cooldown[key]>now) continue;
-    const market=marketRoute(p,key,distance(home,p),room,m,items);
-    if (market.priority && market.buyer) return key;
+    const market=marketRoute(p,key,distance(home,p),room,m,items,c.kitUses);
+    if (market.funding || failed && room.freeItemSlots<10 && c.kitUses===0 &&
+        market.priority && market.buyer) return key;
   }
 }
 

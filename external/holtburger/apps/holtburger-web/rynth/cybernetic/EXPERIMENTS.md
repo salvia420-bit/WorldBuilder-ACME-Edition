@@ -2137,3 +2137,19 @@ Apply the journey's existing 96 m margin and loss expiry to
 remembered hunt approaches between trips. Use the actual goal
 position. Keep live contacts, assigned tasks and all scout choices.
 If no local scout is available, preserve the original ranking.
+
+### Fund the next kit before the pack fills
+
+At 12:29 the fourth pilot had 31 pyreals, one charge, thirteen
+open slots and ten spares. It had already sold jewellery to the
+gem seller near its stone. The space check suppressed all sales
+while the 100-pyreal shopping budget suppressed another kit.
+
+With zero or one charge, consider an outdoor buyer who actually
+paid this pilot within six hours. Require a recent matching
+quote and enough expected credit from one unequipped, unbound,
+looted duplicate to reach 100. Seek the least valuable qualifying
+copy. Recheck the live vendor, accepted categories, value limits,
+multiplier, count and purse at the counter. A confirmed sale
+ends this exception once the budget is restored. Leave ordinary
+space management and the purchase checks intact.

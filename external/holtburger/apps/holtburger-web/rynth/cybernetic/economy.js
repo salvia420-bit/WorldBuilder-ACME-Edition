@@ -185,7 +185,9 @@ export function observeMarket(memory, type, e) {
   }
 }
 
-export function marketRoute(vendor, key, metres, room, memory, items) {
+export function marketRoute(vendor, key, metres, room, memory, items, uses) {
+  if (metres<=240 && kitFundingOffer(memory,items,room,uses,key))
+    return {priority:139,buyer:"quote",funding:true};
   const available = memory ? sparesForSpace(items, memory, room) : [];
   const lead = memory?.quests.earlyExit && matchesTrade(vendor, available) ? "title" : undefined;
   const priority = lead ? 139 : priorityFor(vendor, room, memory, items, available);
@@ -290,10 +292,37 @@ export function roomForKit(items, memory, room, makeQuestRoom = false, uses) {
   return { kind: "cram", key: "cram", item, pack, wcid: items.find(i => i.guid === item).wcid };
 }
 
-export function needsShop(items, memory, room) {
+// A death can leave 31 pyreals, one charge and thirteen open slots.
+// A previous outdoor buyer can fund a kit without waiting for the
+// pack to fill. Choose one eligible duplicate that covers the whole
+// shortage. Reprice it from the live vendor before offering it.
+function kitFundingOffer(m,items,room,uses,key,live) {
+  if (!(m?.level>=10 && m.quests?.earlyExit && room?.main?.free>=2 &&
+      room.freeItemSlots>=10 && !room.heavy && !m.assignment && !m.withdrawing &&
+      !m.fatigue && !m.burdenHold && !(m.danger?.until>m.elapsed) &&
+      (uses===0 && !items.some(healingKit) || uses===1 && lowKit(items,uses)))) return;
+  const need=100-count(items,273);
+  if (!(need>0)) return;
+  const keys=key ? [key]:Object.keys(m.markets || {});
+  for (const id of keys) {
+    const site=m.markets?.[id];
+    if (!/^shop:\d+:\d+,\d+$/.test(id) || site?.blocked!==0 || m.cooldown?.[id]>m.elapsed ||
+        ![site.sold,site.quote?.at].every(t=>t>=0 && t<=m.elapsed && m.elapsed-t<21600000)) continue;
+    const terms=live || site.quote.terms;
+    if (!(Number.isInteger(terms?.buyAcceptCategories) && (terms.buyAcceptCategories&8) &&
+        terms.buyMultiplier>0)) continue;
+    const spare=surplus(items,m).filter(i=>i.itemType===8 &&
+      vendorAcceptability(terms,i)===VENDOR_ACCEPT.OK && vendorSaleCredit(i,terms)>=need)
+      .sort((a,b)=>a.value-b.value)[0];
+    if (spare) return spare;
+  }
+}
+
+export function needsShop(items, memory, room, uses) {
   if (!room || room.freeItemSlots < 1 || memory.shopAfter > memory.elapsed) return false;
   return sparesForSpace(items, memory, room).length > 0 ||
-    (room.main.free > 1 && items.filter(healingKit).length < 2 && kitBudget(memory,items));
+    (room.main.free > 1 && items.filter(healingKit).length < 2 && kitBudget(memory,items)) ||
+    !!kitFundingOffer(memory,items,room,uses);
 }
 
 function sparesForSpace(items, memory, room) {
@@ -315,6 +344,10 @@ export function shopOrder(host, guid, items, memory, report, key, uses, reserve=
   const coins = count(items, 273);
   const profile = host.TryGetVendorProfile(guid);
   const spares = sparesForSpace(items, memory, room);
+  if (!spares.length && key && profile?.vendorGuid===guid) {
+    const offer=kitFundingOffer(memory,items,room,uses,key,{...profile,buyMultiplier:v.buyMultiplier});
+    if (offer) spares.push(offer);
+  }
   const eligible = profile?.vendorGuid === guid ? spares.filter(i =>
     vendorAcceptability(profile, i) === VENDOR_ACCEPT.OK && vendorSaleCredit(i, v) > 0) : null;
   const kit = v.items.filter(healingKit).filter(i => i.itemGuid && i.stackSize === 1)

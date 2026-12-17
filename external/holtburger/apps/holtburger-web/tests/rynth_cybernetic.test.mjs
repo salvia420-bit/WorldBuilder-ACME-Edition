@@ -3152,6 +3152,69 @@ test("a kitless traveller can seek a gem seller near home after blocked indoor v
   assert.ok(plan.some(g=>g.kind==="shop" && g.key===key && g.buyer==="title"));
 });
 
+test("with space left a prior gem buyer may fund kits through one verified duplicate sale",async()=>{
+  const {marketRoute,needsShop,shopOrder}=await import("../rynth/cybernetic/economy.js");
+  for(const mode of ["last","empty","stocked","paid","young","trade","retry","stale","unknown","stale-quote",
+    "insufficient","changed","mask","unbound","unpriced","one","attuned","equipped","bag","spare","claim",
+    "mismatch","close","threat","town","combat","charge","danger","failed"]) {
+    const m=freshMemory(42);
+    m.quests.earlyExit=true;
+    const home={objCellId:0xa9b40019,x:84,y:7.1,z:94,at:23000000};
+    const field={...home,objCellId:0xabb90004};
+    const gem={...home,objCellId:0xa9b40000,x:125,y:32,name:"Novedion the Gem Seller",
+      wcid:9423,kind:"vendor",via:mode==="town"?"generator":"placed"};
+    const key="shop:9423:1357,1441",uses=mode==="empty"?0:mode==="stocked"?2:mode==="charge"?undefined:1;
+    const item={itemType:8,wcid:297,guid:519,value:120,stackSize:1,containerId:0};
+    const money={wcid:273,stackSize:mode==="paid"?100:31};
+    const items=[item,money];
+    if(mode!=="one")items.push({...item,guid:513,value:240});
+    if(mode!=="empty")items.push({guid:1,wcid:628,stackSize:1});
+    if(mode==="attuned")item.attuned=1;
+    if(mode==="equipped")item.equipMask=1;
+    if(mode==="insufficient")item.value=60;
+    if(mode==="spare")items.push({...item,wcid:295,guid:403,value:260},{...item,wcid:295,guid:404});
+    const room={freeItemSlots:13,main:{free:9}};
+    const terms={buyAcceptCategories:2056,buyMultiplier:.9};
+    const market={sold:mode==="unknown"?undefined:mode==="stale"?2400000:8000000,blocked:mode==="failed"?1:0,
+      quote:{terms,at:mode==="stale-quote"?2400000:7999500}};
+    Object.assign(m,{elapsed:24000000,level:mode==="young"?9:17,returnPoint:home,
+      loot:mode==="unbound"?{}:{519:297,403:295},markets:{[key]:market}});
+    if(mode==="trade")m.pending={};
+    if(mode==="retry")m.saleAfter=m.elapsed+1500;
+    if(mode==="danger")m.danger={until:m.elapsed+1500};
+    if(mode==="claim")m.assignment={};
+    if(mode==="bag")item.requiresBackpackSlot=true;
+    const host={RecallToLifestone(){},nearbyRangeM:60,TryGetPackRoomCached:()=>room,
+      TryGetPackRoom:()=>room,TryGetVendorProfile:vendorGuid=>({vendorGuid:mode==="mismatch"?9:vendorGuid,
+        buyAcceptCategories:mode==="mask"?7:2056}),
+      TryGetVendorState:vendorGuid=>({vendorGuid,items:[],
+        buyMultiplier:mode==="unpriced"?undefined:mode==="changed"?.25:.9})};
+    const c={memory:m,now:m.elapsed,kitUses:uses,research:{outdoorBuyers:[gem]},
+      stats:{level:m.level,vitals:{1:{current:94,max:94},3:{current:133,max:136}}},
+      bot:{host,combat:{underAttack:()=>mode==="combat"}}};
+    const live=mode==="threat"?[{...field,kind:"creature"}]:[];
+    const back=buyerReturn(c,mode==="close"?home:field,items,live);
+    const eligible=["last","empty","spare","mask","unpriced","changed","mismatch"].includes(mode);
+    assert.equal(back,eligible?key:undefined,mode);
+    if (!eligible) continue;
+    assert.ok(needsShop(items,m,room,uses));
+    assert.equal(marketRoute(gem,key,45,room,m,items,uses).funding,true);
+    assert.equal(marketRoute(gem,key,241,room,m,items,uses).funding,undefined);
+    m.saleVisit={key,until:c.now+120000};
+    const plan=goals({pose:home,atlas:[gem],live:[],items,room,memory:m,stats:c.stats,adaptive:true,
+      kitUses:uses,autonomous:true});
+    assert.equal(plan.find(g=>g.key===key)?.priority,182,mode);
+    const order=()=>shopOrder(host,3,items,m,null,key,uses);
+    const sale=order();
+    assert.equal(sale?.item,["last","empty","spare"].includes(mode)?519:undefined,mode);
+    if(sale) {
+      assert.equal(sale.kind,"sell");
+      money.stackSize+=108;
+      assert.equal(order(),null);
+    }
+  }
+});
+
 test("change and split side-pack space are usable before a last kit is empty",async()=>{
   const {makeRoom,roomForKit}=await import("../rynth/cybernetic/economy.js");
   const m=freshMemory(3);
