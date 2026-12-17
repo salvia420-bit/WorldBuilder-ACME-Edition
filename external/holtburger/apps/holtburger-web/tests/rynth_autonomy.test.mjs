@@ -1846,6 +1846,14 @@ test("transfer is source-scoped, receipt-based and strips character state", t =>
       add("dungeon-result",{lb:99,name:"Vault",at:30900,entered:true,indoorMs:6800,
         closeCall:crowd!==16,crowd});
     }
+    for (const [crowd,change] of [[13,{}],[14,{indoorKills:1}],[15,{indoorXp:20}],
+        [16,{landingHp:70}],[17,{recallLoss:1}],[18,{returnMs:0}],[19,{landingHp:0}]]) {
+      add("dungeon-gate",{lb:99,wcid:4,name:"Vault",at:32000});
+      add("arrival",{cell:99*65536+258,at:34000});
+      add("dungeon-result",{lb:99,name:"Vault",at:63000,entered:true,indoorMs:11738,
+        closeCall:false,crowd,indoorKills:0,indoorXp:0,exitHp:131,landingHp:62,recallLoss:70,
+        reason:"crowded",returnMs:18101,...change});
+    }
     add("issue",order);
     add("inventory", {name:"No",wcid:4,amount:1});
     add("session",{});
@@ -1863,7 +1871,7 @@ test("transfer is source-scoped, receipt-based and strips character state", t =>
     ["offers", {name:"Key",wcid:100}, 1], ["awardedXp",true,6], ["defeatedIn",0x12aa0009,1],
     ["admission",{min:25,max:275},1],
     ["questGate",true,1], ["entryCrowd",99,1], ["blockedApproach",512,1]]);
-  assert.equal(evidence.find(e=>e.predicate==="entryCrowd").maximum,12);
+  assert.equal(evidence.find(e=>e.predicate==="entryCrowd").maximum,13);
 });
 
 test("a paired indoor shop receipt only identifies an observed place to seek a kit",t=>{

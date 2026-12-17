@@ -4042,6 +4042,21 @@ test("the adjacent edge survives a smoothed leg skipping a doorway cell",()=>{
   assert.equal(passageEdge(graph,id,id-1,door,bearing),edgeKey(id,id-1));
 });
 
+test("reassess an unpaid crowd after lowering burden or increasing the recall reserve",()=>{
+  const {c,m}=fixture();
+  let load=139;
+  c.pack=()=>({kits:3,kitUses:40,burdenPercent:load});
+  const prior={entries:1,value:-.7,reason:"crowded",recallLoss:57};
+  m.dungeons.sites[site.lb]=prior;
+  const pick=()=>dungeonChoices(c,landing,[],false).length;
+  assert.equal(pick(),0);
+  load=100;
+  assert.equal(pick(),1);
+  load=139;
+  c.stats.vitals[1].max=c.stats.vitals[1].current=120;
+  assert.equal(pick(),1);
+});
+
 test("two separate entrance crowd reports defer a risky first visit but never furnish a portal link",()=>{
   const {c}=fixture();
   c.research.evidence=[{...entry,predicate:"entryCrowd",value:site.lb,samples:1}];

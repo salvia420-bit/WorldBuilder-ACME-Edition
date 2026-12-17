@@ -759,6 +759,14 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
       continue;
     }
     if (prior?.until > c.now) { reject("cooldown"); continue; }
+    // Retrying at the same capacity after a loss of half the bar
+    // during recall leaves almost no time for a first kill. Reassess
+    // once health improves or the encumbrance penalty is cleared.
+    if (prior?.reason==="crowded" && prior.recallLoss>=.5*hp.max && !prior.encounters?.near &&
+        pack?.burdenPercent>100) {
+      reject("costlyReturn");
+      continue;
+    }
     // Two pilots normally corroborate the entrance. One observed
     // near-fatal group over twice the three-contact step-up limit is
     // enough to defer an unproven entrance at or above this tier.

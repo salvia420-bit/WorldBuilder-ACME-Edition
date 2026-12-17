@@ -79,9 +79,15 @@ export function collectEvidence(root, atlas, current) {
         if (type==="dungeon-result" && entry) {
           // Only a witnessed crowd at a matched entrance transfers.
           // Different builds can have very different success rates.
+          // A successful recall can hide a loss of half the starting
+          // health in its animation. Count this only for a completely
+          // unpaid encounter with a confirmed return and matching loss.
+          const costly=e.reason==="crowded" && e.indoorKills===0 && e.indoorXp===0 &&
+            e.exitHp>0 && e.landingHp>0 && e.landingHp<=.5*e.exitHp &&
+            e.recallLoss>=e.exitHp-e.landingHp && e.returnMs>0;
           if (e.entered && e.name===entry.name && e.lb===entry.lb && e.indoorMs>0 && e.indoorMs<=30000 &&
               e.at>=entry.arrived && e.at-entry.arrived<=90000 && Number.isInteger(e.crowd) && e.crowd>=4 &&
-              e.closeCall===true &&
+              (e.closeCall===true || costly) &&
               atlas.prepare("SELECT 1 FROM dungeon WHERE lb=? AND name=?").get(e.lb,e.name)) {
             const key=entry.wcid+":"+e.lb;
             const hazard=crowded.get(key) || note(entry.wcid,"entryCrowd",e.lb);
