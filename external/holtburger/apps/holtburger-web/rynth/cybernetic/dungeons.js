@@ -695,6 +695,7 @@ export function dungeonStudy(c,field) {
     run.failures = 0;
     run.moved = c.now;
     delete run.remaining;
+    delete run.street;
     delete run.signal;
     delete run.transitCells;
     delete run.noPath;
@@ -1471,7 +1472,30 @@ export function dungeonStudy(c,field) {
       run.recallAfter = c.now + 30000;
     }
   }
-  return { consider, observe, options, order, sent, finish, returnReady,
+  // In Sanamar the walk to a gate 70 m away had to go around an
+  // entire wall. Keep one best path length across all replans. A new
+  // route or repeated motion between corners cannot buy more time.
+  function streetProgress(g,pose,legs) {
+    if (run?.phase!=="approach" || g.kind!=="portal" || g.dungeon!==run.lb ||
+        !same(g,run.gate) || !outside(pose) || !outside(run.gate) || run.signal ||
+        !legs.length || (!run.street && legs.length<2)) return;
+    let p=pose, metres=0;
+    for (const leg of legs) {
+      if (leg.portal || leg.doorway || (leg.lb&65535)<1 || (leg.lb&65535)>64) return;
+      const next={objCellId:leg.lb,x:leg.x,y:leg.y,z:leg.z};
+      metres+=distance(p,next);
+      p=next;
+    }
+    if (!(metres>0 && metres<=720 && distance(p,run.gate)<=8)) return;
+    const prev=run.street;
+    if (prev && !(metres<=prev.metres-5 && distance(prev.pose,pose)>=5)) return;
+    run.street={metres,pose:{...pose}};
+    if (!prev) return;
+    if (c.now-run.moved>=30000)
+      emit("portal-approach",{lb:run.lb,wcid:run.gate.wcid,metres,direct:distance(pose,run.gate)});
+    run.moved=c.now;
+  }
+  return { consider, observe, options, order, sent, finish, returnReady, streetProgress,
     path(g,pose,found) {
       if (!run || run.lb !== g.dungeon || (run.phase !== "hub" && run.phase !== "approach")) return;
       // Called only after the occupied cell's graph has loaded. Allow

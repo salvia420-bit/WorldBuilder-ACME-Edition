@@ -1029,6 +1029,36 @@ test("two independently observed Town Network transfers can start a surface jour
     const x=make();change(x);assert.ok(!x.d.consider(pose,[]));
   }
   const far={...pose,objCellId:0x4b220001};
+  for (const mode of ["moving","still","loop","another","interior","detour","deadline"]) {
+    const {d,m,events}=make();
+    const initial={...pose,x:77},corner={...initial,y:93};
+    const step=p=>({lb:p.objCellId,x:p.x,y:p.y,z:p.z});
+    assert.equal(d.consider(initial,[],[]),true);
+    d.observe(initial,[],[]);
+    const goal={...start,dungeon:7};
+    const path=[step(corner),step({...pose,y:93}),step(pose)];
+    d.streetProgress(goal,initial,path);
+    const at=m.elapsed;
+    assert.equal(m.dungeons.open.remaining,70);
+    if (mode==="another")goal.wcid++;
+    if (mode==="interior")path[0].lb=lobby.objCellId;
+    if (mode==="detour")path.at(-1).x+=9;
+    const p=mode==="still"?initial:{...initial,y:55};
+    m.elapsed+=35000;
+    d.streetProgress(goal,p,mode==="still"?path.slice(1):path);
+    if(mode==="loop") {
+      m.elapsed+=30000;
+      d.streetProgress(goal,initial,path);
+      m.elapsed+=30000;
+      d.streetProgress(goal,p,path);
+    } else m.elapsed=at+(mode==="deadline"?361000:58000);
+    d.observe(p,[],[]);
+    assert.equal(d.active,mode==="moving",mode);
+    if (d.active) {
+      assert.equal(m.dungeons.open.remaining,70);
+      assert.ok(events.some(e=>e.type==="portal-approach" && e.direct>70));
+    } else assert.ok(events.some(e=>e.type==="field-transit-result" && e.reason==="blocked"),mode);
+  }
   for(const mode of ["shorter","near","peers","repeated","same-walk","hazard","weaker","unknown"]) {
     const {c,d,m,town,events}=make();
     Object.assign(c.research.creatureLevels,{44:20,45:8,46:8});

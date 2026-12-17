@@ -1399,3 +1399,12 @@ changes were introduced and the last window predates the guard fix.
   placements, a better score and a shorter walk even after charging
   the transfer another 120 m. Retain existing hazard, level, travel
   and reserve checks. Log the displaced lead in `replacedSighting`.
+* A Sanamar street route ended as blocked at 08:00:07 even though the
+  traveller was walking toward the Town Network gate. A flat-height
+  replay against 2,278 recorded wall segments reproduced the 388 m
+  route to a gate about 70 m away. On the recorded poses and waypoints,
+  the remaining path decreased to 106 m, last improving four seconds
+  before the timeout. Count progress along this same gate approach
+  only if the avatar moves and the best remaining length decreases
+  by at least five metres. Preserve that minimum across replans and
+  the six-minute absolute limit. This replay measures progress only.

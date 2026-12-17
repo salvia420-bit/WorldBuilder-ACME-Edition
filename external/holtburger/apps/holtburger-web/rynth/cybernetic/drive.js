@@ -1149,6 +1149,7 @@ export function drive(c) {
     }
     if (router.state !== "WALK") return c.finish("blocked");
     const remaining = walk.slice(router.leg);
+    if (goal.dungeon && goal.kind==="portal") dungeon?.streetProgress(goal,pose,remaining);
     if (lab && !trip && !goal.quest && !goal.dungeon && !goal.investigation && !goal.nest &&
         ["hunt","scout","shop","revisit"].includes(goal.kind)) {
       const detour = portalDetour(pose,remaining[0],live,
