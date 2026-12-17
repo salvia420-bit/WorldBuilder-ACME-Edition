@@ -28,7 +28,7 @@ import { lifeSheet, lifeTraining, lifeRank, lifeInventory } from "./life_magic.j
 import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_shop.js";
 import { lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
 import { rationNeeds, rationOrder, rationTraining, rationRank, rationCraft } from "./rations.js";
-import { weaponMagic } from "./weapon_magic.js";
+import { weaponMagic, weaponReadiness } from "./weapon_magic.js";
 import { dungeonStudy } from "./dungeons.js";
 import { rampDetour } from "./rooms.js";
 import { laboratory } from "./experiment.js";
@@ -127,6 +127,13 @@ export function drive(c) {
       adaptive && h.s?.terrainHeightAt ? (x,y)=>h.s.terrainHeightAt(x,y) : undefined);
   }
   let items = [], live = [], next = 0, nextRaise = 0, lastTaskKill, previousLock;
+  if (study) c.routeStock = () => {
+    if (!items.length) return;
+    const carrying=Object.values(m.trophies || {}).some(t=>!t.paid && items.some(i=>i.guid===t.item));
+    return {elixirs:count(items,2470), potions:count(items,378), ...weaponReadiness(c,items),
+      quest:carrying ? "deliver" : m.assignment ? "assigned" :
+        m.dungeons?.open?.trophy ? "collect" : "free"};
+  };
   let scanAt, scanCell;
   // Sample the last outdoor scan without another host query. A sighting
   // alone says nothing about aggression, a kill, or a successful escape.
@@ -648,7 +655,7 @@ export function drive(c) {
       const duration = c.now - passageAttempt.at;
       if (duration > 15000 || m.recoveringSince != null) passageAttempt = null;
       else if (crossedDoor(passageAttempt,pose)) {
-        const crossed={ guid: passageAttempt.door.guid, duration, source: passageAttempt.source,
+        const crossed={ guid: passageAttempt.door.guid, duration, source: passageAttempt.source, cell:pose.objCellId,
           returnPath: rememberPassage(m,passageAttempt,pose),
           confirmed: !!(h.TryGetObjectState(passageAttempt.door.guid) & 4) };
         streetCrossing(m,passageAttempt.use,{...crossed,at:c.now});

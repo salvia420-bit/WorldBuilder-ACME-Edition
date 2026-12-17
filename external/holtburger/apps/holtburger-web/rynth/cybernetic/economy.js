@@ -562,7 +562,11 @@ export function shopOrder(host, guid, items, memory, report, key, uses, reserve=
         if (Number.isFinite(profile[k]) || typeof profile[k] === "boolean") terms[k] = profile[k];
       if (Number.isFinite(v.buyMultiplier)) terms.buyMultiplier = v.buyMultiplier;
     }
-    report(v.items, { stock: v.items.length, spares: spares.length, accepted: eligible?.length,
+    // A mask refusal only describes these categories at this placement.
+    // Price limits and retained goods don't make a whole category unsellable.
+    const declined = Number.isInteger(terms.buyAcceptCategories) ? [...new Set(spares
+      .map(i=>i.itemType).filter(t=>t && !(terms.buyAcceptCategories & t)))] : undefined;
+    report(v.items, { stock: v.items.length, spares: spares.length, accepted: eligible?.length, declined,
       kitCost: cost, terms: eligible ? terms : undefined });
   }
   const sale = eligible?.[0];
@@ -573,7 +577,8 @@ export function shopOrder(host, guid, items, memory, report, key, uses, reserve=
   const urgent=memory.quests?.earlyExit && (lowKit(items,uses) || !held && uses===0);
   if (kit && room.main.free > 1 && held < 2 && (!room.goods || !held) &&
       cost > 0 && cost <= limit && (!sale || urgent))
-    return { kind: "buy", guid, item: kit.itemGuid, wcid: kit.wcid, coins, before: count(items, kit.wcid) };
+    return { kind: "buy", guid, item: kit.itemGuid, wcid: kit.wcid, coins, before: count(items, kit.wcid),
+      amount:1, quoted:cost };
   if (room.goods && sale && room.main.free>=1) {
     const batch=[];
     let quoted=0;
@@ -597,7 +602,8 @@ export function shopOrder(host, guid, items, memory, report, key, uses, reserve=
   }
   if (reserve && kit?.wcid===628 && kit.name==="Handy Healing Kit" &&
       reserveKit(memory,items,key,uses,room,host.TryGetBurden?.()) && cost===memory.markets[key].kitPaid)
-    return {kind:"buy",guid,item:kit.itemGuid,wcid:628,coins,before:held,reserveKit:true};
-  if (sale) return { kind: "sell", item: sale.guid, wcid: sale.wcid, guid, coins };
+    return {kind:"buy",guid,item:kit.itemGuid,wcid:628,coins,before:held,reserveKit:true,amount:1,quoted:cost};
+  if (sale) return { kind: "sell", item: sale.guid, wcid: sale.wcid, guid, coins,
+    quoted:Number.isFinite(v.buyMultiplier) ? vendorSaleCredit(sale,v) : undefined };
   return null;
 }

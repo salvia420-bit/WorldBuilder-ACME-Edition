@@ -5,7 +5,7 @@ import {itemMagicGuide,itemSheet,itemTraining,magicRank} from "../rynth/cybernet
 import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {magicInventory,magicMarket,magicNeeds,magicOrder,tryShopStairs} from "../rynth/cybernetic/magic_shop.js";
-import {missingAura,weaponMagic} from "../rynth/cybernetic/weapon_magic.js";
+import {missingAura,weaponMagic,weaponReadiness} from "../rynth/cybernetic/weapon_magic.js";
 import {localPreparation} from "../rynth/cybernetic/resupply.js";
 import {focusTrip,scrollRest} from "../rynth/cybernetic/dungeons.js";
 import {starterSkills} from "../rynth/cybernetic/character.js";
@@ -291,7 +291,11 @@ test("a stocked merchant must actually sell the right items and leave money and 
   items.push(stack);
   assert.equal(confirmed(buy,{items}),false);
   stack.stackSize=4;
-  assert.equal(confirmed(buy,{items}),true);
+  assert.equal(confirmed({...buy,sent:false},{items}),false);
+  assert.equal(confirmed({...buy,sent:true},{items}),true);
+  money.stackSize--;
+  assert.equal(confirmed({...buy,sent:true},{items}),false);
+  money.stackSize++;
   assert.equal(order().wcid,20631);
   vendor.items[3].name="Used Taper";
   assert.equal(order(),undefined);
@@ -341,6 +345,31 @@ function ready() {
   const pose={objCellId:0x12340001,x:15,y:20,z:7};
   return {...f,buffs,main,casts,orders,pose,registry,tx};
 }
+
+test("route readiness separates a book above skill, a supplied cast and a verified aura",()=>{
+  const {c,host,items,row,sheet,registry}=ready();
+  const observe=()=>{sheet();return weaponReadiness(c,items);};
+  row.current=73;
+  host.TryGetKnownSpells=()=>[1612];
+  const above=observe();
+  assert.equal(above.learned,1);
+  assert.equal(above.withinSkill,0);
+  assert.equal(above.usable,0);
+  host.TryGetKnownSpells=()=>[35,1612];
+  c.stats.vitals[5].current=9;
+  assert.equal(observe().withinSkill,1);
+  assert.equal(observe().usable,0);
+  c.stats.vitals[5].current=10;
+  assert.equal(observe().usable,1);
+  assert.equal(observe().active,0);
+  registry.push({family:154,spellId:35,remainingS:119});
+  assert.equal(observe().active,1);
+  items.find(i=>i.wcid===20631).stackSize=0;
+  assert.equal(observe().usable,0);
+  assert.equal(observe().active,1);
+  registry[0].remainingS=0;
+  assert.equal(observe().active,0);
+});
 
 test("weapon aura selection needs mana, components, a live registry and a usable known tier",()=>{
   const {c,items,row,sheet}=ready();

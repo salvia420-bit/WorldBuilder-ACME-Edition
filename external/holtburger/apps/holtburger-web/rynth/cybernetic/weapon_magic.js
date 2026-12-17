@@ -17,6 +17,26 @@ const supplied=(sheet,items,p)=>sheet?.focus ?
   sheet.tapers>=taperCount[p.tier] && stocked(items,scarabs[p.tier]) :
   p.tier===1 && formulaStocked(items,p.formula);
 
+function castable(sheet,items,aura,entry) {
+  return entry?.spells.filter(p=>aura.book.includes(p.id) && p.tier<=sheet.tier &&
+    p.mana>0 && sheet.mana>=p.mana && supplied(sheet,items,p)).at(-1);
+}
+
+// The skill ceiling, a known spell, a supplied cast and a current
+// enchantment are four different observations. Never infer the last
+// one from ownership of the focus or a successful study action.
+export function weaponReadiness(c,items) {
+  const s=c.magic;
+  if (!s) return;
+  const registry=c.bot.host.TryGetSelfEnchantments?.();
+  const ready=s.auras.filter(a=>s.caster && castable(s,items,a,
+    c.research.itemMagic.auras.find(e=>e.category===a.category)));
+  return {tier:s.tier, conversion:c.life?.conversion?.training, focus:s.focus, tapers:s.tapers, lead:s.lead,
+    learned:s.auras.filter(a=>a.book.length).length, withinSkill:s.auras.filter(a=>a.spell).length,
+    usable:ready.length, active:Array.isArray(registry) ? s.auras.filter(a=>
+      registry.some(e=>e.family===a.category && e.remainingS>0)).length : undefined};
+}
+
 export function missingAura(c,items,registry) {
   const sheet=c.magic;
   if (!(sheet?.tier && sheet.caster && sheet.mana>0) ||
@@ -24,8 +44,7 @@ export function missingAura(c,items,registry) {
   for (const aura of sheet.auras) {
     const entry=c.research.itemMagic.auras.find(a=>a.category===aura.category);
     if (!entry || c.memory.cooldown["aura:"+entry.category]>c.now) continue;
-    const spell=entry.spells.filter(p=>aura.book.includes(p.id) && p.tier<=sheet.tier &&
-      p.mana>0 && sheet.mana>=p.mana && supplied(sheet,items,p)).at(-1);
+    const spell=castable(sheet,items,aura,entry);
     if (!spell) continue;
     if (registry.some(e=>e.family===entry.category && e.remainingS>120 &&
         (entry.spells.find(p=>p.id===e.spellId)?.tier ?? Infinity)>=spell.tier)) continue;
@@ -91,6 +110,7 @@ export function weaponMagic(c,tx) {
       bot.buffSpec=[];
     }
     emit("aura-result",{family:spell.family,spell:spell.id,tier:spell.tier,reason,duration:c.now-start,
+      equipped:!!job.requested,
       observed:landed?.spellId,remaining:landed?.remainingS,mana:c.stats.vitals[5]?.current});
     if (landed) m.auraAt=c.now;
     m.cooldown["aura:"+spell.category]=c.now+(landed ? 60000:180000);

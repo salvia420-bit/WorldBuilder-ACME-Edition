@@ -2263,6 +2263,10 @@ test("only sell confirmed, unbound spare loot and verify inventory plus payment"
   assert.equal(sale.item, 2);
   assert.equal(confirmed(sale, { items: [coins] }), false);
   assert.equal(confirmed(sale, { items: [{ ...coins, stackSize: 1002 }] }), true);
+  const quote = {...sale, sent:true, quoted:3};
+  assert.equal(confirmed(quote, { items: [{ ...coins, stackSize: 1002 }] }), false);
+  assert.equal(confirmed(quote, { items: [{ ...coins, stackSize: 1003 }, spare] }), false);
+  assert.equal(confirmed(quote, { items: [{ ...coins, stackSize: 1003 }] }), true);
   spare.bonded = 1;
   assert.equal(shopOrder(host, 7, inv, m).kind, "buy");
   assert.equal(shopOrder(host, 7, [{ ...coins, stackSize: 0 }], m), null);
@@ -3171,6 +3175,7 @@ test("shop observations distinguish rejected spares from missing terms without r
     assert.equal(quote.spares, 1);
     assert.equal(quote.kitCost, 60);
     assert.equal(quote.terms?.buyAcceptCategories, vendorGuid === 11 ? mask : undefined);
+    assert.deepEqual(quote.declined, vendorGuid === 11 ? mask === 4 ? [] : [4] : undefined);
     assert.equal(order?.kind, expected ? "sell" : undefined);
     assert.doesNotMatch(JSON.stringify(quote), /guid|83294|Healing Kit/i);
   }

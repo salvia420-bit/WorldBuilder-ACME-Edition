@@ -149,7 +149,7 @@ export function installController(bot, options = {}) {
           pinned ? "stationary field walk" : "persistent stagnation") : undefined,
         memory, events: events.splice(0), state, action: bot.kernel.action, hold,
         goal: controller.goal?.key, pose: host.snap?.pose, hp: stats?.vitals[1]?.current,
-        fieldContext: controller.fieldContext?.(host.snap?.pose),
+        fieldContext: controller.fieldContext?.(host.snap?.pose), stock:controller.routeStock?.(),
         maxHp: stats?.vitals[1]?.max,
         stamina: stats?.vitals[3]?.current, maxStamina: stats?.vitals[3]?.max,
         mana: stats?.vitals[5]?.current, maxMana: stats?.vitals[5]?.max,

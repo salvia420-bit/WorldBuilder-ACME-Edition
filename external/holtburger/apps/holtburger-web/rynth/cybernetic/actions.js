@@ -31,13 +31,15 @@ function receipt(order,items) {
 export function confirmed(order, { stats, items, pose, host }) {
   switch (order.kind) {
     case "shop": return order.opened && host.TryGetVendorState(order.guid)?.vendorGuid === order.guid;
-    case "buy": return order.stamina || order.ration || order.reserveKit && order.quoted ? !!(order.sent && order.quoted>0 &&
-      order.coins-count(items,273)===order.quoted && count(items,order.wcid)===order.before+order.amount) :
+    case "buy": return order.stamina || order.ration || order.quoted != null ? !!(order.sent && order.quoted>0 &&
+      order.coins-count(items,273)===order.quoted && count(items,order.wcid)===order.before+(order.amount ?? 1)) :
       count(items,273)<order.coins && count(items,order.wcid)>=order.before+(order.amount ?? 1);
     case "cook": return rationConfirmed(order,items);
     case "study": return items.length>0 && !items.some(i=>i.guid===order.item) &&
       !!host.TryGetKnownSpells?.().includes(order.spell);
     case "sell": return order.batch ? receipt(order,items)?.remaining.length===0 :
+      order.quoted != null ? !!(order.sent && order.quoted>0 && count(items,273)===order.coins+order.quoted &&
+        !items.some(i=>i.guid===order.item)) :
       (order.focusNote ? order.sent && order.wcid===2626 && count(items,273)===order.coins+50000
       : count(items, 273) > order.coins) && !items.some(i => i.guid === order.item);
     case "cram": return items.some(i => i.guid === order.item && i.wcid === order.wcid && i.containerId === order.pack);
@@ -298,13 +300,14 @@ export function transactions(c) {
         repeatRescue:p.repeatRescue || undefined}),
       ...(p.magic && {magic:p.magic,wcid:p.wcid,amount:p.amount,quoted:p.quoted}),
       ...(p.kind==="study" && {spell:p.spell,wcid:p.wcid}),
-      ...(p.kind === "buy" && ok && { spent: p.coins - count(items, 273) }),
+      ...(p.kind === "buy" && ok && { spent: p.coins - count(items, 273), added:count(items,p.wcid)-p.before }),
       ...(p.kind==="buy" && !p.magic && {wcid:p.wcid,before:p.before,reserveKit:p.reserveKit,
         amount:p.amount,quoted:p.quoted,projected:p.projected}),
       ...((p.stamina || p.ration || p.kind==="cook") && {wcid:p.wcid,amount:p.amount,quoted:p.quoted,
         stamina:p.stamina,ration:p.ration,projected:p.projected,chance:p.chance}),
       ...(p.kind === "sell" && ok && {wcid:sold?.removed[0].wcid ?? p.wcid,received:count(items,273)-p.coins}),
-      ...(sold && {sold:sold.removed.map(i=>i.wcid),rejected:sold.remaining.length}),
+      ...(sold && {sold:sold.removed.map(i=>i.wcid),rejected:sold.remaining.length,
+        subtotal:sold.removed.reduce((sum,line)=>sum+line.price,0)}),
       ...(p.upgrade && { wcid: p.wcid, mask: p.mask, before: p.before, value: p.value, skill: p.skill,
         ...(p.hand && {hand:p.hand}) }) });
     if (p.kind === "removeHead" && ok) {
