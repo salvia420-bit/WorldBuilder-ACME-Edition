@@ -653,7 +653,7 @@ def summarize(prior, rows, end, levels=None):
             if e.get("kind") == "door":
                 counts["doorOpens"] += 1
             if e.get("kind") in ("raise", "sell", "buy", "equip", "recall", "cram", "merge"):
-                counts[e["kind"]] += 1
+                counts[e["kind"]] += len(e.get("sold") or [1]) if e["kind"] == "sell" else 1
         elif kind == "unconfirmed":
             if e.get("kind") == "door":
                 counts["doorUnconfirmed"] += 1

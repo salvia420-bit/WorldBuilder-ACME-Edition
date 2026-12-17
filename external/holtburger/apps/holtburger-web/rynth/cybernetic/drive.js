@@ -791,7 +791,7 @@ export function drive(c) {
       const key = "shop:" + p.wcid + ":" + tile(p);
       if (!(m.cooldown[key] > c.now) ||
           !["blocked", "unreachable", "timeout"].includes(m.places[key]?.outcome)) continue;
-      const room = tradeRoom(h, items, m);
+      const room = tradeRoom(h, items, m,study && c.research.trade);
       if (!needsShop(items,m,room,c.kitUses) ||
           !marketRoute(p,key,distance(pose,p),room,adaptive ? m:undefined,items,c.kitUses).priority) continue;
       delete m.cooldown[key];
@@ -829,7 +829,7 @@ export function drive(c) {
     const seekXp = limitTravel && gap >= 60000;
     const recent = adaptive ? Object.values(m.seen).filter(p =>
       p.objCellId >>> 16 === region && c.now - p.at < 600000) : [];
-    const room=tradeRoom(h,items,m);
+    const room=tradeRoom(h,items,m,study && c.research.trade);
     const trading=study && !study.active && !dungeon?.active && !lab.onMission;
     const magic=trading && magicNeeds(c,items,room);
     const bottles=trading && staminaNeeds(c,items,room);
@@ -1117,7 +1117,8 @@ export function drive(c) {
             rememberStock(m, target, rows);
             emit("shop-quote", { key: goal.key, ...quote });
           }
-        },study ? goal.key : undefined,study ? c.kitUses : undefined,goal.reserveKit && goal.guid===target.guid);
+        },study ? goal.key : undefined,study ? c.kitUses : undefined,goal.reserveKit && goal.guid===target.guid,
+        study && c.research.trade);
         if (study && !goal.reserveKit && stock.length && (!order || order.kind==="buy" && c.kitUses>=6)) {
           const vendor=h.TryGetVendorState(target.guid);
           if (vendor?.vendorGuid===target.guid) {

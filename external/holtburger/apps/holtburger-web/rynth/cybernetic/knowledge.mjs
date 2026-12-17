@@ -10,6 +10,7 @@ import { surfaceGuide } from "./surface.js";
 import { networkGuide } from "./network.mjs";
 import { trophyGuide } from "./trophy_guide.mjs";
 import { itemMagicGuide } from "./item_magic.js";
+import { townGuide } from "./town_trade.js";
 import { lifeMagicGuide } from "./life_magic.js";
 import { rationGuide, rationVendorIds } from "./rations.js";
 import { staminaGuide, staminaVendorIds } from "./stamina.js";
@@ -416,6 +417,7 @@ export function worldModel(db, observations = []) {
       indoorGroups,indoorPairs:indoorPairs(db),
       trophies:trophyGuide(db,dungeons.sites,dungeons.network),
       stones,magicVendors,outdoorBuyers,itemMagic:itemMagicGuide(claims,dat.ladders,dat),
+      trade:townGuide(dat.spells),
       lifeMagic:lifeMagicGuide(claims,dat),
       provisionVendors,stamina:staminaGuide(claims),rations:rationGuide(claims,dat.xp,dat.skills),
       creatureLevels:Object.fromEntries(creatures.map(p => [p.wcid,p.level])),

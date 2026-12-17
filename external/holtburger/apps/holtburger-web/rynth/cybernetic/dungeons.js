@@ -591,7 +591,7 @@ function provenRefill(c,pose,live,admits,pack,afterReturn,items) {
   if (recall && distance(home,gate)>180 || crossesHazard(worldXY(from.objCellId,from.x,from.y),
       worldXY(gate.objCellId,gate.x,gate.y),approachHazards(c,c.research.regional || [],live,
         afterReturn || recall ? home : undefined))) return;
-  const room=selling && tradeRoom(host,items,m);
+  const room=selling && tradeRoom(host,items,m,c.research.trade);
   let best;
   for (const town of net.towns) {
     if (history.townUntil?.[town.gate.wcid]>now || distance(pose,town.landing)<1200 ||
@@ -1530,7 +1530,7 @@ export function dungeonStudy(c,field) {
         const needsKit=pack?.kits===0 && pack.kitUses===0 || refill>0 && pack?.kits===1 &&
           Number.isInteger(pack.kitUses) && pack.kitUses>0 && pack.kitUses<=refill;
         const sale=selling && pack?.kitUses>=6 && pack.burdenPercent>100 &&
-          paidOffers(m,run.outdoor.supplier,tradeRoom(c.bot.host,items,m))>0;
+          paidOffers(m,run.outdoor.supplier,tradeRoom(c.bot.host,items,m,c.research.trade))>0;
         const valid=verify && (selling ? sale:needsKit) &&
           pack.free>=2 && pack.burdenPercent<150 &&
           stall && paidStall(c,run.outdoor.supplier,pose)===stall &&

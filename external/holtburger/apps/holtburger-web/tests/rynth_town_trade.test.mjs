@@ -1,0 +1,141 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {townGuide} from "../rynth/cybernetic/town_trade.js";
+import {freshMemory} from "../rynth/cybernetic/memory.js";
+import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
+import {tradeRoom,shopOrder,needsShop} from "../rynth/cybernetic/economy.js";
+
+const trade=townGuide(JSON.parse(readFileSync(new URL("../data/spells-catalog.json",import.meta.url))).spells);
+const key="shop:718:1234";
+function setup() {
+  const m=freshMemory(7),sent=[],events=[];
+  Object.assign(m,{elapsed:200000,level:30,meleeBuild:true,loot:{},markets:{[key]:{blocked:0}}});
+  m.quests.earlyExit=true;
+  const cash={wcid:273,guid:10,stackSize:1200};
+  const hand={wcid:4199,guid:11,equipMask:0x100000,itemType:1,skill:44,damage:18};
+  const stats={level:30,skills:Object.fromEntries(Array.from({length:55},(_,k)=>[k,{training:k===44?3:1}]))};
+  const items=[cash,hand], profile={vendorGuid:1,buyAcceptCategories:0x7fffffff};
+  const vendor={vendorGuid:1,items:[],buyMultiplier:.9};
+  const h={snap:{},TryGetPlayerStats:()=>stats,TryGetPlayerInventory:()=>items,TryGetBurden:()=>77,
+    TryGetVendorState:()=>vendor,TryGetVendorProfile:()=>profile,TryGetObjectDescFlags:()=>0,
+    TryGetPackRoom:()=>({freeItemSlots:62,main:{free:10}}),
+    TryGetObjectIntProperty:(g,k)=>k===5?items.find(i=>i.guid===g)?.weight:undefined,
+    TryGetObjectAppraisal:g=>{
+      const r=items.find(i=>i.guid===g);
+      return r && {guid:g,identifySuccess:true,spellBook:r.spells || [],weaponProfile:{
+        weapon_skill:r.skill,damage:r.damage,damage_variance:.5,weapon_time:30,weapon_offense:1}};
+    },tryClaimItemAction:()=>true,releaseItemAction(){},
+    SellToVendor:(g,a)=>{sent.push([g,a]);return true;}};
+  const c={memory:m,vendor:1,stats,kitUses:80,bot:{host:h},research:{trade},now:m.elapsed,
+    emit:(k,e)=>events.push([k,e]),finish(){}};
+  const tx=transactions(c);
+  function add(wcid,name,itemType,other={}) {
+    const i={guid:100+items.length,wcid,name,itemType,stackSize:1,value:454,weight:5,...other};
+    m.loot[i.guid]=wcid;
+    items.push(i);
+    return i;
+  }
+  const room=()=>tradeRoom(h,items,m,trade);
+  const order=()=>shopOrder(h,1,items,m,null,key,c.kitUses,false,trade);
+  return {m,c,h,stats,items,order,add,room,events,profile,vendor,tx,cash,sent};
+}
+
+test("separate buyers take gems, spare drops and common scrolls even after burden falls",()=>{
+  const {m,items,add,order,room,profile}=setup();
+  const gem=add(2413,"Agate",2048);
+  const spoon=add(243,"Dinner Plate",256,{validLocations:0x400000});
+  const axe=add(303,"Hand Axe",1,{validLocations:0x100000,skill:45});
+  const scroll=add(5493,"Scroll of Acid Blast III",8192,{value:18});
+  add(1637,"Scroll of Acid Blast",8192,{value:18});
+  add(1588,"Aura of Blood Drinker Self",8192);
+  add(2702,"Scroll of Imperil Other II",8192,{value:18});
+  add(15269,"Foci of Artifice",128);
+  add(20631,"Prismatic Taper",4096);
+  add(2472,"Wand",32768);
+  add(10844,"Gardener Pincer",128);
+  add(628,"Handy Healing Kit",128);
+  add(2470,"Stamina Elixir",128);
+  for(let i=0;i<5;i++) add(27331,"Minor Mana Stone",524288);
+  for(let i=0;i<3;i++) add(513,"Plain Lockpick",16384);
+  assert.equal(needsShop(items,m,room(),80),true);
+  profile.buyAcceptCategories=0x808;
+  assert.deepEqual(order().batch.map(i=>i.item),[gem.guid]);
+  profile.buyAcceptCategories=0x101;
+  assert.deepEqual(order().batch.map(i=>i.item),[spoon.guid,axe.guid]);
+  profile.buyAcceptCategories=0xcb000;
+  assert.deepEqual(order().batch.map(i=>i.wcid).sort((a,b)=>a-b),[scroll.wcid,27331,27331]);
+  assert.equal(room().goods.length,7);
+});
+
+test("keep equipment, better rolls, trained options, unknown or rare effects and unverified items",()=>{
+  const {h,stats,items,add,room,m}=setup();
+  const arm=(patch={})=>add(303,"Hand Axe",1,{validLocations:0x100000,skill:45,...patch});
+  const ok=arm({spells:[1613,1623]});
+  for(const p of [{spells:[2558]},{spells:[5154]},{spells:[999999]},{skill:44,damage:25},
+      {equipMask:1},{stackSize:2},{attuned:1},{bonded:1},{requiresBackpackSlot:true},{value:0},
+      {skill:46},{wcid:9999},{validLocations:0},{value:10001}]) arm(p);
+  stats.skills[46].training=2;
+  delete m.loot[arm().guid];
+  for (const k of [17,171,179,265]) arm({attribute:k});
+  h.TryGetObjectIntProperty=(g,k)=>items.find(i=>i.guid===g)?.attribute===k ? 1:0;
+  const retained=arm(),quest=arm(),unknown=arm();
+  h.TryGetObjectBoolProperty=(g,k)=>g===retained.guid && k===91;
+  h.TryGetObjectStringProperty=(g,k)=>g===quest.guid && k===33 ? "quest":null;
+  h.TryGetObjectDescFlags=g=>g===unknown.guid?undefined:0;
+  assert.deepEqual(room().goods,[ok]);
+  m.magicSwap={};
+  assert.deepEqual(room().goods,[]);
+});
+
+test("sell up to eight current items and require their removal plus the exact receipt",()=>{
+  const {add,c,items,cash,tx,order,sent,m,events}=setup();
+  for(let i=0;i<10;i++) add(2414,"Azurite",2048);
+  const p={...order(),key};
+  assert.equal(p.batch.length,8);
+  assert.equal(tx.issue(p),true);
+  assert.equal(tx.issue(p),false);
+  assert.equal(sent[0][1].length,8);
+  cash.stackSize+=p.quoted;
+  assert.equal(confirmed(m.pending,{items}),false);
+  items.splice(2,8);
+  cash.stackSize--;
+  tx.reconcile({},items);
+  assert.ok(m.pending);
+  cash.stackSize++;
+  tx.reconcile({},items);
+  assert.equal(m.pending,null);
+  assert.equal(m.metrics.sales,8);
+  assert.equal(events.find(([k])=>k==="confirmed")[1].sold.length,8);
+  assert.equal(order().batch.length,2);
+  assert.equal(c.vendor,1);
+});
+
+test("recheck the entire offer before sending and reconcile a rejected subset once",()=>{
+  const {add,c,items,cash,tx,order,sent,m,events,profile}=setup();
+  const x=add(2416,"Malachite",2048);
+  add(2413,"Agate",2048);
+  const p={...order(),key};
+  x.bonded=1;
+  assert.equal(tx.issue(p),false);
+  x.bonded=0;
+  const categories=profile.buyAcceptCategories;
+  profile.buyAcceptCategories=1;
+  assert.equal(tx.issue(p),false);
+  profile.buyAcceptCategories=categories;
+  assert.equal(tx.issue({...p,quoted:1}),false);
+  assert.equal(sent.length,0);
+  assert.equal(tx.issue(p),true);
+  items.splice(2,1);
+  cash.stackSize+=p.batch[0].price;
+  tx.reconcile({},items);
+  assert.ok(m.pending);
+  m.elapsed=c.now+=8000;
+  tx.reconcile({},items);
+  const result=events.find(([k])=>k==="confirmed")[1];
+  assert.deepEqual(result.sold,[2416]);
+  assert.equal(result.rejected,1);
+  assert.equal(m.metrics.sales,1);
+  assert.equal(order(),null);
+  assert.equal(sent.length,1);
+});

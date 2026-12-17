@@ -1,7 +1,7 @@
 // One outstanding transaction. Verify the effect, including after a relog.
 // A sent packet or a use-done event alone cannot confirm a reward.
 import { hearContract, acceptContract, guardConfirmed } from "./contracts.js";
-import { count } from "./economy.js";
+import { count, shopOrder } from "./economy.js";
 import { distance } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { progress, record } from "./memory.js";
@@ -14,6 +14,20 @@ import { paidStall } from "./resupply.js";
 import { rationConfirmed, rationPrompt, sendRation } from "./rations.js";
 import { rememberSupply } from "./stamina.js";
 
+// ACE can accept part of a basket. Require an exact payment for the
+// removed subset and identifiable, unchanged copies for any refusals.
+function receipt(order,items) {
+  if (!order.sent || !order.batch?.length) return;
+  const removed=[],remaining=[];
+  for (const line of order.batch) {
+    const item=items.find(i=>i.guid===line.item);
+    if (item && item.wcid!==line.wcid) return;
+    (item ? remaining:removed).push(line);
+  }
+  if (removed.length && count(items,273)===order.coins+removed.reduce((sum,b)=>sum+b.price,0))
+    return {removed,remaining};
+}
+
 export function confirmed(order, { stats, items, pose, host }) {
   switch (order.kind) {
     case "shop": return order.opened && host.TryGetVendorState(order.guid)?.vendorGuid === order.guid;
@@ -23,7 +37,8 @@ export function confirmed(order, { stats, items, pose, host }) {
     case "cook": return rationConfirmed(order,items);
     case "study": return items.length>0 && !items.some(i=>i.guid===order.item) &&
       !!host.TryGetKnownSpells?.().includes(order.spell);
-    case "sell": return (order.focusNote ? order.sent && order.wcid===2626 && count(items,273)===order.coins+50000
+    case "sell": return order.batch ? receipt(order,items)?.remaining.length===0 :
+      (order.focusNote ? order.sent && order.wcid===2626 && count(items,273)===order.coins+50000
       : count(items, 273) > order.coins) && !items.some(i => i.guid === order.item);
     case "cram": return items.some(i => i.guid === order.item && i.wcid === order.wcid && i.containerId === order.pack);
     case "merge": return items.find(i => i.guid === order.dst)?.stackSize === order.dstSize + order.amount &&
@@ -134,6 +149,13 @@ export function transactions(c) {
     if (order.quest === "earlyExit" && m.exitReadyAt > c.now) return false;
     if (order.focusNote && (order.kind!=="sell" || order.wcid!==2626 || !order.item ||
         m.trophies?.[10844]?.note!==order.item || m.trophies[10844].redeemSent)) return false;
+    if (order.batch) {
+      if (order.kind!=="sell" || order.focusNote || !order.batch.length || order.batch.length>8 ||
+          !c.research?.trade || !h.TryGetPlayerInventory || c.vendor!==order.guid) return false;
+      const current=shopOrder(h,order.guid,h.TryGetPlayerInventory(),m,null,order.key,c.kitUses,false,c.research.trade);
+      if (!current?.batch || current.coins!==order.coins || current.quoted!==order.quoted ||
+          JSON.stringify(current.batch)!==JSON.stringify(order.batch)) return false;
+    }
     if (order.kind === "train" && (c.stats.skills?.[order.id]?.training!==1 ||
         h.TryGetSkillCredits?.()!==order.beforeCredits || !(order.beforeCredits>=order.cost))) return false;
     if (order.kind !== "raise" && order.kind !== "train" && !h.tryClaimItemAction(owner)) return false;
@@ -143,7 +165,7 @@ export function transactions(c) {
       buy: () => h.BuyFromVendor(guid, [{ itemGuid: item, amount: order.amount ?? 1 }]),
       cook: () => sendRation(c,order),
       study: () => h.UseObject(item),
-      sell: () => h.SellToVendor(guid, [{ itemGuid: item, amount: 1 }]),
+      sell: () => h.SellToVendor(guid, (order.batch || [{item}]).map(i=>({itemGuid:i.item,amount:1}))),
       merge: () => h.MergeStacks(order.src, order.dst, order.amount),
       cram: () => h.MoveItemToContainer(item, order.pack, 0),
       equip: () => h.SetWielded(item, mask),
@@ -192,7 +214,9 @@ export function transactions(c) {
   function reconcile(pose, items) {
     const p = m.pending;
     if (!p) return;
-    const ok = confirmed(p, { stats: c.stats, items, pose, host: h });
+    const sold=p.kind==="sell" && p.batch && receipt(p,items);
+    const ok = p.batch ? !!sold && (!sold.remaining.length || c.now-p.at>=8000) :
+      confirmed(p,{stats:c.stats,items,pose,host:h});
     if (!ok && p.kind==="cook") rationPrompt(c,p,items);
     // A failed magical return must not strand a traveller. Do not
     // replay the spell or move after an unrecognised teleport.
@@ -230,6 +254,15 @@ export function transactions(c) {
     if (!ok && p.sent && !(p.kind === "door" && p.locked) && c.now - p.at < wait) return;
     h.releaseItemAction(owner);
     m.pending = null;
+    if (p.batch && p.sent && (!ok || sold.remaining.length)) {
+      const site=m.markets?.[p.key];
+      if (site) {
+        const refused=site.refused ??= {};
+        for (const [k,t] of Object.entries(refused)) if (t<=c.now) delete refused[k];
+        for (const line of (sold?.remaining || p.batch))
+          if (items.some(i=>i.guid===line.item && i.wcid===line.wcid)) refused[line.item]=c.now+1800000;
+      }
+    }
     if (ok && (p.stamina || p.kind==="cook")) rememberSupply(m,p,items);
     if (ok && p.focusNote && m.trophies?.[10844]?.note===p.item) m.trophies[10844].credited=true;
     if (p.kind==="give" && p.trade?.trophy) trophyResult(c,p,ok,items);
@@ -269,7 +302,8 @@ export function transactions(c) {
       ...(p.kind==="buy" && !p.magic && {wcid:p.wcid,before:p.before,reserveKit:p.reserveKit}),
       ...((p.stamina || p.ration || p.kind==="cook") && {wcid:p.wcid,amount:p.amount,quoted:p.quoted,
         stamina:p.stamina,ration:p.ration,projected:p.projected,chance:p.chance}),
-      ...(p.kind === "sell" && ok && { wcid:p.wcid, received:count(items,273)-p.coins }),
+      ...(p.kind === "sell" && ok && {wcid:sold?.removed[0].wcid ?? p.wcid,received:count(items,273)-p.coins}),
+      ...(sold && {sold:sold.removed.map(i=>i.wcid),rejected:sold.remaining.length}),
       ...(p.upgrade && { wcid: p.wcid, mask: p.mask, before: p.before, value: p.value, skill: p.skill,
         ...(p.hand && {hand:p.hand}) }) });
     if (p.kind === "removeHead" && ok) {
@@ -381,7 +415,7 @@ export function transactions(c) {
     }
     if (p.kind === "buy") m.metrics.purchases++;
     if (p.kind==="buy" && p.magic && p.wcid===136) m.magicPack=true;
-    if (p.kind === "sell") m.metrics.sales++;
+    if (p.kind === "sell") m.metrics.sales+=sold?.removed.length ?? 1;
     if (p.kind === "merge") m.metrics.merges = (m.metrics.merges || 0) + 1;
     if (p.kind === "cram") m.metrics.packMoves = (m.metrics.packMoves || 0) + 1;
     if (p.kind === "raise") {

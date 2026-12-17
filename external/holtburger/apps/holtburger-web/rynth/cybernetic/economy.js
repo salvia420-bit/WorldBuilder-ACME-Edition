@@ -2,6 +2,7 @@
 // treasure with an observed price and an accepting shop is eligible.
 import { vendorLineCost, vendorSaleCredit, vendorAcceptability, VENDOR_ACCEPT } from "../../plugins/commerce_logic.js";
 import { planCram, planStack } from "../vt/support/inventory_mgr.js";
+import { accepts, townGoods } from "./town_trade.js";
 
 export const reserveSlots = 2;
 export const kitTarget = 12;
@@ -133,9 +134,13 @@ function weaponOffers(host,items,m) {
 
 // At 145% load ACE already applies a 0.55 multiplier to defense.
 // A buying trip can still prefer a healer when there is nothing to sell.
-export function tradeRoom(host, items, memory) {
+export function tradeRoom(host, items, memory, guide) {
   const room = host.TryGetPackRoom();
   const burden=host.TryGetBurden?.();
+  if (room && guide && memory?.meleeBuild) {
+    const goods=townGoods(host,items,memory,guide,i=>freeLoot(i,memory) && ordinaryWeapon(host,i)) || [];
+    return {...room,goods,heavy:burden>100,weapons:goods.filter(i=>i.itemType===1 || i.itemType===256)};
+  }
   const trim=memory?.meleeBuild && memory.quests?.earlyExit && !memory.magicSwap && !memory.headChange &&
     Number.isFinite(burden) && burden>100;
   if (!room || !(trim || burden>=150)) return room;
@@ -154,13 +159,13 @@ export function keepLight(memory,burden) {
 // last terms still cover the particular weapons now in the pack.
 export function paidOffers(memory,key,room) {
   const site=memory.markets?.[key],quote=site?.quote,t=quote?.terms,now=memory.elapsed;
-  if (!(room?.heavy && room.main?.free>=1 && room.freeItemSlots>=2 && room.weapons?.length &&
+  const goods=room?.goods || room?.weapons;
+  if (!(room?.heavy && room.main?.free>=1 && room.freeItemSlots>=2 && goods?.length &&
       site?.blocked===0 && Number.isFinite(site.sold) && site.sold>=0 && now>=site.sold && now-site.sold<43200000 &&
       Number.isFinite(quote?.at) && quote.at>=0 && now>=quote.at && now-quote.at<21600000 &&
       Number.isInteger(t?.buyAcceptCategories) && Number.isFinite(t.buyMultiplier) && t.buyMultiplier>0) ||
       memory.cooldown?.[key]>now) return 0;
-  return room.weapons.filter(i=>(t.buyAcceptCategories & i.itemType) &&
-    vendorAcceptability(t,i)===VENDOR_ACCEPT.OK && vendorSaleCredit(i,t)>0).length;
+  return goods.filter(i=>accepts(t,i)).length;
 }
 
 export function rememberStock(memory, { wcid, name }, rows) {
@@ -278,6 +283,8 @@ const specialties = [
   [/\b(?:bowyer|fletcher)\b/i, 256],
   [/\b(?:jewell?er|gem seller)\b/i, 8], [/\btailor\b/i, 4],
   [/\barmou?rer\b/i, 2], [/\bweaponsmith\b/i, 1],
+  [/\b(?:jewell?er|gem seller)\b/i, 2048], [/\b(?:scrivener|archmage)\b/i,8192],
+  [/\barchmage\b/i,524288], [/\b(?:healer|apothecary)\b/i,128],
 ];
 function matchesTrade(vendor, spares) {
   return specialties.some(([pattern, category]) =>
@@ -480,6 +487,7 @@ export function needsShop(items, memory, room, uses) {
 }
 
 function sparesForSpace(items, memory, room) {
+  if (room.goods) return room.goods.slice();
   const full = room.heavy || room.freeItemSlots < 10;
   if (!full && room.main.free > 1) return [];
   // A second copy is not permission to bypass the skill, quest or
@@ -494,18 +502,21 @@ function sparesForSpace(items, memory, room) {
 
 // A quote is evidence for a future travel decision. Keep live object IDs
 // and complete vendor inventories out of the remembered terms.
-export function shopOrder(host, guid, items, memory, report, key, uses, reserve=false) {
+export function shopOrder(host, guid, items, memory, report, key, uses, reserve=false, guide) {
   const v = host.TryGetVendorState(guid);
-  const room = tradeRoom(host, items, memory);
+  const room = tradeRoom(host, items, memory, guide);
   if (v?.vendorGuid !== guid || !room || room.freeItemSlots < 1) return null;
   const coins = count(items, 273);
   const profile = host.TryGetVendorProfile(guid);
   const spares = sparesForSpace(items, memory, room);
-  if (!spares.length && key && profile?.vendorGuid===guid) {
+  if (!room.goods && !spares.length && key && profile?.vendorGuid===guid) {
     const offer=kitFundingOffer(memory,items,room,uses,key,{...profile,buyMultiplier:v.buyMultiplier});
     if (offer) spares.push(offer);
   }
-  const eligible = profile?.vendorGuid === guid ? spares.filter(i =>
+  const terms={...profile,buyMultiplier:v.buyMultiplier};
+  const refused=memory.markets?.[key]?.refused;
+  const eligible = profile?.vendorGuid === guid ? spares.filter(i => room.goods ?
+    accepts(terms,i) && !(refused?.[i.guid]>memory.elapsed) :
     (!(launchers.has(i.wcid) || otherWeapons.has(i.wcid)) || Number.isFinite(v.buyMultiplier) && v.buyMultiplier>0 &&
       Number.isInteger(profile.buyAcceptCategories) && (profile.buyAcceptCategories & i.itemType)) &&
     vendorAcceptability(profile, i) === VENDOR_ACCEPT.OK && vendorSaleCredit(i, v) > 0) : null;
@@ -531,6 +542,22 @@ export function shopOrder(host, guid, items, memory, report, key, uses, reserve=
   const urgent=memory.quests?.earlyExit && (lowKit(items,uses) || !held && uses===0);
   if (kit && room.main.free > 1 && held < 2 && cost > 0 && cost <= limit && (!sale || urgent))
     return { kind: "buy", guid, item: kit.itemGuid, wcid: kit.wcid, coins, before: count(items, kit.wcid) };
+  if (room.goods && sale && room.main.free>=1) {
+    const batch=[];
+    let quoted=0;
+    // Leave room for the payout before ACE removes the goods. Keep
+    // the entire receipt within one 25,000-pyreal coin stack.
+    for(const i of eligible) {
+      // ACE rounds its single-precision multiplication before flooring.
+      const price=Math.max(1,Math.floor(Math.fround(Math.fround(v.buyMultiplier)*i.value)+.1));
+      if (batch.length>=8 || quoted+price>25000) break;
+      if (batch.some(b=>b.item===i.guid)) continue;
+      batch.push({item:i.guid,wcid:i.wcid,price});
+      quoted+=price;
+    }
+    if (batch.length) return {kind:"sell",item:sale.guid,wcid:sale.wcid,guid,coins,batch,quoted};
+  }
+  if (room.goods && sale) return null;
   if (reserve && kit?.wcid===628 && kit.name==="Handy Healing Kit" &&
       reserveKit(memory,items,key,uses,room,host.TryGetBurden?.()) && cost===memory.markets[key].kitPaid)
     return {kind:"buy",guid,item:kit.itemGuid,wcid:628,coins,before:held,reserveKit:true};

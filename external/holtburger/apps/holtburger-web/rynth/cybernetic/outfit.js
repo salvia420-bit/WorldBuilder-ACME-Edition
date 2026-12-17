@@ -1,6 +1,7 @@
 // Only the ordinary character sheet, inventory and appraisal replies are
 // inputs here. The wiki's "typical" armor level may differ for each copy.
 import { trinket } from "./fieldwork.js";
+import { tradeAppraisal } from "./town_trade.js";
 
 const HAND = 0x100000, SHIELD = 0x200000, TRINKET = 0x4000000;
 const BODY = 0x7e00 | 0x100 | 0x20 | 1;
@@ -244,6 +245,17 @@ export function outfit(c) {
     if (request && host.RequestId && !c.memory.pending && !host.snap.busy && !host.snap.castBusy) {
       asked.set(request.guid, c.now + 60000);
       host.RequestId(request.guid);
+    }
+    // Rings and launchers are outside the armor survey. Check one
+    // witnessed drop at a time, behind equipment and combat.
+    if (!request && c.research?.trade && c.memory.meleeBuild && host.RequestId &&
+        !c.memory.pending && !host.snap.busy && !host.snap.castBusy && !c.bot.combat?.locked) {
+      const extra=items.find(i=>!i.equipMask && c.memory.loot?.[i.guid]===i.wcid &&
+        tradeAppraisal(i) && !(asked.get(i.guid)>c.now) && !host.TryGetObjectAppraisal?.(i.guid)?.identifySuccess);
+      if (extra) {
+        asked.set(extra.guid,c.now+60000);
+        host.RequestId(extra.guid);
+      }
     }
   }
   return { survey, known, ready: () => since != null && (!outstanding || c.now - since > 90000),
