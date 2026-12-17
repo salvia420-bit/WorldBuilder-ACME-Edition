@@ -2,12 +2,14 @@
 // the target of an interaction, and a name alone never authorizes a transfer.
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
 import { findPath, findExitPath, toLegs, isUprightDoor, walkableExitDoor, edgeKey } from "../indoor_router.js";
-import { needsShop, outOfKits, marketRoute } from "./economy.js";
+import { count, needsShop, outOfKits, marketRoute, healingKit, lowKit, kitLimit } from "./economy.js";
 import { utility, random } from "./memory.js";
 import { distance } from "./trail.js";
 import { productiveAreas } from "./grounds.js";
-import { yieldBonus } from "./yields.js";
+import { poorAward, yieldBonus } from "./yields.js";
 import { doorCost } from "./doors.js";
+import { trialContact } from "./prospect.js";
+import { magicMarket } from "./magic_shop.js";
 export { distance };
 
 // Random outdoor frontiers have no authoritative elevation. The shared
@@ -92,10 +94,11 @@ function street(graph, cell, excludeEdges, approachFrom, avoid) {
   if (!exit?.exitDoor) return null;
   let best;
   const sensed = [...grounded.values()].some(n => n.doors?.some(d => d.passage));
-  const exits = sensed ? [...grounded.keys()].filter(id => grounded.get(id).exits?.length) : [exit.exitCell];
+  const compare = sensed || !!avoid || approachFrom?.kind === "leave";
+  const exits = compare ? [...grounded.keys()].filter(id => grounded.get(id).exits?.length) : [exit.exitCell];
   for (const exitCell of exits) {
     const room = grounded.get(exitCell);
-    const path = sensed ? findPath(grounded, cell, exitCell, { bodySized: true, excludeEdges,
+    const path = compare ? findPath(grounded, cell, exitCell, { bodySized: true, excludeEdges,
       edgePenalty: (a,b) => doorCost(grounded,a,b) }) : exit.path;
     if (!path) continue;
     let travel = 0;
@@ -112,9 +115,18 @@ function street(graph, cell, excludeEdges, approachFrom, avoid) {
       if (!Number.isFinite(scale)) continue;
       const outside = worldToOutdoorCell(at.x + normal.x * scale, at.y + normal.y * scale, bottom);
       const point = { ...outside, objCellId: outside.lb };
-      const retry = avoid && distance(avoid, point) < 1;
-      const score = travel + (door.passage?.cost ?? 0) +
-        (approachFrom ? distance(approachFrom, point) : 0) + (retry ? 1000 : 0);
+      // A fresh open leaf is better evidence than yesterday's failed
+      // approach. A failure may demote a door, never ban the only exit.
+      const retry = avoid && door.passage?.mode !== "open" && distance(avoid, point) < 1;
+      // An upper balcony and the door we used can share a LandCell.
+      // Prefer a recently observed street height over a floor change.
+      // When executing a chosen exit, preserve that exact opening if
+      // it is still accessible in the new observation.
+      const metres = approachFrom ? distance(approachFrom, point) : 0;
+      const balcony = approachFrom && metres <= 12 && Math.abs(approachFrom.z - bottom) > 1.5;
+      const alternate = approachFrom?.kind === "leave" && metres > 1;
+      const score = travel + (door.passage?.cost ?? 0) + metres +
+        (balcony ? 96 : 0) + (retry ? 48 : 0) + (alternate ? 1000 : 0);
       if (!best || score < best.score)
         best = { path, exitCell, exitDoor: door, outside: { ...outside, arriveM: 1 }, score };
     }
@@ -129,6 +141,12 @@ function wayOut(graph, pose, memory) {
   const from = p && memory.elapsed - p.at < 600000 && distance(pose, p) < 24 ? p : null;
   const avoid = failed && memory.elapsed - failed.at < 300000 ? failed : null;
   return street(graph, pose.objCellId, null, from, avoid);
+}
+
+// A cooldown belongs to an opening. Two doors on the same building can
+// lead to the same outdoor tile, even on different floors.
+function leaveKey(p) {
+  return "leave::" + tile(p) + ":" + [p.x,p.y,p.z].map(v => Math.round(2*v)).join(",");
 }
 
 // A one-way drop can leave the arrival portal visible upstairs. Require
@@ -161,23 +179,54 @@ export function sealedFloor(graph, pose, memory, live) {
 // Limit recall to a repeated failure at the current exit.
 export function stranded(graph, pose, memory) {
   if (!memory.quests.earlyExit || !isEnvCellId(pose.objCellId) ||
-      memory.elapsed - memory.progress < 300000 || memory.recallAfter > memory.elapsed) return false;
+      memory.recallAfter > memory.elapsed || memory.assignment || memory.pending || memory.recoveringSince != null)
+    return false;
+  const last = memory.blockedExit, street = memory.streetPose;
+  // An indoor loop can alternate between doors and keep resetting
+  // exploration progress. Bound the whole visit after failed exits.
+  if (last?.attempts >= 3 && street && last.at > street.at &&
+      memory.elapsed - last.at <= 60000 && memory.elapsed - street.at >= 90000 &&
+      memory.elapsed - (memory.metrics?.lastXpMs || 0) >= 90000 &&
+      distance(pose,street) < 24 && distance(pose,last) < 24) return true;
+  if (memory.elapsed - memory.progress < 300000) return false;
   const exit = wayOut(graph, pose, memory);
   if (!exit) return false;
   const point = { ...exit.outside, objCellId: exit.outside.lb };
-  const site = memory.places["leave::" + tile(point)];
+  const site = memory.places[leaveKey(point)] ?? memory.places["leave::" + tile(point)];
   return !!site && site.streak >= 3 && ["blocked", "timeout"].includes(site.outcome)
     && site.at > memory.progress && memory.elapsed - site.at <= 300000;
+}
+
+// A window may occupy its own thin cell. Require matching apertures on
+// both sides and measure the use range from the outer edge of the sill.
+function* streetWindows(graph,id,room,floor) {
+  for (const inner of room.doors || []) {
+    if (!isUprightDoor(inner)) continue;
+    if (room.exits?.includes(inner.other)) {
+      yield inner;
+      continue;
+    }
+    const bay = graph.get(inner.other);
+    if (bay?.neighbors?.length !== 1 || bay.neighbors[0] !== id || bay.exits?.length !== 1 ||
+        !(inner.bottom >= floor + .75 && inner.bottom <= floor + 1.4 && inner.bottom + inner.height > floor + 1.8)) continue;
+    const back = bay.doors?.find(d => d.other === id && isUprightDoor(d));
+    const outer = bay.doors?.find(d => d.other === bay.exits[0] && isUprightDoor(d));
+    if (!back || !outer || Math.hypot(back.at.x-inner.at.x,back.at.y-inner.at.y) > .05 ||
+        Math.abs(outer.bottom-inner.bottom) > .1 || Math.abs(back.bottom-inner.bottom) > .1) continue;
+    const { x,y } = inner.normal;
+    const dx = outer.at.x - inner.at.x, dy = outer.at.y - inner.at.y;
+    if (x * back.normal.x + y * back.normal.y < -.98 && x * outer.normal.x + y * outer.normal.y > .98 &&
+        dx * x + dy * y > 0 && Math.hypot(dx,dy) <= 1 && Math.abs(x*dy-y*dx) <= .1) yield outer;
+  }
 }
 
 // Some merchants stand directly behind an open counter. Stop on the
 // pavement and try a normal use from there. Never walk over the sill.
 function counter(graph, vendor, pose) {
   const room = graph?.get(vendor.objCellId);
-  if (!room?.exits?.length || vendor.skipCounter) return null;
-  const floor = room.floorZMin ?? room.pos.z;
-  for (const door of room.doors || []) {
-    if (!room.exits.includes(door.other) || !isUprightDoor(door)) continue;
+  if (!room || vendor.skipCounter) return null;
+  const floor = room.floorZMin ?? room.pos?.z;
+  for (const door of streetWindows(graph,vendor.objCellId,room,floor)) {
     const { normal, at, bottom, height } = door;
     if (!(bottom - floor >= .75 && bottom - floor <= 1.4 && bottom + height > floor + 1.8)) continue;
     const h = Math.hypot(normal.x, normal.y);
@@ -200,13 +249,44 @@ function counter(graph, vendor, pose) {
   return null;
 }
 
+// In a transfer hall a loft can have a hole in its floor. Require
+// reciprocal horizontal apertures, centred on both cells, an empty
+// upper cell and a solid landing one storey down. This is a fallback
+// for a portal or its attendant when ordinary stairs do not connect.
+function hallDescent(graph, start, end, excludeEdges) {
+  const shafts = new Set();
+  const centred = (p,q) => Math.hypot(p.x-q.x,p.y-q.y) < .1;
+  for (const [id,top] of graph) {
+    if (top.floorZMin != null || top.floorZMax != null) continue;
+    for (const d of top.doors || []) {
+      if (!(d.normal?.z < -.99 && d.height === 0 && d.at && centred(top.pos,d.at) &&
+          Math.abs(top.pos.z-d.at.z) < .1)) continue;
+      const below = graph.get(d.other);
+      const depth = top.pos.z - below?.pos.z;
+      if (!(depth >= 2 && depth <= 6.1 && centred(below.pos,d.at) &&
+          Math.abs(below.floorZMax-below.pos.z) < .1 && Math.abs(below.floorZMin-below.pos.z) < .1)) continue;
+      const ceiling = below.doors?.some(r => r.other === id && r.normal?.z > .99 &&
+        r.height === 0 && r.at && centred(r.at,d.at) && Math.abs(r.at.z-d.at.z) < .1);
+      if (ceiling) shafts.add(edgeKey(id,d.other));
+    }
+  }
+  if (!shafts.size) return;
+  // The override set is undirected. Exclude the ascent before scoring
+  // so that a reversed edge can never win or mask a valid descent.
+  const edgePenalty = (a,b) => shafts.has(edgeKey(a,b)) && graph.get(a).pos.z < graph.get(b).pos.z
+    ? Infinity : doorCost(graph,a,b);
+  return findPath(graph,start,end,{ bodySized:true,excludeEdges,edgePenalty,walkableOverrides:shafts });
+}
+
 export function route(graph, pose, goal, excludeEdges) {
-  const edgePenalty = (a,b) => doorCost(graph,a,b);
+  const edgePenalty = (a,b) => doorCost(graph,a,b) + (goal.hub && goal.occupied?.includes(b) ? 24 : 0);
   if (goal.kind === "retrace") {
     return goal.trail.slice(0, -1).reverse().map(p =>
       ({ lb: p.objCellId, x: p.x, y: p.y, z: p.z, arriveM: 1.5 }));
   }
-  const end = { lb: goal.objCellId, x: goal.x, y: goal.y, z: goal.z, arriveM: goal.destination ? .35 : 1.6 };
+  const streetVendor = goal.kind === "shop" && !isEnvCellId(goal.objCellId);
+  const end = { lb: goal.objCellId, x: goal.x, y: goal.y, z: goal.z,
+    arriveM: goal.destination ? .35 : goal.inquiry ? .6 : streetVendor ? 1.1 : 1.6 };
   if (!isEnvCellId(pose.objCellId)) {
     if (!isEnvCellId(goal.objCellId)) return [end];
     if (goal.kind !== "shop" && !goal.enter) return null;
@@ -227,22 +307,31 @@ export function route(graph, pose, goal, excludeEdges) {
     return exit && [...toLegs(graph, exit.path, { doorways: true, exitDoor: exit.exitDoor }), exit.outside];
   }
   let path = findPath(graph, pose.objCellId, goal.objCellId, { bodySized: true, excludeEdges, edgePenalty });
-  // The Hub starts in a loft. Its open shaft connects the upper and
-  // lower cells at the same horizontal centre. Never plan its reverse.
-  if (!path && pose.objCellId >>> 16 === 0x8a02 && goal.objCellId >>> 16 === 0x8a02 && pose.z > goal.z + 4) {
-    const shafts = [[0x8a020211, 0x8a0201c9], [0x8a0201c1, 0x8a02015f]];
-    const descent = findPath(graph, pose.objCellId, goal.objCellId,
-      { bodySized: true, excludeEdges, edgePenalty, walkableOverrides: new Set(shafts.map(([a, b]) => edgeKey(a, b))) });
-    if (descent && shafts.every(([top, below]) =>
-        !descent.some((a, k) => a === below && descent[k + 1] === top))) path = descent;
-  }
+  if (!path && goal.hub && pose.objCellId >>> 16 === goal.hub &&
+      goal.objCellId >>> 16 === goal.hub && pose.z > goal.z + 1.5)
+    path = hallDescent(graph,pose.objCellId,goal.objCellId,excludeEdges);
   if (!path) return null;
   if (goal.kind === "shop") return [...toLegs(graph, path, { doorways: true, lastCentre: false }), end];
-  if (path.some((id,i) => i && doorCost(graph,path[i-1],id)))
+  if (goal.dungeon || path.some((id,i) => i && doorCost(graph,path[i-1],id)))
     return [...toLegs(graph, path, { doorways: true, lastCentre: false }),end];
   const legs = toLegs(graph, path).slice(1).map(l => ({ ...l, arriveM: 1.65 }));
   if (goal.kind !== "scout" || !legs.length) legs.push(end);
   return legs;
+}
+
+// A stationary portal approach can have a clear parallel aisle. Only
+// bypass a real adjacent edge on a level floor and retain all door checks.
+export function hallBypass(graph,pose,goal,remaining,blocked) {
+  const from=pose.objCellId;
+  if (!goal.hub || goal.kind!=="portal" || from>>>16!==goal.hub || goal.rerouted) return;
+  const to=remaining.find(p=>p.lb!==from)?.lb;
+  if (!graph?.get(from)?.neighbors.includes(to) || !graph.get(to) ||
+      Math.abs(graph.get(from).pos.z-graph.get(to).pos.z)>1) return;
+  const edge=edgeKey(from,to), avoid=new Set(blocked);
+  avoid.add(edge);
+  const legs=route(graph,pose,goal,avoid);
+  if (legs?.length && legs.length<=remaining.length+16 &&
+      legs.find(p=>p.lb!==from)?.lb!==to) return {edge,legs};
 }
 
 // Move across the line of travel, then resume past the point of contact.
@@ -268,8 +357,8 @@ export function shoppingDelay(memory) {
   return failed >= 2;
 }
 
-export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive, room, academy, exitRefs, facts, nearbyRangeM,
-  seekXp = false, limitTravel = false, yields = null }) {
+export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive, room, academy, exitRefs, facts, nearbyRangeM, visited, autonomous,
+  seekXp = false, limitTravel = false, yields = null, kitUses, magicNeeds, outgrown = false }) {
   const result = [];
   const q = memory.quests;
   const indoor = isEnvCellId(pose.objCellId);
@@ -283,7 +372,12 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
   const delayed = shop && adaptive && limitTravel && !indoor && shoppingDelay(memory);
   // The Sanamar lifestone is about 135 m from the healer. A character
   // returning with no kit never saw the shop under the usual 120 m cap.
-  const resupply = adaptive && shop && q.earlyExit && outOfKits(room, items);
+  const resupply = adaptive && shop && q.earlyExit && outOfKits(room,items,memory);
+  const hp = stats.vitals[1], stamina = stats.vitals[3];
+  const low = autonomous && shop && q.earlyExit && lowKit(items,kitUses);
+  const canRestock = autonomous && (resupply || low) && !indoor && !memory.assignment && !memory.burdenHold &&
+    !memory.withdrawing && !memory.fatigue && !(memory.danger?.until > memory.elapsed) &&
+    hp?.max > 0 && hp.current >= .65 * hp.max && stamina?.max > 0 && stamina.current >= .35 * stamina.max;
   const injured = adaptive && q.earlyExit && !indoor && stats.vitals[1]?.current < stats.vitals[1]?.max * .4;
   // The ACC claim suggests a tutorial exit. The offer itself is verified
   // by a new token in inventory. Restrict handoff to the four Academy NPCs.
@@ -297,19 +391,41 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
     const g = { ...p, kind, priority, reward, key, distance: distance(pose, p), ...extra };
     if (adaptive && kind === "shop") {
       const last = memory.places[key]?.failedEntrance;
-      if (last && memory.elapsed - last.at < 1800000) g.avoidEntrance = last;
+      // Market travel backs off for up to an hour. With only 30 minutes
+      // of history a repeatedly blocked shop never tried its other door.
+      const keep = memory.markets?.[key]?.blocked >= 3 ? 3 * 3600000 : 1800000;
+      if (last && memory.elapsed - last.at < keep) g.avoidEntrance = last;
     }
     g.score = utility(g, memory, adaptive);
     if (Number.isFinite(g.score)) result.push(g);
   };
   const locations = new Set();
+  const field = autonomous && q.earlyExit && !indoor && stats.level >= 10;
   // Try returning to a nearby productive area during a dry spell. A
   // position is evidence of past activity, never an interaction target.
   if (adaptive && (seekXp || delayed || memory.elapsed - memory.progress >= 120000)) {
     const danger = memory.danger;
-    const nearby = productiveAreas(memory.grounds, pose, memory.elapsed);
+    // Two easy kills are enough for the activity map, but not a reason
+    // to spend another minute walking back to an outgrown patch. Use
+    // personal outdoor receipts around the actual return point. An
+    // unknown area retains its original value until we have evidence.
+    const useful = p => {
+      if (!field || !facts || !memory.prospects?.recent) return true;
+      const x=worldX(p.objCellId,p.x), y=worldY(p.objCellId,p.y);
+      let low=0;
+      for (const row of memory.prospects.recent) {
+        if (!row.here || row.at>memory.elapsed || memory.elapsed-row.at>3600000 ||
+            Math.hypot(row.here[0]-x,row.here[1]-y)>48) continue;
+        const f=facts.get(row.wcid);
+        if (f?.kind!=="creature" || !(f.level>0)) continue;
+        if (f.level>=.6*stats.level) return true;
+        low++;
+      }
+      return low<2;
+    };
+    const nearby = productiveAreas(memory.grounds, pose, memory.elapsed).filter(useful);
     const outer = !nearby.length && limitTravel && (delayed || memory.elapsed - memory.progress >= 120000);
-    const patches = outer ? productiveAreas(memory.grounds, pose, memory.elapsed, 360) : nearby;
+    const patches = outer ? productiveAreas(memory.grounds, pose, memory.elapsed, 360).filter(useful) : nearby;
     for (const p of patches) {
       if (danger?.until > memory.elapsed && distance(danger.pose, p) < 35) continue;
       add(p, "revisit", outer ? 62 : 40, 20, outer ? { extended: true } : {});
@@ -322,6 +438,24 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
   // Keep the observed location and identity. Attach a prior only on an
   // exact WCID/name join. Memory rows lack the release's provenance tag.
   const local = new Map(atlas.filter(row => row.via).map(row => [row.wcid, row]));
+  // The atlas omits some outdoor creatures. A missing level must not
+  // default to a rewarding peer indefinitely. Compare repeated personal
+  // receipts with the least lucrative proven peer on this character.
+  let peer;
+  if (field && facts) for (const [id,row] of Object.entries(memory.yields || {})) {
+    const p = facts.get(+id);
+    if (p?.kind === "creature" && p.level >= .8*stats.level && p.level <= 1.2*stats.level &&
+        row.n >= 2 && row.sum > 0) peer = Math.min(peer ?? Infinity,row.sum / row.n);
+  }
+  // A single generator can include a suitable creature and alternatives
+  // more than twice the character's level. Check the neighbourhood
+  // before discarding high-level rows in the candidate loop.
+  const hazards = autonomous && q.earlyExit && !indoor ? [...atlas,...live].filter(p => {
+    const known = facts?.get(p.wcid);
+    const level = known?.name === p.name ? known?.level ?? p.level : p.level;
+    return p.kind === "creature" && !isEnvCellId(p.objCellId) && level > stats.level + 3 &&
+      !trialContact(memory,p);
+  }) : [];
   for (const observation of [...live, ...atlas]) {
     const fact = facts?.get(observation.wcid) || local.get(observation.wcid);
     const match = fact && fact.name === observation.name &&
@@ -330,9 +464,41 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       behavior: fact.behavior, via: fact.via, ...observation } : observation;
     const id = p.wcid + ":" + tile(p);
     if (locations.has(id)) continue;
+    if (autonomous && !indoor && p.kind==="vendor" && !isEnvCellId(p.objCellId) &&
+        memory.resupply?.stall?.supplierKey==="shop:"+id &&
+        (memory.resupply.until>memory.elapsed || memory.resupply.until>=memory.elapsed-600000 &&
+          memory.markets?.["shop:"+id]?.quote?.at>=memory.elapsed-600000 &&
+          memory.markets["shop:"+id].quote.kitCost<=kitLimit(memory,items,"shop:"+id)) &&
+        memory.resupply.key==="shop:"+id && p.name===memory.resupply.stall.name &&
+        distance(pose,p)<=480 && !memory.markets?.["shop:"+id]?.blocked && shop &&
+        hp?.current>=.65*hp.max && stamina?.current>=.3*stamina.max && !items.some(healingKit)) {
+      add(p,"shop",184,10,{restock:true,supplier:true});
+      locations.add(id);
+      continue;
+    }
+    const magic=autonomous && magicMarket(memory,magicNeeds,p,"shop:"+id,distance(pose,p));
+    if (magic && (!indoor || p.objCellId>>>16===pose.objCellId>>>16) &&
+        (!indoor || isEnvCellId(p.objCellId)) && !(memory.danger?.until>memory.elapsed) &&
+        (distance(pose,p)<=5 || hp?.current>=.75*hp.max && stamina?.current>=.5*stamina.max)) {
+      add(p,"shop",magic,15,{magicShop:true,restock:true});
+      locations.add(id);
+      continue;
+    }
     const market = shop && p.kind === "vendor" && marketRoute(p, "shop:" + id, distance(pose, p), room,
       adaptive ? memory : undefined, items);
-    const shopLimit = market?.buyer ? 240 : resupply ? 180 : 120;
+    // A newly proven indoor source deserves a return trip as well.
+    // Keep it local and drop the extension after any failed entrance.
+    const shopSite=market && memory.markets?.["shop:" + id];
+    const verified=p.supplierKey==="shop:"+id && shopSite?.quote?.kitCost<=kitLimit(memory,items,p.supplierKey);
+    const lead=verified && p.corroborated && count(items,273)>=200 && shopSite.quote.kitCost>0 &&
+      (shopSite.blocked===0 || shopSite.blocked===1 && memory.elapsed-shopSite.failedAt>=900000 ||
+        p.retry && shopSite.blocked===2 && memory.elapsed-shopSite.failedAt>=3600000 && resupply) &&
+      !(memory.noKits?.[p.wcid]?.at>=shopSite.quote.at);
+    const repeatIndoor=canRestock && isEnvCellId(p.objCellId) && (lead || market?.supplier &&
+      shopSite?.blocked===0 && shopSite.quote?.kitCost>0 && shopSite.bought<=memory.elapsed &&
+      memory.elapsed-shopSite.bought<(verified ? 21600000 : 1800000)) &&
+      stamina.current>=(memory.resupply?.key==="shop:"+id && memory.resupply.until>memory.elapsed ? .35:.55)*stamina.max;
+    const shopLimit = repeatIndoor ? (verified ? 460 : 360) : market?.buyer ? 240 : resupply ? 180 : 120;
     if (indoor !== isEnvCellId(p.objCellId) &&
         (indoor || !market || distance(pose, p) > shopLimit)) continue;
     locations.add(id);
@@ -342,13 +508,39 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
     }
     if (market) {
       const { priority, supplier, buyer } = market;
-      // Cap speculative shopping at one minute of estimated travel.
-      // A 285 m approach did pay, but longer atlas trips consumed
-      // multiple minutes across both towns without a single trade.
-      if (priority && (!delayed || (p.guid && distance(pose, p) <= 5)) &&
-          !((limitTravel || injured) && !p.guid && distance(pose, p) > 300) &&
-          (!hasReturn || priority >= 100 || distance(pose, p) <= 24))
-        add(p, "shop", priority, 10, { supplier, buyer, skipCounter: memory.counterAfter?.[p.wcid] > memory.elapsed });
+      if (autonomous && buyer && priority && memory.saleVisit?.key==="shop:"+id &&
+          memory.saleVisit.until>memory.elapsed && !indoor && !isEnvCellId(p.objCellId) &&
+          distance(pose,p)<=120 && hp?.current>=.75*hp.max && !items.some(healingKit) &&
+          !(memory.danger?.until>memory.elapsed) && !shopSite?.blocked) {
+        add(p,"shop",182,10,{buyer});
+        continue;
+      }
+      // Sanamar's successful outdoor supplier was 369 m away. Only a
+      // recent personal purchase at this exact placement can extend
+      // the normal 300 m travel allowance. Recheck stock on arrival.
+      const site = shopSite, metres = distance(pose,p);
+      // Seeing a shopkeeper again from the street does not make the
+      // blocked entrance passable. In particular a 58 m sighting could
+      // bypass an hour of backoff and derail a journey through town.
+      if (field && isEnvCellId(p.objCellId) && metres>5 && site?.blocked>=3 &&
+          !supplier && buyer!=="quote" && site.bought==null && site.sold==null &&
+          site.failedAt<=memory.elapsed &&
+          memory.elapsed-site.failedAt<900000 * 2 ** Math.min(2,site.blocked-3)) continue;
+      const returning = memory.resupply?.key === "shop:" + id && memory.resupply.until > memory.elapsed;
+      const retry = site?.blocked === 1 && (returning || site.failedAt >= site.bought &&
+        memory.elapsed - site.failedAt >= 300000 && site.quote?.kitCost > 0);
+      const recent = site && !site.blocked && memory.elapsed - site.bought < 1800000 &&
+        site.quote?.kitCost > 0 && stamina?.current >= .55*stamina?.max;
+      const restock = !!(repeatIndoor || canRestock && supplier && site && (!site.blocked || retry) && !isEnvCellId(p.objCellId) &&
+        site.bought >= 0 && site.bought <= memory.elapsed && Number.isFinite(site.bought) &&
+        memory.elapsed - site.bought < 6 * 3600000 && metres <= (recent ? 640 : 480));
+      // Two failed indoor shops are not evidence against a proven
+      // outdoor source on the same walk. Its own cooldown still applies.
+      if ((priority || restock) && (!delayed || restock || (p.guid && metres <= 5)) &&
+          !((limitTravel || injured) && !p.guid && metres > 300 && !restock) &&
+          (!hasReturn || priority >= 100 || restock || metres <= 24))
+        add(p, "shop", restock ? Math.max(141,priority) : priority, 10,
+          { supplier:lead || supplier, buyer, restock, skipCounter: memory.counterAfter?.[p.wcid] > memory.elapsed });
     }
     if (p.wcid === 29320 && token && !q.training)
       add(p, "give", 160, 100, { item: token.guid, quest: "training" });
@@ -363,6 +555,28 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       if (p.wcid === 12704 && (wing || q.wasp)) continue;
       if (p.wcid === 12698 && (q.training || token)) continue;
       const quest = p.wcid === 12698 || (p.wcid === 12704 && q.foreman && !wing && !q.wasp);
+      if (!quest && hazards.length && (!p.guid || distance(pose,p) > 12) &&
+          hazards.some(h => distance(h,p) <= 96)) continue;
+      // A familiar kill still gives XP, but at a fraction of the
+      // character's level it no longer warrants a dedicated trip.
+      // Nearby defensive acquisitions remain available to the kernel.
+      if (field && outgrown && !quest && distance(pose,p)>2.5 &&
+          (p.guid && p.level>0 && p.level<.6*stats.level ||
+           !p.level && facts && poorAward(memory.yields,p.wcid,stats.level,id=>facts.get(id)?.level))) continue;
+      if (field && !quest && (!p.guid || distance(pose,p) > 12)) {
+        const row = memory.yields?.[p.wcid];
+        if (p.level > 0 ? p.level < .6 * stats.level :
+            peer != null && row?.n >= 3 && row.sum / row.n < peer * .25) continue;
+        // Preserve escapes, local defence and supply searches. Avoid
+        // starting a long pursuit while still recovering from the last.
+        // A near-level win can consume the margin needed for a second
+        // fight. Don't pursue a stronger creature while short of health
+        // and out of supplies. This leaves defensive contacts available.
+        if (hp?.max > 0 && hp.current < (p.level > stats.level ? .90 : .55)*hp.max &&
+            !items.some(healingKit)) continue;
+        if (memory.fatigueAfter > memory.elapsed && stamina?.max > 0 &&
+            stamina.current >= 0 && stamina.current <= stamina.max * .12) continue;
+      }
       if (adaptive && q.earlyExit && !indoor && !p.guid) {
         const radius = !quest && p.at != null ? Math.max(28, scanned) : 28;
         if (distance(pose, p) < radius) continue;
@@ -378,7 +592,8 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       // enough to see it, require a fresh sighting after a failed walk.
       if (limitTravel && !p.guid && p.at != null && memory.elapsed - p.at > 30000 &&
           distance(pose, p) <= 48 && memory.places["hunt:" + id]?.streak) continue;
-      if (p.level && p.level > Math.max(5, stats.level + 3)) continue;
+      if (p.level && p.level > Math.max(5, stats.level + 3) &&
+          !(autonomous && p.guid && match && trialContact(memory,p))) continue;
       const expected = p.level || stats.level;
       const need = stats.vitals[1]?.current / stats.vitals[1]?.max;
       const hard = ["Hard", "Elite", "Legendary"].includes(p.difficulty);
@@ -400,12 +615,15 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
   // creature the character cannot approach.
   if (seekXp && (hasReturn || result.some(g => g.kind === "hunt" && g.guid && g.distance <= 72)))
     for (let i = result.length - 1; i >= 0; i--)
-      if (result[i].kind === "shop" && result[i].distance > 72) result.splice(i, 1);
+      if (result[i].kind === "shop" && !result[i].restock && result[i].distance > 72) result.splice(i, 1);
   if (indoor && graph) {
     const exit = q.earlyExit && wayOut(graph, pose, memory);
-    if (exit) add({ ...exit.outside, objCellId: exit.outside.lb }, "leave", 32, 10);
+    if (exit) {
+      const point = { ...exit.outside, objCellId: exit.outside.lb };
+      add(point, "leave", 32, 10, { key: leaveKey(point) });
+    }
     for (const [id, node] of graph) {
-      if (memory.visits[id] || id === pose.objCellId) continue;
+      if ((visited || memory.visits)[id] || id === pose.objCellId) continue;
       const p = { objCellId: id, x: node.pos.x - worldX(id, 0), y: node.pos.y - worldY(id, 0), z: node.pos.z };
       if (distance(p, pose) >= 6) add(p, "scout", 4, 8);
     }

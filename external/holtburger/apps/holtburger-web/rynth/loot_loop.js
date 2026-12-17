@@ -134,6 +134,7 @@ const CORPSE_REFRESH_MS = 500;
 const MERGE_SETTLE_MS = 1000;
 const BOOST_KILL_WAIT_MS = 4000;
 const REACH_M = 4.0;
+const TROPHY_RANGE_M = 5;
 // LootScoring finding #1 (netwasm-spike, fixed 2026-07-17): how long an
 // unappraised item may hold the loot head while its Value(19) streams in
 // after a RequestId. Mirrors the C# assess window discipline
@@ -267,6 +268,10 @@ export class RynthLootLoop {
     // Optional one-item exception at the reserve. The planner supplies
     // a filter and owns the lifetime of the request. No extra approach.
     this.reservePickup = null;
+    // Optional dungeon objective {source, creature, wcid, name, only}.
+    // Snapshot it per source corpse. The planner refreshes it each tick.
+    this.trophy = null;
+    this._trophyVisit = null;
     // VTank layer hooks (PLAN §3.14; inert at their defaults):
     //   corpseRangeM  how far a corpse may be to be looted (VTank
     //                 CorpseApproachRange-Max, a live settings cell); 30 m is
@@ -370,7 +375,10 @@ export class RynthLootLoop {
   _setState(s) {
     this.state = s;
     this.stateSince = Date.now();
-    if (s === "SCAN") this._assessAt.clear(); // per-corpse holds never leak across corpses
+    if (s === "SCAN") {
+      this._assessAt.clear(); // per-corpse holds never leak across corpses
+      this._trophyVisit = null;
+    }
   }
 
   // Push plane: the server refusals the loop acts on (see header).
@@ -579,7 +587,7 @@ export class RynthLootLoop {
   // Read the corpse's description, asking for an appraisal (again every
   // DESC_RETRY_MS, DESC_TRIES times). An answer without one, or no answer at
   // all, names no killer. True once e.desc is set.
-  _readDesc(g, e, now) {
+  _readDesc(g, e, now, ask = true) {
     const h = this.host;
     let text = null;
     try {
@@ -588,6 +596,7 @@ export class RynthLootLoop {
       text = null;
     }
     if (typeof text !== "string" || !text) {
+      if (!ask) return false;
       const answered = this._descAnswered(g, e);
       if (!answered && e.descTries < DESC_TRIES) {
         if (!e.descTries || now - e.descAt >= DESC_RETRY_MS) {
@@ -879,6 +888,73 @@ export class RynthLootLoop {
     return full;
   }
 
+  // Victim and Killer are instance IDs. The victim may already have
+  // despawned, in which case match the complete ACE corpse name.
+  _trophySource(g, t) {
+    const h = this.host;
+    const victim = h.TryGetObjectInstanceIdProperty?.(g, 18);
+    const source = victim && h.TryGetObjectWcid(victim);
+    if (source) return source === t.source;
+    const normalize = s => (s || "").trim().replace(/\s+/g, " ").toLowerCase();
+    const name = normalize(h.TryGetObjectName(g));
+    const creature = normalize(t.creature);
+    return !!creature && (name === "corpse of " + creature || name === "treasure of " + creature);
+  }
+
+  // Trophy requests never use the ordinary "loot all" or fellowship
+  // exception, even on hosts without VT options or corpse descriptions.
+  _personalKill(g, o, now) {
+    const h = this.host;
+    const me = h.GetPlayerId();
+    const killer = h.TryGetObjectInstanceIdProperty?.(g, 19);
+    if (!me || (killer && killer !== me && h.TryGetObjectInstanceIdProperty?.(killer, 44) !== me)) return false;
+    const e = this._bookEntry(g, now);
+    if (e.refused) return false;
+    if (e.desc === undefined && h.TryGetObjectStringProperty) this._readDesc(g, e, now, !killer || !!o?.onlyRare);
+    if (o?.onlyRare && !e.desc?.rare) return false;
+    return e.desc ? !!e.desc.killer && this._killerKind(e.desc.killer, now) === "own" : !!killer;
+  }
+
+  _trophyNear(me, pos, d) {
+    const cell = me.objCellId >>> 0;
+    if (!isEnvCellId(cell) || (pos.objCellId >>> 0) !== cell || !Number.isFinite(me.z) || !Number.isFinite(pos.z) ||
+        !(Math.abs(pos.z - me.z) <= 0.6 && d >= 0 && d <= TROPHY_RANGE_M)) return false;
+    // Allow just one short, level approach across a clear room. No
+    // geometry means no walk. WASM collision results own their memory.
+    const s = this.host.s;
+    if (!s?.sweepSphereAgainstCellMesh) return d <= this._reachM();
+    try {
+      if (s.getRenderSet && !s.getRenderSet(0).includes(cell)) return false;
+      const args = [worldX(cell, me.x), worldY(cell, me.y), me.z + 1,
+        worldX(cell, pos.x), worldY(cell, pos.y), pos.z + 1, 0.5];
+      const cells = Uint32Array.of(cell);
+      const hit = s.sweepSphereAgainstCellMesh(...args, cells) ||
+        s.sweepSphereAgainstCellStatics?.(...args, cells) || s.sweepSphereAgainstEntities?.(...args, 12);
+      hit?.free?.();
+      return !hit;
+    } catch {
+      return false;
+    }
+  }
+
+  // Losing the objective, getting displaced, or switching to a supply
+  // request ends this visit before any more movement, Use or pickup.
+  _trophyActive(now) {
+    const t = this._trophyVisit, h = this.host, g = this.corpse;
+    if (!this.trophy || this.deferNewCorpses || this.reservePickup || this._packFull() ||
+        ["source", "creature", "wcid", "name", "only"].some(k => this.trophy[k] !== t[k])) return false;
+    const me = h.TryGetPlayerPose(), pos = h.TryGetObjectPosition(g);
+    if (!me || !pos || h.TryGetObjectWcid(g) !== CORPSE_WCID || !this._trophySource(g, t)) return false;
+    const d = horizontalDistance(me, pos);
+    return d != null && (this.state === "APPROACH" || d <= this._reachM()) &&
+      this._trophyNear(me, pos, d) && this._personalKill(g, this._vtOpts(), now);
+  }
+
+  _isTrophy(item) {
+    const h = this.host, t = this._trophyVisit;
+    return t && h.TryGetObjectWcid(item) === t.wcid && h.TryGetObjectName(item) === t.name;
+  }
+
   // `o` = _vtOpts() (header, 2026-10-19): with the layer, a corpse counts
   // only when VTank's ownership rule takes it now.
   _findCorpse(o = this._vtOpts()) {
@@ -888,13 +964,16 @@ export class RynthLootLoop {
     const h = this.host;
     const me = h.TryGetPlayerPose();
     if (!me) return null;
+    const trophy = this.trophy;
+    if (trophy && (this.reservePickup || !(trophy.wcid > 0) || !(trophy.source > 0) ||
+        typeof trophy.name !== "string" || !trophy.name || typeof trophy.creature !== "string" || !trophy.creature)) return null;
     const now = Date.now();
     const normal = Number.isFinite(this.corpseRangeM) ? this.corpseRangeM : 30;
     const maxD = this.reservePickup ? Math.min(normal, this._reachM(), REACH_M) : normal;
     let best = null;
     // Refusal memory is pruned on every call, as before; the layer's corpse
     // book once a second, through one reused Set (the kernel asks every tick).
-    const pruneBook = o !== null && (now - this._bookPrunedAt >= BOOK_PRUNE_MS || now < this._bookPrunedAt);
+    const pruneBook = !!(o || trophy) && (now - this._bookPrunedAt >= BOOK_PRUNE_MS || now < this._bookPrunedAt);
     let seen = null;
     if (this._barred.size || this._inUse.size) seen = new Set();
     else if (pruneBook) {
@@ -914,7 +993,16 @@ export class RynthLootLoop {
       if (!pos) continue;
       const d = horizontalDistance(me, pos);
       if (d == null || d > maxD) continue;
-      if (entry && this._corpseVerdict(g, entry, o, now) !== "loot") continue;
+      if (trophy) {
+        const source = this._trophySource(g, trophy);
+        if (!source && (trophy.only || best?.trophy)) continue;
+        if (source && ((best?.trophy && d >= best.d) || !this._trophyNear(me, pos, d))) continue;
+        if (!this._personalKill(g, o, now)) continue;
+        if (source) {
+          if (this._pickupDest(h.GetPlayerId(), true)) best = { guid: g, d, pos, trophy };
+          continue;
+        }
+      } else if (entry && this._corpseVerdict(g, entry, o, now) !== "loot") continue;
       if (!best || d < best.d) best = { guid: g, d, pos };
     }
     if (seen) this._forgetGoneRefusals(seen, pruneBook);
@@ -923,7 +1011,8 @@ export class RynthLootLoop {
 
   /** The VT loot-profile verdict for one corpse item: "pickup" | "skip" |
    *  "pending", or null (no verdict / a throw / anything else) = the Value
-   *  floor decides as before. `out` (with the layer) receives the verdict's
+   *  floor decides for ordinary items. An optional trophy requires a
+   *  positive verdict. `out` (with the layer) receives the verdict's
    *  rule action (rynth/vt/glue/loot_ctx.js). */
   _classifyItem(item, now, out = null) {
     try {
@@ -960,17 +1049,19 @@ export class RynthLootLoop {
   // (limitToMainPackOnly), so a pickup aimed at a full main pack is refused
   // even when side packs have room (2026-10-12 review #8). Unknown room (no
   // TryGetPackRoom / inventory not streamed) -> the main pack, as before.
-  _pickupDest(me) {
+  _pickupDest(me, trophy = !!this._trophyVisit) {
     const h = this.host;
-    if (typeof h.TryGetPackRoom !== "function") return this.reservePickup ? 0 : me;
+    if (typeof h.TryGetPackRoom !== "function") return this.reservePickup || trophy ? 0 : me;
     let room = null;
     try {
       room = h.TryGetPackRoom();
     } catch {
       room = null;
     }
-    if (this.reservePickup) {
-      if (room?.freeItemSlots !== this.reserveSlots || !(room?.main?.free >= 1)) return 0;
+    if (this.reservePickup || trophy) {
+      const roomOK = trophy ? room?.freeItemSlots > Math.max(2, this.reserveSlots) :
+        room?.freeItemSlots === this.reserveSlots;
+      if (!roomOK || !(room?.main?.free >= 1)) return 0;
       if (room.main.free > 1) return me;
       return room.packs?.find(p => p?.free > 0 && p.guid)?.guid >>> 0;
     }
@@ -981,8 +1072,15 @@ export class RynthLootLoop {
 
   _pickup(item, me) {
     const h = this.host;
+    if (this._trophyVisit) {
+      // Contents can change while an appraisal or a busy retry is pending.
+      const owner = h.TryGetObjectOwnershipInfo?.(item);
+      if (h.GetGroundContainerId() !== this.corpse || !h.GetContainerContents(this.corpse)?.includes(item) ||
+          owner?.wielder || (owner?.container && owner.container !== this.corpse) ||
+          (this._trophyVisit.only && !this._isTrophy(item))) return false;
+    }
     const dest = this._pickupDest(me);
-    if (this.reservePickup && !dest) return false;
+    if ((this.reservePickup || this._trophyVisit) && !dest) return false;
     if (typeof h.MoveItemToContainer === "function") return h.MoveItemToContainer(item, dest, 0) !== false;
     try {
       h.s.moveItem(item, dest, 0); // MoveItemExternal parity (0x0019)
@@ -1088,6 +1186,15 @@ export class RynthLootLoop {
     const now = Date.now();
     const gap = this._lastTickAt ? now - this._lastTickAt : 0;
     this._lastTickAt = now;
+    if (this.state !== "SCAN" && this.state !== "CONFIRM") {
+      const approaching = this.state === "APPROACH";
+      const expired = this._trophyVisit && approaching && now - this.stateSince >= 3000;
+      if (expired || (this._trophyVisit ? !this._trophyActive(now) : this.trophy?.only && !this.reservePickup)) {
+        if (approaching && gap <= PREEMPT_GAP_MS) h.StopCompletely?.();
+        this._finishCorpse(now, "trophy search ended", !!expired);
+        return;
+      }
+    }
     // A reserve search never reopens a corpse we have left. A pickup
     // already sent must still go through the usual confirmation path.
     if (this.reservePickup && (this.state === "OPEN" || this.state === "LOOT")) {
@@ -1099,7 +1206,9 @@ export class RynthLootLoop {
         return;
       }
     }
-    if (gap > PREEMPT_GAP_MS && this.state !== "SCAN") this._resume(now, gap);
+    // A trophy approach gets a single three-second walk, even across combat.
+    if (gap > PREEMPT_GAP_MS && this.state !== "SCAN" &&
+        !(this._trophyVisit && this.state === "APPROACH")) this._resume(now, gap);
     const age = now - this.stateSince;
 
     switch (this.state) {
@@ -1108,6 +1217,7 @@ export class RynthLootLoop {
         if (!c) return;
         if (this.reservePickup) this.reservePickup.started = true;
         this.corpse = c.guid;
+        this._trophyVisit = c.trophy ? { ...c.trophy } : null;
         this._corpseRefusal = null;
         this._openTries = 0;
         this._openBusyRetries = 0;
@@ -1211,20 +1321,31 @@ export class RynthLootLoop {
           return;
         }
         const me = h.GetPlayerId();
+        if (this._trophyVisit) {
+          const idx = this.items.findIndex(id => this._isTrophy(id));
+          if (idx > 0) this.items.unshift(this.items.splice(idx, 1)[0]);
+          // Let the open's first content refresh arrive before considering
+          // ordinary items. A GUID can arrive before its name or WCID.
+          if (idx < 0 && (now - this._openedAt < CORPSE_REFRESH_MS ||
+              (now - this._openedAt < APPRAISE_TIMEOUT_MS && this.items.some(id =>
+                !h.TryGetObjectWcid(id) || !h.TryGetObjectName(id))))) return;
+        }
         // null without the layer (header, 2026-10-19) — and at our own corpse:
         // nothing taken back from it is tagged to be salvaged or read.
         const o = this._ownCorpse ? null : this._vtOpts();
         while (this.items.length) {
           const item = this.items[0];
-          if (this.reservePickup && !this.reservePickup.accept(item)) {
+          const trophy = this._isTrophy(item);
+          if ((this._trophyVisit?.only && !trophy) || (this.reservePickup && !this.reservePickup.accept(item))) {
             this.items.shift();
             this._assessAt.delete(item);
             continue;
           }
-          // VT loot profile verdict first (null = today's Value rule below).
-          if (this.classify) {
+          // A trophy bypasses the value floor. A loaded loot profile
+          // still has to accept it, including after a pending appraisal.
+          if (this.classify || trophy) {
             const out = o ? {} : null;
-            const v = this._classifyItem(item, now, out);
+            const v = this.classify ? this._classifyItem(item, now, out) : "pickup";
             if (v === "pending") {
               // Appraisal-gated rule: hold the item at the head like the
               // Value(19) gate below — one RequestId, the same timeout — then
@@ -1240,14 +1361,14 @@ export class RynthLootLoop {
               this.items.shift();
               this._assessAt.delete(item);
               // ReadUnknownScrolls still takes a scroll to read.
-              const readId = this._readId(item, o, now);
+              const readId = !trophy && this._readId(item, o, now);
               if (readId && this._issuePickup(item, me, { purpose: "read", spellId: readId })) return;
               continue;
             }
-            if (v === "skip") {
+            if (v === "skip" || (trophy && !v)) {
               this.items.shift();
               this._assessAt.delete(item);
-              const readId = this._readId(item, o, now);
+              const readId = !trophy && this._readId(item, o, now);
               if (readId && this._issuePickup(item, me, { purpose: "read", spellId: readId })) return;
               continue;
             }
@@ -1311,6 +1432,10 @@ export class RynthLootLoop {
           this._pendingTag = null;
           this.pendingItem = 0;
           this._nextPickupAt = now + NEXT_PICKUP_DELAY_MS;
+          if (this._trophyVisit?.only) {
+            this._finishCorpse(now, null);
+            return;
+          }
           this._setState("LOOT");
         } else if (this._pendingFailed) {
           const { code } = this._pendingFailed;

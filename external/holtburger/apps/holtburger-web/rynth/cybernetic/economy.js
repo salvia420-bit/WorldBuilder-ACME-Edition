@@ -43,14 +43,56 @@ export function rememberStock(memory, { wcid, name }, rows) {
 
 export const healer = vendor => /\bhealer\b|herbalist|apothecary/i.test(vendor.name);
 
-export function outOfKits(room, items) {
-  return room?.main.free > 1 && !items.some(healingKit) && count(items, 273) >= 100;
+// With no kit, a character that has measured a full natural health
+// rest may use part of the reserve for one replacement. Require its
+// own recent purchase or a corroborated outdoor stall reached in
+// person. Never transfer prices. Retain ten pyreals for change.
+export function kitLimit(memory,items,key) {
+  const coins=count(items,273), normal=coins-50;
+  if (!key || !(memory?.level>=10 && memory.quests.earlyExit && memory.healthRestStudy?.lying?.n>0) ||
+      items.some(healingKit)) return normal;
+  const v=memory.markets?.[key], now=memory.elapsed;
+  const visit=memory.resupply;
+  if (visit?.key===key && visit.stall?.supplierKey===key && visit.stall.samples>=2 &&
+      visit.stall.via==="placed" && v?.blocked===0 && visit.until>=now-600000 &&
+      (visit.until>now || v.quote?.at<=now && now-v.quote.at<600000 && v.quote.kitCost>0))
+    return Math.max(normal,Math.min(v.quote?.kitCost ?? Infinity,coins-10));
+  if (v?.blocked!==0 || !(v.bought>=0 && v.bought<=now && now-v.bought<21600000 &&
+      v.quote?.at>=0 && v.quote.at<=now && now-v.quote.at<21600000 && v.quote.kitCost>0) ||
+      memory.noKits?.[key.split(":")[1]]?.at>=v.quote.at) return normal;
+  const paid=v.kitPaid ?? (Math.abs(v.bought-v.quote.at)<10000 ? v.quote.kitCost : 0);
+  return Math.max(normal,Math.min(paid,v.quote.kitCost,coins-10));
+}
+
+function kitBudget(memory, items, key) {
+  const coins=count(items,273);
+  if (coins>=100) return true;
+  if (!(coins>10 && memory?.quests.earlyExit)) return false;
+  const valid=(k,v)=>v?.blocked===0 && !(memory.cooldown[k]>memory.elapsed) &&
+    (v.bought>=0 && v.bought<=memory.elapsed && memory.elapsed-v.bought<21600000 ||
+     memory.resupply?.stall?.supplierKey===k && memory.resupply.stall.samples>=2 &&
+      memory.resupply.until>=memory.elapsed-600000 && memory.elapsed-v.quote?.at<600000) &&
+    v.quote?.at>=0 && v.quote.at<=memory.elapsed && memory.elapsed-v.quote.at<21600000 &&
+    v.quote.kitCost>0 && v.quote.kitCost<=kitLimit(memory,items,k) &&
+    !(memory.noKits?.[k.split(":")[1]]?.at>=v.quote.at);
+  return key ? valid(key,memory.markets?.[key]) :
+    Object.entries(memory.markets || {}).some(([k,v])=>valid(k,v));
+}
+
+export function outOfKits(room, items, memory) {
+  return room?.main.free > 1 && !items.some(healingKit) && kitBudget(memory,items);
+}
+
+// A single kit with two charges was counted as stocked for a whole
+// expedition. Require an actual structure reading before topping up.
+export function lowKit(items,uses) {
+  return Number.isInteger(uses) && uses>=0 && uses<6 && items.filter(healingKit).length===1;
 }
 
 // A job title can suggest where to ask for terms. It never makes an
 // item sellable. Limit these leads to categories eligible for resale.
 const specialties = [
-  [/\bjewell?er\b/i, 8], [/\btailor\b/i, 4],
+  [/\b(?:jewell?er|gem seller)\b/i, 8], [/\btailor\b/i, 4],
   [/\barmou?rer\b/i, 2], [/\bweaponsmith\b/i, 1],
 ];
 function matchesTrade(vendor, spares) {
@@ -93,8 +135,11 @@ export function observeMarket(memory, type, e) {
   if (type === "confirmed" && !["shop", "buy", "sell"].includes(e.kind)) return;
   site.blocked = 0;
   if (type === "confirmed") {
-    // The only purchase this controller makes is a single healing kit.
-    if (e.kind === "buy") site.bought = e.at;
+    // Only a healing kit purchase proves personal resupply.
+    if (e.kind === "buy" && !e.magic) {
+      site.bought = e.at;
+      if (e.spent>0) site.kitPaid=e.spent;
+    }
     if (e.kind === "sell") site.sold = e.at;
   } else if (e.stock > 0) {
     site.quote = { at: e.at, kitCost: e.kitCost, terms: e.terms };
@@ -106,6 +151,8 @@ export function marketRoute(vendor, key, metres, room, memory, items) {
   const lead = memory?.quests.earlyExit && matchesTrade(vendor, available) ? "title" : undefined;
   const priority = lead ? 139 : priorityFor(vendor, room, memory, items, available);
   if (!memory?.quests.earlyExit) return { priority };
+  const budget=kitBudget(memory,items,key);
+  if (metres>5 && !available.length && !budget) return { priority:0 };
   const site = memory.markets?.[key];
   if (!site) return { priority, buyer: lead };
   // Leave local sightings and nearby approaches available. The prior
@@ -123,8 +170,7 @@ export function marketRoute(vendor, key, metres, room, memory, items) {
   const quoted = canSell && Number.isInteger(terms?.buyAcceptCategories) && terms.buyMultiplier > 0;
   const buyer = quoted ? "quote" : lead;
   if (metres <= 5) return { priority: quoted ? Math.max(priority, 139) : priority, buyer };
-  const coins = count(items, 273);
-  const wantsKit = room.main.free > 1 && items.filter(healingKit).length < 2 && coins >= 100;
+  const wantsKit = room.main.free > 1 && items.filter(healingKit).length < 2 && budget;
   // A stale price cannot predict today's sale. But a distant blocked
   // shop that refused every category we carry is a poor retry while
   // there is no room or budget to buy. Keep local observations, new
@@ -134,14 +180,14 @@ export function marketRoute(vendor, key, metres, room, memory, items) {
       site.blocked && Number.isInteger(previous?.buyAcceptCategories) && available.length &&
       available.every(i => vendorAcceptability(previous, i) === VENDOR_ACCEPT.WRONG_TYPE))
     return { priority: 0 };
-  const offer = quote?.kitCost > 0 && quote.kitCost <= coins - 50;
+  const offer = quote?.kitCost > 0 && quote.kitCost <= kitLimit(memory,items,key);
   const empty = memory.noKits?.[vendor.wcid];
   const knownEmpty = empty?.name === vendor.name && memory.elapsed - empty.at < 3600000;
   const supplier = wantsKit && (quote ? offer : site.bought != null && !knownEmpty);
   if (quote && !canSell && !(wantsKit && offer)) return { priority: 0 };
   // Prefer a known source when empty. Losing a route cannot increase
   // priority, and the usual travel caps still gate each candidate.
-  if (!site.blocked && supplier && outOfKits(room, items))
+  if (!site.blocked && supplier && outOfKits(room, items, memory))
     return { priority: Math.max(priority, 141), supplier: true, buyer };
   const bonus = priority && !site.blocked && canSell && site.sold != null ? 8 : 0;
   return { priority: Math.max(priority + bonus, quoted ? 139 : 0), supplier: supplier || undefined, buyer };
@@ -160,16 +206,17 @@ export function surplus(items, memory) {
 // After the blacksmith paid us, Sanamar had 22 free slots but only
 // one on the character. Let VTank move one piece of loot to a side
 // pack to make room for a kit, preserving a main slot for change.
-export function roomForKit(items, memory, room, makeQuestRoom = false) {
+export function roomForKit(items, memory, room, makeQuestRoom = false, uses) {
   if (!memory.quests.earlyExit || !room || !(room.main.free < 2) || room.freeItemSlots < 1 ||
       memory.cooldown.cram > memory.elapsed) return null;
-  const kits = items.filter(healingKit).length, coins = count(items, 273);
+  const kits = items.filter(healingKit).length, budget=kitBudget(memory,items);
   // Moving an existing item leaves the total number of free slots
   // unchanged. With exactly two left, put them where they are usable
   // for a first kit and change, or to receive payment for a spare.
   const tight = room.freeItemSlots === reserveSlots &&
-    ((kits === 0 && coins >= 100) || (room.main.free === 0 && surplus(items, memory).length > 0));
-  if (!makeQuestRoom && !tight && (room.freeItemSlots <= reserveSlots || kits >= 2 || coins < 100)) return null;
+    (((kits === 0 || lowKit(items,uses)) && budget) ||
+      (room.main.free === 0 && surplus(items, memory).length > 0));
+  if (!makeQuestRoom && !tight && (room.freeItemSlots <= reserveSlots || kits >= 2 || !budget)) return null;
   const move = planCram(items.filter(i => i.containerId === 0 && ordinaryLoot(i, memory)), room,
     tight ? { minFree: 1 } : undefined);
   if (!move?.pack) return null;
@@ -180,7 +227,7 @@ export function roomForKit(items, memory, room, makeQuestRoom = false) {
 export function needsShop(items, memory, room) {
   if (!room || room.freeItemSlots < 1 || memory.shopAfter > memory.elapsed) return false;
   return sparesForSpace(items, memory, room).length > 0 ||
-    (room.main.free > 1 && items.filter(healingKit).length < 2 && count(items, 273) >= 100);
+    (room.main.free > 1 && items.filter(healingKit).length < 2 && kitBudget(memory,items));
 }
 
 function sparesForSpace(items, memory, room) {
@@ -195,7 +242,7 @@ function sparesForSpace(items, memory, room) {
 
 // A quote is evidence for a future travel decision. Keep live object IDs
 // and complete vendor inventories out of the remembered terms.
-export function shopOrder(host, guid, items, memory, report) {
+export function shopOrder(host, guid, items, memory, report, key) {
   const v = host.TryGetVendorState(guid);
   const room = tradeRoom(host, items, memory);
   if (v?.vendorGuid !== guid || !room || room.freeItemSlots < 1) return null;
@@ -207,6 +254,7 @@ export function shopOrder(host, guid, items, memory, report) {
   const kit = v.items.filter(healingKit).filter(i => i.itemGuid && i.stackSize === 1)
     .sort((a, b) => vendorLineCost(a, v, 1) - vendorLineCost(b, v, 1))[0];
   const cost = kit ? vendorLineCost(kit, v, 1) : undefined;
+  const limit=kitLimit(memory,items,key);
   if (report) {
     const terms = {};
     if (eligible) {
@@ -220,7 +268,7 @@ export function shopOrder(host, guid, items, memory, report) {
   const sale = eligible?.[0];
   if (sale) return { kind: "sell", item: sale.guid, wcid: sale.wcid, guid, coins };
   if (kit && room.main.free > 1 && items.filter(healingKit).length < 2) {
-    if (cost > 0 && cost <= coins - 50)
+    if (cost > 0 && cost <= limit)
       return { kind: "buy", guid, item: kit.itemGuid, wcid: kit.wcid, coins, before: count(items, kit.wcid) };
   }
   return null;

@@ -60,7 +60,13 @@ def compile_world(archive, enrichment, output):
                            (cell >> 16, cell, r["x"], r["y"], r["z"], r["wcid"], r["via"]))
         for d in read("bot/dungeons.json"):
             db.execute("INSERT INTO dungeon VALUES(?,?,?)", (int(d["landblock"], 16), d["name"], d["coords"]))
-        for kind in ("quest", "vendor", "item", "creature", "npc", "skill", "spell", "recipe"):
+        kinds = ["quest", "vendor", "item", "creature", "npc", "skill", "spell", "recipe"]
+        # The bot index's "levels" is a count of floors. Admission rules,
+        # the Health formula and XP tables are in the structured guide.
+        # Retain claim IDs, including differing claims for the same name.
+        kinds += [k for k in ("dungeon", "attribute", "mechanic")
+                  if prefix + f"entities/{k}.json" in source.namelist()]
+        for kind in kinds:
             for row in read(f"entities/{kind}.json"):
                 for prop, values in row["attributes"].items():
                     for v in values:

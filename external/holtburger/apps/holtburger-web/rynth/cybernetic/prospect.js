@@ -2,12 +2,80 @@
 // A square is a sample of returns, never a target for an interaction.
 import { worldXY } from "../nav_frame.js";
 import { staminaFraction } from "./provision.js";
+import { poorAward } from "./yields.js";
+import { recordHunt } from "./recall_magic.js";
 
 const xy = p => worldXY(p.objCellId, p.x, p.y);
 const gap = (a,b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const outside = p => (p?.objCellId & 65535) >= 1 && (p.objCellId & 65535) <= 64 &&
   Number.isFinite(p.x) && Number.isFinite(p.y);
 const windowMs = 720000;
+const interruptedWait = 120000;
+const retryWait = 300000;
+const reviewApproach = 1800000;
+
+// One chasing creature can appear on many successive tiles. Retain a
+// single first sighting for destination selection. Keep object IDs out
+// of the journal. Position updates still inform live threat avoidance.
+export function observeGrounds(c,live) {
+  const rows=c.fieldSightings ??= new Map();
+  for (const p of live) {
+    if (p.kind!=="creature" || !p.guid || !p.wcid || !outside(p)) continue;
+    const old=rows.get(p.guid);
+    if (old?.wcid===p.wcid && c.now-old.at<=600000) continue;
+    const fact=c.facts?.get(p.wcid);
+    if (!(fact?.level>0 && fact.name===p.name && fact.kind==="creature")) continue;
+    rows.delete(p.guid);
+    rows.set(p.guid,{wcid:p.wcid,objCellId:p.objCellId,x:p.x,y:p.y,z:p.z,at:c.now});
+    if (rows.size>1024) rows.delete(rows.keys().next().value);
+  }
+}
+
+// Reaching the two-minute XP boundary on the way to a real peer
+// shouldn't cancel a walk after a single second. Keep the ordinary
+// path, damage and stall checks. Never extend an old atlas sighting.
+export function pursuingPeer(c,pose,live) {
+  const g=c.goal,m=c.memory,stats=c.stats,hp=stats.vitals[1];
+  if (!(g?.kind==="hunt" && g.guid && ordinary(g) && outside(pose) &&
+      m.quests.earlyExit && !m.fatigue && !m.withdrawing && !m.pending && !m.assignment &&
+      !(m.danger?.until>c.now) && hp?.current>=.75*hp?.max && staminaFraction(stats)>=.25 &&
+      c.now>=g.start && c.now-g.start<35000 && g.distance<=88)) return false;
+  const level=c.research?.creatureLevels?.[g.wcid];
+  if (!(level>=.8*stats.level && level<=Math.min(1.2*stats.level,stats.level+2)) ||
+      level>stats.level && !(c.pack()?.kitUses>=2)) return false;
+  const p=live?.find(p=>p.guid===g.guid && p.kind==="creature" && p.wcid===g.wcid && outside(p));
+  if (!p || c.bot.combat.locked && c.bot.combat.locked!==g.guid) return false;
+  const range=gap(xy(p),xy(pose));
+  return range<=12 || (range<=88 && g.distance-range>=3);
+}
+
+// Earlier journals stored only an expiry and a point. Correct a live
+// cooldown only when the recorded result exactly identifies it. A
+// client restart en route provided no observation of the proposed site.
+export function reconsiderInterrupted(s,now,rows,level) {
+  const attempts=new Map();
+  for (const e of Array.from(rows,row=>JSON.parse(row.data)).sort((a,b)=>a.at-b.at)) {
+    const stalled=e.reason==="stalled" && e.challenge && e.remaining<=240 && e.remaining>72 &&
+      e.target>=.8*level && e.target<=1.2*level;
+    const tired=e.reason==="fatigue" && e.challenge && e.remaining>240 && e.travelMs>=90000 &&
+      e.target>=.8*level && e.target<=1.2*level;
+    const previous=tired && (e.at-attempts.get(e.key)<reviewApproach || e.retry===false);
+    if (tired) attempts.set(e.key,e.at);
+    if ((e.reason!=="session" && !tired && !stalled) || previous || e.wait!==7200000 || !(e.at<=now && e.at+e.wait>now) ||
+        e.travelMs!==e.duration || e.fieldXp!=null || e.matched!=null) continue;
+    const row=s.cooldowns.find(p=>p.until===e.at+e.wait &&
+      p.center.map(x=>Math.floor(x/144)).join(",")===e.key);
+    if (row) {
+      if (stalled) {
+        row.stallAt=e.at;
+        continue;
+      }
+      row.until=e.at+(tired ? retryWait : interruptedWait);
+      if (tired && now-e.at<reviewApproach)
+        (s.approaches ??= []).push({key:e.key,at:e.at});
+    }
+  }
+}
 
 export function evidence(s, type, e) {
   if (type === "xp" && e.gain > 0) {
@@ -28,6 +96,8 @@ export function evidence(s, type, e) {
   r.at = e.at;
   r.n++;
   r.sum += e.gain;
+  const prey = r.prey ??= {};
+  prey[e.wcid] = (prey[e.wcid] || 0) + 1;
   r.second = Math.max(r.second, Math.min(e.gain, r.peak));
   r.peak = Math.max(r.peak, e.gain);
   // Weight the centre toward the better encounters without giving a
@@ -37,7 +107,7 @@ export function evidence(s, type, e) {
     const oldest = Object.keys(s.places).sort((a,b) => s.places[a].at - s.places[b].at)[0];
     delete s.places[oldest];
   }
-  s.recent.push({ at: e.at, gain: e.gain });
+  s.recent.push({ at:e.at, gain:e.gain, wcid:e.wcid, here });
   if (s.recent.length > 96) s.recent.shift();
 }
 
@@ -88,6 +158,418 @@ export function destination(s, pose, now) {
   return best;
 }
 
+// Normalised by the live sheet, so that the same pack of creatures
+// stops being an attractive destination as the character advances.
+export function encounterReview(c) {
+  const levels = c.research?.creatureLevels, s = c.memory.prospects;
+  const level = c.stats.level;
+  if (!levels || !s || !(level >= 10)) return;
+  // A long search or rest shouldn't erase the evidence that motivated
+  // the move. If the short sample has dried up, retain a bounded tail.
+  const known = s.recent.filter(r => r.at <= c.now && c.now-r.at <= 1800000 && levels[r.wcid] > 0);
+  let rows = known.filter(r => c.now-r.at <= windowMs).slice(-16);
+  if (rows.length < 6 && known.length >= 6 && c.now-known.at(-1).at >= 120000) rows=known.slice(-16);
+  if (rows.length < 6) {
+    const recent=s.recent.filter(r=>r.at<=c.now && c.now-r.at<=windowMs).slice(-16);
+    if (recent.length<6) return;
+    const weak=recent.filter(r=>poorAward(c.memory.yields,r.wcid,level,id=>levels[id]));
+    // A majority of directly measured low awards can justify looking
+    // for peers. Keep every unknown out of the level distribution.
+    if (weak.length<6 || weak.length*2<=recent.length ||
+        recent.some(r=>levels[r.wcid]>=.8*level)) return;
+    return {level,samples:rows.length,near:0,low:true,poorAwards:weak.length,
+      typical:recent.reduce((sum,r)=>sum+r.gain,0)/recent.length};
+  }
+  const values = rows.map(r => levels[r.wcid]);
+  const near = values.filter(n => n >= level * .8 && n <= level * 1.2).length;
+  const mean = values.reduce((a,b)=>a+b,0) / rows.length;
+  // An excellent hunt across the map was masking the three low
+  // encounters after recall. Keep the overall figures intact and
+  // consider a dry, geographically distinct tail independently.
+  const recent=rows.slice(-3),last=rows.at(-1);
+  const left=last.here && c.now-last.at>=60000 &&
+    recent.every(p=>p.here && levels[p.wcid]<.6*level && gap(last.here,p.here)<=360) &&
+    rows.slice(0,-3).filter(p=>p.here && levels[p.wcid]>=.8*level &&
+      levels[p.wcid]<=1.2*level && gap(last.here,p.here)>600).length>=3;
+  return {level,mean,near,samples:rows.length,low:!!left || near < rows.length/2 && mean < level * .85,
+    ...(left && {leftPeers:true}),
+    typical:rows.reduce((sum,r)=>sum+r.gain,0) / rows.length};
+}
+
+// Most of the low-tier encounters on a long walk started *between*
+// decisions. A hunt filter cannot change the idle scan. Narrow only a
+// voluntary pull in a demonstrably outgrown field. Keep contact, the
+// current lock, incoming attacks and any unmeasured sighting intact.
+export function passingThrough(c,pose) {
+  const {memory:m,bot,goal:g}=c;
+  return outside(pose) && m.quests.earlyExit && !m.assignment && !m.pending && !m.withdrawing &&
+    !m.fatigue && !m.dungeons?.open && !m.research?.pair && !g?.quest && !g?.search && !g?.nest &&
+    !g?.investigation && !bot.combat.locked && bot.combat.underAttack?.()===false &&
+    !!encounterReview(c)?.low;
+}
+
+export function travelRange(c,pose,live,range) {
+  if (!(range>2.5) || !passingThrough(c,pose)) return range;
+  const here=xy(pose);
+  let low=false;
+  for (const p of live) {
+    if (p.kind!=="creature" || !outside(p) || gap(here,xy(p))>range) continue;
+    const level=c.research.creatureLevels[p.wcid];
+    if (!(level>0 && level<.6*c.stats.level) &&
+        !poorAward(c.memory.yields,p.wcid,c.stats.level,id=>c.research.creatureLevels[id])) return range;
+    low=true;
+  }
+  return low ? 2.5 : range;
+}
+
+// A successful five-minute trial is not a reason to leave. Retain
+// the local group while it is yielding peers. A dry spell, a level
+// change, a dangerous pursuer or dwindling supplies can end the hold.
+export function productiveGroup(c,pose,live=[]) {
+  const {stats,memory:m,research,now}=c,level=stats.level;
+  if (!outside(pose) || !(level>=10 && m.prospects?.recent?.length>=3) || m.withdrawing ||
+      m.danger?.until>now || c.health?.vitae || !(c.pack()?.kitUses>=3) ||
+      !(stats.vitals[1].current>=.8*stats.vitals[1].max) || c.health?.pressure>.35) return;
+  const levels=research.creatureLevels,here=xy(pose);
+  if (!levels || live.some(p=>p.kind==="creature" && outside(p) && levels[p.wcid]>level+3 &&
+      gap(here,xy(p))<=96)) return;
+  const recent=m.prospects.recent.filter(p=>p.here && p.gain>0 && p.at<=now && now-p.at<=600000 &&
+    gap(here,p.here)<=300);
+  const peers=recent.filter(p=>levels[p.wcid]>=.8*level && levels[p.wcid]<=1.2*level);
+  if (peers.length<3 || 2*peers.length<recent.length || now-peers.at(-1).at>180000) return;
+  const center=[0,1].map(i=>peers.reduce((sum,p)=>sum+p.here[i],0)/peers.length);
+  if (m.prospects.losses?.some(r=>r.here && now-r.at<900000 && gap(center,r.here)<144) ||
+      peers.filter(p=>gap(center,p.here)<=144).length<3) return;
+  return {center,near:peers.length,total:recent.length,metres:gap(here,center),at:peers.at(-1).at};
+}
+
+// Compare the neighbourhood, not just its best creature. Coarse sightings
+// measure variety and are capped at one vote per type per 96 m square.
+// Personal awards are stronger evidence of what this character will
+// actually encounter. Neither count is a prediction of spawn density.
+function neighbourhood(c,here,region) {
+  const levels=c.research.creatureLevels;
+  const votes=new Map();
+  const sight=p=>{
+    const level=levels[p.wcid];
+    if (!(level>0 && outside(p))) return;
+    const point=xy(p);
+    if (gap(here,point)>2600) return;
+    const key=p.wcid+"/"+point.map(x=>Math.floor(x/96)).join(",");
+    if (!votes.has(key)) votes.set(key,{point,level,weight:1});
+  };
+  for (const p of c.research.grounds || []) sight(p);
+  for (const p of region) if (p.via==="placed") sight(p);
+  for (const p of c.fieldSightings?.values() || []) if (p.at<=c.now && c.now-p.at<=600000) sight(p);
+  const rows=[...votes.values()];
+  for (const p of c.memory.prospects.recent) {
+    const level=levels[p.wcid];
+    if (level>0 && p.here && p.at<=c.now && c.now-p.at<=1800000)
+      rows.push({point:p.here,level,weight:3});
+  }
+  return (center,level,target)=>{
+    const minimum=Math.min(.8*level,target);
+    let matches=0,total=0;
+    for (const p of rows) if (gap(p.point,center)<=144) {
+      total+=p.weight;
+      if (p.level>=minimum && p.level<=1.2*level) matches+=p.weight;
+    }
+    // Unknown territory starts neutral. An isolated sighting among
+    // many very low encounters should lose to a better-supported group.
+    return {matches,total,adjustment:3*(matches-.5*total)/(total+8)};
+  };
+}
+
+// Check the whole approach, including hazards sharing a generator
+// with a lower-level creature. A short walk can still cross a camp.
+export function approachHazards(c,region,live=[],landing) {
+  const {memory:m,research:r,stats,now}=c;
+  const sightings=Object.values(m.seen || {}).filter(p=>p.kind==="creature" && outside(p) &&
+    now-p.at<=600000 && p.at<=now);
+  const local=Array.from(c.fieldSightings?.values() || []).filter(p=>p.at<=now && now-p.at<=600000);
+  // A confirmed sighting on another expedition also matters on the
+  // route from a distant landing, even if this ACC generator is sparse.
+  const reported=(r.grounds || []).filter(p=>outside(p) && p.samples>=2 &&
+    r.creatureLevels[p.wcid]>Math.max(stats.level+6,1.5*stats.level));
+  // A seasonal generator beside a town landing can otherwise veto a
+  // whole town all year. Limit this to the arrival scan radius. Any
+  // confirmed sighting, current or historical, restores the warning.
+  if (landing && r.seasonal) {
+    const month=new Date().getUTCMonth()+1;
+    region=region.filter(p=>{
+      const rule=r.seasonal[p.wcid];
+      if (p.via!=="generator" || !rule?.refs?.length || !(rule.month>=1 && rule.month<=12) ||
+          rule.month===month || gap(xy(p),xy(landing))>96) return true;
+      return m.yields?.[p.wcid]?.n>0 ||
+        [r.grounds||[],sightings,local,live].some(group=>group.some(q=>q.wcid===p.wcid));
+    });
+  }
+  return [...region,...sightings,...local,...reported,...live.filter(p=>p.kind==="creature" && outside(p))]
+    .filter(p=>Math.max(r.creatureLevels?.[p.wcid]||0,p.level||0)>stats.level+3).map(xy);
+}
+
+export function crossesHazard(here,there,hazards) {
+  const dx=there[0]-here[0],dy=there[1]-here[1];
+  const length2=dx*dx+dy*dy;
+  return hazards.some(([x,y])=>{
+    const t=length2 ? Math.max(0,Math.min(1,((x-here[0])*dx+(y-here[1])*dy)/length2)) : 0;
+    return Math.hypot(x-here[0]-dx*t,y-here[1]-dy*t)<96;
+  });
+}
+
+// A small residual Vitae penalty can take many fights to clear. Check
+// the actual reduced capacities against both unpenalised ACC estimates
+// before spending any of that time on a surface transfer.
+export function recoveryCapacity(c) {
+  const {health,stats}=c,hp=stats.vitals[1],st=stats.vitals[3],pack=c.pack();
+  return health?.vitae?.multiplier>=.9699 && health.expected>0 && health.enduranceReview?.expected>0 &&
+    hp.max>=.965*health.expected && st.max>=.965*health.enduranceReview.expected &&
+    hp.current>=.95*hp.max && st.current>=.8*st.max && health.pressure<=.3 && health.deficit<=2 &&
+    pack?.kits>0 && pack.kitUses>=8 && pack.burdenPercent<140;
+}
+
+// A jump of several levels needs stronger evidence than a normal
+// journey. Never use a projected stamina bar to authorise the trip.
+function trialReady(c,travelling=false) {
+  const {health,stats,memory:m,now}=c, hp=stats.vitals[1],st=stats.vitals[3],pack=c.pack();
+  return c.bot?.host?.RecallToLifestone && !health?.vitae && health?.pressure<=.2 && health.deficit<=1 &&
+    health.expected>0 && hp.max>=.98*health.expected && hp.current>=(travelling ? .9:.98)*hp.max &&
+    health.enduranceReview?.expected>0 && st.max>=.98*health.enduranceReview.expected &&
+    st.current>=(travelling ? .65:.8)*st.max &&
+    pack?.kits>0 && pack.kitUses>=8 && pack.burdenPercent<140 &&
+    !m.prospects.losses.some(p=>now-p.at<1800000);
+}
+
+// Look for an actual placement with one nearby corroborating resident,
+// and a familiar lower tier from the same family. A generator can
+// corroborate a placement but cannot establish one on its own.
+export function townTrial(c,landing,review,grounds) {
+  if (!review?.low || !grounds?.length || !c.facts || !trialReady(c)) return;
+  const {level,mean,typical}=review,{memory:m,now}=c,s=m.prospects,here=xy(landing);
+  if (level!==c.stats.level || s.trialAfter>now) return;
+  const lowMelee=(p,family)=>{
+    const f=c.facts.get(p.wcid);
+    return f?.family===family && f.name===p.name && f.level===p.level &&
+      f.behavior==="Melee" && f.difficulty==="Low" && c.research.creatureLevels[p.wcid]===p.level;
+  };
+  const wins=Object.entries(m.yields||{}).flatMap(([wcid,y])=>{
+    const f=c.facts.get(+wcid);
+    return y.n>0 && y.sum>0 && f?.difficulty==="Low" && f.behavior==="Melee" &&
+      c.research.creatureLevels[wcid]===f.level ? [{wcid:+wcid,level:f.level,n:y.n}] : [];
+  });
+  let best;
+  for (const p of grounds) {
+    if (p.via!=="placed" || !(p.level>level+2 && p.level<=Math.min(level+4,level*1.16))) continue;
+    const family=c.facts.get(p.wcid)?.family;
+    if (!family || !lowMelee(p,family)) continue;
+    const center=xy(p), metres=gap(here,center);
+    if (!(metres>=90 && metres<=1200) || best && best.metres<=metres ||
+        s.cooldowns.some(q=>q.until>now && gap(q.center,center)<(q.radius ?? 192))) continue;
+    const nearby=grounds.filter(q=>gap(xy(q),center)<=64);
+    const pair=nearby.filter(q=>gap(xy(q),center)<=32);
+    if (pair.length!==2 || !pair.every(q=>q.level===p.level && lowMelee(q,family) &&
+        Math.abs(q.z-p.z)<3) ||
+        nearby.filter(q=>q.level>=.75*level && gap(xy(q),center)<48).length>4) continue;
+    const base=pair.every(q=>gap(xy(q),center)<=16) &&
+      nearby.find(q=>q.level>=.75*level && q.level<=level && lowMelee(q,family) &&
+      m.yields?.[q.wcid]?.n>=6 && m.yields[q.wcid].sum>0);
+    // Personal wins at the exact tier can support a shorter, isolated
+    // test of another low-difficulty melee family. Both residents must
+    // be placed, with no generator or third occupant near either one.
+    const sameTier=!base && metres<=800 && p.level<=level+3 && c.pack().kitUses>=10 &&
+      pair.every(q=>q.wcid===p.wcid && q.via==="placed") &&
+      gap(xy(pair[0]),xy(pair[1]))>=20 &&
+      !grounds.some(q=>!pair.includes(q) && pair.some(u=>gap(xy(u),xy(q))<=96)) &&
+      wins.some(y=>y.level>=.7*level && y.level<=level && y.n>=6) &&
+      wins.find(y=>y.level===p.level);
+    if (!base && !sameTier) continue;
+    const hazards=approachHazards(c,grounds.filter(q=>!pair.includes(q)),[],landing);
+    if (crossesHazard(here,center,hazards)) continue;
+    const rate=s.receipts.filter(r=>now-r.at<=windowMs).reduce((sum,r)=>sum+r.gain,0)*60000/windowMs;
+    best={key:center.map(x=>Math.floor(x/144)).join(","),center,metres,wcid:p.wcid,target:p.level,
+      source:"atlas",samples:pair.filter(q=>q.via==="placed").length,typical,rate,mean:0,
+      challenge:true,level,fromLevel:mean,score:3.5-metres/1200,reserveUses:sameTier?10:8,
+      trial:{family,base:(base||sameTier).wcid,receipts:base?m.yields[base.wcid].n:sameTier.n,
+        sameTier:!!sameTier,
+        residents:pair.map(q=>({wcid:q.wcid,name:q.name,via:q.via}))}};
+  }
+  return best;
+}
+
+function resident(run,p) {
+  return p.kind==="creature" && outside(p) && gap(xy(p),run.center)<=32 &&
+    run.trial.residents.some(q=>q.wcid===p.wcid && q.name===p.name);
+}
+
+// Only this live scan can make a resident eligible. A stale sighting
+// or another copy of the same creature elsewhere keeps the normal cap.
+export function trialContact(memory,p) {
+  const run=memory.prospects?.open;
+  return !!(run?.trial && Number.isFinite(run.clearAt) && run.clearAt===memory.elapsed &&
+    run.cleared?.includes(p.guid) && resident(run,p));
+}
+
+function checkTrial(c,run,pose,live) {
+  delete run.clearAt;
+  delete run.cleared;
+  const travelling=gap(xy(pose),run.center)>144;
+  if (!trialReady(c,travelling) || run.level!==c.stats.level || !Array.isArray(live) ||
+      c.pack().kitUses<(run.reserveUses??8)) return false;
+  if (travelling) return true;
+  const seen=new Set();
+  for (const p of live) {
+    if (p.kind!=="creature" || !outside(p)) continue;
+    const d=gap(xy(p),run.center);
+    if (p.guid && resident(run,p) && c.research.creatureLevels[p.wcid]===run.target) seen.add(p.guid);
+    else if (d<=32 || d<=96 && c.research.creatureLevels[p.wcid]>run.level+3) return false;
+  }
+  if (seen.size>2) return false;
+  if (seen.size) {
+    run.clearAt=c.now;
+    run.cleared=[...seen];
+  }
+  return true;
+}
+
+export function challengePlan(c,pose,review,remote,town) {
+  if (!review?.low || !outside(pose)) return;
+  const {level,mean,typical} = review, {memory:m,research:r,stats,now} = c;
+  const s = m.prospects, here = xy(pose), hp = stats.vitals[1];
+  const pack = c.pack(), uses = pack?.kitUses;
+  // At the loot reserve with no kit, we can neither buy a kit nor
+  // acquire one by scouting empty hills forever. Prefer a nearby group
+  // this character has handled. Keep stocked expeditions distinct.
+  const empty = uses === 0 && pack.kits === 0 && pack.free >= 2 && pack.mainFree > 0 &&
+    pack.burdenPercent < 150 && hp.current >= .9 * hp.max &&
+    c.health?.deficit <= 3 && c.health?.pressure <= .35;
+  const dry=now - (m.metrics?.lastXpMs || 0) >= 90000;
+  // At level 18 a .75 ceiling excludes every level-15 group, including
+  // ten personal wins. When shops are blocked, distinguish familiar
+  // lower peers from an untested step up. Compare actual capacities
+  // with the unpenalised ACC sheet before committing without supplies.
+  const familiar = empty && hp.current>=.98*hp.max && staminaFraction(stats)>=.8 &&
+    c.health.pressure<=.15 && c.health.deficit<=1 && c.health.expected>0 &&
+    hp.max>=.98*c.health.expected && c.health.enduranceReview?.expected>0 &&
+    stats.vitals[3].max>=.98*c.health.enduranceReview.expected &&
+    (!c.health.vitae || c.health.vitae.multiplier>=.98) &&
+    !s.losses.some(p=>now-p.at<900000) &&
+    Object.values(m.markets || {}).some(v=>v.blocked>=2 && v.failedAt<=now && now-v.failedAt<1800000);
+  const short = empty && (familiar || !c.health.vitae && dry);
+  if (!((uses > 0 || short) && hp.current >= hp.max * .8 && staminaFraction(stats) >= .25)) return;
+  const strong = uses >= 3 && hp.current >= hp.max * .9 && staminaFraction(stats) >= .35 &&
+    !c.health?.vitae && c.health?.pressure <= .35 && c.health?.deficit <= 3;
+  const ceiling = short ? level * (familiar ? .9 : .75) : uses < 2 ? level * .8 : strong ? Math.min(level+2,level*1.2) : level;
+  const minimum = Number.isFinite(mean) ? Math.min(.8*level,Math.max(.6*level,mean+2)) : .8*level;
+  const candidates = new Map();
+  const delayed=new Set((s.approaches || []).filter(p=>now>=p.at && now-p.at<reviewApproach).map(p=>p.key));
+  const region = remote ?? r.regional ?? [];
+  const hazards = approachHazards(c,region,[],town ? pose : undefined);
+  // An approach stalled 187 m short. Three later receipts in the same
+  // area showed that the field was reachable. Only reconsider the actual
+  // encounter site, after a break, with supplies and no intervening loss.
+  // Neither the original trip nor its other neighbours gain any credit.
+  function holds(row,wcid,center,target) {
+    if (!(row.until>now && gap(row.center,center)<(row.radius ?? 192))) return false;
+    if (!strong || uses<4 || staminaFraction(stats)<.6 || target<.8*level ||
+        !(row.stallAt<=now-retryWait) ||
+        s.losses.some(p=>p.at>=row.stallAt && gap(p.here,row.center)<=240)) return true;
+    return s.recent.filter(r=>r.wcid===+wcid && r.here && r.gain>0 &&
+      r.at>row.stallAt && r.at<=now && now-r.at<=reviewApproach &&
+      gap(r.here,row.center)<=240 && gap(r.here,center)<=96).length<2;
+  }
+  // A new town may have no exact copy of the last creature. Permit
+  // one level up only with personal evidence at that tier, a healthy
+  // reserve and a sparse group of the same ACC difficulty and behaviour.
+  const lowMelee = (id,tier) => {
+    const fact=c.facts?.get(+id);
+    return fact?.level===tier && fact.difficulty==="Low" && fact.behavior==="Melee";
+  };
+  const tier=town && strong && uses>=8 && hp.current>=.95*hp.max && staminaFraction(stats)>=.75 &&
+    c.health.pressure<=.25 && Object.entries(m.yields || {}).some(([id,y])=>
+      y.n>=3 && y.sum>0 && lowMelee(id,level+1));
+  function offer(wcid,center,count,source) {
+    const target = r.creatureLevels[wcid];
+    if (!(target >= minimum && target <= ceiling)) return;
+    if (target < .8*level && s.intermediateAfter > now) return;
+    const metres = gap(here,center);
+    if (remote) {
+      // A new town can bridge a discrete level gap. Only spend the trip
+      // on a lower tier if the local sample is much worse. A higher
+      // tier must already have personal receipts for this creature.
+      const bridge=town && mean<.6*level && target>=.75*level && target>=mean+5;
+      const proven=town && strong && m.yields?.[wcid]?.n>=3 && m.yields[wcid].sum>0 ||
+        tier && target===level+1 && lowMelee(wcid,target) &&
+          region.filter(q=>q.via==="placed" && q.level>=.75*level && gap(xy(q),center)<=18).length<=2;
+      if (metres>1200 || (target<.8*level && !bridge) || (target>level && !proven)) return;
+    }
+    if (short) {
+      const y=m.yields?.[wcid];
+      const known=familiar && target>=.8*level && y?.n>=6 && y.sum>0 && metres<=1800;
+      if (!known && !(!c.health.vitae && dry && y?.n>0 && target<=.75*level && metres<=800)) return;
+    }
+    const repeat=source==="personal" && !remote && strong && uses>=6 && staminaFraction(stats)>=.75 &&
+      target>=.8*level && count>=4 && s.recent.filter(p=>p.here && p.wcid===+wcid &&
+        p.at<=now && now-p.at<=1800000 && gap(center,p.here)<144).length>=4;
+    if (!(metres >= 90 && metres <= (repeat ? 3000 : 2400)) || hazards.some(p => gap(p,center) <= 96) ||
+        s.cooldowns.some(row => holds(row,wcid,center,target)) ||
+        s.losses.some(row => now-row.at < 1800000 && gap(row.here,center) < 144)) return;
+    const key = center.map(x=>Math.floor(x/144)).join(",");
+    if (delayed.has(key) && !(strong && staminaFraction(stats)>=.6)) return;
+    const id = key + "/" + wcid;
+    let row = candidates.get(id);
+    if (!row) {
+      row = {key,center,metres,wcid:+wcid,target,source,samples:0};
+      candidates.set(id,row);
+    }
+    if (source === "atlas" && row.source !== "atlas") {
+      row.source = source;
+      row.center = center;
+      row.metres = metres;
+    }
+    row.samples += count;
+    if (source === "personal") row.known = true;
+  }
+  if (!remote) {
+    for (const p of Object.values(s.places)) {
+      if (now-p.at > 21600000) continue;
+      for (const [wcid,n] of Object.entries(p.prey || {})) offer(wcid,p.center,n,"personal");
+    }
+    for (const p of r.grounds || []) offer(p.wcid,xy(p),Math.min(3,p.samples || 1),"sighting");
+    for (const p of c.fieldSightings?.values() || []) {
+      if (p.at<=now && now-p.at<=600000) offer(p.wcid,xy(p),1,"local");
+    }
+  }
+  for (const p of region) if (!remote || p.via === "placed") offer(p.wcid,xy(p),1,"atlas");
+  if (!candidates.size) return;
+  const composition=neighbourhood(c,here,region);
+  const rate = s.receipts.filter(p=>now-p.at<=windowMs).reduce((a,b)=>a+b.gain,0)*60000/windowMs;
+  let best;
+  for (const p of candidates.values()) {
+    const y = m.yields?.[p.wcid];
+    const gain = y?.n ? y.sum/y.n : 0;
+    // A lone old kill can be at the end of a chase. Prefer an actual
+    // cluster, or a corroborated spawn, to circling the kill location.
+    if (p.samples < 2 && (remote || short || !gain || p.source === "personal")) continue;
+    if (remote || p.metres>2400 || short && p.target>=.8*level) {
+      // For a distant trip also screen the walk from the actual landing.
+      if (crossesHazard(here,p.center,hazards)) continue;
+    }
+    const mix=composition(p.center,level,p.target);
+    const placed=region.filter(q=>q.via==="placed" && q.level>=.8*level && q.level<=ceiling &&
+      gap(xy(q),p.center)<=96);
+    // Several residents around the destination give us more than one
+    // encounter. Credit at most four and avoid rewarding a tight swarm.
+    const cluster=placed.length>=2 && placed.filter(q=>gap(xy(q),p.center)<16).length<=3
+      ? Math.min(4,placed.length)*.22 : 0;
+    const score = mix.adjustment + cluster + 3*(p.target>=.8*level) + 2*p.target/level + Math.min(p.samples,6)*.15 +
+      (p.known ? .4 : 0) + Math.min(1,gain/typical/3) - p.metres/1200;
+    const peer=p.target>=.8*level;
+    if (!best || (peer===(best.target>=.8*level) ? score>best.score : peer))
+      best = {...p,score,mix,placed:placed.length || undefined,typical,rate,mean:gain,challenge:true,fromLevel:mean,level,short:short || undefined};
+  }
+  return best;
+}
+
 const ordinary = g => !g.quest && !g.search && !g.nest && !g.investigation &&
   (["scout","hunt","retrace","revisit"].includes(g.kind) ||
     (g.kind === "shop" && g.distance > 5 && !(g.priority >= 100)));
@@ -95,22 +577,110 @@ const ordinary = g => !g.quest && !g.search && !g.nest && !g.investigation &&
 export function fieldStudy(c) {
   const { memory: m, emit } = c;
   const s = m.prospects ??= replayProspects([]);
-  let run, checkAfter = 0;
-  function finish(reason) {
+  let run, checkAfter = 0, reviewAfter = 0;
+  function start(plan,at=c.now,xp=m.lastXp) {
+    s.open = run = { ...plan, start:at, xp, best: plan.metres, remaining: plan.metres, moved: c.now };
+    emit("journey", plan);
+  }
+  function landed(plan,pose,at,xp) {
+    const hp=c.stats.vitals[1];
+    if (run || s.open || !outside(pose) || m.withdrawing || m.assignment ||
+        !(hp.current>=hp.max*.8 && staminaFraction(c.stats)>=.4 && c.pack()?.kitUses>=3)) return false;
+    const metres=gap(xy(pose),plan.center);
+    const trial=plan.viaTown && plan.trial && trialReady(c) && plan.level===c.stats.level &&
+      plan.target<=Math.min(c.stats.level+4,c.stats.level*1.16);
+    if (plan.trial && !trial || !(metres<=1350 && plan.target>=(plan.viaTown ? .75 : .8)*c.stats.level &&
+        (trial || plan.target<=c.stats.level+(plan.viaTown ? 2 : 0)))) return false;
+    if (plan.viaTown && !(plan.level===c.stats.level && c.pack().kitUses>=(plan.reserveUses ?? 6) &&
+        hp.current>=hp.max*.9 && staminaFraction(c.stats)>=.5)) return false;
+    if (plan.recovering && c.health?.vitae && !recoveryCapacity(c)) return false;
+    if (trial) s.trialAfter=c.now+3600000;
+    start({...plan,metres,viaHub:plan.viaTown ? undefined : true,transferMs:c.now-at},at,xp);
+    return true;
+  }
+  function countMatches() {
+    if (!run?.challenge || run.arrived == null) return;
+    // Count XP at the site. A retreat or a late kill on the way back
+    // cannot make an empty destination look productive.
+    const arrivals = s.recent.filter(p => p.at >= run.arrived && p.at <= (run.left ?? c.now) &&
+      (!p.here || gap(p.here,run.center) <= 240)).map(p=>c.research.creatureLevels[p.wcid]);
+    run.matched = arrivals.filter(n=>n >= run.target && n <= run.level*1.2).length;
+    run.near = arrivals.filter(n=>n >= run.level*.8 && n <= run.level*1.2).length;
+    run.known = arrivals.filter(n=>n>0).length;
+  }
+  // A single intermediate receipt can otherwise strand a recovered
+  // character here for the entire five-minute comparison. Once there
+  // has been time to sample a group, allow a newly viable peer area.
+  function canUpgrade() {
+    return !!run?.challenge && !run.short && run.target < .8*c.stats.level && run.left == null && !run.near &&
+      (run.arrived==null ? c.now-run.start>=45000 : run.matched>=3 || c.now-run.arrived>=60000);
+  }
+  function upgrade(pose) {
+    // A long trip to an intermediate group can cross several regions
+    // and two or more ACC refreshes. Check the new observations while
+    // walking too, without cancelling a real fight or a needed break.
+    if (!canUpgrade() || c.now<reviewAfter || m.pending || c.bot?.combat?.locked || m.burdenHold ||
+        m.danger?.until>c.now || c.stats.vitals[1].current<.8*c.stats.vitals[1].max ||
+        !(staminaFraction(c.stats)>=.35)) return false;
+    reviewAfter=c.now+30000;
+    const plan=challengePlan(c,pose,encounterReview(c));
+    if (!(plan?.target>=.8*c.stats.level && gap(plan.center,run.center)>=192)) return false;
+    emit("journey-upgrade",{from:run.target,target:plan.target,metres:plan.metres,source:plan.source,
+      enRoute:run.arrived==null,remaining:run.remaining});
+    checkAfter=0;
+    finish("upgrade");
+    return true;
+  }
+  function finish(reason,pose) {
     if (!run) return;
+    countMatches();
     const duration = c.now - run.start, xp = m.lastXp - run.xp;
     const rate = duration ? xp * 60000 / duration : 0;
     const better = reason === "measured" && rate > run.rate;
+    // A productive field can exhaust stamina. Review it after a break
+    // instead of imposing the same two-hour delay as an empty search.
+    const promising = run.near >= 2 && ["fatigue","measured","left"].includes(reason) &&
+      !m.withdrawing && c.stats.vitals[1].current >= .55 * c.stats.vitals[1].max;
+    recordHunt(c,run.passage,{near:run.near,known:run.known,level:run.level,
+      gain:(run.departureXp ?? m.lastXp)-run.landingXp,duration,baseline:run.rate,safe:promising});
+    const interrupted = (reason === "session" || reason === "upgrade") && run.arrived == null;
+    // Exhaustion on the way says little about the destination. Keep
+    // the failed approach separate from deaths and landing receipts.
+    // Retry at most once per half hour and only after replenishing.
+    const exhausted=reason==="fatigue" && run.challenge && run.arrived==null && outside(pose) &&
+      run.remaining>240 && duration>=90000 && run.target>=.8*run.level && run.target<=1.2*run.level;
+    let retry;
+    if (exhausted) {
+      s.approaches=(s.approaches || []).filter(p=>c.now-p.at<reviewApproach);
+      retry=!s.approaches.some(p=>p.key===run.key);
+      s.approaches.push({key:run.key,here:xy(pose),at:c.now});
+    }
+    const wait = interrupted ? interruptedWait : retry ? retryWait :
+      promising ? 900000 : better ? 1800000 : 7200000;
     emit("journey-result", { key: run.key, reason, duration, xp, rate, previousRate: run.rate, better,
+      near:run.near, wait, retry, stopped:exhausted ? xy(pose) : undefined, prepMs:run.prepMs,
+      viaHub:run.viaHub, viaTown:run.viaTown, transferMs:run.transferMs, restMs:run.restMs,
+      target:run.target,matched:run.matched,challenge:run.challenge,fromLevel:run.fromLevel,
       travelMs: (run.arrived ?? c.now) - run.start, remaining: run.remaining,
+      combatMs:run.combatMs,
       awayMs: run.left == null ? undefined : c.now - run.left,
       fieldXp: run.arrived == null ? undefined : (run.departureXp ?? m.lastXp) - run.landingXp });
-    s.after = c.now + (better ? 1200000 : 600000);
-    s.cooldowns.push({ center: run.center, until: c.now + (better ? 1800000 : 7200000) });
+    s.after = c.now + (interrupted ? interruptedWait : better ? 1200000 : 600000);
+    if (run.challenge) {
+      // Ten level-15 kills can be useful for recovery at level 25.
+      // They should never delay a newly viable level-20 destination.
+      const intermediate=run.target < .8*c.stats.level && !run.near;
+      if (intermediate) s.intermediateAfter=c.now+(run.matched ? 240000 : 90000);
+      s.challengeAfter = intermediate ? c.now : c.now + (promising ? 240000 : run.matched ? 60000 : 90000);
+    }
+    s.cooldowns.push({ center: run.center, until: c.now + wait,
+      stallAt: reason==="stalled" && run.challenge && run.arrived==null && run.remaining<=240 &&
+        run.target>=.8*run.level && run.target<=1.2*run.level ? c.now : undefined,
+      radius:reason === "no-match" ? 100 : undefined });
     delete s.open;
     run = null;
   }
-  function observe(pose) {
+  function observe(pose,live) {
     if (!run && s.open) {
       // The new client cannot vouch for continuity during an outage.
       run = s.open;
@@ -119,9 +689,65 @@ export function fieldStudy(c) {
     if (!run) return;
     if (!outside(pose) || m.assignment || m.recoveringSince != null) return finish("interrupted");
     const hp = c.stats.vitals[1];
-    if (m.withdrawing || hp.current < hp.max * .45) return finish("withdrawal");
+    const exposed=run.short && run.challenge && run.target>=.8*run.level;
+    if (m.withdrawing || hp.current < hp.max * (exposed ? .8 : run.short ? .75 : .45)) return finish("withdrawal");
+    if (run.viaTown && Array.isArray(live) && live.some(p=>p.kind==="creature" && outside(p) &&
+        c.research.seasonal?.[p.wcid] && c.research.creatureLevels?.[p.wcid]>c.stats.level+3 &&
+        gap(xy(p),xy(pose))<=96)) return finish("reassess");
+    if (run.trial) {
+      countMatches();
+      if (run.matched) return finish("sampled");
+      if (!checkTrial(c,run,pose,live)) return finish("reassess");
+    }
+    if (exposed && !(staminaFraction(c.stats)>=.35)) return finish("fatigue");
     run.remaining = gap(xy(pose), run.center);
+    // Fighting along the way cost us two promising routes. Only a
+    // witnessed, continuous combat lock on a trip with actual forward
+    // progress can pause the no-motion clock. The trip deadline,
+    // measured travel time and XP rate include the full interruption.
+    if (run.arrived==null && run.challenge && !run.short && !m.fatigue && run.restAt==null &&
+        run.target>=.8*c.stats.level && run.target<=1.2*c.stats.level &&
+        run.best<=run.metres-12 && c.bot?.combat?.locked && c.pack()?.kitUses>=3 &&
+        hp.current>=.7*hp.max) {
+      const dt=c.now-run.fightingAt;
+      if (dt>0 && dt<=2000)
+        run.combatMs=Math.min(45000,(run.combatMs || 0)+dt);
+      run.fightingAt=c.now;
+    } else delete run.fightingAt;
+    // Running out of stamina halfway to a promising field says little
+    // about its population. Allow one ordinary fatigue break en route.
+    // Recovery keeps movement control. Count every second against both
+    // the ten minute limit and XP/min, and never extend a stationary walk.
+    if (m.fatigue || run.restAt != null) {
+      if (run.arrived != null || !run.challenge || run.short || run.restMs != null ||
+          !(run.target >= .8*c.stats.level && run.target <= c.stats.level*1.2 &&
+            run.best <= run.metres-12 && hp.current >= .8*hp.max && c.pack()?.kitUses >= 3) ||
+          m.danger?.until > c.now || m.fatigue?.dungeon || c.now-run.start >= 600000)
+        return finish("fatigue",pose);
+      if (run.restAt == null) {
+        run.restAt = c.now;
+        emit("journey-rest",{ key:run.key, remaining:run.remaining });
+      }
+      if (c.now-run.restAt > 110000) return finish("fatigue",pose);
+      if (m.fatigue) return;
+      if (!(staminaFraction(c.stats) >= .2)) return finish("fatigue",pose);
+      run.restMs = c.now-run.restAt;
+      run.moved += run.restMs;
+      delete run.restAt;
+      emit("journey-resume",{ key:run.key, remaining:run.remaining, restMs:run.restMs });
+    }
     if (run.arrived != null) {
+      if (run.challenge) {
+        countMatches();
+        if (!run.matched && !run.near && c.now-run.arrived >= 90000) {
+          if (c.now-run.arrived<125000 && pursuingPeer(c,pose,live)) return;
+          return finish("no-match");
+        }
+        // Keep the useful group while no better option is available.
+        // Once equipped and recovered, recheck the local ACC sample
+        // even if earnings at the current site are excellent.
+        if (upgrade(pose)) return;
+      }
       // A late departure counts against the full five-minute comparison.
       // Stop steering and freeze the site's own receipts at the boundary.
       if (run.remaining > 240 && run.left == null) {
@@ -136,21 +762,61 @@ export function fieldStudy(c) {
       run.arrived = c.now;
       run.landingXp = m.lastXp;
       emit("journey-arrival", { key: run.key, duration: c.now - run.start, remaining: run.remaining });
-    } else if (c.now - run.start >= 600000 || c.now - run.moved >= 60000) finish("stalled");
+    } else if (upgrade(pose)) return;
+    else if (c.now - run.start >= 600000 ||
+        c.now - run.moved >= 60000+(run.combatMs || 0)-(run.combatAtMove || 0)) finish("stalled");
     else if (run.remaining <= run.best - 12) {
       run.best = run.remaining;
       run.moved = c.now;
+      run.combatAtMove=run.combatMs;
     }
   }
-  function steer(options, pose) {
-    if (!options.length || !ordinary(options[0]) || run?.left != null || m.roaming?.departing || m.assignment ||
+  function steer(options, pose,live=[]) {
+    if (!options.length || run?.left != null || m.roaming?.departing || m.assignment ||
         m.withdrawing || m.pending || !outside(pose)) return options;
+    // An unquoted vendor can pull a stocked traveller off course long
+    // enough to mark a productive area unreachable. Keep a real buyer,
+    // supplier, immediate interaction or pack emergency ahead of travel.
+    const first = options[0];
+    if (!ordinary(first)) {
+      if (!run || run.arrived != null || first.kind !== "shop" || first.quest ||
+          !(first.distance > 24) || first.supplier || first.restock || first.buyer === "quote" || m.burdenHold)
+        return options;
+      const pack = c.pack?.();
+      if (!(pack?.free >= 1 && pack.kitUses >= 3 && pack.burdenPercent < 160)) return options;
+    }
+    const supply = options.find(g => g.kind === "shop" && g.restock);
+    if (supply) return [supply,...options.filter(g => g !== supply)];
+    if (!run && !(m.exploreUntil>c.now) && !m.burdenHold && !m.research?.pair &&
+        !c.bot?.combat?.locked && staminaFraction(c.stats)>=.25) {
+      const group=productiveGroup(c,pose,live);
+      if (group) {
+        const match=options.find(g=>ordinary(g) && g.kind==="hunt" && g.guid && g.distance<=88 &&
+          g.level>=.8*c.stats.level && g.level<=1.2*c.stats.level);
+        if (match) return [match,...options.filter(g=>g!==match)];
+        if (group.metres>=110 && !(s.returnAfter>c.now)) {
+          const step=options.find(g=>ordinary(g) && g.kind==="scout" && outside(g) &&
+            gap(xy(g),group.center)<=group.metres-24);
+          if (step) {
+            s.returnAfter=c.now+30000;
+            emit("field-return",group);
+            return [step,...options.filter(g=>g!==step)];
+          }
+        }
+        return options;
+      }
+    }
     if (run) {
       // Consider only live, eligible sightings. An encounter in transit
       // must save forward walking and add no more than half a scout leg.
       // The 4 m lock limit remains in force between and during these legs.
       const hp = c.stats.vitals[1];
-      const lead = hp.current >= hp.max * .65 && !(m.exploreUntil > c.now) && options.find(g => {
+      const match = run.challenge && hp.current >= hp.max * .75 && options.find(g =>
+        ordinary(g) && g.kind === "hunt" && g.guid && g.distance <= 88 &&
+        g.level >= run.target && g.level <= (run.short ? run.target : Math.max(run.target,run.level)) &&
+        (run.arrived != null || gap(xy(g),run.center) < run.remaining));
+      if (match) return [match,...options.filter(g=>g!==match)];
+      const lead = !run.challenge && hp.current >= hp.max * .65 && !(m.exploreUntil > c.now) && options.find(g => {
         const r = m.yields?.[g.wcid];
         if (!ordinary(g) || g.kind !== "hunt" || !g.guid || g.distance > 72 ||
             !(g.score >= options[0].score - 40 && r?.n >= 2 && r.sum / r.n >= run.typical * 1.5)) return false;
@@ -159,37 +825,88 @@ export function fieldStudy(c) {
         return g.distance <= 48 && ahead > 0 && g.distance - ahead <= 24;
       });
       if (lead) return lead === options[0] ? options : [lead, ...options.filter(g => g !== lead)];
-      if (run.arrived != null) return options;
+      if (run.arrived != null && !run.challenge) return options;
     }
     const scouts = options.filter(g => ordinary(g) && g.kind === "scout" && outside(g));
     if (!scouts.length) return options;
     if (!run) {
       const hp = c.stats.vitals[1];
-      if (s.after > c.now || checkAfter > c.now || m.danger?.until > c.now || m.exploreUntil > c.now ||
+      // Let the next few decision points reassess the reserve first.
+      // Ordinary hunts remain available. Don't commit to a multi-minute
+      // journey the instant a preparation attempt reaches its deadline.
+      const prep=m.dungeons?.preparation?.until>c.now ? m.dungeons.preparation : undefined;
+      if (prep && (!prep.surface || m.fatigue)) return options;
+      if (checkAfter > c.now || m.danger?.until > c.now || m.exploreUntil > c.now ||
           m.burdenHold || hp.current < hp.max * .75 || !(staminaFraction(c.stats) >= .15) ||
           m.research?.pair || c.bot?.combat?.locked) return options;
       checkAfter = c.now + 30000;
       s.cooldowns = s.cooldowns.filter(row => row.until > c.now);
-      const plan = destination(s, pose, c.now);
+      const review = encounterReview(c);
+      const challenge = !(s.challengeAfter > c.now) && challengePlan(c,pose,review);
+      if (review) emit("encounter-review",{ ...review, target:challenge?.target, metres:challenge?.metres });
+      const plan = challenge || (!review?.low && !(s.after > c.now) && destination(s, pose, c.now));
       if (!plan || !scouts.some(g => gap(xy(g), plan.center) < plan.metres - 12)) return options;
-      s.open = run = { ...plan, start: c.now, xp: m.lastXp, best: plan.metres, remaining: plan.metres, moved: c.now };
-      emit("journey", plan);
+      if (prep?.surface) {
+        delete m.dungeons.preparation;
+        start({...plan,prepMs:c.now-prep.start,rate:prep.baseline},prep.start,prep.xp);
+      } else start(plan);
     }
     // A ridge can make the direction of travel temporarily point away
     // from the destination. Avoid a short cycle of individually successful
     // walks without discarding the sole passable way out of a dead end.
     const path = run.path ??= [];
     const here = xy(pose);
+    // A screened destination can still send the next walk straight
+    // through the last fatal encounter. Price the next leg against the
+    // same personal losses used to exclude destinations, including a
+    // short look ahead so a diagonal detour can win before contact.
+    const losses = [...s.losses,...(s.approaches || [])].filter(r =>
+      r.here && c.now>=r.at && c.now-r.at<reviewApproach && gap(here,r.here)<240);
+    // A 4 m acquisition range still starts a fight if the quickest
+    // route goes straight through a low group. Prefer a small change
+    // of bearing before contact. Only compare already passable legs
+    // and keep the full defensive response if something follows.
+    const low=run.challenge && run.arrived==null ? live.filter(p=>{
+      const level=c.research.creatureLevels[p.wcid];
+      return p.kind==="creature" && p.guid && outside(p) && level>0 && level<.6*c.stats.level &&
+        Math.abs(p.z-pose.z)<8 && gap(xy(p),here)<80;
+    }).map(xy) : [];
     if (!path.length || gap(path.at(-1),here) >= 18) path.push(here);
     if (path.length > 10) path.shift();
-    const cost = g => {
+    function cost(g) {
       const point = xy(g);
       const clearance = Math.min(36, ...path.map(start => gap(point,start)));
-      return gap(point,run.center) + 2.5 * (36 - clearance);
-    };
-    scouts.sort((a,b) => cost(a) - cost(b));
-    return [...scouts.map(g => ({ ...g, journey: run.key })), ...options.filter(g => !scouts.includes(g))];
+      let danger=0;
+      const dx=point[0]-here[0],dy=point[1]-here[1],length=Math.hypot(dx,dy);
+      for (const loss of losses) {
+        if (!length) continue;
+        const u=loss.here[0]-here[0],v=loss.here[1]-here[1];
+        const ahead=Math.max(0,Math.min(length+64,(u*dx+v*dy)/length));
+        const closest=Math.hypot(u-dx*ahead/length,v-dy*ahead/length);
+        danger=Math.max(danger,2.5*(96-closest),2*(110-gap(point,loss.here)));
+      }
+      let exposure=0;
+      if (length) for (const [x,y] of low) {
+        const u=x-here[0],v=y-here[1],ahead=(u*dx+v*dy)/length;
+        if (ahead<=0 || ahead>length+12) continue;
+        const t=Math.min(1,ahead/length);
+        exposure+=Math.max(0,16-Math.hypot(u-t*dx,v-t*dy));
+      }
+      const base=gap(point,run.center) + 2.5 * (36 - clearance) + danger;
+      return {g,base,extra:Math.min(26,exposure*1.5)};
+    }
+    const ranked=scouts.map(cost).sort((a,b)=>a.base-b.base);
+    const direct=ranked[0];
+    ranked.sort((a,b)=>a.base+a.extra-b.base-b.extra);
+    if (ranked[0]!==direct) emit("journey-detour",{key:run.key,seen:low.length,
+      remaining:run.remaining,added:ranked[0].base-direct.base});
+    if (!ordinary(first) && run.deferred !== first.key) {
+      run.deferred = first.key;
+      emit("journey-defer-shop",{ key:run.key, shop:first.key, distance:first.distance, buyer:first.buyer });
+    }
+    return [...ranked.map(({g}) => ({ ...g, journey: run.key })), ...options.filter(g => !scouts.includes(g))];
   }
-  return { steer, observe, finish, get active() { return !!run; },
+  return { steer, observe, finish, landed, get active() { return !!run; },
+    get canUpgrade() { return canUpgrade(); },
     get travelling() { return !!run && run.arrived == null; } };
 }

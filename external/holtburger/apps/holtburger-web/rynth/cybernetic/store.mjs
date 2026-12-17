@@ -5,10 +5,13 @@ import { randomBytes } from "node:crypto";
 import { findings } from "./findings.mjs";
 import { progressHistory } from "./evidence.mjs";
 import { replayTrail } from "./trail.js";
+import { staminaBreak } from "./readiness.js";
 import { replayGrounds } from "./grounds.js";
 import { replayYields } from "./yields.js";
-import { replayProspects } from "./prospect.js";
+import { replayProspects, reconsiderInterrupted } from "./prospect.js";
 import { observeMarket } from "./economy.js";
+import { streetCrossing } from "./doors.js";
+import { indoorReceipt, withdrawalSample } from "./dungeons.js";
 
 export function campaignFolder(root, id) {
   if (!/^[a-z][a-z0-9-]{0,38}$/.test(id)) throw new Error("Use a lowercase campaign ID");
@@ -53,6 +56,114 @@ export function checkpointInterval(minutes) {
   return minutes;
 }
 
+// The journal must contain both a specific Hub receipt and the
+// controller's matching outdoor position in the same session.
+// Earlier clients suppressed all indoor movement during the 120 s
+// post-recall shopping pause. When the journal shows the whole stop
+// inside that pause without even one route choice, keep the normal
+// network backoff but don't mark that particular gate inaccessible.
+export function replayIdleHall(state,rows) {
+  let home,entered,stopped;
+  for (const {type,data} of rows) {
+    const e=JSON.parse(data);
+    if (type==="field-transit-phase") {
+      if (e.phase==="approach" && e.reason==="home") home=e;
+      else if (e.phase==="hub" && e.reason==="arrival" && home?.name===e.name && e.at>=home.at)
+        entered=e;
+      else if (e.phase==="return" && e.reason==="blocked" && entered?.name===e.name &&
+               e.at-entered.at>=55000 && e.at-home.at<120000) stopped=e;
+      else home=entered=stopped=undefined;
+    } else if (type==="field-transit-result") {
+      if (stopped && stopped.name===e.viaTown && !e.reached && e.reason==="blocked" &&
+          e.at>=stopped.at && state.networkAfter===e.at+900000 &&
+          state.townUntil?.[e.wcid]===e.at+3600000) state.townUntil[e.wcid]=state.networkAfter;
+      home=entered=stopped=undefined;
+    } else if (type!=="decision" || entered) home=entered=stopped=undefined;
+  }
+}
+
+export function replayLandings(rows) {
+  const result={};
+  let landed;
+  for (const {type,data} of rows) {
+    if (type==="arrival") {
+      const {goal,cell,at}=JSON.parse(data);
+      const match=/^portal:(\d+):hub$/.exec(goal);
+      landed=match && (cell&65535)>0 && (cell&65535)<=64 ? { wcid:+match[1],cell,at } : undefined;
+    } else {
+      if (type==="dungeon-phase" && landed) {
+        const e=JSON.parse(data);
+        if (e.phase==="approach" && e.reason==="near-entrance" && e.at>=landed.at &&
+            e.at-landed.at<=10000 && Number.isInteger(e.lb)) result[e.lb]=landed;
+      }
+      landed=undefined;
+    }
+  }
+  return result;
+}
+
+// Earlier visits recorded the character's level on the plan and the
+// maxima on the sheet. Join only the last completed entry to a nearby
+// sample from this character. A failed transfer is not a new build.
+function replayVisit(db,start,end,plan,result) {
+  const visit={lb:plan.lb};
+  const events=db.prepare(`SELECT type,data FROM events WHERE seq>? AND seq<? AND type IN
+    ('dungeon-phase','combat-yield','death','session','run','dungeon-result') ORDER BY seq`);
+  for (const {type,data} of events.iterate(start,end)) {
+    if (type!=="dungeon-phase" && type!=="combat-yield") return;
+    const e=JSON.parse(data);
+    if (!(e.at>=plan.at && e.at<=result.at)) return;
+    if (type==="combat-yield") indoorReceipt(visit,e);
+    else {
+      if (e.lb!==plan.lb) return;
+      visit.phase=e.phase;
+      if (e.phase==="inside") {
+        if (visit.entry!=null) return;
+        visit.entry=e.at;
+      } else if (e.phase==="return") visit.exit=e.at;
+    }
+  }
+  if (visit.exit>=visit.entry && visit.exit-visit.entry===result.indoorMs &&
+      visit.encounters?.known<=result.indoorKills) return visit.encounters;
+}
+
+export function restoreDungeonBuilds(db, sites) {
+  const missing = Object.entries(sites).filter(([,p]) => p.entries && (!p.build || p.recallLoss == null ||
+    p.entries===1 && p.reason==="withdrawal" && !p.withdrawal));
+  if (!missing.length) return;
+  const results = db.prepare("SELECT seq,data FROM events WHERE type='dungeon-result' ORDER BY seq DESC");
+  const plans = db.prepare("SELECT seq,data FROM events WHERE type='dungeon-plan' AND seq<? ORDER BY seq DESC LIMIT 1");
+  const sample = db.prepare("SELECT data FROM events WHERE type='sample' AND seq<? ORDER BY seq DESC LIMIT 1");
+  const pending = new Set(missing.map(([lb]) => +lb));
+  for (const row of results.iterate()) {
+    const result = JSON.parse(row.data);
+    if (!result.entered || !pending.delete(result.lb)) continue;
+    const site = sites[result.lb];
+    // Only a confirmed return has landingHp. Old minima from an entire
+    // hunt cannot establish how much damage came during the return.
+    if (site.recallLoss == null && result.exitHp > 0 && result.landingHp > 0)
+      site.recallLoss = result.recallLoss ?? Math.max(0,result.exitHp - result.landingHp);
+    const match = plans.get(row.seq);
+    if (!match) continue;
+    const plan = JSON.parse(match.data);
+    if (plan.lb !== result.lb || plan.name !== result.name || !(plan.level > 1)) continue;
+    if (site.reason==="withdrawal" && site.entries===1) {
+      site.withdrawal=withdrawalSample(result);
+      if (site.withdrawal)
+        site.encounters ??= result.encounters ?? replayVisit(db,match.seq,row.seq,plan,result);
+    }
+    if (site.build) {
+      if (!pending.size) break;
+      continue;
+    }
+    const sheet = JSON.parse(sample.get(match.seq)?.data ?? "null");
+    if (!(sheet?.maxHp >= plan.hp && sheet.maxStamina >= plan.stamina &&
+          plan.at >= sheet.at && plan.at - sheet.at <= 15000)) continue;
+    site.build = { level:plan.level, hp:sheet.maxHp, stamina:sheet.maxStamina };
+    if (!pending.size) break;
+  }
+}
+
 export class Store {
   constructor(root, id, checkpointMinutes = 1) {
     this.checkpointMs = checkpointInterval(checkpointMinutes) * 60000;
@@ -76,6 +187,24 @@ export class Store {
       if (running(owner)) throw new Error("Campaign already running");
       this.memory = JSON.parse(memory);
       const lastXp = this.memory?.metrics.lastXpMs;
+      if (this.config.variant === "adaptive" && this.memory?.dungeons?.sites) {
+        restoreDungeonBuilds(this.db,this.memory.dungeons.sites);
+        if (this.memory.dungeons.townUntil)
+          replayIdleHall(this.memory.dungeons,this.db.prepare(`SELECT type,data FROM events WHERE
+            type IN ('decision','session','death','field-transit-phase','field-transit-result')
+            ORDER BY seq DESC LIMIT 128`).all().reverse());
+        this.memory.dungeons.landings ??= replayLandings(this.db.prepare(`SELECT type,data FROM events
+          WHERE type IN ('arrival','dungeon-phase','death','session','run','dungeon-result') ORDER BY seq`).iterate());
+        if (!this.memory.returnPoint) {
+          const respawn = this.db.prepare("SELECT data FROM events WHERE type='respawn' ORDER BY seq DESC LIMIT 1").get();
+          if (respawn) {
+            const { pose, at } = JSON.parse(respawn.data);
+            if (pose?.objCellId) this.memory.returnPoint = { ...pose, at };
+          }
+        }
+        const last = this.db.prepare("SELECT data FROM events WHERE type='stamina-rest' ORDER BY seq DESC LIMIT 1").get();
+        if (last) this.memory.lastBreak = staminaBreak(JSON.parse(last.data));
+      }
       if (this.config.variant === "adaptive" && this.memory && !this.memory.markets) {
         this.memory.markets = {};
         for (const { type, data } of this.db.prepare(`SELECT type, data FROM events
@@ -99,6 +228,29 @@ export class Store {
           ELSE data END data FROM events
           WHERE type IN ('sample','combat-yield','xp','session','death','arrival') ORDER BY seq`).iterate();
         this.memory.prospects = replayProspects(rows);
+      }
+      const previous = this.memory?.prospects;
+      if (this.config.variant==="adaptive" && this.memory?.places) {
+        let use;
+        for (const {type,data} of this.db.prepare(`SELECT type,data FROM events
+          WHERE type IN ('session','death','arrival','door-crossed') OR
+            (type='issue' AND data->>'kind'='door') ORDER BY seq DESC LIMIT 128`).all().reverse()) {
+          if (type==="door-crossed" && use) streetCrossing(this.memory,use,JSON.parse(data));
+          use=type==="issue"?JSON.parse(data):undefined;
+        }
+      }
+      if (previous?.cooldowns?.length) {
+        reconsiderInterrupted(previous,this.memory.elapsed,this.db.prepare(
+          "SELECT data FROM events WHERE type='journey-result' ORDER BY seq DESC LIMIT 64").iterate(),this.memory.level);
+      }
+      if (previous?.recent?.length && previous.recent.every(r => !r.wcid)) {
+        // Recover the identities behind earlier XP samples without
+        // rewriting a completed journey, loss, cooldown or reward.
+        const rows = this.db.prepare("SELECT type,data FROM events WHERE type='combat-yield' ORDER BY seq").iterate();
+        const history = replayProspects(rows);
+        for (const [key,r] of Object.entries(previous.places))
+          if (history.places[key]?.prey) r.prey = history.places[key].prey;
+        if (history.recent.length) previous.recent = history.recent;
       }
       if (this.config.variant === "adaptive" && this.memory?.quests?.earlyExit && !("streetPose" in this.memory)) {
         // Recover a pre-existing shop entrance from observations. A

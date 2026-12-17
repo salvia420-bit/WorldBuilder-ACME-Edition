@@ -1,0 +1,144 @@
+// A title suggests where to look. The current stock, the spellbook and
+// the vendor's own price decide whether to spend any pyreals.
+import { vendorLineCost, vendorRemaining } from "../../plugins/commerce_logic.js";
+import { planCram } from "../vt/support/inventory_mgr.js";
+import { count } from "./economy.js";
+import { foci, taper, scarabs, taperCount } from "./item_magic.js";
+
+// Spell ids and scroll template ids are different namespaces. Scrolls
+// are learned with UseObject. Only a changed book confirms the effect.
+const scrolls=[
+  [1588,35,"Aura of Blood Drinker Self",1],[1880,1599,"Aura of Defender Self",1],
+  [1885,1587,"Aura of Heartseeker Self",1],[1895,49,"Aura of Swift Killer Self",1],
+  [2782,1612,"Aura of Blood Drinker Self II",2],[2807,1601,"Aura of Defender Self II",2],
+  [2832,1588,"Aura of Heartseeker Self II",2],[2882,1623,"Aura of Swift Killer Self II",2],
+  [2783,1613,"Aura of Blood Drinker Self III",3],[2808,1602,"Aura of Defender Self III",3],
+  [2833,1589,"Aura of Heartseeker Self III",3],[2883,1624,"Aura of Swift Killer Self III",3],
+  ...["IV","V","VI"].flatMap((n,i)=>[
+    [2784+i,1614+i,"Aura of Blood Drinker Self "+n,4+i],[2809+i,1603+i,"Aura of Defender Self "+n,4+i],
+    [2834+i,1590+i,"Aura of Heartseeker Self "+n,4+i],[2884+i,1625+i,"Aura of Swift Killer Self "+n,4+i]]),
+  [20406,2096,"Aura of Infected Caress",7],[20411,2101,"Aura of Cragstone's Will",7],
+  [20416,2106,"Aura of Elysa's Sight",7],[20426,2116,"Aura of Atlan's Alacrity",7],
+  [37665,5183,"Inscription of Aura of Blood Drinker Self",8],[37711,4400,"Inscription of Aura of Defender Self",8],
+  [37811,4405,"Inscription of Aura of Heart Seeker Self",8],[37959,4417,"Inscription of Swift Killer Self",8],
+  [2903,1635,"Scroll of Lifestone Recall",3],[20618,2644,"Scroll of Lifestone Tie",3],
+  [20620,48,"Scroll of Primary Portal Recall",3],[1565,47,"Scroll of Primary Portal Tie",4],
+  [20621,2647,"Scroll of Secondary Portal Recall",3],[20619,2646,"Scroll of Secondary Portal Tie",4]
+].map(([wcid,spell,name,tier])=>({wcid,spell,name,tier,type:8192}));
+const pack={wcid:136,name:"Pack",type:512};
+const focus={wcid:foci,name:"Foci of Artifice",type:128};
+const components=[
+  ...["Lead","Iron","Copper","Silver","Gold","Pyreal","Platinum","Mana"].map((metal,i)=>
+    ({wcid:scarabs[i+1],name:metal+" Scarab",tier:i+1,type:4096})),
+  {wcid:taper,name:"Prismatic Taper",type:4096}
+];
+const matches=(i,r)=>i.wcid===r.wcid && i.name===r.name && i.itemType===r.type;
+
+function readable(c) {
+  const guide=c.research.itemMagic, sheet=c.magic;
+  const known=new Set(c.bot.host.TryGetKnownSpells?.() || []);
+  return scrolls.filter(r=>r.tier<=sheet.tier && !known.has(r.spell) &&
+    (guide.auras.some(a=>a.spells.some(p=>p.id===r.spell && p.tier===r.tier) &&
+      !a.spells.some(p=>p.tier>r.tier && p.tier<=sheet.tier && known.has(p.id))) ||
+      Object.values(guide.travel).includes(r.spell))).sort((a,b)=>b.tier-a.tier);
+}
+
+export function magicInventory(c,items,room) {
+  const {memory:m,magic}=c;
+  if (!magic?.caster || !magic.tier || !room || c.bot.combat.locked || m.withdrawing ||
+      m.fatigue || m.pending || !m.quests.earlyExit) return;
+  for (const r of readable(c)) {
+    const held=items.find(i=>i.guid && matches(i,r) && i.stackSize===1 && !i.equipMask);
+    const key="study:"+r.spell;
+    if (held && !(m.cooldown[key]>c.now))
+      return {kind:"study",item:held.guid,key,wcid:r.wcid,spell:r.spell,name:r.name};
+  }
+  if (room.main?.free>=6 || m.cooldown.cram>c.now || !room.packs?.some(p=>p.free>=2)) return;
+  // Store ordinary scrolls intact. Keep spell components on the
+  // character and never move equipped items, foci or pending orders.
+  const move=planCram(items.filter(i=>i.itemType===8192 && !i.bonded && !i.attuned &&
+    !i.requiresBackpackSlot && !scrolls.some(r=>r.wcid===i.wcid)),room);
+  if (move?.pack) return {kind:"cram",key:"cram",item:move.item,pack:move.pack,
+    wcid:items.find(p=>p.guid===move.item).wcid};
+}
+
+export function magicNeeds(c,items,room) {
+  const {magic:s,memory:m}=c;
+  if (!s?.caster || s.training<2 || !(s.tier>=1) || !room?.main || room.main.free<1 ||
+      !m.quests.earlyExit || m.assignment || m.withdrawing || m.fatigue ||
+      c.bot.host.TryGetBurden?.()>=140) return;
+  const coins=count(items,273);
+  const reserve=c.kitUses>=6 ? 50 : 100;
+  if (coins-reserve<1) return;
+  const wanted=[];
+  const bag=room.containers?.free;
+  if (bag>=(s.focus ? 1 : 2) && room.freeItemSlots<7 &&
+      !room.packs?.some(p=>p.free>=6) && !m.magicPack && coins-reserve>=65) wanted.push(pack);
+  if (!s.focus && bag>=1 && coins-reserve>=500) wanted.push(focus);
+  const tiers=new Set(s.auras.filter(a=>a.spell).map(a=>a.spell.tier));
+  if (s.tie || s.recall || s.primaryTie || s.primaryRecall || s.secondaryTie || s.secondaryRecall) tiers.add(3);
+  if (!tiers.size) tiers.add(1);
+  if (room.main.free>=2) {
+    for (const r of readable(c)) {
+      if (items.some(i=>matches(i,r))) continue;
+      if (!s.focus && coins-reserve<500) continue;
+      wanted.push(r);
+    }
+    if (s.focus || coins-reserve>=540) {
+      for (const r of components) {
+        if (r.tier && !tiers.has(r.tier)) continue;
+        const goal=r.tier ? 4 : 4*taperCount[Math.max(...tiers)];
+        const n=goal-count(items,r.wcid);
+        if (n>0) wanted.push({...r,amount:n});
+      }
+    }
+  }
+  if (wanted.length) return {wanted,coins,reserve,empty:c.kitUses===0};
+}
+
+export function magicMarket(m,needs,shop,key,metres) {
+  const site=m.markets?.[key];
+  // Retry a surveyed approach after a cooling-off period. A third
+  // failed visit takes this placement out of the short retry cycle.
+  if (!needs || shop.kind!=="vendor" || !(metres<=540) || m.shopAfter>m.elapsed ||
+      needs.empty && metres>5 && site?.bought==null ||
+      m.magicShopAfter>m.elapsed && metres>5 ||
+      m.cooldown[key]>m.elapsed || site?.blocked>=2 && metres>5 &&
+      !(shop.via==="placed" && site.blocked<4 &&
+        m.elapsed-site.failedAt>=(site.blocked===2 ? 300000 : 3600000))) return;
+  const quote=m.magicStock?.[key];
+  if (quote && m.elapsed-quote.at<3600000) {
+    if (needs.wanted.some(r=>quote.lines.some(l=>l.wcid===r.wcid && l.price<=needs.coins-needs.reserve))) return 168;
+    return;
+  }
+  const title=shop.name || "";
+  if (/scrivener.*item/i.test(title) && needs.wanted.some(r=>r.spell || r.wcid===foci)) {
+    if (needs.wanted.some(r=>r.spell && r.tier<=2) && /apprentice/i.test(title)) return 156;
+    if (needs.wanted.some(r=>r.spell && [3,4].includes(r.tier)) && /journeyman/i.test(title)) return 157;
+    return 128;
+  }
+  if (/archmage|\bmage\b/i.test(title) && needs.wanted.some(r=>r.type===4096 || r.wcid===136 || r.wcid===foci)) return 150;
+  if (/\b(shopkeeper|merchant|grocer)\b/i.test(title) && needs.wanted.some(r=>r.wcid===136))
+    return site?.bought!=null ? 182 : 115;
+}
+
+export function magicOrder(c,vendor,items,room,key) {
+  const needs=magicNeeds(c,items,room);
+  if (!vendor?.vendorGuid || !needs || !vendor.items?.length) return;
+  const {wanted,coins,reserve}=needs;
+  const rows=[pack,focus,...scrolls,...components];
+  const stock=vendor.items.filter(i=>i.itemGuid && vendorRemaining(i)>0 && rows.some(r=>matches(i,r)));
+  const lines=stock.map(i=>({wcid:i.wcid,price:vendorLineCost(i,vendor,1)})).filter(l=>l.price>0);
+  (c.memory.magicStock ??= {})[key]={at:c.now,lines};
+  c.emit("magic-quote",{key,lines});
+  for (const r of wanted) {
+    const item=stock.find(i=>matches(i,r));
+    if (!item) continue;
+    for (let amount=Math.min(r.amount ?? 1,vendorRemaining(item));amount>=1;amount--) {
+      const cost=vendorLineCost(item,vendor,amount);
+      if (!(cost>0 && cost<=coins-reserve)) continue;
+      return {kind:"buy",guid:vendor.vendorGuid,item:item.itemGuid,amount,wcid:item.wcid,coins,
+        before:count(items,item.wcid),magic:r.name,quoted:cost};
+    }
+  }
+}

@@ -22,6 +22,60 @@ spec.loader.exec_module(review)
 
 
 class ReviewTest(unittest.TestCase):
+    def test_new_penalty_after_reconnect_is_separate_from_observed_death_and_spell_credit(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(100, "health-review", dict(at=100)),
+                (110, "session", dict(at=102)),
+                (120, "health-review", dict(at=110, vitae=dict(multiplier=.95))),
+                (140, "death", dict(at=130)), (150, "session", dict(at=140)),
+                (160, "health-review", dict(at=150, vitae=dict(multiplier=.90))),
+                (180, "magic-link", dict(slot="primary", ok=True)),
+                (190, "magic-recall", dict(slot="primary", ok=False)),
+                (200, "magic-recall", dict(ok=True)), (210, "aura-result", dict(reason="active"))]
+        counts = review.summarize(prior, rows, 220)["events"]
+        self.assertEqual(counts["death"], 1)
+        self.assertEqual(counts["likelyGapDeaths"], 1)
+        self.assertEqual(counts["portalTies"], 1)
+        self.assertNotIn("portalRecalls", counts)
+        self.assertEqual(counts["lifestoneSpellRecalls"], 1)
+        self.assertEqual(counts["aurasActive"], 1)
+
+    def test_encounters_use_level_at_award_and_disjoint_windows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / "player").mkdir()
+            db = sqlite3.connect(home / "world.sqlite")
+            db.executescript("""
+                CREATE TABLE entity(wcid, kind, level);
+                CREATE TABLE conflict(wcid);
+                INSERT INTO entity VALUES (1,'creature',8),(2,'creature',12),
+                    (3,'creature',10),(4,'vendor',10),(5,'creature',20);
+                INSERT INTO conflict VALUES (3);
+            """)
+            db.close()
+            db = sqlite3.connect(home / "player" / "campaign.sqlite")
+            db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, time, type, data)")
+            for wall, wcid, level, claimed in [(0, 1, 10, None), (60000, 1, 20, None),
+                    (60001, 1, 10, 8), (61000, 2, 10, None), (62000, 3, 10, None),
+                    (63000, 4, 10, None), (64000, 2, 10, 11), (65000, 99, 10, None),
+                    (120000, 5, 12, 20), (120001, 1, 10, 8)]:
+                data = dict(at=wall, wcid=wcid, level=level, name="PRIVATE")
+                if claimed:
+                    data["creatureLevel"] = claimed
+                db.execute("INSERT INTO events(time,type,data) VALUES(?,'combat-yield',?)",
+                           (wall, json.dumps(data)))
+            db.commit()
+            db.close()
+            result = review.encounter_monitor(home, ["player"], 120000, minutes=1)
+            self.assertNotIn("PRIVATE", json.dumps(result))
+            self.assertEqual(result["baseline"]["total"]["below60"], 1)
+            self.assertEqual(result["baseline"]["total"]["matched"], 1)
+            now = result["current"]["total"]
+            self.assertEqual((now["directAwards"], now["matched"], now["near"]), (7, 3, 2))
+            self.assertEqual((now["nearPercent"], now["above120"]), (66.7, 1))
+            with self.assertRaises(ValueError):
+                review.encounter_monitor(home, ["player"], 120000, 1, 60001)
+
     def test_split_launches_with_identical_wall_clock_boundaries(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
@@ -129,7 +183,8 @@ class ReviewTest(unittest.TestCase):
 
     def test_report_separates_stamina_rest_from_health_and_held_kits_from_spent_charges(self):
         prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
-        rows = [(1, "kit-reserve", dict(at=1)),
+        rows = [(1, "kit-reserve", dict(at=1, reason="stamina")),
+                (1, "kit-reserve", dict(at=1, reason="small-heal")),
                 (2, "kit-exhausted", dict(at=2)),
                 (9002, "stamina-rest", dict(at=9002, outcome="superseded", change=2, elapsedMs=9000)),
                 (20902, "stamina-rest", dict(at=20902, outcome="success", change=8, elapsedMs=11900)),
@@ -141,7 +196,9 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(r["events"]["restStaminaChange"], 8)
         self.assertEqual(r["events"]["restHpChange"], 1)
         self.assertEqual(r["events"]["kitHolds"], 1)
-        self.assertEqual(r["events"]["kitTopOffHolds"], 1)
+        self.assertEqual(r["events"]["kitTopOffHolds"], 2)
+        self.assertEqual(r["events"]["smallHealHolds"], 1)
+        self.assertEqual(r["events"]["lowStaminaHolds"], 1)
         self.assertNotIn("kitCharges", r["events"])
 
     def test_open_and_crossing_are_independent_and_the_report_does_not_export_door_ids(self):
@@ -151,7 +208,8 @@ class ReviewTest(unittest.TestCase):
                 (3, "issue", dict(at=3, kind="door", source="portal")),
                 (4, "confirmed", dict(at=4, kind="door")),
                 (5, "door-crossed", dict(at=5, confirmed=True)),
-                (6, "door-crossed", dict(at=6, confirmed=False)),
+                (6, "door-crossed", dict(at=6, confirmed=False, returnPath=True)),
+                (6, "shop-reroute", dict(at=6, key="private-label")),
                 (7, "issue", dict(at=7, kind="shop", source="other")),
                 (8, "door-avoid", dict(at=8)),
                 (9, "issue", dict(at=9, kind="door", source="private-label")),
@@ -160,17 +218,25 @@ class ReviewTest(unittest.TestCase):
                 (12, "journey", dict(at=12)),
                 (13, "journey-arrival", dict(at=13)),
                 (14, "journey-result", dict(at=14, reason="withdrawal", better=True)),
-                (15, "journey-result", dict(at=15, reason="measured", better=True)),
+                (15, "journey-result", dict(at=15, reason="measured", better=True, near=2)),
+                (15, "field-transit-plan", dict(at=15)),
+                (15, "field-transit-result", dict(at=15, reached=True, duration=47500)),
+                (15, "field-transit-result", dict(at=15, reached=False, duration=12000)),
+                (15, "journey-rest", dict(at=15)),
+                (15, "journey-resume", dict(at=15)),
                 (16, "rest-probe", dict(at=16, ready=True, elapsedMs=2600))]
         report = review.summarize(prior, rows, 16)
-        for metric in ("doorPartMatches", "doorPortal", "doorPhysics", "doorOpens", "doorUnconfirmed",
+        for metric in ("returnPaths", "shopReroutes", "doorPartMatches", "doorPortal", "doorPhysics", "doorOpens", "doorUnconfirmed",
                        "doorsAvoided", "openCrossings", "wallDecisions", "shortScouts", "avoidedWithdrawal",
                        "retreatReceipts", "journeys", "journeyArrivals", "journeysMeasured", "journeysBetter",
+                       "fieldTransfersPlanned", "fieldTransfersReached", "fieldTransfersMissed",
+                       "journeyRests", "journeyResumptions", "journeysWithPeers",
                        "restChecks", "clearForRest"):
             self.assertEqual(report["events"][metric], 1, metric)
         self.assertEqual(report["events"]["doorRequests"], 3)
         self.assertEqual(report["events"]["doorCrossings"], 2)
         self.assertEqual(report["events"]["journeyResults"], 2)
+        self.assertEqual(report["seconds"]["fieldTransfer"], 59.5)
         self.assertEqual(report["seconds"]["checkingRest"], 2.6)
         self.assertNotIn("1987600123", str(report))
         self.assertNotIn("private", str(report).lower())
@@ -286,6 +352,56 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(r["movement"]["longestLockRun"], 3)
         self.assertEqual(r["events"]["repeatedPulls"], 1)
 
+    def test_transfers_appraisals_and_plans_do_not_count_as_crossings_or_kills(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(0, "vital-query", dict(level=25)), (1, "health-review", dict(level=25, deficit=3, target=128)),
+                (2, "dungeon-plan", dict(shortcut=True)), (3, "dungeon-phase", dict(phase="hub", reason="arrival")),
+                (4, "door-appraisal", dict(open=True, state=65560)), (5, "door-check", dict(guid=2)),
+                (6, "dungeon-result", dict(entered=False, reason="blocked", xp=0)),
+                (7, "dungeon-plan", dict(shortcut=False)),
+                (8, "dungeon-phase", dict(phase="inside", reason="arrival")),
+                (9, "xp", dict(at=9, gain=1000)), (9, "loot-limit", dict(active=True)),
+                (9, "dungeon-release", dict(state="RETREAT")), (10, "dungeon-result",
+                 dict(entered=True, reason="stamina", indoorXp=1000, indoorKills=1, won=True))]
+        r = review.summarize(prior, rows, 11)
+        for key in ("vitalQueries", "healthReviews", "belowHealthTarget", "shortcutsChosen", "dungeonEntries",
+                    "doorAppraisals", "doorStateDisagreements", "doorChecks", "productiveTrips", "missedEntries",
+                    "fasterTrips", "dungeonReleases", "dungeonRetreatStalls", "lootLimits"):
+            self.assertEqual(r["events"][key], 1)
+        self.assertEqual(r["events"]["xp"], 1000)
+        self.assertNotIn("doorCrossings", r["events"])
+        self.assertEqual(r["healthReview"]["target"], 128)
+        self.assertEqual(len(r["dungeonResults"]), 2)
+
+    def test_a_retry_or_an_escape_cannot_add_another_dungeon_entry(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(1, "dungeon-escape", dict(reason="recall-failed", attempts=0)),
+                (2, "dungeon-escape", dict(reason="escaped", attempts=1)),
+                (3, "dungeon-plan", dict(recommendation={"level": 8})),
+                (4, "dungeon-wait", {}), (5, "dungeon-group", dict(blocked=8)),
+                (6, "portal-reposition", {}), (7, "issue", dict(kind="shop", viaDoor=14)),
+                (8, "shop-approach-ended", {}), (9, "issue", dict(kind="portal", viaDoor=14)),
+                (10, "dungeon-no-path", dict(checks=4)), (11, "dungeon-plan", dict(redirects=1, previousBuild={"level": 9})),
+                (12, "issue", dict(kind="door", frame=True, through=121))]
+        events = review.summarize(prior, rows, 13)["events"]
+        self.assertEqual(events["escapeWindows"], 2)
+        for key in ("escapes", "escapeAttempts", "questGuidedPlans", "returnWaits", "groupAvoidances",
+                    "portalRepositions", "doorApproaches", "unconfirmedApproaches", "portalDoorApproaches",
+                    "dungeonReassessments", "dungeonRedirects", "dungeonNoPath", "doorFrameMatches", "doorAdjacentMatches"):
+            self.assertEqual(events[key], 1)
+        self.assertNotIn("dungeonEntries", events)
+        self.assertNotIn("doorCrossings", events)
+
+    def test_report_distinguishes_dungeon_deferrals_and_retreats_from_entry(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(1, "dungeon-review", dict(at=1, excluded={"admission": 2}, candidates=0)),
+                (2, "door-backout", dict(guid=44)), (3, "door-backout-end", dict(cleared=False)),
+                (4, "door-backout", dict(guid=44)), (5, "door-backout-end", dict(cleared=True))]
+        r = review.summarize(prior, rows, 6)
+        self.assertEqual(r["events"], {"dungeonReviews": 1, "doorBackouts": 2, "framesCleared": 1})
+        self.assertEqual(r["dungeonReview"]["excluded"], {"admission": 2})
+        self.assertNotIn("guid", json.dumps(r))
+
     def test_dry_contact_cannot_cross_another_decision_or_portal(self):
         for event in ("decision", "session", "arrival", "death", "disconnect"):
             prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
@@ -374,7 +490,7 @@ class CompilerTest(unittest.TestCase):
                 {"name": "Lost Necklace", "wcid": 3, "weenieType": 1},
             ]}))
 
-            def build(lb):
+            def build(lb, guide=False):
                 with ZipFile(archive, "w") as z:
                     z.writestr("data/bot/entities.json", json.dumps({
                         "1": {"name": "Rat", "kind": "creature", "level": 1},
@@ -390,6 +506,14 @@ class CompilerTest(unittest.TestCase):
                     }}]
                     for kind in ("quest", "vendor", "item", "creature", "npc", "skill", "spell", "recipe"):
                         z.writestr(f"data/entities/{kind}.json", json.dumps(data if kind == "item" else []))
+                    if guide:
+                        for kind, name, prop, value in [
+                                ("dungeon", "Redoubt", "level_restriction", "1 to 20"),
+                                ("attribute", "Health", "formula", "Endurance / 2"),
+                                ("mechanic", "XP", "level_9_cumulative_xp", "59,000")]:
+                            z.writestr(f"data/entities/{kind}.json", json.dumps([{
+                                "name": name, "attributes": {prop: [{"value": value, "claim_ids": [kind]}]}
+                            }]))
                 return subprocess.run([sys.executable, COMPILER, archive, world, "--ontology", ontology],
                                       capture_output=True, text=True)
 
@@ -406,6 +530,16 @@ class CompilerTest(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT * FROM extra").fetchall(), [(3, "Lost Necklace", 1)])
                 self.assertEqual(db.execute("SELECT y FROM placement").fetchone(), (-28,))
                 self.assertEqual(db.execute("SELECT refs FROM claim").fetchone(), ('["proof"]',))
+            finally:
+                db.close()
+
+            result = build("8602", guide=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["claim"], 4)
+            db = research.readonly(world)
+            try:
+                self.assertEqual(db.execute("SELECT kind,refs FROM claim WHERE kind!='item' ORDER BY kind").fetchall(),
+                                 [(k, json.dumps([k])) for k in ("attribute", "dungeon", "mechanic")])
             finally:
                 db.close()
 

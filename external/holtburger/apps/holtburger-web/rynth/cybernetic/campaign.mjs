@@ -15,6 +15,7 @@ import { formatTrials, trialEvidence } from "./evidence.mjs";
 import { evaluate, switchbacks } from "./evaluate.mjs";
 import { openViewer, browserOptions } from "./watch.mjs";
 import { collectEvidence, worldModel } from "./knowledge.mjs";
+import { lookupVitals, lookupGrounds, lookupSuppliers } from "./guide.mjs";
 import { expeditionNames, itinerary, localWork } from "./itinerary.mjs";
 
 const { positionals: [command, ...ids], values } = parseArgs({ allowPositionals: true, options: {
@@ -32,7 +33,7 @@ const { positionals: [command, ...ids], values } = parseArgs({ allowPositionals:
   expedition: { type: "string" },
   "town-tasks": { type: "boolean" },
   through: { type: "string" },
-  profession: { type: "string", default: "Soldier" }, academy: { type: "string", default: "auto" },
+  profession: { type: "string" }, academy: { type: "string", default: "auto" },
 }});
 const root = process.env.DERETH_HOME || join(homedir(), ".local", "share", "dereth");
 const duration = Number(values.minutes) * 60000;
@@ -50,7 +51,10 @@ function policyDigest() {
   const base = fileURLToPath(new URL(".", import.meta.url));
   const hash = createHash("sha256");
   const dependencies = ["../bot.js", "../webhost.js", "../loot_loop.js", "../combat_loop.js", "../indoor_router.js", "../supervisor.cjs",
-    "../vt/support/consumables.js", "../vt/support/supplies.js"];
+    "../spell_ladders.json", "../skill_cap.js", "../buff_families.js", "../buff_loop.js",
+    "../../data/spells-catalog.json", "../../data/spell-components.json", "../../plugins/character-creation.js",
+    "../../plugins/commerce_logic.js", "../vt/support/inventory_mgr.js", "../vt/support/consumables.js",
+    "../vt/support/supplies.js", "../../app/landblock_stream.js", "../../app/terrain_water.js"];
   for (const file of [...readdirSync(base).filter(f => /\.(m?js|py)$/.test(f) || f === "protocol.html").sort(), ...dependencies])
     hash.update(file).update(readFileSync(join(base, file)));
   return hash.digest("hex");
@@ -183,7 +187,9 @@ async function run(store) {
     }
     const learningStart = store.memory?.elapsed || 0;
     store.log("run", { ...revision(), duration, budget: series ? "played" : "wall", learning, learningStart, outfit, autonomous: !!autonomous,
-      knowledge: research && { offers: research.offers.length, contracts: research.contracts.length, observations: research.evidence.length, grounds: research.grounds.length },
+      knowledge: research && { offers: research.offers.length, contracts: research.contracts.length,
+        observations: research.evidence.length, grounds: research.grounds.length,
+        dungeons: research.dungeons?.sites.length, vitalCosts: research.vitals?.costs.length },
       expedition: expedition?.id, townTasks: !!townTasks,
       render, protocol: !!values.protocol, checkpointMinutes, watch: !!viewer, config: store.config, sources: atlas?.prepare("SELECT * FROM source").all() });
     let failures = 0;
@@ -192,7 +198,9 @@ async function run(store) {
       try {
         if (!browser?.isConnected()) browser = await chromium.launch(browserOptions(render, values.headed));
         page = await browser.newPage({ serviceWorkers: "block", viewport });
-        await enter(page, login, store.config);
+        const magic=research?.itemMagic;
+        const starterMagic=store.config.adaptiveStarter && magic ? {skill:magic.skill,cost:magic.cost} : undefined;
+        await enter(page, login, {...store.config,starterMagic});
         if (done()) break;
         const initialCell = await page.evaluate(() => {
           const pose = window.__sessionHandle.getLocalPlayerPose();
@@ -216,7 +224,7 @@ async function run(store) {
         // Long trials can reload after a source change. Record the
         // controller at each successful installation, including retries.
         store.log("controller-build", { at: store.memory?.elapsed || 0, policy: policyDigest(), wasmSha256 });
-        let region, lastLog = 0, lastHealth = 0, nextCapture = 0;
+        let region, lastLog = 0, lastHealth = 0, nextCapture = 0, assessedLevel, nextCheck = 0;
         let played = -1, advanced = Date.now();
         // page.evaluate has no timeout. A wedged renderer must not prevent
         // the supervisor from closing the page and resuming the checkpoint.
@@ -239,6 +247,18 @@ async function run(store) {
           if (atlas && query.length) {
             await page.evaluate(({ query, facts }) => window.__bot.cybernetic.setFacts(query, facts),
               { query, facts: lookupFacts(atlas, query) });
+          }
+          const { level, elapsed } = sample.memory;
+          if (research?.vitals && level > 1 && (level !== assessedLevel || elapsed >= nextCheck ||
+              sample.events.some(e => e.type === "dungeon-result" || e.type === "death"))) {
+            const guide = lookupVitals(atlas,level);
+            if (guide) {
+              const grounds = lookupGrounds(atlas,level,sample.pose);
+              const suppliers=lookupSuppliers(atlas,sample.memory,research.evidence);
+              await page.evaluate(payload => window.__bot.cybernetic.setVitals(payload), { level, guide, grounds, suppliers });
+            }
+            assessedLevel = level;
+            nextCheck = elapsed + 120000;
           }
           store.save(sample);
           viewer?.update(sample);
@@ -342,7 +362,9 @@ const wasm = values.wasm && readFileSync(values.wasm);
 if (wasm && !WebAssembly.validate(wasm)) throw new Error("Invalid WebAssembly module");
 const wasmSha256 = wasm ? createHash("sha256").update(wasm).digest("hex") : undefined;
 const config = { seed: +values.seed, variant: values.variant, town: values.town,
-  profession: values.profession, academy: values.academy, ...(values.autonomous && { autonomous: true }) };
+  profession: values.profession ?? "Soldier", academy: values.academy,
+  ...(values.autonomous && { autonomous: true }),
+  ...(values.autonomous && values.profession==null && {adaptiveStarter:true}) };
 if (command === "world") {
   const atlas = new DatabaseSync(join(root, "world.sqlite"), { readOnly: true });
   try { console.log(JSON.stringify(worldModel(atlas, collectEvidence(root, atlas)).query(ids[0]), null, 2)); }

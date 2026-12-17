@@ -2,12 +2,162 @@
 // combat. Try a break at an already clear endpoint, never walk to a saved
 // resting spot. The sheet and nearby scan decide whether to continue.
 import { distance } from "./trail.js";
-import { isEnvCellId } from "../nav_frame.js";
-import { exhausted, staminaFraction } from "./provision.js";
+import { isEnvCellId, worldXY } from "../nav_frame.js";
+import { exhausted, staminaFraction, supplyBusy } from "./provision.js";
+import { blockedScoutHere } from "./roaming.js";
 import { postureStudy } from "./posture.js";
+import { staminaBreak } from "./readiness.js";
+import { encounterReview } from "./prospect.js";
 
 const key = "recover::field";
 const staminaKey = "recover::stamina";
+
+// A refill between hits can hide the cost of standing still. Keep both
+// the net drop and the sum of observed losses for one continuous stop.
+function trackDamage(hold,pose,hp,now,gapMs=5000) {
+  if (!hold || now<hold.last || now-hold.last>gapMs || distance(hold.pose,pose)>.75 || hold.max!==hp.max)
+    hold={ at:now, pose:{...pose}, max:hp.max, peak:hp.current, previous:hp.current, hits:0, damage:0 };
+  hold.last=now;
+  if (hp.current<hold.previous) {
+    hold.hits++;
+    hold.damage+=hold.previous-hp.current;
+    hold.hit=now;
+  }
+  hold.previous=hp.current;
+  hold.peak=Math.max(hold.peak,hp.current);
+  return hold;
+}
+
+// A fatigue walk can wait on an old corpse OPEN for twenty seconds.
+// A failed scout can wait a minute on a stationary breadcrumb retreat.
+// Release only that owner after observed losses, leaving the usual
+// planner, combat and recall gates to decide what to do next.
+export function fieldRelease(c) {
+  const { bot, memory:m } = c, { host, kernel, combat, loot, unwedge } = bot;
+  let hold, after=0;
+  return (pose,eligible,live) => {
+    const hp=c.stats?.vitals?.[1], now=c.now, cell=pose?.objCellId & 0xffff;
+    const opening=kernel.action==="Loot" && loot?.state==="OPEN" && loot.corpse &&
+      m.fatigue && !m.fatigue.dungeon && !m.fatigue.supplier;
+    const backing=kernel.action==="Unwedge" && unwedge?.state==="RETREAT" && !m.fatigue;
+    if (!eligible || now<after || !(opening || backing) || !m.quests.earlyExit ||
+        cell<1 || cell>64 || pose.cellResolved===false || m.pending || m.assignment ||
+        m.recoveringSince!=null || m.withdrawing || combat.locked || c.goal ||
+        loot?.pendingItem || loot?.reservePickup || !(hp?.max>0 && hp.current>0) ||
+        (backing && !blockedScoutHere(m,pose))) {
+      hold=undefined;
+      return;
+    }
+    const state=opening ? "OPEN" : "RETREAT", corpse=opening ? loot.corpse : undefined;
+    if (hold && (state!==hold.state || corpse!==hold.corpse)) hold=undefined;
+    // The journal can sample six seconds apart. Require two separate
+    // drops even on that cadence. A single large hit is insufficient.
+    hold=trackDamage(hold,pose,hp,now,6500);
+    hold.state=state;
+    hold.corpse=corpse;
+    const elapsedMs=now-hold.at;
+    if (elapsedMs<(opening ? 4500 : 12000) || hold.hits<2 || now-hold.hit>8000 || supplyBusy(c) ||
+        host.snap?.busy || host.snap?.castBusy || !(host.nearbyRangeM>=12 || host.nearbyRangeM===0) ||
+        !Array.isArray(live) || live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) return;
+    const floor=host.s?.terrainHeightAt?.(...worldXY(pose.objCellId,pose.x,pose.y));
+    if (!Number.isFinite(floor) || !(Math.abs(pose.z-floor)<=.65)) return;
+    if (opening) {
+      if (!loot.yieldForRetreat?.(true)) return;
+    } else {
+      if (!unwedge.cancel("stationary under fire after a failed scout")) return;
+      host.StopCompletely?.();
+    }
+    c.emit("field-release",{ state, elapsedMs, damage:hold.damage, hp:hp.current });
+    after=now+30000;
+    hold=undefined;
+  };
+}
+
+// A ranged creature can continue damaging an exhausted traveller that
+// cannot take even the first step away. Track actual displacement and
+// repeated loss. Quiet rest, ordinary fighting and a moving retreat are
+// not reasons to spend the field recall or abandon the expedition.
+export function trappedTraveller(c) {
+  const m = c.memory;
+  let hold;
+  return (pose, eligible, kitless=false) => {
+    const hp = c.stats?.vitals?.[1], now = c.now;
+    const stamina=staminaFraction(c.stats);
+    const urgent=kitless && c.stats?.level>=10 && stamina!=null;
+    const fading=c.stats?.level>=10 && stamina!=null && stamina<=.25;
+    if (!eligible || !m.quests.earlyExit || m.pending || m.assignment || m.recoveringSince != null ||
+        (m.rescueAfter ?? m.recallAfter) > now || m.cooldown.recall > now || !m.returnPoint?.objCellId ||
+        !pose?.objCellId || isEnvCellId(pose.objCellId) || distance(m.returnPoint,pose) < 96 ||
+        !(hp?.max > 0 && hp.current > 0) || (!urgent && !fading && !(stamina!=null && stamina <= .05)) ||
+        c.goal?.quest || c.goal?.investigation || c.goal?.nest || c.goal?.search || c.goal?.kind === "recover") {
+      hold = null;
+      return;
+    }
+    hold=trackDamage(hold,pose,hp,now);
+    // A kitless traveller lost 33 HP while pinned in combat. Observe
+    // those hits, then use the pause between locks if still stranded.
+    // Do not interrupt an attack or trade to issue a recall.
+    if (c.bot?.combat?.locked) return;
+    if (urgent && now-hold.at>=6000 && hold.hits>=2 && now-hold.hit<=5000 &&
+        hp.current<=.52*hp.max && hold.peak-hp.current>=.2*hp.max)
+      return { stalledMs:now-hold.at,lost:hold.peak-hp.current,hp:hp.current,
+        stamina:c.stats.vitals[3].current,kitless:true };
+    // In a ranged crossfire a travelling healer can spend a whole
+    // kit standing still. Count the losses even if an intervening
+    // charge temporarily filled the bar. Keep enough time to recall.
+    if (fading && now-hold.at>=15000 && hold.hits>=3 && now-hold.hit<=6000 &&
+        hold.damage>=.22*hp.max && hp.current>=.35*hp.max)
+      return { stalledMs:now-hold.at, lost:hold.peak-hp.current, damage:hold.damage,
+        hp:hp.current, stamina:c.stats.vitals[3].current };
+    if (staminaFraction(c.stats)<=.05 && now-hold.at >= 20000 && hold.hits >= 2 && now-hold.hit <= 10000 &&
+        hp.current <= hp.max*.7 && hold.peak-hp.current >= hp.max*.06)
+      return { stalledMs:now-hold.at, lost:hold.peak-hp.current, hp:hp.current, stamina:c.stats.vitals[3].current };
+  };
+}
+
+// A kit can hide incoming damage on the next reading. Track the cost
+// of the whole encounter too. The first Redoubt run lost over half a
+// stamina bar in 19 seconds, then lost 43 more seconds before recall.
+export function dungeonRecovery(c) {
+  const { bot, memory: m } = c;
+  const readings = [];
+  let wedge;
+  function clear(pose, leaving) {
+    if (m.pending) return;
+    if (leaving) {
+      const state = bot.loot?.yieldForRetreat?.(bot.kernel?.action === "Loot" && !bot.combat.locked);
+      if (state) c.emit("dungeon-release", { state });
+    }
+    // A fighting character may be pinned *under* an attempted walk
+    // back to an old breadcrumb. Release only that walk, never a cast,
+    // a recall, a held transfer, or the combat lock itself.
+    if (bot.unwedge?.state !== "RETREAT") {
+      wedge = undefined;
+      return;
+    }
+    const hp = c.stats.vitals[1].current;
+    if (!wedge || distance(pose,wedge.pose) >= 1.5)
+      wedge = { at: c.now, pose: { ...pose }, hp };
+    if (!leaving && (c.now - wedge.at < 4000 || !(hp < wedge.hp || bot.combat.locked))) return;
+    if (bot.unwedge.cancel("recovering in dungeon")) {
+      bot.host.StopCompletely?.();
+      c.emit("dungeon-release", { state:"RETREAT", elapsedMs:c.now-wedge.at, lost:wedge.hp-hp, leaving });
+      wedge = undefined;
+    }
+  }
+  function risk() {
+    const hp = c.stats.vitals[1], stamina = staminaFraction(c.stats);
+    const fraction = hp.current / hp.max;
+    while (readings.length && c.now - readings[0].at > 20000) readings.shift();
+    const drain = stamina == null ? 0 : Math.max(0,...readings.map(r => (r.stamina ?? 0) - stamina));
+    const drop = Math.max(0,...readings.filter(r => c.now - r.at <= 10000).map(r => r.hp - fraction));
+    if (!readings.length || c.now - readings.at(-1).at >= 500)
+      readings.push({ at:c.now, hp:fraction, stamina });
+    if (fraction < .5 || (fraction < .72 && drop >= .23)) return "withdrawal";
+    if (drain >= .35 && stamina <= .5) return "stamina";
+  }
+  return { clear, risk };
+}
 
 // At low health a succession of new locks can keep a retreat from ever
 // getting a movement tick. Give the first step three seconds, then extend
@@ -16,6 +166,7 @@ export function fieldWithdrawal(c) {
   const { bot, memory: m } = c;
   const recent = [];
   let step, wedge, waitForUnlock = false, clearUntil = 0, lastKills = bot.combat.kills;
+  let nursingUntil=0;
   function observe(pose, hp, eligible, noKits) {
     const active = !!m.withdrawing;
     const field = eligible && m.recoveringSince == null && hp?.current > 0 && hp.max > 0 &&
@@ -24,7 +175,42 @@ export function fieldWithdrawal(c) {
     const falling = !!field && (noKits || exhausted(c.stats)) && hp.current <= hp.max * .32 &&
       recent.some(r => r.hp - hp.current >= hp.max * .10);
     if (field) recent.push({ hp: hp.current, at: c.now });
-    const retreat = !!field && (active ? hp.current < hp.max * .35 : hp.current <= hp.max * .20 || falling);
+    const landing = !!field && (m.dungeons?.recoverUntil > c.now && hp.current < hp.max * .5 ||
+      noKits && m.resupply?.until>c.now && m.returnPoint?.at<=c.now && c.now-m.returnPoint.at<120000 &&
+      hp.current<hp.max*.65);
+    // Gradual losses can evade the ten-second damage alarm. A depleted
+    // traveller with no kit needs room to recover both vitals before
+    // the next group. Release this extra margin when stamina recovers.
+    const depleted = !!field && c.research && c.stats?.level >= 10 && noKits &&
+      staminaFraction(c.stats) <= (active ? .45 : .35) && hp.current < hp.max * (active ? .55 : .50);
+    // Leaving a productive stop at 35% health put the next corpse
+    // outside the safe search envelope. Continue at this quiet spot
+    // only while gaining health. A hit or interruption still ends it.
+    if (active && noKits && c.stats?.level>=10 && c.research?.vitals?.healthRest &&
+        c.goal?.kind==="recover" && hp.current>c.goal.initialHp && c.now-c.goal.start<32000)
+      nursingUntil=c.now+3000;
+    if (!active || !noKits || !field) nursingUntil=0;
+    // A long run of weak fights can leave a kitless character between
+    // 50% and 75% health forever. If a measured recovery would reopen
+    // travel to an observed supplier, seek one bounded quiet stop.
+    const study=m.healthRestStudy;
+    if (m.supplyRest && (!field || !noKits || c.now>=m.supplyRest.until ||
+        hp.current>=.81*hp.max || m.cooldown[key]>c.now)) delete m.supplyRest;
+    if (!m.supplyRest && field && !active && noKits && c.research?.vitals?.healthRest &&
+        !m.assignment && !m.pending && !m.fatigue && !m.dungeons?.open && !m.prospects?.open &&
+        !c.goal && !bot.combat.locked && bot.combat.underAttack?.()===false &&
+        !(m.supplyRestAfter>c.now || m.danger?.until>c.now || m.cooldown[key]>c.now) &&
+        c.stats.level>=10 && hp.current>=.45*hp.max && hp.current<.78*hp.max &&
+        study?.lying?.n>=2 && study.lying.rate>0 && hp.current+4*study.lying.rate>=.78*hp.max &&
+        c.research.dungeons?.network?.towns.some(t=>t.shops?.length) &&
+        Object.values(m.markets || {}).some(v=>v.blocked && v.quote?.kitCost>0 && c.now-v.failedAt<=7200000) &&
+        encounterReview(c)?.low) {
+      m.supplyRestAfter=c.now+900000;
+      m.supplyRest={until:c.now+150000};
+      c.emit("supply-rest",{hp:hp.current,target:Math.ceil(.81*hp.max),rate:study.lying.rate});
+    }
+    const retreat = !!field && (!!m.supplyRest || landing || depleted ||
+      (active ? hp.current < hp.max * (nursingUntil>c.now ? .55:.35) : hp.current <= hp.max * .20 || falling));
     if (active !== retreat) {
       m.withdrawing = retreat;
       // Long retreats can outlast every ordinary destination cooldown.
@@ -40,11 +226,26 @@ export function fieldWithdrawal(c) {
       }
       c.emit(retreat ? "retreat" : "retreat-end", { hp: hp?.current, max: hp?.max,
         stamina: c.stats?.vitals?.[3]?.current,
+        depleted:depleted || undefined,
         early: (retreat && hp.current > hp.max * .20) || undefined });
+    }
+    // A stationary breadcrumb retreat also blocks the short defensive
+    // scan while saving stamina. Require actual damage and six seconds
+    // without movement. Never cancel a recall, transaction or lock.
+    if (!(retreat || field && c.research && m.fatigue) || bot.kernel?.action !== "Unwedge" ||
+        bot.unwedge?.state !== "RETREAT" || m.pending || bot.combat.locked) wedge = undefined;
+    else if (!wedge || distance(wedge.pose, pose) >= 1.5)
+      wedge = { at:c.now, pose:{...pose}, hp:hp.current };
+    else if (c.now-wedge.at>=6000 && hp.current<wedge.hp &&
+        bot.unwedge.cancel("losing health without movement during recovery")) {
+      bot.host?.StopCompletely?.();
+      c.emit(retreat ? "retreat-stall":"fatigue-stall", {elapsedMs:c.now-wedge.at,lost:wedge.hp-hp.current});
+      wedge=undefined;
+      if (retreat) clearUntil=c.now+3000;
     }
     if (!retreat) {
       if (m.withdrawalOrigin?.until <= c.now) delete m.withdrawalOrigin;
-      step = wedge = undefined;
+      step = undefined;
       waitForUnlock = false;
       clearUntil = 0;
       return false;
@@ -57,19 +258,6 @@ export function fieldWithdrawal(c) {
     if (!step || (c.goal?.retreat && bot.router?.state === "WALK" && distance(step, pose) >= 2)) {
       if (!step) waitForUnlock = !!bot.combat.locked;
       step = { ...pose };
-      clearUntil = c.now + 3000;
-    }
-    // The normal breadcrumb reflex can spend up to a minute trying
-    // previous positions. Return control to local movement only after
-    // confirmed damage while stationary. Never interrupt a recall.
-    if (bot.kernel?.action !== "Unwedge" || bot.unwedge?.state !== "RETREAT" ||
-        m.pending || bot.combat.locked) wedge = undefined;
-    else if (!wedge || distance(wedge.pose, pose) >= 1.5)
-      wedge = { at: c.now, pose: { ...pose }, hp: hp.current };
-    else if (c.now - wedge.at >= 6000 && hp.current < wedge.hp &&
-             bot.unwedge.cancel("losing health without movement during withdrawal")) {
-      c.emit("retreat-stall", { elapsedMs: c.now - wedge.at, lost: wedge.hp - hp.current });
-      wedge = undefined;
       clearUntil = c.now + 3000;
     }
     return true;
@@ -103,16 +291,18 @@ export function fieldFatigue(c) {
     const run = m.fatigue;
     if (!run) return;
     const value = c.stats?.vitals?.[3]?.current;
-    c.emit("fatigue-end", { reason, elapsedMs: c.now - run.start,
+    c.emit("fatigue-end", { reason, elapsedMs: c.now - run.start, dungeon:run.dungeon, surface:run.surface,target:run.target,
+      fieldBreaks:run.fieldBreaks,
       change: Number.isFinite(value) ? value - run.before : undefined });
+    if (!run.dungeon && !run.supplier && (reason === "recovered" || reason === "timeout")) m.lastFatigue = c.now;
     delete m.fatigue;
     unlock = false;
     step = null;
     clearUntil = 0;
     readings.length = 0;
-    if (reason === "timeout") m.fatigueAfter = c.now + 60000;
+    if (reason === "timeout" && !run.supplier) m.fatigueAfter = c.now + 60000;
   }
-  function observe(pose) {
+  function observe(pose,live) {
     const fraction = staminaFraction(c.stats), hp = c.stats?.vitals?.[1];
     if (!c.research || !m.quests.earlyExit || fraction == null || !(hp?.current > 0) ||
         !pose?.objCellId || isEnvCellId(pose.objCellId) || m.recoveringSince != null ||
@@ -122,6 +312,13 @@ export function fieldFatigue(c) {
       return false;
     }
     if (m.fatigue) {
+      // A planned break starts outside this observer. Give that first
+      // walk the same brief chance to leave the group as acute fatigue.
+      // A stalled walk and a resumed old break cannot renew the window.
+      if (!step && (m.fatigue.dungeon || m.fatigue.surface || m.fatigue.supplier)) {
+        step = { ...pose };
+        clearUntil = m.fatigue.start + 4000;
+      }
       // While the bot actually walks away, avoid acquiring successive
       // groups at arm's length. A stall or a combat lock ends the renewal.
       if (c.goal?.conserve && c.bot?.router?.state === "WALK" && !c.bot.combat.locked &&
@@ -129,20 +326,61 @@ export function fieldFatigue(c) {
         step = { ...pose };
         clearUntil = c.now + 4000;
       }
-      if (fraction >= .20) finish("recovered");
-      else if (c.now - m.fatigue.start >= 90000) finish("timeout");
+      const run = m.fatigue, value = c.stats.vitals[3].current;
+      const elapsed = c.now - run.start, gained = value - run.before;
+      const rest = c.goal?.key === staminaKey && c.goal;
+      if (run.supplier) {
+        if (hp.current<hp.max*.75 || fraction<.15) finish("interrupted");
+        else if (value>=run.target && !c.bot.combat.locked && c.bot.combat.underAttack?.()===false &&
+            live && !live.some(p=>p.kind==="creature" && distance(pose,p)<30)) finish("recovered");
+        else if (elapsed>=60000) finish("timeout");
+        return !!m.fatigue;
+      }
+      if ((run.dungeon || run.surface) && hp.current < hp.max * .75) finish("interrupted");
+      else if (run.target ? value >= run.target : fraction >= (run.early ? .30 : .20))
+        finish("recovered");
+      else if (elapsed >= 90000) {
+        // The walk to safety can cost more stamina than the first rest
+        // restores. After two consecutive productive stops, also test
+        // the slower of those two measured rates, with five seconds
+        // reserved for another clearance check. The whole walk is still
+        // charged to the trial and the 135-second limit is unchanged.
+        const span = rest && c.now-rest.start;
+        const previous = m.lastBreak;
+        const consecutive = rest && span >= 12000 && span <= 22000 && previous?.at >= run.start &&
+          previous.at <= rest.start && rest.start-previous.at <= 6500 && previous.rate > 0;
+        const pace = consecutive ? Math.min(previous.rate/20000,(value-rest.initialStamina)/span) : 0;
+        const forecast = Math.max((135000-elapsed)*gained/elapsed,(130000-elapsed)*pace);
+        if (run.dungeon && !run.extended && rest && value > rest.initialStamina &&
+            hp.current >= hp.max * .85 && !c.bot.combat.locked && gained > 0 &&
+            run.target-value <= forecast) {
+          run.extended = true;
+          c.emit("dungeon-rest-extended",{ lb:run.dungeon, elapsedMs:elapsed, gained, stamina:value,
+            target:run.target, lastRate:pace*20000, forecast:Math.floor(forecast) });
+        }
+        if (run.extended ? elapsed >= 135000 : !rest || c.now - rest.start >= 20000 || elapsed >= 110000)
+          finish("timeout");
+      }
       return !!m.fatigue;
     }
     while (readings.length && c.now - readings[0].at > 20000) readings.shift();
     const rapid = readings.some(r => r.fraction - fraction >= .05);
+    // A twelve-percent warning left only thirteen seconds to clear a
+    // group at Sanamar. Use a sustained drop and time to empty, never an
+    // isolated low reading. Ordinary slow travel keeps the old threshold.
+    const early = fraction > .12 && fraction <= .25 && rapid && readings.some(r => {
+      const span = c.now - r.at, drop = r.fraction - fraction;
+      return span >= 6000 && drop >= .05 && fraction * span <= drop * 35000;
+    });
     if (!readings.length || c.now - readings.at(-1).at >= 500)
       readings.push({ at: c.now, fraction });
-    if (m.pending || m.fatigueAfter > c.now || fraction > .12 || (fraction > .05 && !rapid) ||
+    if (m.pending || m.fatigueAfter > c.now || (fraction > .12 && !early) || (fraction > .05 && !rapid) ||
         c.goal?.quest || c.goal?.search || c.goal?.investigation || c.goal?.nest) return false;
-    m.fatigue = { start: c.now, before: c.stats.vitals[3].current };
+    const repeated = m.lastFatigue != null && c.now >= m.lastFatigue && c.now-m.lastFatigue <= 300000;
+    m.fatigue = { start: c.now, before: c.stats.vitals[3].current, repeated, early };
     step = { ...pose };
     unlock = true;
-    c.emit("fatigue", { stamina: m.fatigue.before, fraction, rapid, hp: hp.current });
+    c.emit("fatigue", { stamina: m.fatigue.before, fraction, rapid, hp: hp.current, repeated, early });
     return true;
   }
   function clearing() {
@@ -159,7 +397,15 @@ export function fieldFatigue(c) {
 export function fieldRest(c) {
   const { host, combat } = c.bot;
   const posture = postureStudy(c);
-  let quietSince, lastHp, reason, probe, checkAfter = 0;
+  let quietSince, lastHp, reason, probe, checkAfter = 0, continuedAt = c.memory.lastBreak?.at;
+  function cooling() {
+    // Reaching the 20% or extended 40% field mark can trigger a new assessment
+    // *after* the successful break already started its cooldown.
+    // Preserve the five-second clearance test for the next stop.
+    const prep = c.memory.fatigue;
+    return c.memory.cooldown[reason] > c.now && !(reason === staminaKey && prep?.dungeon &&
+      continuedAt != null && prep.start >= continuedAt && prep.start - continuedAt < 30000);
+  }
   function finishProbe(ready) {
     if (!probe) return;
     c.emit("rest-probe", { ready, elapsedMs: c.now - probe.at });
@@ -182,8 +428,9 @@ export function fieldRest(c) {
     const quiet = purpose && hp > 0 && !(hp < lastHp) && !combat.locked &&
       (host.nearbyRangeM >= 48 || host.nearbyRangeM === 0) && combat.underAttack?.() === false &&
       !live.some(p => p.kind === "creature" && !isEnvCellId(p.objCellId) && distance(pose, p) <= 48);
-    posture.observe(goal, quiet && withdrawing && (host.nearbyRangeM >= 60 || host.nearbyRangeM === 0) &&
-      !live.some(p => p.kind === "creature" && distance(pose, p) <= 60));
+    const radius=withdrawing && m.healthRestStudy?.lying?.n>=2 && c.pack?.()?.kitUses===0 ? 48:60;
+    posture.observe(goal, quiet && (host.nearbyRangeM >= radius || host.nearbyRangeM === 0) &&
+      !live.some(p => p.kind === "creature" && distance(pose, p) <= radius));
     lastHp = hp;
     if (reason !== purpose) quietSince = undefined;
     reason = purpose;
@@ -199,7 +446,9 @@ export function fieldRest(c) {
     // observer sees it, even while another kernel slot owns the actions.
     if (resting) {
       if (!quiet || reason !== staminaKey || distance(pose, goal) > 2) return c.finish("superseded");
-      if (fraction >= (goal.conserve ? .20 : .10) || c.now - goal.start >= 20000)
+      const ready = goal.reserve ? !m.fatigue || c.stats.vitals[3].current >= goal.reserve :
+        fraction >= (m.fatigue?.early ? .30 : goal.conserve ? .20 : .10);
+      if (ready || c.now - goal.start >= 20000)
         c.finish(c.stats.vitals[3].current > goal.initialStamina ? "success" : "dry");
     } else if (!quiet || !withdrawing || distance(pose, goal) > 2) {
       c.finish(!withdrawing && hp > goal.initialHp ? "success" : "superseded");
@@ -208,10 +457,23 @@ export function fieldRest(c) {
     }
   }
   function option(pose) {
-    if (quietSince == null || c.now - quietSince < 5000 || c.memory.cooldown[reason] > c.now) return;
-    if (reason === staminaKey) return { ...pose, key: staminaKey, kind: "recover", score: 60,
-      distance: 0, initialStamina: c.stats.vitals[3].current };
-    return { ...pose, key, kind: "recover", score: 40, distance: 0, initialHp: lastHp };
+    if (quietSince == null || c.now - quietSince < 5000 || cooling()) return;
+    if (reason === staminaKey) {
+      const run = c.memory.fatigue, st = c.stats.vitals[3];
+      // An early stop at 20% often costs the next leg. On a repeated
+      // depletion or an interrupted journey, use an already clear spot
+      // for up to two short rests. Never hold a traveller in a crowd
+      // waiting for the higher reserve. Only a chosen stop can set it.
+      const extended = run && !run.dungeon && (run.early || run.repeated || c.memory.prospects?.open?.restAt != null) &&
+        c.now-run.start <= 45000 && !run.fieldBreaks && !run.target &&
+        c.stats.vitals[1].current >= c.stats.vitals[1].max * .75;
+      return { ...pose, key:staminaKey, kind:"recover", score:60, distance:0,
+        initialStamina:st.current, reserve:extended ? Math.ceil(st.max * .40) : run?.target,
+        fieldBreak:!!(extended || run?.fieldBreaks),
+        critical:!!run && (!!run.dungeon || !!run.surface || extended || !!run.fieldBreaks || staminaFraction(c.stats) <= .05) };
+    }
+    return { ...pose, key, kind: "recover", score: 40, distance: 0, initialHp: lastHp,
+      critical: c.memory.withdrawing && (!!c.memory.supplyRest || lastHp <= c.stats.vitals[1].max * .20) };
   }
   // A 48 m walk takes about seven seconds. A quiet endpoint may be lost
   // before the next decision if we immediately start another walk. Wait
@@ -219,7 +481,7 @@ export function fieldRest(c) {
   function settle(pose, first) {
     const m = c.memory;
     if (!c.research || !(m.withdrawing || m.fatigue) || quietSince == null ||
-        c.now - quietSince >= 5000 || c.now < checkAfter || m.cooldown[reason] > c.now ||
+        c.now - quietSince >= 5000 || c.now < checkAfter || cooling() ||
         m.assignment || m.pending || c.goal || first?.kind !== "scout" ||
         first.quest || first.investigation || first.search || first.nest) {
       finishProbe(false);
@@ -229,6 +491,12 @@ export function fieldRest(c) {
     return true;
   }
   function tick(goal) {
+    const run = c.memory.fatigue;
+    if (goal.fieldBreak && run && !run.dungeon && !run.target) {
+      run.target=goal.reserve;
+      run.fieldBreaks=0;
+      c.emit("field-rest",{ stamina:goal.initialStamina, target:goal.reserve, repeated:run.repeated });
+    }
     if (host.snap.combatMode === 1) return posture.begin(goal);
     if (goal.requestedAt == null) {
       goal.requestedAt = c.now;
@@ -238,9 +506,22 @@ export function fieldRest(c) {
   function finish(goal, outcome) {
     if (goal.key === staminaKey) {
       quietSince = undefined;
-      c.memory.cooldown[staminaKey] = c.now + 120000;
+      // A verified, productive rest may continue at the same safe spot
+      // only within the short preparation budget. Never repeat a dry run.
+      const run = c.memory.fatigue;
+      const extra = goal.fieldBreak && run && !run.dungeon && run.fieldBreaks != null;
+      if (extra) run.fieldBreaks++;
+      const more = goal.reserve && (run?.dungeon || run?.surface || (extra && run.fieldBreaks < 2 && c.now-run.start <= 65000)) &&
+        outcome === "success" && c.stats.vitals[3].current < goal.reserve;
+      if (extra && !more) delete run.target;
+      continuedAt = (!goal.reserve || goal.fieldBreak) && outcome === "success" &&
+        c.stats.vitals[3].current>goal.initialStamina ? c.now : undefined;
+      c.memory.cooldown[staminaKey] = c.now + (more ? 0 : 120000);
+      if (more) quietSince = c.now;
       const change = staminaFraction(c.stats) != null ? c.stats.vitals[3].current - goal.initialStamina : undefined;
-      c.emit("stamina-rest", { outcome, elapsedMs: c.now - goal.start, change });
+      c.memory.lastBreak = staminaBreak({ at:c.now, outcome, change, elapsedMs:c.now-goal.start });
+      c.emit("stamina-rest", { outcome, elapsedMs: c.now - goal.start, change,
+        ...posture.finish(goal,outcome,change) });
       return;
     }
     if (outcome !== "success") {

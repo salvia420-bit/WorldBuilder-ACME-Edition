@@ -1,0 +1,142 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { drive } from "../rynth/cybernetic/drive.js";
+import { freshMemory } from "../rynth/cybernetic/memory.js";
+import { fieldRelease } from "../rynth/cybernetic/recovery.js";
+import { blockedScout, turnScout } from "../rynth/cybernetic/roaming.js";
+import { RynthLootLoop } from "../rynth/loot_loop.js";
+import { UnwedgeReflex } from "../rynth/unwedge.js";
+
+const pose={objCellId:0xabcd0013,x:49,y:55,z:96.88,cellResolved:true};
+const goal={...pose,kind:"scout",key:"scout::1,2",attempts:3,x:97,start:0,initialXp:0};
+
+function setup(action) {
+  const m=freshMemory(1), events=[], calls=[];
+  m.quests.earlyExit=true;
+  Object.assign(m,{level:13,lastXp:0,roaming:{path:[]},recallAfter:900000,rescueAfter:900000});
+  const items=[10,14,20,20].map((uses,i)=>({guid:i+1,wcid:629,name:"Healing Kit",stackSize:1,uses}));
+  const host={snap:{pose},nearbyRangeM:60,s:{terrainHeightAt:()=>pose.z},
+    TryGetPlayerInventory:()=>items, TryGetObjectIntProperty:(guid,key)=>key===92 ? items[guid-1]?.uses : undefined,
+    NearbyGuids:()=>[], StopCompletely:()=>calls.push("stop"), RecallToLifestone:()=>assert.fail("recall"),
+    MoveToPosition:()=>assert.fail("movement")};
+  const loot=new RynthLootLoop(host);
+  const unwedge=new UnwedgeReflex(host,{now:()=>m.elapsed,log(){}});
+  const supplies={status:()=>({}),setSessionItems(rows){this.rows=rows;}};
+  const bot={host,loot,unwedge,combat:{kills:0},vt:{support:{supplies}},router:{},
+    kernel:{action,aux:{slots:[]}}};
+  if (action==="Loot") {
+    Object.assign(loot,{state:"OPEN",corpse:82});
+    m.fatigue={start:0,before:23,early:true};
+  } else unwedge.state="RETREAT";
+  const hp={current:73,max:75}, stats={level:13,vitals:{1:hp,3:{current:21,max:112}}};
+  const c={bot,stats,memory:m,variant:"adaptive",research:{grounds:[],creatureLevels:{}},
+    emit(type,data){events.push({type,...data});},get now(){return m.elapsed;}};
+  return {c,m,bot,host,loot,unwedge,hp,events,calls,supplies};
+}
+
+test("a stalled corpse opening yields under fire while fatigue reserves kits for emergency healing",()=>{
+  const {c,m,loot,hp,events,calls,supplies}=setup("Loot");
+  drive(c);
+  c.health={healing:{missing:4,topOffBelow:15}};
+  for (const [at,value] of [[0,73],[1000,71],[6101,56],[11800,47],[12801,44]]) {
+    m.elapsed=at;
+    hp.current=value;
+    c.observe();
+    assert.equal(loot.state,at<6101 ? "OPEN" : "SCAN");
+    assert.equal(c.kitUses,64);
+    assert.equal(supplies.rows.length,value>=45 ? 0 : 4);
+  }
+  assert.ok(loot.deferNewCorpses && !loot.looted.has(82));
+  assert.equal(loot.corpse,0);
+  assert.deepEqual(calls,[]);
+  assert.deepEqual(events.filter(e=>e.type==="field-release"),
+    [{type:"field-release",state:"OPEN",elapsedMs:6101,damage:17,hp:56}]);
+  c.detach();
+});
+
+test("a blocked scout releases a stationary breadcrumb retreat while preserving both recall clocks",()=>{
+  const {c,m,unwedge,hp,events,calls}=setup("Unwedge");
+  drive(c);
+  c.goal={...goal};
+  c.leave("Unwedge");
+  assert.equal(m.places[goal.key].outcome,"blocked");
+  for (const [at,value] of [[0,73],[4000,72],[8000,73],[11000,71],[12500,71],[14000,69]]) {
+    m.elapsed=at;
+    hp.current=value;
+    c.observe();
+    assert.equal(unwedge.state,at<12000 ? "RETREAT" : "MONITOR");
+  }
+  assert.deepEqual(calls,["stop"]);
+  assert.equal(unwedge.status.cooldownUntil,12500+30000);
+  assert.equal(m.recallAfter,900000);
+  assert.equal(m.rescueAfter,900000);
+  assert.deepEqual(events.filter(e=>e.type==="field-release"),
+    [{type:"field-release",state:"RETREAT",elapsedMs:12500,damage:3,hp:71}]);
+  c.detach();
+});
+
+test("releasing an outdoor hold requires continuous evidence and a free owner",()=>{
+  for (const action of ["Loot","Unwedge"]) for (const change of [
+    "no-loss","single-hit","motion","portal","door","tower","unknown-floor","indoor","short-scan",
+    "journey","transfer","assignment","locked","cast","supply","pickup","other-owner","gap","unresolved",
+    ...(action==="Loot" ? ["no-fatigue","dungeon","reserve","confirmation","corpse-change"] :
+      ["no-failure","expired","upstairs","recall"])
+  ]) {
+    const {c,m,bot,loot,unwedge,host,hp,events,calls,supplies}=setup(action);
+    const release=fieldRelease(c);
+    if (change!=="no-failure")
+      blockedScout(m,{...pose,z:change==="upstairs"?pose.z+4:pose.z},goal,"blocked");
+    if (change==="expired") m.elapsed=46000;
+    if (change==="dungeon") m.fatigue.dungeon=1;
+    if (change==="no-fatigue") delete m.fatigue;
+    if (change==="tower") host.s.terrainHeightAt=()=>pose.z-3;
+    if (change==="unknown-floor") delete host.s;
+    if (change==="short-scan") host.nearbyRangeM=8;
+    if (change==="supply") supplies.status=()=>({inFlight:true});
+    if (change==="reserve") loot.reservePickup={};
+    const live=["portal","door"].includes(change)?[{...pose,kind:change}]:[];
+    release(pose,true,live);
+    for (let i=1;i<=4;i++) {
+      m.elapsed+=(change==="gap" ? 7000 : 3000);
+      hp.current=change==="no-loss" ? 73 : change==="single-hit" ? 58 : 73-i*3;
+      if (change==="transfer") m.pending={kind:"recall"};
+      if (change==="assignment") m.assignment={};
+      if (change==="locked") bot.combat.locked=19;
+      if (change==="cast") host.snap.castBusy=true;
+      if (change==="pickup") loot.pendingItem=25;
+      if (change==="other-owner") bot.kernel.action="Supplies";
+      if (change==="recall") unwedge.state="RECALL";
+      if (change==="confirmation") loot.state="CONFIRM";
+      if (change==="corpse-change") loot.corpse++;
+      const p={...pose};
+      if (change==="motion") p.x+=i;
+      if (change==="indoor") p.objCellId=0xabcd0110;
+      if (change==="unresolved") p.cellResolved=false;
+      release(p,change!=="journey",live);
+    }
+    assert.deepEqual([events,calls],[[],[]],action+" "+change);
+  }
+});
+
+test("a released corpse cannot cause repeated interruptions while the action cools down",()=>{
+  const {c,m,loot,hp,events}=setup("Loot");
+  const release=fieldRelease(c);
+  for (const time of [0,6000,36000]) {
+    loot.state="OPEN";
+    loot.corpse=82;
+    for (const value of [73,71,56]) {
+      hp.current=value;
+      m.elapsed=time+(value===73 ? 0 : value===71 ? 2000 : 5000);
+      release(pose,true,[]);
+    }
+    assert.equal(loot.state,time===6000 ? "OPEN" : "SCAN");
+  }
+  assert.equal(events.length,2);
+});
+
+test("nearby scout failures do not block a different outdoor floor",()=>{
+  const {m}=setup("Unwedge"), other={...goal,x:1}, choices=[goal,other];
+  blockedScout(m,pose,goal,"blocked");
+  assert.equal(turnScout(choices,m,pose)[0],other);
+  assert.equal(turnScout(choices,m,{...pose,z:pose.z+4}),choices);
+});

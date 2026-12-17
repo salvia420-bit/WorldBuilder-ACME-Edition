@@ -1881,7 +1881,13 @@ export class RynthCombatLoop {
           this._setIncapable(now, INCAPABLE_NO_MODE);
           return;
         }
-        if (typeof h.ToggleCombatMode === "function") h.ToggleCombatMode();
+        // At login an absent property reads as peace. ACE can ignore
+        // a repeated request for its current stance without echoing it.
+        // A campaign can use one existing retry to establish peace
+        // explicitly, then continue with the equipment-aware toggle.
+        if (this._modeAttempts === 3 && this.resyncPeace === true &&
+            typeof h.ChangeCombatMode === "function") h.ChangeCombatMode(1);
+        else if (typeof h.ToggleCombatMode === "function") h.ToggleCombatMode();
         else if (h.s && typeof h.s.toggleCombatMode === "function") h.s.toggleCombatMode();
         this.modeRequestedAt = now;
         this.state = "ENGAGE";

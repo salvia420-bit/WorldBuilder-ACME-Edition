@@ -198,7 +198,9 @@ export function createSupplies(deps = {}) {
   let sessionItems = [];
   function setSessionItems(rows) {
     sessionItems = rows.filter(e => e.guid && e.wcid && VITAL_TYPE_SET.has(e.type))
-      .map(({ guid, wcid, type }) => ({ guid, wcid, type, sessionOnly: true }));
+      .map(({ guid, wcid, type, combatAt }) => ({ guid, wcid, type, sessionOnly: true,
+        combatAt: type === "HealthKit" && Number.isInteger(combatAt) &&
+          combatAt > 60 && combatAt <= 85 ? combatAt : undefined }));
     st.plan = null;
   }
   function entries() {
@@ -309,13 +311,21 @@ export function createSupplies(deps = {}) {
   function decideAxis(ax, ctx, t, stats, pcts, list, inv, rows) {
     const pct = pcts[ax.axis];
     if (pct === undefined) return null;
-    const thr = axisThreshold(ax, inCombatOf(ctx));
+    const fighting = inCombatOf(ctx);
+    const thr = axisThreshold(ax, fighting);
     const ordinary = thr > 0 && pct < thr;
+    // A campaign with a high return reserve may need one of its own
+    // kits sooner. Never extend this to profile entries, other axes,
+    // idle use, or an explicitly disabled or nonstandard combat line.
+    const advance = e => e.sessionOnly && e.type === "HealthKit" && pct < e.combatAt;
+    const early = !ordinary && ax.axis === "hp" && fighting && thr === ax.combatDflt &&
+      list.some(advance);
     // The separate emergency line is inclusive, applies to listed health
     // kits and potions outside magic mode, and leaves normal healing alone.
     const emergencyAt = !ordinary && ax.axis === "hp" && optBool(options, "EmergencyHealOn", true)
       ? optNum(options, "EmergencyHealAt", 30) : 0;
-    if (!ordinary && !(emergencyAt > 0 && pct <= emergencyAt && combatMode(host) !== 8)) {
+    const emergency = emergencyAt > 0 && pct <= emergencyAt && combatMode(host) !== 8;
+    if (!ordinary && !early && !emergency) {
       st.noProgress[ax.axis] = 0;
       st.lastPct[ax.axis] = -1;
       return null;
@@ -326,6 +336,7 @@ export function createSupplies(deps = {}) {
       if (!ordinary && type === "HealthFood") continue;
       for (const e of list) {
         if (e.type !== type) continue;
+        if (!ordinary && !emergency && !advance(e)) continue;
         if (e.sessionOnly && !inv.some(i => i.guid === e.guid && i.wcid === e.wcid)) continue;
         const g = resolveOwned(host, e, inv);
         if (!g || itemParked(g, t)) continue;

@@ -2,8 +2,31 @@
 // A clear preview is only a candidate. The drive still measures displacement.
 import { spatialPreview } from "../../live-api/spatial.js";
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
+import { crossesSea } from "../../app/terrain_water.js";
+import { distance } from "./trail.js";
 
 const position = p => ({ landblockId: p.lb ?? p.objCellId, coords: { x: p.x, y: p.y, z: p.z } });
+
+export function seaLeg(session, pose, leg) {
+  return !!leg && !isEnvCellId(pose.objCellId) && !isEnvCellId(leg.lb) &&
+    crossesSea(session,worldX(pose.objCellId,pose.x),worldY(pose.objCellId,pose.y),
+      worldX(leg.lb,leg.x),worldY(leg.lb,leg.y));
+}
+
+// A fight can pin a merchant walk well short of the shop while the
+// preview keeps adding detours from the very same spot. Rebuild once
+// after contact, within the original trip deadline. A real doorway
+// failure or a walk that never made progress keeps its normal backoff.
+export function resumeApproach(goal,pose,now) {
+  const lock=goal?.streetLock;
+  if (!lock || !pose?.objCellId || isEnvCellId(pose.objCellId) || goal.kind!=="shop" ||
+      !goal.restock || goal.resumed || goal.triedEntrance || goal.doorFrame || goal.counter ||
+      !(goal.attempts>=3 && lock.at>=goal.start && lock.at<=now && now-lock.at<=20000 &&
+        now-goal.start<90000 && distance(pose,lock.pose)<2)) return false;
+  const remaining=distance(pose,goal);
+  return remaining>24 && remaining<=120 && goal.distance-remaining>=60 &&
+    (!goal.entrance || distance(pose,goal.entrance)>12);
+}
 
 // The ordinary router has a 30 second deadline per leg. Replan long
 // outdoor approaches at a nearby point, where more terrain and town
@@ -26,6 +49,50 @@ function sweep(session, preview, from, to) {
   });
 }
 
+// A placed object can be solid even when the town mesh is clear. On a
+// measured stall, try a short arc around a unique live statue using
+// the observed stopping distance. Keep the actual entrance and all
+// threshold legs. Only the last few metres of street routing can change.
+export function fixtureBypass(session,pose,legs,atlas,live,preview=spatialPreview) {
+  if (!session?.getRenderSet || !atlas?.length || isEnvCellId(pose.objCellId)) return;
+  const i = legs.findIndex(l => isEnvCellId(l.lb));
+  if (i < 1 || i > 4 || !legs[i].doorway ||
+      legs.slice(0,i).some(l => l.stitch || l.portal || l.passage || l.doorway || l.timeoutMs)) return;
+  const end = legs[i-1], x = worldX(pose.objCellId,pose.x), y = worldY(pose.objCellId,pose.y);
+  const tx = worldX(end.lb,end.x), ty = worldY(end.lb,end.y);
+  if (Math.hypot(tx-x,ty-y) > 10 || Math.abs(end.z-pose.z) > .6) return;
+  const found = live.filter(p => p.kind === "other" && p.guid && !isEnvCellId(p.objCellId) &&
+    distance(p,pose) < 3.5 && Math.abs(p.z-pose.z) < .6 && atlas.some(a =>
+      a.kind === "npc" && a.family === "statue" && a.via === "placed" &&
+      a.name === p.name && a.wcid === p.wcid && distance(p,a) < .4));
+  if (found.length !== 1) return;
+  const [obj] = found, cx = worldX(obj.objCellId,obj.x), cy = worldY(obj.objCellId,obj.y);
+  const radius = Math.hypot(x-cx,y-cy), range = Math.hypot(tx-cx,ty-cy);
+  if (!(radius >= 1 && range >= radius-.2 && (end.arriveM ?? 0) >= .8)) return;
+  const dx = worldX(legs[0].lb,legs[0].x)-x, dy = worldY(legs[0].lb,legs[0].y)-y;
+  const t = Math.min(1,((cx-x)*dx+(cy-y)*dy)/(dx*dx+dy*dy || 1));
+  if (t <= 0 || Math.hypot(x+dx*t-cx,y+dy*t-cy) > radius-.2) return;
+  const angle = Math.atan2(y-cy,x-cx), turn = Math.atan2(ty-cy,tx-cx)-angle;
+  const delta = Math.atan2(Math.sin(turn),Math.cos(turn));
+  if (Math.abs(delta) < .45) return;
+  const n = Math.ceil(Math.abs(delta)/.5), arc = [];
+  let last = pose;
+  for (let k=1;k<=n;k++) {
+    const a = angle + delta*k/n;
+    const r = radius + (k === n ? .55 : .85);
+    const wx = cx + r*Math.cos(a), wy = cy + r*Math.sin(a);
+    const z = session.terrainHeightAt?.(wx,wy);
+    if (!Number.isFinite(z) || Math.abs(z-pose.z) > .6) return;
+    const step = { ...worldToOutdoorCell(wx,wy,z), arriveM:.45, timeoutMs:4000 };
+    if (seaLeg(session,{...last,objCellId:last.lb??last.objCellId},step) ||
+        sweep(session,preview,last,step).blocked) return;
+    arc.push(step);
+    last = step;
+  }
+  if (sweep(session,preview,last,end).blocked || seaLeg(session,{...last,objCellId:last.lb},end)) return;
+  return { wcid:obj.wcid, radius, arc, skip:i-1 };
+}
+
 // A single sidestep can only solve a one-corner problem. Search a small
 // grid for a path with a clear final segment to a known shop entrance.
 // Bound the number of probes even in a completely enclosed courtyard.
@@ -36,10 +103,11 @@ export function approach(session, pose, target, { preview = spatialPreview, stal
   const range = Math.hypot(tx - x, ty - y);
   if (range > 120 || range < 4) return null;
   const clear = (from, to) => {
+    const ax = worldX(from.lb ?? from.objCellId, from.x), ay = worldY(from.lb ?? from.objCellId, from.y);
+    if (crossesSea(session,ax,ay,worldX(to.lb,to.x),worldY(to.lb,to.y))) return false;
     // A miss outside resident geometry isn't proof. Once a walk has
     // actually stalled, avoid the next three metres of that failed line.
     if (stalled) {
-      const ax = worldX(from.lb ?? from.objCellId, from.x), ay = worldY(from.lb ?? from.objCellId, from.y);
       const dx = worldX(to.lb, to.x) - ax, dy = worldY(to.lb, to.y) - ay;
       const rx = x + 3 * (tx - x) / range - ax, ry = y + 3 * (ty - y) / range - ay;
       const t = Math.max(0, Math.min(1, (rx * dx + ry * dy) / (dx * dx + dy * dy || 1)));
@@ -85,6 +153,7 @@ export function detour(session, pose, target, attempt, preview = spatialPreview)
   for (const angle of [45, -45, 75, -75, 100, -100, 135, -135]) {
     const a = heading + angle * side * Math.PI / 180;
     const wx = x + reach * Math.cos(a), wy = y + reach * Math.sin(a);
+    if (crossesSea(session,x,y,wx,wy) || crossesSea(session,wx,wy,x+dx,y+dy)) continue;
     const terrain = session.terrainHeightAt?.(wx, wy);
     const z = Number.isFinite(terrain) ? terrain : pose.z;
     if (Math.abs(z - pose.z) > reach * .6) continue;

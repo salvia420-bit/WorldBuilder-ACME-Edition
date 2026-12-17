@@ -21,7 +21,7 @@ export function missionGoals(plan, trip, pose, items, live, atlas, memory) {
       r.wcid === wcid && r.name === name && (kind !== "portal" || r.kind === "portal"));
     const key = kind + ":" + wcid + ":hub";
     if (p && !(memory.cooldown[key] > memory.elapsed))
-      result.push({ ...p, key, kind, refs: plan.refs, score: 300 - result.length,
+      result.push({ ...p, key, kind, hub:plan.hub, refs: plan.refs, score: 300 - result.length,
         distance: distance(pose, p), ...extra });
   }
   const proof = items.find(i => isProof(plan, i) && !i.equipMask);

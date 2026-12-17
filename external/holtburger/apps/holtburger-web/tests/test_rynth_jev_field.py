@@ -1,0 +1,145 @@
+"""Local study and clock tests. No service or credentials needed."""
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"rynth/cybernetic"))
+import jev_field as field
+import jev_review as jev
+
+
+def sample(level=20,near=1):
+    return dict(level=level,hp=100,maxHp=101,stamina=90,maxStamina=111,near=near,
+                matched=8,kitUses=7,playedSec=355,death=0)
+
+
+def answer():
+    return dict(tokens=9000,usd="0.000189",
+                choices={name:next(iter(q["criteria"])) for name,q in field.QUESTIONS.items()})
+
+
+class LiveStudyTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home=Path(tmp.name)
+        self.db=sqlite3.connect(self.home/"jev-usage.sqlite",isolation_level=None)
+        self.addCleanup(self.db.close)
+        self.db.execute("CREATE TABLE spend(digest TEXT PRIMARY KEY,time INTEGER,usd TEXT,result TEXT)")
+        field.init_study(self.db)
+        self.now=1_700_000_000_000
+
+    def pilot(self,name,*,age=3000,autonomous=True,owner=123,paused=0):
+        path=self.home/name
+        path.mkdir()
+        with closing(sqlite3.connect(path/"campaign.sqlite",isolation_level=None)) as db:
+            db.executescript("CREATE TABLE campaign(owner,paused); CREATE TABLE events(seq INTEGER PRIMARY KEY,time,type,data);")
+            db.execute("INSERT INTO campaign VALUES(?,?)",(owner,paused))
+            db.executemany("INSERT INTO events(time,type,data) VALUES(?,?,?)",[
+                (self.now-200000,"run",json.dumps(dict(autonomous=autonomous))),
+                (self.now-190000,"journey","{}"),
+                (self.now-15000,"decision","{}"),
+                (self.now-age,"sample","{}")])
+
+    def test_only_active_autonomous_ownership_and_explicit_subset(self):
+        self.pilot("left");self.pilot("right")
+        self.pilot("ended",owner=None);self.pilot("idle",age=30000)
+        self.pilot("fixed",autonomous=False);self.pilot("paused",paused=1)
+        (self.home/"linked").symlink_to(self.home/"left")
+        self.assertEqual(field.active_names(self.home,[],self.now),["left","right"])
+        self.assertEqual(field.active_names(self.home,["right","right"],self.now),["right"])
+        with self.assertRaises(jev.ReviewError):
+            field.path_for(self.home,"../left")
+
+    def test_round_robin_no_unchanged_observations_repeated(self):
+        names=["left","right"]
+        for n in names:
+            self.pilot(n)
+        stream=field.Stream(self.db,self.home,self.now,{})
+        with patch("jev_evidence.build_evidence",return_value=sample()) as events:
+            for n in names:
+                r=stream.candidate(names,self.now,False)
+                self.assertEqual(r[0],n)
+                self.assertEqual(r[2],"live")
+                self.assertEqual(events.call_args.kwargs["through_seq"],4)
+            self.assertIsNone(stream.candidate(names,self.now+6000,False))
+            self.assertEqual(events.call_count,2)
+            replay=stream.candidate(names,self.now+6000,True)
+            self.assertIsNone(replay) # no complete older horizon
+        self.assertIsNone(field.status(self.home,["left"],0,self.now)["pilots"]["left"]["latest"])
+
+    def test_register_keeps_replays_delays_and_live_separate_without_raw_payload(self):
+        for i,(source,latency) in enumerate([("live",500),("live",16000),("replay",86400000)]):
+            at=self.now+i*60000-latency
+            digest=str(i)
+            r=answer()
+            self.db.execute("INSERT INTO spend VALUES(?,?,?,?)",(digest,self.now//1000,r["usd"],json.dumps(r)))
+            field.register(self.db,"left",at,source,"sig"+digest,
+                           dict(**sample(),raw="private chat",position="secret"),r,digest,at+latency)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM study").fetchone()[0],3)
+        raw=str(self.db.execute("SELECT * FROM study").fetchall())
+        for s in ("private","secret","left"):
+            self.assertNotIn(s,raw)
+        data=field.status(self.home,["left"],self.now-1,self.now+200000)
+        self.assertEqual((data["live"]["pending"],data["replay"]["pending"],data["delayed"]),(1,1,1))
+        self.assertEqual(data["costUsd"],"0.000567")
+        self.assertEqual(data["pilots"]["left"]["live"],1)
+        self.assertEqual(field.status(self.home,["right"],self.now-1,self.now+200000)["requests"],0)
+        self.pilot("left")
+        with patch.object(field.scoring,"outcome",return_value=None) as observed:
+            field.settle(self.db,self.home,["left"],{},self.now+1000)
+            self.assertEqual(observed.call_count,1)
+            field.settle(self.db,self.home,["left"],{},self.now+500000)
+            self.assertEqual(observed.call_count,3)
+        data=field.status(self.home,["left"],self.now-1,self.now+200000)
+        self.assertEqual(data["live"]["censored"],1)
+        self.assertEqual(data["live"]["scored"],0)
+        self.assertEqual(data["live"]["pending"],0)
+
+    def test_replay_cutoff_and_nonoverlap(self):
+        self.pilot("left")
+        with closing(sqlite3.connect(self.home/"left"/"campaign.sqlite")) as db:
+            db.executemany("INSERT INTO events(time,type,data) VALUES(?,'combat-yield','{}')",
+                           [(self.now+t,) for t in range(0,800000,30000)])
+            cut=self.now+600000
+            points=list(field.replay_points(db,cut))
+            self.assertTrue(all(t<=cut for t,i in points))
+            self.assertGreaterEqual(len(points),4)
+            self.assertTrue(all(a-b>=180000 for (a,_),(b,_) in zip(points,points[1:])))
+            db.execute("INSERT INTO events(time,type,data) VALUES(?,'dungeon-plan','{}')",(cut+1,))
+            self.assertEqual(points,list(field.replay_points(db,cut)))
+
+    def test_unchanged_review_questions_and_cost(self):
+        state=sample()
+        data,digest=jev.payload(state,field.QUESTIONS)
+        q=json.loads(data)["questions"]
+        self.assertTrue(all(name in q for name in field.FORECAST))
+        self.assertNotEqual(jev.payload(state)[1],digest)
+        self.assertAlmostEqual(jev.cadence(10000,4)/4,jev.cadence(10000))
+        self.assertLess(jev.TARGET,jev.DAY)
+        with self.assertRaises(jev.ReviewError):
+            jev.payload({"data":"x"*112000},field.QUESTIONS)
+
+    def test_finite_loop_completes_due_checkpoint_and_stops(self):
+        self.pilot("left")
+        clock=[self.now]
+        def wait(seconds):
+            clock[0]+=round(seconds*1000)
+        with patch.object(field,"clock_ms",side_effect=lambda:clock[0]), patch.object(field.time,"sleep",wait), \
+             patch.object(field,"active_names",return_value=["left"]),patch.object(field,"emit"), \
+             patch.object(field.Stream,"candidate",return_value=None), \
+             patch.object(jev,"checkpoint",return_value=dict(expected=1,reviewed=1,onTimeReceipts=1,
+                               newConfirmedUsd="0.000023",campaigns={"left":{"status":"reviewed"}})) as review:
+            field.watch(self.home,["left"],{},"offline",self.now+1500000,origin=None)
+            self.assertEqual(review.call_count,1)
+            self.assertEqual(review.call_args.args[2],self.now+1500000)
+            self.assertLessEqual(clock[0],self.now+1500200)
+
+
+if __name__=="__main__":
+    unittest.main()

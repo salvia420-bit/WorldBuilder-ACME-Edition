@@ -6,16 +6,23 @@ import { distance } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { progress, record } from "./memory.js";
 import { supplyKey, trinket } from "./fieldwork.js";
+import { nearEntrance } from "./dungeons.js";
+import { sameLanding } from "./recall_magic.js";
+import { trophyResult } from "./trophies.js";
 
 export function confirmed(order, { stats, items, pose, host }) {
   switch (order.kind) {
     case "shop": return order.opened && host.TryGetVendorState(order.guid)?.vendorGuid === order.guid;
-    case "buy": return count(items, 273) < order.coins && count(items, order.wcid) > order.before;
+    case "buy": return count(items, 273) < order.coins && count(items, order.wcid) >= order.before+(order.amount ?? 1);
+    case "study": return items.length>0 && !items.some(i=>i.guid===order.item) &&
+      !!host.TryGetKnownSpells?.().includes(order.spell);
     case "sell": return count(items, 273) > order.coins && !items.some(i => i.guid === order.item);
     case "cram": return items.some(i => i.guid === order.item && i.wcid === order.wcid && i.containerId === order.pack);
     case "merge": return items.find(i => i.guid === order.dst)?.stackSize === order.dstSize + order.amount &&
       (items.find(i => i.guid === order.src)?.stackSize ?? 0) === order.srcSize - order.amount;
     case "raise": return stats[order.group][order.id]?.ranks > order.before;
+    case "train": return stats.skills?.[order.id]?.training>=2 &&
+      host.TryGetSkillCredits?.()===order.beforeCredits-order.cost;
     case "equip": return items.some(i => i.guid === order.item && i.equipMask === order.mask &&
       (!order.wcid || i.wcid === order.wcid));
     case "removeHead": return items.some(i => i.guid === order.item && i.wcid === order.wcid &&
@@ -36,19 +43,30 @@ export function confirmed(order, { stats, items, pose, host }) {
     case "retrieve": return items.some(i => i.guid === order.item && (order.quest === "denLoot"
       ? i.wcid === 28763 && i.name === "Lorca Sammel's Necklace" : trinket(i)));
     case "give":
+      if (order.trade?.trophy) return !!order.sent && !!order.rewarded && order.award>=order.trade.xp &&
+        stats.totalXp>=order.before+order.award && items.length>0 && !items.some(i=>i.guid===order.item);
       if (order.trade) return !!order.rewarded && stats.totalXp >= order.before + order.trade.xp &&
         items.length > 0 && !items.some(i => i.guid === order.item);
       if (order.quest === "necklace") return !items.some(i => i.guid === order.item) &&
         !!order.rewarded && stats.totalXp >= order.before + 30000;
       return !items.some(i => i.guid === order.item) &&
       (order.quest === "earlyExit" ? !!order.arrived : !!order.rewarded || stats.totalXp >= order.before + 1000);
-    case "portal": return order.expected ? order.arrived >>> 16 === order.expected && pose?.objCellId >>> 16 === order.expected
+    case "portal": return order.expected ? !!order.arrived && pose?.objCellId >>> 16 === order.arrived >>> 16 &&
+      (!order.dungeon || isEnvCellId(pose.objCellId) === isEnvCellId(order.arrived)) &&
+      ((order.arrived >>> 16 === order.expected && (!order.dungeon || isEnvCellId(order.arrived))) ||
+        nearEntrance(pose,order.entrances))
       : !!order.arrived || distance(order.from, pose) > 12;
     case "travel": return !!order.expected && order.destination >>> 16 === order.expected &&
       pose?.objCellId >>> 16 === order.expected;
     case "show": return !!order.rewarded && stats.totalXp >= order.before + order.expectedXp &&
       items.some(i => i.wcid === order.wcid);
+    case "tie": return !!(order.sent && order.linked && !order.refused && order.guid &&
+      (order.slot ? order.link?.wcid===order.wcid : order.stone?.objCellId));
+    case "portal-recall": return !!order.sent && !!order.destination &&
+      order.destination>>>16===pose?.objCellId>>>16 && sameLanding(pose,order.landing) &&
+      distance(order.from,pose)>12;
     case "recall": return !!order.destination && !!pose?.objCellId && !isEnvCellId(pose.objCellId) &&
+      (!order.spell || order.fallback || order.sent && sameLanding(order.landing,pose)) &&
       pose.objCellId >>> 16 === order.destination >>> 16 && distance(order.from, pose) > 12;
     default: return false;
   }
@@ -57,9 +75,12 @@ export function confirmed(order, { stats, items, pose, host }) {
 export function transactions(c) {
   const { memory: m, emit, bot: { host: h } } = c;
   const owner = "cybernetic";
-  c.message = text => {
+  c.message = (text,channel) => {
     if (c.research) hearContract(c, text);
     const p = m.pending;
+    if (channel===7 && p?.kind==="tie" && p.sent && !p.refused &&
+        text.trim()==="You have successfully linked with the "+(p.slot ? "portal.":"life stone."))
+      p.linked=true;
     if (p?.kind === "door" && /^The door is locked!$/i.test(text.trim())) p.locked = true;
     if (p?.kind === "talk" && text.startsWith(p.name + " tells you,")) p.answered = true;
     if (p?.quest === "polarStart" && /^Alessandro Mardor tells you,.*polardillo/i.test(text)) p.accepted = true;
@@ -88,22 +109,35 @@ export function transactions(c) {
       emit("warden-verified", { id: c.expedition.id });
     }
     if (p?.kind === "show" && /You.ve earned [\d,]+ experience/i.test(text)) p.rewarded = true;
-    if (p?.kind === "give" && /You.ve earned [\d,]+ experience/i.test(text)) p.rewarded = true;
+    if (p?.kind === "give") {
+      const award=/^You['’]ve earned ([\d,]+) experience\.?$/i.exec(text.trim());
+      if (p.trade?.trophy && p.sent && award) {
+        const amount=Number(award[1].replaceAll(",",""));
+        if (Number.isSafeInteger(amount) && amount>=p.trade.xp) {
+          p.award=amount;
+          p.rewarded=true;
+        }
+      } else if (!p.trade?.trophy && /You.ve earned [\d,]+ experience/i.test(text)) p.rewarded=true;
+    }
   };
   function issue(order) {
     if (m.pending || m.cooldown[order.key] > c.now || h.snap.busy || h.snap.castBusy) return false;
     if (order.quest === "earlyExit" && m.exitReadyAt > c.now) return false;
-    if (order.kind !== "raise" && !h.tryClaimItemAction(owner)) return false;
+    if (order.kind === "train" && (c.stats.skills?.[order.id]?.training!==1 ||
+        h.TryGetSkillCredits?.()!==order.beforeCredits || !(order.beforeCredits>=order.cost))) return false;
+    if (order.kind !== "raise" && order.kind !== "train" && !h.tryClaimItemAction(owner)) return false;
     const { kind, guid, item, group, id, cost, mask } = order;
     const request = {
       shop: () => h.UseObject(guid),
-      buy: () => h.BuyFromVendor(guid, [{ itemGuid: item, amount: 1 }]),
+      buy: () => h.BuyFromVendor(guid, [{ itemGuid: item, amount: order.amount ?? 1 }]),
+      study: () => h.UseObject(item),
       sell: () => h.SellToVendor(guid, [{ itemGuid: item, amount: 1 }]),
       merge: () => h.MergeStacks(order.src, order.dst, order.amount),
       cram: () => h.MoveItemToContainer(item, order.pack, 0),
       equip: () => h.SetWielded(item, mask),
       removeHead: () => h.UnwieldItem(item),
       unwear: () => h.UnwieldItem(item),
+      train: () => h.TrainSkill(id,cost),
       raise: () => h[{ skills: "RaiseSkill", attributes: "RaiseAttribute", vitals: "RaiseVital" }[group]](id, cost),
       give: () => h.GiveObject(guid, item, 1),
       talk: () => h.UseObject(guid),
@@ -115,7 +149,9 @@ export function transactions(c) {
       unlock: () => h.UseItemOnTarget(item, guid),
       open: () => h.UseObject(guid),
       retrieve: () => h.MoveItemToContainer(item, h.GetPlayerId(), 0),
-      recall: () => h.RecallToLifestone(),
+      tie: () => h.CastSpellAt(guid,order.spell),
+      "portal-recall": () => h.CastSelf(order.spell),
+      recall: () => order.spell ? h.CastSelf(order.spell) : h.RecallToLifestone(),
     };
     const sent = request[kind]();
     if (order.trade && sent) (m.submitted ??= {})[order.quest] = true;
@@ -125,7 +161,15 @@ export function transactions(c) {
       m.restoreCharm = item;
     }
     if (kind === "recall") {
-      m.recallAfter = c.now + 900000;
+      // A scheduled dungeon return has its own attempt and site limits.
+      // Keep the cooldown for rescuing a stranded walk independent.
+      if (!order.returnTrip) {
+        // Preserve the travel delay for ordinary errands. Using the
+        // town network must not consume the one emergency exit.
+        if (order.network || order.supplier || order.buyer) m.rescueAfter ??= m.recallAfter ?? 0;
+        else m.rescueAfter=c.now+900000;
+        m.recallAfter=c.now+900000;
+      }
       if (sent && c.bot.loot) c.bot.loot.deferNewCorpses = true;
     }
     m.pending = { ...order, at: c.now, sent };
@@ -136,7 +180,32 @@ export function transactions(c) {
     const p = m.pending;
     if (!p) return;
     const ok = confirmed(p, { stats: c.stats, items, pose, host: h });
-    const wait = p.kind === "door" ? 3000 :
+    // A failed magical return must not strand a traveller. Do not
+    // replay the spell or move after an unrecognised teleport.
+    if (!ok && p.kind==="recall" && p.spell && !p.fallback && !p.destination &&
+        (!p.sent || p.refused || c.now-p.at>=8500) && pose?.objCellId &&
+        distance(p.from,pose)<3 && c.now-p.at<16000 && h.RecallToLifestone) {
+      if (h.snap.busy || h.snap.castBusy) return;
+      if (h.snap.combatMode!==1) {
+        if (!p.peaceAt || c.now-p.peaceAt>=1000) { h.ChangeCombatMode(1); p.peaceAt=c.now; }
+        return;
+      }
+      emit("magic-fallback",{spell:p.spell,duration:c.now-p.at});
+      m.cooldown["spell:"+p.spell]=c.now+300000;
+      p.at=c.now;
+      p.refused=false;
+      p.fallback=true;
+      p.sent=h.RecallToLifestone();
+      return;
+    }
+    if (!ok && p.kind === "door" && p.sent && !p.locked && !p.examined && h.RequestId &&
+        c.now - p.at >= 1200 && c.now - p.at < 3000 && !h.snap.busy && !h.snap.castBusy &&
+        (h.TryGetObjectDescFlags?.(p.guid) & 0x1000)) {
+      p.examined = true;
+      h.RequestId(p.guid);
+    }
+    const wait = p.spell && p.refused ? 1500 :
+      p.kind === "portal" && p.refused && !p.arrived ? 2000 : p.kind === "door" ? 3000 :
       (p.kind === "portal" || p.kind === "recall" || p.kind === "travel" || p.quest === "earlyExit") ? 20000 : 8000;
     // Holtburg published the destination one snapshot before the XP grant.
     // Hold the next order until it settles. A missing reward must not cause
@@ -145,6 +214,25 @@ export function transactions(c) {
     if (!ok && p.sent && !(p.kind === "door" && p.locked) && c.now - p.at < wait) return;
     h.releaseItemAction(owner);
     m.pending = null;
+    if (p.kind==="give" && p.trade?.trophy) trophyResult(c,p,ok,items);
+    if (p.spell && ["tie","portal-recall","recall"].includes(p.kind)) {
+      const tie=p.kind==="tie";
+      if (tie && ok) {
+        if (p.slot) (m.portalLinks ??= {})[p.slot]={...p.link,at:c.now};
+        else m.magicLink={...p.stone,wcid:p.wcid,at:c.now};
+      }
+      if (!ok) {
+        m.cooldown["spell:"+p.spell]=c.now+300000;
+        // A successful cast followed by a different landing invalidates
+        // the link. A fizzle alone says nothing about its destination.
+        if (p.destination && !p.fallback) {
+          if (p.slot && m.portalLinks) delete m.portalLinks[p.slot];
+          else if (!p.slot) delete m.magicLink;
+        }
+      }
+      emit(tie ? "magic-link":"magic-recall",{ok:ok && !p.fallback,spell:p.spell,
+        slot:p.slot,wcid:p.wcid,duration:c.now-p.at,destination:p.destination,fallback:p.fallback});
+    }
     if (p.kind === "talk" && p.quest?.startsWith("warden-") && m.trip) {
       m.trip.spoken = true;
       if (ok) m.trip.heard = c.now;
@@ -155,6 +243,8 @@ export function transactions(c) {
       if (ok) m.metrics.rewards++;
     }
     emit(ok ? "confirmed" : "unconfirmed", { key: p.key, kind: p.kind, duration: c.now - p.at,
+      ...(p.magic && {magic:p.magic,wcid:p.wcid,amount:p.amount,quoted:p.quoted}),
+      ...(p.kind==="study" && {spell:p.spell,wcid:p.wcid}),
       ...(p.kind === "buy" && ok && { spent: p.coins - count(items, 273) }),
       ...(p.upgrade && { wcid: p.wcid, mask: p.mask, before: p.before, value: p.value, skill: p.skill }) });
     if (p.kind === "removeHead" && ok) {
@@ -179,6 +269,15 @@ export function transactions(c) {
       const previous = m.places[p.key];
       if (previous && p.at - previous.at >= 120000) previous.streak = 0;
       record(m, p.key, ok ? "success" : "unconfirmed", c.now - p.at);
+      if (!ok && p.appraisedOpen && !p.locked) {
+        // Don't toggle an appraised open door shut. Let the existing
+        // walk test the passage briefly, with normal physics still on.
+        const row = m.places[p.key];
+        row.checkUntil = c.now + 6500;
+        row.avoidUntil = m.cooldown[p.key] = c.now + 120000;
+        emit("door-check", { guid: p.guid, edge: p.edge, until: row.checkUntil });
+        return;
+      }
       if (!ok && (p.locked || m.places[p.key].streak >= 3)) {
         if (p.locked) m.cooldown[p.key] = c.now + 120000;
         if (c.variant === "adaptive" && c.goal?.kind === "leave") m.cooldown[p.key] = c.now + 30000;
@@ -187,10 +286,18 @@ export function transactions(c) {
         if (p.edge) (m.edges ??= {})[p.edge] = m.cooldown[p.key];
         emit("door-blocked", { key: p.key, edge: p.edge, until: m.cooldown[p.key], locked: p.locked });
         c.finish("blocked");
+        c.blockedDoor?.(p);
         return;
       }
     }
     if (!ok) {
+      if (p.kind === "shop" && p.viaDoor && c.goal?.key === p.key) {
+        // An unanswered approach can still leave another door available.
+        // Stop that move before the ordinary entrance planner resumes.
+        h.StopCompletely?.();
+        emit("shop-approach-ended", { key:p.key, door:p.viaDoor, reached:isEnvCellId(pose?.objCellId) });
+        return;
+      }
       // NPC dialogue can still be in progress as a gift appears in the pack.
       // Retry once, through follow()'s live checks, only for the original item.
       if (p.kind === "give" && !p.trade && p.quest !== "necklace" && !p.arrived && !p.rewarded && c.goal?.key === p.key &&
@@ -200,11 +307,17 @@ export function transactions(c) {
         emit("retry", { key: p.key, kind: p.kind });
         return;
       }
-      m.cooldown[p.key] = c.now + (p.kind === "door" ? 1500 : 15000);
-      if (p.quest || p.expected || ["show", "shop", "buy", "sell"].includes(p.kind)) c.finish("failure");
+      m.cooldown[p.key] = c.now + (p.kind === "door" ? 1500 :
+        ["train","study","tie","portal-recall"].includes(p.kind) ? 600000 : 15000);
+      if (p.kind === "portal" && p.viaDoor && !p.refused && pose?.objCellId === p.from.objCellId &&
+          c.goal?.key === p.key) return c.finish("blocked");
+      if (p.inquiry || p.quest || p.expected || ["show", "shop", "buy", "sell"].includes(p.kind)) c.finish("failure");
       return;
     }
     acceptContract(c, p);
+    if (p.kind==="train") emit("skill-trained",{id:p.id,spent:p.cost,credits:h.TryGetSkillCredits(),
+      current:c.stats.skills[p.id].current});
+    if (p.kind==="portal-recall" && m.dungeons) m.dungeons.confirmedLink=p.at;
     if (p.kind === "shop") c.vendor = p.guid;
     if (p.kind === "equip" && p.item === m.restoreCharm) delete m.restoreCharm;
     if (p.kind === "exchange") m.chestAfter = c.now + 4000;
@@ -220,15 +333,30 @@ export function transactions(c) {
     }
     if (p.kind === "recall") {
       m.metrics.recalls = (m.metrics.recalls || 0) + 1;
-      m.shopAfter = c.now + 120000;
+      // A magical landing cannot prove the physical bind is still here.
+      if (!p.spell || p.fallback) {
+        m.returnPoint = { ...pose, at:c.now };
+        if (m.magicLink && !sameLanding(m.magicLink,pose)) delete m.magicLink;
+      } else m.magicReturnAt=c.now;
+      m.shopAfter = c.now + (p.supplier || p.buyer ? 0 : 120000);
+      if (p.buyer) {
+        m.saleAfter=c.now+3600000;
+        m.saleVisit={key:p.buyer,until:c.now+120000};
+      }
+      if (p.supplier) m.resupply = { key:p.supplier, until:c.now+240000 };
       m.exploreUntil = 0;
     }
     if (p.kind === "buy") m.metrics.purchases++;
+    if (p.kind==="buy" && p.magic && p.wcid===136) m.magicPack=true;
     if (p.kind === "sell") m.metrics.sales++;
     if (p.kind === "merge") m.metrics.merges = (m.metrics.merges || 0) + 1;
     if (p.kind === "cram") m.metrics.packMoves = (m.metrics.packMoves || 0) + 1;
     if (p.kind === "raise") {
       m.metrics.raises++;
+      if (p.group==="skills" && p.id===32) {
+        m.practiceAfter=c.now+9000;
+        m.practiceXp=m.lastXp;
+      }
       c.confirmRaise?.(p);
       if (p.duringCombat) m.metrics.combatRaises = (m.metrics.combatRaises || 0) + 1;
     }
@@ -243,7 +371,7 @@ export function transactions(c) {
     // Spending an existing XP balance proves the actuator works. It must
     // not conceal a character that has stopped earning or reaching goals.
     progress(m, ["give", "portal", "buy", "sell", "exchange", "retrieve"].includes(p.kind));
-    if (p.quest || ["portal", "buy", "sell", "show"].includes(p.kind)) c.finish("success");
+    if (p.inquiry || p.quest || ["portal", "buy", "sell", "show"].includes(p.kind)) c.finish("success");
   }
   return { issue, reconcile };
 }

@@ -3,34 +3,292 @@
 import { isEnvCellId, worldX, worldY } from "../nav_frame.js";
 import { distance } from "./trail.js";
 import { healer } from "./economy.js";
+import { crossesWall } from "./terrain.js";
+import { trialContact } from "./prospect.js";
 
 const point = p => [worldX(p.objCellId, p.x), worldY(p.objCellId, p.y)];
 const separation = ([x,y], [a,b]) => Math.hypot(x-a, y-b);
 const field = g => ["hunt", "scout", "retrace", "revisit"].includes(g?.kind) &&
   !g.quest && !g.search && !g.nest && !g.investigation;
 const scout = g => field(g) && g.kind === "scout" && !isEnvCellId(g.objCellId);
+const exposed = g => field(g) || g?.kind === "shop" && g.distance > 12 &&
+  !g.quest && !g.nest && !g.investigation && !g.search;
+
+const onApproach = c => {
+  const run=c.memory?.prospects?.open;
+  return run?.challenge && run.arrived==null && run.target>=.8*c.stats.level && run.remaining>120;
+};
+
+// A whole camp can exhaust the traveller even when no single creature
+// is over level. Count only distinct, live contacts on the same slope.
+// A remembered spawn cannot turn one creature into a group.
+function fieldGroups(c,pose,live) {
+  const {level,vitals}=c.stats, hp=vitals?.[1], stamina=vitals?.[3];
+  const groups=new Set();
+  if (!(level>=10 && hp?.max>0 && stamina?.max>0)) return groups;
+  const tired=stamina.current<.4*stamina.max || hp.current<.8*hp.max || c.kitUses===0;
+  const minimum=tired ? .55*level : .75*level;
+  const travelling=onApproach(c);
+  const limit=tired ? 3 : 5, swarm=tired ? 5 : 7;
+  const levels=c.research.creatureLevels;
+  const seen=new Map();
+  for (const p of live) {
+    if (p.kind==="creature" && p.guid && p.objCellId && !isEnvCellId(p.objCellId) &&
+        levels[p.wcid]>=.25*level && distance(pose,p)<85) seen.set(p.guid,p);
+  }
+  if (seen.size<(travelling ? 3 : limit)) return groups;
+  // Count a mixed swarm as well as a single difficult camp. At low
+  // stamina several groups can converge from different sides. In that
+  // case the player, not one of the creatures, is the common centre.
+  for (const p of [pose,...seen.values()]) {
+    if (p===pose && !tired) continue;
+    const close=[], radius=p===pose ? 27 : travelling ? 26 : tired ? 22 : 18;
+    let hard=0;
+    for (const q of seen.values()) if (Math.abs(q.z-p.z)<=4 && distance(p,q)<=radius) {
+      close.push(q);
+      if (levels[q.wcid]>=minimum) hard++;
+    }
+    if (hard>=limit || close.length>=swarm)
+      for (const q of close) if (close.length>=swarm || levels[q.wcid]>=minimum) groups.add(q);
+    // Three low creatures can hold a traveller long enough for a
+    // second group to arrive. Give a clear heading a chance sooner
+    // on the way to a peer site. Stop at the edge of the target area.
+    if (travelling && close.length>=3) {
+      const weak=close.filter(q=>levels[q.wcid]<.6*level);
+      if (weak.length>=3) for (const q of weak) groups.add(q);
+    }
+  }
+  return groups;
+}
+
+// A vendor chosen hundreds of metres ago can lead through a group we
+// could not see at departure. Stop to compare escape headings once the
+// current lock is over. Leave nearby purchases and the escape itself alone.
+export function newThreat(c,pose,live) {
+  const g=c.goal, levels=c.research?.creatureLevels;
+  if (!levels || !exposed(g) ||
+      g.dungeon || c.bot.combat.locked || c.memory.pending || !pose?.objCellId ||
+      isEnvCellId(pose.objCellId) || distance(pose,g)<=5) return;
+  const clearing=g.retreat || g.conserve || g.avoidLevel || g.escape;
+  if (clearing && (!scout(g) || !(c.now-g.start>=2500))) return;
+  const [x,y]=point(pose), [gx,gy]=point(g), dx=gx-x,dy=gy-y;
+  const length=Math.hypot(dx,dy);
+  const groups=fieldGroups(c,pose,live);
+  for (const p of live) {
+    if (p.kind!=="creature" || !p.objCellId || isEnvCellId(p.objCellId) ||
+        !(levels[p.wcid]>c.stats.level+3 && !trialContact(c.memory,p) || groups.has(p))) continue;
+    const [a,b]=point(p), gap=Math.hypot(a-x,b-y);
+    if (gap>60 || !(length>0)) continue;
+    const t=Math.max(0,Math.min(length,((a-x)*dx+(b-y)*dy)/length));
+    // Preserve a chosen escape unless the rest of that walk would
+    // actually enter a new group. Reconsider once per divert cooldown.
+    const buffer=clearing ? 12 : bufferFor(levels[p.wcid],c.stats.level,onApproach(c));
+    if (Math.hypot(a-x-dx*t/length,b-y-dy*t/length)<Math.min(gap-(clearing?3:.5),buffer)) return p;
+  }
+}
+
+function bufferFor(risk,level,travelling) {
+  return risk>level+3 ? 48 : risk>=.55*level || travelling ? 32 : 20;
+}
+
+// A hunt filter alone cannot keep an ordinary 48 m scout from walking
+// through a much stronger group. Check closest approach on the segment,
+// including a crossing between landblocks. Stay in the ranked list of
+// walkable headings and use the original ordering for equal exposure.
+export function saferHeading(c,pose,live,options) {
+  const first = options[0], level = c.stats.level, levels = c.research?.creatureLevels;
+  if (!exposed(first) || !levels || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
+      level < 5 || options.length < 2) return options;
+  const [x,y] = point(pose), risks = [];
+  const groups=fieldGroups(c,pose,live);
+  const recent = Object.values(c.memory.seen || {}).filter(p => p.at <= c.now && c.now-p.at < 45000);
+  for (const p of [...live,...recent]) {
+    if (p.kind !== "creature" || !p.objCellId || isEnvCellId(p.objCellId) ||
+        !(levels[p.wcid] > level + 3 && !trialContact(c.memory,p) || groups.has(p))) continue;
+    const [u,v] = point(p), here = Math.hypot(u-x,v-y);
+    if (here <= 150) risks.push({dx:u-x,dy:v-y,here,level:levels[p.wcid]});
+  }
+  if (!risks.length) return options;
+  function clearance(g) {
+    const [gx,gy] = point(g), dx=gx-x, dy=gy-y, d=Math.hypot(dx,dy);
+    if (!(d > 0)) return -Infinity;
+    const end=Math.min(d,96)/d;
+    let worst=48, exposure=0;
+    for (const p of risks) {
+      const buffer=bufferFor(p.level,level,onApproach(c));
+      const t=Math.max(0,Math.min(end,(p.dx*dx+p.dy*dy)/(d*d)));
+      const closest=Math.hypot(p.dx-t*dx,p.dy-t*dy);
+      const away=Math.hypot(p.dx-end*dx,p.dy-end*dy)-p.here;
+      // Inside the buffer, don't penalise a way out just because all
+      // choices share the same starting position.
+      const safe=p.here < buffer && closest >= p.here-.5 ? closest+Math.max(0,away) : closest;
+      const margin=48*safe/buffer;
+      worst=Math.min(worst,margin);
+      exposure+=Math.max(0,1-margin/48);
+    }
+    // Prefer one passing contact over crossing a whole camp at the
+    // same minimum distance. Never reward another close encounter.
+    return worst-Math.min(10,3*exposure);
+  }
+  const before=clearance(first);
+  if (before >= 48) return options;
+  let best=first, score=before;
+  for (const g of options) {
+    if (!scout(g)) continue;
+    const d=clearance(g);
+    if (d>score) { best=g; score=d; }
+    if (score>=48) break;
+  }
+  if (best===first || !(score>=48 || score>=before+5)) return options;
+  return [{...best,avoidLevel:Math.max(...risks.map(p=>p.level))},...options.filter(g=>g!==best)];
+}
+
+// On a successful escape heading a five-metre pull can still stop the
+// character long enough for the larger pursuer to catch up. Reserve only
+// the moving part of this leg. A lock or two seconds stuck ends the hold.
+export function clearingDanger(c,pose,live) {
+  const g = c.goal;
+  if (!scout(g) || !(c.now-g.start <= 12000) || c.bot.combat.locked ||
+      !pose?.objCellId || isEnvCellId(pose.objCellId)) return false;
+  const levels = c.research?.creatureLevels;
+  if (!g.escape && !g.avoidLevel && !live.some(p =>
+    p.kind === "creature" && !isEnvCellId(p.objCellId) && levels?.[p.wcid] > c.stats.level + 3 &&
+    distance(pose,p) <= 48 && distance(g,p) >= distance(pose,p) + 12)) return false;
+  const step = g.escape ??= { at:c.now, pose:{...pose} };
+  if (c.now-step.at >= 2000) return false;
+  if (distance(pose,step.pose) >= 2 && c.bot.router?.state === "WALK") {
+    step.at = c.now;
+    step.pose = {...pose};
+  }
+  return true;
+}
 
 // A collision can leave the client turning in place even when preview
 // finds a clear path. Require continuous immobility AND independent
 // failures. Quiet exploration, successful fights and rest do not qualify.
-export function fieldStranded(m, pose, live, hp) {
+function still(m, pose, hp, quietMs, stillMs, failures, radius=1) {
   if (!m.quests.earlyExit || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
       m.assignment || m.withdrawing || m.pending || m.recoveringSince != null ||
-      m.recallAfter > m.elapsed || m.elapsed - m.progress < 300000 ||
+      m.elapsed - m.progress < quietMs ||
       !(hp?.max > 0 && hp.current >= hp.max * .55)) return false;
   const recent = m.roaming?.recent;
-  if (!recent?.length || live.some(p => p.kind === "creature" && distance(pose, p) <= 24)) return false;
+  if (!recent?.length) return false;
   const here = point(pose);
   let time = m.elapsed;
-  for (let i = recent.length - 1; i >= 0 && m.elapsed - time < 180000; --i) {
+  for (let i = recent.length - 1; i >= 0 && m.elapsed - time < stillMs; --i) {
     const p = recent[i];
-    if (time - p.at > 8000 || separation(p.xy, here) > 1) return false;
+    if (time - p.at > 8000 || separation(p.xy, here) > radius) return false;
     time = p.at;
   }
-  if (m.elapsed - time < 180000) return false;
+  if (m.elapsed - time < stillMs) return false;
   const failed = Object.entries(m.places).filter(([key, row]) =>
     /^(scout|hunt|revisit):/.test(key) && row.at >= time && ["blocked", "timeout"].includes(row.outcome));
-  return failed.length >= 4;
+  return failed.length >= failures;
+}
+
+// An outdoor cell can also be a tower roof. Do not mark an exit at
+// street level successful just because the cell stopped being indoor.
+export function elevatedExit(host,pose,goal) {
+  if (!pose?.objCellId || isEnvCellId(pose.objCellId) || goal?.kind!=="leave" ||
+      !(pose.z-goal.z>2)) return false;
+  const floor=host.s?.terrainHeightAt?.(...point(pose));
+  return Number.isFinite(floor) && pose.z-floor>2;
+}
+
+// A succession of 2-8 m sidesteps across the same roof can defeat
+// the one-metre stall detector. Require a clear live scan and measured
+// height above terrain as well as three independently failed routes.
+export function elevatedStall(c,pose,live) {
+  const {memory:m,bot:{host,combat},now}=c,home=m.returnPoint,hp=c.stats?.vitals?.[1];
+  if (!home?.objCellId || isEnvCellId(home.objCellId) || !(now>=home.at && now-home.at<=7200000) ||
+      m.recallAfter>now || m.cooldown.recall>now || m.fatigue || !pose?.objCellId ||
+      !(hp?.current>=.85*hp?.max && distance(pose,home)>96) ||
+      (c.goal && !exposed(c.goal)) || !still(m,pose,hp,60000,60000,3,11) ||
+      combat.locked || combat.underAttack?.()!==false || !Array.isArray(live) ||
+      !(host.nearbyRangeM>=24 || host.nearbyRangeM===0) ||
+      live.some(p=>p.kind==="creature" && distance(pose,p)<=24)) return;
+  const floor=host.s?.terrainHeightAt?.(...point(pose));
+  if (Number.isFinite(floor) && pose.z-floor>=3)
+    return {height:pose.z-floor, hp:hp.current, elevated:true};
+}
+
+function pinned(m, pose, live, hp, quietMs, stillMs, failures, clearance = 24) {
+  return still(m,pose,hp,quietMs,stillMs,failures) &&
+    !live.some(p => p.kind === "creature" && distance(pose,p) <= clearance);
+}
+
+// A stalled traveller can be pinned by something outside its reduced
+// four-metre scan. Allow a brief ordinary idle scan before escalating to
+// a scene refresh. The combat loop still decides if it can act.
+export function stalledContact(m,pose,goal,live,hp) {
+  if (goal && (!field(goal) || goal.journey || goal.dungeon) || m.fatigue?.dungeon ||
+      m.danger?.until > m.elapsed || !(hp?.current >= .7 * hp?.max) ||
+      !still(m,pose,hp,45000,45000,2)) return;
+  let only;
+  for (const p of live) {
+    if (!["creature","door","portal"].includes(p.kind) || distance(pose,p) > 12) continue;
+    if (only || p.kind !== "creature" || isEnvCellId(p.objCellId) ||
+        Math.abs(p.z-pose.z) > 2 || distance(pose,p) <= 4) return;
+    only = p;
+  }
+  return only;
+}
+
+export function fieldStranded(m, pose, live, hp, underAttack) {
+  // The refresh can confirm that a bystander 23 m down the slope is
+  // still there. A healthy, unattacked traveller with a known way home
+  // can use the same clearance after five minutes without progress.
+  const home=m.returnPoint;
+  const safe=underAttack===false && hp?.current>=.9*hp?.max && home?.objCellId &&
+    !isEnvCellId(home.objCellId) && m.elapsed>=home.at && m.elapsed-home.at<7200000 &&
+    m.elapsed-m.lastRefresh>=30000 && m.elapsed-m.lastRefresh<900000 && pose?.objCellId &&
+    distance(pose,home)>96;
+  return underAttack!==true && !(m.recallAfter > m.elapsed) &&
+    pinned(m,pose,live,hp,300000,180000,4,safe ? 18 : 24);
+}
+
+// A recent dungeon return may prevent recall for 15 minutes. It says
+// nothing about whether a stationary client can refresh a stale scene.
+export function stalledWalk(m, pose, live, hp, underAttack) {
+  // Walking into an obstruction can drain the last few stamina points
+  // on every attempted step. Do not let fatigue hide an otherwise
+  // verified stall. The caller protects an actual rest and combat.
+  // A distant bystander just outside normal acquisition range can
+  // otherwise prevent every kind of recovery for an entire watch.
+  const safe = underAttack === false && hp?.current >= .9 * hp?.max;
+  // An actual rest is protected by the caller. Repeated failures to
+  // reach a resting spot must not keep an otherwise stale scene alive.
+  const walking=!m.fatigue?.dungeon || safe && m.elapsed-m.fatigue.start>=30000 &&
+    Object.values(m.places).some(p=>p.at>=m.fatigue.start && p.outcome==="blocked");
+  return walking && underAttack !== true &&
+    pinned(m,pose,live,hp,120000,90000,3,safe ? 18 : 24);
+}
+
+// Give a pinned outdoor walk one ordinary low jump before a refresh.
+// Preserve the current movement owner. Require loaded, nearly level
+// terrain ahead, clear of buildings, enemies and portals.
+export function tryHop(c,pose,live,leg,walls) {
+  const { bot:{host,combat},memory:m,stats,goal } = c;
+  const st = stats.vitals[3];
+  if (!c.research || !field(goal) || goal.dungeon || goal.journey || !leg?.lb || isEnvCellId(leg.lb) ||
+      m.fatigue || m.burdenHold || m.hopAfter > c.now || !(st?.max > 0 && st.current >= Math.max(30,.3*st.max)) ||
+      !pinned(m,pose,live,stats.vitals[1],60000,45000,2,18) || combat.locked || combat.underAttack?.() !== false ||
+      live.some(p => ["portal","door","vendor"].includes(p.kind) && distance(pose,p) < 12) ||
+      host.snap.combatMode !== 1 || host.TryGetPlayerPoseLive?.()?.isOnGround !== true ||
+      host.s?.canJumpNow?.() !== true || !host.Jump) return;
+  const load = host.TryGetBurden?.();
+  if (!Number.isFinite(load) || load >= 150) return;
+  const [x,y] = point(pose), [a,b] = point({ ...leg, objCellId:leg.lb });
+  const length = Math.hypot(a-x,b-y);
+  if (!(length >= 2) || crossesWall(x,y,4*(a-x)/length,4*(b-y)/length,walls())) return;
+  for (let d = 0; d <= 4; d++) {
+    const z = host.s.terrainHeightAt?.(x+(a-x)*d/length,y+(b-y)*d/length);
+    if (!Number.isFinite(z) || Math.abs(z - pose.z) > .65) return;
+  }
+  m.hopAfter = c.now + 300000;
+  const sent = host.Jump(.25);
+  c.emit("field-hop", { sent, stamina:st.current });
+  return sent;
 }
 
 // The random frontier rotates every decision. A wall can block several
@@ -54,14 +312,23 @@ export function blockedScout(m, pose, goal, outcome) {
   const axes = [0,1].filter(i => Math.abs(here[i] - Math.round(here[i] / 24) * 24) <= .5 &&
     Math.abs(point(goal)[i] - here[i]) > 2);
   const axis = axes.length === 1 ? axes[0] : undefined;
-  m.roaming.barriers = [...recent.slice(-3), { here, unit, axis, until: m.elapsed + 75000 }];
+  m.roaming.barriers = [...recent.slice(-3), { here, unit, axis, z:pose.z, at:m.elapsed, until: m.elapsed + 75000 }];
+}
+
+// A failed scout can hand movement to a breadcrumb retreat. A nearby
+// street or another floor of the same tower is not the same obstruction.
+export function blockedScoutHere(m,pose) {
+  const b=m.roaming?.barriers?.at(-1);
+  return !!b && m.elapsed>=b.at && m.elapsed-b.at<=45000 &&
+    Math.abs(pose.z-b.z)<=.75 && separation(point(pose),b.here)<=.75;
 }
 
 export function turnScout(options, m, pose) {
   const barriers = m.roaming?.barriers;
   if (!barriers?.length || !scout(options[0]) || !pose?.objCellId || isEnvCellId(pose.objCellId)) return options;
   const here = point(pose);
-  const local = barriers.filter(b => m.elapsed < b.until && (separation(here,b.here) <= 14 ||
+  const local = barriers.filter(b => m.elapsed < b.until && (b.z==null || Math.abs(b.z-pose.z)<=2) &&
+    (separation(here,b.here) <= 14 ||
     (b.axis != null && Math.abs(here[b.axis] - b.here[b.axis]) <= 3 &&
       Math.abs(here[1-b.axis] - b.here[1-b.axis]) <= 36)));
   if (!local.length) return options;
@@ -117,9 +384,9 @@ export function repeatedPull(goal, pose, target, now, hp, health, attacked) {
 
 // Shrink only the acquisition perimeter. The VT layer still owns target
 // eligibility, lock hysteresis, and the mechanics of an ongoing encounter.
-export function fieldRange(normal, pose, goal, roaming, withdrawing = false) {
+export function fieldRange(normal, pose, goal, roaming, withdrawing = false, depleted = false) {
   if (isEnvCellId(pose?.objCellId)) return Math.min(normal, 3.5);
-  if (withdrawing || roaming?.departing) return Math.min(normal, 4);
+  if (withdrawing || roaming?.departing || depleted) return Math.min(normal, 4);
   if (!goal) return Math.min(normal, 12);
   if (goal.kind === "hunt" && pose && distance(pose, goal) <= 12) return Math.min(normal, 12);
   return Math.min(normal, 5);
@@ -155,9 +422,11 @@ export function retreatOptions(options, pose, live, m) {
     }
     safety.set(g, clearance);
   }
-  const rest = options.filter(g => g.kind === "recover" && !g.test?.parked);
+  // A rest can score poorly for earning no XP. Below the emergency
+  // threshold keep a verified quiet stop ahead of a speculative walk.
+  const rest = options.filter(g => g.kind === "recover" && (g.critical || !g.test?.parked));
   scouts.sort((a,b) => safety.get(b) - safety.get(a));
-  const priority = [...close, ...supplies, ...rest];
+  const priority = rest.some(g => g.critical) ? [...rest, ...close, ...supplies] : [...close, ...supplies, ...rest];
   if (m && !priority.length && scouts.length > 1) {
     // A failed turn should not redirect the character into a group.
     // Only compare paths with almost the same minimum clearance.
@@ -255,6 +524,11 @@ function fieldLegs(options, m, pose) {
   if (!pose?.objCellId || isEnvCellId(pose.objCellId) || !m.roaming) return options;
   const here = point(pose), cleared = m.roaming.cleared;
   const danger = m.withdrawalOrigin?.until > m.elapsed && point(m.withdrawalOrigin.pose);
+  // A pair of individually successful scout legs can walk the same
+  // ground in reverse every seven seconds. Don't wait for the larger
+  // loop detector to fire when there is an unvisited heading.
+  const recent = (m.roaming.recent || []).filter(p => m.elapsed-p.at >= 6000 &&
+    m.elapsed-p.at < 55000 && separation(here,p.xy) > 18);
   const reason = g => {
     if (!field(g) || g.guid || g.distance <= 12 || !g.objCellId || isEnvCellId(g.objCellId)) return;
     if (danger) {
@@ -270,6 +544,7 @@ function fieldLegs(options, m, pose) {
       } else if (crosses(here,point(g),danger,48)) return "withdrawal";
     }
     if (g.kind === "hunt" && g.distance > 192) return "long-hunt";
+    if (scout(g) && !g.journey && recent.some(p => separation(p.xy,point(g)) < 24)) return "backtrack";
     if (cleared?.until > m.elapsed && g.kind !== "retrace" && crosses(here, point(g), cleared.center))
       return "recent-loop";
   };

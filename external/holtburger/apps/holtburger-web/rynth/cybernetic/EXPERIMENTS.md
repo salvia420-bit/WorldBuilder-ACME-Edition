@@ -934,3 +934,146 @@ street route used nine intermediate points to exit a recurring doorway
 loop. The following hunt registered a lock within 2 m and the character
 reached 1,955,153 XP. Route completion alone does not establish a
 successful door interaction.
+
+## Unassigned dungeon trials on 16 December
+
+The observation window began at 15:56:30 UTC. Two established soldiers
+resumed with autonomous planning. A new soldier joined at 16:24 UTC
+and went through the Academy. None of the three was given an expedition,
+route or quest list. Each controller kept its own campaign journal.
+The ACC index and observations of portal level limits were shared.
+All results below come from the local ACE world. During this window
+the controller changed several times, so the counts describe actual
+play across builds and are unsuitable for a fixed-policy comparison.
+
+The first three hours ended at 18:56:30 UTC. Use `review.py` with a
+180-minute interval ending at Unix second 1797447390. The XP column
+counts all XP receipts. Indoor XP counts only the part of each completed
+trial between verified entry and the decision to leave. Total deaths
+include outdoor play.
+
+| Campaign | Played min | Level at end | XP | Kills | Deaths | Plans | Entries | Indoor XP | Vital lookups |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Holtburg camera | 172.6 | 28 | 632,399 | 431 | 1 | 12 | 6 | 109,133 | 70 |
+| Sanamar | 177.0 | 24 | 595,909 | 425 | 2 | 8 | 5 | 57,810 | 82 |
+| Fresh Holtburg start | 148.5 | 15 | 400,514 | 354 | 2 | 2 | 2 | 23,198 | 86 |
+
+The six sites were Holtburg Redoubt, Drudge Hideout, Holtburg Dungeon,
+Abandoned Tumerok Site, Tusker Burrow and Tusker Lodge. A plan can
+terminate at a portal or be in progress across an interval boundary.
+All 13 entered visits earned indoor XP. Several were dangerous. In the
+Burrow the first camera run reached the lifestone at 2 HP. The fresh
+character died inside the Redoubt and survived the Hideout return at
+15 HP. A Sanamar revisit to the Lodge with only two charges left ended
+in death. The controller now samples through landing, budgets for
+recall, checks actual kit uses and looks for groups above ramps.
+
+At 18:35:36 UTC the camera character selected the Lodge again with
+20 charges. It entered at 18:36:37, recorded 12 kills in 27 cells,
+and returned at 18:39:54. Its minimum HP was 101 of 143. The 43,940
+indoor XP earned 10,894 XP per played minute over the full trip,
+compared with 4,522 outside. The old reward was −1 because a burst
+warning triggered withdrawal. The revised rule caps credit for an
+observed healthy return with reserves and retains conservative
+requirements on the next visit. Historical results remain unchanged.
+
+### Physical doors and a separate transfer problem
+
+Across these three hours there were 89 door requests, 34 ethereal
+confirmations and 25 recorded crossings. An appraised-open door can
+still be solid on the client. A crossing can also go unrecorded after
+a fast turn. The prior twelve-hour observations above involved a
+different mix of doors, so an aggregate success ratio alone cannot
+establish the effect of the new policy.
+
+The ACC `alternate_access` entries for Folthid Cellar agree on the
+Folthid Estate portal in the 10+ section. The camera character selected
+it at 18:48:25, then stopped twice in Hub cell `8A0201C4`. Both samples
+showed a closed door at (60, −64.75) while the next waypoint already
+pointed toward (64.1, −60). A replay of the paired faces of that cell
+matched both samples to the same leaf. At 18:56:34 Sanamar matched that
+leaf with the new frame check and received the open state. The character
+went on to open the next door at 18:56:48. At the Estate portal, the
+server reported a minimum of 10. Two uses returned without a matching
+destination, and the character recalled at 18:58 UTC. No cellar entry
+was credited. This motivated checking typed portal refusal messages
+and keeping portal failures separate from blocked corridors.
+
+### Comparing returns after travel and preparation
+
+In the fourth hour, ending at 19:56:30 UTC, the three characters earned
+515,367 XP, made 395 kills and received 102 vital lookups with no deaths.
+They requested 30 door uses, received 17 open confirmations and verified
+11 crossings. The four actual entries earned 43,096 indoor XP.
+
+| Character | Dungeon | Kills | Indoor XP | XP/min including travel | Prior field XP/min | HP on leaving → landing |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Fresh start | Holtburg Redoubt | 15 | 15,758 | 1,676 | 2,973 | 87 → 88 |
+| Camera | Drudge Hideout | 10 | 13,587 | 3,775 | 2,391 | 143 → 137 |
+| Fresh start | Drudge Hideout | 11 | 12,711 | 3,606 | 1,919 | 87 → 57 |
+| Fresh start | Drudge Hideout | 1 | 1,040 | 229 | 3,732 | 85 → 38 |
+
+The starter's last visit took 70 seconds of preparation and 160 seconds
+of travel for 24 seconds inside. Two trips to the same place gave very
+different results. A safe landing also proved expensive in HP. This led
+to remembering the observed cost of recall separately from the minimum
+HP of the hunt.
+
+Sanamar made seven new plans with no entry. At 19:45:52 and 19:46:13
+the Folthid Estate and Banderling Conquest gates returned code `0x474`.
+Both of the matching Wardens were within talk range but across a room
+boundary. The controller finished each attempt as missing before
+issuing any conversation. The next build requires arrival in the
+contact's actual room. Evidence of a shared quest requirement can
+prompt a conversation, while each character tests its own access.
+
+At 19:54:11 the starter received the open state on a Holtburg shop
+door. Three detours still stalled at (139.36, 12.62) in cell
+`A9B40143`. The remaining route ran across a one-metre-high counter
+through a 1.8 m opening. The vendor's room has a separate window
+onto the street in a 0.6 m deep cell. Replaying the DAT geometry now
+produces a street stop at (139.40, 20.37), within normal use range.
+
+### Ten hours ending 17 December 2026 at 01:56:30 UTC
+
+Three pilots earned 4,739,642 XP in 3,202 kills with 28 recorded deaths.
+They made 924 vital queries, 55 dungeon plans, 31 confirmed entries and
+79 door crossings. Their indoor visits yielded 372,383 XP in 136 kills.
+Only 161 of 2,950 matched direct awards (5.46%) came from creatures at
+80–120% of the character's level at the time. The median was level 8.
+Admission and traversal improved while encounter quality remained low.
+
+The 25-minute baseline ending at 20:10:54 UTC on 16 December had zero
+near-level awards in 194 matches. In the window ending at 02:25:54 UTC
+on 17 December, the ratio reached 18/53. The next four windows returned
+4/84, 4/98, 5/78 and 6/60. Different builds and levels were active across
+these windows. They measure the observed field mix, with no controlled
+estimate of the effect of any one change.
+
+A fourth, separately tracked pilot started with Item Enchantment and
+the starter casting supplies. Blood Drinker I and Swift Killer I both
+produced active enchantments. The three existing characters spent eight
+skill credits each to train. A shop offered the missing focus for 25,000
+pyreals. Training alone did not make those characters ready to cast.
+
+### Dark Lair and return risk
+
+At 03:56:43 UTC on 17 December, a level-30 pilot entered the Dark Lair.
+Eight kills yielded 65,626 indoor XP, including three near-level awards.
+At 04:00:21 the next approach showed two foes. By 04:00:37 there were
+five nearby, and the pilot began withdrawing with 123 HP. The sheet
+showed 58 HP around the time the recall was sent. The pilot died before
+landing. A tired approach now checks for live reinforcements through
+open same-floor passages before committing to the nearer group.
+
+ACE's Gardener Pincer turn-in uses a Refuse emote followed by TakeItems
+and an XP grant. A refusal alone cannot settle this exchange. Guide,
+pickup and transaction tests exercise the chain including missing
+receipts. This trip earned no trophy XP.
+
+The window ending at 04:05:54 included a local server outage. All four
+25-minute Jev reviews had timely receipts. The first 28 completed
+non-overlapping live forecasts caught only one of four near-level wins.
+Their 82.1% overall peer accuracy mainly reflected successful predictions
+of weak encounters. The local rule had 62.5% balanced accuracy against
+58.3% for Jev. Retain outcome checks and human review.

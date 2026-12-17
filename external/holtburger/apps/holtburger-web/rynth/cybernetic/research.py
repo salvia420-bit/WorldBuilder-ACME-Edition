@@ -16,6 +16,13 @@ from zipfile import ZipFile
 # These are FTS5 expressions, not prompts for a language model. The answers
 # below are leads. Only independent receipts in the campaign can prove a gain.
 QUESTIONS = {
+    "What sets maximum Health and Stamina?": '"Endurance" AND "Health" AND "Stamina"',
+    "Which early raises compete with attributes?": '"Melee Defense" AND "Health" AND "first"',
+    "How does missing Health affect a kit in combat?": '"Healing" AND "kit" AND "combat"',
+    "How does carrying load affect travel and defense?": '"Burden" AND "Strength" AND "encumbrance"',
+    "Which resting postures change recovery?": '"posture" AND "regeneration" AND "Stamina"',
+    "What restricts the starter dungeon entrances?": '"Holtburg Redoubt" OR "Holtburg Dungeon" OR "Penguin Den"',
+    "How does a Hub shortcut work?": '"Facility Hub" AND "portal" AND "gem"',
     "Hunt near a starter town or travel?": '"starter towns" AND "Facility Hub"',
     "What outdoor camps cover levels 15 to 40?": '"Osteth Monster Training Camps"',
     "How do the two drudge variants compare?": '"Drudge Skulker" OR "Drudge Slinker"',
@@ -146,8 +153,19 @@ def snapshot(db, world, index):
         before = db.execute("""SELECT data FROM events WHERE type='xp'
             AND (data->>'at')<=? ORDER BY seq DESC LIMIT 1""", (start,)).fetchone()
         gain = xp - (json.loads(before[0])["total"] if before else memory.get("initialXp", 0))
+        def latest(kind, keys):
+            last = db.execute("SELECT data FROM events WHERE type=? ORDER BY seq DESC LIMIT 1", (kind,)).fetchone()
+            return select(json.loads(last[0]), keys) if last else None
+
         return {"playedMs": now, "level": memory["level"], "totalXp": xp,
                 "next": milestone(index, memory["level"], xp),
+                "healthReview": latest("health-review", "at level budget hp max expected target deficit endurance "
+                                       "rank targetRank stamina enduranceReview healing load pressure defense recentDrop refs"),
+                "dungeonReview": latest("dungeon-review", "at level ceiling viaHub candidates best score "
+                                        "baseline hurdle hold excluded"),
+                "trip": select(memory.get("dungeons", {}).get("open", {}), "name start phase level shortcut"),
+                "lastTrip": latest("dungeon-result", "at name reason duration entered indoorXp indoorKills cells "
+                                   "travelMs returnMs minHp minStamina closeCall won"),
                 "windowMs": now - start, "windowXp": gain,
                 "xpPerMinute": round(gain * 60000 / (now - start)) if now > start else None,
                 "unspent": sample.get("unspent"), "pack": select(sample.get("pack") or {}, "kits free burdenPercent"),

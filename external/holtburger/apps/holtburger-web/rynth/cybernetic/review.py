@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from statistics import median
 import time
 
 
@@ -43,16 +44,28 @@ def journal(db, before, through):
 
     def last(types):
         marks = ",".join(["?"] * len(types))
-        entry = db.execute(f"""SELECT type,data FROM events
+        entry = db.execute(f"""SELECT type,data,time FROM events
             WHERE seq<=? AND type IN ({marks}) ORDER BY seq DESC LIMIT 1""", (before, *types)).fetchone()
+        if entry and entry[0] == "health-review":
+            return entry[0], {**json.loads(entry[1]),"wall":entry[2]}
         return (entry[0], json.loads(entry[1])) if entry else ("", {})
 
-    prior = {key: last(key.split()) for key in ("sample", "activity session", "xp", "controller-build", "run")}
+    prior = {key: last(key.split()) for key in ("sample", "activity session", "xp", "controller-build",
+                                                "run", "health-review death")}
     rows = db.execute("""SELECT time,type,data FROM events WHERE seq>? AND seq<=? AND type IN
         ('controller-build','session','run','disconnect','error','death','respawn','arrival',
          'activity','sample','xp','field-lock','hunt-result','outcome','decision','combat-yield',
          'departure','departure-result','detour','issue','confirmed','unconfirmed','development',
-         'door-avoid','door-crossed','retreat-xp','rest-probe','fatigue','fatigue-end','journey','journey-arrival','journey-result',
+         'dungeon-review','dungeon-plan','dungeon-phase','dungeon-gate','dungeon-result','vital-query','health-review',
+         'trophy-pickup','trophy-result',
+         'magic-link','magic-recall','magic-fallback','portal-yield','aura-result','skill-trained','magic-cancel',
+         'door-appraisal','door-check','door-reposition','door-backout','door-backout-end',
+         'shop-reroute','shop-approach-ended','dungeon-release','dungeon-rest','dungeon-recovery','loot-limit',
+         'dungeon-escape','dungeon-wait','dungeon-group','portal-reposition','dungeon-rest-extended',
+         'dungeon-refusal','dungeon-contact','dungeon-no-path','portal-detour','supply-return','encounter-review',
+         'field-hop','field-hop-end','field-scan','approach-adjust','door-continue','sea-boundary','fixture-detour',
+         'door-avoid','door-crossed','retreat-xp','rest-probe','fatigue','fatigue-end','journey','journey-arrival','journey-result','journey-defer-shop',
+         'field-transit-plan','field-transit-result','journey-rest','journey-resume',
          'experiment-result','comparison-start','comparison-result','comparison-censored','supply-outcome','supply-search','kit-exhausted',
          'kit-reserve','stamina-rest','posture-unavailable','door-blocked','diagnostic','load-hold','load-clear','refresh','mode-refused','retreat','retreat-end','shop-quote',
          'rest-result','continue-rest','approach-step','repeated-pull','retreat-stall','retreat-loot','retire-trail','defer-sale')
@@ -60,7 +73,20 @@ def journal(db, before, through):
     return prior, ((wall, kind, json.loads(raw)) for wall, kind, raw in rows)
 
 
-def summarize(prior, rows, end):
+def encounter_quality(pairs):
+    """Each pair uses the character level at the time of the XP receipt."""
+    ratios = [creature/player for player, creature in pairs]
+    near = sum(.8 <= r <= 1.2 for r in ratios)
+    return {"matched":len(pairs), "near":near,
+            "nearPercent":round(100*near/len(pairs), 1) if pairs else None,
+            "below60":sum(r < .6 for r in ratios), "above120":sum(r > 1.2 for r in ratios),
+            "medianLevel":median(c for _,c in pairs) if pairs else None,
+            "meanRatio":round(sum(ratios)/len(ratios), 3) if pairs else None,
+            "levels":dict(sorted(Counter(c for _,c in pairs).items()))}
+
+
+def summarize(prior, rows, end, levels=None):
+    pairs = []
     prev = prior["sample"][1]
     first = prev.get("at")
     last_xp = prior["xp"][1].get("at", 0)
@@ -82,6 +108,13 @@ def summarize(prior, rows, end):
     last_lock = None
     matched = Counter()
     sheet = {}
+    assessments = {}
+    site_review = {}
+    trips = []
+    stamp_type, previous_health = prior.get("health-review death", ("", {}))
+    if stamp_type != "health-review":
+        previous_health = {}
+    resumed = False
     for wall, kind, e in rows:
         at = e.get("at")
         if kind in ("session", "arrival", "death", "disconnect", "decision", "outcome", "xp", "activity"):
@@ -99,6 +132,10 @@ def summarize(prior, rows, end):
             track.clear()
             if kind == "session":
                 activity = {}
+                resumed = True
+            elif kind == "death":
+                previous_health = {}
+                resumed = False
         elif kind == "sample":
             if first is None:
                 first = at
@@ -198,37 +235,206 @@ def summarize(prior, rows, end):
             clocks["checkingRest"] += e.get("elapsedMs", 0)
         elif kind == "fatigue":
             counts["fatigue"] += 1
+        elif kind == "dungeon-rest":
+            counts["dungeonRests"] += 1
+        elif kind == "dungeon-rest-extended":
+            counts["dungeonRestExtensions"] += 1
         elif kind == "fatigue-end":
             clocks["fatigue"] += e.get("elapsedMs", 0)
             if e.get("reason") == "recovered":
-                counts["fatigueRecovered"] += 1
+                counts["dungeonReserveReached" if e.get("dungeon") else "fatigueRecovered"] += 1
         elif kind == "journey":
             counts["journeys"] += 1
+        elif kind == "field-transit-plan":
+            counts["fieldTransfersPlanned"] += 1
+            if e.get("trophy"):
+                counts["trophyTransfers"] += 1
+        elif kind == "field-transit-result":
+            counts["fieldTransfersReached" if e.get("reached") else "fieldTransfersMissed"] += 1
+            clocks["fieldTransfer"] += e.get("duration", 0)
+        elif kind == "journey-rest":
+            counts["journeyRests"] += 1
+        elif kind == "journey-resume":
+            counts["journeyResumptions"] += 1
         elif kind == "journey-arrival":
             counts["journeyArrivals"] += 1
+        elif kind == "journey-defer-shop":
+            counts["journeyDeferredShops"] += 1
         elif kind == "journey-result":
             counts["journeyResults"] += 1
+            if e.get("near"):
+                counts["journeysWithPeers"] += 1
             if e.get("reason") == "measured":
                 counts["journeysMeasured"] += 1
                 if e.get("better"):
                     counts["journeysBetter"] += 1
+        elif kind == "vital-query":
+            counts["vitalQueries"] += 1
+        elif kind == "health-review":
+            # A character can die after logout begins and before a
+            # client sees the event. Attribute a new full penalty only
+            # to a short gap. Keep it distinct from a witnessed death.
+            if resumed and previous_health and 0 <= wall - previous_health.get("wall",wall) < 300000:
+                before = (previous_health.get("vitae") or {}).get("multiplier",1)
+                after = (e.get("vitae") or {}).get("multiplier",1)
+                if e.get("at") is not None and previous_health.get("at") is not None and (
+                        0 <= e["at"]-previous_health["at"] <= 150000 and before-after >= .039):
+                    counts["likelyGapDeaths"] += 1
+            previous_health = {**e, "wall":wall}
+            resumed = False
+            counts["healthReviews"] += 1
+            assessments = include(e, "at level budget levelXp hp max expected target rank targetRank deficit "
+                                     "endurance pressure defense recentDrop stamina enduranceReview healing load vitae serverDeaths restored refs")
+            if e.get("vitae"):
+                counts["vitaeReviews"] += 1
+            if e.get("deficit", 0) > 0:
+                counts["belowHealthTarget"] += 1
+        elif kind in ("magic-link","magic-recall","magic-fallback","portal-yield","aura-result","skill-trained","magic-cancel"):
+            counts[kind] += 1
+            if kind == "magic-link" and e.get("ok"):
+                counts["portalTies" if e.get("slot") else "lifestoneTies"] += 1
+            if kind == "magic-recall" and e.get("ok"):
+                counts["portalRecalls" if e.get("slot") else "lifestoneSpellRecalls"] += 1
+            if kind == "aura-result" and e.get("reason")=="active":
+                counts["aurasActive"] += 1
+        elif kind == "trophy-pickup":
+            counts["trophyPickups"] += 1
+        elif kind == "trophy-result":
+            # The live XP stream already includes any award. This is a
+            # breakdown only, never an additional XP or combat receipt.
+            if e.get("confirmed") and e.get("submitted") and e.get("consumed") and e.get("xp",0)>0:
+                counts["trophyTurnIns"] += 1
+                counts["trophyXp"] += e["xp"]
+            else:
+                counts["trophyUnconfirmed"] += 1
+        elif kind == "dungeon-review":
+            counts["dungeonReviews"] += 1
+            site_review = include(e, "at level ceiling viaHub candidates best score baseline hurdle hold excluded afterRest")
+        elif kind == "dungeon-plan":
+            counts["dungeonPlans"] += 1
+            if e.get("trophy"):
+                counts["trophyPlans"] += 1
+            if e.get("redirects"):
+                counts["dungeonRedirects"] += 1
+            if e.get("previousBuild"):
+                counts["dungeonReassessments"] += 1
+            if e.get("recommendation"):
+                counts["questGuidedPlans"] += 1
+            if e.get("shortcut"):
+                counts["shortcutsChosen"] += 1
+        elif kind == "dungeon-phase" and e.get("phase") == "inside" and e.get("reason") == "arrival":
+            counts["dungeonEntries"] += 1
+        elif kind == "dungeon-gate":
+            counts["gateChecks"] += 1
+        elif kind == "dungeon-no-path":
+            counts["dungeonNoPath"] += 1
+        elif kind == "dungeon-refusal":
+            counts["gateRefusals"] += 1
+        elif kind == "dungeon-contact":
+            counts["gateInquiries"] += 1
+            if e.get("outcome") == "success":
+                counts["gateReplies"] += 1
+        elif kind == "dungeon-recovery":
+            counts["dungeonRecoveries"] += 1
+            clocks["dungeonRecovery"] += e.get("elapsedMs", 0)
+        elif kind == "dungeon-escape":
+            counts["escapeWindows"] += 1
+            counts["escapeAttempts"] += e.get("attempts", 0)
+            if e.get("reason") == "escaped":
+                counts["escapes"] += 1
+        elif kind == "dungeon-wait":
+            counts["returnWaits"] += 1
+        elif kind == "dungeon-group":
+            counts["groupAvoidances"] += 1
+        elif kind == "portal-reposition":
+            counts["portalRepositions"] += 1
+        elif kind == "issue" and e.get("kind") == "shop" and e.get("viaDoor"):
+            counts["doorApproaches"] += 1
+        elif kind == "issue" and e.get("kind") == "portal" and e.get("viaDoor"):
+            counts["portalDoorApproaches"] += 1
+        elif kind == "shop-approach-ended":
+            counts["unconfirmedApproaches"] += 1
+        elif kind == "dungeon-release":
+            counts["dungeonReleases"] += 1
+            if e.get("state") == "RETREAT":
+                counts["dungeonRetreatStalls"] += 1
+        elif kind == "loot-limit" and e.get("active"):
+            counts["lootLimits"] += 1
+        elif kind == "shop-reroute":
+            counts["shopReroutes"] += 1
+        elif kind == "approach-adjust":
+            counts["approachAdjustments"] += 1
+        elif kind == "fixture-detour":
+            counts["fixtureDetours"] += 1
+        elif kind == "sea-boundary":
+            counts["seaBoundaries"] += 1
+        elif kind == "door-continue":
+            counts["doorContinuations"] += 1
+        elif kind == "field-hop":
+            counts["fieldHops" if e.get("sent") else "fieldHopRefusals"] += 1
+        elif kind == "field-scan":
+            counts["fieldScans"] += 1
+        elif kind == "field-hop-end":
+            counts["fieldHopClears" if e.get("cleared") else "fieldHopStalls"] += 1
+        elif kind == "dungeon-result":
+            # Attribute a whole trial to its end. It can start before
+            # this interval. Never add its receipts to the window XP.
+            trips.append(include(e, "at name lb reason entered prepMs travelMs duration indoorMs cells indoorXp "
+                                    "indoorKills xp rate indoorRate comparisonRate previousRate entryUses remainingUses minHp minStamina "
+                                    "staminaPerKill returnMs exitHp landingHp recallLoss returnFloor closeCall controlled crowd won weak reward "
+                                    "contact refusal gateAfter hubAfter pathMisses until trophy collected encounters"))
+            counts["dungeonResults"] += 1
+            if e.get("reason") == "reserve":
+                counts["earlierReturns"] += 1
+            if e.get("closeCall"):
+                counts["closeCalls"] += 1
+            if e.get("controlled"):
+                counts["controlledReturns"] += 1
+            if not e.get("entered"):
+                counts["missedEntries"] += 1
+            elif e.get("indoorKills", 0) and e.get("indoorXp", 0) > 0:
+                counts["productiveTrips"] += 1
+                if e.get("won"):
+                    counts["fasterTrips"] += 1
         elif kind == "issue" and e.get("kind") == "door":
             counts["doorRequests"] += 1
+            if e.get("range", 999) < 1:
+                counts["doorWithinMetre"] += 1
             if e.get("registered"):
                 counts["doorPartMatches"] += 1
+            if e.get("frame"):
+                counts["doorFrameMatches"] += 1
+            if e.get("through"):
+                counts["doorAdjacentMatches"] += 1
             source = e.get("source")
             if source in ("physics", "portal", "building", "segment"):
                 counts["door" + source.capitalize()] += 1
         elif kind == "door-avoid":
             counts["doorsAvoided"] += 1
+        elif kind == "door-appraisal":
+            counts["doorAppraisals"] += 1
+            if e.get("open") and not (e.get("state", 0) & 4):
+                counts["doorStateDisagreements"] += 1
+        elif kind == "door-check":
+            counts["doorChecks"] += 1
+        elif kind == "door-reposition":
+            counts["doorRepositions"] += 1
+        elif kind == "door-backout":
+            counts["doorBackouts"] += 1
+        elif kind == "door-backout-end" and e.get("cleared"):
+            counts["framesCleared"] += 1
         elif kind == "door-crossed":
             counts["doorCrossings"] += 1
             if e.get("confirmed"):
                 counts["openCrossings"] += 1
+            if e.get("returnPath"):
+                counts["returnPaths"] += 1
         elif kind == "hunt-result":
             counts["matched" if e.get("matched") else "unmatched"] += 1
         elif kind == "decision":
             pending = near_walk = remembered = None
+            if e.get("restock"):
+                counts["restocksChosen"] += 1
             if e.get("kind") == "hunt" and e.get("source") == "memory":
                 counts["memoryHunts"] += 1
                 remembered = e
@@ -236,6 +442,8 @@ def summarize(prior, rows, end):
                 counts["slopeDecisions"] += 1
             if e.get("wallsSkipped"):
                 counts["wallDecisions"] += 1
+            if e.get("waterSkipped"):
+                counts["waterDecisions"] += 1
             if e.get("shortStep"):
                 counts["shortScouts"] += 1
             if e.get("diverted") == "withdrawal":
@@ -290,7 +498,20 @@ def summarize(prior, rows, end):
                     outcomes[parts[0] + "/" + status] += 1
                 if parts[0] == "hunt" and status == "dry" and len(parts) > 1 and parts[1].isdigit():
                     pending = (at, int(parts[1]))
+        elif kind == "encounter-review":
+            counts["encounterReviews"] += 1
+            if e.get("low"):
+                counts["lowEncounterReviews"] += 1
+        elif kind == "supply-return":
+            counts["supplyReturns"] += 1
+        elif kind == "portal-detour":
+            counts["portalDetours" if e.get("legs") else "portalAvoided"] += 1
         elif kind == "combat-yield":
+            if levels is not None:
+                counts["directAwards"] += 1
+                level, creature = e.get("level"), levels.get(e.get("wcid"))
+                if isinstance(level,int) and level > 0 and creature and e.get("creatureLevel",creature) == creature:
+                    pairs.append((level,creature))
             if pending and 0 <= at - pending[0] <= 1200:
                 counts["dryThenKill"] += 1
                 if e.get("wcid") == pending[1]:
@@ -352,9 +573,18 @@ def summarize(prior, rows, end):
             counts["kitHolds"] += 1
         elif kind == "kit-reserve":
             counts["kitTopOffHolds"] += 1
+            if e.get("reason") == "small-heal":
+                counts["smallHealHolds"] += 1
+            elif e.get("reason") == "stamina":
+                counts["lowStaminaHolds"] += 1
         elif kind == "stamina-rest":
             counts["staminaRests"] += 1
             clocks["staminaRest"] += e.get("elapsedMs", 0)
+            if e.get("inputMeasured") and e.get("requested") in ("lying", "standing"):
+                name = e["requested"]
+                counts[name + "Trials"] += 1
+                counts[name + "Stamina"] += e.get("change", 0)
+                clocks[name + "Verified"] += e.get("verifiedMs", 0)
             if e.get("outcome") == "success" and (e.get("change") or 0) > 0:
                 counts["staminaRestsImproved"] += 1
                 counts["restStaminaChange"] += e["change"]
@@ -406,8 +636,12 @@ def summarize(prior, rows, end):
         "lastXpAgeSec": round((current["at"] - last_xp) / 1000, 1) if current else None,
         "maxXpAgeSec": round(max_gap / 1000, 1),
         "seconds": {k: round(v / 1000, 1) for k, v in clocks.items()},
-        "pack": include(current.get("pack") or {}, "free mainFree kits burdenPercent pyreals spares"),
+        "pack": include(current.get("pack") or {}, "free mainFree kits kitUses burdenPercent pyreals spares"),
+        **({"encounters":encounter_quality(pairs)} if levels is not None else {}),
         "sheet": sheet,
+        "healthReview": assessments,
+        "dungeonReview": site_review,
+        "dungeonResults": trips,
         "events": dict(counts),
         "outcomes": dict(outcomes),
         "movement": {"walkedM": round(motion), "zones48m": len(zones),
@@ -437,7 +671,7 @@ def launches(db, before, through, end):
     return result
 
 
-def review(home, name, start, end, by_run=False):
+def review(home, name, start, end, by_run=False, levels=None):
     if not re.fullmatch("[a-z][a-z0-9-]{0,38}", name):
         raise ValueError("Invalid campaign ID")
     path = home / name / "campaign.sqlite"
@@ -449,21 +683,83 @@ def review(home, name, start, end, by_run=False):
         if by_run:
             return launches(db, before, through, end)
         prior, rows = journal(db, before, through)
-        return summarize(prior, rows, end)
+        return summarize(prior, rows, end, levels)
+
+
+def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
+    """Read two completed windows. No changes to a running campaign."""
+    interval = minutes * 60000
+    previous = end - interval if baseline_end is None else baseline_end
+    if interval <= 0 or previous > end - interval:
+        raise ValueError("Encounter windows must be positive and disjoint")
+    with closing(sqlite3.connect((home / "world.sqlite").resolve().as_uri()+"?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        levels = dict(db.execute("""SELECT wcid,level FROM entity WHERE kind='creature'
+            AND typeof(level)='integer' AND level>0 AND NOT EXISTS
+            (SELECT 1 FROM conflict WHERE conflict.wcid=entity.wcid)"""))
+
+    def window(stop):
+        metrics=("kills","death","likelyGapDeaths","xp","directAwards","dungeonEntries",
+                 "trophyPlans","trophyPickups","trophyTransfers","trophyTurnIns","trophyUnconfirmed","trophyXp")
+        runs = {}
+        for name in names:
+            report = review(home, name, stop-interval, stop, levels=levels)
+            counts = report["events"]
+            seconds = report["playedSec"]
+            runs[name] = {**report["encounters"], "level":report["level"], "playedSec":seconds,
+                          "xpPerMinute":round(60*counts.get("xp",0)/seconds) if seconds else None,
+                          **{k:counts.get(k,0) for k in metrics}}
+        total = {k:sum(r[k] for r in runs.values()) for k in
+                 ("matched","near","below60","above120",*metrics)}
+        total["nearPercent"] = round(100*total["near"]/total["matched"],1) if total["matched"] else None
+        seconds = sum(r["playedSec"] for r in runs.values())
+        total["xpPerMinute"] = round(60*total["xp"]/seconds) if seconds else None
+        return {"start":utc(stop-interval),"end":utc(stop),"campaigns":runs,"total":total}
+
+    return {"minutes":minutes, "band":[.8,1.2], "baseline":window(previous), "current":window(end)}
 
 
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("ids", nargs="+")
     parser.add_argument("--home", type=Path, default=os.getenv("DERETH_HOME") or Path.home() / ".local/share/dereth")
-    parser.add_argument("--minutes", type=int, default=30)
+    parser.add_argument("--minutes", type=int, help="default 30, or 25 with --encounters")
     parser.add_argument("--end", type=int, help="end of interval in Unix seconds (default now)")
     parser.add_argument("--by-run", action="store_true", help="separate launches begun in this interval")
+    parser.add_argument("--encounters", action="store_true", help="compare two windows of level-matched XP receipts")
+    parser.add_argument("--baseline-end", type=int, help="Unix end second for the reference window")
+    advisor=parser.add_mutually_exclusive_group()
+    advisor.add_argument("--jev", action="store_true", help="Request missing Jev reviews for one completed window using a private terminal")
+    advisor.add_argument("--jev-status", action="store_true", help="Include exact-window Jev coverage and spend from the local ledger only")
+    parser.add_argument("--jev-also", action="append", default=[], metavar="ID",
+                        help="Review an additional pilot separately from the encounter totals")
     args = parser.parse_args()
+    if (args.jev or args.jev_status or args.jev_also) and not args.encounters:
+        parser.error("Jev reviews need --encounters")
+    if args.minutes is None:
+        args.minutes = 25 if args.encounters else 30
     if not 1 <= args.minutes <= 1440:
         parser.error("Specify 1 to 1440 minutes")
     end = args.end * 1000 if args.end is not None else int(time.time() * 1000)
     start = end - args.minutes * 60000
+    if args.encounters:
+        baseline = args.baseline_end * 1000 if args.baseline_end is not None else start
+        if args.by_run or baseline > start:
+            parser.error("Use two non-overlapping encounter windows without --by-run")
+        result=encounter_monitor(args.home,args.ids,end,args.minutes,baseline)
+        if args.jev or args.jev_status or args.jev_also:
+            from jev_review import checkpoint, private_key, ReviewError
+            from jev_field import status as study_status
+            try:
+                result["jev"]=checkpoint(args.home,args.ids+args.jev_also,end,args.minutes,
+                                         private_key() if args.jev else None)
+                result["jev"]["study"]=study_status(args.home,args.ids+args.jev_also,start,end)
+            except ReviewError as err:
+                parser.error(str(err))
+        print(json.dumps(result,allow_nan=False))
+        return
+    if args.baseline_end is not None:
+        parser.error("--baseline-end needs --encounters")
     print(json.dumps({"start": utc(start), "end": utc(end), "campaigns":
                       {name: review(args.home, name, start, end, args.by_run) for name in args.ids}}, allow_nan=False))
 

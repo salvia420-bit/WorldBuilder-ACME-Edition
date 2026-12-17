@@ -17,6 +17,7 @@
 import { createWorldStreamer } from "../scene3d/world_stream.js";
 import { KIND as ENTITY_KIND, createEntityDispatcher } from "../scene3d/entity_dispatch.js";
 import { loadWorldData, extractDericostLandblockData } from "../scene3d/world_terrain.js";
+import { rememberSeaBlock } from "./terrain_water.js";
 
 // `?interiorBuildShare` (2026-10-09, cold-load structural pass) — ONE in-flight
 // `fetchEnvCellsInLandblock` per landblock on the main wasm instance.
@@ -865,7 +866,9 @@ export function createLandblockStream(D) {
           // next position update re-fetches). Same shape as the already-
           // correct throw path: `populateTerrain` throwing skips the add too.
           if (h) {
-            h.populateTerrain(lbId, meshes[i].heights, meshes[i].terrainCodes);
+            const codes = meshes[i].terrainCodes;
+            h.populateTerrain(lbId, meshes[i].heights, codes);
+            rememberSeaBlock(h,lbId,codes);
             terrainPrefetchedLbs.add(lbId);
           }
           // 2026-05-09 follow-up: also paint this LB's terrain

@@ -9,8 +9,10 @@ The [Live API command list](../../live-api/contract.mjs) exposes the sheet
 through `GET /v1/self/sheet` and update events. It has no XP-spending command.
 Inside the browser the [Rynth web host](../webhost.js) reads ranks, unspent
 XP and next-rank costs and can raise attributes, vitals and skills. The
-controller confirms each increase against a later snapshot. It leaves new
-skill training with credits alone. The [native CLI character tab](../../../holtburger-cli/src/pages/game/panels/dashboard/tabs/character/tab.rs)
+controller confirms each increase against a later snapshot. An autonomous
+pilot can spend eight earned credits to train Item Enchantment after the
+Academy when both the sheet and ACC support the purchase. The
+[native CLI character tab](../../../holtburger-cli/src/pages/game/panels/dashboard/tabs/character/tab.rs)
 also has its own Level Up and Train actions.
 
 ## Run a campaign
@@ -100,6 +102,13 @@ npm run campaign -- resume learner-one --protocol --minutes 20
 ```
 
 The ordinary creation defaults are a Soldier and the Holtburg starter.
+With a confirmed Item Enchantment guide, a new autonomous character
+without an explicit profession uses a melee Soldier allocation. It gives
+up Missile Weapons and trains Dirty Fighting at the ordinary rank to free
+the eight credits for Item Enchantment. Heavy Weapons stays specialized.
+This uses normal creation rules and starter items. Pass
+`--profession Soldier` to retain the original creation template.
+Resuming never changes a character's starting allocation.
 The character chooses the route, goals, purchases, equipment and raises.
 **It can choose the one-way Academy exit immediately.** A new
 `--autonomous` character saves this setting. It requires adaptive play and
@@ -119,6 +128,154 @@ ports. Repeat it on resume for a lower memory footprint. Omit it for
 `--watch` or `--headed`. Never point multiple campaigns at one account.
 Keep one `DERETH_HOME` per world. Two worlds with identical data releases
 cannot be distinguished by the hashes alone.
+
+### Dungeon selection and character growth
+
+Recompile `world.sqlite` with the command above after upgrading an older
+installation. The compiler now includes dungeon, attribute and mechanic
+claims. The tested ACC release yields 268 candidate sites and 22 identifiable
+Facility Hub links. These counts describe the index. Only a subset has a
+nearby entrance, suitable population, usable transport and level access for
+any particular character. An older atlas without these claims cannot run
+these checks. Inspect `dungeon-review`, `vital-query` and `health-review`
+in the campaign journal.
+
+After the Academy, `--autonomous` compares ordinary outdoor play with
+possible dungeon trips. No expedition name, quest list or waypoint script
+is needed. `guide.mjs` matches unique dungeon names to ACC entrances and
+populations by landblock. It separates floor counts from level limits and
+discards ambiguous names, unparsed restrictions and unresolved creature
+levels. A higher documented alternate level can raise the safety check.
+An explicit `alternate_access` claim can link a uniquely named Hub exit
+to a building containing a distinct cellar portal. The same estate name
+and level band must agree across the access claims. The portal remains
+in its interior cell for routing through an exterior door and stairs.
+The controller can use an observed Facility Hub Portal Gem from the pack.
+The gem WCID comes from the tested client inventory. ACC supplies the
+destination and usage claims. A known portal restriction observed in the
+same world can narrow admission before a second character travels.
+
+At a free decision point, `dungeons.js` checks entrances within 1,100 m and
+shortcuts reachable with the current inventory. It scores population
+levels, density, travel time, past results and the value of learning about
+an untried site. It accounts for recent field earnings and how long the
+character has been doing the same thing. `dungeon-review` records the
+main hold or counts of exclusions. `dungeon-plan` records the selection
+and alternatives. A trial requires at least 78% health and 40% stamina.
+Recent injury, a health deficit and previous stamina costs increase the
+reserve. A burden of 160% or more delays departure. With one known kit
+charge left, the creature ceiling falls to 75% of player level. With no
+charges it falls to 60%. These are adjustable policy choices.
+An untried mixed group within 550 m can qualify with one extra level at
+the top when a linked quest supports it. The mean must be at most 85%
+of player level. This requires spare charges, high reserves and no
+conflicting level evidence. All hard restrictions still apply.
+
+The journal retains the level and maximum Health and Stamina on entry.
+For a dangerous past trip the controller can discount a negative score
+after three more levels and at least 15% growth in all three measures.
+The ACC estimates and current sheet must both support the growth. This
+requires low pressure, at most one death at that site and a peak creature
+level no higher than 80% of the current level. The previous loss, waiting
+period, charge budget and extra stamina requirement still apply.
+
+If stamina is the only barrier, `dungeon-rest` records a candidate and
+the estimated recovery needed. Quiet breaks can continue toward that
+target. A productive break can continue past 90 seconds if the measured
+gain puts the target within reach by 135 seconds. The controller rechecks
+the pack, pressure, travel conditions
+and other choices before committing. The preparation window expires
+after 170 played seconds. A trip that uses it pays for that time in
+its reported rate and uses the field earnings from before the break.
+The default shortfall budget is 38% of maximum stamina up to 72 points.
+Observed recovery during the character's own breaks can raise the
+budget to five breaks' worth, up to 90 points. A change in stamina
+can be measured even if the client never verifies the requested posture.
+
+The character checks each live portal near the goal. `dungeon-gate` can
+reveal a higher minimum than the ACC record. A refused shortcut can lead
+to another eligible choice in the Hub. When ordinary Hub paths fail, the
+router can consider a downward step through a matched pair of vertical
+openings above a solid landing within six metres. That edge only goes
+down. A portal receipt and the observed location must agree. The Hub,
+an outdoor landing near the entrance and arrival inside are different
+phases. A failed portal use in a flat Hub room can trigger one
+`portal-reposition` toward its centre for a fresh approach. The route
+must stay clear of other known gates. Only arrival in the intended
+dungeon starts indoor accounting. `rooms.js` looks
+for reachable unvisited rooms using door costs and the current route
+exclusions. An unreachable room, an unsuccessful use or a walk alone
+earns no dungeon credit. Live groups in connected rooms, including
+those at the high end of a ramp, can cause a detour. If no acceptable
+route remains after a second observation the character can withdraw.
+
+The controller distinguishes an explicit portal refusal from a use with
+no arrival. `dungeon-refusal` records a matching error number at the
+selected gate. A quest prerequisite or a point-blank failure can prompt
+one conversation with a unique nearby Warden, using both ACC placement
+and live identity. `dungeon-contact` records the result. An answer allows
+one new test of the gate. It never establishes admission. A matching
+appraisal followed within three minutes by an explicit quest-required
+receipt can also suggest asking that Warden first on a later visit.
+The only shared fact is the prerequisite. Another character can still
+try the gate if the conversation fails or the Warden is absent. Unsuccessful
+gates have their own increasing delays. The controller can redirect
+at most twice per Hub visit.
+
+Previously failed portal steps expire between trips. Active cooldowns
+still apply. After the current map loads, three failed route searches
+in the same cell over at least six seconds produce `dungeon-no-path`.
+Repeated path failures delay the site by 10, 20, 40 then 80 minutes.
+Failure before reaching a live gate also delays other shortcuts by
+6, 12 then 18 minutes, plus up to two minutes of random variation to
+reduce simultaneous retries. A local walk can still be eligible.
+
+Low reserves, sudden losses, an empty hunt or a time limit can end the
+trial. The bot attempts ordinary recall and keeps sampling damage until
+landing. It does not cancel an active combat lock or a pending transfer.
+On a confirmed return, `recallLoss` measures the HP drop from deciding
+to leave to the lowest reading during the return. If the cost was
+greater than 15% of the current maximum HP, a later trip can leave
+earlier at `returnFloor`. It budgets the observed loss plus 35% of
+maximum HP, capped at 90%. A safer return can halve the estimate.
+This history belongs to the same character and dungeon. The thresholds
+are policy choices based on observed landings.
+In `dungeon-result`, `indoorRate` measures indoor XP per minute inside,
+`rate` includes incidental XP over the whole trip, and `comparisonRate`
+uses indoor XP over the whole trip including travel and recall. Compare
+the last value with `previousRate` from up to twelve prior field minutes.
+A win also requires an indoor kill, positive indoor XP and a safe result.
+If the character returns below 35% HP, `dungeon-recovery` separately
+reports time until recovery, the next XP receipt or interruption. That
+delay is excluded from the next outdoor baseline. Risk and repeated
+failure defer a site, and a blocked Hub path has a shared cooldown.
+An early damage warning can trigger a `controlled` return. This requires
+one confirmed recall, at least 65% HP and 15% stamina throughout, at
+least 70% HP on arrival, three remaining kit charges and indoor progress.
+Positive credit is capped at 0.15. Such a trip cannot count as a win
+and faces stricter reserve checks after a 45-minute pause. A dangerous
+withdrawal, death or failed recall blocks the site for two played hours.
+A bounded escape attempt in the same dungeon after failed recall is
+tracked separately. It never starts a second visit.
+
+The supervisor queries local ACC rows on level changes, deaths, trip
+results and at two-minute played intervals. `readiness.js` compares the
+sheet with base Endurance divided by two, rounded half up, plus trained
+Health ranks. Base Stamina is Endurance plus trained Stamina ranks. A
+temporary reduction in effective maximum health does not create missing
+ranks. If the client reports an active Vitae multiplier and the ACC
+effect, recovery and indicator claims agree, `health-review.vitae`
+shows the multiplier and estimated reduced maxima. A shortfall alone
+cannot identify the effect. While affected, the character favours easier
+destinations and defers previously dangerous trips. ACC supplies the
+costs and formulas. The initial training budgets
+are hypotheses of 10–18% for Health and 7–14% for Stamina, applied to the
+smaller of earned XP and the published level threshold when available.
+The bot estimates intermediate ranks from the cost curve and uses the
+client's actual next cost for every purchase. Recent injuries and large
+stamina losses raise the suggested investment for up to 15 played minutes.
+The estimated unaugmented carrying capacity is 150 times current Strength.
+The live burden percentage governs travel and the decision to limit loot.
 
 ### What the character learns
 
@@ -195,8 +352,11 @@ only choose a trial. The actual result uses played time and XP receipts.
 The character chooses a new heading at each 48 m scouting step. It
 penalizes turning back toward the last ten starting points, preserves
 terrain checks and limits new locks to 4 m even between steps. A better
-live target ahead can justify a detour of up to 24 m. Directed scouting
-legs are excluded from the short-term XP predictor.
+live target ahead can justify a detour of up to 24 m. On the way out,
+a stocked traveller can defer a speculative shopping trip beyond 24 m
+(`journey-defer-shop`). A confirmed buyer, a supplier or lack of space
+can still take precedence. Directed scouting legs are excluded from the
+short-term XP predictor.
 
 `journey` records the hypothesis. Within 72 m, `journey-arrival`
 releases the heading and restores ordinary acquisition. The experiment
@@ -208,8 +368,45 @@ After four minutes on site, a departure beyond 240 m freezes site XP
 and releases all steering. The full five-minute comparison still runs,
 including any time and earnings outside the site. `awayMs` records the
 time after departure. Earlier departures stay inconclusive.
-The same area is unavailable for 30 minutes after a win or two hours
-otherwise. Only the private journal stores the destination.
+The same area is normally unavailable for 30 minutes after a win or two
+hours otherwise. Only the private journal stores the destination.
+
+### Finding peers as the character grows
+
+XP alone can keep an advanced character near the starting town. The
+autonomous controller also asks the ACC world database for nearby
+creature levels at each vital review. It keeps stronger neighbours in
+the result so a mixed generator cannot appear safe through filtering.
+A level comes from an unambiguous WCID. A placement cannot establish
+a live target or a successful encounter.
+
+After level 9, `encounter-review` looks at up to 16 matched outdoor
+awards over twelve played minutes. Six form a sample. During a gap of
+two minutes the controller can recover that sample from the last half
+hour. It looks for a move if fewer than half were within 80–120% of the
+current level and their mean was below 85%. A local trip can draw on
+personal encounters, recent sightings and ACC clusters 90–2,400 m
+away. The next step aims at the higher of 60% of the character level
+and two levels above the sample mean, up to the 80% threshold.
+Health, stamina, post-death penalties, supplies and nearby hazards
+limit the upper end. These are policy estimates.
+
+The journal distinguishes `matched` at the proposed difficulty from
+`near` at the character's level. A level-25 character can recover
+vitae from level-15 encounters without improving the second count.
+No qualifying encounter in the first 90 seconds ends the probe. After
+three intermediate matches, a viable new peer group can end it early
+for a fresh choice. The cooldown on intermediate trips leaves that
+choice available. A healthy return from a site with at least two peers
+can justify another look in 15 minutes. A single fatigue break on the
+way to a peer group is included in the elapsed time.
+
+An earlier personal landing near a dungeon entrance can also support
+a separate outdoor trip via the Facility Hub. The planner checks the
+approach to the group for hazards and verifies the actual landing again.
+`field-transit-result` and the subsequent journey are separate from
+entry, kills and XP inside a dungeon. The same distinction applies to
+a Hub landing near an estate with a verified cellar portal.
 
 ### Combat during travel
 
@@ -269,7 +466,18 @@ in 20 seconds. The character finishes its current encounter, gets four
 seconds to move clear, then limits new locks to 4 m. Each 2 m of movement
 on a stamina recovery walk renews the four seconds. The attempt ends
 at 20% stamina, after 90 seconds or on an interruption. A timeout delays
-the next attempt for a minute. A health withdrawal takes priority.
+the next attempt for a minute. A break already in progress can finish
+within a hard limit of 110 seconds. A health withdrawal takes priority.
+
+With a sustained drop across 6–20 seconds and at most 35 seconds left
+at that rate, a traveller at 12–25% can start earlier and aim for 30%.
+An early warning, repeated depletion or a journey interruption can
+justify up to two productive stops targeting 40% at a clear location.
+If the character is still exhausted and cannot move for twenty seconds
+while losing health repeatedly, `field-rescue` can attempt an ordinary
+recall to a known distant lifestone. Active combat, a transfer, movement
+or lack of continuing damage prevents this recovery. It shares the
+15-minute cooldown for ordinary field recalls.
 
 At 60% health or higher the player can try a stamina break at a clear
 endpoint. It lasts up to 20 seconds with a two-minute cooldown. The
@@ -278,7 +486,18 @@ break. The controller scores net stamina gain separately from health,
 rejects relief credit if the trial consumed supplies and counts the time
 away from earning XP. It keeps walking during a forced departure.
 
-After a death, three distinct kernel stand-downs for failure to enter
+If only stamina prevents a worthwhile trip, `dungeon-rest` can set a
+higher short-term target. A positive break can continue after another
+five seconds of clearance. The controller reassesses the whole choice
+once rested. The target expires with the recovery attempt and another
+such attempt must wait twelve played minutes. An eligible grounded
+character can compare a 20-second standing break with a request to lie
+down at a spot clear to 60 m. `inputMeasured` records a complete sample
+of the change after the input. `verifiedMs` counts only intervals where
+the local movement state matched the request. In particular, a stamina
+gain with zero verified milliseconds cannot establish the actual posture.
+
+After a death, two distinct kernel stand-downs for failure to enter
 combat over at least two played minutes can request one client refresh.
 The check ends on a successful stance or kill. Only the progression slot
 can request it with no pending action or active lock. It shares the
@@ -305,6 +524,157 @@ the next observed snapshot and may differ from the exact acquisition range.
 
 The [fresh-character results](autonomy-trials.json) predate the narrower
 range. See the [field journal](EXPERIMENTS.md) for observations after reload.
+
+### Measure encounter quality
+
+Run a read-only comparison of adjacent 25-minute periods across one
+or more campaigns. The report reads the existing journals and world
+database once. It can run alongside active clients.
+
+```bash
+python3 rynth/cybernetic/review.py field-holt clean-adaptive fresh-depth --encounters
+```
+
+Pass `--end` and `--baseline-end` as Unix seconds to compare a later
+period against a fixed earlier one. Both intervals have the same
+length, exclude their start and include their end. They cannot overlap.
+Use `--minutes` to change that length.
+
+Each `combat-yield` pairs a single confirmed kill with XP and a WCID.
+Count only positive levels from unambiguous ACC creature records. A
+logged level that disagrees with the atlas is excluded. `near` counts
+creatures at 80–120% of the player's level at the time of that receipt.
+This is a working comparison band. Read it alongside `matched`, the
+number of direct awards, all kills, deaths and XP per played minute.
+The combined rate divides total XP by total character time. A trip can
+earn XP even when the client cannot identify an individual kill.
+
+### Dungeon trophies
+
+An autonomous campaign can pursue a pincer or tusk when the ACC guide,
+placed source, dungeon entrance, collector and town route agree. For
+example, only three of the 17 Olthoi Gardeners in the Dark Lair match
+the Gardener Pincer source. Room planning uses the live creature type,
+door state, connected floors, crowd and withdrawal checks. A distant
+placement is a lead until the pilot sees the creature.
+
+The optional loot filter checks personal rights and accepts only the
+specific trophy. A pickup records the inventory item for that character.
+The Town Network and a verified local walk lead to the collector. A give
+requires the exact live NPC in the same cell, the same item, and room
+for the rewards. An uncertain submission stays blocked after a relog.
+The 20-hour delay uses played time, so a long pause can defer a repeat
+beyond the server timer.
+
+Read `trophyPlans`, `trophyPickups`, `trophyTransfers`, `trophyTurnIns`
+and `trophyUnconfirmed` separately. `trophyXp` requires the item to leave
+inventory, a server XP award message and a matching increase on the
+character sheet. It is already part of total XP. It never improves
+the combat encounter distribution. An uncollected pincer is worth
+zero measured XP.
+
+### Item Enchantment and repeat travel
+
+The sheet, ACC, the Rynth skill ladder and the spell catalog must agree.
+Look for `item-magic`, `issue` and `confirmed`. The skill credit balance,
+training state, rank, known spellbook and active aura are separate receipts.
+A wand alone cannot cast a spell. The shopping policy checks actual vendor
+stock and prices, pack slots, mana, Foci of Artifice, Prismatic Tapers
+and the scarab for each tier. A scroll counts only after its spell appears
+in the book. Emergency health and stamina spending retain priority.
+
+Rynth chooses the highest usable known tier of Blood Drinker, Heart Seeker,
+Defender and Swift Killer. A quiet casting window allows a short switch
+to a caster, a verified aura, then a return to the melee setup. Inspect
+`aura-result` for the server effect and its remaining time. Having the
+skill does not guarantee the character can afford the supplies.
+
+Item skill 135 is the current working floor for Lifestone Tie, Lifestone
+Recall and portal recalls. The primary and secondary portal ties require
+185. Check the book, live spell record, mana and component reserve before
+considering any of them. Physical binding, a portal crossing and a magical
+link are separate records. Repeating a destination requires an eligible
+assessed gate, a confirmed landing and a productive, safe personal hunt.
+NoTie, level restrictions, uncertain destinations and failed returns can
+disqualify a candidate. Inspect `magic-link`, `magic-recall` and
+`magic-fallback`. A rejected spell can fall back to ordinary lifestone
+recall after control returns.
+
+### Optional Jev monitor
+
+Each command runs from the web app directory. Preview the anonymous
+inputs and confirm which autonomous pilots are active before a paid run.
+Use campaign IDs in place of `--active` to restrict the study.
+
+```bash
+python3 rynth/cybernetic/jev_field.py --active
+python3 rynth/cybernetic/jev_field.py --active --live --minutes 1440
+python3 rynth/cybernetic/review.py learner-one --encounters --jev-status
+```
+
+Only `--live` on the study command or `--jev` on the review command can
+incur charges. Enter the key at the hidden terminal prompt. The foreground
+monitor stops on Ctrl+C, at the end of the requested session, on loss of
+the required rate or when all pilots leave for five minutes. It never saves
+the key or starts another process. The gameplay controller continues
+without an Internet connection or a model. The default study is 25
+minutes. Pass `--origin SEC` to align the 25-minute checks with a past
+Unix second or `--until SEC` to stop at an absolute time within 24 hours.
+
+All pilots under one `DERETH_HOME` share a private `jev-usage.sqlite`.
+Keep the ledger intact across restarts. The monitor targets $3.48 of
+research per day at the verified Jev 1.16 rate of $0.021 per million
+input tokens, with free output and at least a 50% discount. A 10,000
+token decision costs $0.00021. Multiply the verified cost by 86,400
+and divide by 3.48 for the shared interval in seconds. Four active
+pilots at that size average one fresh decision each every 21 seconds
+when there is enough new evidence. More pilots share the same budget.
+Sparse activity and service latency can lower actual spend.
+
+The short checks and richer reviews share hard local caps of $3.50
+over a rolling 24 hours and $11.30 total. The monitor checks the key's
+reported spend and available credit too. It does not change provider
+settings. Use one study directory per budget. External clients and
+separate directories do not share the local rolling ledger.
+Each request reserves $0.006 before transmission. Only a verified
+provider, model, receipt, label set, token count and cost replace that
+reservation with a charge. An unresolved reservation remains counted.
+Never resubmit an unknown request or discard the ledger to clear it.
+
+The monitor sends numeric projections and limited event categories to
+the TypeSafe zero-retention endpoint. It excludes account details,
+campaign names, coordinates, chat and raw identifiers. The active
+pilot with the oldest fresh review gets the next useful slot. Changes
+to the clock alone do not qualify. Unused capacity can test older
+decisions with future events hidden. `--no-replay` disables this.
+
+The model supplies fixed choices and three forecasts. The next three
+minutes test for a near-level win, death or HP below 35%, and progress
+through direct combat XP or a confirmed dungeon arrival. The scorecard
+compares the forecasts to a local rule based on recent results and HP.
+It separates live, delayed and historical decisions, removes overlapping
+horizons and leaves interrupted windows unscored. A forecast cannot
+establish that following a recommendation would have improved play.
+Check `jev.study` for the counts and outcomes. Re-run a dated report
+after three minutes of additional observations for mature scores.
+
+Use the read-only diagnostic report to compare missed wins and missed
+losses, including when one class dominates overall accuracy.
+
+```bash
+python3 rynth/cybernetic/jev_diagnostics.py learner-one learner-two --minutes 1440
+```
+
+The report groups repeated recommendations from weak encounter mixes
+and counts observed outcomes. Each pilot contributes non-overlapping
+windows. Adjacent windows can still be correlated.
+
+For an exact-window check, run `review.py` with `--encounters --jev`
+and the desired `--end SEC`. `--jev-status` only reads the ledger.
+`--jev-also ID` reviews an extra pilot separately from the original
+encounter cohort. Compare `onTimeReceipts` and `onTimeUsd` to the
+expected coverage. Cached prior matches, backfills, unresolved requests
+and missing samples have distinct statuses.
 
 ### Inspect a running pair
 
@@ -656,9 +1026,9 @@ trip. Reconnecting within a launch preserves its schedule. A later
   A recessed counter can use a closer waypoint on the pavement, at least
   0.4 m outside the sill. The approach lines up with the center of the
   opening from 4.5 m away. The normal 2.7 m use range still applies.
-  On an unobstructed shopping walk the controller approaches within
-  1.9 m of a door before stopping for a first use attempt. Other walks
-  and stalled approaches keep the previous fallback.
+  A solid door with collision geometry needs close contact (within
+  0.45 m of the origin) or a measured stall within 1.65 m. The bot stops,
+  waits at least 750 ms and rechecks the same door and route before use.
   Outdoor recovery uses the Live API's local sphere sweeps, with a bounded
   search around multiple corners for shop visits. A clear preview still
   requires observed displacement. In E3, `streets.js` also looks for paths
@@ -671,7 +1041,16 @@ trip. Reconnecting within a launch preserves its schedule. A later
   controller checks for newly loaded meshes again on a measured stall.
   A* on this grid uses terrain slopes where available and charges for
   crossing a registered closed door. The last few metres through narrow
-  openings use the EnvCell portal polygons.
+  openings use the EnvCell portal polygons. A synthetic 72 m shopping
+  waypoint inside a wall can move up to 24 m to a reachable street.
+  After a measured stall beside a live statue matching an ACC placement,
+  `fixture-detour` can try a short arc around it. It uses the actual
+  stopping distance to estimate clearance, checks the arc against
+  terrain and walls and keeps the entrance and threshold legs.
+  The real destination and trip limit stay fixed. The planner reuses
+  the streamed terrain codes to avoid crossing a block with all 81
+  vertices classified as water in the default client. Partly wet shore
+  blocks, unknown terrain and low elevation alone do not establish a wall.
 * `doors.js` joins a live ACE door to a floor-level portal or to the
   placed building's exact model, origin and part index. A single GfxObj
   may represent a whole shop. Only a separate part that fits inside the
@@ -687,13 +1066,37 @@ trip. Reconnecting within a launch preserves its schedule. A later
   `door-crossed` records subsequent movement beyond the doorway. A
   use-done response alone confirms neither. All decisions run on the
   client and use the same interfaces in protocol and rendered sessions.
+  An appraisal requested during the current attempt can report Open
+  while the physics bit remains clear. The planner then allows a
+  6.5-second walk test, preserves an aligned approach and avoids toggling
+  the door again. Actual entry can preserve a short return path.
+  A stalled approach to a merchant can try one ordinary request from
+  the sill with a clear line through that same opening. The live target,
+  client interaction check and matching response are still required.
+  A verified Hub portal within eight metres can use the same approach
+  if all remaining threshold legs match one leaf, admission checks pass,
+  the ray to the portal clears every sill and no other portal lies on it.
+  `issue.viaDoor` records this attempt. A click cannot establish a crossing.
+  A failed approach can lead to an observed step back or another entrance.
+  A character caught in a thin vestibule can back out through the
+  approach face, including through two aligned frames around one leaf.
+  When the next leg turns a corner, both faces of the vestibule must match
+  the same live leaf. The previous room can identify a skipped half-metre
+  frame only through a unique reciprocal opening. An appraisal or a route
+  estimate never changes the client's collision state.
+  For a nearby destination within 36 m, a failed four-metre street search
+  can retry on a bounded one-metre grid, checking each segment against the
+  wall mesh and preserving the selected entrance.
 * `compile_world.py` checks landblock IDs and entity references before atomic
   replacement. WCID/name conflicts go into a separate table. `store.mjs`
   supplies the current indoor block or a seven-by-seven outdoor neighborhood,
   indoor vendors in the surrounding three-by-three area and facts for newly
   seen WCIDs. The planner considers indoor merchants within 120 metres.
   E3 extends this to 180 metres after the Academy if the pack has no kit,
-  funds for a shopping trip and at least two free main slots. Static rows
+  funds for a shopping trip and at least two free main slots. A healthy
+  autonomous character without a kit can walk up to 480 m to an unblocked
+  outdoor supplier where it bought a kit in the last six played hours.
+  It rechecks stock and price before spending coins. Static rows
   suggest destinations. All
   interactions resolve a live target near the character. Quest rules are
   explicit predicates for a small part of the Academy. Imported text never
@@ -736,15 +1139,19 @@ trip. Reconnecting within a launch preserves its schedule. A later
   With health at 60% or higher, it also defers top-offs when five times
   the remaining stamina cannot exceed 10% of maximum health. This keeps
   the kit available at lower health and preserves other consumable options.
+  With the ACC Healing rules and live skill available, a minor scratch
+  above 80% health or a stamina rest can also defer a top-off. Use counts
+  come from current Structure values. A missing count stays unknown.
   The review counts entries into these holds separately from spent charges.
 * `memory.js` distinguishes task activity from strategic progress. A kill alone,
   walking, opening doors and spending banked XP cannot reset the strategic
   clock. At two minutes the planner reevaluates, at five it tries a different
   area and at fifteen it saves diagnostics and requests a clean session refresh.
   E3 can keep a shopping trip across the two-minute check if it started
-  less than a minute ago, closed at least 12 metres and has at most 12
-  metres left. The usual walk and goal timeouts still apply. This does
-  not reset the clock.
+  less than a minute ago, closed 12 metres with at most 12 metres left,
+  or closed 60 metres with at most 96 left. A first reroute to a different
+  entrance can qualify for 30 seconds within the first 100 seconds of
+  the trip. The usual walk and goal timeouts still apply.
   During a dry spell, E3 can return to an outdoor area within 192 metres
   where this character recorded at least two kills in the past hour.
   `grounds.js` groups positions into 48 m squares and requires a minute away.
@@ -770,7 +1177,10 @@ trip. Reconnecting within a launch preserves its schedule. A later
   Near the doorway the controller gives the walk up to eight seconds
   to clear the threshold before acquiring a new target. After the Academy
   exit, five minutes without progress and at least three failed attempts
-  at the current exit can trigger ordinary Lifestone Recall. This costs
+  at the current exit can trigger ordinary Lifestone Recall. Alternating
+  failed exits within 24 m of the last street position can qualify after
+  90 seconds inside without XP and three failed exits with a recent
+  failure. This costs
   half the character's current mana in the test world. It requires a
   stationary character, remains subject to the server's restrictions and
   has a fifteen-minute retry interval. It checks for an arrival event and

@@ -2,8 +2,33 @@
 // before leaving its journal. Sharing is scoped to a local world and source
 // hashes, and never transfers eligibility, a character's XP rate or policy.
 import { DatabaseSync } from "node:sqlite";
-import { readdirSync, existsSync } from "node:fs";
+import { readdirSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { dungeonGuide, lookupGrounds, vitalGuide } from "./guide.mjs";
+import { networkGuide } from "./network.mjs";
+import { trophyGuide } from "./trophy_guide.mjs";
+import { itemMagicGuide } from "./item_magic.js";
+import { distance } from "./trail.js";
+import { tile } from "./planner.js";
+
+// A release date alone says nothing about the spawn schedule. Accept
+// only an exact month with a matching creature event and one identity.
+// The client still checks every sighting and every fixed placement.
+export function seasonalSpawns(claims,creatures) {
+  const months="January February March April May June July August September October November December".split(" ");
+  const result={};
+  for (const season of claims.filter(p=>p.property==="season" && months.includes(p.value) && p.refs?.length)) {
+    const rows=claims.filter(p=>p.name===season.name);
+    const ids=creatures.filter(p=>p.name===season.name);
+    if (ids.length!==1 || rows.some(r=>r.property==="season" && r.value!==season.value)) continue;
+    const event=rows.find(r=>r.kind==="creature" && r.property==="source" && r.value && r.refs?.length);
+    const intro=event && rows.find(r=>r.kind==="creature" && r.property==="introduced_in" && r.refs?.length &&
+      typeof r.value==="string" && r.value.startsWith(event.value+" event ("+season.value+" "));
+    if (intro) result[ids[0].wcid]={month:months.indexOf(season.value)+1,
+      refs:[...new Set([...season.refs,...event.refs,...intro.refs])]};
+  }
+  return result;
+}
 
 const signature = sources => (sources || []).map(r => r.sha256).sort().join("/");
 const identity = ({ wcid, name, kind }) => ({ wcid, name, kind });
@@ -27,21 +52,39 @@ export function collectEvidence(root, atlas, current) {
     try {
       db.exec("PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF");
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='events' AND type='table'").get()) continue;
-      let valid = false, order, stock, approach;
+      let valid = false, order, stock, approach, gate, shop, entry;
+      const crowded=new Set();
       // Only the last resolved visit per campaign votes on each approach.
       // A failed trade or an empty shelf says nothing about the doorway.
       const visits = new Map();
       const rows = db.prepare(`SELECT type,data FROM events WHERE type IN
-        ('run','session','issue','confirmed','unconfirmed','interrupted','shop-skip','inventory','combat-yield','habitat','death','xp','arrival','contract-accepted','door-blocked')
+        ('run','session','issue','confirmed','unconfirmed','interrupted','shop-skip','inventory','combat-yield','habitat','death','xp','arrival','contract-accepted','door-blocked','dungeon-gate','dungeon-plan','dungeon-result','dungeon-refusal')
         OR (type IN ('decision','outcome') AND data->>'key' LIKE 'shop:%')
         ORDER BY seq`);
       for (const { type, data } of rows.iterate()) {
         const e = JSON.parse(data);
         if (type === "run") valid = !!sources && sources === signature(e.sources);
+        if (["run","session","dungeon-plan"].includes(type)) entry=undefined;
         if (!valid) continue;
-        if (["death", "run", "session", "interrupted", "unconfirmed"].includes(type)) order = stock = null;
+        if (type==="arrival" && gate && e.cell>>>16===gate.lb && (e.cell&65535)>=256 &&
+            e.at>=gate.at && e.at-gate.at<=180000) entry={...gate,arrived:e.at};
+        if (type==="dungeon-result" && entry) {
+          // Only a witnessed crowd at a matched entrance transfers.
+          // Different builds can have very different success rates.
+          if (e.entered && e.name===entry.name && e.lb===entry.lb && e.indoorMs>0 && e.indoorMs<=30000 &&
+              e.at>=entry.arrived && e.at-entry.arrived<=90000 && e.crowd>=4 &&
+              e.closeCall && !crowded.has(entry.wcid) &&
+              atlas.prepare("SELECT 1 FROM dungeon WHERE lb=? AND name=?").get(e.lb,e.name)) {
+            crowded.add(entry.wcid);
+            note(entry.wcid,"entryCrowd",e.lb);
+          }
+          entry=undefined;
+        }
+        if (["run","session","death","dungeon-plan","dungeon-result","arrival"].includes(type)) gate = null;
+        if (["death", "run", "session", "interrupted", "unconfirmed"].includes(type)) order = stock = shop = null;
         if (["death", "run", "session", "interrupted"].includes(type)) approach = null;
         if (type === "decision") {
+          shop=null;
           const id = Number(e.key.split(":")[1]), vendor = entities.get(id);
           approach = e.kind === "shop" && vendor?.kind === "vendor" && e.name === vendor.name &&
             e.key === "shop:" + id + ":" + e.objCellId &&
@@ -70,7 +113,20 @@ export function collectEvidence(root, atlas, current) {
               note(id, "assigned", legacy[order.quest]);
             if (order.kind === "shop" && actor.kind === "vendor") {
               stock = { id, at: e.at };
+              if (order.name===actor.name && order.guid && order.from?.objCellId && e.at>=order.at)
+                shop={id,key:e.key,guid:order.guid,from:order.from,at:e.at};
               if (approach?.key === e.key) visits.set(e.key, { ...approach, predicate: "openedShop" });
+            }
+            // Share only the existence of a successful kit sale at a
+            // unique outdoor placement. No price or player inventory
+            // is evidence about what the next visitor can afford.
+            if (order.kind==="buy" && order.wcid===628 && e.spent>0 && shop?.key===e.key &&
+                shop.id===id && shop.guid===order.guid && order.at>=shop.at &&
+                e.at>=order.at && e.at-shop.at<=15000 && actor.kind==="vendor") {
+              const matches=atlas.prepare(`SELECT cell objCellId,x,y,z FROM placement
+                WHERE wcid=? AND via='placed' AND (cell & 65535) BETWEEN 1 AND 64`).all(id)
+                .filter(p=>e.key==="shop:"+id+":"+tile(p) && distance(shop.from,p)<=6);
+              if (matches.length===1) note(id,"soldKitAt",matches[0].objCellId);
             }
             if (actor.kind === "npc" && actor.name === order.name && order.received &&
                 ["exchange", "talk"].includes(order.kind))
@@ -87,6 +143,25 @@ export function collectEvidence(root, atlas, current) {
           note(stock.id, "stockedKits", !!e.kits.length);
         if (type === "contract-accepted" && entities.get(e.wcid)?.kind === "npc" && typeof e.target === "string")
           note(e.wcid, "assigned", e.target);
+        // A level restriction belongs to a portal, not to the character
+        // who appraised it. An outside entrance can have a different one.
+        if (type === "dungeon-gate") {
+          const portal = entities.get(e.wcid);
+          gate = portal?.kind === "portal" && e.name === portal.name && Number.isInteger(e.lb) ? e : null;
+          const min = e.min > 0 ? e.min : 1, max = e.max > 0 ? e.max : 275;
+          if (portal?.kind === "portal" && (!e.name || e.name === portal.name) &&
+              Number.isInteger(min) && Number.isInteger(max) && min <= max && (min > 1 || max < 275) &&
+              atlas.prepare("SELECT 1 FROM dungeon WHERE lb=? AND name=?").get(e.lb,portal.name))
+            note(e.wcid,"admission",{ min, max });
+        }
+        // A quest flag belongs to the individual. A matched gate check
+        // and explicit refusal can suggest asking a local Warden first.
+        // Never propagate a character's eligibility or a failed click.
+        if (type === "dungeon-refusal" && gate && e.lb === gate.lb && e.wcid === gate.wcid &&
+            e.at >= gate.at && e.at-gate.at <= 180000 && e.code === 0x474 && e.reason === "quest-required") {
+          note(gate.wcid,"questGate",true);
+          gate = null;
+        }
         if (type === "habitat" && entities.get(e.wcid)?.kind === "creature" &&
             entities.get(e.wcid).name === e.name && Number.isInteger(e.cell) && e.cell > 0 &&
             e.cell <= 0xffffffff && (e.cell & 65535) > 0 && (e.cell & 65535) <= 64)
@@ -228,9 +303,40 @@ export function worldModel(db, observations = []) {
   const grounds = observations.filter(e => e.predicate === "encounteredIn" && index.has(e.wcid))
     .map(e => ({ ...index.get(e.wcid), objCellId: e.value, x: (((e.value & 65535) - 1) >> 3) * 24 + 12,
       y: ((e.value - 1) & 7) * 24 + 12, via: "observation", samples: e.samples }));
+  const creatures = catalog.filter(p => p.kind === "creature" &&
+    Number.isInteger(p.level) && p.level > 0 && !conflicts.has(p.wcid));
+  const dungeons = dungeonGuide(db, claims, conflicts);
+  const stones=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name FROM placement JOIN entity USING(wcid)
+    WHERE kind='lifestone' AND via='placed' AND (cell & 65535)<=64
+    AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
+  const magicVendors=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
+    FROM placement JOIN entity USING(wcid) WHERE kind='vendor' AND via='placed'
+    AND (name LIKE '%Scrivener%Item%' OR name LIKE '%Archmage%' OR name LIKE '%Shopkeeper%')
+    AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
+  const outdoorBuyers=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
+    FROM placement JOIN entity USING(wcid) WHERE kind='vendor' AND via='placed'
+    AND (cell & 65535)<=64 AND (name LIKE '%Gem Seller%' OR name LIKE '%Jeweler%' OR name LIKE '%Jeweller%')
+    AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
+  dungeons.network=networkGuide(db,claims,conflicts,undefined,observations);
+  // A Hub exit can lead to open country as well as a dungeon. Preserve
+  // the stronger residents in the surrounding buffer for risk checks.
+  // Planning still requires a personal, confirmed outdoor arrival.
+  for (const s of dungeons.sites) {
+    const [gate] = s.entrances;
+    if (!s.shortcut || s.entrances.length !== 1 || gate.building) continue;
+    const rows = lookupGrounds(db,2,gate).filter(p=>distance(gate,p)<=1500);
+    if (rows.length) s.grounds=rows;
+  }
   return {
     // Send only compact planning inputs across the Playwright boundary.
-    rules: { offers, contracts, listed, grounds, evidence: observations.filter(o => o.predicate !== "encounteredIn"),
+    rules: { offers, contracts, listed, grounds, dungeons,
+      trophies:trophyGuide(db,dungeons.sites,dungeons.network),
+      stones,magicVendors,outdoorBuyers,itemMagic:itemMagicGuide(claims,JSON.parse(readFileSync(new URL("../spell_ladders.json",import.meta.url),"utf8")),{
+        spells:JSON.parse(readFileSync(new URL("../../data/spells-catalog.json",import.meta.url),"utf8")).spells,
+        components:JSON.parse(readFileSync(new URL("../../data/spell-components.json",import.meta.url),"utf8")).components}),
+      creatureLevels:Object.fromEntries(creatures.map(p => [p.wcid,p.level])),
+      creatureFacts:creatures, seasonal:seasonalSpawns(claims,creatures),
+      vitals: vitalGuide(claims), evidence: observations.filter(o => o.predicate !== "encounteredIn"),
       supplies: edges.filter(e => e.predicate === "sells" && /healing kit/i.test(e.value)).map(e => e.subject) },
     query(name) {
       const matches = s => typeof s === "string" && s.toLowerCase() === name.toLowerCase();

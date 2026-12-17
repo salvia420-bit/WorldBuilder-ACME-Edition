@@ -18,6 +18,14 @@ export function exhausted(stats) {
   return staminaFraction(stats) === 0;
 }
 
+// With no eligible items the Supplies slot can be disabled between
+// sending a kit and receiving UseDone. status() is a passive snapshot.
+// Let the owner settle its own receipt or timeout before waiting on it.
+export function supplyBusy(c) {
+  const supplies = c.bot.vt?.support?.supplies;
+  return c.supplyAfter > c.now || !!(supplies?.slot?.pinned?.() ?? supplies?.status().inFlight);
+}
+
 const axes = {
   HealthKit: VITAL.HEALTH,
   HealthFood: VITAL.HEALTH, HealthPotion: VITAL.HEALTH, StaminaFood: VITAL.STAMINA,
@@ -53,6 +61,7 @@ export function provision(c) {
   const h = bot.host;
   const requested = new Map(), assessed = new Map(), logged = new Set();
   let nextId = 0, lastAction, pending, receipt, kitHeld = false, reserving = false;
+  let zeroUntil = 0;
   const previousVital = {};
   const charges = new Map();
   c.supplyMessage = text => {
@@ -78,6 +87,9 @@ export function provision(c) {
     // A VTank use request is only an attempt. Record the two observed
     // changes separately. Regeneration or damage can coincide with a use.
     if (action !== lastAction && action?.kind === "use" && axes[action.type]) {
+      // UseDone can release the shared slot before the animation finishes.
+      // Allow a quiet interval before a transfer that requires idle hands.
+      c.supplyAfter = c.now + 1500;
       const old = previous.find(i => i.guid === action.guid);
       const before = previousVital[axes[action.type]];
       if (old && Number.isFinite(before)) pending = { old, action, before, at: c.now, uses: charges.get(old.guid),
@@ -87,6 +99,11 @@ export function provision(c) {
     for (const id of Object.values(VITAL)) previousVital[id] = vitals[id]?.current;
     charges.clear();
     for (const i of items) if (healingKit(i)) charges.set(i.guid, objInt(h, i.guid, PROP.STRUCTURE));
+    // Two identical kits may have very different reserves. Preserve
+    // unknown Structure values instead of assuming fresh vendor stock.
+    const uses = [...charges.values()];
+    c.kitUses = items.length && uses.every(n => Number.isInteger(n) && n >= 0)
+      ? uses.reduce((a,b) => a + b,0) : undefined;
     if (pending) {
       const { old, at, action: use } = pending;
       const kind = use.type;
@@ -106,6 +123,7 @@ export function provision(c) {
           staminaBefore: pending.stamina, staminaAfter: previousVital[VITAL.STAMINA] } : {};
         emit("supply-outcome", { kind, wcid: old.wcid, reduced, delta, ...result,
           restored: matched ? receipt.amount : undefined, duration: c.now - at });
+        if (kit && matched && receipt.amount === 0 && pending.stamina <= 2) zeroUntil=c.now+6000;
         pending = null;
       }
     }
@@ -117,10 +135,39 @@ export function provision(c) {
     // stamina to attempt a useful heal when the next encounter begins.
     // Below the ordinary 60% threshold even a small heal may matter.
     const stamina = vitals[VITAL.STAMINA]?.current;
-    const reserve = c.variant === "adaptive" && staminaFraction(c.stats) > 0 &&
-      hp?.max > 0 && hp.current >= hp.max * .60 && stamina * 5 <= hp.max * .10;
+    const fraction = staminaFraction(c.stats);
+    // Standing still can regenerate just enough to spend a charge,
+    // then immediately drop back to zero. Keep a rest from feeding
+    // that loop while the sheet still shows a usable health margin.
+    const saving = c.health?.healing && (memory.fatigue || c.goal?.initialStamina != null || fraction <= .05);
+    const lowStamina = c.variant === "adaptive" && fraction > 0 &&
+      hp?.max > 0 && hp.current >= hp.max * .60 && (saving || stamina * 5 <= hp.max * .10);
+    // A quiet top-off for a small scratch can spend the last charge.
+    // Only use a fresh assessment and never withhold an emergency heal.
+    const check = c.health?.healing;
+    const dungeon=memory.dungeons?.open, journey=memory.prospects?.open;
+    const step=dungeon?.phase==="inside" && dungeon.stepUp && dungeon.returnFloor>0;
+    const peers=journey?.challenge && journey.target>=.8*c.stats.level && journey.arrived!=null &&
+      journey.left==null;
+    // A normal 60% combat heal would come *after* a 70–80% return
+    // decision. With ample charges and stamina use the assessed skill
+    // margin to offer an earlier kit. Keep the actual retreat independent.
+    const combatAt=c.variant==="adaptive" && (step || peers) && check?.skill>0 &&
+      check.topOffBelow>0 && c.kitUses>=6 && fraction>=.35 && hp?.max>0
+      ? Math.min(85,Math.ceil(100*Math.max(1-check.topOffBelow/hp.max,
+        step ? dungeon.returnFloor/hp.max+.05 : 0))) : undefined;
+    const scratch = check && hp?.max > 0 && hp.current > .8 * hp.max &&
+      !(hp.current*100 < combatAt*hp.max) &&
+      hp.max - hp.current === check.missing && check.missing < check.topOffBelow;
+    // A reported zero-point heal consumed a charge while the animation
+    // spent the last point of stamina. Space out just the next attempt.
+    // Always keep an emergency use below 40% and all food available.
+    const emptyHeal = c.health?.healing && c.now < zeroUntil && fraction > 0 && stamina <= 2 &&
+      hp?.max > 0 && hp.current >= .4*hp.max;
+    const reserve = lowStamina || scratch || emptyHeal;
     const topOff = reserve && hp.current < hp.max * .95 && items.some(healingKit);
-    if (topOff && !reserving) emit("kit-reserve", { hp: hp.current, max: hp.max, stamina });
+    if (topOff && !reserving) emit("kit-reserve", { hp: hp.current, max: hp.max, stamina,
+      reason: lowStamina ? "stamina" : emptyHeal ? "zero-heal" : "small-heal", missing: check?.missing, threshold: check?.topOffBelow });
     reserving = topOff;
     const hold = dry && hp?.current > 0 && hp.current < hp.max * .60 && items.some(healingKit);
     if (hold && !kitHeld) emit("kit-exhausted", { hp: hp.current, max: hp.max });
@@ -129,7 +176,7 @@ export function provision(c) {
       const { guid, wcid } = item;
       if (!guid || !wcid || item.equipMask || item.stackSize < 1) continue;
       if (healingKit(item)) {
-        if (!dry && !reserve) rows.push({ guid, wcid, type: "HealthKit" });
+        if (!dry && !reserve) rows.push({ guid, wcid, type: "HealthKit", ...(combatAt ? {combatAt} : {}) });
         continue;
       }
       if (c.variant !== "adaptive" || ![IT.FOOD, IT.MISC, cooking].includes(item.itemType) || item.attuned || item.bonded ||
@@ -163,6 +210,19 @@ export function provision(c) {
         rows.push({ guid, wcid, type: result.type });
     }
     for (const id of assessed.keys()) if (!held.has(id)) assessed.delete(id);
-    supplies.setSessionItems(rows);
+    // A UseDone can release the shared item token before a gem has
+    // actually moved the character. Avoid an optional top-off during
+    // that interval. A kit and RecallToLifestone can also compete
+    // during a withdrawal. Keep emergency healing available.
+    const phase = memory.dungeons?.open?.phase;
+    const moving = (phase === "prepare" || phase === "transit") &&
+      hp?.max > 0 && hp.current >= .7 * hp.max && staminaFraction(c.stats) >= .3;
+    const returning = phase === "return" && hp?.max > 0 && hp.current >= .6 * hp.max;
+    // Field and dungeon returns both occupy ACE until landing. Six
+    // rejected attempts during one field recall disabled healing after
+    // arrival. Never suspend it for a proposed or refused recall.
+    const recalling = ["recall","portal-recall"].includes(memory.pending?.kind) &&
+      memory.pending.sent && !memory.pending.refused && !memory.pending.destination;
+    supplies.setSessionItems(moving || returning || recalling ? [] : rows);
   };
 }

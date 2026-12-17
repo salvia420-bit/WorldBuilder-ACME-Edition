@@ -6,7 +6,8 @@ import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
 import { installController } from "../rynth/cybernetic/controller.js";
 import { drive } from "../rynth/cybernetic/drive.js";
 import { provision } from "../rynth/cybernetic/provision.js";
-import { supplySearch } from "../rynth/cybernetic/resupply.js";
+import { supplySearch, supplyReturn, buyerReturn, prepareSupply } from "../rynth/cybernetic/resupply.js";
+import { fieldFatigue } from "../rynth/cybernetic/recovery.js";
 import { createSupplies } from "../rynth/vt/support/supplies.js";
 import { trace, replayTrail } from "../rynth/cybernetic/trail.js";
 import { productiveAreas, replayGrounds, visit } from "../rynth/cybernetic/grounds.js";
@@ -434,6 +435,183 @@ test("an XP deficit defers a distant sales trip only when a field option is elig
   assert.equal(goals(wounded)[0].kind, "shop");
 });
 
+test("autonomous field hunts check mixed generators before filtering by level", () => {
+  const memory = freshMemory(1);
+  memory.quests.earlyExit = true;
+  const from = {objCellId:0x32d90001,x:9,y:9,z:50};
+  const suitable={...from,kind:"creature",wcid:331,x:115,level:20,name:"Golem",via:"generator"};
+  const ctx={pose:from,memory,autonomous:true,adaptive:true,stats:{level:25,vitals:{1:{current:130,max:134}}},
+    live:[],items:[],atlas:[suitable]};
+  const hunts=()=>goals(ctx).filter(g=>g.kind==="hunt");
+  assert.ok(hunts().length);
+  ctx.atlas.push({...suitable,wcid:332,level:60,name:"Monouga"});
+  assert.equal(hunts().length,0);
+  ctx.atlas=[{...suitable,level:8}];
+  assert.equal(hunts().length,0);
+  ctx.live=[{...ctx.atlas[0],guid:1,x:12}];
+  assert.equal(hunts().length,1);
+});
+
+test("unknown livestock earns no peer rating after repeated small rewards", () => {
+  const memory=freshMemory(1);
+  memory.quests.earlyExit=true;
+  const pose={objCellId:0xadba0004,x:5,y:12,z:90};
+  const peer={...pose,kind:"creature",guid:7,name:"Peer",wcid:15,level:30,x:88};
+  const unknown={...pose,kind:"creature",guid:4,name:"Small",wcid:182,x:46};
+  const hp={current:140,max:145};
+  const ctx={memory,pose,stats:{level:28,vitals:{1:hp}},items:[],live:[unknown,peer],
+    atlas:[],facts:new Map([[peer.wcid,peer]]),autonomous:true,adaptive:true};
+  const hunts=()=>goals(ctx).filter(g=>g.kind==="hunt").map(g=>g.wcid).sort();
+  memory.yields={182:{n:4,sum:480}};
+  assert.deepEqual(hunts(),[15,182]);
+  memory.yields[15]={n:2,sum:10400};
+  assert.deepEqual(hunts(),[15]);
+  hp.current=100;
+  assert.deepEqual(hunts(),[]); // no kit after the preceding Mukkir
+  peer.x=11;
+  assert.deepEqual(hunts(),[15]);
+  peer.x=88;
+  ctx.items=[{wcid:628,name:"Healing Kit"}];
+  assert.deepEqual(hunts(),[15]);
+  ctx.items=[];
+  hp.current=60;
+  assert.deepEqual(hunts(),[]);
+  unknown.x=10;
+  assert.deepEqual(hunts(),[182]);
+  unknown.x=46;
+  hp.current=140;
+  unknown.level=25;
+  assert.deepEqual(hunts(),[15,182]);
+  memory.fatigueAfter=memory.elapsed+30000;
+  ctx.stats.vitals[3]={current:12,max:100};
+  assert.deepEqual(hunts(),[]);
+  ctx.stats.vitals[3].current++;
+  assert.deepEqual(hunts(),[15,182]);
+  delete unknown.level;
+  ctx.autonomous=false;
+  assert.deepEqual(hunts(),[15,182]);
+});
+
+test("a nearby indoor sighting does not erase repeated entrance failures during autonomous travel", () => {
+  const memory=freshMemory(1);
+  memory.elapsed=8000000;
+  memory.quests.earlyExit=true;
+  const from={objCellId:0x32d90001,x:88,y:97,z:40};
+  const vendor={...from,objCellId:0x32d90112,kind:"vendor",wcid:27,guid:7,name:"Healer",x:146};
+  const ctx={memory,pose:from,adaptive:true,autonomous:true,limitTravel:true,
+    stats:{level:18,vitals:{1:{current:100,max:100},3:{current:100,max:152}}},
+    items:[{wcid:273,stackSize:1000}],room:{main:{free:2},freeItemSlots:2},atlas:[],live:[vendor]};
+  const choose=()=>goals(ctx).find(g=>g.kind==="shop");
+  const key=choose().key;
+  const site={blocked:5,failedAt:memory.elapsed-600000};
+  memory.markets={[key]:site};
+  assert.equal(choose(),undefined);
+  vendor.x=92;
+  assert.equal(choose().guid,7);
+  vendor.x=146;
+  site.failedAt=memory.elapsed-3600000;
+  assert.equal(choose().guid,7);
+  site.failedAt=memory.elapsed-600000;
+  site.bought=memory.elapsed-300000;
+  assert.equal(choose().guid,7);
+});
+
+test("a confirmed indoor purchase allows a local return until it ages or the entrance fails", () => {
+  const memory=freshMemory(1);
+  memory.elapsed=8000000;
+  memory.quests.earlyExit=true;
+  const from={objCellId:0x32d90001,x:88,y:97,z:40};
+  const vendor={...from,objCellId:0x32db0101,kind:"vendor",wcid:12,name:"Merchant",y:41};
+  const ctx={memory,pose:from,adaptive:true,autonomous:true,limitTravel:true,
+    stats:{level:18,vitals:{1:{current:100,max:100},3:{current:100,max:152}}},
+    items:[{wcid:273,stackSize:500}],room:{main:{free:2},freeItemSlots:2},atlas:[vendor],live:[]};
+  const choose=()=>goals(ctx).find(g=>g.kind==="shop");
+  const shop={blocked:0,bought:memory.elapsed-120000,quote:{at:memory.elapsed-121000,kitCost:16}};
+  memory.markets={["shop:12:"+vendor.objCellId]:shop};
+  assert.equal(choose()?.restock,true);
+  for (const [obj,k,v] of [[shop,"bought",memory.elapsed-1800000],[shop,"blocked",1],
+      [ctx.stats.vitals[3],"current",80],[vendor,"y",82],[ctx,"autonomous",false]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(choose(),undefined,k);
+    obj[k]=old;
+  }
+  shop.bought=memory.elapsed-2500000;
+  shop.quote.at=shop.bought-500;
+  vendor.y=105;
+  assert.equal(choose(),undefined);
+  vendor.supplierKey="shop:12:"+vendor.objCellId;
+  assert.equal(choose().restock,true);
+  vendor.y=182;
+  assert.equal(choose(),undefined);
+  vendor.y=105;
+  shop.blocked=1;
+  assert.equal(choose(),undefined);
+});
+
+test("a proven outdoor supplier can break an empty-kit loop under the autonomous policy", () => {
+  const memory = freshMemory(1);
+  memory.elapsed = 8000000;
+  memory.quests.earlyExit = true;
+  const from = { objCellId:0x32d90001, x:88,y:97,z:40 };
+  const supplier = { ...from,objCellId:0x32db001c,kind:"vendor",wcid:31224,name:"Shopkeeper",x:89,y:82 };
+  const ctx = { memory, pose:from, adaptive:true, autonomous:true, seekXp:true, limitTravel:true,
+    stats:{ level:24,vitals:{1:{current:120,max:130},3:{current:134,max:190}} },
+    items:[{wcid:273, stackSize:4893}], room:{main:{free:2},freeItemSlots:2}, atlas:[supplier],
+    live:[{...from,x:96,guid:9,wcid:50,kind:"creature",level:10}] };
+  const choose = () => goals(ctx).find(g=>g.kind==="shop");
+  const key = "shop:31224:403,1755", site={ blocked:0, quote:{ at:memory.elapsed-2000,kitCost:17 } };
+  memory.markets = { [key]:site };
+  assert.equal(choose(),undefined);
+  site.bought = memory.elapsed-4000000;
+  assert.equal(choose().restock,true);
+  ctx.items.push({wcid:628});
+  assert.equal(choose(),undefined);
+  ctx.kitUses=6;
+  assert.equal(choose(),undefined);
+  ctx.kitUses=2;
+  assert.equal(choose().restock,true);
+  ctx.pose={...from,x:from.x+2*192};
+  assert.equal(choose(),undefined);
+  site.bought=memory.elapsed-100000;
+  assert.equal(choose().restock,true);
+  ctx.stats.vitals[3].current=90;
+  assert.equal(choose(),undefined);
+  ctx.stats.vitals[3].current=134;
+  site.bought=memory.elapsed-4000000;
+  ctx.pose=from;
+  ctx.items.pop();
+  delete ctx.kitUses;
+  memory.places["shop:30039:853082417"] = {at:memory.elapsed-196000,outcome:"unreachable"};
+  memory.places["shop:30037:869859585"] = {at:memory.elapsed-112000,outcome:"blocked"};
+  assert.equal(choose().restock,true);
+  memory.cooldown[key] = memory.elapsed + 5000;
+  assert.equal(choose(),undefined);
+  delete memory.cooldown[key];
+  ctx.autonomous = false;
+  assert.equal(choose(),undefined);
+  ctx.autonomous = true;
+  site.blocked = 1;
+  assert.equal(choose(),undefined);
+  site.failedAt = memory.elapsed - 290000;
+  assert.equal(choose(),undefined);
+  site.failedAt -= 11000;
+  assert.ok(choose().restock);
+  site.blocked = 2;
+  assert.equal(choose(),undefined);
+  site.blocked = 0;
+  ctx.stats.vitals[3].current=4;
+  assert.equal(choose(),undefined);
+  ctx.stats.vitals[3].current=165;
+  ctx.stats.vitals[1].current=33;
+  assert.equal(choose(),undefined);
+  ctx.stats.vitals[1].current=128;
+  supplier.x+=25;
+  assert.equal(choose(),undefined);
+  supplier.x-=25;
+  memory.elapsed+=6*3600000;
+  assert.equal(choose(),undefined);
+});
+
 test("a switchback splits XP deficits exactly and excludes time before and after a run", () => {
   const events = [
     ["xp", { at: 90000, total: 500 }], ["run", { learning: "switchback", learningStart: 100000 }],
@@ -752,6 +930,35 @@ test("healing requires a matching receipt and a spent charge even when health ri
   }
 });
 
+test("only a confirmed zero heal briefly defers a repeat at low stamina outside an emergency", () => {
+  for (const spent of [true,false]) {
+    let action, uses=4, offered;
+    const items=[{guid:8,wcid:628,stackSize:1,name:"Healing Kit"}];
+    const supplies={status:()=>({lastAction:action}),setSessionItems(rows){offered=rows;}};
+    const host={TryGetObjectIntProperty:(id,k)=>k===92?uses:null};
+    const hp={current:48,max:100},st={current:1,max:160};
+    const c={bot:{host,vt:{support:{supplies}}},memory:{},health:{healing:{}},
+      stats:{vitals:{1:hp,3:st}},now:0,variant:"adaptive",emit(){}};
+    const refresh=provision(c), eligible=()=>{refresh(items,items);return !!offered.length;};
+    assert.ok(eligible());
+    action={kind:"use",guid:8,type:"HealthKit"};
+    eligible();
+    c.supplyMessage("You heal yourself for 0 Health points. Your Healing Kit has 3 uses left.");
+    if (spent) uses--;
+    c.now=1100;
+    assert.equal(eligible(),!spent);
+    hp.current=39;
+    assert.ok(eligible());
+    hp.current=46;
+    st.current=3;
+    assert.ok(eligible());
+    st.current=2;
+    assert.equal(eligible(),!spent);
+    c.now+=6000;
+    assert.ok(eligible());
+  }
+});
+
 test("different healing kits become available after the old one is depleted without saving profile entries", () => {
   const offered = [];
   const supplies = { setSessionItems(rows) { offered.push(rows); }, status: () => ({}) };
@@ -847,6 +1054,36 @@ test("productive areas need two recent outdoor kills, absence, a dry spell and a
   assert.ok(!goals(ctx).some(g => g.kind === "revisit"));
   assert.equal(productiveAreas(grounds, from, 181000).length, 1);
   assert.deepEqual(productiveAreas(grounds, from, 3613001), []);
+});
+
+test("autonomous revisits outgrow low patches while keeping local mixed and unknown areas", () => {
+  const memory=freshMemory(17);
+  memory.quests.earlyExit=true;
+  memory.elapsed=150000;
+  const from={objCellId:0x33d9000a,x:35,y:34,z:52};
+  const patch={...from,objCellId:0x33d90022,x:110};
+  visit(memory.grounds={},patch,18000,2);
+  const here=[51*192+110,217*192+34];
+  const recent=[{at:11000,wcid:1,here},{at:18000,wcid:2,here}];
+  memory.prospects={recent};
+  const facts=new Map([[1,{kind:"creature",level:8}],[2,{kind:"creature",level:8}],
+    [3,{kind:"creature",level:15}]]);
+  const ctx={memory,pose:from,stats:{...stats,level:18},atlas:[],items:[],live:[],facts,adaptive:true,autonomous:true};
+  const returns=()=>goals(ctx).some(g=>g.kind==="revisit");
+  assert.equal(returns(),false);
+  recent.push({at:19000,wcid:3,here:[here[0]+49,here[1]]});
+  assert.equal(returns(),false);
+  recent.at(-1).here=here;
+  assert.equal(returns(),true);
+  recent.pop();
+  ctx.stats.level=12;
+  assert.equal(returns(),true);
+  ctx.stats.level=18;
+  ctx.autonomous=false;
+  assert.equal(returns(),true);
+  ctx.autonomous=true;
+  facts.delete(2);
+  assert.equal(returns(),true);
 });
 
 test("replays never carry kills across an arrival, a death, or a partial session", () => {
@@ -1204,6 +1441,31 @@ test("an empty retrace is used once and never consumes a newer earned trail", ()
     assert.deepEqual(memory.trail, earned ? [from] : null);
     ctx.detach();
   }
+});
+
+test("a closing merchant reroute can finish and remembers the door it really tried", () => {
+  const memory = freshMemory(1);
+  const pose = { objCellId:0xa9b40036,x:156.66,y:139.61,z:66 };
+  const shop = { ...pose, objCellId:0xa9b40117, x:157.19, y:135.3, z:66.12 };
+  const tried = { ...pose,x:146.78,y:129.86 };
+  memory.elapsed = 120000;
+  memory.lastXp = 500;
+  const bot = { host:{snap:{pose}},combat:{kills:0},router:{},kernel:{aux:{slots:[]}} };
+  const events = [];
+  const c = { bot,memory,stats,variant:"adaptive",get now(){return memory.elapsed;},emit(name){events.push(name);} };
+  drive(c);
+  const key = "shop:716:2847146263";
+  c.goal = { ...shop,key,kind:"shop",distance:199,start:56599,initialXp:500,reroutedAt:111000,
+    entrance:{...pose,x:161.48,y:135.68},triedEntrance:tried };
+  c.escalate("replan");
+  assert.ok(c.goal);
+  assert.ok(events.includes("continue-shop"));
+  memory.elapsed += 21000;
+  c.escalate("replan");
+  assert.equal(c.goal,null);
+  assert.deepEqual(memory.places[key].failedEntrance,{ ...tried,at:memory.elapsed });
+  assert.equal(memory.progress,0);
+  c.detach();
 });
 
 test("the five-minute timer preserves the Sanamar approach only while closing in", () => {
@@ -1608,7 +1870,7 @@ test("a stationary outdoor walk refreshes once before allowing a last-resort rec
   resumed.dispose();
 });
 
-test("three distinct post-death mode failures can request a single idle refresh", () => {
+test("two distinct post-death mode failures can request a single safe idle refresh", () => {
   const h = { onEvent(fn) { this.dispatch = fn; }, onTick() {}, snap: { pose, combatMode: 1 },
     GetPlayerId: () => 1 };
   const failed = "combat mode will not establish";
@@ -1633,16 +1895,18 @@ test("three distinct post-death mode failures can request a single idle refresh"
     assert.equal(sample(null).refresh, false);
   }
   respawn();
-  for (let i = 0; i < 4; ++i) assert.equal(sample(failed, 15000).refresh, false); // one stand-down
-  assert.equal(refusal(), false);
+  for (let i = 0; i < 4; ++i) assert.equal(sample(failed, 5000).refresh, false); // one stand-down
+  assert.equal(refusal(), false); // still within two minutes of respawn
   combat.kills++;
   assert.equal(refusal(), false);
   respawn();
   assert.equal(refusal(), false);
   assert.equal(sample("no war spell known").refresh, false);
+  combat.underAttack = () => true;
   assert.equal(refusal(), false);
   kernel.operatorHeld = true;
-  assert.equal(refusal(), false);
+  combat.underAttack = () => false;
+  assert.equal(sample(failed).refresh, false);
   kernel.operatorHeld = false;
   m.pending = { kind: "buy" };
   assert.equal(sample(failed).refresh, false);
@@ -2394,6 +2658,76 @@ test("recent terms compare current spares, room and the coin reserve without aut
   assert.ok(ask().priority);
 });
 
+test("a modest purse can afford a proven kit at one placement without financing a speculative trip",async()=>{
+  const {marketRoute,needsShop,observeMarket,outOfKits,shopOrder}=await import("../rynth/cybernetic/economy.js");
+  const memory=freshMemory(7),key="shop:31224:403,1755";
+  memory.quests.earlyExit=true;
+  memory.elapsed=4100000;
+  const room={main:{free:2},freeItemSlots:2},vendor={name:"Healer",wcid:31224};
+  const coins={wcid:273,stackSize:67},items=[coins];
+  const choose=k=>marketRoute(vendor,k,365,room,memory,items);
+  observeMarket(memory,"shop-quote",{key,at:100,stock:1,kitCost:17});
+  assert.equal(needsShop(items,memory,room),false);
+  observeMarket(memory,"confirmed",{key,at:500,kind:"buy"});
+  assert.equal(needsShop(items,memory,room),true);
+  assert.equal(outOfKits(room,items,memory),true);
+  assert.equal(choose(key).supplier,true);
+  assert.equal(choose("shop:31224:403,1756").priority,0);
+  const host={TryGetPackRoom:()=>room,TryGetVendorProfile:()=>null,
+    TryGetVendorState:()=>({vendorGuid:32,sellMultiplier:1,items:[{itemGuid:7,wcid:628,value:18,stackSize:1}]})};
+  assert.equal(shopOrder(host,32,items,memory),null);
+  coins.stackSize=66;
+  assert.equal(needsShop(items,memory,room),false);
+  coins.stackSize=76;
+  memory.noKits={31224:{name:"Healer",at:800}};
+  assert.equal(needsShop(items,memory,room),false);
+  delete memory.noKits;
+  memory.elapsed+=21600000;
+  assert.equal(needsShop(items,memory,room),false);
+});
+
+test("after a measured health rest, only the first proven kit can use the emergency reserve",async()=>{
+  const {observeMarket,kitLimit,needsShop,shopOrder}=await import("../rynth/cybernetic/economy.js");
+  const m=freshMemory(1),key="shop:1387:2880635138";
+  m.level=20;
+  m.elapsed=100000;
+  m.quests.earlyExit=true;
+  const room={main:{free:2},freeItemSlots:2};
+  const items=[{wcid:273,stackSize:29}];
+  const stock={itemGuid:77,wcid:628,value:16,stackSize:1};
+  const host={TryGetPackRoom:()=>room,TryGetVendorProfile:()=>null,
+    TryGetVendorState:()=>({vendorGuid:9,sellMultiplier:1,items:[stock]})};
+  const buy=()=>shopOrder(host,9,items,m,null,key);
+  observeMarket(m,"shop-quote",{key,at:450,stock:10,kitCost:16});
+  observeMarket(m,"confirmed",{key,at:500,kind:"buy",spent:16});
+  assert.equal(buy(),null);
+  m.healthRestStudy={lying:{n:1}};
+  assert.equal(kitLimit(m,items,key),16);
+  assert.equal(needsShop(items,m,room),true);
+  assert.equal(buy().kind,"buy");
+  assert.equal(shopOrder(host,9,items,m,null,key+"1"),null);
+  stock.value=17;
+  observeMarket(m,"shop-quote",{key,at:99000,stock:10,kitCost:17});
+  assert.equal(buy(),null);
+  stock.value=16;
+  items[0].stackSize=25;
+  assert.equal(buy(),null);
+  items[0].stackSize=29;
+  items.push({wcid:628});
+  assert.equal(buy(),null);
+  items.pop();
+  delete m.markets[key].bought;
+  delete m.markets[key].kitPaid;
+  m.resupply={key,until:90000,stall:{supplierKey:key,via:"placed",samples:2}};
+  assert.equal(buy().kind,"buy");
+  assert.equal(needsShop(items,m,room),true);
+  m.resupply.stall.samples=1;
+  assert.equal(buy(),null);
+  m.resupply.stall.samples=2;
+  m.elapsed+=600000;
+  assert.equal(buy(),null);
+});
+
 test("shop observations distinguish rejected spares from missing terms without recording item identities", async () => {
   const { shopOrder } = await import("../rynth/cybernetic/economy.js");
   const memory = freshMemory(2);
@@ -2452,10 +2786,48 @@ test("a specialist is a travel hypothesis, a quote can reverse it and a sale sti
   assert.equal(shopOrder(host, 18, items, memory), null);
   host.TryGetVendorProfile = vendorGuid => ({ vendorGuid, buyAcceptCategories: 8 });
   assert.equal(shopOrder(host, 18, items, memory).kind, "sell");
-  for (const [name, category] of [["Tailor",4], ["Armourer",2], ["Weaponsmith",1], ["Jeweler",8]]) {
+  for (const [name, category] of [["Tailor",4], ["Armourer",2], ["Weaponsmith",1], ["Jeweler",8], ["Gem Seller",8]]) {
     item.itemType = category;
     assert.equal(marketRoute({ name }, "shop:3:10", 60, room, memory, items).buyer, "title");
   }
+});
+
+test("a kitless traveller can seek a gem seller near home after blocked indoor visits",()=>{
+  const memory=freshMemory(78);
+  const home={objCellId:0xa9b40019,x:84,y:7.1,z:94,at:150000};
+  memory.quests.earlyExit=true;
+  const gem={...home,objCellId:0xa9b40000,x:125,y:32,name:"Novedion the Gem Seller",
+    wcid:9423,kind:"vendor",via:"placed"};
+  const key="shop:9423:1357,1441";
+  const field={...home,objCellId:0xabb90004};
+  const item={itemType:8,wcid:297,guid:519,value:77,stackSize:1,containerId:0};
+  const money={wcid:273,stackSize:13};
+  const items=[item,{...item,guid:514},money];
+  const room={main:{free:2},freeItemSlots:2};
+  const site={blocked:12,failedAt:120000};
+  Object.assign(memory,{level:20,elapsed:200000,loot:{519:297},returnPoint:home,
+    markets:{"shop:716:2847146263":site}});
+  const c={memory,now:memory.elapsed,kitUses:0,research:{outdoorBuyers:[gem]},
+    stats:{level:20,vitals:{1:{current:112,max:115},3:{current:162,max:165}}},
+    bot:{host:{RecallToLifestone(){},nearbyRangeM:60,TryGetPackRoomCached:()=>room},
+      combat:{underAttack:()=>false}}};
+  const ask=(live=[])=>buyerReturn(c,field,items,live);
+  assert.equal(ask(),key);
+  assert.equal(ask([{...field,kind:"creature"}]),undefined);
+  for(const [obj,attr,change] of [[gem,"via","generator"],[item,"attuned",true],[money,"stackSize",200],
+      [site,"blocked",2],[c,"kitUses",2],[c.bot.host,"nearbyRangeM",12],[memory,"saleAfter",250000],
+      [gem,"objCellId",0xa9b40117],[memory,"pending",{}],[home,"x",12]]){
+    const old=obj[attr];obj[attr]=change;
+    assert.equal(ask(),undefined,attr);
+    obj[attr]=old;
+  }
+  memory.markets[key]={blocked:0,quote:{at:199999,terms:{buyAcceptCategories:7,buyMultiplier:.5}}};
+  assert.equal(ask(),undefined);
+  delete memory.markets[key];
+  memory.saleVisit={key,until:memory.elapsed+120000};
+  const plan=goals({pose:home,atlas:[gem],live:[],items,room,memory,stats:c.stats,adaptive:true,
+    kitUses:0,autonomous:true});
+  assert.ok(plan.some(g=>g.kind==="shop" && g.key===key && g.buyer==="title"));
 });
 
 test("two remaining slots can be consolidated for a kit or payment without consuming a slot", async () => {
@@ -2468,6 +2840,8 @@ test("two remaining slots can be consolidated for a kit or payment without consu
   const items = [spare, { guid: 3, wcid: 273, stackSize: 100 }];
   assert.equal(roomForKit(items, m, room).pack, 99);
   assert.equal(roomForKit([...items, { wcid: 628 }], m, room), null);
+  assert.equal(roomForKit([...items, { wcid: 628 }], m, room, false, 2).pack,99);
+  assert.equal(roomForKit([...items, { wcid: 628 }], m, room, false, 6),null);
   assert.equal(roomForKit(items, m, { ...room, packs: [{ guid: 99, free: 0 }] }), null);
   assert.equal(roomForKit(items, m, { ...room, freeItemSlots: 1 }), null);
   items[1].stackSize = 10;
@@ -2614,6 +2988,16 @@ test("two entrances sharing a Sanamar outdoor cell are distinct attempts, with t
   assert.ok(Math.abs(west[0].x - 146.71) < .01 && west[1].x < west[2].x);
   memory.elapsed = 1800000;
   assert.deepEqual(route(graph, start, next()), north);
+  // A repeated failure can defer the trip for a full hour. Keep the
+  // alternate useful when the character finally returns to town.
+  memory.markets = { [first.key]: { blocked: 10, failedAt: 0 } };
+  memory.elapsed = 3900000;
+  assert.deepEqual(route(graph, start, next()), west);
+  host.TryGetObjectBoolProperty = () => false;
+  host.TryGetObjectState = id => id === 11 ? 0x1000c : 0x10008;
+  assert.equal(route(observed(),start,next())[1].passage.guid,11);
+  memory.elapsed = 10800000;
+  assert.deepEqual(route(graph, start, next()), north);
   // Last observed outside near the north door, now on the inside of
   // the failed west door. Never replace the selected exit during follow.
   memory.quests.earlyExit = true;
@@ -2624,6 +3008,8 @@ test("two entrances sharing a Sanamar outdoor cell are distinct attempts, with t
   assert.equal(out.y, north[0].y);
   assert.deepEqual(route(graph, room, out).at(-1), north[0]);
   memory.blockedExit = { ...out, at: memory.elapsed };
+  memory.cooldown[out.key] = memory.elapsed + 30000;
+  assert.notEqual(out.key,leave().key);
   assert.deepEqual(route(graph, room, leave()).at(-1), west[0]);
 });
 
@@ -2657,6 +3043,28 @@ test("a recessed shop counter keeps a street-side stop inside normal use range",
     assert.equal(route(graph, street, { ...seller, ...change }), null);
   door.height = .7;
   assert.equal(route(graph, street, seller), null);
+});
+
+test("a thin window cell uses the street side of the sill for the vendor stop", () => {
+  const street = {objCellId:0xa9b30030,x:128,y:187.3,z:95.6};
+  const shop = {kind:"shop",objCellId:0xa9b40141,x:139.23,y:18.33,z:94};
+  const inner = {other:0xa9b4014f,at:{x:32587.4,y:34578.9,z:95.6},normal:{x:0,y:1,z:0},bottom:94.85,height:1.5};
+  const back = {...inner,other:shop.objCellId,normal:{x:0,y:-1,z:0}};
+  const outer = {...inner,other:0xa9b4ffff,at:{...inner.at,y:34579.5}};
+  const graph = new Map([
+    [shop.objCellId,{neighbors:[inner.other],floorZMin:94,doors:[inner],exits:[]}],
+    [inner.other,{neighbors:[shop.objCellId],floorZMin:94.85,doors:[back,outer],exits:[outer.other]}]
+  ]);
+  const [approach,post] = route(graph,street,shop);
+  assert.equal(approach.x,post.x);
+  assert.ok(post.counter && post.y > 19.9 && post.z === 94);
+  assert.ok(distance(shop,{...post,objCellId:post.lb}) + .6 < 2.7);
+  assert.equal(route(graph,street,{...shop,skipCounter:true}),null);
+  back.normal = inner.normal;
+  assert.equal(route(graph,street,shop),null);
+  back.normal = {x:0,y:-1,z:0};
+  outer.at.x += .25;
+  assert.equal(route(graph,street,shop),null);
 });
 
 test("an optional shop door waits for a close first attempt but retains a fallback after a stall", () => {
@@ -2862,7 +3270,142 @@ test("heavy loot pauses new searches until burden recovers and shifts XP to Stre
   ctx.observe();
   assert.equal(bot.loot.deferNewCorpses, false);
   assert.deepEqual(events, ["load-hold", "load-clear"]);
+  ctx.health = { load:{ percent:139 } };
+  let items = [{ guid:21, wcid:628 }];
+  host.TryGetPlayerInventory = () => items;
+  for (burden of [139,130,120]) {
+    ctx.observe();
+    assert.ok(bot.loot.deferNewCorpses);
+    assert.equal(memory.burdenHold,false);
+  }
+  burden = 119;
+  ctx.observe();
+  assert.equal(bot.loot.deferNewCorpses,false);
+  burden = 139;
+  items = [];
+  ctx.observe();
+  assert.equal(bot.loot.deferNewCorpses,false);
   ctx.detach();
+});
+
+test("an empty traveller can recall to a recent affordable purchase, never a guess or hostile departure", () => {
+  const memory = freshMemory(1), key = "shop:31224:403,1755";
+  memory.quests.earlyExit = true;
+  memory.returnPoint = {objCellId:0x32db0001,x:50,y:27,z:20,at:1000};
+  const pose = {objCellId:0x45db0001,x:7,y:80,z:30};
+  const room = {main:{free:2}}, coins = {wcid:273,stackSize:200}, kit = {wcid:628};
+  const stock = {bought:4000,quote:{kitCost:17},blocked:1};
+  const c = {now:5000,research:{},memory,stats:{vitals:{1:{current:97,max:100}}},
+    bot:{host:{RecallToLifestone(){},TryGetPackRoomCached:()=>room},combat:{underAttack:()=>false}}};
+  const pick = (live=[],items=[coins]) => supplyReturn(c,pose,items,live);
+  assert.equal(pick(),undefined);
+  memory.markets = {[key]:stock};
+  assert.equal(pick(),key);
+  assert.equal(pick([{...pose,kind:"creature"}]),undefined);
+  assert.equal(pick([],[coins,kit]),undefined);
+  for (const [obj,k,v] of [[coins,"stackSize",70],[stock.quote,"kitCost",170],[stock,"blocked",2],
+      [memory.returnPoint,"at",7000],[room.main,"free",1],[memory.cooldown,key,6000],
+      [c,"now",8000000],[c.bot.combat,"locked",1],[c,"atlas",[{...pose,kind:"vendor"}]]]) {
+    const old=obj[k];
+    obj[k]=v;
+    assert.equal(pick(),undefined,k);
+    obj[k]=old;
+  }
+});
+
+test("a depleted traveller can return from a quiet retreat to a personally affordable outdoor shop",()=>{
+  const memory=freshMemory(1),key="shop:31224:403,1755";
+  memory.quests.earlyExit=true;
+  memory.elapsed=5000000;
+  memory.returnPoint={objCellId:0x33d90008,x:5,y:186,z:52,at:5000};
+  memory.withdrawalOrigin={until:5200000};
+  const pose={objCellId:0x2be0003c,x:153,y:81,z:8};
+  const market={bought:55000,blocked:0,quote:{at:54000,kitCost:17}};
+  memory.markets={[key]:market};
+  const c={now:5000000,research:{},memory,stats:{level:26,vitals:{1:{current:65,max:138},3:{current:96,max:201}}},
+    bot:{host:{nearbyRangeM:60,RecallToLifestone(){},TryGetPackRoomCached:()=>({main:{free:2}})},
+      combat:{underAttack:()=>false}}};
+  const ask=(live=[])=>supplyReturn(c,pose,[{wcid:273,stackSize:76}],live);
+  assert.equal(ask(),key);
+  assert.equal(ask([{...pose,x:114,kind:"creature"}]),undefined);
+  for (const [o,k,v] of [[market,"blocked",1],[market.quote,"kitCost",27],[c.bot.host,"nearbyRangeM",28],
+    [c.stats.vitals[3],"current",86],[c.stats.vitals[1],"current",60],[memory,"withdrawalOrigin",null]]) {
+    const old=o[k];o[k]=v;assert.equal(ask(),undefined,k);o[k]=old;
+  }
+});
+
+test("a dry, empty trip can shorten a verified shop walk only with real savings and independent access",()=>{
+  const m=freshMemory(1),key="shop:20:2880635138";
+  const home={objCellId:0xa9b40010,x:92,y:100,z:60,at:2400000};
+  m.quests.earlyExit=true;
+  m.returnPoint=home;
+  m.metrics.lastXpMs=3600000;
+  const site={blocked:2,failedAt:100000,quote:{kitCost:16,at:50000}};
+  m.markets={[key]:site};
+  const shop={...home,objCellId:2880635138,wcid:20,supplierKey:key,corroborated:true,retry:true};
+  const c={now:4000000,memory:m,kitUses:0,atlas:[],research:{suppliers:[shop]},
+    bot:{host:{RecallToLifestone(){},TryGetPackRoomCached:()=>({main:{free:2}})},combat:{underAttack:()=>false}},
+    stats:{level:29,vitals:{1:{current:140,max:145},3:{current:180,max:200}}}};
+  const pose={...home,objCellId:0xa9af0010};
+  const ask=()=>supplyReturn(c,pose,[{wcid:273,stackSize:220}],[]);
+  assert.equal(ask(),key);
+  for(const [o,k,v] of [[m.metrics,"lastXpMs",3900000],[c.stats.vitals[1],"current",110],
+    [pose,"objCellId",0xaeb40010],[shop,"retry",false],[site,"blocked",3],
+    [site,"failedAt",600000],[m,"noKits",{20:{at:1900000}}]]) {
+    const old=o[k];o[k]=v;
+    assert.equal(ask(),undefined,k);
+    o[k]=old;
+  }
+});
+
+test("personal terms and independent access can outweigh an unreachable vendor spawn on a last kit", () => {
+  const memory=freshMemory(1), key="shop:1387:2880635138";
+  memory.quests.earlyExit=true;
+  memory.returnPoint={objCellId:0xa9b40010,x:100,y:110,z:20,at:1000};
+  memory.markets={[key]:{blocked:1,failedAt:2000,quote:{kitCost:16,at:1000}}};
+  const vendor={...memory.returnPoint,objCellId:2880635138,wcid:1387,corroborated:true,supplierKey:key};
+  const pose={...memory.returnPoint,objCellId:0x9eb40010};
+  const local={...pose,objCellId:0x9fb40010,via:"generator",wcid:410,kind:"vendor",name:"Shopkeeper"};
+  const coins={wcid:273,stackSize:231};
+  const c={now:950000,research:{suppliers:[vendor]},atlas:[local],memory,kitUses:2,
+    stats:{vitals:{1:{current:139,max:148},3:{current:82,max:212}}},
+    bot:{host:{RecallToLifestone(){},TryGetPackRoomCached:()=>({main:{free:2}})},combat:{underAttack:()=>false}}};
+  const ask=(live=[])=>supplyReturn(c,pose,[coins,{wcid:628}],live);
+  assert.equal(ask(),key);
+  assert.equal(ask([{...local,...pose,x:140,guid:13}]),undefined);
+  for (const [o,k,v] of [[coins,"stackSize",199],[memory.markets[key],"blocked",2],[vendor,"corroborated",false],
+      [c,"kitUses",4],[memory,"noKits",{1387:{at:1100}}],[c.stats.vitals[3],"current",72]]) {
+    const old=o[k];
+    o[k]=v;
+    assert.equal(ask(),undefined,k);
+    o[k]=old;
+  }
+  Object.assign(local,pose,{via:"placed",x:160});
+  assert.equal(ask(),undefined);
+  memory.noKits={410:{name:local.name,at:930000}};
+  assert.equal(ask(),key);
+  const events=[],threats=[{...pose,kind:"creature"}];
+  c.emit=(type,e)=>events.push({type,...e});
+  c.stats.level=29;
+  c.stats.vitals[3].current=63;
+  const prepare=()=>prepareSupply(c,pose,[coins,{wcid:628}],threats);
+  assert.equal(ask(threats),undefined);
+  assert.ok(prepare());
+  const fatigue=fieldFatigue(c);
+  assert.equal(events.at(-1).type,"supply-clear");
+  assert.ok(fatigue.observe(pose,[]));
+  c.stats.vitals[3].current=80;
+  assert.ok(fatigue.observe(pose,threats));
+  assert.equal(ask(),undefined);
+  assert.equal(fatigue.observe(pose,[]),false);
+  assert.equal(ask(),key);
+  assert.equal(prepare(),false);
+  c.now+=301000;
+  assert.ok(prepare());
+  c.now+=60000;
+  assert.equal(fatigue.observe(pose,threats),false);
+  assert.equal(events.at(-1).reason,"timeout");
+  assert.equal(ask(threats),undefined);
 });
 
 function searchFixture(t) {
@@ -2891,11 +3434,13 @@ function searchFixture(t) {
   };
   const loot = f.loot = new RynthLootLoop(host, { log() {} });
   loot.reserveSlots = 2;
-  const watch = supplySearch({ bot: { host, loot }, memory, get now() { return memory.elapsed; },
+  const watch = supplySearch({ bot: { host, loot, get combat() { return f.combat; } }, memory, get research() { return f.research; },
+    get kitUses() { return f.kitUses; }, get stats() { return f.stats; },
+    get now() { return memory.elapsed; },
     emit(type, e) { assert.equal(type, "supply-search"); f.events.push(e); } });
   f.tick = (dt = 200) => {
     memory.elapsed += dt;
-    watch(f.here, f.hp, f.items);
+    watch(f.here, f.hp, f.items, f.live);
     loot.tick();
   };
   f.kill = () => { memory.metrics.kills++; f.tick(); };
@@ -2948,6 +3493,90 @@ test("reserve pickup skips treasure, keeps the payment slot and stops at one con
   assert.equal(f.moves.length, 1);
 });
 
+test("a kit takes the reserve slot ahead of coins even when the coins come first", t => {
+  const f=searchFixture(t);
+  f.contents=[93,91,92];
+  f.kill(); f.tick(); f.tick();
+  assert.deepEqual(f.moves,[[92,7]]);
+});
+
+test("a poor traveller can keep the last four charges and recover a verified second kit", t => {
+  const f=searchFixture(t);
+  f.memory.level=29;
+  f.hp.current=90;
+  f.items.push({guid:44,wcid:628});
+  f.contents=[93,91,92];
+  f.combat={locked:0,underAttack:()=>false};
+  f.stats={vitals:{3:{current:40,max:100}}};
+  f.kitUses=4;
+  for (const [obj,k,v] of [[f,"kitUses",undefined],[f,"kitUses",5],[f.combat,"locked",11],
+    [f.hp,"current",79],[f.stats.vitals[3],"current",34],[f.items[0],"stackSize",100]]) {
+    const old=obj[k];
+    obj[k]=v; f.kill();
+    assert.equal(f.loot.reservePickup,null,k);
+    obj[k]=old;
+  }
+  f.kill();
+  const probe=f.loot.reservePickup;
+  assert.equal(probe.accept(93),false);
+  f.items[1].guid=45;
+  assert.equal(probe.accept(92),false);
+  f.items[1].guid=44;
+  f.tick(); f.tick();
+  assert.deepEqual(f.moves,[[92,7]]);
+  f.items.push({guid:92,wcid:628});
+  f.room.freeItemSlots--;
+  f.tick(); f.tick(); f.tick();
+  assert.equal(f.events[0].topUp,true);
+  assert.equal(f.events[0].kit,true);
+  assert.equal(f.events[0].coins,0);
+});
+
+test("a remembered attacker alone can outlast a quiet pickup window", t => {
+  const f=searchFixture(t);
+  f.memory.level=29;
+  f.hp.current=90;
+  f.items.push({guid:44,wcid:628});
+  f.combat={locked:0,underAttack:()=>true};
+  f.stats={vitals:{3:{current:40,max:100}}};
+  f.kitUses=4;
+  f.kill();
+  f.tick(1200);
+  assert.equal(f.loot.reservePickup,null);
+  f.live=[{...f.here,kind:"creature"}];
+  f.tick();
+  assert.equal(f.loot.reservePickup,null);
+  f.live=[];
+  f.hp.current--;
+  f.tick();
+  assert.equal(f.loot.reservePickup,null);
+  f.kill(); f.tick(900);
+  assert.equal(f.loot.reservePickup,null);
+  f.tick(100);
+  assert.equal(f.loot.reservePickup.original,44);
+});
+
+test("repeatedly blocked markets permit one extra quiet search under the same reserve rules", t => {
+  const f=searchFixture(t), m=f.memory;
+  const shop={blocked:2,failedAt:1000};
+  Object.assign(m,{level:18,elapsed:50000,prioritySearchAfter:49000,searchAfter:110000,markets:{shop}});
+  f.combat={locked:0,underAttack:()=>false};
+  f.items[0].stackSize=300;
+  f.items[0].maxStackSize=1000;
+  f.hp.current=85;
+  for (const [o,k,v] of [[shop,"blocked",1],[shop,"failedAt",-1800000],[f.combat,"locked",5],
+    [f.combat,"underAttack",()=>true],[m,"fatigue",{}],[f.hp,"current",75],
+    [m,"prioritySearchAfter",60000],[f.items[0],"stackSize",30]]) {
+    const old=o[k];o[k]=v;
+    f.kill();
+    assert.equal(f.loot.reservePickup,null,k);
+    o[k]=old;
+  }
+  f.kill();
+  assert.equal(f.loot.reservePickup?.stranded,true);
+  assert.equal(f.loot.reservePickup.early,true);
+});
+
 test("reserve pickup uses the existing kit definition and backs off after repeated misses", t => {
   const f = searchFixture(t);
   f.loot.host.TryGetObjectName = id => id === 91 ? "Superior Healing Kit" : "";
@@ -2971,6 +3600,37 @@ test("reserve pickup uses the existing kit definition and backs off after repeat
   f.tick();
   assert.equal(f.events[1].kit, true);
   assert.equal(f.events[1].wait, 45000);
+});
+
+test("a recent peer kill can shorten the empty-search wait only after 25 seconds", t => {
+  const f=searchFixture(t), m=f.memory;
+  f.research={creatureLevels:{7:8,8:20}};
+  m.level=28;
+  m.emptySearches=8;
+  f.contents=[];
+  f.kill();
+  f.tick();
+  f.tick(2000);
+  f.tick();
+  f.loot.looted.clear();
+  const again=(wcid,delay=0)=>{
+    m.prospects={recent:[{wcid,at:m.elapsed+200-delay}]};
+    f.kill();
+    return f.loot.reservePickup;
+  };
+  assert.equal(again(8),null);
+  f.tick(25000);
+  assert.equal(again(7),null);
+  assert.equal(again(8,3000),null);
+  f.hp.current=48;
+  assert.equal(again(8),null);
+  f.hp.current=58;
+  assert.equal(again(8).early,true);
+  f.tick();
+  f.tick(2000);
+  f.tick();
+  assert.equal(f.events[1].afterLevel,20);
+  assert.equal(again(8),null);
 });
 
 test("reserve pickup respects the profile, counts merged coins and waits before inspecting another corpse", t => {

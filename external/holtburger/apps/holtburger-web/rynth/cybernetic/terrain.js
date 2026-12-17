@@ -3,6 +3,7 @@
 // regardless of that diagonal. Sample its plane away from the seams.
 // Use the same up-normal threshold as the Rynth indoor router and DAT.
 import { isEnvCellId, worldX, worldY } from "../nav_frame.js";
+import { crossesSea } from "../../app/terrain_water.js";
 
 const FLOOR_Z = 0.66417414618662751;
 
@@ -43,10 +44,21 @@ export function crossesWall(x, y, dx, dy, walls) {
   return false;
 }
 
-export function fieldRoutes(options, pose, height, walls = [], shorter, skipped) {
-  if ((!height && !walls.length) || !pose?.objCellId || isEnvCellId(pose.objCellId)) return options;
+export function fieldRoutes(options, pose, height, walls = [], shorter, skipped, session) {
+  if ((!height && !walls.length && !session) || !pose?.objCellId || isEnvCellId(pose.objCellId)) return options;
   const steep = steepTerrain(height);
   const x = worldX(pose.objCellId, pose.x), y = worldY(pose.objCellId, pose.y);
+  if (session) {
+    // Do this before the slope fallback. No bridge can make the client
+    // walk into an entirely water block, even during a retreat.
+    const safe = options.filter(g => !["scout","hunt","revisit"].includes(g.kind) ||
+      !g.objCellId || isEnvCellId(g.objCellId) ||
+      !crossesSea(session,x,y,worldX(g.objCellId,g.x),worldY(g.objCellId,g.y)));
+    if (safe.length < options.length) {
+      if (skipped) skipped.water = options.length - safe.length;
+      options = safe;
+    }
+  }
   let wallsHit = 0;
   const open = (g, original) => {
     const dx = worldX(g.objCellId, g.x) - x, dy = worldY(g.objCellId, g.y) - y;

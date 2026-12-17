@@ -1,0 +1,517 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {itemMagicGuide,itemSheet,itemTraining,magicRank} from "../rynth/cybernetic/item_magic.js";
+import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
+import {freshMemory} from "../rynth/cybernetic/memory.js";
+import {magicInventory,magicMarket,magicNeeds,magicOrder} from "../rynth/cybernetic/magic_shop.js";
+import {missingAura,weaponMagic} from "../rynth/cybernetic/weapon_magic.js";
+import {starterSkills} from "../rynth/cybernetic/character.js";
+import {computeSkillBudget} from "../plugins/character-creation.js";
+
+test("only the adaptive default can exchange exactly eight Soldier credits in the retail catalog",()=>{
+  const table=JSON.parse(readFileSync(new URL("../data/skill-table.json",import.meta.url)));
+  const skills=table.skills.map(s=>({...s,skillId:s.skillIdInt,retired:false}));
+  const costs=id=>id===14 ? {trainedCost:0,specializedCost:2}:skills.find(s=>s.skillId===id);
+  const soldier={name:"Soldier",normalSkills:[47,21],primarySkills:[44,48,6,52]};
+  const plan=(magic,name="Soldier",c=costs)=>starterSkills(skills,{...soldier,name},c,52,magic);
+  const ordinary=plan(),magic={skill:32,cost:8},fresh=plan(magic);
+  assert.equal(computeSkillBudget(fresh,costs,52).spent,52);
+  assert.deepEqual([32,47,52,44,48,6,21].map(i=>fresh[i].class),[2,1,2,3,3,3,2]);
+  assert.deepEqual(plan({...magic,cost:7}),ordinary);
+  assert.deepEqual(plan(magic,"Other"),ordinary);
+  assert.deepEqual(plan(magic,"Soldier",id=>id===32 ? {...costs(32),trainedCost:9}:costs(id)),ordinary);
+});
+
+const ladders=JSON.parse(readFileSync(new URL("../rynth/spell_ladders.json",import.meta.url)));
+const claims=[
+  ["skill","Item Enchantment","train_cost","8"],
+  ["skill","Item Enchantment","formula","(Focus + Self) / 4"],
+  ["item","Foci of Artifice","school","Item magic"],
+  ["spell","Lifestone Tie","client_spell_id","2644"],
+  ["spell","Lifestone Recall","client_spell_id","1635"],
+  ["spell","Aura of Blood Drinker I","mana_cost","10"],
+  ["spell","Aura of Blood Drinker II","mana_cost","20"],
+  ["spell","Aura of Blood Drinker III","mana_cost","30"],
+  ...["Blood Drinker","Swift Killer","Defender","Heart Seeker"].map(n=>
+    ["spell","Aura of "+n+" I","target","self weapon aura"])
+].map(([kind,name,property,value])=>({kind,name,property,value,refs:["acc"]}));
+
+function fixture() {
+  const m=freshMemory(1);
+  m.quests.earlyExit=true;
+  const training=[],events=[];
+  const row={training:1,current:20,base:20,ranks:0,nextCost:55};
+  const host={snap:{},TryGetKnownSpells:()=>[35,49,1612,1613,1635],TryGetSkillCredits:()=>16,
+    TrainSkill:(id,cost)=>{training.push([id,cost]);return true;},releaseItemAction(){}};
+  const c={memory:m,variant:"adaptive",now:1040000,emit:(k,e)=>events.push([k,e]),
+    bot:{combat:{},host},research:{itemMagic:itemMagicGuide(claims,ladders)},
+    stats:{level:26,unspentXp:120,skills:{32:row},vitals:{5:{current:100}}}};
+  const items=[{validLocations:0x1000000,wcid:2472,guid:17}];
+  const sheet=()=>c.magic=itemSheet(c,items);
+  return {m,c,items,host,row,training,events,sheet};
+}
+
+test("training uses only the ACC training cost and verifies both live sheet changes",()=>{
+  const {m,c,host,row,training,events,sheet,items}=fixture();
+  assert.equal(c.research.itemMagic.auras.length,4);
+  assert.equal(itemMagicGuide([...claims,{...claims[0],value:"16"}],ladders),undefined);
+  assert.equal(itemMagicGuide(claims.slice(1),ladders),undefined);
+  const order=itemTraining(c,sheet());
+  assert.equal(order.cost,8);
+  const tx=transactions(c);
+  host.TryGetSkillCredits=()=>7;
+  assert.equal(itemTraining(c,sheet()),undefined);
+  assert.equal(tx.issue(order),false);
+  host.TryGetSkillCredits=()=>16;
+  assert.equal(tx.issue(order),true);
+  assert.equal(tx.issue(order),false);
+  assert.deepEqual(training,[[32,8]]);
+  row.training=2;
+  assert.equal(confirmed(order,{stats:c.stats,host}),false);
+  host.TryGetSkillCredits=()=>8;
+  tx.reconcile({},items);
+  assert.ok(!m.pending);
+  assert.equal(events.at(-1)[0],"skill-trained");
+  assert.equal(itemTraining(c,sheet()),undefined);
+});
+
+test("trained spell tiers use the known book and the actual RynthSuite skill thresholds",()=>{
+  const {c,row,sheet,items}=fixture();
+  assert.equal(sheet().tier,0);
+  assert.equal(magicRank(c),undefined);
+  row.training=2;
+  assert.equal(sheet().tier,0);
+  assert.equal(magicRank(c).id,32);
+  for (const [value,tier,id] of [[35,1,35],[84,1,35],[85,2,1612],[135,3,1613],[435,8,1613]]) {
+    row.current=row.base=value;
+    const report=sheet();
+    assert.equal(report.tier,tier);
+    assert.equal(report.auras[0].spell.id,id);
+    assert.equal(report.auras.find(p=>p.family==="Defender").spell,undefined);
+    assert.equal(report.recall,true);
+    assert.equal(report.tie,false);
+  }
+  assert.equal(magicRank(c),undefined);
+  assert.equal(sheet().focus,false);
+  items.push({wcid:15269},{wcid:20631,stackSize:12});
+  assert.equal(sheet().focus,true);
+  assert.equal(sheet().tapers,12);
+});
+
+function market() {
+  const f=fixture(),{c,row,items,sheet}=f;
+  row.training=2;row.current=row.base=35;
+  c.kitUses=15;
+  const money={wcid:273,stackSize:1110};
+  items.push(money);
+  const room={main:{free:2},containers:{free:2},packs:[],freeItemSlots:2};
+  const goods=(wcid,name,itemType,value)=>({wcid,name,itemType,value,itemGuid:wcid+200,stackSize:1});
+  const vendor={vendorGuid:100,items:[goods(136,"Pack",512,65),goods(15269,"Foci of Artifice",128,500),
+    goods(691,"Lead Scarab",4096,10),goods(20631,"Prismatic Taper",4096,22)],sellMultiplier:1};
+  const key="shop:22:77";
+  const order=()=>{sheet();return magicOrder(c,vendor,items,room,key);};
+  return {...f,money,room,vendor,order,key};
+}
+
+test("a stocked merchant must actually sell the right items and leave money and room for healing",()=>{
+  const {c,m,items,money,vendor,room,key,order}=market();
+  assert.equal(order().wcid,136);
+  room.containers.free=1;
+  assert.equal(order().wcid,15269);
+  room.containers.free=0;
+  money.stackSize=52;
+  assert.equal(order(),undefined);
+  money.stackSize=1110;
+  items.push({wcid:15269,stackSize:1});
+  const buy=order();
+  assert.equal(buy.wcid,691);
+  assert.equal(buy.amount,4);
+  assert.equal(confirmed(buy,{items}),false);
+  money.stackSize-=buy.quoted;
+  const stack={wcid:691,stackSize:1};
+  items.push(stack);
+  assert.equal(confirmed(buy,{items}),false);
+  stack.stackSize=4;
+  assert.equal(confirmed(buy,{items}),true);
+  assert.equal(order().wcid,20631);
+  vendor.items[3].name="Used Taper";
+  assert.equal(order(),undefined);
+  const needs=magicNeeds(c,items,room);
+  assert.equal(magicMarket(m,needs,{name:"Archmage",kind:"vendor"},key,100),undefined);
+  assert.ok(magicMarket(m,needs,{name:"Archmage",kind:"vendor"},"untried",100));
+  assert.equal(magicMarket(m,needs,{name:"Archmage",kind:"creature"},"untried",100),undefined);
+});
+
+test("read only a matching scroll at the trained tier and confirm both loss and a new known spell",()=>{
+  const {c,host,items,room,sheet}=market();
+  sheet();
+  const scroll={guid:77,itemType:8192,name:"Aura of Defender Self",wcid:1880,stackSize:1};
+  assert.equal(magicInventory(c,[{...scroll,wcid:1599}],room),undefined);
+  assert.equal(magicInventory(c,[{...scroll,itemType:1}],room),undefined);
+  const order=magicInventory(c,[...items,scroll],room);
+  assert.equal(order.spell,1599);
+  assert.equal(confirmed(order,{items,host}),false);
+  host.TryGetKnownSpells=()=>[1599];
+  assert.equal(confirmed(order,{items:[...items,scroll],host}),false);
+  assert.equal(confirmed(order,{items,host}),true);
+  assert.equal(magicInventory(c,[scroll],room),undefined);
+});
+
+function ready() {
+  const f=market();
+  const {c,host,items,sheet,row}=f;
+  const main={guid:94,wcid:301,equipMask:0x100000};
+  row.current=row.base=85;
+  items[0].itemType=32768;
+  items.push(main,{wcid:15269},{wcid:691,stackSize:3},{wcid:20631,stackSize:6},{wcid:689,stackSize:2});
+  Object.assign(c.stats.vitals,{1:{max:110,current:110},3:{max:130,current:130}});
+  sheet();
+  c.bot.combat.underAttack=()=>false;
+  const casts=[],orders=[],registry=[];
+  Object.assign(host,{nearbyRangeM:80,TryGetSelfEnchantments:()=>registry,
+    TryGetPackRoomCached:()=>({main:{free:4}}),GetPlayerId:()=>101});
+  host.snap.combatMode=1;
+  c.bot.setBuffs=async ids=>{
+    c.bot.buffSpec=ids;
+    casts.push(ids);
+    c.bot.buff={status:{},setDesired(){},setSkillCap(fn){this.cap=fn;}};
+    return ids;
+  };
+  const tx={issue:order=>{orders.push(order);return true;}};
+  const buffs=weaponMagic(c,tx);
+  const pose={objCellId:0x12340001,x:15,y:20,z:7};
+  return {...f,buffs,main,casts,orders,pose,registry,tx};
+}
+
+test("weapon aura selection needs mana, components, a live registry and a usable known tier",()=>{
+  const {c,items,row,sheet}=ready();
+  const choose=()=>missingAura(c,items,[])?.id;
+  assert.equal(choose(),1612);
+  assert.equal(missingAura(c,items,null),undefined);
+  assert.equal(missingAura(c,items,[{family:154,spellId:1612,remainingS:300}]),undefined);
+  row.current=84;sheet();
+  assert.equal(choose(),35);
+  row.current=85;sheet();
+  c.magic.mana=10;
+  assert.equal(choose(),35);
+  c.magic.mana=9;
+  assert.equal(choose(),undefined);
+  sheet();
+  items.at(-1).stackSize=0;
+  assert.equal(choose(),35);
+  c.magic.focus=false;
+  assert.equal(choose(),undefined);
+  sheet();
+  c.magic.tapers=0;
+  assert.equal(choose(),undefined);
+});
+
+test("named spells above tier VI use Rynth ranks, DAT mana, the right scarab and four tapers",()=>{
+  const {c,host,row,sheet,items}=ready();
+  const dat={
+    spells:JSON.parse(readFileSync(new URL("../data/spells-catalog.json",import.meta.url))).spells,
+    components:JSON.parse(readFileSync(new URL("../data/spell-components.json",import.meta.url))).components
+  };
+  c.research.itemMagic=itemMagicGuide(claims,ladders,dat);
+  for (const a of c.research.itemMagic.auras)
+    assert.deepEqual(a.spells.map(p=>p.mana),[10,20,30,40,50,60,70,80]);
+  const stack=items.find(p=>p.wcid===20631);
+  const platinum={wcid:8897,stackSize:2};
+  items.push(platinum);
+  host.TryGetKnownSpells=()=>[2096,5183];
+  row.current=row.base=435;
+  const pick=()=>{sheet();return missingAura(c,items,[])?.id;};
+  stack.stackSize=3;
+  assert.equal(pick(),undefined);
+  stack.stackSize=4;
+  assert.equal(pick(),2096);
+  items.push({wcid:37155,stackSize:1});
+  assert.equal(pick(),5183);
+  c.stats.vitals[5].current=75;
+  assert.equal(pick(),2096);
+  row.current=334;
+  assert.equal(pick(),undefined);
+});
+
+test("a live aura receipt can fund practice to the next tier without a higher scroll in the book",()=>{
+  const {c,m,host,row,sheet}=ready();
+  host.TryGetKnownSpells=()=>[35];
+  row.current=row.base=35;
+  c.stats.level=7;
+  sheet();
+  assert.equal(magicRank(c),undefined);
+  m.auraAt=c.now;
+  assert.equal(magicRank(c).id,32);
+  m.practiceAfter=c.now+1000;
+  assert.equal(magicRank(c),undefined);
+  c.now+=1100;
+  row.current=row.base=85;
+  sheet();
+  assert.equal(magicRank(c),undefined);
+  c.stats.level=12;
+  assert.equal(magicRank(c).id,32);
+  c.kitUses=0;
+  assert.equal(magicRank(c),undefined);
+});
+
+test("small XP awards can fund a single practice rank without outranking health or holding a dry budget",()=>{
+  const {c,m,host,row,sheet}=ready();
+  host.TryGetKnownSpells=()=>[35];
+  row.current=row.base=38;
+  row.nextCost=960;
+  c.stats.level=12;
+  sheet();
+  m.auraAt=c.now-1;
+  m.metrics.lastXpMs=c.now;
+  c.health={pressure:.1,deficit:1};
+  m.lastXp=180000;
+  m.practiceXp=m.lastXp-8*row.nextCost+1;
+  c.stats.unspentXp=810;
+  assert.equal(magicRank(c),undefined);
+  m.lastXp++;
+  assert.deepEqual(magicRank(c),{saving:true,cost:960});
+  c.health.deficit=3;
+  assert.equal(magicRank(c),undefined);
+  c.health.deficit=0;
+  c.now+=45000;
+  assert.equal(magicRank(c),undefined);
+  m.metrics.lastXpMs=c.now;
+  c.stats.unspentXp=1000;
+  assert.equal(magicRank(c).id,32);
+  m.practiceXp=m.lastXp;
+  assert.equal(magicRank(c),undefined);
+});
+
+test("weakly supplied characters avoid distant magic errands and retry a surveyed shop only after its delay",()=>{
+  const {c,items,m,room,sheet,key}=market();
+  const vendor={kind:"vendor",name:"Apprentice Scrivener of Item and War Magic",via:"placed"};
+  sheet();
+  m.elapsed=1000000;
+  m.markets={[key]:{blocked:2,failedAt:m.elapsed-299999}};
+  const select=()=>magicMarket(m,magicNeeds(c,items,room),vendor,key,350);
+  assert.equal(select(),undefined);
+  m.elapsed++;
+  assert.ok(select()>0);
+  m.magicShopAfter=m.elapsed+1000;
+  assert.equal(select(),undefined);
+  m.elapsed+=1000;
+  c.kitUses=0;
+  assert.equal(select(),undefined);
+  c.kitUses=10;
+  m.markets[key].blocked=4;
+  assert.equal(select(),undefined);
+});
+
+test("the campaign uses RynthSuite only during a quiet weapon swap and waits for the live enchantment",async()=>{
+  for (const result of ["active","danger","refusal","reconnect"]) {
+    const {c,m,buffs,main,items,casts,orders,pose,registry,events,tx}=ready();
+    const threats=[{...pose,kind:"creature"}];
+    assert.equal(buffs.tick(pose,threats,items),false);
+    assert.equal(buffs.tick(pose,[],items),true);
+    assert.equal(orders[0].item,17);
+    main.equipMask=0;items[0].equipMask=0x1000000;
+    const action=result==="reconnect"?weaponMagic(c,tx):buffs;
+    if (result!=="reconnect") {
+      c.now+=500;
+      buffs.tick(pose,[],items);
+      await Promise.resolve();
+      assert.deepEqual(casts,[[1612]]);
+      assert.equal(c.bot.buff.cap(3),2);
+      buffs.observe(pose,[],items);
+      assert.equal(events.at(-1)[0],"aura-plan");
+      if (result==="active") registry.push({family:154,spellId:1612,remainingS:1764,casterGuid:101});
+      if (result==="refusal") c.bot.buff.status.blocked="components";
+      buffs.observe(pose,result==="danger"?threats:[],items);
+      assert.equal(events.at(-1)[0],"aura-result");
+      assert.equal(events.at(-1)[1].observed,result==="active"?1612:undefined);
+      assert.deepEqual(c.bot.buffSpec,[]);
+    }
+    assert.equal(action.restore(items),true);
+    assert.equal(orders.at(-1).item,94);
+    main.equipMask=0x100000;items[0].equipMask=0;
+    assert.equal(action.restore(items),false);
+    assert.ok(!m.magicSwap);
+    assert.equal(events.at(-1)[0],"aura-restore");
+  }
+});
+
+import { linkCandidate,linkedRecall,portalCandidate,portalRecall,recordHunt,passage,travelReady }
+  from "../rynth/cybernetic/recall_magic.js";
+
+function traveller() {
+  const f=ready(),{c,host,items,row,sheet,pose,m}=f;
+  const dat=JSON.parse(readFileSync(new URL("../data/spells-catalog.json",import.meta.url)));
+  const parts=JSON.parse(readFileSync(new URL("../data/spell-components.json",import.meta.url)));
+  const more=[
+    ["Primary Portal Tie","client_spell_id","47"],["Primary Portal Recall","client_spell_id","48"],
+    ["Secondary Portal Tie","effect","links caster to a targeted portal"],
+    ["Secondary Portal Recall","effect","transports caster to destination of portal last linked with Secondary Portal Tie"]
+  ].map(([name,property,value])=>({name,kind:"spell",property,value,refs:["acc"]}));
+  c.research.itemMagic=itemMagicGuide([...claims,...more],ladders,{spells:dat.spells,components:parts.components});
+  assert.deepEqual(c.research.itemMagic.travel,{primaryTie:47,primaryRecall:48,secondaryTie:2646,
+    secondaryRecall:2647,tie:2644,recall:1635});
+  const known=[47,48,2646,2647,2644,1635],sent=[],equip=[];
+  const gate={...pose,x:22,guid:87,wcid:1011,name:"Hunting ground",kind:"portal"};
+  const landing={...pose,objCellId:0x87650001};
+  const probe={...gate,mask:17,checked:true,min:18,max:30};
+  const stone={...pose,x:18,guid:89,wcid:509,name:"Life Stone"};
+  Object.assign(host,{TryGetKnownSpells:()=>known,TryGetObjectIntProperty:(id,k)=>({111:probe.mask,86:probe.min,87:probe.max}[k]),
+    TryGetObjectDescFlags:id=>id===89 ? 0x4000 : 0x40000,
+    TryGetSpellRecord:id=>({id,school:3,power:[47,2646].includes(id)?150:100,isSelfTargeted:[48,2647,1635].includes(id)}),
+    CastSpellAt:(id,s)=>!!sent.push([id,s]),CastSelf:s=>!!sent.push([s]),RecallToLifestone:()=>!!sent.push(["home"]),
+    SetWielded:(id,mask)=>!!equip.push([id,mask]),ChangeCombatMode:mode=>host.snap.combatMode=mode,tryClaimItemAction:()=>true});
+  c.pack=()=>({kitUses:10});
+  m.returnPoint={...pose,at:c.now-5000};
+  c.research.stones=[stone];
+  row.current=row.base=185;
+  items.push({wcid:686,stackSize:3});
+  sheet();
+  const trip={near:3,known:4,level:26,gain:15600,duration:180000,baseline:2300,safe:true};
+  const pass=()=>passage(c,gate,probe,landing);
+  const remember=(override={})=>recordHunt(c,pass(),{...trip,...override});
+  return {...f,tx:transactions(c),known,sent,equip,gate,landing,probe,stone,pass,remember};
+}
+
+test("life stone location, book, skill, surplus components and mana must all be real",()=>{
+  const {c,m,host,row,sheet,stone,pose,landing,known}=traveller();
+  const tie=()=>linkCandidate(c,pose,[stone]);
+  const back=()=>linkedRecall(c,landing,{kind:"recall",from:landing});
+  assert.equal(tie().spell,2644);
+  assert.equal(back(),undefined);
+  row.current=134;sheet();
+  assert.equal(tie(),undefined);
+  row.current=135;sheet();
+  assert.equal(tie().spell,2644);
+  c.magic.copper=1;
+  assert.equal(tie(),undefined);
+  m.magicLink={...stone,at:c.now};
+  assert.equal(back().spell,1635);
+  c.magic.mana=49;
+  assert.equal(back(),undefined);
+  sheet();
+  known.pop();
+  assert.equal(back(),undefined);
+  known.push(1635);
+  host.TryGetSpellRecord=()=>({id:1635,power:100,school:3,isSelfTargeted:false});
+  assert.equal(back(),undefined);
+});
+
+test("a link requires an explicit ACE magic message for the outstanding spell",()=>{
+  const {tx,c,m,items,pose,stone,sent}=traveller();
+  const order=linkCandidate(c,pose,[stone]);
+  tx.issue(order);
+  const text="You have successfully linked with the life stone.";
+  c.message(text,1);
+  c.message("You have successfully linked with the portal.",7);
+  tx.reconcile(pose,items);
+  assert.ok(!m.magicLink && m.pending);
+  c.message(text,7);
+  tx.reconcile(pose,items);
+  assert.equal(m.magicLink.wcid,509);
+  assert.equal(linkCandidate(c,pose,[stone]),undefined);
+  assert.deepEqual(sent,[[89,2644]]);
+});
+
+test("an interrupted Lifestone Recall can fall back to ordinary recall once, never after a teleport",()=>{
+  const {tx,c,m,items,stone,pose,landing,sent}=traveller();
+  m.magicLink={...stone,at:c.now};
+  tx.issue(linkedRecall(c,landing,{kind:"recall",key:"recall",from:landing}));
+  m.pending.refused=true;
+  tx.reconcile(landing,items);
+  c.now+=3000;
+  tx.reconcile(landing,items);
+  assert.deepEqual(sent,[[1635],["home"]]);
+  m.pending.destination=pose.objCellId;
+  tx.reconcile(pose,items);
+  assert.equal(m.metrics.recalls,1);
+  assert.equal(m.magicReturnAt,undefined);
+  c.now+=400000;
+  tx.issue(linkedRecall(c,landing,{kind:"recall",key:"recall",from:landing}));
+  m.pending.destination=0x77770001;
+  c.now+=21000;
+  tx.reconcile({...pose,objCellId:0x77770001},items);
+  assert.equal(m.metrics.recalls,1);
+  assert.ok(!m.magicLink);
+  assert.deepEqual(sent,[[1635],["home"],[1635]]);
+});
+
+test("portal eligibility requires a live bitmask and fresh personal successes at a viable level",()=>{
+  const {c,m,probe,pass,gate,remember,pose,row,sheet}=traveller();
+  const tie=()=>portalCandidate(c,pose,[gate],gate);
+  assert.equal(tie(),undefined);
+  for(const change of [{near:1},{near:2,known:5},{gain:500},{safe:false},{level:20}]){
+    remember(change);
+    assert.equal(tie(),undefined);
+  }
+  remember();
+  assert.equal(tie().slot,"primary");
+  for(const mask of [undefined,0,49,129|32,65,9]){
+    probe.mask=mask;
+    assert.equal(pass(),undefined);
+    assert.equal(tie(),undefined);
+  }
+  probe.mask=129;
+  probe.max=25;
+  assert.equal(tie(),undefined);
+  probe.max=30;
+  assert.equal(tie().spell,47);
+  row.current=184;sheet();
+  assert.equal(tie(),undefined);
+  assert.equal(travelReady(c,"primaryRecall"),48);
+  row.current=185;sheet();
+  m.portalLinks={primary:{wcid:88}};
+  assert.equal(tie().spell,2646);
+  c.now+=21600001;
+  assert.equal(tie(),undefined);
+});
+
+test("the two portal links are independent and a portal receipt never rebinds home",()=>{
+  const {c,m,tx,items,gate,pose,landing,remember,sent}=traveller();
+  const home=m.returnPoint;
+  m.portalLinks={primary:{wcid:88}};
+  remember();
+  tx.issue(portalCandidate(c,pose,[gate],gate));
+  c.message("You have successfully linked with the portal.",7);
+  tx.reconcile(pose,items);
+  assert.equal(m.portalLinks.primary.wcid,88);
+  assert.equal(m.portalLinks.secondary.wcid,gate.wcid);
+  assert.equal(portalCandidate(c,pose,[gate],gate),undefined);
+  const order=portalRecall(c,pose,gate);
+  assert.equal(order.spell,2647);
+  assert.equal(portalRecall(c,landing,gate),undefined);
+  tx.issue(order);
+  assert.equal(confirmed(m.pending,{pose:landing}),false);
+  m.pending.destination=landing.objCellId;
+  assert.equal(confirmed(m.pending,{pose:{...landing,x:70}}),false);
+  tx.reconcile(landing,items);
+  assert.equal(m.returnPoint,home);
+  assert.deepEqual(sent,[[87,2646],[2647]]);
+  remember({safe:false});
+  assert.equal(portalRecall(c,pose,gate),undefined);
+});
+
+test("a real travel job equips the wand, rechecks the target, waits for a receipt and restores melee",()=>{
+  const {c,m,main,items,tx,pose,landing,stone,sent,equip,host}=traveller();
+  const controller=weaponMagic(c,tx);
+  const order={kind:"recall",from:landing,key:"recall",returnTrip:34};
+  m.magicLink={...stone,at:c.now};
+  const tick=()=>{c.now+=500;controller.observe(landing,[],items);controller.tick(landing,[],items);};
+  let count=0;
+  assert.ok(controller.travel(landing,[],items,order,()=>count++));
+  tick();
+  assert.deepEqual(equip,[[17,0x1000000]]);
+  main.equipMask=0;items[0].equipMask=0x1000000;
+  tx.reconcile(landing,items);
+  tick();
+  assert.equal(host.snap.combatMode,8);
+  tick();
+  assert.deepEqual(sent,[[1635]]);
+  assert.equal(count,1);
+  m.pending.destination=pose.objCellId;
+  tx.reconcile(pose,items);
+  assert.equal(m.magicReturnAt,c.now);
+  tick();tick();tick();
+  assert.deepEqual(equip.at(-1),[94,0x100000]);
+  assert.equal(m.pending.restoring,true);
+});

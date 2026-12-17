@@ -6,7 +6,39 @@ import { solve } from "./planning.js";
 import { meets } from "./outfit.js";
 import { context } from "./experiment.js";
 
-function candidates(stats, memory, equipment) {
+// When Health is far behind, small affordable skill purchases can keep
+// the next vital rank out of reach indefinitely. Save for one observed
+// price only, and release the hold if earnings dry up or pressure passes.
+export function healthPriority(stats, m, review) {
+  const hp = stats.vitals?.[1], key = "vitals:1";
+  if (!(review?.deficit >= 3 && (review.pressure >= .7 || review.deficit >= .1 * review.expected)) ||
+      !m.quests.earlyExit || m.elapsed < m.creditAfter || m.cooldown[key] > m.elapsed ||
+      !Number.isInteger(hp?.ranks) || hp.ranks !== review.rank ||
+      !(hp.nextCost > 0 && Number.isSafeInteger(hp.nextCost) && stats.unspentXp > 0)) return;
+  if (hp.nextCost <= stats.unspentXp) return { key, group: "vitals", id: 1, before: hp.ranks, cost: hp.nextCost };
+  if (stats.unspentXp >= .8 * hp.nextCost && m.elapsed - m.metrics.lastXpMs < 60000)
+    return { saving: true, cost: hp.nextCost };
+}
+
+// A few Strength ranks can put a burdened starter back within travel
+// range. Don't drain a whole level into a heavy pack. A sale, a change
+// in buffs, or a new sheet price can release the hold on the next tick.
+export function travelPriority(stats,m,review) {
+  const load = review?.load, row = stats.attributes?.[1], key = "attributes:1";
+  const hp = stats.vitals?.[1];
+  if (!(load?.percent >= 160 && load.ranksToTravel >= 1 && load.ranksToTravel <= 3 &&
+      load.strength === row?.current && row.current >= row.base && Number.isInteger(row.ranks) &&
+      hp?.current >= .75 * hp.max && review.pressure < .7 && review.deficit < 3 &&
+      Number.isSafeInteger(row.nextCost) && row.nextCost > 0 && row.nextCost <= .02 * review.budget &&
+      stats.unspentXp > 0) || !m.quests.earlyExit || m.elapsed < m.creditAfter ||
+      m.cooldown[key] > m.elapsed || m.travelRaiseAfter > m.elapsed) return;
+  if (row.nextCost <= stats.unspentXp)
+    return { key, group:"attributes", id:1, before:row.ranks, cost:row.nextCost };
+  if (stats.unspentXp >= .5 * row.nextCost && m.elapsed - m.metrics.lastXpMs < 30000)
+    return { saving:true, cost:row.nextCost };
+}
+
+function candidates(stats, memory, equipment, assessment) {
   const roles = new Map();
   function offer(group, id, role, value) {
     const row = stats[group]?.[id], key = group + ":" + id;
@@ -23,13 +55,16 @@ function candidates(stats, memory, equipment) {
   if (shield && guard?.armor && shield.current < guard.armor * (shield.training === 3 ? 1 : 2))
     offer("skills", 48, "equipment", 1);
   offer("skills", 6, "survival", 4);
-  offer("vitals", 1, "survival", 2.5);
-  offer("attributes", 2, "survival", 1.8);
+  const gap = Math.min(1, (assessment?.deficit || 0) / 5);
+  const tired = Math.min(1,(assessment?.enduranceReview?.deficit || 0) / 5);
+  offer("vitals", 1, "survival", 2.5 + 7 * gap);
+  offer("attributes", 2, "survival", 1.8 + gap + 3 * tired);
   offer("attributes", 3, "mobility", .8);
-  offer("attributes", 1, "mobility", memory.burdenHold ? 4 : 1.5);
+  const load = assessment?.load;
+  offer("attributes", 1, "mobility", memory.burdenHold ? 4 : 1.5 + 3 * (1 - (load?.modifier ?? 1)));
   offer("attributes", 4, "progression", 1.5);
   offer("skills", 21, "resources", 1);
-  offer("vitals", 3, "resources", .35);
+  offer("vitals", 3, "resources", .35 + 4 * tired);
   if (held && stats.skills?.[52]?.current < stats.skills[held.skill]?.current)
     offer("skills", 52, "progression", .55);
   return [...roles.values()];
@@ -71,19 +106,22 @@ export function unlock(stats, memory, equipment) {
 export function development(c, lab, clothes) {
   const m = c.memory, choices = m.research.investments;
   let run;
-  function choose(items) {
+  function choose(items, urgent) {
     if (m.elapsed < m.creditAfter || !lab.drives || !m.quests.earlyExit) return;
     const gear = items.flatMap(i => {
       const p = clothes.known.get(i.guid);
       return p && p.name === i.name && p.wcid === i.wcid ?
         [{ ...p, equipped: !!i.equipMask, mask: i.equipMask || i.validLocations }] : [];
     });
-    const options = candidates(c.stats, m, gear);
+    const options = candidates(c.stats, m, gear, c.health);
     const prospect = unlock(c.stats, m, gear);
     if (prospect) options.push({ ...prospect, role: "equipment", score: 5 / prospect.order.cost });
     if (!options.length) return;
     const bestPrice = Math.max(...options.map(o => o.score));
     const ctx = context(lab.drives, m);
+    if (urgent) return { ...urgent, development: { role: urgent.group === "attributes" ? "mobility" : "survival",
+      ctx, healthDeficit: c.health.deficit, burden:c.health.load?.percent,
+      priority: true, alternatives: options.filter(o => o.order.key !== urgent.key).map(o => [o.role,o.order.key,o.score]) } };
     for (const o of options) {
       const s = choices[ctx + "/" + o.role];
       o.value = o.score / bestPrice + .5 * lab.drives[o.role] + .2 * (s?.value || 0)
@@ -92,6 +130,7 @@ export function development(c, lab, clothes) {
     options.sort((a, b) => b.value - a.value);
     const first = options[0];
     return { ...first.order, development: { role: first.role, ctx, wcid: first.wcid, steps: first.steps,
+      healthDeficit: c.health?.deficit, staminaDeficit: c.health?.enduranceReview?.deficit,
       alternatives: options.slice(1).map(o => [o.role, o.order.key, o.value]) } };
   }
   function sent(order) {
@@ -104,6 +143,7 @@ export function development(c, lab, clothes) {
     }
   }
   function confirmed(p) {
+    if (p.key === "attributes:1") m.travelRaiseAfter = c.now + 45000;
     if (run && p.development) {
       const role = p.development.role;
       run.costs[role] = (run.costs[role] || 0) + p.cost;

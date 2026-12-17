@@ -1,17 +1,189 @@
 // At the ordinary loot reserve, the character may already be standing
 // beside the next source of supplies. Inspect one accessible corpse
 // after a kill. Eligibility, ownership and pickup stay in the VT loop.
-import { isEnvCellId } from "../nav_frame.js";
-import { count, healingKit, reserveSlots } from "./economy.js";
+import { isEnvCellId, worldXY } from "../nav_frame.js";
+import { count, healingKit, lowKit, outOfKits, reserveSlots, kitLimit, marketRoute, surplus } from "./economy.js";
+import { staminaFraction } from "./provision.js";
+import { distance } from "./trail.js";
+import { tile } from "./planner.js";
+
+// The XP timer can expire halfway from a town landing to a supplier or
+// collector. Keep one moving errand, with the normal route, threat and
+// 120 s goal limits. A distant waypoint alone never earns an extension.
+export function movingErrand(c,pose,state) {
+  const {memory:m,goal:g,now}=c;
+  if (!g || !["replan","relocate"].includes(state) || !(g.start<=now && now-g.start<105000) ||
+      m.withdrawing || m.fatigue || m.danger?.until>now || m.recoveringSince!=null ||
+      !(c.stats.vitals[1]?.current>=.65*c.stats.vitals[1]?.max)) return;
+  const shop=g.kind==="shop" && !c.kitUses && g.supplier && g.key===m.resupply?.key &&
+    m.resupply.until>now && m.resupply.stall?.supplierKey===g.key && m.resupply.stall.samples>=2;
+  const give=g.kind==="give" && g.trade?.trophy && !m.submitted?.[g.quest] &&
+    m.trophies?.[g.trade.trophy]?.item===g.item && m.loot?.[g.item]===g.trade.trophy;
+  if (!shop && !give) return;
+  const remaining=distance(pose,g);
+  const previous=g.lastReviewMetres ?? g.distance;
+  if (!(remaining>=0 && remaining<=420 && previous-remaining>=24 &&
+      g.distance-remaining>=Math.max(24,(now-g.start)/1000))) return;
+  g.lastReviewMetres=remaining;
+  return {remaining,closed:g.distance-remaining,elapsedMs:now-g.start};
+}
+
+// A generated vendor in the atlas is a possibility. It cannot supply a
+// stranded character from 300 m away, especially after a failed approach.
+// Prefer an accessible local lead or a previously used supplier, and
+// honour more recent personal evidence about the goods on offer.
+function localAlternative(c,pose,p,coins) {
+  if (p.kind!=="vendor") return false;
+  const d=distance(p,pose);
+  if (!(d<480)) return false;
+  const key="shop:"+p.wcid+":"+tile(p);
+  const {memory:m,now}=c, site=m.markets?.[key];
+  const missing=m.noKits?.[p.wcid];
+  if (m.cooldown[key]>now || missing?.name===p.name && missing?.at<=now && now-missing.at<3600000)
+    return false;
+  const quote=site?.quote;
+  if (quote?.at<=now && now-quote.at<3600000 && !(quote.kitCost>0 && quote.kitCost<=coins-50))
+    return false;
+  if (d<=5 || p.guid && d<=60) return true;
+  if (site?.blocked) return false;
+  if (site?.bought<=now && now-site.bought<21600000 &&
+      quote?.kitCost>0 && quote.kitCost<=coins-50) return true;
+  return d<=180 && (p.guid || p.via!=="generator");
+}
+
+// An unexpected transfer can strand an empty pack kilometres from the
+// last known shop. Evaluate the shop and the departure independently.
+function supplierNearHome(c,pose,items,live,preparing) {
+  const { memory:m, now, stats, bot } = c;
+  const home = m.returnPoint, hp = stats.vitals[1];
+  const room=bot.host.TryGetPackRoomCached?.();
+  const coins=count(items,273);
+  const empty=outOfKits(room,items,m);
+  // After a retreat the field alarm can clear on stamina alone.
+  // With no kit, seek a *previously used* outdoor supplier from a
+  // quiet position instead of waiting for full health in the old camp.
+  const recovering=empty && !preparing && m.withdrawalOrigin?.until>now &&
+    stats.level>=10 && hp.current>=.45*hp.max && staminaFraction(stats)>=.45 &&
+    (bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0) &&
+    !live.some(p=>p.kind==="creature" && distance(p,pose)<=48);
+  const fit=staminaFraction(stats)>=(preparing ? .2:.35);
+  const last=room?.main?.free>=2 && lowKit(items,c.kitUses) && c.kitUses<=2 &&
+    coins>=200 && hp.current>=.85*hp.max && fit;
+  // A solvent traveller can spend ten minutes scouting empty hills
+  // just outside the merchant's walking radius. Only shorten the trip
+  // for a proven source when the return point is materially closer.
+  const dry=empty && coins>=200 && stats.level>=10 && hp.current>=.9*hp.max &&
+    staminaFraction(stats)>=.55 && now-m.metrics?.lastXpMs>=180000;
+  if (!c.research || !m.quests.earlyExit || m.assignment || m.withdrawing || m.fatigue ||
+      m.recallAfter > now || m.cooldown.recall > now || m.pending || !items.length ||
+      !pose?.objCellId || isEnvCellId(pose.objCellId) ||
+      !home?.objCellId || isEnvCellId(home.objCellId) || now-home.at > 7200000 ||
+      home.at > now || distance(home,pose) < (dry ? 720 : 1600) || !bot.host.RecallToLifestone ||
+      !(hp.current >= hp.max * .7 || recovering) || bot.combat.locked ||
+      !(empty || last) ||
+      [...(c.atlas || []),...live].some(p=>localAlternative(c,pose,p,coins))) return;
+  const [x,y] = worldXY(home.objCellId,home.x,home.y);
+  const short=distance(home,pose)<1600;
+  for (const [key,p] of Object.entries(m.markets || {})) {
+    const tile = /^shop:\d+:(\d+),(\d+)$/.exec(key);
+    if (p.blocked>=(tile ? 2 : 3) || m.cooldown[key]>now ||
+        !(p.quote?.kitCost>0 && p.quote.kitCost<=kitLimit(m,items,key))) continue;
+    if (hp.current<hp.max*.7 && (!tile || p.blocked!==0 ||
+        !(p.quote.at<=now && now-p.quote.at<21600000) || m.noKits?.[key.split(":")[1]]?.at>=p.quote.at)) continue;
+    if (!tile) {
+      const vendor=c.research.suppliers?.find(v=>v.supplierKey===key);
+      const proven=p.blocked===0 && p.bought<=now && now-p.bought<21600000;
+      const lead=vendor?.corroborated && coins>=200 &&
+        (p.blocked===0 || p.blocked===1 && now-p.failedAt>=900000 ||
+          empty && p.blocked===2 && vendor.retry && now-p.failedAt>=3600000);
+      if (vendor && (proven || lead) && fit && distance(home,vendor)<=460 &&
+          !(m.noKits?.[vendor.wcid]?.at>=p.quote.at) &&
+          (!short || distance(pose,vendor)-distance(home,vendor)>=300)) return key;
+      continue;
+    }
+    if (!(p.bought>=0 && p.bought<=now && now-p.bought<21600000)) continue;
+    const ax=+tile[1]*24+12,ay=+tile[2]*24+12,fromHome=Math.hypot(ax-x,ay-y);
+    const [px,py]=worldXY(pose.objCellId,pose.x,pose.y);
+    if (fromHome<=460 && (!short || Math.hypot(px-ax,py-ay)-fromHome>=300)) return key;
+  }
+}
+
+export function supplyReturn(c,pose,items,live) {
+  if (c.bot.combat.underAttack?.()!==false ||
+      live.some(p=>p.kind==="creature" && distance(pose,p)<30)) return;
+  return supplierNearHome(c,pose,items,live,false);
+}
+
+// A jewellery duplicate can pay for a kit, but shops selling kits
+// often exclude jewellery. Seek terms from a nearby outdoor specialist
+// after repeat failures at the indoor counter. Never assume a sale.
+export function buyerReturn(c,pose,items,live) {
+  const {memory:m,stats,now,bot}=c,home=m.returnPoint,hp=stats.vitals[1];
+  const buyers=c.research?.outdoorBuyers;
+  if (!buyers?.length || !m.quests.earlyExit || m.assignment || m.withdrawing || m.fatigue ||
+      m.pending || m.recoveringSince!=null || m.danger?.until>now || m.shopAfter>now ||
+      m.recallAfter>now || m.cooldown.recall>now || m.saleAfter>now ||
+      !pose?.objCellId || isEnvCellId(pose.objCellId) || !home?.objCellId || isEnvCellId(home.objCellId) ||
+      !(now>=home.at && now-home.at<7200000 && distance(home,pose)>420 &&
+        stats.level>=10 && hp.current>=.9*hp.max && staminaFraction(stats)>=.55 &&
+        c.kitUses===0 && count(items,273)<100) || items.some(healingKit) ||
+      !bot.host.RecallToLifestone || !(bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0) ||
+      bot.combat.locked || bot.combat.underAttack?.()!==false ||
+      !Array.isArray(live) || live.some(p=>p.kind==="creature" && distance(pose,p)<=48)) return;
+  const room=bot.host.TryGetPackRoomCached?.();
+  if (!(room?.main?.free>=1 && room.freeItemSlots>=1 && room.freeItemSlots<10) ||
+      !surplus(items,m).some(i=>i.itemType===8)) return;
+  const failed=Object.entries(m.markets || {}).some(([k,v])=>/^shop:\d+:\d+$/.test(k) &&
+    v.blocked>=3 && v.failedAt<=now && now-v.failedAt<7200000);
+  if (!failed) return;
+  for(const p of buyers) {
+    if(p.kind!=="vendor" || p.via!=="placed" || isEnvCellId(p.objCellId) ||
+        !(distance(home,p)<=100 && distance(pose,p)>360)) continue;
+    const key="shop:"+p.wcid+":"+tile(p);
+    if (m.markets[key]?.blocked || m.cooldown[key]>now) continue;
+    const market=marketRoute(p,key,distance(home,p),room,m,items);
+    if (market.priority && market.buyer) return key;
+  }
+}
+
+// A dense low-level field can prevent every safe recall while the
+// ordinary planner keeps picking another hunt. Try the same clearance
+// walk as an early stamina break. It issues no recall and reserves no
+// destination. Recheck the shop, pack and departure after the walk.
+export function prepareSupply(c,pose,items,live) {
+  const {now,memory:m,stats}=c;
+  const hp=stats.vitals[1],st=stats.vitals[3];
+  if (m.fatigue || m.supplyPrepareAfter>now || m.fatigueAfter>now || m.roaming?.departing ||
+      m.recoveringSince!=null || !(stats.level>=10 && hp.current>=.8*hp.max && staminaFraction(stats)>=.2) ||
+      !(c.kitUses<=2) || m.burdenHold || m.research?.pair ||
+      !(c.bot.combat.underAttack?.()===true || staminaFraction(stats)<.35 ||
+        live.some(p=>p.kind==="creature" && distance(pose,p)<30))) return false;
+  const supplier=supplierNearHome(c,pose,items,live,true);
+  if (!supplier) return false;
+  const target=Math.ceil(st.max*.35);
+  m.supplyPrepareAfter=now+300000;
+  m.fatigue={start:now,before:st.current,target,supplier};
+  c.emit("supply-clear",{key:supplier,stamina:st.current,target,metres:distance(m.returnPoint,pose)});
+  return true;
+}
 
 export function supplySearch(c) {
   const { bot: { host, loot }, emit, memory: m } = c;
-  let kills = m.metrics.kills, until = 0, probe;
-  return (pose, hp, items) => {
+  let kills = m.metrics.kills, until = 0, probe, opportunity, peak, hit;
+  return (pose, hp, items, live) => {
     const now = c.now;
     if (m.metrics.kills > kills) {
       kills = m.metrics.kills;
       until = now + 4000;
+      peak = hp?.current;
+      hit = false;
+      const receipt = m.prospects?.recent?.at(-1);
+      const level = receipt?.at === now && c.research?.creatureLevels?.[receipt.wcid];
+      // A run of empty low-tier corpses should not suppress a first
+      // look after a better encounter. The receipt permits a shorter
+      // wait, never a claim on a specific corpse or a wider pickup.
+      opportunity = m.level >= 10 && level >= m.level * 2/3 && level <= m.level * 1.2
+        ? level : undefined;
     }
     if (!loot || (!probe && now >= until)) return;
     if (probe?.started && loot.state === "SCAN") {
@@ -19,23 +191,42 @@ export function supplySearch(c) {
       // inventory event. Require both confirmation and the inventory delta.
       const received = probe.sent && loot.lootedCount > probe.before;
       const kit = !!received && probe.type !== 273 &&
+        (!probe.original || items.some(i=>i.guid===probe.original && healingKit(i))) &&
         items.some(i => i.guid === probe.item && i.wcid === probe.type && healingKit(i));
       const coins = received && probe.type === 273 && count(items, 273) - probe.coins === probe.amount
         ? probe.amount : 0;
       m.emptySearches = kit || coins ? 0 : Math.min(8, (m.emptySearches || 0) + 1);
       const wait = 45000 + Math.floor(m.emptySearches / 4) * 45000;
       emit("supply-search", { duration: now - probe.at, sent: !!probe.sent, kit, coins, wait,
+        afterLevel:probe.afterLevel, early:probe.early, stranded:probe.stranded, topUp:!!probe.original,
         sawKit: !!probe.sawKit, sawCoins: !!probe.sawCoins, cancelled: !!probe.cancelled });
       m.searchAfter = now + wait;
+      m.prioritySearchAfter = now + 25000;
       until = 0;
       loot.reservePickup = probe = null;
       return;
     }
     const room = host.TryGetPackRoomCached?.();
     const load = host.TryGetBurden?.();
+    // A poor traveller can get a few seconds of safe access to a kit
+    // and then spend the last charges far from the merchant. Keep the
+    // existing kit and the payment slot. Never use this exception on coins.
+    // The attacker list remembers a defeated opponent for ten seconds,
+    // longer than this four-second window. Check the fresh local scan
+    // and a full second of unchanged health before relying on it being gone.
+    if (hp?.current<peak) hit=true;
+    peak=Math.max(peak,hp?.current);
+    const attack=c.bot.combat?.underAttack?.();
+    const quiet=!hit && (attack===false || (attack===true && until-now<=3000 && hp?.current===peak &&
+      Array.isArray(live) && !live.some(p=>p.kind==="creature" && distance(pose,p)<30)));
+    const original = m.level>=10 && lowKit(items,c.kitUses) && c.kitUses<=4 &&
+      count(items,273)<100 && hp?.current>=.8*hp?.max && staminaFraction(c.stats)>=.35 &&
+      !m.fatigue && !c.bot.combat?.locked && quiet &&
+      items.find(healingKit).guid;
     const safe = m.quests.earlyExit && !isEnvCellId(pose.objCellId) && !m.pending &&
       !m.assignment && !m.withdrawing && !loot.deferNewCorpses && m.recoveringSince == null &&
-      hp?.max > 0 && hp.current >= hp.max * .4 && items.length && !items.some(healingKit) &&
+      hp?.max > 0 && hp.current >= hp.max * .4 && items.length && (original || !items.some(healingKit)) &&
+      (!probe?.original || probe.original===original) &&
       room?.freeItemSlots === reserveSlots && room.main?.free > 0 && Number.isFinite(load) && load < 150;
     if (probe) {
       // Finish confirmations in the normal loop. An interruption must
@@ -44,15 +235,30 @@ export function supplySearch(c) {
       if (!probe.started && (now >= until || !safe)) loot.reservePickup = probe = null;
       return;
     }
-    if (!safe || m.searchAfter > now || loot.state !== "SCAN" || loot.reservePickup) return;
+    const early = m.searchAfter > now;
+    if (!safe || loot.state !== "SCAN" || loot.reservePickup) return;
+    // Long runs of blocked shops can leave a solvent character without
+    // a single kit. Allow the shorter interval on a quiet, healthy kill
+    // too. Still inspect only one permitted corpse without moving.
+    const exposed=m.withdrawalOrigin?.until>now && !original && quiet && !hit &&
+      Array.isArray(live) && !live.some(p=>p.kind==="creature" && distance(pose,p)<30);
+    const stranded=early && !opportunity && m.level>=10 && !m.fatigue && !c.bot.combat?.locked &&
+      (exposed || hp.current>=.8*hp.max && c.bot.combat?.underAttack?.()===false &&
+      count(items,273)>=200 && Object.values(m.markets || {}).some(v=>
+        v.blocked>=2 && v.failedAt<=now && now-v.failedAt<1800000));
+    if (early && !((opportunity || stranded) && m.prioritySearchAfter <= now && hp.current >= .5*hp.max)) return;
     probe = loot.reservePickup = {
-      at: now, before: loot.lootedCount,
+      at: now, before: loot.lootedCount, afterLevel:opportunity, original, early:early || undefined, stranded:stranded || undefined,
       accept(id) {
         if (this.cancelled || this.sent) return false;
         const type = host.TryGetObjectWcid(id);
         if (type !== 273 && !healingKit({ wcid: type, name: host.TryGetObjectName?.(id) })) return false;
         const held = host.TryGetPlayerInventory();
-        if (!held.length || held.some(healingKit)) return false;
+        if (!held.length) return false;
+        if (this.original) {
+          if (type===273 || id===this.original || !lowKit(held,c.kitUses) ||
+              held.find(healingKit).guid!==this.original) return false;
+        } else if (held.some(healingKit)) return false;
         this.type = type;
         this.item = id;
         if (type !== 273) {
@@ -60,6 +266,10 @@ export function supplySearch(c) {
           return true;
         }
         this.sawCoins = true;
+        // The one-item allowance must not go on coins when a kit is
+        // already visible later in the same normal pickup queue.
+        if (loot.items?.some(other=>other!==id && healingKit({
+          wcid:host.TryGetObjectWcid(other),name:host.TryGetObjectName?.(other) }))) return false;
         const amount = host.TryGetObjectIntProperty?.(id, 12);
         this.amount = amount;
         this.coins = count(held, 273);

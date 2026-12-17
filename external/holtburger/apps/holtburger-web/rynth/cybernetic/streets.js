@@ -5,6 +5,7 @@ import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js
 import { steepTerrain, crossesWall } from "./terrain.js";
 import { doorWalls } from "./doors.js";
 import { MinHeap } from "../indoor_router.js";
+import { openSea, crossesSea } from "../../app/terrain_water.js";
 
 // Cut the triangle soup at torso height relative to the building origin.
 // Projecting all triangles would close archways with their own lintels.
@@ -67,21 +68,20 @@ export async function blockWalls(wasm, block) {
   return walls;
 }
 
-// Four metre grid, fitting the whole 49,152 m world in a row of 16,384.
-const step = 4, stride = 16384;
-const grid = x => Math.round(x / step);
+// The whole 49,152 m world fits in one row even on the fine grid.
+const stride = 65536;
 const key = (x, y) => x + stride * y;
-const xy = n => [(n % stride) * step, Math.floor(n / stride) * step];
 
-function obstacles(walls) {
+function obstacles(walls, grid, step) {
   const blocked = new Set();
+  const radius = step === 1 ? 1.35 : 3.2;
   for (const [[a, b], [c, d]] of walls) {
     const size = Math.max(1, Math.ceil(Math.hypot(c - a, d - b) / .5));
     for (let i = 0; i <= size; ++i) {
       const x = a + (c - a) * i / size, y = b + (d - b) * i / size;
       const u = grid(x), v = grid(y);
       for (let j = u - 1; j <= u + 1; j++) for (let k = v - 1; k <= v + 1; k++)
-        if ((j * step - x) ** 2 + (k * step - y) ** 2 < 3.2 ** 2) blocked.add(key(j, k));
+        if ((j * step - x) ** 2 + (k * step - y) ** 2 < radius ** 2) blocked.add(key(j, k));
     }
   }
   return blocked;
@@ -104,14 +104,62 @@ function bounds(pose, target) {
 
 // Never search beyond the rectangle of loaded landblocks. The outdoor
 // approach and the final few metres at the door are separate problems.
-export function streetPlan(walls, pose, target, terrain, doors) {
-  const { x, y, tx, ty, xs, ys } = bounds(pose, target);
-  const left = xs[0] * 48, right = (xs[1] + 1) * 48;
-  const bottom = ys[0] * 48, top = (ys[1] + 1) * 48;
-  if (right - left > 96 || top - bottom > 96) return null;
+// A synthetic intermediate step may land inside a building. In that
+// mode include the selected endpoint in the result so the caller can
+// verify arrival there and replan toward the unchanged destination.
+export function streetPlan(walls, pose, target, terrain, doors, intermediate = false, session, inward) {
+  const area = bounds(pose,target);
+  const { x, y, tx, ty, xs, ys } = area;
+  if (xs[1] - xs[0] > 1 || ys[1] - ys[0] > 1) return null;
+  const view = doorWalls(walls,doors);
+  const regular = gridRoute(4,area,view,pose,target,terrain,intermediate,session);
+  // A four-metre square can leave no way out of a doorway. For a
+  // nearby exact destination, try the same search at one-metre spacing
+  // before falling back to a motion preview. Never shift the entrance.
+  if (regular || intermediate || !walls.length) return regular;
+  if (Math.hypot(tx-x,ty-y)<=36) {
+    const close=gridRoute(1,area,view,pose,target,terrain,false,session);
+    if (close) return close;
+  }
+  // A narrow inset entrance can fall between coarse grid points. The
+  // fine search cannot see a distant gate in the perimeter wall. Use
+  // the real doorway normal to join the two searches on the street.
+  if (!inward?.doorway || !isEnvCellId(inward.lb) || Math.abs(inward.z-target.z)>1) return null;
+  const dx=tx-worldX(inward.lb,inward.x),dy=ty-worldY(inward.lb,inward.y),len=Math.hypot(dx,dy);
+  if (!(len>=.2 && len<=6)) return null;
+  for (const d of [3,6,9]) {
+    const wx=tx+dx*d/len,wy=ty+dy*d/len;
+    if (wx<xs[0]*192 || wx>=(xs[1]+1)*192 || wy<ys[0]*192 || wy>=(ys[1]+1)*192 ||
+        openSea(session,wx,wy) || steepTerrain(terrain)(wx,wy)) continue;
+    const height=terrain?.(wx,wy);
+    const start={...worldToOutdoorCell(wx,wy,Number.isFinite(height)?height:target.z),arriveM:.55};
+    const inner={...area,x:wx,y:wy}, point={...start,objCellId:start.lb};
+    // A frame narrower than two clearance radii can still admit the
+    // normal straight walking line. Never round away a solid crossing.
+    const near=gridRoute(1,inner,view,point,target,terrain,false,session) ??
+      (d<=4 && !crossesWall(wx,wy,tx-wx,ty-wy,view.solid) &&
+        gridRoute(4,inner,view,point,target,terrain,false,session));
+    if (!near) continue;
+    const far=gridRoute(4,{...area,tx:wx,ty:wy},view,pose,start,terrain,false,session);
+    if (far) return [...far,start,...near];
+  }
+  return null;
+}
+
+function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,session) {
+  const { x, y, tx, ty, xs, ys } = area;
+  const grid = x => Math.round(x / step);
+  const xy = n => [(n % stride) * step, Math.floor(n / stride) * step];
+  const fine = step === 1, margin = fine ? 14 : Infinity;
+  const left = Math.max(xs[0] * 192 / step,Math.min(x,tx)-margin);
+  const right = Math.min((xs[1]+1) * 192 / step,Math.max(x,tx)+margin);
+  const bottom = Math.max(ys[0] * 192 / step,Math.min(y,ty)-margin);
+  const top = Math.min((ys[1]+1) * 192 / step,Math.max(y,ty)+margin);
   const start = key(grid(x), grid(y)), end = key(grid(tx), grid(ty));
-  const { solid, gates } = doorWalls(walls,doors);
-  const blocked = obstacles(solid);
+  const blocked = obstacles(solid,grid,step);
+  // Removing endpoint clearance must never let a path pass through
+  // the wall inside the same rounded tile. Check the actual segment.
+  const exact = fine || blocked.has(start) || blocked.has(end);
   const toll = ([a,b],[c,d]) => {
     let cost = 0;
     for (const { door, lines } of gates.values())
@@ -121,13 +169,15 @@ export function streetPlan(walls, pose, target, terrain, doors) {
   // The actual start is occupied by us, and the tested street-side
   // waypoint can lie inside the clearance margin of the doorway.
   blocked.delete(start);
-  blocked.delete(end);
+  if (!intermediate) blocked.delete(end);
   const steep = steepTerrain(terrain);
   const obstructed = (i,j) => {
     const id = key(i,j);
-    return blocked.has(id) || (id !== start && id !== end && steep(i * step, j * step));
+    return blocked.has(id) || openSea(session,i * step,j * step) ||
+      (id !== start && (intermediate || id !== end) && steep(i * step, j * step));
   };
   function clear([a, b], [c, d]) {
+    if (crossesSea(session,a,b,c,d) || exact && crossesWall(a,b,c-a,d-b,solid)) return false;
     const n = Math.ceil(Math.hypot(c - a, d - b));
     let u = grid(a), v = grid(b);
     for (let i = 1; i <= n; i++) {
@@ -138,18 +188,30 @@ export function streetPlan(walls, pose, target, terrain, doors) {
     }
     return true;
   }
-  if (clear([x, y], [tx, ty]) && !toll([x,y],[tx,ty])) return [];
+  if (clear([x, y], [tx, ty]) && !toll([x,y],[tx,ty])) return intermediate ? [target] : [];
   if (start === end) return null;
   // A* over four-way movement with a Manhattan lower bound. String
   // pulling below recovers diagonal walks without cutting corners.
   const queue = new MinHeap(), prev = new Map([[start, null]]);
   const costs = new Map([[start,0]]), closed = new Set();
+  let alternative, best = Infinity;
   queue.push(start,0);
   while (queue.size) {
     const p = queue.pop();
     if (p === end) break;
     if (closed.has(p)) continue;
     closed.add(p);
+    if (intermediate) {
+      // Prefer staying close to the intended bearing, with a small
+      // travel penalty. A short dead end is no substitute for progress.
+      const [u,v] = xy(p), miss = Math.hypot(u - tx,v - ty);
+      const score = miss + costs.get(p) / 4;
+      if (miss <= 24 && miss < Math.hypot(x - tx,y - ty) / 2 && score < best) {
+        best = score;
+        alternative = p;
+      }
+      if (costs.get(p) > 144) continue;
+    }
     for (const q of [p + 1, p - 1, p + stride, p - stride]) {
       if (closed.has(q)) continue;
       const j = q % stride, k = Math.floor(q / stride);
@@ -162,9 +224,10 @@ export function streetPlan(walls, pose, target, terrain, doors) {
       queue.push(q, cost + step * (Math.abs(j - grid(tx)) + Math.abs(k - grid(ty))));
     }
   }
-  if (!prev.has(end)) return null;
-  const path = [[tx, ty]];
-  for (let p = prev.get(end); p !== start; p = prev.get(p)) path.push(xy(p));
+  const stop = prev.has(end) ? end : alternative;
+  if (stop == null) return null;
+  const path = [stop === end ? [tx, ty] : xy(stop)];
+  for (let p = prev.get(stop); p !== start; p = prev.get(p)) path.push(xy(p));
   path.push([x, y]);
   const legs = [];
   for (let i = path.length - 1; i > 0;) {
@@ -181,11 +244,44 @@ export function streetPlan(walls, pose, target, terrain, doors) {
       if (!j && k === n) break; // caller owns the final doorway leg
       const wx = a + k * dx / n, wy = b + k * dy / n;
       const z = terrain?.(wx, wy);
-      legs.push({ ...worldToOutdoorCell(wx, wy, Number.isFinite(z) ? z : pose.z), arriveM: 1.2 });
+      legs.push({ ...worldToOutdoorCell(wx, wy, Number.isFinite(z) ? z : pose.z), arriveM: fine ? .55 : 1.2 });
     }
     i = j;
   }
+  if (intermediate) {
+    const [a,b] = path[0], z = terrain?.(a,b);
+    legs.push(stop === end ? target :
+      { ...worldToOutdoorCell(a,b,Number.isFinite(z) ? z : pose.z), arriveM: target.arriveM });
+  }
   return legs;
+}
+
+// Walking through a portal transfers the character even without a
+// click. Treat the approach to an unrelated portal as a small obstacle
+// for this search only, leaving the scene's geometry unchanged.
+export function portalDetour(pose,leg,portals,walls,terrain,doors,session) {
+  if (!pose?.objCellId || !leg?.lb || isEnvCellId(pose.objCellId) || isEnvCellId(leg.lb)) return;
+  const x=worldX(pose.objCellId,pose.x), y=worldY(pose.objCellId,pose.y);
+  const dx=worldX(leg.lb,leg.x)-x, dy=worldY(leg.lb,leg.y)-y;
+  const length=Math.hypot(dx,dy);
+  if (!(length > 1)) return;
+  let obstacle;
+  const lines = [];
+  for (const p of portals) {
+    if (p.kind !== "portal" || isEnvCellId(p.objCellId)) continue;
+    const a=worldX(p.objCellId,p.x), b=worldY(p.objCellId,p.y);
+    const range = Math.hypot(a-x,b-y);
+    if (!(range <= 48) || Math.abs(p.z-pose.z) > 12) continue;
+    const along=((a-x)*dx + (b-y)*dy)/length;
+    if (along <= 0 && range <= 5) continue;
+    const step = Math.max(0,Math.min(along,length))/length;
+    if (Math.hypot(a-x-step*dx,b-y-step*dy) <= 3.5) obstacle = p;
+    const square = [[a-4,b-4],[a+4,b-4],[a+4,b+4],[a-4,b+4]];
+    for (let i=0;i<4;i++) lines.push([square[i],square[(i+1)%4]]);
+  }
+  if (!obstacle) return;
+  const path = streetPlan([...walls(),...lines],pose,leg,terrain,doors,false,session);
+  return { wcid:obstacle.wcid, via:path?.length ? path : null };
 }
 
 export function streetRouter() {
@@ -202,7 +298,7 @@ export function streetRouter() {
     while (cache.size > 9) cache.delete(cache.keys().next().value);
     return entry;
   }
-  function route(wasm, pose, target, now, terrain, doors) {
+  function route(wasm, pose, target, now, terrain, doors, intermediate, session, inward) {
     if (!wasm?.fetchBuildingPlacement || !wasm.fetch_landblock_objects ||
         isEnvCellId(pose.objCellId) || isEnvCellId(target.lb)) return null;
     const { x, y, tx, ty, xs, ys } = bounds(pose, target);
@@ -213,7 +309,7 @@ export function streetRouter() {
     const district = [...blocks].map(block => request(wasm, block, now));
     if (district.some(e => e.failed || !e.walls && now >= e.until)) return null;
     if (district.some(e => !e.walls)) return undefined;
-    return streetPlan(district.flatMap(e => e.walls), pose, target, terrain, doors);
+    return streetPlan(district.flatMap(e => e.walls), pose, target, terrain, doors, intermediate, session,inward);
   }
   // Read only resident wall segments for scouting. Warm the same cache
   // as a shop approach but never idle waiting for a building to load.

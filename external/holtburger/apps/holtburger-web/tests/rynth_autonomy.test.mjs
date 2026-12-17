@@ -12,16 +12,19 @@ import { development, unlock } from "../rynth/cybernetic/development.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
 import { headOrder, upgrade } from "../rynth/cybernetic/outfit.js";
 import { abandonOnWithdrawal, blockedScout, fieldRange, fieldStranded, observeRoaming, repeatedPull, retreatOptions,
-  roamOptions, turnScout } from "../rynth/cybernetic/roaming.js";
-import { steepTerrain, fieldRoutes } from "../rynth/cybernetic/terrain.js";
-import { streetPlan, streetRouter } from "../rynth/cybernetic/streets.js";
-import { shortScout, route } from "../rynth/cybernetic/planner.js";
-import { senseDoors, doorGraph, doorWalls, doorOnPath, crossedDoor } from "../rynth/cybernetic/doors.js";
+  roamOptions, saferHeading, newThreat, clearingDanger, turnScout, stalledWalk, stalledContact, tryHop,
+  elevatedStall, elevatedExit } from "../rynth/cybernetic/roaming.js";
+import { crossesWall, steepTerrain, fieldRoutes } from "../rynth/cybernetic/terrain.js";
+import { approachStep, detour, seaLeg, resumeApproach } from "../rynth/cybernetic/outdoor.js";
+import { rememberSeaBlock, openSea, crossesSea } from "../app/terrain_water.js";
+import { streetPlan, streetRouter, portalDetour } from "../rynth/cybernetic/streets.js";
+import { shortScout, route, goals } from "../rynth/cybernetic/planner.js";
+import { senseDoors, doorGraph, doorWalls, doorOnPath, crossedDoor, streetCrossing } from "../rynth/cybernetic/doors.js";
 import { worldX, worldY } from "../rynth/nav_frame.js";
 import { supportsAutonomy } from "../rynth/cybernetic/store.mjs";
-import { fieldRest, fieldWithdrawal, fieldFatigue } from "../rynth/cybernetic/recovery.js";
+import { fieldRest, fieldWithdrawal, fieldFatigue, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { choosePosture, postureStudy } from "../rynth/cybernetic/posture.js";
-import { evidence, replayProspects, destination, fieldStudy } from "../rynth/cybernetic/prospect.js";
+import { evidence, replayProspects, reconsiderInterrupted, destination, fieldStudy, challengePlan, encounterReview, productiveGroup, observeGrounds, pursuingPeer, travelRange } from "../rynth/cybernetic/prospect.js";
 
 const pose = { objCellId: 0xabcd0001, x: 6, y: 12, z: 4 };
 const stats = { level: 5, vitals: { 1: { current: 50, max: 50 } }, skills: {}, attributes: {} };
@@ -121,6 +124,51 @@ test("door state is live across a landblock seam and a delayed open never become
   assert.equal(mode(),"use");
 });
 
+test("only an earlier missed outdoor open permits a second approach from a usable, aligned position", () => {
+  const {host,m,leaf,legs,scan}=doorFixture();
+  m.elapsed=300000;
+  host.s={sweepSphereAgainstEntities:()=>({t:.44})};
+  host.CanUseObject=id=>id===leaf.guid;
+  const here={...pose,x:6.5};
+  const check=(from=here,doors=scan())=>doorOnPath(host,from,legs,doors,true);
+  assert.equal(check(),undefined);
+  m.places["door:46"]={at:5000,outcome:"unconfirmed",checkUntil:11500,streak:1};
+  assert.ok(check().door.fromStreet);
+  assert.equal(check(pose),undefined);
+  assert.equal(check({...here,objCellId:0xabcd0101}),undefined);
+  assert.equal(check(here,scan(leaf,{...leaf,guid:5,x:9.2})),undefined);
+  host.CanUseObject=()=>false;
+  assert.equal(check(),undefined);
+  host.CanUseObject=()=>true;
+  host.TryGetObjectBoolProperty=(id,k)=>k===2;
+  assert.equal(check().door.mode,"wait");
+  assert.equal(check().door.fromStreet,undefined);
+});
+
+test("only a confirmed street crossing teaches a reusable approach distance for the exact leaf", () => {
+  const {host,m,leaf,legs,scan}=doorFixture();
+  leaf.wcid=412;
+  m.elapsed=400000;
+  host.s={sweepSphereAgainstEntities:()=>({t:.4})};
+  host.CanUseObject=id=>id===leaf.guid;
+  const row=m.places["door:46"]={at:1500,outcome:"success",streak:0};
+  const use={guid:46,wcid:412,at:1000,pose,range:1.65,entrance:true,source:"physics",fromStreet:true};
+  const cross={guid:46,at:3099,duration:2099,confirmed:true,source:"physics"};
+  const check=(x=7.3)=>doorOnPath(host,{...pose,x},legs,scan(),true)?.door.fromStreet;
+  for(const change of [{confirmed:false},{guid:47},{duration:4599},{source:"portal"}]){
+    streetCrossing(m,use,{...cross,...change});
+    assert.equal(row.street,undefined);
+  }
+  streetCrossing(m,use,cross);
+  assert.equal(check(),true);
+  assert.equal(check(6.5),undefined);
+  leaf.wcid++;
+  assert.equal(check(),undefined);
+  leaf.wcid--;
+  m.elapsed+=21600000;
+  assert.equal(check(),undefined);
+});
+
 test("the registered GfxObj leaf can move independently of adjacent walls, instances and floors", () => {
   const { host, part, scan, x, y } = doorFixture();
   let freed = 0;
@@ -193,6 +241,175 @@ test("a server lock response retires only the pending use and does not retry it 
   assert.ok(m.places["door:46"].lockedUntil >= 30000);
 });
 
+test("a street walk detours around incidental portals, including before a shop", () => {
+  const from = {objCellId:0x33d90001,x:10,y:35,z:52};
+  const to = {lb:from.objCellId,x:68,y:35,z:52};
+  const portal = {...from,kind:"portal",wcid:24,x:32};
+  const bypass = p => portalDetour(from,to,[p],()=>[],()=>52,[]);
+  const result = bypass(portal);
+  assert.equal(result.wcid,24);
+  assert.ok(result.via.some(p=>Math.abs(p.y-from.y)>=4));
+  assert.equal(bypass({...portal,x:1}),undefined);
+  assert.equal(bypass({...portal,y:47}),undefined);
+  assert.equal(bypass({...portal,kind:"other"}),undefined);
+  assert.equal(bypass({...portal,objCellId:0x33d90100}),undefined);
+});
+
+test("a successful scout does not immediately walk the same ground backwards unless necessary", () => {
+  const from={objCellId:0x9eb40024,x:84,y:80};
+  const back={...from,x:36,kind:"scout",distance:48};
+  const next={...from,y:128,kind:"scout",distance:48};
+  const m={elapsed:100000,roaming:{recent:[{at:90000,xy:[158*192+38,180*192+80]}]}};
+  assert.equal(roamOptions([back,next],m,from)[0].diverted,"backtrack");
+  assert.equal(roamOptions([back],m,from)[0],back);
+  assert.equal(roamOptions([{...back,kind:"hunt",guid:1},next],m,from)[0].kind,"hunt");
+  m.elapsed+=60000;
+  assert.equal(roamOptions([back,next],m,from)[0],back);
+});
+
+test("scouting avoids higher-level groups on the segment, even across an outdoor cell boundary", () => {
+  const c={now:52000,memory:{seen:{}},stats:{level:28},research:{creatureLevels:{217:50,5:30}}};
+  const from={objCellId:0x9eb40039,x:184,y:23};
+  const threat={objCellId:0x9fb40009,x:24,y:23,kind:"creature",wcid:217};
+  const hunt={...threat,x:104,kind:"hunt"}, west={...from,x:136,kind:"scout"};
+  const options=[hunt,west];
+  const check = (live,choices=options) => saferHeading(c,from,live,choices);
+  assert.equal(check([threat])[0].avoidLevel,50);
+  assert.equal(check([threat])[0].x,136);
+  assert.equal(check([{...threat,wcid:5}]),options);
+  assert.equal(check([{...threat,objCellId:0x9fb40114}]),options);
+  assert.equal(check([{...threat,y:120}]),options);
+  assert.equal(check([threat],[west,hunt])[0],west);
+  assert.equal(check([threat],[{...hunt,quest:"start"},west])[0].kind,"hunt");
+  c.memory.seen.p={...threat,at:50000};
+  assert.equal(check([])[0].avoidLevel,50);
+  c.now+=50000;
+  assert.equal(check([]),options);
+  assert.equal(west.avoidLevel,undefined);
+});
+
+test("a restock walk pinned by a fight short of a shop can be replanned once without erasing a door failure",()=>{
+  const p={objCellId:0xabb3000d,x:35.26,y:113.97,z:61.88};
+  const door={...p,x:84,y:96,z:66};
+  const shop={...door,objCellId:0xabb30102,kind:"shop",restock:true,entrance:door,
+    distance:393,attempts:3,start:0,streetLock:{pose:p,at:58000}};
+  assert.ok(resumeApproach(shop,p,74442));
+  for (const change of [{triedEntrance:door},{resumed:true},{restock:false},{entrance:p},
+    {attempts:1},{distance:80},{streetLock:{pose:p,at:49000}},{streetLock:{pose:door,at:66000}}])
+    assert.equal(resumeApproach({...shop,...change},p,74442),false);
+  assert.equal(resumeApproach(shop,door,74442),false);
+});
+
+test("leaving an outgrown field reduces voluntary low pulls even between walks and preserves defence",()=>{
+  const memory=freshMemory(1);
+  memory.quests.earlyExit=true;
+  const recent=Array.from({length:6},(_,at)=>({at,gain:470,wcid:42}));
+  memory.prospects={recent};
+  const combat={underAttack:()=>false},stats={level:26,vitals:{1:{max:138,current:110},3:{max:200,current:150}}};
+  const c={now:100,memory,stats,bot:{combat},research:{creatureLevels:{42:8,43:30}}};
+  const p={...pose,x:14,guid:110,wcid:42,kind:"creature",name:"Mite",level:8};
+  assert.equal(travelRange(c,pose,[p],12),2.5);
+  assert.equal(travelRange(c,pose,[p],2),2);
+  for(const wcid of [43,45]) assert.equal(travelRange(c,pose,[p,{...p,wcid}],12),12);
+  const hunt=outgrown=>goals({pose,memory,live:[p],atlas:[],items:[],stats,adaptive:true,
+    autonomous:true,outgrown}).some(g=>g.kind==="hunt");
+  assert.ok(hunt(false));
+  assert.equal(hunt(true),false);
+  combat.locked=p.guid;
+  assert.equal(travelRange(c,pose,[p],12),12);
+  combat.locked=0;
+  combat.underAttack=()=>true;
+  assert.equal(travelRange(c,pose,[p],12),12);
+  combat.underAttack=()=>false;
+  recent.pop();
+  assert.equal(travelRange(c,pose,[p],12),12);
+});
+
+test("a converging group or a mixed swarm can cut off an exhausted traveller's escape",()=>{
+  const from={...pose,x:90,y:90},goal={...from,kind:"scout",x:138,conserve:true,start:1000};
+  const c={now:3000,memory:{seen:{}},stats:{level:26,vitals:{1:{current:130,max:138},3:{current:45,max:199}}},
+    research:{creatureLevels:{8:8,15:15,20:20}},bot:{combat:{}},goal};
+  const contacts=(points,wcid)=>points.map(([x,y],i)=>({...from,kind:"creature",guid:i+11,wcid,x:x+90,y:y+90}));
+  const separate=contacts([[22,0],[-8,24],[-8,-24]],15);
+  assert.equal(newThreat(c,from,separate),undefined);
+  c.now=4000;
+  assert.equal(newThreat(c,from,separate),separate[0]);
+  assert.equal(newThreat(c,from,separate.slice(0,2)),undefined);
+  const swarm=contacts([[30,0],[32,1],[35,0],[32,-2],[34,3]],8);
+  const away={...goal,x:42};
+  assert.equal(saferHeading(c,from,swarm,[goal,away])[0].avoidLevel,8);
+  assert.equal(newThreat(c,from,swarm),swarm[0]);
+  assert.equal(newThreat(c,from,swarm.slice(1)),undefined);
+  c.goal=away;
+  assert.equal(newThreat(c,from,swarm),undefined);
+  c.stats.vitals[3].current=180;
+  assert.equal(saferHeading(c,from,swarm,[goal,away])[0],goal);
+  c.memory.prospects={open:{challenge:true,target:25,remaining:900}};
+  assert.equal(saferHeading(c,from,swarm.slice(0,3),[goal,away])[0].avoidLevel,8);
+  assert.equal(saferHeading(c,from,swarm.slice(0,2),[goal,away])[0],goal);
+  c.memory.prospects.open.remaining=100;
+  assert.equal(saferHeading(c,from,swarm,[goal,away])[0],goal);
+});
+
+test("a live camp of weaker creatures changes the heading before stamina is exhausted", () => {
+  const hunt={...pose,kind:"hunt",x:96,distance:90}, away={...pose,kind:"scout",x:pose.x-48};
+  const stamina={current:80,max:199};
+  const c={now:100,memory:{seen:{}},stats:{level:26,vitals:{1:{current:130,max:138},3:stamina}},
+    research:{creatureLevels:{42:15,43:20}},bot:{combat:{}},goal:hunt};
+  const camp=Array.from({length:5},(_,i)=>({...pose,kind:"creature",wcid:43,x:44+i,guid:i+1}));
+  const group=camp.slice(0,3);
+  const pick=live=>saferHeading(c,pose,live,[hunt,away])[0].avoidLevel;
+  assert.equal(pick(group),undefined);
+  assert.equal(pick(camp),20);
+  stamina.current=55;
+  group[1].wcid=42;
+  assert.equal(newThreat(c,pose,group),group[0]);
+  assert.equal(pick(group),20);
+  assert.equal(pick([group[0],group[1],{...group[1]}]),undefined);
+  assert.equal(pick([group[0],group[1],{...group[2],z:pose.z+11}]),undefined);
+  c.memory.seen.last={...group[2],at:c.now};
+  assert.equal(pick(group.slice(0,2)),undefined);
+  c.bot.combat.locked=1;
+  assert.equal(newThreat(c,pose,group),undefined);
+});
+
+test("a distant vendor does not justify walking through a newly observed higher-level group", () => {
+  const shop={...pose,kind:"shop",x:116,distance:110}, safe={...pose,kind:"scout",y:60};
+  const c={now:100,memory:{seen:{}},stats:{level:28},research:{creatureLevels:{7978:50}},bot:{combat:{}},goal:shop};
+  const creature={...pose,kind:"creature",wcid:7978,x:46};
+  assert.equal(newThreat(c,pose,[creature]),creature);
+  assert.equal(saferHeading(c,pose,[creature],[shop,safe])[0].avoidLevel,50);
+  assert.equal(newThreat(c,pose,[{...creature,x:1}]),undefined);
+  for (const change of [{quest:"task"},{distance:4},{dungeon:12},{avoidLevel:50}]) {
+    c.goal={...shop,...change};
+    assert.equal(newThreat(c,pose,[creature]),undefined);
+  }
+  c.goal=shop;
+  c.bot.combat.locked=3;
+  assert.equal(newThreat(c,pose,[creature]),undefined);
+});
+
+test("a moving scout can finish clearing a stronger pursuer without a new close pull", () => {
+  const g={...pose,kind:"scout",start:0,y:60};
+  const c={now:0,goal:g,bot:{combat:{},router:{state:"WALK"}},stats:{level:18},research:{creatureLevels:{233:30}}};
+  const risk={...pose,y:2,kind:"creature",wcid:233};
+  assert.equal(clearingDanger(c,pose,[]),false);
+  assert.equal(clearingDanger(c,pose,[{...risk,y:38}]),false);
+  assert.equal(clearingDanger(c,pose,[risk]),true);
+  for(let i=1;i<=6;i++) {
+    c.now+=1000;
+    assert.equal(clearingDanger(c,{...pose,y:pose.y+6*i},[]),true);
+  }
+  c.now+=2100;
+  assert.equal(clearingDanger(c,pose,[]),false);
+  c.goal={...pose,kind:"scout",start:0,avoidLevel:30};
+  c.bot.combat.locked=4;
+  assert.equal(clearingDanger(c,pose,[]),false);
+  c.bot.combat.locked=0;
+  c.now=12500;
+  assert.equal(clearingDanger(c,pose,[]),false);
+});
+
 function rangeFixture() {
   const { c, memory: m, events } = fixture();
   c.stats = { vitals: { 1: { current: 50, max: 50 }, 3: { current: 35, max: 40 } } };
@@ -210,6 +427,416 @@ function rangeFixture() {
   const options = [{ ...pose, kind: "hunt", guid: 41, score: 80 }, leg(-42), leg(54)];
   return { c, m, study, s, target, events, options };
 }
+
+test("an active journey bends around a live lower group without reversing or avoiding its peers", () => {
+  for(const level of [8,15,20,undefined]) {
+    const {c,study,events}=rangeFixture();
+    c.stats.level=25;
+    c.research={creatureLevels:{8:8,44:20,99:level},regional:[]};
+    c.pack=()=>({kits:1,kitUses:6});
+    const walk={...pose,kind:"scout",distance:48};
+    const direct={...walk,x:pose.x+48},around={...walk,x:pose.x+34,y:pose.y+34};
+    const reverse={...walk,x:pose.x-48};
+    const threat={...pose,x:pose.x+25,kind:"creature",wcid:99,guid:21};
+    const first=study.steer([direct,around,reverse],pose,[threat])[0];
+    assert.ok(first.journey);
+    assert.equal(first.y,level===8?around.y:direct.y);
+    assert.equal(events.some(e=>e.type==="journey-detour"),level===8);
+    assert.equal(study.steer([direct,reverse],pose,[threat])[0].x,direct.x);
+  }
+});
+
+test("a promising distant field can be approached around a recent personal loss", () => {
+  for (const age of [600000,1800000]) {
+    const {c,m,study,s}=rangeFixture();
+    c.stats.level=25;
+    c.research={creatureLevels:{8:8,44:20},regional:[]};
+    c.pack=()=>({kits:1,kitUses:6});
+    evidence(s,"death",{at:m.elapsed-age,pose:{...pose,x:pose.x+130}});
+    const walk={...pose,kind:"scout",distance:48};
+    const direct={...walk,x:pose.x+48},around={...walk,x:pose.x+34,y:pose.y+34};
+    const first=study.steer([direct,around],pose)[0];
+    assert.ok(first.journey);
+    assert.equal(first.y,age<1800000?around.y:direct.y);
+  }
+});
+
+test("a good income on low tiers motivates a new area, with no credit for merely reaching it", () => {
+  const {c,m,study,s,target,options,events} = rangeFixture();
+  c.stats.level=25;
+  c.research = {creatureLevels:{8:8,44:20,55:60},regional:[]};
+  c.pack=()=>({kits:1,kitUses:6});
+  const review = encounterReview(c);
+  assert.equal(review.low,true);
+  assert.equal(review.mean,8);
+  assert.equal(review.near,0);
+  assert.equal(challengePlan(c,pose,review).target,20);
+  c.research.regional=[{...target,level:60,wcid:55}];
+  assert.equal(challengePlan(c,pose,review),undefined);
+  c.research.regional=[];
+  s.after = m.elapsed+100000;
+  const [leg] = study.steer(options,pose);
+  assert.ok(leg.journey);
+  assert.equal(events.at(-1).target,20);
+  m.elapsed+=100000;
+  study.observe(target);
+  const live = {...target,guid:1,kind:"hunt",wcid:44,level:20,distance:50};
+  assert.equal(study.steer([...options,live],target)[0],live);
+  m.elapsed+=91000;
+  study.observe(target);
+  assert.equal(events.at(-1).reason,"no-match");
+  assert.equal(events.at(-1).matched,0);
+  for (let i=0;i<12;i++)
+    evidence(s,"combat-yield",{gain:1200,at:m.elapsed,pose:target,wcid:44});
+  assert.equal(encounterReview(c).low,false);
+});
+
+test("a live peer survives a replan mid-approach only during a bounded productive walk", () => {
+  const {c,m}=rangeFixture();
+  c.stats.level=29;
+  c.research={creatureLevels:{233:30}};
+  c.pack=()=>({kitUses:3});
+  c.bot={combat:{locked:0}};
+  m.quests.earlyExit=true;
+  const p={...pose,guid:10,wcid:233,kind:"creature",x:pose.x+54};
+  const g=c.goal={...p,kind:"hunt",distance:60,start:c.now-1600};
+  const check=()=>pursuingPeer(c,pose,[p]);
+  assert.equal(check(),true);
+  for (const [obj,key,value] of [[c.bot.combat,"locked",11],[g,"guid",0],[p,"wcid",232],
+     [m,"withdrawing",true],[g,"distance",55],[g,"start",c.now-35000],
+     [c.stats.vitals[1],"current",35],[c.research.creatureLevels,"233",15]]) {
+    const old=obj[key];
+    obj[key]=value;
+    assert.equal(check(),false,key);
+    obj[key]=old;
+  }
+  assert.equal(pursuingPeer(c,pose,[]),false);
+});
+
+test("a moving creature leaves only one first sighting, even across multiple tiles", () => {
+  const {c,m,target}=rangeFixture();
+  c.stats.level=26;
+  c.research={creatureLevels:{8:8,50:20,51:50}};
+  c.pack=()=>({kits:1,kitUses:5});
+  c.facts=new Map([[50,{level:20,kind:"creature",name:"Ogre"}]]);
+  const review=encounterReview(c);
+  const pick=()=>challengePlan(c,pose,review);
+  const p={...target,guid:11,wcid:50,kind:"creature",name:"Ogre"};
+  for(let i=0;i<7;i++) {
+    m.elapsed+=1200;
+    const current={...p,x:p.x+24*i};
+    m.seen[i]={...current,at:c.now};
+    observeGrounds(c,[current]);
+  }
+  observeGrounds(c,[{...p,guid:12,name:"Other"}]);
+  assert.equal(c.fieldSightings.size,1);
+  assert.equal(c.fieldSightings.get(11).x,p.x);
+  assert.equal(pick(),undefined);
+  observeGrounds(c,[{...p,guid:12}]);
+  assert.equal(pick().samples,2);
+  assert.equal(pick().source,"local");
+  m.seen.hazard={...p,wcid:51,at:c.now};
+  assert.equal(pick(),undefined);
+  m.elapsed+=600001;
+  assert.equal(pick(),undefined);
+});
+
+test("a peer-rich neighbourhood beats a closer outlier, with separate evidence from real encounters", () => {
+  const {c,m,s,target}=rangeFixture();
+  c.stats.level=19;
+  const a={...target,wcid:51,level:20}, b={...a,objCellId:a.objCellId+0x2000000};
+  const extra=Array.from({length:8},(_,i)=>({ ...a,wcid:60+i }));
+  c.research={creatureLevels:{8:8,51:20},regional:[a,a,b,b],grounds:[]};
+  c.health={pressure:.1,deficit:0};
+  c.pack=()=>({kits:1,kitUses:6});
+  const pick=()=>challengePlan(c,pose,encounterReview(c));
+  const close=pick();
+  assert.equal(close.mix.total,0);
+  for (const p of extra) c.research.creatureLevels[p.wcid]=8;
+  c.research.grounds=extra;
+  assert.ok(pick().metres>close.metres);
+  c.research.grounds=extra.map(p=>({...p,wcid:60}));
+  assert.equal(pick().metres,close.metres);
+  assert.equal(pick().mix.total,1);
+  for (let i=0;i<3;i++) evidence(s,"combat-yield",{wcid:8,pose:a,at:m.elapsed,gain:1000});
+  assert.ok(pick().metres>close.metres);
+  for (let i=0;i<6;i++) evidence(s,"combat-yield",{wcid:51,pose:a,at:m.elapsed,gain:3640});
+  assert.equal(pick().metres,close.metres);
+  assert.equal(pick().mix.matches,18);
+});
+
+test("a new ACC peer group en route can replace an intermediate destination before arrival",()=>{
+  const {c,m,study,s,options,events}=rangeFixture();
+  c.stats.level=29;
+  c.research={creatureLevels:{8:8,44:20,55:30},regional:[]};
+  c.health={pressure:.1,deficit:0};
+  c.pack=()=>({kits:1,kitUses:10});
+  study.steer(options,pose);
+  assert.equal(s.open.target,20);
+  const next={...pose,objCellId:pose.objCellId-0x1000000,wcid:55,level:30};
+  c.research.regional=[next,{...next,x:next.x+4}];
+  m.elapsed+=44999;
+  study.observe({...pose,x:pose.x+50});
+  assert.equal(study.canUpgrade,false);
+  m.elapsed++;
+  c.bot={combat:{locked:17}};
+  study.observe(pose);
+  assert.ok(study.active);
+  c.bot.combat.locked=0;
+  study.observe(pose);
+  assert.equal(events.at(-2).enRoute,true);
+  assert.equal(events.at(-1).reason,"upgrade");
+  assert.equal(events.at(-1).wait,120000);
+  study.steer(options,pose);
+  assert.equal(s.open.target,30);
+});
+
+test("a profitable intermediate group yields to a new near-level lead without imposing its cooldown", () => {
+  const {c,m,study,s,target,options,events}=rangeFixture();
+  c.stats.level=25;
+  c.research={creatureLevels:{8:8,44:15,55:20},regional:[]};
+  c.pack=()=>({kits:1,kitUses:6});
+  study.steer(options,pose);
+  assert.equal(s.open.target,15);
+  m.elapsed+=100000;
+  study.observe(target);
+  for(let i=0;i<3;++i) {
+    m.elapsed+=5000;
+    evidence(s,"combat-yield",{at:m.elapsed,gain:2080,pose:target,wcid:44});
+    study.observe(target);
+  }
+  assert.equal(s.open.matched,3);
+  assert.equal(s.open.near,0);
+  const next={...target,objCellId:target.objCellId+0x1000000,wcid:55,level:20};
+  c.research.regional=[next,{...next,x:next.x+1}];
+  m.elapsed+=31000;
+  study.observe(target);
+  assert.equal(events.at(-1).reason,"upgrade");
+  assert.equal(events.at(-1).near,0);
+  assert.ok(s.intermediateAfter>m.elapsed && s.challengeAfter<=m.elapsed);
+  const legs=options.map(o=>({...o,objCellId:target.objCellId}));
+  study.steer(legs,target);
+  assert.equal(s.open.target,20);
+});
+
+test("one intermediate match cannot hold a recovered traveller for five minutes", () => {
+  const {c,m,study,s,target,options,events}=rangeFixture();
+  c.stats.level=29;
+  c.research={creatureLevels:{8:8,44:20,55:30},regional:[]};
+  c.health={pressure:.1,deficit:0};
+  c.pack=()=>({kits:1,kitUses:4});
+  study.steer(options,pose);
+  m.elapsed+=100000;
+  study.observe(target);
+  evidence(s,"combat-yield",{at:m.elapsed,gain:3640,pose:target,wcid:44});
+  const next={...target,objCellId:target.objCellId+0x2000000,wcid:55,level:30};
+  c.research.regional=[next,{...next,x:next.x+2}];
+  m.elapsed+=59000;
+  study.observe(target);
+  assert.equal(study.canUpgrade,false);
+  m.elapsed+=1000;
+  study.observe(target);
+  assert.equal(events.at(-1).reason,"upgrade");
+  assert.equal(events.at(-1).matched,1);
+  assert.equal(s.challengeAfter,m.elapsed);
+});
+
+test("a minority of matches still triggers a move, and stamina loss need not blacklist a productive area", () => {
+  for (const reason of ["fatigue","withdrawal"]) {
+    const {c,m,study,s,target,options,events}=rangeFixture();
+    c.stats.level=25;
+    c.research={creatureLevels:{8:8,44:20},regional:[]};
+    c.pack=()=>({kits:1,kitUses:10});
+    for(let i=0;i<4;i++)evidence(s,"combat-yield",{gain:2000,at:m.elapsed,pose,wcid:44});
+    // One third near level was previously enough to suppress a move.
+    s.recent=s.recent.slice(-12);
+    assert.equal(encounterReview(c).low,true);
+    study.steer(options,pose);
+    m.elapsed+=105000;
+    study.observe(target);
+    for(const place of [target,target,pose])
+      evidence(s,"combat-yield",{gain:2000,at:++m.elapsed,pose:place,wcid:44});
+    study.finish(reason);
+    assert.equal(events.at(-1).near,2);
+    assert.equal(events.at(-1).matched,2);
+    assert.equal(s.cooldowns.at(-1).until-m.elapsed,reason==="fatigue"?900000:7200000);
+  }
+});
+
+test("a witnessed fight on a peer approach buys at most 45 seconds without hiding elapsed travel",()=>{
+  for(const mode of ["arrive","stationary","gap","cap","deadline","weak","dry"]){
+    const {c,m,s,study,target,options,events}=rangeFixture();
+    c.stats.level=25;
+    c.research={creatureLevels:{8:8,44:20}};
+    c.pack=()=>({kits:1,kitUses:10});
+    assert.ok(study.steer(options,pose)[0].journey);
+    const part=mode==="stationary" ? pose : {...pose,x:115};
+    m.elapsed+=30000;
+    study.observe(part);
+    if(mode==="deadline") s.open.start-=518000;
+    if(mode==="weak") s.open.target=15;
+    if(mode==="dry") c.pack=()=>({kits:0,kitUses:0});
+    c.bot={combat:{locked:123}};
+    study.observe(part);
+    const steps=mode==="cap" ? 105:60;
+    for(let i=1;i<=steps;i++){
+      m.elapsed+=1000;
+      if(mode!=="gap" || i===steps) study.observe(part);
+    }
+    if(mode==="arrive"){
+      assert.equal(s.open.combatMs,45000);
+      c.bot.combat.locked=0;
+      m.elapsed+=1000;
+      study.observe(target);
+      assert.equal(events.at(-1).type,"journey-arrival");
+      assert.equal(events.at(-1).duration,91000);
+    } else {
+      assert.equal(events.at(-1).reason,"stalled",mode);
+      assert.ok((events.at(-1).combatMs || 0)<=45000);
+    }
+  }
+});
+
+test("a healthy traveller can resume a single brief rest without erasing the approach cost", () => {
+  for (const state of ["recovered","expired","tired","injured","repeat","motionless","late","arrived"]) {
+    const {c,m,s,study,target,options,events}=rangeFixture();
+    c.stats.level=25;
+    c.research={creatureLevels:{8:8,44:20}};
+    c.pack=()=>({kits:1,kitUses:10});
+    assert.ok(study.steer(options,pose)[0].journey);
+    const part = state==="motionless" ? pose : state==="arrived" ? target : {...pose,x:115};
+    m.elapsed+=30000;
+    study.observe(part);
+    if (state==="late") s.open.start-=555000;
+    m.fatigue={start:m.elapsed};
+    study.observe(part);
+    if (state!=="motionless" && state!=="arrived") {
+      assert.equal(events.at(-1).type,"journey-rest",state);
+      m.elapsed+=state==="expired" ? 111000 : 28000;
+      delete m.fatigue;
+      if (state==="tired") c.stats.vitals[3].current=6;
+      if (state==="injured") c.stats.vitals[1].current=36;
+      study.observe(part);
+      if (state==="repeat") {
+        m.fatigue={start:++m.elapsed};
+        study.observe(part);
+      }
+    }
+    if (state==="recovered") {
+      assert.equal(events.at(-1).type,"journey-resume");
+      m.elapsed+=59000;
+      study.observe(target);
+      assert.equal(events.at(-1).duration,117000);
+      study.finish("left");
+      assert.equal(events.at(-1).restMs,28000);
+    } else assert.equal(events.at(-1).reason,"fatigue",state);
+    assert.equal(s.open,undefined);
+  }
+});
+
+test("fatigue far from a peer site warrants one fresh approach and records the costly ground",()=>{
+  for(const repeat of [false,true]){
+    const {c,m,s,study,options,events}=rangeFixture();
+    c.stats.level=25;
+    c.research={creatureLevels:{8:8,44:20}};
+    c.pack=()=>({kits:1,kitUses:10});
+    study.steer(options,pose);
+    const run=s.open;
+    if (repeat) s.approaches=[{key:run.key,at:m.elapsed-200000}];
+    m.elapsed+=120000;
+    m.fatigue={start:m.elapsed};
+    const where={...pose,x:pose.x-340};
+    study.observe(where);
+    const end=events.at(-1);
+    assert.equal(end.reason,"fatigue");
+    assert.equal(end.wait,repeat ? 7200000 : 300000);
+    assert.equal(end.retry,!repeat);
+    assert.deepEqual(s.approaches.at(-1).here,end.stopped);
+    assert.notDeepEqual(end.stopped,run.center);
+    assert.equal(s.losses.length,0);
+  }
+});
+
+test("a town can sample a proven melee tier with no nearby third creature", () => {
+  const {c,m}=rangeFixture();
+  c.stats.level=19;
+  c.stats.vitals[1].current=c.stats.vitals[1].max;
+  c.stats.vitals[3].current=c.stats.vitals[3].max;
+  c.health={pressure:.1,deficit:1};
+  c.research={creatureLevels:{8:8,50:20,51:20}};
+  c.pack=()=>({kits:1,kitUses:9});
+  c.facts=new Map([50,51].map(id=>[id,{level:20,behavior:"Melee",difficulty:"Low"}]));
+  const a={...pose,x:pose.x+320,wcid:51,level:20,via:"placed"};
+  const sites=[a,{...a,x:a.x+8}];
+  const pick=()=>challengePlan(c,pose,encounterReview(c),sites,{});
+  m.yields={50:{n:2,sum:8000}};
+  assert.equal(pick(),undefined);
+  m.yields[50].n++;
+  assert.equal(pick().target,20);
+  c.facts.get(50).behavior="Caster";
+  assert.equal(pick(),undefined);
+  c.facts.get(50).behavior="Melee";
+  sites.push({...a,wcid:50,x:a.x+6});
+  assert.equal(pick(),undefined);
+});
+
+test("a dry spell with no kit permits only a nearby familiar group with a health reserve", () => {
+  const {c,m,s,study,options,events} = rangeFixture();
+  c.stats.level=28;
+  c.health={pressure:.2,deficit:1};
+  c.research={creatureLevels:{8:8,44:20,45:30}};
+  c.pack=()=>({kits:0,kitUses:0,free:2,mainFree:1,burdenPercent:92});
+  m.elapsed+=800000;
+  const review=encounterReview(c);
+  assert.ok(review.low);
+  const pick=()=>challengePlan(c,pose,review);
+  assert.equal(pick(),undefined);
+  m.yields={44:{n:1,sum:3000},45:{n:12,sum:61000}};
+  assert.equal(pick().short,true);
+  assert.equal(pick().target,20);
+  c.health.pressure=.5;
+  assert.equal(pick(),undefined);
+  c.health.pressure=.2;
+  m.metrics.lastXpMs=m.elapsed-1000;
+  assert.equal(pick(),undefined);
+  m.metrics.lastXpMs-=100000;
+  assert.ok(study.steer(options,pose)[0].journey);
+  c.stats.vitals[1].current=36;
+  study.observe(pose);
+  assert.equal(events.at(-1).reason,"withdrawal");
+  assert.equal(s.open,undefined);
+  m.elapsed+=1800000;
+  assert.equal(encounterReview(c),undefined);
+});
+
+test("a stranded character can revisit proven lower peers only at full strength", () => {
+  const {c,m,s,study,events,options}=rangeFixture();
+  c.stats.level=18;
+  c.health={pressure:.1,deficit:0,expected:51,enduranceReview:{expected:40},vitae:{multiplier:.99}};
+  c.research={creatureLevels:{8:8,44:15},regional:[]};
+  c.pack=()=>({kits:0,kitUses:0,free:2,mainFree:1,burdenPercent:141});
+  m.metrics.lastXpMs=m.elapsed-1000;
+  m.markets={shop:{blocked:2,failedAt:m.elapsed-90000}};
+  m.yields={44:{n:6,sum:12000}};
+  const group=Object.values(s.places).find(p=>p.prey[44]);
+  group.center[0]+=960;
+  const pick=()=>challengePlan(c,pose,encounterReview(c));
+  assert.equal(pick().target,15);
+  assert.equal(pick().short,true);
+  for(const [o,k,v] of [[m.yields[44],"n",5],[m.markets.shop,"blocked",1],[c.health,"expected",52],
+      [c.health,"pressure",.2],[c.health.vitae,"multiplier",.97],[c.health.enduranceReview,"expected",42],
+      [c.stats.vitals[3],"current",31],[c.stats.vitals[1],"current",48],
+      [c.research.creatureLevels,44,17],[s,"losses",[{here:[0,0],at:c.now-300000}]],
+      [c.research,"regional",[{...pose,x:pose.x+130,wcid:99,level:30}]]]) {
+    const old=o[k];o[k]=v;
+    assert.equal(pick(),undefined,k);
+    o[k]=old;
+  }
+  assert.ok(study.steer(options,pose)[0].journey);
+  c.stats.vitals[3].current=13;
+  study.observe(pose);
+  assert.equal(events.at(-1).reason,"fatigue");
+});
 
 test("journeys need repeated better yields, a healthy traveller and no recent loss or urgent job", () => {
   const { c, m, study, s, target, options } = rangeFixture();
@@ -230,6 +857,15 @@ test("journeys need repeated better yields, a healthy traveller and no recent lo
   assert.equal(destination(s,pose,m.elapsed),undefined);
   assert.equal(destination(s,target,m.elapsed),undefined);
   assert.equal(study.active,false);
+});
+
+test("a short reserve reassessment delays a long field experiment only until its deadline", () => {
+  const { m,study,options } = rangeFixture();
+  m.dungeons = { preparation:{ until:m.elapsed + 30000 } };
+  assert.equal(study.steer(options,pose),options);
+  assert.equal(study.active,false);
+  m.elapsed += 31000;
+  assert.ok(study.steer(options,pose)[0].journey);
 });
 
 test("a journey uses local legs, releases at arrival and charges travel against the preceding rate", () => {
@@ -319,6 +955,42 @@ test("a better encounter on the way can earn XP without broadening the lock radi
   assert.equal(study.steer([back, ...options, { ...forward, guid: undefined }],pose)[0].kind,"scout");
 });
 
+test("a verified restock remains available in transit without claiming a completed journey", () => {
+  const { study,options,events } = rangeFixture();
+  const supplier = {kind:"shop",restock:true,distance:230,priority:141};
+  const stocked = [...options,supplier];
+  assert.equal(study.steer(stocked,pose)[0],supplier);
+  assert.equal(study.active,false);
+  study.steer(options,pose);
+  assert.equal(study.travelling,true);
+  assert.equal(study.steer(stocked,pose)[0],supplier);
+  study.finish("resupply");
+  assert.equal(events.at(-1).better,false);
+  assert.equal(study.active,false);
+});
+
+test("a distant trade lead cannot stall a stocked journey before arrival", () => {
+  const { c,study,options,events,target } = rangeFixture();
+  const shop = {kind:"shop",key:"shop:88:1",buyer:"title",distance:159,priority:139};
+  const pack = {free:1,kitUses:10,burdenPercent:119};
+  c.pack = () => pack;
+  const first = (override={}) => study.steer([{...shop,...override},...options],pose)[0];
+  assert.equal(first().kind,"shop");
+  study.steer(options,pose);
+  assert.ok(first().journey);
+  assert.ok(first().journey);
+  assert.equal(events.filter(e=>e.type==="journey-defer-shop").length,1);
+  for (const override of [{distance:24},{buyer:"quote"},{supplier:true},{restock:true}])
+    assert.equal(first(override).kind,"shop");
+  for (const change of [{free:0},{kitUses:1},{burdenPercent:160}]) {
+    c.pack = () => ({...pack,...change});
+    assert.equal(first().kind,"shop");
+  }
+  c.pack = () => pack;
+  study.observe(target);
+  assert.equal(first().kind,"shop");
+});
+
 test("a journey cannot keep steering through a stall, withdrawal, death or client restart", () => {
   for (const reason of ["stalled","withdrawal","death","session"]) {
     const { c, m, study, options, events } = rangeFixture();
@@ -329,8 +1001,57 @@ test("a journey cannot keep steering through a stall, withdrawal, death or clien
     const current = reason === "session" ? fieldStudy(c) : study;
     current.observe(pose);
     assert.equal(events.at(-1).reason,reason);
+    assert.equal(events.at(-1).wait,reason==="session"?120000:7200000);
     assert.equal(current.active,false);
     assert.equal(m.prospects.open,undefined);
+  }
+});
+
+test("a near miss can be revisited at the position of subsequent peer wins unless danger followed",()=>{
+  for (const change of ["none","far","single","death","stale","low","other","weak","supplies","danger"]) {
+    const {c,m,s,target}=rangeFixture();
+    c.stats.level=25;
+    c.health={deficit:0,pressure:.1};
+    c.pack=()=>({kits:1,kitUses:change==="supplies"?3:6});
+    c.research={creatureLevels:{8:8,44:20,45:20,99:60}};
+    const place=Object.values(s.places).find(r=>r.prey[44]);
+    const event={at:m.elapsed-390000,wait:7200000,duration:101000,travelMs:101000,
+      reason:change==="other"?"withdrawal":"stalled",challenge:true,target:20,
+      key:place.center.map(x=>Math.floor(x/144)).join(","),remaining:187};
+    s.cooldowns=[{center:place.center,until:event.at+event.wait}];
+    reconsiderInterrupted(s,c.now,[{data:JSON.stringify(event)}],25);
+    assert.equal(s.cooldowns[0].until,event.at+event.wait);
+    if (change==="weak") c.stats.vitals[3].current=20;
+    if (change==="danger") c.fieldSightings=new Map([[1,{...target,wcid:99,at:c.now}]]);
+    if (change==="death") evidence(s,"death",{pose:{...target,x:target.x+170},at:c.now-60000});
+    for(let i=0;i<(change==="single"?1:2);i++)
+      s.recent.push({here:[place.center[0]+(change==="far"?128:0),place.center[1]],
+        at:event.at+(change==="stale"?-12000:12000)+30000*i,gain:1000,wcid:change==="low"?45:44});
+    assert.equal(challengePlan(c,pose,encounterReview(c))?.target,change==="none"?20:undefined,change);
+  }
+});
+
+test("only an exact unvisited restart shortens an old live cooldown",()=>{
+  const event={at:3600000,wait:7200000,duration:5100,travelMs:5100,reason:"session",key:"231,245"};
+  for (const change of [null,{key:"232,245"},{at:event.at+1},{travelMs:3000},
+      {fieldXp:0},{matched:0},{reason:"death"},{reason:"no-match"}]) {
+    const until=event.at+event.wait;
+    const s={cooldowns:[{center:[231*144+7,245*144+9],until}]};
+    reconsiderInterrupted(s,event.at+60000,[{data:JSON.stringify({...event,...change})}]);
+    assert.equal(s.cooldowns[0].until,change?until:event.at+120000);
+  }
+});
+
+test("replay distinguishes a single distant exhaustion from arrival, repeated failure and a low tier",()=>{
+  const event={at:3600000,wait:7200000,duration:399800,travelMs:399800,reason:"fatigue",
+    remaining:697,key:"216,252",challenge:true,target:30};
+  for(const change of [null,{matched:0},{remaining:135},{duration:450000},{target:20},
+      {retry:false},{reason:"death"},{travelMs:1100},{at:event.at+1},"twice"]) {
+    const s={cooldowns:[{center:[31108,36368],until:event.at+event.wait}]};
+    const events=change==="twice"?[event,{...event,at:event.at-500000}]:[{...event,...change}];
+    reconsiderInterrupted(s,event.at+60000,events.map(e=>({data:JSON.stringify(e)})),29);
+    assert.equal(s.cooldowns[0].until,event.at+(change?event.wait:300000));
+    assert.equal(s.approaches?.length||0,change?0:1);
   }
 });
 
@@ -381,6 +1102,7 @@ test("transfer is source-scoped, receipt-based and strips character state", t =>
   t.after(() => { world.close(); rmSync(root, { recursive: true }); });
   world.exec("CREATE TABLE source(sha256); INSERT INTO source VALUES('abc'); CREATE TABLE entity(wcid,name,kind); INSERT INTO entity VALUES(1,'Clerk','npc'),(2,'Rat','creature')");
   world.exec("CREATE TABLE placement(wcid,cell); INSERT INTO entity VALUES(3,'Store','vendor'); INSERT INTO placement VALUES(3,512)");
+  world.exec("CREATE TABLE dungeon(lb,name); INSERT INTO dungeon VALUES(99,'Vault'); INSERT INTO entity VALUES(4,'Vault','portal')");
   for (const id of ["current", "other", "wrong"]) {
     mkdirSync(join(root, id));
     const db = new DatabaseSync(join(root,id,"campaign.sqlite"));
@@ -393,6 +1115,16 @@ test("transfer is source-scoped, receipt-based and strips character state", t =>
     add("confirmed", { ...order, at: 100 });
     add("combat-yield", { wcid: 2, gain: 400, level: 30 });
     add("habitat", { wcid: 2, name: "Mouse", cell: 12 });
+    const refusal = { lb:99, wcid:4, at:120, code:0x474, reason:"quest-required" };
+    add("dungeon-gate",{lb:99,wcid:4,name:"Vault",min:25,level:23,at:100});
+    add("dungeon-refusal",{...refusal,lb:78});
+    add("dungeon-refusal",{...refusal,code:0x591});
+    add("dungeon-refusal",{...refusal,at:180101});
+    add("dungeon-refusal",refusal);
+    add("dungeon-refusal",refusal);
+    add("dungeon-gate",{lb:99,wcid:4,name:"Wrong",min:10});
+    add("dungeon-refusal",refusal);
+    add("dungeon-gate",{lb:99,wcid:4,min:30,max:20});
     add("issue",order);
     add("inventory", {name:"No",wcid:4,amount:1});
     add("session",{});
@@ -407,7 +1139,8 @@ test("transfer is source-scoped, receipt-based and strips character state", t =>
   }
   const evidence = collectEvidence(root,world,"current");
   assert.deepEqual(evidence.map(e => [e.predicate, e.value,e.samples]), [
-    ["offers", {name:"Key",wcid:100}, 1], ["awardedXp",true,1], ["blockedApproach",512,1]]);
+    ["offers", {name:"Key",wcid:100}, 1], ["awardedXp",true,1], ["admission",{min:25,max:275},1],
+    ["questGate",true,1], ["blockedApproach",512,1]]);
 });
 
 test("novel trophy requires correct live loot, qualified NPC and reward receipt", () => {
@@ -780,6 +1513,22 @@ test("withdraw earlier only on recent losses without kits, keeping active encoun
   }
 });
 
+test("the kitless starter clears a slow decline in both vitals before the emergency threshold", () => {
+  const {c}=fixture();
+  const stamina={current:53,max:150};
+  c.stats={level:18,vitals:{3:stamina}};
+  c.bot={combat:{}};
+  const w=fieldWithdrawal(c), hp={current:48,max:106};
+  assert.equal(w.observe(pose,hp,true,true),false);
+  stamina.current=49;
+  assert.equal(w.observe(pose,hp,true,false),false);
+  assert.equal(w.observe(pose,hp,true,true),true);
+  stamina.current=54;
+  assert.equal(w.observe(pose,hp,true,true),true);
+  stamina.current=68;
+  assert.equal(w.observe(pose,hp,true,true),false);
+});
+
 test("a kit at zero stamina cannot postpone withdrawal through a rapid health loss", () => {
   for (const stamina of [undefined, { current: 0 }, { current: 1, max: 60 }, { current: 0, max: 60 }]) {
     const { c, memory: m, events } = fixture();
@@ -813,6 +1562,26 @@ test("only a stationary damaging breadcrumb retreat can yield to local withdrawa
     assert.equal(cancelled, test === "stalled" ? 1 : 0, test);
     assert.equal(events.at(-1).type, cancelled ? "retreat-stall" : "retreat");
     assert.equal(w.clearing(), !!cancelled);
+  }
+});
+
+test("a blocked breadcrumb walk cannot hold the traveller under fire until stamina is gone",()=>{
+  for(const mode of ["pinned","moving","lock","quiet","recall","ordinary"]) {
+    const {c,memory:m,events}=fixture();
+    c.research={};
+    const calls=[];
+    c.bot={combat:{},kernel:{action:"Unwedge"},host:{StopCompletely(){calls.push("stop");}},
+      unwedge:{state:"RETREAT",cancel(){calls.push("cancel");return true;}}};
+    if (mode!=="ordinary") m.fatigue={start:c.now};
+    const w=fieldWithdrawal(c);
+    assert.equal(w.observe(pose,{current:90,max:110},true,false),false);
+    m.elapsed+=6200;
+    if (mode==="recall") c.bot.unwedge.state="RECALL";
+    if (mode==="lock") c.bot.combat.locked=1;
+    const here=mode==="moving"?{...pose,x:20}:pose;
+    assert.equal(w.observe(here,{current:mode==="quiet"?90:83,max:110},true,false),false);
+    assert.deepEqual(calls,mode==="pinned"?["cancel","stop"]:[],mode);
+    if (calls.length) assert.equal(events.at(-1).type,"fatigue-stall");
   }
 });
 
@@ -960,6 +1729,101 @@ test("field wall observations reuse the street cache and never wait for mesh dat
   assert.equal(route.nearby(wasm,p,300).length,1);
   route(wasm,p,{ lb:p.objCellId,x:110,y:85,z:4 },400);
   assert.equal(reads,1);
+});
+
+test("a sea wall turns a shoreline retreat inland without excluding wading or unknown land", () => {
+  const session = { getRenderSet(){} };
+  const here = { objCellId:0x36da0001,x:18.405,y:.004,z:-.895 };
+  const x = worldX(here.objCellId,here.x), y = worldY(here.objCellId,here.y);
+  const south = { objCellId:0x36d90008,x:18.405,y:144,z:0,kind:"scout",distance:48 };
+  const north = { ...south,objCellId:0x36da0003,y:48 };
+  const coast = new Uint8Array(81).fill(18);
+  coast[70] = 11;
+  rememberSeaBlock(session,0x36da0000,coast);
+  assert.equal(openSea(session,x,y),false);
+  const step = { ...south,lb:south.objCellId };
+  assert.equal(seaLeg(session,here,step),false);
+  rememberSeaBlock(session,0x36d90000,new Uint8Array(80).fill(20));
+  assert.equal(seaLeg(session,here,step),false);
+  rememberSeaBlock(session,0x36d90000,new Uint8Array(81).fill(20));
+  assert.equal(seaLeg({},here,step),false);
+  assert.equal(seaLeg(session,here,step),true);
+  assert.equal(seaLeg(session,here,{...step,lb:0x36d90119}),false);
+  assert.equal(crossesSea(session,x,y,x-24,y-48),true);
+  assert.equal(crossesSea(session,x-24,y-48,x,y),true);
+  assert.equal(crossesSea(session,x,y,x,y+48),false);
+  assert.equal(crossesSea(session,x,y,NaN,y+48),false);
+  const skipped = {};
+  assert.deepEqual(fieldRoutes([south,north],here,()=>0,[],null,skipped,session),[north]);
+  assert.equal(skipped.water,1);
+  assert.deepEqual(fieldRoutes([south],here,()=>0,[],null,{},session),[]);
+  assert.equal(streetPlan([],here,step,()=>0,[],false,session),null);
+  assert.equal(detour(session,here,step,0,()=>({blocked:false})),null);
+  rememberSeaBlock(session,0x36d90000,coast);
+  assert.equal(seaLeg(session,here,step),false);
+});
+
+test("a resupply waypoint inside a building can move to a reachable street without moving the vendor", () => {
+  const from = { objCellId:0x33d90004,x:6.69,y:86.89,z:52 };
+  const dest = { lb:0x32db001c,x:88.83,y:81.75,z:40,arriveM:1.6 };
+  const step = approachStep(from, dest);
+  const x = worldX(0x32d90000,0), y = worldY(0x32d90000,0);
+  const square = [[172,144],[186,144],[186,162],[172,162]].map(([a,b]) => [x+a,y+b]);
+  const walls = square.map((p,i) => [p,square[(i+1)%4]]);
+  assert.equal(streetPlan(walls,from,step),null);
+  const route = streetPlan(walls,from,step,()=>53,[],true);
+  assert.ok(route?.length);
+  let a = worldX(from.objCellId,from.x), b = worldY(from.objCellId,from.y);
+  for (const leg of route) {
+    const u = worldX(leg.lb,leg.x), v = worldY(leg.lb,leg.y);
+    assert.equal(crossesWall(a,b,u-a,v-b,walls),false);
+    a=u; b=v;
+  }
+  assert.ok(Math.hypot(a-x-step.x,b-y-step.y) <= 24);
+  assert.equal(route.at(-1).z,53);
+  assert.equal(route.at(-1).arriveM,step.arriveM);
+  assert.deepEqual(streetPlan([],from,step,null,[],true),[step]);
+  assert.equal(streetPlan(walls,from,step),null);
+  const sealed = [[[x+180,y+106],[x+220,y+106]],[[x+180,y+64],[x+220,y+64]],
+    [[x+180,y+64],[x+180,y+106]],[[x+220,y+64],[x+220,y+106]]];
+  assert.equal(streetPlan(sealed,from,step,null,[],true),null);
+});
+
+test("an alternate entrance can require backing out of a street narrower than the coarse grid", () => {
+  const id = 0xa9b40004, x = worldX(id,0), y = worldY(id,0);
+  const target = {lb:id,x:111,y:65,z:12};
+  const wall = (a,b,c,d) => [[x+a,y+b],[x+c,y+d]];
+  for (const u of [95,96,97,98]) {
+    const from = {objCellId:id,x:u,y:65,z:12};
+    const walls = [wall(u-2,57,u-2,74),wall(u-2,74,108,74),wall(u+2,57,u+2,74)];
+    const legs = streetPlan(walls,from,target,()=>12,[]);
+    assert.ok(legs?.length && legs[0].y < 57);
+    let a=x+u, b=y+65;
+    for (const p of [...legs,target]) {
+      assert.equal(crossesWall(a,b,x+p.x-a,y+p.y-b,walls),false);
+      a=x+p.x; b=y+p.y;
+    }
+    assert.equal(streetPlan([...walls,wall(u-2,57,u+2,57)],from,target,()=>12,[]),null);
+  }
+});
+
+test("a perimeter gate and an inset doorway can require different grid spacings on the same trip",()=>{
+  const id=0x32d9003f,x=worldX(id,0),y=worldY(id,0);
+  const from={objCellId:id,x:188,y:144,z:52};
+  const target={lb:0x32d90036,x:158.64,y:126.26,z:56};
+  const inward={lb:0x32d90117,x:160.74,y:126.26,z:56,doorway:true};
+  const wall=(a,b,c,d)=>[[x+a,y+b],[x+c,y+d]];
+  const walls=[wall(182,90,182,183),wall(157.8,112,157.8,125.8),wall(157.8,127.7,157.8,137),wall(157.8,137,177,137),wall(177,137,177,112),wall(177,112,157.8,112)];
+  const legs=streetPlan(walls,from,target,null,[],false,null,inward);
+  assert.equal(streetPlan(walls,from,target,null,[]),null);
+  assert.ok(legs?.length>2 && legs.at(-1).x<157.8);
+  let a=x+from.x,b=y+from.y;
+  for(const p of [...legs,target]) {
+    assert.equal(crossesWall(a,b,x+p.x-a,y+p.y-b,walls),false);
+    a=x+p.x;b=y+p.y;
+  }
+  const closed=[...walls,wall(157.8,125.8,157.8,127.7)];
+  assert.equal(streetPlan(closed,from,target,null,[],false,null,inward),null);
 });
 
 test("the street search can go around steep ground with no wall mesh", () => {
@@ -1165,6 +2029,78 @@ test("a posture trial yields to another action, never displaces movement, and di
   }
 });
 
+test("an empty kit reserve can use ACC health rest advice without importing a stamina multiplier", () => {
+  const {c,memory:m}=fixture(),keys=[];
+  c.research.vitals={healthRest:{refs:["health"]}};
+  c.pack=()=>({kitUses:0});
+  c.bot={host:{snap:{combatMode:1},TryGetPlayerPoseLive:()=>({isOnGround:true}),
+    s:{canJumpNow:()=>true,handleKeyAction:(key,down)=>keys.push([key,down])}}};
+  const study=postureStudy(c,{castArbitrationDiag:()=>0});
+  const step=(safe,change)=>{
+    study.observe(false,true);
+    const goal={start:c.now,initialHp:35};
+    study.begin(goal);
+    for(let i=0;i<30;i++) { m.elapsed+=1000; study.observe(goal,safe); }
+    return study.finish(goal,"success",change);
+  };
+  assert.equal(step(false,5).inputMeasured,false);
+  assert.equal(m.healthRestStudy.lying.n,0);
+  assert.deepEqual(step(true,7),{requested:"lying",inputMeasured:true,verifiedMs:0});
+  assert.deepEqual(keys.slice(-4),[[0x10000097,true],[0x10000097,false],[0x10000094,true],[0x10000094,false]]);
+  assert.deepEqual(m.healthRestStudy.lying,{n:1,rate:7});
+  assert.equal(step(true,2).requested,"standing");
+  assert.equal(m.healthRestStudy.standing.rate,2);
+  assert.equal(m.staminaStudy,undefined);
+  assert.equal(m.restStudy,undefined);
+});
+
+test("an unconfirmed rest input can measure net stamina without claiming a verified posture", () => {
+  const { c,memory:m } = fixture(), keys = [];
+  let onGround = true, ready = true, word = 0;
+  c.research.vitals = { rest:{ refs:["regen"] } };
+  c.bot = { host:{ snap:{ combatMode:1 }, TryGetPlayerPoseLive:()=>({isOnGround:onGround}),
+    s:{ canJumpNow:()=>ready, handleKeyAction:(id,down)=>keys.push([id,down]) } } };
+  const study = postureStudy(c, { castArbitrationDiag:()=>word });
+  const trial = (change,condition,seconds=20) => {
+    study.observe(false,true);
+    const goal = { start:c.now,initialStamina:20 };
+    study.begin(goal);
+    for (let i=1; i<=seconds; i++) {
+      m.elapsed += 1000;
+      if (i === 3 && condition === "movement") word = 0x20;
+      if (i === 3 && condition === "seen") word = (0x14 << 16) | 0x30;
+      study.observe(goal,condition !== "unsafe");
+    }
+    const result = study.finish(goal,"success",change);
+    word = 0;
+    return result;
+  };
+  onGround=false;
+  assert.equal(trial(9),undefined);
+  onGround=true;
+  ready=false;
+  assert.equal(trial(9),undefined);
+  ready=true;
+  assert.equal(trial(8,null,12).inputMeasured,false);
+  const early = trial(9,null,16);
+  assert.equal(early.requested,"standing");
+  assert.equal(early.inputMeasured,true);
+  assert.equal(m.staminaStudy.standing.n,1);
+  assert.deepEqual(keys,[]);
+  assert.equal(trial(0,"unsafe").inputMeasured,false);
+  assert.deepEqual(keys.splice(0),[[0x10000097,true],[0x10000097,false],[0x10000094,true],[0x10000094,false]]);
+  assert.equal(trial(15,"movement").inputMeasured,false);
+  assert.deepEqual(keys.splice(0),[[0x10000097,true],[0x10000097,false]]);
+  const input = trial(12);
+  assert.deepEqual(input,{requested:"lying",inputMeasured:true,verifiedMs:0});
+  assert.equal(trial(12).requested,"standing");
+  assert.equal(trial(13,"seen").verifiedMs,17000);
+  assert.equal(m.staminaStudy.lying.n,2);
+  assert.equal(trial(12).requested,"standing");
+  assert.equal(trial(12).requested,"standing");
+  assert.equal(m.restStudy,undefined);
+});
+
 test("a rapid stamina drain clears the group before health collapses, then releases after recovery", () => {
   const { c, memory: m, events } = fixture();
   const stamina = { current: 33, max: 198 };
@@ -1189,6 +2125,128 @@ test("a rapid stamina drain clears the group before health collapses, then relea
   assert.equal(events.at(-1).reason,"recovered");
   assert.equal(events.at(-1).change,25);
   assert.equal(m.withdrawing,undefined);
+});
+
+test("recall requires a distant, immobile, exhausted traveller taking continuing damage", () => {
+  function run({step=0, last=10, loss=2, stamina=1, home=120, hold, locks=0, patch={}}={}) {
+    const {c, memory:m}=fixture();
+    const hp={current:85,max:100};
+    c.stats={vitals:{1:hp,3:{current:stamina,max:100}}};
+    Object.assign(m,{returnPoint:{...pose,x:pose.x+home}},patch);
+    const check=trappedTraveller(c);
+    for (let i=0;i<=10;i++) {
+      c.bot={combat:{locked:i<locks}};
+      m.elapsed=i*2000;
+      hp.current=85-Math.min(i,last)*loss;
+      const result=check({...pose,x:pose.x+step*i},i!==hold);
+      if (i===10) return result;
+      assert.equal(result,undefined);
+    }
+  }
+  assert.deepEqual(run(),{stalledMs:20000,lost:20,hp:65,stamina:1});
+  assert.deepEqual(run({locks:10}),run());
+  assert.equal(run({locks:11}),undefined);
+  for (const settings of [{step:.2},{last:4,loss:5},{last:1,loss:30},{stamina:8},{home:60},
+      {hold:6},{patch:{recallAfter:40000}},{patch:{pending:{}}},{patch:{assignment:{}}},
+      {patch:{returnPoint:null}}])
+    assert.equal(run(settings),undefined);
+});
+
+test("an outdoor tower roof is not a street exit and short walks on it need a separate recovery",()=>{
+  const p={objCellId:0xaab3000c,x:33.5,y:80.5,z:124.8};
+  const {c,memory:m}=fixture();
+  const host={s:{terrainHeightAt:()=>116},nearbyRangeM:60};
+  const goal={kind:"leave",z:116};
+  assert.ok(elevatedExit(host,p,goal));
+  assert.equal(elevatedExit(host,p,{...goal,z:p.z}),false);
+  assert.equal(elevatedExit({},p,goal),false);
+  c.bot={host,combat:{underAttack:()=>false}};
+  c.stats={vitals:{1:{current:73,max:73}}};
+  const xy=x=>[170*192+x,179*192+84];
+  Object.assign(m,{elapsed:120000,progress:0,returnPoint:{...p,x:p.x+150,at:0},
+    roaming:{recent:Array.from({length:14},(_,i)=>({at:55000+5000*i,xy:xy(i%2?39:33)}))}});
+  for (let i=0;i<3;i++) m.places["scout::"+i]={outcome:"blocked",at:75000+i*16000};
+  const check=(live=[])=>elevatedStall(c,p,live);
+  assert.equal(check()?.elevated,true);
+  assert.equal(check([{...p,kind:"creature"}]),undefined);
+  host.s.terrainHeightAt=()=>124;
+  assert.equal(check(),undefined);
+  host.s.terrainHeightAt=()=>116;
+  m.roaming.recent[6].xy=xy(48);
+  assert.equal(check(),undefined);
+  m.roaming.recent[6].xy=xy(36);
+  assert.ok(check());
+  delete m.places["scout::0"];
+  assert.equal(check(),undefined);
+});
+
+test("a resupply trip leaves a separate escape for a pinned healer under repeated fire",()=>{
+  const sample=({moved=false,stamina=20,rescueAfter=0,locked=false,failed=false}={})=>{
+    const {c,memory:m}=fixture();
+    const hp={current:110,max:115};
+    c.stats={level:20,vitals:{1:hp,3:{current:stamina,max:168}}};
+    c.bot={combat:{locked}};
+    Object.assign(m,{returnPoint:{...pose,x:pose.x+150},recallAfter:600000,rescueAfter});
+    if(failed) m.cooldown.recall=25000;
+    const check=trappedTraveller(c);
+    let result;
+    for(const [i,value] of [110,103,95,111,99,90,109].entries()){
+      hp.current=value;
+      m.elapsed=i*3000;
+      result=check({...pose,x:pose.x+(moved?i:0)},true);
+    }
+    return result;
+  };
+  assert.deepEqual(sample(),{stalledMs:18000,lost:2,damage:36,hp:109,stamina:20});
+  for(const settings of [{moved:true},{locked:true},{stamina:60},{rescueAfter:25000},{failed:true}])
+    assert.equal(sample(settings),undefined);
+});
+
+test("severe damage while pinned with no kit can trigger recall between locks with stamina left", () => {
+  const replay=({moved=0,locked=0,kitless=true,end=51,pending=false}={})=>{
+    const {c,memory:m}=fixture();
+    const hp={current:84,max:105};
+    c.stats={level:18,vitals:{1:hp,3:{current:65,max:152}}};
+    m.returnPoint={...pose,x:pose.x+120};
+    const observe=trappedTraveller(c);
+    c.bot={combat:{locked:1}};
+    for (const [at,value] of [[0,84],[3000,80],[6000,70],[9000,end]]) {
+      m.elapsed=at;hp.current=value;
+      assert.equal(observe(pose,true,kitless),undefined);
+    }
+    c.bot.combat.locked=locked;
+    m.elapsed=9250;
+    if (pending) m.pending={};
+    return observe({...pose,x:pose.x+moved},true,kitless);
+  };
+  assert.deepEqual(replay(),{stalledMs:9250,lost:33,hp:51,stamina:65,kitless:true});
+  for (const options of [{moved:1},{locked:1},{kitless:false},{end:60},{pending:true}])
+    assert.equal(replay(options),undefined);
+});
+
+test("a sustained rapid decline clears early with headroom to finish the walk", () => {
+  function drain(current, delay, from = 44) {
+    const { c, memory:m, events } = fixture();
+    const stamina = { current:from, max:198 };
+    c.stats = { vitals: { 1:{ current:131, max:136 }, 3:stamina } };
+    const fatigue = fieldFatigue(c);
+    assert.equal(fatigue.observe(pose),false);
+    m.elapsed += delay;
+    stamina.current = current;
+    return { started:fatigue.observe(pose), m, stamina, fatigue, events };
+  }
+  // Sanamar field samples, before the last two engagements at 20/198.
+  const { started, m, stamina, fatigue, events } = drain(29,15500);
+  assert.ok(started && m.fatigue.early && events.at(-1).early);
+  m.elapsed += 1000;
+  stamina.current=41;
+  assert.equal(fatigue.observe(pose),true);
+  stamina.current=60;
+  assert.equal(fatigue.observe(pose),false);
+  assert.equal(drain(29,3000).started,false);
+  assert.equal(drain(34,19000).started,false);
+  assert.equal(drain(34,20001,60).started,false);
+  assert.equal(drain(55,13000,90).started,false);
 });
 
 test("movement during a stamina retreat keeps new engagements clear only while making progress", () => {
@@ -1227,6 +2285,71 @@ test("stamina clearing needs evidence of depletion and yields to a health withdr
   m.withdrawing = true;
   assert.equal(fatigue.observe(pose),false);
   assert.equal(events.at(-1).reason,"withdrawal");
+});
+
+test("fatigue can finish a quiet break it found near its timeout, once", () => {
+  const { c, memory: m, events } = fixture();
+  c.stats = { vitals: { 1: { current: 102, max: 130 }, 3: { current: 3, max: 189 } } };
+  const fatigue = fieldFatigue(c);
+  assert.ok(fatigue.observe(pose));
+  m.elapsed += 87000;
+  c.goal = { kind:"recover", key:"recover::stamina", start:m.elapsed };
+  m.elapsed += 5000;
+  assert.ok(fatigue.observe(pose));
+  m.elapsed += 15000;
+  assert.equal(fatigue.observe(pose),false);
+  assert.equal(events.at(-1).reason,"timeout");
+});
+
+test("repeated exhaustion uses a clear spot for at most two productive rests", () => {
+  for (const state of ["once","again","travel","dry","late","hit"]) {
+    const {c,memory:m,events}=fixture();
+    const st={current:5,max:150}, hp={current:92,max:100};
+    c.stats={vitals:{1:hp,3:st}};
+    c.bot={host:{nearbyRangeM:60,snap:{combatMode:1}},combat:{underAttack:()=>false},kernel:{}};
+    const fatigue=fieldFatigue(c),rest=fieldRest(c);
+    c.finish=outcome=>{rest.finish(c.goal,outcome);c.goal=null;};
+    if (state==="travel") m.prospects={open:{restAt:0}};
+    else if (state!=="once") m.lastFatigue=0;
+    m.elapsed=10000;
+    assert.ok(fatigue.observe(pose));
+    rest.observe(pose,[],false);
+    m.elapsed+=state==="late"?46000:5000;
+    rest.observe(pose,[],false);
+    const option=rest.option(pose);
+    assert.equal(m.fatigue.target,undefined);
+    if (state==="once" || state==="late") {
+      assert.equal(option.reserve,undefined);
+      continue;
+    }
+    assert.equal(option.reserve,60);
+    c.goal={...option,start:c.now,conserve:true};
+    rest.tick(c.goal);
+    assert.equal(m.fatigue.target,60);
+    m.elapsed+=20000;
+    if (state!=="dry") st.current=35;
+    if (state==="hit") hp.current--;
+    fatigue.observe(pose);
+    rest.observe(pose,[],false);
+    assert.equal(c.goal,null);
+    if (state==="dry" || state==="hit") {
+      assert.equal(m.fatigue.target,undefined);
+      assert.ok(m.cooldown["recover::stamina"]>c.now);
+      continue;
+    }
+    assert.ok(fatigue.observe(pose));
+    m.elapsed+=5000;
+    rest.observe(pose,[],false);
+    c.goal={...rest.option(pose),start:c.now,conserve:true};
+    assert.equal(c.goal.reserve,60);
+    rest.tick(c.goal);
+    m.elapsed+=20000;
+    st.current=52;
+    rest.observe(pose,[],false);
+    assert.equal(c.goal,null);
+    assert.equal(fatigue.observe(pose),false);
+    assert.equal(events.at(-1).fieldBreaks,2);
+  }
 });
 
 test("a dry attempt to regain stamina cannot hold the field planner indefinitely", () => {
@@ -1344,6 +2467,8 @@ test("retreat avoids new hunts and crowded paths while retaining close handoffs 
   const rest = { ...start, kind: "recover", distance: 0 };
   assert.deepEqual(retreatOptions([...options, rest], start, []), [beside, healer, rest, east, west]);
   assert.deepEqual(retreatOptions([{ ...rest, test: { parked: true } }, west], start, []), [west]);
+  const critical = { ...rest, critical: true, test: { parked: true } };
+  assert.deepEqual(retreatOptions([west, healer, critical], start, []), [critical, healer, west]);
   assert.deepEqual(retreatOptions(options, start, []), [beside, healer, east, west]);
   assert.equal(fieldRange(24, pose, null, null, true), 4);
   assert.equal(fieldRange(2, pose, null, null, true), 2);
@@ -1375,6 +2500,8 @@ test("field acquisition respects tighter VT limits, destination distance, depart
   assert.equal(fieldRange(24,pose,{...target,x:40}),5);
   assert.equal(fieldRange(24,pose,target),12);
   assert.equal(fieldRange(24,pose,target,{departing:true}),4);
+  assert.equal(fieldRange(24,pose,target,null,false,true),4);
+  assert.equal(fieldRange(2,pose,null,null,false,true),2);
   assert.equal(fieldRange(24,pose,{...target,kind:"revisit"}),5);
   assert.equal(fieldRange(2,pose,target),2);
   assert.equal(fieldRange(24,{...pose,objCellId:0xabcd0101},target),3.5);
@@ -1398,11 +2525,78 @@ test("field recall requires a continuous stationary track, four independent fail
   assert.equal(fieldStranded(m, pose, [{ ...pose, kind:"creature" }], hp), false);
   assert.equal(fieldStranded(m, pose, [], { current:1, max:70 }), false);
   assert.equal(fieldStranded(m, { ...pose, x:pose.x+2 }, [], hp), false);
+  const refreshed={...m,lastRefresh:260000,returnPoint:{...pose,x:pose.x+145,at:135000}};
+  const near=[{...pose,kind:"creature",x:pose.x+22.7}];
+  const healthy={current:94,max:100};
+  assert.ok(fieldStranded(refreshed,pose,near,healthy,false));
+  assert.equal(fieldStranded(m,pose,near,healthy,false),false);
+  assert.equal(fieldStranded(refreshed,pose,near,healthy,true),false);
+  assert.equal(fieldStranded(refreshed,pose,near,hp,false),false);
   const recent = m.roaming.recent;
   assert.equal(stuck({ roaming:{ recent:recent.slice(-30) } }), false);
   assert.equal(stuck({ roaming:{ recent:recent.filter(p=>p.at!==180000) } }), false);
   recent.at(-20).xy[0] += 2;
   assert.equal(stuck(), false);
+});
+
+test("a recent recall cannot mask an immobile field walk, and one low hop needs a clear path", () => {
+  const m = freshMemory(1);
+  m.quests.earlyExit = true;
+  for (let i=0;i<=25;i++) {
+    m.elapsed = i*5000;
+    observeRoaming(m,pose,true,()=>{});
+  }
+  const hp = { current:90,max:100 };
+  m.recallAfter = m.elapsed + 600000;
+  for (let i=0;i<3;i++) m.places["scout:"+i] = { at:115000-i*10000, outcome:"blocked" };
+  assert.ok(stalledWalk(m,pose,[],hp));
+  assert.ok(stalledWalk({...m,fatigue:{start:120000,before:0}},pose,[],hp));
+  assert.equal(stalledWalk({...m,fatigue:{dungeon:4}},pose,[],hp),false);
+  assert.equal(stalledWalk({...m,fatigue:{}},pose,[{...pose,kind:"creature"}],hp),false);
+  const distant = [{...pose,kind:"creature",x:pose.x+23.3}];
+  assert.ok(stalledWalk({...m,fatigue:{dungeon:4,start:89000}},pose,distant,hp,false));
+  assert.equal(stalledWalk({...m,fatigue:{dungeon:4,start:96000}},pose,distant,hp,false),false);
+  assert.ok(stalledWalk(m,pose,distant,hp,false));
+  assert.equal(stalledWalk(m,pose,distant,{...hp,current:89},false),false);
+  assert.equal(stalledWalk(m,pose,distant,hp),false);
+  assert.equal(stalledWalk(m,pose,[],hp,true),false);
+  const mite = {...pose,kind:"creature",guid:70,x:pose.x+7.4,z:pose.z+1.2};
+  const walking = {kind:"scout"};
+  const scan = (live,patch={}) => stalledContact({...m,fatigue:{},...patch},pose,walking,live,hp);
+  assert.equal(scan([mite]),mite);
+  assert.equal(scan([mite],{progress:m.elapsed-40000}),undefined);
+  assert.equal(scan([mite],{fatigue:{dungeon:1}}),undefined);
+  assert.equal(scan([mite],{pending:{}}),undefined);
+  assert.equal(scan([mite],{withdrawing:true}),undefined);
+  for (const kind of ["creature","door","portal"])
+    assert.equal(scan([mite,{...pose,kind}]),undefined);
+  for (const kind of ["shop","recover","talk"])
+    assert.equal(stalledContact(m,pose,{kind},[mite],hp),undefined);
+  assert.equal(stalledContact(m,pose,walking,[mite],{current:60,max:100}),undefined);
+  assert.equal(scan([{...mite,z:pose.z+4}]),undefined);
+  assert.equal(scan([{...mite,x:pose.x+15}]),undefined);
+  assert.equal(fieldStranded(m,pose,[],hp),false);
+  const leg = { ...pose, lb:pose.objCellId, x:pose.x+10 };
+  const stamina = { current:80,max:120 }, sends=[];
+  let ground = true, height = pose.z, burden=125;
+  const host = { snap:{combatMode:1}, TryGetPlayerPoseLive:()=>({ isOnGround:ground }),
+    s:{canJumpNow:()=>true,terrainHeightAt:()=>height}, TryGetBurden:()=>burden, Jump:q=>sends.push(q)===1 };
+  const c = { bot:{host,combat:{underAttack:()=>false}}, memory:m, stats:{vitals:{1:hp,3:stamina}},
+    now:m.elapsed, goal:{kind:"scout"}, research:{}, emit(){} };
+  const attempt = (live=[],walls=[]) => tryHop(c,pose,live,leg,()=>walls);
+  for (const kind of ["portal","vendor","door","creature"]) assert.ok(!attempt([{ ...pose,kind }]));
+  ground = false; attempt(); ground = true;
+  height = NaN; attempt(); height = pose.z - 3; attempt(); height = pose.z;
+  burden = null; attempt(); burden = 160; attempt(); burden = 109;
+  stamina.current = 2; attempt(); stamina.current = 64;
+  m.fatigue = {}; attempt(); delete m.fatigue;
+  m.pending = {}; attempt(); delete m.pending;
+  const x = worldX(pose.objCellId,pose.x), y = worldY(pose.objCellId,pose.y);
+  attempt([],[[[x+1,y-1],[x+1,y+1]]]);
+  assert.deepEqual(sends,[]);
+  assert.ok(attempt());
+  assert.ok(!attempt());
+  assert.deepEqual(sends,[.25]);
 });
 
 test("XP cannot mask an outdoor loop, a forward journey does not trigger it", () => {
@@ -1555,4 +2749,57 @@ test("a relog censors a pending comparison without rolling forward its reward", 
   laboratory(c);
   assert.equal(memory.research.pair,undefined);
   assert.equal(events.at(-1).type,"comparison-censored");
+});
+
+test("repeat low awards for an unclassified creature can justify relocation without inventing a level",()=>{
+  const memory=freshMemory(12);
+  memory.quests.earlyExit=true;
+  const recent=Array.from({length:7},(_,at)=>({at,gain:300,wcid:45}));
+  memory.prospects={recent};
+  memory.yields={45:{n:7,sum:2100},76:{n:5,sum:18000}};
+  const c={now:100,memory,stats:{level:26,vitals:{1:{current:130,max:140},3:{current:150,max:200}}},
+    bot:{combat:{underAttack:()=>false}},research:{creatureLevels:{76:20,80:30}}};
+  const review=encounterReview(c);
+  assert.equal(review.low,true);
+  assert.equal(review.samples,0);
+  assert.equal(review.poorAwards,7);
+  assert.equal(review.mean,undefined);
+  const p={...pose,x:14,guid:110,wcid:45,kind:"creature",name:"Unclassified"};
+  assert.equal(travelRange(c,pose,[p],12),2.5);
+  assert.equal(travelRange(c,pose,[p,{...p,wcid:81}],12),12);
+  recent.push({at:78,wcid:80,gain:5200});
+  assert.equal(encounterReview(c),undefined);
+  recent.pop();
+  memory.yields[45].n=4;
+  assert.equal(encounterReview(c),undefined);
+});
+
+test("a good group holds the field only while current, safe, supplied and appropriate",()=>{
+  const {c,m,s,study,options}=rangeFixture();
+  c.stats.level=25;
+  c.research={creatureLevels:{8:8,44:20,99:80},regional:[]};
+  c.pack=()=>({kits:1,kitUses:6});
+  s.recent=[];
+  const win=(p,wcid)=>evidence(s,"combat-yield",{at:m.elapsed,pose:p,gain:2000,wcid});
+  for(let i=0;i<8;i++)win(pose,44);
+  assert.equal(productiveGroup(c,pose).near,8);
+  const live={...pose,guid:9,level:20,wcid:44,distance:12,kind:"hunt"};
+  assert.equal(study.steer([...options,live],pose)[0],live);
+  assert.equal(productiveGroup(c,pose,[{...pose,kind:"creature",wcid:99}]),undefined);
+  const town={...pose,x:pose.x+1000};
+  for(let i=0;i<3;i++)win(town,8);
+  assert.equal(encounterReview(c).low,false);
+  m.elapsed+=61000;
+  assert.equal(encounterReview(c).near,8);
+  assert.equal(encounterReview(c).leftPeers,true);
+  assert.equal(encounterReview(c).low,true);
+  assert.equal(productiveGroup(c,town),undefined);
+  c.stats.level=26;
+  assert.equal(productiveGroup(c,pose),undefined);
+  c.stats.level=25;
+  c.pack=()=>({kitUses:1});
+  assert.equal(productiveGroup(c,pose),undefined);
+  c.pack=()=>({kitUses:6});
+  m.elapsed+=125000;
+  assert.equal(productiveGroup(c,pose),undefined);
 });

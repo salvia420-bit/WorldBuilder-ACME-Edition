@@ -7,7 +7,9 @@ import { portalSpaceActive } from "../portal_gate.js";
 import { INCAPABLE_NO_MODE } from "../combat_loop.js";
 import { learnYield } from "./yields.js";
 import { evidence, replayProspects } from "./prospect.js";
+import { indoorReceipt } from "./dungeons.js";
 import { observeMarket } from "./economy.js";
+import { examineDoor } from "./doors.js";
 
 // Standing at a block boundary can legitimately change the next pose's
 // landblock. A dungeon in another region, however, cannot be the landing.
@@ -23,12 +25,18 @@ export function installController(bot, options = {}) {
   const learning = variant === "adaptive" && options.learning && options.learning !== "off" ? options.learning : null;
   let teach;
   const facts = new Map(), missing = new Set();
+  // A decision can run on the same tick as a first sighting, before
+  // asynchronous fact lookup. Apply the ACC level and risk checks on
+  // that first choice too. goals() still checks the live name and kind.
+  if (variant === "adaptive") for (const row of options.research?.creatureFacts || [])
+    facts.set(row.wcid,{...row,via:"entity"});
   const emit = (type, data = {}) => {
     const e = { at: memory.elapsed, type, ...data };
     if (variant === "adaptive") observeMarket(memory, type, e);
     if (variant === "adaptive" && memory.quests.earlyExit &&
         (type === "xp" || type === "death" || type === "combat-yield"))
       evidence(memory.prospects ??= replayProspects([]), type, e);
+    if (type==="combat-yield" && memory.dungeons?.open) indoorReceipt(memory.dungeons.open,e);
     events.push(e);
     if (events.length > 1000) events.shift();
     controller.researchEvent?.(type, e);
@@ -59,7 +67,8 @@ export function installController(bot, options = {}) {
       emit("mode-refused", { attempts: afterDeath.failures });
     }
     afterDeath.blocked = blocked;
-    return blocked && afterDeath.failures >= 3 && memory.elapsed - afterDeath.at >= 120000 &&
+    return blocked && afterDeath.failures >= 2 && memory.elapsed - afterDeath.at >= 120000 &&
+      !bot.combat.underAttack?.() &&
       (memory.lastRefresh == null || memory.elapsed - memory.lastRefresh >= 900000) &&
       !hold && !bot.combat.locked && bot.kernel.action === "Progression";
   }
@@ -90,6 +99,16 @@ export function installController(bot, options = {}) {
     setFacts(ids, rows) {
       for (const id of ids) { facts.set(id, null); missing.delete(id); }
       for (const row of rows) facts.set(row.wcid, row);
+    },
+    setVitals({ level, guide, grounds, suppliers }) {
+      if (!controller.research || level !== memory.level) return;
+      controller.research.vitals = guide;
+      if (grounds) controller.research.regional = grounds;
+      if (suppliers) controller.research.suppliers = suppliers;
+      emit("vital-query", { level, threshold: guide.levels[level], costs: guide.costs.length,
+        stamina: !!guide.stamina, healing: !!guide.healing, burden: !!guide.burden,
+        rest: !!guide.rest, healthRest:!!guide.healthRest, vitae: !!guide.vitae,
+        regional:grounds?.length, suppliers:suppliers?.length, refs: guide.levelRefs[level] });
     },
     sample() {
       // Health checks alone cannot see a functioning loop stuck in a room.
@@ -136,6 +155,7 @@ export function installController(bot, options = {}) {
       controller.died?.();
     }
     if (e.kind === K.TELEPORT_ARRIVED) {
+      controller.dungeonArrival?.(e.u32);
       delete memory.roaming;
       memory.trail = null;
       memory.streetPose = memory.blockedExit = null;
@@ -146,10 +166,13 @@ export function installController(bot, options = {}) {
       emit("arrival", { cell: e.u32, goal: g?.key });
       // Portal collision may teleport us before we sample contact. A player
       // death relinquishes the route before the lifestone arrival event.
-      if (["recall", "travel"].includes(memory.pending?.kind)) memory.pending.destination = e.u32;
+      if (["recall", "travel","portal-recall"].includes(memory.pending?.kind)) memory.pending.destination = e.u32;
       else if (memory.pending?.kind === "portal" || memory.pending?.quest === "earlyExit")
         memory.pending.arrived = memory.pending.expected ? e.u32 : true;
       else if (g?.kind === "portal") {
+        // The dungeon observer waits for a matching live pose. A shortcut
+        // may deposit us outside, even in the next landblock.
+        if (g.dungeon) return;
         if (g.destination && e.u32 >>> 16 !== g.destination) {
           controller.finish("unexpected");
           return;
@@ -160,12 +183,26 @@ export function installController(bot, options = {}) {
       }
     }
     if (e.kind === K.DOOR_STATE_CHANGED) emit("door-state", { guid: e.u32, open: !!e.u32b });
+    if (e.kind === K.OBJECT_APPRAISED) {
+      const order = memory.pending;
+      const reply = examineDoor(host,order,e.u32);
+      if (reply) {
+        if (reply.locked) order.locked = true;
+        if (reply.open) order.appraisedOpen = true;
+        emit("door-appraisal",reply);
+      }
+    }
     if (e.kind === K.VENDOR_OPENED && memory.pending?.kind === "shop" && memory.pending.guid === e.u32)
       memory.pending.opened = true;
+    // ACE cannot execute a kit during an active recall. A refusal
+    // releases the supply hold, without proving a successful return.
+    if (e.kind === K.USE_FAILED && ["recall","tie","portal-recall"].includes(memory.pending?.kind))
+      memory.pending.refused = true;
+    if (e.kind === K.CHAT_RECEIVED || e.kind === K.USE_FAILED) controller.dungeonDenial?.(e.u32);
     if (e.kind === K.USE_FAILED || e.kind === K.USE_DONE || e.kind === K.PORTAL_SPACE_ENTERED)
       emit("answer", { kind: e.kind, code: e.u32, key: memory.pending?.key,
         error: e.kind === K.USE_FAILED ? e.text?.slice(0, 90) : undefined });
-    if (e.text) controller.message?.(e.text);
+    if (e.text) controller.message?.(e.text,e.kind===K.CHAT_RECEIVED ? e.u32 : undefined);
     if (e.kind === K.CHAT_RECEIVED && e.text) controller.supplyMessage?.(e.text);
   });
   host.onTick(() => {
@@ -212,7 +249,8 @@ export function installController(bot, options = {}) {
         const gain = memory.lastXp - previousXp;
         if (wcid) {
           learnYield(memory.yields ??= {}, wcid, gain);
-          emit("combat-yield", { wcid, gain, level: stats.level, pose: host.snap.pose });
+          emit("combat-yield", { wcid, gain, level: stats.level,
+            creatureLevel: controller.research?.creatureLevels?.[wcid], pose: host.snap.pose });
         }
       }
       memory.metrics.kills += status.kills - kills;

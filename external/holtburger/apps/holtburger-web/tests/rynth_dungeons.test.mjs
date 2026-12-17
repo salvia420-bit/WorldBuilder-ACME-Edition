@@ -1,0 +1,2933 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { admission, vitalGuide, lookupVitals, lookupGrounds, lookupSuppliers, dungeonGuide } from "../rynth/cybernetic/guide.mjs";
+import { replayLandings, replayIdleHall, restoreDungeonBuilds } from "../rynth/cybernetic/store.mjs";
+import { evidence, fieldStudy, townTrial, trialContact, encounterReview, approachHazards } from "../rynth/cybernetic/prospect.js";
+import { seasonalSpawns } from "../rynth/cybernetic/knowledge.mjs";
+import { dungeonChoices, dungeonStudy, indoorReceipt, populationFit } from "../rynth/cybernetic/dungeons.js";
+import { networkGuide } from "../rynth/cybernetic/network.mjs";
+import { gateContact, portalRefusal } from "../rynth/cybernetic/access.js";
+import { healthAssessment, readiness, loadAssessment, staminaBreak } from "../rynth/cybernetic/readiness.js";
+import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
+import { freshMemory, record } from "../rynth/cybernetic/memory.js";
+import { approachDoor, senseDoors, examineDoor, passageBearing, crossedDoor, retryStep, doorGraph,
+  frameDoor, frameExit, passageEdge, rememberPassage, atThreshold, vendorFromDoor, portalFromDoor } from "../rynth/cybernetic/doors.js";
+import { route, hallBypass, stranded } from "../rynth/cybernetic/planner.js";
+import { fixtureBypass } from "../rynth/cybernetic/outdoor.js";
+import { portalApproach, rampDetour, roomGoals, roomPressure } from "../rynth/cybernetic/rooms.js";
+import { worldX, worldY } from "../rynth/nav_frame.js";
+import { edgeKey } from "../rynth/indoor_router.js";
+import { healthPriority, travelPriority } from "../rynth/cybernetic/development.js";
+import { provision, supplyBusy } from "../rynth/cybernetic/provision.js";
+import { createSupplies } from "../rynth/vt/support/supplies.js";
+import { fieldFatigue, fieldRest } from "../rynth/cybernetic/recovery.js";
+
+const pose = { objCellId: 0x44220001, x: 7, y: 8, z: 8 };
+const entry = { objCellId: 0x78220000, x: 4, y: 8, z: 8, name: "Vault", wcid: 92 };
+const landing = { ...pose, objCellId: 0x77220039, x: 189 };
+const lobby = { ...pose, objCellId: 0x30250101 };
+const inside = { ...pose, objCellId: 0x40040100 };
+const gate = { ...lobby, name: entry.name, wcid: 573, kind: "portal", guid: 25 };
+const hub = { lb: 0x3025, min: 10, gem: { name: "Pass", wcid: 30 }, refs: ["pass"] };
+const site = { lb: 0x4004, name: entry.name, min: 10, max: 30, mean: 15, peak: 18, n: 40,
+  shortcut: { ...lobby, name: entry.name, wcid: 573 }, entrances: [entry], refs: ["index"],
+  population: [{ wcid: 5, level: 15, n: 40 }] };
+const items = [{ ...hub.gem, guid: 23 }];
+function fixture() {
+  const memory = freshMemory(77);
+  Object.assign(memory, { elapsed: 800000, lastXp: 1100000, level: 20 });
+  memory.quests.earlyExit = true;
+  const events = [];
+  const c = { memory, get now() { return memory.elapsed; }, emit(type,e) { events.push({ type, ...e }); },
+    stats: { level: 20, totalXp: memory.lastXp, vitals: { 1: { current: 112, max: 112, ranks: 60 },
+      3: { current: 127, max: 165 } }, attributes: { 2: { base: 103 } } },
+    bot: { combat: {}, host: { RecallToLifestone() {}, RequestId() {} } },
+    pack: () => ({ kits: 1 }), research: { dungeons: { hub, sites: [site] }, listed: {} } };
+  return { c, events, m: memory, d: dungeonStudy(c) };
+}
+
+test("the guide separates floor count, admission, and unparsed restrictions", () => {
+  const restriction = value => ({ property: "level_restriction", value });
+  assert.deepEqual(admission([restriction("1 to 20"),restriction("5+"),{ property:"levels",value:"40" }]), {min:5,max:20});
+  assert.equal(admission([restriction("10+"),restriction("1 - 9")]),undefined);
+  assert.equal(admission([restriction("key needed")]),undefined);
+});
+
+test("admission and creature evidence are joined to a real portal by the index", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE dungeon(lb,name);
+      CREATE TABLE placement(lb,cell,x,y,z,wcid,via);
+      CREATE TABLE entity(wcid,name,kind,level);
+      INSERT INTO dungeon VALUES(33,'Vault');
+      INSERT INTO placement VALUES(33,2162944,5,5,5,45,'placed'),(88,5767168,6,6,6,51,'placed');
+      INSERT INTO entity VALUES(45,'Guardian','creature',12),(51,'Vault','portal',NULL);`);
+    const rows = [{ name:"Vault",kind:"dungeon",property:"level_restriction",value:"10+",refs:["limit"] }];
+    const index = () => dungeonGuide(db,rows,new Set()).sites;
+    const [vault] = index();
+    assert.equal(vault.entrances[0].wcid,51);
+    assert.equal(vault.min,10);
+    assert.equal(vault.peak,12);
+    rows.push({ name:"Vault",kind:"dungeon",property:"related_quest",value:"Treasures",refs:["link"] },
+      { name:"Treasures",kind:"quest",property:"suggested_level",value:"5 or higher",refs:["guide"] });
+    assert.deepEqual(index()[0].recommended,{level:5,quest:"Treasures",refs:["link","guide"]});
+    assert.equal(index()[0].min,10);
+    rows.push({ name:"Treasures",kind:"quest",property:"suggested_level",value:"50+",refs:["other"] });
+    assert.equal(index()[0].recommended,undefined);
+    rows.push({ name:"Guardian",kind:"creature",property:"level_wiki",value:"18",refs:["other"] });
+    assert.equal(index()[0].alternatePeak,undefined);
+    rows.push({ name:"Guardian",kind:"creature",property:"level_world_database",value:"12",refs:["match"] });
+    assert.equal(index()[0].alternatePeak,18);
+    assert.equal(index()[0].mean,12);
+    assert.ok(index()[0].refs.includes("match"));
+    db.exec(`INSERT INTO placement VALUES (33,2162945,6,6,5,45,'placed'),
+       (33,2162946,6,6,11,45,'placed'),(33,2162947,40,40,5,45,'placed')`);
+    assert.deepEqual(index()[0].spacing,[{level:12,n:4,single:2,paired:2}]);
+    db.exec("UPDATE placement SET via='generator' WHERE cell=2162947");
+    assert.equal(index()[0].spacing,undefined);
+    assert.deepEqual(dungeonGuide(db,rows,new Set([45])).sites,[]);
+    assert.deepEqual(dungeonGuide(db,rows,new Set([51])).sites,[]);
+    db.exec("INSERT INTO dungeon VALUES(34,'Vault')");
+    assert.deepEqual(index(),[]);
+  } finally { db.close(); }
+});
+
+test("an estate shortcut needs explicit access, consistent restrictions and unique endpoints", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE dungeon(lb,name);
+      CREATE TABLE placement(lb,cell,x,y,z,wcid,via);
+      CREATE TABLE entity(wcid,name,kind,level);
+      INSERT INTO dungeon VALUES(33,'Cellar'),(72,'Hub');
+      INSERT INTO placement VALUES(33,2162944,5,5,5,45,'placed'),(88,5767427,6,6,6,51,'placed'),
+        (72,4718872,10,10,0,90,'placed');
+      INSERT INTO entity VALUES(45,'Guardian','creature',12),(51,'Cellar Portal','portal',NULL),
+        (90,'Estate','portal',NULL);`);
+    const rows = [];
+    const add = (kind,name,property,value) => rows.push({kind,name,property,value,refs:[property]});
+    add("item","Facility Hub Portal Gem","destination","Hub");
+    add("item","Facility Hub Portal Gem","uses","unlimited");
+    add("quest","Hub","required_level","10 or higher");
+    add("dungeon","Hub","landblock","0048");
+    const claim = (key,val) => add("dungeon","Cellar",key,val);
+    claim("quest_flag_required","none");
+    claim("level_restriction","10+ (lowered from 12+ in Update; 12+ added in Patch)");
+    const index = () => dungeonGuide(db,rows,new Set()).sites;
+    assert.deepEqual(index(),[]);
+    claim("alternate_access","Estate portal in the 10+ section of the Hub");
+    assert.deepEqual(index(),[]);
+    claim("level_requirement","10+");
+    const [found] = index();
+    assert.equal(found.shortcut.wcid,90);
+    assert.equal(found.shortcut.section,10);
+    assert.equal(found.entrances[0].building,true);
+    assert.equal(found.entrances[0].objCellId,5767427);
+    assert.ok(found.refs.includes("alternate_access"));
+    claim("alternate_access","Elsewhere portal in 10+ section of Hub");
+    assert.deepEqual(index(),[]);
+    rows.pop();
+    claim("quest_flag_required","yes");
+    assert.deepEqual(index(),[]);
+    rows.pop();
+    db.exec("INSERT INTO dungeon VALUES(88,'Crypt')");
+    assert.deepEqual(index(),[]);
+    db.exec("DELETE FROM dungeon WHERE lb=88; INSERT INTO placement VALUES(88,5767426,7,7,7,51,'placed')");
+    assert.deepEqual(index(),[]);
+  } finally { db.close(); }
+});
+
+test("each review reads only the requested level and can respond to a stamina drain", () => {
+  const db = new DatabaseSync(":memory:");
+  const { c,m,events } = fixture();
+  try {
+    db.exec("CREATE TABLE claim(kind,name,property,value,refs)");
+    const add = db.prepare("INSERT INTO claim VALUES(?,?,?,?,?)");
+    for (const [name,property,value,kind = 'attribute'] of [
+      ["Health","formula","Endurance / 2"],
+      ["Health","formula","Endurance x1 / 2, no additive bonus, rounded half up","mechanic"],
+      ["Stamina","formula","Endurance x1 / 1, no additive bonus","mechanic"],
+      ["Stamina","endurance","each point of Endurance adds one point of maximum Stamina"],
+      ["Vitae","effect","skills and max health, stamina, mana reduced by vitae loss percentage","mechanic"],
+      ["Vitae","recovery","gaining experience points","mechanic"],
+      ["Vitae","indicator","shown only while multiplier below 1.0","mechanic"],
+      ["Burden","carrying_capacity_formula","150 x current Strength","mechanic"],
+      ["Burden","movement_modifier","1.0 below 100%, linear 1.0 to 0.0 between 100% and 200%, 0.0 at 200%+","mechanic"],
+      ["Healing","out_of_combat_difficulty","twice the amount of health missing","skill"],
+      ["Healing","combat_difficulty","twice the missing health multiplied by 1.1 combat modifier","skill"],
+      ["Stamina","regeneration","doubles crouching, triples lying down"],
+      ["Health","regeneration","slow; faster crouching, fastest lying down"],
+      ["Vital rank 40","total_experience_cost","42,160"],
+      ["Vital rank 80","total_experience_cost","507,130"],
+      ["Table","level_20_cumulative_xp","1,000,000","mechanic"],
+      ["Table","level_21_cumulative_experience","1,200,000","mechanic"],
+    ]) add.run(kind,name,property,JSON.stringify(value),JSON.stringify([name+"-"+kind]));
+    const guide = c.research.vitals = lookupVitals(db,20);
+    assert.equal(guide.healing.combat,2.2);
+    assert.equal(guide.healing.peace,2);
+    assert.deepEqual(guide.rest.refs,["Stamina-attribute"]);
+    assert.deepEqual(guide.healthRest.refs,["Health-attribute"]);
+    assert.deepEqual(guide.levels,{20:1000000});
+    assert.deepEqual(lookupVitals(db,21).levels,{21:1200000});
+    assert.equal(lookupVitals(db,NaN),undefined);
+    c.stats.vitals[3].ranks = 62;
+    c.stats.attributes[1] = { current:80 };
+    c.bot.host.TryGetBurden = () => 163;
+    const survey = readiness(c);
+    survey.observe();
+    const initial = c.health.enduranceReview;
+    assert.equal(initial.expected,165);
+    assert.equal(c.health.load.unaugmentedCapacity,12000);
+    assert.equal(c.health.load.modifier,.37);
+    assert.ok(c.health.refs.includes("Burden-mechanic"));
+    m.elapsed += 22000;
+    c.stats.vitals[3].current -= 50;
+    c.stats.totalXp = 0;
+    survey.observe();
+    assert.ok(c.health.enduranceReview.target > initial.target);
+    assert.equal(events.at(-1).restored,true);
+    assert.ok(c.health.refs.includes("Health-mechanic"));
+    assert.ok(c.health.refs.includes("Stamina-mechanic"));
+    assert.ok(c.health.refs.includes("Stamina-attribute"));
+    assert.equal(c.stats.totalXp,0);
+    c.stats.level = 21;
+    c.stats.totalXp = 1210000;
+    survey.observe();
+    assert.equal(events.at(-1).budget,1210000);
+    c.research.vitals = lookupVitals(db,21);
+    survey.observe();
+    assert.equal(events.at(-1).budget,1200000);
+    assert.equal(events.at(-1).levelXp,1200000);
+    const count = events.length;
+    survey.observe();
+    assert.equal(events.length,count);
+    const before = c.health;
+    assert.equal(before.vitae,undefined);
+    c.bot.host.TryGetVitae = () => .95;
+    c.stats.vitals[1].max = 106;
+    c.stats.vitals[3].max = 157;
+    survey.observe();
+    assert.deepEqual(c.health.vitae,{multiplier:.95,health:106,stamina:157});
+    assert.equal(c.health.expected,112);
+    assert.equal(c.health.targetRank,before.targetRank);
+    assert.equal(c.health.deficit,before.deficit);
+    assert.equal(c.health.enduranceReview.deficit,before.enduranceReview.deficit);
+    assert.ok(events.at(-1).refs.includes("Vitae-mechanic"));
+    c.bot.host.TryGetVitae = () => 1;
+    survey.observe();
+    assert.equal(c.health.vitae,undefined);
+    assert.equal(events.length,count+2);
+    add.run("mechanic","Vitae","effect",JSON.stringify("different rule"),'["conflict"]');
+    assert.equal(lookupVitals(db,21).vitae,undefined);
+  } finally { db.close(); }
+});
+
+test("a confirmed temporary penalty defers risky revisits while easier field work can restore the build", () => {
+  const { c,m } = fixture();
+  c.pack = () => ({ kits:1, kitUses:10 });
+  c.health = { vitae:{multiplier:.95} };
+  assert.equal(dungeonChoices(c,pose,items)[0].lb,site.lb);
+  m.dungeons.sites[site.lb] = {reason:"withdrawal",entries:1,value:0};
+  assert.equal(dungeonChoices(c,pose,items).length,0);
+  delete c.health.vitae;
+  assert.equal(dungeonChoices(c,pose,items)[0].lb,site.lb);
+});
+
+test("a short carry deficit can reserve one rank while healthy, with a live price and recent income", () => {
+  const { c,m } = fixture();
+  const s = c.stats.attributes[1] = { base:80, current:80, ranks:19, nextCost:1360 };
+  const rule = { perStrength:150 };
+  const review = { budget:83511, pressure:.4, deficit:0 };
+  const choose = (percent=163) => {
+    review.load = loadAssessment(rule,s,percent);
+    return travelPriority(c.stats,m,review);
+  };
+  m.metrics.lastXpMs = m.elapsed;
+  c.stats.unspentXp = 900;
+  assert.equal(choose().saving,true);
+  m.elapsed += 30000;
+  assert.equal(choose(),undefined);
+  c.stats.unspentXp = 1400;
+  assert.equal(choose().key,"attributes:1");
+  assert.equal(choose(159),undefined);
+  assert.equal(choose(183),undefined);
+  assert.equal(choose(null),undefined);
+  assert.equal(loadAssessment(undefined,s,163),undefined);
+  assert.equal(loadAssessment(rule,s,220).modifier,0);
+  s.current = 79;
+  assert.equal(choose(),undefined);
+  s.current = 80;
+  review.deficit = 3;
+  assert.equal(choose(),undefined);
+  review.deficit = 0;
+  c.stats.vitals[1].current = 33;
+  assert.equal(choose(),undefined);
+  c.stats.vitals[1].current = 100;
+  m.travelRaiseAfter = m.elapsed + 45000;
+  assert.equal(choose(),undefined);
+  m.elapsed += 45000;
+  assert.equal(choose().cost,1360);
+  s.nextCost = 1777;
+  c.stats.unspentXp = 1800;
+  assert.equal(choose(),undefined);
+});
+
+test("health budgeting uses earned ranks and Endurance even when effective HP is depressed", () => {
+  const { c } = fixture();
+  const guide = vitalGuide([
+    { kind:"attribute", name:"Health", property:"formula", value:"Endurance / 2", refs:["a"] },
+    { kind:"mechanic", property:"level_20_cumulative_xp", value:"1,000,000", refs:["b"] },
+    ...[50,60,70].map((rank,i) => ({ kind:"attribute", name:"Vital rank " + rank,
+      property:"total_experience_cost", value:String(50000*2**i), refs:["v"+rank] })),
+  ]);
+  c.stats.vitals[1].max = 106;
+  const healthy = healthAssessment(guide,c.stats);
+  assert.equal(healthy.expected,112);
+  assert.equal(healthy.deficit,0);
+  assert.equal(healthy.targetRank,60);
+  const hurt = healthAssessment(guide,c.stats,1);
+  assert.ok(hurt.deficit > 0 && hurt.targetRank <= 70);
+  assert.equal(healthAssessment(guide,{ ...c.stats, totalXp:0 }),undefined);
+});
+
+test("a fresh trickle of stamina is reserved through a quiet break, with emergency heals still available", () => {
+  const { c,m } = fixture();
+  let rows;
+  c.bot.vt = { support:{ supplies:{ status:() => ({}), setSessionItems:r => rows=r } } };
+  c.variant = "adaptive";
+  c.health = { healing:{ missing:28, topOffBelow:26 } };
+  const update = provision(c);
+  const inv = [{ guid:55, wcid:629, name:"Adept Healing Kit", stackSize:1 }];
+  function offer(health,stamina) {
+    c.stats.vitals[1] = { current:health, max:130 };
+    c.stats.vitals[3] = { current:stamina, max:189 };
+    update(inv,inv);
+    return rows.length;
+  }
+  assert.equal(offer(102,5),0);
+  assert.equal(offer(77,5),1);
+  m.fatigue = { start:c.now };
+  assert.equal(offer(102,15),0);
+  delete m.fatigue;
+  c.goal = { kind:"recover", initialStamina:2 };
+  assert.equal(offer(102,15),0);
+  assert.equal(offer(65,15),1);
+  delete c.goal;
+  assert.equal(offer(102,15),1);
+});
+
+test("only a stocked campaign kit can anticipate a high return floor", () => {
+  const {c,m}=fixture();
+  c.variant="adaptive";
+  c.stats.vitals[1]={current:114,max:138};
+  c.stats.vitals[3]={current:158,max:199};
+  c.health={healing:{skill:143,missing:24,topOffBelow:27}};
+  const inv=[{guid:55,wcid:628,stackSize:1}];
+  let uses=12,healAt=60;
+  const host=c.bot.host;
+  Object.assign(host,{GetPlayerId:()=>51,TryGetPlayerInventory:()=>inv,
+    TryGetPlayerStats:()=>c.stats,TryGetObjectIntProperty:(id,k)=>k===92?uses:null});
+  const options={getValue:k=>k==="HealAt"?healAt:undefined};
+  const supplies=createSupplies({host,options,now:()=>c.now,log(){}});
+  c.bot.vt={support:{supplies}};
+  const update=provision(c);
+  const needed=()=>{update(inv,inv);return supplies.slot.wants({inCombat:true});};
+  assert.equal(needed(),false);
+  m.dungeons.open={phase:"inside",stepUp:true,returnFloor:111};
+  assert.equal(needed(),true);
+  uses=5;
+  assert.equal(needed(),false);
+  uses=6;
+  healAt=0;
+  assert.equal(needed(),false);
+  healAt=70;
+  assert.equal(needed(),false);
+  healAt=60;
+  c.stats.vitals[3].current=50;
+  assert.equal(needed(),false);
+  c.stats.vitals[3].current=158;
+  m.dungeons.open.phase="return";
+  assert.equal(needed(),false);
+  delete m.dungeons.open;
+  c.stats.vitals[1].current=105;
+  c.health.healing.missing=33;
+  m.prospects={open:{challenge:true,arrived:1,target:20}};
+  assert.equal(needed(),true);
+  m.prospects.open.left=c.now;
+  assert.equal(needed(),false);
+  c.stats.vitals[1].current=61;
+  assert.equal(needed(),true);
+});
+
+test("the observed Healing skill delays a small top-off without masking a large hit", () => {
+  const { c, events } = fixture();
+  c.stats.skills = { 21: { training:2, current:147 } };
+  c.stats.vitals[1] = { current:128,max:141,ranks:76 };
+  const guide = { costs:[{ rank:76,xp:100000,ref:"xp" }], levels:{}, refs:[],
+    healing:{ combat:2.2, peace:2, refs:["skill"] } };
+  let rows;
+  c.bot.vt = { support:{ supplies:{ status:() => ({}),setSessionItems:r => rows = r } } };
+  const inventory = [{ guid:55, wcid:628, stackSize:1 }];
+  const update = provision(c);
+  function refresh() {
+    c.health = healthAssessment(guide,c.stats);
+    update(inventory,inventory);
+    return rows.length;
+  }
+  assert.equal(refresh(),0);
+  assert.equal(c.health.healing.combat,29);
+  assert.equal(c.health.healing.peace,26);
+  assert.ok(c.health.refs.includes("skill"));
+  assert.equal(events.at(-1).reason,"small-heal");
+  c.stats.vitals[1].current = 76;
+  assert.equal(refresh(),1);
+  c.stats.vitals[1].current = 128;
+  c.stats.skills[21].current = 40;
+  assert.equal(refresh(),1);
+  c.stats.skills[21].training = 1;
+  assert.equal(refresh(),1);
+  assert.equal(c.health.healing,undefined);
+});
+
+test("vital priority protects only a near, live price and releases when progress stops", () => {
+  const { c,m } = fixture();
+  const review = { pressure:.9, deficit:6, rank:60, expected:112 };
+  const choose = () => healthPriority(c.stats,m,review);
+  c.stats.vitals[1].nextCost = 1000;
+  c.stats.unspentXp = 850;
+  m.metrics.lastXpMs = m.elapsed;
+  assert.equal(choose().saving,true);
+  m.elapsed += 61000;
+  assert.equal(choose(),undefined);
+  c.stats.unspentXp = 1100;
+  assert.deepEqual(choose(),{ key:"vitals:1", group:"vitals",id:1,before:60,cost:1000 });
+  m.creditAfter = m.elapsed + 1500;
+  assert.equal(choose(),undefined);
+  m.elapsed += 1800;
+  review.pressure = 0;
+  assert.equal(choose(),undefined);
+  review.deficit = 12;
+  assert.equal(choose().cost,1000);
+  c.stats.vitals[1].ranks++;
+  assert.equal(choose(),undefined);
+});
+
+test("the previous build comes from the last entered visit and the adjacent character sheet", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,type,data)");
+    const insert = (type,data)=>db.prepare("INSERT INTO events(type,data) VALUES(?,?)").run(type,JSON.stringify(data));
+    const visit = (at,entered,level) => {
+      insert("dungeon-plan",{lb:10,name:"Vault",at,hp:51,stamina:80,level});
+      insert("dungeon-result",{lb:10,name:"Vault",entered});
+    };
+    const recover = () => {
+      const sites = {10:{entries:1}};
+      restoreDungeonBuilds(db,sites);
+      return sites[10].build;
+    };
+    insert("sample",{at:1000,maxHp:52,maxStamina:82});
+    visit(2000,true,9);
+    visit(5000,false,15);
+    assert.deepEqual(recover(),{level:9,hp:52,stamina:82});
+    visit(40000,true,16);
+    assert.equal(recover(),undefined);
+  } finally { db.close(); }
+});
+
+test("a profitable withdrawal needs a complete, uninterrupted record of the indoor fights and return",()=>{
+  for (const mode of ["complete","gap","landing","overrun","wrong-block","late","unpaid"]) {
+    const db=new DatabaseSync(":memory:");
+    try {
+      db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,type,data)");
+      const insert=(type,data)=>db.prepare("INSERT INTO events(type,data) VALUES(?,?)").run(type,
+        JSON.stringify({name:site.name,lb:site.lb,...data}));
+      const sites={[site.lb]:{entries:1,reason:"withdrawal",build:{level:19,hp:110,stamina:160}}};
+      insert("dungeon-plan",{level:19,at:100});
+      insert("dungeon-phase",{phase:"inside",at:1000});
+      if(mode==="gap") insert("session",{at:1100});
+      const fight={at:2000,gain:50,pose:mode==="wrong-block"?lobby:inside,level:19,creatureLevel:20};
+      for (const creatureLevel of [12,12,12,12,20,20]) insert("combat-yield",{...fight,creatureLevel});
+      insert("dungeon-phase",{phase:"return",at:11000});
+      insert("combat-yield",{...fight,at:12000});
+      insert("dungeon-result",{at:31000,reason:"withdrawal",entered:true,closeCall:false,indoorMs:10000,
+        minHp:49,landingHp:mode==="landing"?undefined:50,exitHp:75,recallLoss:25,returnMs:20000,crowd:2,
+        comparisonRate:mode==="unpaid"?80:150,previousRate:100,indoorXp:300,indoorKills:mode==="overrun"?5:6});
+      restoreDungeonBuilds(db,sites);
+      assert.deepEqual(sites[site.lb].encounters,["complete","late"].includes(mode)?{known:6,near:2}:undefined,mode);
+    } finally { db.close(); }
+  }
+});
+
+test("a stronger build can take just one shorter sample after a measured withdrawal",()=>{
+  const {c,m,d}=fixture();
+  const bag={kits:1,kitUses:12,burdenPercent:80};
+  c.pack=()=>bag;
+  c.health={deficit:2,pressure:.15,expected:114};
+  c.stats.vitals[3].current=150;
+  c.research.dungeons.sites=[{...site,mean:19,peak:20,population:[{level:20,wcid:12,n:40}]}];
+  c.research.creatureLevels={12:20};
+  m.yields={12:{n:4,sum:1000}};
+  const prior=m.dungeons.sites[site.lb]={reason:"withdrawal",deaths:0,entries:1,value:-.55,visits:1,
+    build:{level:19,hp:110,stamina:160},withdrawal:{minHp:49,exitHp:75,rate:150},encounters:{near:2,known:6},
+    closeCall:true,recallLoss:25};
+  const pick=()=>dungeonChoices(c,pose,items)[0];
+  assert.equal(pick().shorter,true);
+  assert.equal(pick().returnFloor,90);
+  for(const [o,k,v] of [[prior,"withdrawal",undefined],[prior,"entries",2],[prior,"deaths",1],
+    [prior,"until",c.now+1],[prior,"recallLoss",34],[prior.build,"level",20],[prior.withdrawal,"minHp",35],
+    [prior.encounters,"near",1],[c.health,"pressure",.3],[c.health,"vitae",{multiplier:.99}],
+    [bag,"kitUses",9],[m.yields[12],"n",2],[c.stats.vitals[3],"current",131]]) {
+    const old=o[k]; o[k]=v;
+    assert.equal(pick(),undefined,k);
+    o[k]=old;
+  }
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(inside.objCellId);
+  d.observe(inside,items,[]);
+  m.elapsed+=45000;
+  m.lastXp+=800;
+  m.metrics.kills+=2;
+  m.dungeons.open.encounters={known:2,near:2};
+  d.observe(inside,items,[]);
+  assert.equal(m.dungeons.open.reason,"peer-reserve");
+});
+
+test("only an intermediate field trip yields to a ready dungeon containing a majority of peers", () => {
+  for(const eligible of [true,false]) {
+    const {c,m}=fixture(),results=[];
+    const field={active:true,canUpgrade:eligible,finish(reason){this.active=false;results.push(reason);}};
+    const d=dungeonStudy(c,field);
+    assert.equal(d.consider(pose,items),undefined);
+    assert.equal(field.active,true);
+    m.elapsed+=16000;
+    c.research.dungeons.sites[0]={...site,mean:18,population:[{wcid:5,level:18,n:40}]};
+    assert.equal(!!d.consider(pose,items),eligible);
+    assert.deepEqual(results,eligible?["upgrade"]:[]);
+  }
+});
+
+test("growing past a loss reduces the penalty only after all revisit checks pass", () => {
+  const { c,m } = fixture();
+  c.research.dungeons.sites[0] = {...site,peak:15};
+  c.pack = () => ({kits:1,kitUses:12});
+  c.health = { expected:112, enduranceReview:{expected:165}, pressure:0 };
+  const prior = m.dungeons.sites[site.lb] = {entries:1,deaths:1,reason:"death",value:-.55,
+    until:c.now+5000,build:{level:12,hp:70,stamina:106}};
+  const choice = () => dungeonChoices(c,pose,items)[0];
+  assert.equal(choice(),undefined);
+  m.elapsed += 6000;
+  const eligible = choice();
+  assert.equal(eligible.penaltyWeight,.25);
+  assert.ok(eligible.reserve >= .75*165);
+  c.stats.vitals[3].current = 120;
+  assert.equal(choice(),undefined);
+  c.stats.vitals[3].current = 127;
+  c.health.expected = 72;
+  assert.ok(choice().score < eligible.score);
+  c.health.expected = 112;
+  prior.deaths++;
+  assert.equal(choice().penaltyWeight,undefined);
+  prior.deaths--;
+  prior.build.level = 19;
+  assert.equal(choice().penaltyWeight,undefined);
+});
+
+test("a missing gem, admission ceiling, exhaustion or serious injuries rule out unsafe plans", () => {
+  const { c, m } = fixture();
+  assert.equal(dungeonChoices(c,pose,[{ guid:4,name:"Pass",wcid:31 }]).length,0);
+  assert.equal(dungeonChoices(c,pose,items)[0].shortcut,true);
+  c.health = { pressure:1 };
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+  delete c.health;
+  c.stats.vitals[3].current = 0;
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+  c.stats.vitals[3].current = 110;
+  const direct = dungeonChoices(c,landing,[])[0];
+  assert.equal(direct.shortcut,false);
+  assert.equal(direct.gate.objCellId,0x78220001);
+  m.dungeons.bounds[entry.wcid] = { max: 16 };
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+});
+
+test("a personal Hub landing can reach a better outdoor group without claiming a dungeon entry", () => {
+  const row=(type,e={})=>({type,data:JSON.stringify(e)});
+  const stamp=row("arrival",{goal:"portal:573:hub",cell:0x78220001,at:510000});
+  const step=row("dungeon-phase",{phase:"approach",reason:"near-entrance",lb:site.lb,at:511000});
+  assert.deepEqual(replayLandings([stamp,row("session"),step]),{});
+  assert.deepEqual(replayLandings([row("arrival",{goal:"portal:573:hub",cell:0x78220101,at:510000}),step]),{});
+  const landings=replayLandings([stamp,step]);
+  assert.equal(landings[site.lb].wcid,573);
+  const make=()=>{
+    const {c,m,events}=fixture();
+    const ground={...entry,objCellId:0x79220001,level:20,wcid:15,via:"placed"};
+    const local={...site,peak:30,grounds:[ground,{...ground,x:15}]};
+    c.research.dungeons.sites=[local];
+    c.health={pressure:0,deficit:1};
+    c.pack=()=>({kits:1,kitUses:10,burdenPercent:106});
+    c.research.creatureLevels={5:8,15:20,19:50};
+    const field=fieldStudy(c),d=dungeonStudy(c,field);
+    m.dungeons.landings=landings;
+    for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
+    return {c,m,d,field,local,events};
+  };
+  for(const change of [({m})=>{m.dungeons.landings={}},({local})=>local.grounds.pop(),
+      ({local})=>local.grounds.push({...entry,x:99,wcid:19,level:50}),
+      ({m})=>{m.dungeons.bounds[573]={min:21}},({c})=>{c.health.vitae={multiplier:.96}}]) {
+    const x=make();
+    change(x);
+    assert.ok(!x.d.consider(pose,items));
+  }
+  const {c,m,d,field,events}=make();
+  assert.ok(d.consider(pose,items));
+  assert.equal(events.at(-2).type,"field-transit-plan");
+  d.sent(d.order(pose,items));
+  d.arrival(lobby.objCellId);
+  m.elapsed+=5000;
+  d.observe(lobby,items,[gate]);
+  const outside={...entry,objCellId:0x78220001};
+  m.elapsed+=30000;
+  d.observe(outside,items,[]);
+  assert.equal(field.active,false);
+  const b=make();
+  b.d.consider(pose,items);
+  b.d.sent(b.d.order(pose,items));
+  b.d.arrival(lobby.objCellId);
+  b.d.observe(lobby,items,[gate]);
+  b.m.elapsed+=35000;
+  b.d.arrival(outside.objCellId);
+  b.d.observe(outside,items,[]);
+  assert.equal(b.d.active,false);
+  assert.equal(b.field.active,true);
+  assert.equal(b.m.prospects.open.target,20);
+  assert.equal(b.m.prospects.open.transferMs,35000);
+  assert.ok(!b.events.some(e=>e.type==="dungeon-plan"||e.type==="dungeon-result"));
+  assert.deepEqual(b.m.dungeons.sites,{});
+});
+
+test("personal suppliers outside the adjacent blocks require one unambiguous ACC placement", () => {
+  const db=new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE placement(cell,x,y,z,wcid,via);
+      CREATE TABLE entity(wcid,name,kind);
+      CREATE TABLE conflict(wcid);
+      INSERT INTO entity VALUES(20,'Merchant','vendor');
+      INSERT INTO placement VALUES(2880635138,81,107,65,20,'placed')`);
+    const key="shop:20:2880635138", v={bought:10000,blocked:0,quote:{kitCost:16}};
+    const m={elapsed:2500000,markets:{[key]:v}};
+    assert.equal(lookupSuppliers(db,m)[0].supplierKey,key);
+    for (const [k,value] of [["blocked",1],["bought",2500001],["quote",{}]]) {
+      const old=v[k];v[k]=value;
+      assert.deepEqual(lookupSuppliers(db,m),[]);
+      v[k]=old;
+    }
+    const prior={elapsed:5000000,markets:{[key]:{blocked:1,failedAt:200000,quote:{at:50000,kitCost:16}}}};
+    const opened={wcid:20,kind:"vendor",basis:"observation",samples:1,predicate:"openedShop",value:2880635138};
+    const stocked={...opened,predicate:"stockedKits",value:true};
+    assert.equal(lookupSuppliers(db,prior,[opened,stocked])[0].corroborated,true);
+    const repeated={elapsed:5000000,markets:{[key]:{blocked:2,failedAt:200000,quote:{at:50000,kitCost:16}}}};
+    assert.equal(lookupSuppliers(db,repeated,[opened,stocked])[0].retry,true);
+    assert.deepEqual(lookupSuppliers(db,{...repeated,elapsed:3700000},[opened,stocked]),[]);
+    assert.deepEqual(lookupSuppliers(db,repeated,[opened,stocked,{...opened,predicate:"blockedApproach",samples:2}]),[]);
+    repeated.markets[key].blocked=3;
+    assert.deepEqual(lookupSuppliers(db,repeated,[opened,stocked]),[]);
+    assert.equal(lookupSuppliers(db,{...m,elapsed:4000000})[0].supplierKey,key);
+    assert.deepEqual(lookupSuppliers(db,{...m,elapsed:21610000}),[]);
+    for (const evidence of [[opened],[stocked],[{...opened,value:2880635137},stocked],
+      [opened,stocked,{...stocked,value:false}],[opened,stocked,{...opened,predicate:"blockedApproach",samples:2}]])
+      assert.deepEqual(lookupSuppliers(db,prior,evidence),[]);
+    db.exec("INSERT INTO conflict VALUES(20)");
+    assert.deepEqual(lookupSuppliers(db,m),[]);
+    db.exec("DELETE FROM conflict; INSERT INTO placement SELECT * FROM placement");
+    assert.deepEqual(lookupSuppliers(db,m),[]);
+  } finally {db.close()}
+});
+
+test("town routes require distinct map-aligned ACC exits and a creature-free hall", () => {
+  const db=new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE entity(wcid,name,kind,level);CREATE TABLE conflict(wcid);
+      CREATE TABLE placement(lb,cell,x,y,z,wcid,via);
+      INSERT INTO entity VALUES (41,'Portal to Town Network','portal',NULL),(99,'Hunter','creature',20);
+      INSERT INTO placement VALUES(0x32d9,0x32d90034,155.56,83.55,52,41,'placed'),
+        (0xa9b4,0xa9b40010,111,121,78,99,'placed')`);
+    const claims=[{kind:"dungeon",name:"Town Network",property:"description",refs:["acc"]}];
+    const lines=["71.9981\t-61.3018\t-96.6833\t-101.6583\tTown Network Portal(North)"];
+    for(let i=0;i<4;i++) {
+      db.prepare("INSERT INTO entity VALUES(?,?,'portal',NULL)").run(i+1,"Portal to Town"+i);
+      db.prepare("INSERT INTO placement VALUES (7,?,?,-40,0,?,'placed')").run(0x70120+i,54+12*i,i+1);
+      lines.push("-96.5167\t"+(-101.725+i*.05)+"\t42.0796\t33.6000\tTown Network (N L 1) to Town"+i);
+    }
+    const read=(lines,conflicts=[])=>networkGuide(db,claims,new Set(conflicts),lines.join("\n"));
+    const data=read(lines);
+    assert.equal(data.lb,7);
+    assert.equal(data.towns.length,4);
+    assert.equal(data.towns[0].landing.objCellId,0xa9b40019);
+    assert.equal(data.towns[0].grounds.length,1);
+    assert.deepEqual(data.occupied,[]);
+    db.exec(`INSERT INTO entity VALUES(80,'Keeper','vendor',NULL),(81,'Cook','npc',NULL);
+      INSERT INTO placement VALUES(7,0x7013f,69,-17,0,80,'placed'),(7,0x7013f,70,-16,0,81,'placed')`);
+    assert.deepEqual(read(lines).occupied,[0x7013f]);
+    assert.equal(read(lines,[2]),undefined);
+    assert.equal(read(lines.slice(1)),undefined);
+    assert.equal(read([...lines.slice(0,4),lines[4].replace("Town3","Town4")]),undefined);
+    db.exec("UPDATE entity SET name='Town3' WHERE wcid=4");
+    const quiet=read([...lines.slice(0,4),lines[4].replace("42.0796","2.2577")]);
+    assert.equal(quiet.towns.find(t=>t.name==="Town3").grounds.length,0);
+    db.exec("INSERT INTO placement VALUES(7,0x70130,12,13,0,99,'placed')");
+    assert.equal(read(lines),undefined);
+  } finally {db.close();}
+});
+
+test("only an unused gate entirely within the shopping pause retains the network retry time",()=>{
+  const phase=(at,phase,reason)=>({type:"field-transit-phase",data:JSON.stringify({at,name:"Town",phase,reason})});
+  for (const change of ["idle","attempt","reset","late","mismatch"]) {
+    const state={networkAfter:1000000,townUntil:{7:3700000}};
+    const rows=[phase(1000,"approach","home"),phase(31000,"hub","arrival")];
+    if (change==="attempt" || change==="reset") rows.push({type:change==="reset"?"session":"decision",data:"{}"});
+    rows.push(phase(change==="late"?122000:87000,"return","blocked"));
+    rows.push({type:"field-transit-result",data:JSON.stringify({at:100000,wcid:7,reached:false,
+      viaTown:change==="mismatch"?"Other":"Town",reason:"blocked"})});
+    replayIdleHall(state,rows);
+    assert.equal(state.townUntil[7],change==="idle"?1000000:3700000);
+  }
+});
+
+test("a busy hall takes the clear aisle, retaining a sole passage and one measured reroute",()=>{
+  const a=lobby.objCellId,b=a+1,f=a+2,d=a+3;
+  const cell=(x,y,...neighbors)=>({pos:{x,y,z:8},neighbors});
+  const graph=new Map([[a,cell(0,0,b,f)],[b,cell(5,0,a,d)],[f,cell(0,5,a,d)],[d,cell(5,5,b,f)]]);
+  const goal={...gate,objCellId:d,dungeon:7,hub:a>>>16,occupied:[b]};
+  const legs=route(graph,lobby,goal);
+  assert.equal(legs[0].lb,f);
+  const bypass=hallBypass(graph,lobby,goal,legs);
+  assert.equal(bypass.edge,edgeKey(a,f));
+  assert.equal(bypass.legs[0].lb,b);
+  assert.equal(hallBypass(graph,lobby,goal,legs,[edgeKey(a,b)]),undefined);
+  assert.equal(hallBypass(graph,lobby,{...goal,rerouted:true},legs),undefined);
+});
+
+function trialFixture() {
+  const {c,m,events}=fixture();
+  c.stats.level=m.level=26;
+  c.stats.vitals[3].current=156;
+  c.health={pressure:.1,deficit:1,expected:112,enduranceReview:{expected:165}};
+  const kit={kits:1,kitUses:8,burdenPercent:110};
+  c.pack=()=>kit;
+  const field=fieldStudy(c);
+  const from={...pose,objCellId:0x78220001};
+  const high={...pose,objCellId:0x79220001,name:"Upper",level:30,wcid:55,via:"placed"};
+  const grounds=[high,{...high,x:14,wcid:56,name:"Other",via:"generator"},
+    {...high,x:50,level:20,wcid:44,name:"Base",via:"generator"}];
+  c.facts=new Map(grounds.map(p=>[p.wcid,{...p,family:"beast",difficulty:"Low",behavior:"Melee"}]));
+  c.research.creatureLevels={5:8,55:30,56:30,44:20,99:60};
+  m.yields={44:{n:6,sum:6000}};
+  for(let i=0;i<6;i++) m.prospects.recent.push({at:c.now-i,gain:500,wcid:5});
+  const plan=()=>townTrial(c,from,encounterReview(c),grounds);
+  const begin=()=>field.landed({...plan(),viaTown:"Town"},from,c.now,m.lastXp);
+  return {c,m,events,field,kit,plan,begin,grounds,live:{...high,kind:"creature",guid:100}};
+}
+
+test("a higher tier needs a familiar family, a corroborated pair and a safe approach",()=>{
+  const {plan}=trialFixture();
+  assert.equal(plan().target,30);
+  assert.equal(plan().trial.receipts,6);
+  for(const change of [
+    ({grounds:g})=>g[0].via="generator",
+    ({grounds:g})=>g.push({...g[0],x:20}),
+    ({grounds:g})=>g.push({...g[0],x:-80,level:60,wcid:99}),
+    ({grounds:g})=>g[0].name="Unrelated",
+    ({c})=>c.facts.get(44).family="other",
+    ({m})=>m.yields[44].n=5,
+    ({c})=>c.health.vitae={multiplier:.99},
+    ({kit})=>kit.kitUses=7,
+    ({c})=>c.stats.level=25,
+    ({c})=>c.stats.vitals[3].current=128,
+    ({m})=>m.prospects.losses.push({at:m.elapsed-1000}),
+    ({m})=>m.prospects.trialAfter=m.elapsed+1
+  ]) {
+    const f=trialFixture();
+    change(f);
+    assert.equal(f.plan(),undefined,String(change));
+  }
+});
+
+test("a seasonal generator cannot veto a quiet landing all year; actual sightings always count",()=>{
+  const {c,m}=fixture();
+  const p={...pose,via:"generator",name:"Visitor",kind:"creature",level:42,wcid:70};
+  const claims=[
+    ["item","season","October"],["creature","source","Fair"],["creature","introduced_in","Fair event (October 2005)"]
+  ].map(([kind,property,value])=>({name:p.name,refs:["evidence"],kind,property,value}));
+  const compile=(rows,ids=[p])=>seasonalSpawns(rows,ids);
+  assert.deepEqual(compile(claims.slice(1)),{});
+  assert.deepEqual(compile(claims,[p,{...p,wcid:71}]),{});
+  assert.deepEqual(compile([...claims,{...claims[0],value:"April"}]),{});
+  const rule=compile(claims)[70];
+  assert.equal(rule.month,10);
+  rule.month=(new Date().getUTCMonth()+1)%12+1;
+  c.research.seasonal={70:rule}; c.research.creatureLevels={70:42};
+  const check=(q=p,live=[],at=pose)=>approachHazards(c,[q],live,at).length;
+  assert.equal(check(),0);
+  assert.equal(approachHazards(c,[p]).length,1);
+  assert.equal(check({...p,via:"placed"}),1);
+  assert.equal(check(p,[],{...pose,x:110}),1);
+  assert.ok(check(p,[p])>0);
+  c.research.grounds=[p];
+  assert.ok(check()>0);
+  delete c.research.grounds;
+  rule.month=new Date().getUTCMonth()+1;
+  assert.equal(check(),1);
+});
+
+test("an isolated pair of another family requires a real same-tier win and a second reserve check",()=>{
+  for (const mode of ["ready","missing","swarm","generator","injured","kit","wrong-kind","early"]) {
+    const {c,m,plan,kit,grounds,field,live}=trialFixture();
+    m.level=c.stats.level=27;
+    kit.kitUses=mode==="kit"?9:10;
+    grounds.length=1;
+    grounds.push({...grounds[0],x:31,via:mode==="generator"?"generator":"placed"});
+    if (mode==="swarm") grounds.push({...grounds[0],x:110});
+    c.facts.set(60,{level:30,behavior:mode==="wrong-kind"?"Caster":"Melee",difficulty:"Low"});
+    c.research.creatureLevels[60]=30;
+    if (mode!=="missing") m.yields[60]={n:1,sum:5000};
+    if (mode==="injured") c.stats.vitals[1].current=105;
+    if (mode==="early") c.stats.vitals[3].current=120;
+    const trial=plan();
+    if (mode!=="ready") { assert.equal(trial,undefined,mode);continue; }
+    assert.equal(trial.trial.sameTier,true);
+    const from={...pose,objCellId:0x78220001};
+    assert.equal(field.landed({...trial,viaTown:"Town"},from,c.now,m.lastXp),true);
+    c.stats.vitals[3].current=120;
+    field.observe(from,[]);
+    assert.ok(m.prospects.open);
+    field.observe(live,[live]);
+    assert.equal(trialContact(m,live),false);
+    assert.equal(m.prospects.open,undefined);
+  }
+});
+
+test("a trial only lifts the cap for a freshly seen resident and ends with a receipt or a hazard",()=>{
+  for(const stop of ["award","crowd","hp","unrecognised"]) {
+    const {begin,field,m,events,live,c}=trialFixture();
+    assert.equal(begin(),true);
+    assert.equal(trialContact(m,live),false);
+    field.observe(live,[live]);
+    assert.equal(trialContact(m,live),true);
+    assert.equal(trialContact(m,{...live,guid:102}),false);
+    assert.equal(trialContact(m,{...live,x:150}),false);
+    m.elapsed+=500;
+    assert.equal(trialContact(m,live),false);
+    const scan=[live];
+    if (stop==="crowd") scan.push({...live,guid:101},{...live,guid:102});
+    if (stop==="hp") c.stats.vitals[1].current=107;
+    if (stop==="unrecognised") scan.push({...live,wcid:66,guid:104});
+    if (stop==="award") m.prospects.recent.push({at:c.now,gain:5200,wcid:55});
+    field.observe(live,scan);
+    assert.equal(events.at(-1).reason,stop==="award"?"sampled":"reassess");
+    assert.equal(trialContact(m,live),false);
+    assert.ok(m.prospects.trialAfter>c.now);
+  }
+});
+
+test("two independently observed Town Network transfers can start a surface journey without claiming entry", () => {
+  const start={...pose,wcid:410,name:"Portal to Town Network",kind:"portal",guid:51};
+  const hall={...lobby,objCellId:0x70120};
+  const gate={...hall,wcid:411,name:"Portal to East",kind:"portal",guid:54};
+  const landing={...entry,objCellId:0x78220001,z:0,town:true};
+  const make=()=>{
+    const {c,m,events}=fixture();
+    const ground={...entry,objCellId:0x79220001,level:20,wcid:15,via:"placed"};
+    const town={gate,name:"East",landing,grounds:[ground,{...ground,x:15}]};
+    c.research.dungeons.sites=[{...site,peak:40}];
+    c.research.dungeons.network={lb:7,gates:[start],towns:[town],refs:["map"]};
+    c.health={pressure:0,deficit:1};
+    c.pack=()=>({kits:1,kitUses:10,burdenPercent:106});
+    c.research.creatureLevels={5:8,15:20,19:50};
+    c.bot.host.TryGetObjectIntProperty=()=>1;
+    m.returnPoint={...pose,at:c.now};
+    const field=fieldStudy(c),d=dungeonStudy(c,field);
+    for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
+    return {c,m,d,field,town,events};
+  };
+  for(const change of [({m})=>{m.returnPoint=null},({m})=>{m.dungeons.bounds[410]={min:21}},
+    ({m})=>{m.dungeons.bounds[411]={max:17}},({m})=>{m.dungeons.networkAfter=m.elapsed+100},
+    ({town})=>town.grounds.pop(),({town})=>town.grounds.push({...landing,wcid:19,level:50}),
+    ({c})=>{c.health.vitae={multiplier:.95}}]) {
+    const x=make();change(x);assert.ok(!x.d.consider(pose,[]));
+  }
+  const far={...pose,objCellId:0x4b220001};
+  // A supply route does not require a hunting spawn and never
+  // creates a journey receipt for a creature or a dungeon.
+  for (const mode of ["reached","not-empty","one-report","safe-local","hazard","interrupted"]) {
+    const {c,m,d,town,field,events}=make();
+    const key="shop:22:961,272";
+    const stall={...landing,wcid:22,name:"Shopkeeper",kind:"vendor",via:"placed",
+      supplierKey:key,samples:mode==="one-report" ? 1:2};
+    town.grounds=mode==="hazard" ? [{...landing,wcid:19,level:50}]:[];
+    town.shops=[stall];
+    m.markets={old:{blocked:mode==="safe-local" ? 0:2,failedAt:m.elapsed-30000,quote:{kitCost:17}}};
+    c.bot.combat.underAttack=()=>false;
+    c.pack=()=>({kits:mode==="not-empty" ? 1:0,kitUses:mode==="not-empty" ? 5:0,
+      mainFree:2,free:2,burdenPercent:95,pyreals:216});
+    assert.equal(!!d.consider(pose,[],[]),mode==="reached" || mode==="interrupted",mode);
+    if (!d.active) continue;
+    assert.equal(m.dungeons.open.outdoor.supplier,key);
+    assert.equal(m.resupply,undefined);
+    c.bot.host.TryGetObjectIntProperty=(guid,prop)=>prop===86 ? 1 : 275;
+    d.arrival(hall.objCellId);
+    d.observe(hall,[],[gate]);
+    if (mode==="interrupted") c.stats.vitals[1].current=60;
+    m.elapsed+=30000;
+    d.arrival(landing.objCellId);
+    d.observe(landing,[],[]);
+    assert.equal(m.resupply?.key,mode==="reached"?key:undefined);
+    assert.equal(field.active,false);
+    assert.ok(!events.some(e=>e.type==="dungeon-enter" || e.type==="journey"));
+  }
+  for (const mode of ["pair","loss","rare","third","stamina","hp","distance","landing"]) {
+    const {c,m,d,town,field}=make();
+    m.level=c.stats.level=26;
+    m.yields={15:{n:mode==="rare" ? 5 : 6,sum:22000}};
+    c.health={pressure:.2,deficit:1,vitae:{multiplier:mode==="loss" ? .96 : .969999969},
+      expected:116,enduranceReview:{expected:170}};
+    c.stats.vitals[3].current=mode==="stamina" ? 128 : 161;
+    if (mode==="third") town.grounds.push({...town.grounds[0],x:67,via:"generator"});
+    if (mode==="distance") for (const p of town.grounds) p.objCellId=0x7d220001;
+    if (mode==="hp") c.health.expected=120;
+    assert.equal(!!d.consider(pose,[],[]),mode==="pair" || mode==="landing",mode);
+    if (!d.active) continue;
+    assert.ok(m.dungeons.open.outdoor.recovering);
+    c.bot.host.TryGetObjectIntProperty=(guid,prop)=>prop===86 ? 1 : 275;
+    d.arrival(hall.objCellId);
+    d.observe(hall,[],[gate]);
+    if (mode==="landing") c.stats.vitals[1].current=95;
+    m.elapsed+=30000;
+    d.arrival(landing.objCellId);
+    d.observe(landing,[],[]);
+    assert.equal(field.active,mode==="pair");
+  }
+  for(const mode of ["pair","third","unknown","low","peer"]) {
+    const {c,m,d,town}=make();
+    c.stats.level=m.level=mode==="peer" ? 24 : 26;
+    m.yields={15:{n:mode==="unknown" ? 5 : 6,sum:19000}};
+    c.pack=()=>({kits:1,kitUses:mode==="low" ? 4 : 5,burdenPercent:115});
+    if (mode==="third") town.grounds.push({...town.grounds[0],wcid:5,level:8});
+    d.consider(pose,[],[]);
+    assert.equal(d.active,mode==="pair",mode);
+    if (d.active) assert.equal(m.dungeons.open.outdoor.reserveUses,5);
+  }
+  for(const ready of [false,true]) {
+    const {c,m,d,events}=make();
+    c.research.vitals={rest:{refs:["regen"]}};
+    const st=c.stats.vitals[3];
+    st.current=80;
+    assert.equal(d.consider(pose,[],[]),true);
+    assert.equal(st.current,80);
+    assert.equal(events.at(-1).type,"field-transit-rest");
+    assert.equal(events.at(-1).fieldTarget,20);
+    assert.equal(m.fatigue.target,113);
+    assert.equal(d.active,false);
+    st.current=m.fatigue.target;
+    delete m.fatigue;
+    m.elapsed+=66000;
+    if (!ready) c.pack=()=>({kitUses:4,kits:1,burdenPercent:106});
+    d.consider(pose,[],[]);
+    assert.equal(d.active,ready);
+    if (ready) assert.equal(events.find(e=>e.type==="field-transit-plan").prepMs,66000);
+  }
+  const threat={...far,kind:"creature",guid:123};
+  for(const mode of ["unverified","threat","cooldown","stale","away","signal","weak","home"]) {
+    const {c,m,d,field,events}=make();
+    if (mode!=="unverified") c.bot.combat.underAttack=()=>false;
+    const live=mode==="threat" ? [threat] : [];
+    if (mode==="cooldown") m.recallAfter=c.now+12000;
+    if (mode==="stale") m.returnPoint.at=c.now-7200001;
+    if (["unverified","threat","cooldown","stale"].includes(mode)) {
+      assert.ok(!d.consider(far,[],live),mode);
+      continue;
+    }
+    m.returnPoint.at-=120000;
+    assert.equal(d.consider(far,[],live),true,mode);
+    assert.equal(d.focus(),true);
+    assert.equal(d.order(far,[],true,[threat]),undefined);
+    const action=d.order(far,[],true,[]);
+    assert.equal(action.network,gate.wcid);
+    d.sent(action);
+    assert.equal(d.order(far,[],true,[]),undefined);
+    m.elapsed+=12000;
+    const actual=mode==="away" ? {...pose,x:44} : pose;
+    d.arrival(actual.objCellId);
+    if (mode!=="signal") m.returnPoint={...actual,at:m.elapsed};
+    if (mode==="weak") c.stats.vitals[1].current=77;
+    d.observe(actual,[],[]);
+    assert.equal(d.active,mode==="home",mode);
+    assert.equal(field.active,false);
+    if (d.active) {
+      assert.equal(m.dungeons.open.phase,"approach");
+      assert.equal(m.dungeons.open.signal,undefined);
+    } else assert.equal(events.at(-1).reason,"home-unconfirmed");
+  }
+  for(const failure of ["elsewhere","low","success"]){
+    const {c,m,d,field,events}=make();
+    c.bot.host.TryGetObjectIntProperty=(guid,prop)=>prop===86?1:275;
+    assert.equal(d.consider(pose,[]),true);
+    assert.equal(d.options(pose,[start],[]).length,0);
+    d.observe(pose,[],[start]);
+    assert.equal(d.options(pose,[start],[])[0].wcid,start.wcid);
+    assert.equal(d.order(pose,[]),undefined);
+    d.arrival(hall.objCellId);
+    m.elapsed+=5000;
+    d.observe(hall,[],[gate]);
+    assert.equal(d.options(hall,[gate],[])[0].wcid,gate.wcid);
+    assert.equal(field.active,false);
+    const outside={...landing,z:128,x:failure==="elsewhere"?85:11};
+    delete outside.town;
+    d.arrival(outside.objCellId);
+    if (failure==="low")c.stats.vitals[3].current=60;
+    m.elapsed+=25000;
+    d.observe(outside,[],[]);
+    assert.equal(field.active,failure==="success");
+    if (field.active) {
+      assert.equal(m.prospects.open.viaTown,"East");
+      assert.equal(m.prospects.open.viaHub,undefined);
+    }
+    assert.equal(d.active,false);
+    assert.deepEqual(m.dungeons.sites,{});
+    assert.ok(!events.some(e=>e.type==="dungeon-plan" || e.type==="dungeon-result"));
+    assert.ok(m.dungeons.townUntil[411]>c.now);
+  }
+});
+
+test("a walking trip can prepare for better encounters without committing to a stale group",()=>{
+  for(const changed of [false,true]) {
+    const {c,m,events}=fixture();
+    c.health={pressure:0,deficit:0};
+    c.pack=()=>({kits:1,kitUses:10,burdenPercent:106});
+    c.research.vitals={rest:{refs:["regen"]}};
+    c.research.creatureLevels={5:8,44:21};
+    c.research.regional=[1,2,3].map(x=>({...pose,x,wcid:44,objCellId:0x46220001,level:21,via:"placed"}));
+    c.research.dungeons.sites=[{...site,peak:35}];
+    const field=fieldStudy(c),d=dungeonStudy(c,field);
+    const st=c.stats.vitals[3];
+    st.current=49;
+    for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
+    const start=c.now;
+    assert.ok(d.consider(pose,items,[]));
+    assert.equal(events.at(-1).type,"journey-prepare");
+    assert.equal(st.current,49);
+    assert.ok(m.fatigue.surface);
+    assert.equal(m.dungeons.preparation.center,undefined);
+    const choices=[{kind:"scout",...pose,x:50}];
+    field.steer(choices,pose);
+    assert.equal(field.active,false);
+    m.elapsed+=60000;
+    st.current=m.fatigue.target;
+    delete m.fatigue;
+    if (changed) c.research.regional=[];
+    field.steer(choices,pose);
+    assert.equal(field.active,!changed);
+    if (field.active) {
+      assert.equal(m.prospects.open.target,21);
+      assert.equal(m.prospects.open.start,start);
+      assert.equal(m.prospects.open.prepMs,60000);
+    }
+  }
+});
+
+test("a nearby exit is one leg of a peer dungeon trip and cannot establish dungeon entry", () => {
+  const outside={...entry,objCellId:0x78220001};
+  const hall={...lobby,objCellId:0x70120};
+  const entrance={...entry,objCellId:0x7a220000,wcid:212,name:"Undercroft"};
+  const insideOther={...inside,objCellId:0x40050100};
+  const threat={...outside,objCellId:0x79220001,wcid:99,level:40,kind:"creature"};
+  function make(town=false) {
+    const {c,m,events}=fixture();
+    const source={...site,peak:35,grounds:[{...outside,level:8,wcid:5,via:"placed"}]};
+    const other={...site,lb:0x4005,name:entrance.name,shortcut:undefined,entrances:[entrance],
+      mean:20,peak:20,population:[{wcid:44,n:40,level:20}]};
+    c.research.dungeons.sites=[source,other];
+    c.health={pressure:0,deficit:1};
+    c.pack=()=>({kits:1,kitUses:10,burdenPercent:106});
+    c.research.creatureLevels={5:8,44:20,99:40};
+    m.yields={44:{n:4,sum:12000}};
+    if (town) {
+      const start={...pose,wcid:410,name:"Network"};
+      const exit={...hall,wcid:411,name:"East"};
+      c.research.dungeons.network={lb:7,gates:[start],refs:[],towns:[
+        {gate:exit,name:"East",landing:{...outside,town:true},grounds:source.grounds}]};
+      m.returnPoint={...pose,at:c.now};
+    } else m.dungeons.landings={[site.lb]:{cell:outside.objCellId,wcid:573,at:c.now-20000}};
+    const field=fieldStudy(c),d=dungeonStudy(c,field);
+    for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
+    return {c,m,d,field,source,other,events};
+  }
+  for(const change of [
+    ({source})=>source.grounds.push(threat),
+    ({other})=>other.entrances.push(entry),
+    ({other})=>{other.entrances=[{...entrance,building:true}]},
+    ({other})=>{other.peak=21},
+    ({other})=>{other.entrances=[{...entrance,objCellId:0x80220000}]},
+    ({other,m})=>{m.dungeons.sites[other.lb]={closeCall:true}},
+    ({m})=>{m.dungeons.bounds[212]={min:22}},
+    ({m})=>{m.dungeons.landings[site.lb].at=m.elapsed-21600001},
+    ({c})=>{c.pack=()=>({kits:1,kitUses:7,burdenPercent:100})},
+    ({c})=>{c.stats.vitals[3].current=119}]) {
+    const x=make();change(x);assert.ok(!x.d.consider(pose,items));
+  }
+  for(const test of ["hub","town","changed","sheet","danger","reserve","bounds","supplies"]) {
+    const town=test==="town";
+    const {c,m,d,field,other,events}=make(town);
+    const at=m.elapsed;
+    assert.ok(d.consider(pose,items),test);
+    assert.equal(m.dungeons.open.outdoor.dungeon,other.lb);
+    if (!town) d.sent(d.order(pose,items));
+    const intermediate=town ? hall : lobby;
+    d.arrival(intermediate.objCellId);
+    m.elapsed+=10000;
+    d.observe(intermediate,items,[]);
+    assert.equal(m.dungeons.open.phase,"hub");
+    m.elapsed+=30000;
+    if (test==="changed") c.stats.level++;
+    if (test==="sheet") c.stats.vitals[1].current=96;
+    if (test==="bounds") m.dungeons.bounds[212]={max:18};
+    if (test==="supplies") c.pack=()=>({kits:1,kitUses:5,burdenPercent:91});
+    d.arrival(outside.objCellId);
+    d.observe(outside,items,test==="danger" ? [threat] : []);
+    assert.equal(field.active,false);
+    assert.deepEqual(m.dungeons.sites,{});
+    if (!["town","hub","reserve"].includes(test)) {
+      assert.equal(d.active,false,test);
+      assert.equal(events.at(-1).reason,"reassess");
+      continue;
+    }
+    assert.equal(m.dungeons.open.gate.wcid,entrance.wcid);
+    assert.equal(m.dungeons.open.phase,"approach");
+    assert.equal(m.dungeons.open.start,at);
+    assert.equal(m.dungeons.open.prepMs,undefined);
+    assert.equal(m.dungeons.open.signal,undefined);
+    if (test==="reserve") {
+      c.stats.vitals[3].current=85;
+      d.observe(outside,items,[]);
+      assert.equal(d.active,false);
+      assert.equal(events.at(-1).entered,false);
+      continue;
+    }
+    m.elapsed+=60000;
+    d.arrival(insideOther.objCellId);
+    d.observe(insideOther,items,[]);
+    assert.equal(m.dungeons.open.phase,"inside");
+    assert.equal(m.dungeons.open.entry-at,100000);
+  }
+  // Peer groups in walking range should also win over a low-level
+  // dungeon, unless all the evidence is a lone distant outlier.
+  for(const sparse of [false,true]) {
+    const {c,d,source,m,other}=make();
+    source.peak=source.mean=15;
+    const point={...pose,objCellId:sparse ? 0x49220001 : 0x45220001,wcid:44};
+    c.research.grounds=[point,...Array.from({length:6},(_,i)=>{
+      c.research.creatureLevels[60+i]=8;
+      return {...point,wcid:60+i};
+    })];
+    assert.equal(!!d.consider(pose,items),sparse);
+    if (sparse) assert.equal(m.dungeons.open.outdoor.dungeon,other.lb);
+  }
+});
+
+test("a gap between dungeon tiers needs personal receipts, a safe build and room to return", () => {
+  const {c,m} = fixture();
+  c.stats.level = m.level = 28;
+  const bag = {kits:1,kitUses:8,burdenPercent:120};
+  c.pack = () => bag;
+  c.health = {pressure:.1,deficit:1,expected:112};
+  const higher = {...site,mean:30,peak:30,population:[{wcid:55,level:30,n:40}]};
+  const easier = {...site,lb:40,mean:20,peak:20,population:[{wcid:56,level:20,n:40}]};
+  c.research.dungeons.sites = [easier,higher];
+  c.research.creatureLevels = {53:30,54:20,55:30,56:20};
+  m.yields = {53:{n:2,sum:10000},54:{n:8,sum:30000}};
+  const pick = () => dungeonChoices(c,pose,items)[0];
+  assert.equal(pick().lb,40);
+  m.yields[53].n = 3;
+  const best = pick();
+  assert.equal(best.lb,site.lb);
+  assert.equal(best.demonstrated,30);
+  assert.equal(best.returnFloor,79);
+  assert.equal(best.reserve,124);
+  higher.spacing=[{level:30,n:40,single:3,paired:6}];
+  const sparse={...higher,lb:41,spacing:[{level:30,n:40,single:24,paired:8}]};
+  c.research.dungeons.sites.push(sparse);
+  assert.equal(pick().lb,41);
+  assert.equal(pick().isolation,.7);
+  c.research.dungeons.sites.pop();
+  delete higher.spacing;
+  for (const [o,k,v] of [[bag,"kitUses",5],[bag,"burdenPercent",150],[higher,"min",29],
+      [higher,"peak",31],[higher,"alternatePeak",30],[c.health,"deficit",4],
+      [c.stats.vitals[3],"current",123],[c.stats.vitals[1],"current",106],
+      [c.health,"vitae",{multiplier:.99}],[c.health,"pressure",.4]]) {
+    const old = o[k];
+    o[k]=v;
+    assert.notEqual(pick()?.lb,site.lb,k);
+    o[k]=old;
+  }
+  m.dungeons.sites[site.lb]={deaths:1,reason:"death"};
+  assert.equal(pick().lb,40);
+});
+
+test("a first higher-tier sample needs a familiar resident, isolated peers and an ample return reserve", () => {
+  const {c,m,d,events}=fixture();
+  c.stats.level=m.level=26;
+  c.stats.vitals[3].current=160;
+  const bag={kits:1,kitUses:12,burdenPercent:120};
+  c.pack=()=>bag;
+  c.health={pressure:.1,deficit:1,expected:112};
+  const population=[{level:20,wcid:15,n:6},{level:30,wcid:16,n:17}];
+  const upper={level:30,n:17,single:9,paired:2};
+  const mixed={...site,n:23,peak:30,mean:630/23,population,spacing:[{level:20,n:6,single:2,paired:1},upper]};
+  c.research.dungeons.sites=[mixed];
+  c.research.creatureLevels={7:8,15:20,16:30};
+  c.facts=new Map(population.map(p=>[p.wcid,{...p,family:"mite",difficulty:"Low",behavior:"Melee"}]));
+  m.prospects={recent:Array.from({length:8},()=>({at:c.now,wcid:7})),receipts:[]};
+  m.yields={15:{n:6,sum:21840}};
+  const pick=()=>dungeonChoices(c,pose,items)[0];
+  const result=pick();
+  assert.equal(result.firstTier.level,20);
+  assert.equal(result.firstTier.receipts,6);
+  assert.equal(result.demonstrated,undefined);
+  assert.equal(result.reserve,132);
+  assert.equal(result.returnFloor,90);
+  const previous={entries:1,reason:"reserve",value:.2,recallLoss:43,staminaPerKill:41,
+    build:{hp:110,stamina:161}};
+  m.dungeons.sites[site.lb]=previous;
+  assert.ok(pick()?.firstTier);
+  for(const change of [{entries:2},{deaths:1},{closeCall:true},{reason:"withdrawal"},{value:0},
+    {recallLoss:51},{staminaPerKill:42},{build:{hp:113,stamina:151}},
+    {encounters:{near:1,known:1}},{encounters:{known:3,near:0}}]){
+    m.dungeons.sites[site.lb]={...previous,...change};
+    assert.equal(pick(),undefined);
+  }
+  delete m.dungeons.sites[site.lb];
+  for (const [obj,key,value] of [[m.yields[15],"n",5],[upper,"single",8],[upper,"n",16],
+      [c.facts.get(16),"family","other"],[c.facts.get(16),"behavior","Mixed"],
+      [c.facts.get(16),"difficulty","Hard"],[bag,"kitUses",9],[mixed,"min",27],
+      [c.stats.vitals[3],"current",131],[c.stats.vitals[1],"current",109],
+      [c.health,"vitae",{multiplier:.99}],[c.health,"expected",120],[m.prospects,"recent",[]],
+      [c.bot.host,"RecallToLifestone",undefined],[m.dungeons.sites,mixed.lb,{entries:1}]]) {
+    const old=obj[key]; obj[key]=value;
+    assert.equal(pick(),undefined,key);
+    obj[key]=old;
+  }
+  c.research.dungeons.sites.push({...site,lb:33,peak:23,mean:23,population:[{level:23,n:40,wcid:18}]});
+  assert.deepEqual(dungeonChoices(c,pose,items).map(p=>p.lb),[33]);
+  c.research.dungeons.sites.pop();
+  assert.equal(d.consider(pose,items),true);
+  assert.ok(m.dungeons.open.stepUp);
+  assert.ok(events.some(e=>e.type==="dungeon-plan" && e.firstTier?.wcid===15));
+});
+
+test("confirmed indoor encounters use the live level and stop at the return decision",()=>{
+  const run={lb:site.lb,entry:12345,phase:"inside"};
+  const hit={level:25,creatureLevel:20,pose:inside,gain:3640,at:12346};
+  for(const change of [{pose},{pose:lobby},{at:12344},{gain:0},{creatureLevel:undefined}])
+    indoorReceipt(run,{...hit,...change});
+  assert.equal(run.encounters,undefined);
+  indoorReceipt(run,hit);
+  indoorReceipt(run,{...hit,level:26});
+  run.exit=12347;
+  indoorReceipt(run,{...hit,at:12348});
+  assert.deepEqual(run.encounters,{known:2,near:1});
+});
+
+test("linked quest advice informs a cautious local visit but cannot waive admission or reserves", () => {
+  const { c,m } = fixture();
+  const place = { ...site, peak:21, recommended:{level:10,quest:"Treasures",refs:["guide"]} };
+  c.research.dungeons.sites = [place];
+  const bag = { kits:1,kitUses:10,burdenPercent:120 };
+  c.pack = () => bag;
+  c.health = { deficit:1,pressure:.1 };
+  const pick = () => dungeonChoices(c,landing,[])[0];
+  assert.equal(pick().reserve,108);
+  assert.equal(pick().recommendation.quest,"Treasures");
+  assert.equal(dungeonChoices(c,pose,items).length,0);
+  for (const [obj,k,v] of [[bag,"kitUses",4],[bag,"burdenPercent",155],[place,"peak",22],
+    [place,"mean",18],[place,"min",21],[place,"recommended",undefined],[place.recommended,"level",21],
+    [c.stats.vitals[3],"current",100],[c.stats.vitals[1],"current",100],[c.health,"pressure",.3]]) {
+    const original = obj[k];
+    obj[k] = v;
+    assert.equal(pick(),undefined,k);
+    obj[k] = original;
+  }
+  m.dungeons.sites[site.lb] = { entries:1, reason:"withdrawal" };
+  assert.equal(pick(),undefined);
+  place.peak = 18;
+  assert.equal(pick().reserve,124);
+  bag.kitUses = 1;
+  assert.equal(pick(),undefined);
+});
+
+test("periodic reviews explain idle field choices and distinguish risk from distance", () => {
+  const { c, d, events, m } = fixture();
+  c.stats.vitals[3].current = 10;
+  d.consider(pose,items);
+  assert.equal(events.at(-1).type,"dungeon-review");
+  assert.equal(events.at(-1).hold,"stamina");
+  assert.equal(events.at(-1).afterRest.best,site.name);
+  assert.equal(events.at(-1).afterRest.shortfall,56);
+  assert.equal(events.at(-1).afterRest.candidates,1);
+  assert.equal(events.at(-1).candidates,0);
+  m.elapsed += 20000;
+  d.consider(pose,items);
+  assert.equal(events.length,1);
+  c.stats.vitals[3].current = 152;
+  m.elapsed += 120000;
+  d.consider(pose,[]);
+  assert.deepEqual(events.at(-1).excluded,{unavailable:1});
+  c.health = { pressure:1 };
+  m.elapsed += 120000;
+  d.consider(pose,items);
+  assert.deepEqual(events.at(-1).excluded,{peak:1});
+  assert.equal(events.at(-1).candidates,0);
+  assert.equal(d.active,false);
+});
+
+test("honor gate cooldowns before travelling, without carrying an expired streak into a new trip", () => {
+  const { c,d,m } = fixture();
+  const key = "portal:573:hub";
+  for (let i=0;i<3;i++) record(m,key,"blocked",5000);
+  assert.equal(dungeonChoices(c,pose,items).length,0);
+  assert.equal(dungeonChoices(c,landing,items)[0].shortcut,false);
+  m.cooldown["portal:92:approach"] = m.elapsed + 9000;
+  assert.equal(dungeonChoices(c,landing,items).length,0);
+  m.elapsed += 120001;
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(lobby.objCellId);
+  d.observe(lobby,items,[]);
+  const [g] = d.options(lobby,[],[]);
+  assert.equal(g.key,key);
+  for (let i=1;i<=2;i++) {
+    m.elapsed += 4000;
+    d.outcome(g,"blocked");
+    record(m,key,"blocked",4000);
+    assert.equal(m.places[key].streak,i);
+    assert.equal(m.places[key].failures,i+3);
+    assert.ok(m.cooldown[key] < m.elapsed);
+  }
+  d.observe(lobby,items,[]);
+  assert.equal(m.dungeons.open.phase,"return");
+});
+
+test("an unusable Hub route must persist across replans from the same room before leaving", () => {
+  const { d,m,events } = fixture();
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(lobby.objCellId);
+  d.observe(lobby,items,[]);
+  const [g] = d.options(lobby,[],[]);
+  const check = (p,found=false) => {
+    d.path(g,p,found);
+    d.observe(p,items,[]);
+    m.elapsed += 3500;
+    return m.dungeons.open.phase;
+  };
+  assert.equal(check(lobby),"hub");
+  assert.equal(check(lobby),"hub");
+  assert.equal(check(lobby,true),"hub");
+  assert.equal(check(lobby),"hub");
+  const room = {...lobby,objCellId:lobby.objCellId+1};
+  assert.equal(check(room),"hub");
+  assert.equal(check(room),"hub");
+  assert.equal(check(room),"return");
+  assert.equal(events.find(e=>e.type==="dungeon-no-path").checks,3);
+  assert.equal(m.dungeons.open.reason,"blocked");
+});
+
+test("repeated shared obstructions slow down retries independently of the site's indoor yield", () => {
+  const { d,m } = fixture();
+  for (const round of [1,2,3]) {
+    d.consider(pose,items);
+    d.sent(d.order(pose,items));
+    d.arrival(lobby.objCellId);
+    d.observe(lobby,items,[]);
+    m.elapsed += 56000;
+    d.observe(lobby,items,[]);
+    d.observe(pose,items,[]);
+    const prior = m.dungeons.sites[site.lb];
+    assert.equal(prior.value,0);
+    assert.equal(prior.entries,0);
+    assert.equal(prior.until-m.elapsed,600000*2**(round-1));
+    const extra = m.dungeons.hubAfter-m.elapsed-360000*round;
+    assert.ok(extra>=0 && extra<120000);
+    m.elapsed = prior.until+1;
+  }
+});
+
+test("a blocked final gate can redirect without counting the whole Hub as blocked", () => {
+  const { c,m,d,events } = fixture();
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  c.research.dungeons.sites.push({...site,name:"Cellar",lb:0x4011,shortcut:{...site.shortcut,name:"Cellar",wcid:574}});
+  d.arrival(lobby.objCellId);
+  d.observe(lobby,items,[gate]);
+  m.elapsed += 56000;
+  d.observe(lobby,items,[gate]);
+  assert.equal(m.dungeons.open.phase,"hub");
+  assert.equal(m.dungeons.open.gate.wcid,574);
+  assert.equal(m.dungeons.hubAfter,undefined);
+  assert.equal(events.find(e=>e.type==="dungeon-result").reason,"blocked");
+  assert.equal(m.dungeons.sites[site.lb].pathMisses,1);
+});
+
+test("a Hub portal just inside a freshly appraised opening can request one ordinary approach", () => {
+  const {m} = fixture();
+  const id = lobby.objCellId;
+  const p = {...lobby,y:lobby.y+.21};
+  const door = {...lobby,guid:77,mode:"wait"};
+  const object = {...gate,objCellId:id+1,x:lobby.x-2.74,y:lobby.y+4.88};
+  const goal = {...object,dungeon:site.lb,destination:site.lb,hub:hub.lb};
+  const attempt = {door,from:id,at:m.elapsed-6000,nx:0,ny:1};
+  const face = dir => ({lb:dir>0 ? id+1 : id,x:lobby.x,y:lobby.y+dir*.4,z:lobby.z,
+    doorway:true,passage:{guid:door.guid}});
+  const legs = [face(-1),face(1),{...object,lb:id+1}];
+  const row = m.places["door:77"] = {at:m.elapsed-2500,checkUntil:m.elapsed+4000};
+  const click = (o={}) => portalFromDoor(p,o.legs||legs,attempt,m,{...goal,...o.goal},
+    o.live||[object],[{...door,...o.door}]);
+  assert.equal(click(),object);
+  assert.equal(click({goal:{guid:undefined}}),object);
+  assert.equal(click({goal:{viaDoor:77}}),undefined);
+  assert.equal(click({goal:{hub:undefined}}),undefined);
+  assert.equal(click({goal:{guid:45}}),undefined);
+  assert.equal(click({door:{locked:true}}),undefined);
+  assert.equal(click({door:{mode:"blocked"}}),undefined);
+  assert.equal(click({legs:[face(-1),{...face(1),passage:{guid:78}},legs[2]]}),undefined);
+  assert.equal(click({live:[object,{...object,guid:2}]}),undefined);
+  assert.equal(click({live:[object,{...object,guid:2,wcid:94,x:p.x-1,y:p.y+2}]}),undefined);
+  assert.equal(click({live:[object,{...object,guid:2,wcid:94,x:p.x+3}]}),object);
+  assert.equal(click({live:[{...object,kind:"other"}]}),undefined);
+  assert.equal(click({live:[{...object,z:lobby.z+4}]}),undefined);
+  m.elapsed -= 1000;
+  assert.equal(click(),undefined);
+  m.elapsed = row.checkUntil;
+  assert.equal(click(),undefined);
+});
+
+test("a portal restriction code must belong to a current nearby gate, never ordinary chat or an old order", () => {
+  const run = {phase:"hub",gate,lb:site.lb};
+  const order = {...gate,dungeon:site.lb,sent:true,at:100};
+  const check = (code,p=order,here=lobby) => portalRefusal(code,run,p,order,here,2000);
+  assert.equal(check(0x474).reason,"quest-required");
+  assert.equal(check(0x446,null).reason,"quest-expired");
+  assert.equal(check(0x4ab).reason,"below-minimum");
+  assert.equal(check(0x591).reason,"vitae");
+  assert.equal(check(0),undefined);
+  assert.equal(check(0x3c),undefined);
+  assert.equal(check(0x474,{...order,at:-4000}),undefined);
+  assert.equal(check(0x474,{...order,kind:"talk"}),undefined);
+  assert.equal(check(0x474,{...order,wcid:985}),undefined);
+  assert.equal(check(0x474,order,inside),undefined);
+  assert.equal(check(0x474,order,{...lobby,x:40}),undefined);
+  run.signal = inside.objCellId;
+  assert.equal(check(0x474),undefined);
+});
+
+test("a refused portal can test one unique nearby quest contact, with no script or assumed admission", () => {
+  const id = lobby.objCellId;
+  const a = {...lobby,objCellId:id+1,x:lobby.x+6,wcid:123,name:"Warden"};
+  const h = {...hub,contacts:[a],contactRefs:["hub-role"]};
+  const pos = {x:worldX(id,lobby.x),y:worldY(id,lobby.y),z:lobby.z};
+  const graph = new Map([[id,{pos,neighbors:[id+1]}],[id+1,{pos:{...pos,x:pos.x+6},neighbors:[id]}]]);
+  const npc = {...a,kind:"other",guid:3};
+  const live = [gate,npc];
+  assert.equal(gateContact(h,gate,graph,live),npc);
+  assert.equal(gateContact(h,gate,graph,live,new Set([edgeKey(id,id+1)])),undefined);
+  assert.equal(gateContact({...h,contacts:[a,{...a,wcid:333}]},gate,graph,live),undefined);
+  assert.equal(gateContact({...h,contactRefs:[]},gate,graph,live),undefined);
+  assert.equal(gateContact(h,gate,graph,[{...npc,kind:"creature"}]),undefined);
+  assert.equal(gateContact(h,gate,graph,[{...npc,x:a.x+2}]),undefined);
+  for (const outcome of ["success","missing","no-path"]) {
+    const {c,m,events} = fixture();
+    c.research.dungeons.hub = h;
+    c.research.evidence = [{predicate:"questGate",name:gate.name,wcid:gate.wcid,value:true}];
+    const d = dungeonStudy(c);
+    c.bot.host.snap = {pose:lobby};
+    c.bot.host.TryGetObjectIntProperty = (_,prop)=>prop === 86 ? 10 : null;
+    d.consider(pose,items);
+    d.sent(d.order(pose,items));
+    d.arrival(id);
+    d.observe(lobby,items,live);
+    assert.equal(d.options(lobby,[gate],[],graph)[0].guid,gate.guid);
+    const [contact] = d.options(lobby,live,[],graph);
+    assert.equal(contact.guid,npc.guid);
+    assert.equal(contact.proactive,true);
+    const end = route(graph,lobby,contact).at(-1);
+    assert.equal(end.lb,npc.objCellId);
+    assert.equal(end.arriveM,.6);
+    if (outcome === "no-path") {
+      for (let i=0;i<3;i++) {
+        d.path(contact,lobby,false);
+        m.elapsed += 2100;
+      }
+    } else d.outcome(contact,outcome);
+    d.observe(lobby,items,live);
+    assert.equal(events.find(e => e.type === "dungeon-contact").outcome,outcome);
+    assert.equal(m.dungeons.open.entry,undefined);
+    assert.equal(d.options(lobby,live,[],graph)[0].guid,gate.guid);
+  }
+  for (const mode of ["silent","quest","failed","denied","missing"]) {
+    const {c,m,events} = fixture();
+    c.research.dungeons.hub = h;
+    const d = dungeonStudy(c);
+    c.bot.host.snap = {pose:lobby};
+    c.bot.host.TryGetObjectIntProperty = (_,id)=>id === 86 ? 10 : null;
+    d.consider(pose,items);
+    d.sent(d.order(pose,items));
+    d.arrival(id);
+    d.observe(lobby,items,live);
+    const first = d.options(lobby,live,[],graph)[0];
+    assert.equal(first.guid,gate.guid);
+    m.pending = {...first,sent:true,at:c.now};
+    if (mode !== "silent") {
+      d.denial(mode === "denied" ? 0x591 : 0x474);
+      assert.equal(m.pending.refused,true);
+    }
+    m.pending = null;
+    d.outcome(first,"failure");
+    d.observe(lobby,items,live);
+    const [contact] = d.options(lobby,mode === "missing" ? [gate] : live,[],graph);
+    if (mode === "missing" || mode === "denied") {
+      assert.equal(contact,undefined);
+    } else {
+      assert.equal(contact.kind,"talk");
+      assert.equal(contact.inquiry,gate.wcid);
+      assert.equal(contact.guid,npc.guid);
+      assert.deepEqual(contact.refs,h.contactRefs);
+      d.outcome(contact,mode === "failed" ? "failure" : "success");
+      assert.equal(events.at(-1).type,"dungeon-contact");
+    }
+    d.observe(lobby,items,live);
+    assert.equal(m.dungeons.open.entry,undefined);
+    if (mode === "silent" || mode === "quest") {
+      const second = d.options(lobby,live,[],graph)[0];
+      assert.equal(second.guid,gate.guid);
+      if (mode === "quest") {
+        d.arrival(inside.objCellId);
+        d.observe(inside,items,[]);
+        assert.equal(m.dungeons.open.phase,"inside");
+        continue;
+      }
+      d.outcome(second,"failure");
+      d.observe(lobby,items,live);
+    }
+    assert.equal(m.dungeons.open.phase,"return",mode);
+    assert.equal(m.dungeons.portals[gate.wcid].misses,1);
+    assert.equal(m.dungeons.hubAfter,undefined);
+    d.observe(pose,items,[]);
+    assert.equal(events.at(-1).reason,"gate");
+    assert.equal(events.at(-1).entered,false);
+    m.elapsed += 180000;
+    assert.deepEqual(dungeonChoices(c,pose,items),[]);
+    assert.equal(dungeonChoices(c,landing,items)[0].shortcut,false);
+  }
+});
+
+test("a shortcut minimum belongs to that portal and can redirect a trip inside the Hub", () => {
+  const { c, m, d, events } = fixture();
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  const other = { ...site, name:"Cellar",lb:0x4011, shortcut:{...site.shortcut,name:"Cellar",wcid:574} };
+  c.research.dungeons.sites.push(other);
+  c.bot.host.TryGetObjectIntProperty = (guid,id) => guid === gate.guid && id === 86 ? 25 : null;
+  d.arrival(lobby.objCellId);
+  d.observe(lobby,[],[gate]);
+  assert.equal(m.dungeons.open.phase,"hub");
+  assert.equal(m.dungeons.open.name,"Cellar");
+  assert.equal(m.dungeons.open.redirects,1);
+  assert.equal(d.order(lobby,items),undefined);
+  assert.equal(events.find(e => e.type === "dungeon-result").reason,"level-limit");
+  const next = fixture().c;
+  next.research.evidence = [{ ...gate,predicate:"admission",value:{ min:25,max:275 } }];
+  assert.deepEqual(dungeonChoices(next,pose,items),[]);
+  assert.equal(dungeonChoices(next,landing,items)[0].shortcut,false);
+});
+
+test("receipt and post-transfer pose must agree before admitting a nearby exterior landing", () => {
+  const p = { kind:"portal", dungeon:site.lb, expected:site.lb, entrances:[entry], arrived:landing.objCellId };
+  assert.equal(confirmed(p,{ pose:landing }),true);
+  assert.equal(!!confirmed(p,{ pose }),false);
+  assert.equal(!!confirmed({ ...p,arrived:null },{ pose:landing }),false);
+  assert.equal(!!confirmed(p,{ pose:{ ...landing,x:0 } }),false);
+  assert.equal(confirmed({ ...p,arrived:0x77220101 },{ pose:landing }),false);
+  assert.equal(confirmed({ ...p,arrived:0x40040001 },{ pose:inside }),false);
+});
+
+test("a portal in a surface building keeps its room until an actual dungeon arrival", () => {
+  const { c,m,d } = fixture();
+  const stair = { ...entry, objCellId:0x78220105, building:true };
+  c.research.dungeons.sites[0] = { ...site, entrances:[stair],shortcut:{...site.shortcut,section:25} };
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+  c.research.dungeons.sites[0].shortcut.section = 10;
+  assert.equal(d.consider(pose,items),true);
+  d.sent(d.order(pose,items));
+  d.arrival(lobby.objCellId);
+  d.observe(lobby,items,[gate]);
+  const hallway = { ...stair, objCellId:0x78220109 };
+  const p = { kind:"portal", dungeon:site.lb, expected:site.lb, entrances:[stair], arrived:hallway.objCellId };
+  assert.equal(confirmed(p,{ pose:hallway }),true);
+  assert.equal(confirmed({ ...p,entrances:[entry] },{ pose:hallway }),false);
+  assert.equal(confirmed({ ...p,arrived:0x77220101 },{ pose:{...landing,objCellId:0x77220101} }),false);
+  d.arrival(landing.objCellId);
+  d.observe(landing,items,[]);
+  const [door] = d.options(landing,[],[]);
+  assert.equal(door.enter,true);
+  assert.equal(door.objCellId,stair.objCellId);
+  d.observe(hallway,items,[]);
+  assert.equal(m.dungeons.open.phase,"approach");
+  assert.equal(m.dungeons.open.entry,undefined);
+  d.arrival(inside.objCellId);
+  d.observe(inside,items,[]);
+  assert.equal(m.dungeons.open.phase,"inside");
+});
+
+test("a Hub arrival outside a unique estate can start a longer walk without claiming a dungeon entry", () => {
+  const stair={objCellId:0xc1740105,x:90.7,y:129,z:13.66,building:true};
+  const drop={objCellId:0xc274001c,x:94.54,y:81.43,z:24.01};
+  const ok=(pose,entrances=[stair])=>confirmed({kind:"portal",dungeon:site.lb,expected:site.lb,
+    entrances,arrived:drop.objCellId},{pose});
+  assert.equal(ok(drop),true);
+  assert.equal(ok({...drop,x:130}),false);
+  assert.equal(ok({...drop,objCellId:0xc174001d}),false);
+  assert.equal(ok({...drop,objCellId:0xc2740102}),false);
+  assert.equal(ok(drop,[{...stair,building:false}]),false);
+  assert.equal(ok(drop,[stair,{...stair,x:110}]),false);
+});
+
+test("a new hall can descend through a paired open shaft only toward a verified landing", () => {
+  const a = lobby.objCellId, b = a+10;
+  const at = { x:worldX(a,lobby.x),y:worldY(a,lobby.y),z:lobby.z };
+  const opening = (other,z) => ({ other, at, height:0, bottom:lobby.z, normal:{x:0,y:0,z} });
+  const top = { neighbors:[b],pos:at,doors:[opening(b,-1)] };
+  const bottom = { neighbors:[a],pos:{ ...at,z:2 },floorZMin:2,floorZMax:2,doors:[opening(a,1)] };
+  const graph = new Map([[a,top],[b,bottom]]);
+  const dest = { ...lobby, objCellId:b, z:2, kind:"portal", hub:hub.lb, destination:site.lb, dungeon:site.lb };
+  assert.equal(route(graph,lobby,dest).at(-1).lb,b);
+  assert.equal(route(graph,lobby,dest,new Set([edgeKey(a,b)])),null);
+  assert.equal(route(graph,lobby,{ ...dest,hub:undefined }),null);
+  assert.equal(route(graph,dest,{ ...dest,...lobby }),null);
+  top.floorZMin = lobby.z;
+  assert.equal(route(graph,lobby,dest),null);
+  delete top.floorZMin;
+  bottom.pos.x += 1;
+  assert.equal(route(graph,lobby,dest),null);
+  bottom.pos.x -= 1;
+  bottom.doors = [];
+  assert.equal(route(graph,lobby,dest),null);
+});
+
+test("a character pinned in a locked half-metre frame can back out without routing through the lock", () => {
+  const id = inside.objCellId, x = worldX(id,inside.x), y = worldY(id,inside.y);
+  const door = { ...inside, wx:x,wy:y, guid:44,mode:"blocked" };
+  const face = dir => ({ other:id+dir, at:{x,y:y+dir*.25,z:9.5}, normal:{x:0,y:dir,z:0},
+    bottom:8, height:3 });
+  const room = dir => ({ neighbors:[id], pos:{x,y:y+dir*3,z:8} });
+  const graph = new Map([[id,{ neighbors:[id+1,id-1],doors:[face(1),face(-1)] }],
+    [id+1,room(1)],[id-1,room(-1)]]);
+  const edge = edgeKey(id,id-1);
+  const tryBack = (ny,p=door) => frameExit(graph,inside,p,edge,{ nx:0,ny });
+  assert.deepEqual(doorGraph(graph,[door]).get(id).neighbors,[]);
+  const step = tryBack(-1);
+  assert.equal(step.lb,id+1);
+  assert.ok(step.y > inside.y + 1 && step.y < inside.y + 2);
+  assert.deepEqual(doorGraph(graph,[door]).get(id-1).neighbors,[]);
+  assert.equal(tryBack(1),undefined);
+  assert.equal(tryBack(-1,{ ...door,mode:"open" }),undefined);
+  assert.equal(frameExit(graph,inside,door,"wrong",{ nx:0,ny:-1 }),undefined);
+  graph.get(id+1).pos.z = 5;
+  assert.equal(tryBack(-1),undefined);
+  const reverse = {...face(-1),other:id,at:{x,y:y+.25,z:9.5}};
+  const away = {...face(1),other:id+2,at:{x,y:y+.75,z:9.5}};
+  graph.set(id+1,{neighbors:[id,id+2],doors:[reverse,away],pos:{x,y:y+.5,z:8}});
+  graph.set(id+2,{neighbors:[id+1],pos:{x,y:y+4,z:8}});
+  assert.equal(tryBack(-1).lb,id+2);
+  assert.equal(tryBack(-1).y,inside.y+2.25);
+  assert.equal(frameExit(graph,inside,door,edge,{nx:0,ny:-1},[door,{...door,guid:45}]),undefined);
+  reverse.at.x += .2;
+  assert.equal(tryBack(-1),undefined);
+  reverse.at.x -= .2;
+  away.at.x += .6;
+  assert.equal(tryBack(-1),undefined);
+  away.at.x -= .6;
+  graph.get(id+2).pos.z = 5;
+  assert.equal(tryBack(-1),undefined);
+});
+
+test("a solid threshold stays on the walk until contact or a sustained near stop", () => {
+  const { m } = fixture();
+  const [door] = senseDoors({ TryGetObjectState: () => 65560 },
+    [{ ...lobby, kind:"door", guid:55 }],m);
+  const walk = (gap,at,last) => approachDoor({ ...lobby, x:lobby.x-gap },door,at,last);
+  const far = walk(3.05,0);
+  assert.equal(far.ready,false);
+  assert.equal(walk(3.05,3000,far).ready,false);
+  const advance = walk(1.19,1500,far);
+  assert.equal(advance.ready,false);
+  assert.equal(walk(.19,1750,advance).ready,true);
+  assert.equal(walk(1.19,2900,advance).ready,true);
+  assert.equal(walk(.78,2900,advance).ready,false);
+  assert.equal(approachDoor(lobby,{ ...door,mode:"open" },3000,advance),undefined);
+});
+
+test("a measured stall beside a placed statue can approach the same door from the side", () => {
+  const lb = pose.objCellId, p = {...pose,x:67.85,y:134.13};
+  const f = {...p,x:68.11,y:131.61,guid:27,wcid:111,kind:"other",name:"Forge"};
+  const row = {...f,guid:undefined,kind:"npc",via:"placed",family:"statue"};
+  const session = {getRenderSet(){},terrainHeightAt:()=>pose.z};
+  const path = [{lb,x:68,y:132,z:pose.z,arriveM:1.2},
+    {lb,x:70.59,y:131.54,z:pose.z,arriveM:1},
+    {lb:lb+256,x:72.69,y:131.54,z:pose.z,doorway:true}];
+  const preview = () => ({blocked:false});
+  const test = (a=[row],b=[f],s=session,probe=preview) => fixtureBypass(s,p,path,a,b,probe);
+  const result = test();
+  assert.equal(result.skip,1);
+  assert.equal(result.arc.length,4);
+  assert.equal(result.wcid,f.wcid);
+  for (const step of result.arc) assert.ok(Math.hypot(step.x-f.x,step.y-f.y) > result.radius+.5);
+  const end = result.arc.at(-1);
+  assert.ok(Math.hypot(end.x-path[1].x,end.y-path[1].y) < 1);
+  assert.equal(test([]),undefined);
+  assert.equal(test([row],[]),undefined);
+  assert.equal(test([{...row,name:"Another"}]),undefined);
+  assert.equal(test([{...row,family:"human"}]),undefined);
+  assert.equal(test([row],[f,{...f,guid:28}]),undefined);
+  assert.equal(test([row],[{...f,z:f.z+3}]),undefined);
+  assert.equal(test([row],[f],{...session,terrainHeightAt:()=>NaN}),undefined);
+  assert.equal(test([row],[f],session,()=>({blocked:true})),undefined);
+  path[0].stitch = true;
+  assert.equal(test(),undefined);
+  delete path[0].stitch;
+  path[0].y = 140;
+  assert.equal(test(),undefined);
+});
+
+test("after a corner waypoint advances, a unique two-face match still identifies the closed door", () => {
+  const {m} = fixture();
+  const id = inside.objCellId, x = worldX(id,inside.x), y = worldY(id,inside.y);
+  const face = dir => ({ other:id+dir, at:{x,y:y+dir*.25,z:9.5}, normal:{x:0,y:dir,z:0},
+    bottom:8, height:3 });
+  const graph = new Map([[id,{ neighbors:[id+1,id-1],doors:[face(1),face(-1)] }]]);
+  const [door] = senseDoors({ TryGetObjectState:()=>65560 },[{...inside,kind:"door",guid:44}],m);
+  const turn = {lb:id+1,x:inside.x+4.1,y:inside.y+4.75,z:8,doorway:true};
+  for (const [dx,dy] of [[.814,-.244],[-.59,-.127]]) {
+    const p = {...inside,x:inside.x+dx,y:inside.y+dy};
+    const check = (doors=[door],leg=turn) => frameDoor(graph,p,[leg],doors);
+    const found = check();
+    assert.equal(found.door,door);
+    assert.deepEqual([found.nx,found.ny],[0,1]);
+    const first = approachDoor(p,found.door,0);
+    assert.equal(first.ready,false);
+    assert.equal(approachDoor(p,found.door,1300,first).ready,true);
+    assert.equal(check([{...door,mode:"open"}]),undefined);
+    assert.equal(check([{...door,mode:"blocked"}]).door.mode,"blocked");
+    assert.equal(check([door,{...door,guid:45}]),undefined);
+    assert.equal(check([door],{...turn,lb:id+2}),undefined);
+    assert.equal(check([door],{...turn,y:inside.y}),undefined);
+    assert.equal(check([door],{...turn,lb:id-1,y:inside.y-3}),undefined);
+  }
+  const beyondPivot = {...inside,x:inside.x-.176,y:inside.y+.118};
+  assert.equal(frameDoor(graph,beyondPivot,[turn],[door]).door,door);
+  assert.equal(frameDoor(graph,{...beyondPivot,y:inside.y+.242},[turn],[door]),undefined);
+  const from = id+3;
+  const entry = { ...face(1),other:id,at:{ ...face(-1).at } };
+  graph.get(id).neighbors[1] = graph.get(id).doors[1].other = from;
+  graph.set(from,{neighbors:[id],doors:[entry]});
+  const p = {...inside,x:inside.x+.828,y:inside.y-.254,objCellId:from};
+  const match = frameDoor(graph,p,[turn],[door]);
+  assert.equal(match.door,door);
+  assert.equal(match.through,id);
+  assert.deepEqual([match.nx,match.ny],[0,1]);
+  entry.at.x += .2;
+  assert.equal(frameDoor(graph,p,[turn],[door]),undefined);
+  entry.at.x -= .2;
+  graph.get(from).doors.push(entry);
+  assert.equal(frameDoor(graph,p,[turn],[door]),undefined);
+  graph.get(id).doors[1].at.y -= 4;
+  assert.equal(frameDoor(graph,inside,[turn],[door]),undefined);
+});
+
+test("an open appraisal lets the walk probe the leaf once without toggling or faking a crossing", () => {
+  const { c, m, events } = fixture();
+  const live = [{ ...lobby, kind:"door", guid:55 }];
+  let uses=0, queries=0, physics=65560;
+  const host = Object.assign(c.bot.host, { snap:{}, UseObject() { uses++; return true; },
+    tryClaimItemAction:()=>true, releaseItemAction(){}, TryGetObjectState:()=>physics,
+    TryGetObjectDescFlags:()=>0x1000, RequestId:()=>queries++,
+    TryGetObjectAppraisal:guid=>({ guid,identifySuccess:true,properties:{bools:{Open:true}} }) });
+  const mode = () => senseDoors(host,live,m)[0].mode;
+  const tx = transactions(c);
+  const order = { kind:"door",guid:55,key:"door:55" };
+  tx.issue(order);
+  assert.equal(examineDoor(host,m.pending,55),undefined);
+  m.elapsed += 1500;
+  tx.reconcile(lobby,[]);
+  assert.equal(examineDoor(host,m.pending,56),undefined);
+  m.pending.appraisedOpen = examineDoor(host,m.pending,55).open;
+  m.elapsed += 1600;
+  tx.reconcile(lobby,[]);
+  assert.equal(mode(),"wait");
+  assert.equal(events.at(-1).type,"door-check");
+  assert.equal(tx.issue(order),false);
+  assert.equal(queries,1);
+  assert.equal(uses,1);
+  m.elapsed += 7000;
+  assert.equal(mode(),"blocked");
+  physics |= 4;
+  assert.equal(mode(),"open");
+});
+
+test("a fresh appraisal tests the same threshold without backtracking to the street", () => {
+  const { m } = fixture();
+  const o = { objCellId:0xa9b40036, x:148.109, y:131.328, z:66 };
+  const live = [{ ...o, x:148.525, y:131.611, z:66.08, kind:"door", guid:54 }];
+  const host = { TryGetObjectState:()=>65544, TryGetObjectBoolProperty:(_,k)=>k===2 };
+  m.places["door:54"] = { at:m.elapsed, streak:1,checkUntil:m.elapsed+6500,avoidUntil:m.elapsed+120000 };
+  const [door] = senseDoors(host,live,m);
+  assert.equal(door.mode,"wait");
+  assert.ok(door.cost < 12);
+  const passage = { mode:door.mode, guid:54 };
+  const leg = (x,y) => ({lb:0xa9b40118,x,y,z:66,doorway:true,passage});
+  const legs = [{lb:o.objCellId,x:146.78,y:129.86,z:66},
+    leg(148.26,131.35),leg(148.72,131.81),leg(148.72,131.81),leg(149.18,132.27)];
+  const attempt = { from:o.objCellId,door,nx:.75155,ny:.65968,at:m.elapsed-3100 };
+  assert.equal(atThreshold(o,legs,attempt,m),true);
+  assert.equal(atThreshold({ ...o,y:o.y-1.5 },legs,attempt,m),false);
+  assert.equal(atThreshold({ ...o,z:o.z+1 },legs,attempt,m),false);
+  assert.equal(atThreshold(o,legs,{...attempt,nx:-.75,ny:-.66},m),false);
+  assert.equal(atThreshold(o,[legs[0],{...legs[1],passage:{guid:75}},legs[2]],attempt,m),false);
+  assert.equal(atThreshold(o,legs,undefined,m),false);
+  const vendor = { kind:"vendor",guid:59,wcid:716,name:"Monyra the Jeweler",objCellId:0xa9b40117,
+    x:157.19,y:135.3,z:66.12 };
+  const goal = { ...vendor,kind:"shop",triedEntrance:legs[0] };
+  const entry = [...legs.slice(1,-1), { ...legs.at(-1), lb:vendor.objCellId },
+    { lb:vendor.objCellId, x:vendor.x,y:vendor.y,z:vendor.z }];
+  const click = (args={}) => vendorFromDoor(o,args.legs || entry,attempt,m,args.goal || goal,
+    [args.vendor || vendor],[args.door || door]);
+  assert.equal(click(),undefined);
+  m.elapsed += 2500;
+  assert.equal(click(),vendor);
+  assert.equal(click({door:{ ...door, locked:true }}),undefined);
+  assert.equal(click({goal:{ ...goal,viaDoor:54 }}),undefined);
+  assert.equal(click({vendor:{ ...vendor,name:"Another vendor" }}),undefined);
+  assert.equal(click({legs:entry.map((l,i)=>i===2 ? {...l,passage:{ guid:77 }} : l)}),undefined);
+  assert.equal(click({legs:entry.map((l,i)=>i===2 ? {...l,y:l.y-1.4} : l)}),undefined);
+  assert.equal(click({goal:{...goal,y:130},vendor:{...vendor,y:130}}),undefined);
+  assert.equal(click({goal:{...goal,z:67},vendor:{...vendor,z:67}}),undefined);
+  m.elapsed += 6501;
+  assert.equal(click(),undefined);
+  assert.equal(atThreshold(o,legs,attempt,m),false);
+  passage.mode = "open";
+  assert.equal(atThreshold(o,legs,attempt,m),true);
+});
+
+test("measured entry preserves a short way out while a stale physics bit stays unconfirmed", () => {
+  const { m } = fixture();
+  let locked = false;
+  const h = { TryGetObjectState:() => 65544, TryGetObjectBoolProperty:(_,k) => k === 3 && locked };
+  const live = [{ ...pose, kind:"door", guid:44 }];
+  const sense = () => senseDoors(h,live,m)[0];
+  m.places["door:44"] = { at:m.elapsed, streak:1, outcome:"unconfirmed", checkUntil:m.elapsed+6500,
+    avoidUntil:m.elapsed+120000 };
+  m.cooldown["door:44"] = m.elapsed + 120000;
+  const attempt = { from:pose.objCellId, at:m.elapsed-3000, nx:0,ny:1, door:sense() };
+  const p = { ...pose, y:pose.y+1.5 };
+  m.elapsed += 7200;
+  assert.equal(sense().mode,"blocked");
+  assert.equal(rememberPassage(m,attempt,p),false);
+  assert.equal(rememberPassage(m,attempt,{ ...p,objCellId:0x44220102 }),true);
+  assert.equal(sense().mode,"wait");
+  assert.equal(sense().cost,2);
+  assert.equal(confirmed({ kind:"door",guid:44 },{ host:h }),false);
+  locked = true;
+  assert.equal(sense().mode,"blocked");
+  locked = false;
+  m.elapsed += 16000;
+  assert.equal(sense().mode,"use");
+});
+
+test("an alternating shop exit loop is counted per visit, with recall and quest holds preserved", () => {
+  const { m } = fixture();
+  const room = { ...pose,objCellId:0x44220102 };
+  m.streetPose = { ...pose,at:m.elapsed-95000 };
+  m.blockedExit = { ...pose,at:m.elapsed-1000,attempts:3 };
+  m.progress = m.elapsed-5000;
+  assert.equal(stranded(null,room,m),true);
+  for (const patch of [{ assignment:{} },{ pending:{} },{ recallAfter:m.elapsed+10000 },
+    { streetPose:{ ...pose,at:m.elapsed-2000 } },{ metrics:{ lastXpMs:m.elapsed-5000 } }])
+    assert.equal(stranded(null,room,{ ...m, ...patch }),false);
+});
+
+test("a late door in a half-metre frame uses the directed map edge, not a sideways correction", () => {
+  const a = 0x02840213, b = a + 1;
+  const door = { guid:71, wx:404, wy:25339, z:0, mode:"use", cost:12 };
+  const face = { other:b, at:{x:404,y:25339}, normal:{x:0,y:-1,z:0}, bottom:0, height:3 };
+  const raw = new Map([[a, { doors:[face], neighbors:[b] }],
+    [b, { doors:[{ ...face, other:a, normal:{x:0,y:1,z:0} }], neighbors:[a] }]]);
+  const graph = doorGraph(raw,[door]);
+  const match = { door,nx:1,ny:0 };
+  // Door first observed after planning. No passage tags on the walk.
+  const bearing = passageBearing(match,[],graph,a,b);
+  assert.deepEqual(bearing,{nx:0,ny:-1});
+  assert.equal(crossedDoor({...match,...bearing},{objCellId:b,x:20,y:-7,z:0}),true);
+  assert.deepEqual(passageBearing(match,[],graph,b,a),{nx:0,ny:1});
+  for (const view of [undefined,raw,doorGraph(raw,[{...door,guid:99}])])
+    assert.deepEqual(passageBearing(match,[],view,a,b),{nx:1,ny:0});
+  assert.deepEqual(passageBearing(match,[],graph,a,b+1),{nx:1,ny:0});
+});
+
+test("a backward correction inside a thin room preserves the threshold direction", () => {
+  const { m } = fixture();
+  const [door] = senseDoors({ TryGetObjectState:()=>65560 },[{...lobby,kind:"door",guid:71}],m);
+  const legs = [-.65,0,0,.65].map(offset=>({lb:lobby.objCellId,x:lobby.x,y:lobby.y+offset,passage:{guid:71}}));
+  const match = { door,nx:0,ny:-1 };
+  const bearing = passageBearing(match,legs);
+  assert.deepEqual(bearing,{ nx:0,ny:1 });
+  assert.equal(crossedDoor({...match,...bearing},{...lobby,y:lobby.y+4}),true);
+  assert.equal(crossedDoor({...match,...bearing},{...lobby,y:lobby.y+4,z:13}),false);
+  assert.equal(retryStep(door,bearing,[{...lobby,y:lobby.y+3}]),undefined);
+  assert.equal(retryStep(door,bearing,[{...lobby,y:lobby.y-3,z:12}]),undefined);
+  const prev = {...lobby,y:lobby.y-3};
+  assert.equal(retryStep(door,bearing,[prev,lobby]).y,prev.y);
+  assert.deepEqual(passageBearing(match,legs.reverse()),{nx:0,ny:-1});
+});
+
+test("a missed Hub gate gets a new approach only on the same clear floor", () => {
+  const id = 0x8a0201f4;
+  const p = { objCellId:id,x:107.86,y:-40.96,z:.005 };
+  const gate = { ...p,x:107.26,y:-39.87,z:-.05,kind:"portal",guid:12 };
+  const live = [gate, {...gate,x:112.84,guid:13}, {...gate,x:110,y:-37.55,guid:14}];
+  const room = { pos:{x:worldX(id,110),y:worldY(id,-40),z:0},floorZMax:0,floorZMin:0 };
+  const graph = new Map([[id,room]]);
+  const step = portalApproach(graph,p,gate,live);
+  assert.equal(step.x,110);
+  assert.equal(step.y,-40);
+  assert.equal(portalApproach(graph,p,gate,[...live,{...gate,guid:15,x:109}]),undefined);
+  assert.equal(portalApproach(graph,p,{...gate,objCellId:id+1},live),undefined);
+  assert.equal(portalApproach(graph,{...p,x:109.8},gate,live),undefined);
+  room.floorZMin=-3;
+  assert.equal(portalApproach(graph,p,gate,live),undefined);
+});
+
+test("a stalled climb steps back on the ramp and checks the actual floor height", () => {
+  const id=0x5749010d;
+  const p={objCellId:id,x:47.98,y:-127.2,z:4.76};
+  const leg={lb:id,x:50,y:-125.4,z:6};
+  const doors=[-1,1].map(sign=>({other:id+sign,normal:{x:0,y:sign,z:0},height:5,
+    at:{x:worldX(id,50),y:worldY(id,-130+5*sign)},bottom:sign>0 ? 6 : 0}));
+  const g=new Map([[id,{floorZMin:0,floorZMax:6,neighbors:[id-1,id+1],doors}]]);
+  const step=rampDetour(g,p,leg);
+  assert.equal(step.x,50);
+  assert.equal(step.y,-129);
+  assert.ok(Math.abs(step.z-3.6)<.01);
+  assert.equal(rampDetour(g,{...p,z:7},leg),undefined);
+  assert.equal(rampDetour(g,p,{...leg,y:p.y}),undefined);
+  assert.equal(rampDetour(undefined,p,leg),undefined);
+  doors[0].passage={cost:12};
+  assert.equal(rampDetour(g,p,leg),undefined);
+});
+
+test("a live crowd can force a return during a lock but not through a closed door", () => {
+  const {c,m,d,events}=fixture();
+  const a=inside.objCellId,b=a+1;
+  const pos={x:worldX(a,inside.x),y:worldY(a,inside.y),z:inside.z};
+  const door={other:b,passage:{cost:3},normal:{x:1,y:0,z:0}};
+  const graph=new Map([[a,{pos,neighbors:[b],doors:[door]}],[b,{pos,neighbors:[a]}]]);
+  const group=[1,2,3,4].map(guid=>({...inside,objCellId:b,kind:"creature",wcid:5,guid}));
+  group.push({...group[0]},{...group[1],guid:6,z:14});
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(a);
+  d.observe(inside,items,group,graph);
+  c.bot.combat.locked=5;
+  m.elapsed+=2000;
+  d.observe(inside,items,group,graph);
+  assert.equal(m.dungeons.open.maxCrowd,0);
+  door.passage.cost=0;
+  m.elapsed+=1000;
+  d.observe(inside,items,group,graph);
+  assert.equal(m.dungeons.open.maxCrowd,4);
+  assert.equal(m.dungeons.open.phase,"inside");
+  m.elapsed+=1000;
+  d.observe(inside,items,group,graph);
+  assert.equal(m.dungeons.open.reason,"crowded");
+  assert.equal(events.find(e=>e.type==="dungeon-group").combat,true);
+});
+
+test("a step up ends between groups after three peer receipts and a live crowd warning",()=>{
+  for(const variant of ["bank","ordinary","quiet","weak","locked","no-gain"]){
+    const {c,m,d}=fixture();
+    d.consider(pose,items);
+    d.sent(d.order(pose,items));
+    d.arrival(inside.objCellId);
+    d.observe(inside,items,[]);
+    const run=m.dungeons.open;
+    run.stepUp=variant!=="ordinary";
+    run.maxCrowd=variant==="quiet" ? 3 : 4;
+    run.encounters={near:variant==="weak" ? 2 : 3,known:4};
+    m.metrics.kills+=4;
+    if(variant!=="no-gain") m.lastXp+=12000;
+    if(variant==="locked") c.bot.combat.locked=2;
+    m.elapsed+=30000;
+    d.observe(inside,items,[]);
+    assert.equal(run.phase,variant==="bank" ? "return":"inside",variant);
+    if(variant==="bank") assert.equal(run.reason,"peer-reserve");
+  }
+});
+
+test("changing goals at a fixed spot cannot restart the same stalled dungeon walk forever", () => {
+  for(const mode of ["xp","moved","stalled"]) {
+    const {m,d}=fixture();
+    d.consider(pose,items);
+    d.sent(d.order(pose,items));
+    d.arrival(inside.objCellId);
+    d.observe(inside,items,[]);
+    d.outcome({dungeon:site.lb,kind:"scout"},"blocked",inside);
+    m.elapsed+=13000;
+    if(mode==="xp")m.metrics.lastXpMs=m.elapsed;
+    const here=mode==="moved" ? {...inside,x:11} : inside;
+    d.outcome({dungeon:site.lb,kind:"hunt"},"blocked",here);
+    d.observe(here,items,[]);
+    assert.equal(m.dungeons.open.phase,mode==="stalled" ? "return" : "inside");
+  }
+});
+
+test("a group near the high end of a ramp is visible to the room planner", () => {
+  const a = inside.objCellId, b = a+1;
+  const pos = {x:worldX(a,inside.x), y:worldY(a,inside.y), z:0};
+  const g = new Map([[a,{pos,neighbors:[b],floorZMin:0,floorZMax:6,doors:[{other:b,bottom:6}]}],
+    [b,{pos:{...pos,x:pos.x+10,z:6},neighbors:[a]}]]);
+  const group = [1,2,3].map(guid=>({...inside,kind:"creature",objCellId:b,x:inside.x+10,z:6,wcid:5,guid}));
+  assert.equal(roomPressure(g,group,site,20,undefined,true).around(a),3);
+  assert.equal(roomPressure(g,group,site,20,new Set([edgeKey(a,b)]),true).around(a),0);
+  g.get(a).doors[0].bottom = 0;
+  assert.equal(roomPressure(g,group,site,20,undefined,true).around(a),0);
+});
+
+test("a populated ramp invites another look on flat ground and yields to two live pursuers", () => {
+  const {m}=fixture();
+  const id=inside.objCellId, g=new Map();
+  const place=i=>({...inside,objCellId:id+i,x:inside.x+4*i,z:i>4?-6:i===4?-3:0});
+  for(let i=0;i<7;i++) {
+    const p=place(i), pos={x:worldX(id,p.x),y:worldY(id,p.y),z:p.z};
+    g.set(id+i,{pos,neighbors:[id+i-1,id+i+1].filter(n=>n>=id && n<=id+6),
+      floorZMin:p.z, floorZMax:i===4?0:p.z});
+  }
+  const floors=[2,3,5,6].map(i=>{
+    const p=place(i);
+    return [p.objCellId,p.x,p.y,p.z,20];
+  });
+  const ramp=place(4),run={lb:site.lb,cells:{}},from=place(0);
+  const choices=[{...ramp,kind:"scout",key:"ramp",score:50,distance:16}];
+  const pair=[2,3].map(i=>({...place(i),kind:"creature",wcid:5,guid:i}));
+  function plan(live,blocked,visited) {
+    const pressure=roomPressure(g,live,{...site,floors,population:[{wcid:5,level:20,n:4}]},25,blocked,false,visited);
+    return [roomGoals(g,from,choices,run,m,blocked,pressure),pressure];
+  }
+  assert.equal(plan([])[0][0].objCellId,id+2);
+  assert.equal(plan([pair[0],pair[0]])[0][0].objCellId,id+2);
+  const [options,p]=plan(pair);
+  assert.equal(options.length,0);
+  assert.equal(p.guarded.live,2);
+  assert.ok(p.maximum<=2);
+  assert.ok(plan(pair,new Set([edgeKey(id+4,id+5)]))[0].length);
+  assert.ok(plan(pair,null,{[id+5]:true})[0].length);
+});
+
+test("room planning uses reachable live targets and shortens long routes to a new observation", () => {
+  const { m } = fixture();
+  const run = { cells:{}, lb:site.lb };
+  const id = inside.objCellId;
+  const g = new Map();
+  for (let i=0; i<=6; ++i) {
+    const pos = {x:worldX(id,inside.x+i*10), y:worldY(id,inside.y), z:inside.z};
+    g.set(id+i,{pos, neighbors:[id+i-1,id+i+1].filter(n=>n>=id && n<=id+6)});
+  }
+  const hunt = i => ({...inside, kind:"hunt", x:inside.x+i*10, objCellId:id+i,
+    distance:i*10, key:"hunt:23:"+(id+i), score:60});
+  const distant = hunt(6);
+  const near = {...hunt(1), guid:9, score:34};
+  const options = roomGoals(g,inside,[distant,near],run,m);
+  assert.equal(options[0].guid,9);
+  assert.equal(options[1].kind,"scout");
+  assert.equal(options[1].leadsTo,distant.key);
+  assert.equal(options[1].objCellId,id+2);
+  assert.equal(options[1].routeMetres,60);
+  const blocked = new Set([edgeKey(id+1,id+2)]);
+  assert.equal(roomGoals(g,inside,[distant,near],run,m,blocked).length,1);
+  const mob = { ...hunt(4),kind:"creature",wcid:5 };
+  const group = [1,2,3,3].map(guid=>({ ...mob,guid }));
+  group.push({ ...mob, guid:4, z:mob.z+6 },{ ...mob,guid:5,kind:"vendor" },
+    { ...mob,guid:6,objCellId:id+12 },{ ...mob,guid:7,wcid:12 });
+  const mixed = { ...site,population:[...site.population,{wcid:12,level:8,n:1}] };
+  const pressure = roomPressure(g,group,mixed,20,undefined,true);
+  assert.equal(pressure.around(id+4),3);
+  assert.equal(pressure.around(id+2),0);
+  assert.equal(roomPressure(g,group,mixed,20,new Set([edgeKey(id+3,id+4)]),true).around(id+3),0);
+  assert.equal(roomGoals(g,inside,[distant,near],run,m,undefined,pressure).length,1);
+  assert.equal(pressure.maximum,3);
+  assert.equal(pressure.blocked,1);
+  const rested = roomPressure(g,group,mixed,20,undefined,false);
+  assert.equal(roomGoals(g,inside,[distant,near],run,m,undefined,rested).length,2);
+  run.cells[distant.objCellId] = true;
+  assert.deepEqual(roomGoals(g,inside,[distant],run,m),[]);
+});
+
+test("rejoining after a transfer still requires an observed arrival", () => {
+  const { c, m, d } = fixture();
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  const repeat = dungeonStudy(c);
+  repeat.observe(inside,items,[]);
+  assert.equal(m.dungeons.open.phase,"transit");
+  assert.equal(repeat.order(pose,items),undefined);
+  repeat.arrival(inside.objCellId);
+  dungeonStudy(c).observe(inside,items,[]);
+  assert.equal(m.dungeons.open.phase,"inside");
+});
+
+test("a precautionary withdrawal earns limited credit only through a healthy confirmed return", () => {
+  const run = (confirm,remaining=8,hp=98) => {
+    const { c,m,d,events } = fixture();
+    let uses = 12;
+    c.pack = () => ({kits:1,kitUses:uses});
+    d.consider(pose,items);
+    d.sent(d.order(pose,items));
+    d.arrival(inside.objCellId);
+    d.observe(inside,items,[]);
+    m.elapsed += 8500;
+    m.lastXp += 3200;
+    m.metrics.kills++;
+    m.metrics.lastXpMs = m.elapsed;
+    c.stats.vitals[1].current = 79;
+    d.observe(inside,items,[]);
+    assert.equal(m.dungeons.open.reason,"withdrawal");
+    d.sent(d.order(inside,items));
+    m.elapsed += 16000;
+    c.stats.vitals[1].current = hp;
+    uses = remaining;
+    if (confirm) d.arrival(pose.objCellId);
+    d.observe(pose,items,[]);
+    return { c,m,result:events.at(-1) };
+  };
+  const { c,m,result } = run(true);
+  assert.equal(result.landingHp,98);
+  assert.equal(result.controlled,true);
+  assert.equal(result.won,false);
+  assert.equal(result.reward,.15);
+  assert.equal(result.until,m.elapsed + 2700000);
+  m.elapsed = result.until + 100;
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+  c.stats.vitals[1].current = 112;
+  assert.equal(dungeonChoices(c,pose,items)[0].entries,1);
+  for (const r of [run(false),run(true,1),run(true,55,40)]) {
+    assert.equal(r.result.controlled,false);
+    assert.equal(r.result.reward,-1);
+    assert.equal(r.result.until,r.m.elapsed + 7200000);
+  }
+});
+
+test("an early stamina return can pay for travel and changes the next admission budget", () => {
+  const { c, m, d, events } = fixture();
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  m.elapsed += 30000;
+  d.arrival(inside.objCellId);
+  d.observe(inside,items,[]);
+  m.elapsed += 60000;
+  m.lastXp += 12400;
+  m.metrics.kills += 3;
+  m.metrics.lastXpMs = m.elapsed;
+  c.stats.vitals[3].current = 41;
+  d.observe(inside,items,[]);
+  assert.equal(m.dungeons.open.reason,"stamina");
+  m.elapsed += 18000;
+  d.observe(pose,items,[]);
+  const result = events.at(-1);
+  assert.equal(result.indoorKills,3);
+  assert.equal(result.won,true);
+  assert.equal(result.staminaPerKill,29);
+  assert.ok(result.reward > 0);
+  m.elapsed += 910000;
+  c.stats.vitals[3].current = 103;
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+  c.stats.vitals[3].current = 164;
+  assert.equal(dungeonChoices(c,pose,items)[0].entries,1);
+});
+
+test("a burst of exertion abandons a pinned loot walk before the Redoubt stamina collapse", () => {
+  const {c,m,d,events} = fixture();
+  const hp = c.stats.vitals[1], st = c.stats.vitals[3];
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(inside.objCellId);
+  Object.assign(hp,{ current:51, max:53 });
+  Object.assign(st,{ current:77, max:83 });
+  let releases = 0;
+  c.bot.kernel = { action:"Loot" };
+  c.bot.loot = { yieldForRetreat(owns) {
+    assert.ok(owns);
+    releases++;
+    return "APPROACH";
+  } };
+  d.observe(inside,items,[]);
+  m.elapsed += 16000;
+  hp.current = 45;
+  st.current = 42;
+  d.observe(inside,items,[]);
+  assert.equal(m.dungeons.open.phase,"inside");
+  m.elapsed += 3000;
+  hp.current = 41;
+  st.current = 32;
+  d.observe(inside,items,[]);
+  assert.equal(m.dungeons.open.reason,"stamina");
+  assert.equal(releases,1);
+  assert.equal(events.at(-1).state,"APPROACH");
+  m.pending = d.order(inside,items);
+  assert.equal(m.pending.kind,"recall");
+  d.observe(inside,items,[]);
+  assert.equal(releases,1);
+});
+
+test("a stalled retreat may release movement but cannot cancel a recovery cast or item action", () => {
+  const { c,m,d,events } = fixture();
+  let cancelled = 0, stops = 0;
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(inside.objCellId);
+  c.bot.combat.locked = 42;
+  c.bot.unwedge = { state:"RETREAT", cancel() { cancelled++; return true; } };
+  c.bot.host.StopCompletely = () => stops++;
+  const tick = (ms,p) => { m.elapsed += ms; d.observe(p,items,[]); };
+  const step = { ...inside, x:inside.x+2 };
+  tick(0,inside);
+  tick(4200,step);
+  assert.equal(cancelled,0);
+  m.pending = { kind:"door" };
+  tick(4200,step);
+  assert.equal(cancelled,0);
+  m.pending = null;
+  tick(500,step);
+  assert.equal(cancelled,1);
+  assert.equal(c.bot.combat.locked,42);
+  assert.equal(stops,1);
+  c.bot.unwedge.state = "RECALL";
+  c.stats.vitals[1].current = 76;
+  tick(1500,step);
+  assert.equal(m.dungeons.open.reason,"withdrawal");
+  assert.equal(cancelled,1);
+  d.finish("death");
+  assert.equal(events.at(-1).minHp,0);
+  assert.equal(events.at(-1).closeCall,true);
+});
+
+test("a queued kit postpones the gem and optional top-offs wait for landing", () => {
+  const {c,m,d} = fixture();
+  let offered, inFlight = true;
+  const supplies = { status: () => ({ inFlight }), setSessionItems(rows) { offered = rows; } };
+  c.bot.vt = { support:{ supplies } };
+  c.variant = "adaptive";
+  const inventory = [{ guid:5, wcid:628, stackSize:1 }];
+  const update = provision(c);
+  d.consider(pose,items);
+  assert.equal(d.active,false);
+  inFlight = false;
+  d.consider(pose,items);
+  assert.equal(m.dungeons.open.phase,"prepare");
+  const count = () => { update(inventory,inventory); return offered.length; };
+  assert.equal(count(),0);
+  d.sent(d.order(pose,items));
+  assert.equal(count(),0);
+  c.stats.vitals[1].current = 40;
+  assert.equal(count(),1);
+  c.stats.vitals[1].current = 110;
+  d.arrival(inside.objCellId);
+  d.observe(inside,items,[]);
+  assert.equal(count(),1);
+});
+
+test("a worthwhile site blocked only by stamina can earn a bounded break, never a forced trip", () => {
+  for (const version of ["ready","changed","unsafe","active","no-rule","supply","drained","risk","slow"]) {
+    const { c,m,d,events } = fixture();
+    const fatigue = fieldFatigue(c), st = c.stats.vitals[3];
+    st.current = version === "drained" ? 6 : 39;
+    c.health = { pressure:version === "risk" ? .8 : 0 };
+    if (version !== "no-rule") c.research.vitals = { rest:{refs:["regen"]} };
+    if (version === "unsafe") c.stats.vitals[1].current = 91;
+    if (version === "active") m.assignment = {};
+    if (version === "supply") c.pack = () => ({kits:0});
+    assert.deepEqual(dungeonChoices(c,pose,items),[]);
+    d.consider(pose,items);
+    assert.equal(d.active,false);
+    assert.equal(d.order(pose,items),undefined);
+    if (!["ready","changed","slow"].includes(version)) {
+      assert.equal(m.fatigue,undefined,version);
+      continue;
+    }
+    assert.equal(events.at(-1).type,"dungeon-rest");
+    assert.equal(m.fatigue.target,71);
+    m.elapsed += 30000;
+    st.current = 53;
+    assert.equal(fatigue.observe(pose),true);
+    m.elapsed += 61000;
+    if (version !== "slow") st.current = 71;
+    assert.equal(fatigue.observe(pose),false);
+    assert.equal(events.at(-1).reason,version === "slow" ? "timeout" : "recovered");
+    d.consider(pose,version === "changed" ? [] : items);
+    assert.equal(d.active,version === "ready");
+    if (d.active) {
+      assert.equal(m.dungeons.open.prepMs,91000);
+      assert.equal(m.dungeons.preparation,undefined);
+      m.elapsed += 1000;
+      d.finish("no-transfer");
+      assert.equal(events.at(-1).duration,92000);
+      assert.equal(events.at(-1).travelMs,1000);
+    }
+    assert.equal(m.fatigue,undefined);
+  }
+});
+
+test("a personal measured rest rate can justify preparing a larger reserve", () => {
+  for (const n of [0,1]) {
+    const {c,m,d,events} = fixture();
+    c.stats.vitals[3].current = 6;
+    c.research.vitals = {rest:{refs:["regen"]}};
+    c.health = {pressure:0};
+    m.staminaStudy = {standing:{n,rate:14},lying:{n:0,rate:35}};
+    d.consider(pose,items);
+    assert.equal(!!m.fatigue,!!n);
+    if (!n) continue;
+    assert.equal(events.at(-1).budget,70);
+    assert.equal(events.at(-1).target,71);
+  }
+});
+
+test("two measured recovery rates can justify a larger peer reserve without bypassing admission",()=>{
+  for (const mode of ["ready","single","slow","unknown","depleted","low"]) {
+    const {c,m,d,events}=fixture();
+    Object.assign(c.stats.vitals[3],{current:mode==="depleted"?15:40,max:212});
+    c.research.vitals={rest:{refs:["regen"]}};
+    c.health={pressure:0};
+    c.pack=()=>({kits:1,kitUses:mode==="low"?5:15,burdenPercent:90});
+    m.staminaStudy={standing:{n:2,rate:12},lying:{n:mode==="single"?1:3,
+      rate:mode==="slow"?20:mode==="unknown"?undefined:33}};
+    m.dungeons.sites[site.lb]={entries:1,closeCall:true};
+    d.consider(pose,items);
+    assert.equal(d.active,false);
+    assert.equal(!!m.fatigue,mode==="ready",mode);
+    if (mode==="ready") {
+      assert.equal(events.at(-1).budget,137);
+      assert.equal(m.fatigue.target,166);
+    }
+  }
+});
+
+test("a short successful field break can inform the reserve even without a verified posture", () => {
+  const report = {at:799999,outcome:"success",change:12,elapsedMs:17900};
+  assert.equal(staminaBreak({...report,outcome:"superseded"}),undefined);
+  assert.equal(staminaBreak({...report,elapsedMs:8000}),undefined);
+  assert.equal(staminaBreak({...report,change:0}),undefined);
+  for (const mode of ["recent","stale","cooling"]) {
+    const {c,m,d,events} = fixture();
+    c.stats.vitals[3].current = 6;
+    c.research.vitals = {rest:{refs:["regen"]}};
+    c.health = {pressure:0};
+    m.lastBreak = staminaBreak(report);
+    m.cooldown["recover::stamina"] = m.elapsed+120000;
+    if (mode === "stale") m.elapsed += 930000;
+    if (mode === "cooling") m.elapsed += 31000;
+    d.consider(pose,items);
+    assert.equal(!!m.fatigue,mode === "recent");
+    if (m.fatigue) assert.equal(events.at(-1).budget,67);
+  }
+});
+
+test("planned rest gets a first step before new locks and only progress renews that pause", () => {
+  const {c,m} = fixture();
+  c.stats.vitals[3].current = 83;
+  const fatigue = fieldFatigue(c);
+  m.fatigue = { start:c.now,before:83,target:91,dungeon:site.lb };
+  assert.equal(fatigue.observe(pose),true);
+  assert.equal(fatigue.clearing(),true);
+  c.bot.combat.locked = true;
+  assert.equal(fatigue.clearing(),false);
+  c.bot.combat.locked = false;
+  c.goal = {kind:"scout",conserve:true};
+  c.bot.router = {state:"WALK"};
+  m.elapsed += 4010;
+  fatigue.observe(pose);
+  assert.equal(fatigue.clearing(),false);
+  fatigue.observe({...pose,x:pose.x+3});
+  assert.equal(fatigue.clearing(),true);
+  const resumed = fieldFatigue(c);
+  delete c.goal;
+  resumed.observe(pose);
+  assert.equal(resumed.clearing(),false);
+});
+
+test("only a productive dungeon rest within reach can pass the normal cutoff, once", () => {
+  for (const mode of ["good","expires","ordinary","dry","slow","locked"]) {
+    const {c,m,events} = fixture();
+    const fatigue = fieldFatigue(c);
+    c.bot.combat.locked = mode === "locked";
+    m.fatigue = { start:c.now, before:36, target:84, dungeon:mode !== "ordinary" && site.lb };
+    c.goal = { key:"recover::stamina", start:c.now+71000, initialStamina:mode === "dry" ? 72 : 50 };
+    c.stats.vitals[3].current = mode === "slow" ? 54 : 72;
+    m.elapsed += 91272;
+    const extend = mode === "good" || mode === "expires";
+    assert.equal(fatigue.observe(pose),extend,mode);
+    if (!extend) continue;
+    m.elapsed += 18000;
+    assert.equal(fatigue.observe(pose),true);
+    assert.equal(events.filter(e=>e.type==="dungeon-rest-extended").length,1);
+    c.goal = null;
+    if (mode === "good") c.stats.vitals[3].current = 85;
+    else m.elapsed += 26000;
+    assert.equal(fatigue.observe(pose),false);
+    assert.equal(events.at(-1).reason,mode === "good" ? "recovered" : "timeout");
+  }
+});
+
+test("two adjacent measured breaks can earn a bounded extension after an expensive walk to safety", () => {
+  for (const mode of ["consecutive","interrupted","slow","no-gain","stale"]) {
+    const {c,m,events} = fixture();
+    const fatigue = fieldFatigue(c);
+    m.fatigue = {start:c.now,before:mode==="no-gain" ? 70 : 62,target:91,dungeon:site.lb};
+    c.goal = {key:"recover::stamina",start:c.now+71709,initialStamina:58};
+    m.lastBreak = {at:c.goal.start-(mode==="stale" ? 80000 : mode==="interrupted" ? 20000 : 5015),
+      rate:mode==="slow" ? 8 : 11.7};
+    c.stats.vitals[3].current = 70;
+    m.elapsed += 92191;
+    assert.equal(fatigue.observe(pose),mode==="consecutive",mode);
+    if (mode==="consecutive") {
+      assert.equal(events.at(-1).type,"dungeon-rest-extended");
+      assert.ok(events.at(-1).forecast>=21);
+      m.elapsed += 43000;
+      assert.equal(fatigue.observe(pose),false);
+      assert.equal(events.at(-1).reason,"timeout");
+    }
+  }
+});
+
+test("a new stamina target can follow a successful field break without waiting two minutes", () => {
+  for (const state of ["ready","extended","late","ordinary","dry"]) {
+    const { c,m } = fixture();
+    c.bot.host.nearbyRangeM = 64;
+    c.bot.combat.underAttack = () => false;
+    const rest = fieldRest(c);
+    c.stats.vitals[3].current = 36;
+    const extended=state==="extended", ready=state==="ready" || extended;
+    rest.finish({ initialStamina:28,start:c.now-15000,key:"recover::stamina",fieldBreak:extended,
+      reserve:extended ? 35 : undefined },state === "dry" ? "dry" : "success");
+    if (state === "late") m.elapsed += 35000;
+    m.fatigue = { start:c.now,before:36 };
+    if (state !== "ordinary") Object.assign(m.fatigue,{ dungeon:site.lb,target:71 });
+    rest.observe(pose,[],false);
+    assert.equal(rest.option(pose),undefined);
+    assert.equal(rest.settle(pose,{kind:"scout"}),ready);
+    m.elapsed += 5000;
+    rest.observe(pose,[],false);
+    assert.equal(!!rest.option(pose),ready);
+  }
+});
+
+test("only a productive and quiet preparation break can continue immediately", () => {
+  for (const gain of [0,12]) {
+    const { c,m } = fixture();
+    c.bot.host.nearbyRangeM = 60;
+    c.bot.combat.underAttack = () => false;
+    m.fatigue = { dungeon:site.lb, start:c.now, target:74 };
+    const rest = fieldRest(c);
+    c.stats.vitals[3].current = 42;
+    rest.observe(pose,[],false);
+    m.elapsed += 5000;
+    const goal = c.goal = { ...rest.option(pose), start:c.now, conserve:true };
+    assert.equal(goal.critical,true);
+    c.finish = why => { rest.finish(goal,why); c.goal = null; };
+    m.elapsed += 10000;
+    rest.observe(pose,[],false);
+    assert.equal(c.goal,goal);
+    c.stats.vitals[3].current += gain;
+    m.elapsed += 10000;
+    rest.observe(pose,[],false);
+    assert.equal(c.goal,null);
+    assert.equal(rest.option(pose),undefined);
+    m.elapsed += 5000;
+    rest.observe(pose,[],false);
+    assert.equal(!!rest.option(pose),gain > 0);
+    rest.observe(pose,[{ ...pose, kind:"creature" }],false);
+    assert.equal(rest.option(pose),undefined);
+  }
+});
+
+test("live Structure distinguishes the last charge from a full kit or incomplete inventory", () => {
+  const { c, m, d } = fixture();
+  const held = [{ guid:5, wcid:628, stackSize:1 }, ...items];
+  c.bot.vt = { support:{ supplies:{ status:()=>({}),setSessionItems(){} } } };
+  const update = provision(c);
+  let uses;
+  c.bot.host.TryGetObjectIntProperty = (_,id) => id === 92 ? uses : undefined;
+  c.pack = () => ({ kits:1, kitUses:c.kitUses });
+  update(held,held);
+  assert.equal(c.kitUses,undefined);
+  uses = 1;
+  update(held,held);
+  assert.equal(c.kitUses,1);
+  assert.deepEqual(dungeonChoices(c,pose,held),[]);
+  const lower = { ...site,peak:15,mean:13 };
+  c.research.dungeons.sites = [lower];
+  assert.equal(dungeonChoices(c,pose,held).length,1);
+  m.dungeons.sites[site.lb] = { closeCall:true };
+  assert.deepEqual(dungeonChoices(c,pose,held),[]);
+  uses = 20;
+  update(held,held);
+  assert.equal(d.consider(pose,held),true);
+  d.sent(d.order(pose,held));
+  d.arrival(inside.objCellId);
+  d.observe(inside,held,[]);
+  assert.equal(m.dungeons.open.entryUses,20);
+  update([],held);
+  assert.equal(c.kitUses,undefined);
+  update(items,[]);
+  assert.equal(c.kitUses,0);
+});
+
+test("running out of kits changes the current exit and the next travel choice", () => {
+  const { c, m, d } = fixture();
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(inside.objCellId);
+  d.observe(inside,items,[]);
+  c.pack = () => ({ kits:0 });
+  d.observe(inside,[],[]);
+  assert.equal(m.dungeons.open.phase,"inside");
+  d.observe(inside,items,[]);
+  assert.equal(m.dungeons.open.reason,"supplies");
+  const candidate = { ...site, mean:12,peak:12,population:[{wcid:5,level:12,n:40}] };
+  c.research.dungeons.sites = [candidate];
+  assert.equal(dungeonChoices(c,pose,items).length,1);
+  candidate.alternatePeak = 16;
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+  c.pack = () => ({ kits:1 });
+  assert.equal(dungeonChoices(c,pose,items).length,1);
+});
+
+test("a ceiling wedge off a ramp is not a scouting destination", () => {
+  const {m}=fixture(), id=inside.objCellId;
+  const high={normal:{z:-.736},height:2.9,other:id+2};
+  const slit={normal:{z:0},height:.7,other:id};
+  const overhead={doors:[slit,high],neighbors:[id],pos:{x:worldX(id,8),y:worldY(id,8),z:2}};
+  const graph=new Map([[id+1,overhead]]);
+  const g={...inside,objCellId:id+1,kind:"scout",score:4,distance:12};
+  const options=()=>roomGoals(graph,inside,[g],{lb:id>>>16,cells:{}},m);
+  assert.equal(options().length,0);
+  overhead.floorZMin=0;
+  assert.equal(options().length,1);
+  delete overhead.floorZMin;
+  overhead.doors.push({...slit,height:3.2});
+  assert.equal(options().length,1);
+  overhead.doors=[];
+  assert.equal(options().length,1);
+});
+
+test("placement counts distinguish an outgrown dungeon from a group near the current level", () => {
+  const { c,m,d } = fixture();
+  const old = { ...site,n:10,mean:9.2,peak:20,population:[{level:8,n:9},{level:20,n:1}] };
+  assert.deepEqual(populationFit(old,20),{near:.1,outgrown:true});
+  assert.equal(populationFit(old,10).outgrown,false);
+  c.research.dungeons.sites = [old];
+  m.dungeons.sites[old.lb] = {value:1,entries:8};
+  d.consider(pose,items);
+  assert.equal(d.active,false);
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+});
+
+test("a profitable trip below the entire level band is not a reason to farm it repeatedly",()=>{
+  for(const mode of ["weak","mixed","small","peer","vitae"]){
+    const {c,m,d,events}=fixture();
+    c.research.dungeons.sites[0]={...site,peak:mode==="mixed"?18:15};
+    d.consider(pose,items);
+    d.sent(d.order(pose,items));
+    d.arrival(inside.objCellId);
+    d.observe(inside,items,[]);
+    const run=m.dungeons.open;
+    m.metrics.kills+=4;
+    m.elapsed+=40000;
+    m.lastXp+=20000;
+    run.encounters={near:mode==="peer"?1:0,known:mode==="small"?3:4};
+    if(mode==="vitae") c.health={vitae:{multiplier:.95}};
+    d.observe(inside,items,[]);
+    assert.equal(run.phase,mode==="weak"?"return":"inside",mode);
+    if(mode==="weak"){
+      assert.equal(run.reason,"below-level");
+      d.finish(run.reason);
+      const e=events.at(-1);
+      assert.ok(e.weak && e.won && e.reward<0);
+      m.elapsed=e.until+1;
+      assert.equal(dungeonChoices(c,pose,items).length,0);
+      c.health={vitae:{multiplier:.95}};
+      assert.equal(dungeonChoices(c,pose,items).length,1);
+    }
+  }
+});
+
+test("regional ACC refresh keeps higher level hazards with the selected surface generator", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE entity(wcid,name,kind,level);
+      CREATE TABLE placement(lb,cell,x,y,z,wcid,via);
+      CREATE TABLE conflict(wcid);
+      INSERT INTO entity VALUES(1,'Rock','creature',20),(2,'Tree','creature',60),(3,'Plant','creature',25);
+      INSERT INTO placement VALUES(0x4422,0x44220010,15,40,1,1,'generator'),
+        (0x4422,0x44220010,15,40,1,2,'generator'),(0x4422,0x44220112,15,40,1,2,'placed'),
+        (0x4422,0x44220010,11,42,1,3,'placed'),(0x1122,0x11220000,6,9,1,1,'placed');
+      INSERT INTO conflict VALUES(3)`);
+    assert.deepEqual(lookupGrounds(db,25,pose).map(p => p.level),[20,60]);
+    assert.deepEqual(lookupGrounds(db,25,inside),[]);
+  } finally { db.close(); }
+});
+
+test("a disabled Supplies slot still settles its own item timeout before a recall", () => {
+  const { c,m } = fixture();
+  const supplies = createSupplies({ now:()=>c.now });
+  c.bot.vt = { support:{ supplies } };
+  supplies._state.inFlight = { kind:"use", guid:4, at:c.now, seq:0 };
+  assert.equal(supplies.slot.enabled(),false);
+  assert.equal(supplyBusy(c),true);
+  m.elapsed += 5000;
+  assert.ok(supplies.status().inFlight);
+  assert.equal(supplyBusy(c),false);
+  assert.equal(supplies.status().inFlight,null);
+  supplies.dispose();
+});
+
+test("a field return holds kit orders only from dispatch through arrival or refusal",()=>{
+  const {c,m}=fixture();
+  let offered;
+  c.bot.vt={support:{supplies:{status:()=>({}),setSessionItems:rows=>offered=rows}}};
+  c.variant="adaptive";
+  const inventory=[{guid:5,wcid:628,stackSize:1}];
+  c.stats.vitals[1].current=40;
+  const update=provision(c);
+  for (const kind of ["recall","portal-recall"]) {
+    for (const [flags,n] of [[{},1],[{sent:true},0],[{sent:true,refused:true},1],
+        [{sent:false},1],[{sent:true,destination:pose.objCellId},1]]) {
+      m.pending={kind,...flags};
+      update(inventory,inventory);
+      assert.equal(offered.length,n);
+    }
+  }
+});
+
+test("withdrawal defers top-offs, waits out healing and bounds a failed recall in the same dungeon", () => {
+  const { c,m,d,events } = fixture();
+  let offered, inFlight = false, lastAction;
+  c.bot.vt = { support:{ supplies:{ status:()=>({ inFlight,lastAction }),
+    setSessionItems:rows => offered = rows } } };
+  c.variant = "adaptive";
+  const inv = [{ guid:5, wcid:628, stackSize:1 }];
+  const update = provision(c);
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(inside.objCellId);
+  d.observe(inside,items,[]);
+  c.stats.vitals[3].current = 27;
+  d.observe(inside,items,[]);
+  c.stats.vitals[1].current = 80;
+  update(inv,inv);
+  assert.equal(offered.length,0);
+  c.stats.vitals[1].current = 40;
+  update(inv,inv);
+  assert.equal(offered.length,1);
+  m.pending = { kind:"recall",sent:true };
+  update(inv,inv);
+  assert.equal(offered.length,0);
+  m.pending.refused = true;
+  update(inv,inv);
+  assert.equal(offered.length,1);
+  m.pending = null;
+  inFlight = true;
+  assert.equal(d.order(inside,items),undefined);
+  lastAction = { kind:"use", type:"HealthKit", guid:5 };
+  inFlight = false;
+  update(inv,inv);
+  assert.equal(d.order(inside,items),undefined);
+  m.elapsed += 1600;
+  d.sent(d.order(inside,items));
+  m.elapsed += 60000;
+  d.observe(inside,items,[]);
+  assert.equal(events.at(-1).reason,"recall-failed");
+  d.observe(inside,items,[]);
+  assert.equal(d.active,false);
+  m.elapsed += 15000;
+  d.observe(lobby,items,[]);
+  assert.equal(d.active,false);
+  d.observe(inside,items,[]);
+  assert.equal(d.order(inside,items).kind,"recall");
+  d.sent(d.order(inside,items));
+  m.elapsed += 60001;
+  d.observe(inside,items,[]);
+  assert.equal(events.at(-1).type,"dungeon-escape");
+  m.elapsed += 100000;
+  d.observe(inside,items,[]);
+  assert.equal(d.active,false);
+  assert.equal(m.dungeons.sites[site.lb].entries,1);
+  assert.equal(events.filter(e=>e.type === "dungeon-result").length,1);
+});
+
+test("damage while awaiting recall is part of the safety result", () => {
+  const { c,m,d,events } = fixture();
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(inside.objCellId);
+  d.observe(inside,items,[]);
+  m.elapsed += 100000;
+  m.lastXp += 9600;
+  m.metrics.kills += 4;
+  m.metrics.lastXpMs = m.elapsed;
+  c.stats.vitals[3].current = 28;
+  d.observe(inside,items,[]);
+  m.pending = d.order(inside,items);
+  d.sent(m.pending);
+  m.elapsed += 15000;
+  c.stats.vitals[1].current = 22;
+  d.observe(inside,items,[]);
+  m.pending = null;
+  c.stats.vitals[1].current = 30;
+  d.observe(pose,items,[]);
+  const last = events.at(-1);
+  assert.equal(last.reason,"stamina");
+  assert.equal(last.exitHp,112);
+  assert.equal(last.minHp,22);
+  assert.equal(last.closeCall,true);
+  assert.equal(last.won,false);
+  assert.ok(last.reward < 0 && m.dungeons.recoverUntil > m.elapsed);
+  assert.equal(last.comparisonRate,Math.round(9600*60000/115000));
+  assert.equal(m.dungeons.recovery.hp,30);
+  m.elapsed += 45000;
+  d.observe(pose,items,[]);
+  assert.equal(events.at(-1),last);
+  c.stats.vitals[1].current = 41;
+  d.observe(pose,items,[]);
+  assert.equal(m.dungeons.fieldSince,m.elapsed);
+  assert.equal(m.dungeons.recovery,undefined);
+  assert.equal(events.at(-1).type,"dungeon-recovery");
+  assert.equal(events.at(-1).adjustedRate,3600);
+  assert.equal(events.at(-1).elapsedMs,45000);
+});
+
+test("returning from a dungeon preserves the separate stranded-walk cooldown", () => {
+  for (const previous of [undefined,905000]) {
+    const {c,m} = fixture();
+    m.recallAfter = previous;
+    Object.assign(c.bot.host,{snap:{},tryClaimItemAction:()=>true,RecallToLifestone:()=>true});
+    assert.equal(transactions(c).issue({kind:"recall",key:"recall",returnTrip:site.lb,from:inside}),true);
+    assert.equal(m.recallAfter,previous);
+  }
+});
+
+test("only a confirmed return teaches an HP reserve, and safer returns reduce it", () => {
+  const { c,m,d,events } = fixture();
+  const db = new DatabaseSync(":memory:");
+  const siteMemory = m.dungeons.sites[site.lb] = { entries:1,build:{hp:105},value:0 };
+  try {
+    db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,type,data)");
+    const add = row => db.prepare("INSERT INTO events(type,data) VALUES('dungeon-result',?)")
+      .run(JSON.stringify({lb:site.lb,entered:true,exitHp:105,...row}));
+    add({minHp:14});
+    restoreDungeonBuilds(db,m.dungeons.sites);
+    assert.equal(siteMemory.recallLoss,undefined);
+    add({landingHp:48,minHp:10});
+    add({entered:false,landingHp:95});
+    restoreDungeonBuilds(db,m.dungeons.sites);
+  } finally { db.close(); }
+  assert.equal(siteMemory.recallLoss,57);
+  const hp = c.stats.vitals[1];
+  siteMemory.recallLoss=98;
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+  siteMemory.recallLoss=57;
+  hp.current = 98;
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+  hp.current = hp.max;
+  assert.equal(dungeonChoices(c,pose,items)[0].returnFloor,97);
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(inside.objCellId);
+  d.observe(inside,items,[]);
+  m.elapsed += 25000;
+  hp.current = 97;
+  d.observe(inside,items,[]);
+  assert.equal(m.dungeons.open.reason,"reserve");
+  d.sent(d.order(inside,items));
+  m.pending = { kind:"recall" };
+  hp.current = 91;
+  d.observe(inside,items,[]);
+  m.elapsed += 18000;
+  hp.current = 95;
+  m.pending = null;
+  d.arrival(pose.objCellId);
+  d.observe(pose,items,[]);
+  assert.equal(events.at(-1).recallLoss,6);
+  assert.equal(siteMemory.recallLoss,28);
+});
+
+test("a blocked shared passage defers shortcuts and preserves direct alternatives", () => {
+  const { c, m, d, events } = fixture();
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(lobby.objCellId);
+  d.observe(lobby,items,[]);
+  m.elapsed += 50000;
+  d.observe({ ...lobby,objCellId:lobby.objCellId+1 },items,[]);
+  m.elapsed += 20000;
+  d.observe(lobby,items,[]);
+  assert.equal(m.dungeons.open.phase,"hub");
+  m.elapsed += 37000;
+  d.observe(lobby,items,[]);
+  assert.equal(m.dungeons.open.phase,"return");
+  d.observe(pose,items,[]);
+  assert.equal(events.at(-1).reason,"blocked");
+  assert.equal(m.dungeons.sites[site.lb].value,0);
+  c.research.dungeons.sites.push({ ...site,lb:0x4005 });
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+  assert.equal(dungeonChoices(c,landing,items)[0].shortcut,false);
+  m.elapsed = m.dungeons.hubAfter-1;
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+  m.elapsed++;
+  assert.equal(dungeonChoices(c,pose,items)[0].lb,0x4005);
+});
+
+test("a shortcut, an adjacent trailhead and a verified indoor hunt are three distinct observations", () => {
+  const { c, m, events, d } = fixture();
+  assert.equal(d.consider(pose,items),true);
+  const order = d.order(pose,items);
+  assert.equal(order.guid,23);
+  d.sent(order);
+  d.arrival(lobby.objCellId);
+  d.observe(pose,items,[]);
+  assert.equal(m.dungeons.open.phase,"transit");
+  m.elapsed += 10000;
+  d.observe(lobby,items,[gate]);
+  assert.equal(m.dungeons.open.phase,"hub");
+  assert.equal(!!d.admitted([gate]),false);
+  m.elapsed += 4000;
+  d.observe(lobby,items,[gate]);
+  assert.equal(d.admitted([gate]),true);
+  assert.equal(d.admitted([{...gate,guid:71}]),false);
+  assert.equal(d.options(lobby,[gate],[])[0].guid,25);
+  d.arrival(landing.objCellId);
+  d.observe(landing,items,[]);
+  assert.equal(m.dungeons.open.phase,"approach");
+  assert.equal(d.options(landing,[],[])[0].wcid,entry.wcid);
+  assert.equal(m.dungeons.open.entry,undefined);
+  m.lastXp += 500;
+  d.arrival(inside.objCellId);
+  d.observe(inside,items,[]);
+  assert.equal(m.dungeons.open.phase,"inside");
+  m.elapsed += 30000;
+  m.lastXp += 2800;
+  m.metrics.kills++;
+  m.metrics.lastXpMs = m.elapsed;
+  d.observe({ ...inside,objCellId:inside.objCellId + 1 },items,[]);
+  c.stats.vitals[1].current = 33;
+  d.observe(inside,items,[]);
+  assert.equal(d.order(inside,items).kind,"recall");
+  d.observe(pose,items,[]);
+  const result = events.at(-1);
+  assert.equal(result.reason,"withdrawal");
+  assert.equal(result.indoorXp,2800);
+  assert.equal(result.comparisonRate,Math.round(2800*60000/44000));
+  assert.equal(result.rate,Math.round(3300*60000/44000));
+  assert.equal(result.indoorKills,1);
+  assert.equal(result.cells,2);
+  assert.equal(result.won,false);
+  c.stats.vitals[1].current = 112;
+  m.elapsed += 600000;
+  assert.deepEqual(dungeonChoices(c,pose,items),[]);
+});
+
+test("the adjacent edge survives a smoothed leg skipping a doorway cell",()=>{
+  const id=inside.objCellId,x=worldX(id,inside.x),y=worldY(id,inside.y);
+  const door={...inside,wx:x,wy:y,guid:44,mode:"use",cost:12};
+  const face=dir=>({other:id+dir,at:{x,y:y+dir*.25,z:9.5},normal:{x:0,y:dir,z:0},bottom:8,height:3});
+  const room=dir=>({neighbors:[id,id+2*dir],pos:{x,y:y+dir*3,z:8}});
+  const raw=new Map([[id,{neighbors:[id+1,id-1],doors:[face(1),face(-1)]}],[id+1,room(1)],[id-1,room(-1)]]);
+  const graph=doorGraph(raw,[door]),bearing={nx:0,ny:1};
+  const edge=passageEdge(graph,id,id+2,door,bearing);
+  assert.equal(edge,edgeKey(id,id+1));
+  assert.equal(frameExit(raw,inside,{...door,mode:"blocked"},edge,bearing).lb,id-1);
+  assert.equal(passageEdge(graph,id,id+2,door,{nx:0,ny:-1}),edgeKey(id,id+2));
+  assert.equal(passageEdge(raw,id,id+2,door,bearing),edgeKey(id,id+2));
+  assert.equal(passageEdge(graph,id,id-1,door,bearing),edgeKey(id,id-1));
+});
+
+test("two separate entrance crowd reports defer a risky first visit but never furnish a portal link",()=>{
+  const {c}=fixture();
+  c.research.evidence=[{...entry,predicate:"entryCrowd",value:site.lb,samples:1}];
+  const pick=()=>dungeonChoices(c,landing,[],false);
+  assert.equal(pick().length,1);
+  c.research.evidence[0].samples=2;
+  assert.equal(pick().length,0);
+  c.research.evidence[0].wcid++;
+  assert.equal(pick().length,1);
+});
+
+function linkedDungeon() {
+  const {c,m,events,d}=fixture(),host=c.bot.host;
+  const local={...site,mean:18,population:[{wcid:5,level:18,n:40}],shortcut:undefined};
+  c.research.dungeons.sites[0]=local;
+  c.research.itemMagic={travel:{primaryRecall:48}};
+  c.magic={tier:3,training:2,current:135,mana:50,focus:true,caster:true,primaryRecall:true,tapers:3,copper:1};
+  c.bot.combat.underAttack=()=>false;
+  const sent=[];
+  Object.assign(host,{snap:{},tryClaimItemAction:()=>true,releaseItemAction(){},CastSelf:id=>!!sent.push(id),
+    TryGetKnownSpells:()=>[48],TryGetSpellRecord:id=>({id,power:100,school:3,isSelfTargeted:true})});
+  c.pack=()=>({kits:2,kitUses:9,burdenPercent:110});
+  const link={name:entry.name,wcid:entry.wcid,mask:1,landing:inside,at:m.elapsed-1200000,
+    level:20,known:6,near:5,rate:4800};
+  m.portalHunts={[entry.wcid]:{...link}};
+  m.portalLinks={primary:{...link}};
+  const tx=transactions(c);
+  return {c,m,events,d,tx,sent};
+}
+
+test("a successful portal link bypasses distance only after the normal hunt, risk and admission checks",()=>{
+  const {c,m,events,tx,sent}=linkedDungeon();
+  const d=dungeonStudy(c);
+  assert.equal(d.consider(pose,[],[]),true);
+  assert.equal(m.dungeons.open.phase,"linked");
+  const order=d.order(pose,[],true,[]);
+  assert.equal(order.kind,"portal-recall");
+  tx.issue(order);
+  d.sent(order);
+  assert.deepEqual(sent,[48]);
+  d.arrival(inside.objCellId);
+  d.observe(inside,[],[]);
+  assert.equal(m.dungeons.open.phase,"linked");
+  m.pending.destination=inside.objCellId;
+  m.elapsed+=3900;
+  tx.reconcile(inside,[]);
+  d.observe(inside,[],[]);
+  assert.equal(m.dungeons.open.phase,"inside");
+  assert.equal(m.dungeons.open.entry,c.now);
+  assert.equal(events.filter(e=>e.type==="magic-recall" && e.ok).length,1);
+  assert.equal(m.returnPoint,undefined);
+  for(const change of [
+    f=>f.c.stats.vitals[1].current=82,
+    f=>f.m.portalLinks.primary.mask=49,
+    f=>f.m.portalHunts[entry.wcid].near=1,
+    f=>f.m.dungeons.bounds[entry.wcid]={min:25},
+    f=>f.m.dungeons.sites[site.lb]={until:f.c.now+200},
+    f=>f.c.magic.copper=0,
+    f=>f.c.bot.combat.underAttack=()=>true
+  ]){
+    const f=linkedDungeon();
+    change(f);
+    assert.equal(!!dungeonStudy(f.c).consider(pose,[],[]),false,String(change));
+  }
+});

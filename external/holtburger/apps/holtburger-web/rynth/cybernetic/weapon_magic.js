@@ -1,0 +1,192 @@
+// RynthSuite owns casting and its normal refusal, fizzle and tier
+// recovery logic. The campaign supplies one missing weapon aura at a
+// time, and restores the actual previous loadout after the attempt.
+import { SCHOOL } from "../skill_cap.js";
+import { distance } from "./trail.js";
+import { isEnvCellId } from "../nav_frame.js";
+import { supplyBusy } from "./provision.js";
+import { scarabs,taperCount } from "./item_magic.js";
+import { linkCandidate,linkedRecall,portalCandidate,portalRecall } from "./recall_magic.js";
+
+const melee=0x100000, shield=0x200000, caster=0x1000000;
+const equipped=(items,slot)=>items.find(p=>p.equipMask===slot);
+const held=(items,id)=>items.some(p=>p.guid===id && p.equipMask);
+const stocked=(items,id)=>items.some(p=>p.wcid===id && p.stackSize>0);
+
+export function missingAura(c,items,registry) {
+  const sheet=c.magic;
+  if (!(sheet?.tier && sheet.focus && sheet.tapers>0 && sheet.caster && sheet.mana>0) ||
+      !Array.isArray(registry)) return;
+  for (const aura of sheet.auras) {
+    const entry=c.research.itemMagic.auras.find(a=>a.category===aura.category);
+    if (!entry || c.memory.cooldown["aura:"+entry.category]>c.now) continue;
+    const spell=entry.spells.filter(p=>aura.book.includes(p.id) && p.tier<=sheet.tier &&
+      p.mana>0 && sheet.mana>=p.mana && sheet.tapers>=taperCount[p.tier] && stocked(items,scarabs[p.tier])).at(-1);
+    if (!spell) continue;
+    if (registry.some(e=>e.family===entry.category && e.remainingS>120 &&
+        (entry.spells.find(p=>p.id===e.spellId)?.tier ?? Infinity)>=spell.tier)) continue;
+    return {...spell,family:entry.family,category:entry.category};
+  }
+}
+
+export function weaponMagic(c,tx) {
+  const {bot,memory:m,emit}=c,{host:h}=bot;
+  let job,after=0,modeAt=0;
+  // A disconnect may happen in Magic mode. Never retry a spell on the
+  // strength of a saved job. Only the previous equipment survives it.
+  function quiet(pose,live) {
+    const hp=c.stats.vitals[1],st=c.stats.vitals[3];
+    const radius=c.kitUses>=6 && hp.current>=.95*hp.max ? 36:60;
+    return m.quests.earlyExit && !m.withdrawing && !m.fatigue && !m.assignment && !m.pending &&
+      m.recoveringSince==null && !m.dungeons?.open && !m.prospects?.open && !(m.danger?.until>c.now) &&
+      hp.current>=.85*hp.max && st.current>=.5*st.max && !bot.combat.locked &&
+      bot.combat.underAttack?.()===false && !supplyBusy(c) && pose?.objCellId && !isEnvCellId(pose.objCellId) &&
+      (h.nearbyRangeM>=radius || h.nearbyRangeM===0) && Array.isArray(live) &&
+      !live.some(p=>p.kind==="creature" && distance(pose,p)<radius);
+  }
+  function release(reason,landed) {
+    if (!job) return;
+    if (job.travel) {
+      const {travel,start}=job;
+      if (reason!=="issued") {
+        m.cooldown["spell:"+travel.spell]=c.now+120000;
+        emit("magic-cancel",{spell:travel.spell,reason,duration:c.now-start});
+      }
+      job=null;
+      return;
+    }
+    const {spell,start}=job;
+    if (job.requested && bot.buffSpec?.length===1 && bot.buffSpec[0]===spell.id) {
+      bot.buff?.setDesired([]);
+      bot.buff?.setSkillCap(null);
+      bot.buffSpec=[];
+    }
+    emit("aura-result",{family:spell.family,spell:spell.id,tier:spell.tier,reason,duration:c.now-start,
+      observed:landed?.spellId,remaining:landed?.remainingS});
+    if (landed) m.auraAt=c.now;
+    m.cooldown["aura:"+spell.category]=c.now+(landed ? 60000:180000);
+    after=c.now+(landed ? 2000:30000);
+    job=null;
+  }
+  function observe(pose,live,items) {
+    if (!job || m.pending) return;
+    if (job.travel) {
+      if (!pose?.objCellId || c.now-job.start>5500 || distance(pose,job.pose)>1.5 ||
+          !c.magic?.focus || bot.combat.locked || m.recoveringSince!=null)
+        release("interrupted");
+      return;
+    }
+    if (job.requested) {
+      const landed=h.TryGetSelfEnchantments?.()?.find(e=>e.family===job.spell.category &&
+        e.remainingS>120 && job.book.includes(e.spellId) && (!e.casterGuid || e.casterGuid===h.GetPlayerId()));
+      if (landed) return release("active",landed);
+      const status=bot.buff?.status;
+      if (job.failure || status?.blocked && !status.pending) return release(job.failure || status.blocked);
+      if (!held(items,job.wand)) return release("lost-implement");
+    }
+    if (!quiet(pose,live) || c.now-job.start>35000 || !c.magic?.focus) return release("interrupted");
+  }
+  function equip(p,mask,restoring) {
+    if (h.snap.combatMode!==1) {
+      if (c.now>=modeAt) { h.ChangeCombatMode(1); modeAt=c.now+1000; }
+      return;
+    }
+    return tx.issue({kind:"equip",key:"magic-equip:"+mask,item:p.guid,wcid:p.wcid,mask,restoring});
+  }
+  function restore(items) {
+    if (!m.magicSwap || job) return false;
+    const saved=m.magicSwap;
+    for (const p of saved) {
+      if (held(items,p.guid)) continue;
+      const item=items.find(i=>i.guid===p.guid && i.wcid===p.wcid && !i.equipMask);
+      if (!item || m.cooldown["magic-equip:"+p.mask]>c.now || c.now-p.at>60000) {
+        emit("aura-restore",{ok:false,mask:p.mask,wcid:p.wcid});
+        delete m.magicSwap;
+        return false;
+      }
+      equip(item,p.mask,true);
+      return true;
+    }
+    emit("aura-restore",{ok:true});
+    delete m.magicSwap;
+    return false;
+  }
+  function prepare(items) {
+    if (m.magicSwap || bot.buffSpec?.length || bot.buff?.status?.pending || bot.buff?.status?.desired ||
+        !(h.TryGetPackRoomCached?.()?.main?.free>=2)) return;
+    const main=equipped(items,melee),guard=equipped(items,shield);
+    const wand=items.find(p=>p.itemType===32768 && p.guid && p.validLocations===caster && !p.equipMask);
+    if (!main || !wand || m.cooldown["magic-equip:"+caster]>c.now ||
+        m.cooldown["magic-equip:"+melee]>c.now || equipped(items,caster)) return;
+    m.magicSwap=[main,guard].filter(Boolean).map(p=>({guid:p.guid,wcid:p.wcid,mask:p.equipMask,at:c.now}));
+    return wand;
+  }
+  function travel(pose,live,items,order,onSent,check) {
+    if (job || !c.magic?.focus || bot.combat.locked || m.pending || supplyBusy(c) ||
+        m.recoveringSince!=null || !pose?.objCellId || m.cooldown[order.key]>c.now) return false;
+    const verify=check || (order.kind==="recall" ? p=>linkedRecall(c,p,order) :
+      order.kind==="portal-recall" ? p=>portalRecall(c,p,order) : undefined);
+    const request=verify?.(pose,live);
+    if (!request) return false;
+    const wand=prepare(items);
+    if (!wand) return false;
+    job={travel:request,pose:{...pose},start:c.now,wand:wand.guid,verify,onSent};
+    emit("magic-plan",{spell:request.spell,wcid:request.wcid,slot:request.slot,skill:c.magic.current,
+      mana:c.magic.mana,implement:wand.wcid});
+    return true;
+  }
+  function tiePortal(pose,live,items,goal) {
+    if (!c.magic?.focus || !m.portalHunts?.[goal.wcid]) return false;
+    return travel(pose,live,items,goal,null,(p,l)=>c.goal===goal &&
+      bot.combat.underAttack?.()===false && !m.withdrawing &&
+      !l.some(t=>t.kind==="creature" && distance(p,t)<30) && portalCandidate(c,p,l,goal));
+  }
+  function castTravel(pose,live) {
+    const {verify,travel:order,onSent}=job;
+    const next=verify(pose,live);
+    if (!next || next.spell!==order.spell || next.guid!==order.guid || next.slot!==order.slot ||
+        (next.kind==="portal-recall" && (bot.combat.underAttack?.()!==false ||
+          live.some(t=>t.kind==="creature" && distance(pose,t)<30)))) return release("changed");
+    if (h.snap.combatMode!==8) {
+      if (c.now>=modeAt) { h.ChangeCombatMode(8); modeAt=c.now+1000; }
+      return;
+    }
+    tx.issue(next);
+    if (m.pending) {
+      onSent?.(next);
+      release("issued");
+    }
+  }
+  function tick(pose,live,items) {
+    if (restore(items)) return true;
+    if (!job) {
+      if (!c.magic?.focus || after>c.now || !bot.setBuffs || bot.buffSpec?.length ||
+          bot.buff?.status?.pending || bot.buff?.status?.desired || bot.buff?.enabled===false ||
+          !(h.TryGetPackRoomCached?.()?.main?.free>=2) || !quiet(pose,live)) return false;
+      if (c.magic.tie && travel(pose,live,items,{key:"lifestone"},null,
+          (p,l)=>quiet(p,l) && linkCandidate(c,p,l))) return true;
+      const spell=missingAura(c,items,h.TryGetSelfEnchantments?.());
+      const wand=spell && prepare(items);
+      if (!wand) return false;
+      job={spell,wand:wand.guid,start:c.now,book:c.magic.auras.find(a=>a.category===spell.category).book};
+      emit("aura-plan",{spell:spell.id,family:spell.family,tier:spell.tier,skill:c.magic.current,
+        mana:c.magic.mana,implement:wand.wcid});
+    }
+    if (job.requested) return true;
+    const wand=items.find(p=>p.guid===job.wand);
+    if (!wand || m.cooldown["magic-equip:"+caster]>c.now) { release("equip-failed"); return true; }
+    if (wand.equipMask!==caster) { equip(wand,caster,false); return true; }
+    if (job.travel) { castTravel(pose,live); return true; }
+    const request=job;
+    request.requested=true;
+    bot.setBuffs([request.spell.id]).then(list=>{
+      if (job!==request) {
+        if (bot.buffSpec?.[0]===request.spell.id) { bot.buff?.setDesired([]); bot.buffSpec=[]; }
+      } else if (list?.length && bot.buff) {
+        bot.buff.setSkillCap(school=>school===SCHOOL.Item ? request.spell.tier : 0);
+      } else request.failure="unavailable";
+    }).catch(()=>{request.failure="unavailable";});
+    return true;
+  }
+  return {tick,observe,restore,travel,tiePortal,stop:()=>release("session"),get busy(){return !!job || !!m.magicSwap;}};
+}

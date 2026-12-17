@@ -178,10 +178,12 @@ export function laboratory(c, clothes) {
     if (trial && walking && !trial.outcome) trial.travelMs += Math.min(dt, c.now - trial.start);
     for (const p of live) {
       if (p.kind !== "creature" || !p.wcid || isEnvCellId(p.objCellId)) continue;
-      const key = p.wcid + "/" + patch(p);
+      const first=c.fieldSightings?.get(p.guid);
+      const origin=first?.wcid===p.wcid ? first : p;
+      const key = p.wcid + "/" + patch(origin);
       if (Object.hasOwn(state.sites, key)) continue;
       state.sites[key] = true;
-      emit("habitat", { cell: p.objCellId, wcid: p.wcid, name: p.name });
+      emit("habitat", { cell: origin.objCellId, wcid: p.wcid, name: p.name });
       if (trial && c.now > trial.start) trial.newEvidence++;
     }
     if (trial?.diedAt != null && m.recoveringSince == null) settle();
@@ -228,6 +230,17 @@ export function laboratory(c, clothes) {
         }
       } else if (g.kind === "hunt") {
         const known = rules.evidence.some(o => o.predicate === "awardedXp" && o.wcid === g.wcid);
+        // Re-evaluate a familiar target against today's level. A large
+        // history of easy kills should not crowd out a suitable live one.
+        const level = rules.creatureLevels?.[g.wcid];
+        if (m.quests.earlyExit && !g.quest && !isEnvCellId(pose.objCellId) && level > 0 &&
+            level === g.level && m.level >= 10 && drives.survival < .5) {
+          const ratio = level / m.level;
+          if (ratio < .6) merit -= 38;
+          else if (ratio < .8) merit += 8;
+          else if (ratio <= 1.2 && level <= m.level + 2 && (level <= m.level || c.pack()?.kitUses >= 3))
+            merit += g.guid ? 55 : 20;
+        }
         // Prior sightings support an exploration trip, never a stale
         // interaction target. Defer to local observations once in range.
         if (g.via === "observation" && !g.guid) {
@@ -244,7 +257,7 @@ export function laboratory(c, clothes) {
       // All the old goals remain in reserve, even if all experimental
       // routes prove infeasible. Critical transfers and retreat keep priority.
       const protectedGoal = g.kind === "leave" || g.kind === "retrace" || (g.quest && g.item) ||
-        (g.kind === "shop" && g.distance < 4) || (m.exploreUntil > c.now && g.kind === "scout");
+        (g.kind === "shop" && (g.distance < 4 || g.restock)) || (m.exploreUntil > c.now && g.kind === "scout");
       const resume = continuing && trial.name === name && a?.plan.length < trial.remaining;
       const score = merit + (resume ? 40 : 0) + 14 * limit(expected) + 11 * drives.exploration * uncertainty +
         (revisit ? 16 : 0) - (parked && !protectedGoal ? 500 : 0) + (protectedGoal ? 100 : 0);
@@ -291,6 +304,6 @@ export function laboratory(c, clothes) {
     return rules.grounds.filter(p => p.level > 0 && p.level <= m.level + 3 &&
       distance({ ...p, z: pose.z }, pose) <= 300).map(p => ({ ...p, z: pose.z }));
   }
-  return { observe, event, rank, begin, finish, grounds, get drives() { return drives; },
+  return { observe, event, rank, begin, finish, settle, grounds, get drives() { return drives; },
     get onMission() { return !!trial?.remaining; } };
 }

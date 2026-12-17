@@ -1214,6 +1214,22 @@ await check("ensureLoadout 'busy' holds the lock before the mode toggle (no togg
   assert.ok(W.calls.includes("ToggleCombatMode"));
 });
 
+await check("the optional stance resync replaces one retry and preserves the refusal limit", () => {
+  for (const resync of [true,false]) {
+    const { W, loop } = combatRig({ mode: 1 });
+    loop.resyncPeace = resync;
+    loop.host.ChangeCombatMode = mode => W.calls.push("peace:" + mode);
+    for (let i = 0; i < 8; i++) {
+      NOW += 3200;
+      W.seq++;
+      loop.tick();
+    }
+    const requests=W.calls.filter(k=>k==="ToggleCombatMode" || k.startsWith("peace:"));
+    assert.deepEqual(requests,Array.from({length:5},(_,i)=>resync && i===2 ? "peace:1":"ToggleCombatMode"));
+    assert.equal(loop.incapableReason,"combat mode will not establish");
+  }
+});
+
 await check("attackAllowed false (A column off) drops the melee lock without a swing; true swings as before", () => {
   {
     const { W, loop } = combatRig({ mode: 2 });

@@ -18,6 +18,21 @@ export function yieldBonus(rows, wcid) {
   return Math.min(12, Math.max(-18, 16 * Math.log2(mean / 800)));
 }
 
+// Some common targets have no agreed ACC level. Do not invent one.
+// For voluntary pulls only, compare repeat direct awards against the
+// least lucrative proven group in the character's current range.
+export function poorAward(rows,wcid,level,lookup) {
+  const row=rows?.[wcid];
+  if (!(level>=10 && row?.n>=5 && row.sum>0 && !lookup(+wcid))) return false;
+  let floor=Infinity;
+  for (const [id,p] of Object.entries(rows)) {
+    if (!(p.n>=5 && p.sum>0)) continue;
+    const tier=lookup(+id);
+    if (tier>=.75*level && tier<=1.2*level) floor=Math.min(floor,p.sum/p.n);
+  }
+  return Number.isFinite(floor) && row.sum/row.n<.4*floor;
+}
+
 // Before direct kill observations existed, the journal recorded exact
 // matched hunt results. Use just those single, same-tick contacts on replay.
 export function replayYields(events) {
