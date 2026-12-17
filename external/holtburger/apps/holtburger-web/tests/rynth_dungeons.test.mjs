@@ -1505,6 +1505,44 @@ test("two independently observed Town Network transfers can start a surface jour
     assert.equal(m.saleVisit?.key,mode==="sale" || mode==="drained"?key:undefined,mode);
     assert.equal(m.resupply,undefined);
   }
+  // Ward reached 83/102 after resting at a clear field stop.
+  // A previous injury still affected the pressure score. Recheck
+  // threats and the actual recovery at departure.
+  for (const mode of ["rested","short","expired","moved","hurt","low","busy","near","sick",
+    "door","no-sale","capacity","unknown","price","fresh","loss","low-stamina","pressure","burden"]) {
+    const {c,m,d,town,events}=make();
+    const key="shop:22:976,272",shop="shop:715:"+0x44220101;
+    town.shops=[{...landing,objCellId:0x7a220001,wcid:22,name:"Shopkeeper",
+      kind:"vendor",via:"placed",supplierKey:key,samples:6}];
+    town.grounds=[];
+    const paid=c.now-500000, failed=c.now-300000;
+    m.returnPoint={...pose,at:paid};
+    if (mode!=="door") m.places[shop]={failedEntrance:{...pose,at:failed}};
+    m.markets={[shop]:{blocked:2,failedAt:failed,kitPaid:14,bought:paid,quote:{at:paid,kitCost:14}},
+      [key]:{blocked:0,kitPaid:17,bought:mode==="no-sale"?undefined:paid,
+        quote:{at:paid,kitCost:mode==="price"?18:17}}};
+    c.health={pressure:mode==="pressure"?.91:.83,deficit:mode==="loss"?5:4,expected:105,
+      vitae:{multiplier:mode==="sick"?.91:.97},enduranceReview:{expected:mode==="capacity"?170:155}};
+    c.stats.vitals[1]={current:mode==="low"?82:83,max:102};
+    c.stats.vitals[3]={current:mode==="low-stamina"?130:150,max:150};
+    c.bot.combat.underAttack=()=>mode==="busy";
+    c.bot.host.nearbyRangeM=mode==="unknown"?35:60;
+    c.pack=()=>({kits:0,kitUses:0,pyreals:718,free:15,mainFree:10,burdenPercent:mode==="burden"?120:107});
+    const at=c.now,wait=mode==="expired"?30001:1000;
+    m.withdrawing=true;
+    m.supplyRest={at:at-(mode==="short"?29000:115000),until:at+30000,hp:57,settled:{...far,hp:81}};
+    const live=mode==="near"?[{...far,kind:"creature",x:far.x+40}]:[];
+    const check=fieldWithdrawal(c);
+    check.observe(far,c.stats.vitals[1],true,true,live);
+    m.elapsed+=wait;
+    if (mode==="hurt") c.stats.vitals[1].current--;
+    if (mode==="fresh") m.injury={at:c.now-10000};
+    assert.equal(!!m.supplyRecovery,!["short","busy","near","low","unknown"].includes(mode),mode);
+    d.consider(mode==="moved"?{...far,x:far.x+15}:far,[],live);
+    const plan=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(plan?.supplier,mode==="rested"?key:undefined,mode);
+    if (plan) assert.ok(plan.recall && plan.refill===0 && plan.recoveredHp===26);
+  }
   // A pilot with one use left hit the solid door of its own healer.
   // Test a paid outdoor replacement, including a return to a nearby
   // gate. Losing the last use during travel still warrants the visit.

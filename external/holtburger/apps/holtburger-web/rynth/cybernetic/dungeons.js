@@ -540,12 +540,22 @@ function provenRefill(c,pose,live,admits,pack,afterReturn,items) {
   const replacement=!afterReturn && pack?.kitUses===1 && missedPurchase(m,now);
   const sample=encounterReview(c);
   const depleted=!afterReturn && empty && sample?.low;
+  // After healing from 16 to 83 HP the same prior injury still
+  // excluded the paid outdoor supplier. Only a measured, uninterrupted
+  // recovery qualifies. Keep the route and price checks below.
+  const stop=m.supplyRecovery, st=stats.vitals[3];
+  const recovered=depleted && stop?.at<=now && now-stop.at<=30000 && stop.gained>=5 &&
+    outside(stop.pose) && distance(pose,stop.pose)<=12 && hp.max===stop.max && hp.current>=stop.hp &&
+    pack.burdenPercent<120 && pack.pyreals>=200 && hp.max>=.95*health?.expected &&
+    health.enduranceReview?.expected>0 && st.max>=.95*health.enduranceReview.expected &&
+    staminaFraction(stats)>=.9 && (!health.vitae || health.vitae.multiplier>=Math.fround(.95)) &&
+    missedPurchase(m,now);
   if (!(net && history && host && stats.level>=10 && outside(home) && home.at<=now &&
       (selling || empty && !afterReturn || pack?.kits===1 && Number.isInteger(pack.kitUses) && pack.kitUses>=1 && pack.kitUses<=4) &&
       pack.mainFree>=2 && pack.free>=2 && pack.burdenPercent<150 && pack.pyreals>50 &&
       hp.current>=(depleted ? .81:selling ? .9:.95)*hp.max && hp.max>=(replacement ? .90:.95)*health?.expected &&
-      health.deficit<=3 && health.pressure<=(afterReturn ? .8:selling ? .5:.4) &&
-      (!health.vitae || replacement && health.vitae.multiplier>=Math.fround(.90)) && staminaFraction(stats)>=(selling ? .5:.75) &&
+      health.deficit<=(recovered ? 4:3) && health.pressure<=(recovered ? .9:afterReturn ? .8:selling ? .5:.4) &&
+      (recovered || !health.vitae || replacement && health.vitae.multiplier>=Math.fround(.90)) && staminaFraction(stats)>=(selling ? .5:.75) &&
       (host.nearbyRangeM>=48 || host.nearbyRangeM===0)) ||
       history.transferAfter>now || history.networkAfter>now ||
       m.resupply?.until>now-900000 || m.shopAfter>now || !clearForRecall(c,pose,live) ||
@@ -588,6 +598,7 @@ function provenRefill(c,pose,live,admits,pack,afterReturn,items) {
         best={lb:net.lb,gate,town,home:recall ? {...home}:undefined,
           plan:{supplier:key,viaTown:town.name,metres,samples:stall.samples,reserveUses:0,
             ...(selling ? {offers,supplyBurden:pack.burdenPercent,reserveUses:6}:{refill:pack.kitUses}),
+            ...(recovered && {recoveredHp:stop.gained}),
             ...(replacement && {replacement:true})}};
     }
   }
@@ -1249,6 +1260,7 @@ export function dungeonStudy(c,field) {
         prepMs:prep ? c.now-prep.start : undefined};
       emit("field-transit-plan",{lb:site.lb,wcid:run.gate.wcid,level:run.level,
         supplier:run.outdoor.supplier,refill:run.outdoor.refill,missedDoors:run.outdoor.missedDoors,
+        recoveredHp:run.outdoor.recoveredHp,
         supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,offers:run.outdoor.offers,
         replacement:run.outdoor.replacement,afterDeath:run.outdoor.afterDeath,afterSupply:run.outdoor.afterSupply,
         trophy:run.outdoor.trophy,

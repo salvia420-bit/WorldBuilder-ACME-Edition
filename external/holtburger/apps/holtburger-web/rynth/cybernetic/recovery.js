@@ -572,13 +572,20 @@ export function fieldWithdrawal(c) {
       hp.current===c.goal.initialHp && !recent.some(r=>r.hp>hp.current) &&
       study?.lying?.n>=2 && study.lying.rate>=5 && distance(pose,c.goal)<=2 &&
       !m.pending && !m.assignment && !bot.combat.locked && bot.combat.underAttack?.()===false;
-    const stop=m.supplyRest?.settled;
-    if (m.supplyRest && (!field || !noKits || c.now>=m.supplyRest.until ||
-        hp.current>=.81*hp.max || m.cooldown[key]>c.now ||
-        stop && (distance(pose,stop)>2 || hp.current<stop.hp || m.pending || m.assignment ||
-          bot.combat.locked || bot.combat.underAttack?.()!==false ||
-          !(bot.host?.nearbyRangeM>=48 || bot.host?.nearbyRangeM===0) ||
-          !Array.isArray(live) || live.some(p=>p.kind==="creature" && !(distance(pose,p)>48)))))
+    const pause=m.supplyRest,stop=pause?.settled;
+    // Preserve a completed rest long enough for the next supply
+    // assessment. A timeout, lost scan or hit is not a recovery.
+    const safe=pause && field && noKits && c.now<pause.until && !(m.cooldown[key]>c.now) && (!stop ||
+      hp.current>=stop.hp && distance(pose,stop)<=2 && !m.pending && !m.assignment &&
+      !bot.combat.locked && bot.combat.underAttack?.()===false &&
+      (bot.host?.nearbyRangeM>=48 || bot.host?.nearbyRangeM===0) && Array.isArray(live) &&
+      !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48)));
+    if (safe && stop && pause.at>=0 && pause.at<=c.now-30000 &&
+        pause.hp>0 && pause.hp<.81*hp.max && hp.current>=.81*hp.max && hp.current>=pause.hp+5) {
+      m.supplyRecovery={at:c.now,pose:{...pose},hp:hp.current,max:hp.max,gained:hp.current-pause.hp};
+      c.emit("supply-recovered",{hp:hp.current,max:hp.max,gained:hp.current-pause.hp,elapsedMs:c.now-pause.at});
+    }
+    if (pause && (!safe || hp.current>=.81*hp.max))
       delete m.supplyRest;
     else if (stop) stop.hp=hp.current;
     // At the end of withdrawal, avoid walking away from a productive
@@ -608,7 +615,7 @@ export function fieldWithdrawal(c) {
       if (quoted || supplier) {
         const duration=supplier ? (intervals+1)*30000 : 150000;
         m.supplyRestAfter=c.now+900000;
-        m.supplyRest={until:c.now+duration};
+        m.supplyRest={until:c.now+duration,at:c.now,hp:hp.current};
         if (nursing || supplier) m.supplyRest.settled={objCellId:pose.objCellId,x:pose.x,y:pose.y,z:pose.z,hp:hp.current};
         c.emit("supply-rest",{hp:hp.current,target,rate,duration,supplier:supplier || undefined,
           continuing:nursing || undefined});
