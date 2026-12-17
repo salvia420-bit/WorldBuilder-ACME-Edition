@@ -571,20 +571,20 @@ function overmatchedPair(c,pose,live) {
 // A level-50 wasp caught a level-25 runner at the end of an escape
 // leg. A new combat lock stopped the next step at full HP. Preserve
 // movement across headings while a much stronger attacker is close.
-function pursuit(c,pose,live,continuing=false) {
+function pursuit(c,pose,live,continuingLevel) {
   const {memory:m,bot,stats,goal}=c,levels=c.research?.creatureLevels;
   const attacked=bot.combat.underAttack?.()===true;
   const hunt=m.prospects?.open;
   // A normal scout can meet the same group after the hunt ends.
   // Check the whole remaining segment. Its endpoint can lie beyond
   // the attackers, farther from them than our current position.
-  const detour=!continuing && goal?.kind==="scout" && !goal.dungeon && !goal.stallApproach &&
+  const detour=!continuingLevel && goal?.kind==="scout" && !goal.dungeon && !goal.stallApproach &&
     !goal.retreat && !goal.conserve && goal.start<=c.now && c.now-goal.start<=12000 &&
     (!hunt && !goal.journey || hunt?.challenge && goal.journey && goal.journey===hunt.key &&
       goal.avoidLevel>=1.5*stats.level) &&
     (bot.host?.nearbyRangeM>=48 || bot.host?.nearbyRangeM===0);
   if (!levels || !(stats?.level>=10) || !Array.isArray(live) ||
-      bot.combat.locked && !continuing || !attacked && !detour ||
+      bot.combat.locked && !continuingLevel || !attacked && !detour ||
       !(bot.host?.nearbyRangeM>=24 || bot.host?.nearbyRangeM===0) ||
       m.assignment || m.pending || m.dungeons?.open || m.roaming?.departing ||
       goal && (!["scout","retrace","revisit","hunt"].includes(goal.kind) ||
@@ -607,6 +607,10 @@ function pursuit(c,pose,live,continuing=false) {
     threats.add(p.guid);
     high=Math.max(high,levels[p.wcid]);
   }
+  // A pair of level 50s made Field turn back at the first 48 m
+  // boundary as soon as only one remained in range. Keep clearing
+  // that tier while attacked, within the existing time and distance.
+  if (attacked && continuingLevel && high>=continuingLevel) return high;
   if (attacked ? high>=1.5*stats.level || threats.size>=2 : closing && threats.size>=3) return high;
 }
 
@@ -699,7 +703,7 @@ export function fieldWithdrawal(c) {
     // still within reach. Preserve the movement opportunity after the
     // kill while a stronger group is still attacking. Never cancel
     // the fight or extend on a stale sighting.
-    const chased=field && breakAway?.pursuer && pursuit(c,pose,live,true);
+    const chased=field && breakAway?.pursuer && pursuit(c,pose,live,breakAway.pursuer);
     const pressedRun=active && chased && reserve<=.4 &&
       new Set(fieldFoes(bot.host,pose,live).map(p=>p.guid)).size>=2;
     const limit=pinned || pressedRun ? 35000:20000;

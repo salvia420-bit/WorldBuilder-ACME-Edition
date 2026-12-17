@@ -2831,6 +2831,31 @@ test("keep running across scout legs when a much stronger pursuer catches up at 
   }
 });
 
+test("losing sight of one pursuer at a 48 m boundary cannot make Field relock the other",()=>{
+  for (const mode of ["same","higher","lower","far","quiet","expired","shop","limit"]) {
+    const {c,memory:m}=fixture();
+    const hp={current:150,max:150}, st={current:213,max:213};
+    c.stats={level:34,vitals:{1:hp,3:st}};
+    c.bot={host:{nearbyRangeM:48},combat:{kills:0,locked:0,underAttack:()=>true},router:{state:"WALK"}};
+    c.research.creatureLevels={217:50,2:45,3:55};
+    c.goal={kind:"scout"};
+    const foe={...pose,kind:"creature",guid:77,wcid:217,x:pose.x+8};
+    const w=fieldWithdrawal(c);
+    assert.ok(!w.observe(pose,hp,true,false,[foe]));
+    assert.ok(w.observe(pose,hp,true,false,[foe,{...foe,guid:78}]));
+    c.goal.retreat=true;
+    m.elapsed+=mode==="expired"?20000:6600;
+    const end={...pose,x:pose.x+(mode==="limit"?109:49)};
+    if (mode==="quiet") c.bot.combat.underAttack=()=>false;
+    if (mode==="shop") m.pending={kind:"buy"};
+    const last={...foe,x:end.x-(mode==="far"?25:14),wcid:mode==="lower"?2:mode==="higher"?3:217};
+    const keep=mode==="same" || mode==="higher";
+    assert.equal(w.observe(end,hp,true,false,[last]),keep,mode);
+    assert.equal(w.clearing(),keep,mode);
+    if (keep) assert.ok(!w.observe(end,hp,true,false,[]));
+  }
+});
+
 test("after a dry break an exhausted pilot can clear the next group without cancelling a lock",()=>{
   for (const mode of ["clear","recovered","expired","not-hit","quiet","quest","trade","missing","planned"]) {
     const {c,memory:m,events}=fixture();
