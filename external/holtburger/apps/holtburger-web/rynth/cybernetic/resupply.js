@@ -7,6 +7,37 @@ import { staminaFraction } from "./provision.js";
 import { approachHazards, crossesHazard, encounterReview, hazardDistance } from "./prospect.js";
 import { distance } from "./trail.js";
 import { tile } from "./planner.js";
+import { magicMarket, magicNeeds } from "./magic_shop.js";
+import { staminaMarket, staminaNeeds } from "./stamina.js";
+
+// The Yaraq scrivener supplied three spells. The next trip started
+// only 77 m from an archmage carrying all their ingredients. Give the
+// ordinary shop planner a turn before reserving stamina for travel.
+export function localPreparation(c,pose,items,live) {
+  const {bot,memory:m,now,stats,research:r}=c;
+  const hp=stats.vitals[1];
+  if (!(c.kitUses>=6 && hp?.max>0 && hp.current>=.75*hp.max && staminaFraction(stats)>=.5 &&
+        m.quests.earlyExit && !m.withdrawing && !m.fatigue && !m.pending && !m.assignment &&
+        !m.burdenHold && !(m.danger?.until>now) && !(m.shopAfter>now) &&
+        !bot.combat.locked && bot.combat.underAttack?.()===false && Array.isArray(live) &&
+        !live.some(p=>p.kind==="creature" && !(distance(pose,p)>12)))) return;
+  const room=bot.host.TryGetPackRoomCached?.();
+  if (!room) return;
+  const bottles=staminaNeeds(c,items,room);
+  const magic=m.auraAt==null && !c.magic?.focus && magicNeeds(c,items,room);
+  const first=magic && magic.coins-magic.reserve>=75 && magic.wanted.some(p=>p.formula);
+  if (!first && !bottles?.strong) return;
+  for (const p of [...(bottles?.strong ? r.provisionVendors || [] : []),
+       ...(first ? r.magicVendors || [] : [])]) {
+    if (p.via!=="placed" || p.kind!=="vendor") continue;
+    const metres=distance(pose,p);
+    if (!(metres<=180)) continue;
+    const key="shop:"+p.wcid+":"+tile(p);
+    if (bottles?.strong && staminaMarket(m,bottles,p,key,metres)) return {key,metres,need:"stamina"};
+    if (first && /archmage/i.test(p.name) && magicMarket(m,magic,p,key,metres))
+      return {key,metres,need:"ingredients"};
+  }
+}
 
 // A solvent traveller kept opening corpses after the last charge.
 // At 150% burden the route to a proven supplier is no longer viable.

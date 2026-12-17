@@ -4,7 +4,7 @@
 import { isEnvCellId, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { distance } from "./trail.js";
 import { routeExposure } from "./landscape.js";
-import { localAlternative, paidStall } from "./resupply.js";
+import { localAlternative, localPreparation, paidStall } from "./resupply.js";
 import { healer, retrySupplier, tradeRoom, paidOffers, repeatedLoad } from "./economy.js";
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
@@ -957,6 +957,7 @@ export function dungeonStudy(c,field) {
   let run = state.open, site = run && (run.town
     ? townSite(network?.towns.find(t=>t.gate.wcid===run.town)) : sites.find(s => s.lb === run.lb));
   let check = 0, review = 0, probe, floor, stopped, arrivalAt;
+  let lastShop;
   const examinedExits=new Set();
 
   // A difficult return can require minutes of recovery. Don't make a
@@ -1208,6 +1209,17 @@ export function dungeonStudy(c,field) {
     check = c.now + 15000;
     const { options:eligible, transfer:route, ...assessment } = assessSites(c,pose,items,false,false,live,supplyOnly);
     if (supplyOnly && !route) return;
+    // Allow one ordinary decision before a new hunt. A blocked route
+    // cannot hold the next review or interrupt a supply or trophy trip.
+    if (field && !field.active && !supplyOnly && !route?.plan?.supplier && !route?.plan?.offers &&
+        !route?.plan?.trophy && !eligible[0]?.trophy && !(lastShop>c.now-120000)) {
+      const stop=localPreparation(c,pose,items,live);
+      if (stop) {
+        lastShop=c.now;
+        emit("shop-before-hunt",stop);
+        return;
+      }
+    }
     // An intermediate field trip can finish early for a peer-rich
     // destination, including a feasible break to reach its reserve.
     const options = field?.active || field && assessment.localPeer ?

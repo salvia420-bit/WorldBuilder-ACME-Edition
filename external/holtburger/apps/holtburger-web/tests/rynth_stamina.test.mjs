@@ -4,7 +4,7 @@ import { transactions, confirmed } from "../rynth/cybernetic/actions.js";
 import { observeMarket, repeatedLoad } from "../rynth/cybernetic/economy.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { provision } from "../rynth/cybernetic/provision.js";
-import { shopArrival } from "../rynth/cybernetic/resupply.js";
+import { localPreparation, shopArrival } from "../rynth/cybernetic/resupply.js";
 import { createSupplies } from "../rynth/vt/support/supplies.js";
 import { lootFits, staminaGuide, replayFatigue, replayLoad, observeStamina, staminaNeeds, staminaMarket, staminaOrder,
   recordedSupply, rememberSupply } from "../rynth/cybernetic/stamina.js";
@@ -131,6 +131,23 @@ test("live pricing and burden choose a light alternative before the reserve or c
   c.kitUses=10;
   h.TryGetObjectDataIdProperty=()=>99;
   assert.equal(order(),undefined);
+});
+
+test("a charged hunter with repeated depletion checks a nearby healer before a new departure",()=>{
+  const {m,c,items,h,room}=setup();
+  const pose={objCellId:0x12340001,x:5,y:12,z:4};
+  const seller={...pose,x:125,wcid:30039,name:"Healer",via:"placed",kind:"vendor"};
+  c.research.provisionVendors=[seller];
+  h.TryGetPackRoomCached=()=>room;
+  const stop=()=>localPreparation(c,pose,items,[]);
+  m.staminaDemand={level:m.level,n:2,low:.14,at:c.now};
+  assert.equal(stop()?.need,"stamina");
+  m.staminaDemand.n=1;
+  assert.equal(stop(),undefined);
+  m.staminaDemand.low=.06;
+  assert.equal(stop()?.need,"stamina");
+  items.push(elixir);
+  assert.equal(stop(),undefined);
 });
 
 test("a recent trade opens one wider search for a placed healer with severe stamina demand",()=>{

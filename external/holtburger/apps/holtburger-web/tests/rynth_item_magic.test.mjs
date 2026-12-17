@@ -6,6 +6,7 @@ import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {magicInventory,magicMarket,magicNeeds,magicOrder,tryShopStairs} from "../rynth/cybernetic/magic_shop.js";
 import {missingAura,weaponMagic} from "../rynth/cybernetic/weapon_magic.js";
+import {localPreparation} from "../rynth/cybernetic/resupply.js";
 import {starterSkills} from "../rynth/cybernetic/character.js";
 import {computeSkillBudget} from "../plugins/character-creation.js";
 import {RynthWebHost,observeLoginSkills} from "../rynth/webhost.js";
@@ -399,6 +400,25 @@ test("make room for a first formula after two real packs filled, preserving the 
   items.push({...bag,guid:224});
   room.packs.push({guid:224,cap:24,free:0});
   assert.notEqual(order()?.wcid,136);
+});
+
+test("a nearby ingredient stop can precede a departure after reading the first scroll",()=>{
+  const {c,items,host,pose,m,room,money}=traditional();
+  const seller={...pose,x:pose.x+77,wcid:2307,name:"Archmage Inyamkaya bint Ruz",kind:"vendor",via:"placed"};
+  const stop=(live=[])=>localPreparation(c,pose,items,live);
+  c.research.magicVendors=[seller];
+  host.TryGetPackRoomCached=()=>room;
+  const key=stop()?.key;
+  assert.equal(stop()?.need,"ingredients");
+  assert.equal(stop([{...pose,kind:"creature"}]),undefined);
+  for(const [obj,k,v] of [[m,"auraAt",0],[seller,"via","reported"],[seller,"x",pose.x+181],
+      [m.cooldown,key,c.now+10],[c,"kitUses",5],[money,"stackSize",124],[room.main,"free",6]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(stop(),undefined,k);
+    obj[k]=old;
+  }
+  m.magicStock={[key]:{formula:true,at:m.elapsed,lines:[]}};
+  assert.equal(stop(),undefined);
 });
 
 test("combine single free pack slots only when a first known recipe can fit",()=>{
