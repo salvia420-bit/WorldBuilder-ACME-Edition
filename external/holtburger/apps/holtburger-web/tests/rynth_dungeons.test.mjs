@@ -16,6 +16,7 @@ import { approachDoor, senseDoors, examineDoor, passageBearing, crossedDoor, ret
   frameDoor, frameExit, passageEdge, rememberPassage, atThreshold, vendorFromDoor, portalFromDoor } from "../rynth/cybernetic/doors.js";
 import { goals, route, hallBypass, stranded } from "../rynth/cybernetic/planner.js";
 import { fixtureBypass } from "../rynth/cybernetic/outdoor.js";
+import { saferHeading } from "../rynth/cybernetic/roaming.js";
 import { portalApproach, rampDetour, roomGoals, roomPressure } from "../rynth/cybernetic/rooms.js";
 import { worldX, worldY } from "../rynth/nav_frame.js";
 import { edgeKey } from "../rynth/indoor_router.js";
@@ -1153,6 +1154,33 @@ test("a trial only lifts the cap for a freshly seen resident and ends with a rec
     assert.equal(trialContact(m,live),false);
     assert.ok(m.prospects.trialAfter>c.now);
   }
+});
+
+test("the same higher-tier resident in memory cannot block its own freshly cleared approach",()=>{
+  const {begin,field,m,live,c}=trialFixture();
+  assert.ok(begin());
+  const here={...live,x:48},scan=[live],{guid,...placed}=live;
+  c.facts.get(live.wcid).kind="creature";
+  const recall={...placed,at:c.now};
+  const target={...live,kind:"hunt",distance:41},away={...here,x:97,kind:"scout"};
+  const rank=(atlas,live=scan)=>goals({pose:here,live,atlas,items:[],stats:c.stats,memory:m,
+    facts:c.facts,adaptive:true,autonomous:true,nearbyRangeM:80,kitUses:12})
+    .some(p=>p.kind==="hunt" && p.guid===guid);
+  field.observe(here,scan);
+  assert.ok(trialContact(m,live));
+  assert.ok(rank([]),"isolated resident");
+  assert.ok(rank([recall,placed]),"atlas and recent copies");
+  assert.equal(rank([recall],[]),false);
+  assert.equal(trialContact(m,recall),false);
+  m.seen={near:recall};
+  const heading=()=>saferHeading(c,here,scan,[target,away])[0].kind;
+  assert.equal(heading(),"hunt");
+  m.seen.far={...recall,x:67};
+  assert.equal(rank([m.seen.far]),false,"a different position remains a risk");
+  delete m.seen.far;
+  m.elapsed++;
+  assert.equal(rank([recall]),false,"clearance is per scan");
+  assert.equal(heading(),"scout");
 });
 
 test("two independently observed Town Network transfers can start a surface journey without claiming entry", () => {

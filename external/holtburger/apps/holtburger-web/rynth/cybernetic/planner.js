@@ -8,7 +8,7 @@ import { distance } from "./trail.js";
 import { productiveAreas } from "./grounds.js";
 import { poorAward, yieldBonus } from "./yields.js";
 import { doorCost, doorGraph } from "./doors.js";
-import { trialContact } from "./prospect.js";
+import { screenedResident, trialContact } from "./prospect.js";
 import { awareness } from "./awareness.js";
 import { magicMarket } from "./magic_shop.js";
 import { staminaMarket } from "./stamina.js";
@@ -562,7 +562,7 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
     const known = facts?.get(p.wcid);
     const level = known?.name === p.name ? known?.level ?? p.level : p.level;
     return p.kind === "creature" && !isEnvCellId(p.objCellId) && level > stats.level + 3 &&
-      !trialContact(memory,p);
+      !screenedResident(memory,p,live);
   }) : [];
   for (const observation of [...live, ...atlas]) {
     const fact = facts?.get(observation.wcid) || local.get(observation.wcid);

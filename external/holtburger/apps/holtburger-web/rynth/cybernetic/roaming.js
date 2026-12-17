@@ -4,7 +4,7 @@ import { isEnvCellId, worldX, worldY } from "../nav_frame.js";
 import { distance } from "./trail.js";
 import { healer } from "./economy.js";
 import { crossesWall } from "./terrain.js";
-import { avoidLoss, trialContact } from "./prospect.js";
+import { avoidLoss, screenedResident, trialContact } from "./prospect.js";
 import { awareness } from "./awareness.js";
 
 const point = p => [worldX(p.objCellId, p.x), worldY(p.objCellId, p.y)];
@@ -134,7 +134,7 @@ export function saferHeading(c,pose,live,options) {
   const recent = Object.values(c.memory.seen || {}).filter(p => p.at <= c.now && c.now-p.at < 45000);
   for (const p of [...live,...recent]) {
     if (p.kind !== "creature" || !p.objCellId || isEnvCellId(p.objCellId) ||
-        !(levels[p.wcid] > level + 3 && !trialContact(c.memory,p) || groups.has(p))) continue;
+        !(levels[p.wcid] > level + 3 && !screenedResident(c.memory,p,live) || groups.has(p))) continue;
     const [u,v] = point(p), here = Math.hypot(u-x,v-y);
     if (here <= 150) risks.push({dx:u-x,dy:v-y,here,level:levels[p.wcid],margin:groups.get(p)});
   }

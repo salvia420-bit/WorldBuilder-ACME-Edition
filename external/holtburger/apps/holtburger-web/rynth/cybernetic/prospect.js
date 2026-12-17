@@ -753,6 +753,17 @@ export function trialContact(memory,p) {
     run.cleared?.includes(p.guid) && resident(run,p));
 }
 
+// One live resident can also occur in both the placement and recent
+// sighting lists without a GUID. Collapse those copies only for threat
+// counting. Target selection must still pass trialContact itself.
+export function screenedResident(memory,p,live) {
+  if (p.guid) return trialContact(memory,p);
+  const run=memory.prospects?.open;
+  return !!(run?.trial && run.clearAt===memory.elapsed && resident(run,p) && live.some(q=>
+    q.wcid===p.wcid && q.name===p.name && q.objCellId===p.objCellId &&
+    Math.hypot(q.x-p.x,q.y-p.y,q.z-p.z)<=2.5 && trialContact(memory,q)));
+}
+
 function checkTrial(c,run,pose,live) {
   delete run.clearAt;
   delete run.cleared;
