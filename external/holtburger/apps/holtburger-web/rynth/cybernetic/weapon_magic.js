@@ -36,7 +36,7 @@ export function missingAura(c,items,registry) {
 export function weaponMagic(c,tx) {
   const {bot,memory:m,emit}=c,{host:h}=bot;
   const recovery=lifeRecovery(c);
-  let job,after=0,modeAt=0;
+  let job,after=0,modeAt=0,ownLoop;
   // A disconnect may happen in Magic mode. Never retry a spell on the
   // strength of a saved job. Only the previous equipment survives it.
   function quiet(pose,live,leg=false) {
@@ -237,15 +237,25 @@ export function weaponMagic(c,tx) {
         !quiet(pose,live,job.leg)) { release("changed"); return true; }
     const request=job;
     request.requested=true;
+    const creating=!bot.buff;
     bot.setBuffs([request.spell.id]).then(list=>{
       if (job!==request) {
         if (bot.buffSpec?.[0]===request.spell.id) { bot.buff?.setDesired([]); bot.buffSpec=[]; }
       } else if (list?.length && bot.buff) {
+        // Default worn spells can cost more than the entire mana bar.
+        // One Flame Bane left desired=1 after a confirmed weapon aura,
+        // permanently excluding the next swap. Scope this to the loop
+        // created here, preserving any existing caster and Items list.
+        if (creating && bot.buff.setWornArmorEnabled) {
+          ownLoop=bot.buff;
+          ownLoop.setWornArmorEnabled(false);
+        }
         bot.buff.setSkillCap(school=>school===SCHOOL.Item ? request.spell.tier : 0);
       } else request.failure="unavailable";
     }).catch(()=>{request.failure="unavailable";});
     return true;
   }
   return {tick,observe,restore,travel,tiePortal,stop:()=>release("session"),
-    dispose(){release("session");recovery.dispose();},get busy(){return !!job || !!m.magicSwap;}};
+    dispose(){release("session");recovery.dispose();ownLoop?.setWornArmorEnabled(true);},
+    get busy(){return !!job || !!m.magicSwap;}};
 }

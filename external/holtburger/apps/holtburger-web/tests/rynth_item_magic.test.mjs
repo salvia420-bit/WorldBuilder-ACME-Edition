@@ -476,6 +476,20 @@ test("a focus without spells can use a proven tier-one apprentice in a different
   assert.equal(trip().plan.focusSeller,key);
   assert.equal(trip().plan.scroll,1588);
   assert.equal(trip().plan.price,50);
+  const pumpkin={...pose,wcid:32205,x:pose.x+85,level:42,kind:"creature",via:"generator"};
+  const rule={month:new Date().getUTCMonth()+1,refs:["acc"]};
+  c.research.creatureLevels={32205:42};
+  c.research.regional=[pumpkin];
+  c.research.seasonal={32205:rule};
+  assert.equal(trip(),undefined);
+  rule.month=rule.month%12+1;
+  assert.equal(trip().plan.scroll,1588);
+  c.research.grounds=[pumpkin];
+  assert.equal(trip(),undefined);
+  c.research.grounds=[];
+  pumpkin.via="placed";
+  assert.equal(trip(),undefined);
+  c.research.regional=[];
   for(const [obj,k,v] of [[seen,"value",0],[seen,"samples",0],[seen,"name","Wrong"],
     [seen,"predicate","blockedApproach"],[m.markets[here],"blocked",0],[money,"stackSize",149],
     [c.magic,"tapers",0],[room.main,"free",1],[c.life.conversion,"training",1]]) {
@@ -774,6 +788,30 @@ test("a clear distant respawn allows a fresh weapon buff while the fatal area re
     assert.equal(buffs.tick(here,live,items),mode==="clear",mode);
     assert.equal(orders.length,mode==="clear"?1:0,mode);
     assert.ok(m.danger.until>c.now);
+  }
+});
+
+test("only a campaign-created buff loop defers automatic armor casts across wand swaps",async()=>{
+  for (const existing of [false,true]) {
+    const {c,m,buffs,main,items,pose,registry}=ready();
+    const toggles=[];
+    const loop={status:{},setSkillCap(){},setDesired(){},setWornArmorEnabled(v){toggles.push(v);}};
+    if (existing) c.bot.buff=loop;
+    c.bot.setBuffs=async ids=>{
+      c.bot.buffSpec=ids;
+      c.bot.buff=loop;
+      return ids;
+    };
+    assert.equal(buffs.tick(pose,[],items),true);
+    main.equipMask=0;items[0].equipMask=0x1000000;
+    buffs.tick(pose,[],items);
+    await Promise.resolve();
+    registry.push({family:154,spellId:1612,remainingS:1790,casterGuid:101});
+    buffs.observe(pose,[],items);
+    assert.equal(m.auraAt,c.now);
+    assert.deepEqual(toggles,existing?[]:[false]);
+    buffs.dispose();
+    assert.deepEqual(toggles,existing?[]:[false,true]);
   }
 });
 

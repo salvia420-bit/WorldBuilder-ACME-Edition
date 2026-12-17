@@ -651,8 +651,11 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
       !bot.host.RecallToLifestone || m.recallAfter>now)) return;
   const from=recall ? home:pose,gate=recall ? nearest(home,gates):local;
   const xy=p=>worldXY(p.objCellId,p.x,p.y);
+  // Holtburg's gate is 85 m from an October-only Pumpkin Buffer
+  // generator. Apply the same seasonal check at the gate as at a
+  // landing. Fixed placements and actual sightings always count.
   if (recall && distance(home,gate)>180 || crossesHazard(xy(from),xy(gate),
-      approachHazards(c,r.regional || [],live,recall ? home:undefined))) return;
+      approachHazards(c,r.regional || [],live,recall ? home:gate))) return;
   let best;
   for (const town of network.towns) {
     if (!admits(town.gate,"hub") || history.townUntil?.[town.gate.wcid]>now ||

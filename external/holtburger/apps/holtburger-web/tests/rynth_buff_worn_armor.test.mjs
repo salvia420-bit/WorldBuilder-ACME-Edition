@@ -308,6 +308,22 @@ await check("layer: the options switch families (Imp off, banes BPS ⇒ the worn
   assert.deepEqual([r2.loop.status.desired, r2.loop.status.active], [1, 1]);
 });
 
+await check("an explicit self-buff pass can defer automatic worn spells and resume the profile", () => {
+  const r = rig({ itemsTab: [] });
+  assert.equal(r.loop.status.desired, 9);
+  r.loop.setWornArmorEnabled(false);
+  assert.equal(r.loop.status.desired, 1);
+  run(r, 10_000);
+  assert.deepEqual(r.W.casts, []);
+  r.loop.setDesired([]);
+  assert.equal(r.loop.status.desired, 0);
+  r.loop.setWornArmorEnabled(true);
+  assert.equal(r.loop.status.desired, 8);
+  const explicit = rig();
+  explicit.loop.setWornArmorEnabled(false);
+  assert.equal(explicit.loop.status.desired, 4);
+});
+
 await check("layer: nothing enchantable worn (or no inventory, or no item spell known) ⇒ no worn cast", () => {
   const bare = INV().filter((p) => p.guid === WAND || p.guid === RING || p.guid === TOWER);
   const r = rig({ inv: bare, itemsTab: [] });

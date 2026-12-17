@@ -1358,6 +1358,14 @@ export class RynthBuffLoop {
 
   // ── worn armor + the layer's B7 bookkeeping (header, "Worn armor") ───────
 
+  // A temporary caster can own a single self-buff list without also
+  // acquiring every worn-armor spell as the VT options attach. Leave
+  // explicit Items entries and the user's profile untouched.
+  setWornArmorEnabled(enabled) {
+    this.wornArmorEnabled = !!enabled;
+    this._wornMemo = null;
+  }
+
   /** A VT option through the injected reader; `dflt` without the layer, for
    *  an unset key, or when the read throws. */
   _opt(key, dflt) {
@@ -1413,7 +1421,7 @@ export class RynthBuffLoop {
    * casts reach (_itemPass).
    */
   _wornArmor(now) {
-    if (typeof this.optFn !== "function") return null;
+    if (this.wornArmorEnabled === false || typeof this.optFn !== "function") return null;
     const impen = this._opt("BuffArmorImpen", false) === true;
     const raw = this._opt("BuffProfileBanes", null);
     const letters = raw === null ? "" : baneLetters(raw) ?? BANE_LETTERS;
