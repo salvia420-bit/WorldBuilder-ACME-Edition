@@ -54,10 +54,53 @@ function unusedLauncher(host,i,m) {
   const spec=launchers.get(i.wcid);
   if (!spec || i.name!==spec[0] || !i.guid || i.itemType!==256 || i.validLocations!==0x400000 ||
       i.weaponSkill && i.weaponSkill!==47 || i.ammoType && i.ammoType!==spec[1] || !freeLoot(i,m)) return false;
+  return ordinaryWeapon(host,i);
+}
+function ordinaryWeapon(host,i) {
   const flags=host.TryGetObjectDescFlags?.(i.guid);
   return Number.isInteger(flags) && !(flags & 0x11000000) &&
     !host.TryGetObjectBoolProperty?.(i.guid,91) &&
     ![33,37].some(id=>host.TryGetObjectStringProperty?.(i.guid,id));
+}
+
+// Ordinary Light and Finesse drops from the world templates, never a
+// Heavy weapon, heirloom, quest item or skill the character trained.
+// Names and WCIDs establish template identity. Require an independent
+// appraisal of this particular copy as well as a live skill sheet.
+const otherWeapons=new Map([
+  ...[[303,"Hand Axe"],[309,"Club"],[336,"Ono"],[340,"Shamshir"],
+    [3754,"Acid Hand Axe"],[3755,"Lightning Hand Axe"],[3842,"Acid Ono"],
+    [3875,"Flaming Spear"],[3905,"Acid War Hammer"],[3907,"Flaming War Hammer"],
+    [7788,"Fire Spiked Club"],[7790,"Electric Spiked Club"],[22168,"Quarter Staff"],
+    [30561,"Dolabra"],[30562,"Acid Dolabra"],[30564,"Flaming Dolabra"]]
+    .map(([id,name])=>[id,{name,skill:45}]),
+  ...[[313,"Dabus"],[321,"Jitte"],[342,"Shou-ono"],[352,"Short Sword"],
+    [361,"Yaoji"],[3852,"Frost Scimitar"],[3870,"Lightning Simi"],[3872,"Frost Simi"],
+    [7797,"Acid Naginata"],[30556,"Hatchet"],[30567,"Lightning Sabra"]]
+    .map(([id,name])=>[id,{name,skill:46}])
+]);
+function weaponOffers(host,items,m) {
+  const choices=[];
+  let stats;
+  for (const i of items) {
+    if (unusedLauncher(host,i,m)) {
+      choices.push({item:i,weight:launchers.get(i.wcid)[2],priority:0});
+      continue;
+    }
+    const spec=otherWeapons.get(i.wcid);
+    if (!spec || !i.guid || i.name!==spec.name || i.itemType!==1 || i.validLocations!==0x100000 ||
+        i.weaponSkill && i.weaponSkill!==spec.skill || !freeLoot(i,m) || !ordinaryWeapon(host,i)) continue;
+    stats ??= host.TryGetPlayerStats?.();
+    if (stats?.skills?.[spec.skill]?.training!==1 || !meleeBuild(stats,items)) continue;
+    const row=host.TryGetObjectAppraisal?.(i.guid);
+    if (row?.guid!==i.guid || !row.identifySuccess || row.weaponProfile?.weapon_skill!==spec.skill ||
+        !Array.isArray(row.spellBook) || row.spellBook.length>1) continue;
+    const weight=host.TryGetObjectIntProperty?.(i.guid,5);
+    if (!(Number.isSafeInteger(weight) && weight>=300 && weight<=800)) continue;
+    choices.push({item:i,weight,priority:1+row.spellBook.length});
+  }
+  return choices.sort((a,b)=>a.priority-b.priority || b.weight-a.weight ||
+    a.item.value-b.item.value).map(p=>p.item);
 }
 
 // At 145% load ACE already applies a 0.55 multiplier to defense.
@@ -65,10 +108,10 @@ function unusedLauncher(host,i,m) {
 export function tradeRoom(host, items, memory) {
   const room = host.TryGetPackRoom();
   const burden=host.TryGetBurden?.();
-  const trim=memory?.meleeBuild && memory.quests?.earlyExit && burden>100;
+  const trim=memory?.meleeBuild && memory.quests?.earlyExit && !memory.magicSwap && !memory.headChange &&
+    Number.isFinite(burden) && burden>100;
   if (!room || !(trim || burden>=150)) return room;
-  const weapons=trim ? items.filter(i=>unusedLauncher(host,i,memory))
-    .sort((a,b)=>launchers.get(b.wcid)[2]-launchers.get(a.wcid)[2] || a.value-b.value) : [];
+  const weapons=trim ? weaponOffers(host,items,memory) : [];
   if (!weapons.length && !surplus(items, memory).length) return room;
   return { ...room, heavy:true, ...(weapons.length && {weapons}) };
 }
@@ -386,7 +429,9 @@ export function needsShop(items, memory, room, uses) {
 function sparesForSpace(items, memory, room) {
   const full = room.heavy || room.freeItemSlots < 10;
   if (!full && room.main.free > 1) return [];
-  const spares = surplus(items, memory);
+  // A second copy is not permission to bypass the skill, quest or
+  // appraisal checks on this class of weapon.
+  const spares = surplus(items, memory).filter(i=>!memory.meleeBuild || !otherWeapons.has(i.wcid));
   if (room.heavy && room.weapons?.length) spares.unshift(...room.weapons);
   // A side-pack sale cannot free a main slot for a new purchase.
   if (room.main.free > 1) return spares;
@@ -408,7 +453,7 @@ export function shopOrder(host, guid, items, memory, report, key, uses, reserve=
     if (offer) spares.push(offer);
   }
   const eligible = profile?.vendorGuid === guid ? spares.filter(i =>
-    (!launchers.has(i.wcid) || Number.isFinite(v.buyMultiplier) && v.buyMultiplier>0 &&
+    (!(launchers.has(i.wcid) || otherWeapons.has(i.wcid)) || Number.isFinite(v.buyMultiplier) && v.buyMultiplier>0 &&
       Number.isInteger(profile.buyAcceptCategories) && (profile.buyAcceptCategories & i.itemType)) &&
     vendorAcceptability(profile, i) === VENDOR_ACCEPT.OK && vendorSaleCredit(i, v) > 0) : null;
   const kit = v.items.filter(healingKit).filter(i => i.itemGuid && i.stackSize === 1)

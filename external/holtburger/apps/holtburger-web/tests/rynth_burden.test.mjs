@@ -1,6 +1,45 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {keepLight,meleeBuild,tradeRoom,shopOrder,needsShop} from "../rynth/cybernetic/economy.js";
+import {upgrade} from "../rynth/cybernetic/outfit.js";
+
+test("a Heavy specialist leaves the Training Dirk without adding a stamina band",()=>{
+  const hand=0x100000, shield=0x200000;
+  const stats={attributes:{3:{current:96}},skills:{44:{training:3,current:210},46:{training:1,current:68}}};
+  const items=[
+    {guid:1,wcid:12739,name:"Training Dirk",equipMask:hand,itemType:1,validLocations:hand,burden:50,
+      damage:10,variance:.5,offense:1,delay:25,skill:44,spells:0},
+    {guid:2,wcid:22441,name:"Acid Dirk",validLocations:hand,itemType:1,burden:198,
+      damage:16,variance:.5,offense:1.04,delay:40,skill:44,requirements:[],spells:0},
+    {guid:3,wcid:23,name:"Large Kite Shield",validLocations:shield,equipMask:shield,itemType:2,burden:1380}
+  ];
+  const known=new Map(items.map(i=>[i.guid,{...i}]));
+  const choose=(experiment=true,free=1)=>upgrade(items,known,stats,{cooldown:{},elapsed:1},{main:{free}},experiment);
+  assert.equal(choose().wcid,22441);
+  assert.equal(choose().hand.heldBurden,1578);
+  assert.equal(choose(false),undefined);
+  assert.equal(choose(true,0),undefined);
+  for (const change of [{burden:220},{delay:125},{offense:.99},{requirements:[[1,44,215]]},
+    {burden:0},{damage:10},{skill:46},{name:"unknown"}]) {
+    known.set(2,{...items[1],...change});
+    assert.equal(choose(),undefined,JSON.stringify(change));
+  }
+  known.set(2,{...items[1]});
+  known.delete(3);
+  assert.equal(choose(),undefined);
+  known.set(3,items[2]);
+  known.get(1).spells=2;
+  assert.equal(choose(),undefined);
+  Object.assign(known.get(1),{skill:46,burden:450,delay:20,variance:.35,damage:13});
+  Object.assign(known.get(2),{damage:14,variance:.45,delay:29,burden:150});
+  known.get(3).burden=690;
+  assert.equal(choose().hand.fromSkill,46);
+  assert.equal(choose().hand.heldBurden,840);
+  for(const row of [undefined,{training:1,current:185},{training:2,current:100}]) {
+    stats.skills[46]=row;
+    assert.equal(choose(),undefined);
+  }
+});
 
 test("pause before 100% without oscillating or requiring a kit",()=>{
   const m={quests:{earlyExit:true}};
@@ -10,6 +49,44 @@ test("pause before 100% without oscillating or requiring a kit",()=>{
   }
   m.quests.earlyExit=false;
   assert.equal(keepLight(m,130),false);
+});
+
+test("a paid buyer gets only identified, ordinary off-skill drops while over capacity",()=>{
+  const stats={level:30,skills:{44:{training:3},45:{training:1},46:{training:1},47:{training:2}}};
+  const held={wcid:4199,guid:3,equipMask:0x100000,itemType:1};
+  const club={wcid:7790,name:"Electric Spiked Club",guid:6,value:137,stackSize:1,
+    itemType:1,validLocations:0x100000,weaponSkill:45};
+  const m={quests:{earlyExit:true},meleeBuild:true,elapsed:1,loot:{6:7790,8:7797}};
+  const room={freeItemSlots:15,main:{free:3}};
+  const reply={guid:6,identifySuccess:true,weaponProfile:{weapon_skill:45},spellBook:[]};
+  const h={TryGetVendorState:vendorGuid=>({items:[],vendorGuid,buyMultiplier:.5}),
+    TryGetPackRoom:()=>room,TryGetBurden:()=>110,TryGetObjectDescFlags:()=>0,
+    TryGetObjectAppraisal:guid=>guid===6 ? reply :
+      {...reply,guid,weaponProfile:{weapon_skill:46},spellBook:[123]},
+    TryGetPlayerStats:()=>stats,TryGetObjectIntProperty:(id,k)=>k===5 ? id===6 ? 793 : 750 : null,
+    TryGetVendorProfile:vendorGuid=>({vendorGuid,buyAcceptCategories:1})};
+  const offer=(host={},item={},memory={})=>shopOrder({...h,...host},21,[held,{...club,...item}],{...m,...memory});
+  assert.equal(offer().item,6);
+  const naginata={...club,wcid:7797,guid:8,name:"Acid Naginata",weaponSkill:0};
+  assert.equal(offer({},naginata).item,8);
+  assert.deepEqual(tradeRoom(h,[held,naginata,club],m).weapons.map(i=>i.guid),[6,8]);
+  for (const change of [{identifySuccess:false},{guid:8},{weaponProfile:{weapon_skill:44}},
+    {spellBook:[1,2]},{spellBook:null},{weaponProfile:null}])
+    assert.equal(offer({TryGetObjectAppraisal:()=>({...reply,...change})}),null);
+  for (const change of [{TryGetPlayerStats:()=>null},{TryGetBurden:()=>100},{TryGetObjectDescFlags:()=>0x1000000},
+    {TryGetObjectBoolProperty:()=>true},{TryGetObjectStringProperty:()=>"quest"},
+    {TryGetVendorProfile:vendorGuid=>({vendorGuid,buyAcceptCategories:2})},
+    {TryGetObjectIntProperty:()=>0},{TryGetVendorState:vendorGuid=>({items:[],vendorGuid,buyMultiplier:0})}])
+    assert.equal(offer(change),null);
+  for (const change of [{wcid:0},{guid:0},{name:"Spiked Club"},{equipMask:0x100000},{value:0},
+    {bonded:1},{attuned:1},{stackSize:2},{weaponSkill:44},{validLocations:0}])
+    assert.equal(offer({},change),null);
+  for(const change of [{magicSwap:[{}]},{headChange:{}},{loot:{}},{meleeBuild:false}])
+    assert.equal(offer({},{},change),null);
+  for(const training of [undefined,0,2,3]) {
+    stats.skills[45].training=training;
+    assert.equal(offer(),null);
+  }
 });
 
 test("check observed equipment as well as skills before liquidating unused bows",()=>{

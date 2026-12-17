@@ -44,6 +44,39 @@ const bits = mask => mask ? 1 + bits(mask & (mask - 1)) : 0;
 const meanRoll = p => p?.damage > 0 && p.variance >= 0 && p.variance <= 1
   ? p.damage * (1 - p.variance / 2) : 0;
 
+// ACE StaminaTable applies the 1600, 1200 and 700 bands in descending
+// order to the combined burden in both hands, with integer remainders.
+// Never approve a slower swap if it costs more at any power setting.
+function swings(units) {
+  const top=Math.floor(units/1600), middle=Math.floor(units%1600/1200),
+    small=Math.floor(units%1600%1200/700);
+  return [Math.max(1,1.5*top+middle+small),Math.max(1,3*top+2*middle+small),
+    Math.max(1,6*top+4*middle+2*small)];
+}
+
+// The field experiment found a Finesse weapon with two spells on a
+// Heavy specialist, and a Training Dirk surviving 24 levels because
+// every stronger blade had a slightly slower animation. Compare bare
+// rolls at the character's Quickness. Ignore any speculative spell bonus.
+function handChange(stats,next,old,guard) {
+  const quick=stats.attributes?.[3]?.current, heavy=stats.skills?.[44];
+  if (next.skill!==44 || heavy?.training!==3 || !(heavy.current>0) ||
+      !(quick>0) || !(Number.isInteger(guard) && guard>=0) ||
+      ![next,old].every(p=>p && p.validLocations===HAND && p.itemType===1 &&
+        meanRoll(p)>0 && p.offense>0 && Number.isInteger(p.burden) && p.burden>0 &&
+        Number.isInteger(p.delay) && p.delay>=0) || next.offense<old.offense) return;
+  const from=swings(old.burden+guard), to=swings(next.burden+guard);
+  if (to.some((n,i)=>n>from[i])) return;
+  const rate=p=>meanRoll(p)/Math.max(.5,Math.min(2,1-quick/300+p.delay/150));
+  const prior=stats.skills?.[old.skill];
+  const wrong=[45,46].includes(old.skill) && prior?.training===1 &&
+    heavy.current>=prior.current+35 && meanRoll(next)>=meanRoll(old) && rate(next)>=.9*rate(old);
+  const stronger=old.skill===44 && old.spells===0 && meanRoll(next)>meanRoll(old)*1.1 &&
+    rate(next)>=1.2*rate(old);
+  if (wrong || stronger) return {fromSkill:old.skill,heldBurden:next.burden+guard,
+    previousBurden:old.burden+guard,rate:rate(next)};
+}
+
 // Compare non-overlapping sets. A high-AL breastplate may prevent wearing
 // a shirt with nearly the same AL across three body regions. The objective
 // is unweighted coverage, not a prediction of damage reduction.
@@ -68,6 +101,8 @@ export function upgrade(items, known, stats, memory, room, experiment = !!memory
         i.validLocations === row.validLocations && i.itemType === row.itemType) return row;
   };
   const worn = items.filter(i => i.equipMask);
+  const offhand = worn.find(i => i.equipMask & SHIELD);
+  const guard = !offhand ? 0 : offhand.equipMask===SHIELD ? get(offhand)?.burden : undefined;
   const shield = stats.skills?.[48];
   const cap = shield?.training >= 2 ? Math.floor(shield.current / (shield.training === 3 ? 1 : 2)) : 0;
   const choices = [], hands = [];
@@ -79,21 +114,24 @@ export function upgrade(items, known, stats, memory, room, experiment = !!memory
     const key = "upgrade:" + i.guid;
     const order = { kind: "equip", key, item: i.guid, wcid: i.wcid, mask, upgrade: true };
     const overlap = worn.filter(x => x.equipMask & mask);
+    const hand = experiment && !i.equipMask && mask===HAND && overlap.length===1 &&
+      overlap[0].equipMask===HAND && handChange(stats,p,get(overlap[0]),guard);
     const swap = !i.equipMask && (mask === 1 || experiment && !(mask & ~BODY)) &&
       overlap.length === 1 && overlap[0].equipMask === mask && overlap[0].validLocations === mask;
     if (!i.equipMask && ((swap ? memory.cooldown.headChange : memory.cooldown[key]) > memory.elapsed ||
         !meets(p.requirements, stats) ||
         overlap.length > 1 || overlap.some(x => (x.equipMask & mask) !== x.equipMask || !get(x) ||
-          get(x).spells > 0 || !(room?.main?.free >= 1)))) continue;
+          !hand && get(x).spells > 0 || !(room?.main?.free >= 1)))) continue;
     const replaced = overlap[0] && get(overlap[0]);
     if (mask === HAND && i.itemType === 1 && !i.equipMask) {
       // For a trained Soldier, demand a strict improvement in the
       // appraised roll without a slower animation or lower offense.
       if (stats.skills?.[p.skill]?.training !== 3 || !meanRoll(p) ||
-          (replaced && (replaced.skill !== p.skill || !meanRoll(replaced) ||
+          (replaced && !hand && (replaced.skill !== p.skill || !meanRoll(replaced) ||
             !(p.delay <= replaced.delay && p.offense >= replaced.offense &&
               meanRoll(p) > 1.10 * meanRoll(replaced))))) continue;
-      hands.push({ ...order, value: meanRoll(p), before: meanRoll(replaced), skill: p.skill });
+      hands.push({ ...order, value: meanRoll(p), before: meanRoll(replaced), skill: p.skill,
+        ...(hand && {hand}) });
     } else if (!(mask & ~(BODY | SHIELD)) && (mask === SHIELD || !(mask & SHIELD)) &&
         [2, 4].includes(i.itemType) && p.armor > 0) {
       const value = mask === SHIELD ? Math.min(cap, p.armor) : p.armor;
@@ -106,7 +144,7 @@ export function upgrade(items, known, stats, memory, room, experiment = !!memory
   const set = protection(choices.sort((a, b) => +b.worn - +a.worn));
   // Fill empty slots first. This frees space for returns to the main pack.
   return set.filter(p => !p.worn).sort((a, b) => a.before - b.before || b.value - a.value)[0]
-    || hands.sort((a, b) => b.value - a.value)[0];
+    || hands.sort((a, b) => b.value - a.value || (a.hand?.heldBurden||0)-(b.hand?.heldBurden||0))[0];
 }
 
 export function loreOrder(stats, memory) {

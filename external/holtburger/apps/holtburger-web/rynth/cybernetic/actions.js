@@ -270,7 +270,8 @@ export function transactions(c) {
       ...((p.stamina || p.ration || p.kind==="cook") && {wcid:p.wcid,amount:p.amount,quoted:p.quoted,
         stamina:p.stamina,ration:p.ration,projected:p.projected,chance:p.chance}),
       ...(p.kind === "sell" && ok && { wcid:p.wcid, received:count(items,273)-p.coins }),
-      ...(p.upgrade && { wcid: p.wcid, mask: p.mask, before: p.before, value: p.value, skill: p.skill }) });
+      ...(p.upgrade && { wcid: p.wcid, mask: p.mask, before: p.before, value: p.value, skill: p.skill,
+        ...(p.hand && {hand:p.hand}) }) });
     if (p.kind === "removeHead" && ok) {
       m.headChange = { previous: { item: p.item, wcid: p.wcid }, next: p.next };
     }
