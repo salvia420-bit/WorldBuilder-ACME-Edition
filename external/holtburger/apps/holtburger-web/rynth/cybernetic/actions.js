@@ -31,7 +31,7 @@ function receipt(order,items) {
 export function confirmed(order, { stats, items, pose, host }) {
   switch (order.kind) {
     case "shop": return order.opened && host.TryGetVendorState(order.guid)?.vendorGuid === order.guid;
-    case "buy": return order.stamina || order.ration ? !!(order.sent && order.quoted>0 &&
+    case "buy": return order.stamina || order.ration || order.reserveKit && order.quoted ? !!(order.sent && order.quoted>0 &&
       order.coins-count(items,273)===order.quoted && count(items,order.wcid)===order.before+order.amount) :
       count(items,273)<order.coins && count(items,order.wcid)>=order.before+(order.amount ?? 1);
     case "cook": return rationConfirmed(order,items);
@@ -299,7 +299,8 @@ export function transactions(c) {
       ...(p.magic && {magic:p.magic,wcid:p.wcid,amount:p.amount,quoted:p.quoted}),
       ...(p.kind==="study" && {spell:p.spell,wcid:p.wcid}),
       ...(p.kind === "buy" && ok && { spent: p.coins - count(items, 273) }),
-      ...(p.kind==="buy" && !p.magic && {wcid:p.wcid,before:p.before,reserveKit:p.reserveKit}),
+      ...(p.kind==="buy" && !p.magic && {wcid:p.wcid,before:p.before,reserveKit:p.reserveKit,
+        amount:p.amount,quoted:p.quoted,projected:p.projected}),
       ...((p.stamina || p.ration || p.kind==="cook") && {wcid:p.wcid,amount:p.amount,quoted:p.quoted,
         stamina:p.stamina,ration:p.ration,projected:p.projected,chance:p.chance}),
       ...(p.kind === "sell" && ok && {wcid:sold?.removed[0].wcid ?? p.wcid,received:count(items,273)-p.coins}),

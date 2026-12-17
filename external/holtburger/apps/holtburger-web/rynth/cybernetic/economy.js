@@ -1,6 +1,6 @@
 // No generic "sell everything". Only newly looted, unequipped, unbound
 // treasure with an observed price and an accepting shop is eligible.
-import { vendorLineCost, vendorSaleCredit, vendorAcceptability, VENDOR_ACCEPT } from "../../plugins/commerce_logic.js";
+import { vendorLineCost, vendorSaleCredit, vendorAcceptability, vendorRemaining, VENDOR_ACCEPT } from "../../plugins/commerce_logic.js";
 import { planCram, planStack } from "../vt/support/inventory_mgr.js";
 import { accepts, townGoods } from "./town_trade.js";
 
@@ -254,8 +254,7 @@ function stocking(m,items,key,uses,room,burden) {
   // Leave the four missing tier I reagents, a change slot and the
   // caster swap available. Two spare slots also cover a scroll and
   // a stamina bottle. Optional stock must not crowd out the first cast.
-  if (m.meleeBuild && m.magicPack && m.auraAt==null &&
-      (room.freeItemSlots<=8 || held.length>=4)) return false;
+  if (m.meleeBuild && m.magicPack && m.auraAt==null && room.freeItemSlots<=8) return false;
   return held.length===site.handyCount && held.length<kitTarget &&
     uses>=held.length && uses<=20*held.length &&
     held.every(i=>i.wcid===628 && i.name==="Handy Healing Kit" && i.stackSize===1);
@@ -329,9 +328,11 @@ export function observeMarket(memory, type, e) {
     // Only a healing kit purchase proves personal resupply.
     if (e.kind === "buy" && !e.magic && !e.stamina && !e.ration) {
       site.bought = e.at;
-      if (e.spent>0) site.kitPaid=e.spent;
-      if (e.wcid===628 && Number.isInteger(e.before) && e.before>=0 && e.spent>0)
-        site.handyCount=e.before+1;
+      const n=e.amount ?? 1;
+      if (Number.isInteger(n) && n>0 && n<=kitTarget && e.spent>0 && e.spent%n===0) site.kitPaid=e.spent/n;
+      if (e.wcid===628 && Number.isInteger(e.before) && e.before>=0 && e.spent>0 &&
+          Number.isInteger(n) && n>0 && n<=kitTarget && e.before+n<=kitTarget)
+        site.handyCount=e.before+n;
       else delete site.handyCount;
     }
     if (e.kind === "sell") site.sold = e.at;
@@ -372,7 +373,8 @@ export function marketRoute(vendor, key, metres, room, memory, items, uses) {
   const quoted = canSell && Number.isInteger(terms?.buyAcceptCategories) && terms.buyMultiplier > 0;
   const buyer = quoted ? "quote" : lead;
   if (metres <= 5) return { priority: quoted ? Math.max(priority, 139) : priority, buyer };
-  const wantsKit = room.main.free > 1 && items.filter(healingKit).length < 2 && budget;
+  const held=items.filter(healingKit).length;
+  const wantsKit = room.main.free > 1 && (room.goods ? !held || metres<=90 && held<kitTarget : held<2) && budget;
   // A stale price cannot predict today's sale. But a distant blocked
   // shop that refused every category we carry is a poor retry while
   // there is no room or budget to buy. Keep local observations, new
@@ -482,7 +484,7 @@ function kitFundingOffer(m,items,room,uses,key,live) {
 export function needsShop(items, memory, room, uses) {
   if (!room || room.freeItemSlots < 1 || memory.shopAfter > memory.elapsed) return false;
   return sparesForSpace(items, memory, room).length > 0 ||
-    (room.main.free > 1 && items.filter(healingKit).length < 2 && kitBudget(memory,items)) ||
+    (room.main.free > 1 && items.filter(healingKit).length < (room.goods ? 1:2) && kitBudget(memory,items)) ||
     !!kitFundingOffer(memory,items,room,uses);
 }
 
@@ -498,6 +500,29 @@ function sparesForSpace(items, memory, room) {
   if (room.main.free > 1) return spares;
   const main = spares.filter(i => !i.containerId);
   return full ? [...main, ...spares.filter(i => i.containerId)] : main;
+}
+
+// One Handy kit takes one slot, weighs 50 BU and starts with 20 uses.
+// Never count the remaining uses as whole kits. Keep room for elixirs,
+// change, wand swaps and the first set of reagents.
+function townKits(host,m,items,room,kit,cost,coins,uses,guid) {
+  const held=items.filter(healingKit);
+  if (!(kit?.wcid===628 && kit.name==="Handy Healing Kit" && kit.stackSize===1 &&
+        kit.value===10 && !kit.packSlot && cost>0 && cost<=20 && held.length<kitTarget &&
+        Number.isInteger(uses) && uses>=held.length && uses<=20*held.length &&
+        held.every(i=>i.wcid===628 && i.stackSize===1) && !m.fatigue && !m.withdrawing &&
+        !host.TryGetObjectDataIdProperty?.(guid,57))) return;
+  const strength=host.TryGetPlayerStats?.()?.attributes?.[1], load=host.TryGetBurden?.();
+  if (!(strength?.base>0 && strength.current>0 && load>0)) return;
+  const slots=m.auraAt==null ? 8:4;
+  const maximum=Math.min(kitTarget-held.length,room.main.free-2,room.freeItemSlots-slots,vendorRemaining(kit));
+  for(let amount=maximum;amount>=1;amount--) {
+    const quoted=cost*amount;
+    const projected=((load+.5)*strength.current+100*amount*50/150)/Math.min(strength.current,strength.base);
+    if (projected<=98 && coins-quoted>=100)
+      return {kind:"buy",guid,item:kit.itemGuid,wcid:628,amount,before:held.length,coins,quoted,
+        reserveKit:true,projected:Math.ceil(projected)};
+  }
 }
 
 // A quote is evidence for a future travel decision. Keep live object IDs
@@ -540,7 +565,8 @@ export function shopOrder(host, guid, items, memory, report, key, uses, reserve=
   // offers spent half a minute selling before obtaining the first kit.
   // Buy as soon as there is room for both the kit and the change.
   const urgent=memory.quests?.earlyExit && (lowKit(items,uses) || !held && uses===0);
-  if (kit && room.main.free > 1 && held < 2 && cost > 0 && cost <= limit && (!sale || urgent))
+  if (kit && room.main.free > 1 && held < 2 && (!room.goods || !held) &&
+      cost > 0 && cost <= limit && (!sale || urgent))
     return { kind: "buy", guid, item: kit.itemGuid, wcid: kit.wcid, coins, before: count(items, kit.wcid) };
   if (room.goods && sale && room.main.free>=1) {
     const batch=[];
@@ -558,6 +584,11 @@ export function shopOrder(host, guid, items, memory, report, key, uses, reserve=
     if (batch.length) return {kind:"sell",item:sale.guid,wcid:sale.wcid,guid,coins,batch,quoted};
   }
   if (room.goods && sale) return null;
+  if (room.goods) {
+    const stock=townKits(host,memory,items,room,kit,cost,coins,uses,guid);
+    if (stock) return stock;
+    return null;
+  }
   if (reserve && kit?.wcid===628 && kit.name==="Handy Healing Kit" &&
       reserveKit(memory,items,key,uses,room,host.TryGetBurden?.()) && cost===memory.markets[key].kitPaid)
     return {kind:"buy",guid,item:kit.itemGuid,wcid:628,coins,before:held,reserveKit:true};

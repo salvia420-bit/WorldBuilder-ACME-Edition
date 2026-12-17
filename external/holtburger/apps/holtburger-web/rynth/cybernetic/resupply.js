@@ -270,7 +270,7 @@ function supplierNearHome(c,pose,items,live,preparing) {
   // requirement for unverified sellers and earlier top-ups.
   const limited=coins>=100 && coins<200 && stats.level>=10 && c.kitUses>0 && c.kitUses<=2 &&
     room?.freeItemSlots>=2 && !m.burdenHold && !(m.danger?.until>now || m.resupply?.until>now);
-  const last=room?.main?.free>=2 && lowKit(items,c.kitUses) && (c.kitUses<=2 || refill) &&
+  const last=!c.research?.trade && room?.main?.free>=2 && lowKit(items,c.kitUses) && (c.kitUses<=2 || refill) &&
     (coins>=200 || limited) && hp.current>=.85*hp.max && fit;
   // A solvent traveller can spend ten minutes scouting empty hills
   // just outside the merchant's walking radius. Only shorten the trip

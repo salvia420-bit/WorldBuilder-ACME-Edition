@@ -4,7 +4,8 @@ import {readFileSync} from "node:fs";
 import {townGuide} from "../rynth/cybernetic/town_trade.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
-import {tradeRoom,shopOrder,needsShop} from "../rynth/cybernetic/economy.js";
+import {tradeRoom,shopOrder,needsShop,observeMarket} from "../rynth/cybernetic/economy.js";
+import {goals} from "../rynth/cybernetic/planner.js";
 
 const trade=townGuide(JSON.parse(readFileSync(new URL("../data/spells-catalog.json",import.meta.url))).spells);
 const key="shop:718:1234";
@@ -40,6 +41,63 @@ function setup() {
   const order=()=>shopOrder(h,1,items,m,null,key,c.kitUses,false,trade);
   return {m,c,h,stats,items,order,add,room,events,profile,vendor,tx,cash,sent};
 }
+
+function healer() {
+  const a=setup(),{h,stats,vendor,add,c}=a;
+  stats.attributes={1:{current:120,base:120}};
+  stats.vitals={1:{current:105,max:110},3:{current:168,max:200}};
+  h.TryGetPackRoom=()=>({freeItemSlots:26,main:{free:18}});
+  vendor.sellMultiplier=1.65;
+  vendor.items=[{itemGuid:70,name:"Handy Healing Kit",itemType:128,wcid:628,value:10,stackSize:1}];
+  add(628,"Handy Healing Kit",128,{value:10});
+  c.kitUses=1;
+  return a;
+}
+
+test("one partially used kit travels until empty, a nearby town replenishes up to twelve",()=>{
+  const {h,c,m,stats,items,room,order,cash,add}=healer();
+  const pose={objCellId:0x12340001,x:8,y:8,z:5};
+  const p={...pose,x:80,guid:1,wcid:718,kind:"vendor",name:"Healer"};
+  const shops=()=>goals({pose,items,memory:m,live:[p],stats,atlas:[],adaptive:true,autonomous:true,
+    kitUses:c.kitUses,room:room(),burden:h.TryGetBurden()}).filter(i=>i.kind==="shop");
+  assert.equal(needsShop(items,m,room(),1),false);
+  assert.equal(shops().length,1);
+  p.x=101;
+  assert.equal(shops().length,0);
+  const buy={...order(),sent:true};
+  assert.equal(buy.amount,11);
+  assert.equal(buy.quoted,187);
+  for(let i=0;i<11;i++) add(628,"Handy Healing Kit",128,{value:10});
+  cash.stackSize-=17;
+  assert.equal(confirmed(buy,{items}),false);
+  cash.stackSize-=170;
+  assert.equal(confirmed(buy,{items}),true);
+  observeMarket(m,"confirmed",{...buy,key,at:m.elapsed,spent:187});
+  assert.equal(m.markets[key].handyCount,12);
+  assert.equal(m.markets[key].kitPaid,17);
+  c.kitUses=221;
+  assert.equal(order(),null);
+});
+
+test("kit purchases respect main and reagent slots, price, finite stock and unbuffed burden",()=>{
+  const {h,stats,vendor,cash,order}=healer();
+  vendor.items[0].supply=2;
+  assert.equal(order().amount,2);
+  vendor.items[0].supply=-1;
+  cash.stackSize=140;
+  assert.equal(order().amount,2);
+  cash.stackSize=1200;
+  h.TryGetBurden=()=>96;
+  assert.equal(order().amount,5);
+  stats.attributes[1].current=132;
+  assert.equal(order(),null);
+  stats.attributes[1].current=120;
+  h.TryGetBurden=()=>77;
+  h.TryGetPackRoom=()=>({freeItemSlots:11,main:{free:9}});
+  assert.equal(order().amount,3);
+  h.TryGetPackRoom=()=>({freeItemSlots:30,main:{free:6}});
+  assert.equal(order().amount,4);
+});
 
 test("separate buyers take gems, spare drops and common scrolls even after burden falls",()=>{
   const {m,items,add,order,room,profile}=setup();

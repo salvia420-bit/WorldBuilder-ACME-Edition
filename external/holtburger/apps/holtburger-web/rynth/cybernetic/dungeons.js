@@ -548,6 +548,9 @@ function provenRefill(c,pose,live,admits,pack,afterReturn,items) {
   const replacement=!afterReturn && pack?.kitUses===1 && missedPurchase(m,now);
   const sample=encounterReview(c);
   const depleted=!afterReturn && empty && sample?.low;
+  // Finish the current kits in the field. A nearby town can still
+  // replenish them while trading or buying reagents and elixirs.
+  if (c.research.trade && !selling && !empty) return;
   // After healing from 16 to 83 HP the same prior injury still
   // excluded the paid outdoor supplier. Only a measured, uninterrupted
   // recovery qualifies. Keep the route and price checks below.

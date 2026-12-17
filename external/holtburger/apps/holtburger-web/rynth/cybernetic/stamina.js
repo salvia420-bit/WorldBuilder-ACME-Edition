@@ -1,5 +1,5 @@
 import { vendorLineCost, vendorRemaining } from "../../plugins/commerce_logic.js";
-import { count, recentTrade, reserveSlots } from "./economy.js";
+import { count, healingKit, kitTarget, recentTrade, reserveSlots } from "./economy.js";
 import { distance } from "./trail.js";
 import { isEnvCellId } from "../nav_frame.js";
 
@@ -89,16 +89,26 @@ export function lootFits(c,item) {
   return after==null ? !(burden>=90) : after<=98;
 }
 
-// Buy only into an empty stack. Account for each bottle by its actual
-// new GUID. A similarly named player item never becomes eligible.
+// A refill may arrive as a new stack or be merged into one paid stack.
+// Require the complete, unchanged set of other stacks on the receipt.
 export function rememberSupply(m,order,items) {
   const spec=supplies.find(r=>r.wcid===order.wcid);
-  if (!spec || !order.sent || order.before!==0 || !(order.kind==="cook" && spec===rations ||
+  if (!spec || !order.sent || !(order.kind==="cook" && spec===rations ||
       order.kind==="buy" && order.stamina && spec!==rations)) return;
-  const row=items.find(i=>i.guid && matches(i,spec) && !i.attuned && !i.bonded && !i.equipMask &&
-    i.stackSize===order.amount && !i.requiresBackpackSlot);
-  if (row && count(items,spec.wcid)===order.amount) {
-    (m.supplied ??= {})[row.guid]={wcid:spec.wcid,remaining:order.amount};
+  const previous=new Map(order.paidStacks || []);
+  if (order.before!==[...previous.values()].reduce((a,b)=>a+b,0) ||
+      count(items,spec.wcid)!==order.before+order.amount) return;
+  let row;
+  for (const i of items.filter(i=>i.wcid===spec.wcid)) {
+    if (!i.guid || !matches(i,spec) || i.attuned || i.bonded || i.equipMask || i.requiresBackpackSlot) return;
+    const before=previous.get(i.guid) || 0;
+    previous.delete(i.guid);
+    if (i.stackSize===before) continue;
+    if (row || i.stackSize!==before+order.amount) return;
+    row=i;
+  }
+  if (row && !previous.size) {
+    (m.supplied ??= {})[row.guid]={wcid:spec.wcid,remaining:row.stackSize};
     if (order.lightReserve && spec===potion && order.amount===1) m.lightReserveAt=m.elapsed;
   }
 }
@@ -129,19 +139,23 @@ function homeCounter(c,seller) {
     hp?.current>=.9*hp?.max && st?.current>=.65*st?.max;
 }
 
-export function staminaNeeds(c,items,room,seller) {
+export function staminaNeeds(c,items,room,seller,atCounter=false) {
   const {memory:m,bot,now,stats}=c,d=m.staminaDemand,g=c.research?.stamina;
+  const town=!!c.research?.trade;
+  const observed=d?.n>=1 && d.level<=stats.level && d.at>=0 && d.at<=now && now-d.at<=3600000;
   if (c.variant!=="adaptive" || c.expedition || !m.quests.earlyExit || m.assignment || m.withdrawing ||
       m.dungeons?.open || m.fatigue || m.pending || m.recoveringSince!=null ||
       (m.danger?.until>now && !homeCounter(c,seller)) ||
-      !(g?.potion===378 && g.elixir===2470 && g.refs?.length && stats.level>=10 && d?.n>=1 &&
-        d.level<=stats.level && d.at>=0 && d.at<=now && now-d.at<=3600000 && c.kitUses>=6 &&
+      !(g?.potion===378 && g.elixir===2470 && g.refs?.length && stats.level>=10 &&
+        (observed || town && atCounter) && c.kitUses>=6 &&
         room?.main?.free>=2 && room.freeItemSlots>reserveSlots &&
-        bot.combat.underAttack?.()===false && !bot.combat.locked) ||
-      items.some(i=>supplies.some(r=>r.wcid===i.wcid))) return;
+        bot.combat.underAttack?.()===false && !bot.combat.locked)) return;
+  const held=items.filter(i=>supplies.some(r=>r.wcid===i.wcid));
+  if (held.length && !(town && atCounter && held.every(i=>recordedSupply(m,i)===elixir) &&
+      count(held,elixir.wcid)<12)) return;
   const coins=count(items,273), reserve=100;
-  const strong=d.low<=.1 || d.n>=2;
-  const wanted=(strong ? [elixir,potion] : [potion,elixir]).filter(r=>
+  const strong=town || d.low<=.1 || d.n>=2;
+  const wanted=(held.length ? [elixir] : strong ? [elixir,potion] : [potion,elixir]).filter(r=>
     coins>=reserve+r.value && loadAfter(c,r.weight)<=100);
   if (wanted.length) return {coins,reserve,wanted,strong};
   // A pilot died at 107% with six kit charges and no stamina.
@@ -150,7 +164,7 @@ export function staminaNeeds(c,items,room,seller) {
   // at a marginal cost of at most 0.1 percentage point. Never cross
   // 100% to do this or count temporary Strength toward capacity.
   const burden=bot.host.TryGetBurden?.(), base=loadAfter(c,0);
-  if (burden>100 && !m.burdenHold && repeatedDepletion(d,now) && !(m.lightReserveAt>now-900000) &&
+  if (!held.length && burden>100 && !m.burdenHold && repeatedDepletion(d,now) && !(m.lightReserveAt>now-900000) &&
       coins>=reserve+potion.value && loadAfter(c,potion.weight)<=Math.min(150,base+.1))
     return {coins,reserve,wanted:[potion],strong,lightReserve:true};
 }
@@ -179,7 +193,7 @@ export function staminaMarket(m,needs,shop,key,metres) {
 export function staminaOrder(c,vendor,items,room,key,target) {
   const seller=target?.guid && target.guid===vendor?.vendorGuid && key==="shop:"+target.wcid+":"+target.objCellId
     ? target:undefined;
-  const needs=staminaNeeds(c,items,room,seller), h=c.bot.host;
+  const needs=staminaNeeds(c,items,room,seller,true), h=c.bot.host;
   if (!needs || !vendor?.vendorGuid || !vendor.items?.length || !(vendor.sellMultiplier>0 &&
       vendor.sellMultiplier<=1.900001) || c.memory.cooldown[key]>c.now ||
       !key.startsWith("shop:"+h.TryGetObjectWcid?.(vendor.vendorGuid)+":") ||
@@ -199,13 +213,22 @@ export function staminaOrder(c,vendor,items,room,key,target) {
   for (const r of needs.wanted) {
     const row=stock.get(r.wcid);
     if (!row) continue;
-    const limit=needs.strong && r===potion && !needs.lightReserve ? 2:1;
+    const before=count(items,r.wcid);
+    const town=c.research?.trade && !needs.lightReserve;
+    const limit=town ? 12-before : needs.strong && r===potion && !needs.lightReserve ? 2:1;
+    const kits=Math.min(Math.max(0,kitTarget-items.filter(healingKit).length),
+      Math.max(0,room.freeItemSlots-8));
     for(let amount=Math.min(limit,vendorRemaining(row));amount>=1;amount--) {
       const quoted=vendorLineCost(row,vendor,amount), projected=loadAfter(c,r.weight*amount);
       if (!(quoted>0 && quoted<=needs.coins-needs.reserve &&
           (needs.lightReserve ? projected<=Math.min(150,loadAfter(c,0)+.1) : projected<=100))) continue;
+      // Keep the first rescue dose affordable. Further doses have to
+      // leave room for kits, change and the first tier of reagents.
+      if (town && amount+before>1 && !(quoted+20*kits+200<=needs.coins &&
+          loadAfter(c,r.weight*amount+50*kits)<=98)) continue;
       return {kind:"buy",guid:vendor.vendorGuid,item:row.itemGuid,amount,wcid:r.wcid,stamina:true,
-        coins:needs.coins,before:0,quoted,projected:Math.ceil(projected),
+        coins:needs.coins,before,quoted,projected:Math.ceil(projected),
+        ...(before && {paidStacks:items.filter(i=>i.wcid===r.wcid).map(i=>[i.guid,i.stackSize])}),
         ...(needs.lightReserve && {lightReserve:true})};
     }
   }

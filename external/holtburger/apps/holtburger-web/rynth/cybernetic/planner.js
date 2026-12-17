@@ -2,7 +2,7 @@
 // the target of an interaction, and a name alone never authorizes a transfer.
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
 import { findPath, findExitPath, toLegs, isUprightDoor, walkableExitDoor, edgeKey } from "../indoor_router.js";
-import { count, needsShop, outOfKits, marketRoute, healingKit, lowKit, kitLimit, retrySupplier, reserveKit, paidOffers } from "./economy.js";
+import { count, needsShop, outOfKits, marketRoute, healingKit, lowKit, kitLimit, kitTarget, retrySupplier, reserveKit, paidOffers } from "./economy.js";
 import { utility, random } from "./memory.js";
 import { distance } from "./trail.js";
 import { productiveAreas } from "./grounds.js";
@@ -434,7 +434,13 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
   // returning with no kit never saw the shop under the usual 120 m cap.
   const resupply = adaptive && shop && q.earlyExit && outOfKits(room,items,memory);
   const hp = stats.vitals[1], stamina = stats.vitals[3];
-  const low = autonomous && shop && q.earlyExit && lowKit(items,kitUses);
+  const held=room?.goods && items.filter(healingKit).length;
+  const inTown=adaptive && autonomous && q.earlyExit && held>0 && held<kitTarget &&
+    room.main.free>=3 && room.freeItemSlots>(memory.auraAt==null ? 8:4) && burden>0 && burden<=96 &&
+    count(items,273)>=120 && !memory.assignment && !memory.withdrawing && !memory.burdenHold &&
+    !memory.fatigue && !(memory.danger?.until>memory.elapsed || memory.shopAfter>memory.elapsed) &&
+    hp?.current>=.75*hp?.max && stamina?.current>=.5*stamina?.max;
+  const low = autonomous && shop && q.earlyExit && !room?.goods && lowKit(items,kitUses);
   const canRestock = autonomous && (resupply || low) && !indoor && !memory.assignment && !memory.burdenHold &&
     !memory.withdrawing && !memory.fatigue && !(memory.danger?.until > memory.elapsed) &&
     hp?.max > 0 && hp.current >= .65 * hp.max && stamina?.max > 0 && stamina.current >= .35 * stamina.max;
@@ -570,6 +576,20 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       add(p,"shop",155,10,{reserveKit:true});
       locations.add(id);
       continue;
+    }
+    // A partial kit is enough to keep hunting. Only divert for a
+    // top-up when the counter is here or already known in this town.
+    if (inTown && p.kind==="vendor" && distance(pose,p)<=90 &&
+        (!indoor || pose.objCellId===p.objCellId)) {
+      const site=memory.markets?.["shop:"+id], quote=site?.quote;
+      const known=quote?.at<=memory.elapsed && memory.elapsed-quote.at<21600000;
+      if (!site?.blocked && (known ? quote.kitCost>0 && quote.kitCost<=20 :
+          p.guid && live.includes(observation) && /\bhealer\b/i.test(p.name)) &&
+          !(memory.noKits?.[p.wcid]?.at>=memory.elapsed-3600000)) {
+        add(p,"shop",143,10,{restock:true});
+        locations.add(id);
+        continue;
+      }
     }
     const market = shop && p.kind === "vendor" && marketRoute(p, "shop:" + id, distance(pose, p), room,
       adaptive ? memory : undefined, items,autonomous ? kitUses:undefined);

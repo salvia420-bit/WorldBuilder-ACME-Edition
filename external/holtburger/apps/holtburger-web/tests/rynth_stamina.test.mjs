@@ -97,6 +97,44 @@ test("one fatigue plateau is one incident, with a bounded migration from older s
   assert.equal(m.staminaDemand.n,4);
 });
 
+test("a town counter funds multiple elixirs and leaves room for kits and reagents",()=>{
+  const {m,c,items,room,h,vendor,order}=setup();
+  c.research.trade={};
+  items[1].stackSize=5000;
+  room.freeItemSlots=28;
+  h.TryGetBurden=()=>80;
+  assert.equal(staminaNeeds(c,items,room),undefined);
+  const first={...order(),sent:true};
+  assert.equal(first.amount,12);
+  assert.equal(first.quoted,2700);
+  assert.equal(first.wcid,2470);
+  vendor.items[1]={...elixir,supply:3};
+  assert.equal(order().amount,3);
+  vendor.items[1]=elixir;
+  items[1].stackSize=1000;
+  assert.equal(order().amount,2);
+  items[1].stackSize=5000;
+  h.TryGetBurden=()=>93;
+  assert.equal(order().amount,3);
+  h.TryGetBurden=()=>80;
+  const bottle={...elixir,guid:43,stackSize:12};
+  items.push(bottle);
+  rememberSupply(m,first,items);
+  assert.equal(order(),undefined);
+  bottle.stackSize=4;
+  observeStamina(c,.1);
+  assert.equal(staminaNeeds(c,items,room),undefined);
+  const refill={...order(),sent:true};
+  assert.equal(refill.amount,8);
+  assert.equal(refill.before,4);
+  bottle.stackSize=12;
+  rememberSupply(m,refill,items);
+  assert.equal(recordedSupply(m,bottle).boost,65);
+  bottle.stackSize=4;
+  items.push({...bottle,guid:49});
+  assert.equal(order(),undefined);
+});
+
 test("live pricing and burden choose a light alternative before the reserve or capacity is exceeded",()=>{
   const {c,h,m,str,vendor,room,items,order}=setup();
   assert.equal(order(),undefined);
