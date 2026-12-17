@@ -3,7 +3,7 @@
 // Only simple cumulative tables with single draws have a model. ACE also
 // has fixed, linked, mixed and nested generators. Leave that mass unknown.
 export function landscape(tsv,levels) {
-  const tables=new Map(), blocks={}, profiles={};
+  const tables=new Map(), blocks={}, profiles={}, doorRange={};
   const lines=tsv.trimEnd().split(/\r?\n/);
   const invalid=()=>{throw new Error("Incomplete or invalid ACE encounter export");};
   if (lines.pop()!=="end") invalid();
@@ -25,6 +25,10 @@ export function landscape(tsv,levels) {
       const tier=type===10 && levels[wcid]>0 ? levels[wcid] : 0;
       table.mass[tier]=(table.mass[tier] || 0)+p-table.last;
       table.last=p;
+    } else if (tag==="opener" && values.length===3) {
+      const [wcid,level,range]=values.map(Number);
+      if (!Number.isInteger(wcid) || wcid<=0 || !Number.isInteger(level) || level<=0 || range<=0) invalid();
+      if (levels[wcid]===level) doorRange[wcid]=range;
     } else if (tag==="point" && values.length===4) {
       const [lb,x,y,id]=values.map(Number);
       if (![lb,x,y,id].every(Number.isInteger) || lb<0 || lb>65535 ||
@@ -37,7 +41,7 @@ export function landscape(tsv,levels) {
   for (const [id,{skip,last,mass}] of tables) {
     if (!skip && last>0) profiles[id]=Object.entries(mass).map(([tier,p])=>[+tier,p/last]);
   }
-  return {points,blocks,profiles};
+  return {points,blocks,profiles,doorRange};
 }
 
 // Landblock.PlaceEncounter uses grid intersections, clamped inside the

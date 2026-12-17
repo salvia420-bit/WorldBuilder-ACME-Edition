@@ -1895,3 +1895,29 @@ three after a rapid-drain warning. Keep the warning, time on target,
 checks together. A synthetic trace with the observed warning and
 three distinct actors in reach released at 33 stamina. The journal
 cannot establish who was within 15 m at that earlier instant.
+
+### Two groups on opposite sides of a junction
+
+At 11:17:24 the level 23 pilot entered the Abandoned Tumerok
+Site at full health. It saw four creatures near one route. On an
+alternative it opened the entrance door, reached cell 021B and
+chose a hunt in 0222. The estimate on that walk was two. The side
+door opened at 11:17:37 without a corresponding pilot use. Four
+creatures reached the pilot in 0216 and it died during recall.
+
+ACE `Door.OnCollideObject` allows creatures with AiOptions 1 to
+open doors. Both Olthoi Harvester identities have a 24 m awareness
+range. Export explicit ranges only for aggressive openers. Require
+agreement with the ACC level, a live actor in the site's population
+and a connected, same-floor approach. Count each actor once across
+the first 32 m, with at most 24 m of awareness and 32 m of walking
+through up to eight connections. A door excluded by routing still
+blocks the approach. Reject walks adding enough pursuers to reach
+the existing planning limit. Keep the live contact count separate.
+
+Replayed the geometry from 021B with one actor at each of three
+observed locations in 022D, 022F and 0222. These are synthetic
+identities since habitat records cannot prove simultaneous presence.
+The 24 m preview missed the southern approach at 26 m. At 32 m it
+kept the retreat via 0214, suppressing the southern pull only with
+all three connected actors and the lower three-contact limit.

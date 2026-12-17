@@ -62,7 +62,7 @@ npm run campaign -- resume field-one --minutes 120
 ```
 
 For a private ACE world you administer, you can also export the outdoor
-generator tables once. This optional local input takes effect on the next
+generator tables and creature traits. This optional input takes effect on the next
 autonomous start or resume. Run the read-only query against the matching
 world database and refresh it if the world's encounter tables change.
 
@@ -75,7 +75,12 @@ mariadb --batch --skip-column-names ace_world < rynth/cybernetic/encounters.sql 
 
 The campaign looks up creature levels in ACC and estimates the chance of
 meeting stronger opponents along a walk. Only the ranking of alternatives
-changes. An encounter roll cannot create a known target or a blocked road.
+changes outdoors. An encounter roll cannot create a known target or a blocked road.
+Indoors, the planner also checks whether two groups of live creatures
+could meet at the same junction by opening nearby doors. The export
+assumes the default ACE awareness multiplier of one. Regenerate an older
+export to include the door traits. The run records the number of matching
+creatures under `knowledge.doorOpeners`.
 Keep this export beside `world.sqlite` and out of version control. Remove
 `encounters.tsv` to use the ordinary atlas and campaign evidence alone.
 

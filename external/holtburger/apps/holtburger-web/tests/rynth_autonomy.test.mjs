@@ -1294,9 +1294,11 @@ test("regional draws preserve unknown mass and count each clamped cell on a rout
     "generator 101 1 0.25 1 1 2 10", "generator 101 2 1.25 1 1 2 10",
     "generator 101 3 1.75 1 1 2 1", "generator 101 4 2 1 1 2 10",
     "generator 102 2 1 1 1 2 10", "generator 102 1 0.5 1 1 2 10",
-    "point 0 8 0 101", "point 256 2 0 102", "point 256 3 5 101","end"
+    "point 0 8 0 101", "point 256 2 0 102", "point 256 3 5 101",
+    "opener 1 24 20", "opener 2 49 24", "opener 4 30 24","end"
   ].join("\n").replaceAll(" ","\t");
   const map=landscape(table,{1:24,2:50,3:90});
+  assert.deepEqual(map.doorRange,{1:20});
   const scan=(x,y,level=20)=>routeExposure(map,x,y,level);
   assert.deepEqual(scan([111.5,.5],[111.5,.5]),{rolls:1,high:.5,peer:.125,unknown:.375,penalty:0});
   assert.equal(scan([111,.5],[111,.5]),undefined);

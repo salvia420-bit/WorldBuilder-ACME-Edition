@@ -1157,7 +1157,7 @@ export function dungeonStudy(c,field) {
     const limited = run.stepUp || !(c.pack()?.kitUses >= 3) || hp.current < .8 * hp.max ||
       staminaFraction(c.stats) < (site.peak>=c.stats.level*.9 ? .55:.35) || state.sites[run.lb]?.closeCall ||
       !!run.returnFloor && hp.current < run.returnFloor + .12 * hp.max;
-    return roomPressure(graph,live,site,c.stats.level,excluded,limited,run.cells);
+    return roomPressure(graph,live,site,c.stats.level,excluded,limited,run.cells,c.research.landscape?.doorRange);
   }
 
   // An arrival in a crowded cell can leave the very first lock active
@@ -1518,7 +1518,8 @@ export function dungeonStudy(c,field) {
       if (pressure.blocked && !(run.crowdAfter > c.now)) {
         run.crowdAfter = c.now + 15000;
         emit("dungeon-group",{ lb:run.lb, maximum:pressure.maximum, limit:pressure.limit,
-          blocked:pressure.blocked, slope:pressure.guarded, alternatives:goals.length, uses:c.pack()?.kitUses });
+          blocked:pressure.blocked, slope:pressure.guarded, pursuit:pressure.pursuit,
+          alternatives:goals.length, uses:c.pack()?.kitUses });
       }
       if (pressure.blocked && !goals.length) {
         run.crowded ??= c.now;

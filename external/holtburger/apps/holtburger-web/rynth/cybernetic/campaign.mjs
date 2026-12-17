@@ -193,6 +193,7 @@ async function run(store) {
     store.log("run", { ...revision(), duration, budget: series ? "played" : "wall", learning, learningStart, outfit, autonomous: !!autonomous,
       knowledge: research && { offers: research.offers.length, contracts: research.contracts.length,
         observations: research.evidence.length, grounds: research.grounds.length, encounters: research.landscape?.points,
+        doorOpeners: research.landscape && Object.keys(research.landscape.doorRange).length,
         dungeons: research.dungeons?.sites.length, vitalCosts: research.vitals?.costs.length },
       expedition: expedition?.id, townTasks: !!townTasks,
       render, protocol: !!values.protocol, checkpointMinutes, watch: !!viewer, config: store.config, sources: atlas?.prepare("SELECT * FROM source").all() });

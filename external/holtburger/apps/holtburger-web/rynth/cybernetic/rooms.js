@@ -53,7 +53,7 @@ export function portalApproach(graph, pose, gate, live) {
 // Placements describe a population, not where today's fight will be.
 // Count distinct live attackable creatures, ignoring weaker bystanders,
 // other floors and rooms separated by more than two open connections.
-export function roomPressure(graph, live, site, level, excluded, depleted, visited) {
+export function roomPressure(graph, live, site, level, excluded, depleted, visited, doorRange) {
   const levels = new Map(site.population.map(p=>[p.wcid,p.level]));
   const seen = new Set(), threats = [];
   for (const p of live) {
@@ -61,6 +61,35 @@ export function roomPressure(graph, live, site, level, excluded, depleted, visit
         (levels.get(p.wcid) ?? site.peak) < level * .7) continue;
     seen.add(p.guid);
     threats.push(p);
+  }
+  // A hostile can open a side door itself while we pass the junction.
+  // Screen a short stretch against the distinct live actors that can
+  // follow through it. Do not count them as already hitting the pilot.
+  const mobile=doorRange && threats.filter(p=>doorRange[p.wcid]>0 && levels.get(p.wcid)>=level*.8);
+  const reaches=new Map();
+  function pursuit(here) {
+    if (reaches.has(here)) return reaches.get(here);
+    const close=[];
+    for (const p of mobile) {
+      if (Math.abs(p.z-here.z)>3 || !(distance(p,here)<=Math.min(24,doorRange[p.wcid]))) continue;
+      const route=findPath(graph,here.objCellId,p.objCellId,{bodySized:true,excludeEdges:excluded});
+      if (!route || route.length>9) continue;
+      let length=0,prev=here;
+      for (const id of route.slice(1,-1)) {
+        const at=centre(graph,id);
+        if (Math.abs(at.z-here.z)>3) { length=Infinity; break; }
+        length+=distance(prev,at);
+        prev=at;
+      }
+      if (length+distance(prev,p)<=32) close.push(p.guid);
+    }
+    reaches.set(here,close);
+    return close;
+  }
+  const centres=new Map();
+  function ahead(id) {
+    if (!centres.has(id)) centres.set(id,centre(graph,id));
+    return pursuit(centres.get(id));
   }
   const counts = new Map();
   function scan(id,origin,fringe=false) {
@@ -142,8 +171,9 @@ export function roomPressure(graph, live, site, level, excluded, depleted, visit
     slopes.set(id,result);
     return result;
   }
+  const limit=depleted ? 3 : 6;
   return { around, slope, present:pose=>scan(pose.objCellId,pose),
-    limit:depleted ? 3 : 6, maximum:0, blocked:0 };
+    follow:mobile?.length>=limit ? {pursuit,ahead} : undefined, limit, maximum:0, blocked:0 };
 }
 
 // A tall doorway on the ramp side can lead to a tiny ceiling cell
@@ -159,6 +189,7 @@ function costed(graph, pose, g, excludeEdges, pressure) {
   const path = findPath(graph,pose.objCellId,g.objCellId,{ bodySized: true, excludeEdges, edgePenalty });
   if (!path) return;
   let metres = 0, delay = 0, crowd = 0, from = pose, step, lookout;
+  const follow=pressure?.follow, exposed=follow && new Set(follow.pursuit(pose));
   for (let i = 1; i < path.length; i++) {
     if (pressure) {
       const ramp = !step && !lookout && pressure.slope?.(path[i]);
@@ -189,6 +220,18 @@ function costed(graph, pose, g, excludeEdges, pressure) {
     const gap = distance(p,from);
     delay += edgePenalty(path[i-1],path[i]);
     metres += gap;
+    // Two individually tolerable pairs can converge before the next
+    // assessment. Only veto a walk that brings new pursuers into range.
+    // A walk away from the same group remains available.
+    if (follow && metres<=32) {
+      const before=exposed.size;
+      for (const guid of follow.ahead(path[i])) exposed.add(guid);
+      if (exposed.size>before && exposed.size>=pressure.limit) {
+        pressure.pursuit=Math.max(pressure.pursuit || 0,exposed.size);
+        pressure.blocked++;
+        return;
+      }
+    }
     // Don't end a walk in a thin frame between two larger rooms.
     if (!step && i < path.length - 1 && gap >= 3 && (metres >= 14 || delay > 0) && distance(pose,p) >= 5)
       step = p;

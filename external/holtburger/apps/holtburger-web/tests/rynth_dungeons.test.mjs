@@ -2731,6 +2731,38 @@ test("a populated ramp invites another look on flat ground and yields to two liv
   assert.ok(plan(pair,null,{[id+5]:true})[0].length);
 });
 
+test("a side group that can open its own door can catch the next pull around a corner",()=>{
+  const id=inside.objCellId, {m}=fixture(), run={cells:{},lb:site.lb};
+  const group={...site,population:[{wcid:5,level:20,n:3}]};
+  // A junction with two creatures 20 m to the east. Another becomes
+  // visible 26 m down the southern path. The western exit stays clear.
+  const cells=[[0,0],[0,-6],[0,-16],[0,-26],[0,-36],[0,-46],[10,0],[20,0],[-10,0]];
+  const graph=new Map(cells.map(([x,y],i)=>[id+i,{
+    pos:{x:worldX(id,inside.x+x),y:worldY(id,inside.y+y),z:inside.z},neighbors:[]}]));
+  for (const [a,b] of [[0,1],[1,2],[2,3],[3,4],[4,5],[0,6],[6,7],[0,8]]) {
+    graph.get(id+a).neighbors.push(id+b);
+    graph.get(id+b).neighbors.push(id+a);
+  }
+  graph.get(id).doors=[{other:id+6,normal:{x:1,y:0,z:0},height:3,passage:{cost:12}}];
+  const point=i=>({...inside,objCellId:id+i,x:inside.x+cells[i][0],y:inside.y+cells[i][1]});
+  const hunt={...point(5),kind:"hunt",key:"hunt",guid:3,score:120,distance:46};
+  const exit={...point(8),kind:"scout",key:"west",score:25,distance:10};
+  for (const mode of ["openers","no-profile","excluded","floor","duplicate","two","short","rested","weak"]) {
+    const live=[7,7,5].map((i,j)=>({...point(i),guid:j+1,wcid:5,kind:"creature"}));
+    if (mode==="floor") live[1].z+=6;
+    if (mode==="duplicate") live[1].guid=1;
+    if (mode==="two") live.pop();
+    const excluded=mode==="excluded"?new Set([edgeKey(id,id+6)]):undefined;
+    const ranges=mode==="no-profile"?undefined:{5:mode==="short"?15:24};
+    const pressure=roomPressure(graph,live,group,mode==="weak"?26:23,excluded,mode!=="rested",{},ranges);
+    const plans=roomGoals(graph,inside,[hunt,exit],run,m,excluded,pressure);
+    assert.equal(pressure.present(inside),0);
+    assert.ok(plans.some(p=>p.key==="west"),mode);
+    assert.equal(plans.some(p=>p.leadsTo==="hunt"),mode!=="openers",mode);
+    assert.equal(pressure.pursuit,mode==="openers"?3:undefined,mode);
+  }
+});
+
 test("room planning uses reachable live targets and shortens long routes to a new observation", () => {
   const { m } = fixture();
   const run = { cells:{}, lb:site.lb };
