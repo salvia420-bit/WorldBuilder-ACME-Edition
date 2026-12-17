@@ -241,6 +241,39 @@ test("an unanswered give survives relog without replay or inferred XP",()=>{
   assert.equal(trophyGoal(c,npc,items),undefined);
 });
 
+test("a new supply walk gets one early progress check without renewing a stalled approach",()=>{
+  const {c,m}=pickup();
+  const stall={objCellId:853213212,x:88.83,y:81.75,z:40.01,supplierKey:"shop:31224:403,1755",samples:20};
+  const pose={objCellId:869859349,x:52.30957,y:115.55469,z:52.005};
+  m.resupply={key:stall.supplierKey,stall,until:c.now+600000};
+  c.goal={...stall,key:stall.supplierKey,kind:"shop",supplier:true,start:c.now-5185,distance:400.0366};
+  c.kitUses=0;
+  const review=()=>movingErrand(c,pose,"replan");
+  assert.equal(movingErrand(c,pose,"relocate"),undefined);
+  assert.equal(movingErrand(c,{...pose,y:106},"replan"),undefined);
+  c.goal.start=c.now-11000;
+  assert.equal(review(),undefined);
+  c.goal.start=c.now-5185;
+  assert.ok(Math.abs(review().closed-16.69)<.1);
+  assert.equal(review(),undefined);
+  assert.equal(movingErrand(c,{...pose,y:131},"replan"),undefined);
+  assert.ok(movingErrand(c,{...pose,y:156},"replan"));
+});
+
+test("only a completed matching assignment can continue a guard report through a replan",()=>{
+  const {c,m}=pickup();
+  const task={subject:"Local",target:"Quarry",count:15,contact:33805};
+  c.goal={...npc,kind:"talk",wcid:task.contact,contract:{...task,report:true},start:c.now-20000,distance:80};
+  const review=()=>movingErrand(c,npc,"replan");
+  for (const change of [{progress:14},{subject:"Other"},{target:"Other"},{contact:42},{count:16,progress:16}]) {
+    m.assignment={...task,progress:15,...change};
+    assert.equal(review(),undefined);
+  }
+  m.assignment={...task,progress:15};
+  assert.ok(review());
+  assert.equal(review(),undefined);
+});
+
 test("an active long errand can cross the XP boundary only while closing on a verified objective",()=>{
   const {c,goal,m}=pickup();
   c.goal={...goal,start:c.now-25000};

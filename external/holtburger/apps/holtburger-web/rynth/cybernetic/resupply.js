@@ -39,13 +39,23 @@ export function movingErrand(c,pose,state) {
     m.resupply.until>now && m.resupply.stall?.supplierKey===g.key && m.resupply.stall.samples>=2;
   const give=g.kind==="give" && g.trade?.trophy && !m.submitted?.[g.quest] &&
     m.trophies?.[g.trade.trophy]?.item===g.item && m.loot?.[g.item]===g.trade.trophy;
-  if (!shop && !give) return;
+  const task=m.assignment;
+  const report=g.kind==="talk" && g.contract?.report && task?.count>0 &&
+    task.progress===task.count && task.count===g.contract.count && task.subject===g.contract.subject &&
+    task.contact===g.wcid && g.wcid===g.contract.contact && task.target===g.contract.target;
+  if (!shop && !give && !report) return;
   const remaining=distance(pose,g);
   const previous=g.lastReviewMetres ?? g.distance;
-  if (!(remaining>=0 && remaining<=420 && previous-remaining>=24 &&
-      g.distance-remaining>=Math.max(24,(now-g.start)/1000))) return;
+  // The strategic clock can expire within seconds of a town arrival.
+  // A measured 16.7 m approach in 5.2 s was rejected for not reaching
+  // 24 m yet. Only the first replan can use the shorter distance.
+  const elapsedMs=now-g.start;
+  const minimum=state==="replan" && g.lastReviewMetres==null && elapsedMs<12000
+    ? Math.max(12,2*elapsedMs/1000) : 24;
+  if (!(remaining>=0 && remaining<=420 && previous-remaining>=minimum &&
+      g.distance-remaining>=Math.max(minimum,elapsedMs/1000))) return;
   g.lastReviewMetres=remaining;
-  return {remaining,closed:g.distance-remaining,elapsedMs:now-g.start};
+  return {remaining,closed:g.distance-remaining,elapsedMs};
 }
 
 // A generated vendor in the atlas is a possibility. It cannot supply a

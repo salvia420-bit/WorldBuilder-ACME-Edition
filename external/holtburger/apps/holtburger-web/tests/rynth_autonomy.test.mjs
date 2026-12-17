@@ -1564,6 +1564,46 @@ test("a near miss can be revisited at the position of subsequent peer wins unles
   }
 });
 
+test("a paid interruption needs two more local peer wins and a safe recovery before a return",()=>{
+  for(const change of ["live","replay","other","left","far","unpaid","no-match","no-visit","stale",
+      "one","outside","early","death","tired","penalty","supplies"]) {
+    const {c,m,s,target,study}=rangeFixture();
+    c.stats.level=25;
+    c.health={deficit:0,pressure:.1,vitae:change==="penalty"?{multiplier:.98}:undefined};
+    c.pack=()=>({kits:1,kitUses:change==="supplies"?3:6});
+    c.research={creatureLevels:{8:8,44:20}};
+    const place=Object.values(s.places).find(r=>r.prey[44]);
+    const event={at:m.elapsed-(change==="early"?299999:390000),wait:7200000,
+      reason:change==="left"?"withdrawal":"interrupted",challenge:true,target:20,level:25,
+      fieldXp:change==="unpaid"?0:5200,matched:change==="no-match"?0:1,near:change==="no-visit"?0:1,
+      key:change==="other"?"0,0":place.center.map(x=>Math.floor(x/144)).join(","),
+      remaining:change==="far"?119:45};
+    if(change==="live") {
+      m.elapsed=event.at;
+      assert.equal(study.landed({...event,wcid:44,center:place.center,rate:2500},target,c.now-25000,m.lastXp),true);
+      study.observe(target,[]);
+      m.elapsed+=1000;
+      m.lastXp+=5200;
+      evidence(s,"combat-yield",{pose:target,at:c.now,wcid:44,gain:5200});
+      study.finish("interrupted");
+      assert.equal(s.cooldowns[0].paidAt,c.now);
+      event.at=c.now;
+      m.elapsed+=390000;
+    } else {
+      s.cooldowns=[{center:place.center,until:event.at+event.wait}];
+      reconsiderInterrupted(s,c.now,[{data:JSON.stringify(event)}],25);
+    }
+    if(change==="tired")c.stats.vitals[3].current=20;
+    if(change==="death")evidence(s,"death",{pose:target,at:c.now-45000});
+    for(let i=0;i<(change==="one"?1:2);i++)
+      s.recent.push({here:[place.center[0]+(change==="outside"?97:12),place.center[1]],
+        at:event.at+(change==="stale"?0:11000)+i*9000,gain:5200,wcid:44});
+    const plan=challengePlan(c,pose,{low:true,level:25,mean:8,typical:1000});
+    assert.equal(plan?.target,["live","replay"].includes(change)?20:undefined,change);
+    assert.equal(s.cooldowns[0].until,event.at+7200000);
+  }
+});
+
 test("a death during withdrawal protects the actual fight location until the original hunt cooldown",()=>{
   for(const mode of ["live","replay","late","unvisited","wrong","remote","quiet","expired"]) {
     const {m,c,s,target}=rangeFixture();

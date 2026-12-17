@@ -106,6 +106,13 @@ function siteFight(c,run,pose,live) {
       (level<=stats.level || c.pack()?.kitUses>=2)) return level;
 }
 
+// Completing a quota can interrupt the field trial on its very first
+// peer award. This result alone never clears the cooldown.
+function paidInterruption(e) {
+  return e.reason==="interrupted" && e.challenge && e.matched>0 && e.near>0 &&
+    e.remaining<=96 && e.fieldXp>0 && e.level>=10 && e.target>=.8*e.level && e.target<=1.2*e.level;
+}
+
 // Earlier journals stored only an expiry and a point. Correct a live
 // cooldown only when the recorded result exactly identifies it. A
 // client restart en route provided no observation of the proposed site.
@@ -113,11 +120,13 @@ export function reconsiderInterrupted(s,now,rows,level) {
   const attempts=new Map();
   for (const e of Array.from(rows,row=>JSON.parse(row.data)).sort((a,b)=>a.at-b.at)) {
     if (e.at<=now && now-e.at<900000) rememberLongWalk(s,e,level);
-    if (e.reason==="withdrawal" && e.challenge && e.fieldXp!=null && e.wait===7200000 &&
+    const paid=paidInterruption(e);
+    if ((paid || e.reason==="withdrawal" && e.challenge && e.fieldXp!=null) && e.wait===7200000 &&
         e.at<=now && e.at+e.wait>now) {
       const row=s.cooldowns.find(p=>p.until===e.at+e.wait &&
         p.center.map(x=>Math.floor(x/144)).join(",")===e.key);
-      if (row) {
+      if (row && paid) row.paidAt=e.at;
+      else if (row) {
         row.withdrawalAt=e.at;
         matchRetreat(row,s.losses);
       }
@@ -681,12 +690,16 @@ export function challengePlan(c,pose,review,remote,town) {
   // Neither the original trip nor its other neighbours gain any credit.
   function holds(row,wcid,center,target) {
     if (!(row.until>now && gap(row.center,center)<(row.radius ?? 192))) return false;
+    const at=row.stallAt ?? row.paidAt;
     if (!strong || uses<4 || staminaFraction(stats)<.6 || target<.8*level ||
-        !(row.stallAt<=now-retryWait) ||
-        s.losses.some(p=>p.at>=row.stallAt && gap(p.here,row.center)<=240)) return true;
+        !(at<=now-retryWait) ||
+        s.losses.some(p=>p.at>=at && gap(p.here,row.center)<=240)) return true;
+    // An interrupted hunt reached its destination. Require two later
+    // awards there, not merely in the surrounding approach corridor.
+    const radius=row.paidAt!=null ? 96 : 240;
     return s.recent.filter(r=>r.wcid===+wcid && r.here && r.gain>0 &&
-      r.at>row.stallAt && r.at<=now && now-r.at<=reviewApproach &&
-      gap(r.here,row.center)<=240 && gap(r.here,center)<=96).length<2;
+      r.at>at && r.at<=now && now-r.at<=reviewApproach &&
+      gap(r.here,row.center)<=radius && gap(r.here,center)<=96).length<2;
   }
   // A new town may have no exact copy of the last creature. Permit
   // one level up only with personal evidence at that tier, a healthy
@@ -921,6 +934,7 @@ export function fieldStudy(c) {
       s.challengeAfter = intermediate ? c.now : c.now + (promising ? 240000 : run.matched ? 60000 : 90000);
     }
     s.cooldowns.push({ center: run.center, until: c.now + wait,
+      paidAt:paidInterruption(result) ? c.now : undefined,
       withdrawalAt:reason==="withdrawal" && run.challenge && fieldXp!=null ? c.now : undefined,
       stallAt: reason==="stalled" && run.challenge && run.arrived==null && run.remaining<=240 &&
         run.target>=.8*run.level && run.target<=1.2*run.level ? c.now : undefined,

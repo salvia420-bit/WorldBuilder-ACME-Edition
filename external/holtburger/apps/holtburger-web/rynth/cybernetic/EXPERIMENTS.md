@@ -1548,3 +1548,24 @@ changes were introduced and the last window predates the guard fix.
   outdoor steps for contract talks and trophy hand-ins. Preserve
   the ordinary deadline, check terrain again on each leg, and
   still require the exact recipient and reward evidence.
+- Reaching quota interrupted the Yaraq field comparison after
+  one matching receipt. Three more arrived 11, 18 and 28 seconds
+  later, each 45 m from the centre. Preserve the two-hour cooldown
+  and the original interrupted result. After five minutes the same
+  checks as a stalled approach can admit a group backed by two
+  later receipts within 96 m of both the site and the destination.
+  At 09:39:19 the old rule selected two level 30 sightings 1,741 m
+  away. A read-only replay using the latest sample and decaying
+  injury score chose the level 30 Mukkir group 1,507 m away with
+  eight observations. This comparison does not predict a safe walk.
+- The Sanamar transfer at 09:38:16 reached the right landing.
+  After 5.185 seconds the XP check cancelled the supply walk
+  despite closing 16.69 m of 400.04 m. At the first replan in
+  the first twelve seconds require both 12 m and 2 m/s of net
+  progress. Retain 24 m on every subsequent check and all ordinary
+  movement limits. Completed reports require a matching contact,
+  subject, quarry and full quota before the same check can apply.
+- At 09:40:40 the level 22 pilot spent 14,067 XP on Health rank
+  68 with an ordinary deficit of zero. The sheet confirmed the
+  reserve purchase and cleared the two losses. The four Health
+  ranks bought with the Royal Guard award preceded this rollout.
