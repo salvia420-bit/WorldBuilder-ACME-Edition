@@ -1029,6 +1029,30 @@ test("two independently observed Town Network transfers can start a surface jour
     const x=make();change(x);assert.ok(!x.d.consider(pose,[]));
   }
   const far={...pose,objCellId:0x4b220001};
+  for(const mode of ["shorter","near","peers","repeated","same-walk","hazard","weaker","unknown"]) {
+    const {c,d,m,town,events}=make();
+    Object.assign(c.research.creatureLevels,{44:20,45:8,46:8});
+    m.yields={44:{n:1,sum:2000}};
+    const point={...far,wcid:44,samples:mode==="repeated"?2:1,
+      objCellId:mode==="near"?0x45220001:mode==="same-walk"?0x48220001:far.objCellId};
+    c.research.grounds=[point];
+    if(mode!=="peers")c.research.grounds.push({...point,wcid:45},{...point,wcid:46});
+    if(mode==="same-walk")for(const p of town.grounds)p.objCellId=0x7c220001;
+    if(mode==="hazard")town.grounds.push({...town.grounds[0],level:50,wcid:19});
+    if(mode==="weaker") {
+      c.research.creatureLevels[15]=18;
+      for (const p of town.grounds)p.level=18;
+    }
+    if(mode==="unknown")town.grounds.pop();
+    d.consider(pose,[],[]);
+    const plan=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(plan?.viaTown,mode==="shorter"?"East":undefined,mode);
+    if(plan) {
+      assert.equal(plan.replacedSighting.wcid,44);
+      assert.equal(plan.samples,2);
+      assert.ok(plan.replacedSighting.metres>plan.metres+120);
+    }
+  }
   // A death left this traveller at 161% with no kit. Evidence for
   // a normal hunting visit cannot relax the load limit.
   for (const mode of ["paid","missing-sale","stale","expensive","changed","blocked","no-market","not-empty",

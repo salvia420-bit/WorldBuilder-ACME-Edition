@@ -1390,3 +1390,12 @@ changes were introduced and the last window predates the guard fix.
   seconds. Allow up to three seconds after the teleport signal for
   the live pose to settle before resuming the approach. The signal
   alone never proves a successful trip.
+* For eight hours ending near 07:57 UTC, 9 of 22 peer trips based
+  on multiple atlas records yielded an in-band award after arrival.
+  Only 4 of 29 trips based on a single reported sighting did. These
+  trips include failed approaches and are observational. When the
+  local lead is a single distant outlier with no corroborating local
+  returns, compare a town's placed peers. Require at least two
+  placements, a better score and a shorter walk even after charging
+  the transfer another 120 m. Retain existing hazard, level, travel
+  and reserve checks. Log the displaced lead in `replacedSighting`.

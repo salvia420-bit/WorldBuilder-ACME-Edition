@@ -615,9 +615,12 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
     if (local?.target>=level*.8) localPeer=local;
     // A single distant sighting among many low encounters shouldn't
     // veto a peer-rich site a short walk from a verified exit.
+    const lone=localPeer && ["sighting","local","atlas"].includes(localPeer.source) &&
+      localPeer.samples===1 && !(localPeer.outcomes?.peers>=2) && localPeer.metres>600 &&
+      (localPeer.mix.matches*2<localPeer.mix.total || localPeer.metres>1200 && !localPeer.mix.total);
     const sparse=localPeer && localPeer.metres>600 && localPeer.mix.total>=6 &&
       3*localPeer.mix.matches<localPeer.mix.total;
-    if ((!localPeer || sparse) && (transfers.length || research.dungeons.network)) {
+    if ((!localPeer || sparse || lone) && (transfers.length || research.dungeons.network)) {
       const town=townChoice(traveller,pose,sample,admits,live,afterRest);
       // An available lower-tier dungeon that previously exhausted the
       // return reserve is a poor reason to veto a fresh surface test.
@@ -628,8 +631,21 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
       if (town && (town.plan.target>=level*.8 ||
           !(local?.target>=town.plan.target || comparable)))
         transfers.push(town);
-      transfer=transfers.filter(t=>!localPeer || t.plan.dungeon)
+      transfer=transfers.filter(t=>{
+        if (!localPeer || sparse && t.plan.dungeon) return true;
+        const p=t.plan;
+        // A lone distant report used to veto a closer, placed pair
+        // even after paying for the walk to the gate and the transfer.
+        // Compare matching tiers and leave real local groups alone.
+        if (!(lone && t.town && p.source==="atlas" && !p.trial && !p.recovering &&
+            p.samples>=2 && p.placed>=2 && p.target>=localPeer.target &&
+            p.score>=localPeer.score+.5 && !(p.mix.total>=6 && p.mix.matches*3<p.mix.total))) return false;
+        const approach=t.direct ? 0 : t.home ? distance(t.home,t.gate)+120 : distance(pose,t.gate);
+        return p.metres+approach+120<=localPeer.metres;
+      })
         .sort((a,b)=>b.plan.score-a.plan.score)[0];
+      if (transfer && localPeer && !transfer.plan.dungeon)
+        transfer.plan.replacedSighting={wcid:localPeer.wcid,metres:localPeer.metres,source:localPeer.source};
     }
   }
   if (!transfer && empty && !inHub && !afterRest && !localPeer && !options.some(p=>p.nearShare>=.5))
@@ -959,7 +975,7 @@ export function dungeonStudy(c,field) {
         target:run.outdoor.target,creature:run.outdoor.wcid,metres:run.outdoor.metres,
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
         prepMs:run.prepMs,dungeon:run.outdoor.dungeon,destination:run.outdoor.destination,
-        recovering:run.outdoor.recovering,trial:run.outdoor.trial,
+        recovering:run.outdoor.recovering,trial:run.outdoor.trial,replacedSighting:run.outdoor.replacedSighting,
         refs:run.town ? site.refs : [...site.refs,...hub.refs]});
       phase(run.direct ? "linked" : run.home ? "home" : run.town ? "approach":"prepare","selected");
       return true;
