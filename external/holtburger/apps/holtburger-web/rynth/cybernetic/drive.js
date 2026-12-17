@@ -1114,7 +1114,7 @@ export function drive(c) {
           const vendor=h.TryGetVendorState(target.guid);
           if (vendor?.vendorGuid===target.guid) {
             const room=h.TryGetPackRoom();
-            order=staminaOrder(c,vendor,items,room,goal.key) || magicOrder(c,vendor,items,room,goal.key) ||
+            order=staminaOrder(c,vendor,items,room,goal.key,target) || magicOrder(c,vendor,items,room,goal.key) ||
               rationOrder(c,vendor,items,room,goal.key) || order;
           }
         }

@@ -1,5 +1,7 @@
 import { vendorLineCost, vendorRemaining } from "../../plugins/commerce_logic.js";
 import { count, recentTrade, reserveSlots } from "./economy.js";
+import { distance } from "./trail.js";
+import { isEnvCellId } from "../nav_frame.js";
 
 // ACC identifies the inexpensive potion. ACE weenie_properties_int
 // (5, 19, 89, 90) supplies burden, value and boost for both bottles.
@@ -82,10 +84,26 @@ export function repeatedDepletion(d,now) {
   return d?.n>=2 && d.low>=0 && d.low<=.12 && d.at>=0 && d.at<=now && now-d.at<=1800000;
 }
 
-export function staminaNeeds(c,items,room) {
+// A danger mark belongs to the field where the pilot died. At the
+// other end of a confirmed respawn the healer may already be trading
+// before that mark expires. Only finish the transaction at hand.
+function homeCounter(c,seller) {
+  const {memory:m,now,stats}=c, home=m.returnPoint, loss=m.danger;
+  const pose=c.bot.host.snap?.pose,hp=stats.vitals[1],st=stats.vitals[3];
+  return seller?.guid && seller.guid===c.vendor && seller.kind==="vendor" &&
+    pose?.objCellId && pose.objCellId===seller.objCellId && isEnvCellId(pose.objCellId) &&
+    pose.cellResolved!==false && seller.cellResolved!==false && distance(pose,seller)<3.8 &&
+    home?.objCellId && loss?.pose?.objCellId && !isEnvCellId(home.objCellId) &&
+    !isEnvCellId(loss.pose.objCellId) && home.at>=loss.until-120000 && home.at<=now &&
+    !(m.injury?.at>home.at) && distance(home,loss.pose)>=720 && distance(home,pose)<=240 &&
+    hp?.current>=.9*hp?.max && st?.current>=.65*st?.max;
+}
+
+export function staminaNeeds(c,items,room,seller) {
   const {memory:m,bot,now,stats}=c,d=m.staminaDemand,g=c.research?.stamina;
   if (c.variant!=="adaptive" || c.expedition || !m.quests.earlyExit || m.assignment || m.withdrawing ||
-      m.dungeons?.open || m.fatigue || m.pending || m.recoveringSince!=null || m.danger?.until>now ||
+      m.dungeons?.open || m.fatigue || m.pending || m.recoveringSince!=null ||
+      (m.danger?.until>now && !homeCounter(c,seller)) ||
       !(g?.potion===378 && g.elixir===2470 && g.refs?.length && stats.level>=10 && d?.n>=1 &&
         d.level<=stats.level && d.at>=0 && d.at<=now && now-d.at<=3600000 && c.kitUses>=6 &&
         room?.main?.free>=2 && room.freeItemSlots>reserveSlots &&
@@ -128,8 +146,10 @@ export function staminaMarket(m,needs,shop,key,metres) {
       (needs.strong || metres<=60)) return 145;
 }
 
-export function staminaOrder(c,vendor,items,room,key) {
-  const needs=staminaNeeds(c,items,room), h=c.bot.host;
+export function staminaOrder(c,vendor,items,room,key,target) {
+  const seller=target?.guid && target.guid===vendor?.vendorGuid && key==="shop:"+target.wcid+":"+target.objCellId
+    ? target:undefined;
+  const needs=staminaNeeds(c,items,room,seller), h=c.bot.host;
   if (!needs || !vendor?.vendorGuid || !vendor.items?.length || !(vendor.sellMultiplier>0 &&
       vendor.sellMultiplier<=1.900001) || c.memory.cooldown[key]>c.now ||
       !key.startsWith("shop:"+h.TryGetObjectWcid?.(vendor.vendorGuid)+":") ||

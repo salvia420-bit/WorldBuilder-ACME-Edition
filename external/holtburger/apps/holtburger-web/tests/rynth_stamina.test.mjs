@@ -154,6 +154,44 @@ test("repeat exhaustion above capacity allows just one light dose after sales an
   assert.equal(order().wcid,elixir.wcid);
 });
 
+test("a distant death mark keeps its travel veto but permits a safe purchase already at the respawn healer",()=>{
+  const {c,h,m,vendor,items,room,hp}=setup();
+  observeStamina(c,0);
+  c.now=m.elapsed+=70000;
+  observeStamina(c,.6);
+  observeStamina(c,.05);
+  h.TryGetBurden=()=>109;
+  m.returnPoint={objCellId:2847146009,x:84,y:7,z:94,at:c.now-107762};
+  m.danger={pose:{objCellId:836894724,x:15,y:79,z:42},until:c.now+6738};
+  h.snap.pose={objCellId:2847146257,x:29,y:158,z:66};
+  const seller={...h.snap.pose,x:30,guid:34,wcid:715,kind:"vendor"};
+  c.vendor=34;
+  h.TryGetObjectWcid=()=>715;
+  const counter="shop:715:2847146257";
+  const buy=(p=seller)=>staminaOrder(c,vendor,items,room,counter,p);
+  assert.equal(staminaNeeds(c,items,room),undefined);
+  assert.equal(staminaOrder(c,vendor,items,room,counter),undefined);
+  assert.equal(buy().wcid,378);
+  assert.equal(buy().amount,1);
+  assert.equal(m.danger.until,c.now+6738);
+  for (const change of [{x:38},{objCellId:2847146258},{kind:"other"},{guid:25},
+      {wcid:716},{cellResolved:false}]) assert.equal(buy({...seller,...change}),undefined);
+  m.injury={at:c.now-1300};
+  assert.equal(buy(),undefined);
+  delete m.injury;
+  c.bot.combat.underAttack=()=>true;
+  assert.equal(buy(),undefined);
+  c.bot.combat.underAttack=()=>false;
+  hp.current=98;
+  assert.equal(buy(),undefined);
+  hp.current=149;
+  m.returnPoint.at-=10000;
+  assert.equal(buy(),undefined);
+  m.returnPoint.at+=10000;
+  m.danger.pose=m.returnPoint;
+  assert.equal(buy(),undefined);
+});
+
 test("a confirmed bottle is reserved in town, used by VT at 82 HP and zero stamina, then the kit is eligible again",()=>{
   const {c,h,m,hp,st,items,events,used,order}=setup();
   observeStamina(c,0);
