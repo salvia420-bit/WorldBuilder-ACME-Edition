@@ -1076,8 +1076,9 @@ test("two independently observed Town Network transfers can start a surface jour
   const hall={...lobby,objCellId:0x70120};
   const gate={...hall,wcid:411,name:"Portal to East",kind:"portal",guid:54};
   const landing={...entry,objCellId:0x78220001,z:0,town:true};
-  const make=()=>{
+  const make=(elapsed=800000)=>{
     const {c,m,events}=fixture();
+    m.elapsed=elapsed;
     const ground={...entry,objCellId:0x79220001,level:20,wcid:15,via:"placed"};
     const town={gate,name:"East",landing,grounds:[ground,{...ground,x:15}]};
     c.research.dungeons.sites=[{...site,peak:40}];
@@ -1462,8 +1463,9 @@ test("two independently observed Town Network transfers can start a surface jour
   // A high kit count cannot substitute for a buyer. Require fresh
   // personal terms and appraise the actual load again on arrival.
   for (const mode of ["sale","one","young","stale","no-sale","no-proof","no-fatigue","combat",
-    "changed","new-stock","relieved","lost-buyer","regular","no-price","drained","once","late","light"]) {
-    const {c,m,d,town,events}=make();
+    "changed","new-stock","relieved","lost-buyer","regular","no-price","drained","once","late","light",
+    "impaired","expired-load","weak-loss","old-reading"]) {
+    const {c,m,d,town,events}=make(4000000);
     const key="shop:22:976,272",stall={...landing,objCellId:0x7a220001,wcid:22,name:"Shopkeeper",
       kind:"vendor",via:"placed",supplierKey:key,samples:6};
     town.shops=[stall]; town.grounds=[];
@@ -1479,6 +1481,11 @@ test("two independently observed Town Network transfers can start a surface jour
     c.bot.combat.underAttack=()=>mode==="combat";
     c.health.expected=112;
     let burden=mode==="young"?119:mode==="light"?100:depleted?107:144;
+    if (["impaired","expired-load","weak-loss","old-reading"].includes(mode)) {
+      burden=mode==="weak-loss"?103:109;
+      c.health.load={percent:mode==="old-reading"?111:burden,modifier:mode==="weak-loss"?.97:.91};
+      m.staminaDemand={n:7,at:c.now-(mode==="expired-load"?3600000:2100000),low:.1};
+    }
     c.pack=()=>({kits:10,kitUses:184,pyreals:122,free:12,mainFree:4,burdenPercent:burden});
     c.bot.host.TryGetPackRoom=()=>({main:{free:4},freeItemSlots:12});
     c.bot.host.TryGetBurden=()=>burden;
@@ -1489,7 +1496,7 @@ test("two independently observed Town Network transfers can start a surface jour
     if(mode==="one") items.pop();
     d.consider(pose,items,[]);
     const plan=events.find(e=>e.type==="field-transit-plan");
-    const offered=["sale","changed","new-stock","relieved","lost-buyer","drained"].includes(mode);
+    const offered=["sale","changed","new-stock","relieved","lost-buyer","drained","impaired"].includes(mode);
     assert.equal(plan?.offers,offered ? 2:undefined,mode);
     if (!offered) continue;
     assert.equal(plan.refill,undefined);
@@ -1502,7 +1509,7 @@ test("two independently observed Town Network transfers can start a surface jour
     if(mode==="lost-buyer") m.markets[key].blocked=1;
     d.arrival(landing.objCellId);
     d.observe(landing,items,[]);
-    assert.equal(m.saleVisit?.key,mode==="sale" || mode==="drained"?key:undefined,mode);
+    assert.equal(m.saleVisit?.key,["sale","drained","impaired"].includes(mode)?key:undefined,mode);
     assert.equal(m.resupply,undefined);
   }
   // Ward reached 83/102 after resting at a clear field stop.

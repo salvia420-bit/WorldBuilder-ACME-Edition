@@ -529,7 +529,14 @@ function provenRefill(c,pose,live,admits,pack,afterReturn,items) {
   // Even a 7% penalty coincided with five bouts of exhaustion and
   // death at zero stamina. For a smaller penalty require repeated,
   // recent depletion into the emergency band before leaving the field.
-  const draining=pack?.burdenPercent>100 && repeatedDepletion(demand,now);
+  // A trip, the return and the town cooldown together can use the
+  // first half hour. Keep the buyer eligible through the full hour
+  // after sustained exhaustion if the present ACC load assessment
+  // still shows at least a five percent defense loss.
+  const impaired=health?.load?.percent===pack?.burdenPercent && health?.load?.modifier<=.95 &&
+    demand?.n>=4 && demand.low>=0 && demand.low<=.12 && demand.at>=0 && demand.at<=now &&
+    now-demand.at<3600000;
+  const draining=pack?.burdenPercent>100 && (repeatedDepletion(demand,now) || impaired);
   const selling=!afterReturn && items?.length>0 && pack?.kits>0 && pack.kitUses>=6 &&
     (pack.burdenPercent>=120 || draining) && pack.burdenPercent<150 && m.meleeBuild &&
     demand?.at<=now && now-demand.at<3600000 && (demand.n>=2 || demand.low<=.1) &&
