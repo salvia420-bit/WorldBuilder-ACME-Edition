@@ -1739,3 +1739,24 @@ peer wins and current contacts. A single unsupported report at least
   winner. Log the displaced sighting. A plan counts as neither arrival
   nor XP. Test the case where a crowded high-scoring first exit masks
   a second usable one. No improvement is inferred from the replay.
+
+### The stamina forecast needs a usable posture
+
+At 10:33:49 UTC a level 23 pilot planned a Folthid Cellar break
+from 59 to 144 stamina. It gained 45 in 90.5 s and timed out.
+Two 20 s stops restored 15 and 12 while standing. The character's
+three measured trials with the lying input averaged 36.84 per
+20 s, against 11.80 standing. ACC attributes-vitals-20261103h-58
+describes triple regeneration. The measurements compare inputs.
+They cannot confirm a posture by themselves.
+
+The scan at 10:34:43 contained a Drudge Skulker and a Drudge Slinker
+at about 59 and 57 m. Both templates (19257 and 19258) have ACE
+tolerance 64 and level 8. During a matching, current preparation,
+allow the usual posture comparison beyond 48 m after five seconds
+of stable observations. Limit this to two passive neighbours and a
+stocked, healthy character with at least two measured breaks per
+input and a benefit exceeding 20%. Recheck every tick. Keep the
+original rest budget, cooldown, stamina target and departure checks.
+The synthetic replay tests interruption and the inner limit. A real
+departure still needs evidence from a subsequent run.

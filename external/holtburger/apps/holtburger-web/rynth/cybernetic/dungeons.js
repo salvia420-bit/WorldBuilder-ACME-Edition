@@ -7,7 +7,7 @@ import { healer, retrySupplier } from "./economy.js";
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
 import { portalApproach, roomGoals, roomPressure } from "./rooms.js";
-import { dungeonRecovery } from "./recovery.js";
+import { dungeonRecovery, fasterStaminaRest } from "./recovery.js";
 import { gateContact, portalRefusal } from "./access.js";
 import { random } from "./memory.js";
 import { passage,portalRecall,recordHunt,sameLanding } from "./recall_magic.js";
@@ -1091,8 +1091,7 @@ export function dungeonStudy(c,field) {
     // than the starter's 90-point cap. Allow four of the faster input
     // plus one comparison, still subject to the same real-time cutoff.
     const fast=study?.lying, normal=study?.standing;
-    const repeatable=fast?.n>=2 && normal?.n>=2 && fast.rate>1.2*normal.rate &&
-      Number.isFinite(fast.rate) && Number.isFinite(normal.rate) && normal.rate>0;
+    const repeatable=fasterStaminaRest(study);
     const extended=repeatable && st.current>=.15*st.max && hp.current>=.9*hp.max &&
       c.pack()?.kitUses>=6 && chance.reserve>=.65*st.max
       ? Math.floor(Math.min(st.max*.65,4*fast.rate+normal.rate)) : 0;

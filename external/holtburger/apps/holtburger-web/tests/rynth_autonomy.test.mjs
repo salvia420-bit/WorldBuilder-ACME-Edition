@@ -3106,6 +3106,68 @@ test("only a continuously observed weak perimeter permits a stamina posture tria
   }
 });
 
+test("a stocked dungeon break can use measured lying inputs beyond two stationary passive neighbours",()=>{
+  const original=globalThis.__hbSceneWasm;
+  try {
+    globalThis.__hbSceneWasm={castArbitrationDiag:()=>0};
+    for(const mode of ["still","approach","lost","aggressive","crowd","close","unknown","moved",
+      "no-proof","slow","earlier","expired","hurt","pressure","vitae","low","depleted","short-scan"]) {
+      const {c,memory:m}=fixture(),pressed=[];
+      m.elapsed=10000;
+      c.stats={level:23,vitals:{1:{current:mode==="hurt"?110:128,max:128},
+        3:{current:mode==="depleted"?25:59,max:183}}};
+      c.research.creatureLevels={19257:8,19258:8,7:8};
+      c.research.vitals={rest:{refs:["attributes-vitals-20261103h-58"]}};
+      c.health={pressure:mode==="pressure"?.56:.51,deficit:2,vitae:mode==="vitae"?{}:undefined};
+      c.pack=()=>({kitUses:mode==="low"?5:46});
+      c.bot={combat:{locked:0,underAttack:()=>false},
+        host:{nearbyRangeM:mode==="short-scan"?55:60,snap:{combatMode:1},
+          TryGetPlayerPoseLive:()=>({isOnGround:true}),
+          s:{canJumpNow:()=>true,handleKeyAction:id=>pressed.push(id)}}};
+      m.fatigue={start:c.now,before:59,dungeon:315,target:144};
+      m.dungeons={preparation:{start:mode==="earlier"?0:c.now,until:c.now+(mode==="expired"?4000:170000)}};
+      m.staminaStudy={standing:{n:3,rate:11.8},lying:{n:mode==="no-proof"?1:3,rate:mode==="slow"?14:36.84}};
+      const live=[
+        {...pose,kind:"creature",guid:11,wcid:mode==="aggressive"?7:19257,
+          name:"Drudge Skulker",x:pose.x+(mode==="close"?48:58.5)},
+        {...pose,kind:"creature",guid:12,wcid:19258,name:"Drudge Slinker",x:pose.x+57}
+      ];
+      if(mode==="unknown") live[0].name="Other";
+      if(mode==="crowd") live.push({...live[1],guid:13});
+      const r=fieldRest(c);
+      for(let i=0;i<=5;i++) {
+        if(i) m.elapsed+=1000;
+        if(i===3 && mode==="moved") live[0].x-=3;
+        r.observe(pose,live,false);
+      }
+      const goal=r.option(pose);
+      if (mode==="close") {
+        assert.equal(goal,undefined);
+        assert.equal(pressed.length,0);
+        continue;
+      }
+      assert.equal(goal?.reserve,144,mode);
+      c.goal={...goal,start:c.now};
+      r.tick(c.goal);
+      const ready=["still","approach","lost"].includes(mode);
+      assert.equal(c.goal.postureTrial?.choice,ready?"lying":undefined,mode);
+      assert.equal(pressed.length,ready?2:0,mode);
+      if (!ready) continue;
+      assert.equal(c.goal.distant,2);
+      if(mode==="approach")live[1].x-=3;
+      if(mode==="lost")delete m.dungeons.preparation;
+      m.elapsed+=1000;
+      r.observe(pose,live,false);
+      assert.equal(!!c.goal.postureTrial.invalid,mode!=="still",mode);
+      assert.equal(pressed.length,mode==="still"?2:4,mode);
+      assert.equal(m.fatigue.target,144);
+    }
+  } finally {
+    if(original===undefined)delete globalThis.__hbSceneWasm;
+    else globalThis.__hbSceneWasm=original;
+  }
+});
+
 test("a recent incomplete kill task can rest after a withdrawal without losing its quota",()=>{
   for (const test of ["rest","done","pending","locked","quest","stale","dead","healthy","none","cooling"]) {
     const {c,memory:m,events}=fixture();

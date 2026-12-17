@@ -748,6 +748,14 @@ export function fieldFatigue(c) {
   return { observe, finish, clearing };
 }
 
+// Keep the preparation forecast and its posture request on the same
+// evidence from this character's own completed breaks.
+export function fasterStaminaRest(study) {
+  const fast=study?.lying, normal=study?.standing;
+  return fast?.n>=2 && normal?.n>=2 && fast.rate>1.2*normal.rate &&
+    Number.isFinite(fast.rate) && Number.isFinite(normal.rate) && normal.rate>0;
+}
+
 export function fieldRest(c) {
   const { host, combat } = c.bot;
   const posture = postureStudy(c);
@@ -756,17 +764,18 @@ export function fieldRest(c) {
   // chance to compare recovery rates. Require five seconds at the
   // same spot with the same identified, distant, weak neighbours
   // before trying a posture. The inner 48 m remains standing only.
-  function postureClear(pose,live,radius,eligible) {
+  function postureClear(pose,live,radius,eligible,passiveOnly) {
     const prior=perimeter;
     perimeter=undefined;
     const nearby=live.filter(p=>p.kind==="creature" && !(distance(pose,p)>radius));
     if (!nearby.length) return true;
-    if (!eligible || nearby.length>3) return false;
+    if (!eligible || nearby.length>(passiveOnly ? 2 : 3)) return false;
     const levels=c.research.creatureLevels, seen=new Map();
     let stable=prior && c.now>=prior.last && c.now-prior.last<=2000 &&
       distance(pose,prior.pose)<=2 && nearby.length===prior.seen.size;
     for (const p of nearby) {
       const metres=distance(pose,p), level=levels?.[p.wcid], range=awareness(p,levels);
+      if (passiveOnly && range!==0) return false;
       const cell=p.objCellId&65535;
       if (!(cell>=1 && cell<=64 && level>0 && level<.6*c.stats.level && range>=0 &&
           metres>Math.max(48,2*range) && Math.abs(p.z-pose.z)<8) || seen.has(p.guid)) return false;
@@ -854,10 +863,18 @@ export function fieldRest(c) {
     const radius=withdrawing && m.healthRestStudy?.lying?.n>=2 && c.pack?.()?.kitUses===0 ? 48:60;
     const scan=quiet && !lookout && (host.nearbyRangeM >= radius || host.nearbyRangeM === 0);
     if (!scan) perimeter=undefined;
-    const permitted=scan && postureClear(pose,live,radius,purpose===staminaKey && run &&
-      !run.dungeon && !run.supplier && !run.surface && !m.assignment && !m.pending &&
-      c.stats.level>=10 && hp>=.85*c.stats.vitals[1].max && (fraction<=.18 || resting) &&
-      c.pack?.()?.kitUses>=6);
+    const stocked=scan && purpose===staminaKey && run && !run.supplier && !m.assignment &&
+      !m.pending && c.stats.level>=10 && hp>=.85*c.stats.vitals[1].max && c.pack?.()?.kitUses>=6;
+    // A 20 s standing stop restored 12 points where lying inputs
+    // averaged 37. Permit that input during the actual preparation
+    // only with identified passive neighbours beyond the inner scan.
+    const prep=m.dungeons?.preparation;
+    const preparing=stocked && run.dungeon && !run.surface && prep?.start===run.start &&
+      prep?.until>c.now && run.start<=c.now && run.target>=.65*c.stats.vitals[3].max &&
+      fraction>=.15 && hp>=.9*c.stats.vitals[1].max && !c.health?.vitae &&
+      c.health?.pressure<=.55 && c.health.deficit<=3 && fasterStaminaRest(m.staminaStudy);
+    const field=stocked && !run.dungeon && !run.surface && (fraction<=.18 || resting);
+    const permitted=scan && postureClear(pose,live,radius,field || preparing,preparing);
     posture.observe(goal,permitted);
     lastHp = hp;
     if (reason !== purpose) quietSince = undefined;
