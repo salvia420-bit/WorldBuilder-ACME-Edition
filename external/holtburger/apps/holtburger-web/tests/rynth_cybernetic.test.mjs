@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { freshMemory, observe, progress, record, stage, utility } from "../rynth/cybernetic/memory.js";
-import { advancement, goals, route, sidestep, distance, shoppingDelay } from "../rynth/cybernetic/planner.js";
+import { advancement, goals, route, sidestep, indoorSidestep, distance, shoppingDelay } from "../rynth/cybernetic/planner.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
 import { installController } from "../rynth/cybernetic/controller.js";
 import { drive } from "../rynth/cybernetic/drive.js";
@@ -1100,6 +1100,35 @@ test("real Academy geometry uses negative local Y, a door, and a lateral recover
   assert.ok(a.y > pose.y && b.y < pose.y);
   assert.equal(route(graph, pose, { ...g, objCellId: door + 1 }), null);
   assert.equal(distance(pose, { ...pose, objCellId: 0x870201ad, x: pose.x - 192 }), 0);
+});
+
+test("stationary indoor retries replace only their own blocked waypoint, trying both sides then backing up",()=>{
+  const p={objCellId:0x028401bd,x:50.669,y:-31.787,z:-6};
+  const leg={lb:0x028401bc,x:53.28,y:-30.14,z:-6};
+  const door={lb:0x028401c1,x:55,y:-30,z:-6,passage:{guid:458}};
+  const route=[leg,door], back={...p,x:p.x-2};
+  for (const footsteps of [[],[back,p]]) {
+    const a=indoorSidestep(p,route,0,null,footsteps);
+    const b=indoorSidestep(p,a.legs,1,a,[p]);
+    const c=indoorSidestep(p,b.legs,2,b,[p]);
+    for (const trial of [a,b,c]) {
+      assert.deepEqual(trial.legs,[trial.hop,leg,door]);
+      assert.equal(trial.legs[2],door);
+    }
+    assert.ok(Math.hypot(a.hop.x-b.hop.x,a.hop.y-b.hop.y)>4.9);
+    assert.ok(c.hop.x<p.x);
+    if (footsteps.length) assert.equal(c.hop.x,back.x);
+    else assert.ok(c.hop.y<p.y);
+    // A real move, a newly calculated path or a different cell
+    // invalidates the replacement, even with the same coordinates.
+    for (const [here,legs] of [[{...p,x:p.x+1},a.legs],[p,[{...a.hop},leg,door]],
+      [{...p,objCellId:leg.lb},a.legs],[p,[a.hop,{...leg},door]]]) {
+      const fresh=indoorSidestep(here,legs,1,a,[here]);
+      assert.equal(fresh.count,1);
+      assert.deepEqual(fresh.legs.slice(1),legs);
+    }
+    assert.equal(indoorSidestep({...p,objCellId:0x02840001},route,0),undefined);
+  }
 });
 
 test("productive areas need two recent outdoor kills, absence, a dry spell and a safe return", () => {

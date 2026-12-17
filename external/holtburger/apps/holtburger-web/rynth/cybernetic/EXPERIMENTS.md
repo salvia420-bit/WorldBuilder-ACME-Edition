@@ -2007,3 +2007,19 @@ rate from the same preparation, with a clear scan, unchanged position,
 no losses or competing actions and a gap of at most 6.5 s. Keep the
 five-second safety check and 135 s overall cap. A fresh assessment
 must still choose the trip.
+
+### Preserve the original path during a blocked indoor step
+
+In the Abandoned Tumerok Site at 11:47, two different goals each
+tried three detours without moving in cell 01BD. Each third point
+matched the first. The next perpendicular was being computed against
+the failed correction, which also stayed on the route as a requirement.
+Across four journals, 25 of 377 indoor detours with no recorded nearby
+door repeated a point at the same stop within 20 s.
+
+Only replace a temporary step if both it and the next real leg still
+match by identity and movement is at most half a metre in the same
+cell. Try both sides of the original leg, then back up, preferring a
+recent position on the same floor. Keep the original three-attempt
+limit, approach and door legs. Test with the measured stop and record
+replacements for comparison with live crossings.

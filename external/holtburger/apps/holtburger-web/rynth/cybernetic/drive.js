@@ -6,7 +6,7 @@ import { senseDoors, doorOnPath, doorGraph, doorWalls, crossedDoor, approachDoor
   retryStep, frameDoor, frameExit, rememberPassage, streetCrossing, atThreshold, vendorFromDoor, portalFromDoor } from "./doors.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { portalSpaceActive } from "../portal_gate.js";
-import { distance, distanceToGoal, goals, shortScout, tile, route, hallBypass, sidestep, advancement, sealedFloor, stranded } from "./planner.js";
+import { distance, distanceToGoal, goals, shortScout, tile, route, hallBypass, sidestep, indoorSidestep, advancement, sealedFloor, stranded } from "./planner.js";
 import { record, progress } from "./memory.js";
 import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, reserveSlots, roomForKit, shopOrder, surplus, tradeRoom } from "./economy.js";
 import { transactions } from "./actions.js";
@@ -137,7 +137,7 @@ export function drive(c) {
     return [...(c.research.suppliers || []).filter(p=>distance(pose,p)<=460),
       ...(c.research.outdoorBuyers || []).filter(p=>distance(pose,p)<=240)];
   }
-  let walk, anchor, anchorAt, waitingDoor, closing;
+  let walk, anchor, anchorAt, waitingDoor, closing, roomStep;
   let positions = [];
   let backout;
   let hopProbe;
@@ -153,6 +153,7 @@ export function drive(c) {
     // away from the outdoor entrance and even past its next respawn.
     if (owns() && (router.state === "WALK" || router.state === "PORTAL")) router.cancel();
     walk = null;
+    roomStep = null;
     closing = null;
   }
   function start(legs) {
@@ -1312,18 +1313,21 @@ export function drive(c) {
       }
       const ramp = goal.dungeon && !attempt && !door && isEnvCellId(pose.objCellId) &&
         rampDetour(observed(buildings.get(region)?.graph),pose,remaining[0]);
-      const hop = ramp || preview || sidestep(pose, remaining[0], attempt);
+      roomStep=adaptive && !ramp && !preview && !door && !remaining[0].passage &&
+        indoorSidestep(pose,remaining,attempt,roomStep,positions);
+      const hop = ramp || preview || roomStep?.hop || sidestep(pose, remaining[0], attempt);
       if (adaptive && seaLeg(h.s,pose,hop)) return c.finish("blocked");
       const nearbyDoors = doors.filter(p => distance(p,pose) < 3).map(p =>
         [p.guid,p.x,p.y,p.z,p.mode,p.state]);
       emit("detour", { key: goal.key, pose, hop, preview: !!preview, ramp:ramp ? true : undefined,
+        replacedStep:roomStep?.count>1 ? roomStep.count-1 : undefined,
         ...(nearbyDoors.length && { nearbyDoors, matched: door?.guid, nextLeg: remaining[0] }) });
       goal.detour = d;
       if (study && goal.kind==="scout" && (goal.retreat || goal.conserve) && !isEnvCellId(pose.objCellId)) {
         const hp=c.stats.vitals[1];
         goal.escapeStep ??= {at:c.now,pose:{...pose},hp:hp.current,max:hp.max};
       }
-      start([hop, ...remaining]);
+      start(roomStep?.legs || [hop, ...remaining]);
     }
   }
 

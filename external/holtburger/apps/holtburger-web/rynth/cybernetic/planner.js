@@ -379,6 +379,30 @@ export function sidestep(pose, leg, attempt) {
     z: pose.z, arriveM: 1.4, timeoutMs: 3500 };
 }
 
+// A failed sidestep is a temporary waypoint. Taking another perpendicular
+// to it aimed back at the original obstruction, then at the first failed
+// step again. Only replace our own unwalked step at the same stop.
+export function indoorSidestep(pose,legs,attempt,prior,positions) {
+  if (!isEnvCellId(pose.objCellId) || !legs.length) return;
+  const replace=prior && prior.hop===legs[0] && prior.next===legs[1] &&
+    prior.pose.objCellId===pose.objCellId && distance(pose,prior.pose)<=.5;
+  const route=replace ? legs.slice(1) : legs;
+  const next=route[0], count=replace ? prior.count+1 : 1;
+  const back=replace ? prior.back : positions?.slice().reverse().find(p=>
+    p.objCellId===pose.objCellId && Math.abs(p.z-pose.z)<.3 &&
+    distance(pose,p)>=1.5 && distance(pose,p)<=3);
+  const hop=sidestep(pose,next,attempt);
+  if (count===3) {
+    // Try backing up after both sides fail. Prefer the last measured
+    // footprint on this floor. Keep the original route and its doors.
+    const dx=hop.x-pose.x,dy=hop.y-pose.y;
+    hop.x=back?.x ?? pose.x-.8*dy;
+    hop.y=back?.y ?? pose.y+.8*dx;
+    hop.arriveM=.75;
+  }
+  return {pose:{...pose},next,count,back,hop,legs:[hop,...route]};
+}
+
 export function shoppingDelay(memory) {
   let failed = 0, paid = 0;
   const attempts = [];
