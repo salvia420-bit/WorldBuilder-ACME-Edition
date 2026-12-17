@@ -11,7 +11,7 @@ import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, res
 import { transactions } from "./actions.js";
 import { canDeliver, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
 import { trace } from "./trail.js";
-import { passCamp } from "./awareness.js";
+import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
 import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand } from "./resupply.js";
 import { outfit, loreOrder } from "./outfit.js";
@@ -28,7 +28,7 @@ import { dungeonStudy } from "./dungeons.js";
 import { rampDetour } from "./rooms.js";
 import { laboratory } from "./experiment.js";
 import { abandonOnWithdrawal, blockedScout, clearingDanger, fieldRange, fieldStranded, observeRoaming, repeatedPull,
-  retreatOptions, roamOptions, newThreat, saferHeading, turnScout, tryHop, stalledWalk, stalledContact,
+  retreatOptions, roamOptions, newThreat, saferHeading, turnScout, tryHop, stalledWalk, stalledContact, recoveryContact,
   elevatedExit, elevatedStall } from "./roaming.js";
 import { fieldRoutes } from "./terrain.js";
 import { fieldStudy, observeGrounds, pursuingPeer, passingThrough, travelRange, sharedQuarry } from "./prospect.js";
@@ -314,7 +314,7 @@ export function drive(c) {
   // Clear the training room once the token is in the pack. Fighting every
   // replacement golem here previously starved the return trip indefinitely.
   let lootWindow = 0, priorKills = combat.kills, withdrawing = m.withdrawing === true;
-  let localScan, scanAfter = 0, divertAfter = 0;
+  let localScan, scanAfter = 0, divertAfter = 0, approachAfter = 0;
   const returning = () => !m.quests.earlyExit && ((!m.quests.central && (m.quests.training || items.some(i => i.wcid === 12709))) ||
     (m.quests.foreman && !m.quests.wasp && items.some(i => i.wcid === 13089)));
   // At the Sanamar doorway the outdoor scan acquired the same target
@@ -616,6 +616,13 @@ export function drive(c) {
           emit("field-divert",{ key:c.goal.key,wcid:risk.wcid,level:c.research.creatureLevels[risk.wcid],
             metres:distance(pose,risk) });
           c.finish("superseded");
+        } else if (!withdrawing && !conserving && c.now>=approachAfter && c.goal?.watch) {
+          const alert=newApproach(c,pose,live);
+          if (alert && passingThrough(c,pose)) {
+            approachAfter=c.now+20000;
+            emit("field-alert",alert);
+            c.finish("superseded");
+          }
         }
       }
       const ready = hp?.current >= hp?.max * .55 && !conserving && !study?.travelling && !dungeon?.active &&
@@ -624,14 +631,16 @@ export function drive(c) {
       const departing = m.roaming?.departing;
       observeRoaming(m, pose, ready, emit);
       if (lab && (localScan || c.now >= scanAfter)) {
-        const p = !combat.locked && !conserving && !withdrawing && !dungeon?.active && !study?.active &&
-          stalledContact(m,pose,c.goal,live,hp);
+        const available=!combat.locked && !conserving && !withdrawing && !dungeon?.active && !study?.active;
+        const recovery=available && !lab.onMission && recoveryContact(c,pose,live);
+        const p = recovery || available && stalledContact(m,pose,c.goal,live,hp);
         if (localScan) {
           if (!p || p.guid !== localScan.guid || localScan.until <= c.now) localScan = null;
         } else if (p?.guid) {
           localScan = { guid:p.guid, until:c.now + 6000 };
           scanAfter = c.now + 60000;
-          emit("field-scan",{ wcid:p.wcid, metres:distance(pose,p), stamina:c.stats.vitals[3]?.current });
+          emit("field-scan",{ wcid:p.wcid, metres:distance(pose,p), stamina:c.stats.vitals[3]?.current,
+            recovery:recovery ? true:undefined });
         } else scanAfter = c.now + 1000;
       }
       if (!departing && m.roaming?.departing && !m.pending &&
@@ -755,6 +764,8 @@ export function drive(c) {
       if (passing !== turned && g === turned[0]) c.goal.turned = true;
       if (withdrawing) c.goal.retreat = true;
       if (conserving) c.goal.conserve = true;
+      if (survey && inputs.outgrown && !withdrawing && !conserving && c.now>=approachAfter)
+        c.goal.watch=watchApproach(c,pose,live,c.goal);
       if ((seekXp || g.extended) && g.kind === "revisit") {
         c.goal.committed = true;
         c.goal.departure = { ...pose };

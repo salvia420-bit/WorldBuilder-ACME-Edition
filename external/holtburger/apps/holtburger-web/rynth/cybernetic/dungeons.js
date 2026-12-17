@@ -33,11 +33,18 @@ export function populationFit(site,level) {
   return { near, outgrown:level >= 10 && site.mean < .6 * level && near < 1/3 };
 }
 
-// The last four or more awards can contradict a fast XP rate. Require
-// the ACC ceiling to agree that this entire population is below band.
-// A mixed dungeon with harder rooms remains a candidate.
-function weakSample(site,level,mix) {
-  return level>=10 && site?.peak>0 && Math.max(site.peak,site.alternatePeak || 0)<.8*level &&
+// A higher wiki estimate increases risk. It cannot create a peer.
+// In the Burrow both Female Tusker variants are 15 in the world and
+// all 42 placements resolve to those variants. The wiki gives 20.
+function knownBelow(site,level,levels) {
+  return level>=10 && site?.peak>0 && site.peak<.8*level && site.n>=4 &&
+    site.population.every(p=>p.level>0 && p.level<=site.peak && levels?.[p.wcid]===p.level) &&
+    site.population.reduce((n,p)=>n+p.n,0)===site.n;
+}
+
+function weakSample(site,level,mix,levels) {
+  return level>=10 && site?.peak>0 && (Math.max(site.peak,site.alternatePeak || 0)<.8*level ||
+    knownBelow(site,level,levels)) &&
     mix?.known>=4 && mix.near===0;
 }
 
@@ -452,7 +459,15 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
     if (s.mean < Math.min(12,level * .35) || s.n < 4) { reject("population"); continue; }
     if (fit.outgrown) { reject("outgrown"); continue; }
     const trophy=trophyFor(c,s,items);
-    if (!health?.vitae && (!trophy || prior?.triedTrophy) && weakSample(s,level,prior?.encounters)) {
+    // A first real trophy objective or a recovery hunt can justify
+    // the detour. Never use a dangerous sub-level room for recovery.
+    const recovery=health?.vitae && !prior?.closeCall && !prior?.deaths &&
+      (!s.alternatePeak || prior?.entries && prior.encounters?.known>=4);
+    if (!recovery && (!trophy || prior?.triedTrophy) && knownBelow(s,level,research.creatureLevels)) {
+      reject("belowBand");
+      continue;
+    }
+    if (!health?.vitae && (!trophy || prior?.triedTrophy) && weakSample(s,level,prior?.encounters,research.creatureLevels)) {
       reject("weakReceipts");
       continue;
     }
@@ -663,7 +678,7 @@ export function dungeonStudy(c,field) {
     const relative = (comparisonRate - run.baseline) / Math.max(1000,run.baseline);
     // A shared obstacle on the way to the Hub says very little about
     // the inhabitants. Learn about that path independently of the hunt.
-    const weak=entered && weakSample(site,c.stats.level,run.encounters);
+    const weak=entered && weakSample(site,c.stats.level,run.encounters,c.research.creatureLevels);
     const reward = loss ? -1 : closeCall ? -.65 : !entered ? 0 : !productive ? -.7 : weak ? -.25 :
       Math.max(-.6,Math.min(controlled ? .15 : .6,relative));
     if (entered) {
@@ -1144,7 +1159,7 @@ export function dungeonStudy(c,field) {
       // controlled stamina stop is evidence about endurance, not a death.
       const kills = m.metrics.kills - run.entryKills;
       if (!bot.combat.locked && !c.health?.vitae && (!run.trophy || kills>=8 || ms>=180000) &&
-          weakSample(site,c.stats.level,run.encounters))
+          weakSample(site,c.stats.level,run.encounters,c.research.creatureLevels))
         return leave("below-level",pose);
       // A step up can pay for itself before the next pack. At the
       // first break in combat, bank a productive sample if the live

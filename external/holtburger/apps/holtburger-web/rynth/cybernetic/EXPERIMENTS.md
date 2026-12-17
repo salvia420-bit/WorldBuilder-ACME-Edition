@@ -1147,3 +1147,23 @@ award message and the change on the sheet.
 All four Jev checkpoints were on time in both windows. The 154 detailed
 reviews in the second cost $0.058968357. The pilot builds differed as
 changes were introduced and the last window predates the guard fix.
+
+### Mixed populations and the observation boundary, 17 December
+
+* At 05:21:02 the level-21 pilot died in Tusker Burrow after two
+  level-15 receipts, with seven creatures in contact at the start of
+  recall. The higher wiki level of 20 is relevant to risk. Both
+  world variants are level 15 and account for all 42 placements.
+  Keep such populations out of ordinary leveling choices. Check
+  the existing trophy and recovery exceptions separately.
+* The fourth pilot's 05:25:54 warning arrived with 43 stamina. Its
+  low-level melee lock continued to 05:26:07 with three stamina left.
+  The replay tests a release with multiple observed hits, sustained
+  stamina loss and another threat in range. Live release is unverified.
+* At 05:42:52 a level-21 pilot had a confirmed lock on its level-20
+  quarry at 2.74 m but no active hunt goal. The experiment closed as
+  empty. Ten seconds later the character earned 3,640 XP and at
+  05:43:43 earned another 3,640. Apply the 35-second observation
+  extension to an eligible close combat lock as well as an intentional
+  hunt. The recorded trip stays empty. Both receipts already count
+  in the interval's combat distribution.

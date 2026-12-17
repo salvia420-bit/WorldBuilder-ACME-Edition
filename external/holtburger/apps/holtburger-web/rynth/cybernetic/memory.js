@@ -36,7 +36,11 @@ export function observe(memory, stats, dt, emit) {
     }
     memory.creditAfter = memory.elapsed + 1500;
     progress(memory);
-    emit("xp", { gain, level: stats.level, total: stats.totalXp });
+    // The sheet can change before the NPC reply. Flag the timing
+    // without inferring which quest paid or whether a give succeeded.
+    const contact=memory.pending?.sent &&
+      ["talk","give","show","exchange"].includes(memory.pending.kind);
+    emit("xp", { gain, level: stats.level, total: stats.totalXp, ...(contact && {contact:true}) });
   }
   // ACE can publish a transient zero before its first full login snapshot.
   memory.lastXp = Math.max(memory.lastXp ?? 0, stats.totalXp);

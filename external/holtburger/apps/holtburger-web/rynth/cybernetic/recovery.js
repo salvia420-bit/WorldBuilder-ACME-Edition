@@ -34,9 +34,52 @@ function trackDamage(hold,pose,hp,now,gapMs=5000) {
 // planner, combat and recall gates to decide what to do next.
 export function fieldRelease(c) {
   const { bot, memory:m } = c, { host, kernel, combat, loot, unwedge } = bot;
-  let hold, after=0;
+  let hold, chase, after=0;
   return (pose,eligible,live) => {
     const hp=c.stats?.vitals?.[1], now=c.now, cell=pose?.objCellId & 0xffff;
+    // A tired character chased a level-eight scout for 44 seconds as
+    // a second group exhausted nine kit charges and all its stamina.
+    // Healing can resume the same lock. Retain the damage and time on
+    // that target across heals, but only release during actual combat.
+    const id=combat.locked, st=c.stats?.vitals?.[3];
+    if (!eligible || !id || !m.quests.earlyExit || cell<1 || cell>64 ||
+        pose.cellResolved===false || m.assignment || m.recoveringSince!=null ||
+        !(hp?.current>0 && st?.current>0 && st.max>0) || m.withdrawing || now<after) {
+      chase=undefined;
+    } else {
+      if (id!==chase?.id || now<chase.last || now-chase.last>5000 ||
+          chase.max!==hp.max || chase.kills!==combat.kills)
+        chase={id,at:now,max:hp.max,prev:hp.current,stamina:st.current,kills:combat.kills,damage:0,hits:0};
+      chase.last=now;
+      if (hp.current<chase.prev) {
+        chase.hits++;
+        chase.damage+=chase.prev-hp.current;
+        chase.hit=now;
+      }
+      chase.prev=hp.current;
+      const run=m.fatigue, elapsedMs=now-chase.at;
+      if (run?.early && !run.dungeon && !run.surface && !run.supplier &&
+          !run.released && elapsedMs>=18000 && chase.hits>=3 && now-chase.hit<=5000 &&
+          chase.damage>=.5*hp.max && hp.current<=.8*hp.max && st.current<=.35*st.max &&
+          chase.stamina-st.current>=.3*st.max && kernel.action==="Combat" &&
+          !m.pending && !c.killPending && !loot?.pendingItem && !loot?.reservePickup &&
+          !host.snap?.busy && !host.snap?.castBusy && !supplyBusy(c) && Array.isArray(live) &&
+          (host.nearbyRangeM>=18 || host.nearbyRangeM===0) &&
+          !live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) {
+        const foes=live.filter(p=>p.kind==="creature" && p.guid && (p.objCellId&65535)>0 &&
+          (p.objCellId&65535)<=64 && Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=15);
+        const levels=c.research?.creatureLevels, target=foes.find(p=>p.guid===id);
+        const extra=foes.some(p=>p.guid!==id && levels?.[p.wcid]>=.75*c.stats.level);
+        if (target && levels?.[target.wcid]>0 && levels[target.wcid]<.8*c.stats.level && extra &&
+            combat.yieldForRetreat?.(id)) {
+          run.released=true;
+          c.emit("field-release",{state:"Combat",elapsedMs,damage:chase.damage,hp:hp.current,
+            stamina:st.current,level:levels[target.wcid],hits:chase.hits});
+          after=now+30000;
+          chase=undefined;
+        }
+      }
+    }
     const opening=kernel.action==="Loot" && loot?.state==="OPEN" && loot.corpse &&
       m.fatigue && !m.fatigue.dungeon && !m.fatigue.supplier;
     const backing=kernel.action==="Unwedge" && unwedge?.state==="RETREAT" && !m.fatigue;

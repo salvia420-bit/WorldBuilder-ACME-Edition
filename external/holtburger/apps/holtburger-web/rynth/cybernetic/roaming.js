@@ -240,6 +240,38 @@ export function stalledContact(m,pose,goal,live,hp) {
   return only;
 }
 
+// After death the common level-eight residents fell below the travel
+// filter while the next tier was still unsafe. A long dry walk does
+// not restore vitae. Allow one nearby, familiar passive target with
+// a clear approach and leave travel, supplies and peer hunts alone.
+export function recoveryContact(c,pose,live) {
+  const {memory:m,stats,goal,bot,health,now}=c,level=stats.level;
+  if (!(health?.vitae?.multiplier>=.9499 && health.vitae.multiplier<1 && level>=10 &&
+        now-m.metrics.lastXpMs>=120000 && now>=m.danger?.until &&
+        stats.vitals[1].current>=.9*stats.vitals[1].max &&
+        stats.vitals[3].current>=.65*stats.vitals[3].max && c.pack()?.kitUses>=3 &&
+        bot.combat.underAttack?.()===false && (bot.host.nearbyRangeM>=32 || bot.host.nearbyRangeM===0)) ||
+      !m.quests.earlyExit || m.pending || m.assignment || m.recoveringSince!=null ||
+      m.withdrawing || m.fatigue || m.dungeons?.open || m.prospects?.open || m.research?.pair ||
+      m.roaming?.departing || m.burdenHold || m.exploreUntil>now ||
+      goal && (!scout(goal) || goal.avoidLevel || goal.escape || goal.journey || goal.dungeon) ||
+      !pose?.objCellId || (pose.objCellId&65535)>64 || pose.cellResolved===false) return;
+  const levels=c.research.creatureLevels;
+  let only;
+  for (const p of live) {
+    const d=distance(pose,p);
+    if (["door","portal","vendor"].includes(p.kind) && d<=12) return;
+    if (p.kind!=="creature" || d>32) continue;
+    if (awareness(p,levels)!==0 || levels[p.wcid]>=.6*level) return;
+    if (d>12) continue;
+    const row=m.yields?.[p.wcid];
+    if (only || !(levels[p.wcid]>=.5*level && row?.n>=3 && row.sum>0) ||
+        isEnvCellId(p.objCellId) || Math.abs(p.z-pose.z)>2) return;
+    only=p;
+  }
+  return only;
+}
+
 export function fieldStranded(m, pose, live, hp, underAttack) {
   // The refresh can confirm that a bystander 23 m down the slope is
   // still there. A healthy, unattacked traveller with a known way home

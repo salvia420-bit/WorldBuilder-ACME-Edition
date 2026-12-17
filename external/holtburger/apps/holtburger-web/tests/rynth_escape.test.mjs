@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { drive } from "../rynth/cybernetic/drive.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { fieldRelease, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
-import { blockedScout, turnScout } from "../rynth/cybernetic/roaming.js";
+import { blockedScout, turnScout, recoveryContact } from "../rynth/cybernetic/roaming.js";
 import { RynthLootLoop } from "../rynth/loot_loop.js";
+import { RynthCombatLoop } from "../rynth/combat_loop.js";
 import { UnwedgeReflex } from "../rynth/unwedge.js";
 
 const pose={objCellId:0xabcd0013,x:49,y:55,z:96.88,cellResolved:true};
@@ -83,6 +84,83 @@ test("a stalled corpse opening yields under fire while fatigue reserves kits for
   assert.deepEqual(events.filter(e=>e.type==="field-release"),
     [{type:"field-release",state:"OPEN",elapsedMs:6101,damage:17,hp:56}]);
   c.detach();
+});
+
+test("a long dry walk with vitae admits just one local passive recovery contact",()=>{
+  const {c,m,bot}=setup("Progression");
+  bot.combat.underAttack=()=>false;
+  c.stats.level=14;
+  c.stats.vitals[3].current=109;
+  c.pack=()=>({kitUses:10});
+  c.goal=goal;
+  m.danger={until:140000};
+  m.elapsed=200000;
+  m.metrics.lastXpMs=15000;
+  c.health={vitae:{multiplier:Math.fround(.95)}};
+  c.research.creatureLevels={19257:8,6:8};
+  m.yields={19257:{n:5,sum:5200}};
+  const p={...pose,x:58,wcid:19257,name:"Drudge Skulker",kind:"creature",guid:51};
+  const pick=(...others)=>recoveryContact(c,pose,[p,...others]);
+  assert.equal(pick(),p);
+  assert.equal(pick({...p,guid:52,x:70}),p);
+  for(const extra of [{guid:52},{kind:"door"},{kind:"portal"},{x:79,wcid:6,name:"Banderling Scout"}])
+    assert.equal(pick({...p,...extra}),undefined);
+  for(const [o,key,value] of [[c.health,"vitae",null],[m.metrics,"lastXpMs",81000],
+      [p,"x",62],[p,"name","Reedshark"],[c,"goal",{...goal,journey:true}],
+      [c.stats.vitals[1],"current",63],[m,"pending",{}],[m,"assignment",{}],[m,"fatigue",{}],
+      [c.stats.vitals[3],"current",70],[m.yields[19257],"n",2],[bot.combat,"underAttack",()=>true]]) {
+    const saved=o[key]; o[key]=value;
+    assert.equal(pick(),undefined,key); o[key]=saved;
+  }
+});
+
+test("a draining low-tier melee chase can yield once to a field retreat before exhaustion",()=>{
+  for (const change of ["clear","almost","dead","predicted","cast","supply","loot","portal","alone",
+      "single","slow","gap","swap","kill","fresh","peer","indoor","high","pending","busy","other","travel","repeat"]) {
+    const {c,m,bot,host,hp,events,calls,supplies}=setup("Combat");
+    host.TryGetTargetHealthFraction=()=>change==="almost"?.17:change==="dead"?0:.55;
+    host.CancelAttack=()=>calls.push("cancel");
+    host.StopStick=()=>calls.push("release");
+    host.IsPortalSpaceActive=()=>change==="portal";
+    const combat=bot.combat=new RynthCombatLoop(host,{log(){}});
+    Object.assign(combat,{locked:41,state:"ATTACK",mode:change==="cast"?8:2,predictedKill:change==="predicted",
+      _engage:{target:41},_stuckTo:41});
+    const release=fieldRelease(c), st=c.stats.vitals[3];
+    c.research.creatureLevels={6:change==="peer"?13:8,221:15};
+    const foe={...pose,x:51,kind:"creature",guid:41,wcid:6};
+    const live=change==="alone"?[foe]:[foe,{...foe,guid:42,wcid:221}];
+    for (const [at,current,energy] of [[0,72,102],[4000,38,96],[8000,70,86],[12000,49,65],
+        [16000,62,53],[20000,38,35]]) {
+      m.elapsed=at+(change==="gap"&&at>=16000?10000:0);
+      hp.current=change==="single"&&at<20000?73:current;
+      st.current=change==="slow"?energy*.4:energy;
+      if (at===20000) {
+        m.fatigue={start:at,before:energy,early:change!=="fresh",released:change==="repeat"};
+        if (change==="supply") supplies.status=()=>({inFlight:true});
+        if (change==="loot") bot.loot.pendingItem=1;
+        if (change==="pending") m.pending={kind:"raise"};
+        if (change==="high") hp.current=72;
+        if (change==="busy") host.snap.busy=true;
+        if (change==="other") bot.kernel.action="Supplies";
+        if (change==="kill") combat.kills++;
+        if (change==="swap") combat.locked=42;
+      }
+      const walking={...pose,x:pose.x+at/2500};
+      if (change==="indoor") walking.objCellId=0xabcd0100;
+      release(walking,change!=="travel",live);
+    }
+    const ok=change==="clear";
+    assert.equal(events.length,ok?1:0,change);
+    assert.equal(!combat.locked,ok,change);
+    assert.deepEqual(calls,ok?["cancel","release"]:[],change);
+    assert.equal(combat.unreachable.size,0);
+    if (ok) {
+      assert.equal(events[0].state,"Combat");
+      assert.equal(events[0].hits,3);
+      assert.equal(events[0].damage,79);
+      assert.ok(m.fatigue.released);
+    }
+  }
 });
 
 test("a blocked scout releases a stationary breadcrumb retreat while preserving both recall clocks",()=>{

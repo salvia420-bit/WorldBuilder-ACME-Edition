@@ -146,6 +146,26 @@ class EvidenceTest(unittest.TestCase):
         for value in ("secretName", "privateTarget", "10850"):
             self.assertNotIn(value, json.dumps(state))
 
+    def test_during_contact_and_recovery_evidence_keeps_the_peer_count_independent(self):
+        self.sample(5000)
+        self.add(4100, "health-review", vitae=dict(multiplier=.95, deathLevel=14, nextXp=434, remainingXp=6975))
+        self.add(4000, "xp", gain=156000, contact=True)
+        self.add(3000, "field-scan", recovery=True, wcid=19257, metres=9, stamina=105)
+        self.add(2500, "field-release", state="Combat", hits=5, level=8, damage=74, stamina=31)
+        self.add(1700, "field-alert", seen=1, remaining=30, before=23, after=2, elapsedMs=3000)
+        self.add(1400, "journey-contact", level=20, target=20, remaining=86, elapsedMs=90000)
+        state = self.state()
+        self.assertEqual(state["contactXp"], 156000)
+        self.assertEqual(state["xp"], 156000)
+        self.assertEqual(state["near"], 0)
+        self.assertEqual(state["health"]["vitae"]["nextXp"], 434)
+        details = {e["event"]: e for e in state["recentEvents"]}
+        self.assertTrue(details["field-scan"]["recovery"])
+        self.assertNotIn("wcid", details["field-scan"])
+        self.assertEqual(details["field-release"]["state"], "Combat")
+        self.assertEqual(details["field-alert"]["seen"], 1)
+        self.assertEqual(details["journey-contact"]["elapsedMs"], 90000)
+
     def test_windows_are_disjoint_and_cumulative_counters_reset_on_session(self):
         self.sample(310000)
         self.add(305000, "activity", kills=40)

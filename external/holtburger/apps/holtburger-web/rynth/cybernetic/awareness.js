@@ -17,9 +17,11 @@ const profiles=new Map([
   [20,["Auroch Bull",9,64,22]],
   [178,["Brown Armoredillo",8,0,22]],
   [179,["Spikey Armoredillo",8,0,22]],
+  [180,["Sandy Armoredillo",20,0,22]],
   [181,["Auroch Cow",9,64,22]],
   [182,["Auroch Yearling",4,64,22]],
   [192,["Drudge Prowler",8,0,12]],
+  [193,["Drudge Slinker",8,0,10]],
   [209,["Mite Squib",15,0,18]],
   [211,["Mudlurk Mosswart",15,0,24]],
   [215,["Blue Phyntos Wasp",8,0,10]],
@@ -30,15 +32,22 @@ const profiles=new Map([
   [233,["Tumerok Warrior",30,0,15]],
   [236,["Female Tusker",15,0,24]],
   [937,["Banderling Guard",15,0,22]],
+  [939,["Young Banderling",8,0,20]],
   [940,["Drudge Sneaker",8,0,10]],
   [944,["Mite Digger",8,0,16]],
+  [945,["Mite Sentry",15,0,16]],
   [946,["Mite Squire",20,0,18]],
+  [947,["Barker Mosswart",15,0,18]],
   [948,["Mosswart Feeder",8,0,25]],
   [1612,["Azure Gromnie",15,0,23]],
   [1614,["Jade Gromnie",15,0,24]],
+  [1615,["Ash Gromnie",30,0,25]],
   [1625,["Mountain Rat",20,0,25]],
   [1631,["Drudge Servant",15,0,17]],
   [1632,["Drudge Slave",15,0,18]],
+  [1668,["Banderling Breeder",15,0,22]],
+  [1759,["Skeleton",8,0,24]],
+  [1988,["Dark Wisp",20,0,25]],
   [2564,["Freshwater Armoredillo",30,0,22]],
   [2566,["Black Rabbit",4,64,8]],
   [2612,["Outcast Monouga",8,0,17]],
@@ -46,10 +55,16 @@ const profiles=new Map([
   [4109,["Carrion Shreth",8,0,8]],
   [4110,["Blood Shreth",8,0,8]],
   [4111,["Hunter Shreth",15,0,10]],
+  [6382,["Static",8,64,15]],
   [7087,["Banderling Ogre",20,0,22]],
   [7332,["Banderling Blade",20,0,22]],
   [7989,["Scavenger Ursuin",8,0,24]],
   [7990,["Field Ursuin",8,0,24]],
+  [8010,["Broken Fragment",20,0,12]],
+  [8427,["Mosswart Fanatic",30,0,24]],
+  [8428,["Mosswart Idolator",30,0,24]],
+  [8466,["Idol",30,0,25]],
+  [11537,["Virtuous Doll",15,0,16]],
   [19256,["Young Banderling",8,64,20]],
   [19257,["Drudge Skulker",8,64,10]],
   [19258,["Drudge Slinker",8,64,10]],
@@ -60,6 +75,7 @@ const profiles=new Map([
   [19263,["Gnawer Shreth",8,64,8]],
   [24937,["Chicken",4,64,10]],
   [24938,["Olthoi Nettler",20,0,28]],
+  [24943,["Gotrok Obeloth",30,0,16]],
   [28677,["Thrungus",8,0,12]],
   [29298,["Morel Thrungus",8,0,12]],
   [33804,["Small Fledgling Mukkir",30,0,17]],
@@ -102,7 +118,7 @@ export function weakContacts(c,pose,live,includeUnknown=false) {
     if (alert===0 || alert==null && !includeUnknown) continue;
     const [a,b]=xy(p);
     if (Math.hypot(a-x,b-y)<85)
-      rows.set(p.guid,{dx:a-x,dy:b-y,radius:alert==null ? 16:alert+4});
+      rows.set(p.guid,{guid:p.guid,dx:a-x,dy:b-y,radius:alert==null ? 16:alert+4});
   }
   return [...rows.values()];
 }
@@ -118,6 +134,41 @@ export function exposure(here,point,rows) {
     total+=Math.max(0,r.radius-Math.hypot(r.dx-t*dx,r.dy-t*dy));
   }
   return Math.min(38,total*1.5);
+}
+
+// A creature beyond the loaded cell can appear midway through an
+// apparently clear walk. Reopen the normal route comparison only
+// when a fresh, identified threat would cross this exact approach.
+// The diagonal is a test of clearance. Never dispatch it directly.
+export function watchApproach(c,pose,live,goal) {
+  if (goal.kind!=="scout" || !(goal.distance>=24 && goal.distance<=54) ||
+      goal.dungeon || goal.quest || goal.investigation || goal.search || goal.nest ||
+      goal.retreat || goal.conserve || goal.escape || goal.avoidLevel || goal.diverted ||
+      c.memory.prospects?.open?.arrived!=null || c.memory.exploreUntil>c.now) return;
+  return {from:xy(pose),seen:new Set(weakContacts(c,pose,live).map(p=>p.guid)),after:c.now+1000};
+}
+
+export function newApproach(c,pose,live) {
+  const g=c.goal, watch=g?.watch;
+  if (!watch || c.now<watch.after || c.now-g.start>10000 || g.avoidLevel || g.escape ||
+      g.kind!=="scout" || g.conserve || g.retreat || c.bot.router?.state!=="WALK" ||
+      c.bot.combat.locked || c.memory.pending || c.memory.prospects?.open?.arrived!=null ||
+      pose.cellResolved===false || (pose.objCellId&65535)>64) return;
+  watch.after=c.now+400;
+  const here=xy(pose),end=xy(g),[x,y]=here,dx=end[0]-x,dy=end[1]-y;
+  const d=Math.hypot(dx,dy);
+  if (!(d>=18 && d<=52 && Math.hypot(watch.from[0]-x,watch.from[1]-y)>=4) ||
+      c.bot.combat.underAttack?.()!==false) return;
+  const rows=weakContacts(c,pose,live);
+  const fresh=rows.filter(p=>!watch.seen.has(p.guid) &&
+    Math.hypot(p.dx,p.dy)>p.radius-1 && exposure(here,end,[p])>=12);
+  if (!fresh.length) return;
+  const before=exposure(here,end,rows);
+  for (const sign of [-1,1]) {
+    const alt=[x+(dx+sign*dy)*Math.SQRT1_2,y+(dy-sign*dx)*Math.SQRT1_2];
+    const after=exposure(here,alt,rows);
+    if (after<=before-10) return {seen:fresh.length,remaining:d,before,after,elapsedMs:c.now-g.start};
+  }
 }
 
 // Adjust an ordinary scout by at most one diagonal. Preserve terrain,

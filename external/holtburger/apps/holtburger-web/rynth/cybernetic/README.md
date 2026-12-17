@@ -265,8 +265,12 @@ Health ranks. Base Stamina is Endurance plus trained Stamina ranks. A
 temporary reduction in effective maximum health does not create missing
 ranks. If the client reports an active Vitae multiplier and the ACC
 effect, recovery and indicator claims agree, `health-review.vitae`
-shows the multiplier and estimated reduced maxima. A shortfall alone
-cannot identify the effect. While affected, the character favours easier
+shows the multiplier and estimated reduced maxima. If the server also
+supplies DeathLevel and VitaeCpPool, the review includes the estimated
+XP to the next point and the balance to clear the entire penalty.
+The estimate uses ACE's rounding for each point. Only a change to the
+active enchantment establishes recovery. A shortfall alone cannot
+identify the effect. While affected, the character favours easier
 destinations and defers previously dangerous trips. ACC supplies the
 costs and formulas. The initial training budgets
 are hypotheses of 10–18% for Health and 7–14% for Stamina, applied to the
@@ -394,12 +398,34 @@ limit the upper end. These are policy estimates.
 The journal distinguishes `matched` at the proposed difficulty from
 `near` at the character's level. A level-25 character can recover
 vitae from level-15 encounters without improving the second count.
-No qualifying encounter in the first 90 seconds ends the probe. After
+No qualifying encounter in the first 90 seconds ends the probe. A
+live hunt in progress or a close, observed peer combat lock at the
+site can keep the observation open up to 125 seconds. A
+`journey-contact` by itself earns no credit. After
 three intermediate matches, a viable new peer group can end it early
 for a fresh choice. The cooldown on intermediate trips leaves that
 choice available. A healthy return from a site with at least two peers
 can justify another look in 15 minutes. A single fatigue break on the
 way to a peer group is included in the elapsed time.
+
+An XP change with a sent NPC interaction outstanding can include a
+one-off reward. The journal includes `contactXp` in total XP but
+omits it from the recent baseline, the field rate used to compare
+routes and the evidence for tying a return portal. This time overlap
+alone does not identify a payout. In a journey result, `rate` uses
+the whole increase on the sheet and `comparisonRate` excludes the
+overlap. A higher wiki level can raise the risk estimate for a
+dungeon but cannot put peers in an entirely lower-level world
+population. Check `excluded.belowBand` in the dungeon review.
+
+On a clear walk through outgrown terrain, `field-alert` records a
+newly visible creature that prompts a fresh route comparison. An
+alert alone establishes neither a successful detour nor a fight.
+`chasesReleased` records the end of a draining melee chase with
+another nearby threat and an active stamina warning. While recovering
+from death, two minutes without XP can allow a short scan for one
+familiar passive creature. The pilot still needs health, stamina,
+healing charges, an unoccupied route and no suitable live peer.
 
 An earlier personal landing near a dungeon entrance can also support
 a separate outdoor trip via the Facility Hub. The planner checks the

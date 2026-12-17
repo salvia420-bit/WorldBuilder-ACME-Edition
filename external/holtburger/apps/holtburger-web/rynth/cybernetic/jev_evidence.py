@@ -21,7 +21,7 @@ _REASONS = ("measured sampled no-match fatigue interrupted left withdrawal reass
             "recovered timeout escaped resupply active lost-implement trophy below-level peer-reserve")
 _FAMILIES = ("Blood Drinker", "Defender", "Heart Seeker", "Swift Killer")
 _ROLES = "survival equipment resources mobility exploration progression"
-_EXCLUSIONS = ("unavailable admission productiveField peak supplies population outgrown weakReceipts "
+_EXCLUSIONS = ("unavailable admission productiveField peak supplies population outgrown belowBand weakReceipts "
                "cooldown entryCrowd risk return reserve score")
 _ACTION_STATES = "Combat Loot Supplies Unwedge Idle Progression Advancement Buffing ReadScrolls"
 _FACTS = dict(difficulty="Starter Low Medium Hard Elite Legendary", behavior="Melee Caster Mixed")
@@ -34,9 +34,9 @@ _COUNT_ONLY = """
     field-hop-end retreat-stall repeated-pull journey-rest journey-resume journey-defer-shop
     loot-limit load-hold kit-exhausted kit-reserve rest-probe magic-fallback magic-cancel
     approach-step supply-return portal-reposition fixture-detour field-release field-rescue
-    field-detour journey-detour field-divert continue-errand journey-contract
-    surface-exit contract-completed contract-accepted contract-wait
-    interior-contact interior-reserve interior-release
+    field-detour journey-detour field-divert continue-errand journey-contract field-alert
+    surface-exit contract-completed contract-accepted contract-wait journey-contact
+    interior-contact interior-reserve interior-release field-scan
 """.split()
 _EVENTS = set(_COUNT_ONLY + """
     session disconnect arrival death respawn sample activity xp combat-yield field-lock habitat
@@ -189,7 +189,7 @@ def _health(e):
     for key, fields in (("enduranceReview", "expected max rank target deficit fatigue"),
                         ("healing", "skill missing peace combat topOffBelow"),
                         ("load", "percent strength modifier ranksToTravel"),
-                        ("vitae", "multiplier health stamina")):
+                        ("vitae", "multiplier health stamina deathLevel nextXp remainingXp")):
         detail = _select(_obj(e.get(key)), fields)
         if detail:
             result[key] = detail
@@ -306,7 +306,8 @@ def _summary(count):
         if count[key]:
             result[key] = {"directAwards": count[key], "near": count[key + "Near"],
                            "matched": count[key + "Matched"], "directXp": count[key + "Xp"]}
-    for key in ("minHp", "minStamina", "maxDrop", "startLevel", "endLevel", "startKitUses", "endKitUses"):
+    for key in ("minHp", "minStamina", "maxDrop", "startLevel", "endLevel", "startKitUses", "endKitUses",
+                "contactXp"):
         if key in count:
             result[key] = count[key]
     return result
@@ -410,16 +411,21 @@ def _detail(kind, e):
         return _select(e, "stalledMs damage hp stamina lost kitUses", "blocked kitless interior", reason=_REASONS+" health")
     if kind in ("interior-contact", "interior-reserve"):
         return _select(e, "residents level hp stamina kitUses elapsedMs", "combat", reason=_REASONS+" health")
-    if kind in ("field-detour", "journey-detour"):
-        return _select(e, "seen before after remaining added")
+    if kind in ("field-detour", "journey-detour", "field-alert"):
+        return _select(e, "seen before after remaining added elapsedMs")
     if kind == "journey-contract":
         return _select(e, "target remaining quota")
+    if kind == "journey-contact":
+        return _select(e, "level target elapsedMs remaining")
     if kind == "surface-exit":
         return _select(e, "metres", reason=_REASONS)
+    if kind == "field-scan":
+        return _select(e, "metres stamina", "recovery")
     if kind == "contract-completed":
         return _select(e, "gain")
     if kind == "field-release":
-        return _select(e, "elapsedMs damage hp", "kitless", state="OPEN RETREAT APPROACH") or None
+        return _select(e, "elapsedMs damage hp stamina level hits", "kitless",
+                       state="OPEN RETREAT APPROACH Combat") or None
     if kind in ("journey-arrival", "journey-rest", "journey-resume"):
         return _select(e, "duration remaining restMs")
     if kind == "departure-result":
@@ -599,6 +605,8 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
             if gain := _positive(e.get("gain")):
                 for c in counters:
                     c["xp"] += gain
+                    if e.get("contact") is True:
+                        c["contactXp"] += gain
                 last_xp = at
             continue
         elif kind == "health-review":
@@ -691,7 +699,7 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
                 events["missedEntries"] += 1
         elif kind == "journey-result":
             trip = {"ageSec": age, **_select(e, "target near matched duration travelMs transferMs restMs "
-                    "combatMs prepMs remaining xp fieldXp rate previousRate fromLevel awayMs", "better "
+                    "combatMs prepMs remaining xp fieldXp rate previousRate comparisonRate contactXp fromLevel awayMs", "better "
                     "challenge retry viaHub", reason=_REASONS)}
             history["fieldTrips"].append(trip)
             if "fieldXp" in trip:

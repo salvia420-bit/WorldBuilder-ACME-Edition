@@ -1069,6 +1069,23 @@ export class RynthCombatLoop {
     this.state = "ACQUIRE";
   }
 
+  /** Hand an active melee chase back to a retreating controller.
+   *  Preserve a pending kill for the next combat tick. Unlike a
+   *  no-contact verdict, a retreat says nothing about reachability. */
+  yieldForRetreat(target) {
+    if (!target || this.locked !== target || this.mode !== 2 || this.predictedKill ||
+        this.state !== "ATTACK" && this.state !== "ENGAGE" ||
+        this._deathSeen(target, Date.now()) || this._portalSpace()) return false;
+    const remaining = this._hfOf(target);
+    if (remaining != null && remaining <= .2) return false;
+    this.disengage();
+    this._dropLock("retreat");
+    this._watch = null;
+    this._nbCtx = null;
+    this.invalidateScan();
+    return true;
+  }
+
   /** Kernel/bot exit hook: stop driving the body for this lock (stick +
    *  live attack loop). The lock itself is kept so a restarted kernel
    *  re-evaluates the same target; `cancelAttack:false` leaves ACE's swing

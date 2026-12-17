@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectEvidence, relationships } from "../rynth/cybernetic/knowledge.mjs";
 import { missions, solve } from "../rynth/cybernetic/planning.js";
-import { freshMemory } from "../rynth/cybernetic/memory.js";
-import { awareness, exposure, weakContacts, passCamp, passiveLevels } from "../rynth/cybernetic/awareness.js";
+import { freshMemory, observe as observeMemory } from "../rynth/cybernetic/memory.js";
+import { awareness, exposure, weakContacts, passCamp, passiveLevels, watchApproach, newApproach } from "../rynth/cybernetic/awareness.js";
 import { needs, context, newResearch, learn, laboratory } from "../rynth/cybernetic/experiment.js";
 import { development, unlock } from "../rynth/cybernetic/development.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
@@ -362,6 +362,36 @@ test("the confirmed 24 m Jade Gromnie range makes a previously unseen approach w
   }
 });
 
+test("only a newly visible weak threat can reopen a clear walking leg",()=>{
+  const start={...pose,x:58}, here={...start,x:67};
+  const g={...start,kind:"scout",start:0,x:106,distance:48,journey:"road"};
+  const c={now:0,goal:g,stats:{level:27},research:{creatureLevels:{193:8,6:8,19257:8,33804:30}},
+    bot:{combat:{underAttack:()=>false},router:{state:"WALK"}},memory:{}};
+  const mob={...start,x:95,kind:"creature",guid:91,wcid:193,name:"Drudge Slinker"};
+  const seen={...mob,guid:92};
+  g.watch=watchApproach(c,start,[seen],g);
+  assert.ok(g.watch);
+  assert.equal(watchApproach(c,start,[],{...g,retreat:true}),undefined);
+  assert.equal(newApproach(c,here,[mob]),undefined);
+  function check(row,position=here) {
+    c.now+=1200;
+    return newApproach(c,position,[row]);
+  }
+  assert.equal(check(seen),undefined);
+  assert.equal(check({...mob,x:75}),undefined);
+  assert.equal(check({...mob,x:38}),undefined);
+  assert.equal(check({...mob,wcid:19257}),undefined);
+  assert.equal(check({...mob,wcid:33804}),undefined);
+  c.bot.combat.locked=91;
+  assert.equal(check(mob),undefined);
+  delete c.bot.combat.locked;
+  assert.equal(check(mob,start),undefined);
+  const ack=check(mob);
+  assert.equal(ack.seen,1);
+  assert.ok(ack.before>=12 && ack.after===0);
+  assert.equal(check(mob),undefined);
+});
+
 test("outgrown passive creatures do not trigger a voluntary contact, including after a long walk",()=>{
   const m=freshMemory(1);
   m.quests.earlyExit=true;
@@ -581,6 +611,44 @@ test("a good income on low tiers motivates a new area, with no credit for merely
   for (let i=0;i<12;i++)
     evidence(s,"combat-yield",{gain:1200,at:m.elapsed,pose:target,wcid:44});
   assert.equal(encounterReview(c).low,false);
+});
+
+test("a lock between goals can finish a peer encounter at the sample boundary without inventing a receipt",()=>{
+  for (const change of ["paid","expired","lost","lower","other","far","low-health","floor","pending"]) {
+    const {c,m,s,target,options,events,study}=rangeFixture();
+    c.stats.level=21;
+    c.research={creatureLevels:{8:8,44:20},regional:[]};
+    c.pack=()=>({kits:1,kitUses:6});
+    c.bot={combat:{locked:0}};
+    assert.ok(study.steer(options,pose)[0].journey);
+    m.elapsed+=90000;
+    study.observe(target);
+    const p={...target,guid:3,kind:"creature",wcid:44,x:target.x+3};
+    if (change==="lower") p.wcid=8;
+    if (change==="far") p.x+=25;
+    if (change==="floor") p.z+=4;
+    if (change==="low-health") c.stats.vitals[1].current=30;
+    if (change==="pending") m.pending={kind:"talk"};
+    c.bot.combat.locked=change==="other"?4:3;
+    m.elapsed+=90000;
+    study.observe(target,[p]);
+    if (["paid","expired","lost"].includes(change)) {
+      assert.ok(study.active);
+      assert.equal(s.open.near,0);
+      assert.equal(events.at(-1).type,"journey-contact");
+      m.elapsed+=change==="expired"?35000:10000;
+      if (change==="paid") evidence(s,"combat-yield",{at:m.elapsed,gain:3640,wcid:44,pose:target});
+      if (change!=="expired") c.bot.combat.locked=0;
+      study.observe(target,[p]);
+      if (change==="paid") {
+        assert.ok(study.active);
+        assert.equal(s.open.near,1);
+        continue;
+      }
+    }
+    assert.equal(events.at(-1).reason,"no-match",change);
+    assert.equal(events.at(-1).near,0,change);
+  }
 });
 
 test("a live peer survives a replan mid-approach only during a bounded productive walk", () => {
@@ -1079,6 +1147,35 @@ test("a journey uses local legs, releases at arrival and charges travel against 
   assert.equal(result.better,false);
   assert.equal(study.active,false);
   assert.equal(study.steer(options,pose),options);
+});
+
+test("NPC contact XP stays on the sheet and out of both sides of the field comparison",()=>{
+  const { m,s,study,target,options,events }=rangeFixture();
+  m.lastXp=m.initialXp=0;
+  const award=(gain,pending)=>{
+    m.pending=pending;
+    observeMemory(m,{level:20,totalXp:m.lastXp+gain},100,(type,row)=>
+      evidence(s,type,{...row,at:m.elapsed}));
+    m.pending=null;
+  };
+  award(156000,{kind:"talk",sent:true});
+  assert.equal(destination(s,pose,m.elapsed).rate,1000);
+  assert.ok(study.steer(options,pose)[0].journey);
+  m.elapsed+=90000;
+  study.observe(target);
+  award(750000,{kind:"give",sent:true});
+  award(1400,{kind:"talk",sent:false});
+  award(1200,{kind:"raise",sent:true});
+  award(700,null);
+  m.elapsed+=300000;
+  study.observe(target);
+  const result=events.at(-1);
+  assert.equal(m.metrics.xp,909300);
+  assert.equal(result.xp,753300);
+  assert.equal(result.fieldXp,3300);
+  assert.equal(result.contactXp,750000);
+  assert.ok(result.rate>result.previousRate && result.comparisonRate<result.previousRate);
+  assert.equal(result.better,false);
 });
 
 test("a late departure finishes the full comparison without steering or crediting out-of-area XP to the site", () => {

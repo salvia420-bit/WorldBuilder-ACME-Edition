@@ -9,7 +9,7 @@ import { dungeonChoices, dungeonStudy, indoorReceipt, populationFit } from "../r
 import { surfaceGuide, nearbyExit, exitArrival } from "../rynth/cybernetic/surface.js";
 import { networkGuide } from "../rynth/cybernetic/network.mjs";
 import { gateContact, portalRefusal } from "../rynth/cybernetic/access.js";
-import { healthAssessment, readiness, loadAssessment, staminaBreak } from "../rynth/cybernetic/readiness.js";
+import { healthAssessment, readiness, loadAssessment, staminaBreak, vitaeCost } from "../rynth/cybernetic/readiness.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
 import { freshMemory, record } from "../rynth/cybernetic/memory.js";
 import { approachDoor, senseDoors, examineDoor, passageBearing, crossedDoor, retryStep, doorGraph,
@@ -288,10 +288,17 @@ test("each review reads only the requested level and can respond to a stamina dr
     const before = c.health;
     assert.equal(before.vitae,undefined);
     c.bot.host.TryGetVitae = () => .95;
+    c.bot.host.GetPlayerId=()=>101;
+    c.bot.host.TryGetObjectIntProperty=(id,k)=>id===101 ? ({129:1000,139:14})[k]:undefined;
     c.stats.vitals[1].max = 106;
     c.stats.vitals[3].max = 157;
     survey.observe();
     assert.deepEqual(c.health.vitae,{multiplier:.95,health:106,stamina:157});
+    assert.deepEqual(events.at(-1).vitae,{multiplier:.95,health:106,stamina:157,
+      deathLevel:14,nextXp:434,remainingXp:6975});
+    assert.deepEqual(vitaeCost(Math.fround(.95),30,0),{deathLevel:30,nextXp:9551,remainingXp:53113});
+    for(const args of [[.95,14,1434],[.95,0,0],[.945,14,0],[.95,14],[1,14,0],[.95,14,-1]])
+      assert.equal(vitaeCost(...args),undefined);
     assert.equal(c.health.expected,112);
     assert.equal(c.health.targetRank,before.targetRank);
     assert.equal(c.health.deficit,before.deficit);
@@ -1259,7 +1266,7 @@ test("a gap between dungeon tiers needs personal receipts, a safe build and room
   c.research.creatureLevels = {53:30,54:20,55:30,56:20};
   m.yields = {53:{n:2,sum:10000},54:{n:8,sum:30000}};
   const pick = () => dungeonChoices(c,pose,items)[0];
-  assert.equal(pick().lb,40);
+  assert.equal(pick(),undefined);
   m.yields[53].n = 3;
   const best = pick();
   assert.equal(best.lb,site.lb);
@@ -1283,6 +1290,9 @@ test("a gap between dungeon tiers needs personal receipts, a safe build and room
     o[k]=old;
   }
   m.dungeons.sites[site.lb]={deaths:1,reason:"death"};
+  assert.equal(pick(),undefined);
+  // Accept a fallback in band even when the upper tier is unsafe.
+  easier.mean=easier.peak=easier.population[0].level=c.research.creatureLevels[56]=23;
   assert.equal(pick().lb,40);
 });
 
@@ -2658,6 +2668,35 @@ test("placement counts distinguish an outgrown dungeon from a group near the cur
   d.consider(pose,items);
   assert.equal(d.active,false);
   assert.deepEqual(dungeonChoices(c,pose,items),[]);
+});
+
+test("a higher wiki level affects safety but cannot add peers to a known below-band population",()=>{
+  const {c,m}=fixture();
+  const burrow={...site,peak:15,alternatePeak:20,n:42,population:[
+    {wcid:236,level:15,n:37},{wcid:22589,level:15,n:5}]};
+  c.research.dungeons.sites=[burrow];
+  c.research.creatureLevels={236:15,22589:15};
+  c.stats.level=m.level=21;
+  const choices=()=>dungeonChoices(c,pose,items);
+  assert.equal(choices().length,0);
+  c.health={vitae:{multiplier:.99},pressure:0,deficit:0};
+  assert.equal(choices().length,0);
+  m.dungeons.sites[site.lb]={entries:1,encounters:{known:4,near:0}};
+  assert.equal(choices().length,1);
+  delete c.health;
+  assert.equal(choices().length,0);
+  delete m.dungeons.sites[site.lb];
+  // An incomplete link between placement and world must not give
+  // the filter authority to suppress an untested destination.
+  delete c.research.creatureLevels[22589];
+  assert.equal(choices().length,1);
+  c.research.creatureLevels[22589]=15;
+  delete burrow.alternatePeak;
+  assert.equal(choices().length,0);
+  c.stats.level=m.level=18;
+  assert.equal(choices()[0].nearShare,1);
+  burrow.alternatePeak=20;
+  assert.equal(choices().length,0);
 });
 
 test("a profitable trip below the entire level band is not a reason to farm it repeatedly",()=>{

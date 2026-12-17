@@ -57,9 +57,9 @@ def journal(db, before, through):
          'activity','sample','xp','field-lock','hunt-result','outcome','decision','combat-yield',
          'departure','departure-result','detour','issue','confirmed','unconfirmed','development',
          'dungeon-review','dungeon-plan','dungeon-phase','dungeon-gate','dungeon-result','vital-query','health-review',
-         'trophy-pickup','trophy-result','field-detour','journey-detour','field-divert','continue-errand',
+         'trophy-pickup','trophy-result','field-detour','journey-detour','field-divert','continue-errand','field-alert',
          'interior-contact','interior-reserve','interior-release','journey-contract','field-rescue','field-release',
-         'surface-exit','contract-completed','contract-accepted','contract-wait',
+         'surface-exit','contract-completed','contract-accepted','contract-wait','journey-contact',
          'magic-link','magic-recall','magic-fallback','portal-yield','aura-result','skill-trained','magic-cancel',
          'door-appraisal','door-check','door-reposition','door-backout','door-backout-end',
          'shop-reroute','shop-approach-ended','dungeon-release','dungeon-rest','dungeon-recovery','loot-limit',
@@ -217,6 +217,8 @@ def summarize(prior, rows, end, levels=None):
             activity = e
         elif kind == "xp":
             counts["xp"] += e.get("gain", 0)
+            if e.get("contact") is True:
+                counts["contactXp"] += e.get("gain", 0)
             max_gap = max(max_gap, at - last_xp)
             last_xp = at
         elif kind == "field-lock" and isinstance(e.get("metres"), (int, float)) and isfinite(e["metres"]):
@@ -378,6 +380,8 @@ def summarize(prior, rows, end, levels=None):
             counts["dungeonReleases"] += 1
             if e.get("state") == "RETREAT":
                 counts["dungeonRetreatStalls"] += 1
+        elif kind == "field-alert":
+            counts["fieldAlerts"] += 1
         elif kind == "field-detour":
             counts["fieldDetours"] += 1
         elif kind == "journey-detour":
@@ -388,6 +392,8 @@ def summarize(prior, rows, end, levels=None):
             counts["continuedErrands"] += 1
         elif kind == "journey-contract":
             counts["journeyContracts"] += 1
+        elif kind == "journey-contact":
+            counts["journeyContacts"] += 1
         elif kind == "contract-wait":
             counts["contractWaits"] += 1
         elif kind == "contract-accepted":
@@ -408,6 +414,8 @@ def summarize(prior, rows, end, levels=None):
             counts["fieldReleases"] += 1
             if e.get("kitless"):
                 counts["kitlessReleases"] += 1
+            if e.get("state") == "Combat":
+                counts["chasesReleased"] += 1
         elif kind == "field-rescue":
             counts["interiorAttempts" if e.get("interior") else "fieldRescues"] += 1
             if e.get("blocked"):
@@ -428,6 +436,8 @@ def summarize(prior, rows, end, levels=None):
             counts["fieldHops" if e.get("sent") else "fieldHopRefusals"] += 1
         elif kind == "field-scan":
             counts["fieldScans"] += 1
+            if e.get("recovery"):
+                counts["recoveryScans"] += 1
         elif kind == "field-hop-end":
             counts["fieldHopClears" if e.get("cleared") else "fieldHopStalls"] += 1
         elif kind == "dungeon-result":

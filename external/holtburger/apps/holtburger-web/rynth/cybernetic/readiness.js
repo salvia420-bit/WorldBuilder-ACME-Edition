@@ -78,6 +78,29 @@ export function healthAssessment(guide, stats, pressure = 0, fatigue = 0, burden
     enduranceReview, healing, load, vitae, refs: [...new Set([...guide.refs,...refs])] };
 }
 
+// Local ACE Player_Xp.UpdateXpVitae. Use the level at death, not a
+// later level on the sheet. The server stores the multiplier as a
+// float, rounds each point separately and carries the remaining pool.
+export function vitaeCost(multiplier,deathLevel,pool) {
+  const points=Math.round(100*(1-multiplier));
+  if (!(Number.isFinite(multiplier) && points>=1 && points<=40 &&
+      Math.abs(100*(1-multiplier)-points)<.001 &&
+      Number.isInteger(deathLevel) && deathLevel>=1 && deathLevel<=275 &&
+      Number.isSafeInteger(pool) && pool>=0)) return;
+  const scale=deathLevel**2.5*2.5+20;
+  let m=Math.fround(multiplier), nextXp, remainingXp=0;
+  for (let i=0;i<points;i++) {
+    const cost=Math.floor(scale*m**5+.5);
+    if (!i) {
+      if (pool>=cost) return;
+      nextXp=cost-pool;
+    }
+    remainingXp+=cost;
+    m=Math.fround(m+Math.fround(.01));
+  }
+  return {deathLevel,nextXp,remainingXp:remainingXp-pool};
+}
+
 export function readiness(c) {
   const m = c.memory;
   if (!c.research?.vitals) return;
@@ -126,7 +149,11 @@ export function readiness(c) {
       tired = fatigue >= .75;
       const player=c.bot.host.GetPlayerId?.();
       const deaths=player && c.bot.host.TryGetObjectIntProperty?.(player,43);
+      const prop=k=>c.bot.host.TryGetObjectIntProperty?.(player,k);
+      const deathLevel=player && vitae && prop(139);
+      const cost=deathLevel && deathLevel<=level && vitaeCost(vitae,deathLevel,prop(129));
       c.emit("health-review", { ...c.health, hp: hp.current, stamina: c.stats.vitals[3]?.current,
+        ...(cost && {vitae:{...c.health.vitae,...cost}}),
         serverDeaths:player && Number.isInteger(deaths) && deaths>=0 ? deaths : undefined,
         restored, recentDrop: Math.round(damage), defense: c.stats.skills?.[6]?.base });
     }

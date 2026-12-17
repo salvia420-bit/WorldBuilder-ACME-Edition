@@ -50,6 +50,22 @@ export function pursuingPeer(c,pose,live) {
   return range<=12 || (range<=88 && g.distance-range>=3);
 }
 
+// A fight can start between goals. The active combat lock gives
+// evidence of contact independently of the planned hunt. Hold only
+// the existing observation window, never credit the lock as a kill.
+function siteFight(c,run,pose,live) {
+  const {memory:m,stats}=c,hp=stats.vitals[1],id=c.bot?.combat?.locked;
+  if (!id || !outside(pose) || !Array.isArray(live) || run.remaining>144 ||
+      m.fatigue || m.withdrawing || m.pending || m.danger?.until>c.now ||
+      !(hp?.current>=.75*hp.max && staminaFraction(stats)>=.25)) return;
+  const p=live.find(q=>q.guid===id && q.kind==="creature" && outside(q));
+  if (!p || gap(xy(p),xy(pose))>12 || gap(xy(p),run.center)>144 ||
+      Math.abs(p.z-pose.z)>3) return;
+  const level=c.research.creatureLevels[p.wcid];
+  if (level>=.8*stats.level && level<=Math.min(1.2*stats.level,stats.level+2) &&
+      (level<=stats.level || c.pack()?.kitUses>=2)) return level;
+}
+
 // Earlier journals stored only an expiry and a point. Correct a live
 // cooldown only when the recorded result exactly identifies it. A
 // client restart en route provided no observation of the proposed site.
@@ -80,6 +96,18 @@ export function reconsiderInterrupted(s,now,rows,level) {
 
 export function evidence(s, type, e) {
   if (type === "xp" && e.gain > 0) {
+    // A hand-in lifted a 12-minute hunting comparison by 13,000
+    // XP/min. Keep the full sheet change but withhold ambiguous
+    // receipts on both sides of the comparison and for portal ties.
+    if (e.contact===true) {
+      const run=s.open;
+      if (run && e.at>=run.start) {
+        run.contactXp=(run.contactXp || 0)+e.gain;
+        if (run.arrived!=null && run.left==null)
+          run.siteContactXp=(run.siteContactXp || 0)+e.gain;
+      }
+      return;
+    }
     s.receipts.push({ at: e.at, gain: e.gain });
     while (s.receipts.length > 128 || e.at - s.receipts[0].at > windowMs) s.receipts.shift();
     return;
@@ -731,13 +759,16 @@ export function fieldStudy(c) {
     countMatches();
     const duration = c.now - run.start, xp = m.lastXp - run.xp;
     const rate = duration ? xp * 60000 / duration : 0;
-    const better = reason === "measured" && rate > run.rate;
+    const comparisonRate = duration ? Math.max(0,xp-(run.contactXp || 0))*60000/duration : 0;
+    const fieldXp=run.arrived==null ? undefined :
+      Math.max(0,(run.departureXp ?? m.lastXp)-run.landingXp-(run.siteContactXp || 0));
+    const better = reason === "measured" && comparisonRate > run.rate;
     // A productive field can exhaust stamina. Review it after a break
     // instead of imposing the same two-hour delay as an empty search.
     const promising = run.near >= 2 && ["fatigue","measured","left"].includes(reason) &&
       !m.withdrawing && c.stats.vitals[1].current >= .55 * c.stats.vitals[1].max;
     recordHunt(c,run.passage,{near:run.near,known:run.known,level:run.level,
-      gain:(run.departureXp ?? m.lastXp)-run.landingXp,duration,baseline:run.rate,safe:promising});
+      gain:fieldXp ?? 0,duration,baseline:run.rate,safe:promising});
     const interrupted = (reason === "session" || reason === "upgrade") && run.arrived == null;
     // Exhaustion on the way says little about the destination. Keep
     // the failed approach separate from deaths and landing receipts.
@@ -762,7 +793,7 @@ export function fieldStudy(c) {
       travelMs: (run.arrived ?? c.now) - run.start, remaining: run.remaining,
       combatMs:run.combatMs,
       awayMs: run.left == null ? undefined : c.now - run.left,
-      fieldXp: run.arrived == null ? undefined : (run.departureXp ?? m.lastXp) - run.landingXp });
+      fieldXp,comparisonRate,contactXp:run.contactXp });
     s.after = c.now + (interrupted ? interruptedWait : better ? 1200000 : 600000);
     if (run.challenge) {
       // Ten level-15 kills can be useful for recovery at level 25.
@@ -848,7 +879,17 @@ export function fieldStudy(c) {
       if (run.challenge) {
         countMatches();
         if (!run.matched && !run.near && c.now-run.arrived >= 90000) {
-          if (c.now-run.arrived<125000 && pursuingPeer(c,pose,live)) return;
+          if (c.now-run.arrived<125000) {
+            const level=siteFight(c,run,pose,live);
+            if (level) {
+              if (!run.contactAt) {
+                run.contactAt=c.now;
+                emit("journey-contact",{level,target:run.target,remaining:run.remaining,elapsedMs:c.now-run.arrived});
+              }
+              return;
+            }
+            if (pursuingPeer(c,pose,live)) return;
+          }
           return finish("no-match");
         }
         // Keep the useful group while no better option is available.
