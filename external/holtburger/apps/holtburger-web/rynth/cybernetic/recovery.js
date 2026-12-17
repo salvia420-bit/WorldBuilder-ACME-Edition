@@ -349,7 +349,7 @@ export function fieldWithdrawal(c) {
   const { bot, memory: m } = c;
   const recent = [];
   let step, wedge, waitForUnlock = false, clearUntil = 0, lastKills = bot.combat.kills;
-  let nursingUntil=0,breakAway,loadedUntil=0;
+  let nursingUntil=0,breakAway,loadedUntil=0,drainedUntil=0;
   function observe(pose, hp, eligible, noKits,live) {
     const active = !!m.withdrawing;
     const field = eligible && m.recoveringSince == null && hp?.current > 0 && hp.max > 0 &&
@@ -370,6 +370,19 @@ export function fieldWithdrawal(c) {
     else if (!active && reserve<=.12 && hp.current<=.75*hp.max &&
         recent.some(r=>r.hp-hp.current>=.18*hp.max)) loadedUntil=c.now+15000;
     const loadedRetreat=loadedUntil>c.now;
+    // A timed-out field break starts a minute of rest cooldown.
+    // Three seconds later a heal spent the last stamina, followed
+    // by seven fresh locks. Keep the cooldown and the current fight,
+    // but use the ordinary withdrawal walk after a measured loss.
+    const drained=field && !noKits && c.research && c.stats?.level>=10 &&
+      m.lastFatigue<=c.now && m.lastFatigue+60000===m.fatigueAfter && m.fatigueAfter>c.now &&
+      !m.assignment && !m.pending && !m.dungeons?.open && !m.prospects?.open &&
+      !c.goal?.quest && !c.goal?.search && !c.goal?.investigation && !c.goal?.nest;
+    if (!drained || !(reserve>=0 && reserve<.12) || hp.current>=.9*hp.max) drainedUntil=0;
+    else if (!active && reserve<=.03 && hp.current<=.8*hp.max &&
+        (bot.combat.locked || bot.combat.underAttack?.()===true) &&
+        recent.some(r=>r.hp-hp.current>=.10*hp.max)) drainedUntil=Math.min(m.fatigueAfter,c.now+20000);
+    const spent=drainedUntil>c.now;
     // A hunt can stop at 45% HP even when a kit is available. A heal
     // restored 77 HP in two seconds, after which the pilot looted and
     // locked three more Shadows in the same group. Keep a short walk
@@ -423,7 +436,7 @@ export function fieldWithdrawal(c) {
       m.supplyRest={until:c.now+150000};
       c.emit("supply-rest",{hp:hp.current,target:Math.ceil(.81*hp.max),rate:study.lying.rate});
     }
-    const retreat = !!field && (!!breakAway || !!m.supplyRest || landing || depleted || loadedRetreat ||
+    const retreat = !!field && (!!breakAway || !!m.supplyRest || landing || depleted || loadedRetreat || spent ||
       (active ? hp.current < hp.max * (nursingUntil>c.now ? .55:.35) : hp.current <= hp.max * .20 || falling));
     if (active !== retreat) {
       m.withdrawing = retreat;
@@ -441,7 +454,7 @@ export function fieldWithdrawal(c) {
       c.emit(retreat ? "retreat" : "retreat-end", { hp: hp?.current, max: hp?.max,
         stamina: c.stats?.vitals?.[3]?.current,
         hunt:breakAway ? hunt?.target : undefined, enRoute:breakAway?.enRoute || undefined,
-        depleted:depleted || undefined, loaded:loadedRetreat || undefined,
+        depleted:depleted || undefined, loaded:loadedRetreat || undefined, afterFatigue:spent || undefined,
         early: (retreat && hp.current > hp.max * .20) || undefined });
     }
     // A stationary breadcrumb retreat also blocks the short defensive

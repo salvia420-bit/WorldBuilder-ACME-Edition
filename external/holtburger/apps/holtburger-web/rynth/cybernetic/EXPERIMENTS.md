@@ -1481,3 +1481,19 @@ changes were introduced and the last window predates the guard fix.
   low tiers, proven low payouts or no fights. The usual capacity,
   safety, purchase, sale and price checks still apply. Keep the
   hunting load limits and level statistics unchanged.
+- At 08:53 UTC an exhausted pilot took seven more locks in the
+  minute after a timed-out break. It withdrew at 43/146 HP, reached
+  12 HP, then died at 08:55. Three receipts showed zero restored
+  with one stamina before use and zero afterward. The no-progress
+  hold continued as stamina recovered.
+  - A fresh hit during this cooldown can now start a 20-second
+    withdrawal. Movement, current locks and the rest cooldown retain
+    their usual rules.
+  - At or below 25% HP a quiet withdrawing pilot may use the same
+    kit once during the hold after a confirmed zero heal and real
+    stamina recovery. The emergency setting, item refusals and
+    cooldowns still apply. A replay exercises seven uses, the actual
+    hold and a single retry. Profile consumables are unaffected.
+  - An [optional ACE patch](../../docs/rynth-ace-doors/README.md)
+    covers missing door recipients after a reconnect. It was tested
+    separately. The server in these field trials is unchanged.

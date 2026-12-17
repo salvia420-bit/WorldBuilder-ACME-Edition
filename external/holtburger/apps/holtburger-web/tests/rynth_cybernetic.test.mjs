@@ -986,6 +986,57 @@ test("only a confirmed zero heal briefly defers a repeat at low stamina outside 
   }
 });
 
+test("a critical withdrawal can retry one parked kit after a verified zero and real stamina recovery",()=>{
+  for (const mode of ["retry","one","disabled","attack","fight","busy","wrong","low","missing","changed","dead","calm"]) {
+    let uses=14;
+    const items=[{guid:8,wcid:628,stackSize:1,name:"Healing Kit"}],sent=[];
+    const hp={current:32,max:146},st={current:1,max:211};
+    const stats={vitals:{1:hp,3:st}};
+    const host={TryGetPlayerInventory:()=>items,GetPlayerId:()=>50,TryGetPlayerStats:()=>stats,
+      TryGetObjectIntProperty:(id,k)=>k===92?uses:null,
+      UseItemOnTarget(guid,target){sent.push([guid,target]);return true;}};
+    const c={bot:{host,combat:{locked:0,underAttack:()=>mode==="attack"}},stats,now:0,
+      variant:"adaptive",memory:{withdrawing:mode!=="calm"},emit(){}};
+    const options={getValue:k=>k==="EmergencyHealOn"?mode!=="disabled":undefined};
+    const supplies=createSupplies({host,options,now:()=>c.now,log(){}});
+    c.bot.vt={support:{supplies}};
+    const refresh=provision(c),quiet={inCombat:false};
+    refresh(items,[]);
+    for (let i=0;i<7;i++) {
+      supplies.slot.tick(quiet);
+      c.now+=500;
+      refresh(items,items);
+      const last=i===6;
+      if (!last || mode!=="missing") uses--;
+      const kit=last && mode==="wrong"?"Other Kit":"Healing Kit";
+      c.supplyMessage("You heal yourself for 0 Health points. Your "+kit+" has "+(13-i)+" uses left.");
+      if (last) st.current=0;
+      c.now+=500;
+      refresh(items,items);
+      c.now+=4000;
+    }
+    assert.equal(sent.length,7);
+    assert.deepEqual(supplies.status().parkedAxes,["hp"]);
+    c.now+=5000;
+    st.current=mode==="one"?1:mode==="low"?7:10;
+    hp.current=12;
+    if (mode==="changed") uses--;
+    if (mode==="busy") c.memory.pending={kind:"recall"};
+    if (mode==="dead") c.memory.recoveringSince=c.now;
+    refresh(items,items);
+    supplies.slot.tick({inCombat:mode==="fight"});
+    assert.equal(sent.length,mode==="retry"?8:7,mode);
+    if (mode==="retry") {
+      assert.equal(supplies.status().lastAction.retryAfterZero,true);
+      assert.deepEqual(sent.at(-1),[8,50]);
+      c.now+=5000;
+      supplies.slot.tick(quiet);
+      assert.equal(sent.length,8);
+      assert.deepEqual(supplies.status().parkedAxes,["hp"]);
+    }
+  }
+});
+
 test("different healing kits become available after the old one is depleted without saving profile entries", () => {
   const offered = [];
   const supplies = { setSessionItems(rows) { offered.push(rows); }, status: () => ({}) };

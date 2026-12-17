@@ -157,6 +157,7 @@ export function createSupplies(deps = {}) {
     noProgress: { hp: 0, stam: 0, mana: 0 },
     lastPct: { hp: -1, stam: -1, mana: -1 },
     parkedUntil: { hp: 0, stam: 0, mana: 0 },
+    retriedHpUntil: 0,
     itemParkUntil: new Map(), // guid -> ts
     dispelTries: new Map(), // instKey -> { tries, lastAt }
     dispelled: 0,
@@ -198,7 +199,8 @@ export function createSupplies(deps = {}) {
   let sessionItems = [];
   function setSessionItems(rows) {
     sessionItems = rows.filter(e => e.guid && e.wcid && VITAL_TYPE_SET.has(e.type))
-      .map(({ guid, wcid, type, combatAt }) => ({ guid, wcid, type, sessionOnly: true,
+      .map(({ guid, wcid, type, combatAt, retryAfterZero }) => ({ guid, wcid, type, sessionOnly: true,
+        retryAfterZero: type === "HealthKit" && retryAfterZero === true,
         combatAt: type === "HealthKit" && Number.isInteger(combatAt) &&
           combatAt > 60 && combatAt <= 85 ? combatAt : undefined }));
     st.plan = null;
@@ -330,12 +332,20 @@ export function createSupplies(deps = {}) {
       st.lastPct[ax.axis] = -1;
       return null;
     }
-    if (st.parkedUntil[ax.axis] > t) return null;
+    // Leave the no-progress hold in force. An adaptive session can
+    // offer a single emergency use after stamina has recovered. Never
+    // apply this to profile rows, fighting, or an item refusal.
+    const parked = st.parkedUntil[ax.axis] > t;
+    if (parked && !(ax.axis === "hp" && !fighting && pct > 0 && pct <= 25 &&
+        vitalRow(stats, VITAL.STAMINA)?.current >= Math.max(6, .05 * vitalRow(stats, VITAL.HEALTH)?.max) &&
+        st.retriedHpUntil !== st.parkedUntil.hp && optBool(options, "EmergencyHealOn", true) &&
+        pct <= optNum(options, "EmergencyHealAt", 30) && combatMode(host) !== 8)) return null;
     const minKit = optNum(options, "MinimumHealKitSuccessChance", 0);
     for (const type of ax.types) {
       if (!ordinary && type === "HealthFood") continue;
       for (const e of list) {
         if (e.type !== type) continue;
+        if (parked && !(e.sessionOnly && e.retryAfterZero && type === "HealthKit")) continue;
         if (!ordinary && !emergency && !advance(e)) continue;
         if (e.sessionOnly && !inv.some(i => i.guid === e.guid && i.wcid === e.wcid)) continue;
         const g = resolveOwned(host, e, inv);
@@ -346,7 +356,8 @@ export function createSupplies(deps = {}) {
           const ch = estimateKitChance(host, stats, g, ax.vital);
           if (ch != null && ch * 100 < minKit) continue;
         }
-        return { kind: "use", guid: g, axis: ax.axis, type, onSelf: isKit, pct, name: e.name };
+        return { kind: "use", guid: g, axis: ax.axis, type, onSelf: isKit, pct, name: e.name,
+          ...(parked && { retryAfterZero: true }) };
       }
     }
     return null;
@@ -549,8 +560,10 @@ export function createSupplies(deps = {}) {
     switch (plan.kind) {
       case "use": {
         if (!useItem(plan, t)) return;
-        trackProgress(plan.axis, plan.pct, t);
-        st.lastAction = { kind: "use", type: plan.type, guid: plan.guid, at: t };
+        if (plan.retryAfterZero) st.retriedHpUntil = st.parkedUntil.hp;
+        else trackProgress(plan.axis, plan.pct, t);
+        st.lastAction = { kind: "use", type: plan.type, guid: plan.guid, at: t,
+          ...(plan.retryAfterZero && { retryAfterZero: true }) };
         log(`${plan.type} ${plan.name || plan.guid} (${plan.axis} ${Math.round(plan.pct)}%)`);
         return;
       }

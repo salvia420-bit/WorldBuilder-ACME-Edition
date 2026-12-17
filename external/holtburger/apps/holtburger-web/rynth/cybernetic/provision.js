@@ -61,7 +61,7 @@ export function provision(c) {
   const h = bot.host;
   const requested = new Map(), assessed = new Map(), logged = new Set();
   let nextId = 0, lastAction, pending, receipt, kitHeld = false, reserving = false;
-  let zeroUntil = 0;
+  let zeroUntil = 0, zeroHeal;
   const previousVital = {};
   const charges = new Map();
   c.supplyMessage = text => {
@@ -87,6 +87,9 @@ export function provision(c) {
     // A VTank use request is only an attempt. Record the two observed
     // changes separately. Regeneration or damage can coincide with a use.
     if (action !== lastAction && action?.kind === "use" && axes[action.type]) {
+      zeroHeal=undefined;
+      if (action.retryAfterZero) emit("kit-retry",{stamina:vitals[VITAL.STAMINA]?.current,
+        hp:vitals[VITAL.HEALTH]?.current});
       // UseDone can release the shared slot before the animation finishes.
       // Allow a quiet interval before a transfer that requires idle hands.
       c.supplyAfter = c.now + 1500;
@@ -123,7 +126,11 @@ export function provision(c) {
           staminaBefore: pending.stamina, staminaAfter: previousVital[VITAL.STAMINA] } : {};
         emit("supply-outcome", { kind, wcid: old.wcid, reduced, delta, ...result,
           restored: matched ? receipt.amount : undefined, duration: c.now - at });
-        if (kit && matched && receipt.amount === 0 && pending.stamina <= 2) zeroUntil=c.now+6000;
+        if (kit && matched && receipt.amount === 0 && pending.stamina <= 2) {
+          zeroUntil=c.now+6000;
+          if (remaining>0 && !use.retryAfterZero && previousVital[VITAL.STAMINA]===0)
+            zeroHeal={at:c.now,use,remaining,wcid:old.wcid};
+        }
         pending = null;
       }
     }
@@ -165,6 +172,15 @@ export function provision(c) {
     const emptyHeal = c.health?.healing && c.now < zeroUntil && fraction > 0 && stamina <= 2 &&
       hp?.max > 0 && hp.current >= .4*hp.max;
     const reserve = lowStamina || scratch || emptyHeal;
+    // At 12/146 HP the no-progress hold outlasted a real stamina
+    // recovery. Offer the exact same kit once after a verified zero
+    // heal, only during a quiet withdrawal with enough stamina to
+    // support a quarter-bar heal. VT still checks the live inventory.
+    if (zeroHeal && (memory.recoveringSince!=null || action!==zeroHeal.use ||
+        !(hp?.current>0 && hp.current<=.35*hp.max) || c.now-zeroHeal.at>60000)) zeroHeal=undefined;
+    const retry=zeroHeal && c.variant==="adaptive" && memory.withdrawing && !memory.pending &&
+      c.now-zeroHeal.at>=6000 && hp.current<=.25*hp.max && fraction>0 &&
+      stamina>=Math.max(6,.05*hp.max) && !bot.combat?.locked && bot.combat?.underAttack?.()===false;
     const topOff = reserve && hp.current < hp.max * .95 && items.some(healingKit);
     if (topOff && !reserving) emit("kit-reserve", { hp: hp.current, max: hp.max, stamina,
       reason: lowStamina ? "stamina" : emptyHeal ? "zero-heal" : "small-heal", missing: check?.missing, threshold: check?.topOffBelow });
@@ -176,7 +192,9 @@ export function provision(c) {
       const { guid, wcid } = item;
       if (!guid || !wcid || item.equipMask || item.stackSize < 1) continue;
       if (healingKit(item)) {
-        if (!dry && !reserve) rows.push({ guid, wcid, type: "HealthKit", ...(combatAt ? {combatAt} : {}) });
+        if (!dry && !reserve) rows.push({ guid, wcid, type: "HealthKit", ...(combatAt ? {combatAt} : {}),
+          ...(retry && zeroHeal.use.guid===guid && zeroHeal.wcid===wcid && zeroHeal.remaining===charges.get(guid)
+            ? {retryAfterZero:true} : {}) });
         continue;
       }
       if (c.variant !== "adaptive" || ![IT.FOOD, IT.MISC, cooking].includes(item.itemType) || item.attuned || item.bonded ||

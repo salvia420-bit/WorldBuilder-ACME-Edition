@@ -2108,6 +2108,40 @@ test("the kitless starter clears a slow decline in both vitals before the emerge
   assert.equal(w.observe(pose,hp,true,true),false);
 });
 
+test("after a dry break an exhausted pilot can clear the next group without cancelling a lock",()=>{
+  for (const mode of ["clear","recovered","expired","not-hit","quiet","quest","trade","missing","planned"]) {
+    const {c,memory:m,events}=fixture();
+    const st={current:2,max:211};
+    c.stats={level:28,vitals:{3:st}};
+    c.bot={combat:{kills:2,locked:mode==="quiet"?0:77}};
+    m.lastFatigue=c.now;
+    m.fatigueAfter=c.now+60000;
+    if (mode==="expired") m.elapsed+=60000;
+    if (mode==="planned") delete m.lastFatigue;
+    if (mode==="quest") m.assignment={subject:"Crab"};
+    if (mode==="trade") m.pending={kind:"buy"};
+    if (mode==="missing") delete st.current;
+    const w=fieldWithdrawal(c),hp={current:mode==="not-hit"?119:130,max:146};
+    assert.equal(w.observe(pose,hp,true,false),false);
+    m.elapsed+=9000;
+    hp.current=115;
+    const yes=["clear","recovered"].includes(mode);
+    assert.equal(w.observe(pose,hp,true,false),yes,mode);
+    if (!yes) continue;
+    assert.equal(events.at(-1).afterFatigue,true);
+    assert.equal(w.clearing(),false);
+    c.bot.combat.locked=0;
+    assert.ok(w.clearing());
+    m.elapsed+=4000;
+    assert.equal(w.clearing(),false);
+    assert.ok(w.observe(pose,hp,true,false));
+    if (mode==="recovered") st.current=36;
+    else m.elapsed+=16000;
+    assert.equal(w.observe(pose,hp,true,false),false);
+    assert.ok(m.fatigueAfter>m.elapsed);
+  }
+});
+
 test("a kit at zero stamina cannot postpone withdrawal through a rapid health loss", () => {
   for (const stamina of [undefined, { current: 0 }, { current: 1, max: 60 }, { current: 0, max: 60 }]) {
     const { c, memory: m, events } = fixture();
