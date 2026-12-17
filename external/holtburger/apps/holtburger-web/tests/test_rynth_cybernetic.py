@@ -22,6 +22,29 @@ spec.loader.exec_module(review)
 
 
 class ReviewTest(unittest.TestCase):
+    def test_burden_exhaustion_and_supplies_are_observed_apart_from_downtime(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        sample = dict(hp=82, stamina=0, maxStamina=213, pack=dict(burdenPercent=141))
+        rows = [(1, "sample", dict(at=0, **sample)),
+                (2501, "sample", dict(at=2500, **sample)), (3000, "disconnect", {}),
+                (90000, "session", {}), (90001, "sample", dict(at=3000, **sample)),
+                (90002, "item-magic", dict(training=2, tier=1, current=42, private="PRIVATE",
+                                        conversion=dict(training=2, current=25, private="PRIVATE"))),
+                (90003, "skill-trained", dict(id=16, spent=6)),
+                (90004, "confirmed", dict(kind="buy", stamina=True, wcid=2470, amount=1)),
+                (90005, "supply-outcome", dict(kind="StaminaPotion", reduced=False, restored=65)),
+                (90006, "supply-outcome", dict(kind="StaminaPotion", reduced=True, restored=65)),
+                (90007, "supply-outcome", dict(kind="StaminaFood", reduced=True, delta=55)),
+                (90008, "revitalize-result", dict(sent=True, ok=False, gain=15))]
+        report = review.summarize(prior, rows, 92000)
+        self.assertNotIn("PRIVATE",json.dumps(report))
+        self.assertEqual(report["magic"]["conversion"]["current"],25)
+        for field in ("exhausted","overCapacity"):
+            self.assertEqual(report["seconds"][field],2.5)
+        for field in ("conversionLearned","bottlesBought","bottlesUsed","staminaFoodUsed","disconnect"):
+            self.assertEqual(report["events"][field],1)
+        self.assertEqual(report["events"]["reportedStamina"],65)
+
     def test_new_penalty_after_reconnect_is_separate_from_observed_death_and_spell_credit(self):
         prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
         rows = [(100, "health-review", dict(at=100)),

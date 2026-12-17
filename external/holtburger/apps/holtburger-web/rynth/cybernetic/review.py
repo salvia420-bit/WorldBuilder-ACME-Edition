@@ -61,6 +61,7 @@ def journal(db, before, through):
          'interior-contact','interior-reserve','interior-release','journey-contract','field-rescue','field-release',
          'surface-exit','contract-completed','contract-accepted','contract-wait','journey-contact',
          'magic-link','magic-recall','magic-fallback','portal-yield','aura-result','skill-trained','magic-cancel',
+         'item-magic','revitalize-result','stamina-demand',
          'door-appraisal','door-check','door-reposition','door-backout','door-backout-end',
          'shop-reroute','shop-approach-ended','dungeon-release','dungeon-rest','dungeon-recovery','loot-limit',
          'dungeon-escape','dungeon-wait','dungeon-group','portal-reposition','dungeon-rest-extended',
@@ -89,6 +90,7 @@ def encounter_quality(pairs):
 
 def summarize(prior, rows, end, levels=None):
     pairs = []
+    magic = {}
     prev = prior["sample"][1]
     first = prev.get("at")
     last_xp = prior["xp"][1].get("at", 0)
@@ -150,6 +152,11 @@ def summarize(prior, rows, end, levels=None):
                 modes.append(mode)
             if prev and not session_changed and dt <= 10000:
                 clocks["observed"] += dt
+                burden = (prev.get("pack") or {}).get("burdenPercent")
+                if type(burden) in (int, float) and isfinite(burden) and burden > 0 and (prev.get("hp") or 0) > 0:
+                    clocks["burdenObserved"] += dt
+                    if burden > 100:
+                        clocks["overCapacity"] += dt
                 uses = (prev.get("pack") or {}).get("kitUses")
                 if (prev.get("hp") or 0) > 0 and type(uses) in (int, float) and uses >= 0:
                     clocks["kitsObserved"] += dt
@@ -320,6 +327,15 @@ def summarize(prior, rows, end, levels=None):
                 counts["vitaeReviews"] += 1
             if e.get("deficit", 0) > 0:
                 counts["belowHealthTarget"] += 1
+        elif kind == "item-magic":
+            magic = include(e, "tier training current focus")
+            if e.get("conversion"):
+                magic["conversion"] = include(e["conversion"], "training current ranks")
+        elif kind == "stamina-demand":
+            counts["staminaIncidents"] += 1
+        elif kind == "revitalize-result" and e.get("sent") and e.get("ok") and (e.get("gain") or 0)>0:
+            counts["revitalized"] += 1
+            counts["reportedStamina"] += e["gain"]
         elif kind in ("magic-link","magic-recall","magic-fallback","portal-yield","aura-result","skill-trained","magic-cancel"):
             counts[kind] += 1
             if kind == "magic-link" and e.get("ok"):
@@ -328,6 +344,8 @@ def summarize(prior, rows, end, levels=None):
                 counts["portalRecalls" if e.get("slot") else "lifestoneSpellRecalls"] += 1
             if kind == "aura-result" and e.get("reason")=="active":
                 counts["aurasActive"] += 1
+            if kind == "skill-trained" and e.get("id")==16 and e.get("spent")==6:
+                counts["conversionLearned"] += 1
         elif kind == "trophy-pickup":
             counts["trophyPickups"] += 1
         elif kind == "trophy-result":
@@ -626,6 +644,10 @@ def summarize(prior, rows, end, levels=None):
             if (e.get("kitCost") or 0) > 0:
                 counts["kitOffers"] += 1
         elif kind == "confirmed":
+            if e.get("kind") == "buy" and e.get("stamina") and e.get("wcid") in (378,2470):
+                counts["bottlesBought"] += e.get("amount",1)
+            if e.get("kind") == "cook" and e.get("wcid")==23329:
+                counts["rationsMade"] += e.get("amount",0)
             if e.get("kind") == "recall" and e.get("rescue") and e.get("interior"):
                 counts["interiorReturns"] += 1
             if e.get("kind") == "door":
@@ -638,6 +660,10 @@ def summarize(prior, rows, end, levels=None):
             counts["unconfirmed"] += 1
         elif kind == "supply-outcome" and e.get("reduced"):
             counts["consumed"] += 1
+            if e.get("kind") in ("StaminaPotion", "StaminaFood"):
+                counts["bottlesUsed" if e["kind"]=="StaminaPotion" else "staminaFoodUsed"] += 1
+                if (e.get("restored") or 0) > 0:
+                    counts["reportedStamina"] += e["restored"]
             if e.get("kind") == "HealthKit":
                 counts["kitCharges"] += 1
                 if e.get("failed"):
@@ -715,6 +741,7 @@ def summarize(prior, rows, end, levels=None):
         "maxXpAgeSec": round(max_gap / 1000, 1),
         "seconds": {k: round(v / 1000, 1) for k, v in clocks.items()},
         "pack": include(current.get("pack") or {}, "free mainFree kits kitUses burdenPercent pyreals spares"),
+        "magic": magic,
         **({"encounters":encounter_quality(pairs)} if levels is not None else {}),
         "sheet": sheet,
         "healthReview": assessments,
@@ -778,6 +805,10 @@ def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
 
     def window(stop):
         metrics=("kills","death","likelyGapDeaths","xp","directAwards","dungeonEntries",
+                 "dungeonPlans","disconnect","doorRequests","doorOpens","doorCrossings",
+                 "aurasActive","conversionLearned","portalTies","portalRecalls","lifestoneSpellRecalls",
+                 "bottlesBought","bottlesUsed","staminaFoodUsed","reportedStamina","rationsMade",
+                 "staminaIncidents","revitalized","zeroHeals","sell",
                  "trophyPlans","trophyPickups","trophyTransfers","trophyTurnIns","trophyUnconfirmed","trophyXp")
         runs = {}
         for name in names:
@@ -785,12 +816,18 @@ def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
             counts = report["events"]
             seconds = report["playedSec"]
             runs[name] = {**report["encounters"], "level":report["level"], "playedSec":seconds,
+                          "unplayedSec":round(max(0,interval/1000-seconds),1),
+                          "burdenPercent":report["pack"].get("burdenPercent"),"magic":report["magic"],
+                          **{k+"Sec":report["seconds"].get(k,0) for k in
+                             ("burdenObserved","overCapacity","staminaObserved","exhausted")},
                           "xpPerMinute":round(60*counts.get("xp",0)/seconds) if seconds else None,
                           **{k:counts.get(k,0) for k in metrics}}
         total = {k:sum(r[k] for r in runs.values()) for k in
                  ("matched","near","below60","above120",*metrics)}
         total["nearPercent"] = round(100*total["near"]/total["matched"],1) if total["matched"] else None
         seconds = sum(r["playedSec"] for r in runs.values())
+        for key in ("playedSec","unplayedSec","burdenObservedSec","overCapacitySec","staminaObservedSec","exhaustedSec"):
+            total[key] = round(sum(r[key] for r in runs.values()),1)
         total["xpPerMinute"] = round(60*total["xp"]/seconds) if seconds else None
         return {"start":utc(stop-interval),"end":utc(stop),"campaigns":runs,"total":total}
 

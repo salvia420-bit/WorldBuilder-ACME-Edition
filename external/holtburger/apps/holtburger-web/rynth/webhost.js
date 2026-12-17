@@ -1993,7 +1993,14 @@ export class RynthWebHost {
     // character invalidate a credit observation from the same session.
     const guid = this.GetPlayerId();
     const trained = Object.keys(skills).map(id => id + "/" + skills[id].training);
-    const sheet = guid && level && trained.length ? [guid,level,...trained].join(",") : null;
+    // A public CreateObject after login can hide the private level,
+    // total XP and credit properties together. The stats plane then
+    // shows a level-one character with no XP. Match the last observed
+    // level for the credit key alone. Never alter the XP or level read.
+    const prior = this._creditSheet;
+    const missing = level <= 1 && totalXp === 0 && prior?.startsWith(guid + ",");
+    const keyLevel = missing ? Number(prior.split(",",2)[1]) : level;
+    const sheet = guid && keyLevel && trained.length ? [guid,keyLevel,...trained].join(",") : null;
     if (sheet !== this._creditSheet) {
       this._observedCredits = null;
       this._creditDebit = false;

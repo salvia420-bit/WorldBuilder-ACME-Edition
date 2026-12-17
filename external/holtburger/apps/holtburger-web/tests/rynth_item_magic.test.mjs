@@ -64,6 +64,30 @@ test("login credits survive an absent property only for the same live skill shee
   }
 });
 
+test("a private level, XP and credits gap cannot fabricate a debit or change raw XP",()=>{
+  for (const varied of ["none","changed-training","present-zero","spent","new-level"]) {
+    let balance=10,level=32,xp=8434355,training=1,property;
+    const h={playerGuid:()=>21,objectIntProperty:()=>property,trainSkill:()=>true,
+      get playerSkillCredits(){return balance;},
+      playerStats:()=>({levelInfo:[level,xp,0,0,0],skills:[16,10,10,0,training,100,32,37,37,27,2,500]})};
+    const read=observeLoginSkills(h);
+    read();
+    balance=0;level=1;xp=0;
+    read();
+    const host=new RynthWebHost(h,{noEventTap:true});
+    if(varied==="changed-training")training=2;
+    if(varied==="present-zero")property=0;
+    if(varied==="spent")host.TrainSkill(16,6);
+    if(varied==="new-level")level=33;
+    const stats=host.TryGetPlayerStats();
+    assert.equal(stats.level,level);
+    assert.equal(stats.totalXp,0);
+    assert.equal(host.TryGetSkillCredits(),varied==="none"?10:0,varied);
+    level=32;xp=8434355;property=undefined;host.TryGetPlayerStats();
+    assert.equal(host.TryGetSkillCredits(),varied==="none"?10:0,varied);
+  }
+});
+
 test("only the adaptive default can exchange exactly eight Soldier credits in the retail catalog",()=>{
   const table=JSON.parse(readFileSync(new URL("../data/skill-table.json",import.meta.url)));
   const skills=table.skills.map(s=>({...s,skillId:s.skillIdInt,retired:false}));
