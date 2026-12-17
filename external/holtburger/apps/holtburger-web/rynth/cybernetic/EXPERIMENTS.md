@@ -2227,3 +2227,23 @@ the recall cooldown. Verify arrival and reassess the stall again.
 Replaying the level 17 state at 13:34 with a clear scan held the
 trip until the cooldown cleared. This forecast does not count as
 a transfer or a purchase.
+
+### Familiar pairs and the last few percent of vitae
+
+The level 32 pilot finished two walks to level 30 targets at
+13:33 and 13:40 UTC without matching the intended tier at either
+site. At 13:43 it chose a single sighting 1,124 m away. It had
+35 awards for Small Fledgling Mukkirs, including six near two ACC
+placements 709 m from the Shoushi landing. The transfer rule capped
+the level of a familiar pair at 80% while recovering, excluding level
+30 at every character level from 31 through 37.
+
+During a small penalty, allow an isolated pair strictly below the
+character's level. Keep the existing capacity and kit checks,
+require distinct placements, and screen the approach at both ends.
+Only replace an uncorroborated distant report when the entire trip
+is shorter, the score improves by at least 0.5 and the population
+is competitive. A replay using the earlier memory, a clear scan
+and no other experiment still rejected travel at 142/154 HP and
+156/220 stamina. With those bars full it preferred Shoushi. The
+replay cannot establish the outcome of a real transfer.

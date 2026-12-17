@@ -1650,27 +1650,45 @@ test("two independently observed Town Network transfers can start a surface jour
     assert.equal(field.active,false);
     assert.ok(!events.some(e=>e.type==="dungeon-enter" || e.type==="journey"));
   }
-  for (const mode of ["pair","loss","rare","third","stamina","hp","distance","landing"]) {
+  for (const mode of ["pair","loss","rare","third","stamina","hp","distance","landing",
+    "peer","tied","duplicate","crowded","distant","unpaid","stronger","unfit","exposed","hazard",
+    "lost-hp","better-local","lone","nearby","paid","observed","weaker"]) {
     const {c,m,d,town,field}=make();
-    m.level=c.stats.level=26;
-    m.yields={15:{n:mode==="rare" ? 5 : 6,sum:22000}};
+    const lower=["pair","loss","rare","third","stamina","hp","distance","landing"].includes(mode);
+    m.level=c.stats.level=lower?26:mode==="tied"?20:mode==="stronger"?19:21;
+    m.yields={15:{n:mode==="rare" ? 5 : 6,sum:mode==="unpaid"?0:22000}};
     c.health={pressure:.2,deficit:1,vitae:{multiplier:mode==="loss" ? .96 : .969999969},
       expected:116,enduranceReview:{expected:170}};
     c.stats.vitals[3].current=mode==="stamina" ? 128 : 161;
-    if (mode==="third") town.grounds.push({...town.grounds[0],x:67,via:"generator"});
-    if (mode==="distance") for (const p of town.grounds) p.objCellId=0x7d220001;
+    if (mode==="third" || mode==="crowded") town.grounds.push({...town.grounds[0],x:67,
+      via:mode==="third"?"generator":"placed"});
+    if (mode==="duplicate") town.grounds[1].x=town.grounds[0].x;
+    if (mode==="distance" || mode==="distant") for (const p of town.grounds) p.objCellId=0x7d220001;
     if (mode==="hp") c.health.expected=120;
-    assert.equal(!!d.consider(pose,[],[]),mode==="pair" || mode==="landing",mode);
+    if (mode==="unfit") c.stats.vitals[1].current=104;
+    if (mode==="hazard") c.research.regional=[{...pose,wcid:19,level:50}];
+    if (mode==="exposed") town.grounds.push({...landing,wcid:19,level:50,via:"placed"});
+    if (mode==="better-local") c.research.regional=town.grounds.map(p=>({...p,objCellId:0x45220001}));
+    if (["lone","nearby","paid","observed","weaker"].includes(mode)) {
+      c.research.creatureLevels[44]=mode==="weaker"?21:20;
+      m.yields[44]={n:1,sum:4500};
+      const p={...far,wcid:44,samples:1,objCellId:mode==="nearby"?0x46220001:far.objCellId};
+      c.research.grounds=[p];
+      if (mode==="observed") c.fieldSightings=new Map([[44,{...p,at:c.now}]]);
+      if (mode==="paid") c.research.fieldResults=[p];
+    }
+    assert.equal(!!d.consider(pose,[],[]),["pair","peer","landing","lost-hp","lone"].includes(mode),mode);
     if (!d.active) continue;
     assert.ok(m.dungeons.open.outdoor.recovering);
+    if (mode==="lone") assert.equal(m.dungeons.open.outdoor.replacedSighting.wcid,44);
     c.bot.host.TryGetObjectIntProperty=(guid,prop)=>prop===86 ? 1 : 275;
     d.arrival(hall.objCellId);
     d.observe(hall,[],[gate]);
-    if (mode==="landing") c.stats.vitals[1].current=95;
+    if (mode==="landing" || mode==="lost-hp") c.stats.vitals[1].current=95;
     m.elapsed+=30000;
     d.arrival(landing.objCellId);
     d.observe(landing,[],[]);
-    assert.equal(field.active,mode==="pair");
+    assert.equal(field.active,["pair","peer","lone"].includes(mode));
   }
   for(const mode of ["pair","third","unknown","low","peer"]) {
     const {c,m,d,town}=make();

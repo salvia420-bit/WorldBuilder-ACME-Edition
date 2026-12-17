@@ -414,17 +414,21 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     // including the neighbours of a different type.
     const known=m.yields?.[plan.wcid];
     if (c.health.vitae) {
-      // Only revisit a familiar, lower-tier pair while working off
-      // the last few percent. Require placed creatures, a short walk
-      // and no other nearby ACC spawns, including alternate generators.
-      if (!(plan.target>=.75*c.stats.level && plan.target<=.8*c.stats.level &&
+      // A familiar pair below the character's level may still be in
+      // the peer band. Check both walks and require two distinct
+      // placements with no nearby extra spawns or generators.
+      if (!(plan.target>=.75*c.stats.level && plan.target<c.stats.level &&
           known?.n>=6 && known.sum>0 && plan.metres<=800 && plan.samples===2 &&
-          recoveryCapacity(c))) continue;
+          !plan.exposure?.penalty && recoveryCapacity(c))) continue;
+      const from=recall ? home:pose;
+      if (crossesHazard(worldXY(from.objCellId,from.x,from.y),worldXY(via.objCellId,via.x,via.y),
+          approachHazards(c,research.regional || [],live,recall ? home : undefined))) continue;
       const neighbours=town.grounds.filter(p=>{
         const [x,y]=worldXY(p.objCellId,p.x,p.y);
         return Math.hypot(x-plan.center[0],y-plan.center[1])<=96;
       });
-      if (neighbours.length!==2 || !neighbours.every(p=>p.wcid===plan.wcid && p.via==="placed")) continue;
+      if (neighbours.length!==2 || !neighbours.every(p=>p.wcid===plan.wcid && p.via==="placed") ||
+          distance(neighbours[0],neighbours[1])<1) continue;
       plan.recovering=true;
       plan.reserveUses=8;
     }
@@ -841,9 +845,15 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
             p.metres+distance(pose,t.gate)+120<=.8*localPeer.metres;
         }
         if (!localPeer || sparse && p.dungeon) return true;
-        if (!t.town || p.trial || p.recovering || p.target<localPeer.target) return false;
+        if (!t.town || p.trial || p.target<localPeer.target) return false;
         const approach=t.direct ? 0 : t.home ? distance(t.home,t.gate)+120 : distance(pose,t.gate);
         const travel=p.metres+approach+120;
+        // The two isolated placements already passed the recovery
+        // checks. Prefer them to a distant, uncorroborated sighting
+        // only if the whole trip is shorter and the fit is better.
+        if (p.recovering) return unconfirmed && p.target>=.8*level &&
+          travel<localPeer.metres && p.score>=localPeer.score+.5 &&
+          !(p.mix.total>=6 && p.mix.matches*3<p.mix.total);
         if (weakArea) return !!p.dungeon && p.nearShare>=.8 && p.samples>=8 &&
           !p.exposure?.penalty && travel<=Math.min(900,localPeer.metres+600);
         const shorter=unconfirmed && travel<=.8*localPeer.metres;
