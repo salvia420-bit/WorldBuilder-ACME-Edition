@@ -78,6 +78,10 @@ export function recordedSupply(m,i) {
   }
 }
 
+export function repeatedDepletion(d,now) {
+  return d?.n>=2 && d.low>=0 && d.low<=.12 && d.at>=0 && d.at<=now && now-d.at<=1800000;
+}
+
 export function staminaNeeds(c,items,room) {
   const {memory:m,bot,now,stats}=c,d=m.staminaDemand,g=c.research?.stamina;
   if (c.variant!=="adaptive" || c.expedition || !m.quests.earlyExit || m.assignment || m.withdrawing ||
@@ -98,8 +102,7 @@ export function staminaNeeds(c,items,room) {
   // at a marginal cost of at most 0.1 percentage point. Never cross
   // 100% to do this or count temporary Strength toward capacity.
   const burden=bot.host.TryGetBurden?.(), base=loadAfter(c,0);
-  if (burden>100 && !m.burdenHold && d.n>=2 && d.low>=0 && d.low<=.12 &&
-      now-d.at<=1800000 && !(m.lightReserveAt>now-900000) &&
+  if (burden>100 && !m.burdenHold && repeatedDepletion(d,now) && !(m.lightReserveAt>now-900000) &&
       coins>=reserve+potion.value && loadAfter(c,potion.weight)<=Math.min(150,base+.1))
     return {coins,reserve,wanted:[potion],strong,lightReserve:true};
 }

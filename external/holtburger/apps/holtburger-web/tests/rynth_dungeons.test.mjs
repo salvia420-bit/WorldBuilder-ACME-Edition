@@ -1462,7 +1462,7 @@ test("two independently observed Town Network transfers can start a surface jour
   // A high kit count cannot substitute for a buyer. Require fresh
   // personal terms and appraise the actual load again on arrival.
   for (const mode of ["sale","one","young","stale","no-sale","no-proof","no-fatigue","combat",
-    "changed","new-stock","relieved","lost-buyer","regular","no-price"]) {
+    "changed","new-stock","relieved","lost-buyer","regular","no-price","drained","once","late","light"]) {
     const {c,m,d,town,events}=make();
     const key="shop:22:976,272",stall={...landing,objCellId:0x7a220001,wcid:22,name:"Shopkeeper",
       kind:"vendor",via:"placed",supplierKey:key,samples:6};
@@ -1473,10 +1473,12 @@ test("two independently observed Town Network transfers can start a surface jour
     m.meleeBuild=mode!=="no-proof";
     m.loot={22:311,44:311};
     m.staminaDemand={n:mode==="no-fatigue"?1:2,at:c.now-60000,low:.2};
+    const depleted=["drained","once","late","light"].includes(mode);
+    if (depleted) m.staminaDemand={n:mode==="once"?1:3,at:c.now-(mode==="late"?1800001:60000),low:0};
     c.bot.host.nearbyRangeM=60;
     c.bot.combat.underAttack=()=>mode==="combat";
     c.health.expected=112;
-    let burden=mode==="young"?119:144;
+    let burden=mode==="young"?119:mode==="light"?100:depleted?107:144;
     c.pack=()=>({kits:10,kitUses:184,pyreals:122,free:12,mainFree:4,burdenPercent:burden});
     c.bot.host.TryGetPackRoom=()=>({main:{free:4},freeItemSlots:12});
     c.bot.host.TryGetBurden=()=>burden;
@@ -1487,7 +1489,7 @@ test("two independently observed Town Network transfers can start a surface jour
     if(mode==="one") items.pop();
     d.consider(pose,items,[]);
     const plan=events.find(e=>e.type==="field-transit-plan");
-    const offered=["sale","changed","new-stock","relieved","lost-buyer"].includes(mode);
+    const offered=["sale","changed","new-stock","relieved","lost-buyer","drained"].includes(mode);
     assert.equal(plan?.offers,offered ? 2:undefined,mode);
     if (!offered) continue;
     assert.equal(plan.refill,undefined);
@@ -1500,7 +1502,7 @@ test("two independently observed Town Network transfers can start a surface jour
     if(mode==="lost-buyer") m.markets[key].blocked=1;
     d.arrival(landing.objCellId);
     d.observe(landing,items,[]);
-    assert.equal(m.saleVisit?.key,mode==="sale"?key:undefined,mode);
+    assert.equal(m.saleVisit?.key,mode==="sale" || mode==="drained"?key:undefined,mode);
     assert.equal(m.resupply,undefined);
   }
   // A pilot with one use left hit the solid door of its own healer.

@@ -8,6 +8,7 @@ import { localAlternative, paidStall } from "./resupply.js";
 import { healer, retrySupplier, tradeRoom, paidOffers } from "./economy.js";
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
+import { repeatedDepletion } from "./stamina.js";
 import { portalApproach, roomGoals, roomPressure } from "./rooms.js";
 import { dungeonRecovery, fasterStaminaRest } from "./recovery.js";
 import { gateContact, portalRefusal } from "./access.js";
@@ -525,8 +526,12 @@ function provenRefill(c,pose,live,admits,pack,afterReturn,items) {
   // fatigue and a defense penalty can justify a sale even though
   // another healing kit would be of little use.
   const demand=m.staminaDemand;
+  // Even a 7% penalty coincided with five bouts of exhaustion and
+  // death at zero stamina. For a smaller penalty require repeated,
+  // recent depletion into the emergency band before leaving the field.
+  const draining=pack?.burdenPercent>100 && repeatedDepletion(demand,now);
   const selling=!afterReturn && items?.length>0 && pack?.kits>0 && pack.kitUses>=6 &&
-    pack.burdenPercent>=120 && pack.burdenPercent<150 && m.meleeBuild &&
+    (pack.burdenPercent>=120 || draining) && pack.burdenPercent<150 && m.meleeBuild &&
     demand?.at<=now && now-demand.at<3600000 && (demand.n>=2 || demand.low<=.1) &&
     !!host?.TryGetPackRoom && !(m.saleVisit?.until>now);
   // The last charge can last for hours when scouting. A failed
@@ -649,7 +654,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   const results = [], excluded = {}, transfers=[];
   const group=!inHub && productiveGroup(c,pose,live);
   const paid=!inHub && health?.vitae && recentPeerGroup(c,pose,live);
-  if (!inHub && !group && !afterRest && live && (pack?.kitUses<=4 || pack?.burdenPercent>=120)) {
+  if (!inHub && !group && !afterRest && live && (pack?.kitUses<=4 || pack?.burdenPercent>100)) {
     const transfer=provenRefill(c,pose,live,admits,pack,false,items);
     if (transfer) return {options:[],transfer};
   }
