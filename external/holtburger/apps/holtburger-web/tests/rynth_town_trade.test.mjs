@@ -7,7 +7,7 @@ import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
 import {tradeRoom,shopOrder,needsShop,observeMarket} from "../rynth/cybernetic/economy.js";
 import {goals} from "../rynth/cybernetic/planner.js";
-import {townCounters} from "../rynth/cybernetic/resupply.js";
+import {buyerReturn,prepareSupply,townCounters} from "../rynth/cybernetic/resupply.js";
 import {counterTrip} from "../rynth/cybernetic/dungeons.js";
 
 const trade=townGuide(JSON.parse(readFileSync(new URL("../data/spells-catalog.json",import.meta.url))).spells);
@@ -121,6 +121,50 @@ test("town visits follow the outstanding goods across categories and honor live 
   assert.equal(visit().size,1);
   m.assignment={};
   assert.equal(visit(),undefined);
+});
+
+test("a dry loaded hunt can recall to a proven buyer without waiting to run out of kits",()=>{
+  const {h,c,m,items,add,room,stats,cash}=healer();
+  c.kitUses=177;
+  c.now=m.elapsed=1800000;
+  c.health={deficit:1,pressure:.2};
+  c.bot.combat={underAttack:()=>false};
+  h.nearbyRangeM=60;
+  h.RecallToLifestone=()=>true;
+  h.TryGetBurden=()=>95;
+  const home=m.returnPoint={objCellId:0x12340001,x:10,y:10,z:5,at:200000};
+  const pose={...home,objCellId:0x17340001};
+  const smith={...home,kind:"vendor",via:"placed",objCellId:0x12340100,wcid:712,name:"Sedor Wystan the Blacksmith",x:137};
+  c.research.townBuyers=[smith];
+  m.prospects={recent:[{at:400000,gain:3500}]};
+  const key="shop:712:"+smith.objCellId;
+  const site=m.markets[key]={blocked:0,sold:400000};
+  for (let i=0;i<6;i++) add(303,"Hand Axe",1,{validLocations:0x100000,skill:45});
+  const ask=(live=[])=>buyerReturn(c,pose,items,live);
+  assert.equal(ask(),undefined);
+  site.quote={at:400000,terms:{buyAcceptCategories:1,buyMultiplier:.75}};
+  assert.equal(ask(),key);
+  assert.equal(ask([{...pose,kind:"creature"}]),undefined);
+  site.blocked=1;
+  assert.equal(ask(),undefined);
+  site.blocked=0;
+  site.refused=Object.fromEntries(room().goods.slice(0,3).map(i=>[i.guid,c.now+1000]));
+  assert.equal(ask(),undefined);
+  delete site.refused;
+  m.prospects.recent.push({at:c.now-10,gain:5000});
+  assert.equal(ask(),undefined);
+  c.research.stamina={elixir:2470,refs:["ACC"]};
+  m.staminaDemand={level:30,at:c.now-3000,n:3,low:.02};
+  assert.equal(ask(),key);
+  stats.vitals[3].current=55;
+  assert.equal(ask(),undefined);
+  assert.equal(prepareSupply(c,pose,items,[]),true);
+  assert.equal(m.fatigue.supplier,key);
+  assert.equal(m.fatigue.target,Math.ceil(.55*stats.vitals[3].max));
+  delete m.fatigue;
+  stats.vitals[3].current=150;
+  cash.stackSize=350;
+  assert.equal(ask(),undefined);
 });
 
 test("finish an interrupted multi-vendor sale at a proven pawn shop in another town",()=>{

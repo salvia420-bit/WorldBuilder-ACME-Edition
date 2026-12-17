@@ -444,23 +444,54 @@ export function supplyReturn(c,pose,items,live) {
   return supplierNearHome(c,pose,items,live,false);
 }
 
+// Revisit a buyer near a verified recall landing when a loaded hunt
+// has dried up or has exhausted its stamina supplies. Quoted terms
+// qualify the walk. The live counter must still accept each item.
+function homeBuyer(c,items) {
+  const {memory:m,now,health,research:r,bot:{host}}=c;
+  const recent=m.prospects?.recent;
+  if (!r?.trade || !r.townBuyers?.length || !m.meleeBuild || !host.TryGetPackRoom ||
+      !host.TryGetBurden || m.prospects?.open || m.dungeons?.open || m.research?.pair ||
+      m.saleVisit?.until>now || m.resupply?.until>now || m.roaming?.departing ||
+      m.burdenHold || m.injury?.at>now-30000 || health?.vitae ||
+      !(health?.pressure<=.5 && health.deficit<=3)) return;
+  const burden=host.TryGetBurden(), empty=needsElixirStop(c,items);
+  const dry=recent?.length && now>=600000 && !recent.some(p=>p.at>now-600000);
+  if (!(burden>0 && burden<150 && (empty || burden>=90 && dry))) return;
+  const room=tradeRoom(host,items,m,r.trade);
+  if (!(room?.goods?.length>=6 && room.main.free>=2 && room.freeItemSlots>=2)) return;
+  let best;
+  for (const p of r.townBuyers) {
+    const metres=distance(m.returnPoint,p);
+    if (p.via!=="placed" || p.kind!=="vendor" || !p.wcid || !(metres<=200)) continue;
+    const key="shop:"+p.wcid+":"+tile(p),site=m.markets?.[key];
+    if (!(site?.blocked===0 && site.sold>=0 && now>=site.sold && now-site.sold<21600000) ||
+        m.cooldown[key]>now) continue;
+    const {n,known}=likelySales(p,site,room.goods,now);
+    if (known && n>=4 && (!best || n>best.n || n===best.n && metres<best.metres))
+      best={key,n,metres};
+  }
+  return best?.key;
+}
+
 // A jewellery duplicate can pay for a kit, but shops selling kits
 // often exclude jewellery. Seek terms from a nearby outdoor specialist
 // after repeat failures at the indoor counter. Never assume a sale.
-export function buyerReturn(c,pose,items,live) {
+export function buyerReturn(c,pose,items,live,prepare=false) {
   const {memory:m,stats,now,bot}=c,home=m.returnPoint,hp=stats.vitals[1];
   const buyers=c.research?.outdoorBuyers;
-  if (!buyers?.length || !m.quests.earlyExit || m.assignment || m.withdrawing || m.fatigue ||
+  if (!m.quests.earlyExit || m.assignment || m.withdrawing || m.fatigue ||
       m.pending || m.recoveringSince!=null || m.danger?.until>now || m.shopAfter>now ||
       m.recallAfter>now || m.cooldown.recall>now || m.saleAfter>now ||
       !pose?.objCellId || isEnvCellId(pose.objCellId) || !home?.objCellId || isEnvCellId(home.objCellId) ||
       !(now>=home.at && now-home.at<7200000 && distance(home,pose)>420 &&
-        stats.level>=10 && hp.current>=.9*hp.max && staminaFraction(stats)>=.55 &&
-        (c.kitUses===0 && !items.some(healingKit) || c.kitUses===1 && lowKit(items,1)) &&
-        count(items,273)<100) ||
+        stats.level>=10 && hp.current>=.9*hp.max && staminaFraction(stats)>=(prepare ? .2:.55)) ||
       !bot.host.RecallToLifestone || !(bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0) ||
-      bot.combat.locked || bot.combat.underAttack?.()!==false ||
-      !Array.isArray(live) || live.some(p=>p.kind==="creature" && distance(pose,p)<=48)) return;
+      bot.combat.locked || !Array.isArray(live) || !prepare && (bot.combat.underAttack?.()!==false ||
+        live.some(p=>p.kind==="creature" && !(distance(pose,p)>48)))) return;
+  if (c.kitUses>=6) return homeBuyer(c,items);
+  if (prepare || !buyers?.length || count(items,273)>=100 ||
+      !(c.kitUses===0 && !items.some(healingKit) || c.kitUses===1 && lowKit(items,1))) return;
   const room=bot.host.TryGetPackRoomCached?.();
   if (!(room?.main?.free>=1 && room.freeItemSlots>=1) ||
       !surplus(items,m).some(i=>i.itemType===8)) return;
@@ -484,14 +515,15 @@ export function buyerReturn(c,pose,items,live) {
 export function prepareSupply(c,pose,items,live) {
   const {now,memory:m,stats}=c;
   const hp=stats.vitals[1],st=stats.vitals[3];
+  const loaded=c.kitUses>=6;
   if (m.fatigue || m.supplyPrepareAfter>now || m.fatigueAfter>now || m.roaming?.departing ||
       m.recoveringSince!=null || !(stats.level>=10 && hp.current>=.8*hp.max && staminaFraction(stats)>=.2) ||
-      !(c.kitUses<6) || m.burdenHold || m.research?.pair ||
-      !(c.bot.combat.underAttack?.()===true || staminaFraction(stats)<.35 ||
+      m.burdenHold || m.research?.pair ||
+      !(c.bot.combat.underAttack?.()===true || staminaFraction(stats)<(loaded ? .55:.35) ||
         live.some(p=>p.kind==="creature" && distance(pose,p)<30))) return false;
-  const supplier=supplierNearHome(c,pose,items,live,true);
+  const supplier=loaded ? buyerReturn(c,pose,items,live,true) : supplierNearHome(c,pose,items,live,true);
   if (!supplier) return false;
-  const target=Math.ceil(st.max*.35);
+  const target=Math.ceil(st.max*(loaded ? .55:.35));
   m.supplyPrepareAfter=now+300000;
   m.fatigue={start:now,before:st.current,target,supplier};
   c.emit("supply-clear",{key:supplier,stamina:st.current,target,metres:distance(m.returnPoint,pose)});

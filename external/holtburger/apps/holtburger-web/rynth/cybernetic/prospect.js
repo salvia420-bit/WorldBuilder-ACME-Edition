@@ -961,6 +961,7 @@ export function challengePlan(c,pose,review,remote,town,alternatives) {
       (exposure?.penalty ?? 0) + support +
       cluster + (corroborated ? .5 : 0) + 3*(p.target>=.8*level) + 2*p.target/level + Math.min(p.samples,6)*.15 +
       (p.known ? .4 : 0) + Math.min(1,gain/typical/3) - p.metres/1200;
+    if (review.quiet && !peer && (!(score>0) || p.metres>1200)) continue;
     const better=!best || (peer===(best.target>=.8*level) ? score>best.score : peer);
     if (!better && !alternatives) continue;
     const option = {...p,score,mix,exposure,outcomes:outcomesHere,localWins,sparse:sparse || undefined,
