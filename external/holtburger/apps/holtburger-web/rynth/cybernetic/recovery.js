@@ -543,10 +543,10 @@ function overmatchedPair(c,pose,live) {
 // A level-50 wasp caught a level-25 runner at the end of an escape
 // leg. A new combat lock stopped the next step at full HP. Preserve
 // movement across headings while a much stronger attacker is close.
-function pursuit(c,pose,live) {
+function pursuit(c,pose,live,continuing=false) {
   const {memory:m,bot,stats,goal}=c,levels=c.research?.creatureLevels;
   if (!levels || !(stats?.level>=10) || !Array.isArray(live) ||
-      bot.combat.locked || bot.combat.underAttack?.()!==true ||
+      bot.combat.locked && !continuing || bot.combat.underAttack?.()!==true ||
       !(bot.host?.nearbyRangeM>=24 || bot.host?.nearbyRangeM===0) ||
       m.assignment || m.pending || m.dungeons?.open || m.roaming?.departing ||
       goal && (!["scout","retrace","revisit","hunt"].includes(goal.kind) ||
@@ -642,9 +642,21 @@ export function fieldWithdrawal(c) {
     const pinned=active && breakAway?.crowd && reserve<=.15 && c.health?.load?.percent>100 &&
       bot.combat.underAttack?.()===true && distance(pose,breakAway.pose)<24 &&
       new Set(fieldFoes(bot.host,pose,live).map(p=>p.guid)).size>=3;
-    const chased=breakAway?.pursuer && pursuit(c,pose,live);
-    if (breakAway && (!field || m.assignment || m.dungeons?.open || c.now-breakAway.at>=(pinned ? 35000:20000) ||
+    // Field's 20 seconds expired in a locked fight, three enemies
+    // still within reach. Preserve the movement opportunity after the
+    // kill while a stronger group is still attacking. Never cancel
+    // the fight or extend on a stale sighting.
+    const chased=field && breakAway?.pursuer && pursuit(c,pose,live,true);
+    const pressedRun=active && chased && reserve<=.4 &&
+      new Set(fieldFoes(bot.host,pose,live).map(p=>p.guid)).size>=2;
+    const limit=pinned || pressedRun ? 35000:20000;
+    if (breakAway && (!field || m.assignment || m.dungeons?.open || c.now-breakAway.at>=limit ||
         distance(pose,breakAway.pose)>=(chased ? 108:48))) breakAway=undefined;
+    if (pressedRun && breakAway && !breakAway.extended && c.now-breakAway.at>=20000) {
+      breakAway.extended=true;
+      c.emit("retreat-extended",{pursuer:chased,hp:hp.current,stamina:c.stats.vitals[3].current,
+        elapsedMs:c.now-breakAway.at,limit});
+    }
     if (field) recent.push({ hp: hp.current, at: c.now });
     const landing = !!field && (m.dungeons?.recoverUntil > c.now && hp.current < hp.max * .5 ||
       noKits && m.resupply?.until>c.now && m.returnPoint?.at<=c.now && c.now-m.returnPoint.at<120000 &&
@@ -731,6 +743,7 @@ export function fieldWithdrawal(c) {
       // Long retreats can outlast every ordinary destination cooldown.
       // Count the return delay from recovery, even across a reconnect.
       if (retreat) m.withdrawalOrigin = { pose: { ...pose }, peerAt:breakAway?.at,
+        ...(breakAway?.pursuer && {pursuer:breakAway.pursuer}),
         ...(breakAway?.crowd && {crowd:true}),
         ...(breakAway?.pair && {pair:true}) };
       else if (!field) delete m.withdrawalOrigin;

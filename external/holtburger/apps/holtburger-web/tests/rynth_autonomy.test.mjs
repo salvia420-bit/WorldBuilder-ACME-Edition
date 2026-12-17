@@ -4635,3 +4635,44 @@ test("a mixed mean can conceal a shortage of near-level fights, with no departur
     assert.equal(!!m.routeTrialUntil,mode==="field",mode);
   }
 });
+
+test("Field can resume withdrawing after a long lock in the same stronger group",()=>{
+  for (const mode of ["attacking","gone","single","duplicate","restored","town","supply","unknown"]) {
+    const {c,memory:m,events}=fixture();
+    const hp={current:161,max:161},st={current:87,max:229};
+    c.stats={level:33,vitals:{1:hp,3:st}};
+    c.bot={host:{nearbyRangeM:48},combat:{kills:0,locked:0,underAttack:()=>true},router:{state:"WALK"}};
+    c.goal={kind:"scout"};
+    c.research.creatureLevels={1:50,1608:40,1756:15};
+    const group=[1,1608,1756].map((wcid,i)=>({...pose,x:pose.x+2+i,wcid,kind:"creature",guid:31+i}));
+    const w=fieldWithdrawal(c);
+    const scan=()=>w.observe(pose,hp,true,false,group);
+    assert.equal(scan(),true);
+    assert.equal(m.withdrawalOrigin.pursuer,50);
+    c.goal.retreat=true;
+    c.bot.combat.locked=32;
+    hp.current=93;
+    st.current=mode==="restored"?160:43;
+    if (mode==="gone") c.bot.combat.underAttack=()=>false;
+    if (mode==="single") group.length=1;
+    if (mode==="duplicate") group.splice(1,2,{...group[0]});
+    if (mode==="town") group.push({...pose,kind:"portal"});
+    if (mode==="supply") m.pending={kind:"sell"};
+    if (mode==="unknown") c.bot.host.nearbyRangeM=10;
+    m.elapsed+=20598;
+    assert.equal(scan(),mode==="attacking",mode);
+    if (mode!=="attacking") continue;
+    assert.equal(w.clearing(),false);
+    assert.equal(c.bot.combat.locked,32);
+    m.elapsed+=6000;
+    st.current=20;
+    c.bot.combat.locked=0;
+    c.bot.combat.kills++;
+    group.splice(1,1);
+    assert.equal(scan(),true);
+    assert.equal(w.clearing(),true);
+    assert.equal(events.filter(e=>e.type==="retreat-extended").length,1);
+    m.elapsed+=9000;
+    assert.equal(scan(),false);
+  }
+});

@@ -265,7 +265,12 @@ export function provision(c) {
         rows.push({ guid, wcid, type: result.type });
     }
     if (bottles.length) {
-      bottles.sort((a,b)=>fraction<=.12 ? b.boost-a.boost : a.boost-b.boost);
+      // Fresh spent several small doses a few seconds apart while
+      // withdrawing, then reached 10 stamina. Keep the 25% trigger
+      // and favor a full dose while fighting or trying to get clear.
+      const pressured=memory.withdrawing || bot.combat?.underAttack?.()===true;
+      const strong=fraction<=.12 || pressured && vitals[VITAL.STAMINA].max-stamina>=65;
+      bottles.sort((a,b)=>strong ? b.boost-a.boost : a.boost-b.boost);
       rows.push(...bottles.map(({boost,...row})=>row));
       // At zero the HP kit has already been withheld. Avoid spending
       // the remaining item action on mana while a bottle is usable.
