@@ -956,6 +956,38 @@ test("one distant sighting in a weak field can be rehabilitated by local XP or a
   assert.equal(pick().source,"sighting");
 });
 
+test("a long interrupted lower-tier walk requires stronger evidence for the next distant fallback",()=>{
+  for (const mode of ["live","history","arrived","short","session","older","previous-tier","nearby","confirmed","peer"]) {
+    const {c,m,s,study,target,options}=rangeFixture();
+    c.stats.level=28;
+    c.pack=()=>({kits:2,kitUses:20});
+    c.health={pressure:.1,deficit:0};
+    const a={...target,objCellId:target.objCellId+0x6000000,wcid:1760,samples:1};
+    c.research={creatureLevels:{8:8,1760:20},grounds:[a],regional:[]};
+    m.yields={1760:{n:4,sum:14560}};
+    const pick=()=>challengePlan(c,pose,{level:28,low:true,mean:8,typical:1040});
+    assert.ok(pick().metres>1200);
+    if (mode==="live") {
+      study.steer(options,pose);
+      assert.equal(s.open.wcid,1760);
+      m.elapsed+=160000;
+      study.finish("stalled",pose);
+      s.cooldowns=[];
+      delete s.intermediateAfter;
+    } else {
+      const duration=mode==="short"?90000:300000;
+      const event={challenge:true,target:20,reason:mode==="session"?"session":"stalled",
+        level:mode==="previous-tier"?24:28,at:c.now-(mode==="older"?900000:5000),
+        remaining:750,duration,travelMs:duration,fieldXp:mode==="arrived"?0:undefined};
+      reconsiderInterrupted(s,c.now,[{data:JSON.stringify(event)}],28);
+    }
+    if (mode==="nearby") a.objCellId=target.objCellId;
+    if (mode==="confirmed") a.samples=2;
+    if (mode==="peer") c.research.creatureLevels[1760]=25;
+    assert.equal(!!pick(),!["live","history"].includes(mode),mode);
+  }
+});
+
 test("a new ACC peer group en route can replace an intermediate destination before arrival",()=>{
   const {c,m,study,s,options,events}=rangeFixture();
   c.stats.level=29;

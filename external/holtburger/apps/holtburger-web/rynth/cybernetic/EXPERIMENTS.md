@@ -1497,3 +1497,10 @@ changes were introduced and the last window predates the guard fix.
   - An [optional ACE patch](../../docs/rynth-ace-doors/README.md)
     covers missing door recipients after a reconnect. It was tested
     separately. The server in these field trials is unchanged.
+- Three single sightings prompted the level-28 pilot to pursue
+  level-20 targets 2,036, 1,813 and 2,159 m away. The walks ended in
+  exhaustion, withdrawal and a stall. After a lower-tier trip fails
+  before arrival with at least 150 s spent and over 240 m remaining,
+  require more than one distant sighting for 15 minutes. A second
+  report, nearby peer placements or peer awards can support that
+  choice. Leads within 1,200 m and in-band hunts remain available.
