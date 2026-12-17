@@ -69,6 +69,16 @@ test("a paid buyer gets only identified, ordinary off-skill drops while over cap
   assert.equal(offer().item,6);
   const naginata={...club,wcid:7797,guid:8,name:"Acid Naginata",weaponSkill:0};
   assert.equal(offer({},naginata).item,8);
+  const pair=(spellBook,change={},item={})=>offer({TryGetObjectAppraisal:()=>({...reply,spellBook})},
+    item,{staminaDemand:{n:3,low:0,at:0,...change}});
+  assert.equal(pair([1612,1623]).item,6);
+  assert.equal(pair([1602,1613]).item,6);
+  for (const book of [[1612,2598],[1612,1613],[1612,1623,1588],[1602,1623],[1612,5154],[1612,null]])
+    assert.equal(pair(book),null);
+  assert.equal(pair([1612,1623],{n:1}),null);
+  assert.equal(pair([1612,1623],{at:2}),null);
+  assert.equal(pair([1612,1623],{low:.13}),null);
+  assert.equal(pair([1612,1623],{},{value:1601}),null);
   assert.deepEqual(tradeRoom(h,[held,naginata,club],m).weapons.map(i=>i.guid),[6,8]);
   for (const change of [{identifySuccess:false},{guid:8},{weaponProfile:{weapon_skill:44}},
     {spellBook:[1,2]},{spellBook:null},{weaponProfile:null}])
