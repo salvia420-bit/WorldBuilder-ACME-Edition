@@ -149,9 +149,9 @@ export function tradeRoom(host, items, memory, guide) {
   return { ...room, heavy:true, ...(weapons.length && {weapons}) };
 }
 
-export function keepLight(memory,burden) {
+export function keepLight(memory,burden,ceiling=98) {
   return memory.quests?.earlyExit && Number.isFinite(burden) &&
-    (memory.limitLoot ? burden>92 : burden>=98);
+    (memory.limitLoot ? burden>ceiling-6 : burden>=ceiling);
 }
 
 // A loaded hunter can have plenty of kits. Plan a return only on

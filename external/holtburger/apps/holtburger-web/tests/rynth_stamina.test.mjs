@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { RynthWebHost } from "../rynth/webhost.js";
 import { transactions, confirmed } from "../rynth/cybernetic/actions.js";
-import { observeMarket, repeatedLoad } from "../rynth/cybernetic/economy.js";
+import { keepLight, observeMarket, repeatedLoad } from "../rynth/cybernetic/economy.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { provision } from "../rynth/cybernetic/provision.js";
 import { localPreparation, shopArrival } from "../rynth/cybernetic/resupply.js";
 import { createSupplies } from "../rynth/vt/support/supplies.js";
-import { lootFits, staminaGuide, replayFatigue, replayLoad, observeStamina, staminaNeeds, staminaMarket, staminaOrder,
+import { lootCeiling, lootFits, staminaGuide, replayFatigue, replayLoad, observeStamina, staminaNeeds, staminaMarket, staminaOrder,
   recordedSupply, rememberSupply } from "../rynth/cybernetic/stamina.js";
 
 const claims=[["base_value","75"],["burden","15"],["effect","restores 25 Stamina via boost property pair"]]
@@ -63,6 +63,38 @@ test("inventory changes refresh live burden between stat snapshots on a hydrated
   assert.equal(h.TryGetBurden(),97);
   session.playerBurden=undefined;
   assert.equal(h.TryGetBurden(),null);
+});
+
+test("a funded pilot leaves the observed Strength loss in reserve for supplies and combat",()=>{
+  const {h,c,m,str,items,order,room}=setup();
+  c.research.trade={};
+  room.freeItemSlots=24;
+  str.base=str.current=181;
+  items[1].stackSize=5000;
+  assert.equal(lootCeiling(c,items),98);
+  m.auraAt=0;
+  c.lootCeiling=lootCeiling(c,items);
+  assert.equal(c.lootCeiling,100*161/181);
+  let burden=88;
+  h.TryGetBurden=()=>burden;
+  h.TryGetObjectIntProperty=(id,k)=>k===5 ? id:null;
+  assert.equal(lootFits(c,75),true);
+  assert.equal(lootFits(c,175),false);
+  assert.equal(lootFits(c,null),false);
+  str.current=191;
+  assert.equal(lootFits(c,75),false);
+  str.current=181;
+  burden=89;
+  m.limitLoot=keepLight(m,burden,c.lootCeiling);
+  assert.equal(m.limitLoot,true);
+  assert.equal(keepLight(m,87,c.lootCeiling),true);
+  assert.equal(keepLight(m,82,c.lootCeiling),false);
+  assert.equal(order().amount,12);
+  c.kitUses=0;
+  assert.equal(lootCeiling(c,items),98);
+  c.kitUses=12;
+  items[1].stackSize=100;
+  assert.equal(lootCeiling(c,items),98);
 });
 
 test("project each pickup against current and unbuffed strength before it adds burden",()=>{
@@ -200,6 +232,39 @@ test("a town counter funds multiple elixirs and leaves room for kits and reagent
   bottle.stackSize=4;
   items.push({...bottle,guid:49});
   assert.equal(order(),undefined);
+});
+
+test("a low paid reserve permits a nearby proven elixir stop between sales",()=>{
+  const {m,c,items,room,h,vendor,order}=setup();
+  c.research.trade={};
+  items[1].stackSize=5000;
+  room.freeItemSlots=28;
+  h.TryGetBurden=()=>80;
+  const first={...order(),sent:true}, shop={kind:"vendor",wcid:30039,name:"Healer Deme du Laur"};
+  const stack={...elixir,guid:43,stackSize:first.amount};
+  items.push(stack);
+  rememberSupply(m,first,items);
+  c.now=m.elapsed+=7200000;
+  const stop=(metres=75)=>staminaMarket(m,staminaNeeds(c,items,room),shop,key,metres);
+  stack.stackSize=3;
+  assert.equal(stop(),undefined);
+  stack.stackSize=1;
+  assert.ok(stop()>0);
+  assert.equal(stop(91),undefined);
+  assert.equal(order().amount,11);
+  h.TryGetBurden=()=>98;
+  assert.equal(stop(),undefined);
+  h.TryGetBurden=()=>80;
+  vendor.items=[potion];
+  assert.equal(order(),undefined);
+  assert.equal(stop(),undefined);
+  vendor.items=[elixir];
+  assert.equal(order().amount,11);
+  delete m.supplied[stack.guid];
+  assert.equal(stop(),undefined);
+  m.supplied[stack.guid]={wcid:2470,remaining:1};
+  c.now=m.elapsed+=21600001;
+  assert.equal(stop(),undefined);
 });
 
 test("a potion-only healer does not block elixirs at the next buyer",()=>{

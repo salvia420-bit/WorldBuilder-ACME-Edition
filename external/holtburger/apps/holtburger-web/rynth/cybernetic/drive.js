@@ -26,7 +26,7 @@ import { readiness } from "./readiness.js";
 import { itemSheet, itemTraining, magicRank } from "./item_magic.js";
 import { lifeSheet, lifeTraining, lifeRank, lifeInventory } from "./life_magic.js";
 import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_shop.js";
-import { lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
+import { lootCeiling, lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
 import { rationNeeds, rationOrder, rationTraining, rationRank, rationCraft } from "./rations.js";
 import { weaponMagic, weaponReadiness } from "./weapon_magic.js";
 import { buyerEntrance, buyerOrder, recordRoute, scoutOrder } from "./route_policy.js";
@@ -474,12 +474,13 @@ export function drive(c) {
     // Leave room for travel before reaching the hard load limit. This
     // includes travel to buy the first replacement kit. Sales, training
     // and dungeon departures remain available.
-    const light = study ? !!(protectSupplyRoom(c,pose,items,burden) || keepLight(m,burden)) :
+    if (study) c.lootCeiling=lootCeiling(c,items);
+    const light = study ? !!(protectSupplyRoom(c,pose,items,burden) || keepLight(m,burden,c.lootCeiling)) :
       !!(c.health?.load && m.quests.earlyExit && items.some(healingKit) &&
         burden >= (m.limitLoot ? 120 : 135));
     if (light !== !!m.limitLoot) {
       m.limitLoot = light;
-      emit("loot-limit", { burden, active:light });
+      emit("loot-limit", { burden, active:light, ceiling:c.lootCeiling });
     }
     if (isEnvCellId(pose.objCellId) || lastLoot !== m.metrics.loot || m.recoveringSince != null) {
       m.dryLootMs = 0;

@@ -359,6 +359,37 @@ test("compare each part of common armor with the gear actually worn",()=>{
   assert.deepEqual(room().goods,[body,shirt,spare,boots,hammer,cuirass]);
 });
 
+test("a plain looted shield needs an identified alternative with at least its AL and no more burden",()=>{
+  const {add,h,room,items,m}=setup(), mask=0x200000;
+  const int=h.TryGetObjectIntProperty, identify=h.TryGetObjectAppraisal;
+  h.TryGetObjectIntProperty=(g,k)=>k===28 ? items.find(i=>i.guid===g)?.armor :
+    k===158 ? items.find(i=>i.guid===g)?.requirement : int(g,k);
+  const shield=(id,name,armor,weight,rest)=>add(id,name,2,{validLocations:mask,armor,weight,...rest});
+  const worn=shield(92,"Large Kite Shield",117,1380,{equipMask:mask,spells:[1483]});
+  const starter=shield(93,"Round Shield",20,690);
+  delete m.loot[starter.guid];
+  const drop=shield(93,"Round Shield",77,690);
+  const equal=shield(94,"Large Round Shield",117,1380);
+  shield(94,"Large Round Shield",120,1500);
+  shield(93,"Round Shield",70,690,{spells:[1483]});
+  shield(93,"Round Shield",70,690,{attuned:true});
+  shield(93,"Quest Shield",70,690);
+  assert.deepEqual(room().goods,[equal]);
+  const buckler=shield(44,"Buckler",84,420,{spells:[1483]});
+  assert.deepEqual(room().goods,[equal,drop]);
+  buckler.requirement=7;
+  assert.deepEqual(room().goods,[equal]);
+  delete buckler.requirement;
+  h.TryGetObjectAppraisal=g=>g===buckler.guid || g===worn.guid ? undefined : identify(g);
+  assert.deepEqual(room().goods,[]);
+  h.TryGetObjectAppraisal=identify;
+  delete buckler.weight;
+  const twin=shield(93,"Round Shield",77,690);
+  assert.deepEqual(room().goods,[equal,twin]);
+  delete drop.armor;
+  assert.deepEqual(room().goods,[equal]);
+});
+
 test("appraise two-handed drops separately and sell only untrained, verified common weapons",()=>{
   const {stats,h,add,room,m,order}=setup();
   const arm=(extra={})=>add(extra.wcid || 41053,"Acid Greataxe",1,{validLocations:0x2000000,skill:41,

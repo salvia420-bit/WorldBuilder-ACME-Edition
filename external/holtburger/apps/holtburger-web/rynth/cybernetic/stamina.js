@@ -76,6 +76,15 @@ export function loadAfter(c,added) {
   return ((burden+.5)*strength.current+100*added/150)/Math.min(strength.current,strength.base);
 }
 
+// Two funded pilots lost 20 Strength in the field. Leave that space
+// free when collecting ordinary loot. A kit, reagent or elixir purchase
+// can still spend the reserve. Earlier builds need loot for their focus.
+export function lootCeiling(c,items) {
+  const base=c.stats?.attributes?.[1]?.base;
+  if (!(base>=100 && c.memory.auraAt!=null && c.kitUses>=6 && count(items,273)>=5000)) return 98;
+  return Math.min(98,100*(base-20)/base);
+}
+
 // Burden can change several times while a single corpse is open.
 // Check the current reading before sending each new pickup. Keep a
 // margin for a bottle, a quest award or a stale inventory update.
@@ -89,9 +98,10 @@ export function lootFits(c,item) {
   if (wcid && healingKit({wcid,name:h.TryGetObjectName?.(item)}) &&
       h.TryGetPlayerInventory?.()?.filter(healingKit).length>=kitTarget) return false;
   const burden=h.TryGetBurden?.(), weight=h.TryGetObjectIntProperty?.(item,5);
-  if (burden>=98) return false;
+  const ceiling=c.lootCeiling ?? 98;
+  if (burden>=ceiling) return false;
   const after=Number.isSafeInteger(weight) && weight>0 ? loadAfter(c,weight):undefined;
-  return after==null ? !(burden>=90) : after<=98;
+  return after==null ? !(burden>=ceiling-8) : after<=ceiling;
 }
 
 // A refill may arrive as a new stack or be merged into one paid stack.
@@ -152,17 +162,21 @@ export function staminaNeeds(c,items,room,seller,atCounter=false) {
   // when the last low-stamina fight was over an hour ago.
   const sold=town && Object.values(m.markets || {}).some(s=>s.blocked===0 &&
     s.sold>=0 && s.sold<=now && now-s.sold<=120000);
+  // A light pack can reach town without a recent sale. With only a
+  // couple of rescue doses left, include a nearby, known +65 counter.
+  const topUp=town && !sold && !atCounter && count(items,elixir.wcid)<=2 &&
+    Object.values(m.staminaStock || {}).some(q=>q.at<=now && now-q.at<21600000 && q.prices[elixir.wcid]>0);
   if (c.variant!=="adaptive" || c.expedition || !m.quests.earlyExit || m.assignment || m.withdrawing ||
       m.dungeons?.open || m.fatigue || m.pending || m.recoveringSince!=null ||
       (m.danger?.until>now && !homeCounter(c,seller)) ||
       !(g?.potion===378 && g.elixir===2470 && g.refs?.length && stats.level>=10 &&
-        (observed || sold || town && atCounter) && c.kitUses>=6 &&
+        (observed || sold || town && atCounter || topUp) && c.kitUses>=6 &&
         room?.main?.free>=2 && room.freeItemSlots>reserveSlots &&
         bot.combat.underAttack?.()===false && !bot.combat.locked)) return;
   const held=items.filter(i=>supplies.some(r=>r.wcid===i.wcid));
   // Some healers only stock +25 potions. Keep those for lighter
   // deficits and still buy +65 elixirs at a subsequent counter.
-  if (held.length && !(town && (atCounter || sold) &&
+  if (held.length && !(town && (atCounter || sold || topUp) &&
       held.every(i=>[potion,elixir].includes(recordedSupply(m,i))) &&
       count(held,elixir.wcid)<12)) return;
   const coins=count(items,273), reserve=100;
@@ -175,7 +189,7 @@ export function staminaNeeds(c,items,room,seller,atCounter=false) {
   }
   const wanted=(held.length ? [elixir] : strong ? [elixir,potion] : [potion,elixir]).filter(r=>
     coins>=reserve+r.value && loadAfter(c,r.weight)<=100);
-  if (wanted.length) return {coins,reserve,wanted,strong};
+  if (wanted.length) return {coins,reserve,wanted,strong,...(topUp && (held.length || !observed) && {nearby:true})};
   // A pilot died at 107% with six kit charges and no stamina.
   // shopOrder offers eligible excess gear first. If still above
   // capacity after sales, allow one 15-burden dose per 15 minutes
@@ -219,6 +233,12 @@ export function staminaMarket(m,needs,shop,key,metres) {
   if (metres>240 && !(needs.strong && shop.via==="placed" &&
       Object.values(m.markets || {}).some(s=>recentTrade(s,m.elapsed)))) return;
   const q=m.staminaStock?.[key];
+  if (needs.nearby) {
+    const price=q?.prices[elixir.wcid];
+    if (metres<=90 && q?.at<=m.elapsed && m.elapsed-q.at<21600000 && price>0 &&
+        price<=needs.coins-needs.reserve && needs.wanted.includes(elixir)) return 164;
+    return;
+  }
   if (q && q.at<=m.elapsed && m.elapsed-q.at<3600000)
     return needs.wanted.some(r=>q.prices[r.wcid]>0 && q.prices[r.wcid]<=needs.coins-needs.reserve) ? 164:0;
   // A healer's title permits an inquiry. Only the live stock and

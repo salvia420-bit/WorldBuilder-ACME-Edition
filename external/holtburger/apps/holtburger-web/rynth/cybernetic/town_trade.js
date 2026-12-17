@@ -18,6 +18,9 @@ const jewelry=new Map([[294,"Amulet"],[295,"Bracelet"],[297,"Ring"],[621,"Heavy 
   [41487,"Mechanical Scarab"],[41488,"Top"]]);
 const cloth=new Set([121,124,127,128,130,132,133,134,2587,2589,2590,2591,2592,2593,2594,2595,2596,2597,
   2598,2600,2601,2602,28606,28607,28609]);
+const shields=new Map([[44,"Buckler"],[91,"Kite Shield"],[92,"Large Kite Shield"],
+  [93,"Round Shield"],[94,"Large Round Shield"],[95,"Tower Shield"]]);
+const shield=i=>i.itemType===2 && i.validLocations===0x200000 && i.name && shields.get(i.wcid)===i.name;
 // Ordinary low-tier cuts and one-handed loot from ACE Factories/Tables/Wcids.
 // Match the world template's skill to the live appraisal. Only the
 // trained Heavy subset also goes through the spare comparison below.
@@ -135,6 +138,19 @@ export function townGoods(host,items,m,guide,eligible) {
     if (i.itemType===256 && i.validLocations===0x400000 && missile.get(id)===i.name &&
         (!i.weaponSkill || i.weaponSkill===47)) offer(i);
     if (i.itemType===8 && jewelry.get(id)===i.name) offer(i);
+    if (shield(i) && !a.spellBook.length) {
+      // A lighter shield can save stamina even at lower AL. Only sell a
+      // plain drop if the worn shield or a usable spare covers both costs.
+      const al=prop(i,28), weight=prop(i,5);
+      if (al>0 && weight>0 && items.some(p=>{
+        if (p.guid===i.guid || !shield(p) || !identified(host,p)) return false;
+        const worn=p.equipMask===0x200000;
+        if (!worn && (p.equipMask || [158,270,273,276].some(k=>prop(p,k)))) return false;
+        const other=prop(p,28), burden=prop(p,5);
+        return other>=al && burden>0 && burden<=weight &&
+          (worn || other>al || burden<weight || p.guid<i.guid);
+      })) offer(i);
+    }
     if (twoHand(i) && stats.skills[41]?.training===1 && a.weaponProfile?.weapon_skill===41 &&
         (!i.weaponSkill || i.weaponSkill===41)) offer(i);
     if (i.itemType===1 && i.validLocations===0x100000 && hand[skill]?.has(id) &&
