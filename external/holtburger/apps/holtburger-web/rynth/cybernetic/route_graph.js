@@ -181,10 +181,10 @@ export function tripWeight(rows,{time,epoch}={}) {
 export function publicTrip(t,pilot) {
   const {route,launch,via,ms,near,time,partial,epoch,deaths,closeCall,exhausted,overload,failedEntry}=t;
   return {route,launch,via,ms,near,time,partial,epoch,deaths,closeCall,exhausted,overload,failedEntry,pilot,
-    level:t.ready?.level,bands:bands(t.ready || {})};
+    local:t.local,level:t.ready?.level,bands:bands(t.ready || {})};
 }
 
-function estimate(graph,choice,state) {
+function estimate(graph,choice,state,scope) {
   const band=bands(state), key=choice.key;
   if (choice.continue) {
     // A rolling reference is not a completed trip. It can justify a
@@ -194,7 +194,10 @@ function estimate(graph,choice,state) {
       attempts:0,resolved:0,pilots:1,safe:true,supported:false};
   }
   const past=graph.trips[key] || [];
-  const sameWay=past.filter(t=>(t.via || "")===(choice.via || ""));
+  // A few seconds spent crossing a square cannot price a whole field
+  // expedition to it. Compare scout visits only with other scout visits.
+  const sameKind=past.filter(t=>!!t.local===(scope==="scout"));
+  const sameWay=sameKind.filter(t=>(t.via || "")===(choice.via || ""));
   const peers=sameWay.filter(t=>similar(t.level,state.level));
   const history=peers.filter(t=>sameBand(t.bands,band));
   // Departures within the same area have the best travel estimate. A
@@ -215,7 +218,8 @@ function estimate(graph,choice,state) {
     if (e?.costMs!=null) {costMs+=e.costMs;edges++;}
   }
   return {key,via:choice.via,...row,exact,supported,safe:riskFree,loop:flag,eligibleTrial:choice.trial,
-    omitted:past.length>row.attempts ? {direction:past.length-sameWay.length,level:sameWay.length-peers.length,
+    omitted:past.length>row.attempts ? {...(past.length>sameKind.length && {scope:past.length-sameKind.length}),
+      direction:sameKind.length-sameWay.length,level:sameWay.length-peers.length,
       readiness:peers.length-history.length,origin:history.length-row.attempts} : undefined,
     edgeCostMs:edges ? costMs : null,estimatedMs:row.resolved ? row.ms/row.resolved :
       edges ? (choice.walkMs || 0)+costMs : choice.walkMs};
@@ -225,7 +229,7 @@ function estimate(graph,choice,state) {
 // are retained for diagnosis only, including in shadow mode.
 export function compareRoutes(graph,choices,state,{canTrial=true,margin=.15,dryRate=.24,scope}={}) {
   if (!choices.length || choices[0].excluded) return;
-  const rows=choices.map(c=>c.excluded ? {key:c.key,via:c.via,excluded:c.excluded} : estimate(graph,c,state));
+  const rows=choices.map(c=>c.excluded ? {key:c.key,via:c.via,excluded:c.excluded} : estimate(graph,c,state,scope));
   const [base,...others]=rows;
   const candidates=others.filter(r=>r.safe && !r.excluded && (r.key!==base.key || r.via!==base.via));
   const supported=candidates.filter(r=>r.supported && !r.loop && r.forecast>0)

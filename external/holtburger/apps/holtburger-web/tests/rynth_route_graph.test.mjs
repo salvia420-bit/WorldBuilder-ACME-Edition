@@ -91,6 +91,47 @@ test("no level substitution, forgery, duplicate receipts or re-imported session"
   assert.equal(j.receipts.length,5);
 });
 
+test("roaming follows the receipt and observed boundaries including dry visits",()=>{
+  const {j,send,sample}=replay();
+  const a=field, b={...a,x:185}, c={...a,objCellId:0x80330102};
+  assert.notEqual(area(a),area(b));
+  const kill=(at,pose,gain)=>{
+    send(at,"xp",{gain});
+    send(at,"combat-yield",{wcid:11,level:25,gain,pose});
+  };
+  kill(1000,a,123);
+  kill(1800,b,477);
+  sample(2100,b);
+  sample(2400,a);
+  sample(2600,c);
+  kill(2800,c,840);
+  send(3100,"journey",{key:"2,2"});
+  sample(3600,b);
+  kill(3700,a,9);
+  sample(3800,c);
+  send(4200,"journey-result",{key:"2,2",reason:"measured"});
+  assert.deepEqual(j.trips.map(t=>[t.route,t.ms,t.near,t.xp,t.combatXp]),[
+    [area(a),1800,1,123,123],[area(b),600,1,477,477],[area(a),200,0,0,0],
+    [area(c),500,1,840,840],["field:2,2",1100,1,9,9]]);
+  assert.equal(total(j.segments,"ms"),4200);
+  assert.equal(new Set(j.trips.map(t=>t.id)).size,5);
+  for (const r of j.receipts.slice(0,3)) assert.equal(j.trips.find(t=>t.id===r.trip).route,r.area);
+});
+
+test("a shopping kill never becomes evidence for the next undeclared hunt",()=>{
+  const {j,send,sample}=replay(),b={...field,x:185};
+  send(10,"decision",{kind:"shop",key:"shop:12:34"});
+  send(100,"xp",{gain:99});
+  send(100,"combat-yield",{wcid:11,level:25,gain:99,pose:field});
+  sample(130,b);
+  send(150,"decision",{kind:"scout",key:"scout::123,345"});
+  send(200,"xp",{gain:5});
+  send(200,"combat-yield",{wcid:11,level:25,gain:5,pose:b});
+  sample(300,b);
+  assert.deepEqual(j.trips.map(t=>[t.reason,t.xp,t.near,t.ms]),[["prepared",99,1,200]]);
+  assert.deepEqual([j.open.local,j.open.route,j.open.xp,j.open.near,j.open.ms],[true,area(b),5,1,100]);
+});
+
 test("physics, passage, lock, missed delivery and interruption are distinct",()=>{
   const {j,send,sample}=replay();
   const use={kind:"door",guid:45,key:"door:45",pose:field,bearing:{nx:1,ny:0},source:"physics",sent:true};
@@ -416,13 +457,23 @@ test("shadow, bounded trials, live changes and stale evidence preserve the exist
   assert.equal(run(),"B");
 });
 
+test("short visits cannot substitute for field journeys and vice versa",()=>{
+  const g=graph();
+  g.trips[base.key].push(observed(base.key,3,1,{local:true}),observed(base.key,4,2,{local:true}));
+  const run=scope=>compareRoutes(g,[base,alt],full,{scope,canTrial:false});
+  assert.deepEqual(run("scout").rows.map(r=>r.near),[7,0]);
+  assert.deepEqual(run("field").rows.map(r=>r.near),[0,3]);
+  assert.equal(run("scout").index,0);
+  assert.equal(run("field").index,1);
+});
+
 test("ordinary lab forecasts allow scouting comparisons without displacing a paired trial",()=>{
   const {c,g,rows}=planner();
   const pose={...home,x:90,y:90};
   const a={...pose,kind:"scout",x:56,y:56,score:80,distance:48,test:{name:"scout",ctx:"field/dry"}};
   const b={...a,x:124,y:124,score:70};
-  g.trips[area(a)]=g.trips[base.key];
-  g.trips[area(b)]=g.trips[alt.key];
+  g.trips[area(a)]=g.trips[base.key].map(t=>({...t,local:true}));
+  g.trips[area(b)]=g.trips[alt.key].map(t=>({...t,local:true}));
   const opts=[a,b];
   assert.equal(scoutOrder(c,pose,opts),opts);
   assert.equal(rows.at(-1).suggested,area(b));

@@ -422,7 +422,8 @@ function routes(){
  const ready=b=>b.length?(+b[0]*5+1)+"–"+(+b[0]*5+5)+" · "+esc(b.slice(1).join(" ")):"—";
  put("trips",detail("Trip estimates by origin and readiness",table(
   ["Hunt","Via","From","Readiness","Resolved","Partial","Pilots","Min","Near","Near/min","Deaths","Risky trips","Failed","Safe exits"],
-  D.trips.map(t=>tr([esc(t.name),esc(t.via),esc(t.from),ready(t.bands),t.resolved,t.partial,t.pilots,num(t.ms/60000,1),t.near,num(t.rate,3),t.deaths,t.risky,t.failed,t.exits]))))+
+  D.trips.map(t=>tr([esc(t.name),t.local?"Roaming":esc(t.via),esc(t.from),ready(t.bands),t.resolved,t.partial,t.pilots,num(t.ms/60000,1),t.near,num(t.rate,3),t.deaths,t.risky,t.failed,t.exits]))))+
+  '<p>Roaming measures individual visits, including squares crossed without a kill. Planned trips include approach, preparation and return.</p>'+
   '<p>Readiness shows level range, HP reserve, stamina reserve, overload, usable kit, elixir, magic and quest stage. A question mark means unavailable. Risky trips had a death, close call, overload or exhaustion.</p>');
  const filtered=D.edges.filter(e=>e.action===$("edgeFilter").value);
  put("edges",detail("Directed attempts · "+filtered.length+" groups",table(

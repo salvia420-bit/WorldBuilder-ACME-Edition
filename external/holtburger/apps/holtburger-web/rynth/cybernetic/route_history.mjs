@@ -36,7 +36,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
   const trips=[], attempts=[], segments=[], moves=[], choices=[], builds=[], receipts=[];
   let valid=false, session, build, mode, epoch, time, seq=0, at, state={}, sample={}, here;
   let trip, phase, casting, resting, level, visit, progress=0, near=0, lastSample, disconnected;
-  let active=0, lastReview, recovery, withdrawal, magic, route, shopRest;
+  let active=0, lastReview, recovery, withdrawal, magic, route, shopRest, lastXp;
   const pending=[], crossing=new Set(), trophies=new Map();
   const stamp=()=>({pilot,session,seq,build,epoch,mode,source});
   const identity=()=>[pilot,session,seq].join("/");
@@ -111,6 +111,27 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     if (visit) moves.push({from:visit.node,to:node,fromArea:visit.area,area:here,
       at,time,route:trip?.local ? here : route || here,near,progress,session,pilot,trip:current().id});
     visit={area:here,node};
+  }
+  // Roaming has no declared destination. A measured crossing ends a
+  // visit even when the next square yields no kills. Declared journeys
+  // keep the whole approach, recovery and return on their original trip.
+  function crossLocal(place,award) {
+    if (!place || !trip) return;
+    const resume=award && !trip.route && !trip.preparing && !(trip.prepareUntil>at) &&
+      phase!=="shop" && here && (trip.matched || trip.unmatched);
+    if (!resume && (!trip.local || trip.route===place)) return;
+    // The XP event can precede both its combat receipt and the next
+    // sample. Only move its exact same-tick match along with the kill.
+    const xp=award && lastXp?.trip===trip && lastXp.at===at && lastXp.gain===award.gain ?
+      lastXp.gain : 0;
+    trip.xp-=xp;
+    const returning=phase==="return";
+    // An incidental kill on a shopping or preparation leg belongs to
+    // that leg if ordinary roaming resumes without a planned journey.
+    finish(resume ? "prepared" : "crossed");
+    if (returning) phase="return";
+    route=place;
+    Object.assign(current(),{local:true,route,origin:place,launch:place,xp});
   }
   function plan(key,e,via) {
     // A network exit can be a leg of a surface or dungeon journey.
@@ -194,6 +215,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
           e.stamina>=.65*e.maxStamina && state.stamina<.35*state.maxStamina) progress++;
       level=e.level;
       state=readiness(e.stock ? e : {...e,stock:magic});
+      crossLocal(here);
       // The campaign clock spans logins. The first few ticks can be
       // journaled before the new session has its first sheet and pose.
       if (trip) {
@@ -279,9 +301,11 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     transactions.observe(type,e,at);
     if (type==="combat-yield") {
       const match=combatReceipt(levels,e);
+      const place=area(e.pose) || here;
+      crossLocal(place,e);
       const t=current();
       if (!t.route && !t.preparing && !(t.prepareUntil>at) && phase!=="shop" && here) {
-        t.route=route=area(e.pose) || here;
+        t.route=route=place;
         t.launch=here;
         t.local=true;
       }
@@ -289,10 +313,13 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       else t.unmatched++;
       if (match.near) {t.near++;near++;}
       t.combatXp+=e.gain || 0;
-      receipts.push({pilot,session,seq,trip:t.id,area:area(e.pose) || here,time,at,
+      receipts.push({pilot,session,seq,trip:t.id,area:place,time,at,
         wcid:e.wcid,player:e.level,xp:e.gain,...match});
     }
-    if (type==="xp") current().xp+=e.gain || 0;
+    if (type==="xp") {
+      lastXp={trip:current(),at,gain:e.gain || 0};
+      trip.xp+=lastXp.gain;
+    }
     if (type==="trophy-pickup" && e.wcid) {
       const a=begin("pickup","trophy:"+e.wcid);
       trophies.set(e.wcid,{at,recipient:e.recipient,listed:e.listedXp});

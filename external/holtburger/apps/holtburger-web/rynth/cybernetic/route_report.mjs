@@ -136,9 +136,9 @@ export function projectWindow(j,start,end,describe=String) {
 
 function tripTable(trips,describe) {
   return [...group(trips.filter(t=>t.route),
-    t=>[t.route,t.launch,t.via,bands(t.ready).join(".")].join("/"))].map(([,rows])=>{
+    t=>[t.route,t.launch,t.via,t.local,bands(t.ready).join(".")].join("/"))].map(([,rows])=>{
     const t=rows[0],done=rows.filter(t=>!t.partial && t.ms>0);
-    return {name:describe(t.route),from:describe(t.launch),via:t.via,bands:bands(t.ready),...tripWeight(rows),
+    return {name:describe(t.route),from:describe(t.launch),local:t.local,via:t.via,bands:bands(t.ready),...tripWeight(rows),
       partial:rows.filter(t=>t.partial).length,partialMs:sum(rows.filter(t=>t.partial),"ms"),
       failed:sum(done,"failedEntry"),exits:sum(done,"safeExit"),trophyXp:sum(done,"trophyXp"),
       combatXp:sum(done,"combatXp"),matched:sum(done,"matched"),unmatched:sum(done,"unmatched")};

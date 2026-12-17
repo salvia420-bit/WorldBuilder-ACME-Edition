@@ -638,6 +638,11 @@ node --no-warnings rynth/cybernetic/route_report.mjs \
   recovery ends the previous local hunt. The following departure owns
   that rest even when the pilot withdraws without a fight. A trip that
   began before a restart stays partial on both sides of the break.
+  Once an undeclared local hunt starts, each change of square or
+  indoor floor starts a new visit. Keep visits with no kills. A kill
+  can locate a crossing before the next sample. Compare these local
+  visits only for ordinary scouting. A planned trip to the same square
+  has its own record with the full cost of getting there.
 * `route_feed.mjs` reads a fixed prefix of each compatible journal in time
   order. The warmup is in hours. Decisions use evidence available at that
   time. A later outcome can label only the chosen route. Old journals

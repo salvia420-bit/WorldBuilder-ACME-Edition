@@ -84,9 +84,10 @@ export function replayRoutes(root,names,db,{start,end,warmup=12*3600000}={}) {
     const choices=legacyChoices(e,sites);
     if (!choices || choices.length<2) return;
     const snapshot=routeSnapshot(feed.journals,pilot,{time,epoch,here,at,state:ready});
-    const {index,reason,rows,discount,uncertain,missing}=compareRoutes(snapshot,choices,ready,{canTrial:false});
+    const scope=e.type==="decision" ? "scout":"dungeon";
+    const {index,reason,rows,discount,uncertain,missing}=compareRoutes(snapshot,choices,ready,{canTrial:false,scope});
     const actual=choices[0].key;
-    reviews.push({...stamp,scope:e.type==="decision" ? "scout":"dungeon",baseline:actual,actual,
+    reviews.push({...stamp,scope,baseline:actual,actual,
       suggested:choices[index].key,reason,options:rows,applied:false,discount,uncertain,missing,
       rejected:e.reason,guard:"historical"});
   }});
