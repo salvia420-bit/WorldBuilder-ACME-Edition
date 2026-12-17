@@ -61,6 +61,8 @@ function examine(h, item, flags) {
 export function provision(c) {
   const { bot, memory, emit } = c;
   const h = bot.host;
+  const checks={supplied:memory.bottleChecks || {}};
+  delete memory.bottleChecks;
   const requested = new Map(), assessed = new Map(), logged = new Set();
   let nextId = 0, lastAction, pending, receipt, kitHeld = false, reserving = false;
   let busyKits=0;
@@ -223,6 +225,13 @@ export function provision(c) {
     if (hold && !kitHeld) emit("kit-exhausted", { hp: hp.current, max: hp.max });
     kitHeld = hold;
     const bottles=[];
+    // Consider only items already present on entry. Seeing a GUID
+    // disappear, change or grow invalidates it for this whole session.
+    if (items.length) for (const id of Object.keys(checks.supplied)) {
+      const i=items.find(i=>i.guid===+id);
+      if (!i || !recordedSupply(checks,i) || i.attuned || i.bonded ||
+          i.equipMask || i.requiresBackpackSlot || recordedSupply(memory,i)) delete checks.supplied[id];
+    }
     for (const item of items) {
       const { guid, wcid } = item;
       if (!guid || !wcid || item.equipMask || item.stackSize < 1) continue;
@@ -233,7 +242,8 @@ export function provision(c) {
         continue;
       }
       if (c.variant !== "adaptive" || ![IT.FOOD, IT.MISC, cooking].includes(item.itemType) || item.attuned || item.bonded) continue;
-      const paid=autonomous && recordedSupply(memory,item);
+      const checking=autonomous && recordedSupply(checks,item);
+      const paid=checking || autonomous && recordedSupply(memory,item);
       if (!paid && memory.loot?.[guid]!==wcid) continue;
       held.add(guid);
       let result = assessed.get(guid);
@@ -245,7 +255,7 @@ export function provision(c) {
         const flags = h.TryGetObjectDescFlags?.(guid);
         if (item.itemType === IT.MISC && !(flags & FOOD)) continue;
         const info = examine(h, item, flags);
-        if (info.usable && !info.identified && !info.special && (info.booster == null || info.boost == null)) {
+        if (info.usable && !info.identified && !info.special && (checking || info.booster == null || info.boost == null)) {
           if (!requested.has(request) && (paid || requested.size < 32) && h.RequestId) {
             if (nextId > c.now || memory.pending || memory.recoveringSince != null ||
                 bot.loot?.pendingItem || h.GetBusyState?.() || h.itemActionToken) continue;
@@ -262,11 +272,17 @@ export function provision(c) {
         if (!logged.has(request) && !info.awaiting) {
           logged.add(request);
           emit("supply-assessed", { wcid, itemType: item.itemType, usable: info.usable, booster: info.booster, boost: info.boost,
-            special: info.special, identified: info.identified, kind: info.type, paidStack:paid ? item.stackSize:undefined });
+            special: info.special, identified: info.identified, kind: info.type, paidStack:paid && !checking ? item.stackSize:undefined });
         }
       }
       const vital = vitals[axes[result.type]];
       if (paid && (result.boost!==paid.boost || result.booster!==4 || !result.usable || result.special)) continue;
+      if (checking) {
+        if (!result.identified || result.type!=="StaminaPotion") continue;
+        (memory.supplied ??= {})[guid]={wcid,remaining:item.stackSize};
+        delete checks.supplied[guid];
+        emit("supply-rechecked",{wcid,remaining:item.stackSize,boost:result.boost});
+      }
       // VT normally tops off idle stamina at 95%. Hold a bottle for
       // the point where a few swings could strand the next kit use.
       if (autonomous && result.type==="StaminaPotion") {

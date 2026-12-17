@@ -10,7 +10,7 @@ import { replayGrounds } from "./grounds.js";
 import { replayYields } from "./yields.js";
 import { replayProspects, reconsiderInterrupted, restorePrey } from "./prospect.js";
 import { observeMarket } from "./economy.js";
-import { replayFatigue, replayLoad } from "./stamina.js";
+import { replayFatigue, replayLoad, bottleChecks } from "./stamina.js";
 import { streetCrossing } from "./doors.js";
 import { indoorReceipt, withdrawalSample } from "./dungeons.js";
 import { provenReturn } from "./trophies.js";
@@ -224,6 +224,11 @@ export class Store {
           replayFatigue(this.memory,this.db.prepare("SELECT data FROM events WHERE type='fatigue' ORDER BY seq DESC LIMIT 64").all().reverse());
         if (!this.memory.loadLows)
           replayLoad(this.memory,this.db.prepare("SELECT data FROM events WHERE type='stamina-demand' ORDER BY seq DESC LIMIT 64").all().reverse());
+        // A server restart can restore a dose that the latest client
+        // snapshot had already spent. Only the owner can look this up.
+        this.memory.bottleChecks=bottleChecks(this.db.prepare(`SELECT memory->'supplied' AS paid
+          FROM (SELECT time,memory FROM checkpoints ORDER BY seq DESC LIMIT 8)
+          WHERE time BETWEEN ? AND ?`).iterate(Date.now()-7200000,Date.now()));
       }
       if (this.config.variant === "adaptive" && this.memory && !this.memory.markets) {
         this.memory.markets = {};

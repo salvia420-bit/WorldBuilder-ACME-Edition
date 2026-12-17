@@ -8,7 +8,7 @@ import { provision } from "../rynth/cybernetic/provision.js";
 import { localPreparation, shopArrival } from "../rynth/cybernetic/resupply.js";
 import { createSupplies } from "../rynth/vt/support/supplies.js";
 import { lootCeiling, lootFits, staminaGuide, replayFatigue, replayLoad, observeStamina, staminaNeeds, staminaMarket, staminaOrder,
-  recordedSupply, rememberSupply } from "../rynth/cybernetic/stamina.js";
+  recordedSupply, rememberSupply, bottleChecks } from "../rynth/cybernetic/stamina.js";
 
 const claims=[["base_value","75"],["burden","15"],["effect","restores 25 Stamina via boost property pair"]]
   .map(([property,value])=>({name:"Stamina Potion",kind:"item",property,value,refs:["acc"]}));
@@ -560,6 +560,42 @@ test("a paid refill cannot hide the final elixir on a different stack",()=>{
   supplies.slot.tick({inCombat:true});
   assert.deepEqual(requests,[41,42]);
   assert.deepEqual(used,[42]);
+});
+
+test("a restored dose needs its own recent paid GUID and a new appraisal before VT may spend it",()=>{
+  for(const mode of ["paid","missing","changed","other","over","special","wrong","no-id","retained","attack"]) {
+    const {c,h,m,items,events,st}=setup();
+    const requests=[];
+    st.current=3;
+    const row=remaining=>({paid:JSON.stringify({42:{wcid:2470,remaining}})});
+    m.bottleChecks=bottleChecks([{paid:null},row(2),row(3),row(0),row(15)]);
+    const held={...elixir,guid:mode==="other"?43:42,stackSize:mode==="over"?4:3};
+    let offered,appraisal;
+    c.bot.vt={support:{supplies:{setSessionItems:r=>offered=r,status:()=>({})}}};
+    h.RequestId=id=>requests.push(id);
+    h.TryGetObjectAppraisal=()=>appraisal;
+    const refresh=provision(c);
+    if (mode==="missing") refresh(items,[]);
+    items.push(held);
+    if (mode==="attack") c.bot.combat.underAttack=()=>true;
+    refresh(items,items);
+    assert.ok(!offered.some(a=>a.type==="StaminaPotion"));
+    if (mode==="changed") {held.stackSize=4;refresh(items,items);held.stackSize=3;}
+    if (mode==="retained") h.TryGetObjectDescFlags=()=>0x1008000;
+    if (mode!=="no-id") appraisal={identifySuccess:true,spellBook:mode==="special"?[35]:[],
+      properties:{ints:{BoosterEnum:4,BoostValue:mode==="wrong"?25:65}}};
+    c.now+=6000;
+    refresh(items,items);
+    const valid=mode==="paid" || mode==="attack";
+    assert.equal(offered.some(a=>a.type==="StaminaPotion" && a.guid===42),valid,mode);
+    assert.equal(events.filter(([k])=>k==="supply-rechecked").length,valid?1:0,mode);
+    assert.equal(!!recordedSupply(m,held),valid,mode);
+    if(valid) {
+      assert.deepEqual(requests,[42]);
+      assert.equal(m.supplied[42].remaining,3);
+      assert.ok(!events.some(([k])=>k==="confirmed"));
+    }
+  }
 });
 
 test("ownership, spell, quest and appraisal guards survive the emergency",()=>{

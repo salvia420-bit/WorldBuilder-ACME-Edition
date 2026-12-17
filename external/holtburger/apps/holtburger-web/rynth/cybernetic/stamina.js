@@ -135,6 +135,20 @@ export function recordedSupply(m,i) {
   }
 }
 
+// Prior paid quantities are ceilings for identification on login.
+// They are never carried into the current stock or counted as a purchase.
+export function bottleChecks(rows) {
+  const checks={};
+  for (const {paid} of rows) {
+    for (const [id,p] of Object.entries(JSON.parse(paid) || {})) {
+      if (!Number.isSafeInteger(+id) || !(+id>0) || ![potion.wcid,elixir.wcid].includes(p?.wcid) ||
+          !Number.isInteger(p.remaining) || p.remaining<1 || p.remaining>12) continue;
+      if (!checks[id] || checks[id].wcid===p.wcid && checks[id].remaining<p.remaining) checks[id]=p;
+    }
+  }
+  return checks;
+}
+
 export function repeatedDepletion(d,now) {
   return d?.n>=2 && d.low>=0 && d.low<=.12 && d.at>=0 && d.at<=now && now-d.at<=1800000;
 }
