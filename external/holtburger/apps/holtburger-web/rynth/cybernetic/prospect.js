@@ -1254,6 +1254,14 @@ export function fieldStudy(c) {
     if (!scouts.length) return options;
     if (!run) {
       const hp = c.stats.vitals[1];
+      // A fresh shop failure starts a three-second delay. Let the next
+      // supply review run before a distant hunt can take over. A first
+      // scroll may also need the final seconds of the return cooldown.
+      // All ordinary local choices and defensive actions stay available.
+      if (c.research?.trade && m.shopAfter>0 && m.shopAfter<=c.now+3000 &&
+          (m.shopAfter>c.now || c.now-m.shopAfter<=30000 && m.dungeons?.after>c.now &&
+            m.dungeons.after<=c.now+30000 && m.auraAt==null && c.magic?.focus &&
+            c.magic.auras?.length && !c.magic.auras.some(a=>a.spell))) return options;
       // Let the next few decision points reassess the reserve first.
       // Ordinary hunts remain available. Don't commit to a multi-minute
       // journey the instant a preparation attempt reaches its deadline.

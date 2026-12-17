@@ -1804,6 +1804,26 @@ test("a better encounter on the way can earn XP without broadening the lock radi
   assert.equal(study.steer([back, ...options, { ...forward, guid: undefined }],pose)[0].kind,"scout");
 });
 
+test("a failed shop leaves the first scroll review ahead of a new cross-country hunt",()=>{
+  for (const wait of [0,24000]) {
+    const {c,m,study,options}=rangeFixture();
+    c.research={...c.research,trade:{}};
+    c.magic={focus:true,auras:[{}]};
+    m.shopAfter=m.elapsed+3000;
+    m.dungeons={after:m.elapsed+wait};
+    assert.equal(study.steer(options,pose),options);
+    assert.equal(study.active,false);
+    m.elapsed+=3200;
+    if (wait) {
+      assert.equal(study.steer(options,pose),options);
+      assert.equal(study.active,false);
+      m.elapsed+=wait;
+    }
+    study.steer(options,pose);
+    assert.equal(study.travelling,true);
+  }
+});
+
 test("a verified restock remains available in transit without claiming a completed journey", () => {
   const { study,options,events } = rangeFixture();
   const supplier = {kind:"shop",restock:true,distance:230,priority:141};

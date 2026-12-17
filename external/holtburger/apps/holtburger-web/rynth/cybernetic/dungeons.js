@@ -1297,6 +1297,7 @@ export function dungeonStudy(c,field) {
   function consider(pose, items, live) {
     const supplyOnly=state.after>c.now;
     if (run || (field?.active && !field.canUpgrade) || state.recovery || c.now < check || c.needsGrounds?.(pose) ||
+        field && !field.active && c.research.trade && m.shopAfter>c.now && m.shopAfter<=c.now+3000 ||
         supplyOnly && (!field || field.active || !(state.fieldSince<=c.now-120000 &&
           (c.pack()?.kitUses<=4 || c.research.trade && m.meleeBuild && c.pack()?.kitUses>=6))) ||
         !m.quests.earlyExit || !outside(pose) ||
