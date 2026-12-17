@@ -8,6 +8,25 @@ import { encounterReview } from "./prospect.js";
 import { distance } from "./trail.js";
 import { tile } from "./planner.js";
 
+// A solvent traveller kept opening corpses after the last charge.
+// At 150% burden the route to a proven supplier is no longer viable.
+// Preserve the last two slots for the separate, stationary kit search.
+export function protectSupplyRoom(c,pose,items,burden) {
+  const {memory:m,bot,stats}=c,loot=bot.loot;
+  if (!loot || !m.quests.earlyExit || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
+      m.recoveringSince!=null || m.assignment || m.dungeons?.open || m.prospects?.open ||
+      m.pending || !items.length || items.some(healingKit) || !(stats?.level>=10) ||
+      loot.trophy || loot.reservePickup || loot._ownCorpse || !(count(items,273)>=100)) return false;
+  const room=bot.host.TryGetPackRoomCached?.(), hp=stats.vitals?.[1];
+  if (!(room?.freeItemSlots>reserveSlots) || !(burden>=(m.limitLoot ? 120:135) ||
+      room.main?.free<2 && hp?.current>0 && hp.current<.6*hp.max)) return false;
+  if (!loot.pendingItem && !bot.combat?.locked && bot.kernel?.action==="Loot") {
+    const state=loot.yieldForRetreat?.(true);
+    if (state) c.emit("supply-space",{state,burden,free:room.freeItemSlots,mainFree:room.main?.free});
+  }
+  return true;
+}
+
 // The XP timer can expire halfway from a town landing to a supplier or
 // collector. Keep one moving errand, with the normal route, threat and
 // 120 s goal limits. A distant waypoint alone never earns an extension.

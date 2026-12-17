@@ -14,7 +14,7 @@ import { canDeliver, expectedNote, recordTrophy, trophyGoal, trophyLoot } from "
 import { trace } from "./trail.js";
 import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
-import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand } from "./resupply.js";
+import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, protectSupplyRoom } from "./resupply.js";
 import { outfit, loreOrder } from "./outfit.js";
 import { expedition, isProof } from "./expedition.js";
 import { fieldGoals, supplyKey, trinket } from "./fieldwork.js";
@@ -388,10 +388,11 @@ export function drive(c) {
       emit(hold ? "load-hold" : "load-clear", { burden });
     }
     // Leave room for travel before reaching the hard load limit. This
-    // only suspends new loot searches while we already have a kit.
-    // It must not suspend sales, training, or a dungeon departure.
-    const light = !!(c.health?.load && m.quests.earlyExit && items.some(healingKit) &&
-      burden >= (m.limitLoot ? 120 : 135));
+    // includes travel to buy the first replacement kit. Sales, training
+    // and dungeon departures remain available.
+    const light = !!(c.health?.load && m.quests.earlyExit && (
+      items.some(healingKit) && burden >= (m.limitLoot ? 120 : 135) ||
+      study && protectSupplyRoom(c,pose,items,burden)));
     if (light !== !!m.limitLoot) {
       m.limitLoot = light;
       emit("loot-limit", { burden, active:light });

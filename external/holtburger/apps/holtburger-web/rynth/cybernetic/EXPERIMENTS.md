@@ -1355,3 +1355,11 @@ changes were introduced and the last window predates the guard fix.
   existing or merged note and wait for the entire payment before
   buying the focus, including after interruption between stacks.
   These are transaction tests. No live pincer award has been observed.
+* On 2026-12-17 a kitless level 22 pilot had 1,673 pyreals after
+  withdrawing at 07:29 UTC. Ordinary loot raised its burden from
+  136% to 170%, closing a supply route at 150%. It subsequently died
+  at 07:40:56. Keep the usual 135% loot limit when a kitless pilot
+  has the funds for a kit. Below 60% HP protect the two main slots
+  needed for the purchase and change. Preserve the quick search for
+  supplies at two remaining slots, own-corpse recovery and in-flight
+  transfers. Recheck sales, charges and burden on the next visit.

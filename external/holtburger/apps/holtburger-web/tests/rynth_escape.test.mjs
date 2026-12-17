@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { drive } from "../rynth/cybernetic/drive.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
+import { protectSupplyRoom } from "../rynth/cybernetic/resupply.js";
 import { fieldFatigue, fieldRelease, fieldWithdrawal, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { blockedScout, turnScout, recoveryContact } from "../rynth/cybernetic/roaming.js";
 import { RynthLootLoop } from "../rynth/loot_loop.js";
@@ -34,6 +35,33 @@ function setup(action) {
     emit(type,data){events.push({type,...data});},get now(){return m.elapsed;}};
   return {c,m,bot,host,loot,unwedge,hp,events,calls,supplies};
 }
+
+test("leave ordinary loot before a kitless supplier trip is lost to burden",()=>{
+  for(const mode of ["load","lastSlot","poor","kit","indoor","reserved","busy","corpse","trophy",
+      "pickup","attacker","recovery","journey","light","relieve"]) {
+    const {c,m,bot,host,hp,loot,events}=setup("Loot");
+    const items=[{wcid:273,stackSize:mode==="poor"?99:100}];
+    const room={freeItemSlots:mode==="reserved"?2:12,main:{free:2}};
+    const here={...pose};
+    host.TryGetPackRoomCached=()=>room;
+    if(mode==="indoor") here.objCellId+=0x100;
+    if(mode==="kit") items.push({wcid:628});
+    if(mode==="busy") m.pending={kind:"buy"};
+    if(mode==="trophy") loot.trophy={wcid:10844};
+    if(mode==="corpse") loot._ownCorpse=true;
+    if(mode==="recovery") m.recoveringSince=0;
+    if(mode==="journey") m.prospects={open:{wcid:190}};
+    if(mode==="pickup") loot.pendingItem=200;
+    if(mode==="attacker") bot.combat.locked=32;
+    if(mode==="lastSlot") {hp.current=39;room.main.free=1;}
+    if(mode==="relieve") m.limitLoot=true;
+    const hold=protectSupplyRoom(c,here,items,["light","lastSlot","relieve"].includes(mode)?134:135);
+    const released=["load","lastSlot","relieve"].includes(mode);
+    assert.equal(hold,released || mode==="pickup" || mode==="attacker",mode);
+    assert.equal(loot.state,released?"SCAN":"OPEN",mode);
+    if(released) assert.equal(events.at(-1).type,"supply-space");
+  }
+});
 
 test("minor awards do not hide a pinned, exhausted traveller who failed three scout bearings",()=>{
   const replay=change=>{
