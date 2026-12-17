@@ -1471,22 +1471,29 @@ export class RynthWebHost {
       if (i.wcid === 273) sum += i.value || i.stackSize || 0;
     return sum;
   }
-  /// Burden as an integer PERCENT of capacity. Source is the stats-plane
-  /// getter SessionHandle.playerBurden (encumbrance/capacity, 0..N float;
-  /// live-probed 2026-07-17: the local player's entity int-store does NOT
-  /// answer EncumbranceVal(5), so a property read can never work here).
-  /// A 0.0 reading counts only once the inventory has streamed (pre-
-  /// hydration playerBurden is 0.0 too). null when unknown.
-  /// (observe_ext.js probes this exact name — BURDEN_GETTERS.)
+  // EncumbranceVal is a weight in BU. ACE sends it with item changes.
+  // An inventory-only change can leave playerBurden at the value from
+  // the last stat change (WorldState deduplicates derived stats).
+  TryGetEncumbrance() {
+    const me = this.GetPlayerId();
+    const v = me ? this.TryGetObjectIntProperty(me, 5) : undefined;
+    return Number.isSafeInteger(v) && v >= 0 ? v : null;
+  }
+  // Return an integer PERCENT. Older sessions without the property can
+  // still use the stats snapshot. Never report raw BU as a percentage.
   TryGetBurden() {
+    const weight = this.TryGetEncumbrance(), me = this.GetPlayerId();
+    if (weight > 0 && this._strength?.guid === me && this._strength.current > 0) {
+      const augs = this.TryGetObjectIntProperty(me, 230);
+      const bonus = Number.isInteger(augs) ? 30 * Math.min(5, Math.max(0, augs)) : 0;
+      return Math.round(100 * weight / ((150 + bonus) * this._strength.current));
+    }
     try {
       const b = this.s.playerBurden;
       if (typeof b === "number" && Number.isFinite(b) && (b > 0 || this.TryGetPlayerInventory().length))
         return Math.round(b * 100);
     } catch (_) {}
-    const me = this.GetPlayerId();
-    const v = me ? this._live("GetObjectIntProperty", me, 5) : undefined;
-    return typeof v === "number" && Number.isFinite(v) ? v : null;
+    return null;
   }
   /// Free item slots, AGGREGATE across the main pack + side packs
   /// (TryGetPackRoom().freeItemSlots). null until the inventory streams.
@@ -1947,6 +1954,7 @@ export class RynthWebHost {
       ps = this.s.playerStats();
     } catch (_) {}
     if (!ps) {
+      this._strength = null;
       this._creditSheet = this._observedCredits = null;
       return null;
     }
@@ -1992,6 +2000,7 @@ export class RynthWebHost {
     // XP ranks change frequently. Only changes to training, level or
     // character invalidate a credit observation from the same session.
     const guid = this.GetPlayerId();
+    this._strength = guid && attributes[1] ? {guid,current:attributes[1].current} : null;
     const trained = Object.keys(skills).map(id => id + "/" + skills[id].training);
     // A public CreateObject after login can hide the private level,
     // total XP and credit properties together. The stats plane then

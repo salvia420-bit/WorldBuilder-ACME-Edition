@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { RynthWebHost } from "../rynth/webhost.js";
 import { transactions, confirmed } from "../rynth/cybernetic/actions.js";
 import { observeMarket, repeatedLoad } from "../rynth/cybernetic/economy.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
@@ -36,6 +37,33 @@ function setup() {
   const order=()=>staminaOrder(c,vendor,items,room,key);
   return {c,h,m,hp,st,str,room,vendor,items,events,used,order};
 }
+
+test("inventory changes refresh live burden between stat snapshots on a hydrated character",()=>{
+  let units=17460,bonus=0,strength=120;
+  const session={playerBurden:.97,playerStats:()=>({attributes:[1,strength,120,20]}),
+    objectIntProperty:(g,id)=>g!==181 ? undefined : id===5 ? units : id===230 ? bonus : undefined};
+  const h=new RynthWebHost(session);
+  h.snap={playerGuid:181};
+  h.TryGetPlayerStats();
+  assert.equal(h.TryGetBurden(),97);
+  units=9900;
+  assert.equal(h.TryGetEncumbrance(),9900);
+  assert.equal(h.TryGetBurden(),55);
+  units=18450;
+  assert.equal(h.TryGetBurden(),103);
+  bonus=8;
+  assert.equal(h.TryGetBurden(),51);
+  strength=100;
+  h.TryGetPlayerStats();
+  assert.equal(h.TryGetBurden(),62);
+  h.snap={playerGuid:99};
+  assert.equal(h.TryGetBurden(),97);
+  h.snap={playerGuid:181};
+  units=undefined;
+  assert.equal(h.TryGetBurden(),97);
+  session.playerBurden=undefined;
+  assert.equal(h.TryGetBurden(),null);
+});
 
 test("project each pickup against current and unbuffed strength before it adds burden",()=>{
   const {h,c,m,str}=setup();

@@ -154,7 +154,7 @@ export function drive(c) {
   c.pack = () => {
     const room = h.TryGetPackRoomCached?.();
     if (room) return { free: room.freeItemSlots, mainFree: room.main.free,
-      burdenPercent: h.TryGetBurden(), pyreals: count(items, 273),
+      burdenPercent: h.TryGetBurden(), burdenUnits: h.TryGetEncumbrance?.(), pyreals: count(items, 273),
       kits: items.filter(healingKit).length, kitUses:c.kitUses, spares: surplus(items, m).length,
       lootState: bot.loot?.state, refused: bot.loot?.refusedPickups, empty: bot.loot?.emptyCorpses };
   };
