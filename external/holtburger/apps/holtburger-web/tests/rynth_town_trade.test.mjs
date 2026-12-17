@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {townGuide} from "../rynth/cybernetic/town_trade.js";
+import {townGuide,tradeAppraisal} from "../rynth/cybernetic/town_trade.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
 import {tradeRoom,shopOrder,needsShop,observeMarket} from "../rynth/cybernetic/economy.js";
@@ -265,6 +265,26 @@ test("keep equipment, better rolls, trained options, unknown or rare effects and
   h.TryGetObjectDescFlags=g=>g===unknown.guid?undefined:0;
   assert.deepEqual(room().goods,[ok]);
   m.magicSwap={};
+  assert.deepEqual(room().goods,[]);
+});
+
+test("appraise two-handed drops separately and sell only untrained, verified common weapons",()=>{
+  const {stats,h,add,room,m,order}=setup();
+  const arm=(extra={})=>add(extra.wcid || 41053,"Acid Greataxe",1,{validLocations:0x2000000,skill:41,
+    weight:600,spells:[49,1599,1612],...extra});
+  const good=arm(),other=arm({wcid:41071,name:"Frost Shashqa",weight:500});
+  assert.equal(tradeAppraisal(good),true);
+  assert.equal(tradeAppraisal(arm({validLocations:0x100000})),false);
+  assert.equal(tradeAppraisal(arm({name:"Acid Spadone"})),false);
+  assert.equal(tradeAppraisal(arm({wcid:41051})),false);
+  for (const attrs of [{skill:44},{weaponSkill:45},{attuned:true},{equipMask:0x2000000},
+    {spells:[5154]},{spells:[35,49,1599,1612]}]) arm(attrs);
+  delete m.loot[arm().guid];
+  const noId=arm(),lookup=h.TryGetObjectAppraisal;
+  h.TryGetObjectAppraisal=g=>g===noId.guid ? undefined:lookup(g);
+  assert.deepEqual(room().goods,[good,other]);
+  assert.deepEqual(order().batch.map(i=>i.item),[good.guid,other.guid]);
+  stats.skills[41].training=2;
   assert.deepEqual(room().goods,[]);
 });
 

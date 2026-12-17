@@ -246,7 +246,7 @@ export function outfit(c) {
       asked.set(request.guid, c.now + 60000);
       host.RequestId(request.guid);
     }
-    // Rings and launchers are outside the armor survey. Check one
+    // Rings, launchers and two-handers fall outside the armor survey. Check one
     // witnessed drop at a time, behind equipment and combat.
     if (!request && c.research?.trade && c.memory.meleeBuild && host.RequestId &&
         !c.memory.pending && !host.snap.busy && !host.snap.castBusy && !c.bot.combat?.locked) {

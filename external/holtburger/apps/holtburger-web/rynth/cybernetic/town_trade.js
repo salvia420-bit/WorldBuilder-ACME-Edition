@@ -16,15 +16,25 @@ const missile=new Map([[141,"Bowl"],[148,"Cup"],[149,"Ewer"],[150,"Flagon"],[154
 const jewelry=new Map([[294,"Amulet"],[295,"Bracelet"],[297,"Ring"],[621,"Heavy Bracelet"],
   [622,"Necklace"],[624,"Ring"],[41483,"Compass"],[41484,"Goggles"],[41486,"Puzzle Box"],
   [41487,"Mechanical Scarab"],[41488,"Top"]]);
-const cloth=new Set([124,127,128,130,132,134,2587,2590,2591,2592,2593,2594,2595,2596,2597,
+const cloth=new Set([124,127,128,130,132,133,134,2587,2589,2590,2591,2592,2593,2594,2595,2596,2597,
   2600,2601,2602,28606,28607,28609]);
-const armor=new Set([44,45,46,55,63,67,68,85,89,92,93,96,108,112,115,121,413,414,554,
-  25637,25643,25646,25647,25650,25651,25652,25661]);
+const armor=new Set([44,45,46,55,59,63,67,68,80,84,85,89,92,93,96,108,112,115,121,413,414,415,554,
+  25637,25643,25646,25647,25648,25650,25651,25652,25661,28621]);
 const hand=new Set([303,313,314,321,325,326,328,331,336,340,342,344,351,352,353,354,361,362,
-  3751,3754,3815,3816,3821,3822,3830,3835,3852,3870,3872,3875,3887,3905,4190,4195,4196,4197,
-  7772,7788,7790,7797,22162,22163,22164,22168,30556,30557,30561,30562,30567,30580,30581,30582,
-  30584,30587,30591,30596,30599,30601,30606,30615,31759,31763,31764,31785,31790,31794,40618,
-  40619,40638,41036,41041,41046,41053,41054,41062,45109]);
+  3751,3754,3815,3816,3821,3822,3824,3826,3830,3835,3852,3870,3872,3875,3883,3886,3887,3901,3905,
+  4190,4195,4196,4197,7772,7788,7790,7797,22162,22163,22164,22168,30556,30557,30561,30562,30566,
+  30567,30580,30581,30582,30584,30587,30591,30596,30599,30601,30606,30615,31759,31763,31764,31785,
+  31787,31790,31794,45109]);
+
+// ACE slot 0x2000000, Two Handed Combat. Each ordinary template has
+// four elemental variants in the same order in the world database.
+const twoHanded=new Map();
+for (const [base,name] of [[40618,"Spadone"],[40623,"Quadrelle"],[40635,"Tetsubo"],[40818,"Corsesca"],
+  [41036,"Assagai"],[41041,"Magari Yari"],[41046,"Pike"],[41052,"Greataxe"],[41057,"Great Star Mace"],
+  [41062,"Khanda-handled Mace"],[41067,"Shashqa"]])
+  ["","Acid ","Lightning ","Flaming ","Frost "].forEach((prefix,k)=>twoHanded.set(base+k,prefix+name));
+const twoHand=i=>i.itemType===1 && i.validLocations===0x2000000 &&
+  twoHanded.has(i.wcid) && twoHanded.get(i.wcid)===i.name;
 
 export function townGuide(spells) {
   const scrolls={},effects={};
@@ -40,7 +50,7 @@ export function townGuide(spells) {
 }
 
 export function tradeAppraisal(i) {
-  return i.itemType===8 && jewelry.get(i.wcid)===i.name ||
+  return twoHand(i) || i.itemType===8 && jewelry.get(i.wcid)===i.name ||
     i.itemType===256 && missile.get(i.wcid)===i.name;
 }
 
@@ -99,6 +109,8 @@ export function townGoods(host,items,m,guide,eligible) {
     if (i.itemType===256 && i.validLocations===0x400000 && missile.get(id)===i.name &&
         (!i.weaponSkill || i.weaponSkill===47)) offer(i);
     if (i.itemType===8 && jewelry.get(id)===i.name) offer(i);
+    if (twoHand(i) && stats.skills[41]?.training===1 && a.weaponProfile?.weapon_skill===41 &&
+        (!i.weaponSkill || i.weaponSkill===41)) offer(i);
     if (i.itemType===1 && i.validLocations===0x100000 && hand.has(id) &&
         (!i.weaponSkill || i.weaponSkill===a.weaponProfile?.weapon_skill) && spareWeapon(a,old,stats)) {
       if (a.weaponProfile.weapon_skill===44) offer(i,"heavy",1,a.weaponProfile.damage);
