@@ -26,6 +26,8 @@ import { readiness } from "./readiness.js";
 import { itemSheet, itemTraining, magicRank } from "./item_magic.js";
 import { lifeSheet, lifeTraining, lifeRank, lifeInventory } from "./life_magic.js";
 import { magicInventory, magicNeeds, magicOrder } from "./magic_shop.js";
+import { staminaNeeds, staminaOrder } from "./stamina.js";
+import { rationNeeds, rationOrder, rationTraining, rationRank, rationCraft } from "./rations.js";
 import { weaponMagic } from "./weapon_magic.js";
 import { dungeonStudy } from "./dungeons.js";
 import { rampDetour } from "./rooms.js";
@@ -575,6 +577,8 @@ export function drive(c) {
       const held = new Set(items.map(i => String(i.guid)));
       for (const id of Object.keys(m.loot)) if (!held.has(id)) delete m.loot[id];
     }
+    if (m.supplied && items.length) for (const [id,p] of Object.entries(m.supplied))
+      if (!items.some(i=>String(i.guid)===id && i.wcid===p.wcid && i.stackSize<=p.remaining)) delete m.supplied[id];
     if (previous.length && items.length) {
       for (const i of items) {
         if (previous.some(old => old.guid === i.guid)) continue;
@@ -806,16 +810,19 @@ export function drive(c) {
     const recent = adaptive ? Object.values(m.seen).filter(p =>
       p.objCellId >>> 16 === region && c.now - p.at < 600000) : [];
     const room=tradeRoom(h,items,m);
-    const magic=study && !study.active && !dungeon?.active && !lab.onMission &&
-      magicNeeds(c,items,room);
+    const trading=study && !study.active && !dungeon?.active && !lab.onMission;
+    const magic=trading && magicNeeds(c,items,room);
+    const bottles=trading && staminaNeeds(c,items,room);
+    const food=trading && !bottles && rationNeeds(c,items,room);
     const magicians=magic ? (c.research.magicVendors || []).filter(p=>distance(pose,p)<=540) : [];
+    const provisions=bottles || food ? (c.research.provisionVendors || []).filter(p=>distance(pose,p)<=360) : [];
     const retry=study && !study.active && !dungeon?.active && !lab.onMission &&
       !withdrawing && !conserving && returningStall(c,pose,live,items);
-    const atlas=[...surveySuppliers(pose), ...recent, ...magicians, ...(c.atlas ?? []), ...(lab?.grounds(pose) || [])];
+    const atlas=[...surveySuppliers(pose), ...recent, ...magicians, ...provisions, ...(c.atlas ?? []), ...(lab?.grounds(pose) || [])];
     const inputs = { pose, graph, live, items, stats: c.stats, memory: m, adaptive, autonomous: !!lab && !trip,
       nearbyRangeM: h.nearbyRangeM, kitUses:c.kitUses, burden:h.TryGetBurden?.(),
       outgrown:!!study && passingThrough(c,pose),
-      facts: c.facts, academy: c.academy, exitRefs: c.exitRefs, room, magicNeeds:magic,
+      facts: c.facts, academy: c.academy, exitRefs: c.exitRefs, room, magicNeeds:magic, bottles, food,
       atlas: retry ? [...(retry.direct ? [retry.stall]:[]),
         ...atlas.filter(p=>p.wcid!==retry.stall.wcid || tile(p)!==tile(retry.stall))] : atlas };
     // Use the same random heading for both lists. Only the actual
@@ -1092,8 +1099,11 @@ export function drive(c) {
         },study ? goal.key : undefined,study ? c.kitUses : undefined,goal.reserveKit && goal.guid===target.guid);
         if (study && !goal.reserveKit && stock.length && (!order || order.kind==="buy" && c.kitUses>=6)) {
           const vendor=h.TryGetVendorState(target.guid);
-          if (vendor?.vendorGuid===target.guid)
-            order=magicOrder(c,vendor,items,h.TryGetPackRoom(),goal.key) || order;
+          if (vendor?.vendorGuid===target.guid) {
+            const room=h.TryGetPackRoom();
+            order=staminaOrder(c,vendor,items,room,goal.key) || magicOrder(c,vendor,items,room,goal.key) ||
+              rationOrder(c,vendor,items,room,goal.key) || order;
+          }
         }
         if (!order) {
           emit("shop-skip", { name: target.name, wcid: target.wcid, stock: stock.length,
@@ -1426,7 +1436,7 @@ export function drive(c) {
       // spell power before saving for a higher Item tier.
       const support=lifeRank(c);
       const rank=support?.group==="skills" && support.id===c.research.lifeMagic?.conversion.skill ?
-        support : magicRank(c) || support;
+        support : magicRank(c) || support || rationRank(c,items,h.TryGetPackRoomCached?.());
       if (rank?.saving) return;
       if (rank) return rank;
     }
@@ -1514,9 +1524,10 @@ export function drive(c) {
             }
           }
         }
-        const train=itemTraining(c,c.magic) || lifeTraining(c);
+        const room=h.TryGetPackRoomCached?.();
+        const train=itemTraining(c,c.magic) || lifeTraining(c) || rationTraining(c,items,room);
         if (train) return tx.issue(train);
-        const operation=magicInventory(c,items,h.TryGetPackRoomCached?.()) || lifeInventory(c,items);
+        const operation=magicInventory(c,items,room) || lifeInventory(c,items) || rationCraft(c,items,room);
         if (operation) {
           if (h.snap.combatMode!==1) {
             h.ChangeCombatMode(1);

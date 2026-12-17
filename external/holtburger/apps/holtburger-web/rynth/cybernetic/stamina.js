@@ -1,0 +1,135 @@
+import { vendorLineCost, vendorRemaining } from "../../plugins/commerce_logic.js";
+import { count, reserveSlots } from "./economy.js";
+
+// ACC identifies the inexpensive potion. ACE weenie_properties_int
+// (5, 19, 89, 90) supplies burden, value and boost for both bottles.
+const potion={wcid:378,name:"Stamina Potion",weight:15,value:75,boost:25,type:128};
+const elixir={wcid:2470,name:"Stamina Elixir",weight:75,value:150,boost:65,type:128};
+const rations={wcid:23329,name:"Simple Field Rations",boost:75,type:32};
+const matches=(p,r)=>p.wcid===r.wcid && p.name===r.name && p.itemType===r.type;
+const supplies=[potion,elixir,rations];
+
+export function staminaGuide(claims) {
+  const refs=new Set();
+  for (const [property,value] of [["base_value","75"],["burden","15"],
+      ["effect","restores 25 Stamina via boost property pair"]]) {
+    const rows=claims.filter(p=>p.name===potion.name && p.kind==="item" && p.property===property);
+    if (!rows.length || rows.some(p=>p.value!==value || !p.refs?.length)) return;
+    for (const p of rows) for (const ref of p.refs) refs.add(ref);
+  }
+  return {potion:potion.wcid,elixir:elixir.wcid,refs:[...refs]};
+}
+
+// A low plateau is one incident, even across a login. A subsequent
+// incident requires both a recovery and a minute of actual play.
+function incident(m,level,at,fraction) {
+  const prev=m.staminaDemand,age=at-prev?.at;
+  if (prev && !(age>=60000)) return;
+  return m.staminaDemand={level,at,n:age<=3600000 ? prev.n+1:1,low:fraction};
+}
+export function replayFatigue(m,rows) {
+  if (m.staminaDemand || !(m.level>=10 && m.quests?.earlyExit)) return;
+  for (const {data} of rows) {
+    const e=JSON.parse(data);
+    if (e.hp>0 && e.at>=0 && e.at<=m.elapsed && m.elapsed-e.at<=3600000 &&
+        e.fraction>=0 && e.fraction<=.25) incident(m,m.level,e.at,e.fraction);
+  }
+}
+export function observeStamina(c,fraction) {
+  const {memory:m,stats,now}=c;
+  if (!(stats.level>=10 && m.quests.earlyExit && stats.vitals[1]?.current>0 &&
+      m.recoveringSince==null && Number.isFinite(fraction))) return;
+  if (fraction>=.45) m.staminaLow=false;
+  if (fraction>.25) return;
+  if (!m.staminaLow) {
+    const event=incident(m,stats.level,now,fraction);
+    if (event) c.emit("stamina-demand",{n:event.n,fraction,hp:stats.vitals[1].current,
+      burden:c.bot.host.TryGetBurden?.()});
+  }
+  m.staminaLow=true;
+  if (m.staminaDemand) m.staminaDemand.low=Math.min(m.staminaDemand.low,fraction);
+}
+
+// Use current burden, rounded up, and never rely on buffed Strength.
+export function loadAfter(c,added) {
+  const strength=c.stats?.attributes?.[1], burden=c.bot.host.TryGetBurden?.();
+  if (!(strength?.base>0 && strength.current>0 && burden>0 && added>=0)) return;
+  return ((burden+.5)*strength.current+100*added/150)/Math.min(strength.current,strength.base);
+}
+
+// Buy only into an empty stack. Account for each bottle by its actual
+// new GUID. A similarly named player item never becomes eligible.
+export function rememberSupply(m,order,items) {
+  const spec=supplies.find(r=>r.wcid===order.wcid);
+  if (!spec || !order.sent || order.before!==0 || !(order.kind==="cook" && spec===rations ||
+      order.kind==="buy" && order.stamina && spec!==rations)) return;
+  const row=items.find(i=>i.guid && matches(i,spec) && !i.attuned && !i.bonded && !i.equipMask &&
+    i.stackSize===order.amount && !i.requiresBackpackSlot);
+  if (row && count(items,spec.wcid)===order.amount)
+    (m.supplied ??= {})[row.guid]={wcid:spec.wcid,remaining:order.amount};
+}
+export function recordedSupply(m,i) {
+  const own=m.supplied?.[i.guid];
+  if (own && own.wcid===i.wcid && i.stackSize>0 && i.stackSize<=own.remaining) {
+    const spec=supplies.find(r=>matches(i,r));
+    if (spec) {own.remaining=i.stackSize;return spec;}
+  }
+}
+
+export function staminaNeeds(c,items,room) {
+  const {memory:m,bot,now,stats}=c,d=m.staminaDemand,g=c.research?.stamina;
+  if (c.variant!=="adaptive" || c.expedition || !m.quests.earlyExit || m.assignment || m.withdrawing ||
+      m.dungeons?.open || m.fatigue || m.pending || m.recoveringSince!=null || m.danger?.until>now ||
+      !(g?.potion===378 && g.elixir===2470 && g.refs?.length && stats.level>=10 && d?.n>=1 &&
+        d.level<=stats.level && d.at>=0 && d.at<=now && now-d.at<=3600000 && c.kitUses>=6 &&
+        room?.main?.free>=2 && room.freeItemSlots>reserveSlots &&
+        bot.combat.underAttack?.()===false && !bot.combat.locked) ||
+      items.some(i=>supplies.some(r=>r.wcid===i.wcid))) return;
+  const coins=count(items,273), reserve=100;
+  const strong=d.low<=.1 || d.n>=2;
+  const wanted=(strong ? [elixir,potion] : [potion,elixir]).filter(r=>
+    coins>=reserve+r.value && loadAfter(c,r.weight)<=100);
+  if (wanted.length) return {coins,reserve,wanted,strong};
+}
+
+export function staminaMarket(m,needs,shop,key,metres) {
+  if (!needs || shop.kind!=="vendor" || !(metres<=240) || m.cooldown[key]>m.elapsed ||
+      m.shopAfter>m.elapsed || m.markets?.[key]?.blocked>=2 || m.danger?.until>m.elapsed) return;
+  const q=m.staminaStock?.[key];
+  if (q && q.at<=m.elapsed && m.elapsed-q.at<3600000)
+    return needs.wanted.some(r=>q.prices[r.wcid]>0 && q.prices[r.wcid]<=needs.coins-needs.reserve) ? 164:0;
+  // A healer's title permits an inquiry. Only the live stock and
+  // price can authorize a purchase.
+  if (/\bhealer\b|apothecary/i.test(shop.name) && (needs.strong || metres<=60)) return 145;
+}
+
+export function staminaOrder(c,vendor,items,room,key) {
+  const needs=staminaNeeds(c,items,room), h=c.bot.host;
+  if (!needs || !vendor?.vendorGuid || !vendor.items?.length || !(vendor.sellMultiplier>0 &&
+      vendor.sellMultiplier<=1.900001) || c.memory.cooldown[key]>c.now ||
+      !key.startsWith("shop:"+h.TryGetObjectWcid?.(vendor.vendorGuid)+":") ||
+      h.TryGetObjectDataIdProperty?.(vendor.vendorGuid,57)) return;
+  const prices={},stock=new Map();
+  for (const r of [potion,elixir]) {
+    const row=vendor.items.find(i=>i.itemGuid && matches(i,r) && i.stackSize===1 &&
+      !i.packSlot && i.value===r.value && vendorRemaining(i)>0);
+    if (!row) continue;
+    const price=vendorLineCost(row,vendor,1);
+    if (!(price>0)) continue;
+    prices[r.wcid]=price;
+    stock.set(r.wcid,row);
+  }
+  (c.memory.staminaStock ??= {})[key]={at:c.now,prices};
+  c.emit("stamina-quote",{key,prices});
+  for (const r of needs.wanted) {
+    const row=stock.get(r.wcid);
+    if (!row) continue;
+    const limit=needs.strong && r===potion ? 2:1;
+    for(let amount=Math.min(limit,vendorRemaining(row));amount>=1;amount--) {
+      const quoted=vendorLineCost(row,vendor,amount), projected=loadAfter(c,r.weight*amount);
+      if (!(quoted>0 && quoted<=needs.coins-needs.reserve && projected<=100)) continue;
+      return {kind:"buy",guid:vendor.vendorGuid,item:row.itemGuid,amount,wcid:r.wcid,stamina:true,
+        coins:needs.coins,before:0,quoted,projected:Math.ceil(projected)};
+    }
+  }
+}

@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { transactions, confirmed } from "../rynth/cybernetic/actions.js";
+import { observeMarket } from "../rynth/cybernetic/economy.js";
+import { freshMemory } from "../rynth/cybernetic/memory.js";
+import { provision } from "../rynth/cybernetic/provision.js";
+import { createSupplies } from "../rynth/vt/support/supplies.js";
+import { staminaGuide, replayFatigue, observeStamina, staminaNeeds, staminaMarket, staminaOrder,
+  recordedSupply, rememberSupply } from "../rynth/cybernetic/stamina.js";
+
+const claims=[["base_value","75"],["burden","15"],["effect","restores 25 Stamina via boost property pair"]]
+  .map(([property,value])=>({name:"Stamina Potion",kind:"item",property,value,refs:["acc"]}));
+const potion={wcid:378,name:"Stamina Potion",itemType:128,itemGuid:90,stackSize:1,value:75};
+const elixir={wcid:2470,name:"Stamina Elixir",itemType:128,itemGuid:91,stackSize:1,value:150};
+const key="shop:30039:104,98";
+
+function setup() {
+  const m=freshMemory(1);
+  Object.assign(m,{level:30,elapsed:1000000});
+  m.quests.earlyExit=true;
+  const hp={current:142,max:149},st={current:185,max:213},str={base:120,current:120};
+  const stats={level:30,vitals:{1:hp,3:st},attributes:{1:str}};
+  const vendor={vendorGuid:34,items:[potion,elixir],sellMultiplier:1.5};
+  const items=[{guid:5,wcid:628,stackSize:1},{guid:7,wcid:273,stackSize:500}];
+  const room={main:{free:2},freeItemSlots:5};
+  const events=[],used=[];
+  const h={snap:{},TryGetObjectWcid:()=>30039,TryGetBurden:()=>98,GetPlayerId:()=>50,
+    TryGetPlayerStats:()=>stats,TryGetPlayerInventory:()=>items,TryGetObjectDescFlags:()=>0x8000,
+    TryGetObjectIntProperty:(id,k)=>k===92 ? 16:k===89 ? 4:k===90 ? id===40?25:65:null,
+    BuyFromVendor:()=>true,releaseItemAction(){},tryClaimItemAction:()=>true,
+    UseObject:id=>!!used.push(id),UseItemOnTarget:id=>!!used.push(id)};
+  const c={variant:"adaptive",bot:{host:h,combat:{underAttack:()=>false}},now:m.elapsed,stats,
+    kitUses:16,research:{stamina:staminaGuide(claims)},memory:m,finish(){},
+    emit:(kind,e)=>events.push([kind,e])};
+  const order=()=>staminaOrder(c,vendor,items,room,key);
+  return {c,h,m,hp,st,str,room,vendor,items,events,used,order};
+}
+
+test("one fatigue plateau is one incident, with a bounded migration from older sessions",()=>{
+  const {c,m}=setup();
+  assert.equal(staminaGuide([...claims,{...claims[0],value:"300"}]),undefined);
+  replayFatigue(m,[{at:0,hp:0},{at:100,hp:70},{at:200,hp:65},{at:900000,hp:78}]
+    .map(p=>({data:JSON.stringify({...p,fraction:.23})})));
+  assert.equal(m.staminaDemand.n,2);
+  observeStamina(c,.2);
+  c.now+=70000;
+  observeStamina(c,0);
+  assert.equal(m.staminaDemand.n,3);
+  assert.equal(m.staminaDemand.low,0);
+  observeStamina(c,.5);
+  observeStamina(c,.2);
+  assert.equal(m.staminaDemand.n,4);
+  replayFatigue(m,[]);
+  assert.equal(m.staminaDemand.n,4);
+});
+
+test("live pricing and burden choose a light alternative before the reserve or capacity is exceeded",()=>{
+  const {c,h,m,str,vendor,room,items,order}=setup();
+  assert.equal(order(),undefined);
+  observeStamina(c,.2);
+  assert.equal(order().wcid,378);
+  observeStamina(c,0);
+  assert.equal(order().wcid,2470);
+  const needs=staminaNeeds(c,items,room);
+  const stall={kind:"vendor",wcid:30039,name:"Healer Deme du Laur"};
+  assert.ok(staminaMarket(m,needs,stall,key,210)>0);
+  assert.equal(staminaMarket(m,needs,stall,key,500),undefined);
+  str.current=130;
+  assert.equal(order(),undefined);
+  str.current=120;
+  h.TryGetBurden=()=>99.25;
+  assert.equal(order().amount,2);
+  assert.equal(order().wcid,378);
+  h.TryGetBurden=()=>100;
+  assert.equal(order(),undefined);
+  h.TryGetBurden=()=>90;
+  items[1].stackSize=230;
+  assert.equal(order().amount,1);
+  items[1].stackSize=200;
+  assert.equal(order(),undefined);
+  items[1].stackSize=500;
+  vendor.items=[{...potion,name:"Healing Potion"},{...elixir,value:149}];
+  assert.equal(order(),undefined);
+  assert.equal(staminaMarket(m,needs,stall,key,60),0);
+  vendor.items=[elixir];
+  c.kitUses=5;
+  assert.equal(order(),undefined);
+  c.kitUses=10;
+  h.TryGetObjectDataIdProperty=()=>99;
+  assert.equal(order(),undefined);
+});
+
+test("a confirmed bottle is reserved in town, used by VT at 82 HP and zero stamina, then the kit is eligible again",()=>{
+  const {c,h,m,hp,st,items,events,used,order}=setup();
+  observeStamina(c,0);
+  const tx=transactions(c),purchase={...order(),key};
+  assert.equal(tx.issue(purchase),true);
+  const held={...elixir,guid:42};
+  items.push(held);
+  assert.equal(confirmed(m.pending,{items}),false);
+  items[1].stackSize-=purchase.quoted;
+  tx.reconcile({},items);
+  assert.equal(recordedSupply(m,held).wcid,2470);
+  const sale=events.find(([k])=>k==="confirmed")[1];
+  observeMarket(m,"confirmed",{...sale,at:c.now});
+  assert.equal(m.markets[key].bought,undefined);
+  let done;
+  const supplies=createSupplies({host:h,now:()=>c.now,log(){},
+    subscribe:(event,cb)=>{if(event==="useDone")done=cb;}});
+  c.bot.vt={support:{supplies}};
+  const refresh=provision(c),fight={inCombat:true};
+  st.current=115;
+  refresh(items,items);
+  assert.equal(supplies.slot.wants({inCombat:false}),false);
+  hp.current=82;st.current=0;
+  refresh(items,items);
+  assert.ok(supplies.slot.wants(fight));
+  supplies.slot.tick(fight);
+  assert.deepEqual(used,[42]);
+  refresh(items,items);
+  c.supplyMessage("The Stamina Elixir restores 65 points of your Stamina.");
+  const before=items.slice();
+  items.pop();st.current=65;done();c.now+=3000;
+  refresh(items,before);
+  const result=events.find(([k])=>k==="supply-outcome")?.[1];
+  assert.equal(result?.restored,65);
+  assert.ok(result.reduced);
+  supplies.slot.tick(fight);
+  c.now+=500;
+  refresh(items,items);
+  if (used.length===1 && supplies.slot.wants(fight)) supplies.slot.tick(fight);
+  assert.deepEqual(used,[42,5]);
+});
+
+test("ownership, spell, quest and appraisal guards survive the emergency",()=>{
+  for(const reason of ["foreign","quest","inscription","retained","spell","wrong boost","unknown use","attuned","larger stack"]) {
+    const {c,h,m,hp,st,items}=setup();
+    const held={...elixir,guid:42};
+    items.push(held);
+    if (reason!=="foreign") rememberSupply(m,{sent:true,before:0,kind:"buy",stamina:true,wcid:2470,amount:1},items);
+    if (reason==="quest")h.TryGetObjectStringProperty=(_,k)=>k===33?"Quest":null;
+    if (reason==="inscription")h.TryGetObjectStringProperty=(_,k)=>k===7?"Keeper":null;
+    if (reason==="retained")h.TryGetObjectDescFlags=()=>0x1008000;
+    if (reason==="spell")h.TryGetObjectAppraisal=()=>({spellBook:[35],properties:{ints:{}}});
+    if (reason==="wrong boost")h.TryGetObjectIntProperty=(_,k)=>k===89?4:25;
+    if (reason==="unknown use")h.TryGetObjectDescFlags=()=>null;
+    if (reason==="attuned")held.attuned=1;
+    if (reason==="larger stack")held.stackSize=3;
+    let offered;
+    c.bot.vt={support:{supplies:{setSessionItems:rows=>offered=rows,status:()=>({})}}};
+    hp.current=42;st.current=0;
+    provision(c)(items,items);
+    assert.deepEqual(offered,[],reason);
+  }
+});

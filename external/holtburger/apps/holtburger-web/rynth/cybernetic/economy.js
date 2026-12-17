@@ -230,7 +230,7 @@ export function observeMarket(memory, type, e) {
   site.blocked = 0;
   if (type === "confirmed") {
     // Only a healing kit purchase proves personal resupply.
-    if (e.kind === "buy" && !e.magic) {
+    if (e.kind === "buy" && !e.magic && !e.stamina && !e.ration) {
       site.bought = e.at;
       if (e.spent>0) site.kitPaid=e.spent;
       if (e.wcid===628 && Number.isInteger(e.before) && e.before>=0 && e.spent>0)

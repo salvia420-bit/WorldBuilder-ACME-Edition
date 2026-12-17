@@ -11,6 +11,8 @@ import { networkGuide } from "./network.mjs";
 import { trophyGuide } from "./trophy_guide.mjs";
 import { itemMagicGuide } from "./item_magic.js";
 import { lifeMagicGuide } from "./life_magic.js";
+import { rationGuide, rationVendorIds } from "./rations.js";
+import { staminaGuide } from "./stamina.js";
 import { distance } from "./trail.js";
 import { tile } from "./planner.js";
 
@@ -371,6 +373,10 @@ export function worldModel(db, observations = []) {
     FROM placement JOIN entity USING(wcid) WHERE kind='vendor' AND via='placed'
     AND (name LIKE '%Scrivener%Item%' OR name LIKE '%Archmage%' OR name LIKE '%Shopkeeper%' OR wcid IN (20217,30011))
     AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
+  const provisionVendors=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
+    FROM placement JOIN entity USING(wcid) WHERE kind='vendor' AND via='placed'
+    AND (name LIKE '%Healer%' OR name LIKE '%Apothecary%' OR wcid IN (${rationVendorIds.join(",")}))
+    AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
   const outdoorBuyers=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
     FROM placement JOIN entity USING(wcid) WHERE kind='vendor' AND via='placed'
     AND (cell & 65535)<=64 AND (name LIKE '%Gem Seller%' OR name LIKE '%Jeweler%' OR name LIKE '%Jeweller%')
@@ -405,6 +411,7 @@ export function worldModel(db, observations = []) {
       trophies:trophyGuide(db,dungeons.sites,dungeons.network),
       stones,magicVendors,outdoorBuyers,itemMagic:itemMagicGuide(claims,dat.ladders,dat),
       lifeMagic:lifeMagicGuide(claims,dat),
+      provisionVendors,stamina:staminaGuide(claims),rations:rationGuide(claims,dat.xp,dat.skills),
       creatureLevels:Object.fromEntries(creatures.map(p => [p.wcid,p.level])),
       passiveLevels:passiveLevels(claims,conflicts),
       creatureFacts:creatures, seasonal:seasonalSpawns(claims,creatures),

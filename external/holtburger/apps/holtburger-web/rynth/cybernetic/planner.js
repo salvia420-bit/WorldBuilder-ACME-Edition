@@ -11,6 +11,8 @@ import { doorCost, doorGraph } from "./doors.js";
 import { trialContact } from "./prospect.js";
 import { awareness } from "./awareness.js";
 import { magicMarket } from "./magic_shop.js";
+import { staminaMarket } from "./stamina.js";
+import { rationMarket } from "./rations.js";
 export { distance };
 
 // Random outdoor frontiers have no authoritative elevation. The shared
@@ -416,7 +418,7 @@ export function shoppingDelay(memory) {
 }
 
 export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive, room, academy, exitRefs, facts, nearbyRangeM, visited, autonomous,
-  seekXp = false, limitTravel = false, yields = null, kitUses, burden, magicNeeds, outgrown = false }) {
+  seekXp = false, limitTravel = false, yields = null, kitUses, burden, magicNeeds, bottles, food, outgrown = false }) {
   const result = [];
   const q = memory.quests;
   const indoor = isEnvCellId(pose.objCellId);
@@ -537,11 +539,15 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       continue;
     }
     const magic=autonomous && magicMarket(memory,magicNeeds,p,"shop:"+id,distance(pose,p));
-    if (magic && (!indoor || p.objCellId>>>16===pose.objCellId>>>16) &&
+    const provisions=autonomous && (bottles || food) && p.kind==="vendor" &&
+      (staminaMarket(memory,bottles,p,"shop:"+id,distance(pose,p)) ||
+        rationMarket(memory,food,p,"shop:"+id,distance(pose,p)));
+    if ((magic || provisions) && (!indoor || p.objCellId>>>16===pose.objCellId>>>16) &&
         (!indoor || isEnvCellId(p.objCellId)) && !(memory.danger?.until>memory.elapsed) &&
         (distance(pose,p)<=5 || hp?.max>0 && hp.current>=.75*hp.max &&
           stamina?.max>0 && stamina.current>=.5*stamina.max)) {
-      add(p,"shop",magic,15,{magicShop:true,restock:true});
+      add(p,"shop",Math.max(magic || 0,provisions || 0),15,
+        {magicShop:!!magic,provisionShop:!!provisions,restock:true});
       locations.add(id);
       continue;
     }

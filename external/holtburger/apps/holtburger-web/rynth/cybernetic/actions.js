@@ -11,11 +11,16 @@ import { sameLanding } from "./recall_magic.js";
 import { trophyResult } from "./trophies.js";
 import { exitArrival } from "./surface.js";
 import { paidStall } from "./resupply.js";
+import { rationConfirmed, rationPrompt, sendRation } from "./rations.js";
+import { rememberSupply } from "./stamina.js";
 
 export function confirmed(order, { stats, items, pose, host }) {
   switch (order.kind) {
     case "shop": return order.opened && host.TryGetVendorState(order.guid)?.vendorGuid === order.guid;
-    case "buy": return count(items, 273) < order.coins && count(items, order.wcid) >= order.before+(order.amount ?? 1);
+    case "buy": return order.stamina || order.ration ? !!(order.sent && order.quoted>0 &&
+      order.coins-count(items,273)===order.quoted && count(items,order.wcid)===order.before+order.amount) :
+      count(items,273)<order.coins && count(items,order.wcid)>=order.before+(order.amount ?? 1);
+    case "cook": return rationConfirmed(order,items);
     case "study": return items.length>0 && !items.some(i=>i.guid===order.item) &&
       !!host.TryGetKnownSpells?.().includes(order.spell);
     case "sell": return (order.focusNote ? order.sent && order.wcid===2626 && count(items,273)===order.coins+50000
@@ -136,6 +141,7 @@ export function transactions(c) {
     const request = {
       shop: () => h.UseObject(guid),
       buy: () => h.BuyFromVendor(guid, [{ itemGuid: item, amount: order.amount ?? 1 }]),
+      cook: () => sendRation(c,order),
       study: () => h.UseObject(item),
       sell: () => h.SellToVendor(guid, [{ itemGuid: item, amount: 1 }]),
       merge: () => h.MergeStacks(order.src, order.dst, order.amount),
@@ -187,6 +193,7 @@ export function transactions(c) {
     const p = m.pending;
     if (!p) return;
     const ok = confirmed(p, { stats: c.stats, items, pose, host: h });
+    if (!ok && p.kind==="cook") rationPrompt(c,p,items);
     // A failed magical return must not strand a traveller. Do not
     // replay the spell or move after an unrecognised teleport.
     if (!ok && p.kind==="recall" && p.spell && !p.fallback && !p.destination &&
@@ -223,6 +230,7 @@ export function transactions(c) {
     if (!ok && p.sent && !(p.kind === "door" && p.locked) && c.now - p.at < wait) return;
     h.releaseItemAction(owner);
     m.pending = null;
+    if (ok && (p.stamina || p.kind==="cook")) rememberSupply(m,p,items);
     if (ok && p.focusNote && m.trophies?.[10844]?.note===p.item) m.trophies[10844].credited=true;
     if (p.kind==="give" && p.trade?.trophy) trophyResult(c,p,ok,items);
     if (p.spell && ["tie","portal-recall","recall"].includes(p.kind)) {
@@ -259,6 +267,8 @@ export function transactions(c) {
       ...(p.kind==="study" && {spell:p.spell,wcid:p.wcid}),
       ...(p.kind === "buy" && ok && { spent: p.coins - count(items, 273) }),
       ...(p.kind==="buy" && !p.magic && {wcid:p.wcid,before:p.before,reserveKit:p.reserveKit}),
+      ...((p.stamina || p.ration || p.kind==="cook") && {wcid:p.wcid,amount:p.amount,quoted:p.quoted,
+        stamina:p.stamina,ration:p.ration,projected:p.projected,chance:p.chance}),
       ...(p.kind === "sell" && ok && { wcid:p.wcid, received:count(items,273)-p.coins }),
       ...(p.upgrade && { wcid: p.wcid, mask: p.mask, before: p.before, value: p.value, skill: p.skill }) });
     if (p.kind === "removeHead" && ok) {
@@ -321,7 +331,7 @@ export function transactions(c) {
         emit("retry", { key: p.key, kind: p.kind });
         return;
       }
-      m.cooldown[p.key] = c.now + (p.kind === "door" ? 1500 :
+      m.cooldown[p.key] = c.now + (p.kind==="cook" ? 1800000 : p.kind === "door" ? 1500 :
         ["train","study","tie","portal-recall"].includes(p.kind) ? 600000 : 15000);
       if (p.kind === "portal" && p.viaDoor && !p.refused && pose?.objCellId === p.from.objCellId &&
           c.goal?.key === p.key) return c.finish("blocked");

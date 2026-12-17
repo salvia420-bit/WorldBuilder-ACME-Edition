@@ -1,5 +1,6 @@
 import { IT, PROP, VITAL, classifyConsumable, itemSpellIds, objInt } from "../vt/support/consumables.js";
 import { healingKit } from "./economy.js";
+import { observeStamina, recordedSupply } from "./stamina.js";
 
 // Inventory categories and object behavior are independent. ACE marks
 // usable Food objects even when the category is Misc or CraftCookingBase.
@@ -33,7 +34,7 @@ const axes = {
 };
 
 // Item names alone cannot distinguish food, a spell, or a quest hand-in.
-// Only use an observed, positive vital boost on an ordinary looted item.
+// Only use an observed, positive vital boost on an ordinary known item.
 function examine(h, item, flags) {
   const id = item.guid;
   const appraisal = h.TryGetObjectAppraisal?.(id);
@@ -45,7 +46,8 @@ function examine(h, item, flags) {
     props?.strings?.[37] || h.TryGetObjectStringProperty?.(id, 33) || h.TryGetObjectStringProperty?.(id, 37);
   const retained = props?.bools?.Retained || props?.bools?.[PROP.BOOL_RETAINED] ||
     h.TryGetObjectBoolProperty?.(id, PROP.BOOL_RETAINED);
-  const special = !!(quest || retained || (flags & (RETAINED | RARE)) || itemSpellIds(h, id, appraisal).length ||
+  const inscribed=props?.strings?.Inscription || props?.strings?.[7] || h.TryGetObjectStringProperty?.(id,7);
+  const special = !!(quest || retained || inscribed || (flags & (RETAINED | RARE)) || itemSpellIds(h, id, appraisal).length ||
     appraisal?.identifySuccess === false);
   const usable = flags == null ? item.itemType === IT.FOOD : !!(flags & FOOD);
   let type;
@@ -165,6 +167,7 @@ export function provision(c) {
     // Below the ordinary 60% threshold even a small heal may matter.
     const stamina = vitals[VITAL.STAMINA]?.current;
     const fraction = staminaFraction(c.stats);
+    if (autonomous) observeStamina(c,fraction);
     // Standing still can regenerate just enough to spend a charge,
     // then immediately drop back to zero. Keep a rest from feeding
     // that loop while the sheet still shows a usable health margin.
@@ -213,6 +216,7 @@ export function provision(c) {
       items.some(healingKit);
     if (hold && !kitHeld) emit("kit-exhausted", { hp: hp.current, max: hp.max });
     kitHeld = hold;
+    const bottles=[];
     for (const item of items) {
       const { guid, wcid } = item;
       if (!guid || !wcid || item.equipMask || item.stackSize < 1) continue;
@@ -222,8 +226,9 @@ export function provision(c) {
             ? {retryAfterZero:true} : {}) });
         continue;
       }
-      if (c.variant !== "adaptive" || ![IT.FOOD, IT.MISC, cooking].includes(item.itemType) || item.attuned || item.bonded ||
-          memory.loot?.[guid] !== wcid) continue;
+      if (c.variant !== "adaptive" || ![IT.FOOD, IT.MISC, cooking].includes(item.itemType) || item.attuned || item.bonded) continue;
+      const paid=autonomous && recordedSupply(memory,item);
+      if (!paid && memory.loot?.[guid]!==wcid) continue;
       held.add(guid);
       let result = assessed.get(guid);
       if (result?.wcid !== wcid) {
@@ -249,8 +254,24 @@ export function provision(c) {
         }
       }
       const vital = vitals[axes[result.type]];
+      if (paid && (result.boost!==paid.boost || result.booster!==4 || !result.usable || result.special)) continue;
+      // VT normally tops off idle stamina at 95%. Hold a bottle for
+      // the point where a few swings could strand the next kit use.
+      if (autonomous && result.type==="StaminaPotion") {
+        if (fraction<=.25) bottles.push({guid,wcid,type:result.type,boost:result.boost});
+        continue;
+      }
       if (vital && (vital.max - vital.current >= result.boost || vital.current < vital.max * .6))
         rows.push({ guid, wcid, type: result.type });
+    }
+    if (bottles.length) {
+      bottles.sort((a,b)=>fraction<=.12 ? b.boost-a.boost : a.boost-b.boost);
+      rows.push(...bottles.map(({boost,...row})=>row));
+      // At zero the HP kit has already been withheld. Avoid spending
+      // the remaining item action on mana while a bottle is usable.
+      if (fraction<=.12 && !status.parkedAxes?.includes("stam")) {
+        for (let i=rows.length-1;i>=0;i--) if (rows[i].type==="ManaPotion") rows.splice(i,1);
+      }
     }
     for (const id of assessed.keys()) if (!held.has(id)) assessed.delete(id);
     // A UseDone can release the shared item token before a gem has
@@ -272,7 +293,8 @@ export function provision(c) {
     const recalling = ["recall","portal-recall"].includes(memory.pending?.kind) &&
       memory.pending.sent && !memory.pending.refused && !memory.pending.destination;
     if (moving || recalling) supplies.setSessionItems([]);
-    else if (returning) supplies.setSessionItems(beforeReturn ? rows.filter(r=>r.type==="HealthKit") : []);
+    else if (returning) supplies.setSessionItems(rows.filter(r=>beforeReturn && r.type==="HealthKit" ||
+      autonomous && fraction<=.12 && r.type==="StaminaPotion"));
     else supplies.setSessionItems(rows);
   };
 }
