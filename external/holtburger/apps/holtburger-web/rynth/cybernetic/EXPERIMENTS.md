@@ -1673,3 +1673,24 @@ including the current lock. Recheck the pair on release, along
 with the ordinary timed damage, combat, transaction, proximity and
 finishing checks. Test with a replay of the health samples and
 synthetic nearby actors. No live escape is inferred from this test.
+
+### Supply access after a distant death
+
+The level 16 pilot died at 10:00 and 10:16 while out of kits.
+The 15-minute injury estimate continued to block the supply trip
+after the two-minute danger interval. At 10:19 a read-only replay
+found 75 of 90 HP, full stamina, a 96 HP unpenalised estimate,
+1,136 pyreals and a gate 264 m away. ACC
+death-vitae-corpses-20261103h-30 describes the reduction to maximum
+health. The Pumpkin Buffer generator beside the lifestone has an
+October event reference (seasonal-quests-events-20261104g-48).
+Use the existing seasonal check at this confirmed landing. A live
+or recorded sighting still vetoes the route.
+
+For seven minutes after the danger interval, allow a nearby gate
+to a recently paid outdoor shop even if the earlier death still
+contributes to injury pressure. Require the confirmed return point,
+the death at least 720 m away, no subsequent major injury, a clear
+scan, at least 80% of both vitals, a weak sample, a failed supplier
+and the full purchase evidence. This grants no extra recall,
+hunting permission or authority to buy.

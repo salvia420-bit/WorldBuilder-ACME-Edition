@@ -185,6 +185,20 @@ export function supplyTown(c,pose,live,admits) {
   // eligible at this load. Never relax the burden limits for hunting.
   const loaded=pack?.burdenPercent>=150;
   const stranded=loaded && !pack.kitUses && strandedBuyer(c,pose);
+  // Injury pressure decays for fifteen minutes. A distant death can
+  // keep an empty pilot scouting past a town gate throughout that time.
+  // Only consider the local gate after the danger interval has elapsed
+  // and the new lifestone position is independently confirmed.
+  const loss=m.danger;
+  const recovering=!loaded && health?.pressure>.4 && outside(home) && outside(loss?.pose) &&
+    now>=loss.until && now-loss.until<420000 &&
+    home.at>=loss.until-120000 && home.at<=loss.until && home.at<=now &&
+    distance(home,loss.pose)>720 && distance(pose,home)<=360 &&
+    !(m.injury?.at>home.at || m.burdenHold || m.pending || m.assignment) &&
+    pack?.pyreals>=200 && hp.current>=.8*hp.max && hp.max>=.9*health.expected &&
+    staminaFraction(stats)>=.8 && (c.bot?.host?.nearbyRangeM>=48 || c.bot?.host?.nearbyRangeM===0) &&
+    Array.isArray(live) && !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48) ||
+      p.kind==="vendor" && distance(pose,p)<=12);
   if (loaded && !(pack.burdenPercent<165 && !m.burdenHold && pack.pyreals>=200 &&
       pack.spares>=2 && hp.current>=.95*hp.max && hp.max>=.9*health?.expected &&
       staminaFraction(stats)>=.8 && health.deficit<=2 && (stranded || now-m.metrics?.lastXpMs>=180000) &&
@@ -196,13 +210,14 @@ export function supplyTown(c,pose,live,admits) {
       !(pack?.kits===0 && pack.kitUses===0 && pack.mainFree>=2 && pack.free>=2 &&
         (loaded || pack.burdenPercent<150) && (pack.pyreals>=100 || pack.pyreals>=25 && pack.spares>=2) &&
         hp.current>=.78*hp.max && staminaFraction(stats)>=.5 && health?.deficit<=3 &&
-        health.pressure<=(loaded ? .5:.4)) || !clearForRecall(c,pose,live)) return;
+        (recovering || health.pressure<=(loaded ? .5:.4))) || !clearForRecall(c,pose,live)) return;
   const failed=Object.values(m.markets || {}).some(v=>v.blocked && v.quote?.kitCost>0 &&
     v.failedAt<=now && now-v.failedAt<=7200000);
   if (loaded && !failed) return;
   const access=!failed && pack.pyreals>=200 && hp.current>=.9*hp.max && staminaFraction(stats)>=.65 &&
     missedShops(m,now,pose,live);
   const review=failed && encounterReview(c);
+  if (recovering && !review?.low) return;
   const replacement=!loaded && failed && !review && pack.pyreals>=200 &&
     hp.current>=.9*hp.max && staminaFraction(stats)>=.65 &&
     !live.some(p=>p.kind==="vendor" && distance(pose,p)<=12) && dryField(c) && missedPurchase(m,now);
@@ -210,6 +225,8 @@ export function supplyTown(c,pose,live,admits) {
   const gates=network.gates.filter(p=>admits(p,"approach"));
   if (!gates.length) return;
   const local=nearest(pose,gates),metres=distance(pose,local);
+  if (recovering && (metres>320 || crossesHazard(worldXY(pose.objCellId,pose.x,pose.y),
+      worldXY(local.objCellId,local.x,local.y),approachHazards(c,research.regional || [],live,home)))) return;
   // If the last recall just brought us to a failed shop, a healthy
   // pilot can still walk back to a known gate. Check this approach as
   // well as the walk from the destination to the proven stall.
@@ -227,7 +244,7 @@ export function supplyTown(c,pose,live,admits) {
     for (const p of town.shops || []) {
       const site=m.markets?.[p.supplierKey];
       const metres=distance({...p,z:0},town.landing);
-      if ((loaded || replacement) && !(metres<=420 && p.samples>=3 && site?.blocked===0 && site.kitPaid>0 &&
+      if ((loaded || replacement || recovering) && !(metres<=420 && p.samples>=3 && site?.blocked===0 && site.kitPaid>0 &&
           site.kitPaid===site.quote?.kitCost && site.kitPaid<=pack.pyreals-50 &&
           [site.bought,site.quote.at,...(loaded?[site.sold]:[])].every(t=>t>=0 && t<=now && now-t<21600000))) continue;
       if (p.samples<(access ? 3:2) || !outside(p) || !p.supplierKey || !(metres<=460) ||
@@ -239,7 +256,7 @@ export function supplyTown(c,pose,live,admits) {
         best={lb:network.lb,gate:via,town,home:recall ? {...home}:undefined,
           plan:{supplier:p.supplierKey,viaTown:town.name,metres,samples:p.samples,reserveUses:0,
             ...(loaded && {supplyBurden:pack.burdenPercent}),...(stranded && {stranded:true}),
-            ...(replacement && {replacement:true})}};
+            ...(replacement && {replacement:true}),...(recovering && {afterDeath:true})}};
     }
   }
   return best;
@@ -1029,7 +1046,7 @@ export function dungeonStudy(c,field) {
         prepMs:prep ? c.now-prep.start : undefined};
       emit("field-transit-plan",{lb:site.lb,wcid:run.gate.wcid,level:run.level,
         supplier:run.outdoor.supplier,supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,
-        replacement:run.outdoor.replacement,
+        replacement:run.outdoor.replacement,afterDeath:run.outdoor.afterDeath,
         trophy:run.outdoor.trophy,
         target:run.outdoor.target,creature:run.outdoor.wcid,metres:run.outdoor.metres,
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,

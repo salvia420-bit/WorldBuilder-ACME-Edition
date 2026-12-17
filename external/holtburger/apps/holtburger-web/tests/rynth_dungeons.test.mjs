@@ -1182,6 +1182,44 @@ test("two independently observed Town Network transfers can start a surface jour
       assert.ok(plan.metres+120>plan.replacedSighting.metres);
     }
   }
+  for (const mode of ["local-gate","recent","close","far","unproved","missing","depleted","income",
+      "second-hit","old","before","in-progress","blocked","price","light","vendor","crowd",
+      "coverage","season","placed","encounter","busy","unsafe"]) {
+    const {c,m,town}=make();
+    const key="shop:22:961,272",stall={...landing,wcid:22,name:"Shopkeeper",kind:"vendor",
+      via:"placed",supplierKey:key,samples:mode==="unproved"?2:4};
+    town.shops=[stall];
+    town.grounds=[];
+    m.markets={old:{blocked:1,failedAt:c.now-300000,quote:{kitCost:17}},
+      [key]:{blocked:mode==="blocked"?1:0,kitPaid:17,bought:mode==="missing"?undefined:10000,
+        quote:{at:9000,kitCost:mode==="price"?18:17}}};
+    const death=mode==="old"?c.now-540000:mode==="recent"?c.now-110000:c.now-190000;
+    m.danger={pose:mode==="close"?pose:far,until:death+120000};
+    m.injury={amount:70,at:mode==="second-hit"?c.now-10000:death-6000};
+    m.returnPoint={...pose,at:mode==="before"?death-10:death+7000};
+    c.health={pressure:.9,expected:mode==="light"?130:116,deficit:2};
+    c.bot.host.nearbyRangeM=mode==="coverage"?32:60;
+    c.bot.combat.underAttack=()=>false;
+    c.stats.vitals[1].current=mode==="depleted"?88:94;
+    c.stats.vitals[3].current=134;
+    c.pack=()=>({kits:0,kitUses:0,mainFree:3,free:8,burdenPercent:137,pyreals:mode==="income"?199:250});
+    if(mode==="busy")m.assignment={};
+    if(mode==="in-progress")m.pending={kind:"buy"};
+    if(mode==="encounter")c.research.creatureLevels[5]=20;
+    const offMonth=new Date().getUTCMonth()===0?2:1;
+    c.research.regional=[{...pose,wcid:19,level:50,via:mode==="placed"?"placed":"generator"}];
+    c.research.seasonal={19:{month:mode==="season"?new Date().getUTCMonth()+1:offMonth,refs:["event"]}};
+    if(mode==="unsafe")m.yields={19:{n:1,sum:50}};
+    const live=mode==="vendor"?[{...pose,kind:"vendor"}]:mode==="crowd"?[{...pose,kind:"creature",x:pose.x+42}]:[];
+    const from=mode==="far"?{...pose,objCellId:0x46220001}:pose;
+    const route=supplyTown(c,from,live,()=>true);
+    assert.equal(!!route,mode==="local-gate",mode);
+    if (route) {
+      assert.equal(route.plan.afterDeath,true);
+      assert.equal(route.plan.supplier,key);
+      assert.equal(route.home,undefined);
+    }
+  }
   // A death left this traveller at 161% with no kit. Evidence for
   // a normal hunting visit cannot relax the load limit.
   for (const mode of ["paid","missing-sale","stale","expensive","changed","blocked","no-market","not-empty",
