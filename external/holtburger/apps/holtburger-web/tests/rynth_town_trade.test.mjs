@@ -149,6 +149,23 @@ test("finish an interrupted multi-vendor sale at a proven pawn shop in another t
   assert.equal(trip().plan.pawn,key);
   assert.equal(trip().plan.offers,8);
   assert.equal(trip([{...pose,kind:"creature"}]),undefined);
+  // A training shortfall after a close call can persist long after
+  // the pilot has healed. Check the actual capacities and clearance.
+  const hp=c.stats.vitals[1],st=c.stats.vitals[3];
+  c.health={pressure:.55,deficit:4,expected:112,enduranceReview:{expected:204},vitae:{multiplier:.98}};
+  m.injury={at:c.now-100000};
+  assert.equal(trip().plan.pawn,key);
+  assert.equal(trip([{...pose,kind:"creature",x:49}]),undefined);
+  assert.equal(trip([{...pose,kind:"creature",x:60}]).plan.pawn,key);
+  for (const [obj,k,v] of [[c.health,"deficit",6],[c.health,"pressure",.8],[hp,"current",101],
+    [st,"current",135],[hp,"max",105],[st,"max",190],[c.health.vitae,"multiplier",.93],
+    [c.health,"enduranceReview",undefined],[m.injury,"at",c.now-89000]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(trip(),undefined,k);
+    obj[k]=old;
+  }
+  c.health={pressure:.1,deficit:0};
+  delete m.injury;
   for(const [obj,k,v] of [[first,"sold",-1],[second,"blocked",0],[seen,"until",0],
     [seen,"value",p.objCellId+1],[seen,"predicate","blockedApproach"],[p,"name","Different"],
     [m.markets,key,{blocked:1}],[m.cooldown,key,c.now+1],[pack,"burdenPercent",103]]) {

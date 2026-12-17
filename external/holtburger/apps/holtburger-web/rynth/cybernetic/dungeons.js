@@ -622,13 +622,24 @@ export function focusTrip(c,pose,items,live,admits,pack) {
 
 export function counterTrip(c,pose,items,live,admits,pack,selling) {
   const {memory:m,stats,health,now,bot,research:r}=c;
-  const history=m.dungeons,network=r.dungeons.network,hp=stats.vitals[1];
+  const history=m.dungeons,network=r.dungeons.network,hp=stats.vitals[1],st=stats.vitals[3];
+  // Pressure remembers the worst injury for fifteen minutes. The deficit
+  // measures untrained health ranks. A recovered shopper can still meet
+  // both of those warnings while carrying a full health and stamina bar.
+  const calm=!health?.vitae && health?.pressure<=.4 && health.deficit<=3;
+  const recovered=health?.expected>0 && health.enduranceReview?.expected>0 &&
+    hp.max>=.95*health.expected && st?.max>=.95*health.enduranceReview.expected &&
+    hp.current>=.95*hp.max && staminaFraction(stats)>=.7 &&
+    health.pressure<=.75 && health.deficit<=5 &&
+    (!health.vitae || health.vitae.multiplier>=Math.fround(.95)) &&
+    !(m.injury?.at>now-90000) && Array.isArray(live) &&
+    !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48));
   if (!network || !history || !outside(pose) || !r.trade || !m.meleeBuild || m.prospects?.open ||
       history.networkAfter>now || history.transferAfter>now || m.cooldown.recall>now ||
       m.shopAfter>now || m.focusVisit?.until>now || m.resupply?.until>now || m.saleVisit?.until>now ||
       m.injury?.at>now-30000 || m.danger?.until>now || m.assignment || m.pending || m.withdrawing ||
-      m.fatigue || health?.vitae || !(stats.level>=10 && hp.current>=.9*hp.max && health?.deficit<=3 &&
-        health.pressure<=.4 && staminaFraction(stats)>=.65 && pack?.kitUses>=6 && pack.burdenPercent<=100 &&
+      m.fatigue || !(calm || recovered) || !(stats.level>=10 && hp.current>=.9*hp.max &&
+        staminaFraction(stats)>=.65 && pack?.kitUses>=6 && pack.burdenPercent<=100 &&
         (bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0)) || !clearForRecall(c,pose,live)) return;
   const sellers=selling ? pawnBuyers(c,items) : focusSellers(c,items);
   if (!sellers.length || sellers.some(s=>distance(pose,s.p)<=540)) return;
@@ -658,6 +669,17 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
   return best;
 }
 
+function shoppingTrip(c,pose,items,live,admits,pack) {
+  if (!c.research.trade || !(pack?.kitUses>=6)) return;
+  const low=encounterReview(c)?.low;
+  if (c.magic && (low || c.magic.focus && c.magic.auras?.every(a=>!a.spell))) {
+    const transfer=focusTrip(c,pose,items,live,admits,pack);
+    if (transfer) return transfer;
+  }
+  if (low && (pack.burdenPercent>=90 || pack.free<12))
+    return counterTrip(c,pose,items,live,admits,pack,true);
+}
+
 function admission(c) {
   const history=c.memory.dungeons,level=c.stats.level;
   return (p,phase) => {
@@ -685,7 +707,10 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     !(history?.hubAfter > c.now);
   const admits = admission(c);
   if (supplyOnly) {
-    const transfer=!delivery(c,items) && provenRefill(c,pose,live,admits,pack,true);
+    // The hunt cooldown still applies. A separate shopping trip can
+    // follow a safe return without making any hunting sites eligible.
+    const transfer=!delivery(c,items) && (pack?.kitUses<=4 ? provenRefill(c,pose,live,admits,pack,true) :
+      !productiveGroup(c,pose,live) && shoppingTrip(c,pose,items,live,admits,pack));
     return {options:[],transfer};
   }
   const empty = pack?.kits === 0 || pack?.kitUses === 0;
@@ -717,14 +742,8 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   },0);
   const results = [], excluded = {}, transfers=[];
   const group=!inHub && productiveGroup(c,pose,live);
-  if (!inHub && !afterRest && !group && c.magic &&
-      (encounterReview(c)?.low || c.magic.focus && c.magic.auras?.every(a=>!a.spell))) {
-    const transfer=focusTrip(c,pose,items,live,admits,pack);
-    if (transfer) return {options:[],transfer};
-  }
-  if (!inHub && !afterRest && !group && research.trade && (pack?.burdenPercent>=90 || pack?.free<12) &&
-      encounterReview(c)?.low) {
-    const transfer=counterTrip(c,pose,items,live,admits,pack,true);
+  if (!inHub && !afterRest && !group) {
+    const transfer=shoppingTrip(c,pose,items,live,admits,pack);
     if (transfer) return {options:[],transfer};
   }
   const paid=!inHub && health?.vitae && recentPeerGroup(c,pose,live);
@@ -1256,7 +1275,8 @@ export function dungeonStudy(c,field) {
   function consider(pose, items, live) {
     const supplyOnly=state.after>c.now;
     if (run || (field?.active && !field.canUpgrade) || state.recovery || c.now < check || c.needsGrounds?.(pose) ||
-        supplyOnly && (!field || field.active || !(state.fieldSince<=c.now-120000 && c.pack()?.kitUses<=4)) ||
+        supplyOnly && (!field || field.active || !(state.fieldSince<=c.now-120000 &&
+          (c.pack()?.kitUses<=4 || c.research.trade && m.meleeBuild && c.pack()?.kitUses>=6))) ||
         !m.quests.earlyExit || !outside(pose) ||
         m.pending || m.assignment || m.recoveringSince != null || m.withdrawing || m.fatigue ||
         m.danger?.until > c.now || m.roaming?.departing || m.research?.pair || bot.combat.locked ||
