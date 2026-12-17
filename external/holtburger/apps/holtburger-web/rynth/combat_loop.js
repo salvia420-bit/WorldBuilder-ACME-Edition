@@ -332,6 +332,7 @@ export class RynthCombatLoop {
     this.monsterRangeM = opts.monsterRangeM ?? 40;
     this.acquireRangeFn = null;
     this.preferredTargetFn = null; // Optional first-pull preference within the current perimeter.
+    this.avoidPullFn = null; // Optional first-pull exclusion, never a disengagement order.
     this.vt = null;
     this._castKind = null; // planner cast kind in flight ("debuff"|"ring"|"dot"|"attack"), null = legacy
     this.optFn = null;
@@ -398,6 +399,12 @@ export class RynthCombatLoop {
       const g = this.preferredTargetFn(perimeter);
       if (Number.isInteger(g) && g > 0 && g <= 0xffffffff) return g;
     } catch (_) { /* use ordinary distance scoring */ }
+  }
+
+  _avoidPull(guid, metres, me, pos) {
+    if (typeof this.avoidPullFn !== "function") return false;
+    try { return this.avoidPullFn(guid, metres, me, pos) === true; }
+    catch (_) { return false; }
   }
 
   /** One VtOptions value through the layer's optFn; undefined without the
@@ -1141,7 +1148,7 @@ export class RynthCombatLoop {
     // seq + the recentlyKilled epoch (+ the lock with the VT layer: the
     // disengage range keeps it in); hosts without a snapshot don't memo.
     const seq = h.snap && h.snap.seq;
-    const keepFor = typeof this.optFn === "function" ? this.locked : 0;
+    const keepFor = typeof this.optFn === "function" || this.avoidPullFn ? this.locked : 0;
     const memo = this._scanMemo;
     if (seq != null && memo && memo.seq === seq && memo.epoch === this._scanEpoch && memo.keepFor === keepFor) return memo.out;
     const me = h.TryGetPlayerPose();
@@ -1177,6 +1184,7 @@ export class RynthCombatLoop {
       const d = scanDist(me, pos); // global frame across outdoor seams; null across indoor landblocks
       if (d == null) continue;
       if (d > (g === this.locked ? keep : perim) || d < minD) continue;
+      if (!this.locked && this._avoidPull(g,d,me,pos)) continue;
       let v = null;
       if (vt) {
         try {
@@ -1288,6 +1296,8 @@ export class RynthCombatLoop {
       const flags = hasFlagsFn ? h._live("GetObjectDescFlags", g) : null;
       let name = h.TryGetObjectName(g) || "";
       let neverAttack = dist < minD || isPlayerSummon(h, g);
+      if (!preLock && !isPlayer && itemType === ITEM_TYPE_CREATURE && this._avoidPull(g,dist,me,pos))
+        neverAttack = true;
       if ((vt || g === preferred) && !isPlayer && itemType === ITEM_TYPE_CREATURE) {
         const v = vt && this._vtCall("scanVerdict", g, dist);
         if (v && v.ignore) neverAttack = true;

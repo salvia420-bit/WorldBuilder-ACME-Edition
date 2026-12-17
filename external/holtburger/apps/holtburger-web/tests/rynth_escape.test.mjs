@@ -280,6 +280,54 @@ test("the end of an avoidance walk does not immediately pull the group back into
   }
 });
 
+test("an idle scan after an ordinary scout leaves a distant level 50 alone while keeping peers and defence",()=>{
+  const {c,m,bot,host}=setup("Progression");
+  const strong=0x80012345,peer=0x80012346;
+  let attacked=false,range=11.13;
+  Object.assign(host,{TryGetPlayerPose:()=>host.snap.pose,GetPlayerId:()=>1,
+    NearbyGuids:()=>[strong,peer],ObjectIsPlayer:()=>false,ObjectIsAttackable:()=>true,
+    TryGetObjectIntProperty:(_,k)=>k===1?16:undefined,TryGetTargetHealthFraction:()=>1,
+    TryGetObjectPosition:g=>({...host.snap.pose,x:pose.x+(g===strong?range:11.7)}),
+    TryGetObjectWcid:g=>g===strong?7979:15,TryGetObjectName:()=>"Creature"});
+  const combat=bot.combat=new RynthCombatLoop(host,{log(){}});
+  combat.underAttack=()=>attacked;
+  c.stats.level=23;
+  c.research.creatureLevels={7979:50,15:20};
+  drive(c);
+  c.goal={...goal};
+  m.elapsed=7900;
+  c.finish("success");
+  m.elapsed+=500;
+  function check(skip) {
+    combat.invalidateScan();
+    const seen=combat._scanTargets().map(row=>row.guid);
+    assert.equal(seen.includes(strong),!skip);
+    assert.ok(seen.includes(peer));
+    const input=combat._nbBuildInput(combat.locked,Date.now());
+    assert.equal(input.Entities.find(row=>(row.Id>>>0)===strong).UserNeverAttack,skip);
+    assert.equal(input.Entities.find(row=>(row.Id>>>0)===peer).UserNeverAttack,false);
+  }
+  check(true);
+  attacked=true;
+  check(false);
+  attacked=false;
+  combat.locked=strong;
+  check(false);
+  combat.locked=0;
+  range=2.5;
+  check(false);
+  range=11.13;
+  m.assignment={};
+  check(false);
+  delete m.assignment;
+  delete c.research.creatureLevels[7979];
+  check(false);
+  c.research.creatureLevels[7979]=50;
+  check(true);
+  c.detach();
+  check(false);
+});
+
 test("only the current short rest defers new buffs, with the actual interrupt recorded",()=>{
   const {c,m,bot,host}=setup("Progression");
   drive(c);

@@ -357,6 +357,18 @@ export function drive(c) {
   const crossing = () => c.goal?.kind === "leave" && c.goal.clearUntil > c.now;
   const oldRange = combat.acquireRangeFn;
   const oldPreference = combat.preferredTargetFn;
+  const oldAvoid = combat.avoidPullFn;
+  // A later ordinary scout may finish within pulling range of the
+  // creature just avoided. Check this candidate on the combat snapshot,
+  // even between goals. Preserve close contacts and actual defence.
+  if (study && !oldAvoid) combat.avoidPullFn = (guid,metres,me,pos) => {
+    const level=c.stats?.level;
+    if (!m.quests.earlyExit || !(level>=10 && metres>2.5) || m.assignment ||
+        c.goal?.quest || m.prospects?.open?.trial || !me.objCellId || !pos.objCellId ||
+        isEnvCellId(me.objCellId) || isEnvCellId(pos.objCellId)) return false;
+    const target=c.research.creatureLevels?.[h.TryGetObjectWcid(guid)];
+    return target>Math.max(level+3,1.2*level) && combat.underAttack?.()===false;
+  };
   if (study && !oldPreference) combat.preferredTargetFn = range => {
     if (c.goal?.kind!=="hunt" || !c.goal.guid || conserving || withdrawing || escaping() ||
         dungeon?.active || crossing() || !(range>2.5)) return;
@@ -1659,6 +1671,7 @@ export function drive(c) {
     bot.vt?.support?.supplies?.setSessionItems?.([]);
     combat.acquireRangeFn = oldRange;
     combat.preferredTargetFn = oldPreference;
+    combat.avoidPullFn = oldAvoid;
     combat.resyncPeace = oldResync;
     if (bot.loot) {
       bot.loot.deferNewCorpses = false;

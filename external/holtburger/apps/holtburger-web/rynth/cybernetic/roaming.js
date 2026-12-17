@@ -546,6 +546,15 @@ export function observeRoaming(m, pose, ready, emit) {
     return;
   }
   const s = m.roaming ??= { path: [] }, now = m.elapsed, here = point(pose);
+  // Sampling the same quiet healing stop every five seconds turned a
+  // single visit into a departure as soon as the pilot regained HP.
+  // Keep earlier headings, but start a fresh walk after this rest.
+  const rest = m.supplyRest;
+  if (!s.departing && m.withdrawing && rest?.until > now && rest.settled &&
+      distance(rest.settled, pose) <= 2) {
+    s.path = [];
+    return;
+  }
   // The loop detector resets on separation. Preserve a second, bounded
   // history so that the next departure can see an earlier loop too.
   const recent = s.recent ??= [...s.path];

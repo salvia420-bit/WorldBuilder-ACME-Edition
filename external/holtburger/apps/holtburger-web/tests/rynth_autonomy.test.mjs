@@ -4043,6 +4043,34 @@ test("a recent recall cannot mask an immobile field walk, and one low hop needs 
   assert.deepEqual(sends,[.25]);
 });
 
+test("one settled supply rest is not a series of returns after healing", () => {
+  for (const condition of ["settled", "expired", "moving", "searching", "released"]) {
+    const m=freshMemory(1), events=[];
+    const tick = (elapsed,where=pose) => {
+      m.elapsed=elapsed;
+      observeRoaming(m,where,true,type=>events.push(type));
+    };
+    tick(0,{...pose,x:pose.x+60});
+    m.withdrawing=condition!=="released";
+    m.supplyRest={until:condition==="expired" ? 20000 : 210000};
+    if (condition!=="searching")
+      m.supplyRest.settled={...pose,x:pose.x+(condition==="moving" ? 3 : 0),hp:65};
+    for (let i=1;i<=35;i++) tick(5000*i);
+    delete m.supplyRest;
+    m.withdrawing=false;
+    tick(177000);
+    if (condition!=="settled") {
+      assert.ok(events.includes("departure"),condition);
+      continue;
+    }
+    assert.deepEqual(events,[]);
+    assert.deepEqual(m.roaming.recent.map(p=>p.at),[0,177000]);
+    assert.ok(!m.roaming.departing);
+    for (let i=1;i<=30;i++) tick(177000+i*5000,{...pose,x:pose.x+10*(i%5)});
+    assert.deepEqual(events,["departure"]);
+  }
+});
+
 test("XP cannot mask an outdoor loop, a forward journey does not trigger it", () => {
   for (const loop of [false,true]) {
     const m=freshMemory(1), events=[];

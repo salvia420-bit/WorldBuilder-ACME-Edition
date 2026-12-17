@@ -2247,3 +2247,21 @@ is competitive. A replay using the earlier memory, a clear scan
 and no other experiment still rejected travel at 142/154 HP and
 156/220 stamina. With those bars full it preferred Shoushi. The
 replay cannot establish the outcome of a real transfer.
+
+### A long rest and the first pull after scouting
+
+At 13:43 UTC on 17 December the level 23 pilot began a measured
+supply rest at 65/130 HP. At 13:45 the path detector counted nine
+returns during the stop. When HP reached 106 the pilot departed.
+The first scout diverted around a Virulent Grievver. After the next
+scout, combat locked that same level of creature (ACC 7979, level
+50) at 11.13 m between goals. The pilot was not under attack, had
+no selected target and died shortly afterwards.
+
+The regression reproduces the departure before the fix. A settled
+supply rest now starts a new path while keeping earlier headings.
+Expired or moving stops still trigger the detector, as do genuine
+returns after healing. Both target selectors also check an outdoor
+autonomous first pull on their own snapshot. Preserve close defence,
+existing locks, unknown levels and assigned encounters. Neither test
+proves that a subsequent shop trip will succeed.
