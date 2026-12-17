@@ -336,6 +336,9 @@ export function worldModel(db, observations = []) {
     }
   }
   const contracts = [];
+  // Only confirmed assignments identify quest contacts. The shared
+  // field observations can outnumber them by several thousand to one.
+  const assignments=observations.filter(o=>o.predicate==="assigned");
   for (const e of edges.filter(e => e.predicate === "contract")) {
     const rows = claims.filter(c => c.kind === "quest" && c.name === e.subject);
     if (rows.some(c => ["removed_in","retired_in"].includes(c.property))) continue;
@@ -344,7 +347,7 @@ export function worldModel(db, observations = []) {
     const minimum = Math.max(1, ...levels.map(c => c.value === "none" ? 1 : parseInt(c.value, 10)));
     const target = catalog.find(p => p.kind === "creature" && normal(p.name) === normal(e.value.target));
     const contacts = catalog.filter(p => p.kind === "npc" && (p.name === e.value.npc ||
-      observations.some(o => o.predicate === "assigned" && o.wcid === p.wcid && o.value === target?.name)));
+      assignments.some(o => o.wcid === p.wcid && o.value === target?.name)));
     if (!reward || !target || contacts.length !== 1 || !Number.isFinite(minimum) || !(e.value.count > 0)) continue;
     const quarry = names.get(target.name).filter(p => p.kind === "creature" && !conflicts.has(p.wcid)).map(p => p.wcid);
     if (quarry.length && !conflicts.has(contacts[0].wcid))
