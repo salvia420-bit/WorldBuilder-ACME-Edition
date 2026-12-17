@@ -125,6 +125,37 @@ test("one fatigue plateau is one incident, with a bounded migration from older s
   assert.equal(m.staminaDemand.n,4);
 });
 
+test("a sale can route the last paid elixir to a nearby restock even after an hour without low stamina",()=>{
+  const {m,c,items,room,h}=setup();
+  c.research.trade={};
+  items[1].stackSize=5000;
+  room.freeItemSlots=28;
+  h.TryGetBurden=()=>84;
+  const shop={wcid:12308,name:"Pawn Shopkeep",via:"placed",kind:"vendor"};
+  const here="shop:718:122";
+  const find=()=>staminaMarket(m,staminaNeeds(c,items,room),shop,key,185);
+  m.markets={[key]:{blocked:4,failedAt:0}};
+  m.elapsed=c.now=6000000;
+  m.staminaDemand={level:29,n:7,low:0,at:1000000};
+  assert.equal(find(),undefined);
+  observeMarket(m,"confirmed",{key:here,at:c.now,kind:"sell"});
+  assert.ok(find()>0);
+  items.push({...elixir,guid:43,stackSize:1});
+  assert.equal(find(),undefined);
+  m.supplied={43:{wcid:2470,remaining:1}};
+  assert.ok(find()>0);
+  h.TryGetBurden=()=>96;
+  assert.equal(find(),undefined);
+  h.TryGetBurden=()=>84;
+  m.markets[key].failedAt=m.elapsed-600000;
+  assert.equal(find(),undefined);
+  m.markets[key].blocked=0;
+  c.now=m.elapsed+=31000;
+  assert.ok(find()>0);
+  c.now=m.elapsed+=90000;
+  assert.equal(find(),undefined);
+});
+
 test("a town counter funds multiple elixirs and leaves room for kits and reagents",()=>{
   const {m,c,items,room,h,vendor,order}=setup();
   c.research.trade={};

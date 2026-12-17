@@ -143,18 +143,28 @@ export function staminaNeeds(c,items,room,seller,atCounter=false) {
   const {memory:m,bot,now,stats}=c,d=m.staminaDemand,g=c.research?.stamina;
   const town=!!c.research?.trade;
   const observed=d?.n>=1 && d.level<=stats.level && d.at>=0 && d.at<=now && now-d.at<=3600000;
+  // A sale just freed weight and cash. Finish this supply run even
+  // when the last low-stamina fight was over an hour ago.
+  const sold=town && Object.values(m.markets || {}).some(s=>s.blocked===0 &&
+    s.sold>=0 && s.sold<=now && now-s.sold<=120000);
   if (c.variant!=="adaptive" || c.expedition || !m.quests.earlyExit || m.assignment || m.withdrawing ||
       m.dungeons?.open || m.fatigue || m.pending || m.recoveringSince!=null ||
       (m.danger?.until>now && !homeCounter(c,seller)) ||
       !(g?.potion===378 && g.elixir===2470 && g.refs?.length && stats.level>=10 &&
-        (observed || town && atCounter) && c.kitUses>=6 &&
+        (observed || sold || town && atCounter) && c.kitUses>=6 &&
         room?.main?.free>=2 && room.freeItemSlots>reserveSlots &&
         bot.combat.underAttack?.()===false && !bot.combat.locked)) return;
   const held=items.filter(i=>supplies.some(r=>r.wcid===i.wcid));
-  if (held.length && !(town && atCounter && held.every(i=>recordedSupply(m,i)===elixir) &&
+  if (held.length && !(town && (atCounter || sold) && held.every(i=>recordedSupply(m,i)===elixir) &&
       count(held,elixir.wcid)<12)) return;
   const coins=count(items,273), reserve=100;
   const strong=town || d.low<=.1 || d.n>=2;
+  // Avoid walking to refill a paid stack if even one more dose at
+  // face value would consume the kit or casting reserve.
+  if (held.length) {
+    const kits=kitReserve(items,room);
+    if (!(elixir.value+20*kits+200<=coins && loadAfter(c,elixir.weight+50*kits)<=98)) return;
+  }
   const wanted=(held.length ? [elixir] : strong ? [elixir,potion] : [potion,elixir]).filter(r=>
     coins>=reserve+r.value && loadAfter(c,r.weight)<=100);
   if (wanted.length) return {coins,reserve,wanted,strong};
@@ -174,9 +184,17 @@ export function staminaNeeds(c,items,room,seller,atCounter=false) {
 const traders=new Map([[12308,"Pawn Shopkeep"],[24595,"Thimrin Woodsetter"],[5835,"Provisioner Murdo"]]);
 export const staminaVendorIds=[...traders.keys()];
 
+function kitReserve(items,room) {
+  return Math.min(Math.max(0,kitTarget-items.filter(healingKit).length),
+    Math.max(0,room.freeItemSlots-8));
+}
+
 export function staminaMarket(m,needs,shop,key,metres) {
+  const site=m.markets?.[key];
   if (!needs || shop.kind!=="vendor" || !(metres<=450) || m.cooldown[key]>m.elapsed ||
-      m.shopAfter>m.elapsed || m.markets?.[key]?.blocked>=2 || m.danger?.until>m.elapsed) return;
+      m.shopAfter>m.elapsed || m.danger?.until>m.elapsed ||
+      site?.blocked>=2 && !(site.failedAt>=0 && m.elapsed-site.failedAt>=1800000 &&
+        Object.values(m.markets).some(s=>recentTrade(s,m.elapsed)))) return;
   // Sanamar's outdoor buyer is 412 m from its healer. Extend only
   // the initial search after an actual transaction in town.
   if (metres>240 && !(needs.strong && shop.via==="placed" &&
@@ -216,8 +234,7 @@ export function staminaOrder(c,vendor,items,room,key,target) {
     const before=count(items,r.wcid);
     const town=c.research?.trade && !needs.lightReserve;
     const limit=town ? 12-before : needs.strong && r===potion && !needs.lightReserve ? 2:1;
-    const kits=Math.min(Math.max(0,kitTarget-items.filter(healingKit).length),
-      Math.max(0,room.freeItemSlots-8));
+    const kits=kitReserve(items,room);
     for(let amount=Math.min(limit,vendorRemaining(row));amount>=1;amount--) {
       const quoted=vendorLineCost(row,vendor,amount), projected=loadAfter(c,r.weight*amount);
       if (!(quoted>0 && quoted<=needs.coins-needs.reserve &&
