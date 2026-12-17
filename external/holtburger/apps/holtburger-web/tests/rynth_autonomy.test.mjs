@@ -1645,6 +1645,38 @@ test("transfer is source-scoped, receipt-based and strips character state", t =>
   assert.equal(evidence.find(e=>e.predicate==="entryCrowd").maximum,12);
 });
 
+test("a paired indoor shop receipt only identifies an observed place to seek a kit",t=>{
+  const root=mkdtempSync(join(tmpdir(),"kit-receipt-"));
+  const world=new DatabaseSync(":memory:");
+  t.after(()=>{world.close();rmSync(root,{recursive:true});});
+  world.exec("CREATE TABLE source(sha256); INSERT INTO source VALUES('abc'); CREATE TABLE entity(wcid,name,kind,level); INSERT INTO entity VALUES(12308,'Pawn Shopkeep','vendor',NULL)");
+  world.exec("CREATE TABLE placement(wcid,cell,x,y,z,via); INSERT INTO placement VALUES(12308,2847015188,80.5,75,94,'placed')");
+  mkdirSync(join(root,"other"));
+  const db=new DatabaseSync(join(root,"other","campaign.sqlite"));
+  db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,type,data,time)");
+  const now=Date.now();
+  const add=(k,e)=>db.prepare("INSERT INTO events(type,data,time) VALUES(?,?,?)").run(k,JSON.stringify(e),now);
+  add("run",{sources:[{sha256:"abc"}]});
+  const key="shop:12308:2847015188";
+  for(const mode of ["ok","second","different","unresolved","out","other","late","failed","free","reset","spells"]) {
+    const from={objCellId:2847015188,x:81.8,y:75,z:94};
+    if(mode==="out")from.x+=10;
+    if(mode==="different")from.objCellId++;
+    if(mode==="unresolved")from.cellResolved=false;
+    add("issue",{at:10,key,kind:"shop",guid:11,name:"Pawn Shopkeep",sent:true,from});
+    add("confirmed",{at:20,key,kind:"shop"});
+    if(mode==="reset")add("session",{});
+    add("issue",{at:25,key,kind:"buy",guid:mode==="other"?12:11,wcid:mode==="spells"?99:628,sent:true});
+    add(mode==="failed"?"unconfirmed":"confirmed",{at:mode==="late"?15200:30,key,kind:"buy",spent:mode==="free"?0:17});
+  }
+  db.close();
+  const [row]=collectEvidence(root,world,"current");
+  assert.deepEqual(row,{basis:"observation",wcid:12308,name:"Pawn Shopkeep",kind:"vendor",level:null,
+    predicate:"soldKitInside",value:2847015188,samples:2,until:(Math.floor(now/3600000)+6)*3600000});
+  world.exec("INSERT INTO placement SELECT * FROM placement");
+  assert.deepEqual(collectEvidence(root,world,"current"),[]);
+});
+
 test("novel trophy requires correct live loot, qualified NPC and reward receipt", () => {
   const { inputs } = fixture();
   const item = { name: "Blue Fang", wcid: 123, guid: 999, stackSize: 1 };

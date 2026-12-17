@@ -506,7 +506,13 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
     // Keep it local and drop the extension after any failed entrance.
     const shopSite=market && memory.markets?.["shop:" + id];
     const verified=p.supplierKey==="shop:"+id && shopSite?.quote?.kitCost<=kitLimit(memory,items,p.supplierKey);
-    const lead=verified && p.corroborated && count(items,273)>=200 && shopSite.quote.kitCost>0 &&
+    const inspect=canRestock && resupply && kitUses===0 && market && p.kitLead && p.via==="placed" &&
+      p.supplierKey==="shop:"+id && isEnvCellId(p.objCellId) && stats.level>=10 &&
+      count(items,273)>=200 && hp.current>=.8*hp.max && stamina.current>=.6*stamina.max &&
+      !shopSite?.quote && shopSite?.bought==null && !(memory.noKits?.[p.wcid]?.at>=memory.elapsed-3600000) &&
+      (!shopSite?.blocked || shopSite.blocked<=2 && memory.elapsed-shopSite.failedAt>=3600000) &&
+      !(memory.places["shop:"+id]?.at>=memory.elapsed-900000);
+    const lead=inspect || verified && p.corroborated && count(items,273)>=200 && shopSite.quote.kitCost>0 &&
       (shopSite.blocked===0 || shopSite.blocked===1 && memory.elapsed-shopSite.failedAt>=900000 ||
         p.retry && shopSite.blocked===2 && memory.elapsed-shopSite.failedAt>=3600000 && resupply) &&
       !(memory.noKits?.[p.wcid]?.at>=shopSite.quote.at);
@@ -514,7 +520,7 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       shopSite?.blocked===0 && shopSite.quote?.kitCost>0 && shopSite.bought<=memory.elapsed &&
       memory.elapsed-shopSite.bought<(verified ? 21600000 : 1800000)) &&
       stamina.current>=(memory.resupply?.key==="shop:"+id && memory.resupply.until>memory.elapsed ? .35:.55)*stamina.max;
-    const shopLimit = repeatIndoor ? (verified ? 460 : 360) : market?.buyer ? 240 : resupply ? 180 : 120;
+    const shopLimit = repeatIndoor ? (verified || inspect ? 460 : 360) : market?.buyer ? 240 : resupply ? 180 : 120;
     if (indoor !== isEnvCellId(p.objCellId) &&
         (indoor || !market || distance(pose, p) > shopLimit)) continue;
     locations.add(id);

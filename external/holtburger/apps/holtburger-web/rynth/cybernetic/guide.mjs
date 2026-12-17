@@ -86,7 +86,7 @@ export function lookupVitals(db, level) {
 // The ordinary local view only includes indoor shops in immediately
 // adjacent blocks. Look up exact personally verified suppliers again
 // after travelling. A shop cell alone does not give us its street door.
-export function lookupSuppliers(db,memory,evidence=[]) {
+export function lookupSuppliers(db,memory,evidence=[],now=Date.now()) {
   const rows=[];
   const query=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
     FROM placement JOIN entity USING(wcid)
@@ -111,6 +111,22 @@ export function lookupSuppliers(db,memory,evidence=[]) {
     if (!(bought || corroborated)) continue;
     const found=query.all(+match[1],+match[2]);
     if (found.length===1) rows.push({...found[0],supplierKey:key,corroborated,retry:retry || undefined});
+  }
+  // Two real purchases in an indoor shop can justify a local look
+  // even when this traveller has never got through the door. Retain
+  // the distinction from a personal quote or a destination for recall.
+  for (const e of evidence) {
+    if (!(e.predicate==="soldKitInside" && e.basis==="observation" && e.kind==="vendor" &&
+        e.samples>=2 && e.until>now && e.until<=now+21600000 &&
+        Number.isInteger(e.value) && e.value>0 && e.value<=0xffffffff && (e.value&65535)>=256)) continue;
+    const key="shop:"+e.wcid+":"+e.value;
+    const local=memory.markets?.[key];
+    if (local?.quote || local?.bought!=null || local?.blocked>2 ||
+        local?.blocked && !(memory.elapsed-local.failedAt>=3600000) ||
+        memory.noKits?.[e.wcid]?.at>=memory.elapsed-3600000) continue;
+    const found=query.all(e.wcid,e.value);
+    if (found.length===1 && found[0].name===e.name)
+      rows.push({...found[0],supplierKey:key,kitLead:true});
   }
   return rows;
 }

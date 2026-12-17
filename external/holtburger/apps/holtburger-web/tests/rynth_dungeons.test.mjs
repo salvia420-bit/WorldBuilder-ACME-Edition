@@ -758,6 +758,17 @@ test("personal suppliers outside the adjacent blocks require one unambiguous ACC
       INSERT INTO entity VALUES(20,'Merchant','vendor');
       INSERT INTO placement VALUES(2880635138,81,107,65,20,'placed')`);
     const key="shop:20:2880635138", v={bought:10000,blocked:0,quote:{kitCost:16}};
+    const report={wcid:20,name:"Merchant",kind:"vendor",basis:"observation",
+      predicate:"soldKitInside",value:2880635138,samples:2,until:6000000};
+    const seek={elapsed:5000000,markets:{[key]:{blocked:2,failedAt:1200000}}};
+    assert.equal(lookupSuppliers(db,seek,[report],5000000)[0].kitLead,true);
+    for (const [o,k,v] of [[report,"samples",1],[report,"value",2880635137],[report,"name","Other"],
+        [report,"until",5000000],[report,"basis","guide"],[seek.markets[key],"failedAt",1600000],
+        [seek.markets[key],"blocked",3],[seek,"noKits",{20:{at:4500000}}]]) {
+      const old=o[k];o[k]=v;
+      assert.deepEqual(lookupSuppliers(db,seek,[report],5000000),[],k);
+      o[k]=old;
+    }
     const m={elapsed:2500000,markets:{[key]:v}};
     assert.equal(lookupSuppliers(db,m)[0].supplierKey,key);
     for (const [k,value] of [["blocked",1],["bought",2500001],["quote",{}]]) {

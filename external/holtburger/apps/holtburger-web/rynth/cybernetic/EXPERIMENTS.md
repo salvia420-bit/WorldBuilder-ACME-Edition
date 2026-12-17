@@ -1460,3 +1460,11 @@ changes were introduced and the last window predates the guard fix.
   or stamina, no combat or pending operation and five fresh quiet
   seconds. The exception expires with the preparation or at 80 s,
   whichever comes first. A dry rest retains its full cooldown.
+- Two paid kit purchases at the same uniquely placed indoor vendor
+  can prompt a healthy, kitless traveller with cash to look within
+  460 m. The evidence expires in at most six hours. The traveller
+  must get a live quote and cannot keep retrying a blocked shop.
+  Ward-study paid 17 per kit twice at 08:31 UTC. Fresh-depth chose
+  the same shop at 08:38 and reached another entrance. The appraisal
+  showed an open door, but physics still blocked passage. No purchase
+  or personal quote was credited for that attempt.

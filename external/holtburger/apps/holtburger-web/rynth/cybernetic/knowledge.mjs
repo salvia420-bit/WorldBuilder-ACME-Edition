@@ -36,6 +36,7 @@ const signature = sources => (sources || []).map(r => r.sha256).sort().join("/")
 const identity = ({ wcid, name, kind }) => ({ wcid, name, kind });
 
 export function collectEvidence(root, atlas, current) {
+  const now=Date.now();
   const sources = signature(atlas.prepare("SELECT * FROM source").all());
   const entities = new Map(atlas.prepare("SELECT wcid,name,kind,level FROM entity").all().map(e => [e.wcid, e]));
   const evidence = new Map();
@@ -60,11 +61,12 @@ export function collectEvidence(root, atlas, current) {
       // Only the last resolved visit per campaign votes on each approach.
       // A failed trade or an empty shelf says nothing about the doorway.
       const visits = new Map();
-      const rows = db.prepare(`SELECT type,data FROM events WHERE type IN
+      const dated=db.prepare("SELECT 1 FROM pragma_table_info('events') WHERE name='time'").get();
+      const rows = db.prepare(`SELECT type,data,${dated?"time":"NULL"} stamp FROM events WHERE type IN
         ('run','session','issue','confirmed','unconfirmed','interrupted','shop-skip','inventory','combat-yield','habitat','death','xp','arrival','contract-accepted','door-blocked','dungeon-gate','dungeon-plan','dungeon-result','dungeon-refusal')
         OR (type IN ('decision','outcome') AND data->>'key' LIKE 'shop:%')
         ORDER BY seq`);
-      for (const { type, data } of rows.iterate()) {
+      for (const { type, data, stamp } of rows.iterate()) {
         const e = JSON.parse(data);
         if (type === "run") valid = !!sources && sources === signature(e.sources);
         if (["run","session","dungeon-plan"].includes(type)) entry=undefined;
@@ -123,15 +125,23 @@ export function collectEvidence(root, atlas, current) {
               if (approach?.key === e.key) visits.set(e.key, { ...approach, predicate: "openedShop" });
             }
             // Share only the existence of a successful kit sale at a
-            // unique outdoor placement. No price or player inventory
+            // unique placement. No price or player inventory
             // is evidence about what the next visitor can afford.
             if (order.kind==="buy" && order.wcid===628 && e.spent>0 && shop?.key===e.key &&
                 shop.id===id && shop.guid===order.guid && order.at>=shop.at &&
                 e.at>=order.at && e.at-shop.at<=15000 && actor.kind==="vendor") {
               const matches=atlas.prepare(`SELECT cell objCellId,x,y,z FROM placement
-                WHERE wcid=? AND via='placed' AND (cell & 65535) BETWEEN 1 AND 64`).all(id)
+                WHERE wcid=? AND via='placed' AND ((cell & 65535) BETWEEN 1 AND 64 OR cell=?)`).all(id,shop.from.objCellId)
                 .filter(p=>e.key==="shop:"+id+":"+tile(p) && distance(shop.from,p)<=6);
-              if (matches.length===1) note(id,"soldKitAt",matches[0].objCellId);
+              if (matches.length===1) {
+                const cell=matches[0].objCellId;
+                if ((cell&65535)>=256 && cell===shop.from.objCellId && shop.from.cellResolved!==false &&
+                    Number.isSafeInteger(stamp) && stamp>0 && stamp<=now &&
+                    Math.floor(stamp/3600000)+6>Math.floor(now/3600000)) {
+                  const report=note(id,"soldKitInside",cell);
+                  report.until=Math.min(report.until??Infinity,(Math.floor(stamp/3600000)+6)*3600000);
+                } else if ((cell&65535)>=1 && (cell&65535)<=64) note(id,"soldKitAt",cell);
+              }
             }
             if (actor.kind === "npc" && actor.name === order.name && order.received &&
                 ["exchange", "talk"].includes(order.kind))

@@ -548,6 +548,33 @@ test("a confirmed indoor purchase allows a local return until it ages or the ent
   assert.equal(choose(),undefined);
 });
 
+test("another traveller's purchases allow a nearby kitless pilot to seek terms once",()=>{
+  const memory=freshMemory(1), key="shop:12308:2847015188";
+  memory.elapsed=8000000;
+  memory.quests.earlyExit=true;
+  const from={objCellId:0xa9b40019,x:84,y:7,z:94};
+  const vendor={objCellId:2847015188,kind:"vendor",wcid:12308,name:"Pawn Shopkeep",x:80.5,y:75,z:94,
+    supplierKey:key,via:"placed",kitLead:true};
+  const site={blocked:2,failedAt:1000000};
+  memory.markets={[key]:site};
+  const ctx={memory,pose:from,adaptive:true,autonomous:true,limitTravel:true,kitUses:0,
+    stats:{level:22,vitals:{1:{current:101,max:120},3:{current:168,max:172}}},
+    items:[{wcid:273,stackSize:3476}],room:{main:{free:4},freeItemSlots:10},atlas:[vendor],live:[]};
+  const choose=()=>goals(ctx).find(g=>g.kind==="shop" && g.restock);
+  assert.equal(choose()?.supplier,true);
+  assert.equal(site.quote,undefined);
+  assert.equal(site.bought,undefined);
+  for (const [o,k,v] of [[site,"blocked",3],[site,"failedAt",5000000],[vendor,"kitLead",false],
+      [vendor,"supplierKey","other"],[vendor,"via","generator"],[ctx.items[0],"stackSize",199],
+      [ctx,"kitUses",1],[ctx,"autonomous",false],[memory,"noKits",{12308:{at:7990000}}],
+      [memory,"places",{[key]:{at:7700000}}],[ctx.stats.vitals[1],"current",95],
+      [ctx.stats.vitals[3],"current",98],[from,"objCellId",0xabb40019]]) {
+    const old=o[k];o[k]=v;
+    assert.equal(choose(),undefined,k);
+    o[k]=old;
+  }
+});
+
 test("a proven outdoor supplier can break an empty-kit loop under the autonomous policy", () => {
   const memory = freshMemory(1);
   memory.elapsed = 8000000;
