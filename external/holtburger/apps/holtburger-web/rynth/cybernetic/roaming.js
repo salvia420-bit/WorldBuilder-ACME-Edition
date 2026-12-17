@@ -344,8 +344,15 @@ export function stalledWalk(m, pose, live, hp, underAttack) {
   // reach a resting spot must not keep an otherwise stale scene alive.
   const walking=!m.fatigue?.dungeon || safe && m.elapsed-m.fatigue.start>=30000 &&
     Object.values(m.places).some(p=>p.at>=m.fatigue.start && p.outcome==="blocked");
+  // Repeated planning without any leg produces no walk
+  // failures. Require the same stationary history and a quiet scan for
+  // a scene refresh. This cannot authorize a recall.
+  const miss=m.roaming?.unrouted;
+  const empty=safe && !m.fatigue && !m.dungeons?.open && !m.prospects?.open &&
+    miss?.count>=15 && miss.at-miss.start>=30000 && miss.at<=m.elapsed &&
+    m.elapsed-miss.at<=5000 && miss.pose && pose && distance(miss.pose,pose)<=1;
   return walking && underAttack !== true &&
-    pinned(m,pose,live,hp,120000,90000,3,safe ? 18 : 24);
+    pinned(m,pose,live,hp,120000,90000,empty ? 0:3,safe ? 18 : 24);
 }
 
 // The same distant Crimini Thrungus survived four ordinary acquisition
@@ -687,31 +694,37 @@ export function roamOptions(options, m, pose, diverting=false) {
   if (!options.length || !s || (!s.departing && !(s.avoidUntil > m.elapsed))) return options;
   // Do not displace urgent work, handoffs or an accepted assignment.
   const priority = g => !field(g) && (g.kind !== "shop" || g.priority >= 100 || g.distance < 5);
-  if (s.departing && !priority(options[0])) {
+  // A nearby live encounter can still be used. Old spawn estimates,
+  // past kills and the last-XP trail cannot pull us straight back.
+  const away = options.filter(g => !field(g) || separation(s.center, point(g)) >= 112 ||
+    (g.guid && g.distance <= 12));
+  // The exit path is computed later. In Yaraq a single upstairs
+  // scrivener had no usable entrance and hid every walking direction
+  // for both the departure and its cooldown. Keep the shops first.
+  const leaving=s.departing && !priority(options[0]);
+  const shopsOnly=!leaving && away.length && away.every(g=>g.kind==="shop");
+  if (shopsOnly || leaving) {
     const outward = options.filter(scout);
+    const reserve = choices => shopsOnly ? [...away,...choices] : choices;
     const value = g => {
       const p = point(g);
-      const novelty = Math.min(...s.path.map(r => separation(r.xy, p)));
+      const novelty = s.path?.length ? Math.min(...s.path.map(r => separation(r.xy, p))) : 0;
       return separation(s.center, p) + .6 * novelty + .3 * g.score;
     };
     if (outward.length) {
       outward.sort((a,b) => value(b) - value(a));
       const first = outward[0];
       const prior = olderClearance(s, m.elapsed, point(first));
-      if (prior >= 48) return outward;
+      if (prior >= 48) return reserve(outward);
       // Prefer a comparably useful outward step. Never trade a full
       // step of separation for a detour away from the older trail.
       const radius = separation(s.center, point(first));
       const next = outward.find(g => value(g) >= value(first) - 36 &&
         separation(s.center, point(g)) >= radius - 24 &&
         olderClearance(s, m.elapsed, point(g)) >= prior + 24);
-      return preferRoute(outward, next);
+      return reserve(preferRoute(outward, next));
     }
   }
-  // A nearby live encounter can still be used. Old spawn estimates,
-  // past kills and the last-XP trail cannot pull us straight back.
-  const away = options.filter(g => !field(g) || separation(s.center, point(g)) >= 112 ||
-    (g.guid && g.distance <= 12));
   if (!away.length || !pose || !field(away[0]) || away[0].distance <= 12) return away.length ? away : options;
   const first = away[0], prior = olderClearance(s, m.elapsed, point(first));
   if (prior >= 48 || prior + 12 >= olderClearance(s, m.elapsed, point(pose))) return away;

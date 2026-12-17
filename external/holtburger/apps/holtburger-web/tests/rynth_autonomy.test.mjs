@@ -4431,6 +4431,51 @@ test("field acquisition respects tighter VT limits, destination distance, depart
   assert.equal(fieldRange(24,{...pose,objCellId:0xabcd0101},target),3.5);
 });
 
+test("a shop without an entrance cannot take every walk out of a town loop",()=>{
+  const m=freshMemory(1),from={...pose,objCellId:0x7e640013,x:64,y:61,z:14.66};
+  const shop={kind:"shop",priority:145,wcid:20216,objCellId:0x7d640167,x:162.95,y:110.6,z:19.2,distance:106};
+  const back={...from,kind:"revisit",score:180};
+  const inner={...from,kind:"scout",x:40,score:56,distance:24};
+  const outer={...inner,x:112,distance:48,score:50};
+  const center=[126*192+35,100*192+61];
+  m.elapsed=10000;
+  m.roaming={departing:true,center,path:[{xy:center,at:0}]};
+  for (const departing of [true,false]) {
+    m.roaming.departing=departing;
+    m.roaming.avoidUntil=150000;
+    const choices=roamOptions([shop,back,inner,outer],m,from);
+    assert.equal(choices[0],shop);
+    assert.equal(choices.includes(back),false);
+    assert.equal(choices.find(g=>route(null,from,g,new Set())),outer);
+  }
+});
+
+test("repeated empty plans can refresh an idle scene without inventing failed walks or a recall",()=>{
+  const m=freshMemory(1);
+  m.quests.earlyExit=true;
+  for (let t=0;t<=300000;t+=5000) {
+    m.elapsed=t;
+    observeRoaming(m,pose,true,()=>{});
+  }
+  const miss={start:230000,at:299000,count:32,pose};
+  const hp={current:95,max:100};
+  const check=(patch={},nearby=[],attack=false)=>{
+    m.roaming.unrouted={...miss,...patch};
+    return stalledWalk(m,pose,nearby,hp,attack);
+  };
+  assert.ok(check());
+  assert.equal(fieldStranded(m,pose,[],hp,false),false);
+  for (const patch of [{at:290000},{start:280000},{count:1},{at:301000},{pose:{...pose,x:pose.x+5}}])
+    assert.equal(check(patch),false);
+  assert.equal(check({},[{...pose,kind:"creature"}]),false);
+  assert.equal(check({},[],true),false);
+  m.fatigue={};
+  assert.equal(check(),false);
+  delete m.fatigue;
+  m.roaming.recent.at(-6).xy[0]+=8;
+  assert.equal(check(),false);
+});
+
 test("field recall requires a continuous stationary track, four independent failures and a quiet area", () => {
   const m = freshMemory(1);
   m.quests.earlyExit = true;

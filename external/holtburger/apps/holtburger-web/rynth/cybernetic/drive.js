@@ -926,6 +926,7 @@ export function drive(c) {
       if (g.kind === "shop" && g.restock && study?.active) study.finish("resupply");
       if (g.stallApproach && g.stallApproach===m.resupply?.key) m.resupply.walkAt ??= c.now;
       if (g.kind !== "scout") m.exploreUntil = 0;
+      if (m.roaming) delete m.roaming.unrouted;
       c.goal = { ...g, start: c.now, initialXp: m.lastXp, initialKills: m.metrics.kills, attempts: 0 };
       contacts=survey ? scoutContacts(c,pose,live) : undefined;
       if (passing !== turned && g === turned[0]) c.goal.turned = true;
@@ -969,6 +970,20 @@ export function drive(c) {
           difficulty: g.difficulty, behavior: g.behavior } : undefined,
         alternatives: options.filter(o => o !== g).slice(0, 3).map(o => [o.key, o.score]) });
       return;
+    }
+    // Rejected legs never become walks, so they cannot produce a
+    // blocked outcome. Record consecutive empty outdoor decisions
+    // separately. A loading building or a completed order stops here
+    // earlier and does not count as a failure.
+    if (survey && m.roaming && !withdrawing && !conserving && !dungeon?.active && !study.active) {
+      let miss=m.roaming.unrouted;
+      if (!miss || c.now-miss.at>5000 || c.now<miss.at || distance(pose,miss.pose)>1)
+        miss=m.roaming.unrouted={start:c.now,pose:{...pose},count:0};
+      miss.at=c.now;
+      if (++miss.count===1 || miss.count%15===0)
+        emit("no-field-route",{cell:pose.objCellId,count:miss.count,elapsedMs:c.now-miss.start,
+          candidates:candidates.length,passable:routes.length,considered:options.length,
+          first:options[0]?.key,departing:!!m.roaming.departing,skipped});
     }
     next = c.now + 2000;
   }
