@@ -709,6 +709,11 @@ export function fieldRest(c) {
     // *after* the successful break already started its cooldown.
     // Preserve the five-second clearance test for the next stop.
     const prep = c.memory.fatigue;
+    // At Redspire a 1.45 s interruption closed every remaining rest
+    // opportunity for a 90 s preparation. The exception belongs to
+    // this one attempt only. All new stops still need five quiet seconds.
+    if (reason===staminaKey && prep && prep.retryRestAt>=prep.start && prep.retryRestAt<=c.now &&
+        c.now-prep.start<80000 && c.memory.cooldown[reason]===prep.retryRestAt+120000) return false;
     return c.memory.cooldown[reason] > c.now && !(reason === staminaKey && prep?.dungeon &&
       continuedAt != null && prep.start >= continuedAt && prep.start - continuedAt < 30000);
   }
@@ -787,7 +792,7 @@ export function fieldRest(c) {
         c.now-run.start <= 45000 && !run.fieldBreaks && !run.target &&
         c.stats.vitals[1].current >= c.stats.vitals[1].max * .75;
       return { ...pose, key:staminaKey, kind:"recover", score:60, distance:0,
-        lookout:lookout?.size,
+        lookout:lookout?.size, restHp:lastHp,
         initialStamina:st.current, reserve:extended ? Math.ceil(st.max * .40) : run?.target,
         fieldBreak:!!(extended || run?.fieldBreaks),
         critical:!!run && (!!run.dungeon || !!run.surface || extended || !!run.fieldBreaks || staminaFraction(c.stats) <= .05) };
@@ -837,6 +842,14 @@ export function fieldRest(c) {
       // only within the short preparation budget. Never repeat a dry run.
       const run = c.memory.fatigue;
       const extra = goal.fieldBreak && run && !run.dungeon && run.fieldBreaks != null;
+      const hp=c.stats.vitals[1],st=c.stats.vitals[3];
+      const retry=outcome==="superseded" && (run?.dungeon || run?.surface) &&
+        !run.supplier && run.retryRestAt==null && goal.reserve===run.target && goal.start>=run.start &&
+        c.now>=goal.start && c.now-goal.start<5000 && c.now-run.start<=60000 &&
+        hp.current>=goal.restHp && hp.current>=.85*hp.max && st.current>=goal.initialStamina &&
+        st.current<goal.reserve && !combat.locked && combat.underAttack?.()===false &&
+        !c.memory.pending && !c.memory.withdrawing && !c.memory.assignment;
+      if (retry) run.retryRestAt=c.now;
       if (extra) run.fieldBreaks++;
       const more = goal.reserve && (run?.dungeon || run?.surface || (extra && run.fieldBreaks < 2 && c.now-run.start <= 65000)) &&
         outcome === "success" && c.stats.vitals[3].current < goal.reserve;
@@ -848,7 +861,7 @@ export function fieldRest(c) {
       const change = staminaFraction(c.stats) != null ? c.stats.vitals[3].current - goal.initialStamina : undefined;
       c.memory.lastBreak = staminaBreak({ at:c.now, outcome, change, elapsedMs:c.now-goal.start });
       c.emit("stamina-rest", { outcome, elapsedMs: c.now - goal.start, change, postureHold:goal.postureHold,
-        lookout:goal.lookout, distant:goal.distant,
+        lookout:goal.lookout, distant:goal.distant,retry:retry || undefined,
         ...posture.finish(goal,outcome,change) });
       return;
     }

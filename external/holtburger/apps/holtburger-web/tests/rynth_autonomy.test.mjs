@@ -3137,6 +3137,55 @@ test("fatigue can finish a quiet break it found near its timeout, once", () => {
   assert.equal(events.at(-1).reason,"timeout");
 });
 
+test("a short interrupted preparation can sample another quiet spot once within its own clock",()=>{
+  for (const mode of ["retry","surface","hit","spent","attack","late","long","drink","other","absent","clock","dry"]) {
+    const {c,memory:m,events}=fixture();
+    const st={current:78,max:211},hp={current:142,max:146};
+    c.stats={level:28,vitals:{1:hp,3:st}};
+    let attack=false;
+    c.bot={host:{nearbyRangeM:60,snap:{combatMode:1}},combat:{underAttack:()=>attack},kernel:{}};
+    m.fatigue={start:0,before:64,target:166,...(mode==="surface"?{surface:true}:{dungeon:7})};
+    const rest=fieldRest(c);
+    c.finish=outcome=>{rest.finish(c.goal,outcome);c.goal=null;};
+    const begin=()=>{
+      rest.observe(pose,[],false);
+      m.elapsed+=4999;
+      rest.observe(pose,[],false);
+      assert.equal(rest.option(pose),undefined,mode);
+      m.elapsed++;
+      rest.observe(pose,[],false);
+      return rest.option(pose);
+    };
+    m.elapsed=mode==="late"?58000:44751;
+    c.goal={...begin(),start:c.now,conserve:true};
+    assert.equal(c.goal.reserve,166);
+    m.elapsed+=mode==="long"?5000:1449;
+    if(mode==="hit")hp.current--;
+    if(mode==="spent")st.current--;
+    if(mode==="drink")m.pending={};
+    attack=mode==="attack";
+    if(mode==="dry")c.finish("dry");
+    else rest.observe(pose,[{...pose,kind:"creature"}],false);
+    assert.equal(c.goal,null);
+    const expected=["retry","surface","other","absent","clock"].includes(mode);
+    assert.equal(!!events.at(-1).retry,expected,mode);
+    attack=false;
+    delete m.pending;
+    if(mode==="other")m.fatigue={start:c.now,target:166,dungeon:7};
+    if(mode==="absent")delete m.fatigue;
+    if(mode==="clock")m.elapsed=76000;
+    const next=begin();
+    assert.equal(!!next,mode==="retry" || mode==="surface",mode);
+    if (!next)continue;
+    assert.equal(m.fatigue.start,0);
+    c.goal={...next,start:c.now,conserve:true};
+    m.elapsed+=1000;
+    rest.observe(pose,[{...pose,kind:"creature"}],false);
+    assert.equal(!!events.at(-1).retry,false);
+    assert.equal(begin(),undefined);
+  }
+});
+
 test("repeated exhaustion uses a clear spot for at most two productive rests", () => {
   for (const state of ["once","again","travel","dry","late","hit"]) {
     const {c,memory:m,events}=fixture();

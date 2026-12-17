@@ -1452,3 +1452,11 @@ changes were introduced and the last window predates the guard fix.
   victim and a positive identity on the recovered item. This cannot
   add a walk, change the room ranking or extend the dungeon visit.
   Log incidental pickups separately from deliberately planned hunts.
+* At 08:28 the level 28 pilot forecast a level 30 transfer through
+  Redspire. A 1,449 ms rest lost clearance after the 51st second of
+  preparation. Its 120 s cooldown outlasted the entire trial. Allow
+  one new stop under the same clock after an interruption shorter
+  than five seconds during the first minute. Require no lost health
+  or stamina, no combat or pending operation and five fresh quiet
+  seconds. The exception expires with the preparation or at 80 s,
+  whichever comes first. A dry rest retains its full cooldown.
