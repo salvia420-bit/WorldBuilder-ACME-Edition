@@ -1586,3 +1586,28 @@ within 420 m of a landing and three independent reports. Both
 receipts expire after six hours of play. Keep the ordinary checks
 on combat, health, load, travel and cooldowns. This exception
 provides no evidence for hunting in either area.
+
+### Measuring the gap between refills
+
+From 05:48:54 to 09:48:54 UTC on 17 December the four pilots spent
+157.8 combined minutes at zero healing charges. Three of 56 known
+awards fell within 80–120% of character level and there were six
+deaths. With six or more charges, the figures were 702.3 minutes,
+131 of 783 awards and 14 deaths. The one-to-five charge group is
+separate. The comparison uses the last pack reading. Location,
+injury and level can all affect both supply and target choice.
+
+ACC healing-skill-kits-20261103h-26 lists 20 uses per Handy Healing
+Kit. The local world gives WCID 628 a burden of 50. Two kits bought
+at 08:51 for 17 each ran out by 09:21. That buyer had only two
+main slots free after the purchase at 153% burden, so would still
+leave with two. The 08:31 buyer had ten free at 137% burden.
+
+After a measured kitless rest, permit one more kit only in reach
+of the live vendor that just sold the second Handy kit. Verify
+both kits and 21–40 charges, retain 100 pyreals, require at least
+three free main slots and five free overall, and stop below 149%
+burden. The quote must match the price just paid and cost at most
+20. The opportunity lasts ten seconds of play. Existing magic and
+sale orders take precedence. Track the decision and purchase as
+`reserveKit`. Keep the two-kit rule for choosing travel.

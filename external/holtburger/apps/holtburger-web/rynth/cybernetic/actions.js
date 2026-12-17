@@ -256,6 +256,7 @@ export function transactions(c) {
       ...(p.magic && {magic:p.magic,wcid:p.wcid,amount:p.amount,quoted:p.quoted}),
       ...(p.kind==="study" && {spell:p.spell,wcid:p.wcid}),
       ...(p.kind === "buy" && ok && { spent: p.coins - count(items, 273) }),
+      ...(p.kind==="buy" && !p.magic && {wcid:p.wcid,before:p.before,reserveKit:p.reserveKit}),
       ...(p.kind === "sell" && ok && { wcid:p.wcid, received:count(items,273)-p.coins }),
       ...(p.upgrade && { wcid: p.wcid, mask: p.mask, before: p.before, value: p.value, skill: p.skill }) });
     if (p.kind === "removeHead" && ok) {

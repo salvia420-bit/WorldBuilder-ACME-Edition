@@ -111,6 +111,21 @@ export function lowKit(items,uses) {
   return Number.isInteger(uses) && uses>=0 && uses<6 && items.filter(healingKit).length===1;
 }
 
+// Extra stock is a continuation at this counter only. Never add a
+// third kit to needsShop or use it as grounds for resupply travel.
+export function reserveKit(m,items,key,uses,room,burden) {
+  const site=m.markets?.[key], now=m.elapsed;
+  if (!(m.quests?.earlyExit && m.level>=10 && m.healthRestStudy?.lying?.n>0 &&
+      site?.blocked===0 && site.secondHandy && site.bought>=0 && site.bought<=now && now-site.bought<10000 &&
+      site.kitPaid>0 && site.kitPaid<=20 && site.quote?.kitCost===site.kitPaid &&
+      !(m.shopAfter>now || m.cooldown?.[key]>now || m.burdenHold || m.assignment ||
+        m.withdrawing || m.fatigue || m.danger?.until>now) &&
+      burden>0 && burden<149 && room?.main?.free>=3 && room.freeItemSlots>=5 &&
+      Number.isInteger(uses) && uses>20 && uses<=40 && count(items,273)>=100+site.kitPaid)) return false;
+  const held=items.filter(healingKit);
+  return held.length===2 && held.every(i=>i.wcid===628 && i.name==="Handy Healing Kit");
+}
+
 // A job title can suggest where to ask for terms. It never makes an
 // item sellable. Limit these leads to categories eligible for resale.
 const specialties = [
@@ -161,6 +176,8 @@ export function observeMarket(memory, type, e) {
     if (e.kind === "buy" && !e.magic) {
       site.bought = e.at;
       if (e.spent>0) site.kitPaid=e.spent;
+      if (e.wcid===628 && e.before===1 && e.spent>0) site.secondHandy=true;
+      else delete site.secondHandy;
     }
     if (e.kind === "sell") site.sold = e.at;
   } else if (e.stock > 0) {
@@ -291,7 +308,7 @@ function sparesForSpace(items, memory, room) {
 
 // A quote is evidence for a future travel decision. Keep live object IDs
 // and complete vendor inventories out of the remembered terms.
-export function shopOrder(host, guid, items, memory, report, key, uses) {
+export function shopOrder(host, guid, items, memory, report, key, uses, reserve=false) {
   const v = host.TryGetVendorState(guid);
   const room = tradeRoom(host, items, memory);
   if (v?.vendorGuid !== guid || !room || room.freeItemSlots < 1) return null;
@@ -323,5 +340,8 @@ export function shopOrder(host, guid, items, memory, report, key, uses) {
   if (kit && room.main.free > 1 && held < 2 && cost > 0 && cost <= limit && (!sale || urgent))
     return { kind: "buy", guid, item: kit.itemGuid, wcid: kit.wcid, coins, before: count(items, kit.wcid) };
   if (sale) return { kind: "sell", item: sale.guid, wcid: sale.wcid, guid, coins };
+  if (reserve && kit?.wcid===628 && kit.name==="Handy Healing Kit" &&
+      reserveKit(memory,items,key,uses,room,host.TryGetBurden?.()) && cost===memory.markets[key].kitPaid)
+    return {kind:"buy",guid,item:kit.itemGuid,wcid:628,coins,before:2,reserveKit:true};
   return null;
 }

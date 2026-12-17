@@ -2849,6 +2849,63 @@ test("a timed-out Sanamar walk gets one delayed retry for a proven, affordable k
   assert.equal(good(),false);
 });
 
+test("a third Handy kit requires the same live counter, measured charges and spare capacity",async()=>{
+  const {needsShop,observeMarket,reserveKit,shopOrder}=await import("../rynth/cybernetic/economy.js");
+  const key="shop:31224:403,1755",vendor={objCellId:853213212,x:88.83,y:81.75,z:40.01,
+    wcid:31224,name:"Shopkeeper",kind:"vendor",guid:23};
+  const memory=freshMemory(13);
+  Object.assign(memory,{elapsed:3000,level:22,healthRestStudy:{lying:{n:1}}});
+  memory.quests.earlyExit=true;
+  const room={main:{free:3},freeItemSlots:12};
+  const kit={wcid:628,name:"Handy Healing Kit",stackSize:1};
+  const coins={wcid:273,stackSize:117};
+  const items=[{...kit,guid:8},{...kit,guid:9},coins];
+  const stock={...kit,itemGuid:5,value:17};
+  const c={memory,items,room,burden:137,pose:{...vendor,x:89.3,y:80.73},live:[vendor],atlas:[],
+    stats:{...stats,level:22,vitals:{1:{current:95,max:95},3:{current:110,max:150}}},
+    adaptive:true,autonomous:true,kitUses:40};
+  const host={TryGetVendorState:vendorGuid=>({vendorGuid,items:[stock],sellMultiplier:1}),
+    TryGetVendorProfile:()=>null,TryGetPackRoom:()=>room,TryGetBurden:()=>c.burden};
+  const offer=(ctx={})=>goals({...c,...ctx}).find(g=>g.reserveKit);
+  const order=(uses=40,flag=true)=>shopOrder(host,23,items,memory,null,key,uses,flag);
+  const buy=(change={})=>observeMarket(memory,"confirmed",{key,kind:"buy",spent:17,wcid:628,
+    before:1,at:1200,...change});
+  observeMarket(memory,"shop-quote",{key,stock:2,kitCost:17,at:900});
+  assert.equal(offer(),undefined);
+  for(const change of [{before:0},{wcid:727},{spent:0},{spent:18},{at:3200},{magic:"scarab"}]) {
+    buy(change);
+    assert.equal(offer(),undefined);
+  }
+  buy();
+  assert.equal(needsShop(items,memory,room),false);
+  assert.equal(offer().key,key);
+  assert.equal(order().reserveKit,true);
+  assert.equal(order().before,2);
+  assert.equal(order(40,false),null);
+  for(const change of [{live:[],atlas:[vendor]},{live:[{...vendor,guid:undefined}]},
+      {pose:{...c.pose,x:92}},{autonomous:false},{kitUses:undefined},{kitUses:41},{kitUses:20},
+      {room:{...room,main:{free:2}}},{room:{...room,freeItemSlots:4}},{burden:149},{burden:undefined}])
+    assert.equal(offer(change),undefined);
+  for(const change of [{level:9},{healthRestStudy:{}},{burdenHold:true},{assignment:{}},
+      {danger:{until:4000}},{shopAfter:3100},{elapsed:11200},{cooldown:{[key]:4000}}])
+    assert.equal(reserveKit({...memory,...change},items,key,40,room,c.burden),false);
+  c.burden=153;
+  assert.equal(order(),null);
+  c.burden=137;stock.value=18;
+  assert.equal(order(),null);
+  stock.value=17;coins.stackSize=116;
+  assert.equal(order(),null);
+  coins.stackSize=117;items[0].name="Healing Kit";
+  assert.equal(order(),null);
+  items[0].name=kit.name;
+  assert.equal(order(21).reserveKit,true);
+  items.push({...kit,guid:10});
+  assert.equal(order(),null);
+  buy({before:2,at:2900});
+  items.pop();
+  assert.equal(order(),null);
+});
+
 test("a measured low kit buys before the next spare sale once room and price allow",async()=>{
   const {shopOrder}=await import("../rynth/cybernetic/economy.js");
   const m=freshMemory(1);

@@ -2,7 +2,7 @@
 // the target of an interaction, and a name alone never authorizes a transfer.
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
 import { findPath, findExitPath, toLegs, isUprightDoor, walkableExitDoor, edgeKey } from "../indoor_router.js";
-import { count, needsShop, outOfKits, marketRoute, healingKit, lowKit, kitLimit, retrySupplier } from "./economy.js";
+import { count, needsShop, outOfKits, marketRoute, healingKit, lowKit, kitLimit, retrySupplier, reserveKit } from "./economy.js";
 import { utility, random } from "./memory.js";
 import { distance } from "./trail.js";
 import { productiveAreas } from "./grounds.js";
@@ -371,7 +371,7 @@ export function shoppingDelay(memory) {
 }
 
 export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive, room, academy, exitRefs, facts, nearbyRangeM, visited, autonomous,
-  seekXp = false, limitTravel = false, yields = null, kitUses, magicNeeds, outgrown = false }) {
+  seekXp = false, limitTravel = false, yields = null, kitUses, burden, magicNeeds, outgrown = false }) {
   const result = [];
   const q = memory.quests;
   const indoor = isEnvCellId(pose.objCellId);
@@ -497,6 +497,14 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
         (distance(pose,p)<=5 || hp?.max>0 && hp.current>=.75*hp.max &&
           stamina?.max>0 && stamina.current>=.5*stamina.max)) {
       add(p,"shop",magic,15,{magicShop:true,restock:true});
+      locations.add(id);
+      continue;
+    }
+    if (autonomous && adaptive && p.kind==="vendor" && p.guid && live.includes(observation) &&
+        (indoor ? p.objCellId===pose.objCellId : !isEnvCellId(p.objCellId)) &&
+        distance(pose,p)<(indoor ? 2.7:1.65) && hp?.current>=.75*hp?.max &&
+        stamina?.current>=.5*stamina?.max && reserveKit(memory,items,"shop:"+id,kitUses,room,burden)) {
+      add(p,"shop",119,10,{reserveKit:true});
       locations.add(id);
       continue;
     }

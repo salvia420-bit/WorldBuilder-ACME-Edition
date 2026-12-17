@@ -732,7 +732,7 @@ export function drive(c) {
       magicNeeds(c,items,room);
     const magicians=magic ? (c.research.magicVendors || []).filter(p=>distance(pose,p)<=540) : [];
     const inputs = { pose, graph, live, items, stats: c.stats, memory: m, adaptive, autonomous: !!lab && !trip,
-      nearbyRangeM: h.nearbyRangeM, kitUses:c.kitUses,
+      nearbyRangeM: h.nearbyRangeM, kitUses:c.kitUses, burden:h.TryGetBurden?.(),
       outgrown:!!study && passingThrough(c,pose),
       facts: c.facts, academy: c.academy, exitRefs: c.exitRefs, room, magicNeeds:magic,
       atlas: [...surveySuppliers(pose), ...recent, ...magicians, ...(c.atlas ?? []), ...(lab?.grounds(pose) || [])] };
@@ -796,6 +796,7 @@ export function drive(c) {
       m.objective = { key: g.key, name: g.name, kind: g.kind, objCellId: g.objCellId };
       if (g.test && !dungeon?.travelling) lab?.begin(g, options.filter(o => o.test), pose);
       emit("decision", { ...m.objective, score: g.score, distance: g.distance, counter: c.goal.counter?.counter,
+        reserveKit:g.reserveKit,
         retreat: withdrawing || undefined,
         conserve: conserving || undefined,
         clearance: g.clearance || undefined,
@@ -831,6 +832,10 @@ export function drive(c) {
     if (goal.kind === "recover") return rest.tick(goal);
     if (dungeon?.awaitingLanding(goal)) return;
     const d = distanceToGoal(pose, goal);
+    if (goal.reserveKit && !(d<(isEnvCellId(pose.objCellId) ? 2.7:1.65) &&
+        live.some(p=>p.guid===goal.guid && p.wcid===goal.wcid && p.name===goal.name &&
+          p.objCellId===goal.objCellId && distance(pose,p)<(isEnvCellId(pose.objCellId) ? 2.7:1.65))))
+      return c.finish("missing");
     if (goal.kind==="portal" && goal.dungeon && !goal.surface && d<=26 && dungeon.admitted(live) &&
         enchant?.tiePortal(pose,live,items,goal)) {
       stopWalk();
@@ -998,7 +1003,7 @@ export function drive(c) {
             rememberStock(m, target, rows);
             emit("shop-quote", { key: goal.key, ...quote });
           }
-        },study ? goal.key : undefined,study ? c.kitUses : undefined);
+        },study ? goal.key : undefined,study ? c.kitUses : undefined,goal.reserveKit && goal.guid===target.guid);
         if (study && stock.length && (!order || order.kind==="buy" && c.kitUses>=6)) {
           const vendor=h.TryGetVendorState(target.guid);
           if (vendor?.vendorGuid===target.guid)
