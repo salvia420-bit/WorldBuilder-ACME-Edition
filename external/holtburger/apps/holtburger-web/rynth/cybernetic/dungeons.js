@@ -517,28 +517,44 @@ function provenRefill(c,pose,live,admits,pack,afterReturn) {
   const {memory:m,now,stats,health}=c, history=m.dungeons, home=m.returnPoint;
   const net=c.research.dungeons.network,hp=stats.vitals[1],host=c.bot?.host;
   const empty=pack?.kits===0 && pack.kitUses===0;
+  // The last charge can last for hours when scouting. A failed
+  // entrance at a healer we paid is reason to try the outdoor
+  // alternative even while restoring a modest vitae penalty.
+  const replacement=!afterReturn && pack?.kitUses===1 && missedPurchase(m,now);
+  const sample=encounterReview(c);
+  const depleted=!afterReturn && empty && sample?.low;
   if (!(net && history && host && stats.level>=10 && outside(home) && home.at<=now &&
       (empty && !afterReturn || pack?.kits===1 && Number.isInteger(pack.kitUses) && pack.kitUses>=1 && pack.kitUses<=4) &&
       pack.mainFree>=2 && pack.free>=2 && pack.burdenPercent<150 && pack.pyreals>50 &&
-      hp.current>=.95*hp.max && hp.max>=.95*health?.expected && health.deficit<=3 &&
-      health.pressure<=(afterReturn ? .8:.4) && !health.vitae && staminaFraction(stats)>=.75 &&
+      hp.current>=(depleted ? .81:.95)*hp.max && hp.max>=(replacement ? .90:.95)*health?.expected &&
+      health.deficit<=3 && health.pressure<=(afterReturn ? .8:.4) &&
+      (!health.vitae || replacement && health.vitae.multiplier>=Math.fround(.90)) && staminaFraction(stats)>=.75 &&
       (host.nearbyRangeM>=48 || host.nearbyRangeM===0)) ||
       history.transferAfter>now || history.networkAfter>now ||
       m.resupply?.until>now-900000 || m.shopAfter>now || !clearForRecall(c,pose,live) ||
       live.some(p=>p.kind==="creature" && !(distance(pose,p)>48) ||
         p.kind==="vendor" && distance(pose,p)<=48)) return;
-  const sample=encounterReview(c);
   if (afterReturn) {
     if (!(home.at===history.fieldSince && now>=home.at+120000 && now-home.at<480000 &&
         distance(home,pose)<=480 && sample?.low && sample.samples>=6 &&
         sample.near*3<=sample.samples && !sample.leftPeers) || m.injury?.at>home.at) return;
   } else {
-    if (!(sample?.low || empty && dryField(c)) || m.prospects?.open || m.cooldown.recall>now ||
+    if (!(sample?.low || (empty || replacement) && dryField(c)) || m.prospects?.open || m.cooldown.recall>now ||
         m.injury?.at>now-120000 || [...(c.atlas || []),...live].some(p=>localAlternative(c,pose,p,pack.pyreals))) return;
   }
-  const gate=nearest(pose,net.gates.filter(p=>admits(p,"approach")));
-  if (!gate || distance(pose,gate)>480 || crossesHazard(worldXY(pose.objCellId,pose.x,pose.y),
-      worldXY(gate.objCellId,gate.x,gate.y),approachHazards(c,c.research.regional || [],live,afterReturn ? home : undefined))) return;
+  const gates=net.gates.filter(p=>admits(p,"approach"));
+  const local=nearest(pose,gates);
+  if (!local) return;
+  // A long retreat can put every gate out of walking range. Only a
+  // recent landing close to a gate can shorten the trip. The home
+  // phase must confirm the actual landing before the approach starts.
+  const recall=distance(pose,local)>480;
+  if (recall && (!(depleted || replacement) || !host.RecallToLifestone ||
+      m.recallAfter>now || now-home.at>7200000)) return;
+  const from=recall ? home : pose,gate=recall ? nearest(home,gates):local;
+  if (recall && distance(home,gate)>180 || crossesHazard(worldXY(from.objCellId,from.x,from.y),
+      worldXY(gate.objCellId,gate.x,gate.y),approachHazards(c,c.research.regional || [],live,
+        afterReturn || recall ? home : undefined))) return;
   let best;
   for (const town of net.towns) {
     if (history.townUntil?.[town.gate.wcid]>now || distance(pose,town.landing)<1200 ||
@@ -548,8 +564,9 @@ function provenRefill(c,pose,live,admits,pack,afterReturn) {
       if (!key || paidStall(c,key,town.landing)!==stall || !(m.markets[key].kitPaid<=pack.pyreals-50)) continue;
       const metres=distance(town.landing,stall);
       if (!best || metres<best.plan.metres)
-        best={lb:net.lb,gate,town,plan:{supplier:key,viaTown:town.name,metres,
-          samples:stall.samples,reserveUses:0,refill:pack.kitUses}};
+        best={lb:net.lb,gate,town,home:recall ? {...home}:undefined,
+          plan:{supplier:key,viaTown:town.name,metres,samples:stall.samples,reserveUses:0,
+            refill:pack.kitUses,...(replacement && {replacement:true})}};
     }
   }
   return best;

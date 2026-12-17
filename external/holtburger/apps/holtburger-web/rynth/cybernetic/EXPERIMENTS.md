@@ -2204,3 +2204,26 @@ the hazard, admission, stamina and loss checks.
 These are observations of earlier controller builds. No campaign,
 replay, test suite or paid review ran for this change. The effects
 on survival, peer wins per minute and forecast errors remain unknown.
+
+### A failed return to a healer with one charge left
+
+The level 17 pilot completed a 72-pyreal sale at 12:36 UTC on
+17 December. After resuming, it tried both doors of a healer's shop.
+At 13:27 both appraisals said open. Neither approach produced a
+crossing or a purchase. The pilot had 103 pyreals, 94/94 HP under
+vitae and a receipt for a 17-pyreal outdoor kit in another town.
+Another shopkeeper within 180 metres had 16 stock observations
+without kits. The local ACE vendor list agreed. Keep the local
+option if a sale, stock report or guide contradicts that evidence.
+
+After a failed return to a shop that sold this pilot a kit, allow
+a trip with one charge left to a proven outdoor supplier.
+Require at least 90% of the expected maximum HP and 95% of current
+capacity. An empty pilot with a poor encounter sample and no vitae
+can prepare to leave at 81% HP. Both cases require 75% stamina,
+a clear scan and an admissible route. If no gate is within 480 m,
+check the last confirmed landing for a gate within 180 m and honor
+the recall cooldown. Verify arrival and reassess the stall again.
+Replaying the level 17 state at 13:34 with a clear scan held the
+trip until the cooldown cleared. This forecast does not count as
+a transfer or a purchase.

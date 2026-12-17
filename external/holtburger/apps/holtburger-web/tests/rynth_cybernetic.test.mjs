@@ -6,7 +6,7 @@ import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
 import { installController } from "../rynth/cybernetic/controller.js";
 import { drive } from "../rynth/cybernetic/drive.js";
 import { provision } from "../rynth/cybernetic/provision.js";
-import { supplySearch, supplyReturn, buyerReturn, prepareSupply } from "../rynth/cybernetic/resupply.js";
+import { supplySearch, supplyReturn, buyerReturn, prepareSupply, localAlternative } from "../rynth/cybernetic/resupply.js";
 import { fieldFatigue } from "../rynth/cybernetic/recovery.js";
 import { createSupplies } from "../rynth/vt/support/supplies.js";
 import { trace, replayTrail } from "../rynth/cybernetic/trail.js";
@@ -3777,6 +3777,27 @@ test("heavy loot pauses new searches until burden recovers and shifts XP to Stre
   ctx.observe();
   assert.equal(bot.loot.deferNewCorpses,false);
   ctx.detach();
+});
+
+test("a distant shop with repeated kitless stock lists cannot veto a proven refill",()=>{
+  const pose={objCellId:0x45db0001,x:7,y:80,z:30};
+  const p={...pose,x:131,wcid:4434,name:"Shopkeeper",kind:"vendor",via:"placed"};
+  const report={wcid:p.wcid,name:p.name,predicate:"stockedKits",value:false,samples:16};
+  for (const mode of ["empty","weak","other","other-id","positive","sold","inside","close","personal","guide"]) {
+    const memory=freshMemory(1),evidence=[{...report}];
+    const c={memory,research:{evidence},now:900000};
+    const vendor={...p};
+    if (mode==="weak") evidence[0].samples=1;
+    if (mode==="other") evidence[0].name="Another vendor";
+    if (mode==="other-id") evidence[0].wcid=500;
+    if (mode==="positive") evidence.push({...report,value:true,samples:1});
+    if (mode==="sold" || mode==="inside") evidence.push({...report,samples:1,value:pose.objCellId,
+      predicate:mode==="sold"?"soldKitAt":"soldKitInside"});
+    if (mode==="close") Object.assign(vendor,{guid:9,x:49});
+    if (mode==="guide") c.research.supplies=[vendor.name];
+    if (mode==="personal") memory.markets={"shop:4434:557,1755":{quote:{at:899000,kitCost:17}}};
+    assert.equal(localAlternative(c,pose,vendor,103),mode!=="empty",mode);
+  }
 });
 
 test("an empty traveller can recall to a recent affordable purchase, never a guess or hostile departure", () => {

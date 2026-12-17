@@ -94,6 +94,15 @@ export function localAlternative(c,pose,p,coins) {
   if (site?.blocked) return false;
   if (site?.bought<=now && now-site.bought<21600000 &&
       quote?.kitCost>0 && quote.kitCost<=coins-50) return true;
+  // A placed shopkeeper repeatedly showed full inventories without
+  // a kit. Don't let that map pin veto a personally paid supplier.
+  // Keep nearby counters and any contradictory stock evidence.
+  if (!(quote?.kitCost>0 || c.research?.supplies?.includes(p.name))) {
+    const reports=(c.research?.evidence || []).filter(e=>e.wcid===p.wcid && e.name===p.name);
+    if (reports.some(e=>e.predicate==="stockedKits" && e.value===false && e.samples>=2) &&
+        !reports.some(e=>e.predicate==="stockedKits" && e.value===true ||
+          e.predicate==="soldKitAt" || e.predicate==="soldKitInside")) return false;
+  }
   return d<=180 && (p.guid || p.via!=="generator");
 }
 

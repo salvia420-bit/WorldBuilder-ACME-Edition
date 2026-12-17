@@ -1458,6 +1458,57 @@ test("two independently observed Town Network transfers can start a surface jour
     d.observe(landing,[],[]);
     assert.equal(m.resupply?.key,mode==="price"?undefined:key,mode);
   }
+  // A pilot with one use left hit the solid door of its own healer.
+  // Test a paid outdoor replacement, including a return to a nearby
+  // gate. Losing the last use during travel still warrants the visit.
+  for (const mode of ["walk","recall","empty","cooling","stale","no-home","hazard","overloaded",
+    "hurt","unknown","no-door","two","weak","bad-price","under-attack","busy","regular"]) {
+    const {c,m,d,town,events}=make();
+    const key="shop:22:976,272",shop="shop:715:"+0x44220101;
+    town.shops=[{...landing,objCellId:0x7a220001,wcid:22,name:"Shopkeeper",
+      kind:"vendor",via:"placed",supplierKey:key,samples:6}];
+    town.grounds=[];
+    m.returnPoint={...pose,at:c.now-300000};
+    const blocked=c.now-120000;
+    m.places[shop]={failedEntrance:{...pose,at:blocked}};
+    m.markets={
+      [shop]:{blocked:2,failedAt:blocked,kitPaid:14,bought:c.now-400000,quote:{at:c.now-400000,kitCost:14}},
+      [key]:{blocked:0,kitPaid:17,bought:c.now-550000,quote:{at:c.now-552000,kitCost:17}}};
+    if (mode==="unknown") delete m.markets[shop].kitPaid;
+    if (mode==="no-door") delete m.places[shop].failedEntrance;
+    if (mode==="stale") m.returnPoint.at=c.now-7200001;
+    if (mode==="no-home") m.returnPoint.x=189;
+    if (mode==="cooling") m.recallAfter=c.now+1;
+    if (mode==="hazard") c.research.regional=[{...pose,level:50,wcid:19}];
+    if (mode==="bad-price") m.markets[key].quote.kitCost=19;
+    c.bot.host.nearbyRangeM=60;
+    c.bot.combat.underAttack=()=>mode==="under-attack";
+    c.health.expected=112;
+    const hp=c.stats.vitals[1],empty=mode==="empty";
+    if (!empty) {
+      hp.max=hp.current=mode==="weak"?99:103;
+      c.health.vitae={multiplier:hp.max/112};
+    } else {
+      hp.current=91;
+      delete m.markets[shop];
+    }
+    if (mode==="hurt") hp.current=90;
+    let uses=empty?0:mode==="two"?2:1;
+    c.pack=()=>({kits:uses?1:0,kitUses:uses,pyreals:103,free:12,mainFree:4,
+      burdenPercent:mode==="overloaded"?150:124});
+    const from=mode==="walk"?pose:far;
+    const live=mode==="busy"?[{...far,x:47,kind:"creature"}]:[];
+    if (mode==="regular") {delete c.health.vitae;hp.max=hp.current=112;uses=4;}
+    const offered=d.consider(from,[],live);
+    assert.equal(!!offered,["walk","recall","empty"].includes(mode),mode);
+    if (!offered) continue;
+    const transit=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(transit.refill,uses);
+    assert.equal(transit.supplier,key);
+    assert.equal(transit.recall,mode!=="walk");
+    assert.equal(!!transit.replacement,!empty);
+    assert.equal(d.order(from,[],true,[])?.kind,mode==="walk"?undefined:"recall");
+  }
   // A confirmed return from a costly visit left one kit with four
   // charges. Only a measured refill may use the hunting cooldown.
   for (const mode of ["refill","recent","home","hurt","injury","small","vitae","dark","range","vendor",
