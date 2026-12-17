@@ -16,15 +16,15 @@ const missile=new Map([[141,"Bowl"],[148,"Cup"],[149,"Ewer"],[150,"Flagon"],[154
 const jewelry=new Map([[294,"Amulet"],[295,"Bracelet"],[297,"Ring"],[621,"Heavy Bracelet"],
   [622,"Necklace"],[624,"Ring"],[41483,"Compass"],[41484,"Goggles"],[41486,"Puzzle Box"],
   [41487,"Mechanical Scarab"],[41488,"Top"]]);
-const cloth=new Set([124,127,128,130,132,133,134,2587,2589,2590,2591,2592,2593,2594,2595,2596,2597,
-  2600,2601,2602,28606,28607,28609]);
-const armor=new Set([44,45,46,55,59,63,67,68,80,84,85,89,92,93,96,108,112,115,121,413,414,415,554,
+const cloth=new Set([121,124,127,128,130,132,133,134,2587,2589,2590,2591,2592,2593,2594,2595,2596,2597,
+  2598,2600,2601,2602,28606,28607,28609]);
+const armor=new Set([42,44,45,46,55,59,63,67,68,80,84,85,89,92,93,96,101,108,112,115,413,414,415,554,7897,
   25637,25643,25646,25647,25648,25650,25651,25652,25661,28621]);
-const hand=new Set([303,313,314,321,325,326,328,331,336,340,342,344,351,352,353,354,361,362,
+const hand=new Set([303,313,314,321,325,326,328,331,336,340,342,344,351,352,353,354,359,361,362,
   3751,3754,3815,3816,3821,3822,3824,3826,3830,3835,3852,3870,3872,3875,3883,3886,3887,3901,3905,
-  4190,4195,4196,4197,7772,7788,7790,7797,22162,22163,22164,22168,30556,30557,30561,30562,30566,
+  4190,4192,4195,4196,4197,7772,7788,7790,7797,22162,22163,22164,22168,30556,30557,30561,30562,30566,
   30567,30580,30581,30582,30584,30587,30591,30596,30599,30601,30606,30615,31759,31763,31764,31785,
-  31787,31790,31794,45109]);
+  31787,31788,31790,31794,45109]);
 
 // ACE slot 0x2000000, Two Handed Combat. Each ordinary template has
 // four elemental variants in the same order in the world database.
@@ -120,9 +120,13 @@ export function townGoods(host,items,m,guide,eligible) {
         i.validLocations>0 && !(i.validLocations&~0x7fff)) {
       const al=prop(i,28);
       if (!(al>=0) || al==null && i.itemType!==4) continue;
-      const worn=items.filter(p=>p.equipMask&i.validLocations);
-      if (!al || worn.some(p=>(p.equipMask&i.validLocations)===i.validLocations && prop(p,28)>=al))
-        offer(i);
+      // A cuirass and a pair of sleeves can already cover a whole
+      // shirt. Check armor level on every covered location before
+      // giving up the best spare of this cut.
+      let missing=i.validLocations;
+      for (const p of items)
+        if (p.equipMask&missing && prop(p,28)>=al) missing&=~p.equipMask;
+      if (!al || !missing) offer(i);
       else offer(i,"armor:"+i.validLocations,1,al);
     }
   }

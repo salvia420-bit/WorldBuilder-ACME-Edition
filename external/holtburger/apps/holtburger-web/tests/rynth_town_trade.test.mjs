@@ -290,6 +290,34 @@ test("keep equipment, better rolls, trained options, unknown or rare effects and
   assert.deepEqual(room().goods,[]);
 });
 
+test("compare each part of common armor with the gear actually worn",()=>{
+  const {add,h,room}=setup();
+  const al=new Map();
+  h.TryGetObjectIntProperty=(g,k)=>k===28 ? al.get(g):undefined;
+  function armor(wcid,name,validLocations,value,equipMask=0) {
+    const item=add(wcid,name,2,{validLocations,equipMask,spells:[1483]});
+    al.set(item.guid,value);
+    return item;
+  }
+  armor(414,"Chainmail Breastplate",0x200,100,0x200);
+  const arms=armor(101,"Chainmail Sleeves",0x1800,70,0x1800);
+  const waist=armor(415,"Chainmail Girth",0x400,90,0x400);
+  const body=armor(42,"Studded Leather Breastplate",0x200,95);
+  const shirt=armor(96,"Chainmail Shirt",0xe00,80);
+  const spare=armor(101,"Chainmail Sleeves",0x1800,60);
+  const boots=armor(7897,"Steel Toed Boots",0x180,75);
+  armor(7897,"Steel Toed Boots",0x180,90);
+  const hammer=add(359,"War Hammer",1,{validLocations:0x100000,skill:45});
+  assert.deepEqual(room().goods,[body,spare,boots,hammer]);
+  al.set(arms.guid,80);
+  assert.deepEqual(room().goods,[body,shirt,spare,boots,hammer]);
+  al.delete(waist.guid);
+  assert.deepEqual(room().goods,[body,spare,boots,hammer]);
+  waist.equipMask=0;
+  al.set(waist.guid,90);
+  assert.deepEqual(room().goods,[body,spare,boots,hammer]);
+});
+
 test("appraise two-handed drops separately and sell only untrained, verified common weapons",()=>{
   const {stats,h,add,room,m,order}=setup();
   const arm=(extra={})=>add(extra.wcid || 41053,"Acid Greataxe",1,{validLocations:0x2000000,skill:41,
