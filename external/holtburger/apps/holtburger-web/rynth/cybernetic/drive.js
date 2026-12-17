@@ -886,7 +886,7 @@ export function drive(c) {
     const rankedOptions = lab ? lab.rank(inputs, routes, study?.active || dungeon?.active || conserving) : routes;
     const preferred = withdrawing ? retreatOptions(rankedOptions, pose, live, m)
       : conserving ? retreatOptions(rankedOptions.filter(g => g.kind !== "shop" || g.distance <= 5), pose, live, m)
-      : adaptive && !trip ? roamOptions(rankedOptions, m, pose) : rankedOptions;
+      : adaptive && !trip ? roamOptions(rankedOptions, m, pose, c.now<divertAfter) : rankedOptions;
     const blocked = exclusions();
     const directed = dungeon?.active ? dungeon.options(pose, live, rankedOptions,graph,blocked)
       : study && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose,live) : preferred;

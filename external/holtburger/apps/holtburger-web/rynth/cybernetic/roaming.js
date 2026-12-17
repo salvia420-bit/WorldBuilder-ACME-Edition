@@ -638,14 +638,17 @@ function crosses(from, to, center, radius = 96) {
 // A single hunt leg has a 30 s deadline. A speculative spawn across
 // more than one landblock can win the ranking when scouting is parked.
 // Retain the original choices if there is no viable local heading.
-function fieldLegs(options, m, pose) {
+function fieldLegs(options, m, pose, diverting) {
   if (!pose?.objCellId || isEnvCellId(pose.objCellId) || !m.roaming) return options;
   const here = point(pose), cleared = m.roaming.cleared;
   const danger = m.withdrawalOrigin?.until > m.elapsed && point(m.withdrawalOrigin.pose);
   // A pair of individually successful scout legs can walk the same
   // ground in reverse every seven seconds. Don't wait for the larger
   // loop detector to fire when there is an unvisited heading.
-  const recent = (m.roaming.recent || []).filter(p => m.elapsed-p.at >= 6000 &&
+  // A threat can leave the way in as the only safe way out. While
+  // diverting, let saferHeading compare the reverse leg too. The
+  // terrain, recent loss and withdrawal exclusions still apply.
+  const recent = diverting ? [] : (m.roaming.recent || []).filter(p => m.elapsed-p.at >= 6000 &&
     m.elapsed-p.at < 55000 && separation(here,p.xy) > 18);
   const reason = g => {
     if (!field(g) || g.guid || g.distance <= 12 || !g.objCellId || isEnvCellId(g.objCellId)) return;
@@ -678,8 +681,8 @@ function fieldLegs(options, m, pose) {
   return passable;
 }
 
-export function roamOptions(options, m, pose) {
-  options = fieldLegs(options, m, pose);
+export function roamOptions(options, m, pose, diverting=false) {
+  options = fieldLegs(options, m, pose, diverting);
   const s = m.roaming;
   if (!options.length || !s || (!s.departing && !(s.avoidUntil > m.elapsed))) return options;
   // Do not displace urgent work, handoffs or an accepted assignment.

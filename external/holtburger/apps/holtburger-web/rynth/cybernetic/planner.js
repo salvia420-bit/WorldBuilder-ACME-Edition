@@ -78,6 +78,29 @@ export function advancement(stats, memory, loadout) {
   return choices.sort((a, b) => a.price - b.price)[0];
 }
 
+// At the pawn shop the straight line between the two ground-floor
+// rooms passes through an upstairs gallery. Its openings are tall
+// enough for a person but start 3.5 m above the floor. Check both
+// flat floors, leaving ramps, stairs and unmeasured seams alone.
+function shopBarriers(graph, excluded) {
+  const flat=n=>n?.floorZMax-n?.floorZMin<=.05;
+  const blocked=new Set(excluded);
+  for (const [id,a] of graph || []) {
+    if (!flat(a)) continue;
+    for (const bId of a.neighbors || []) {
+      const b=graph.get(bId);
+      if (!flat(b) || !(b.floorZMin>a.floorZMax+.75) ||
+          a.floorLinks?.has(bId) || b.floorLinks?.has(id)) continue;
+      const high=(node,other)=>{
+        const doors=node.doors?.filter(d=>d.other===other);
+        return doors?.length && doors.every(d=>isUprightDoor(d) && d.bottom>a.floorZMax+.75);
+      };
+      if (high(a,bId) && high(b,id)) blocked.add(edgeKey(id,bId));
+    }
+  }
+  return blocked;
+}
+
 // An indoor vendor can be visible from the street through a wall or a
 // low window. Only cross the boundary via a measured, walkable opening.
 function street(graph, cell, excludeEdges, approachFrom, avoid, heightAt) {
@@ -155,7 +178,7 @@ function wayOut(graph, pose, memory) {
   const p = memory.streetPose, failed = memory.blockedExit;
   const from = p && memory.elapsed - p.at < 600000 && distance(pose, p) < 24 ? p : null;
   const avoid = failed && memory.elapsed - failed.at < 300000 ? failed : null;
-  return street(graph, pose.objCellId, null, from, avoid);
+  return street(graph, pose.objCellId, shopBarriers(graph), from, avoid);
 }
 
 // A cooldown belongs to an opening. Two doors on the same building can
@@ -338,6 +361,8 @@ export function route(graph, pose, goal, excludeEdges, heightAt) {
       ({ lb: p.objCellId, x: p.x, y: p.y, z: p.z, arriveM: 1.5 }));
   }
   const streetVendor = goal.kind === "shop" && !isEnvCellId(goal.objCellId);
+  if (goal.kind==="leave" || goal.kind==="shop" && !streetVendor)
+    excludeEdges=shopBarriers(graph,excludeEdges);
   const end = { lb: goal.objCellId, x: goal.x, y: goal.y, z: goal.z,
     arriveM: goal.destination ? .35 : goal.inquiry ? .6 : streetVendor ? 1.1 : 1.6 };
   if (!isEnvCellId(pose.objCellId)) {

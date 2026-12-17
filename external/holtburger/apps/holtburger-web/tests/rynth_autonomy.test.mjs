@@ -272,6 +272,23 @@ test("a successful scout does not immediately walk the same ground backwards unl
   assert.equal(roamOptions([back,next],m,from)[0],back);
 });
 
+test("a field diversion can reverse the last climb when the remaining descents lead into a group",()=>{
+  const from={objCellId:0x95d3000f,x:47,y:146,z:169};
+  const down={...from,x:12,y:176,kind:"scout",distance:48};
+  const back={...down,x:94,y:156};
+  const m={elapsed:100000,roaming:{recent:[{at:93000,xy:[149*192+91,211*192+156]}]}};
+  const c={memory:m,now:m.elapsed,stats:{level:26},research:{creatureLevels:{7333:100,14518:60}}};
+  const live=[{...from,x:11,y:166,z:150,wcid:7333,kind:"creature"},
+    {...from,x:22,y:167,z:150,wcid:14518,kind:"creature"}];
+  const pick=(diverting,choices=[down,back])=>saferHeading(c,from,live,roamOptions(choices,m,from,diverting))[0];
+  assert.equal(pick(false),down);
+  assert.equal(pick(true).x,back.x);
+  assert.equal(pick(true).avoidLevel,100);
+  assert.equal(pick(true,[down]),down);
+  m.withdrawalOrigin={pose:back,until:101000};
+  assert.equal(pick(true),down);
+});
+
 test("scouting avoids higher-level groups on the segment, even across an outdoor cell boundary", () => {
   const c={now:52000,memory:{seen:{}},stats:{level:28},research:{creatureLevels:{217:50,5:30}}};
   const from={objCellId:0x9eb40039,x:184,y:23};
@@ -291,6 +308,34 @@ test("scouting avoids higher-level groups on the segment, even across an outdoor
   c.now+=50000;
   assert.equal(check([]),options);
   assert.equal(west.avoidLevel,undefined);
+});
+
+test("the pawn shop uses either ground-floor aisle instead of an opening over the counter",()=>{
+  const a=0xa9b20113,b=a+1,upper=a+2,east=a+3,west=a+4;
+  const g=new Map();
+  const node=(id,x,y,z=94)=>g.set(id,{pos:{x:32448+x,y:34176+y,z},
+    floorZMin:z,floorZMax:z,neighbors:[],doors:[],exits:[]});
+  node(a,84,91);node(b,84,77);node(upper,84,84,97.5);node(east,90,84);node(west,76,84);
+  function link(id,other,bottom=94) {
+    const p=g.get(id),q=g.get(other);
+    for (const [row,key,sign] of [[p,other,-1],[q,id,1]]) {
+      row.neighbors.push(key);
+      row.doors.push({other:key,height:3,bottom,normal:{x:0,y:sign,z:0},
+        at:{x:(p.pos.x+q.pos.x)/2,y:(p.pos.y+q.pos.y)/2,z:bottom+1.5}});
+    }
+  }
+  link(a,upper,97.5);link(upper,b,97.5);
+  link(a,east);link(east,b);link(a,west);link(west,b);
+  const from={objCellId:a,x:84,y:87,z:94},shop={kind:"shop",objCellId:b,x:81,y:75,z:94};
+  const closed=new Set([edgeKey(a,east)]);
+  assert.ok(route(g,from,shop).some(p=>p.lb===east));
+  assert.ok(route(g,from,shop,closed).some(p=>p.lb===west));
+  assert.ok(route(g,shop,{...from,kind:"shop"},closed).every(p=>p.z===94));
+  assert.equal(closed.size,1);
+  closed.add(edgeKey(west,b));
+  assert.equal(route(g,from,shop,closed),null);
+  g.get(upper).floorZMin=94;
+  assert.ok(route(g,from,shop,closed).some(p=>p.lb===upper));
 });
 
 test("a measured staircase connects the lower street to the upper Sanamar shop in both directions",()=>{
