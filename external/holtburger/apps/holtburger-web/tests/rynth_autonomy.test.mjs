@@ -17,7 +17,7 @@ import { abandonOnWithdrawal, blockedScout, fieldRange, fieldStranded, observeRo
   roamOptions, saferHeading, newThreat, clearingDanger, turnScout, stalledWalk, stalledContact, stalledBystander, tryHop,
   elevatedStall, elevatedExit } from "../rynth/cybernetic/roaming.js";
 import { crossesWall, steepTerrain, fieldRoutes } from "../rynth/cybernetic/terrain.js";
-import { approachStep, detour, seaLeg, resumeApproach, staleShopStep } from "../rynth/cybernetic/outdoor.js";
+import { approachStep, detour, seaLeg, rejoinStreet, resumeApproach, staleShopStep } from "../rynth/cybernetic/outdoor.js";
 import { rememberSeaBlock, openSea, crossesSea } from "../app/terrain_water.js";
 import { streetPlan, streetRouter, portalDetour } from "../rynth/cybernetic/streets.js";
 import { attachStairs, buildingGraph } from "../rynth/cybernetic/stairs.js";
@@ -2575,6 +2575,28 @@ test("the kitless starter clears a slow decline in both vitals before the emerge
   assert.equal(w.observe(pose,hp,true,true),false);
 });
 
+test("an ordinary scout sees a high group before crossing its position after a hunt",()=>{
+  for (const mode of ["cross","away","single","old","detached","occupied","dungeon","vendor","task","rest","retreat","level"]) {
+    const {c,memory:m,events}=fixture();
+    const hp={current:142,max:161};
+    c.stats={level:33,vitals:{1:hp,3:{current:80,max:229}}};
+    c.bot={host:{nearbyRangeM:60},combat:{kills:0,locked:0,underAttack:()=>false},router:{state:"WALK"}};
+    c.research.creatureLevels={217:mode==="level"?39:50};
+    m.prospects={};
+    m.elapsed=mode==="old"?13000:3000;
+    c.goal={...pose,x:pose.x+(mode==="away"?-48:48),kind:"scout",start:0,
+      journey:mode==="detached"?"216,252":undefined,dungeon:mode==="dungeon"?644:undefined,
+      stallApproach:mode==="vendor"?"shop:1:2":undefined,quest:mode==="task",
+      conserve:mode==="rest",retreat:mode==="retreat"};
+    if(mode==="occupied")m.prospects.open={key:"216,252",challenge:true};
+    const group=[14,18,21].map((dx,i)=>({...pose,x:pose.x+dx,wcid:217,kind:"creature",guid:i+1}));
+    if(mode==="single")group.length=1;
+    const w=fieldWithdrawal(c);
+    assert.equal(w.observe(pose,hp,true,false,group),mode==="cross",mode);
+    if(mode==="cross")assert.equal(events.at(-1).preContact,true);
+  }
+});
+
 test("a detour approaching three much stronger wasps can turn before the first hit",()=>{
   for (const mode of ["turn","away","stale","other","solo","duplicate","lock","shop","normal","short",
       "level","height","distance","unseen","portal","assigned"]) {
@@ -2973,6 +2995,30 @@ test("a sea wall turns a shoreline retreat inland without excluding wading or un
   assert.equal(detour(session,here,step,0,()=>({blocked:false})),null);
   rememberSeaBlock(session,0x36d90000,coast);
   assert.equal(seaLeg(session,here,step),false);
+});
+
+test("a Yaraq shop detour can rejoin a clear street beyond one blocked corner",()=>{
+  const session={getRenderSet:()=>[]},p={objCellId:0x7d640025,x:96.01,y:98.83,z:12.005};
+  const turn={lb:0x7d64001d,x:87,y:100,z:12,arriveM:.55};
+  const next={lb:0x7d640025,x:118.5,y:99.5,z:12,arriveM:.55};
+  const end={lb:0x7d640035,x:155,y:101,z:16,arriveM:1.6};
+  const goal={kind:"shop",approachStep:end}, legs=[turn,next,end];
+  const run=(at=p,path=legs,route=()=>[],preview=()=>({blocked:false}),g=goal)=>
+    rejoinStreet(session,at,g,path,route,preview);
+  assert.equal(run(p,legs,(pose,target)=>streetPlan([],pose,target,()=>12,[])),true);
+  for(const change of [{x:86},{x:120},{y:96},{z:16},{objCellId:0x7d640104}])
+    assert.equal(run({...p,...change}),false);
+  for(const change of [{doorway:true},{lb:0x7d640104},{portal:1},{timeoutMs:100},{passage:true},{stitch:true}]) {
+    assert.equal(run(p,[{...turn,...change},next,end]),false);
+    assert.equal(run(p,[turn,{...next,...change},end]),false);
+  }
+  assert.equal(run(p,[turn,next]),false);
+  assert.equal(run(p,[end]),false);
+  assert.equal(run(p,legs,()=>undefined),false);
+  assert.equal(run(p,legs,()=>[turn]),false);
+  assert.equal(run(p,legs,()=>[],()=>({blocked:true})),false);
+  assert.equal(run(p,legs,()=>[],()=>{throw Error("unloaded");}),false);
+  assert.equal(run(p,legs,undefined,undefined,{...goal,kind:"scout"}),false);
 });
 
 test("replan a stalled intermediate step near Yaraq's scrivener on the way to another building",()=>{

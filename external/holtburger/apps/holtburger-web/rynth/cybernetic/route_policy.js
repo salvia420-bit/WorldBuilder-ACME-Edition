@@ -30,7 +30,7 @@ function buyers(g,choices,canTrial) {
     return {index:trial ? 1:0,reason:trial ? "buyer-reopened":"trial-cooldown",trial,uncertain:true,
       rows:[{key:choices[0].key},{key,via,offers,sales:shop?.sales,sold:shop?.sold}]};
   }
-  const rows=choices.map(c=>{
+  const rows=choices.map((c,i)=>{
     const shop=g.counters[c.key];
     const edge=g.edges[["approach",g.here,c.key,c.cell].join("|")];
     const offers=c.known || !Number.isInteger(shop?.mask) ? c.offers :
@@ -38,19 +38,34 @@ function buyers(g,choices,canTrial) {
     // A sale can prove what a shop buys even when all approaches
     // from this direction failed. Include those minutes in the cost.
     const seconds=Math.max(c.walkMs,edge?.costMs ?? c.walkMs+(edge?.failedMs || 0))/1000;
-    const supported=!!shop?.sales && (c.known || Number.isInteger(shop.mask)) &&
-      (!edge?.resolved || edge.successes>0);
+    // Three paid batches at one counter can all come from the same
+    // visit through a different entrance. After repeated local misses
+    // require a successful walk from here before promoting that buyer.
+    const access=!!edge?.successes;
+    const blocked=!access && (c.blocked || edge?.resolved>0);
+    const proven=!!shop?.sales && (c.known || Number.isInteger(shop.mask));
+    const supported=proven && access;
     return {key:c.key,offers,supported,sales:shop?.sales,refused:shop?.declined,score:offers/seconds,
+      eligibleTrial:proven && !access && !blocked,excluded:i && blocked ? "No successful approach":undefined,
       resolved:edge?.resolved,
       estimatedMs:seconds*1000,attempts:edge?.attempts,successes:edge?.successes,pilots:edge?.pilots};
   });
-  const best=rows.reduce((a,b)=>b.supported && b.offers>0 &&
+  const best=rows.reduce((a,b)=>(b.supported || b.eligibleTrial && canTrial) && b.offers>0 &&
     b.score>a.score*1.2 && b.offers>=a.offers ? b : a);
-  return {rows,index:rows.indexOf(best),reason:best===rows[0] ? "retain-buyer":"verified-buyer",
+  const trial=best!==rows[0] && best.eligibleTrial;
+  return {rows,index:rows.indexOf(best),trial,reason:best===rows[0] ? "retain-buyer":
+      trial ? "buyer-access-trial":"verified-buyer",
     uncertain:rows.some(r=>!r.supported)};
 }
 
-export function selectRoute(c,scope,pose,choices,emit=c.emit) {
+// Loading geometry can postpone or veto a buyer walk. Charge its trial
+// only when the controller commits the corresponding choice.
+export function recordRoute(c,event) {
+  if (event.applied && event.trial) c.memory.routeTrialUntil=c.now+reviewMs;
+  c.emit("route-choice",event);
+}
+
+export function selectRoute(c,scope,pose,choices,emit) {
   const first=choices[0]?.plan, here=area(pose), snapshot=c.routes;
   if (!first || !snapshot || !here || c.routeMode==="off") return first;
   const m=c.memory,state=liveReadiness(c);
@@ -67,15 +82,16 @@ export function selectRoute(c,scope,pose,choices,emit=c.emit) {
   if (!result) return first;
   const {index,reason,rows,missing,discount,trial,uncertain}=result;
   const use=c.routeMode===scope && !guard && index>0;
-  if (use && trial) m.routeTrialUntil=c.now+reviewMs;
   const actual=use ? index : 0;
   // Limit the diagnostic payload without hiding either of the two
   // compared choices. Unchosen options have no observed outcome.
   const options=rows.flatMap((r,i)=>i<6 || i===index ? [r] : []);
-  emit("route-choice",{scope,mode:c.routeMode,baseline:choices[0].key,actual:choices[actual].key,
+  const event={scope,mode:c.routeMode,baseline:choices[0].key,actual:choices[actual].key,
     baselineVia:choices[0].via,actualVia:choices[actual].via,suggestedVia:choices[index].via,
     suggested:choices[index].key,applied:use,reason,guard,trial,missing,discount,uncertain,
-    count:rows.length,options,level:state.level,here,reference:g.recent});
+    count:rows.length,options,level:state.level,here,reference:g.recent};
+  if (emit) emit("route-choice",event);
+  else recordRoute(c,event);
   return choices[actual].plan;
 }
 
@@ -86,7 +102,9 @@ export function buyerOrder(c,pose,options,room,emit) {
   const choices=[];
   for (const p of options) {
     if (p.errand!=="sell" || p.distance<=5 || p.priority>=250 || !p.offers || p.priority<head.priority-20) break;
+    const site=c.memory.markets?.[p.key];
     choices.push({key:p.key,cell:p.objCellId,offers:p.offers,known:p.buyer==="quote",
+      blocked:site?.blocked>=2 && site.failedAt<=c.now && c.now-site.failedAt<21600000,
       categories:room.goods.map(i=>i.itemType),walkMs:1000*(5+p.distance/5),plan:p});
   }
   if (choices.length<2) return options;

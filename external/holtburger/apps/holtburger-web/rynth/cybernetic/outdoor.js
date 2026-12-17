@@ -72,6 +72,26 @@ function sweep(session, preview, from, to) {
   });
 }
 
+// A detour in Yaraq reached the next clear stretch of street, then
+// retraced ten metres to the stuck corner. Use the actual landing to
+// retire one intermediate turn. Keep the final step and all thresholds.
+export function rejoinStreet(session,pose,goal,legs,route,preview=spatialPreview) {
+  const [turn,next]=legs;
+  if (goal.kind!=="shop" || !goal.approachStep || legs.at(-1)!==goal.approachStep ||
+      !session?.getRenderSet || !pose.objCellId || isEnvCellId(pose.objCellId) ||
+      [turn,next].some(l=>!l?.lb || isEnvCellId(l.lb) || l.portal || l.passage || l.doorway ||
+        l.stitch || l.timeoutMs!=null || l.counter || Math.abs(l.z-pose.z)>1)) return false;
+  const x=worldX(turn.lb,turn.x),y=worldY(turn.lb,turn.y);
+  const dx=worldX(next.lb,next.x)-x,dy=worldY(next.lb,next.y)-y,len=Math.hypot(dx,dy);
+  const u=worldX(pose.objCellId,pose.x)-x,v=worldY(pose.objCellId,pose.y)-y;
+  const along=(u*dx+v*dy)/len;
+  if (!(along>=3 && along<len && Math.abs(u*dy-v*dx)<=2*len)) return false;
+  try {
+    return !seaLeg(session,pose,next) && route(pose,next,false)?.length===0 &&
+      sweep(session,preview,pose,next)?.blocked===false;
+  } catch { return false; } // streaming out of range leaves the original walk intact
+}
+
 // A placed object can be solid even when the town mesh is clear. On a
 // measured stall, try a short arc around a unique live statue using
 // the observed stopping distance. Keep the actual entrance and all

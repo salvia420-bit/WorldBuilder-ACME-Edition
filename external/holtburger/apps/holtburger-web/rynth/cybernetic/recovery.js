@@ -7,7 +7,7 @@ import { exhausted, staminaFraction, supplyBusy } from "./provision.js";
 import { blockedScoutHere } from "./roaming.js";
 import { postureStudy } from "./posture.js";
 import { staminaBreak } from "./readiness.js";
-import { assignedQuarry, encounterReview } from "./prospect.js";
+import { assignedQuarry, encounterReview, hazardDistance } from "./prospect.js";
 import { awareness } from "./awareness.js";
 
 const key = "recover::field";
@@ -560,11 +560,13 @@ function pursuit(c,pose,live,continuing=false) {
   const {memory:m,bot,stats,goal}=c,levels=c.research?.creatureLevels;
   const attacked=bot.combat.underAttack?.()===true;
   const hunt=m.prospects?.open;
-  // An evasive leg can turn toward a newly visible group on a slope.
-  // Break off before contact only on the same active hunt, with three
-  // distinct live threats and at least one that the walk approaches.
-  const detour=!continuing && goal?.kind==="scout" && goal.journey && goal.journey===hunt?.key &&
-    hunt.challenge && goal.avoidLevel>=1.5*stats.level && goal.start<=c.now && c.now-goal.start<=12000 &&
+  // A normal scout can meet the same group after the hunt ends.
+  // Check the whole remaining segment. Its endpoint can lie beyond
+  // the attackers, farther from them than our current position.
+  const detour=!continuing && goal?.kind==="scout" && !goal.dungeon && !goal.stallApproach &&
+    !goal.retreat && !goal.conserve && goal.start<=c.now && c.now-goal.start<=12000 &&
+    (!hunt && !goal.journey || hunt?.challenge && goal.journey && goal.journey===hunt.key &&
+      goal.avoidLevel>=1.5*stats.level) &&
     (bot.host?.nearbyRangeM>=48 || bot.host?.nearbyRangeM===0);
   if (!levels || !(stats?.level>=10) || !Array.isArray(live) ||
       bot.combat.locked && !continuing || !attacked && !detour ||
@@ -583,7 +585,9 @@ function pursuit(c,pose,live,continuing=false) {
       if (!(Math.abs(p.z-pose.z)<=5 && gap<=24)) continue;
     } else {
       if (!(levels[p.wcid]>=1.5*stats.level && Math.abs(p.z-pose.z)<=10 && gap<=48)) continue;
-      if (distance(goal,p)<gap-3) closing=true;
+      const here=worldXY(pose.objCellId,pose.x,pose.y),to=worldXY(goal.objCellId,goal.x,goal.y);
+      const near=hazardDistance(here,to,worldXY(p.objCellId,p.x,p.y));
+      if (Math.hypot(near,p.z-pose.z)<gap-3) closing=true;
     }
     threats.add(p.guid);
     high=Math.max(high,levels[p.wcid]);

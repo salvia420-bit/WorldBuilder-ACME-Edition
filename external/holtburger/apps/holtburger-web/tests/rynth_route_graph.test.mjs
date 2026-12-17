@@ -369,7 +369,7 @@ test("pool time once including failures, never count a pending trip or add timed
   assert.equal(assess().estimatedMs,230000);
 });
 
-import { buyerEntrance, buyerOrder, selectRoute } from "../rynth/cybernetic/route_policy.js";
+import { buyerEntrance, buyerOrder, recordRoute, selectRoute } from "../rynth/cybernetic/route_policy.js";
 import { shopSide } from "../rynth/cybernetic/route_graph.js";
 const home={objCellId:0x01010003,x:35,y:30,z:0};
 function planner() {
@@ -430,6 +430,32 @@ test("the same vendor type at a different counter can accept the unsold armor",(
   assert.deepEqual(choose(),[a,b]);
   a.priority=260;
   assert.deepEqual(choose(),[a,b]);
+});
+
+test("a paid buyer on a new approach gets one actual trial and cannot hide prior failures",()=>{
+  const {c,g,rows}=planner();
+  const a={errand:"sell",buyer:"title",key:"shop:1:1",objCellId:1,priority:180,distance:40,offers:3};
+  const b={...a,key:"shop:2304:2847146267",objCellId:2847146267,distance:243,offers:26};
+  const room={goods:Array.from({length:26},()=>({itemType:4}))};
+  g.counters={[b.key]:{mask:4,sales:3,sold:21}};
+  c.routeMode="buyer";
+  let event;
+  const order=()=>buyerOrder(c,home,[a,b],room,(_,e)=>{event=e;})[0];
+  assert.equal(order(),b);
+  assert.equal(event.reason,"buyer-access-trial");
+  assert.equal(c.memory.routeTrialUntil,undefined);
+  assert.equal(order(),b);
+  recordRoute(c,event);
+  assert.equal(rows.length,1);
+  assert.equal(order(),a);
+  c.now=g.at+=reviewMs;
+  c.memory.markets={[b.key]:{blocked:7,failedAt:c.now-2100000}};
+  assert.equal(order(),a);
+  assert.equal(event.options[1].excluded,"No successful approach");
+  g.edges[["approach",area(home),b.key,b.objCellId].join("|")]={resolved:2,successes:1,costMs:65000};
+  assert.equal(order(),b);
+  assert.equal(event.reason,"verified-buyer");
+  assert.equal(event.trial,false);
 });
 
 test("counter reopens do not erase the cost of failed walks",()=>{

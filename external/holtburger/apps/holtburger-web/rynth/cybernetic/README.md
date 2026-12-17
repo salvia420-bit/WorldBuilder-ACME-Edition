@@ -651,7 +651,10 @@ node --no-warnings rynth/cybernetic/route_report.mjs \
   local. A counter reopening is a separate transaction. A paid sale
   establishes a buyer, while the walk and each door side have their own
   success counts and durations. The cost per successful crossing includes
-  the time spent on failed attempts.
+  the time spent on failed attempts. A new walk to a paid buyer uses
+  the shared trial allowance at departure. After two recent personal
+  failures, promoting that buyer requires a successful approach from
+  the same area. Ordinary shopping and alternate entrances remain available.
 * Autonomous runs default to `--routes shadow`. Use `off` to skip loading
   the graph. A bounded trial may enable **one** of `buyer`, `scout`,
   `field`, `town` or `dungeon` on one pilot. The ordinary controller still
@@ -731,6 +734,11 @@ A wand alone cannot cast a spell. The shopping policy checks actual vendor
 stock and prices, pack slots, mana, Foci of Artifice, Prismatic Tapers
 and the scarab for each tier. A scroll counts only after its spell appears
 in the book. Emergency health and stamina spending retain priority.
+
+After a verified cast, a healthy, supplied pilot with Mana Conversion
+can raise maximum mana toward the cost of the known weapon spells.
+Four tier I auras require a budget of 40 mana before conversion. The
+extra allowance stops at 50. A known recall retains its own reserve.
 
 Rynth chooses the highest usable known tier of Blood Drinker, Heart Seeker,
 Defender and Swift Killer. A quiet casting window allows a short switch

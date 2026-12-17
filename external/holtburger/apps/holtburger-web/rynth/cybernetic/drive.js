@@ -1,6 +1,6 @@
 import { edgeKey } from "../indoor_router.js";
 import { buildingGraph } from "./stairs.js";
-import { approach, approachStep, detour, seaLeg, fixtureBypass, resumeApproach, staleShopStep } from "./outdoor.js";
+import { approach, approachStep, detour, seaLeg, fixtureBypass, rejoinStreet, resumeApproach, staleShopStep } from "./outdoor.js";
 import { streetRouter, portalDetour } from "./streets.js";
 import { senseDoors, doorOnPath, doorGraph, doorWalls, crossedDoor, approachDoor, passageBearing, passageEdge,
   retryStep, frameDoor, frameExit, rememberPassage, streetCrossing, atThreshold, vendorFromDoor, portalFromDoor } from "./doors.js";
@@ -29,7 +29,7 @@ import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_s
 import { lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
 import { rationNeeds, rationOrder, rationTraining, rationRank, rationCraft } from "./rations.js";
 import { weaponMagic, weaponReadiness } from "./weapon_magic.js";
-import { buyerEntrance, buyerOrder, scoutOrder } from "./route_policy.js";
+import { buyerEntrance, buyerOrder, recordRoute, scoutOrder } from "./route_policy.js";
 import { dungeonStudy } from "./dungeons.js";
 import { rampDetour } from "./rooms.js";
 import { laboratory } from "./experiment.js";
@@ -584,7 +584,7 @@ export function drive(c) {
       !(m.supplyRestAfter>c.now) && hp?.current<.81*hp.max;
     const contact=m.supplyRest?.settled || nursing || prepare || trapped && m.fatigue?.early && !combat.locked ||
       study && !combat.locked && !dungeon?.active && (combat.underAttack?.()===true ||
-        c.goal?.journey && c.goal.avoidLevel>=1.5*c.stats.level) ||
+        c.goal?.kind==="scout" && (!c.goal.journey || c.goal.avoidLevel>=1.5*c.stats.level)) ||
       study && m.withdrawing && (m.withdrawalOrigin?.pursuer ||
         m.withdrawalOrigin?.crowd && staminaFraction(c.stats)<=.15) ||
       study && combat.locked && (hp?.current<.45*hp.max ||
@@ -916,7 +916,7 @@ export function drive(c) {
           g===safe[0] && g.kind==="shop" && !isEnvCellId(pose.objCellId) && isEnvCellId(g.objCellId))
         legs=buyerEntrance(c,pose,g,legs,alt=>plan(pose,alt,blocked));
       if (g.magicShop && !tryShopStairs(m,g,legs)) continue;
-      if (buyerChoice && g===options[0]) emit("route-choice",buyerChoice);
+      if (buyerChoice && g===options[0]) recordRoute(c,buyerChoice);
       if (g.kind === "shop" && g.restock && study?.active) study.finish("resupply");
       if (g.stallApproach && g.stallApproach===m.resupply?.key) m.resupply.walkAt ??= c.now;
       if (g.kind !== "scout") m.exploreUntil = 0;
@@ -1309,6 +1309,13 @@ export function drive(c) {
     }
     if (router.state !== "WALK") return c.finish("blocked");
     const remaining = walk.slice(router.leg);
+    if (router.leg===1 && walk[0].streetDetour) {
+      delete walk[0].streetDetour;
+      if (rejoinStreet(h.s,pose,goal,remaining,streetVia)) {
+        emit("street-rejoin",{key:goal.key,pose,skipped:remaining[0],next:remaining[1]});
+        return start(remaining.slice(1));
+      }
+    }
     if (goal.dungeon && goal.kind==="portal") dungeon?.streetProgress(goal,pose,remaining);
     if (lab && !trip && !goal.quest && !goal.dungeon && !goal.investigation && !goal.nest &&
         ["hunt","scout","shop","revisit"].includes(goal.kind)) {
@@ -1451,6 +1458,7 @@ export function drive(c) {
         indoorSidestep(pose,remaining,attempt,roomStep,positions);
       const hop = ramp || preview || roomStep?.hop || sidestep(pose, remaining[0], attempt);
       if (adaptive && seaLeg(h.s,pose,hop)) return c.finish("blocked");
+      if (preview && !door && goal.kind==="shop" && goal.approachStep) hop.streetDetour=true;
       const nearbyDoors = doors.filter(p => distance(p,pose) < 3).map(p =>
         [p.guid,p.x,p.y,p.z,p.mode,p.state]);
       emit("detour", { key: goal.key, pose, hop, preview: !!preview, ramp:ramp ? true : undefined,

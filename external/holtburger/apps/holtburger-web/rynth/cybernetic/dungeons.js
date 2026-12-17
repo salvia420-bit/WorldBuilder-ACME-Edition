@@ -1474,7 +1474,11 @@ export function dungeonStudy(c,field) {
 
   function pressureAt(graph,live,excluded) {
     const hp = c.stats.vitals[1];
-    const limited = run.stepUp || !(c.pack()?.kitUses >= 3) || hp.current < .8 * hp.max ||
+    // A recent injury can leave too little margin for the recall cast.
+    // Ward walked into four peers at 104/121 and met five before the
+    // next choice. Screen the approach while there is still a way out.
+    const exposed = site.peak>=.8*c.stats.level && c.health?.pressure>.25;
+    const limited = run.stepUp || !(c.pack()?.kitUses >= 3) || hp.current < (exposed ? .9:.8)*hp.max ||
       staminaFraction(c.stats) < (site.peak>=c.stats.level*.9 ? .55:.35) || state.sites[run.lb]?.closeCall ||
       !!run.returnFloor && hp.current < run.returnFloor + .12 * hp.max;
     return roomPressure(graph,live,site,c.stats.level,excluded,limited,run.cells,c.research.landscape?.doorRange);

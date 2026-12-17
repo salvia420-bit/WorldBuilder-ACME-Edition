@@ -113,10 +113,16 @@ export function magicRank(c) {
   const mana=c.stats.vitals?.[5];
   const travelTier=sheet.primaryTie || sheet.secondaryTie ? 4 :
     sheet.tie || sheet.recall || sheet.primaryRecall || sheet.secondaryRecall ? 3 : 0;
-  const needed=Math.max(0,...sheet.auras.map(a=>a.spell?.mana || 0),travelTier ? 50 : 0);
-  // An unraised Soldier may have only ten mana. A real spell in the
-  // book determines the reserve, including a second first-tier cast.
-  if (needed && mana?.max>0 && mana.max<needed+10 && Number.isInteger(mana.ranks) &&
+  const costs=sheet.auras.map(a=>a.spell?.mana || 0);
+  const needed=Math.max(0,...costs,travelTier ? 50 : 0);
+  // Field could afford two of four tier I casts after dying. Budget
+  // the learned set at listed cost, up to the 50 mana of one recall.
+  // Conversion savings are uncertain. Preserve the single-spell floor
+  // and defer the extra ranks during health or supply recovery.
+  const auraBudget=sheet.focus && sheet.tapers>0 && m.auraAt!=null && m.auraAt<=c.now && c.kitUses>=6 &&
+    c.life?.conversion?.training>=2 && c.health?.pressure<=.3 && c.health.deficit<3 && !c.health.vitae
+    ? Math.min(50,costs.reduce((a,b)=>a+b,0)) : 0;
+  if (needed && mana?.max>0 && mana.max<Math.max(needed+10,auraBudget) && Number.isInteger(mana.ranks) &&
       !(m.cooldown["vitals:5"]>c.now) && affordable(mana))
     return {group:"vitals",id:5,key:"vitals:5",before:mana.ranks,cost:mana.nextCost};
   if (m.cooldown["skills:"+itemSkill]>c.now || !Number.isSafeInteger(row.nextCost) ||

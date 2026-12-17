@@ -3044,6 +3044,30 @@ test("a stalled climb steps back on the ramp and checks the actual floor height"
   assert.equal(rampDetour(g,p,leg),undefined);
 });
 
+test("a recent injury tightens peer room choices before the next pull, preserving a safe exit",()=>{
+  const a=inside.objCellId,b=a+1,f=a+2;
+  const pos={x:worldX(a,inside.x),y:worldY(a,inside.y),z:inside.z};
+  const graph=new Map([[a,{pos,neighbors:[b,f]}],
+    [b,{pos:{...pos,x:pos.x+11},neighbors:[a]}],[f,{pos:{...pos,x:pos.x-11},neighbors:[a]}]]);
+  const group=[1,2,3,4].map(guid=>({...inside,x:inside.x+11,objCellId:b,kind:"creature",wcid:5,guid}));
+  const hunt={...group[0],kind:"hunt",key:"hunt",score:100,distance:11};
+  const away={...inside,x:inside.x-11,objCellId:f,kind:"scout",key:"away",score:10,distance:11};
+  const {c,d}=fixture();
+  c.pack=()=>({kits:10,kitUses:192});
+  d.consider(pose,items);
+  d.sent(d.order(pose,items));
+  d.arrival(a);
+  d.observe(inside,items,[],graph);
+  c.stats.vitals[1]={current:104,max:121};
+  const keys=()=>d.options(inside,group,[hunt,away],graph).map(g=>g.key);
+  c.health={pressure:.2};
+  assert.deepEqual(keys(),["hunt","away"]);
+  c.health.pressure=.32;
+  assert.deepEqual(keys(),["away"]);
+  c.stats.vitals[1].current=110;
+  assert.deepEqual(keys(),["hunt","away"]);
+});
+
 test("a live crowd can force a return during a lock but not through a closed door", () => {
   const {c,m,d,events}=fixture();
   const a=inside.objCellId,b=a+1;

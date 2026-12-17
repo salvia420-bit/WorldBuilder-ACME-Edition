@@ -679,6 +679,38 @@ test("named spells above tier VI use Rynth ranks, DAT mana, the right scarab and
   assert.equal(pick(),undefined);
 });
 
+test("four learned weapon spells can earn a recovery reserve after a confirmed cast",()=>{
+  const {c,m}=ready();
+  c.life={conversion:{training:2}};
+  c.health={pressure:.1,deficit:0};
+  c.kitUses=40;
+  c.magic.recall=false;
+  c.magic.auras=[35,1599,1587,49].map(id=>({spell:{id,tier:1,mana:10},highest:1}));
+  const mana=c.stats.vitals[5]={current:6,max:20,ranks:10,nextCost:100};
+  const buying=()=>magicRank(c)?.key==="vitals:5";
+  assert.equal(buying(),false);
+  m.auraAt=c.now;
+  assert.equal(buying(),true);
+  mana.max=40;
+  assert.equal(buying(),false);
+  for (const a of c.magic.auras) a.spell.mana=20;
+  assert.equal(buying(),true);
+  mana.max=50;
+  assert.equal(buying(),false);
+  mana.max=40;
+  for (const [row,key,value] of [[c.health,"pressure",.4],[c.health,"deficit",3],[c.health,"vitae",{}],
+      [c.magic,"focus",false],[c.magic,"tapers",0],[c.life.conversion,"training",1],
+      [c,"kitUses",5],[c.stats,"unspentXp",75],[m.cooldown,"vitals:5",c.now+1]]) {
+    const prior=row[key];
+    row[key]=value;
+    assert.equal(buying(),false,key);
+    row[key]=prior;
+  }
+  c.magic.recall=true;
+  mana.max=50;
+  assert.equal(buying(),true);
+});
+
 test("a live aura receipt can fund practice to the next tier without a higher scroll in the book",()=>{
   const {c,m,host,row,sheet}=ready();
   host.TryGetKnownSpells=()=>[35];
