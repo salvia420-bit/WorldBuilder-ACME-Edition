@@ -1,9 +1,9 @@
 diff --git a/Source/ACE.Server.Tests/Physics/DoorObserverTests.cs b/Source/ACE.Server.Tests/Physics/DoorObserverTests.cs
 new file mode 100644
-index 0000000..4ca3962
+index 0000000..85f8aa6
 --- /dev/null
 +++ b/Source/ACE.Server.Tests/Physics/DoorObserverTests.cs
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,120 @@
 +using ACE.Server.Physics;
 +using ACE.Server.Physics.Managers;
 +using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -42,8 +42,8 @@ index 0000000..4ca3962
 +            Assert.IsTrue(player.ObjMaint.AddKnownObject(door));
 +            Assert.AreSame(door, player.ObjMaint.GetKnownObject(door.ID));
 +            Assert.AreSame(old, door.ObjMaint.GetKnownPlayersValues()[0]);
-+            Assert.IsTrue(door.ObjMaint.RestoreKnownPlayer(player));
-+            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(old));
++            Assert.IsTrue(door.ObjMaint.RestoreDoorObserver(player, door, door));
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(old, door, door));
 +            old.ObjMaint.RemoveKnownObject(door);
 +            Assert.AreEqual(1, door.ObjMaint.GetKnownPlayersCount());
 +            Assert.AreSame(player, door.ObjMaint.GetKnownPlayersValues()[0]);
@@ -58,60 +58,139 @@ index 0000000..4ca3962
 +            other.ObjMaint.AddKnownObject(door);
 +            door.ObjMaint.RemoveKnownPlayer(player);
 +            Assert.IsFalse(player.ObjMaint.AddKnownObject(door));
-+            Assert.IsTrue(door.ObjMaint.RestoreKnownPlayer(player));
-+            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(player));
++            Assert.IsTrue(door.ObjMaint.RestoreDoorObserver(player, door, door));
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(player, door, door));
 +            CollectionAssert.AreEquivalent(new[] { player, other }, door.ObjMaint.GetKnownPlayersValues());
 +        }
 +
 +        [TestMethod]
 +        public void RefuseUnknownOrReplacedDoorAndUnregisteredPlayer()
 +        {
-+            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(null));
-+            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(door));
-+            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(player));
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(null, door, door));
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(door, door, door));
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(player, door, door));
 +            player.ObjMaint.AddKnownObject(door);
 +            door.ObjMaint.RemoveKnownPlayer(player);
 +            var newDoor = new PhysicsObj { ID = door.ID };
 +            ServerObjectManager.AddServerObject(newDoor);
-+            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(player));
-+            Assert.IsFalse(newDoor.ObjMaint.RestoreKnownPlayer(player));
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(player, door, newDoor));
++            Assert.IsFalse(newDoor.ObjMaint.RestoreDoorObserver(player, door, door));
 +            ServerObjectManager.AddServerObject(door);
 +            ServerObjectManager.RemoveServerObject(player);
-+            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(player));
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(player, door, door));
 +            Assert.AreEqual(0, door.ObjMaint.GetKnownPlayersCount());
 +            Assert.AreEqual(0, newDoor.ObjMaint.GetKnownPlayersCount());
++        }
++
++        [TestMethod]
++        public void ActiveLandblockWinsOverDifferentStaticCopyInRegistry()
++        {
++            var copy = new PhysicsObj { ID = door.ID };
++            ServerObjectManager.AddServerObject(copy);
++            player.ObjMaint.AddKnownObject(copy);
++            player.ObjMaint.AddVisibleObject(copy);
++            other.ObjMaint.AddKnownObject(copy);
++
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(player, copy, copy));
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(player, door, door));
++            Assert.IsTrue(door.ObjMaint.RestoreDoorObserver(player, copy, door));
++            Assert.AreSame(door, player.ObjMaint.GetKnownObject(door.ID));
++            CollectionAssert.AreEqual(new[] { door }, player.ObjMaint.GetVisibleObjectsValues());
++            CollectionAssert.AreEqual(new[] { other }, copy.ObjMaint.GetKnownPlayersValues());
++            CollectionAssert.AreEqual(new[] { player }, door.ObjMaint.GetKnownPlayersValues());
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(player, copy, door));
++            player.ObjMaint.RemoveObject(copy);
++            Assert.AreSame(door, player.ObjMaint.GetKnownObject(door.ID));
++            Assert.AreSame(door, player.ObjMaint.GetVisibleObjectsValues()[0]);
++            player.ObjMaint.RemoveObject(door);
++            Assert.AreEqual(0, door.ObjMaint.GetKnownPlayersCount());
++            Assert.AreSame(copy, other.ObjMaint.GetKnownObject(door.ID));
++        }
++
++        [TestMethod]
++        public void RepairPreservesPendingExpiryWithoutCreatingVisibility()
++        {
++            var copy = new PhysicsObj { ID = door.ID };
++            player.ObjMaint.AddKnownObject(copy);
++            player.ObjMaint.AddObjectToBeDestroyed(copy);
++            var before = player.ObjMaint.GetDestructionQueueCopy()[copy];
++            Assert.IsTrue(door.ObjMaint.RestoreDoorObserver(player, copy, door));
++            var queue = player.ObjMaint.GetDestructionQueueCopy();
++            Assert.AreEqual(1, queue.Count);
++            Assert.AreEqual(before, queue[door]);
++            Assert.AreEqual(0, player.ObjMaint.GetVisibleObjectsValues().Count);
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(player, door, null));
++            Assert.IsFalse(door.ObjMaint.RestoreDoorObserver(other, door, door));
 +        }
 +    }
 +}
 diff --git a/Source/ACE.Server/Physics/Common/ObjectMaint.cs b/Source/ACE.Server/Physics/Common/ObjectMaint.cs
-index 5d2eaf7..fca7501 100644
+index 5d2eaf7..87973d3 100644
 --- a/Source/ACE.Server/Physics/Common/ObjectMaint.cs
 +++ b/Source/ACE.Server/Physics/Common/ObjectMaint.cs
-@@ -906,6 +906,37 @@ namespace ACE.Server.Physics.Common
+@@ -239,7 +239,9 @@ namespace ACE.Server.Physics.Common
+             rwLock.EnterWriteLock();
+             try
+             {
+-                var result = KnownObjects.Remove(obj.ID, out _);
++                // Late cleanup must not evict a replacement with the same ID.
++                var result = KnownObjects.TryGetValue(obj.ID, out var known) &&
++                    ReferenceEquals(known, obj) && KnownObjects.Remove(obj.ID);
+
+                 if (inversePlayer && PhysicsObj.IsPlayer)
+                     obj.ObjMaint.RemoveKnownPlayer(PhysicsObj);
+@@ -567,7 +569,8 @@ namespace ACE.Server.Physics.Common
+             rwLock.EnterWriteLock();
+             try
+             {
+-                var removed = VisibleObjects.Remove(obj.ID, out _);
++                var removed = VisibleObjects.TryGetValue(obj.ID, out var visible) &&
++                    ReferenceEquals(visible, obj) && VisibleObjects.Remove(obj.ID);
+
+                 if (inverseTarget)
+                     obj.ObjMaint.RemoveVisibleTarget(PhysicsObj);
+@@ -906,6 +909,54 @@ namespace ACE.Server.Physics.Common
              }
          }
 
 +        /// <summary>
-+        /// A reconnect can leave a known door with a missing inverse
-+        /// entry or a previous session under the same ID. Only reconcile
-+        /// the inverse for an existing forward reference to this instance.
++        /// Restore the actor's existing link to a door. The caller checks
++        /// its template and the player's current landblock, which owns the
++        /// door handling the use. The global physics index can instead hold
++        /// a second instance with the same static ID.
 +        /// </summary>
-+        public bool RestoreKnownPlayer(PhysicsObj player)
++        public bool RestoreDoorObserver(PhysicsObj player, PhysicsObj seen, PhysicsObj resident)
 +        {
-+            if (player == null || !player.IsPlayer || PhysicsObj == null || PhysicsObj.DatObject)
++            if (player == null || !player.IsPlayer || PhysicsObj == null || PhysicsObj.DatObject ||
++                !ReferenceEquals(PhysicsObj, resident) || seen == null || seen.ID != PhysicsObj.ID ||
++                seen.IsPlayer || seen.DatObject)
 +                return false;
 +
 +            rwLock.EnterWriteLock();
 +            try
 +            {
++                var observer = player.ObjMaint;
 +                if (!ReferenceEquals(ServerObjectManager.GetObjectA(player.ID), player) ||
-+                    !ReferenceEquals(ServerObjectManager.GetObjectA(PhysicsObj.ID), PhysicsObj) ||
-+                    !player.ObjMaint.KnownObjects.TryGetValue(PhysicsObj.ID, out var known) ||
-+                    !ReferenceEquals(known, PhysicsObj))
++                    !observer.KnownObjects.TryGetValue(PhysicsObj.ID, out var known) ||
++                    !ReferenceEquals(known, seen))
 +                    return false;
 +
++                var replaced = !ReferenceEquals(known, PhysicsObj);
++                if (replaced)
++                {
++                    // Move existing references only. A door outside the
++                    // visible set keeps its original culling deadline.
++                    observer.KnownObjects[PhysicsObj.ID] = PhysicsObj;
++                    if (observer.VisibleObjects.TryGetValue(PhysicsObj.ID, out var visible) &&
++                        ReferenceEquals(visible, known))
++                        observer.VisibleObjects[PhysicsObj.ID] = PhysicsObj;
++                    if (observer.DestructionQueue.Remove(known, out var deadline))
++                        observer.DestructionQueue[PhysicsObj] = deadline;
++                    known.ObjMaint.RemoveKnownPlayer(player);
++                }
++
 +                if (KnownPlayers.TryGetValue(player.ID, out var existing) && ReferenceEquals(existing, player))
-+                    return false;
++                    return replaced;
 +
 +                KnownPlayers[player.ID] = player;
 +                return true;
@@ -125,7 +204,7 @@ index 5d2eaf7..fca7501 100644
          /// <summary>
          /// Removes a known player for this object
          /// </summary>
-@@ -913,14 +944,16 @@ namespace ACE.Server.Physics.Common
+@@ -913,14 +964,16 @@ namespace ACE.Server.Physics.Common
          {
              //Console.WriteLine($"{PhysicsObj.Name} ({PhysicsObj.ID:X8}).ObjectMaint.RemoveKnownPlayer({obj.Name})");
 
@@ -146,17 +225,26 @@ index 5d2eaf7..fca7501 100644
          }
 
 diff --git a/Source/ACE.Server/WorldObjects/Door.cs b/Source/ACE.Server/WorldObjects/Door.cs
-index 8e40dc3..33e9e8a 100644
+index 8e40dc3..5901e5c 100644
 --- a/Source/ACE.Server/WorldObjects/Door.cs
 +++ b/Source/ACE.Server/WorldObjects/Door.cs
-@@ -92,6 +92,11 @@ namespace ACE.Server.WorldObjects
+@@ -92,6 +92,20 @@ namespace ACE.Server.WorldObjects
 
              if (!IsLocked || behind)
              {
-+                // Restore a missing broadcast recipient before both motion
-+                // and physics are sent, including a later timed close.
-+                if (player != null)
-+                    PhysicsObj?.ObjMaint.RestoreKnownPlayer(player.PhysicsObj);
++                // Keep the normal motion, state and timed close broadcasts.
++                // Only an already-known door in the player's current area
++                // may replace an old copy of the same static template.
++                if (player?.PhysicsObj != null && PhysicsObj != null && (!Visibility || player.Adminvision))
++                {
++                    var resident = player.CurrentLandblock?.GetObject(Guid);
++                    var seen = player.PhysicsObj.ObjMaint.GetKnownObject(Guid.Full);
++                    var info = seen?.WeenieObj?.WorldObjectInfo;
++                    if (ReferenceEquals(resident, this) && (ReferenceEquals(seen, PhysicsObj) ||
++                        Guid.IsStatic() && info != null && info.Guid.Full == Guid.Full &&
++                        info.WeenieClassId == WeenieClassId && info.WeenieType == WeenieType))
++                        PhysicsObj.ObjMaint.RestoreDoorObserver(player.PhysicsObj, seen, resident.PhysicsObj);
++                }
 +
                  if (!IsOpen)
                      Open(worldObject.Guid);
