@@ -766,7 +766,20 @@ function checkTrial(c,run,pose,live) {
     if (p.kind!=="creature" || !outside(p)) continue;
     const d=gap(xy(p),run.center);
     if (p.guid && resident(run,p) && c.research.creatureLevels[p.wcid]===run.target) seen.add(p.guid);
-    else if (d<=32 || d<=96 && (run.trial.fieldWitnesses || c.research.creatureLevels[p.wcid]>run.level+3)) return false;
+    else if (d<=96) {
+      const level=c.research.creatureLevels[p.wcid];
+      // Passing a level-8 Shreth on the last walk to a level-30 pair
+      // does not put it in their group. Only ignore a verified starter
+      // in the outer ring when neither it nor another foe has engaged.
+      if (run.trial.fieldWitnesses) {
+        const f=c.facts?.get(p.wcid);
+        if (d>48 && level>0 && level<=.4*run.level && f?.level===level && f.name===p.name &&
+            f.difficulty==="Starter" && gap(xy(pose),xy(p))>12 &&
+            !c.bot.combat?.locked && c.bot.combat?.underAttack?.()===false) continue;
+      } else if (d>32 && !(level>run.level+3)) continue;
+      run.escort={wcid:p.wcid,level,metres:Math.round(d)};
+      return false;
+    }
   }
   if (seen.size>2) return false;
   if (seen.size) {
@@ -1094,7 +1107,7 @@ export function fieldStudy(c) {
       wait, retry, stopped:exhausted || diverted ? xy(pose) : undefined, prepMs:run.prepMs,
       diverted:diverted || undefined,
       viaHub:run.viaHub, viaTown:run.viaTown, transferMs:run.transferMs, restMs:run.restMs,
-      target:run.target,matched:run.matched,challenge:run.challenge,fromLevel:run.fromLevel,
+      target:run.target,matched:run.matched,challenge:run.challenge,fromLevel:run.fromLevel,escort:run.escort,
       travelMs: (run.arrived ?? c.now) - run.start, remaining: run.remaining,
       combatMs:run.combatMs,
       awayMs: run.left == null ? undefined : c.now - run.left,

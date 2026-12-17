@@ -1057,8 +1057,9 @@ test("an isolated pair of another family requires a real same-tier win and a sec
 
 test("a four-level gap can use a paid surface pair only with repeat wins and live reserves",()=>{
   for (const mode of ["ready","one-win","one-journal","wrong-id","indoor","far","missing",
-      "unbuffed","burden","low-stock","landing","approach","contact","escort"]) {
-    const {c,m,plan,kit,grounds,field,live}=trialFixture();
+      "unbuffed","burden","low-stock","landing","approach","contact","escort",
+      "passing","engaged","close","unknown","mismatch"]) {
+    const {c,m,plan,kit,grounds,field,live,events}=trialFixture();
     kit.kitUses=12;
     kit.burdenPercent=mode==="burden"?99:98;
     const stock={active:mode==="unbuffed"?3:4,elixirs:mode==="low-stock"?5:6};
@@ -1072,7 +1073,7 @@ test("a four-level gap can use a paid surface pair only with repeat wins and liv
     if (mode!=="missing") c.research.fieldResults=[{objCellId:cell,wcid:mode==="wrong-id"?56:55,
       x:mode==="far"?120:12,y:12,samples:mode==="one-journal"?1:2}];
     const trial=plan();
-    if (!["ready","landing","approach","contact","escort"].includes(mode)) {
+    if (!["ready","landing","approach","contact","escort","passing","engaged","close","unknown","mismatch"].includes(mode)) {
       assert.equal(trial,undefined,mode);
       continue;
     }
@@ -1087,8 +1088,18 @@ test("a four-level gap can use a paid surface pair only with repeat wins and liv
     field.observe(start,[]);
     if (mode==="approach") { assert.equal(field.active,false); continue; }
     if (mode==="contact") kit.burdenPercent=101;
-    field.observe(live,mode==="escort"?[live,{...live,wcid:44,guid:99,x:85}]:[live]);
-    assert.equal(trialContact(m,live),mode==="ready",mode);
+    const scan=[live];
+    c.bot.combat.underAttack=()=>mode==="engaged";
+    if (mode==="escort") scan.push({...live,wcid:44,guid:99,x:85});
+    if (["passing","engaged","close","unknown","mismatch"].includes(mode)) {
+      c.facts.set(5,{name:"Small",level:8,difficulty:"Starter"});
+      scan.push({...live,name:mode==="mismatch"?"Other":"Small",wcid:mode==="unknown"?101:5,
+        guid:99,x:mode==="close"?55:74});
+    }
+    field.observe(live,scan);
+    assert.equal(trialContact(m,live),mode==="ready" || mode==="passing",mode);
+    if (mode==="passing") assert.equal(trialContact(m,scan[1]),false);
+    else if (scan.length>1) assert.equal(events.at(-1).escort.wcid,scan[1].wcid);
   }
 });
 
