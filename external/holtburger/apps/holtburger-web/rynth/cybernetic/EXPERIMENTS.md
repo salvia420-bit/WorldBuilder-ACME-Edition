@@ -1363,3 +1363,12 @@ changes were introduced and the last window predates the guard fix.
   needed for the purchase and change. Preserve the quick search for
   supplies at two remaining slots, own-corpse recovery and in-flight
   transfers. Recheck sales, charges and burden on the next visit.
+* At 07:42:53 a level 31 pilot left a field site after 90 seconds
+  without an award. The last distance to the site centre was 14.7 m.
+  It had selected a Sand Golem at 07:42:13 and immediately turned
+  away from a mixed group. At an arrived peer site, before choosing
+  a scout heading, check for another live, eligible match of that
+  species with full route clearance and at most one lower-level
+  neighbour within 26 m. Preserve the original group margins during
+  the walk. The alternative in the regression test is synthetic.
+  Count actual selections with the decision field `alternatePeer`.

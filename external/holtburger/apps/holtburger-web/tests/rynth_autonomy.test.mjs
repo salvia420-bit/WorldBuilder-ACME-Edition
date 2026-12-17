@@ -500,6 +500,40 @@ test("a verified retaliatory group does not force a diversion on the way to a pe
   assert.equal(newThreat(c,from,group.map(p=>({...p,name:"Unknown"})))?.guid,1);
 });
 
+test("reaching a crowded peer site can uncover an isolated live match along a clear route",()=>{
+  const from={...pose,x:90,y:90};
+  const golem={...from,kind:"creature",guid:1,wcid:11531,name:"Sand Golem",x:134,level:30};
+  const group=Array.from({length:7},(_,i)=>({...golem,guid:i+1,y:87+i,...(i>2&&
+    {wcid:202,name:"Sandstone Golem",level:15})}));
+  const far={...golem,guid:13,x:90,y:152};
+  const first={...group[0],kind:"hunt",distance:44};
+  const other={...far,kind:"hunt",distance:62};
+  const away={...from,kind:"scout",x:42};
+  const c={now:40000,kitUses:25,health:{pressure:.1},
+    memory:{seen:{},prospects:{open:{challenge:true,target:30,arrived:12000,remaining:15}}},
+    stats:{level:31,vitals:{1:{current:154,max:154},3:{current:221,max:221}}},
+    research:{creatureLevels:{11531:30,202:15,89:40}},bot:{combat:{underAttack:()=>false}}};
+  const pick=(live=[...group,far],choice=other)=>saferHeading(c,from,live,[first,away,choice])[0];
+  const alt=pick();
+  assert.equal(alt.alternatePeer,true);
+  assert.equal(alt.guid,far.guid);
+  c.goal=alt;
+  assert.equal(newThreat(c,from,[...group,far]),undefined);
+  const extra={...far,guid:77,y:150};
+  for (const rows of [group,[...group,{...far,name:"Different"}],[...group,far,extra],
+      [...group,far,{...extra,wcid:777}],[...group,far,{...extra,y:132,wcid:89}]])
+    assert.equal(pick(rows).kind,"scout");
+  for (const [o,key,value] of [[c,"kitUses",0],[c.bot.combat,"underAttack",()=>true],
+      [c.memory,"withdrawing",true],[other,"quest","task"],[other,"guid",0],[other,"distance",90],
+      [c.stats.vitals[3],"current",100],[c.memory.prospects.open,"arrived",null],
+      [c.health,"pressure",.3],[c.health,"vitae",{}]]) {
+    const old=o[key];o[key]=value;
+    assert.equal(pick().kind,"scout",key);
+    o[key]=old;
+  }
+  assert.equal(pick([group[0],far]),first);
+});
+
 test("a healthy traveller can pass a known low group outside its awareness but still avoids contact",()=>{
   const from={...pose,x:90,y:90},goal={...from,kind:"scout",x:138,start:1000};
   const c={now:3000,memory:{seen:{},prospects:{open:{challenge:true,target:30,remaining:900}}},

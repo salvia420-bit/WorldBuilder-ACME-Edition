@@ -793,7 +793,7 @@ export function drive(c) {
         journey: g.journey,
         dungeon: g.dungeon, leadsTo: g.leadsTo, routeMetres: g.routeMetres, doorPenalty: g.doorPenalty,
         crowd:g.crowd,
-        turned: c.goal.turned, avoidLevel:g.avoidLevel,
+        turned: c.goal.turned, avoidLevel:g.avoidLevel, alternatePeer:g.alternatePeer,
         steepSkipped: skipped.steep || undefined,
         wallsSkipped: skipped.walls || undefined,
         waterSkipped: skipped.water || undefined,

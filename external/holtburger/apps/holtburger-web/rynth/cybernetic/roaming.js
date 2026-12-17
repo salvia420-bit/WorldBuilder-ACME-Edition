@@ -156,6 +156,28 @@ export function saferHeading(c,pose,live,options) {
   }
   const before=clearance(first);
   if (before >= 48) return options;
+  // A dense group at the field site can contain the closest match on
+  // every scan. Before taking another escape heading, check the other
+  // *live* matches that have already passed terrain and hunt filters.
+  const m=c.memory, run=m.prospects?.open, hp=c.stats.vitals?.[1], st=c.stats.vitals?.[3];
+  if (first.kind==="hunt" && first.guid && run?.challenge && Number.isFinite(run.arrived) && run.arrived<=c.now &&
+      first.level===levels[first.wcid] && first.level>=Math.max(run.target,.8*level) &&
+      first.level<=Math.min(level+2,level*1.2) && first.name && hp?.current>=.9*hp.max &&
+      st?.current>=.6*st.max && c.kitUses>=6 && !c.health?.vitae && c.health?.pressure<=.25 &&
+      !m.assignment && !m.fatigue && !m.withdrawing && !m.pending && !(m.danger?.until>c.now) &&
+      !c.bot.combat.locked && c.bot.combat.underAttack?.()===false) {
+    for (const g of options) {
+      if (!field(g) || g.kind!=="hunt" || !g.guid || g.guid===first.guid || g.wcid!==first.wcid ||
+          g.level!==first.level || g.name!==first.name || !(g.distance<=88) || clearance(g)<48) continue;
+      const target=live.find(p=>p.guid===g.guid && p.kind==="creature" && p.wcid===g.wcid &&
+        p.name===g.name && p.objCellId===g.objCellId && !isEnvCellId(p.objCellId) &&
+        distance(p,g)<1 && distance(pose,p)<=88);
+      if (!target || groups.has(target)) continue;
+      const neighbours=live.filter(p=>p.kind==="creature" && p.guid!==g.guid && distance(p,target)<26);
+      if (neighbours.length>1 || neighbours.some(p=>!(levels[p.wcid]>0 && levels[p.wcid]<.8*level))) continue;
+      return [{...g,alternatePeer:true},...options.filter(o=>o!==g)];
+    }
+  }
   let best=first, score=before;
   for (const g of options) {
     if (!scout(g)) continue;
