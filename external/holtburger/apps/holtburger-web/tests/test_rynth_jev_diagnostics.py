@@ -79,7 +79,9 @@ class DiagnosticsTest(unittest.TestCase):
     def test_review_versions_split_after_selecting_independent_windows(self):
         rows = [sample(0), sample(1, reviewVersion=2), sample(GAP, reviewVersion=2, kitUses=0)]
         rows[-1]["observed"]["risk"] = "loss"
+        rows.append(sample(2*GAP, reviewVersion=3))
         versions = diagnostics.diagnostics(rows)["live"]["byReview"]
+        self.assertEqual(versions["v3"]["scored"], 1)
         self.assertEqual(versions["original"]["scored"], 1)
         self.assertEqual(versions["v2"]["scored"], 1)
         self.assertEqual(versions["v2"]["risk"]["missed"], 1)

@@ -43,7 +43,7 @@ _EVENTS = set(_COUNT_ONLY + """
     hunt-result decision outcome experiment-result issue confirmed unconfirmed development
     development-test development-result item-magic skill-trained loadout trinket health-review
     aura-result aura-plan aura-restore magic-link magic-recall portal-yield shop-quote
-    supply-outcome supply-search retreat retreat-end rest-result stamina-rest fatigue fatigue-end
+    supply-outcome supply-search supply-rest health-hold kit-retry retreat retreat-end rest-result stamina-rest fatigue fatigue-end
     departure-result encounter-review dungeon-review dungeon-phase dungeon-result dungeon-group
     dungeon-recovery dungeon-escape journey-result journey-arrival field-transit-phase field-transit-result
     trophy-pickup trophy-result
@@ -394,6 +394,59 @@ def _trend(samples, end_ms, seconds):
     return result
 
 
+def _field_exposure(samples, end):
+    """Use only contiguous, measured outdoor intervals. Counts do not establish aggression."""
+    groups = defaultdict(Counter)
+    later = None
+    for wall, sample in reversed(samples):
+        at = _number(sample.get("at"))
+        if at is None or end-wall>180000:
+            break
+        if later is None:
+            if end-wall>10000:
+                break
+            later = wall, at, sample
+            continue
+        elapsed = later[0]-wall
+        if not (0<elapsed<=10000 and 0<later[1]-at<=10000):
+            break
+        scan = _obj(sample.get("fieldContext"))
+        fields = ("creatures", "peers", "above120", "within12")
+        if (all(type(scan.get(k)) is int and 0<=scan[k]<=4096 for k in fields) and
+                scan["peers"]+scan["above120"]<=scan["creatures"] and scan["within12"]<=scan["creatures"] and
+                type(scan.get("underAttack")) is bool):
+            # Assign a step to the age of its first observation. Never
+            # spread a missing scan over a portal or reconnect.
+            bucket = next(t for t in (30,90,180) if end-wall<=t*1000)
+            row = groups[bucket]
+            row["observed"] += elapsed
+            row["peakClose"] = max(row["peakClose"],scan["within12"])
+            crowd = scan["within12"]>=4
+            for label, present in (("peerVisible",scan["peers"]),("overLevel",scan["above120"]),
+                                   ("attacked",scan["underAttack"]),("crowded",crowd),
+                                   ("crowdedUnderAttack",crowd and scan["underAttack"]),
+                                   ("withdrawing",scan.get("withdrawing") is True),
+                                   ("supplierWalk",scan.get("supplierWalk") is True)):
+                if present:
+                    row[label] += elapsed
+            before, after = _positive(sample.get("hp")), _number(later[2].get("hp"))
+            if crowd and before and after is not None and 0<=after<before:
+                row["hpLostInCrowd"] += before-after
+        later=wall,at,sample
+    windows = []
+    for start, stop in ((180, 90), (90, 30), (30, 0)):
+        if start not in groups:
+            continue
+        window = {"fromAgeSec": start, "toAgeSec": stop}
+        for key, value in groups[start].items():
+            if key in ("peakClose", "hpLostInCrowd"):
+                window[key] = value
+            else:
+                window[key+"Sec"] = round(value/1000, 2)
+        windows.append(window)
+    return windows
+
+
 def _encounter(count, context, gain, hero, enemy):
     count["directAwards"] += 1
     count[context] += 1
@@ -474,7 +527,7 @@ def _detail(kind, e):
     if kind == "contract-completed":
         return _select(e, "gain")
     if kind == "field-release":
-        return _select(e, "elapsedMs damage hp stamina level hits", "kitless",
+        return _select(e, "elapsedMs damage hp stamina level hits", "kitless early crowd exhausted peer",
                        state="OPEN RETREAT APPROACH Combat") or None
     if kind in ("journey-arrival", "journey-rest", "journey-resume"):
         return _select(e, "duration remaining restMs")
@@ -484,7 +537,13 @@ def _detail(kind, e):
         return _select(e, "near known rate baseline level", "keep")
     if kind in ("retreat", "retreat-end", "retreat-stall", "repeated-pull", "fatigue", "fatigue-end"):
         return _select(e, "hp max stamina fraction elapsedMs target change lost metres",
-                       "early repeated rapid stressed", reason=_REASONS)
+                       "early repeated rapid stressed crowd depleted enRoute pair afterFatigue", reason=_REASONS)
+    if kind == "health-hold":
+        return _select(e, "hp max kitUses elapsedMs", "parked")
+    if kind == "kit-retry":
+        return _select(e, "hp stamina")
+    if kind == "supply-rest":
+        return _select(e, "hp target rate duration", "continuing")
     if kind in ("rest-result", "stamina-rest"):
         return _select(e, "elapsedMs change verifiedMs", "inputMeasured measured",
                        requested="sitting lying standing", outcome=_OUTCOMES)
@@ -554,7 +613,7 @@ def _bounded(state, maximum):
                 "populations", "dungeonTrips", "fieldTrips", "previous", "outcomes", "actions",
                 "development", "gear", "trinket", "itemMagic", "encounterReview", "dungeonReview",
                 "events", "pack", "field", "dungeon", "unclassified", "seconds", "latestRescue",
-                "latestPortalYield", "health", "latestLock", "latestGate", "approach", "seenWithin48m",
+                "latestPortalYield", "health", "latestLock", "latestGate", "approach", "fieldExposure", "seenWithin48m",
                 "latestEncounter", "latestDecision", "latestPlan", "lastDungeon", "support", "recentVitals",
                 "startLevel", "endLevel", "startKitUses", "endKitUses", "maxDrop", "unspent", "action",
                 "nearPerPlayedMinute", "nearPercent", "lastXpAgeSec", "minHp", "minStamina"):
@@ -604,7 +663,7 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
     sample_wall = pending = latest_sample = plan = None
     center = None
     approach = deque(maxlen=128)
-    recent = deque(maxlen=128)
+    recent = deque(maxlen=240)
     last_clock = _number(sample.get("at"))
 
     for order, (wall, kind, e) in enumerate(rows):
@@ -647,9 +706,9 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
             last_clock = at
             if now:
                 latest_sample = (wall, e)
-                if end_ms-wall<=60000:
+                if end_ms-wall<=180000:
                     recent.append((wall,e))
-                    if plan and plan["event"] == "journey" and plan["status"] == "planned":
+                    if end_ms-wall<=60000 and plan and plan["event"] == "journey" and plan["status"] == "planned":
                         remaining = _remaining(center, e)
                         if remaining is None or not 0 < dt <= 10000 or (approach and
                                 not 0 < wall - approach[-1][0] <= 10000):
@@ -731,7 +790,7 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
         if kind in _COUNT_ONLY or kind in ("retreat", "fatigue", "supply-search", "respawn",
                 "dungeon-refusal", "dungeon-contact", "dungeon-gate", "dungeon-group", "dungeon-escape",
                 "journey", "journey-arrival", "dungeon-plan", "field-transit-plan", "disconnect",
-                "trophy-pickup", "trophy-result"):
+                "trophy-pickup", "trophy-result", "supply-rest", "health-hold", "kit-retry"):
             events[kind] += 1
 
         if kind == "health-review":
@@ -877,6 +936,8 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
                    "underAttack withdrawing resting supplierWalk")
     if seen and sample_wall is not None:
         state["seenWithin48m"] = seen
+    if exposure := _field_exposure(recent,end_ms):
+        state["fieldExposure"] = exposure
     if (approach and plan and plan["status"] == "planned" and approach[-1][0] == wall
             and end_ms-wall <= 10000):
         state["approach"] = {"remainingMetres": approach[-1][1]}
@@ -957,6 +1018,8 @@ def change_signature(state):
     if seen := state.get("seenWithin48m"):
         material["contact"] = _select(seen, flags="underAttack withdrawing supplierWalk")
         material["contact"]["above120"] = bool(seen.get("above120"))
+        material["contact"]["peers"] = bool(seen.get("peers"))
+        material["contact"]["crowd"] = seen.get("within12",0)>=4
     health = state.get("health", {})
     material["vitae"] = _obj(health.get("vitae")).get("multiplier")
     material["pressure"] = health.get("pressure", 0) >= .75
@@ -967,5 +1030,6 @@ def change_signature(state):
         "door-blocked", "door-crossed", "mode-refused", "transferMissed", "dungeon-no-path",
         "missedEntries", "retreat", "kitFailures", "upgrades", "aurasActive", "confirmed/train",
         "field-rescue", "field-release", "interior-contact", "interior-reserve", "journey-contract",
-        "surface-exit", "surfaceArrivals", "contract-wait", "contract-completed", "contract-accepted")}
+        "surface-exit", "surfaceArrivals", "contract-wait", "contract-completed", "contract-accepted",
+        "supply-rest", "health-hold", "kit-retry")}
     return hashlib.sha256(json.dumps(material, sort_keys=True, allow_nan=False).encode()).hexdigest()[:24]

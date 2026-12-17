@@ -238,6 +238,42 @@ class EvidenceTest(unittest.TestCase):
         self.assertNotIn("previous", view)
         self.assertEqual(view["kitUses"], 0)
 
+    def test_crowd_contact_is_measured_independently_of_peer_wins(self):
+        scan = dict(creatures=6, peers=2, above120=0, within12=5, underAttack=True, raw="private")
+        self.sample(71000, fieldContext=scan)
+        self.sample(61000, fieldContext=scan)
+        self.sample(15000, fieldContext=scan)
+        self.add(14000, "supply-rest", supplier="private", target=81, hp=65, duration=210000)
+        self.add(13000, "health-hold", hp=30, parked=True, key="private")
+        self.sample(10000, hp=55, fieldContext=scan)
+        cut = self.sample(5000, hp=45, fieldContext={**scan,"within12":3})
+        self.add(3000, "health-hold", hp=45, parked=False, elapsedMs=10000)
+        self.sample(1000, hp=48, fieldContext={**scan,"peers":0,"within12":1})
+        state = self.state(through_seq=cut)
+        self.assertEqual(state["near"], 0)
+        self.assertEqual(state["events"]["health-hold"], 1)
+        self.assertNotIn("private",json.dumps(state))
+        row, = state["fieldExposure"]
+        self.assertEqual(row["crowdedUnderAttackSec"],10)
+        self.assertEqual(row["peerVisibleSec"],10)
+        self.assertEqual(row["hpLostInCrowd"],35)
+        later = self.state()
+        self.assertEqual(later["fieldExposure"][0]["observedSec"],14)
+        self.assertNotEqual(change_signature(state),change_signature(later))
+        self.assertEqual(later["events"]["health-hold"],2)
+        self.add(500,"arrival")
+        self.sample(0,fieldContext=scan)
+        self.assertNotIn("fieldExposure",self.state())
+
+    def test_new_peer_or_close_group_is_a_distinct_review_but_extra_weak_sightings_are_not(self):
+        scan = dict(creatures=6, peers=0, above120=0, within12=2, underAttack=False)
+        def signature(**fields):
+            return change_signature({"seenWithin48m":{**scan,**fields}})
+        self.assertNotEqual(signature(), signature(peers=1))
+        self.assertNotEqual(signature(), signature(within12=4))
+        self.assertEqual(signature(), signature(creatures=7,within12=3))
+        self.assertEqual(signature(peers=1), signature(peers=2))
+
     def test_completed_field_on_site_measurements_are_not_approach_xp(self):
         self.sample(20000)
         self.add(10000, "journey", source="personal", target=18, level=20, samples=4, challenge=True)

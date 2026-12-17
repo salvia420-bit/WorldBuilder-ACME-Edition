@@ -46,7 +46,9 @@ QUESTIONS = {
                    "disjoint intervals with similar supplies and HP, across participating characters. "
                    "Adjust for nearby peers, stamina, recent awards and remaining travel. "
                    "latestPlan.metres is the original distance. approach.closedMetres is net progress "
-                   "toward the site over observedSec. Arrival alone earns nothing. Larger ages are older.",
+                   "toward the site over observedSec. Arrival alone earns nothing. Larger ages are older. "
+                   "fieldExposure measures outdoor sample intervals by starting age. Sustained peerVisibleSec "
+                   "is stronger evidence than one glimpse. A sighting never counts as a win.",
                    success="At least one positive direct combat award against a creature at 80–120% of the adventurer's level.",
                    miss="No such award, including an idle interval, recovery, or only weaker kills."),
     "risk": choice("For the next 180 seconds with the current behaviour, predict a drop below 35% HP or death. "
@@ -54,7 +56,9 @@ QUESTIONS = {
                    "seenWithin48m for stronger creatures or crowds, current attack, route exposure, "
                    "stamina, kit depletion and time to withdraw. Use hpPercentAtUse and actual healing "
                    "receipts. Low HP and depleted stamina can turn a spent charge into little or no healing. "
-                   "recentVitals windows overlap and show net changes between samples. Older losses "
+                   "recentVitals windows overlap and show net changes between samples. In fieldExposure, "
+                   "crowded means at least four creatures within 12 metres. Check crowdedUnderAttackSec, "
+                   "hpLostInCrowd, health-hold, stamina loss and whether withdrawal gained distance. Older losses "
                    "alone do not count. Estimate whether there is enough HP to survive the next pull or recall.",
                    loss="Death or any HP observation strictly below 35% of maximum.",
                    safe="Survives and all observed HP stays at or above 35% of maximum."),
@@ -274,7 +278,7 @@ class Stream:
                  'field-transit-plan','field-transit-result','encounter-review','dungeon-plan','dungeon-phase',
                  'dungeon-review','dungeon-result','door-blocked','door-crossed','field-rescue','health-review',
                  'stamina-rest','mode-refused','field-lock','field-release','aura-result',
-                 'supply-outcome','kit-exhausted','retreat','journey-arrival')
+                 'supply-outcome','kit-exhausted','retreat','journey-arrival','supply-rest','health-hold','kit-retry')
                  ORDER BY seq DESC LIMIT 1""").fetchone()
             if not mark or self.checked.get(name)==mark[0]:
                 return
@@ -317,7 +321,7 @@ class Stream:
                                        (pilot_id(name),sig)).fetchone():
                         continue
                     state=evidence.decision_view(state)
-                    state["reviewVersion"]=2
+                    state["reviewVersion"]=3
                     if source=="live" and (prior:=self.reference(names,at,state)):
                         state["past180s"]=prior
                     body,digest=jev.payload(state,QUESTIONS)
