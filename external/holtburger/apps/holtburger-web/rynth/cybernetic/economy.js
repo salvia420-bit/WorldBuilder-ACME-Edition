@@ -502,6 +502,11 @@ function sparesForSpace(items, memory, room) {
   return full ? [...main, ...spares.filter(i => i.containerId)] : main;
 }
 
+// ACE MaxStructure (property 91) for healing kits. A looted Adept
+// kit occupies one of the twelve slots even with 25 uses remaining.
+const kitCapacity=new Map([[628,20],[629,25],[630,30],[631,35],[632,40],
+  [9229,50],[13233,20],[22449,100],[43479,30]]);
+
 // One Handy kit takes one slot, weighs 50 BU and starts with 20 uses.
 // Never count the remaining uses as whole kits. Keep room for elixirs,
 // change, wand swaps and the first set of reagents.
@@ -509,8 +514,9 @@ function townKits(host,m,items,room,kit,cost,coins,uses,guid) {
   const held=items.filter(healingKit);
   if (!(kit?.wcid===628 && kit.name==="Handy Healing Kit" && kit.stackSize===1 &&
         kit.value===10 && !kit.packSlot && cost>0 && cost<=20 && held.length<kitTarget &&
-        Number.isInteger(uses) && uses>=held.length && uses<=20*held.length &&
-        held.every(i=>i.wcid===628 && i.stackSize===1) && !m.fatigue && !m.withdrawing &&
+        Number.isInteger(uses) && uses>=held.length &&
+        held.every(i=>kitCapacity.has(i.wcid) && i.stackSize===1) &&
+        uses<=held.reduce((n,i)=>n+kitCapacity.get(i.wcid),0) && !m.fatigue && !m.withdrawing &&
         !host.TryGetObjectDataIdProperty?.(guid,57))) return;
   const strength=host.TryGetPlayerStats?.()?.attributes?.[1], load=host.TryGetBurden?.();
   if (!(strength?.base>0 && strength.current>0 && load>0)) return;
@@ -520,7 +526,7 @@ function townKits(host,m,items,room,kit,cost,coins,uses,guid) {
     const quoted=cost*amount;
     const projected=((load+.5)*strength.current+100*amount*50/150)/Math.min(strength.current,strength.base);
     if (projected<=98 && coins-quoted>=100)
-      return {kind:"buy",guid,item:kit.itemGuid,wcid:628,amount,before:held.length,coins,quoted,
+      return {kind:"buy",guid,item:kit.itemGuid,wcid:628,amount,before:count(items,628),coins,quoted,
         reserveKit:true,projected:Math.ceil(projected)};
   }
 }

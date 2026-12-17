@@ -166,6 +166,24 @@ test("finish an interrupted multi-vendor sale at a proven pawn shop in another t
   assert.equal(townCounters(c,landing,items,[]),undefined);
 });
 
+test("looted higher quality kits count toward twelve while the receipt counts only Handy kits",()=>{
+  const {c,items,add,order,cash}=healer();
+  add(629,"Adept Healing Kit",128,{value:50});
+  c.kitUses=45;
+  const buy={...order(),sent:true};
+  assert.equal(buy.before,1);
+  assert.equal(buy.amount,10);
+  c.kitUses=46;
+  assert.equal(order(),null);
+  cash.stackSize-=buy.quoted;
+  for(let k=0;k<9;k++)add(628,"Handy Healing Kit",128,{value:10});
+  assert.equal(confirmed(buy,{items}),false);
+  add(628,"Handy Healing Kit",128,{value:10});
+  assert.ok(confirmed(buy,{items}));
+  c.kitUses=240;
+  assert.equal(order(),null);
+});
+
 test("kit purchases respect main and reagent slots, price, finite stock and unbuffed burden",()=>{
   const {h,stats,vendor,cash,order}=healer();
   vendor.items[0].supply=2;
