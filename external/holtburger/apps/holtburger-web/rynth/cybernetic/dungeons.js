@@ -136,15 +136,25 @@ export function supplyTown(c,pose,live,admits) {
   const {memory:m,research,stats,now,health}=c;
   const network=research.dungeons?.network, pack=c.pack(), home=m.returnPoint;
   const hp=stats.vitals[1], history=m.dungeons;
+  // A death can reduce Strength enough to close every normal transfer.
+  // Only a return to a recently paid, outdoor buyer and kit seller is
+  // eligible at this load. Never relax the burden limits for hunting.
+  const loaded=pack?.burdenPercent>=150;
+  if (loaded && !(pack.burdenPercent<165 && !m.burdenHold && pack.pyreals>=200 &&
+      pack.spares>=2 && hp.current>=.95*hp.max && hp.max>=.9*health?.expected &&
+      staminaFraction(stats)>=.8 && health.deficit<=2 && now-m.metrics?.lastXpMs>=180000 &&
+      (c.bot?.host?.nearbyRangeM>=48 || c.bot?.host?.nearbyRangeM===0) && Array.isArray(live) &&
+      !live.some(p=>p.kind==="creature" && distance(pose,p)<=48))) return;
   if (!network || stats.level<10 || !c.bot?.host?.RecallToLifestone ||
       !outside(pose) || !outside(home) || m.resupply?.until>now ||
       history?.transferAfter>now || history?.networkAfter>now || m.cooldown.recall>now ||
       !(pack?.kits===0 && pack.kitUses===0 && pack.mainFree>=2 && pack.free>=2 &&
-        pack.burdenPercent<150 && (pack.pyreals>=100 || pack.pyreals>=25 && pack.spares>=2) &&
+        (loaded || pack.burdenPercent<150) && (pack.pyreals>=100 || pack.pyreals>=25 && pack.spares>=2) &&
         hp.current>=.78*hp.max && staminaFraction(stats)>=.5 && health?.deficit<=3 &&
-        health.pressure<=.4) || !clearForRecall(c,pose,live)) return;
+        health.pressure<=(loaded ? .5:.4)) || !clearForRecall(c,pose,live)) return;
   const failed=Object.values(m.markets || {}).some(v=>v.blocked && v.quote?.kitCost>0 &&
     v.failedAt<=now && now-v.failedAt<=7200000);
+  if (loaded && !failed) return;
   const access=!failed && pack.pyreals>=200 && hp.current>=.9*hp.max && staminaFraction(stats)>=.65 &&
     missedShops(m,now,pose,live);
   if (!access && !(failed && encounterReview(c)?.low)) return;
@@ -168,6 +178,9 @@ export function supplyTown(c,pose,live,admits) {
     for (const p of town.shops || []) {
       const site=m.markets?.[p.supplierKey];
       const metres=distance({...p,z:0},town.landing);
+      if (loaded && !(metres<=420 && p.samples>=3 && site?.blocked===0 && site.kitPaid>0 &&
+          site.kitPaid===site.quote?.kitCost && site.kitPaid<=pack.pyreals-50 &&
+          [site.bought,site.sold,site.quote.at].every(t=>t>=0 && t<=now && now-t<21600000))) continue;
       if (p.samples<(access ? 3:2) || !outside(p) || !p.supplierKey || !(metres<=460) ||
           (site?.blocked && !retrySupplier(m,p,pack.pyreals)) ||
           m.cooldown[p.supplierKey]>now || m.noKits?.[p.wcid]?.at>=now-3600000 ||
@@ -175,7 +188,8 @@ export function supplyTown(c,pose,live,admits) {
             worldXY(p.objCellId,p.x,p.y),approachHazards(c,town.grounds,live))) continue;
       if (!best || metres<best.plan.metres)
         best={lb:network.lb,gate:via,town,home:recall ? {...home}:undefined,
-          plan:{supplier:p.supplierKey,viaTown:town.name,metres,samples:p.samples,reserveUses:0}};
+          plan:{supplier:p.supplierKey,viaTown:town.name,metres,samples:p.samples,reserveUses:0,
+            ...(loaded && {supplyBurden:pack.burdenPercent})}};
     }
   }
   return best;
@@ -384,7 +398,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
   const wait = hold => ({ hold, options: [] });
   if (level < m.level || !(level > 1)) return wait("level");
   if (!(hp?.max > 0 && hp.current >= .78 * hp.max)) return wait("health");
-  if (pack?.burdenPercent >= 160 || m.burdenHold) return wait("burden");
+  if (m.burdenHold) return wait("burden");
   if (inHub ? (!isEnvCellId(pose?.objCellId) || pose.objCellId >>> 16 !== hub?.lb) : !outside(pose))
     return wait("location");
   const viaHub = inHub || gemIn(items,hub) && level >= hub.min && !(m.cooldown["hub-gem"] > c.now) &&
@@ -397,6 +411,10 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
       e.predicate === "admission" && same(p,e) && !allowed(e.value,level));
   };
   const empty = pack?.kits === 0 || pack?.kitUses === 0;
+  if (pack?.burdenPercent>=160) {
+    const transfer=empty && !inHub && !afterRest && supplyTown(c,pose,live,admits);
+    return transfer ? {options:[],transfer} : wait("burden");
+  }
   const lastCharge = pack?.kitUses === 1;
   const stress = Math.max(health?.pressure || 0, Math.min(1,(health?.deficit || 0) / 8),
     health?.vitae ? Math.min(1,6 * (1-health.vitae.multiplier)) : 0,
@@ -937,7 +955,7 @@ export function dungeonStudy(c,field) {
         outdoor:transfer.plan,level:c.stats.level,baseline:prep?.baseline ?? baseline,
         prepMs:prep ? c.now-prep.start : undefined};
       emit("field-transit-plan",{lb:site.lb,wcid:run.gate.wcid,level:run.level,
-        supplier:run.outdoor.supplier,trophy:run.outdoor.trophy,
+        supplier:run.outdoor.supplier,supplyBurden:run.outdoor.supplyBurden,trophy:run.outdoor.trophy,
         target:run.outdoor.target,creature:run.outdoor.wcid,metres:run.outdoor.metres,
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
         prepMs:run.prepMs,dungeon:run.outdoor.dungeon,destination:run.outdoor.destination,

@@ -1029,6 +1029,35 @@ test("two independently observed Town Network transfers can start a surface jour
     const x=make();change(x);assert.ok(!x.d.consider(pose,[]));
   }
   const far={...pose,objCellId:0x4b220001};
+  // A death left this traveller at 161% with no kit. Evidence for
+  // a normal hunting visit cannot relax the load limit.
+  for (const mode of ["paid","missing-sale","stale","expensive","changed","blocked","no-market","not-empty",
+      "unwell","tired","low","last-slot","busy","hazard","unclear","stressed","no-return","hold","heavy"]) {
+    const {c,m,town,d,events}=make();
+    const key="shop:22:961,272";
+    town.shops=[{...landing,wcid:22,name:"Shopkeeper",kind:"vendor",via:"placed",supplierKey:key,samples:5}];
+    town.grounds=[];
+    m.metrics.lastXpMs=c.now-(mode==="busy"?10000:300000);
+    m.markets={old:{blocked:mode==="no-market"?0:3,failedAt:c.now-150000,quote:{kitCost:16}},
+      [key]:{blocked:mode==="blocked"?1:0,kitPaid:mode==="changed"?18:17,
+        bought:c.now-600000,sold:mode==="missing-sale"?undefined:c.now-601000,
+        quote:{kitCost:mode==="expensive"?900:17,at:mode==="stale"?c.now-21600001:c.now-600500}}};
+    if(mode==="expensive")m.markets[key].kitPaid=900;
+    m.burdenHold=mode==="hold";
+    c.health={expected:118,deficit:1,pressure:mode==="stressed"?.51:.48,vitae:{multiplier:.95}};
+    c.stats.vitals[1].current=mode==="unwell"?105:112;
+    c.stats.vitals[3].current=mode==="tired"?123:165;
+    c.bot.combat.underAttack=()=>false;
+    c.bot.host.nearbyRangeM=mode==="unclear"?30:60;
+    if(mode==="no-return") delete m.returnPoint;
+    c.pack=()=>({kits:0,kitUses:mode==="not-empty"?1:0,mainFree:mode==="last-slot"?1:2,free:7,
+      burdenPercent:mode==="heavy"?165:161,pyreals:mode==="low"?199:250,spares:4});
+    d.consider(far,[],mode==="hazard"?[{...far,x:far.x+42,kind:"creature"}]:[]);
+    const planned=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(planned?.supplier,mode==="paid"?key:undefined,mode);
+    if(planned) assert.equal(planned.supplyBurden,161);
+    assert.ok(!events.some(e=>e.type==="dungeon-plan"));
+  }
   // Failed purchases can justify a visit. Never infer the local
   // stock or a kit price from an inaccessible door or a job title.
   for(const mode of ["walk","long","far","hazard","tired","one","stale","vendor","no-healer",

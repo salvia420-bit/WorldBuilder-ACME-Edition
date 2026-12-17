@@ -1372,3 +1372,14 @@ changes were introduced and the last window predates the guard fix.
   neighbour within 26 m. Preserve the original group margins during
   the walk. The alternative in the regression test is synthetic.
   Count actual selections with the decision field `alternatePeer`.
+* The same level 22 pilot recovered its health after death, but the
+  5% vitae penalty left it at 161% burden and the local merchant's
+  door still blocked passage. After three minutes without XP,
+  a healthy, rested pilot below 165% can consider a supply trip to an
+  outdoor stall where it recently both sold loot and paid for a kit.
+  Require evidence of an inaccessible supplier, weak encounters, the
+  same affordable quote and a clear approach. At 07:52:32 UTC this
+  pilot selected Sanamar on its own, arrived via the Town Network at
+  07:53:23, walked 400 m and paid 17 pyreals for 20 charges at
+  07:54:43. A second purchase brought it to 40 charges. Its HP
+  remained at 119. No hunting limit changed.
