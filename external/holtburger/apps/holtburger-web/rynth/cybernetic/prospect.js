@@ -4,6 +4,7 @@ import { worldXY } from "../nav_frame.js";
 import { staminaFraction } from "./provision.js";
 import { poorAward } from "./yields.js";
 import { recordHunt } from "./recall_magic.js";
+import { routeExposure } from "./landscape.js";
 import { awareness, exposure, weakContacts } from "./awareness.js";
 
 const xy = p => worldXY(p.objCellId, p.x, p.y);
@@ -613,7 +614,8 @@ export function townTrial(c,landing,review,grounds) {
     // Prefer an equally accessible open field over a pair at a crowded
     // interior. Require extra charges for that approach. These placements
     // are separate from the actual pair on the surface.
-    const allowance=inside ? 12:8, score=3.5-metres/1200-(inside ? .3:0);
+    const exposure=routeExposure(c.research.landscape,here,center,level);
+    const allowance=inside ? 12:8, score=3.5-metres/1200-(inside ? .3:0)-(exposure?.penalty ?? 0);
     if (c.pack().kitUses<allowance || !(metres>=90 && metres<=1200) || best && best.score>=score ||
         s.cooldowns.some(q=>q.until>now && gap(q.center,center)<(q.radius ?? 192))) continue;
     const nearby=grounds.filter(q=>gap(xy(q),center)<=64);
@@ -639,7 +641,7 @@ export function townTrial(c,landing,review,grounds) {
     const rate=s.receipts.filter(r=>now-r.at<=windowMs).reduce((sum,r)=>sum+r.gain,0)*60000/windowMs;
     best={key:center.map(x=>Math.floor(x/144)).join(","),center,metres,wcid:p.wcid,target:p.level,
       source:"atlas",samples:pair.filter(q=>q.via==="placed").length,typical,rate,mean:0,
-      challenge:true,level,fromLevel:mean,score,reserveUses:Math.max(allowance,sameTier?10:8),
+      challenge:true,level,fromLevel:mean,score,exposure,reserveUses:Math.max(allowance,sameTier?10:8),
       trial:{family,base:(base||sameTier).wcid,receipts:base?m.yields[base.wcid].n:sameTier.n,
         sameTier:!!sameTier,indoorResidents:inside?.n,
         residents:pair.map(q=>({wcid:q.wcid,name:q.name,via:q.via}))}};
@@ -860,12 +862,14 @@ export function challengePlan(c,pose,review,remote,town) {
     // a closer approach, or direct evidence that this tier is there.
     if (lone && mix.total>=6 && mix.matches*3<mix.total && outcomesHere?.total>=6 &&
         outcomesHere.peers===0) continue;
-    const score = mix.adjustment + (outcomesHere?.adjustment ?? 0) - (lone || outlier ? .65 : 0) +
+    const exposure=routeExposure(r.landscape,here,p.center,level);
+    const score = mix.adjustment + (outcomesHere?.adjustment ?? 0) - (lone || outlier ? .65 : 0) -
+      (exposure?.penalty ?? 0) +
       cluster + 3*(p.target>=.8*level) + 2*p.target/level + Math.min(p.samples,6)*.15 +
       (p.known ? .4 : 0) + Math.min(1,gain/typical/3) - p.metres/1200;
     const peer=p.target>=.8*level;
     if (!best || (peer===(best.target>=.8*level) ? score>best.score : peer))
-      best = {...p,score,mix,outcomes:outcomesHere,outlier:outlier || undefined,
+      best = {...p,score,mix,exposure,outcomes:outcomesHere,outlier:outlier || undefined,
         residents:remote && cluster ? placed.filter(q=>q.wcid===p.wcid).length : undefined,
         placed:placed.length || undefined,typical,rate,mean:gain,challenge:true,fromLevel:mean,level,short:short || undefined};
   }

@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectEvidence, relationships } from "../rynth/cybernetic/knowledge.mjs";
+import { landscape, routeExposure } from "../rynth/cybernetic/landscape.js";
 import { missions, solve } from "../rynth/cybernetic/planning.js";
 import { freshMemory, observe as observeMemory } from "../rynth/cybernetic/memory.js";
 import { awareness, exposure, weakContacts, passCamp, passiveLevels, watchApproach, newApproach } from "../rynth/cybernetic/awareness.js";
@@ -1286,6 +1287,43 @@ test("fatigue far from a peer site warrants one fresh approach and records the c
     assert.notDeepEqual(end.stopped,run.center);
     assert.equal(s.losses.length,0);
   }
+});
+
+test("regional draws preserve unknown mass and count each clamped cell on a route once",()=>{
+  const table=[
+    "generator 101 1 0.25 1 1 2 10", "generator 101 2 1.25 1 1 2 10",
+    "generator 101 3 1.75 1 1 2 1", "generator 101 4 2 1 1 2 10",
+    "generator 102 2 1 1 1 2 10", "generator 102 1 0.5 1 1 2 10",
+    "point 0 8 0 101", "point 256 2 0 102", "point 256 3 5 101","end"
+  ].join("\n").replaceAll(" ","\t");
+  const map=landscape(table,{1:24,2:50,3:90});
+  const scan=(x,y,level=20)=>routeExposure(map,x,y,level);
+  assert.deepEqual(scan([111.5,.5],[111.5,.5]),{rolls:1,high:.5,peer:.125,unknown:.375,penalty:0});
+  assert.equal(scan([111,.5],[111,.5]),undefined);
+  assert.deepEqual(scan([300,.5],[0,.5]),{rolls:2,high:.5,peer:.125,unknown:1.375,penalty:0});
+  assert.deepEqual(scan([0,.5],[300,.5],45),{rolls:2,high:0,peer:.5,unknown:1.375,penalty:0});
+  assert.throws(()=>landscape(table.replace("end",""),{}),/invalid ACE/);
+  assert.throws(()=>landscape(table.replace("0\t8","0\t9"),{}),/invalid ACE/);
+});
+
+test("a dangerous outdoor route loses to a peer alternative but creates no sites or vetoes",()=>{
+  const {c}=rangeFixture();
+  c.stats.level=25;
+  c.health={pressure:.1,deficit:0};
+  c.pack=()=>({kits:1,kitUses:12});
+  const levels={8:8,77:25,78:25,79:60};
+  c.research={creatureLevels:levels};
+  const pair=(wcid,dx)=>[0,12].map(u=>({...pose,x:pose.x+dx+u,wcid,level:25,via:"placed"}));
+  const east=pair(77,620),west=pair(78,-720);
+  const choose=sites=>challengePlan(c,pose,encounterReview(c),sites,{});
+  assert.equal(choose([...east,...west]).wcid,77);
+  c.research.landscape=landscape(["generator 101 79 1 1 1 2 10",
+    ...[0,1,2,3,4,5,6,7].map(i=>"point "+0xaccd+" "+i+" 1 101"),"end"]
+    .join("\n").replaceAll(" ","\t"),levels);
+  assert.equal(choose([...east,...west]).wcid,78);
+  assert.equal(choose(east).wcid,77);
+  assert.equal(choose(east).exposure.penalty,2.5);
+  assert.equal(choose([]),undefined);
 });
 
 test("a town can sample a proven melee tier with no nearby third creature", () => {

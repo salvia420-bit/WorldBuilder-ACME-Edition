@@ -51,8 +51,8 @@ npm run campaign -- start field-one --town Holtburg --academy exit --minutes 10
 Each new ID creates a private directory and a dedicated account with a random
 password. The runner uses the regular creation wizard's Aluvian Soldier template.
 It only selects the expected character on a one-character account. Keep the
-whole directory private, especially `login.json`. The bot never reads ACE
-databases. Use `inspect` or `pause` in a second shell.
+whole directory private, especially `login.json`. The bot never connects to
+ACE databases. Use `inspect` or `pause` in a second shell.
 
 ```bash
 npm run campaign -- inspect field-one
@@ -60,6 +60,24 @@ npm run campaign -- report field-one
 npm run campaign -- pause field-one
 npm run campaign -- resume field-one --minutes 120
 ```
+
+For a private ACE world you administer, you can also export the outdoor
+generator tables once. This optional local input takes effect on the next
+autonomous start or resume. Run the read-only query against the matching
+world database and refresh it if the world's encounter tables change.
+
+```bash
+umask 077
+mariadb --batch --skip-column-names ace_world < rynth/cybernetic/encounters.sql \
+  > "$DERETH_HOME/encounters.tsv.tmp" &&
+  mv "$DERETH_HOME/encounters.tsv.tmp" "$DERETH_HOME/encounters.tsv"
+```
+
+The campaign looks up creature levels in ACC and estimates the chance of
+meeting stronger opponents along a walk. Only the ranking of alternatives
+changes. An encounter roll cannot create a known target or a blocked road.
+Keep this export beside `world.sqlite` and out of version control. Remove
+`encounters.tsv` to use the ordinary atlas and campaign evidence alone.
 
 Single runs budget wall time including boot. A resume adds another session
 to the same character with its saved settings. The CLI uses the current code

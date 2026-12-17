@@ -3,6 +3,7 @@
 // a shortcut nor a successful UseDone is an entry receipt.
 import { isEnvCellId, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { distance } from "./trail.js";
+import { routeExposure } from "./landscape.js";
 import { healer, retrySupplier } from "./economy.js";
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
@@ -322,12 +323,17 @@ function connectedSite(c,landing,grounds,destination,live) {
 
 function connectionPlan(c,landing,review,grounds,town,dungeonOnly=false) {
   const surface=dungeonOnly ? undefined : challengePlan(c,landing,review,grounds,town);
-  if (surface?.target>=.8*c.stats.level) return surface;
+  const peer=surface?.target>=.8*c.stats.level;
+  if (peer && !surface.exposure?.penalty) return surface;
   const site=connectedSite(c,landing,grounds);
   if (!site) return surface;
   const metres=distance(landing,site.gate);
+  const exposure=routeExposure(c.research.landscape,worldXY(landing.objCellId,landing.x,landing.y),
+    worldXY(site.gate.objCellId,site.gate.x,site.gate.y),c.stats.level);
+  const score=3+site.score-metres/1200-(exposure?.penalty ?? 0);
+  if (peer && score<=surface.score) return surface;
   return {dungeon:site.lb,destination:site.name,target:site.peak,samples:site.n,nearShare:site.nearShare,
-    metres,score:3+site.score-metres/1200,reserveUses:8};
+    metres,score,exposure,reserveUses:8};
 }
 
 // A completed shop transfer holds ordinary network travel for twenty

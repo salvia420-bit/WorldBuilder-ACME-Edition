@@ -15,6 +15,7 @@ import { formatTrials, trialEvidence } from "./evidence.mjs";
 import { evaluate, switchbacks } from "./evaluate.mjs";
 import { openViewer, browserOptions } from "./watch.mjs";
 import { collectEvidence, worldModel } from "./knowledge.mjs";
+import { landscape } from "./landscape.js";
 import { lookupVitals, lookupGrounds, lookupSuppliers } from "./guide.mjs";
 import { expeditionNames, itinerary, localWork } from "./itinerary.mjs";
 
@@ -167,6 +168,9 @@ async function run(store) {
   const exitRefs = exitClaim && /skip the tutorial/i.test(JSON.parse(exitClaim.value))
     ? JSON.parse(exitClaim.refs) : null;
   const research = autonomous ? worldModel(atlas, collectEvidence(root, atlas, store.config.id)).rules : null;
+  const encounters=join(root,"encounters.tsv");
+  if (research && existsSync(encounters))
+    research.landscape=landscape(readFileSync(encounters,"utf8"),research.creatureLevels);
   const login = store.claim();
   let stopping = false;
   const stop = () => { stopping = true; };
@@ -188,7 +192,7 @@ async function run(store) {
     const learningStart = store.memory?.elapsed || 0;
     store.log("run", { ...revision(), duration, budget: series ? "played" : "wall", learning, learningStart, outfit, autonomous: !!autonomous,
       knowledge: research && { offers: research.offers.length, contracts: research.contracts.length,
-        observations: research.evidence.length, grounds: research.grounds.length,
+        observations: research.evidence.length, grounds: research.grounds.length, encounters: research.landscape?.points,
         dungeons: research.dungeons?.sites.length, vitalCosts: research.vitals?.costs.length },
       expedition: expedition?.id, townTasks: !!townTasks,
       render, protocol: !!values.protocol, checkpointMinutes, watch: !!viewer, config: store.config, sources: atlas?.prepare("SELECT * FROM source").all() });

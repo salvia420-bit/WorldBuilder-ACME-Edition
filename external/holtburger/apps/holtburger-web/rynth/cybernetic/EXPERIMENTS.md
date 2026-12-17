@@ -1844,3 +1844,36 @@ time before lock and count within 26 m and four metres elevation.
 Include the target in the count and record the initial group only
 when the target was present then. Keep IDs and positions out of
 this summary. This observation alone changes no routing decisions.
+
+### Comparing possible outdoor encounters with the actual approach
+
+At 10:57 UTC the level 29 pilot landed outside Al-Jalima for four
+level 30 Wild Monougas. Eight avoidance decisions later it gave up
+521 m short. The atlas had zero placements in 8288. The ACE world
+had outdoor encounter points with generator 21178, including direct
+rolls for level 50 Banderlings and level 60 Granite Golems. These
+also appeared in the pilot's live observations.
+
+Use an optional local export of the static world tables. Follow ACE
+`Landblock.PlaceEncounter` for the 24 m grid and use the intervals
+between increasing profile thresholds, normalized by their total,
+for a first draw. Use ACC creature levels, excluding conflicts. Keep
+unresolved draws, nested camps and unsupported profiles unknown.
+Ignore building rejection, respawn state and occupancy. The result
+is a relative estimate, never a count of monsters on the ground.
+
+For 242 completed approaches with a recoverable origin and endpoint
+in the preceding 19 hours, 142 targeted the 80–120% band. In that
+subset, 98 trips with zero estimated draws above both 1.5× level
+and level + 6 reached 70 destinations and earned 51 peer awards.
+Six trips with at least four such draws reached one destination and
+earned none. The walks differed in length and prior evidence. This
+small observational sample motivates a bounded ranking adjustment.
+
+Count points within 80 m of the proposed outdoor leg. Ignore the
+first expected high draw and deduct half a point per additional
+draw, capped at 2.5. The Al-Jalima walk had 22 points, 6.68 high,
+1.89 peer and 5.71 unknown. In a healthy comparison without the
+later sightings and stall, its score went from 5.8 to 3.3. Two
+level 30 Mukkir pairs stayed at 4.4 and 4.3. Check live results
+separately. A possible encounter cannot create a destination.
