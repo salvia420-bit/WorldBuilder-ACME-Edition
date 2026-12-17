@@ -935,6 +935,50 @@ test("a promising distant field can be approached around a recent personal loss"
   }
 });
 
+test("a long empty walk reopens peer selection despite spell XP and an older good sample",()=>{
+  for (const reason of ["dry","recent","rest","burden","danger","live","cooldown","unknown"]) {
+    const {c,m,s,target,options,study,events}=rangeFixture();
+    c.stats.level=25;
+    c.health={deficit:0,pressure:0};
+    c.pack=()=>({kits:11,kitUses:208,burdenPercent:reason==="burden"?101:97});
+    c.research={creatureLevels:{8:25,44:20,52:55},regional:[]};
+    if (reason==="danger") c.research.regional=[{...target,level:55,wcid:52}];
+    if (reason==="unknown") delete c.research.creatureLevels[44];
+    m.elapsed+=300000;
+    m.metrics.lastXpMs=m.elapsed;
+    evidence(s,"xp",{at:m.elapsed,gain:2});
+    if (reason==="recent") evidence(s,"combat-yield",{wcid:8,gain:5200,pose,at:m.elapsed-500});
+    m.roaming={recent:Array.from({length:43},(_,i)=>({at:m.elapsed-(42-i)*5000,
+      xy:[reason==="rest"?8:14*i,50]}))};
+    s.after=m.elapsed+600000;
+    if (reason==="cooldown") s.challengeAfter=m.elapsed+90000;
+    const live=reason==="live"?[{...pose,wcid:8,kind:"creature"}]:[];
+    const next=study.steer(options.slice(1),pose,live)[0];
+    assert.equal(!!next.journey,reason==="dry",reason);
+    if (reason==="dry") {
+      const review=events.find(r=>r.type==="encounter-review");
+      assert.equal(review.low,false);
+      assert.equal(review.quiet,true);
+      assert.equal(review.target,20);
+    }
+  }
+});
+
+test("a below-band lead on an empty walk needs both personal wins and a nearby peer group",()=>{
+  const {c,m,s,target}=rangeFixture();
+  c.stats.level=26;
+  c.health={deficit:0,pressure:0};
+  c.pack=()=>({kits:11,kitUses:208,burdenPercent:97});
+  c.research={creatureLevels:{8:8,44:20,52:30},regional:[],fieldResults:[]};
+  m.yields={44:{n:6,sum:18000}};
+  const pick=()=>challengePlan(c,pose,{level:26,quiet:true,typical:5200});
+  assert.equal(pick(),undefined);
+  c.research.fieldResults.push({...target,wcid:52,samples:3},{...target,x:target.x+2,wcid:52,samples:2});
+  assert.equal(pick().target,20);
+  m.yields[44].n=2;
+  assert.equal(pick(),undefined);
+});
+
 test("a good income on low tiers motivates a new area, with no credit for merely reaching it", () => {
   const {c,m,study,s,target,options,events} = rangeFixture();
   c.stats.level=25;

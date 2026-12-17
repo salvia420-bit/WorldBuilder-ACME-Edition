@@ -760,8 +760,24 @@ function checkTrial(c,run,pose,live) {
   return true;
 }
 
+// A good last group can leave the level mix looking healthy long after
+// the last kill. Spell XP and a stationary rest are not hunting evidence.
+function emptySearch(c,review) {
+  const {memory:m,now,stats}=c, path=m.roaming?.recent, last=m.prospects.recent.at(-1);
+  if (!(stats.level>=10 && last?.gain>0 && now-last.at>=240000 &&
+      path?.length>=24 && now-path.at(-1).at<=10000 && !c.health?.vitae &&
+      c.health?.pressure<=.3 && c.health.deficit<=2 && c.pack()?.burdenPercent<=100)) return;
+  let moving=0;
+  for (let i=path.length-1;i>0 && path[i-1].at>=now-240000;i--) {
+    const dt=path[i].at-path[i-1].at;
+    if (dt>=5000 && dt<=10000 && gap(path[i].xy,path[i-1].xy)>=6) moving+=dt;
+  }
+  if (moving<120000) return;
+  return {level:stats.level,typical:last.gain,...review,quiet:true,searchMs:now-last.at};
+}
+
 export function challengePlan(c,pose,review,remote,town,alternatives) {
-  if (!(review?.low || review?.mixed) || !outside(pose)) return;
+  if (!(review?.low || review?.mixed || review?.quiet && !remote) || !outside(pose)) return;
   const {level,mean,typical} = review, {memory:m,research:r,stats,now} = c;
   const s = m.prospects, here = xy(pose), hp = stats.vitals[1];
   const pack = c.pack(), uses = pack?.kitUses;
@@ -788,7 +804,8 @@ export function challengePlan(c,pose,review,remote,town,alternatives) {
   const strong = uses >= 3 && hp.current >= hp.max * .9 && staminaFraction(stats) >= .35 &&
     !c.health?.vitae && c.health?.pressure <= .35 && c.health?.deficit <= 3;
   const ceiling = short ? level * (familiar ? .9 : .75) : uses < 2 ? level * .8 : strong ? Math.min(level+2,level*1.2) : level;
-  const minimum = Number.isFinite(mean) ? Math.min(.8*level,Math.max(.6*level,mean+2)) : .8*level;
+  const minimum = review.quiet ? .75*level :
+    Number.isFinite(mean) ? Math.min(.8*level,Math.max(.6*level,mean+2)) : .8*level;
   const candidates = new Map();
   const delayed=new Set((s.approaches || []).filter(p=>now>=p.at && now-p.at<reviewApproach).map(p=>p.key));
   const region = remote ?? r.regional ?? [];
@@ -902,6 +919,10 @@ export function challengePlan(c,pose,review,remote,town,alternatives) {
     const placed=region.filter(q=>q.via==="placed" && q.level>=.8*level && q.level<=ceiling &&
       gap(xy(q),p.center)<=96);
     const outcomesHere=outcomes.compare(p.center);
+    // A level gap can leave only a familiar lower resident on the
+    // approach. Require actual peer receipts in that same neighborhood.
+    if (review.quiet && p.target<.8*level && !(strong && y?.n>=3 && y.sum>0 &&
+        outcomesHere?.peers>=3 && outcomesHere.peers*2>=outcomesHere.total)) continue;
     // A second spawn and peer awards in the same area are stronger
     // evidence than more reports of one creature. The added credit
     // offsets 600 m of walking and excludes a crowded approach.
@@ -1277,13 +1298,17 @@ export function fieldStudy(c) {
           m.research?.pair || c.bot?.combat?.locked) return options;
       checkAfter = c.now + 30000;
       s.cooldowns = s.cooldowns.filter(row => row.until > c.now);
-      const review = encounterReview(c);
+      let review = encounterReview(c);
+      if (!review?.low && first.kind==="scout" && !live.some(p=>p.kind==="creature" &&
+          c.research.creatureLevels?.[p.wcid]>=.8*c.stats.level &&
+          c.research.creatureLevels[p.wcid]<=1.2*c.stats.level))
+        review=emptySearch(c,review) || review;
       const peers=c.routes ? [] : undefined;
-      const ordinaryPlan=!review?.low && !(s.after>c.now) && destination(s,pose,c.now);
+      const ordinaryPlan=!review?.low && !review?.quiet && !(s.after>c.now) && destination(s,pose,c.now);
       // Weak and very strong opponents can average to the right level.
       // With no existing expedition or nearby peer, compare continuing
       // locally to reachable peers under the usual departure checks.
-      const mixed=c.routes?.activity && !ordinaryPlan && !review?.low && review?.samples>=6 &&
+      const mixed=c.routes?.activity && !ordinaryPlan && !review?.low && !review?.quiet && review?.samples>=6 &&
         review.near*3<=review.samples && first.kind!=="hunt" && !live.some(p=>p.kind==="creature");
       let challenge=!(s.challengeAfter>c.now) && challengePlan(c,pose,mixed ? {...review,mixed:true} : review,
         undefined,undefined,peers);
