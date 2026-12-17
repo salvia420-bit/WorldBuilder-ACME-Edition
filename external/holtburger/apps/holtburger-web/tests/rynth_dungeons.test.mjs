@@ -1464,7 +1464,7 @@ test("two independently observed Town Network transfers can start a surface jour
   // personal terms and appraise the actual load again on arrival.
   for (const mode of ["sale","one","young","stale","no-sale","no-proof","no-fatigue","combat",
     "changed","new-stock","relieved","lost-buyer","regular","no-price","drained","once","late","light",
-    "impaired","expired-load","weak-loss","old-reading"]) {
+    "impaired","expired-load","weak-loss","old-reading","repeated-load","same-low"]) {
     const {c,m,d,town,events}=make(4000000);
     const key="shop:22:976,272",stall={...landing,objCellId:0x7a220001,wcid:22,name:"Shopkeeper",
       kind:"vendor",via:"placed",supplierKey:key,samples:6};
@@ -1486,6 +1486,12 @@ test("two independently observed Town Network transfers can start a surface jour
       c.health.load={percent:mode==="old-reading"?111:burden,modifier:mode==="weak-loss"?.97:.91};
       m.staminaDemand={n:7,at:c.now-(mode==="expired-load"?3600000:2100000),low:.1};
     }
+    if (mode==="repeated-load" || mode==="same-low") {
+      burden=109;
+      c.health.load={percent:burden,modifier:.91};
+      m.staminaDemand={n:8,at:c.now-600000,low:.19};
+      m.loadLows=[c.now-3300000,c.now-(mode==="same-low"?615000:2100000),c.now-600000];
+    }
     c.pack=()=>({kits:10,kitUses:184,pyreals:122,free:12,mainFree:4,burdenPercent:burden});
     c.bot.host.TryGetPackRoom=()=>({main:{free:4},freeItemSlots:12});
     c.bot.host.TryGetBurden=()=>burden;
@@ -1496,7 +1502,7 @@ test("two independently observed Town Network transfers can start a surface jour
     if(mode==="one") items.pop();
     d.consider(pose,items,[]);
     const plan=events.find(e=>e.type==="field-transit-plan");
-    const offered=["sale","changed","new-stock","relieved","lost-buyer","drained","impaired"].includes(mode);
+    const offered=["sale","changed","new-stock","relieved","lost-buyer","drained","impaired","repeated-load"].includes(mode);
     assert.equal(plan?.offers,offered ? 2:undefined,mode);
     if (!offered) continue;
     assert.equal(plan.refill,undefined);
@@ -1509,7 +1515,7 @@ test("two independently observed Town Network transfers can start a surface jour
     if(mode==="lost-buyer") m.markets[key].blocked=1;
     d.arrival(landing.objCellId);
     d.observe(landing,items,[]);
-    assert.equal(m.saleVisit?.key,["sale","drained","impaired"].includes(mode)?key:undefined,mode);
+    assert.equal(m.saleVisit?.key,["sale","drained","impaired","repeated-load"].includes(mode)?key:undefined,mode);
     assert.equal(m.resupply,undefined);
   }
   // Ward reached 83/102 after resting at a clear field stop.

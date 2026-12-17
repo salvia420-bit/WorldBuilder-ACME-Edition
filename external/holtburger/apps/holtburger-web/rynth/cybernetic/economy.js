@@ -79,13 +79,28 @@ const otherWeapons=new Map([
     [7797,"Acid Naginata"],[30556,"Hatchet"],[30567,"Lightning Sabra"]]
     .map(([id,name])=>[id,{name,skill:46}])
 ]);
+// Successive recoveries can hide earlier lows. Count separate entries
+// into the bottom quarter while defense was impaired. Time passing on
+// one low plateau must never qualify as a series of incidents.
+export function repeatedLoad(m,now) {
+  let last=-Infinity,n=0;
+  for (const at of m.loadLows || []) {
+    if (!(Number.isFinite(at) && at>=0 && at<=now && now-at<3600000 && at-last>=60000)) continue;
+    last=at;
+    n++;
+  }
+  return n>=3;
+}
+
 // At 109% load the remaining Light/Finesse drops were mostly plain
 // weapon buffs in pairs. Only these low-tier self auras are known.
 // Keep cantrips, unknown effects, rarer combinations and every weapon
 // from a trained skill. The normal single-copy appraisal still applies.
-function basicPair(book,i,m) {
+function basicPair(book,i,m,burden) {
   const d=m.staminaDemand;
-  if (!(book.length===2 && d?.n>=2 && d.low<=.12 && d.at>=0 && d.at<=m.elapsed &&
+  if (!(book.length===2 && d?.n>=2 && d.low>=0 &&
+        (d.low<=.12 || d.low<=.25 && burden>=105 && repeatedLoad(m,m.elapsed)) &&
+        d.at>=0 && d.at<=m.elapsed &&
         m.elapsed-d.at<=3600000 && i.value<=1600)) return false;
   // Blood Drinker II / III, Swift Killer II and Defender III.
   return (book.includes(1612) || book.includes(1613)) && (book.includes(1623) || book.includes(1602));
@@ -106,7 +121,8 @@ function weaponOffers(host,items,m) {
     if (stats?.skills?.[spec.skill]?.training!==1 || !meleeBuild(stats,items)) continue;
     const row=host.TryGetObjectAppraisal?.(i.guid);
     if (row?.guid!==i.guid || !row.identifySuccess || row.weaponProfile?.weapon_skill!==spec.skill ||
-        !Array.isArray(row.spellBook) || row.spellBook.length>1 && !basicPair(row.spellBook,i,m)) continue;
+        !Array.isArray(row.spellBook) || row.spellBook.length>1 &&
+          !basicPair(row.spellBook,i,m,host.TryGetBurden?.())) continue;
     const weight=host.TryGetObjectIntProperty?.(i.guid,5);
     if (!(Number.isSafeInteger(weight) && weight>=300 && weight<=800)) continue;
     choices.push({item:i,weight,priority:1+row.spellBook.length});

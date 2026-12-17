@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { transactions, confirmed } from "../rynth/cybernetic/actions.js";
-import { observeMarket } from "../rynth/cybernetic/economy.js";
+import { observeMarket, repeatedLoad } from "../rynth/cybernetic/economy.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { provision } from "../rynth/cybernetic/provision.js";
 import { shopArrival } from "../rynth/cybernetic/resupply.js";
 import { createSupplies } from "../rynth/vt/support/supplies.js";
-import { lootFits, staminaGuide, replayFatigue, observeStamina, staminaNeeds, staminaMarket, staminaOrder,
+import { lootFits, staminaGuide, replayFatigue, replayLoad, observeStamina, staminaNeeds, staminaMarket, staminaOrder,
   recordedSupply, rememberSupply } from "../rynth/cybernetic/stamina.js";
 
 const claims=[["base_value","75"],["burden","15"],["effect","restores 25 Stamina via boost property pair"]]
@@ -55,6 +55,28 @@ test("project each pickup against current and unbuffed strength before it adds b
   assert.equal(lootFits(c,75),false);
   m.quests.earlyExit=false;
   assert.equal(lootFits(c,75),true);
+});
+
+test("separate lows at impaired defense survive a shallower incident for one hour",()=>{
+  const {m,c,h}=setup();
+  h.TryGetBurden=()=>109;
+  const event=(at,burden=109,hp=100,fraction=.25)=>({data:JSON.stringify({at,hp,burden,fraction})});
+  replayLoad(m,[event(-1),event(0),event(10000),event(60000,104),event(80000,109,0),
+    event(120000,109,100,.26),event(180000),event(1000001)]);
+  assert.deepEqual(m.loadLows,[0,180000]);
+  assert.equal(repeatedLoad(m,c.now),false);
+  observeStamina(c,.22);
+  c.now+=120000;
+  observeStamina(c,.03);
+  assert.deepEqual(m.loadLows,[0,180000,1000000]);
+  assert.equal(repeatedLoad(m,c.now),true);
+  assert.equal(repeatedLoad(m,3600000),false);
+  observeStamina(c,.5);
+  observeStamina(c,.23);
+  assert.deepEqual(m.loadLows,[180000,1000000,1120000]);
+  replayLoad(m,[event(999999)]);
+  assert.equal(m.loadLows.length,3);
+  assert.equal(repeatedLoad({loadLows:[1,30000,60000,60001,120002]},120001),false);
 });
 
 test("one fatigue plateau is one incident, with a bounded migration from older sessions",()=>{

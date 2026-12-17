@@ -5,7 +5,7 @@ import { isEnvCellId, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { distance } from "./trail.js";
 import { routeExposure } from "./landscape.js";
 import { localAlternative, paidStall } from "./resupply.js";
-import { healer, retrySupplier, tradeRoom, paidOffers } from "./economy.js";
+import { healer, retrySupplier, tradeRoom, paidOffers, repeatedLoad } from "./economy.js";
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
 import { repeatedDepletion } from "./stamina.js";
@@ -534,7 +534,8 @@ function provenRefill(c,pose,live,admits,pack,afterReturn,items) {
   // after sustained exhaustion if the present ACC load assessment
   // still shows at least a five percent defense loss.
   const impaired=health?.load?.percent===pack?.burdenPercent && health?.load?.modifier<=.95 &&
-    demand?.n>=4 && demand.low>=0 && demand.low<=.12 && demand.at>=0 && demand.at<=now &&
+    demand?.low>=0 && (demand.n>=4 && demand.low<=.12 ||
+      demand.n>=3 && demand.low<=.25 && repeatedLoad(m,now)) && demand.at>=0 && demand.at<=now &&
     now-demand.at<3600000;
   const draining=pack?.burdenPercent>100 && (repeatedDepletion(demand,now) || impaired);
   const selling=!afterReturn && items?.length>0 && pack?.kits>0 && pack.kitUses>=6 &&

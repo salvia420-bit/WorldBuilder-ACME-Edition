@@ -10,7 +10,7 @@ import { replayGrounds } from "./grounds.js";
 import { replayYields } from "./yields.js";
 import { replayProspects, reconsiderInterrupted, restorePrey } from "./prospect.js";
 import { observeMarket } from "./economy.js";
-import { replayFatigue } from "./stamina.js";
+import { replayFatigue, replayLoad } from "./stamina.js";
 import { streetCrossing } from "./doors.js";
 import { indoorReceipt, withdrawalSample } from "./dungeons.js";
 import { provenReturn } from "./trophies.js";
@@ -222,6 +222,8 @@ export class Store {
         if (last) this.memory.lastBreak = staminaBreak(JSON.parse(last.data));
         if (!this.memory.staminaDemand)
           replayFatigue(this.memory,this.db.prepare("SELECT data FROM events WHERE type='fatigue' ORDER BY seq DESC LIMIT 64").all().reverse());
+        if (!this.memory.loadLows)
+          replayLoad(this.memory,this.db.prepare("SELECT data FROM events WHERE type='stamina-demand' ORDER BY seq DESC LIMIT 64").all().reverse());
       }
       if (this.config.variant === "adaptive" && this.memory && !this.memory.markets) {
         this.memory.markets = {};

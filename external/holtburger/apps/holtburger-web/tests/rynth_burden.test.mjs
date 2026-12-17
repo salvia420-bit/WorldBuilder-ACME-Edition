@@ -79,6 +79,11 @@ test("a paid buyer gets only identified, ordinary off-skill drops while over cap
   assert.equal(pair([1612,1623],{at:2}),null);
   assert.equal(pair([1612,1623],{low:.13}),null);
   assert.equal(pair([1612,1623],{},{value:1601}),null);
+  const repeated={elapsed:240000,loadLows:[0,90000,240000],staminaDemand:{n:3,low:.2,at:240000}};
+  const buffs={TryGetObjectAppraisal:()=>({...reply,spellBook:[1612,1623]})};
+  assert.equal(offer(buffs,{},repeated)?.item,6);
+  assert.equal(offer({...buffs,TryGetBurden:()=>104},{},repeated),null);
+  assert.equal(offer(buffs,{}, {...repeated,elapsed:3600000}),null);
   assert.deepEqual(tradeRoom(h,[held,naginata,club],m).weapons.map(i=>i.guid),[6,8]);
   for (const change of [{identifySuccess:false},{guid:8},{weaponProfile:{weapon_skill:44}},
     {spellBook:[1,2]},{spellBook:null},{weaponProfile:null}])

@@ -37,6 +37,20 @@ export function replayFatigue(m,rows) {
         e.fraction>=0 && e.fraction<=.25) incident(m,m.level,e.at,e.fraction);
   }
 }
+function loadLow(m,e) {
+  if (!(e.at>=0 && e.hp>0 && e.fraction>=0 && e.fraction<=.25 && e.burden>=105)) return;
+  const lows=(m.loadLows || []).filter(at=>at<=e.at && e.at-at<3600000);
+  if (!lows.length || e.at-lows.at(-1)>=60000) lows.push(e.at);
+  m.loadLows=lows.slice(-3);
+}
+export function replayLoad(m,rows) {
+  if (m.loadLows || !(m.level>=10 && m.quests?.earlyExit)) return;
+  m.loadLows=[];
+  for (const {data} of rows) {
+    const e=JSON.parse(data);
+    if (e.at<=m.elapsed && m.elapsed-e.at<3600000) loadLow(m,e);
+  }
+}
 export function observeStamina(c,fraction) {
   const {memory:m,stats,now}=c;
   if (!(stats.level>=10 && m.quests.earlyExit && stats.vitals[1]?.current>0 &&
@@ -45,8 +59,11 @@ export function observeStamina(c,fraction) {
   if (fraction>.25) return;
   if (!m.staminaLow) {
     const event=incident(m,stats.level,now,fraction);
-    if (event) c.emit("stamina-demand",{n:event.n,fraction,hp:stats.vitals[1].current,
-      burden:c.bot.host.TryGetBurden?.()});
+    if (event) {
+      const record={n:event.n,fraction,hp:stats.vitals[1].current,burden:c.bot.host.TryGetBurden?.()};
+      loadLow(m,{...record,at:now});
+      c.emit("stamina-demand",record);
+    }
   }
   m.staminaLow=true;
   if (m.staminaDemand) m.staminaDemand.low=Math.min(m.staminaDemand.low,fraction);
