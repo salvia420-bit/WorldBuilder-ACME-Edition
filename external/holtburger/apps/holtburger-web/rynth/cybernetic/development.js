@@ -11,12 +11,16 @@ import { context } from "./experiment.js";
 // price only, and release the hold if earnings dry up or pressure passes.
 export function healthPriority(stats, m, review) {
   const hp = stats.vitals?.[1], key = "vitals:1";
-  if (!(review?.deficit >= 3 && (review.pressure >= .7 || review.deficit >= .1 * review.expected)) ||
+  const urgent=review?.deficit >= 3 && (review.pressure >= .7 || review.deficit >= .1 * review.expected);
+  const reserve=review?.reserve;
+  const recent=reserve?.targetRank>review?.rank && reserve.lossAt===m.lossesSinceHealth?.[1] &&
+    m.elapsed>=reserve.lossAt && m.elapsed-reserve.lossAt<=1800000 && hp?.nextCost<=.02*review.budget;
+  if (!(urgent || recent) ||
       !m.quests.earlyExit || m.elapsed < m.creditAfter || m.cooldown[key] > m.elapsed ||
       !Number.isInteger(hp?.ranks) || hp.ranks !== review.rank ||
       !(hp.nextCost > 0 && Number.isSafeInteger(hp.nextCost) && stats.unspentXp > 0)) return;
   if (hp.nextCost <= stats.unspentXp) return { key, group: "vitals", id: 1, before: hp.ranks, cost: hp.nextCost };
-  if (stats.unspentXp >= .8 * hp.nextCost && m.elapsed - m.metrics.lastXpMs < 60000)
+  if (stats.unspentXp >= (recent ? .5 : .8) * hp.nextCost && m.elapsed - m.metrics.lastXpMs < 60000)
     return { saving: true, cost: hp.nextCost };
 }
 
@@ -121,6 +125,7 @@ export function development(c, lab, clothes) {
     const ctx = context(lab.drives, m);
     if (urgent) return { ...urgent, development: { role: urgent.group === "attributes" ? "mobility" : "survival",
       ctx, healthDeficit: c.health.deficit, burden:c.health.load?.percent,
+      reserveRank:urgent.key==="vitals:1" ? c.health.reserve?.targetRank : undefined,
       priority: true, alternatives: options.filter(o => o.order.key !== urgent.key).map(o => [o.role,o.order.key,o.score]) } };
     for (const o of options) {
       const s = choices[ctx + "/" + o.role];
@@ -143,6 +148,7 @@ export function development(c, lab, clothes) {
     }
   }
   function confirmed(p) {
+    if (p.key === "vitals:1") m.lossesSinceHealth=[];
     if (p.key === "attributes:1") m.travelRaiseAfter = c.now + 45000;
     if (run && p.development) {
       const role = p.development.role;

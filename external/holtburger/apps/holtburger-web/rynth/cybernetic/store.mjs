@@ -57,6 +57,15 @@ export function checkpointInterval(minutes) {
   return minutes;
 }
 
+// Older campaigns only retained coordinates for outdoor losses. Include
+// indoor deaths too, and never spend twice against the same pair.
+export function lossesSinceHealth(db) {
+  return db.prepare(`SELECT data->>'at' AS at FROM events WHERE type='death' AND seq>
+    COALESCE((SELECT seq FROM events WHERE type='confirmed' AND data->>'kind'='raise'
+      AND data->>'key'='vitals:1' ORDER BY seq DESC LIMIT 1),0)
+    ORDER BY seq DESC LIMIT 2`).all().reverse().map(r=>r.at);
+}
+
 // The journal must contain both a specific Hub receipt and the
 // controller's matching outdoor position in the same session.
 // Earlier clients suppressed all indoor movement during the 120 s
@@ -191,6 +200,8 @@ export class Store {
       if (running(owner)) throw new Error("Campaign already running");
       this.memory = JSON.parse(memory);
       const lastXp = this.memory?.metrics.lastXpMs;
+      if (this.config.variant === "adaptive")
+        this.memory.lossesSinceHealth ??= lossesSinceHealth(this.db);
       if (this.config.variant === "adaptive" && this.memory?.dungeons?.sites) {
         restoreDungeonBuilds(this.db,this.memory.dungeons.sites);
         if (this.memory.dungeons.townUntil)

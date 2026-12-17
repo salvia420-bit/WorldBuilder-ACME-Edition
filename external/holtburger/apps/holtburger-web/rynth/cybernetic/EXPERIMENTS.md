@@ -1518,3 +1518,15 @@ changes were introduced and the last window predates the guard fix.
   matching live residents in the same room, one already locked.
   A viable return can reserve the next acquisition tick without
   dropping the current fight or claiming a successful recall.
+- At 09:04 UTC the level 28 pilot spent 30,380 XP on Coordination
+  while three ranks behind its Health target. Pressure subsided
+  before enough XP accumulated. Test protecting a single live Health
+  price after two deaths at least a minute apart in 45 played
+  minutes, the more recent within 30 minutes. Include indoor losses.
+  A confirmed Health raise clears the pair. From level 10 compare
+  permanent ranks to a trial allocation of 15% of the ACC level
+  budget capped by earned XP. Limit one such price to 2% of the
+  budget. Protect the last half only while XP is coming in. This
+  leaves the ordinary injury response and admission checks intact.
+  At 09:20 replay selected ranks 79 and 67 under respective targets
+  of 83 and 68. Neither of the other two pilots qualified.

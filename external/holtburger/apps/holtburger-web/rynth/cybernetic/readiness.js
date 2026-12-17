@@ -78,6 +78,18 @@ export function healthAssessment(guide, stats, pressure = 0, fatigue = 0, burden
     enduranceReview, healing, load, vitae, refs: [...new Set([...guide.refs,...refs])] };
 }
 
+// Keep this purchasing experiment separate from admission, load and
+// retreat checks. Two recent deaths may warrant one permanent rank even
+// once the acute pressure has passed. A confirmed raise consumes both.
+function healthReserve(guide,review,m) {
+  const [first,last]=m.lossesSinceHealth || [];
+  if (!(review.level>=10 && Number.isFinite(first) && first>=0 && last-first>=60000 &&
+      m.elapsed-first<=2700000 && m.elapsed>=last && m.elapsed-last<=1800000)) return;
+  const share=.15;
+  const {target,refs}=affordableRank(guide,review.budget*share);
+  if (target>review.rank) return {share,targetRank:target,lossAt:last,refs:[...new Set(refs)]};
+}
+
 // Local ACE Player_Xp.UpdateXpVitae. Use the level at death, not a
 // later level on the sheet. The server stores the multiplier as a
 // float, rounds each point separately and carries the remaining pool.
@@ -137,6 +149,7 @@ export function readiness(c) {
     c.health = healthAssessment(c.research.vitals,sheet,pressure,fatigue,c.bot.host.TryGetBurden?.(),
       c.research.vitals.vitae && c.bot.host.TryGetVitae?.());
     if (!c.health) return;
+    c.health.reserve=healthReserve(c.research.vitals,c.health,m);
     // The supervisor can see the level-up a tick later. Record the
     // refreshed ACC budget as soon as that SQL result arrives.
     if (c.now >= next || level !== c.health.level || threshold !== c.health.levelXp ||

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { admission, vitalGuide, lookupVitals, lookupGrounds, lookupSuppliers, dungeonGuide } from "../rynth/cybernetic/guide.mjs";
-import { replayLandings, replayIdleHall, restoreDungeonBuilds } from "../rynth/cybernetic/store.mjs";
+import { replayLandings, replayIdleHall, restoreDungeonBuilds, lossesSinceHealth } from "../rynth/cybernetic/store.mjs";
 import { evidence, fieldStudy, townTrial, trialContact, encounterReview, approachHazards } from "../rynth/cybernetic/prospect.js";
 import { seasonalSpawns } from "../rynth/cybernetic/knowledge.mjs";
 import { dungeonChoices, dungeonStudy, indoorReceipt, populationFit, supplyTown } from "../rynth/cybernetic/dungeons.js";
@@ -19,7 +19,7 @@ import { fixtureBypass } from "../rynth/cybernetic/outdoor.js";
 import { portalApproach, rampDetour, roomGoals, roomPressure } from "../rynth/cybernetic/rooms.js";
 import { worldX, worldY } from "../rynth/nav_frame.js";
 import { edgeKey } from "../rynth/indoor_router.js";
-import { healthPriority, travelPriority } from "../rynth/cybernetic/development.js";
+import { development, healthPriority, travelPriority } from "../rynth/cybernetic/development.js";
 import { provision, supplyBusy } from "../rynth/cybernetic/provision.js";
 import { createSupplies } from "../rynth/vt/support/supplies.js";
 import { fieldFatigue, fieldRest } from "../rynth/cybernetic/recovery.js";
@@ -500,6 +500,64 @@ test("vital priority protects only a near, live price and releases when progress
   review.deficit = 12;
   assert.equal(choose().cost,1000);
   c.stats.vitals[1].ranks++;
+  assert.equal(choose(),undefined);
+});
+
+test("the reserve counts field and indoor losses only since a confirmed Health raise",()=>{
+  const db=new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY, type TEXT, data TEXT)");
+  const insert=db.prepare("INSERT INTO events(type,data) VALUES (?,?)");
+  const raise=JSON.stringify({kind:"raise",key:"vitals:1"});
+  insert.run("death",JSON.stringify({at:3000,pose}));
+  insert.run("confirmed",raise);
+  assert.deepEqual(lossesSinceHealth(db),[]);
+  insert.run("death",JSON.stringify({at:70000,pose:inside}));
+  insert.run("unconfirmed",raise);
+  insert.run("confirmed",JSON.stringify({kind:"raise",key:"vitals:3"}));
+  insert.run("death",JSON.stringify({at:180000,pose}));
+  assert.deepEqual(lossesSinceHealth(db),[70000,180000]);
+  insert.run("death",JSON.stringify({at:280000,pose}));
+  assert.deepEqual(lossesSinceHealth(db),[180000,280000]);
+  db.close();
+});
+
+test("two distinct losses can protect one ACC-budgeted rank without raising travel requirements",()=>{
+  const {c,m}=fixture();
+  c.research.vitals={levels:{20:1000000},refs:[],costs:[
+    {rank:60,xp:100000,ref:"a"},{rank:70,xp:200000,ref:"b"}]};
+  m.research={investments:{}};
+  const check=readiness(c);
+  const growth=development(c,{},{});
+  const choose=()=>{check.observe();return healthPriority(c.stats,m,c.health)};
+  m.elapsed=4000000;
+  m.metrics.lastXpMs=m.elapsed;
+  c.stats.vitals[1].nextCost=15000;
+  c.stats.vitals[1].max=91;
+  c.stats.unspentXp=8600;
+  for (const pair of [[3900000],[3900000,3950000],[1200000,3900000],[1300000,2100000],[3500000,4100000]]) {
+    m.lossesSinceHealth=pair;
+    assert.equal(choose(),undefined);
+  }
+  m.lossesSinceHealth=[1800000,2900000];
+  assert.equal(choose().saving,true);
+  assert.equal(c.health.reserve.targetRank,65);
+  assert.equal(c.health.expected,112);
+  assert.equal(c.health.deficit,0);
+  assert.equal(c.health.targetRank,60);
+  m.elapsed+=61000;
+  assert.equal(choose(),undefined);
+  c.stats.unspentXp=25000;
+  c.stats.vitals[1].nextCost=20001;
+  assert.equal(choose(),undefined);
+  c.stats.vitals[1].nextCost=15000;
+  c.stats.vitals[1].ranks=65;
+  assert.equal(choose(),undefined);
+  c.stats.vitals[1].ranks=60;
+  growth.confirmed({key:"attributes:2"});
+  const order=choose();
+  assert.equal(order.cost,15000);
+  growth.confirmed(order);
+  assert.equal(healthPriority(c.stats,m,c.health),undefined);
   assert.equal(choose(),undefined);
 });
 

@@ -228,6 +228,7 @@ export function drive(c) {
     if (reason === "Unwedge") c.finish("blocked");
   };
   c.died = () => {
+    if (growth) m.lossesSinceHealth=[...(m.lossesSinceHealth || []).slice(-1),c.now];
     enchant?.stop();
     backout = null;
     study?.finish("death");
