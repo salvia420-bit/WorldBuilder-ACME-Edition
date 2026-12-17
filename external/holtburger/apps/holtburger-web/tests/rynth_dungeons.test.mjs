@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { admission, vitalGuide, lookupVitals, lookupGrounds, lookupSuppliers, dungeonGuide } from "../rynth/cybernetic/guide.mjs";
 import { replayLandings, replayIdleHall, restoreDungeonBuilds, lossesSinceHealth } from "../rynth/cybernetic/store.mjs";
-import { evidence, fieldStudy, townTrial, trialContact, encounterReview, approachHazards } from "../rynth/cybernetic/prospect.js";
+import { evidence, fieldStudy, townTrial, trialContact, encounterReview, approachHazards, productiveGroup } from "../rynth/cybernetic/prospect.js";
 import { seasonalSpawns } from "../rynth/cybernetic/knowledge.mjs";
 import { dungeonChoices, dungeonStudy, indoorReceipt, populationFit, supplyTown } from "../rynth/cybernetic/dungeons.js";
 import { surfaceGuide, nearbyExit, exitArrival } from "../rynth/cybernetic/surface.js";
@@ -3618,6 +3618,32 @@ test("placement counts distinguish an outgrown dungeon from a group near the cur
   d.consider(pose,items);
   assert.equal(d.active,false);
   assert.deepEqual(dungeonChoices(c,pose,items),[]);
+});
+
+test("recent paid peers can defer a poor repeat during vitae without authorizing a chase",()=>{
+  for(const mode of ["paid","stale","distant","few","loss","low-kits","first","helpful","unknown"]) {
+    const {c,m}=fixture();
+    c.stats.level=m.level=32;
+    c.stats.vitals[1]={current:127,max:149};
+    c.stats.vitals[3]={current:139,max:211};
+    c.health={pressure:.5886,deficit:4,vitae:{multiplier:.95}};
+    c.pack=()=>({kits:1,kitUses:mode==="low-kits"?2:14,burdenPercent:107});
+    c.research.creatureLevels={33804:30,19258:8,11480:20,11727:20};
+    c.research.dungeons.sites=[{...site,max:undefined,peak:20,mean:20,n:32,
+      population:[{wcid:11480,level:20,n:29},{wcid:11727,level:20,n:3}]}];
+    if(mode!=="first")m.dungeons.sites[site.lb]={entries:10,value:-.25,
+      encounters:{known:mode==="unknown"?2:7,near:mode==="helpful"?1:0},recallLoss:67};
+    const s=m.prospects={places:{},losses:[],recent:[],cooldowns:[]};
+    const point=mode==="distant"?{...pose,x:pose.x+120}:pose;
+    for(const [ago,wcid] of [[74,33804],[46,19258],[42,19258],[25,33804],[10,33804],[0,19258]]) {
+      if(mode==="few" && ago===74) continue;
+      evidence(s,"combat-yield",{at:m.elapsed-1000*ago,pose:point,gain:wcid===33804?5200:1040,wcid});
+    }
+    if(mode==="loss")s.losses.push({at:m.elapsed-80000,here:s.recent[0].here});
+    if(mode==="stale")m.elapsed+=85000;
+    assert.equal(productiveGroup(c,pose),undefined);
+    assert.equal(dungeonChoices(c,pose,items).length,mode==="paid"?0:1,mode);
+  }
 });
 
 test("a higher wiki level affects safety but cannot add peers to a known below-band population",()=>{

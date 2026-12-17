@@ -2265,3 +2265,21 @@ returns after healing. Both target selectors also check an outdoor
 autonomous first pull on their own snapshot. Preserve close defence,
 existing locks, unknown levels and assigned encounters. Neither test
 proves that a subsequent shop trip will succeed.
+
+### Count peers while recovering from vitae
+
+At 12:34 UTC, three Small Fledgling Mukkirs (level 30) and three
+level 8 creatures had just paid the level 32 pilot 18,720 XP in
+74 seconds. The pilot had 127/149 HP, 139/211 stamina and 14 kit
+uses. It chose a recovery trip to the Abandoned Tumerok Site with
+no trophy objective. All 32 mapped residents were level 20. Seven
+prior receipts confirmed zero peers. This visit earned 3,640 XP
+in 103 seconds.
+
+Replaying the latest saved memory with those six receipts, the
+observed vital bars and Hub access reproduced that choice. Delay
+only a known weak repeat within 96 m of the successful group for
+up to 90 seconds since the last peer. Keep the existing local loss,
+danger and supply checks. The replay then deferred the visit, and
+offered it again after expiry. This gives no extra permission to
+pursue the group during vitae.

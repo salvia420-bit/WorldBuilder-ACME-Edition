@@ -15,7 +15,7 @@ import { random } from "./memory.js";
 import { passage,portalRecall,recordHunt,sameLanding } from "./recall_magic.js";
 import { delivery, provenReturn, trophyChoices, trophyFor } from "./trophies.js";
 import { exitAllowed, exitArrival, exitMatch, nearbyExit } from "./surface.js";
-import { approachHazards, challengePlan, crossesHazard, encounterReview, productiveGroup, recoveryCapacity, townTrial } from "./prospect.js";
+import { approachHazards, challengePlan, crossesHazard, encounterReview, productiveGroup, recentPeerGroup, recoveryCapacity, townTrial } from "./prospect.js";
 
 const outside = p => !!p?.objCellId && (p.objCellId & 65535) <= 64;
 const same = (p,q) => p.wcid === q.wcid && p.name === q.name;
@@ -635,6 +635,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   },0);
   const results = [], excluded = {}, transfers=[];
   const group=!inHub && productiveGroup(c,pose,live);
+  const paid=!inHub && health?.vitae && recentPeerGroup(c,pose,live);
   if (!inHub && !group && !afterRest && live && pack?.kitUses<=4) {
     const transfer=provenRefill(c,pose,live,admits,pack,false);
     if (transfer) return {options:[],transfer};
@@ -736,7 +737,11 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
       reject("belowBand");
       continue;
     }
-    if (!health?.vitae && (!incentive || prior?.triedTrophy) && weakSample(s,level,prior?.encounters,research.creatureLevels)) {
+    // The group just reduced vitae in the field. Give it a brief
+    // chance before repeating a room with zero paid peers. Still
+    // allow refills, first visits and an actual trophy objective.
+    if ((!health?.vitae || paid && paid.metres<=96 && c.now-paid.at<=90000) &&
+        (!incentive || prior?.triedTrophy) && weakSample(s,level,prior?.encounters,research.creatureLevels)) {
       reject("weakReceipts");
       continue;
     }

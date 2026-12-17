@@ -405,10 +405,17 @@ export function travelRange(c,pose,live,range) {
 // the local group while it is yielding peers. A dry spell, a level
 // change, a dangerous pursuer or dwindling supplies can end the hold.
 export function productiveGroup(c,pose,live=[]) {
+  const hp=c.stats.vitals?.[1];
+  if (c.health?.vitae || !hp || !(hp.current>=.8*hp.max) || c.health?.pressure>.35) return;
+  return recentPeerGroup(c,pose,live);
+}
+
+// Evidence of a paying neighbourhood can also inform a choice to
+// leave it. Only productiveGroup authorizes steering back towards it.
+export function recentPeerGroup(c,pose,live=[]) {
   const {stats,memory:m,research,now}=c,level=stats.level;
   if (!outside(pose) || !(level>=10 && m.prospects?.recent?.length>=3) || m.withdrawing ||
-      m.danger?.until>now || c.health?.vitae || !(c.pack()?.kitUses>=3) ||
-      !(stats.vitals[1].current>=.8*stats.vitals[1].max) || c.health?.pressure>.35) return;
+      m.danger?.until>now || !(c.pack()?.kitUses>=3)) return;
   const levels=research.creatureLevels,here=xy(pose);
   if (!levels || live.some(p=>p.kind==="creature" && outside(p) && levels[p.wcid]>level+3 &&
       gap(here,xy(p))<=96)) return;
