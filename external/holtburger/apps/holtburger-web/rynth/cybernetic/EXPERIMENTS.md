@@ -1419,3 +1419,20 @@ changes were introduced and the last window predates the guard fix.
   sightings and peer receipts. Keep the ordinary fallback if there is
   no stronger, reachable alternative. Test the eventual field awards
   separately from the transit decision.
+* At 08:12 the level 22 pilot carried 160% of capacity and dropped
+  from 120 HP and 25 stamina to 94 and 16 in nine seconds. At the
+  withdrawal it had 38 HP and zero stamina. It reached 11 HP before
+  recovering, using 19 charges across the incident. Local ACE
+  `Healer.GetHealAmount` caps healing at about five HP per stamina
+  point before ratings. At or above 150% load, try a 15-second
+  withdrawal on a burst of at least 18% of maximum HP with 12% or
+  less stamina left. Preserve current locks and resume normal checks
+  if the burden lifts or stamina recovers. The replay starts 36 s
+  earlier. Check survival and charge use on subsequent encounters.
+* ACC `attributes-vitals-20261103h-58` supports comparing resting
+  postures. Allow the stamina study beyond 48 m only with five
+  seconds of continuous observations of up to three identified weak
+  bystanders beyond twice their awareness radius. Require a healthy,
+  supplied traveller on an ordinary fatigue break. Keep the nearer
+  emergency stop standing only. Record the count as `distant` on
+  the stamina rest and interrupt on lost clearance.

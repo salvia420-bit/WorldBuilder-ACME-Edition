@@ -2072,6 +2072,41 @@ test("a kit at zero stamina cannot postpone withdrawal through a rapid health lo
   }
 });
 
+test("a burdened traveller clears a burst before losing the stamina needed to heal", () => {
+  for (const mode of ["clear","refill","loaded","missing","steady","stale","light","dungeon","trade","job","interior","reserve"]) {
+    const {c,memory:m,events}=fixture();
+    const stamina={current:25,max:180};
+    c.stats={level:22,vitals:{3:stamina}};
+    c.bot={combat:{locked:11,kills:0}};
+    c.health={load:{percent:mode==="light"?149:160}};
+    if (mode==="missing")delete stamina.max;
+    if (mode==="dungeon")m.dungeons={open:{phase:"approach"}};
+    if (mode==="trade")m.pending={kind:"sell"};
+    if (mode==="job")m.assignment={};
+    const w=fieldWithdrawal(c), hp={current:mode==="steady"?99:120,max:126};
+    const update=()=>w.observe(mode==="interior"?{...pose,objCellId:0x44220100}:pose,hp,true,false);
+    assert.equal(update(),false);
+    m.elapsed+=mode==="stale"?10500:9000;
+    stamina.current=mode==="reserve"?24:16;
+    hp.current=94;
+    const start=["loaded","clear","refill"].includes(mode);
+    assert.equal(update(),start,mode);
+    if (!start)continue;
+    assert.equal(events.at(-1).loaded,true);
+    assert.equal(w.clearing(),false);
+    c.bot.combat.locked=0;
+    assert.equal(w.clearing(),true);
+    m.elapsed+=2000;
+    hp.current=117;
+    stamina.current=4;
+    assert.equal(update(),true);
+    if(mode==="refill")stamina.current=36;
+    if(mode==="clear")c.health.load.percent=145;
+    if(mode==="loaded")m.elapsed+=13000;
+    assert.equal(update(),false,mode);
+  }
+});
+
 test("only a stationary damaging breadcrumb retreat can yield to local withdrawal", () => {
   for (const test of ["stalled", "moving", "locked", "recall", "pending", "healthy", "brief"]) {
     const { c, memory: m, events } = fixture();
@@ -2735,6 +2770,62 @@ test("a depleted traveller can stand outside weak awareness after a sustained se
     m.elapsed+=1000;
     r.observe(pose,live,false);
     assert.equal(!c.goal,mode==="arriving" || mode==="closing",mode);
+  }
+});
+
+test("only a continuously observed weak perimeter permits a stamina posture trial",()=>{
+  const original=globalThis.__hbSceneWasm;
+  try {
+    globalThis.__hbSceneWasm={castArbitrationDiag:()=>0};
+    for (const mode of ["clear","close","crowd","unknown","strong","low","hurt","task","walk","change",
+        "missing","short","later","attack","approach","dungeon","supply","standing"]) {
+      const {c,memory:m}=fixture(), pressed=[];
+      c.stats={level:22,vitals:{1:{current:mode==="hurt"?90:119,max:124},3:{current:20,max:176}}};
+      c.research.creatureLevels={4109:8,1614:15};
+      c.research.vitals={rest:true};
+      c.pack=()=>({kitUses:mode==="low"?5:6});
+      c.bot={combat:{locked:0,underAttack:()=>false},
+        host:{nearbyRangeM:mode==="short"?55:60,snap:{combatMode:1},
+          TryGetPlayerPoseLive:()=>({isOnGround:true}),
+          s:{canJumpNow:()=>true,handleKeyAction:id=>pressed.push(id)}}};
+      m.fatigue={start:c.now-30000,before:19,early:true};
+      m.staminaStudy={standing:{n:mode==="standing"?0:1,rate:12},lying:{n:0}};
+      if (mode==="dungeon")m.fatigue.dungeon=9;
+      if (mode==="supply")m.fatigue.supplier="kit";
+      if (mode==="task")m.assignment={};
+      const mob={...pose,kind:"creature",guid:11,wcid:4109,name:"Carrion Shreth",x:pose.x+(mode==="close"?48:55)};
+      if(mode==="unknown")mob.name="Other";
+      if(mode==="strong")Object.assign(mob,{wcid:1614,name:"Jade Gromnie"});
+      const live=Array.from({length:mode==="crowd"?4:1},(_,i)=>({...mob,guid:11+i}));
+      const r=fieldRest(c);
+      for (let i=0;i<6;i++) {
+        if(i)m.elapsed+=1000;
+        if(i===3 && mode==="missing" || i===4 && mode==="missing")continue;
+        if(i===4 && mode==="change")live[0].guid++;
+        r.observe(mode==="walk" && i===2?{...pose,y:pose.y+3}:pose,live,false);
+      }
+      const goal=r.option(pose);
+      if(mode==="task"){assert.ok(!goal);continue;}
+      assert.ok(goal,mode);
+      c.goal={...goal,start:c.now,conserve:true};
+      c.finish=()=>{c.goal=null;};
+      r.tick(c.goal);
+      const ready=["clear","later","attack","approach","standing"].includes(mode);
+      assert.equal(!!c.goal.postureTrial,ready,mode);
+      assert.equal(!!pressed.length,ready && mode!=="standing",mode);
+      if (!ready)continue;
+      assert.equal(c.goal.distant,1);
+      if(mode==="later")live.push({...mob,guid:13});
+      if(mode==="approach")live[0].x-=3;
+      if(mode==="attack")c.bot.combat.underAttack=()=>true;
+      m.elapsed+=1000;
+      const trial=c.goal.postureTrial;
+      r.observe(pose,live,false);
+      assert.equal(!!trial.invalid,["later","attack","approach"].includes(mode),mode);
+    }
+  } finally {
+    if(original===undefined)delete globalThis.__hbSceneWasm;
+    else globalThis.__hbSceneWasm=original;
   }
 });
 

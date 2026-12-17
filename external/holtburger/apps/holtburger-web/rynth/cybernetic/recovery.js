@@ -335,7 +335,7 @@ export function fieldWithdrawal(c) {
   const { bot, memory: m } = c;
   const recent = [];
   let step, wedge, waitForUnlock = false, clearUntil = 0, lastKills = bot.combat.kills;
-  let nursingUntil=0,breakAway;
+  let nursingUntil=0,breakAway,loadedUntil=0;
   function observe(pose, hp, eligible, noKits) {
     const active = !!m.withdrawing;
     const field = eligible && m.recoveringSince == null && hp?.current > 0 && hp.max > 0 &&
@@ -343,6 +343,19 @@ export function fieldWithdrawal(c) {
     while (recent.length && (!field || c.now - recent[0].at > 10000)) recent.shift();
     const falling = !!field && (noKits || exhausted(c.stats)) && hp.current <= hp.max * .32 &&
       recent.some(r => r.hp - hp.current >= hp.max * .10);
+    // A traveller at 160% burden went from 94/126 to 11/126 HP.
+    // ACE caps a heal at five points per remaining stamina before
+    // ratings. Start clearing the group on the observed burst, while
+    // there's still enough stamina to use a kit. One refill during
+    // the walk shouldn't put the bot straight back into the group.
+    const loaded=field && !noKits && c.stats?.level>=10 && c.health?.load?.percent>=150 &&
+      !m.assignment && !m.pending && !m.dungeons?.open && !c.goal?.quest &&
+      !c.goal?.search && !c.goal?.investigation && !c.goal?.nest;
+    const reserve=staminaFraction(c.stats);
+    if (!loaded || !(reserve<.2)) loadedUntil=0;
+    else if (!active && reserve<=.12 && hp.current<=.75*hp.max &&
+        recent.some(r=>r.hp-hp.current>=.18*hp.max)) loadedUntil=c.now+15000;
+    const loadedRetreat=loadedUntil>c.now;
     // A hunt can stop at 45% HP even when a kit is available. A heal
     // restored 77 HP in two seconds, after which the pilot looted and
     // locked three more Shadows in the same group. Keep a short walk
@@ -390,7 +403,7 @@ export function fieldWithdrawal(c) {
       m.supplyRest={until:c.now+150000};
       c.emit("supply-rest",{hp:hp.current,target:Math.ceil(.81*hp.max),rate:study.lying.rate});
     }
-    const retreat = !!field && (!!breakAway || !!m.supplyRest || landing || depleted ||
+    const retreat = !!field && (!!breakAway || !!m.supplyRest || landing || depleted || loadedRetreat ||
       (active ? hp.current < hp.max * (nursingUntil>c.now ? .55:.35) : hp.current <= hp.max * .20 || falling));
     if (active !== retreat) {
       m.withdrawing = retreat;
@@ -408,7 +421,7 @@ export function fieldWithdrawal(c) {
       c.emit(retreat ? "retreat" : "retreat-end", { hp: hp?.current, max: hp?.max,
         stamina: c.stats?.vitals?.[3]?.current,
         hunt:breakAway ? hunt?.target : undefined,
-        depleted:depleted || undefined,
+        depleted:depleted || undefined, loaded:loadedRetreat || undefined,
         early: (retreat && hp.current > hp.max * .20) || undefined });
     }
     // A stationary breadcrumb retreat also blocks the short defensive
@@ -614,7 +627,32 @@ export function fieldFatigue(c) {
 export function fieldRest(c) {
   const { host, combat } = c.bot;
   const posture = postureStudy(c);
-  let lookout;
+  let lookout,perimeter;
+  // A tired traveller can stand beyond 48 m and still miss every
+  // chance to compare recovery rates. Require five seconds at the
+  // same spot with the same identified, distant, weak neighbours
+  // before trying a posture. The inner 48 m remains standing only.
+  function postureClear(pose,live,radius,eligible) {
+    const prior=perimeter;
+    perimeter=undefined;
+    const nearby=live.filter(p=>p.kind==="creature" && !(distance(pose,p)>radius));
+    if (!nearby.length) return true;
+    if (!eligible || nearby.length>3) return false;
+    const levels=c.research.creatureLevels, seen=new Map();
+    let stable=prior && c.now>=prior.last && c.now-prior.last<=2000 &&
+      distance(pose,prior.pose)<=2 && nearby.length===prior.seen.size;
+    for (const p of nearby) {
+      const metres=distance(pose,p), level=levels?.[p.wcid], range=awareness(p,levels);
+      const cell=p.objCellId&65535;
+      if (!(cell>=1 && cell<=64 && level>0 && level<.6*c.stats.level && range>=0 &&
+          metres>Math.max(48,2*range) && Math.abs(p.z-pose.z)<8) || seen.has(p.guid)) return false;
+      const old=prior?.seen.get(p.guid);
+      if (!old || old.wcid!==p.wcid || metres<old.metres-2) stable=false;
+      seen.set(p.guid,{wcid:p.wcid,metres:stable ? Math.max(old.metres,metres) : metres});
+    }
+    perimeter=stable ? {...prior,seen,last:c.now} : {pose:{...pose},seen,start:c.now,last:c.now};
+    return c.now-perimeter.start>=5000;
+  }
   // A tired traveller can run through several camps looking for 48 m
   // of empty terrain. After a sustained search, allow a standing stop
   // near a few identified weak creatures, well outside their awareness.
@@ -685,8 +723,13 @@ export function fieldRest(c) {
     if (!quiet) lookout=undefined;
     if (lookout && !previous) quietSince=undefined;
     const radius=withdrawing && m.healthRestStudy?.lying?.n>=2 && c.pack?.()?.kitUses===0 ? 48:60;
-    posture.observe(goal, quiet && (host.nearbyRangeM >= radius || host.nearbyRangeM === 0) &&
-      !live.some(p => p.kind === "creature" && distance(pose, p) <= radius));
+    const scan=quiet && !lookout && (host.nearbyRangeM >= radius || host.nearbyRangeM === 0);
+    if (!scan) perimeter=undefined;
+    const permitted=scan && postureClear(pose,live,radius,purpose===staminaKey && run &&
+      !run.dungeon && !run.supplier && !run.surface && !m.assignment && !m.pending &&
+      c.stats.level>=10 && hp>=.85*c.stats.vitals[1].max && (fraction<=.18 || resting) &&
+      c.pack?.()?.kitUses>=6);
+    posture.observe(goal,permitted);
     lastHp = hp;
     if (reason !== purpose) quietSince = undefined;
     reason = purpose;
@@ -755,7 +798,11 @@ export function fieldRest(c) {
       c.emit("field-rest",{ stamina:goal.initialStamina, target:goal.reserve, repeated:run.repeated });
     }
     if (host.snap.combatMode === 1) {
-      if (!goal.lookout) return posture.begin(goal);
+      if (!goal.lookout) {
+        posture.begin(goal);
+        if (perimeter && goal.postureTrial && !goal.postureTrial.invalid)
+          goal.distant=perimeter.seen.size;
+      }
       return;
     }
     if (goal.requestedAt == null) {
@@ -781,7 +828,7 @@ export function fieldRest(c) {
       const change = staminaFraction(c.stats) != null ? c.stats.vitals[3].current - goal.initialStamina : undefined;
       c.memory.lastBreak = staminaBreak({ at:c.now, outcome, change, elapsedMs:c.now-goal.start });
       c.emit("stamina-rest", { outcome, elapsedMs: c.now - goal.start, change, postureHold:goal.postureHold,
-        lookout:goal.lookout,
+        lookout:goal.lookout, distant:goal.distant,
         ...posture.finish(goal,outcome,change) });
       return;
     }
