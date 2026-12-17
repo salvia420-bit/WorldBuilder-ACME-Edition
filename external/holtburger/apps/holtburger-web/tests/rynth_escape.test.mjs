@@ -256,6 +256,30 @@ test("settled field recovery receives the live scan before a new journey",()=>{
   c.detach();
 });
 
+test("the end of an avoidance walk does not immediately pull the group back into combat",()=>{
+  for(const mode of ["escape","attack","locked","task","trial","next","failed","old","peer","ordinary","room"]) {
+    const {c,m,bot,host}=setup("Progression");
+    c.stats.level=32;
+    drive(c);
+    bot.combat.underAttack=()=>mode==="attack";
+    m.elapsed=mode==="old"?12500:6900;
+    c.goal={...goal,avoidLevel:mode==="ordinary"?undefined:mode==="peer"?35:50};
+    c.finish(mode==="failed"?"blocked":"success");
+    if(mode==="locked")bot.combat.locked=17;
+    if(mode==="task")m.assignment={};
+    if(mode==="trial")m.prospects.open={trial:true};
+    if(mode==="next")c.goal={...goal,start:c.now};
+    if(mode==="room")host.snap.pose={...pose,objCellId:0xabcd0101};
+    m.elapsed+=500;
+    const range=bot.combat.acquireRangeFn;
+    assert.equal(range(40),mode==="escape"?2.5:mode==="next"?5:mode==="room"?3.5:12,mode);
+    assert.equal(range(1),1,mode);
+    m.elapsed+=1500;
+    if(mode==="escape")assert.equal(range(40),12);
+    c.detach();
+  }
+});
+
 test("only the current short rest defers new buffs, with the actual interrupt recorded",()=>{
   const {c,m,bot,host}=setup("Progression");
   drive(c);

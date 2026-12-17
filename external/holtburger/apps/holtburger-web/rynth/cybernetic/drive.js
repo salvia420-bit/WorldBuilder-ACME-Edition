@@ -137,7 +137,7 @@ export function drive(c) {
     return [...(c.research.suppliers || []).filter(p=>distance(pose,p)<=460),
       ...(c.research.outdoorBuyers || []).filter(p=>distance(pose,p)<=240)];
   }
-  let walk, anchor, anchorAt, waitingDoor, closing, roomStep;
+  let walk, anchor, anchorAt, waitingDoor, closing, roomStep, clearedUntil;
   let positions = [];
   let backout;
   let hopProbe;
@@ -215,6 +215,11 @@ export function drive(c) {
       }
       if (m.places[g.key].streak >= 3) m.cooldown[g.key] = c.now + 30000;
     }
+    // The idle scan can run in the same tick that clears the goal.
+    // Don't widen an avoidance walk to a 12 m pull between bearings.
+    clearedUntil = study && outcome==="success" && g.kind==="scout" &&
+      g.avoidLevel>Math.max(c.stats.level+3,1.2*c.stats.level) && c.now-g.start<=12000 &&
+      !g.dungeon && !g.quest && !g.search && !g.investigation && !g.nest ? c.now+2000 : 0;
     if (outcome === "success") progress(m, false);
     if (outcome !== "success" || g.kind === "hunt")
       m.cooldown[g.key] = Math.max(m.cooldown[g.key] || 0, c.now + 12000);
@@ -361,6 +366,10 @@ export function drive(c) {
       const perimeter = fieldRange(normal, h.snap?.pose, c.goal, m.roaming, withdrawing, depleted);
       const acquisition = study ? travelRange(c,h.snap?.pose,live,perimeter) : perimeter;
       if (conserving && fatigue.clearing()) return 0;
+      if (clearedUntil>c.now && !c.goal && !combat.locked && !m.assignment && !m.pending &&
+          !dungeon?.active && !m.prospects?.open?.trial && h.snap?.pose?.objCellId &&
+          !isEnvCellId(h.snap.pose.objCellId) && combat.underAttack?.()===false)
+        return Math.min(acquisition,2.5);
       if (conserving || study?.travelling || dungeon?.travelling) return Math.min(acquisition, 4);
       // Let the current encounter resolve. Only the next acquisition on
       // this walk has to wait until we are within the transit perimeter.

@@ -2055,3 +2055,20 @@ recent price, at least 50 pyreals left over, pack space and a
 corroborated outdoor placement. Recheck on arrival. A transfer
 does not authorize a purchase and cannot shorten the original
 cooldown. A later visit needs its own shop and purchase receipts.
+
+### Keep avoidance through the idle scan
+
+Through 12:14 UTC, five unselected outdoor locks started beyond
+2.5 m without an incoming attack, against an opponent above both
+120% of the pilot's level and level plus three. Four began as an
+avoidance scout succeeded. At 12:03:49 the level 32 pilot finished
+running from level 50 Olthoi. Half a second later it acquired a
+Worker 11.4 m away. It followed the Worker back to the group,
+earned a kill, lost 85 HP across heals in the next lock, released
+the lock at 12:04:46 and died at 12:05:34 without moving again.
+
+Keep the 2.5 m contact range for at most two seconds between a
+short, successful avoidance walk and the next goal. An incoming
+attack, an existing lock, a contract or a trial still has its
+ordinary range. Check subsequent idle locks, peer awards and
+deaths separately. Two of the other three walks led to kills.
