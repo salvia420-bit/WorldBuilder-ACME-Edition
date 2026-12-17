@@ -1504,3 +1504,17 @@ changes were introduced and the last window predates the guard fix.
   require more than one distant sighting for 15 minutes. A second
   report, nearby peer placements or peer awards can support that
   choice. Leads within 1,200 m and in-band hunts remain available.
+- In twelve hours five deaths occurred within 1.5 m of a recent
+  detour on a withdrawal or stamina walk. Preserve the detour's
+  original position through combat and healing. When a pilot has
+  taken damage without moving, let normal blocked-heading selection
+  try a different direction once the action owner releases.
+- At 09:09 UTC an outdoor Banderling hunt entered an unnamed
+  building. Two Drudge Slaves downstairs and two Drudge Prowlers
+  upstairs were distinct placements. The existing four-of-one-kind
+  warning missed the group. The atlas has 332 same-type groups in
+  309 rooms after requiring two distinct placements. At 40% stamina
+  or less an exit attempt can now use that evidence with two
+  matching live residents in the same room, one already locked.
+  A viable return can reserve the next acquisition tick without
+  dropping the current fight or claiming a successful recall.

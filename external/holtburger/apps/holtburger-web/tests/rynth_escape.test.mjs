@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { indoorPairs } from "../rynth/cybernetic/knowledge.mjs";
 import { drive } from "../rynth/cybernetic/drive.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { protectSupplyRoom } from "../rynth/cybernetic/resupply.js";
-import { fieldFatigue, fieldRelease, fieldWithdrawal, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
+import { blockedEscape, fieldFatigue, fieldRelease, fieldWithdrawal, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { blockedScout, turnScout, recoveryContact } from "../rynth/cybernetic/roaming.js";
 import { RynthLootLoop } from "../rynth/loot_loop.js";
 import { RynthCombatLoop } from "../rynth/combat_loop.js";
@@ -35,6 +37,40 @@ function setup(action) {
     emit(type,data){events.push({type,...data});},get now(){return m.elapsed;}};
   return {c,m,bot,host,loot,unwedge,hp,events,calls,supplies};
 }
+
+test("a damaging stationary escape detour survives a combat interruption and retires only its own bearing",()=>{
+  for (const mode of ["stuck","leave","moving","resolved","light","cool","trade","kit","expired","indoors","quiet","ordinary"]) {
+    const {c,m,bot,hp}=setup("Progression");
+    const here={...pose}, north={...goal,x:pose.x,y:pose.y+48};
+    c.goal={...goal,detour:30,attempts:1,conserve:mode!=="ordinary",
+      escapeStep:{at:100,pose,hp:58,max:hp.max}};
+    m.fatigue={start:0};
+    c.stats.vitals[3].current=mode==="cool"?54:2;
+    m.elapsed=3000;
+    hp.current=41;
+    assert.equal(blockedEscape(c,here),undefined);
+    m.elapsed=4300;
+    bot.combat.locked=22;
+    assert.equal(blockedEscape(c,here),undefined);
+    bot.combat.locked=0;
+    if (mode==="light") hp.current=56;
+    if (mode==="trade") m.pending={kind:"buy"};
+    if (mode==="kit") c.supplyAfter=5000;
+    if (mode==="moving") here.x+=2;
+    if (mode==="expired") m.elapsed+=30000;
+    if (mode==="indoors") here.objCellId+=256;
+    if (mode==="resolved") here.cellResolved=false;
+    if (mode==="leave") c.goal.kind="leave";
+    if (mode==="quiet") delete m.fatigue;
+    const result=blockedEscape(c,here);
+    assert.equal(!!result,mode==="stuck",mode);
+    if (mode==="moving") assert.equal(blockedEscape(c,pose),undefined);
+    if (!result) continue;
+    assert.deepEqual(result,{elapsedMs:4200,lost:17});
+    blockedScout(m,pose,c.goal,"blocked");
+    assert.equal(turnScout([goal,north],m,pose)[0],north);
+  }
+});
 
 test("leave ordinary loot before a kitless supplier trip is lost to burden",()=>{
   for(const mode of ["load","lastSlot","poor","kit","indoor","reserved","busy","corpse","trophy",
@@ -536,6 +572,56 @@ function yaraq() {
   host.snap={pose:room,combatMode:1};
   return {...r,room,foe,st,check:interiorReserve(c)};
 }
+
+test("mixed buildings keep separate ACC pairs per room and never count a generated or duplicate placement",()=>{
+  const db=new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE entity(wcid INTEGER, name TEXT, kind TEXT, level INTEGER);
+      CREATE TABLE dungeon(lb INTEGER,name TEXT);
+      CREATE TABLE conflict(wcid INTEGER);
+      CREATE TABLE placement(lb INTEGER, cell INTEGER, wcid INTEGER, x REAL, y REAL, z REAL, via TEXT);
+      INSERT INTO entity VALUES(1632,'Drudge Slave','creature',15),(6,'Banderling Scout','creature',8),
+        (123,'Other','creature',18),(130,'Vendor','vendor',25);
+      INSERT INTO conflict VALUES(123);
+      INSERT INTO dungeon VALUES(2,'Vault');`);
+    const add=db.prepare("INSERT INTO placement VALUES(?,?,?,?,1,76,?)");
+    for (const id of [1632,6,123,130]) {
+      for (const cell of [0x10001,0x10102,0x20102])
+        for (const x of [1,2]) add.run(cell>>>16,cell,id,x,"placed");
+      for (const via of ["placed","placed","generated"]) add.run(1,0x10104,id,1,via);
+    }
+    assert.deepEqual(indoorPairs(db),{[0x10102]:[{wcid:1632,name:"Drudge Slave",level:15,n:2}]});
+  } finally { db.close(); }
+});
+
+test("a low-stamina exit with a locked pair protects the next unlock only while recall is available",()=>{
+  for (const mode of ["pair","floor","other","unknown","duplicate","far","lock","task","rested","no-exit","level","cooldown"]) {
+    const {m,c,bot,room,foe,st,events,check}=yaraq();
+    delete m.assignment;
+    delete c.research.indoorGroups;
+    c.stats.level=22;
+    c.goal={kind:mode==="no-exit"?"shop":"leave"};
+    c.research.indoorPairs={[room.objCellId]:[{wcid:foe.wcid,name:foe.name,level:mode==="level"?10:15,n:2}]};
+    const second={...foe,guid:foe.guid+1,x:foe.x+2};
+    st.current=mode==="rested"?120:49;
+    bot.combat.locked=mode==="lock"?0:foe.guid;
+    if (mode==="floor") second.z+=3;
+    if (mode==="other") second.objCellId++;
+    if (mode==="unknown") second.name+="s";
+    if (mode==="duplicate") second.guid=foe.guid;
+    if (mode==="far") second.x+=25;
+    if (mode==="task") m.assignment={subject:"Delivery"};
+    if (mode==="cooldown") m.cooldown.recall=5000;
+    assert.equal(check(room,[foe,second]),undefined);
+    assert.equal(check.ready,mode==="pair",mode);
+    assert.equal(events.some(e=>e.type==="interior-contact"),mode==="pair" || mode==="cooldown",mode);
+    m.elapsed=300;
+    bot.combat.locked=0;
+    assert.equal(check(room,[])?.reason,mode==="pair"?"stamina":undefined,mode);
+    check({...room,objCellId:room.objCellId+1},[]);
+    assert.equal(check.ready,false);
+  }
+});
 
 test("the Yaraq walk-in arms at 85 HP, survives an intervening heal and yields only after unlock",()=>{
   const {m,c,bot,room,foe,events,hp,st,check}=yaraq();

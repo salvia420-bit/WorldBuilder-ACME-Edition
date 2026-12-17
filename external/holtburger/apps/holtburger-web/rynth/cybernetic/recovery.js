@@ -13,6 +13,29 @@ import { awareness } from "./awareness.js";
 const key = "recover::field";
 const staminaKey = "recover::stamina";
 
+// Combat or a kit can interrupt a sidestep and reset the router's
+// anchor without any displacement. Keep one observation on the
+// actual scout until the first movement or a change of goal.
+export function blockedEscape(c,pose) {
+  const {goal:g,memory:m,stats,now,bot}=c;
+  const step=g?.escapeStep;
+  if (!step) return;
+  const hp=stats.vitals[1];
+  if (!(step.at<=now && now-step.at<=30000 && hp?.current>0 && hp.max===step.max &&
+      (pose?.objCellId&65535)>=1 && (pose.objCellId&65535)<=64 && pose.cellResolved!==false &&
+      distance(step.pose,pose)<=1.5)) {
+    delete g.escapeStep;
+    return;
+  }
+  if (g.kind!=="scout" || !(g.retreat || g.conserve) || !g.attempts || !g.detour ||
+      g.dungeon || g.quest || g.search || g.investigation || g.nest || !(distance(pose,g)>6) ||
+      !(m.fatigue || m.withdrawing) || m.recoveringSince!=null || m.pending || m.dungeons?.open ||
+      bot.combat.locked || bot.host.snap?.busy || supplyBusy(c) || now-step.at<3000 ||
+      !(hp.current<=.65*hp.max && step.hp-hp.current>=.05*hp.max &&
+        (hp.current<=.35*hp.max || staminaFraction(stats)<=.12))) return;
+  return {elapsedMs:now-step.at,lost:step.hp-hp.current};
+}
+
 // A refill between hits can hide the cost of standing still. Keep both
 // the net drop and the sum of observed losses for one continuous stop.
 function trackDamage(hold,pose,hp,now,gapMs=5000) {
@@ -276,28 +299,43 @@ export function dungeonRecovery(c, releaseEvent="dungeon-release") {
 export function interiorReserve(c) {
   const {bot,memory:m}=c;
   let visit;
-  return (pose,live)=>{
+  function check(pose,live) {
+    check.ready=false;
     const block=pose?.objCellId>>>16, groups=c.research?.indoorGroups?.[block];
+    const pairs=c.research?.indoorPairs?.[pose?.objCellId];
     const hp=c.stats?.vitals?.[1],st=c.stats?.vitals?.[3],level=c.stats?.level;
-    if (!groups?.length || !isEnvCellId(pose?.objCellId) || pose.cellResolved===false ||
+    if (!(groups?.length || pairs?.length) || !isEnvCellId(pose?.objCellId) || pose.cellResolved===false ||
         !m.quests.earlyExit || m.dungeons?.open || m.recoveringSince!=null ||
         !(level>=10 && hp?.current>0 && hp.max>0 && st?.max>0 && st.current>=0)) {
       visit=undefined;
       return;
     }
-    if (visit && (visit.block!==block || c.now-visit.last>90000)) visit=undefined;
+    if (visit && (visit.block!==block || visit.room && visit.room!==pose.objCellId ||
+        c.now-visit.last>90000)) visit=undefined;
     const witness=live?.find(p=>p.kind==="creature" && p.guid && isEnvCellId(p.objCellId) &&
       p.objCellId>>>16===block && Math.abs(p.z-pose.z)<=4 && distance(pose,p)<=24 &&
-      groups.some(row=>row.level>=.8*level && row.wcid===p.wcid && row.name===p.name) &&
+      groups?.some(row=>row.level>=.8*level && row.wcid===p.wcid && row.name===p.name) &&
       (p.guid===bot.combat.locked || c.goal?.kind==="hunt" && p.wcid===c.goal.wcid ||
         m.assignment?.target===p.name && assignedQuarry(c,p.wcid)));
-    if (witness) {
+    // A chase can cross a building threshold while the pilot is
+    // already low on stamina. Require an actual exit attempt, the
+    // current attacker and a distinct second resident on this floor.
+    const pair=!witness && c.goal?.kind==="leave" && !m.assignment && st.current<=.4*st.max &&
+      bot.combat.locked && pairs?.find(row=>{
+        if (row.level<.6*level) return false;
+        const ids=new Set(live?.filter(p=>p.kind==="creature" && p.guid && p.objCellId===pose.objCellId &&
+          p.cellResolved!==false && p.wcid===row.wcid && p.name===row.name &&
+          Math.abs(p.z-pose.z)<=1.5 && distance(pose,p)<=18).map(p=>p.guid));
+        return ids.has(bot.combat.locked) && ids.size>=2;
+      });
+    if (witness || pair) {
       if (!visit) {
-        const row=groups.find(r=>r.wcid===witness.wcid);
+        const row=pair || groups.find(r=>r.wcid===witness.wcid);
         visit={block,at:c.now,source:row.wcid,uses:c.pack()?.kitUses,stamina:st.current,
+          room:pair ? pose.objCellId:undefined,
           recovery:dungeonRecovery(c,"interior-release")};
         c.emit("interior-contact",{lb:block,wcid:row.wcid,residents:row.n,level:row.level,
-          kitUses:visit.uses,hp:hp.current,stamina:st.current});
+          room:visit.room,kitUses:visit.uses,hp:hp.current,stamina:st.current});
       }
       visit.last=c.now;
     }
@@ -323,9 +361,14 @@ export function interiorReserve(c) {
       return;
     }
     visit.recovery.clear(pose,true);
+    // Combat may confirm a kill and select its next target on the
+    // same tick. Suppress only that next selection while the return
+    // is viable. The caller still requires an unlocked tick to recall.
+    check.ready=true;
     if (bot.combat.locked) return;
     return {interior:block,reason:visit.reason,hp:hp.current,stamina:st.current,kitUses:uses};
-  };
+  }
+  return check;
 }
 
 function approachCrowd(c,pose,live) {

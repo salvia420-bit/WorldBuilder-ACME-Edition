@@ -34,7 +34,7 @@ import { abandonOnWithdrawal, blockedScout, clearingDanger, fieldRange, fieldStr
 import { fieldRoutes } from "./terrain.js";
 import { fieldStudy, observeGrounds, pursuingPeer, preferredPeer, passingThrough, travelRange, sharedQuarry } from "./prospect.js";
 import { origin, prioritize } from "./learning.js";
-import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller, interiorReserve } from "./recovery.js";
+import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller, interiorReserve, blockedEscape } from "./recovery.js";
 
 function nearby(h) {
   const rows = [];
@@ -339,7 +339,7 @@ export function drive(c) {
       priorKills = combat.kills;
       lootWindow = c.now + 6000;
     }
-    if (m.recoveringSince != null || m.pending?.kind === "recall" || escaping() && !combat.locked ||
+    if (m.recoveringSince != null || m.pending?.kind === "recall" || (escaping() || interior?.ready) && !combat.locked ||
         transfer?.focus() || returning() || crossing() ||
         (lootWindow > c.now && !bot.loot?.deferNewCorpses)) return 0;
     if (localScan?.until > c.now && !m.pending && !withdrawing && !conserving) return Math.min(normal,12);
@@ -616,6 +616,11 @@ export function drive(c) {
       dungeon.visited ? exclusions() : undefined);
     if (adaptive && m.quests.earlyExit && !trip) {
       rest.observe(pose, live, withdrawing);
+      const stuck=study && blockedEscape(c,pose);
+      if (stuck) {
+        emit("escape-blocked",{key:c.goal.key,...stuck});
+        c.finish("blocked");
+      }
       if (conserving && !combat.locked && !m.pending && !c.goal?.conserve &&
           abandonOnWithdrawal(c.goal, pose)) c.finish("superseded");
       if (withdrawing && !combat.locked && !m.pending && abandonOnWithdrawal(c.goal, pose)) {
@@ -1290,6 +1295,10 @@ export function drive(c) {
       emit("detour", { key: goal.key, pose, hop, preview: !!preview, ramp:ramp ? true : undefined,
         ...(nearbyDoors.length && { nearbyDoors, matched: door?.guid, nextLeg: remaining[0] }) });
       goal.detour = d;
+      if (study && goal.kind==="scout" && (goal.retreat || goal.conserve) && !isEnvCellId(pose.objCellId)) {
+        const hp=c.stats.vitals[1];
+        goal.escapeStep ??= {at:c.now,pose:{...pose},hp:hp.current,max:hp.max};
+      }
       start([hop, ...remaining]);
     }
   }

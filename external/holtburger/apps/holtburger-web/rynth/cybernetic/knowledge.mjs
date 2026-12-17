@@ -267,6 +267,22 @@ export function relationships(claims) {
   return edges;
 }
 
+// A surface building can contain pairs on different floors. Count
+// unique placements in one room, never the whole landblock or a
+// generated population. The client still needs both live identities.
+export function indoorPairs(db) {
+  const rooms={};
+  const pairs=db.prepare(`SELECT cell,e.wcid,e.name,e.level,count(*) n FROM
+    (SELECT DISTINCT lb,cell,wcid,x,y,z FROM placement
+      WHERE via='placed' AND (cell & 65535)>=256) p
+    JOIN entity e USING(wcid) LEFT JOIN dungeon d USING(lb)
+    WHERE d.name IS NULL AND e.kind='creature' AND e.level>=10 AND
+      NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=e.wcid)
+    GROUP BY p.cell,e.wcid HAVING count(*)>=2 ORDER BY p.cell,e.wcid`);
+  for (const {cell,...row} of pairs.iterate()) (rooms[cell]??=[]).push(row);
+  return rooms;
+}
+
 export function worldModel(db, observations = []) {
   const claims = db.prepare("SELECT kind,name,property,value,refs FROM claim").all()
     .map(c => ({ ...c, basis: "claim", value: JSON.parse(c.value), refs: JSON.parse(c.refs) }));
@@ -376,7 +392,7 @@ export function worldModel(db, observations = []) {
   return {
     // Send only compact planning inputs across the Playwright boundary.
     rules: { offers, contracts, listed, grounds, fieldResults:results, dungeons,
-      indoorGroups,
+      indoorGroups,indoorPairs:indoorPairs(db),
       trophies:trophyGuide(db,dungeons.sites,dungeons.network),
       stones,magicVendors,outdoorBuyers,itemMagic:itemMagicGuide(claims,JSON.parse(readFileSync(new URL("../spell_ladders.json",import.meta.url),"utf8")),{
         spells:JSON.parse(readFileSync(new URL("../../data/spells-catalog.json",import.meta.url),"utf8")).spells,
