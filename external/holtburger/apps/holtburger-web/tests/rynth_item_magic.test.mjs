@@ -7,6 +7,7 @@ import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {magicInventory,magicMarket,magicNeeds,magicOrder,tryShopStairs} from "../rynth/cybernetic/magic_shop.js";
 import {missingAura,weaponMagic} from "../rynth/cybernetic/weapon_magic.js";
 import {localPreparation} from "../rynth/cybernetic/resupply.js";
+import {focusTrip} from "../rynth/cybernetic/dungeons.js";
 import {starterSkills} from "../rynth/cybernetic/character.js";
 import {computeSkillBudget} from "../plugins/character-creation.js";
 import {RynthWebHost,observeLoginSkills} from "../rynth/webhost.js";
@@ -400,6 +401,50 @@ test("make room for a first formula after two real packs filled, preserving the 
   items.push({...bag,guid:224});
   room.packs.push({guid:224,cap:24,free:0});
   assert.notEqual(order()?.wcid,136);
+});
+
+test("fund a known first focus through a personally quoted counter on the Town Network",()=>{
+  const {c,items,host,pose,m,room,money,sheet}=traditional();
+  Object.assign(m,{meleeBuild:true,level:26,elapsed:c.now,dungeons:{townUntil:{}}});
+  c.health={deficit:0,pressure:0};
+  c.life={conversion:{training:2}};
+  c.research.trade={};
+  items.push({wcid:691,stackSize:4},{wcid:20631,stackSize:4});
+  sheet();
+  money.stackSize=28319;
+  const gate={...pose,x:35,wcid:29111},landing={...pose,objCellId:0x24440001};
+  const town={name:"Market",gate:{...pose,wcid:42824},landing,grounds:[]};
+  c.research.dungeons={network:{lb:7,gates:[gate],towns:[town]}};
+  const seller={...landing,x:125,objCellId:0x24440125,wcid:20215,name:"Apprentice Scrivener of Item and War Magic",
+    kind:"vendor",via:"placed"};
+  const key="shop:20215:"+seller.objCellId;
+  c.research.magicVendors=[seller];
+  const line={wcid:15269,price:25000};
+  const q={at:c.now-300000,lines:[line]};
+  m.markets={[key]:{blocked:0,quote:{at:q.at}}};
+  host.TryGetPackRoomCached=()=>room;
+  host.RecallToLifestone=()=>true;
+  const pack={kitUses:11,burdenPercent:98};
+  const trip=(live=[],admits=()=>true)=>focusTrip(c,pose,items,live,admits,pack);
+  assert.equal(trip(),undefined);
+  m.magicStock={[key]:q};
+  assert.equal(trip().plan.focusSeller,key);
+  assert.equal(trip().plan.price,25000);
+  assert.equal(trip([{...pose,kind:"creature"}]),undefined);
+  assert.equal(trip([],p=>p.wcid!==42824),undefined);
+  for (const [obj,k,v] of [[line,"price",30000],[money,"stackSize",25005],[m.markets[key],"blocked",1],
+      [c.magic,"lead",0],[c.magic,"focus",true],[c.magic,"tapers",0],[c.life.conversion,"training",1],
+      [room.containers,"free",0],[m.dungeons.townUntil,42824,c.now+1],[q,"at",c.now-21600001],
+      [pack,"burdenPercent",105],[seller,"x",260]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(trip(),undefined,k);
+    obj[k]=old;
+  }
+  m.returnPoint={...pose,objCellId:0x39340001,at:c.now-3600000};
+  gate.objCellId=m.returnPoint.objCellId;
+  assert.deepEqual(trip().home,m.returnPoint);
+  m.recallAfter=c.now+90;
+  assert.equal(trip(),undefined);
 });
 
 test("a nearby ingredient stop can precede a departure after reading the first scroll",()=>{

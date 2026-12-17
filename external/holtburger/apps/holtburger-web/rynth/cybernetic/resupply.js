@@ -10,6 +10,31 @@ import { distance } from "./trail.js";
 import { tile } from "./planner.js";
 import { magicMarket, magicNeeds } from "./magic_shop.js";
 import { staminaMarket, staminaNeeds } from "./stamina.js";
+import { foci } from "./item_magic.js";
+
+// A new sale can make a previously unaffordable focus available. Only
+// travel for a missing focus when it completes an immediately usable
+// spell and this hunter has actually opened the seller's inventory.
+export function focusSellers(c,items) {
+  const {memory:m,now,magic:s,research:r,bot}=c;
+  if (!(r?.trade && m.meleeBuild && s?.caster && s.training>=2 && !s.focus && s.tier>=1 &&
+      s.lead>0 && s.tapers>0 && c.life?.conversion?.training>=2 && c.kitUses>=6 &&
+      s.auras.some(a=>a.book.some(id=>r.itemMagic.auras.find(p=>p.category===a.category)
+        ?.spells.some(spell=>spell.id===id && spell.tier===1))) &&
+      !items.some(i=>i.wcid===foci))) return [];
+  const room=bot.host.TryGetPackRoomCached?.();
+  if (!(room?.containers?.free>=1 && room.main.free>=2 && room.freeItemSlots>=2)) return [];
+  const coins=count(items,273),out=[];
+  for (const p of r.magicVendors || []) {
+    if (p.kind!=="vendor" || p.via!=="placed" || !p.wcid || !p.name) continue;
+    const key="shop:"+p.wcid+":"+tile(p),site=m.markets?.[key],q=m.magicStock?.[key];
+    if (site?.blocked!==0 || m.cooldown[key]>now ||
+        !(q?.at<=now && now-q.at<21600000 && site.quote?.at>=q.at)) continue;
+    const price=q.lines?.find(i=>i.wcid===foci)?.price;
+    if (price>0 && price<=25000 && coins-price>=100) out.push({p,key,price});
+  }
+  return out;
+}
 
 // Reassess the remaining inventory after each transaction. A successful
 // gem sale need not end the visit while a shopkeeper still buys weapons.
@@ -45,7 +70,9 @@ export function townCounters(c,pose,items,live) {
   for (const {p,key,metres,site} of places.values()) {
     const {n,known}=likelySales(p,site,room.goods,now);
     const supply=staminaMarket(m,bottles,p,key,metres);
-    const spell=magicMarket(m,magic,p,key,metres);
+    const reserved=m.focusVisit?.key===key && m.focusVisit.until>now &&
+      magic?.wanted.some(i=>i.wcid===foci) && m.focusVisit.price<=coins-100;
+    const spell=reserved || magicMarket(m,magic,p,key,metres);
     const kits=held<kitTarget && (metres<=90 || !held && metres<=180) &&
       room.main.free>=3 && room.freeItemSlots>(m.auraAt==null ? 8:4) && coins>=120 && burden>0 && burden<=96 &&
       (site?.quote?.kitCost>0 && site.quote.kitCost<=20 && site.quote.at<=now && now-site.quote.at<21600000 ||
@@ -53,7 +80,7 @@ export function townCounters(c,pose,items,live) {
     const sale=n>0 && (n>=3 || known || recent || burden>=95 || metres<=60);
     if (!(sale || spell || supply || kits)) continue;
     const score=Math.max(sale ? 150+Math.min(22,n)+(known ? 8:0)+(burden>=95 ? 14:0):0,
-      supply ? 169:0,spell ? m.auraAt==null ? 176:158:0,kits ? !held ? 199:146:0);
+      supply ? 169:0,reserved ? 235:spell ? m.auraAt==null ? 176:158:0,kits ? !held ? 199:146:0);
     stops.set(key,{p,priority:score+(metres<=5 ? 70:0),buyer:sale ? known ? "quote":"title":undefined,
       provisionShop:!!supply,magicShop:!!spell,restock:true,
       errand:sale ? "sell" : supply ? "stamina" : spell ? "magic" : "kits"});
