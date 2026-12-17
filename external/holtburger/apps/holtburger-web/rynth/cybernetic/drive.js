@@ -33,7 +33,7 @@ import { dungeonStudy } from "./dungeons.js";
 import { rampDetour } from "./rooms.js";
 import { laboratory } from "./experiment.js";
 import { abandonOnWithdrawal, blockedScout, clearingDanger, fieldRange, fieldStranded, observeRoaming, repeatedPull,
-  retreatOptions, roamOptions, newThreat, saferHeading, turnScout, tryHop, stalledWalk, stalledContact, recoveryContact,
+  retreatOptions, roamOptions, newThreat, saferHeading, turnScout, tryHop, stalledWalk, stalledContact, stalledBystander, recoveryContact,
   elevatedExit, elevatedStall } from "./roaming.js";
 import { fieldRoutes } from "./terrain.js";
 import { fieldStudy, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, passingThrough, travelRange, sharedQuarry } from "./prospect.js";
@@ -352,6 +352,7 @@ export function drive(c) {
   // replacement golem here previously starved the return trip indefinitely.
   let lootWindow = 0, priorKills = combat.kills, withdrawing = m.withdrawing === true;
   let localScan, scanAfter = 0, divertAfter = 0, approachAfter = 0;
+  const scans=[];
   const returning = () => !m.quests.earlyExit && ((!m.quests.central && (m.quests.training || items.some(i => i.wcid === 12709))) ||
     (m.quests.foreman && !m.quests.wasp && items.some(i => i.wcid === 13089)));
   // At the Sanamar doorway the outdoor scan acquired the same target
@@ -739,6 +740,10 @@ export function drive(c) {
           if (!p || p.guid !== localScan.guid || localScan.until <= c.now) localScan = null;
         } else if (p?.guid) {
           localScan = { guid:p.guid, until:c.now + 6000 };
+          if (!recovery) {
+            scans.push({guid:p.guid,wcid:p.wcid,at:c.now});
+            if (scans.length>2) scans.shift();
+          }
           scanAfter = c.now + 60000;
           emit("field-scan",{ wcid:p.wcid, metres:distance(pose,p), stamina:c.stats.vitals[3]?.current,
             recovery:recovery ? true:undefined });
@@ -1419,7 +1424,9 @@ export function drive(c) {
   const refreshed = () => m.lastRefresh != null && c.now - m.lastRefresh < 900000;
   c.fieldRefresh = () => (kernel.action === "Progression" ||
     lab && kernel.action === "Unwedge" && bot.unwedge?.state === "RETREAT") &&
-    !refreshed() && pinned(lab ? stalledWalk : fieldStranded);
+    !refreshed() && (pinned(lab ? stalledWalk : fieldStranded) ||
+      !!lab && scans.length===2 && !localScan && scanCell===h.snap.pose?.objCellId &&
+      c.now-scanAt<=2000 && pinned(()=>stalledBystander(c,h.snap.pose,live,scans)));
   function affordable() {
     if (c.now < nextRaise || waitingDoor || transfer?.focus()) return;
     // A rank request does not own movement. Long field walks should

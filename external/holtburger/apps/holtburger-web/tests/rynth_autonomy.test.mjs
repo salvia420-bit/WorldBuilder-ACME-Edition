@@ -14,7 +14,7 @@ import { development, unlock } from "../rynth/cybernetic/development.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
 import { headOrder, upgrade } from "../rynth/cybernetic/outfit.js";
 import { abandonOnWithdrawal, blockedScout, fieldRange, fieldStranded, observeRoaming, repeatedPull, retreatOptions,
-  roamOptions, saferHeading, newThreat, clearingDanger, turnScout, stalledWalk, stalledContact, tryHop,
+  roamOptions, saferHeading, newThreat, clearingDanger, turnScout, stalledWalk, stalledContact, stalledBystander, tryHop,
   elevatedStall, elevatedExit } from "../rynth/cybernetic/roaming.js";
 import { crossesWall, steepTerrain, fieldRoutes } from "../rynth/cybernetic/terrain.js";
 import { approachStep, detour, seaLeg, resumeApproach } from "../rynth/cybernetic/outdoor.js";
@@ -3981,6 +3981,40 @@ test("field recall requires a continuous stationary track, four independent fail
   assert.equal(stuck({ roaming:{ recent:recent.filter(p=>p.at!==180000) } }), false);
   recent.at(-20).xy[0] += 2;
   assert.equal(stuck(), false);
+});
+
+test("a level 15 bystander at 9 m cannot block a local refresh indefinitely",()=>{
+  const m=freshMemory(1);
+  m.quests.earlyExit=true;
+  for(let i=0;i<=40;i++) {
+    m.elapsed=i*5000;
+    observeRoaming(m,pose,true,()=>{});
+  }
+  for(let i=0;i<4;i++) m.places["scout:"+i]={at:m.elapsed-10000-i*15000,outcome:"blocked"};
+  const actor={...pose,guid:25,wcid:29299,kind:"creature",x:pose.x+9.38};
+  const hp={max:144,current:144},st={max:206,current:206};
+  const scans=[{...actor,at:100000},{...actor,at:190000}];
+  const c={memory:m,now:m.elapsed,goal:{kind:"scout"},bot:{host:{nearbyRangeM:48},
+    combat:{locked:false,underAttack:()=>false}},stats:{vitals:{1:hp,3:st},level:30},
+    research:{creatureLevels:{29299:15,11:28}}};
+  const refresh=(live=[actor],tries=scans,change={})=>stalledBystander({...c,...change},pose,live,tries);
+  assert.ok(refresh());
+  assert.equal(fieldStranded(m,pose,[actor],hp,false),false);
+  assert.equal(stalledWalk(m,pose,[actor],hp,false),false);
+  for(const tries of [[],[scans[0]],[{...scans[0],guid:1},scans[1]],[scans[0],{...scans[1],at:199000}]])
+    assert.equal(refresh(undefined,tries),false);
+  for(const live of [[],[{...actor,x:pose.x+6}],[actor,{...actor,kind:"door"}],
+    [actor,{...actor,wcid:11,x:pose.x+25}],[actor,{...actor,wcid:31,x:pose.x+18}]])
+    assert.equal(refresh(live),false);
+  for(const change of [{memory:{...m,injury:{at:m.elapsed-20000}}},{memory:{...m,fatigue:{}}},
+    {memory:{...m,prospects:{open:{}}}},{goal:{kind:"shop"}},{goal:{kind:"scout",journey:true}},
+    {bot:{...c.bot,combat:{underAttack:()=>true}}},{bot:{...c.bot,host:{nearbyRangeM:12}}}])
+    assert.equal(refresh(undefined,undefined,change),false);
+  st.current=193;
+  assert.equal(refresh(),false);
+  st.current=206;
+  hp.current=143;
+  assert.equal(refresh(),false);
 });
 
 test("a recent recall cannot mask an immobile field walk, and one low hop needs a clear path", () => {

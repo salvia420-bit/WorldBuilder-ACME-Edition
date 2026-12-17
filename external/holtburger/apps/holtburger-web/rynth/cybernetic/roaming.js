@@ -348,6 +348,31 @@ export function stalledWalk(m, pose, live, hp, underAttack) {
     pinned(m,pose,live,hp,120000,90000,3,safe ? 18 : 24);
 }
 
+// The same distant Crimini Thrungus survived four ordinary acquisition
+// scans while twelve different walks failed. Only a local scene refresh
+// may use this exception. The larger recall clearance stays in force.
+export function stalledBystander(c,pose,live,scans) {
+  const {memory:m,stats,now,bot:{combat,host},goal}=c;
+  const hp=stats.vitals[1], st=stats.vitals[3], [a,b]=scans;
+  if (!b || !(b.at-a.at>=60000 && b.at-a.at<=180000 && now-b.at>=6000 && now-b.at<=90000) ||
+      !a.guid || a.guid!==b.guid || !a.wcid || a.wcid!==b.wcid ||
+      combat.locked || combat.underAttack?.()!==false || !(host.nearbyRangeM===0 || host.nearbyRangeM>=48) ||
+      m.prospects?.open || m.dungeons?.open || m.fatigue || m.supplyRest || m.burdenHold || m.magicSwap ||
+      m.danger?.until>now || m.injury?.at>now-60000 ||
+      !field(goal) || goal.retreat || goal.journey || goal.dungeon || goal.conserve ||
+      !(hp?.current===hp?.max && st?.max>0 && st.current>=.98*st.max) ||
+      !still(m,pose,hp,180000,150000,3)) return false;
+  const blocked=stalledContact(m,pose,goal,live,hp);
+  if (!blocked || blocked.guid!==b.guid || blocked.wcid!==b.wcid || distance(pose,blocked)<8) return false;
+  let count=0;
+  for (const p of live) {
+    if (p.kind!=="creature" || distance(pose,p)>48) continue;
+    const level=c.research?.creatureLevels?.[p.wcid];
+    if (++count>3 || !(level>0 && level<=.6*stats.level)) return false;
+  }
+  return count>0;
+}
+
 // Give a pinned outdoor walk one ordinary low jump before a refresh.
 // Preserve the current movement owner. Require loaded, nearly level
 // terrain ahead, clear of buildings, enemies and portals.
