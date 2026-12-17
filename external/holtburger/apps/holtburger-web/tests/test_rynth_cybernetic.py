@@ -22,6 +22,25 @@ spec.loader.exec_module(review)
 
 
 class ReviewTest(unittest.TestCase):
+    def test_monitor_counts_receipts_and_unique_buyers_separately_from_counters_opened(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(1,"confirmed",dict(kind="shop",key="shop:3:3")),
+                (2,"confirmed",dict(kind="sell",key="shop:1:1",sold=[5,6],received=120)),
+                (3,"confirmed",dict(kind="sell",key="shop:1:1",received=60)),
+                (4,"confirmed",dict(kind="sell",key="shop:2:2",received=20)),
+                (5,"confirmed",dict(kind="buy",wcid=628,spent=187,amount=11)),
+                (6,"unconfirmed",dict(kind="buy",wcid=628,amount=2)),
+                (7,"confirmed",dict(kind="buy",wcid=2470,spent=2805,amount=11,stamina=True)),
+                (8,"confirmed",dict(kind="buy",wcid=1588,spent=50,amount=1)),
+                (9,"confirmed",dict(kind="study",wcid=1588,spell=35))]
+        counts = review.summarize(prior, rows, 100)["events"]
+        self.assertEqual(counts["sell"],4)
+        self.assertEqual(counts["saleProceeds"],200)
+        self.assertEqual(counts["distinctBuyers"],2)
+        self.assertEqual(counts["handyKitsBought"],11)
+        self.assertEqual(counts["elixirsBought"],11)
+        self.assertEqual(counts["tierOneAurasLearned"],1)
+
     def test_burden_exhaustion_and_supplies_are_observed_apart_from_downtime(self):
         prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
         sample = dict(hp=82, stamina=0, maxStamina=213, pack=dict(burdenPercent=141))

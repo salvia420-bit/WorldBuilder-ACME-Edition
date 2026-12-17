@@ -91,6 +91,7 @@ def encounter_quality(pairs):
 def summarize(prior, rows, end, levels=None):
     pairs = []
     magic = {}
+    buyers = set()
     prev = prior["sample"][1]
     first = prev.get("at")
     last_xp = prior["xp"][1].get("at", 0)
@@ -328,7 +329,7 @@ def summarize(prior, rows, end, levels=None):
             if e.get("deficit", 0) > 0:
                 counts["belowHealthTarget"] += 1
         elif kind == "item-magic":
-            magic = include(e, "tier training current focus")
+            magic = include(e, "tier training current focus lead tapers")
             if e.get("conversion"):
                 magic["conversion"] = include(e["conversion"], "training current ranks")
         elif kind == "stamina-demand":
@@ -644,6 +645,18 @@ def summarize(prior, rows, end, levels=None):
             if (e.get("kitCost") or 0) > 0:
                 counts["kitOffers"] += 1
         elif kind == "confirmed":
+            if e.get("kind") == "sell" and (e.get("received") or 0)>0:
+                counts["saleProceeds"] += e["received"]
+                if str(e.get("key")).startswith("shop:"):
+                    buyers.add(e["key"])
+                    counts["distinctBuyers"] = len(buyers)
+            if e.get("kind") == "buy" and (e.get("spent") or 0)>0:
+                field = {628:"handyKitsBought",2470:"elixirsBought",15269:"fociBought",
+                         691:"leadBought",20631:"tapersBought"}.get(e.get("wcid"))
+                if field:
+                    counts[field] += e.get("amount") or 1
+            if e.get("kind")=="study" and e.get("wcid") in (1588,1880,1885,1895):
+                counts["tierOneAurasLearned"] += 1
             if e.get("kind") == "buy" and e.get("stamina") and e.get("wcid") in (378,2470):
                 counts["bottlesBought"] += e.get("amount",1)
             if e.get("kind") == "cook" and e.get("wcid")==23329:
@@ -725,6 +738,8 @@ def summarize(prior, rows, end, levels=None):
             counts[kind] += 1
             if kind == "retreat" and e.get("early"):
                 counts["earlyRetreats"] += 1
+                if e.get("pursuer"):
+                    counts["pursuitRetreats"] += 1
                 if e.get("stamina") == 0:
                     counts["exhaustedRetreats"] += 1
     played = current["at"] - first if current else 0
@@ -809,6 +824,8 @@ def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
                  "aurasActive","conversionLearned","portalTies","portalRecalls","lifestoneSpellRecalls",
                  "bottlesBought","bottlesUsed","staminaFoodUsed","reportedStamina","rationsMade",
                  "staminaIncidents","revitalized","zeroHeals","sell",
+                 "pursuitRetreats","doorStateDisagreements","saleProceeds","distinctBuyers",
+                 "handyKitsBought","elixirsBought","tapersBought","leadBought","fociBought","tierOneAurasLearned",
                  "trophyPlans","trophyPickups","trophyTransfers","trophyTurnIns","trophyUnconfirmed","trophyXp")
         runs = {}
         for name in names:
@@ -817,7 +834,8 @@ def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
             seconds = report["playedSec"]
             runs[name] = {**report["encounters"], "level":report["level"], "playedSec":seconds,
                           "unplayedSec":round(max(0,interval/1000-seconds),1),
-                          "burdenPercent":report["pack"].get("burdenPercent"),"magic":report["magic"],
+                          **{k:report["pack"].get(k) for k in ("burdenPercent","kits","kitUses","pyreals","free")},
+                          "magic":report["magic"],
                           **{k+"Sec":report["seconds"].get(k,0) for k in
                              ("burdenObserved","overCapacity","staminaObserved","exhausted")},
                           "xpPerMinute":round(60*counts.get("xp",0)/seconds) if seconds else None,
