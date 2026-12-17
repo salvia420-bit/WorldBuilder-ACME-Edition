@@ -155,11 +155,24 @@ function paidInterruption(e) {
     e.remaining<=96 && e.fieldXp>0 && e.level>=10 && e.target>=.8*e.level && e.target<=1.2*e.level;
 }
 
+// An approach stopped 803 m before a group with six personal awards.
+// Do not treat the failed walk as two hours of evidence against the
+// destination. Only a substantial advance towards a proven group earns
+// one retry, and later selection still screens health, losses and hazards.
+function missedGroup(plan,level,remaining,duration) {
+  const mix=plan?.outcomes;
+  return !!(Number.isInteger(level) && level>=10 && plan?.challenge && !plan.short && !plan.trial && plan.level===level &&
+    plan.target>=.8*level && plan.target<=level && plan.personal>=4 &&
+    mix?.peers>=4 && mix.peers<=mix.total && mix.peers*3>=2*mix.total &&
+    duration>=90000 && duration<600000 && remaining>240 && plan.metres-remaining>=240);
+}
+
 // Earlier journals stored only an expiry and a point. Correct a live
 // cooldown only when the recorded result exactly identifies it. A
 // client restart en route provided no observation of the proposed site.
-export function reconsiderInterrupted(s,now,rows,level) {
+export function reconsiderInterrupted(s,now,rows,level,journeys=[]) {
   const attempts=new Map();
+  const plans=new Map(Array.from(journeys,row=>JSON.parse(row.data)).map(p=>[p.at,p]));
   for (const e of Array.from(rows,row=>JSON.parse(row.data)).sort((a,b)=>a.at-b.at)) {
     if (e.at<=now && now-e.at<900000) rememberLongWalk(s,e,level);
     const paid=paidInterruption(e);
@@ -175,11 +188,14 @@ export function reconsiderInterrupted(s,now,rows,level) {
     }
     const stalled=e.reason==="stalled" && e.challenge && e.remaining<=240 && e.remaining>72 &&
       e.target>=.8*level && e.target<=1.2*level;
+    const plan=plans.get(e.at-e.duration);
+    const missed=e.reason==="stalled" && e.challenge && plan?.key===e.key && e.level===level &&
+      plan?.target===e.target && missedGroup(plan,level,e.remaining,e.duration);
     const tired=e.reason==="fatigue" && e.challenge && e.remaining>240 && e.travelMs>=90000 &&
       e.target>=.8*level && e.target<=1.2*level;
-    const previous=tired && (e.at-attempts.get(e.key)<reviewApproach || e.retry===false);
-    if (tired) attempts.set(e.key,e.at);
-    if ((e.reason!=="session" && !tired && !stalled) || previous || e.wait!==7200000 || !(e.at<=now && e.at+e.wait>now) ||
+    const previous=(tired || missed) && (e.at-attempts.get(e.key)<reviewApproach || e.retry===false);
+    if (tired || missed) attempts.set(e.key,e.at);
+    if ((e.reason!=="session" && !tired && !stalled && !missed) || previous || e.wait!==7200000 || !(e.at<=now && e.at+e.wait>now) ||
         e.travelMs!==e.duration || e.fieldXp!=null || e.matched!=null) continue;
     const row=s.cooldowns.find(p=>p.until===e.at+e.wait &&
       p.center.map(x=>Math.floor(x/144)).join(",")===e.key);
@@ -188,8 +204,9 @@ export function reconsiderInterrupted(s,now,rows,level) {
         row.stallAt=e.at;
         continue;
       }
-      row.until=e.at+(tired ? retryWait : interruptedWait);
-      if (tired && now-e.at<reviewApproach)
+      if (missed && (!Array.isArray(plan.center) || !(gap(plan.center,row.center)<=.01))) continue;
+      row.until=e.at+(tired || missed ? retryWait : interruptedWait);
+      if ((tired || missed) && now-e.at<reviewApproach)
         (s.approaches ??= []).push({key:e.key,at:e.at});
     }
   }
@@ -976,7 +993,9 @@ export function fieldStudy(c) {
         c.stats.vitals[1].current>=.7*c.stats.vitals[1].max) &&
       duration>=90000 && run.target>=.8*run.level && run.target<=1.2*run.level;
     let retry;
-    if (exhausted) {
+    const diverted=reason==="stalled" && run.arrived==null && outside(pose) &&
+      missedGroup(run,c.stats.level,run.remaining,duration);
+    if (exhausted || diverted) {
       s.approaches=(s.approaches || []).filter(p=>c.now-p.at<reviewApproach);
       retry=!s.approaches.some(p=>p.key===run.key);
       s.approaches.push({key:run.key,here:xy(pose),at:c.now});
@@ -985,7 +1004,8 @@ export function fieldStudy(c) {
       promising ? 900000 : better ? 1800000 : 7200000;
     const result={ key: run.key, reason, duration, xp, rate, previousRate: run.rate, better,
       near:run.near,known:run.arrived!=null && Number.isInteger(run.known) ? run.known : undefined,
-      wait, retry, stopped:exhausted ? xy(pose) : undefined, prepMs:run.prepMs,
+      wait, retry, stopped:exhausted || diverted ? xy(pose) : undefined, prepMs:run.prepMs,
+      diverted:diverted || undefined,
       viaHub:run.viaHub, viaTown:run.viaTown, transferMs:run.transferMs, restMs:run.restMs,
       target:run.target,matched:run.matched,challenge:run.challenge,fromLevel:run.fromLevel,
       travelMs: (run.arrived ?? c.now) - run.start, remaining: run.remaining,
@@ -1115,7 +1135,7 @@ export function fieldStudy(c) {
       emit("journey-arrival", { key: run.key, duration: c.now - run.start, remaining: run.remaining });
     } else if (upgrade(pose)) return;
     else if (c.now - run.start >= 600000 ||
-        c.now - run.moved >= 60000+(run.combatMs || 0)-(run.combatAtMove || 0)) finish("stalled");
+        c.now - run.moved >= 60000+(run.combatMs || 0)-(run.combatAtMove || 0)) finish("stalled",pose);
     else if (run.remaining <= run.best - 12) {
       run.best = run.remaining;
       run.moved = c.now;

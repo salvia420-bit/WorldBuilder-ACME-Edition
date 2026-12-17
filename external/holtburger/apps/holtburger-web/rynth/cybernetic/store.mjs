@@ -259,7 +259,8 @@ export class Store {
       }
       if (previous?.cooldowns?.length) {
         reconsiderInterrupted(previous,this.memory.elapsed,this.db.prepare(
-          "SELECT data FROM events WHERE type='journey-result' ORDER BY seq DESC LIMIT 64").iterate(),this.memory.level);
+          "SELECT data FROM events WHERE type='journey-result' ORDER BY seq DESC LIMIT 64").all(),this.memory.level,
+          this.db.prepare("SELECT data FROM events WHERE type='journey' ORDER BY seq DESC LIMIT 64").iterate());
       }
       if (previous?.places && !previous.timedPrey) {
         const rows = this.db.prepare("SELECT type,data FROM events WHERE type='combat-yield' ORDER BY seq").iterate();

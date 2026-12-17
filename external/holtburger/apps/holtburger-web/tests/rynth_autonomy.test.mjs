@@ -1329,6 +1329,50 @@ test("fatigue far from a peer site warrants one fresh approach and records the c
   }
 });
 
+test("a detour well before a proven peer area is one failed approach, never an arrival",()=>{
+  for (const mode of ["detour","repeat","single","mixed","near","brief","little","deadline"]) {
+    const {c,m,s,study,options,events}=rangeFixture();
+    c.stats.level=25;
+    c.health={deficit:0,pressure:.1};
+    c.research={creatureLevels:{8:8,44:20}};
+    c.pack=()=>({kits:1,kitUses:10});
+    study.steer(options,pose);
+    const run=s.open;
+    assert.ok(run.personal>=4 && run.outcomes.peers>=4);
+    if(mode==="single")run.personal=1;
+    if(mode==="mixed")run.outcomes={peers:5,total:25};
+    if(mode==="repeat")s.approaches=[{key:run.key,at:c.now-50000}];
+    const where={...pose,x:pose.x+(mode==="near"?418:mode==="little"?50:280)};
+    m.elapsed+=mode==="brief"?65000:mode==="deadline"?600000:120000;
+    study.observe(where);
+    const end=events.at(-1);
+    assert.equal(end.reason,"stalled",mode);
+    assert.equal(end.fieldXp,undefined);
+    assert.equal(end.wait,mode==="detour"?300000:7200000,mode);
+    if(mode==="detour") {
+      assert.ok(end.retry && end.diverted);
+      assert.deepEqual(s.approaches[0].here,end.stopped);
+      assert.notDeepEqual(end.stopped,run.center);
+      assert.equal(s.losses.length,0);
+    }
+  }
+});
+
+test("restore a detour wait only on an exact journal, time, key and centre match",()=>{
+  const plan={key:"214,255",level:32,target:30,challenge:true,at:100000,
+    center:[30895.95,36828.4],metres:1515,personal:6,outcomes:{peers:10,total:10}};
+  const event={at:343324,duration:243324,travelMs:243324,level:32,target:30,challenge:true,
+    remaining:803,reason:"stalled",key:plan.key,wait:7200000};
+  const row=e=>({data:JSON.stringify(e)});
+  for(const variation of [null,{at:100001},{key:"215,255"},{center:[30893,36828]},
+    {level:26},{personal:0},{target:31},{metres:820},{center:[30895.95]}]) {
+    const s={cooldowns:[{center:plan.center,until:event.at+event.wait}]};
+    reconsiderInterrupted(s,event.at+10000,[row(event)],32,[row({...plan,...variation})]);
+    assert.equal(s.cooldowns[0].until,event.at+(variation?7200000:300000));
+    assert.equal(s.approaches?.length||0,variation?0:1);
+  }
+});
+
 test("regional draws preserve unknown mass and count each clamped cell on a route once",()=>{
   const table=[
     "generator 101 1 0.25 1 1 2 10", "generator 101 2 1.25 1 1 2 10",
