@@ -1630,3 +1630,28 @@ Allow at most another 150 seconds at the same spot. Contact,
 movement, damage or a loss of scan coverage cancels the extension.
 Keep the original 15-minute retry clock. This is a test of time
 recovered, with no assumption about the outcome of that fight.
+
+The withdrawal check originally received a fresh scan only on a
+locked journey. Pass the same scan to a settled stop before checking
+whether it can continue. A controller test covers the first clear
+tick and a new contact 20 m away on the next tick.
+
+### Recovering an interrupted shop approach
+
+At 10:01 an empty level 22 traveller was 380 m from the town landing
+but 765 m from the shop. A second transfer was ineligible, the stall
+had left the normal 480 m search, and the previous approach had timed
+out. The character had paid that exact outdoor shop 17 for a kit.
+
+For a single eligible timeout retry from at most 900 m, compare the
+existing terrain-checked scouts for up to two minutes. Require 24 m
+of progress per leg, check health, stamina and burden, and retain a
+96 m clearance from known high-level hazards. The direct shop leg
+requires 420 m or less and a clear corridor. Vendor interaction,
+the live quote and payment confirmation remain independent checks.
+
+The nominal line from (10325, 41914) to the stall clipped the buffer
+around eight level 200 generators. A deterministic test using these
+placements and the ordinary scout generator finds a clear bearing
+and reaches the normal shop plan. This checks geometry. The live
+terrain, other creatures and inventory can change that result.

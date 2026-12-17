@@ -14,7 +14,7 @@ import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, 
 import { trace } from "./trail.js";
 import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
-import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, protectSupplyRoom } from "./resupply.js";
+import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, protectSupplyRoom, returningStall, stallHeading } from "./resupply.js";
 import { outfit, loreOrder } from "./outfit.js";
 import { expedition, isProof } from "./expedition.js";
 import { fieldGoals, supplyKey, trinket } from "./fieldwork.js";
@@ -484,7 +484,10 @@ export function drive(c) {
       }
     }
     const kitless=items.length>0 && !items.some(healingKit);
-    const contact=study?.travelling && combat.locked && hp?.current<.45*hp.max ? nearby(h) : undefined;
+    // A settled supply rest needs a current scan before the recovery
+    // check, even when no journey is active. Reuse it below.
+    const contact=m.supplyRest?.settled || study?.travelling && combat.locked && hp?.current<.45*hp.max
+      ? nearby(h) : undefined;
     withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless,contact);
     conserving = !!fatigue?.observe(pose,live);
     const outdoor=study && !dungeon?.active && !lab.onMission && !transfer?.focus();
@@ -731,11 +734,15 @@ export function drive(c) {
     const magic=study && !study.active && !dungeon?.active && !lab.onMission &&
       magicNeeds(c,items,room);
     const magicians=magic ? (c.research.magicVendors || []).filter(p=>distance(pose,p)<=540) : [];
+    const retry=study && !study.active && !dungeon?.active && !lab.onMission &&
+      !withdrawing && !conserving && returningStall(c,pose,live,items);
+    const atlas=[...surveySuppliers(pose), ...recent, ...magicians, ...(c.atlas ?? []), ...(lab?.grounds(pose) || [])];
     const inputs = { pose, graph, live, items, stats: c.stats, memory: m, adaptive, autonomous: !!lab && !trip,
       nearbyRangeM: h.nearbyRangeM, kitUses:c.kitUses, burden:h.TryGetBurden?.(),
       outgrown:!!study && passingThrough(c,pose),
       facts: c.facts, academy: c.academy, exitRefs: c.exitRefs, room, magicNeeds:magic,
-      atlas: [...surveySuppliers(pose), ...recent, ...magicians, ...(c.atlas ?? []), ...(lab?.grounds(pose) || [])] };
+      atlas: retry ? [...(retry.direct ? [retry.stall]:[]),
+        ...atlas.filter(p=>p.wcid!==retry.stall.wcid || tile(p)!==tile(retry.stall))] : atlas };
     // Use the same random heading for both lists. Only the actual
     // decision advances the character's saved generator.
     const standard = limitTravel ? goals({ ...inputs, memory: { ...m } })[0] : null;
@@ -764,8 +771,9 @@ export function drive(c) {
     const blocked = exclusions();
     const directed = dungeon?.active ? dungeon.options(pose, live, rankedOptions,graph,blocked)
       : study && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose,live) : preferred;
+    const approach=retry ? stallHeading(directed,pose,retry) : directed;
     const passing=survey && inputs.outgrown && !withdrawing && !conserving ?
-      passCamp(c,pose,live,directed) : directed;
+      passCamp(c,pose,live,approach) : approach;
     const turned = adaptive && m.quests.earlyExit && !trip && !withdrawing && !conserving
       ? turnScout(passing, m, pose) : passing;
     const options = survey && !dungeon?.active ? saferHeading(c,pose,live,turned) : turned;
@@ -779,6 +787,7 @@ export function drive(c) {
         dungeon?.path(g,pose,!!legs);
       if (!legs) continue;
       if (g.kind === "shop" && g.restock && study?.active) study.finish("resupply");
+      if (g.stallApproach && g.stallApproach===m.resupply?.key) m.resupply.walkAt ??= c.now;
       if (g.kind !== "scout") m.exploreUntil = 0;
       c.goal = { ...g, start: c.now, initialXp: m.lastXp, initialKills: m.metrics.kills, attempts: 0 };
       if (passing !== turned && g === turned[0]) c.goal.turned = true;
@@ -797,6 +806,7 @@ export function drive(c) {
       if (g.test && !dungeon?.travelling) lab?.begin(g, options.filter(o => o.test), pose);
       emit("decision", { ...m.objective, score: g.score, distance: g.distance, counter: c.goal.counter?.counter,
         reserveKit:g.reserveKit,
+        stallApproach:g.stallApproach, paidRetry:g.paidRetry,
         retreat: withdrawing || undefined,
         conserve: conserving || undefined,
         clearance: g.clearance || undefined,

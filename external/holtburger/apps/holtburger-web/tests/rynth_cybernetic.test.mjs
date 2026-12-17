@@ -2849,6 +2849,76 @@ test("a timed-out Sanamar walk gets one delayed retry for a proven, affordable k
   assert.equal(good(),false);
 });
 
+test("a paid timeout can regain the shop search radius using clear scout choices",async()=>{
+  const {returningStall,stallHeading,movingErrand}=await import("../rynth/cybernetic/resupply.js");
+  const {crossesHazard}=await import("../rynth/cybernetic/prospect.js");
+  const {worldToOutdoorCell,worldXY}=await import("../rynth/nav_frame.js");
+  const point=(x,y,z=40)=>{const p=worldToOutdoorCell(x,y,z);return {...p,objCellId:p.lb};};
+  const xy=p=>worldXY(p.objCellId,p.x,p.y);
+  const key="shop:31224:403,1755",m=freshMemory(13),now=62000000;
+  const stall={objCellId:853213212,x:88.83,y:81.75,z:40.01,wcid:31224,
+    name:"Shopkeeper",kind:"vendor",via:"placed",supplierKey:key,samples:20};
+  m.quests.earlyExit=true;
+  m.elapsed=now;m.level=22;
+  m.resupply={key,stall,until:now-900000};
+  const site={blocked:1,failedAt:now-1500000,bought:now-4350000,kitPaid:17,quote:{at:now-4347000,kitCost:17}};
+  m.markets={[key]:site};
+  m.places[key]={at:site.failedAt,outcome:"timeout",success:2,failures:1,reward:70,streak:1,cost:5000,deaths:0};
+  const grounds=[[9905,41969],[9905,41959],[9900,41957],[9900,41971],[9907,41964],
+    [9895,41969],[9893,41964],[9895,41959]].map(([x,y])=>({...point(x,y),wcid:38943,level:200}));
+  const town={shops:[{...stall}],grounds};
+  const s={level:22,vitals:{1:{current:112,max:127},3:{current:175,max:182}}};
+  const pack={free:17,mainFree:8,burdenPercent:146,pyreals:431,kitUses:0};
+  const c={memory:m,stats:s,health:{pressure:0,deficit:0},bot:{
+    combat:{underAttack:()=>false},host:{nearbyRangeM:60}},research:{dungeons:{network:{towns:[town]}},
+    creatureLevels:{38943:200}},pack:()=>pack,kitUses:0,get now(){return m.elapsed;}};
+  const start=point(10325,41914,-.89), items=[{wcid:273,stackSize:431}];
+  const plan=(p=start,live=[])=>returningStall(c,p,live,items);
+  const approach=plan();
+  assert.equal(approach.direct,false);
+  assert.equal(crossesHazard(approach.here,approach.there,approach.hazards),true);
+  const lead={...start,kind:"scout",x:start.x-48,distance:48};
+  for(const first of [{kind:"recover"},{kind:"hunt",guid:42,distance:40},{...lead,journey:"other"},
+      {...lead,quest:"give"},{...lead,dungeon:101}])
+    assert.equal(stallHeading([first,lead],start,approach)[0],first);
+  for (const [o,k,value] of [[m,"pending",{}],[m,"assignment",{}],[m,"withdrawing",true],
+      [m.resupply,"walkAt",now-120000],[m.resupply,"until",now+1],[site,"blocked",2],[site,"kitPaid",18],
+      [m.places[key],"outcome","blocked"],[stall,"samples",2],[stall,"name","wrong"],[town,"shops",[]],
+      [c,"kitUses",1],[pack,"mainFree",1],[pack,"burdenPercent",150],[s.vitals[1],"current",88],
+      [s.vitals[3],"current",93],[c.health,"pressure",.4],[c.bot.host,"nearbyRangeM",30],
+      [c.bot.combat,"underAttack",()=>true],[items[0],"stackSize",199]]) {
+    const was=o[k];o[k]=value;
+    assert.equal(plan(),undefined,k);
+    o[k]=was;
+  }
+  assert.equal(plan(point(10620,41957)),undefined);
+  assert.equal(plan(start,[{...start,kind:"vendor",guid:44,wcid:45}]),undefined);
+  assert.equal(plan(start,[{...start,kind:"creature"}]),undefined);
+  let here=start,shop;
+  for(let i=0;i<14;i++){
+    const retry=plan(here);
+    const options=goals({pose:here,memory:m,stats:s,live:[],atlas:retry.direct?[retry.stall]:[],
+      items,adaptive:true,autonomous:true,kitUses:0,room:{main:{free:8},freeItemSlots:17}});
+    const g=stallHeading(options,here,retry)[0];
+    if (g.kind==="shop") { shop=g; break; }
+    assert.equal(g.stallApproach,key);
+    assert.ok(distance(g,stall)<=distance(here,stall)-24);
+    assert.equal(crossesHazard(xy(here),xy(g),retry.hazards),false);
+    here=g;
+    m.resupply.walkAt ??= c.now;
+    m.elapsed+=8300;
+  }
+  assert.equal(shop?.key,key);
+  assert.ok(shop.paidRetry && shop.supplier && shop.restock && shop.distance<=420);
+  assert.equal(crossesHazard(xy(here),xy(shop),approach.hazards),false);
+  c.goal={...shop,start:c.now};
+  m.elapsed+=15000;
+  const moved=point(...xy(here).map((v,i)=>v+.2*(xy(shop)[i]-v)));
+  assert.ok(movingErrand(c,moved,"replan"));
+  site.blocked=2;
+  assert.equal(movingErrand(c,shop,"replan"),undefined);
+});
+
 test("a third Handy kit requires the same live counter, measured charges and spare capacity",async()=>{
   const {needsShop,observeMarket,reserveKit,shopOrder}=await import("../rynth/cybernetic/economy.js");
   const key="shop:31224:403,1755",vendor={objCellId:853213212,x:88.83,y:81.75,z:40.01,

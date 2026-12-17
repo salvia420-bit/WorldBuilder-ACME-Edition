@@ -130,6 +130,36 @@ test("minor awards do not hide a pinned, exhausted traveller who failed three sc
     assert.equal(replay(change),undefined);
 });
 
+test("settled field recovery receives the live scan before a new journey",()=>{
+  const {c,m,host,bot,hp}=setup("Progression");
+  hp.current=48;
+  bot.combat.underAttack=()=>false;
+  host.TryGetPlayerInventory=()=>[{guid:70,wcid:273,stackSize:105}];
+  let scans=0;
+  host.NearbyGuids=()=>++scans===1 ? []:[42];
+  host.ObjectIsPlayer=()=>false;
+  host.TryGetObjectPosition=()=>({...pose,x:pose.x+20});
+  host.TryGetObjectDescFlags=()=>0;
+  host.TryGetObjectIntProperty=(id,key)=>key===1?16:undefined;
+  host.ObjectIsAttackable=()=>true;
+  host.TryGetTargetHealthFraction=()=>1;
+  host.TryGetObjectName=()=>"Drudge Skulker";
+  host.TryGetObjectWcid=()=>7;
+  c.requestFact=()=>{};
+  drive(c);
+  m.withdrawing=true;
+  m.supplyRest={until:180000,settled:{...pose,hp:48}};
+  m.supplyRestAfter=900000;
+  c.observe();
+  assert.ok(m.supplyRest);
+  assert.equal(scans,1);
+  m.elapsed+=500;
+  c.observe();
+  assert.equal(m.supplyRest,undefined);
+  assert.equal(scans,2);
+  c.detach();
+});
+
 test("a stalled corpse opening yields under fire while fatigue reserves kits for emergency healing",()=>{
   const {c,m,loot,hp,events,calls,supplies}=setup("Loot");
   drive(c);

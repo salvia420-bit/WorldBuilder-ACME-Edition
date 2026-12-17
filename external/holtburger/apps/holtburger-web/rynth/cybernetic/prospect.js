@@ -504,13 +504,15 @@ export function approachHazards(c,region,live=[],landing) {
     .filter(p=>Math.max(r.creatureLevels?.[p.wcid]||0,p.level||0)>stats.level+3).map(xy);
 }
 
-export function crossesHazard(here,there,hazards) {
+export function hazardDistance(here,there,[x,y]) {
   const dx=there[0]-here[0],dy=there[1]-here[1];
   const length2=dx*dx+dy*dy;
-  return hazards.some(([x,y])=>{
-    const t=length2 ? Math.max(0,Math.min(1,((x-here[0])*dx+(y-here[1])*dy)/length2)) : 0;
-    return Math.hypot(x-here[0]-dx*t,y-here[1]-dy*t)<96;
-  });
+  const t=length2 ? Math.max(0,Math.min(1,((x-here[0])*dx+(y-here[1])*dy)/length2)) : 0;
+  return Math.hypot(x-here[0]-dx*t,y-here[1]-dy*t);
+}
+
+export function crossesHazard(here,there,hazards) {
+  return hazards.some(p=>hazardDistance(here,there,p)<96);
 }
 
 // A small residual Vitae penalty can take many fights to clear. Check

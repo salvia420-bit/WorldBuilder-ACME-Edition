@@ -2,9 +2,9 @@
 // beside the next source of supplies. Inspect one accessible corpse
 // after a kill. Eligibility, ownership and pickup stay in the VT loop.
 import { isEnvCellId, worldXY } from "../nav_frame.js";
-import { count, healingKit, lowKit, outOfKits, reserveSlots, kitLimit, marketRoute, surplus } from "./economy.js";
+import { count, healingKit, lowKit, outOfKits, reserveSlots, kitLimit, marketRoute, retrySupplier, surplus } from "./economy.js";
 import { staminaFraction } from "./provision.js";
-import { encounterReview } from "./prospect.js";
+import { approachHazards, crossesHazard, encounterReview, hazardDistance } from "./prospect.js";
 import { distance } from "./trail.js";
 import { tile } from "./planner.js";
 
@@ -36,7 +36,8 @@ export function movingErrand(c,pose,state) {
       m.withdrawing || m.fatigue || m.danger?.until>now || m.recoveringSince!=null ||
       !(c.stats.vitals[1]?.current>=.65*c.stats.vitals[1]?.max)) return;
   const shop=g.kind==="shop" && !c.kitUses && g.supplier && g.key===m.resupply?.key &&
-    m.resupply.until>now && m.resupply.stall?.supplierKey===g.key && m.resupply.stall.samples>=2;
+    m.resupply.stall?.supplierKey===g.key && m.resupply.stall.samples>=2 &&
+    (m.resupply.until>now || g.paidRetry && retrySupplier(m,m.resupply.stall,c.pack()?.pyreals));
   const give=g.kind==="give" && g.trade?.trophy && !m.submitted?.[g.quest] &&
     m.trophies?.[g.trade.trophy]?.item===g.item && m.loot?.[g.item]===g.trade.trophy;
   const task=m.assignment;
@@ -79,6 +80,63 @@ function localAlternative(c,pose,p,coins) {
   if (site?.bought<=now && now-site.bought<21600000 &&
       quote?.kitCost>0 && quote.kitCost<=coins-50) return true;
   return d<=180 && (p.guid || p.via!=="generator");
+}
+
+// A failed walk from a town landing can leave us too close for a
+// fresh transfer but beyond the normal 480 m vendor search. Require
+// the original, personally paid outdoor stall and the one permitted
+// timeout retry. Inspect the corridor before choosing any heading.
+export function returningStall(c,pose,live,items) {
+  const {memory:m,now,stats,bot}=c;
+  const visit=m.resupply, p=visit?.stall;
+  if (!p || !(visit.until<=now) || p.via!=="placed" || p.kind!=="vendor" ||
+      !(p.samples>=3 && p.supplierKey===visit.key && visit.key==="shop:"+p.wcid+":"+tile(p)) ||
+      !(c.kitUses===0 && m.quests.earlyExit && stats.level>=10 && pose?.objCellId &&
+        !isEnvCellId(pose.objCellId) && distance(pose,p)<=900) ||
+      visit.walkAt!=null && !(visit.walkAt<=now && now-visit.walkAt<120000) ||
+      m.recoveringSince!=null || m.withdrawing || m.fatigue || m.pending || m.assignment ||
+      m.burdenHold || m.danger?.until>now || m.shopAfter>now || m.prospects?.open || m.dungeons?.open ||
+      bot.combat.locked || bot.combat.underAttack?.()!==false ||
+      !(bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0)) return;
+  const pack=c.pack(),hp=stats.vitals[1],coins=count(items,273);
+  if (!(pack?.mainFree>=2 && pack.free>=2 && pack.burdenPercent<150 && coins>=200 &&
+      hp.current>=.8*hp.max && staminaFraction(stats)>=.55 && c.health?.pressure<=.25 &&
+      c.health.deficit<=3 && retrySupplier(m,p,coins)) || items.some(healingKit) ||
+      live.some(q=>q.kind==="creature" && distance(pose,q)<=36 || localAlternative(c,pose,q,coins))) return;
+  const town=c.research.dungeons?.network?.towns?.find(t=>t.shops?.some(q=>
+    q.supplierKey===visit.key && q.name===p.name && q.objCellId===p.objCellId && distance(q,p)<1));
+  if (!town) return;
+  const hazards=approachHazards(c,town.grounds || [],live);
+  const here=worldXY(pose.objCellId,pose.x,pose.y),there=worldXY(p.objCellId,p.x,p.y);
+  const direct=distance(pose,p)<=420 && !crossesHazard(here,there,hazards);
+  return {stall:{...p,paidRetry:true},hazards,here,there,direct};
+}
+
+// Only reorder an existing terrain-checked scout. Combat, safer
+// bearings, a local supplier or a different mission can still win.
+export function stallHeading(options,pose,retry) {
+  if (!retry || retry.direct || !options.length) return options;
+  const {stall,hazards,here,there}=retry;
+  const plain=g=>["scout","hunt","retrace","revisit"].includes(g.kind) && !g.quest &&
+    !g.journey && !g.dungeon && !g.investigation && !g.search && !g.nest && !g.escape;
+  const first=options[0];
+  if (!plain(first) || first.kind==="hunt" && first.guid && first.distance<=48 ||
+      options.some(g=>g.kind==="shop" && (g.restock || g.distance<=12))) return options;
+  const limit=distance(pose,stall)-24;
+  let best,score=Infinity;
+  for (const g of options) {
+    if (g.kind!=="scout" || !plain(g) || !(g.distance>=24 && g.distance<=49) || isEnvCellId(g.objCellId)) continue;
+    const remaining=distance(g,stall);
+    const point=worldXY(g.objCellId,g.x,g.y);
+    if (!(remaining<=limit) || crossesHazard(here,point,hazards)) continue;
+    // At Sanamar eight possible bosses sit across the direct line.
+    // Prefer a bearing that clears the line ahead. Never dispatch a
+    // shop walk until the entire remaining segment is clear.
+    const margin=hazards.reduce((a,p)=>Math.min(a,hazardDistance(point,there,p)),108);
+    const cost=remaining+2*(108-margin);
+    if (cost<score) { best=g; score=cost; }
+  }
+  return best ? [{...best,stallApproach:stall.supplierKey},...options.filter(g=>g!==best)] : options;
 }
 
 // An unexpected transfer can strand an empty pack kilometres from the
