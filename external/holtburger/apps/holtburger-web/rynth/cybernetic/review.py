@@ -76,11 +76,11 @@ def journal(db, before, through):
     return prior, ((wall, kind, json.loads(raw)) for wall, kind, raw in rows)
 
 
-def encounter_quality(pairs):
+def encounter_quality(pairs, awards):
     """Each pair uses the character level at the time of the XP receipt."""
     ratios = [creature/player for player, creature in pairs]
     near = sum(.8 <= r <= 1.2 for r in ratios)
-    return {"matched":len(pairs), "near":near,
+    return {"matched":len(pairs), "unmatched":awards-len(pairs), "near":near,
             "nearPercent":round(100*near/len(pairs), 1) if pairs else None,
             "below60":sum(r < .6 for r in ratios), "above120":sum(r > 1.2 for r in ratios),
             "medianLevel":median(c for _,c in pairs) if pairs else None,
@@ -609,7 +609,7 @@ def summarize(prior, rows, end, levels=None):
             if levels is not None:
                 counts["directAwards"] += 1
                 level, creature = e.get("level"), levels.get(e.get("wcid"))
-                if isinstance(level,int) and level > 0 and creature and e.get("creatureLevel",creature) == creature:
+                if type(level) is int and level > 0 and creature and e.get("creatureLevel",creature) == creature:
                     pairs.append((level,creature))
             if pending and 0 <= at - pending[0] <= 1200:
                 counts["dryThenKill"] += 1
@@ -761,7 +761,7 @@ def summarize(prior, rows, end, levels=None):
         "seconds": {k: round(v / 1000, 1) for k, v in clocks.items()},
         "pack": include(current.get("pack") or {}, "free mainFree kits kitUses burdenPercent pyreals spares"),
         "magic": magic,
-        **({"encounters":encounter_quality(pairs)} if levels is not None else {}),
+        **({"encounters":encounter_quality(pairs, counts["directAwards"])} if levels is not None else {}),
         "sheet": sheet,
         "healthReview": assessments,
         "dungeonReview": site_review,
@@ -810,6 +810,13 @@ def review(home, name, start, end, by_run=False, levels=None):
         return summarize(prior, rows, end, levels)
 
 
+def encounter_rates(row):
+    """Pool receipts and active seconds before calculating any rate."""
+    seconds = row["playedSec"]
+    return {"nearPerMinute":round(60*row["near"]/seconds,3) if seconds else None,
+            "xpPerMinute":round(60*row["xp"]/seconds) if seconds else None}
+
+
 def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
     """Read two completed windows. No changes to a running campaign."""
     interval = minutes * 60000
@@ -833,7 +840,7 @@ def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
                  "handyKitsBought","elixirsBought","tapersBought","leadBought","fociBought","tierOneAurasLearned",
                  "trophyPlans","trophyPickups","trophyTransfers","trophyTurnIns","trophyUnconfirmed","trophyXp")
         runs = {}
-        for name in names:
+        for name in dict.fromkeys(names):
             report = review(home, name, stop-interval, stop, levels=levels)
             counts = report["events"]
             seconds = report["playedSec"]
@@ -843,15 +850,14 @@ def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
                           "magic":report["magic"],
                           **{k+"Sec":report["seconds"].get(k,0) for k in
                              ("burdenObserved","overCapacity","staminaObserved","exhausted")},
-                          "xpPerMinute":round(60*counts.get("xp",0)/seconds) if seconds else None,
                           **{k:counts.get(k,0) for k in metrics}}
+            runs[name].update(encounter_rates(runs[name]))
         total = {k:sum(r[k] for r in runs.values()) for k in
-                 ("matched","near","below60","above120",*metrics)}
+                 ("matched","unmatched","near","below60","above120",*metrics)}
         total["nearPercent"] = round(100*total["near"]/total["matched"],1) if total["matched"] else None
-        seconds = sum(r["playedSec"] for r in runs.values())
         for key in ("playedSec","unplayedSec","burdenObservedSec","overCapacitySec","staminaObservedSec","exhaustedSec"):
             total[key] = round(sum(r[key] for r in runs.values()),1)
-        total["xpPerMinute"] = round(60*total["xp"]/seconds) if seconds else None
+        total.update(encounter_rates(total))
         return {"start":utc(stop-interval),"end":utc(stop),"campaigns":runs,"total":total}
 
     return {"minutes":minutes, "band":[.8,1.2], "baseline":window(previous), "current":window(end)}

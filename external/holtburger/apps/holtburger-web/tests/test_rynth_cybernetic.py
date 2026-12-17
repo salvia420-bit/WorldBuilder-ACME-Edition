@@ -115,8 +115,28 @@ class ReviewTest(unittest.TestCase):
             now = result["current"]["total"]
             self.assertEqual((now["directAwards"], now["matched"], now["near"]), (7, 3, 2))
             self.assertEqual((now["nearPercent"], now["above120"]), (66.7, 1))
+            self.assertEqual(now["unmatched"], 4)
+            self.assertIsNone(now["nearPerMinute"])
+            self.assertIsNone(now["xpPerMinute"])
+            with sqlite3.connect(home / "player" / "campaign.sqlite") as db:
+                for wall in (60000, 120000):
+                    db.execute("INSERT INTO events(time,type,data) VALUES(?,'sample',?)",
+                               (wall, json.dumps(dict(at=wall))))
+                # Journals are ordered by receipt, including at the exact window boundary.
+                rows = db.execute("SELECT time,type,data FROM events ORDER BY time,seq").fetchall()
+                db.execute("DELETE FROM events")
+                db.executemany("INSERT INTO events(time,type,data) VALUES(?,?,?)", rows)
+            live = review.encounter_monitor(home, ["player", "player"], 120000, minutes=1)["current"]
+            self.assertEqual((live["total"]["playedSec"], live["total"]["nearPerMinute"]), (60, 2))
+            self.assertEqual(live["campaigns"]["player"]["nearPerMinute"], 2)
             with self.assertRaises(ValueError):
                 review.encounter_monitor(home, ["player"], 120000, 1, 60001)
+
+    def test_rates_from_the_two_four_pilot_route_windows(self):
+        for seconds, near, xp, rate, xp_rate in [
+                (5710.8, 35, 216451, .368, 2274), (5455.1, 31, 312392, .341, 3436)]:
+            self.assertEqual(review.encounter_rates(dict(playedSec=seconds, near=near, xp=xp)),
+                             dict(nearPerMinute=rate, xpPerMinute=xp_rate))
 
     def test_split_launches_with_identical_wall_clock_boundaries(self):
         with tempfile.TemporaryDirectory() as folder:
