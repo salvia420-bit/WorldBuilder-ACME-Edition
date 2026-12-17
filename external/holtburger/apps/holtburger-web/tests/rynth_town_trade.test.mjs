@@ -45,6 +45,26 @@ function setup() {
   return {m,c,h,stats,items,order,add,room,events,profile,vendor,tx,cash,sent};
 }
 
+test("plain surplus wands need two distinct appraised alternatives with both bonuses",()=>{
+  const {h,items,room,add,m}=setup();
+  const v={validLocations:0x1000000};
+  const one=add(2366,"Orb",32768,v),two=add(2547,"Staff",32768,{...v,spells:[1476]});
+  const other=add(2472,"Wand",32768,v),unknown=add(12748,"Training Wand",32768,v);
+  assert.deepEqual(room().goods,[]);
+  h.TryGetObjectDoubleProperty=(g,k)=>k===29?1.04:.01;
+  assert.deepEqual(room().goods,[other]);
+  h.TryGetObjectDoubleProperty=(g,k)=>k===29?1.04:g===other.guid?.02:.01;
+  assert.deepEqual(room().goods,[]);
+  h.TryGetObjectDoubleProperty=(g,k)=>k===29?1.04:undefined;
+  h.TryGetObjectIntProperty=(g,k)=>k===158 && g===one.guid?7:undefined;
+  items.push(two);
+  assert.deepEqual(room().goods,[]);
+  h.TryGetObjectIntProperty=()=>undefined;
+  delete m.loot[other.guid];
+  assert.deepEqual(room().goods,[]);
+  assert.ok(!room().goods.includes(unknown));
+});
+
 function healer() {
   const a=setup(),{h,stats,vendor,add,c}=a;
   stats.attributes={1:{current:120,base:120}};

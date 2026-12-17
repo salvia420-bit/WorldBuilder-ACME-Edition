@@ -24,6 +24,8 @@ export function appraisal(host, item) {
     limit:prop(115), limitSkill:prop(176) || host.TryGetObjectDataIdProperty?.(guid,37),
     useSkill:prop(366), useLevel:prop(367), specialized:prop(368), level:prop(369),
     restricted:!!(prop(188) || prop(257) || prop(259)),
+    ...(itemType===32768 && {conversion:host.TryGetObjectDoubleProperty?.(guid,144),
+      defense:host.TryGetObjectDoubleProperty?.(guid,29)}),
     ...(trinket(item) && { xpSpell: reply.spellBook?.includes(5154) }),
     skill: w?.weapon_skill || prop(48) || item.weaponSkill,
     ...(w && { damage: w.damage, variance: w.damage_variance, delay: w.weapon_time, offense: w.weapon_offense }),
@@ -208,6 +210,30 @@ function usable(a,stats) {
       stats.skills[a.useSkill].current>=(a.useLevel || 0)) &&
     (!a.specialized || stats.skills?.[a.specialized]?.training===3) &&
     (!a.level || stats.level>=a.level);
+}
+
+// A stowed focus does not need Arcane Lore to cast. Only count its
+// Hermetic Link when its spells can actually activate. ACE multiplies
+// the base mana conversion bonus, leaving zero conversion at zero.
+export function implement(items,known,stats) {
+  let first,best,bonus=-1,defense=-1;
+  for (const i of items) {
+    if (i.itemType!==32768 || !i.guid || i.equipMask || i.validLocations!==0x1000000) continue;
+    const a=known?.get(i.guid);
+    if (!a) { first ??= i; continue; }
+    if (a.wcid!==i.wcid || a.name!==i.name || a.itemType!==i.itemType ||
+        a.validLocations!==i.validLocations || !meets(a.requirements,stats) || a.restricted) continue;
+    let tier=0;
+    if (a.difficulty<=stats.skills?.[14]?.current && usable(a,stats))
+      for (const id of a.book || []) if (id>=1475 && id<=1478) tier=Math.max(tier,id-1474);
+    const value=(a.conversion ?? 0)*(1+tier/10), guard=a.defense ?? 0;
+    if (value>bonus || value===bonus && guard>defense) {
+      best=i;
+      bonus=value;
+      defense=guard;
+    }
+  }
+  return best || first;
 }
 
 export function accessories(items,known,c,room,study=false) {

@@ -76,7 +76,7 @@ export function drive(c) {
   const study = lab && !trip ? fieldStudy(c) : null;
   const pickup=bot.loot?.allowPickup;
   if (study && bot.loot) bot.loot.allowPickup=item=>lootFits(c,item) && (!pickup || pickup.call(bot.loot,item));
-  const enchant=study && c.research.itemMagic && weaponMagic(c,tx);
+  const enchant=study && c.research.itemMagic && weaponMagic(c,tx,clothes?.known);
   // Being hit or evaded is not progress. Use the kernel's engaged-time
   // and damage receipts so a single stalled lock cannot own the campaign.
   // Keep this session-local and preserve any configured positive timeout.

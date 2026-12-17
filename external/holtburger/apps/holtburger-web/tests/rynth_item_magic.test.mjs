@@ -425,6 +425,21 @@ function ready() {
   return {...f,buffs,main,casts,orders,pose,registry,tx};
 }
 
+test("the actual wand swap favors mana conversion, active link and then defense",()=>{
+  for (const [lore,mana,base,level,expect] of [[41,200,.02,26,82],[42,200,.02,26,81],
+      [42,0,.02,26,82],[42,200,0,26,82],[42,200,.02,27,82]]) {
+    const {c,items,tx,pose,orders}=ready();
+    const linked={...items[0],guid:81,wcid:2366},plain={...items[0],guid:82,wcid:2548};
+    items.push(linked,plain);
+    c.stats.skills[14]={current:lore};
+    const known=new Map([[81,{...linked,defense:1.03,conversion:base,difficulty:42,mana,book:[1476],
+        requirements:[[7,0,level]]}],[82,{...plain,defense:1.04,conversion:.02,requirements:[]}]]);
+    const buffs=weaponMagic(c,tx,known);
+    assert.ok(buffs.tick(pose,[],items));
+    assert.equal(orders[0].item,expect);
+  }
+});
+
 test("route readiness separates a book above skill, a supplied cast and a verified aura",()=>{
   const {c,host,items,row,sheet,registry}=ready();
   const observe=()=>{sheet();return weaponReadiness(c,items);};

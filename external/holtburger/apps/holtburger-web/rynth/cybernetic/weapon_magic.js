@@ -2,6 +2,7 @@
 // recovery logic. The campaign supplies one missing weapon aura at a
 // time, and restores the actual previous loadout after the attempt.
 import { SCHOOL } from "../skill_cap.js";
+import { implement } from "./outfit.js";
 import { distance } from "./trail.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { supplyBusy } from "./provision.js";
@@ -52,7 +53,7 @@ export function missingAura(c,items,registry) {
   }
 }
 
-export function weaponMagic(c,tx) {
+export function weaponMagic(c,tx,known) {
   const {bot,memory:m,emit}=c,{host:h}=bot;
   const recovery=lifeRecovery(c);
   let job,after=0,modeAt=0,ownLoop;
@@ -178,7 +179,7 @@ export function weaponMagic(c,tx) {
     if (m.magicSwap || bot.buffSpec?.length || bot.buff?.status?.pending || bot.buff?.status?.desired ||
         !(h.TryGetPackRoomCached?.()?.main?.free>=2)) return;
     const main=equipped(items,melee),guard=equipped(items,shield);
-    const wand=items.find(p=>p.itemType===32768 && p.guid && p.validLocations===caster && !p.equipMask);
+    const wand=implement(items,known,c.stats);
     if (!main || !wand || m.cooldown["magic-equip:"+caster]>c.now ||
         m.cooldown["magic-equip:"+melee]>c.now || equipped(items,caster)) return;
     m.magicSwap=[main,guard].filter(Boolean).map(p=>({guid:p.guid,wcid:p.wcid,mask:p.equipMask,at:c.now}));

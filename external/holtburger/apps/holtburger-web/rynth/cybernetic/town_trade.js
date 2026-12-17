@@ -1,6 +1,6 @@
 // Only the autonomous Heavy build uses this list. A sale starts with
 // the current inventory, a witnessed pickup and a fresh vendor profile.
-// Money, components, consumables, packs, quest trophies and the caster
+// Money, components, consumables, packs, quest trophies and two casters
 // stay out of the list. All item comparisons use the actual copy.
 import {vendorAcceptability, vendorSaleCredit, VENDOR_ACCEPT} from "../../plugins/commerce_logic.js";
 
@@ -92,6 +92,33 @@ function identified(host,i) {
   const a=host.TryGetObjectAppraisal?.(i.guid);
   if (a?.identifySuccess && a.guid===i.guid && Array.isArray(a.spellBook)) return a;
 }
+const implementsById=new Map([[2366,"Orb"],[2472,"Wand"],[2547,"Staff"],[2548,"Sceptre"]]);
+// Require an identified pair of usable alternatives even after selling
+// every other proposed copy. Zero conversion can be absent in ACE's
+// appraisal. Defense is always required for a comparison.
+function casterSurplus(host,items) {
+  const rows=new Map(),sale=new Set();
+  if (!host.TryGetObjectDoubleProperty) return sale;
+  for (const i of items) {
+    if (!i.guid || i.itemType!==32768 || i.equipMask || i.validLocations!==0x1000000 ||
+        implementsById.get(i.wcid)!==i.name || !i.name) continue;
+    const a=identified(host,i);
+    if (!a || [158,270,273,276,188,257,259].some(k=>host.TryGetObjectIntProperty(i.guid,k))) continue;
+    const defense=host.TryGetObjectDoubleProperty(i.guid,29);
+    const conversion=host.TryGetObjectDoubleProperty(i.guid,144) ?? 0;
+    if (defense>0 && conversion>=0 && Number.isFinite(defense+conversion))
+      rows.set(i.guid,{defense,conversion,plain:!a.spellBook.length});
+  }
+  for (const [id,a] of rows) {
+    if (!a.plain) continue;
+    let n=0;
+    for (const [key,b] of rows)
+      if (b.defense>=a.defense && b.conversion>=a.conversion &&
+          (b.defense>a.defense || b.conversion>a.conversion || key<id)) n++;
+    if (n>=2) sale.add(id);
+  }
+  return sale;
+}
 function spareWeapon(a,held,stats) {
   const w=a.weaponProfile,skill=w?.weapon_skill;
   if (![44,45,46].includes(skill)) return false;
@@ -114,6 +141,7 @@ export function townGoods(host,items,m,guide,eligible) {
   if (!held || stats?.skills?.[44]?.training!==3 || !(stats.skills[47]?.training<3) ||
       items.some(i=>i.equipMask&0x400000)) return;
   const old=identified(host,held)?.weaponProfile;
+  const casters=casterSurplus(host,items);
   const sale=[],groups=new Map();
   const prop=(i,k)=>host.TryGetObjectIntProperty(i.guid,k);
   function offer(i,group,keep=0,score=i.value) {
@@ -127,6 +155,7 @@ export function townGoods(host,items,m,guide,eligible) {
           ![m.magic?.caster,m.restoreCharm,m.pending?.item].includes(i.guid) && eligible(i))) continue;
     if ([17,171,179,265].some(k=>prop(i,k)>0) || host.TryGetObjectBoolProperty?.(i.guid,108)) continue;
     const id=i.wcid;
+    if (i.itemType===32768 && casters.has(i.guid)) offer(i);
     if (i.itemType===2048 && !i.validLocations && gems[id-2395]===i.name.trim()) offer(i);
     if (i.itemType===524288 && (id===27331 && i.name==="Minor Mana Stone" ||
         id===2434 && i.name==="Lesser Mana Stone")) offer(i,"stones",3);
