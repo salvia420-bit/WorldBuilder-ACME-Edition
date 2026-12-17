@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {townGuide,tradeAppraisal} from "../rynth/cybernetic/town_trade.js";
+import {accessories,appraisal,headOrder,upgrade} from "../rynth/cybernetic/outfit.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
 import {tradeRoom,shopOrder,needsShop,observeMarket} from "../rynth/cybernetic/economy.js";
@@ -357,6 +358,112 @@ test("compare each part of common armor with the gear actually worn",()=>{
   assert.deepEqual(room().goods,[body,spare,boots,hammer]);
   waist.equipMask=0x400;
   assert.deepEqual(room().goods,[body,shirt,spare,boots,hammer,cuirass]);
+});
+
+test("find useful packed jewelry and clothing, respect Lore and reserve them before a sale",()=>{
+  const {add,h,room,c,items,stats,m}=setup();
+  stats.skills[14]={training:2,current:15};
+  const bag={containerId:912},known=new Map();
+  const left=add(295,"Bracelet",8,{...bag,validLocations:0x30000,equipMask:0x10000});
+  const wrist=add(295,"Bracelet",8,{...bag,validLocations:0x30000,spells:[1109]});
+  const neck=add(622,"Necklace",8,{validLocations:0x8000,spells:[275]});
+  const pants=add(2599,"Trousers",4,{validLocations:0xc4,equipMask:0xc4});
+  const armor=add(2599,"Trousers",4,{...bag,validLocations:0xc4,spells:[24]});
+  const ring=add(297,"Ring",8,{validLocations:0xc0000,spells:[703]});
+  add(115,"Leather Boots",2,{validLocations:0x180,equipMask:0x180});
+  add(134,"Tunic",4,{validLocations:0xe,equipMask:0xe});
+  for (const i of items) known.set(i.guid,{...appraisal(h,i),
+    difficulty:i===neck?54:2,mana:100,armor:0});
+  assert.deepEqual(room().goods,[ring]);
+  const next=()=>accessories(items,known,c,room());
+  assert.equal(next().mask,0x20000);
+  assert.equal(next().item,wrist.guid);
+  wrist.equipMask=0x20000;
+  const change=next();
+  assert.equal(change.item,armor.guid);
+  assert.equal(change.replace.item,pants.guid);
+  pants.equipMask=0;
+  m.headChange={previous:change.replace,next:change};
+  assert.equal(headOrder(items,m).item,armor.guid);
+  delete m.headChange;
+  armor.equipMask=0xc4;
+  assert.equal(next(),undefined);
+  stats.skills[14].current=54;
+  assert.equal(next().item,neck.guid);
+  known.get(neck.guid).mana=1;
+  assert.equal(next(),undefined);
+  left.equipMask=0;
+  assert.equal(next(),undefined);
+});
+
+test("boots coexist with trousers, and an inactive coif can give way to an appraised cap",()=>{
+  const {add,h,room,items,stats,m}=setup();
+  stats.skills[14]={training:2,current:15};
+  const pants=add(2599,"Trousers",4,{validLocations:0xc4,equipMask:0xc4});
+  const boots=add(115,"Leather Boots",2,{validLocations:0x180,equipMask:0x180,al:130});
+  const shoe=add(133,"Slippers",4,{validLocations:0x100,al:205,containerId:22});
+  const coif=add(723,"Studded Leather Coif",2,{validLocations:1,equipMask:1,spells:[1483],al:174});
+  const cap=add(118,"Cap",4,{validLocations:1,al:217,containerId:44});
+  const known=new Map(items.map(i=>[i.guid,{...appraisal(h,i),armor:i.al,difficulty:15,mana:45}]));
+  const next=()=>upgrade(items,known,stats,m,room(),true);
+  const change=next();
+  assert.equal(change.replace.item,boots.guid);
+  assert.equal(change.item,shoe.guid);
+  m.headChange={previous:change.replace,next:change};
+  boots.equipMask=0;
+  assert.equal(headOrder(items,m).mask,0x100);
+  m.headChange.restore=true;
+  assert.equal(headOrder(items,m).mask,0x180);
+  delete m.headChange;
+  shoe.equipMask=0x100;
+  assert.equal(pants.equipMask,0xc4);
+  assert.equal(next(),undefined);
+  known.get(coif.guid).difficulty=37;
+  assert.equal(next().item,cap.guid);
+  assert.equal(next().replace.item,coif.guid);
+});
+
+test("replace a coat only with complete coverage, undo a partial wear on failure and resume safely",()=>{
+  for (const fail of [false,true]) {
+    const {add,h,room,c,items,stats,m,tx}=setup();
+    const piece=(wcid,mask,al,worn=false)=>add(wcid,String(wcid),2,{validLocations:mask,al,
+      equipMask:worn?mask:0,containerId:worn?0:83});
+    const coat=piece(13213,0x1e00,30,true);
+    const sleeves=piece(105,0x1800,157);
+    const waist=piece(63,0x400,182);
+    const chest=piece(414,0x200,132);
+    const known=new Map(items.map(i=>[i.guid,{...appraisal(h,i),armor:i.al}]));
+    const next=()=>upgrade(items,known,stats,m,room(),true);
+    known.get(chest.guid).armor=30;
+    assert.equal(next(),undefined);
+    known.get(chest.guid).armor=132;
+    const {replace,...plan}=next();
+    assert.equal(plan.item,sleeves.guid);
+    h.UnwieldItem=g=>{items.find(i=>i.guid===g).equipMask=0;return true;};
+    h.SetWielded=(g,mask)=>{
+      if (fail && g===chest.guid) return false;
+      items.find(i=>i.guid===g).equipMask=mask;
+      return true;
+    };
+    tx.issue({kind:"removeHead",key:"headChange",...replace,next:plan});
+    tx.reconcile({},items);
+    const operations=[];
+    for(let k=0;k<8 && m.headChange;k++){
+      m.headChange=structuredClone(m.headChange);
+      const p=headOrder(items,m);
+      assert.ok(p);
+      operations.push(p.key);
+      tx.issue(p);
+      tx.reconcile({},items);
+      c.now+=500;
+    }
+    assert.equal(m.headChange,undefined);
+    assert.equal(coat.equipMask,fail ? 0x1e00:0);
+    for(const p of [sleeves,waist,chest]) assert.equal(p.equipMask,fail ? 0:p.validLocations);
+    assert.deepEqual(operations,["wearHead","wearHead","wearHead",
+      ...(fail?["undoArmor","undoArmor","restoreHead"]:[])]);
+    if(fail) assert.equal(next(),undefined);
+  }
 });
 
 test("a plain looted shield needs an identified alternative with at least its AL and no more burden",()=>{

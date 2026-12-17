@@ -1575,9 +1575,9 @@ export function drive(c) {
     if (recallWait?.rescue) recallWait = null;
     if (transfer?.focus() && !combat.locked && c.goal) c.finish("superseded");
     if (!combat.locked && !walk && !c.goal) {
-      if (study?.travelling && !dungeon?.active && !lab.onMission && !transfer?.focus() &&
+      if (!m.headChange && study?.travelling && !dungeon?.active && !lab.onMission && !transfer?.focus() &&
           !enchant?.busy && enchant?.tick(pose,live,items,true)) return;
-      if (study && !study.active && !dungeon?.active && !lab.onMission && !combat.underAttack?.()) {
+      if (!m.headChange && study && !study.active && !dungeon?.active && !lab.onMission && !combat.underAttack?.()) {
         // Give the next confirmed kit priority over a new departure.
         // Only the live vendor within reach can continue this purchase.
         if (c.stats.vitals[1].current>=.75*c.stats.vitals[1].max && staminaFraction(c.stats)>=.5) {

@@ -51,7 +51,7 @@ export function confirmed(order, { stats, items, pose, host }) {
     case "equip": return items.some(i => i.guid === order.item && i.equipMask === order.mask &&
       (!order.wcid || i.wcid === order.wcid));
     case "removeHead": return items.some(i => i.guid === order.item && i.wcid === order.wcid &&
-      i.validLocations === (order.next?.mask ?? 1) && !i.equipMask);
+      i.validLocations === (order.mask ?? order.next?.mask ?? 1) && !i.equipMask);
     case "unwear": return items.some(i => i.guid === order.item && trinket(i) && !i.equipMask);
     case "door": return !!(host.TryGetObjectState(order.guid) & 4);
     case "talk":
@@ -310,13 +310,25 @@ export function transactions(c) {
         subtotal:sold.removed.reduce((sum,line)=>sum+line.price,0)}),
       ...(p.upgrade && { wcid: p.wcid, mask: p.mask, before: p.before, value: p.value, skill: p.skill,
         ...(p.hand && {hand:p.hand}) }) });
+    if (p.rollback) {
+      if (!ok) {
+        delete m.headChange;
+        m.cooldown.headChange=c.now+900000;
+      }
+      return;
+    }
     if (p.kind === "removeHead" && ok) {
-      m.headChange = { previous: { item: p.item, wcid: p.wcid }, next: p.next };
+      m.headChange = { previous: { item: p.item, wcid: p.wcid, mask:p.mask }, next: p.next };
+      if (p.next.rest) m.headChange.parts=[];
     }
     if (p.change || p.restore) {
       if (ok && p.change && p.mask === 1) m.headUpgradeAt = c.now;
       if (!ok) m.cooldown.headChange = c.now + 900000;
-      if (ok || p.restore) delete m.headChange;
+      if (ok && p.change && p.rest?.length) {
+        m.headChange.parts.push({item:p.item,wcid:p.wcid,mask:p.mask});
+        const [next,...rest]=p.rest;
+        m.headChange.next={...next,rest};
+      } else if (ok || p.restore) delete m.headChange;
       else if (m.headChange) m.headChange.restore = true;
     }
     if (p.upgrade) {

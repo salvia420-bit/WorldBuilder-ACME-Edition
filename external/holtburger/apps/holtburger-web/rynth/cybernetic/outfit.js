@@ -5,7 +5,7 @@ import { tradeAppraisal } from "./town_trade.js";
 
 const HAND = 0x100000, SHIELD = 0x200000, TRINKET = 0x4000000;
 const BODY = 0x7e00 | 0x100 | 0x20 | 1;
-const wearable = i => i.equipMask || (i.validLocations & (HAND | SHIELD | 0x7fff)) ||
+const wearable = i => i.equipMask || i.validLocations ||
   /^(Pathwarden (Token|Trinket|Supply Key)|Facility Hub Portal Gem|Superior Helmet|Fiery Shield)$/.test(i.name);
 
 export function appraisal(host, item) {
@@ -17,8 +17,11 @@ export function appraisal(host, item) {
     .map(k => [prop(k), prop(k + 1), prop(k + 2)]);
   const w = reply.weaponProfile;
   return { guid, wcid, name, equipMask, validLocations, itemType, requirements,
-    spells: reply.spellBook?.length, armor: prop(28), burden: prop(5),
-    ...(trinket(item) && { difficulty: prop(109), mana: prop(107), xpSpell: reply.spellBook?.includes(5154) }),
+    spells: reply.spellBook?.length, book: reply.spellBook, armor: prop(28), burden: prop(5),
+    coverage:prop(4), set:prop(265), difficulty:prop(109), mana:prop(107),
+    limit:prop(115), limitSkill:host.TryGetObjectDataIdProperty?.(guid,37),
+    useSkill:prop(366), useLevel:prop(367),
+    ...(trinket(item) && { xpSpell: reply.spellBook?.includes(5154) }),
     skill: w?.weapon_skill || prop(48) || item.weaponSkill,
     ...(w && { damage: w.damage, variance: w.damage_variance, delay: w.weapon_time, offense: w.weapon_offense }),
   };
@@ -42,6 +45,12 @@ export function meets(requirements, stats) {
 }
 
 const bits = mask => mask ? 1 + bits(mask & (mask - 1)) : 0;
+// ACE tests clothing priority. Both boots (0x180) and shoes (0x100)
+// cover the foot alone and can coexist with long trousers (0xc4).
+const slot=mask=>mask===0x180 ? 0x100 : mask===0xe || mask===0x1e ? 0x1a : mask===0x44 ? 0xc4:mask;
+const overlaps=(a,b)=>!!(slot(a)&slot(b));
+const unavailable=(row,stats)=>row.spells>0 && (row.mana===0 ||
+  row.difficulty>stats.skills?.[14]?.current);
 const meanRoll = p => p?.damage > 0 && p.variance >= 0 && p.variance <= 1
   ? p.damage * (1 - p.variance / 2) : 0;
 
@@ -85,14 +94,39 @@ function protection(pieces) {
   const sets = new Map([[0, { value: 0, rows: [] }]]);
   for (const p of pieces) {
     for (const [slots, set] of [...sets]) {
-      if (slots & p.mask) continue;
-      const mask = slots | p.mask;
-      const value = set.value + p.value * bits(p.mask);
+      if (slots & slot(p.mask)) continue;
+      const mask = slots | slot(p.mask);
+      const value = set.value + p.value * bits(slot(p.mask));
       if (!(sets.get(mask)?.value >= value))
         sets.set(mask, { value, rows: [...set.rows, p] });
     }
   }
   return [...sets.values()].sort((a, b) => b.value - a.value)[0].rows;
+}
+
+// A single coat can block several independently better pieces. Only
+// start if the appraised set covers every old slot, without borrowing
+// a single point from an inactive spell or leaving a gap.
+function splitArmor(items,get,stats,memory,room) {
+  if (!(room?.main?.free>=2) || memory.cooldown.headChange>memory.elapsed) return;
+  for (const old of items) {
+    const mask=old.equipMask,prior=get(old);
+    if (!(mask && !(mask&~0x7e00) && bits(mask)>1 && old.validLocations===mask &&
+        prior?.armor>0 && (!prior.spells || unavailable(prior,stats)))) continue;
+    const pieces=[];
+    for (const i of items) {
+      const p=get(i), part=i.validLocations;
+      if (i.equipMask || i.itemType!==2 || !(part && part!==mask && (part&mask)===part) ||
+          !(p?.armor>prior.armor) || !meets(p.requirements,stats) ||
+          memory.cooldown["upgrade:"+i.guid]>memory.elapsed) continue;
+      pieces.push({kind:"equip",item:i.guid,wcid:i.wcid,mask:part,upgrade:true,
+        before:prior.armor,value:p.armor});
+    }
+    const set=protection(pieces);
+    if (set.reduce((v,p)=>v|p.mask,0)!==mask) continue;
+    const [first,...rest]=set.sort((a,b)=>bits(b.mask)-bits(a.mask) || b.value-a.value);
+    return {...first,rest,replace:{item:old.guid,wcid:old.wcid,mask}};
+  }
 }
 
 export function upgrade(items, known, stats, memory, room, experiment = !!memory.research) {
@@ -114,15 +148,17 @@ export function upgrade(items, known, stats, memory, room, experiment = !!memory
         (!i.equipMask && i.wcid === 1517 && memory.trip?.id === "helm" && !memory.trip.shown)) continue;
     const key = "upgrade:" + i.guid;
     const order = { kind: "equip", key, item: i.guid, wcid: i.wcid, mask, upgrade: true };
-    const overlap = worn.filter(x => x.equipMask & mask);
+    const overlap = worn.filter(x => overlaps(x.equipMask,mask));
     const hand = experiment && !i.equipMask && mask===HAND && overlap.length===1 &&
       overlap[0].equipMask===HAND && handChange(stats,p,get(overlap[0]),guard);
-    const swap = !i.equipMask && (mask === 1 || experiment && !(mask & ~BODY)) &&
-      overlap.length === 1 && overlap[0].equipMask === mask && overlap[0].validLocations === mask;
+    const swap = !i.equipMask && (mask === 1 || experiment && (!(slot(mask) & ~BODY) || mask===SHIELD)) &&
+      overlap.length === 1 && slot(overlap[0].equipMask) === slot(mask) &&
+      overlap[0].validLocations === overlap[0].equipMask;
     if (!i.equipMask && ((swap ? memory.cooldown.headChange : memory.cooldown[key]) > memory.elapsed ||
         !meets(p.requirements, stats) ||
-        overlap.length > 1 || overlap.some(x => (x.equipMask & mask) !== x.equipMask || !get(x) ||
-          !hand && get(x).spells > 0 || !(room?.main?.free >= 1)))) continue;
+        overlap.length > 1 || overlap.some(x => (slot(x.equipMask) & slot(mask)) !== slot(x.equipMask) || !get(x) ||
+          !hand && get(x).spells > 0 && !(experiment && swap && unavailable(get(x),stats)) ||
+          !(room?.main?.free >= 1)))) continue;
     const replaced = overlap[0] && get(overlap[0]);
     if (mask === HAND && i.itemType === 1 && !i.equipMask) {
       // For a trained Soldier, demand a strict improvement in the
@@ -133,19 +169,80 @@ export function upgrade(items, known, stats, memory, room, experiment = !!memory
               meanRoll(p) > 1.10 * meanRoll(replaced))))) continue;
       hands.push({ ...order, value: meanRoll(p), before: meanRoll(replaced), skill: p.skill,
         ...(hand && {hand}) });
-    } else if (!(mask & ~(BODY | SHIELD)) && (mask === SHIELD || !(mask & SHIELD)) &&
+    } else if (!(slot(mask) & ~(BODY | SHIELD)) && (mask === SHIELD || !(mask & SHIELD)) &&
         [2, 4].includes(i.itemType) && p.armor > 0) {
       const value = mask === SHIELD ? Math.min(cap, p.armor) : p.armor;
       const before = replaced ? (mask === SHIELD ? Math.min(cap, replaced.armor) : replaced.armor) : 0;
+      if (experiment && mask===SHIELD && replaced && !i.equipMask && !(p.burden>0 && p.burden<=replaced.burden)) continue;
       if (value > 0 && (i.equipMask || value > before))
         choices.push({ ...order, value, before, worn: !!i.equipMask,
-          ...(swap && { replace: { item: overlap[0].guid, wcid: overlap[0].wcid } }) });
+          ...(swap && { replace: { item: overlap[0].guid, wcid: overlap[0].wcid,
+            ...(mask!==overlap[0].equipMask && {mask:overlap[0].equipMask}) } }) });
     }
   }
   const set = protection(choices.sort((a, b) => +b.worn - +a.worn));
   // Fill empty slots first. This frees space for returns to the main pack.
   return set.filter(p => !p.worn).sort((a, b) => a.before - b.before || b.value - a.value)[0]
+    || (experiment && splitArmor(items,get,stats,memory,room))
     || hands.sort((a, b) => b.value - a.value || (a.hand?.heldBurden||0)-(b.hand?.heldBurden||0))[0];
+}
+
+// A bracelet's valid locations are both wrists. Ask ACE for one free
+// wrist at a time. A matching piece of clothing can replace a plain
+// layer without disturbing the armor or the Pathwarden trinket.
+const jewelrySlots=new Map([[0x8000,[0x8000]],[0x30000,[0x10000,0x20000]],[0xc0000,[0x40000,0x80000]]]);
+const cloak=0x8000000;
+function extraSlots(i) {
+  if (i.itemType===8) return jewelrySlots.get(i.validLocations);
+  if (i.itemType===4 && (i.validLocations===cloak || i.validLocations>0 && !(i.validLocations&~0xde)))
+    return [i.validLocations];
+}
+
+export function accessories(items,known,c,room) {
+  const {stats,memory:m,now}=c, buffs=c.research?.trade?.wearable;
+  if (!buffs || !m.meleeBuild) return;
+  const worn=items.filter(i=>i.equipMask),families=new Set();
+  for (const i of worn) {
+    const a=known.get(i.guid);
+    if (!a || unavailable(a,stats)) continue;
+    for (const id of a.book || []) if (buffs[id]) families.add(buffs[id].family);
+  }
+  let best;
+  for (const i of items) {
+    if (i.equipMask || !i.guid || !i.wcid || m.loot?.[i.guid]!==i.wcid) continue;
+    const slots=extraSlots(i), a=known.get(i.guid), key="upgrade:"+i.guid;
+    if (!slots || !a || a.name!==i.name || a.wcid!==i.wcid || a.itemType!==i.itemType ||
+        a.validLocations!==i.validLocations || !meets(a.requirements,stats) || m.cooldown[key]>now) continue;
+    let value=0;
+    if (i.validLocations===cloak) {
+      // Ordinary Weaves start at level 30. Favor an appropriate set
+      // while the slot is empty. No unearned set bonus is assumed.
+      if (!(stats.level>=30 && i.wcid>=44840 && i.wcid<=44858 && /\bCloak$/.test(i.name) &&
+          a.requirements.some(([type,,level])=>type===7 && level>=30))) continue;
+      value=[50,61,62,65,68,70,71,72,76,84,86,87,88].includes(a.set) ? 1:.5;
+    } else {
+      if (!(a.mana>1 && a.difficulty>=0 && a.difficulty!=null && stats.skills?.[14]?.current>=a.difficulty) ||
+          a.limit && !(stats.skills?.[a.limitSkill]?.current>=a.limit) ||
+          a.useSkill && !(stats.skills?.[a.useSkill]?.training>=2 &&
+            stats.skills[a.useSkill].current>=(a.useLevel || 0))) continue;
+      for (const id of a.book || []) {
+        const spell=buffs[id];
+        if (spell && !families.has(spell.family)) value+=spell.tier;
+      }
+    }
+    if (!(value>0 && (!best || value>best.value))) continue;
+    for (const mask of slots) {
+      const overlap=worn.filter(p=>overlaps(p.equipMask,mask)), old=overlap[0];
+      if (old && !(i.itemType===4 && mask!==cloak && overlap.length===1 &&
+          slot(old.equipMask)===slot(mask) && old.validLocations===old.equipMask && old.itemType===4 &&
+          known.get(old.guid)?.spells===0 && !known.get(old.guid).armor &&
+          room?.main?.free>=1 && !(m.cooldown.headChange>now))) continue;
+      best={kind:"equip",item:i.guid,wcid:i.wcid,key,mask,upgrade:true,value,before:0,
+        ...(old && {replace:{item:old.guid,wcid:old.wcid,mask:old.equipMask}})};
+      break;
+    }
+  }
+  return best;
 }
 
 export function loreOrder(stats, memory) {
@@ -165,16 +262,23 @@ export function headOrder(items, memory) {
   const change = memory.headChange;
   if (!change || !items.length) return;
   const mask = change.next.mask;
-  if (items.some(i => i.equipMask & mask)) {
+  const held = piece => items.some(i => i.guid === piece.item && i.wcid === piece.wcid &&
+    i.validLocations === (piece.mask ?? mask) && !i.equipMask);
+  if (change.parts && (change.restore || !held(change.next))) {
+    change.restore=true;
+    const piece=change.parts.find(p=>items.some(i=>i.guid===p.item && i.wcid===p.wcid &&
+      i.equipMask===p.mask));
+    if (piece) return {kind:"removeHead",key:"undoArmor",item:piece.item,wcid:piece.wcid,
+      mask:piece.mask,rollback:true};
+  }
+  if (items.some(i => overlaps(i.equipMask,change.restore ? change.previous.mask ?? mask : mask))) {
     delete memory.headChange;
     return;
   }
-  const held = piece => items.some(i => i.guid === piece.item && i.wcid === piece.wcid &&
-    i.validLocations === mask && !i.equipMask);
   if (!change.restore && held(change.next))
     return { ...change.next, key: "wearHead", change: true };
   if (held(change.previous))
-    return { ...change.previous, kind: "equip", mask, key: "restoreHead", restore: true };
+    return { ...change.previous, kind: "equip", mask:change.previous.mask ?? mask, key: "restoreHead", restore: true };
 }
 
 export function outfit(c) {
@@ -217,7 +321,7 @@ export function outfit(c) {
     }
     let request;
     for (const item of list) {
-      if (known.has(item.guid) || (!trinket(item) && !(item.validLocations & (HAND | SHIELD | 0x7fff)))) continue;
+      if (known.has(item.guid)) continue;
       const row = appraisal(host, item);
       if (row) {
         known.set(item.guid, row);
@@ -276,9 +380,11 @@ export function outfit(c) {
           return { kind: "unwear", key: "reactivate", item: item.guid, wcid: item.wcid, mask: TRINKET };
       }
       if (this.ready()) {
-        const result = upgrade(items, known, c.stats, m, room, !!c.research);
+        const result = upgrade(items, known, c.stats, m, room, !!c.research) ||
+          accessories(items,known,c,room);
         if (!result?.replace) return result;
-        if (!host.UnwieldItem || host.snap.busy || host.snap.castBusy) return;
+        if (!host.UnwieldItem || host.snap.busy || host.snap.castBusy ||
+            c.bot.combat?.underAttack?.() || m.withdrawing || m.fatigue || m.magicSwap) return;
         const { replace, ...next } = result;
         return { kind: "removeHead", key: "headChange", ...replace, next };
       }

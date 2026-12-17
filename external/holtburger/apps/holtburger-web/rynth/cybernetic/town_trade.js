@@ -57,8 +57,14 @@ const twoHand=i=>i.itemType===1 && i.validLocations===0x2000000 &&
   twoHanded.has(i.wcid) && twoHanded.get(i.wcid)===i.name;
 
 export function townGuide(spells) {
-  const scrolls={},effects={},weaponEffects={};
+  const scrolls={},effects={},weaponEffects={},wearable={};
   for(const [id,s] of Object.entries(spells)) {
+    // Wearable spells need their own check. Ordinary scroll tiers also
+    // occur on rings, necklaces and the clothing under a suit of armor.
+    const buff=s.name?.match(/^(.+) Self (?:I|II|III|IV|V|VI|VII|VIII)$/)?.[1];
+    if ([2,4].includes(s.school) && s.level>0 &&
+        /^(?:(?:Blade|Bludgeoning|Piercing|Fire|Cold|Acid|Lightning) Protection|Armor|Regeneration|Rejuvenation|Mana Renewal|Invulnerability|Magic Resistance|Missile Defense|Strength|Endurance|Quickness|Coordination|Focus|Willpower|Arcane Enlightenment|(?:Healing|Heavy Weapon|Mana Conversion|Item Enchantment|Shield) Mastery)$/.test(buff))
+      wearable[id]={family:buff,tier:s.level};
     // An untrained Frost Spear carried Defender V. Keep a very narrow
     // extension for ordinary weapon auras, separate from scroll offers.
     if (+id>0 && +id<2500 && s.school===3 && s.level===5 &&
@@ -71,7 +77,7 @@ export function townGuide(spells) {
     const skill=({1:34,4:31,5:43})[s.school];
     if (skill) scrolls["Scroll of "+s.name.replace(/ I$/,"")]=skill;
   }
-  return {effects,scrolls,weaponEffects};
+  return {effects,scrolls,weaponEffects,wearable};
 }
 
 export function tradeAppraisal(i) {
@@ -131,6 +137,8 @@ export function townGoods(host,items,m,guide,eligible) {
     if (![1,2,4,8,256].includes(i.itemType)) continue;
     const a=identified(host,i);
     if (!a || a.spellBook.length>3) continue;
+    if ((i.itemType===8 || i.itemType===4 && !prop(i,28)) &&
+        a.spellBook.some(spell=>guide.wearable?.[spell])) continue;
     const skill=a.weaponProfile?.weapon_skill;
     const untrained=i.itemType===1 && [41,45,46].includes(skill) && stats.skills[skill]?.training===1;
     if (!a.spellBook.every(id=>guide.effects[id]===true ||
