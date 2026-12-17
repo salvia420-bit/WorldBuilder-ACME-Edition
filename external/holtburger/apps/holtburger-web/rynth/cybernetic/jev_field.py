@@ -37,8 +37,11 @@ QUESTIONS = {
                    "The target or a portal plan alone is not a win. Older records have larger ages.",
                    success="At least one positive direct combat award against a creature at 80–120% of the adventurer's level.",
                    miss="No such award, including an idle interval, recovery, or only weaker kills."),
-    "risk": choice("For the next 180 seconds with the current behaviour, predict the lowest observed HP or a death. "
-                   "Include return travel, current protection and recent healing expenditure.",
+    "risk": choice("For the next 180 seconds with the current behaviour, predict a drop below 35% HP or death. "
+                   "Use recentVitals first. Compare HP falls with recoveries, stamina drain, remaining kits, "
+                   "ongoing combat, crowds and time to withdraw. A refill can hide repeated falls. "
+                   "The windows overlap and contain sample differences, not individual hits. Older losses "
+                   "alone do not count. Estimate whether there is enough HP to survive the next pull or recall.",
                    loss="Death or any HP observation strictly below 35% of maximum.",
                    safe="Survives and all observed HP stays at or above 35% of maximum."),
     "progress": choice("Predict the next 180 seconds with the current behaviour. Activity, button presses, "

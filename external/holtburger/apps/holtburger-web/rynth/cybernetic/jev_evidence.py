@@ -344,6 +344,38 @@ def _vitals(count, e, prev, dt):
             count["exhaustedMs"] += dt
 
 
+def _trend(samples, end_ms, seconds):
+    """Only the uninterrupted tail of samples, including both ends of each step."""
+    tail = []
+    for wall, row in reversed(samples):
+        at, hp, maximum = _number(row.get("at")), _number(row.get("hp")), _positive(row.get("maxHp"))
+        if end_ms-wall > seconds*1000 or at is None or hp is None or not maximum or not 0 <= hp <= maximum:
+            break
+        if tail and not (0 < tail[-1][0]-wall <= 10000 and 0 < tail[-1][1]-at <= 10000):
+            break
+        tail.append((wall, at, row, hp, maximum))
+    if len(tail)<2 or end_ms-tail[0][0]>10000:
+        return
+    tail.reverse()
+    result = {"observedSec": _age(tail[-1][0], tail[0][0]), "samples": len(tail),
+              "lowestHpPercent": round(min(100*hp/full for _, _, _, hp, full in tail), 1)}
+    # Sample deltas are net changes. A heal can mask damage, and a kit
+    # decrease can be an inventory change. Do not infer hit or cast counts.
+    drops = [a[3]-b[3] for a,b in zip(tail,tail[1:])]
+    result.update(hpFallSteps=sum(x>0 for x in drops), hpDown=sum(x for x in drops if x>0),
+                  hpUp=-sum(x for x in drops if x<0), largestHpFall=max(0,max(drops)))
+    stamina = [_number(row.get("stamina")) for _, _, row, _, _ in tail]
+    if all(x is not None and x>=0 for x in stamina):
+        result.update(staminaDelta=stamina[-1]-stamina[0], minStamina=min(stamina))
+    uses = [_number(_obj(row.get("pack")).get("kitUses")) for _, _, row, _, _ in tail]
+    if all(x is not None and x>=0 for x in uses):
+        result["kitUsesDown"] = sum(max(0,a-b) for a,b in zip(uses,uses[1:]))
+    locks = [_obj(row.get("combat")).get("locked") for _, _, row, _, _ in tail]
+    if all(type(x) is int and 0<=x<=0xffffffff for x in locks):
+        result.update(lockedNow=bool(locks[-1]), lockedSamples=sum(bool(x) for x in locks))
+    return result
+
+
 def _encounter(count, context, gain, hero, enemy):
     count["directAwards"] += 1
     count[context] += 1
@@ -505,7 +537,7 @@ def _bounded(state, maximum):
                 "development", "gear", "trinket", "itemMagic", "encounterReview", "dungeonReview",
                 "events", "pack", "field", "dungeon", "unclassified", "seconds", "latestRescue",
                 "latestPortalYield", "health", "latestLock", "latestGate",
-                "latestEncounter", "latestDecision", "latestPlan", "lastDungeon", "support",
+                "latestEncounter", "latestDecision", "latestPlan", "lastDungeon", "support", "recentVitals",
                 "startLevel", "endLevel", "startKitUses", "endKitUses", "maxDrop", "unspent", "action",
                 "nearPerPlayedMinute", "nearPercent", "lastXpAgeSec", "minHp", "minStamina"):
         if key not in state:
@@ -552,6 +584,7 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
     resumed = False
     last_xp = _number(xp.get("at"))
     sample_wall = pending = latest_sample = plan = None
+    recent = deque(maxlen=128)
     last_clock = _number(sample.get("at"))
 
     for order, (wall, kind, e) in enumerate(rows):
@@ -560,6 +593,7 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
         age = _age(end_ms, wall)
         at = _number(e.get("at"))
         if kind in ("session", "disconnect", "arrival", "death"):
+            recent.clear()
             sample, sample_wall, pending = {}, None, None
             inside = None
             if kind != "arrival" and plan:
@@ -592,6 +626,8 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
             last_clock = at
             if now:
                 latest_sample = (wall, e)
+                if end_ms-wall<=60000:
+                    recent.append((wall,e))
             continue
         elif kind == "activity":
             for metric in ("kills", "loot"):
@@ -803,6 +839,9 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
     state.update(_summary(current))
     state.update(_select(latest, "level hp maxHp stamina maxStamina unspent", action=_ACTION_STATES))
     state["sampleAgeSec"] = _age(end_ms, wall)
+    trends = {f"last{sec}Sec": row for sec in (20,60) if (row := _trend(recent,end_ms,sec))}
+    if trends:
+        state["recentVitals"] = trends
     if last_xp is not None and (t := _number(latest.get("at"))) is not None:
         state["lastXpAgeSec"] = max(0, _age(t, last_xp))
     pack = _obj(latest.get("pack"))
@@ -844,6 +883,12 @@ def change_signature(state):
             material[vital] = sum(ratio >= bound for bound in (.01, .2, .35, .55, .75, .9))
     if state.get("kitUses") is not None:
         material["kitUses"] = min(state["kitUses"], 6)
+    short = state.get("recentVitals", {}).get("last20Sec", {})
+    if short and state.get("maxHp"):
+        if short["hpDown"] >= .2*state["maxHp"]:
+            material["rapidLoss"] = True
+        if short.get("kitUsesDown",0) >= 2:
+            material["rapidKitUse"] = True
     for key in ("latestPlan", "latestGate", "latestEncounter", "latestPortalYield",
                 "lastDungeon", "gear", "itemMagic"):
         material[key] = {k: v for k, v in state.get(key, {}).items() if k not in ("ageSec", "before", "mana")}

@@ -323,6 +323,48 @@ class EvidenceTest(unittest.TestCase):
         for private in ["123456", "987654", "PRIVATE"]:
             self.assertNotIn(private, json.dumps(state))
 
+    def test_recent_vitals_report_net_steps_with_inclusive_cut_and_no_identifiers(self):
+        for i, hp in enumerate((80, 85, 90, 65, 95, 75)):
+            seq = self.sample((5-i)*7000, hp=hp, stamina=90-8*i,
+                              pack={"kitUses": 8 if i<4 else 6},
+                              combat={"locked": 0 if i<3 else 2147484123, "name":"private"})
+        self.add(0, "death")
+        self.sample(0, hp=0)
+        state = self.state(through_seq=seq)
+        short = state["recentVitals"]["last20Sec"]
+        self.assertEqual(short, {"observedSec":14, "samples":3, "lowestHpPercent":65,
+                         "hpFallSteps":1, "hpDown":20, "hpUp":30, "largestHpFall":20,
+                         "staminaDelta":-16, "minStamina":50, "kitUsesDown":2,
+                         "lockedNow":True, "lockedSamples":3})
+        full = state["recentVitals"]["last60Sec"]
+        self.assertEqual((full["observedSec"],full["hpDown"],full["hpUp"]),(35,45,40))
+        self.assertNotIn("2147484123",json.dumps(state))
+        self.assertNotIn("private",json.dumps(state))
+        self.assertNotEqual(change_signature(state), change_signature({**state,"recentVitals":{}}))
+        self.assertNotIn("recentVitals",self.state())
+        self.assertLessEqual(len(json.dumps(self.state(through_seq=seq,max_bytes=512)).encode()),512)
+
+    def test_recent_vitals_cannot_bridge_missing_samples_transfers_or_clock_resets(self):
+        self.sample(55000)
+        self.sample(48000)
+        self.add(47000,"arrival")
+        self.sample(41000)
+        self.assertNotIn("recentVitals",self.state())
+        self.sample(22000)
+        self.sample(19000)
+        self.assertNotIn("recentVitals",self.state())
+        self.sample(14000,hp=50)
+        self.sample(9000,hp=40,stamina=None,pack={},combat={"locked":"secret"})
+        full = self.state()["recentVitals"]["last60Sec"]
+        self.assertEqual(full["observedSec"],13)
+        for key in ("lockedNow","staminaDelta","kitUsesDown"):
+            self.assertNotIn(key,full)
+        self.sample(5000,at=1)
+        self.assertNotIn("recentVitals",self.state())
+        self.sample(3000,at=2001)
+        self.add(1000,"disconnect")
+        self.assertNotIn("recentVitals",self.state())
+
     def test_bounded_history_recent_first_and_canonical_sizes(self):
         self.sample(5000)
         for i in range(250):

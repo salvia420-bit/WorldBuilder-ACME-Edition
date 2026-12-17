@@ -693,8 +693,15 @@ decisions with future events hidden. `--no-replay` disables this.
 
 The model supplies fixed choices and three forecasts. The next three
 minutes test for a near-level win, death or HP below 35%, and progress
-through direct combat XP or a confirmed dungeon arrival. The scorecard
-compares the forecasts to a local rule based on recent results and HP.
+through direct combat XP or a confirmed dungeon arrival.
+The model sees overlapping 20- and 60-second summaries of observed
+HP falls and gains, stamina changes, kit use decreases and combat lock
+occupancy. Consecutive samples can hide hits and heals between them.
+The summaries stop at a gap over ten seconds, a clock reset, death,
+session change, disconnection or arrival. A historical review always
+ends at its original journal sequence, even for simultaneous events.
+
+The scorecard compares forecasts to a local rule based on recent results and HP.
 It separates live, delayed and historical decisions, removes overlapping
 horizons and leaves interrupted windows unscored. A forecast cannot
 establish that following a recommendation would have improved play.
