@@ -260,6 +260,23 @@ test("a street walk detours around incidental portals, including before a shop",
   assert.equal(bypass({...portal,objCellId:0x33d90100}),undefined);
 });
 
+test("an outdoor scout avoids a random endpoint inside a shop on its floor",()=>{
+  const scouts=(atlas=[],recovery=false)=>{
+    const {inputs,memory}=fixture();
+    memory.withdrawing=recovery;
+    return goals({...inputs,pose:{...pose,x:95,y:95},adaptive:true,autonomous:true,atlas})
+      .filter(g=>g.kind==="scout");
+  };
+  const [p]=scouts();
+  const vendor={...p,wcid:30033,name:"Tailor",kind:"vendor",via:"placed",objCellId:0xabcd0106};
+  const has=rows=>rows.some(g=>g.key===p.key);
+  assert.equal(has(scouts([vendor])),false);
+  assert.ok(has(scouts([{...vendor,z:10}])));
+  assert.ok(has(scouts([{...vendor,objCellId:p.objCellId}])));
+  assert.ok(has(scouts([{...vendor,via:"generator"}])));
+  assert.ok(has(scouts([vendor],true)));
+});
+
 test("a successful scout does not immediately walk the same ground backwards unless necessary", () => {
   const from={objCellId:0x9eb40024,x:84,y:80};
   const back={...from,x:36,kind:"scout",distance:48};

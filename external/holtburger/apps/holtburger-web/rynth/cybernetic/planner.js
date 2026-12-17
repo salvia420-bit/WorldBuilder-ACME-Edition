@@ -795,12 +795,18 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       if (distance(p, pose) >= 6) add(p, "scout", 4, 8);
     }
   } else if (!indoor) {
+    // A random outdoor endpoint can fall behind an open shop door.
+    // Leave real shopping and recovery walks to their own planners.
+    const indoorVendors=autonomous && q.earlyExit && !memory.withdrawing && !memory.fatigue ?
+      [...live,...atlas].filter(p=>p.kind==="vendor" && (p.guid || p.via==="placed") &&
+        isEnvCellId(p.objCellId) && distance(pose,p)<52) : [];
     const angle = random(memory) * Math.PI * 2;
     for (let i = 0; i < 12; i++) {
       const a = angle + i * Math.PI / 6;
       const p = worldToOutdoorCell(worldX(pose.objCellId, pose.x) + 48 * Math.cos(a),
         worldY(pose.objCellId, pose.y) + 48 * Math.sin(a), pose.z);
       const dest = { ...p, objCellId: p.lb };
+      if (indoorVendors.some(shop=>distance(dest,shop)<4)) continue;
       add(dest, "scout", memory.visits[tile(dest)] ? -10 : 12, 10);
     }
   }
