@@ -1234,3 +1234,16 @@ changes were introduced and the last window predates the guard fix.
   may yield once a real peer group passes the preparation checks.
   A recent, unfinished quota can now use a quiet stamina stop. Its
   server count, deadline and reward requirements remain unchanged.
+* The level 31 pilot chose The Dark Lair at 06:34:41 despite a previous
+  death. The trophy selector had permanently excluded this character.
+  The new visit yielded three indoor kills, none in band, and 23,400 XP
+  in 24 cells. The pilot withdrew at 101/154 HP with four nearby threats
+  and returned in 21 seconds at 128 HP after using one charge. Its
+  lowest stamina was 169/221. No pincer or hand-in was observed.
+* For a single prior death, preserve the site's score and exclusion
+  tests. The most recent entered visit must now show a productive,
+  well supplied return with health and stamina in reserve. A replay
+  of the 06:37:17 result with the current build permits one objective
+  on an independently eligible peer visit, with a 108 HP return floor
+  and a verified surface exit in the guide. The previous death alone,
+  a second death, a spent attempt or a missing landing fails the test.

@@ -10,7 +10,7 @@ import { dungeonRecovery } from "./recovery.js";
 import { gateContact, portalRefusal } from "./access.js";
 import { random } from "./memory.js";
 import { passage,portalRecall,recordHunt,sameLanding } from "./recall_magic.js";
-import { delivery, trophyChoices, trophyFor } from "./trophies.js";
+import { delivery, provenReturn, trophyChoices, trophyFor } from "./trophies.js";
 import { exitAllowed, exitArrival, exitMatch, nearbyExit } from "./surface.js";
 import { approachHazards, challengePlan, crossesHazard, encounterReview, productiveGroup, recoveryCapacity, townTrial } from "./prospect.js";
 
@@ -504,16 +504,19 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
         (lastCharge && (stress >= .7 || threat > level * .75))) { reject("supplies"); continue; }
     if (s.mean < Math.min(12,level * .35) || s.n < 4) { reject("population"); continue; }
     if (fit.outgrown) { reject("outgrown"); continue; }
-    const trophy=trophyFor(c,s,items);
+    // After a death the site must earn the visit on its own merits.
+    // Only attach the objective to a peer-rich visit and protect the exit.
+    const trophy=(!prior?.deaths || fit.near>=.5) && trophyFor(c,s,items);
+    const incentive=trophy && !prior?.deaths;
     // A first real trophy objective or a recovery hunt can justify
     // the detour. Never use a dangerous sub-level room for recovery.
     const recovery=health?.vitae && !prior?.closeCall && !prior?.deaths &&
       (!s.alternatePeak || prior?.entries && prior.encounters?.known>=4);
-    if (!recovery && (!trophy || prior?.triedTrophy) && knownBelow(s,level,research.creatureLevels)) {
+    if (!recovery && (!incentive || prior?.triedTrophy) && knownBelow(s,level,research.creatureLevels)) {
       reject("belowBand");
       continue;
     }
-    if (!health?.vitae && (!trophy || prior?.triedTrophy) && weakSample(s,level,prior?.encounters,research.creatureLevels)) {
+    if (!health?.vitae && (!incentive || prior?.triedTrophy) && weakSample(s,level,prior?.encounters,research.creatureLevels)) {
       reject("weakReceipts");
       continue;
     }
@@ -537,6 +540,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
     // loss of HP at this site. A larger health pool can absorb the same
     // hit. Leave before a repeat would spend the last 35% of the bar.
     const returnFloor = Math.max(stepUp ? Math.ceil((firstTier || shorter ? .8 : .7) * hp.max) : 0,
+      trophy && prior?.deaths ? Math.ceil(.7*hp.max) : 0,
       prior?.recallLoss > hp.max * .15 ? Math.ceil(.35 * hp.max + prior.recallLoss) : 0) || undefined;
     if (returnFloor && hp.current < returnFloor + Math.floor(.05 * hp.max)) {
       reject("return");
@@ -567,7 +571,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
     const score = 1 - Math.abs(s.mean - preferred) / Math.max(5,preferred) + .65 * fit.near - exposure
       - .35 * (threat - s.mean) / level - seconds / 600 + density * .16
       + .10 * Math.min(1,value / 3500) + .32 / Math.sqrt(1 + confidence) + weight * (prior?.value || 0)
-      + (trophy ? Math.min(.45,trophy.xp/1500000) : 0);
+      + (incentive ? Math.min(.45,trophy.xp/1500000) : 0);
     if (score > .25) results.push({ lb: s.lb, name: s.name, score, mean: s.mean, peak: s.peak, n: s.n,
       alternatePeak:s.alternatePeak, preferred, stress, shortcut,direct, trophy:trophy?.wcid,
       gate:direct ? s.entrances.find(p=>p.wcid===direct.wcid) : shortcut ? s.shortcut : land(entrance), entries: confidence,
@@ -779,7 +783,10 @@ export function dungeonStudy(c,field) {
       refusal:run.refusal?.reason, gateAfter:run.gateAfter,
       hubAfter: run.blockedHub ? state.hubAfter : undefined, pathMisses:prior.pathMisses,
       won, weak, reward, until: prior.until };
-    if (entered) prior.withdrawal=withdrawalSample(result);
+    if (entered) {
+      prior.withdrawal=withdrawalSample(result);
+      if (prior.deaths) prior.provenReturn=provenReturn(result,prior.build);
+    }
     emit("dungeon-result",result);
     delete state.open;
     run = site = probe = undefined;

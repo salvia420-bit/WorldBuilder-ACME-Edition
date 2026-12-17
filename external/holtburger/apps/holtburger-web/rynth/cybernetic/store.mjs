@@ -12,6 +12,7 @@ import { replayProspects, reconsiderInterrupted } from "./prospect.js";
 import { observeMarket } from "./economy.js";
 import { streetCrossing } from "./doors.js";
 import { indoorReceipt, withdrawalSample } from "./dungeons.js";
+import { provenReturn } from "./trophies.js";
 
 export function campaignFolder(root, id) {
   if (!/^[a-z][a-z0-9-]{0,38}$/.test(id)) throw new Error("Use a lowercase campaign ID");
@@ -129,6 +130,7 @@ function replayVisit(db,start,end,plan,result) {
 
 export function restoreDungeonBuilds(db, sites) {
   const missing = Object.entries(sites).filter(([,p]) => p.entries && (!p.build || p.recallLoss == null ||
+    p.deaths===1 && p.provenReturn==null ||
     p.entries===1 && p.reason==="withdrawal" && !p.withdrawal));
   if (!missing.length) return;
   const results = db.prepare("SELECT seq,data FROM events WHERE type='dungeon-result' ORDER BY seq DESC");
@@ -147,6 +149,8 @@ export function restoreDungeonBuilds(db, sites) {
     if (!match) continue;
     const plan = JSON.parse(match.data);
     if (plan.lb !== result.lb || plan.name !== result.name || !(plan.level > 1)) continue;
+    if (site.deaths===1 && site.provenReturn==null && site.build?.level===plan.level)
+      site.provenReturn=provenReturn(result,site.build);
     if (site.reason==="withdrawal" && site.entries===1) {
       site.withdrawal=withdrawalSample(result);
       if (site.withdrawal)

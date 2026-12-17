@@ -503,6 +503,58 @@ test("vital priority protects only a near, live price and releases when progress
   assert.equal(choose(),undefined);
 });
 
+test("a controlled return can unlock one trophy inside an independently eligible peer dungeon",()=>{
+  const {c,m}=fixture(),db=new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,type,data)");
+    const insert=(type,data)=>db.prepare("INSERT INTO events(type,data) VALUES(?,?)").run(type,JSON.stringify(data));
+    const lair={...site,lb:643,name:"The Dark Lair",mean:28,peak:30,max:40,exits:[{wcid:10850}],
+      population:[{wcid:11726,level:30,n:30},{wcid:11480,level:20,n:10}]};
+    const bag={kits:3,kitUses:42,burdenPercent:91,free:5,mainFree:3};
+    const plan={lb:643,name:lair.name,level:31};
+    const result={...plan,entered:true,reason:"withdrawal",controlled:true,closeCall:false,exitHp:101,
+      minHp:101,minStamina:169,landingHp:128,returnMs:21068,recallLoss:0,entryUses:43,remainingUses:42,
+      indoorXp:23400,indoorKills:3,comparisonRate:8977,previousRate:1132};
+    insert("dungeon-plan",plan);
+    insert("dungeon-result",result);
+    const prior=m.dungeons.sites[643]={entries:4,deaths:1,visits:5,reason:"withdrawal",closeCall:true,
+      recallLoss:10,value:-.1483,build:{level:31,hp:154,stamina:221},encounters:{known:3,near:0}};
+    c.pack=()=>bag;
+    c.health={pressure:0,expected:154,deficit:0};
+    c.stats.level=m.level=31;
+    c.stats.vitals={1:{current:154,max:154},3:{current:221,max:221}};
+    c.research.dungeons.sites=[lair];
+    c.research.creatureLevels={11726:30,11480:20};
+    c.research.dungeons.network={towns:[{name:"Redspire",gate:{wcid:42836}}]};
+    c.research.trophies=[{lb:643,wcid:10844,source:11726,level:30,points:[inside],rewards:4,
+      town:"Redspire",gate:42836,xp:750000}];
+    const pick=()=>dungeonChoices(c,pose,items)[0];
+    const regular=pick();
+    assert.ok(regular);
+    assert.equal(regular.trophy,undefined);
+    restoreDungeonBuilds(db,m.dungeons.sites);
+    assert.equal(prior.provenReturn,true);
+    assert.equal(pick().trophy,10844);
+    assert.equal(pick().score,regular.score);
+    assert.equal(pick().returnFloor,108);
+    for (const [o,key,value] of [[bag,"kitUses",11],[bag,"free",4],[prior,"triedTrophy",true],
+      [prior,"deaths",2],[prior,"until",c.now+1],[prior,"recallLoss",33],[lair,"exits",[]],
+      [c.health,"vitae",{multiplier:.98}],[c.stats.vitals[3],"current",172],[c.stats.vitals[1],"current",149]]) {
+      const old=o[key];o[key]=value;
+      assert.equal(pick()?.trophy,undefined,key);
+      o[key]=old;
+    }
+    for (const change of [{landingHp:0},{controlled:false},{entryUses:48},{returnMs:40000},
+      {reason:"death"},{trophy:10844},{minStamina:70},{minHp:93},{indoorKills:2}]) {
+      insert("dungeon-plan",plan);
+      insert("dungeon-result",{...result,...change});
+      delete prior.provenReturn;
+      restoreDungeonBuilds(db,m.dungeons.sites);
+      assert.equal(pick()?.trophy,undefined,JSON.stringify(change));
+    }
+  } finally {db.close();}
+});
+
 test("the previous build comes from the last entered visit and the adjacent character sheet", () => {
   const db = new DatabaseSync(":memory:");
   try {

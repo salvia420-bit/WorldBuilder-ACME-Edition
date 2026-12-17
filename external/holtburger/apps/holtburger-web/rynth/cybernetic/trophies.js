@@ -10,11 +10,34 @@ const guide=(c,wcid)=>c.research?.trophies?.find(t=>t.wcid===wcid);
 const key=(t,row)=>"trophy:"+t.wcid+":"+row.at;
 const room=(pack,t)=>pack?.free>=t.rewards && pack.mainFree>=1 && pack.burdenPercent<155;
 
+// A return after a past death can establish that a normal visit now
+// leaves time to get out. A heal in transit can hide the damage in a
+// landing delta, so check the entire visit and the charges it consumed.
+export function provenReturn(r,build) {
+  return !!(build?.hp>0 && build.stamina>0 && r.entered && !r.trophy && r.closeCall===false &&
+    (r.controlled===true && r.reason==="withdrawal" || r.won===true && !r.weak) &&
+    r.indoorKills>=3 && r.indoorXp>0 && r.comparisonRate>r.previousRate &&
+    r.returnMs>0 && r.returnMs<=30000 && r.exitHp>=r.minHp && r.landingHp>=.75*build.hp &&
+    r.minHp>=.65*build.hp && r.minStamina>=.5*build.stamina &&
+    r.entryUses>=r.remainingUses && r.entryUses-r.remainingUses<=2 && r.remainingUses>=6);
+}
+
+function retry(c,site,prior,pack) {
+  const {level,vitals}=c.stats, hp=vitals[1], st=vitals[3], build=prior.build;
+  return prior.deaths===1 && prior.entries>=2 && prior.provenReturn && !prior.triedTrophy &&
+    !(prior.until>c.now) && !prior.pathMisses && site.exits?.length && site.peak<=level &&
+    level>=build?.level && hp.max>=build.hp && st?.max>=build.stamina &&
+    hp.current>=.98*hp.max && st.current>=.8*st.max && c.health?.pressure<=.2 &&
+    c.health.deficit<=1 && hp.max>=.95*c.health.expected && pack?.kitUses>=12 &&
+    prior.recallLoss<=.2*hp.max && c.bot?.host?.RecallToLifestone && !(c.memory.cooldown.recall>c.now);
+}
+
 export function trophyFor(c,site,items) {
   const {stats,memory:m,now}=c, hp=stats.vitals[1];
   if (!c.research?.trophies?.length || !(stats.level>=10 && hp?.current>=.9*hp.max) ||
-      m.dungeons?.sites?.[site.lb]?.deaths || c.health?.vitae || m.burdenHold) return;
-  const pack=c.pack();
+      c.health?.vitae || m.burdenHold) return;
+  const pack=c.pack(), prior=m.dungeons?.sites?.[site.lb];
+  if (prior?.deaths && !retry(c,site,prior,pack)) return;
   return c.research.trophies.find(t=>t.lb===site.lb && t.level>=.7*stats.level &&
     t.level<=1.15*stats.level && site.population.some(p=>p.wcid===t.source && p.level===t.level) &&
     !(m.trophies?.[t.wcid]?.until>now) && !items.some(i=>i.wcid===t.wcid) &&
