@@ -185,6 +185,10 @@ test("finish an interrupted multi-vendor sale at a proven pawn shop in another t
     assert.equal(trip(),undefined);
     items.pop();
   }
+  items.push({wcid:378,guid:97,itemType:128,name:"Stamina Potion",stackSize:12});
+  m.supplied={97:{wcid:378,remaining:12}};
+  assert.equal(trip().plan.pawn,key);
+  items.pop();
   delete m.staminaDemand;
   c.research.evidence.pop();
   pack.burdenPercent=92;

@@ -194,6 +194,37 @@ test("a town counter funds multiple elixirs and leaves room for kits and reagent
   assert.equal(order(),undefined);
 });
 
+test("a potion-only healer does not block elixirs at the next buyer",()=>{
+  const {m,c,items,room,h,vendor,order}=setup();
+  c.research.trade={};
+  items[1].stackSize=39422;
+  room.freeItemSlots=30;
+  h.TryGetBurden=()=>79;
+  vendor.items=[potion];
+  const first={...order(),sent:true};
+  assert.equal(first.wcid,378);
+  assert.equal(first.amount,12);
+  items.push({...potion,guid:45,stackSize:12});
+  rememberSupply(m,first,items);
+  assert.equal(order(),undefined);
+  vendor.items=[potion,elixir];
+  const second={...order(),sent:true};
+  assert.equal(second.wcid,2470);
+  assert.equal(second.before,0);
+  assert.equal(second.amount,12);
+  h.TryGetBurden=()=>98;
+  assert.equal(order(),undefined);
+  h.TryGetBurden=()=>79;
+  items.push({...elixir,guid:46,stackSize:12});
+  rememberSupply(m,second,items);
+  assert.equal(order(),undefined);
+  items.at(-1).stackSize=9;
+  assert.deepEqual(order().paidStacks,[[46,9]]);
+  assert.equal(order().amount,3);
+  items.at(-2).stackSize=13;
+  assert.equal(order(),undefined);
+});
+
 test("live pricing and burden choose a light alternative before the reserve or capacity is exceeded",()=>{
   const {c,h,m,str,vendor,room,items,order}=setup();
   assert.equal(order(),undefined);
