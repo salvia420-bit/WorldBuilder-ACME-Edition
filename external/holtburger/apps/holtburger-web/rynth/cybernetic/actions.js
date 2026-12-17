@@ -253,7 +253,8 @@ export function transactions(c) {
       if (ok) m.metrics.rewards++;
     }
     emit(ok ? "confirmed" : "unconfirmed", { key: p.key, kind: p.kind, duration: c.now - p.at,
-      ...(p.kind==="recall" && p.rescue && {rescue:true,interior:!!p.interior}),
+      ...(p.kind==="recall" && p.rescue && {rescue:true,interior:!!p.interior,
+        repeatRescue:p.repeatRescue || undefined}),
       ...(p.magic && {magic:p.magic,wcid:p.wcid,amount:p.amount,quoted:p.quoted}),
       ...(p.kind==="study" && {spell:p.spell,wcid:p.wcid}),
       ...(p.kind === "buy" && ok && { spent: p.coins - count(items, 273) }),
@@ -349,6 +350,11 @@ export function transactions(c) {
       // A magical landing cannot prove the physical bind is still here.
       if (!p.spell || p.fallback) {
         m.returnPoint = { ...pose, at:c.now };
+        // A confirmed physical field rescue can support one later
+        // emergency. A refusal, magical landing or the extra rescue
+        // itself never grants another exception.
+        if (p.rescue && !p.interior && !p.repeatRescue && p.sent && p.at>=0 && p.at<=c.now)
+          m.returnPoint.rescuedAt=p.at;
         if (m.magicLink && !sameLanding(m.magicLink,pose)) delete m.magicLink;
       } else m.magicReturnAt=c.now;
       m.shopAfter = c.now + (p.supplier || p.buyer ? 0 : 120000);

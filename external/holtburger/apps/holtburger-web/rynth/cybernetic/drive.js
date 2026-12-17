@@ -1405,7 +1405,8 @@ export function drive(c) {
       if (c.now-recallWait.at < 1500) return;
       recallWait = null;
       emit("field-rescue",rescue);
-      const order={ kind:"recall", key:"recall", from:pose, rescue:true, interior:rescue.interior };
+      const order={ kind:"recall", key:"recall", from:pose, rescue:true, interior:rescue.interior,
+        repeatRescue:rescue.repeatRescue };
       return enchant?.travel(pose,live,items,order) || tx.issue(order);
     }
     if (recallWait?.rescue) recallWait = null;

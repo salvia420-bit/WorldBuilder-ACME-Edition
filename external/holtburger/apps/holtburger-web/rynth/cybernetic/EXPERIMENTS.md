@@ -1778,3 +1778,28 @@ cost. Preserve ordinary travel, local supplier and threat checks.
 Resolve the actual stall again after landing. The later transaction
 still requires live terms. Test a stale quote, a price change, an
 intervening threat and the last affordable pyreal.
+
+### One emergency return after a successful rescue
+
+The level 23 pilot confirmed a lifestone rescue at 10:31:41. On a
+later walk it stood at the same sampled coordinates from 10:43:07
+to 10:44:14. Healing raised HP from 61 to 114, then stamina fell to
+zero. Death followed at 10:44:17 with 40 healing charges left.
+The 15-minute local delay excluded the entire damage series.
+
+ACC lifestones-20261104L-9 records a roughly 15 s stationary
+animation and half the current mana. The local ACE
+Player_Location.HandleActionTeleToLifestone checks PK restrictions,
+academy access, busy state, attunement and displacement. Keep every
+server check and the ordinary travel delay. Within minutes 10–15
+after one confirmed physical field rescue, permit a second rescue
+only on a new outdoor walk at least 720 m from the landing. Require
+at most 25% stamina, at least 40% HP remaining and three or more hits
+totalling 35% of max HP at one spot over at least 15 s. Exclude
+pending transactions, travel, loot, combat locks, rest and movement.
+No second exception can be earned from this extra rescue.
+
+The replay first qualifies at 10:43:26, 51 s before death. It
+tests a decision, not the outcome of an attempted recall. The
+sampled 08:42 death on a different pilot included movement and
+would not pass this test.

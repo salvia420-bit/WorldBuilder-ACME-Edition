@@ -181,8 +181,16 @@ export function trappedTraveller(c) {
     const stamina=staminaFraction(c.stats);
     const urgent=kitless && c.stats?.level>=10 && stamina!=null;
     const fading=c.stats?.level>=10 && stamina!=null && stamina<=.25;
+    const cooling=(m.rescueAfter ?? m.recallAfter)>now;
+    const prior=m.returnPoint?.rescuedAt;
+    // A second stationary crossfire occurred twelve minutes after
+    // a confirmed rescue. Allow just the last five minutes of that
+    // particular delay, on a different walk far from the landing.
+    const repeat=cooling && fading && Number.isFinite(prior) && prior>=0 && now-prior>=600000 && prior+900000===m.rescueAfter &&
+      m.returnPoint.at>=prior && m.returnPoint.at<=prior+20000 && m.recallAfter===m.rescueAfter &&
+      pose?.objCellId && !isEnvCellId(m.returnPoint.objCellId) && distance(m.returnPoint,pose)>=720;
     if (!eligible || !m.quests.earlyExit || m.pending || m.assignment || m.recoveringSince != null ||
-        (m.rescueAfter ?? m.recallAfter) > now || m.cooldown.recall > now || !m.returnPoint?.objCellId ||
+        (cooling && !repeat) || m.cooldown.recall > now || !m.returnPoint?.objCellId ||
         !pose?.objCellId || isEnvCellId(pose.objCellId) || distance(m.returnPoint,pose) < 96 ||
         !(hp?.max > 0 && hp.current > 0) || (!urgent && !fading && !(stamina!=null && stamina <= .05)) ||
         c.goal?.quest || c.goal?.investigation || c.goal?.nest || c.goal?.search || c.goal?.kind === "recover") {
@@ -199,6 +207,16 @@ export function trappedTraveller(c) {
     // corpse approach to breadcrumb retreat. Both can own movement
     // even when combat is free, and neither has made a step here.
     const {kernel,unwedge,loot,host}=c.bot || {};
+    if (repeat) {
+      if (kernel?.action==="Progression" && (!c.goal || c.goal.kind==="scout") &&
+          now-hold.at>=15000 && hold.hits>=3 && now-hold.hit<=6000 &&
+          hold.damage>=.35*hp.max && hp.current>=.4*hp.max &&
+          !loot?.pendingItem && !loot?.reservePickup && !c.killPending && !supplyBusy(c) &&
+          host?.RecallToLifestone && !host.snap?.busy && !host.snap?.castBusy)
+        return {stalledMs:now-hold.at,lost:hold.peak-hp.current,damage:hold.damage,
+          hp:hp.current,stamina:c.stats.vitals[3].current,repeatRescue:true};
+      return;
+    }
     const backing=kernel?.action==="Unwedge" && unwedge?.state==="RETREAT";
     const opening=kernel?.action==="Loot" && loot?.state==="APPROACH";
     if (urgent && hold.released==null && stamina<=.35 && now-hold.at>=20000 && hold.hits>=3 && now-hold.hit<=6000 &&

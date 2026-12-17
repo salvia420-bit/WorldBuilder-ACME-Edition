@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { indoorPairs } from "../rynth/cybernetic/knowledge.mjs";
 import { drive } from "../rynth/cybernetic/drive.js";
+import { transactions } from "../rynth/cybernetic/actions.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { protectSupplyRoom } from "../rynth/cybernetic/resupply.js";
 import { blockedEscape, fieldFatigue, fieldRelease, fieldWithdrawal, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
@@ -96,6 +97,66 @@ test("leave ordinary loot before a kitless supplier trip is lost to burden",()=>
     assert.equal(hold,released || mode==="pickup" || mode==="attacker",mode);
     assert.equal(loot.state,released?"SCAN":"OPEN",mode);
     if(released) assert.equal(events.at(-1).type,"supply-space");
+  }
+});
+
+test("one prior physical rescue can cover a second stationary crossfire late in its delay",()=>{
+  for(const mode of ["replay","near","moving","gap","locked","trade","loot","rest","stamina","early",
+      "late-arrival","different","interior","magic","refused","cooling","light","busy","below","recent"]) {
+    const {c,m,host,hp,bot}=setup("Progression");
+    c.stats.level=23;
+    hp.max=128;
+    const home={...pose,objCellId:mode==="near"?0xaecd0013:0xb1cd0013};
+    const calls=[];
+    Object.assign(host,{tryClaimItemAction:()=>true,releaseItemAction(){},
+      RecallToLifestone(){calls.push(c.now);return true;}});
+    const tx=transactions(c);
+    const recall={kind:"recall",key:"recall",rescue:true,from:pose};
+    assert.ok(tx.issue({...recall,interior:mode==="interior"}));
+    assert.equal(m.returnPoint?.rescuedAt,undefined);
+    if (mode!=="refused") m.pending.destination=home.objCellId;
+    if (mode==="magic") Object.assign(m.pending,{spell:51,landing:home});
+    m.elapsed=mode==="late-arrival" || mode==="refused"?21000:15000;
+    tx.reconcile(mode==="refused"?pose:home,[]);
+    if (["refused","magic"].includes(mode)) m.returnPoint={...home,at:m.elapsed};
+    if (mode==="different")m.recallAfter++;
+    if (mode==="cooling")m.cooldown.recall=850000;
+    c.goal=mode==="rest"?{kind:"recover"}:{...goal};
+    const check=trappedTraveller(c);
+    const sample=start=>{
+      let found;
+      // Samples before the 10:44 death include a heal from 61 to 114.
+      for(const [sec,value,st] of [[0,102,42],[1,70,41],[3,61,40],[5,114,28],
+          [7,114,29],[11,114,27],[15,108,24],[18,86,21],[20,65,19]]) {
+        if (mode==="gap" && sec>=7 && sec<=11)continue;
+        m.elapsed=start+sec*1000;
+        hp.current=mode==="light"?105-sec:mode==="below" && sec>=15?42:value;
+        c.stats.vitals[3]={current:mode==="stamina"?65:st,max:183};
+        if (mode==="locked")bot.combat.locked=81;
+        if (mode==="trade")m.pending={kind:"buy"};
+        if (mode==="busy")host.snap.castBusy=true;
+        if (mode==="loot")bot.loot.pendingItem=45;
+        if (mode==="recent" && sec===11)m.returnPoint={...home,at:m.elapsed};
+        const result=check({...pose,x:pose.x+(mode==="moving"?sec:0)},true);
+        if (result) found??=result;
+      }
+      return found;
+    };
+    const result=sample(mode==="early"?560000:708000);
+    assert.equal(!!result,mode==="replay",mode);
+    assert.deepEqual(calls,[0]);
+    if (!result) continue;
+    assert.equal(result.repeatRescue,true);
+    assert.equal(result.stalledMs,15000);
+    assert.equal(result.damage,47);
+    assert.ok(tx.issue({...recall,repeatRescue:true}));
+    m.pending.destination=home.objCellId;
+    m.elapsed+=15000;
+    tx.reconcile(home,[]);
+    assert.equal(m.returnPoint.rescuedAt,undefined);
+    assert.equal(m.recallAfter,1628000);
+    assert.equal(sample(1436000),undefined);
+    assert.equal(calls.length,2);
   }
 });
 
