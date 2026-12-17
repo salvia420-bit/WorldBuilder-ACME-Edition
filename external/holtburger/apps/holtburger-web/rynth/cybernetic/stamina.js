@@ -83,6 +83,11 @@ export function lootFits(c,item) {
   const {memory:m,bot:{host:h}}=c;
   if (!m.quests?.earlyExit) return true;
   if (m.limitLoot) return false;
+  // Loot and town purchases share the same target. A free thirteenth
+  // kit still takes a slot and competes with the next elixir refill.
+  const wcid=h.TryGetObjectWcid?.(item);
+  if (wcid && healingKit({wcid,name:h.TryGetObjectName?.(item)}) &&
+      h.TryGetPlayerInventory?.()?.filter(healingKit).length>=kitTarget) return false;
   const burden=h.TryGetBurden?.(), weight=h.TryGetObjectIntProperty?.(item,5);
   if (burden>=98) return false;
   const after=Number.isSafeInteger(weight) && weight>0 ? loadAfter(c,weight):undefined;

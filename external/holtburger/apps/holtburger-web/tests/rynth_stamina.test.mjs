@@ -79,6 +79,14 @@ test("project each pickup against current and unbuffed strength before it adds b
   assert.equal(lootFits(c,75),false);
   burden=85;
   assert.equal(lootFits(c,null),true);
+  const kits=Array.from({length:11},()=>({wcid:628}));
+  h.TryGetPlayerInventory=()=>kits;
+  h.TryGetObjectWcid=id=>id===75 ? 628 : 2470;
+  assert.equal(lootFits(c,75),true);
+  kits.push({wcid:628});
+  assert.equal(lootFits(c,75),false);
+  assert.equal(lootFits(c,74),true);
+  kits.pop();
   m.limitLoot=true;
   assert.equal(lootFits(c,75),false);
   m.quests.earlyExit=false;
