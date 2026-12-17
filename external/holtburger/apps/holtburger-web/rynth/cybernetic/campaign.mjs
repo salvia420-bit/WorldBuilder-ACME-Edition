@@ -26,6 +26,7 @@ const { positionals: [command, ...ids], values } = parseArgs({ allowPositionals:
   variant: { type: "string", default: "adaptive" }, town: { type: "string", default: "Holtburg" },
   one: { type: "boolean" }, "settle-seconds": { type: "string", default: "360" },
   watch: { type: "boolean" }, headed: { type: "boolean" }, "watch-port": { type: "string", default: "8770" },
+  focus: { type: "boolean" },
   autonomous: { type: "boolean" },
   protocol: { type: "boolean" },
   "checkpoint-minutes": { type: "string", default: "1" },
@@ -46,7 +47,8 @@ const checkpointMinutes = checkpointInterval(Number(values["checkpoint-minutes"]
 const settle = Number(values["settle-seconds"]) * 1000;
 const render = !!(values.watch || values.headed);
 const watchPort = Number(values["watch-port"]);
-const viewport = values.inset ? { width: 640, height: 360 } : { width: 1280, height: 720 };
+const viewport = values.focus ? { width: 1920, height: 1080 } :
+  values.inset ? { width: 640, height: 360 } : { width: 1280, height: 720 };
 const variants = ["baseline", "explore", "atlas", "adaptive"];
 const git = args => execFileSync("git", args, { encoding: "utf8" }).trim();
 
@@ -89,11 +91,13 @@ async function enter(page, login, config) {
   if (render) {
     url.searchParams.delete("nullRender");
     url.searchParams.set("renderer", "3d");
-    url.searchParams.set("quality", values.inset ? "low" : "high");
+    url.searchParams.set("quality", values.inset ? "low" : values.focus ? "mid" : "high");
     if (values.watch) {
       // Bound rendering work to the video rate and keep the scene readable
       // through the server's night cycle. Only the client sky is pinned.
-      url.searchParams.set("targetFps", values.inset ? "12" : "30");
+      // Use the foreground refresh clock for the 60 Hz capture. A
+      // second 60 Hz timer can unnecessarily skip every other refresh.
+      url.searchParams.set("targetFps", values.focus ? "0" : values.inset ? "12" : "30");
       url.searchParams.set("skytime", "10");
     }
     url.searchParams.set("adaptiveRes", "off");
@@ -225,7 +229,7 @@ async function run(store) {
   try {
     if (values.watch) {
       const origin = new URL(supervisor.bootUrl({ account: "", password: "" })).origin;
-      viewer = await openViewer(watchPort, origin, values.inset);
+      viewer = await openViewer(watchPort, origin, values.inset, values.focus);
       console.error("Local gameplay viewer " + viewer.url);
     }
     const learningStart = store.memory?.elapsed || 0;
@@ -241,8 +245,9 @@ async function run(store) {
     while (!done()) {
       let page, watchdog;
       try {
-        if (!browser?.isConnected()) browser = await chromium.launch(browserOptions(render, values.headed));
+        if (!browser?.isConnected()) browser = await chromium.launch(browserOptions(render, values.headed, values.focus));
         page = await browser.newPage({ serviceWorkers: "block", viewport });
+        if (values.focus) await page.bringToFront();
         const magic=research?.itemMagic;
         const starterMagic=store.config.adaptiveStarter && magic ? {skill:magic.skill,cost:magic.cost} : undefined;
         await enter(page, login, {...store.config,starterMagic});
@@ -405,6 +410,7 @@ if (values.autonomous && (!["start","resume"].includes(command) || values.expedi
   throw new Error("Use --autonomous on an adaptive start or resume without a prescribed route");
 if (values.protocol && render) throw new Error("Protocol mode cannot render video");
 if (values.inset && !values.watch) throw new Error("--inset requires --watch");
+if (values.focus && (!values.watch || values.inset)) throw new Error("--focus requires --watch without --inset");
 if (values["town-tasks"] && (values.expedition || !["start", "resume"].includes(command) ||
     (command === "start" && (values.variant !== "adaptive" || !["Sanamar", "Holtburg"].includes(values.town)))))
   throw new Error("Use --town-tasks on an adaptive Sanamar or Holtburg run without an expedition");

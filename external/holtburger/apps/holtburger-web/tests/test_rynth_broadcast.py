@@ -1,5 +1,6 @@
 """Offline encoder tests. These never open a socket or send a stream key."""
 import contextlib
+from fractions import Fraction
 import importlib.util
 import io
 from pathlib import Path
@@ -93,12 +94,54 @@ class BroadcastTest(unittest.TestCase):
             group.return_value.close.assert_called_once()
 
     def test_reject_same_port_or_unsafe_label_before_connecting(self):
-        for options in (["--inset-port", "8770"], ["--title", "private/message"]):
+        for options in (["--inset-port", "8770"], ["--title", "private/message"],
+                        ["--focus", "--inset-port", "8772"]):
             with patch.object(sys, "argv", ["broadcast", "--youtube", *options]), \
                     patch.object(self.mod, "key_value") as key, contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     self.mod.main()
                 key.assert_not_called()
+
+    def test_focus_remuxes_only_the_native_game_frames_and_silence(self):
+        av = self.mod.av
+        def camera(width, height):
+            codec = av.CodecContext.create("libx264", "w")
+            codec.width, codec.height, codec.pix_fmt = width, height, "yuv420p"
+            codec.time_base = Fraction(1, 60)
+            codec.thread_count = 1
+            codec.options = {"preset": "ultrafast", "tune": "zerolatency"}
+            frame = av.VideoFrame.from_image(self.mod.Image.new("RGB", (width, height), "red"))
+            packets = []
+            for index in range(6):
+                frame.pts = index
+                for packet in codec.encode(frame):
+                    packets.append(bytes([int(packet.is_keyframe)]) + bytes(packet))
+            return packets
+        with TemporaryDirectory() as folder, patch.object(self.mod, "create_connection") as connect:
+            ws = connect.return_value
+            clock = [100.0]
+            def recv():
+                clock[0] += 1 / 60
+                return next(messages)
+            ws.recv.side_effect = recv
+            filename = str(Path(folder) / "preview.mp4")
+            messages = iter([*camera(1280, 720), b""])
+            with self.assertRaises(ValueError):
+                self.mod.focused(8770, filename, 3, False)
+            self.assertFalse(Path(filename).exists())
+            ws.close.assert_called_once()
+            messages = iter(['{"level":34}', *camera(1920, 1080), b""])
+            with patch.object(self.mod.time, "monotonic", side_effect=lambda: clock[0]):
+                self.mod.focused(8770, filename, 3, False)
+            self.assertEqual(connect.call_args.args[0], "ws://127.0.0.1:8770/watch")
+            self.assertEqual(connect.call_args.kwargs["redirect_limit"], 0)
+            with av.open(filename) as result:
+                self.assertEqual(result.streams.audio[0].codec_context.name, "aac")
+                frames = list(result.decode(video=0))
+                self.assertEqual(len(frames), 6)
+                self.assertAlmostEqual(frames[-1].time, 5 / 60, delta=.002)
+                self.assertEqual((frames[0].width, frames[0].height), (1920, 1080))
+                self.assertGreater(frames[0].to_image().getpixel((50, 980))[0], 240)
 
     def test_live_retry_uses_original_stop_time_and_hides_destination(self):
         clock = [100]

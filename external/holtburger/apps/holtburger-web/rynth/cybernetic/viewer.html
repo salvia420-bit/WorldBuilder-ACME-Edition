@@ -58,14 +58,20 @@
     ws.binaryType = "arraybuffer";
     const decoder = new VideoDecoder({
       output(frame) {
-        try { ctx.drawImage(frame, 0, 0, 1280, 720); }
+        try {
+          if (ctx.canvas.width !== frame.displayWidth || ctx.canvas.height !== frame.displayHeight) {
+            ctx.canvas.width = frame.displayWidth;
+            ctx.canvas.height = frame.displayHeight;
+          }
+          ctx.drawImage(frame, 0, 0);
+        }
         finally { frame.close(); }
         last = performance.now();
         waiting.hidden = true;
       },
       error() { ws.close(); },
     });
-    decoder.configure({ codec: "vp8", optimizeForLatency: true });
+    decoder.configure({ codec: "{{codec}}", optimizeForLatency: true });
     ws.onmessage = e => {
       if (typeof e.data === "string") {
         if (e.data === "offline") waiting.hidden = false;

@@ -1044,6 +1044,16 @@ kills, deaths and activity. It omits login UI, desktop, chat panels and audio.
 The game world can still display names and effects. Review a preview first.
 Encoding starts when a viewer connects. The feed closes with the campaign.
 
+For one focused game at native 1920 × 1080, add `--focus` to both
+`campaign.mjs resume field-one --watch` and the `broadcast.py` command.
+The game window comes to the front in its browser context. This mode
+uses the medium graphics preset and captures up to 60 frames per second.
+Actual frame rate depends on rendering and CPU availability. The focused
+viewer requires Chromium with H.264 WebCodecs support. The direct encoder
+forwards its video with silent stereo audio, with no inset or stats bar.
+Use the same local preview step before passing `--youtube`. Stop and
+restart this sender if the focused camera closes.
+
 The viewer is available to processes on the host. Keep it on loopback.
 For YouTube, follow [YouTube's encoder guide](https://support.google.com/youtube/answer/2907883?hl=en).
 Keep the stream key in OBS when using OBS. The campaign and its viewer

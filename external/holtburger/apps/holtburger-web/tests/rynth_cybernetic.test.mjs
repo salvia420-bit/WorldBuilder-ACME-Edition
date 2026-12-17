@@ -4599,6 +4599,19 @@ test("vital advancement waits for both a rank baseline and settled XP", () => {
   assert.equal(confirmed(order, { stats: s }), true);
 });
 
+test("focused viewer uses one native 1080p H.264 stream without publishing a game handle", async t => {
+  assert.ok(browserOptions(true, false, true).args.includes("--window-size=1920,1080"));
+  const viewer = await openViewer(0, "http://127.0.0.1:8765", false, true);
+  t.after(() => viewer.close());
+  const params = await viewer.attach({ evaluate: (_, args) => args });
+  assert.equal(params.focus, true);
+  assert.equal(params.inset, false);
+  assert.equal(params.codec, "avc1.64002a");
+  const html = await (await fetch(viewer.url)).text();
+  assert.ok(html.includes(params.codec));
+  assert.ok(!html.includes(params.url));
+});
+
 test("canvas feed is opt-in, restricted to local viewers and strips private fields", { timeout: 10000 }, async t => {
   const { WebSocket } = await import("ws");
   const { once } = await import("node:events");

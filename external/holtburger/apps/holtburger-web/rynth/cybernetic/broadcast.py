@@ -2,6 +2,7 @@
 import argparse
 from fractions import Fraction
 from getpass import getpass
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -195,13 +196,36 @@ class Overlay:
         return av.VideoFrame.from_image(image).reformat(format="yuv420p")
 
 
-def encode(feed, destination, seconds, live, *, stop_at=None):
-    overlay = Overlay()
+def open_output(destination, live):
     options = {"flvflags": "no_duration_filesize", "tls_verify": "1"} if live else {"movflags": "faststart"}
     if live and ssl.get_default_verify_paths().cafile:
         options["ca_file"] = ssl.get_default_verify_paths().cafile
-    with av.open(destination, mode="w", format="flv" if live else "mp4",
-                 timeout=(12, 12), options=options) as output:
+    return av.open(destination, mode="w", format="flv" if live else "mp4",
+                   timeout=(12, 12), options=options)
+
+
+def audio_track(output):
+    audio = output.add_stream("aac", rate=AUDIO)
+    audio.codec_context.layout = "stereo"
+    audio.codec_context.bit_rate = 128000
+    return audio
+
+
+def silence_until(output, audio, samples, end):
+    # No microphone or system audio. Use the same timeline as the picture.
+    while samples < end:
+        frame = av.AudioFrame(format="fltp", layout="stereo", samples=1024)
+        for plane in frame.planes:
+            plane.update(bytes(plane.buffer_size))
+        frame.sample_rate, frame.pts = AUDIO, samples
+        samples += frame.samples
+        output.mux(audio.encode(frame))
+    return samples
+
+
+def encode(feed, destination, seconds, live, *, stop_at=None):
+    overlay = Overlay()
+    with open_output(destination, live) as output:
         video = output.add_stream("libx264", rate=RATE)
         codec = video.codec_context
         codec.width, codec.height = WIDTH, HEIGHT
@@ -209,9 +233,7 @@ def encode(feed, destination, seconds, live, *, stop_at=None):
         codec.gop_size, codec.thread_count = RATE * 2, 3
         codec.options = {"preset": "ultrafast", "tune": "zerolatency",
                          "x264-params": "nal-hrd=cbr:vbv-maxrate=8000:vbv-bufsize=16000:scenecut=0"}
-        audio = output.add_stream("aac", rate=AUDIO)
-        audio.codec_context.layout = "stereo"
-        audio.codec_context.bit_rate = 128000
+        audio = audio_track(output)
         output.start_encoding()
         frames = samples = 0
         last_source = last_frame = last_inset = None
@@ -237,14 +259,7 @@ def encode(feed, destination, seconds, live, *, stop_at=None):
             last_frame.time_base = Fraction(1, RATE)
             output.mux(video.encode(last_frame))
             frames += 1
-            # Silence only. There is no system or microphone capture.
-            while samples * RATE < frames * AUDIO:
-                silence = av.AudioFrame(format="fltp", layout="stereo", samples=1024)
-                for plane in silence.planes:
-                    plane.update(bytes(plane.buffer_size))
-                silence.sample_rate, silence.pts = AUDIO, samples
-                samples += silence.samples
-                output.mux(audio.encode(silence))
+            samples = silence_until(output, audio, samples, frames * AUDIO / RATE)
             if now >= next_report:
                 print(f"Sent {frames} frames in {now - start:.1f}s, last source age {now - last_seen:.2f}s", flush=True)
                 if views is not None:
@@ -254,6 +269,74 @@ def encode(feed, destination, seconds, live, *, stop_at=None):
         output.mux(video.encode(None))
         output.mux(audio.encode(None))
         print(f"Finished {frames} frames", flush=True)
+
+
+def focused(port, destination, seconds, live):
+    """Send the focused game's native H.264 frames once, with no re-encode or desktop input."""
+    socket = create_connection(f"ws://127.0.0.1:{port}/watch", timeout=5,
+                               origin=f"http://127.0.0.1:{port}", redirect_limit=0,
+                               http_no_proxy=["127.0.0.1"])
+    try:
+        first, limit = None, time.monotonic() + 60
+        while time.monotonic() < limit:
+            try:
+                data = socket.recv()
+            except WebSocketTimeoutException:
+                continue
+            if not data:
+                break
+            if isinstance(data, bytes) and data.startswith((b"\x01\0\0\0\x01\x67", b"\x01\0\0\x01\x67")):
+                first = data
+                break
+        if not first:
+            raise TimeoutError("Missing focused game keyframe")
+        with av.open(BytesIO(first[1:]), format="h264") as source:
+            stream = source.streams.video[0]
+            codec = stream.codec_context
+            if (codec.width, codec.height) != (1920, 1080) or not codec.extradata:
+                raise ValueError("Unexpected focused video")
+            with open_output(destination, live) as output:
+                video = output.add_stream_from_template(stream, opaque=True)
+                audio = audio_track(output)
+                output.start_encoding()
+                start = report = last = time.monotonic()
+                previous = -1
+                frames = samples = total = 0
+                data = first
+                while data:
+                    now = time.monotonic()
+                    if seconds and now - start >= seconds:
+                        break
+                    if now - last > 10:
+                        raise TimeoutError("Focused game stopped")
+                    if isinstance(data, bytes):
+                        # Each complete Annex B access unit is sent by WebCodecs
+                        # in decode order. Preserve the actual source cadence.
+                        if len(data) < 5 or data[0] > 1 or not data.startswith((b"\0\0\0\x01", b"\0\0\x01"), 1):
+                            raise ValueError("Expected a focused camera")
+                        last = now
+                        packet = av.Packet(data[1:])
+                        packet.stream = video
+                        packet.time_base = Fraction(1, 1000)
+                        previous = max(previous + 1, round((now - start) * 1000))
+                        packet.pts = packet.dts = previous
+                        packet.is_keyframe = bool(data[0])
+                        output.mux(packet)
+                        frames += 1
+                        total += len(data)
+                        samples = silence_until(output, audio, samples, previous * AUDIO / 1000)
+                        if now - report >= 10:
+                            print(f"1080p {frames/(now-report):.1f} fps, {total*8e-6/(now-report):.2f} Mbit/s, "
+                                  f"{now-start:.0f}s sent", flush=True)
+                            frames = total = 0
+                            report = now
+                    try:
+                        data = socket.recv()
+                    except WebSocketTimeoutException:
+                        data = "waiting"
+                output.mux(audio.encode(None))
+    finally:
+        socket.close()
 
 
 def publish(feed, destination, seconds):
@@ -287,6 +370,7 @@ def main():
     mode.add_argument("--preview", type=Path, help="Write a new local MP4")
     mode.add_argument("--youtube", action="store_true", help="Publish immediately to YouTube Live")
     parser.add_argument("--port", type=int, default=8770)
+    parser.add_argument("--focus", action="store_true", help="Single --watch --focus game, H.264 at up to 1080p60")
     parser.add_argument("--inset-port", type=int, help="Second local camera, promoted if the first is offline")
     parser.add_argument("--title", default="Dereth", help="Public primary camera label")
     parser.add_argument("--inset-title", default="Second")
@@ -302,9 +386,13 @@ def main():
         parser.error("Use a positive duration")
     if args.preview and (args.key_file or args.preview.exists() or args.preview.suffix != ".mp4"):
         parser.error("Preview requires a new .mp4 path and no key")
+    if args.focus and args.inset_port:
+        parser.error("Focused video is limited to one game")
     # An FFmpeg diagnostic can include the output URL. Never forward it.
     av.logging.set_level(av.logging.PANIC)
     output = ENDPOINT + key_value(args.key_file) if args.youtube else str(args.preview.resolve())
+    if args.focus:
+        return focused(args.port, output, args.seconds if args.youtube else args.seconds or 15, args.youtube)
     if args.inset_port or (args.youtube and args.seconds):
         feed = CameraGroup(args.port, args.inset_port, (args.title, args.inset_title))
     else:
