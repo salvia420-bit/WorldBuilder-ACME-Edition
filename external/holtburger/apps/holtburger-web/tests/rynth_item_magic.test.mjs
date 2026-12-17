@@ -401,6 +401,32 @@ test("make room for a first formula after two real packs filled, preserving the 
   assert.notEqual(order()?.wcid,136);
 });
 
+test("combine single free pack slots only when a first known recipe can fit",()=>{
+  const {c,items,room,m,order,money}=traditional();
+  const spare={guid:134,wcid:628,itemType:128,stackSize:1};
+  items.push(spare,{guid:222,wcid:136,name:"Pack",itemType:512},
+    {wcid:691,stackSize:4,name:"Lead Scarab",itemType:4096});
+  c.kitUses=90;
+  room.packs=[{guid:222,free:1,cap:24},{guid:223,free:1,cap:24}];
+  room.main.free=5;
+  room.freeItemSlots=7;
+  const move=()=>magicInventory(c,items,room);
+  assert.equal(order(),undefined);
+  assert.equal(move()?.item,134);
+  assert.equal(move()?.pack,222);
+  for (const [obj,k,v] of [[room,"freeItemSlots",5],[m,"auraAt",1],[money,"stackSize",84],
+      [room.packs[0],"guid",224],[spare,"equipMask",1],[c,"kitUses",5],[m.cooldown,"cram",c.now+1]]) {
+    const before=obj[k];obj[k]=v;
+    assert.equal(move(),undefined,k);
+    obj[k]=before;
+  }
+  spare.containerId=222;
+  room.main.free++;
+  room.packs[0].free--;
+  assert.equal(order()?.wcid,774);
+  assert.equal(move(),undefined);
+});
+
 test("a known aura without a focus uses exact traditional ingredients at a live archmage",async()=>{
   const {c,items,order,room,vendor,m,sheet,pose,main,casts,buffs,registry,events}=traditional();
   const choose=()=>missingAura(c,items,[])?.id;

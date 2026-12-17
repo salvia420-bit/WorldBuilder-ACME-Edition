@@ -86,13 +86,23 @@ export function magicInventory(c,items,room) {
   const spells=recipes(c);
   const missing=new Set(spells.flatMap(p=>p.formula.filter(r=>!count(items,r.wcid)).map(r=>r.wcid)));
   const goal=Math.max(6,missing.size+2);
-  if (room.main?.free>=goal || m.cooldown.cram>c.now || !room.packs?.some(p=>p.free>=2)) return;
+  if (room.main?.free>=goal || m.cooldown.cram>c.now || !room.packs?.length) return;
+  // The last spaces can be split across two packs. Use a final slot
+  // only to finish making room for a known first recipe. Keep both
+  // main slots for change and the wand swap even in this case.
+  const first=Math.min(...spells.map(p=>2+p.formula.filter(r=>!count(items,r.wcid)).length));
+  const close=m.auraAt==null && room.main?.free<first && first<=room.freeItemSlots &&
+    c.kitUses>=6 && count(items,273)>=85;
+  const packs=room.packs.filter(p=>p.free>=2 || close && p.free===1 && p.cap>0 &&
+    p.guid && items.some(i=>i.guid===p.guid && matches(i,pack) && !i.containerId));
+  if (!packs.length) return;
   // Store ordinary scrolls intact. Keep spell components on the
   // character and never move equipped items, foci or pending orders.
   const move=planCram(items.filter(i=>!i.bonded && !i.attuned && !i.requiresBackpackSlot &&
     (i.itemType===8192 && !scrolls.some(r=>r.wcid===i.wcid) && i.wcid!==1785 ||
       (spells.length || room.main.free<2) && (m.loot?.[i.guid]===i.wcid &&
-        [1,2,4,8,256].includes(i.itemType) || i.wcid===628 && c.kitUses>=40))),room);
+        [1,2,4,8,256].includes(i.itemType) || i.wcid===628 && c.kitUses>=40))),
+    {...room,packs},{minFree:close ? 1:2});
   if (move?.pack) return {kind:"cram",key:"cram",item:move.item,pack:move.pack,
     wcid:items.find(p=>p.guid===move.item).wcid};
 }
