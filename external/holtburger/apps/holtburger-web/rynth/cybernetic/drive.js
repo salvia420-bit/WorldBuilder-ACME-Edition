@@ -1436,7 +1436,7 @@ export function drive(c) {
       !!lab && scans.length===2 && !localScan && scanCell===h.snap.pose?.objCellId &&
       c.now-scanAt<=2000 && pinned(()=>stalledBystander(c,h.snap.pose,live,scans)));
   function affordable() {
-    if (c.now < nextRaise || waitingDoor || transfer?.focus()) return;
+    if (c.now < nextRaise || waitingDoor || transfer?.focus() || enchant?.busy || m.magicSwap) return;
     // A rank request does not own movement. Long field walks should
     // not strand a starter's first training budget behind a blocked hunt.
     if (walk && (!growth || !owns() || router.state !== "WALK" || c.goal?.dungeon ||

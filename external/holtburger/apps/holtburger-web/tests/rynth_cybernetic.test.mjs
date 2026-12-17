@@ -2184,6 +2184,11 @@ test("continuous combat can borrow one tick to invest without dropping the lock"
   host.snap.busy = true;
   assert.equal(slot.wants(pin), false);
   host.snap.busy = false;
+  memory.magicSwap=[{guid:47,mask:0x100000}];
+  assert.equal(slot.wants(pin),false);
+  slot.tick();
+  assert.equal(calls.length,0);
+  delete memory.magicSwap;
   assert.equal(slot.wants(pin), true);
   slot.tick();
   assert.deepEqual(calls, [[44, 100]]);

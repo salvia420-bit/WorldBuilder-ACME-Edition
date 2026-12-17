@@ -41,6 +41,10 @@ export function weaponMagic(c,tx) {
   // strength of a saved job. Only the previous equipment survives it.
   function quiet(pose,live) {
     const hp=c.stats.vitals[1],st=c.stats.vitals[3];
+    // The first empty scan at a town landing preceded four nearby
+    // residents by 1.2 seconds. Let the clients finish loading before
+    // swapping out the shield for an optional buff.
+    if ([m.resupply,m.saleVisit].some(v=>v?.arrivedAt<=c.now && c.now-v.arrivedAt<3000)) return false;
     // A death can strip auras. The old group's two-minute avoidance
     // interval can last until the next hunt. At a confirmed distant
     // respawn use the stricter scan and refresh before walking away.

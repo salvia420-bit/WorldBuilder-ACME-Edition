@@ -574,6 +574,21 @@ test("weakly supplied characters avoid distant magic errands and retry a surveye
   assert.equal(select(),undefined);
 });
 
+test("an empty landing scan does not authorize a wand swap before the town loads",()=>{
+  for (const visit of ["resupply","saleVisit"]) {
+    const {c,m,buffs,items,orders,pose}=ready();
+    m[visit]={arrivedAt:c.now};
+    assert.equal(buffs.tick(pose,[],items),false);
+    c.now+=1300;
+    const live=[{...pose,kind:"creature"}];
+    assert.equal(buffs.tick(pose,live,items),false);
+    c.now+=2000;
+    assert.equal(buffs.tick(pose,live,items),false);
+    assert.equal(orders.length,0);
+    assert.equal(buffs.tick(pose,[],items),true);
+  }
+});
+
 test("a clear distant respawn allows a fresh weapon buff while the fatal area remains avoided",()=>{
   for (const mode of ["clear","close","missing","stale","route","injury","short","near","stamina","health","interior","busy"]) {
     const {c,m,buffs,items,orders,pose,host}=ready();
