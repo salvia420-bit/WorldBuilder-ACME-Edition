@@ -37,6 +37,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
   let valid=false, session, build, mode, epoch, time, seq=0, at, state={}, sample={}, here;
   let trip, phase, casting, resting, level, visit, progress=0, near=0, lastSample, disconnected;
   let active=0, lastReview, recovery, withdrawal, magic, route, shopRest, lastXp;
+  let hurt=false, tired=false;
   const pending=[], crossing=new Set(), trophies=new Map();
   const stamp=()=>({pilot,session,seq,build,epoch,mode,source});
   const identity=()=>[pilot,session,seq].join("/");
@@ -192,6 +193,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
         epoch=e.routeEpoch;
       }
       session=seq;
+      hurt=tired=false;
       visit=phase=casting=resting=magic=lastReview=here=undefined;
       sample=state={};
       pending.length=0;
@@ -211,8 +213,15 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       // A sample follows its transaction events in the same save.
       sample=e;
       here=area(e.pose);
-      if (e.level>level || (e.hp>=.85*e.maxHp && state.hp<.55*state.maxHp) ||
-          e.stamina>=.65*e.maxStamina && state.stamina<.35*state.maxStamina) progress++;
+      // A rest often spans dozens of samples. Count each depleted
+      // reserve once when it recovers, even without a single large jump.
+      if (e.level>level) progress++;
+      if (e.hp>0) {
+        if (e.hp<.55*e.maxHp) hurt=true;
+        if (e.stamina<.35*e.maxStamina) tired=true;
+        if (hurt && e.maxHp>0 && e.hp>=.85*e.maxHp) {hurt=false;progress++;}
+        if (tired && e.maxStamina>0 && e.stamina>=.65*e.maxStamina) {tired=false;progress++;}
+      }
       level=e.level;
       state=readiness(e.stock ? e : {...e,stock:magic});
       crossLocal(here);
@@ -383,6 +392,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       } else finish(e.reason);
     }
     if (type==="death") {
+      hurt=tired=false;
       current().deaths++;
       trip.lossArea=here;
       finish("death");

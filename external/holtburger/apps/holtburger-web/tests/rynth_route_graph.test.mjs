@@ -314,6 +314,27 @@ function graph() {
       [alt.key]:[observed(alt.key,2,1),observed(alt.key,1,2)]}};
 }
 
+test("gradual recovery resets a dry circuit just once even when the rest spans many samples",()=>{
+  const {j,sample,send}=replay();
+  const other={...field,x:185};
+  for (let i=1;i<=6;i++) sample(i*4000,i%2 ? other:field);
+  const loops=()=>repeatedRoutes(j.moves,j.now,j.progress);
+  assert.equal(loops().length,1);
+  for (const [i,hp] of [60,80,100,110].entries()) sample(25000+1000*i,field,{}, {hp,stamina:40});
+  assert.equal(j.progress,0);
+  sample(30000,field,{}, {stamina:80});
+  assert.equal(j.progress,1);
+  assert.equal(loops().length,0);
+  for (const [i,stamina] of [90,110,125,130,135,134,131].entries())
+    sample(32000+1000*i,field,{}, {stamina});
+  assert.equal(j.progress,2);
+  sample(40000,field,{}, {hp:60});
+  send(41000,"disconnect");
+  send(42000,"session");
+  sample(43000);
+  assert.equal(j.progress,2);
+});
+
 test("SCC alone is insufficient, and progress or expiration releases a repeated transition",()=>{
   const moves=circuits();
   assert.deepEqual(repeatedRoutes(moves.slice(1),620000,0),[]);
