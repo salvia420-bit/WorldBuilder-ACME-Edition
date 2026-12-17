@@ -130,17 +130,21 @@ function missedShops(m,now,pose,live) {
 }
 
 // A kitless traveller can spend the whole encounter sample trying
-// doors. Require two distinct, recent failed entrances nearby and
-// ten minutes with only weak or no combat awards. This is evidence
+// doors. Ten minutes with only weak or no combat awards is evidence
 // for getting supplies, never for a new hunting ground.
-function strandedBuyer(c,pose) {
+function dryField(c) {
   const {memory:m,now,stats,research}=c;
-  if (!(now>=600000 && now-m.metrics?.lastXpMs>=60000 && m.prospects?.recent &&
-      research?.creatureLevels) || m.prospects.recent.some(row=>{
+  return !!(now>=600000 && now-m.metrics?.lastXpMs>=60000 && m.prospects?.recent &&
+      research?.creatureLevels) && !m.prospects.recent.some(row=>{
     const level=research.creatureLevels[row.wcid];
     return row.at>=now-600000 && !(level>0 && level<.6*stats.level ||
       poorAward(m.yields,row.wcid,stats.level,id=>research.creatureLevels[id]));
-  })) return false;
+  });
+}
+
+function strandedBuyer(c,pose) {
+  if (!dryField(c)) return false;
+  const {memory:m,now}=c;
   const doors=[];
   for (const [key,v] of Object.entries(m.markets || {})) {
     const match=/^shop:(\d+):(\d+)$/.exec(key);
@@ -152,6 +156,20 @@ function strandedBuyer(c,pose) {
     doors.push({p,wcid:match[1]});
   }
   return false;
+}
+
+// A failed return to a shop that personally sold a kit can justify a
+// second proven supplier even when fewer than six known fights remain.
+// Require an actual entrance attempt after the last purchase.
+function missedPurchase(m,now) {
+  return Object.entries(m.markets || {}).some(([key,v])=>{
+    const door=m.places?.[key]?.failedEntrance;
+    const cell=Number(/^shop:\d+:(\d+)$/.exec(key)?.[1]);
+    return v.blocked>0 && door && outside(door) && door.at===v.failedAt && isEnvCellId(cell) &&
+      cell>>>16===door.objCellId>>>16 && v.failedAt<=now && now-v.failedAt<=1800000 &&
+      v.kitPaid>0 && v.kitPaid===v.quote?.kitCost && v.bought>=0 && v.bought<v.failedAt &&
+      now-v.bought<21600000;
+  });
 }
 
 // An old indoor quote can strand a character that cannot cross the
@@ -184,7 +202,11 @@ export function supplyTown(c,pose,live,admits) {
   if (loaded && !failed) return;
   const access=!failed && pack.pyreals>=200 && hp.current>=.9*hp.max && staminaFraction(stats)>=.65 &&
     missedShops(m,now,pose,live);
-  if (!access && !(failed && (stranded || encounterReview(c)?.low))) return;
+  const review=failed && encounterReview(c);
+  const replacement=!loaded && failed && !review && pack.pyreals>=200 &&
+    hp.current>=.9*hp.max && staminaFraction(stats)>=.65 &&
+    !live.some(p=>p.kind==="vendor" && distance(pose,p)<=12) && dryField(c) && missedPurchase(m,now);
+  if (!access && !replacement && !(failed && (stranded || review?.low))) return;
   const gates=network.gates.filter(p=>admits(p,"approach"));
   if (!gates.length) return;
   const local=nearest(pose,gates),metres=distance(pose,local);
@@ -205,9 +227,9 @@ export function supplyTown(c,pose,live,admits) {
     for (const p of town.shops || []) {
       const site=m.markets?.[p.supplierKey];
       const metres=distance({...p,z:0},town.landing);
-      if (loaded && !(metres<=420 && p.samples>=3 && site?.blocked===0 && site.kitPaid>0 &&
+      if ((loaded || replacement) && !(metres<=420 && p.samples>=3 && site?.blocked===0 && site.kitPaid>0 &&
           site.kitPaid===site.quote?.kitCost && site.kitPaid<=pack.pyreals-50 &&
-          [site.bought,site.sold,site.quote.at].every(t=>t>=0 && t<=now && now-t<21600000))) continue;
+          [site.bought,site.quote.at,...(loaded?[site.sold]:[])].every(t=>t>=0 && t<=now && now-t<21600000))) continue;
       if (p.samples<(access ? 3:2) || !outside(p) || !p.supplierKey || !(metres<=460) ||
           (site?.blocked && !retrySupplier(m,p,pack.pyreals)) ||
           m.cooldown[p.supplierKey]>now || m.noKits?.[p.wcid]?.at>=now-3600000 ||
@@ -216,7 +238,8 @@ export function supplyTown(c,pose,live,admits) {
       if (!best || metres<best.plan.metres)
         best={lb:network.lb,gate:via,town,home:recall ? {...home}:undefined,
           plan:{supplier:p.supplierKey,viaTown:town.name,metres,samples:p.samples,reserveUses:0,
-            ...(loaded && {supplyBurden:pack.burdenPercent}),...(stranded && {stranded:true})}};
+            ...(loaded && {supplyBurden:pack.burdenPercent}),...(stranded && {stranded:true}),
+            ...(replacement && {replacement:true})}};
     }
   }
   return best;
@@ -1006,6 +1029,7 @@ export function dungeonStudy(c,field) {
         prepMs:prep ? c.now-prep.start : undefined};
       emit("field-transit-plan",{lb:site.lb,wcid:run.gate.wcid,level:run.level,
         supplier:run.outdoor.supplier,supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,
+        replacement:run.outdoor.replacement,
         trophy:run.outdoor.trophy,
         target:run.outdoor.target,creature:run.outdoor.wcid,metres:run.outdoor.metres,
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,

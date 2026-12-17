@@ -1569,3 +1569,20 @@ changes were introduced and the last window predates the guard fix.
   68 with an ordinary deficit of zero. The sheet confirmed the
   reserve purchase and cleared the two losses. The four Health
   ranks bought with the Royal Guard award preceded this rollout.
+
+### Failed return to a known shop, 17 December
+
+At 09:27:58 the level 16 pilot failed to re-enter a previously
+paid shop. By 09:47 there was only one known level 8 award in the
+encounter sample, too little to establish a weak hunting area.
+The pilot had no kit and 4,514 pyreals. A second shop in Sanamar
+had also sold this pilot a kit for 17. A replay admitted that
+transfer after ten minutes without a useful fight. A real purchase
+still requires checking the destination, vendor, live quote and pack.
+
+For this exception require an attempted entrance in the last 30
+minutes after a verified purchase, a second personally paid shop
+within 420 m of a landing and three independent reports. Both
+receipts expire after six hours of play. Keep the ordinary checks
+on combat, health, load, travel and cooldowns. This exception
+provides no evidence for hunting in either area.

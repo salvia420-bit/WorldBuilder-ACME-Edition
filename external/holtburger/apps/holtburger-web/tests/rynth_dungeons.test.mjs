@@ -1266,6 +1266,33 @@ test("two independently observed Town Network transfers can start a surface jour
     assert.equal(!!plan,["walk","long","healthy-field"].includes(mode),mode);
     assert.equal(plan?.home,undefined,mode);
   }
+  for (const mode of ["paid","unknown","peer","busy","stale","no-door","wrong-place","no-purchase",
+      "changed","unproven","too-few","local","cash","danger","laden","young","old","expired","hurt"]) {
+    const {c,m,town}=make();
+    const key="shop:22:961,272",other="shop:715:"+0x44220102;
+    m.elapsed=mode==="young"?500000:24000000;
+    town.shops=[{...landing,wcid:22,name:"Shopkeeper",kind:"vendor",via:"placed",
+      supplierKey:key,samples:mode==="too-few"?2:4}];
+    town.grounds=[];
+    const at=c.now-90000;
+    m.metrics.lastXpMs=mode==="busy"?c.now-50000:at;
+    m.prospects.recent=[{wcid:mode==="unknown"?404:mode==="peer"?15:5,at,gain:1040}];
+    const failedAt=mode==="stale"?c.now-1800001:c.now-120000;
+    m.markets={[other]:{blocked:1,failedAt,kitPaid:17,bought:mode==="no-purchase"?undefined:failedAt-60000,
+      quote:{kitCost:17}},[key]:{blocked:0,kitPaid:mode==="changed"?18:17,
+      bought:mode==="unproven"?undefined:c.now-220000,quote:{kitCost:17,at:c.now-221000}}};
+    if(mode==="old")m.markets[other].bought=m.elapsed-21600000;
+    if(mode==="expired")m.markets[key].bought=m.markets[key].quote.at=m.elapsed-21600000;
+    if(mode!=="no-door")m.places[other]={failedEntrance:{...(mode==="wrong-place"?far:pose),at:m.markets[other].failedAt}};
+    c.bot.combat.underAttack=()=>false;
+    c.stats.vitals[3].current=140;
+    if(mode==="hurt")c.stats.vitals[1].current=94;
+    c.pack=()=>({kits:0,kitUses:0,mainFree:2,free:5,burdenPercent:mode==="laden"?152:135,pyreals:mode==="cash"?199:250});
+    const live=mode==="danger"?[{...pose,kind:"creature"}]:mode==="local"?[{...pose,kind:"vendor"}]:[];
+    const plan=supplyTown(c,pose,live,()=>true)?.plan;
+    assert.equal(plan?.supplier,mode==="paid"?key:undefined,mode);
+    assert.equal(!!plan?.replacement,mode==="paid",mode);
+  }
   // A supply route does not require a hunting spawn and never
   // creates a journey receipt for a creature or a dungeon.
   for (const mode of ["reached","not-empty","one-report","safe-local","hazard","interrupted"]) {
