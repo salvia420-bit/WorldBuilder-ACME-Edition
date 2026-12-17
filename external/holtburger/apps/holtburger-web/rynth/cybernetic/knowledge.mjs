@@ -12,7 +12,7 @@ import { trophyGuide } from "./trophy_guide.mjs";
 import { itemMagicGuide } from "./item_magic.js";
 import { lifeMagicGuide } from "./life_magic.js";
 import { rationGuide, rationVendorIds } from "./rations.js";
-import { staminaGuide } from "./stamina.js";
+import { staminaGuide, staminaVendorIds } from "./stamina.js";
 import { distance } from "./trail.js";
 import { tile } from "./planner.js";
 
@@ -381,7 +381,7 @@ export function worldModel(db, observations = []) {
     AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
   const provisionVendors=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
     FROM placement JOIN entity USING(wcid) WHERE kind='vendor' AND via='placed'
-    AND (name LIKE '%Healer%' OR name LIKE '%Apothecary%' OR wcid IN (${rationVendorIds.join(",")}))
+    AND (name LIKE '%Healer%' OR name LIKE '%Apothecary%' OR wcid IN (${[...rationVendorIds,...staminaVendorIds].join(",")}))
     AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
   const outdoorBuyers=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
     FROM placement JOIN entity USING(wcid) WHERE kind='vendor' AND via='placed'

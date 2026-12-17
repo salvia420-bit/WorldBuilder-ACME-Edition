@@ -90,6 +90,33 @@ test("live pricing and burden choose a light alternative before the reserve or c
   assert.equal(order(),undefined);
 });
 
+test("a recent trade opens one wider search for a placed healer with severe stamina demand",()=>{
+  const {c,m,items,room}=setup();
+  observeStamina(c,0);
+  const needs=staminaNeeds(c,items,room);
+  const shop={wcid:30039,name:"Healer Deme du Laur",via:"placed",kind:"vendor"};
+  const here="shop:31224:403,1755";
+  const rank=(p=shop,d=412)=>staminaMarket(m,needs,p,key,d);
+  observeMarket(m,"shop-quote",{key:here,at:m.elapsed,stock:30});
+  assert.equal(rank(),undefined);
+  observeMarket(m,"confirmed",{key:here,at:m.elapsed,kind:"sell"});
+  m.shopAfter=m.elapsed+3000;
+  assert.equal(rank(),undefined);
+  m.elapsed+=3000;
+  assert.ok(rank()>0);
+  assert.equal(rank(shop,451),undefined);
+  assert.equal(rank({...shop,via:"generator"}),undefined);
+  assert.equal(staminaMarket(m,{...needs,strong:false},shop,key,410),undefined);
+  assert.ok(rank({...shop,wcid:12308,name:"Pawn Shopkeep"})>0);
+  assert.equal(rank({...shop,name:"Pawn Shopkeep"}),undefined);
+  m.elapsed+=27001;
+  assert.equal(rank(),undefined);
+  observeMarket(m,"confirmed",{key:here,at:m.elapsed,kind:"buy",spent:17});
+  assert.ok(rank()>0);
+  m.markets[key]={blocked:2};
+  assert.equal(rank(),undefined);
+});
+
 test("repeat exhaustion above capacity allows just one light dose after sales and never crosses capacity",()=>{
   const {c,h,m,str,items,vendor,order}=setup();
   h.TryGetBurden=()=>107;

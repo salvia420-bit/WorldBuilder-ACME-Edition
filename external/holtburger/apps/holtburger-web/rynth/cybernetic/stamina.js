@@ -1,5 +1,5 @@
 import { vendorLineCost, vendorRemaining } from "../../plugins/commerce_logic.js";
-import { count, reserveSlots } from "./economy.js";
+import { count, recentTrade, reserveSlots } from "./economy.js";
 
 // ACC identifies the inexpensive potion. ACE weenie_properties_int
 // (5, 19, 89, 90) supplies burden, value and boost for both bottles.
@@ -107,15 +107,25 @@ export function staminaNeeds(c,items,room) {
     return {coins,reserve,wanted:[potion],strong,lightReserve:true};
 }
 
+// These local ACE merchants list both bottles without "Healer" in
+// their title. A template is a lead only. Recheck the live stock.
+const traders=new Map([[12308,"Pawn Shopkeep"],[24595,"Thimrin Woodsetter"],[5835,"Provisioner Murdo"]]);
+export const staminaVendorIds=[...traders.keys()];
+
 export function staminaMarket(m,needs,shop,key,metres) {
-  if (!needs || shop.kind!=="vendor" || !(metres<=240) || m.cooldown[key]>m.elapsed ||
+  if (!needs || shop.kind!=="vendor" || !(metres<=450) || m.cooldown[key]>m.elapsed ||
       m.shopAfter>m.elapsed || m.markets?.[key]?.blocked>=2 || m.danger?.until>m.elapsed) return;
+  // Sanamar's outdoor buyer is 412 m from its healer. Extend only
+  // the initial search after an actual transaction in town.
+  if (metres>240 && !(needs.strong && shop.via==="placed" &&
+      Object.values(m.markets || {}).some(s=>recentTrade(s,m.elapsed)))) return;
   const q=m.staminaStock?.[key];
   if (q && q.at<=m.elapsed && m.elapsed-q.at<3600000)
     return needs.wanted.some(r=>q.prices[r.wcid]>0 && q.prices[r.wcid]<=needs.coins-needs.reserve) ? 164:0;
   // A healer's title permits an inquiry. Only the live stock and
   // price can authorize a purchase.
-  if (/\bhealer\b|apothecary/i.test(shop.name) && (needs.strong || metres<=60)) return 145;
+  if ((/\bhealer\b|apothecary/i.test(shop.name) || shop.name && traders.get(shop.wcid)===shop.name) &&
+      (needs.strong || metres<=60)) return 145;
 }
 
 export function staminaOrder(c,vendor,items,room,key) {

@@ -9,7 +9,7 @@ import { portalSpaceActive } from "../portal_gate.js";
 import { distance, distanceToGoal, goals, shortScout, tile, route, hallBypass, sidestep, indoorSidestep, advancement, sealedFloor, stranded } from "./planner.js";
 import { record, progress } from "./memory.js";
 import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, reserveKit, reserveSlots,
-  keepLight, meleeBuild, roomForKit, shopOrder, stockRoom, surplus, tradeRoom } from "./economy.js";
+  keepLight, meleeBuild, recentTrade, roomForKit, shopOrder, stockRoom, surplus, tradeRoom } from "./economy.js";
 import { transactions } from "./actions.js";
 import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
 import { trace } from "./trail.js";
@@ -205,7 +205,9 @@ export function drive(c) {
     if (g.kind === "recover") rest.finish(g, outcome);
     if (adaptive && m.quests.earlyExit && !trip) blockedScout(m, h.snap.pose, g, outcome);
     if (g.kind === "shop") {
-      if (g.magicShop && outcome!=="success" && g.distance>24)
+      const site=m.markets?.[g.key];
+      const finished=study && outcome==="unavailable" && c.vendor && site?.quote?.at===c.now && recentTrade(site,c.now);
+      if (g.magicShop && outcome!=="success" && !finished && g.distance>24)
         m.magicShopAfter=c.now+300000;
       // A wall on the way to the healer says nothing about the shopkeeper
       // on this side. Give a failed destination its own cooldown.
@@ -217,7 +219,9 @@ export function drive(c) {
       m.shopAfter = c.now + (outcome === "success" ? 1500 : 3000);
       // At an outdoor merchant, the sale cooldown used to leave only a
       // scout trip eligible. Stay in reach for the next stock check.
-      if (adaptive && outcome === "success") next = Math.max(next, m.shopAfter);
+      // Starting a journey during the last three seconds of the
+      // stock check hides the healer and component sellers in town.
+      if (adaptive && (outcome === "success" || finished)) next = Math.max(next, m.shopAfter);
       c.vendor = null;
     }
     lab?.finish(outcome, h.snap.pose);
@@ -824,7 +828,7 @@ export function drive(c) {
     const bottles=trading && staminaNeeds(c,items,room);
     const food=trading && !bottles && rationNeeds(c,items,room);
     const magicians=magic ? (c.research.magicVendors || []).filter(p=>distance(pose,p)<=540) : [];
-    const provisions=bottles || food ? (c.research.provisionVendors || []).filter(p=>distance(pose,p)<=360) : [];
+    const provisions=bottles || food ? (c.research.provisionVendors || []).filter(p=>distance(pose,p)<=(bottles ? 450:360)) : [];
     const retry=study && !study.active && !dungeon?.active && !lab.onMission &&
       !withdrawing && !conserving && returningStall(c,pose,live,items);
     const atlas=[...surveySuppliers(pose), ...recent, ...magicians, ...provisions, ...(c.atlas ?? []), ...(lab?.grounds(pose) || [])];

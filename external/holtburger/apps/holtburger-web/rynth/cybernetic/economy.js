@@ -305,6 +305,12 @@ export function observeMarket(memory, type, e) {
   }
 }
 
+// A final empty order after a purchase or sale means this counter
+// is finished. A failed walk or a look at the stock is insufficient.
+export function recentTrade(site,now) {
+  return site?.blocked===0 && [site.sold,site.bought].some(at=>at>=0 && at<=now && now-at<=30000);
+}
+
 export function marketRoute(vendor, key, metres, room, memory, items, uses) {
   if (metres<=240 && kitFundingOffer(memory,items,room,uses,key))
     return {priority:139,buyer:"quote",funding:true};
