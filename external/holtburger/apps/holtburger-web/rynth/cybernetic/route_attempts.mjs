@@ -78,7 +78,7 @@ export function actions(begin,finish) {
       a.distance=e.distance;
       if (e.kind==="shop") a.entrance=shopSide(e.entrance);
     }
-    if (type==="shop-reroute" && walk?.kind==="shop" && walk.key===e.key) {
+    if (type==="shop-reroute" && walk?.kind==="shop" && walk.key===e.key && walk.reachedAt==null) {
       walk.entrance=e.to;
       waiting.get("walk").entrance=shopSide(e.to);
     }
@@ -172,7 +172,10 @@ export function actions(begin,finish) {
               // Preserve time to first contact. The following outcome
               // supplies the actual room, even if checkout fails.
               if (walk.entrance) walk.reachedAt ??= at;
-              else stop("walk",true,"reached");
+              else {
+                stop("walk",true,"reached");
+                walk=undefined;
+              }
             }
           }
           stop("order",true,p.kind==="study" ? "learned" : "confirmed",{spell:e.spell});

@@ -564,6 +564,20 @@ test("counter reopens do not erase the cost of failed walks",()=>{
   assert.equal(rows[0].options[1].estimatedMs,13400);
 });
 
+test("a reroute after contact cannot relocate the completed walk or interrupt the journal",()=>{
+  const {j,send}=replay();
+  const shop={kind:"shop",key:"shop:2304:"+floor.objCellId,objCellId:floor.objCellId};
+  send(10,"decision",{...shop,distance:7});
+  send(20,"issue",{...shop,guid:9,sent:true});
+  send(30,"confirmed",shop);
+  send(40,"shop-reroute",{key:shop.key,to:field});
+  send(50,"outcome",{key:shop.key,outcome:"blocked",pose:field});
+  send(60,"combat-yield",{wcid:11,level:25,gain:225});
+  const legs=j.attempts.filter(a=>a.action==="approach");
+  assert.deepEqual(legs.map(a=>[a.end,a.ok,a.entrance]),[[30,true,undefined]]);
+  assert.equal(j.open.near,1);
+});
+
 test("a paid counter can be reached through another street entrance on the live map",()=>{
   const {j,send}=replay();
   const key="shop:2304:"+floor.objCellId, goal={kind:"shop",key,objCellId:floor.objCellId,
