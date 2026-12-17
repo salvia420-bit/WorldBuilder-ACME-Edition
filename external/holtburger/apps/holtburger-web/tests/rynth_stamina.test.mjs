@@ -4,6 +4,7 @@ import { transactions, confirmed } from "../rynth/cybernetic/actions.js";
 import { observeMarket } from "../rynth/cybernetic/economy.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { provision } from "../rynth/cybernetic/provision.js";
+import { shopArrival } from "../rynth/cybernetic/resupply.js";
 import { createSupplies } from "../rynth/vt/support/supplies.js";
 import { staminaGuide, replayFatigue, observeStamina, staminaNeeds, staminaMarket, staminaOrder,
   recordedSupply, rememberSupply } from "../rynth/cybernetic/stamina.js";
@@ -152,6 +153,41 @@ test("repeat exhaustion above capacity allows just one light dose after sales an
   assert.equal(order(),undefined);
   h.TryGetBurden=()=>92;
   assert.equal(order().wcid,elixir.wcid);
+});
+
+test("a 411 m supply walk gets one bounded approach to the loaded healer at the door",()=>{
+  const {c,m,h,events}=setup();
+  h.nearbyRangeM=48;
+  const pose={objCellId:853082163,x:152.35,y:65.76,z:52};
+  const seller={objCellId:853082417,x:153,y:59,z:52,kind:"vendor",guid:34,wcid:30039,name:"Healer Deme du Laur"};
+  const g=c.goal={...seller,kind:"shop",key:"shop:30039:853082417",distance:410.82,
+    entrance:{...pose,y:67.49},start:c.now-120115,restock:true,provisionShop:true};
+  const check=(live=[seller])=>shopArrival(c,pose,live);
+  assert.equal(check([]),undefined);
+  assert.equal(check([{...seller,wcid:30040}]),undefined);
+  assert.equal(check([{...seller,objCellId:853082418}]),undefined);
+  assert.equal(check([seller,{...pose,kind:"creature"}]),undefined);
+  assert.equal(shopArrival(c,{...pose,x:172},[seller]),undefined);
+  m.markets={[g.key]:{blocked:2}};
+  assert.equal(check(),undefined);
+  m.markets={};
+  g.provisionShop=false;
+  assert.equal(check(),undefined);
+  g.magicShop=true;
+  g.distance=116;
+  assert.equal(check(),undefined);
+  g.distance=410.82;
+  assert.equal(check(),true);
+  c.now+=3000;
+  g.magicShop=false;
+  g.provisionShop=true;
+  assert.equal(shopArrival(c,{...seller,x:154},[seller]),true);
+  assert.equal(check([]),undefined);
+  assert.equal(events.length,1);
+  assert.equal(events[0][0],"shop-arrival");
+  c.now+=22000;
+  assert.equal(check(),undefined);
+  assert.equal(c.now-g.start,145115);
 });
 
 test("a distant death mark keeps its travel veto but permits a safe purchase already at the respawn healer",()=>{

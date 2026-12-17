@@ -15,7 +15,7 @@ import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, 
 import { trace } from "./trail.js";
 import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
-import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, protectSupplyRoom, returningStall, stallHeading } from "./resupply.js";
+import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, shopArrival, protectSupplyRoom, returningStall, stallHeading } from "./resupply.js";
 import { outfit, loreOrder } from "./outfit.js";
 import { expedition, isProof } from "./expedition.js";
 import { fieldGoals, supplyKey, trinket } from "./fieldwork.js";
@@ -307,6 +307,7 @@ export function drive(c) {
       return;
     }
     if (dungeon?.active) return; // Per-leg progress, admission and dry-room limits apply.
+    if (study && (state==="replan" || state==="relocate") && shopArrival(c,h.snap.pose,live)) return;
     const errand=study && movingErrand(c,h.snap.pose,state);
     if (errand) {
       emit("continue-errand",{kind:c.goal.kind,state,...errand});
@@ -1650,7 +1651,7 @@ export function drive(c) {
     }
     const raise = affordable();
     if (raise) return spend(raise, false);
-    if (c.goal && c.now - c.goal.start > 120000) c.finish("timeout");
+    if (c.goal && c.now - c.goal.start > 120000 && !(study && shopArrival(c,pose,live))) c.finish("timeout");
     // A lifestone recall defers shopping for two minutes. The same
     // timer must not hold a portal trip on the indoor landing pad.
     if (!c.goal && !transfer?.focus() && !dungeon?.active &&

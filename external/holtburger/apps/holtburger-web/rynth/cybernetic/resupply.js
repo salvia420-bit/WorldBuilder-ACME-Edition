@@ -27,6 +27,32 @@ export function protectSupplyRoom(c,pose,items,burden) {
   return true;
 }
 
+// A 411 m supply run reached the shop door in 120 s. Allow time to
+// cross that threshold if the actual seller is visible. The original
+// clock, normal door exclusions and stuck detection keep running.
+export function shopArrival(c,pose,live) {
+  const {goal:g,memory:m,now,bot}=c;
+  if (g?.kind!=="shop" || !g.restock || !(g.provisionShop || g.magicShop) ||
+      !(g.distance>=180 && now-g.start>=105000 && now-g.start<145000) ||
+      !g.entrance || !pose?.objCellId || !isEnvCellId(g.objCellId) ||
+      g.objCellId>>>16!==pose.objCellId>>>16 || g.key!=="shop:"+g.wcid+":"+g.objCellId ||
+      m.cooldown[g.key]>now || m.markets?.[g.key]?.blocked>=2 || m.pending ||
+      m.withdrawing || m.fatigue || m.recoveringSince!=null || m.danger?.until>now ||
+      bot.combat.locked || bot.combat.underAttack?.()!==false ||
+      !(bot.host.nearbyRangeM>=36 || bot.host.nearbyRangeM===0)) return;
+  const remaining=distance(pose,g), hp=c.stats.vitals[1], st=c.stats.vitals[3];
+  if (!(remaining<=12 && hp.current>=.8*hp.max && st.current>=.4*st.max &&
+      (isEnvCellId(pose.objCellId) || distance(pose,g.entrance)<=5) &&
+      live?.some(p=>p.kind==="vendor" && p.guid && p.wcid===g.wcid && p.name===g.name &&
+        p.objCellId===g.objCellId && distance(p,g)<.5)) ||
+      live.some(p=>p.kind==="creature" && !(distance(pose,p)>=36))) return;
+  if (!g.arrivalAt) {
+    g.arrivalAt=now;
+    c.emit("shop-arrival",{key:g.key,remaining,elapsedMs:now-g.start});
+  }
+  return true;
+}
+
 // The XP timer can expire halfway from a town landing to a supplier or
 // collector. Keep one moving errand, with the normal route, threat and
 // 120 s goal limits. A distant waypoint alone never earns an extension.
