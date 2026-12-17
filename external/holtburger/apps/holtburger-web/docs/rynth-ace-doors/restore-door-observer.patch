@@ -1,0 +1,163 @@
+diff --git a/Source/ACE.Server.Tests/Physics/DoorObserverTests.cs b/Source/ACE.Server.Tests/Physics/DoorObserverTests.cs
+new file mode 100644
+index 0000000..4ca3962
+--- /dev/null
++++ b/Source/ACE.Server.Tests/Physics/DoorObserverTests.cs
+@@ -0,0 +1,79 @@
++using ACE.Server.Physics;
++using ACE.Server.Physics.Managers;
++using Microsoft.VisualStudio.TestTools.UnitTesting;
++
++namespace ACE.Server.Tests.Physics
++{
++    [TestClass]
++    [DoNotParallelize]
++    public class DoorObserverTests
++    {
++        private readonly PhysicsObj door = new PhysicsObj { ID = 0x7A9B4006 };
++        private readonly PhysicsObj player = new PhysicsObj { ID = 0x50008009 };
++        private readonly PhysicsObj other = new PhysicsObj { ID = 0x5000800A };
++
++        [TestInitialize]
++        public void Register()
++        {
++            ServerObjectManager.AddServerObject(door);
++            ServerObjectManager.AddServerObject(player);
++            ServerObjectManager.AddServerObject(other);
++        }
++
++        [TestCleanup]
++        public void Unregister()
++        {
++            ServerObjectManager.RemoveServerObject(door);
++            ServerObjectManager.RemoveServerObject(player);
++            ServerObjectManager.RemoveServerObject(other);
++        }
++
++        [TestMethod]
++        public void ReconnectRepairsStaleRecipientAndSurvivesOldCleanup()
++        {
++            var old = new PhysicsObj { ID = player.ID };
++            Assert.IsTrue(old.ObjMaint.AddKnownObject(door));
++            Assert.IsTrue(player.ObjMaint.AddKnownObject(door));
++            Assert.AreSame(door, player.ObjMaint.GetKnownObject(door.ID));
++            Assert.AreSame(old, door.ObjMaint.GetKnownPlayersValues()[0]);
++            Assert.IsTrue(door.ObjMaint.RestoreKnownPlayer(player));
++            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(old));
++            old.ObjMaint.RemoveKnownObject(door);
++            Assert.AreEqual(1, door.ObjMaint.GetKnownPlayersCount());
++            Assert.AreSame(player, door.ObjMaint.GetKnownPlayersValues()[0]);
++            player.ObjMaint.RemoveKnownObject(door);
++            Assert.AreEqual(0, door.ObjMaint.GetKnownPlayersCount());
++        }
++
++        [TestMethod]
++        public void RepairPreservesOthersAndCannotDuplicateTheOpener()
++        {
++            player.ObjMaint.AddKnownObject(door);
++            other.ObjMaint.AddKnownObject(door);
++            door.ObjMaint.RemoveKnownPlayer(player);
++            Assert.IsFalse(player.ObjMaint.AddKnownObject(door));
++            Assert.IsTrue(door.ObjMaint.RestoreKnownPlayer(player));
++            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(player));
++            CollectionAssert.AreEquivalent(new[] { player, other }, door.ObjMaint.GetKnownPlayersValues());
++        }
++
++        [TestMethod]
++        public void RefuseUnknownOrReplacedDoorAndUnregisteredPlayer()
++        {
++            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(null));
++            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(door));
++            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(player));
++            player.ObjMaint.AddKnownObject(door);
++            door.ObjMaint.RemoveKnownPlayer(player);
++            var newDoor = new PhysicsObj { ID = door.ID };
++            ServerObjectManager.AddServerObject(newDoor);
++            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(player));
++            Assert.IsFalse(newDoor.ObjMaint.RestoreKnownPlayer(player));
++            ServerObjectManager.AddServerObject(door);
++            ServerObjectManager.RemoveServerObject(player);
++            Assert.IsFalse(door.ObjMaint.RestoreKnownPlayer(player));
++            Assert.AreEqual(0, door.ObjMaint.GetKnownPlayersCount());
++            Assert.AreEqual(0, newDoor.ObjMaint.GetKnownPlayersCount());
++        }
++    }
++}
+diff --git a/Source/ACE.Server/Physics/Common/ObjectMaint.cs b/Source/ACE.Server/Physics/Common/ObjectMaint.cs
+index 5d2eaf7..fca7501 100644
+--- a/Source/ACE.Server/Physics/Common/ObjectMaint.cs
++++ b/Source/ACE.Server/Physics/Common/ObjectMaint.cs
+@@ -906,6 +906,37 @@ namespace ACE.Server.Physics.Common
+             }
+         }
+
++        /// <summary>
++        /// A reconnect can leave a known door with a missing inverse
++        /// entry or a previous session under the same ID. Only reconcile
++        /// the inverse for an existing forward reference to this instance.
++        /// </summary>
++        public bool RestoreKnownPlayer(PhysicsObj player)
++        {
++            if (player == null || !player.IsPlayer || PhysicsObj == null || PhysicsObj.DatObject)
++                return false;
++
++            rwLock.EnterWriteLock();
++            try
++            {
++                if (!ReferenceEquals(ServerObjectManager.GetObjectA(player.ID), player) ||
++                    !ReferenceEquals(ServerObjectManager.GetObjectA(PhysicsObj.ID), PhysicsObj) ||
++                    !player.ObjMaint.KnownObjects.TryGetValue(PhysicsObj.ID, out var known) ||
++                    !ReferenceEquals(known, PhysicsObj))
++                    return false;
++
++                if (KnownPlayers.TryGetValue(player.ID, out var existing) && ReferenceEquals(existing, player))
++                    return false;
++
++                KnownPlayers[player.ID] = player;
++                return true;
++            }
++            finally
++            {
++                rwLock.ExitWriteLock();
++            }
++        }
++
+         /// <summary>
+         /// Removes a known player for this object
+         /// </summary>
+@@ -913,14 +944,16 @@ namespace ACE.Server.Physics.Common
+         {
+             //Console.WriteLine($"{PhysicsObj.Name} ({PhysicsObj.ID:X8}).ObjectMaint.RemoveKnownPlayer({obj.Name})");
+
+-            rwLock.EnterReadLock();
++            rwLock.EnterWriteLock();
+             try
+             {
+-                return KnownPlayers.Remove(obj.ID, out _);
++                // Cleanup for an older session must not delete its replacement.
++                return KnownPlayers.TryGetValue(obj.ID, out var tracked) &&
++                    ReferenceEquals(tracked, obj) && KnownPlayers.Remove(obj.ID);
+             }
+             finally
+             {
+-                rwLock.ExitReadLock();
++                rwLock.ExitWriteLock();
+             }
+         }
+
+diff --git a/Source/ACE.Server/WorldObjects/Door.cs b/Source/ACE.Server/WorldObjects/Door.cs
+index 8e40dc3..33e9e8a 100644
+--- a/Source/ACE.Server/WorldObjects/Door.cs
++++ b/Source/ACE.Server/WorldObjects/Door.cs
+@@ -92,6 +92,11 @@ namespace ACE.Server.WorldObjects
+
+             if (!IsLocked || behind)
+             {
++                // Restore a missing broadcast recipient before both motion
++                // and physics are sent, including a later timed close.
++                if (player != null)
++                    PhysicsObj?.ObjMaint.RestoreKnownPlayer(player.PhysicsObj);
++
+                 if (!IsOpen)
+                     Open(worldObject.Guid);
+                 else if (!(worldObject is Switch) && !(worldObject is PressurePlate))
