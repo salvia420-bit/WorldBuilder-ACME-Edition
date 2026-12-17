@@ -1055,6 +1055,43 @@ test("an isolated pair of another family requires a real same-tier win and a sec
   }
 });
 
+test("a four-level gap can use a paid surface pair only with repeat wins and live reserves",()=>{
+  for (const mode of ["ready","one-win","one-journal","wrong-id","indoor","far","missing",
+      "unbuffed","burden","low-stock","landing","approach","contact","escort"]) {
+    const {c,m,plan,kit,grounds,field,live}=trialFixture();
+    kit.kitUses=12;
+    kit.burdenPercent=mode==="burden"?99:98;
+    const stock={active:mode==="unbuffed"?3:4,elixirs:mode==="low-stock"?5:6};
+    c.routeStock=()=>stock;
+    grounds.splice(1,2,{...grounds[0],x:31});
+    c.facts.set(60,{level:30,behavior:"Melee",difficulty:"Low",family:"other"});
+    c.research.creatureLevels[60]=30;
+    m.yields[60]={n:mode==="one-win"?1:2,sum:10400};
+    c.research.indoorGroups={[live.objCellId>>>16]:[{...live,n:25}]};
+    const cell=mode==="indoor"?0x79220100:live.objCellId;
+    if (mode!=="missing") c.research.fieldResults=[{objCellId:cell,wcid:mode==="wrong-id"?56:55,
+      x:mode==="far"?120:12,y:12,samples:mode==="one-journal"?1:2}];
+    const trial=plan();
+    if (!["ready","landing","approach","contact","escort"].includes(mode)) {
+      assert.equal(trial,undefined,mode);
+      continue;
+    }
+    assert.equal(trial.trial.fieldWitnesses,2);
+    assert.equal(trial.trial.indoorResidents,25);
+    assert.equal(trial.reserveUses,12);
+    const start={...pose,objCellId:0x78220001};
+    if (mode==="landing") stock.active--;
+    assert.equal(field.landed({...trial,viaTown:"Town"},start,c.now,m.lastXp),mode!=="landing");
+    if (mode==="landing") continue;
+    if (mode==="approach") stock.elixirs--;
+    field.observe(start,[]);
+    if (mode==="approach") { assert.equal(field.active,false); continue; }
+    if (mode==="contact") kit.burdenPercent=101;
+    field.observe(live,mode==="escort"?[live,{...live,wcid:44,guid:99,x:85}]:[live]);
+    assert.equal(trialContact(m,live),mode==="ready",mode);
+  }
+});
+
 test("accepting a matching hunt preserves the trial's checks and clock without granting quota or XP",()=>{
   for (const change of ["same","other","giver","complete","unconfirmed","unsafe"]) {
     const {begin,field,m,events,live,c}=trialFixture();

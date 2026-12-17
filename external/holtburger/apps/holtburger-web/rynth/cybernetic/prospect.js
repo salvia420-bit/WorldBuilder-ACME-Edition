@@ -633,6 +633,14 @@ export function recoveryCapacity(c) {
     pack?.kits>0 && pack.kitUses>=8 && pack.burdenPercent<140;
 }
 
+// The 20 to 30 gap can leave a level 26 pilot without a peer. An
+// unfamiliar pair four levels up needs the actual weapon auras and
+// stamina supplies on both sides of the transfer, even after a rest.
+function equippedForPair(c) {
+  const stock=c.routeStock?.();
+  return stock?.active>=4 && stock.elixirs>=6 && c.pack()?.burdenPercent<=98;
+}
+
 // A jump of several levels needs stronger evidence than a normal
 // journey. Never use a projected stamina bar to authorise the trip.
 function trialReady(c,travelling=false) {
@@ -688,12 +696,19 @@ export function townTrial(c,landing,review,grounds) {
     // Personal wins at the exact tier can support a shorter, isolated
     // test of another low-difficulty melee family. Both residents must
     // be placed, with no generator or third occupant near either one.
-    const sameTier=!base && metres<=800 && p.level<=level+3 && c.pack().kitUses>=10 &&
+    // A different family at +4 also needs two personal wins at that
+    // level and two journals reporting the same quarry in one nearby
+    // outdoor cell. Interior encounters in this block cannot qualify.
+    const wider=!base && p.level>level+3;
+    const witnesses=wider && !exposure?.penalty && equippedForPair(c) &&
+      c.research.fieldResults?.find(q=>q.wcid===p.wcid && q.samples>=2 &&
+        outside(q) && gap(xy(q),center)<=48)?.samples;
+    const sameTier=!base && metres<=800 && (!wider || witnesses) && c.pack().kitUses>=10 &&
       pair.every(q=>q.wcid===p.wcid && q.via==="placed") &&
       gap(xy(pair[0]),xy(pair[1]))>=20 &&
       !grounds.some(q=>!pair.includes(q) && pair.some(u=>gap(xy(u),xy(q))<=96)) &&
       wins.some(y=>y.level>=.7*level && y.level<=level && y.n>=6) &&
-      wins.find(y=>y.level===p.level);
+      wins.find(y=>y.level===p.level && (!wider || y.n>=2));
     if (!base && !sameTier) continue;
     const hazards=approachHazards(c,grounds.filter(q=>!pair.includes(q)),[],landing);
     if (crossesHazard(here,center,hazards)) continue;
@@ -702,7 +717,7 @@ export function townTrial(c,landing,review,grounds) {
       source:"atlas",samples:pair.filter(q=>q.via==="placed").length,typical,rate,mean:0,
       challenge:true,level,fromLevel:mean,score,exposure,reserveUses:Math.max(allowance,sameTier?10:8),
       trial:{family,base:(base||sameTier).wcid,receipts:base?m.yields[base.wcid].n:sameTier.n,
-        sameTier:!!sameTier,indoorResidents:inside?.n,
+        sameTier:!!sameTier,fieldWitnesses:witnesses || undefined,indoorResidents:inside?.n,
         residents:pair.map(q=>({wcid:q.wcid,name:q.name,via:q.via}))}};
   }
   return best;
@@ -742,7 +757,8 @@ function checkTrial(c,run,pose,live) {
   delete run.clearAt;
   delete run.cleared;
   const travelling=gap(xy(pose),run.center)>144;
-  if (!trialReady(c,travelling) || run.level!==c.stats.level || !Array.isArray(live) ||
+  if (!trialReady(c,travelling) || run.trial.fieldWitnesses && !equippedForPair(c) ||
+      run.level!==c.stats.level || !Array.isArray(live) ||
       c.pack().kitUses<(run.reserveUses??8)) return false;
   if (travelling) return true;
   const seen=new Set();
@@ -750,7 +766,7 @@ function checkTrial(c,run,pose,live) {
     if (p.kind!=="creature" || !outside(p)) continue;
     const d=gap(xy(p),run.center);
     if (p.guid && resident(run,p) && c.research.creatureLevels[p.wcid]===run.target) seen.add(p.guid);
-    else if (d<=32 || d<=96 && c.research.creatureLevels[p.wcid]>run.level+3) return false;
+    else if (d<=32 || d<=96 && (run.trial.fieldWitnesses || c.research.creatureLevels[p.wcid]>run.level+3)) return false;
   }
   if (seen.size>2) return false;
   if (seen.size) {
@@ -995,6 +1011,7 @@ export function fieldStudy(c) {
         !(hp.current>=hp.max*.8 && staminaFraction(c.stats)>=.4 && c.pack()?.kitUses>=3)) return false;
     const metres=gap(xy(pose),plan.center);
     const trial=plan.viaTown && plan.trial && trialReady(c) && plan.level===c.stats.level &&
+      (!plan.trial.fieldWitnesses || equippedForPair(c)) &&
       plan.target<=Math.min(c.stats.level+4,c.stats.level*1.16);
     if (plan.trial && !trial || !(metres<=1350 && plan.target>=(plan.viaTown ? .75 : .8)*c.stats.level &&
         (trial || plan.target<=c.stats.level+(plan.viaTown ? 2 : 0)))) return false;
