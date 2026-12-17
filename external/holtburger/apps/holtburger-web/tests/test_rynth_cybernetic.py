@@ -397,6 +397,19 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(r["healthReview"]["target"], 128)
         self.assertEqual(len(r["dungeonResults"]), 2)
 
+    def test_surface_attempts_and_contracts_need_separate_receipts(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(1, "surface-exit", {}), (2, "dungeon-result", dict(entered=True, surfaceExit=1)),
+                (3, "surface-exit", {}), (4, "dungeon-result", dict(entered=True, surfaceExit=1, surfaceArrival=True)),
+                (5, "contract-wait", {}), (6, "contract-accepted", {}),
+                (7, "xp", dict(at=7, gain=156000)), (8, "contract-completed", dict(gain=156000))]
+        r = review.summarize(prior, rows, 9)
+        self.assertEqual(r["events"]["surfaceAttempts"], 2)
+        for key in ("surfaceArrivals", "contractsAccepted", "contractsCompleted", "contractWaits"):
+            self.assertEqual(r["events"][key], 1)
+        self.assertEqual(r["events"]["xp"], 156000)
+        self.assertEqual(r["events"]["contractGain"], 156000)
+
     def test_a_retry_or_an_escape_cannot_add_another_dungeon_entry(self):
         prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
         rows = [(1, "dungeon-escape", dict(reason="recall-failed", attempts=0)),

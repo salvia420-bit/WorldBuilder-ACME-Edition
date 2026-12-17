@@ -58,7 +58,8 @@ def journal(db, before, through):
          'departure','departure-result','detour','issue','confirmed','unconfirmed','development',
          'dungeon-review','dungeon-plan','dungeon-phase','dungeon-gate','dungeon-result','vital-query','health-review',
          'trophy-pickup','trophy-result','field-detour','journey-detour','field-divert','continue-errand',
-         'interior-contact','interior-reserve','interior-release','journey-contract','field-rescue',
+         'interior-contact','interior-reserve','interior-release','journey-contract','field-rescue','field-release',
+         'surface-exit','contract-completed','contract-accepted','contract-wait',
          'magic-link','magic-recall','magic-fallback','portal-yield','aura-result','skill-trained','magic-cancel',
          'door-appraisal','door-check','door-reposition','door-backout','door-backout-end',
          'shop-reroute','shop-approach-ended','dungeon-release','dungeon-rest','dungeon-recovery','loot-limit',
@@ -252,6 +253,8 @@ def summarize(prior, rows, end, levels=None):
             clocks["checkingRest"] += e.get("elapsedMs", 0)
         elif kind == "fatigue":
             counts["fatigue"] += 1
+            if e.get("stressed"):
+                counts["combatFatigue"] += 1
         elif kind == "dungeon-rest":
             counts["dungeonRests"] += 1
         elif kind == "dungeon-rest-extended":
@@ -385,14 +388,30 @@ def summarize(prior, rows, end, levels=None):
             counts["continuedErrands"] += 1
         elif kind == "journey-contract":
             counts["journeyContracts"] += 1
+        elif kind == "contract-wait":
+            counts["contractWaits"] += 1
+        elif kind == "contract-accepted":
+            counts["contractsAccepted"] += 1
+        elif kind == "contract-completed":
+            counts["contractsCompleted"] += 1
+            # The observed gain is already part of the character's XP.
+            counts["contractGain"] += max(0, e.get("gain") or 0)
+        elif kind == "surface-exit":
+            counts["surfaceAttempts"] += 1
         elif kind == "interior-contact":
             counts["interiorContacts"] += 1
         elif kind == "interior-reserve":
             counts["interiorReserves"] += 1
         elif kind == "interior-release":
             counts["interiorReleases"] += 1
+        elif kind == "field-release":
+            counts["fieldReleases"] += 1
+            if e.get("kitless"):
+                counts["kitlessReleases"] += 1
         elif kind == "field-rescue":
             counts["interiorAttempts" if e.get("interior") else "fieldRescues"] += 1
+            if e.get("blocked"):
+                counts["blockedScoutRecalls"] += 1
         elif kind == "loot-limit" and e.get("active"):
             counts["lootLimits"] += 1
         elif kind == "shop-reroute":
@@ -417,8 +436,11 @@ def summarize(prior, rows, end, levels=None):
             trips.append(include(e, "at name lb reason entered prepMs travelMs duration indoorMs cells indoorXp "
                                     "indoorKills xp rate indoorRate comparisonRate previousRate entryUses remainingUses minHp minStamina "
                                     "staminaPerKill returnMs exitHp landingHp recallLoss returnFloor closeCall controlled crowd won weak reward "
-                                    "contact refusal gateAfter hubAfter pathMisses until trophy collected encounters"))
+                                    "contact refusal gateAfter hubAfter pathMisses until trophy collected encounters "
+                                    "surfaceExit surfaceArrival"))
             counts["dungeonResults"] += 1
+            if e.get("surfaceArrival") is True:
+                counts["surfaceArrivals"] += 1
             if e.get("reason") == "reserve":
                 counts["earlierReturns"] += 1
             if e.get("closeCall"):

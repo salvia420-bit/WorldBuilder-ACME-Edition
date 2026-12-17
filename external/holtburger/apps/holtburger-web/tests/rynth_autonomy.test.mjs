@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { collectEvidence, relationships } from "../rynth/cybernetic/knowledge.mjs";
 import { missions, solve } from "../rynth/cybernetic/planning.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
-import { awareness, exposure, weakContacts, passCamp } from "../rynth/cybernetic/awareness.js";
+import { awareness, exposure, weakContacts, passCamp, passiveLevels } from "../rynth/cybernetic/awareness.js";
 import { needs, context, newResearch, learn, laboratory } from "../rynth/cybernetic/experiment.js";
 import { development, unlock } from "../rynth/cybernetic/development.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
@@ -316,6 +316,16 @@ test("leaving an outgrown field reduces voluntary low pulls even between walks a
     autonomous:true,outgrown}).some(g=>g.kind==="hunt");
   assert.ok(hunt(false));
   assert.equal(hunt(true),false);
+  memory.prospects.open={challenge:true,wcid:43,target:30};
+  memory.assignment={subject:"Local",contact:98,count:15,progress:0,target:"Quarry"};
+  assert.equal(travelRange(c,pose,[p],12),12);
+  c.research.contracts=[{subject:"Local",value:{minimum:20,contact:98,count:15,quarry:[43],target:"Quarry"}}];
+  assert.equal(travelRange(c,pose,[p],12),2.5);
+  assert.equal(travelRange(c,pose,[p,{...p,wcid:43}],12),12);
+  memory.assignment.progress=15;
+  assert.equal(travelRange(c,pose,[p],12),12);
+  delete memory.assignment;
+  delete memory.prospects.open;
   combat.locked=p.guid;
   assert.equal(travelRange(c,pose,[p],12),12);
   combat.locked=0;
@@ -371,6 +381,40 @@ test("outgrown passive creatures do not trigger a voluntary contact, including a
   assert.equal(travelRange(c,pose,[row],5),5);
   m.prospects.recent.at(-1).wcid=33804;
   assert.equal(encounterReview(c),undefined);
+});
+
+test("a verified retaliatory group does not force a diversion on the way to a peer site",()=>{
+  const from={...pose,x:90,y:90},goal={...from,kind:"scout",x:138,start:1000};
+  const c={now:3000,memory:{seen:{},prospects:{open:{challenge:true,target:20,remaining:900}}},
+    stats:{level:21,vitals:{1:{current:112,max:119},3:{current:90,max:173}}},
+    research:{creatureLevels:{19258:8,19261:8}},bot:{combat:{underAttack:()=>false}},goal};
+  const group=[1,2,3].map(guid=>({...from,kind:"creature",guid,wcid:19258,name:"Drudge Slinker",x:128+guid}));
+  const away={...goal,x:42};
+  assert.equal(newThreat(c,from,group),undefined);
+  assert.equal(saferHeading(c,from,group,[goal,away])[0],goal);
+  c.bot.combat.underAttack=()=>true;
+  assert.equal(newThreat(c,from,group),group[0]);
+  c.bot.combat.underAttack=()=>false;
+  assert.equal(newThreat(c,from,group.map(p=>({...p,name:"Unknown"})))?.guid,1);
+});
+
+test("the Auroch level supplement requires cited ACC agreement and the live ACE identity",()=>{
+  const evidence={kind:"creature",name:"Auroch Cow",property:"level",value:"9",refs:["table"]};
+  const levels=passiveLevels([evidence],new Set());
+  assert.deepEqual(levels,{181:9});
+  assert.deepEqual(passiveLevels([evidence,{...evidence,value:"4"}],new Set()),{});
+  assert.deepEqual(passiveLevels([{...evidence,refs:[]}],new Set()),{});
+  assert.deepEqual(passiveLevels([evidence],new Set([181])),{});
+  const m=freshMemory(1);
+  m.quests.earlyExit=true;
+  m.prospects={recent:Array.from({length:6},(_,i)=>({at:i,wcid:19257,gain:1000}))};
+  const c={now:20,stats:{level:30},research:{creatureLevels:{19257:8},passiveLevels:levels},
+    memory:m,bot:{combat:{underAttack:()=>false}}};
+  const p={...pose,kind:"creature",guid:12,name:"Auroch Cow",wcid:181};
+  assert.equal(travelRange(c,pose,[p],5),0);
+  assert.equal(travelRange(c,pose,[{...p,name:"Auroch Ravager"}],5),5);
+  c.research.creatureLevels[181]=88;
+  assert.equal(travelRange(c,pose,[p],5),5);
 });
 
 test("a converging group or a mixed swarm can cut off an exhausted traveller's escape",()=>{
@@ -613,6 +657,57 @@ test("a peer-rich neighbourhood beats a closer outlier, with separate evidence f
   assert.equal(pick().mix.matches,18);
 });
 
+test("repeated outdoor awards can suggest a peer area without transferring personal ability",()=>{
+  const {c,m,target}=rangeFixture();
+  c.stats.level=19;
+  const a={...target,wcid:51,level:19,samples:3};
+  c.research={creatureLevels:{8:8,51:19},grounds:[],regional:[],fieldResults:[a]};
+  c.health={pressure:.1,deficit:0};
+  c.pack=()=>({kits:1,kitUses:6});
+  const pick=()=>challengePlan(c,pose,encounterReview(c));
+  assert.equal(pick().source,"awards");
+  assert.equal(pick().mean,0);
+  assert.equal(pick().known,undefined);
+  assert.equal(pick().outcomes.peers,3);
+  assert.equal(pick().target,19);
+  a.samples=2;
+  assert.equal(pick(),undefined);
+  a.samples=500;
+  assert.equal(pick().outcomes.total,3);
+  c.research.creatureLevels[51]=20;
+  assert.equal(pick(),undefined);
+  c.research.creatureLevels[51]=19;
+  c.health.vitae={multiplier:.96};
+  assert.equal(pick(),undefined);
+  delete c.health.vitae;
+  m.prospects.losses.push({at:m.elapsed,here:pick().center});
+  assert.equal(pick(),undefined);
+});
+
+test("one distant sighting in a weak field can be rehabilitated by local XP or a second report",()=>{
+  const {c,m,target}=rangeFixture();
+  c.stats.level=30;
+  c.pack=()=>({kits:2,kitUses:26});
+  c.health={pressure:.1,deficit:0};
+  const a={...target,objCellId:target.objCellId+0x3000000,wcid:233,samples:1};
+  const grounds=[a],fieldResults=[],creatureLevels={8:8,233:30};
+  for (let i=0;i<7;i++) {
+    creatureLevels[100+i]=8;
+    grounds.push({...a,wcid:100+i});
+    fieldResults.push({...a,wcid:100+i});
+  }
+  c.research={creatureLevels,grounds,fieldResults};
+  m.yields={233:{n:4,sum:20800}};
+  const pick=()=>challengePlan(c,pose,encounterReview(c));
+  assert.equal(pick(),undefined);
+  a.samples=2;
+  assert.equal(pick().target,30);
+  a.samples=1;
+  fieldResults.push({...a,samples:2});
+  assert.equal(pick().outcomes.peers,2);
+  assert.equal(pick().source,"sighting");
+});
+
 test("a new ACC peer group en route can replace an intermediate destination before arrival",()=>{
   const {c,m,study,s,options,events}=rangeFixture();
   c.stats.level=29;
@@ -779,6 +874,47 @@ test("a healthy traveller can resume a single brief rest without erasing the app
       assert.equal(events.at(-1).restMs,28000);
     } else assert.equal(events.at(-1).reason,"fatigue",state);
     assert.equal(s.open,undefined);
+  }
+});
+
+test("a stocked final approach waits for health, never crediting the site before arrival",()=>{
+  for (const mode of ["ready","hurt","worse","danger","short","repeat"]) {
+    const {c,m,s,study,target,options,events}=rangeFixture();
+    c.stats.level=21;
+    const hp=c.stats.vitals[1]={current:119,max:119};
+    c.research={creatureLevels:{8:8,44:20}};
+    c.pack=()=>({kits:2,kitUses:mode==="short"?5:21});
+    study.steer(options,pose);
+    const part={...target,x:target.x-229};
+    m.elapsed+=35000;
+    study.observe({...target,x:part.x-160});
+    m.elapsed+=35000;
+    study.observe(part);
+    m.elapsed+=30000;
+    hp.current=mode==="worse"?82:94;
+    if (mode==="danger") m.danger={until:m.elapsed+30000};
+    if (mode==="repeat") s.approaches=[{key:s.open.key,at:m.elapsed-45000}];
+    m.fatigue={start:m.elapsed};
+    study.observe(part);
+    if (["ready","hurt","repeat"].includes(mode)) {
+      assert.equal(events.at(-1).type,"journey-rest",mode);
+      assert.equal(events.at(-1).waiting,true);
+      m.elapsed+=46000;
+      delete m.fatigue;
+      if(mode==="ready") hp.current=117;
+      study.observe(part);
+    }
+    if(mode==="ready") {
+      assert.equal(events.at(-1).type,"journey-resume");
+      assert.equal(s.open.arrived,undefined);
+      m.elapsed+=30000;
+      study.observe(target);
+      assert.equal(events.at(-1).duration,176000);
+    } else {
+      assert.equal(events.at(-1).reason,"fatigue",mode);
+      assert.equal(events.at(-1).fieldXp,undefined);
+      assert.equal(events.at(-1).wait,["hurt","danger"].includes(mode)?300000:7200000,mode);
+    }
   }
 });
 
@@ -1151,6 +1287,7 @@ test("transfer is source-scoped, receipt-based and strips character state", t =>
   world.exec("CREATE TABLE source(sha256); INSERT INTO source VALUES('abc'); CREATE TABLE entity(wcid,name,kind); INSERT INTO entity VALUES(1,'Clerk','npc'),(2,'Rat','creature')");
   world.exec("CREATE TABLE placement(wcid,cell); INSERT INTO entity VALUES(3,'Store','vendor'); INSERT INTO placement VALUES(3,512)");
   world.exec("CREATE TABLE dungeon(lb,name); INSERT INTO dungeon VALUES(99,'Vault'); INSERT INTO entity VALUES(4,'Vault','portal')");
+  world.exec("ALTER TABLE entity ADD COLUMN level; UPDATE entity SET level=8 WHERE wcid=2");
   for (const id of ["current", "other", "wrong"]) {
     mkdirSync(join(root, id));
     const db = new DatabaseSync(join(root,id,"campaign.sqlite"));
@@ -1162,6 +1299,13 @@ test("transfer is source-scoped, receipt-based and strips character state", t =>
     add("inventory", { name: "Key", wcid: 100, amount: 1, guid: 200 });
     add("confirmed", { ...order, at: 100 });
     add("combat-yield", { wcid: 2, gain: 400, level: 30 });
+    const win={wcid:2,gain:400,level:30,creatureLevel:8,pose:{objCellId:0x12aa0009,x:38,y:4,z:52}};
+    add("combat-yield",win);
+    add("combat-yield",win);
+    add("combat-yield",{...win,creatureLevel:9,pose:{objCellId:0x12aa000a}});
+    add("combat-yield",{...win,pose:{objCellId:0x12aa0100}});
+    add("combat-yield",{...win,pose:{objCellId:0x12aa000b,cellResolved:false}});
+    add("combat-yield",{...win,gain:0,pose:{objCellId:0x12aa000d}});
     add("habitat", { wcid: 2, name: "Mouse", cell: 12 });
     const refusal = { lb:99, wcid:4, at:120, code:0x474, reason:"quest-required" };
     add("dungeon-gate",{lb:99,wcid:4,name:"Vault",min:25,level:23,at:100});
@@ -1187,7 +1331,8 @@ test("transfer is source-scoped, receipt-based and strips character state", t =>
   }
   const evidence = collectEvidence(root,world,"current");
   assert.deepEqual(evidence.map(e => [e.predicate, e.value,e.samples]), [
-    ["offers", {name:"Key",wcid:100}, 1], ["awardedXp",true,1], ["admission",{min:25,max:275},1],
+    ["offers", {name:"Key",wcid:100}, 1], ["awardedXp",true,6], ["defeatedIn",0x12aa0009,1],
+    ["admission",{min:25,max:275},1],
     ["questGate",true,1], ["blockedApproach",512,1]]);
 });
 
@@ -1382,6 +1527,51 @@ test("an unproductive contract expires and is reconsidered at a higher level", (
   assert.equal(m.assignment,undefined);
   assert.ok(m.contractAfter.Patrol>m.elapsed);
   assert.equal(m.contractLevel.Patrol,m.level);
+});
+
+test("the Royal Guard can finish an older counter on the first visit, without issuing a new task",()=>{
+  const {c,memory:m,events}=fixture();
+  const contract={subject:"Small Fledgling Mukkir Kill Task",target:"Small Fledgling Mukkir",
+    contact:33805,count:15,report:false};
+  const order=()=>m.pending={name:"Royal Guard",kind:"talk",contract,sent:true,answered:true,before:6379790};
+  const p=order();
+  const reply="Royal Guard tells you, \"Excellent! The Queen will be most pleased. With their numbers thinned, we should be able to keep the local infestation of Mukkir in check for a time.\"";
+  const award="You've earned 156,000 experience.";
+  const sheet={stats:{totalXp:6535790}};
+  hearContract(c,reply);
+  assert.equal(confirmed(p,sheet),false);
+  hearContract(c,award,3);
+  assert.equal(confirmed(p,sheet),false);
+  hearContract(c,award,0);
+  assert.equal(confirmed(p,{stats:{totalXp:p.before+150000}}),false);
+  assert.equal(confirmed(p,sheet),true);
+  m.lastXp=sheet.stats.totalXp;
+  acceptContract(c,p);
+  assert.equal(m.assignment,undefined);
+  assert.equal(m.metrics.rewards,1);
+  assert.equal(p.quest,"report:"+contract.subject);
+  assert.equal(m.contractWait[contract.subject],c.now+72000000);
+  assert.equal(events.at(-1).gain,156000);
+  const late=order();
+  hearContract(c,award,0);
+  assert.equal(confirmed(late,sheet),false);
+  hearContract(c,reply);
+  assert.equal(confirmed(late,sheet),true);
+  const wait=order();
+  hearContract(c,"Royal Guard tells you, You have killed enough Small Mukkir Fledglings for now.");
+  assert.equal(confirmed(wait,sheet),false);
+  assert.equal(wait.accepted,undefined);
+  assert.ok(m.contractWait[contract.subject]>c.now);
+  const fresh=order();
+  hearContract(c,"Royal Guard tells you, kill 15 of the Small Mukkir Fledglings, I will reward you for your efforts.");
+  assert.equal(confirmed(fresh,sheet),true);
+  const partial=order();
+  hearContract(c,"You've killed 7 out of 15 Small Fledgling Mukkir.");
+  assert.equal(confirmed(partial,sheet),false);
+  hearContract(c,"Royal Guard tells you, Return to me after you have killed 15 Small Mukkir Fledglings and I will reward you.");
+  assert.ok(confirmed(partial,sheet));
+  acceptContract(c,partial);
+  assert.equal(m.assignment.progress,7);
 });
 
 test("a plan only continues after a shorter proof from the new snapshot, delayed XP counted once", () => {
@@ -2297,6 +2487,36 @@ test("a sustained rapid decline clears early with headroom to finish the walk", 
   assert.equal(drain(55,13000,90).started,false);
 });
 
+test("rapid stamina loss under attack prepares a retreat before the next corpse or pull",()=>{
+  const replay=({current=54,locked=77,delay=10000,prior=65,level=14,quest}={})=>{
+    const {c,memory:m,events}=fixture();
+    const st={current:prior,max:123};
+    c.stats={level,vitals:{1:{current,max:83},3:st}};
+    c.bot={combat:{locked}};
+    c.goal={kind:"revisit",quest};
+    const fatigue=fieldFatigue(c);
+    fatigue.observe(pose);
+    st.current=40;
+    m.elapsed+=delay;
+    if(!fatigue.observe(pose)) return;
+    assert.equal(fatigue.clearing(),false);
+    assert.equal(events.at(-1).stressed,true);
+    assert.equal(m.fatigue.target,50);
+    m.elapsed+=4000;
+    st.current=35;
+    c.bot.combat.locked=0;
+    assert.ok(fatigue.observe(pose) && fatigue.clearing());
+    st.current=49;
+    assert.ok(fatigue.observe(pose));
+    st.current=50;
+    assert.equal(fatigue.observe(pose),false);
+    return true;
+  };
+  assert.ok(replay());
+  for(const change of [{current:66},{locked:0},{delay:4000},{delay:15000},{prior:60},{level:8},{quest:"visit"}])
+    assert.equal(replay(change),undefined);
+});
+
 test("movement during a stamina retreat keeps new engagements clear only while making progress", () => {
   const { c, memory: m } = fixture();
   c.stats = { vitals: { 1: { current: 88, max: 100 }, 3: { current: 4, max: 100 } } };
@@ -2315,6 +2535,35 @@ test("movement during a stamina retreat keeps new engagements clear only while m
   assert.equal(fatigue.clearing(),false);
   c.bot.combat.locked = 9;
   fatigue.observe({ ...pose, x: pose.x + 76 });
+  assert.equal(fatigue.clearing(),false);
+});
+
+test("a short supplies pause preserves the remaining retreat, repeated stationary heals cannot keep it", () => {
+  const { c, memory:m } = fixture();
+  c.stats = { vitals: { 1:{ current:65, max:83 }, 3:{ current:5, max:123 } } };
+  c.bot = { kernel:{action:"Progression"}, router:{state:"WALK"}, combat:{locked:0} };
+  const fatigue=fieldFatigue(c);
+  assert.ok(fatigue.observe(pose) && fatigue.clearing());
+  c.goal={kind:"scout",conserve:true};
+  const moved={...pose,x:pose.x+19};
+  m.elapsed+=3900;
+  fatigue.observe(moved);
+  c.bot.router.state="IDLE";
+  c.bot.kernel.action="Supplies";
+  for(let i=0;i<7;i++) {
+    m.elapsed+=500;
+    fatigue.observe(moved);
+  }
+  m.elapsed+=1000;
+  c.bot.router.state="WALK";
+  c.bot.kernel.action="Progression";
+  fatigue.observe(moved);
+  assert.ok(fatigue.clearing());
+  c.bot.kernel.action="Supplies";
+  for(let i=0;i<6;i++) {
+    m.elapsed+=500;
+    fatigue.observe(moved);
+  }
   assert.equal(fatigue.clearing(),false);
 });
 

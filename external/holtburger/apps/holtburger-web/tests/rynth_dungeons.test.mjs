@@ -6,6 +6,7 @@ import { replayLandings, replayIdleHall, restoreDungeonBuilds } from "../rynth/c
 import { evidence, fieldStudy, townTrial, trialContact, encounterReview, approachHazards } from "../rynth/cybernetic/prospect.js";
 import { seasonalSpawns } from "../rynth/cybernetic/knowledge.mjs";
 import { dungeonChoices, dungeonStudy, indoorReceipt, populationFit } from "../rynth/cybernetic/dungeons.js";
+import { surfaceGuide, nearbyExit, exitArrival } from "../rynth/cybernetic/surface.js";
 import { networkGuide } from "../rynth/cybernetic/network.mjs";
 import { gateContact, portalRefusal } from "../rynth/cybernetic/access.js";
 import { healthAssessment, readiness, loadAssessment, staminaBreak } from "../rynth/cybernetic/readiness.js";
@@ -46,6 +47,89 @@ function fixture() {
     pack: () => ({ kits: 1 }), research: { dungeons: { hub, sites: [site] }, listed: {} } };
   return { c, events, m: memory, d: dungeonStudy(c) };
 }
+
+function exitFixture() {
+  const {c,m,events}=fixture();
+  const inside={objCellId:42139993,x:9,y:-10,z:.01,cellResolved:true};
+  const portal={...inside,kind:"portal",name:"Surface Exit",wcid:10850,x:4.4,y:-10.08,via:"placed"};
+  const lair={...site,lb:643,name:"The Dark Lair",entrances:[{objCellId:0x29b60000,x:176.61,y:35.86,z:22}]};
+  lair.exits=surfaceGuide(lair,[portal]);
+  const live=[{...portal,guid:812}];
+  const graph=new Map([[inside.objCellId,{pos:inside,neighbors:[],doors:[]}]]);
+  const run={lb:643,phase:"inside",entry:m.elapsed-30000,start:m.elapsed-60000,at:m.elapsed-30000,
+    cells:{},xp:m.lastXp-1000,entryKills:0,entryXp:m.lastXp-1000,name:lair.name,baseline:200,returnFloor:100};
+  m.metrics.kills=1;
+  m.dungeons.open=run;
+  c.stats.vitals[1].current=95;
+  c.bot.host.TryGetObjectIntProperty=(_,k)=>k===111 ? 49:0;
+  c.bot.combat.underAttack=()=>false;
+  c.research.dungeons.sites=[lair];
+  c.finish=()=>{c.goal=null;};
+  const d=dungeonStudy(c);
+  return {c,d,m,run,events,inside,portal,lair,live,graph};
+}
+
+test("an observed nearby surface portal requires an open route and a confirmed outdoor landing",()=>{
+  const {c,d,m,run,events,inside,live,graph}=exitFixture();
+  d.observe(inside,items,live,graph,new Set());
+  assert.equal(run.phase,"surface");
+  const [target]=d.options(inside,live,[],graph,new Set());
+  assert.equal(target.guid,812);
+  assert.ok(d.admitted(live));
+  assert.equal(d.order(inside,items,true,live),undefined);
+  const p=target.surface;
+  assert.equal(exitArrival(p,0,p),false);
+  assert.equal(exitArrival({...p,x:p.x+13},p.objCellId,p),false);
+  assert.equal(exitArrival(p,p.objCellId+256,p),false);
+  assert.ok(confirmed({...target,sent:true,arrived:p.objCellId},{pose:p}));
+  c.goal=target;
+  d.arrival(p.objCellId);
+  m.elapsed+=3000;
+  d.observe(p,items,[]);
+  const result=events.find(e=>e.type==="dungeon-result");
+  assert.equal(result.surfaceExit,10850);
+  assert.equal(result.surfaceArrival,true);
+  assert.equal(result.recallLoss,undefined);
+  assert.equal(result.reason,"reserve");
+  assert.equal(d.active,false);
+});
+
+test("a missing, changed, out-of-range or obstructed surface exit never authorises a transfer",()=>{
+  for (const mode of ["id","name","level","mask","cell","foreign","height","floor","place","ambiguous",
+      "combat","enemy","other-portal","hp","timeout","lost","wrong-landing","no-arrival"]) {
+    const {c,d,m,inside,portal,lair,live,graph}=exitFixture();
+    const p=live[0];
+    if(mode==="id") p.wcid++;
+    if(mode==="name") p.name="Surface";
+    if(mode==="level") c.bot.host.TryGetObjectIntProperty=(_,k)=>k===111 ? 49:k===86?31:0;
+    if(mode==="mask") c.bot.host.TryGetObjectIntProperty=()=>undefined;
+    if(mode==="cell") p.objCellId++;
+    if(mode==="foreign") lair.exits=surfaceGuide({...lair,lb:644},[portal]);
+    if(mode==="height") p.z+=2;
+    if(mode==="floor") graph.clear();
+    if(mode==="place") p.x-=2;
+    if(mode==="ambiguous") live.push({...p,guid:9});
+    if(mode==="combat") c.bot.combat.locked=1;
+    if(mode==="enemy" || mode==="other-portal")
+      live.push({...p,x:7,kind:mode==="enemy" ? "creature":"portal",wcid:123,guid:7});
+    if(mode==="hp") c.stats.vitals[1].current=51;
+    if (!["timeout","lost","wrong-landing","no-arrival"].includes(mode)) {
+      assert.equal(nearbyExit(c,lair,inside,live,graph,new Set(),"reserve"),undefined,mode);
+      continue;
+    }
+    d.observe(inside,items,live,graph,new Set());
+    m.elapsed+=mode==="timeout"?10001:500;
+    if (mode==="wrong-landing" || mode==="no-arrival") {
+      const out={...lair.exits[0].landing};
+      if(mode==="wrong-landing") { out.x+=38; d.arrival(out.objCellId); }
+      d.observe(out,items,[]);
+      assert.equal(m.dungeons.sites[643].reason,"unexpected-landing");
+      continue;
+    }
+    d.observe(inside,items,mode==="lost"?[]:live,graph,new Set());
+    assert.equal(d.order(inside,items,true,live)?.kind,"recall",mode);
+  }
+});
 
 test("the guide separates floor count, admission, and unparsed restrictions", () => {
   const restriction = value => ({ property: "level_restriction", value });

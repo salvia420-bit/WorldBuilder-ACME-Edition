@@ -9,9 +9,39 @@ const mentions = (text, noun) => {
   return words(noun).every(w => tokens.has(w));
 };
 
-export function hearContract(c, text) {
+// This guard can pay a counter started in an earlier session or tell
+// the player to come back later. Both replies mention the quarry.
+// Checked against local ACE emotes 53791, 53793, 53795 and 53796.
+const guardTask="Small Fledgling Mukkir Kill Task";
+const guard=p=>p.name==="Royal Guard" && p.contract?.subject===guardTask &&
+  p.contract.contact===33805 && p.contract.target==="Small Fledgling Mukkir" && p.contract.count===15;
+
+export function hearContract(c, text,channel) {
   const m = c.memory, p = m.pending;
-  if (p?.contract && text.startsWith(p.name + " tells you,") && mentions(text, p.contract.target))
+  if (p?.contract && guard(p)) {
+    if (p.sent && p.kind==="talk") {
+      const reply=text.startsWith(p.name+" tells you,");
+      if (!p.deferred && reply && text.includes("You have killed enough Small Mukkir Fledglings for now.")) {
+        p.deferred=true;
+        (m.contractWait??={})[guardTask]=Math.max(m.contractWait[guardTask] || 0,c.now+1800000);
+        if(m.assignment?.subject===guardTask) delete m.assignment;
+        c.emit("contract-wait",{subject:guardTask});
+        return;
+      }
+      if (p.deferred) return;
+      if (reply && text.includes("Excellent! The Queen will be most pleased.") &&
+          text.includes("local infestation of Mukkir")) p.guardPayment=true;
+      if (reply && (/kill 15 of the Small Mukkir Fledglings/i.test(text) ||
+          /Return to me after you have killed 15 Small Mukkir Fledglings/i.test(text))) p.accepted=true;
+      const partial=/^You've killed (\d+) out of 15 Small Fledgling Mukkir\.$/.exec(text.trim());
+      if(partial && +partial[1]<15) p.reportedKills=+partial[1];
+      const paid=channel===0 && /^You['’]ve earned ([\d,]+) experience\.$/.exec(text.trim());
+      if (paid) {
+        const amount=Number(paid[1].replaceAll(",",""));
+        if (Number.isSafeInteger(amount) && amount>0) p.guardAward=amount;
+      }
+    }
+  } else if (p?.contract && text.startsWith(p.name + " tells you,") && mentions(text, p.contract.target))
     p.accepted = true;
   const task = m.assignment;
   if (!task) return;
@@ -21,18 +51,32 @@ export function hearContract(c, text) {
     task.last = c.now;
     c.emit("contract-count", { subject: task.subject, progress: task.progress });
   }
-  if (p?.contract?.report && /^You.ve earned [\d,]+ experience/i.test(text)) p.rewarded = true;
+  if (p?.contract?.report && !guard(p) && /^You.ve earned [\d,]+ experience/i.test(text)) p.rewarded = true;
+}
+
+export function guardConfirmed(order,stats) {
+  if (!guard(order)) return;
+  if (!order.sent || order.deferred) return false;
+  if (order.guardPayment || order.contract.report)
+    return !!order.guardPayment && !!order.answered && !!order.guardAward &&
+      stats?.totalXp-order.before===order.guardAward;
+  return !!order.accepted;
 }
 
 export function acceptContract(c, order) {
   if (!order.contract) return;
   const { subject, report } = order.contract, m = c.memory;
-  if (report) {
+  if (report || guard(order) && order.guardPayment) {
+    if (guard(order)) {
+      // Local KillTaskSmallFledglingMukkirCompleted0806, 72,000 s.
+      (m.contractWait??={})[subject]=c.now+72000000;
+      order.quest="report:"+subject;
+    }
     m.metrics.rewards++;
     c.emit("contract-completed", { subject, gain: m.lastXp - order.before });
     delete m.assignment;
   } else {
-    m.assignment = { ...order.contract, progress: 0, at: c.now, last: c.now, deaths: m.metrics.deaths };
+    m.assignment = { ...order.contract, progress: order.reportedKills || 0, at: c.now, last: c.now, deaths: m.metrics.deaths };
     c.emit("contract-accepted", { subject, wcid: order.contract.contact, target: order.contract.target });
   }
 }
@@ -42,7 +86,9 @@ export function contractSteps(rules, inputs, candidates, actor, add, aims, have)
   for (const r of rules.contracts || []) {
     const { subject, value, refs } = r;
     const task = m.assignment;
-    if (m.quests["report:" + subject] || task && task.subject !== subject || m.level < value.minimum ||
+    if (m.contractWait?.[subject]>m.elapsed ||
+        (m.quests["report:" + subject] && !(subject===guardTask && m.contractWait?.[subject]<=m.elapsed)) ||
+        task && task.subject !== subject || m.level < value.minimum ||
         (m.contractAfter?.[subject] > m.elapsed && m.level <= m.contractLevel?.[subject])) continue;
     const start = "accept:" + subject, done = "report:" + subject, complete = "quota:" + subject;
     const npc = actor(p => p.name === value.npc && p.wcid === (task?.contact ?? value.contact));

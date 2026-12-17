@@ -128,6 +128,24 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(state["xp"], 0)
         self.assertTrue(state["support"]["landingObserved"])
 
+    def test_surface_returns_and_contract_results_do_not_leak_targets_or_inflate_yields(self):
+        self.sample(5000)
+        self.add(4200, "surface-exit", wcid=10850, metres=14, reason="dry")
+        self.add(4100, "dungeon-result", entered=True, surfaceExit=10850, surfaceArrival=False)
+        self.add(4000, "surface-exit", wcid=10850, metres=7, reason="trophy")
+        self.add(3500, "dungeon-result", entered=True, surfaceExit=10850, surfaceArrival=True)
+        self.add(3000, "contract-accepted", subject="secretName", target="privateTarget")
+        self.add(2000, "contract-completed", subject="secretName", gain=156000)
+        self.add(1000, "contract-wait", subject="secretName")
+        state = self.state()
+        self.assertEqual(state["events"]["surface-exit"], 2)
+        for key in ("surfaceArrivals", "contract-accepted", "contract-completed", "contract-wait"):
+            self.assertEqual(state["events"][key], 1)
+        self.assertTrue(state["lastDungeon"]["surfaceArrival"])
+        self.assertEqual(state["xp"], 0)
+        for value in ("secretName", "privateTarget", "10850"):
+            self.assertNotIn(value, json.dumps(state))
+
     def test_windows_are_disjoint_and_cumulative_counters_reset_on_session(self):
         self.sample(310000)
         self.add(305000, "activity", kills=40)
@@ -249,15 +267,19 @@ class EvidenceTest(unittest.TestCase):
                  metres=7.4, goal="hunt", journey=22, stamina=6)
         self.add(5000, "field-release", state="OPEN", damage=18, hp=39, elapsedMs=6000)
         self.add(4000, "field-release", state="RETREAT", damage=9, hp=30, elapsedMs=14000)
+        self.add(3500, "field-release", state="APPROACH", damage=40, hp=106, elapsedMs=26000,
+                 kitless=True, goal="private", x=161.31)
         self.add(3000, "field-rescue", stalledMs=17500, damage=16, hp=22, stamina=0)
         self.add(2000, "dungeon-gate", level=20, min=10, max=26, mask=0x120)
         self.add(1000, "portal-yield", keep=False, near=1, known=5)
         state = self.state()
         self.assertEqual(state["latestLock"]["creatureLevel"], 24)
         self.assertEqual(state["latestRescue"]["hp"], 22)
-        self.assertEqual(state["events"]["field-release"], 2)
-        self.assertEqual([r["state"] for r in state["recentEvents"] if r["event"] == "field-release"],
-                         ["OPEN", "RETREAT"])
+        self.assertEqual(state["events"]["field-release"], 3)
+        releases = [r for r in state["recentEvents"] if r["event"] == "field-release"]
+        self.assertEqual([r["state"] for r in releases], ["OPEN", "RETREAT", "APPROACH"])
+        self.assertTrue(releases[-1]["kitless"])
+        self.assertFalse({"goal", "x"}.intersection(releases[-1]))
         self.assertTrue(state["latestGate"]["noRecallOrTie"])
         self.assertTrue(state["latestGate"]["vitaeRestricted"])
         self.assertFalse(state["latestPortalYield"]["keep"])

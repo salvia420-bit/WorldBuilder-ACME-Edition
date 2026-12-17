@@ -1113,3 +1113,37 @@ Jev completed four timely checkpoints and 156 detailed studies, with
 2,820,345 input tokens billed at $0.059227245 for the detailed work.
 All pilots share the same spending ledger. Evaluations on past evidence
 are kept separate from forward forecasts.
+
+### The journey and the encounter, 17 December 05:20:54 UTC
+
+The next two 25-minute windows produced 7/84 and 3/61 matched combat
+awards in the 80–120% band, with one death and zero deaths. The second
+window included 266,264 XP, of which 156,000 arrived within a second
+of talking to the Royal Guard. The old client did not confirm the
+interaction and later mistook a cooldown for an offer. Keep this XP
+in the sheet total only. The new check uses the payment reply, the
+award message and the change on the sheet.
+
+* In 44 completed trips to candidates in the band, 3/17 single sightings
+  and 8/27 repeated sightings yielded a peer at the destination. This
+  comparison is observational. A bounded preference now uses direct
+  combat receipts from separate cells and journals, counting each local
+  type once per cell and journal. Avoid sending a character over 600 m
+  to a lone sighting when the surrounding receipts contradict it.
+* At 05:16 the collector offered a task for the same level-30 quarry
+  as the active field test. The pilot kept its clock and reached the
+  test radius at 05:18. The personal counter advanced to eight and
+  then nine. Skip voluntary low-level pulls in outgrown terrain for
+  that exact match. Retain defensive actions and unknown creatures.
+* A traveller lost 41 HP standing in the same place for 170 seconds
+  with alternate scout goals. A stalled escape now considers those
+  failed walks and damage together. The field reserve also watches
+  rapid stamina loss while health is low.
+* A replay on the Dark Lair cell graph found a clear 9.5 m surface
+  exit near the entrance and a 33 m walk from one pincer source. It
+  rejected the floor of the earlier fatal recall. These replays
+  supplied matching portal observations. Live use remains unverified.
+
+All four Jev checkpoints were on time in both windows. The 154 detailed
+reviews in the second cost $0.058968357. The pilot builds differed as
+changes were introduced and the last window predates the guard fix.

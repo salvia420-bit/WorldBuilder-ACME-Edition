@@ -5,6 +5,7 @@ import { distance } from "./trail.js";
 import { healer } from "./economy.js";
 import { crossesWall } from "./terrain.js";
 import { trialContact } from "./prospect.js";
+import { awareness } from "./awareness.js";
 
 const point = p => [worldX(p.objCellId, p.x), worldY(p.objCellId, p.y)];
 const separation = ([x,y], [a,b]) => Math.hypot(x-a, y-b);
@@ -32,9 +33,14 @@ function fieldGroups(c,pose,live) {
   const limit=tired ? 3 : 5, swarm=tired ? 5 : 7;
   const levels=c.research.creatureLevels;
   const seen=new Map();
+  // Three retaliatory starter creatures previously forced a turn
+  // even though the traveller would never choose to engage them.
+  // A live attack or an ambiguous identity restores the normal count.
+  const passing=travelling && !c.bot.combat.locked && c.bot.combat.underAttack?.()===false;
   for (const p of live) {
     if (p.kind==="creature" && p.guid && p.objCellId && !isEnvCellId(p.objCellId) &&
-        levels[p.wcid]>=.25*level && distance(pose,p)<85) seen.set(p.guid,p);
+        levels[p.wcid]>=.25*level && distance(pose,p)<85 &&
+        !(passing && levels[p.wcid]<.6*level && awareness(p,levels)===0)) seen.set(p.guid,p);
   }
   if (seen.size<(travelling ? 3 : limit)) return groups;
   // Count a mixed swarm as well as a single difficult camp. At low

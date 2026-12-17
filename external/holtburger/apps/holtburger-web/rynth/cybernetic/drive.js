@@ -84,6 +84,7 @@ export function drive(c) {
   const trapped = lab && !trip && h.RecallToLifestone && trappedTraveller(c);
   const interior=trapped && interiorReserve(c);
   let rescue, magicState, nextMagic=0;
+  const escaping=()=>rescue?.interior || rescue?.released;
   let conserving = false;
   const search = adaptive && !trip ? supplySearch(c) : null;
   const streets = streetRouter();
@@ -329,10 +330,10 @@ export function drive(c) {
       priorKills = combat.kills;
       lootWindow = c.now + 6000;
     }
-    if (m.recoveringSince != null || m.pending?.kind === "recall" || rescue?.interior && !combat.locked ||
+    if (m.recoveringSince != null || m.pending?.kind === "recall" || escaping() && !combat.locked ||
         transfer?.focus() || returning() || crossing() ||
         (lootWindow > c.now && !bot.loot?.deferNewCorpses)) return 0;
-    if (localScan?.until > c.now && !m.pending && !withdrawing) return Math.min(normal,12);
+    if (localScan?.until > c.now && !m.pending && !withdrawing && !conserving) return Math.min(normal,12);
     if (m.exploreUntil > c.now) return 0;
     if (c.goal?.search || c.goal?.quest === "polarStart" || c.goal?.quest === "polarReward" ||
         (c.goal?.nest && c.goal.kind === "talk")) return Math.min(normal, 4);
@@ -402,7 +403,7 @@ export function drive(c) {
     bot.loot.deferNewCorpses = hold || light && !bot.loot.trophy || withdrawing || conserving || !!study?.travelling || !!dungeon?.travelling ||
       !!m.roaming?.departing || m.deferLootUntil > c.now || (m.pending?.kind === "unwear") ||
       !!m.headChange || m.pending?.kind === "removeHead" ||
-      m.recoveringSince != null || m.pending?.kind === "recall" || !!rescue?.interior || !!trip?.focus();
+      m.recoveringSince != null || m.pending?.kind === "recall" || !!escaping() || !!trip?.focus();
   }
   c.observe = () => {
     const pose = h.snap.pose;
@@ -476,7 +477,7 @@ export function drive(c) {
     conserving = !!fatigue?.observe(pose,live);
     const free=study && !dungeon?.active && !study.active && !lab.onMission && !transfer?.focus();
     if (trapped) {
-      rescue=trapped(pose,free,kitless) || (free && elevatedStall(c,pose,live));
+      rescue=trapped(pose,free,kitless,live) || (free && elevatedStall(c,pose,live));
     }
     study?.observe(pose,live);
     checkLoot(pose);
@@ -623,7 +624,8 @@ export function drive(c) {
       const departing = m.roaming?.departing;
       observeRoaming(m, pose, ready, emit);
       if (lab && (localScan || c.now >= scanAfter)) {
-        const p = !combat.locked && !dungeon?.active && !study?.active && stalledContact(m,pose,c.goal,live,hp);
+        const p = !combat.locked && !conserving && !withdrawing && !dungeon?.active && !study?.active &&
+          stalledContact(m,pose,c.goal,live,hp);
         if (localScan) {
           if (!p || p.guid !== localScan.guid || localScan.until <= c.now) localScan = null;
         } else if (p?.guid) {
@@ -797,7 +799,7 @@ export function drive(c) {
     const goal = c.goal;
     if (goal.kind === "recover") return rest.tick(goal);
     const d = distanceToGoal(pose, goal);
-    if (goal.kind==="portal" && goal.dungeon && d<=26 && dungeon.admitted(live) &&
+    if (goal.kind==="portal" && goal.dungeon && !goal.surface && d<=26 && dungeon.admitted(live) &&
         enchant?.tiePortal(pose,live,items,goal)) {
       stopWalk();
       return;
@@ -1021,7 +1023,7 @@ export function drive(c) {
       // portal appeared. Remember the object actually used on failure.
       if (goal.dungeon && goal.kind === "portal") goal.guid = target.guid;
       tx.issue({ key: goal.key, kind: goal.kind, guid: target.guid, name: target.name, inquiry:goal.inquiry,
-        expected: goal.destination, entrances: goal.entrances, dungeon: goal.dungeon,
+        expected: goal.destination, entrances: goal.entrances, dungeon: goal.dungeon, surface:goal.surface,
         wcid: goal.dungeon || goal.trade?.trophy ? target.wcid : goal.proof, expectedXp: goal.proof && c.expedition?.listedXp,
         contract: goal.contract, trade: goal.trade, item: goal.item, before: m.lastXp, quest: goal.quest, from: pose });
       return;
@@ -1335,7 +1337,7 @@ export function drive(c) {
     if (enchant?.busy && enchant.tick(pose,live,items)) return;
     if (rescue && !combat.locked && !transfer?.focus() && !supplyBusy(c)) {
       if (c.goal) c.finish("superseded");
-      if (rescue.interior && h.snap.combatMode!==1) {
+      if (escaping() && h.snap.combatMode!==1) {
         h.ChangeCombatMode(1);
         next=c.now+1000;
         return;
@@ -1475,7 +1477,7 @@ export function drive(c) {
     name: "Progression",
     // Yield to an active transaction. Once the quest item is secured, leave
     // the room before scanning another body or acquiring another target.
-    rank: () => returning() || crossing() || transfer?.focus() || rescue?.interior && !combat.locked ||
+    rank: () => returning() || crossing() || transfer?.focus() || escaping() && !combat.locked ||
       m.magicSwap && !bot.buff?.status?.desired ||
       m.exploreUntil > c.now ? "beforeCombat" : "beforeIdle",
     enabled: () => true,

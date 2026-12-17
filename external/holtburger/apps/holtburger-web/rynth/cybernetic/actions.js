@@ -1,6 +1,6 @@
 // One outstanding transaction. Verify the effect, including after a relog.
 // A sent packet or a use-done event alone cannot confirm a reward.
-import { hearContract, acceptContract } from "./contracts.js";
+import { hearContract, acceptContract, guardConfirmed } from "./contracts.js";
 import { count } from "./economy.js";
 import { distance } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
@@ -9,6 +9,7 @@ import { supplyKey, trinket } from "./fieldwork.js";
 import { nearEntrance } from "./dungeons.js";
 import { sameLanding } from "./recall_magic.js";
 import { trophyResult } from "./trophies.js";
+import { exitArrival } from "./surface.js";
 
 export function confirmed(order, { stats, items, pose, host }) {
   switch (order.kind) {
@@ -30,8 +31,8 @@ export function confirmed(order, { stats, items, pose, host }) {
     case "unwear": return items.some(i => i.guid === order.item && trinket(i) && !i.equipMask);
     case "door": return !!(host.TryGetObjectState(order.guid) & 4);
     case "talk":
-      if (order.contract) return order.contract.report ? !!order.answered && !!order.rewarded &&
-        stats.totalXp > order.before : !!order.accepted;
+      if (order.contract) return guardConfirmed(order,stats) ?? (order.contract.report ? !!order.answered && !!order.rewarded &&
+        stats.totalXp > order.before : !!order.accepted);
       if (order.quest === "polarStart") return !!order.accepted;
       if (order.quest === "mukkirStart") return !!order.accepted;
       if (order.quest === "mukkirReward") return !!order.answered && stats.totalXp > order.before && !!order.rewarded;
@@ -51,7 +52,8 @@ export function confirmed(order, { stats, items, pose, host }) {
         !!order.rewarded && stats.totalXp >= order.before + 30000;
       return !items.some(i => i.guid === order.item) &&
       (order.quest === "earlyExit" ? !!order.arrived : !!order.rewarded || stats.totalXp >= order.before + 1000);
-    case "portal": return order.expected ? !!order.arrived && pose?.objCellId >>> 16 === order.arrived >>> 16 &&
+    case "portal": return order.surface ? order.sent && exitArrival(pose,order.arrived,order.surface) :
+      order.expected ? !!order.arrived && pose?.objCellId >>> 16 === order.arrived >>> 16 &&
       (!order.dungeon || isEnvCellId(pose.objCellId) === isEnvCellId(order.arrived)) &&
       ((order.arrived >>> 16 === order.expected && (!order.dungeon || isEnvCellId(order.arrived))) ||
         nearEntrance(pose,order.entrances))
@@ -76,7 +78,7 @@ export function transactions(c) {
   const { memory: m, emit, bot: { host: h } } = c;
   const owner = "cybernetic";
   c.message = (text,channel) => {
-    if (c.research) hearContract(c, text);
+    if (c.research) hearContract(c, text, channel);
     const p = m.pending;
     if (channel===7 && p?.kind==="tie" && p.sent && !p.refused &&
         text.trim()==="You have successfully linked with the "+(p.slot ? "portal.":"life stone."))

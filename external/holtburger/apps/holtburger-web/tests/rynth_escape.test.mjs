@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { drive } from "../rynth/cybernetic/drive.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
-import { fieldRelease, interiorReserve } from "../rynth/cybernetic/recovery.js";
+import { fieldRelease, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { blockedScout, turnScout } from "../rynth/cybernetic/roaming.js";
 import { RynthLootLoop } from "../rynth/loot_loop.js";
 import { UnwedgeReflex } from "../rynth/unwedge.js";
@@ -33,6 +33,37 @@ function setup(action) {
     emit(type,data){events.push({type,...data});},get now(){return m.elapsed;}};
   return {c,m,bot,host,loot,unwedge,hp,events,calls,supplies};
 }
+
+test("minor awards do not hide a pinned, exhausted traveller who failed three scout bearings",()=>{
+  const replay=change=>{
+    const {c,m,bot,hp,loot}=setup("Progression"), start=1000000,check=trappedTraveller(c);
+    c.stats.level=30;
+    hp.max=147;
+    m.returnPoint={...pose,x:pose.x-110};
+    m.roaming.barriers=[{at:start+55000,here:[171*192+pose.x,205*192+pose.y],z:pose.z}];
+    for (let i=1;i<=3;i++) m.places["scout::"+i]={at:start+18000*i,outcome:"blocked"};
+    c.goal=goal;
+    if(change==="two") delete m.places["scout::1"];
+    if(change==="stale") m.roaming.barriers[0].at=start;
+    if(change==="transaction") loot.pendingItem=82;
+    if(change==="battle") bot.combat.locked=2;
+    if(change==="quest") c.goal={kind:"talk"};
+    let rescue;
+    for(let sec=0;sec<=62;sec+=2) {
+      m.elapsed=start+sec*1000;
+      hp.current=147-(change==="quiet"?0:Math.floor(sec/5));
+      c.stats.vitals[3].current=change==="energy"?9:2;
+      if(sec===54) m.progress=m.metrics.lastXpMs=m.elapsed;
+      rescue=check(change==="moving"?{...pose,x:pose.x+sec}:pose,true,false,[]);
+      if(sec<60) assert.equal(rescue,undefined);
+      if(rescue) c.goal=null;
+    }
+    return rescue;
+  };
+  assert.deepEqual(replay(),{stalledMs:62000,lost:12,damage:12,hp:135,stamina:2,blocked:true});
+  for(const change of ["two","stale","transaction","battle","quest","energy","moving","quiet"])
+    assert.equal(replay(change),undefined);
+});
 
 test("a stalled corpse opening yields under fire while fatigue reserves kits for emergency healing",()=>{
   const {c,m,loot,hp,events,calls,supplies}=setup("Loot");
@@ -139,6 +170,58 @@ test("nearby scout failures do not block a different outdoor floor",()=>{
   blockedScout(m,pose,goal,"blocked");
   assert.equal(turnScout(choices,m,pose)[0],other);
   assert.equal(turnScout(choices,m,{...pose,z:pose.z+4}),choices);
+});
+
+test("replay the last Sanamar kit through a stalled corpse approach and breadcrumb handoff",()=>{
+  for (const change of ["approach","handoff","reserve","transfer","casting","healing","door","moved",
+    "attacking","charging","no-scan","goal","supplies","cooling","high-stamina","missing-terrain"]) {
+    const {c,m,bot,loot,hp,unwedge,host,calls,events,supplies}=setup("Progression");
+    const start=1000000,check=trappedTraveller(c);
+    m.returnPoint={...pose,x:pose.x-110};
+    m.metrics.lastXpMs=start-1000;
+    c.stats.level=27;
+    c.stats.vitals[3].max=206;
+    hp.max=143;
+    Object.assign(loot,{state:"APPROACH",corpse:82});
+    let rescue;
+    for (const [sec,value,stamina] of [[0,143,63],[4,141,63],[10,132,61],[12,132,62],
+      [18,132,61],[20,130,60],[26,128,59]]) {
+      m.elapsed=start+sec*1000;
+      hp.current=value;
+      c.stats.vitals[3].current=change==="high-stamina"?90:stamina;
+      bot.kernel.action=sec<20 || change==="approach" ? "Loot" : "Unwedge";
+      if (change==="reserve") loot.reservePickup={};
+      if (change==="transfer") loot.pendingItem=82;
+      if (change==="casting") host.snap.castBusy=true;
+      if (change==="healing") supplies.status=()=>({inFlight:true});
+      if (change==="attacking") bot.combat.locked=10;
+      if (change==="charging") m.metrics.lastXpMs=m.elapsed;
+      if (change==="goal") c.goal={kind:"shop"};
+      if (change==="cooling") m.rescueAfter=start+50000;
+      if (change==="missing-terrain") delete host.s;
+      if (change==="no-scan") host.nearbyRangeM=8;
+      const here=change==="moved"?{...pose,x:pose.x+sec}:pose;
+      const live=change==="door"?[{kind:"door",...pose}]:[];
+      rescue=check(here,true,change!=="supplies",live);
+      if (sec<26) assert.equal(rescue,undefined,change);
+    }
+    if (change==="approach" || change==="handoff") {
+      assert.equal(rescue.released,true);
+      assert.equal(rescue.damage,15);
+      assert.equal(loot.state,"SCAN");
+      assert.equal(events.at(-1).state,change==="approach"?"APPROACH":"RETREAT");
+      if (change==="handoff") assert.equal(unwedge.state,"MONITOR");
+      assert.deepEqual(calls,["stop"]);
+      m.elapsed+=2200;
+      assert.equal(check(pose,true,true,[]).released,true);
+      m.elapsed+=3500;
+      assert.equal(check(pose,true,true,[]),undefined);
+      assert.equal(events.length,1);
+    } else {
+      assert.equal(rescue,undefined,change);
+      assert.deepEqual([calls,events],[[],[]],change);
+    }
+  }
 });
 
 function yaraq() {

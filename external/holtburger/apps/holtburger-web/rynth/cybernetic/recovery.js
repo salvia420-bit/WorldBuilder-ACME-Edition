@@ -80,7 +80,7 @@ export function fieldRelease(c) {
 export function trappedTraveller(c) {
   const m = c.memory;
   let hold;
-  return (pose, eligible, kitless=false) => {
+  return (pose, eligible, kitless=false, live) => {
     const hp = c.stats?.vitals?.[1], now = c.now;
     const stamina=staminaFraction(c.stats);
     const urgent=kitless && c.stats?.level>=10 && stamina!=null;
@@ -93,11 +93,38 @@ export function trappedTraveller(c) {
       hold = null;
       return;
     }
-    hold=trackDamage(hold,pose,hp,now);
+    hold=trackDamage(hold,pose,hp,now,6500);
     // A kitless traveller lost 33 HP while pinned in combat. Observe
     // those hits, then use the pause between locks if still stranded.
     // Do not interrupt an attack or trade to issue a recall.
     if (c.bot?.combat?.locked) return;
+    // Sanamar lost 40 HP in a 101 s stationary fight. The last kit
+    // had just been spent. Watch the body across the handoff from
+    // corpse approach to breadcrumb retreat. Both can own movement
+    // even when combat is free, and neither has made a step here.
+    const {kernel,unwedge,loot,host}=c.bot || {};
+    const backing=kernel?.action==="Unwedge" && unwedge?.state==="RETREAT";
+    const opening=kernel?.action==="Loot" && loot?.state==="APPROACH";
+    if (urgent && hold.released==null && stamina<=.35 && now-hold.at>=20000 && hold.hits>=3 && now-hold.hit<=6000 &&
+        hold.peak-hp.current>=.1*hp.max && hp.current>=.4*hp.max &&
+        m.metrics?.lastXpMs<=now-15000 && !m.withdrawing && !m.fatigue && !c.goal &&
+        !loot?.pendingItem && !loot?.reservePickup && !supplyBusy(c) &&
+        !host?.snap?.busy && !host?.snap?.castBusy && (backing || opening) &&
+        (host?.nearbyRangeM>=12 || host?.nearbyRangeM===0) && Array.isArray(live) &&
+        !live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) {
+      const state=backing ? "RETREAT" : "APPROACH";
+      const floor=host?.s?.terrainHeightAt?.(...worldXY(pose.objCellId,pose.x,pose.y));
+      if (pose.cellResolved!==false && Number.isFinite(floor) && Math.abs(pose.z-floor)<=.65 &&
+          (backing ? unwedge.cancel("no movement or healing charges under fire") : loot.yieldForRetreat?.(true))) {
+        if (backing) host.StopCompletely?.();
+        if (backing) loot?.yieldForRetreat?.(false);
+        hold.released=now;
+        c.emit("field-release",{state,elapsedMs:now-hold.at,damage:hold.damage,hp:hp.current,kitless:true});
+      }
+    }
+    if (urgent && now-hold.released<=5500 && !loot?.pendingItem && !loot?.reservePickup)
+      return { stalledMs:now-hold.at, lost:hold.peak-hp.current, damage:hold.damage,
+        hp:hp.current, stamina:c.stats.vitals[3].current, kitless:true, released:true };
     if (urgent && now-hold.at>=6000 && hold.hits>=2 && now-hold.hit<=5000 &&
         hp.current<=.52*hp.max && hold.peak-hp.current>=.2*hp.max)
       return { stalledMs:now-hold.at,lost:hold.peak-hp.current,hp:hp.current,
@@ -109,6 +136,18 @@ export function trappedTraveller(c) {
         hold.damage>=.22*hp.max && hp.current>=.35*hp.max)
       return { stalledMs:now-hold.at, lost:hold.peak-hp.current, damage:hold.damage,
         hp:hp.current, stamina:c.stats.vitals[3].current };
+    // A traveller at full health can still be pinned at zero stamina.
+    // Only allow the earlier exit after three different scout headings
+    // failed at this same stop. Small incidental awards can reset the
+    // ordinary progress timer without bringing the walker any closer.
+    if (fading && stamina<=.05 && now-hold.at>=60000 && hold.hits>=3 && now-hold.hit<=6000 &&
+        hold.peak-hp.current>=.06*hp.max && hp.current>=.7*hp.max && blockedScoutHere(m,pose) &&
+        kernel?.action==="Progression" && (!c.goal || c.goal.kind==="scout") && !m.withdrawing &&
+        !loot?.pendingItem && !loot?.reservePickup && !c.killPending && !supplyBusy(c) &&
+        Object.entries(m.places || {}).filter(([key,p])=>key.startsWith("scout:") && p.outcome==="blocked" &&
+          p.at>=hold.at && p.at<=now).length>=3)
+      return {stalledMs:now-hold.at,lost:hold.peak-hp.current,damage:hold.damage,
+        hp:hp.current,stamina:c.stats.vitals[3].current,blocked:true};
     if (staminaFraction(c.stats)<=.05 && now-hold.at >= 20000 && hold.hits >= 2 && now-hold.hit <= 10000 &&
         hp.current <= hp.max*.7 && hold.peak-hp.current >= hp.max*.06)
       return { stalledMs:now-hold.at, lost:hold.peak-hp.current, hp:hp.current, stamina:c.stats.vitals[3].current };
@@ -345,7 +384,7 @@ export function fieldWithdrawal(c) {
 export function fieldFatigue(c) {
   const m = c.memory;
   const readings = [];
-  let unlock, step, clearUntil = 0;
+  let unlock, step, clearUntil = 0, lastWalk, paused;
   function finish(reason) {
     const run = m.fatigue;
     if (!run) return;
@@ -357,6 +396,7 @@ export function fieldFatigue(c) {
     delete m.fatigue;
     unlock = false;
     step = null;
+    lastWalk = paused = undefined;
     clearUntil = 0;
     readings.length = 0;
     if (reason === "timeout" && !run.supplier) m.fatigueAfter = c.now + 60000;
@@ -383,7 +423,19 @@ export function fieldFatigue(c) {
       if (c.goal?.conserve && c.bot?.router?.state === "WALK" && !c.bot.combat.locked &&
           (!step || distance(pose,step) >= 2)) {
         step = { ...pose };
+        lastWalk = c.goal;
+        paused = undefined;
         clearUntil = c.now + 4000;
+      }
+      // A heal can spend almost the entire four seconds at a standstill.
+      // Give that same moving retreat up to three of them back once.
+      // Repeated uses without another two metres cannot extend it.
+      if (lastWalk && (lastWalk !== c.goal || c.bot.combat.locked || m.pending)) {
+        lastWalk = paused = undefined;
+      } else if (lastWalk && fraction <= .12 && c.bot.kernel?.action === "Supplies" &&
+          !m.fatigue.dungeon && !m.fatigue.surface && !m.fatigue.supplier && c.now < clearUntil) {
+        paused ??= { at:c.now, until:clearUntil };
+        clearUntil = paused.until + Math.min(3000, c.now - paused.at);
       }
       const run = m.fatigue, value = c.stats.vitals[3].current;
       const elapsed = c.now - run.start, gained = value - run.before;
@@ -427,7 +479,16 @@ export function fieldFatigue(c) {
     // A twelve-percent warning left only thirteen seconds to clear a
     // group at Sanamar. Use a sustained drop and time to empty, never an
     // isolated low reading. Ordinary slow travel keeps the old threshold.
-    const early = fraction > .12 && fraction <= .25 && rapid && readings.some(r => {
+    // Under sustained attack a 25% warning can arrive during looting,
+    // after the only chance to leave between targets. Require evidence
+    // of both health pressure and a faster drain to advance the warning.
+    const stressed = fraction > .25 && fraction <= .35 && c.stats.level>=10 &&
+      hp.current <= .75*hp.max && (c.bot?.combat?.locked || c.bot?.combat?.underAttack?.()===true) &&
+      readings.some(r=>{
+        const span=c.now-r.at, drop=r.fraction-fraction;
+        return span>=6000 && drop>=.18 && fraction*span<=drop*20000;
+      });
+    const early = !!stressed || fraction > .12 && fraction <= .25 && rapid && readings.some(r => {
       const span = c.now - r.at, drop = r.fraction - fraction;
       return span >= 6000 && drop >= .05 && fraction * span <= drop * 35000;
     });
@@ -437,9 +498,11 @@ export function fieldFatigue(c) {
         c.goal?.quest || c.goal?.search || c.goal?.investigation || c.goal?.nest) return false;
     const repeated = m.lastFatigue != null && c.now >= m.lastFatigue && c.now-m.lastFatigue <= 300000;
     m.fatigue = { start: c.now, before: c.stats.vitals[3].current, repeated, early };
+    if (stressed) m.fatigue.target=Math.ceil(.40*c.stats.vitals[3].max);
     step = { ...pose };
     unlock = true;
-    c.emit("fatigue", { stamina: m.fatigue.before, fraction, rapid, hp: hp.current, repeated, early });
+    c.emit("fatigue", { stamina: m.fatigue.before, fraction, rapid, hp: hp.current, repeated, early,
+      stressed:stressed || undefined });
     return true;
   }
   function clearing() {

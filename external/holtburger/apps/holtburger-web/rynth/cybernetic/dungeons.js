@@ -11,6 +11,7 @@ import { gateContact, portalRefusal } from "./access.js";
 import { random } from "./memory.js";
 import { passage,portalRecall,recordHunt,sameLanding } from "./recall_magic.js";
 import { delivery, trophyChoices, trophyFor } from "./trophies.js";
+import { exitAllowed, exitArrival, exitMatch, nearbyExit } from "./surface.js";
 import { approachHazards, challengePlan, crossesHazard, encounterReview, productiveGroup, recoveryCapacity, townTrial } from "./prospect.js";
 
 const outside = p => !!p?.objCellId && (p.objCellId & 65535) <= 64;
@@ -560,7 +561,8 @@ export function dungeonStudy(c,field) {
     entrances:[town.landing],refs:network.refs};
   let run = state.open, site = run && (run.town
     ? townSite(network?.towns.find(t=>t.gate.wcid===run.town)) : sites.find(s => s.lb === run.lb));
-  let check = 0, review = 0, probe;
+  let check = 0, review = 0, probe, floor;
+  const examinedExits=new Set();
 
   // A difficult return can require minutes of recovery. Don't make a
   // quiet landing look like a bad *outdoor* hunting ground. Keep the
@@ -653,7 +655,7 @@ export function dungeonStudy(c,field) {
     const prior = state.sites[run.lb] ??= { visits: 0, entries: 0, deaths: 0, value: 0 };
     prior.visits++;
     if (entered) prior.entries++;
-    const recallLoss = entered && run.returned && run.exitHp > 0 && run.returnLow > 0
+    const recallLoss = entered && run.returned && !run.surfaceArrival && run.exitHp > 0 && run.returnLow > 0
       ? Math.max(0,run.exitHp - run.returnLow) : undefined;
     if (recallLoss != null)
       prior.recallLoss = Math.max(recallLoss,Math.floor((prior.recallLoss || 0) / 2));
@@ -710,6 +712,7 @@ export function dungeonStudy(c,field) {
       minHp: run.minHp, minStamina: run.minStamina, staminaPerKill: prior.staminaPerKill,
       returnMs: run.exit != null ? c.now - run.exit : undefined, exitHp: run.exitHp,
       landingHp:run.returned ? hp.current : undefined, recallLoss, returnFloor:run.returnFloor,
+      surfaceExit:run.surface?.wcid, surfaceArrival:run.surfaceArrival,
       closeCall, controlled, contact:run.contact,
       refusal:run.refusal?.reason, gateAfter:run.gateAfter,
       hubAfter: run.blockedHub ? state.hubAfter : undefined, pathMisses:prior.pathMisses,
@@ -730,6 +733,17 @@ export function dungeonStudy(c,field) {
     run.exitHp = c.stats.vitals[1].current;
     run.exitXp = m.lastXp;
     run.exitKills = m.metrics.kills;
+    if (run.phase==="inside" && floor?.pose===pose && floor.at===c.now && floor.lb===run.lb &&
+        !run.surface && !run.refusal) {
+      const {live,graph,excluded}=floor;
+      const target=nearbyExit(c,site,pose,live,graph,excluded,reason);
+      if (target) {
+        run.surface=target;
+        phase("surface",reason);
+        emit("surface-exit",{lb:run.lb,wcid:target.wcid,reason,metres:target.routeMetres});
+        return;
+      }
+    }
     phase("return",reason);
     recovery.clear(pose,true);
   }
@@ -978,6 +992,22 @@ export function dungeonStudy(c,field) {
     }
     if (!run.town && run.phase === "approach" && outside(pose) && populationFit(site,c.stats.level).outgrown)
       return leave("outgrown",pose);
+    if (run.phase==="surface") {
+      const target=run.surface;
+      if (!indoor || block!==run.lb) {
+        run.surfaceArrival=exitArrival(pose,run.signal,target?.surface);
+        run.returned=run.surfaceArrival;
+        if (c.goal?.surface) c.finish(run.returned ? "success":"unexpected");
+        return finish(run.returned ? run.reason:"unexpected-landing");
+      }
+      const viable=duration<10000 && !run.failures && !run.refusal && target &&
+        nearbyExit(c,site,pose,live,graph,excluded,run.reason);
+      if (viable && viable.guid===target.guid) return;
+      if (c.goal?.surface) c.finish("superseded");
+      phase("return","exit-unavailable");
+      recovery.clear(pose,true);
+      return;
+    }
     if (run.phase === "return") {
       if (!indoor) {
         run.returned = !!landed && !!run.attempts;
@@ -1066,6 +1096,16 @@ export function dungeonStudy(c,field) {
     }
     if (run.phase === "inside") {
       if (!indoor || block !== run.lb) return leave("left",pose);
+      floor={pose,live,graph,excluded,lb:block,at:c.now};
+      if (site.exits?.length && !bot.combat.locked && !bot.host.snap?.busy && !bot.host.snap?.castBusy &&
+          !bot.loot?.pendingItem && !supplyBusy(c)) {
+        const target=live?.find(p=>!examinedExits.has(p.guid) && site.exits.some(g=>exitMatch(p,g)) &&
+          distance(pose,p)<36 && Math.abs(pose.z-p.z)<1 && bot.host.TryGetObjectIntProperty?.(p.guid,111)==null);
+        if (target) {
+          examinedExits.add(target.guid);
+          bot.host.RequestId?.(target.guid);
+        }
+      }
       run.cells[pose.objCellId] = true;
       const ms = c.now - run.entry;
       const warning = recovery.risk();
@@ -1195,6 +1235,7 @@ export function dungeonStudy(c,field) {
 
   function options(pose, live, choices, graph, excluded) {
     if (!run) return choices;
+    if (run.phase==="surface") return run.surface ? [run.surface]:[];
     if (run.phase === "inside") {
       const pressure = pressureAt(graph,live,excluded);
       const goals = roomGoals(graph,pose,trophyChoices(c,pose,choices,graph),run,m,excluded,pressure);
@@ -1302,6 +1343,8 @@ export function dungeonStudy(c,field) {
       emit("dungeon-refusal",{ lb:run.lb, ...answer });
     },
     admitted(live) {
+      if (run?.phase==="surface") return !!run.surface && live.some(p=>p.guid===run.surface.guid &&
+        exitMatch(p,run.surface) && exitAllowed(bot.host,p,c.stats.level));
       return !!run && probe?.checked && allowed(state.bounds[run.gate.wcid],c.stats.level) &&
         live.some(p => p.kind === "portal" && p.guid === probe.guid && same(p,run.gate));
     },
@@ -1336,7 +1379,7 @@ export function dungeonStudy(c,field) {
       if (run && g.dungeon && ["blocked","timeout","missing","failure","unreachable"].includes(reason)) run.failures++;
     },
     get active() { return !!run; },
-    get visited() { return run?.phase === "inside" ? run.cells : undefined; },
+    get visited() { return run?.phase === "inside" || run?.phase==="surface" ? run.cells : undefined; },
     get travelling() { return !!run && run.phase !== "inside"; },
     focus: () => !!run && ["prepare","transit","return","home","linked"].includes(run.phase) };
 }

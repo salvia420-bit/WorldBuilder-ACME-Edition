@@ -573,6 +573,23 @@ character sheet. It is already part of total XP. It never improves
 the combat encounter distribution. An uncollected pincer is worth
 zero measured XP.
 
+On withdrawal the pilot can take a visible surface portal. It checks
+the local destination against the ACC entrance, confirms the live
+portal's cell and restrictions and checks every segment for other
+portals, nearby creatures and changes of floor. The walk is limited
+to 18 m, or 45 m after a pickup with health and stamina in reserve and
+no attack. A blocked approach returns to recall. Read `surfaceAttempts`
+and `surfaceArrivals` separately. Only an arrival signal and the
+expected outdoor position confirm the latter.
+
+For the Royal Guard in the Small Fledgling Mukkir task, an offer,
+a personal kill counter, a payout and a cooldown are distinct. The
+guard can pay an existing counter on the first visit. Confirmation
+requires the guard's payment reply, the server's award and the
+matching change on the character sheet. The report shows
+`contractsAccepted`, `contractWaits`, `contractsCompleted` and
+`contractGain`. Like trophy XP, this gain is already in total XP.
+
 ### Item Enchantment and repeat travel
 
 The sheet, ACC, the Rynth skill ladder and the spell catalog must agree.

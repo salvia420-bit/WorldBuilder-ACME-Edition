@@ -14,8 +14,11 @@ const profiles=new Map([
   [13,["White Rat",8,0,16]],
   [16,["Undead",8,0,18]],
   [18,["Reedshark Elder",15,0,24]],
+  [20,["Auroch Bull",9,64,22]],
   [178,["Brown Armoredillo",8,0,22]],
   [179,["Spikey Armoredillo",8,0,22]],
+  [181,["Auroch Cow",9,64,22]],
+  [182,["Auroch Yearling",4,64,22]],
   [192,["Drudge Prowler",8,0,12]],
   [209,["Mite Squib",15,0,18]],
   [211,["Mudlurk Mosswart",15,0,24]],
@@ -52,6 +55,7 @@ const profiles=new Map([
   [19258,["Drudge Slinker",8,64,10]],
   [19259,["Mite Scion",8,64,16]],
   [19260,["Mite Snippet",8,64,10]],
+  [19261,["Creeper Mosswart",8,64,24]],
   [19262,["Young Mosswart",8,64,10]],
   [19263,["Gnawer Shreth",8,64,8]],
   [24937,["Chicken",4,64,10]],
@@ -66,6 +70,21 @@ export function awareness(p,levels) {
   const level=levels?.[p.wcid] ?? p.level;
   if (!row || p.kind!=="creature" || !p.guid || p.name!==row[0] || level!==row[1]) return;
   return row[2]===64 ? 0 : row[3];
+}
+
+// These live IDs and exact names match ACE. They are absent from
+// ACC's bot entity index, but its family table gives a cited level.
+// Keep this supplement limited to route decisions. Combat awards
+// keep using the original index so baseline windows stay comparable.
+export function passiveLevels(claims,conflicts) {
+  const values={};
+  for (const id of [20,181,182]) {
+    const [name,level]=profiles.get(id);
+    const rows=claims.filter(p=>p.kind==="creature" && p.name===name && p.property==="level");
+    if (!conflicts.has(id) && rows.length && rows.every(p=>p.refs?.length && Number(p.value)===level))
+      values[id]=level;
+  }
+  return values;
 }
 
 const xy=p=>worldXY(p.objCellId,p.x,p.y);

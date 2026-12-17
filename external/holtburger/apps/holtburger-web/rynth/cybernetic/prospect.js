@@ -209,7 +209,8 @@ export function encounterReview(c) {
 // current lock, incoming attacks and any unmeasured sighting intact.
 export function passingThrough(c,pose) {
   const {memory:m,bot,goal:g}=c;
-  return outside(pose) && m.quests.earlyExit && !m.assignment && !m.pending && !m.withdrawing &&
+  return outside(pose) && m.quests.earlyExit && (!m.assignment || sharedQuarry(c)) &&
+    !m.pending && !m.withdrawing &&
     !m.fatigue && !m.dungeons?.open && !m.research?.pair && !g?.quest && !g?.search && !g?.nest &&
     !g?.investigation && !bot.combat.locked && bot.combat.underAttack?.()===false &&
     !!encounterReview(c)?.low;
@@ -221,11 +222,13 @@ export function travelRange(c,pose,live,range) {
   let low=false,passive=true;
   for (const p of live) {
     if (p.kind!=="creature" || !outside(p) || gap(here,xy(p))>range) continue;
-    const level=c.research.creatureLevels[p.wcid];
+    const fallback=c.research.passiveLevels?.[p.wcid];
+    const level=c.research.creatureLevels[p.wcid] ??
+      (fallback && awareness(p,c.research.passiveLevels)===0 ? fallback : undefined);
     if (!(level>0 && level<.6*c.stats.level) &&
         !poorAward(c.memory.yields,p.wcid,c.stats.level,id=>c.research.creatureLevels[id])) return range;
     low=true;
-    if (awareness(p,c.research.creatureLevels)!==0) passive=false;
+    if (awareness(p,{[p.wcid]:level})!==0) passive=false;
   }
   return low ? passive ? 0 : 2.5 : range;
 }
@@ -286,6 +289,52 @@ function neighbourhood(c,here,region) {
     // many very low encounters should lose to a better-supported group.
     return {matches,total,adjustment:3*(matches-.5*total)/(total+8)};
   };
+}
+
+// The local journals record where a creature actually paid XP. A sighting
+// says little about whether a pilot can reach it. Keep the two samples
+// separate, cap repeat votes and compare levels against this character.
+// Repeated awards can suggest a destination, never a safe interaction.
+function fieldResults(c,here) {
+  const {memory:m,research:r,stats:{level}}=c;
+  const rows=[],groups=new Map();
+  for (const p of r.fieldResults || []) {
+    const target=r.creatureLevels[p.wcid];
+    if (!outside(p) || !(target>0 && Number.isInteger(p.samples) && p.samples>0)) continue;
+    const center=xy(p);
+    if (gap(center,here)>2600) continue;
+    const votes=Math.min(3,p.samples);
+    rows.push({center,target,votes});
+    if (target<.8*level || target>level) continue;
+    const key=center.map(x=>Math.floor(x/144)).join(",")+"/"+p.wcid;
+    let area=groups.get(key);
+    if (!area) {
+      area={wcid:p.wcid,center:[0,0],votes:0};
+      groups.set(key,area);
+    }
+    area.votes+=votes;
+    area.center=area.center.map((x,i)=>x+(center[i]-x)*votes/area.votes);
+  }
+  // Older personal receipts in this local square are still useful when
+  // the short observation window has rolled off during another trip.
+  for (const p of Object.values(m.prospects.places)) {
+    if (!p.center || !(p.at<=c.now && c.now-p.at<=21600000) || gap(here,p.center)>2600) continue;
+    for (const [id,n] of Object.entries(p.prey || {})) {
+      const target=r.creatureLevels[id];
+      if (target>0 && n>=2) rows.push({center:p.center,target,votes:Math.min(4,n)});
+    }
+  }
+  function compare(point) {
+    let peers=0,total=0;
+    for (const p of rows) {
+      if (gap(p.center,point)>144) continue;
+      if (p.target>=.8*level && p.target<=1.2*level) peers+=p.votes;
+      total+=p.votes;
+    }
+    if (total<2) return;
+    return {peers,total,adjustment:3*(peers-.5*total)/(total+4)};
+  }
+  return {groups,compare};
 }
 
 // Check the whole approach, including hazards sharing a generator
@@ -494,6 +543,7 @@ export function challengePlan(c,pose,review,remote,town) {
   const candidates = new Map();
   const delayed=new Set((s.approaches || []).filter(p=>now>=p.at && now-p.at<reviewApproach).map(p=>p.key));
   const region = remote ?? r.regional ?? [];
+  const outcomes=fieldResults(c,here);
   const hazards = approachHazards(c,region,[],town ? pose : undefined);
   // An approach stalled 187 m short. Three later receipts in the same
   // area showed that the field was reachable. Only reconsider the actual
@@ -569,6 +619,12 @@ export function challengePlan(c,pose,review,remote,town) {
     for (const p of c.fieldSightings?.values() || []) {
       if (p.at<=now && now-p.at<=600000) offer(p.wcid,xy(p),1,"local");
     }
+    if (strong && !short) for (const p of outcomes.groups.values()) {
+      if (p.votes<3) continue;
+      const record=outcomes.compare(p.center);
+      if (record?.peers>=3 && record.peers*3>=record.total)
+        offer(p.wcid,p.center,Math.min(p.votes,4),"awards");
+    }
   }
   for (const p of region) if (!remote || p.via === "placed") offer(p.wcid,xy(p),1,"atlas");
   if (!candidates.size) return;
@@ -592,11 +648,19 @@ export function challengePlan(c,pose,review,remote,town) {
     // encounter. Credit at most four and avoid rewarding a tight swarm.
     const cluster=placed.length>=2 && placed.filter(q=>gap(xy(q),p.center)<16).length<=3
       ? Math.min(4,placed.length)*.22 : 0;
-    const score = mix.adjustment + cluster + 3*(p.target>=.8*level) + 2*p.target/level + Math.min(p.samples,6)*.15 +
+    const outcomesHere=outcomes.compare(p.center);
+    const lone=p.source==="sighting" && p.samples===1 && p.metres>600 && !(outcomesHere?.peers>=2);
+    // A single far sighting amidst many observed lower-tier wins
+    // repeatedly took five minutes to check. Wait for a second report,
+    // a closer approach, or direct evidence that this tier is there.
+    if (lone && mix.total>=6 && mix.matches*3<mix.total && outcomesHere?.total>=6 &&
+        outcomesHere.peers===0) continue;
+    const score = mix.adjustment + (outcomesHere?.adjustment ?? 0) - (lone ? .65 : 0) +
+      cluster + 3*(p.target>=.8*level) + 2*p.target/level + Math.min(p.samples,6)*.15 +
       (p.known ? .4 : 0) + Math.min(1,gain/typical/3) - p.metres/1200;
     const peer=p.target>=.8*level;
     if (!best || (peer===(best.target>=.8*level) ? score>best.score : peer))
-      best = {...p,score,mix,placed:placed.length || undefined,typical,rate,mean:gain,challenge:true,fromLevel:mean,level,short:short || undefined};
+      best = {...p,score,mix,outcomes:outcomesHere,placed:placed.length || undefined,typical,rate,mean:gain,challenge:true,fromLevel:mean,level,short:short || undefined};
   }
   return best;
 }
@@ -679,7 +743,10 @@ export function fieldStudy(c) {
     // the failed approach separate from deaths and landing receipts.
     // Retry at most once per half hour and only after replenishing.
     const exhausted=reason==="fatigue" && run.challenge && run.arrived==null && outside(pose) &&
-      run.remaining>240 && duration>=90000 && run.target>=.8*run.level && run.target<=1.2*run.level;
+      (run.remaining>240 || run.remaining>72 && run.best<=run.metres-240 &&
+        !run.short && !run.trial && c.pack()?.kitUses>=6 && !m.withdrawing &&
+        c.stats.vitals[1].current>=.7*c.stats.vitals[1].max) &&
+      duration>=90000 && run.target>=.8*run.level && run.target<=1.2*run.level;
     let retry;
     if (exhausted) {
       s.approaches=(s.approaches || []).filter(p=>c.now-p.at<reviewApproach);
@@ -755,14 +822,19 @@ export function fieldStudy(c) {
     // Recovery keeps movement control. Count every second against both
     // the ten minute limit and XP/min, and never extend a stationary walk.
     if (m.fatigue || run.restAt != null) {
+      // After 1.2 km a kit-supported traveller was two HP short of the
+      // resume threshold. Keep the plan while recovery owns the walk.
+      // Starting forward again still requires the full health check.
+      const waiting=m.fatigue && !run.trial && run.best<=run.metres-240 &&
+        run.remaining<=360 && c.pack()?.kitUses>=6 && hp.current>=.7*hp.max;
       if (run.arrived != null || !run.challenge || run.short || run.restMs != null ||
           !(run.target >= .8*c.stats.level && run.target <= c.stats.level*1.2 &&
-            run.best <= run.metres-12 && hp.current >= .8*hp.max && c.pack()?.kitUses >= 3) ||
+            run.best <= run.metres-12 && (waiting || hp.current >= .8*hp.max) && c.pack()?.kitUses >= 3) ||
           m.danger?.until > c.now || m.fatigue?.dungeon || c.now-run.start >= 600000)
         return finish("fatigue",pose);
       if (run.restAt == null) {
         run.restAt = c.now;
-        emit("journey-rest",{ key:run.key, remaining:run.remaining });
+        emit("journey-rest",{ key:run.key, remaining:run.remaining, waiting:waiting && hp.current<.8*hp.max || undefined });
       }
       if (c.now-run.restAt > 110000) return finish("fatigue",pose);
       if (m.fatigue) return;

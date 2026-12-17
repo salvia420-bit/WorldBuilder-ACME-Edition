@@ -35,6 +35,7 @@ _COUNT_ONLY = """
     loot-limit load-hold kit-exhausted kit-reserve rest-probe magic-fallback magic-cancel
     approach-step supply-return portal-reposition fixture-detour field-release field-rescue
     field-detour journey-detour field-divert continue-errand journey-contract
+    surface-exit contract-completed contract-accepted contract-wait
     interior-contact interior-reserve interior-release
 """.split()
 _EVENTS = set(_COUNT_ONLY + """
@@ -229,9 +230,11 @@ def _plan(e, kind, levels):
         return {**result, **objective}
     result = _select(e, "level target samples score typical rate mean fromLevel losses reserveUses "
                      "metres prepMs transferMs", "challenge short known recovering viaHub recall",
-                     source="personal sighting atlas local")
+                     source="personal sighting atlas local awards")
     if mix := _select(_obj(e.get("mix")), "matches total adjustment"):
         result["mix"] = mix
+    if outcomes := _select(_obj(e.get("outcomes")), "peers total adjustment"):
+        result["outcomes"] = outcomes
     key = _positive(e.get("creature" if kind == "field-transit-plan" else "wcid"))
     return {**result, **objective, **_creature(levels, key)}
 
@@ -251,6 +254,9 @@ def _dungeon_trip(e):
     result = _select(e, "duration prepMs travelMs xp rate previousRate pathMisses",
                      "entered", reason=_REASONS, refusal=_REASONS)
     if e.get("entered") is True:
+        if _positive(e.get("surfaceExit")):
+            result["surfaceAttempt"] = True
+            result["surfaceArrival"] = e.get("surfaceArrival") is True
         if _positive(e.get("trophy")):
             result["trophyPickedUp"] = e.get("collected")==e.get("trophy")
         result.update(_select(e, "indoorMs indoorXp indoorKills indoorRate comparisonRate crowd "
@@ -401,15 +407,19 @@ def _detail(kind, e):
     if kind == "trophy-result":
         return _select(e, "listedXp xp elapsed", "confirmed submitted consumed")
     if kind == "field-rescue":
-        return _select(e, "stalledMs damage hp stamina lost kitUses", reason=_REASONS+" health")
+        return _select(e, "stalledMs damage hp stamina lost kitUses", "blocked kitless interior", reason=_REASONS+" health")
     if kind in ("interior-contact", "interior-reserve"):
         return _select(e, "residents level hp stamina kitUses elapsedMs", "combat", reason=_REASONS+" health")
     if kind in ("field-detour", "journey-detour"):
         return _select(e, "seen before after remaining added")
     if kind == "journey-contract":
         return _select(e, "target remaining quota")
+    if kind == "surface-exit":
+        return _select(e, "metres", reason=_REASONS)
+    if kind == "contract-completed":
+        return _select(e, "gain")
     if kind == "field-release":
-        return _select(e, "elapsedMs damage hp", state="OPEN RETREAT") or None
+        return _select(e, "elapsedMs damage hp", "kitless", state="OPEN RETREAT APPROACH") or None
     if kind in ("journey-arrival", "journey-rest", "journey-resume"):
         return _select(e, "duration remaining restMs")
     if kind == "departure-result":
@@ -418,7 +428,7 @@ def _detail(kind, e):
         return _select(e, "near known rate baseline level", "keep")
     if kind in ("retreat", "retreat-end", "retreat-stall", "repeated-pull", "fatigue", "fatigue-end"):
         return _select(e, "hp max stamina fraction elapsedMs target change lost metres",
-                       "early repeated rapid", reason=_REASONS)
+                       "early repeated rapid stressed", reason=_REASONS)
     if kind in ("rest-result", "stamina-rest"):
         return _select(e, "elapsedMs change verifiedMs", "inputMeasured measured",
                        requested="sitting lying standing", outcome=_OUTCOMES)
@@ -675,6 +685,8 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
             if e.get("entered") is True:
                 state["lastDungeon"] = trip
                 events["enteredResults"] += 1
+                if trip.get("surfaceArrival"):
+                    events["surfaceArrivals"] += 1
             elif e.get("entered") is False:
                 events["missedEntries"] += 1
         elif kind == "journey-result":
@@ -756,7 +768,7 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
         if plan:
             expected = _PLANS[plan["event"]]
             if kind == expected + "-phase":
-                if phase := _label(e.get("phase"), "prepare approach transit hub inside return home linked"):
+                if phase := _label(e.get("phase"), "prepare approach transit hub inside surface return home linked"):
                     plan["status"] = phase
                     if phase == "inside" and e.get("reason") == "arrival":
                         plan["entered"] = True
@@ -838,5 +850,6 @@ def change_signature(state):
     material["events"] = {k: v for k, v in state.get("events", {}).items() if k in (
         "door-blocked", "door-crossed", "mode-refused", "transferMissed", "dungeon-no-path",
         "missedEntries", "retreat", "kitFailures", "upgrades", "aurasActive", "confirmed/train",
-        "field-rescue", "field-release", "interior-contact", "interior-reserve", "journey-contract")}
+        "field-rescue", "field-release", "interior-contact", "interior-reserve", "journey-contract",
+        "surface-exit", "surfaceArrivals", "contract-wait", "contract-completed", "contract-accepted")}
     return hashlib.sha256(json.dumps(material, sort_keys=True, allow_nan=False).encode()).hexdigest()[:24]

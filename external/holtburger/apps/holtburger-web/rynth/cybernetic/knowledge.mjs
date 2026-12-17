@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { readdirSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { dungeonGuide, lookupGrounds, vitalGuide } from "./guide.mjs";
+import { passiveLevels } from "./awareness.js";
+import { surfaceGuide } from "./surface.js";
 import { networkGuide } from "./network.mjs";
 import { trophyGuide } from "./trophy_guide.mjs";
 import { itemMagicGuide } from "./item_magic.js";
@@ -35,7 +37,7 @@ const identity = ({ wcid, name, kind }) => ({ wcid, name, kind });
 
 export function collectEvidence(root, atlas, current) {
   const sources = signature(atlas.prepare("SELECT * FROM source").all());
-  const entities = new Map(atlas.prepare("SELECT wcid,name,kind FROM entity").all().map(e => [e.wcid, e]));
+  const entities = new Map(atlas.prepare("SELECT wcid,name,kind,level FROM entity").all().map(e => [e.wcid, e]));
   const evidence = new Map();
   function note(wcid, predicate, value) {
     const subject = entities.get(wcid);
@@ -53,7 +55,7 @@ export function collectEvidence(root, atlas, current) {
       db.exec("PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF");
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='events' AND type='table'").get()) continue;
       let valid = false, order, stock, approach, gate, shop, entry;
-      const crowded=new Set();
+      const crowded=new Set(),fights=new Set();
       // Only the last resolved visit per campaign votes on each approach.
       // A failed trade or an empty shelf says nothing about the doorway.
       const visits = new Map();
@@ -168,8 +170,21 @@ export function collectEvidence(root, atlas, current) {
           note(e.wcid, "encounteredIn", e.cell);
         // Presence of a rewarding encounter transfers. Its size depends on
         // bonuses, level, group and server conditions so remains private.
-        if (type === "combat-yield" && e.gain > 0 && entities.get(e.wcid)?.kind === "creature")
+        if (type === "combat-yield" && Number.isSafeInteger(e.gain) && e.gain > 0 &&
+            entities.get(e.wcid)?.kind === "creature") {
           note(e.wcid, "awardedXp", true);
+          // A reward can be at the end of a chase. Keep only a coarse
+          // outdoor cell, with one vote per journal, creature and cell.
+          // Transfer neither the XP amount nor the character's level.
+          const cell=e.pose?.objCellId, key=e.wcid+"/"+cell;
+          if (Number.isInteger(cell) && cell>0 && cell<=0xffffffff &&
+              (cell&65535)>=1 && (cell&65535)<=64 && e.pose.cellResolved!==false &&
+              Number.isSafeInteger(e.level) && e.level>0 && e.creatureLevel>0 &&
+              e.creatureLevel===entities.get(e.wcid).level && !fights.has(key)) {
+            note(e.wcid,"defeatedIn",cell);
+            fights.add(key);
+          }
+        }
       }
       for (const { id, predicate, cell } of visits.values()) note(id, predicate, cell);
     } finally { db.close(); }
@@ -303,6 +318,10 @@ export function worldModel(db, observations = []) {
   const grounds = observations.filter(e => e.predicate === "encounteredIn" && index.has(e.wcid))
     .map(e => ({ ...index.get(e.wcid), objCellId: e.value, x: (((e.value & 65535) - 1) >> 3) * 24 + 12,
       y: ((e.value - 1) & 7) * 24 + 12, via: "observation", samples: e.samples }));
+  const results=observations.filter(e=>e.predicate==="defeatedIn" && index.get(e.wcid)?.kind==="creature" &&
+    !conflicts.has(e.wcid) && e.samples>0 && (e.value&65535)>=1 && (e.value&65535)<=64)
+    .map(e=>({wcid:e.wcid,objCellId:e.value,x:(((e.value&65535)-1)>>3)*24+12,
+      y:((e.value-1)&7)*24+12,samples:Math.min(e.samples,3)}));
   const creatures = catalog.filter(p => p.kind === "creature" &&
     Number.isInteger(p.level) && p.level > 0 && !conflicts.has(p.wcid));
   const dungeons = dungeonGuide(db, claims, conflicts);
@@ -327,26 +346,32 @@ export function worldModel(db, observations = []) {
     AND (cell & 65535)<=64 AND (name LIKE '%Gem Seller%' OR name LIKE '%Jeweler%' OR name LIKE '%Jeweller%')
     AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
   dungeons.network=networkGuide(db,claims,conflicts,undefined,observations);
+  const exits=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
+    FROM placement JOIN entity USING(wcid) WHERE kind='portal' AND via='placed'
+    AND name IN ('Surface','Surface Exit') AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
   // A Hub exit can lead to open country as well as a dungeon. Preserve
   // the stronger residents in the surrounding buffer for risk checks.
   // Planning still requires a personal, confirmed outdoor arrival.
   for (const s of dungeons.sites) {
     const [gate] = s.entrances;
     if (!s.shortcut || s.entrances.length !== 1 || gate.building) continue;
+    const paths=surfaceGuide(s,exits);
+    if (paths.length) s.exits=paths;
     const rows = lookupGrounds(db,2,gate).filter(p=>distance(gate,p)<=1500);
     if (rows.length) s.grounds=rows;
   }
   return {
     // Send only compact planning inputs across the Playwright boundary.
-    rules: { offers, contracts, listed, grounds, dungeons,
+    rules: { offers, contracts, listed, grounds, fieldResults:results, dungeons,
       indoorGroups,
       trophies:trophyGuide(db,dungeons.sites,dungeons.network),
       stones,magicVendors,outdoorBuyers,itemMagic:itemMagicGuide(claims,JSON.parse(readFileSync(new URL("../spell_ladders.json",import.meta.url),"utf8")),{
         spells:JSON.parse(readFileSync(new URL("../../data/spells-catalog.json",import.meta.url),"utf8")).spells,
         components:JSON.parse(readFileSync(new URL("../../data/spell-components.json",import.meta.url),"utf8")).components}),
       creatureLevels:Object.fromEntries(creatures.map(p => [p.wcid,p.level])),
+      passiveLevels:passiveLevels(claims,conflicts),
       creatureFacts:creatures, seasonal:seasonalSpawns(claims,creatures),
-      vitals: vitalGuide(claims), evidence: observations.filter(o => o.predicate !== "encounteredIn"),
+      vitals: vitalGuide(claims), evidence: observations.filter(o => !["encounteredIn","defeatedIn"].includes(o.predicate)),
       supplies: edges.filter(e => e.predicate === "sells" && /healing kit/i.test(e.value)).map(e => e.subject) },
     query(name) {
       const matches = s => typeof s === "string" && s.toLowerCase() === name.toLowerCase();
