@@ -777,6 +777,59 @@ test("a clear distant respawn allows a fresh weapon buff while the fatal area re
   }
 });
 
+test("a clear pause between long scouting legs can prepare an aura, ending immediately on contact",()=>{
+  const {c,m,host,buffs,items,pose,events}=ready();
+  const run={start:c.now-25000,remaining:240};
+  m.prospects={open:run};
+  const near=[{...pose,x:pose.x+46,kind:"creature"}];
+  const check=(live=[])=>buffs.tick(pose,live,items,true);
+  assert.equal(buffs.tick(pose,[],items),false);
+  assert.equal(check(near),false);
+  for (const [obj,key,v] of [[run,"arrived",c.now],[run,"remaining",100],[run,"start",c.now],
+    [m,"injury",{at:c.now-43000}],[c,"goal",{kind:"scout"}],[c,"kitUses",4],
+    [host,"nearbyRangeM",48],[c.stats.vitals[3],"current",80],[c.stats.vitals[1],"current",101]]) {
+    const orig=obj[key];obj[key]=v;
+    assert.equal(check(),false,key);
+    obj[key]=orig;
+  }
+  assert.equal(check(),true);
+  assert.equal(events.at(-1)[1].leg,true);
+  buffs.observe(pose,near,items);
+  assert.equal(events.at(-1)[1].reason,"interrupted");
+  assert.equal(m.prospects.open,run);
+});
+
+test("after a confirmed aura a funded second one can finish before departure",async()=>{
+  const {c,host,buffs,main,items,casts,pose,registry,orders,sheet}=ready();
+  c.research.itemMagic=itemMagicGuide([...claims,{kind:"spell",name:"Aura of Swift Killer I",
+    property:"mana_cost",value:"10",refs:["acc"]}],ladders);
+  host.TryGetKnownSpells=()=>[35,49];
+  sheet();
+  assert.ok(buffs.tick(pose,[],items));
+  main.equipMask=0;items[0].equipMask=0x1000000;
+  buffs.tick(pose,[],items);
+  await Promise.resolve();
+  assert.deepEqual(casts,[[35]]);
+  registry.push({family:154,spellId:35,remainingS:1799,casterGuid:101});
+  buffs.observe(pose,[],items);
+  assert.ok(buffs.restore(items));
+  main.equipMask=0x100000;items[0].equipMask=0;
+  c.now+=1200;
+  assert.equal(buffs.tick(pose,[{...pose,kind:"creature"}],items),false);
+  c.magic.mana=8;
+  assert.equal(buffs.tick(pose,[],items),false);
+  c.magic.mana=12;
+  assert.equal(buffs.tick(pose,[],items),true);
+  assert.equal(orders.length,2);
+  c.now+=800;
+  assert.equal(buffs.tick(pose,[],items),true);
+  assert.equal(orders.at(-1).item,17);
+  main.equipMask=0;items[0].equipMask=0x1000000;
+  buffs.tick(pose,[],items);
+  await Promise.resolve();
+  assert.deepEqual(casts,[[35],[49]]);
+});
+
 test("the campaign uses RynthSuite only during a quiet weapon swap and waits for the live enchantment",async()=>{
   for (const result of ["active","danger","refusal","reconnect"]) {
     const {c,m,buffs,main,items,casts,orders,pose,registry,events,tx}=ready();

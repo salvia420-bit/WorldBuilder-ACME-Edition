@@ -152,6 +152,7 @@ export function installController(bot, options = {}) {
         fieldContext: controller.fieldContext?.(host.snap?.pose),
         maxHp: stats?.vitals[1]?.max,
         stamina: stats?.vitals[3]?.current, maxStamina: stats?.vitals[3]?.max,
+        mana: stats?.vitals[5]?.current, maxMana: stats?.vitals[5]?.max,
         unspent: stats?.unspentXp, pack: controller.pack?.(), router: bot.router.status, combat,
       };
     },

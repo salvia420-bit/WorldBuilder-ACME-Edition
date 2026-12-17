@@ -192,11 +192,28 @@ export function sealedFloor(graph, pose, memory, live) {
 
 // A shop can remain physically closed despite an acknowledged use.
 // Limit recall to a repeated failure at the current exit.
-export function stranded(graph, pose, memory, doors) {
+export function stranded(graph, pose, memory, doors, live, clear) {
   if (!memory.quests.earlyExit || !isEnvCellId(pose.objCellId) ||
-      memory.recallAfter > memory.elapsed || memory.assignment || memory.pending || memory.recoveringSince != null)
+      memory.assignment || memory.pending || memory.recoveringSince != null || memory.cooldown?.recall>memory.elapsed)
     return false;
   const last = memory.blockedExit, street = memory.streetPose;
+  if (memory.recallAfter>memory.elapsed) {
+    // One field rescue failed just before death. The subsequent shop
+    // visit got ten failed exits while still waiting on that attempt.
+    // Require the respawn between the interrupted cast and this visit.
+    // Any new attempt moves the timer past the death and closes this path.
+    const died=memory.danger?.until-120000, attempted=memory.recallAfter-900000;
+    const home=memory.returnPoint;
+    if (!(memory.recallAfter===memory.rescueAfter && attempted>=0 && attempted<died && died-attempted<30000 &&
+        home?.at>=died && home.at-died<30000 && home.objCellId && !isEnvCellId(home.objCellId) &&
+        street?.at>=home.at && memory.elapsed-street.at>=120000 && last?.attempts>=3 &&
+        last.at>street.at && last.at<=memory.elapsed && memory.elapsed-last.at<=60000 &&
+        distance(pose,home)>24 && distance(pose,street)<24 && distance(pose,last)<24 &&
+        !memory.dungeons?.open && !memory.prospects?.open && !memory.magicSwap &&
+        clear && Array.isArray(live) && !live.some(p=>p.kind==="creature" &&
+          (isEnvCellId(p.objCellId) || !(distance(pose,p)>36))))) return false;
+    return memory.elapsed-(memory.metrics?.lastXpMs || 0)>=90000;
+  }
   // An indoor loop can alternate between doors and keep resetting
   // exploration progress. Bound the whole visit after failed exits.
   if (last?.attempts >= 1 && street && last.at > street.at &&

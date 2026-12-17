@@ -2916,6 +2916,26 @@ test("an alternating shop exit loop is counted per visit, with recall and quest 
     assert.equal(stranded(null,room,{ ...m, ...patch }),false);
 });
 
+test("a fatal interruption of a field rescue cannot trap the next visit inside a shop",()=>{
+  const {m}=fixture();
+  const room={...pose,objCellId:0x44220102};
+  Object.assign(m,{elapsed:1340000,recallAfter:1900000,rescueAfter:1900000,danger:{until:1139000},
+    returnPoint:{...pose,objCellId:0x44230002,at:1024000},streetPose:{...pose,at:1080000},
+    blockedExit:{...pose,at:1335000,attempts:8},metrics:{lastXpMs:990000}});
+  const check=(patch={},live=[],clear=true)=>stranded(null,room,{...m,...patch},[],live,clear);
+  assert.equal(check(),true);
+  assert.equal(check({},[],false),false);
+  assert.equal(check({},[{kind:"creature"}]),false);
+  assert.equal(check({},[{...room,kind:"creature",x:room.x+80}]),false);
+  assert.equal(check({},[{...pose,kind:"creature",x:pose.x+15}]),false);
+  assert.equal(check({},[{...pose,kind:"creature",x:pose.x+80}]),true);
+  for (const patch of [{danger:{}},{recallAfter:2200000,rescueAfter:2200000},
+      {returnPoint:{...pose,at:1024000}},{pending:{}},{assignment:{}},{dungeons:{open:{}}},
+      {cooldown:{recall:m.elapsed+10}},{blockedExit:{...m.blockedExit,attempts:2}},
+      {streetPose:{...pose,at:1260000}},{metrics:{lastXpMs:1330000}}])
+    assert.equal(check(patch),false);
+});
+
 test("one failed shop departure can exhaust both appraised exits during the same paid visit",()=>{
   const room={...pose,objCellId:0x44220102}, other=0x4422ffff;
   for (const mode of ["checked","alternate","busy","locked","open","another","older","crossing",

@@ -556,7 +556,11 @@ export function drive(c) {
           sheet.primaryTie,sheet.primaryRecall,sheet.secondaryTie,sheet.secondaryRecall,
           c.life?.conversion.training,c.life?.plan].join("/");
         if (state!==magicState || nextMagic<=c.now) {
-          emit("item-magic",{...sheet,conversion:c.life?.conversion,trainingPlan:c.life?.plan,
+          const buff=bot.buff?.status;
+          const active=h.TryGetSelfEnchantments?.()?.filter(e=>e.remainingS>0 &&
+            sheet.auras.some(a=>a.category===e.family)).map(e=>({id:e.spellId,seconds:Math.round(e.remainingS)}));
+          emit("item-magic",{...sheet,conversion:c.life?.conversion,trainingPlan:c.life?.plan,active,
+            buffs:buff && {pending:buff.pending,desired:buff.desired,blocked:buff.blocked,enabled:bot.buff.enabled},
             refs:c.research.itemMagic.refs});
           magicState=state;
           nextMagic=c.now+120000;
@@ -1532,6 +1536,8 @@ export function drive(c) {
     if (recallWait?.rescue) recallWait = null;
     if (transfer?.focus() && !combat.locked && c.goal) c.finish("superseded");
     if (!combat.locked && !walk && !c.goal) {
+      if (study?.travelling && !dungeon?.active && !lab.onMission && !transfer?.focus() &&
+          !enchant?.busy && enchant?.tick(pose,live,items,true)) return;
       if (study && !study.active && !dungeon?.active && !lab.onMission && !combat.underAttack?.()) {
         // Give the next confirmed kit priority over a new departure.
         // Only the live vendor within reach can continue this purchase.
@@ -1623,7 +1629,8 @@ export function drive(c) {
       const supplier = canSupply && supplyReturn(c,pose,items,live);
       const buyer=canSupply && !supplier && buyerReturn(c,pose,items,live);
       if (adaptive && !dungeon?.active && !combat.locked && h.RecallToLifestone &&
-          (supplier || buyer || stranded(buildings.get(region)?.graph, pose, m, doors) ||
+          (supplier || buyer || stranded(buildings.get(region)?.graph, pose, m, doors,live,
+             (h.nearbyRangeM>=48 || h.nearbyRangeM===0) && combat.underAttack?.()===false) ||
            (!trip && sealedFloor(buildings.get(region)?.graph, pose, m, live)) ||
            (refreshed() && c.now - m.lastRefresh >= 30000 && pinned()))) {
         // ACE interrupts the recall if we move during its animation.
