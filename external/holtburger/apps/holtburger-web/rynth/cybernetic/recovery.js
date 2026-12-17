@@ -85,7 +85,7 @@ export function fieldRelease(c) {
     // that target across heals, but only release during actual combat.
     const id=combat.locked, st=c.stats?.vitals?.[3];
     const origin=m.withdrawalOrigin;
-    const peer=m.withdrawing && origin?.peerAt<=now && now-origin.peerAt<=10000 &&
+    const peer=m.withdrawing && origin?.peerAt<=now && now-origin.peerAt<=(origin.crowd ? 20000:10000) &&
       origin.pose && distance(origin.pose,pose)<=12;
     if (!(eligible || watchJourney) || !id || !m.quests.earlyExit || cell<1 || cell>64 ||
         pose.cellResolved===false || m.assignment || m.recoveringSince!=null ||
@@ -118,9 +118,15 @@ export function fieldRelease(c) {
       // A kit can absorb the first burst and spend the last stamina
       // at the same time. Keep observing that lock across the heal.
       const burst=peer && elapsedMs>=6000 && chase.damage>=.5*hp.max && hp.current<=.8*hp.max;
+      // A kit refilled health in the middle of a 57 second lock. The
+      // crowd and stamina loss persisted through that heal. Check both
+      // again before yielding, including the current target's HP below.
+      const drainingGroup=peer && origin.crowd && elapsedMs>=10000 && chase.hits>=2 &&
+        chase.damage>=.15*hp.max && now-chase.hit<=6000 && st.current<=.3*st.max &&
+        drained>=.15*st.max && c.health?.load?.percent>100;
       const early=peer && origin.crowd && elapsedMs>=3000 && chase.hits>=2 &&
         chase.damage>=.15*hp.max && hp.current<=.8*hp.max && st.current<=.4*st.max &&
-        now-chase.hit<=2500;
+        now-chase.hit<=2500 || drainingGroup;
       const run=critical || burst || early ? origin:m.fatigue;
       const empty=!m.withdrawing && run && !run.dungeon && !run.surface && !run.supplier &&
         (run.early || now-run.start>=15000) && elapsedMs>=6000 &&
@@ -151,7 +157,7 @@ export function fieldRelease(c) {
           c.emit("field-release",{state:"Combat",elapsedMs,damage:chase.damage,hp:hp.current,
             stamina:st.current,level:levels[target.wcid],hits:chase.hits,crowd:crowd || undefined,
             kitless:critical || undefined, exhausted:empty || undefined, peer:burst || undefined,
-            draining:draining && crowd || undefined,pair:pair || undefined,early:early || undefined});
+            draining:drainingGroup || draining && crowd || undefined,pair:pair || undefined,early:early || undefined});
           after=now+30000;
           chase=undefined;
         }
@@ -528,7 +534,13 @@ export function fieldWithdrawal(c) {
           !c.goal?.investigation && overmatchedPair(c,pose,live))
         breakAway={pose:{...pose},at:c.now,pair:true};
     }
-    if (breakAway && (!field || m.assignment || m.dungeons?.open || c.now-breakAway.at>=20000 ||
+    // Do not relock on the next resident when an overburdened fighter
+    // is still under attack at the 20 s cutoff. Allow one extra walking
+    // interval only while in the same crowd with a depleted reserve.
+    const pinned=active && breakAway?.crowd && reserve<=.15 && c.health?.load?.percent>100 &&
+      bot.combat.underAttack?.()===true && distance(pose,breakAway.pose)<24 &&
+      new Set(fieldFoes(bot.host,pose,live).map(p=>p.guid)).size>=3;
+    if (breakAway && (!field || m.assignment || m.dungeons?.open || c.now-breakAway.at>=(pinned ? 35000:20000) ||
         distance(pose,breakAway.pose)>=48)) breakAway=undefined;
     if (field) recent.push({ hp: hp.current, at: c.now });
     const landing = !!field && (m.dungeons?.recoverUntil > c.now && hp.current < hp.max * .5 ||

@@ -479,6 +479,48 @@ test("an empty traveller can disengage for health with stamina still above the f
   }
 });
 
+test("a kit cannot cancel a crowded withdrawal at 8/151 stamina",()=>{
+  for (const mode of ["healed","recovered","busy","safe","light","thin","quiet","end","finishing"]) {
+    const {c,m,bot,host,hp,calls,events}=setup("Combat");
+    const st=c.stats.vitals[3]={max:151,current:80};
+    hp.max=103;
+    c.stats.level=18;
+    c.health={load:{percent:mode==="light"?100:111}};
+    c.research.creatureLevels={16:8,1614:15};
+    host.TryGetTargetHealthFraction=()=>mode==="finishing"?.12:.69;
+    host.CancelAttack=()=>calls.push("cancel");
+    host.StopStick=()=>calls.push("release");
+    const combat=bot.combat=new RynthCombatLoop(host,{log(){}});
+    Object.assign(combat,{locked:41,state:"ATTACK",mode:2,_engage:{target:41},_stuckTo:41,
+      underAttack:()=>mode!=="quiet" || m.elapsed<12000});
+    const release=fieldRelease(c),withdraw=fieldWithdrawal(c);
+    const live=[1614,16,16,1614].map((wcid,i)=>({...pose,kind:"creature",guid:41+i,wcid,x:pose.x+i+1}));
+    for(const [at,life,energy] of [[0,99,78],[4000,93,59],[8000,86,49],[10000,79,43],[12000,100,33]]) {
+      m.elapsed=at;hp.current=life;st.current=energy;
+      host.snap.busy=at===10000 || mode==="busy";
+      if (at===12000) {
+        if (mode==="thin")live.pop();
+        if (mode==="safe") combat.kills++;
+        if (mode==="recovered")st.current=120;
+        if (mode==="end")c.supplyAfter=c.now+1000;
+      }
+      withdraw.observe(pose,hp,true,false,live);
+      release(pose,true,live);
+    }
+    assert.ok(m.withdrawing,mode);
+    assert.deepEqual(calls,mode==="healed"?["cancel","release"]:[],mode);
+    if(mode==="healed") {
+      assert.ok(events.find(e=>e.type==="field-release").draining);
+      assert.equal(withdraw.clearing(),true);
+    }
+    m.elapsed=31000;hp.current=74;st.current=8;
+    if(mode==="thin")live.pop();
+    assert.equal(withdraw.observe(pose,hp,true,false,live),!["light","quiet","thin"].includes(mode),mode);
+    m.elapsed=46000;
+    assert.equal(withdraw.observe(pose,hp,true,false,live),false,mode);
+  }
+});
+
 test("an exhausted mixed crowd warrants a walk before kits or stamina run out",()=>{
   for (const mode of ["walk","fatigue","thin","duplicate","other","unknown","far","vendor","quest",
       "door","stamina","quiet","unread","safe","stale","fresh","single","lost","busy","heal","finishing"]) {
