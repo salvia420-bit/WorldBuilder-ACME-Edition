@@ -696,6 +696,22 @@ await check("rank placement: beforeCombatPinned > pinned Combat > beforeCombat >
   assert.deepEqual(bi.leaves, ["Idle"], "Navigate left for Idle");
 });
 
+await check("beforeBuffing defers new buffs but yields to threats, loot and casts in flight",()=>{
+  const stop=slot("Recovery","beforeBuffing",{wants:true});
+  const {st,k}=rig({slots:[stop]});
+  for (const pin of ["combatPinned","threat","lootPinned","buffPinned","corpse"]) {
+    setPins(st,{[pin]:true,buffNeeded:true});
+    k.tick();
+    assert.notEqual(k.action,"Recovery",pin);
+  }
+  setPins(st,{buffNeeded:true});
+  k.tick();
+  assert.equal(k.action,"Recovery");
+  stop.wa=false;
+  k.tick();
+  assert.equal(k.action,"Buffing");
+});
+
 await check("afterVitals: pinned first, else the first wanting slot (array order); it outranks Unwedge, never Vitals", () => {
   const a = slot("SupA", "afterVitals", { wants: true });
   const b = slot("SupB", "afterVitals", { wants: true, pinned: false });

@@ -222,6 +222,8 @@ export function drive(c) {
     m.objective = null;
   };
   c.leave = reason => {
+    if (c.goal?.kind==="recover" && c.goal.postureTrial && !c.goal.postureTrial.invalid)
+      c.goal.interruptedBy=reason;
     rest.interrupt(c.goal);
     backout = null;
     stopWalk();
@@ -486,7 +488,9 @@ export function drive(c) {
     const kitless=items.length>0 && !items.some(healingKit);
     // A settled supply rest needs a current scan before the recovery
     // check, even when no journey is active. Reuse it below.
-    const contact=m.supplyRest?.settled || study && combat.locked && hp?.current<.45*hp.max
+    const nursing=study && kitless && m.withdrawing && c.goal?.key==="recover::field" &&
+      hp?.current>=.55*hp.max;
+    const contact=m.supplyRest?.settled || nursing || study && combat.locked && hp?.current<.45*hp.max
       ? nearby(h) : undefined;
     withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless,contact);
     conserving = !!fatigue?.observe(pose,live);
@@ -1534,13 +1538,20 @@ export function drive(c) {
     if (!c.goal) choose(pose);
     if (c.goal) follow(pose);
   }
+  // A momentary buff check stands a resting pilot up, even if no spell
+  // is cast. Finish the current measured stop before starting a new buff.
+  // Threats, loot, supplies, and casts already underway still go first.
+  const resting=()=>study && c.goal?.kind==="recover" && !c.goal.lookout &&
+    (m.fatigue || m.withdrawing) && c.now>=c.goal.start &&
+    c.now-c.goal.start<(c.goal.initialStamina!=null ? 20000 : 30000) &&
+    bot.buff && !h.snap.castBusy && !m.pending && !bot.buff.status?.itemPending;
   const slot = {
     name: "Progression",
     // Yield to an active transaction. Once the quest item is secured, leave
     // the room before scanning another body or acquiring another target.
     rank: () => returning() || crossing() || transfer?.focus() || escaping() && !combat.locked ||
       m.magicSwap && !bot.buff?.status?.desired ||
-      m.exploreUntil > c.now ? "beforeCombat" : "beforeIdle",
+      m.exploreUntil > c.now ? "beforeCombat" : resting() ? "beforeBuffing" : "beforeIdle",
     enabled: () => true,
     wants: ctx => !ctx.lootPinned && !ctx.buffPinned && (!!owns() || !bot.movementClaimed()),
     tick: () => {

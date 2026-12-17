@@ -1939,3 +1939,23 @@ Keep the ordinary recall and assignment holds. Static replay on the
 123-cell map with the two observed doors matched both openings and
 qualified at the 90-second boundary. This fallback still requires
 confirmation of the actual landing.
+
+### Stay at a productive stop when preparing to buy kits
+
+The level 17 pilot recorded 18 interrupted lying inputs during
+health breaks. We observed Buffing during a rest at 11:17:19,
+although the last confirmed weapon aura preceded it by 15 minutes.
+The journal does not identify every action that stood the pilot up.
+Record the first one and let a new buff wait for the pilot's current
+20 s stamina or 30 s health break. Keep casts already underway,
+threats, supplies and loot ahead of the stop.
+
+At 11:18:42 the pilot left a quiet site with 54/97 HP after gaining
+three points. Nine seconds later it began looking for a supply rest.
+The new stop lasted half a second. It resumed hunting without kits
+and died at 11:21:36. A qualifying recovery can now continue into
+the supply rest at the same site after 15 seconds of rest and a
+gain of at least two HP. Require a fresh clear scan, no recent loss
+and the ordinary measured rate and supply evidence. Movement, damage,
+an approaching creature, a restored bar or the deadline ends the
+opportunity. Preserve the 15-minute retry interval.

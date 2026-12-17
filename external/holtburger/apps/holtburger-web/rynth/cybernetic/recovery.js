@@ -515,9 +515,17 @@ export function fieldWithdrawal(c) {
           !Array.isArray(live) || live.some(p=>p.kind==="creature" && !(distance(pose,p)>48)))))
       delete m.supplyRest;
     else if (stop) stop.hp=hp.current;
-    if (!m.supplyRest && field && !active && noKits && c.research?.vitals?.healthRest &&
+    // At the end of withdrawal, avoid walking away from a productive
+    // stop only to start searching for another a few seconds later.
+    // The same supply criteria and deadline apply at this exact spot.
+    const nursing=active && field && noKits && !stop && hp.current>=.55*hp.max &&
+      c.goal?.key===key && c.now-c.goal.start>=15000 && c.now-c.goal.start<=31000 &&
+      hp.current>=c.goal.initialHp+2 && !recent.some(r=>r.hp>hp.current) && distance(pose,c.goal)<=2 &&
+      (bot.host?.nearbyRangeM>=48 || bot.host?.nearbyRangeM===0) &&
+      Array.isArray(live) && !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48));
+    if (!m.supplyRest && field && (nursing || !active && !c.goal) && noKits && c.research?.vitals?.healthRest &&
         !m.assignment && !m.pending && !m.fatigue && !m.dungeons?.open && !m.prospects?.open &&
-        !c.goal && !bot.combat.locked && bot.combat.underAttack?.()===false &&
+        !bot.combat.locked && bot.combat.underAttack?.()===false &&
         !(m.supplyRestAfter>c.now || m.danger?.until>c.now || m.cooldown[key]>c.now) &&
         c.stats.level>=10 && hp.current>=.45*hp.max && hp.current<.78*hp.max &&
         study?.lying?.n>=2 && study.lying.rate>0 && hp.current+4*study.lying.rate>=.78*hp.max &&
@@ -526,7 +534,9 @@ export function fieldWithdrawal(c) {
         encounterReview(c)?.low) {
       m.supplyRestAfter=c.now+900000;
       m.supplyRest={until:c.now+150000};
-      c.emit("supply-rest",{hp:hp.current,target:Math.ceil(.81*hp.max),rate:study.lying.rate});
+      if (nursing) m.supplyRest.settled={objCellId:pose.objCellId,x:pose.x,y:pose.y,z:pose.z,hp:hp.current};
+      c.emit("supply-rest",{hp:hp.current,target:Math.ceil(.81*hp.max),rate:study.lying.rate,
+        continuing:nursing || undefined});
     }
     const retreat = !!field && (!!breakAway || !!m.supplyRest || landing || depleted || loadedRetreat || spent ||
       (active ? hp.current < hp.max * (nursingUntil>c.now ? .55:.35) : hp.current <= hp.max * .20 || falling));
@@ -1007,6 +1017,7 @@ export function fieldRest(c) {
       const change = staminaFraction(c.stats) != null ? c.stats.vitals[3].current - goal.initialStamina : undefined;
       c.memory.lastBreak = staminaBreak({ at:c.now, outcome, change, elapsedMs:c.now-goal.start });
       c.emit("stamina-rest", { outcome, elapsedMs: c.now - goal.start, change, postureHold:goal.postureHold,
+        interruptedBy:goal.interruptedBy,
         lookout:goal.lookout, distant:goal.distant,retry:retry || undefined,
         ...posture.finish(goal,outcome,change) });
       return;
@@ -1032,6 +1043,7 @@ export function fieldRest(c) {
       c.emit("supply-rest-settled",{hp:lastHp,change,left,target:Math.ceil(.81*hp.max)});
     }
     c.emit("rest-result", { outcome, elapsedMs: c.now - goal.start, change, postureHold:goal.postureHold,
+      interruptedBy:goal.interruptedBy,
       ...posture.finish(goal, outcome, change) });
   }
   return { observe, option, settle, tick, finish, interrupt: posture.interrupt };

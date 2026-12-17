@@ -35,7 +35,7 @@
 //   Vitals > [afterVitals: pinned, else wanting] > Unwedge > [afterUnwedge:
 //   pinned] > [beforeCombatPinned] > pinned Combat > (boostLoot: loot/corpse
 //   unless under attack) > [beforeCombat] > threat Combat > lootPinned >
-//   buffPinned > corpse > buffNeeded > [beforeIdle] > Idle (+ idle hooks),
+//   buffPinned > corpse > [beforeBuffing] > buffNeeded > [beforeIdle] > Idle (+ idle hooks),
 // so an empty shell (no slot enabled, boostLoot false) picks exactly what the
 // literal ladder picks (rynth_vt_kernel_aux.test.mjs, T-K1/T-K2). A slot whose
 // enabled() is false is invisible; no slot or hook runs while the kernel is
@@ -45,7 +45,7 @@
 
 // Action names the kernel owns; an aux slot may not shadow one.
 const KERNEL_ACTIONS = new Set(["Idle", "Combat", "Loot", "Buffing", "Vitals", "Unwedge", "Stopped"]);
-const AUX_RANKS = new Set(["afterVitals", "afterUnwedge", "beforeCombatPinned", "beforeCombat", "beforeIdle"]);
+const AUX_RANKS = new Set(["afterVitals", "afterUnwedge", "beforeCombatPinned", "beforeCombat", "beforeBuffing", "beforeIdle"]);
 const AUX_WARN_MS = 10_000; // one log line per slot+method per 10 s
 
 export class RynthBotKernel {
@@ -326,6 +326,8 @@ export class RynthBotKernel {
     if (ctx.lootPinned) return "Loot";
     if (ctx.buffPinned) return "Buffing";
     if (ctx.corpse) return "Loot";
+    s = this._auxPick(live, "beforeBuffing", ctx);
+    if (s) return s;
     if (ctx.buffNeeded) return "Buffing";
     s = this._auxPick(live, "beforeIdle", ctx);
     if (s) return s;

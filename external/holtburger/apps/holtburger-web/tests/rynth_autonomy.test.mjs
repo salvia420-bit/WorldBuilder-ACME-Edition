@@ -2786,6 +2786,39 @@ test("retreat avoids a recently passed group only among similarly safe paths", (
   assert.equal(retreatOptions([a,supply,b],pose,[],m)[0],supply);
 });
 
+test("a depleted pilot finishing a withdrawal can start the supply rest without leaving the safe spot",()=>{
+  for (const mode of ["stay","no-scan","enemy","short","dry","slow","moving","unknown","attack",
+    "trade","no-quote","no-town","kit","busy","cooldown","no-gap","arriving","damage","recovered"]) {
+    const {c,m,events}=rangeFixture();
+    const hp=c.stats.vitals[1]={current:54,max:97};
+    c.stats.level=17;
+    c.bot={host:{nearbyRangeM:mode==="short"?35:60},combat:{underAttack:()=>mode==="attack"}};
+    c.research={vitals:{healthRest:{}},creatureLevels:{8:mode==="no-gap"?16:8,44:15},
+      dungeons:{network:{towns:mode==="no-town"?[]:[{shops:[{}]}]}}};
+    c.goal={...pose,kind:"recover",key:"recover::field",initialHp:mode==="dry"?53:51,
+      start:c.now-(mode==="unknown"?6000:26000)};
+    m.withdrawing=true;
+    m.healthRestStudy={lying:{n:7,rate:mode==="slow"?2:6.35}};
+    m.markets={vendor:{blocked:1,failedAt:c.now-300000,quote:{kitCost:mode==="no-quote"?0:14}}};
+    if (mode==="cooldown") m.supplyRestAfter=c.now+1000;
+    if (mode==="trade") m.pending={};
+    if (mode==="busy") m.assignment={};
+    if (mode==="moving") c.goal.x+=3;
+    const w=fieldWithdrawal(c),enemy={...pose,kind:"creature",x:pose.x+40};
+    w.observe(pose,hp,true,mode!=="kit",mode==="no-scan"?undefined:mode==="enemy"?[enemy]:[]);
+    const start=["stay","arriving","damage","recovered"].includes(mode);
+    assert.equal(!!m.supplyRest?.settled,start,mode);
+    if (!start) continue;
+    assert.equal(m.supplyRest.until,c.now+150000);
+    assert.equal(events.find(e=>e.type==="supply-rest").continuing,true);
+    m.elapsed+=1000;
+    if (mode==="damage") hp.current--;
+    if (mode==="recovered") hp.current=79;
+    w.observe(pose,hp,true,true,mode==="arriving"?[enemy]:[]);
+    assert.equal(!!m.supplyRest,mode==="stay",mode);
+  }
+});
+
 test("a late productive supply rest can continue once at the same quiet spot",()=>{
   for (const mode of ["quiet","low","early","slow","short","kit","past","no-history",
       "hit","drift","new","unknown","trade","danger","restored","empty","range","repeat"]) {

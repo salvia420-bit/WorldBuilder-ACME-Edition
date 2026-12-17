@@ -221,6 +221,35 @@ test("settled field recovery receives the live scan before a new journey",()=>{
   c.detach();
 });
 
+test("only the current short rest defers new buffs, with the actual interrupt recorded",()=>{
+  const {c,m,bot,host}=setup("Progression");
+  drive(c);
+  const slot=bot.kernel.aux.slots.find(s=>s.name==="Progression");
+  bot.buff={status:{itemPending:0}};
+  m.withdrawing=true;
+  c.goal={kind:"recover",key:"recover::field",start:0,initialHp:36,postureTrial:{choice:"lying"}};
+  m.elapsed=25000;
+  assert.equal(slot.rank(),"beforeBuffing");
+  bot.buff.status.itemPending=35;
+  assert.equal(slot.rank(),"beforeIdle");
+  bot.buff.status.itemPending=0;
+  host.snap.castBusy=true;
+  assert.equal(slot.rank(),"beforeIdle");
+  host.snap.castBusy=false;
+  m.elapsed=30000;
+  assert.equal(slot.rank(),"beforeIdle");
+  m.withdrawing=false;
+  m.fatigue={start:0};
+  c.goal.initialStamina=18;
+  m.elapsed=19000;
+  assert.equal(slot.rank(),"beforeBuffing");
+  m.elapsed=20000;
+  assert.equal(slot.rank(),"beforeIdle");
+  slot.onLeave("Combat");
+  assert.equal(c.goal.interruptedBy,"Combat");
+  c.detach();
+});
+
 test("a stalled corpse opening yields under fire while fatigue reserves kits for emergency healing",()=>{
   const {c,m,loot,hp,events,calls,supplies}=setup("Loot");
   drive(c);
