@@ -1383,3 +1383,10 @@ changes were introduced and the last window predates the guard fix.
   07:53:23, walked 400 m and paid 17 pyreals for 20 charges at
   07:54:43. A second purchase brought it to 40 charges. Its HP
   remained at 119. No hunting limit changed.
+* At 07:53:07 the Town Network arrival event preceded a blocked
+  approach outcome in the very same tick. The next observation
+  confirmed the expected hall. Of 12 blocked portal walks over the
+  prior eight hours, six had a recorded arrival phase within four
+  seconds. Allow up to three seconds after the teleport signal for
+  the live pose to settle before resuming the approach. The signal
+  alone never proves a successful trip.

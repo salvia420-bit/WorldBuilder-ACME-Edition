@@ -1110,8 +1110,19 @@ test("two independently observed Town Network transfers can start a surface jour
     assert.equal(m.dungeons.open.outdoor.supplier,key);
     assert.equal(m.resupply,undefined);
     c.bot.host.TryGetObjectIntProperty=(guid,prop)=>prop===86 ? 1 : 275;
+    const walk={kind:"portal",dungeon:7};
+    assert.equal(d.awaitingLanding(walk),false);
     d.arrival(hall.objCellId);
+    assert.equal(d.awaitingLanding(walk),true);
+    assert.equal(d.awaitingLanding({...walk,kind:"scout"}),false);
+    assert.equal(d.awaitingLanding({...walk,dungeon:8}),false);
+    if(mode==="interrupted") {
+      m.elapsed+=3000;
+      assert.equal(d.awaitingLanding(walk),false);
+    }
+    assert.equal(m.dungeons.open.phase,"approach");
     d.observe(hall,[],[gate]);
+    assert.equal(d.awaitingLanding(walk),false);
     if (mode==="interrupted") c.stats.vitals[1].current=60;
     m.elapsed+=30000;
     d.arrival(landing.objCellId);

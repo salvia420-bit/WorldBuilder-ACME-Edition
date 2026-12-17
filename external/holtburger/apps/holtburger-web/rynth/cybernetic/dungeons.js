@@ -649,7 +649,7 @@ export function dungeonStudy(c,field) {
     entrances:[town.landing],refs:network.refs};
   let run = state.open, site = run && (run.town
     ? townSite(network?.towns.find(t=>t.gate.wcid===run.town)) : sites.find(s => s.lb === run.lb));
-  let check = 0, review = 0, probe, floor, stopped;
+  let check = 0, review = 0, probe, floor, stopped, arrivalAt;
   const examinedExits=new Set();
 
   // A difficult return can require minutes of recovery. Don't make a
@@ -1479,7 +1479,19 @@ export function dungeonStudy(c,field) {
       return !!run && probe?.checked && allowed(state.bounds[run.gate.wcid],c.stats.level) &&
         live.some(p => p.kind === "portal" && p.guid === probe.guid && same(p,run.gate));
     },
-    arrival(cell) { if (run && cell) run.signal = cell; },
+    arrival(cell) {
+      if (run && cell) {
+        run.signal=cell;
+        arrivalAt=c.now;
+      }
+    },
+    // A collision can end the router's walk in the middle of a tick.
+    // Let the next observation compare the actual landing and signal
+    // before treating the parked router as evidence of a blocked path.
+    awaitingLanding(g) {
+      return !!(run?.signal && g.kind==="portal" && g.dungeon===run.lb &&
+        arrivalAt>=run.at && c.now>=arrivalAt && c.now-arrivalAt<3000);
+    },
     outcome(g, reason, pose) {
       if (run?.phase==="inside" && g.dungeon===run.lb && pose && ["blocked","timeout"].includes(reason)) {
         if (!run.stall || distance(run.stall.pose,pose)>1)

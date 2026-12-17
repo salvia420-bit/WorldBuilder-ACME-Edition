@@ -820,6 +820,7 @@ export function drive(c) {
   function follow(pose) {
     const goal = c.goal;
     if (goal.kind === "recover") return rest.tick(goal);
+    if (dungeon?.awaitingLanding(goal)) return;
     const d = distanceToGoal(pose, goal);
     if (goal.kind==="portal" && goal.dungeon && !goal.surface && d<=26 && dungeon.admitted(live) &&
         enchant?.tiePortal(pose,live,items,goal)) {
