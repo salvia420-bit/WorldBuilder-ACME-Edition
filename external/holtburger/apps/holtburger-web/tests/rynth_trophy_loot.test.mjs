@@ -43,6 +43,26 @@ function world(t) {
   return Object.assign(w, { host, loop, tick(ms = 100) { now += ms; loop.tick(); } });
 }
 
+test("an incidental trophy never starts a walk or follows a changed victim", t => {
+  const w=world(t);
+  w.loop.trophy.victim=victim;
+  w.host.s={sweepSphereAgainstCellMesh:()=>null};
+  w.pos.x=4.7;
+  w.tick();
+  assert.deepEqual(w.walks,[]);
+  w.pos.x=2;
+  w.loop.trophy.victim=victim+1;
+  w.tick();
+  assert.deepEqual(w.opens,[]);
+  w.loop.trophy.victim=victim;
+  w.tick();
+  assert.deepEqual(w.opens,[corpse]);
+  w.loop.trophy.victim=victim+1;
+  w.tick(500);w.tick(500);
+  assert.deepEqual(w.sent,[]);
+  assert.deepEqual(w.walks,[]);
+});
+
 test("exact normalized corpse name, then positive personal ownership, before opening", t => {
   const w = world(t);
   w.ids.unshift(other);

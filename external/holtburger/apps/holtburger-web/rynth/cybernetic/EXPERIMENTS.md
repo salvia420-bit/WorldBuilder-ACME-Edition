@@ -1444,3 +1444,11 @@ changes were introduced and the last window predates the guard fix.
   slope. Apply the existing burst withdrawal on the approach only with
   a fresh scan of the locked peer, another peer and a third contact.
   Preserve the independent combat release and clearance checks.
+* The Abandoned Tumerok Site was entered at 08:22 while recovering
+  from a death. The first five receipts were WCID 11480, even though
+  the similarly named pincer source is WCID 11727. On ordinary dungeon
+  visits, remember the exact observed kill for up to 15 seconds in
+  the same room. Require a reachable personal corpse, no conflicting
+  victim and a positive identity on the recovered item. This cannot
+  add a walk, change the room ranking or extend the dungeon visit.
+  Log incidental pickups separately from deliberately planned hunts.

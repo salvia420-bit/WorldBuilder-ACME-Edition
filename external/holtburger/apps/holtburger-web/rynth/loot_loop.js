@@ -893,6 +893,7 @@ export class RynthLootLoop {
   _trophySource(g, t) {
     const h = this.host;
     const victim = h.TryGetObjectInstanceIdProperty?.(g, 18);
+    if (t.victim && victim && t.victim !== victim) return false;
     const source = victim && h.TryGetObjectWcid(victim);
     if (source) return source === t.source;
     const normalize = s => (s || "").trim().replace(/\s+/g, " ").toLowerCase();
@@ -942,11 +943,12 @@ export class RynthLootLoop {
   _trophyActive(now) {
     const t = this._trophyVisit, h = this.host, g = this.corpse;
     if (!this.trophy || this.deferNewCorpses || this.reservePickup || this._packFull() ||
-        ["source", "creature", "wcid", "name", "only"].some(k => this.trophy[k] !== t[k])) return false;
+        ["source", "creature", "wcid", "name", "only", "victim"].some(k => this.trophy[k] !== t[k])) return false;
     const me = h.TryGetPlayerPose(), pos = h.TryGetObjectPosition(g);
     if (!me || !pos || h.TryGetObjectWcid(g) !== CORPSE_WCID || !this._trophySource(g, t)) return false;
     const d = horizontalDistance(me, pos);
-    return d != null && (this.state === "APPROACH" || d <= this._reachM()) &&
+    return d != null && (!t.victim || d <= Math.min(REACH_M, this._reachM())) &&
+      (this.state === "APPROACH" || d <= this._reachM()) &&
       this._trophyNear(me, pos, d) && this._personalKill(g, this._vtOpts(), now);
   }
 
@@ -969,7 +971,7 @@ export class RynthLootLoop {
         typeof trophy.name !== "string" || !trophy.name || typeof trophy.creature !== "string" || !trophy.creature)) return null;
     const now = Date.now();
     const normal = Number.isFinite(this.corpseRangeM) ? this.corpseRangeM : 30;
-    const maxD = this.reservePickup ? Math.min(normal, this._reachM(), REACH_M) : normal;
+    const maxD = this.reservePickup || trophy?.victim ? Math.min(normal, this._reachM(), REACH_M) : normal;
     let best = null;
     // Refusal memory is pruned on every call, as before; the layer's corpse
     // book once a second, through one reused Set (the kernel asks every tick).

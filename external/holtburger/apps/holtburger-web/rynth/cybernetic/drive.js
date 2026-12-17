@@ -10,7 +10,7 @@ import { distance, distanceToGoal, goals, shortScout, tile, route, hallBypass, s
 import { record, progress } from "./memory.js";
 import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, reserveSlots, roomForKit, shopOrder, surplus, tradeRoom } from "./economy.js";
 import { transactions } from "./actions.js";
-import { canDeliver, expectedNote, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
+import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
 import { trace } from "./trail.js";
 import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
@@ -492,6 +492,8 @@ export function drive(c) {
       rescue=trapped(pose,free,kitless,live) || (free && elevatedStall(c,pose,live));
     }
     study?.observe(pose,live);
+    if (study && combat.lastKillGuid && combat.lastKillGuid!==lastTaskKill)
+      observeTrophyKill(c,pose,live,items,combat.lastKillGuid);
     checkLoot(pose);
     // Item GUIDs can eventually be reused by the server. Forget a removed
     // item before considering any new copy for resale.

@@ -54,10 +54,41 @@ function pursuit(c,pose) {
   if (t?.lb===run.lb && !(c.memory.trophies?.[t.wcid]?.until>c.now)) return t;
 }
 
+// An ordinary trip may already have killed the exact source. Keep a
+// short-lived observation of this kill only. It cannot create a room
+// goal, change the decision to leave or survive a new visit or login.
+export function observeTrophyKill(c,pose,live,items,guid) {
+  delete c.trophyDrop;
+  const run=c.memory.dungeons?.open;
+  if (!guid || run?.phase!=="inside" || run.trophy || run.collected || !(run.entry<=c.now) ||
+      !isEnvCellId(pose?.objCellId) || pose.objCellId>>>16!==run.lb) return;
+  const victim=live.find(p=>p.kind==="creature" && p.guid===guid && p.objCellId===pose.objCellId);
+  if (!victim || !(distance(pose,victim)<=5 && Math.abs(victim.z-pose.z)<=.6)) return;
+  const t=c.research?.trophies?.find(t=>t.lb===run.lb && t.source===victim.wcid && t.creature===victim.name);
+  if (!t || c.memory.trophies?.[t.wcid]?.until>c.now || items.some(i=>i.wcid===t.wcid) ||
+      !c.research.dungeons?.network?.towns.some(p=>p.name===t.town && p.gate.wcid===t.gate)) return;
+  c.trophyDrop={run,cell:pose.objCellId,victim:guid,wcid:t.wcid,at:c.now};
+}
+
+function incidental(c,pose) {
+  const drop=c.trophyDrop, run=c.memory.dungeons?.open;
+  if (drop && run===drop.run && run.phase==="inside" && !run.trophy && !run.collected &&
+      drop.cell===pose?.objCellId && c.now>=drop.at && c.now-drop.at<=15000 &&
+      !(c.memory.trophies?.[drop.wcid]?.until>c.now)) return guide(c,drop.wcid);
+}
+
 export function trophyLoot(c,pose,items) {
-  const t=pursuit(c,pose);
+  const planned=pursuit(c,pose), t=planned || incidental(c,pose);
   if (!t || items.some(i=>i.wcid===t.wcid)) return;
   const pack=c.pack();
+  if (!planned) {
+    const hp=c.stats.vitals[1], st=c.stats.vitals[3];
+    if (c.bot.combat.locked || c.bot.combat.underAttack?.()!==false || c.memory.pending ||
+        !(hp?.current>=.8*hp.max && st?.current>=.35*st.max && pack?.free>=t.rewards+1)) return;
+    if (pack.mainFree>=2 && pack.burdenPercent<150)
+      return {source:t.source,creature:t.creature,wcid:t.wcid,name:t.name,only:true,victim:c.trophyDrop.victim};
+    return;
+  }
   if (pack?.free>=3 && pack.mainFree>=2 && pack.burdenPercent<155)
     return {source:t.source,creature:t.creature,wcid:t.wcid,name:t.name,only:true};
 }
@@ -81,12 +112,12 @@ export function trophyChoices(c,pose,choices,graph) {
 }
 
 export function recordTrophy(c,pose,item) {
-  const t=pursuit(c,pose), m=c.memory;
+  const planned=pursuit(c,pose), t=planned || incidental(c,pose), m=c.memory;
   if (!t || m.loot?.[item.guid]!==t.wcid || !matches(item,t)) return;
   (m.trophies??={})[t.wcid]={item:item.guid,at:c.now,lb:t.lb,until:c.now+t.cooldownMs};
   m.dungeons.open.collected=t.wcid;
   c.emit("trophy-pickup",{lb:t.lb,wcid:t.wcid,source:t.source,name:t.name,
-    town:t.town,recipient:t.npc.wcid,listedXp:t.xp,refs:t.refs});
+    town:t.town,recipient:t.npc.wcid,listedXp:t.xp,incidental:!planned || undefined,refs:t.refs});
   return true;
 }
 

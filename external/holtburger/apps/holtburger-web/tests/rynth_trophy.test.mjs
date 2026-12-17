@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
 import { canDeliver, delivery, expectedNote, focusNote, recordTrophy, trophyChoices, trophyFor, trophyGoal,
-  trophyLoot } from "../rynth/cybernetic/trophies.js";
+  observeTrophyKill, trophyLoot } from "../rynth/cybernetic/trophies.js";
 import { trophyTown } from "../rynth/cybernetic/dungeons.js";
 import { movingErrand } from "../rynth/cybernetic/resupply.js";
 import { roomPressure } from "../rynth/cybernetic/rooms.js";
@@ -93,6 +93,48 @@ test("a tired approach counts live peers behind a pair without counting those on
   assert.equal(pressure.around(id),3);
   assert.equal(roomPressure(graph,live,site,30,new Set([edgeKey(id+2,id+3)]),true).around(id),2);
   assert.equal(roomPressure(graph,live,site,30,null,false).around(id),2);
+});
+
+test("an ordinary visit can claim the actual nearby source without changing rooms or extending the hunt",()=>{
+  for (const mode of ["pickup","other","namesake","different","door","floor","far","held","recent","no-route",
+      "crowded","pending","damaged","tired","load","space","new","expired","departing","moved","again"]) {
+    const {c,m,pack,events}=lab();
+    const run=m.dungeons.open;
+    delete run.trophy;
+    c.health={vitae:{multiplier:.95}};
+    c.bot.combat.underAttack=()=>mode==="crowded";
+    const victim={...point,kind:"creature",guid:44,wcid:11726,name:"Olthoi Gardener"};
+    if(mode==="namesake")victim.wcid=11479;
+    if(mode==="different")victim.name+=" Hatchling";
+    if(mode==="door")victim.objCellId++;
+    if(mode==="floor")victim.z+=1;
+    if(mode==="far")victim.x+=6;
+    if(mode==="recent")m.trophies={10844:{until:c.now+1000}};
+    if(mode==="no-route")c.research.dungeons.network.towns=[];
+    observeTrophyKill(c,point,[victim],mode==="held"?items:[],mode==="other"?45:44);
+    if(mode==="pending")m.pending={kind:"recall"};
+    if(mode==="damaged")c.stats.vitals[1].current=89;
+    if(mode==="tired")c.stats.vitals[3].current=12;
+    if(mode==="load")pack.burdenPercent=150;
+    if(mode==="space")pack.free=4;
+    if(mode==="new")m.dungeons.open={...run};
+    if(mode==="expired")c.now+=15001;
+    if(mode==="departing")run.phase="return";
+    if(mode==="again")observeTrophyKill(c,point,[victim],[],45);
+    const here=mode==="moved"?{...point,objCellId:point.objCellId+1}:point;
+    const offer=trophyLoot(c,here,[]);
+    assert.equal(offer?.victim,mode==="pickup"?44:undefined,mode);
+    assert.equal(run.trophy,undefined);
+    assert.deepEqual(trophyChoices(c,here,[],new Map([[point.objCellId,{}]])),[]);
+    if(!offer)continue;
+    assert.ok(offer.only);
+    assert.ok(!recordTrophy(c,point,{...item,guid:99}));
+    assert.ok(recordTrophy(c,point,item));
+    assert.equal(events.at(-1).incidental,true);
+    assert.equal(run.collected,10844);
+    assert.equal(delivery(c,items).item,item.guid);
+    assert.ok(!recordTrophy(c,point,item));
+  }
 });
 
 test("a pickup must be personal, exact, in the active dungeon and tracked once",()=>{
