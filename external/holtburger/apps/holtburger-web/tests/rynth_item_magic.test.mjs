@@ -574,6 +574,26 @@ test("weakly supplied characters avoid distant magic errands and retry a surveye
   assert.equal(select(),undefined);
 });
 
+test("a clear distant respawn allows a fresh weapon buff while the fatal area remains avoided",()=>{
+  for (const mode of ["clear","close","missing","stale","route","injury","short","near","stamina","health","interior","busy"]) {
+    const {c,m,buffs,items,orders,pose,host}=ready();
+    m.danger={pose:{...pose,objCellId:mode==="close"?0x12350001:0x123a0001},until:c.now+109000};
+    if (mode!=="missing") m.returnPoint={...pose,at:c.now-(mode==="stale"?12000:1000)};
+    if (mode==="interior") m.danger.pose.objCellId=0x123a0101;
+    if (mode==="injury") m.injury={at:c.now-500};
+    if (mode==="short") host.nearbyRangeM=48;
+    if (mode==="stamina") c.stats.vitals[3].current=69;
+    if (mode==="health") c.stats.vitals[1].current=101;
+    if (mode==="busy") m.pending={};
+    c.kitUses=20;
+    const live=mode==="near"?[{...pose,kind:"creature",x:pose.x+48}]:[];
+    const here=mode==="route"?{...pose,x:pose.x+13}:pose;
+    assert.equal(buffs.tick(here,live,items),mode==="clear",mode);
+    assert.equal(orders.length,mode==="clear"?1:0,mode);
+    assert.ok(m.danger.until>c.now);
+  }
+});
+
 test("the campaign uses RynthSuite only during a quiet weapon swap and waits for the live enchantment",async()=>{
   for (const result of ["active","danger","refusal","reconnect"]) {
     const {c,m,buffs,main,items,casts,orders,pose,registry,events,tx}=ready();

@@ -41,13 +41,22 @@ export function weaponMagic(c,tx) {
   // strength of a saved job. Only the previous equipment survives it.
   function quiet(pose,live) {
     const hp=c.stats.vitals[1],st=c.stats.vitals[3];
-    const radius=c.kitUses>=6 && hp.current>=.95*hp.max ? 36:60;
+    // A death can strip auras. The old group's two-minute avoidance
+    // interval can last until the next hunt. At a confirmed distant
+    // respawn use the stricter scan and refresh before walking away.
+    const loss=m.danger,home=m.returnPoint,waiting=loss?.until>c.now;
+    if (waiting && !(loss.pose?.objCellId && home?.objCellId && pose?.objCellId &&
+        !isEnvCellId(home.objCellId) && !isEnvCellId(loss.pose.objCellId) &&
+        home.at>=loss.until-120000 && home.at<=c.now && c.now-home.at<=30000 &&
+        distance(home,loss.pose)>=720 && distance(pose,home)<=12 && !(m.injury?.at>home.at) &&
+        hp.current>=.95*hp.max && st.current>=.65*st.max)) return false;
+    const radius=!waiting && c.kitUses>=6 && hp.current>=.95*hp.max ? 36:60;
     return m.quests.earlyExit && !m.withdrawing && !m.fatigue && !m.assignment && !m.pending &&
-      m.recoveringSince==null && !m.dungeons?.open && !m.prospects?.open && !(m.danger?.until>c.now) &&
+      m.recoveringSince==null && !m.dungeons?.open && !m.prospects?.open &&
       hp.current>=.85*hp.max && st.current>=.5*st.max && !bot.combat.locked &&
       bot.combat.underAttack?.()===false && !supplyBusy(c) && pose?.objCellId && !isEnvCellId(pose.objCellId) &&
       (h.nearbyRangeM>=radius || h.nearbyRangeM===0) && Array.isArray(live) &&
-      !live.some(p=>p.kind==="creature" && distance(pose,p)<radius);
+      !live.some(p=>p.kind==="creature" && !(distance(pose,p)>=radius));
   }
   function release(reason,landed) {
     if (!job) return;
