@@ -444,6 +444,66 @@ test("a rotated three-metre staircase reaches the archmage's floor and returns a
   }
 });
 
+test("the mirrored quarter turns in Yaraq follow measured steps in both directions and keep actual doors",()=>{
+  const foot=0x7d64015d,first=foot+1,bend=foot+2,rise=0x7d640157,top=rise+1;
+  for (const sign of [1,-1]) {
+    const rotate=sign===-1;
+    const point=(x,y,z)=>({x:24150+(rotate?-y:sign*x),y:19303+(rotate?sign*x:y),z:16+z});
+    const model={did:sign>0?0x02000340:0x02000341,...point(0,0,0),qx:0,qy:0,
+      qw:rotate?Math.SQRT1_2:1,qz:rotate?Math.SQRT1_2:0,
+      aabbLocal:sign>0?[-1,-1,0,2.6875,3.5,3.6]:[-2.6875,-1,0,1,3.5,3.6]};
+    const graph=new Map([foot,first,bend,rise,top].map(id=>{
+      const pos=point(id===foot?2:0,id===top?3.63:id===rise?2.25:0,id===top?3.2:0);
+      return [id,{pos,neighbors:[],doors:[],exits:[],floorZMin:pos.z,floorZMax:pos.z}];
+    }));
+    const connect=(a,b,x,y,z,nx,ny)=>{
+      const at=point(x,y,z);
+      for(const [id,other,dir] of [[a,b,1],[b,a,-1]]) {
+        const n=graph.get(id);
+        n.neighbors.push(other);
+        n.doors.push({at:{...at},bottom:at.z,height:z?2.8:4,other,
+          normal:{x:dir*(rotate?-ny:sign*nx),y:dir*(rotate?sign*nx:ny),z:0}});
+      }
+    };
+    connect(first,foot,1,0,0,1,0);
+    connect(first,bend,0,0,0,-Math.SQRT1_2,Math.SQRT1_2);
+    connect(bend,rise,0,1,0,0,1);
+    connect(rise,top,0,3.5,3.2,0,1);
+    const local=id=>({objCellId:id,kind:"shop",x:graph.get(id).pos.x-24000,
+      y:graph.get(id).pos.y-19200,z:graph.get(id).pos.z});
+    const a=local(foot),b=local(top);
+    assert.equal(route(graph,a,b),null);
+    const parts=[[first,[model]]];
+    for(const edit of [
+      (g,p)=>p.did++, (g,p)=>p.aabbLocal[4]+=.25,(g,p)=>p.qx=.1,
+      (g,p)=>p.x-=.25, g=>g.get(bend).exits.push(1),g=>g.get(rise).neighbors.push(2),
+      g=>g.get(foot).neighbors.pop(),g=>g.get(top).doors.pop(),
+      g=>g.get(first).doors[1].normal.y=0,g=>g.get(rise).doors[0].at.y+=.5,
+      g=>g.get(bend).doors.push(g.get(bend).doors[0]),
+      g=>g.get(rise).floorZMin=undefined,g=>g.get(foot).floorZMax+=1,
+      g=>g.get(top).floorZMax+=.5,g=>g.get(rise).doors[1].height=1
+    ]) {
+      const copy=structuredClone(graph),part=structuredClone(model);
+      edit(copy,part);
+      const before=structuredClone(copy);
+      assert.equal(attachStairs(copy,[[first,[part]]]),0,String(edit));
+      assert.deepEqual(copy,before);
+    }
+    assert.equal(attachStairs(graph,parts),1);
+    assert.equal(attachStairs(graph,parts),0);
+    const up=route(graph,a,b).filter(l=>l.stair);
+    assert.deepEqual(up.map(l=>l.lb),[foot,foot,first,bend,bend,rise,rise,top]);
+    assert.deepEqual(up.map(l=>+l.z.toFixed(1)),[16,16.8,17.2,17.2,17.2,18,18.8,19.2]);
+    assert.deepEqual(route(graph,b,a).filter(l=>l.stair),up.reverse());
+    assert.equal(route(graph,a,b,new Set([edgeKey(bend,rise)])),null);
+    const door={mode:"closed",cost:5};
+    graph.get(bend).doors[1].passage=door;
+    const path=route(graph,a,b);
+    assert.equal(path.filter(l=>l.stair).length,6);
+    assert.equal(path.filter(l=>l.doorway && l.passage===door).length,2);
+  }
+});
+
 test("narrow stair guidance compensates for the mover's margin and verifies height on completion",()=>{
   const low=0x32d90119,high=0x32d90117;
   const pose={objCellId:low,x:159.322,y:124.918,z:52};

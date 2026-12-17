@@ -12,7 +12,13 @@ const bounds=[-1.5,-1,-.8,1.25,1,1.19];
 // treads start at y=-1.17 and reach a flat landing at y=1.65.
 const singleModel=0x020001b4;
 const singleBounds=[-.8,-1.75,0,1.15,3.451,3.005];
-const close=(x,y,t=.05)=>Math.abs(x-y)<=t;
+// The two mirrored flights in the Yaraq scrivener's building turn
+// on a 1.2 m platform. Their last five risers run along local +Y.
+const turns=new Map([
+  [0x02000340,[-1,-1,0,2.6875,3.5,3.6]],
+  [0x02000341,[-2.6875,-1,0,1,3.5,3.6]]
+]);
+const close=(x,y,t=.05)=>Number.isFinite(x) && Number.isFinite(y) && Math.abs(x-y)<=t;
 function flight(p,model,shape) {
   if (p.did!==model || ![p.x,p.y,p.z,p.qx,p.qy,p.qz,p.qw].every(Number.isFinite) ||
       Math.abs(p.qx)>.001 || Math.abs(p.qy)>.001 || !close(p.qw*p.qw+p.qz*p.qz,1,.001)) return;
@@ -102,11 +108,52 @@ function singleFlight(graph,id,a) {
   }
 }
 
+function turningFlight(graph,id,model) {
+  const shape=turns.get(model.did),a=shape && flight(model,model.did,shape);
+  if (!a) return;
+  const sign=model.did===0x02000340 ? 1 : -1;
+  const point=(x,y,z)=>({x:a.x+a.dx*sign*x-a.dy*y,y:a.y+a.dy*sign*x+a.dx*y,z:a.z+z});
+  // All four openings are upright. The lower three are drawn below
+  // the treads. Check each face on both sides before using the setup.
+  function through(from,x,y,z,nx,ny) {
+    const p=point(x,y,z),src=graph.get(from);
+    const match=(d,side)=>d?.at && close(d.at.x,p.x) && close(d.at.y,p.y) &&
+      close(d.bottom,p.z) && close(d.height,z ? 2.8:4) && close(d.normal?.z,0,.01) &&
+      close(d.normal.x,side*(a.dx*sign*nx-a.dy*ny),.01) &&
+      close(d.normal.y,side*(a.dy*sign*nx+a.dx*ny),.01);
+    const doors=src?.doors?.filter(d=>match(d,1));
+    if (doors?.length!==1 || src.exits?.length || src.neighbors?.length!==2 || src.floorLinks) return;
+    const to=doors[0].other,dest=graph.get(to);
+    if (to>>>16!==id>>>16 || !src.neighbors.includes(to) || !dest?.neighbors?.includes(from) ||
+        src.doors.filter(d=>d.other===to).length!==1 ||
+        dest.doors?.filter(d=>d.other===from).length!==1 ||
+        !match(dest.doors.find(d=>d.other===from),-1) ||
+        !close(dest.floorZMin,p.z) || !close(dest.floorZMax,p.z)) return;
+    return to;
+  }
+  const foot=through(id,1,0,0,1,0),bend=through(id,0,0,0,-Math.SQRT1_2,Math.SQRT1_2);
+  const rise=bend && through(bend,0,1,0,0,1),top=rise && through(rise,0,3.5,3.2,0,1);
+  if (!foot || !top || new Set([foot,id,bend,rise,top]).size!==5 ||
+      !close(graph.get(id).floorZMin,a.z) || !close(graph.get(id).floorZMax,a.z)) return;
+  const link=(from,to,start,end,first=from)=>{
+    const room=graph.get(from);
+    (room.floorLinks??=new Map()).set(to,[{...start,cell:first},{...end,cell:to}]);
+  };
+  // Both lower waypoints lie below the seam in the foot cell.
+  link(id,foot,point(1.75,0,.8),point(2.95,0,0),foot);
+  link(id,bend,point(.6,0,1.2),point(0,.25,1.2));
+  link(bend,rise,point(0,.9,1.2),point(0,1.75,2));
+  link(rise,top,point(0,2.75,2.8),point(0,3.63,3.2));
+  graph.get(rise).floorZMax=graph.get(top).floorZMin;
+  return true;
+}
+
 export function attachStairs(graph,parts) {
   if (!graph) return 0;
   let n=0;
   for (const [id,models] of parts) {
-    if (models.length===1 && singleFlight(graph,id,flight(models[0],singleModel,singleBounds))) {
+    if (models.length===1 && (turningFlight(graph,id,models[0]) ||
+        singleFlight(graph,id,flight(models[0],singleModel,singleBounds)))) {
       n++;
       continue;
     }
@@ -128,8 +175,8 @@ export async function buildingGraph(cell,fetchCells,observe) {
       let objects;
       try {
         objects=row.takeStaticObjects?.();
-        const matches=objects?.filter(p=>p.did===stepModel || p.did===singleModel);
-        if (matches?.length===2 || matches?.length===1 && matches[0].did===singleModel)
+        const matches=objects?.filter(p=>p.did===stepModel || p.did===singleModel || turns.has(p.did));
+        if (matches?.length===2 || matches?.length===1 && matches[0].did!==stepModel)
           parts.set(row.cellId>>>0,matches.map(p=>({
           did:p.did,x:p.x,y:p.y,z:p.z,qw:p.qw,qx:p.qx,qy:p.qy,qz:p.qz,
           aabbLocal:Array.from(p.aabbLocal)
