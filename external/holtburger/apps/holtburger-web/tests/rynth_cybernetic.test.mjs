@@ -1033,6 +1033,43 @@ test("only a confirmed zero heal briefly defers a repeat at low stamina outside 
   }
 });
 
+test("a busy reply or early UseDone during a session heal waits for the kit charge",()=>{
+  for(const mode of ["busy","spent","unknown","useDone","paid"]) {
+    const events={},item={guid:80,wcid:628,name:"Handy Healing Kit",stackSize:1};
+    let now=0,charges=20,sent=0;
+    const host={GetPlayerId:()=>15,TryGetPlayerInventory:()=>[item],
+      TryGetPlayerStats:()=>({vitals:{1:{current:12,max:140},3:{current:155,max:180}}}),
+      TryGetObjectIntProperty:(g,k)=>k===92 ? charges:undefined,
+      UseItemOnTarget(){sent++;return true;}};
+    const supplies=createSupplies({host,now:()=>now,log(){},subscribe:(k,fn)=>{events[k]=fn;}});
+    supplies.setSessionItems([{...item,type:"HealthKit"}]);
+    const ctx={inCombat:true};
+    for(let i=0;i<7;i++) {
+      supplies.slot.tick(ctx);
+      const action=supplies.status().lastAction;
+      assert.equal(sent,i+1,mode);
+      now+=300;
+      if(mode!=="useDone")events.useFailed({code:0x1d});
+      events.useDone({});
+      now+=1000;
+      assert.equal(supplies.slot.pinned(),true,mode);
+      supplies.slot.tick(ctx);
+      assert.equal(sent,i+1);
+      now+=1100;
+      if(mode==="paid" || mode==="spent") {
+        charges--;
+        if(mode==="paid")supplies.kitProgress(action,25);
+        assert.equal(supplies.slot.pinned(),false);
+      } else if(mode==="unknown") charges=undefined;
+      now+=800;
+      assert.equal(supplies.slot.pinned(),false);
+      if(mode==="unknown") charges=20;
+    }
+    assert.equal(supplies.status().busyKits,mode==="busy"?7:0);
+    assert.deepEqual(supplies.status().parkedAxes,["busy","paid"].includes(mode)?[]:["hp"],mode);
+  }
+});
+
 test("six effective heals between pulls are not six no-progress attempts before an emergency",()=>{
   for (const mode of ["paid","miss","zero","wrong","damage","unspent","unverified"]) {
     let uses=20;

@@ -83,6 +83,7 @@ const OWNER = OWNERS.supplies;
 export const SUPPLIES_TUNING = Object.freeze({
   USE_INTERVAL_MS: 1000, // min gap between two supplies actions
   PIN_MAX_MS: 4000, // an unresolved item use pins the slot at most this long
+  KIT_WAIT_MS: 3000,
   CAST_PIN_MAX_MS: 6000,
   NO_PROGRESS_LIMIT: 6,
   MIN_PROGRESS_PCT: 0.5,
@@ -158,6 +159,7 @@ export function createSupplies(deps = {}) {
     lastPct: { hp: -1, stam: -1, mana: -1 },
     parkedUntil: { hp: 0, stam: 0, mana: 0 },
     retriedHpUntil: 0,
+    busyKits: 0,
     itemParkUntil: new Map(), // guid -> ts
     dispelTries: new Map(), // instKey -> { tries, lastAt }
     dispelled: 0,
@@ -258,6 +260,9 @@ export function createSupplies(deps = {}) {
     const f = st.inFlight;
     if (!f) return;
     const t = now();
+    // ACE can answer a different action during the healing motion.
+    // Check the charge count before treating a busy reply as a miss.
+    if (f.kit && fail.code === 0x001d) f.kit.busy = true;
     const cls = castRefusalClass(fail.code);
     if (f.kind === "cast") {
       if (cls === "components") st.castBlock = { reason: "components", until: t + T.COMPONENTS_PARK_MS };
@@ -275,6 +280,20 @@ export function createSupplies(deps = {}) {
     const f = st.inFlight;
     if (!f) return;
     let done = false;
+    if (f.kit) {
+      const left = objInt(host, f.guid, PROP.STRUCTURE);
+      // A UseDone or a released token alone can precede the actual
+      // receipt. Starting another kit or walking off interrupts it.
+      const same = left === f.kit.before;
+      if (same && t - f.at < T.KIT_WAIT_MS && !itemParked(f.guid, t)) return;
+      if (same && f.kit.busy && !itemParked(f.guid, t) && st.lastAction?.at === f.at) {
+        st.noProgress.hp = f.kit.misses;
+        st.lastPct.hp = f.kit.pct;
+        st.parkedUntil.hp = f.kit.parked;
+        st.busyKits++;
+      }
+      done = same || left >= 0 && left < f.kit.before;
+    }
     if (st.lastFail && st.lastFail.seq > f.seq) done = true;
     else if (st.lastUseDoneSeq > f.seq) done = true;
     else if (f.kind === "cast") {
@@ -571,7 +590,10 @@ export function createSupplies(deps = {}) {
   function act(plan, t) {
     switch (plan.kind) {
       case "use": {
+        const before = plan.sessionKit && !plan.retryAfterZero ? objInt(host, plan.guid, PROP.STRUCTURE) : null;
         if (!useItem(plan, t)) return;
+        if (Number.isInteger(before) && before > 0)
+          st.inFlight.kit = { before, misses: st.noProgress.hp, pct: st.lastPct.hp, parked: st.parkedUntil.hp };
         if (plan.retryAfterZero) st.retriedHpUntil = st.parkedUntil.hp;
         else trackProgress(plan.axis, plan.pct, t);
         st.lastAction = { kind: "use", type: plan.type, guid: plan.guid, at: t,
@@ -696,6 +718,7 @@ export function createSupplies(deps = {}) {
       inFlight: st.inFlight ? { kind: st.inFlight.kind, guid: st.inFlight.guid || 0, at: st.inFlight.at } : null,
       lastAction: st.lastAction,
       uses: st.uses,
+      busyKits: st.busyKits,
       casts: st.casts,
       dispelled: st.dispelled,
       parkedAxes: Object.keys(st.parkedUntil).filter((a) => st.parkedUntil[a] > t),

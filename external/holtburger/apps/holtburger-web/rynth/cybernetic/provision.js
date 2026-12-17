@@ -63,6 +63,7 @@ export function provision(c) {
   const h = bot.host;
   const requested = new Map(), assessed = new Map(), logged = new Set();
   let nextId = 0, lastAction, pending, receipt, kitHeld = false, reserving = false;
+  let busyKits=0;
   let zeroUntil = 0, zeroHeal, urgentSince, healedForReturn, parkedAt;
   const previousVital = {};
   const charges = new Map();
@@ -86,6 +87,11 @@ export function provision(c) {
     if (!supplies?.setSessionItems) return;
     const { vitals } = c.stats;
     let status = supplies.status();
+    if (status.busyKits>busyKits) {
+      emit("kit-busy",{count:status.busyKits-busyKits,hp:vitals[VITAL.HEALTH]?.current,
+        stamina:vitals[VITAL.STAMINA]?.current});
+      busyKits=status.busyKits;
+    }
     const action = status.lastAction;
     // A VTank use request is only an attempt. Record the two observed
     // changes separately. Regeneration or damage can coincide with a use.
