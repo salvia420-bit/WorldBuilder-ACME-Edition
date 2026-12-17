@@ -21,6 +21,7 @@ import { approachStep, detour, seaLeg, resumeApproach } from "../rynth/cyberneti
 import { rememberSeaBlock, openSea, crossesSea } from "../app/terrain_water.js";
 import { streetPlan, streetRouter, portalDetour } from "../rynth/cybernetic/streets.js";
 import { attachStairs, buildingGraph } from "../rynth/cybernetic/stairs.js";
+import { RynthRouter } from "../rynth/router.js";
 import { edgeKey, findPath } from "../rynth/indoor_router.js";
 import { shortScout, route, goals } from "../rynth/cybernetic/planner.js";
 import { senseDoors, doorGraph, doorWalls, doorOnPath, crossedDoor, streetCrossing } from "../rynth/cybernetic/doors.js";
@@ -343,6 +344,72 @@ test("a measured staircase connects the lower street to the upper Sanamar shop i
     assert.equal(back.at(-1).z,52);
     assert.equal(attachStairs(graph,[[low,flights]]),0);
   }
+});
+
+test("a rotated three-metre staircase reaches the archmage's floor and returns along its landing",()=>{
+  const low=0x32d90139,mid=0x32d90140,high=0x32d9013e;
+  const p=(x,y,z)=>({x:9600+126.75+y,y:41664+40.39-x,z:52+z});
+  const seam=(other,z,n)=>({other,height:0,bottom:52+z,at:p(0,1.05,z),normal:{x:0,y:0,z:n}});
+  const model={...p(0,0,.005),did:0x020001b4,qx:0,qy:0,qz:-Math.SQRT1_2,qw:Math.SQRT1_2,
+    aabbLocal:[-.8,-1.75,0,1.15,3.451,3.005]};
+  const street={objCellId:low,x:124.85,y:33,z:52};
+  const shop={objCellId:high,kind:"shop",x:132.2,y:36.98,z:55};
+  for (const mode of ["shape","angle","lower","tall","wrong-side","shaft","pair","shared","seam","reverse","ok"]) {
+    const graph=new Map([
+      [low,{pos:p(3.55,1.25,0),neighbors:[mid],floorZMin:52,floorZMax:52,doors:[seam(mid,2.8,1)]}],
+      [mid,{pos:p(0,1.05,2.8),neighbors:[low,high],doors:[seam(low,2.8,-1),seam(high,3,1)]}],
+      [high,{pos:p(4.05,1.25,3),neighbors:[mid],floorZMin:55,floorZMax:55,doors:[seam(mid,3,-1)]}]
+    ]);
+    const a=structuredClone(model);
+    if (mode==="angle") a.qw*=-1;
+    if (mode==="shape") a.aabbLocal[2]=.3;
+    if (mode==="lower") graph.get(low).floorZMax=53;
+    if (mode==="tall") graph.get(high).floorZMin=graph.get(high).floorZMax=56;
+    if (mode==="wrong-side") graph.get(high).pos=p(-4.05,1.25,3);
+    if (mode==="shaft") graph.get(mid).floorZMin=52.7;
+    if (mode==="shared") graph.get(mid).neighbors.push(high+5);
+    if (mode==="seam") graph.get(low).doors[0].at.x+=.5;
+    if (mode==="reverse") graph.get(high).doors.length=0;
+    const parts=[[low,mode==="pair"?[a,a]:[a]]];
+    assert.equal(attachStairs(graph,parts),mode==="ok"?1:0,mode);
+    if (mode!=="ok") continue;
+    assert.equal(attachStairs(graph,parts),0);
+    const up=route(graph,street,shop).filter(p=>p.stair);
+    assert.deepEqual(up.map(p=>[p.lb,+p.x.toFixed(2),+p.y.toFixed(2)]),
+      [[low,124.4,40.39],[low,127.08,40.39],[high,129.4,40.39],[high,129.4,38.29]]);
+    assert.deepEqual(route(graph,shop,{...street,kind:"shop"}).filter(p=>p.stair),up.reverse());
+    assert.equal(route(graph,street,shop,new Set([edgeKey(low,mid)])),null);
+  }
+});
+
+test("narrow stair guidance compensates for the mover's margin and verifies height on completion",()=>{
+  const low=0x32d90119,high=0x32d90117;
+  const pose={objCellId:low,x:159.322,y:124.918,z:52};
+  const foot={lb:low,x:159.816,y:124,z:52,stair:true,arriveM:.45};
+  const top={lb:high,x:165.096,y:124,z:56,stair:true,arriveM:.45};
+  const exit={lb:high,x:165.096,y:128,z:56,arriveM:1};
+  const moves=[];
+  const router=new RynthRouter({TryGetPlayerPose:()=>pose,StopCompletely(){},
+    MoveToPosition:(lb,x,y,z)=>moves.push({lb,x,y,z}),GetPursuitStatus:()=>({now:2})},{log(){}});
+  router.follow([foot,top,exit]);
+  assert.ok(Math.abs(Math.hypot(moves[0].x-foot.x,moves[0].y-foot.y)-.6)<.001);
+  router.tick();
+  assert.equal(router.leg,0);
+  pose.y=124.29;
+  pose.x=159.65;
+  router.tick();
+  assert.equal(router.leg,1);
+  pose.y=124;
+  for (const x of [top.x,top.x-.6]) {
+    pose.x=x;
+    router.tick();
+    assert.equal(router.leg,1);
+  }
+  pose.objCellId=high;
+  pose.z=55.9;
+  router.tick();
+  assert.equal(router.leg,2);
+  assert.deepEqual(moves.at(-1),{lb:high,x:exit.x,y:exit.y,z:56});
 });
 
 test("stair inspection releases private placement objects even if a mesh cannot be read",async()=>{

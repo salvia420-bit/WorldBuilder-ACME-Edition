@@ -1,6 +1,6 @@
 // A building can put the stair treads in its static Setup placements,
 // separate from the EnvCell mesh. The room mesh alone then reports
-// a vertical shaft. Recognize only the measured pair of stair flights.
+// a vertical shaft. Recognize the measured flights and check both seams.
 import { buildStitchedGraphFromWasm } from "../indoor_router.js";
 
 // Setup 0x020002F8 has five horizontal treads, each .5 m deep and 2 m
@@ -8,12 +8,16 @@ import { buildStitchedGraphFromWasm } from "../indoor_router.js";
 // (1,0,1.19). Check the model bounds as well as its resource id.
 const stepModel=0x020002f8;
 const bounds=[-1.5,-1,-.8,1.25,1,1.19];
+// The archmages' other setup climbs along local +Y. Its 1.6 m wide
+// treads start at y=-1.17 and reach a flat landing at y=1.65.
+const singleModel=0x020001b4;
+const singleBounds=[-.8,-1.75,0,1.15,3.451,3.005];
 const close=(x,y,t=.05)=>Math.abs(x-y)<=t;
-function flight(p) {
-  if (p.did!==stepModel || ![p.x,p.y,p.z,p.qx,p.qy,p.qz,p.qw].every(Number.isFinite) ||
+function flight(p,model,shape) {
+  if (p.did!==model || ![p.x,p.y,p.z,p.qx,p.qy,p.qz,p.qw].every(Number.isFinite) ||
       Math.abs(p.qx)>.001 || Math.abs(p.qy)>.001 || !close(p.qw*p.qw+p.qz*p.qz,1,.001)) return;
   const box=p.aabbLocal;
-  if (box?.length!==6 || !bounds.every((n,i)=>close(n,box[i],.01))) return;
+  if (box?.length!==6 || !shape.every((n,i)=>close(n,box[i],.01))) return;
   return {x:p.x,y:p.y,z:p.z,dx:1-2*p.qz*p.qz,dy:2*p.qw*p.qz};
 }
 
@@ -37,7 +41,7 @@ function connect(graph,id,a,b) {
   const side=(p)=>(p.y-a.y)*a.dx-(p.x-a.x)*a.dy;
   for(const mid of room.neighbors || []) {
     const shaft=graph.get(mid);
-    if (!shaft || shaft.stairs || shaft.neighbors?.length!==2 || shaft.exits?.length ||
+    if (!shaft || shaft.floorLinks || shaft.neighbors?.length!==2 || shaft.exits?.length ||
         shaft.floorZMin!=null || shaft.floorZMax!=null) continue;
     const high=shaft.neighbors.find(x=>x!==id),upper=graph.get(high);
     if (!upper || high>>>16!==id>>>16 || mid>>>16!==id>>>16 ||
@@ -69,11 +73,44 @@ function connect(graph,id,a,b) {
   }
 }
 
+function singleFlight(graph,id,a) {
+  const room=graph.get(id);
+  if (!a || !room || !close(room.floorZMin,a.z) || !close(room.floorZMax,room.floorZMin)) return;
+  const localX=p=>(p.x-a.x)*a.dx+(p.y-a.y)*a.dy;
+  const localY=p=>(p.y-a.y)*a.dx-(p.x-a.x)*a.dy;
+  const onFloor=p=>p && localX(p)>=3 && localX(p)<=5 && close(localY(p),1.25,.15);
+  if (!onFloor(room.pos)) return;
+  for (const mid of room.neighbors || []) {
+    const shaft=graph.get(mid);
+    if (!shaft || shaft.floorLinks || shaft.neighbors?.length!==2 || shaft.exits?.length ||
+        shaft.floorZMin!=null || shaft.floorZMax!=null) continue;
+    const high=shaft.neighbors.find(x=>x!==id), upper=graph.get(high);
+    if (!onFloor(upper?.pos) || high>>>16!==id>>>16 || mid>>>16!==id>>>16 ||
+        !close(upper.floorZMin,a.z+3) || !close(upper.floorZMin,upper.floorZMax)) continue;
+    const at=(p,z)=>p && close(localX(p),0) && close(localY(p),1.05) && close(p.z,a.z+z);
+    if (!(at(seam(room,mid,1),2.8) && at(seam(shaft,id,-1),2.8) &&
+        at(seam(upper,mid,-1),3) && at(seam(shaft,high,1),3))) continue;
+    // Approach the first tread from below the end post. Leave at the
+    // side of the landing once the feet are above the last riser.
+    const point=(x,y,z)=>({x:a.x+a.dx*x-a.dy*y,y:a.y+a.dy*x+a.dx*y,z});
+    const floorLinks=new Map([
+      [id,[point(0,.33,a.z+1.505),point(0,-2.35,room.floorZMin)]],
+      [high,[point(0,2.65,upper.floorZMin),point(2.1,2.65,upper.floorZMin)]]
+    ]);
+    graph.set(mid,{...shaft,floorZMin:room.floorZMin,floorZMax:upper.floorZMin,floorLinks});
+    return true;
+  }
+}
+
 export function attachStairs(graph,parts) {
   if (!graph) return 0;
   let n=0;
   for (const [id,models] of parts) {
-    const flights=models.map(flight).filter(Boolean).sort((a,b)=>a.z-b.z);
+    if (models.length===1 && singleFlight(graph,id,flight(models[0],singleModel,singleBounds))) {
+      n++;
+      continue;
+    }
+    const flights=models.map(p=>flight(p,stepModel,bounds)).filter(Boolean).sort((a,b)=>a.z-b.z);
     if (flights.length===2 && connect(graph,id,...flights)) n++;
   }
   return n;
@@ -91,8 +128,9 @@ export async function buildingGraph(cell,fetchCells,observe) {
       let objects;
       try {
         objects=row.takeStaticObjects?.();
-        const matches=objects?.filter(p=>p.did===stepModel);
-        if (matches?.length===2) parts.set(row.cellId>>>0,matches.map(p=>({
+        const matches=objects?.filter(p=>p.did===stepModel || p.did===singleModel);
+        if (matches?.length===2 || matches?.length===1 && matches[0].did===singleModel)
+          parts.set(row.cellId>>>0,matches.map(p=>({
           did:p.did,x:p.x,y:p.y,z:p.z,qw:p.qw,qx:p.qx,qy:p.qy,qz:p.qz,
           aabbLocal:Array.from(p.aabbLocal)
         })));

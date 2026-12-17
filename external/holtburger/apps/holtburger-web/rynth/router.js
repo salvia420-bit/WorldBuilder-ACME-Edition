@@ -71,8 +71,23 @@ const SEAM_JUMP_M = 30; // world-frame jump vs last known pose >= this = telepor
 
 // World-frame (metres) from a full objCellId + landblock-local x,y — the ONE
 // copy now lives in nav_frame.js (C3 Stage-0 dedup).
-import { worldXY } from "./nav_frame.js";
+import { isEnvCellId, worldXY } from "./nav_frame.js";
 import { portalSpaceActive, PORTAL_SPACE_MAX_HOLD_MS } from "./portal_gate.js";
+
+// MoveToPosition stops at a cylinder with a 0.6 m margin. At the
+// Sanamar stairs that left the feet 1.04 m from a 0.45 m waypoint,
+// outside even the fresh completion radius. Only on measured stairs,
+// put that margin past the centreline. Keep testing the actual feet
+// against the original waypoint on the intended floor.
+function moveToLeg(h,l,pose) {
+  if (l.stair && !l.portal && isEnvCellId(l.lb) && isEnvCellId(pose?.objCellId) &&
+      pose.objCellId>>>16===l.lb>>>16) {
+    const dx=l.x-pose.x,dy=l.y-pose.y,d=Math.hypot(dx,dy);
+    if (d>.45 && d<=12)
+      return h.MoveToPosition(l.lb,l.x+.6*dx/d,l.y+.6*dy/d,l.z,true);
+  }
+  return h.MoveToPosition(l.lb,l.x,l.y,l.z,true);
+}
 
 export class RynthRouter {
   constructor(host, opts = {}) {
@@ -226,7 +241,7 @@ export class RynthRouter {
       : l.stitch ? Math.min(this.legTimeoutMs, this.stitchTimeoutMs) : this.legTimeoutMs;
     this.portalArrivedAt = 0; // portal-leg contact window anchor (set on first arrival)
     this._portalStop = null;
-    this.host.MoveToPosition(l.lb, l.x, l.y, l.z, true);
+    moveToLeg(this.host,l,pose);
     this.log(`leg ${this.leg + 1}/${this.route.length} -> lb=0x${(l.lb >>> 0).toString(16)} (${l.x.toFixed(0)},${l.y.toFixed(0)})`);
   }
 
@@ -353,7 +368,8 @@ export class RynthRouter {
     if (!inReach) this._portalStop = null;
     else if (!this._portalStop || Math.hypot(wx - this._portalStop.x, wy - this._portalStop.y) > 0.1)
       this._portalStop = { x: wx, y: wy, at: now };
-    if (d <= arriveM) {
+    const elevationOK = !l.stair || Math.abs(l.z-pose.z)<=.75;
+    if (d <= arriveM && elevationOK) {
       if (l.portal) {
         // A portal leg's completion condition is the HOP (teleport detection
         // above), not proximity: advancing on 3m arrival let the next leg
@@ -387,14 +403,14 @@ export class RynthRouter {
     // live: routed(4) to a next-room NPC with an unchanged pose, then the
     // straight-line pursue wedged on the wall exactly as before routing).
     const ps = h.GetPursuitStatus ? h.GetPursuitStatus() : { now: 0 };
-    if (ps.now === 2 && d <= arriveM * 2 && !l.portal) {
+    if (ps.now === 2 && d <= arriveM * 2 && !l.portal && elevationOK) {
       this._advance();
       return;
     }
 
     // Progress watchdog: re-issue if distance isn't closing.
     if (d >= this.lastD - 0.2 && now - this.lastReissueAt > this.reissueMs) {
-      h.MoveToPosition(l.lb, l.x, l.y, l.z, true);
+      moveToLeg(h,l,pose);
       this.lastReissueAt = now;
     }
     this.lastD = Math.min(this.lastD, d);
