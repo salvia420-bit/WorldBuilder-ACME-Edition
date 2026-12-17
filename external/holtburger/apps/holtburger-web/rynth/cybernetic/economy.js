@@ -8,8 +8,14 @@ export const reserveSlots = 2;
 // Recover space in a full pack with VTank's same-WCID merge planner.
 // Require known capacity and leave equipped and bound items alone.
 export function makeRoom(items, memory, room) {
-  if (!room || room.freeItemSlots > reserveSlots) return null;
-  const stack = planStack(items.filter(i => i.wcid && i.maxStackSize > 1 && !i.bonded && !i.attuned), {
+  if (!room) return null;
+  // Change from several purchases occupied nine slots on one pilot.
+  // Consolidate known coin stacks before there is no space for a kit
+  // or a quest reward. Leave unrelated stacks alone until the reserve.
+  const change = room.freeItemSlots > reserveSlots;
+  if (change && !(memory.quests?.earlyExit && room.freeItemSlots <= 6)) return null;
+  const stack = planStack(items.filter(i => i.wcid && (!change || i.wcid === 273) &&
+    i.maxStackSize > 1 && !i.bonded && !i.attuned), {
     blocked: guid => memory.cooldown["merge:" + guid] > memory.elapsed,
   });
   if (!stack) return null;
@@ -209,14 +215,41 @@ export function marketRoute(vendor, key, metres, room, memory, items) {
   return { priority: Math.max(priority + bonus, quoted ? 139 : 0), supplier: supplier || undefined, buyer };
 }
 
-function ordinaryLoot(i, memory) {
+function freeLoot(i, memory) {
   return i.wcid && memory.loot?.[i.guid] === i.wcid && !i.attuned && !i.bonded &&
-    !i.equipMask && !i.requiresBackpackSlot && i.value > 0 && i.stackSize === 1 &&
-    [1, 2, 4, 8].includes(i.itemType);
+    !i.equipMask && !i.requiresBackpackSlot && i.value > 0 && i.stackSize === 1;
 }
 
+function ordinaryLoot(i, memory) {
+  return [1, 2, 4, 8].includes(i.itemType) && freeLoot(i,memory);
+}
+
+// ACE groups mugs and dinner plates with missile weapons. Match only
+// these ordinary templates and keep a copy. Retain two plain lockpicks
+// and three minor mana stones for doors and magic. Never offer a rare
+// variant, a whole stack or a useful weapon by category alone.
+const extras = new Map([
+  ...[[148,"Cup"],[150,"Flagon"],[154,"Goblet"],[161,"Mug"],[168,"Tankard"],
+    [243,"Dinner Plate"],[254,"Stoup"]].map(([id,name])=>[id,{name,kind:256,keep:1}]),
+  [513,{name:"Plain Lockpick",kind:16384,keep:2}],
+  [27331,{name:"Minor Mana Stone",kind:524288,keep:3}]
+]);
+
 export function surplus(items, memory) {
-  return items.filter(i => ordinaryLoot(i, memory) && items.some(other => other.wcid === i.wcid && other.guid !== i.guid));
+  const spares=items.filter(i => ordinaryLoot(i, memory) && items.some(other => other.wcid === i.wcid && other.guid !== i.guid));
+  if (!memory.quests?.earlyExit) return spares;
+  const groups=new Map();
+  for (const i of items) {
+    const rule=extras.get(i.wcid);
+    if (!rule || rule.name!==i.name || rule.kind!==i.itemType || !i.guid || !freeLoot(i,memory)) continue;
+    if (!groups.has(i.wcid)) groups.set(i.wcid,new Map());
+    groups.get(i.wcid).set(i.guid,i);
+  }
+  for (const [id,group] of groups) {
+    const copies=[...group.values()].sort((a,b)=>b.value-a.value);
+    spares.push(...copies.slice(extras.get(id).keep));
+  }
+  return spares;
 }
 
 // After the blacksmith paid us, Sanamar had 22 free slots but only
@@ -234,7 +267,7 @@ export function roomForKit(items, memory, room, makeQuestRoom = false, uses) {
       (room.main.free === 0 && surplus(items, memory).length > 0));
   if (!makeQuestRoom && !tight && (room.freeItemSlots <= reserveSlots || kits >= 2 || !budget)) return null;
   const move = planCram(items.filter(i => i.containerId === 0 && ordinaryLoot(i, memory)), room,
-    tight ? { minFree: 1 } : undefined);
+    tight || lowKit(items,uses) && budget ? { minFree: 1 } : undefined);
   if (!move?.pack) return null;
   const { item, pack } = move;
   return { kind: "cram", key: "cram", item, pack, wcid: items.find(i => i.guid === item).wcid };
@@ -258,7 +291,7 @@ function sparesForSpace(items, memory, room) {
 
 // A quote is evidence for a future travel decision. Keep live object IDs
 // and complete vendor inventories out of the remembered terms.
-export function shopOrder(host, guid, items, memory, report, key) {
+export function shopOrder(host, guid, items, memory, report, key, uses) {
   const v = host.TryGetVendorState(guid);
   const room = tradeRoom(host, items, memory);
   if (v?.vendorGuid !== guid || !room || room.freeItemSlots < 1) return null;
@@ -282,10 +315,13 @@ export function shopOrder(host, guid, items, memory, report, key) {
       kitCost: cost, terms: eligible ? terms : undefined });
   }
   const sale = eligible?.[0];
+  const held=items.filter(healingKit).length;
+  // Each sale reopens the vendor. A traveller with four uses and ten
+  // offers spent half a minute selling before obtaining the first kit.
+  // Buy as soon as there is room for both the kit and the change.
+  const urgent=memory.quests?.earlyExit && (lowKit(items,uses) || !held && uses===0);
+  if (kit && room.main.free > 1 && held < 2 && cost > 0 && cost <= limit && (!sale || urgent))
+    return { kind: "buy", guid, item: kit.itemGuid, wcid: kit.wcid, coins, before: count(items, kit.wcid) };
   if (sale) return { kind: "sell", item: sale.guid, wcid: sale.wcid, guid, coins };
-  if (kit && room.main.free > 1 && items.filter(healingKit).length < 2) {
-    if (cost > 0 && cost <= limit)
-      return { kind: "buy", guid, item: kit.itemGuid, wcid: kit.wcid, coins, before: count(items, kit.wcid) };
-  }
   return null;
 }

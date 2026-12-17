@@ -4,6 +4,7 @@
 import { isEnvCellId, worldXY } from "../nav_frame.js";
 import { count, healingKit, lowKit, outOfKits, reserveSlots, kitLimit, marketRoute, surplus } from "./economy.js";
 import { staminaFraction } from "./provision.js";
+import { encounterReview } from "./prospect.js";
 import { distance } from "./trail.js";
 import { tile } from "./planner.js";
 
@@ -67,7 +68,13 @@ function supplierNearHome(c,pose,items,live,preparing) {
     (bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0) &&
     !live.some(p=>p.kind==="creature" && distance(p,pose)<=48);
   const fit=staminaFraction(stats)>=(preparing ? .2:.35);
-  const last=room?.main?.free>=2 && lowKit(items,c.kitUses) && c.kitUses<=2 &&
+  // Three to five uses can sustain local combat but block a transfer
+  // to harder ground. Leave early only after measured low returns,
+  // for a stall this traveller recently paid, with no outstanding trip.
+  const early=c.kitUses>2 && lowKit(items,c.kitUses) && encounterReview(c);
+  const refill=early?.low && early.samples>=6 && early.near*3<=early.samples &&
+    !(m.resupply?.until>now-900000) && !m.burdenHold && !(m.danger?.until>now);
+  const last=room?.main?.free>=2 && lowKit(items,c.kitUses) && (c.kitUses<=2 || refill) &&
     coins>=200 && hp.current>=.85*hp.max && fit;
   // A solvent traveller can spend ten minutes scouting empty hills
   // just outside the merchant's walking radius. Only shorten the trip
@@ -88,6 +95,10 @@ function supplierNearHome(c,pose,items,live,preparing) {
     const tile = /^shop:\d+:(\d+),(\d+)$/.exec(key);
     if (p.blocked>=(tile ? 2 : 3) || m.cooldown[key]>now ||
         !(p.quote?.kitCost>0 && p.quote.kitCost<=kitLimit(m,items,key))) continue;
+    if (refill && !(tile && p.kitPaid===p.quote.kitCost && p.bought<=now &&
+        now-p.bought<21600000 && p.quote.at<=now && now-p.quote.at<21600000 &&
+        (p.blocked===0 || p.blocked===1 && p.failedAt>=p.bought && now-p.failedAt>=900000 &&
+          !m.places?.[key]?.failedEntrance) && !(m.noKits?.[key.split(":")[1]]?.at>=p.quote.at))) continue;
     if (hp.current<hp.max*.7 && (!tile || p.blocked!==0 ||
         !(p.quote.at<=now && now-p.quote.at<21600000) || m.noKits?.[key.split(":")[1]]?.at>=p.quote.at)) continue;
     if (!tile) {
@@ -155,7 +166,7 @@ export function prepareSupply(c,pose,items,live) {
   const hp=stats.vitals[1],st=stats.vitals[3];
   if (m.fatigue || m.supplyPrepareAfter>now || m.fatigueAfter>now || m.roaming?.departing ||
       m.recoveringSince!=null || !(stats.level>=10 && hp.current>=.8*hp.max && staminaFraction(stats)>=.2) ||
-      !(c.kitUses<=2) || m.burdenHold || m.research?.pair ||
+      !(c.kitUses<6) || m.burdenHold || m.research?.pair ||
       !(c.bot.combat.underAttack?.()===true || staminaFraction(stats)<.35 ||
         live.some(p=>p.kind==="creature" && distance(pose,p)<30))) return false;
   const supplier=supplierNearHome(c,pose,items,live,true);

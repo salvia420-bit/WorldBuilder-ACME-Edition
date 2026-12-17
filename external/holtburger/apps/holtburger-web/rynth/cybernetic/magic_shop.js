@@ -72,8 +72,15 @@ export function magicNeeds(c,items,room) {
   if (coins-reserve<1) return;
   const wanted=[];
   const bag=room.containers?.free;
+  // The previous purchase flag survives relog. Only a single real,
+  // nearly full Pack with a matching capacity reading justifies a
+  // second one. Keep the Artifice container slot and a cash reserve.
+  const owned=items.filter(i=>i.wcid===pack.wcid);
+  const expand=m.magicPack && owned.length===1 && matches(owned[0],pack) &&
+    owned[0].guid && room.packs?.some(p=>p.guid===owned[0].guid && p.cap>0 && p.free<=2) &&
+    room.packs.length<=2 && Number.isInteger(bag) && coins-reserve>=200;
   if (bag>=(s.focus ? 1 : 2) && room.freeItemSlots<7 &&
-      !room.packs?.some(p=>p.free>=6) && !m.magicPack && coins-reserve>=65) wanted.push(pack);
+      !room.packs?.some(p=>p.free>=6) && (!m.magicPack || expand) && coins-reserve>=65) wanted.push(pack);
   if (!s.focus && bag>=1 && coins-reserve>=500) wanted.push(focus);
   const tiers=new Set(s.auras.filter(a=>a.spell).map(a=>a.spell.tier));
   if (s.tie || s.recall || s.primaryTie || s.primaryRecall || s.secondaryTie || s.secondaryRecall) tiers.add(3);

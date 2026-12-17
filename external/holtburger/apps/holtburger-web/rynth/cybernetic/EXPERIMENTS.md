@@ -1167,3 +1167,15 @@ changes were introduced and the last window predates the guard fix.
   extension to an eligible close combat lock as well as an intentional
   hunt. The recorded trip stays empty. Both receipts already count
   in the interval's combat distribution.
+* The 04:56:30–05:56:30 UTC cohort earned 23/180 matched awards in
+  band, with 191 kills, 636,435 XP (including the guard payment),
+  two dungeon entries, six door crossings and one death. At level 27,
+  even a level-20 kill is below 80%. The pilot had four kit uses, one
+  main slot and two side slots, with no recognized surplus.
+* At 05:56:38 the level-27 pilot merged its coins, rested for departure
+  and independently recalled to a recently used supplier. The server
+  confirmed landing at 05:57:02. Ten sales, a 17-pyreal kit at 05:58:31
+  and four Prismatic Tapers at 05:58:33 left 3,718 pyreals, ten slots
+  (eight main), and 24 kit uses. A separate change now gives affordable
+  urgent refills priority over sales. This confirms access and capacity.
+  The next test is whether the new reserves translate into peer fights.

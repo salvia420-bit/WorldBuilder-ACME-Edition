@@ -2771,6 +2771,30 @@ test("a timed-out Sanamar walk gets one delayed retry for a proven, affordable k
   assert.equal(good(),false);
 });
 
+test("a measured low kit buys before the next spare sale once room and price allow",async()=>{
+  const {shopOrder}=await import("../rynth/cybernetic/economy.js");
+  const m=freshMemory(1);
+  m.quests.earlyExit=true;m.loot={52:321};
+  const spare={guid:52,itemType:4,wcid:321,value:40,stackSize:1};
+  const coins={wcid:273,stackSize:110};
+  const items=[spare,{...spare,guid:53},coins,{wcid:628,stackSize:1}];
+  const stock=[{itemGuid:101,wcid:628,value:60,stackSize:1}];
+  const main={free:2};
+  const host={TryGetVendorProfile:vendorGuid=>({vendorGuid,buyAcceptCategories:4}),
+    TryGetVendorState:vendorGuid=>({vendorGuid,items:stock,sellMultiplier:1,buyMultiplier:1}),
+    TryGetPackRoom:()=>({freeItemSlots:4,main})};
+  const order=uses=>shopOrder(host,11,items,m,null,"shop:1:2",uses);
+  assert.equal(order(4).kind,"buy");
+  assert.equal(order(6).kind,"sell");
+  assert.equal(order().kind,"sell");
+  main.free=1;
+  assert.equal(order(4).kind,"sell");
+  main.free=2;coins.stackSize=109;
+  assert.equal(order(4).kind,"sell");
+  coins.stackSize=110;items.pop();
+  assert.equal(order(0).kind,"buy");
+});
+
 test("shop observations distinguish rejected spares from missing terms without recording item identities", async () => {
   const { shopOrder } = await import("../rynth/cybernetic/economy.js");
   const memory = freshMemory(2);
@@ -2871,6 +2895,49 @@ test("a kitless traveller can seek a gem seller near home after blocked indoor v
   const plan=goals({pose:home,atlas:[gem],live:[],items,room,memory,stats:c.stats,adaptive:true,
     kitUses:0,autonomous:true});
   assert.ok(plan.some(g=>g.kind==="shop" && g.key===key && g.buyer==="title"));
+});
+
+test("change and split side-pack space are usable before a last kit is empty",async()=>{
+  const {makeRoom,roomForKit}=await import("../rynth/cybernetic/economy.js");
+  const m=freshMemory(3);
+  m.quests.earlyExit=true;m.loot={1:55};
+  const room={freeItemSlots:3,main:{free:1},packs:[{guid:99,free:1},{guid:98,free:1}]};
+  const coins={guid:2,wcid:273,stackSize:170,maxStackSize:25000};
+  const stacks=[coins,{...coins,guid:3,stackSize:25}];
+  assert.equal(makeRoom(stacks,m,room).amount,25);
+  assert.equal(makeRoom(stacks,m,{...room,freeItemSlots:7}),null);
+  assert.equal(makeRoom(stacks.map(i=>({...i,wcid:691})),m,room),null);
+  const items=[coins,{guid:1,wcid:55,itemType:8,stackSize:1,value:50,containerId:0},{wcid:628}];
+  assert.equal(roomForKit(items,m,room,false,5).pack,99);
+  assert.equal(roomForKit(items,m,room,false,6),null);
+  assert.equal(roomForKit(items,m,room,false,undefined),null);
+});
+
+test("only exact looted household duplicates and excess supplies may be sold",async()=>{
+  const {surplus,shopOrder}=await import("../rynth/cybernetic/economy.js");
+  const m=freshMemory(3);
+  m.quests.earlyExit=true;
+  let guid=0;
+  const copies=(wcid,name,itemType,n)=>Array.from({length:n},()=>
+    ({guid:++guid,wcid,name,itemType,value:100+guid,stackSize:1,containerId:0}));
+  const mugs=copies(161,"Mug",256,2);
+  const items=[...mugs,...copies(513,"Plain Lockpick",16384,3),...copies(27331,"Minor Mana Stone",524288,4),
+    ...copies(307,"Shortbow",256,2),...copies(168,"Tankard",256,1)];
+  m.loot=Object.fromEntries(items.map(x=>[x.guid,x.wcid]));
+  const spares=()=>surplus(items,m).map(i=>i.guid);
+  assert.deepEqual(spares(),[1,3,6]);
+  for(const change of [{name:"Special Mug"},{itemType:16384},{bonded:true},{attuned:true},
+    {equipMask:1},{requiresBackpackSlot:true},{value:0},{stackSize:2},{guid:777},{guid:1}]) {
+    items[1]={...mugs[1],...change};
+    assert.deepEqual(spares(),[3,6]);
+  }
+  items[1]=mugs[1];
+  const terms={vendorGuid:10,buyAcceptCategories:256,minValue:0,maxValue:99999};
+  const host={TryGetVendorState:()=>({vendorGuid:10,items:[],buyMultiplier:.2}),
+    TryGetVendorProfile:()=>terms,TryGetPackRoom:()=>({freeItemSlots:3,main:{free:1}})};
+  assert.equal(shopOrder(host,10,items,m).item,1);
+  terms.buyAcceptCategories=1;
+  assert.equal(shopOrder(host,10,items,m),null);
 });
 
 test("two remaining slots can be consolidated for a kit or payment without consuming a slot", async () => {
@@ -3368,6 +3435,31 @@ test("an empty traveller can recall to a recent affordable purchase, never a gue
     obj[k]=v;
     assert.equal(pick(),undefined,k);
     obj[k]=old;
+  }
+});
+
+test("a weak field can trigger early resupply for a proven outdoor purchase only",()=>{
+  const memory=freshMemory(1),key="shop:31224:403,1755";
+  memory.quests.earlyExit=true;
+  memory.returnPoint={objCellId:0x32db0001,x:50,y:27,z:20,at:1000};
+  const pose={objCellId:0x45db0001,x:7,y:80,z:30};
+  const room={main:{free:2}},items=[{wcid:273,stackSize:220},{wcid:628}];
+  const stock={bought:4000,kitPaid:17,quote:{kitCost:17,at:3000},blocked:1,failedAt:7000};
+  memory.markets={[key]:stock};
+  const levels={1761:20};
+  memory.prospects={recent:Array.from({length:8},(_,i)=>({wcid:1761,gain:700,at:999900+i}))};
+  const c={now:1000000,research:{creatureLevels:levels},memory,kitUses:5,
+    stats:{level:27,vitals:{1:{current:138,max:144},3:{current:90,max:203}}},
+    bot:{host:{RecallToLifestone(){},TryGetPackRoomCached:()=>room},combat:{underAttack:()=>false}}};
+  const ask=(live=[])=>supplyReturn(c,pose,items,live);
+  assert.equal(ask(),key);
+  assert.equal(ask([{...pose,kind:"creature"}]),undefined);
+  for(const [o,k,v] of [[levels,1761,22],[stock,"kitPaid",15],[stock,"blocked",2],
+    [stock,"failedAt",990000],[memory,"noKits",{31224:{at:990000}}],[c,"kitUses",6],
+    [memory,"resupply",{until:900000}],[room.main,"free",1],[c.stats.vitals[3],"current",45]]) {
+    const old=o[k];o[k]=v;
+    assert.equal(ask(),undefined,k);
+    o[k]=old;
   }
 });
 

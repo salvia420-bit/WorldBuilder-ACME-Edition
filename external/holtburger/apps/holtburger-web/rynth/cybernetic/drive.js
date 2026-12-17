@@ -977,7 +977,7 @@ export function drive(c) {
             rememberStock(m, target, rows);
             emit("shop-quote", { key: goal.key, ...quote });
           }
-        },study ? goal.key : undefined);
+        },study ? goal.key : undefined,study ? c.kitUses : undefined);
         if (study && stock.length && (!order || order.kind==="buy" && c.kitUses>=6)) {
           const vendor=h.TryGetVendorState(target.guid);
           if (vendor?.vendorGuid===target.guid)

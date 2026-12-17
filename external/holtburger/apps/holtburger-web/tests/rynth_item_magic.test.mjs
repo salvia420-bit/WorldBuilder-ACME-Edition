@@ -114,6 +114,25 @@ function market() {
   return {...f,money,room,vendor,order,key};
 }
 
+test("a second Pack needs matching full inventory, capacity and space for the focus",()=>{
+  const {items,room,m,money,order}=market();
+  m.magicPack=true;
+  const pack={wcid:136,name:"Pack",itemType:512,guid:222,stackSize:1};
+  items.push(pack);
+  room.packs=[{guid:223,cap:24,free:1}];
+  assert.equal(order().wcid,15269);
+  room.packs[0].guid=222;
+  assert.equal(order().wcid,136);
+  room.containers.free=1;
+  assert.equal(order().wcid,15269);
+  room.containers.free=2;
+  money.stackSize=210;
+  assert.notEqual(order()?.wcid,136);
+  money.stackSize=1200;
+  items.push({...pack,guid:224});
+  assert.equal(order().wcid,15269);
+});
+
 test("a stocked merchant must actually sell the right items and leave money and room for healing",()=>{
   const {c,m,items,money,vendor,room,key,order}=market();
   assert.equal(order().wcid,136);
