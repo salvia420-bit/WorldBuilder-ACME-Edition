@@ -461,7 +461,10 @@ await check("A newer file wins and only Save writes the selected route", async (
     let finish;
     select("first.nav", () => new Promise(resolve => { finish = resolve; }));
     select("chosen.nav");
-    await tick(30);
+    // The first preview dynamically imports nav_import.js. A busy
+    // headless host can still be reading it after 30 ms. Keep the
+    // older file unresolved until the newer selection is visible.
+    for (let i=0; i<100 && name.value!=="chosen"; i++) await tick(10);
     assert.equal(name.value, "chosen");
     finish(source.buffer);
     await tick(20);
