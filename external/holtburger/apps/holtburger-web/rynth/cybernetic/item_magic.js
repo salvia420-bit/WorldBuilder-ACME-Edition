@@ -2,6 +2,7 @@
 // Enchantment thresholds. Knowledge of a family never grants a spell.
 import { SCHOOL, SCHOOL_SKILL, TIER_DEFAULTS, tierForSkill } from "../skill_cap.js";
 import { AURA_BUFFS } from "../buff_families.js";
+import { basicFormula } from "./life_magic.js";
 
 const itemSkill=SCHOOL_SKILL[SCHOOL.Item];
 const families=["Blood Drinker","Defender","Heart Seeker","Swift Killer"];
@@ -43,7 +44,9 @@ export function itemMagicGuide(claims,ladders,dat) {
         const ok=!dat || spell?.school===SCHOOL.Item && components?.length===1 &&
           components[0].wcid===scarabs[tier] && Number.isInteger(spell.mana);
         const mana=+(spell?.mana ?? costs[0]?.value);
-        return {id:+id,tier,power,mana:ok && mana>0 && costs.every(p=>+p.value===mana) ? mana : undefined};
+        const formula=ok && tier===1 && basicFormula(dat,+id);
+        return {id:+id,tier,power,mana:ok && mana>0 && costs.every(p=>+p.value===mana) ? mana : undefined,
+          ...(formula && {formula})};
       }).sort((a,b)=>a.tier-b.tier);
     if (!spells.length) continue;
     auras.push({family,category,spells});

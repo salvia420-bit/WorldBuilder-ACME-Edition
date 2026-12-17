@@ -24,6 +24,7 @@ import { sameObject } from "./necklace.js";
 import { development, healthPriority, travelPriority } from "./development.js";
 import { readiness } from "./readiness.js";
 import { itemSheet, itemTraining, magicRank } from "./item_magic.js";
+import { lifeSheet, lifeTraining, lifeRank, lifeInventory } from "./life_magic.js";
 import { magicInventory, magicNeeds, magicOrder } from "./magic_shop.js";
 import { weaponMagic } from "./weapon_magic.js";
 import { dungeonStudy } from "./dungeons.js";
@@ -529,12 +530,15 @@ export function drive(c) {
     fitness?.observe();
     if (study && c.research.itemMagic) {
       const sheet=c.magic=itemSheet(c,items);
+      c.life=lifeSheet(c,items);
       if (sheet) {
         if (m.auraAt!=null) m.practiceXp ??= m.lastXp;
         const state=[sheet.training,sheet.credits,sheet.creditSource,sheet.tier,sheet.caster,sheet.focus,sheet.tapers,sheet.tie,sheet.recall,
-          sheet.primaryTie,sheet.primaryRecall,sheet.secondaryTie,sheet.secondaryRecall].join("/");
+          sheet.primaryTie,sheet.primaryRecall,sheet.secondaryTie,sheet.secondaryRecall,
+          c.life?.conversion.training,c.life?.plan].join("/");
         if (state!==magicState || nextMagic<=c.now) {
-          emit("item-magic",{...sheet,refs:c.research.itemMagic.refs});
+          emit("item-magic",{...sheet,conversion:c.life?.conversion,trainingPlan:c.life?.plan,
+            refs:c.research.itemMagic.refs});
           magicState=state;
           nextMagic=c.now+120000;
         }
@@ -1416,7 +1420,11 @@ export function drive(c) {
     if (urgent?.saving) return;
     if (urgent) return growth.choose(items,urgent) || urgent;
     if (study && !dungeon?.active && !combat.locked) {
-      const rank=magicRank(c);
+      // Make tier I usable first. Train Conversion up to the minimum
+      // spell power before saving for a higher Item tier.
+      const support=lifeRank(c);
+      const rank=support?.group==="skills" && support.id===c.research.lifeMagic?.conversion.skill ?
+        support : magicRank(c) || support;
       if (rank?.saving) return;
       if (rank) return rank;
     }
@@ -1504,9 +1512,9 @@ export function drive(c) {
             }
           }
         }
-        const train=itemTraining(c,c.magic);
+        const train=itemTraining(c,c.magic) || lifeTraining(c);
         if (train) return tx.issue(train);
-        const operation=magicInventory(c,items,h.TryGetPackRoomCached?.());
+        const operation=magicInventory(c,items,h.TryGetPackRoomCached?.()) || lifeInventory(c,items);
         if (operation) {
           if (h.snap.combatMode!==1) {
             h.ChangeCombatMode(1);

@@ -54,6 +54,7 @@ function policyDigest() {
   const dependencies = ["../bot.js", "../webhost.js", "../loot_loop.js", "../combat_loop.js", "../indoor_router.js", "../supervisor.cjs",
     "../spell_ladders.json", "../skill_cap.js", "../buff_families.js", "../buff_loop.js",
     "../../data/spells-catalog.json", "../../data/spell-components.json", "../../plugins/character-creation.js",
+    "../../data/spell-table-attrs.json", "../../data/skill-table.json", "../../data/xp-tables-full.json",
     "../../plugins/commerce_logic.js", "../vt/support/inventory_mgr.js", "../vt/support/consumables.js",
     "../vt/support/supplies.js", "../../app/landblock_stream.js", "../../app/terrain_water.js"];
   for (const file of [...readdirSync(base).filter(f => /\.(m?js|py)$/.test(f) || f === "protocol.html").sort(), ...dependencies])

@@ -10,6 +10,7 @@ import { surfaceGuide } from "./surface.js";
 import { networkGuide } from "./network.mjs";
 import { trophyGuide } from "./trophy_guide.mjs";
 import { itemMagicGuide } from "./item_magic.js";
+import { lifeMagicGuide } from "./life_magic.js";
 import { distance } from "./trail.js";
 import { tile } from "./planner.js";
 
@@ -368,7 +369,7 @@ export function worldModel(db, observations = []) {
     AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
   const magicVendors=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
     FROM placement JOIN entity USING(wcid) WHERE kind='vendor' AND via='placed'
-    AND (name LIKE '%Scrivener%Item%' OR name LIKE '%Archmage%' OR name LIKE '%Shopkeeper%')
+    AND (name LIKE '%Scrivener%Item%' OR name LIKE '%Archmage%' OR name LIKE '%Shopkeeper%' OR wcid IN (20217,30011))
     AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
   const outdoorBuyers=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
     FROM placement JOIN entity USING(wcid) WHERE kind='vendor' AND via='placed'
@@ -389,14 +390,21 @@ export function worldModel(db, observations = []) {
     const rows = lookupGrounds(db,2,gate).filter(p=>distance(gate,p)<=1500);
     if (rows.length) s.grounds=rows;
   }
+  const dat = {
+    ladders:JSON.parse(readFileSync(new URL("../spell_ladders.json",import.meta.url),"utf8")),
+    spells:JSON.parse(readFileSync(new URL("../../data/spells-catalog.json",import.meta.url),"utf8")).spells,
+    components:JSON.parse(readFileSync(new URL("../../data/spell-components.json",import.meta.url),"utf8")).components,
+    attrs:JSON.parse(readFileSync(new URL("../../data/spell-table-attrs.json",import.meta.url),"utf8")).attrs,
+    xp:JSON.parse(readFileSync(new URL("../../data/xp-tables-full.json",import.meta.url),"utf8")),
+    skills:JSON.parse(readFileSync(new URL("../../data/skill-table.json",import.meta.url),"utf8")).skills
+  };
   return {
     // Send only compact planning inputs across the Playwright boundary.
     rules: { offers, contracts, listed, grounds, fieldResults:results, dungeons,
       indoorGroups,indoorPairs:indoorPairs(db),
       trophies:trophyGuide(db,dungeons.sites,dungeons.network),
-      stones,magicVendors,outdoorBuyers,itemMagic:itemMagicGuide(claims,JSON.parse(readFileSync(new URL("../spell_ladders.json",import.meta.url),"utf8")),{
-        spells:JSON.parse(readFileSync(new URL("../../data/spells-catalog.json",import.meta.url),"utf8")).spells,
-        components:JSON.parse(readFileSync(new URL("../../data/spell-components.json",import.meta.url),"utf8")).components}),
+      stones,magicVendors,outdoorBuyers,itemMagic:itemMagicGuide(claims,dat.ladders,dat),
+      lifeMagic:lifeMagicGuide(claims,dat),
       creatureLevels:Object.fromEntries(creatures.map(p => [p.wcid,p.level])),
       passiveLevels:passiveLevels(claims,conflicts),
       creatureFacts:creatures, seasonal:seasonalSpawns(claims,creatures),
