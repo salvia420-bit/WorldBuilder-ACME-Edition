@@ -1247,3 +1247,32 @@ changes were introduced and the last window predates the guard fix.
   on an independently eligible peer visit, with a 108 HP return floor
   and a verified surface exit in the guide. The previous death alone,
   a second death, a spent attempt or a missing landing fails the test.
+* A level 22 pilot spent 87 seconds trying to clear the field before
+  dying at 06:39:33 with zero stamina. ACC movement-run-jump-20261103h-7
+  and combat-basics-20261103h-10 describe the run and power penalties.
+  After 15 seconds of searching, a depleted traveller may stand outside
+  the measured awareness of at most three weak creatures. The clearance
+  is over 28 m, at least twice the template radius and at least 16 m
+  beyond it. This requires exact identities, health and kit reserves,
+  the usual five quiet seconds, and no new or closing contact. A posture
+  input still requires the full clearance.
+* The level 28 pilot gained 114 stamina during the next Tusker Cavern
+  preparation. Its 20-second lying requests gained 36 each, compared
+  with 12 standing. The Hub transfer succeeded. Six creatures crowded
+  the landing at 06:44:02 and the pilot chose to return at 139/145 HP.
+  Combat kept the lock for about 20 seconds. Repeated healing left no
+  second interval of 1.5 seconds to verify stillness. Nine charges were
+  consumed and the pilot died at 06:44:56 without issuing the recall.
+  It restocked 40 uses at 06:48:51 and 06:48:55.
+* The return controller now asks the combat owner to release a live
+  melee lock during a confirmed crowd withdrawal. It observes movement
+  concurrently with healing and still requires both checks before the
+  order. A gap over one second, a new cell, over 30 cm of movement or a
+  reconnect invalidates the observation. Tests cover interrupted stops,
+  item and combat ownership, and protecting a nearly finished kill.
+* A separate pilot survived the same entrance with 12 HP after meeting
+  12 creatures in its first 15 seconds. That single report was below the
+  former two-pilot threshold. Record the peak count while counting one
+  vote per pilot. A near-fatal group of eight or more now suffices for
+  an unproven entrance at this tier or a step up. A smaller crowd still
+  needs independent corroboration.

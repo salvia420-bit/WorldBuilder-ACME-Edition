@@ -2205,6 +2205,61 @@ test("a live crowd can force a return during a lock but not through a closed doo
   assert.equal(events.find(e=>e.type==="dungeon-group").combat,true);
 });
 
+test("a crowded return can release the current melee owner, then overlap the stillness and kit waits",()=>{
+  for (const mode of ["ready","near-kill","other","high","portal","pending","item","supplies","low","stale","thin"]) {
+    const {c,m,events}=fixture();
+    const run=m.dungeons.open={phase:"return",lb:site.lb,name:site.name,start:m.elapsed-32000,
+      at:m.elapsed-1000,entry:m.elapsed-5000,exit:m.elapsed-1000,xp:m.lastXp,
+      reason:mode==="other"?"reserve":"crowded",maxCrowd:mode==="thin"?3:6,cells:{}};
+    const live=[{...inside,kind:mode==="portal"?"portal":"creature",guid:mode==="stale"?44:43,
+      wcid:235,z:mode==="high"?inside.z+5:inside.z}];
+    c.bot.kernel={action:"Combat"};
+    c.bot.combat.locked=43;
+    if (mode==="item") c.bot.host.itemActionToken={};
+    if (mode==="supplies") c.supplyAfter=c.now+500;
+    if (mode==="pending") m.pending={};
+    if (mode==="low") c.killPending=true;
+    c.bot.combat.yieldForRetreat=id=>{
+      assert.equal(id,43);
+      if (mode==="near-kill") return false;
+      c.bot.combat.locked=0;
+      return true;
+    };
+    const d=dungeonStudy(c);
+    d.observe(inside,items,live);
+    assert.equal(!!run.released,mode==="ready",mode);
+    assert.equal(d.returnReady(inside),false);
+    if (!run.released) continue;
+    assert.equal(events.at(-1).state,"Combat");
+    c.bot.kernel.action="Supplies";
+    c.supplyAfter=c.now+1900;
+    for (let i=0;i<5;i++) {
+      m.elapsed+=350;
+      d.observe(inside,items,live);
+      assert.equal(d.order(inside,items),undefined);
+      assert.equal(d.returnReady(inside),false);
+    }
+    m.elapsed+=200;
+    c.bot.kernel.action="Progression";
+    d.observe(inside,items,live);
+    assert.equal(d.returnReady(inside),true);
+    assert.equal(d.order(inside,items).returnTrip,site.lb);
+    const step={...inside,x:inside.x+.31};
+    assert.equal(d.returnReady(step),false);
+    d.observe(step,items,live);
+    m.elapsed+=1500;
+    d.observe(step,items,live);
+    assert.equal(d.returnReady(step),false);
+    m.elapsed+=750;
+    d.observe(step,items,live);
+    assert.equal(d.returnReady(step),false);
+    m.elapsed+=750;
+    d.observe(step,items,live);
+    assert.equal(d.returnReady(step),true);
+    assert.equal(dungeonStudy(c).returnReady(step),false);
+  }
+});
+
 test("a step up ends between groups after three peer receipts and a live crowd warning",()=>{
   for(const variant of ["bank","ordinary","quiet","weak","locked","no-gain"]){
     const {c,m,d}=fixture();
@@ -3150,6 +3205,30 @@ test("two separate entrance crowd reports defer a risky first visit but never fu
   assert.equal(pick().length,0);
   c.research.evidence[0].wcid++;
   assert.equal(pick().length,1);
+});
+
+test("a single severe entrance report rules out a step up without ruling out a proven safe visit",()=>{
+  const {c,m}=fixture();
+  const higher={...site,peak:30,mean:30,population:[{wcid:235,level:30,n:63}]};
+  c.research.dungeons.sites=[higher];
+  c.research.creatureLevels={235:30,33804:30};
+  m.yields={33804:{n:5,sum:26000}};
+  c.stats.level=m.level=28;
+  c.health={pressure:.1,deficit:1,expected:112};
+  c.pack=()=>({kits:1,kitUses:9,burdenPercent:133});
+  const report={...entry,predicate:"entryCrowd",value:site.lb,samples:1,maximum:12};
+  c.research.evidence=[report];
+  const pick=()=>dungeonChoices(c,pose,items)[0];
+  assert.equal(pick(),undefined);
+  report.maximum=6;
+  assert.equal(pick().demonstrated,30);
+  report.maximum=8;
+  assert.equal(pick(),undefined);
+  report.wcid++;
+  assert.equal(pick().demonstrated,30);
+  report.wcid--;
+  m.dungeons.sites[site.lb]={entries:1,reason:"reserve",value:.1,encounters:{known:4,near:4}};
+  assert.equal(pick().demonstrated,30);
 });
 
 function linkedDungeon() {

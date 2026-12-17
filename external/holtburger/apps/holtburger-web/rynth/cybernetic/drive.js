@@ -1407,11 +1407,12 @@ export function drive(c) {
             next = c.now + 1000;
             return;
           }
-          if (!departure || distance(pose, departure.pose) > .3) {
+          if (journey.returnTrip && dungeon) {
+            if (!dungeon.returnReady(pose)) return;
+          } else if (!departure || distance(pose, departure.pose) > .3) {
             departure = { pose: { ...pose }, at: c.now };
             return;
-          }
-          if (c.now - departure.at < 1500) return;
+          } else if (c.now - departure.at < 1500) return;
           departure = null;
           if (enchant?.travel(pose,live,items,journey,p=>transfer.sent(p))) return;
           if (journey.kind==="portal-recall") return;

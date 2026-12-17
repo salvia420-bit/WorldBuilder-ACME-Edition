@@ -1486,6 +1486,12 @@ test("transfer is source-scoped, receipt-based and strips character state", t =>
     add("dungeon-gate",{lb:99,wcid:4,name:"Wrong",min:10});
     add("dungeon-refusal",refusal);
     add("dungeon-gate",{lb:99,wcid:4,min:30,max:20});
+    for (const crowd of [4,12,6,16]) {
+      add("dungeon-gate",{lb:99,wcid:4,name:"Vault",at:900});
+      add("arrival",{cell:99*65536+258,at:1100});
+      add("dungeon-result",{lb:99,name:"Vault",at:30900,entered:true,indoorMs:6800,
+        closeCall:crowd!==16,crowd});
+    }
     add("issue",order);
     add("inventory", {name:"No",wcid:4,amount:1});
     add("session",{});
@@ -1502,7 +1508,8 @@ test("transfer is source-scoped, receipt-based and strips character state", t =>
   assert.deepEqual(evidence.map(e => [e.predicate, e.value,e.samples]), [
     ["offers", {name:"Key",wcid:100}, 1], ["awardedXp",true,6], ["defeatedIn",0x12aa0009,1],
     ["admission",{min:25,max:275},1],
-    ["questGate",true,1], ["blockedApproach",512,1]]);
+    ["questGate",true,1], ["entryCrowd",99,1], ["blockedApproach",512,1]]);
+  assert.equal(evidence.find(e=>e.predicate==="entryCrowd").maximum,12);
 });
 
 test("novel trophy requires correct live loot, qualified NPC and reward receipt", () => {
@@ -2535,6 +2542,47 @@ test("an unconfirmed rest input can measure net stamina without claiming a verif
   assert.equal(trial(12).requested,"standing");
   assert.equal(trial(12).requested,"standing");
   assert.equal(m.restStudy,undefined);
+});
+
+test("a depleted traveller can stand outside weak awareness after a sustained search",()=>{
+  for (const mode of ["clear","passive","advanced","unknown","short","closing","arriving","close","crowd",
+    "hungry","busy","under-attack","kitless","recovered","task","planned","range"]) {
+    const {c,memory:m}=fixture();
+    const pressed=[];
+    c.stats={level:22,vitals:{1:{current:105,max:124},3:{current:mode==="recovered"?48:20,max:176}}};
+    c.research.creatureLevels={4109:8,216:8,1614:15,19257:8,16:8};
+    c.pack=()=>({kitUses:mode==="kitless"?0:24});
+    c.bot={combat:{locked:0,underAttack:()=>mode==="under-attack"},
+      host:{nearbyRangeM:mode==="range"?48:60,snap:{combatMode:1},s:{handleKeyAction:id=>pressed.push(id)}}};
+    m.fatigue={start:c.now-(mode==="short"?1000:30000),before:19};
+    if (mode==="planned") m.fatigue.dungeon=9;
+    if (mode==="task") m.assignment={};
+    if (mode==="busy") m.pending={};
+    const mob={...pose,kind:"creature",guid:11,wcid:4109,name:"Carrion Shreth",x:pose.x+(mode==="close"?28:32)};
+    if (mode==="passive") Object.assign(mob,{wcid:19257,name:"Drudge Skulker"});
+    if (mode==="advanced") Object.assign(mob,{wcid:1614,name:"Jade Gromnie"});
+    if (mode==="unknown") mob.name="Other";
+    if (mode==="hungry") Object.assign(mob,{wcid:16,name:"Undead"});
+    const live=Array.from({length:mode==="crowd"?4:1},(_,i)=>({...mob,guid:11+i}));
+    const r=fieldRest(c);
+    r.observe(pose,live,false);
+    m.elapsed+=5500;
+    r.observe(pose,live,false);
+    const goal=r.option(pose);
+    assert.equal(!!goal,["clear","passive","closing","arriving"].includes(mode),mode);
+    if (!goal) continue;
+    assert.equal(goal.lookout,1);
+    c.goal={...goal,start:c.now,conserve:true};
+    c.finish=reason=>{c.goal=null;assert.equal(reason,"superseded");};
+    r.tick(c.goal);
+    assert.deepEqual(pressed,[]);
+    assert.equal(c.goal.postureTrial,undefined);
+    if (mode==="closing") live[0].x-=2.1;
+    if (mode==="arriving") live.push({...mob,guid:13});
+    m.elapsed+=1000;
+    r.observe(pose,live,false);
+    assert.equal(!c.goal,mode==="arriving" || mode==="closing",mode);
+  }
 });
 
 test("a recent incomplete kill task can rest after a withdrawal without losing its quota",()=>{

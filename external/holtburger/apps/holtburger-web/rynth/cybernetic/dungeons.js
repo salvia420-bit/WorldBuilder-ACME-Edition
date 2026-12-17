@@ -521,8 +521,12 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
       continue;
     }
     if (prior?.until > c.now) { reject("cooldown"); continue; }
+    // Two pilots normally corroborate the entrance. One observed
+    // near-fatal group over twice the three-contact step-up limit is
+    // enough to defer an unproven entrance at or above this tier.
     const crowd=research.evidence?.some(e=>e.predicate==="entryCrowd" && e.value===s.lb &&
-      e.samples>=2 && s.entrances.some(p=>same(p,e)));
+      (e.samples>=2 || e.samples>=1 && e.maximum>=8 && (stepUp || threat>=level)) &&
+      s.entrances.some(p=>same(p,e)));
     if (crowd && (prior?.closeCall || !prior?.entries || prior.deaths) &&
         (threat>=.75*level || prior?.deaths || prior?.closeCall || pack?.kitUses<8)) {
       reject("entryCrowd");
@@ -627,7 +631,7 @@ export function dungeonStudy(c,field) {
     entrances:[town.landing],refs:network.refs};
   let run = state.open, site = run && (run.town
     ? townSite(network?.towns.find(t=>t.gate.wcid===run.town)) : sites.find(s => s.lb === run.lb));
-  let check = 0, review = 0, probe, floor;
+  let check = 0, review = 0, probe, floor, stopped;
   const examinedExits=new Set();
 
   // A difficult return can require minutes of recovery. Don't make a
@@ -645,6 +649,7 @@ export function dungeonStudy(c,field) {
 
   function phase(name, reason) {
     if (run.phase === name) return;
+    stopped=undefined;
     if (reason === "arrival" || reason === "near-entrance") {
       if (run.phase === "hub" && !run.town) delete state.hubMisses;
       if (run.gate && state.portals && run.phase !== "transit") delete state.portals[run.gate.wcid];
@@ -993,6 +998,38 @@ export function dungeonStudy(c,field) {
     return roomPressure(graph,live,site,c.stats.level,excluded,limited,run.cells);
   }
 
+  // An arrival in a crowded cell can leave the very first lock active
+  // long after the route has ordered a return. Ask the combat owner to
+  // release only that live melee lock. It protects predicted kills and
+  // enemies already below the finishing threshold.
+  function releaseGroup(pose,live) {
+    const {combat,host,loot}=bot, id=combat.locked;
+    if (!id || run.reason!=="crowded" || !(run.maxCrowd>=4) || run.attempts || run.released ||
+        run.entry==null || !(c.now-run.exit>=500) || pose.objCellId>>>16!==run.lb ||
+        bot.kernel?.action!=="Combat" || !host.RecallToLifestone || m.cooldown.recall>c.now ||
+        c.goal || m.pending || c.killPending || loot?.pendingItem || loot?.reservePickup ||
+        host.snap?.busy || host.snap?.castBusy || host.itemActionToken || supplyBusy(c)) return;
+    const target=live?.find(p=>p.kind==="creature" && p.guid===id && p.objCellId>>>16===run.lb &&
+      Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=15);
+    if (target && combat.yieldForRetreat?.(id)) {
+      run.released=true;
+      emit("dungeon-release",{lb:run.lb,state:"Combat",wcid:target.wcid,crowd:run.maxCrowd,
+        elapsedMs:c.now-run.exit,hp:c.stats.vitals[1].current});
+    }
+  }
+
+  // Measure movement even while the support slot is healing. A busy
+  // item slot still blocks the order, but a completed heal shouldn't
+  // cost a second 1.5 s of immobility. Never persist across sessions.
+  function sameStop(pose) {
+    return stopped?.run===run && stopped.pose.objCellId===pose.objCellId &&
+      c.now>=stopped.last && c.now-stopped.last<=1000 && distance(stopped.pose,pose)<=.3;
+  }
+  function returnReady(pose) {
+    return !!(run?.phase==="return" && pose?.objCellId && !bot.combat.locked && !c.goal &&
+      !m.pending && !supplyBusy(c) && sameStop(pose) && c.now-stopped.at>=1500);
+  }
+
   function observe(pose, items, live, graph, excluded) {
     if (state.recovery && pose?.objCellId) {
       const hp = c.stats.vitals[1];
@@ -1001,7 +1038,7 @@ export function dungeonStudy(c,field) {
       else if (hp?.max > 0 && hp.current >= hp.max * .35) settle("recovered");
       else if (m.lastXp > state.recovery.xp) settle("xp");
     }
-    if (m.recoveringSince != null || !pose?.objCellId) return;
+    if (m.recoveringSince != null || !pose?.objCellId) { stopped=undefined; return; }
     const block = pose.objCellId >>> 16;
     const indoor = isEnvCellId(pose.objCellId);
     if (!run) {
@@ -1037,6 +1074,10 @@ export function dungeonStudy(c,field) {
       if (stamina?.max > 0) run.minStamina = Math.min(run.minStamina ?? Infinity,stamina.current);
     }
     if (run.entry != null) trackVitals();
+    if (run.phase!=="return" || m.pending || c.goal || bot.combat.locked || !indoor ||
+        bot.router?.state==="WALK" || bot.router?.state==="PORTAL") stopped=undefined;
+    else if (sameStop(pose)) stopped.last=c.now;
+    else stopped={run,pose:{...pose},at:c.now,last:c.now};
     if (m.pending) return;
     if (run.phase==="linked") {
       if (!run.castAt && duration<=12000 && clearForRecall(c,pose,live) &&
@@ -1090,8 +1131,10 @@ export function dungeonStudy(c,field) {
         emit("dungeon-wait", { lb:run.lb, elapsedMs:duration, attempts:run.attempts || 0,
           combat:!!bot.combat.locked, supply:supplyBusy(c), busy:!!(host.snap?.busy || host.snap?.castBusy),
           action:bot.kernel?.action, mode:host.snap?.combatMode, goal:c.goal?.kind, item:!!host.itemActionToken,
+          stoppedMs:stopped ? c.now-stopped.at : 0, released:run.released,
           cooldown:Math.max(0,(run.recallAfter || 0) - c.now,(m.cooldown.recall || 0) - c.now) });
       }
+      releaseGroup(pose,live);
       recovery.clear(pose,true);
       return;
     }
@@ -1394,7 +1437,7 @@ export function dungeonStudy(c,field) {
       run.recallAfter = c.now + 30000;
     }
   }
-  return { consider, observe, options, order, sent, finish,
+  return { consider, observe, options, order, sent, finish, returnReady,
     path(g,pose,found) {
       if (!run || run.lb !== g.dungeon || (run.phase !== "hub" && run.phase !== "approach")) return;
       // Called only after the occupied cell's graph has loaded. Allow

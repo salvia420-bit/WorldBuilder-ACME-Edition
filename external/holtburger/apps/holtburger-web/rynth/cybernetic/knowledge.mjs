@@ -45,6 +45,7 @@ export function collectEvidence(root, atlas, current) {
     const key = JSON.stringify([wcid, predicate, value]);
     if (!evidence.has(key)) evidence.set(key, { basis: "observation", ...subject, predicate, value, samples: 0 });
     evidence.get(key).samples++;
+    return evidence.get(key);
   }
   for (const dir of readdirSync(root, { withFileTypes: true })) {
     if (!dir.isDirectory() || dir.name === current || !/^[a-z][a-z0-9-]{0,38}$/.test(dir.name)) continue;
@@ -55,7 +56,7 @@ export function collectEvidence(root, atlas, current) {
       db.exec("PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF");
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='events' AND type='table'").get()) continue;
       let valid = false, order, stock, approach, gate, shop, entry;
-      const crowded=new Set(),fights=new Set();
+      const crowded=new Map(),fights=new Set();
       // Only the last resolved visit per campaign votes on each approach.
       // A failed trade or an empty shelf says nothing about the doorway.
       const visits = new Map();
@@ -74,11 +75,13 @@ export function collectEvidence(root, atlas, current) {
           // Only a witnessed crowd at a matched entrance transfers.
           // Different builds can have very different success rates.
           if (e.entered && e.name===entry.name && e.lb===entry.lb && e.indoorMs>0 && e.indoorMs<=30000 &&
-              e.at>=entry.arrived && e.at-entry.arrived<=90000 && e.crowd>=4 &&
-              e.closeCall && !crowded.has(entry.wcid) &&
+              e.at>=entry.arrived && e.at-entry.arrived<=90000 && Number.isInteger(e.crowd) && e.crowd>=4 &&
+              e.closeCall===true &&
               atlas.prepare("SELECT 1 FROM dungeon WHERE lb=? AND name=?").get(e.lb,e.name)) {
-            crowded.add(entry.wcid);
-            note(entry.wcid,"entryCrowd",e.lb);
+            const key=entry.wcid+":"+e.lb;
+            const hazard=crowded.get(key) || note(entry.wcid,"entryCrowd",e.lb);
+            crowded.set(key,hazard);
+            hazard.maximum=Math.max(hazard.maximum || 0,e.crowd);
           }
           entry=undefined;
         }

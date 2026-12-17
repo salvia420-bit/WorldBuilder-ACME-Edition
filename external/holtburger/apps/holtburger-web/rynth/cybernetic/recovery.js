@@ -8,6 +8,7 @@ import { blockedScoutHere } from "./roaming.js";
 import { postureStudy } from "./posture.js";
 import { staminaBreak } from "./readiness.js";
 import { assignedQuarry, encounterReview } from "./prospect.js";
+import { awareness } from "./awareness.js";
 
 const key = "recover::field";
 const staminaKey = "recover::stamina";
@@ -602,6 +603,31 @@ export function fieldFatigue(c) {
 export function fieldRest(c) {
   const { host, combat } = c.bot;
   const posture = postureStudy(c);
+  let lookout;
+  // A tired traveller can run through several camps looking for 48 m
+  // of empty terrain. After a sustained search, allow a standing stop
+  // near a few identified weak creatures, well outside their awareness.
+  // A new arrival, closing contact or uncertain identity ends the stop.
+  function enoughRoom(pose,live,emergency) {
+    const bystanders=new Map();
+    for (const p of live) {
+      if (p.kind!=="creature" || isEnvCellId(p.objCellId)) continue;
+      const metres=distance(pose,p);
+      if (metres>48) continue;
+      const levels=c.research?.creatureLevels, level=levels?.[p.wcid];
+      const range=emergency && awareness(p,levels);
+      if (!emergency || !(level>0 && level<.6*c.stats.level && range>=0) ||
+          !((p.objCellId&65535)>=1 && (p.objCellId&65535)<=64) ||
+          !(metres>Math.max(28,2*range,range+16))) return false;
+      const initial=lookout?.get(p.guid);
+      if (lookout && (!initial || p.wcid!==initial.wcid || metres<initial.metres-2)) return false;
+      bystanders.set(p.guid,initial || {wcid:p.wcid,metres});
+      if (bystanders.size>3) return false;
+    }
+    if (bystanders.size) lookout=bystanders;
+    else lookout=undefined;
+    return true;
+  }
   function busy(m) {
     if (!m.assignment) return false;
     const task=m.assignment;
@@ -636,9 +662,17 @@ export function fieldRest(c) {
       !m.roaming?.departing && !busy(m) && !(m.exploreUntil > c.now) &&
       pose?.objCellId && !isEnvCellId(pose.objCellId) && c.bot.kernel?.action !== "Supplies";
     const purpose = withdrawing ? key : tired ? staminaKey : undefined;
+    const run=m.fatigue;
+    const emergency=purpose===staminaKey && run && !run.dungeon && !run.supplier && !run.surface &&
+      !m.assignment && c.now-run.start>=15000 && (fraction<=.18 || resting && goal.lookout) &&
+      hp>=.75*c.stats.vitals[1].max && c.stats.level>=10 && c.pack?.()?.kitUses>=3 &&
+      (host.nearbyRangeM>=60 || host.nearbyRangeM===0);
+    const previous=lookout;
     const quiet = purpose && hp > 0 && !(hp < lastHp) && !combat.locked &&
       (host.nearbyRangeM >= 48 || host.nearbyRangeM === 0) && combat.underAttack?.() === false &&
-      !live.some(p => p.kind === "creature" && !isEnvCellId(p.objCellId) && distance(pose, p) <= 48);
+      enoughRoom(pose,live,emergency) && !(lookout && !previous && (resting || probe));
+    if (!quiet) lookout=undefined;
+    if (lookout && !previous) quietSince=undefined;
     const radius=withdrawing && m.healthRestStudy?.lying?.n>=2 && c.pack?.()?.kitUses===0 ? 48:60;
     posture.observe(goal, quiet && (host.nearbyRangeM >= radius || host.nearbyRangeM === 0) &&
       !live.some(p => p.kind === "creature" && distance(pose, p) <= radius));
@@ -679,6 +713,7 @@ export function fieldRest(c) {
         c.now-run.start <= 45000 && !run.fieldBreaks && !run.target &&
         c.stats.vitals[1].current >= c.stats.vitals[1].max * .75;
       return { ...pose, key:staminaKey, kind:"recover", score:60, distance:0,
+        lookout:lookout?.size,
         initialStamina:st.current, reserve:extended ? Math.ceil(st.max * .40) : run?.target,
         fieldBreak:!!(extended || run?.fieldBreaks),
         critical:!!run && (!!run.dungeon || !!run.surface || extended || !!run.fieldBreaks || staminaFraction(c.stats) <= .05) };
@@ -708,7 +743,10 @@ export function fieldRest(c) {
       run.fieldBreaks=0;
       c.emit("field-rest",{ stamina:goal.initialStamina, target:goal.reserve, repeated:run.repeated });
     }
-    if (host.snap.combatMode === 1) return posture.begin(goal);
+    if (host.snap.combatMode === 1) {
+      if (!goal.lookout) return posture.begin(goal);
+      return;
+    }
     if (goal.requestedAt == null) {
       goal.requestedAt = c.now;
       host.ChangeCombatMode(1);
@@ -732,6 +770,7 @@ export function fieldRest(c) {
       const change = staminaFraction(c.stats) != null ? c.stats.vitals[3].current - goal.initialStamina : undefined;
       c.memory.lastBreak = staminaBreak({ at:c.now, outcome, change, elapsedMs:c.now-goal.start });
       c.emit("stamina-rest", { outcome, elapsedMs: c.now - goal.start, change, postureHold:goal.postureHold,
+        lookout:goal.lookout,
         ...posture.finish(goal,outcome,change) });
       return;
     }
