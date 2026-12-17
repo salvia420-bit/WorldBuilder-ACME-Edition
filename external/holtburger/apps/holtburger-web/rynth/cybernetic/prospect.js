@@ -1296,7 +1296,7 @@ export function fieldStudy(c) {
           seen.add(p.key);
           return true;
         })].map(p=>({key:"field:"+p.key,plan:p,walkMs:200*p.metres,
-          trial:p.metres<=Math.min(1200,challenge.metres+300) && p.samples>=2,
+          trial:p.metres<=Math.min(1200,challenge.metres+300) && p.samples>=2 && p.target<=c.stats.level,
           excluded:p===challenge && !mixed ? undefined : !reachable(p) ? "no-leg" :
             p.outlier || p.score<challenge.score-1 ? "weak-lead" :
             (p.exposure?.penalty || 0)>(challenge.exposure?.penalty || 0) ||

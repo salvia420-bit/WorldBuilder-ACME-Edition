@@ -634,12 +634,17 @@ node --no-warnings rynth/cybernetic/route_report.mjs \
   their time in the monitor and stay outside completed-trip averages.
   The map groups outdoor observations into 144 m squares and indoor
   observations by landblock and elevation. The flow assigns one activity
-  and one eventual trip outcome to each observed segment.
+  and one eventual trip outcome to each observed segment. A planned
+  recovery ends the previous local hunt. The following departure owns
+  that rest even when the pilot withdraws without a fight. A trip that
+  began before a restart stays partial on both sides of the break.
 * `route_feed.mjs` reads a fixed prefix of each compatible journal in time
   order. The warmup is in hours. Decisions use evidence available at that
   time. A later outcome can label only the chosen route. Old journals
   with missing alternatives, personal buffs or equipment evidence cannot
-  reconstruct those facts. Build markers identify a change or restart.
+  reconstruct those facts. A busy journal clears the current suggestion
+  and retries on the next refresh. A window containing an interruption,
+  build change or restart stays out of the rollout comparison.
 * The live supervisor uses twelve hours of observations. It shares
   verified, directed access and trade evidence and comparable trip
   totals. Keep each pilot's portal links, obligations and inventory
@@ -653,6 +658,8 @@ node --no-warnings rynth/cybernetic/route_report.mjs \
   checks the current map, threats, inventory, prices, stamina and HP.
   A missing or stale graph leaves the ordinary choice in force.
   `route-choice` logs alternatives, estimates, disagreements and guards.
+  The decision table separates missing evidence from past visits omitted
+  for a different direction, level, readiness or starting area.
   Set a shared `--route-epoch` after an actual access or routing change
   to reduce the weight of earlier failures. Raw counts stay intact.
 * A repeated transition requires a recent strongly connected component,
@@ -660,6 +667,13 @@ node --no-warnings rynth/cybernetic/route_report.mjs \
   no intervening progress. A poor rate can favor a safer supported
   alternative. When evidence runs out the controller may test one
   untried eligible route per window. Emergency exits remain available.
+* A dry field needs at least eight active minutes and eight matched
+  fights, at most one third near level and fewer than 0.24 near-level
+  fights per minute. When the controller is already leaving for an
+  untested field, `shorter-trial` can compare another untested site.
+  Require a walk at least 15% shorter, two or more observations and a
+  near-level target no higher than the pilot. Keep every usual check
+  for hazards, passable terrain and reserves.
 * For rollout, collect at least three comparable windows on the same
   pilot, build and epoch in each mode, with at least 20 active minutes
   and 80% observation coverage for both stamina and burden. A trial needs
@@ -721,8 +735,11 @@ in the book. Emergency health and stamina spending retain priority.
 Rynth chooses the highest usable known tier of Blood Drinker, Heart Seeker,
 Defender and Swift Killer. A quiet casting window allows a short switch
 to a caster, a verified aura, then a return to the melee setup. Inspect
-`aura-result` for the server effect and its remaining time. Having the
-skill does not guarantee the character can afford the supplies.
+`aura-result` for the server effect and its remaining time. A `retained`
+result means RynthSuite kept an existing enchantment and the pilot can
+restore the weapon. Only a new verified effect earns a cast receipt.
+The web host and buff loop share the first observation time for each
+spell and layer until the session changes.
 
 Item skill 135 is the current working floor for Lifestone Tie, Lifestone
 Recall and portal recalls. The primary and secondary portal ties require
@@ -934,7 +951,12 @@ three seconds to start moving before the 4 m close defense limit applies.
 Each 2 m of observed movement on a withdrawal walk renews the three
 seconds. `retreat-stall` counts interruptions of a breadcrumb retreat
 after damage and at least six seconds without 1.5 m of displacement.
-The controller leaves active locks, recalls and pending operations alone.
+On a hunt detour, three visible enemies at least 50% above the pilot
+within 48 m can trigger `preContact` withdrawal if the walk gets closer.
+A single caster can warrant releasing a melee lock after repeated damage
+and at least three spent kit charges over ten seconds. The current scan,
+active target and combat loop must still agree. A pending kill, heal,
+recall or transaction retains control.
 
 After a confirmed shop opening, `shop-quote` records observable terms,
 eligible spares, how many pass the price and category checks, and the

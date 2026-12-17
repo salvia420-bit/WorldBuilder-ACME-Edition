@@ -395,6 +395,10 @@ function flowChart(){
 }
 function choices(){
  const c=D.comparisons;
+ const prior=a=>Object.entries(a.omitted||{}).filter(([,v])=>v).map(([k,v])=>v+" "+k).join(", ");
+ const basis=a=>a.excluded || (a.safe===false?"Risk recorded":a.supported?"Supported":
+   a.resolved>0?"Limited history":a.attempts>0?"Unresolved":a.eligibleTrial?"Eligible trial":
+   a.eligibleTrial===false?"No trial":a.resolved===0?"No comparable trip":"");
  put("decisionCount",num(sum(c.scopes,"n"))+" comparisons · "+sum(c.scopes,"disagreements")+" disagreements");
  const rows=Object.entries(D.rollout).map(([n,r])=>tr([tag(n),esc(r.mode||"—"),esc(r.state),
   (r.control?.windows??"—")+" / "+(r.trial?.windows??"—"),num(r.control?.rate,3),num(r.trial?.rate,3),num(r.trial?.applied),num(r.trial?.deaths)]));
@@ -405,9 +409,9 @@ function choices(){
  const explain=items=>items.length?table(["UTC","Pilot","Scope","Controller","Suggested","Choice in log","Reason","Guard","Changed"],
   [...items].reverse().map(r=>tr([stamp(r.time),tag(r.pilot),esc(r.scope),esc(r.baseline)+(r.baselineVia?" via "+esc(r.baselineVia):""),
    esc(r.suggested)+(r.suggestedVia?" via "+esc(r.suggestedVia):""),esc(r.actual)+(r.actualVia?" via "+esc(r.actualVia):""),esc(r.reason),esc(r.guard),r.applied?"Yes":"No"])))+
-  detail("Eligible alternatives and exclusions",table(["UTC","Pilot","Destination","Via","Resolved / attempted","Successes","Pilots","Near/min","Est. s","Offers","Excluded","Observed outcome"],
+  detail("Eligible alternatives and exclusions",table(["UTC","Pilot","Destination","Via","Resolved / attempted","Successes","Pilots","Near/min","Est. s","Offers","Evidence or exclusion","Prior trips omitted","Observed outcome"],
   [...items].reverse().flatMap(r=>r.alternatives.map(a=>tr([stamp(r.time),tag(r.pilot),esc(a.name),esc(a.via),num(a.resolved)+" / "+num(a.attempts),num(a.successes),num(a.pilots),
-   num(a.rate,3),num(a.estimatedMs/1000),num(a.offers),esc(a.excluded),a.observed?a.observed.near!=null?a.observed.near+" near in "+num(a.observed.ms/60000,1)+" min":
+   num(a.rate,3),num(a.estimatedMs/1000),num(a.offers),esc(basis(a)),esc(prior(a)),a.observed?a.observed.near!=null?a.observed.near+" near in "+num(a.observed.ms/60000,1)+" min":
    a.observed.reached==null?"Pending":(a.observed.reached?"Reached · "+num(a.observed.sold)+" sold · "+num(a.observed.elixirs)+" elixirs":"Failed")+
    " · "+num(a.observed.ms/1000,1)+" s":"Unknown"]))))):none("No choices in this group.");
  put("diff",explain(c.exceptions));
@@ -416,9 +420,9 @@ function choices(){
 function routes(){
  const ready=b=>b.length?(+b[0]*5+1)+"–"+(+b[0]*5+5)+" · "+esc(b.slice(1).join(" ")):"—";
  put("trips",detail("Trip estimates by origin and readiness",table(
-  ["Hunt","Via","From","Readiness","Resolved","Open","Pilots","Min","Near","Near/min","Deaths","Failed","Safe exits"],
-  D.trips.map(t=>tr([esc(t.name),esc(t.via),esc(t.from),ready(t.bands),t.resolved,t.partial,t.pilots,num(t.ms/60000,1),t.near,num(t.rate,3),t.deaths,t.failed,t.exits]))))+
-  '<p>Readiness shows level range, HP reserve, stamina reserve, overload, usable kit, elixir, magic and quest stage. A question mark means unavailable.</p>');
+  ["Hunt","Via","From","Readiness","Resolved","Partial","Pilots","Min","Near","Near/min","Deaths","Risky trips","Failed","Safe exits"],
+  D.trips.map(t=>tr([esc(t.name),esc(t.via),esc(t.from),ready(t.bands),t.resolved,t.partial,t.pilots,num(t.ms/60000,1),t.near,num(t.rate,3),t.deaths,t.risky,t.failed,t.exits]))))+
+  '<p>Readiness shows level range, HP reserve, stamina reserve, overload, usable kit, elixir, magic and quest stage. A question mark means unavailable. Risky trips had a death, close call, overload or exhaustion.</p>');
  const filtered=D.edges.filter(e=>e.action===$("edgeFilter").value);
  put("edges",detail("Directed attempts · "+filtered.length+" groups",table(
   ["Action","From","To","Readiness","Success / resolved","Pending","Pilots","Median s","Cost/success s","Latest success","Results","Typical supply change"],

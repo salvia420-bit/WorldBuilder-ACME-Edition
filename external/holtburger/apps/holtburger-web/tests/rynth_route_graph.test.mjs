@@ -197,6 +197,47 @@ test("one clock from first-scroll preparation to a safe return and critical reco
   assert.equal(total(j.segments.filter(s=>s.kind==="Recover"),"ms"),21000);
 });
 
+test("a Tusker Cave preparation belongs to the next trip, including a crowded zero-kill exit",()=>{
+  for (const rest of ["dungeon-rest","shop-rest","field-transit-rest","journey-prepare"]) {
+    const {j,send,sample}=replay();
+    send(30000,"combat-yield",{wcid:11,level:25,gain:750});
+    send(54000,rest,{lb:23366});
+    send(128498,"stamina-rest",{outcome:"success"});
+    send(128498,"dungeon-plan",{lb:23366,level:25,prepMs:74498});
+    sample(181290,floor);
+    send(190198,"dungeon-phase",{phase:"return"});
+    send(207398,"arrival",{cell:field.objCellId});
+    send(207915,"dungeon-result",{lb:23366,reason:"crowded",entered:true,landingHp:122,returnMs:17717});
+    sample(208521);
+    const [local,trip]=j.trips;
+    assert.equal(local.near,1);
+    assert.equal(local.ms,54000);
+    assert.equal(trip.ms,153915);
+    assert.equal(trip.near,0);
+    assert.ok(trip.safeExit);
+    assert.equal(j.open.origin,area(field));
+    assert.equal(total(j.segments.filter(s=>s.kind==="Recover"),"ms"),74498);
+    assert.equal(total(j.segments,"ms"),208521);
+    assert.equal(local.ms+trip.ms+j.open.ms,208521);
+  }
+});
+
+test("resuming midway through preparation does not produce a short completed trip",()=>{
+  const {j,send,sample}=replay();
+  send(100,"dungeon-rest",{lb:315});
+  sample(102301);
+  send(102301,"disconnect");
+  send(102301,"session");
+  sample(102301);
+  send(165969,"dungeon-plan",{lb:315,prepMs:165869});
+  send(266460,"dungeon-result",{lb:315,reason:"blocked",duration:266360});
+  assert.equal(j.trips.length,2);
+  assert.ok(j.trips.every(t=>t.partial));
+  assert.equal(j.trips.at(-1).ms,164159);
+  assert.equal(total(j.trips,"ms"),266460);
+  assert.equal(tripWeight(j.trips).resolved,0);
+});
+
 test("a pincer has a pickup, a separate delivery and at most one paid reward",()=>{
   const {j,send}=replay();
   const trophy={wcid:10844,recipient:10842,listedXp:750000};
@@ -277,6 +318,34 @@ test("without a safe comparison log uncertainty and bound exploration by the rev
   assert.equal(compareRoutes(g,[base,alt],full,{canTrial:false}).index,0);
   assert.equal(compareRoutes(g,[base,{...alt,excluded:"threat"}],full).index,0);
   assert.equal(compareRoutes(g,[base,{...alt,trial:false}],full).index,0);
+});
+
+test("a dry field can shorten one untested walk without overriding a measured or protected plan",()=>{
+  const g=graph();
+  g.trips={};
+  g.recent=.08;
+  g.activity={ms:reviewMs,matched:22,near:2};
+  const pick=(b={},p={},flags={})=>compareRoutes({...g,...b},[base,{...alt,trial:true,...p}],full,
+    {scope:"field",...flags});
+  const change=pick();
+  assert.equal(change.index,1);
+  assert.equal(change.reason,"shorter-trial");
+  assert.equal(change.trial,true);
+  assert.equal(pick({}, {}, {canTrial:false}).reason,"trial-cooldown");
+  for (const scope of ["dungeon","town","scout",undefined]) assert.equal(pick({}, {}, {scope}).index,0);
+  for (const p of [{walkMs:85000},{trial:false},{trial:undefined},{safe:false},{excluded:"threat"}])
+    assert.equal(pick({},p).index,0);
+  for (const b of [{recent:.4},{recent:null},{activity:{matched:3,near:0,ms:reviewMs}},
+      {activity:{matched:8,near:0,ms:400000}},{activity:{matched:8,near:4,ms:reviewMs}},
+      {trips:{[base.key]:[observed(base.key,1,1)]}},
+      {trips:{[alt.key]:[observed(alt.key,0,1,{partial:true})]}}])
+    assert.equal(pick(b).index,0);
+  g.trips[base.key]=[observed(base.key,5,2,{ready:{...full,active:4}}),
+    observed(base.key,0,3,{via:"Yaraq"}),observed(base.key,3,4,{ready:{...full,level:36}})];
+  const row=pick().rows[0];
+  assert.deepEqual(row.omitted,{direction:1,level:1,readiness:1,origin:0});
+  assert.equal(row.resolved,0);
+  assert.equal(row.rate,null);
 });
 
 test("pool time once including failures, never count a pending trip or add timed edges again",()=>{
@@ -498,7 +567,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { routeFeed, routeWorld } from "../rynth/cybernetic/route_feed.mjs";
+import { routeBusy, routeFeed, routeWorld } from "../rynth/cybernetic/route_feed.mjs";
 import { replayRoutes } from "../rynth/cybernetic/route_replay.mjs";
 
 function journalFixture(t) {
@@ -521,6 +590,27 @@ function journalFixture(t) {
   send(0,"sample",{...full,pose:field});
   return {db,events,root,send};
 }
+
+test("a busy journal clears a decision window and can resume without replaying earlier awards",t=>{
+  const {db,root,send,events}=journalFixture(t);
+  const f=routeFeed(root,["solo"],{...routeWorld(db),detail:false});
+  const award={gain:200,wcid:11,level:25};
+  send(1,"controller-build",{policy:"test"});
+  send(10,"combat-yield",award);
+  const j=f.refresh(0,1000100).get("solo");
+  events.exec("BEGIN EXCLUSIVE");
+  send(120,"combat-yield",award);
+  try {
+    assert.throws(()=>f.refresh(0,1000300),routeBusy);
+    assert.equal(j.receipts.length,1);
+    assert.equal(routeBusy(new Error("bad journal")),false);
+  } finally {events.exec("COMMIT");}
+  send(200,"route-unavailable",{retry:true});
+  f.refresh(0,1000300);
+  assert.equal(j.receipts.length,2);
+  assert.equal(projectWindow(j,1000002,1000300).mode,"mixed");
+  assert.equal(projectWindow(j,1000300,1000400).mode,"shadow");
+});
 
 test("a fixed paged prefix releases the writer and refresh never reimports a receipt",t=>{
   const {db,root,send,events}=journalFixture(t);

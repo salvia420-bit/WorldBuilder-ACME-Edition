@@ -65,7 +65,7 @@ function median(values) {
   return n ? n%2 ? values[i] : (values[i-1]+values[i])/2 : null;
 }
 
-const supplies=["burden","kitUses","kits","elixirs","potions","tapers","lead","pyreals"];
+const supplies=["burden","kitUses","kits","elixirs","potions","tapers","lead","iron","copper","pyreals"];
 export function edgeWeight(rows) {
   const done=rows.filter(a=>typeof a.ok==="boolean"), successes=done.filter(a=>a.ok);
   const elapsed=done.reduce((ms,a)=>ms+a.ms,0);
@@ -193,8 +193,10 @@ function estimate(graph,choice,state) {
     return {key,near,matched,ms,rate:graph.recent,forecast:graph.recent,continuing:true,
       attempts:0,resolved:0,pilots:1,safe:true,supported:false};
   }
-  const matches=t=>similar(t.level,state.level) && sameBand(t.bands,band);
-  const history=(graph.trips[key] || []).filter(t=>matches(t) && (t.via || "")===(choice.via || ""));
+  const past=graph.trips[key] || [];
+  const sameWay=past.filter(t=>(t.via || "")===(choice.via || ""));
+  const peers=sameWay.filter(t=>similar(t.level,state.level));
+  const history=peers.filter(t=>sameBand(t.bands,band));
   // Departures within the same area have the best travel estimate. A
   // site-only prior from elsewhere remains visible with lower confidence.
   const local=history.filter(t=>t.launch===graph.here);
@@ -212,14 +214,16 @@ function estimate(graph,choice,state) {
     const e=graph.edges[k];
     if (e?.costMs!=null) {costMs+=e.costMs;edges++;}
   }
-  return {key,via:choice.via,...row,exact,supported,safe:riskFree,loop:flag,
+  return {key,via:choice.via,...row,exact,supported,safe:riskFree,loop:flag,eligibleTrial:choice.trial,
+    omitted:past.length>row.attempts ? {direction:past.length-sameWay.length,level:sameWay.length-peers.length,
+      readiness:peers.length-history.length,origin:history.length-row.attempts} : undefined,
     edgeCostMs:edges ? costMs : null,estimatedMs:row.resolved ? row.ms/row.resolved :
       edges ? (choice.walkMs || 0)+costMs : choice.walkMs};
 }
 
 // The first row is always the controller's choice. Rejected candidates
 // are retained for diagnosis only, including in shadow mode.
-export function compareRoutes(graph,choices,state,{canTrial=true,margin=.15,dryRate=.24}={}) {
+export function compareRoutes(graph,choices,state,{canTrial=true,margin=.15,dryRate=.24,scope}={}) {
   if (!choices.length || choices[0].excluded) return;
   const rows=choices.map(c=>c.excluded ? {key:c.key,via:c.via,excluded:c.excluded} : estimate(graph,c,state));
   const [base,...others]=rows;
@@ -228,9 +232,14 @@ export function compareRoutes(graph,choices,state,{canTrial=true,margin=.15,dryR
     .sort((a,b)=>b.forecast-a.forecast);
   const alternative=supported[0];
   const benchmark=graph.recent || 0;
-  const poor=base.continuing ? base.matched>=8 && base.near*3<=base.matched &&
-      base.ms>=8*60000 && base.rate<dryRate :
-    base.resolved>=2 && base.forecast<=benchmark*.7;
+  const recent=graph.activity;
+  const dry=recent?.matched>=8 && recent.near*3<=recent.matched && recent.ms>=8*60000 &&
+    graph.recent!=null && graph.recent<dryRate;
+  const poor=base.continuing ? dry : base.resolved>=2 && base.forecast<=benchmark*.7;
+  // When a dry field already prompted an expedition and neither
+  // destination has a comparable visit, test a shorter peer approach.
+  // Distance alone cannot displace a measured route or justify travel.
+  const shorter=scope==="field" && dry && !base.continuing && !base.attempts && !base.loop;
   const missing=!!base.loop && !alternative;
   const discount=!!base.loop && !!alternative && base.loop.rate<.7*alternative.forecast &&
     base.loop.rate<=Math.max(benchmark,alternative.forecast*.5);
@@ -241,14 +250,14 @@ export function compareRoutes(graph,choices,state,{canTrial=true,margin=.15,dryR
     best=alternative;
     reason=discount ? "repeated-low-yield" : "supported-rate";
   } else if (base.supported) reason="retain-rate";
-  if (best===base && (poor || missing && base.loop.near===0)) {
-    const untested=candidates.filter(r=>!r.attempts && !r.loop &&
-      choices[rows.indexOf(r)].trial!==false && r.estimatedMs>0)
+  if (best===base && (poor || shorter || missing && base.loop.near===0)) {
+    const untested=candidates.filter(r=>!r.attempts && !r.loop && r.eligibleTrial!==false && r.estimatedMs>0 &&
+      (!shorter || r.eligibleTrial && r.estimatedMs<=(1-margin)*base.estimatedMs))
       .sort((a,b)=>a.estimatedMs-b.estimatedMs);
     if (untested.length && canTrial) {
       best=untested[0];
       trial=true;
-      reason="bounded-trial";
+      reason=shorter ? "shorter-trial":"bounded-trial";
     } else if (untested.length) reason="trial-cooldown";
   }
   return {rows,index:rows.indexOf(best),reason,missing,discount,trial,

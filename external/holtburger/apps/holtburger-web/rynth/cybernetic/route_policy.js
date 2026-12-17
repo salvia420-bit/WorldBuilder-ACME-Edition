@@ -63,7 +63,7 @@ export function selectRoute(c,scope,pose,choices,emit=c.emit) {
       state.burden>0 && state.burden<=100 && state.kitUses>=3) ? "reserve" : undefined;
   const g={...snapshot,here,at:c.now};
   const canTrial=!(m.routeTrialUntil>c.now);
-  const result=scope==="buyer" ? buyers(g,choices,canTrial) : compareRoutes(g,choices,state,{canTrial});
+  const result=scope==="buyer" ? buyers(g,choices,canTrial) : compareRoutes(g,choices,state,{canTrial,scope});
   if (!result) return first;
   const {index,reason,rows,missing,discount,trial,uncertain}=result;
   const use=c.routeMode===scope && !guard && index>0;

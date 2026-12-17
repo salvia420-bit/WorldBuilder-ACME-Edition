@@ -7,6 +7,7 @@ import { signature } from "./knowledge.mjs";
 const source="journal";
 const incomplete=new Set(["session","disconnect","end","run","cutoff","refresh"]);
 const recoveries=new Set(["rest","fatigue","recover","recovery","heal"]);
+const preparation=new Set(["dungeon-rest","shop-rest","journey-prepare","field-transit-rest"]);
 const safeKey=k=>/^shop:\d+:\d+(,\d+)?$/.test(k);
 const keyOf=e=>e.dungeon ? "dungeon:"+e.dungeon : e.creature && /^\d+,\d+$/.test(e.fieldKey) ?
   "field:"+e.fieldKey : e.creature ? "via:"+e.exit+":"+e.creature :
@@ -47,7 +48,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
   }
   function finish(reason,extra={}) {
     if (!trip) return;
-    const partial=incomplete.has(reason);
+    const partial=!!trip.missingStart || incomplete.has(reason);
     Object.assign(trip,{reason,partial,end:at,time,after:state,...extra});
     if (trip.ms || trip.route || trip.xp || trip.deaths || trip.near) trips.push(trip);
     trip=phase=route=recovery=withdrawal=shopRest=undefined;
@@ -178,8 +179,9 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       return;
     }
     if (!valid) return;
-    if (type==="controller-build") {
-      build=e.policy;
+    if (type==="controller-build" || type==="route-unavailable") {
+      if (type==="controller-build") build=e.policy;
+      else if (!e.retry) mode="off";
       builds.push({...stamp(),time});
       return;
     }
@@ -194,8 +196,8 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       state=readiness(e.stock ? e : {...e,stock:magic});
       // The campaign clock spans logins. The first few ticks can be
       // journaled before the new session has its first sheet and pose.
-      if (trip && !trip.ready.level && state.level) {
-        trip.ready=state;
+      if (trip) {
+        if (!trip.ready.level && state.level) trip.ready=state;
         trip.origin ??= here;
       }
       lastSample=e.at;
@@ -220,7 +222,14 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     if (type==="dungeon-review") lastReview=e;
     if ((detail || onChoice) && ["route-choice","field-transit-plan","journey","dungeon-plan","decision"].includes(type))
       logChoice(type,e);
-    if (type==="shop-rest") shopRest={at,scroll:e.scroll};
+    // A planned rest commits time before the pilot knows which route
+    // will still be feasible. End a local hunt now, keep any shopping
+    // on this trip, then bind the actual destination at departure.
+    if (preparation.has(type)) {
+      if (trip?.local) finish("preparing");
+      current().prepareUntil=at+170000;
+      if (type==="shop-rest") shopRest={at,scroll:e.scroll};
+    }
     if (type==="field-transit-plan") {
       const key=keyOf(e);
       if (e.creature || e.dungeon) {
@@ -253,11 +262,15 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     }
     if (type==="aura-plan") casting=true;
     if (type==="aura-result" || type==="aura-restore") casting=false;
-    if (["fatigue","dungeon-rest","journey-rest","shop-rest","journey-prepare","field-transit-rest"].includes(type))
-      resting=true;
+    if (preparation.has(type) || type==="fatigue" || type==="journey-rest") resting=true;
     if (["fatigue-end","dungeon-recovery","journey-resume","stamina-rest","rest-result"].includes(type))
       resting=false;
-    if (type==="arrival") disconnected=true;
+    if (type==="arrival") {
+      disconnected=true;
+      // A result can precede the first sample after recall. Never use
+      // the previous dungeon room as the origin of a new surface trip.
+      here=undefined;
+    }
     if (type==="retreat") phase="return";
     if (type==="retreat-end" && phase==="return") {
       if (withdrawal!=null && e.hp>0) finish("withdrawal",{safeExit:true,recoveryMs:at-withdrawal});
@@ -267,7 +280,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     if (type==="combat-yield") {
       const match=combatReceipt(levels,e);
       const t=current();
-      if (!t.route && !t.preparing && phase!=="shop" && here) {
+      if (!t.route && !t.preparing && !(t.prepareUntil>at) && phase!=="shop" && here) {
         t.route=route=area(e.pose) || here;
         t.launch=here;
         t.local=true;
@@ -302,6 +315,12 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       }
     }
     if (type==="contract-accepted" || type==="contract-completed" || type==="task-count") progress++;
+    // A resumed controller can inherit a preparation or approach from
+    // an earlier session. Its duration spans both fragments. Preserve
+    // the measured time in each, but neither is a complete trip.
+    if (trip && e.duration>trip.ms && (type==="field-transit-result" ||
+        type==="dungeon-result" && trip.route==="dungeon:"+e.lb ||
+        type==="journey-result" && trip.route==="field:"+e.key)) trip.missingStart=true;
     if (type==="dungeon-result" && trip?.route==="dungeon:"+e.lb) {
       const safeExit=!!(e.entered && e.returnMs>0 && e.landingHp>0);
       Object.assign(trip,{entered:e.entered ? trip.entered ?? at-(e.indoorMs || 0)-(e.returnMs || 0) : undefined,

@@ -8,7 +8,7 @@ import { signature } from "./knowledge.mjs";
 import { history } from "./route_history.mjs";
 import { comparable, edgeWeight, publicTrip, rate, repeatedRoutes, reviewMs } from "./route_graph.js";
 
-const kinds=`run session end disconnect controller-build sample decision outcome death arrival xp combat-yield
+const kinds=`run session end disconnect controller-build route-unavailable sample decision outcome death arrival xp combat-yield
   field-transit-plan field-transit-result field-transit-phase dungeon-plan dungeon-review dungeon-phase
   dungeon-result journey journey-arrival journey-result route-choice item-magic aura-plan aura-result aura-restore
   issue confirmed unconfirmed interrupted shop-quote shop-reroute door-state door-appraisal door-blocked door-crossed
@@ -30,10 +30,13 @@ export function campaigns(root) {
     /^[a-z][a-z0-9-]{0,38}$/.test(dir.name) && existsSync(join(root,dir.name,"campaign.sqlite"))).map(d=>d.name);
 }
 
-function* rows(root,name,after,start,end) {
+// Primary SQLite result codes, including extended BUSY and LOCKED.
+export const routeBusy=e=>e?.code==="ERR_SQLITE_ERROR" && [5,6].includes(e.errcode & 255);
+
+function* rows(root,name,after,start,end,live) {
   const db=new DatabaseSync(join(campaignFolder(root,name),"campaign.sqlite"),{readOnly:true});
   try {
-    db.exec("PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF; PRAGMA query_only=ON");
+    db.exec(`PRAGMA busy_timeout=${live ? 1000 : 5000}; PRAGMA trusted_schema=OFF; PRAGMA query_only=ON`);
     const endSeq=db.prepare("SELECT seq FROM events WHERE time<=? ORDER BY seq DESC LIMIT 1").get(end)?.seq;
     if (!endSeq || after>=endSeq) return;
     if (!after && start) {
@@ -62,7 +65,7 @@ export function routeFeed(root,names,options) {
     try {
       for (const [name,journal] of journals) {
         journal.expire(start);
-        const stream=rows(root,name,journal.cursor,start,end);
+        const stream=rows(root,name,journal.cursor,start,end,options.detail===false);
         const first=stream.next();
         if (!first.done) streams.push({journal,stream,row:first.value});
       }

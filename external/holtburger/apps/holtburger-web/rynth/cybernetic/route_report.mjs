@@ -156,7 +156,9 @@ function comparisons(reviews,describe) {
     baselineVia:r.baselineVia,actualVia:r.actualVia,suggestedVia:r.suggestedVia,applied:!!r.applied,trial:!!r.trial,
     alternatives:r.options.map(o=>({name:describe(o.key),via:o.via,excluded:o.excluded,rate:o.rate,
       pilots:o.pilots,attempts:o.attempts,resolved:o.resolved,estimatedMs:o.estimatedMs,offers:o.offers,
-      safe:o.safe,successes:o.successes,returns:o.loop?.returns,observed:o.observed && {...o.observed,trip:undefined}}))});
+      safe:o.safe,risky:o.risky,productive:o.productive,supported:o.supported,omitted:o.omitted,
+      eligibleTrial:o.eligibleTrial,successes:o.successes,returns:o.loop?.returns,
+      observed:o.observed && {...o.observed,trip:undefined}}))});
   return {scopes,exceptions:exceptions.map(show),examples:reviews.filter(r=>!r.disagreement).slice(-12).map(show)};
 }
 
@@ -239,7 +241,8 @@ export function report(root,names,end,windows=6,warmup=12) {
     for (const j of journals.values()) {
       trips.push(...j.trips.filter(t=>t.time>start && t.time<=end));
       if (j.open) trips.push(j.open);
-      attempts.push(...j.attempts.filter(a=>a.time>start && a.time<=end));
+      attempts.push(...j.attempts.filter(a=>a.time>start && a.time<=end),
+        ...j.pending.map(a=>({...a,ok:null,result:"in progress"})));
       cases.push(...preparations(j,start,end,describe));
     }
     for (const [i,w] of stats.windows.entries()) {

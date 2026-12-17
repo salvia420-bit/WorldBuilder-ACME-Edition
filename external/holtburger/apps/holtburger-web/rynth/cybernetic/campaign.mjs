@@ -15,7 +15,7 @@ import { formatTrials, trialEvidence } from "./evidence.mjs";
 import { evaluate, switchbacks } from "./evaluate.mjs";
 import { openViewer, browserOptions } from "./watch.mjs";
 import { collectEvidence, worldModel } from "./knowledge.mjs";
-import { routeFeed, routeSnapshot, routeWorld, campaigns } from "./route_feed.mjs";
+import { routeBusy, routeFeed, routeSnapshot, routeWorld, campaigns } from "./route_feed.mjs";
 import { routeModes } from "./route_policy.js";
 import { landscape } from "./landscape.js";
 import { lookupVitals, lookupGrounds, lookupSuppliers } from "./guide.mjs";
@@ -194,9 +194,9 @@ async function run(store) {
     try {
       feed=routeFeed(root,campaigns(root),{...routeWorld(atlas),detail:false});
       feed.refresh(Date.now()-routeFeedMs);
-    } catch {
+    } catch (e) {
       console.error("Route history unavailable. Continuing with ordinary choices.");
-      feed=undefined;
+      if (!routeBusy(e)) feed=undefined;
     }
   }
   const login = store.claim();
@@ -308,10 +308,12 @@ async function run(store) {
               const time=Date.now();
               const journals=feed.refresh(time-routeFeedMs,time);
               routes=routeSnapshot(journals,store.config.id,{time:time+1,epoch:routeEpoch,at:elapsed});
-            } catch {
-              // Missing evidence must never disconnect a healthy player.
-              store.log("route-unavailable",{at:elapsed});
-              feed=undefined;
+            } catch (e) {
+              // Clear the snapshot now. A busy journal can resume at
+              // its last processed sequence on the next normal refresh.
+              const retry=routeBusy(e);
+              store.log("route-unavailable",{at:elapsed,retry});
+              if (!retry) feed=undefined;
             }
             await page.evaluate(payload=>window.__bot.cybernetic.setRoutes(payload),{routes,revision:routeRevision});
             lastRoutes=elapsed;
