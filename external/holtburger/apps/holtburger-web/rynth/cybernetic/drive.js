@@ -32,7 +32,7 @@ import { abandonOnWithdrawal, blockedScout, clearingDanger, fieldRange, fieldStr
   retreatOptions, roamOptions, newThreat, saferHeading, turnScout, tryHop, stalledWalk, stalledContact, recoveryContact,
   elevatedExit, elevatedStall } from "./roaming.js";
 import { fieldRoutes } from "./terrain.js";
-import { fieldStudy, observeGrounds, pursuingPeer, passingThrough, travelRange, sharedQuarry } from "./prospect.js";
+import { fieldStudy, observeGrounds, pursuingPeer, preferredPeer, passingThrough, travelRange, sharedQuarry } from "./prospect.js";
 import { origin, prioritize } from "./learning.js";
 import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller, interiorReserve } from "./recovery.js";
 
@@ -323,6 +323,14 @@ export function drive(c) {
   // Finish the short crossing before scanning. An active lock still wins.
   const crossing = () => c.goal?.kind === "leave" && c.goal.clearUntil > c.now;
   const oldRange = combat.acquireRangeFn;
+  const oldPreference = combat.preferredTargetFn;
+  if (study && !oldPreference) combat.preferredTargetFn = range => {
+    if (c.goal?.kind!=="hunt" || !c.goal.guid || conserving || withdrawing || escaping() ||
+        dungeon?.active || crossing() || !(range>2.5)) return;
+    // Read the same snapshot as combat. A recent planner frame can
+    // already be missing an attacker that has closed to melee range.
+    return preferredPeer(c,h.TryGetPlayerPose(),nearby(h),range);
+  };
   const oldResync = combat.resyncPeace;
   if (study) combat.resyncPeace = true;
   combat.acquireRangeFn = range => {
@@ -1529,6 +1537,7 @@ export function drive(c) {
     trip?.detach();
     bot.vt?.support?.supplies?.setSessionItems?.([]);
     combat.acquireRangeFn = oldRange;
+    combat.preferredTargetFn = oldPreference;
     combat.resyncPeace = oldResync;
     if (bot.loot) {
       bot.loot.deferNewCorpses = false;

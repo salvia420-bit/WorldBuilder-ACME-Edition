@@ -68,6 +68,43 @@ function makeHostForNetBrain({ playerPose, entities = new Map() }) {
 // 1. NetBrain indoor cross-landblock clamp
 // ---------------------------------------------------------------------------
 
+test("first-pull preference is scoped to eligible targets in the JS scan and netBrain rules", () => {
+  const playerPose = { objCellId: OUTDOOR_ME_CELL, x: 12, y: 12, z: 5 };
+  const low = 0x80012345, peer = 0x80056789;
+  const entities = new Map([[low, { ...playerPose, x: 22.8, name: "Low" }],
+    [peer, { ...playerPose, x: 23.8, name: "Peer" }]]);
+  const { host } = makeHostForNetBrain({ playerPose, entities });
+  host.ObjectIsAttackable = () => true;
+  const loop = new RynthCombatLoop(host, { log: () => {}, monsterRangeM: 12 });
+  const first = () => { loop.invalidateScan(); return loop._scanTargets()[0]?.guid; };
+  const rules = (lock=0) => loop._nbBuildInput(lock, Date.now()).Config.MonsterRules;
+  assert.equal(first(), low);
+  loop.preferredTargetFn = r => r === 12 ? peer : undefined;
+  assert.equal(first(), peer);
+  assert.deepEqual(rules(), [{ Name: "#vt{80056789}", Priority: 3 }]);
+  assert.deepEqual(rules(low), []);
+  loop.locked = low;
+  assert.equal(first(), low);
+  loop.locked = 0;
+  loop.priorities = { Low: 2 };
+  assert.equal(first(), low);
+  loop.priorities = {};
+  loop.vt = { scanVerdict: g => ({ ignore: g === peer }) };
+  assert.equal(first(), low);
+  assert.equal(rules().some(r=>r.Name.includes("80056789")), false);
+  loop.vt = { scanVerdict: g => ({ scoreBias: g === low ? 1000 : 0 }) };
+  assert.equal(first(), low);
+  loop.vt = null;
+  entities.get(peer).x = 24.01;
+  assert.equal(first(), low);
+  entities.get(peer).x = 23.8;
+  host.ObjectIsAttackable = g => g !== peer;
+  assert.equal(first(), low);
+  host.ObjectIsAttackable = () => true;
+  loop.preferredTargetFn = () => { throw new Error("stale"); };
+  assert.equal(first(), low);
+});
+
 test("netBrain clamps cross-landblock targeting when player is indoors", () => {
   const indoorPlayer = {
     objCellId: DUNGEON_ME_CELL,

@@ -331,6 +331,7 @@ export class RynthCombatLoop {
     //                   throwing = not held (_loadoutHeld).
     this.monsterRangeM = opts.monsterRangeM ?? 40;
     this.acquireRangeFn = null;
+    this.preferredTargetFn = null; // Optional first-pull preference within the current perimeter.
     this.vt = null;
     this._castKind = null; // planner cast kind in flight ("debuff"|"ring"|"dot"|"attack"), null = legacy
     this.optFn = null;
@@ -386,6 +387,17 @@ export class RynthCombatLoop {
     } catch (_) {
       return m;
     }
+  }
+
+  // A preference can offset up to ten metres of distance. It can't add
+  // candidates, dislodge a lock or beat an explicit monster priority.
+  _preferredTarget(perimeter) {
+    if (this.locked || typeof this.preferredTargetFn !== "function" ||
+        !(perimeter > 0) || Object.keys(this.priorities).length) return;
+    try {
+      const g = this.preferredTargetFn(perimeter);
+      if (Number.isInteger(g) && g > 0 && g <= 0xffffffff) return g;
+    } catch (_) { /* use ordinary distance scoring */ }
   }
 
   /** One VtOptions value through the layer's optFn; undefined without the
@@ -1141,6 +1153,7 @@ export class RynthCombatLoop {
     // exclusion, P×1000 lexicographic bias) — both inert without the layer.
     // So are the lock's disengage range (keep = perim) and AttackMinDistance.
     const perim = this._perimeterM();
+    const preferred = this._preferredTarget(perim);
     const keep = this._keepRangeM(perim);
     const minD = this._minDistM();
     const vt = this.vt;
@@ -1176,7 +1189,7 @@ export class RynthCombatLoop {
       // Natural "fastest-to-attack" scoring: nearer = higher, plus T8's
       // opt-in monster-priority term: (priority-1)*5 when the name
       // substring-matches a configured rule.
-      let score = 100 - d + this._priorityTerm(g);
+      let score = 100 - d + this._priorityTerm(g) + (g === preferred ? 10 : 0);
       if (v && typeof v.scoreBias === "number" && Number.isFinite(v.scoreBias)) score += v.scoreBias;
       out.push({ guid: g, score, dist: d });
     }
@@ -1253,6 +1266,7 @@ export class RynthCombatLoop {
     // ("#vt{guid8}") and its tag's rule goes first.
     const vt = this.vt;
     const vtRules = [];
+    const preferred = this.preferredTargetFn && !preLock ? this._preferredTarget(this._perimeterM()) : undefined;
     const entities = [];
     for (const g of h.NearbyGuids()) {
       // Fold the JS guid-range player check (:172) into IsPlayer, and force
@@ -1274,15 +1288,15 @@ export class RynthCombatLoop {
       const flags = hasFlagsFn ? h._live("GetObjectDescFlags", g) : null;
       let name = h.TryGetObjectName(g) || "";
       let neverAttack = dist < minD || isPlayerSummon(h, g);
-      if (vt && !isPlayer && itemType === ITEM_TYPE_CREATURE) {
-        const v = this._vtCall("scanVerdict", g, dist);
+      if ((vt || g === preferred) && !isPlayer && itemType === ITEM_TYPE_CREATURE) {
+        const v = vt && this._vtCall("scanVerdict", g, dist);
         if (v && v.ignore) neverAttack = true;
         else {
           const tag = `#vt{${(g >>> 0).toString(16).padStart(8, "0")}}`;
           const bias = v && typeof v.scoreBias === "number" && Number.isFinite(v.scoreBias) ? v.scoreBias : 0;
           name = `${name} ${tag}`;
           // C# priorityScore = max(0, Priority − 1) × 5 (an int field).
-          vtRules.push({ Name: tag, Priority: Math.round((this._priorityTerm(g) + bias) / 5) + 1 });
+          vtRules.push({ Name: tag, Priority: Math.round((this._priorityTerm(g) + bias + (g === preferred ? 10 : 0)) / 5) + 1 });
         }
       }
       entities.push({

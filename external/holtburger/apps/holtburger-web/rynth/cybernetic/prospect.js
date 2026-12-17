@@ -61,6 +61,34 @@ export function pursuingPeer(c,pose,live) {
   return range<=12 || (range<=88 && g.distance-range>=3);
 }
 
+// A single low neighbour just inside the scan radius used to take
+// ownership of a walk to a peer. Prefer the exact live subject only
+// on a quiet first pull. Never mask a contact or an unmeasured threat.
+export function preferredPeer(c,pose,live,perimeter) {
+  const {goal:g,memory:m,bot,stats,research}=c;
+  if (!(perimeter>2.5 && perimeter<=12 && g?.kind==="hunt" && g.name && g.level>0 &&
+      g.level===research.creatureLevels[g.wcid] && !bot.combat.locked &&
+      bot.combat.underAttack?.()===false && !m.dungeons?.open && !m.research?.pair &&
+      !m.roaming?.departing && !c.health?.vitae && !(c.health?.pressure>.35) &&
+      pursuingPeer(c,pose,live) && staminaFraction(stats)>=.4 && c.pack()?.kitUses>=3)) return;
+  const here=xy(pose);
+  let found=false,other=0;
+  for (const p of live) {
+    if (p.kind!=="creature") continue;
+    const d=Math.hypot(gap(here,xy(p)),p.z-pose.z);
+    if (d>perimeter) continue;
+    if (!outside(p) || !(d>=0) || Math.abs(p.z-pose.z)>3) return;
+    if (p.guid===g.guid) {
+      found=p.name===g.name && p.wcid===g.wcid;
+      continue;
+    }
+    const level=research.creatureLevels[p.wcid],fact=c.facts?.get(p.wcid);
+    if (d<=2.5 || !(level>0 && level<.8*stats.level) || !p.name ||
+        fact?.name!==p.name || fact.level!==level || ++other>2) return;
+  }
+  if (found && other) return g.guid;
+}
+
 // A fight can start between goals. The active combat lock gives
 // evidence of contact independently of the planned hunt. Hold only
 // the existing observation window, never credit the lock as a kill.

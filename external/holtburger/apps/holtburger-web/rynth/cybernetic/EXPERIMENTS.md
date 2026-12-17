@@ -1297,3 +1297,22 @@ changes were introduced and the last window predates the guard fix.
   of a verified melee lock with three distinct nearby threats and
   sustained damage. The owner can still decline a nearly finished kill.
   Preserve a short movement opportunity after release.
+
+### Who actually starts the fight, 17 December
+
+* The 06:35:54–07:00:54 cohort had 7/56 in band, 58 kills, four
+  deaths, one dungeon entry and 159,210 XP. A separate review of all
+  four pilots over the four hours ending around 07:04 found 26 locks
+  on lower creatures beyond 2.5 m while the planner had a hunt at or
+  above 80% of character level and no recent attack was reported.
+  These are possible missed opportunities. The journal alone cannot
+  show whether both candidates were still in range at acquisition.
+* At 06:58:25 the level 31 pilot selected a level 30 Tumerok Warrior
+  at 13.58 m. The first lock was level 15 at 10.83 m. The kill ended
+  the planned hunt at 06:58:32. A second level 15 pulled the pilot
+  into combat before the warrior finally came into contact.
+  Test an exact live preference at 11.8 m against a weaker neighbour
+  at 10.8 m. Use the combat frame, preserve all ordinary exclusions,
+  and abstain on pressure, contact, a crowd, uncertain identity or
+  insufficient reserves. No preference overrides a lock or explicit
+  monster rule. Check both the local scan and the netBrain rules.

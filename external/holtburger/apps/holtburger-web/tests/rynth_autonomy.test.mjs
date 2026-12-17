@@ -27,7 +27,7 @@ import { worldX, worldY } from "../rynth/nav_frame.js";
 import { supportsAutonomy } from "../rynth/cybernetic/store.mjs";
 import { fieldRest, fieldWithdrawal, fieldFatigue, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { choosePosture, postureStudy } from "../rynth/cybernetic/posture.js";
-import { evidence, replayProspects, reconsiderInterrupted, destination, fieldStudy, challengePlan, encounterReview, productiveGroup, observeGrounds, pursuingPeer, travelRange } from "../rynth/cybernetic/prospect.js";
+import { evidence, replayProspects, reconsiderInterrupted, destination, fieldStudy, challengePlan, encounterReview, productiveGroup, observeGrounds, pursuingPeer, preferredPeer, travelRange } from "../rynth/cybernetic/prospect.js";
 
 const pose = { objCellId: 0xabcd0001, x: 6, y: 12, z: 4 };
 const stats = { level: 5, vitals: { 1: { current: 50, max: 50 } }, skills: {}, attributes: {} };
@@ -743,6 +743,34 @@ test("a live peer survives a replan mid-approach only during a bounded productiv
     obj[key]=old;
   }
   assert.equal(pursuingPeer(c,pose,[]),false);
+});
+
+test("a quiet mixed pull favours the exact planned peer, preserving contact and unknown threats", () => {
+  const {c,m}=rangeFixture();
+  c.stats.level=31;
+  c.research={creatureLevels:{233:30,1632:15}};
+  c.pack=()=>({kitUses:3});
+  c.bot={combat:{locked:0,underAttack:()=>false}};
+  c.facts=new Map([[1632,{name:"Weaker",level:15}]]);
+  const p={...pose,guid:0x80001234,wcid:233,name:"Tumerok Warrior",level:30,kind:"creature",x:pose.x+11.8};
+  const g=c.goal={...p,kind:"hunt",distance:13.58,start:c.now-500};
+  const weak={...pose,guid:11,wcid:1632,name:"Weaker",kind:"creature",x:pose.x+10.8};
+  const check=(more=[])=>preferredPeer(c,pose,[weak,p,...more],12);
+  assert.equal(check(),p.guid);
+  assert.equal(preferredPeer(c,pose,[weak,p],11),undefined);
+  assert.equal(check([{...weak,guid:10,wcid:333}]),undefined);
+  assert.equal(check([{...weak,guid:10},{...weak,guid:12}]),undefined);
+  for (const [obj,key,value] of [[c.bot.combat,"locked",11],[c.bot.combat,"underAttack",()=>true],
+      [g,"guid",15],[p,"name","Stranger"],[g,"quest","task"],[m,"danger",{until:c.now+10}],
+      [m,"withdrawing",true],[c.stats.vitals[3],"current",11],[weak,"name","Other"],
+      [weak,"x",pose.x+2.5],[weak,"z",pose.z+4],[c.research.creatureLevels,"1632",28],
+      [c,"pack",()=>({kitUses:1})],[c,"health",{vitae:{multiplier:.95}}]]) {
+    const old=obj[key];
+    obj[key]=value;
+    assert.equal(check(),undefined,key);
+    obj[key]=old;
+  }
+  assert.equal(check(),p.guid);
 });
 
 test("a moving creature leaves only one first sighting, even across multiple tiles", () => {
