@@ -4,7 +4,7 @@
 import { isEnvCellId, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { distance } from "./trail.js";
 import { routeExposure } from "./landscape.js";
-import { focusSellers, localAlternative, localPreparation, paidStall } from "./resupply.js";
+import { focusSellers, localAlternative, localPreparation, paidStall, pawnBuyers } from "./resupply.js";
 import { healer, retrySupplier, tradeRoom, paidOffers, repeatedLoad } from "./economy.js";
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
@@ -617,16 +617,20 @@ function provenRefill(c,pose,live,admits,pack,afterReturn,items) {
 }
 
 export function focusTrip(c,pose,items,live,admits,pack) {
+  return counterTrip(c,pose,items,live,admits,pack,false);
+}
+
+export function counterTrip(c,pose,items,live,admits,pack,selling) {
   const {memory:m,stats,health,now,bot,research:r}=c;
   const history=m.dungeons,network=r.dungeons.network,hp=stats.vitals[1];
   if (!network || !history || !outside(pose) || !r.trade || !m.meleeBuild || m.prospects?.open ||
       history.networkAfter>now || history.transferAfter>now || m.cooldown.recall>now ||
-      m.shopAfter>now || m.focusVisit?.until>now || m.resupply?.until>now ||
+      m.shopAfter>now || m.focusVisit?.until>now || m.resupply?.until>now || m.saleVisit?.until>now ||
       m.injury?.at>now-30000 || m.danger?.until>now || m.assignment || m.pending || m.withdrawing ||
       m.fatigue || health?.vitae || !(stats.level>=10 && hp.current>=.9*hp.max && health?.deficit<=3 &&
         health.pressure<=.4 && staminaFraction(stats)>=.65 && pack?.kitUses>=6 && pack.burdenPercent<=100 &&
         (bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0)) || !clearForRecall(c,pose,live)) return;
-  const sellers=focusSellers(c,items);
+  const sellers=selling ? pawnBuyers(c,items) : focusSellers(c,items);
   if (!sellers.length || sellers.some(s=>distance(pose,s.p)<=540)) return;
   const gates=network.gates.filter(p=>admits(p,"approach"));
   const local=nearest(pose,gates);
@@ -642,12 +646,13 @@ export function focusTrip(c,pose,items,live,admits,pack) {
   for (const town of network.towns) {
     if (!admits(town.gate,"hub") || history.townUntil?.[town.gate.wcid]>now ||
         distance(pose,town.landing)<1200) continue;
-    for (const {key,p,price,scroll} of sellers) {
+    for (const {key,p,price,scroll,offers} of sellers) {
       const metres=distance(town.landing,p);
-      if (!(metres<=240) || crossesHazard(xy(town.landing),xy(p),
+      if (!(metres<=(selling ? 320:240)) || crossesHazard(xy(town.landing),xy(p),
           approachHazards(c,town.grounds || [],[],town.landing))) continue;
       if (!best || metres<best.plan.metres) best={lb:network.lb,gate,town,home:recall ? {...home}:undefined,
-        plan:{focusSeller:key,viaTown:town.name,metres,price,...(scroll && {scroll}),reserveUses:6}};
+        plan:{viaTown:town.name,metres,reserveUses:6,...(selling ? {pawn:key,offers}
+          : {focusSeller:key,price,...(scroll && {scroll})})}};
     }
   }
   return best;
@@ -715,6 +720,11 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   if (!inHub && !afterRest && !group && c.magic &&
       (encounterReview(c)?.low || c.magic.focus && c.magic.auras?.every(a=>!a.spell))) {
     const transfer=focusTrip(c,pose,items,live,admits,pack);
+    if (transfer) return {options:[],transfer};
+  }
+  if (!inHub && !afterRest && !group && research.trade && (pack?.burdenPercent>=90 || pack?.free<12) &&
+      encounterReview(c)?.low) {
+    const transfer=counterTrip(c,pose,items,live,admits,pack,true);
     if (transfer) return {options:[],transfer};
   }
   const paid=!inHub && health?.vitae && recentPeerGroup(c,pose,live);
@@ -1061,6 +1071,7 @@ export function dungeonStudy(c,field) {
       if (run.blockedHub && !run.town) state.hubAfter=Math.max(state.hubAfter||0,c.now+360000);
       emit("field-transit-result",{lb:run.lb,wcid:run.gate.wcid,target:run.outdoor.target,
         supplier:run.outdoor.supplier,trophy:run.outdoor.trophy,focusSeller:run.outdoor.focusSeller,
+        pawn:run.outdoor.pawn,scroll:run.outdoor.scroll,
         viaTown:run.outdoor.viaTown,dungeon:run.outdoor.dungeon,reached,reason,duration});
       delete state.open;
       run = site = probe = undefined;
@@ -1328,7 +1339,7 @@ export function dungeonStudy(c,field) {
         recoveredHp:run.outdoor.recoveredHp,
         supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,offers:run.outdoor.offers,
         replacement:run.outdoor.replacement,afterDeath:run.outdoor.afterDeath,afterSupply:run.outdoor.afterSupply,
-        trophy:run.outdoor.trophy,focusSeller:run.outdoor.focusSeller,
+        trophy:run.outdoor.trophy,focusSeller:run.outdoor.focusSeller,pawn:run.outdoor.pawn,scroll:run.outdoor.scroll,
         target:run.outdoor.target,creature:run.outdoor.wcid,metres:run.outdoor.metres,
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
         prepMs:run.prepMs,dungeon:run.outdoor.dungeon,destination:run.outdoor.destination,
@@ -1551,7 +1562,7 @@ export function dungeonStudy(c,field) {
       phase("hub","arrival");
     } else if (["hub","transit","linked"].includes(run.phase) &&
         nearEntrance(pose,site.entrances) && landed) {
-      if (run.outdoor && !run.outdoor.supplier && !run.outdoor.trophy && !run.outdoor.focusSeller)
+      if (run.outdoor && !run.outdoor.supplier && !run.outdoor.trophy && !run.outdoor.focusSeller && !run.outdoor.pawn)
         run.outdoor.passage=run.passage || passage(c,run.gate,probe,pose);
       if (c.goal?.dungeon) c.finish("success");
       if (!run.town && outside(pose) && run.shortcut && run.gate.wcid===site.shortcut?.wcid)
@@ -1562,6 +1573,15 @@ export function dungeonStudy(c,field) {
           clearDelivery(c,held,pose,town,live);
         if (!valid && held) m.trophies[held.wcid].after=c.now+600000;
         return finish(valid ? "arrived" : "reassess");
+      }
+      if (run.outdoor?.pawn) {
+        const buyer=pawnBuyers(c,items).find(p=>p.key===run.outdoor.pawn);
+        if (!buyer || !outside(pose) || !(distance(pose,buyer.p)<=360) ||
+            !clearForRecall(c,pose,live) || hp.current<.8*hp.max ||
+            staminaFraction(c.stats)<.5 || c.pack()?.burdenPercent>100) return finish("reassess");
+        m.saleVisit={key:buyer.key,stall:buyer.p,offers:buyer.offers,arrivedAt:c.now,until:c.now+300000};
+        m.shopAfter=c.now;
+        return finish("arrived");
       }
       if (run.outdoor?.focusSeller) {
         const stall=focusSellers(c,items).find(s=>s.key===run.outdoor.focusSeller);

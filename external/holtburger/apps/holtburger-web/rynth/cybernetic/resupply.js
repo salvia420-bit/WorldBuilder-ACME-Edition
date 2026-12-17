@@ -44,6 +44,34 @@ export function focusSellers(c,items) {
   return out;
 }
 
+// Field sold twenty gems, missed two doors and left with dozens of
+// weapons and scrolls. A different town is worthwhile only for a
+// substantial, saleable load and a proven, broad-access counter.
+export function pawnBuyers(c,items,wall=Date.now()) {
+  const {memory:m,research:r,bot,now}=c;
+  if (!r?.trade || !m.meleeBuild || !bot.host.TryGetPackRoom || c.kitUses<6) return [];
+  const visits=Object.values(m.markets || {});
+  if (!visits.some(v=>v.sold>=0 && v.sold<=now && now-v.sold<=2700000) ||
+      !visits.some(v=>v.blocked && v.failedAt>=0 && v.failedAt<=now && now-v.failedAt<=1800000)) return [];
+  const room=tradeRoom(bot.host,items,m,r.trade);
+  if (!(room?.goods?.length>=8 && room.main.free>=2 && room.freeItemSlots>=2 &&
+      (bot.host.TryGetBurden?.()>=90 || room.freeItemSlots<12))) return [];
+  const out=[];
+  for (const p of r.townBuyers || []) {
+    if (!(p.wcid===12308 && p.name==="Pawn Shopkeep" && p.kind==="vendor" && p.via==="placed" &&
+        isEnvCellId(p.objCellId))) continue;
+    const key="shop:"+p.wcid+":"+tile(p),site=m.markets?.[key];
+    if (m.cooldown[key]>now || site?.blocked) continue;
+    const observed=r.evidence?.some(e=>e.predicate==="soldKitInside" && e.basis==="observation" &&
+      e.wcid===p.wcid && e.kind===p.kind && e.name===p.name && e.value===p.objCellId &&
+      e.samples>0 && e.until>wall && e.until<=wall+21600000);
+    if (!observed && !(site?.sold>=0 && site.sold<=now && now-site.sold<21600000)) continue;
+    const {n}=likelySales(p,site,room.goods,now);
+    if (n>=8 && n>=room.goods.length/2) out.push({p,key,offers:n});
+  }
+  return out;
+}
+
 // Reassess the remaining inventory after each transaction. A successful
 // gem sale need not end the visit while a shopkeeper still buys weapons.
 // Bound unsuccessful approaches so a closed counter cannot starve hunts.
@@ -62,11 +90,12 @@ export function townCounters(c,pose,items,live) {
   for (const p of [...live,...(r.townBuyers || []),...(r.magicVendors || []),...(r.provisionVendors || [])]) {
     if (p.kind!=="vendor" || !p.wcid || !p.name || !(p.guid || p.via==="placed")) continue;
     const metres=distance(pose,p);
-    if (!(metres<=(failed>=2 ? 5:270))) continue;
     const key="shop:"+p.wcid+":"+tile(p),site=m.markets?.[key];
+    const expected=m.saleVisit?.key===key && m.saleVisit.until>now && m.saleVisit.offers>=8;
+    if (!(metres<=(expected ? 360:failed>=2 ? 5:270))) continue;
     if (places.has(key) || m.cooldown[key]>now || metres>5 &&
         (site?.blocked>=2 && now-site.failedAt<1800000 || site?.blocked && now-site.failedAt<180000)) continue;
-    places.set(key,{p,key,metres,site});
+    places.set(key,{p,key,metres,site,expected});
   }
   if (!places.size) return;
   const room=tradeRoom(bot.host,items,m,r.trade);
@@ -75,7 +104,7 @@ export function townCounters(c,pose,items,live) {
   const magic=c.magic && magicNeeds(c,items,room),bottles=staminaNeeds(c,items,room);
   const recent=sites.some(s=>s.sold<=now && now-s.sold<120000);
   const stops=new Map();
-  for (const {p,key,metres,site} of places.values()) {
+  for (const {p,key,metres,site,expected} of places.values()) {
     const {n,known}=likelySales(p,site,room.goods,now);
     const supply=staminaMarket(m,bottles,p,key,metres);
     const reserved=m.focusVisit?.key===key && m.focusVisit.until>now &&
@@ -85,9 +114,9 @@ export function townCounters(c,pose,items,live) {
       room.main.free>=3 && room.freeItemSlots>(m.auraAt==null ? 8:4) && coins>=120 && burden>0 && burden<=96 &&
       (site?.quote?.kitCost>0 && site.quote.kitCost<=20 && site.quote.at<=now && now-site.quote.at<21600000 ||
         healer(p) && !(m.noKits?.[p.wcid]?.at>=now-3600000) && !site?.quote);
-    const sale=n>0 && (n>=3 || known || recent || burden>=95 || metres<=60);
+    const sale=n>0 && (expected || n>=3 || known || recent || burden>=95 || metres<=60);
     if (!(sale || spell || supply || kits)) continue;
-    const score=Math.max(sale ? 150+Math.min(22,n)+(known ? 8:0)+(burden>=95 ? 14:0):0,
+    const score=Math.max(sale ? (expected ? 260:150)+Math.min(45,n)+(known ? 8:0)+(burden>=95 ? 14:0):0,
       supply ? 169:0,reserved ? 235:spell ? m.auraAt==null ? 176:158:0,kits ? !held ? 199:146:0);
     stops.set(key,{p,priority:score+(metres<=5 ? 70:0),buyer:sale ? known ? "quote":"title":undefined,
       provisionShop:!!supply,magicShop:!!spell,restock:true,

@@ -7,6 +7,7 @@ import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
 import {tradeRoom,shopOrder,needsShop,observeMarket} from "../rynth/cybernetic/economy.js";
 import {goals} from "../rynth/cybernetic/planner.js";
 import {townCounters} from "../rynth/cybernetic/resupply.js";
+import {counterTrip} from "../rynth/cybernetic/dungeons.js";
 
 const trade=townGuide(JSON.parse(readFileSync(new URL("../data/spells-catalog.json",import.meta.url))).spells);
 const key="shop:718:1234";
@@ -119,6 +120,50 @@ test("town visits follow the outstanding goods across categories and honor live 
   assert.equal(visit().size,1);
   m.assignment={};
   assert.equal(visit(),undefined);
+});
+
+test("finish an interrupted multi-vendor sale at a proven pawn shop in another town",()=>{
+  const {h,c,items,m,add}=healer();
+  c.kitUses=17;
+  c.bot.combat={underAttack:()=>false};
+  c.health={pressure:.1,deficit:0};
+  h.nearbyRangeM=60;
+  h.TryGetBurden=()=>92;
+  const pack={kitUses:17,burdenPercent:92};
+  const pose={objCellId:0x12340001,x:8,y:8,z:5};
+  const landing={...pose,x:50,objCellId:0x24440001};
+  const town={name:"Market",gate:{...pose,wcid:42824},landing,grounds:[]};
+  c.research.dungeons={network:{lb:7,gates:[{...pose,wcid:29111}],towns:[town]}};
+  m.dungeons={};
+  const p={...landing,x:130,objCellId:0x25440119,wcid:12308,name:"Pawn Shopkeep",kind:"vendor",via:"placed"};
+  c.research.townBuyers=[p];
+  const key="shop:12308:"+p.objCellId;
+  for(let k=0;k<8;k++)add(303,"Hand Axe",1,{validLocations:0x100000,skill:45});
+  const first={sold:c.now-60000,blocked:0},second={failedAt:c.now-10000,blocked:1};
+  m.markets={first,second};
+  const trip=(live=[])=>counterTrip(c,pose,items,live,()=>true,pack,true);
+  assert.equal(trip(),undefined);
+  const seen={name:p.name,wcid:p.wcid,kind:p.kind,predicate:"soldKitInside",basis:"observation",
+    value:p.objCellId,samples:1,until:Date.now()+120000};
+  c.research.evidence=[seen];
+  assert.equal(trip().plan.pawn,key);
+  assert.equal(trip().plan.offers,8);
+  assert.equal(trip([{...pose,kind:"creature"}]),undefined);
+  for(const [obj,k,v] of [[first,"sold",-1],[second,"blocked",0],[seen,"until",0],
+    [seen,"value",p.objCellId+1],[seen,"predicate","blockedApproach"],[p,"name","Different"],
+    [m.markets,key,{blocked:1}],[m.cooldown,key,c.now+1],[pack,"burdenPercent",103]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(trip(),undefined,k);
+    if (old===undefined) delete obj[k];
+    else obj[k]=old;
+  }
+  items.pop();
+  assert.equal(trip(),undefined);
+  assert.equal(townCounters(c,landing,items,[]),undefined);
+  m.saleVisit={key,stall:p,offers:8,arrivedAt:c.now,until:c.now+300000};
+  assert.equal(townCounters(c,landing,items,[]).get(key).errand,"sell");
+  items.splice(-7);
+  assert.equal(townCounters(c,landing,items,[]),undefined);
 });
 
 test("kit purchases respect main and reagent slots, price, finite stock and unbuffed burden",()=>{
