@@ -128,10 +128,11 @@ def busy(err):
     return (getattr(err,"sqlite_errorcode",0) & 255) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)
 
 
-def route_context(db,now,through=None):
+def route_context(db,now,through=None,*,after=0):
     """Recent actionable uncertainty only. Strip keys, positions and personal state."""
-    row=db.execute("""SELECT data FROM events WHERE type='route-choice' AND time BETWEEN ? AND ?
-          AND seq<=? ORDER BY seq DESC LIMIT 1""",(now-15000,now,through or 2**63-1)).fetchone()
+    row=db.execute("""SELECT data,seq FROM events WHERE type='route-choice' AND time BETWEEN ? AND ?
+          AND seq>? AND seq<=? ORDER BY seq DESC LIMIT 1""",
+                   (now-15000,now,after,through if through is not None else 2**63-1)).fetchone()
     if not row:
         return
     e=json.loads(row[0])
@@ -141,12 +142,20 @@ def route_context(db,now,through=None):
     if len(options)<2:
         return
     def evidence(r):
-        return {k:jev.number(r.get(k)) for k in ("resolved","pilots","rate","estimatedMs","offers")
+        return {k:jev.number(r.get(k)) for k in ("resolved","pilots","rate","estimatedMs","offers",
+                                                "near","matched","sales","sold")
                 if jev.number(r.get(k)) is not None}
-    selected=next((r for r in options if r.get("key")==e.get("actual")),None)
+    selected=next((r for r in options if r.get("key")==e.get("actual") and r.get("via")==e.get("actualVia")),None)
     if selected:
-        return {"chosen":evidence(selected),"alternatives":[evidence(r) for r in options if r is not selected][:3],
-                "disagreement":e.get("suggested")!=e.get("baseline"),"loop":bool(e.get("discount"))}
+        def option(which):
+            return e.get(which),e.get(which+"Via")
+        other=[r for r in options if r is not selected]
+        other.sort(key=lambda r:(r.get("key"),r.get("via"))!=option("suggested"))
+        context={"chosen":evidence(selected),"alternatives":[evidence(r) for r in other[:3]],
+                 "disagreement":option("suggested")!=option("baseline"),"loop":bool(e.get("discount"))}
+        if e.get("scope") in ("field","dungeon","town","buyer","scout"):
+            context["scope"]=e["scope"]
+        return row[1],context
 
 
 def active_names(home,names,now):
@@ -282,6 +291,7 @@ class Stream:
         self.queues={}
         self.last={}
         self.checked={}
+        self.routes={}
         self.replayed={}
         self.reference_at=None
         self.reference_names=None
@@ -325,7 +335,7 @@ class Stream:
         uncertain=set()
         for name in names:
             with readonly(path_for(self.home,name)) as events:
-                if route_context(events,now):
+                if route_context(events,now,after=self.routes.get(name,0)):
                     uncertain.add(name)
         for source in (("live","replay") if replay else ("live",)):
             order=self.last if source=="live" else self.replayed
@@ -347,13 +357,18 @@ class Stream:
                             or state.get("playedSec",0)<60):
                         continue
                     sig=evidence.change_signature(state)
-                    route=route_context(events,at,seq)
+                    route=route_context(events,at,seq,after=self.routes.get(name,0)) if source=="live" else None
                     if route:
-                        state["uncertainRoute"]=route
+                        number,context=route
+                        state["uncertainRoute"]=context
                         state["routeReview"]=1
-                        sig=hashlib.sha256((sig+as_json(route)).encode()).hexdigest()[:24]
+                        # One forecast per question even if another observation
+                        # arrives during its 15-second priority interval.
+                        sig=hashlib.sha256(f"route/{number}".encode()).hexdigest()[:24]
                     if self.db.execute("SELECT 1 FROM study WHERE pilot=? AND signature=?",
                                        (pilot_id(name),sig)).fetchone():
+                        if route:
+                            self.routes[name]=number
                         continue
                     state=evidence.decision_view(state)
                     state["reviewVersion"]=4 if route else 3
@@ -363,6 +378,8 @@ class Stream:
                     if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='spend'").fetchone():
                         if self.db.execute("SELECT 1 FROM spend WHERE digest=?",(digest,)).fetchone():
                             continue
+                    if route:
+                        self.routes[name]=number
                     order[name]=now
                     return name,at,source,sig,state,digest,len(body)
 
@@ -376,6 +393,10 @@ def study_rows(db,names,start,end):
         if pilot not in labels:
             continue
         answer=json.loads(raw)
+        # Running an earlier report after the study settled must not
+        # reveal any of the outcome horizon that followed the cutoff.
+        if at+scoring.HORIZON_MS>end:
+            observed=None
         yield {"pilot":labels[pilot],"at":at,"stamp":stamp,"mode":source,
                "features":json.loads(features),"answers":answer["choices"],
                "baseline":json.loads(baseline),"safeguards":json.loads(flags),
@@ -533,6 +554,8 @@ def watch(home,names,creatures,key,deadline,*,origin,allow_replay=True):
                         if source=="live":
                             flow.checked.pop(name,None)
                             flow.last.pop(name,None)
+                            if state.get("routeReview"):
+                                flow.routes.pop(name,None)
                         continue
                     except (jev.ServiceUnavailable,TimeoutError,ConnectionError,http.client.HTTPException) as problem:
                         # No automatic POST replay. The ledger blocks the

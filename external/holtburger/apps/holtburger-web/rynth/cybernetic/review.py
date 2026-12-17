@@ -817,11 +817,10 @@ def encounter_rates(row):
             "xpPerMinute":round(60*row["xp"]/seconds) if seconds else None}
 
 
-def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
-    """Read two completed windows. No changes to a running campaign."""
+def encounter_windows(home, names, stops, minutes=25):
+    """Use the same clock and world lookup for charts and checkpoint comparisons."""
     interval = minutes * 60000
-    previous = end - interval if baseline_end is None else baseline_end
-    if interval <= 0 or previous > end - interval:
+    if interval <= 0 or any(a > b - interval for a, b in zip(stops, stops[1:])):
         raise ValueError("Encounter windows must be positive and disjoint")
     with closing(sqlite3.connect((home / "world.sqlite").resolve().as_uri()+"?mode=ro", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
@@ -860,7 +859,14 @@ def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
         total.update(encounter_rates(total))
         return {"start":utc(stop-interval),"end":utc(stop),"campaigns":runs,"total":total}
 
-    return {"minutes":minutes, "band":[.8,1.2], "baseline":window(previous), "current":window(end)}
+    return [window(stop) for stop in stops]
+
+
+def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
+    """Read two completed windows. No changes to a running campaign."""
+    previous = end - minutes*60000 if baseline_end is None else baseline_end
+    before, after = encounter_windows(home, names, [previous, end], minutes)
+    return {"minutes":minutes, "band":[.8,1.2], "baseline":before, "current":after}
 
 
 def main():
@@ -871,6 +877,7 @@ def main():
     parser.add_argument("--end", type=int, help="end of interval in Unix seconds (default now)")
     parser.add_argument("--by-run", action="store_true", help="separate launches begun in this interval")
     parser.add_argument("--encounters", action="store_true", help="compare two windows of level-matched XP receipts")
+    parser.add_argument("--windows", type=int, help="read a sequence of disjoint encounter windows without requests")
     parser.add_argument("--baseline-end", type=int, help="Unix end second for the reference window")
     advisor=parser.add_mutually_exclusive_group()
     advisor.add_argument("--jev", action="store_true", help="Request missing Jev reviews for one completed window using a private terminal")
@@ -886,6 +893,18 @@ def main():
         parser.error("Specify 1 to 1440 minutes")
     end = args.end * 1000 if args.end is not None else int(time.time() * 1000)
     start = end - args.minutes * 60000
+    if args.windows is not None:
+        if (not args.encounters or args.jev or args.jev_also or args.by_run or args.baseline_end is not None or
+                args.windows < 1):
+            parser.error("Use a positive --windows count with --encounters and optional --jev-status")
+        stops = [end - n * args.minutes * 60000 for n in reversed(range(args.windows))]
+        result = {"minutes": args.minutes, "band": [.8, 1.2],
+                  "windows": encounter_windows(args.home, args.ids, stops, args.minutes)}
+        if args.jev_status:
+            from jev_diagnostics import route_report
+            result["jev"] = route_report(args.home, args.ids, stops[0] - args.minutes*60000, end)
+        print(json.dumps(result,allow_nan=False))
+        return
     if args.encounters:
         baseline = args.baseline_end * 1000 if args.baseline_end is not None else start
         if args.by_run or baseline > start:

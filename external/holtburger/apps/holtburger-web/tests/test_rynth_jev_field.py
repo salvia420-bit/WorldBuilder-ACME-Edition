@@ -95,6 +95,36 @@ class LiveStudyTest(unittest.TestCase):
             self.assertNotIn("PRIVATE",json.dumps(state))
             self.assertEqual(stream.candidate(names,self.now+1000,False)[0],"left")
             self.assertIsNone(stream.candidate(names,self.now+6100,False))
+            with closing(sqlite3.connect(self.home/"right"/"campaign.sqlite",isolation_level=None)) as events:
+                events.execute("INSERT INTO events(time,type,data) VALUES(?,'decision','{}')",(self.now+6200,))
+            # A later event can warrant a new forecast, without buying
+            # another priority review for the exact same choice.
+            self.assertNotIn("routeReview",stream.candidate(names,self.now+6300,False)[4])
+
+    def test_route_subset_uses_mature_labels_and_shared_spend(self):
+        from jev_diagnostics import route_report
+        now=self.now
+        r=answer()
+        for i in range(2):
+            at=now+i*3000
+            self.db.execute("INSERT INTO spend VALUES(?,?,?,?)",(str(i),at//1000,r["usd"],json.dumps(r)))
+            field.register(self.db,"left",at,"live",str(i),dict(sample(),routeReview=1,reviewVersion=4),
+                           r,str(i),at+50)
+            self.db.execute("UPDATE study SET observed=? WHERE digest=?",
+                            (json.dumps({"peer":"success","risk":"safe","progress":"gain"}),str(i)))
+        self.db.execute("INSERT INTO spend VALUES('held',?,'0.006',NULL)",(now//1000+1,))
+        self.db.execute("INSERT INTO spend VALUES('later',?,'0.006',NULL)",(now//1000+600,))
+        summary=lambda end:route_report(self.home,["left","right"],now-1,end)
+        early=summary(now+179999)
+        self.assertEqual(early["routes"]["pending"],2)
+        self.assertEqual(early["live"]["scored"],0)
+        late=summary(now+184000)
+        self.assertEqual((late["routes"]["scored"],late["routes"]["overlap"]),(1,1))
+        self.assertEqual(late["routes"]["peer"]["n"],1)
+        self.assertEqual(late["campaigns"]["right"]["peer"]["accuracy"],None)
+        self.assertEqual(late["budget"]["confirmedUsd"],"0.000378")
+        self.assertEqual(late["budget"]["unresolved"],1)
+        self.assertEqual(late["budget"]["reservedUsd"],"0.006")
 
     def test_retry_only_transient_sqlite_reads(self):
         err=sqlite3.OperationalError()

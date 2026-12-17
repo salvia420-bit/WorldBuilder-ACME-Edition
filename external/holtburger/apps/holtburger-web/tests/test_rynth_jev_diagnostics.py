@@ -80,7 +80,9 @@ class DiagnosticsTest(unittest.TestCase):
         rows = [sample(0), sample(1, reviewVersion=2), sample(GAP, reviewVersion=2, kitUses=0)]
         rows[-1]["observed"]["risk"] = "loss"
         rows.append(sample(2*GAP, reviewVersion=3))
+        rows.append(sample(3*GAP, reviewVersion=4))
         versions = diagnostics.diagnostics(rows)["live"]["byReview"]
+        self.assertEqual(versions["v4"]["scored"], 1)
         self.assertEqual(versions["v3"]["scored"], 1)
         self.assertEqual(versions["original"]["scored"], 1)
         self.assertEqual(versions["v2"]["scored"], 1)

@@ -158,7 +158,7 @@ def _versions(selected):
         features = row.get("features")
         if isinstance(features, dict):
             version = features.get("reviewVersion")
-            versions[f"v{version}" if type(version) is int and version in (2, 3) else "original"].append(row)
+            versions[f"v{version}" if type(version) is int and version in (2, 3, 4) else "original"].append(row)
     result = {}
     for name, group in versions.items():
         scores = scorecard(group)
@@ -214,6 +214,34 @@ def diagnostics(rows):
             "caveat": "Outcomes describe the controller as played. Advice was observational. "
                       "Only a controlled trial can test its effect. Windows are disjoint within "
                       "each pilot and source but can still be correlated."}
+
+
+def route_report(home, names, start, end):
+    """Compact read-only comparison. The route subset has its own disjoint selection."""
+    from jev_field import readonly, study_rows
+    from jev_review import totals, read_ledger
+    from decimal import Decimal
+
+    ledger = {key: row for key, row in read_ledger(home).items() if row[0] * 1000 <= end}
+    rows = []
+    if ledger:
+        with readonly(Path(home) / "jev-usage.sqlite") as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='study'").fetchone():
+                rows = list(study_rows(db, names, start, end))
+
+    def summarize(group):
+        selected, counts = _select(group)
+        scores = scorecard(selected)
+        return {**counts, "usd": str(sum((Decimal(r["usd"]) for r in group), Decimal(0))),
+                **{task: _task(selected, task, scores[task]) for task in LABELS}}
+
+    live = [r for r in rows if r["mode"] == "live"]
+    routes = [r for r in live if r["features"].get("routeReview") == 1]
+    return {"budget": totals(ledger, end // 1000), "horizonMs": HORIZON_MS,
+            "live": summarize(live), "routes": summarize(routes),
+            "replay": sum(r["mode"] == "replay" for r in rows),
+            "delayed": sum(r["mode"] == "delayed" for r in rows),
+            "campaigns": {name: summarize([r for r in live if r["pilot"] == name]) for name in names}}
 
 
 def report(home, names, start, end):
