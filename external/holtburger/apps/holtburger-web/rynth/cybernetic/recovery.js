@@ -501,7 +501,7 @@ export function fieldWithdrawal(c) {
 export function fieldFatigue(c) {
   const m = c.memory;
   const readings = [];
-  let unlock, step, clearUntil = 0, lastWalk, paused;
+  let unlock, step, clearUntil = 0, lastWalk, paused, lastKills;
   function finish(reason) {
     const run = m.fatigue;
     if (!run) return;
@@ -513,7 +513,7 @@ export function fieldFatigue(c) {
     delete m.fatigue;
     unlock = false;
     step = null;
-    lastWalk = paused = undefined;
+    lastWalk = paused = lastKills = undefined;
     clearUntil = 0;
     readings.length = 0;
     if (reason === "timeout" && !run.supplier) m.fatigueAfter = c.now + 60000;
@@ -549,16 +549,20 @@ export function fieldFatigue(c) {
         paused = undefined;
         clearUntil = c.now + 4000;
       }
-      // A heal can spend almost the entire four seconds at a standstill.
-      // Give that same moving retreat up to three of them back once.
-      // Repeated uses without another two metres cannot extend it.
-      if (lastWalk && (lastWalk !== c.goal || c.bot.combat.locked || m.pending)) {
-        lastWalk = paused = undefined;
-      } else if (lastWalk && fraction <= .12 && c.bot.kernel?.action === "Supplies" &&
+      // A heal immediately after a kill can use the first step's
+      // entire window before the walk starts. Give back at most
+      // three seconds, even across repeated uses at the same spot.
+      if (lastWalk && (lastWalk !== c.goal || c.bot.combat.locked || m.pending)) lastWalk = undefined;
+      const initial = !lastWalk && step && c.goal?.conserve && m.fatigue.early && !m.fatigue.quota &&
+        fraction <= .25 && distance(pose,step)<2;
+      if ((initial || lastWalk && fraction <= .12) && !c.bot?.combat?.locked && !m.pending &&
+          c.bot?.kernel?.action === "Supplies" &&
           !m.fatigue.dungeon && !m.fatigue.surface && !m.fatigue.supplier && c.now < clearUntil) {
-        paused ??= { at:c.now, until:clearUntil };
-        clearUntil = paused.until + Math.min(3000, c.now - paused.at);
-      }
+        paused ??= { until:clearUntil, spent:0 };
+        if (paused.at!=null) paused.spent+=Math.max(0,c.now-paused.at);
+        paused.at=c.now;
+        clearUntil = paused.until + Math.min(3000, paused.spent);
+      } else if (paused) delete paused.at;
       const run = m.fatigue, value = c.stats.vitals[3].current;
       const elapsed = c.now - run.start, gained = value - run.before;
       const rest = c.goal?.key === staminaKey && c.goal;
@@ -623,6 +627,7 @@ export function fieldFatigue(c) {
         c.goal?.quest || c.goal?.search || c.goal?.investigation || c.goal?.nest) return false;
     const repeated = m.lastFatigue != null && c.now >= m.lastFatigue && c.now-m.lastFatigue <= 300000;
     m.fatigue = { start: c.now, before: c.stats.vitals[3].current, repeated, early:early || quota };
+    lastKills = c.bot?.combat?.kills;
     if (quota) m.fatigue.quota=task.subject;
     if (stressed) m.fatigue.target=Math.ceil(.40*c.stats.vitals[3].max);
     step = { ...pose };
@@ -634,10 +639,24 @@ export function fieldFatigue(c) {
   }
   function clearing() {
     if (!m.fatigue || c.bot.combat.locked) return false;
+    // Combat confirms a kill and can choose the next target in one
+    // tick. Give acute fatigue a new first step on a confirmed kill.
+    // A lost lock, planned break or failed heal earns no new window.
+    const run=m.fatigue;
+    if (c.bot.combat.kills>lastKills && !run.dungeon && !run.surface && !run.supplier && !run.quota) {
+      lastKills=c.bot.combat.kills;
+      if (!unlock) c.emit("fatigue-step",{reason:"kill",elapsedMs:c.now-run.start});
+      unlock=true;
+      paused=lastWalk=undefined;
+    }
     if (m.fatigue.releasedAt<=c.now && c.now-m.fatigue.releasedAt<4000) return true;
     if (unlock) {
       unlock = false;
       clearUntil = c.now + 4000;
+    }
+    if (paused && !paused.used && c.now>=paused.until && c.now<clearUntil) {
+      paused.used=true;
+      c.emit("fatigue-step",{reason:"supplies",elapsedMs:c.now-run.start,extraMs:clearUntil-paused.until});
     }
     return c.now < clearUntil;
   }

@@ -1468,3 +1468,16 @@ changes were introduced and the last window predates the guard fix.
   the same shop at 08:38 and reached another entrance. The appraisal
   showed an open door, but physics still blocked passage. No purchase
   or personal quote was credited for that attempt.
+- At 08:41 UTC a stamina warning at 57/211 preceded a kill and a
+  heal without movement. Another lock formed four seconds later and
+  the pilot died at 08:42. During acute fatigue, a confirmed kill
+  now reserves a four-second first step. Time actually spent on
+  supplies can restore at most three seconds per step. A dropped
+  lock cannot renew the window.
+- The kit search also outlasted the six-fight sample. At 153% load,
+  two different blocked entrances near the pilot plus an inaccessible
+  quoted kit seller can justify a return to a proven outdoor buyer
+  and supplier. Require a minute without XP and ten minutes with only
+  low tiers, proven low payouts or no fights. The usual capacity,
+  safety, purchase, sale and price checks still apply. Keep the
+  hunting load limits and level statistics unchanged.

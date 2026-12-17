@@ -1127,7 +1127,9 @@ test("two independently observed Town Network transfers can start a surface jour
   // A death left this traveller at 161% with no kit. Evidence for
   // a normal hunting visit cannot relax the load limit.
   for (const mode of ["paid","missing-sale","stale","expensive","changed","blocked","no-market","not-empty",
-      "unwell","tired","low","last-slot","busy","hazard","unclear","stressed","no-return","hold","heavy"]) {
+      "unwell","tired","low","last-slot","busy","hazard","unclear","stressed","no-return","hold","heavy",
+      "doors","doors-same","doors-one","doors-stale","doors-mismatch","doors-peer","doors-unknown",
+      "doors-active","doors-missing","doors-unproven","doors-poor-awards","doors-few-awards"]) {
     const {c,m,town,d,events}=make();
     const key="shop:22:961,272";
     town.shops=[{...landing,wcid:22,name:"Shopkeeper",kind:"vendor",via:"placed",supplierKey:key,samples:5}];
@@ -1138,6 +1140,23 @@ test("two independently observed Town Network transfers can start a surface jour
         bought:c.now-600000,sold:mode==="missing-sale"?undefined:c.now-601000,
         quote:{kitCost:mode==="expensive"?900:17,at:mode==="stale"?c.now-21600001:c.now-600500}}};
     if(mode==="expensive")m.markets[key].kitPaid=900;
+    if(mode.startsWith("doors")) {
+      m.metrics.lastXpMs=c.now-(mode==="doors-active" ? 59500:90000);
+      m.prospects.recent=[{wcid:mode==="doors-peer" ? 15:mode==="doors-unknown" || mode.endsWith("awards") ? 101:5,
+        at:c.now-90000,gain:1040}];
+      if (mode.endsWith("awards")) m.yields={15:{n:5,sum:18200},101:{n:mode==="doors-poor-awards"?5:4,sum:5200}};
+      if (mode==="doors-unproven") delete m.markets[key].sold;
+      if (mode==="doors-missing") delete m.markets.old;
+      for (const id of [1,2]) {
+        if (mode==="doors-one" && id===2) break;
+        const market="shop:"+id+":"+(0x4b220100+id);
+        const at=c.now-300000;
+        m.markets[market]={blocked:1,failedAt:at};
+        m.places[market]={failedEntrance:{...far,x:mode==="doors-same"?10:12*id,at}};
+        if (mode==="doors-stale") m.places[market].failedEntrance.at=m.markets[market].failedAt=c.now-1200001;
+        if (mode==="doors-mismatch") m.places[market].failedEntrance.at--;
+      }
+    }
     m.burdenHold=mode==="hold";
     c.health={expected:118,deficit:1,pressure:mode==="stressed"?.51:.48,vitae:{multiplier:.95}};
     c.stats.vitals[1].current=mode==="unwell"?105:112;
@@ -1149,7 +1168,9 @@ test("two independently observed Town Network transfers can start a surface jour
       burdenPercent:mode==="heavy"?165:161,pyreals:mode==="low"?199:250,spares:4});
     d.consider(far,[],mode==="hazard"?[{...far,x:far.x+42,kind:"creature"}]:[]);
     const planned=events.find(e=>e.type==="field-transit-plan");
-    assert.equal(planned?.supplier,mode==="paid"?key:undefined,mode);
+    const stranded=mode==="doors" || mode==="doors-poor-awards";
+    assert.equal(planned?.supplier,mode==="paid" || stranded ? key:undefined,mode);
+    assert.equal(!!planned?.stranded,stranded,mode);
     if(planned) assert.equal(planned.supplyBurden,161);
     assert.ok(!events.some(e=>e.type==="dungeon-plan"));
   }

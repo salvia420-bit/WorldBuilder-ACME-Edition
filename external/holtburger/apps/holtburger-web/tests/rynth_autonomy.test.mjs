@@ -3088,6 +3088,45 @@ test("rapid stamina loss under attack prepares a retreat before the next corpse 
     assert.equal(replay(change),undefined);
 });
 
+test("an early stamina retreat keeps its first step through a heal and a confirmed kill", () => {
+  const {c,memory:m}=fixture();
+  const st={current:106,max:211}, combat={locked:7,kills:3};
+  c.stats={level:28,vitals:{1:{current:93,max:141},3:st}};
+  c.bot={kernel:{action:"Combat"},router:{state:"IDLE"},combat};
+  const f=fieldFatigue(c);
+  assert.equal(f.observe(pose),false);
+  m.elapsed+=9000;
+  st.current=57;
+  assert.ok(f.observe(pose) && !f.clearing());
+  combat.kills++;
+  combat.locked=0;
+  st.current=48;
+  assert.ok(f.clearing());
+  c.goal={kind:"scout",conserve:true};
+  c.bot.kernel.action="Supplies";
+  for(let i=0;i<6;i++) {
+    m.elapsed+=500;
+    f.observe(pose);
+  }
+  st.current=30;
+  c.bot.kernel.action="Progression";
+  m.elapsed+=1500;
+  assert.ok(f.observe(pose) && f.clearing());
+  m.elapsed+=3000;
+  assert.equal(f.clearing(),false);
+  combat.locked=8;
+  assert.equal(f.clearing(),false);
+  combat.locked=0;
+  assert.equal(f.clearing(),false);
+  combat.kills++;
+  assert.ok(f.clearing());
+  m.elapsed+=4000;
+  assert.equal(f.clearing(),false);
+  m.fatigue.surface=true;
+  combat.kills++;
+  assert.equal(f.clearing(),false);
+});
+
 test("movement during a stamina retreat keeps new engagements clear only while making progress", () => {
   const { c, memory: m } = fixture();
   c.stats = { vitals: { 1: { current: 88, max: 100 }, 3: { current: 4, max: 100 } } };

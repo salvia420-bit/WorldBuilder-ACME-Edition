@@ -4,6 +4,7 @@
 import { isEnvCellId, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { distance } from "./trail.js";
 import { healer, retrySupplier } from "./economy.js";
+import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
 import { portalApproach, roomGoals, roomPressure } from "./rooms.js";
 import { dungeonRecovery } from "./recovery.js";
@@ -128,6 +129,31 @@ function missedShops(m,now,pose,live) {
   return medicine && failed.size>=2 && attempts>=3;
 }
 
+// A kitless traveller can spend the whole encounter sample trying
+// doors. Require two distinct, recent failed entrances nearby and
+// ten minutes with only weak or no combat awards. This is evidence
+// for getting supplies, never for a new hunting ground.
+function strandedBuyer(c,pose) {
+  const {memory:m,now,stats,research}=c;
+  if (!(now>=600000 && now-m.metrics?.lastXpMs>=60000 && m.prospects?.recent &&
+      research?.creatureLevels) || m.prospects.recent.some(row=>{
+    const level=research.creatureLevels[row.wcid];
+    return row.at>=now-600000 && !(level>0 && level<.6*stats.level ||
+      poorAward(m.yields,row.wcid,stats.level,id=>research.creatureLevels[id]));
+  })) return false;
+  const doors=[];
+  for (const [key,v] of Object.entries(m.markets || {})) {
+    const match=/^shop:(\d+):(\d+)$/.exec(key);
+    const p=m.places?.[key]?.failedEntrance;
+    if (!match || !v.blocked || !p || p.at!==v.failedAt || !(p.at<=now && now-p.at<=1200000) ||
+        !outside(p) || !isEnvCellId(+match[2]) || p.objCellId>>>16!==+match[2]>>>16 ||
+        !(distance(pose,p)<=480)) continue;
+    if (doors.some(d=>d.wcid!==match[1] && distance(d.p,p)>6)) return true;
+    doors.push({p,wcid:match[1]});
+  }
+  return false;
+}
+
 // An old indoor quote can strand a character that cannot cross the
 // threshold. A kit sold to another traveller justifies *visiting*
 // a specific accessible stall. It does not establish a price or a buy.
@@ -140,9 +166,10 @@ export function supplyTown(c,pose,live,admits) {
   // Only a return to a recently paid, outdoor buyer and kit seller is
   // eligible at this load. Never relax the burden limits for hunting.
   const loaded=pack?.burdenPercent>=150;
+  const stranded=loaded && !pack.kitUses && strandedBuyer(c,pose);
   if (loaded && !(pack.burdenPercent<165 && !m.burdenHold && pack.pyreals>=200 &&
       pack.spares>=2 && hp.current>=.95*hp.max && hp.max>=.9*health?.expected &&
-      staminaFraction(stats)>=.8 && health.deficit<=2 && now-m.metrics?.lastXpMs>=180000 &&
+      staminaFraction(stats)>=.8 && health.deficit<=2 && (stranded || now-m.metrics?.lastXpMs>=180000) &&
       (c.bot?.host?.nearbyRangeM>=48 || c.bot?.host?.nearbyRangeM===0) && Array.isArray(live) &&
       !live.some(p=>p.kind==="creature" && distance(pose,p)<=48))) return;
   if (!network || stats.level<10 || !c.bot?.host?.RecallToLifestone ||
@@ -157,7 +184,7 @@ export function supplyTown(c,pose,live,admits) {
   if (loaded && !failed) return;
   const access=!failed && pack.pyreals>=200 && hp.current>=.9*hp.max && staminaFraction(stats)>=.65 &&
     missedShops(m,now,pose,live);
-  if (!access && !(failed && encounterReview(c)?.low)) return;
+  if (!access && !(failed && (stranded || encounterReview(c)?.low))) return;
   const gates=network.gates.filter(p=>admits(p,"approach"));
   if (!gates.length) return;
   const local=nearest(pose,gates),metres=distance(pose,local);
@@ -189,7 +216,7 @@ export function supplyTown(c,pose,live,admits) {
       if (!best || metres<best.plan.metres)
         best={lb:network.lb,gate:via,town,home:recall ? {...home}:undefined,
           plan:{supplier:p.supplierKey,viaTown:town.name,metres,samples:p.samples,reserveUses:0,
-            ...(loaded && {supplyBurden:pack.burdenPercent})}};
+            ...(loaded && {supplyBurden:pack.burdenPercent}),...(stranded && {stranded:true})}};
     }
   }
   return best;
@@ -978,7 +1005,8 @@ export function dungeonStudy(c,field) {
         outdoor:transfer.plan,level:c.stats.level,baseline:prep?.baseline ?? baseline,
         prepMs:prep ? c.now-prep.start : undefined};
       emit("field-transit-plan",{lb:site.lb,wcid:run.gate.wcid,level:run.level,
-        supplier:run.outdoor.supplier,supplyBurden:run.outdoor.supplyBurden,trophy:run.outdoor.trophy,
+        supplier:run.outdoor.supplier,supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,
+        trophy:run.outdoor.trophy,
         target:run.outdoor.target,creature:run.outdoor.wcid,metres:run.outdoor.metres,
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
         prepMs:run.prepMs,dungeon:run.outdoor.dungeon,destination:run.outdoor.destination,
