@@ -309,17 +309,21 @@ test("only the current short rest defers new buffs, with the actual interrupt re
   c.detach();
 });
 
-test("a stalled corpse opening yields under fire while fatigue reserves kits for emergency healing",()=>{
+test("a stalled corpse opening yields under fire while fatigue allows a combat kit at 75% HP",()=>{
   const {c,m,loot,hp,events,calls,supplies}=setup("Loot");
   drive(c);
   c.health={healing:{missing:4,topOffBelow:15}};
-  for (const [at,value] of [[0,73],[1000,71],[6101,56],[11800,47],[12801,44]]) {
+  for (const [at,value] of [[0,73],[1000,71],[2000,57],[6101,56],[11800,47],[12801,44]]) {
     m.elapsed=at;
     hp.current=value;
     c.observe();
     assert.equal(loot.state,at<6101 ? "OPEN" : "SCAN");
     assert.equal(c.kitUses,64);
-    assert.equal(supplies.rows.length,value>=45 ? 0 : 4);
+    assert.equal(supplies.rows.length,value>=57 ? 0 : 4);
+    for (const row of supplies.rows) {
+      assert.equal(row.type,"HealthKit");
+      assert.equal(row.combatAt,75);
+    }
   }
   assert.ok(loot.deferNewCorpses && !loot.looted.has(82));
   assert.equal(loot.corpse,0);
