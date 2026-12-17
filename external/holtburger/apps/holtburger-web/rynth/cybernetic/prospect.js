@@ -600,7 +600,12 @@ export function approachHazards(c,region,live=[],landing) {
         [r.grounds||[],sightings,local,live].some(group=>group.some(q=>q.wcid===p.wcid));
     });
   }
-  return [...region,...sightings,...local,...reported,...live.filter(p=>p.kind==="creature" && outside(p))]
+  // Yaraq's Holiday Presents use a level-999 creature template. ACE
+  // 73226 has NeverAttack, AiImmobile and NoAttack tolerance. Correct
+  // only the generated placement. Independent sightings still count.
+  const mapped=region.filter(p=>!(p.wcid===73226 && p.name==="Holiday Presents" &&
+    p.via==="generator" && p.objCellId===2103705651 && p.level===999 && r.creatureLevels?.[73226]===999));
+  return [...mapped,...sightings,...local,...reported,...live.filter(p=>p.kind==="creature" && outside(p))]
     .filter(p=>Math.max(r.creatureLevels?.[p.wcid]||0,p.level||0)>stats.level+3).map(xy);
 }
 

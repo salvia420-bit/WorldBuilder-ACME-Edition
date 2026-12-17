@@ -642,12 +642,12 @@ export function focusTrip(c,pose,items,live,admits,pack) {
   for (const town of network.towns) {
     if (!admits(town.gate,"hub") || history.townUntil?.[town.gate.wcid]>now ||
         distance(pose,town.landing)<1200) continue;
-    for (const {key,p,price} of sellers) {
+    for (const {key,p,price,scroll} of sellers) {
       const metres=distance(town.landing,p);
       if (!(metres<=240) || crossesHazard(xy(town.landing),xy(p),
           approachHazards(c,town.grounds || [],[],town.landing))) continue;
       if (!best || metres<best.plan.metres) best={lb:network.lb,gate,town,home:recall ? {...home}:undefined,
-        plan:{focusSeller:key,viaTown:town.name,metres,price,reserveUses:6}};
+        plan:{focusSeller:key,viaTown:town.name,metres,price,...(scroll && {scroll}),reserveUses:6}};
     }
   }
   return best;
@@ -712,7 +712,8 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   },0);
   const results = [], excluded = {}, transfers=[];
   const group=!inHub && productiveGroup(c,pose,live);
-  if (!inHub && !afterRest && !group && c.magic && !c.magic.focus && encounterReview(c)?.low) {
+  if (!inHub && !afterRest && !group && c.magic &&
+      (encounterReview(c)?.low || c.magic.focus && c.magic.auras?.every(a=>!a.spell))) {
     const transfer=focusTrip(c,pose,items,live,admits,pack);
     if (transfer) return {options:[],transfer};
   }
@@ -1566,7 +1567,8 @@ export function dungeonStudy(c,field) {
         const stall=focusSellers(c,items).find(s=>s.key===run.outdoor.focusSeller);
         if (!stall || !outside(pose) || !(distance(pose,stall.p)<=270) ||
             !clearForRecall(c,pose,live) || hp.current<.75*hp.max) return finish("reassess");
-        m.focusVisit={key:stall.key,price:stall.price,arrivedAt:c.now,until:c.now+300000};
+        m.focusVisit={key:stall.key,price:stall.price,...(stall.scroll && {scroll:stall.scroll}),
+          arrivedAt:c.now,until:c.now+300000};
         m.shopAfter=c.now;
         return finish("arrived");
       }

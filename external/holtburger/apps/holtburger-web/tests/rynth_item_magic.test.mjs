@@ -447,6 +447,50 @@ test("fund a known first focus through a personally quoted counter on the Town N
   assert.equal(trip(),undefined);
 });
 
+test("a focus without spells can use a proven tier-one apprentice in a different town",()=>{
+  const {c,items,host,pose,m,room,money,sheet}=traditional();
+  Object.assign(m,{meleeBuild:true,level:26,elapsed:c.now,dungeons:{townUntil:{}}});
+  c.health={deficit:0,pressure:0};
+  c.life={conversion:{training:2}};
+  c.research.trade={};
+  items.push({wcid:15269},{wcid:691,stackSize:4},{wcid:20631,stackSize:4});
+  host.TryGetKnownSpells=()=>[];
+  host.TryGetPackRoomCached=()=>room;
+  room.containers.free=0;
+  sheet();
+  const landing={...pose,objCellId:0x24440001};
+  const town={name:"Yaraq",gate:{...pose,wcid:42824},landing,grounds:[]};
+  c.research.dungeons={network:{lb:7,gates:[{...pose,wcid:29111}],towns:[town]}};
+  const name="Apprentice Scrivener of Item and War Magic";
+  const seller={...landing,x:125,objCellId:0x24440125,wcid:20215,name,kind:"vendor",via:"placed"};
+  const local={...seller,objCellId:0x12340120};
+  const key="shop:20215:"+seller.objCellId,here="shop:20215:"+local.objCellId;
+  c.research.magicVendors=[seller,local];
+  m.markets={[here]:{blocked:3,failedAt:c.now}};
+  const pack={kitUses:142,burdenPercent:65};
+  const trip=()=>focusTrip(c,pose,items,[],()=>true,pack);
+  const seen={basis:"observation",name,kind:"vendor",predicate:"openedShop",wcid:20215,
+    value:seller.objCellId,samples:1};
+  assert.equal(trip(),undefined);
+  c.research.evidence=[seen,{...seen,value:local.objCellId}];
+  assert.equal(trip().plan.focusSeller,key);
+  assert.equal(trip().plan.scroll,1588);
+  assert.equal(trip().plan.price,50);
+  for(const [obj,k,v] of [[seen,"value",0],[seen,"samples",0],[seen,"name","Wrong"],
+    [seen,"predicate","blockedApproach"],[m.markets[here],"blocked",0],[money,"stackSize",149],
+    [c.magic,"tapers",0],[room.main,"free",1],[c.life.conversion,"training",1]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(trip(),undefined,k);
+    obj[k]=old;
+  }
+  m.magicStock={[key]:{at:c.now,lines:[{wcid:15269,price:25000}]}};
+  assert.equal(trip(),undefined);
+  m.magicStock[key].lines.push({wcid:1880,price:56});
+  assert.equal(trip().plan.scroll,1880);
+  seller.wcid=seen.wcid=20216;
+  assert.equal(trip(),undefined);
+});
+
 test("a nearby ingredient stop can precede a departure after reading the first scroll",()=>{
   const {c,items,host,pose,m,room,money}=traditional();
   const seller={...pose,x:pose.x+77,wcid:2307,name:"Archmage Inyamkaya bint Ruz",kind:"vendor",via:"placed"};

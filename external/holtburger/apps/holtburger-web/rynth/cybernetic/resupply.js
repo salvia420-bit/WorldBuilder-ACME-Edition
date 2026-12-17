@@ -8,27 +8,35 @@ import { staminaFraction } from "./provision.js";
 import { approachHazards, crossesHazard, encounterReview, hazardDistance } from "./prospect.js";
 import { distance } from "./trail.js";
 import { tile } from "./planner.js";
-import { magicMarket, magicNeeds } from "./magic_shop.js";
+import { apprenticeScroll, magicMarket, magicNeeds } from "./magic_shop.js";
 import { staminaMarket, staminaNeeds } from "./stamina.js";
 import { foci } from "./item_magic.js";
 
-// A new sale can make a previously unaffordable focus available. Only
-// travel for a missing focus when it completes an immediately usable
-// spell and this hunter has actually opened the seller's inventory.
+// A new sale can fund a missing focus. Conversely, a hunter who bought
+// a focus from a higher-tier scrivener may still need the apprentice.
 export function focusSellers(c,items) {
   const {memory:m,now,magic:s,research:r,bot}=c;
-  if (!(r?.trade && m.meleeBuild && s?.caster && s.training>=2 && !s.focus && s.tier>=1 &&
+  if (!(r?.trade && m.meleeBuild && s?.caster && s.training>=2 && s.tier>=1 &&
       s.lead>0 && s.tapers>0 && c.life?.conversion?.training>=2 && c.kitUses>=6 &&
-      s.auras.some(a=>a.book.some(id=>r.itemMagic.auras.find(p=>p.category===a.category)
-        ?.spells.some(spell=>spell.id===id && spell.tier===1))) &&
-      !items.some(i=>i.wcid===foci))) return [];
+      !!s.focus===items.some(i=>i.wcid===foci))) return [];
   const room=bot.host.TryGetPackRoomCached?.();
-  if (!(room?.containers?.free>=1 && room.main.free>=2 && room.freeItemSlots>=2)) return [];
+  if (!(room?.main?.free>=2 && room.freeItemSlots>=2)) return [];
+  if (!s.focus && !(room.containers?.free>=1 &&
+      s.auras.some(a=>a.book.some(id=>r.itemMagic.auras.find(p=>p.category===a.category)
+        ?.spells.some(spell=>spell.id===id && spell.tier===1))))) return [];
+  const needs=s.focus && magicNeeds(c,items,room);
+  if (s.focus && !needs?.wanted.some(i=>i.spell && i.tier===1 && !i.life)) return [];
   const coins=count(items,273),out=[];
   for (const p of r.magicVendors || []) {
     if (p.kind!=="vendor" || p.via!=="placed" || !p.wcid || !p.name) continue;
     const key="shop:"+p.wcid+":"+tile(p),site=m.markets?.[key],q=m.magicStock?.[key];
-    if (site?.blocked!==0 || m.cooldown[key]>now ||
+    if (m.cooldown[key]>now || site?.blocked) continue;
+    if (s.focus) {
+      const offer=apprenticeScroll(c,p,key,needs);
+      if (offer) out.push({p,key,...offer});
+      continue;
+    }
+    if (site?.blocked!==0 ||
         !(q?.at<=now && now-q.at<21600000 && site.quote?.at>=q.at)) continue;
     const price=q.lines?.find(i=>i.wcid===foci)?.price;
     if (price>0 && price<=25000 && coins-price>=100) out.push({p,key,price});
@@ -71,7 +79,7 @@ export function townCounters(c,pose,items,live) {
     const {n,known}=likelySales(p,site,room.goods,now);
     const supply=staminaMarket(m,bottles,p,key,metres);
     const reserved=m.focusVisit?.key===key && m.focusVisit.until>now &&
-      magic?.wanted.some(i=>i.wcid===foci) && m.focusVisit.price<=coins-100;
+      magic?.wanted.some(i=>i.wcid===(m.focusVisit.scroll ?? foci)) && m.focusVisit.price<=coins-100;
     const spell=reserved || magicMarket(m,magic,p,key,metres);
     const kits=held<kitTarget && (metres<=90 || !held && metres<=180) &&
       room.main.free>=3 && room.freeItemSlots>(m.auraAt==null ? 8:4) && coins>=120 && burden>0 && burden<=96 &&

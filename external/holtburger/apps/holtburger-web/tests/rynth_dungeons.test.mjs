@@ -989,6 +989,18 @@ test("a higher tier needs a familiar family, a corroborated pair and a safe appr
   }
 });
 
+test("the inert Yaraq gift pile cannot block a scrivener, nearby enemies still can",()=>{
+  const {c}=fixture();
+  const gift={objCellId:2103705651,x:157.23,y:53.51,z:15.16,wcid:73226,
+    name:"Holiday Presents",via:"generator",level:999,kind:"creature"};
+  c.research.creatureLevels={73226:999,44629:999};
+  const check=(p,live=[])=>approachHazards(c,[p],live,pose).length;
+  assert.equal(check(gift),0);
+  assert.equal(check(gift,[gift]),1);
+  for(const change of [{objCellId:2103705652},{via:"placed"},{wcid:44629},{name:"Shadow Vortex"}])
+    assert.equal(check({...gift,...change}),1);
+});
+
 test("a seasonal generator cannot veto a quiet landing all year; actual sightings always count",()=>{
   const {c,m}=fixture();
   const p={...pose,via:"generator",name:"Visitor",kind:"creature",level:42,wcid:70};

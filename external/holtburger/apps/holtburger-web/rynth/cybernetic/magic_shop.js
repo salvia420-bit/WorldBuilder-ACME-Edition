@@ -184,6 +184,25 @@ const scribes=[
 const scrollPrice=[0,50,250,1000,5000,10000,50000];
 const travelScroll=new Set([2903,20618,20620,1565,20621,20619]);
 
+// A verified visit by another hunter identifies an accessible counter.
+// The ACE template distinguishes the two apprentices with the same name.
+// Only a live quote can authorize a purchase at the end of the walk.
+export function apprenticeScroll(c,shop,key,needs) {
+  const [title,ids]=scribes[0];
+  const {memory:m,research:r,now}=c;
+  if (shop.name!==title || !ids.includes(shop.wcid) || !needs ||
+      !r.evidence?.some(p=>p.basis==="observation" && p.predicate==="openedShop" &&
+        p.kind==="vendor" && p.name===title && p.wcid===shop.wcid &&
+        p.value===shop.objCellId && p.samples>0)) return;
+  const q=m.magicStock?.[key];
+  for (const scroll of needs.wanted) {
+    if (!scroll.spell || scroll.life || scroll.tier!==1 || m.cooldown["study:"+scroll.spell]>now) continue;
+    const price=q?.at<=now && now-q.at<3600000
+      ? q.lines?.find(p=>p.wcid===scroll.wcid)?.price : scrollPrice[1];
+    if (price>0 && price<=needs.coins-100) return {scroll:scroll.wcid,price};
+  }
+}
+
 // Earlier walks stopped below both archmages and at the foot of the
 // scrivener's stairs. Reconsider a fourth failure once, only for a
 // needed recipe or spell and only with an actual route up the stairs.
