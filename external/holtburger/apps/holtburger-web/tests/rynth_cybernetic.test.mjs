@@ -3643,6 +3643,51 @@ test("an empty traveller can recall to a recent affordable purchase, never a gue
   }
 });
 
+test("two charges and a modest purse can fund a return to the same proven outdoor stall",()=>{
+  const memory=freshMemory(1),key="shop:31224:403,1755";
+  memory.quests.earlyExit=true;
+  const now=memory.elapsed=25000000;
+  const home=memory.returnPoint={objCellId:0x33d90008,x:5.7,y:186.28,z:52.01,at:now-100000};
+  const pose={objCellId:0x2fe20036,x:42,y:165,z:40};
+  const room={main:{free:2},freeItemSlots:5},coins={wcid:273,stackSize:108};
+  const stock={bought:now-13580000,kitPaid:17,quote:{kitCost:17,at:now-13000000},blocked:0};
+  memory.markets={[key]:stock};
+  const stall={objCellId:853213212,x:88.83,y:81.75,z:40.01,wcid:31224,name:"Shopkeeper",
+    kind:"vendor",via:"placed",supplierKey:key,samples:14};
+  const town={shops:[stall],grounds:[]};
+  const c={now,research:{dungeons:{network:{towns:[town]}},creatureLevels:{}},memory,kitUses:2,
+    stats:{level:29,vitals:{1:{current:135,max:151},3:{current:90,max:215}}},
+    bot:{host:{RecallToLifestone(){},TryGetPackRoomCached:()=>room,releaseItemAction(){}},combat:{underAttack:()=>false}},
+    emit(){}};
+  const items=[coins,{wcid:628}],ask=(live=[])=>supplyReturn(c,pose,items,live);
+  assert.equal(ask(),key);
+  assert.equal(ask([{...pose,kind:"creature"}]),undefined);
+  for (const [obj,k,v] of [[c,"kitUses",3],[coins,"stackSize",99],[room,"freeItemSlots",1],
+    [stock,"kitPaid",16],[stock,"blocked",1],[stock,"bought",now-21600000],
+    [stock.quote,"at",now+1],[stall,"samples",2],[stall,"via","generator"],[stall,"x",120],
+    [town,"grounds",[{...stall,level:42,wcid:51}]],[memory,"noKits",{31224:{at:now-1}}],
+    [memory,"resupply",{until:now+1000}],[memory,"danger",{until:now+1000}]]) {
+    const old=obj[k];
+    obj[k]=v;
+    assert.equal(ask(),undefined,k);
+    obj[k]=old;
+  }
+  stock.kitPaid=stock.quote.kitCost=59;
+  assert.equal(ask(),undefined);
+  stock.kitPaid=stock.quote.kitCost=58;
+  assert.equal(ask(),key);
+  const tx=transactions(c);
+  for(const changed of [true,false]) {
+    memory.pending={kind:"recall",key:"recall",from:pose,at:now-5000,destination:home.objCellId,supplier:key};
+    town.grounds=changed?[{...stall,level:42,wcid:51}]:[];
+    tx.reconcile(home,items);
+    assert.equal(memory.pending,null);
+    assert.equal(memory.resupply.key,key);
+    assert.equal(memory.resupply.stall,changed?undefined:stall);
+    assert.equal(memory.metrics.purchases,0);
+  }
+});
+
 test("a weak field can trigger early resupply for a proven outdoor purchase only",()=>{
   const memory=freshMemory(1),key="shop:31224:403,1755";
   memory.quests.earlyExit=true;

@@ -10,6 +10,7 @@ import { nearEntrance } from "./dungeons.js";
 import { sameLanding } from "./recall_magic.js";
 import { trophyResult } from "./trophies.js";
 import { exitArrival } from "./surface.js";
+import { paidStall } from "./resupply.js";
 
 export function confirmed(order, { stats, items, pose, host }) {
   switch (order.kind) {
@@ -355,7 +356,10 @@ export function transactions(c) {
         m.saleAfter=c.now+3600000;
         m.saleVisit={key:p.buyer,until:c.now+120000};
       }
-      if (p.supplier) m.resupply = { key:p.supplier, until:c.now+240000 };
+      if (p.supplier) {
+        const stall=paidStall(c,p.supplier,pose);
+        m.resupply = { key:p.supplier, until:c.now+240000, ...(stall && {stall}) };
+      }
       m.exploreUntil = 0;
     }
     if (p.kind === "buy") m.metrics.purchases++;

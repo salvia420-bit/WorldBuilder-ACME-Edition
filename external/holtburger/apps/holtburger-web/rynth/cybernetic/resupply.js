@@ -153,6 +153,25 @@ export function stallHeading(options,pose,retry) {
   return best ? [{...best,stallApproach:stall.supplierKey},...options.filter(g=>g!==best)] : options;
 }
 
+// A shop key identifies a tile. Resolve an actual outdoor stall with
+// matching personal terms before spending the last kit on the walk.
+// Check the route again from the real landing after a recall.
+export function paidStall(c,key,from) {
+  const {memory:m,research,now}=c,site=m.markets?.[key];
+  if (!(from?.objCellId && !isEnvCellId(from.objCellId) &&
+      site?.blocked===0 && site.kitPaid>0 && site.quote?.kitCost===site.kitPaid &&
+      [site.bought,site.quote.at].every(t=>t>=0 && t<=now && now-t<21600000)) ||
+      m.cooldown?.[key]>now || !research?.creatureLevels) return;
+  for (const town of research.dungeons?.network?.towns || []) {
+    const stall=town.shops?.find(p=>p.supplierKey===key && p.via==="placed" &&
+      p.kind==="vendor" && p.samples>=3 && (p.objCellId&65535)>=1 && (p.objCellId&65535)<=64 &&
+      key==="shop:"+p.wcid+":"+tile(p) && distance(from,p)<=420);
+    if (!stall || !town.grounds || m.noKits?.[stall.wcid]?.at>=site.quote.at) continue;
+    if (!crossesHazard(worldXY(from.objCellId,from.x,from.y),worldXY(stall.objCellId,stall.x,stall.y),
+        approachHazards(c,town.grounds,[],from))) return stall;
+  }
+}
+
 // An unexpected transfer can strand an empty pack kilometres from the
 // last known shop. Evaluate the shop and the departure independently.
 function supplierNearHome(c,pose,items,live,preparing) {
@@ -175,8 +194,13 @@ function supplierNearHome(c,pose,items,live,preparing) {
   const early=c.kitUses>2 && lowKit(items,c.kitUses) && encounterReview(c);
   const refill=early?.low && early.samples>=6 && early.near*3<=early.samples &&
     !(m.resupply?.until>now-900000) && !m.burdenHold && !(m.danger?.until>now);
+  // A pilot with 108 pyreals and two charges could cover its own
+  // 17-pyreal price and retain 50. Keep the general 200-pyreal
+  // requirement for unverified sellers and earlier top-ups.
+  const limited=coins>=100 && coins<200 && stats.level>=10 && c.kitUses>0 && c.kitUses<=2 &&
+    room?.freeItemSlots>=2 && !m.burdenHold && !(m.danger?.until>now || m.resupply?.until>now);
   const last=room?.main?.free>=2 && lowKit(items,c.kitUses) && (c.kitUses<=2 || refill) &&
-    coins>=200 && hp.current>=.85*hp.max && fit;
+    (coins>=200 || limited) && hp.current>=.85*hp.max && fit;
   // A solvent traveller can spend ten minutes scouting empty hills
   // just outside the merchant's walking radius. Only shorten the trip
   // for a proven source when the return point is materially closer.
@@ -196,6 +220,7 @@ function supplierNearHome(c,pose,items,live,preparing) {
     const tile = /^shop:\d+:(\d+),(\d+)$/.exec(key);
     if (p.blocked>=(tile ? 2 : 3) || m.cooldown[key]>now ||
         !(p.quote?.kitCost>0 && p.quote.kitCost<=kitLimit(m,items,key))) continue;
+    if (limited && last && !paidStall(c,key,home)) continue;
     if (refill && !(tile && p.kitPaid===p.quote.kitCost && p.bought<=now &&
         now-p.bought<21600000 && p.quote.at<=now && now-p.quote.at<21600000 &&
         (p.blocked===0 || p.blocked===1 && p.failedAt>=p.bought && now-p.failedAt>=900000 &&

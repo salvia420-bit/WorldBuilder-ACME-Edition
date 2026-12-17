@@ -1760,3 +1760,21 @@ input and a benefit exceeding 20%. Recheck every tick. Keep the
 original rest budget, cooldown, stamina target and departure checks.
 The synthetic replay tests interruption and the inner limit. A real
 departure still needs evidence from a subsequent run.
+
+### A return that the last two charges could fund
+
+On Dec 17 at 10:42 UTC a level 29 pilot had two charges, 108
+pyreals and 15 free main slots. The general 200-pyreal travel check
+blocked the previously paid Sanamar stall. Its last matching purchase
+and quote were 17, and the fixed shop was 300 m from the confirmed
+return point. The pilot spent the final charges and later recalled
+under fire. That was an emergency recall, not a supply purchase.
+
+For one or two remaining uses, allow the trip from 100 pyreals
+only for the exact placed outdoor seller, three or more supporting
+observations, matching personal terms under six hours old, clear
+approach, space and at least 50 pyreals remaining after the quoted
+cost. Preserve ordinary travel, local supplier and threat checks.
+Resolve the actual stall again after landing. The later transaction
+still requires live terms. Test a stale quote, a price change, an
+intervening threat and the last affordable pyreal.
