@@ -51,6 +51,7 @@ export function installController(bot, options = {}) {
   } else delete memory.experience;
   let last, stats, state, nextAt = 0, disposed = false, missingLevel = false;
   let kills = 0, loot = 0, landing, hold;
+  let surveyedCell, surveyedLevel;
   // A respawn can leave the client walking and trading normally while
   // every combat mode request fails. Count distinct kernel stand-downs
   // from this login only. A successful stance or kill ends the check.
@@ -100,10 +101,23 @@ export function installController(bot, options = {}) {
       for (const id of ids) { facts.set(id, null); missing.delete(id); }
       for (const row of rows) facts.set(row.wcid, row);
     },
-    setVitals({ level, guide, grounds, suppliers }) {
+    // The regional query covers 13 blocks in each direction. Refresh on
+    // leaving the adjacent blocks, including a portal out of an interior.
+    needsGrounds(pose) {
+      const cell = pose?.objCellId;
+      return !!(options.refreshGrounds && controller.research && memory.level > 1 &&
+        cell && (cell & 65535) <= 64 && (surveyedLevel !== memory.level ||
+          (surveyedCell & 65535) > 64 || !nearLanding(cell, surveyedCell)));
+    },
+    setVitals({ level, cell, guide, grounds, suppliers }) {
       if (!controller.research || level !== memory.level) return;
+      if (grounds) {
+        controller.research.regional = grounds;
+        surveyedCell = cell;
+        surveyedLevel = level;
+      }
+      if (!guide) return emit("ground-query", { level, regional: grounds?.length });
       controller.research.vitals = guide;
-      if (grounds) controller.research.regional = grounds;
       if (suppliers) controller.research.suppliers = suppliers;
       emit("vital-query", { level, threshold: guide.levels[level], costs: guide.costs.length,
         stamina: !!guide.stamina, healing: !!guide.healing, burden: !!guide.burden,
@@ -129,11 +143,13 @@ export function installController(bot, options = {}) {
         }
       }
       return {
+        needsGrounds: controller.needsGrounds(host.snap?.pose),
         query: Array.from(missing).slice(0, 256), refresh, held: !!bot.kernel.operatorHeld,
         refreshReason: refresh ? (mismatch ? "landing mismatch" : refused ? "combat mode after respawn" :
           pinned ? "stationary field walk" : "persistent stagnation") : undefined,
         memory, events: events.splice(0), state, action: bot.kernel.action, hold,
         goal: controller.goal?.key, pose: host.snap?.pose, hp: stats?.vitals[1]?.current,
+        fieldContext: controller.fieldContext?.(host.snap?.pose),
         maxHp: stats?.vitals[1]?.max,
         stamina: stats?.vitals[3]?.current, maxStamina: stats?.vitals[3]?.max,
         unspent: stats?.unspentXp, pack: controller.pack?.(), router: bot.router.status, combat,

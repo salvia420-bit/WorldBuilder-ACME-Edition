@@ -76,6 +76,15 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(live["peer"]["contexts"]["halfOrMorePeers"]["n"], 1)
         self.assertEqual(live["peer"]["contexts"]["sparse"]["n"], 1)
 
+    def test_review_versions_split_after_selecting_independent_windows(self):
+        rows = [sample(0), sample(1, reviewVersion=2), sample(GAP, reviewVersion=2, kitUses=0)]
+        rows[-1]["observed"]["risk"] = "loss"
+        versions = diagnostics.diagnostics(rows)["live"]["byReview"]
+        self.assertEqual(versions["original"]["scored"], 1)
+        self.assertEqual(versions["v2"]["scored"], 1)
+        self.assertEqual(versions["v2"]["risk"]["missed"], 1)
+        self.assertEqual(versions["v2"]["emptyKits"]["relocate"], 1)
+
     def test_contexts_partition_predecision_signals(self):
         rows = [sample(0, death=1, kitUses=0), sample(GAP, kitUses=0, stamina=10),
                 sample(2 * GAP, stamina=20), sample(3 * GAP, stamina=21),

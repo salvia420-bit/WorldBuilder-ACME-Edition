@@ -151,11 +151,40 @@ def _weak_mix(rows):
     return {**_later(weak), "repeatedGroups": len(repeated), "repeated": repeated[:6]}
 
 
+def _versions(selected):
+    """Split after deduplication so changing the review cannot count a horizon twice."""
+    versions = defaultdict(list)
+    for row in selected:
+        features = row.get("features")
+        if isinstance(features, dict):
+            versions["v2" if features.get("reviewVersion") == 2 else "original"].append(row)
+    result = {}
+    for name, group in versions.items():
+        scores = scorecard(group)
+        empty = [r for r in group if type(r["features"].get("kitUses")) in (int, float)
+                 and r["features"]["kitUses"] == 0]
+        result[name] = {
+            "scored": len(group),
+            "emptyKits": {**_later(empty),
+                          "relocate": sum(r["answers"].get("priority") == "relocate" for r in empty),
+                          "resupply": sum(r["answers"].get("priority") == "resupply" for r in empty)},
+        }
+        for task, (positive, negative) in LABELS.items():
+            score = scores[task]
+            result[name][task] = {
+                **{key: score[key] for key in ("n", "brier", "probabilityN", "balancedAccuracy")},
+                "missed": score["classes"][positive] - score["correct"][positive],
+                "positives": score["classes"][positive],
+                "falseAlarms": score["classes"][negative] - score["correct"][negative],
+            }
+    return result
+
+
 def _source(rows):
     selected, counts = _select(rows)
     score = scorecard(selected)
     return {**counts, **{task: _task(selected, task, score[task]) for task in LABELS},
-            "weakMix": _weak_mix(selected)}
+            "weakMix": _weak_mix(selected), "byReview": _versions(selected)}
 
 
 def diagnostics(rows):

@@ -28,28 +28,45 @@ def choice(task, **options):
 
 
 # Separate testable forecasts of the unchanged controller from recommendations.
-# Replays use the same questions and cannot distinguish themselves from live data.
+# Replays use the same questions. Never give a replay later outcome statistics.
 FORECAST = ("peer","risk","progress")
 QUESTIONS = {
     **jev.QUESTIONS,
+    "priority": {**jev.QUESTIONS["priority"], "instructions":
+                 "Choose the next feasible improvement to sustained near-level wins per minute. "
+                 "Address immediate danger first. Check remaining healing charges and the ability to "
+                 "reach and afford a supplier before recommending a new hunt. Weak kills on the way "
+                 "to a shop do not justify abandoning it. Preserve a productive, safe local group."},
+    "test": {**jev.QUESTIONS["test"], "instructions":
+             "Which single change would best discriminate between plausible causes of lost time? "
+             "Separate repeated approach failures from arriving at a lone sighting with no peer awards. "
+             "Compare corroborated placements, healing runway and danger. Collect evidence if uncertain."},
     "peer": choice("Predict the next 180 seconds of observed play with the CURRENT behaviour. "
-                   "Estimate arrival time, remaining stamina and the level mix of actual XP awards. "
-                   "The target or a portal plan alone is not a win. Older records have larger ages.",
+                   "Start from past180s if present. These are counts of observed results in earlier "
+                   "disjoint intervals with similar supplies and HP, across participating characters. "
+                   "Adjust for nearby peers, stamina, recent awards and remaining travel. "
+                   "latestPlan.metres is the original distance. approach.closedMetres is net progress "
+                   "toward the site over observedSec. Arrival alone earns nothing. Larger ages are older.",
                    success="At least one positive direct combat award against a creature at 80–120% of the adventurer's level.",
                    miss="No such award, including an idle interval, recovery, or only weaker kills."),
     "risk": choice("For the next 180 seconds with the current behaviour, predict a drop below 35% HP or death. "
-                   "Use recentVitals first. Compare HP falls with recoveries, stamina drain, remaining kits, "
-                   "ongoing combat, crowds and time to withdraw. A refill can hide repeated falls. "
-                   "The windows overlap and contain sample differences, not individual hits. Older losses "
+                   "Compare past180s loss frequency with current hazards. Even at high HP, check "
+                   "seenWithin48m for stronger creatures or crowds, current attack, route exposure, "
+                   "stamina, kit depletion and time to withdraw. Use hpPercentAtUse and actual healing "
+                   "receipts. Low HP and depleted stamina can turn a spent charge into little or no healing. "
+                   "recentVitals windows overlap and show net changes between samples. Older losses "
                    "alone do not count. Estimate whether there is enough HP to survive the next pull or recall.",
                    loss="Death or any HP observation strictly below 35% of maximum.",
                    safe="Survives and all observed HP stays at or above 35% of maximum."),
-    "progress": choice("Predict the next 180 seconds with the current behaviour. Activity, button presses, "
-                       "navigation attempts and planned targets alone are not confirmed progress.",
+    "progress": choice("Predict the next 180 seconds with the current behaviour. Weaker kills can give "
+                       "progress even when peer wins are unlikely. Check past180s and current motion.",
                        gain="At least one positive direct combat XP award of any level OR a new confirmed dungeon entry.",
                        dry="Neither positive combat XP nor a confirmed dungeon arrival."),
     "bottleneck": choice("Which observed constraint most limits near-level victories per minute right now? "
-                         "Choose the cause with direct evidence. Look at the newest measurements first.",
+                         "Look at the newest measurements first. pack.kits counts items and kitUses "
+                         "counts remaining charges across them. Check actual kitUses, current shop "
+                         "effort and combat pressure. Diagnose distribution from encounters at a reached "
+                         "site. A long walk or interrupted resupply can produce a weak average too.",
                          supply="Healing charges, liquid funds, burden or a confirmed merchant problem.",
                          sustain="HP, return damage, stamina, fatigue or crowd size.",
                          access="Admission, repeated routing failures, doors, immobilisation, or no arrival.",
@@ -73,7 +90,7 @@ ANCHORS = ("dungeon-plan","journey","field-transit-plan","journey-result","dunge
            "door-blocked","mode-refused","field-rescue","field-lock","dungeon-phase",
            "encounter-review","dungeon-review","health-review","combat-yield","item-magic")
 LABELS = re.compile(r"[a-z][a-z0-9-]{0,38}")
-FEATURES = ("level","hp","maxHp","stamina","maxStamina","kitUses","matched","near","below60",
+FEATURES = ("reviewVersion","level","hp","maxHp","stamina","maxStamina","kitUses","matched","near","below60",
             "above120","xpPerPlayedMinute","death","likelyGapDeaths","dungeonEntries")
 GAP = scoring.HORIZON_MS
 
@@ -188,6 +205,47 @@ def replay_points(events,latest):
             next_at=when+GAP
     yield from reversed(chosen)
 
+
+def condition(features):
+    hp,maximum,uses=(jev.number(features.get(k)) for k in ("hp","maxHp","kitUses"))
+    if (hp is not None and maximum is not None and maximum>0 and 0<=hp<=maximum
+            and uses is not None and uses>=0):
+        return uses==0, hp<.75*maximum
+
+
+def past_outcomes(db,names,at):
+    """Aggregate labels only. Select disjoint intervals before grouping by starting state."""
+    groups=collections.defaultdict(collections.Counter)
+    for name in set(names):
+        earliest=at-86400000
+        rows=db.execute("""SELECT point,features,observed FROM study WHERE pilot=? AND source='live'
+            AND point BETWEEN ? AND ? AND receipt<=? AND observed IS NOT NULL AND observed!='null'
+            ORDER BY point""",(pilot_id(name),earliest,at-GAP-12000,at))
+        for point,features,observed in rows:
+            if point<earliest:
+                continue
+            actual=json.loads(observed)
+            if not isinstance(actual,dict) or not any(actual.get(k) in v for k,v in scoring.LABELS.items()):
+                continue
+            earliest=point+GAP
+            band=condition(json.loads(features))
+            if band is None:
+                continue
+            for task,labels in scoring.LABELS.items():
+                if actual.get(task) in labels:
+                    groups[band][actual[task]]+=1
+    result={}
+    for (empty,hurt),counts in groups.items():
+        rates={}
+        for task,(yes,no) in scoring.LABELS.items():
+            known=counts[yes]+counts[no]
+            if known>=12:
+                rates[task]={yes:counts[yes],"known":known}
+        if rates:
+            result[empty,hurt]={"emptyKits":empty,"below75PercentHp":hurt,**rates}
+    return result
+
+
 class Stream:
     """Round-robin on fresh information. Older decisions can fill idle slots."""
     def __init__(self,db,home,start,creatures):
@@ -196,6 +254,16 @@ class Stream:
         self.last={}
         self.checked={}
         self.replayed={}
+        self.reference_at=None
+        self.reference_names=None
+
+    def reference(self,names,at,state):
+        roster=frozenset(names)
+        if (roster!=self.reference_names or self.reference_at is None or
+                not 0<=at-self.reference_at<GAP):
+            self.references=past_outcomes(self.db,roster,at)
+            self.reference_names,self.reference_at=roster,at
+        return self.references.get(condition(state))
 
     def point(self,name,events,source,now):
         if source=="live":
@@ -205,7 +273,8 @@ class Stream:
                 ('combat-yield','death','item-magic','confirmed','decision','arrival','journey','journey-result',
                  'field-transit-plan','field-transit-result','encounter-review','dungeon-plan','dungeon-phase',
                  'dungeon-review','dungeon-result','door-blocked','door-crossed','field-rescue','health-review',
-                 'stamina-rest','mode-refused','field-lock','field-release','aura-result')
+                 'stamina-rest','mode-refused','field-lock','field-release','aura-result',
+                 'supply-outcome','kit-exhausted','retreat','journey-arrival')
                  ORDER BY seq DESC LIMIT 1""").fetchone()
             if not mark or self.checked.get(name)==mark[0]:
                 return
@@ -239,13 +308,18 @@ class Stream:
                                                       through_seq=seq,levels=self.creatures)
                     except ValueError:
                         continue
-                    if (not state.get("level") or not state.get("maxHp") or state.get("sampleAgeSec",0)>10
+                    if (state.get("awaitingSample") or not state.get("level") or not state.get("maxHp")
+                            or state.get("sampleAgeSec",0)>10
                             or state.get("playedSec",0)<60):
                         continue
                     sig=evidence.change_signature(state)
                     if self.db.execute("SELECT 1 FROM study WHERE pilot=? AND signature=?",
                                        (pilot_id(name),sig)).fetchone():
                         continue
+                    state=evidence.decision_view(state)
+                    state["reviewVersion"]=2
+                    if source=="live" and (prior:=self.reference(names,at,state)):
+                        state["past180s"]=prior
                     body,digest=jev.payload(state,QUESTIONS)
                     if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='spend'").fetchone():
                         if self.db.execute("SELECT 1 FROM spend WHERE digest=?",(digest,)).fetchone():

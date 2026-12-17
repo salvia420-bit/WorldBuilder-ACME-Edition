@@ -8,7 +8,7 @@ and are never added to the independent journal counters.
 from collections import Counter, defaultdict, deque
 import hashlib
 import json
-from math import isfinite
+from math import hypot, isfinite
 from statistics import median
 
 
@@ -220,6 +220,8 @@ def _gear(e):
 
 def _plan(e, kind, levels):
     objective = {"seekingTrophy": True} if _positive(e.get("trophy")) else {}
+    if kind == "field-transit-plan" and isinstance(e.get("supplier"), str) and e["supplier"]:
+        objective["seekingSupplier"] = True
     if kind == "dungeon-plan":
         result = _select(e, "level score mean peak alternatePeak n preferred stress visits entries "
                          "reserve staminaPerKill nearShare baseline hurdle hp stamina targetHp kits "
@@ -229,8 +231,11 @@ def _plan(e, kind, levels):
                 result[key] = detail
         return {**result, **objective}
     result = _select(e, "level target samples score typical rate mean fromLevel losses reserveUses "
-                     "metres prepMs transferMs", "challenge short known recovering viaHub recall",
+                     "metres prepMs transferMs placed personal local refill",
+                     "challenge short known recovering viaHub recall corroborated awardNearby recentPeer outlier",
                      source="personal sighting atlas local awards")
+    if exposure := _select(_obj(e.get("exposure")), "rolls high peer unknown penalty"):
+        result["routeExposure"] = exposure
     if mix := _select(_obj(e.get("mix")), "matches total adjustment"):
         result["mix"] = mix
     if outcomes := _select(_obj(e.get("outcomes")), "peers total adjustment"):
@@ -268,7 +273,7 @@ def _dungeon_trip(e):
 
 def _decision(e):
     result = _select(e, "score distance routeMetres doorPenalty crowd avoidLevel steepSkipped "
-                     "wallsSkipped waterSkipped yieldBonus", "retreat conserve restock turned shortStep",
+                     "wallsSkipped waterSkipped yieldBonus", "retreat conserve restock supplier paidRetry turned shortStep",
                      kind=_ACTIONS, source="live memory atlas history geometry trail",
                      diverted="backtrack long-hunt recent-loop withdrawal")
     if result.get("kind") == "hunt" and (prior := _select(_obj(e.get("prior")), "level", **_FACTS)):
@@ -288,6 +293,19 @@ def _place(e, inside):
 
 def _age(end, wall):
     return round((end - wall) / 1000, 1)
+
+
+def _remaining(center, sample):
+    """Convert the outdoor pose locally using nav_frame.worldXY. Export only metres."""
+    pose = _obj(sample.get("pose"))
+    cell = _positive(pose.get("objCellId"))
+    x, y = _number(pose.get("x")), _number(pose.get("y"))
+    if (not cell or cell > 0xffffffff or not 1 <= (cell & 65535) <= 64
+            or pose.get("cellResolved") is False or x is None or y is None
+            or not (0 <= x < 192 and 0 <= y < 192) or len(_list(center)) != 2
+            or not all(_number(v) is not None and 0 <= v < 256*192 for v in center)):
+        return
+    return round(hypot((cell >> 24)*192 + x - center[0], ((cell >> 16) & 255)*192 + y - center[1]))
 
 
 def _summary(count):
@@ -471,7 +489,7 @@ def _detail(kind, e):
         return _select(e, "elapsedMs change verifiedMs", "inputMeasured measured",
                        requested="sitting lying standing", outcome=_OUTCOMES)
     if kind == "supply-outcome":
-        return _select(e, "restored delta beforeUses remaining staminaBefore staminaAfter duration",
+        return _select(e, "hpPercentAtUse restored delta beforeUses remaining staminaBefore staminaAfter duration",
                        "reduced failed", kind="HealthKit StaminaFood ManaPotion StaminaPotion HealthPotion")
     if kind == "supply-search":
         return _select(e, "duration coins", "sent kit topUp sawKit sawCoins cancelled")
@@ -536,7 +554,7 @@ def _bounded(state, maximum):
                 "populations", "dungeonTrips", "fieldTrips", "previous", "outcomes", "actions",
                 "development", "gear", "trinket", "itemMagic", "encounterReview", "dungeonReview",
                 "events", "pack", "field", "dungeon", "unclassified", "seconds", "latestRescue",
-                "latestPortalYield", "health", "latestLock", "latestGate",
+                "latestPortalYield", "health", "latestLock", "latestGate", "approach", "seenWithin48m",
                 "latestEncounter", "latestDecision", "latestPlan", "lastDungeon", "support", "recentVitals",
                 "startLevel", "endLevel", "startKitUses", "endKitUses", "maxDrop", "unspent", "action",
                 "nearPerPlayedMinute", "nearPercent", "lastXpAgeSec", "minHp", "minStamina"):
@@ -584,6 +602,8 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
     resumed = False
     last_xp = _number(xp.get("at"))
     sample_wall = pending = latest_sample = plan = None
+    center = None
+    approach = deque(maxlen=128)
     recent = deque(maxlen=128)
     last_clock = _number(sample.get("at"))
 
@@ -594,9 +614,10 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
         at = _number(e.get("at"))
         if kind in ("session", "disconnect", "arrival", "death"):
             recent.clear()
+            approach.clear()
             sample, sample_wall, pending = {}, None, None
             inside = None
-            if kind != "arrival" and plan:
+            if plan and (kind != "arrival" or plan["event"] == "journey"):
                 plan["status"] = "interrupted"
                 plan = None
             if kind == "session":
@@ -628,6 +649,13 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
                 latest_sample = (wall, e)
                 if end_ms-wall<=60000:
                     recent.append((wall,e))
+                    if plan and plan["event"] == "journey" and plan["status"] == "planned":
+                        remaining = _remaining(center, e)
+                        if remaining is None or not 0 < dt <= 10000 or (approach and
+                                not 0 < wall - approach[-1][0] <= 10000):
+                            approach.clear()
+                        if remaining is not None:
+                            approach.append((wall, remaining))
             continue
         elif kind == "activity":
             for metric in ("kills", "loot"):
@@ -664,6 +692,8 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
             if now and kind == "field-lock":
                 state["latestLock"] = {"ageSec": age, **fact, **_select(e, "metres stamina journey playerLevel",
                     "departing attacking selected withdrawing", goal=_ACTIONS)}
+                if scout := _select(_obj(e.get("scout")), "nearby peers atStart firstMetres noticeMs"):
+                    state["latestLock"]["scout"] = scout
             if kind == "combat-yield":
                 hero, gain = _positive(e.get("level")), _positive(e.get("gain"))
                 if not gain:
@@ -722,6 +752,8 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
             state["dungeonReview"] = {"ageSec": age, **_dungeon_review(e)}
         elif kind in _PLANS:
             plan = {"ageSec": age, "event": kind, "status": "planned", **_plan(e, kind, levels)}
+            center = e.get("center") if kind == "journey" else None
+            approach.clear()
             state["latestPlan"] = plan
         elif kind == "dungeon-result":
             trip = {"ageSec": age, **_dungeon_trip(e)}
@@ -839,6 +871,18 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
     state.update(_summary(current))
     state.update(_select(latest, "level hp maxHp stamina maxStamina unspent", action=_ACTION_STATES))
     state["sampleAgeSec"] = _age(end_ms, wall)
+    if sample_wall is None:
+        state["awaitingSample"] = True
+    seen = _select(_obj(latest.get("fieldContext")), "creatures peers above120 unknown within12",
+                   "underAttack withdrawing resting supplierWalk")
+    if seen and sample_wall is not None:
+        state["seenWithin48m"] = seen
+    if (approach and plan and plan["status"] == "planned" and approach[-1][0] == wall
+            and end_ms-wall <= 10000):
+        state["approach"] = {"remainingMetres": approach[-1][1]}
+        if len(approach) >= 2:
+            state["approach"].update(observedSec=_age(wall, approach[0][0]),
+                                     closedMetres=approach[0][1] - approach[-1][1])
     trends = {f"last{sec}Sec": row for sec in (20,60) if (row := _trend(recent,end_ms,sec))}
     if trends:
         state["recentVitals"] = trends
@@ -872,6 +916,19 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
     return _bounded(state, max_bytes)
 
 
+def decision_view(state):
+    """Keep the current decision and counts. Trim repeated history only on the wire."""
+    view = {k: v for k, v in state.items() if k not in ("previous", "recentTrials", "actions")}
+    for key, limit in (("periods", 2), ("recentEvents", 12), ("recentActions", 4),
+                       ("recentEncounters", 6), ("fieldTrips", 4), ("dungeonTrips", 3)):
+        if key in view:
+            view[key] = view[key][-limit:]
+    if rows := view.get("populations"):
+        view["populations"] = ([r for r in rows if r.get("directAwards")][:4] +
+                               [r for r in rows if not r.get("directAwards")][:2])
+    return _bounded(view, 20000)
+
+
 def change_signature(state):
     """Local change detector. Ignore window age, sterile movement and small vital fluctuations."""
     material = {key: state.get(key) for key in (
@@ -883,6 +940,9 @@ def change_signature(state):
             material[vital] = sum(ratio >= bound for bound in (.01, .2, .35, .55, .75, .9))
     if state.get("kitUses") is not None:
         material["kitUses"] = min(state["kitUses"], 6)
+        if state["kitUses"] > 0 and state.get("maxHp") and state.get("hp") is not None:
+            hp = state["hp"] / state["maxHp"]
+            material["healAt"] = 50 if hp <= .50 else 75 if hp <= .75 else None
     short = state.get("recentVitals", {}).get("last20Sec", {})
     if short and state.get("maxHp"):
         if short["hpDown"] >= .2*state["maxHp"]:
@@ -894,6 +954,9 @@ def change_signature(state):
         material[key] = {k: v for k, v in state.get(key, {}).items() if k not in ("ageSec", "before", "mana")}
     lock = state.get("latestLock", {})
     material["lock"] = _select(lock, "creatureLevel journey", "attacking selected withdrawing")
+    if seen := state.get("seenWithin48m"):
+        material["contact"] = _select(seen, flags="underAttack withdrawing supplierWalk")
+        material["contact"]["above120"] = bool(seen.get("above120"))
     health = state.get("health", {})
     material["vitae"] = _obj(health.get("vitae")).get("multiplier")
     material["pressure"] = health.get("pressure", 0) >= .75

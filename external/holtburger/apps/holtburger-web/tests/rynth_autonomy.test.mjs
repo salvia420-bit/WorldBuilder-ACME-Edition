@@ -932,6 +932,25 @@ test("a scout distinguishes initial and later contacts without journaling actor 
   assert.equal(c.fieldSightings,undefined);
 });
 
+test("a field plan waits for the regional map and distinguishes duplicate rows from two placed peers",()=>{
+  const {c,target,study,options,events}=rangeFixture();
+  c.stats.level=25;
+  const a={...target,wcid:51,level:20,via:"placed"};
+  c.research={creatureLevels:{8:8,51:20},regional:[a,a],fieldResults:[{...a,samples:2}]};
+  c.health={pressure:.1,deficit:0};
+  c.pack=()=>({kits:1,kitUses:6});
+  const pick=()=>challengePlan(c,pose,encounterReview(c));
+  assert.equal(pick().corroborated,undefined);
+  c.research.regional[1]={...a,x:a.x+24};
+  assert.equal(pick().corroborated,true);
+  c.needsGrounds=()=>true;
+  study.steer(options,pose);
+  assert.ok(!events.some(e=>e.type==="journey"));
+  c.needsGrounds=()=>false;
+  study.steer(options,pose);
+  assert.equal(events.find(e=>e.type==="journey").corroborated,true);
+});
+
 test("a peer-rich neighbourhood beats a closer outlier, with separate evidence from real encounters", () => {
   const {c,m,s,target}=rangeFixture();
   c.stats.level=19;

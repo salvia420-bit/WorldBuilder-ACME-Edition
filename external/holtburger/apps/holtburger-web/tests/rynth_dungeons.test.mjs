@@ -1429,6 +1429,35 @@ test("two independently observed Town Network transfers can start a surface jour
     d.observe(landing,bag,[]);
     assert.equal(m.resupply?.key,mode==="walk"?key:undefined,mode);
   }
+  // A field refill can start without a dungeon or missed doors. Zero
+  // charges still require the same evidence at the actual landing.
+  for (const mode of ["low","spent","empty","price","nearby","danger"]) {
+    const {c,m,d,town,events}=make();
+    const key="shop:22:976,272",stall={...landing,objCellId:0x7a220001,wcid:22,name:"Shopkeeper",
+      kind:"vendor",via:"placed",supplierKey:key,samples:6};
+    town.shops=[stall];
+    town.grounds=[];
+    m.markets={[key]:{blocked:0,kitPaid:17,bought:c.now-60000,quote:{at:c.now-62000,kitCost:17}}};
+    c.bot.host.nearbyRangeM=60;
+    c.bot.host.TryGetObjectIntProperty=(_,prop)=>prop===86?1:275;
+    c.bot.combat.underAttack=()=>mode==="danger";
+    c.health.expected=112;
+    let uses=mode==="low" ? 4 : mode==="spent" ? 1 : 0;
+    c.pack=()=>({kits:uses?1:0,kitUses:uses,pyreals:122,free:12,mainFree:4,burdenPercent:130});
+    const live=mode==="nearby"?[{...pose,kind:"vendor"}]:[];
+    const offered=d.consider(pose,[],live);
+    assert.equal(!!offered,!["nearby","danger"].includes(mode),mode);
+    if (!offered) continue;
+    assert.equal(events.find(e=>e.type==="field-transit-plan").refill,uses);
+    d.arrival(hall.objCellId);
+    d.observe(hall,[],[gate]);
+    m.elapsed+=30000;
+    if (mode==="price") m.markets[key].quote.kitCost=18;
+    if (mode==="spent") uses=0;
+    d.arrival(landing.objCellId);
+    d.observe(landing,[],[]);
+    assert.equal(m.resupply?.key,mode==="price"?undefined:key,mode);
+  }
   // A confirmed return from a costly visit left one kit with four
   // charges. Only a measured refill may use the hunting cooldown.
   for (const mode of ["refill","recent","home","hurt","injury","small","vitae","dark","range","vendor",
@@ -3584,7 +3613,7 @@ test("a field return holds kit orders only from dispatch through arrival or refu
   }
 });
 
-test("withdrawal defers top-offs, waits out healing and bounds a failed recall in the same dungeon", () => {
+test("withdrawal permits one early kit and bounds a failed recall in the same dungeon", () => {
   const { c,m,d,events } = fixture();
   let offered, inFlight = false, lastAction;
   c.bot.vt = { support:{ supplies:{ status:()=>({ inFlight,lastAction }),
@@ -3599,6 +3628,9 @@ test("withdrawal defers top-offs, waits out healing and bounds a failed recall i
   c.stats.vitals[3].current = 27;
   d.observe(inside,items,[]);
   c.stats.vitals[1].current = 80;
+  update(inv,inv);
+  assert.equal(offered.length,1);
+  lastAction={kind:"use",type:"HealthKit",guid:5};
   update(inv,inv);
   assert.equal(offered.length,0);
   c.stats.vitals[1].current = 40;

@@ -319,7 +319,7 @@ export function createSupplies(deps = {}) {
     // A campaign with a high return reserve may need one of its own
     // kits sooner. Never extend this to profile entries, other axes,
     // idle use, or an explicitly disabled or nonstandard combat line.
-    const advance = e => e.sessionOnly && e.type === "HealthKit" && pct < e.combatAt;
+    const advance = e => e.sessionOnly && e.type === "HealthKit" && pct <= e.combatAt;
     const early = !ordinary && ax.axis === "hp" && fighting && thr === ax.combatDflt &&
       list.some(advance);
     // The separate emergency line is inclusive, applies to listed health
@@ -563,6 +563,7 @@ export function createSupplies(deps = {}) {
         if (plan.retryAfterZero) st.retriedHpUntil = st.parkedUntil.hp;
         else trackProgress(plan.axis, plan.pct, t);
         st.lastAction = { kind: "use", type: plan.type, guid: plan.guid, at: t,
+          ...(plan.type === "HealthKit" && { hpPercent: plan.pct }),
           ...(plan.retryAfterZero && { retryAfterZero: true }) };
         log(`${plan.type} ${plan.name || plan.guid} (${plan.axis} ${Math.round(plan.pct)}%)`);
         return;

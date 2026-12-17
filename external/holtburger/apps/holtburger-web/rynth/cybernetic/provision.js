@@ -61,7 +61,7 @@ export function provision(c) {
   const h = bot.host;
   const requested = new Map(), assessed = new Map(), logged = new Set();
   let nextId = 0, lastAction, pending, receipt, kitHeld = false, reserving = false;
-  let zeroUntil = 0, zeroHeal;
+  let zeroUntil = 0, zeroHeal, urgentSince, healedForReturn;
   const previousVital = {};
   const charges = new Map();
   c.supplyMessage = text => {
@@ -87,6 +87,8 @@ export function provision(c) {
     // A VTank use request is only an attempt. Record the two observed
     // changes separately. Regeneration or damage can coincide with a use.
     if (action !== lastAction && action?.kind === "use" && axes[action.type]) {
+      if (action.type==="HealthKit" && memory.dungeons?.open?.phase==="return")
+        healedForReturn=memory.dungeons.open;
       zeroHeal=undefined;
       if (action.retryAfterZero) emit("kit-retry",{stamina:vitals[VITAL.STAMINA]?.current,
         hp:vitals[VITAL.HEALTH]?.current});
@@ -122,7 +124,8 @@ export function provision(c) {
       else if (matched || (!kit && reduced && delta > 0) || c.now - at >= 3000) {
         // ACE can report a failed heal that consumed a charge. A success
         // message gives the attempted amount before incoming damage.
-        const result = kit ? { beforeUses: pending.uses, remaining, failed: matched ? receipt.amount == null : undefined,
+        const result = kit ? { beforeUses: pending.uses, remaining, hpPercentAtUse:use.hpPercent,
+          failed: matched ? receipt.amount == null : undefined,
           staminaBefore: pending.stamina, staminaAfter: previousVital[VITAL.STAMINA] } : {};
         emit("supply-outcome", { kind, wcid: old.wcid, reduced, delta, ...result,
           restored: matched ? receipt.amount : undefined, duration: c.now - at });
@@ -138,6 +141,14 @@ export function provision(c) {
     const held = new Set();
     const dry = c.variant === "adaptive" && exhausted(c.stats);
     const hp = vitals[VITAL.HEALTH];
+    const autonomous = c.variant==="adaptive" && !!c.research && !c.expedition && memory.quests?.earlyExit;
+    const urgent = autonomous && hp?.current>0 && hp.current<=.5*hp.max && !dry &&
+      memory.recoveringSince==null && charges.size>0 && c.kitUses!==0;
+    // Give VT a short chance to finish a heal or try again before
+    // looting or initiating another fight. A refusal cannot pin play.
+    if (!urgent) urgentSince=undefined;
+    else urgentSince ??= c.now;
+    c.urgentHeal=!!urgent && c.now-urgentSince<4000;
     // The idle top-off can use a charge at 94% health. Keep enough
     // stamina to attempt a useful heal when the next encounter begins.
     // Below the ordinary 60% threshold even a small heal may matter.
@@ -148,7 +159,8 @@ export function provision(c) {
     // that loop while the sheet still shows a usable health margin.
     const saving = c.health?.healing && (memory.fatigue || c.goal?.initialStamina != null || fraction <= .05);
     const lowStamina = c.variant === "adaptive" && fraction > 0 &&
-      hp?.max > 0 && hp.current >= hp.max * .60 && (saving || stamina * 5 <= hp.max * .10);
+      hp?.max > 0 && hp.current >= hp.max * .60 &&
+      (saving && (!autonomous || hp.current>.75*hp.max) || stamina * 5 <= hp.max * .10);
     // A quiet top-off for a small scratch can spend the last charge.
     // Only use a fresh assessment and never withhold an emergency heal.
     const check = c.health?.healing;
@@ -156,22 +168,23 @@ export function provision(c) {
     const step=dungeon?.phase==="inside" && dungeon.stepUp && dungeon.returnFloor>0;
     const peers=journey?.challenge && journey.target>=.8*c.stats.level && journey.arrived!=null &&
       journey.left==null;
-    // A normal 60% combat heal would come *after* a 70–80% return
-    // decision. With ample charges and stamina use the assessed skill
-    // margin to offer an earlier kit. Keep the actual retreat independent.
-    const combatAt=c.variant==="adaptive" && (step || peers) && check?.skill>0 &&
+    // Start early even between journeys. Keep an earlier, skill-based
+    // line when a peer group or dungeon exit needs more reserve.
+    const assessedAt=c.variant==="adaptive" && (step || peers) && check?.skill>0 &&
       check.topOffBelow>0 && c.kitUses>=6 && fraction>=.35 && hp?.max>0
       ? Math.min(85,Math.ceil(100*Math.max(1-check.topOffBelow/hp.max,
         step ? dungeon.returnFloor/hp.max+.05 : 0))) : undefined;
+    const combatAt=autonomous ? Math.max(75,assessedAt || 0) : assessedAt;
     const scratch = check && hp?.max > 0 && hp.current > .8 * hp.max &&
-      !(hp.current*100 < combatAt*hp.max) &&
+      !(hp.current*100 <= combatAt*hp.max) &&
       hp.max - hp.current === check.missing && check.missing < check.topOffBelow;
     // A reported zero-point heal consumed a charge while the animation
     // spent the last point of stamina. Space out just the next attempt.
-    // Always keep an emergency use below 40% and all food available.
+    // At half health let a campaign try again as soon as stamina
+    // returns. The VT item cooldown and no-progress limit still apply.
     const emptyHeal = c.health?.healing && c.now < zeroUntil && fraction > 0 && stamina <= 2 &&
       hp?.max > 0 && hp.current >= .4*hp.max;
-    const reserve = lowStamina || scratch || emptyHeal;
+    const reserve = lowStamina || scratch || (emptyHeal && !urgent);
     // At 12/146 HP the no-progress hold outlasted a real stamina
     // recovery. Offer the exact same kit once after a verified zero
     // heal, only during a quiet withdrawal with enough stamina to
@@ -185,14 +198,15 @@ export function provision(c) {
     if (topOff && !reserving) emit("kit-reserve", { hp: hp.current, max: hp.max, stamina,
       reason: lowStamina ? "stamina" : emptyHeal ? "zero-heal" : "small-heal", missing: check?.missing, threshold: check?.topOffBelow });
     reserving = topOff;
-    const hold = dry && hp?.current > 0 && hp.current < hp.max * .60 && items.some(healingKit);
+    const hold = dry && hp?.current > 0 && (autonomous ? hp.current<=hp.max*.75 : hp.current<hp.max*.60) &&
+      items.some(healingKit);
     if (hold && !kitHeld) emit("kit-exhausted", { hp: hp.current, max: hp.max });
     kitHeld = hold;
     for (const item of items) {
       const { guid, wcid } = item;
       if (!guid || !wcid || item.equipMask || item.stackSize < 1) continue;
       if (healingKit(item)) {
-        if (!dry && !reserve) rows.push({ guid, wcid, type: "HealthKit", ...(combatAt ? {combatAt} : {}),
+        if (!dry && !reserve && charges.get(guid)!==0) rows.push({ guid, wcid, type: "HealthKit", ...(combatAt ? {combatAt} : {}),
           ...(retry && zeroHeal.use.guid===guid && zeroHeal.wcid===wcid && zeroHeal.remaining===charges.get(guid)
             ? {retryAfterZero:true} : {}) });
         continue;
@@ -235,12 +249,19 @@ export function provision(c) {
     const phase = memory.dungeons?.open?.phase;
     const moving = (phase === "prepare" || phase === "transit") &&
       hp?.max > 0 && hp.current >= .7 * hp.max && staminaFraction(c.stats) >= .3;
+    if (phase!=="return") healedForReturn=undefined;
+    // Allow one earlier kit while still waiting to dispatch a recall.
+    // Repeated top-offs must not keep the exit waiting indefinitely.
+    const beforeReturn=autonomous && phase==="return" && healedForReturn!==dungeon &&
+      hp?.current<=.75*hp?.max && hp.current>=.6*hp.max;
     const returning = phase === "return" && hp?.max > 0 && hp.current >= .6 * hp.max;
     // Field and dungeon returns both occupy ACE until landing. Six
     // rejected attempts during one field recall disabled healing after
     // arrival. Never suspend it for a proposed or refused recall.
     const recalling = ["recall","portal-recall"].includes(memory.pending?.kind) &&
       memory.pending.sent && !memory.pending.refused && !memory.pending.destination;
-    supplies.setSessionItems(moving || returning || recalling ? [] : rows);
+    if (moving || recalling) supplies.setSessionItems([]);
+    else if (returning) supplies.setSessionItems(beforeReturn ? rows.filter(r=>r.type==="HealthKit") : []);
+    else supplies.setSessionItems(rows);
   };
 }

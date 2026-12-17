@@ -6,7 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rynth/cybernetic"))
-from jev_evidence import build_evidence, change_signature, load_creatures
+from jev_evidence import build_evidence, change_signature, decision_view, load_creatures
 
 
 class EvidenceTest(unittest.TestCase):
@@ -204,6 +204,39 @@ class EvidenceTest(unittest.TestCase):
         state = self.state()
         self.assertEqual(state["health"]["vitae"]["multiplier"], .9)
         self.assertEqual((state["death"], state["likelyGapDeaths"]), (1, 1))
+
+    def test_distance_stays_local_to_one_live_approach_and_ignores_future_frames(self):
+        cell = 0x15140001
+        self.add(14000, "journey", center=[21*192+120, 20*192+10], metres=120, target=18,
+                 placed=3, corroborated=True, exposure={"high": 1.2, "secret": 77})
+        def frame(age, x):
+            return self.sample(age, pose={"objCellId": cell, "x": x, "y": 10},
+                               fieldContext={"above120": 1, "underAttack": True, "secret": "private"})
+        first = frame(9000, 10)
+        last = frame(1000, 50)
+        self.add(1000, "journey-arrival")
+        state = self.state(through_seq=last)
+        self.assertEqual(state["approach"], {"remainingMetres": 70, "closedMetres": 40, "observedSec": 8})
+        self.assertEqual(state["latestPlan"]["routeExposure"], {"high": 1.2})
+        self.assertEqual(state["seenWithin48m"], {"above120": 1, "underAttack": True})
+        self.assertEqual(change_signature(state), change_signature(self.state(through_seq=first)))
+        for private in (str(cell), "secret", "center", "private"):
+            self.assertNotIn(private, json.dumps(state))
+        self.assertNotIn("approach", self.state())
+        self.add(500, "death")
+        self.assertTrue(self.state()["awaitingSample"])
+        self.assertNotIn("seenWithin48m", self.state())
+
+    def test_decision_view_preserves_current_measurements_without_repeating_full_history(self):
+        state = {"hp": 80, "kitUses": 0, "previous": {"near": 8},
+                 "recentEvents": [{"ageSec": i} for i in range(63, -1, -1)],
+                 "recentActions": [{"ageSec": i} for i in range(23, -1, -1)]}
+        view = decision_view(state)
+        self.assertEqual(len(state["recentEvents"]), 64)
+        self.assertEqual(view["recentEvents"], state["recentEvents"][-12:])
+        self.assertEqual(view["recentActions"], state["recentActions"][-4:])
+        self.assertNotIn("previous", view)
+        self.assertEqual(view["kitUses"], 0)
 
     def test_completed_field_on_site_measurements_are_not_approach_xp(self):
         self.sample(20000)

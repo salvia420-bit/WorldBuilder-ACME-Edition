@@ -8,7 +8,8 @@ import { isEnvCellId } from "../nav_frame.js";
 import { portalSpaceActive } from "../portal_gate.js";
 import { distance, distanceToGoal, goals, shortScout, tile, route, hallBypass, sidestep, indoorSidestep, advancement, sealedFloor, stranded } from "./planner.js";
 import { record, progress } from "./memory.js";
-import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, reserveSlots, roomForKit, shopOrder, surplus, tradeRoom } from "./economy.js";
+import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, reserveKit, reserveSlots,
+  roomForKit, shopOrder, stockRoom, surplus, tradeRoom } from "./economy.js";
 import { transactions } from "./actions.js";
 import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
 import { trace } from "./trail.js";
@@ -121,6 +122,29 @@ export function drive(c) {
       adaptive && h.s?.terrainHeightAt ? (x,y)=>h.s.terrainHeightAt(x,y) : undefined);
   }
   let items = [], live = [], next = 0, nextRaise = 0, lastTaskKill, previousLock;
+  let scanAt, scanCell;
+  // Sample the last outdoor scan without another host query. A sighting
+  // alone says nothing about aggression, a kill, or a successful escape.
+  if (study) c.fieldContext = pose => {
+    if (!scanCell || scanCell!==pose?.objCellId || isEnvCellId(scanCell) || !c.stats?.level ||
+        !(c.now-scanAt>=0 && c.now-scanAt<=2000) || !(h.nearbyRangeM===0 || h.nearbyRangeM>=48)) return;
+    const level=c.stats.level;
+    const seen={creatures:0,peers:0,above120:0,unknown:0,within12:0,
+      underAttack:bot.combat.underAttack?.(),withdrawing:!!m.withdrawing,resting:!!m.fatigue,
+      supplierWalk:!!(c.goal?.kind==="shop" && c.goal.restock && c.goal.supplier)};
+    for (const p of live) {
+      if (p.kind!=="creature" || isEnvCellId(p.objCellId)) continue;
+      const d=distance(pose,p);
+      if (!(d<=48)) continue;
+      const target=c.research.creatureLevels?.[p.wcid];
+      seen.creatures++;
+      if (d<=12) seen.within12++;
+      if (!(target>0)) seen.unknown++;
+      else if (target>1.2*level) seen.above120++;
+      else if (target>=.8*level) seen.peers++;
+    }
+    return seen;
+  };
   c.killed = id => live.find(p => p.guid === id && p.kind === "creature")?.wcid || h.TryGetObjectWcid(id);
   c.pack = () => {
     const room = h.TryGetPackRoomCached?.();
@@ -351,7 +375,8 @@ export function drive(c) {
     if (m.recoveringSince != null || m.pending?.kind === "recall" || (escaping() || interior?.ready) && !combat.locked ||
         transfer?.focus() || returning() || crossing() ||
         (lootWindow > c.now && !bot.loot?.deferNewCorpses)) return 0;
-    if (localScan?.until > c.now && !m.pending && !withdrawing && !conserving) return Math.min(normal,12);
+    if (localScan?.until > c.now && !m.pending && !withdrawing && !conserving && !c.urgentHeal)
+      return Math.min(normal,12);
     if (m.exploreUntil > c.now) return 0;
     if (c.goal?.search || c.goal?.quest === "polarStart" || c.goal?.quest === "polarReward" ||
         (c.goal?.nest && c.goal.kind === "talk")) return Math.min(normal, 4);
@@ -373,6 +398,7 @@ export function drive(c) {
       const perimeter = fieldRange(normal, h.snap?.pose, c.goal, m.roaming, withdrawing, depleted);
       const acquisition = study ? travelRange(c,h.snap?.pose,live,perimeter) : perimeter;
       if (conserving && fatigue.clearing()) return 0;
+      if (c.urgentHeal && !combat.locked && combat.underAttack?.()===false) return Math.min(acquisition,2.5);
       if (clearedUntil>c.now && !c.goal && !combat.locked && !m.assignment && !m.pending &&
           !dungeon?.active && !m.prospects?.open?.trial && h.snap?.pose?.objCellId &&
           !isEnvCellId(h.snap.pose.objCellId) && combat.underAttack?.()===false)
@@ -430,7 +456,7 @@ export function drive(c) {
       }
     }
     lastLoot = m.metrics.loot;
-    bot.loot.deferNewCorpses = hold || light && !bot.loot.trophy || withdrawing || conserving || !!study?.travelling || !!dungeon?.travelling ||
+    bot.loot.deferNewCorpses = hold || c.urgentHeal || light && !bot.loot.trophy || withdrawing || conserving || !!study?.travelling || !!dungeon?.travelling ||
       !!m.roaming?.departing || m.deferLootUntil > c.now || (m.pending?.kind === "unwear") ||
       !!m.headChange || m.pending?.kind === "removeHead" ||
       m.recoveringSince != null || m.pending?.kind === "recall" || !!escaping() || !!trip?.focus();
@@ -557,6 +583,8 @@ export function drive(c) {
     const taskKill = combat.lastKillGuid && combat.lastKillGuid !== lastTaskKill ? c.killed(combat.lastKillGuid) : null;
     lastTaskKill = combat.lastKillGuid;
     live = contact ?? nearby(h);
+    scanAt = c.now;
+    scanCell = pose.objCellId;
     if (interior) {
       const retreat=interior(pose,live);
       if (retreat) {
@@ -1040,7 +1068,7 @@ export function drive(c) {
             emit("shop-quote", { key: goal.key, ...quote });
           }
         },study ? goal.key : undefined,study ? c.kitUses : undefined,goal.reserveKit && goal.guid===target.guid);
-        if (study && stock.length && (!order || order.kind==="buy" && c.kitUses>=6)) {
+        if (study && !goal.reserveKit && stock.length && (!order || order.kind==="buy" && c.kitUses>=6)) {
           const vendor=h.TryGetVendorState(target.guid);
           if (vendor?.vendorGuid===target.guid)
             order=magicOrder(c,vendor,items,h.TryGetPackRoom(),goal.key) || order;
@@ -1442,6 +1470,24 @@ export function drive(c) {
     if (transfer?.focus() && !combat.locked && c.goal) c.finish("superseded");
     if (!combat.locked && !walk && !c.goal) {
       if (study && !study.active && !dungeon?.active && !lab.onMission && !combat.underAttack?.()) {
+        // Give the next confirmed kit priority over a new departure.
+        // Only the live vendor within reach can continue this purchase.
+        if (c.stats.vitals[1].current>=.75*c.stats.vitals[1].max && staminaFraction(c.stats)>=.5) {
+          for (const p of live) {
+            if (p.kind!=="vendor" || !p.guid || !(isEnvCellId(pose.objCellId) ?
+                p.objCellId===pose.objCellId && distance(pose,p)<2.7 :
+                !isEnvCellId(p.objCellId) && distance(pose,p)<1.65)) continue;
+            const key="shop:"+p.wcid+":"+tile(p);
+            const room=h.TryGetPackRoomCached?.(), burden=h.TryGetBurden?.();
+            const move=h.MoveItemToContainer && stockRoom(m,items,key,c.kitUses,room,burden);
+            if (move) return tx.issue(move);
+            if (reserveKit(m,items,key,c.kitUses,room,burden)) {
+              choose(pose);
+              if (c.goal) return follow(pose);
+              break;
+            }
+          }
+        }
         const train=itemTraining(c,c.magic);
         if (train) return tx.issue(train);
         const operation=magicInventory(c,items,h.TryGetPackRoomCached?.());

@@ -2153,3 +2153,54 @@ copy. Recheck the live vendor, accepted categories, value limits,
 multiplier, count and purse at the counter. A confirmed sale
 ends this exception once the budget is restored. Leave ordinary
 space management and the purchase checks intact.
+
+### Four stopped campaigns, 17 December 2026
+
+This review used existing journals and Jev receipts only. The 3,115
+live decisions ran from 03:30:32 to 12:35:36 UTC. Exclude replay,
+delayed, pending and censored decisions. Starting with the earliest
+remaining decision per character, take the next one at least 180 seconds
+later. This leaves 566 intervals. A peer win requires positive direct
+combat XP against a creature at 80–120% of the character's level.
+The fractions below exclude unknown outcomes separately for each task.
+
+| Campaign | Intervals | Peer win with no charges | Peer win with charges | Jev missed losses / actual losses |
+| --- | ---: | ---: | ---: | ---: |
+| field-holt | 150 | 0/6 | 42/137 | 10/11 |
+| clean-adaptive | 144 | 0/10 | 24/131 | 9/14 |
+| fresh-depth | 138 | 3/48 | 31/83 | 12/18 |
+| ward-study | 134 | 1/19 | 29/100 | 17/24 |
+| Total | 566 | 4/83 | 126/451 | 48/67 |
+
+Jev suggested relocating 422 times, including 53 of the 95 intervals
+that started empty. Of those 53, 37 still produced combat XP or a
+dungeon entry. None of the 48 with known peer outcomes produced a peer
+win. The model never selected supply as the bottleneck. It missed 48
+deaths or drops below 35% HP, 43 from starts at or above 75% HP.
+There were 33 false alarms. Use those figures to compare future reviews
+alongside their sample sizes. The old reviews averaged 18,256 input
+tokens. Version 2 trims repeated history and adds current encounters,
+approach progress and comparable past outcomes.
+
+In the campaign journals from the same start through shutdown, match
+each confirmed one-charge kit receipt to a sample at the same played
+millisecond. Estimate pre-use HP by subtracting the recorded net change
+from the sample. Above 60% through 75%, 83 of 84 reported positive
+healing. Above 40% through 50%, 27 of 33 did. At or below 40%, only
+15 of 34 did, with ten failures and nine zero heals. These observations
+mix different stamina reserves, skills and incoming damage. Record HP
+at the actual use decision going forward. Start earlier and buy up to
+twelve kits while already at the counter.
+
+Match each challenge journey to its result by character and destination
+key, keeping stalled approaches. Of 135 trips targeting at least 80% of
+the pilot's level, 28 recorded at least two suitable placed residents
+within 96 metres. Fourteen yielded peer wins at the site, 45 wins in
+158 played minutes. Of the other 107 trips, 21 yielded peer wins at
+the site, 36 wins in 442 minutes. Refresh placements on leaving the adjacent
+blocks and favor distinct spawns backed by local peer awards. Keep
+the hazard, admission, stamina and loss checks.
+
+These are observations of earlier controller builds. No campaign,
+replay, test suite or paid review ran for this change. The effects
+on survival, peer wins per minute and forecast errors remain unknown.

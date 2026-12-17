@@ -35,7 +35,8 @@ export function movingErrand(c,pose,state) {
   if (!g || !["replan","relocate"].includes(state) || !(g.start<=now && now-g.start<105000) ||
       m.withdrawing || m.fatigue || m.danger?.until>now || m.recoveringSince!=null ||
       !(c.stats.vitals[1]?.current>=.65*c.stats.vitals[1]?.max)) return;
-  const shop=g.kind==="shop" && !c.kitUses && g.supplier && g.key===m.resupply?.key &&
+  const refill=g.restock && c.kitUses>0 && c.kitUses<=m.resupply?.refill && m.resupply.until>now;
+  const shop=g.kind==="shop" && (!c.kitUses || refill) && g.supplier && g.key===m.resupply?.key &&
     m.resupply.stall?.supplierKey===g.key && m.resupply.stall.samples>=2 &&
     (m.resupply.until>now || g.paidRetry && retrySupplier(m,m.resupply.stall,c.pack()?.pyreals));
   const give=g.kind==="give" && g.trade?.trophy && !m.submitted?.[g.quest] &&
@@ -58,7 +59,7 @@ export function movingErrand(c,pose,state) {
   const visit=m.resupply;
   if (shop && g.restock && g.lastReviewMetres==null && elapsedMs>0 && elapsedMs<=4000 &&
       visit.arrivedAt>=0 && g.start>=visit.arrivedAt && g.start-visit.arrivedAt<=1000 &&
-      visit.until===visit.arrivedAt+600000 && c.kitUses===0 && !m.pending &&
+      visit.until===visit.arrivedAt+600000 && (c.kitUses===0 || refill) && !m.pending &&
       c.bot?.router?.state==="WALK" && !c.bot.combat?.locked &&
       g.objCellId===visit.stall.objCellId && g.wcid===visit.stall.wcid && distance(g,visit.stall)<.5 &&
       remaining<=420 && previous-remaining>=.5) {
@@ -77,7 +78,7 @@ export function movingErrand(c,pose,state) {
 // stranded character from 300 m away, especially after a failed approach.
 // Prefer an accessible local lead or a previously used supplier, and
 // honour more recent personal evidence about the goods on offer.
-function localAlternative(c,pose,p,coins) {
+export function localAlternative(c,pose,p,coins) {
   if (p.kind!=="vendor") return false;
   const d=distance(p,pose);
   if (!(d<480)) return false;

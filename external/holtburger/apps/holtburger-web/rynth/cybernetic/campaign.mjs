@@ -213,7 +213,8 @@ async function run(store) {
         });
         await supervisor.installBot(page, { controller: "cybernetic", campaign: {
           atlas: atlas && initialCell ? localAtlas(atlas, initialCell) : [],
-          ...store.config, exitRefs, outfit, research, expedition, townTasks, memory: store.memory ?? undefined,
+          ...store.config, exitRefs, outfit, research, refreshGrounds: !!research?.vitals,
+          expedition, townTasks, memory: store.memory ?? undefined,
           // Rebuild from this character's completed observations only.
           // Also covers time played with an earlier controller or learning off.
           learning, learningStart, experience: learning === "off" ? undefined : evaluate(store.db).model,
@@ -248,22 +249,27 @@ async function run(store) {
               store.log("video-unavailable", {});
             }
           }
-          const { query, ...sample } = await page.evaluate(() => window.__bot.cybernetic.sample());
+          const { query, needsGrounds, ...sample } = await page.evaluate(() => window.__bot.cybernetic.sample());
           if (atlas && query.length) {
             await page.evaluate(({ query, facts }) => window.__bot.cybernetic.setFacts(query, facts),
               { query, facts: lookupFacts(atlas, query) });
           }
           const { level, elapsed } = sample.memory;
-          if (research?.vitals && level > 1 && (level !== assessedLevel || elapsed >= nextCheck ||
-              sample.events.some(e => e.type === "dungeon-result" || e.type === "death"))) {
-            const guide = lookupVitals(atlas,level);
-            if (guide) {
+          const cell = sample.pose?.objCellId;
+          if (research?.vitals && level > 1) {
+            const due = level !== assessedLevel || elapsed >= nextCheck ||
+              sample.events.some(e => e.type === "dungeon-result" || e.type === "death");
+            if (due || needsGrounds) {
+              const guide = due ? lookupVitals(atlas,level) : undefined;
               const grounds = lookupGrounds(atlas,level,sample.pose);
-              const suppliers=lookupSuppliers(atlas,sample.memory,research.evidence);
-              await page.evaluate(payload => window.__bot.cybernetic.setVitals(payload), { level, guide, grounds, suppliers });
+              const suppliers = guide ? lookupSuppliers(atlas,sample.memory,research.evidence) : undefined;
+              await page.evaluate(payload => window.__bot.cybernetic.setVitals(payload),
+                { level, cell, guide, grounds, suppliers });
             }
-            assessedLevel = level;
-            nextCheck = elapsed + 120000;
+            if (due) {
+              assessedLevel = level;
+              nextCheck = elapsed + 120000;
+            }
           }
           store.save(sample);
           viewer?.update(sample);
@@ -277,7 +283,6 @@ async function run(store) {
             store.log("refresh", { at: played, reason: sample.refreshReason || "persistent stagnation" });
             break;
           }
-          const cell = sample.pose?.objCellId;
           const next = (cell >>> 16) * 2 + Number((cell & 65535) >= 256);
           if (atlas && cell && next !== region) {
             await page.evaluate(rows => window.__bot.cybernetic.setAtlas(rows), localAtlas(atlas, cell));

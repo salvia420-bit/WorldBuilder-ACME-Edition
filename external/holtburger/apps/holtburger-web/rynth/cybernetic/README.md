@@ -724,6 +724,22 @@ The summaries stop at a gap over ten seconds, a clock reset, death,
 session change, disconnection or arrival. A historical review always
 ends at its original journal sequence, even for simultaneous events.
 
+Field review version 2 keeps the 25-minute totals and sends a shorter
+history of recent decisions, fights and trips. The evidence is capped
+at 20,000 bytes before adding the version, reference counts and questions.
+`approach` gives the metres remaining on an open field journey and
+net distance closed over up to one minute of continuous samples. Negative
+progress means the pilot moved farther away. `seenWithin48m` counts
+nearby creatures in the last outdoor scan and separates known stronger
+contacts from unknown levels. The controller still owns every action.
+
+Live reviews can include `past180s` from the participating pilots' settled
+live observations over the preceding day. The monitor selects disjoint
+intervals per pilot before matching the initial kit state (empty or
+charged) and HP band (below 75% or at least 75%). Each forecast needs
+12 known outcomes to show a reference count. The cache lasts up to
+three minutes. Replays never receive these counts.
+
 The scorecard compares forecasts to a local rule based on recent results and HP.
 It separates live, delayed and historical decisions, removes overlapping
 horizons and leaves interrupted windows unscored. A forecast cannot
@@ -739,8 +755,11 @@ python3 rynth/cybernetic/jev_diagnostics.py learner-one learner-two --minutes 14
 ```
 
 The report groups repeated recommendations from weak encounter mixes
-and counts observed outcomes. Each pilot contributes non-overlapping
-windows. Adjacent windows can still be correlated.
+and counts observed outcomes. `byReview` separates the original and
+version 2 forecasts after excluding overlaps. Compare missed losses,
+false alarms and balanced accuracy alongside the empty-kit advice.
+Changes to the controller, pilot mix or level can also affect these
+figures. Adjacent windows can still be correlated.
 
 For an exact-window check, run `review.py` with `--encounters --jev`
 and the desired `--end SEC`. `--jev-status` only reads the ledger.
@@ -1196,6 +1215,17 @@ trip. Reconnecting within a launch preserves its schedule. A later
   there. A new observation of kits immediately clears the restriction.
   After a successful trade E3 waits out the 1.5-second shop cooldown
   before selecting another walk.
+  Autonomous pilots at level 10 or above aim to leave a proven counter
+  with up to **12 Handy Healing Kits**. After buying the second, they
+  can continue one confirmed purchase at a time at the same live stall.
+  Each extra kit needs a matching price of at most 20 pyreals, 100
+  pyreals left over, burden below 149%, and at least five free slots
+  including three in the main pack before buying. The bot can move
+  ordinary loot or a spare Handy kit into a side pack for change.
+  The target alone never triggers a shopping trip. With four charges
+  or fewer and poor field returns, a healthy pilot can take a quiet
+  nearby gate to a personally paid outdoor supplier. A local shop,
+  recent injury, travel cooldown or unsafe approach can rule this out.
 * `provision.js` offers VTank the healing kits currently in the pack. E3 also
   examines unbound consumables acquired by looting, including potions and
   edible cooking ingredients. It requires an explicit positive health,
@@ -1209,7 +1239,15 @@ trip. Reconnecting within a launch preserves its schedule. A later
   requires a matching message, a decrease by one charge and agreement
   on how many are left. The reported amount and the observed net HP
   change can differ. E3 withholds session kits at known zero stamina.
-  With health at 60% or higher, it also defers top-offs when five times
+  After the Academy, autonomous pilots offer a combat kit at **75% HP**
+  or sooner when a measured hunt or dungeon reserve warrants it. This
+  extends the default VT combat threshold for session kits only. At
+  **50% HP or below**, a pilot with stamina can retry after a zero heal
+  and defers new loot and voluntary pulls beyond contact range for up to
+  four seconds. Active fights, item cooldowns, the no-progress limit and
+  explicit VT settings remain in effect. `hpPercentAtUse` records the
+  decision reading alongside the outcome when available.
+  With health at 60% or higher, E3 also defers top-offs when five times
   the remaining stamina cannot exceed 10% of maximum health. This keeps
   the kit available at lower health and preserves other consumable options.
   With the ACC Healing rules and live skill available, a minor scratch

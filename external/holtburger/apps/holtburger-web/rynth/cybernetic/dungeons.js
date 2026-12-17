@@ -4,7 +4,7 @@
 import { isEnvCellId, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { distance } from "./trail.js";
 import { routeExposure } from "./landscape.js";
-import { paidStall } from "./resupply.js";
+import { localAlternative, paidStall } from "./resupply.js";
 import { healer, retrySupplier } from "./economy.js";
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
@@ -510,29 +510,35 @@ function preparationHealth(c) {
   return Math.min(hp.max,hp.current+Math.floor(seconds*Math.min(...health.map(r=>r.rate))/30));
 }
 
-// A return from a costly dungeon can leave four charges, enough
-// to walk to a known counter but too few for another expedition.
-// Keep the hunting cooldown. Only a quiet walk to a nearby gate
-// and a personally paid, outdoor stall can use this interval.
-function refillAfterReturn(c,pose,live,admits,pack) {
+// A quiet walk to a nearby gate can secure a refill before the last
+// charge. During the hunting cooldown only allow the original, confirmed
+// dungeon return. In the field prefer an accessible local shop first.
+function provenRefill(c,pose,live,admits,pack,afterReturn) {
   const {memory:m,now,stats,health}=c, history=m.dungeons, home=m.returnPoint;
-  const net=c.research.dungeons.network,hp=stats.vitals[1],host=c.bot.host;
-  if (!(net && stats.level>=10 && outside(home) && home.at===history.fieldSince &&
-      now>=home.at+120000 && now-home.at<480000 && distance(home,pose)<=480 &&
-      pack?.kits===1 && Number.isInteger(pack.kitUses) && pack.kitUses>=1 && pack.kitUses<=4 &&
+  const net=c.research.dungeons.network,hp=stats.vitals[1],host=c.bot?.host;
+  const empty=pack?.kits===0 && pack.kitUses===0;
+  if (!(net && history && host && stats.level>=10 && outside(home) && home.at<=now &&
+      (empty && !afterReturn || pack?.kits===1 && Number.isInteger(pack.kitUses) && pack.kitUses>=1 && pack.kitUses<=4) &&
       pack.mainFree>=2 && pack.free>=2 && pack.burdenPercent<150 && pack.pyreals>50 &&
       hp.current>=.95*hp.max && hp.max>=.95*health?.expected && health.deficit<=3 &&
-      health.pressure<=.8 && !health.vitae && staminaFraction(stats)>=.75 &&
+      health.pressure<=(afterReturn ? .8:.4) && !health.vitae && staminaFraction(stats)>=.75 &&
       (host.nearbyRangeM>=48 || host.nearbyRangeM===0)) ||
-      m.injury?.at>home.at || history.transferAfter>now || history.networkAfter>now ||
+      history.transferAfter>now || history.networkAfter>now ||
       m.resupply?.until>now-900000 || m.shopAfter>now || !clearForRecall(c,pose,live) ||
       live.some(p=>p.kind==="creature" && !(distance(pose,p)>48) ||
         p.kind==="vendor" && distance(pose,p)<=48)) return;
   const sample=encounterReview(c);
-  if (!(sample?.low && sample.samples>=6 && sample.near*3<=sample.samples && !sample.leftPeers)) return;
+  if (afterReturn) {
+    if (!(home.at===history.fieldSince && now>=home.at+120000 && now-home.at<480000 &&
+        distance(home,pose)<=480 && sample?.low && sample.samples>=6 &&
+        sample.near*3<=sample.samples && !sample.leftPeers) || m.injury?.at>home.at) return;
+  } else {
+    if (!(sample?.low || empty && dryField(c)) || m.prospects?.open || m.cooldown.recall>now ||
+        m.injury?.at>now-120000 || [...(c.atlas || []),...live].some(p=>localAlternative(c,pose,p,pack.pyreals))) return;
+  }
   const gate=nearest(pose,net.gates.filter(p=>admits(p,"approach")));
   if (!gate || distance(pose,gate)>480 || crossesHazard(worldXY(pose.objCellId,pose.x,pose.y),
-      worldXY(gate.objCellId,gate.x,gate.y),approachHazards(c,c.research.regional || [],live,home))) return;
+      worldXY(gate.objCellId,gate.x,gate.y),approachHazards(c,c.research.regional || [],live,afterReturn ? home : undefined))) return;
   let best;
   for (const town of net.towns) {
     if (history.townUntil?.[town.gate.wcid]>now || distance(pose,town.landing)<1200 ||
@@ -571,7 +577,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
       e.predicate === "admission" && same(p,e) && !allowed(e.value,level));
   };
   if (supplyOnly) {
-    const transfer=!delivery(c,items) && refillAfterReturn(c,pose,live,admits,pack);
+    const transfer=!delivery(c,items) && provenRefill(c,pose,live,admits,pack,true);
     return {options:[],transfer};
   }
   const empty = pack?.kits === 0 || pack?.kitUses === 0;
@@ -603,6 +609,10 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   },0);
   const results = [], excluded = {}, transfers=[];
   const group=!inHub && productiveGroup(c,pose,live);
+  if (!inHub && !group && !afterRest && live && pack?.kitUses<=4) {
+    const transfer=provenRefill(c,pose,live,admits,pack,false);
+    if (transfer) return {options:[],transfer};
+  }
   const onward=!inHub && !group && !afterRest && history?.transferAfter>c.now && pack?.kits>=2 && pack.kitUses>=20 &&
     suppliedTown(c,pose,live);
   const sample = (viaHub || research.dungeons.network) && !inHub && c.bot?.host?.RecallToLifestone &&
@@ -1106,7 +1116,7 @@ export function dungeonStudy(c,field) {
 
   function consider(pose, items, live) {
     const supplyOnly=state.after>c.now;
-    if (run || (field?.active && !field.canUpgrade) || state.recovery || c.now < check ||
+    if (run || (field?.active && !field.canUpgrade) || state.recovery || c.now < check || c.needsGrounds?.(pose) ||
         supplyOnly && (!field || field.active || !(state.fieldSince<=c.now-120000 && c.pack()?.kitUses<=4)) ||
         !m.quests.earlyExit || !outside(pose) ||
         m.pending || m.assignment || m.recoveringSince != null || m.withdrawing || m.fatigue ||
@@ -1418,9 +1428,12 @@ export function dungeonStudy(c,field) {
         const stall=town?.shops?.find(p=>p.supplierKey===run.outdoor.supplier);
         const pack=c.pack();
         const refill=run.outdoor.refill;
-        const verify=refill || run.outdoor.missedDoors;
-        const valid=verify && (refill ? pack?.kits===1 && Number.isInteger(pack.kitUses) &&
-          pack.kitUses>0 && pack.kitUses<=refill : pack?.kits===0 && pack.kitUses===0) &&
+        const verify=refill!=null || run.outdoor.missedDoors;
+        // Spending the last charge en route makes the same stall more
+        // urgent. Any newly acquired stock requires a fresh decision.
+        const needsKit=pack?.kits===0 && pack.kitUses===0 || refill>0 && pack?.kits===1 &&
+          Number.isInteger(pack.kitUses) && pack.kitUses>0 && pack.kitUses<=refill;
+        const valid=verify && needsKit &&
           pack.free>=2 && pack.burdenPercent<150 &&
           stall && paidStall(c,run.outdoor.supplier,pose)===stall &&
           m.markets[run.outdoor.supplier].kitPaid<=pack.pyreals-50;
@@ -1428,7 +1441,7 @@ export function dungeonStudy(c,field) {
             pack.mainFree<2 || hp.current<.7*hp.max || staminaFraction(c.stats)<.35 ||
             crossesHazard(worldXY(pose.objCellId,pose.x,pose.y),worldXY(stall.objCellId,stall.x,stall.y),
               approachHazards(c,town.grounds,live))) return finish("reassess");
-        m.resupply={key:stall.supplierKey,stall,arrivedAt:c.now,until:c.now+600000};
+        m.resupply={key:stall.supplierKey,stall,refill,arrivedAt:c.now,until:c.now+600000};
         m.shopAfter=c.now;
         return finish("arrived");
       }

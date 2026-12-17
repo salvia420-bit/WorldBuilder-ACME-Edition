@@ -73,6 +73,32 @@ class LiveStudyTest(unittest.TestCase):
             self.assertIsNone(replay) # no complete older horizon
         self.assertIsNone(field.status(self.home,["left"],0,self.now)["pilots"]["left"]["latest"])
 
+    def test_reference_counts_only_mature_disjoint_live_observations_in_the_selected_band(self):
+        def add(name,when,source="live",uses=0,risk="safe",peer="miss"):
+            digest=name+str(when)
+            features=dict(sample(),kitUses=uses)
+            field.register(self.db,name,when,source,digest,features,answer(),digest,when+100)
+            outcome=dict(risk=risk,peer=peer,progress="gain")
+            self.db.execute("UPDATE study SET observed=? WHERE digest=?",(json.dumps(outcome),digest))
+        start=self.now-10*field.GAP
+        for name in ("left","right"):
+            for i in range(6):
+                add(name,start+i*field.GAP,peer=None if i==0 else "success")
+                add(name,start+i*field.GAP+500,risk="loss")
+        add("left",start+6*field.GAP,uses=1,risk="loss")
+        add("right",start+6*field.GAP,source="replay",risk="loss")
+        add("other",start,risk="loss")
+        add("left",self.now-field.GAP,risk="loss")
+        flow=field.Stream(self.db,self.home,self.now,{})
+        empty=dict(sample(),kitUses=0)
+        row=flow.reference(["left","right"],self.now,empty)
+        self.assertEqual(row["risk"],{"loss":0,"known":12})
+        self.assertNotIn("peer",row)
+        self.assertNotIn("left",json.dumps(row))
+        self.assertIsNone(flow.reference(["left","right"],self.now,sample()))
+        self.assertIsNone(flow.reference(["left","right"],start,empty))
+        self.assertIsNone(flow.reference(["left"],self.now,empty))
+
     def test_register_keeps_replays_delays_and_live_separate_without_raw_payload(self):
         for i,(source,latency) in enumerate([("live",500),("live",16000),("replay",86400000)]):
             at=self.now+i*60000-latency

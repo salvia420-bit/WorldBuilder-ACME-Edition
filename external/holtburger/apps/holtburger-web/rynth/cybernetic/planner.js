@@ -549,7 +549,7 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
         (indoor ? p.objCellId===pose.objCellId : !isEnvCellId(p.objCellId)) &&
         distance(pose,p)<(indoor ? 2.7:1.65) && hp?.current>=.75*hp?.max &&
         stamina?.current>=.5*stamina?.max && reserveKit(memory,items,"shop:"+id,kitUses,room,burden)) {
-      add(p,"shop",119,10,{reserveKit:true});
+      add(p,"shop",155,10,{reserveKit:true});
       locations.add(id);
       continue;
     }

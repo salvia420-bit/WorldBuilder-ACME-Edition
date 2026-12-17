@@ -891,6 +891,38 @@ test("zero stamina withholds only the session kit, keeps usable food and restore
   assert.deepEqual(rows.at(-1), ["HealthKit"]);
 });
 
+test("autonomous combat offers the last charge at 75%, protects a retry at 50% and respects VT settings",()=>{
+  const hp={current:76,max:100},st={current:100,max:140};
+  const stats={vitals:{1:hp,3:st}},items=[{guid:8,wcid:628,stackSize:1,name:"Handy Healing Kit"}];
+  const host={TryGetPlayerInventory:()=>items,GetPlayerId:()=>50,TryGetPlayerStats:()=>stats,
+    TryGetObjectIntProperty:(_,k)=>k===92?1:null,UseItemOnTarget:()=>true};
+  const c={bot:{host},research:{},stats,now:0,variant:"adaptive",memory:{quests:{earlyExit:true}},emit(){}};
+  let threshold=60;
+  const supplies=createSupplies({host,options:{getValue:k=>k==="HealAt"?threshold:undefined},now:()=>c.now,log(){}});
+  c.bot.vt={support:{supplies}};
+  const refresh=provision(c),fight={inCombat:true};
+  const willing=()=>{refresh(items,items);return supplies.slot.wants(fight);};
+  assert.equal(willing(),false);
+  hp.current=75;
+  threshold=0;
+  assert.equal(willing(),false);
+  threshold=60;
+  assert.equal(willing(),true);
+  assert.equal(c.urgentHeal,false);
+  hp.current=50;
+  assert.equal(willing(),true);
+  assert.equal(c.urgentHeal,true);
+  c.now+=4000;
+  assert.equal(willing(),true);
+  assert.equal(c.urgentHeal,false);
+  st.current=0;
+  assert.equal(willing(),false);
+  st.current=10;
+  assert.equal(willing(),true);
+  supplies.slot.tick(fight);
+  assert.equal(supplies.status().lastAction.hpPercent,50);
+});
+
 test("a nearly empty stamina bar defers only optional kit top-offs and keeps food available", () => {
   const events = [], actions = [];
   const supplies = { status: () => ({}), setSessionItems(rows) { actions.push(rows.map(r => r.type)); } };
@@ -2969,8 +3001,8 @@ test("a paid timeout can regain the shop search radius using clear scout choices
   assert.equal(movingErrand(c,shop,"replan"),undefined);
 });
 
-test("a third Handy kit requires the same live counter, measured charges and spare capacity",async()=>{
-  const {needsShop,observeMarket,reserveKit,shopOrder}=await import("../rynth/cybernetic/economy.js");
+test("stocking up to twelve Handy kits requires consecutive receipts, space and a live counter",async()=>{
+  const {needsShop,observeMarket,reserveKit,shopOrder,stockRoom}=await import("../rynth/cybernetic/economy.js");
   const key="shop:31224:403,1755",vendor={objCellId:853213212,x:88.83,y:81.75,z:40.01,
     wcid:31224,name:"Shopkeeper",kind:"vendor",guid:23};
   const memory=freshMemory(13);
@@ -3003,11 +3035,11 @@ test("a third Handy kit requires the same live counter, measured charges and spa
   assert.equal(order().before,2);
   assert.equal(order(40,false),null);
   for(const change of [{live:[],atlas:[vendor]},{live:[{...vendor,guid:undefined}]},
-      {pose:{...c.pose,x:92}},{autonomous:false},{kitUses:undefined},{kitUses:41},{kitUses:20},
+      {pose:{...c.pose,x:92}},{autonomous:false},{kitUses:undefined},{kitUses:41},{kitUses:1},
       {room:{...room,main:{free:2}}},{room:{...room,freeItemSlots:4}},{burden:149},{burden:undefined}])
     assert.equal(offer(change),undefined);
-  for(const change of [{level:9},{healthRestStudy:{}},{burdenHold:true},{assignment:{}},
-      {danger:{until:4000}},{shopAfter:3100},{elapsed:11200},{cooldown:{[key]:4000}}])
+  for(const change of [{level:9},{burdenHold:true},{assignment:{}},
+      {danger:{until:4000}},{shopAfter:3100},{elapsed:31200},{cooldown:{[key]:4000}}])
     assert.equal(reserveKit({...memory,...change},items,key,40,room,c.burden),false);
   c.burden=153;
   assert.equal(order(),null);
@@ -3024,6 +3056,22 @@ test("a third Handy kit requires the same live counter, measured charges and spa
   buy({before:2,at:2900});
   items.pop();
   assert.equal(order(),null);
+  items.push({...kit,guid:10,containerId:0});
+  coins.stackSize=400;
+  const tight={main:{free:2},freeItemSlots:18,packs:[{guid:501,free:16}]};
+  assert.equal(stockRoom(memory,items,key,60,tight,c.burden).pack,501);
+  for (let n=3;n<12;n++) {
+    const next=order(20*n);
+    assert.equal(next.before,n);
+    assert.equal(next.reserveKit,true);
+    items.push({...kit,guid:100+n});
+    coins.stackSize-=17;
+    assert.equal(order(20*(n+1)),null);
+    buy({before:n,at:memory.elapsed});
+    memory.elapsed+=2000;
+  }
+  assert.equal(order(240),null);
+  assert.equal(needsShop(items,memory,room),false);
 });
 
 test("a measured low kit buys before the next spare sale once room and price allow",async()=>{

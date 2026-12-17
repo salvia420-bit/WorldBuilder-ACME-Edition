@@ -841,20 +841,24 @@ export function challengePlan(c,pose,review,remote,town) {
     const mix=composition(p.center,level,p.target);
     const placed=region.filter(q=>q.via==="placed" && q.level>=.8*level && q.level<=ceiling &&
       gap(xy(q),p.center)<=96);
-    // Several residents around the destination give us more than one
-    // encounter. Credit at most four and avoid rewarding a tight swarm.
-    const cluster=placed.length>=2 && placed.filter(q=>gap(xy(q),p.center)<16).length<=3
-      ? Math.min(4,placed.length)*.22 : 0;
     const outcomesHere=outcomes.compare(p.center);
+    // A second spawn and peer awards in the same area are stronger
+    // evidence than more reports of one creature. The added credit
+    // offsets 600 m of walking and excludes a crowded approach.
+    const sites=new Set(placed.map(q=>xy(q).join(","))).size;
+    const cluster=sites>=2 && placed.filter(q=>gap(xy(q),p.center)<16).length<=3
+      ? Math.min(4,sites)*.22 : 0;
+    const corroborated=cluster>0 && p.target>=.8*level && outcomesHere?.peers>=2 &&
+      outcomesHere.peers*3>=outcomesHere.total;
     if (p.target<.8*level && p.metres>=1200 && p.samples===1 && p.source==="sighting" &&
-        now>=s.longWalkAt && now-s.longWalkAt<900000 && !p.local && placed.length<2 &&
+        now>=s.longWalkAt && now-s.longWalkAt<900000 && !p.local && sites<2 &&
         !(outcomesHere?.peers>=2)) continue;
     const lone=p.source==="sighting" && p.samples===1 && p.metres>600 && !(outcomesHere?.peers>=2);
     // An old personal kill and three sightings were counted as four
     // samples despite 77 lower-tier award votes in that neighbourhood.
     // Keep the lead as a fallback. A fresh contact or local peer award
     // is enough to keep the ordinary comparison.
-    const outlier=!remote && !p.local && !(p.personal>=2) && placed.length<2 &&
+    const outlier=!remote && !p.local && !(p.personal>=2) && sites<2 &&
       mix.total>=8 && mix.matches*5<mix.total && outcomesHere?.total>=8 && outcomesHere.peers===0 &&
       !recentPeer(p);
     // A single far sighting amidst many observed lower-tier wins
@@ -865,13 +869,14 @@ export function challengePlan(c,pose,review,remote,town) {
     const exposure=routeExposure(r.landscape,here,p.center,level);
     const score = mix.adjustment + (outcomesHere?.adjustment ?? 0) - (lone || outlier ? .65 : 0) -
       (exposure?.penalty ?? 0) +
-      cluster + 3*(p.target>=.8*level) + 2*p.target/level + Math.min(p.samples,6)*.15 +
+      cluster + (corroborated ? .5 : 0) + 3*(p.target>=.8*level) + 2*p.target/level + Math.min(p.samples,6)*.15 +
       (p.known ? .4 : 0) + Math.min(1,gain/typical/3) - p.metres/1200;
     const peer=p.target>=.8*level;
     if (!best || (peer===(best.target>=.8*level) ? score>best.score : peer))
       best = {...p,score,mix,exposure,outcomes:outcomesHere,outlier:outlier || undefined,
         residents:remote && cluster ? placed.filter(q=>q.wcid===p.wcid).length : undefined,
-        placed:placed.length || undefined,typical,rate,mean:gain,challenge:true,fromLevel:mean,level,short:short || undefined};
+        placed:placed.length || undefined,corroborated:corroborated || undefined,
+        typical,rate,mean:gain,challenge:true,fromLevel:mean,level,short:short || undefined};
   }
   if (best && (remote || best.source==="sighting")) best.awardNearby=outcomes.paid(best);
   if (best?.source==="sighting") best.recentPeer=recentPeer(best);
@@ -927,7 +932,7 @@ export function fieldStudy(c) {
     // A long trip to an intermediate group can cross several regions
     // and two or more ACC refreshes. Check the new observations while
     // walking too, without cancelling a real fight or a needed break.
-    if (!canUpgrade() || c.now<reviewAfter || m.pending || c.bot?.combat?.locked || m.burdenHold ||
+    if (!canUpgrade() || c.now<reviewAfter || c.needsGrounds?.(pose) || m.pending || c.bot?.combat?.locked || m.burdenHold ||
         m.danger?.until>c.now || c.stats.vitals[1].current<.8*c.stats.vitals[1].max ||
         !(staminaFraction(c.stats)>=.35)) return false;
     reviewAfter=c.now+30000;
@@ -1175,7 +1180,7 @@ export function fieldStudy(c) {
       // journey the instant a preparation attempt reaches its deadline.
       const prep=m.dungeons?.preparation?.until>c.now ? m.dungeons.preparation : undefined;
       if (prep && (!prep.surface || m.fatigue)) return options;
-      if (checkAfter > c.now || m.danger?.until > c.now || m.exploreUntil > c.now ||
+      if (checkAfter > c.now || c.needsGrounds?.(pose) || m.danger?.until > c.now || m.exploreUntil > c.now ||
           m.burdenHold || hp.current < hp.max * .75 || !(staminaFraction(c.stats) >= .15) ||
           m.research?.pair || c.bot?.combat?.locked) return options;
       checkAfter = c.now + 30000;

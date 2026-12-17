@@ -4,6 +4,7 @@ import { vendorLineCost, vendorSaleCredit, vendorAcceptability, VENDOR_ACCEPT } 
 import { planCram, planStack } from "../vt/support/inventory_mgr.js";
 
 export const reserveSlots = 2;
+export const kitTarget = 12;
 
 // Recover space in a full pack with VTank's same-WCID merge planner.
 // Require known capacity and leave equipped and bound items alone.
@@ -111,19 +112,37 @@ export function lowKit(items,uses) {
   return Number.isInteger(uses) && uses>=0 && uses<6 && items.filter(healingKit).length===1;
 }
 
-// Extra stock is a continuation at this counter only. Never add a
-// third kit to needsShop or use it as grounds for resupply travel.
-export function reserveKit(m,items,key,uses,room,burden) {
+// Stock up while already at the counter. Reconcile each paid purchase
+// with the pack before requesting another. Keep travel driven by need.
+function stocking(m,items,key,uses,room,burden) {
   const site=m.markets?.[key], now=m.elapsed;
-  if (!(m.quests?.earlyExit && m.level>=10 && m.healthRestStudy?.lying?.n>0 &&
-      site?.blocked===0 && site.secondHandy && site.bought>=0 && site.bought<=now && now-site.bought<10000 &&
+  if (!(m.quests?.earlyExit && m.level>=10 &&
+      site?.blocked===0 && site.handyCount>=2 && site.bought>=0 && site.bought<=now && now-site.bought<30000 &&
       site.kitPaid>0 && site.kitPaid<=20 && site.quote?.kitCost===site.kitPaid &&
       !(m.shopAfter>now || m.cooldown?.[key]>now || m.burdenHold || m.assignment ||
-        m.withdrawing || m.fatigue || m.danger?.until>now) &&
-      burden>0 && burden<149 && room?.main?.free>=3 && room.freeItemSlots>=5 &&
-      Number.isInteger(uses) && uses>20 && uses<=40 && count(items,273)>=100+site.kitPaid)) return false;
+        m.withdrawing || m.fatigue || m.danger?.until>now || m.noKits?.[key.split(":")[1]]?.at>=site.quote.at) &&
+      burden>0 && burden<149 && room?.freeItemSlots>=5 &&
+      Number.isInteger(uses) && count(items,273)>=100+site.kitPaid)) return false;
   const held=items.filter(healingKit);
-  return held.length===2 && held.every(i=>i.wcid===628 && i.name==="Handy Healing Kit");
+  return held.length===site.handyCount && held.length<kitTarget &&
+    uses>=held.length && uses<=20*held.length &&
+    held.every(i=>i.wcid===628 && i.name==="Handy Healing Kit" && i.stackSize===1);
+}
+
+export function reserveKit(m,items,key,uses,room,burden) {
+  return !!(room?.main?.free>=3 && stocking(m,items,key,uses,room,burden));
+}
+
+// Buying also needs room in the main pack for change. Move one
+// ordinary item or a spare Handy kit to an existing side pack.
+export function stockRoom(m,items,key,uses,room,burden) {
+  if (!(room?.main?.free<3) || m.cooldown.cram>m.elapsed ||
+      !stocking(m,items,key,uses,room,burden)) return;
+  const movable=items.filter(i=>i.containerId===0 && (ordinaryLoot(i,m) ||
+    i.wcid===628 && !i.requiresBackpackSlot && !i.attuned && !i.bonded && !i.equipMask));
+  const move=planCram(movable,room);
+  if (move?.pack) return {kind:"cram",key:"cram",item:move.item,pack:move.pack,
+    wcid:movable.find(i=>i.guid===move.item).wcid};
 }
 
 // A job title can suggest where to ask for terms. It never makes an
@@ -176,8 +195,9 @@ export function observeMarket(memory, type, e) {
     if (e.kind === "buy" && !e.magic) {
       site.bought = e.at;
       if (e.spent>0) site.kitPaid=e.spent;
-      if (e.wcid===628 && e.before===1 && e.spent>0) site.secondHandy=true;
-      else delete site.secondHandy;
+      if (e.wcid===628 && Number.isInteger(e.before) && e.before>=0 && e.spent>0)
+        site.handyCount=e.before+1;
+      else delete site.handyCount;
     }
     if (e.kind === "sell") site.sold = e.at;
   } else if (e.stock > 0) {
@@ -372,9 +392,9 @@ export function shopOrder(host, guid, items, memory, report, key, uses, reserve=
   const urgent=memory.quests?.earlyExit && (lowKit(items,uses) || !held && uses===0);
   if (kit && room.main.free > 1 && held < 2 && cost > 0 && cost <= limit && (!sale || urgent))
     return { kind: "buy", guid, item: kit.itemGuid, wcid: kit.wcid, coins, before: count(items, kit.wcid) };
-  if (sale) return { kind: "sell", item: sale.guid, wcid: sale.wcid, guid, coins };
   if (reserve && kit?.wcid===628 && kit.name==="Handy Healing Kit" &&
       reserveKit(memory,items,key,uses,room,host.TryGetBurden?.()) && cost===memory.markets[key].kitPaid)
-    return {kind:"buy",guid,item:kit.itemGuid,wcid:628,coins,before:2,reserveKit:true};
+    return {kind:"buy",guid,item:kit.itemGuid,wcid:628,coins,before:held,reserveKit:true};
+  if (sale) return { kind: "sell", item: sale.guid, wcid: sale.wcid, guid, coins };
   return null;
 }
