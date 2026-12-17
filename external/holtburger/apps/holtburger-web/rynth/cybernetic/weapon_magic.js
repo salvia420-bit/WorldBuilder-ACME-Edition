@@ -6,22 +6,26 @@ import { distance } from "./trail.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { supplyBusy } from "./provision.js";
 import { scarabs,taperCount } from "./item_magic.js";
+import { formulaStocked, lifeRecovery, revitalize } from "./life_magic.js";
 import { linkCandidate,linkedRecall,portalCandidate,portalRecall } from "./recall_magic.js";
 
 const melee=0x100000, shield=0x200000, caster=0x1000000;
 const equipped=(items,slot)=>items.find(p=>p.equipMask===slot);
 const held=(items,id)=>items.some(p=>p.guid===id && p.equipMask);
 const stocked=(items,id)=>items.some(p=>p.wcid===id && p.stackSize>0);
+const supplied=(sheet,items,p)=>sheet?.focus ?
+  sheet.tapers>=taperCount[p.tier] && stocked(items,scarabs[p.tier]) :
+  p.tier===1 && formulaStocked(items,p.formula);
 
 export function missingAura(c,items,registry) {
   const sheet=c.magic;
-  if (!(sheet?.tier && sheet.focus && sheet.tapers>0 && sheet.caster && sheet.mana>0) ||
+  if (!(sheet?.tier && sheet.caster && sheet.mana>0) ||
       !Array.isArray(registry)) return;
   for (const aura of sheet.auras) {
     const entry=c.research.itemMagic.auras.find(a=>a.category===aura.category);
     if (!entry || c.memory.cooldown["aura:"+entry.category]>c.now) continue;
     const spell=entry.spells.filter(p=>aura.book.includes(p.id) && p.tier<=sheet.tier &&
-      p.mana>0 && sheet.mana>=p.mana && sheet.tapers>=taperCount[p.tier] && stocked(items,scarabs[p.tier])).at(-1);
+      p.mana>0 && sheet.mana>=p.mana && supplied(sheet,items,p)).at(-1);
     if (!spell) continue;
     if (registry.some(e=>e.family===entry.category && e.remainingS>120 &&
         (entry.spells.find(p=>p.id===e.spellId)?.tier ?? Infinity)>=spell.tier)) continue;
@@ -31,6 +35,7 @@ export function missingAura(c,items,registry) {
 
 export function weaponMagic(c,tx) {
   const {bot,memory:m,emit}=c,{host:h}=bot;
+  const recovery=lifeRecovery(c);
   let job,after=0,modeAt=0;
   // A disconnect may happen in Magic mode. Never retry a spell on the
   // strength of a saved job. Only the previous equipment survives it.
@@ -46,6 +51,11 @@ export function weaponMagic(c,tx) {
   }
   function release(reason,landed) {
     if (!job) return;
+    if (job.life) {
+      recovery.stop(reason);
+      job=null;
+      return;
+    }
     if (job.travel) {
       const {travel,start}=job;
       if (reason!=="issued") {
@@ -69,6 +79,11 @@ export function weaponMagic(c,tx) {
     job=null;
   }
   function observe(pose,live,items) {
+    if (job?.life) {
+      recovery.observe(pose,live,items);
+      if (!recovery.busy) job=null;
+      return;
+    }
     if (!job || m.pending) return;
     if (job.travel) {
       if (!pose?.objCellId || c.now-job.start>5500 || distance(pose,job.pose)>1.5 ||
@@ -78,13 +93,15 @@ export function weaponMagic(c,tx) {
     }
     if (job.requested) {
       const landed=h.TryGetSelfEnchantments?.()?.find(e=>e.family===job.spell.category &&
-        e.remainingS>120 && job.book.includes(e.spellId) && (!e.casterGuid || e.casterGuid===h.GetPlayerId()));
+        e.remainingS>120 && job.book.includes(e.spellId) && !job.prior.includes(e.spellId) &&
+        (!e.casterGuid || e.casterGuid===h.GetPlayerId()));
       if (landed) return release("active",landed);
       const status=bot.buff?.status;
       if (job.failure || status?.blocked && !status.pending) return release(job.failure || status.blocked);
       if (!held(items,job.wand)) return release("lost-implement");
     }
-    if (!quiet(pose,live) || c.now-job.start>35000 || !c.magic?.focus) return release("interrupted");
+    if (!quiet(pose,live) || c.now-job.start>35000 || !c.magic || job.focus!==c.magic.focus ||
+        !job.requested && !supplied(c.magic,items,job.spell)) return release("interrupted");
   }
   function equip(p,mask,restoring) {
     if (h.snap.combatMode!==1) {
@@ -159,24 +176,42 @@ export function weaponMagic(c,tx) {
   }
   function tick(pose,live,items) {
     if (restore(items)) return true;
+    if (!job && c.life?.tier) {
+      const request=revitalize(c,items,pose,live);
+      const wand=request && prepare(items);
+      if (wand) {
+        if (recovery.start(request,pose)) job={life:true,wand:wand.guid};
+        else delete m.magicSwap;
+      }
+    }
     if (!job) {
-      if (!c.magic?.focus || after>c.now || !bot.setBuffs || bot.buffSpec?.length ||
+      if (!c.magic?.tier || after>c.now || !bot.setBuffs || bot.buffSpec?.length ||
           bot.buff?.status?.pending || bot.buff?.status?.desired || bot.buff?.enabled===false ||
           !(h.TryGetPackRoomCached?.()?.main?.free>=2) || !quiet(pose,live)) return false;
       if (c.magic.tie && travel(pose,live,items,{key:"lifestone"},null,
           (p,l)=>quiet(p,l) && linkCandidate(c,p,l))) return true;
-      const spell=missingAura(c,items,h.TryGetSelfEnchantments?.());
+      const registry=h.TryGetSelfEnchantments?.();
+      const spell=missingAura(c,items,registry);
       const wand=spell && prepare(items);
       if (!wand) return false;
-      job={spell,wand:wand.guid,start:c.now,book:c.magic.auras.find(a=>a.category===spell.category).book};
+      job={spell,wand:wand.guid,start:c.now,focus:c.magic.focus,
+        prior:registry.filter(e=>e.family===spell.category && e.remainingS>120).map(e=>e.spellId),
+        book:c.magic.auras.find(a=>a.category===spell.category).book};
       emit("aura-plan",{spell:spell.id,family:spell.family,tier:spell.tier,skill:c.magic.current,
-        mana:c.magic.mana,implement:wand.wcid});
+        mana:c.magic.mana,implement:wand.wcid,components:job.focus ? "focus":"formula"});
     }
     if (job.requested) return true;
     const wand=items.find(p=>p.guid===job.wand);
     if (!wand || m.cooldown["magic-equip:"+caster]>c.now) { release("equip-failed"); return true; }
     if (wand.equipMask!==caster) { equip(wand,caster,false); return true; }
     if (job.travel) { castTravel(pose,live); return true; }
+    if (job.life) {
+      if (!recovery.tick(pose,live,items)) job=null;
+      return true;
+    }
+    if (!c.magic || job.focus!==c.magic.focus || !supplied(c.magic,items,job.spell) ||
+        !(c.magic.mana>=job.spell.mana && c.magic.tier>=job.spell.tier) ||
+        !quiet(pose,live)) { release("changed"); return true; }
     const request=job;
     request.requested=true;
     bot.setBuffs([request.spell.id]).then(list=>{
@@ -188,5 +223,6 @@ export function weaponMagic(c,tx) {
     }).catch(()=>{request.failure="unavailable";});
     return true;
   }
-  return {tick,observe,restore,travel,tiePortal,stop:()=>release("session"),get busy(){return !!job || !!m.magicSwap;}};
+  return {tick,observe,restore,travel,tiePortal,stop:()=>release("session"),
+    dispose(){release("session");recovery.dispose();},get busy(){return !!job || !!m.magicSwap;}};
 }

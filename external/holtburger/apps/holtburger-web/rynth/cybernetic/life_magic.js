@@ -43,7 +43,7 @@ export function basicFormula(dat,id) {
   if (rows[0].wcid===lead && rows[0].name==="Lead Scarab") return rows;
 }
 
-function verifiedFormula(formula) {
+export function verifiedFormula(formula) {
   return Array.isArray(formula) && formula.length===5 &&
     formula[0]?.wcid===lead && new Set(formula.map(p=>p?.wcid)).size===5 &&
     formula.every(r=>r?.type===4096 && r.name && r.wcid>0);

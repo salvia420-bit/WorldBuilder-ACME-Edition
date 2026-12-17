@@ -1675,7 +1675,7 @@ export function drive(c) {
   };
   kernel.aux.slots.push(slot, invest);
   c.detach = () => {
-    enchant?.stop();
+    enchant?.dispose();
     if (addedTimeout && timeouts.getValue(timer) === 35) timeouts.set(timer,0,{source:"campaign"});
     rest.interrupt(c.goal);
     trip?.detach();

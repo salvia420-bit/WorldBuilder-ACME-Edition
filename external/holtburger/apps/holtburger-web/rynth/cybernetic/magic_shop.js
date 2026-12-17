@@ -5,6 +5,7 @@ import { planCram } from "../vt/support/inventory_mgr.js";
 import { count } from "./economy.js";
 import { foci, taper, scarabs, taperCount } from "./item_magic.js";
 import { focusNote } from "./trophies.js";
+import { verifiedFormula, lifeNeeds, lifeStock } from "./life_magic.js";
 
 // Spell ids and scroll template ids are different namespaces. Scrolls
 // are learned with UseObject. Only a changed book confirms the effect.
@@ -35,6 +36,33 @@ const components=[
 ];
 const matches=(i,r)=>i.wcid===r.wcid && i.name===r.name && i.itemType===r.type;
 
+// A tier I spell without a focus uses five ordinary ingredients, not
+// the prismatic recipe. Only consider a complete, known DAT formula.
+// Work through the families in combat order. Shared ingredients use
+// one stack each. Each additional family needs just one new stack.
+function recipes(c) {
+  if (c.magic.focus) return [];
+  return c.research.itemMagic.auras.flatMap(a=>a.spells.filter(p=>p.tier===1 && p.power===1 &&
+    p.mana===10 && verifiedFormula(p.formula) && c.magic.auras.some(r=>r.category===a.category &&
+      r.book.includes(p.id))));
+}
+function ingredients(c,items,room,budget) {
+  const wanted=new Map();
+  let slots=0;
+  for (const spell of recipes(c)) {
+    const add=spell.formula.filter(p=>!wanted.has(p.wcid));
+    if (add.some(r=>items.some(i=>i.wcid===r.wcid && !matches(i,r)))) continue;
+    const missing=add.filter(r=>!count(items,r.wcid)).length;
+    // One spare slot for change, another for the equipment swap.
+    if (slots+missing+2>Math.min(room.main.free,room.freeItemSlots)) continue;
+    for (const r of add) wanted.set(r.wcid,r);
+    slots+=missing;
+  }
+  const target=budget>=400 ? 4 : budget>=180 ? 2:1;
+  return [...wanted.values()].map(r=>({...r,amount:target-count(items,r.wcid),formula:true}))
+    .filter(r=>r.amount>0).sort((a,b)=>b.amount-a.amount);
+}
+
 function readable(c) {
   const guide=c.research.itemMagic, sheet=c.magic;
   const known=new Set(c.bot.host.TryGetKnownSpells?.() || []);
@@ -54,11 +82,16 @@ export function magicInventory(c,items,room) {
     if (held && !(m.cooldown[key]>c.now))
       return {kind:"study",item:held.guid,key,wcid:r.wcid,spell:r.spell,name:r.name};
   }
-  if (room.main?.free>=6 || m.cooldown.cram>c.now || !room.packs?.some(p=>p.free>=2)) return;
+  const spells=recipes(c);
+  const missing=new Set(spells.flatMap(p=>p.formula.filter(r=>!count(items,r.wcid)).map(r=>r.wcid)));
+  const goal=Math.max(6,missing.size+2);
+  if (room.main?.free>=goal || m.cooldown.cram>c.now || !room.packs?.some(p=>p.free>=2)) return;
   // Store ordinary scrolls intact. Keep spell components on the
   // character and never move equipped items, foci or pending orders.
-  const move=planCram(items.filter(i=>i.itemType===8192 && !i.bonded && !i.attuned &&
-    !i.requiresBackpackSlot && !scrolls.some(r=>r.wcid===i.wcid)),room);
+  const move=planCram(items.filter(i=>!i.bonded && !i.attuned && !i.requiresBackpackSlot &&
+    (i.itemType===8192 && !scrolls.some(r=>r.wcid===i.wcid) && i.wcid!==1785 ||
+      (spells.length || room.main.free<2) && (m.loot?.[i.guid]===i.wcid &&
+        [1,2,4,8,256].includes(i.itemType) || i.wcid===628 && c.kitUses>=40))),room);
   if (move?.pack) return {kind:"cram",key:"cram",item:move.item,pack:move.pack,
     wcid:items.find(p=>p.guid===move.item).wcid};
 }
@@ -100,12 +133,14 @@ export function magicNeeds(c,items,room) {
   if (s.tie || s.recall || s.primaryTie || s.primaryRecall || s.secondaryTie || s.secondaryRecall) tiers.add(3);
   if (!tiers.size) tiers.add(1);
   if (room.main.free>=2) {
+    const classic=!s.focus && c.research.itemMagic.auras.some(a=>a.spells.some(p=>verifiedFormula(p.formula)));
+    if (classic && coins-reserve>=35) wanted.push(...ingredients(c,items,room,coins-reserve));
     for (const r of readable(c)) {
       if (items.some(i=>matches(i,r))) continue;
-      if (!s.focus && coins-reserve<500) continue;
+      if (!s.focus && coins-reserve<(classic && r.tier===1 ? 50:500)) continue;
       wanted.push(r);
     }
-    if (s.focus || coins-reserve>=540) {
+    if (s.focus || !classic && coins-reserve>=540) {
       for (const r of components) {
         if (r.tier && !tiers.has(r.tier)) continue;
         const goal=r.tier ? 4 : 4*taperCount[Math.max(...tiers)];
@@ -113,6 +148,7 @@ export function magicNeeds(c,items,room) {
         if (n>0) wanted.push({...r,amount:n});
       }
     }
+    for (const r of lifeNeeds(c,items,room)) if (!wanted.some(p=>p.wcid===r.wcid)) wanted.push(r);
   }
   if (wanted.length) return {wanted,coins,reserve,empty:c.kitUses===0,...(note && {note})};
 }
@@ -144,22 +180,24 @@ export function magicMarket(m,needs,shop,key,metres) {
       !(shop.via==="placed" && site.blocked<4 &&
         m.elapsed-site.failedAt>=(site.blocked===2 ? 300000 : 3600000))) return;
   const quote=m.magicStock?.[key];
-  if (quote && m.elapsed-quote.at<3600000) {
+  if (quote && m.elapsed-quote.at<3600000 && (quote.formula || !needs.wanted.some(r=>r.formula || r.life))) {
     if (needs.wanted.some(r=>quote.lines.some(l=>l.wcid===r.wcid &&
         (l.price<=needs.coins-needs.reserve || needs.note && r.wcid===foci && l.price<=25000)))) return 168;
     return;
   }
   const title=shop.name || "";
+  if (title==="Apprentice Scrivener of Life Magic" && [20217,30011].includes(shop.wcid) &&
+      needs.coins-needs.reserve>=50 && needs.wanted.some(r=>r.life)) return 154;
   const tier=1+scribes.findIndex(([name,ids])=>name===title && ids.includes(shop.wcid));
   if (tier) {
     const budget=needs.coins-needs.reserve;
-    const learnable=needs.wanted.filter(r=>r.spell && scrollPrice[r.tier]<=budget &&
+    const learnable=needs.wanted.filter(r=>!r.life && r.spell && scrollPrice[r.tier]<=budget &&
       (travelScroll.has(r.wcid) ? tier===3 : tier===r.tier));
     if (learnable.length) return 155+Math.max(...learnable.map(r=>r.tier));
     if (needs.wanted.some(r=>r.wcid===foci) && (budget>=25000 || needs.note || metres<=5)) return 128;
     return;
   }
-  if (/scrivener.*item/i.test(title) && needs.wanted.some(r=>r.spell || r.wcid===foci)) {
+  if (/scrivener.*item/i.test(title) && needs.wanted.some(r=>!r.life && r.spell || r.wcid===foci)) {
     if (needs.wanted.some(r=>r.spell && r.tier<=2) && /apprentice/i.test(title)) return 156;
     if (needs.wanted.some(r=>r.spell && [3,4].includes(r.tier)) && /journeyman/i.test(title)) return 157;
     return 128;
@@ -173,10 +211,11 @@ export function magicOrder(c,vendor,items,room,key) {
   const needs=magicNeeds(c,items,room);
   if (!vendor?.vendorGuid || !needs || !vendor.items?.length) return;
   const {wanted,coins,reserve}=needs;
-  const rows=[pack,focus,...scrolls,...components];
+  const rows=[pack,focus,...scrolls,...components,...lifeStock,
+    ...c.research.itemMagic.auras.flatMap(a=>a.spells.flatMap(p=>p.formula || []))];
   const stock=vendor.items.filter(i=>i.itemGuid && vendorRemaining(i)>0 && rows.some(r=>matches(i,r)));
   const lines=stock.map(i=>({wcid:i.wcid,price:vendorLineCost(i,vendor,1)})).filter(l=>l.price>0);
-  (c.memory.magicStock ??= {})[key]={at:c.now,lines};
+  (c.memory.magicStock ??= {})[key]={at:c.now,lines,formula:true};
   c.emit("magic-quote",{key,lines});
   const note=needs.note, price=lines.find(l=>l.wcid===foci)?.price;
   if (note && price>coins-reserve && price<=25000 && !c.bot.combat?.locked &&
@@ -189,6 +228,8 @@ export function magicOrder(c,vendor,items,room,key) {
   for (const r of wanted) {
     const item=stock.find(i=>matches(i,r));
     if (!item) continue;
+    if (r.formula && (item.stackSize!==1 || ![5,10].includes(item.value) ||
+        !(vendor.sellMultiplier>0 && vendor.sellMultiplier<=1.900001))) continue;
     for (let amount=Math.min(r.amount ?? 1,vendorRemaining(item));amount>=1;amount--) {
       const cost=vendorLineCost(item,vendor,amount);
       if (!(cost>0 && cost<=coins-reserve)) continue;

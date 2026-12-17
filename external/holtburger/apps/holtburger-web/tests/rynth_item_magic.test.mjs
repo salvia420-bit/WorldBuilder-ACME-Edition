@@ -339,6 +339,70 @@ test("weapon aura selection needs mana, components, a live registry and a usable
   assert.equal(choose(),undefined);
 });
 
+function traditional() {
+  const f=ready(),{c,room,host,sheet,items}=f;
+  const read=name=>JSON.parse(readFileSync(new URL("../data/"+name+".json",import.meta.url)));
+  c.research.itemMagic=itemMagicGuide(claims,ladders,{spells:read("spells-catalog").spells,
+    components:read("spell-components").components,attrs:read("spell-table-attrs").attrs});
+  items.splice(items.findIndex(p=>p.wcid===15269));
+  host.TryGetKnownSpells=()=>[35,1612];
+  room.freeItemSlots=room.main.free=7;
+  sheet();
+  const formula=c.research.itemMagic.auras[0].spells[0].formula;
+  f.vendor.items=formula.map(({wcid,type,name})=>({wcid,name,itemType:type,value:wcid===774 || wcid===691 ? 10:5,
+    itemGuid:wcid+100,stackSize:1}));
+  f.vendor.sellMultiplier=1.55;
+  return f;
+}
+
+test("a known aura without a focus uses exact traditional ingredients at a live archmage",async()=>{
+  const {c,items,order,room,vendor,m,sheet,pose,main,casts,buffs,registry,events}=traditional();
+  const choose=()=>missingAura(c,items,[])?.id;
+  assert.equal(choose(),undefined);
+  room.main.free=6;
+  assert.equal(order(),undefined);
+  room.main.free=7;
+  for (const id of [691,774,792,759,750]) {
+    const next=order();
+    assert.equal(next.wcid,id);
+    assert.equal(next.amount,4);
+    const p=vendor.items.find(i=>i.wcid===id);
+    items.push({...p,guid:p.itemGuid,stackSize:next.amount});
+    room.main.free--;room.freeItemSlots--;
+    sheet();
+    assert.equal(choose(),id===750?35:undefined);
+  }
+  assert.equal(order(),undefined);
+  items.at(-1).name="Willow Talisman";
+  assert.equal(choose(),undefined);
+  items.at(-1).name="Rowan Talisman";
+  items.push({wcid:15269});sheet();
+  assert.equal(choose(),undefined);
+  items.pop();sheet();
+  assert.ok(buffs.tick(pose,[],items));
+  main.equipMask=0;items[0].equipMask=0x1000000;
+  buffs.tick(pose,[],items);
+  await Promise.resolve();
+  assert.deepEqual(casts,[[35]]);
+  items.at(-1).stackSize=0;
+  registry.push({family:154,spellId:35,remainingS:1777,casterGuid:101});
+  buffs.observe(pose,[],items);
+  assert.equal(events.at(-1)[1].observed,35);
+  assert.equal(m.auraAt,c.now);
+});
+
+test("a lower aura already active before the wand swap cannot confirm an upgrade",async()=>{
+  const {items,pose,main,registry,buffs,events,m}=ready();
+  registry.push({family:154,spellId:35,remainingS:1000,casterGuid:101});
+  buffs.tick(pose,[],items);
+  main.equipMask=0;items[0].equipMask=0x1000000;
+  buffs.tick(pose,[],items);
+  await Promise.resolve();
+  buffs.observe(pose,[],items);
+  assert.equal(m.auraAt,undefined);
+  assert.equal(events.at(-1)[0],"aura-plan");
+});
+
 test("named spells above tier VI use Rynth ranks, DAT mana, the right scarab and four tapers",()=>{
   const {c,host,row,sheet,items}=ready();
   const dat={
