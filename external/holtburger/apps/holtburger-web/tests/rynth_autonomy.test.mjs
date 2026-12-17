@@ -2807,6 +2807,37 @@ test("retreat avoids a recently passed group only among similarly safe paths", (
   assert.equal(retreatOptions([a,supply,b],pose,[],m)[0],supply);
 });
 
+test("a productive withdrawal rest can wait for the next HP tick only on an immediate continuation",()=>{
+  for (const mode of ["rest","dry","slow","late","drift","task","trade","attack","lock","kit","gain","expired","other"]) {
+    const {c,m}=rangeFixture();
+    c.stats.level=23;
+    const hp=c.stats.vitals[1]={current:54,max:130};
+    c.research.vitals={healthRest:{}};
+    c.bot={host:{nearbyRangeM:60},combat:{underAttack:()=>false}};
+    m.withdrawing=true;
+    m.healthRestStudy={lying:{n:33,rate:mode==="slow"?2:7}};
+    c.goal={...pose,kind:"recover",key:"recover::field",initialHp:mode==="dry"?54:47,start:c.now-30486};
+    const w=fieldWithdrawal(c);
+    assert.equal(w.observe(pose,hp,true,true,[]),mode!=="dry");
+    c.goal={...c.goal,initialHp:54,start:c.now+(mode==="late"?3100:0)};
+    if(mode==="other")c.goal.key="recover::stamina";
+    if(mode==="drift")c.goal.x+=3;
+    if(mode==="task")m.assignment={};
+    if(mode==="trade")m.pending={};
+    if(mode==="lock")c.bot.combat.locked=12;
+    if(mode==="attack")c.bot.combat.underAttack=()=>true;
+    m.elapsed+=mode==="expired"?8000:3499;
+    const keep=mode==="rest" || mode==="gain";
+    assert.equal(w.observe(pose,hp,true,mode!=="kit",[]),keep,mode);
+    if(!keep)continue;
+    m.elapsed+=2400;
+    if(mode==="gain")hp.current++;
+    assert.equal(w.observe(pose,hp,true,true,[]),true,mode);
+    m.elapsed+=2200;
+    assert.equal(w.observe(pose,hp,true,true,[]),mode==="gain",mode);
+  }
+});
+
 test("a depleted pilot finishing a withdrawal can start the supply rest without leaving the safe spot",()=>{
   for (const mode of ["stay","no-scan","enemy","short","dry","slow","moving","unknown","attack",
     "trade","no-quote","no-town","kit","busy","cooldown","no-gap","arriving","damage","recovered"]) {

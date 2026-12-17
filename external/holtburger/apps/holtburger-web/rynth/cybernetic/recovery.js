@@ -529,6 +529,16 @@ export function fieldWithdrawal(c) {
     // 50% and 75% health forever. If a measured recovery would reopen
     // travel to an observed supplier, seek one bounded quiet stop.
     const study=m.healthRestStudy;
+    // One stop gained seven HP in 30 seconds. The next began on
+    // the same tick and was cancelled after 3.5 s without a gain.
+    // Give just that immediate continuation up to eight seconds
+    // from the last productive observation. Don't renew on a timer.
+    const continuing=active && field && noKits && nursingUntil>0 &&
+      c.now-nursingUntil<5000 && c.goal?.key===key && c.goal.start<=nursingUntil &&
+      c.goal.start>=nursingUntil-3000 && c.goal.start<=c.now &&
+      hp.current===c.goal.initialHp && !recent.some(r=>r.hp>hp.current) &&
+      study?.lying?.n>=2 && study.lying.rate>=5 && distance(pose,c.goal)<=2 &&
+      !m.pending && !m.assignment && !bot.combat.locked && bot.combat.underAttack?.()===false;
     const stop=m.supplyRest?.settled;
     if (m.supplyRest && (!field || !noKits || c.now>=m.supplyRest.until ||
         hp.current>=.81*hp.max || m.cooldown[key]>c.now ||
@@ -562,7 +572,7 @@ export function fieldWithdrawal(c) {
         continuing:nursing || undefined});
     }
     const retreat = !!field && (!!breakAway || !!m.supplyRest || landing || depleted || loadedRetreat || spent ||
-      (active ? hp.current < hp.max * (nursingUntil>c.now ? .55:.35) : hp.current <= hp.max * .20 || falling));
+      (active ? hp.current < hp.max * (nursingUntil>c.now || continuing ? .55:.35) : hp.current <= hp.max * .20 || falling));
     if (active !== retreat) {
       m.withdrawing = retreat;
       // Long retreats can outlast every ordinary destination cooldown.

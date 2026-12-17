@@ -2072,3 +2072,19 @@ short, successful avoidance walk and the next goal. An incoming
 attack, an existing lock, a contract or a trial still has its
 ordinary range. Check subsequent idle locks, peer awards and
 deaths separately. Two of the other three walks led to kills.
+
+### Allow for the next health tick
+
+Fresh-depth lost a productive rest at 03:11:38, 08:28:00 and
+12:13:37. Each time it gained seven HP in 30 seconds and stopped
+3.0 to 3.5 seconds into the next interval with no further gain.
+At the last stop that left it walking at 54/130 without a kit.
+ACC attributes-vitals-20261103h-57 ranks lying down ahead of
+crouching for natural health recovery. Use the pilot's own
+measured rate, about seven HP per 30 seconds at the last stop.
+
+When the next health rest begins within the three-second handoff,
+allow up to eight seconds from the preceding gain at that same
+spot. Require two prior lying trials averaging at least five HP
+per interval. A dry interval cannot renew the extension. Keep
+the existing scan, health ceiling, movement and attack checks.
