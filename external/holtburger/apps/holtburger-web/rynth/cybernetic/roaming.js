@@ -62,6 +62,12 @@ function fieldGroups(c,pose,live) {
     if (travelling && close.length>=3) {
       const weak=close.filter(q=>levels[q.wcid]<.6*level);
       if (weak.length>=3) for (const q of weak) groups.set(q,undefined);
+      // A Shadow and a Crimsonback with two lower escorts killed a
+      // fully rested traveller on a detour around a level 50. Include
+      // the mixed group in the same comparison as the stronger threat.
+      const peers=close.filter(q=>levels[q.wcid]>=.8*level);
+      if (peers.length>=3 || peers.length>=2 && close.length>=4)
+        for (const q of close) groups.set(q,undefined);
     }
   }
   // The same 32 m exclusion for every pack repeatedly sent a healthy

@@ -328,6 +328,20 @@ export function interiorReserve(c) {
   };
 }
 
+function approachCrowd(c,pose,live) {
+  const levels=c.research?.creatureLevels;
+  if (!levels || !Array.isArray(live)) return false;
+  const group=new Set(),peers=new Set();
+  for (const p of live) {
+    const cell=p.objCellId&65535;
+    if (!(cell>=1 && cell<=64 && p.kind==="creature" && p.guid && levels[p.wcid]>0 &&
+        Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=15)) continue;
+    group.add(p.guid);
+    if (levels[p.wcid]>=.8*c.stats.level) peers.add(p.guid);
+  }
+  return group.size>=3 && peers.size>=2 && peers.has(c.bot.combat.locked);
+}
+
 // At low health a succession of new locks can keep a retreat from ever
 // getting a movement tick. Give the first step three seconds, then extend
 // that window only for observed displacement on a withdrawal walk.
@@ -336,7 +350,7 @@ export function fieldWithdrawal(c) {
   const recent = [];
   let step, wedge, waitForUnlock = false, clearUntil = 0, lastKills = bot.combat.kills;
   let nursingUntil=0,breakAway,loadedUntil=0;
-  function observe(pose, hp, eligible, noKits) {
+  function observe(pose, hp, eligible, noKits,live) {
     const active = !!m.withdrawing;
     const field = eligible && m.recoveringSince == null && hp?.current > 0 && hp.max > 0 &&
       pose?.objCellId && !isEnvCellId(pose.objCellId);
@@ -361,11 +375,17 @@ export function fieldWithdrawal(c) {
     // locked three more Shadows in the same group. Keep a short walk
     // available across that heal, without cutting off the current lock.
     const hunt=m.prospects?.open;
-    if (field && !active && hunt?.challenge && hunt.arrived!=null &&
+    if (field && !active && hunt?.challenge &&
         hunt.target>=.8*c.stats?.level && !m.assignment && !m.dungeons?.open &&
         hp.current<.45*hp.max && bot.combat.locked &&
-        recent.some(r=>r.hp-hp.current>=.25*hp.max))
-      breakAway={pose:{...pose},at:c.now};
+        recent.some(r=>r.hp-hp.current>=.25*hp.max)) {
+      // A peer lock can happen on a detour, before the destination
+      // clock starts. Require the locked creature and a second peer
+      // in the same group. The release still needs a fresh live check.
+      const enRoute=hunt.arrived==null;
+      if (!enRoute || hunt.remaining>120 && approachCrowd(c,pose,live))
+        breakAway={pose:{...pose},at:c.now,enRoute};
+    }
     if (breakAway && (!field || m.assignment || m.dungeons?.open || c.now-breakAway.at>=20000 ||
         distance(pose,breakAway.pose)>=48)) breakAway=undefined;
     if (field) recent.push({ hp: hp.current, at: c.now });
@@ -420,7 +440,7 @@ export function fieldWithdrawal(c) {
       }
       c.emit(retreat ? "retreat" : "retreat-end", { hp: hp?.current, max: hp?.max,
         stamina: c.stats?.vitals?.[3]?.current,
-        hunt:breakAway ? hunt?.target : undefined,
+        hunt:breakAway ? hunt?.target : undefined, enRoute:breakAway?.enRoute || undefined,
         depleted:depleted || undefined, loaded:loadedRetreat || undefined,
         early: (retreat && hp.current > hp.max * .20) || undefined });
     }

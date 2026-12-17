@@ -483,7 +483,8 @@ export function drive(c) {
       }
     }
     const kitless=items.length>0 && !items.some(healingKit);
-    withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless);
+    const contact=study?.travelling && combat.locked && hp?.current<.45*hp.max ? nearby(h) : undefined;
+    withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless,contact);
     conserving = !!fatigue?.observe(pose,live);
     const outdoor=study && !dungeon?.active && !lab.onMission && !transfer?.focus();
     const free=outdoor && !study.active;
@@ -527,7 +528,7 @@ export function drive(c) {
       trip.target(live.find(p => p.guid === combat.lastKillGuid)?.wcid || h.TryGetObjectWcid(combat.lastKillGuid));
     const taskKill = combat.lastKillGuid && combat.lastKillGuid !== lastTaskKill ? c.killed(combat.lastKillGuid) : null;
     lastTaskKill = combat.lastKillGuid;
-    live = nearby(h);
+    live = contact ?? nearby(h);
     if (interior) {
       const retreat=interior(pose,live);
       if (retreat) {

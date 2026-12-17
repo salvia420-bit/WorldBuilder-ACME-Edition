@@ -212,6 +212,39 @@ test("an empty traveller can disengage for health with stamina still above the f
   }
 });
 
+test("a sudden loss on the way to a peer site needs a real group on the current lock",()=>{
+  for (const mode of ["burst","single","duplicate","other","far","floor","unknown","arrival","slow","light","new"]) {
+    const {c,m,bot,hp,events}=setup("Combat");
+    c.stats.level=31;
+    hp.max=154;
+    bot.combat.locked=mode==="other"?44:41;
+    m.prospects={open:{challenge:true,target:30,remaining:mode==="arrival"?110:375}};
+    c.research.creatureLevels={1758:30,1627:30,1756:15};
+    const live=[1758,1627,1756].map((wcid,i)=>({...pose,kind:"creature",guid:41+i,wcid,x:pose.x+i+1}));
+    if(mode==="single")live.pop();
+    if(mode==="duplicate")live[2].guid=42;
+    if(mode==="far")live[1].x=pose.x+16;
+    if(mode==="floor")live[1].z+=4;
+    if(mode==="unknown")live[1].wcid=900;
+    const w=fieldWithdrawal(c), observe=()=>w.observe(pose,hp,true,false,mode==="new"?undefined:live);
+    hp.current=154;
+    assert.equal(observe(),false);
+    m.elapsed=mode==="slow"?11000:7000;
+    hp.current=mode==="light"?109:61;
+    assert.equal(observe(),mode==="burst",mode);
+    if(mode==="burst"){
+      assert.equal(events.at(-1).enRoute,true);
+      assert.equal(w.clearing(),false);
+      delete m.prospects.open;
+      bot.combat.locked=0;
+      hp.current=98;
+      m.elapsed+=5000;
+      assert.equal(observe(),true);
+      assert.equal(w.clearing(),true);
+    }
+  }
+});
+
 test("an observed crowd may release one burst withdrawal or pinned exhausted lock after healing",()=>{
   for (const peer of [true,false]) for (const mode of ["go","fresh","close","new","single","item","thin","early"]) {
     const {c,m,bot,hp,events,host,calls}=setup("Combat");

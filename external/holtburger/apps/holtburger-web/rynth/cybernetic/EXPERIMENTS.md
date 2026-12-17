@@ -1436,3 +1436,11 @@ changes were introduced and the last window predates the guard fix.
   supplied traveller on an ordinary fatigue break. Keep the nearer
   emergency stop standing only. Record the count as `distant` on
   the stamina rest and interrupt on lost clearance.
+* At 08:19 a healthy level 31 traveller made six consecutive detours
+  around level 50 threats. At 375 m from the intended hunt, it locked
+  a level 30 Shadow near a Crimsonback, Shadow Child and Jibrit Zefir,
+  fell from 154 to 61 HP and died 20 seconds later. During the approach,
+  screen three peers or two peers with at least two escorts on the same
+  slope. Apply the existing burst withdrawal on the approach only with
+  a fresh scan of the locked peer, another peer and a third contact.
+  Preserve the independent combat release and clearance checks.

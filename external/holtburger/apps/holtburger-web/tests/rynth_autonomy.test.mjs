@@ -604,6 +604,27 @@ test("a converging group or a mixed swarm can cut off an exhausted traveller's e
   assert.equal(saferHeading(c,from,swarm,[goal,away])[0],goal);
 });
 
+test("a journey screens a pair with escorts while keeping an isolated pair available",()=>{
+  const from={...pose,x:90,y:90}, goal={...from,kind:"scout",x:138,start:0,journey:"212,246"};
+  const away={...goal,x:42};
+  const run={challenge:true,target:30,remaining:375};
+  const c={now:4000,memory:{seen:{},prospects:{open:run}},goal,
+    stats:{level:31,vitals:{1:{current:154,max:154},3:{current:221,max:222}}},
+    research:{creatureLevels:{1758:30,1627:30,1756:15,2608:8,51:50}},
+    bot:{combat:{locked:0,underAttack:()=>false}},kitUses:22,health:{pressure:0,deficit:0}};
+  const rows=[1758,1627,1756,2608].map((wcid,i)=>({...from,kind:"creature",guid:11+i,wcid,x:120+i}));
+  const check=(live)=>saferHeading(c,from,live,[goal,away])[0];
+  assert.equal(check(rows).avoidLevel,30);
+  assert.equal(newThreat(c,from,rows),rows[0]);
+  assert.equal(check(rows.slice(0,2)),goal);
+  assert.equal(check([...rows.slice(0,3),rows[0]]),goal);
+  assert.equal(check([...rows.slice(0,3),{...rows[3],z:from.z+5}]),goal);
+  assert.equal(check([...rows.slice(0,2),{...rows[3],wcid:1758}]).avoidLevel,30);
+  assert.equal(check([...rows,{...rows[0],wcid:51,guid:22,x:156}]).avoidLevel,50);
+  run.remaining=110;
+  assert.equal(check(rows),goal);
+});
+
 test("a live camp of weaker creatures changes the heading before stamina is exhausted", () => {
   const hunt={...pose,kind:"hunt",x:96,distance:90}, away={...pose,kind:"scout",x:pose.x-48};
   const stamina={current:80,max:199};
