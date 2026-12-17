@@ -58,7 +58,7 @@ function buyers(g,choices,canTrial) {
     uncertain:rows.some(r=>!r.supported)};
 }
 
-// Loading geometry can postpone or veto a buyer walk. Charge its trial
+// Loading geometry can postpone or veto a walk. Charge its trial
 // only when the controller commits the corresponding choice.
 export function recordRoute(c,event) {
   if (event.applied && event.trial) c.memory.routeTrialUntil=c.now+reviewMs;
@@ -134,17 +134,22 @@ export function buyerEntrance(c,pose,goal,legs,replan) {
 
 // At the boundary between prospect squares compare short, ordinary
 // steps only. The live obstacle and threat filters still have final say.
-export function scoutOrder(c,pose,options) {
+export function scoutOrder(c,pose,options,emit) {
   const first=options[0],m=c.memory;
-  if (!c.routes || !fieldStep(first) || m.roaming?.departing || m.exploreUntil>c.now ||
-      m.prospects?.open || m.research?.pair || first.test || first.stallApproach) return options;
+  // Lab.rank attaches a forecast to every ordinary scout. Protect
+  // actual paired experiments and other arms, including a pending
+  // first leg whose pair has not yet been committed.
+  const ordinary=g=>fieldStep(g) && !g.stallApproach && !g.comparison &&
+    (!g.test || g.test.name==="scout" && !g.test.parked);
+  if (!c.routes || !ordinary(first) || m.roaming?.departing || m.exploreUntil>c.now ||
+      m.prospects?.open || m.research?.pair) return options;
   const choices=new Map();
   for (const step of options) {
-    if (!fieldStep(step) || step.test || step.stallApproach || step.score<first.score-36) break;
+    if (!ordinary(step) || step.score<first.score-36) break;
     const key=area(step);
     if (key && !choices.has(key)) choices.set(key,{key,plan:step,walkMs:200*step.distance});
   }
   if (choices.size<2) return options;
-  const selected=selectRoute(c,"scout",pose,[...choices.values()]);
+  const selected=selectRoute(c,"scout",pose,[...choices.values()],emit);
   return selected===first ? options : [selected,...options.filter(o=>o!==selected)];
 }

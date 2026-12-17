@@ -890,9 +890,13 @@ export function drive(c) {
     const blocked = exclusions();
     const directed = dungeon?.active ? dungeon.options(pose, live, rankedOptions,graph,blocked)
       : study && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose,live) : preferred;
+    // Both walks can still change after geometry, safety and stall
+    // checks. Commit a comparison only with the chosen first leg.
+    let routeChoice;
+    const deferRoute=(_,e)=>{routeChoice=e;};
     const approach=retry ? stallHeading(directed,pose,retry) :
       trading && survey && !withdrawing && !conserving && !live.some(p=>p.kind==="creature") ?
-        scoutOrder(c,pose,directed) : directed;
+        scoutOrder(c,pose,directed,deferRoute) : directed;
     const passing=survey && inputs.outgrown && !withdrawing && !conserving ?
       passCamp(c,pose,live,approach) : approach;
     const turned = adaptive && m.quests.earlyExit && !trip && !withdrawing && !conserving
@@ -900,11 +904,9 @@ export function drive(c) {
     const safe = survey && !dungeon?.active ? saferHeading(c,pose,live,turned) : turned;
     const handIn=study && !study.active && !lab.onMission && !conserving && !withdrawing &&
       trophyGoal(c,pose,items);
-    // Geometry can take several ticks to load. Record this comparison
-    // only when the selected walk actually starts.
-    let buyerChoice;
+    if (safe[0]!==approach[0]) routeChoice=undefined;
     const options=trading && !withdrawing && !conserving && !handIn && !retry && counters ?
-      buyerOrder(c,pose,safe,room,(_,e)=>{buyerChoice=e;}) : safe;
+      buyerOrder(c,pose,safe,room,deferRoute) : safe;
     if ((withdrawing || conserving) && rest.settle(pose,options[0])) return;
     for (const g of handIn ? [handIn,...options] : options) {
       let legs = plan(pose, g, blocked);
@@ -916,7 +918,7 @@ export function drive(c) {
           g===safe[0] && g.kind==="shop" && !isEnvCellId(pose.objCellId) && isEnvCellId(g.objCellId))
         legs=buyerEntrance(c,pose,g,legs,alt=>plan(pose,alt,blocked));
       if (g.magicShop && !tryShopStairs(m,g,legs)) continue;
-      if (buyerChoice && g===options[0]) recordRoute(c,buyerChoice);
+      if (routeChoice && !handIn && g===options[0]) recordRoute(c,routeChoice);
       if (g.kind === "shop" && g.restock && study?.active) study.finish("resupply");
       if (g.stallApproach && g.stallApproach===m.resupply?.key) m.resupply.walkAt ??= c.now;
       if (g.kind !== "scout") m.exploreUntil = 0;

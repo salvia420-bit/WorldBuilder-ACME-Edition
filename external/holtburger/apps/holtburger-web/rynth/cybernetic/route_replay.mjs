@@ -11,6 +11,11 @@ function dungeons(db) {
   return byName;
 }
 
+function scoutArea(key) {
+  const m=/^scout::(\d+),(\d+)$/.exec(key);
+  return m && "field:"+Math.floor(+m[1]/6)+","+Math.floor(+m[2]/6);
+}
+
 function legacyChoices(e,sites) {
   if (!e.alternatives?.length || e.protected || !e.ready?.level) return;
   if (e.type==="dungeon-plan") {
@@ -24,10 +29,7 @@ function legacyChoices(e,sites) {
   // A 24 m scout tile can be joined to a 144 m prospect. Never propose
   // trading a combat, shop or quest action for such a walk.
   if (e.type==="decision" && e.actual.startsWith("scout::")) {
-    const keys=[e.actual,...e.alternatives].map(key=>{
-      const m=/^scout::(\d+),(\d+)$/.exec(key);
-      return m && "field:"+Math.floor(+m[1]/6)+","+Math.floor(+m[2]/6);
-    });
+    const keys=[e.actual,...e.alternatives].map(scoutArea);
     if (!keys[0]) return;
     const unique=new Set(keys.filter(Boolean));
     if (unique.size>1) return [...unique].map(key=>({key}));
@@ -90,7 +92,7 @@ export function replayRoutes(root,names,db,{start,end,warmup=12*3600000}={}) {
   }});
   const journals=feed.refresh(Math.max(0,start-warmup),end);
 
-  // Labels are attached only AFTER the forward pass. For a legacy scout
+  // Labels are attached only AFTER the forward pass. For a scout
   // we know the outcome of that walk but not the yield of an entire hunt.
   for (const r of reviews) {
     r.disagreement=r.suggested!==r.baseline || r.suggestedVia!==r.baselineVia;
@@ -101,6 +103,11 @@ export function replayRoutes(root,names,db,{start,end,warmup=12*3600000}={}) {
     if (t && !t.partial && t.ms>0 && selected)
       selected.observed={trip:t.id,near:t.near,ms:t.ms,deaths:t.deaths,exhausted:t.exhausted,overload:t.overload};
     if (r.scope==="buyer") buyerOutcome(j,r,selected);
+    if (r.scope==="scout" && selected) {
+      const walk=j.attempts.find(a=>a.session===r.session && a.start===r.at && a.seq>=r.seq &&
+        a.action==="walk" && scoutArea(a.target)===r.actual);
+      if (typeof walk?.ok==="boolean") selected.observed={walk:walk.result,ms:walk.ms};
+    }
   }
   return {journals,reviews};
 }

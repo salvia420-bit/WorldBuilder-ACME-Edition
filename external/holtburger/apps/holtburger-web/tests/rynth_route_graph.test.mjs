@@ -369,7 +369,7 @@ test("pool time once including failures, never count a pending trip or add timed
   assert.equal(assess().estimatedMs,230000);
 });
 
-import { buyerEntrance, buyerOrder, recordRoute, selectRoute } from "../rynth/cybernetic/route_policy.js";
+import { buyerEntrance, buyerOrder, recordRoute, scoutOrder, selectRoute } from "../rynth/cybernetic/route_policy.js";
 import { shopSide } from "../rynth/cybernetic/route_graph.js";
 const home={objCellId:0x01010003,x:35,y:30,z:0};
 function planner() {
@@ -414,6 +414,38 @@ test("shadow, bounded trials, live changes and stale evidence preserve the exist
   assert.equal(run(),"A");
   c.now=g.at+=reviewMs;
   assert.equal(run(),"B");
+});
+
+test("ordinary lab forecasts allow scouting comparisons without displacing a paired trial",()=>{
+  const {c,g,rows}=planner();
+  const pose={...home,x:90,y:90};
+  const a={...pose,kind:"scout",x:56,y:56,score:80,distance:48,test:{name:"scout",ctx:"field/dry"}};
+  const b={...a,x:124,y:124,score:70};
+  g.trips[area(a)]=g.trips[base.key];
+  g.trips[area(b)]=g.trips[alt.key];
+  const opts=[a,b];
+  assert.equal(scoutOrder(c,pose,opts),opts);
+  assert.equal(rows.at(-1).suggested,area(b));
+  assert.equal(rows.at(-1).actual,area(a));
+  c.routeMode="scout";
+  for (const override of [{comparison:{phase:1}},{test:{name:"depart"}},{test:{name:"scout",parked:true}},
+      {stallApproach:true},{retreat:true},{journey:"x"},{quest:"first"},{score:10}]) {
+    const steps=[a,{...b,...override}];
+    assert.equal(scoutOrder(c,pose,steps),steps);
+  }
+  c.memory.research={pair:{id:1}};
+  assert.equal(scoutOrder(c,pose,opts),opts);
+  delete c.memory.research;
+  g.trips[area(b)]=[];
+  let event;
+  const selected=scoutOrder(c,pose,opts,(_,e)=>{event=e;});
+  assert.equal(selected[0],b);
+  assert.equal(rows.length,1);
+  assert.equal(c.memory.routeTrialUntil,undefined);
+  recordRoute(c,event);
+  assert.equal(rows.at(-1).actual,area(b));
+  assert.equal(c.memory.routeTrialUntil,c.now+reviewMs);
+  assert.equal(scoutOrder(c,pose,opts),opts);
 });
 
 test("the same vendor type at a different counter can accept the unsold armor",()=>{
@@ -693,6 +725,26 @@ test("one departure owns its sale, even after loading twice or transferring town
   // 410 ms to verified contact, before the sale itself.
   assert.deepEqual(rows[2].options[1].observed,{reached:true,ms:410,sold:1,elixirs:3});
   assert.equal(rows[2].options[0].observed,undefined);
+});
+
+test("a scout comparison owns the chosen walk outcome and never claims a hunt",t=>{
+  const {db,root,send}=journalFixture(t);
+  const choice={scope:"scout",mode:"shadow",actual:base.key,suggested:alt.key,baseline:base.key,
+    options:[base,alt]};
+  const key="scout::15,13";
+  send(100,"route-choice",choice);
+  send(100,"decision",{key,kind:"scout",distance:48});
+  send(250,"outcome",{key,outcome:"blocked"});
+  send(260,"combat-yield",{wcid:11,level:25,gain:400});
+  send(300,"route-choice",choice);
+  send(300,"decision",{key,kind:"scout",distance:48});
+  send(350,"disconnect");
+  const run=ms=>replayRoutes(root,["solo"],db,{start:1000000,end:1000000+ms}).reviews;
+  assert.equal(run(210)[0].options[0].observed,undefined);
+  const [attempt,partial]=run(400);
+  assert.deepEqual(attempt.options[0].observed,{walk:"blocked",ms:150});
+  assert.equal(attempt.options[1].observed,undefined);
+  assert.equal(partial.options[0].observed,undefined);
 });
 
 test("replay labels only the chosen connection, after the trip resolves",t=>{

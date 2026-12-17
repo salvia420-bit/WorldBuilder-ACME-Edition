@@ -412,6 +412,7 @@ function choices(){
   detail("Eligible alternatives and exclusions",table(["UTC","Pilot","Destination","Via","Resolved / attempted","Successes","Pilots","Near/min","Est. s","Offers","Evidence or exclusion","Prior trips omitted","Observed outcome"],
   [...items].reverse().flatMap(r=>r.alternatives.map(a=>tr([stamp(r.time),tag(r.pilot),esc(a.name),esc(a.via),num(a.resolved)+" / "+num(a.attempts),num(a.successes),num(a.pilots),
    num(a.rate,3),num(a.estimatedMs/1000),num(a.offers),esc(basis(a)),esc(prior(a)),a.observed?a.observed.near!=null?a.observed.near+" near in "+num(a.observed.ms/60000,1)+" min":
+   a.observed.walk?"Walk · "+esc(a.observed.walk)+" · "+num(a.observed.ms/1000,1)+" s":
    a.observed.reached==null?"Pending":(a.observed.reached?"Reached · "+num(a.observed.sold)+" sold · "+num(a.observed.elixirs)+" elixirs":"Failed")+
    " · "+num(a.observed.ms/1000,1)+" s":"Unknown"]))))):none("No choices in this group.");
  put("diff",explain(c.exceptions));
