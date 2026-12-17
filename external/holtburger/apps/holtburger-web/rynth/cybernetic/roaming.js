@@ -4,7 +4,7 @@ import { isEnvCellId, worldX, worldY } from "../nav_frame.js";
 import { distance } from "./trail.js";
 import { healer } from "./economy.js";
 import { crossesWall } from "./terrain.js";
-import { trialContact } from "./prospect.js";
+import { avoidLoss, trialContact } from "./prospect.js";
 import { awareness } from "./awareness.js";
 
 const point = p => [worldX(p.objCellId, p.x), worldY(p.objCellId, p.y)];
@@ -628,6 +628,12 @@ function fieldLegs(options, m, pose) {
       } else if (crosses(here,point(g),danger,48)) return "withdrawal";
     }
     if (g.kind === "hunt" && g.distance > 192) return "long-hunt";
+    // Journey steering checks the last loss along the approach. A
+    // remembered short hunt after arrival can cross the very same
+    // group. Keep the live sightings and all walkable escape headings.
+    if (g.kind==="hunt" && !m.assignment && !m.prospects?.open &&
+        m.prospects?.losses?.some(p=>p.here && avoidLoss(p,m.elapsed) &&
+          crosses(here,point(g),p.here))) return "recent-loss";
     if (scout(g) && !g.journey && recent.some(p => separation(p.xy,point(g)) < 24)) return "backtrack";
     if (cleared?.until > m.elapsed && g.kind !== "retrace" && crosses(here, point(g), cleared.center))
       return "recent-loop";

@@ -2446,6 +2446,35 @@ test("withdrawal only retires an XP trail starting near the group being left", (
   }
 });
 
+test("a remembered hunt after a journey still checks personal losses along the whole approach",()=>{
+  const {memory:m}=fixture();
+  m.elapsed=7200000;
+  const loss={here:[worldX(pose.objCellId,pose.x),worldY(pose.objCellId,pose.y)],at:m.elapsed-1150000};
+  m.prospects={losses:[loss]};
+  const from={...pose,x:pose.x+39,y:pose.y+120};
+  const goal={...pose,kind:"hunt",x:pose.x-55,y:pose.y-30,distance:177};
+  const away={...from,kind:"scout",x:from.x+48,distance:48};
+  observeRoaming(m,from,true,()=>{});
+  const pick=g=>roamOptions([g,away],m,from)[0];
+  assert.equal(pick(goal).diverted,"recent-loss");
+  assert.equal(roamOptions([goal],m,from)[0],goal);
+  for(const change of [{guid:12},{quest:"required"},{kind:"scout"},{kind:"shop"},
+    {x:from.x+50,y:from.y+20},{distance:10}]) {
+    const g={...goal,...change};
+    assert.equal(pick(g),g);
+  }
+  m.assignment={};
+  assert.equal(pick(goal),goal);
+  delete m.assignment;
+  m.prospects.open={challenge:true};
+  assert.equal(pick(goal),goal);
+  delete m.prospects.open;
+  m.elapsed=loss.at+1800000;
+  assert.equal(pick(goal),goal);
+  loss.until=m.elapsed+500;
+  assert.equal(pick(goal).diverted,"recent-loss");
+});
+
 test("a long retreat protects the origin for five minutes after release, including bent retraces", () => {
   const { c, memory: m } = fixture();
   c.bot = { combat: {} };

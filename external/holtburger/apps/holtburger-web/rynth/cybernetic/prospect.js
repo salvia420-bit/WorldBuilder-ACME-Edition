@@ -26,7 +26,7 @@ function matchRetreat(row,losses) {
     p.here && gap(p.here,row.center)<=360);
   if (loss) loss.until=Math.max(loss.until||0,row.until);
 }
-const avoidLoss=(p,now)=>p.at<=now && (now-p.at<reviewApproach || p.until>now);
+export const avoidLoss=(p,now)=>p.at<=now && (now-p.at<reviewApproach || p.until>now);
 
 // One chasing creature can appear on many successive tiles. Retain a
 // single first sighting for destination selection. Keep object IDs out

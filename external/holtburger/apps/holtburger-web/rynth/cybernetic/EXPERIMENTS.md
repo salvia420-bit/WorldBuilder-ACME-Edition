@@ -2123,3 +2123,17 @@ vendor at the same price. Recheck the terms and pack on arrival.
 The 12:25 replay with only health raised from 88 to 102 chose
 Sanamar via the gate 86 m from the stone. That is a routing
 decision, with no simulated purchase or XP.
+
+### A short hunt can cross the last loss
+
+At 12:24:52 the level 32 traveller chose a remembered level 20
+Elaniwood Golem 177 m away, after its field comparison had ended.
+The straight segment to the reported tile passed within about
+22 m of its 12:05:34 loss. A later avoidance scout ended 14 m
+from the loss. Another voluntary level 50 acquisition followed,
+and the traveller died at 12:25:51 about 18 m from the first spot.
+
+Apply the journey's existing 96 m margin and loss expiry to
+remembered hunt approaches between trips. Use the actual goal
+position. Keep live contacts, assigned tasks and all scout choices.
+If no local scout is available, preserve the original ranking.
