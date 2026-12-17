@@ -7,7 +7,7 @@ import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {magicInventory,magicMarket,magicNeeds,magicOrder,tryShopStairs} from "../rynth/cybernetic/magic_shop.js";
 import {missingAura,weaponMagic} from "../rynth/cybernetic/weapon_magic.js";
 import {localPreparation} from "../rynth/cybernetic/resupply.js";
-import {focusTrip} from "../rynth/cybernetic/dungeons.js";
+import {focusTrip,scrollRest} from "../rynth/cybernetic/dungeons.js";
 import {starterSkills} from "../rynth/cybernetic/character.js";
 import {computeSkillBudget} from "../plugins/character-creation.js";
 import {RynthWebHost,observeLoginSkills} from "../rynth/webhost.js";
@@ -476,6 +476,25 @@ test("a focus without spells can use a proven tier-one apprentice in a different
   assert.equal(trip().plan.focusSeller,key);
   assert.equal(trip().plan.scroll,1588);
   assert.equal(trip().plan.price,50);
+  const stamina=c.stats.vitals[3], before=stamina.current;
+  const forecast=(live=[],admits=()=>true)=>scrollRest(c,pose,items,live,admits,pack);
+  assert.equal(forecast(),undefined);
+  stamina.current=65;
+  assert.equal(trip(),undefined);
+  assert.deepEqual(forecast(),{lb:7,name:town.name,reserve:85,scroll:1588,
+    metres:Math.hypot(seller.x-landing.x,seller.y-landing.y)});
+  assert.equal(stamina.current,65);
+  assert.equal(forecast([{...pose,kind:"creature"}]),undefined);
+  assert.equal(forecast([],()=>false),undefined);
+  for(const [obj,k,v] of [[c.life.conversion,"training",1],[c.magic,"tapers",0],
+    [c.magic.auras[0],"spell",35],[m,"auraAt",c.now],[m,"pending",{}],[money,"stackSize",100],
+    [seen,"samples",0],[stamina,"current",1],[c.stats.vitals[1],"current",70]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(forecast(),undefined,k);
+    if(old===undefined) delete obj[k];
+    else obj[k]=old;
+  }
+  stamina.current=before;
   const pumpkin={...pose,wcid:32205,x:pose.x+85,level:42,kind:"creature",via:"generator"};
   const rule={month:new Date().getUTCMonth()+1,refs:["acc"]};
   c.research.creatureLevels={32205:42};

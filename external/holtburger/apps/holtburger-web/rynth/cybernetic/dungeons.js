@@ -620,6 +620,25 @@ export function focusTrip(c,pose,items,live,admits,pack) {
   return counterTrip(c,pose,items,live,admits,pack,false);
 }
 
+// A hunter with a focus and no usable weapon spell can qualify for
+// another dungeon at half stamina, before the first scroll trip is
+// possible. Forecast stamina alone. Rebuild the entire route after
+// the break, including the price, skill sheet and departure scan.
+export function scrollRest(c,pose,items,live,admits,pack) {
+  const {memory:m,magic,stats,health}=c,st=stats.vitals[3];
+  if (m.auraAt!=null || !magic?.focus || !magic.auras?.length ||
+      magic.auras.some(a=>a.spell) || !c.research.trade ||
+      !(st?.max>0 && st.current>=.15*st.max && st.current<.7*st.max) ||
+      !Array.isArray(live) || productiveGroup(c,pose,live)) return;
+  const calm=!health?.vitae && health?.pressure<=.4 && health.deficit<=3;
+  const reserve=Math.ceil(st.max*(calm ? .65:.7));
+  if (st.current>=reserve) return;
+  const rested={...c,stats:{...stats,vitals:{...stats.vitals,3:{...st,current:reserve}}}};
+  const trip=focusTrip(rested,pose,items,live,admits,pack);
+  if (trip?.plan?.scroll) return {lb:trip.lb,name:trip.plan.viaTown,reserve,
+    scroll:trip.plan.scroll,metres:trip.plan.metres};
+}
+
 export function counterTrip(c,pose,items,live,admits,pack,selling) {
   const {memory:m,stats,health,now,bot,research:r}=c;
   const history=m.dungeons,network=r.dungeons.network,hp=stats.vitals[1],st=stats.vitals[3];
@@ -1287,7 +1306,9 @@ export function dungeonStudy(c,field) {
         c.now - (m.metrics.exitMs || 0) < 120000) return;
     check = c.now + 15000;
     const { options:eligible, transfer:route, ...assessment } = assessSites(c,pose,items,false,false,live,supplyOnly);
-    if (supplyOnly && !route) return;
+    const shop=field && !field.active && !route && !assessment.delivery && !eligible[0]?.trophy &&
+      scrollRest(c,pose,items,live,admission(c),c.pack());
+    if (supplyOnly && !route && !shop) return;
     // Allow one ordinary decision before a new hunt. A blocked route
     // cannot hold the next review or interrupt a supply or trophy trip.
     if (field && !field.active && !supplyOnly && !route?.plan?.supplier && !route?.plan?.offers &&
@@ -1371,7 +1392,8 @@ export function dungeonStudy(c,field) {
       phase(run.direct ? "linked" : run.home ? "home" : run.town ? "approach":"prepare","selected");
       return true;
     }
-    if (select(options,baseline,hurdle)) return true;
+    if (!shop && select(options,baseline,hurdle)) return true;
+    const fallback=()=>shop ? select(options,baseline,hurdle) : undefined;
     // A field break ends at 20% but even an easy trip needs at least
     // 40%. Ask which sites would pass *all other checks* after a rest.
     // This is only a reason to recover. Reconsider from scratch before
@@ -1379,9 +1401,9 @@ export function dungeonStudy(c,field) {
     const rule = c.research.vitals?.rest, hp = c.stats.vitals[1], st = c.stats.vitals[3];
     if (!rule || state.prepareAfter > c.now || m.fatigueAfter > c.now ||
         hp.current < .85 * hp.max || !(c.health?.pressure <= .55) ||
-        !low) return;
-    const chance = opportunity();
-    if (!chance || chance.score < hurdle + .05 || !(chance.reserve > st?.current)) return;
+        !low && !shop) return fallback();
+    const chance = shop || opportunity();
+    if (!chance || !shop && chance.score < hurdle + .05 || !(chance.reserve > st?.current)) return fallback();
     const target = Math.min(st.max,chance.reserve + Math.ceil(st.max * .03));
     // A small stamina bar can make the same recovery cost look much
     // larger in percentage terms. Credit this character's own measured
@@ -1400,13 +1422,13 @@ export function dungeonStudy(c,field) {
       ? Math.floor(Math.min(st.max*.65,4*fast.rate+normal.rate)) : 0;
     const budget = Math.max(Math.min(72,Math.ceil(st.max * .38)),Math.min(90,Math.floor(measured*5)),extended);
     if (!(target - st.current <= budget) || m.cooldown["recover::stamina"] > c.now + 10000 &&
-        !(m.lastBreak?.at >= c.now - 30000)) return;
+        !(m.lastBreak?.at >= c.now - 30000)) return fallback();
     if (field?.active) field.finish("upgrade");
     state.prepareAfter = c.now + 720000;
     state.preparation = { start:c.now, xp:m.lastXp, baseline, until:c.now + 170000, surface:chance.surface };
     m.fatigue = { start:c.now, before:st.current, target, dungeon:chance.lb, surface:chance.surface };
-    emit(chance.surface ? "journey-prepare" : chance.target ? "field-transit-rest":"dungeon-rest",
-      { lb:chance.lb, name:chance.name, metres:chance.metres,
+    emit(shop ? "shop-rest" : chance.surface ? "journey-prepare" : chance.target ? "field-transit-rest":"dungeon-rest",
+      { lb:chance.lb, name:chance.name, metres:chance.metres, scroll:chance.scroll,
       fieldTarget:chance.target, stamina:st.current, target, minimum:chance.reserve,
       max:st.max, budget, measured, score:chance.score, hurdle, projectedHp:chance.projectedHp,
       refs:chance.projectedHp ? [...rule.refs,...c.research.vitals.healthRest.refs] : rule.refs });
