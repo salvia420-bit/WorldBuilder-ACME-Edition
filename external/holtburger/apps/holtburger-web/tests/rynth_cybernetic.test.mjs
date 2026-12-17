@@ -13,6 +13,7 @@ import { trace, replayTrail } from "../rynth/cybernetic/trail.js";
 import { productiveAreas, replayGrounds, visit } from "../rynth/cybernetic/grounds.js";
 import { RynthLootLoop } from "../rynth/loot_loop.js";
 import { createGrindBot } from "../rynth/bot.js";
+import { RynthWebHost } from "../rynth/webhost.js";
 import { progressHistory, trialEvidence, formatTrials } from "../rynth/cybernetic/evidence.mjs";
 import { browserOptions, openViewer } from "../rynth/cybernetic/watch.mjs";
 import { assignment, newExperience, observer, prioritize } from "../rynth/cybernetic/learning.js";
@@ -1724,6 +1725,26 @@ test("a turn-in requires removal and evidence of reward, doors require physics c
   assert.equal(confirmed(p, paid), true);
   for (const state of [65560, 65564])
     assert.equal(confirmed({ kind: "door" }, { host: { TryGetObjectState: () => state } }), state === 65564);
+});
+
+test("campaign reconnect installs its range before the heartbeat and before the first sheet",async t=>{
+  const memory=freshMemory(5);
+  memory.quests.earlyExit=true;
+  memory.level=29;
+  let listeners;
+  t.mock.method(RynthWebHost.prototype,"start",function(){ listeners=this._onTick.length; });
+  const bot=await createGrindBot({},{controller:"cybernetic",vt:false,campaign:{memory,
+    research:{grounds:[],creatureLevels:{29298:8}}}});
+  t.after(()=>bot.stop());
+  bot.host.snap={pose:{...pose,objCellId:0x2de00006}};
+  assert.equal(bot.cybernetic.stats,undefined);
+  assert.equal(bot.combat._perimeterM(),2.5);
+  assert.equal(bot.combat.acquireRangeFn(1),1);
+  bot.combat.underAttack=()=>true;
+  assert.equal(bot.combat.acquireRangeFn(40),12);
+  bot.host.snap.pose=pose;
+  assert.equal(bot.combat.acquireRangeFn(40),3.5);
+  assert.equal(listeners,bot.host._onTick.length);
 });
 
 test("cybernetic mode wins over AI configuration and persisted credentials", async t => {

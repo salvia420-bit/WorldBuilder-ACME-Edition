@@ -2088,3 +2088,20 @@ allow up to eight seconds from the preceding gain at that same
 spot. Require two prior lying trials averaging at least five HP
 per interval. A dry interval cannot renew the extension. Keep
 the existing scan, health ceiling, movement and attack checks.
+
+### First scan of a resumed campaign
+
+From the start of the four journals' observation period through
+12:21 UTC all twelve outdoor locks beyond 25 m had exactly the
+same campaign time as session start. Eleven had a known ACC
+level, either four or eight. Clean-adaptive acquired a level eight
+creature 39.6 m away at level 29 at 12:17:30. That lock cleared
+by the first sample. Count it as an acquisition only.
+
+The heartbeat could start before installation. Even with the
+controller attached the kernel runs before the first campaign
+sheet. An exception on the missing level restored the 40 m default
+in a real combat-loop fixture. Keep listener order, start the
+campaign heartbeat after installation and limit voluntary pulls
+to 2.5 m until the first sheet. Attacks retain the field or
+indoor perimeter. The same fixture now reports 2.5 m.

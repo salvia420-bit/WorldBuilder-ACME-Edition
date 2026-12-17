@@ -583,7 +583,9 @@ export async function createGrindBot(sessionHandle, config = {}) {
           },
         });
 
-  host.start(config.hz ?? 10);
+  // Keep the kernel's listener ahead of VT post-tick, but don't run a
+  // campaign scan with the default perimeter while its layers load.
+  if (!feedback) host.start(config.hz ?? 10);
   // config.kernel === false: no grind loops at all (combat/loot/buff/vitals
   // stay idle — explorer persona / pure-travel sessions). goto/followRoute
   // key their kernel restore off wasRunning, so it STAYS off across routes.
@@ -887,6 +889,7 @@ export async function createGrindBot(sessionHandle, config = {}) {
   if (feedback) {
     try {
       bot.cybernetic = feedback.installController(bot, config.campaign);
+      host.start(config.hz ?? 10);
     } catch (e) {
       bot.stop();
       throw e;

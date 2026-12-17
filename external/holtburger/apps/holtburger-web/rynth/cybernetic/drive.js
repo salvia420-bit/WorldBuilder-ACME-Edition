@@ -358,6 +358,13 @@ export function drive(c) {
     if (trip && m.trip.phase === "outside" && c.now - m.trip.at < 90000) return Math.min(normal, 4);
     if (adaptive && m.quests.earlyExit && !trip) {
       if (withdrawing && withdrawal.clearing()) return 0;
+      // The kernel observes the first snapshot before the campaign has
+      // read the sheet. A missing level here used to throw inside the
+      // encounter review and silently restore the 40 m default.
+      if (study && !c.stats) {
+        const initial=fieldRange(normal,h.snap?.pose,c.goal,m.roaming,withdrawing);
+        return !combat.locked && combat.underAttack?.()===false ? Math.min(initial,2.5) : initial;
+      }
       if (lab && !dungeon?.active && clearingDanger(c,h.snap?.pose,live)) return 0;
       // An expired fatigue timer gives control back to the planner. A
       // fresh 12 m pull during that cooldown can spend the last stamina
