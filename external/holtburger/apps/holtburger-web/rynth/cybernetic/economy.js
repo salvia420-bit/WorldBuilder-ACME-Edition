@@ -218,6 +218,11 @@ function stocking(m,items,key,uses,room,burden) {
       burden>0 && burden<=98 && room?.freeItemSlots>=5 &&
       Number.isInteger(uses) && count(items,273)>=100+site.kitPaid)) return false;
   const held=items.filter(healingKit);
+  // Leave the four missing tier I reagents, a change slot and the
+  // caster swap available. Two spare slots also cover a scroll and
+  // a stamina bottle. Optional stock must not crowd out the first cast.
+  if (m.meleeBuild && m.magicPack && m.auraAt==null &&
+      (room.freeItemSlots<=8 || held.length>=4)) return false;
   return held.length===site.handyCount && held.length<kitTarget &&
     uses>=held.length && uses<=20*held.length &&
     held.every(i=>i.wcid===628 && i.name==="Handy Healing Kit" && i.stackSize===1);

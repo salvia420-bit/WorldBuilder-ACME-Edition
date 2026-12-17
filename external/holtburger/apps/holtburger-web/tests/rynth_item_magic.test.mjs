@@ -379,6 +379,28 @@ function traditional() {
   return f;
 }
 
+test("make room for a first formula after two real packs filled, preserving the focus slot",()=>{
+  const {items,room,m,order,vendor}=traditional();
+  m.magicPack=true;
+  const bag={wcid:136,name:"Pack",itemType:512,stackSize:1};
+  vendor.items.push({...bag,itemGuid:45,value:65});
+  for(const guid of [222,223]) items.push({...bag,guid});
+  room.packs=[222,223].map(guid=>({guid,cap:24,free:1}));
+  room.main.free=2;
+  room.freeItemSlots=4;
+  room.containers.free=2;
+  assert.equal(order()?.wcid,136);
+  for(const [obj,key,value] of [[m,"auraAt",100],[room.containers,"free",1],[room,"freeItemSlots",7],
+      [room.packs[0],"guid",225],[room.packs[0],"free",4]]) {
+    const old=obj[key];obj[key]=value;
+    assert.notEqual(order()?.wcid,136,key);
+    obj[key]=old;
+  }
+  items.push({...bag,guid:224});
+  room.packs.push({guid:224,cap:24,free:0});
+  assert.notEqual(order()?.wcid,136);
+});
+
 test("a known aura without a focus uses exact traditional ingredients at a live archmage",async()=>{
   const {c,items,order,room,vendor,m,sheet,pose,main,casts,buffs,registry,events}=traditional();
   const choose=()=>missingAura(c,items,[])?.id;

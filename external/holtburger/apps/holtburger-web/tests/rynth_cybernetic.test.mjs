@@ -3080,6 +3080,11 @@ test("stocking up to twelve Handy kits requires consecutive receipts, space and 
   assert.equal(order().reserveKit,true);
   assert.equal(order().before,2);
   assert.equal(order(40,false),null);
+  const unbuffed={...memory,meleeBuild:true,magicPack:true};
+  for (const freeItemSlots of [5,8,9]) {
+    assert.equal(reserveKit(unbuffed,items,key,40,{...room,freeItemSlots},c.burden),freeItemSlots>8);
+    assert.ok(reserveKit({...unbuffed,auraAt:2300},items,key,40,{...room,freeItemSlots},c.burden));
+  }
   for(const change of [{live:[],atlas:[vendor]},{live:[{...vendor,guid:undefined}]},
       {pose:{...c.pose,x:92}},{autonomous:false},{kitUses:undefined},{kitUses:41},{kitUses:1},
       {room:{...room,main:{free:2}}},{room:{...room,freeItemSlots:4}},{burden:99},{burden:149},{burden:undefined}])

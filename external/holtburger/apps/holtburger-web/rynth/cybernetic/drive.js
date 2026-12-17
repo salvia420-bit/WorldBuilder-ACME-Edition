@@ -436,7 +436,8 @@ export function drive(c) {
     if (!bot.loot) return;
     bot.loot.reserveSlots = m.quests.earlyExit || !isEnvCellId(pose.objCellId) ? reserveSlots : 0;
     if (study && m.magicPack && c.magic?.caster && c.kitUses>=6 && m.quests.earlyExit &&
-        (!c.magic.focus || !c.magic.tapers || !c.magic.lead)) bot.loot.reserveSlots=5;
+        (!c.magic.focus || !c.magic.tapers || !c.magic.lead))
+      bot.loot.reserveSlots=!c.magic.focus && m.auraAt==null ? 8:5;
     bot.loot.trophy=study && trophyLoot(c,pose,items) || null;
     if (bot.loot.trophy) bot.loot.reserveSlots=2;
     const dt = c.now - lastLook;

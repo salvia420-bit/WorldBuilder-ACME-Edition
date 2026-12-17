@@ -119,13 +119,17 @@ export function magicNeeds(c,items,room) {
   const note=!s.focus && bag>=1 && room.main.free>=3 && room.freeItemSlots>=3 &&
     c.kitUses>=6 && coins-reserve<25000 && focusNote(c,items);
   if (coins-reserve<1 && !note) return;
-  // The previous purchase flag survives relog. Only a single real,
-  // nearly full Pack with a matching capacity reading justifies a
-  // second one. Keep the Artifice container slot and a cash reserve.
+  // The purchase flag survives relog. Require a matching capacity
+  // reading for every existing Pack. The last expansion is only for
+  // a complete known recipe that still cannot fit before a first cast.
   const owned=items.filter(i=>i.wcid===pack.wcid);
-  const expand=m.magicPack && owned.length===1 && matches(owned[0],pack) &&
-    owned[0].guid && room.packs?.some(p=>p.guid===owned[0].guid && p.cap>0 && p.free<=2) &&
-    room.packs.length<=2 && Number.isInteger(bag) && coins-reserve>=200;
+  const formulaRoom=owned.length===2 && !s.focus && m.auraAt==null && c.kitUses>=6 &&
+    recipes(c).some(p=>p.formula.filter(r=>!count(items,r.wcid)).length+2>room.freeItemSlots);
+  const expand=m.magicPack && (owned.length===1 || formulaRoom) &&
+    new Set(owned.map(i=>i.guid)).size===owned.length &&
+    owned.every(i=>matches(i,pack) && i.guid && room.packs?.some(p=>
+      p.guid===i.guid && p.cap>0 && p.free>=0 && p.free<=2)) &&
+    room.packs.length<=owned.length+1 && Number.isInteger(bag) && coins-reserve>=200;
   if (bag>=(s.focus ? 1 : 2) && room.freeItemSlots<7 &&
       !room.packs?.some(p=>p.free>=6) && (!m.magicPack || expand) && coins-reserve>=65) wanted.push(pack);
   if (!s.focus && bag>=1 && (coins-reserve>=500 || note)) wanted.push(focus);
