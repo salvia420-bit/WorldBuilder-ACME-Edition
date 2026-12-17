@@ -2,7 +2,7 @@
 // beside the next source of supplies. Inspect one accessible corpse
 // after a kill. Eligibility, ownership and pickup stay in the VT loop.
 import { isEnvCellId, worldXY } from "../nav_frame.js";
-import { count, healingKit, lowKit, outOfKits, reserveSlots, kitLimit, marketRoute, retrySupplier, surplus } from "./economy.js";
+import { count, healer, healingKit, lowKit, outOfKits, reserveSlots, kitLimit, marketRoute, retrySupplier, surplus } from "./economy.js";
 import { staminaFraction } from "./provision.js";
 import { approachHazards, crossesHazard, encounterReview, hazardDistance } from "./prospect.js";
 import { distance } from "./trail.js";
@@ -90,19 +90,23 @@ export function localAlternative(c,pose,p,coins) {
   const quote=site?.quote;
   if (quote?.at<=now && now-quote.at<3600000 && !(quote.kitCost>0 && quote.kitCost<=coins-50))
     return false;
-  if (d<=5 || p.guid && d<=60) return true;
+  // Holtburg's 12 nearby scroll counters, wedding planner and barkeeper
+  // used to prevent travel to a paid healer. Keep a counter already in
+  // reach and honour fresh positive evidence regardless of the title.
+  if (d<=5) return true;
+  const reports=(c.research?.evidence || []).filter(e=>e.wcid===p.wcid && e.name===p.name);
+  const stocked=quote?.kitCost>0 || c.research?.supplies?.includes(p.name) ||
+    reports.some(e=>e.predicate==="stockedKits" && e.value===true ||
+      e.predicate==="soldKitAt" || e.predicate==="soldKitInside");
+  if (!stocked && !p.kitLead && !healer(p) && !/shopkeep|merchant|provisioner/i.test(p.name)) return false;
+  if (p.guid && d<=60) return true;
   if (site?.blocked) return false;
   if (site?.bought<=now && now-site.bought<21600000 &&
       quote?.kitCost>0 && quote.kitCost<=coins-50) return true;
   // A placed shopkeeper repeatedly showed full inventories without
   // a kit. Don't let that map pin veto a personally paid supplier.
   // Keep nearby counters and any contradictory stock evidence.
-  if (!(quote?.kitCost>0 || c.research?.supplies?.includes(p.name))) {
-    const reports=(c.research?.evidence || []).filter(e=>e.wcid===p.wcid && e.name===p.name);
-    if (reports.some(e=>e.predicate==="stockedKits" && e.value===false && e.samples>=2) &&
-        !reports.some(e=>e.predicate==="stockedKits" && e.value===true ||
-          e.predicate==="soldKitAt" || e.predicate==="soldKitInside")) return false;
-  }
+  if (!stocked && reports.some(e=>e.predicate==="stockedKits" && e.value===false && e.samples>=2)) return false;
   return d<=180 && (p.guid || p.via!=="generator");
 }
 

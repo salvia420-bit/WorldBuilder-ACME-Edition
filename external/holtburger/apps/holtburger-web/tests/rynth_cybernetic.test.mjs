@@ -3825,6 +3825,18 @@ test("heavy loot pauses new searches until burden recovers and shifts XP to Stre
   ctx.detach();
 });
 
+test("Holtburg vendors without a plausible kit offer do not pin a traveller with one charge",()=>{
+  const pose={objCellId:0x45db0001,x:7,y:80,z:30};
+  const vendor={...pose,x:48,wcid:20217,name:"Apprentice Scrivener of Life Magic",kind:"vendor",via:"placed",guid:8};
+  const c={memory:freshMemory(1),research:{evidence:[]},now:900000};
+  assert.equal(localAlternative(c,pose,vendor,100),false);
+  assert.equal(localAlternative(c,pose,{...vendor,x:10},100),true);
+  assert.equal(localAlternative(c,pose,{...vendor,name:"Healer"},100),true);
+  assert.equal(localAlternative(c,pose,{...vendor,kitLead:true},100),true);
+  c.research.evidence.push({...vendor,predicate:"soldKitInside"});
+  assert.equal(localAlternative(c,pose,vendor,100),true);
+});
+
 test("a distant shop with repeated kitless stock lists cannot veto a proven refill",()=>{
   const pose={objCellId:0x45db0001,x:7,y:80,z:30};
   const p={...pose,x:131,wcid:4434,name:"Shopkeeper",kind:"vendor",via:"placed"};

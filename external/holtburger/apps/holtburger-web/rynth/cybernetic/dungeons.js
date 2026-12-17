@@ -537,7 +537,7 @@ function provenRefill(c,pose,live,admits,pack,afterReturn) {
       history.transferAfter>now || history.networkAfter>now ||
       m.resupply?.until>now-900000 || m.shopAfter>now || !clearForRecall(c,pose,live) ||
       live.some(p=>p.kind==="creature" && !(distance(pose,p)>48) ||
-        p.kind==="vendor" && distance(pose,p)<=48)) return;
+        p.kind==="vendor" && distance(pose,p)<=48 && localAlternative(c,pose,p,pack.pyreals))) return;
   if (afterReturn) {
     if (!(home.at===history.fieldSince && now>=home.at+120000 && now-home.at<480000 &&
         distance(home,pose)<=480 && sample?.low && sample.samples>=6 &&
