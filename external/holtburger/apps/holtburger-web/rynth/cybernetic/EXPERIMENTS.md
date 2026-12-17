@@ -1611,3 +1611,22 @@ burden. The quote must match the price just paid and cost at most
 20. The opportunity lasts ten seconds of play. Existing magic and
 sale orders take precedence. Track the decision and purchase as
 `reserveKit`. Keep the two-kit rule for choosing travel.
+
+### Recovery after the search for a quiet site
+
+At 09:50:01 UTC a level 16 pilot with 66 of 95 HP started looking
+for a quiet stop. After 104 seconds and further hits the first
+30-second rest recovered four HP. The second gained three before
+the 150-second budget expired. At 09:53 health fell to 34. The
+pilot died at 10:00:16. The previous personal rate for requesting
+lying down was 6.35 HP per 30 seconds over seven trials. ACC
+attributes-vitals-20261103h-57 ranks lying down first. A request
+alone cannot prove posture or a particular rate.
+
+Only a full, productive stop in the last 45 seconds can extend
+recovery. Require three HP gained, no kits, and a personal rate
+consistent with reaching the travel threshold in five more rests.
+Allow at most another 150 seconds at the same spot. Contact,
+movement, damage or a loss of scan coverage cancels the extension.
+Keep the original 15-minute retry clock. This is a test of time
+recovered, with no assumption about the outcome of that fight.

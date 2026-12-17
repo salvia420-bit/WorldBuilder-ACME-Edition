@@ -464,8 +464,15 @@ export function fieldWithdrawal(c) {
     // 50% and 75% health forever. If a measured recovery would reopen
     // travel to an observed supplier, seek one bounded quiet stop.
     const study=m.healthRestStudy;
+    const stop=m.supplyRest?.settled;
     if (m.supplyRest && (!field || !noKits || c.now>=m.supplyRest.until ||
-        hp.current>=.81*hp.max || m.cooldown[key]>c.now)) delete m.supplyRest;
+        hp.current>=.81*hp.max || m.cooldown[key]>c.now ||
+        stop && (distance(pose,stop)>2 || hp.current<stop.hp || m.pending || m.assignment ||
+          bot.combat.locked || bot.combat.underAttack?.()!==false ||
+          !(bot.host?.nearbyRangeM>=48 || bot.host?.nearbyRangeM===0) ||
+          !Array.isArray(live) || live.some(p=>p.kind==="creature" && !(distance(pose,p)>48)))))
+      delete m.supplyRest;
+    else if (stop) stop.hp=hp.current;
     if (!m.supplyRest && field && !active && noKits && c.research?.vitals?.healthRest &&
         !m.assignment && !m.pending && !m.fatigue && !m.dungeons?.open && !m.prospects?.open &&
         !c.goal && !bot.combat.locked && bot.combat.underAttack?.()===false &&
@@ -945,6 +952,21 @@ export function fieldRest(c) {
       c.memory.cooldown[key] = c.now + (outcome === "superseded" ? 15000 : 120000);
     }
     const change = lastHp - goal.initialHp;
+    // Finding a quiet site can use nearly the whole search budget.
+    // One productive 30 s stop can earn time to finish at that exact
+    // site. Never renew a search or the fifteen-minute retry clock.
+    const m=c.memory, visit=m.supplyRest, rate=m.healthRestStudy?.lying;
+    const hp=c.stats.vitals[1];
+    if (visit && !visit.settled && visit.until>c.now && visit.until-c.now<=45000 &&
+        m.withdrawing && goal.key===key && outcome==="success" && c.now-goal.start>=30000 &&
+        goal.objCellId && change>=3 && lastHp===hp.current && hp.current<.78*hp.max &&
+        c.pack?.()?.kitUses===0 && rate?.n>=2 && hp.current+5*rate.rate>=.78*hp.max &&
+        !combat.locked && combat.underAttack?.()===false && !m.pending && !m.assignment) {
+      visit.settled={objCellId:goal.objCellId,x:goal.x,y:goal.y,z:goal.z,hp:lastHp};
+      const left=visit.until-c.now;
+      visit.until=c.now+150000;
+      c.emit("supply-rest-settled",{hp:lastHp,change,left,target:Math.ceil(.81*hp.max)});
+    }
     c.emit("rest-result", { outcome, elapsedMs: c.now - goal.start, change, postureHold:goal.postureHold,
       ...posture.finish(goal, outcome, change) });
   }

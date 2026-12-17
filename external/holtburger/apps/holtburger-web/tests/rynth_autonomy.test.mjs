@@ -2717,6 +2717,62 @@ test("retreat avoids a recently passed group only among similarly safe paths", (
   assert.equal(retreatOptions([a,supply,b],pose,[],m)[0],supply);
 });
 
+test("a late productive supply rest can continue once at the same quiet spot",()=>{
+  for (const mode of ["quiet","low","early","slow","short","kit","past","no-history",
+      "hit","drift","new","unknown","trade","danger","restored","empty","range","repeat"]) {
+    const {c,events,memory:m}=fixture();
+    const hp={current:48,max:95};
+    c.stats={level:16,vitals:{1:hp,3:{current:130,max:140}}};
+    c.bot={combat:{underAttack:()=>false},host:{nearbyRangeM:60,snap:{combatMode:1}}};
+    c.pack=()=>({kitUses:mode==="kit"?1:0});
+    m.withdrawing=true;
+    m.healthRestStudy={lying:{n:mode==="no-history"?1:7,rate:mode==="slow"?4:6.35}};
+    m.supplyRest={until:mode==="early"?200000:mode==="past"?130000:150000};
+    m.supplyRestAfter=900000;
+    const w=fieldWithdrawal(c),r=fieldRest(c);
+    c.finish=outcome=>{r.finish(c.goal,outcome);c.goal=undefined;};
+    m.elapsed=100000;
+    r.observe(pose,[],true);
+    m.elapsed+=6000;
+    c.goal={...r.option(pose),start:c.now};
+    assert.equal(c.goal.kind,"recover");
+    hp.current=mode==="low"?50:52;
+    m.elapsed+=mode==="short"?10000:30000;
+    r.observe(pose,[],true);
+    if (mode==="short") c.finish("success");
+    const extend=!["low","early","slow","short","kit","past","no-history"].includes(mode);
+    assert.equal(!!m.supplyRest.settled,extend,mode);
+    assert.equal(m.supplyRestAfter,900000);
+    if (!extend) continue;
+    const end=c.now+150000;
+    assert.equal(m.supplyRest.until,end);
+    m.elapsed+=20000;
+    const here=mode==="drift"?{...pose,x:pose.x+3}:pose;
+    if(mode==="hit")hp.current--;
+    if(mode==="trade")m.pending={kind:"buy"};
+    if(mode==="danger")c.bot.combat.underAttack=()=>true;
+    if(mode==="restored")hp.current=77;
+    if(mode==="range")c.bot.host.nearbyRangeM=30;
+    const live=mode==="unknown"?undefined:mode==="new"?[{...pose,kind:"creature",x:34}]:[];
+    const keep=["quiet","repeat"].includes(mode);
+    w.observe(here,hp,true,mode!=="empty",live);
+    assert.equal(!!m.supplyRest,keep,mode);
+    if(!keep)continue;
+    if(mode==="repeat"){
+      m.elapsed=end-40000;
+      c.goal={...r.option(pose),start:c.now};
+      m.elapsed+=30000;
+      hp.current+=5;
+      r.observe(pose,[],true);
+      assert.equal(m.supplyRest.until,end);
+      assert.equal(events.filter(e=>e.type==="supply-rest-settled").length,1);
+    }
+    m.elapsed=end;
+    w.observe(pose,hp,true,true,[]);
+    assert.equal(m.supplyRest,undefined);
+  }
+});
+
 test("clear endpoints permit bounded recovery, cancelled by contact, movement, damage or failed stance", () => {
   for (const outcome of ["contact", "hit", "step", "threat", "failure", "dry", "success", "healthy"]) {
     const { c, events, memory: m } = fixture();
