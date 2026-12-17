@@ -126,6 +126,31 @@ export function canDeliver(c,pose,items,goal,target) {
     !c.bot.combat.locked && c.bot.host.CanUseObject?.(target.guid)===true);
 }
 
+// Behdo's ACE emote 47104 grants one bonded trade note after the
+// experience award. Never claim a pre-existing note or merged stack.
+export function expectedNote(c,goal,items) {
+  const t=delivery(c,items);
+  if (t?.wcid===10844 && t.lb===643 && t.npc.wcid===10842 && t.xp===750000 &&
+      goal.trade?.trophy===t.wcid && goal.item===t.item && !items.some(i=>i.wcid===2626))
+    return 2626;
+}
+
+function singleNote(items) {
+  const notes=items.filter(i=>i.wcid===2626);
+  const i=notes[0];
+  if (notes.length===1 && i.guid && i.name==="Trade Note (50,000)" && i.value===50000 &&
+      i.stackSize===1 && i.itemType===0x40000 && i.bonded===1 && !i.attuned &&
+      !i.equipMask && !i.validLocations && !i.requiresBackpackSlot) return i;
+}
+
+export function focusNote(c,items) {
+  const m=c.memory,row=m.trophies?.[10844],t=guide(c,10844);
+  if (!t || !row?.note || row.redeemSent || row.lb!==643 || !(row.at<=row.paid && row.paid<=c.now) ||
+      !m.submitted?.[key(t,row)] || !m.quests?.[key(t,row)]) return;
+  const note=singleNote(items);
+  if (note?.guid===row.note) return note;
+}
+
 export function trophyResult(c,order,ok,items) {
   const wcid=order.trade?.trophy;
   if (!wcid) return;
@@ -134,8 +159,13 @@ export function trophyResult(c,order,ok,items) {
   if (ok) {
     row.paid=c.now;
     row.until=Math.max(row.until,c.now+(guide(c,wcid)?.cooldownMs || 0));
+    if (wcid===10844 && order.wcid===10842 && order.expectedNote===2626) {
+      const note=singleNote(items);
+      if (note) row.note=note.guid;
+    }
   } else if (!order.sent) row.after=c.now+120000;
   c.emit("trophy-result",{wcid,recipient:order.wcid,confirmed:ok,submitted:!!order.sent,
     consumed:items.length>0 && !items.some(i=>i.guid===order.item),
-    listedXp:order.trade.xp,xp:ok ? order.award : 0,elapsed:c.now-row.at});
+    listedXp:order.trade.xp,xp:ok ? order.award : 0,elapsed:c.now-row.at,
+    note:ok && row.note ? 2626 : undefined});
 }

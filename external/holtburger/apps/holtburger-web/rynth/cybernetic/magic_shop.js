@@ -1,9 +1,10 @@
 // A title suggests where to look. The current stock, the spellbook and
 // the vendor's own price decide whether to spend any pyreals.
-import { vendorLineCost, vendorRemaining } from "../../plugins/commerce_logic.js";
+import { vendorLineCost, vendorRemaining, vendorAcceptability, vendorSaleCredit, VENDOR_ACCEPT } from "../../plugins/commerce_logic.js";
 import { planCram } from "../vt/support/inventory_mgr.js";
 import { count } from "./economy.js";
 import { foci, taper, scarabs, taperCount } from "./item_magic.js";
+import { focusNote } from "./trophies.js";
 
 // Spell ids and scroll template ids are different namespaces. Scrolls
 // are learned with UseObject. Only a changed book confirms the effect.
@@ -68,10 +69,23 @@ export function magicNeeds(c,items,room) {
       !m.quests.earlyExit || m.assignment || m.withdrawing || m.fatigue ||
       c.bot.host.TryGetBurden?.()>=140) return;
   const coins=count(items,273);
+  // A timeout between the two coin updates is not a complete payment.
+  // Across a relog, wait for the full balance and removal of that note.
+  // A failed sale with the note still in hand leaves normal funds usable.
+  const reward=m.trophies?.[10844];
+  if (reward?.redeemSent && !reward.credited && !s.focus &&
+      (!items.some(i=>i.guid===reward.note) || coins>reward.redeemBase)) {
+    if (coins!==reward.redeemBase+50000 || items.some(i=>i.guid===reward.note)) return;
+    reward.credited=true;
+  }
   const reserve=c.kitUses>=6 ? 50 : 100;
-  if (coins-reserve<1) return;
   const wanted=[];
   const bag=room.containers?.free;
+  // The 50,000-pyreal payout creates two separate stacks before we
+  // can buy anything. Count the note only for the missing focus.
+  const note=!s.focus && bag>=1 && room.main.free>=3 && room.freeItemSlots>=3 &&
+    c.kitUses>=6 && coins-reserve<25000 && focusNote(c,items);
+  if (coins-reserve<1 && !note) return;
   // The previous purchase flag survives relog. Only a single real,
   // nearly full Pack with a matching capacity reading justifies a
   // second one. Keep the Artifice container slot and a cash reserve.
@@ -81,7 +95,7 @@ export function magicNeeds(c,items,room) {
     room.packs.length<=2 && Number.isInteger(bag) && coins-reserve>=200;
   if (bag>=(s.focus ? 1 : 2) && room.freeItemSlots<7 &&
       !room.packs?.some(p=>p.free>=6) && (!m.magicPack || expand) && coins-reserve>=65) wanted.push(pack);
-  if (!s.focus && bag>=1 && coins-reserve>=500) wanted.push(focus);
+  if (!s.focus && bag>=1 && (coins-reserve>=500 || note)) wanted.push(focus);
   const tiers=new Set(s.auras.filter(a=>a.spell).map(a=>a.spell.tier));
   if (s.tie || s.recall || s.primaryTie || s.primaryRecall || s.secondaryTie || s.secondaryRecall) tiers.add(3);
   if (!tiers.size) tiers.add(1);
@@ -100,7 +114,7 @@ export function magicNeeds(c,items,room) {
       }
     }
   }
-  if (wanted.length) return {wanted,coins,reserve,empty:c.kitUses===0};
+  if (wanted.length) return {wanted,coins,reserve,empty:c.kitUses===0,...(note && {note})};
 }
 
 // The two apprentices have identical titles but disjoint spell tiers.
@@ -131,7 +145,8 @@ export function magicMarket(m,needs,shop,key,metres) {
         m.elapsed-site.failedAt>=(site.blocked===2 ? 300000 : 3600000))) return;
   const quote=m.magicStock?.[key];
   if (quote && m.elapsed-quote.at<3600000) {
-    if (needs.wanted.some(r=>quote.lines.some(l=>l.wcid===r.wcid && l.price<=needs.coins-needs.reserve))) return 168;
+    if (needs.wanted.some(r=>quote.lines.some(l=>l.wcid===r.wcid &&
+        (l.price<=needs.coins-needs.reserve || needs.note && r.wcid===foci && l.price<=25000)))) return 168;
     return;
   }
   const title=shop.name || "";
@@ -141,7 +156,7 @@ export function magicMarket(m,needs,shop,key,metres) {
     const learnable=needs.wanted.filter(r=>r.spell && scrollPrice[r.tier]<=budget &&
       (travelScroll.has(r.wcid) ? tier===3 : tier===r.tier));
     if (learnable.length) return 155+Math.max(...learnable.map(r=>r.tier));
-    if (needs.wanted.some(r=>r.wcid===foci) && (budget>=25000 || metres<=5)) return 128;
+    if (needs.wanted.some(r=>r.wcid===foci) && (budget>=25000 || needs.note || metres<=5)) return 128;
     return;
   }
   if (/scrivener.*item/i.test(title) && needs.wanted.some(r=>r.spell || r.wcid===foci)) {
@@ -163,6 +178,14 @@ export function magicOrder(c,vendor,items,room,key) {
   const lines=stock.map(i=>({wcid:i.wcid,price:vendorLineCost(i,vendor,1)})).filter(l=>l.price>0);
   (c.memory.magicStock ??= {})[key]={at:c.now,lines};
   c.emit("magic-quote",{key,lines});
+  const note=needs.note, price=lines.find(l=>l.wcid===foci)?.price;
+  if (note && price>coins-reserve && price<=25000 && !c.bot.combat?.locked &&
+      c.bot.combat?.underAttack?.()===false) {
+    const profile=c.bot.host.TryGetVendorProfile?.(vendor.vendorGuid);
+    if (profile?.vendorGuid===vendor.vendorGuid && (profile.buyAcceptCategories & note.itemType) &&
+        vendorAcceptability(profile,note)===VENDOR_ACCEPT.OK && vendorSaleCredit(note,vendor)===50000)
+      return {kind:"sell",guid:vendor.vendorGuid,item:note.guid,wcid:note.wcid,coins,focusNote:true};
+  }
   for (const r of wanted) {
     const item=stock.find(i=>matches(i,r));
     if (!item) continue;

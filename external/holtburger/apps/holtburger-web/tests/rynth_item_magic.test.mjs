@@ -114,6 +114,64 @@ function market() {
   return {...f,money,room,vendor,order,key};
 }
 
+test("cash a Gardener reward once only with a live focus quote, full payment and pack capacity",()=>{
+  const {items,room,m,c,host,money,vendor,order,key}=market();
+  const note={guid:221,wcid:2626,name:"Trade Note (50,000)",itemType:0x40000,
+    stackSize:1,value:50000,bonded:1};
+  items.push(note);
+  room.main.free=4;
+  room.freeItemSlots=10;
+  const stock=vendor.items[1];
+  vendor.items=[stock];
+  vendor.sellMultiplier=50;
+  const profile={vendorGuid:100,buyAcceptCategories:270464};
+  host.TryGetVendorProfile=()=>profile;
+  c.bot.combat.underAttack=()=>false;
+  c.research.trophies=[{wcid:10844}];
+  const task="trophy:10844:1000";
+  m.trophies={10844:{lb:643,at:1000,paid:2000,note:221}};
+  m.quests[task]=true;
+  assert.equal(order(),undefined);
+  m.submitted={[task]:true};
+  const cash=order();
+  assert.equal(cash.kind,"sell");
+  assert.equal(cash.item,221);
+  assert.equal(cash.wcid,2626);
+  const scribe={kind:"vendor",name:"Master Scrivener of Item Magic",wcid:20211};
+  assert.ok(magicMarket(m,magicNeeds(c,items,room),scribe,key,100));
+  for (const [obj,prop,value] of [[room.main,"free",2],[room.containers,"free",0],
+      [vendor,"items",[]],[c,"kitUses",5],[profile,"buyAcceptCategories",64],
+      [c.bot.combat,"underAttack",()=>true],[vendor,"sellMultiplier",51],[profile,"vendorGuid",5]]) {
+    const old=obj[prop];obj[prop]=value;
+    assert.equal(order(),undefined,prop);
+    obj[prop]=old;
+  }
+  let calls=0;
+  host.tryClaimItemAction=()=>true;
+  host.SellToVendor=()=>{calls++;return true;};
+  c.finish=()=>{};
+  const tx=transactions(c);
+  assert.ok(tx.issue({...cash,key}));
+  assert.equal(order(),undefined);
+  items.pop();
+  money.stackSize+=25000;
+  assert.equal(confirmed(m.pending,{items}),false);
+  assert.equal(order(),undefined);
+  money.stackSize+=25000;
+  assert.equal(confirmed(m.pending,{items}),true);
+  tx.reconcile({},items);
+  assert.equal(m.trophies[10844].credited,true);
+  assert.equal(tx.issue({...cash,key}),false);
+  assert.equal(calls,1);
+  assert.equal(order().wcid,15269);
+  delete m.trophies[10844].credited;
+  money.stackSize-=25000;
+  assert.equal(order(),undefined);
+  money.stackSize+=25000;
+  assert.equal(order().wcid,15269);
+  assert.equal(m.trophies[10844].credited,true);
+});
+
 test("a second Pack needs matching full inventory, capacity and space for the focus",()=>{
   const {items,room,m,money,order}=market();
   m.magicPack=true;

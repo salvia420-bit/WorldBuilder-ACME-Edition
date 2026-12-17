@@ -1345,3 +1345,13 @@ changes were introduced and the last window predates the guard fix.
   selection and in motion. Test the wider clearance with an unknown
   neighbour, a swarm, recent aggression or reduced reserves. This
   leaves every higher-level threat's clearance unchanged.
+* The ACC Facility Hub guide lists a 750,000 XP Gardener Pincer
+  turn-in. ACE emote 47104 also gives one trade note (2626) after the
+  XP. A confirmed hand-in to Behdo Yii can now fund Foci of Artifice
+  if that exact new, single note is still present. Require a live
+  quote of at most 25,000 pyreals, a matching vendor profile paying
+  face value, a free container slot and room for both stacks of
+  25,000 plus one spare. Issue the sale at most once. Reject an
+  existing or merged note and wait for the entire payment before
+  buying the focus, including after interruption between stacks.
+  These are transaction tests. No live pincer award has been observed.

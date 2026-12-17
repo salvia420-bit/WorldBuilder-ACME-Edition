@@ -10,7 +10,7 @@ import { distance, distanceToGoal, goals, shortScout, tile, route, hallBypass, s
 import { record, progress } from "./memory.js";
 import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, reserveSlots, roomForKit, shopOrder, surplus, tradeRoom } from "./economy.js";
 import { transactions } from "./actions.js";
-import { canDeliver, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
+import { canDeliver, expectedNote, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
 import { trace } from "./trail.js";
 import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
@@ -1044,6 +1044,7 @@ export function drive(c) {
       // portal appeared. Remember the object actually used on failure.
       if (goal.dungeon && goal.kind === "portal") goal.guid = target.guid;
       tx.issue({ key: goal.key, kind: goal.kind, guid: target.guid, name: target.name, inquiry:goal.inquiry,
+        expectedNote: goal.trade?.trophy ? expectedNote(c,goal,items) : undefined,
         expected: goal.destination, entrances: goal.entrances, dungeon: goal.dungeon, surface:goal.surface,
         wcid: goal.dungeon || goal.trade?.trophy ? target.wcid : goal.proof, expectedXp: goal.proof && c.expedition?.listedXp,
         contract: goal.contract, trade: goal.trade, item: goal.item, before: m.lastXp, quest: goal.quest, from: pose });

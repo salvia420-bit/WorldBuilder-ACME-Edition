@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
-import { canDeliver, delivery, recordTrophy, trophyChoices, trophyFor, trophyGoal,
+import { canDeliver, delivery, expectedNote, focusNote, recordTrophy, trophyChoices, trophyFor, trophyGoal,
   trophyLoot } from "../rynth/cybernetic/trophies.js";
 import { trophyTown } from "../rynth/cybernetic/dungeons.js";
 import { movingErrand } from "../rynth/cybernetic/resupply.js";
@@ -141,6 +141,30 @@ test("a bonded item can only go to the exact usable NPC in the actual cell",()=>
   for (const edit of [{wcid:5},{attuned:0},{bonded:0},{itemType:1},{equipMask:1},{stackSize:2},{guid:102}])
     assert.equal(canDeliver(c,npc,[{...item,...edit}],goal,target),false);
   assert.equal(canDeliver(c,landing,items,goal,target),false);
+});
+
+test("only a fresh single note from a confirmed Gardener hand-in can fund the focus",()=>{
+  const {c,goal,m}=pickup(),tx=transactions(c);
+  const note={guid:200,wcid:2626,name:"Trade Note (50,000)",itemType:0x40000,
+    stackSize:1,value:50000,bonded:1};
+  assert.equal(expectedNote(c,goal,[...items,note]),undefined);
+  const expected=expectedNote(c,goal,items);
+  assert.equal(expected,2626);
+  assert.ok(tx.issue({...goal,guid:target.guid,before:c.stats.totalXp,expectedNote:expected}));
+  c.message("You've earned 750,000 experience.");
+  c.stats.totalXp+=750000;
+  const payout=[...items.slice(1),note];
+  tx.reconcile(npc,items.slice(1));
+  assert.ok(m.pending);
+  assert.equal(focusNote(c,payout),undefined);
+  tx.reconcile(npc,payout);
+  assert.equal(focusNote(c,payout),note);
+  for (const edit of [{wcid:2625},{guid:201},{name:"Other"},{attuned:1},{bonded:0},
+      {itemType:64},{stackSize:2},{value:49999},{equipMask:1}])
+    assert.equal(focusNote(c,[{...note,...edit}]),undefined);
+  assert.equal(focusNote(c,[note,{...note,guid:201}]),undefined);
+  m.trophies[10844].redeemSent=true;
+  assert.equal(focusNote(c,payout),undefined);
 });
 
 test("a pincer pays only after a matching server award, XP change and disappearance",()=>{

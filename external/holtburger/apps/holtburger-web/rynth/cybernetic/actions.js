@@ -17,7 +17,8 @@ export function confirmed(order, { stats, items, pose, host }) {
     case "buy": return count(items, 273) < order.coins && count(items, order.wcid) >= order.before+(order.amount ?? 1);
     case "study": return items.length>0 && !items.some(i=>i.guid===order.item) &&
       !!host.TryGetKnownSpells?.().includes(order.spell);
-    case "sell": return count(items, 273) > order.coins && !items.some(i => i.guid === order.item);
+    case "sell": return (order.focusNote ? order.sent && order.wcid===2626 && count(items,273)===order.coins+50000
+      : count(items, 273) > order.coins) && !items.some(i => i.guid === order.item);
     case "cram": return items.some(i => i.guid === order.item && i.wcid === order.wcid && i.containerId === order.pack);
     case "merge": return items.find(i => i.guid === order.dst)?.stackSize === order.dstSize + order.amount &&
       (items.find(i => i.guid === order.src)?.stackSize ?? 0) === order.srcSize - order.amount;
@@ -125,6 +126,8 @@ export function transactions(c) {
   function issue(order) {
     if (m.pending || m.cooldown[order.key] > c.now || h.snap.busy || h.snap.castBusy) return false;
     if (order.quest === "earlyExit" && m.exitReadyAt > c.now) return false;
+    if (order.focusNote && (order.kind!=="sell" || order.wcid!==2626 || !order.item ||
+        m.trophies?.[10844]?.note!==order.item || m.trophies[10844].redeemSent)) return false;
     if (order.kind === "train" && (c.stats.skills?.[order.id]?.training!==1 ||
         h.TryGetSkillCredits?.()!==order.beforeCredits || !(order.beforeCredits>=order.cost))) return false;
     if (order.kind !== "raise" && order.kind !== "train" && !h.tryClaimItemAction(owner)) return false;
@@ -156,6 +159,7 @@ export function transactions(c) {
       recall: () => order.spell ? h.CastSelf(order.spell) : h.RecallToLifestone(),
     };
     const sent = request[kind]();
+    if (order.focusNote && sent) Object.assign(m.trophies[10844],{redeemSent:true,redeemBase:order.coins});
     if (order.trade && sent) (m.submitted ??= {})[order.quest] = true;
     if (order.quest === "necklace" && sent) m.necklaceGiven = true;
     if (kind === "unwear" && sent) {
@@ -213,9 +217,12 @@ export function transactions(c) {
     // Hold the next order until it settles. A missing reward must not cause
     // an accomplished transfer to be sent again.
     if (ok && p.quest === "earlyExit" && m.lastXp <= p.before && c.now - p.at < wait) return;
+    if (ok && p.kind==="give" && p.expectedNote && !items.some(i=>i.wcid===p.expectedNote) &&
+        c.now-p.at<Math.min(4000,wait)) return;
     if (!ok && p.sent && !(p.kind === "door" && p.locked) && c.now - p.at < wait) return;
     h.releaseItemAction(owner);
     m.pending = null;
+    if (ok && p.focusNote && m.trophies?.[10844]?.note===p.item) m.trophies[10844].credited=true;
     if (p.kind==="give" && p.trade?.trophy) trophyResult(c,p,ok,items);
     if (p.spell && ["tie","portal-recall","recall"].includes(p.kind)) {
       const tie=p.kind==="tie";
