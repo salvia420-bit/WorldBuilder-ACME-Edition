@@ -85,7 +85,7 @@ export function drive(c) {
   const trapped = lab && !trip && h.RecallToLifestone && trappedTraveller(c);
   const interior=trapped && interiorReserve(c);
   let rescue, magicState, contacts, nextMagic=0;
-  const escaping=()=>rescue?.interior || rescue?.released;
+  const escaping=()=>rescue?.interior || rescue?.released || rescue?.pinned;
   let conserving = false;
   const search = adaptive && !trip ? supplySearch(c) : null;
   const streets = streetRouter();
@@ -490,14 +490,15 @@ export function drive(c) {
     // check, even when no journey is active. Reuse it below.
     const nursing=study && kitless && m.withdrawing && c.goal?.key==="recover::field" &&
       hp?.current>=.55*hp.max;
-    const contact=m.supplyRest?.settled || nursing || study && combat.locked && hp?.current<.45*hp.max
+    const contact=m.supplyRest?.settled || nursing || trapped && m.fatigue?.early && !combat.locked ||
+      study && combat.locked && hp?.current<.45*hp.max
       ? nearby(h) : undefined;
     withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless,contact);
     conserving = !!fatigue?.observe(pose,live);
     const outdoor=study && !dungeon?.active && !lab.onMission && !transfer?.focus();
     const free=outdoor && !study.active;
     if (trapped) {
-      rescue=trapped(pose,free,kitless,live) || (free && elevatedStall(c,pose,live));
+      rescue=trapped(pose,free,kitless,contact ?? live) || (free && elevatedStall(c,pose,live));
     }
     study?.observe(pose,live);
     if (study && combat.lastKillGuid && combat.lastKillGuid!==lastTaskKill)

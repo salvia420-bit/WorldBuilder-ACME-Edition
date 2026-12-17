@@ -52,6 +52,13 @@ function trackDamage(hold,pose,hp,now,gapMs=5000) {
   return hold;
 }
 
+function fieldFoes(host,pose,live) {
+  if (!(host.nearbyRangeM>=18 || host.nearbyRangeM===0) || !Array.isArray(live) ||
+      live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) return [];
+  return live.filter(p=>p.kind==="creature" && p.guid && (p.objCellId&65535)>0 &&
+    (p.objCellId&65535)<=64 && Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=15);
+}
+
 // A fatigue walk can wait on an old corpse OPEN for twenty seconds.
 // A failed scout can wait a minute on a stationary breadcrumb retreat.
 // Release only that owner after observed losses, leaving the usual
@@ -110,11 +117,8 @@ export function fieldRelease(c) {
           chase.hits>=3 && now-chase.hit<=5000 && chase.damage>=(empty ? .4:.5)*hp.max &&
           kernel.action==="Combat" &&
           !m.pending && !c.killPending && !loot?.pendingItem && !loot?.reservePickup &&
-          !host.snap?.busy && !host.snap?.castBusy && !supplyBusy(c) && Array.isArray(live) &&
-          (host.nearbyRangeM>=18 || host.nearbyRangeM===0) &&
-          !live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) {
-        const foes=live.filter(p=>p.kind==="creature" && p.guid && (p.objCellId&65535)>0 &&
-          (p.objCellId&65535)<=64 && Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=15);
+          !host.snap?.busy && !host.snap?.castBusy && !supplyBusy(c)) {
+        const foes=fieldFoes(host,pose,live);
         const levels=c.research?.creatureLevels, target=foes.find(p=>p.guid===id);
         const extra=foes.some(p=>p.guid!==id && levels?.[p.wcid]>=.75*c.stats.level);
         // Rapid exhaustion can leave the pilot unable to outrun the group.
@@ -202,6 +206,9 @@ export function trappedTraveller(c) {
       return;
     }
     hold=trackDamage(hold,pose,hp,now,6500);
+    const kills=c.bot?.combat?.kills;
+    if (kills>hold.kills) hold.killAt=now;
+    hold.kills=kills;
     // A kitless traveller lost 33 HP while pinned in combat. Observe
     // those hits, then use the pause between locks if still stranded.
     // Do not interrupt an attack or trade to issue a recall.
@@ -220,6 +227,22 @@ export function trappedTraveller(c) {
         return {stalledMs:now-hold.at,lost:hold.peak-hp.current,damage:hold.damage,
           hp:hp.current,stamina:c.stats.vitals[3].current,repeatRescue:true};
       return;
+    }
+    // A second kill at the same spot left a brief opening before the
+    // next lock drained the last stamina. Observe actual loss through
+    // healing. Keep checking the live group as we settle for recall.
+    const run=m.fatigue, st=c.stats.vitals[3];
+    if (fading && !kitless && run?.early && !run.dungeon && !run.surface && !run.supplier &&
+        !m.withdrawing && (!c.goal || c.goal.kind==="scout" && c.goal.conserve) &&
+        now-hold.killAt<=5500 && now-hold.at>=9000 && hold.hits>=3 && now-hold.hit<=6000 &&
+        hold.damage>=.22*hp.max && hp.current>=.55*hp.max && stamina<=.18 &&
+        run.before-st.current>=.08*st.max && !loot?.pendingItem && !loot?.reservePickup &&
+        !supplyBusy(c) && !host?.snap?.busy && !host?.snap?.castBusy && host?.RecallToLifestone &&
+        pose.cellResolved!==false) {
+      const foes=new Set(fieldFoes(host,pose,live).map(p=>p.guid));
+      foes.delete(c.bot.combat.lastKillGuid);
+      if (foes.size>=3) return {stalledMs:now-hold.at,lost:hold.peak-hp.current,damage:hold.damage,
+        hp:hp.current,stamina:st.current,pinned:true,remaining:foes.size};
     }
     const backing=kernel?.action==="Unwedge" && unwedge?.state==="RETREAT";
     const opening=kernel?.action==="Loot" && loot?.state==="APPROACH";

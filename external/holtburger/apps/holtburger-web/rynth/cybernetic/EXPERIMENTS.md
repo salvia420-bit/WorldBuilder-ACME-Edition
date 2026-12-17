@@ -1977,3 +1977,20 @@ history, both stamina samples (40 and 44 of 225) justified resting
 to 176. With restored vitals the planner chose Redspire and Tumerok
 Cavern (51 of 51 level 30). These are forecasts. Check supplies,
 vitals, actual portals, arrival, fights and return separately.
+
+### A brief opening after a kill while pinned
+
+At 11:38:59 a level 32 pilot stopped at 55/225 stamina. The
+11:39:10 kill left 31 stamina after a heal. The pilot reacquired
+a target, reached zero stamina and began recall at 11:39:28.
+Death interrupted it nine seconds later. ACC combat-basics-20261104L-2
+describes the loss of melee and missile defense at zero stamina.
+
+In an early fatigue escape, check for a new kill during the same
+stationary damage sequence. Allow the pilot to spend the next
+5.5 seconds settling for recall if three other live foes remain,
+the losses pass both stamina and HP checks and the ordinary rescue
+conditions hold. Preserve the lock and pending supply or loot actions.
+The sampled vitals pass in a replay with three surviving foes. Only
+the later release had a confirmed live count in the original log.
+Track pinned returns and confirmed landings separately.

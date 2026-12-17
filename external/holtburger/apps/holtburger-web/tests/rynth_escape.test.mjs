@@ -160,6 +160,41 @@ test("one prior physical rescue can cover a second stationary crossfire late in 
   }
 });
 
+test("a kill during a pinned escape opens a short recall window before the next lock",()=>{
+  for (const mode of ["pinned","pair","door","floor","walking","no-kill","lock","light","rest","charge","loot","tired"]) {
+    const {c,m,bot,hp,loot}=setup("Progression"), start=1000000, check=trappedTraveller(c);
+    c.stats.level=32;
+    hp.max=156;
+    const st=c.stats.vitals[3];
+    st.max=225;
+    m.returnPoint={...pose,x:pose.x-110};
+    m.fatigue={early:true,start,before:mode==="tired"?42:55,surface:mode==="rest"};
+    c.goal={...goal,conserve:true};
+    const foes=[1,2,3,3,4].map(guid=>({...pose,kind:"creature",guid}));
+    if (mode==="pair") foes[1].guid=3;
+    if (mode==="door") foes.push({...pose,kind:"door"});
+    if (mode==="floor") foes[1].z+=4;
+    if (mode==="loot") loot.pendingItem=12;
+    if (mode==="charge") c.supplyAfter=start+15000;
+    // The kit refilled 54 HP while all three attackers remained.
+    for (const [sec,h,s] of [[0,118,55],[3,100,52],[6,87,48],[8,135,34],[11,129,31],[13,121,29]]) {
+      m.elapsed=start+sec*1000;
+      hp.current=mode==="light"?130:h;
+      st.current=s;
+      bot.combat.locked=sec>=6 && (sec<11 || mode==="lock")?4:0;
+      if (sec===11 && mode!=="no-kill") Object.assign(bot.combat,{kills:1,lastKillGuid:4});
+      const rescue=check(mode==="walking"?{...pose,x:pose.x+sec}:pose,true,false,foes);
+      if (mode!=="pinned" || sec<11) assert.equal(rescue,undefined,mode);
+      else {
+        assert.equal(rescue.pinned,true);
+        assert.equal(rescue.remaining,3);
+        assert.equal(rescue.damage,sec===11?37:45);
+        c.goal=null;
+      }
+    }
+  }
+});
+
 test("minor awards do not hide a pinned, exhausted traveller who failed three scout bearings",()=>{
   const replay=change=>{
     const {c,m,bot,hp,loot}=setup("Progression"), start=1000000,check=trappedTraveller(c);
