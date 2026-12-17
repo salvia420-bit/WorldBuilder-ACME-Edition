@@ -2544,6 +2544,42 @@ test("the kitless starter clears a slow decline in both vitals before the emerge
   assert.equal(w.observe(pose,hp,true,true),false);
 });
 
+test("keep running across scout legs when a much stronger pursuer catches up at full health",()=>{
+  for (const mode of ["wasp","pair","near","duplicate","silent","lock","far","above","trade","assigned","portal","dungeon"]) {
+    const {c,memory:m,events}=fixture();
+    const hp={current:127,max:133}, st={current:168,max:193};
+    c.stats={level:25,vitals:{1:hp,3:st}};
+    c.bot={host:{nearbyRangeM:48},combat:{kills:0,locked:mode==="lock"?77:0,underAttack:()=>mode!=="silent"},
+      router:{state:"WALK"}};
+    c.goal={kind:"scout",avoidLevel:50};
+    c.research.creatureLevels={217:["pair","duplicate"].includes(mode)?35:mode==="near"?30:50};
+    const p={...pose,x:pose.x+(mode==="far"?26:8),kind:"creature",guid:77,wcid:217};
+    if (mode==="above") p.z+=7;
+    const live=[p];
+    if (mode==="pair" || mode==="duplicate") live.push({...p,guid:mode==="pair"?78:77});
+    if (mode==="portal") live.push({...pose,kind:"portal"});
+    if (mode==="assigned") m.assignment={subject:"Crab"};
+    if (mode==="dungeon") m.dungeons={open:{lb:7}};
+    if (mode==="trade") m.pending={kind:"shop"};
+    const w=fieldWithdrawal(c);
+    const leave=mode==="wasp" || mode==="pair";
+    assert.equal(w.observe(pose,hp,true,false,live),leave,mode);
+    if (!leave) continue;
+    assert.equal(events.at(-1).pursuer,c.research.creatureLevels[217]);
+    assert.ok(w.clearing());
+    c.goal={kind:"scout",retreat:true};
+    for(const dx of [15,30,45,60]) {
+      m.elapsed+=2000;
+      assert.ok(w.observe({...pose,x:pose.x+dx},hp,true,false,live.map(q=>({...q,x:q.x+dx}))));
+      assert.ok(w.clearing());
+    }
+    m.elapsed+=1000;
+    assert.equal(w.observe({...pose,x:pose.x+65},hp,true,false,[]),false);
+    assert.equal(w.clearing(),false);
+    assert.equal(w.observe(pose,hp,true,false,live),false);
+  }
+});
+
 test("after a dry break an exhausted pilot can clear the next group without cancelling a lock",()=>{
   for (const mode of ["clear","recovered","expired","not-hit","quiet","quest","trade","missing","planned"]) {
     const {c,memory:m,events}=fixture();

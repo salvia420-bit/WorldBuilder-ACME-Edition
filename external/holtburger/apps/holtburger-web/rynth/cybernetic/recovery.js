@@ -540,6 +540,30 @@ function overmatchedPair(c,pose,live) {
   return high.size>=2 && high.has(c.bot.combat.locked);
 }
 
+// A level-50 wasp caught a level-25 runner at the end of an escape
+// leg. A new combat lock stopped the next step at full HP. Preserve
+// movement across headings while a much stronger attacker is close.
+function pursuit(c,pose,live) {
+  const {memory:m,bot,stats,goal}=c,levels=c.research?.creatureLevels;
+  if (!levels || !(stats?.level>=10) || !Array.isArray(live) ||
+      bot.combat.locked || bot.combat.underAttack?.()!==true ||
+      !(bot.host?.nearbyRangeM>=24 || bot.host?.nearbyRangeM===0) ||
+      m.assignment || m.pending || m.dungeons?.open || m.roaming?.departing ||
+      goal && (!["scout","retrace","revisit","hunt"].includes(goal.kind) ||
+        goal.quest || goal.search || goal.nest || goal.investigation) ||
+      live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) return;
+  const threats=new Set();
+  let high=0;
+  for (const p of live) {
+    if (!(p.kind==="creature" && p.guid && (p.objCellId&65535)>=1 && (p.objCellId&65535)<=64 &&
+        levels[p.wcid]>Math.max(stats.level+3,1.2*stats.level) &&
+        Math.abs(p.z-pose.z)<=5 && distance(pose,p)<=24)) continue;
+    threats.add(p.guid);
+    high=Math.max(high,levels[p.wcid]);
+  }
+  if (high>=1.5*stats.level || threats.size>=2) return high;
+}
+
 // At low health a succession of new locks can keep a retreat from ever
 // getting a movement tick. Give the first step three seconds, then extend
 // that window only for observed displacement on a withdrawal walk.
@@ -547,7 +571,7 @@ export function fieldWithdrawal(c) {
   const { bot, memory: m } = c;
   const recent = [];
   let step, wedge, waitForUnlock = false, clearUntil = 0, lastKills = bot.combat.kills;
-  let nursingUntil=0,breakAway,loadedUntil=0,drainedUntil=0;
+  let nursingUntil=0,breakAway,loadedUntil=0,drainedUntil=0,pursuitAfter=0;
   function observe(pose, hp, eligible, noKits,live,refillAfterRest) {
     const active = !!m.withdrawing;
     const field = eligible && m.recoveringSince == null && hp?.current > 0 && hp.max > 0 &&
@@ -586,6 +610,13 @@ export function fieldWithdrawal(c) {
     // locked three more Shadows in the same group. Keep a short walk
     // available across that heal, without cutting off the current lock.
     const hunt=m.prospects?.open;
+    if (field && !active && c.now>=pursuitAfter) {
+      const level=pursuit(c,pose,live);
+      if (level) {
+        breakAway={pose:{...pose},at:c.now,pursuer:level};
+        pursuitAfter=c.now+30000;
+      }
+    }
     if (field && !active && !m.assignment && !m.dungeons?.open && !m.pending &&
         !c.goal?.quest && !c.goal?.search && !c.goal?.nest && !c.goal?.investigation &&
         hp.current<=.8*hp.max && reserve<=.4 && recent.some(r=>r.hp-hp.current>=.10*hp.max) &&
@@ -611,8 +642,9 @@ export function fieldWithdrawal(c) {
     const pinned=active && breakAway?.crowd && reserve<=.15 && c.health?.load?.percent>100 &&
       bot.combat.underAttack?.()===true && distance(pose,breakAway.pose)<24 &&
       new Set(fieldFoes(bot.host,pose,live).map(p=>p.guid)).size>=3;
+    const chased=breakAway?.pursuer && pursuit(c,pose,live);
     if (breakAway && (!field || m.assignment || m.dungeons?.open || c.now-breakAway.at>=(pinned ? 35000:20000) ||
-        distance(pose,breakAway.pose)>=48)) breakAway=undefined;
+        distance(pose,breakAway.pose)>=(chased ? 108:48))) breakAway=undefined;
     if (field) recent.push({ hp: hp.current, at: c.now });
     const landing = !!field && (m.dungeons?.recoverUntil > c.now && hp.current < hp.max * .5 ||
       noKits && m.resupply?.until>c.now && m.returnPoint?.at<=c.now && c.now-m.returnPoint.at<120000 &&
@@ -712,7 +744,7 @@ export function fieldWithdrawal(c) {
       c.emit(retreat ? "retreat" : "retreat-end", { hp: hp?.current, max: hp?.max,
         stamina: c.stats?.vitals?.[3]?.current,
         hunt:breakAway ? hunt?.target : undefined, enRoute:breakAway?.enRoute || undefined,
-        pair:breakAway?.pair,crowd:breakAway?.crowd,
+        pair:breakAway?.pair,crowd:breakAway?.crowd,pursuer:breakAway?.pursuer,
         depleted:depleted || undefined, loaded:loadedRetreat || undefined, afterFatigue:spent || undefined,
         early: (retreat && hp.current > hp.max * .20) || undefined });
     }
