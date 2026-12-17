@@ -2105,3 +2105,21 @@ in a real combat-loop fixture. Keep listener order, start the
 campaign heartbeat after installation and limit voluntary pulls
 to 2.5 m until the first sheet. Attacks retain the field or
 indoor perimeter. The same fixture now reports 2.5 m.
+
+### Remember failed entrances relative to the landing
+
+Fresh-depth recalled at 8/130 with no healing kit. After landing
+at 12:09:27 it missed two different healers' doors, 157 m and
+350 m from the stone. By 12:22 it had walked beyond both while
+recovering. Neither had quoted a price. Its 107 pyreals were
+less than the 200 required for an untested alternate vendor.
+
+After ten minutes without a useful field award, check for two
+observed, failed shop entrances near the same confirmed return.
+Require three attempts, at least one healer, no subsequent injury,
+the normal recall clock and a clear departure. With at least 100
+pyreals and enough to retain 50, consider a personally paid outdoor
+vendor at the same price. Recheck the terms and pack on arrival.
+The 12:25 replay with only health raised from 88 to 102 chose
+Sanamar via the gate 86 m from the stone. That is a routing
+decision, with no simulated purchase or XP.

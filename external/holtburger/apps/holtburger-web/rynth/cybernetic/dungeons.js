@@ -113,7 +113,7 @@ function clearForRecall(c,pose,live) {
 // A first-time buyer can miss both a healer and a shopkeeper without
 // seeing either stock list. Verify distinct placements personally
 // observed in this area. This is evidence of access trouble only.
-function missedShops(m,now,pose,live) {
+function missedShops(m,now,pose,live,home) {
   if (live.some(p=>p.kind==="vendor" && distance(pose,p)<=12)) return false;
   const failed=new Set();
   let medicine=false,attempts=0;
@@ -122,8 +122,13 @@ function missedShops(m,now,pose,live) {
     if (!(p?.kind==="vendor" && p.wcid && key==="shop:"+p.wcid+":"+p.objCellId &&
         isEnvCellId(p.objCellId) && p.observations>=2 && p.at<=now && now-p.at<=1800000 &&
         v.blocked>=1 && v.failedAt<=now && now-v.failedAt<=1800000 && !v.quote &&
-        !(m.noKits?.[p.wcid]?.at>=now-3600000) && distance(pose,p)<480 &&
+        !(m.noKits?.[p.wcid]?.at>=now-3600000) && distance(home || pose,p)<480 &&
         (healer(p) || /shopkeep|merchant|provisioner/i.test(p.name)))) continue;
+    if (home) {
+      const door=m.places?.[key]?.failedEntrance;
+      if (!(outside(door) && door.at===v.failedAt && door.at>=home.at &&
+          door.objCellId>>>16===p.objCellId>>>16 && distance(home,door)<480)) continue;
+    }
     failed.add(p.wcid);
     medicine ||= healer(p);
     attempts+=v.blocked;
@@ -223,7 +228,16 @@ export function supplyTown(c,pose,live,admits) {
   const replacement=!loaded && failed && !review && pack.pyreals>=200 &&
     hp.current>=.9*hp.max && staminaFraction(stats)>=.65 &&
     !live.some(p=>p.kind==="vendor" && distance(pose,p)<=12) && dryField(c) && missedPurchase(m,now);
-  if (!access && !replacement && !(failed && (stranded || review?.low))) return;
+  // Recovery can carry a kitless pilot past both of the doors it
+  // just tried. Evaluate those visits at the confirmed landing.
+  // Only the exact outdoor seller paid by this pilot is eligible.
+  const missedDoors=!failed && !access && !loaded && pack.pyreals>=100 &&
+    !health.vitae && hp.max>=.95*health.expected && staminaFraction(stats)>=.65 &&
+    home.at<=now && now-home.at<1800000 && !(m.injury?.at>home.at) &&
+    (c.bot.host.nearbyRangeM>=48 || c.bot.host.nearbyRangeM===0) &&
+    !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48)) &&
+    dryField(c) && missedShops(m,now,pose,live,home);
+  if (!access && !replacement && !missedDoors && !(failed && (stranded || review?.low))) return;
   const gates=network.gates.filter(p=>admits(p,"approach"));
   if (!gates.length) return;
   const local=nearest(pose,gates),metres=distance(pose,local);
@@ -239,6 +253,9 @@ export function supplyTown(c,pose,live,admits) {
   const recall=metres>320 && !walk;
   const via=recall ? nearest(home,gates):local;
   if (recall && (!(now>=home.at && now-home.at<=7200000) || m.recallAfter>now || distance(home,via)>180)) return;
+  const from=recall ? home:pose;
+  if (missedDoors && crossesHazard(worldXY(from.objCellId,from.x,from.y),worldXY(via.objCellId,via.x,via.y),
+      approachHazards(c,research.regional || [],live,from))) return;
   let best;
   for (const town of network.towns) {
     if (history?.townUntil?.[town.gate.wcid]>now || !admits(town.gate,"hub") ||
@@ -246,6 +263,7 @@ export function supplyTown(c,pose,live,admits) {
     for (const p of town.shops || []) {
       const site=m.markets?.[p.supplierKey];
       const metres=distance({...p,z:0},town.landing);
+      if (missedDoors && !(site?.kitPaid<=pack.pyreals-50 && paidStall(c,p.supplierKey,town.landing)===p)) continue;
       if ((loaded || replacement || recovering) && !(metres<=420 && p.samples>=3 && site?.blocked===0 && site.kitPaid>0 &&
           site.kitPaid===site.quote?.kitCost && site.kitPaid<=pack.pyreals-50 &&
           [site.bought,site.quote.at,...(loaded?[site.sold]:[])].every(t=>t>=0 && t<=now && now-t<21600000))) continue;
@@ -258,7 +276,8 @@ export function supplyTown(c,pose,live,admits) {
         best={lb:network.lb,gate:via,town,home:recall ? {...home}:undefined,
           plan:{supplier:p.supplierKey,viaTown:town.name,metres,samples:p.samples,reserveUses:0,
             ...(loaded && {supplyBurden:pack.burdenPercent}),...(stranded && {stranded:true}),
-            ...(replacement && {replacement:true}),...(recovering && {afterDeath:true})}};
+            ...(replacement && {replacement:true}),...(recovering && {afterDeath:true}),
+            ...(missedDoors && {missedDoors:true})}};
     }
   }
   return best;
@@ -1156,7 +1175,7 @@ export function dungeonStudy(c,field) {
         outdoor:transfer.plan,level:c.stats.level,baseline:prep?.baseline ?? baseline,
         prepMs:prep ? c.now-prep.start : undefined};
       emit("field-transit-plan",{lb:site.lb,wcid:run.gate.wcid,level:run.level,
-        supplier:run.outdoor.supplier,refill:run.outdoor.refill,
+        supplier:run.outdoor.supplier,refill:run.outdoor.refill,missedDoors:run.outdoor.missedDoors,
         supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,
         replacement:run.outdoor.replacement,afterDeath:run.outdoor.afterDeath,afterSupply:run.outdoor.afterSupply,
         trophy:run.outdoor.trophy,
@@ -1399,11 +1418,13 @@ export function dungeonStudy(c,field) {
         const stall=town?.shops?.find(p=>p.supplierKey===run.outdoor.supplier);
         const pack=c.pack();
         const refill=run.outdoor.refill;
-        const valid=refill && pack?.kits===1 && Number.isInteger(pack.kitUses) &&
-          pack.kitUses>0 && pack.kitUses<=refill && pack.free>=2 && pack.burdenPercent<150 &&
+        const verify=refill || run.outdoor.missedDoors;
+        const valid=verify && (refill ? pack?.kits===1 && Number.isInteger(pack.kitUses) &&
+          pack.kitUses>0 && pack.kitUses<=refill : pack?.kits===0 && pack.kitUses===0) &&
+          pack.free>=2 && pack.burdenPercent<150 &&
           stall && paidStall(c,run.outdoor.supplier,pose)===stall &&
           m.markets[run.outdoor.supplier].kitPaid<=pack.pyreals-50;
-        if (!stall || !outside(pose) || distance(pose,stall)>480 || (refill ? !valid : pack?.kitUses!==0) ||
+        if (!stall || !outside(pose) || distance(pose,stall)>480 || (verify ? !valid : pack?.kitUses!==0) ||
             pack.mainFree<2 || hp.current<.7*hp.max || staminaFraction(c.stats)<.35 ||
             crossesHazard(worldXY(pose.objCellId,pose.x,pose.y),worldXY(stall.objCellId,stall.x,stall.y),
               approachHazards(c,town.grounds,live))) return finish("reassess");

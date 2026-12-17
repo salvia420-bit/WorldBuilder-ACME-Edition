@@ -1370,6 +1370,65 @@ test("two independently observed Town Network transfers can start a surface jour
     assert.equal(plan?.supplier,mode==="paid"?key:undefined,mode);
     assert.equal(!!plan?.replacement,mode==="paid",mode);
   }
+  // The pilot walked beyond both doors while recovering without a
+  // kit. Use its actual visits since landing and its own paid price.
+  for (const mode of ["walk","recall","one","short","unseen","no-healer","same","pre-return","elsewhere",
+    "injured","hurt","poor","reserve","old","slow","new","unpaid","few","changed","attack","vendor",
+    "range","cooling","loaded","near","busy","kit","price","lost","threat"]) {
+    const {c,m,d,town,events}=make();
+    m.elapsed=24000000;
+    m.metrics.lastXpMs=c.now-900000;
+    m.prospects.recent=mode==="busy"?[{at:c.now-120000,wcid:15,gain:2200}]:[];
+    m.returnPoint={...pose,at:c.now-(mode==="old"?1800000:880000)};
+    if (mode==="injured") m.injury={at:c.now-10000};
+    if (mode==="cooling") m.recallAfter=c.now+20000;
+    const key="shop:22:976,272",paid=c.now-(mode==="new"?21600000:7000000);
+    town.shops=[{...landing,objCellId:0x7a220001,kind:"vendor",name:"Shopkeeper",wcid:22,via:"placed",
+      supplierKey:key,samples:mode==="few"?2:6}];
+    town.grounds=[];
+    m.markets={[key]:{blocked:0,kitPaid:mode==="unpaid"?undefined:mode==="reserve"?58:17,
+      bought:paid,quote:{at:paid-2000,kitCost:mode==="changed"?18:mode==="reserve"?58:17}}};
+    for (const i of [0,1]) {
+      const wcid=mode==="same"?715:715+i,objCellId=0x44220102+i;
+      const label=wcid+":"+objCellId, id="shop:"+label;
+      const at=c.now-(i===1?240000:mode==="pre-return"?881000:690000);
+      m.seen[label]={...pose,kind:"vendor",name:i===1 || mode==="no-healer"?"Shopkeeper":"Healer",wcid,
+        objCellId,at,observations:mode==="unseen"?1:3};
+      m.markets[id]={failedAt:at,blocked:i===1 || mode==="short"?1:2};
+      if (i===0 || mode!=="one") m.places[id]={failedEntrance:{...(mode==="elsewhere"?far:pose),at}};
+    }
+    c.bot.host.nearbyRangeM=mode==="range"?36:60;
+    c.bot.combat.underAttack=()=>mode==="attack";
+    c.bot.host.TryGetObjectIntProperty=(guid,prop)=>prop===86 ? 1 : 275;
+    c.health.expected=112;
+    c.stats.vitals[1].current=mode==="hurt"?87:91;
+    if (mode==="slow") c.stats.vitals[3].current=101;
+    const pack={kits:0,kitUses:0,pyreals:mode==="poor"?99:107,free:16,mainFree:5,
+      burdenPercent:mode==="loaded"?150:145};
+    c.pack=()=>pack;
+    const from=["walk","kit","price","threat","lost"].includes(mode)?pose:far;
+    const live=mode==="near"?[{...far,x:49,kind:"creature"}]:mode==="vendor"?[{...far,kind:"vendor"}]:[];
+    const route=supplyTown(c,from,live,()=>true);
+    const valid=from===pose || mode==="recall";
+    assert.equal(!!route?.plan.missedDoors,valid,mode);
+    if (!valid) continue;
+    assert.equal(!!route.home,mode==="recall");
+    assert.equal(route.plan.supplier,key);
+    if (mode==="recall") continue;
+    const bag=[{guid:312,wcid:273,stackSize:107}];
+    assert.ok(d.consider(from,bag,live),mode);
+    assert.equal(events.find(e=>e.type==="field-transit-plan").missedDoors,true);
+    d.arrival(hall.objCellId);
+    d.observe(hall,bag,[gate]);
+    m.elapsed+=30000;
+    if(mode==="kit")pack.kits=1;
+    if(mode==="price")m.markets[key].quote.kitCost=22;
+    if(mode==="lost")pack.pyreals=58;
+    if(mode==="threat")town.grounds=[{...landing,wcid:19,level:50,via:"placed"}];
+    d.arrival(landing.objCellId);
+    d.observe(landing,bag,[]);
+    assert.equal(m.resupply?.key,mode==="walk"?key:undefined,mode);
+  }
   // A confirmed return from a costly visit left one kit with four
   // charges. Only a measured refill may use the hunting cooldown.
   for (const mode of ["refill","recent","home","hurt","injury","small","vitae","dark","range","vendor",
