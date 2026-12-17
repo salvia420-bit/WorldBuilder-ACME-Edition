@@ -5,7 +5,7 @@ import { admission, vitalGuide, lookupVitals, lookupGrounds, lookupSuppliers, du
 import { replayLandings, replayIdleHall, restoreDungeonBuilds } from "../rynth/cybernetic/store.mjs";
 import { evidence, fieldStudy, townTrial, trialContact, encounterReview, approachHazards } from "../rynth/cybernetic/prospect.js";
 import { seasonalSpawns } from "../rynth/cybernetic/knowledge.mjs";
-import { dungeonChoices, dungeonStudy, indoorReceipt, populationFit } from "../rynth/cybernetic/dungeons.js";
+import { dungeonChoices, dungeonStudy, indoorReceipt, populationFit, supplyTown } from "../rynth/cybernetic/dungeons.js";
 import { surfaceGuide, nearbyExit, exitArrival } from "../rynth/cybernetic/surface.js";
 import { networkGuide } from "../rynth/cybernetic/network.mjs";
 import { gateContact, portalRefusal } from "../rynth/cybernetic/access.js";
@@ -977,6 +977,40 @@ test("two independently observed Town Network transfers can start a surface jour
     const x=make();change(x);assert.ok(!x.d.consider(pose,[]));
   }
   const far={...pose,objCellId:0x4b220001};
+  // Failed purchases can justify a visit. Never infer the local
+  // stock or a kit price from an inaccessible door or a job title.
+  for(const mode of ["walk","long","far","hazard","tired","one","stale","vendor","no-healer",
+      "low-samples","poor","stock","wrong-cell","unseen","healthy-field"]) {
+    const {c,m,town}=make();
+    const from=["long","hazard","tired"].includes(mode)?{...pose,objCellId:0x47220001}:mode==="far"?far:pose;
+    const medicine={...from,objCellId:0x44220102,kind:"vendor",observations:2,at:c.now,
+      wcid:715,name:"The Healer"};
+    const merchant={...medicine,wcid:718,name:"Shopkeeper",objCellId:0x44220103};
+    const a="715:"+medicine.objCellId,b="718:"+merchant.objCellId;
+    m.seen={[a]:medicine,[b]:merchant};
+    m.markets={["shop:"+a]:{blocked:1,failedAt:c.now-5000},["shop:"+b]:{blocked:3,failedAt:c.now-12000}};
+    if(from!==pose) {
+      m.recallAfter=c.now+600000;
+      m.markets.old={blocked:1,failedAt:c.now-30000,quote:{kitCost:16}};
+    }
+    if(mode==="one") delete m.seen[b];
+    if(mode==="stale") medicine.at-=1800001;
+    if(mode==="no-healer") medicine.name="Archmage";
+    if(mode==="wrong-cell") medicine.objCellId++;
+    if(mode==="unseen") merchant.observations=1;
+    if(mode==="stock") m.noKits={715:{at:c.now}};
+    if(mode==="healthy-field") c.research.creatureLevels[5]=19;
+    if(mode==="tired") c.stats.vitals[3].current=95;
+    if(mode==="hazard") c.research.regional=[{...pose,objCellId:0x45220001,wcid:19,level:50}];
+    town.grounds=[];
+    town.shops=[{...landing,wcid:22,name:"Shopkeeper",kind:"vendor",via:"placed",
+      supplierKey:"shop:22:961,272",samples:mode==="low-samples"?2:4}];
+    c.bot.combat.underAttack=()=>false;
+    c.pack=()=>({kits:0,kitUses:0,mainFree:2,free:5,burdenPercent:112,pyreals:mode==="poor"?199:220});
+    const plan=supplyTown(c,from,mode==="vendor"?[{...pose,kind:"vendor"}]:[],()=>true);
+    assert.equal(!!plan,["walk","long","healthy-field"].includes(mode),mode);
+    assert.equal(plan?.home,undefined,mode);
+  }
   // A supply route does not require a hunting spawn and never
   // creates a journey receipt for a creature or a dungeon.
   for (const mode of ["reached","not-empty","one-report","safe-local","hazard","interrupted"]) {

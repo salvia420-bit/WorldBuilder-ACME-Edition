@@ -22,8 +22,14 @@ export function resumeApproach(goal,pose,now) {
   if (!lock || !pose?.objCellId || isEnvCellId(pose.objCellId) || goal.kind!=="shop" ||
       !goal.restock || goal.resumed || goal.triedEntrance || goal.doorFrame || goal.counter ||
       !(goal.attempts>=3 && lock.at>=goal.start && lock.at<=now && now-lock.at<=20000 &&
-        now-goal.start<90000 && distance(pose,lock.pose)<2)) return false;
+        distance(pose,lock.pose)<2)) return false;
   const remaining=distance(pose,goal);
+  // A third attack pinned a kit buyer 47 m from a verified shop 98 s
+  // into a 393 m walk. Budget 4 m/s and six seconds at the counter.
+  // The original 120 s timeout and single retry still apply.
+  const elapsed=now-goal.start;
+  if (elapsed>=90000 && !(goal.supplier && elapsed<105000 && remaining<=72 &&
+      elapsed+250*remaining+6000<=120000)) return false;
   return remaining>24 && remaining<=120 && goal.distance-remaining>=60 &&
     (!goal.entrance || distance(pose,goal.entrance)>12);
 }

@@ -286,6 +286,15 @@ def summarize(prior, rows, end, levels=None):
             counts["journeyResults"] += 1
             if e.get("near"):
                 counts["journeysWithPeers"] += 1
+                if e["near"] >= 2:
+                    counts["journeysWithMultiplePeers"] += 1
+            # Compare only paired samples from completed field visits.
+            # Older journals omitted the denominator. A plan may have a
+            # boolean 'known' flag before reaching its destination.
+            known, near = e.get("known"), e.get("near")
+            if type(known) is int and type(near) is int and 0 <= near <= known:
+                counts["journeyKnownAwards"] += known
+                counts["journeyPeerAwards"] += near
             if e.get("reason") == "measured":
                 counts["journeysMeasured"] += 1
                 if e.get("better"):

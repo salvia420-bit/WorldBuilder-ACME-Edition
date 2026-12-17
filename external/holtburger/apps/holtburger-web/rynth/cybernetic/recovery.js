@@ -35,14 +35,14 @@ function trackDamage(hold,pose,hp,now,gapMs=5000) {
 export function fieldRelease(c) {
   const { bot, memory:m } = c, { host, kernel, combat, loot, unwedge } = bot;
   let hold, chase, after=0;
-  return (pose,eligible,live) => {
+  return (pose,eligible,live,watchJourney=false) => {
     const hp=c.stats?.vitals?.[1], now=c.now, cell=pose?.objCellId & 0xffff;
     // A tired character chased a level-eight scout for 44 seconds as
     // a second group exhausted nine kit charges and all its stamina.
     // Healing can resume the same lock. Retain the damage and time on
     // that target across heals, but only release during actual combat.
     const id=combat.locked, st=c.stats?.vitals?.[3];
-    if (!eligible || !id || !m.quests.earlyExit || cell<1 || cell>64 ||
+    if (!(eligible || watchJourney) || !id || !m.quests.earlyExit || cell<1 || cell>64 ||
         pose.cellResolved===false || m.assignment || m.recoveringSince!=null ||
         !(hp?.current>0 && st?.current>0 && st.max>0) || m.withdrawing || now<after) {
       chase=undefined;
@@ -58,10 +58,17 @@ export function fieldRelease(c) {
       }
       chase.prev=hp.current;
       const run=m.fatigue, elapsedMs=now-chase.at;
-      if (run?.early && !run.dungeon && !run.surface && !run.supplier &&
-          !run.released && elapsedMs>=18000 && chase.hits>=3 && now-chase.hit<=5000 &&
+      // The warning can end a journey. Retain this lock's observations
+      // across that handoff, leaving the active journey in control.
+      // A peer in a crowd took 49 HP in 13 s despite an intervening
+      // heal. Waiting 18 s for a low-tier target missed that retreat.
+      const drained=chase.stamina-st.current;
+      const severe=elapsedMs>=10000 && hp.current<=.35*hp.max && drained>=.2*st.max;
+      const prolonged=elapsedMs>=18000 && drained>=.3*st.max;
+      if (eligible && run?.early && !run.dungeon && !run.surface && !run.supplier &&
+          !run.released && (prolonged || severe) && chase.hits>=3 && now-chase.hit<=5000 &&
           chase.damage>=.5*hp.max && hp.current<=.8*hp.max && st.current<=.35*st.max &&
-          chase.stamina-st.current>=.3*st.max && kernel.action==="Combat" &&
+          kernel.action==="Combat" &&
           !m.pending && !c.killPending && !loot?.pendingItem && !loot?.reservePickup &&
           !host.snap?.busy && !host.snap?.castBusy && !supplyBusy(c) && Array.isArray(live) &&
           (host.nearbyRangeM>=18 || host.nearbyRangeM===0) &&
@@ -70,11 +77,13 @@ export function fieldRelease(c) {
           (p.objCellId&65535)<=64 && Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=15);
         const levels=c.research?.creatureLevels, target=foes.find(p=>p.guid===id);
         const extra=foes.some(p=>p.guid!==id && levels?.[p.wcid]>=.75*c.stats.level);
-        if (target && levels?.[target.wcid]>0 && levels[target.wcid]<.8*c.stats.level && extra &&
+        const crowd=severe && new Set(foes.map(p=>p.guid)).size>=3;
+        if (target && levels?.[target.wcid]>0 &&
+            (crowd || prolonged && levels[target.wcid]<.8*c.stats.level && extra) &&
             combat.yieldForRetreat?.(id)) {
           run.released=true;
           c.emit("field-release",{state:"Combat",elapsedMs,damage:chase.damage,hp:hp.current,
-            stamina:st.current,level:levels[target.wcid],hits:chase.hits});
+            stamina:st.current,level:levels[target.wcid],hits:chase.hits,crowd:crowd || undefined});
           after=now+30000;
           chase=undefined;
         }

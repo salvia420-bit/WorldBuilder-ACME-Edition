@@ -241,8 +241,8 @@ class ReviewTest(unittest.TestCase):
                 (11, "retreat-xp", dict(at=11)),
                 (12, "journey", dict(at=12)),
                 (13, "journey-arrival", dict(at=13)),
-                (14, "journey-result", dict(at=14, reason="withdrawal", better=True)),
-                (15, "journey-result", dict(at=15, reason="measured", better=True, near=2)),
+                (14, "journey-result", dict(at=14, reason="withdrawal", better=True, known=True, near=0)),
+                (15, "journey-result", dict(at=15, reason="measured", better=True, near=2, known=5)),
                 (15, "field-transit-plan", dict(at=15)),
                 (15, "field-transit-result", dict(at=15, reached=True, duration=47500)),
                 (15, "field-transit-result", dict(at=15, reached=False, duration=12000)),
@@ -260,6 +260,9 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(report["events"]["doorRequests"], 3)
         self.assertEqual(report["events"]["doorCrossings"], 2)
         self.assertEqual(report["events"]["journeyResults"], 2)
+        self.assertEqual(report["events"]["journeysWithMultiplePeers"], 1)
+        self.assertEqual(report["events"]["journeyPeerAwards"], 2)
+        self.assertEqual(report["events"]["journeyKnownAwards"], 5)
         self.assertEqual(report["seconds"]["fieldTransfer"], 59.5)
         self.assertEqual(report["seconds"]["checkingRest"], 2.6)
         self.assertNotIn("1987600123", str(report))

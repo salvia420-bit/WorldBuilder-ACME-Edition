@@ -299,6 +299,12 @@ test("a restock walk pinned by a fight short of a shop can be replanned once wit
     {attempts:1},{distance:80},{streetLock:{pose:p,at:49000}},{streetLock:{pose:door,at:66000}}])
     assert.equal(resumeApproach({...shop,...change},p,74442),false);
   assert.equal(resumeApproach(shop,door,74442),false);
+  const late={...shop,supplier:true,streetLock:{pose:p,at:79000}};
+  assert.ok(resumeApproach(late,p,97779));
+  assert.equal(resumeApproach({...late,supplier:false},p,97779),false);
+  assert.equal(resumeApproach({...late,x:104},p,97779),false);
+  assert.equal(resumeApproach({...late,resumed:true},p,97779),false);
+  assert.equal(resumeApproach({...late,streetLock:{pose:p,at:98000}},p,105000),false);
 });
 
 test("leaving an outgrown field reduces voluntary low pulls even between walks and preserves defence",()=>{

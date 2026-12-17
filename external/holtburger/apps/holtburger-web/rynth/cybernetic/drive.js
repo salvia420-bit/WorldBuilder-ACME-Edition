@@ -475,7 +475,8 @@ export function drive(c) {
     const kitless=items.length>0 && !items.some(healingKit);
     withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless);
     conserving = !!fatigue?.observe(pose,live);
-    const free=study && !dungeon?.active && !study.active && !lab.onMission && !transfer?.focus();
+    const outdoor=study && !dungeon?.active && !lab.onMission && !transfer?.focus();
+    const free=outdoor && !study.active;
     if (trapped) {
       rescue=trapped(pose,free,kitless,live) || (free && elevatedStall(c,pose,live));
     }
@@ -524,7 +525,7 @@ export function drive(c) {
         if (bot.loot) bot.loot.deferNewCorpses=true;
       }
     }
-    release?.(pose,free,live);
+    release?.(pose,free,live,outdoor && !free);
     if (study && m.quests.earlyExit) observeGrounds(c,live);
     search?.(pose, hp, items, live);
     if (passageAttempt) {

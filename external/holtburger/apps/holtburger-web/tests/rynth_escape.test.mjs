@@ -114,6 +114,52 @@ test("a long dry walk with vitae admits just one local passive recovery contact"
   }
 });
 
+test("a flight from a crowded peer fight remembers damage across the journey handoff",()=>{
+  for (const change of ["clear","active","few","duplicate","safe","finishing","recent","different","low-drain",
+    "new","supply","pending","no-warning","shop","other-floor","unknown","not-watching"]) {
+    const {c,m,bot,host,hp,events,calls,supplies}=setup("Combat");
+    c.stats.level=15;hp.max=85;
+    c.stats.vitals[3].max=127;
+    host.TryGetTargetHealthFraction=()=>change==="finishing"?.18:.55;
+    host.CancelAttack=()=>calls.push("cancel");
+    host.StopStick=()=>calls.push("release");
+    const combat=bot.combat=new RynthCombatLoop(host,{log(){}});
+    Object.assign(combat,{locked:41,state:"ATTACK",mode:2,_engage:{target:41},_stuckTo:41});
+    const release=fieldRelease(c);
+    c.research.creatureLevels={1614:change==="unknown"?0:15,942:8,192:8};
+    const foe={...pose,x:51,kind:"creature",guid:41,wcid:1614};
+    const live=[foe,{...foe,guid:42,wcid:942}];
+    if (change!=="few") live.push({...foe,guid:change==="duplicate"?42:43,wcid:192,
+      z:pose.z+(change==="other-floor"?4:0)});
+    if (change==="shop") live.push({...pose,guid:44,kind:"vendor"});
+    for (const [at,life,stamina] of [[0,54,71],[3000,48,69],[4000,67,61],[8000,64,54],
+      [11000,59,49],[13000,24,44],[13200,24,44]]) {
+      m.elapsed=change==="recent"?at*.7:at;
+      hp.current=change==="safe" && life===24 ? 33:life;
+      c.stats.vitals[3].current=change==="low-drain" && at===0 ? 68:stamina;
+      if (at===13000) {
+        m.fatigue={start:at,before:44,early:change!=="no-warning"};
+        if (change==="different") combat.locked=42;
+        if (change==="new") combat.kills++;
+        if (change==="supply") supplies.status=()=>({inFlight:true});
+        if (change==="pending") m.pending={kind:"raise"};
+      }
+      const active=at<13200 || change==="active";
+      release(pose,!active,live,active && change!=="not-watching");
+      if (active) assert.equal(events.length,0,change);
+    }
+    const released=change==="clear";
+    assert.equal(!combat.locked,released,change);
+    assert.deepEqual(calls,released?["cancel","release"]:[],change);
+    if (released) {
+      assert.equal(events[0].crowd,true);
+      assert.equal(events[0].damage,49);
+      assert.equal(events[0].hits,4);
+      assert.equal(combat.unreachable.size,0);
+    }
+  }
+});
+
 test("a draining low-tier melee chase can yield once to a field retreat before exhaustion",()=>{
   for (const change of ["clear","almost","dead","predicted","cast","supply","loot","portal","alone",
       "single","slow","gap","swap","kill","fresh","peer","indoor","high","pending","busy","other","travel","repeat"]) {

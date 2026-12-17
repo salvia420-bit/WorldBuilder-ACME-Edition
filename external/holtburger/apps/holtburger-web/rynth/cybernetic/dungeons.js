@@ -3,7 +3,7 @@
 // a shortcut nor a successful UseDone is an entry receipt.
 import { isEnvCellId, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { distance } from "./trail.js";
-import { retrySupplier } from "./economy.js";
+import { healer, retrySupplier } from "./economy.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
 import { portalApproach, roomGoals, roomPressure } from "./rooms.js";
 import { dungeonRecovery } from "./recovery.js";
@@ -107,6 +107,27 @@ function clearForRecall(c,pose,live) {
     !live.some(p=>p.kind==="creature" && distance(pose,p)<30);
 }
 
+// A first-time buyer can miss both a healer and a shopkeeper without
+// seeing either stock list. Verify distinct placements personally
+// observed in this area. This is evidence of access trouble only.
+function missedShops(m,now,pose,live) {
+  if (live.some(p=>p.kind==="vendor" && distance(pose,p)<=12)) return false;
+  const failed=new Set();
+  let medicine=false,attempts=0;
+  for (const [key,v] of Object.entries(m.markets||{})) {
+    const p=m.seen?.[key.slice(5)];
+    if (!(p?.kind==="vendor" && p.wcid && key==="shop:"+p.wcid+":"+p.objCellId &&
+        isEnvCellId(p.objCellId) && p.observations>=2 && p.at<=now && now-p.at<=1800000 &&
+        v.blocked>=1 && v.failedAt<=now && now-v.failedAt<=1800000 && !v.quote &&
+        !(m.noKits?.[p.wcid]?.at>=now-3600000) && distance(pose,p)<480 &&
+        (healer(p) || /shopkeep|merchant|provisioner/i.test(p.name)))) continue;
+    failed.add(p.wcid);
+    medicine ||= healer(p);
+    attempts+=v.blocked;
+  }
+  return medicine && failed.size>=2 && attempts>=3;
+}
+
 // An old indoor quote can strand a character that cannot cross the
 // threshold. A kit sold to another traveller justifies *visiting*
 // a specific accessible stall. It does not establish a price or a buy.
@@ -121,14 +142,23 @@ export function supplyTown(c,pose,live,admits) {
       !(pack?.kits===0 && pack.kitUses===0 && pack.mainFree>=2 && pack.free>=2 &&
         pack.burdenPercent<150 && (pack.pyreals>=100 || pack.pyreals>=25 && pack.spares>=2) &&
         hp.current>=.78*hp.max && staminaFraction(stats)>=.5 && health?.deficit<=3 &&
-        health.pressure<=.4) || !clearForRecall(c,pose,live) ||
-      !encounterReview(c)?.low) return;
+        health.pressure<=.4) || !clearForRecall(c,pose,live)) return;
   const failed=Object.values(m.markets || {}).some(v=>v.blocked && v.quote?.kitCost>0 &&
     v.failedAt<=now && now-v.failedAt<=7200000);
-  if (!failed) return;
+  const access=!failed && pack.pyreals>=200 && hp.current>=.9*hp.max && staminaFraction(stats)>=.65 &&
+    missedShops(m,now,pose,live);
+  if (!access && !(failed && encounterReview(c)?.low)) return;
   const gates=network.gates.filter(p=>admits(p,"approach"));
   if (!gates.length) return;
-  const local=nearest(pose,gates),recall=distance(pose,local)>320;
+  const local=nearest(pose,gates),metres=distance(pose,local);
+  // If the last recall just brought us to a failed shop, a healthy
+  // pilot can still walk back to a known gate. Check this approach as
+  // well as the walk from the destination to the proven stall.
+  const walk=m.recallAfter>now && metres>320 && metres<=640 && !health.vitae &&
+    hp.current>=.95*hp.max && staminaFraction(stats)>=.7 && health.pressure<=.25 &&
+    !crossesHazard(worldXY(pose.objCellId,pose.x,pose.y),worldXY(local.objCellId,local.x,local.y),
+      approachHazards(c,research.regional || [],live));
+  const recall=metres>320 && !walk;
   const via=recall ? nearest(home,gates):local;
   if (recall && (!(now>=home.at && now-home.at<=7200000) || m.recallAfter>now || distance(home,via)>180)) return;
   let best;
@@ -138,7 +168,7 @@ export function supplyTown(c,pose,live,admits) {
     for (const p of town.shops || []) {
       const site=m.markets?.[p.supplierKey];
       const metres=distance({...p,z:0},town.landing);
-      if (p.samples<2 || !outside(p) || !p.supplierKey || !(metres<=460) ||
+      if (p.samples<(access ? 3:2) || !outside(p) || !p.supplierKey || !(metres<=460) ||
           (site?.blocked && !retrySupplier(m,p,pack.pyreals)) ||
           m.cooldown[p.supplierKey]>now || m.noKits?.[p.wcid]?.at>=now-3600000 ||
           crossesHazard(worldXY(town.landing.objCellId,town.landing.x,town.landing.y),

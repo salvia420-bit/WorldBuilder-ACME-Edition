@@ -787,7 +787,8 @@ export function fieldStudy(c) {
     const wait = interrupted ? interruptedWait : retry ? retryWait :
       promising ? 900000 : better ? 1800000 : 7200000;
     emit("journey-result", { key: run.key, reason, duration, xp, rate, previousRate: run.rate, better,
-      near:run.near, wait, retry, stopped:exhausted ? xy(pose) : undefined, prepMs:run.prepMs,
+      near:run.near,known:run.arrived!=null && Number.isInteger(run.known) ? run.known : undefined,
+      wait, retry, stopped:exhausted ? xy(pose) : undefined, prepMs:run.prepMs,
       viaHub:run.viaHub, viaTown:run.viaTown, transferMs:run.transferMs, restMs:run.restMs,
       target:run.target,matched:run.matched,challenge:run.challenge,fromLevel:run.fromLevel,
       travelMs: (run.arrived ?? c.now) - run.start, remaining: run.remaining,

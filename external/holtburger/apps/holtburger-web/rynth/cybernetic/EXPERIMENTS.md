@@ -1179,3 +1179,15 @@ changes were introduced and the last window predates the guard fix.
   (eight main), and 24 kit uses. A separate change now gives affordable
   urgent refills priority over sales. This confirms access and capacity.
   The next test is whether the new reserves translate into peer fights.
+* The fourth pilot's 05:59:09 withdrawal ended the journey, clearing
+  the original lock history before movement could take over. The
+  05:58:56–05:59:09 replay loses 49 HP across four hits and drops from
+  71 to 44 stamina. Retain evidence while the journey owns movement.
+  Require control to return before releasing a lock. The replay includes
+  a peer, a crowd and one heal. Its success cannot establish survival.
+* At 06:03:11 a merchant approach stopped after 97.8 s and 346 m of
+  progress. A second fight at the same spot consumed the previous
+  retry window. Allow one late recalculation for a supplier when the
+  remaining time pays for the walk and six seconds at the counter.
+  Separately test a nearby town gate after two distinct missed indoor
+  sellers, including a healer. Keep transfers separate from kit purchases.
