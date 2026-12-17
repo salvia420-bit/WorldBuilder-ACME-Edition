@@ -154,6 +154,13 @@ export function fieldRelease(c) {
             combat.yieldForRetreat?.(id)) {
           run.released=true;
           run.releasedAt=now;
+          // A pilot yielded at 32/191 stamina but never made a
+          // step before the next two locks. Keep the damage across
+          // that handoff only for a stalled, draining crowd.
+          if (drainingGroup && crowd && chase.damage>=.3*hp.max &&
+              st.current<=.2*st.max && hp.current>=.75*hp.max &&
+              distance(origin.pose,pose)<=.75)
+            run.pinned={damage:chase.damage,stamina:st.current,foes:foes.map(p=>p.guid)};
           c.emit("field-release",{state:"Combat",elapsedMs,damage:chase.damage,hp:hp.current,
             stamina:st.current,level:levels[target.wcid],hits:chase.hits,crowd:crowd || undefined,
             kitless:critical || undefined, exhausted:empty || undefined, peer:burst || undefined,
@@ -249,6 +256,29 @@ export function trappedTraveller(c) {
         return {stalledMs:now-hold.at,lost:hold.peak-hp.current,damage:hold.damage,
           hp:hp.current,stamina:c.stats.vitals[3].current,repeatRescue:true};
       return;
+    }
+    // Give the first step a chance. If the same four or more
+    // attackers still surround us, use the release window before
+    // another lock drains the reserve. The recall still needs a
+    // stationary wind-up and a fresh scan on every tick.
+    const origin=m.withdrawalOrigin, pin=origin?.pinned;
+    if (Array.isArray(pin?.foes) && fading && !kitless && m.withdrawing && origin.crowd && origin.released &&
+        now-origin.releasedAt>=750 && now-origin.releasedAt<=5500 && origin.peerAt<=origin.releasedAt &&
+        now-origin.peerAt>=3000 && now-origin.peerAt<=25000 && origin.pose && distance(pose,origin.pose)<=.75 &&
+        pin.damage>=.3*hp.max && hp.current>=.65*hp.max && stamina<=.2 &&
+        c.stats.vitals[3].current<=pin.stamina+1 && c.health?.load?.percent>100 && c.kitUses>=6 &&
+        (!c.goal || c.goal.kind==="scout" && c.goal.retreat) && pose.cellResolved!==false &&
+        m.returnPoint.at<=now && now-m.returnPoint.at<=7200000 &&
+        !isEnvCellId(m.returnPoint.objCellId) && distance(m.returnPoint,pose)>=480 &&
+        c.bot.combat.underAttack?.()===true && !loot?.pendingItem && !loot?.reservePickup && !c.killPending &&
+        !supplyBusy(c) && !host?.snap?.busy && !host?.snap?.castBusy && host?.RecallToLifestone &&
+        (host.nearbyRangeM>=48 || host.nearbyRangeM===0)) {
+      const levels=c.research?.creatureLevels;
+      const close=fieldFoes(host,pose,live).filter(p=>pin.foes.includes(p.guid) &&
+        levels?.[p.wcid]>0 && distance(pose,p)<=6);
+      if (new Set(close.map(p=>p.guid)).size>=4 && close.some(p=>levels[p.wcid]>=.8*c.stats.level))
+        return {stalledMs:now-origin.peerAt,damage:pin.damage,hp:hp.current,
+          stamina:c.stats.vitals[3].current,pinned:true,crowd:true,remaining:close.length};
     }
     // A second kill at the same spot left a brief opening before the
     // next lock drained the last stamina. Observe actual loss through

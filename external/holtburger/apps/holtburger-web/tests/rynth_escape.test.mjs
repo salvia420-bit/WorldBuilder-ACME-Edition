@@ -521,6 +521,67 @@ test("a kit cannot cancel a crowded withdrawal at 8/151 stamina",()=>{
   }
 });
 
+test("a stationary crowd still pinning a released fighter can trigger a recall before the next lock",()=>{
+  for(const mode of ["clearance","moved","expired","near","old","few","new","far","quiet","unknown",
+    "moving","kit","spent","restored","busy","attack","casting","gate","cooldown","early","short"]) {
+    const {c,m,bot,hp,host}=setup("Combat");
+    const st=c.stats.vitals[3]={max:191,current:74};
+    hp.max=131;
+    c.stats.level=24;
+    c.kitUses=169;
+    c.health={load:{percent:109}};
+    c.research.creatureLevels={7087:20,1614:15};
+    const t=m.elapsed=1000000;
+    m.returnPoint={...pose,objCellId:0xabd20001,at:t-80000};
+    const live=[7087,7087,1614,1614].map((wcid,i)=>({...pose,guid:42+i,wcid,kind:"creature",x:pose.x+i+1}));
+    Object.assign(bot.combat,{locked:42,underAttack:()=>true,yieldForRetreat(){
+      this.locked=0;
+      return true;
+    }});
+    const release=fieldRelease(c),leave=fieldWithdrawal(c),rescue=trappedTraveller(c);
+    for(const [at,h,e] of [[0,120,74],[3500,114,65],[6200,94,51],[8000,125,39],[10200,110,32]]) {
+      m.elapsed=t+at;
+      hp.current=h;
+      st.current=e;
+      host.snap.busy=at<10000;
+      leave.observe(pose,hp,true,false,live);
+      release(pose,true,live);
+    }
+    assert.equal(m.withdrawalOrigin.pinned.damage,41);
+    c.goal={...goal,retreat:true};
+    bot.kernel.action="Progression";
+    m.elapsed+=mode==="early"?500:mode==="expired"?5501:1000;
+    if(mode==="near")m.returnPoint.objCellId=0xabce0001;
+    if(mode==="old")m.returnPoint.at=c.now-7200001;
+    if(mode==="few")live.pop();
+    if(mode==="new")live[1].guid=99;
+    if(mode==="far")live[1].x+=7;
+    if(mode==="quiet")bot.combat.underAttack=()=>false;
+    if(mode==="unknown")live[1].wcid=71;
+    if(mode==="moving")delete c.goal.retreat;
+    if(mode==="kit")c.kitUses=0;
+    if(mode==="spent")hp.current=62;
+    if(mode==="restored")st.current=40;
+    if(mode==="busy")m.pending={};
+    if(mode==="attack")bot.combat.locked=45;
+    if(mode==="casting")host.snap.castBusy=true;
+    if(mode==="gate")live.push({...pose,kind:"portal"});
+    if(mode==="cooldown")m.rescueAfter=c.now+20000;
+    if(mode==="short")host.nearbyRangeM=36;
+    const check=()=>rescue(mode==="moved"?{...pose,x:pose.x+1}:pose,true,false,live);
+    const decision=check();
+    assert.equal(!!decision,mode==="clearance",mode);
+    if(decision) {
+      assert.ok(decision.pinned && decision.crowd && decision.remaining===4);
+      m.elapsed+=2500;
+      delete c.goal;
+      assert.equal(check().damage,41);
+      live.pop();
+      assert.equal(check(),undefined);
+    }
+  }
+});
+
 test("an exhausted mixed crowd warrants a walk before kits or stamina run out",()=>{
   for (const mode of ["walk","fatigue","thin","duplicate","other","unknown","far","vendor","quest",
       "door","stamina","quiet","unread","safe","stale","fresh","single","lost","busy","heal","finishing"]) {
