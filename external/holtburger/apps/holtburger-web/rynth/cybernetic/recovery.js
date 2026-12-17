@@ -101,7 +101,7 @@ export function fatigueAttacker(c,pose,live) {
 // planner, combat and recall gates to decide what to do next.
 export function fieldRelease(c) {
   const { bot, memory:m } = c, { host, kernel, combat, loot, unwedge } = bot;
-  let hold, chase, after=0;
+  let hold, chase, warning, after=0;
   return (pose,eligible,live,watchJourney=false,kitless=false) => {
     const hp=c.stats?.vitals?.[1], now=c.now, cell=pose?.objCellId & 0xffff;
     // A tired character chased a level-eight scout for 44 seconds as
@@ -143,7 +143,20 @@ export function fieldRelease(c) {
         hp.current<=.32*hp.max && elapsedMs>=10000 && now-chase.hit<=2500;
       // A kit can absorb the first burst and spend the last stamina
       // at the same time. Keep observing that lock across the heal.
-      const burst=peer && elapsedMs>=6000 && chase.damage>=.5*hp.max && hp.current<=.8*hp.max;
+      // A kit can finish just as melee switches to the second attacker.
+      // Keep the burst for this withdrawal only. The current lock and a
+      // second member of that same group must still be in melee range.
+      if (peer && origin.pair && warning?.origin!==origin && hp.current<.45*hp.max &&
+          chase.hits>=2 && chase.damage>=.5*hp.max && now-chase.hit<=2500 &&
+          c.kitUses>0 && combat.underAttack?.()===true) {
+        const foes=fieldFoes(host,pose,live);
+        if (overmatchedPair(c,pose,foes)) warning={...chase,origin,recorded:now,
+          low:hp.current,uses:c.kitUses,ids:new Set(foes.map(p=>p.guid))};
+      }
+      const afterKit=peer && origin===warning?.origin && now>=warning.recorded && now-warning.recorded<=5000 &&
+        combat.kills===warning.kills && c.kitUses>=0 && c.kitUses<warning.uses &&
+        hp.max===warning.max && hp.current>warning.low && combat.underAttack?.()===true;
+      const burst=afterKit || peer && elapsedMs>=6000 && chase.damage>=.5*hp.max && hp.current<=.8*hp.max;
       const caster=peer && origin.caster===id && elapsedMs>=10000 && chase.hits>=2 &&
         chase.damage>=.35*hp.max && now-chase.hit<=5000 && hp.current<=.8*hp.max &&
         st.current<=.4*st.max && c.kitUses>0 && chase.uses-c.kitUses>=3;
@@ -164,7 +177,7 @@ export function fieldRelease(c) {
         (prolonged || severe) && hp.current<=.8*hp.max && st.current<=.35*st.max;
       const sustained=(critical || tired || empty || burst) && chase.hits>=3 &&
         now-chase.hit<=5000 && chase.damage>=(empty ? .4:.5)*hp.max;
-      if (eligible && (sustained || early || caster) && !run.released &&
+      if (eligible && (sustained || early || caster || afterKit) && !run.released &&
           kernel.action==="Combat" &&
           !m.pending && !c.killPending && !loot?.pendingItem && !loot?.reservePickup &&
           !host.snap?.busy && !host.snap?.castBusy && !supplyBusy(c)) {
@@ -177,7 +190,8 @@ export function fieldRelease(c) {
         const draining=tired && prolonged && run.stressed && !empty;
         const crowd=early ? pressed(c,pose,foes) :
           (critical || severe || empty || burst || draining) && new Set(foes.map(p=>p.guid)).size>=3;
-        const pair=burst && origin.pair && overmatchedPair(c,pose,foes);
+        const pair=burst && origin.pair && overmatchedPair(c,pose,afterKit ?
+          foes.filter(p=>warning.ids.has(p.guid)) : foes);
         const weak=target && !early && (prolonged || critical) && levels?.[target.wcid]<.8*c.stats.level && extra;
         const unsafe=peer && origin.caster ? caster && loneCaster(c,foes)===id :
           burst && origin.pair ? pair : crowd || weak;
@@ -191,8 +205,9 @@ export function fieldRelease(c) {
               st.current<=.2*st.max && hp.current>=.75*hp.max &&
               distance(origin.pose,pose)<=.75)
             run.pinned={damage:chase.damage,stamina:st.current,foes:foes.map(p=>p.guid)};
-          c.emit("field-release",{state:"Combat",elapsedMs,damage:chase.damage,hp:hp.current,
-            stamina:st.current,level:levels[target.wcid],hits:chase.hits,crowd:crowd || undefined,
+          const loss=afterKit ? warning : chase;
+          c.emit("field-release",{state:"Combat",elapsedMs:now-loss.at,damage:loss.damage,hp:hp.current,
+            stamina:st.current,level:levels[target.wcid],hits:loss.hits,crowd:crowd || undefined,afterKit:afterKit || undefined,
             kitless:critical || undefined, exhausted:empty || undefined, peer:burst || undefined,caster:caster || undefined,
             draining:drainingGroup || draining && crowd || undefined,pair:pair || undefined,early:early || undefined});
           after=now+30000;
