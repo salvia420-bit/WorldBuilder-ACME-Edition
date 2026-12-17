@@ -1121,8 +1121,8 @@ export function drive(c) {
         emit("door-continue", { guid: passageAttempt.door.guid });
         legs.shift();
       }
-      if (adaptive && m.quests.earlyExit && !trip && (goal.kind === "shop" || goal.kind === "revisit")) {
-        goal.approachStep = approachStep(pose, legs[0], (x, y) => h.s?.terrainHeightAt?.(x, y));
+      if (adaptive && m.quests.earlyExit && !trip) {
+        goal.approachStep = approachStep(pose, legs[0], (x, y) => h.s?.terrainHeightAt?.(x, y),goal);
         if (goal.approachStep) legs = [goal.approachStep];
       }
       // Use the same gate search when leaving a known shopping area,

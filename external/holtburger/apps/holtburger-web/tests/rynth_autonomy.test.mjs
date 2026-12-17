@@ -2527,6 +2527,28 @@ test("an alternate entrance can require backing out of a street narrower than th
   }
 });
 
+test("a progressing 250 m report uses short street legs and preserves the final interaction",()=>{
+  const from={objCellId:0x7f660019,x:74,y:14,z:20};
+  const end={lb:0x7e65001a,x:74,y:45,z:14,arriveM:1.6};
+  const guard={kind:"talk",contract:{contact:33805,report:true}};
+  const metres=(p,q)=>Math.hypot(worldX(p.objCellId,p.x)-worldX(q.lb,q.x),
+    worldY(p.objCellId,p.y)-worldY(q.lb,q.y));
+  for (const goal of [guard,{kind:"give",trade:{trophy:10844}},{kind:"shop"},{kind:"revisit"}]) {
+    let pose=from;
+    for(let i=0;i<3;i++) {
+      const step=approachStep(pose,end,()=>16,goal);
+      assert.ok(Math.abs(metres(pose,step)-72)<.01);
+      pose={...step,objCellId:step.lb};
+    }
+    assert.ok(metres(pose,end)<40);
+    assert.equal(approachStep(pose,end,()=>16,goal),undefined);
+  }
+  for(const kind of ["hunt","portal","give","talk","scout","retrace"])
+    assert.equal(approachStep(from,end,()=>16,{kind}),undefined);
+  for(const extra of [{lb:0x7e650101},{portal:true},{stitch:true},{timeoutMs:45000}])
+    assert.equal(approachStep(from,{...end,...extra},()=>16,guard),undefined);
+});
+
 test("a distant task across two seams can use a narrow street before reaching a blind corner",()=>{
   const id=0xda55002e, ox=worldX(id,0), oy=worldY(id,0);
   const from={objCellId:id,x:120.5,y:128.2,z:20};

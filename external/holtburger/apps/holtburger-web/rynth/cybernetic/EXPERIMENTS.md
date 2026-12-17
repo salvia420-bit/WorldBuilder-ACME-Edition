@@ -1540,3 +1540,11 @@ changes were introduced and the last window predates the guard fix.
   positioned awards per type in each retained 144 m square. Age
   each vote independently at selection and periodically discard
   old coordinates. Preserve the separate long-run XP comparison.
+- At 09:29 UTC a level 28 pilot reached Yaraq via the Town
+  Network. The Royal Guard reported 14 of 15 and the next level 30
+  Mukkir brought the counter to 15. The 250 m reporting walk failed
+  at the 30 s leg limit despite covering 215 m. On the next approach
+  the guard paid 156,000 XP at 09:34:27. Use the existing 72 m
+  outdoor steps for contract talks and trophy hand-ins. Preserve
+  the ordinary deadline, check terrain again on each leg, and
+  still require the exact recipient and reward evidence.
