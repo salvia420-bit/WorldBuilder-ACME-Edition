@@ -25,7 +25,7 @@ const onApproach = c => {
 // A remembered spawn cannot turn one creature into a group.
 function fieldGroups(c,pose,live) {
   const {level,vitals}=c.stats, hp=vitals?.[1], stamina=vitals?.[3];
-  const groups=new Set();
+  const groups=new Map();
   if (!(level>=10 && hp?.max>0 && stamina?.max>0)) return groups;
   const tired=stamina.current<.4*stamina.max || hp.current<.8*hp.max || c.kitUses===0;
   const minimum=tired ? .55*level : .75*level;
@@ -55,14 +55,32 @@ function fieldGroups(c,pose,live) {
       if (levels[q.wcid]>=minimum) hard++;
     }
     if (hard>=limit || close.length>=swarm)
-      for (const q of close) if (close.length>=swarm || levels[q.wcid]>=minimum) groups.add(q);
+      for (const q of close) if (close.length>=swarm || levels[q.wcid]>=minimum) groups.set(q,undefined);
     // Three low creatures can hold a traveller long enough for a
     // second group to arrive. Give a clear heading a chance sooner
     // on the way to a peer site. Stop at the edge of the target area.
     if (travelling && close.length>=3) {
       const weak=close.filter(q=>levels[q.wcid]<.6*level);
-      if (weak.length>=3) for (const q of weak) groups.add(q);
+      if (weak.length>=3) for (const q of weak) groups.set(q,undefined);
     }
+  }
+  // The same 32 m exclusion for every pack repeatedly sent a healthy
+  // traveller backwards around three 10 m sentries. Stay outside the
+  // entire group. Only scale the margin on a verified quiet approach.
+  if (passing && groups.size>=3 && groups.size<=4 && c.kitUses>=8 &&
+      hp.current>=.9*hp.max && stamina.current>=.6*stamina.max &&
+      !c.health?.vitae && c.health?.pressure<=.25 && c.health.deficit<=2 &&
+      !c.memory.withdrawing && !c.memory.fatigue && !(c.memory.danger?.until>c.now)) {
+    const margins=new Map();
+    for (const p of groups.keys()) {
+      const range=awareness(p,levels);
+      const margin=Math.max(18,range+6);
+      if (!(range>0 && levels[p.wcid]<.6*level && distance(pose,p)>margin)) return groups;
+      if (live.some(q=>q.kind==="creature" && !groups.has(q) && q.objCellId &&
+          distance(p,q)<=26 && awareness(q,levels)!==0)) return groups;
+      margins.set(p,margin);
+    }
+    return margins;
   }
   return groups;
 }
@@ -88,7 +106,7 @@ export function newThreat(c,pose,live) {
     const t=Math.max(0,Math.min(length,((a-x)*dx+(b-y)*dy)/length));
     // Preserve a chosen escape unless the rest of that walk would
     // actually enter a new group. Reconsider once per divert cooldown.
-    const buffer=clearing ? 12 : bufferFor(levels[p.wcid],c.stats.level,onApproach(c));
+    const buffer=clearing ? 12 : groups.get(p) ?? bufferFor(levels[p.wcid],c.stats.level,onApproach(c));
     if (Math.hypot(a-x-dx*t/length,b-y-dy*t/length)<Math.min(gap-(clearing?3:.5),buffer)) return p;
   }
 }
@@ -112,7 +130,7 @@ export function saferHeading(c,pose,live,options) {
     if (p.kind !== "creature" || !p.objCellId || isEnvCellId(p.objCellId) ||
         !(levels[p.wcid] > level + 3 && !trialContact(c.memory,p) || groups.has(p))) continue;
     const [u,v] = point(p), here = Math.hypot(u-x,v-y);
-    if (here <= 150) risks.push({dx:u-x,dy:v-y,here,level:levels[p.wcid]});
+    if (here <= 150) risks.push({dx:u-x,dy:v-y,here,level:levels[p.wcid],margin:groups.get(p)});
   }
   if (!risks.length) return options;
   function clearance(g) {
@@ -121,7 +139,7 @@ export function saferHeading(c,pose,live,options) {
     const end=Math.min(d,96)/d;
     let worst=48, exposure=0;
     for (const p of risks) {
-      const buffer=bufferFor(p.level,level,onApproach(c));
+      const buffer=p.margin ?? bufferFor(p.level,level,onApproach(c));
       const t=Math.max(0,Math.min(end,(p.dx*dx+p.dy*dy)/(d*d)));
       const closest=Math.hypot(p.dx-t*dx,p.dy-t*dy);
       const away=Math.hypot(p.dx-end*dx,p.dy-end*dy)-p.here;

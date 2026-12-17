@@ -1335,3 +1335,13 @@ changes were introduced and the last window predates the guard fix.
   recall at 07:09:44 with 44 HP and no kit. It returned at 07:09:59
   and later had 39 charges. This is one observed recovery. The next
   journey yielded four matched encounters at level 15 before fatigue.
+* A level 31 pilot turned around level 8 groups at least six times
+  during the minute before its 07:20:09 stall. The level 28 pilot
+  made six turns for level 15 groups in the last minute of a second
+  trip ending at 07:23:45. Both had abundant stamina and charges.
+  During a healthy journey to peers, give each member of an isolated
+  group of three or four known weaker creatures its ACE sight range
+  plus six metres, with an 18 m minimum. Check the same clearance at
+  selection and in motion. Test the wider clearance with an unknown
+  neighbour, a swarm, recent aggression or reduced reserves. This
+  leaves every higher-level threat's clearance unchanged.

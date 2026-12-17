@@ -500,6 +500,31 @@ test("a verified retaliatory group does not force a diversion on the way to a pe
   assert.equal(newThreat(c,from,group.map(p=>({...p,name:"Unknown"})))?.guid,1);
 });
 
+test("a healthy traveller can pass a known low group outside its awareness but still avoids contact",()=>{
+  const from={...pose,x:90,y:90},goal={...from,kind:"scout",x:138,start:1000};
+  const c={now:3000,memory:{seen:{},prospects:{open:{challenge:true,target:30,remaining:900}}},
+    stats:{level:31,vitals:{1:{current:154,max:154},3:{current:211,max:220}}},
+    health:{pressure:.1,deficit:0},kitUses:29,
+    research:{creatureLevels:{940:8,223:8}},bot:{combat:{underAttack:()=>false}},goal};
+  const group=[1,2,3].map(guid=>({...from,kind:"creature",guid,wcid:940,name:"Drudge Sneaker",x:119+guid,y:112}));
+  const away={...goal,x:42};
+  const check=(expected,rows=group)=>{
+    assert.equal(newThreat(c,from,rows)?.guid,expected?1:undefined);
+    assert.equal(saferHeading(c,from,rows,[goal,away])[0].x,expected?away.x:goal.x);
+  };
+  check(false);
+  check(true,group.map(p=>({...p,y:107})));
+  check(true,group.map(p=>({...p,wcid:223,name:"Reedshark Pup"})));
+  check(true,[...group,{...group[0],guid:4,wcid:99}]);
+  check(true,[...group,{...group[0],guid:4},{...group[0],guid:5}]);
+  for (const [obj,key,value] of [[group[1],"name","Unknown"],[c,"kitUses",4],
+      [c.bot.combat,"underAttack",()=>true],[c.stats.vitals[3],"current",90],
+      [c.health,"vitae",{multiplier:.96}],[c.health,"pressure",.3],[c.memory,"withdrawing",true]]) {
+    const old=obj[key]; obj[key]=value; check(true); obj[key]=old;
+  }
+  check(false);
+});
+
 test("the Auroch level supplement requires cited ACC agreement and the live ACE identity",()=>{
   const evidence={kind:"creature",name:"Auroch Cow",property:"level",value:"9",refs:["table"]};
   const levels=passiveLevels([evidence],new Set());
