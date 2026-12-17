@@ -5,7 +5,7 @@ import { isEnvCellId, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { distance } from "./trail.js";
 import { routeExposure } from "./landscape.js";
 import { localAlternative, paidStall } from "./resupply.js";
-import { healer, retrySupplier } from "./economy.js";
+import { healer, retrySupplier, tradeRoom, paidOffers } from "./economy.js";
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
 import { portalApproach, roomGoals, roomPressure } from "./rooms.js";
@@ -517,10 +517,18 @@ function preparationHealth(c) {
 // A quiet walk to a nearby gate can secure a refill before the last
 // charge. During the hunting cooldown only allow the original, confirmed
 // dungeon return. In the field prefer an accessible local shop first.
-function provenRefill(c,pose,live,admits,pack,afterReturn) {
+function provenRefill(c,pose,live,admits,pack,afterReturn,items) {
   const {memory:m,now,stats,health}=c, history=m.dungeons, home=m.returnPoint;
   const net=c.research.dungeons.network,hp=stats.vitals[1],host=c.bot?.host;
   const empty=pack?.kits===0 && pack.kitUses===0;
+  // A pilot reached 5/189 stamina carrying nine kits. Repeated
+  // fatigue and a defense penalty can justify a sale even though
+  // another healing kit would be of little use.
+  const demand=m.staminaDemand;
+  const selling=!afterReturn && items?.length>0 && pack?.kits>0 && pack.kitUses>=6 &&
+    pack.burdenPercent>=120 && pack.burdenPercent<150 && m.meleeBuild &&
+    demand?.at<=now && now-demand.at<3600000 && (demand.n>=2 || demand.low<=.1) &&
+    !!host?.TryGetPackRoom && !(m.saleVisit?.until>now);
   // The last charge can last for hours when scouting. A failed
   // entrance at a healer we paid is reason to try the outdoor
   // alternative even while restoring a modest vitae penalty.
@@ -528,11 +536,11 @@ function provenRefill(c,pose,live,admits,pack,afterReturn) {
   const sample=encounterReview(c);
   const depleted=!afterReturn && empty && sample?.low;
   if (!(net && history && host && stats.level>=10 && outside(home) && home.at<=now &&
-      (empty && !afterReturn || pack?.kits===1 && Number.isInteger(pack.kitUses) && pack.kitUses>=1 && pack.kitUses<=4) &&
+      (selling || empty && !afterReturn || pack?.kits===1 && Number.isInteger(pack.kitUses) && pack.kitUses>=1 && pack.kitUses<=4) &&
       pack.mainFree>=2 && pack.free>=2 && pack.burdenPercent<150 && pack.pyreals>50 &&
-      hp.current>=(depleted ? .81:.95)*hp.max && hp.max>=(replacement ? .90:.95)*health?.expected &&
-      health.deficit<=3 && health.pressure<=(afterReturn ? .8:.4) &&
-      (!health.vitae || replacement && health.vitae.multiplier>=Math.fround(.90)) && staminaFraction(stats)>=.75 &&
+      hp.current>=(depleted ? .81:selling ? .9:.95)*hp.max && hp.max>=(replacement ? .90:.95)*health?.expected &&
+      health.deficit<=3 && health.pressure<=(afterReturn ? .8:selling ? .5:.4) &&
+      (!health.vitae || replacement && health.vitae.multiplier>=Math.fround(.90)) && staminaFraction(stats)>=(selling ? .5:.75) &&
       (host.nearbyRangeM>=48 || host.nearbyRangeM===0)) ||
       history.transferAfter>now || history.networkAfter>now ||
       m.resupply?.until>now-900000 || m.shopAfter>now || !clearForRecall(c,pose,live) ||
@@ -544,7 +552,8 @@ function provenRefill(c,pose,live,admits,pack,afterReturn) {
         sample.near*3<=sample.samples && !sample.leftPeers) || m.injury?.at>home.at) return;
   } else {
     if (!(sample?.low || (empty || replacement) && dryField(c)) || m.prospects?.open || m.cooldown.recall>now ||
-        m.injury?.at>now-120000 || [...(c.atlas || []),...live].some(p=>localAlternative(c,pose,p,pack.pyreals))) return;
+        m.injury?.at>now-(selling ? 30000:120000) ||
+        [...(c.atlas || []),...live].some(p=>localAlternative(c,pose,p,pack.pyreals))) return;
   }
   const gates=net.gates.filter(p=>admits(p,"approach"));
   const local=nearest(pose,gates);
@@ -553,12 +562,13 @@ function provenRefill(c,pose,live,admits,pack,afterReturn) {
   // recent landing close to a gate can shorten the trip. The home
   // phase must confirm the actual landing before the approach starts.
   const recall=distance(pose,local)>480;
-  if (recall && (!(depleted || replacement) || !host.RecallToLifestone ||
+  if (recall && (!(depleted || replacement || selling) || !host.RecallToLifestone ||
       m.recallAfter>now || now-home.at>7200000)) return;
   const from=recall ? home : pose,gate=recall ? nearest(home,gates):local;
   if (recall && distance(home,gate)>180 || crossesHazard(worldXY(from.objCellId,from.x,from.y),
       worldXY(gate.objCellId,gate.x,gate.y),approachHazards(c,c.research.regional || [],live,
         afterReturn || recall ? home : undefined))) return;
+  const room=selling && tradeRoom(host,items,m);
   let best;
   for (const town of net.towns) {
     if (history.townUntil?.[town.gate.wcid]>now || distance(pose,town.landing)<1200 ||
@@ -566,11 +576,14 @@ function provenRefill(c,pose,live,admits,pack,afterReturn) {
     for (const stall of town.shops || []) {
       const key=stall.supplierKey;
       if (!key || paidStall(c,key,town.landing)!==stall || !(m.markets[key].kitPaid<=pack.pyreals-50)) continue;
+      const offers=selling && paidOffers(m,key,room);
+      if (selling && offers<2) continue;
       const metres=distance(town.landing,stall);
       if (!best || metres<best.plan.metres)
         best={lb:net.lb,gate,town,home:recall ? {...home}:undefined,
           plan:{supplier:key,viaTown:town.name,metres,samples:stall.samples,reserveUses:0,
-            refill:pack.kitUses,...(replacement && {replacement:true})}};
+            ...(selling ? {offers,supplyBurden:pack.burdenPercent,reserveUses:6}:{refill:pack.kitUses}),
+            ...(replacement && {replacement:true})}};
     }
   }
   return best;
@@ -636,8 +649,8 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   const results = [], excluded = {}, transfers=[];
   const group=!inHub && productiveGroup(c,pose,live);
   const paid=!inHub && health?.vitae && recentPeerGroup(c,pose,live);
-  if (!inHub && !group && !afterRest && live && pack?.kitUses<=4) {
-    const transfer=provenRefill(c,pose,live,admits,pack,false);
+  if (!inHub && !group && !afterRest && live && (pack?.kitUses<=4 || pack?.burdenPercent>=120)) {
+    const transfer=provenRefill(c,pose,live,admits,pack,false,items);
     if (transfer) return {options:[],transfer};
   }
   const onward=!inHub && !group && !afterRest && history?.transferAfter>c.now && pack?.kits>=2 && pack.kitUses>=20 &&
@@ -1223,7 +1236,7 @@ export function dungeonStudy(c,field) {
         prepMs:prep ? c.now-prep.start : undefined};
       emit("field-transit-plan",{lb:site.lb,wcid:run.gate.wcid,level:run.level,
         supplier:run.outdoor.supplier,refill:run.outdoor.refill,missedDoors:run.outdoor.missedDoors,
-        supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,
+        supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,offers:run.outdoor.offers,
         replacement:run.outdoor.replacement,afterDeath:run.outdoor.afterDeath,afterSupply:run.outdoor.afterSupply,
         trophy:run.outdoor.trophy,
         target:run.outdoor.target,creature:run.outdoor.wcid,metres:run.outdoor.metres,
@@ -1465,12 +1478,15 @@ export function dungeonStudy(c,field) {
         const stall=town?.shops?.find(p=>p.supplierKey===run.outdoor.supplier);
         const pack=c.pack();
         const refill=run.outdoor.refill;
-        const verify=refill!=null || run.outdoor.missedDoors;
+        const selling=run.outdoor.offers>=2;
+        const verify=selling || refill!=null || run.outdoor.missedDoors;
         // Spending the last charge en route makes the same stall more
         // urgent. Any newly acquired stock requires a fresh decision.
         const needsKit=pack?.kits===0 && pack.kitUses===0 || refill>0 && pack?.kits===1 &&
           Number.isInteger(pack.kitUses) && pack.kitUses>0 && pack.kitUses<=refill;
-        const valid=verify && needsKit &&
+        const sale=selling && pack?.kitUses>=6 && pack.burdenPercent>100 &&
+          paidOffers(m,run.outdoor.supplier,tradeRoom(c.bot.host,items,m))>0;
+        const valid=verify && (selling ? sale:needsKit) &&
           pack.free>=2 && pack.burdenPercent<150 &&
           stall && paidStall(c,run.outdoor.supplier,pose)===stall &&
           m.markets[run.outdoor.supplier].kitPaid<=pack.pyreals-50;
@@ -1478,7 +1494,8 @@ export function dungeonStudy(c,field) {
             pack.mainFree<2 || hp.current<.7*hp.max || staminaFraction(c.stats)<.35 ||
             crossesHazard(worldXY(pose.objCellId,pose.x,pose.y),worldXY(stall.objCellId,stall.x,stall.y),
               approachHazards(c,town.grounds,live))) return finish("reassess");
-        m.resupply={key:stall.supplierKey,stall,refill,arrivedAt:c.now,until:c.now+600000};
+        if (selling) m.saleVisit={key:stall.supplierKey,stall,arrivedAt:c.now,until:c.now+600000};
+        else m.resupply={key:stall.supplierKey,stall,refill,arrivedAt:c.now,until:c.now+600000};
         m.shopAfter=c.now;
         return finish("arrived");
       }

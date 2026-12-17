@@ -121,6 +121,20 @@ export function keepLight(memory,burden) {
     (memory.limitLoot ? burden>92 : burden>=98);
 }
 
+// A loaded hunter can have plenty of kits. Plan a return only on
+// evidence that this exact placement has paid for our loot and its
+// last terms still cover the particular weapons now in the pack.
+export function paidOffers(memory,key,room) {
+  const site=memory.markets?.[key],quote=site?.quote,t=quote?.terms,now=memory.elapsed;
+  if (!(room?.heavy && room.main?.free>=1 && room.freeItemSlots>=2 && room.weapons?.length &&
+      site?.blocked===0 && Number.isFinite(site.sold) && site.sold>=0 && now>=site.sold && now-site.sold<43200000 &&
+      Number.isFinite(quote?.at) && quote.at>=0 && now>=quote.at && now-quote.at<21600000 &&
+      Number.isInteger(t?.buyAcceptCategories) && Number.isFinite(t.buyMultiplier) && t.buyMultiplier>0) ||
+      memory.cooldown?.[key]>now) return 0;
+  return room.weapons.filter(i=>(t.buyAcceptCategories & i.itemType) &&
+    vendorAcceptability(t,i)===VENDOR_ACCEPT.OK && vendorSaleCredit(i,t)>0).length;
+}
+
 export function rememberStock(memory, { wcid, name }, rows) {
   if (!wcid || !name || !rows?.length) return;
   const missing = memory.noKits ??= {};

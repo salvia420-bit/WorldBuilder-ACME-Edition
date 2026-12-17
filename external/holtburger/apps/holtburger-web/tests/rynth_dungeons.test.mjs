@@ -1458,6 +1458,51 @@ test("two independently observed Town Network transfers can start a surface jour
     d.observe(landing,[],[]);
     assert.equal(m.resupply?.key,mode==="price"?undefined:key,mode);
   }
+  // Fresh had 184 kit charges and hit 5 stamina carrying five bows.
+  // A high kit count cannot substitute for a buyer. Require fresh
+  // personal terms and appraise the actual load again on arrival.
+  for (const mode of ["sale","one","young","stale","no-sale","no-proof","no-fatigue","combat",
+    "changed","new-stock","relieved","lost-buyer","regular","no-price"]) {
+    const {c,m,d,town,events}=make();
+    const key="shop:22:976,272",stall={...landing,objCellId:0x7a220001,wcid:22,name:"Shopkeeper",
+      kind:"vendor",via:"placed",supplierKey:key,samples:6};
+    town.shops=[stall]; town.grounds=[];
+    const terms={buyAcceptCategories:mode==="regular"?1:256,buyMultiplier:mode==="no-price"?0:.2};
+    m.markets={[key]:{blocked:0,kitPaid:17,bought:c.now-60000,sold:mode==="no-sale"?undefined:c.now-59000,
+      quote:{at:mode==="stale"?c.now-21600000:c.now-62000,kitCost:17,terms}}};
+    m.meleeBuild=mode!=="no-proof";
+    m.loot={22:311,44:311};
+    m.staminaDemand={n:mode==="no-fatigue"?1:2,at:c.now-60000,low:.2};
+    c.bot.host.nearbyRangeM=60;
+    c.bot.combat.underAttack=()=>mode==="combat";
+    c.health.expected=112;
+    let burden=mode==="young"?119:144;
+    c.pack=()=>({kits:10,kitUses:184,pyreals:122,free:12,mainFree:4,burdenPercent:burden});
+    c.bot.host.TryGetPackRoom=()=>({main:{free:4},freeItemSlots:12});
+    c.bot.host.TryGetBurden=()=>burden;
+    c.bot.host.TryGetObjectDescFlags=()=>0;
+    c.bot.host.TryGetObjectIntProperty=(_,prop)=>prop===86?1:275;
+    const items=[22,44].map(guid=>({guid,wcid:311,name:"Heavy Crossbow",itemType:256,
+      validLocations:0x400000,stackSize:1,value:500}));
+    if(mode==="one") items.pop();
+    d.consider(pose,items,[]);
+    const plan=events.find(e=>e.type==="field-transit-plan");
+    const offered=["sale","changed","new-stock","relieved","lost-buyer"].includes(mode);
+    assert.equal(plan?.offers,offered ? 2:undefined,mode);
+    if (!offered) continue;
+    assert.equal(plan.refill,undefined);
+    d.arrival(hall.objCellId);
+    d.observe(hall,items,[gate]);
+    m.elapsed+=30000;
+    if(mode==="changed") terms.buyAcceptCategories=1;
+    if(mode==="new-stock") m.loot={};
+    if(mode==="relieved") burden=100;
+    if(mode==="lost-buyer") m.markets[key].blocked=1;
+    d.arrival(landing.objCellId);
+    d.observe(landing,items,[]);
+    assert.equal(m.saleVisit?.key,mode==="sale"?key:undefined,mode);
+    assert.equal(m.resupply,undefined);
+  }
   // A pilot with one use left hit the solid door of its own healer.
   // Test a paid outdoor replacement, including a return to a nearby
   // gate. Losing the last use during travel still warrants the visit.

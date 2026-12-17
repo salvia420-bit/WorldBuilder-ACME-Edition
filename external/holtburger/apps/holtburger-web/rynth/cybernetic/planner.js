@@ -2,7 +2,7 @@
 // the target of an interaction, and a name alone never authorizes a transfer.
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
 import { findPath, findExitPath, toLegs, isUprightDoor, walkableExitDoor, edgeKey } from "../indoor_router.js";
-import { count, needsShop, outOfKits, marketRoute, healingKit, lowKit, kitLimit, retrySupplier, reserveKit } from "./economy.js";
+import { count, needsShop, outOfKits, marketRoute, healingKit, lowKit, kitLimit, retrySupplier, reserveKit, paidOffers } from "./economy.js";
 import { utility, random } from "./memory.js";
 import { distance } from "./trail.js";
 import { productiveAreas } from "./grounds.js";
@@ -524,6 +524,18 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       behavior: fact.behavior, via: fact.via, ...observation } : observation;
     const id = p.wcid + ":" + tile(p);
     if (locations.has(id)) continue;
+    const sale=memory.saleVisit;
+    if (autonomous && shop && !indoor && p.kind==="vendor" && !isEnvCellId(p.objCellId) && kitUses>=6 &&
+        q.earlyExit && !memory.assignment && !memory.withdrawing && !memory.fatigue && !memory.burdenHold &&
+        sale?.key==="shop:"+id && sale.stall?.supplierKey===sale.key && sale.stall.name===p.name &&
+        sale.arrivedAt<=memory.elapsed && sale.until>memory.elapsed && sale.until-sale.arrivedAt<=600000 &&
+        distance(pose,p)<=480 &&
+        hp?.max>0 && hp.current>=.75*hp.max && stamina?.max>0 && stamina.current>=.35*stamina.max &&
+        !(memory.danger?.until>memory.elapsed) && paidOffers(memory,sale.key,room)) {
+      add(p,"shop",182,10,{restock:true,buyer:"quote"});
+      locations.add(id);
+      continue;
+    }
     if (autonomous && !indoor && p.kind==="vendor" && !isEnvCellId(p.objCellId) &&
         memory.resupply?.stall?.supplierKey==="shop:"+id &&
         (memory.resupply.until>memory.elapsed || memory.resupply.until>=memory.elapsed-600000 &&

@@ -3208,6 +3208,32 @@ test("a specialist is a travel hypothesis, a quote can reverse it and a sale sti
   }
 });
 
+test("a loaded hunter with 184 charges can finish a paid trip from the real landing",()=>{
+  const memory=freshMemory(78);
+  const pose={objCellId:0x32dd0019,x:89,y:80,z:94};
+  const stall={...pose,objCellId:0x32db001c,wcid:31224,name:"Shopkeeper",kind:"vendor",via:"placed"};
+  const key=stall.supplierKey="shop:31224:403,1755";
+  memory.quests.earlyExit=true;
+  const club={wcid:7790,name:"Electric Spiked Club",guid:6,value:137,stackSize:1,itemType:1};
+  const items=[club,{wcid:628,stackSize:1},{wcid:273,stackSize:1234}];
+  const room={main:{free:2},freeItemSlots:5,heavy:true,weapons:[club]};
+  const terms={buyAcceptCategories:263,buyMultiplier:.2};
+  const site={blocked:0,quote:{at:2000,terms},sold:2000};
+  const visit={key,stall,arrivedAt:5000,until:605000};
+  Object.assign(memory,{level:24,elapsed:10000,loot:{6:7790},saleVisit:visit,markets:{[key]:site}});
+  const stats={level:24,vitals:{1:{current:129,max:131},3:{current:129,max:189}}};
+  const ask=()=>goals({pose,atlas:[stall],live:[],items,room,memory,stats,adaptive:true,
+    kitUses:184,autonomous:true,limitTravel:true}).find(p=>p.kind==="shop"&&p.restock);
+  assert.equal(ask()?.buyer,"quote");
+  for(const [obj,k,value] of [[room,"weapons",[]],[site,"sold",null],[site,"blocked",1],[memory,"withdrawing",true],
+    [memory,"danger",{until:50000}],[visit,"until",8000],[terms,"buyAcceptCategories",256],
+    [stats.vitals[3],"current",20],[memory,"assignment",{}]]) {
+    const old=obj[k];obj[k]=value;
+    assert.equal(ask(),undefined,k);
+    obj[k]=old;
+  }
+});
+
 test("a kitless traveller can seek a gem seller near home after blocked indoor visits",()=>{
   const memory=freshMemory(78);
   const home={objCellId:0xa9b40019,x:84,y:7.1,z:94,at:150000};

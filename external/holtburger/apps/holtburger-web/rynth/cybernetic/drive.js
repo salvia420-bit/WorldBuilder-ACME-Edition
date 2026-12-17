@@ -157,6 +157,8 @@ export function drive(c) {
       lootState: bot.loot?.state, refused: bot.loot?.refusedPickups, empty: bot.loot?.emptyCorpses };
   };
   function surveySuppliers(pose) {
+    if (study && !isEnvCellId(pose.objCellId) && m.saleVisit?.stall && m.saleVisit.until>c.now &&
+        distance(pose,m.saleVisit.stall)<=480 && c.kitUses>=6) return [m.saleVisit.stall];
     if (!study || isEnvCellId(pose.objCellId) || !(c.kitUses<6)) return [];
     if (m.resupply?.stall && distance(pose,m.resupply.stall)<=480 && (m.resupply.until>c.now ||
         m.resupply.until>=c.now-600000 && m.markets?.[m.resupply.key]?.quote?.at>=c.now-600000))
