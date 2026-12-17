@@ -913,6 +913,51 @@ test("a blocked scout releases a stationary breadcrumb retreat while preserving 
   c.detach();
 });
 
+test("two close swings and measured stamina loss release a stationary scout even without HP loss",()=>{
+  const foe={...pose,x:50,kind:"creature",guid:74,wcid:1759,name:"Mosswart Feeder"};
+  for (const mode of ["free","journey","trial","near","foreign","tough","low","arrived","withdraw",
+    "unknown","single","off","new","duplicate","moved","distant","rest","kits","blocked","busy","door",
+    "slope","fresh","no-loss","one-point","no-scan","injured","danger"]) {
+    const {c,m,bot,events,calls,host,hp,unwedge}=setup("Unwedge");
+    const release=fieldRelease(c), st=c.stats.vitals[3];
+    c.kitUses=mode==="kits"?2:12;
+    c.research.creatureLevels={1759:8};
+    c.stats.level=32;
+    if (mode==="unknown") delete c.research.creatureLevels[1759];
+    if (mode!=="blocked") blockedScout(m,pose,goal,"blocked");
+    if (mode==="withdraw") m.withdrawing=true;
+    if (mode==="rest") m.fatigue={};
+    if (mode==="danger") m.danger={until:15000};
+    if (mode==="injured") hp.current=33;
+    if (mode==="busy") host.snap.busy=true;
+    if (mode==="slope") host.s.terrainHeightAt=()=>pose.z-1;
+    if (mode==="no-scan") host.nearbyRangeM=12;
+    const combat=new RynthCombatLoop(host,{log(){}});
+    const origin=100000;
+    bot.combat.underAttack=()=>mode!=="off" && combat.underAttack(origin+m.elapsed);
+    bot.combat.recentAttacker=name=>combat.recentAttacker(name,origin+m.elapsed);
+    if (mode!=="free") m.prospects={open:{challenge:true,remaining:mode==="near"?95:1500,
+      target:mode==="low"?18:mode==="tough"?34:30,trial:mode==="trial",arrived:mode==="arrived"?0:undefined}};
+    for (let i=0;i<=4;i++) {
+      m.elapsed=3000*i;
+      st.current=mode==="fresh"?12:89-(mode==="no-loss"?0:mode==="one-point"?+!!i:i);
+      if (!i || i===4 && mode!=="single") combat._noteAttacker(mode==="foreign"?"Ophidian":foe.name,origin+m.elapsed);
+      const live=[{...foe}];
+      if (mode==="new" && i===4) live[0].guid++;
+      if (mode==="duplicate") live.push({...foe,guid:83});
+      if (mode==="distant") live[0].x+=4;
+      if (mode==="door") live.push({...pose,kind:"door"});
+      release(mode==="moved" && i>1?{...pose,y:57}:pose,mode==="free",live,mode!=="free");
+      if(i<4) assert.equal(unwedge.state,"RETREAT",mode);
+    }
+    const stopped=mode==="free" || mode==="journey";
+    assert.equal(unwedge.state,stopped?"MONITOR":"RETREAT",mode);
+    assert.deepEqual(calls,stopped?["stop"]:[],mode);
+    assert.deepEqual(events,stopped?[{type:"field-release",state:"RETREAT",damage:0,hp:73,
+      elapsedMs:12000,wcid:1759,contactMs:12000,staminaLoss:4}]:[],mode);
+  }
+});
+
 test("releasing an outdoor hold requires continuous evidence and a free owner",()=>{
   for (const action of ["Loot","Unwedge"]) for (const change of [
     "no-loss","single-hit","motion","portal","door","tower","unknown-floor","indoor","short-scan",

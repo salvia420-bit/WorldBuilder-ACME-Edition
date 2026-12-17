@@ -363,6 +363,14 @@ export class RynthCombatLoop {
     return false;
   }
 
+  // The defender packet names the attacker, without a target GUID.
+  // A short window lets a stalled walk require two distinct swings.
+  recentAttacker(name, now = Date.now()) {
+    this._ensureEventTap();
+    const at = name && this._attackers.get(name);
+    return Number.isFinite(at) && at<=now && now-at<=Math.min(3500,this.attackerGraceMs);
+  }
+
   /** this.vt[name](...args); a throw reads as undefined (= the legacy
    *  behaviour for every hook) so the planner can never stall the loop. */
   _vtCall(name, ...args) {

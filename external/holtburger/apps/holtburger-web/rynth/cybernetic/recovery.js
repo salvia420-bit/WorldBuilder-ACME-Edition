@@ -173,7 +173,10 @@ export function fieldRelease(c) {
     const opening=kernel.action==="Loot" && loot?.state==="OPEN" && loot.corpse &&
       m.fatigue && !m.fatigue.dungeon && !m.fatigue.supplier;
     const backing=kernel.action==="Unwedge" && unwedge?.state==="RETREAT" && !m.fatigue;
-    if (!eligible || now<after || !(opening || backing) || !m.quests.earlyExit ||
+    const trip=watchJourney && backing && m.prospects?.open;
+    const approaching=trip?.challenge && !trip.short && !trip.trial && trip.arrived==null &&
+      trip.remaining>96 && trip.target>=.8*c.stats.level && trip.target<=c.stats.level;
+    if (!(eligible || approaching) || now<after || !(opening || backing) || !m.quests.earlyExit ||
         cell<1 || cell>64 || pose.cellResolved===false || m.pending || m.assignment ||
         m.recoveringSince!=null || m.withdrawing || combat.locked || c.goal ||
         loot?.pendingItem || loot?.reservePickup || !(hp?.max>0 && hp.current>0) ||
@@ -189,7 +192,25 @@ export function fieldRelease(c) {
     hold.state=state;
     hold.corpse=corpse;
     const elapsedMs=now-hold.at;
-    if (elapsedMs<(opening ? 4500 : 12000) || hold.hits<2 || now-hold.hit>8000 || supplyBusy(c) ||
+    // Evading while wedged behind a scout obstacle cost 26 stamina
+    // without two HP hits. Only release to normal combat. Never use
+    // this evidence alone to select a target or order a recall.
+    let pinned;
+    if (backing && hp.current>=.75*hp.max && st?.current>=.35*st?.max && c.kitUses>=6 &&
+        !c.killPending && !(m.danger?.until>now) && combat.underAttack?.()===true) {
+      const foes=fieldFoes(host,pose,live);
+      const melee=foes.filter(p=>p.name && distance(pose,p)<=2.5 &&
+        c.research?.creatureLevels?.[p.wcid]>0 && foes.filter(r=>r.name===p.name).length===1);
+      const prev=hold.contact;
+      const seen=prev && melee.find(p=>p.guid===prev.guid && p.wcid===prev.wcid && p.name===prev.name);
+      if (!seen) {
+        const next=melee.find(p=>combat.recentAttacker?.(p.name)===true);
+        hold.contact=next && {guid:next.guid,wcid:next.wcid,name:next.name,at:now,stamina:st.current};
+      } else if (now-prev.at>=6000 && prev.stamina-st.current>=2 && combat.recentAttacker?.(prev.name)===true)
+        pinned={wcid:prev.wcid,contactMs:now-prev.at,staminaLoss:prev.stamina-st.current};
+    } else delete hold.contact;
+    if (elapsedMs<(opening ? 4500 : 12000) ||
+        !(pinned || eligible && hold.hits>=2 && now-hold.hit<=8000) || supplyBusy(c) ||
         host.snap?.busy || host.snap?.castBusy || !(host.nearbyRangeM>=12 || host.nearbyRangeM===0) ||
         !Array.isArray(live) || live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) return;
     const floor=host.s?.terrainHeightAt?.(...worldXY(pose.objCellId,pose.x,pose.y));
@@ -200,7 +221,7 @@ export function fieldRelease(c) {
       if (!unwedge.cancel("stationary under fire after a failed scout")) return;
       host.StopCompletely?.();
     }
-    c.emit("field-release",{ state, elapsedMs, damage:hold.damage, hp:hp.current });
+    c.emit("field-release",{ state, elapsedMs, damage:hold.damage, hp:hp.current, ...pinned });
     after=now+30000;
     hold=undefined;
   };
