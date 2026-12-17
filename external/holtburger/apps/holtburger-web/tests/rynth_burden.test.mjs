@@ -1,7 +1,45 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {keepLight,meleeBuild,tradeRoom,shopOrder,needsShop} from "../rynth/cybernetic/economy.js";
-import {upgrade} from "../rynth/cybernetic/outfit.js";
+import {upgrade,outfit} from "../rynth/cybernetic/outfit.js";
+
+test("compare the stowed weapon after a fresh appraisal during an ordinary casting swap",()=>{
+  const hand=0x100000,wand=0x1000000,requests=[];
+  const old={guid:1,wcid:10,validLocations:hand,itemType:1,name:"Acid Dirk",equipMask:hand};
+  const next={...old,guid:2,wcid:11,name:"Flaming Nekode",equipMask:0};
+  const items=[old,next,{guid:3,wcid:12,itemType:32768,validLocations:wand}];
+  const m={elapsed:1,level:26,cooldown:{}},stats={level:26,attributes:{3:{current:114}},skills:{44:{training:3,current:213}}};
+  let stamp=100;
+  const host={snap:{},RequestId:g=>requests.push(g),GetLastIdTime:()=>stamp,
+    TryGetObjectIntProperty:(g,k)=>k===5?(g===1?198:135):undefined,
+    TryGetObjectDoubleProperty:(g,k)=>g===2?1.03:1.04,
+    TryGetObjectAppraisal:g=>({guid:g,identifySuccess:true,spellBook:[],weaponProfile:{
+      weapon_skill:44,damage:g===2 || stamp===100?18:16,damage_variance:g===2?.53:.5,
+      weapon_offense:g===2?1.03:stamp===100?1.07:1.04,weapon_time:g===2?20:stamp===100?30:40}})};
+  const c={memory:m,stats,now:300,bot:{host},emit(){}},f=outfit(c);
+  const choose=()=>upgrade(items,f.known,stats,m,{main:{free:1}},true);
+  f.survey(items);
+  assert.equal(choose(),undefined);
+  m.magicSwap=[{guid:1,wcid:10,mask:hand}];
+  old.equipMask=0;
+  items[2].equipMask=wand;
+  f.survey(items);
+  f.survey(items);
+  assert.deepEqual(requests,[1]);
+  assert.equal(f.known.get(1).damage,18);
+  stamp++;
+  f.survey(items);
+  assert.equal(f.known.get(1).damage,16);
+  old.equipMask=hand;
+  items[2].equipMask=0;
+  delete m.magicSwap;
+  assert.equal(choose().item,2);
+  const saved=f.known.get(2);
+  for (const change of [{offense:1.02},{defense:1.02},{defense:undefined},{burden:230},{delay:38}]) {
+    f.known.set(2,{...saved,...change});
+    assert.equal(choose(),undefined);
+  }
+});
 
 test("a Heavy specialist leaves the Training Dirk without adding a stamina band",()=>{
   const hand=0x100000, shield=0x200000;

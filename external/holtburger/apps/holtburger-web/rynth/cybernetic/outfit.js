@@ -24,8 +24,8 @@ export function appraisal(host, item) {
     limit:prop(115), limitSkill:prop(176) || host.TryGetObjectDataIdProperty?.(guid,37),
     useSkill:prop(366), useLevel:prop(367), specialized:prop(368), level:prop(369),
     restricted:!!(prop(188) || prop(257) || prop(259)),
-    ...(itemType===32768 && {conversion:host.TryGetObjectDoubleProperty?.(guid,144),
-      defense:host.TryGetObjectDoubleProperty?.(guid,29)}),
+    ...(itemType===32768 && {conversion:host.TryGetObjectDoubleProperty?.(guid,144)}),
+    ...([32768,1].includes(itemType) && {defense:host.TryGetObjectDoubleProperty?.(guid,29)}),
     ...(trinket(item) && { xpSpell: reply.spellBook?.includes(5154) }),
     skill: w?.weapon_skill || prop(48) || item.weaponSkill,
     ...(w && { damage: w.damage, variance: w.damage_variance, delay: w.weapon_time, offense: w.weapon_offense }),
@@ -79,7 +79,7 @@ function handChange(stats,next,old,guard) {
       !(quick>0) || !(Number.isInteger(guard) && guard>=0) ||
       ![next,old].every(p=>p && p.validLocations===HAND && p.itemType===1 &&
         meanRoll(p)>0 && p.offense>0 && Number.isInteger(p.burden) && p.burden>0 &&
-        Number.isInteger(p.delay) && p.delay>=0) || next.offense<old.offense) return;
+        Number.isInteger(p.delay) && p.delay>=0)) return;
   const from=swings(old.burden+guard), to=swings(next.burden+guard);
   if (to.some((n,i)=>n>from[i])) return;
   const rate=p=>meanRoll(p)/Math.max(.5,Math.min(2,1-quick/300+p.delay/150));
@@ -88,6 +88,11 @@ function handChange(stats,next,old,guard) {
     heavy.current>=prior.current+35 && meanRoll(next)>=meanRoll(old) && rate(next)>=.9*rate(old);
   const stronger=old.skill===44 && old.spells===0 && meanRoll(next)>meanRoll(old)*1.1 &&
     rate(next)>=1.2*rate(old);
+  // For a much faster, lighter weapon allow one percentage point in
+  // either modifier only when both rolls were observed out of hand.
+  if (next.offense<old.offense && !(stronger && !old.equipMask && !next.equipMask &&
+      heavy.current>=200 && next.delay<old.delay && next.burden<old.burden &&
+      next.offense>=old.offense-.010001 && old.defense>0 && next.defense>=old.defense-.010001)) return;
   if (wrong || stronger) return {fromSkill:old.skill,heldBurden:next.burden+guard,
     previousBurden:old.burden+guard,rate:rate(next)};
 }
@@ -369,7 +374,31 @@ export function outfit(c) {
   const known = new Map(), asked = new Map();
   let after = 0, last, since, outstanding, signatureCharm, lastStats, nextStats = 0;
   delete c.memory.charm;
+  // Worn weapon profiles include the player's active auras. Re-identify
+  // once during a normal wand swap, without delaying combat or restoration.
+  let checking;
+  function stowed(items) {
+    const swap=c.memory.magicSwap, main=swap?.find(p=>p.mask===HAND);
+    const old=main && known.get(main.guid);
+    if (!(old?.equipMask===HAND && old.spells===0 && host.GetLastIdTime && host.RequestId)) return;
+    const item=items.find(i=>i.guid===main.guid && i.wcid===main.wcid && !i.equipMask);
+    if (!item || !items.some(i=>i.equipMask===0x1000000)) return;
+    const stamp=host.GetLastIdTime(item.guid);
+    if (checking?.swap!==swap) {
+      if (!c.memory.pending && !host.snap.busy && !host.snap.castBusy && !c.bot.combat?.locked) {
+        checking={swap,stamp};
+        host.RequestId(item.guid);
+      }
+    } else if (stamp>checking.stamp) {
+      const row=appraisal(host,item);
+      if (row?.damage>0) {
+        known.set(row.guid,row);
+        c.emit("appraisal",row);
+      }
+    }
+  }
   function survey(items) {
+    if (c.memory.magicSwap) stowed(items);
     if (!items.length || c.now < after || c.stats.level < c.memory.level) return;
     since ??= c.now;
     after = c.now + 1500;
