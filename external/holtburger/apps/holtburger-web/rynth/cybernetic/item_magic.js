@@ -83,7 +83,7 @@ export function itemSheet(c,items) {
       book:book.map(p=>p.id)};
   });
   const has=name=>!!guide.travel?.[name] && known.has(guide.travel[name]);
-  return {credits:h.TryGetSkillCredits?.(),training:row.training,current:row.current,base:row.base,
+  return {credits:h.TryGetSkillCredits?.(),creditSource:h.skillCreditSource,training:row.training,current:row.current,base:row.base,
     ranks:row.ranks,tier,auras,...Object.fromEntries(Object.keys(travelSpells).map(k=>[k,has(k)])),
     mana:stats.vitals?.[5]?.current,
     caster:items.some(i=>!!((i.validLocations || i.equipMask) & 0x1000000)),

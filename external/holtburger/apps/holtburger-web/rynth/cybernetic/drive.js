@@ -531,7 +531,7 @@ export function drive(c) {
       const sheet=c.magic=itemSheet(c,items);
       if (sheet) {
         if (m.auraAt!=null) m.practiceXp ??= m.lastXp;
-        const state=[sheet.training,sheet.credits,sheet.tier,sheet.caster,sheet.focus,sheet.tapers,sheet.tie,sheet.recall,
+        const state=[sheet.training,sheet.credits,sheet.creditSource,sheet.tier,sheet.caster,sheet.focus,sheet.tapers,sheet.tie,sheet.recall,
           sheet.primaryTie,sheet.primaryRecall,sheet.secondaryTie,sheet.secondaryRecall].join("/");
         if (state!==magicState || nextMagic<=c.now) {
           emit("item-magic",{...sheet,refs:c.research.itemMagic.refs});

@@ -691,6 +691,9 @@ export class RynthWebHost {
     if (!sessionHandle) throw new Error("RynthWebHost.attach: sessionHandle required");
     if (this.s === sessionHandle) return this;
     this.s = sessionHandle;
+    this._creditSheet = null;
+    this._observedCredits = null;
+    this._creditDebit = false;
     const m = {};
     const caps = new Set();
     for (const [cap, candidates] of Object.entries(CAPABILITY_CANDIDATES)) {
@@ -1928,7 +1931,10 @@ export class RynthWebHost {
     try {
       ps = this.s.playerStats();
     } catch (_) {}
-    if (!ps) return null;
+    if (!ps) {
+      this._creditSheet = this._observedCredits = null;
+      return null;
+    }
     const attributes = {};
     const skills = {};
     const vitals = {};
@@ -1968,14 +1974,42 @@ export class RynthWebHost {
       unspentXp = (li[3] >>> 0) + (li[4] >>> 0) * 4294967296;
     } catch (_) {}
     try { ps.free?.(); } catch (_) { /* already released */ }
+    // XP ranks change frequently. Only changes to training, level or
+    // character invalidate a credit observation from the same session.
+    const guid = this.GetPlayerId();
+    const trained = Object.keys(skills).map(id => id + "/" + skills[id].training);
+    const sheet = guid && level && trained.length ? [guid,level,...trained].join(",") : null;
+    if (sheet !== this._creditSheet) {
+      this._observedCredits = null;
+      this._creditDebit = false;
+    }
+    this._creditSheet = sheet;
     return { level, totalXp, unspentXp, attributes, skills, vitals };
   }
   /// Available (unspent) skill credits — SessionHandle.playerSkillCredits.
   /// null when the getter is absent/unready. (advancement.js train_skill.)
   TryGetSkillCredits() {
+    this.skillCreditSource = undefined;
     try {
       const c = this.s.playerSkillCredits;
-      if (typeof c === "number" && Number.isFinite(c)) return c;
+      if (!Number.isSafeInteger(c) || c < 0) return null;
+      const guid = this.GetPlayerId();
+      if (!guid || !this._creditSheet?.startsWith(guid + ",") || !this._m.GetObjectIntProperty) return c;
+      // The snapshot getter defaults a missing PropertyInt 24 to zero.
+      // A present zero is authoritative. Only retain a balance we read
+      // on the actual character with the same skills, never a projection.
+      const available = this._m.GetObjectIntProperty(guid, 24);
+      if (Number.isSafeInteger(available) && available >= 0) {
+        this.skillCreditSource = "property";
+        return this._observedCredits = available;
+      }
+      if (available == null && c === 0 && this._observedCredits > 0 && !this._creditDebit) {
+        this.skillCreditSource = "session";
+        return this._observedCredits;
+      }
+      if (available == null && c > 0 && !this._creditDebit) this._observedCredits = c;
+      this.skillCreditSource = "snapshot";
+      return c;
     } catch (_) {}
     return null;
   }
@@ -1989,6 +2023,8 @@ export class RynthWebHost {
     return this._act("RaiseSkill", skillId >>> 0, xpSpent >>> 0);
   }
   TrainSkill(skillId, credits) {
+    this._observedCredits = null;
+    this._creditDebit = true;
     return this._act("TrainSkill", skillId >>> 0, credits >>> 0);
   }
 

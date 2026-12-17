@@ -8,6 +8,42 @@ import {magicInventory,magicMarket,magicNeeds,magicOrder} from "../rynth/cyberne
 import {missingAura,weaponMagic} from "../rynth/cybernetic/weapon_magic.js";
 import {starterSkills} from "../rynth/cybernetic/character.js";
 import {computeSkillBudget} from "../plugins/character-creation.js";
+import {RynthWebHost} from "../rynth/webhost.js";
+
+test("login credits survive an absent property only for the same live skill sheet",()=>{
+  let guid=21, credits=10, snapshot=10, level=32, training=1;
+  const session=()=>({playerGuid:()=>guid,
+    get playerSkillCredits(){return snapshot;},
+    objectIntProperty:(id,key)=>id===guid && key===24?credits:undefined,
+    playerStats:()=>({levelInfo:[level],skills:[16,10,10,0,training,100,32,37,37,27,2,500]}),
+    trainSkill:()=>true});
+  const host=new RynthWebHost(session(),{noEventTap:true});
+  const read=()=>{host.TryGetPlayerStats();return host.TryGetSkillCredits();};
+  assert.equal(read(),10);
+  credits=undefined;snapshot=0;
+  assert.equal(read(),10);
+  credits=0;
+  assert.equal(read(),0);
+  credits=undefined;
+  assert.equal(read(),0);
+  snapshot=13;
+  assert.equal(read(),13);
+  assert.equal(host.skillCreditSource,"snapshot");
+  snapshot=0;
+  assert.equal(read(),13);
+  assert.equal(host.skillCreditSource,"session");
+  for (const change of ["new-level","changed-skill","new-player","relog","spend"]) {
+    credits=snapshot=9;
+    assert.equal(read(),9);
+    credits=undefined;snapshot=0;
+    if (change==="new-level") level++;
+    if (change==="changed-skill") training=2;
+    if (change==="new-player") guid++;
+    if (change==="relog") host.attach(session());
+    if (change==="spend") host.TrainSkill(16,6);
+    assert.equal(read(),0,change);
+  }
+});
 
 test("only the adaptive default can exchange exactly eight Soldier credits in the retail catalog",()=>{
   const table=JSON.parse(readFileSync(new URL("../data/skill-table.json",import.meta.url)));
