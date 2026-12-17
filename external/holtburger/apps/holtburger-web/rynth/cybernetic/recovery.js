@@ -117,7 +117,11 @@ export function fieldRelease(c) {
           (p.objCellId&65535)<=64 && Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=15);
         const levels=c.research?.creatureLevels, target=foes.find(p=>p.guid===id);
         const extra=foes.some(p=>p.guid!==id && levels?.[p.wcid]>=.75*c.stats.level);
-        const crowd=(critical || severe || empty || burst) && new Set(foes.map(p=>p.guid)).size>=3;
+        // Rapid exhaustion can leave the pilot unable to outrun the group.
+        // A long lock in a live crowd already cost half a health bar and
+        // 30% of stamina. Leave while the stressed pilot can still run.
+        const draining=tired && prolonged && run.stressed && !empty;
+        const crowd=(critical || severe || empty || burst || draining) && new Set(foes.map(p=>p.guid)).size>=3;
         const pair=burst && origin.pair && overmatchedPair(c,pose,foes);
         if (target && levels?.[target.wcid]>0 &&
             (burst && origin.pair ? pair : crowd || (prolonged || critical) && levels[target.wcid]<.8*c.stats.level && extra) &&
@@ -127,7 +131,7 @@ export function fieldRelease(c) {
           c.emit("field-release",{state:"Combat",elapsedMs,damage:chase.damage,hp:hp.current,
             stamina:st.current,level:levels[target.wcid],hits:chase.hits,crowd:crowd || undefined,
             kitless:critical || undefined, exhausted:empty || undefined, peer:burst || undefined,
-            pair:pair || undefined});
+            draining:draining && crowd || undefined,pair:pair || undefined});
           after=now+30000;
           chase=undefined;
         }
@@ -732,7 +736,10 @@ export function fieldFatigue(c) {
     m.fatigue = { start: c.now, before: c.stats.vitals[3].current, repeated, early:early || quota };
     lastKills = c.bot?.combat?.kills;
     if (quota) m.fatigue.quota=task.subject;
-    if (stressed) m.fatigue.target=Math.ceil(.40*c.stats.vitals[3].max);
+    if (stressed) {
+      m.fatigue.stressed=true;
+      m.fatigue.target=Math.ceil(.40*c.stats.vitals[3].max);
+    }
     step = { ...pose };
     unlock = true;
     c.emit("fatigue", { stamina: m.fatigue.before, fraction, rapid, hp: hp.current, repeated, early:m.fatigue.early,

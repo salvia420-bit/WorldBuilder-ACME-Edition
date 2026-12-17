@@ -1877,3 +1877,21 @@ draw, capped at 2.5. The Al-Jalima walk had 22 points, 6.68 high,
 later sightings and stall, its score went from 5.8 to 3.3. Two
 level 30 Mukkir pairs stayed at 4.4 and 4.3. Check live results
 separately. A possible encounter cannot create a destination.
+
+### Leave a draining crowd while the pilot can still run
+
+At 11:09:00 a level 17 pilot had a rapid-drain warning with
+68/97 HP and 43/143 stamina. The field journey finished. Combat
+held the same level 15 target until 11:09:20, when the release
+recorded 25 hits, 124 cumulative HP lost across heals and only
+eight stamina. The pilot reached zero stamina, exhausted the last
+four charges and escaped with eight HP. ACC combat-basics-20261104L-2
+and movement-run-jump-20261103h-7 describe the cost to defense and
+movement at zero stamina.
+
+Let the existing prolonged-lock release consider a live crowd of
+three after a rapid-drain warning. Keep the warning, time on target,
+30% stamina loss, 50% cumulative HP loss, recent hits and combat
+checks together. A synthetic trace with the observed warning and
+three distinct actors in reach released at 33 stamina. The journal
+cannot establish who was within 15 m at that earlier instant.

@@ -462,6 +462,43 @@ test("an observed crowd may release one burst withdrawal or pinned exhausted loc
   }
 });
 
+test("a long crowded peer fight can yield with running stamina after a rapid drain warning",()=>{
+  for (const mode of ["clear","pair","duplicate","calm","healing","finishing","journey","changed","short"]) {
+    const {c,m,bot,host,hp,events,calls}=setup("Combat");
+    c.stats.level=17;
+    hp.max=97;
+    const st=c.stats.vitals[3]={max:143,current:79};
+    c.research.creatureLevels={211:15,2612:8};
+    host.TryGetTargetHealthFraction=()=>mode==="finishing"?.12:.55;
+    host.CancelAttack=()=>calls.push("cancel");
+    host.StopStick=()=>calls.push("release");
+    const combat=bot.combat=new RynthCombatLoop(host,{log(){}});
+    Object.assign(combat,{locked:41,state:"ATTACK",mode:2,_engage:{target:41},_stuckTo:41});
+    const release=fieldRelease(c),fatigue=fieldFatigue(c);
+    const live=[41,42,43].map(guid=>({...pose,kind:"creature",guid,wcid:guid===41?211:2612}));
+    if (mode==="pair") live.pop();
+    if (mode==="duplicate") live[2].guid=42;
+    for (const [sec,life,energy] of [[0,97,79],[1,90,77],[5,90,76],[8,86,65],[12,78,59],
+      [14,78,57],[15,95,50],[17,76,47],[20,68,43],[23,65,38],[26,61,33]]) {
+      m.elapsed=sec*(mode==="short"?600:1000);
+      st.current=energy;
+      hp.current=life;
+      if (mode==="changed" && sec===23) combat.kills++;
+      fatigue.observe(pose,live);
+      if (mode==="calm" && m.fatigue) delete m.fatigue.stressed;
+      if (mode==="healing" && sec>=20) bot.kernel.action="Supplies";
+      release(pose,mode!=="journey",live,mode==="journey");
+    }
+    assert.deepEqual(calls,mode==="clear"?["cancel","release"]:[],mode);
+    if (mode==="clear") {
+      const row=events.find(e=>e.type==="field-release");
+      assert.ok(row.draining && row.crowd && !row.exhausted);
+      assert.equal(row.stamina,33);
+      assert.equal(fatigue.clearing(),true);
+    }
+  }
+});
+
 test("a flight from a crowded peer fight remembers damage across the journey handoff",()=>{
   for (const change of ["clear","active","few","duplicate","safe","finishing","recent","different","low-drain",
     "new","supply","pending","no-warning","shop","other-floor","unknown","not-watching"]) {
