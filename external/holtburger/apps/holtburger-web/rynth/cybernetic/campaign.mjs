@@ -158,6 +158,17 @@ async function enter(page, login, config) {
   throw new Error("No in-world pose");
 }
 
+// Campaign memory can contain ten thousand visited places. Transport
+// the same JSON the store persists in one string so Playwright need
+// not walk and annotate every nested object on every observation.
+async function readSample(page,final=false) {
+  const json=await page.evaluate(stop=>{
+    if (stop) window.__bot?.control?.stop({persist:false});
+    return JSON.stringify(window.__bot?.cybernetic?.sample());
+  },final);
+  return json && JSON.parse(json);
+}
+
 async function run(store) {
   const autonomous = values.autonomous || store.config.autonomous;
   if (autonomous && (!supportsAutonomy(store.config, store.memory) ||
@@ -279,7 +290,7 @@ async function run(store) {
               store.log("video-unavailable", {});
             }
           }
-          const { query, needsGrounds, routeRevision, ...sample } = await page.evaluate(() => window.__bot.cybernetic.sample());
+          const { query, needsGrounds, routeRevision, ...sample } = await readSample(page);
           if (atlas && query.length) {
             await page.evaluate(({ query, facts }) => window.__bot.cybernetic.setFacts(query, facts),
               { query, facts: lookupFacts(atlas, query) });
@@ -361,10 +372,7 @@ async function run(store) {
       } finally {
         clearTimeout(watchdog);
         if (page && !page.isClosed()) {
-          const sample = await page.evaluate(() => {
-            window.__bot?.control?.stop({ persist: false });
-            return window.__bot?.cybernetic?.sample();
-          }).catch(() => null);
+          const sample = await readSample(page,true).catch(() => null);
           if (sample) store.save(sample, true);
           await supervisor.retirePage(page);
         }
