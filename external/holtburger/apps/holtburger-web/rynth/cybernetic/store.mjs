@@ -8,7 +8,7 @@ import { replayTrail } from "./trail.js";
 import { staminaBreak } from "./readiness.js";
 import { replayGrounds } from "./grounds.js";
 import { replayYields } from "./yields.js";
-import { replayProspects, reconsiderInterrupted } from "./prospect.js";
+import { replayProspects, reconsiderInterrupted, restorePrey } from "./prospect.js";
 import { observeMarket } from "./economy.js";
 import { streetCrossing } from "./doors.js";
 import { indoorReceipt, withdrawalSample } from "./dungeons.js";
@@ -258,14 +258,9 @@ export class Store {
         reconsiderInterrupted(previous,this.memory.elapsed,this.db.prepare(
           "SELECT data FROM events WHERE type='journey-result' ORDER BY seq DESC LIMIT 64").iterate(),this.memory.level);
       }
-      if (previous?.recent?.length && previous.recent.every(r => !r.wcid)) {
-        // Recover the identities behind earlier XP samples without
-        // rewriting a completed journey, loss, cooldown or reward.
+      if (previous?.places && !previous.timedPrey) {
         const rows = this.db.prepare("SELECT type,data FROM events WHERE type='combat-yield' ORDER BY seq").iterate();
-        const history = replayProspects(rows);
-        for (const [key,r] of Object.entries(previous.places))
-          if (history.places[key]?.prey) r.prey = history.places[key].prey;
-        if (history.recent.length) previous.recent = history.recent;
+        restorePrey(previous,rows);
       }
       if (this.config.variant === "adaptive" && this.memory?.quests?.earlyExit && !("streetPose" in this.memory)) {
         // Recover a pre-existing shop entrance from observations. A

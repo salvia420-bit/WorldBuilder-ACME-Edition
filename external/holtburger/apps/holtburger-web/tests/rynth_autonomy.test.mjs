@@ -27,7 +27,7 @@ import { worldX, worldY } from "../rynth/nav_frame.js";
 import { supportsAutonomy } from "../rynth/cybernetic/store.mjs";
 import { fieldRest, fieldWithdrawal, fieldFatigue, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { choosePosture, postureStudy } from "../rynth/cybernetic/posture.js";
-import { evidence, replayProspects, reconsiderInterrupted, destination, fieldStudy, challengePlan, encounterReview, productiveGroup, observeGrounds, pursuingPeer, preferredPeer, travelRange } from "../rynth/cybernetic/prospect.js";
+import { evidence, replayProspects, restorePrey, reconsiderInterrupted, destination, fieldStudy, challengePlan, encounterReview, productiveGroup, observeGrounds, pursuingPeer, preferredPeer, travelRange } from "../rynth/cybernetic/prospect.js";
 
 const pose = { objCellId: 0xabcd0001, x: 6, y: 12, z: 4 };
 const stats = { level: 5, vitals: { 1: { current: 50, max: 50 } }, skills: {}, attributes: {} };
@@ -905,6 +905,44 @@ test("a peer-rich neighbourhood beats a closer outlier, with separate evidence f
   assert.equal(pick().mix.matches,18);
 });
 
+test("weak kills cannot refresh, relocate or multiply old peer awards in the same square",()=>{
+  const {c,m,target,s}=rangeFixture();
+  c.stats.level=25;
+  c.research={creatureLevels:{8:8,44:20},grounds:[],regional:[]};
+  c.health={pressure:.1,deficit:0};
+  c.pack=()=>({kits:1,kitUses:6});
+  const pick=()=>challengePlan(c,pose,{low:true,level:25,mean:8,typical:1000});
+  assert.equal(pick().personal,6);
+  m.elapsed=22000000;
+  const record=(wcid,x,at=m.elapsed)=>evidence(s,"combat-yield",{wcid,pose:{...target,x},at,gain:2000});
+  record(8,128);
+  assert.equal(pick(),undefined);
+  record(44,8,m.elapsed-21600001);
+  record(44,16);
+  assert.equal(pick(),undefined);
+  record(44,24);
+  const plan=pick();
+  assert.equal(plan.personal,2);
+  assert.equal(plan.outcomes.peers,2);
+  assert.deepEqual(plan.center,[worldX(target.objCellId,20),worldY(target.objCellId,target.y)]);
+  for(let x=10;x<40;x++) record(44,x);
+  assert.equal(pick().personal,6);
+  assert.equal(pick().outcomes.peers,4);
+});
+
+test("older campaigns rebuild timestamped votes without rewriting a completed hunt",()=>{
+  const {s,target,m}=rangeFixture();
+  const group=Object.values(s.places).find(p=>p.prey[44]);
+  group.prey={44:70,33:4};
+  delete s.timedPrey;
+  const before=structuredClone(s);
+  restorePrey(s,[{type:"combat-yield",data:JSON.stringify({wcid:44,at:m.elapsed,pose:target,gain:3000})}]);
+  assert.deepEqual(group.prey,{44:[[m.elapsed,worldX(target.objCellId,target.x),worldY(target.objCellId,target.y)]]});
+  assert.equal(s.timedPrey,true);
+  for(const [key,p] of Object.entries(before.places)) p.prey=s.places[key].prey;
+  assert.deepEqual(s,{...before,timedPrey:true});
+});
+
 test("repeated outdoor awards can suggest a peer area without transferring personal ability",()=>{
   const {c,m,target}=rangeFixture();
   c.stats.level=19;
@@ -1284,8 +1322,10 @@ test("a stranded character can revisit proven lower peers only at full strength"
   m.yields={44:{n:6,sum:12000}};
   const group=Object.values(s.places).find(p=>p.prey[44]);
   group.center[0]+=960;
+  for (const win of group.prey[44]) win[1]+=960;
   const pick=()=>challengePlan(c,pose,encounterReview(c));
   assert.equal(pick().target,15);
+  assert.equal(pick().metres,1536);
   assert.equal(pick().short,true);
   for(const [o,k,v] of [[m.yields[44],"n",5],[m.markets.shop,"blocked",1],[c.health,"expected",52],
       [c.health,"pressure",.2],[c.health.vitae,"multiplier",.97],[c.health.enduranceReview,"expected",42],

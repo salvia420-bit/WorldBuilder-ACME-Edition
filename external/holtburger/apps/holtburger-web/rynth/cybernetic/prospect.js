@@ -14,6 +14,7 @@ const windowMs = 720000;
 const interruptedWait = 120000;
 const retryWait = 300000;
 const reviewApproach = 1800000;
+const personalWindow = 21600000;
 
 // A chase can end two squares away from the selected group. If an
 // arrived hunt ends in a fatal retreat, keep the actual loss position
@@ -180,13 +181,30 @@ export function evidence(s, type, e) {
     return;
   }
   if (type !== "combat-yield" || !(e.wcid > 0 && e.gain > 0 && Number.isSafeInteger(e.gain))) return;
+  // Evict expired coordinates periodically. Selection checks exact
+  // ages even when the last cleanup was several fights ago.
+  if (s.prunedAt==null || e.at-s.prunedAt>=1800000) {
+    s.prunedAt=e.at;
+    for (const p of Object.values(s.places)) {
+      for (const [id,wins] of Object.entries(p.prey || {})) {
+        if (e.at-wins[0][0]<=personalWindow) continue;
+        p.prey[id]=wins.filter(([at])=>e.at-at<=personalWindow);
+        if (!p.prey[id].length) delete p.prey[id];
+      }
+    }
+  }
   const key = here.map(x => Math.floor(x / 144)).join(",");
   const r = s.places[key] ??= { n: 0, sum: 0, peak: 0, second: 0, center: [0,0] };
   r.at = e.at;
   r.n++;
   r.sum += e.gain;
   const prey = r.prey ??= {};
-  prey[e.wcid] = (prey[e.wcid] || 0) + 1;
+  // Six receipts saturate every personal count in the comparison.
+  // Keep their actual positions. Kills of another type in this square
+  // should neither move the group nor renew a single vote for it.
+  const wins=prey[e.wcid] ??= [];
+  wins.push([e.at,...here]);
+  if (wins.length>6) wins.shift();
   r.second = Math.max(r.second, Math.min(e.gain, r.peak));
   r.peak = Math.max(r.peak, e.gain);
   // Weight the centre toward the better encounters without giving a
@@ -201,7 +219,7 @@ export function evidence(s, type, e) {
 }
 
 export function replayProspects(rows) {
-  const s = { places: {}, recent: [], receipts: [], losses: [], cooldowns: [] };
+  const s = { places: {}, timedPrey:true, recent: [], receipts: [], losses: [], cooldowns: [] };
   let last;
   for (const { type, data } of rows) {
     if (type === "session" || type === "arrival") { last = null; continue; }
@@ -217,6 +235,17 @@ export function replayProspects(rows) {
     }
   }
   return s;
+}
+
+// Migrate only personal encounter evidence, preserving all previous
+// destination scores, costs, losses, cooldowns and active journeys.
+export function restorePrey(s,rows) {
+  const history=replayProspects(rows);
+  for (const [key,r] of Object.entries(s.places))
+    r.prey=history.places[key]?.prey ?? {};
+  if (s.recent?.length && s.recent.every(r=>!r.wcid) && history.recent.length)
+    s.recent=history.recent;
+  s.timedPrey=true;
 }
 
 export function destination(s, pose, now) {
@@ -385,7 +414,7 @@ function neighbourhood(c,here,region) {
 // Repeated awards can suggest a destination, never a safe interaction.
 function fieldResults(c,here) {
   const {memory:m,research:r,stats:{level}}=c;
-  const rows=[],groups=new Map();
+  const rows=[],groups=new Map(),personal=[];
   for (const p of r.fieldResults || []) {
     const target=r.creatureLevels[p.wcid];
     if (!outside(p) || !(target>0 && Number.isInteger(p.samples) && p.samples>0)) continue;
@@ -406,10 +435,23 @@ function fieldResults(c,here) {
   // Older personal receipts in this local square are still useful when
   // the short observation window has rolled off during another trip.
   for (const p of Object.values(m.prospects.places)) {
-    if (!p.center || !(p.at<=c.now && c.now-p.at<=21600000) || gap(here,p.center)>2600) continue;
-    for (const [id,n] of Object.entries(p.prey || {})) {
+    // A repeat hunt can be 3 km away. Its receipts may lie anywhere
+    // within the 144 m square, including opposite the old XP centre.
+    if (!p.center || c.now-p.at>personalWindow || gap(here,p.center)>3000+144*Math.SQRT2) continue;
+    for (const [id,wins] of Object.entries(p.prey || {})) {
       const target=r.creatureLevels[id];
-      if (target>0 && n>=2) rows.push({center:p.center,target,votes:Math.min(4,n)});
+      if (!(target>0)) continue;
+      const center=[0,0];
+      let n=0;
+      for (const [at,x,y] of wins) {
+        if (!(at<=c.now && c.now-at<=personalWindow)) continue;
+        n++;
+        center[0]+=(x-center[0])/n;
+        center[1]+=(y-center[1])/n;
+      }
+      if (!n) continue;
+      personal.push({wcid:id,center,n});
+      if (n>=2 && gap(here,center)<=2600) rows.push({center,target,votes:Math.min(4,n)});
     }
   }
   function compare(point) {
@@ -422,7 +464,7 @@ function fieldResults(c,here) {
     if (total<2) return;
     return {peers,total,adjustment:3*(peers-.5*total)/(total+4)};
   }
-  return {groups,compare};
+  return {groups,compare,personal};
 }
 
 // Check the whole approach, including hazards sharing a generator
@@ -703,10 +745,7 @@ export function challengePlan(c,pose,review,remote,town) {
     if (source === "local") row.local = (row.local || 0) + count;
   }
   if (!remote) {
-    for (const p of Object.values(s.places)) {
-      if (now-p.at > 21600000) continue;
-      for (const [wcid,n] of Object.entries(p.prey || {})) offer(wcid,p.center,n,"personal");
-    }
+    for (const p of outcomes.personal) offer(p.wcid,p.center,p.n,"personal");
     for (const p of r.grounds || []) offer(p.wcid,xy(p),Math.min(3,p.samples || 1),"sighting");
     for (const p of c.fieldSightings?.values() || []) {
       if (p.at<=now && now-p.at<=600000) offer(p.wcid,xy(p),1,"local");

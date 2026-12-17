@@ -1530,3 +1530,13 @@ changes were introduced and the last window predates the guard fix.
   leaves the ordinary injury response and admission checks intact.
   At 09:20 replay selected ranks 79 and 67 under respective targets
   of 83 and 68. Neither of the other two pilots qualified.
+- At 09:23 the four live campaigns gave repeat credit to 290
+  creature and square combinations with fewer than two direct
+  receipts in six played hours. A different creature could refresh
+  the whole square. On replay the removals were outside the peer
+  band, inflating both lower-level leads and the counts against
+  mixed groups. Using each creature's own receipts shifted some
+  peer centres by up to 74 metres. Keep the six most recent
+  positioned awards per type in each retained 144 m square. Age
+  each vote independently at selection and periodically discard
+  old coordinates. Preserve the separate long-run XP comparison.
