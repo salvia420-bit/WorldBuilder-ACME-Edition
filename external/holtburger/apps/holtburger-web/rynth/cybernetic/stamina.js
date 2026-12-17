@@ -59,6 +59,19 @@ export function loadAfter(c,added) {
   return ((burden+.5)*strength.current+100*added/150)/Math.min(strength.current,strength.base);
 }
 
+// Burden can change several times while a single corpse is open.
+// Check the current reading before sending each new pickup. Keep a
+// margin for a bottle, a quest award or a stale inventory update.
+export function lootFits(c,item) {
+  const {memory:m,bot:{host:h}}=c;
+  if (!m.quests?.earlyExit) return true;
+  if (m.limitLoot) return false;
+  const burden=h.TryGetBurden?.(), weight=h.TryGetObjectIntProperty?.(item,5);
+  if (burden>=98) return false;
+  const after=Number.isSafeInteger(weight) && weight>0 ? loadAfter(c,weight):undefined;
+  return after==null ? !(burden>=90) : after<=98;
+}
+
 // Buy only into an empty stack. Account for each bottle by its actual
 // new GUID. A similarly named player item never becomes eligible.
 export function rememberSupply(m,order,items) {

@@ -142,6 +142,23 @@ test("only the exact pincer bypasses the floor, and one is enough", t => {
   assert.equal(w.sent.length, 1);
 });
 
+test("a pickup limit inside an open corpse leaves a pincer and personal recovery available", t => {
+  const w=world(t), checked=[];
+  delete w.loop.trophy.only;
+  w.room.main.free=3;
+  w.room.freeItemSlots=5;
+  w.loop.allowPickup=g=>{checked.push(g);return false;};
+  w.tick(); w.tick(); w.tick(); w.tick(500);
+  assert.deepEqual(w.sent,[[pincer,me]]);
+  w.inv.push({guid:pincer});
+  w.tick(); w.tick(200);
+  assert.deepEqual(checked,[coin]);
+  assert.deepEqual(w.sent,[[pincer,me]]);
+  w.loop._ownCorpse=true;
+  assert.equal(w.loop._issuePickup(coin,me),true);
+  assert.deepEqual(checked,[coin]);
+});
+
 test("prefer the source corpse and a late pincer before ordinary valuable loot", t => {
   const w = world(t);
   delete w.loop.trophy.only;

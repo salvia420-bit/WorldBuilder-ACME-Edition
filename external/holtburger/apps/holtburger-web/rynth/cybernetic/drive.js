@@ -26,7 +26,7 @@ import { readiness } from "./readiness.js";
 import { itemSheet, itemTraining, magicRank } from "./item_magic.js";
 import { lifeSheet, lifeTraining, lifeRank, lifeInventory } from "./life_magic.js";
 import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_shop.js";
-import { staminaNeeds, staminaOrder } from "./stamina.js";
+import { lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
 import { rationNeeds, rationOrder, rationTraining, rationRank, rationCraft } from "./rations.js";
 import { weaponMagic } from "./weapon_magic.js";
 import { dungeonStudy } from "./dungeons.js";
@@ -73,6 +73,8 @@ export function drive(c) {
   }
   const trip = expedition(c, c.expedition);
   const study = lab && !trip ? fieldStudy(c) : null;
+  const pickup=bot.loot?.allowPickup;
+  if (study && bot.loot) bot.loot.allowPickup=item=>lootFits(c,item) && (!pickup || pickup.call(bot.loot,item));
   const enchant=study && c.research.itemMagic && weaponMagic(c,tx);
   // Being hit or evaded is not progress. Use the kernel's engaged-time
   // and damage receipts so a single stalled lock cannot own the campaign.
@@ -1717,6 +1719,7 @@ export function drive(c) {
     combat.avoidPullFn = oldAvoid;
     combat.resyncPeace = oldResync;
     if (bot.loot) {
+      if (study) bot.loot.allowPickup = pickup;
       bot.loot.deferNewCorpses = false;
       bot.loot.trophy = null;
       bot.loot.reserveSlots = 0;

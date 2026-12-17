@@ -6,7 +6,7 @@ import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { provision } from "../rynth/cybernetic/provision.js";
 import { shopArrival } from "../rynth/cybernetic/resupply.js";
 import { createSupplies } from "../rynth/vt/support/supplies.js";
-import { staminaGuide, replayFatigue, observeStamina, staminaNeeds, staminaMarket, staminaOrder,
+import { lootFits, staminaGuide, replayFatigue, observeStamina, staminaNeeds, staminaMarket, staminaOrder,
   recordedSupply, rememberSupply } from "../rynth/cybernetic/stamina.js";
 
 const claims=[["base_value","75"],["burden","15"],["effect","restores 25 Stamina via boost property pair"]]
@@ -36,6 +36,26 @@ function setup() {
   const order=()=>staminaOrder(c,vendor,items,room,key);
   return {c,h,m,hp,st,str,room,vendor,items,events,used,order};
 }
+
+test("project each pickup against current and unbuffed strength before it adds burden",()=>{
+  const {h,c,m,str}=setup();
+  let burden=91;
+  h.TryGetBurden=()=>burden;
+  h.TryGetObjectIntProperty=(id,k)=>k===5 ? id:null;
+  assert.equal(lootFits(c,800),true);
+  burden=95;
+  assert.equal(lootFits(c,800),false);
+  assert.equal(lootFits(c,75),true);
+  assert.equal(lootFits(c,null),false);
+  str.current=130;
+  assert.equal(lootFits(c,75),false);
+  burden=85;
+  assert.equal(lootFits(c,null),true);
+  m.limitLoot=true;
+  assert.equal(lootFits(c,75),false);
+  m.quests.earlyExit=false;
+  assert.equal(lootFits(c,75),true);
+});
 
 test("one fatigue plateau is one incident, with a bounded migration from older sessions",()=>{
   const {c,m}=setup();

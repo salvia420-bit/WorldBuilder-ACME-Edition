@@ -264,6 +264,8 @@ export class RynthLootLoop {
     this.enabled = opts.enabled !== false;
     // A planner can pause new scans while the current transaction finishes.
     this.deferNewCorpses = false;
+    // Optional last check for ordinary loot in an already open corpse.
+    this.allowPickup = null;
     this.reserveSlots = 0;
     // Optional one-item exception at the reserve. The planner supplies
     // a filter and owns the lifetime of the request. No extra approach.
@@ -1096,6 +1098,8 @@ export class RynthLootLoop {
   // Pick `item` up and confirm it (CONFIRM). `tag` = { purpose, spellId }: a
   // pickup the support modules salvage / read after the corpse (header).
   _issuePickup(item, me, tag = null) {
+    if (this.allowPickup && !this._ownCorpse && !this.reservePickup &&
+        !this._isTrophy(item) && !this.allowPickup(item)) return false;
     // PropertyInt.MaxStackSize identifies items ACE may merge on pickup.
     this._stackable = this.host.TryGetObjectIntProperty?.(item, 11) > 1;
     if (!this._pickup(item, me)) return false;
