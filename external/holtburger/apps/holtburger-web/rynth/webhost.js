@@ -742,7 +742,7 @@ export class RynthWebHost {
     this._itemClaims = new Map();
     this._invMemo = null;
     this._roomMemo = null;
-    this._enchReceived = new Map();
+    this.enchantmentReceipts = new Map();
     this._creatureIdAt = new Map();
     // A fellow-vitals hold that outlived the old session (the helper, or an
     // open fellowship panel — one shared count) asks the new one again: ACE's
@@ -2468,7 +2468,7 @@ export class RynthWebHost {
         /* already released */
       }
     }
-    const book = this._enchReceived || (this._enchReceived = new Map());
+    const book = this.enchantmentReceipts ??= new Map();
     const nowS = Date.now() / 1000;
     const seen = new Set();
     const rows = [];

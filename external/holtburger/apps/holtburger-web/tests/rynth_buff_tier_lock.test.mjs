@@ -51,6 +51,7 @@ const realNow = Date.now;
 Date.now = () => clock.t;
 
 const { RynthBuffLoop } = await import("../rynth/buff_loop.js");
+const { RynthWebHost } = await import("../rynth/webhost.js");
 
 let pass = 0;
 let fail = 0;
@@ -64,6 +65,32 @@ async function check(name, fn) {
     console.log(`  FAIL ${name}\n       ${e && e.stack ? e.stack.split("\n").slice(0, 5).join("\n       ") : e}`);
   }
 }
+
+await check("a late buff loop and the campaign see the same remaining time on a login aura",()=>{
+  let rows=[{spellId:35,spellCategory:154,layer:2,startTime:-1200,duration:1800}];
+  const session={playerEnchantments:()=>rows};
+  const host=new RynthWebHost(session);
+  assert.equal(host.TryGetSelfEnchantments()[0].remainingS,600);
+  clock.t+=484000;
+  const loop=new RynthBuffLoop(host,[35]);
+  const timeLeft=()=>loop._remainingS(loop._readRegistry().get(154));
+  assert.equal(timeLeft(),116);
+  assert.equal(host.TryGetSelfEnchantments()[0].remainingS,116);
+  rows=[{...rows[0],startTime:0}];
+  assert.equal(timeLeft(),1800);
+  clock.t+=5000;
+  assert.equal(host.TryGetSelfEnchantments()[0].remainingS,1795);
+  rows=[];
+  assert.deepEqual(host.TryGetSelfEnchantments(),[]);
+  rows=[{spellId:35,spellCategory:154,layer:2,startTime:0,duration:1800}];
+  assert.equal(timeLeft(),1800);
+  clock.t+=10000;
+  host.attach(session);
+  assert.equal(timeLeft(),1790);
+  host.attach({...session});
+  assert.equal(timeLeft(),1800);
+  host.dispose();
+});
 
 // ── fakes ──────────────────────────────────────────────────────────────────
 const SELF = 0x50000001;

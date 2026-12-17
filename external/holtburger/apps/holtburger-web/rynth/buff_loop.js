@@ -1086,6 +1086,10 @@ export class RynthBuffLoop {
     // estimate 2×age late.)
     const rows = readEnchantmentRows(this.host.s);
     if (!rows) return null;
+    // The campaign may have seen the same login rows minutes before
+    // this loop was created. Use the session's first receipt time in
+    // either read order. Reattaching the host replaces the book.
+    if (this.host.enchantmentReceipts instanceof Map) this._receivedAt = this.host.enchantmentReceipts;
     const nowS = Date.now() / 1000;
     const out = new Map();
     const bySpell = new Map(); // -> this._spellRows

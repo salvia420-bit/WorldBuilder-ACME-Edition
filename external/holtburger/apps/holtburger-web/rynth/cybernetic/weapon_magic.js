@@ -32,7 +32,7 @@ export function weaponReadiness(c,items) {
   const ready=s.auras.filter(a=>s.caster && castable(s,items,a,
     c.research.itemMagic.auras.find(e=>e.category===a.category)));
   return {tier:s.tier, conversion:c.life?.conversion?.training, focus:s.focus, tapers:s.tapers, lead:s.lead,
-    learned:s.auras.filter(a=>a.book.length).length, withinSkill:s.auras.filter(a=>a.spell).length,
+    iron:s.iron,copper:s.copper,learned:s.auras.filter(a=>a.book.length).length, withinSkill:s.auras.filter(a=>a.spell).length,
     usable:ready.length, active:Array.isArray(registry) ? s.auras.filter(a=>
       registry.some(e=>e.family===a.category && e.remainingS>0)).length : undefined};
 }
@@ -114,7 +114,7 @@ export function weaponMagic(c,tx) {
       observed:landed?.spellId,remaining:landed?.remainingS,mana:c.stats.vitals[5]?.current});
     if (landed) m.auraAt=c.now;
     m.cooldown["aura:"+spell.category]=c.now+(landed ? 60000:180000);
-    after=c.now+(landed ? 2000:30000);
+    after=c.now+(landed || reason==="retained" ? 2000:30000);
     job=null;
   }
   function observe(pose,live,items) {
@@ -131,13 +131,20 @@ export function weaponMagic(c,tx) {
       return;
     }
     if (job.requested) {
-      const landed=h.TryGetSelfEnchantments?.()?.find(e=>e.family===job.spell.category &&
+      const registry=h.TryGetSelfEnchantments?.();
+      const landed=registry?.find(e=>e.family===job.spell.category &&
         e.remainingS>120 && job.book.includes(e.spellId) && !job.prior.includes(e.spellId) &&
         (!e.casterGuid || e.casterGuid===h.GetPlayerId()));
       if (landed) return release("active",landed);
       const status=bot.buff?.status;
       if (job.failure || status?.blocked && !status.pending) return release(job.failure || status.blocked);
       if (!held(items,job.wand)) return release("lost-implement");
+      // RynthSuite may hold the lower tier until its refresh window.
+      // A confirmed standing aura is not a fresh cast. Restore the
+      // weapon instead of spending 35 seconds waiting for no action.
+      if (job.configured && status?.ready && status.desired===1 && status.active===1 &&
+          status.pending===0 && registry?.some(e=>e.family===job.spell.category &&
+            e.remainingS>120 && job.prior.includes(e.spellId))) return release("retained");
     }
     if (!quiet(pose,live,job.leg) || c.now-job.start>35000 || !c.magic || job.focus!==c.magic.focus ||
         !job.requested && !supplied(c.magic,items,job.spell)) return release("interrupted");
@@ -271,6 +278,7 @@ export function weaponMagic(c,tx) {
           ownLoop.setWornArmorEnabled(false);
         }
         bot.buff.setSkillCap(school=>school===SCHOOL.Item ? request.spell.tier : 0);
+        request.configured=true;
       } else request.failure="unavailable";
     }).catch(()=>{request.failure="unavailable";});
     return true;

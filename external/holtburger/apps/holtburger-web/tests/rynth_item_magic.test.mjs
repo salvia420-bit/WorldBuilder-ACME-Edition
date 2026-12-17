@@ -922,6 +922,31 @@ test("after a confirmed aura a funded second one can finish before departure",as
   assert.deepEqual(casts,[[35],[49]]);
 });
 
+test("a standing lower tier can release the wand only when RynthSuite itself has no pending cast",async()=>{
+  for (const mode of ["held","pending","expired","gone","loading","upgrade"]) {
+    const {c,m,buffs,main,items,casts,orders,pose,registry,events}=ready();
+    registry.push({family:154,spellId:35,remainingS:580,casterGuid:101});
+    assert.ok(buffs.tick(pose,[],items));
+    main.equipMask=0;items[0].equipMask=0x1000000;
+    buffs.tick(pose,[],items);
+    await Promise.resolve();
+    assert.deepEqual(casts,[[1612]]);
+    c.bot.buff.status={ready:mode!=="loading",desired:1,active:1,pending:mode==="pending"?1612:0};
+    if(mode==="expired")registry[0].remainingS=0;
+    if(mode==="gone")registry.length=0;
+    if(mode==="upgrade")registry.push({family:154,spellId:1612,remainingS:1799,casterGuid:101});
+    buffs.observe(pose,[],items);
+    if(mode==="held" || mode==="upgrade") {
+      const e=events.at(-1)[1];
+      assert.equal(e.reason,mode==="held"?"retained":"active");
+      assert.equal(e.observed,mode==="held"?undefined:1612);
+      assert.equal(m.auraAt,mode==="held"?undefined:c.now);
+      assert.ok(buffs.restore(items));
+      assert.equal(orders.at(-1).item,main.guid);
+    } else assert.equal(events.at(-1)[0],"aura-plan",mode);
+  }
+});
+
 test("the campaign uses RynthSuite only during a quiet weapon swap and waits for the live enchantment",async()=>{
   for (const result of ["active","danger","refusal","reconnect"]) {
     const {c,m,buffs,main,items,casts,orders,pose,registry,events,tx}=ready();
