@@ -495,6 +495,18 @@ change, including any supplies used during the interval. The autonomous
 model scores relief alongside time and resource costs. Withdrawal trips
 are excluded from the ordinary XP model.
 
+For an empty pack and a low encounter sample the controller can ask
+whether recovering to 81% HP would enable a trip to a recently paid
+outdoor supplier. It holds stamina, prices, available cash, cooldowns,
+portal restrictions and hazards at the observed values. If that trip
+would qualify and at least two lying trials predict recovery within
+nine 30-second intervals, the pilot can stay at the same clear spot.
+The deadline includes one extra interval for settling, up to five
+played minutes overall. Damage, movement, a failed rest, a nearby
+creature or a changed pack can end the attempt early. The forecast
+does not start a trip. The planner checks again with actual vitals and
+inventory. A further attempt must wait fifteen played minutes.
+
 For an autonomous character, `posture.js` compares standing and sitting
 during health breaks. The area must be clear to 60 m to start a posture
 trial. It uses the web client's Sitting and Ready keys. Leaving the

@@ -533,10 +533,13 @@ export function drive(c) {
     // check, even when no journey is active. Reuse it below.
     const nursing=study && kitless && m.withdrawing && c.goal?.key==="recover::field" &&
       hp?.current>=.55*hp.max;
-    const contact=m.supplyRest?.settled || nursing || trapped && m.fatigue?.early && !combat.locked ||
+    const prepare=dungeon && kitless && !m.withdrawing && !c.goal && !combat.locked &&
+      !(m.supplyRestAfter>c.now) && hp?.current<.81*hp.max;
+    const contact=m.supplyRest?.settled || nursing || prepare || trapped && m.fatigue?.early && !combat.locked ||
       study && combat.locked && hp?.current<.45*hp.max
       ? nearby(h) : undefined;
-    withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless,contact);
+    withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless,contact,
+      dungeon && (nursing || prepare) ? ()=>dungeon.refillAfterRest(pose,items,contact) : undefined);
     conserving = !!fatigue?.observe(pose,live);
     const outdoor=study && !dungeon?.active && !lab.onMission && !transfer?.focus();
     const free=outdoor && !study.active;

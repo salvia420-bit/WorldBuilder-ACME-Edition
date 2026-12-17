@@ -455,7 +455,7 @@ export function fieldWithdrawal(c) {
   const recent = [];
   let step, wedge, waitForUnlock = false, clearUntil = 0, lastKills = bot.combat.kills;
   let nursingUntil=0,breakAway,loadedUntil=0,drainedUntil=0;
-  function observe(pose, hp, eligible, noKits,live) {
+  function observe(pose, hp, eligible, noKits,live,refillAfterRest) {
     const active = !!m.withdrawing;
     const field = eligible && m.recoveringSince == null && hp?.current > 0 && hp.max > 0 &&
       pose?.objCellId && !isEnvCellId(pose.objCellId);
@@ -560,16 +560,26 @@ export function fieldWithdrawal(c) {
         !m.assignment && !m.pending && !m.fatigue && !m.dungeons?.open && !m.prospects?.open &&
         !bot.combat.locked && bot.combat.underAttack?.()===false &&
         !(m.supplyRestAfter>c.now || m.danger?.until>c.now || m.cooldown[key]>c.now) &&
-        c.stats.level>=10 && hp.current>=.45*hp.max && hp.current<.78*hp.max &&
-        study?.lying?.n>=2 && study.lying.rate>0 && hp.current+4*study.lying.rate>=.78*hp.max &&
-        c.research.dungeons?.network?.towns.some(t=>t.shops?.length) &&
-        Object.values(m.markets || {}).some(v=>v.blocked && v.quote?.kitCost>0 && c.now-v.failedAt<=7200000) &&
-        encounterReview(c)?.low) {
-      m.supplyRestAfter=c.now+900000;
-      m.supplyRest={until:c.now+150000};
-      if (nursing) m.supplyRest.settled={objCellId:pose.objCellId,x:pose.x,y:pose.y,z:pose.z,hp:hp.current};
-      c.emit("supply-rest",{hp:hp.current,target:Math.ceil(.81*hp.max),rate:study.lying.rate,
-        continuing:nursing || undefined});
+        c.stats.level>=10 && hp.current<.81*hp.max &&
+        study?.lying?.n>=2 && study.lying.rate>0 &&
+        c.research.dungeons?.network?.towns.some(t=>t.shops?.length) && encounterReview(c)?.low) {
+      const target=Math.ceil(.81*hp.max), rate=study.lying.rate;
+      const quoted=hp.current>=.45*hp.max && hp.current<.78*hp.max && hp.current+4*rate>=.78*hp.max &&
+        Object.values(m.markets || {}).some(v=>v.blocked && v.quote?.kitCost>0 && c.now-v.failedAt<=7200000);
+      // A pilot can walk for half an hour at 40–60% HP without
+      // reaching a priced counter. At a clear stop, budget only the
+      // measured recovery needed to make a proven trip available.
+      const intervals=Math.ceil((target-hp.current)/rate);
+      const supplier=!quoted && intervals<=9 && Array.isArray(live) &&
+        !recent.some(p=>p.hp>hp.current) && refillAfterRest?.();
+      if (quoted || supplier) {
+        const duration=supplier ? (intervals+1)*30000 : 150000;
+        m.supplyRestAfter=c.now+900000;
+        m.supplyRest={until:c.now+duration};
+        if (nursing || supplier) m.supplyRest.settled={objCellId:pose.objCellId,x:pose.x,y:pose.y,z:pose.z,hp:hp.current};
+        c.emit("supply-rest",{hp:hp.current,target,rate,duration,supplier:supplier || undefined,
+          continuing:nursing || undefined});
+      }
     }
     const retreat = !!field && (!!breakAway || !!m.supplyRest || landing || depleted || loadedRetreat || spent ||
       (active ? hp.current < hp.max * (nursingUntil>c.now || continuing ? .55:.35) : hp.current <= hp.max * .20 || falling));

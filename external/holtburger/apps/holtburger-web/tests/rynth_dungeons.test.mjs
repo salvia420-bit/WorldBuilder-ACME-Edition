@@ -22,7 +22,7 @@ import { edgeKey } from "../rynth/indoor_router.js";
 import { development, healthPriority, travelPriority } from "../rynth/cybernetic/development.js";
 import { provision, supplyBusy } from "../rynth/cybernetic/provision.js";
 import { createSupplies } from "../rynth/vt/support/supplies.js";
-import { fieldFatigue, fieldRest } from "../rynth/cybernetic/recovery.js";
+import { fieldFatigue, fieldRest, fieldWithdrawal } from "../rynth/cybernetic/recovery.js";
 
 const pose = { objCellId: 0x44220001, x: 7, y: 8, z: 8 };
 const entry = { objCellId: 0x78220000, x: 4, y: 8, z: 8, name: "Vault", wcid: 92 };
@@ -1508,6 +1508,50 @@ test("two independently observed Town Network transfers can start a surface jour
     assert.equal(transit.recall,mode!=="walk");
     assert.equal(!!transit.replacement,!empty);
     assert.equal(d.order(from,[],true,[])?.kind,mode==="walk"?undefined:"recall");
+  }
+  // Ask the actual transit planner about a rest with no local price.
+  // A recovery forecast is neither an order nor a reservation.
+  for (const mode of ["clear","damage","timeout","enemy","no-scan","slow","cooldown","closed","poor",
+    "level","attack","door","kit","first","posture","stock","low-stamina","walking","changed"]) {
+    const {c,m,d,town,events}=make();
+    const key="shop:22:976,272",bag=[{wcid:273,guid:1,stackSize:105}];
+    town.shops=[{...landing,objCellId:0x7a220001,wcid:22,name:"Shopkeeper",
+      kind:"vendor",via:"placed",supplierKey:key,samples:6}];
+    town.grounds=[];
+    m.markets={[key]:{blocked:0,kitPaid:17,bought:c.now-60000,quote:{at:c.now-62000,kitCost:17}}};
+    c.bot.host.nearbyRangeM=60;
+    c.bot.combat.underAttack=()=>mode==="attack";
+    c.health.expected=112;
+    c.research.vitals={healthRest:{}};
+    const hp=c.stats.vitals[1];
+    hp.current=38;
+    m.healthRestStudy={lying:{n:3,rate:mode==="slow"?5:6}};
+    c.pack=()=>({kitUses:0,kits:0,burdenPercent:111,free:12,mainFree:4,pyreals:mode==="poor"?65:105});
+    if (mode==="cooldown") m.recallAfter=c.now+1000;
+    if (mode==="closed") m.dungeons.networkAfter=c.now+1000;
+    if (mode==="level") m.dungeons.bounds[gate.wcid]={min:35};
+    if (mode==="door") m.markets[key].blocked=1;
+    if (mode==="first") m.healthRestStudy.lying.n=1;
+    if (mode==="stock") delete m.markets[key].kitPaid;
+    if (mode==="posture") delete c.research.vitals.healthRest;
+    if (mode==="low-stamina") c.stats.vitals[3].current=104;
+    if (mode==="walking") c.goal={kind:"scout"};
+    const enemy={...far,kind:"creature",x:48},withdrawal=fieldWithdrawal(c);
+    const scan=live=>withdrawal.observe(far,hp,true,mode!=="kit",live,()=>d.refillAfterRest(far,bag,live));
+    scan(mode==="enemy"?[enemy]:mode==="no-scan"?undefined:[]);
+    const ok=["clear","damage","timeout","changed"].includes(mode);
+    assert.equal(!!m.supplyRest?.settled,ok,mode);
+    assert.equal(hp.current,38);
+    assert.equal(!!m.dungeons.open,false);
+    if (!ok) continue;
+    assert.equal(m.supplyRest.until,c.now+300000);
+    assert.equal(events.find(e=>e.type==="supply-rest").supplier,key);
+    m.elapsed+=mode==="timeout"?300000:1000;
+    hp.current=mode==="damage"?37:mode==="timeout"?41:91;
+    scan([]);
+    assert.equal(m.supplyRest,undefined);
+    if (mode==="changed") m.markets[key].quote.kitCost=22;
+    assert.equal(!!d.consider(far,bag,[]),mode==="clear",mode);
   }
   // A confirmed return from a costly visit left one kit with four
   // charges. Only a measured refill may use the hunting cooldown.

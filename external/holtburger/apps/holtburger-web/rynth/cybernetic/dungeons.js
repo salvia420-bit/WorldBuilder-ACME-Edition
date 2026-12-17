@@ -572,6 +572,17 @@ function provenRefill(c,pose,live,admits,pack,afterReturn) {
   return best;
 }
 
+function admission(c) {
+  const history=c.memory.dungeons,level=c.stats.level;
+  return (p,phase) => {
+    if (history?.portals?.[p.wcid]?.until > c.now || c.memory.cooldown["portal:" + p.wcid + ":" + phase] > c.now)
+      return false;
+    const limit = history?.bounds[p.wcid];
+    return limit ? allowed(limit,level) : !(c.research.evidence || []).some(e =>
+      e.predicate === "admission" && same(p,e) && !allowed(e.value,level));
+  };
+}
+
 function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=false) {
   const { memory: m, research, stats, health } = c;
   const { hub, sites } = research.dungeons;
@@ -586,13 +597,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     return wait("location");
   const viaHub = inHub || gemIn(items,hub) && level >= hub.min && !(m.cooldown["hub-gem"] > c.now) &&
     !(history?.hubAfter > c.now);
-  const admits = (p,phase) => {
-    if (history?.portals?.[p.wcid]?.until > c.now || m.cooldown["portal:" + p.wcid + ":" + phase] > c.now)
-      return false;
-    const limit = history?.bounds[p.wcid];
-    return limit ? allowed(limit,level) : !(research.evidence || []).some(e =>
-      e.predicate === "admission" && same(p,e) && !allowed(e.value,level));
-  };
+  const admits = admission(c);
   if (supplyOnly) {
     const transfer=!delivery(c,items) && provenRefill(c,pose,live,admits,pack,true);
     return {options:[],transfer};
@@ -1739,6 +1744,20 @@ export function dungeonStudy(c,field) {
     run.moved=c.now;
   }
   return { consider, observe, options, order, sent, finish, returnReady, streetProgress,
+    // Ask whether HP alone prevents a visit to a known seller. Use
+    // the current stamina, purse, cooldowns, admission and scan. Only
+    // a new assessment after a real rest can start the journey.
+    refillAfterRest(pose,items,live) {
+      if (!field || run || field.active || state.recovery || state.after>c.now ||
+          m.burdenHold || m.roaming?.departing || m.research?.pair ||
+          c.needsGrounds?.(pose) || !outside(pose) || !items.length ||
+          !m.quests.earlyExit || m.level>c.stats.level || delivery(c,items) || supplyBusy(c)) return;
+      const pack=c.pack(), {stats}=c, hp=stats.vitals[1];
+      if (pack?.kits!==0 || pack.kitUses!==0 || !(hp.current<.81*hp.max)) return;
+      const vitals={...stats.vitals,1:{...hp,current:Math.ceil(.81*hp.max)}};
+      const rested={...c,stats:{...stats,vitals}};
+      return provenRefill(rested,pose,live,admission(c),pack,false)?.plan.supplier;
+    },
     path(g,pose,found) {
       if (!run || run.lb !== g.dungeon || (run.phase !== "hub" && run.phase !== "approach")) return;
       // Called only after the occupied cell's graph has loaded. Allow
