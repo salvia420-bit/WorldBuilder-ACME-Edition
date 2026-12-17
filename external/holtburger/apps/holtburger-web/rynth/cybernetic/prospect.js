@@ -15,6 +15,17 @@ const interruptedWait = 120000;
 const retryWait = 300000;
 const reviewApproach = 1800000;
 
+// A chase can end two squares away from the selected group. If an
+// arrived hunt ends in a fatal retreat, keep the actual loss position
+// out of destination selection for the remainder of that same wait.
+function matchRetreat(row,losses) {
+  if (row.withdrawalAt==null || row.until!==row.withdrawalAt+7200000) return;
+  const loss=losses?.find(p=>p.at>=row.withdrawalAt && p.at-row.withdrawalAt<=60000 &&
+    p.here && gap(p.here,row.center)<=360);
+  if (loss) loss.until=Math.max(loss.until||0,row.until);
+}
+const avoidLoss=(p,now)=>p.at<=now && (now-p.at<reviewApproach || p.until>now);
+
 // One chasing creature can appear on many successive tiles. Retain a
 // single first sighting for destination selection. Keep object IDs out
 // of the journal. Position updates still inform live threat avoidance.
@@ -72,6 +83,15 @@ function siteFight(c,run,pose,live) {
 export function reconsiderInterrupted(s,now,rows,level) {
   const attempts=new Map();
   for (const e of Array.from(rows,row=>JSON.parse(row.data)).sort((a,b)=>a.at-b.at)) {
+    if (e.reason==="withdrawal" && e.challenge && e.fieldXp!=null && e.wait===7200000 &&
+        e.at<=now && e.at+e.wait>now) {
+      const row=s.cooldowns.find(p=>p.until===e.at+e.wait &&
+        p.center.map(x=>Math.floor(x/144)).join(",")===e.key);
+      if (row) {
+        row.withdrawalAt=e.at;
+        matchRetreat(row,s.losses);
+      }
+    }
     const stalled=e.reason==="stalled" && e.challenge && e.remaining<=240 && e.remaining>72 &&
       e.target>=.8*level && e.target<=1.2*level;
     const tired=e.reason==="fatigue" && e.challenge && e.remaining>240 && e.travelMs>=90000 &&
@@ -116,6 +136,7 @@ export function evidence(s, type, e) {
   const here = xy(e.pose);
   if (type === "death") {
     s.losses.push({ here, at: e.at });
+    for (const row of s.cooldowns) if (row.until>e.at) matchRetreat(row,s.losses);
     if (s.losses.length > 48) s.losses.shift();
     return;
   }
@@ -173,7 +194,7 @@ export function destination(s, pose, now) {
     if (metres < 240 || metres > 2400 || r.second < typical * 1.5 || now - r.at < 300000 ||
         s.cooldowns.some(c => c.until > now && gap(c.center, r.center) < 192)) continue;
     const deaths = s.losses.filter(p => gap(p.here, r.center) < 144);
-    if (deaths.some(p => now - p.at < 1800000)) continue;
+    if (deaths.some(p => avoidLoss(p,now))) continue;
     // Shrink patch averages toward current earnings. Charge estimated
     // walking time and penalize losses even just across a square edge.
     const lift = (r.sum / typical - r.n) / (r.n + 6 + 4 * deaths.length);
@@ -621,7 +642,7 @@ export function challengePlan(c,pose,review,remote,town) {
         p.at<=now && now-p.at<=1800000 && gap(center,p.here)<144).length>=4;
     if (!(metres >= 90 && metres <= (repeat ? 3000 : 2400)) || hazards.some(p => gap(p,center) <= 96) ||
         s.cooldowns.some(row => holds(row,wcid,center,target)) ||
-        s.losses.some(row => now-row.at < 1800000 && gap(row.here,center) < 144)) return;
+        s.losses.some(row => avoidLoss(row,now) && gap(row.here,center) < 144)) return;
     const key = center.map(x=>Math.floor(x/144)).join(",");
     if (delayed.has(key) && !(strong && staminaFraction(stats)>=.6)) return;
     const id = key + "/" + wcid;
@@ -804,6 +825,7 @@ export function fieldStudy(c) {
       s.challengeAfter = intermediate ? c.now : c.now + (promising ? 240000 : run.matched ? 60000 : 90000);
     }
     s.cooldowns.push({ center: run.center, until: c.now + wait,
+      withdrawalAt:reason==="withdrawal" && run.challenge && fieldXp!=null ? c.now : undefined,
       stallAt: reason==="stalled" && run.challenge && run.arrived==null && run.remaining<=240 &&
         run.target>=.8*run.level && run.target<=1.2*run.level ? c.now : undefined,
       radius:reason === "no-match" ? 100 : undefined });
@@ -1011,7 +1033,7 @@ export function fieldStudy(c) {
     // same personal losses used to exclude destinations, including a
     // short look ahead so a diagonal detour can win before contact.
     const losses = [...s.losses,...(s.approaches || [])].filter(r =>
-      r.here && c.now>=r.at && c.now-r.at<reviewApproach && gap(here,r.here)<240);
+      r.here && avoidLoss(r,c.now) && gap(here,r.here)<240);
     // A 4 m acquisition range still starts a fight if the quickest
     // route goes straight through a low group. Prefer a small change
     // of bearing before contact. Only compare already passable legs

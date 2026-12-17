@@ -43,9 +43,12 @@ export function fieldRelease(c) {
     // Healing can resume the same lock. Retain the damage and time on
     // that target across heals, but only release during actual combat.
     const id=combat.locked, st=c.stats?.vitals?.[3];
+    const origin=m.withdrawalOrigin;
+    const peer=m.withdrawing && origin?.peerAt<=now && now-origin.peerAt<=10000 &&
+      origin.pose && distance(origin.pose,pose)<=12;
     if (!(eligible || watchJourney) || !id || !m.quests.earlyExit || cell<1 || cell>64 ||
         pose.cellResolved===false || m.assignment || m.recoveringSince!=null ||
-        !(hp?.current>0 && st?.current>0 && st.max>0) || m.withdrawing && !kitless || now<after) {
+        !(hp?.current>0 && st?.current>=0 && st.max>0) || m.withdrawing && !kitless && !peer || now<after) {
       chase=undefined;
     } else {
       if (id!==chase?.id || now<chase.last || now-chase.last>5000 ||
@@ -71,11 +74,17 @@ export function fieldRelease(c) {
       // loss on this very lock. A quiet recovery isn't a combat alarm.
       const critical=kitless && m.withdrawing && m.withdrawalOrigin?.pose && !m.supplyRest &&
         hp.current<=.32*hp.max && elapsedMs>=10000 && now-chase.hit<=2500;
-      const run=critical ? m.withdrawalOrigin:m.fatigue;
+      // A kit can absorb the first burst and spend the last stamina
+      // at the same time. Keep observing that lock across the heal.
+      const burst=peer && elapsedMs>=6000 && chase.damage>=.5*hp.max && hp.current<=.8*hp.max;
+      const run=critical || burst ? origin:m.fatigue;
+      const empty=!m.withdrawing && run && !run.dungeon && !run.surface && !run.supplier &&
+        (run.early || now-run.start>=15000) && elapsedMs>=6000 &&
+        st.current<=.08*st.max && drained>=.08*st.max && hp.current<=.85*hp.max;
       const tired=!m.withdrawing && run?.early && !run.dungeon && !run.surface && !run.supplier &&
         (prolonged || severe) && hp.current<=.8*hp.max && st.current<=.35*st.max;
-      if (eligible && (critical || tired) && !run.released &&
-          chase.hits>=3 && now-chase.hit<=5000 && chase.damage>=.5*hp.max &&
+      if (eligible && (critical || tired || empty || burst) && !run.released &&
+          chase.hits>=3 && now-chase.hit<=5000 && chase.damage>=(empty ? .4:.5)*hp.max &&
           kernel.action==="Combat" &&
           !m.pending && !c.killPending && !loot?.pendingItem && !loot?.reservePickup &&
           !host.snap?.busy && !host.snap?.castBusy && !supplyBusy(c) && Array.isArray(live) &&
@@ -85,14 +94,15 @@ export function fieldRelease(c) {
           (p.objCellId&65535)<=64 && Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=15);
         const levels=c.research?.creatureLevels, target=foes.find(p=>p.guid===id);
         const extra=foes.some(p=>p.guid!==id && levels?.[p.wcid]>=.75*c.stats.level);
-        const crowd=(critical || severe) && new Set(foes.map(p=>p.guid)).size>=3;
+        const crowd=(critical || severe || empty || burst) && new Set(foes.map(p=>p.guid)).size>=3;
         if (target && levels?.[target.wcid]>0 &&
             (crowd || (prolonged || critical) && levels[target.wcid]<.8*c.stats.level && extra) &&
             combat.yieldForRetreat?.(id)) {
           run.released=true;
+          run.releasedAt=now;
           c.emit("field-release",{state:"Combat",elapsedMs,damage:chase.damage,hp:hp.current,
             stamina:st.current,level:levels[target.wcid],hits:chase.hits,crowd:crowd || undefined,
-            kitless:critical || undefined});
+            kitless:critical || undefined, exhausted:empty || undefined, peer:burst || undefined});
           after=now+30000;
           chase=undefined;
         }
@@ -386,7 +396,7 @@ export function fieldWithdrawal(c) {
       m.withdrawing = retreat;
       // Long retreats can outlast every ordinary destination cooldown.
       // Count the return delay from recovery, even across a reconnect.
-      if (retreat) m.withdrawalOrigin = { pose: { ...pose } };
+      if (retreat) m.withdrawalOrigin = { pose: { ...pose }, peerAt:breakAway?.at };
       else if (!field) delete m.withdrawalOrigin;
       else if (m.withdrawalOrigin) m.withdrawalOrigin.until = c.now + 300000;
       // Do not let the five-minute XP rule send the character back to
@@ -591,6 +601,7 @@ export function fieldFatigue(c) {
   }
   function clearing() {
     if (!m.fatigue || c.bot.combat.locked) return false;
+    if (m.fatigue.releasedAt<=c.now && c.now-m.fatigue.releasedAt<4000) return true;
     if (unlock) {
       unlock = false;
       clearUntil = c.now + 4000;

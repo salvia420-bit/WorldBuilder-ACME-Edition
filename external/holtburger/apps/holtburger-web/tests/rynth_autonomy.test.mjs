@@ -1384,6 +1384,31 @@ test("a near miss can be revisited at the position of subsequent peer wins unles
   }
 });
 
+test("a death during withdrawal protects the actual fight location until the original hunt cooldown",()=>{
+  for(const mode of ["live","replay","late","unvisited","wrong","remote","quiet","expired"]) {
+    const {m,c,s,target}=rangeFixture();
+    c.stats.level=25;
+    c.health={deficit:0,pressure:.1};
+    c.pack=()=>({kits:1,kitUses:6});
+    c.research={creatureLevels:{8:8,44:20}};
+    const at=m.elapsed-1940000;
+    const [x,y]=Object.values(s.places).find(r=>r.prey[44]).center;
+    const center=[x+(mode==="remote"?410:267),y];
+    const event={at,wait:7200000,reason:mode==="quiet"?"measured":"withdrawal",challenge:true,
+      fieldXp:mode==="unvisited"?undefined:35028,
+      key:mode==="wrong"?"0,0":center.map(u=>Math.floor(u/144)).join(",")};
+    s.cooldowns=[{center,until:at+event.wait,withdrawalAt:mode==="live"?at:undefined}];
+    evidence(s,"death",{pose:{...target,x:target.x+10},at:at+(mode==="late"?61000:46000)});
+    if (mode!=="live") reconsiderInterrupted(s,c.now,[{data:JSON.stringify(event)}],25);
+    const review=encounterReview(c);
+    if (mode==="expired") m.elapsed=at+event.wait;
+    const avoid=mode==="live" || mode==="replay";
+    assert.equal(challengePlan(c,pose,review)?.target,avoid?undefined:20,mode);
+    assert.equal(s.cooldowns[0].until,at+event.wait);
+    if (avoid) assert.equal(destination(s,pose,c.now),undefined);
+  }
+});
+
 test("only an exact unvisited restart shortens an old live cooldown",()=>{
   const event={at:3600000,wait:7200000,duration:5100,travelMs:5100,reason:"session",key:"231,245"};
   for (const change of [null,{key:"232,245"},{at:event.at+1},{travelMs:3000},

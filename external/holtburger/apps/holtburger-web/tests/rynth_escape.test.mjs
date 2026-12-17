@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { drive } from "../rynth/cybernetic/drive.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
-import { fieldRelease, fieldWithdrawal, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
+import { fieldFatigue, fieldRelease, fieldWithdrawal, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { blockedScout, turnScout, recoveryContact } from "../rynth/cybernetic/roaming.js";
 import { RynthLootLoop } from "../rynth/loot_loop.js";
 import { RynthCombatLoop } from "../rynth/combat_loop.js";
@@ -180,6 +180,45 @@ test("an empty traveller can disengage for health with stamina still above the f
     if(ok) {
       assert.equal(m.withdrawalOrigin.released,true);
       assert.equal(combat.unreachable.size,0);
+    }
+  }
+});
+
+test("an observed crowd may release one burst withdrawal or pinned exhausted lock after healing",()=>{
+  for (const peer of [true,false]) for (const mode of ["go","fresh","close","new","single","item","thin","early"]) {
+    const {c,m,bot,hp,events,host,calls}=setup("Combat");
+    c.stats.level=31;hp.max=154;
+    const st=c.stats.vitals[3]={max:221,current:160};
+    c.research.creatureLevels={1758:30,7128:50};
+    host.TryGetTargetHealthFraction=()=>mode==="close"?.15:.65;
+    host.CancelAttack=()=>calls.push("cancel");
+    host.StopStick=()=>calls.push("release");
+    const combat=bot.combat=new RynthCombatLoop(host,{log(){}});
+    Object.assign(combat,{locked:41,state:"ATTACK",mode:2,_engage:{target:41},_stuckTo:41});
+    const release=fieldRelease(c),withdraw=fieldWithdrawal(c),fatigue=fieldFatigue(c);
+    const live=[41,42,43].map(guid=>({...pose,kind:"creature",guid,wcid:guid===41?1758:7128}));
+    if (mode==="thin") live.pop();
+    if (peer && mode!=="fresh") m.prospects={open:{challenge:true,target:30,arrived:0}};
+    if (!peer) m.fatigue={start:mode==="fresh"?0:-20000,early:false};
+    for (const [at,life,stamina] of [[0,128,30],[2000,121,24],[4000,150,23],[5000,143,22],
+      [7000,peer?56:86,0],[9000,100,0]]) {
+      m.elapsed=mode==="early"?at/2:at;
+      st.current=peer?stamina+125:stamina;
+      hp.current=mode==="single" && at<7000?150:life;
+      if (at===7000) {
+        if (mode==="new") combat.kills++;
+        if (mode==="item") m.pending={};
+      }
+      withdraw.observe(pose,hp,true,false);
+      if (m.withdrawing && m.prospects) delete m.prospects.open;
+      release(pose,!m.prospects?.open,live,!!m.prospects?.open);
+    }
+    assert.equal(!combat.locked,mode==="go",mode);
+    assert.deepEqual(calls,mode==="go"?["cancel","release"]:[],mode);
+    if (mode==="go") {
+      const e=events.find(e=>e.type==="field-release");
+      assert.equal(e[peer?"peer":"exhausted"],true);
+      assert.equal(peer?withdraw.clearing():fatigue.clearing(),true);
     }
   }
 });

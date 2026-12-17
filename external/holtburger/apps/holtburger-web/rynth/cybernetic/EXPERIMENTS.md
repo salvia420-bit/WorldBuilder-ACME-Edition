@@ -1276,3 +1276,24 @@ changes were introduced and the last window predates the guard fix.
   vote per pilot. A near-fatal group of eight or more now suffices for
   an unproven entrance at this tier or a step up. A smaller crowd still
   needs independent corroboration.
+* Hour 15 ended at 06:56:30 UTC with 26 of 202 known encounters in
+  band, 213 kills, five deaths, 551,392 XP, 95 vital queries, three
+  dungeon entries and 11 confirmed door crossings on the original three
+  pilots. In the shared study at 06:57:50, Jev had 19 true positives and
+  17 false positives for 35 peer successes in 191 non-overlapping
+  180-second windows. Balanced accuracy was 71.7% versus 55.2% for the
+  local comparator. Risk prediction detected one of 15 critical
+  outcomes. Keep forecasts advisory and continue using live safeguards.
+* The level 31 pilot withdrew at 06:11:26 and died at 06:12:12. The
+  original target was 267 m from a patch selected at 06:44:17. That
+  patch was only 10 m from the death. The next hunt there yielded a
+  level 50 kill and no peers before a second fatal withdrawal. Match
+  an arrived hunt to an outdoor death within 60 seconds and 360 m.
+  Protect the loss site through the original two-hour wait, even across
+  a reconnect. Leave other deaths and arrival failures unchanged.
+* During that second retreat the pilot dropped from 143 to 56 HP, then
+  rose to 94 with the same target locked. A different pilot exhausted
+  its stamina while healing inside a crowd at 06:55. Test one release
+  of a verified melee lock with three distinct nearby threats and
+  sustained damage. The owner can still decline a nearly finished kill.
+  Preserve a short movement opportunity after release.
