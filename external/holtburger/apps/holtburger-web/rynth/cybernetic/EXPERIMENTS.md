@@ -1994,3 +1994,16 @@ conditions hold. Preserve the lock and pending supply or loot actions.
 The sampled vitals pass in a replay with three surviving foes. Only
 the later release had a confirmed live count in the original log.
 Track pinned returns and confirmed landings separately.
+
+### A preparation deadline between two rests
+
+On the 11:43:55 Redspire attempt, finding a clear stop took 67 s.
+Clean-adaptive then gained 36 stamina in 20.5 s, leaving 27 to go.
+The 90 s limit fell 3.3 s into the five-second safety check before
+the next break. Most preparation timeouts have no such gain.
+
+At this boundary, credit at most one more break at the measured
+rate from the same preparation, with a clear scan, unchanged position,
+no losses or competing actions and a gap of at most 6.5 s. Keep the
+five-second safety check and 135 s overall cap. A fresh assessment
+must still choose the trip.

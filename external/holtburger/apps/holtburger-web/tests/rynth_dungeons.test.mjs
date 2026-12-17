@@ -3200,6 +3200,34 @@ test("two adjacent measured breaks can earn a bounded extension after an expensi
   }
 });
 
+test("a measured stop can fund the next break if the cutoff falls during the quiet check", () => {
+  for (const mode of ["ready","slow","lock","loss","energy","moved","missing","arrived","range","other","stale","pending"]) {
+    const {c,m,events}=fixture(), fatigue=fieldFatigue(c), rest=fieldRest(c);
+    c.bot.combat.underAttack=()=>false;
+    c.bot.host.nearbyRangeM=mode==="range"?36:60;
+    const st=c.stats.vitals[3];
+    Object.assign(st,{current:143,max:217});
+    m.fatigue={start:c.now,before:86,target:170,dungeon:7};
+    m.elapsed+=86701;
+    rest.finish({...pose,key:"recover::stamina",reserve:mode==="other"?175:170,
+      start:c.now-20501,initialStamina:mode==="slow"?120:107},"success");
+    m.elapsed+=mode==="stale"?7000:3300;
+    if (mode==="lock") c.bot.combat.locked=3;
+    if (mode==="pending") m.pending={kind:"identify"};
+    if (mode==="loss") c.stats.vitals[1].current--;
+    if (mode==="energy") st.current-=1;
+    const live=mode==="missing"?undefined:mode==="arrived"?[{...pose,kind:"creature"}]:[];
+    assert.equal(fatigue.observe(mode==="moved"?{...pose,x:pose.x+4}:pose,live),mode==="ready",mode);
+    if (mode!=="ready") continue;
+    assert.equal(events.at(-1).type,"dungeon-rest-extended");
+    assert.equal(events.at(-1).resuming,true);
+    m.elapsed+=21000;
+    st.current=171;
+    assert.equal(fatigue.observe(pose,live),false);
+    assert.equal(events.at(-1).reason,"recovered");
+  }
+});
+
 test("a new stamina target can follow a successful field break without waiting two minutes", () => {
   for (const state of ["ready","extended","late","ordinary","dry"]) {
     const { c,m } = fixture();

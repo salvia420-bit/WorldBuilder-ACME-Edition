@@ -727,13 +727,24 @@ export function fieldFatigue(c) {
         const consecutive = rest && span >= 12000 && span <= 22000 && previous?.at >= run.start &&
           previous.at <= rest.start && rest.start-previous.at <= 6500 && previous.rate > 0;
         const pace = consecutive ? Math.min(previous.rate/20000,(value-rest.initialStamina)/span) : 0;
-        const forecast = Math.max((135000-elapsed)*gained/elapsed,(130000-elapsed)*pace);
-        if (run.dungeon && !run.extended && rest && value > rest.initialStamina &&
+        // The cutoff can fall during the five quiet seconds between
+        // two stops. Credit one measured break at this same clear spot
+        // if it can cover the remaining cost on its own.
+        const stop=run.lastStop;
+        const resuming=stop && !c.goal && stop.at===previous?.at && stop.at>=run.start &&
+          c.now>=stop.at && c.now-stop.at<=6500 && elapsed<=108000 && hp.current>=stop.hp &&
+          value>=stop.stamina && previous.rate>=run.target-value && distance(pose,stop.pose)<=2 &&
+          !m.pending && !supplyBusy(c) && c.bot.combat.underAttack?.()===false &&
+          (c.bot.host.nearbyRangeM>=48 || c.bot.host.nearbyRangeM===0) && Array.isArray(live) &&
+          !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48));
+        const forecast = resuming ? previous.rate : Math.max((135000-elapsed)*gained/elapsed,(130000-elapsed)*pace);
+        if (run.dungeon && !run.extended && (resuming || rest && value > rest.initialStamina) &&
             hp.current >= hp.max * .85 && !c.bot.combat.locked && gained > 0 &&
             run.target-value <= forecast) {
           run.extended = true;
           c.emit("dungeon-rest-extended",{ lb:run.dungeon, elapsedMs:elapsed, gained, stamina:value,
-            target:run.target, lastRate:pace*20000, forecast:Math.floor(forecast) });
+            target:run.target, lastRate:resuming ? previous.rate : pace*20000,
+            resuming:resuming || undefined, forecast:Math.floor(forecast) });
         }
         if (run.extended ? elapsed >= 135000 : !rest || c.now - rest.start >= 20000 || elapsed >= 110000)
           finish("timeout");
@@ -1039,6 +1050,9 @@ export function fieldRest(c) {
       if (more) quietSince = c.now;
       const change = staminaFraction(c.stats) != null ? c.stats.vitals[3].current - goal.initialStamina : undefined;
       c.memory.lastBreak = staminaBreak({ at:c.now, outcome, change, elapsedMs:c.now-goal.start });
+      if (more && run.dungeon && goal.reserve===run.target && goal.objCellId && c.memory.lastBreak)
+        run.lastStop={at:c.now,pose:{objCellId:goal.objCellId,x:goal.x,y:goal.y,z:goal.z},
+          hp:hp.current,stamina:st.current};
       c.emit("stamina-rest", { outcome, elapsedMs: c.now - goal.start, change, postureHold:goal.postureHold,
         interruptedBy:goal.interruptedBy,
         lookout:goal.lookout, distant:goal.distant,retry:retry || undefined,
