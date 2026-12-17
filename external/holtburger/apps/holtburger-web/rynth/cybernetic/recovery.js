@@ -35,7 +35,7 @@ function trackDamage(hold,pose,hp,now,gapMs=5000) {
 export function fieldRelease(c) {
   const { bot, memory:m } = c, { host, kernel, combat, loot, unwedge } = bot;
   let hold, chase, after=0;
-  return (pose,eligible,live,watchJourney=false) => {
+  return (pose,eligible,live,watchJourney=false,kitless=false) => {
     const hp=c.stats?.vitals?.[1], now=c.now, cell=pose?.objCellId & 0xffff;
     // A tired character chased a level-eight scout for 44 seconds as
     // a second group exhausted nine kit charges and all its stamina.
@@ -44,7 +44,7 @@ export function fieldRelease(c) {
     const id=combat.locked, st=c.stats?.vitals?.[3];
     if (!(eligible || watchJourney) || !id || !m.quests.earlyExit || cell<1 || cell>64 ||
         pose.cellResolved===false || m.assignment || m.recoveringSince!=null ||
-        !(hp?.current>0 && st?.current>0 && st.max>0) || m.withdrawing || now<after) {
+        !(hp?.current>0 && st?.current>0 && st.max>0) || m.withdrawing && !kitless || now<after) {
       chase=undefined;
     } else {
       if (id!==chase?.id || now<chase.last || now-chase.last>5000 ||
@@ -57,7 +57,7 @@ export function fieldRelease(c) {
         chase.hit=now;
       }
       chase.prev=hp.current;
-      const run=m.fatigue, elapsedMs=now-chase.at;
+      const elapsedMs=now-chase.at;
       // The warning can end a journey. Retain this lock's observations
       // across that handoff, leaving the active journey in control.
       // A peer in a crowd took 49 HP in 13 s despite an intervening
@@ -65,9 +65,16 @@ export function fieldRelease(c) {
       const drained=chase.stamina-st.current;
       const severe=elapsedMs>=10000 && hp.current<=.35*hp.max && drained>=.2*st.max;
       const prolonged=elapsedMs>=18000 && drained>=.3*st.max;
-      if (eligible && run?.early && !run.dungeon && !run.surface && !run.supplier &&
-          !run.released && (prolonged || severe) && chase.hits>=3 && now-chase.hit<=5000 &&
-          chase.damage>=.5*hp.max && hp.current<=.8*hp.max && st.current<=.35*st.max &&
+      // With no healing kit, HP can run out well before stamina.
+      // Observe the existing withdrawal order and require a sustained
+      // loss on this very lock. A quiet recovery isn't a combat alarm.
+      const critical=kitless && m.withdrawing && m.withdrawalOrigin?.pose && !m.supplyRest &&
+        hp.current<=.32*hp.max && elapsedMs>=10000 && now-chase.hit<=2500;
+      const run=critical ? m.withdrawalOrigin:m.fatigue;
+      const tired=!m.withdrawing && run?.early && !run.dungeon && !run.surface && !run.supplier &&
+        (prolonged || severe) && hp.current<=.8*hp.max && st.current<=.35*st.max;
+      if (eligible && (critical || tired) && !run.released &&
+          chase.hits>=3 && now-chase.hit<=5000 && chase.damage>=.5*hp.max &&
           kernel.action==="Combat" &&
           !m.pending && !c.killPending && !loot?.pendingItem && !loot?.reservePickup &&
           !host.snap?.busy && !host.snap?.castBusy && !supplyBusy(c) && Array.isArray(live) &&
@@ -77,13 +84,14 @@ export function fieldRelease(c) {
           (p.objCellId&65535)<=64 && Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=15);
         const levels=c.research?.creatureLevels, target=foes.find(p=>p.guid===id);
         const extra=foes.some(p=>p.guid!==id && levels?.[p.wcid]>=.75*c.stats.level);
-        const crowd=severe && new Set(foes.map(p=>p.guid)).size>=3;
+        const crowd=(critical || severe) && new Set(foes.map(p=>p.guid)).size>=3;
         if (target && levels?.[target.wcid]>0 &&
-            (crowd || prolonged && levels[target.wcid]<.8*c.stats.level && extra) &&
+            (crowd || (prolonged || critical) && levels[target.wcid]<.8*c.stats.level && extra) &&
             combat.yieldForRetreat?.(id)) {
           run.released=true;
           c.emit("field-release",{state:"Combat",elapsedMs,damage:chase.damage,hp:hp.current,
-            stamina:st.current,level:levels[target.wcid],hits:chase.hits,crowd:crowd || undefined});
+            stamina:st.current,level:levels[target.wcid],hits:chase.hits,crowd:crowd || undefined,
+            kitless:critical || undefined});
           after=now+30000;
           chase=undefined;
         }
@@ -316,7 +324,7 @@ export function fieldWithdrawal(c) {
   const { bot, memory: m } = c;
   const recent = [];
   let step, wedge, waitForUnlock = false, clearUntil = 0, lastKills = bot.combat.kills;
-  let nursingUntil=0;
+  let nursingUntil=0,breakAway;
   function observe(pose, hp, eligible, noKits) {
     const active = !!m.withdrawing;
     const field = eligible && m.recoveringSince == null && hp?.current > 0 && hp.max > 0 &&
@@ -324,6 +332,18 @@ export function fieldWithdrawal(c) {
     while (recent.length && (!field || c.now - recent[0].at > 10000)) recent.shift();
     const falling = !!field && (noKits || exhausted(c.stats)) && hp.current <= hp.max * .32 &&
       recent.some(r => r.hp - hp.current >= hp.max * .10);
+    // A hunt can stop at 45% HP even when a kit is available. A heal
+    // restored 77 HP in two seconds, after which the pilot looted and
+    // locked three more Shadows in the same group. Keep a short walk
+    // available across that heal, without cutting off the current lock.
+    const hunt=m.prospects?.open;
+    if (field && !active && hunt?.challenge && hunt.arrived!=null &&
+        hunt.target>=.8*c.stats?.level && !m.assignment && !m.dungeons?.open &&
+        hp.current<.45*hp.max && bot.combat.locked &&
+        recent.some(r=>r.hp-hp.current>=.25*hp.max))
+      breakAway={pose:{...pose},at:c.now};
+    if (breakAway && (!field || m.assignment || m.dungeons?.open || c.now-breakAway.at>=20000 ||
+        distance(pose,breakAway.pose)>=48)) breakAway=undefined;
     if (field) recent.push({ hp: hp.current, at: c.now });
     const landing = !!field && (m.dungeons?.recoverUntil > c.now && hp.current < hp.max * .5 ||
       noKits && m.resupply?.until>c.now && m.returnPoint?.at<=c.now && c.now-m.returnPoint.at<120000 &&
@@ -359,7 +379,7 @@ export function fieldWithdrawal(c) {
       m.supplyRest={until:c.now+150000};
       c.emit("supply-rest",{hp:hp.current,target:Math.ceil(.81*hp.max),rate:study.lying.rate});
     }
-    const retreat = !!field && (!!m.supplyRest || landing || depleted ||
+    const retreat = !!field && (!!breakAway || !!m.supplyRest || landing || depleted ||
       (active ? hp.current < hp.max * (nursingUntil>c.now ? .55:.35) : hp.current <= hp.max * .20 || falling));
     if (active !== retreat) {
       m.withdrawing = retreat;
@@ -376,6 +396,7 @@ export function fieldWithdrawal(c) {
       }
       c.emit(retreat ? "retreat" : "retreat-end", { hp: hp?.current, max: hp?.max,
         stamina: c.stats?.vitals?.[3]?.current,
+        hunt:breakAway ? hunt?.target : undefined,
         depleted:depleted || undefined,
         early: (retreat && hp.current > hp.max * .20) || undefined });
     }

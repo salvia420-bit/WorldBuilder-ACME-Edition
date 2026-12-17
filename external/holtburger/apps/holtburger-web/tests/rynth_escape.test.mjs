@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { drive } from "../rynth/cybernetic/drive.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
-import { fieldRelease, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
+import { fieldRelease, fieldWithdrawal, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { blockedScout, turnScout, recoveryContact } from "../rynth/cybernetic/roaming.js";
 import { RynthLootLoop } from "../rynth/loot_loop.js";
 import { RynthCombatLoop } from "../rynth/combat_loop.js";
@@ -111,6 +111,76 @@ test("a long dry walk with vitae admits just one local passive recovery contact"
       [c.stats.vitals[3],"current",70],[m.yields[19257],"n",2],[bot.combat,"underAttack",()=>true]]) {
     const saved=o[key]; o[key]=value;
     assert.equal(pick(),undefined,key); o[key]=saved;
+  }
+});
+
+test("a fast heal after withdrawing from a peer hunt still leaves time to clear its group",()=>{
+  for(const change of ["distance","time","transit","weak","slow","idle","assigned","no-lock","dungeon"]) {
+    const {c,m,bot,hp,events}=setup("Combat");
+    c.stats.level=31;hp.max=154;c.stats.vitals[3]={current:158,max:220};
+    m.prospects={open:{challenge:true,target:change==="weak"?20:30}};
+    if (change!=="transit") m.prospects.open.arrived=0;
+    if (change==="idle") delete m.prospects.open;
+    if (change==="assigned") m.assignment={};
+    if (change==="dungeon") m.dungeons={open:{}};
+    bot.combat.locked=change==="no-lock"?0:41;
+    const w=fieldWithdrawal(c);
+    const check=(at,life,p=pose)=>{
+      hp.current=life;
+      m.elapsed=at;
+      return w.observe(p,hp,true,false);
+    };
+    assert.equal(check(0,105),false);
+    const expected=["distance","time"].includes(change);
+    assert.equal(check(change==="slow"?11000:5000,64),expected,change);
+    if(!expected) continue;
+    assert.equal(events.at(-1).hunt,30);
+    delete m.prospects.open;
+    assert.equal(check(7000,141),true);
+    assert.equal(w.clearing(),false);
+    bot.combat.locked=0;bot.combat.kills++;
+    assert.equal(check(9000,84),true);
+    assert.equal(w.clearing(),true);
+    assert.equal(check(12000,128,{...pose,x:pose.x+20}),true);
+    assert.equal(change==="distance" ? check(17000,132,{...pose,x:pose.x+49}) : check(25000,132),false);
+    assert.equal(m.withdrawalOrigin.until,m.elapsed+300000);
+  }
+});
+
+test("an empty traveller can disengage for health with stamina still above the fatigue threshold",()=>{
+  for (const change of ["clear","kit","unread","alone","low-loss","busy","finishing","supply","new","active"]) {
+    const {c,m,bot,host,hp,events,calls,supplies}=setup("Combat");
+    host.TryGetTargetHealthFraction=()=>change==="finishing"?.19:.62;
+    host.CancelAttack=()=>calls.push("cancel");
+    host.StopStick=()=>calls.push("release");
+    const combat=bot.combat=new RynthCombatLoop(host,{log(){}});
+    Object.assign(combat,{locked:41,state:"ATTACK",mode:2,_engage:{target:41},_stuckTo:41});
+    const release=fieldRelease(c),withdraw=fieldWithdrawal(c);
+    c.stats.level=21;hp.max=121;c.stats.vitals[3].max=176;
+    c.research.creatureLevels={6:8,937:15,948:20};
+    const foe={...pose,x:51,kind:"creature",guid:41,wcid:6};
+    const live=change==="alone"?[foe]:[foe,{...foe,guid:42,wcid:937},{...foe,guid:43,wcid:948}];
+    for(const [at,life,energy] of [[0,109,95],[5000,107,92],[10000,100,89],[15000,82,84],
+      [20000,57,77],[23000,34,71]]) {
+      m.elapsed=at;
+      hp.current=change==="low-loss" ? Math.min(life,72):life;
+      c.stats.vitals[3].current=energy;
+      if (at===23000) {
+        if (change==="busy") host.snap.busy=true;
+        if (change==="supply") supplies.status=()=>({inFlight:true});
+        if (change==="new") combat.kills++;
+      }
+      withdraw.observe(pose,hp,true,change!=="kit");
+      release(pose,change!=="active",live,change==="active",!["kit","unread"].includes(change));
+    }
+    const ok=change==="clear";
+    assert.equal(events.some(e=>e.type==="field-release" && e.kitless),ok,change);
+    assert.deepEqual(calls,ok?["cancel","release"]:[],change);
+    assert.equal(withdraw.clearing(),ok,change);
+    if(ok) {
+      assert.equal(m.withdrawalOrigin.released,true);
+      assert.equal(combat.unreachable.size,0);
+    }
   }
 });
 

@@ -614,8 +614,8 @@ function aStarCells(nodes, fromCell, toCell, opts, bodySized) {
  * and B's id and with arriveM = DOORWAY_ARRIVE_M. A step is clamped to half
  * the gap to the neighbouring doorway, so a thin door-frame cell (Holtburg's
  * are 0.5 m deep, two portals back to back) never makes the walk double back.
- * A transition with no upright doorway (no door data, or a stairwell floor
- * opening) falls back to the doorwayApproach 30% / 50% pair. Ends at the last
+ * A transition with no upright doorway follows a measured floorLinks
+ * pair if available, otherwise the doorwayApproach 30% / 50% pair. Ends at the last
  * cell centre unless opts.lastCentre === false (callers that append their own
  * goal). opts.exitDoor (a findExitPath result's exitDoor, upright): two more
  * legs through that outdoor doorway instead of the last centre — the caller
@@ -652,6 +652,13 @@ export function toLegs(graph, path, opts = {}) {
         const a = nodes.get(aId);
         const b = nodes.get(bId);
         if (!a || !b) continue;
+        const link = a.floorLinks?.get(bId) ?? b.floorLinks?.get(aId)?.slice().reverse();
+        if (link?.length === 2) {
+          const room = a.floorLinks?.has(bId) ? bId : aId;
+          for (const p of link)
+            legs.push({ ...local(room, p.x, p.y, p.z), arriveM: .45, stair: true });
+          continue;
+        }
         const dx = b.pos.x - a.pos.x, dy = b.pos.y - a.pos.y, dz = b.pos.z - a.pos.z;
         legs.push(local(bId, a.pos.x + dx * 0.3, a.pos.y + dy * 0.3, a.pos.z + dz * 0.3));
         legs.push(local(bId, a.pos.x + dx * 0.5, a.pos.y + dy * 0.5, a.pos.z + dz * 0.5));

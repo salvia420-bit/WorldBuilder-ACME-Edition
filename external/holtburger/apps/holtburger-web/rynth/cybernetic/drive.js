@@ -1,4 +1,5 @@
-import { buildStitchedGraphFromWasm, edgeKey } from "../indoor_router.js";
+import { edgeKey } from "../indoor_router.js";
+import { buildingGraph } from "./stairs.js";
 import { approach, approachStep, detour, seaLeg, fixtureBypass, resumeApproach } from "./outdoor.js";
 import { streetRouter, portalDetour } from "./streets.js";
 import { senseDoors, doorOnPath, doorGraph, doorWalls, crossedDoor, approachDoor, passageBearing, passageEdge,
@@ -104,7 +105,7 @@ export function drive(c) {
     entry = { retryAt: c.now + 15000, loadingUntil: c.now + (adaptive ? 8000 : 3000) };
     buildings.set(lb, entry);
     const fetchEnvCells = globalThis.__hbSceneWasm?.fetchEnvCellsInLandblock;
-    buildStitchedGraphFromWasm([cell], { fetchEnvCells, expand: false }).then(g => {
+    buildingGraph(cell, fetchEnvCells, study && emit).then(g => {
       entry.graph = g;
       if (!g) emit("geometry-missing", { lb });
     }).catch(() => emit("geometry-missing", { lb })).finally(() => { entry.loadingUntil = 0; });
@@ -525,7 +526,7 @@ export function drive(c) {
         if (bot.loot) bot.loot.deferNewCorpses=true;
       }
     }
-    release?.(pose,free,live,outdoor && !free);
+    release?.(pose,free,live,outdoor && !free,kitless);
     if (study && m.quests.earlyExit) observeGrounds(c,live);
     search?.(pose, hp, items, live);
     if (passageAttempt) {

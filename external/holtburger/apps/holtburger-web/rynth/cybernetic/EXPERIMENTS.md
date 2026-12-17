@@ -1191,3 +1191,24 @@ changes were introduced and the last window predates the guard fix.
   remaining time pays for the walk and six seconds at the counter.
   Separately test a nearby town gate after two distinct missed indoor
   sellers, including a healer. Keep transfers separate from kit purchases.
+* 05:45:54–06:10:54 UTC yielded 17/104 in band, 112 kills, 291,598
+  XP, no cohort deaths and no dungeon entries. The next interval
+  immediately tested the limits. At 06:11:40 a kitless pilot died with
+  60 stamina. At 06:12:12 a second pilot died after a peer hunt.
+  It had started a withdrawal but healed 77 HP and began looting
+  inside the same group. The two replays test different responses,
+  releasing a losing lock on health alone and retaining the initial
+  escape walk across a rapid heal.
+* The fourth pilot reached Sanamar at 06:12:09 and bought kits at
+  06:13:53 and 06:13:55. A cohort pilot reached the same landing at
+  06:22:24. It bought a kit, sold a spare cup, acquired a second Pack,
+  bought Lead Scarabs and Prismatic Tapers and bought another kit by
+  06:24:04. It had 40 charges and 27 free slots.
+* The 06:15:53 failed scrivener approach ended on the street at 52 m.
+  A DAT replay found the proposed entrance at 56 m. The lower room
+  0x32D90119 has two static stair pieces with five treads apiece. The
+  normal EnvCell reads contain a vertical opening but omit those treads
+  from the floor mesh. A headless map replay found two staircases in
+  this district. The outward and return paths through the lower door
+  use identical alignment points in opposite order. The server still
+  controls the walk, door, vendor interaction and book change.

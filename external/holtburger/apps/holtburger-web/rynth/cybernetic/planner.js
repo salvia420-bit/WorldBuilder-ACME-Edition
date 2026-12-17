@@ -129,14 +129,17 @@ function street(graph, cell, excludeEdges, approachFrom, avoid, heightAt) {
       // the only graph exit left. Check the actual outdoor landing before
       // sending a street approach there. Preserve elevated walks and
       // ordinary exits from the building when terrain is unavailable.
-      if (balcony && heightAt) {
+      let aboveStreet=false;
+      if (heightAt && approachFrom && approachFrom.kind!=="leave" &&
+          Math.abs(approachFrom.z-bottom)>1.5) {
         const floor=heightAt(worldX(outside.lb,outside.x),worldY(outside.lb,outside.y));
-        if (Number.isFinite(floor) && Math.abs(floor-approachFrom.z)<.8 &&
+        aboveStreet=Number.isFinite(floor) && bottom-floor>1.5;
+        if (balcony && Number.isFinite(floor) && Math.abs(floor-approachFrom.z)<.8 &&
             Math.abs(floor-bottom)>1.5) continue;
       }
       const alternate = approachFrom?.kind === "leave" && metres > 1;
       const score = travel + (door.passage?.cost ?? 0) + metres +
-        (balcony ? 96 : 0) + (retry ? 48 : 0) + (alternate ? 1000 : 0);
+        (balcony || aboveStreet ? 96 : 0) + (retry ? 48 : 0) + (alternate ? 1000 : 0);
       if (!best || score < best.score)
         best = { path, exitCell, exitDoor: door, outside: { ...outside, arriveM: 1 }, score };
     }

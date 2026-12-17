@@ -19,6 +19,8 @@ import { crossesWall, steepTerrain, fieldRoutes } from "../rynth/cybernetic/terr
 import { approachStep, detour, seaLeg, resumeApproach } from "../rynth/cybernetic/outdoor.js";
 import { rememberSeaBlock, openSea, crossesSea } from "../app/terrain_water.js";
 import { streetPlan, streetRouter, portalDetour } from "../rynth/cybernetic/streets.js";
+import { attachStairs, buildingGraph } from "../rynth/cybernetic/stairs.js";
+import { edgeKey, findPath } from "../rynth/indoor_router.js";
 import { shortScout, route, goals } from "../rynth/cybernetic/planner.js";
 import { senseDoors, doorGraph, doorWalls, doorOnPath, crossedDoor, streetCrossing } from "../rynth/cybernetic/doors.js";
 import { worldX, worldY } from "../rynth/nav_frame.js";
@@ -287,6 +289,70 @@ test("scouting avoids higher-level groups on the segment, even across an outdoor
   c.now+=50000;
   assert.equal(check([]),options);
   assert.equal(west.avoidLevel,undefined);
+});
+
+test("a measured staircase connects the lower street to the upper Sanamar shop in both directions",()=>{
+  const low=0x32d90119,mid=0x32d9011a,high=0x32d90117,out=0x32d9ffff;
+  const p=(x,y,z)=>({x:9600+x,y:41664+y,z});
+  const seam=(other,z,n)=>({other,height:0,bottom:z,at:p(163.36,123.73,z),normal:{x:0,y:0,z:n}});
+  const door=(x,y,z)=>({other:out,height:2.5,bottom:z,normal:{x:-1,y:0,z:0},at:p(x,y,z+1.25)});
+  const model=(x,z)=>({...p(x,124,z),did:0x020002f8,qx:0,qy:0,qz:0,qw:1,aabbLocal:[-1.5,-1,-.8,1.25,1,1.19]});
+  const street={objCellId:0x32d9003f,x:189,y:165,z:52};
+  const shop={objCellId:high,kind:"shop",x:163.4,y:128,z:56};
+  for(const change of ["ok","missing","wrong","shape","angle","gap","shift","ambiguous",
+    "walls","floor","ceiling","one-way","shaft","upper","broken"]) {
+    const graph=new Map([
+      [low,{pos:p(161.94,126.18,52),neighbors:[mid],floorZMin:52,floorZMax:52,
+        doors:[door(158.29,126.75,52),seam(mid,55.8,1)],exits:[out]}],
+      [mid,{pos:p(163.36,123.73,55.8),neighbors:[low,high],doors:[seam(low,55.8,-1),seam(high,56,1)]}],
+      [high,{pos:p(163.36,126.18,56),neighbors:[mid],floorZMin:56,floorZMax:56,
+        doors:[door(161.14,126.26,56),seam(mid,56,-1)],exits:[out]}]
+    ]);
+    const a=model(161.816,52.825),b=model(164.316,54.8),flights=[b,a];
+    if(change==="missing") flights.pop();
+    if(change==="wrong") a.did++;
+    if(change==="shape") a.aabbLocal[3]+=.4;
+    if(change==="angle") b.qw=0;
+    if(change==="gap") b.x+=.35;
+    if(change==="shift") a.y=b.y=120;
+    if(change==="ambiguous") flights.push({...b});
+    if(change==="walls") graph.get(mid).exits=[out];
+    if(change==="floor") graph.get(low).floorZMax+=2;
+    if(change==="ceiling") graph.get(high).floorZMin+=2;
+    if(change==="one-way") graph.get(low).neighbors=[];
+    if(change==="shaft") graph.get(mid).neighbors.push(high+10);
+    if(change==="upper") graph.get(high).pos.y-=2;
+    if(change==="broken") graph.get(mid).doors.pop();
+    assert.ok(!findPath(graph,low,high));
+    assert.equal(attachStairs(graph,[[low,flights]]),change==="ok"?1:0,change);
+    if(change!=="ok") {
+      assert.ok(!findPath(graph,low,high),change);
+      continue;
+    }
+    assert.deepEqual(findPath(graph,low,high),[low,mid,high]);
+    assert.ok(!findPath(graph,low,high,{excludeEdges:new Set([edgeKey(mid,low)])}));
+    const path=route(graph,street,shop,null,()=>52);
+    assert.equal(path[0].z,52);
+    assert.equal(path[1].lb,low);
+    const up=path.filter(p=>p.stair);
+    assert.deepEqual(up.map(p=>+p.z.toFixed(2)),[52,53.23,55.99,56]);
+    assert.ok(up.every(p=>p.arriveM<.5));
+    const back=route(graph,shop,{...path[0],kind:"leave",objCellId:path[0].lb});
+    assert.deepEqual(back.filter(p=>p.stair),up.reverse());
+    assert.equal(back.at(-1).z,52);
+    assert.equal(attachStairs(graph,[[low,flights]]),0);
+  }
+});
+
+test("stair inspection releases private placement objects even if a mesh cannot be read",async()=>{
+  let freed=0;
+  const row={cellId:0x32d90119,cellOriginX:9700,cellOriginY:41770,cellOriginZ:52,
+    takeStaticObjects:()=>[0x020002f8,0x020002f8,1].map(did=>({did,
+      get aabbLocal(){throw Error("missing shape");},free(){freed++;}})),free(){freed++;}};
+  const graph=await buildingGraph(row.cellId,async()=>[row],()=>assert.fail("unverified stair"));
+  assert.equal(freed,4);
+  assert.ok(graph?.has(row.cellId));
+  assert.equal(graph.get(row.cellId).floorLinks,undefined);
 });
 
 test("a restock walk pinned by a fight short of a shop can be replanned once without erasing a door failure",()=>{
