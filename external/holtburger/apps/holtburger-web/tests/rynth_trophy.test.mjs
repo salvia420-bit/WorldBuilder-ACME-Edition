@@ -260,6 +260,36 @@ test("a new supply walk gets one early progress check without renewing a stalled
   assert.ok(movingErrand(c,{...pose,y:156},"replan"));
 });
 
+test("one moving shop approach can cross the XP boundary immediately after a verified landing",()=>{
+  for (const mode of ["arrival","idle","late","still","wrong","unknown","old","busy","fight","stale",
+      "not-empty","inland","diagnose"]) {
+    const {c,m}=pickup();
+    const stall={objCellId:853213212,x:88.83,y:81.75,z:40.01,wcid:31224,
+      supplierKey:"shop:31224:403,1755",samples:28};
+    const pose={objCellId:869859349,x:58.7705,y:101.039,z:52.005};
+    const arrivedAt=c.now-(mode==="late"?4100:2585);
+    m.resupply={key:stall.supplierKey,stall,arrivedAt,until:arrivedAt+600000};
+    c.goal={...stall,key:stall.supplierKey,kind:"shop",supplier:true,restock:true,start:arrivedAt,distance:400.0366};
+    c.kitUses=mode==="not-empty"?10:0;
+    c.bot={router:{state:mode==="idle"?"DONE":"WALK"},combat:{locked:mode==="fight"?42:0}};
+    if(mode==="still")pose.y=100.3;
+    if(mode==="wrong")c.goal.wcid++;
+    if(mode==="unknown")delete m.resupply.arrivedAt;
+    if(mode==="old")c.goal.start+=1500;
+    if(mode==="busy")m.pending={kind:"shop"};
+    if(mode==="stale")m.resupply.until+=4000;
+    if(mode==="inland")c.goal.x+=1;
+    const check=()=>movingErrand(c,pose,mode==="diagnose"?"diagnose":"relocate");
+    assert.equal(!!check()?.arrival,mode==="arrival",mode);
+    assert.equal(check(),undefined,mode);
+    if(mode!=="arrival")continue;
+    pose.y+=20;
+    assert.equal(movingErrand(c,pose,"replan"),undefined);
+    pose.y+=30;
+    assert.ok(movingErrand(c,pose,"replan"));
+  }
+});
+
 test("only a completed matching assignment can continue a guard report through a replan",()=>{
   const {c,m}=pickup();
   const task={subject:"Local",target:"Quarry",count:15,contact:33805};

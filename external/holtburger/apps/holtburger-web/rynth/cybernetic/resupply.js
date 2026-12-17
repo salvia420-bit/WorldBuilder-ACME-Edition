@@ -51,6 +51,20 @@ export function movingErrand(c,pose,state) {
   // A measured 16.7 m approach in 5.2 s was rejected for not reaching
   // 24 m yet. Only the first replan can use the shorter distance.
   const elapsedMs=now-g.start;
+  // The five-minute XP boundary fell 2.585 s after a confirmed
+  // landing. Restrict this one check to the first walk at that gate.
+  // Require actual motion towards the same stall. The next check
+  // needs the usual 24 m and the movement timeouts still apply.
+  const visit=m.resupply;
+  if (shop && g.restock && g.lastReviewMetres==null && elapsedMs>0 && elapsedMs<=4000 &&
+      visit.arrivedAt>=0 && g.start>=visit.arrivedAt && g.start-visit.arrivedAt<=1000 &&
+      visit.until===visit.arrivedAt+600000 && c.kitUses===0 && !m.pending &&
+      c.bot?.router?.state==="WALK" && !c.bot.combat?.locked &&
+      g.objCellId===visit.stall.objCellId && g.wcid===visit.stall.wcid && distance(g,visit.stall)<.5 &&
+      remaining<=420 && previous-remaining>=.5) {
+    g.lastReviewMetres=remaining;
+    return {remaining,closed:previous-remaining,elapsedMs,arrival:true};
+  }
   const minimum=state==="replan" && g.lastReviewMetres==null && elapsedMs<12000
     ? Math.max(12,2*elapsedMs/1000) : 24;
   if (!(remaining>=0 && remaining<=420 && previous-remaining>=minimum &&

@@ -1291,7 +1291,7 @@ export function dungeonStudy(c,field) {
             pack.mainFree<2 || hp.current<.7*hp.max || staminaFraction(c.stats)<.35 ||
             crossesHazard(worldXY(pose.objCellId,pose.x,pose.y),worldXY(stall.objCellId,stall.x,stall.y),
               approachHazards(c,town.grounds,live))) return finish("reassess");
-        m.resupply={key:stall.supplierKey,stall,until:c.now+600000};
+        m.resupply={key:stall.supplierKey,stall,arrivedAt:c.now,until:c.now+600000};
         m.shopAfter=c.now;
         return finish("arrived");
       }

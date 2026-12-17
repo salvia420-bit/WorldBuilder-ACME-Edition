@@ -1694,3 +1694,20 @@ the death at least 720 m away, no subsequent major injury, a clear
 scan, at least 80% of both vitals, a weak sample, a failed supplier
 and the full purchase evidence. This grants no extra recall,
 hunting permission or authority to buy.
+
+### A review during the first steps after a shop transfer
+
+The same pilot chose the network at 10:23:09 and confirmed the
+Sanamar landing at 10:23:58. A five-minute XP review cancelled
+the 400 m shop approach 2.585 s later with 0.8 m gained. Once the
+120 s cooldown elapsed, the pilot walked to that shop and paid
+17 pyreals each for three kits by 10:27:01. The pack reported 60
+uses. This run exercised the recovery rule above and the original
+cooldown. It predates the new first-step exception.
+
+Record the verified landing time on the existing supply visit.
+Allow one early review in the first four seconds for a kitless
+pilot already walking to the same stall, started within one second
+of arrival, with at least 0.5 m measured progress. Keep the original
+clock and require 24 m of fresh progress at subsequent reviews.
+Test both the observed timing and stationary and unrelated visits.
