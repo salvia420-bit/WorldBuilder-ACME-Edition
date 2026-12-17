@@ -38,7 +38,7 @@ import { abandonOnWithdrawal, blockedScout, clearingDanger, fieldRange, fieldStr
 import { fieldRoutes } from "./terrain.js";
 import { fieldStudy, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, passingThrough, travelRange, sharedQuarry } from "./prospect.js";
 import { origin, prioritize } from "./learning.js";
-import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller, interiorReserve, blockedEscape } from "./recovery.js";
+import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller, interiorReserve, blockedEscape, fatigueAttacker } from "./recovery.js";
 
 function nearby(h) {
   const rows = [];
@@ -359,6 +359,7 @@ export function drive(c) {
   // replacement golem here previously starved the return trip indefinitely.
   let lootWindow = 0, priorKills = combat.kills, withdrawing = m.withdrawing === true;
   let localScan, scanAfter = 0, divertAfter = 0, approachAfter = 0;
+  let defence;
   const scans=[];
   const returning = () => !m.quests.earlyExit && ((!m.quests.central && (m.quests.training || items.some(i => i.wcid === 12709))) ||
     (m.quests.foreman && !m.quests.wasp && items.some(i => i.wcid === 13089)));
@@ -400,6 +401,8 @@ export function drive(c) {
         (lootWindow > c.now && !bot.loot?.deferNewCorpses)) return 0;
     if (localScan?.until > c.now && !m.pending && !withdrawing && !conserving && !c.urgentHeal)
       return Math.min(normal,12);
+    if (defence?.until>c.now && conserving && !withdrawing && !combat.locked && !c.urgentHeal &&
+        fatigueAttacker(c,h.snap.pose,nearby(h))?.guid===defence.guid) return Math.min(normal,6);
     if (m.exploreUntil > c.now) return 0;
     if (c.goal?.search || c.goal?.quest === "polarStart" || c.goal?.quest === "polarReward" ||
         (c.goal?.nest && c.goal.kind === "talk")) return Math.min(normal, 4);
@@ -628,7 +631,8 @@ export function drive(c) {
         if (bot.loot) bot.loot.deferNewCorpses=true;
       }
     }
-    release?.(pose,free,live,outdoor && !free,kitless);
+    const opening=release?.(pose,free,live,outdoor && !free,kitless);
+    if (opening) defence=opening;
     if (study && m.quests.earlyExit) observeGrounds(c,live);
     contacts?.scan(pose,live);
     search?.(pose, hp, items, live);

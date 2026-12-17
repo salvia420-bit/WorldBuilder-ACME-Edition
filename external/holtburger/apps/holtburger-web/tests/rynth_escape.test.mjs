@@ -6,7 +6,7 @@ import { drive } from "../rynth/cybernetic/drive.js";
 import { transactions } from "../rynth/cybernetic/actions.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { protectSupplyRoom } from "../rynth/cybernetic/resupply.js";
-import { blockedEscape, fieldFatigue, fieldRelease, fieldWithdrawal, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
+import { blockedEscape, fatigueAttacker, fieldFatigue, fieldRelease, fieldWithdrawal, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { blockedScout, turnScout, recoveryContact } from "../rynth/cybernetic/roaming.js";
 import { RynthLootLoop } from "../rynth/loot_loop.js";
 import { RynthCombatLoop } from "../rynth/combat_loop.js";
@@ -955,6 +955,46 @@ test("two close swings and measured stamina loss release a stationary scout even
     assert.deepEqual(calls,stopped?["stop"]:[],mode);
     assert.deepEqual(events,stopped?[{type:"field-release",state:"RETREAT",damage:0,hp:73,
       elapsedMs:12000,wcid:1759,contactMs:12000,staminaLoss:4}]:[],mode);
+  }
+});
+
+test("a lone wasp draining a stuck recovery walk permits a short defensive scan before exhaustion",()=>{
+  for (const mode of ["ok","unknown","second","unseen","merchant","tough","out-of-range","out-of-reach",
+    "no-loss","exhausted","travel","planned","no-guide","no-kits","wrong-name","no-contact","gap"]) {
+    const {c,m,bot,events,unwedge}=setup("Unwedge");
+    const release=fieldRelease(c), st=c.stats.vitals[3];
+    c.kitUses=mode==="no-kits"?0:98;
+    c.stats.level=32;
+    st.max=227;
+    c.research.creatureLevels={12:mode==="tough"?27:8};
+    if (mode==="unknown") delete c.research.creatureLevels[12];
+    if (mode!=="no-guide") blockedScout(m,pose,goal,"blocked");
+    m.fatigue={start:0,before:52,early:true,surface:mode==="planned"};
+    if (mode==="travel") m.prospects={open:{challenge:true}};
+    bot.combat.underAttack=()=>mode!=="no-contact";
+    bot.combat.recentAttacker=name=>mode!=="wrong-name" && name==="Red Phyntos Wasp";
+    const foe={...pose,kind:"creature",guid:74,wcid:12,name:"Red Phyntos Wasp",
+      x:pose.x+(mode==="out-of-range"?7:5),z:pose.z+(mode==="out-of-reach"?2.5:0)};
+    const live=[foe];
+    if (mode==="second") live.push({...foe,guid:83});
+    if (mode==="merchant") live.push({...pose,kind:"vendor"});
+    if (mode==="unseen") bot.host.nearbyRangeM=8;
+    let defence;
+    for(let i=0;i<=4;i++) {
+      m.elapsed=3000*i;
+      st.current=mode==="exhausted"?18-i:mode==="no-loss"?39:39-i;
+      defence=release(pose,true,i===3 && mode==="gap"?[]:live);
+    }
+    assert.equal(unwedge.state,mode==="ok"?"MONITOR":"RETREAT",mode);
+    assert.equal(events.length,mode==="ok"?1:0,mode);
+    if (mode!=="ok") assert.equal(defence,undefined,mode);
+    else {
+      assert.deepEqual(defence,{guid:74,until:16000});
+      assert.equal(fatigueAttacker(c,pose,live),foe);
+      assert.equal(fatigueAttacker(c,pose,[foe,{...foe,guid:99}]),undefined);
+      assert.equal(fatigueAttacker(c,{...pose,y:pose.y+2},live),undefined);
+      assert.equal(events[0].staminaLoss,4);
+    }
   }
 });
 

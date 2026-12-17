@@ -70,6 +70,23 @@ function pressed(c,pose,foes) {
     close.some(p=>levels[p.wcid]>=.6*c.stats.level);
 }
 
+// A lone ranged attacker can drain stamina while staying just outside
+// the four metre recovery scan. Check the live group before and again
+// after releasing a motionless retreat, with no general range increase.
+export function fatigueAttacker(c,pose,live) {
+  const {memory:m,bot,now,stats}=c,run=m.fatigue,hp=stats.vitals[1],st=stats.vitals[3];
+  if (!run?.early || run.quota || run.dungeon || run.surface || run.supplier || m.assignment ||
+      m.pending || m.withdrawing || m.danger?.until>now || m.prospects?.open || m.dungeons?.open ||
+      !pose?.objCellId || isEnvCellId(pose.objCellId) || !blockedScoutHere(m,pose) ||
+      !(hp.current>=.8*hp.max && st.current>=.1*st.max && st.current<=.3*st.max &&
+        c.kitUses>=6 && bot.combat.underAttack?.()===true)) return;
+  const foes=fieldFoes(bot.host,pose,live);
+  if (foes.length!==1) return;
+  const [p]=foes, level=c.research?.creatureLevels?.[p.wcid];
+  if (p.name && level>0 && level<=.6*stats.level && Math.abs(p.z-pose.z)<=2 &&
+      distance(pose,p)<=6 && bot.combat.recentAttacker?.(p.name)===true) return p;
+}
+
 // A fatigue walk can wait on an old corpse OPEN for twenty seconds.
 // A failed scout can wait a minute on a stationary breadcrumb retreat.
 // Release only that owner after observed losses, leaving the usual
@@ -172,7 +189,9 @@ export function fieldRelease(c) {
     }
     const opening=kernel.action==="Loot" && loot?.state==="OPEN" && loot.corpse &&
       m.fatigue && !m.fatigue.dungeon && !m.fatigue.supplier;
-    const backing=kernel.action==="Unwedge" && unwedge?.state==="RETREAT" && !m.fatigue;
+    const retreating=kernel.action==="Unwedge" && unwedge?.state==="RETREAT";
+    const lone=eligible && retreating && m.fatigue && fatigueAttacker(c,pose,live);
+    const backing=retreating && (!m.fatigue || lone);
     const trip=watchJourney && backing && m.prospects?.open;
     const approaching=trip?.challenge && !trip.short && !trip.trial && trip.arrived==null &&
       trip.remaining>96 && trip.target>=.8*c.stats.level && trip.target<=c.stats.level;
@@ -196,10 +215,10 @@ export function fieldRelease(c) {
     // without two HP hits. Only release to normal combat. Never use
     // this evidence alone to select a target or order a recall.
     let pinned;
-    if (backing && hp.current>=.75*hp.max && st?.current>=.35*st?.max && c.kitUses>=6 &&
+    if (backing && hp.current>=.75*hp.max && (lone || st?.current>=.35*st?.max) && c.kitUses>=6 &&
         !c.killPending && !(m.danger?.until>now) && combat.underAttack?.()===true) {
       const foes=fieldFoes(host,pose,live);
-      const melee=foes.filter(p=>p.name && distance(pose,p)<=2.5 &&
+      const melee=lone ? [lone] : foes.filter(p=>p.name && distance(pose,p)<=2.5 &&
         c.research?.creatureLevels?.[p.wcid]>0 && foes.filter(r=>r.name===p.name).length===1);
       const prev=hold.contact;
       const seen=prev && melee.find(p=>p.guid===prev.guid && p.wcid===prev.wcid && p.name===prev.name);
@@ -210,7 +229,7 @@ export function fieldRelease(c) {
         pinned={wcid:prev.wcid,contactMs:now-prev.at,staminaLoss:prev.stamina-st.current};
     } else delete hold.contact;
     if (elapsedMs<(opening ? 4500 : 12000) ||
-        !(pinned || eligible && hold.hits>=2 && now-hold.hit<=8000) || supplyBusy(c) ||
+        !(pinned || !lone && eligible && hold.hits>=2 && now-hold.hit<=8000) || supplyBusy(c) ||
         host.snap?.busy || host.snap?.castBusy || !(host.nearbyRangeM>=12 || host.nearbyRangeM===0) ||
         !Array.isArray(live) || live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) return;
     const floor=host.s?.terrainHeightAt?.(...worldXY(pose.objCellId,pose.x,pose.y));
@@ -224,6 +243,7 @@ export function fieldRelease(c) {
     c.emit("field-release",{ state, elapsedMs, damage:hold.damage, hp:hp.current, ...pinned });
     after=now+30000;
     hold=undefined;
+    if (lone) return {guid:lone.guid,until:now+4000};
   };
 }
 
