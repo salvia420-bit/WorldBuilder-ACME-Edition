@@ -90,11 +90,11 @@ QUESTIONS = {
 
 # Choose records independently of what happened next. A result or a death can
 # be evidence for the *next* decision, never a filter on the predicted horizon.
-ANCHORS = ("dungeon-plan","journey","field-transit-plan","journey-result","dungeon-result",
+ANCHORS = ("route-choice","dungeon-plan","journey","field-transit-plan","journey-result","dungeon-result",
            "door-blocked","mode-refused","field-rescue","field-lock","dungeon-phase",
            "encounter-review","dungeon-review","health-review","combat-yield","item-magic")
 LABELS = re.compile(r"[a-z][a-z0-9-]{0,38}")
-FEATURES = ("reviewVersion","level","hp","maxHp","stamina","maxStamina","kitUses","matched","near","below60",
+FEATURES = ("reviewVersion","routeReview","level","hp","maxHp","stamina","maxStamina","kitUses","matched","near","below60",
             "above120","xpPerPlayedMinute","death","likelyGapDeaths","dungeonEntries")
 GAP = scoring.HORIZON_MS
 
@@ -122,6 +122,31 @@ def path_for(home,name):
     if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
         raise jev.ReviewError("Campaign database unavailable")
     return path
+
+
+def busy(err):
+    return (getattr(err,"sqlite_errorcode",0) & 255) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)
+
+
+def route_context(db,now,through=None):
+    """Recent actionable uncertainty only. Strip keys, positions and personal state."""
+    row=db.execute("""SELECT data FROM events WHERE type='route-choice' AND time BETWEEN ? AND ?
+          AND seq<=? ORDER BY seq DESC LIMIT 1""",(now-15000,now,through or 2**63-1)).fetchone()
+    if not row:
+        return
+    e=json.loads(row[0])
+    if e.get("guard") or not e.get("uncertain"):
+        return
+    options=[r for r in e.get("options",[]) if not r.get("excluded") and r.get("safe") is not False]
+    if len(options)<2:
+        return
+    def evidence(r):
+        return {k:jev.number(r.get(k)) for k in ("resolved","pilots","rate","estimatedMs","offers")
+                if jev.number(r.get(k)) is not None}
+    selected=next((r for r in options if r.get("key")==e.get("actual")),None)
+    if selected:
+        return {"chosen":evidence(selected),"alternatives":[evidence(r) for r in options if r is not selected][:3],
+                "disagreement":e.get("suggested")!=e.get("baseline"),"loop":bool(e.get("discount"))}
 
 
 def active_names(home,names,now):
@@ -274,7 +299,7 @@ class Stream:
             # Re-evaluate at a new decision or combat observation. A clock
             # tick, a goal heartbeat, or an unchanged sample is insufficient.
             mark=events.execute("""SELECT seq FROM events WHERE type IN
-                ('combat-yield','death','item-magic','confirmed','decision','arrival','journey','journey-result',
+                ('route-choice','combat-yield','death','item-magic','confirmed','decision','arrival','journey','journey-result',
                  'field-transit-plan','field-transit-result','encounter-review','dungeon-plan','dungeon-phase',
                  'dungeon-review','dungeon-result','door-blocked','door-crossed','field-rescue','health-review',
                  'stamina-rest','mode-refused','field-lock','field-release','aura-result',
@@ -297,9 +322,14 @@ class Stream:
 
     def candidate(self,names,now,replay):
         import jev_evidence as evidence
+        uncertain=set()
+        for name in names:
+            with readonly(path_for(self.home,name)) as events:
+                if route_context(events,now):
+                    uncertain.add(name)
         for source in (("live","replay") if replay else ("live",)):
             order=self.last if source=="live" else self.replayed
-            for name in sorted(names,key=lambda n:order.get(n,0)):
+            for name in sorted(names,key=lambda n:(source=="live" and n not in uncertain,order.get(n,0))):
                 if source=="live" and now-self.last.get(name,0)<5000:
                     continue
                 with readonly(path_for(self.home,name)) as events:
@@ -317,11 +347,16 @@ class Stream:
                             or state.get("playedSec",0)<60):
                         continue
                     sig=evidence.change_signature(state)
+                    route=route_context(events,at,seq)
+                    if route:
+                        state["uncertainRoute"]=route
+                        state["routeReview"]=1
+                        sig=hashlib.sha256((sig+as_json(route)).encode()).hexdigest()[:24]
                     if self.db.execute("SELECT 1 FROM study WHERE pilot=? AND signature=?",
                                        (pilot_id(name),sig)).fetchone():
                         continue
                     state=evidence.decision_view(state)
-                    state["reviewVersion"]=3
+                    state["reviewVersion"]=4 if route else 3
                     if source=="live" and (prior:=self.reference(names,at,state)):
                         state["past180s"]=prior
                     body,digest=jev.payload(state,QUESTIONS)
@@ -450,7 +485,12 @@ def watch(home,names,creatures,key,deadline,*,origin,allow_replay=True):
                 emit(status="pilots-ended")
                 break
             if now>=next_settle:
-                settle(db,home,ever,levels,now)
+                try:
+                    settle(db,home,ever,levels,now)
+                except sqlite3.OperationalError as err:
+                    if not busy(err):
+                        raise
+                    emit(status="journal-busy")
                 next_settle=now+10000
             if active and now>=due+3000 and now>=checkpoint_backoff:
                 reviews=jev.checkpoint(home,sorted(window),due,key=key)
@@ -474,7 +514,16 @@ def watch(home,names,creatures,key,deadline,*,origin,allow_replay=True):
                      projectedDailyUsd=str(round(cost*86400/Decimal(str(elapsed)),4)) if elapsed>=60 else None)
                 next_status=now+60000
             if active and now>=ready and deadline-now>=5000:
-                point=flow.candidate(active,now,allow_replay)
+                try:
+                    point=flow.candidate(active,now,allow_replay)
+                except sqlite3.OperationalError as err:
+                    if not busy(err):
+                        raise
+                    # No request has been sent. Retry local observation
+                    # after a writer finishes its checkpoint.
+                    emit(status="journal-busy")
+                    ready=clock_ms()+3000
+                    continue
                 if point:
                     name,at,source,sig,state,digest,size=point
                     try:
@@ -565,5 +614,7 @@ if __name__=="__main__":
         sys.exit("Stopped")
     except jev.ReviewError as err:
         sys.exit(str(err))
+    except sqlite3.OperationalError as err:
+        sys.exit("Study stopped. Check reservations before resuming. "+getattr(err,"sqlite_errorname","SQLite"))
     except (OSError,sqlite3.Error,TypeError,ValueError,ArithmeticError,KeyError,http.client.HTTPException) as err:
         sys.exit("Study stopped. Check reservations before resuming. "+type(err).__name__)

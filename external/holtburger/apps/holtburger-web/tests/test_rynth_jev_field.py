@@ -73,6 +73,36 @@ class LiveStudyTest(unittest.TestCase):
             self.assertIsNone(replay) # no complete older horizon
         self.assertIsNone(field.status(self.home,["left"],0,self.now)["pilots"]["left"]["latest"])
 
+    def test_prioritize_uncertain_route_once_without_locations_or_future_information(self):
+        names=["left","right"]
+        for n in names:
+            self.pilot(n)
+        route=dict(uncertain=True,actual="PRIVATE",baseline="PRIVATE",suggested="other",
+                   options=[dict(key="PRIVATE",resolved=1,rate=.1),dict(key="other",resolved=2,pilots=2),
+                            dict(key="rejected",excluded="threat")])
+        with closing(sqlite3.connect(self.home/"right"/"campaign.sqlite",isolation_level=None)) as events:
+            events.execute("INSERT INTO events(time,type,data) VALUES(?,'route-choice',?)",
+                           (self.now-1000,json.dumps(route)))
+            self.assertIsNone(field.route_context(events,self.now,4))
+            self.assertIsNone(field.route_context(events,self.now+16000))
+            self.assertIsNone(field.route_context(events,self.now-1100))
+        stream=field.Stream(self.db,self.home,self.now,{})
+        with patch("jev_evidence.build_evidence",side_effect=lambda *a,**kw:sample()):
+            name,_,_,_,state,_,_=stream.candidate(names,self.now,False)
+            self.assertEqual(name,"right")
+            self.assertEqual(state["routeReview"],1)
+            self.assertEqual(state["uncertainRoute"]["alternatives"],[dict(resolved=2,pilots=2)])
+            self.assertNotIn("PRIVATE",json.dumps(state))
+            self.assertEqual(stream.candidate(names,self.now+1000,False)[0],"left")
+            self.assertIsNone(stream.candidate(names,self.now+6100,False))
+
+    def test_retry_only_transient_sqlite_reads(self):
+        err=sqlite3.OperationalError()
+        for code,retry in ((sqlite3.SQLITE_BUSY,True),(sqlite3.SQLITE_LOCKED,True),
+                           (sqlite3.SQLITE_READONLY,False),(sqlite3.SQLITE_CORRUPT,False)):
+            err.sqlite_errorcode=code
+            self.assertEqual(field.busy(err),retry)
+
     def test_reference_counts_only_mature_disjoint_live_observations_in_the_selected_band(self):
         def add(name,when,source="live",uses=0,risk="safe",peer="miss"):
             digest=name+str(when)
