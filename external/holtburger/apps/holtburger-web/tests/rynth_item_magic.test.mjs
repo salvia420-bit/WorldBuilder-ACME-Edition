@@ -4,7 +4,7 @@ import {readFileSync} from "node:fs";
 import {itemMagicGuide,itemSheet,itemTraining,magicRank} from "../rynth/cybernetic/item_magic.js";
 import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
-import {magicInventory,magicMarket,magicNeeds,magicOrder} from "../rynth/cybernetic/magic_shop.js";
+import {magicInventory,magicMarket,magicNeeds,magicOrder,tryShopStairs} from "../rynth/cybernetic/magic_shop.js";
 import {missingAura,weaponMagic} from "../rynth/cybernetic/weapon_magic.js";
 import {starterSkills} from "../rynth/cybernetic/character.js";
 import {computeSkillBudget} from "../plugins/character-creation.js";
@@ -572,6 +572,39 @@ test("weakly supplied characters avoid distant magic errands and retry a surveye
   c.kitUses=10;
   m.markets[key].blocked=4;
   assert.equal(select(),undefined);
+});
+
+test("a previously exhausted ingredient seller gets one verified stair approach after a quiet hour",()=>{
+  const m=freshMemory(12), key="shop:30038:853082430";
+  m.elapsed=7200000;
+  const site={blocked:4,failedAt:3600001};
+  m.markets={[key]:site};
+  const arch={wcid:30038,kind:"vendor",via:"placed",objCellId:853082430,name:"Archmage",z:55};
+  const need={coins:450,reserve:50,wanted:[{wcid:774,type:4096,formula:true}]};
+  const select=(p=arch,n=need)=>magicMarket(m,n,p,key,137);
+  assert.equal(select(),undefined);
+  m.elapsed++;
+  assert.ok(select());
+  assert.equal(select({...arch,via:"generator"}),undefined);
+  assert.equal(select(arch,{...need,empty:true}),undefined);
+  assert.equal(select(arch,{...need,wanted:[{wcid:136}]}),undefined);
+  const g={...arch,key,kind:"shop",magicShop:true,distance:137};
+  const levels=[52,53.51,55,55];
+  const legs=levels.map((z,i)=>({lb:i<2?853082425:853082430,z,stair:true})).concat({lb:g.objCellId,z:g.z});
+  assert.equal(tryShopStairs(m,g,legs.slice(1)),false);
+  assert.equal(tryShopStairs(m,{...g,z:59},legs),false);
+  assert.equal(tryShopStairs(m,g,legs.toReversed()),false);
+  assert.ok(select());
+  assert.equal(tryShopStairs(m,g,legs),true);
+  assert.equal(tryShopStairs(m,g,legs),false);
+  m.elapsed+=86400000;
+  assert.equal(select(),undefined);
+  site.blocked=0;
+  assert.ok(select());
+  const focusOnly={...need,coins:27000,wanted:[{wcid:15269}]};
+  assert.equal(select(arch,focusOnly),undefined);
+  assert.equal(select({...arch,wcid:2304},focusOnly),undefined);
+  assert.ok(select({...arch,wcid:795},focusOnly));
 });
 
 test("an empty landing scan does not authorize a wand swap before the town loads",()=>{

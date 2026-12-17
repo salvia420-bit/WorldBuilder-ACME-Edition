@@ -2,6 +2,7 @@
 // the vendor's own price decide whether to spend any pyreals.
 import { vendorLineCost, vendorRemaining, vendorAcceptability, vendorSaleCredit, VENDOR_ACCEPT } from "../../plugins/commerce_logic.js";
 import { planCram } from "../vt/support/inventory_mgr.js";
+import { isEnvCellId } from "../nav_frame.js";
 import { count } from "./economy.js";
 import { foci, taper, scarabs, taperCount } from "./item_magic.js";
 import { focusNote } from "./trophies.js";
@@ -173,6 +174,31 @@ const scribes=[
 const scrollPrice=[0,50,250,1000,5000,10000,50000];
 const travelScroll=new Set([2903,20618,20620,1565,20621,20619]);
 
+// Earlier walks stopped below both archmages and at the foot of the
+// scrivener's stairs. Reconsider a fourth failure once, only for a
+// needed recipe or spell and only with an actual route up the stairs.
+function stairCandidate(m,site,needs,shop,key) {
+  return site.blocked===4 && site.stairTrial==null && site.failedAt>=0 &&
+    m.elapsed-site.failedAt>=3600000 && shop.via==="placed" &&
+    isEnvCellId(shop.objCellId) && key==="shop:"+shop.wcid+":"+shop.objCellId &&
+    !needs.empty && needs.wanted.some(r=>r.formula || r.spell && !r.life);
+}
+
+export function tryShopStairs(m,g,legs) {
+  const site=m.markets?.[g.key];
+  if (!g.magicShop || !(g.distance>5 && site?.blocked>=4)) return true;
+  if (site.blocked!==4 || site.stairTrial!=null || g.via!=="placed" ||
+      !(legs.length>=5 && g.objCellId===legs.at(-1).lb)) return false;
+  const steps=legs.filter(l=>l.stair);
+  if (!(steps.length===4 && steps[0].lb===steps[1].lb && steps[2].lb===steps[3].lb &&
+      steps[2].lb!==steps[0].lb && steps[2].lb>>>16===g.objCellId>>>16 &&
+      steps[0].z<steps[1].z && steps[1].z<steps[2].z &&
+      Math.abs(steps[3].z-g.z)<=.3 && Math.abs(steps[2].z-steps[3].z)<=.1 &&
+      steps[3].z-steps[0].z>=2.9 && steps[3].z-steps[0].z<=4.1)) return false;
+  site.stairTrial=m.elapsed;
+  return true;
+}
+
 export function magicMarket(m,needs,shop,key,metres) {
   const site=m.markets?.[key];
   // Retry a surveyed approach after a cooling-off period. A third
@@ -182,7 +208,8 @@ export function magicMarket(m,needs,shop,key,metres) {
       m.magicShopAfter>m.elapsed && metres>5 ||
       m.cooldown[key]>m.elapsed || site?.blocked>=2 && metres>5 &&
       !(shop.via==="placed" && site.blocked<4 &&
-        m.elapsed-site.failedAt>=(site.blocked===2 ? 300000 : 3600000))) return;
+        m.elapsed-site.failedAt>=(site.blocked===2 ? 300000 : 3600000)) &&
+      !stairCandidate(m,site,needs,shop,key)) return;
   const quote=m.magicStock?.[key];
   if (quote && m.elapsed-quote.at<3600000 && (quote.formula || !needs.wanted.some(r=>r.formula || r.life))) {
     if (needs.wanted.some(r=>quote.lines.some(l=>l.wcid===r.wcid &&
@@ -206,7 +233,9 @@ export function magicMarket(m,needs,shop,key,metres) {
     if (needs.wanted.some(r=>r.spell && [3,4].includes(r.tier)) && /journeyman/i.test(title)) return 157;
     return 128;
   }
-  if (/archmage|\bmage\b/i.test(title) && needs.wanted.some(r=>r.type===4096 || r.wcid===136 || r.wcid===foci)) return 150;
+  if (/archmage|\bmage\b/i.test(title) && needs.wanted.some(r=>r.type===4096 ||
+      r.wcid===136 && shop.wcid!==2304 ||
+      r.wcid===foci && ![2304,30038].includes(shop.wcid) && (needs.coins-needs.reserve>=25000 || needs.note))) return 150;
   if (/\b(shopkeeper|merchant|grocer)\b/i.test(title) && needs.wanted.some(r=>r.wcid===136))
     return site?.bought!=null ? 182 : 115;
 }

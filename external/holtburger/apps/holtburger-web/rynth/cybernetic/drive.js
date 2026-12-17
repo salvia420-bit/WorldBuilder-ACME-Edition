@@ -25,7 +25,7 @@ import { development, healthPriority, travelPriority } from "./development.js";
 import { readiness } from "./readiness.js";
 import { itemSheet, itemTraining, magicRank } from "./item_magic.js";
 import { lifeSheet, lifeTraining, lifeRank, lifeInventory } from "./life_magic.js";
-import { magicInventory, magicNeeds, magicOrder } from "./magic_shop.js";
+import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_shop.js";
 import { staminaNeeds, staminaOrder } from "./stamina.js";
 import { rationNeeds, rationOrder, rationTraining, rationRank, rationCraft } from "./rations.js";
 import { weaponMagic } from "./weapon_magic.js";
@@ -882,6 +882,7 @@ export function drive(c) {
       if (g.dungeon && graph?.has(pose.objCellId) && (g.kind === "portal" || g.inquiry))
         dungeon?.path(g,pose,!!legs);
       if (!legs) continue;
+      if (g.magicShop && !tryShopStairs(m,g,legs)) continue;
       if (g.kind === "shop" && g.restock && study?.active) study.finish("resupply");
       if (g.stallApproach && g.stallApproach===m.resupply?.key) m.resupply.walkAt ??= c.now;
       if (g.kind !== "scout") m.exploreUntil = 0;
