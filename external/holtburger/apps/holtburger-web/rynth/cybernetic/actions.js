@@ -13,6 +13,7 @@ import { exitArrival } from "./surface.js";
 import { paidStall } from "./resupply.js";
 import { rationConfirmed, rationPrompt, sendRation } from "./rations.js";
 import { rememberSupply } from "./stamina.js";
+import { charged, sendCharge } from "./mana_charge.js";
 
 // ACE can accept part of a basket. Require an exact payment for the
 // removed subset and identifiable, unchanged copies for any refusals.
@@ -35,6 +36,7 @@ export function confirmed(order, { stats, items, pose, host }) {
       order.coins-count(items,273)===order.quoted && count(items,order.wcid)===order.before+(order.amount ?? 1)) :
       count(items,273)<order.coins && count(items,order.wcid)>=order.before+(order.amount ?? 1);
     case "cook": return rationConfirmed(order,items);
+    case "charge": return charged(order,items,host);
     case "study": return items.length>0 && !items.some(i=>i.guid===order.item) &&
       !!host.TryGetKnownSpells?.().includes(order.spell);
     case "sell": return order.batch ? receipt(order,items)?.remaining.length===0 :
@@ -166,6 +168,7 @@ export function transactions(c) {
       shop: () => h.UseObject(guid),
       buy: () => h.BuyFromVendor(guid, [{ itemGuid: item, amount: order.amount ?? 1 }]),
       cook: () => sendRation(c,order),
+      charge: () => sendCharge(c,order),
       study: () => h.UseObject(item),
       sell: () => h.SellToVendor(guid, (order.batch || [{item}]).map(i=>({itemGuid:i.item,amount:1}))),
       merge: () => h.MergeStacks(order.src, order.dst, order.amount),
@@ -220,6 +223,12 @@ export function transactions(c) {
     const ok = p.batch ? !!sold && (!sold.remaining.length || c.now-p.at>=8000) :
       confirmed(p,{stats:c.stats,items,pose,host:h});
     if (!ok && p.kind==="cook") rationPrompt(c,p,items);
+    if (!ok && p.kind==="charge" && p.sent && !p.examined &&
+        !items.some(i=>i.guid===p.item) && items.some(i=>i.guid===p.guid && trinket(i)) &&
+        !h.snap.busy && c.now-p.at>=500 && h.RequestId) {
+      p.examined=true;
+      h.RequestId(p.guid);
+    }
     // A failed magical return must not strand a traveller. Do not
     // replay the spell or move after an unrecognised teleport.
     if (!ok && p.kind==="recall" && p.spell && !p.fallback && !p.destination &&
@@ -266,6 +275,10 @@ export function transactions(c) {
       }
     }
     if (ok && (p.stamina || p.kind==="cook")) rememberSupply(m,p,items);
+    if (p.refill || p.kind==="charge") {
+      m.chargeAfter=c.now+1800000;
+      if (ok && p.kind==="charge") delete m.triedCharm;
+    }
     if (ok && p.focusNote && m.trophies?.[10844]?.note===p.item) m.trophies[10844].credited=true;
     if (p.kind==="give" && p.trade?.trophy) trophyResult(c,p,ok,items);
     if (p.spell && ["tie","portal-recall","recall"].includes(p.kind)) {
@@ -300,6 +313,7 @@ export function transactions(c) {
         repeatRescue:p.repeatRescue || undefined}),
       ...(p.magic && {magic:p.magic,wcid:p.wcid,amount:p.amount,quoted:p.quoted}),
       ...(p.kind==="study" && {spell:p.spell,wcid:p.wcid}),
+      ...(p.kind==="charge" && {wcid:p.wcid,mana:p.mana}),
       ...(p.kind === "buy" && ok && { spent: p.coins - count(items, 273), added:count(items,p.wcid)-p.before }),
       ...(p.kind==="buy" && !p.magic && {wcid:p.wcid,before:p.before,reserveKit:p.reserveKit,
         amount:p.amount,quoted:p.quoted,projected:p.projected}),
@@ -383,7 +397,7 @@ export function transactions(c) {
         emit("retry", { key: p.key, kind: p.kind });
         return;
       }
-      m.cooldown[p.key] = c.now + (p.kind==="cook" ? 1800000 : p.kind === "door" ? 1500 :
+      m.cooldown[p.key] = c.now + (p.kind==="cook" || p.kind==="charge" ? 1800000 : p.kind === "door" ? 1500 :
         ["train","study","tie","portal-recall"].includes(p.kind) ? 600000 : 15000);
       if (p.kind === "portal" && p.viaDoor && !p.refused && pose?.objCellId === p.from.objCellId &&
           c.goal?.key === p.key) return c.finish("blocked");

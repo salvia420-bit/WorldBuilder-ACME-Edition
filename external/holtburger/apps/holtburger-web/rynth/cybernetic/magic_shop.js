@@ -7,6 +7,7 @@ import { count } from "./economy.js";
 import { foci, taper, scarabs, taperCount } from "./item_magic.js";
 import { focusNote } from "./trophies.js";
 import { verifiedFormula, lifeNeeds, lifeStock } from "./life_magic.js";
+import { charges, refillOffers } from "./mana_charge.js";
 
 // Spell ids and scroll template ids are different namespaces. Scrolls
 // are learned with UseObject. Only a changed book confirms the effect.
@@ -164,6 +165,7 @@ export function magicNeeds(c,items,room) {
       }
     }
     for (const r of lifeNeeds(c,items,room)) if (!wanted.some(p=>p.wcid===r.wcid)) wanted.push(r);
+    wanted.push(...refillOffers(c,items,room,coins));
   }
   if (wanted.length) return {wanted,coins,reserve,empty:c.kitUses===0,...(note && {note})};
 }
@@ -239,6 +241,8 @@ export function magicMarket(m,needs,shop,key,metres) {
       !(shop.via==="placed" && site.blocked<4 &&
         m.elapsed-site.failedAt>=(site.blocked===2 ? 300000 : 3600000)) &&
       !stairCandidate(m,site,needs,shop,key)) return;
+  // A refill alone can justify a nearby counter, never a remote trip.
+  if (metres>90 && needs.wanted.every(r=>r.mana)) return;
   const quote=m.magicStock?.[key];
   if (quote && m.elapsed-quote.at<3600000 && (quote.formula || !needs.wanted.some(r=>r.formula || r.life))) {
     if (needs.wanted.some(r=>quote.lines.some(l=>l.wcid===r.wcid &&
@@ -262,7 +266,7 @@ export function magicMarket(m,needs,shop,key,metres) {
     if (needs.wanted.some(r=>r.spell && [3,4].includes(r.tier)) && /journeyman/i.test(title)) return 157;
     return 128;
   }
-  if (/archmage|\bmage\b/i.test(title) && needs.wanted.some(r=>r.type===4096 ||
+  if (/archmage|\bmage\b/i.test(title) && needs.wanted.some(r=>r.type===4096 || r.mana && metres<=90 ||
       r.wcid===136 && shop.wcid!==2304 ||
       r.wcid===foci && ![2304,30038].includes(shop.wcid) && (needs.coins-needs.reserve>=25000 || needs.note))) return 150;
   if (/\b(shopkeeper|merchant|grocer)\b/i.test(title) && needs.wanted.some(r=>r.wcid===136))
@@ -273,7 +277,7 @@ export function magicOrder(c,vendor,items,room,key) {
   const needs=magicNeeds(c,items,room);
   if (!vendor?.vendorGuid || !needs || !vendor.items?.length) return;
   const {wanted,coins,reserve}=needs;
-  const rows=[pack,focus,...scrolls,...components,...lifeStock,
+  const rows=[pack,focus,...scrolls,...components,...lifeStock,...charges,
     ...c.research.itemMagic.auras.flatMap(a=>a.spells.flatMap(p=>p.formula || []))];
   const stock=vendor.items.filter(i=>i.itemGuid && vendorRemaining(i)>0 && rows.some(r=>matches(i,r)));
   const lines=stock.map(i=>({wcid:i.wcid,price:vendorLineCost(i,vendor,1)})).filter(l=>l.price>0);
@@ -295,8 +299,10 @@ export function magicOrder(c,vendor,items,room,key) {
     for (let amount=Math.min(r.amount ?? 1,vendorRemaining(item));amount>=1;amount--) {
       const cost=vendorLineCost(item,vendor,amount);
       if (!(cost>0 && cost<=coins-reserve)) continue;
+      if (r.mana && (item.stackSize!==1 || item.value!==r.value ||
+          cost>coins-6000 || cost>2*r.value)) continue;
       return {kind:"buy",guid:vendor.vendorGuid,item:item.itemGuid,amount,wcid:item.wcid,coins,
-        before:count(items,item.wcid),magic:r.name,quoted:cost};
+        before:count(items,item.wcid),magic:r.name,quoted:cost,...(r.mana && {refill:r.mana})};
     }
   }
 }

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {itemMagicGuide,itemSheet,itemTraining,magicRank} from "../rynth/cybernetic/item_magic.js";
 import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
+import {chargeOrder,sendCharge} from "../rynth/cybernetic/mana_charge.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {magicInventory,magicMarket,magicNeeds,magicOrder,tryShopStairs} from "../rynth/cybernetic/magic_shop.js";
 import {missingAura,weaponMagic,weaponReadiness} from "../rynth/cybernetic/weapon_magic.js";
@@ -194,6 +195,84 @@ function market() {
   const order=()=>{sheet();return magicOrder(c,vendor,items,room,key);};
   return {...f,money,room,vendor,order,key};
 }
+
+function depletedCharm() {
+  const f=market(),{m,c,host,room,items,money,vendor}=f;
+  money.stackSize=58000;
+  c.stats.attributes={1:{base:135,current:135}};
+  room.main.free=room.freeItemSlots=4;
+  m.quests.pathLoot=m.meleeBuild=true;
+  m.charm={active:false,equipped:true,difficulty:15,lore:16,xpSpell:true,mana:0};
+  c.bot.combat.underAttack=()=>false;
+  const charm={name:"Pathwarden Trinket",guid:10001,wcid:41513,validLocations:0x4000000,equipMask:0x4000000};
+  items.push(charm,{wcid:15269},{wcid:20631,stackSize:20},{wcid:691,stackSize:30});
+  const charge={wcid:4616,name:"Great Mana Charge",itemType:524288,stackSize:1,value:5500};
+  vendor.items=[{...charge,itemGuid:880}];
+  const sent=[],asks=[],mana={[charm.guid]:0,500:1000};
+  Object.assign(host,{TryGetBurden:()=>95,TryGetPlayerInventory:()=>items,
+    TryGetObjectAppraisal:guid=>({identifySuccess:true,guid}),
+    TryGetObjectIntProperty:(g,k)=>k===107?mana[g]:k===108?6000:k===5?50:undefined,
+    RequestId:id=>asks.push(id),tryClaimItemAction:()=>true,
+    UseItemOnTarget:(i,g)=>{sent.push([i,g]);return true;}});
+  return {...f,charge:{...charge,guid:500},sent,asks,charm,mana};
+}
+
+test("buy one prefilled charge within the remaining capacity and preserve supply money",()=>{
+  const {m,c,host,items,money,charge,vendor,order}=depletedCharm();
+  const purchase=order();
+  assert.deepEqual([purchase.wcid,purchase.amount,purchase.quoted,purchase.refill],[4616,1,5500,1000]);
+  money.stackSize=11499;
+  assert.equal(order(),undefined);
+  money.stackSize=58000;
+  host.TryGetBurden=()=>100;
+  assert.equal(order(),undefined);
+  host.TryGetBurden=()=>88;
+  items.push(charge);
+  assert.equal(order(),undefined);
+  items.pop();
+  m.charm.active=true;
+  assert.equal(order(),undefined);
+  m.charm.active=false;
+  vendor.items[0].value=1;
+  assert.equal(order(),undefined);
+  vendor.items[0].value=5500;
+  m.chargeAfter=c.now+1;
+  assert.equal(order(),undefined);
+});
+
+test("never drain gear with an empty stone and require both consumption and increased trinket mana",()=>{
+  const {m,c,items,host,charge,mana,sent,asks,charm}=depletedCharm();
+  items.push({wcid:2434,name:"Lesser Mana Stone",itemType:524288,guid:490,stackSize:1});
+  assert.equal(chargeOrder(c,items),undefined);
+  items.push(charge);
+  const p=chargeOrder(c,items);
+  assert.equal(p.mana,1000);
+  for(const bad of [undefined,null,0,100]) {
+    mana[500]=bad;
+    assert.equal(sendCharge(c,p),false);
+  }
+  mana[500]=1000;
+  assert.equal(sendCharge(c,{...p,guid:1}),false);
+  assert.equal(sendCharge(c,{...p,item:490}),false);
+  c.bot.combat.locked=true;
+  assert.equal(sendCharge(c,p),false);
+  c.bot.combat.locked=false;
+  const tx=transactions(c);
+  m.triedCharm=true;
+  assert.ok(tx.issue(p));
+  assert.deepEqual(sent,[[500,charm.guid]]);
+  items.pop();
+  c.now+=700;
+  tx.reconcile({},items);
+  assert.deepEqual(asks,[charm.guid]);
+  assert.ok(m.pending);
+  mana[charm.guid]=1000;
+  assert.equal(confirmed(m.pending,{items:[...items,charge],host}),false);
+  tx.reconcile({},items);
+  assert.equal(m.pending,null);
+  assert.equal(m.triedCharm,undefined);
+  assert.ok(m.chargeAfter>c.now);
+});
 
 test("cash a Gardener reward once only with a live focus quote, full payment and pack capacity",()=>{
   const {items,room,m,c,host,money,vendor,order,key}=market();

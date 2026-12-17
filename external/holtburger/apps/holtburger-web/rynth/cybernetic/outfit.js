@@ -2,10 +2,11 @@
 // inputs here. The wiki's "typical" armor level may differ for each copy.
 import { trinket } from "./fieldwork.js";
 import { tradeAppraisal } from "./town_trade.js";
+import { chargeOrder, chargeType } from "./mana_charge.js";
 
 const HAND = 0x100000, SHIELD = 0x200000, TRINKET = 0x4000000;
 const BODY = 0x7e00 | 0x100 | 0x20 | 1;
-const wearable = i => i.equipMask || i.validLocations ||
+const wearable = i => i.equipMask || i.validLocations || i.itemType===524288 && chargeType(i) ||
   /^(Pathwarden (Token|Trinket|Supply Key)|Facility Hub Portal Gem|Superior Helmet|Fiery Shield)$/.test(i.name);
 
 export function appraisal(host, item) {
@@ -402,6 +403,10 @@ export function outfit(c) {
       const spells = host.TryGetSelfEnchantments?.();
       const active = spells?.some(e => e.spellId === 5154);
       const lore = c.stats.skills?.[14]?.current;
+      // Mana drains between appraisals. Ask again after the effect
+      // expires and read the fresh value after a confirmed recharge.
+      if (!active && row.mana>0 && m.charm?.active && !request) request=charm;
+      row.mana=host.TryGetObjectIntProperty?.(charm.guid,107) ?? row.mana;
       const check = { active, xpSpell: row.xpSpell, difficulty: row.difficulty, lore,
         equipped: charm.equipMask === TRINKET, mana: row.mana };
       const signature = JSON.stringify(check);
@@ -435,6 +440,8 @@ export function outfit(c) {
       if (m.headChange) return headOrder(items, m);
       const room = host.TryGetPackRoomCached?.();
       if (item?.validLocations === TRINKET && m.quests.pathLoot) {
+        const refill=chargeOrder(c,items);
+        if (refill) return refill;
         // One reactivation attempt after a confirmed requirement is met.
         // Re-equip that same trinket only, never displace another item.
         if (m.restoreCharm === item.guid && !items.some(i => i.equipMask & TRINKET) &&
