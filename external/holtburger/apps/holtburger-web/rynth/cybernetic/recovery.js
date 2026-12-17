@@ -59,6 +59,14 @@ function fieldFoes(host,pose,live) {
     (p.objCellId&65535)<=64 && Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=15);
 }
 
+function loneCaster(c,foes) {
+  const p=foes.length===1 && foes[0];
+  if (!p || p.guid!==c.bot.combat.locked || c.bot.combat.underAttack?.()!==true) return;
+  const fact=c.facts?.get(p.wcid);
+  if (fact?.behavior==="Caster" && fact.name===p.name && fact.level>=.8*c.stats.level &&
+      fact.level===c.research?.creatureLevels?.[p.wcid]) return p.guid;
+}
+
 // Mixed groups can empty a stamina bar while the lock is on the
 // weakest resident. A fresh attack and four distinct close contacts
 // are required both at withdrawal and before releasing the lock.
@@ -111,7 +119,8 @@ export function fieldRelease(c) {
     } else {
       if (id!==chase?.id || now<chase.last || now-chase.last>5000 ||
           chase.max!==hp.max || chase.kills!==combat.kills)
-        chase={id,at:now,max:hp.max,prev:hp.current,stamina:st.current,kills:combat.kills,damage:0,hits:0};
+        chase={id,at:now,max:hp.max,prev:hp.current,stamina:st.current,kills:combat.kills,
+          uses:c.kitUses,damage:0,hits:0};
       chase.last=now;
       if (hp.current<chase.prev) {
         chase.hits++;
@@ -135,6 +144,9 @@ export function fieldRelease(c) {
       // A kit can absorb the first burst and spend the last stamina
       // at the same time. Keep observing that lock across the heal.
       const burst=peer && elapsedMs>=6000 && chase.damage>=.5*hp.max && hp.current<=.8*hp.max;
+      const caster=peer && origin.caster===id && elapsedMs>=10000 && chase.hits>=2 &&
+        chase.damage>=.35*hp.max && now-chase.hit<=5000 && hp.current<=.8*hp.max &&
+        st.current<=.4*st.max && c.kitUses>0 && chase.uses-c.kitUses>=3;
       // A kit refilled health in the middle of a 57 second lock. The
       // crowd and stamina loss persisted through that heal. Check both
       // again before yielding, including the current target's HP below.
@@ -144,7 +156,7 @@ export function fieldRelease(c) {
       const early=peer && origin.crowd && elapsedMs>=3000 && chase.hits>=2 &&
         chase.damage>=.15*hp.max && hp.current<=.8*hp.max && st.current<=.4*st.max &&
         now-chase.hit<=2500 || drainingGroup;
-      const run=critical || burst || early ? origin:m.fatigue;
+      const run=critical || burst || early || caster ? origin:m.fatigue;
       const empty=!m.withdrawing && run && !run.dungeon && !run.surface && !run.supplier &&
         (run.early || now-run.start>=15000) && elapsedMs>=6000 &&
         st.current<=.08*st.max && drained>=.08*st.max && hp.current<=.85*hp.max;
@@ -152,7 +164,7 @@ export function fieldRelease(c) {
         (prolonged || severe) && hp.current<=.8*hp.max && st.current<=.35*st.max;
       const sustained=(critical || tired || empty || burst) && chase.hits>=3 &&
         now-chase.hit<=5000 && chase.damage>=(empty ? .4:.5)*hp.max;
-      if (eligible && (sustained || early) && !run.released &&
+      if (eligible && (sustained || early || caster) && !run.released &&
           kernel.action==="Combat" &&
           !m.pending && !c.killPending && !loot?.pendingItem && !loot?.reservePickup &&
           !host.snap?.busy && !host.snap?.castBusy && !supplyBusy(c)) {
@@ -166,9 +178,10 @@ export function fieldRelease(c) {
         const crowd=early ? pressed(c,pose,foes) :
           (critical || severe || empty || burst || draining) && new Set(foes.map(p=>p.guid)).size>=3;
         const pair=burst && origin.pair && overmatchedPair(c,pose,foes);
-        if (target && levels?.[target.wcid]>0 &&
-            (burst && origin.pair ? pair : crowd || !early && (prolonged || critical) && levels[target.wcid]<.8*c.stats.level && extra) &&
-            combat.yieldForRetreat?.(id)) {
+        const weak=target && !early && (prolonged || critical) && levels?.[target.wcid]<.8*c.stats.level && extra;
+        const unsafe=peer && origin.caster ? caster && loneCaster(c,foes)===id :
+          burst && origin.pair ? pair : crowd || weak;
+        if (target && levels?.[target.wcid]>0 && unsafe && combat.yieldForRetreat?.(id)) {
           run.released=true;
           run.releasedAt=now;
           // A pilot yielded at 32/191 stamina but never made a
@@ -180,7 +193,7 @@ export function fieldRelease(c) {
             run.pinned={damage:chase.damage,stamina:st.current,foes:foes.map(p=>p.guid)};
           c.emit("field-release",{state:"Combat",elapsedMs,damage:chase.damage,hp:hp.current,
             stamina:st.current,level:levels[target.wcid],hits:chase.hits,crowd:crowd || undefined,
-            kitless:critical || undefined, exhausted:empty || undefined, peer:burst || undefined,
+            kitless:critical || undefined, exhausted:empty || undefined, peer:burst || undefined,caster:caster || undefined,
             draining:drainingGroup || draining && crowd || undefined,pair:pair || undefined,early:early || undefined});
           after=now+30000;
           chase=undefined;
@@ -545,23 +558,37 @@ function overmatchedPair(c,pose,live) {
 // movement across headings while a much stronger attacker is close.
 function pursuit(c,pose,live,continuing=false) {
   const {memory:m,bot,stats,goal}=c,levels=c.research?.creatureLevels;
+  const attacked=bot.combat.underAttack?.()===true;
+  const hunt=m.prospects?.open;
+  // An evasive leg can turn toward a newly visible group on a slope.
+  // Break off before contact only on the same active hunt, with three
+  // distinct live threats and at least one that the walk approaches.
+  const detour=!continuing && goal?.kind==="scout" && goal.journey && goal.journey===hunt?.key &&
+    hunt.challenge && goal.avoidLevel>=1.5*stats.level && goal.start<=c.now && c.now-goal.start<=12000 &&
+    (bot.host?.nearbyRangeM>=48 || bot.host?.nearbyRangeM===0);
   if (!levels || !(stats?.level>=10) || !Array.isArray(live) ||
-      bot.combat.locked && !continuing || bot.combat.underAttack?.()!==true ||
+      bot.combat.locked && !continuing || !attacked && !detour ||
       !(bot.host?.nearbyRangeM>=24 || bot.host?.nearbyRangeM===0) ||
       m.assignment || m.pending || m.dungeons?.open || m.roaming?.departing ||
       goal && (!["scout","retrace","revisit","hunt"].includes(goal.kind) ||
         goal.quest || goal.search || goal.nest || goal.investigation) ||
       live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) return;
   const threats=new Set();
-  let high=0;
+  let high=0,closing=false;
   for (const p of live) {
     if (!(p.kind==="creature" && p.guid && (p.objCellId&65535)>=1 && (p.objCellId&65535)<=64 &&
-        levels[p.wcid]>Math.max(stats.level+3,1.2*stats.level) &&
-        Math.abs(p.z-pose.z)<=5 && distance(pose,p)<=24)) continue;
+        levels[p.wcid]>Math.max(stats.level+3,1.2*stats.level))) continue;
+    const gap=distance(pose,p);
+    if (attacked) {
+      if (!(Math.abs(p.z-pose.z)<=5 && gap<=24)) continue;
+    } else {
+      if (!(levels[p.wcid]>=1.5*stats.level && Math.abs(p.z-pose.z)<=10 && gap<=48)) continue;
+      if (distance(goal,p)<gap-3) closing=true;
+    }
     threats.add(p.guid);
     high=Math.max(high,levels[p.wcid]);
   }
-  if (high>=1.5*stats.level || threats.size>=2) return high;
+  if (attacked ? high>=1.5*stats.level || threats.size>=2 : closing && threats.size>=3) return high;
 }
 
 // At low health a succession of new locks can keep a retreat from ever
@@ -613,15 +640,22 @@ export function fieldWithdrawal(c) {
     if (field && !active && c.now>=pursuitAfter) {
       const level=pursuit(c,pose,live);
       if (level) {
-        breakAway={pose:{...pose},at:c.now,pursuer:level};
+        breakAway={pose:{...pose},at:c.now,pursuer:level,preContact:bot.combat.underAttack?.()===false};
         pursuitAfter=c.now+30000;
       }
     }
     if (field && !active && !m.assignment && !m.dungeons?.open && !m.pending &&
         !c.goal?.quest && !c.goal?.search && !c.goal?.nest && !c.goal?.investigation &&
-        hp.current<=.8*hp.max && reserve<=.4 && recent.some(r=>r.hp-hp.current>=.10*hp.max) &&
-        pressed(c,pose,fieldFoes(bot.host,pose,live)))
-      breakAway={pose:{...pose},at:c.now,crowd:true};
+        hp.current<=.8*hp.max && reserve<=.4 && recent.some(r=>r.hp-hp.current>=.10*hp.max)) {
+      const foes=fieldFoes(bot.host,pose,live);
+      if (pressed(c,pose,foes)) breakAway={pose:{...pose},at:c.now,crowd:true};
+      // A level-20 caster drained seven charges from a level-21 fighter.
+      // A heal or elixir alone cannot show that the fight is improving.
+      const caster=!hunt && !noKits && c.kitUses>0 && loneCaster(c,foes);
+      if (caster && recent.some(r=>r.id===caster && r.uses-c.kitUses>=2) &&
+          recent.some(r=>r.id===caster && r.hp-hp.current>=.25*hp.max))
+        breakAway={pose:{...pose},at:c.now,caster};
+    }
     if (field && !active && !m.assignment && !m.dungeons?.open &&
         !breakAway && hp.current<.45*hp.max && bot.combat.locked &&
         recent.some(r=>r.hp-hp.current>=.25*hp.max)) {
@@ -657,7 +691,7 @@ export function fieldWithdrawal(c) {
       c.emit("retreat-extended",{pursuer:chased,hp:hp.current,stamina:c.stats.vitals[3].current,
         elapsedMs:c.now-breakAway.at,limit});
     }
-    if (field) recent.push({ hp: hp.current, at: c.now });
+    if (field) recent.push({ hp: hp.current, at: c.now, id:bot.combat.locked, uses:c.kitUses });
     const landing = !!field && (m.dungeons?.recoverUntil > c.now && hp.current < hp.max * .5 ||
       noKits && m.resupply?.until>c.now && m.returnPoint?.at<=c.now && c.now-m.returnPoint.at<120000 &&
       hp.current<hp.max*.65);
@@ -743,6 +777,7 @@ export function fieldWithdrawal(c) {
       // Long retreats can outlast every ordinary destination cooldown.
       // Count the return delay from recovery, even across a reconnect.
       if (retreat) m.withdrawalOrigin = { pose: { ...pose }, peerAt:breakAway?.at,
+        ...(breakAway?.caster && {caster:breakAway.caster}),
         ...(breakAway?.pursuer && {pursuer:breakAway.pursuer}),
         ...(breakAway?.crowd && {crowd:true}),
         ...(breakAway?.pair && {pair:true}) };
@@ -757,7 +792,8 @@ export function fieldWithdrawal(c) {
       c.emit(retreat ? "retreat" : "retreat-end", { hp: hp?.current, max: hp?.max,
         stamina: c.stats?.vitals?.[3]?.current,
         hunt:breakAway ? hunt?.target : undefined, enRoute:breakAway?.enRoute || undefined,
-        pair:breakAway?.pair,crowd:breakAway?.crowd,pursuer:breakAway?.pursuer,
+        preContact:breakAway?.preContact || undefined,
+        pair:breakAway?.pair,crowd:breakAway?.crowd,pursuer:breakAway?.pursuer,caster:breakAway?.caster ? true:undefined,
         depleted:depleted || undefined, loaded:loadedRetreat || undefined, afterFatigue:spent || undefined,
         early: (retreat && hp.current > hp.max * .20) || undefined });
     }

@@ -670,6 +670,58 @@ test("a sudden loss on the way to a peer site needs a real group on the current 
   }
 });
 
+test("a lone caster must outpace several heals on one continuing lock before a withdrawal",()=>{
+  for(const mode of ["release","first-burst","few-uses","healthy","rested","near-kill","job","second",
+      "unseen","lost","changed","other","weak","wrong-name","portal","loot","busy","hunter"]) {
+    const {c,m,bot,hp,events,host,calls}=setup("Combat");
+    c.stats.level=21;hp.max=119;c.stats.vitals[3]={current:78,max:171};
+    const wisp={...pose,x:pose.x+3,kind:"creature",guid:41,wcid:1988,name:"Dark Wisp"};
+    const level=mode==="weak" ? 10:20;
+    c.facts=new Map([[1988,{level,name:wisp.name,behavior:mode==="other"?"Melee":"Caster"}]]);
+    c.research.creatureLevels={1988:level};
+    if(mode==="wrong-name")wisp.name="Unknown";
+    if(mode==="job")m.assignment={};
+    if(mode==="hunter")m.prospects={open:{challenge:true,target:20}};
+    if(mode==="unseen")c.facts.clear();
+    host.TryGetTargetHealthFraction=()=>mode==="near-kill"?.18:.58;
+    host.CancelAttack=()=>calls.push("cancel");
+    host.StopStick=()=>calls.push("release");
+    const combat=bot.combat=new RynthCombatLoop(host,{log(){}});
+    Object.assign(combat,{locked:41,state:"ATTACK",mode:2,_engage:{target:41},_stuckTo:41,underAttack:()=>true});
+    const release=fieldRelease(c),withdraw=fieldWithdrawal(c);
+    const live=[wisp];
+    if(mode==="second")live.push({...wisp,guid:42});
+    if(mode==="portal")live.push({...pose,kind:"portal"});
+    for(const [at,life,st,uses] of [[0,68,78,204],[3700,45,79,203],[7300,70,76,202],
+        [9000,117,66,201],[12900,85,66,201],[14800,85,59,200]]) {
+      m.elapsed=mode==="first-burst"?at/2:at;
+      hp.current=mode==="healthy" && at>=12900 ? 113:life;
+      c.stats.vitals[3].current=mode==="rested"?109:st;
+      c.kitUses=mode==="few-uses" ? Math.max(uses,202):uses;
+      if(at===12900) {
+        if(mode==="changed")combat.kills++;
+        if(mode==="loot")bot.loot.pendingItem=887;
+        if(mode==="busy")host.snap.busy=true;
+        bot.kernel.action="Supplies";
+      }
+      if(at===14800)bot.kernel.action="Combat";
+      withdraw.observe(pose,hp,true,false,live);
+      if(mode==="lost" && at===14800)live.pop();
+      release(pose,true,live);
+      if(at<14800)assert.ok(combat.locked,mode);
+    }
+    assert.equal(!combat.locked,mode==="release",mode);
+    if(mode==="release") {
+      assert.deepEqual(calls,["cancel","release"]);
+      assert.ok(events.find(e=>e.type==="field-release").caster);
+      assert.ok(withdraw.clearing());
+      m.elapsed+=1200;hp.current=106;
+      assert.ok(withdraw.observe(pose,hp,true,false,live));
+      assert.equal(withdraw.observe({...pose,x:pose.x+49},hp,true,false,[]),false);
+    }
+  }
+});
+
 test("a pair above the pilot's tier can trigger escape after a field comparison has closed",()=>{
   for(const mode of ["escape","single","unknown","peer","duplicate","far","floor","door","item",
       "single-hit","brief","slow","busy","changed","near-kill","job","dungeon","gone","supplies"]) {

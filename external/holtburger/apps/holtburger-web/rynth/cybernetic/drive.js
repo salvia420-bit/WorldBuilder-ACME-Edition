@@ -583,7 +583,8 @@ export function drive(c) {
     const prepare=dungeon && kitless && !m.withdrawing && !c.goal && !combat.locked &&
       !(m.supplyRestAfter>c.now) && hp?.current<.81*hp.max;
     const contact=m.supplyRest?.settled || nursing || prepare || trapped && m.fatigue?.early && !combat.locked ||
-      study && !combat.locked && combat.underAttack?.()===true && !dungeon?.active ||
+      study && !combat.locked && !dungeon?.active && (combat.underAttack?.()===true ||
+        c.goal?.journey && c.goal.avoidLevel>=1.5*c.stats.level) ||
       study && m.withdrawing && (m.withdrawalOrigin?.pursuer ||
         m.withdrawalOrigin?.crowd && staminaFraction(c.stats)<=.15) ||
       study && combat.locked && (hp?.current<.45*hp.max ||

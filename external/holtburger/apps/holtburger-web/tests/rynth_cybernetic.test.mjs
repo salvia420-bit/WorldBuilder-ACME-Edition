@@ -436,6 +436,20 @@ test("an XP deficit defers a distant sales trip only when a field option is elig
   assert.equal(goals(wounded)[0].kind, "shop");
 });
 
+test("the world catalog's Caster label carries the wounded ranged penalty",()=>{
+  const from={objCellId:0x32d90001,x:9,y:9,z:50};
+  const target={...from,x:33,wcid:1988,name:"Dark Wisp",kind:"creature",guid:412};
+  function score(current,behavior) {
+    const memory=freshMemory(1);
+    memory.quests.earlyExit=true;
+    const facts=new Map([[1988,{kind:target.kind,name:target.name,level:20,behavior}]]);
+    return goals({memory,pose:from,stats:{level:21,vitals:{1:{current,max:119}}},
+      facts,adaptive:true,autonomous:true,items:[],atlas:[],live:[target]}).find(p=>p.kind==="hunt").score;
+  }
+  assert.ok(score(79,"Caster")<score(79,"Melee"));
+  assert.equal(score(119,"Caster"),score(119,"Melee"));
+});
+
 test("autonomous field hunts check mixed generators before filtering by level", () => {
   const memory = freshMemory(1);
   memory.quests.earlyExit = true;

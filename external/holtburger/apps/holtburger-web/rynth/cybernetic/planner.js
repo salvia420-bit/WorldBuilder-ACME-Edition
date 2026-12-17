@@ -739,7 +739,7 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       const expected = p.level || stats.level;
       const need = stats.vitals[1]?.current / stats.vitals[1]?.max;
       const hard = ["Hard", "Elite", "Legendary"].includes(p.difficulty);
-      const ranged = ["Magic", "Missile", "Mixed"].includes(p.behavior);
+      const ranged = ["Caster", "Magic", "Missile", "Mixed"].includes(p.behavior);
       const hazard = adaptive && memory.danger;
       const recentLoss = hazard && memory.elapsed < hazard.until && distance(hazard.pose, p) < 35;
       const risk = Math.max(0, expected - stats.level) * 5 + (need < .4 ? 40 : 0)

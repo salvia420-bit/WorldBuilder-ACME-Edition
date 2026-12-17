@@ -2575,6 +2575,38 @@ test("the kitless starter clears a slow decline in both vitals before the emerge
   assert.equal(w.observe(pose,hp,true,true),false);
 });
 
+test("a detour approaching three much stronger wasps can turn before the first hit",()=>{
+  for (const mode of ["turn","away","stale","other","solo","duplicate","lock","shop","normal","short",
+      "level","height","distance","unseen","portal","assigned"]) {
+    const {c,memory:m,events}=fixture();
+    const hp={current:111,max:121};
+    c.stats={level:21,vitals:{1:hp,3:{current:118,max:171}}};
+    c.bot={host:{nearbyRangeM:mode==="short"?40:60},combat:{kills:0,locked:mode==="lock"?8:0,
+      underAttack:()=>false},router:{state:"WALK"}};
+    c.research.creatureLevels={217:mode==="level"?30:50};
+    m.prospects={open:{challenge:true,key:"211,240",remaining:125,target:20}};
+    m.elapsed=mode==="stale"?13000:5000;
+    c.goal={...pose,y:pose.y+(mode==="away"?-48:48),kind:mode==="shop"?"shop":"scout",start:0,
+      avoidLevel:mode==="normal"?undefined:50,journey:mode==="other"?"211,241":"211,240"};
+    const group=[30,38,44].map((dy,i)=>({...pose,kind:"creature",guid:11+i,wcid:217,y:pose.y+dy,z:pose.z-6}));
+    if(mode==="solo")group.length=1;
+    if(mode==="duplicate")group[2].guid=12;
+    if(mode==="height")group[1].z=pose.z-14;
+    if(mode==="distance")group[1].y=pose.y+50;
+    if(mode==="unseen")group[1].wcid=89;
+    if(mode==="portal")group.push({...pose,kind:"portal"});
+    if(mode==="assigned")m.assignment={};
+    const w=fieldWithdrawal(c);
+    assert.equal(w.observe(pose,hp,true,false,group),mode==="turn",mode);
+    if(mode==="turn") {
+      assert.ok(events.at(-1).preContact);
+      assert.equal(events.at(-1).pursuer,50);
+      assert.ok(w.clearing());
+      assert.equal(w.observe({...pose,x:pose.x+49},hp,true,false,[]),false);
+    }
+  }
+});
+
 test("keep running across scout legs when a much stronger pursuer catches up at full health",()=>{
   for (const mode of ["wasp","pair","near","duplicate","silent","lock","far","above","trade","assigned","portal","dungeon"]) {
     const {c,memory:m,events}=fixture();
