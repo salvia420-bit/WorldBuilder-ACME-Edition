@@ -1019,6 +1019,52 @@ test("only a confirmed zero heal briefly defers a repeat at low stamina outside 
   }
 });
 
+test("six effective heals between pulls are not six no-progress attempts before an emergency",()=>{
+  for (const mode of ["paid","miss","zero","wrong","damage","unspent","unverified"]) {
+    let uses=20;
+    const holds=[];
+    const items=[{guid:8,wcid:628,stackSize:1,name:"Healing Kit"}],sent=[];
+    const hp={current:72,max:102},stats={vitals:{1:hp,3:{current:56,max:144}}};
+    const host={TryGetPlayerInventory:()=>items,GetPlayerId:()=>50,TryGetPlayerStats:()=>stats,
+      TryGetObjectIntProperty:(id,k)=>k===92?uses:null,
+      UseItemOnTarget(guid,target){sent.push([guid,target]);return true;}};
+    const c={bot:{host,combat:{locked:0,underAttack:()=>false}},stats,now:0,
+      variant:"adaptive",research:{},memory:{quests:{earlyExit:true}},
+      emit(k,e){if(k==="health-hold")holds.push(e);}};
+    const supplies=createSupplies({host,now:()=>c.now,log(){}});
+    c.bot.vt={support:{supplies}};
+    const refresh=provision(c);
+    refresh(items,[]);
+    for (let i=0;i<7;i++) {
+      hp.current=i===6?19:72;
+      refresh(items,items);
+      supplies.slot.tick({inCombat:true});
+      c.now+=500;
+      refresh(items,items);
+      const fail=i===6 || mode==="miss";
+      const amount=mode==="zero"?0:24;
+      if(mode!=="unspent") uses--;
+      const name=mode==="wrong"?"Other Kit":"Healing Kit";
+      const message=fail?"fail to heal yourself":"heal yourself for "+amount+" Health points";
+      if (mode!=="unverified") c.supplyMessage("You "+message+". Your "+name+" has "+uses+" uses left.");
+      if (!fail && mode!=="damage") hp.current+=amount;
+      c.now+=500;
+      refresh(items,items);
+      c.now+=4000;
+    }
+    assert.equal(sent.length,7);
+    hp.current=14;
+    refresh(items,items);
+    supplies.slot.tick({inCombat:false});
+    assert.equal(sent.length,mode==="paid"?8:7,mode);
+    assert.deepEqual(supplies.status().parkedAxes,mode==="paid"?[]:["hp"],mode);
+    c.now+=61000;
+    refresh(items,items);
+    assert.deepEqual(holds.map(e=>e.parked),mode==="paid"?[]:[true,false],mode);
+    if (holds.length) assert.ok(holds[1].elapsedMs>=60000);
+  }
+});
+
 test("a critical withdrawal can retry one parked kit after a verified zero and real stamina recovery",()=>{
   for (const mode of ["retry","one","disabled","attack","fight","busy","wrong","low","missing","changed","dead","calm"]) {
     let uses=14;

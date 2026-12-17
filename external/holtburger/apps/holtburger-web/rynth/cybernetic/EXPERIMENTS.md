@@ -2283,3 +2283,20 @@ up to 90 seconds since the last peer. Keep the existing local loss,
 danger and supply checks. The replay then deferred the visit, and
 offered it again after expiry. This gives no extra permission to
 pursue the group during vitae.
+
+### A heal between two fights
+
+At 13:56:22 UTC a failed charge left the level 17 pilot at 14 HP
+with 27 uses. Its next recorded heal attempt was 62 seconds later.
+Several recent attempts had started around 72% and restored more
+than 20 points. The old journal cannot distinguish a supplies hold
+from all other reasons for this delay.
+
+In a deterministic reproduction, six server-confirmed heals starting
+at 72/102 HP followed by a failure at 19 HP blocked the next use
+at 14 HP. Comparing only the HP at the start of each use missed
+every gain. A session kit now credits the smaller of the observed
+net gain and matching receipt after the charge decreases. A missing
+or mismatched receipt, zero, failure or damage erasing the gain
+still triggered the stop in tests. Record both edges of a health
+hold in the journal to distinguish future incidents.

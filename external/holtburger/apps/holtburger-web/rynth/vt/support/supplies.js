@@ -357,6 +357,7 @@ export function createSupplies(deps = {}) {
           if (ch != null && ch * 100 < minKit) continue;
         }
         return { kind: "use", guid: g, axis: ax.axis, type, onSelf: isKit, pct, name: e.name,
+          ...(e.sessionOnly && type === "HealthKit" && { sessionKit: true }),
           ...(parked && { retryAfterZero: true }) };
       }
     }
@@ -540,6 +541,17 @@ export function createSupplies(deps = {}) {
     st.lastPct[axis] = pct;
   }
 
+  // The next use can start at the same HP after a new fight, even
+  // after a full heal. A session with a matching server receipt and
+  // a spent charge can report the net gain while it is still visible.
+  function kitProgress(action, gainPct) {
+    if (action !== st.lastAction || !action?.sessionKit || action.retryAfterZero ||
+        !(gainPct > T.MIN_PROGRESS_PCT && gainPct <= 100)) return;
+    st.noProgress.hp = 0;
+    st.lastPct.hp = -1;
+    if (st.parkedUntil.hp === action.at + T.GIVE_UP_PARK_MS) st.parkedUntil.hp = 0;
+  }
+
   function useItem(plan, t) {
     if (!claimItem(host, OWNER)) return false;
     let sent = false;
@@ -564,6 +576,7 @@ export function createSupplies(deps = {}) {
         else trackProgress(plan.axis, plan.pct, t);
         st.lastAction = { kind: "use", type: plan.type, guid: plan.guid, at: t,
           ...(plan.type === "HealthKit" && { hpPercent: plan.pct }),
+          ...(plan.sessionKit && { sessionKit: true }),
           ...(plan.retryAfterZero && { retryAfterZero: true }) };
         log(`${plan.type} ${plan.name || plan.guid} (${plan.axis} ${Math.round(plan.pct)}%)`);
         return;
@@ -702,7 +715,7 @@ export function createSupplies(deps = {}) {
     }
   }
 
-  return { slot, status, dispose, setSessionItems, _state: st };
+  return { slot, status, dispose, setSessionItems, kitProgress, _state: st };
 }
 
 export default createSupplies;

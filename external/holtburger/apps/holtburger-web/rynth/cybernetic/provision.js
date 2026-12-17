@@ -61,7 +61,7 @@ export function provision(c) {
   const h = bot.host;
   const requested = new Map(), assessed = new Map(), logged = new Set();
   let nextId = 0, lastAction, pending, receipt, kitHeld = false, reserving = false;
-  let zeroUntil = 0, zeroHeal, urgentSince, healedForReturn;
+  let zeroUntil = 0, zeroHeal, urgentSince, healedForReturn, parkedAt;
   const previousVital = {};
   const charges = new Map();
   c.supplyMessage = text => {
@@ -83,7 +83,8 @@ export function provision(c) {
     const supplies = bot.vt?.support?.supplies;
     if (!supplies?.setSessionItems) return;
     const { vitals } = c.stats;
-    const action = supplies.status().lastAction;
+    let status = supplies.status();
+    const action = status.lastAction;
     // A VTank use request is only an attempt. Record the two observed
     // changes separately. Regeneration or damage can coincide with a use.
     if (action !== lastAction && action?.kind === "use" && axes[action.type]) {
@@ -129,6 +130,10 @@ export function provision(c) {
           staminaBefore: pending.stamina, staminaAfter: previousVital[VITAL.STAMINA] } : {};
         emit("supply-outcome", { kind, wcid: old.wcid, reduced, delta, ...result,
           restored: matched ? receipt.amount : undefined, duration: c.now - at });
+        if (kit && matched && receipt.amount>0 && delta>0 && vitals[VITAL.HEALTH]?.max>0) {
+          supplies.kitProgress?.(use,100*Math.min(delta,receipt.amount)/vitals[VITAL.HEALTH].max);
+          if (status.parkedAxes?.includes("hp")) status=supplies.status();
+        }
         if (kit && matched && receipt.amount === 0 && pending.stamina <= 2) {
           zeroUntil=c.now+6000;
           if (remaining>0 && !use.retryAfterZero && previousVital[VITAL.STAMINA]===0)
@@ -141,6 +146,12 @@ export function provision(c) {
     const held = new Set();
     const dry = c.variant === "adaptive" && exhausted(c.stats);
     const hp = vitals[VITAL.HEALTH];
+    const parked = status.parkedAxes?.includes("hp") === true;
+    if (parked !== (parkedAt != null)) {
+      emit("health-hold",{parked,hp:hp?.current,max:hp?.max,kitUses:c.kitUses,
+        elapsedMs:parked ? undefined : c.now-parkedAt});
+      parkedAt=parked ? c.now : undefined;
+    }
     const autonomous = c.variant==="adaptive" && !!c.research && !c.expedition && memory.quests?.earlyExit;
     const urgent = autonomous && hp?.current>0 && hp.current<=.5*hp.max && !dry &&
       memory.recoveringSince==null && charges.size>0 && c.kitUses!==0;
