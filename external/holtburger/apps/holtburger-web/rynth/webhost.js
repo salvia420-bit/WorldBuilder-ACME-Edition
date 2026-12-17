@@ -631,6 +631,19 @@ function normalizeSpellRecord(r, id) {
   });
 }
 
+// The login snapshot can be replaced while the campaign loads its
+// atlas and encounter history. Observe it on the same SessionHandle,
+// transfer it once on attach and validate it on the first stat read.
+const loginSkills = new WeakMap();
+export function observeLoginSkills(session) {
+  const probe = new RynthWebHost(session, { noEventTap: true });
+  function read() {
+    if (probe.TryGetPlayerStats()) probe.TryGetSkillCredits();
+  }
+  loginSkills.set(session, probe);
+  return read;
+}
+
 export class RynthWebHost {
   constructor(sessionHandle, opts = {}) {
     if (!sessionHandle) throw new Error("RynthWebHost: sessionHandle required");
@@ -691,8 +704,10 @@ export class RynthWebHost {
     if (!sessionHandle) throw new Error("RynthWebHost.attach: sessionHandle required");
     if (this.s === sessionHandle) return this;
     this.s = sessionHandle;
-    this._creditSheet = null;
-    this._observedCredits = null;
+    const login = loginSkills.get(sessionHandle);
+    loginSkills.delete(sessionHandle);
+    this._creditSheet = login?._creditSheet ?? null;
+    this._observedCredits = login?._observedCredits ?? null;
     this._creditDebit = false;
     const m = {};
     const caps = new Set();

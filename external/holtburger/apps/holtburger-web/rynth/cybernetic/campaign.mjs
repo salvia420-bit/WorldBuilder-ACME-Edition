@@ -127,9 +127,17 @@ async function enter(page, login, config) {
     }
   }, config);
   await page.waitForFunction(() => window.__roster().length);
-  await page.evaluate(name => {
+  await page.evaluate(async name => {
     const list = window.__roster();
     if (list.length !== 1 || list[0].name !== name) throw new Error("Unexpected character on campaign account");
+    const { observeLoginSkills } = await import("/apps/holtburger-web/rynth/webhost.js");
+    const handle = window.__sessionHandle;
+    const read = observeLoginSkills(handle);
+    const until = performance.now() + 15000;
+    const id = setInterval(() => {
+      if (window.__rh || window.__sessionHandle !== handle || performance.now() > until) clearInterval(id);
+      else read();
+    }, 50);
     window.__sessionHandle.selectCharacter(list[0].id);
   }, config.name);
   for (let i = 0; i < 120; i++) {

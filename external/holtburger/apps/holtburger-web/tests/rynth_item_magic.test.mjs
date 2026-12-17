@@ -8,7 +8,26 @@ import {magicInventory,magicMarket,magicNeeds,magicOrder} from "../rynth/cyberne
 import {missingAura,weaponMagic} from "../rynth/cybernetic/weapon_magic.js";
 import {starterSkills} from "../rynth/cybernetic/character.js";
 import {computeSkillBudget} from "../plugins/character-creation.js";
-import {RynthWebHost} from "../rynth/webhost.js";
+import {RynthWebHost,observeLoginSkills} from "../rynth/webhost.js";
+
+test("campaign startup captures transient login credits once, only for a matching session and sheet",()=>{
+  for(const mode of ["same","relogin","level","training","present zero","twice"]) {
+    let snapshot=0,level=23,training=1,property;
+    const h={playerGuid:()=>21,objectIntProperty:()=>property,
+      get playerSkillCredits(){return snapshot;},
+      playerStats:()=>({levelInfo:[level],skills:[16,10,10,0,training,100,32,37,37,27,2,500]})};
+    const read=observeLoginSkills(h);
+    read();snapshot=7;read();snapshot=0;read();
+    if(mode==="level")level++;
+    if(mode==="training")training++;
+    if(mode==="present zero")property=0;
+    const opts={noEventTap:true};
+    if(mode==="twice")new RynthWebHost(h,opts);
+    const host=new RynthWebHost(mode==="relogin"?{...h}:h,opts);
+    host.TryGetPlayerStats();
+    assert.equal(host.TryGetSkillCredits(),mode==="same"?7:0,mode);
+  }
+});
 
 test("login credits survive an absent property only for the same live skill sheet",()=>{
   let guid=21, credits=10, snapshot=10, level=32, training=1;

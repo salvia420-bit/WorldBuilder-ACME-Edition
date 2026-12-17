@@ -33,12 +33,49 @@ export function healingKit(item) {
   return item.wcid === 628 || !!(item.wcid && /\b(healing|health) kit$/i.test(item.name));
 }
 
-// Sanamar reached 174% of carrying capacity with 34 slots still open.
+// Only the autonomous melee build can part with unused launchers.
+// A known equipped weapon, actual specialization and a witnessed pickup
+// are independent of the contents of the pack on the last login.
+export function meleeBuild(stats,items) {
+  return !!(stats?.level>=10 && stats.skills?.[44]?.training===3 &&
+    stats.skills[47]?.training<3 && items.some(i=>i.itemType===1 && i.equipMask===0x100000) &&
+    !items.some(i=>i.equipMask & 0x400000));
+}
+
+// A Heavy Crossbow or Arbalest alone can cost 1,920 burden units.
+// Check the exact template and ammo. Do not infer a weapon from the
+// missile category, which also covers some food containers.
+const launchers=new Map([
+  [311,["Heavy Crossbow",2,1920]], [30616,["Arbalest",2,1920]],
+  [312,["Light Crossbow",2,960]], [306,["Longbow",1,980]],
+  [334,["Nayin",1,980]], [363,["Yumi",1,980]], [30625,["War Bow",1,980]]
+]);
+function unusedLauncher(host,i,m) {
+  const spec=launchers.get(i.wcid);
+  if (!spec || i.name!==spec[0] || !i.guid || i.itemType!==256 || i.validLocations!==0x400000 ||
+      i.weaponSkill && i.weaponSkill!==47 || i.ammoType && i.ammoType!==spec[1] || !freeLoot(i,m)) return false;
+  const flags=host.TryGetObjectDescFlags?.(i.guid);
+  return Number.isInteger(flags) && !(flags & 0x11000000) &&
+    !host.TryGetObjectBoolProperty?.(i.guid,91) &&
+    ![33,37].some(id=>host.TryGetObjectStringProperty?.(i.guid,id));
+}
+
+// At 145% load ACE already applies a 0.55 multiplier to defense.
 // A buying trip can still prefer a healer when there is nothing to sell.
 export function tradeRoom(host, items, memory) {
   const room = host.TryGetPackRoom();
-  if (!room || !(host.TryGetBurden?.() >= 150) || !surplus(items, memory).length) return room;
-  return { ...room, heavy: true };
+  const burden=host.TryGetBurden?.();
+  const trim=memory?.meleeBuild && memory.quests?.earlyExit && burden>100;
+  if (!room || !(trim || burden>=150)) return room;
+  const weapons=trim ? items.filter(i=>unusedLauncher(host,i,memory))
+    .sort((a,b)=>launchers.get(b.wcid)[2]-launchers.get(a.wcid)[2] || a.value-b.value) : [];
+  if (!weapons.length && !surplus(items, memory).length) return room;
+  return { ...room, heavy:true, ...(weapons.length && {weapons}) };
+}
+
+export function keepLight(memory,burden) {
+  return memory.quests?.earlyExit && Number.isFinite(burden) &&
+    (memory.limitLoot ? burden>92 : burden>=98);
 }
 
 export function rememberStock(memory, { wcid, name }, rows) {
@@ -121,7 +158,7 @@ function stocking(m,items,key,uses,room,burden) {
       site.kitPaid>0 && site.kitPaid<=20 && site.quote?.kitCost===site.kitPaid &&
       !(m.shopAfter>now || m.cooldown?.[key]>now || m.burdenHold || m.assignment ||
         m.withdrawing || m.fatigue || m.danger?.until>now || m.noKits?.[key.split(":")[1]]?.at>=site.quote.at) &&
-      burden>0 && burden<149 && room?.freeItemSlots>=5 &&
+      burden>0 && burden<=98 && room?.freeItemSlots>=5 &&
       Number.isInteger(uses) && count(items,273)>=100+site.kitPaid)) return false;
   const held=items.filter(healingKit);
   return held.length===site.handyCount && held.length<kitTarget &&
@@ -148,6 +185,7 @@ export function stockRoom(m,items,key,uses,room,burden) {
 // A job title can suggest where to ask for terms. It never makes an
 // item sellable. Limit these leads to categories eligible for resale.
 const specialties = [
+  [/\b(?:bowyer|fletcher)\b/i, 256],
   [/\b(?:jewell?er|gem seller)\b/i, 8], [/\btailor\b/i, 4],
   [/\barmou?rer\b/i, 2], [/\bweaponsmith\b/i, 1],
 ];
@@ -349,6 +387,7 @@ function sparesForSpace(items, memory, room) {
   const full = room.heavy || room.freeItemSlots < 10;
   if (!full && room.main.free > 1) return [];
   const spares = surplus(items, memory);
+  if (room.heavy && room.weapons?.length) spares.unshift(...room.weapons);
   // A side-pack sale cannot free a main slot for a new purchase.
   if (room.main.free > 1) return spares;
   const main = spares.filter(i => !i.containerId);
@@ -369,6 +408,8 @@ export function shopOrder(host, guid, items, memory, report, key, uses, reserve=
     if (offer) spares.push(offer);
   }
   const eligible = profile?.vendorGuid === guid ? spares.filter(i =>
+    (!launchers.has(i.wcid) || Number.isFinite(v.buyMultiplier) && v.buyMultiplier>0 &&
+      Number.isInteger(profile.buyAcceptCategories) && (profile.buyAcceptCategories & i.itemType)) &&
     vendorAcceptability(profile, i) === VENDOR_ACCEPT.OK && vendorSaleCredit(i, v) > 0) : null;
   const kit = v.items.filter(healingKit).filter(i => i.itemGuid && i.stackSize === 1)
     .sort((a, b) => vendorLineCost(a, v, 1) - vendorLineCost(b, v, 1))[0];

@@ -3059,7 +3059,7 @@ test("stocking up to twelve Handy kits requires consecutive receipts, space and 
   const coins={wcid:273,stackSize:117};
   const items=[{...kit,guid:8},{...kit,guid:9},coins];
   const stock={...kit,itemGuid:5,value:17};
-  const c={memory,items,room,burden:137,pose:{...vendor,x:89.3,y:80.73},live:[vendor],atlas:[],
+  const c={memory,items,room,burden:98,pose:{...vendor,x:89.3,y:80.73},live:[vendor],atlas:[],
     stats:{...stats,level:22,vitals:{1:{current:95,max:95},3:{current:110,max:150}}},
     adaptive:true,autonomous:true,kitUses:40};
   const host={TryGetVendorState:vendorGuid=>({vendorGuid,items:[stock],sellMultiplier:1}),
@@ -3082,14 +3082,14 @@ test("stocking up to twelve Handy kits requires consecutive receipts, space and 
   assert.equal(order(40,false),null);
   for(const change of [{live:[],atlas:[vendor]},{live:[{...vendor,guid:undefined}]},
       {pose:{...c.pose,x:92}},{autonomous:false},{kitUses:undefined},{kitUses:41},{kitUses:1},
-      {room:{...room,main:{free:2}}},{room:{...room,freeItemSlots:4}},{burden:149},{burden:undefined}])
+      {room:{...room,main:{free:2}}},{room:{...room,freeItemSlots:4}},{burden:99},{burden:149},{burden:undefined}])
     assert.equal(offer(change),undefined);
   for(const change of [{level:9},{burdenHold:true},{assignment:{}},
       {danger:{until:4000}},{shopAfter:3100},{elapsed:31200},{cooldown:{[key]:4000}}])
     assert.equal(reserveKit({...memory,...change},items,key,40,room,c.burden),false);
   c.burden=153;
   assert.equal(order(),null);
-  c.burden=137;stock.value=18;
+  c.burden=98;stock.value=18;
   assert.equal(order(),null);
   stock.value=17;coins.stackSize=116;
   assert.equal(order(),null);

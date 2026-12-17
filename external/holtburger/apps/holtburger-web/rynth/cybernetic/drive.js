@@ -9,7 +9,7 @@ import { portalSpaceActive } from "../portal_gate.js";
 import { distance, distanceToGoal, goals, shortScout, tile, route, hallBypass, sidestep, indoorSidestep, advancement, sealedFloor, stranded } from "./planner.js";
 import { record, progress } from "./memory.js";
 import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, reserveKit, reserveSlots,
-  roomForKit, shopOrder, stockRoom, surplus, tradeRoom } from "./economy.js";
+  keepLight, meleeBuild, roomForKit, shopOrder, stockRoom, surplus, tradeRoom } from "./economy.js";
 import { transactions } from "./actions.js";
 import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
 import { trace } from "./trail.js";
@@ -449,9 +449,9 @@ export function drive(c) {
     // Leave room for travel before reaching the hard load limit. This
     // includes travel to buy the first replacement kit. Sales, training
     // and dungeon departures remain available.
-    const light = !!(c.health?.load && m.quests.earlyExit && (
-      items.some(healingKit) && burden >= (m.limitLoot ? 120 : 135) ||
-      study && protectSupplyRoom(c,pose,items,burden)));
+    const light = study ? !!(protectSupplyRoom(c,pose,items,burden) || keepLight(m,burden)) :
+      !!(c.health?.load && m.quests.earlyExit && items.some(healingKit) &&
+        burden >= (m.limitLoot ? 120 : 135));
     if (light !== !!m.limitLoot) {
       m.limitLoot = light;
       emit("loot-limit", { burden, active:light });
@@ -526,6 +526,8 @@ export function drive(c) {
     }
     const previous = items;
     items = h.TryGetPlayerInventory();
+    if (study && m.quests.earlyExit) m.meleeBuild=meleeBuild(c.stats,items);
+    else if (m.meleeBuild) delete m.meleeBuild;
     const hp = c.stats?.vitals?.[1];
     fitness?.observe();
     if (study && c.research.itemMagic) {
