@@ -6,6 +6,7 @@ import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
 import {tradeRoom,shopOrder,needsShop,observeMarket} from "../rynth/cybernetic/economy.js";
 import {goals} from "../rynth/cybernetic/planner.js";
+import {townCounters} from "../rynth/cybernetic/resupply.js";
 
 const trade=townGuide(JSON.parse(readFileSync(new URL("../data/spells-catalog.json",import.meta.url))).spells);
 const key="shop:718:1234";
@@ -77,6 +78,47 @@ test("one partially used kit travels until empty, a nearby town replenishes up t
   assert.equal(m.markets[key].kitPaid,17);
   c.kitUses=221;
   assert.equal(order(),null);
+});
+
+test("town visits follow the outstanding goods across categories and honor live refusals",()=>{
+  const {c,items,m,add,room,stats}=healer();
+  c.variant="adaptive";
+  c.bot.combat={underAttack:()=>false};
+  const pose={objCellId:0x12340001,x:8,y:8,z:5};
+  const jeweler={...pose,x:60,wcid:9423,kind:"vendor",name:"Novedion the Gem Seller",via:"placed"};
+  const keeper={...jeweler,x:145,wcid:718,name:"Shopkeeper Renald",objCellId:0x12340123};
+  const remote={...keeper,x:290,wcid:12308,name:"Pawn Shopkeep"};
+  c.research.townBuyers=[jeweler,keeper,remote];
+  const visit=(live=[])=>townCounters(c,pose,items,live);
+  for(let i=0;i<3;i++) add(303,"Hand Axe",1,{validLocations:0x100000,skill:45});
+  for(let i=0;i<5;i++) add(2414,"Azurite",2048);
+  const counters=visit();
+  assert.equal(counters.size,2);
+  const choices=goals({pose,items,memory:m,live:[],stats,atlas:[jeweler,keeper],adaptive:true,autonomous:true,
+    kitUses:1,room:room(),burden:77,counters});
+  assert.deepEqual(choices.filter(g=>g.errand==="sell" && g.restock).map(g=>g.wcid),[9423,718]);
+  items.splice(-5);
+  const next=visit();
+  assert.equal(next.size,1);
+  const [key]=next.keys();
+  assert.equal(next.get(key).p,keeper);
+  m.markets[key]={blocked:0,quote:{at:c.now,terms:{buyAcceptCategories:2048,buyMultiplier:.9}}};
+  assert.equal(visit(),undefined);
+  m.markets[key].quote.terms.buyAcceptCategories=1;
+  assert.equal(visit().size,1);
+  assert.equal(visit([{...pose,kind:"creature"}]),undefined);
+  m.cooldown[key]=c.now+1;
+  assert.equal(visit(),undefined);
+  delete m.cooldown[key];
+  m.markets[key].refused=Object.fromEntries(room().goods.map(i=>[i.guid,c.now+1000]));
+  assert.equal(visit(),undefined);
+  delete m.markets[key].refused;
+  m.markets={first:{blocked:1,failedAt:c.now},second:{blocked:1,failedAt:c.now}};
+  assert.equal(visit(),undefined);
+  keeper.x=9;
+  assert.equal(visit().size,1);
+  m.assignment={};
+  assert.equal(visit(),undefined);
 });
 
 test("kit purchases respect main and reagent slots, price, finite stock and unbuffed burden",()=>{

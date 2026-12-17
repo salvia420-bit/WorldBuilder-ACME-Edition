@@ -2,13 +2,64 @@
 // beside the next source of supplies. Inspect one accessible corpse
 // after a kill. Eligibility, ownership and pickup stay in the VT loop.
 import { isEnvCellId, worldXY } from "../nav_frame.js";
-import { count, healer, healingKit, lowKit, outOfKits, reserveSlots, kitLimit, marketRoute, retrySupplier, surplus } from "./economy.js";
+import { count, healer, healingKit, lowKit, outOfKits, reserveSlots, kitLimit, kitTarget, marketRoute, retrySupplier, surplus, tradeRoom } from "./economy.js";
+import { likelySales } from "./town_trade.js";
 import { staminaFraction } from "./provision.js";
 import { approachHazards, crossesHazard, encounterReview, hazardDistance } from "./prospect.js";
 import { distance } from "./trail.js";
 import { tile } from "./planner.js";
 import { magicMarket, magicNeeds } from "./magic_shop.js";
 import { staminaMarket, staminaNeeds } from "./stamina.js";
+
+// Reassess the remaining inventory after each transaction. A successful
+// gem sale need not end the visit while a shopkeeper still buys weapons.
+// Bound unsuccessful approaches so a closed counter cannot starve hunts.
+export function townCounters(c,pose,items,live) {
+  const {memory:m,now,bot,stats,research:r}=c;
+  const hp=stats.vitals[1];
+  if (!(r?.trade && m.meleeBuild && m.quests.earlyExit && !m.assignment && !m.withdrawing &&
+      !m.fatigue && !m.pending && !m.burdenHold && !m.dungeons?.open && !m.prospects?.open &&
+      !(m.danger?.until>now || m.shopAfter>now || m.exploreUntil>now) && m.recoveringSince==null &&
+      !isEnvCellId(pose.objCellId) && hp.current>=.75*hp.max && staminaFraction(stats)>=.45 &&
+      !bot.combat.locked && bot.combat.underAttack?.()===false && Array.isArray(live) &&
+      !live.some(p=>p.kind==="creature" && !(distance(pose,p)>18)))) return;
+  const sites=Object.values(m.markets || {});
+  const failed=sites.filter(s=>s.blocked>0 && s.failedAt<=now && now-s.failedAt<180000).length;
+  const places=new Map();
+  for (const p of [...live,...(r.townBuyers || []),...(r.magicVendors || []),...(r.provisionVendors || [])]) {
+    if (p.kind!=="vendor" || !p.wcid || !p.name || !(p.guid || p.via==="placed")) continue;
+    const metres=distance(pose,p);
+    if (!(metres<=(failed>=2 ? 5:270))) continue;
+    const key="shop:"+p.wcid+":"+tile(p),site=m.markets?.[key];
+    if (places.has(key) || m.cooldown[key]>now || metres>5 &&
+        (site?.blocked>=2 && now-site.failedAt<1800000 || site?.blocked && now-site.failedAt<180000)) continue;
+    places.set(key,{p,key,metres,site});
+  }
+  if (!places.size) return;
+  const room=tradeRoom(bot.host,items,m,r.trade);
+  if (!(room?.goods && room.main.free>=1 && room.freeItemSlots>=1)) return;
+  const coins=count(items,273),held=items.filter(healingKit).length,burden=bot.host.TryGetBurden?.();
+  const magic=c.magic && magicNeeds(c,items,room),bottles=staminaNeeds(c,items,room);
+  const recent=sites.some(s=>s.sold<=now && now-s.sold<120000);
+  const stops=new Map();
+  for (const {p,key,metres,site} of places.values()) {
+    const {n,known}=likelySales(p,site,room.goods,now);
+    const supply=staminaMarket(m,bottles,p,key,metres);
+    const spell=magicMarket(m,magic,p,key,metres);
+    const kits=held<kitTarget && (metres<=90 || !held && metres<=180) &&
+      room.main.free>=3 && room.freeItemSlots>(m.auraAt==null ? 8:4) && coins>=120 && burden>0 && burden<=96 &&
+      (site?.quote?.kitCost>0 && site.quote.kitCost<=20 && site.quote.at<=now && now-site.quote.at<21600000 ||
+        healer(p) && !(m.noKits?.[p.wcid]?.at>=now-3600000) && !site?.quote);
+    const sale=n>0 && (n>=3 || known || recent || burden>=95 || metres<=60);
+    if (!(sale || spell || supply || kits)) continue;
+    const score=Math.max(sale ? 150+Math.min(22,n)+(known ? 8:0)+(burden>=95 ? 14:0):0,
+      supply ? 169:0,spell ? m.auraAt==null ? 176:158:0,kits ? !held ? 199:146:0);
+    stops.set(key,{p,priority:score+(metres<=5 ? 70:0),buyer:sale ? known ? "quote":"title":undefined,
+      provisionShop:!!supply,magicShop:!!spell,restock:true,
+      errand:sale ? "sell" : supply ? "stamina" : spell ? "magic" : "kits"});
+  }
+  if (stops.size) return stops;
+}
 
 // The Yaraq scrivener supplied three spells. The next trip started
 // only 77 m from an archmage carrying all their ingredients. Give the

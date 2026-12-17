@@ -418,7 +418,7 @@ export function shoppingDelay(memory) {
 }
 
 export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive, room, academy, exitRefs, facts, nearbyRangeM, visited, autonomous,
-  seekXp = false, limitTravel = false, yields = null, kitUses, burden, magicNeeds, bottles, food, outgrown = false }) {
+  seekXp = false, limitTravel = false, yields = null, kitUses, burden, magicNeeds, bottles, food, counters, outgrown = false }) {
   const result = [];
   const q = memory.quests;
   const indoor = isEnvCellId(pose.objCellId);
@@ -553,6 +553,13 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
         hp?.max>0 && hp.current>=.65*hp.max && stamina?.max>0 &&
         stamina.current>=.3*stamina.max && !items.some(healingKit)) {
       add(p,"shop",184,10,{restock:true,supplier:true});
+      locations.add(id);
+      continue;
+    }
+    const counter=autonomous && !indoor && p.kind==="vendor" && counters?.get("shop:"+id);
+    if (counter && counter.p.name===p.name) {
+      const {p:place,priority,...details}=counter;
+      add(p,"shop",priority,15,{...details,skipCounter:memory.counterAfter?.[p.wcid]>memory.elapsed});
       locations.add(id);
       continue;
     }

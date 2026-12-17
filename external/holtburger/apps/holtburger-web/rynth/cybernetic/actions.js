@@ -403,7 +403,10 @@ export function transactions(c) {
           m.returnPoint.rescuedAt=p.at;
         if (m.magicLink && !sameLanding(m.magicLink,pose)) delete m.magicLink;
       } else m.magicReturnAt=c.now;
-      m.shopAfter = c.now + (p.supplier || p.buyer ? 0 : 120000);
+      // A rescued hunter may already be back beside a merchant. A
+      // two-minute delay was enough to walk straight out of town.
+      const trade=c.research?.trade && m.meleeBuild && m.quests?.earlyExit && !p.network;
+      m.shopAfter = c.now + (p.supplier || p.buyer || trade ? 0 : 120000);
       if (p.buyer) {
         m.saleAfter=c.now+3600000;
         m.saleVisit={key:p.buyer,until:c.now+120000};

@@ -15,7 +15,7 @@ import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, 
 import { trace } from "./trail.js";
 import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
-import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, shopArrival, protectSupplyRoom, returningStall, stallHeading } from "./resupply.js";
+import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, shopArrival, protectSupplyRoom, returningStall, stallHeading, townCounters } from "./resupply.js";
 import { outfit, loreOrder } from "./outfit.js";
 import { expedition, isProof } from "./expedition.js";
 import { fieldGoals, supplyKey, trinket } from "./fieldwork.js";
@@ -815,7 +815,7 @@ export function drive(c) {
     return blocked;
   }
 
-  function choose(pose) {
+  function choose(pose,counters) {
     const graph = observed(buildings.get(region)?.graph);
     const experiment = c.experiment;
     const gap = c.now - (m.metrics.lastXpMs || 0);
@@ -838,11 +838,12 @@ export function drive(c) {
     const provisions=bottles || food ? (c.research.provisionVendors || []).filter(p=>distance(pose,p)<=(bottles ? 450:360)) : [];
     const retry=study && !study.active && !dungeon?.active && !lab.onMission &&
       !withdrawing && !conserving && returningStall(c,pose,live,items);
-    const atlas=[...surveySuppliers(pose), ...recent, ...magicians, ...provisions, ...(c.atlas ?? []), ...(lab?.grounds(pose) || [])];
+    const leads=counters ? Array.from(counters.values(),s=>s.p):[];
+    const atlas=[...leads,...surveySuppliers(pose), ...recent, ...magicians, ...provisions, ...(c.atlas ?? []), ...(lab?.grounds(pose) || [])];
     const inputs = { pose, graph, live, items, stats: c.stats, memory: m, adaptive, autonomous: !!lab && !trip,
       nearbyRangeM: h.nearbyRangeM, kitUses:c.kitUses, burden:h.TryGetBurden?.(),
       outgrown:!!study && passingThrough(c,pose),
-      facts: c.facts, academy: c.academy, exitRefs: c.exitRefs, room, magicNeeds:magic, bottles, food,
+      facts: c.facts, academy: c.academy, exitRefs: c.exitRefs, room, magicNeeds:magic, bottles, food,counters,
       atlas: retry ? [...(retry.direct ? [retry.stall]:[]),
         ...atlas.filter(p=>p.wcid!==retry.stall.wcid || tile(p)!==tile(retry.stall))] : atlas };
     // Use the same random heading for both lists. Only the actual
@@ -909,7 +910,7 @@ export function drive(c) {
       m.objective = { key: g.key, name: g.name, kind: g.kind, objCellId: g.objCellId };
       if (g.test && !dungeon?.travelling) lab?.begin(g, options.filter(o => o.test), pose);
       emit("decision", { ...m.objective, score: g.score, distance: g.distance, counter: c.goal.counter?.counter,
-        reserveKit:g.reserveKit,
+        reserveKit:g.reserveKit,errand:g.errand,
         stallApproach:g.stallApproach, paidRetry:g.paidRetry,
         retreat: withdrawing || undefined,
         conserve: conserving || undefined,
@@ -1561,6 +1562,16 @@ export function drive(c) {
           return tx.issue(operation);
         }
         if (enchant?.tick(pose,live,items)) return;
+        // Recheck all local offers before the next hunt can claim the
+        // route. The usual terrain, door and safety planner still runs.
+        if (!transfer?.focus() && !m.roaming?.departing) {
+          const counters=townCounters(c,pose,items,live);
+          if (counters) {
+            choose(pose,counters);
+            if (c.goal) return follow(pose);
+            return;
+          }
+        }
       }
       const order = !dungeon?.focus() && clothes?.order(items);
       if (order) {

@@ -127,3 +127,27 @@ export function accepts(terms,i) {
     Number.isFinite(terms.buyMultiplier) && terms.buyMultiplier>0 &&
     vendorAcceptability(terms,i)===VENDOR_ACCEPT.OK && vendorSaleCredit(i,terms)>0;
 }
+
+// ACE property 74 on the local vendor templates. Names are leads for
+// an initial visit only. A personal quote supersedes the template and
+// checkout still requires the vendor's live profile for every item.
+function likelyMask(p) {
+  if (p.wcid===12308 && p.name==="Pawn Shopkeep") return 0x602cffaf;
+  if (/\bshopkeep(?:er)?\b/i.test(p.name)) return 0x480467a7;
+  if (/\b(?:gem seller|jewell?er)\b/i.test(p.name)) return 0x808;
+  if (/\barchmage\b/i.test(p.name)) return 0xcb000;
+  if (/\bblacksmith\b/i.test(p.name)) return 0x40040787;
+  if (/\barmorer\b/i.test(p.name)) return 0x40040707;
+  if (/\bhealer\b/i.test(p.name)) return 0x40080;
+  return 0;
+}
+
+export function likelySales(p,site,goods,now) {
+  const quote=site?.quote;
+  const terms=quote?.at<=now && now-quote.at<21600000 && quote.terms;
+  const known=Number.isInteger(terms?.buyAcceptCategories) && Number.isFinite(terms.buyMultiplier);
+  const mask=known ? 0:likelyMask(p);
+  const offered=goods.filter(i=>!(site?.refused?.[i.guid]>now) &&
+    (known ? accepts(terms,i) : !!(mask&i.itemType)));
+  return {n:offered.length,known};
+}

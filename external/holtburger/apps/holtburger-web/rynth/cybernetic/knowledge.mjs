@@ -388,6 +388,11 @@ export function worldModel(db, observations = []) {
     FROM placement JOIN entity USING(wcid) WHERE kind='vendor' AND via='placed'
     AND (cell & 65535)<=64 AND (name LIKE '%Gem Seller%' OR name LIKE '%Jeweler%' OR name LIKE '%Jeweller%')
     AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
+  const townBuyers=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
+    FROM placement JOIN entity USING(wcid) WHERE kind='vendor' AND via='placed'
+    AND (name LIKE '%Shopkeep%' OR name LIKE '%Jeweler%' OR name LIKE '%Jeweller%' OR
+         name LIKE '%Gem Seller%' OR name LIKE '%Blacksmith%' OR name LIKE '%Armorer%')
+    AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
   dungeons.network=networkGuide(db,claims,conflicts,undefined,observations);
   const exits=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
     FROM placement JOIN entity USING(wcid) WHERE kind='portal' AND via='placed'
@@ -417,7 +422,7 @@ export function worldModel(db, observations = []) {
       indoorGroups,indoorPairs:indoorPairs(db),
       trophies:trophyGuide(db,dungeons.sites,dungeons.network),
       stones,magicVendors,outdoorBuyers,itemMagic:itemMagicGuide(claims,dat.ladders,dat),
-      trade:townGuide(dat.spells),
+      trade:townGuide(dat.spells),townBuyers,
       lifeMagic:lifeMagicGuide(claims,dat),
       provisionVendors,stamina:staminaGuide(claims),rations:rationGuide(claims,dat.xp,dat.skills),
       creatureLevels:Object.fromEntries(creatures.map(p => [p.wcid,p.level])),
