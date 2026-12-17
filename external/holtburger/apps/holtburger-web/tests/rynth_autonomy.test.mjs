@@ -27,7 +27,7 @@ import { worldX, worldY } from "../rynth/nav_frame.js";
 import { supportsAutonomy } from "../rynth/cybernetic/store.mjs";
 import { fieldRest, fieldWithdrawal, fieldFatigue, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { choosePosture, postureStudy } from "../rynth/cybernetic/posture.js";
-import { evidence, replayProspects, restorePrey, reconsiderInterrupted, destination, fieldStudy, challengePlan, encounterReview, productiveGroup, observeGrounds, pursuingPeer, preferredPeer, travelRange } from "../rynth/cybernetic/prospect.js";
+import { evidence, replayProspects, restorePrey, reconsiderInterrupted, destination, fieldStudy, challengePlan, encounterReview, productiveGroup, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, travelRange } from "../rynth/cybernetic/prospect.js";
 
 const pose = { objCellId: 0xabcd0001, x: 6, y: 12, z: 4 };
 const stats = { level: 5, vitals: { 1: { current: 50, max: 50 } }, skills: {}, attributes: {} };
@@ -879,6 +879,35 @@ test("a moving creature leaves only one first sighting, even across multiple til
   assert.equal(pick(),undefined);
   m.elapsed+=600001;
   assert.equal(pick(),undefined);
+});
+
+test("a scout distinguishes initial and later contacts without journaling actor IDs or old positions",()=>{
+  const {c,memory:m}=fixture();
+  c.stats={level:17};
+  c.research.creatureLevels={11:20,236:15,6:8};
+  const a={...pose,kind:"creature",guid:718,wcid:11,x:48};
+  const b={...a,guid:719,wcid:236,x:61};
+  const weak={...a,guid:720,wcid:6,x:56};
+  const high={...a,guid:721,z:pose.z+5};
+  const far={...a,guid:722,x:88};
+  const vendor={...a,guid:723,kind:"vendor"};
+  const inside={...a,guid:724,objCellId:0xabcd0100};
+  assert.equal(scoutContacts(c,pose,[a]),undefined);
+  c.goal={kind:"scout",start:c.now};
+  const watch=scoutContacts(c,pose,[a,a,weak,far,high,inside,vendor]);
+  m.elapsed+=4100;
+  const live=[a,b,b,far,high,inside,vendor];
+  watch.scan({...pose,x:28},live);
+  m.elapsed+=2900;
+  a.x=47;
+  watch.scan({...pose,x:43},live);
+  assert.deepEqual(watch.lock(a,live),{firstMs:0,noticeMs:7000,firstMetres:42,atStart:2,nearby:2,peers:2});
+  assert.deepEqual(watch.lock(b,live),{firstMs:4100,noticeMs:2900,firstMetres:33,atStart:undefined,nearby:2,peers:2});
+  assert.equal(watch.lock({...b,wcid:11},live),undefined);
+  c.goal={kind:"scout",start:c.now};
+  assert.equal(watch.lock(a,live),undefined);
+  assert.equal(scoutContacts(c,pose,[b]).lock(b,[b]).noticeMs,0);
+  assert.equal(c.fieldSightings,undefined);
 });
 
 test("a peer-rich neighbourhood beats a closer outlier, with separate evidence from real encounters", () => {

@@ -32,7 +32,7 @@ import { abandonOnWithdrawal, blockedScout, clearingDanger, fieldRange, fieldStr
   retreatOptions, roamOptions, newThreat, saferHeading, turnScout, tryHop, stalledWalk, stalledContact, recoveryContact,
   elevatedExit, elevatedStall } from "./roaming.js";
 import { fieldRoutes } from "./terrain.js";
-import { fieldStudy, observeGrounds, pursuingPeer, preferredPeer, passingThrough, travelRange, sharedQuarry } from "./prospect.js";
+import { fieldStudy, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, passingThrough, travelRange, sharedQuarry } from "./prospect.js";
 import { origin, prioritize } from "./learning.js";
 import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller, interiorReserve, blockedEscape } from "./recovery.js";
 
@@ -84,7 +84,7 @@ export function drive(c) {
   const release = study && fieldRelease(c);
   const trapped = lab && !trip && h.RecallToLifestone && trappedTraveller(c);
   const interior=trapped && interiorReserve(c);
-  let rescue, magicState, nextMagic=0;
+  let rescue, magicState, contacts, nextMagic=0;
   const escaping=()=>rescue?.interior || rescue?.released;
   let conserving = false;
   const search = adaptive && !trip ? supplySearch(c) : null;
@@ -544,6 +544,7 @@ export function drive(c) {
     }
     release?.(pose,free,live,outdoor && !free,kitless);
     if (study && m.quests.earlyExit) observeGrounds(c,live);
+    contacts?.scan(pose,live);
     search?.(pose, hp, items, live);
     if (passageAttempt) {
       const duration = c.now - passageAttempt.at;
@@ -568,6 +569,7 @@ export function drive(c) {
           metres: distance(pose, target), goal: c.goal?.kind, departing: !!m.roaming?.departing,
           wcid:target.wcid, level:c.research?.creatureLevels?.[target.wcid], playerLevel:c.stats?.level,
           attacking:combat.underAttack?.(),
+          scout:contacts?.lock(target,live),
           journey:m.prospects?.open?.target, selected:c.goal?.guid===target.guid, stamina:c.stats?.vitals[3]?.current,
           withdrawing: withdrawing || undefined,
         });
@@ -790,6 +792,7 @@ export function drive(c) {
       if (g.stallApproach && g.stallApproach===m.resupply?.key) m.resupply.walkAt ??= c.now;
       if (g.kind !== "scout") m.exploreUntil = 0;
       c.goal = { ...g, start: c.now, initialXp: m.lastXp, initialKills: m.metrics.kills, attempts: 0 };
+      contacts=survey ? scoutContacts(c,pose,live) : undefined;
       if (passing !== turned && g === turned[0]) c.goal.turned = true;
       if (withdrawing) c.goal.retreat = true;
       if (conserving) c.goal.conserve = true;

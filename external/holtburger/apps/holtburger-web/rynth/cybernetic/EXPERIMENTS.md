@@ -1827,3 +1827,20 @@ and paid leads. Replacing a sparse or unsupported distant sighting
 must save 20% including both walking legs and transfer allowance.
 An attempt changes the transfer clocks and consumes the opportunity.
 This supplies no extra recall or retry.
+
+### First sighting during an outdoor walk
+
+At 10:54:56 UTC a level 17 pilot began a 48 m scout to leave a
+loop. The first lock at 10:55:04 was a level 20 Male Tusker,
+3.6 m away. A level 15 Female Tusker followed. The pilot died at
+10:55:25. Habitat history cannot tell us whether either creature
+was visible at the start. A chased creature can also appear in
+several remembered tiles. Do not reconstruct a live crowd from them.
+
+On a new scout, keep the first position and time of each of up to
+256 distinct outdoor actors until the goal changes. On a live
+lock, report the elapsed time to first observation, distance then,
+time before lock and count within 26 m and four metres elevation.
+Include the target in the count and record the initial group only
+when the target was present then. Keep IDs and positions out of
+this summary. This observation alone changes no routing decisions.

@@ -44,6 +44,47 @@ export function observeGrounds(c,live) {
   }
 }
 
+// A habitat can be known for hours without a creature being visible
+// when a walk began. Keep one first observation per actor on this
+// scout only. Never export actor IDs or count a contact as a win.
+export function scoutContacts(c,pose,live) {
+  const goal=c.goal;
+  if (goal?.kind!=="scout" || !outside(pose)) return;
+  const first=new Map();
+  function scan(here,rows) {
+    if (goal!==c.goal || !outside(here) || !(goal.start<=c.now)) return;
+    for (const p of rows) {
+      if (!p.guid || !p.wcid || p.kind!=="creature" || !outside(p) ||
+          first.get(p.guid)?.wcid===p.wcid || first.size>=256) continue;
+      const point=xy(p);
+      first.set(p.guid,{wcid:p.wcid,at:c.now,metres:Math.round(gap(xy(here),point)),point,z:p.z});
+    }
+  }
+  function lock(target,rows) {
+    const seen=first.get(target.guid);
+    if (goal!==c.goal || !seen || seen.wcid!==target.wcid || !outside(target) || !(seen.at<=c.now)) return;
+    const nearby=new Set(), levels=c.research?.creatureLevels;
+    let peers=0;
+    for (const p of rows) {
+      if (!p.guid || p.kind!=="creature" || !outside(p) || nearby.has(p.guid) ||
+          !(Math.abs(p.z-target.z)<=4 && gap(xy(target),xy(p))<=26)) continue;
+      nearby.add(p.guid);
+      const level=levels?.[p.wcid];
+      if (level>=.8*c.stats.level && level<=1.2*c.stats.level) peers++;
+    }
+    let atStart;
+    if (seen.at===goal.start) {
+      atStart=0;
+      for (const p of first.values()) if (p.at===goal.start && Math.abs(p.z-seen.z)<=4 &&
+          gap(p.point,seen.point)<=26) atStart++;
+    }
+    return {firstMs:seen.at-goal.start,noticeMs:c.now-seen.at,firstMetres:seen.metres,
+      atStart,nearby:nearby.size,peers};
+  }
+  scan(pose,live);
+  return {scan,lock};
+}
+
 // Reaching the two-minute XP boundary on the way to a real peer
 // shouldn't cancel a walk after a single second. Keep the ordinary
 // path, damage and stall checks. Never extend an old atlas sighting.
