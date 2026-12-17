@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { drive } from "../rynth/cybernetic/drive.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
-import { fieldRelease } from "../rynth/cybernetic/recovery.js";
+import { fieldRelease, interiorReserve } from "../rynth/cybernetic/recovery.js";
 import { blockedScout, turnScout } from "../rynth/cybernetic/roaming.js";
 import { RynthLootLoop } from "../rynth/loot_loop.js";
 import { UnwedgeReflex } from "../rynth/unwedge.js";
@@ -139,4 +139,88 @@ test("nearby scout failures do not block a different outdoor floor",()=>{
   blockedScout(m,pose,goal,"blocked");
   assert.equal(turnScout(choices,m,pose)[0],other);
   assert.equal(turnScout(choices,m,{...pose,z:pose.z+4}),choices);
+});
+
+function yaraq() {
+  const r=setup("Progression"),{m,c,hp,bot,host}=r;
+  const room={...pose,objCellId:0x7f660100};
+  const foe={...room,x:51,guid:2147513321,kind:"creature",wcid:33804,name:"Small Fledgling Mukkir"};
+  const contract={subject:"Small Fledgling Mukkir Kill Task",contact:33805,count:15,target:foe.name};
+  const st=c.stats.vitals[3];
+  Object.assign(m,{level:27,rescueAfter:0,returnPoint:{...pose,at:0},assignment:{...contract,progress:2}});
+  Object.assign(c.research,{indoorGroups:{[0x7f66]:[{wcid:foe.wcid,name:foe.name,level:30,n:25}]},
+    contracts:[{subject:contract.subject,value:{...contract,quarry:[foe.wcid],minimum:20}}]});
+  c.stats.level=27;
+  Object.assign(hp,{current:120,max:143});
+  Object.assign(st,{current:161,max:206});
+  c.kitUses=12;
+  c.pack=()=>({kitUses:c.kitUses});
+  bot.combat.locked=0;
+  host.snap={pose:room,combatMode:1};
+  return {...r,room,foe,st,check:interiorReserve(c)};
+}
+
+test("the Yaraq walk-in arms at 85 HP, survives an intervening heal and yields only after unlock",()=>{
+  const {m,c,bot,room,foe,events,hp,st,check}=yaraq();
+  for (const [sec,life,endurance,uses,locked] of [
+    [32,120,161,12,0],[38,116,156,12,foe.guid],[44,124,125,11,foe.guid],
+    [49,85,108,11,2147513430],[51,134,93,10,2147513430],[57,129,80,10,2147513430],
+    [59,125,77,10,0]]) {
+    m.elapsed=(sec-32)*1000;
+    hp.current=life; st.current=endurance; c.kitUses=uses;
+    bot.combat.locked=locked;
+    const order=check(room,sec<59 ? [foe]:[]);
+    assert.equal(events.filter(e=>e.type==="interior-contact").length,1);
+    assert.equal(events.filter(e=>e.type==="interior-reserve").length,Number(sec>=49));
+    if (sec<59) assert.equal(order,undefined);
+    else assert.deepEqual(order,{interior:0x7f66,reason:"withdrawal",hp:125,stamina:77,kitUses:10});
+  }
+  const reserve=events.find(e=>e.type==="interior-reserve");
+  assert.equal(reserve.combat,true);
+  assert.equal(reserve.elapsedMs,17000);
+  assert.equal(events.at(-1).type,"interior-release");
+  assert.equal(events.at(-1).state,"RETREAT");
+  assert.equal(check(pose,[]),undefined);
+  assert.equal(check(room,[]),undefined);
+});
+
+test("an indoor reserve requires a matching guide, live resident and personal hunt or lock",()=>{
+  for (const change of [
+    ({c})=>delete c.research.indoorGroups,
+    ({room})=>room.objCellId=0x7f660005,
+    ({foe})=>foe.objCellId=0x7f660005,
+    ({foe})=>foe.objCellId=0x7f670100,
+    ({foe})=>foe.z+=5, ({foe})=>foe.x+=26, ({foe})=>foe.wcid++,
+    ({foe})=>foe.name+="s", ({m})=>delete m.assignment, ({m})=>m.assignment.contact++,
+    ({m})=>m.assignment.progress=15, ({m})=>m.recoveringSince=0,
+    ({m})=>m.dungeons={open:{phase:"inside"}}, ({c})=>c.stats.level=40]) {
+    const r=yaraq();
+    change(r);
+    r.st.current=67;
+    assert.equal(r.check(r.room,[r.foe]),undefined);
+    assert.deepEqual(r.events,[]);
+  }
+});
+
+test("an interior reserve respects a pending action, the rescue timer and a verified outdoor return",()=>{
+  for (const change of [
+    ({loot})=>loot.pendingItem=82, ({loot})=>loot.reservePickup={sent:true},
+    ({m})=>m.pending={kind:"give"}, ({m})=>m.rescueAfter=3000, ({m})=>m.cooldown.recall=3000,
+    ({m})=>delete m.returnPoint, ({m,room})=>m.returnPoint=room,
+    ({host})=>delete host.RecallToLifestone]) {
+    const r=yaraq();
+    r.st.current=67;
+    change(r);
+    assert.equal(r.check(r.room,[r.foe]),undefined);
+    assert.equal(r.events.at(-1).reason,"stamina");
+  }
+  const {c,m,room,foe,check}=yaraq();
+  delete m.assignment;
+  c.goal={kind:"hunt",wcid:foe.wcid};
+  c.kitUses=undefined;
+  assert.equal(check(room,[foe]),undefined);
+  c.kitUses=3;
+  assert.equal(check(room,[foe]).reason,"supplies");
+  m.elapsed=61000;
+  assert.equal(check(room,[foe]),undefined);
 });

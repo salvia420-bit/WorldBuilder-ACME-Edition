@@ -96,6 +96,22 @@ export function magicNeeds(c,items,room) {
   if (wanted.length) return {wanted,coins,reserve,empty:c.kitUses===0};
 }
 
+// The two apprentices have identical titles but disjoint spell tiers.
+// ACC towns-gharundim-20261104g-13 identifies the pair. The local ACE
+// vendor lists, sale multipliers and base values distinguish the sellers.
+// These estimates are for choosing a walk only. A live quote wins and
+// every transaction still checks the actual scroll, price and book.
+const scribes=[
+  ["Apprentice Scrivener of Item and War Magic",[20215,30009]],
+  ["Apprentice Scrivener of Item and War Magic",[20216,30010]],
+  ["Journeyman Scrivener of Item Magic",[20213,30029]],
+  ["Scrivener of Item Magic",[20214,30030,49599]],
+  ["Master Scrivener of Item Magic",[20211,30027]],
+  ["Grand Master Scrivener of Item Magic",[20212,30028]]
+];
+const scrollPrice=[0,50,250,1000,5000,10000,50000];
+const travelScroll=new Set([2903,20618,20620,1565,20621,20619]);
+
 export function magicMarket(m,needs,shop,key,metres) {
   const site=m.markets?.[key];
   // Retry a surveyed approach after a cooling-off period. A third
@@ -112,6 +128,15 @@ export function magicMarket(m,needs,shop,key,metres) {
     return;
   }
   const title=shop.name || "";
+  const tier=1+scribes.findIndex(([name,ids])=>name===title && ids.includes(shop.wcid));
+  if (tier) {
+    const budget=needs.coins-needs.reserve;
+    const learnable=needs.wanted.filter(r=>r.spell && scrollPrice[r.tier]<=budget &&
+      (travelScroll.has(r.wcid) ? tier===3 : tier===r.tier));
+    if (learnable.length) return 155+Math.max(...learnable.map(r=>r.tier));
+    if (needs.wanted.some(r=>r.wcid===foci) && (budget>=25000 || metres<=5)) return 128;
+    return;
+  }
   if (/scrivener.*item/i.test(title) && needs.wanted.some(r=>r.spell || r.wcid===foci)) {
     if (needs.wanted.some(r=>r.spell && r.tier<=2) && /apprentice/i.test(title)) return 156;
     if (needs.wanted.some(r=>r.spell && [3,4].includes(r.tier)) && /journeyman/i.test(title)) return 157;

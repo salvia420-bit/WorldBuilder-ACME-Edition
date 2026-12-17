@@ -283,6 +283,35 @@ test("small XP awards can fund a single practice rank without outranking health 
   assert.equal(magicRank(c),undefined);
 });
 
+test("the apprentice pair share a title but only one can fill each tier, and a recent live quote wins",()=>{
+  const {c,m,room,items,sheet,money}=market();
+  sheet();
+  money.stackSize=8500;
+  const needs=magicNeeds(c,items,room);
+  const pair="Apprentice Scrivener of Item and War Magic";
+  const choose=(wcid,name=pair,list=needs,range=432)=>magicMarket(m,list,
+    {wcid,name,kind:"vendor",via:"placed"},"shop:"+wcid+":test",range);
+  assert.ok(choose(20215));
+  assert.ok(choose(30009));
+  assert.equal(choose(20216),undefined);
+  assert.equal(choose(30010),undefined);
+  const journeyman="Journeyman Scrivener of Item Magic";
+  assert.equal(choose(20213,journeyman),undefined);
+  assert.equal(choose(20214,"Scrivener of Item Magic"),undefined);
+  const tie={...needs,wanted:[{wcid:1565,spell:47,tier:4}]};
+  assert.ok(choose(20213,journeyman,tie));
+  assert.equal(choose(20214,"Scrivener of Item Magic",tie),undefined);
+  assert.equal(choose(20213,journeyman,{...tie,coins:5049}),undefined);
+  const focus={...needs,wanted:[{wcid:15269}],coins:25049};
+  assert.equal(choose(20213,journeyman,focus),undefined);
+  assert.ok(choose(20213,journeyman,focus,4));
+  assert.ok(choose(20213,journeyman,{...focus,coins:25050}));
+  m.magicStock={"shop:20215:test":{at:m.elapsed,lines:[]},
+    "shop:20216:test":{at:m.elapsed,lines:[{wcid:1880,price:50}]}};
+  assert.equal(choose(20215),undefined);
+  assert.equal(choose(20216),168);
+});
+
 test("weakly supplied characters avoid distant magic errands and retry a surveyed shop only after its delay",()=>{
   const {c,items,m,room,sheet,key}=market();
   const vendor={kind:"vendor",name:"Apprentice Scrivener of Item and War Magic",via:"placed"};

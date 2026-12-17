@@ -34,6 +34,8 @@ _COUNT_ONLY = """
     field-hop-end retreat-stall repeated-pull journey-rest journey-resume journey-defer-shop
     loot-limit load-hold kit-exhausted kit-reserve rest-probe magic-fallback magic-cancel
     approach-step supply-return portal-reposition fixture-detour field-release field-rescue
+    field-detour journey-detour field-divert continue-errand journey-contract
+    interior-contact interior-reserve interior-release
 """.split()
 _EVENTS = set(_COUNT_ONLY + """
     session disconnect arrival death respawn sample activity xp combat-yield field-lock habitat
@@ -399,7 +401,13 @@ def _detail(kind, e):
     if kind == "trophy-result":
         return _select(e, "listedXp xp elapsed", "confirmed submitted consumed")
     if kind == "field-rescue":
-        return _select(e, "stalledMs damage hp stamina lost")
+        return _select(e, "stalledMs damage hp stamina lost kitUses", reason=_REASONS+" health")
+    if kind in ("interior-contact", "interior-reserve"):
+        return _select(e, "residents level hp stamina kitUses elapsedMs", "combat", reason=_REASONS+" health")
+    if kind in ("field-detour", "journey-detour"):
+        return _select(e, "seen before after remaining added")
+    if kind == "journey-contract":
+        return _select(e, "target remaining quota")
     if kind == "field-release":
         return _select(e, "elapsedMs damage hp", state="OPEN RETREAT") or None
     if kind in ("journey-arrival", "journey-rest", "journey-resume"):
@@ -600,7 +608,7 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
             # level belongs to the adventurer and creatureLevel to the target.
             fact = _creature(levels, key, e.get("level" if kind == "field-lock" else "creatureLevel"))
             if now and kind == "field-lock":
-                state["latestLock"] = {"ageSec": age, **fact, **_select(e, "metres stamina journey",
+                state["latestLock"] = {"ageSec": age, **fact, **_select(e, "metres stamina journey playerLevel",
                     "departing attacking selected withdrawing", goal=_ACTIONS)}
             if kind == "combat-yield":
                 hero, gain = _positive(e.get("level")), _positive(e.get("gain"))
@@ -830,5 +838,5 @@ def change_signature(state):
     material["events"] = {k: v for k, v in state.get("events", {}).items() if k in (
         "door-blocked", "door-crossed", "mode-refused", "transferMissed", "dungeon-no-path",
         "missedEntries", "retreat", "kitFailures", "upgrades", "aurasActive", "confirmed/train",
-        "field-rescue", "field-release")}
+        "field-rescue", "field-release", "interior-contact", "interior-reserve", "journey-contract")}
     return hashlib.sha256(json.dumps(material, sort_keys=True, allow_nan=False).encode()).hexdigest()[:24]

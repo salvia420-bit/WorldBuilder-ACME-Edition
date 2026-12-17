@@ -2,13 +2,14 @@
 // the target of an interaction, and a name alone never authorizes a transfer.
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
 import { findPath, findExitPath, toLegs, isUprightDoor, walkableExitDoor, edgeKey } from "../indoor_router.js";
-import { count, needsShop, outOfKits, marketRoute, healingKit, lowKit, kitLimit } from "./economy.js";
+import { count, needsShop, outOfKits, marketRoute, healingKit, lowKit, kitLimit, retrySupplier } from "./economy.js";
 import { utility, random } from "./memory.js";
 import { distance } from "./trail.js";
 import { productiveAreas } from "./grounds.js";
 import { poorAward, yieldBonus } from "./yields.js";
 import { doorCost } from "./doors.js";
 import { trialContact } from "./prospect.js";
+import { awareness } from "./awareness.js";
 import { magicMarket } from "./magic_shop.js";
 export { distance };
 
@@ -77,7 +78,7 @@ export function advancement(stats, memory, loadout) {
 
 // An indoor vendor can be visible from the street through a wall or a
 // low window. Only cross the boundary via a measured, walkable opening.
-function street(graph, cell, excludeEdges, approachFrom, avoid) {
+function street(graph, cell, excludeEdges, approachFrom, avoid, heightAt) {
   if (!graph) return null;
   // Sanamar has 1.83 m openings with 1.14 m sills. Filter these *before*
   // the search so it can walk through the next room to a real entrance.
@@ -94,7 +95,7 @@ function street(graph, cell, excludeEdges, approachFrom, avoid) {
   if (!exit?.exitDoor) return null;
   let best;
   const sensed = [...grounded.values()].some(n => n.doors?.some(d => d.passage));
-  const compare = sensed || !!avoid || approachFrom?.kind === "leave";
+  const compare = sensed || !!avoid || approachFrom?.kind === "leave" || !!heightAt;
   const exits = compare ? [...grounded.keys()].filter(id => grounded.get(id).exits?.length) : [exit.exitCell];
   for (const exitCell of exits) {
     const room = grounded.get(exitCell);
@@ -124,6 +125,15 @@ function street(graph, cell, excludeEdges, approachFrom, avoid) {
       // it is still accessible in the new observation.
       const metres = approachFrom ? distance(approachFrom, point) : 0;
       const balcony = approachFrom && metres <= 12 && Math.abs(approachFrom.z - bottom) > 1.5;
+      // After both ground-floor doors failed, an exterior balcony was
+      // the only graph exit left. Check the actual outdoor landing before
+      // sending a street approach there. Preserve elevated walks and
+      // ordinary exits from the building when terrain is unavailable.
+      if (balcony && heightAt) {
+        const floor=heightAt(worldX(outside.lb,outside.x),worldY(outside.lb,outside.y));
+        if (Number.isFinite(floor) && Math.abs(floor-approachFrom.z)<.8 &&
+            Math.abs(floor-bottom)>1.5) continue;
+      }
       const alternate = approachFrom?.kind === "leave" && metres > 1;
       const score = travel + (door.passage?.cost ?? 0) + metres +
         (balcony ? 96 : 0) + (retry ? 48 : 0) + (alternate ? 1000 : 0);
@@ -278,7 +288,7 @@ function hallDescent(graph, start, end, excludeEdges) {
   return findPath(graph,start,end,{ bodySized:true,excludeEdges,edgePenalty,walkableOverrides:shafts });
 }
 
-export function route(graph, pose, goal, excludeEdges) {
+export function route(graph, pose, goal, excludeEdges, heightAt) {
   const edgePenalty = (a,b) => doorCost(graph,a,b) + (goal.hub && goal.occupied?.includes(b) ? 24 : 0);
   if (goal.kind === "retrace") {
     return goal.trail.slice(0, -1).reverse().map(p =>
@@ -292,7 +302,7 @@ export function route(graph, pose, goal, excludeEdges) {
     if (goal.kind !== "shop" && !goal.enter) return null;
     const window = goal.kind === "shop" && counter(graph, goal, pose);
     if (window) return window;
-    const entry = street(graph, goal.objCellId, excludeEdges, pose, goal.avoidEntrance);
+    const entry = street(graph, goal.objCellId, excludeEdges, pose, goal.avoidEntrance, heightAt);
     if (!entry) return null;
     const path = findPath(graph, entry.exitCell, goal.objCellId, { bodySized: true, excludeEdges, edgePenalty });
     if (!path) return null;
@@ -470,8 +480,10 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
           memory.markets?.["shop:"+id]?.quote?.at>=memory.elapsed-600000 &&
           memory.markets["shop:"+id].quote.kitCost<=kitLimit(memory,items,"shop:"+id)) &&
         memory.resupply.key==="shop:"+id && p.name===memory.resupply.stall.name &&
-        distance(pose,p)<=480 && !memory.markets?.["shop:"+id]?.blocked && shop &&
-        hp?.current>=.65*hp.max && stamina?.current>=.3*stamina.max && !items.some(healingKit)) {
+        distance(pose,p)<=480 && (!memory.markets?.["shop:"+id]?.blocked ||
+          retrySupplier(memory,memory.resupply.stall,count(items,273))) && shop &&
+        hp?.max>0 && hp.current>=.65*hp.max && stamina?.max>0 &&
+        stamina.current>=.3*stamina.max && !items.some(healingKit)) {
       add(p,"shop",184,10,{restock:true,supplier:true});
       locations.add(id);
       continue;
@@ -479,7 +491,8 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
     const magic=autonomous && magicMarket(memory,magicNeeds,p,"shop:"+id,distance(pose,p));
     if (magic && (!indoor || p.objCellId>>>16===pose.objCellId>>>16) &&
         (!indoor || isEnvCellId(p.objCellId)) && !(memory.danger?.until>memory.elapsed) &&
-        (distance(pose,p)<=5 || hp?.current>=.75*hp.max && stamina?.current>=.5*stamina.max)) {
+        (distance(pose,p)<=5 || hp?.max>0 && hp.current>=.75*hp.max &&
+          stamina?.max>0 && stamina.current>=.5*stamina.max)) {
       add(p,"shop",magic,15,{magicShop:true,restock:true});
       locations.add(id);
       continue;
@@ -510,7 +523,7 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       const { priority, supplier, buyer } = market;
       if (autonomous && buyer && priority && memory.saleVisit?.key==="shop:"+id &&
           memory.saleVisit.until>memory.elapsed && !indoor && !isEnvCellId(p.objCellId) &&
-          distance(pose,p)<=120 && hp?.current>=.75*hp.max && !items.some(healingKit) &&
+          distance(pose,p)<=120 && hp?.max>0 && hp.current>=.75*hp.max && !items.some(healingKit) &&
           !(memory.danger?.until>memory.elapsed) && !shopSite?.blocked) {
         add(p,"shop",182,10,{buyer});
         continue;
@@ -560,7 +573,7 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       // A familiar kill still gives XP, but at a fraction of the
       // character's level it no longer warrants a dedicated trip.
       // Nearby defensive acquisitions remain available to the kernel.
-      if (field && outgrown && !quest && distance(pose,p)>2.5 &&
+      if (field && outgrown && !quest && (distance(pose,p)>2.5 || match && awareness(p)===0) &&
           (p.guid && p.level>0 && p.level<.6*stats.level ||
            !p.level && facts && poorAward(memory.yields,p.wcid,stats.level,id=>facts.get(id)?.level))) continue;
       if (field && !quest && (!p.guid || distance(pose,p) > 12)) {

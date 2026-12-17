@@ -3,6 +3,7 @@
 // a shortcut nor a successful UseDone is an entry receipt.
 import { isEnvCellId, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { distance } from "./trail.js";
+import { retrySupplier } from "./economy.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
 import { portalApproach, roomGoals, roomPressure } from "./rooms.js";
 import { dungeonRecovery } from "./recovery.js";
@@ -130,7 +131,8 @@ export function supplyTown(c,pose,live,admits) {
       const site=m.markets?.[p.supplierKey];
       const metres=distance({...p,z:0},town.landing);
       if (p.samples<2 || !outside(p) || !p.supplierKey || !(metres<=460) ||
-          site?.blocked || m.cooldown[p.supplierKey]>now || m.noKits?.[p.wcid]?.at>=now-3600000 ||
+          (site?.blocked && !retrySupplier(m,p,pack.pyreals)) ||
+          m.cooldown[p.supplierKey]>now || m.noKits?.[p.wcid]?.at>=now-3600000 ||
           crossesHazard(worldXY(town.landing.objCellId,town.landing.x,town.landing.y),
             worldXY(p.objCellId,p.x,p.y),approachHazards(c,town.grounds,live))) continue;
       if (!best || metres<best.plan.metres)

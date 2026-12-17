@@ -43,6 +43,22 @@ export function rememberStock(memory, { wcid, name }, rows) {
 
 export const healer = vendor => /\bhealer\b|herbalist|apothecary/i.test(vendor.name);
 
+// The XP watchdog can end a productive walk before reaching a town
+// stall. Reconsider one timed-out approach after fifteen minutes,
+// only for a stall where this character actually paid for a kit.
+// A second failure, a blocked route or contrary stock ends the retry.
+export function retrySupplier(memory,stall,coins) {
+  const key=stall?.supplierKey,now=memory.elapsed;
+  const site=memory.markets?.[key], visit=memory.places?.[key];
+  return !!(key && stall.samples>=2 && stall.objCellId && (stall.objCellId & 65535)<=64 &&
+    site?.blocked===1 && site.failedAt<=now-900000 && now-site.failedAt<=7200000 &&
+    visit?.outcome==="timeout" && visit.at===site.failedAt && !visit.failedEntrance &&
+    site.bought>=Math.max(0,now-21600000) && site.bought<site.failedAt && site.kitPaid>0 &&
+    site.quote?.kitCost===site.kitPaid && site.quote.at>=Math.max(0,now-21600000) && site.quote.at<=now &&
+    coins>=site.kitPaid+50 && !(memory.cooldown[key]>now) &&
+    !(memory.noKits?.[stall.wcid]?.at>=site.quote.at));
+}
+
 // With no kit, a character that has measured a full natural health
 // rest may use part of the reserve for one replacement. Require its
 // own recent purchase or a corroborated outdoor stall reached in

@@ -807,6 +807,35 @@ test("an isolated pair of another family requires a real same-tier win and a sec
   }
 });
 
+test("accepting a matching hunt preserves the trial's checks and clock without granting quota or XP",()=>{
+  for (const change of ["same","other","giver","complete","unconfirmed","unsafe"]) {
+    const {begin,field,m,events,live,c}=trialFixture();
+    assert.ok(begin());
+    const {start,wcid,target}=m.prospects.open;
+    const value={minimum:20,contact:98,count:15,quarry:[wcid],target:live.name};
+    c.research.contracts=[{subject:"Local",value}];
+    m.assignment={subject:"Local",contact:98,count:15,progress:0,target:live.name};
+    if (change==="other") value.quarry=[99];
+    if (change==="giver") m.assignment.contact=97;
+    if (change==="complete") m.assignment.progress=15;
+    if (change==="unconfirmed") c.research.contracts=[];
+    if (change==="unsafe") c.stats.vitals[1].current=60;
+    field.observe(live,[live]);
+    if (change==="same") {
+      assert.equal(m.prospects.open.start,start);
+      assert.equal(m.prospects.open.target,target);
+      assert.ok(trialContact(m,live));
+      assert.equal(m.assignment.progress,0);
+      assert.equal(events.filter(e=>e.type==="journey-contract").length,1);
+      field.observe(live,[live]);
+      assert.equal(events.filter(e=>e.type==="journey-contract").length,1);
+    } else {
+      assert.ok(!field.active);
+      assert.equal(events.at(-1).reason,change==="unsafe"?"reassess":"interrupted");
+    }
+  }
+});
+
 test("a trial only lifts the cap for a freshly seen resident and ends with a receipt or a hazard",()=>{
   for(const stop of ["award","crowd","hp","unrecognised"]) {
     const {begin,field,m,events,live,c}=trialFixture();

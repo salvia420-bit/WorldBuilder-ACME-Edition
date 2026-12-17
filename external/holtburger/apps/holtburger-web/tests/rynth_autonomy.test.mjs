@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { collectEvidence, relationships } from "../rynth/cybernetic/knowledge.mjs";
 import { missions, solve } from "../rynth/cybernetic/planning.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
+import { awareness, exposure, weakContacts, passCamp } from "../rynth/cybernetic/awareness.js";
 import { needs, context, newResearch, learn, laboratory } from "../rynth/cybernetic/experiment.js";
 import { development, unlock } from "../rynth/cybernetic/development.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
@@ -323,6 +324,53 @@ test("leaving an outgrown field reduces voluntary low pulls even between walks a
   combat.underAttack=()=>false;
   recent.pop();
   assert.equal(travelRange(c,pose,[p],12),12);
+});
+
+test("the confirmed 24 m Jade Gromnie range makes a previously unseen approach worth avoiding",()=>{
+  const events=[];
+  const c={stats:{level:27},research:{creatureLevels:{1614:15,33804:30,19257:8}},
+    memory:{},now:1000,emit:(type,e)=>events.push({type,...e})};
+  const p={...pose,x:60,y:80}, mob={...p,x:92,y:100,kind:"creature",name:"Jade Gromnie",wcid:1614,guid:2};
+  assert.equal(awareness(mob,c.research.creatureLevels),24);
+  assert.equal(awareness({...mob,name:"Azure Gromnie"},c.research.creatureLevels),undefined);
+  assert.equal(awareness(mob,{1614:14}),undefined);
+  assert.equal(awareness({...mob,guid:0},c.research.creatureLevels),undefined);
+  const rows=weakContacts(c,p,[mob,mob]);
+  assert.equal(rows.length,1);
+  assert.equal(exposure([0,0],[48,0],rows),12);
+  assert.equal(exposure([0,0],[-48,0],rows),0);
+  const a={...p,x:108,kind:"scout",distance:48,score:30}, b={...a,x:94,y:46}, back={...a,x:12};
+  assert.equal(passCamp(c,p,[mob],[a,back,b])[0],b);
+  assert.equal(events.length,1);
+  assert.equal(passCamp(c,p,[mob],[a,back])[0],a);
+  for (const edit of [{x:10},{z:p.z+10},{objCellId:0xa9b40145},{name:"Other"},
+      {wcid:33804,name:"Small Fledgling Mukkir"},{wcid:19257,name:"Drudge Skulker"}])
+    assert.equal(passCamp(c,p,[{...mob,...edit}],[a,b])[0],a);
+  for (const edit of [{kind:"shop"},{kind:"hunt"},{journey:"run"},{retreat:true},{quest:"job"}]) {
+    const head={...a,...edit};
+    assert.equal(passCamp(c,p,[mob],[head,b])[0],head);
+  }
+});
+
+test("outgrown passive creatures do not trigger a voluntary contact, including after a long walk",()=>{
+  const m=freshMemory(1);
+  m.quests.earlyExit=true;
+  m.prospects={recent:Array.from({length:6},(_,i)=>({at:i===5?900000:i,wcid:19257,gain:1000}))};
+  const row={...pose,kind:"creature",guid:9,wcid:19257,name:"Drudge Skulker"};
+  const combat={underAttack:()=>false};
+  const c={now:900010,stats:{level:27},research:{creatureLevels:{19257:8,1614:15,33804:30}},
+    memory:m,bot:{combat}};
+  assert.ok(encounterReview(c).low);
+  assert.equal(travelRange(c,pose,[row],5),0);
+  assert.equal(travelRange(c,pose,[{...row,name:"Unknown"}],5),2.5);
+  assert.equal(travelRange(c,pose,[row,{...row,guid:10,wcid:33804}],5),5);
+  combat.underAttack=()=>true;
+  assert.equal(travelRange(c,pose,[row],5),5);
+  combat.underAttack=()=>false;
+  combat.locked=9;
+  assert.equal(travelRange(c,pose,[row],5),5);
+  m.prospects.recent.at(-1).wcid=33804;
+  assert.equal(encounterReview(c),undefined);
 });
 
 test("a converging group or a mixed swarm can cut off an exhausted traveller's escape",()=>{

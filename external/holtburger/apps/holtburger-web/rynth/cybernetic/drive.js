@@ -11,6 +11,7 @@ import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, res
 import { transactions } from "./actions.js";
 import { canDeliver, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
 import { trace } from "./trail.js";
+import { passCamp } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
 import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand } from "./resupply.js";
 import { outfit, loreOrder } from "./outfit.js";
@@ -30,9 +31,9 @@ import { abandonOnWithdrawal, blockedScout, clearingDanger, fieldRange, fieldStr
   retreatOptions, roamOptions, newThreat, saferHeading, turnScout, tryHop, stalledWalk, stalledContact,
   elevatedExit, elevatedStall } from "./roaming.js";
 import { fieldRoutes } from "./terrain.js";
-import { fieldStudy, observeGrounds, pursuingPeer, passingThrough, travelRange } from "./prospect.js";
+import { fieldStudy, observeGrounds, pursuingPeer, passingThrough, travelRange, sharedQuarry } from "./prospect.js";
 import { origin, prioritize } from "./learning.js";
-import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller } from "./recovery.js";
+import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller, interiorReserve } from "./recovery.js";
 
 function nearby(h) {
   const rows = [];
@@ -81,6 +82,7 @@ export function drive(c) {
   const fatigue = lab && !trip ? fieldFatigue(c) : null;
   const release = study && fieldRelease(c);
   const trapped = lab && !trip && h.RecallToLifestone && trappedTraveller(c);
+  const interior=trapped && interiorReserve(c);
   let rescue, magicState, nextMagic=0;
   let conserving = false;
   const search = adaptive && !trip ? supplySearch(c) : null;
@@ -113,7 +115,8 @@ export function drive(c) {
     // A hunt can start immediately while the preferred shop is still
     // loading. A brief wait avoids abandoning the trip on the first tick.
     if (entry?.loadingUntil > c.now && !entry.graph) return undefined;
-    return route(observed(entry?.graph), pose, goal, blocked);
+    return route(observed(entry?.graph), pose, goal, blocked,
+      adaptive && h.s?.terrainHeightAt ? (x,y)=>h.s.terrainHeightAt(x,y) : undefined);
   }
   let items = [], live = [], next = 0, nextRaise = 0, lastTaskKill, previousLock;
   c.killed = id => live.find(p => p.guid === id && p.kind === "creature")?.wcid || h.TryGetObjectWcid(id);
@@ -326,7 +329,8 @@ export function drive(c) {
       priorKills = combat.kills;
       lootWindow = c.now + 6000;
     }
-    if (m.recoveringSince != null || m.pending?.kind === "recall" || transfer?.focus() || returning() || crossing() ||
+    if (m.recoveringSince != null || m.pending?.kind === "recall" || rescue?.interior && !combat.locked ||
+        transfer?.focus() || returning() || crossing() ||
         (lootWindow > c.now && !bot.loot?.deferNewCorpses)) return 0;
     if (localScan?.until > c.now && !m.pending && !withdrawing) return Math.min(normal,12);
     if (m.exploreUntil > c.now) return 0;
@@ -398,7 +402,7 @@ export function drive(c) {
     bot.loot.deferNewCorpses = hold || light && !bot.loot.trophy || withdrawing || conserving || !!study?.travelling || !!dungeon?.travelling ||
       !!m.roaming?.departing || m.deferLootUntil > c.now || (m.pending?.kind === "unwear") ||
       !!m.headChange || m.pending?.kind === "removeHead" ||
-      m.recoveringSince != null || m.pending?.kind === "recall" || !!trip?.focus();
+      m.recoveringSince != null || m.pending?.kind === "recall" || !!rescue?.interior || !!trip?.focus();
   }
   c.observe = () => {
     const pose = h.snap.pose;
@@ -512,6 +516,13 @@ export function drive(c) {
     const taskKill = combat.lastKillGuid && combat.lastKillGuid !== lastTaskKill ? c.killed(combat.lastKillGuid) : null;
     lastTaskKill = combat.lastKillGuid;
     live = nearby(h);
+    if (interior) {
+      const retreat=interior(pose,live);
+      if (retreat) {
+        rescue=retreat;
+        if (bot.loot) bot.loot.deferNewCorpses=true;
+      }
+    }
     release?.(pose,free,live);
     if (study && m.quests.earlyExit) observeGrounds(c,live);
     search?.(pose, hp, items, live);
@@ -536,7 +547,8 @@ export function drive(c) {
         if (c.goal?.kind==="shop" && c.goal.restock) c.goal.streetLock={at:c.now,pose:{...pose}};
         emit("field-lock", {
           metres: distance(pose, target), goal: c.goal?.kind, departing: !!m.roaming?.departing,
-          wcid:target.wcid, level:c.research?.creatureLevels?.[target.wcid], attacking:combat.underAttack?.(),
+          wcid:target.wcid, level:c.research?.creatureLevels?.[target.wcid], playerLevel:c.stats?.level,
+          attacking:combat.underAttack?.(),
           journey:m.prospects?.open?.target, selected:c.goal?.guid===target.guid, stamina:c.stats?.vitals[3]?.current,
           withdrawing: withdrawing || undefined,
         });
@@ -595,7 +607,7 @@ export function drive(c) {
         if (c.goal.kind === "shop") emit("defer-sale", { metres: distance(pose, c.goal) });
         c.finish("superseded");
       }
-      if (lab && !dungeon?.active && !m.assignment &&
+      if (lab && !dungeon?.active && (!m.assignment || sharedQuarry(c)) &&
           c.now >= divertAfter && c.stats.level >= 5 && !waitingDoor && owns()) {
         const risk=newThreat(c,pose,live);
         if (risk) {
@@ -721,8 +733,10 @@ export function drive(c) {
     const blocked = exclusions();
     const directed = dungeon?.active ? dungeon.options(pose, live, rankedOptions,graph,blocked)
       : study && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose,live) : preferred;
+    const passing=survey && inputs.outgrown && !withdrawing && !conserving ?
+      passCamp(c,pose,live,directed) : directed;
     const turned = adaptive && m.quests.earlyExit && !trip && !withdrawing && !conserving
-      ? turnScout(directed, m, pose) : directed;
+      ? turnScout(passing, m, pose) : passing;
     const options = survey && !dungeon?.active ? saferHeading(c,pose,live,turned) : turned;
     const handIn=study && !study.active && !lab.onMission && !conserving && !withdrawing &&
       trophyGoal(c,pose,items);
@@ -736,7 +750,7 @@ export function drive(c) {
       if (g.kind === "shop" && g.restock && study?.active) study.finish("resupply");
       if (g.kind !== "scout") m.exploreUntil = 0;
       c.goal = { ...g, start: c.now, initialXp: m.lastXp, initialKills: m.metrics.kills, attempts: 0 };
-      if (directed !== turned && g === turned[0]) c.goal.turned = true;
+      if (passing !== turned && g === turned[0]) c.goal.turned = true;
       if (withdrawing) c.goal.retreat = true;
       if (conserving) c.goal.conserve = true;
       if ((seekXp || g.extended) && g.kind === "revisit") {
@@ -1321,6 +1335,11 @@ export function drive(c) {
     if (enchant?.busy && enchant.tick(pose,live,items)) return;
     if (rescue && !combat.locked && !transfer?.focus() && !supplyBusy(c)) {
       if (c.goal) c.finish("superseded");
+      if (rescue.interior && h.snap.combatMode!==1) {
+        h.ChangeCombatMode(1);
+        next=c.now+1000;
+        return;
+      }
       if (!recallWait?.rescue || distance(pose,recallWait.pose) > .3) {
         recallWait = { rescue:true, pose:{...pose}, at:c.now };
         return;
@@ -1328,7 +1347,7 @@ export function drive(c) {
       if (c.now-recallWait.at < 1500) return;
       recallWait = null;
       emit("field-rescue",rescue);
-      const order={ kind:"recall", key:"recall", from:pose, rescue:true };
+      const order={ kind:"recall", key:"recall", from:pose, rescue:true, interior:rescue.interior };
       return enchant?.travel(pose,live,items,order) || tx.issue(order);
     }
     if (recallWait?.rescue) recallWait = null;
@@ -1456,7 +1475,8 @@ export function drive(c) {
     name: "Progression",
     // Yield to an active transaction. Once the quest item is secured, leave
     // the room before scanning another body or acquiring another target.
-    rank: () => returning() || crossing() || transfer?.focus() || m.magicSwap && !bot.buff?.status?.desired ||
+    rank: () => returning() || crossing() || transfer?.focus() || rescue?.interior && !combat.locked ||
+      m.magicSwap && !bot.buff?.status?.desired ||
       m.exploreUntil > c.now ? "beforeCombat" : "beforeIdle",
     enabled: () => true,
     wants: ctx => !ctx.lootPinned && !ctx.buffPinned && (!!owns() || !bot.movementClaimed()),

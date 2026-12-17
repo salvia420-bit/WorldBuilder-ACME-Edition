@@ -243,6 +243,7 @@ export function transactions(c) {
       if (ok) m.metrics.rewards++;
     }
     emit(ok ? "confirmed" : "unconfirmed", { key: p.key, kind: p.kind, duration: c.now - p.at,
+      ...(p.kind==="recall" && p.rescue && {rescue:true,interior:!!p.interior}),
       ...(p.magic && {magic:p.magic,wcid:p.wcid,amount:p.amount,quoted:p.quoted}),
       ...(p.kind==="study" && {spell:p.spell,wcid:p.wcid}),
       ...(p.kind === "buy" && ok && { spent: p.coins - count(items, 273) }),

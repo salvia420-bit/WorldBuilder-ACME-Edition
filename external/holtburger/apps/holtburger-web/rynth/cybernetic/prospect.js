@@ -4,6 +4,7 @@ import { worldXY } from "../nav_frame.js";
 import { staminaFraction } from "./provision.js";
 import { poorAward } from "./yields.js";
 import { recordHunt } from "./recall_magic.js";
+import { awareness, exposure, weakContacts } from "./awareness.js";
 
 const xy = p => worldXY(p.objCellId, p.x, p.y);
 const gap = (a,b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
@@ -168,7 +169,13 @@ export function encounterReview(c) {
   // the move. If the short sample has dried up, retain a bounded tail.
   const known = s.recent.filter(r => r.at <= c.now && c.now-r.at <= 1800000 && levels[r.wcid] > 0);
   let rows = known.filter(r => c.now-r.at <= windowMs).slice(-16);
-  if (rows.length < 6 && known.length >= 6 && c.now-known.at(-1).at >= 120000) rows=known.slice(-16);
+  if (rows.length < 6 && known.length >= 6) {
+    // A new weak receipt after a long walk should not erase a still
+    // relevant previous sample for two minutes. Stop carrying it into
+    // a genuinely different band after a peer or a stronger contact.
+    const weakTail=rows.length && rows.every(r=>levels[r.wcid]<.6*level);
+    if (c.now-known.at(-1).at>=120000 || weakTail) rows=known.slice(-16);
+  }
   if (rows.length < 6) {
     const recent=s.recent.filter(r=>r.at<=c.now && c.now-r.at<=windowMs).slice(-16);
     if (recent.length<6) return;
@@ -211,15 +218,16 @@ export function passingThrough(c,pose) {
 export function travelRange(c,pose,live,range) {
   if (!(range>2.5) || !passingThrough(c,pose)) return range;
   const here=xy(pose);
-  let low=false;
+  let low=false,passive=true;
   for (const p of live) {
     if (p.kind!=="creature" || !outside(p) || gap(here,xy(p))>range) continue;
     const level=c.research.creatureLevels[p.wcid];
     if (!(level>0 && level<.6*c.stats.level) &&
         !poorAward(c.memory.yields,p.wcid,c.stats.level,id=>c.research.creatureLevels[id])) return range;
     low=true;
+    if (awareness(p,c.research.creatureLevels)!==0) passive=false;
   }
-  return low ? 2.5 : range;
+  return low ? passive ? 0 : 2.5 : range;
 }
 
 // A successful five-minute trial is not a reason to leave. Retain
@@ -363,7 +371,13 @@ export function townTrial(c,landing,review,grounds) {
     const family=c.facts.get(p.wcid)?.family;
     if (!family || !lowMelee(p,family)) continue;
     const center=xy(p), metres=gap(here,center);
-    if (!(metres>=90 && metres<=1200) || best && best.metres<=metres ||
+    const inside=c.research.indoorGroups?.[p.objCellId>>>16]?.find(row=>
+      row.wcid===p.wcid && row.name===p.name && row.level===p.level);
+    // Prefer an equally accessible open field over a pair at a crowded
+    // interior. Require extra charges for that approach. These placements
+    // are separate from the actual pair on the surface.
+    const allowance=inside ? 12:8, score=3.5-metres/1200-(inside ? .3:0);
+    if (c.pack().kitUses<allowance || !(metres>=90 && metres<=1200) || best && best.score>=score ||
         s.cooldowns.some(q=>q.until>now && gap(q.center,center)<(q.radius ?? 192))) continue;
     const nearby=grounds.filter(q=>gap(xy(q),center)<=64);
     const pair=nearby.filter(q=>gap(xy(q),center)<=32);
@@ -388,9 +402,9 @@ export function townTrial(c,landing,review,grounds) {
     const rate=s.receipts.filter(r=>now-r.at<=windowMs).reduce((sum,r)=>sum+r.gain,0)*60000/windowMs;
     best={key:center.map(x=>Math.floor(x/144)).join(","),center,metres,wcid:p.wcid,target:p.level,
       source:"atlas",samples:pair.filter(q=>q.via==="placed").length,typical,rate,mean:0,
-      challenge:true,level,fromLevel:mean,score:3.5-metres/1200,reserveUses:sameTier?10:8,
+      challenge:true,level,fromLevel:mean,score,reserveUses:Math.max(allowance,sameTier?10:8),
       trial:{family,base:(base||sameTier).wcid,receipts:base?m.yields[base.wcid].n:sameTier.n,
-        sameTier:!!sameTier,
+        sameTier:!!sameTier,indoorResidents:inside?.n,
         residents:pair.map(q=>({wcid:q.wcid,name:q.name,via:q.via}))}};
   }
   return best;
@@ -399,6 +413,23 @@ export function townTrial(c,landing,review,grounds) {
 function resident(run,p) {
   return p.kind==="creature" && outside(p) && gap(xy(p),run.center)<=32 &&
     run.trial.residents.some(q=>q.wcid===p.wcid && q.name===p.name);
+}
+
+// The local collector can offer work on the way to the very group
+// being tested. Accepting that work says nothing about arrival or
+// safety. Preserve the original route, clock and threat checks only
+// when the ACC relation identifies the exact same quarry.
+export function assignedQuarry(c,wcid) {
+  const task=c.memory.assignment;
+  if (!task || !(task.progress<task.count) || task.report) return false;
+  return !!c.research.contracts?.some(({subject,value:r})=>subject===task.subject &&
+    r.contact===task.contact && r.count===task.count && r.target===task.target &&
+    r.minimum<=c.stats.level && r.quarry.includes(wcid));
+}
+
+export function sharedQuarry(c,run=c.memory.prospects?.open) {
+  return !!(run?.challenge && run.target>=.8*c.stats.level && run.target<=1.2*c.stats.level &&
+    assignedQuarry(c,run.wcid) && c.research.creatureLevels[run.wcid]===run.target);
 }
 
 // Only this live scan can make a resident eligible. A stale sighting
@@ -687,7 +718,12 @@ export function fieldStudy(c) {
       return finish("session");
     }
     if (!run) return;
-    if (!outside(pose) || m.assignment || m.recoveringSince != null) return finish("interrupted");
+    if (!outside(pose) || m.assignment && !sharedQuarry(c,run) || m.recoveringSince != null)
+      return finish("interrupted");
+    if (m.assignment && !run.contract) {
+      run.contract=true;
+      emit("journey-contract",{target:run.target,remaining:run.remaining,quota:m.assignment.count});
+    }
     const hp = c.stats.vitals[1];
     const exposed=run.short && run.challenge && run.target>=.8*run.level;
     if (m.withdrawing || hp.current < hp.max * (exposed ? .8 : run.short ? .75 : .45)) return finish("withdrawal");
@@ -772,7 +808,7 @@ export function fieldStudy(c) {
     }
   }
   function steer(options, pose,live=[]) {
-    if (!options.length || run?.left != null || m.roaming?.departing || m.assignment ||
+    if (!options.length || run?.left != null || m.roaming?.departing || m.assignment && !sharedQuarry(c,run) ||
         m.withdrawing || m.pending || !outside(pose)) return options;
     // An unquoted vendor can pull a stocked traveller off course long
     // enough to mark a productive area unreachable. Keep a real buyer,
@@ -866,11 +902,7 @@ export function fieldStudy(c) {
     // route goes straight through a low group. Prefer a small change
     // of bearing before contact. Only compare already passable legs
     // and keep the full defensive response if something follows.
-    const low=run.challenge && run.arrived==null ? live.filter(p=>{
-      const level=c.research.creatureLevels[p.wcid];
-      return p.kind==="creature" && p.guid && outside(p) && level>0 && level<.6*c.stats.level &&
-        Math.abs(p.z-pose.z)<8 && gap(xy(p),here)<80;
-    }).map(xy) : [];
+    const low=run.challenge ? weakContacts(c,pose,live,run.arrived==null) : [];
     if (!path.length || gap(path.at(-1),here) >= 18) path.push(here);
     if (path.length > 10) path.shift();
     function cost(g) {
@@ -885,15 +917,8 @@ export function fieldStudy(c) {
         const closest=Math.hypot(u-dx*ahead/length,v-dy*ahead/length);
         danger=Math.max(danger,2.5*(96-closest),2*(110-gap(point,loss.here)));
       }
-      let exposure=0;
-      if (length) for (const [x,y] of low) {
-        const u=x-here[0],v=y-here[1],ahead=(u*dx+v*dy)/length;
-        if (ahead<=0 || ahead>length+12) continue;
-        const t=Math.min(1,ahead/length);
-        exposure+=Math.max(0,16-Math.hypot(u-t*dx,v-t*dy));
-      }
       const base=gap(point,run.center) + 2.5 * (36 - clearance) + danger;
-      return {g,base,extra:Math.min(26,exposure*1.5)};
+      return {g,base,extra:exposure(here,point,low)};
     }
     const ranked=scouts.map(cost).sort((a,b)=>a.base-b.base);
     const direct=ranked[0];

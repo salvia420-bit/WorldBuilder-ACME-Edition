@@ -264,6 +264,23 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual((state["directAwards"], state["dungeonEntries"]), (0, 0))
         self.assertNotIn("confirmed/recall", state["events"])
 
+    def test_walk_in_exposure_omits_locations_and_does_not_count_a_portal_or_return(self):
+        self.sample(7000)
+        self.add(6000, "journey-contract", quota=15, target=30, remaining=35, contact="PRIVATE")
+        self.add(5000, "interior-contact", lb=123456, wcid=987654, residents=25, hp=120, kitUses=12)
+        self.add(4000, "interior-reserve", reason="withdrawal", combat=True, hp=85, stamina=108)
+        self.add(1000, "field-rescue", interior=123456, reason="withdrawal", hp=125, stamina=77)
+        state = self.state()
+        recent = {r["event"]: r for r in state["recentEvents"]}
+        self.assertEqual(recent["journey-contract"]["quota"], 15)
+        self.assertEqual(recent["interior-contact"]["residents"], 25)
+        self.assertEqual(recent["interior-reserve"]["stamina"], 108)
+        self.assertEqual(state["latestRescue"]["reason"], "withdrawal")
+        self.assertEqual(state["dungeonEntries"], 0)
+        self.assertNotIn("confirmed/recall", state["events"])
+        for private in ["123456", "987654", "PRIVATE"]:
+            self.assertNotIn(private, json.dumps(state))
+
     def test_bounded_history_recent_first_and_canonical_sizes(self):
         self.sample(5000)
         for i in range(250):

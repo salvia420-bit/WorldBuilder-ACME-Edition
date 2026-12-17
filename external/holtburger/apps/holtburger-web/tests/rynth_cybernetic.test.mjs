@@ -2728,6 +2728,49 @@ test("after a measured health rest, only the first proven kit can use the emerge
   assert.equal(buy(),null);
 });
 
+test("a timed-out Sanamar walk gets one delayed retry for a proven, affordable kit",async()=>{
+  const { retrySupplier }=await import("../rynth/cybernetic/economy.js");
+  const key="shop:31224:403,1755",m=freshMemory(13),now=42536096;
+  const stall={objCellId:853213212,x:88.83,y:81.75,z:40.01,wcid:31224,
+    name:"Shopkeeper",kind:"vendor",via:"placed",supplierKey:key,samples:14};
+  m.quests.earlyExit=true;
+  m.elapsed=now;
+  m.level=21;
+  m.resupply={key,stall,until:now+600000};
+  const site={blocked:1,failedAt:40869927,bought:38379687,kitPaid:17,quote:{at:38381887,kitCost:17}};
+  const attempt={at:site.failedAt,outcome:"timeout",success:2,failures:5,deaths:0,reward:223.86,
+    streak:2,cost:35693.05};
+  m.markets={[key]:site};
+  m.places[key]=attempt;
+  const good=()=>retrySupplier(m,stall,1165);
+  assert.ok(good());
+  const here={objCellId:853147707,x:183.498,y:61.29,z:58.53};
+  const ctx={memory:m,pose:here,atlas:[stall],live:[],stats,adaptive:true,autonomous:true,
+    items:[{wcid:273,stackSize:1165}],room:{main:{free:2},freeItemSlots:2},kitUses:0};
+  assert.ok(!goals(ctx).some(g=>g.key===key && g.supplier && g.restock));
+  ctx.stats={...stats,level:21,vitals:{1:{current:117,max:117},3:{current:170,max:170}}};
+  assert.ok(goals(ctx).some(g=>g.key===key && g.supplier && g.restock && g.priority===184));
+  for (const change of [{blocked:2},{bought:undefined},{kitPaid:18},{bought:now},{quote:null}]) {
+    m.markets[key]={...site,...change};
+    assert.equal(good(),false);
+  }
+  m.markets[key]=site;
+  assert.equal(retrySupplier(m,stall,66),false);
+  assert.equal(retrySupplier(m,{...stall,samples:1},1165),false);
+  assert.equal(retrySupplier(m,{...stall,objCellId:0x32db0100},1165),false);
+  m.elapsed=site.failedAt+899999;
+  assert.equal(good(),false);
+  m.elapsed=now;
+  m.cooldown[key]=now+100;
+  assert.equal(good(),false);
+  delete m.cooldown[key];
+  attempt.outcome="blocked";
+  assert.equal(good(),false);
+  attempt.outcome="timeout";
+  m.noKits={31224:{at:now}};
+  assert.equal(good(),false);
+});
+
 test("shop observations distinguish rejected spares from missing terms without recording item identities", async () => {
   const { shopOrder } = await import("../rynth/cybernetic/economy.js");
   const memory = freshMemory(2);
@@ -2944,6 +2987,21 @@ test("street visits cross a measured threshold in both directions and reject win
     neighbors: [keeper.objCellId], doors: [{ ...door, height: 2.6, bottom: 58 }] });
   assert.equal(route(graph, street, goal)[1].lb, next);
   assert.equal(route(graph, keeper, leave).at(-2).lb, next);
+});
+
+test("a flat street below the only remaining balcony cannot walk straight onto it",()=>{
+  const pose={objCellId:0xa9b3003c,x:180.13,y:77.1,z:116};
+  const inside={kind:"shop",objCellId:0xa9b30105,x:183,y:80,z:119};
+  const other=0xa9b3ffff;
+  const door={other,normal:{x:1,y:0,z:0},at:{x:32630,y:34450,z:120.25},height:2.5,bottom:119};
+  const graph=new Map([[inside.objCellId,{pos:{x:32629,y:34450,z:119},exits:[other],
+    neighbors:[],doors:[door]}]]);
+  const landing=(x,y)=>{ assert.equal(x,32632.5); assert.equal(y,34450); return 116; };
+  assert.equal(route(graph,pose,inside,null,landing),null);
+  assert.equal(route(graph,pose,inside,null,()=>NaN)[0].z,119);
+  assert.equal(route(graph,pose,inside,null,()=>119)[0].z,119);
+  assert.equal(route(graph,{...pose,z:119},inside,null,landing)[0].z,119);
+  assert.equal(route(graph,inside,{...pose,kind:"leave"},null,landing).at(-1).z,119);
 });
 
 test("two entrances sharing a Sanamar outdoor cell are distinct attempts, with the real door legs", async () => {

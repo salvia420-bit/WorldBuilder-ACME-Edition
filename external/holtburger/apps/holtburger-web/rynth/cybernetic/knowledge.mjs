@@ -306,6 +306,15 @@ export function worldModel(db, observations = []) {
   const creatures = catalog.filter(p => p.kind === "creature" &&
     Number.isInteger(p.level) && p.level > 0 && !conflicts.has(p.wcid));
   const dungeons = dungeonGuide(db, claims, conflicts);
+  // A town's outdoor pair can be on top of a populated cellar whose
+  // block has no separate dungeon name. Keep those forecasts separate.
+  const indoorGroups={};
+  const occupied=db.prepare(`SELECT p.lb,e.wcid,e.name,e.level,count(*) n
+    FROM placement p JOIN entity e USING(wcid) LEFT JOIN dungeon d USING(lb)
+    WHERE d.name IS NULL AND e.kind='creature' AND e.level>=10 AND p.via='placed'
+    AND (p.cell & 65535)>=256 AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=e.wcid)
+    GROUP BY p.lb,e.wcid HAVING count(*)>=4 ORDER BY p.lb,e.level DESC,e.wcid`);
+  for (const row of occupied.all()) (indoorGroups[row.lb]??=[]).push(row);
   const stones=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name FROM placement JOIN entity USING(wcid)
     WHERE kind='lifestone' AND via='placed' AND (cell & 65535)<=64
     AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
@@ -330,6 +339,7 @@ export function worldModel(db, observations = []) {
   return {
     // Send only compact planning inputs across the Playwright boundary.
     rules: { offers, contracts, listed, grounds, dungeons,
+      indoorGroups,
       trophies:trophyGuide(db,dungeons.sites,dungeons.network),
       stones,magicVendors,outdoorBuyers,itemMagic:itemMagicGuide(claims,JSON.parse(readFileSync(new URL("../spell_ladders.json",import.meta.url),"utf8")),{
         spells:JSON.parse(readFileSync(new URL("../../data/spells-catalog.json",import.meta.url),"utf8")).spells,

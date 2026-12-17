@@ -1077,3 +1077,39 @@ non-overlapping live forecasts caught only one of four near-level wins.
 Their 82.1% overall peer accuracy mainly reflected successful predictions
 of weak encounters. The local rule had 62.5% balanced accuracy against
 58.3% for Jev. Retain outcome checks and human review.
+
+### Walk-in interiors and restocking, 17 December 04:30:54 UTC
+
+The next 25 minutes yielded 7 near-level awards among 70 matched
+encounters, with 81 kills, one observed death, 185,851 total XP and one
+dungeon entry across the original three pilots. The separate magic
+pilot is excluded from these counts. This window includes several
+controller versions. It establishes the problems below and does not
+estimate the effect of the new policy.
+
+* The Yaraq trial led to a server-confirmed kill task and seven personal
+  counts. The level-27 pilot followed the level-30 quarry into a building
+  on foot. The atlas lists 25 indoor placements in that block. On the
+  recorded sheet a reserve alarm first fires at 85/143 HP, then a heal
+  masks the loss. Combat first released at 125 HP and 77/206 stamina.
+  The replay can request a return then. The original pilot died at
+  04:17. No return from this test has been demonstrated in play.
+* The atlas has 146 groups of at least four level-10 or higher creatures
+  in 91 blocks without a named dungeon. A map hint raises the supply
+  requirement. Only a matching live contact arms the indoor reserve.
+* An earlier Sanamar walk timed out 27.754 seconds into a 400 m errand,
+  having closed over 160 m. A confirmed 17-pyreal kit purchase at that
+  outdoor stall now permits one delayed retry. A second failure or
+  conflicting stock cancels it. Record time with zero healing charges
+  separately from time with no inventory reading.
+* The two apprentice scriveners share a title. The local sale lists
+  separate the tier-I and tier-II scrolls. At the Holtburg building
+  the next apparent street entrance after two failed doors was three
+  metres over the pavement. A near approach now checks the height of
+  the outdoor landing. Tests cover the alternate floor and missing
+  terrain. An open appraisal still cannot prove passage.
+
+Jev completed four timely checkpoints and 156 detailed studies, with
+2,820,345 input tokens billed at $0.059227245 for the detailed work.
+All pilots share the same spending ledger. Evaluations on past evidence
+are kept separate from forward forecasts.

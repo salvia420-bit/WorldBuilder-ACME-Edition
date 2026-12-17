@@ -7,7 +7,7 @@ import { exhausted, staminaFraction, supplyBusy } from "./provision.js";
 import { blockedScoutHere } from "./roaming.js";
 import { postureStudy } from "./posture.js";
 import { staminaBreak } from "./readiness.js";
-import { encounterReview } from "./prospect.js";
+import { assignedQuarry, encounterReview } from "./prospect.js";
 
 const key = "recover::field";
 const staminaKey = "recover::stamina";
@@ -118,7 +118,7 @@ export function trappedTraveller(c) {
 // A kit can hide incoming damage on the next reading. Track the cost
 // of the whole encounter too. The first Redoubt run lost over half a
 // stamina bar in 19 seconds, then lost 43 more seconds before recall.
-export function dungeonRecovery(c) {
+export function dungeonRecovery(c, releaseEvent="dungeon-release") {
   const { bot, memory: m } = c;
   const readings = [];
   let wedge;
@@ -126,7 +126,7 @@ export function dungeonRecovery(c) {
     if (m.pending) return;
     if (leaving) {
       const state = bot.loot?.yieldForRetreat?.(bot.kernel?.action === "Loot" && !bot.combat.locked);
-      if (state) c.emit("dungeon-release", { state });
+      if (state) c.emit(releaseEvent, { state });
     }
     // A fighting character may be pinned *under* an attempted walk
     // back to an old breadcrumb. Release only that walk, never a cast,
@@ -141,7 +141,7 @@ export function dungeonRecovery(c) {
     if (!leaving && (c.now - wedge.at < 4000 || !(hp < wedge.hp || bot.combat.locked))) return;
     if (bot.unwedge.cancel("recovering in dungeon")) {
       bot.host.StopCompletely?.();
-      c.emit("dungeon-release", { state:"RETREAT", elapsedMs:c.now-wedge.at, lost:wedge.hp-hp, leaving });
+      c.emit(releaseEvent, { state:"RETREAT", elapsedMs:c.now-wedge.at, lost:wedge.hp-hp, leaving });
       wedge = undefined;
     }
   }
@@ -157,6 +157,65 @@ export function dungeonRecovery(c) {
     if (drain >= .35 && stamina <= .5) return "stamina";
   }
   return { clear, risk };
+}
+
+// A hunter can enter an indoor nest on foot while following a field
+// contract. There is no portal receipt and no dungeon trial in this case.
+// Keep a separate, short-lived reserve check. Only arm on a live match
+// in the same interior, never on the outdoor pair or map density alone.
+export function interiorReserve(c) {
+  const {bot,memory:m}=c;
+  let visit;
+  return (pose,live)=>{
+    const block=pose?.objCellId>>>16, groups=c.research?.indoorGroups?.[block];
+    const hp=c.stats?.vitals?.[1],st=c.stats?.vitals?.[3],level=c.stats?.level;
+    if (!groups?.length || !isEnvCellId(pose?.objCellId) || pose.cellResolved===false ||
+        !m.quests.earlyExit || m.dungeons?.open || m.recoveringSince!=null ||
+        !(level>=10 && hp?.current>0 && hp.max>0 && st?.max>0 && st.current>=0)) {
+      visit=undefined;
+      return;
+    }
+    if (visit && (visit.block!==block || c.now-visit.last>90000)) visit=undefined;
+    const witness=live?.find(p=>p.kind==="creature" && p.guid && isEnvCellId(p.objCellId) &&
+      p.objCellId>>>16===block && Math.abs(p.z-pose.z)<=4 && distance(pose,p)<=24 &&
+      groups.some(row=>row.level>=.8*level && row.wcid===p.wcid && row.name===p.name) &&
+      (p.guid===bot.combat.locked || c.goal?.kind==="hunt" && p.wcid===c.goal.wcid ||
+        m.assignment?.target===p.name && assignedQuarry(c,p.wcid)));
+    if (witness) {
+      if (!visit) {
+        const row=groups.find(r=>r.wcid===witness.wcid);
+        visit={block,at:c.now,source:row.wcid,uses:c.pack()?.kitUses,stamina:st.current,
+          recovery:dungeonRecovery(c,"interior-release")};
+        c.emit("interior-contact",{lb:block,wcid:row.wcid,residents:row.n,level:row.level,
+          kitUses:visit.uses,hp:hp.current,stamina:st.current});
+      }
+      visit.last=c.now;
+    }
+    if (!visit || visit.expired) return;
+    const risk=visit.recovery.risk(), uses=c.pack()?.kitUses;
+    const spent=visit.uses-uses, drain=visit.stamina-st.current;
+    const reason=risk || (st.current<=.5*st.max ? "stamina" :
+      hp.current<=.72*hp.max ? "health" : Number.isFinite(uses) && uses<=3 ? "supplies" :
+      spent>=2 && drain>=.25*st.max ? "reserve":undefined);
+    if (!visit.reason && reason) {
+      visit.reason=reason;
+      visit.leave=c.now;
+      c.emit("interior-reserve",{lb:block,wcid:visit.source,reason,hp:hp.current,stamina:st.current,
+        kitUses:uses,elapsedMs:c.now-visit.at,combat:!!bot.combat.locked});
+    }
+    if (!visit.reason || m.pending || bot.loot?.pendingItem || bot.loot?.reservePickup?.sent ||
+        m.cooldown.recall>c.now ||
+        (m.rescueAfter ?? m.recallAfter)>c.now || !bot.host.RecallToLifestone ||
+        !(m.returnPoint?.objCellId && !isEnvCellId(m.returnPoint.objCellId) &&
+          distance(pose,m.returnPoint)>12)) return;
+    if (c.now-visit.leave>60000) {
+      visit.expired=true;
+      return;
+    }
+    visit.recovery.clear(pose,true);
+    if (bot.combat.locked) return;
+    return {interior:block,reason:visit.reason,hp:hp.current,stamina:st.current,kitUses:uses};
+  };
 }
 
 // At low health a succession of new locks can keep a retreat from ever

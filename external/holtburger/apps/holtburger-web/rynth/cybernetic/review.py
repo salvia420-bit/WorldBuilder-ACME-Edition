@@ -57,7 +57,8 @@ def journal(db, before, through):
          'activity','sample','xp','field-lock','hunt-result','outcome','decision','combat-yield',
          'departure','departure-result','detour','issue','confirmed','unconfirmed','development',
          'dungeon-review','dungeon-plan','dungeon-phase','dungeon-gate','dungeon-result','vital-query','health-review',
-         'trophy-pickup','trophy-result',
+         'trophy-pickup','trophy-result','field-detour','journey-detour','field-divert','continue-errand',
+         'interior-contact','interior-reserve','interior-release','journey-contract','field-rescue',
          'magic-link','magic-recall','magic-fallback','portal-yield','aura-result','skill-trained','magic-cancel',
          'door-appraisal','door-check','door-reposition','door-backout','door-backout-end',
          'shop-reroute','shop-approach-ended','dungeon-release','dungeon-rest','dungeon-recovery','loot-limit',
@@ -148,6 +149,11 @@ def summarize(prior, rows, end, levels=None):
                 modes.append(mode)
             if prev and not session_changed and dt <= 10000:
                 clocks["observed"] += dt
+                uses = (prev.get("pack") or {}).get("kitUses")
+                if (prev.get("hp") or 0) > 0 and type(uses) in (int, float) and uses >= 0:
+                    clocks["kitsObserved"] += dt
+                    if uses == 0:
+                        clocks["kitless"] += dt
                 if (prev.get("router") or {}).get("state") == "WALK":
                     clocks["walk"] += dt
                 if prev.get("action") in ("Combat", "Loot", "Supplies", "Unwedge"):
@@ -214,6 +220,17 @@ def summarize(prior, rows, end, levels=None):
             last_xp = at
         elif kind == "field-lock" and isinstance(e.get("metres"), (int, float)) and isfinite(e["metres"]):
             locks.append(e["metres"])
+            player, target = e.get("playerLevel"), e.get("level")
+            if all(type(x) in (int, float) and isfinite(x) and x > 0 for x in (player, target)):
+                counts["ratedLocks"] += 1
+                if target < .6 * player:
+                    counts["weakLocks"] += 1
+                    if e.get("attacking"):
+                        counts["weakLocksUnderAttack"] += 1
+                    if e.get("selected"):
+                        counts["weakLocksSelected"] += 1
+                elif .8 * player <= target <= 1.2 * player:
+                    counts["peerLocks"] += 1
             if e.get("withdrawing"):
                 counts["withdrawLocks"] += 1
             if e.get("goal") == "hunt" and e["metres"] > 5:
@@ -358,6 +375,24 @@ def summarize(prior, rows, end, levels=None):
             counts["dungeonReleases"] += 1
             if e.get("state") == "RETREAT":
                 counts["dungeonRetreatStalls"] += 1
+        elif kind == "field-detour":
+            counts["fieldDetours"] += 1
+        elif kind == "journey-detour":
+            counts["journeyDetours"] += 1
+        elif kind == "field-divert":
+            counts["fieldDiversions"] += 1
+        elif kind == "continue-errand":
+            counts["continuedErrands"] += 1
+        elif kind == "journey-contract":
+            counts["journeyContracts"] += 1
+        elif kind == "interior-contact":
+            counts["interiorContacts"] += 1
+        elif kind == "interior-reserve":
+            counts["interiorReserves"] += 1
+        elif kind == "interior-release":
+            counts["interiorReleases"] += 1
+        elif kind == "field-rescue":
+            counts["interiorAttempts" if e.get("interior") else "fieldRescues"] += 1
         elif kind == "loot-limit" and e.get("active"):
             counts["lootLimits"] += 1
         elif kind == "shop-reroute":
@@ -550,6 +585,8 @@ def summarize(prior, rows, end, levels=None):
             if (e.get("kitCost") or 0) > 0:
                 counts["kitOffers"] += 1
         elif kind == "confirmed":
+            if e.get("kind") == "recall" and e.get("rescue") and e.get("interior"):
+                counts["interiorReturns"] += 1
             if e.get("kind") == "door":
                 counts["doorOpens"] += 1
             if e.get("kind") in ("raise", "sell", "buy", "equip", "recall", "cram", "merge"):

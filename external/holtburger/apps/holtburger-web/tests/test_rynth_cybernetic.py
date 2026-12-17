@@ -181,6 +181,30 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(report["events"]["pathChecks"], 2)
         self.assertEqual(report["movement"]["returnPercent"], 50)
 
+    def test_indoor_rescues_are_distinct_from_dungeon_entries_and_attempts(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(1, "sample", dict(at=1, hp=80, pack={"kitUses": 0})),
+                (5, "field-lock", dict(at=5, metres=2, level=8, playerLevel=27, attacking=True)),
+                (6, "field-lock", dict(at=6, metres=3, level=30, playerLevel=27, selected=True)),
+                (7, "field-lock", dict(at=7, metres=3, level=8)),
+                (10, "interior-contact", dict(at=10, residents=25)),
+                (5001, "sample", dict(at=5001, hp=75, pack={"kitUses": 1})),
+                (5002, "interior-reserve", dict(at=5002, reason="withdrawal")),
+                (5003, "field-rescue", dict(at=5003, interior=0x7f66)),
+                (5004, "confirmed", dict(at=5004, kind="recall", rescue=True, interior=True)),
+                (9001, "sample", dict(at=9001, hp=70)),
+                (12001, "sample", dict(at=12001, hp=70))]
+        result = review.summarize(prior, rows, 12001)
+        self.assertEqual(result["seconds"]["kitless"], 5)
+        self.assertEqual(result["seconds"]["kitsObserved"], 9)
+        events = result["events"]
+        self.assertEqual(events["ratedLocks"], 2)
+        for metric in ["peerLocks", "weakLocks", "weakLocksUnderAttack", "interiorContacts",
+                       "interiorReserves", "interiorAttempts", "interiorReturns"]:
+            self.assertEqual(events[metric], 1)
+        for metric in ["weakLocksSelected", "dungeonEntries", "fieldRescues"]:
+            self.assertNotIn(metric, events)
+
     def test_report_separates_stamina_rest_from_health_and_held_kits_from_spent_charges(self):
         prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
         rows = [(1, "kit-reserve", dict(at=1, reason="stamina")),
