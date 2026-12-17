@@ -1711,3 +1711,31 @@ pilot already walking to the same stall, started within one second
 of arrival, with at least 0.5 m measured progress. Keep the original
 clock and require 24 m of fresh progress at subsequent reviews.
 Test both the observed timing and stationary and unrelated visits.
+
+### Which sighting is worth walking to?
+
+In the twelve hours ending 10:29 UTC on Dec 17 the three original
+pilots earned 45 near-level awards on 32 trips selected from mapped
+placements and 11 on 38 trips selected from historical sightings.
+Among the latter, twelve trips with at least two regional peer votes
+paid for only one peer encounter. These are observational counts.
+The trips differ in location, character, travel time and duration.
+
+One 1,408 m Mite Squire trip stalled after 244 seconds. All six nearby
+peer awards were for other creatures. Match the exact creature type
+within 144 m separately from the regional mix. Keep recent personal
+peer wins and current contacts. A single unsupported report at least
+900 m away can yield to an equal or higher tier that saves at least
+20% of the distance including the gate, recall and transfer costs.
+
+* A surface alternative needs a matching nearby award, two matching
+  placements, at most five eligible placements and no tight group of
+  four. The Stonehold group of five rats within 12 m fails this test.
+* A dungeon needs at least eight residents, 80% in range, and the
+  existing transfer, approach and return checks. ACC locates Tumerok
+  Cave and Tumerok Cavern near Redspire (dungeons-northwest-20261103h-226
+  and -234). They have 73 and 51 level 30 placements respectively.
+* Compare each exit against the local alternative before picking a
+  winner. Log the displaced sighting. A plan counts as neither arrival
+  nor XP. Test the case where a crowded high-scoring first exit masks
+  a second usable one. No improvement is inferred from the replay.

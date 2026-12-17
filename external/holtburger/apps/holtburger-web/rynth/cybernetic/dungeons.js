@@ -326,11 +326,11 @@ function connectionPlan(c,landing,review,grounds,town) {
   const site=connectedSite(c,landing,grounds);
   if (!site) return surface;
   const metres=distance(landing,site.gate);
-  return {dungeon:site.lb,destination:site.name,target:site.peak,samples:site.n,
+  return {dungeon:site.lb,destination:site.name,target:site.peak,samples:site.n,nearShare:site.nearShare,
     metres,score:3+site.score-metres/1200,reserveUses:8};
 }
 
-function townChoice(c,pose,review,admits,live,afterRest) {
+function townChoice(c,pose,review,admits,live,afterRest,competes) {
   const {memory:m,research,now}=c;
   const network=research.dungeons.network;
   if (!network || m.dungeons?.networkAfter>now || !review?.low ||
@@ -390,10 +390,13 @@ function townChoice(c,pose,review,admits,live,afterRest) {
       nearEntrance(linked.landing,[town.landing]) && linked;
     if (approach>720 && !direct) continue;
     const score=plan.score+(direct ? .5 : -approach/1200);
-    if (!best || best.plan.score<score)
-      best={lb:network.lb,gate:direct ? town.gate : via,town,direct:direct || undefined,
-        home:!direct && recall ? {...home} : undefined,
-        plan:{...plan,score,viaTown:town.name}};
+    if (best && best.plan.score>=score) continue;
+    const trip={lb:network.lb,gate:direct ? town.gate : via,town,direct:direct || undefined,
+      home:!direct && recall ? {...home} : undefined,
+      plan:{...plan,score,viaTown:town.name}};
+    // A high scoring trip that fails the local comparison must not
+    // hide another exit with a shorter, better-supported route.
+    if (competes(trip)) best=trip;
   }
   return best;
 }
@@ -688,8 +691,32 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
     const sparse=localPeer && localPeer.metres>600 && localPeer.mix.total>=6 &&
       3*localPeer.mix.matches<localPeer.mix.total;
     const outlier=localPeer?.outlier && localPeer.metres>240;
-    if ((!localPeer || sparse || lone || outlier) && (transfers.length || research.dungeons.network)) {
-      const town=townChoice(traveller,pose,sample,admits,live,afterRest);
+    const unconfirmed=localPeer?.source==="sighting" && localPeer.samples===1 &&
+      localPeer.metres>=900 && !(localPeer.placed>=2) && !localPeer.local && !localPeer.personal &&
+      !localPeer.awardNearby && !localPeer.recentPeer;
+    if ((!localPeer || sparse || lone || outlier || unconfirmed) && (transfers.length || research.dungeons.network)) {
+      function competes(t) {
+        const p=t.plan;
+        if (!localPeer || sparse && p.dungeon) return true;
+        if (!t.town || p.trial || p.recovering || p.target<localPeer.target) return false;
+        const approach=t.direct ? 0 : t.home ? distance(t.home,t.gate)+120 : distance(pose,t.gate);
+        const travel=p.metres+approach+120;
+        const shorter=unconfirmed && travel<=.8*localPeer.metres;
+        if (p.dungeon) return shorter && p.nearShare>=.8 && p.samples>=8;
+        if (p.source!=="atlas" || !(p.samples>=2 && p.placed>=2) ||
+            p.mix.total>=6 && p.mix.matches*3<p.mix.total) return false;
+        // Six nearby awards on a 1.4 km trip all came from other
+        // species. Only discount that regional bonus for a paid,
+        // uncrowded group at the same tier or better.
+        if (shorter && p.awardNearby && p.residents>=2 && p.placed<=5 &&
+            p.score>=localPeer.score-Math.max(0,localPeer.outcomes?.adjustment || 0)) return true;
+        if (!(lone || outlier) || p.score<localPeer.score+.5) return false;
+        // Where both local evidence sets strongly disagree with the
+        // report, allow a modest detour to a better-supported pair.
+        return travel<=localPeer.metres || outlier && travel<=Math.min(1200,localPeer.metres+600) &&
+          p.score>=localPeer.score+1 && !(p.outcomes?.total>=8 && p.outcomes.peers===0);
+      }
+      const town=townChoice(traveller,pose,sample,admits,live,afterRest,competes);
       // An available lower-tier dungeon that previously exhausted the
       // return reserve is a poor reason to veto a fresh surface test.
       const comparable=town && options.some(p=>{
@@ -699,26 +726,11 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
       if (town && (town.plan.target>=level*.8 ||
           !(local?.target>=town.plan.target || comparable)))
         transfers.push(town);
-      transfer=transfers.filter(t=>{
-        if (!localPeer || sparse && t.plan.dungeon) return true;
-        const p=t.plan;
-        // A lone distant report used to veto a closer, placed pair
-        // even after paying for the walk to the gate and the transfer.
-        // Compare matching tiers and leave real local groups alone.
-        if (!((lone || outlier) && t.town && p.source==="atlas" && !p.trial && !p.recovering &&
-            p.samples>=2 && p.placed>=2 && p.target>=localPeer.target &&
-            p.score>=localPeer.score+.5 && !(p.mix.total>=6 && p.mix.matches*3<p.mix.total))) return false;
-        const approach=t.direct ? 0 : t.home ? distance(t.home,t.gate)+120 : distance(pose,t.gate);
-        const travel=p.metres+approach+120;
-        // Where both local evidence sets strongly disagree with the
-        // report, allow a modest detour to a better-supported pair.
-        return travel<=localPeer.metres || outlier && travel<=Math.min(1200,localPeer.metres+600) &&
-          p.score>=localPeer.score+1 && !(p.outcomes?.total>=8 && p.outcomes.peers===0);
-      })
-        .sort((a,b)=>b.plan.score-a.plan.score)[0];
-      if (transfer && localPeer && !transfer.plan.dungeon)
+      transfer=transfers.filter(competes).sort((a,b)=>b.plan.score-a.plan.score)[0];
+      if (transfer && localPeer)
         transfer.plan.replacedSighting={wcid:localPeer.wcid,metres:localPeer.metres,source:localPeer.source,
-          personal:localPeer.personal,outlier:localPeer.outlier,awards:localPeer.outcomes};
+          personal:localPeer.personal,outlier:localPeer.outlier,awards:localPeer.outcomes,
+          awardNearby:localPeer.awardNearby,unconfirmed:unconfirmed || undefined};
     }
   }
   if (!transfer && empty && !inHub && !afterRest && !localPeer && !options.some(p=>p.nearShare>=.5))

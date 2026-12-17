@@ -1152,6 +1152,45 @@ test("two independently observed Town Network transfers can start a surface jour
       assert.ok(plan.replacedSighting.metres>plan.metres+120);
     }
   }
+  // Six peer awards close to a distant sighting. All six were for
+  // other creatures. The nearer field has a placed, paid pair.
+  for (const mode of ["pair","same","recent","live","unpaid","elsewhere","crowd","shorter","rank","danger"]) {
+    const {c,m,d,town,events}=make();
+    const point={...far,wcid:44,samples:1};
+    c.research.creatureLevels[44]=20;
+    c.research.grounds=[point];
+    m.yields={44:{n:1,sum:2000}};
+    const results=c.research.fieldResults=Array.from({length:6},(_,i)=>{
+      const wcid=i+51;
+      c.research.creatureLevels[wcid]=20;
+      return {...point,wcid};
+    });
+    if (mode==="same") results[0].wcid=44;
+    if (mode==="recent") evidence(m.prospects,"combat-yield",{wcid:51,gain:2000,pose:point,at:c.now-60000});
+    if (mode==="live") c.fieldSightings=new Map([[63,{...point,at:c.now}]]);
+    if (mode==="shorter") c.research.dungeons.network.gates=[{...start,objCellId:0x47220001}];
+    if (mode==="shorter") for (const p of town.grounds) p.objCellId=0x7b220001;
+    const a=town.grounds[0];
+    if (mode==="crowd") town.grounds.push({...a,x:8},{...a,x:11});
+    if (mode==="danger") town.grounds.push({...a,wcid:19,level:50});
+    if (mode!=="unpaid") results.push({...a,samples:1,y:mode==="elsewhere"?180:a.y});
+    if (mode==="rank") {
+      // The first gate has a higher raw score, but a tight crowd.
+      const alt={...town,gate:{...town.gate,wcid:477},name:"West",
+        landing:{...town.landing,objCellId:0x8a220001},grounds:[4,7,10,12,14,16].map(x=>
+          ({...a,x,objCellId:0x8b220001}))};
+      results.push({...alt.grounds[0],samples:3});
+      c.research.dungeons.network.towns.unshift(alt);
+    }
+    d.consider(pose,[],[]);
+    const plan=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(plan?.viaTown,["pair","rank"].includes(mode)?"East":undefined,mode);
+    if (plan) {
+      assert.equal(plan.replacedSighting.awards.peers,6);
+      assert.equal(plan.replacedSighting.awardNearby,false);
+      assert.equal(plan.replacedSighting.unconfirmed,true);
+    }
+  }
   // One old kill pooled with three other reports in a region that
   // repeatedly paid for weak encounters. A real pair is worth a
   // detour until it is contradicted or a local peer reappears.
@@ -1603,6 +1642,29 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     d.observe(insideOther,items,[]);
     assert.equal(m.dungeons.open.phase,"inside");
     assert.equal(m.dungeons.open.entry-at,100000);
+  }
+  for (const mode of ["dungeon","near","repeated","paid","recent","small","split","understocked","unsafe"]) {
+    const {c,m,d,other,source,events}=make(true);
+    const point={...pose,objCellId:mode==="near"?0x48220001:0x4b220001,wcid:44,
+      samples:mode==="repeated"?2:1};
+    c.research.grounds=[point];
+    if (mode==="paid") c.research.fieldResults=[point];
+    if (mode==="recent") {
+      c.research.creatureLevels[45]=20;
+      evidence(m.prospects,"combat-yield",{wcid:45,gain:2000,pose:point,at:c.now-30000});
+    }
+    if (mode==="small") other.n=other.population[0].n=7;
+    if (mode==="split") {
+      other.population[0].n=30;
+      other.population.push({wcid:5,level:8,n:10});
+    }
+    if (mode==="understocked") c.pack=()=>({kits:1,kitUses:7,burdenPercent:100});
+    if (mode==="unsafe") source.grounds.push(threat);
+    d.consider(pose,[],[]);
+    const selected=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(selected?.dungeon,mode==="dungeon"?other.lb:undefined,mode);
+    if (selected) assert.equal(selected.replacedSighting.unconfirmed,true);
+    assert.ok(!events.some(e=>e.type==="dungeon-enter"));
   }
   // Peer groups in walking range should also win over a low-level
   // dungeon, unless all the evidence is a lone distant outlier.

@@ -430,7 +430,7 @@ function fieldResults(c,here) {
     const center=xy(p);
     if (gap(center,here)>2600) continue;
     const votes=Math.min(3,p.samples);
-    rows.push({center,target,votes});
+    rows.push({center,target,wcid:+p.wcid,votes});
     if (target<.8*level || target>level) continue;
     const key=center.map(x=>Math.floor(x/144)).join(",")+"/"+p.wcid;
     let area=groups.get(key);
@@ -473,7 +473,13 @@ function fieldResults(c,here) {
     if (total<2) return;
     return {peers,total,adjustment:3*(peers-.5*total)/(total+4)};
   }
-  return {groups,compare,personal};
+  // A regional level mix is useful even when every receipt came from
+  // a different species. Keep the evidence for this lead separate.
+  function paid(p) {
+    const match=q=>+q.wcid===p.wcid && gap(q.center,p.center)<=144;
+    return rows.some(match) || personal.some(match);
+  }
+  return {groups,compare,personal,paid};
 }
 
 // Check the whole approach, including hazards sharing a generator
@@ -775,6 +781,8 @@ export function challengePlan(c,pose,review,remote,town) {
   for (const p of region) if (!remote || p.via === "placed") offer(p.wcid,xy(p),1,"atlas");
   if (!candidates.size) return;
   const composition=neighbourhood(c,here,region);
+  const recentPeer=p=>s.recent.some(q=>q.here && now>=q.at && now-q.at<=1800000 &&
+    gap(q.here,p.center)<=144 && r.creatureLevels[q.wcid]>=level*.8 && r.creatureLevels[q.wcid]<=level*1.2);
   const rate = s.receipts.filter(p=>now-p.at<=windowMs).reduce((a,b)=>a+b.gain,0)*60000/windowMs;
   let best;
   for (const p of candidates.values()) {
@@ -805,8 +813,7 @@ export function challengePlan(c,pose,review,remote,town) {
     // is enough to keep the ordinary comparison.
     const outlier=!remote && !p.local && !(p.personal>=2) && placed.length<2 &&
       mix.total>=8 && mix.matches*5<mix.total && outcomesHere?.total>=8 && outcomesHere.peers===0 &&
-      !s.recent.some(q=>q.here && now>=q.at && now-q.at<=1800000 && gap(q.here,p.center)<=144 &&
-        r.creatureLevels[q.wcid]>=level*.8 && r.creatureLevels[q.wcid]<=level*1.2);
+      !recentPeer(p);
     // A single far sighting amidst many observed lower-tier wins
     // repeatedly took five minutes to check. Wait for a second report,
     // a closer approach, or direct evidence that this tier is there.
@@ -818,8 +825,11 @@ export function challengePlan(c,pose,review,remote,town) {
     const peer=p.target>=.8*level;
     if (!best || (peer===(best.target>=.8*level) ? score>best.score : peer))
       best = {...p,score,mix,outcomes:outcomesHere,outlier:outlier || undefined,
+        residents:remote && cluster ? placed.filter(q=>q.wcid===p.wcid).length : undefined,
         placed:placed.length || undefined,typical,rate,mean:gain,challenge:true,fromLevel:mean,level,short:short || undefined};
   }
+  if (best && (remote || best.source==="sighting")) best.awardNearby=outcomes.paid(best);
+  if (best?.source==="sighting") best.recentPeer=recentPeer(best);
   return best;
 }
 
