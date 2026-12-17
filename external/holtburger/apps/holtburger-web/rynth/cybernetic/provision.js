@@ -231,26 +231,32 @@ export function provision(c) {
       if (!paid && memory.loot?.[guid]!==wcid) continue;
       held.add(guid);
       let result = assessed.get(guid);
-      if (result?.wcid !== wcid) {
+      // The server appraises a particular object. A five-dose refill
+      // and a leftover single share a WCID but need separate replies.
+      // Keep the original per-template limit for incidental loot.
+      const request=paid ? guid : -wcid;
+      if (result?.wcid !== wcid || result.awaiting && h.TryGetObjectAppraisal?.(guid)) {
         const flags = h.TryGetObjectDescFlags?.(guid);
         if (item.itemType === IT.MISC && !(flags & FOOD)) continue;
         const info = examine(h, item, flags);
         if (info.usable && !info.identified && !info.special && (info.booster == null || info.boost == null)) {
-          if (!requested.has(wcid) && requested.size < 32 && h.RequestId) {
+          if (!requested.has(request) && (paid || requested.size < 32) && h.RequestId) {
             if (nextId > c.now || memory.pending || memory.recoveringSince != null ||
                 bot.loot?.pendingItem || h.GetBusyState?.() || h.itemActionToken) continue;
             nextId = c.now + 2000;
-            requested.set(wcid, c.now);
+            requested.set(request, c.now);
             h.RequestId(guid);
           }
-          if (requested.has(wcid) && c.now < requested.get(wcid) + 5000) continue;
+          if (requested.has(request) && c.now < requested.get(request) + 5000) continue;
+          // A delayed response can still qualify this exact stack.
+          if (paid && requested.has(request)) info.awaiting=true;
         }
         result = { wcid, ...info };
         assessed.set(guid, result);
-        if (!logged.has(wcid)) {
-          logged.add(wcid);
+        if (!logged.has(request) && !info.awaiting) {
+          logged.add(request);
           emit("supply-assessed", { wcid, itemType: item.itemType, usable: info.usable, booster: info.booster, boost: info.boost,
-            special: info.special, identified: info.identified, kind: info.type });
+            special: info.special, identified: info.identified, kind: info.type, paidStack:paid ? item.stackSize:undefined });
         }
       }
       const vital = vitals[axes[result.type]];
@@ -279,6 +285,8 @@ export function provision(c) {
       }
     }
     for (const id of assessed.keys()) if (!held.has(id)) assessed.delete(id);
+    for (const ids of [requested,logged]) for (const id of ids.keys())
+      if (id>0 && !held.has(id)) ids.delete(id);
     // A UseDone can release the shared item token before a gem has
     // actually moved the character. Avoid an optional top-off during
     // that interval. A kit and RecallToLifestone can also compete

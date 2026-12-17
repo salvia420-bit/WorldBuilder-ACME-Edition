@@ -18,18 +18,35 @@ const jewelry=new Map([[294,"Amulet"],[295,"Bracelet"],[297,"Ring"],[621,"Heavy 
   [41487,"Mechanical Scarab"],[41488,"Top"]]);
 const cloth=new Set([121,124,127,128,130,132,133,134,2587,2589,2590,2591,2592,2593,2594,2595,2596,2597,
   2598,2600,2601,2602,28606,28607,28609]);
-const armor=new Set([42,44,45,46,55,59,63,67,68,80,84,85,89,92,93,96,101,108,112,115,413,414,415,554,7897,
-  25637,25643,25646,25647,25648,25650,25651,25652,25661,28621]);
-const hand=new Set([303,313,314,321,325,326,328,331,336,340,342,344,351,352,353,354,359,361,362,
-  3751,3754,3815,3816,3821,3822,3824,3826,3830,3835,3852,3870,3872,3875,3883,3886,3887,3901,3905,
-  4190,4192,4195,4196,4197,7772,7788,7790,7797,22162,22163,22164,22168,30556,30557,30561,30562,30566,
-  30567,30580,30581,30582,30584,30587,30591,30596,30599,30601,30606,30615,31759,31763,31764,31785,
-  31787,31788,31790,31794,45109]);
+// Ordinary low-tier cuts and one-handed loot from ACE Factories/Tables/Wcids.
+// Match the world template's skill to the live appraisal. Only the
+// trained Heavy subset also goes through the spare comparison below.
+const armor=new Set([35,37,38,40,41,42,43,45,46,48,51,52,53,54,55,57,58,59,61,62,63,64,66,67,68,69,
+  71,72,73,75,76,77,78,80,82,83,84,85,87,88,89,90,96,98,99,101,103,104,105,106,107,108,110,111,112,
+  113,114,115,116,413,414,415,416,550,552,554,723,793,7897,25636,25637,25638,25639,25640,25641,25642,
+  25643,25644,25645,25646,25647,25648,25649,25650,25651,25652,25661,28621]);
+const hand={
+  44:new Set([331,344,351,353,354,3751,3822,3824,3835,3883,4190,4192,4195,4196,4197,7772,22162,
+  22163,30580,30581,30582,30584,30587,30591,30601,31763,31764,31788,31790,45109]),
+  45:new Set([303,309,314,324,325,326,328,336,340,348,350,359,362,3754,3755,3756,3757,3766,3767,
+  3768,3769,3778,3779,3780,3781,3810,3811,3812,3813,3814,3815,3816,3817,3818,3819,3820,3821,3826,
+  3827,3828,3829,3842,3843,3844,3845,3853,3854,3855,3856,3873,3874,3875,3876,3877,3878,3879,3880,
+  3905,3906,3907,3908,3913,3914,3915,3916,7768,7787,7788,7789,7790,22164,22165,22166,22167,22168,
+  30561,30562,30563,30564,30565,30571,30572,30573,30574,30575,30611,30612,30613,30614,30615,31758,
+  31759,31760,31761,31762,45099,45100,45101,45102,45103]),
+  46:new Set([308,313,321,329,339,342,345,352,356,357,361,3762,3763,3764,3765,3774,3775,3776,3777,
+  3802,3803,3804,3805,3830,3831,3832,3833,3849,3850,3851,3852,3857,3858,3859,3860,3869,3870,3871,
+  3872,3885,3886,3887,3888,3897,3898,3899,3900,3901,3902,3903,3904,3909,3910,3911,3912,6853,7771,
+  7795,7796,7797,7798,22154,22155,22156,22157,22158,30556,30557,30558,30559,30560,30566,30567,
+  30568,30569,30570,30596,30597,30598,30599,30600,30606,30607,30608,30609,30610,31773,31774,31775,
+  31776,31777,31783,31784,31785,31786,31787,31793,31794,31795,31796,31797,45104,45105,45106,45107,
+  45118,45119,45120,45121,45122]),
+};
 
 // ACE slot 0x2000000, Two Handed Combat. Each ordinary template has
 // four elemental variants in the same order in the world database.
 const twoHanded=new Map();
-for (const [base,name] of [[40618,"Spadone"],[40623,"Quadrelle"],[40635,"Tetsubo"],[40818,"Corsesca"],
+for (const [base,name] of [[40618,"Spadone"],[40623,"Quadrelle"],[40635,"Tetsubo"],[40760,"Nodachi"],[40818,"Corsesca"],
   [41036,"Assagai"],[41041,"Magari Yari"],[41046,"Pike"],[41052,"Greataxe"],[41057,"Great Star Mace"],
   [41062,"Khanda-handled Mace"],[41067,"Shashqa"]])
   ["","Acid ","Lightning ","Flaming ","Frost "].forEach((prefix,k)=>twoHanded.set(base+k,prefix+name));
@@ -37,8 +54,13 @@ const twoHand=i=>i.itemType===1 && i.validLocations===0x2000000 &&
   twoHanded.has(i.wcid) && twoHanded.get(i.wcid)===i.name;
 
 export function townGuide(spells) {
-  const scrolls={},effects={};
+  const scrolls={},effects={},weaponEffects={};
   for(const [id,s] of Object.entries(spells)) {
+    // An untrained Frost Spear carried Defender V. Keep a very narrow
+    // extension for ordinary weapon auras, separate from scroll offers.
+    if (+id>0 && +id<2500 && s.school===3 && s.level===5 &&
+        /^Aura of (?:Heart Seeker|Defender|Blood Drinker|Swift Killer) Self V$/.test(s.name))
+      weaponEffects[id]=true;
     // Exclude cantrips, special spells and unknown effects. Keep all
     // Item and Life scrolls, including travel and recovery spells.
     if (!(s.level>=1 && s.level<=4 && / (?:I|II|III|IV)$/.test(s.name))) continue;
@@ -46,7 +68,7 @@ export function townGuide(spells) {
     const skill=({1:34,4:31,5:43})[s.school];
     if (skill) scrolls["Scroll of "+s.name.replace(/ I$/,"")]=skill;
   }
-  return {effects,scrolls};
+  return {effects,scrolls,weaponEffects};
 }
 
 export function tradeAppraisal(i) {
@@ -105,15 +127,19 @@ export function townGoods(host,items,m,guide,eligible) {
         stats.skills[54]?.training===1) offer(i);
     if (![1,2,4,8,256].includes(i.itemType)) continue;
     const a=identified(host,i);
-    if (!a || a.spellBook.length>3 || !a.spellBook.every(id=>guide.effects[id]===true)) continue;
+    if (!a || a.spellBook.length>3) continue;
+    const skill=a.weaponProfile?.weapon_skill;
+    const untrained=i.itemType===1 && [41,45,46].includes(skill) && stats.skills[skill]?.training===1;
+    if (!a.spellBook.every(id=>guide.effects[id]===true ||
+        untrained && guide.weaponEffects?.[id]===true)) continue;
     if (i.itemType===256 && i.validLocations===0x400000 && missile.get(id)===i.name &&
         (!i.weaponSkill || i.weaponSkill===47)) offer(i);
     if (i.itemType===8 && jewelry.get(id)===i.name) offer(i);
     if (twoHand(i) && stats.skills[41]?.training===1 && a.weaponProfile?.weapon_skill===41 &&
         (!i.weaponSkill || i.weaponSkill===41)) offer(i);
-    if (i.itemType===1 && i.validLocations===0x100000 && hand.has(id) &&
-        (!i.weaponSkill || i.weaponSkill===a.weaponProfile?.weapon_skill) && spareWeapon(a,old,stats)) {
-      if (a.weaponProfile.weapon_skill===44) offer(i,"heavy",1,a.weaponProfile.damage);
+    if (i.itemType===1 && i.validLocations===0x100000 && hand[skill]?.has(id) &&
+        (!i.weaponSkill || i.weaponSkill===skill) && spareWeapon(a,old,stats)) {
+      if (skill===44) offer(i,"heavy",1,a.weaponProfile.damage);
       else offer(i);
     }
     if ((i.itemType===2 && armor.has(id) || i.itemType===4 && cloth.has(id)) &&

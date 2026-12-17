@@ -465,6 +465,38 @@ test("a confirmed bottle is reserved in town, used by VT at 82 HP and zero stami
   assert.deepEqual(used,[42,5]);
 });
 
+test("a paid refill cannot hide the final elixir on a different stack",()=>{
+  const {c,h,m,items,st,used}=setup();
+  const requests=[],replies=new Map();
+  h.TryGetObjectIntProperty=()=>undefined;
+  h.RequestId=id=>requests.push(id);
+  h.TryGetObjectAppraisal=id=>replies.get(id);
+  const supplies=createSupplies({host:h,now:()=>c.now,log(){}});
+  c.bot.vt={support:{supplies}};
+  const refresh=provision(c);
+  const stack={...elixir,guid:41,stackSize:5},single={...elixir,guid:42};
+  items.push(stack,single);
+  m.supplied={41:{wcid:2470,remaining:5},42:{wcid:2470,remaining:1}};
+  const good={identifySuccess:true,properties:{ints:{BoosterEnum:4,BoostValue:65}}};
+  refresh(items,items);
+  replies.set(41,good);
+  c.now+=2100;
+  refresh(items,items);
+  assert.deepEqual(requests,[41,42]);
+  items.splice(items.indexOf(stack),1);
+  st.current=6;
+  c.now+=6000;
+  refresh(items,items);
+  assert.equal(supplies.slot.wants({inCombat:true}),false);
+  replies.set(42,good);
+  c.now+=250;
+  refresh(items,items);
+  assert.ok(supplies.slot.wants({inCombat:true}));
+  supplies.slot.tick({inCombat:true});
+  assert.deepEqual(requests,[41,42]);
+  assert.deepEqual(used,[42]);
+});
+
 test("ownership, spell, quest and appraisal guards survive the emergency",()=>{
   for(const reason of ["foreign","quest","inscription","retained","spell","wrong boost","unknown use","attuned","larger stack"]) {
     const {c,h,m,hp,st,items}=setup();

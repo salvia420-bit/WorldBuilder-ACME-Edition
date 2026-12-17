@@ -307,6 +307,26 @@ test("keep equipment, better rolls, trained options, unknown or rare effects and
   assert.deepEqual(room().goods,[]);
 });
 
+test("the drop template and appraisal must agree before selling untrained weapons",()=>{
+  const {add,room,stats}=setup();
+  const weapon=(wcid,name,skill,weight,spells=[])=>add(wcid,name,1,
+    {skill,weight,spells,validLocations:skill===41 ? 0x2000000 : 0x100000});
+  const spear=weapon(3876,"Frost Spear",45,682,[1604,1614]);
+  const claw=weapon(31786,"Lightning Claw",46,85);
+  const sword=weapon(40760,"Nodachi",41,550,[1589,1613]);
+  weapon(3876,"Frost Spear",46,682);
+  weapon(31786,"Lightning Claw",45,85);
+  weapon(40760,"Nodachi",45,550);
+  weapon(45120,"Lightning Hand Wraps",46,85,[2550]);
+  weapon(3876,"Frost Spear",45,682,[1605]);
+  add(294,"Amulet",8,{spells:[1604]});
+  add(312,"Light Crossbow",256,{validLocations:0x400000,spells:[1613,2550]});
+  assert.deepEqual(room().goods,[spear,sword,claw]);
+  stats.skills[45].training=2;
+  stats.skills[41].training=2;
+  assert.deepEqual(room().goods,[claw]);
+});
+
 test("compare each part of common armor with the gear actually worn",()=>{
   const {add,h,room}=setup();
   const al=new Map();
@@ -333,6 +353,10 @@ test("compare each part of common armor with the gear actually worn",()=>{
   waist.equipMask=0;
   al.set(waist.guid,90);
   assert.deepEqual(room().goods,[body,spare,boots,hammer]);
+  const cuirass=armor(25641,"Leather Cuirass",0x600,60);
+  assert.deepEqual(room().goods,[body,spare,boots,hammer]);
+  waist.equipMask=0x400;
+  assert.deepEqual(room().goods,[body,shirt,spare,boots,hammer,cuirass]);
 });
 
 test("appraise two-handed drops separately and sell only untrained, verified common weapons",()=>{
