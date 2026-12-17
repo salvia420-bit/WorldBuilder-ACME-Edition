@@ -65,8 +65,10 @@ export function rememberSupply(m,order,items) {
       order.kind==="buy" && order.stamina && spec!==rations)) return;
   const row=items.find(i=>i.guid && matches(i,spec) && !i.attuned && !i.bonded && !i.equipMask &&
     i.stackSize===order.amount && !i.requiresBackpackSlot);
-  if (row && count(items,spec.wcid)===order.amount)
+  if (row && count(items,spec.wcid)===order.amount) {
     (m.supplied ??= {})[row.guid]={wcid:spec.wcid,remaining:order.amount};
+    if (order.lightReserve && spec===potion && order.amount===1) m.lightReserveAt=m.elapsed;
+  }
 }
 export function recordedSupply(m,i) {
   const own=m.supplied?.[i.guid];
@@ -90,6 +92,16 @@ export function staminaNeeds(c,items,room) {
   const wanted=(strong ? [elixir,potion] : [potion,elixir]).filter(r=>
     coins>=reserve+r.value && loadAfter(c,r.weight)<=100);
   if (wanted.length) return {coins,reserve,wanted,strong};
+  // A pilot died at 107% with six kit charges and no stamina.
+  // shopOrder offers eligible excess gear first. If still above
+  // capacity after sales, allow one 15-burden dose per 15 minutes
+  // at a marginal cost of at most 0.1 percentage point. Never cross
+  // 100% to do this or count temporary Strength toward capacity.
+  const burden=bot.host.TryGetBurden?.(), base=loadAfter(c,0);
+  if (burden>100 && !m.burdenHold && d.n>=2 && d.low>=0 && d.low<=.12 &&
+      now-d.at<=1800000 && !(m.lightReserveAt>now-900000) &&
+      coins>=reserve+potion.value && loadAfter(c,potion.weight)<=Math.min(150,base+.1))
+    return {coins,reserve,wanted:[potion],strong,lightReserve:true};
 }
 
 export function staminaMarket(m,needs,shop,key,metres) {
@@ -124,12 +136,14 @@ export function staminaOrder(c,vendor,items,room,key) {
   for (const r of needs.wanted) {
     const row=stock.get(r.wcid);
     if (!row) continue;
-    const limit=needs.strong && r===potion ? 2:1;
+    const limit=needs.strong && r===potion && !needs.lightReserve ? 2:1;
     for(let amount=Math.min(limit,vendorRemaining(row));amount>=1;amount--) {
       const quoted=vendorLineCost(row,vendor,amount), projected=loadAfter(c,r.weight*amount);
-      if (!(quoted>0 && quoted<=needs.coins-needs.reserve && projected<=100)) continue;
+      if (!(quoted>0 && quoted<=needs.coins-needs.reserve &&
+          (needs.lightReserve ? projected<=Math.min(150,loadAfter(c,0)+.1) : projected<=100))) continue;
       return {kind:"buy",guid:vendor.vendorGuid,item:row.itemGuid,amount,wcid:r.wcid,stamina:true,
-        coins:needs.coins,before:0,quoted,projected:Math.ceil(projected)};
+        coins:needs.coins,before:0,quoted,projected:Math.ceil(projected),
+        ...(needs.lightReserve && {lightReserve:true})};
     }
   }
 }

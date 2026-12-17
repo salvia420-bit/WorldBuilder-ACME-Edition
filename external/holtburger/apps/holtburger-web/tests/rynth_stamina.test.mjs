@@ -90,6 +90,43 @@ test("live pricing and burden choose a light alternative before the reserve or c
   assert.equal(order(),undefined);
 });
 
+test("repeat exhaustion above capacity allows just one light dose after sales and never crosses capacity",()=>{
+  const {c,h,m,str,items,vendor,order}=setup();
+  h.TryGetBurden=()=>107;
+  observeStamina(c,0);
+  assert.equal(order(),undefined);
+  c.now=m.elapsed+=70000;
+  observeStamina(c,.6);
+  observeStamina(c,.1);
+  const purchase=order();
+  assert.equal(purchase.wcid,potion.wcid);
+  assert.equal(purchase.amount,1);
+  assert.equal(purchase.lightReserve,true);
+  assert.equal(purchase.projected,108);
+  vendor.items=[elixir];
+  assert.equal(order(),undefined);
+  vendor.items=[potion,elixir];
+  for (const value of [100,150,undefined]) {
+    h.TryGetBurden=()=>value;
+    assert.equal(order(),undefined);
+  }
+  h.TryGetBurden=()=>107;
+  str.current=str.base=95;
+  assert.equal(order(),undefined);
+  str.current=str.base=120;
+  m.burdenHold=true;
+  assert.equal(order(),undefined);
+  delete m.burdenHold;
+  rememberSupply(m,{...purchase,sent:true},[...items,{...potion,guid:50}]);
+  assert.equal(order(),undefined);
+  c.now=m.elapsed+=900000;
+  assert.equal(order().amount,1);
+  c.now=m.elapsed+=900001;
+  assert.equal(order(),undefined);
+  h.TryGetBurden=()=>92;
+  assert.equal(order().wcid,elixir.wcid);
+});
+
 test("a confirmed bottle is reserved in town, used by VT at 82 HP and zero stamina, then the kit is eligible again",()=>{
   const {c,h,m,hp,st,items,events,used,order}=setup();
   observeStamina(c,0);
