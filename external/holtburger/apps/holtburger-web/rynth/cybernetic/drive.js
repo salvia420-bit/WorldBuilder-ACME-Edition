@@ -36,7 +36,7 @@ import { abandonOnWithdrawal, blockedScout, clearingDanger, fieldRange, fieldStr
   retreatOptions, roamOptions, newThreat, saferHeading, turnScout, tryHop, stalledWalk, stalledContact, stalledBystander, recoveryContact,
   elevatedExit, elevatedStall } from "./roaming.js";
 import { fieldRoutes } from "./terrain.js";
-import { fieldStudy, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, passingThrough, travelRange, sharedQuarry } from "./prospect.js";
+import { fieldStudy, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, passingThrough, passLowerTarget, travelRange, sharedQuarry } from "./prospect.js";
 import { origin, prioritize } from "./learning.js";
 import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller, interiorReserve, blockedEscape, fatigueAttacker } from "./recovery.js";
 
@@ -381,7 +381,8 @@ export function drive(c) {
         c.goal?.quest || m.prospects?.open?.trial || !me.objCellId || !pos.objCellId ||
         isEnvCellId(me.objCellId) || isEnvCellId(pos.objCellId)) return false;
     const target=c.research.creatureLevels?.[h.TryGetObjectWcid(guid)];
-    return target>Math.max(level+3,1.2*level) && combat.underAttack?.()===false;
+    return target>Math.max(level+3,1.2*level) && combat.underAttack?.()===false ||
+      passLowerTarget(c,me,guid,metres,target);
   };
   if (study && !oldPreference) combat.preferredTargetFn = range => {
     if (c.goal?.kind!=="hunt" || !c.goal.guid || conserving || withdrawing || escaping() ||

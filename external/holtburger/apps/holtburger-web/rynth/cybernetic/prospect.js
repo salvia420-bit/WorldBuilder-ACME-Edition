@@ -418,6 +418,20 @@ export function travelRange(c,pose,live,range) {
   return low ? passive ? 0 : 2.5 : range;
 }
 
+// A mixed group keeps the ordinary scan radius for actual peers. Filter
+// just the individual low-tier pull, even between two scouting legs.
+// Preserve immediate contact, unknown levels, selected hunts and defence.
+export function passLowerTarget(c,pose,guid,metres,target) {
+  const {memory:m,goal:g,bot,stats}=c;
+  const level=stats?.level,run=m.prospects?.open;
+  if (!(level>=10 && target>0 && target<.8*level && metres>2.5 && m.quests.earlyExit &&
+      outside(pose) && !bot.combat.locked && bot.combat.underAttack?.()===false) ||
+      g?.guid===guid || g?.quest || g?.investigation || g?.search || g?.nest || m.assignment ||
+      m.research?.pair || m.withdrawing || m.fatigue || m.pending || run?.trial ||
+      m.dungeons?.open || m.recoveringSince!=null) return false;
+  return !!(run?.challenge && run.target>=.8*level || encounterReview(c)?.low);
+}
+
 // A successful five-minute trial is not a reason to leave. Retain
 // the local group while it is yielding peers. A dry spell, a level
 // change, a dangerous pursuer or dwindling supplies can end the hold.
@@ -1124,6 +1138,15 @@ export function fieldStudy(c) {
     if (run.arrived != null) {
       if (run.challenge) {
         countMatches();
+        // Matching a level-20 waypoint does not make it a productive
+        // level-30 hunt. Stop measuring once the same area has paid six
+        // times without a peer, unless there is already one in sight.
+        if (run.target<.8*run.level && !run.near && run.known>=6 && c.now-run.arrived>=90000 &&
+            !c.bot?.combat?.locked && !m.assignment && !m.pending && Array.isArray(live) &&
+            !live.some(p=>p.kind==="creature" && outside(p) &&
+              c.research.creatureLevels[p.wcid]>=.8*run.level &&
+              c.research.creatureLevels[p.wcid]<=1.2*run.level && gap(xy(p),xy(pose))<=72))
+          return finish("below-level");
         if (!run.matched && !run.near && c.now-run.arrived >= 90000) {
           if (c.now-run.arrived<125000) {
             const level=siteFight(c,run,pose,live);

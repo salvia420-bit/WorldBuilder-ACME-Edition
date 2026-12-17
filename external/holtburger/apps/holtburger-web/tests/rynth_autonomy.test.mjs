@@ -29,7 +29,7 @@ import { worldX, worldY } from "../rynth/nav_frame.js";
 import { supportsAutonomy } from "../rynth/cybernetic/store.mjs";
 import { fieldRest, fieldWithdrawal, fieldFatigue, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { choosePosture, postureStudy } from "../rynth/cybernetic/posture.js";
-import { evidence, replayProspects, restorePrey, reconsiderInterrupted, destination, fieldStudy, challengePlan, encounterReview, productiveGroup, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, travelRange } from "../rynth/cybernetic/prospect.js";
+import { evidence, replayProspects, restorePrey, reconsiderInterrupted, destination, fieldStudy, challengePlan, encounterReview, productiveGroup, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, travelRange, passLowerTarget } from "../rynth/cybernetic/prospect.js";
 
 const pose = { objCellId: 0xabcd0001, x: 6, y: 12, z: 4 };
 const stats = { level: 5, vitals: { 1: { current: 50, max: 50 } }, skills: {}, attributes: {} };
@@ -790,6 +790,55 @@ function rangeFixture() {
   const options = [{ ...pose, kind: "hunt", guid: 41, score: 80 }, leg(-42), leg(54)];
   return { c, m, study, s, target, events, options };
 }
+
+test("mixed scans keep peers without volunteering to fight the nearest weak bystander",()=>{
+  const {c,m}=rangeFixture();
+  m.quests.earlyExit=true;
+  c.stats.level=30;
+  c.research={creatureLevels:{8:8,44:30}};
+  c.bot={combat:{underAttack:()=>false}};
+  const skip=(id=123,d=4,level=20)=>passLowerTarget(c,pose,id,d,level);
+  assert.equal(skip(),true);
+  assert.equal(skip(123,2.5),false);
+  assert.equal(skip(123,4,24),false);
+  assert.equal(skip(123,5,0),false);
+  c.goal={kind:"hunt",guid:123};
+  assert.equal(skip(),false);
+  assert.equal(skip(124),true);
+  c.bot.combat.underAttack=()=>true;
+  assert.equal(skip(124),false);
+  c.bot.combat.underAttack=()=>false;
+  m.prospects.recent=[];
+  assert.equal(skip(124),false);
+  m.prospects.open={challenge:true,target:30};
+  assert.equal(skip(124),true);
+  m.assignment={};
+  assert.equal(skip(124),false);
+});
+
+test("a bridge hunt that pays six times without peers yields to the next field review",()=>{
+  for(const mode of ["dry","seen","paid","early","combat"]) {
+    const {c,m,study,s,target,options,events}=rangeFixture();
+    c.stats.level=25;
+    c.research={creatureLevels:{8:8,44:20,66:25},regional:[]};
+    c.bot={combat:{locked:0,underAttack:()=>false}};
+    c.pack=()=>({kits:1,kitUses:8});
+    assert.ok(study.steer(options,pose)[0].journey);
+    m.elapsed+=100000;
+    study.observe(target,[]);
+    s.open.target=18;
+    c.research.creatureLevels[44]=18;
+    for(let i=0;i<6;i++) evidence(s,"combat-yield",{at:m.elapsed+2000*i,pose:target,gain:1200,
+      wcid:i===4 && mode==="paid" ? 66:44});
+    m.elapsed+=mode==="early"?85000:91000;
+    if(mode==="combat") c.bot.combat.locked=123;
+    study.observe(target,mode==="seen" ? [{...target,kind:"creature",guid:123,wcid:66}]:[]);
+    if(mode==="dry") {
+      assert.equal(events.at(-1).reason,"below-level");
+      assert.equal(events.at(-1).better,false);
+    } else assert.ok(s.open,mode);
+  }
+});
 
 test("an active journey bends around a live lower group without reversing or avoiding its peers", () => {
   for(const level of [8,15,20,undefined]) {
