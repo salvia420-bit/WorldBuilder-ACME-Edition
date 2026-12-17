@@ -374,6 +374,27 @@ test("a restock walk pinned by a fight short of a shop can be replanned once wit
   assert.equal(resumeApproach({...late,streetLock:{pose:p,at:98000}},p,105000),false);
 });
 
+test("a kit cannot fund a low-stamina chase of an unfamiliar higher-level creature",()=>{
+  const memory=freshMemory(1);
+  memory.quests.earlyExit=true;
+  const stats={level:29,vitals:{1:{max:152,current:152},3:{max:217,current:57}}};
+  const target={...pose,x:58,guid:124,wcid:29052,kind:"creature",name:"Ruschk Fledgemaster",level:30};
+  const hunt=(p=target,autonomous=true)=>goals({pose,memory,live:[p],atlas:[],stats,adaptive:true,
+    items:[{guid:1,wcid:628,name:"Healing Kit",uses:11}],autonomous}).some(g=>g.kind==="hunt");
+  assert.ok(!hunt());
+  assert.ok(hunt({...target,x:17}));
+  assert.ok(hunt({...target,level:29}));
+  assert.ok(hunt(target,false));
+  memory.yields={29052:{n:1,sum:5200}};
+  assert.ok(hunt());
+  stats.vitals[1].current=100;
+  assert.ok(!hunt());
+  stats.vitals[1].current=152;
+  stats.vitals[3].current=76;
+  delete memory.yields;
+  assert.ok(hunt());
+});
+
 test("leaving an outgrown field reduces voluntary low pulls even between walks and preserves defence",()=>{
   const memory=freshMemory(1);
   memory.quests.earlyExit=true;

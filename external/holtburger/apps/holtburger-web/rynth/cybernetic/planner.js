@@ -649,6 +649,11 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
         // and out of supplies. This leaves defensive contacts available.
         if (hp?.max > 0 && hp.current < (p.level > stats.level ? .90 : .55)*hp.max &&
             !items.some(healingKit)) continue;
+        // A heal restored the bar at the start of a 52 m chase but
+        // spent another ten stamina. Use the same reserve as a field
+        // challenge for an unfamiliar step up or incomplete recovery.
+        if (p.level>stats.level && stamina?.max>0 && stamina.current<.35*stamina.max &&
+            (!(row?.n>0 && row.sum>0) || !(hp?.current>=.9*hp?.max))) continue;
         if (memory.fatigueAfter > memory.elapsed && stamina?.max > 0 &&
             stamina.current >= 0 && stamina.current <= stamina.max * .12) continue;
       }

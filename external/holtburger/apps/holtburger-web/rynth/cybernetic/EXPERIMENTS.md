@@ -2023,3 +2023,17 @@ cell. Try both sides of the original leg, then back up, preferring a
 recent position on the same floor. Keep the original three-attempt
 limit, approach and door legs. Test with the measured stop and record
 replacements for comparison with live crossings.
+
+### The reserve for a new higher-level pursuit
+
+At 11:55:17 Clean-adaptive started a 52 m pursuit of a Ruschk
+Fledgemaster. ACC creatures-minor-families-4-20261103h-89 and the
+world template agree on level 30. The character was level 29 with
+no earlier win against this template. Healing restored HP to 152
+while stamina fell to 57/217. The pilot lost 136 HP between samples,
+a kit failed and the character died at 11:55:48. The journal cannot
+attribute every hit or establish that more stamina would have saved it.
+
+Apply the existing 35% challenge reserve before voluntarily pursuing
+a higher-level creature without prior wins or with HP below 90%.
+Keep immediate defense, equal-level hunts and quest contacts available.
