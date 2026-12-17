@@ -1204,6 +1204,7 @@ export function dungeonStudy(c,field) {
       cells: Object.keys(run.cells || {}).length, encounters:run.encounters,
       xp, rate: actual, indoorRate: rate(indoorXp,indoorMs), comparisonRate, previousRate: run.baseline,
       entryUses: run.entryUses, remainingUses: c.pack()?.kitUses, crowd:run.maxCrowd,
+      maxPresent:run.maxPresent,maxAhead:run.maxAhead,maxPursuit:run.maxPursuit,crowdSource:run.crowdSource,
       minHp: run.minHp, minStamina: run.minStamina, staminaPerKill: prior.staminaPerKill,
       returnMs: run.exit != null ? c.now - run.exit : undefined, exitHp: run.exitHp,
       landingHp:run.returned ? hp.current : undefined, recallLoss, returnFloor:run.returnFloor,
@@ -1711,12 +1712,14 @@ export function dungeonStudy(c,field) {
         run.scanAfter=c.now+500;
         const pressure=pressureAt(graph,live,excluded);
         const present=pressure.present(pose);
+        run.maxPresent=Math.max(run.maxPresent || 0,present);
         run.maxCrowd=Math.max(run.maxCrowd || 0,present);
         if (present>pressure.limit) {
           run.surrounded ??= c.now;
           if (present>=pressure.limit+2 || c.now-run.surrounded>=1000) {
             emit("dungeon-group",{lb:run.lb,maximum:present,limit:pressure.limit,
               present,cell:pose.objCellId,combat:!!bot.combat.locked,uses:c.pack()?.kitUses});
+            run.crowdSource="present";
             return leave("crowded",pose);
           }
         } else delete run.surrounded;
@@ -1831,6 +1834,8 @@ export function dungeonStudy(c,field) {
     if (run.phase === "inside") {
       const pressure = pressureAt(graph,live,excluded);
       const goals = roomGoals(graph,pose,trophyChoices(c,pose,choices,graph),run,m,excluded,pressure);
+      run.maxAhead=Math.max(run.maxAhead || 0,pressure.maximum);
+      if (pressure.pursuit) run.maxPursuit=Math.max(run.maxPursuit || 0,pressure.pursuit);
       run.maxCrowd = Math.max(run.maxCrowd || 0,pressure.maximum);
       if (pressure.blocked && !(run.crowdAfter > c.now)) {
         run.crowdAfter = c.now + 15000;
@@ -1840,7 +1845,10 @@ export function dungeonStudy(c,field) {
       }
       if (pressure.blocked && !goals.length) {
         run.crowded ??= c.now;
-        if (c.now - run.crowded >= 2000) leave("crowded",pose);
+        if (c.now - run.crowded >= 2000) {
+          run.crowdSource="route";
+          leave("crowded",pose);
+        }
       } else delete run.crowded;
       return goals;
     }

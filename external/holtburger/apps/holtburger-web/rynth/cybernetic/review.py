@@ -474,9 +474,13 @@ def summarize(prior, rows, end, levels=None):
             trips.append(include(e, "at name lb reason entered prepMs travelMs duration indoorMs cells indoorXp "
                                     "indoorKills xp rate indoorRate comparisonRate previousRate entryUses remainingUses minHp minStamina "
                                     "staminaPerKill returnMs exitHp landingHp recallLoss returnFloor closeCall controlled crowd won weak reward "
+                                    "maxPresent maxAhead maxPursuit crowdSource "
                                     "contact refusal gateAfter hubAfter pathMisses until trophy collected encounters "
                                     "surfaceExit surfaceArrival"))
             counts["dungeonResults"] += 1
+            if e.get("reason") == "crowded":
+                source = e.get("crowdSource")
+                counts[{"present": "crowdedNearby", "route": "crowdedRoute"}.get(source, "crowdedUnknown")] += 1
             if e.get("surfaceArrival") is True:
                 counts["surfaceArrivals"] += 1
             if e.get("reason") == "reserve":
@@ -824,7 +828,8 @@ def encounter_monitor(home, names, end, minutes=25, baseline_end=None):
                  "aurasActive","conversionLearned","portalTies","portalRecalls","lifestoneSpellRecalls",
                  "bottlesBought","bottlesUsed","staminaFoodUsed","reportedStamina","rationsMade",
                  "staminaIncidents","revitalized","zeroHeals","sell",
-                 "pursuitRetreats","doorStateDisagreements","saleProceeds","distinctBuyers",
+                 "pursuitRetreats","crowdedNearby","crowdedRoute","crowdedUnknown",
+                 "doorStateDisagreements","saleProceeds","distinctBuyers",
                  "handyKitsBought","elixirsBought","tapersBought","leadBought","fociBought","tierOneAurasLearned",
                  "trophyPlans","trophyPickups","trophyTransfers","trophyTurnIns","trophyUnconfirmed","trophyXp")
         runs = {}

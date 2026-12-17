@@ -442,6 +442,19 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(r["healthReview"]["target"], 128)
         self.assertEqual(len(r["dungeonResults"]), 2)
 
+    def test_crowd_reports_distinguish_nearby_threats_from_rejected_paths(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(1, "dungeon-result", dict(entered=True, reason="crowded", crowd=8)),
+                (2, "dungeon-result", dict(entered=True, reason="crowded", crowdSource="route",
+                                           maxPresent=0, maxAhead=9, maxPursuit=6)),
+                (3, "dungeon-result", dict(entered=True, reason="crowded", crowdSource="present", maxPresent=4)),
+                (4, "dungeon-result", dict(entered=True, reason="stamina", maxPresent=2))]
+        r = review.summarize(prior, rows, 5)
+        for key in ("crowdedNearby", "crowdedRoute", "crowdedUnknown"):
+            self.assertEqual(r["events"][key], 1)
+        route = r["dungeonResults"][1]
+        self.assertEqual([route[k] for k in ("maxPresent", "maxAhead", "maxPursuit")], [0, 9, 6])
+
     def test_surface_attempts_and_contracts_need_separate_receipts(self):
         prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
         rows = [(1, "surface-exit", {}), (2, "dungeon-result", dict(entered=True, surfaceExit=1)),

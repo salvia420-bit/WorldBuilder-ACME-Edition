@@ -3068,6 +3068,8 @@ test("a live crowd can force a return during a lock but not through a closed doo
   m.elapsed+=1000;
   d.observe(inside,items,group,graph);
   assert.equal(m.dungeons.open.reason,"crowded");
+  assert.equal(m.dungeons.open.maxPresent,4);
+  assert.equal(m.dungeons.open.crowdSource,"present");
   assert.equal(events.find(e=>e.type==="dungeon-group").combat,true);
 });
 
