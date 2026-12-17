@@ -427,7 +427,7 @@ export function transactions(c) {
     if (p.kind === "cram") m.metrics.packMoves = (m.metrics.packMoves || 0) + 1;
     if (p.kind === "raise") {
       m.metrics.raises++;
-      if (p.group==="skills" && p.id===32) {
+      if (p.group==="skills" && p.id===32 || p.practice) {
         m.practiceAfter=c.now+9000;
         m.practiceXp=m.lastXp;
       }

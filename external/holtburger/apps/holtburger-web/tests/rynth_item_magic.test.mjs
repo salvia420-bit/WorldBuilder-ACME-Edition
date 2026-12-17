@@ -732,6 +732,53 @@ test("a live aura receipt can fund practice to the next tier without a higher sc
   assert.equal(magicRank(c),undefined);
 });
 
+test("practice compares four Focus or Self points with a skill rank and waits for the real increase",()=>{
+  const {c,m,host,row,sheet,items}=ready();
+  const raises=[];
+  host.TryGetKnownSpells=()=>[35];
+  host.RaiseAttribute=(id,cost)=>!!raises.push([id,cost]);
+  Object.assign(row,{current:99,base:94,ranks:89,nextCost:41805});
+  sheet();
+  c.stats.unspentXp=500;
+  const focus={base:10,ranks:0,nextCost:110},self={...focus};
+  c.stats.attributes={5:focus,6:self};
+  c.health={pressure:.2,deficit:0,load:{percent:98}};
+  c.life={conversion:{training:2}};
+  assert.equal(magicRank(c),undefined);
+  m.auraAt=c.now-1;
+  m.lastXp=m.practiceXp=9000000;
+  const request={kind:"raise",...magicRank(c)},tx=transactions(c);
+  assert.deepEqual(request,{kind:"raise",key:"attributes:6",group:"attributes",id:6,
+    before:0,cost:110,practice:true});
+  assert.equal(tx.issue(request),true);
+  assert.deepEqual(raises,[[6,110]]);
+  tx.reconcile({},items);
+  assert.ok(m.pending);
+  assert.ok(!m.practiceAfter);
+  Object.assign(self,{base:11,ranks:1,nextCost:130});
+  tx.reconcile({},items);
+  assert.ok(!m.pending);
+  assert.equal(m.practiceAfter,c.now+9000);
+  assert.equal(magicRank(c),undefined);
+  c.now=m.practiceAfter;
+  assert.equal(magicRank(c).id,5);
+  m.cooldown["attributes:5"]=c.now+5000;
+  assert.equal(magicRank(c).id,6);
+  c.stats.unspentXp=100000;
+  row.nextCost=520;
+  assert.equal(magicRank(c).id,32);
+  row.nextCost=521;
+  assert.equal(magicRank(c).id,6);
+  for(const [state,key,value] of [[c.health,"pressure",.4],[c.health,"deficit",3],[c.health,"vitae",{}],
+      [c.health.load,"percent",101],[c.life.conversion,"training",1],[self,"nextCost",0],
+      [self,"ranks",undefined],[c,"kitUses",5]]) {
+    const original=state[key];
+    state[key]=value;
+    assert.equal(magicRank(c).id,32,key);
+    state[key]=original;
+  }
+});
+
 test("small XP awards can fund a single practice rank without outranking health or holding a dry budget",()=>{
   const {c,m,host,row,sheet}=ready();
   host.TryGetKnownSpells=()=>[35];

@@ -139,18 +139,30 @@ export function magicRank(c) {
       (c.stats.level>=18 && travel.primaryTie && travel.primaryRecall ? 4 : c.stats.level>=12 ? 3:2) : 1;
   const tier=Math.max(learned,aim);
   if (!(row.base<TIER_DEFAULTS[tier-1] && row.current<TIER_DEFAULTS[tier-1])) return;
+  let order={group:"skills",id:itemSkill,key:"skills:"+itemSkill,before:row.ranks,cost:row.nextCost};
   if (aim>learned && sheet.tier>=learned) {
     if (m.practiceAfter>c.now) return;
+    // ACC's (Focus + Self) / 4 also helps Mana Conversion via the
+    // same attributes. Compare the marginal cost of four points with
+    // one direct skill rank. Reprice after each confirmed increase.
+    if (c.life?.conversion?.training>=2 && c.kitUses>=6 && c.health?.pressure<=.3 &&
+        !c.health.vitae && c.health.deficit<3 && !(c.health.load?.percent>100)) {
+      for (const id of [6,5]) {
+        const a=c.stats.attributes?.[id], key="attributes:"+id;
+        if (a?.base>0 && Number.isInteger(a.ranks) && a.ranks>=0 && Number.isSafeInteger(a.nextCost) &&
+            a.nextCost>0 && 4*a.nextCost<row.nextCost && a.nextCost<order.cost && !(m.cooldown[key]>c.now))
+          order={group:"attributes",id,key,before:a.ranks,cost:a.nextCost,practice:true};
+      }
+    }
     // Small individual awards never build a double balance while
     // cheaper ranks are available. After eight rank costs have been
     // earned since the previous purchase, save for one rank. Let go
     // on pressure, a health deficit or a pause in earnings.
-    if (row.nextCost*2>c.stats.unspentXp) {
-      if (!(m.lastXp-m.practiceXp>=8*row.nextCost && c.health?.pressure<.3 &&
+    if (order.cost*2>c.stats.unspentXp) {
+      if (!(m.lastXp-m.practiceXp>=8*order.cost && c.health?.pressure<.3 &&
             c.health.deficit<3 && !c.health.vitae && c.now-m.metrics.lastXpMs<45000)) return;
-      if (c.stats.unspentXp<row.nextCost) return {saving:true,cost:row.nextCost};
+      if (c.stats.unspentXp<order.cost) return {saving:true,cost:order.cost};
     }
   }
-  if (!affordable(row)) return;
-  return {group:"skills",id:itemSkill,key:"skills:"+itemSkill,before:row.ranks,cost:row.nextCost};
+  if (order.cost<=c.stats.unspentXp) return order;
 }
