@@ -189,6 +189,17 @@ function kitReserve(items,room) {
     Math.max(0,room.freeItemSlots-8));
 }
 
+// Field left the first two buyers at 48% burden, still carrying 22
+// ordinary offers. Recent exhaustion and no reserve can make a final
+// sale at a known elixir supplier worthwhile even after unloading.
+export function needsElixirStop(c,items) {
+  const {memory:m,now,stats}=c, d=m.staminaDemand, g=c.research?.stamina;
+  return g?.elixir===elixir.wcid && !!g.refs?.length && d?.level<=stats.level &&
+    d.at>=0 && d.at<=now && now-d.at<3600000 && d.n>=1 && d.low>=0 &&
+    (d.low<=.12 || d.n>=2 && d.low<=.25) && count(items,273)>=500 &&
+    !items.some(i=>supplies.some(r=>i.wcid===r.wcid));
+}
+
 export function staminaMarket(m,needs,shop,key,metres) {
   const site=m.markets?.[key];
   if (!needs || shop.kind!=="vendor" || !(metres<=450) || m.cooldown[key]>m.elapsed ||

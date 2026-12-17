@@ -123,7 +123,7 @@ test("town visits follow the outstanding goods across categories and honor live 
 });
 
 test("finish an interrupted multi-vendor sale at a proven pawn shop in another town",()=>{
-  const {h,c,items,m,add}=healer();
+  const {h,c,items,m,add,cash}=healer();
   c.kitUses=17;
   c.bot.combat={underAttack:()=>false};
   c.health={pressure:.1,deficit:0};
@@ -166,6 +166,28 @@ test("finish an interrupted multi-vendor sale at a proven pawn shop in another t
   }
   c.health={pressure:.1,deficit:0};
   delete m.injury;
+  c.research.stamina={elixir:2470,refs:["acc"]};
+  pack.burdenPercent=48;
+  h.TryGetBurden=()=>pack.burdenPercent;
+  const dose={...seen,predicate:"soldElixirInside"};
+  m.staminaDemand={at:c.now-110000,n:2,low:0,level:30};
+  assert.equal(trip(),undefined);
+  c.research.evidence.push(dose);
+  assert.equal(trip().plan.pawn,key);
+  for (const [obj,k,v] of [[m.staminaDemand,"low",.5],[dose,"until",0],[dose,"value",p.objCellId+1],
+    [m.staminaDemand,"at",c.now+1],[m.staminaDemand,"level",31],[cash,"stackSize",20]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(trip(),undefined,k);
+    obj[k]=old;
+  }
+  for(const wcid of [378,2470,23329]) {
+    items.push({wcid,stackSize:1});
+    assert.equal(trip(),undefined);
+    items.pop();
+  }
+  delete m.staminaDemand;
+  c.research.evidence.pop();
+  pack.burdenPercent=92;
   for(const [obj,k,v] of [[first,"sold",-1],[second,"blocked",0],[seen,"until",0],
     [seen,"value",p.objCellId+1],[seen,"predicate","blockedApproach"],[p,"name","Different"],
     [m.markets,key,{blocked:1}],[m.cooldown,key,c.now+1],[pack,"burdenPercent",103]]) {

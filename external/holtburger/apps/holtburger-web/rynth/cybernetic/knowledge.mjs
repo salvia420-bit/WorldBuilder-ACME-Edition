@@ -134,10 +134,12 @@ export function collectEvidence(root, atlas, current) {
                 shop={id,key:e.key,guid:order.guid,from:order.from,at:e.at};
               if (approach?.key === e.key) visits.set(e.key, { ...approach, predicate: "openedShop" });
             }
-            // Share only the existence of a successful kit sale at a
-            // unique placement. No price or player inventory
-            // is evidence about what the next visitor can afford.
-            if (order.kind==="buy" && order.wcid===628 && e.spent>0 && shop?.key===e.key &&
+            // A receipt proves this counter has supplied a particular
+            // item. A new visitor must get a fresh price and stock list.
+            const elixir=order.wcid===2470 && e.wcid===2470 && order.stamina && e.stamina &&
+              Number.isInteger(order.amount) && order.amount>0 && order.amount===e.amount &&
+              order.quoted===e.quoted && e.quoted===e.spent;
+            if (order.kind==="buy" && (order.wcid===628 || elixir) && e.spent>0 && shop?.key===e.key &&
                 shop.id===id && shop.guid===order.guid && order.at>=shop.at &&
                 e.at>=order.at && e.at-shop.at<=15000 && actor.kind==="vendor") {
               const matches=atlas.prepare(`SELECT cell objCellId,x,y,z FROM placement
@@ -148,9 +150,9 @@ export function collectEvidence(root, atlas, current) {
                 if ((cell&65535)>=256 && cell===shop.from.objCellId && shop.from.cellResolved!==false &&
                     Number.isSafeInteger(stamp) && stamp>0 && stamp<=now &&
                     Math.floor(stamp/3600000)+6>Math.floor(now/3600000)) {
-                  const report=note(id,"soldKitInside",cell);
+                  const report=note(id,elixir ? "soldElixirInside":"soldKitInside",cell);
                   report.until=Math.min(report.until??Infinity,(Math.floor(stamp/3600000)+6)*3600000);
-                } else if ((cell&65535)>=1 && (cell&65535)<=64) note(id,"soldKitAt",cell);
+                } else if (!elixir && (cell&65535)>=1 && (cell&65535)<=64) note(id,"soldKitAt",cell);
               }
             }
             if (actor.kind === "npc" && actor.name === order.name && order.received &&

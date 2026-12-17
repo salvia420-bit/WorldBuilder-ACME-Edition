@@ -8,7 +8,7 @@ import { focusSellers, localAlternative, localPreparation, paidStall, pawnBuyers
 import { healer, retrySupplier, tradeRoom, paidOffers, repeatedLoad } from "./economy.js";
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
-import { repeatedDepletion } from "./stamina.js";
+import { needsElixirStop, repeatedDepletion } from "./stamina.js";
 import { portalApproach, roomGoals, roomPressure } from "./rooms.js";
 import { dungeonRecovery, fasterStaminaRest } from "./recovery.js";
 import { gateContact, portalRefusal } from "./access.js";
@@ -679,7 +679,7 @@ function shoppingTrip(c,pose,items,live,admits,pack) {
     const transfer=focusTrip(c,pose,items,live,admits,pack);
     if (transfer) return transfer;
   }
-  if (low && (pack.burdenPercent>=90 || pack.free<12))
+  if (low && (pack.burdenPercent>=90 || pack.free<12) || needsElixirStop(c,items))
     return counterTrip(c,pose,items,live,admits,pack,true);
 }
 

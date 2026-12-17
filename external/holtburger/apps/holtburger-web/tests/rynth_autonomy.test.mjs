@@ -2105,8 +2105,19 @@ test("a paired indoor shop receipt only identifies an observed place to seek a k
     add("issue",{at:25,key,kind:"buy",guid:mode==="other"?12:11,wcid:mode==="spells"?99:628,sent:true});
     add(mode==="failed"?"unconfirmed":"confirmed",{at:mode==="late"?15200:30,key,kind:"buy",spent:mode==="free"?0:17});
   }
+  for (const mode of ["ok","mismatch","wrong","no-flag","refused","other"]) {
+    const from={objCellId:2847015188,x:81.8,y:75,z:94};
+    add("issue",{at:40,key,kind:"shop",guid:11,name:"Pawn Shopkeep",sent:true,from});
+    add("confirmed",{at:45,key,kind:"shop"});
+    const buy={key,kind:"buy",wcid:2470,amount:11,stamina:true,quoted:2805};
+    add("issue",{at:50,...buy,guid:mode==="other"?12:11,sent:true});
+    add(mode==="refused"?"unconfirmed":"confirmed",{...buy,at:55,spent:mode==="mismatch"?255:2805,
+      wcid:mode==="wrong"?628:2470,stamina:mode!=="no-flag"});
+  }
   db.close();
-  const [row]=collectEvidence(root,world,"current");
+  const [row,elixir,...extra]=collectEvidence(root,world,"current");
+  assert.equal(extra.length,0);
+  assert.deepEqual(elixir,{...row,predicate:"soldElixirInside",samples:1});
   assert.deepEqual(row,{basis:"observation",wcid:12308,name:"Pawn Shopkeep",kind:"vendor",level:null,
     predicate:"soldKitInside",value:2847015188,samples:2,until:(Math.floor(now/3600000)+6)*3600000});
   world.exec("INSERT INTO placement SELECT * FROM placement");

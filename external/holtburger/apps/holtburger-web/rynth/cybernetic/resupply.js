@@ -9,7 +9,7 @@ import { approachHazards, crossesHazard, encounterReview, hazardDistance } from 
 import { distance } from "./trail.js";
 import { tile } from "./planner.js";
 import { apprenticeScroll, magicMarket, magicNeeds } from "./magic_shop.js";
-import { staminaMarket, staminaNeeds } from "./stamina.js";
+import { needsElixirStop, staminaMarket, staminaNeeds } from "./stamina.js";
 import { foci } from "./item_magic.js";
 
 // A new sale can fund a missing focus. Conversely, a hunter who bought
@@ -54,18 +54,20 @@ export function pawnBuyers(c,items,wall=Date.now()) {
   if (!visits.some(v=>v.sold>=0 && v.sold<=now && now-v.sold<=2700000) ||
       !visits.some(v=>v.blocked && v.failedAt>=0 && v.failedAt<=now && now-v.failedAt<=1800000)) return [];
   const room=tradeRoom(bot.host,items,m,r.trade);
-  if (!(room?.goods?.length>=8 && room.main.free>=2 && room.freeItemSlots>=2 &&
-      (bot.host.TryGetBurden?.()>=90 || room.freeItemSlots<12))) return [];
+  if (!(room?.goods?.length>=8 && room.main.free>=2 && room.freeItemSlots>=2)) return [];
+  const light=!(bot.host.TryGetBurden?.()>=90 || room.freeItemSlots<12);
+  if (light && !needsElixirStop(c,items)) return [];
   const out=[];
   for (const p of r.townBuyers || []) {
     if (!(p.wcid===12308 && p.name==="Pawn Shopkeep" && p.kind==="vendor" && p.via==="placed" &&
         isEnvCellId(p.objCellId))) continue;
     const key="shop:"+p.wcid+":"+tile(p),site=m.markets?.[key];
     if (m.cooldown[key]>now || site?.blocked) continue;
-    const observed=r.evidence?.some(e=>e.predicate==="soldKitInside" && e.basis==="observation" &&
+    const observed=predicate=>r.evidence?.some(e=>e.predicate===predicate && e.basis==="observation" &&
       e.wcid===p.wcid && e.kind===p.kind && e.name===p.name && e.value===p.objCellId &&
       e.samples>0 && e.until>wall && e.until<=wall+21600000);
-    if (!observed && !(site?.sold>=0 && site.sold<=now && now-site.sold<21600000)) continue;
+    if (light && !observed("soldElixirInside")) continue;
+    if (!observed("soldKitInside") && !(site?.sold>=0 && site.sold<=now && now-site.sold<21600000)) continue;
     const {n}=likelySales(p,site,room.goods,now);
     if (n>=8 && n>=room.goods.length/2) out.push({p,key,offers:n});
   }
