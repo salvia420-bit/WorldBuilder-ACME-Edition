@@ -1959,3 +1959,21 @@ gain of at least two HP. Require a fresh clear scan, no recent loss
 and the ordinary measured rate and supply evidence. Movement, damage,
 an approaching creature, a restored bar or the deadline ends the
 opportunity. Preserve the 15-minute retry interval.
+
+### Test a dungeon against one nearby sighting
+
+At 11:28 and 11:30 a level 32 pilot had one peer in 13 and 16
+fights respectively. An unconfirmed report 285 m and later 433 m
+away kept the network out of consideration. Only six of 38 weighted
+observations there were in range. None of the three award votes were.
+Allow a modest detour only when the pilot, area and award samples
+agree. Protect live groups, paid leads and recent peer wins. Require
+an eligible town route to a dungeon with at least eight listed residents,
+80% peers, no approach penalty and a travel estimate within both 900 m
+and 600 m of the local walk.
+
+In a reconstruction with the observed home landing and recovery
+history, both stamina samples (40 and 44 of 225) justified resting
+to 176. With restored vitals the planner chose Redspire and Tumerok
+Cavern (51 of 51 level 30). These are forecasts. Check supplies,
+vitals, actual portals, arrival, fights and return separately.

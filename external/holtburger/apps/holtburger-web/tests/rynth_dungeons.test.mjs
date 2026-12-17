@@ -1666,6 +1666,29 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     if (selected) assert.equal(selected.replacedSighting.unconfirmed,true);
     assert.ok(!events.some(e=>e.type==="dungeon-phase" && e.phase==="inside"));
   }
+  // One sighting in easy terrain 384 m away used to veto even an
+  // all-peer dungeon. Cross-check the local and destination evidence.
+  for (const mode of ["weak","few","recent","small","mixed","unpaid","proven","repeat","near","long","risk","sparse"]) {
+    const {c,m,d,other,events}=make(true);
+    const point={...pose,objCellId:mode==="near"?0x45220001:0x46220001,wcid:44,
+      samples:mode==="repeat"?2:1};
+    c.research.grounds=[point];
+    for (let i=0;i<(mode==="small"?10:11);i++) {
+      c.research.creatureLevels[110+i]=mode==="mixed" && i<2?20:8;
+      c.research.grounds.push({...point,wcid:110+i});
+    }
+    c.research.fieldResults=[{...point,wcid:5,samples:mode==="unpaid"?2:3}];
+    if (mode==="proven") c.research.fieldResults.push(point);
+    if (mode==="sparse") other.population[0].n=other.n=7;
+    if (mode==="long") c.research.dungeons.network.gates[0].objCellId=0x47220001;
+    if (mode==="risk") c.research.landscape={profiles:{1:[[40,1]]},blocks:{[0x7922]:[1,0,1,2,0,1,3,0,1]}};
+    for(let i=0;i<(mode==="few"?1:2);i++)
+      evidence(m.prospects,"combat-yield",{wcid:mode==="recent"?44:5,gain:1040,pose,at:c.now});
+    d.consider(pose,[],[]);
+    const selected=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(selected?.dungeon,mode==="weak"?other.lb:undefined,mode);
+    if (selected) assert.equal(selected.replacedSighting.weakArea,true);
+  }
   // A completed supply trip can unlock one different, peer-rich
   // dungeon. Replay the 139/156 sheet and the exact 95% threshold.
   for (const mode of ["go","no-local","poor","low","old","unpaid","wrong","stale","held","new-clock",

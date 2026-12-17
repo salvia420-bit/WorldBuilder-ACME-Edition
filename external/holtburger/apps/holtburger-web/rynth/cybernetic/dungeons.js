@@ -724,10 +724,17 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
     const sparse=localPeer && localPeer.metres>600 && localPeer.mix.total>=6 &&
       3*localPeer.mix.matches<localPeer.mix.total;
     const outlier=localPeer?.outlier && localPeer.metres>240;
-    const unconfirmed=localPeer?.source==="sighting" && localPeer.samples===1 &&
-      localPeer.metres>=900 && !(localPeer.placed>=2) && !localPeer.local && !localPeer.personal &&
+    const singleReport=localPeer?.source==="sighting" && localPeer.samples===1 &&
+      !(localPeer.placed>=2) && !localPeer.local && !localPeer.personal &&
       !localPeer.awardNearby && !localPeer.recentPeer;
-    if ((!localPeer || sparse || lone || outlier || unconfirmed) && (transfers.length || research.dungeons.network)) {
+    const unconfirmed=singleReport && localPeer.metres>=900;
+    // A short walk can still keep us hunting the wrong tier indefinitely.
+    // Require agreement between our recent fights, the neighbourhood
+    // mix and the separate record of fights that actually paid there.
+    const weakArea=singleReport && !onward && !sample.leftPeers && sample.samples>=12 && sample.near<=1 &&
+      localPeer.metres>=240 && localPeer.metres<=600 && localPeer.mix.total>=12 &&
+      localPeer.mix.matches*5<=localPeer.mix.total && localPeer.outcomes?.total>=3 && !localPeer.outcomes.peers;
+    if ((!localPeer || sparse || lone || outlier || unconfirmed || weakArea) && (transfers.length || research.dungeons.network)) {
       function competes(t) {
         const p=t.plan;
         if (onward && localPeer) {
@@ -742,6 +749,8 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
         if (!t.town || p.trial || p.recovering || p.target<localPeer.target) return false;
         const approach=t.direct ? 0 : t.home ? distance(t.home,t.gate)+120 : distance(pose,t.gate);
         const travel=p.metres+approach+120;
+        if (weakArea) return !!p.dungeon && p.nearShare>=.8 && p.samples>=8 &&
+          !p.exposure?.penalty && travel<=Math.min(900,localPeer.metres+600);
         const shorter=unconfirmed && travel<=.8*localPeer.metres;
         if (p.dungeon) return shorter && p.nearShare>=.8 && p.samples>=8;
         if (p.source!=="atlas" || !(p.samples>=2 && p.placed>=2) ||
@@ -771,7 +780,8 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
       if (transfer && localPeer)
         transfer.plan.replacedSighting={wcid:localPeer.wcid,metres:localPeer.metres,source:localPeer.source,
           personal:localPeer.personal,outlier:localPeer.outlier,awards:localPeer.outcomes,
-          awardNearby:localPeer.awardNearby,unconfirmed:unconfirmed || undefined};
+          awardNearby:localPeer.awardNearby,unconfirmed:unconfirmed || undefined,
+          weakArea:weakArea || undefined};
     }
   }
   if (!transfer && empty && !inHub && !afterRest && !localPeer && !options.some(p=>p.nearShare>=.5))
