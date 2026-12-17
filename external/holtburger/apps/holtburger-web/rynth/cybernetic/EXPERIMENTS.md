@@ -1408,3 +1408,14 @@ changes were introduced and the last window predates the guard fix.
   only if the avatar moves and the best remaining length decreases
   by at least five metres. Preserve that minimum across replans and
   the six-minute absolute limit. This replay measures progress only.
+* At 08:09 a single earlier kill of WCID 233 and three reports formed
+  a four-sample lead. The surrounding field had three matching votes
+  among 85 sightings and weighted observations, and zero among 77
+  capped award votes. A second visit ended without a matching kill.
+  Track the personal and recent local counts separately. If both
+  neighbourhood measures are poor, compare a placed pair at the same
+  tier or higher, allowing up to 600 m of extra travel within 1,200 m
+  total. Preserve nearby leads, repeated personal awards, fresh local
+  sightings and peer receipts. Keep the ordinary fallback if there is
+  no stronger, reachable alternative. Test the eventual field awards
+  separately from the transit decision.

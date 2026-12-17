@@ -1083,6 +1083,36 @@ test("two independently observed Town Network transfers can start a surface jour
       assert.ok(plan.replacedSighting.metres>plan.metres+120);
     }
   }
+  // One old kill pooled with three other reports in a region that
+  // repeatedly paid for weak encounters. A real pair is worth a
+  // detour until it is contradicted or a local peer reappears.
+  for (const mode of ["detour","short","far","second","recent","live","few","paid","danger","empty"]) {
+    const {c,d,m,town,events}=make();
+    const point={...pose,objCellId:mode==="short"?0x45220001:0x46220001,wcid:44,samples:3};
+    const weak=Array.from({length:10},(_,i)=>({...point,wcid:101+i,samples:1}));
+    c.research.creatureLevels[44]=20;
+    for (const p of weak)c.research.creatureLevels[p.wcid]=8;
+    c.research.grounds=[point,...weak];
+    c.research.fieldResults=weak.slice(0,mode==="few"?7:10);
+    m.yields={44:{n:1,sum:2000}};
+    const award=at=>evidence(m.prospects,"combat-yield",{wcid:44,gain:2000,pose:point,at});
+    award(m.elapsed-(mode==="recent"?60000:7200000));
+    if(mode==="second")award(m.elapsed-6000000);
+    if(mode==="live")c.fieldSightings=new Map([[51,{...point,at:m.elapsed}]]);
+    if(mode==="paid")c.research.fieldResults.push({...point,samples:1});
+    if(mode==="danger")town.grounds.push({...town.grounds[0],level:50,wcid:19});
+    if(mode==="empty")c.research.fieldResults.push(...weak.map(p=>({...p,objCellId:0x7a220001})));
+    for (const p of town.grounds) p.objCellId=mode==="far"?0x7d220001:0x7a220001;
+    d.consider(pose,[],[]);
+    const plan=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(plan?.viaTown,mode==="detour"?"East":undefined,mode);
+    if (plan) {
+      assert.equal(plan.replacedSighting.personal,1);
+      assert.equal(plan.replacedSighting.awards.peers,0);
+      assert.equal(plan.replacedSighting.outlier,true);
+      assert.ok(plan.metres+120>plan.replacedSighting.metres);
+    }
+  }
   // A death left this traveller at 161% with no kit. Evidence for
   // a normal hunting visit cannot relax the load limit.
   for (const mode of ["paid","missing-sale","stale","expensive","changed","blocked","no-market","not-empty",

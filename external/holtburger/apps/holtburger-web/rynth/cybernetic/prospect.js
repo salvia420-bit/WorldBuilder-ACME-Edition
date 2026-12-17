@@ -685,7 +685,11 @@ export function challengePlan(c,pose,review,remote,town) {
       row.metres = metres;
     }
     row.samples += count;
-    if (source === "personal") row.known = true;
+    if (source === "personal") {
+      row.known = true;
+      row.personal = (row.personal || 0) + count;
+    }
+    if (source === "local") row.local = (row.local || 0) + count;
   }
   if (!remote) {
     for (const p of Object.values(s.places)) {
@@ -727,17 +731,26 @@ export function challengePlan(c,pose,review,remote,town) {
       ? Math.min(4,placed.length)*.22 : 0;
     const outcomesHere=outcomes.compare(p.center);
     const lone=p.source==="sighting" && p.samples===1 && p.metres>600 && !(outcomesHere?.peers>=2);
+    // An old personal kill and three sightings were counted as four
+    // samples despite 77 lower-tier award votes in that neighbourhood.
+    // Keep the lead as a fallback. A fresh contact or local peer award
+    // is enough to keep the ordinary comparison.
+    const outlier=!remote && !p.local && !(p.personal>=2) && placed.length<2 &&
+      mix.total>=8 && mix.matches*5<mix.total && outcomesHere?.total>=8 && outcomesHere.peers===0 &&
+      !s.recent.some(q=>q.here && now>=q.at && now-q.at<=1800000 && gap(q.here,p.center)<=144 &&
+        r.creatureLevels[q.wcid]>=level*.8 && r.creatureLevels[q.wcid]<=level*1.2);
     // A single far sighting amidst many observed lower-tier wins
     // repeatedly took five minutes to check. Wait for a second report,
     // a closer approach, or direct evidence that this tier is there.
     if (lone && mix.total>=6 && mix.matches*3<mix.total && outcomesHere?.total>=6 &&
         outcomesHere.peers===0) continue;
-    const score = mix.adjustment + (outcomesHere?.adjustment ?? 0) - (lone ? .65 : 0) +
+    const score = mix.adjustment + (outcomesHere?.adjustment ?? 0) - (lone || outlier ? .65 : 0) +
       cluster + 3*(p.target>=.8*level) + 2*p.target/level + Math.min(p.samples,6)*.15 +
       (p.known ? .4 : 0) + Math.min(1,gain/typical/3) - p.metres/1200;
     const peer=p.target>=.8*level;
     if (!best || (peer===(best.target>=.8*level) ? score>best.score : peer))
-      best = {...p,score,mix,outcomes:outcomesHere,placed:placed.length || undefined,typical,rate,mean:gain,challenge:true,fromLevel:mean,level,short:short || undefined};
+      best = {...p,score,mix,outcomes:outcomesHere,outlier:outlier || undefined,
+        placed:placed.length || undefined,typical,rate,mean:gain,challenge:true,fromLevel:mean,level,short:short || undefined};
   }
   return best;
 }
