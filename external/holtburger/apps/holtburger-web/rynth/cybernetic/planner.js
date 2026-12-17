@@ -7,7 +7,7 @@ import { utility, random } from "./memory.js";
 import { distance } from "./trail.js";
 import { productiveAreas } from "./grounds.js";
 import { poorAward, yieldBonus } from "./yields.js";
-import { doorCost } from "./doors.js";
+import { doorCost, doorGraph } from "./doors.js";
 import { trialContact } from "./prospect.js";
 import { awareness } from "./awareness.js";
 import { magicMarket } from "./magic_shop.js";
@@ -190,17 +190,38 @@ export function sealedFloor(graph, pose, memory, live) {
 
 // A shop can remain physically closed despite an acknowledged use.
 // Limit recall to a repeated failure at the current exit.
-export function stranded(graph, pose, memory) {
+export function stranded(graph, pose, memory, doors) {
   if (!memory.quests.earlyExit || !isEnvCellId(pose.objCellId) ||
       memory.recallAfter > memory.elapsed || memory.assignment || memory.pending || memory.recoveringSince != null)
     return false;
   const last = memory.blockedExit, street = memory.streetPose;
   // An indoor loop can alternate between doors and keep resetting
   // exploration progress. Bound the whole visit after failed exits.
-  if (last?.attempts >= 3 && street && last.at > street.at &&
+  if (last?.attempts >= 1 && street && last.at > street.at &&
       memory.elapsed - last.at <= 60000 && memory.elapsed - street.at >= 90000 &&
       memory.elapsed - (memory.metrics?.lastXpMs || 0) >= 90000 &&
-      distance(pose,street) < 24 && distance(pose,last) < 24) return true;
+      distance(pose,street) < 24 && distance(pose,last) < 24) {
+    if (last.attempts>=3) return true;
+    // One failed exit can include two different uses. Both appraisals
+    // said open, but neither physical test let the pilot back outside.
+    // Require a paid stop on this visit, a known return point and a
+    // graph where those two checks alone remove every usable exit.
+    const home=memory.returnPoint, now=memory.elapsed;
+    if (doors?.length>=2 && graph?.has(pose.objCellId) && !memory.dungeons?.open &&
+        home?.objCellId && !isEnvCellId(home.objCellId) && home.at<=street.at && now-home.at<=7200000 &&
+        distance(pose,home)>24) {
+      const paid=Object.entries(memory.markets || {}).find(([key,v])=>key.startsWith("shop:") &&
+        v.bought>street.at && v.bought<=last.at && v.kitPaid>0 && graph.has(Number(key.split(":")[2])))?.[1];
+      const checks=paid && doors.filter(d=>{
+        const row=memory.places?.["door:"+d.guid];
+        return d.guid && !d.locked && d.mode==="blocked" && row?.outcome==="unconfirmed" &&
+          row.at>=paid.bought && row.checkUntil===row.at+6500 && row.checkUntil<=last.at &&
+          row.avoidUntil>now;
+      });
+      if (checks && new Set(checks.map(d=>d.guid)).size>=2 && wayOut(graph,pose,memory) &&
+          !wayOut(doorGraph(graph,checks),pose,memory)) return true;
+    }
+  }
   if (memory.elapsed - memory.progress < 300000) return false;
   const exit = wayOut(graph, pose, memory);
   if (!exit) return false;

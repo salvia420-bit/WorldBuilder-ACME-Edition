@@ -1477,7 +1477,7 @@ export function drive(c) {
       const supplier = canSupply && supplyReturn(c,pose,items,live);
       const buyer=canSupply && !supplier && buyerReturn(c,pose,items,live);
       if (adaptive && !dungeon?.active && !combat.locked && h.RecallToLifestone &&
-          (supplier || buyer || stranded(buildings.get(region)?.graph, pose, m) ||
+          (supplier || buyer || stranded(buildings.get(region)?.graph, pose, m, doors) ||
            (!trip && sealedFloor(buildings.get(region)?.graph, pose, m, live)) ||
            (refreshed() && c.now - m.lastRefresh >= 30000 && pinned()))) {
         // ACE interrupts the recall if we move during its animation.

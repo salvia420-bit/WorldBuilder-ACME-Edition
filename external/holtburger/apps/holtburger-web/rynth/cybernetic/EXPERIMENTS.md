@@ -1921,3 +1921,21 @@ identities since habitat records cannot prove simultaneous presence.
 The 24 m preview missed the southern approach at 26 m. At 32 m it
 kept the retreat via 0214, suppressing the southern pull only with
 all three connected actors and the lower three-contact limit.
+
+### Two physical passage checks on one shop departure
+
+At 11:23 the level 17 pilot paid for kits in an A9B4 shop. One
+exit goal tried both doors. Each was appraised open without a
+physics update or return crossing. The exit failed at 11:23:54.
+The appraisals protected the doors from being toggled again for
+two minutes. Three failed goals finally led to a recall at 11:26:17.
+
+When both checks have ended in the current visit and both doors
+are still unavailable, test a copy of the building graph with just
+those doors removed. Require a usable route before the checks and
+none after, a purchase in the building, a recent outdoor return
+point, the same failed exit and 90 seconds indoors without XP.
+Keep the ordinary recall and assignment holds. Static replay on the
+123-cell map with the two observed doors matched both openings and
+qualified at the 90-second boundary. This fallback still requires
+confirmation of the actual landing.

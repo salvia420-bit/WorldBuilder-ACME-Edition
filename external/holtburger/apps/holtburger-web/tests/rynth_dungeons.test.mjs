@@ -2500,6 +2500,45 @@ test("an alternating shop exit loop is counted per visit, with recall and quest 
     assert.equal(stranded(null,room,{ ...m, ...patch }),false);
 });
 
+test("one failed shop departure can exhaust both appraised exits during the same paid visit",()=>{
+  const room={...pose,objCellId:0x44220102}, other=0x4422ffff;
+  for (const mode of ["checked","alternate","busy","locked","open","another","older","crossing",
+    "quest","recent","duplicate","untested","unpaid","unknown","far","missed","active"]) {
+    const {m}=fixture();
+    const now=m.elapsed;
+    m.streetPose={...pose,at:now-104000};
+    m.returnPoint={...pose,x:pose.x+80,at:now-145000};
+    m.blockedExit={...pose,at:now-10000,attempts:1};
+    m.progress=now-86000;
+    m.markets={["shop:715:"+room.objCellId]:{bought:now-99000,kitPaid:14}};
+    const pos={x:worldX(room.objCellId,room.x),y:worldY(room.objCellId,room.y),z:room.z};
+    const door=x=>({other,normal:{x:0,y:-1,z:0},bottom:room.z,height:2.5,
+      at:{x:pos.x+x,y:pos.y-3,z:room.z+1.25}});
+    const exits=[door(-3),door(3)];
+    const graph=new Map([[room.objCellId,{pos,neighbors:[],doors:exits,exits:[other]}]]);
+    const doors=exits.map(({at},i)=>({guid:i+1,wx:at.x,wy:at.y,z:room.z,mode:"blocked"}));
+    for (const d of doors) m.places["door:"+d.guid]={outcome:"unconfirmed",at:now-20000,
+      checkUntil:now-13500,avoidUntil:now+100000};
+    if (mode==="alternate") exits.push(door(0));
+    if (mode==="busy") m.pending={};
+    if (mode==="locked") doors[0].locked=true;
+    if (mode==="open") doors[0].mode="open";
+    if (mode==="another") m.markets={"shop:715:1234":{bought:now-99000,kitPaid:14}};
+    if (mode==="older") m.places["door:1"].at=now-106000;
+    if (mode==="crossing") m.blockedExit.at=now-16000;
+    if (mode==="quest") m.assignment={};
+    if (mode==="recent") m.metrics.lastXpMs=now-30000;
+    if (mode==="duplicate") doors[1].guid=1;
+    if (mode==="untested") delete m.places["door:1"].checkUntil;
+    if (mode==="unpaid") m.markets={};
+    if (mode==="unknown") delete m.returnPoint;
+    if (mode==="far") m.streetPose.x+=80;
+    if (mode==="missed") doors[0].wx+=20;
+    if (mode==="active") m.dungeons.open={};
+    assert.equal(stranded(graph,room,m,doors),mode==="checked",mode);
+  }
+});
+
 test("a late door in a half-metre frame uses the directed map edge, not a sideways correction", () => {
   const a = 0x02840213, b = a + 1;
   const door = { guid:71, wx:404, wy:25339, z:0, mode:"use", cost:12 };
