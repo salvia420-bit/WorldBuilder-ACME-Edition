@@ -452,8 +452,8 @@ export function fieldWithdrawal(c) {
 
 // Waiting for a health warning was too late when a full health bar and
 // no stamina became a death within 15 seconds. Look for a recent drain
-// as well as the absolute reserve. Never interrupt an accepted quest,
-// transfer or active lock. This is separate from a low-health retreat.
+// as well as the absolute reserve. Keep the current contract and never
+// interrupt a hand-in, transfer or lock. This is separate from a retreat.
 export function fieldFatigue(c) {
   const m = c.memory;
   const readings = [];
@@ -476,9 +476,14 @@ export function fieldFatigue(c) {
   }
   function observe(pose,live) {
     const fraction = staminaFraction(c.stats), hp = c.stats?.vitals?.[1];
+    const task=m.assignment;
+    const quota=!!(task?.subject && task.progress>0 && task.progress<task.count && !task.report &&
+      task.deaths===m.metrics.deaths && (m.fatigue ? m.fatigue.quota===task.subject :
+      c.now>=task.last && c.now-task.last<=60000 && !c.bot?.combat?.locked &&
+      fraction<=.18 && hp?.current>=.7*hp?.max && !(m.cooldown["recover::stamina"]>c.now)));
     if (!c.research || !m.quests.earlyExit || fraction == null || !(hp?.current > 0) ||
         !pose?.objCellId || isEnvCellId(pose.objCellId) || m.recoveringSince != null ||
-        m.withdrawing || m.assignment || m.roaming?.departing) {
+        m.withdrawing || task && !quota || m.fatigue?.quota && !task || m.roaming?.departing) {
       finish(m.withdrawing ? "withdrawal" : "interrupted");
       readings.length = 0;
       return false;
@@ -567,14 +572,19 @@ export function fieldFatigue(c) {
     });
     if (!readings.length || c.now - readings.at(-1).at >= 500)
       readings.push({ at: c.now, fraction });
-    if (m.pending || m.fatigueAfter > c.now || (fraction > .12 && !early) || (fraction > .05 && !rapid) ||
+    // After a withdrawal, the stamina spent fighting can fall outside
+    // the drain window. Leave time for a short break before trying the
+    // next kill. Only a recent, incomplete quota justifies the pause.
+    if (m.pending || m.fatigueAfter > c.now || !quota && ((fraction > .12 && !early) || (fraction > .05 && !rapid)) ||
         c.goal?.quest || c.goal?.search || c.goal?.investigation || c.goal?.nest) return false;
     const repeated = m.lastFatigue != null && c.now >= m.lastFatigue && c.now-m.lastFatigue <= 300000;
-    m.fatigue = { start: c.now, before: c.stats.vitals[3].current, repeated, early };
+    m.fatigue = { start: c.now, before: c.stats.vitals[3].current, repeated, early:early || quota };
+    if (quota) m.fatigue.quota=task.subject;
     if (stressed) m.fatigue.target=Math.ceil(.40*c.stats.vitals[3].max);
     step = { ...pose };
     unlock = true;
-    c.emit("fatigue", { stamina: m.fatigue.before, fraction, rapid, hp: hp.current, repeated, early,
+    c.emit("fatigue", { stamina: m.fatigue.before, fraction, rapid, hp: hp.current, repeated, early:m.fatigue.early,
+      remaining:quota ? task.count-task.progress : undefined,
       stressed:stressed || undefined });
     return true;
   }
@@ -592,6 +602,12 @@ export function fieldFatigue(c) {
 export function fieldRest(c) {
   const { host, combat } = c.bot;
   const posture = postureStudy(c);
+  function busy(m) {
+    if (!m.assignment) return false;
+    const task=m.assignment;
+    return !m.fatigue || !m.fatigue.quota || m.fatigue.quota!==task.subject ||
+      task.progress>=task.count || task.report || task.deaths!==m.metrics.deaths;
+  }
   let quietSince, lastHp, reason, probe, checkAfter = 0, continuedAt = c.memory.lastBreak?.at;
   function cooling() {
     // Reaching the 20% or extended 40% field mark can trigger a new assessment
@@ -617,7 +633,7 @@ export function fieldRest(c) {
     const tired = c.research && fraction != null && (m.fatigue || resting || fraction <= .05) &&
       hp > 0 && c.stats.vitals[1].max > 0 && hp >= .60 * c.stats.vitals[1].max &&
       !m.pending && m.recoveringSince == null &&
-      !m.roaming?.departing && !m.assignment && !(m.exploreUntil > c.now) &&
+      !m.roaming?.departing && !busy(m) && !(m.exploreUntil > c.now) &&
       pose?.objCellId && !isEnvCellId(pose.objCellId) && c.bot.kernel?.action !== "Supplies";
     const purpose = withdrawing ? key : tired ? staminaKey : undefined;
     const quiet = purpose && hp > 0 && !(hp < lastHp) && !combat.locked &&
@@ -632,7 +648,7 @@ export function fieldRest(c) {
     if (quiet) quietSince ??= c.now;
     else quietSince = undefined;
     if (probe) {
-      if (!quiet || reason !== probe.reason || m.pending || m.assignment || goal ||
+      if (!quiet || reason !== probe.reason || m.pending || busy(m) || goal ||
           distance(pose,probe.pose) > 2 || c.now - probe.at > 5500) finishProbe(false);
       else if (c.now - quietSince >= 5000) finishProbe(true);
     }
@@ -677,7 +693,7 @@ export function fieldRest(c) {
     const m = c.memory;
     if (!c.research || !(m.withdrawing || m.fatigue) || quietSince == null ||
         c.now - quietSince >= 5000 || c.now < checkAfter || cooling() ||
-        m.assignment || m.pending || c.goal || first?.kind !== "scout" ||
+        busy(m) || m.pending || c.goal || first?.kind !== "scout" ||
         first.quest || first.investigation || first.search || first.nest) {
       finishProbe(false);
       return false;
@@ -715,7 +731,7 @@ export function fieldRest(c) {
       if (more) quietSince = c.now;
       const change = staminaFraction(c.stats) != null ? c.stats.vitals[3].current - goal.initialStamina : undefined;
       c.memory.lastBreak = staminaBreak({ at:c.now, outcome, change, elapsedMs:c.now-goal.start });
-      c.emit("stamina-rest", { outcome, elapsedMs: c.now - goal.start, change,
+      c.emit("stamina-rest", { outcome, elapsedMs: c.now - goal.start, change, postureHold:goal.postureHold,
         ...posture.finish(goal,outcome,change) });
       return;
     }
@@ -724,7 +740,7 @@ export function fieldRest(c) {
       c.memory.cooldown[key] = c.now + (outcome === "superseded" ? 15000 : 120000);
     }
     const change = lastHp - goal.initialHp;
-    c.emit("rest-result", { outcome, elapsedMs: c.now - goal.start, change,
+    c.emit("rest-result", { outcome, elapsedMs: c.now - goal.start, change, postureHold:goal.postureHold,
       ...posture.finish(goal, outcome, change) });
   }
   return { observe, option, settle, tick, finish, interrupt: posture.interrupt };

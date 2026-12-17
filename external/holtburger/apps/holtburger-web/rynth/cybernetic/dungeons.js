@@ -360,6 +360,21 @@ function familiarTier(c,site) {
   return { family,wcid:base.wcid,level:base.level,receipts:m.yields[base.wcid].n };
 }
 
+// Estimate only the HP recovered on the way to a 75% stamina reserve.
+// Health observations are per 30s and stamina observations per 20s.
+// Use the slowest healing and shortest rest this character measured.
+// This estimate may motivate a break, never a departure.
+function preparationHealth(c) {
+  const {memory:m,stats}=c, hp=stats.vitals[1], st=stats.vitals[3];
+  if (!c.research.vitals?.healthRest || hp.current<.85*hp.max || hp.current>=.95*hp.max ||
+      st.current>=.75*st.max || c.health?.vitae) return hp.current;
+  const records=study=>[study?.standing,study?.lying];
+  const health=records(m.healthRestStudy), stamina=records(m.staminaStudy);
+  if (![...health,...stamina].every(r=>r?.n>0 && r.rate>0 && Number.isFinite(r.rate))) return hp.current;
+  const seconds=Math.min(90,20*(.75*st.max-st.current)/Math.max(...stamina.map(r=>r.rate)));
+  return Math.min(hp.max,hp.current+Math.floor(seconds*Math.min(...health.map(r=>r.rate))/30));
+}
+
 function assessSites(c, pose, items, inHub, afterRest = false, live) {
   const { memory: m, research, stats, health } = c;
   const { hub, sites } = research.dungeons;
@@ -415,6 +430,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
   // A forecast is used only to decide whether to rest. Do not mutate
   // the live vitals or record a destination before the next review.
   const st=stats.vitals[3];
+  const restedHp=afterRest ? preparationHealth(c) : hp.current;
   const traveller=sample?.low && afterRest ? {...c,stats:{...stats,vitals:{...stats.vitals,
     3:{...st,current:Math.ceil(.8*st.max)}}}} : c;
   const reject = why => { excluded[why] = (excluded[why] || 0) + 1; };
@@ -461,7 +477,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
     const ready = threat > ceiling &&
       fit.near >= .66 && !s.alternatePeak && !prior?.deaths && (shorter || !prior?.closeCall &&
       !["death","withdrawal","recall-failed"].includes(prior?.reason)) &&
-      stress <= .35 && !health?.vitae && health?.deficit <= 3 && hp.current >= .95 * hp.max &&
+      stress <= .35 && !health?.vitae && health?.deficit <= 3 && restedHp >= .95 * hp.max &&
       pack?.kits > 0 && pack.kitUses >= 6 && pack.burdenPercent < 150;
     const proven = ready && threat <= Math.min(level+2,level*1.1,demonstrated);
     // One profitable, short reserve stop can have sampled just the
@@ -557,6 +573,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
       gate:direct ? s.entrances.find(p=>p.wcid===direct.wcid) : shortcut ? s.shortcut : land(entrance), entries: confidence,
       visits: prior?.visits || 0, reserve, staminaPerKill: prior?.staminaPerKill, returnFloor,
       nearShare: fit.near, demonstrated:proven ? demonstrated : undefined, firstTier, isolation, shorter,
+      projectedHp:proven && hp.current<.95*hp.max ? restedHp : undefined,
       previousBuild:weight < 1 ? prior.build : undefined, penaltyWeight:weight < 1 ? weight : undefined,
       recommendation: trial ? s.recommended : undefined });
     else reject("score");
@@ -849,8 +866,8 @@ export function dungeonStudy(c,field) {
         c.now - (m.metrics.exitMs || 0) < 120000) return;
     check = c.now + 15000;
     const { options:eligible, transfer:route, ...assessment } = assessSites(c,pose,items,false,false,live);
-    // An intermediate field trip can finish early when a better site
-    // becomes available. Only switch to a ready, peer-rich destination.
+    // An intermediate field trip can finish early for a peer-rich
+    // destination, including a feasible break to reach its reserve.
     const options = field?.active || field && assessment.localPeer ?
       eligible.filter(p=>p.nearShare>=.5) : eligible;
     const transfer = field?.active && !route?.plan.trophy && !(route?.plan.target>=.8*c.stats.level) ? undefined : route;
@@ -878,6 +895,8 @@ export function dungeonStudy(c,field) {
         return {surface:true,target:localPeer,metres:localMetres,score:3-localMetres/1800,
           reserve:Math.ceil(.6*c.stats.vitals[3].max)};
       }
+      if (field?.active && !(trip?.plan.target>=.8*c.stats.level))
+        return options.find(p=>p.nearShare>=.5);
       if (!field || !trip) return options[0];
       const {target,score,viaTown}=trip.plan;
       const minimum=trip.plan.trial ? .8 : target>c.stats.level || trip.plan.dungeon ? .75 : .65;
@@ -891,15 +910,12 @@ export function dungeonStudy(c,field) {
       const full = low && !options.length && rested();
       const best = full && opportunity();
       const afterRest = full ? { candidates:full.options.length, excluded:full.excluded,
-        best:best?.name, reserve:best?.reserve, score:best?.score, fieldTarget:best?.target,
+        best:best?.name, reserve:best?.reserve, score:best?.score, fieldTarget:best?.target, projectedHp:best?.projectedHp,
         shortfall:best && Math.max(0,best.reserve - c.stats.vitals[3].current) } : undefined;
       emit("dungeon-review", { ...assessment, level: c.stats.level, baseline, hurdle,
         candidates: options.length, best: options[0]?.name, score: options[0]?.score, afterRest });
     }
-    if (field?.active) {
-      if (!transfer && !(options[0]?.score>=hurdle)) return;
-      field.finish("upgrade");
-    }
+    if (field?.active && (transfer || options[0]?.score>=hurdle)) field.finish("upgrade");
     if (field && transfer) {
       site=transfer.town ? townSite(transfer.town) : sites.find(s=>s.lb===transfer.lb);
       const prep=state.preparation?.until>c.now ? state.preparation : null;
@@ -949,13 +965,15 @@ export function dungeonStudy(c,field) {
     const budget = Math.max(Math.min(72,Math.ceil(st.max * .38)),Math.min(90,Math.floor(measured*5)),extended);
     if (!(target - st.current <= budget) || m.cooldown["recover::stamina"] > c.now + 10000 &&
         !(m.lastBreak?.at >= c.now - 30000)) return;
+    if (field?.active) field.finish("upgrade");
     state.prepareAfter = c.now + 720000;
     state.preparation = { start:c.now, xp:m.lastXp, baseline, until:c.now + 170000, surface:chance.surface };
     m.fatigue = { start:c.now, before:st.current, target, dungeon:chance.lb, surface:chance.surface };
     emit(chance.surface ? "journey-prepare" : chance.target ? "field-transit-rest":"dungeon-rest",
       { lb:chance.lb, name:chance.name, metres:chance.metres,
       fieldTarget:chance.target, stamina:st.current, target, minimum:chance.reserve,
-      max:st.max, budget, measured, score:chance.score, hurdle, refs:rule.refs });
+      max:st.max, budget, measured, score:chance.score, hurdle, projectedHp:chance.projectedHp,
+      refs:chance.projectedHp ? [...rule.refs,...c.research.vitals.healthRest.refs] : rule.refs });
     check = 0;
     return true;
   }

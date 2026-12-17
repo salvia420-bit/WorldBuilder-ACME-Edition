@@ -1212,3 +1212,25 @@ changes were introduced and the last window predates the guard fix.
   this district. The outward and return paths through the lower door
   use identical alignment points in opposite order. The server still
   controls the walk, door, vendor interaction and book change.
+* 06:10:54–06:35:54 UTC on December 17. The original three pilots had
+  12 near-level receipts among 83 known levels (14.5%), four per pilot.
+  There were 86 kills, two deaths, 229,737 XP, two entries and no
+  trophies. All four Jev checks arrived on time. The shared ledger
+  charged $0.059071383 for 158 reviews, with one earlier $0.006 hold.
+* After five searches for level 20 creatures near Sanamar, a level 28
+  pilot considered Tusker Cavern at 06:27:55. Four stamina rests gained
+  12 each. The whole preparation gained 61 of 94 needed in 109 seconds.
+  No posture request was recorded. Keep the last impediment to starting
+  a trial separate from evidence about the input itself. The next review
+  found a viable route to Yaraq. By 06:33:49 the pilot earned 16,280
+  field XP, including 15,600 directly linked to three matching kills.
+  It withdrew at 13/15 on a kill task.
+  Without a rest during the assignment, stamina fell to 4/209 and the
+  task was deferred at 06:36:51.
+* The new forecast uses personal 30-second health and 20-second stamina
+  measurements only for a break toward a demonstrated higher tier.
+  A replay with 132/144 HP can justify the break. The live review must
+  still see 137 HP and the full reserve to depart. An intermediate hunt
+  may yield once a real peer group passes the preparation checks.
+  A recent, unfinished quota can now use a quiet stamina stop. Its
+  server count, deadline and reward requirements remain unchanged.

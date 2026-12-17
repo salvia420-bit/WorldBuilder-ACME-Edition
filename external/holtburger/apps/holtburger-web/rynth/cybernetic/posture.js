@@ -43,8 +43,9 @@ export function postureStudy(c, wasm = globalThis.__hbSceneWasm) {
   // Compare *requests* against doing nothing at the same kind of stop.
   // Never use this as evidence of the posture or of its ACC multiplier.
   function recoveryTrial(goal,health = false) {
-    if (!(health ? c.research.vitals?.healthRest : c.research.vitals?.rest) ||
-        !grounded() || host.s.canJumpNow?.() !== true) return;
+    const hold=!(health ? c.research.vitals?.healthRest : c.research.vitals?.rest) ? "rule"
+      : !grounded() ? "ground-or-busy" : host.s.canJumpNow?.() !== true ? "movement" : undefined;
+    if (hold) { goal.postureHold=hold; return; }
     const key = health ? "healthRestStudy" : "staminaStudy";
     const study = c.memory[key] ??= { standing:{ n:0 }, lying:{ n:0 } };
     const { standing, lying } = study;
@@ -65,9 +66,14 @@ export function postureStudy(c, wasm = globalThis.__hbSceneWasm) {
     }
   }
   function begin(goal) {
-    if (!safe || disabled || release || goal.postureTrial ||
-        c.now - goal.start > 3000 || typeof host.s?.handleKeyAction !== "function" ||
-        host.snap.combatMode !== 1 || slot(wasm) !== "standing") return;
+    if (goal.postureTrial) return;
+    // Keep the last live constraint in the short input window. A slow
+    // break alone says nothing about whether a faster input was tried.
+    if (c.now - goal.start > 3000) { goal.postureHold ??= "late"; return; }
+    goal.postureHold=disabled ? "disabled" : !safe ? "clearance" : release ? "release"
+      : typeof host.s?.handleKeyAction !== "function" ? "input" : host.snap.combatMode !== 1 ? "combat"
+      : slot(wasm)!=="standing" ? "slot" : undefined;
+    if (goal.postureHold) return;
     if (goal.initialStamina != null) return recoveryTrial(goal);
     if (goal.initialHp != null && c.research.vitals?.healthRest && c.pack?.()?.kitUses === 0)
       return recoveryTrial(goal,true);
@@ -97,8 +103,11 @@ export function postureStudy(c, wasm = globalThis.__hbSceneWasm) {
     press(host.s, READY, release.lying);
     release.at = c.now;
   }
-  function interrupt(goal) {
-    if (goal?.postureTrial) goal.postureTrial.invalid = true;
+  function interrupt(goal,reason="interrupted") {
+    if (goal?.postureTrial) {
+      goal.postureTrial.invalid = true;
+      goal.postureHold ??= reason;
+    }
     stand();
   }
   function observe(goal, clear) {
@@ -118,10 +127,11 @@ export function postureStudy(c, wasm = globalThis.__hbSceneWasm) {
     const trial = goal?.postureTrial;
     if (!trial || trial.invalid) return;
     if (!safe || host.snap.combatMode !== 1 || (release && release.session !== host.s))
-      return interrupt(goal);
+      return interrupt(goal,!safe ? "clearance" : "session-or-combat");
     if (trial.study) {
-      if (!grounded() || !current || (current !== "standing" && current !== trial.choice) ||
-          (release?.seen && current !== trial.choice)) return interrupt(goal);
+      if (!grounded()) return interrupt(goal,"ground-or-busy");
+      if (!current || (current !== "standing" && current !== trial.choice) ||
+          (release?.seen && current !== trial.choice)) return interrupt(goal,"slot");
       const dt = c.now - trial.sample;
       if (dt > 0 && dt <= 2500) trial.observedMs += dt;
       trial.sample = c.now;

@@ -2461,6 +2461,35 @@ test("an empty kit reserve can use ACC health rest advice without importing a st
   assert.equal(m.restStudy,undefined);
 });
 
+test("a missed posture reports the last live obstacle without recording a trial or replacing an input",()=>{
+  const {c,memory:m}=fixture(),keys=[];
+  let ready=false;
+  c.research.vitals={rest:{refs:["regen"]}};
+  c.bot={host:{snap:{combatMode:1},TryGetPlayerPoseLive:()=>({isOnGround:true}),
+    s:{canJumpNow:()=>ready,handleKeyAction:id=>keys.push(id)}}};
+  const study=postureStudy(c,{castArbitrationDiag:()=>0});
+  const goal={start:c.now,initialStamina:20};
+  study.observe(goal,false);
+  study.begin(goal);
+  assert.equal(goal.postureHold,"clearance");
+  study.observe(goal,true);
+  study.begin(goal);
+  assert.equal(goal.postureHold,"movement");
+  ready=true;
+  m.elapsed+=4000;
+  study.begin(goal);
+  assert.equal(goal.postureHold,"movement");
+  assert.equal(study.finish(goal,"success",12),undefined);
+  assert.equal(m.staminaStudy,undefined);
+  assert.deepEqual(keys,[]);
+  const next={start:c.now,initialStamina:32};
+  study.begin(next);
+  assert.equal(next.postureHold,undefined);
+  study.observe(next,false);
+  assert.equal(next.postureHold,"clearance");
+  assert.equal(study.finish(next,"success",12).inputMeasured,false);
+});
+
 test("an unconfirmed rest input can measure net stamina without claiming a verified posture", () => {
   const { c,memory:m } = fixture(), keys = [];
   let onGround = true, ready = true, word = 0;
@@ -2506,6 +2535,34 @@ test("an unconfirmed rest input can measure net stamina without claiming a verif
   assert.equal(trial(12).requested,"standing");
   assert.equal(trial(12).requested,"standing");
   assert.equal(m.restStudy,undefined);
+});
+
+test("a recent incomplete kill task can rest after a withdrawal without losing its quota",()=>{
+  for (const test of ["rest","done","pending","locked","quest","stale","dead","healthy","none","cooling"]) {
+    const {c,memory:m,events}=fixture();
+    const st={current:test==="healthy"?70:26,max:209};
+    c.stats={level:28,vitals:{1:{current:143,max:145},3:st}};
+    c.bot={combat:{locked:test==="locked",underAttack:()=>false},host:{nearbyRangeM:60,snap:{combatMode:1}}};
+    m.assignment={subject:"Local",progress:test==="done"?15:test==="none"?0:13,count:15,
+      deaths:m.metrics.deaths+(test==="dead"?1:0),last:c.now-(test==="stale"?61000:12000)};
+    if (test==="pending") m.pending={};
+    if (test==="quest") c.goal={quest:"accept:Local"};
+    if (test==="cooling") m.cooldown["recover::stamina"]=c.now+10000;
+    const f=fieldFatigue(c),rest=fieldRest(c);
+    assert.equal(f.observe(pose,[]),test==="rest",test);
+    if (test!=="rest") continue;
+    assert.equal(events.at(-1).remaining,2);
+    rest.observe(pose,[],false);
+    assert.equal(rest.settle(pose,{kind:"scout"}),true);
+    m.elapsed+=5500;
+    rest.observe(pose,[],false);
+    assert.equal(rest.option(pose).reserve,84);
+    assert.equal(m.assignment.progress,13);
+    m.assignment.progress=15;
+    assert.equal(f.observe(pose,[]),false);
+    assert.equal(m.fatigue,undefined);
+    assert.equal(m.assignment.progress,15);
+  }
 });
 
 test("a rapid stamina drain clears the group before health collapses, then releases after recovery", () => {

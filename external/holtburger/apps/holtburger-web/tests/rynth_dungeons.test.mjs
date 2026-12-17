@@ -1288,6 +1288,43 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
   }
 });
 
+test("an intermediate hunt can yield to a measured break but only live HP authorizes a departure",()=>{
+  for (const mode of ["ready","short","no-rule","unmeasured","too-slow","insufficient-time","no-kits",
+    "no-proof","death","pressure","ongoing","tired","no-gain","still-low","below-band"]) {
+    const {c,m,events}=fixture(),results=[];
+    const field={active:true,canUpgrade:mode!=="ongoing",finish(reason){this.active=false;results.push(reason);}};
+    const d=dungeonStudy(c,field);
+    c.stats.level=m.level=28;
+    c.pack=()=>({kits:1,kitUses:mode==="no-kits"?1:18,burdenPercent:130});
+    c.health={pressure:mode==="pressure"?.4:.1,deficit:1,expected:144};
+    Object.assign(c.stats.vitals[1],{current:mode==="short"?130:132,max:144});
+    Object.assign(c.stats.vitals[3],{current:mode==="insufficient-time"?120:mode==="tired"?20:70,max:209});
+    c.research.vitals={rest:{refs:["stamina"]},healthRest:mode!=="no-rule" && {refs:["health"]}};
+    m.staminaStudy={standing:{n:3,rate:12},lying:{n:5,rate:34}};
+    m.healthRestStudy={standing:{n:mode==="unmeasured"?0:1,rate:mode==="too-slow"?2:3},lying:{n:1,rate:7}};
+    const tier=mode==="below-band"?20:30;
+    c.research.dungeons.sites=[{...site,mean:tier,peak:tier,population:[{wcid:55,level:tier,n:40}]}];
+    c.research.creatureLevels={53:30,55:tier};
+    m.yields={53:{n:mode==="no-proof"?2:5,sum:10000}};
+    if (mode==="death") m.dungeons.sites[site.lb]={entries:1,deaths:1};
+    const expected=["ready","no-gain","still-low"].includes(mode);
+    assert.equal(!!d.consider(pose,items),expected,mode);
+    assert.deepEqual(results,expected?["upgrade"]:[],mode);
+    assert.equal(d.active,false);
+    if (!expected) continue;
+    assert.equal(c.stats.vitals[1].current,132);
+    assert.equal(events.at(-1).type,"dungeon-rest");
+    assert.equal(events.at(-1).projectedHp,137);
+    assert.equal(m.fatigue.target,164);
+    delete m.fatigue;
+    m.elapsed+=90000;
+    c.stats.vitals[3].current=mode==="still-low"?155:164;
+    if (mode!=="no-gain") c.stats.vitals[1].current=137;
+    assert.equal(!!d.consider(pose,items),mode==="ready",mode);
+    assert.equal(d.active,mode==="ready",mode);
+  }
+});
+
 test("a gap between dungeon tiers needs personal receipts, a safe build and room to return", () => {
   const {c,m} = fixture();
   c.stats.level = m.level = 28;
