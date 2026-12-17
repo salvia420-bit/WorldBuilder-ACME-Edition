@@ -4,6 +4,8 @@ import { worldXY } from "../nav_frame.js";
 import { staminaFraction } from "./provision.js";
 import { poorAward } from "./yields.js";
 import { recordHunt } from "./recall_magic.js";
+import { selectRoute } from "./route_policy.js";
+import { fieldKey } from "./route_graph.js";
 import { routeExposure } from "./landscape.js";
 import { awareness, exposure, weakContacts } from "./awareness.js";
 
@@ -758,8 +760,8 @@ function checkTrial(c,run,pose,live) {
   return true;
 }
 
-export function challengePlan(c,pose,review,remote,town) {
-  if (!review?.low || !outside(pose)) return;
+export function challengePlan(c,pose,review,remote,town,alternatives) {
+  if (!(review?.low || review?.mixed) || !outside(pose)) return;
   const {level,mean,typical} = review, {memory:m,research:r,stats,now} = c;
   const s = m.prospects, here = xy(pose), hp = stats.vitals[1];
   const pack = c.pack(), uses = pack?.kitUses;
@@ -845,7 +847,7 @@ export function challengePlan(c,pose,review,remote,town) {
     if (!(metres >= 90 && metres <= (repeat ? 3000 : 2400)) || hazards.some(p => gap(p,center) <= 96) ||
         s.cooldowns.some(row => holds(row,wcid,center,target)) ||
         s.losses.some(row => avoidLoss(row,now) && gap(row.here,center) < 144)) return;
-    const key = center.map(x=>Math.floor(x/144)).join(",");
+    const key = fieldKey(center);
     if (delayed.has(key) && !(strong && staminaFraction(stats)>=.6)) return;
     const id = key + "/" + wcid;
     let row = candidates.get(id);
@@ -938,12 +940,15 @@ export function challengePlan(c,pose,review,remote,town) {
       (exposure?.penalty ?? 0) + support +
       cluster + (corroborated ? .5 : 0) + 3*(p.target>=.8*level) + 2*p.target/level + Math.min(p.samples,6)*.15 +
       (p.known ? .4 : 0) + Math.min(1,gain/typical/3) - p.metres/1200;
-    if (!best || (peer===(best.target>=.8*level) ? score>best.score : peer))
-      best = {...p,score,mix,exposure,outcomes:outcomesHere,localWins,sparse:sparse || undefined,
+    const better=!best || (peer===(best.target>=.8*level) ? score>best.score : peer);
+    if (!better && !alternatives) continue;
+    const option = {...p,score,mix,exposure,outcomes:outcomesHere,localWins,sparse:sparse || undefined,
         outlier:outlier || undefined,
         residents:remote && cluster ? placed.filter(q=>q.wcid===p.wcid).length : undefined,
         placed:placed.length || undefined,corroborated:corroborated || undefined,
         typical,rate,mean:gain,challenge:true,fromLevel:mean,level,short:short || undefined};
+    if (better) best=option;
+    if (alternatives && peer) alternatives.push(option);
   }
   if (best && (remote || best.source==="sighting")) best.awardNearby=outcomes.paid(best);
   if (best?.source==="sighting") best.recentPeer=recentPeer(best);
@@ -1273,10 +1278,36 @@ export function fieldStudy(c) {
       checkAfter = c.now + 30000;
       s.cooldowns = s.cooldowns.filter(row => row.until > c.now);
       const review = encounterReview(c);
-      const challenge = !(s.challengeAfter > c.now) && challengePlan(c,pose,review);
+      const peers=c.routes ? [] : undefined;
+      const ordinaryPlan=!review?.low && !(s.after>c.now) && destination(s,pose,c.now);
+      // Weak and very strong opponents can average to the right level.
+      // With no existing expedition or nearby peer, compare continuing
+      // locally to reachable peers under the usual departure checks.
+      const mixed=c.routes?.activity && !ordinaryPlan && !review?.low && review?.samples>=6 &&
+        review.near*3<=review.samples && first.kind!=="hunt" && !live.some(p=>p.kind==="creature");
+      let challenge=!(s.challengeAfter>c.now) && challengePlan(c,pose,mixed ? {...review,mixed:true} : review,
+        undefined,undefined,peers);
+      const reachable=p=>scouts.some(g=>gap(xy(g),p.center)<p.metres-12);
+      if (challenge && peers?.length && reachable(challenge) && !challenge.short) {
+        const hazards=approachHazards(c,c.research.regional || [],live);
+        const seen=new Set([challenge.key]);
+        const choices=[challenge,...peers.sort((a,b)=>b.score-a.score).filter(p=>{
+          if (seen.has(p.key)) return false;
+          seen.add(p.key);
+          return true;
+        })].map(p=>({key:"field:"+p.key,plan:p,walkMs:200*p.metres,
+          trial:p.metres<=Math.min(1200,challenge.metres+300) && p.samples>=2,
+          excluded:p===challenge && !mixed ? undefined : !reachable(p) ? "no-leg" :
+            p.outlier || p.score<challenge.score-1 ? "weak-lead" :
+            (p.exposure?.penalty || 0)>(challenge.exposure?.penalty || 0) ||
+            crossesHazard(xy(pose),p.center,hazards) ? "threat" : undefined}));
+        if (mixed) choices.unshift({key:"continue",plan:"continue",continue:true});
+        challenge=selectRoute(c,"field",pose,choices);
+        if (challenge==="continue") challenge=undefined;
+      } else if (mixed) challenge=undefined;
       if (review) emit("encounter-review",{ ...review, target:challenge?.target, metres:challenge?.metres });
-      const plan = challenge || (!review?.low && !(s.after > c.now) && destination(s, pose, c.now));
-      if (!plan || !scouts.some(g => gap(xy(g), plan.center) < plan.metres - 12)) return options;
+      const plan = challenge || ordinaryPlan;
+      if (!plan || !reachable(plan)) return options;
       if (prep?.surface) {
         delete m.dungeons.preparation;
         start({...plan,prepMs:c.now-prep.start,rate:prep.baseline},prep.start,prep.xp);

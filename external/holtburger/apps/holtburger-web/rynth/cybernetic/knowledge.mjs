@@ -36,7 +36,7 @@ export function seasonalSpawns(claims,creatures) {
   return result;
 }
 
-const signature = sources => (sources || []).map(r => r.sha256).sort().join("/");
+export const signature = sources => (sources || []).map(r => r.sha256).sort().join("/");
 const identity = ({ wcid, name, kind }) => ({ wcid, name, kind });
 
 export function collectEvidence(root, atlas, current) {

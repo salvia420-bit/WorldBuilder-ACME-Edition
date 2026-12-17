@@ -4605,3 +4605,33 @@ test("a good group holds the field only while current, safe, supplied and approp
   m.elapsed+=125000;
   assert.equal(productiveGroup(c,pose),undefined);
 });
+
+test("a mixed mean can conceal a shortage of near-level fights, with no departure in shadow",()=>{
+  for (const mode of ["shadow","field","productive","threat","unmeasured","protected"]) {
+    const {c,m,study,s,target,options,events}=rangeFixture();
+    c.stats.level=25;
+    c.research={creatureLevels:{8:8,44:20,55:42},regional:[]};
+    c.pack=()=>({kits:3,kitUses:6,burdenPercent:77});
+    c.bot={combat:{underAttack:()=>mode==="protected"}};
+    for (let i=0;i<6;i++) s.recent.at(-1-i).wcid=55;
+    s.after=m.elapsed+90000;
+    const review=encounterReview(c);
+    assert.equal(review.low,false);
+    assert.equal(review.mean,25);
+    assert.equal(review.near,0);
+    c.routeMode=mode==="shadow" ? mode:"field";
+    const near=mode==="productive" ? 8:1,ms=mode==="unmeasured" ? 300000:1500000;
+    c.routes={at:c.now,trips:{},edges:{},loops:[],recent:60000*near/ms,activity:{near,matched:18,ms}};
+    if (mode==="threat") c.research.regional.push({...target,wcid:55,level:42});
+    const step=study.steer(options.slice(1),pose)[0];
+    const r=events.find(e=>e.type==="route-choice");
+    if (mode==="shadow") {
+      assert.equal(r.baseline,"continue");
+      assert.equal(r.actual,"continue");
+      assert.equal(r.reason,"bounded-trial");
+    }
+    if (mode==="protected") assert.equal(r.guard,"protected");
+    assert.equal(!!step.journey,mode==="field",mode);
+    assert.equal(!!m.routeTrialUntil,mode==="field",mode);
+  }
+});

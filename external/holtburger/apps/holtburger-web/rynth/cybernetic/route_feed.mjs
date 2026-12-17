@@ -1,0 +1,171 @@
+// Read a fixed prefix even with active writers. The same incremental
+// reader feeds an offline replay and the supervisor's live snapshot.
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { campaignFolder } from "./store.mjs";
+import { signature } from "./knowledge.mjs";
+import { history } from "./route_history.mjs";
+import { comparable, edgeWeight, publicTrip, rate, repeatedRoutes, reviewMs } from "./route_graph.js";
+
+const kinds=`run session end disconnect controller-build sample decision outcome death arrival xp combat-yield
+  field-transit-plan field-transit-result field-transit-phase dungeon-plan dungeon-review dungeon-phase
+  dungeon-result journey journey-arrival journey-result route-choice item-magic aura-plan aura-result aura-restore
+  issue confirmed unconfirmed interrupted shop-quote door-state door-appraisal door-blocked door-crossed
+  trophy-pickup trophy-result contract-accepted contract-completed task-count retreat retreat-end fatigue
+  fatigue-end rest-result stamina-rest dungeon-rest dungeon-recovery journey-rest journey-resume
+  shop-rest journey-prepare field-transit-rest`.split(/\s+/);
+const select=`SELECT seq,time,type,data FROM events NOT INDEXED WHERE seq>? AND seq<=?
+  AND type IN ('${kinds.join("','")}') ORDER BY seq`;
+
+export function routeWorld(db) {
+  return {world:signature(db.prepare("SELECT sha256 FROM source").all()),
+    levels:Object.fromEntries(db.prepare(`SELECT wcid,level FROM entity WHERE kind='creature'
+      AND typeof(level)='integer' AND level>0 AND NOT EXISTS
+      (SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all().map(r=>[r.wcid,r.level]))};
+}
+
+export function campaigns(root) {
+  return readdirSync(root,{withFileTypes:true}).filter(dir=>dir.isDirectory() &&
+    /^[a-z][a-z0-9-]{0,38}$/.test(dir.name) && existsSync(join(root,dir.name,"campaign.sqlite"))).map(d=>d.name);
+}
+
+function* rows(root,name,after,start,end) {
+  const db=new DatabaseSync(join(campaignFolder(root,name),"campaign.sqlite"),{readOnly:true});
+  try {
+    db.exec("PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF; PRAGMA query_only=ON");
+    const endSeq=db.prepare("SELECT seq FROM events WHERE time<=? ORDER BY seq DESC LIMIT 1").get(end)?.seq;
+    if (!endSeq || after>=endSeq) return;
+    if (!after && start) {
+      // Include the opening session. Never manufacture a departure on
+      // the first sample of a window cut through a real trip.
+      if (!db.prepare("SELECT 1 FROM events WHERE seq=? AND time>?").get(endSeq,start)) return;
+      const run=db.prepare("SELECT seq FROM events WHERE type='run' AND time<=? ORDER BY seq DESC LIMIT 1").get(start);
+      if (run) after=run.seq-1;
+    }
+    // A generator that yields an open SQLite cursor pins the read
+    // transaction across the other pilots and every replay comparison.
+    // Release it before yielding each bounded page to the consumer.
+    const page=db.prepare(select);
+    while (after<endSeq) {
+      const through=Math.min(endSeq,after+512);
+      yield* page.all(after,through);
+      after=through;
+    }
+  } finally {db.close();}
+}
+
+export function routeFeed(root,names,options) {
+  const journals=new Map([...new Set(names)].sort().map(p=>[p,history(p,options)]));
+  function refresh(start,end=Date.now()) {
+    const streams=[];
+    try {
+      for (const [name,journal] of journals) {
+        journal.expire(start);
+        const stream=rows(root,name,journal.cursor,start,end);
+        const first=stream.next();
+        if (!first.done) streams.push({journal,stream,row:first.value});
+      }
+      // Stable tie order is for reproducible replay only. Decisions must
+      // ignore receipts stamped at the same wall time on another pilot.
+      while (streams.length) {
+        let i=0;
+        for (let n=1;n<streams.length;n++) if (streams[n].row.time<streams[i].row.time) i=n;
+        const s=streams[i];
+        s.journal.read(s.row);
+        const next=s.stream.next();
+        if (next.done) streams.splice(i,1);
+        else s.row=next.value;
+      }
+    } finally {for(const s of streams) s.stream.return();}
+    return journals;
+  }
+  return {journals,refresh};
+}
+
+const publicActions=new Set(["door","approach","portal","quote","buy","sell"]);
+const add=(map,key,row)=>(map[key] ??= []).push(row);
+
+// The public graph has no character memory. Portal recall, quest state,
+// accepted tasks and personal cooldowns never leave the owner's controller.
+export function routeSnapshot(journals,pilot,{time=Date.now(),epoch,here,at,state,localOnly=false,
+    horizon=12*3600000,windowMs=reviewMs,returns=3}={}) {
+  const self=journals.get(pilot);
+  at ??= self.now;
+  state ??= self.state;
+  const trips=Object.create(null),groups=Object.create(null),edges=Object.create(null);
+  const counters=Object.create(null), legs=Object.create(null), blocked=new Map();
+  const from=time-horizon;
+  let index=0;
+  for (const [name,j] of journals) {
+    if (localOnly && name!==pilot) continue;
+    const available=r=>r.time>=from && r.time<time;
+    const routes=new Map();
+    for (const t of j.trips) {
+      if (!t.route || !available(t) || !t.ready?.level || Math.abs(t.ready.level-state.level)>6) continue;
+      add(trips,t.route,publicTrip(t,index));
+      routes.set(t.id,t);
+    }
+    if (j.open?.route && j.open.started<time)
+      add(trips,j.open.route,publicTrip(j.open,index));
+    for (const a of j.attempts) {
+      if (!available(a) || !publicActions.has(a.action) || !a.target || !a.origin) continue;
+      if (name===pilot && a.action==="approach" && !a.ok &&
+          ["blocked","timeout","unreachable"].includes(a.result)) blocked.set(a.target,a);
+      if (a.action==="door" && !a.verifiedSide) continue;
+      if (a.action==="portal" && a.ok!==true && !a.placement) continue;
+      if (["buy","sell","quote"].includes(a.action)) {
+        if (!a.ok || (a.action!=="quote" && !a.counter) || time-a.time>21600000 ||
+            !/^shop:\d+:\d+(,\d+)?$/.test(a.target)) continue;
+        const site=counters[a.target] ??= {sales:0,sold:0,purchases:0,stock:{}};
+        if (a.action==="quote" && !(site.quoted>=a.time)) {
+          Object.assign(site,{mask:a.mask,declined:a.declined,quoted:a.time,kitCost:a.kitCost});
+        } else if (a.action==="sell") {
+          site.sales++;
+          site.sold+=a.amount;
+          site.lastSale=Math.max(site.lastSale || 0,a.time);
+        }
+        else if (a.action==="buy") {
+          site.purchases++;
+          site.stock[a.wcid]=Math.max(site.stock[a.wcid] || 0,a.time);
+        }
+        continue;
+      }
+      if (!comparable(state,a.before)) continue;
+      const key=[a.action,a.origin,a.target,a.placement || ""].join("|");
+      add(groups,key,a);
+      // Learn the actual forward legs. A walk to a portal or counter
+      // includes any doorway on it. Do not add nested door time twice.
+      const t=routes.get(a.trip);
+      if (a.action==="portal" && t?.route && a.start>=t.depart && (!t.entered || a.end<=t.entered)) {
+        const path=t.route+"/"+(t.via || "");
+        const seen=legs[path] ??= {};
+        if (!seen[a.target] || seen[a.target].time<a.time) seen[a.target]={time:a.time,key};
+      }
+    }
+    index++;
+  }
+  // Compare wall times across campaigns. Only the owner's elapsed
+  // timestamp can identify the specific failure being reconsidered.
+  for (const [key,failure] of blocked) {
+    const shop=counters[key];
+    if (shop?.lastSale>failure.time && shop.stock[2470]>failure.time)
+      shop.reopenedAfter=failure.end;
+  }
+  for (const [key,rows] of Object.entries(groups)) {
+    const e=edgeWeight(rows);
+    // Keep the raw counts. Reduce the cost of older failures separately
+    // from current successes after an explicitly marked routing change.
+    const failures=rows.filter(r=>r.ok===false);
+    const discount=failures.filter(r=>epoch && epoch!==r.epoch).reduce((ms,a)=>ms+.75*a.ms,0);
+    const effectiveMs=e.successes ? (e.elapsed-discount)/e.successes : null;
+    edges[key]={attempts:e.attempts,resolved:e.resolved,successes:e.successes,pilots:e.pilots,
+      lastSuccess:e.lastSuccess,costMs:effectiveMs,rawCostMs:e.costMs,medianMs:e.medianMs};
+  }
+  const window=self.receipts.filter(r=>r.time<time && r.at<=at && at-r.at<windowMs);
+  const recent=window.filter(r=>r.near).length, elapsed=Math.min(windowMs,self.active);
+  const loops=repeatedRoutes(self.moves.filter(m=>m.time<time && m.session===self.session),
+    at,self.progress,{windowMs,returns});
+  return {time,epoch,at,here,trips,edges,legs,counters,loops,
+    recent:rate(recent,elapsed),activity:{near:recent,matched:window.filter(r=>r.matched).length,ms:elapsed}};
+}

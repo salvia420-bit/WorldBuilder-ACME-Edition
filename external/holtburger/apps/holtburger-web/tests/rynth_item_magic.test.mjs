@@ -510,6 +510,12 @@ test("a focus without spells can use a proven tier-one apprentice in a different
   assert.equal(forecast(),undefined);
   stamina.current=65;
   assert.equal(trip(),undefined);
+  assert.equal(forecast(),undefined,"a starter allowance is not measured stamina");
+  m.lastBreak={at:c.now-910000,rate:25};
+  assert.equal(forecast(),undefined,"stale measurement");
+  m.staminaStudy={standing:{n:1,rate:4}};
+  assert.equal(forecast(),undefined,"too little recovery for the reserve");
+  m.staminaStudy.standing.rate=11;
   assert.deepEqual(forecast(),{lb:7,name:town.name,reserve:85,scroll:1588,
     metres:Math.hypot(seller.x-landing.x,seller.y-landing.y)});
   assert.equal(stamina.current,65);

@@ -173,13 +173,14 @@ export function newApproach(c,pose,live) {
 
 // Adjust an ordinary scout by at most one diagonal. Preserve terrain,
 // trial steering, retreats, selected hunts and obstruction handling.
-export function passCamp(c,pose,live,options) {
-  const first=options[0], m=c.memory;
-  const walk=g=>g?.kind==="scout" && !g.quest && !g.search && !g.nest &&
+export const fieldStep=g=>g?.kind==="scout" && !g.quest && !g.search && !g.nest &&
     !g.investigation && !g.escape && !g.avoidLevel && !g.dungeon && !g.journey &&
     !g.retreat && !g.conserve && g.distance>=18 && g.distance<=54 &&
     (g.objCellId&65535)>=1 && (g.objCellId&65535)<=64;
-  if (!walk(first) || m.roaming?.departing || m.danger?.until>c.now ||
+
+export function passCamp(c,pose,live,options) {
+  const first=options[0], m=c.memory;
+  if (!fieldStep(first) || m.roaming?.departing || m.danger?.until>c.now ||
       m.prospects?.open || m.assignment || m.exploreUntil>c.now) return options;
   const rows=weakContacts(c,pose,live);
   if (!rows.length) return options;
@@ -189,7 +190,7 @@ export function passCamp(c,pose,live,options) {
   let best,lowest=initial-8;
   const x=goal[0]-here[0],y=goal[1]-here[1];
   for (const g of options.slice(1)) {
-    if (!walk(g) || g.score<first.score-36 || g.distance<.7*first.distance) continue;
+    if (!fieldStep(g) || g.score<first.score-36 || g.distance<.7*first.distance) continue;
     const point=xy(g), dx=point[0]-here[0],dy=point[1]-here[1];
     if (dx*x+dy*y<.65*Math.hypot(dx,dy)*Math.hypot(x,y)) continue;
     const extra=exposure(here,point,rows);

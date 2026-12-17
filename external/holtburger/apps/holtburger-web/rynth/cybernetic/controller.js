@@ -22,6 +22,7 @@ export function installController(bot, options = {}) {
   const { variant = "adaptive", seed = 1, memory = freshMemory(seed) } = options;
   const host = bot.host;
   const events = [];
+  let routeRevision=0, acceptedRevision=-1;
   const learning = variant === "adaptive" && options.learning && options.learning !== "off" ? options.learning : null;
   let teach;
   const facts = new Map(), missing = new Set();
@@ -32,6 +33,9 @@ export function installController(bot, options = {}) {
     facts.set(row.wcid,{...row,via:"entity"});
   const emit = (type, data = {}) => {
     const e = { at: memory.elapsed, type, ...data };
+    if (["arrival","death","door-blocked","door-crossed","door-check","aura-result","trophy-result",
+      "trophy-pickup","dungeon-result","journey-result"].includes(type) ||
+      type==="confirmed" && ["study","buy","sell"].includes(e.kind)) routeRevision++;
     if (variant === "adaptive") observeMarket(memory, type, e);
     if (variant === "adaptive" && memory.quests.earlyExit &&
         (type === "xp" || type === "death" || type === "combat-yield"))
@@ -80,6 +84,12 @@ export function installController(bot, options = {}) {
   }
   const controller = {
     research: variant === "adaptive" ? options.research : null,
+    routeMode: options.routeMode || "off",
+    get routeStale() {return acceptedRevision!==routeRevision;},
+    setRoutes({routes,revision}) {
+      controller.routes=routes;
+      acceptedRevision=revision;
+    },
     memory, emit, bot, variant, academy: options.academy ?? "auto", exitRefs: options.exitRefs, outfit: options.outfit,
     expedition: variant === "adaptive" ? options.expedition : null,
     townTasks: variant === "adaptive" ? options.townTasks : null,
@@ -150,6 +160,7 @@ export function installController(bot, options = {}) {
         memory, events: events.splice(0), state, action: bot.kernel.action, hold,
         goal: controller.goal?.key, pose: host.snap?.pose, hp: stats?.vitals[1]?.current,
         fieldContext: controller.fieldContext?.(host.snap?.pose), stock:controller.routeStock?.(),
+        routeRevision:options.routeMode && options.routeMode!=="off" ? routeRevision : undefined,
         maxHp: stats?.vitals[1]?.max,
         stamina: stats?.vitals[3]?.current, maxStamina: stats?.vitals[3]?.max,
         mana: stats?.vitals[5]?.current, maxMana: stats?.vitals[5]?.max,

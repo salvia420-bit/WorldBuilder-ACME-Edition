@@ -190,6 +190,19 @@ test("finish an interrupted multi-vendor sale at a proven pawn shop in another t
   assert.equal(trip().plan.pawn,key);
   items.pop();
   delete m.staminaDemand;
+  const clock=c.now;
+  c.now=clock+2000000;
+  pack.burdenPercent=92;
+  m.markets[key]={blocked:2,failedAt:clock};
+  assert.equal(trip(),undefined);
+  c.routes={counters:{[key]:{reopenedAfter:clock}}};
+  assert.equal(trip().plan.retry,true);
+  assert.equal(trip([{...pose,kind:"creature"}]),undefined);
+  m.markets[key].failedAt++;
+  assert.equal(trip(),undefined);
+  delete m.markets[key];
+  delete c.routes;
+  c.now=clock;
   c.research.evidence.pop();
   pack.burdenPercent=92;
   for(const [obj,k,v] of [[first,"sold",-1],[second,"blocked",0],[seen,"until",0],

@@ -29,6 +29,7 @@ import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_s
 import { lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
 import { rationNeeds, rationOrder, rationTraining, rationRank, rationCraft } from "./rations.js";
 import { weaponMagic, weaponReadiness } from "./weapon_magic.js";
+import { buyerOrder, scoutOrder } from "./route_policy.js";
 import { dungeonStudy } from "./dungeons.js";
 import { rampDetour } from "./rooms.js";
 import { laboratory } from "./experiment.js";
@@ -887,14 +888,18 @@ export function drive(c) {
     const blocked = exclusions();
     const directed = dungeon?.active ? dungeon.options(pose, live, rankedOptions,graph,blocked)
       : study && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose,live) : preferred;
-    const approach=retry ? stallHeading(directed,pose,retry) : directed;
+    const approach=retry ? stallHeading(directed,pose,retry) :
+      trading && survey && !withdrawing && !conserving && !live.some(p=>p.kind==="creature") ?
+        scoutOrder(c,pose,directed) : directed;
     const passing=survey && inputs.outgrown && !withdrawing && !conserving ?
       passCamp(c,pose,live,approach) : approach;
     const turned = adaptive && m.quests.earlyExit && !trip && !withdrawing && !conserving
       ? turnScout(passing, m, pose) : passing;
-    const options = survey && !dungeon?.active ? saferHeading(c,pose,live,turned) : turned;
+    const safe = survey && !dungeon?.active ? saferHeading(c,pose,live,turned) : turned;
     const handIn=study && !study.active && !lab.onMission && !conserving && !withdrawing &&
       trophyGoal(c,pose,items);
+    const options=trading && !withdrawing && !conserving && !handIn && !retry && counters ?
+      buyerOrder(c,pose,safe,room) : safe;
     if ((withdrawing || conserving) && rest.settle(pose,options[0])) return;
     for (const g of handIn ? [handIn,...options] : options) {
       const legs = plan(pose, g, blocked);

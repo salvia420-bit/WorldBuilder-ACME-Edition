@@ -15,6 +15,8 @@ import { formatTrials, trialEvidence } from "./evidence.mjs";
 import { evaluate, switchbacks } from "./evaluate.mjs";
 import { openViewer, browserOptions } from "./watch.mjs";
 import { collectEvidence, worldModel } from "./knowledge.mjs";
+import { routeFeed, routeSnapshot, routeWorld, campaigns } from "./route_feed.mjs";
+import { routeModes } from "./route_policy.js";
 import { landscape } from "./landscape.js";
 import { lookupVitals, lookupGrounds, lookupSuppliers } from "./guide.mjs";
 import { expeditionNames, itinerary, localWork } from "./itinerary.mjs";
@@ -30,6 +32,8 @@ const { positionals: [command, ...ids], values } = parseArgs({ allowPositionals:
   inset: { type: "boolean" },
   wasm: { type: "string" },
   learning: { type: "string", default: "off" },
+  routes: { type: "string" },
+  "route-epoch": { type: "string", default:"1" },
   outfit: { type: "string", default: "off" },
   expedition: { type: "string" },
   "town-tasks": { type: "boolean" },
@@ -159,6 +163,10 @@ async function run(store) {
   if (autonomous && (!supportsAutonomy(store.config, store.memory) ||
       values.expedition || values["town-tasks"])) throw new Error("Autonomous campaigns choose their own tasks");
   const learning = autonomous ? "active" : values.learning;
+  const routeMode = values.routes || (autonomous ? "shadow" : "off");
+  const routeEpoch = values["route-epoch"];
+  if (!routeModes.includes(routeMode) || !autonomous && routeMode!=="off" || !/^[a-zA-Z0-9_-]{1,32}$/.test(routeEpoch))
+    throw new Error("Use --routes "+routeModes.join("|")+" with an autonomous campaign and a short --route-epoch");
   const outfit = autonomous ? "auto" : values.outfit;
   if (values.outfit !== "off" && store.config.variant !== "adaptive")
     throw new Error("Outfit assessment requires the adaptive variant");
@@ -180,6 +188,17 @@ async function run(store) {
   const encounters=join(root,"encounters.tsv");
   if (research && existsSync(encounters))
     research.landscape=landscape(readFileSync(encounters,"utf8"),research.creatureLevels);
+  const routeFeedMs=12*3600000;
+  let feed;
+  if (routeMode!=="off") {
+    try {
+      feed=routeFeed(root,campaigns(root),{...routeWorld(atlas),detail:false});
+      feed.refresh(Date.now()-routeFeedMs);
+    } catch {
+      console.error("Route history unavailable. Continuing with ordinary choices.");
+      feed=undefined;
+    }
+  }
   const login = store.claim();
   let stopping = false;
   const stop = () => { stopping = true; };
@@ -200,6 +219,7 @@ async function run(store) {
     }
     const learningStart = store.memory?.elapsed || 0;
     store.log("run", { ...revision(), duration, budget: series ? "played" : "wall", learning, learningStart, outfit, autonomous: !!autonomous,
+      routes:feed ? routeMode : "off",routeEpoch,
       knowledge: research && { offers: research.offers.length, contracts: research.contracts.length,
         observations: research.evidence.length, grounds: research.grounds.length, encounters: research.landscape?.points,
         doorOpeners: research.landscape && Object.keys(research.landscape.doorRange).length,
@@ -223,6 +243,7 @@ async function run(store) {
         await supervisor.installBot(page, { controller: "cybernetic", campaign: {
           atlas: atlas && initialCell ? localAtlas(atlas, initialCell) : [],
           ...store.config, exitRefs, outfit, research, refreshGrounds: !!research?.vitals,
+          routeMode:feed ? routeMode : "off",
           expedition, townTasks, memory: store.memory ?? undefined,
           // Rebuild from this character's completed observations only.
           // Also covers time played with an earlier controller or learning off.
@@ -240,7 +261,7 @@ async function run(store) {
         // controller at each successful installation, including retries.
         store.log("controller-build", { at: store.memory?.elapsed || 0, policy: policyDigest(), wasmSha256 });
         let region, lastLog = 0, lastHealth = 0, nextCapture = 0, assessedLevel, nextCheck = 0;
-        let played = -1, advanced = Date.now();
+        let played = -1, advanced = Date.now(), lastRoutes=-Infinity, revisionSeen;
         // page.evaluate has no timeout. A wedged renderer must not prevent
         // the supervisor from closing the page and resuming the checkpoint.
         watchdog = setTimeout(() => page.close().catch(() => {}), 60000);
@@ -258,7 +279,7 @@ async function run(store) {
               store.log("video-unavailable", {});
             }
           }
-          const { query, needsGrounds, ...sample } = await page.evaluate(() => window.__bot.cybernetic.sample());
+          const { query, needsGrounds, routeRevision, ...sample } = await page.evaluate(() => window.__bot.cybernetic.sample());
           if (atlas && query.length) {
             await page.evaluate(({ query, facts }) => window.__bot.cybernetic.setFacts(query, facts),
               { query, facts: lookupFacts(atlas, query) });
@@ -281,6 +302,21 @@ async function run(store) {
             }
           }
           store.save(sample);
+          if (feed && level>1 && (elapsed-lastRoutes>=15000 || routeRevision!==revisionSeen)) {
+            let routes;
+            try {
+              const time=Date.now();
+              const journals=feed.refresh(time-routeFeedMs,time);
+              routes=routeSnapshot(journals,store.config.id,{time:time+1,epoch:routeEpoch,at:elapsed});
+            } catch {
+              // Missing evidence must never disconnect a healthy player.
+              store.log("route-unavailable",{at:elapsed});
+              feed=undefined;
+            }
+            await page.evaluate(payload=>window.__bot.cybernetic.setRoutes(payload),{routes,revision:routeRevision});
+            lastRoutes=elapsed;
+            revisionSeen=routeRevision;
+          }
           viewer?.update(sample);
           if (sample.held) { store.pause(); break; }
           if (played !== sample.memory.elapsed) {

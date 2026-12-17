@@ -1,0 +1,79 @@
+// Compare only choices the controller actually listed. Unselected trips
+// have no outcomes. Never run today's inventory or safety checks backwards
+// on a historic character using their current sheet.
+import { compareRoutes } from "./route_graph.js";
+import { routeFeed, routeSnapshot, routeWorld } from "./route_feed.mjs";
+
+function dungeons(db) {
+  const byName=new Map();
+  for (const {lb,name} of db.prepare("SELECT lb,name FROM dungeon").iterate())
+    byName.set(name,byName.has(name) ? null : "dungeon:"+lb);
+  return byName;
+}
+
+function legacyChoices(e,sites) {
+  if (!e.alternatives?.length || e.protected || !e.ready?.level) return;
+  if (e.type==="dungeon-plan") {
+    return [{key:e.actual},...e.alternatives.map(([name,score])=>{
+      const key=sites.get(name);
+      return {key:key || "unknown",excluded:!key ? "ambiguous-site" :
+        !(score>=e.hurdle) ? "hurdle" : undefined};
+    })];
+  }
+  // Old surface journals only kept the top three ordinary alternatives.
+  // A 24 m scout tile can be joined to a 144 m prospect. Never propose
+  // trading a combat, shop or quest action for such a walk.
+  if (e.type==="decision" && e.actual.startsWith("scout::")) {
+    const keys=[e.actual,...e.alternatives].map(key=>{
+      const m=/^scout::(\d+),(\d+)$/.exec(key);
+      return m && "field:"+Math.floor(+m[1]/6)+","+Math.floor(+m[2]/6);
+    });
+    if (!keys[0]) return;
+    const unique=new Set(keys.filter(Boolean));
+    if (unique.size>1) return [...unique].map(key=>({key}));
+  }
+}
+
+export function replayRoutes(root,names,db,{start,end,warmup=12*3600000}={}) {
+  const sites=dungeons(db), reviews=[];
+  const feed=routeFeed(root,names,{...routeWorld(db),onChoice:e=>{
+    if (e.time<=start || e.time>end) return;
+    const {pilot,session,seq,time,at,here,trip,ready,mode,build,epoch}=e;
+    const stamp={pilot,session,seq,time,at,here,trip,level:ready?.level,mode,build};
+    if (e.type==="route-choice") {
+      const {scope,actual,baseline,suggested,applied,reason,guard,trial,missing,discount,uncertain,options}=e;
+      const {baselineVia,actualVia,suggestedVia}=e;
+      reviews.push({...stamp,scope,actual,baseline,suggested,baselineVia,actualVia,suggestedVia,applied,reason,guard,trial,
+        missing,discount,uncertain,options});
+      return;
+    }
+    if (mode!=="legacy" && mode!=="off") return;
+    const choices=legacyChoices(e,sites);
+    if (!choices || choices.length<2) return;
+    const snapshot=routeSnapshot(feed.journals,pilot,{time,epoch,here,at,state:ready});
+    const {index,reason,rows,discount,uncertain,missing}=compareRoutes(snapshot,choices,ready,{canTrial:false});
+    const actual=choices[0].key;
+    reviews.push({...stamp,scope:e.type==="decision" ? "scout":"dungeon",baseline:actual,actual,
+      suggested:choices[index].key,reason,options:rows,applied:false,discount,uncertain,missing,
+      rejected:e.reason,guard:"historical"});
+  }});
+  const journals=feed.refresh(Math.max(0,start-warmup),end);
+
+  // Labels are attached only AFTER the forward pass. For a legacy scout
+  // we know the outcome of that walk but not the yield of an entire hunt.
+  for (const r of reviews) {
+    r.disagreement=r.suggested!==r.baseline || r.suggestedVia!==r.baselineVia;
+    const j=journals.get(r.pilot);
+    const t=r.scope==="buyer" || r.scope==="scout" ? undefined :
+      j.trips.find(t=>t.session===r.session && t.route===r.actual && t.depart===r.at && t.via===r.actualVia);
+    const selected=r.options.find(o=>!o.excluded && o.key===r.actual && o.via===r.actualVia);
+    if (t && !t.partial && t.ms>0 && selected)
+      selected.observed={trip:t.id,near:t.near,ms:t.ms,deaths:t.deaths,exhausted:t.exhausted,overload:t.overload};
+    if (r.scope==="buyer") {
+      const a=j.attempts.find(a=>a.session===r.session && a.action==="approach" &&
+        a.start>=r.at && a.start-r.at<=1000);
+      if (a && a.target===r.actual && selected) selected.observed={reached:a.ok,ms:a.ms};
+    }
+  }
+  return {journals,reviews};
+}

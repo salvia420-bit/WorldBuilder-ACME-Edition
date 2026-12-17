@@ -1,0 +1,504 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { area, bands, comparable, components, doorSide, edgeWeight, nearLevel, rate }
+  from "../rynth/cybernetic/route_graph.js";
+
+const full={level:25,hp:132,maxHp:133,stamina:190,maxStamina:193,burden:75,kits:12,kitUses:153,
+  elixirs:5,tier:1,learned:2,withinSkill:0,usable:0,active:0,quest:"free"};
+
+test("ordered door sides, elevation and field squares retain independent histories",()=>{
+  const a={objCellId:0x7e640101,x:24,y:22,z:0}, b={...a,objCellId:a.objCellId+1};
+  const door={guid:77,edge:a.objCellId+":"+b.objCellId};
+  assert.notEqual(doorSide({...door,pose:a}),doorSide({...door,pose:b}));
+  assert.notEqual(doorSide({guid:77,pose:a,bearing:{nx:1,ny:0}}),
+    doorSide({guid:77,pose:a,bearing:{nx:-1,ny:0}}));
+  assert.equal(area(a),area(b));
+  assert.notEqual(area(a),area({...b,z:6}));
+  assert.equal(area({...a,objCellId:0x01010003}),"field:1,1");
+  assert.equal(area({objCellId:0}),undefined);
+});
+
+test("similar readiness tolerates a single stamina point without losing meaningful differences",()=>{
+  assert.deepEqual(bands(full),bands({...full,stamina:189}));
+  for (const change of [{level:35},{hp:20},{stamina:0},{kitUses:0},{elixirs:0},{burden:101},
+      {usable:1},{withinSkill:1},{active:1},{quest:"deliver"}])
+    assert.equal(comparable(full,{...full,...change}),false);
+  assert.equal(comparable(full,{...full,level:26,burden:99}),true);
+  assert.equal(nearLevel(25,20),true);
+  assert.equal(nearLevel(25,30),true);
+  assert.equal(nearLevel(25,31),false);
+  assert.equal(rate(0,0),null);
+});
+
+test("a 2/8 crossing needs 140s per success, including failed attempts but excluding a disconnect",()=>{
+  const rows=Array.from({length:8},(_,i)=>({ok:i<2,ms:i<2 ? 20000 : 40000,pilot:i%2,time:9000+i,
+    before:full,after:{...full,kitUses:full.kitUses-i}}));
+  rows.push({ok:null,ms:60000,pilot:2,time:9010});
+  const edge=edgeWeight(rows);
+  assert.deepEqual([edge.successes,edge.resolved,edge.attempts,edge.pilots],[2,8,9,2]);
+  assert.equal(edge.elapsed,280000);
+  assert.equal(edge.success,.25);
+  assert.equal(edge.medianMs,40000);
+  assert.equal(edge.costMs,140000);
+  assert.equal(edge.deltas.kitUses,-3.5);
+  assert.equal(edge.lastSuccess,9001);
+  assert.equal(edgeWeight(rows.slice(2)).costMs,null);
+  assert.equal(edgeWeight(rows.slice(8)).success,null);
+});
+
+test("two cycles connected by a one way trip remain separate components",()=>{
+  const pairs=["ab","bc","ca","cd","de","ed","ef"].map(([from,to])=>({from,to}));
+  assert.deepEqual(components(pairs).map(c=>[...c].sort().join("")).sort(),["abc","de","f"]);
+});
+
+import { history } from "../rynth/cybernetic/route_history.mjs";
+
+const field={objCellId:0x7e640001,x:25,y:50,z:2};
+const floor={objCellId:0x57490111,x:0,y:0,z:0};
+function replay(pilot="a",opts={}) {
+  const j=history(pilot,{world:"one",levels:{11:20,12:31,13:30},...opts});
+  let seq=0;
+  const send=(at,type,e={},time=at+1000000)=>j.read({time,seq:++seq,type,data:{at,...e}});
+  function sample(at,pose=field,stock={},more={}) {
+    const {hp,maxHp,stamina,maxStamina,kitUses,kits,level,burden}=full;
+    send(at,"sample",{level,pose,hp,maxHp,stamina,maxStamina,pack:{kits,kitUses,burdenPercent:burden},
+      stock:{elixirs:0,...stock},...more});
+  }
+  send(0,"run",{sources:[{sha256:"one"}],policy:"test"});
+  send(0,"session");
+  sample(0);
+  return {j,send,sample};
+}
+const total=(rows,k)=>rows.reduce((v,r)=>v+r[k],0);
+
+test("no level substitution, forgery, duplicate receipts or re-imported session",()=>{
+  const {j,send,sample}=replay();
+  send(100,"journey",{key:"1,1",level:25});
+  const award={wcid:11,level:25,gain:225};
+  send(200,"combat-yield",award);
+  j.read({seq:j.cursor,time:1000300,type:"combat-yield",data:{...award,at:300}});
+  send(300,"combat-yield",{...award,level:26});
+  send(400,"combat-yield",{...award,wcid:70,creatureLevel:20});
+  send(500,"combat-yield",{...award,wcid:13,creatureLevel:20});
+  send(600,"combat-yield",{...award,level:undefined});
+  send(700,"journey-result",{key:"1,1",reason:"measured"});
+  sample(800);
+  const [t]=j.trips;
+  assert.deepEqual([t.near,t.matched,t.unmatched,t.combatXp],[1,2,3,1125]);
+  assert.equal(t.ready.level,25);
+  send(800,"run",{sources:[{sha256:"other"}]});
+  send(900,"combat-yield",award);
+  assert.equal(j.receipts.length,5);
+});
+
+test("physics, passage, lock, missed delivery and interruption are distinct",()=>{
+  const {j,send,sample}=replay();
+  const use={kind:"door",guid:45,key:"door:45",pose:field,bearing:{nx:1,ny:0},source:"physics",sent:true};
+  const through={guid:45,confirmed:true,source:"physics",duration:2000};
+  send(10,"issue",use);
+  send(100,"door-appraisal",{guid:45,open:true,state:65544});
+  send(2010,"door-crossed",through);
+  send(2300,"unconfirmed",use);
+  send(2500,"issue",use);
+  send(3600,"unconfirmed",use);
+  send(3600,"door-blocked",{key:use.key,locked:true});
+  send(4000,"issue",use);
+  send(4400,"door-state",{guid:45,open:true});
+  send(4600,"confirmed",use);
+  send(6000,"door-crossed",through);
+  send(6100,"door-crossed",through);
+  send(7000,"issue",use);
+  send(7200,"door-state",{guid:45,open:true});
+  send(7500,"confirmed",use);
+  sample(23000);
+  send(24000,"issue",use);
+  sample(24100);
+  send(24100,"disconnect");
+  assert.deepEqual(j.attempts.map(a=>a.result),["delivery","locked","crossed","open-no-crossing","disconnect"]);
+  const count=edgeWeight(j.attempts);
+  assert.deepEqual([count.attempts,count.resolved,count.successes],[5,4,1]);
+  assert.equal(j.trips[0].partial,true);
+  assert.equal(j.attempts.at(-1).ok,null);
+  assert.equal(j.attempts[2].ms,2000);
+});
+
+test("a landing by collision needs a matching observed pose and one successful outcome",()=>{
+  const {j,send}=replay();
+  const portal={key:"portal:5:approach",kind:"portal",dungeon:22345,objCellId:field.objCellId};
+  for (const [at,pose] of [[0,floor],[5000,field],[10000,floor]]) {
+    send(at,"decision",portal);
+    if (at<10000) for (let i=0;i<2;i++) send(at+3000,"arrival",{goal:portal.key,cell:floor.objCellId});
+    send(at+4000,"outcome",{key:portal.key,outcome:"success",pose});
+  }
+  assert.deepEqual(j.attempts.map(a=>a.ok),[true,null,null]);
+  assert.equal(j.attempts[0].cell,floor.objCellId);
+});
+
+test("sell, restock and learn require their own receipts at that counter",()=>{
+  const {j,send,sample}=replay();
+  const counter={key:"shop:12308:2120483097",guid:867};
+  const opened={...counter,kind:"shop",sent:true};
+  send(100,"issue",opened);
+  send(200,"confirmed",opened);
+  send(300,"shop-quote",{...counter,stock:8,accepted:2,terms:{buyAcceptCategories:8},declined:[4]});
+  const sale={...counter,kind:"sell",sent:true,wcid:1,batch:[{wcid:1,price:9},{wcid:2,price:11}],quoted:20};
+  send(400,"issue",sale);
+  send(500,"confirmed",{...sale,sold:[1,2],rejected:0,received:19});
+  send(600,"issue",sale);
+  send(700,"confirmed",{...sale,sold:[2],rejected:1,received:11,subtotal:11});
+  const buy={...counter,kind:"buy",sent:true,wcid:2470,amount:4,quoted:1020,stamina:true};
+  send(800,"issue",buy);
+  send(900,"confirmed",{...buy,spent:1020,added:3});
+  send(1000,"issue",buy);
+  send(1100,"confirmed",{...buy,spent:1020,added:4});
+  sample(1200,field,{elixirs:4});
+  assert.deepEqual(j.attempts.map(a=>a.ok),[true,true,null,true,null,true]);
+  assert.deepEqual(j.attempts[1].declined,[4]);
+  assert.equal(j.attempts[3].coins,11);
+  assert.equal(j.attempts[5].coins,-1020);
+  assert.equal(j.attempts[5].after.elixirs,4);
+  assert.equal(j.open.sales,1);
+  assert.equal(j.open.purchases,4);
+});
+
+test("one clock from first-scroll preparation to a safe return and critical recovery",()=>{
+  const {j,send,sample}=replay();
+  send(1000,"field-transit-plan",{focusSeller:"shop:20215:2103705956",scroll:1588,viaTown:"Yaraq"});
+  send(10000,"field-transit-result",{reached:true,reason:"arrived"});
+  const study={kind:"study",key:"study:35",wcid:1588,spell:35,sent:true};
+  send(12000,"issue",study);
+  send(12500,"confirmed",study);
+  send(14000,"aura-plan",{spell:35,implement:2366});
+  send(16000,"aura-result",{spell:35,reason:"active",observed:35,remaining:1800,equipped:true});
+  sample(17000,field,{active:1});
+  send(18000,"dungeon-plan",{lb:22345,name:"Tusker Lodge",level:25});
+  send(38000,"dungeon-phase",{phase:"inside",lb:22345});
+  sample(40000,floor,{}, {action:"Combat"});
+  send(44000,"combat-yield",{wcid:11,level:25,gain:3640,pose:floor});
+  send(45000,"dungeon-phase",{phase:"return",lb:22345});
+  sample(45000,floor);
+  send(60000,"dungeon-result",{lb:22345,reason:"crowded",entered:true,landingHp:30,
+    recallLoss:60,closeCall:true,returnMs:15000,indoorXp:4000});
+  assert.equal(j.trips.length,0);
+  send(81000,"dungeon-recovery",{lb:22345,elapsedMs:21000,reason:"recovered"});
+  sample(83000);
+  const [t]=j.trips;
+  assert.equal(t.route,"dungeon:22345");
+  assert.equal(t.preparing,"shop:20215:2103705956");
+  assert.equal(t.firstAura,16000);
+  assert.equal(t.auras,1);
+  assert.equal(t.safeExit,true);
+  assert.equal(t.recoveryMs,21000);
+  assert.equal(t.combatXp,3640);
+  assert.equal(t.near,1);
+  assert.equal(t.ms,81000);
+  assert.equal(j.open.ms,2000);
+  assert.equal(total(j.segments,"ms"),83000);
+  assert.equal(total(j.segments.filter(s=>s.kind==="Recover"),"ms"),21000);
+});
+
+test("a pincer has a pickup, a separate delivery and at most one paid reward",()=>{
+  const {j,send}=replay();
+  const trophy={wcid:10844,recipient:10842,listedXp:750000};
+  send(1,"trophy-pickup",trophy);
+  assert.equal(j.open.trophyXp,0);
+  send(2,"trophy-result",{...trophy,submitted:true,confirmed:false,consumed:false,xp:0});
+  assert.equal(j.open.trophyXp,0);
+  for (let at=3;at<5;at++) send(at,"trophy-result",
+    {...trophy,submitted:true,confirmed:true,consumed:true,xp:750000});
+  assert.equal(j.open.trophyXp,750000);
+  assert.equal(j.open.combatXp,0);
+  assert.equal(j.open.matched,0);
+  assert.deepEqual(j.attempts.filter(a=>a.ok).map(a=>a.action),["pickup","delivery","reward"]);
+});
+
+import { compareRoutes, publicTrip, repeatedRoutes, reviewMs, tripWeight } from "../rynth/cybernetic/route_graph.js";
+import { routeSnapshot } from "../rynth/cybernetic/route_feed.mjs";
+function circuits(count=3) {
+  const a="field:1,1/"+bands(full).join("."), b="field:2,2/"+bands(full).join(".");
+  return Array.from({length:count*2},(_,i)=>{
+    const [from,to]=i%2 ? [b,a] : [a,b];
+    return {from,to,at:100000*(i+1),progress:0,near:0,session:1,route:to.split("/")[0],
+      fromArea:from.split("/")[0],area:to.split("/")[0]};
+  });
+}
+const base={key:"field:2,2",walkMs:90000}, alt={key:"field:3,3",walkMs:32000};
+function observed(key,near,pilot,extra={}) {
+  return publicTrip({launch:"field:1,1",ready:full,ms:120000,time:1,route:key,near,...extra},pilot);
+}
+function graph() {
+  return {here:"field:1,1",at:620000,time:2000,edges:{},recent:.35,loops:[],
+    trips:{[base.key]:[observed(base.key,0,1),observed(base.key,0,1)],
+      [alt.key]:[observed(alt.key,2,1),observed(alt.key,1,2)]}};
+}
+
+test("SCC alone is insufficient, and progress or expiration releases a repeated transition",()=>{
+  const moves=circuits();
+  assert.deepEqual(repeatedRoutes(moves.slice(1),620000,0),[]);
+  assert.deepEqual(repeatedRoutes(moves,620000,1),[]);
+  assert.deepEqual(repeatedRoutes(moves,620000,0,{returns:4}),[]);
+  assert.deepEqual(repeatedRoutes(moves,620000+reviewMs,0),[]);
+  const g=graph();
+  g.loops=repeatedRoutes(moves,620000,0);
+  assert.equal(g.loops.length,1);
+  const decision=compareRoutes(g,[base,alt],full);
+  assert.equal(decision.index,1);
+  assert.equal(decision.discount,true);
+  assert.equal(decision.reason,"repeated-low-yield");
+  assert.equal(decision.rows[1].pilots,2);
+  const productive=moves.map((r,i)=>({...r,near:i*2}));
+  g.loops=repeatedRoutes(productive,620000,0);
+  g.trips[base.key]=[observed(base.key,4,1),observed(base.key,4,1)];
+  assert.equal(compareRoutes(g,[base,alt],full).index,0);
+  assert.equal(compareRoutes(g,[base,alt],full).discount,false);
+});
+
+test("declined, dangerous, incomparable or single-success alternatives cannot win on yield",()=>{
+  const g=graph();
+  assert.equal(compareRoutes(g,[base,{...alt,excluded:"reserve"}],full).index,0);
+  assert.equal(compareRoutes(g,[base,{...alt,safe:false}],full).index,0);
+  g.trips[alt.key][1].deaths=1;
+  assert.equal(compareRoutes(g,[base,alt],full).index,0);
+  g.trips[alt.key][1].level=41;
+  assert.equal(compareRoutes(g,[base,alt],full).index,0);
+  g.trips[alt.key][1]=observed(alt.key,5,2,{ready:{...full,burden:125}});
+  assert.equal(compareRoutes(g,[base,alt],full).index,0);
+});
+
+test("without a safe comparison log uncertainty and bound exploration by the review clock",()=>{
+  const g=graph();
+  g.trips={};
+  g.loops=repeatedRoutes(circuits(),620000,0);
+  const result=compareRoutes(g,[base,alt],full);
+  assert.equal(result.missing,true);
+  assert.equal(result.discount,false);
+  assert.equal(result.trial,true);
+  assert.equal(result.index,1);
+  assert.equal(compareRoutes(g,[base,alt],full,{canTrial:false}).index,0);
+  assert.equal(compareRoutes(g,[base,{...alt,excluded:"threat"}],full).index,0);
+  assert.equal(compareRoutes(g,[base,{...alt,trial:false}],full).index,0);
+});
+
+test("pool time once including failures, never count a pending trip or add timed edges again",()=>{
+  const first=observed(base.key,3,1,{ms:60000,epoch:"now"});
+  const failed=observed(base.key,0,2,{ms:540000,epoch:"old",failedEntry:true});
+  const open=observed(base.key,4,1,{ms:1000000,partial:true});
+  const row=tripWeight([first,failed,open]);
+  assert.equal(row.rate,.3);
+  assert.equal(row.forecast,.3);
+  assert.equal(row.pilots,2);
+  const newer=tripWeight([first,failed,open],{epoch:"now"});
+  assert.ok(newer.forecast>.3 && newer.forecast<3);
+  assert.equal(newer.ms,600000);
+  const g=graph();
+  g.edges.threshold={costMs:140000};
+  g.trips[base.key]=[first,failed,open];
+  const route={...base,edges:["threshold"]};
+  const assess=()=>compareRoutes(g,[route],full).rows[0];
+  assert.equal(assess().estimatedMs,300000);
+  g.trips={};
+  assert.equal(assess().estimatedMs,230000);
+});
+
+import { buyerOrder, selectRoute } from "../rynth/cybernetic/route_policy.js";
+const home={objCellId:0x01010003,x:35,y:30,z:0};
+function planner() {
+  const rows=[], g=graph();
+  const c={routes:g,routeMode:"shadow",now:g.at,memory:{},bot:{combat:{underAttack:()=>false}},
+    emit:(kind,e)=>rows.push({kind,...e}),stats:{level:25,vitals:{1:{current:full.hp,max:full.maxHp},
+      3:{current:full.stamina,max:full.maxStamina},5:{current:10,max:20}}},
+    pack:()=>({kitUses:full.kitUses,burdenPercent:full.burden}),
+    routeStock:()=>({elixirs:5,active:0,withinSkill:0,quest:"free"})};
+  return {c,g,rows};
+}
+
+test("shadow, bounded trials, live changes and stale evidence preserve the existing controller",()=>{
+  const {c,g,rows}=planner();
+  const run=()=>selectRoute(c,"field",home,[{...base,plan:"A"},{...alt,plan:"B"}]);
+  assert.equal(run(),"A");
+  assert.equal(rows.at(-1).suggested,alt.key);
+  assert.equal(rows.at(-1).actual,base.key);
+  c.routeMode="town";
+  assert.equal(run(),"A");
+  c.routeMode="field";
+  assert.equal(run(),"B");
+  assert.equal(rows.at(-1).applied,true);
+  for (const protectedState of [{withdrawing:true},{pending:{}},{fatigue:{}},{assignment:{}},
+      {burdenHold:true},{danger:{until:c.now+500}}]) {
+    c.memory=protectedState;
+    assert.equal(run(),"A");
+  }
+  c.memory={};
+  c.routeStale=true;
+  assert.equal(run(),"A");
+  c.routeStale=false;
+  c.stats.vitals[3].current=0;
+  assert.equal(run(),"A");
+  c.stats.vitals[3].current=190;
+  c.bot.combat.underAttack=()=>true;
+  assert.equal(run(),"A");
+  c.bot.combat.underAttack=()=>false;
+  g.trips[alt.key]=[];
+  assert.equal(run(),"B");
+  assert.equal(rows.at(-1).trial,true);
+  assert.equal(run(),"A");
+  c.now=g.at+=reviewMs;
+  assert.equal(run(),"B");
+});
+
+test("the same vendor type at a different counter can accept the unsold armor",()=>{
+  const {c,g}=planner();
+  const a={errand:"sell",buyer:"title",key:"shop:9:123",priority:180,distance:30,offers:2};
+  const b={...a,key:"shop:9:124",distance:50};
+  const room={goods:[{itemType:4},{itemType:4}]};
+  g.counters={[a.key]:{mask:8,declined:[4]},[b.key]:{mask:4,sales:2}};
+  const choose=()=>buyerOrder(c,home,[a,b],room);
+  assert.deepEqual(choose(),[a,b]);
+  c.routeMode="buyer";
+  assert.deepEqual(choose(),[b,a]);
+  room.goods=[{itemType:8}];
+  assert.deepEqual(choose(),[a,b]);
+  a.priority=260;
+  assert.deepEqual(choose(),[a,b]);
+});
+
+test("pooled evidence respects the decision time and does not copy a pilot's resources",()=>{
+  const a=replay("a"), b=replay("b");
+  a.sample(2000);
+  b.send(10,"journey",{key:"2,2",level:25});
+  b.send(300,"combat-yield",{level:25,wcid:11,gain:22});
+  b.sample(800,field,{elixirs:12,quest:"assigned"});
+  b.send(1000,"journey-result",{key:"2,2",reason:"measured"});
+  const journals=new Map([["a",a.j],["b",b.j]]);
+  const read=(time,opts)=>routeSnapshot(journals,"a",{time,...opts}).trips;
+  assert.equal(read(1001000)[base.key],undefined);
+  assert.equal(read(1001001)[base.key][0].near,1);
+  assert.equal(read(1001001,{localOnly:true})[base.key],undefined);
+  assert.doesNotMatch(JSON.stringify(read(1001001)),/pyreals|elixirs|portalLinks|trophyXp|kitUses|cooldown/);
+});
+
+test("Fresh's failed approach stays open through the lethal withdrawal outside Folthid Cellar",()=>{
+  const {j,send,sample}=replay();
+  send(0,"dungeon-plan",{lb:315,level:25});
+  send(75000,"dungeon-result",{lb:315,reason:"withdrawal",entered:false});
+  sample(75000,field,{}, {hp:56,action:"Combat"});
+  assert.equal(j.trips.length,0);
+  send(79000,"retreat",{hp:13});
+  send(86000,"death");
+  send(86000,"retreat-end",{hp:0});
+  assert.equal(j.trips.length,1);
+  const [t]=j.trips;
+  assert.equal(t.route,"dungeon:315");
+  assert.equal(t.reason,"death");
+  assert.equal(t.safeExit,false);
+  assert.equal(t.deaths,1);
+  assert.equal(t.failedEntry,true);
+  assert.equal(t.ms,86000);
+});
+
+test("only a later sale and paid elixir at the failed placement warrant one buyer trial",()=>{
+  const owner=replay("owner"), merchant=replay("merchant");
+  const key="shop:12308:2120483097", other="shop:12308:2120483098";
+  const journals=new Map([["merchant",merchant.j],["owner",owner.j]]);
+  const fail=(key,at)=>{
+    owner.send(at,"decision",{kind:"shop",key});
+    owner.send(at+20,"outcome",{key,outcome:"blocked"});
+  };
+  fail(key,10);
+  fail(other,50);
+  const tx=(kind,at,order={},paid={})=>{
+    const line={kind,key,sent:true,guid:27,...order};
+    merchant.send(at,"issue",line);
+    merchant.send(at+5,"confirmed",{...line,...paid});
+  };
+  tx("shop",100);
+  tx("sell",200,{wcid:1,quoted:51},{received:51});
+  tx("buy",300,{wcid:2470,quoted:255},{added:1,spent:255});
+  const shop=time=>routeSnapshot(journals,"owner",{time:1000000+time}).counters;
+  assert.equal(shop(305)[key].reopenedAfter,undefined);
+  const observed=shop(306);
+  assert.equal(observed[key].reopenedAfter,30);
+  assert.equal(observed[other],undefined);
+  const {c,g,rows}=planner();
+  g.counters=observed;
+  const choose=()=>selectRoute(c,"buyer",home,[{key:"continue",plan:"stay"},
+    {key,via:"Holtburg",offers:12,retry:true,plan:"go"}]);
+  assert.equal(choose(),"stay");
+  assert.equal(rows.at(-1).reason,"buyer-reopened");
+  c.routeMode="buyer";
+  c.memory.pending={};
+  assert.equal(choose(),"stay");
+  assert.equal(c.memory.routeTrialUntil,undefined);
+  delete c.memory.pending;
+  assert.equal(choose(),"go");
+  assert.equal(choose(),"stay");
+  fail(key,410);
+  assert.equal(shop(450)[key].reopenedAfter,undefined);
+});
+
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { routeFeed, routeWorld } from "../rynth/cybernetic/route_feed.mjs";
+import { replayRoutes } from "../rynth/cybernetic/route_replay.mjs";
+
+function journalFixture(t) {
+  const root=mkdtempSync(join(tmpdir(),"route-"));
+  mkdirSync(join(root,"solo"));
+  const events=new DatabaseSync(join(root,"solo","campaign.sqlite"));
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>{events.close();db.close();rmSync(root,{recursive:true});});
+  events.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY, time INTEGER, type TEXT, data TEXT)");
+  db.exec(`CREATE TABLE source(sha256 TEXT); INSERT INTO source VALUES ('one');
+    CREATE TABLE dungeon(lb INTEGER,name TEXT); INSERT INTO dungeon VALUES (12,'Cellar');
+    CREATE TABLE conflict(wcid INTEGER);
+    CREATE TABLE entity(wcid INTEGER,kind TEXT,level INTEGER);
+    INSERT INTO entity VALUES (11,'creature',20),(12,'creature',20);
+    INSERT INTO conflict VALUES (12)`);
+  const add=events.prepare("INSERT INTO events(time,type,data) VALUES(?,?,?)");
+  const send=(at,type,data={})=>add.run(1000000+at,type,JSON.stringify({at,...data}));
+  send(0,"run",{sources:[{sha256:"one"}],policy:"test",routes:"shadow"});
+  send(0,"session");
+  send(0,"sample",{...full,pose:field});
+  return {db,events,root,send};
+}
+
+test("a fixed paged prefix releases the writer and refresh never reimports a receipt",t=>{
+  const {db,root,send,events}=journalFixture(t);
+  const award={gain:200,wcid:11,level:25};
+  const f=routeFeed(root,["solo","solo"],{...routeWorld(db),onChoice:()=>send(900,"combat-yield",award)});
+  send(5,"journey",{key:"1,1"});
+  events.exec("BEGIN");
+  for (let at=10;at<800;at++) send(at,"sample",{...full,pose:field});
+  events.exec("COMMIT");
+  send(850,"combat-yield",{...award,wcid:12});
+  const j=f.refresh(0,1001000).get("solo");
+  assert.equal(j.receipts.length,1);
+  assert.equal(j.receipts[0].matched,false);
+  f.refresh(0,1001000);
+  f.refresh(0,1001000);
+  assert.equal(j.receipts.length,2);
+  assert.equal(j.open.near,1);
+  assert.equal(j.open.unmatched,1);
+});
+
+test("replay labels only the chosen connection, after the trip resolves",t=>{
+  const {db,root,send}=journalFixture(t);
+  const key="dungeon:12";
+  const choice={baseline:key,actual:key,suggested:key,baselineVia:"B",actualVia:"B",suggestedVia:"A",
+    options:[{key,via:"A"},{key,via:"B"}],scope:"town",mode:"shadow"};
+  send(100,"route-choice",choice);
+  send(100,"field-transit-plan",{viaTown:"B",dungeon:12});
+  send(200,"field-transit-result",{reached:true});
+  send(210,"dungeon-plan",{lb:12});
+  send(300,"combat-yield",{wcid:11,level:25,gain:15});
+  send(400,"dungeon-result",{lb:12,reason:"safe",entered:true,landingHp:100,returnMs:99});
+  const run=ms=>replayRoutes(root,["solo"],db,{start:1000000,end:1000000+ms}).reviews[0];
+  assert.equal(run(350).options[1].observed,undefined);
+  const result=run(450);
+  assert.equal(result.disagreement,true);
+  assert.equal(result.options[0].observed,undefined);
+  assert.equal(result.options[1].observed.near,1);
+  assert.equal(result.options[1].observed.ms,400);
+});

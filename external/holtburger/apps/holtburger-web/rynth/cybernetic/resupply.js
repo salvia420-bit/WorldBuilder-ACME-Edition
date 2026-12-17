@@ -51,8 +51,9 @@ export function pawnBuyers(c,items,wall=Date.now()) {
   const {memory:m,research:r,bot,now}=c;
   if (!r?.trade || !m.meleeBuild || !bot.host.TryGetPackRoom || c.kitUses<6) return [];
   const visits=Object.values(m.markets || {});
-  if (!visits.some(v=>v.sold>=0 && v.sold<=now && now-v.sold<=2700000) ||
-      !visits.some(v=>v.blocked && v.failedAt>=0 && v.failedAt<=now && now-v.failedAt<=1800000)) return [];
+  const interrupted=visits.some(v=>v.sold>=0 && v.sold<=now && now-v.sold<=2700000) &&
+    visits.some(v=>v.blocked && v.failedAt>=0 && v.failedAt<=now && now-v.failedAt<=1800000);
+  if (!interrupted && !Object.values(c.routes?.counters || {}).some(q=>q.reopenedAfter!=null)) return [];
   const room=tradeRoom(bot.host,items,m,r.trade);
   if (!(room?.goods?.length>=8 && room.main.free>=2 && room.freeItemSlots>=2)) return [];
   const light=!(bot.host.TryGetBurden?.()>=90 || room.freeItemSlots<12);
@@ -62,16 +63,19 @@ export function pawnBuyers(c,items,wall=Date.now()) {
     if (!(p.wcid===12308 && p.name==="Pawn Shopkeep" && p.kind==="vendor" && p.via==="placed" &&
         isEnvCellId(p.objCellId))) continue;
     const key="shop:"+p.wcid+":"+tile(p),site=m.markets?.[key];
-    if (m.cooldown[key]>now || site?.blocked) continue;
+    const retry=site?.blocked>0 && site.blocked<=2 && site.failedAt>=0 && now-site.failedAt>=1800000 &&
+      c.routes?.counters?.[key]?.reopenedAfter===site.failedAt;
+    if (m.cooldown[key]>now || !retry && (!interrupted || site?.blocked)) continue;
     const observed=predicate=>r.evidence?.some(e=>e.predicate===predicate && e.basis==="observation" &&
       e.wcid===p.wcid && e.kind===p.kind && e.name===p.name && e.value===p.objCellId &&
       e.samples>0 && e.until>wall && e.until<=wall+21600000);
-    if (light && !observed("soldElixirInside")) continue;
+    if ((light || retry) && !observed("soldElixirInside")) continue;
     if (!observed("soldKitInside") && !(site?.sold>=0 && site.sold<=now && now-site.sold<21600000)) continue;
     const {n}=likelySales(p,site,room.goods,now);
-    if (n>=8 && n>=room.goods.length/2) out.push({p,key,offers:n});
+    if (n>=8 && n>=room.goods.length/2) out.push({p,key,offers:n,...(retry && {retry})});
   }
-  return out;
+  // Leave an ordinary proven buyer ahead of an experimental revisit.
+  return out.some(row=>!row.retry) ? out.filter(row=>!row.retry) : out;
 }
 
 // Reassess the remaining inventory after each transaction. A successful
@@ -121,6 +125,7 @@ export function townCounters(c,pose,items,live) {
     const score=Math.max(sale ? (expected ? 260:150)+Math.min(45,n)+(known ? 8:0)+(burden>=95 ? 14:0):0,
       supply ? 169:0,reserved ? 235:spell ? m.auraAt==null ? 176:158:0,kits ? !held ? 199:146:0);
     stops.set(key,{p,priority:score+(metres<=5 ? 70:0),buyer:sale ? known ? "quote":"title":undefined,
+      offers:sale ? n : undefined,
       provisionShop:!!supply,magicShop:!!spell,restock:true,
       errand:sale ? "sell" : supply ? "stamina" : spell ? "magic" : "kits"});
   }

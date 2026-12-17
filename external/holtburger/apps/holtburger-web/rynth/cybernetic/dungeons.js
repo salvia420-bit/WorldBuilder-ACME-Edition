@@ -4,6 +4,7 @@
 import { isEnvCellId, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { distance } from "./trail.js";
 import { routeExposure } from "./landscape.js";
+import { selectRoute } from "./route_policy.js";
 import { focusSellers, localAlternative, localPreparation, paidStall, pawnBuyers } from "./resupply.js";
 import { healer, retrySupplier, tradeRoom, paidOffers, repeatedLoad } from "./economy.js";
 import { poorAward } from "./yields.js";
@@ -397,6 +398,7 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
   const via=recall ? nearHome : local;
   const approach=recall ? distance(home,nearHome)+120 : distance(pose,local);
   let best;
+  const eligible=c.routes && !afterRest ? [] : undefined;
   for (const town of network.towns) {
     if (distance({...pose,z:0},town.landing)<=2400 ||
         m.dungeons?.townUntil?.[town.gate.wcid]>now || !admits(town.gate,"hub")) continue;
@@ -446,14 +448,17 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
       nearEntrance(linked.landing,[town.landing]) && linked;
     if (approach>720 && !direct) continue;
     const score=plan.score+(direct ? .5 : -approach/1200);
-    if (best && best.plan.score>=score) continue;
+    if (!eligible && best && best.plan.score>=score) continue;
     const trip={lb:network.lb,gate:direct ? town.gate : via,town,direct:direct || undefined,
       home:!direct && recall ? {...home} : undefined,
       plan:{...plan,score,viaTown:town.name}};
     // A high scoring trip that fails the local comparison must not
     // hide another exit with a shorter, better-supported route.
-    if (competes(trip)) best=trip;
+    if (!competes(trip)) continue;
+    eligible?.push(trip);
+    if (!best || best.plan.score<score) best=trip;
   }
+  if (best && eligible?.length>1) best.alternatives=eligible.filter(t=>t!==best);
   return best;
 }
 
@@ -632,11 +637,26 @@ export function scrollRest(c,pose,items,live,admits,pack) {
       !Array.isArray(live) || productiveGroup(c,pose,live)) return;
   const calm=!health?.vitae && health?.pressure<=.4 && health.deficit<=3;
   const reserve=Math.ceil(st.max*(calm ? .65:.7));
-  if (st.current>=reserve) return;
+  if (st.current>=reserve || reserve+Math.ceil(st.max*.03)-st.current>recoveryBudget(c,reserve,true).budget)
+    return;
   const rested={...c,stats:{...stats,vitals:{...stats.vitals,3:{...st,current:reserve}}}};
   const trip=focusTrip(rested,pose,items,live,admits,pack);
   if (trip?.plan?.scroll) return {lb:trip.lb,name:trip.plan.viaTown,reserve,
     scroll:trip.plan.scroll,metres:trip.plan.metres};
+}
+
+// Compare up to five measured 20-second breaks. Only ordinary hunts
+// have a starter allowance before the character has a recovery history.
+function recoveryBudget(c,reserve,scroll) {
+  const {memory:m,stats}=c, hp=stats.vitals[1], st=stats.vitals[3];
+  const study=m.staminaStudy, fast=study?.lying, normal=study?.standing;
+  const recent=c.now>=m.lastBreak?.at && c.now-m.lastBreak.at<=900000 ? m.lastBreak.rate : 0;
+  const measured=Math.max(0,...[recent,fast?.n && fast.rate,normal?.n && normal.rate].filter(Number.isFinite));
+  const extended=fasterStaminaRest(study) && st.current>=.15*st.max && hp.current>=.9*hp.max &&
+    c.pack()?.kitUses>=6 && reserve>=.65*st.max
+    ? Math.floor(Math.min(st.max*.65,4*fast.rate+normal.rate)) : 0;
+  const initial=scroll ? 0 : Math.min(72,Math.ceil(st.max*.38));
+  return {measured,budget:Math.max(initial,Math.min(90,Math.floor(measured*5)),extended)};
 }
 
 export function counterTrip(c,pose,items,live,admits,pack,selling) {
@@ -679,12 +699,12 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
   for (const town of network.towns) {
     if (!admits(town.gate,"hub") || history.townUntil?.[town.gate.wcid]>now ||
         distance(pose,town.landing)<1200) continue;
-    for (const {key,p,price,scroll,offers} of sellers) {
+    for (const {key,p,price,scroll,offers,retry} of sellers) {
       const metres=distance(town.landing,p);
       if (!(metres<=(selling ? 320:240)) || crossesHazard(xy(town.landing),xy(p),
           approachHazards(c,town.grounds || [],[],town.landing))) continue;
       if (!best || metres<best.plan.metres) best={lb:network.lb,gate,town,home:recall ? {...home}:undefined,
-        plan:{viaTown:town.name,metres,reserveUses:6,...(selling ? {pawn:key,offers}
+        plan:{viaTown:town.name,metres,reserveUses:6,...(selling ? {pawn:key,offers,...(retry && {retry})}
           : {focusSeller:key,price,...(scroll && {scroll})})}};
     }
   }
@@ -698,8 +718,16 @@ function shoppingTrip(c,pose,items,live,admits,pack) {
     const transfer=focusTrip(c,pose,items,live,admits,pack);
     if (transfer) return transfer;
   }
-  if (low && (pack.burdenPercent>=90 || pack.free<12) || needsElixirStop(c,items))
-    return counterTrip(c,pose,items,live,admits,pack,true);
+  const ordinary=low && (pack.burdenPercent>=90 || pack.free<12) || needsElixirStop(c,items);
+  const loaded=c.routes && pack.burdenPercent>=90 &&
+    Object.values(c.routes.counters || {}).some(q=>q.reopenedAfter!=null);
+  if (!ordinary && !loaded) return;
+  const transfer=counterTrip(c,pose,items,live,admits,pack,true);
+  if (!transfer?.plan.retry) return ordinary ? transfer : undefined;
+  const {pawn,offers,viaTown}=transfer.plan;
+  const selected=selectRoute(c,"buyer",pose,[{key:"continue",plan:"continue"},
+    {key:pawn,via:viaTown,offers,retry:true,plan:transfer}]);
+  if (selected===transfer) return transfer;
 }
 
 function admission(c) {
@@ -1270,8 +1298,18 @@ export function dungeonStudy(c,field) {
   }
 
   function select(options,baseline,hurdle,redirects = 0,connection) {
-    const best = options[0];
+    let best = options[0];
     if (!best || best.score < hurdle) return;
+    if (c.routes && !redirects && !connection && !best.trophy) {
+      const pose=bot.host.snap?.pose;
+      const choices=options.map(p=>({key:"dungeon:"+p.lb,plan:p,
+        walkMs:p.direct ? 10000 : p.shortcut ? 85000 : pose && p.gate ? 200*distance(pose,p.gate) : undefined,
+        trial:!p.firstTier && p.nearShare>=.5 && p.n>=3,
+        excluded:p===best ? undefined : p.score<hurdle ? "hurdle" : p.trophy ? "quest" :
+          p.nearShare<Math.min(.5,best.nearShare) ? "lower-fit" :
+          !best.firstTier && p.firstTier ? "step-up" : undefined}));
+      best=selectRoute(c,"dungeon",pose,choices);
+    }
     site = sites.find(s => s.lb === best.lb);
     // Preparing for a visit costs time too. Don't compare to a field
     // rate artificially lowered by the break we just requested.
@@ -1326,7 +1364,18 @@ export function dungeonStudy(c,field) {
     // destination, including a feasible break to reach its reserve.
     const options = field?.active || field && assessment.localPeer ?
       eligible.filter(p=>p.nearShare>=.5) : eligible;
-    const transfer = field?.active && !route?.plan.trophy && !(route?.plan.target>=.8*c.stats.level) ? undefined : route;
+    let transfer = field?.active && !route?.plan.trophy && !(route?.plan.target>=.8*c.stats.level) ? undefined : route;
+    if (field && transfer?.alternatives && !transfer.plan.trial && !transfer.plan.recovering &&
+        transfer.plan.target>=.8*c.stats.level) {
+      const choices=[transfer,...transfer.alternatives].map(t=>{
+        const p=t.plan;
+        return {key:p.dungeon ? "dungeon:"+p.dungeon : "field:"+p.key,via:p.viaTown,plan:t,
+          walkMs:200*p.metres+(t.direct ? 10000:85000),trial:!p.trial && p.samples>=2,
+          excluded:t===transfer ? undefined : p.trial || p.recovering || p.target<.8*c.stats.level ?
+            "different-risk" : p.score<transfer.plan.score-1 ? "weak-lead" : undefined};
+      });
+      transfer=selectRoute(c,"town",pose,choices);
+    }
     const windowMs = Math.min(c.now - (state.fieldSince ?? m.metrics.exitMs ?? 0),720000);
     const receipts = (m.prospects?.receipts || []).filter(p => c.now - p.at < windowMs);
     const baseline = rate(receipts.reduce((sum,r) => sum + r.gain,0),windowMs);
@@ -1386,7 +1435,7 @@ export function dungeonStudy(c,field) {
         supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,offers:run.outdoor.offers,
         replacement:run.outdoor.replacement,afterDeath:run.outdoor.afterDeath,afterSupply:run.outdoor.afterSupply,
         trophy:run.outdoor.trophy,focusSeller:run.outdoor.focusSeller,pawn:run.outdoor.pawn,scroll:run.outdoor.scroll,
-        target:run.outdoor.target,creature:run.outdoor.wcid,metres:run.outdoor.metres,
+        target:run.outdoor.target,creature:run.outdoor.wcid,fieldKey:run.outdoor.key,metres:run.outdoor.metres,
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
         prepMs:run.prepMs,dungeon:run.outdoor.dungeon,destination:run.outdoor.destination,
         recovering:run.outdoor.recovering,trial:run.outdoor.trial,replacedSighting:run.outdoor.replacedSighting,
@@ -1407,22 +1456,7 @@ export function dungeonStudy(c,field) {
     const chance = shop || opportunity();
     if (!chance || !shop && chance.score < hurdle + .05 || !(chance.reserve > st?.current)) return fallback();
     const target = Math.min(st.max,chance.reserve + Math.ceil(st.max * .03));
-    // A small stamina bar can make the same recovery cost look much
-    // larger in percentage terms. Credit this character's own measured
-    // recovery over at most five 20-second breaks, never an assumed buff.
-    const study = m.staminaStudy;
-    const recent = c.now >= m.lastBreak?.at && c.now - m.lastBreak.at <= 900000 ? m.lastBreak.rate : 0;
-    const measured = Math.max(recent,...[study?.standing,study?.lying].filter(r => r?.n && Number.isFinite(r.rate))
-      .map(r => r.rate));
-    // Two or more whole breaks with each input give a better estimate
-    // than the starter's 90-point cap. Allow four of the faster input
-    // plus one comparison, still subject to the same real-time cutoff.
-    const fast=study?.lying, normal=study?.standing;
-    const repeatable=fasterStaminaRest(study);
-    const extended=repeatable && st.current>=.15*st.max && hp.current>=.9*hp.max &&
-      c.pack()?.kitUses>=6 && chance.reserve>=.65*st.max
-      ? Math.floor(Math.min(st.max*.65,4*fast.rate+normal.rate)) : 0;
-    const budget = Math.max(Math.min(72,Math.ceil(st.max * .38)),Math.min(90,Math.floor(measured*5)),extended);
+    const {budget,measured}=recoveryBudget(c,chance.reserve,!!shop);
     if (!(target - st.current <= budget) || m.cooldown["recover::stamina"] > c.now + 10000 &&
         !(m.lastBreak?.at >= c.now - 30000)) return fallback();
     if (field?.active) field.finish("upgrade");

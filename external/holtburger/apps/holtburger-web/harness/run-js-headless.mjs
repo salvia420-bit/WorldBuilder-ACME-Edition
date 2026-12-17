@@ -1068,6 +1068,7 @@ const TIER5 = [
   { tier: 5, flag: "rynthTrophyLoot", file: "tests/rynth_trophy_loot.test.mjs" },
   { tier: 5, flag: "rynthTrophy", file: "tests/rynth_trophy.test.mjs" },
   { tier: 5, flag: "rynthCybernetic", file: "tests/rynth_cybernetic.test.mjs" },
+  { tier: 5, flag: "rynthRouteGraph", file: "tests/rynth_route_graph.test.mjs" },
   { tier: 5, flag: "rynthHudBridge", file: "tests/rynth_hud_bridge.test.mjs" },
   { tier: 5, flag: "rynthHudDom", file: "tests/rynth_hud_dom.test.mjs" },
   // 2026-10-12 RynthSuite VTank features, Wave 1 (rynth/vt/**, not yet wired into the bot):
