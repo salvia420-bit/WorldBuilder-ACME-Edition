@@ -479,6 +479,61 @@ test("an empty traveller can disengage for health with stamina still above the f
   }
 });
 
+test("an exhausted mixed crowd warrants a walk before kits or stamina run out",()=>{
+  for (const mode of ["walk","fatigue","thin","duplicate","other","unknown","far","vendor","quest",
+      "door","stamina","quiet","unread","safe","stale","fresh","single","lost","busy","heal","finishing"]) {
+    const {c,m,bot,host,hp,calls,events}=setup("Combat");
+    const st=c.stats.vitals[3]={max:217,current:81};
+    hp.max=152;
+    c.stats.level=30;
+    c.research.creatureLevels={29298:8,1761:20,2575:30};
+    host.TryGetTargetHealthFraction=()=>mode==="finishing"?.12:.69;
+    host.CancelAttack=()=>calls.push("cancel");
+    host.StopStick=()=>calls.push("release");
+    const combat=bot.combat=new RynthCombatLoop(host,{log(){}});
+    Object.assign(combat,{locked:41,state:"ATTACK",mode:2,_engage:{target:41},_stuckTo:41,
+      underAttack:()=>mode==="unread"?undefined:mode!=="quiet"});
+    const release=fieldRelease(c),withdraw=fieldWithdrawal(c);
+    const live=[29298,1761,29298,2575].map((wcid,i)=>({...pose,kind:"creature",guid:41+i,wcid,x:pose.x+i+1}));
+    if(mode==="thin")live.pop();
+    if(mode==="duplicate")live[3].guid=42;
+    if(mode==="other")live[0].guid=46;
+    if(mode==="unknown")live[0].wcid=10000;
+    if(mode==="far")live[2].x+=12;
+    if(mode==="vendor"||mode==="door")live.push({...pose,kind:mode});
+    if(mode==="quest")c.goal={...goal,quest:"search"};
+    if(mode==="fatigue")m.fatigue={early:true,start:0};
+    else m.prospects={open:{challenge:true,target:30,remaining:89}};
+    for(const [at,life,energy] of [[0,146,89],[2000,136,84],[4000,126,81],[7000,113,76]]) {
+      m.elapsed=mode==="stale" && at===7000?16000:at;
+      hp.current=mode==="safe"?143:mode==="single" && at<7000?146:life;
+      st.current=mode==="stamina"?120:energy;
+      if (at===7000) {
+        if(mode==="busy") host.snap.busy=true;
+        if(mode==="heal") c.supplyAfter=c.now+1000;
+        if(mode==="fresh") combat.kills++;
+      }
+      withdraw.observe(pose,hp,true,false,live);
+      if(m.withdrawing) delete m.prospects?.open;
+      if(mode==="lost" && at===7000) live.pop();
+      release(pose,!m.prospects?.open,live,!!m.prospects?.open);
+    }
+    const walk=["walk","fatigue"].includes(mode);
+    const hold=["busy","heal","finishing","fresh","lost","single"].includes(mode);
+    assert.equal(!!m.withdrawing,walk||hold,mode);
+    assert.deepEqual(calls,walk?["cancel","release"]:[],mode);
+    if(walk) {
+      assert.equal(events.find(e=>e.type==="retreat").crowd,true);
+      assert.equal(events.find(e=>e.type==="field-release").early,true);
+      assert.equal(withdraw.clearing(),true);
+      m.elapsed+=2000;
+      hp.current=148;
+      assert.ok(withdraw.observe(pose,hp,true,false,[]));
+      assert.ok(!withdraw.observe({...pose,x:pose.x+49},hp,true,false,[]));
+    }
+  }
+});
+
 test("a sudden loss on the way to a peer site needs a real group on the current lock",()=>{
   for (const mode of ["burst","single","duplicate","other","far","floor","unknown","arrival","slow","light","new"]) {
     const {c,m,bot,hp,events}=setup("Combat");

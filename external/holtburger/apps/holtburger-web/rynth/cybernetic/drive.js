@@ -548,7 +548,8 @@ export function drive(c) {
     const prepare=dungeon && kitless && !m.withdrawing && !c.goal && !combat.locked &&
       !(m.supplyRestAfter>c.now) && hp?.current<.81*hp.max;
     const contact=m.supplyRest?.settled || nursing || prepare || trapped && m.fatigue?.early && !combat.locked ||
-      study && combat.locked && hp?.current<.45*hp.max
+      study && combat.locked && (hp?.current<.45*hp.max ||
+        hp?.current<=.8*hp.max && staminaFraction(c.stats)<=.4)
       ? nearby(h) : undefined;
     withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless,contact,
       dungeon && (nursing || prepare) ? ()=>dungeon.refillAfterRest(pose,items,contact) : undefined);

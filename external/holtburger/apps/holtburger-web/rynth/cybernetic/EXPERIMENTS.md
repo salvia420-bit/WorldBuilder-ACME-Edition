@@ -2300,3 +2300,23 @@ net gain and matching receipt after the charge decreases. A missing
 or mismatched receipt, zero, failure or damage erasing the gain
 still triggered the stop in tests. Record both edges of a health
 hold in the journal to distinguish future incidents.
+
+### Count the group even when the lock is on a weaker creature
+
+At 14:01 UTC the level 30 and level 18 pilots died 21 seconds apart.
+Both had five creatures within 12 metres, had taken hits and were
+below 40% stamina. One had just ended a journey and fought a level 8
+creature. The other spent the last stamina with 12 kit charges left.
+Both continued fighting until the ordinary low health withdrawal.
+
+Start a short withdrawal after losing at least 10% of maximum HP
+within ten seconds at or below 80% health and 40% stamina. Require
+an attack, four distinct level-identified creatures within 12 metres
+on the same floor including the lock, and at least one at 60% of the
+pilot's level or higher. For an early combat release, check the
+group again and require multiple hits costing at least 15% of
+maximum health during that lock. Preserve the existing vetoes for
+a nearly finished enemy, pending item, cast, transaction or kill.
+The fixture covers changed locks, missing scans and duplicate
+contacts. Historical aggregate scans cannot prove all those checks
+would have passed during either fight.
