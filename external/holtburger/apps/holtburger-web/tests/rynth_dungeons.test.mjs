@@ -856,6 +856,30 @@ test("personal suppliers outside the adjacent blocks require one unambiguous ACC
   } finally {db.close()}
 });
 
+test("Town Network searches around the ACE landings for Nanto and Eastham",()=>{
+  const db=new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE entity(wcid,name,kind,level);CREATE TABLE conflict(wcid);
+      CREATE TABLE placement(lb,cell,x,y,z,wcid,via);
+      INSERT INTO entity VALUES (41,'Portal to Town Network','portal',NULL),
+        (42815,'Eastham Portal','portal',NULL),(42820,'Portal to Holtburg','portal',NULL),
+        (42843,'Portal to Nanto','portal',NULL),(42835,'Portal to Sanamar','portal',NULL),
+        (44,'Hunter','creature',30),(45,'Unrelated','creature',30);
+      INSERT INTO placement VALUES(0x32d9,0x32d90034,155.56,83.55,52,41,'placed'),
+        (7,459105,86.49,-20.03,-.06,42815,'placed'),(7,459044,53.91,-39.95,-.06,42820,'placed'),
+        (7,459125,109.98,-86,-.06,42843,'placed'),(7,459110,86.18,-120.03,-.06,42835,'placed'),
+        (0xe63e,0xe63e0022,96.96,37.722,74.542,44,'placed'),(0xe618,0xe6180026,108,132,0,45,'placed')`);
+    const claims=[{kind:"dungeon",name:"Town Network",property:"description",refs:["acc"]}];
+    const {towns}=networkGuide(db,claims,new Set());
+    for(const [wcid,cell,x,y] of [[42815,0xce940035,151.053,112.61],[42843,0xe63e0022,96.96,37.722]]) {
+      const {landing,grounds}=towns.find(t=>t.gate.wcid===wcid);
+      assert.equal(landing.objCellId,cell);
+      assert.ok(Math.hypot(landing.x-x,landing.y-y)<.02);
+      if(wcid===42843) assert.deepEqual(grounds.map(g=>g.wcid),[44]);
+    }
+  } finally {db.close();}
+});
+
 test("town routes require distinct map-aligned ACC exits and a creature-free hall", () => {
   const db=new DatabaseSync(":memory:");
   try {
