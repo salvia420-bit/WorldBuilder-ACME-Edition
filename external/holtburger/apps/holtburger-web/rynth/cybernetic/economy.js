@@ -269,9 +269,25 @@ export function reserveKit(m,items,key,uses,room,burden) {
 export function stockRoom(m,items,key,uses,room,burden) {
   if (!(room?.main?.free<3) || m.cooldown.cram>m.elapsed ||
       !stocking(m,items,key,uses,room,burden)) return;
+  return clearMain(m,items,room);
+}
+
+// Armor changes, a wand swap and payment all need room on the
+// character. A free slot inside a side pack cannot serve directly.
+export function equipmentRoom(m,items,room) {
+  if (!(m.armor && m.quests.earlyExit && m.meleeBuild && !m.withdrawing &&
+      !m.headChange && !m.magicSwap && !m.pending && !m.fatigue && m.recoveringSince==null &&
+      room?.main?.free<3 && room.freeItemSlots>=3) || m.cooldown.cram>m.elapsed) return;
+  return clearMain(m,items,room,true);
+}
+
+function clearMain(m,items,room,gear=false) {
   const movable=items.filter(i=>i.containerId===0 && (ordinaryLoot(i,m) ||
-    i.wcid===628 && !i.requiresBackpackSlot && !i.attuned && !i.bonded && !i.equipMask));
-  const move=planCram(movable,room);
+    gear && [256,32768].includes(i.itemType) && freeLoot(i,m)));
+  if (!gear || items.filter(healingKit).length>=2)
+    movable.push(...items.filter(i=>i.containerId===0 && i.wcid===628 && !i.requiresBackpackSlot &&
+      !i.attuned && !i.bonded && !i.equipMask));
+  const move=planCram(movable,room,gear ? {minFree:1}:undefined);
   if (move?.pack) return {kind:"cram",key:"cram",item:move.item,pack:move.pack,
     wcid:movable.find(i=>i.guid===move.item).wcid};
 }

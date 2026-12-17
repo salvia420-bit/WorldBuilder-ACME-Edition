@@ -5,7 +5,7 @@ import {townGuide,tradeAppraisal} from "../rynth/cybernetic/town_trade.js";
 import {accessories,appraisal,gearRank,headOrder,outfit,upgrade} from "../rynth/cybernetic/outfit.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
-import {tradeRoom,shopOrder,needsShop,observeMarket} from "../rynth/cybernetic/economy.js";
+import {equipmentRoom,tradeRoom,shopOrder,needsShop,observeMarket} from "../rynth/cybernetic/economy.js";
 import {goals} from "../rynth/cybernetic/planner.js";
 import {buyerReturn,prepareSupply,townCounters} from "../rynth/cybernetic/resupply.js";
 import {counterTrip} from "../rynth/cybernetic/dungeons.js";
@@ -90,6 +90,35 @@ function suit(){
   const buy=()=>armorOrder(c,vendor,items,room(),key);
   return {...f,piece,observe,buy,known};
 }
+
+test("make space in a full main pack even with twelve kits and room in side packs",()=>{
+  const {m,items,add}=setup();
+  m.armor={bare:0};
+  const p={containerId:0};
+  const kits=Array.from({length:12},()=>add(628,"Handy Healing Kit",128,p));
+  const worn=add(85,"Chainmail Coif",2,{...p,equipMask:1});
+  const loot=add(108,"Chainmail Tassets",2,p);
+  const room={main:{free:0},freeItemSlots:15,packs:[{guid:901,free:1},{guid:903,free:14}]};
+  const go=()=>equipmentRoom(m,items,room);
+  const move=go();
+  assert.equal(move.item,loot.guid);
+  assert.equal(move.pack,903);
+  assert.equal(confirmed(move,{items}),false);
+  loot.containerId=903;
+  assert.equal(confirmed(move,{items}),true);
+  assert.equal(go().item,kits[0].guid);
+  for(const key of ["magicSwap","headChange","pending","withdrawing","fatigue","recoveringSince"]) {
+    m[key]=1;
+    assert.equal(go(),undefined);
+    delete m[key];
+  }
+  for (const i of kits) i.containerId=903;
+  assert.equal(go(),undefined);
+  assert.equal(worn.equipMask,1);
+  loot.containerId=0;
+  room.main.free=3;
+  assert.equal(go(),undefined);
+});
 
 test("keep one useful backup at risk and restore a missing helmet from a side pack",()=>{
   const {piece,observe,room,items,m,known,stats}=suit();

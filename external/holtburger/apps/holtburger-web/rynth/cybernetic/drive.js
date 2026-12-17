@@ -9,7 +9,7 @@ import { portalSpaceActive } from "../portal_gate.js";
 import { distance, distanceToGoal, goals, shortScout, tile, route, hallBypass, sidestep, indoorSidestep, advancement, sealedFloor, stranded } from "./planner.js";
 import { record, progress } from "./memory.js";
 import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, reserveKit, reserveSlots,
-  keepLight, meleeBuild, recentTrade, roomForKit, shopOrder, stockRoom, surplus, tradeRoom } from "./economy.js";
+  equipmentRoom, keepLight, meleeBuild, recentTrade, roomForKit, shopOrder, stockRoom, surplus, tradeRoom } from "./economy.js";
 import { transactions } from "./actions.js";
 import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
 import { trace } from "./trail.js";
@@ -1615,6 +1615,9 @@ export function drive(c) {
           }
         }
         const room=h.TryGetPackRoomCached?.();
+        const space=h.MoveItemToContainer && !supplyBusy(c) && !c.urgentHeal &&
+          equipmentRoom(m,items,room);
+        if (space) return tx.issue(space);
         const train=itemTraining(c,c.magic) || lifeTraining(c) || rationTraining(c,items,room);
         if (train) return tx.issue(train);
         const operation=magicInventory(c,items,room) || lifeInventory(c,items) || rationCraft(c,items,room);
