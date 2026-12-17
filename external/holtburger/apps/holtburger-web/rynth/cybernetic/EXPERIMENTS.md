@@ -1316,3 +1316,22 @@ changes were introduced and the last window predates the guard fix.
   and abstain on pressure, contact, a crowd, uncertain identity or
   insufficient reserves. No preference overrides a lock or explicit
   monster rule. Check both the local scan and the netBrain rules.
+* The level 28 pilot in the Sanamar area had zero in-band results
+  among 379 recent personal creature and area combinations within
+  90–2,400 m. Of 356 shared sightings, 354 were below the band.
+  The pilot rested, recalled at 07:12:15 and reached Shoushi at
+  07:14:04 for a pair of level 30 Small Fledgling Mukkirs. At 07:14:16
+  it took a detour towards the Royal Guard for the same quarry. The
+  failed 52-second attempt consumed most of the journey stall timer.
+* The guard was 155.54 m away across two block boundaries. The
+  four-metre street grid failed, and the motion preview retried the
+  same corner three times. On a replay with 4,190 DAT segments and
+  a flat 20 m floor, the finer grid found a 169.90 m route. A second
+  replay from the corrected position (144.48, 186.94) inside the
+  grid margin used a 139.70 m route. Both avoid every wall segment.
+  Test a sealed opening and a barrier across the first step as well.
+  These are geometry checks. A live conversation still needs a reply.
+* At 07:09:29 the fourth pilot released a retreat lock, then ordered a
+  recall at 07:09:44 with 44 HP and no kit. It returned at 07:09:59
+  and later had 39 charges. This is one observed recovery. The next
+  journey yielded four matched encounters at level 15 before fatigue.

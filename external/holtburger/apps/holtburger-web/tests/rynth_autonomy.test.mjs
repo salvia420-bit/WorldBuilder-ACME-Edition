@@ -2274,6 +2274,47 @@ test("an alternate entrance can require backing out of a street narrower than th
   }
 });
 
+test("a distant task across two seams can use a narrow street before reaching a blind corner",()=>{
+  const id=0xda55002e, ox=worldX(id,0), oy=worldY(id,0);
+  const from={objCellId:id,x:120.5,y:128.2,z:20};
+  const guard={lb:0xdb560004,x:1.79,y:73.63,z:20};
+  const wall=(a,b,c,d)=>[[ox+a,oy+b],[ox+c,oy+d]];
+  const walls=[wall(0,168,159.5,168),wall(164.5,168,384,168)];
+  for (const intermediate of [false,true]) {
+    const target=intermediate ? approachStep(from,guard,()=>20) : guard;
+    const path=streetPlan(walls,from,target,()=>20,[],intermediate);
+    assert.ok(path?.length);
+    if (intermediate) assert.deepEqual(path.at(-1),target);
+    let x=ox+from.x, y=oy+from.y;
+    for (const leg of intermediate?path:[...path,target]) {
+      const u=worldX(leg.lb,leg.x), v=worldY(leg.lb,leg.y);
+      assert.equal(crossesWall(x,y,u-x,v-y,walls),false);
+      assert.ok(Math.hypot(u-x,v-y)<=40.01);
+      x=u; y=v;
+    }
+    const sealed=[...walls,wall(159.5,168,164.5,168)];
+    assert.equal(streetPlan(sealed,from,target,()=>20,[],intermediate),null);
+  }
+});
+
+test("a pinned street departure can retreat out of a wedge but never through its sides or a seal",()=>{
+  const id=0xda550038, ox=worldX(id,0), oy=worldY(id,0);
+  const from={objCellId:id,x:144.48,y:186.94,z:20},guard={lb:0xdb560004,x:1.79,y:73.63,z:20};
+  const wall=(a,b,c,d)=>[[ox+a,oy+b],[ox+c,oy+d]];
+  const wedge=[wall(144,171,144,189),wall(144,189,145.1,188.8),wall(145.1,188.8,162,172)];
+  const legs=streetPlan(wedge,from,guard,()=>20,[]);
+  assert.ok(legs?.length && legs[0].y<from.y && legs[0].x>from.x);
+  assert.ok(Math.hypot(legs[0].x-from.x,legs[0].y-from.y)<=8);
+  let x=ox+from.x,y=oy+from.y;
+  for (const p of [...legs,guard]) {
+    const u=worldX(p.lb,p.x),v=worldY(p.lb,p.y);
+    assert.equal(crossesWall(x,y,u-x,v-y,wedge),false);
+    x=u;y=v;
+  }
+  for (const seal of [wall(144,171,162,172),wall(144,185,149,185)])
+    assert.equal(streetPlan([...wedge,seal],from,guard,()=>20,[]),null);
+});
+
 test("a perimeter gate and an inset doorway can require different grid spacings on the same trip",()=>{
   const id=0x32d9003f,x=worldX(id,0),y=worldY(id,0);
   const from={objCellId:id,x:188,y:144,z:52};

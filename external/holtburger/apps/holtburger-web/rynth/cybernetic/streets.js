@@ -113,14 +113,16 @@ export function streetPlan(walls, pose, target, terrain, doors, intermediate = f
   if (xs[1] - xs[0] > 1 || ys[1] - ys[0] > 1) return null;
   const view = doorWalls(walls,doors);
   const regular = gridRoute(4,area,view,pose,target,terrain,intermediate,session);
-  // A four-metre square can leave no way out of a doorway. For a
-  // nearby exact destination, try the same search at one-metre spacing
-  // before falling back to a motion preview. Never shift the entrance.
-  if (regular || intermediate || !walls.length) return regular;
-  if (Math.hypot(tx-x,ty-y)<=36) {
-    const close=gridRoute(1,area,view,pose,target,terrain,false,session);
-    if (close) return close;
+  // The narrowest gap can be half a town away from either endpoint.
+  // Retry with one-metre spacing before a direct preview walks us
+  // into that wall. Stay in the four resident blocks and preserve the
+  // exact solid checks. Only synthetic steps may move.
+  if (regular || !walls.length) return regular;
+  if (Math.hypot(tx-x,ty-y)<=(intermediate ? 96 : 192)) {
+    const fine=gridRoute(1,area,view,pose,target,terrain,intermediate,session);
+    if (fine) return fine;
   }
+  if (intermediate) return null;
   // A narrow inset entrance can fall between coarse grid points. The
   // fine search cannot see a distant gate in the perimeter wall. Use
   // the real doorway normal to join the two searches on the street.
@@ -146,20 +148,45 @@ export function streetPlan(walls, pose, target, terrain, doors, intermediate = f
   return null;
 }
 
+// A corner can leave the player inside the one-metre grid's clearance
+// margin. Test the actual cylinder from that pose to an unblocked cell.
+// For two non-intersecting segments the closest pair contains an endpoint.
+function clearDeparture(a,b,near) {
+  function distance2([x,y],[u,v],[s,t]) {
+    const dx=s-u, dy=t-v;
+    const f=Math.min(1,Math.max(0,((x-u)*dx+(y-v)*dy)/(dx*dx+dy*dy || 1)));
+    return (x-u-f*dx)**2+(y-v-f*dy)**2;
+  }
+  if (crossesWall(a[0],a[1],b[0]-a[0],b[1]-a[1],near)) return false;
+  for (const [p,q] of near) {
+    // A server correction may already have left us within half a metre.
+    // Never reduce the existing separation from that part of the wall.
+    const margin=Math.min(.5**2,distance2(a,p,q));
+    if (!margin || distance2(b,p,q)<margin || distance2(p,a,b)<margin || distance2(q,a,b)<margin)
+      return false;
+  }
+  return true;
+}
+
 function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,session) {
   const { x, y, tx, ty, xs, ys } = area;
   const grid = x => Math.round(x / step);
   const xy = n => [(n % stride) * step, Math.floor(n / stride) * step];
-  const fine = step === 1, margin = fine ? 14 : Infinity;
+  const start = key(grid(x), grid(y)), end = key(grid(tx), grid(ty));
+  const blocked = obstacles(solid,grid,step);
+  const fine = step === 1;
+  const pinned = fine && blocked.has(start) &&
+    [start-1,start+1,start-stride,start+stride].every(p=>blocked.has(p));
+  // Leave the usual 14 m search margin beyond a possible 8 m backout.
+  const margin = fine ? (pinned ? 22 : 14) : Infinity;
   const left = Math.max(xs[0] * 192 / step,Math.min(x,tx)-margin);
   const right = Math.min((xs[1]+1) * 192 / step,Math.max(x,tx)+margin);
   const bottom = Math.max(ys[0] * 192 / step,Math.min(y,ty)-margin);
   const top = Math.min((ys[1]+1) * 192 / step,Math.max(y,ty)+margin);
-  const start = key(grid(x), grid(y)), end = key(grid(tx), grid(ty));
-  const blocked = obstacles(solid,grid,step);
   // Removing endpoint clearance must never let a path pass through
   // the wall inside the same rounded tile. Check the actual segment.
   const exact = fine || blocked.has(start) || blocked.has(end);
+  const departures = new Set();
   const toll = ([a,b],[c,d]) => {
     let cost = 0;
     for (const { door, lines } of gates.values())
@@ -178,6 +205,7 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
   };
   function clear([a, b], [c, d]) {
     if (crossesSea(session,a,b,c,d) || exact && crossesWall(a,b,c-a,d-b,solid)) return false;
+    if (pinned && a===x && b===y && Number.isInteger(c) && Number.isInteger(d) && departures.has(key(c,d))) return true;
     const n = Math.ceil(Math.hypot(c - a, d - b));
     let u = grid(a), v = grid(b);
     for (let i = 1; i <= n; i++) {
@@ -196,6 +224,26 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
   const costs = new Map([[start,0]]), closed = new Set();
   let alternative, best = Infinity;
   queue.push(start,0);
+  if (pinned) {
+    // Seed only the first edge. All subsequent legs use the normal
+    // clearance, sea, slope and gate rules. Don't bypass a door.
+    const near=solid.filter(([[a,b],[c,d]])=>Math.max(a,c)>=x-9 && Math.min(a,c)<=x+9 &&
+      Math.max(b,d)>=y-9 && Math.min(b,d)<=y+9);
+    for (let u=Math.ceil(x-8);u<=x+8;u++) for (let v=Math.ceil(y-8);v<=y+8;v++) {
+      const id=key(u,v), cost=Math.hypot(u-x,v-y);
+      if (id===start || id===end || cost>8 || u<=left || u>=right || v<=bottom || v>=top ||
+          obstructed(u,v) || crossesSea(session,x,y,u,v) || toll([x,y],[u,v]) ||
+          !clearDeparture([x,y],[u,v],near)) continue;
+      const steps=Math.ceil(cost*2);
+      let safe=true;
+      for (let i=1;i<steps && safe;i++) safe=!steep(x+(u-x)*i/steps,y+(v-y)*i/steps);
+      if (!safe) continue;
+      departures.add(id);
+      prev.set(id,start);
+      costs.set(id,cost);
+      queue.push(id,cost+Math.abs(u-grid(tx))+Math.abs(v-grid(ty)));
+    }
+  }
   while (queue.size) {
     const p = queue.pop();
     if (p === end) break;

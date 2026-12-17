@@ -1126,7 +1126,6 @@ export function drive(c) {
           const intermediate = goal.approachStep === legs[0];
           const route = adaptive && streetVia(pose, legs[0], intermediate,legs[1]);
           if (route === undefined) return;
-          if (route === null) goal.retryStreet = legs[0];
           if (route?.length && intermediate) {
             const step = route.pop();
             if (step !== legs[0]) {
@@ -1134,6 +1133,10 @@ export function drive(c) {
               goal.approachStep = legs[0] = step;
             }
           }
+          // A correction into a corner can invalidate a warm route too.
+          // Allow a single replan to the original outdoor waypoint,
+          // keeping any doorway and indoor legs beyond it unchanged.
+          if (route === null || route?.length) goal.retryStreet = legs[0];
           const via = route?.length ? route : approach(h.s, pose, legs[0]);
           emit("approach", { key: goal.key, via, source: route?.length ? "buildings" : "preview" });
           if (via) legs.unshift(...via);
@@ -1253,9 +1256,9 @@ export function drive(c) {
             const index = goal.retryStreet ? remaining.indexOf(goal.retryStreet) : -1;
             if (index >= 0) {
               const via = streetVia(pose, goal.retryStreet,false,remaining[index+1]);
+              if (via !== undefined) goal.retryStreet = null;
               if (via?.length) {
                 emit("approach", { key: goal.key, via, stalled: true, source: "buildings" });
-                goal.retryStreet = null;
                 goal.detour = d;
                 return start([...via, ...remaining.slice(index)]);
               }
