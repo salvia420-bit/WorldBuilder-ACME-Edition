@@ -1,5 +1,7 @@
 // Only the ordinary character sheet, inventory and appraisal replies are
 // inputs here. The wiki's "typical" armor level may differ for each copy.
+import { meets, slot, surveyArmor, wieldRequirements } from "./armor.js";
+export { meets } from "./armor.js";
 import { trinket } from "./fieldwork.js";
 import { tradeAppraisal } from "./town_trade.js";
 import { chargeOrder, chargeType } from "./mana_charge.js";
@@ -14,8 +16,7 @@ export function appraisal(host, item) {
   const reply = host.TryGetObjectAppraisal?.(guid);
   if (!reply?.identifySuccess || reply.guid !== guid) return;
   const prop = id => host.TryGetObjectIntProperty(guid, id);
-  const requirements = [158, 270, 273, 276].filter(k => prop(k))
-    .map(k => [prop(k), prop(k + 1), prop(k + 2)]);
+  const requirements=wieldRequirements(prop);
   const w = reply.weaponProfile;
   return { guid, wcid, name, equipMask, validLocations, itemType, requirements,
     spells: reply.spellBook?.length, book: reply.spellBook, armor: prop(28), burden: prop(5),
@@ -32,27 +33,7 @@ export function appraisal(host, item) {
   };
 }
 
-// Only accept known requirement types. Skill and raw skill differ under
-// vitae and enchantments. An invalid requirement is never a free pass.
-export function meets(requirements, stats) {
-  return Array.isArray(requirements) && requirements.every(([kind, id, threshold]) => {
-    if (!Number.isInteger(threshold) || threshold < 0) return false;
-    switch (kind) {
-      case 1: return stats.skills?.[id]?.current >= threshold;
-      case 2: return stats.skills?.[id]?.base >= threshold;
-      case 3: return stats.attributes?.[id]?.current >= threshold;
-      case 4: return stats.attributes?.[id]?.base >= threshold;
-      case 7: return stats.level >= threshold;
-      case 8: return stats.skills?.[id]?.training >= threshold;
-      default: return false;
-    }
-  });
-}
-
 const bits = mask => mask ? 1 + bits(mask & (mask - 1)) : 0;
-// ACE tests clothing priority. Both boots (0x180) and shoes (0x100)
-// cover the foot alone and can coexist with long trousers (0xc4).
-const slot=mask=>mask===0x180 ? 0x100 : mask===0xe || mask===0x1e ? 0x1a : mask===0x44 ? 0xc4:mask;
 const overlaps=(a,b)=>!!(slot(a)&slot(b));
 const unavailable=(row,stats)=>row.spells>0 && (row.mana===0 ||
   row.difficulty>stats.skills?.[14]?.current);
@@ -162,9 +143,11 @@ export function upgrade(items, known, stats, memory, room, experiment = !!memory
     const hand = experiment && !i.equipMask && mask===HAND && overlap.length===1 &&
       overlap[0].equipMask===HAND && handChange(stats,p,get(overlap[0]),guard);
     const swap = !i.equipMask && (mask === 1 || experiment && (!(slot(mask) & ~BODY) || mask===SHIELD)) &&
-      overlap.length === 1 && slot(overlap[0].equipMask) === slot(mask) &&
+      overlap.length === 1 && (slot(overlap[0].equipMask) === slot(mask) ||
+        experiment && (slot(mask)&memory.armor?.bare) && !(slot(overlap[0].equipMask)&~slot(mask))) &&
       overlap[0].validLocations === overlap[0].equipMask;
     if (!i.equipMask && ((swap ? memory.cooldown.headChange : memory.cooldown[key]) > memory.elapsed ||
+        experiment && mask!==HAND && overlap.length && !swap ||
         !meets(p.requirements, stats) ||
         overlap.length > 1 || overlap.some(x => (slot(x.equipMask) & slot(mask)) !== slot(x.equipMask) || !get(x) ||
           !hand && get(x).spells > 0 && !(experiment && swap && unavailable(get(x),stats)) ||
@@ -441,6 +424,8 @@ export function outfit(c) {
       } else if (!request && !(asked.get(item.guid) > c.now)) request = item;
     }
     const m=c.memory;
+    if (c.research?.trade && c.outfit==="auto" && m.quests.earlyExit && c.stats.level>=10)
+      surveyArmor(c,list,known);
     if (c.research?.trade && m.meleeBuild && !m.pending && !m.headChange && !m.magicSwap &&
         !c.health?.vitae && c.stats.skills?.[14]?.current>=15) {
       for (const id of Object.keys(m.dormant || {}))
@@ -507,8 +492,11 @@ export function outfit(c) {
             !m.triedCharm && room?.main?.free >= 1 && host.UnwieldItem && !(m.cooldown.reactivate > c.now))
           return { kind: "unwear", key: "reactivate", item: item.guid, wcid: item.wcid, mask: TRINKET };
       }
-      if (this.ready()) {
-        const result = upgrade(items, known, c.stats, m, room, !!c.research) ||
+      const ready=this.ready();
+      if (ready || m.armor?.bare) {
+        const gear=upgrade(items, known, c.stats, m, room, !!c.research);
+        if (!ready && (!(gear?.mask&m.armor.bare) || gear.replace)) return;
+        const result = gear ||
           accessories(items,known,c,room) || awaken(items,known,c,room);
         if (!result?.replace) return result;
         if (!host.UnwieldItem || host.snap.busy || host.snap.castBusy ||

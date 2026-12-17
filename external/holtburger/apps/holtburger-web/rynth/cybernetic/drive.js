@@ -17,6 +17,7 @@ import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
 import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, shopArrival, protectSupplyRoom, returningStall, stallHeading, townCounters } from "./resupply.js";
 import { outfit, loreOrder, gearRank } from "./outfit.js";
+import { armorOrder, armorPickup, armorRoom } from "./armor.js";
 import { expedition, isProof } from "./expedition.js";
 import { fieldGoals, supplyKey, trinket } from "./fieldwork.js";
 import { nestGoals, noteNest } from "./nest.js";
@@ -75,7 +76,8 @@ export function drive(c) {
   const trip = expedition(c, c.expedition);
   const study = lab && !trip ? fieldStudy(c) : null;
   const pickup=bot.loot?.allowPickup;
-  if (study && bot.loot) bot.loot.allowPickup=item=>lootFits(c,item) && (!pickup || pickup.call(bot.loot,item));
+  if (study && bot.loot) bot.loot.allowPickup=item=>(lootFits(c,item) || armorPickup(c,item)) &&
+    (!pickup || pickup.call(bot.loot,item));
   const enchant=study && c.research.itemMagic && weaponMagic(c,tx,clothes?.known);
   // Being hit or evaded is not progress. Use the kernel's engaged-time
   // and damage receipts so a single stalled lock cannot own the campaign.
@@ -495,7 +497,8 @@ export function drive(c) {
       }
     }
     lastLoot = m.metrics.loot;
-    bot.loot.deferNewCorpses = hold || c.urgentHeal || light && !bot.loot.trophy || withdrawing || conserving || !!study?.travelling || !!dungeon?.travelling ||
+    bot.loot.deferNewCorpses = hold || c.urgentHeal || light && !bot.loot.trophy && !(study && armorRoom(c)) ||
+      withdrawing || conserving || !!study?.travelling || !!dungeon?.travelling ||
       !!m.roaming?.departing || m.deferLootUntil > c.now || (m.pending?.kind === "unwear") ||
       !!m.headChange || m.pending?.kind === "removeHead" ||
       m.recoveringSince != null || m.pending?.kind === "recall" || !!escaping() || !!trip?.focus();
@@ -1154,7 +1157,8 @@ export function drive(c) {
           const vendor=h.TryGetVendorState(target.guid);
           if (vendor?.vendorGuid===target.guid) {
             const room=h.TryGetPackRoom();
-            order=staminaOrder(c,vendor,items,room,goal.key,target) || magicOrder(c,vendor,items,room,goal.key) ||
+            order=staminaOrder(c,vendor,items,room,goal.key,target) || armorOrder(c,vendor,items,room,goal.key) ||
+              magicOrder(c,vendor,items,room,goal.key) ||
               rationOrder(c,vendor,items,room,goal.key) || order;
           }
         }
@@ -1577,6 +1581,18 @@ export function drive(c) {
     if (recallWait?.rescue) recallWait = null;
     if (transfer?.focus() && !combat.locked && c.goal) c.finish("superseded");
     if (!combat.locked && !walk && !c.goal) {
+      // Wear a replacement from either pack before the next optional
+      // buff or shopping trip. Let the normal transaction restore it.
+      if (m.armor?.bare && !m.headChange && !m.magicSwap && !transfer?.focus() &&
+          !combat.underAttack?.() && !supplyBusy(c)) {
+        const gear=clothes?.order(items);
+        if (gear?.kind==="equip" && (gear.mask&m.armor.bare)) {
+          if (h.snap.combatMode===1) return tx.issue(gear);
+          h.ChangeCombatMode(1);
+          next=c.now+1000;
+          return;
+        }
+      }
       if (!m.headChange && study?.travelling && !dungeon?.active && !lab.onMission && !transfer?.focus() &&
           !enchant?.busy && enchant?.tick(pose,live,items,true)) return;
       if (!m.headChange && study && !study.active && !dungeon?.active && !lab.onMission && !combat.underAttack?.()) {

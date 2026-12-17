@@ -153,6 +153,10 @@ export function townGoods(host,items,m,guide,eligible) {
     if (!(i.guid && i.wcid && i.name && Number.isSafeInteger(i.value) && i.value>0 &&
           i.value<=10000 && !i.itemsCapacity && !i.containersCapacity &&
           ![m.magic?.caster,m.restoreCharm,m.pending?.item].includes(i.guid) && eligible(i))) continue;
+    // Keep a wearable fallback for each vulnerable area. Rebuild the
+    // reservation from the current loadout after every swap and loss.
+    if (m.armor?.keep?.[i.guid]===i.wcid || m.level>=34 && [2,4].includes(i.itemType) &&
+        (!m.armor || m.armor.check || m.armor.examining)) continue;
     if ([17,171,179,265].some(k=>prop(i,k)>0) || host.TryGetObjectBoolProperty?.(i.guid,108)) continue;
     const id=i.wcid;
     if (i.itemType===32768 && casters.has(i.guid)) offer(i);

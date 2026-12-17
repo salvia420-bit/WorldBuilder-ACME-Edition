@@ -1330,6 +1330,24 @@ trip. Reconnecting within a launch preserves its schedule. A later
   buyer for the unsold categories. Keep quest items, casting supplies,
   equipment and possible upgrades. Seek +65 elixirs even when a previous
   seller offered only +25 potions. Verify the inventory and coin change.
+* Autonomous equipment checks include side packs. Compare a stowed weapon
+  during an ordinary buff swap so active auras on the wielder do not inflate
+  its roll. Choose a casting implement by mana conversion, then defense.
+  Hermetic Link contributes only to positive base conversion and requires
+  usable item spells. A plain spare can be sold only when two appraised
+  alternatives match or beat both bonuses.
+* ACE permits worn equipment to drop on ordinary deaths from level 35.
+  Starting one level earlier, reserve a usable spare where one is available
+  at half the observed armor level or better and up to 700 burden per
+  location. Track coverage by body part, including the shield. Two stable
+  surveys confirm gaps and exclude planned equipment changes. The
+  `armor-coverage` event records newly bare slots, restored coverage and
+  slots below 75% of their previous best armor level. A weaker temporary
+  piece keeps the search for a better drop active. If a location remains
+  bare or protected only by starter gear, check nearby armor shops during
+  a town visit. Match ordinary stock before buying one piece, leave 4,000
+  pyreals for supplies and keep projected burden at or below 98%. A paid
+  receipt and an equipped replacement are separate observations.
 * `provision.js` offers VTank the healing kits currently in the pack. E3 also
   examines unbound consumables acquired by looting, including potions and
   edible cooking ingredients. It requires an explicit positive health,

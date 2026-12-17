@@ -315,7 +315,7 @@ export function transactions(c) {
       ...(p.kind==="study" && {spell:p.spell,wcid:p.wcid}),
       ...(p.kind==="charge" && {wcid:p.wcid,mana:p.mana}),
       ...(p.kind === "buy" && ok && { spent: p.coins - count(items, 273), added:count(items,p.wcid)-p.before }),
-      ...(p.kind==="buy" && !p.magic && {wcid:p.wcid,before:p.before,reserveKit:p.reserveKit,
+      ...(p.kind==="buy" && !p.magic && {wcid:p.wcid,before:p.before,reserveKit:p.reserveKit,armor:p.armor,
         amount:p.amount,quoted:p.quoted,projected:p.projected}),
       ...((p.stamina || p.ration || p.kind==="cook") && {wcid:p.wcid,amount:p.amount,quoted:p.quoted,
         stamina:p.stamina,ration:p.ration,projected:p.projected,chance:p.chance}),

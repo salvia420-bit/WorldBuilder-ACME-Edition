@@ -9,6 +9,7 @@ import {tradeRoom,shopOrder,needsShop,observeMarket} from "../rynth/cybernetic/e
 import {goals} from "../rynth/cybernetic/planner.js";
 import {buyerReturn,prepareSupply,townCounters} from "../rynth/cybernetic/resupply.js";
 import {counterTrip} from "../rynth/cybernetic/dungeons.js";
+import {surveyArmor,armorMarket,armorOrder,armorPickup} from "../rynth/cybernetic/armor.js";
 
 const trade=townGuide(JSON.parse(readFileSync(new URL("../data/spells-catalog.json",import.meta.url))).spells);
 const key="shop:718:1234";
@@ -63,6 +64,130 @@ test("plain surplus wands need two distinct appraised alternatives with both bon
   delete m.loot[other.guid];
   assert.deepEqual(room().goods,[]);
   assert.ok(!room().goods.includes(unknown));
+});
+
+function suit(){
+  const f=setup(),{h,m,stats,c,items,cash,add,room,vendor}=f;
+  m.level=stats.level=35;
+  stats.attributes={1:{current:120,base:120}};
+  stats.vitals={1:{current:130,max:130},3:{current:160,max:160}};
+  cash.stackSize=10000;
+  const known=new Map();
+  const piece=(id,name,mask,al,weight,held=true)=>{
+    const i=add(id,name,2,{validLocations:mask,equipMask:held?mask:0,weight,al,containerId:held?0:50});
+    known.set(i.guid,{...i,armor:al,burden:weight,spells:0,requirements:[]});
+    return i;
+  };
+  const observe=()=>{m.elapsed=c.now+=1500;surveyArmor(c,items,known);};
+  h.TryGetObjectIntProperty=(g,k)=>{
+    const i=items.find(i=>i.guid===g);
+    return ({5:i?.weight,28:i?.al,9:i?.validLocations,1:i?.itemType})[k];
+  };
+  h.TryGetObjectWcid=()=>718;
+  h.TryGetPackRoomCached=h.TryGetPackRoom;
+  h.TryGetPlayerInventory=()=>items;
+  vendor.sellMultiplier=1.5;
+  const buy=()=>armorOrder(c,vendor,items,room(),key);
+  return {...f,piece,observe,buy,known};
+}
+
+test("keep one useful backup at risk and restore a missing helmet from a side pack",()=>{
+  const {piece,observe,room,items,m,known,stats}=suit();
+  const worn=piece(85,"Chainmail Coif",1,223,140);
+  const spare=piece(46,"Metal Cap",1,195,120,false);
+  const second=piece(35,"Chainmail Basinet",1,150,320,false);
+  const locked=piece(45,"Leather Cap",1,214,100,false);
+  known.get(locked.guid).requirements=[[7,0,70]];
+  observe();
+  assert.ok(room().goods.includes(second));
+  assert.ok(!room().goods.includes(spare));
+  items.splice(items.indexOf(worn),1);
+  observe();observe();
+  assert.equal(m.armor.bare,1);
+  assert.equal(m.armor.shop,0);
+  const order=upgrade(items,known,stats,m,room(),true);
+  assert.equal(order.item,spare.guid);
+  spare.equipMask=order.mask;
+  observe();observe();
+  assert.equal(m.armor.need,0);
+  assert.equal(m.armor.bare,0);
+});
+
+test("settled coverage survives magic, gear swaps and a temporary disappearance",()=>{
+  const {m,piece,observe,items,events}=suit();
+  const boots=piece(115,"Leather Boots",0x180,200,420);
+  observe();
+  for(const key of ["magicSwap","headChange","pending","recoveringSince"]){
+    m[key]=1;
+    boots.equipMask=0;
+    observe();observe();
+    delete m[key];
+    boots.equipMask=0x180;
+    observe();
+  }
+  items.pop();observe();
+  items.push(boots);observe();
+  assert.equal(m.armor.need,0);
+  assert.equal(events.filter(([k])=>k==="armor-coverage").length,0);
+  items.pop();observe();observe();
+  assert.equal(m.armor.bare,0x100);
+});
+
+test("missing shirt trades only for the gap left by a spare cuirass and checks both receipts",()=>{
+  const {m,h,items,c,room,cash,vendor,piece,observe,buy}=suit();
+  const shirt=piece(96,"Chainmail Shirt",0xe00,165,880);
+  observe();
+  items.splice(items.indexOf(shirt),1);
+  piece(25641,"Leather Cuirass",0x600,176,528);
+  piece(13218,"Academy Coat",0x1e00,30,600,false);
+  observe();observe();
+  assert.equal(m.armor.shop,0x800);
+  const shop={kind:"vendor",name:"Sedor the Blacksmith"};
+  assert.equal(armorMarket(c,room(),m.markets[key],shop,111,10000),true);
+  const row={itemGuid:555,wcid:89,name:"Studded Leather Pauldrons",stackSize:1,supply:-1,itemType:2,value:110};
+  for(const change of [{itemGuid:0},{wcid:38},{name:"Pauldrons"},{itemType:1},{stackSize:2},{supply:1},{value:111}]) {
+    vendor.items=[{...row,...change}];
+    assert.equal(buy(),undefined);
+  }
+  vendor.items=[row];
+  h.TryGetBurden=()=>97;
+  assert.equal(buy(),undefined);
+  h.TryGetBurden=()=>80;
+  cash.stackSize=4000;
+  assert.equal(buy(),undefined);
+  cash.stackSize=10000;
+  const order=buy();
+  assert.equal(order.armor,0x800);
+  order.sent=true;
+  cash.stackSize-=order.quoted;
+  assert.equal(confirmed(order,{items}),false);
+  piece(row.wcid,row.name,0x800,90,350,false);
+  assert.equal(confirmed(order,{items}),true);
+  assert.equal(buy(),undefined);
+  observeMarket(m,"confirmed",{...order,key,at:c.now,spent:order.quoted});
+  assert.equal(m.markets[key].kitPaid,undefined);
+  assert.equal(m.markets[key].bought,undefined);
+});
+
+test("a light starter fallback keeps the upgrade need without admitting unrelated or overweight loot",()=>{
+  const {m,h,items,c,piece,observe}=suit();
+  piece(85,"Chainmail Coif",1,223,140);
+  observe();items.pop();
+  piece(119,"Cowl",1,20,23);
+  observe();observe();
+  m.limitLoot=true;
+  assert.equal(m.armor.bare,0);
+  assert.equal(m.armor.need,1);
+  const current=h.TryGetObjectIntProperty;
+  let props={1:2,5:100,9:1,28:190};
+  const read=h.TryGetObjectAppraisal;
+  h.TryGetObjectAppraisal=g=>g===1000?{guid:g,identifySuccess:true}:read(g);
+  h.TryGetObjectIntProperty=(g,k)=>g===1000?props[k]:current(g,k);
+  assert.ok(armorPickup(c,1000));
+  for(const change of [{9:32},{5:5000},{28:100},{158:7,160:50},{1:8}]) {
+    props={1:2,5:100,9:1,28:190,...change};
+    assert.equal(armorPickup(c,1000),false);
+  }
 });
 
 function healer() {

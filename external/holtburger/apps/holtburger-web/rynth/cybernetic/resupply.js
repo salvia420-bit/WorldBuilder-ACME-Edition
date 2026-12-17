@@ -10,6 +10,7 @@ import { distance } from "./trail.js";
 import { tile } from "./planner.js";
 import { apprenticeScroll, magicMarket, magicNeeds } from "./magic_shop.js";
 import { needsElixirStop, staminaMarket, staminaNeeds } from "./stamina.js";
+import { armorMarket } from "./armor.js";
 import { foci } from "./item_magic.js";
 
 // A new sale can fund a missing focus. Conversely, a hunter who bought
@@ -113,6 +114,7 @@ export function townCounters(c,pose,items,live) {
   for (const {p,key,metres,site,expected} of places.values()) {
     const {n,known}=likelySales(p,site,room.goods,now);
     const supply=staminaMarket(m,bottles,p,key,metres);
+    const armor=armorMarket(c,room,site,p,metres,coins);
     const reserved=m.focusVisit?.key===key && m.focusVisit.until>now &&
       magic?.wanted.some(i=>i.wcid===(m.focusVisit.scroll ?? foci)) && m.focusVisit.price<=coins-100;
     const spell=reserved || magicMarket(m,magic,p,key,metres);
@@ -121,13 +123,14 @@ export function townCounters(c,pose,items,live) {
       (site?.quote?.kitCost>0 && site.quote.kitCost<=20 && site.quote.at<=now && now-site.quote.at<21600000 ||
         healer(p) && !(m.noKits?.[p.wcid]?.at>=now-3600000) && !site?.quote);
     const sale=n>0 && (expected || n>=3 || known || recent || burden>=95 || metres<=60);
-    if (!(sale || spell || supply || kits)) continue;
+    if (!(sale || spell || supply || kits || armor)) continue;
     const score=Math.max(sale ? (expected ? 260:150)+Math.min(45,n)+(known ? 8:0)+(burden>=95 ? 14:0):0,
-      supply ? 169:0,reserved ? 235:spell ? m.auraAt==null ? 176:158:0,kits ? !held ? 199:146:0);
+      supply ? 169:0,reserved ? 235:spell ? m.auraAt==null ? 176:158:0,kits ? !held ? 199:146:0,
+      armor ? 182:0);
     stops.set(key,{p,priority:score+(metres<=5 ? 70:0),buyer:sale ? known ? "quote":"title":undefined,
       offers:sale ? n : undefined,
       provisionShop:!!supply,magicShop:!!spell,restock:true,
-      errand:sale ? "sell" : supply ? "stamina" : spell ? "magic" : "kits"});
+      errand:sale ? "sell" : supply ? "stamina" : armor ? "armor" : spell ? "magic" : "kits"});
   }
   if (stops.size) return stops;
 }
