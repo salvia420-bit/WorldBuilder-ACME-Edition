@@ -2037,3 +2037,21 @@ attribute every hit or establish that more stamina would have saved it.
 Apply the existing 35% challenge reserve before voluntarily pursuing
 a higher-level creature without prior wins or with HP below 90%.
 Keep immediate defense, equal-level hunts and quest contacts available.
+
+### Resupply during a hunting cooldown
+
+At 11:53:52 Fresh-depth returned from Folthid Cellar. By 11:56:50
+it had recovered both bars, held one kit with four uses, had 95
+pyreals and had earned four peer awards in 16. It began a 1,040 m
+walk. By 12:06:47 it had no kit left. It requested recall at 8 HP at
+12:09:11 and landed 16 seconds later.
+
+In a replay with the observed landing and an empty local scan, a
+357 m walk to the network opened a route to a Sanamar counter where
+the same pilot had paid 17 pyreals. During the hunting cooldown,
+check for a recent, undamaged return, recovered bars, a clear scan,
+weak awards and one kit with at most four charges. Require the same
+recent price, at least 50 pyreals left over, pack space and a
+corroborated outdoor placement. Recheck on arrival. A transfer
+does not authorize a purchase and cannot shorten the original
+cooldown. A later visit needs its own shop and purchase receipts.

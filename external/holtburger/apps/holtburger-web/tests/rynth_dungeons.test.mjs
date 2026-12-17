@@ -14,7 +14,7 @@ import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
 import { freshMemory, record } from "../rynth/cybernetic/memory.js";
 import { approachDoor, senseDoors, examineDoor, passageBearing, crossedDoor, retryStep, doorGraph,
   frameDoor, frameExit, passageEdge, rememberPassage, atThreshold, vendorFromDoor, portalFromDoor } from "../rynth/cybernetic/doors.js";
-import { route, hallBypass, stranded } from "../rynth/cybernetic/planner.js";
+import { goals, route, hallBypass, stranded } from "../rynth/cybernetic/planner.js";
 import { fixtureBypass } from "../rynth/cybernetic/outdoor.js";
 import { portalApproach, rampDetour, roomGoals, roomPressure } from "../rynth/cybernetic/rooms.js";
 import { worldX, worldY } from "../rynth/nav_frame.js";
@@ -1369,6 +1369,64 @@ test("two independently observed Town Network transfers can start a surface jour
     const plan=supplyTown(c,pose,live,()=>true)?.plan;
     assert.equal(plan?.supplier,mode==="paid"?key:undefined,mode);
     assert.equal(!!plan?.replacement,mode==="paid",mode);
+  }
+  // A confirmed return from a costly visit left one kit with four
+  // charges. Only a measured refill may use the hunting cooldown.
+  for (const mode of ["refill","recent","home","hurt","injury","small","vitae","dark","range","vendor",
+    "pressure","cash","burden","space","unpaid","stale","blocked","enough","peer","local",
+    "network","gate","lost-cash","new-kit","new-threat","new-price"]) {
+    const {c,m,d,town,field,events}=make();
+    const stall={...landing,objCellId:0x7a220001,wcid:22,name:"Shopkeeper",kind:"vendor",via:"placed",
+      supplierKey:"shop:22:976,272",samples:mode==="small"?2:6};
+    town.grounds=[];
+    town.shops=[stall];
+    m.elapsed=24000000;
+    const returned=c.now-(mode==="recent"?119000:129000);
+    m.returnPoint={...pose,at:mode==="home"?returned-300000:returned};
+    m.dungeons.fieldSince=returned;
+    m.dungeons.after=returned+480000;
+    if (mode==="network") m.dungeons.networkAfter=c.now+1;
+    if (mode==="gate") m.dungeons.bounds[410]={min:21};
+    if (mode==="injury") m.injury={at:returned+100};
+    const key=stall.supplierKey, paid=c.now-(mode==="stale"?21600000:6200000);
+    m.markets={[key]:{blocked:mode==="blocked"?1:0,kitPaid:mode==="unpaid"?undefined:17,
+      bought:paid,quote:{at:paid-2000,kitCost:17}}};
+    c.bot.host.nearbyRangeM=mode==="range"?36:60;
+    c.bot.combat.underAttack=()=>false;
+    c.bot.host.TryGetObjectIntProperty=(guid,prop)=>prop===86 ? 1 : 275;
+    c.health={pressure:mode==="pressure" ? .9 : .75,deficit:3,expected:112,vitae:mode==="vitae"?{}:undefined};
+    if (mode==="hurt") c.stats.vitals[1].current=102;
+    if (mode==="local") c.research.regional=[{...pose,wcid:19,level:50,via:"placed"}];
+    const pack={kits:1,kitUses:mode==="enough"?5:4,pyreals:mode==="cash"?66:95,
+      free:18,mainFree:mode==="space"?1:8,burdenPercent:mode==="burden"?150:144};
+    c.pack=()=>pack;
+    for (let i=0;i<10;i++) evidence(m.prospects,"combat-yield",{wcid:mode==="peer"?15:5,gain:1000,pose,at:c.now-i*1000});
+    const live=mode==="vendor"?[{...pose,kind:"vendor"}]:mode==="dark"?[{...pose,kind:"creature"}]:[];
+    const kit={guid:123,wcid:628,name:"Handy Healing Kit",stackSize:1};
+    const bag=[kit,{guid:311,wcid:273,stackSize:95}];
+    const selected=["refill","lost-cash","new-kit","new-threat","new-price"].includes(mode);
+    assert.equal(!!d.consider(pose,bag,live),selected,mode);
+    if (!selected) continue;
+    assert.equal(events.find(e=>e.type==="field-transit-plan").refill,4);
+    assert.equal(m.resupply,undefined);
+    d.arrival(hall.objCellId);
+    d.observe(hall,bag,[gate]);
+    m.elapsed+=30000;
+    if (mode==="lost-cash") pack.pyreals=55;
+    if (mode==="new-kit") pack.kits=2;
+    if (mode==="new-threat") town.grounds=[{...landing,wcid:19,level:50,via:"placed"}];
+    if (mode==="new-price") m.markets[key].quote.kitCost=20;
+    d.arrival(landing.objCellId);
+    d.observe(landing,bag,[]);
+    assert.equal(m.resupply?.key,mode==="refill"?key:undefined,mode);
+    assert.equal(m.dungeons.after,returned+480000);
+    assert.equal(field.active,false);
+    assert.ok(!events.some(e=>e.type==="dungeon-enter" || e.type==="journey"));
+    if (mode==="refill") {
+      const options=goals({pose:landing,live:[],atlas:[stall],items:bag,stats:c.stats,memory:m,
+        adaptive:true,autonomous:true,kitUses:4,room:{main:{free:8},freeItemSlots:18}});
+      assert.ok(options.some(g=>g.key===key && g.restock && g.supplier));
+    }
   }
   // A supply route does not require a hunting spawn and never
   // creates a journey receipt for a creature or a dungeon.
