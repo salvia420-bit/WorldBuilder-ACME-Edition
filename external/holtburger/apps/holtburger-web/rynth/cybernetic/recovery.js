@@ -118,14 +118,16 @@ export function fieldRelease(c) {
         const levels=c.research?.creatureLevels, target=foes.find(p=>p.guid===id);
         const extra=foes.some(p=>p.guid!==id && levels?.[p.wcid]>=.75*c.stats.level);
         const crowd=(critical || severe || empty || burst) && new Set(foes.map(p=>p.guid)).size>=3;
+        const pair=burst && origin.pair && overmatchedPair(c,pose,foes);
         if (target && levels?.[target.wcid]>0 &&
-            (crowd || (prolonged || critical) && levels[target.wcid]<.8*c.stats.level && extra) &&
+            (burst && origin.pair ? pair : crowd || (prolonged || critical) && levels[target.wcid]<.8*c.stats.level && extra) &&
             combat.yieldForRetreat?.(id)) {
           run.released=true;
           run.releasedAt=now;
           c.emit("field-release",{state:"Combat",elapsedMs,damage:chase.damage,hp:hp.current,
             stamina:st.current,level:levels[target.wcid],hits:chase.hits,crowd:crowd || undefined,
-            kitless:critical || undefined, exhausted:empty || undefined, peer:burst || undefined});
+            kitless:critical || undefined, exhausted:empty || undefined, peer:burst || undefined,
+            pair:pair || undefined});
           after=now+30000;
           chase=undefined;
         }
@@ -385,6 +387,21 @@ function approachCrowd(c,pose,live) {
   return group.size>=3 && peers.size>=2 && peers.has(c.bot.combat.locked);
 }
 
+// A hunt comparison can expire seconds before a pair closes in.
+// Check both attackers again on the current scan before releasing.
+function overmatchedPair(c,pose,live) {
+  const levels=c.research?.creatureLevels, level=c.stats?.level;
+  if (!levels || !(level>=10) || !Array.isArray(live)) return false;
+  const high=new Set();
+  for (const p of live) {
+    const cell=p.objCellId&65535;
+    if (p.kind==="creature" && p.guid && cell>=1 && cell<=64 &&
+        levels[p.wcid]>Math.max(level+3,1.2*level) &&
+        Math.abs(p.z-pose.z)<=3 && distance(p,pose)<=15) high.add(p.guid);
+  }
+  return high.size>=2 && high.has(c.bot.combat.locked);
+}
+
 // At low health a succession of new locks can keep a retreat from ever
 // getting a movement tick. Give the first step three seconds, then extend
 // that window only for observed displacement on a withdrawal walk.
@@ -431,16 +448,19 @@ export function fieldWithdrawal(c) {
     // locked three more Shadows in the same group. Keep a short walk
     // available across that heal, without cutting off the current lock.
     const hunt=m.prospects?.open;
-    if (field && !active && hunt?.challenge &&
-        hunt.target>=.8*c.stats?.level && !m.assignment && !m.dungeons?.open &&
+    if (field && !active && !m.assignment && !m.dungeons?.open &&
         hp.current<.45*hp.max && bot.combat.locked &&
         recent.some(r=>r.hp-hp.current>=.25*hp.max)) {
       // A peer lock can happen on a detour, before the destination
       // clock starts. Require the locked creature and a second peer
       // in the same group. The release still needs a fresh live check.
-      const enRoute=hunt.arrived==null;
-      if (!enRoute || hunt.remaining>120 && approachCrowd(c,pose,live))
+      const enRoute=hunt?.arrived==null;
+      if (hunt?.challenge && hunt.target>=.8*c.stats?.level &&
+          (!enRoute || hunt.remaining>120 && approachCrowd(c,pose,live)))
         breakAway={pose:{...pose},at:c.now,enRoute};
+      else if (!hunt && !m.pending && !c.goal?.quest && !c.goal?.search && !c.goal?.nest &&
+          !c.goal?.investigation && overmatchedPair(c,pose,live))
+        breakAway={pose:{...pose},at:c.now,pair:true};
     }
     if (breakAway && (!field || m.assignment || m.dungeons?.open || c.now-breakAway.at>=20000 ||
         distance(pose,breakAway.pose)>=48)) breakAway=undefined;
@@ -492,7 +512,8 @@ export function fieldWithdrawal(c) {
       m.withdrawing = retreat;
       // Long retreats can outlast every ordinary destination cooldown.
       // Count the return delay from recovery, even across a reconnect.
-      if (retreat) m.withdrawalOrigin = { pose: { ...pose }, peerAt:breakAway?.at };
+      if (retreat) m.withdrawalOrigin = { pose: { ...pose }, peerAt:breakAway?.at,
+        ...(breakAway?.pair && {pair:true}) };
       else if (!field) delete m.withdrawalOrigin;
       else if (m.withdrawalOrigin) m.withdrawalOrigin.until = c.now + 300000;
       // Do not let the five-minute XP rule send the character back to
@@ -504,6 +525,7 @@ export function fieldWithdrawal(c) {
       c.emit(retreat ? "retreat" : "retreat-end", { hp: hp?.current, max: hp?.max,
         stamina: c.stats?.vitals?.[3]?.current,
         hunt:breakAway ? hunt?.target : undefined, enRoute:breakAway?.enRoute || undefined,
+        pair:breakAway?.pair,
         depleted:depleted || undefined, loaded:loadedRetreat || undefined, afterFatigue:spent || undefined,
         early: (retreat && hp.current > hp.max * .20) || undefined });
     }

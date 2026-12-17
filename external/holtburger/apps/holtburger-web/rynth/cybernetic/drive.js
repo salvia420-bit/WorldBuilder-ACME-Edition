@@ -486,7 +486,7 @@ export function drive(c) {
     const kitless=items.length>0 && !items.some(healingKit);
     // A settled supply rest needs a current scan before the recovery
     // check, even when no journey is active. Reuse it below.
-    const contact=m.supplyRest?.settled || study?.travelling && combat.locked && hp?.current<.45*hp.max
+    const contact=m.supplyRest?.settled || study && combat.locked && hp?.current<.45*hp.max
       ? nearby(h) : undefined;
     withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless,contact);
     conserving = !!fatigue?.observe(pose,live);

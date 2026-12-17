@@ -1655,3 +1655,21 @@ around eight level 200 generators. A deterministic test using these
 placements and the ordinary scout generator finds a clear bearing
 and reaches the normal shop plan. This checks geometry. The live
 terrain, other creatures and inventory can change that result.
+
+### A pair after a field comparison
+
+At 10:07:45 a level 31 pilot ended an empty comparison. Five seconds
+later the pilot defended against WCID 217. ACC
+creatures-minor-families-3-20261103h-0 distinguishes the wiki and
+world levels. The local world and ACC index agree on level 50.
+The pilot dropped from 149 HP to 43 in about 14 seconds and requested
+retreat at 19 HP with 170 stamina. The lock persisted until death.
+
+After a hunt ends, allow the same short withdrawal window for two
+distinct enemies both above 120% of character level and more than
+three levels higher. Require a quarter-bar loss in ten seconds,
+less than 45% HP and both enemies within 15 m on the same floor,
+including the current lock. Recheck the pair on release, along
+with the ordinary timed damage, combat, transaction, proximity and
+finishing checks. Test with a replay of the health samples and
+synthetic nearby actors. No live escape is inferred from this test.

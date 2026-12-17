@@ -311,6 +311,57 @@ test("a sudden loss on the way to a peer site needs a real group on the current 
   }
 });
 
+test("a pair above the pilot's tier can trigger escape after a field comparison has closed",()=>{
+  for(const mode of ["escape","single","unknown","peer","duplicate","far","floor","door","item",
+      "single-hit","brief","slow","busy","changed","near-kill","job","dungeon","gone","supplies"]) {
+    const {c,m,bot,hp,events,host,calls}=setup("Combat");
+    c.stats.level=31;hp.max=155;c.stats.vitals[3]={current:180,max:215};
+    c.research.creatureLevels={217:50,233:30};
+    m.prospects={};
+    if (mode==="job")m.assignment={};
+    if (mode==="dungeon")m.dungeons={open:{}};
+    host.TryGetTargetHealthFraction=()=>mode==="near-kill"?.19:.68;
+    host.CancelAttack=()=>calls.push("cancel");
+    host.StopStick=()=>calls.push("release");
+    const combat=bot.combat=new RynthCombatLoop(host,{log(){}});
+    Object.assign(combat,{locked:41,state:"ATTACK",mode:2,_engage:{target:41},_stuckTo:41});
+    const release=fieldRelease(c),withdraw=fieldWithdrawal(c);
+    const live=[41,42].map((guid,i)=>({...pose,x:pose.x+2+i*9,kind:"creature",guid,wcid:217}));
+    if(mode==="single")live.pop();
+    if(mode==="unknown")live[1].wcid=333;
+    if(mode==="peer")live[1].wcid=233;
+    if(mode==="duplicate")live[1].guid=41;
+    if(mode==="far")live[1].x=pose.x+16;
+    if(mode==="floor")live[1].z+=4;
+    if(mode==="door")live.push({...pose,kind:"door",guid:43});
+    for(const [at,life] of [[0,149],[4000,147],[8000,135],[11000,122],[14000,43]]) {
+      m.elapsed=mode==="brief"?at/3:at;
+      hp.current=mode==="single-hit" && at<14000 ? 149:
+        mode==="slow" ? 80-at/400:life;
+      if(at===14000) {
+        if(mode==="item")m.pending={};
+        if(mode==="busy")host.snap.busy=true;
+        if(mode==="changed")combat.kills++;
+        if(mode==="supplies")c.supplyAfter=c.now+1000;
+      }
+      withdraw.observe(pose,hp,true,false,live);
+      if(mode==="gone" && at===14000)live.pop();
+      release(pose,true,live);
+    }
+    assert.equal(!combat.locked,mode==="escape",mode);
+    assert.deepEqual(calls,mode==="escape"?["cancel","release"]:[],mode);
+    if(mode==="escape"){
+      assert.equal(events.find(e=>e.type==="retreat").pair,true);
+      assert.equal(events.find(e=>e.type==="field-release").pair,true);
+      assert.equal(withdraw.clearing(),true);
+      m.elapsed+=1000;
+      hp.current=95;
+      assert.ok(withdraw.observe(pose,hp,true,false,live));
+      assert.equal(withdraw.observe({...pose,x:pose.x+49},hp,true,false,[]),false);
+    }
+  }
+});
+
 test("an observed crowd may release one burst withdrawal or pinned exhausted lock after healing",()=>{
   for (const peer of [true,false]) for (const mode of ["go","fresh","close","new","single","item","thin","early"]) {
     const {c,m,bot,hp,events,host,calls}=setup("Combat");
