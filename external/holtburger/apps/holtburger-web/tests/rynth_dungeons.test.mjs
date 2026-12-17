@@ -1664,7 +1664,57 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     const selected=events.find(e=>e.type==="field-transit-plan");
     assert.equal(selected?.dungeon,mode==="dungeon"?other.lb:undefined,mode);
     if (selected) assert.equal(selected.replacedSighting.unconfirmed,true);
-    assert.ok(!events.some(e=>e.type==="dungeon-enter"));
+    assert.ok(!events.some(e=>e.type==="dungeon-phase" && e.phase==="inside"));
+  }
+  // A completed supply trip can unlock one different, peer-rich
+  // dungeon. Replay the 139/156 sheet and the exact 95% threshold.
+  for (const mode of ["go","no-local","poor","low","old","unpaid","wrong","stale","held","new-clock",
+      "stock","enemy","gate","unsafe","far","recent","paid","surface","near","another"]) {
+    const {c,m,d,events,other}=make(true),hs=m.dungeons;
+    c.bot.combat.underAttack=()=>false;
+    const now=c.now, at=now-(mode==="old"?600000:150000);
+    const network=c.research.dungeons.network;
+    const key="shop:21:545,272";
+    const stall={...pose,x:25,wcid:21,supplierKey:key,samples:mode==="stale"?2:3,kind:"vendor",via:"placed"};
+    network.towns.push({gate:{...hall,wcid:412},name:"West",landing:pose,shops:[stall],grounds:[]});
+    hs.after=at+120000;
+    hs.transferAfter=at+1200000;
+    hs.networkAfter=hs.transferAfter+(mode==="new-clock"?1:0);
+    hs.townUntil={412:at+1800000};
+    if(mode==="held") hs.townUntil[411]=now+300000;
+    if(mode==="another") hs.townUntil[412]=now;
+    m.resupply={key,stall,arrivedAt:at,until:at+600000};
+    m.markets={[key]:{bought:mode==="unpaid"?at-1000:at+60000,kitPaid:17,blocked:0,
+      quote:{at:at+59000,kitCost:mode==="wrong"?18:17}}};
+    c.pack=()=>({kits:mode==="stock"?1:2,kitUses:39,burdenPercent:106});
+    c.stats.vitals[1]={current:mode==="low"?148:mode==="poor"?139:149,max:156};
+    const point={...pose,objCellId:mode==="near"?0x48220001:0x4e220001,wcid:44,samples:3};
+    if (mode!=="no-local") {
+      c.research.grounds=[point,...Array.from({length:7},(_,i)=>{
+        c.research.creatureLevels[70+i]=8;
+        return {...point,wcid:70+i};
+      })];
+    }
+    if(mode==="gate")m.cooldown["portal:410:approach"]=now+200000;
+    if(mode==="unsafe")c.research.regional=[{...pose,level:40,wcid:99}];
+    if(mode==="far")network.gates[0].objCellId=0x47220001;
+    if(mode==="paid") c.research.fieldResults=[{...point,samples:1}];
+    if(mode==="recent")evidence(m.prospects,"combat-yield",{wcid:44,gain:2000,pose:point,at:now-5000});
+    if(mode==="surface") {
+      c.research.dungeons.sites=[];
+      network.towns[0].grounds=[4,7].map(x=>({...outside,objCellId:0x79220001,x,wcid:44,level:20,via:"placed"}));
+    }
+    const nearby=mode==="enemy"?[{...pose,kind:"creature",wcid:5}]:[];
+    d.consider(pose,[],nearby);
+    const event=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(event?.dungeon,["go","no-local"].includes(mode)?other.lb:undefined,mode);
+    if(!event) continue;
+    assert.equal(event.afterSupply,"West");
+    assert.equal(event.viaTown,"East");
+    assert.equal(event.recall,false);
+    assert.equal(hs.townUntil[412],at+1800000);
+    assert.equal(hs.transferAfter,at+1200000);
+    assert.equal(hs.open.phase,"approach");
   }
   // Peer groups in walking range should also win over a low-level
   // dungeon, unless all the evidence is a lone distant outlier.

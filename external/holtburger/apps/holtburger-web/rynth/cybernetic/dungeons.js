@@ -320,8 +320,8 @@ function connectedSite(c,landing,grounds,destination,live) {
     !crossesHazard(here,worldXY(p.gate.objCellId,p.gate.x,p.gate.y),hazards));
 }
 
-function connectionPlan(c,landing,review,grounds,town) {
-  const surface=challengePlan(c,landing,review,grounds,town);
+function connectionPlan(c,landing,review,grounds,town,dungeonOnly=false) {
+  const surface=dungeonOnly ? undefined : challengePlan(c,landing,review,grounds,town);
   if (surface?.target>=.8*c.stats.level) return surface;
   const site=connectedSite(c,landing,grounds);
   if (!site) return surface;
@@ -330,14 +330,35 @@ function connectionPlan(c,landing,review,grounds,town) {
     metres,score:3+site.score-metres/1200,reserveUses:8};
 }
 
-function townChoice(c,pose,review,admits,live,afterRest,competes) {
+// A completed shop transfer holds ordinary network travel for twenty
+// minutes. A real purchase can instead support one onward dungeon leg.
+// Keep the original town blocked. Any new trip changes both clocks.
+function suppliedTown(c,pose,live) {
+  const {memory:m,now,research,stats}=c,history=m.dungeons,visit=m.resupply;
+  const at=visit?.arrivedAt, stall=visit?.stall, paid=m.markets?.[visit?.key];
+  if (!(Number.isFinite(at) && at>=0 && at+120000<=now && now<visit.until && visit.until===at+600000 &&
+      history?.networkAfter===at+1200000 && history.transferAfter===history.networkAfter &&
+      history.after===at+120000 && visit.key && visit.key===stall?.supplierKey && stall.samples>=3 &&
+      paid?.blocked===0 && paid.bought>=at && paid.bought<=now && paid.kitPaid>0 &&
+      paid.kitPaid===paid.quote?.kitCost && paid.quote.at>=at && paid.quote.at<=now &&
+      !(m.noKits?.[stall.wcid]?.at>=paid.quote.at) && stats.level>=10 &&
+      !c.health?.vitae &&
+      c.bot?.host?.RecallToLifestone && clearForRecall(c,pose,live))) return;
+  return research.dungeons.network?.towns.find(t=>history.townUntil?.[t.gate.wcid]===at+1800000 &&
+    t.shops?.some(p=>p.supplierKey===visit.key && p.via==="placed" && p.samples>=3) &&
+    distance(pose,t.landing)<=600);
+}
+
+function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
   const {memory:m,research,now}=c;
   const network=research.dungeons.network;
-  if (!network || m.dungeons?.networkAfter>now || !review?.low ||
+  if (!network || m.dungeons?.networkAfter>now && !onward || !review?.low ||
       !(m.returnPoint?.objCellId && outside(m.returnPoint))) return;
   const gates=network.gates.filter(p=>admits(p,"approach"));
   if (!gates.length) return;
   const home=m.returnPoint, local=nearest(pose,gates), nearHome=nearest(home,gates);
+  if (onward && (distance(pose,local)>480 || crossesHazard(worldXY(pose.objCellId,pose.x,pose.y),
+      worldXY(local.objCellId,local.x,local.y),approachHazards(c,research.regional || [],live,onward.landing)))) return;
   // A previous *confirmed* outdoor recall can save a long walk back
   // through the same camps. Revalidate the actual landing separately
   // from both subsequent portal transfers. No speculative home bind.
@@ -352,9 +373,13 @@ function townChoice(c,pose,review,admits,live,afterRest,competes) {
   for (const town of network.towns) {
     if (distance({...pose,z:0},town.landing)<=2400 ||
         m.dungeons?.townUntil?.[town.gate.wcid]>now || !admits(town.gate,"hub")) continue;
-    const linked=clearForRecall(c,pose,live) && portalRecall(c,pose,town.gate);
+    const linked=!onward && clearForRecall(c,pose,live) && portalRecall(c,pose,town.gate);
     if (approach>720 && !linked) continue;
-    let plan=connectionPlan(c,town.landing,review,town.grounds,town);
+    let plan=connectionPlan(c,town.landing,review,town.grounds,town,!!onward);
+    if (onward) {
+      if (!plan?.dungeon || !(plan.nearShare>=.8 && plan.samples>=8)) continue;
+      plan.afterSupply=onward.name;
+    }
     if (!(plan?.target>=.8*c.stats.level))
       plan=townTrial(c,town.landing,review,town.grounds) || plan;
     if (!plan) continue;
@@ -509,11 +534,13 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
   },0);
   const results = [], excluded = {}, transfers=[];
   const group=!inHub && productiveGroup(c,pose,live);
+  const onward=!inHub && !group && !afterRest && history?.transferAfter>c.now && pack?.kits>=2 && pack.kitUses>=20 &&
+    suppliedTown(c,pose,live);
   const sample = (viaHub || research.dungeons.network) && !inHub && c.bot?.host?.RecallToLifestone &&
     hp.current >= .9*hp.max && (afterRest || stamina>=.65) && stress<=.4 &&
     (!health?.vitae || research.dungeons.network && recoveryCapacity(c)) &&
     health?.deficit<=3 && pack?.kitUses>=(research.dungeons.network ? 5 : 6) && pack.burdenPercent<150 &&
-    !(history?.transferAfter>c.now) && !(m.prospects?.challengeAfter>c.now) &&
+    (onward || !(history?.transferAfter>c.now)) && !(m.prospects?.challengeAfter>c.now) &&
     !(m.cooldown.recall>c.now) && encounterReview(c);
   // A forecast is used only to decide whether to rest. Do not mutate
   // the live vitals or record a destination before the next review.
@@ -543,7 +570,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
     // A bad result inside says little about creatures on the surface.
     // A name alone never proves where the Hub portal actually leads.
     const previous = history?.landings?.[s.lb];
-    if (sample?.low && !health.vitae && pack.kitUses>=6 && shortcut && walk > 2400 && s.grounds?.length && allowed(s,level) &&
+    if (!onward && sample?.low && !health.vitae && pack.kitUses>=6 && shortcut && walk > 2400 && s.grounds?.length && allowed(s,level) &&
         previous?.wcid === s.shortcut.wcid && c.now >= previous.at && c.now-previous.at<=21600000 &&
         !(history.fieldUntil?.[s.lb] > c.now) && !prior?.pathMisses) {
       const cell=previous.cell;
@@ -697,6 +724,14 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
     if ((!localPeer || sparse || lone || outlier || unconfirmed) && (transfers.length || research.dungeons.network)) {
       function competes(t) {
         const p=t.plan;
+        if (onward && localPeer) {
+          // A distant lead in a sparse region may have several reports
+          // yet no paid fight of that type. Protect live and paid leads.
+          return p.dungeon && localPeer.source==="sighting" && (unconfirmed || sparse) &&
+            !localPeer.local && !localPeer.personal && !localPeer.recentPeer && !localPeer.awardNearby &&
+            !(localPeer.placed>=2) && p.target>=localPeer.target && localPeer.metres>=900 &&
+            p.metres+distance(pose,t.gate)+120<=.8*localPeer.metres;
+        }
         if (!localPeer || sparse && p.dungeon) return true;
         if (!t.town || p.trial || p.recovering || p.target<localPeer.target) return false;
         const approach=t.direct ? 0 : t.home ? distance(t.home,t.gate)+120 : distance(pose,t.gate);
@@ -716,7 +751,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live) {
         return travel<=localPeer.metres || outlier && travel<=Math.min(1200,localPeer.metres+600) &&
           p.score>=localPeer.score+1 && !(p.outcomes?.total>=8 && p.outcomes.peers===0);
       }
-      const town=townChoice(traveller,pose,sample,admits,live,afterRest,competes);
+      const town=townChoice(traveller,pose,sample,admits,live,afterRest,competes,onward);
       // An available lower-tier dungeon that previously exhausted the
       // return reserve is a poor reason to veto a fresh surface test.
       const comparable=town && options.some(p=>{
@@ -1058,7 +1093,7 @@ export function dungeonStudy(c,field) {
         prepMs:prep ? c.now-prep.start : undefined};
       emit("field-transit-plan",{lb:site.lb,wcid:run.gate.wcid,level:run.level,
         supplier:run.outdoor.supplier,supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,
-        replacement:run.outdoor.replacement,afterDeath:run.outdoor.afterDeath,
+        replacement:run.outdoor.replacement,afterDeath:run.outdoor.afterDeath,afterSupply:run.outdoor.afterSupply,
         trophy:run.outdoor.trophy,
         target:run.outdoor.target,creature:run.outdoor.wcid,metres:run.outdoor.metres,
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,

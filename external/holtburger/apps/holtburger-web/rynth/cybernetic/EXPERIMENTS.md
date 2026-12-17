@@ -1803,3 +1803,27 @@ The replay first qualifies at 10:43:26, 51 s before death. It
 tests a decision, not the outcome of an attempted recall. The
 sampled 08:42 death on a different pilot included movement and
 would not pass this test.
+
+### One dungeon departure after a paid town stop
+
+A verified Sanamar supply landing at 10:50:16 started the same
+20-minute network delay as a hunting trip. At 10:51:23 the pack
+held 60 charges. At 10:52:51 the level 32 pilot committed to a
+2,033 m sighting with seven in-range votes out of 38 and zero of
+two peer awards. A full-health replay found the separate entrance
+to Tumerok Cavern, 424 m from Redspire. ACC puts that dungeon at
+40.2 N, 84.7 W (dungeons-northwest-20261103h-234). All 51 mapped
+residents are level 30. In the recorded position replay the normal
+health guard declined 139 and 148 HP and accepted 149 of 156.
+The original pilot still walked toward the sighting.
+
+After the two-minute arrival pause, only during the same ten-minute
+supply visit, consider a different town's dungeon when the exact
+stall has a matching paid quote, at least two kits and 20 charges.
+Preserve the original town exclusion and departure and arrival
+checks. Require the nearby gate on foot, at least 80% of eight or
+more residents in range and a weak field. Protect live contacts
+and paid leads. Replacing a sparse or unsupported distant sighting
+must save 20% including both walking legs and transfer allowance.
+An attempt changes the transfer clocks and consumes the opportunity.
+This supplies no extra recall or retry.
