@@ -1042,6 +1042,53 @@ test("a peer-rich neighbourhood beats a closer outlier, with separate evidence f
   assert.equal(pick().mix.matches,18);
 });
 
+test("a placement in the same square cannot move a proven group out of its arrival circle",()=>{
+  const {c,m,target,s}=rangeFixture();
+  c.stats.level=25;
+  const placement={...target,wcid:44,level:20,via:"placed",x:120};
+  c.research={creatureLevels:{8:8,44:20},regional:[placement]};
+  c.health={pressure:.1,deficit:0};
+  c.pack=()=>({kits:2,kitUses:6});
+  const pick=()=>challengePlan(c,pose,{low:true,level:25,mean:8,typical:1000});
+  const result=pick();
+  assert.deepEqual(result.localWins,{peers:6,total:6});
+  assert.equal(result.center[0],worldX(target.objCellId,target.x));
+  assert.equal(result.source,"personal");
+  s.cooldowns.push({center:result.center,until:m.elapsed+5000});
+  assert.equal(pick(),undefined);
+  m.elapsed+=5001;
+  c.stats.level=26;
+  assert.equal(challengePlan(c,pose,{low:true,level:26,mean:8,typical:1000}).localWins,undefined);
+});
+
+test("arrival evidence counts actual positions across tiles, excluding stale wins and duplicate reports",()=>{
+  const {c,m,target,s}=rangeFixture();
+  m.elapsed=23000000;
+  c.stats.level=25;
+  const lead={...target,wcid:44,level:20,via:"placed"};
+  c.research={creatureLevels:{8:8,44:20,45:21,46:20},regional:[lead,lead],
+    fieldResults:[{...lead,samples:60}]};
+  c.health={pressure:.1,deficit:0};
+  c.pack=()=>({kits:2,kitUses:6});
+  const pick=()=>challengePlan(c,pose,{low:true,level:25,mean:8,typical:1000});
+  const record=(wcid,x,at=m.elapsed)=>evidence(s,"combat-yield",{wcid,pose:{...target,x},at,gain:1000});
+  const x=target.x;
+  record(44,x,m.elapsed-21600001);
+  record(44,x);
+  record(46,x+73);
+  record(45,x-15);
+  assert.equal(pick().localWins,undefined);
+  record(44,x+72);
+  assert.deepEqual(pick().localWins,{peers:3,total:3});
+  for(let i=0;i<4;i++) record(8,x-3);
+  // The personal centre 36 m east still contains all four peers.
+  assert.deepEqual(pick().localWins,{peers:4,total:8});
+  record(8,x-3);
+  assert.equal(pick().localWins,undefined);
+  c.research.fieldResults=Array.from({length:4},()=>({...lead,wcid:8,samples:3}));
+  assert.equal(pick().sparse,true);
+});
+
 test("weak kills cannot refresh, relocate or multiply old peer awards in the same square",()=>{
   const {c,m,target,s}=rangeFixture();
   c.stats.level=25;

@@ -489,7 +489,7 @@ function neighbourhood(c,here,region) {
 // Repeated awards can suggest a destination, never a safe interaction.
 function fieldResults(c,here) {
   const {memory:m,research:r,stats:{level}}=c;
-  const rows=[],groups=new Map(),personal=[];
+  const rows=[],groups=new Map(),personal=[],winsHere=[];
   for (const p of r.fieldResults || []) {
     const target=r.creatureLevels[p.wcid];
     if (!outside(p) || !(target>0 && Number.isInteger(p.samples) && p.samples>0)) continue;
@@ -519,7 +519,8 @@ function fieldResults(c,here) {
       const center=[0,0];
       let n=0;
       for (const [at,x,y] of wins) {
-        if (!(at<=c.now && c.now-at<=personalWindow)) continue;
+        if (!(at<=c.now && c.now-at<=personalWindow && Number.isFinite(x) && Number.isFinite(y))) continue;
+        winsHere.push({center:[x,y],target});
         n++;
         center[0]+=(x-center[0])/n;
         center[1]+=(y-center[1])/n;
@@ -545,7 +546,20 @@ function fieldResults(c,here) {
     const match=q=>+q.wcid===p.wcid && gap(q.center,p.center)<=144;
     return rows.some(match) || personal.some(match);
   }
-  return {groups,compare,personal,paid};
+  // The arrival radius is half the regional comparison radius. Count
+  // individual personal receipts in that circle, including other
+  // species and the other side of a tile boundary. Shared sightings,
+  // votes and the average location of a chase cannot fill the circle.
+  function localWins(point) {
+    let peers=0,total=0;
+    for (const p of winsHere) {
+      if (gap(p.center,point)>72) continue;
+      total++;
+      if (p.target>=.8*level && p.target<=1.2*level) peers++;
+    }
+    if (peers>=3 && peers*2>=total) return {peers,total};
+  }
+  return {groups,compare,personal,paid,localWins};
 }
 
 // Check the whole approach, including hazards sharing a generator
@@ -820,7 +834,8 @@ export function challengePlan(c,pose,review,remote,town) {
       row = {key,center,metres,wcid:+wcid,target,source,samples:0};
       candidates.set(id,row);
     }
-    if (source === "atlas" && row.source !== "atlas") {
+    if (source === "atlas" && row.source !== "atlas" &&
+        !(row.known && target>=.8*level && outcomes.localWins(row.center) && !outcomes.localWins(center))) {
       row.source = source;
       row.center = center;
       row.metres = metres;
@@ -891,13 +906,22 @@ export function challengePlan(c,pose,review,remote,town) {
     if (lone && mix.total>=6 && mix.matches*3<mix.total && outcomesHere?.total>=6 &&
         outcomesHere.peers===0) continue;
     const exposure=routeExposure(r.landscape,here,p.center,level);
+    const peer=p.target>=.8*level;
+    // In 213 trips, a personal group within walking distance of the
+    // landing produced 44 peer awards in 129 known encounters. Scattered
+    // nearby receipts produced 38 in 266. This preference is worth
+    // 720 m of travel and never admits a rejected or higher tier.
+    const localWins=peer && !remote && outcomes.localWins(p.center) || undefined;
+    const sparse=peer && !remote && !localWins && outcomesHere?.total>=5 &&
+      outcomesHere.peers*4<outcomesHere.total;
+    const support=localWins ? .6 : sparse ? -.45 : 0;
     const score = mix.adjustment + (outcomesHere?.adjustment ?? 0) - (lone || outlier ? .65 : 0) -
-      (exposure?.penalty ?? 0) +
+      (exposure?.penalty ?? 0) + support +
       cluster + (corroborated ? .5 : 0) + 3*(p.target>=.8*level) + 2*p.target/level + Math.min(p.samples,6)*.15 +
       (p.known ? .4 : 0) + Math.min(1,gain/typical/3) - p.metres/1200;
-    const peer=p.target>=.8*level;
     if (!best || (peer===(best.target>=.8*level) ? score>best.score : peer))
-      best = {...p,score,mix,exposure,outcomes:outcomesHere,outlier:outlier || undefined,
+      best = {...p,score,mix,exposure,outcomes:outcomesHere,localWins,sparse:sparse || undefined,
+        outlier:outlier || undefined,
         residents:remote && cluster ? placed.filter(q=>q.wcid===p.wcid).length : undefined,
         placed:placed.length || undefined,corroborated:corroborated || undefined,
         typical,rate,mean:gain,challenge:true,fromLevel:mean,level,short:short || undefined};
