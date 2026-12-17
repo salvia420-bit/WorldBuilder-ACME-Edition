@@ -17,7 +17,7 @@ import { abandonOnWithdrawal, blockedScout, fieldRange, fieldStranded, observeRo
   roamOptions, saferHeading, newThreat, clearingDanger, turnScout, stalledWalk, stalledContact, stalledBystander, tryHop,
   elevatedStall, elevatedExit } from "../rynth/cybernetic/roaming.js";
 import { crossesWall, steepTerrain, fieldRoutes } from "../rynth/cybernetic/terrain.js";
-import { approachStep, detour, seaLeg, resumeApproach } from "../rynth/cybernetic/outdoor.js";
+import { approachStep, detour, seaLeg, resumeApproach, staleShopStep } from "../rynth/cybernetic/outdoor.js";
 import { rememberSeaBlock, openSea, crossesSea } from "../app/terrain_water.js";
 import { streetPlan, streetRouter, portalDetour } from "../rynth/cybernetic/streets.js";
 import { attachStairs, buildingGraph } from "../rynth/cybernetic/stairs.js";
@@ -2921,6 +2921,20 @@ test("a sea wall turns a shoreline retreat inland without excluding wading or un
   assert.equal(detour(session,here,step,0,()=>({blocked:false})),null);
   rememberSeaBlock(session,0x36d90000,coast);
   assert.equal(seaLeg(session,here,step),false);
+});
+
+test("replan a stalled intermediate step near Yaraq's scrivener on the way to another building",()=>{
+  const p={objCellId:0x7d640035,x:149.07,y:99.77,z:16};
+  const step={lb:p.objCellId,x:155,y:98,z:16,arriveM:1.6};
+  const shop={kind:"shop",objCellId:0x7e640119,x:111.2,y:104.8,z:12,approachStep:step};
+  assert.equal(staleShopStep(shop,p),true);
+  const next=approachStep(p,{...shop,lb:0x7e640025},()=>16,shop);
+  assert.equal(next.lb>>>16,0x7e64);
+  for (const change of [{kind:"talk"},{replannedStep:true},{triedEntrance:step},{doorFrame:{}},
+    {counter:{}},{entrance:p},{approachStep:{...step,portal:true}},{approachStep:null}])
+    assert.equal(staleShopStep({...shop,...change},p),false);
+  assert.equal(staleShopStep(shop,{...p,x:93}),false);
+  assert.equal(staleShopStep(shop,{...p,objCellId:0x7d640104}),false);
 });
 
 test("a resupply waypoint inside a building can move to a reachable street without moving the vendor", () => {

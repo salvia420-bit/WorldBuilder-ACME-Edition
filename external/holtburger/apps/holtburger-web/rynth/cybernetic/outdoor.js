@@ -53,6 +53,19 @@ export function approachStep(pose, leg, terrain,goal) {
   return { ...worldToOutdoorCell(wx, wy, Number.isFinite(z) ? z : pose.z), arriveM: 1.6 };
 }
 
+// A synthetic step can land on the lip of an unrelated doorway.
+// Inside 12 m the street router cannot retry that same waypoint.
+// Rebuild from the actual position toward the original destination
+// once, keeping the shop's attempt count and deadline.
+export function staleShopStep(goal,pose) {
+  const step=goal?.approachStep;
+  if (goal?.kind!=="shop" || !step?.lb || !pose?.objCellId || !goal.objCellId ||
+      goal.replannedStep || goal.triedEntrance || goal.doorFrame || goal.counter ||
+      isEnvCellId(step.lb) || isEnvCellId(pose.objCellId) || step.portal || step.stitch) return false;
+  return distance(pose,{...step,objCellId:step.lb,z:pose.z})<12 &&
+    distance(pose,goal.entrance || goal)>96;
+}
+
 function sweep(session, preview, from, to) {
   return preview(session, position(from), {
     kind: "sphere-sweep", to: position(to), heightOffset: 1, radius: .4,

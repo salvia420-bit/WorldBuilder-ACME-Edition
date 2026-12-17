@@ -1,6 +1,6 @@
 import { edgeKey } from "../indoor_router.js";
 import { buildingGraph } from "./stairs.js";
-import { approach, approachStep, detour, seaLeg, fixtureBypass, resumeApproach } from "./outdoor.js";
+import { approach, approachStep, detour, seaLeg, fixtureBypass, resumeApproach, staleShopStep } from "./outdoor.js";
 import { streetRouter, portalDetour } from "./streets.js";
 import { senseDoors, doorOnPath, doorGraph, doorWalls, crossedDoor, approachDoor, passageBearing, passageEdge,
   retryStep, frameDoor, frameExit, rememberPassage, streetCrossing, atThreshold, vendorFromDoor, portalFromDoor } from "./doors.js";
@@ -1371,6 +1371,13 @@ export function drive(c) {
         return c.finish("blocked");
       }
       const attempt = goal.attempts++;
+      if (study && !door && !combat.locked && !withdrawing && !conserving && staleShopStep(goal,pose)) {
+        emit("shop-replan",{key:goal.key,step:goal.approachStep,pose,remaining:d});
+        goal.replannedStep=true;
+        delete goal.approachStep;
+        stopWalk();
+        return;
+      }
       if (goal.dungeon && goal.hub && !door && !attempt && isEnvCellId(pose.objCellId)) {
         const bypass=hallBypass(observed(buildings.get(region)?.graph),pose,goal,remaining,exclusions());
         if (bypass) {
