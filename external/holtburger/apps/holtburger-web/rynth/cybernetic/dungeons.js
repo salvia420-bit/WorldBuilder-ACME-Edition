@@ -208,6 +208,20 @@ function missedPurchase(m,now) {
   });
 }
 
+// Network trips all need the same first leg. A physical landing is
+// usable for two hours. A later, confirmed spell to that same stone
+// can use the six-hour window for a repeat cast. Recheck the spell at
+// departure and never fall back to a stale physical bind.
+function networkHome(c,pose,live) {
+  const {memory:m,now}=c,home=m.returnPoint;
+  if (!outside(home) || !(home.at<=now) || m.recallAfter>now || m.cooldown.recall>now ||
+      !c.bot?.host?.RecallToLifestone) return;
+  if (now-home.at<=7200000) return {...home};
+  if (m.magicReturnAt>=home.at && m.magicReturnAt>=m.magicLink?.at &&
+      m.magicReturnAt<=now && now-m.magicReturnAt<=21600000 &&
+      linkedRecall(c,pose,{kind:"recall",network:true},live)) return {...home,spellOnly:true};
+}
+
 // An old indoor quote can strand a character that cannot cross the
 // threshold. A kit sold to another traveller justifies *visiting*
 // a specific accessible stall. It does not establish a price or a buy.
@@ -281,7 +295,8 @@ export function supplyTown(c,pose,live,admits) {
       approachHazards(c,research.regional || [],live));
   const recall=metres>320 && !walk;
   const via=recall ? nearest(home,gates):local;
-  if (recall && (!(now>=home.at && now-home.at<=7200000) || m.recallAfter>now || distance(home,via)>180)) return;
+  const landing=recall ? networkHome(c,pose,live):undefined;
+  if (recall && (!landing || distance(home,via)>180)) return;
   const from=recall ? home:pose;
   if (missedDoors && crossesHazard(worldXY(from.objCellId,from.x,from.y),worldXY(via.objCellId,via.x,via.y),
       approachHazards(c,research.regional || [],live,from))) return;
@@ -302,7 +317,7 @@ export function supplyTown(c,pose,live,admits) {
           crossesHazard(worldXY(town.landing.objCellId,town.landing.x,town.landing.y),
             worldXY(p.objCellId,p.x,p.y),approachHazards(c,town.grounds,live))) continue;
       if (!best || metres<best.plan.metres)
-        best={lb:network.lb,gate:via,town,home:recall ? {...home}:undefined,
+        best={lb:network.lb,gate:via,town,home:landing,
           plan:{supplier:p.supplierKey,viaTown:town.name,metres,samples:p.samples,reserveUses:0,
             ...(loaded && {supplyBurden:pack.burdenPercent}),...(stranded && {stranded:true}),
             ...(replacement && {replacement:true}),...(recovering && {afterDeath:true}),
@@ -331,13 +346,12 @@ export function trophyTown(c,pose,t,live,admits,afterRest=false) {
   if (!town || !admits(town.gate,"hub") || !clearDelivery(c,t,town.landing,town,live)) return;
   const gates=network.gates.filter(p=>admits(p,"approach"));
   if (!gates.length) return;
-  const local=nearest(pose,gates), recall=distance(pose,local)>720, home=m.returnPoint;
-  if (recall && !(outside(home) && now>=home.at && now-home.at<=7200000 &&
-      c.bot.host.RecallToLifestone && !(m.cooldown.recall>now) && !(m.recallAfter>now) &&
-      (afterRest || clearForRecall(c,pose,live)))) return;
+  const local=nearest(pose,gates), recall=distance(pose,local)>720;
+  const home=recall ? networkHome(c,pose,live):undefined;
+  if (recall && !(home && (afterRest || clearForRecall(c,pose,live)))) return;
   const gate=recall ? nearest(home,gates) : local;
   if (recall && distance(home,gate)>180) return;
-  return {lb:network.lb,gate,town,home:recall ? {...home}:undefined,
+  return {lb:network.lb,gate,town,home,
     plan:{trophy:t.wcid,broker:t.broker,viaTown:town.name,destination:t.npc.name,
       metres:distance(town.landing,t.npc),reserveUses:0,score:3}};
 }
@@ -562,15 +576,8 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
   // measured home landing was 86 m from that same gate. Charge the
   // ordinary recall estimate plus a margin before shortening the walk.
   const homeWalk=distance(home,nearHome);
-  // A recent cast can still reach the network after the last
-  // physical bind observation ages out. Require that exact spell
-  // and landing for the paid trip, with no ordinary fallback.
-  const spellOnly=now-home.at>7200000 && review.paid && m.magicReturnAt>=m.magicLink?.at &&
-    m.magicReturnAt<=now && now-m.magicReturnAt<=7200000 &&
-    !!linkedRecall(c,pose,{kind:"recall",network:true},live);
-  const recall=now>=home.at && (now-home.at<=7200000 || spellOnly) && !(m.recallAfter>now) &&
-    distance(pose,local)>(review.paid ? homeWalk+240 : 720) && homeWalk<=180 &&
-    (afterRest || clearForRecall(c,pose,live));
+  const recall=distance(pose,local)>(review.paid ? homeWalk+240 : 720) && homeWalk<=180 &&
+    (afterRest || clearForRecall(c,pose,live)) ? networkHome(c,pose,live) : undefined;
   const via=recall ? nearHome : local;
   const approach=recall ? homeWalk+120 : distance(pose,local);
   const entry=!onward && distance(pose,local)>240 && clearForRecall(c,pose,live) &&
@@ -661,7 +668,7 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     if (!eligible && best && best.plan.score>=score) continue;
     const trip={lb:network.lb,gate:direct ? town.gate : through ? entry : via,town,
       direct:direct || (through ? hall : undefined),
-      home:!direct && !through && recall ? {...home,...(spellOnly && {spellOnly:true})} : undefined,
+      home:!direct && !through ? recall : undefined,
       plan:{...plan,score,viaTown:town.name}};
     // A high scoring trip that fails the local comparison must not
     // hide another exit with a shorter, better-supported route.
@@ -809,8 +816,8 @@ function provenRefill(c,pose,live,admits,pack,afterReturn,items) {
   // recent landing close to a gate can shorten the trip. The home
   // phase must confirm the actual landing before the approach starts.
   const recall=distance(pose,local)>480;
-  if (recall && (!(depleted || replacement || selling) || !host.RecallToLifestone ||
-      m.recallAfter>now || now-home.at>7200000)) return;
+  const landing=recall ? networkHome(c,pose,live):undefined;
+  if (recall && (!(depleted || replacement || selling) || !landing)) return;
   const from=recall ? home : pose,gate=recall ? nearest(home,gates):local;
   if (recall && distance(home,gate)>180 || crossesHazard(worldXY(from.objCellId,from.x,from.y),
       worldXY(gate.objCellId,gate.x,gate.y),approachHazards(c,c.research.regional || [],live,
@@ -827,7 +834,7 @@ function provenRefill(c,pose,live,admits,pack,afterReturn,items) {
       if (selling && offers<2) continue;
       const metres=distance(town.landing,stall);
       if (!best || metres<best.plan.metres)
-        best={lb:net.lb,gate,town,home:recall ? {...home}:undefined,
+        best={lb:net.lb,gate,town,home:landing,
           plan:{supplier:key,viaTown:town.name,metres,samples:stall.samples,reserveUses:0,
             ...(selling ? {offers,supplyBurden:pack.burdenPercent,reserveUses:6}:{refill:pack.kitUses}),
             ...(recovered && {recoveredHp:stop.gained}),
@@ -920,10 +927,9 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
   const gates=network.gates.filter(p=>admits(p,"approach"));
   const local=nearest(pose,gates);
   if (!local) return;
-  const recall=distance(pose,local)>480,home=m.returnPoint;
+  const recall=distance(pose,local)>480,home=recall ? networkHome(c,pose,live):undefined;
   if (!ordinary && !recall) return;
-  if (recall && (!outside(home) || !(home.at<=now && now-home.at<7200000) ||
-      !bot.host.RecallToLifestone || m.recallAfter>now)) return;
+  if (recall && !home) return;
   const from=recall ? home:pose,gate=recall ? nearest(home,gates):local;
   const xy=p=>worldXY(p.objCellId,p.x,p.y);
   // Holtburg's gate is 85 m from an October-only Pumpkin Buffer
@@ -942,7 +948,7 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
           approachHazards(c,town.grounds || [],[],town.landing))) continue;
       if (rank===priority && metres>=best.plan.metres) continue;
       priority=rank;
-      best={lb:network.lb,gate,town,home:recall ? {...home}:undefined,
+      best={lb:network.lb,gate,town,home,
         plan:{viaTown:town.name,metres,reserveUses:6,...(elixir ? {supplier:key,elixir,price} :
           selling ? {pawn:key,offers,...(retry && {retry})}
           : {focusSeller:key,price,...(scroll && {scroll}),...(component && {component})})}};
@@ -1832,7 +1838,8 @@ export function dungeonStudy(c,field) {
         trophy:run.outdoor.trophy,broker:run.outdoor.broker,focusSeller:run.outdoor.focusSeller,pawn:run.outdoor.pawn,
         scroll:run.outdoor.scroll,component:run.outdoor.component,
         target:run.outdoor.target,creature:run.outdoor.wcid,fieldKey:run.outdoor.key,metres:run.outdoor.metres,
-        samples:run.outdoor.samples,survey:run.outdoor.survey,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
+        samples:run.outdoor.samples,survey:run.outdoor.survey,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,
+        spellOnly:run.home?.spellOnly,slot:run.direct?.slot,
         prepMs:run.prepMs,dungeon:run.outdoor.dungeon,destination:run.outdoor.destination,
         recovering:run.outdoor.recovering,trial:run.outdoor.trial,replacedSighting:run.outdoor.replacedSighting,
         sparse:run.outdoor.sparse,paid:run.outdoor.paid,
@@ -1992,7 +1999,7 @@ export function dungeonStudy(c,field) {
     }
     if (run.phase==="home") {
       if (run.homeSent && landed && outside(pose) &&
-          (m.returnPoint?.at>=run.homeSent || m.magicReturnAt>=run.homeSent) &&
+          (m.magicReturnAt>=run.homeSent || !run.home.spellOnly && m.returnPoint?.at>=run.homeSent) &&
           distance(pose,run.home)<=24 && distance(pose,run.gate)<=204 &&
           hp.current>=(run.outdoor.supplier ? .78:.9)*hp.max &&
           staminaFraction(c.stats)>=(run.outdoor.supplier ? .45:.65) &&

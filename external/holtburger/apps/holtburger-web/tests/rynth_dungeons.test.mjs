@@ -2358,6 +2358,40 @@ test("two independently observed Town Network transfers can start a surface jour
     assert.equal(d.active,ready);
     if (ready) assert.equal(events.find(e=>e.type==="field-transit-plan").prepMs,66000);
   }
+  // The last physical return is old. A more recent magical landing
+  // remains usable for the same gate, including on a surface journey.
+  for (const mode of ["repeat","expired","older-bind-proof","future","scarab","cooldown","changed","signal","physical","wrong"]) {
+    const {c,m,d,events}=make(28800000);
+    m.returnPoint.at=c.now-24000000;
+    m.magicLink={...pose,wcid:509,at:c.now-25000000};
+    m.magicReturnAt=c.now-21600000;
+    if (mode==="expired") m.magicReturnAt--;
+    if (mode==="older-bind-proof") m.returnPoint.at=m.magicReturnAt+1;
+    if (mode==="future") m.magicReturnAt=c.now+1;
+    if (mode==="cooldown") m.cooldown["spell:1635"]=c.now+1000;
+    if (mode==="changed") m.magicLink.at=c.now-60000;
+    Object.assign(c.bot.host,{CastSelf(){},TryGetKnownSpells:()=>[1635],
+      TryGetSpellRecord:id=>({id,power:100,school:3,isSelfTargeted:true})});
+    c.research.itemMagic={travel:{recall:1635}};
+    c.magic={tier:3,training:2,current:138,mana:80,focus:true,caster:true,recall:true,
+      tapers:9,copper:mode==="scarab"?0:3};
+    c.bot.combat.underAttack=()=>false;
+    const allowed=["repeat","signal","physical","wrong"].includes(mode);
+    assert.equal(!!d.consider(far,[],[]),allowed,mode);
+    if (!allowed) continue;
+    const action=d.order(far,[],true,[]);
+    assert.equal(action.spellOnly,true);
+    assert.equal(events.find(e=>e.type==="field-transit-plan").spellOnly,true);
+    assert.equal(m.returnPoint.spellOnly,undefined);
+    d.sent(action);
+    m.elapsed+=6000;
+    d.arrival(pose.objCellId);
+    if (mode==="physical") m.returnPoint.at=c.now;
+    if (mode==="repeat" || mode==="wrong") m.magicReturnAt=c.now;
+    d.observe(mode==="wrong"?{...pose,x:100}:pose,[],[]);
+    assert.equal(d.active,mode==="repeat",mode);
+    if (d.active) assert.equal(m.dungeons.open.phase,"approach");
+  }
   const threat={...far,kind:"creature",guid:123};
   for(const mode of ["unverified","threat","cooldown","stale","away","signal","weak","home"]) {
     const {c,m,d,field,events}=make();
@@ -2593,7 +2627,7 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
       m.returnPoint.at=c.now-8000000;
       m.magicLink={...pose,wcid:509,at:c.now-(mode==="new-link"?30000:8500000)};
       if (mode==="wrong-stone") m.magicLink.x+=30;
-      if (mode!=="old-home") m.magicReturnAt=c.now-(mode==="old-cast"?7200001:500000);
+      if (mode!=="old-home") m.magicReturnAt=c.now-(mode==="old-cast"?8000001:500000);
       c.research.itemMagic.travel.recall=1635;
       c.magic.recall=true;
       c.magic.mana=mode==="dry"?49:70;
