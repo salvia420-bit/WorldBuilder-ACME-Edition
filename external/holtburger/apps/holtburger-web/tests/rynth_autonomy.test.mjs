@@ -324,6 +324,25 @@ test("a field diversion can reverse the last climb when the remaining descents l
   assert.equal(pick(true),down);
 });
 
+test("a scout rounding the withdrawal point also avoids the actual group while it is recent",()=>{
+  const from={objCellId:0x9eb40039,x:30,y:85,z:0};
+  const forward={...from,y:133,kind:"scout",distance:48},back={...forward,y:37};
+  const m={elapsed:1000,roaming:{},withdrawalOrigin:{pose:{...from,x:90},until:301000}};
+  const pick=(first=forward,choices=[first,back])=>roamOptions(choices,m,from)[0];
+  assert.equal(pick(),forward);
+  m.withdrawalOrigin.threat={...from,x:90,y:128};
+  assert.equal(pick().y,back.y);
+  assert.equal(pick().diverted,"withdrawal");
+  assert.equal(pick(forward,[forward]),forward);
+  for (const goal of [{...forward,journey:"A"},{...forward,kind:"shop"},
+      {...forward,kind:"hunt",guid:8},{...forward,quest:true}]) assert.equal(pick(goal),goal);
+  m.assignment={};
+  assert.equal(pick(),forward);
+  delete m.assignment;
+  m.elapsed=301000;
+  assert.equal(pick(),forward);
+});
+
 test("scouting avoids higher-level groups on the segment, even across an outdoor cell boundary", () => {
   const c={now:52000,memory:{seen:{}},stats:{level:28},research:{creatureLevels:{217:50,5:30}}};
   const from={objCellId:0x9eb40039,x:184,y:23};
@@ -2954,6 +2973,8 @@ test("a detour approaching three much stronger wasps can turn before the first h
     if(mode==="turn") {
       assert.ok(events.at(-1).preContact);
       assert.equal(events.at(-1).pursuer,50);
+      const {objCellId,x,y,z}=group[0];
+      assert.deepEqual(m.withdrawalOrigin.threat,{objCellId,x,y,z});
       assert.ok(w.clearing());
       assert.equal(w.observe({...pose,x:pose.x+49},hp,true,false,[]),false);
     }

@@ -649,6 +649,9 @@ function fieldLegs(options, m, pose, diverting) {
   if (!pose?.objCellId || isEnvCellId(pose.objCellId) || !m.roaming) return options;
   const here = point(pose), cleared = m.roaming.cleared;
   const danger = m.withdrawalOrigin?.until > m.elapsed && point(m.withdrawalOrigin.pose);
+  // Before contact, the pilot may have turned 48 m short of the
+  // attackers. Don't curve straight back into them on the next scout.
+  const threat = danger && m.withdrawalOrigin.threat && !m.assignment && point(m.withdrawalOrigin.threat);
   // A pair of individually successful scout legs can walk the same
   // ground in reverse every seven seconds. Don't wait for the larger
   // loop detector to fire when there is an unvisited heading.
@@ -660,6 +663,7 @@ function fieldLegs(options, m, pose, diverting) {
   const reason = g => {
     if (!field(g) || g.guid || g.distance <= 12 || !g.objCellId || isEnvCellId(g.objCellId)) return;
     if (danger) {
+      if (threat && !g.journey && scout(g) && crosses(here,point(g),threat,96)) return "withdrawal";
       // A retrace follows actual corners, not a straight line to the
       // last reward. Spare a safe route passing around a danger zone.
       if (g.kind === "retrace" && g.trail?.length) {

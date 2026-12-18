@@ -670,7 +670,7 @@ function pursuit(c,pose,live,continuingLevel) {
         goal.quest || goal.search || goal.nest || goal.investigation) ||
       live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) return;
   const threats=new Set();
-  let high=0,closing=false;
+  let high=0,closest=Infinity,threat,closing=false;
   for (const p of live) {
     if (!(p.kind==="creature" && p.guid && (p.objCellId&65535)>=1 && (p.objCellId&65535)<=64 &&
         levels[p.wcid]>Math.max(stats.level+3,1.2*stats.level))) continue;
@@ -684,13 +684,17 @@ function pursuit(c,pose,live,continuingLevel) {
       if (Math.hypot(near,p.z-pose.z)<gap-3) closing=true;
     }
     threats.add(p.guid);
-    high=Math.max(high,levels[p.wcid]);
+    if (levels[p.wcid]>high || levels[p.wcid]===high && gap<closest) {
+      high=levels[p.wcid];
+      closest=gap;
+      threat={objCellId:p.objCellId,x:p.x,y:p.y,z:p.z};
+    }
   }
   // A pair of level 50s made Field turn back at the first 48 m
   // boundary as soon as only one remained in range. Keep clearing
   // that tier while attacked, within the existing time and distance.
   if (attacked ? (continuingLevel && high>=continuingLevel) || high>=1.5*stats.level || threats.size>=2
-      : closing && threats.size>=3) return {level:high,count:threats.size};
+      : closing && threats.size>=3) return {level:high,count:threats.size,threat};
 }
 
 // At low health a succession of new locks can keep a retreat from ever
@@ -740,9 +744,10 @@ export function fieldWithdrawal(c) {
     // available across that heal, without cutting off the current lock.
     const hunt=m.prospects?.open;
     if (field && !active && c.now>=pursuitAfter) {
-      const level=pursuit(c,pose,live)?.level;
-      if (level) {
-        breakAway={pose:{...pose},at:c.now,pursuer:level,preContact:bot.combat.underAttack?.()===false};
+      const group=pursuit(c,pose,live);
+      if (group) {
+        breakAway={pose:{...pose},at:c.now,pursuer:group.level,threat:group.threat,
+          preContact:bot.combat.underAttack?.()===false};
         pursuitAfter=c.now+30000;
       }
     }
@@ -894,7 +899,7 @@ export function fieldWithdrawal(c) {
       // Count the return delay from recovery, even across a reconnect.
       if (retreat) m.withdrawalOrigin = { pose: { ...pose }, peerAt:breakAway?.at,
         ...(breakAway?.caster && {caster:breakAway.caster}),
-        ...(breakAway?.pursuer && {pursuer:breakAway.pursuer}),
+        ...(breakAway?.pursuer && {pursuer:breakAway.pursuer,threat:breakAway.threat}),
         ...(breakAway?.crowd && {crowd:true}),
         ...(breakAway?.pair && {pair:true}) };
       else if (!field) delete m.withdrawalOrigin;
