@@ -91,6 +91,28 @@ function drainingPack(c,pose,foes) {
   return known.every(level=>level>0) && known.filter(level=>level<.8*c.stats.level).length>known.length/2;
 }
 
+// A Goldenback stood just outside the scout scan while the same spot
+// blocked three exits. Permit a short defence against the identified
+// attacker in reach. An ordinary patrol never gains extra pull range.
+export function blockedPeer(c,pose,live) {
+  const {memory:m,bot,now,stats,goal}=c;
+  if (!pose?.objCellId || !blockedScoutHere(m,pose) || isEnvCellId(pose.objCellId) ||
+      !m.quests.earlyExit || m.assignment || m.pending || m.withdrawing || m.danger?.until>now ||
+      m.prospects?.open || m.dungeons?.open || m.research?.pair || m.recoveringSince!=null ||
+      m.fatigue && !m.fatigue.supplier || goal && (goal.kind!=="scout" || goal.quest ||
+        goal.investigation || goal.nest || goal.search) || c.urgentHeal || c.killPending ||
+      bot.combat.locked || bot.combat.underAttack?.()!==true || m.armor?.bare!==0) return;
+  const hp=stats.vitals[1];
+  if (!(stats.level>=10 && hp.current>=.8*hp.max && staminaFraction(stats)>=.25 &&
+      c.kitUses>=12 && bot.host.TryGetBurden?.()<=100)) return;
+  const foes=fieldFoes(bot.host,pose,live);
+  if (foes.length!==1) return;
+  const [p]=foes,level=c.research?.creatureLevels?.[p.wcid];
+  if (p.name && level>=.8*stats.level && level<=Math.min(1.2*stats.level,stats.level+2) &&
+      Math.abs(p.z-pose.z)<=2 && distance(pose,p)<=8 && bot.combat.recentAttacker?.(p.name)===true)
+    return p;
+}
+
 // A lone ranged attacker can drain stamina while staying just outside
 // the four metre recovery scan. Check the live group before and again
 // after releasing a motionless retreat, with no general range increase.
@@ -231,7 +253,7 @@ export function fieldRelease(c) {
     const opening=kernel.action==="Loot" && loot?.state==="OPEN" && loot.corpse &&
       m.fatigue && !m.fatigue.dungeon && !m.fatigue.supplier;
     const retreating=kernel.action==="Unwedge" && unwedge?.state==="RETREAT";
-    const lone=eligible && retreating && m.fatigue && fatigueAttacker(c,pose,live);
+    const lone=eligible && retreating && (blockedPeer(c,pose,live) || m.fatigue && fatigueAttacker(c,pose,live));
     const backing=retreating && (!m.fatigue || lone);
     const trip=watchJourney && backing && m.prospects?.open;
     const approaching=trip?.challenge && !trip.short && !trip.trial && trip.arrived==null &&

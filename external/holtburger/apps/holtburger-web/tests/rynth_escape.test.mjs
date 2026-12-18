@@ -6,7 +6,7 @@ import { drive } from "../rynth/cybernetic/drive.js";
 import { transactions } from "../rynth/cybernetic/actions.js";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { protectSupplyRoom } from "../rynth/cybernetic/resupply.js";
-import { blockedEscape, fatigueAttacker, fieldFatigue, fieldRelease, fieldWithdrawal, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
+import { blockedEscape, blockedPeer, fatigueAttacker, fieldFatigue, fieldRelease, fieldWithdrawal, interiorReserve, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { blockedScout, turnScout, recoveryContact } from "../rynth/cybernetic/roaming.js";
 import { RynthLootLoop } from "../rynth/loot_loop.js";
 import { RynthCombatLoop } from "../rynth/combat_loop.js";
@@ -1190,6 +1190,43 @@ test("two close swings and measured stamina loss release a stationary scout even
     assert.deepEqual(events,stopped?[{type:"field-release",state:"RETREAT",damage:0,hp:73,
       elapsedMs:12000,wcid:1759,contactMs:12000,staminaLoss:4}]:[],mode);
   }
+});
+
+test("a stationary supply walk can defend against one verified peer just beyond the scout scan",()=>{
+  const {c,m,bot,host,unwedge}=setup("Unwedge");
+  c.stats.level=28;
+  const st=c.stats.vitals[3];
+  st.current=65;st.max=201;
+  c.research.creatureLevels={235:30,7978:50};
+  const foe={...pose,kind:"creature",guid:12,wcid:235,name:"Goldenback Tusker",x:pose.x+6.4,z:pose.z+1};
+  bot.combat.underAttack=()=>true;
+  bot.combat.recentAttacker=name=>name===foe.name;
+  host.TryGetBurden=()=>88;
+  c.kitUses=220;
+  m.armor={bare:0};
+  const ask=(live=[foe])=>blockedPeer(c,pose,live);
+  assert.equal(ask(),undefined);
+  blockedScout(m,pose,goal,"blocked");
+  assert.equal(ask(),foe);
+  m.fatigue={start:0,before:65,supplier:"shop:20213:test"};
+  assert.equal(ask(),foe);
+  for(const change of [{wcid:7978},{wcid:9},{name:"Other"},{x:pose.x+9},{z:pose.z+2.5}])
+    assert.equal(ask([{...foe,...change}]),undefined);
+  assert.equal(ask([foe,{...foe,guid:55}]),undefined);
+  assert.equal(ask([foe,{...pose,kind:"portal"}]),undefined);
+  for(const [obj,k,v] of [[m,"assignment",{}],[m,"prospects",{open:{}}],[m,"armor",{bare:2}],
+      [st,"current",15],[c,"urgentHeal",true],[c,"kitUses",5],[host,"TryGetBurden",()=>101],
+      [bot.combat,"underAttack",()=>false],[m,"fatigue",{early:true}],[m,"elapsed",50000]]) {
+    const old=obj[k];obj[k]=v;assert.equal(ask(),undefined,k);obj[k]=old;
+  }
+  const release=fieldRelease(c);
+  let defence;
+  for (let i=0;i<=4;i++) {
+    m.elapsed=i*3000;st.current=65-i;
+    defence=release(pose,true,[foe]);
+  }
+  assert.equal(defence?.guid,foe.guid);
+  assert.equal(unwedge.state,"MONITOR");
 });
 
 test("a lone wasp draining a stuck recovery walk permits a short defensive scan before exhaustion",()=>{

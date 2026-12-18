@@ -42,7 +42,7 @@ import { abandonOnWithdrawal, blockedScout, clearingDanger, fieldRange, fieldStr
 import { fieldRoutes } from "./terrain.js";
 import { fieldStudy, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, passingThrough, passLowerTarget, travelRange, assignedQuarry, sharedQuarry } from "./prospect.js";
 import { origin, prioritize } from "./learning.js";
-import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller, interiorReserve, blockedEscape, fatigueAttacker } from "./recovery.js";
+import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller, interiorReserve, blockedEscape, fatigueAttacker, blockedPeer } from "./recovery.js";
 
 function nearby(h) {
   const rows = [];
@@ -422,6 +422,9 @@ export function drive(c) {
         (lootWindow > c.now && !bot.loot?.deferNewCorpses)) return 0;
     if (localScan?.until > c.now && !m.pending && !withdrawing && !conserving && !c.urgentHeal)
       return Math.min(normal,12);
+    if (study && !trip && !lab?.onMission && !dungeon?.active && !withdrawing && !combat.locked &&
+        m.roaming?.barriers?.at(-1)?.until>c.now && combat.underAttack?.()===true &&
+        blockedPeer(c,h.snap.pose,nearby(h))) return Math.min(normal,8);
     if (defence?.until>c.now && conserving && !withdrawing && !combat.locked && !c.urgentHeal &&
         fatigueAttacker(c,h.snap.pose,nearby(h))?.guid===defence.guid) return Math.min(normal,6);
     if (m.exploreUntil > c.now) return 0;
