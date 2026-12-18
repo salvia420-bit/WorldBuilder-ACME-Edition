@@ -2055,6 +2055,37 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
     return {c,m,d,field,source,other,events};
   }
+  // Six out of six peers can still be a very poor current hunt.
+  // With no fights left in the sample the same safe route remains valid.
+  for (const mode of ["gap","empty","few","recent","active","local","young","heavy","danger","cooldown",
+      "unknown","low","noHome","noKits","unrecovered","noLive"]) {
+    const {c,m,d,events,other,source}=make(true);
+    m.dungeons.fieldSince=c.now-(mode==="young"?599999:650000);
+    c.bot.combat.underAttack=()=>false;
+    c.pack=()=>({kits:1,kitUses:mode==="noKits"?7:10,burdenPercent:mode==="heavy"?101:95});
+    m.prospects.recent.length=0;
+    const count=mode==="empty"?0:mode==="few"?2:6;
+    for (let i=count-1;i>=0;i--)
+      evidence(m.prospects,"combat-yield",{wcid:44,gain:1200,pose:outside,
+        at:c.now-i*2000-(mode==="recent"?89000:mode==="active" || mode==="few"?150000:240000)});
+    if (mode==="danger") source.grounds.push(threat);
+    if (mode==="cooldown") m.dungeons.sites[other.lb]={until:c.now+5000};
+    if (mode==="unknown") c.research.creatureLevels=undefined;
+    if (mode==="low") other.n=other.population[0].n=7;
+    if (mode==="noHome") delete m.returnPoint;
+    if (mode==="unrecovered") c.health.pressure=.6;
+    const near={...pose,kind:"creature",wcid:44,x:15};
+    d.consider(pose,[],mode==="noLive"?undefined:mode==="local"?[near]:[]);
+    const trip=events.find(e=>e.type==="field-transit-plan");
+    const go=["gap","empty","few"].includes(mode);
+    assert.equal(trip?.dungeon,go?other.lb:undefined,mode);
+    if (go) {
+      assert.equal(trip.sparse.near,count);
+      assert.ok(trip.sparse.gap>=90000);
+      assert.equal(m.dungeons.open.phase,"approach");
+      assert.ok(!m.dungeons.open.entry);
+    }
+  }
   for(const change of [
     ({source})=>source.grounds.push(threat),
     ({other})=>other.entrances.push(entry),

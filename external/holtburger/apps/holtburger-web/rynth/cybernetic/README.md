@@ -194,6 +194,17 @@ the top when a linked quest supports it. The mean must be at most 85%
 of player level. This requires spare charges, high reserves and no
 conflicting level evidence. All hard restrictions still apply.
 
+After ten played minutes outside, a long gap between near-level awards
+can prompt a Town Network trip even when the previous hunt had a good
+level mix. The trigger is four minutes without a peer award, or fewer
+than three in ten minutes with none in the last 90 seconds. A live peer
+within 96 m takes priority. The extra search requires at most 100%
+burden, eight kit charges and a safe route to a dungeon with at least
+eight residents, 80% of them near level. It uses the existing admission,
+recovery and approach checks. The `sparse` field on `dungeon-review` and
+`field-transit-plan` records the count and gap in milliseconds. A fresh
+check from the actual landing is required before the approach.
+
 The journal retains the level and maximum Health and Stamina on entry.
 For a dangerous past trip the controller can discount a negative score
 after three more levels and at least 15% growth in all three measures.

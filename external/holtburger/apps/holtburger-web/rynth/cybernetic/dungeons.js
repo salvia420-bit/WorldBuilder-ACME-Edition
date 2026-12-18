@@ -4,6 +4,7 @@
 import { isEnvCellId, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { distance } from "./trail.js";
 import { routeExposure } from "./landscape.js";
+import { nearLevel } from "./route_graph.js";
 import { selectRoute } from "./route_policy.js";
 import { focusSellers, localAlternative, localPreparation, paidStall, pawnBuyers } from "./resupply.js";
 import { healer, retrySupplier, tradeRoom, paidOffers, repeatedLoad } from "./economy.js";
@@ -315,6 +316,22 @@ export function trophyTown(c,pose,t,live,admits,afterRest=false) {
       metres:distance(town.landing,t.npc),reserveUses:0,score:3}};
 }
 
+// The level mix can stay excellent for a long time after the last fight.
+// Measure actual awards per ten minutes outside, including the walk.
+// Zero awards can motivate a search, never a claim about the destination.
+function sparseHunt(c,pose,live) {
+  const {memory:m,research,stats,now}=c;
+  const since=m.dungeons?.fieldSince ?? m.metrics?.exitMs;
+  const levels=research.creatureLevels, recent=m.prospects?.recent;
+  if (!(now-since>=600000 && stats.level>=10 && recent && levels && Array.isArray(live)) ||
+      live.some(p=>p.kind==="creature" && nearLevel(stats.level,levels[p.wcid]) && distance(pose,p)<=96))
+    return;
+  const peers=recent.filter(r=>r.gain>0 && r.at<=now && now-r.at<600000 &&
+    nearLevel(stats.level,levels[r.wcid]));
+  const gap=now-Math.max(now-600000,...peers.map(p=>p.at));
+  if (gap>=240000 || peers.length<3 && gap>=90000) return {near:peers.length,gap};
+}
+
 // An observed outdoor exit can put another dungeon within walking
 // distance. Keep this a one-hop search. Evaluating the final leg with
 // only local sites also applies the normal admission and risk checks
@@ -380,7 +397,7 @@ function suppliedTown(c,pose,live) {
 function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
   const {memory:m,research,now}=c;
   const network=research.dungeons.network;
-  if (!network || m.dungeons?.networkAfter>now && !onward || !review?.low ||
+  if (!network || m.dungeons?.networkAfter>now && !onward || !(review?.low || review?.sparse) ||
       !(m.returnPoint?.objCellId && outside(m.returnPoint))) return;
   const gates=network.gates.filter(p=>admits(p,"approach"));
   if (!gates.length) return;
@@ -404,7 +421,11 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
         m.dungeons?.townUntil?.[town.gate.wcid]>now || !admits(town.gate,"hub")) continue;
     const linked=!onward && clearForRecall(c,pose,live) && portalRecall(c,pose,town.gate);
     if (approach>720 && !linked) continue;
-    let plan=connectionPlan(c,town.landing,review,town.grounds,town,!!onward);
+    let plan=connectionPlan(c,town.landing,review,town.grounds,town,!!onward || !!review.sparse);
+    if (review.sparse) {
+      if (!plan?.dungeon || plan.nearShare<.8 || plan.samples<8 || plan.exposure?.penalty) continue;
+      plan.sparse=review.sparse;
+    }
     if (onward) {
       if (!plan?.dungeon || !(plan.nearShare>=.8 && plan.samples>=8)) continue;
       plan.afterSupply=onward.name;
@@ -803,17 +824,20 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   }
   const onward=!inHub && !group && !afterRest && history?.transferAfter>c.now && pack?.kits>=2 && pack.kitUses>=20 &&
     suppliedTown(c,pose,live);
-  const sample = (viaHub || research.dungeons.network) && !inHub && c.bot?.host?.RecallToLifestone &&
+  const readyToTravel = (viaHub || research.dungeons.network) && !inHub && c.bot?.host?.RecallToLifestone &&
     hp.current >= .9*hp.max && (afterRest || stamina>=.65) && stress<=.4 &&
     (!health?.vitae || research.dungeons.network && recoveryCapacity(c)) &&
     health?.deficit<=3 && pack?.kitUses>=(research.dungeons.network ? 5 : 6) && pack.burdenPercent<150 &&
     (onward || !(history?.transferAfter>c.now)) && !(m.prospects?.challengeAfter>c.now) &&
-    !(m.cooldown.recall>c.now) && encounterReview(c);
+    !(m.cooldown.recall>c.now);
+  const sample=readyToTravel && encounterReview(c);
+  const sparse=readyToTravel && !group && !onward && research.dungeons.network && !health?.vitae &&
+    pack.burdenPercent<=100 && pack.kitUses>=8 && sparseHunt(c,pose,live);
   // A forecast is used only to decide whether to rest. Do not mutate
   // the live vitals or record a destination before the next review.
   const st=stats.vitals[3];
   const restedHp=afterRest ? preparationHealth(c) : hp.current;
-  const traveller=sample?.low && afterRest ? {...c,stats:{...stats,vitals:{...stats.vitals,
+  const traveller=(sample?.low || sparse) && afterRest ? {...c,stats:{...stats,vitals:{...stats.vitals,
     3:{...st,current:Math.ceil(.8*st.max)}}}} : c;
   const reject = why => { excluded[why] = (excluded[why] || 0) + 1; };
   for (const s of sites) {
@@ -986,7 +1010,10 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   // A good dungeon or a local group avoids the extra leg. Only spend
   // a transfer on a verified gap in the local level distribution.
   let transfer,localPeer;
-  if (!group && sample?.low && m.prospects?.places && !options.some(p=>p.nearShare>=.5)) {
+  const nearby=options.some(p=>p.nearShare>=.5);
+  if (sparse && !nearby)
+    transfer=townChoice(traveller,pose,{sparse},admits,live,afterRest,()=>true);
+  if (!transfer && !group && sample?.low && m.prospects?.places && !nearby) {
     const local=challengePlan(traveller,pose,sample);
     if (local?.target>=level*.8) localPeer=local;
     // A single distant sighting among many low encounters shouldn't
@@ -1065,7 +1092,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   }
   if (!transfer && empty && !inHub && !afterRest && !localPeer && !options.some(p=>p.nearShare>=.5))
     transfer=supplyTown(c,pose,live,admits);
-  return { options, excluded, ceiling, viaHub: !!viaHub, transfer:transfer||undefined,
+  return { options, excluded, ceiling, viaHub: !!viaHub, transfer:transfer||undefined, sparse:sparse || undefined,
     localPeer:localPeer?.target,localMetres:localPeer?.metres };
 }
 
@@ -1387,7 +1414,7 @@ export function dungeonStudy(c,field) {
     const age = c.now - (state.after || m.metrics.exitMs || 0);
     const hurdle = .85 + Math.min(.3, baseline / 20000) - Math.min(.5, age / 1800000)
       - (gap > 60000 || m.roaming?.avoidUntil > c.now ? .25 : 0);
-    const low = assessment.hold === "stamina" || !!assessment.excluded?.reserve ||
+    const low = assessment.hold === "stamina" || !!assessment.excluded?.reserve || !!assessment.sparse ||
       !!field && staminaFraction(c.stats)<.8 && c.pack()?.kitUses>=5 && !!encounterReview(c)?.low;
     let forecast;
     const rested = () => forecast ??= assessSites(c,pose,items,false,true,live);
@@ -1441,6 +1468,7 @@ export function dungeonStudy(c,field) {
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
         prepMs:run.prepMs,dungeon:run.outdoor.dungeon,destination:run.outdoor.destination,
         recovering:run.outdoor.recovering,trial:run.outdoor.trial,replacedSighting:run.outdoor.replacedSighting,
+        sparse:run.outdoor.sparse,
         refs:run.town ? site.refs : [...site.refs,...hub.refs]});
       phase(run.direct ? "linked" : run.home ? "home" : run.town ? "approach":"prepare","selected");
       return true;
