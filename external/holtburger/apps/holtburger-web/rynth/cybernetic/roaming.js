@@ -579,11 +579,23 @@ export function retreatOptions(options, pose, live, m) {
 }
 
 export function observeRoaming(m, pose, ready, emit) {
+  // A visit to a counter doesn't make the street outside unexplored.
+  // Retain only sampled outdoor points, never a departure, barrier or
+  // stuck walk. Death and teleport already clear the trail separately.
+  const street=m.streetPose, recentStreet=m.roaming?.recent;
+  if (isEnvCellId(pose?.objCellId) && m.recoveringSince==null && recentStreet?.length &&
+      street?.objCellId && !isEnvCellId(street.objCellId) && street.at<=m.elapsed &&
+      m.elapsed-street.at<600000 && distance(street,pose)<48) {
+    if (!m.roaming.inside) m.roaming={inside:true,path:[],
+      recent:recentStreet.filter(p=>street.at-p.at>8000)};
+    return;
+  }
   if (!pose?.objCellId || isEnvCellId(pose.objCellId) || m.recoveringSince != null) {
     delete m.roaming;
     return;
   }
   const s = m.roaming ??= { path: [] }, now = m.elapsed, here = point(pose);
+  if (s.inside) delete s.inside;
   // Sampling the same quiet healing stop every five seconds turned a
   // single visit into a departure as soon as the pilot regained HP.
   // Keep earlier headings, but start a fresh walk after this rest.

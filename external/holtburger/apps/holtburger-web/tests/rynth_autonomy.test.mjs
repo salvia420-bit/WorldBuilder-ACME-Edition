@@ -338,6 +338,34 @@ test("ordinary exploration favours fresh ground before declaring a loop, includi
   assert.equal(choose()[0],east);
 });
 
+test("a local shop visit preserves explored streets without importing an indoor path or earlier escape",()=>{
+  for(const mode of ["shop","far","old","death","missing","portal"]) {
+    const from={...pose,x:64,y:64}, east={...from,x:112,kind:"scout",score:90,distance:48};
+    const north={...from,y:112,kind:"scout",score:85,distance:48};
+    const m={elapsed:10000};
+    const tick=p=>observeRoaming(m,p,true,()=>assert.fail("unexpected departure"));
+    tick(east);
+    m.elapsed+=5000;tick({...from,x:88});
+    m.elapsed+=5000;tick(from);
+    m.elapsed+=5000;tick(from);
+    if (mode!=="missing") m.streetPose={...from,at:m.elapsed};
+    Object.assign(m.roaming,{barriers:[{}],departing:true,unrouted:{count:4}});
+    if (mode==="death") m.recoveringSince=m.elapsed;
+    const shop={...from,objCellId:0xabcd0101,x:mode==="far"?130:66};
+    m.elapsed+=1000;tick(shop);
+    if (mode==="portal") delete m.roaming;
+    m.elapsed+=mode==="old"?600000:50000;tick(shop);
+    m.recoveringSince=null;
+    m.elapsed+=1000;tick(from);
+    assert.equal(m.roaming.path.length,1);
+    assert.equal(m.roaming.recent.length,mode==="shop"?3:1,mode);
+    for(const key of ["inside","departing","barriers","unrouted"]) assert.equal(m.roaming[key],undefined);
+    const options=roamOptions([east,north],m,from);
+    assert.equal(options[0].y,mode==="shop"?north.y:east.y,mode);
+    assert.equal(options.length,2);
+  }
+});
+
 test("a field diversion can reverse the last climb when the remaining descents lead into a group",()=>{
   const from={objCellId:0x95d3000f,x:47,y:146,z:169};
   const down={...from,x:12,y:176,kind:"scout",distance:48};
