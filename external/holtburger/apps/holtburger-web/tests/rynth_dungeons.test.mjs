@@ -141,6 +141,58 @@ test("a witnessed landing can cancel the exact high tier trial up to the entry g
   }
 });
 
+test("a crowded hunter can use the same ready Facility Hub gem once, then still has to recall",()=>{
+  for (const mode of ["ready","cooling","swapped","busy","other","missed","quiet"]) {
+    const {c,m,bag,cell,area,events}=habitat();
+    const hall={...lobby,objCellId:0x8a020112};
+    const gem={wcid:49563,name:"Facility Hub Portal Gem"};
+    c.research.dungeons.hub={...hub,lb:0x8a02,gem};
+    bag[0]={...gem,guid:789};
+    area.shortcut={...area.shortcut,objCellId:hall.objCellId};
+    c.bot.host.UseObject=()=>true;
+    const d=dungeonStudy(c);
+    assert.ok(d.consider(pose,bag,[]));
+    const run=m.dungeons.open;
+    d.sent(d.order(pose,bag,true,[]));
+    m.elapsed+=6000;
+    d.arrival(hall.objCellId);
+    d.observe(hall,bag,[]);
+    m.elapsed+=mode==="cooling"?30000:61000;
+    d.arrival(cell.objCellId);
+    const graph=new Map([[cell.objCellId,{pos:cell,neighbors:[],doors:[]}]]);
+    const pack=[1,2,3,4].map(guid=>({...cell,kind:"creature",wcid:22519,guid,x:cell.x+guid}));
+    d.observe(cell,bag,pack,graph,new Set());
+    assert.equal(run.reason,"crowded");
+    if(mode==="swapped") bag[0].guid++;
+    if(mode==="busy") m.cooldown["hub-gem"]=m.elapsed+100;
+    if(mode==="other") delete run.hubAt;
+    if(mode==="quiet") run.reason="sampled";
+    const back=d.order(cell,bag,true,pack);
+    if (!["ready","missed"].includes(mode)) {
+      assert.equal(back.kind,"recall",mode);
+      continue;
+    }
+    assert.equal(back.kind,"travel");
+    assert.equal(back.guid,789);
+    assert.equal(back.returnTrip,area.lb);
+    d.sent(back);
+    m.elapsed+=6000;
+    const stop=mode==="ready"?hall:cell;
+    if (mode==="ready") d.arrival(hall.objCellId);
+    d.observe(stop,bag,[]);
+    assert.equal(!!run.sheltered,mode==="ready");
+    assert.equal(run.phase,"return");
+    assert.equal(events.some(e=>e.type==="dungeon-result"),false);
+    const recall=d.order(stop,bag,true,[]);
+    assert.equal(recall.kind,"recall");
+    d.sent(recall);
+    m.elapsed+=15000;
+    d.arrival(pose.objCellId);
+    d.observe(pose,bag,[]);
+    assert.equal(events.find(e=>e.type==="dungeon-result")?.returnMs,21000);
+  }
+});
+
 test("the first higher-level Tusker visit counts real combat, recall and group risk",()=>{
   for (const mode of ["paid","crowd","limited","hold","drop","bottle","loss","swap","slow","wrong","expired"]) {
     const {d,c,m,bag,stock,cell,area,events}=habitat();

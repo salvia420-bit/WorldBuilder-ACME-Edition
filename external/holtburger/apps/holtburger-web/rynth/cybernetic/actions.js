@@ -279,6 +279,7 @@ export function transactions(c) {
     const wait = p.spell && p.refused ? 1500 :
       p.kind === "portal" && p.refused && !p.arrived ? 2000 : p.kind === "door" ? 3000 :
       p.kind === "talk" && p.broker ? 30000 :
+      p.kind==="travel" && p.returnTrip && !p.destination ? 8500 :
       (p.kind === "portal" || p.kind === "recall" || p.kind === "travel" || p.quest === "earlyExit") ? 20000 : 8000;
     // Holtburg published the destination one snapshot before the XP grant.
     // Hold the next order until it settles. A missing reward must not cause

@@ -16,7 +16,7 @@ import { portalApproach, roomGoals, roomPressure } from "./rooms.js";
 import { dungeonRecovery, fasterStaminaRest } from "./recovery.js";
 import { gateContact, portalRefusal } from "./access.js";
 import { random } from "./memory.js";
-import { passage,portalRecall,recordHunt,sameLanding } from "./recall_magic.js";
+import { linkedRecall,passage,portalRecall,recordHunt,sameLanding } from "./recall_magic.js";
 import { delivery, finishTrophyFight, provenReturn, trophyChoices, trophyFor } from "./trophies.js";
 import { dueBonus } from "./broker.js";
 import { testResult, trialWeapon, tuskerTrial } from "./tusker.js";
@@ -1406,7 +1406,7 @@ export function dungeonStudy(c,field) {
       minHp: run.minHp, minStamina: run.minStamina, staminaPerKill: prior.staminaPerKill,
       returnMs: run.exit != null ? c.now - run.exit : undefined, exitHp: run.exitHp,
       landingHp:run.returned ? hp.current : undefined, recallLoss, returnFloor:run.returnFloor,
-      surfaceExit:run.surface?.wcid, surfaceArrival:run.surfaceArrival,
+      surfaceExit:run.surface?.wcid, surfaceArrival:run.surfaceArrival,sheltered:run.sheltered,
       closeCall, controlled, contact:run.contact,
       refusal:run.refusal?.reason, gateAfter:run.gateAfter,
       hubAfter: run.blockedHub ? state.hubAfter : undefined, pathMisses:prior.pathMisses,
@@ -1833,6 +1833,10 @@ export function dungeonStudy(c,field) {
         run.returned = !!landed && !!run.attempts;
         return finish(run.reason);
       }
+      if (run.shelterAt!=null && !run.sheltered && block===hub?.lb && landed) {
+        run.sheltered=true;
+        emit("dungeon-shelter",{lb:run.lb,hp:hp.current,elapsedMs:c.now-run.shelterAt});
+      }
       if (duration > 60000 || (run.escape && run.attempts)) return finish("recall-failed");
       if (duration >= 10000 && c.now - (run.waitAt ?? run.at) >= 10000) {
         run.waitAt = c.now;
@@ -1867,6 +1871,7 @@ export function dungeonStudy(c,field) {
       run.cells = {};
       phase("inside","arrival");
     } else if (!run.town && indoor && block === hub?.lb && run.phase !== "hub" && run.shortcut && landed) {
+      if (run.phase==="transit" && run.gemGuid) run.hubAt=c.now;
       phase("hub","arrival");
     } else if (["hub","transit","linked"].includes(run.phase) &&
         nearEntrance(pose,site.entrances) && landed) {
@@ -2210,12 +2215,32 @@ export function dungeonStudy(c,field) {
       return { kind: "travel", key: "hub-gem", guid: gem.guid, wcid: gem.wcid, from: pose, expected: hub.lb };
     }
     if (run.phase === "return" && bot.host.RecallToLifestone && !(run.recallAfter > c.now) &&
-        !(run.escape && run.attempts))
-      return { kind: "recall", key: "recall", from: pose, returnTrip:run.lb };
+        !(run.escape && run.attempts)) {
+      const back={kind:"recall",key:"recall",from:pose,returnTrip:run.lb};
+      // Four Tusker Liberators killed a full-health hunter during
+      // the 15 s animation. Without a usable spell, make one short
+      // crossing with the very gem that got us here. Its shared
+      // cooldown is 30 s. Still require the ordinary trip home.
+      if (run.reason==="crowded" && run.entry!=null && !run.attempts && run.shelterAt==null &&
+          run.hubAt>=run.start && c.now-run.hubAt>=31000 && hub?.lb===0x8a02 &&
+          hub.gem?.wcid===49563 && c.stats.level>=hub.min && bot.host.UseObject &&
+          pose?.objCellId>>>16===run.lb && isEnvCellId(pose.objCellId) &&
+          !(m.cooldown["hub-gem"]>c.now) && !linkedRecall(c,pose,back,live)) {
+        const gem=gemIn(items,hub);
+        if (gem && gem.guid===run.gemGuid)
+          return {kind:"travel",key:"hub-gem",guid:gem.guid,wcid:gem.wcid,from:pose,
+            expected:hub.lb,returnTrip:run.lb};
+      }
+      return back;
+    }
   }
   function sent(p) {
     if (p.kind==="portal-recall") { run.castAt=c.now; return; }
-    if (p.kind === "travel") phase("transit","gem");
+    if (p.kind === "travel") {
+      if (p.returnTrip) { run.shelterAt=c.now; return; }
+      run.gemGuid=p.guid;
+      phase("transit","gem");
+    }
     if (p.kind==="recall" && run.phase==="home") { run.homeSent=c.now; return; }
     if (p.kind === "recall") {
       run.attempts = (run.attempts || 0) + 1;
