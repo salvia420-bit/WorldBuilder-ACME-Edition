@@ -518,12 +518,17 @@ def watch(home,names,creatures,key,deadline,*,origin,allow_replay=True):
                 emit(status="checkpoint",end=utc(due),pilots=reviews["expected"],
                      verified=reviews["reviewed"],onTime=reviews["onTimeReceipts"],
                      usd=reviews["newConfirmedUsd"])
-                if "Service unavailable" in reviews["warnings"] and now-due<240000 and not any(
-                        row["status"]=="unresolved" for row in reviews["campaigns"].values()):
+                incomplete="Service unavailable" in reviews.get("warnings",[]) and all(
+                    row["status"] in ("blocked","missing","reviewed") for row in reviews["campaigns"].values())
+                if incomplete and now-due<240000:
                     checkpoint_backoff=clock_ms()+30000
                     ready=max(ready,checkpoint_backoff)
                     continue
-                if any(row["status"] in ("unresolved","blocked","invalid-receipt")
+                if incomplete:
+                    # Preserve the missing coverage and resume at the
+                    # next window. Never spend an accumulated allowance.
+                    emit(status="checkpoint-unavailable",end=utc(due))
+                elif any(row["status"] in ("unresolved","blocked","invalid-receipt")
                        for row in reviews["campaigns"].values()):
                     raise jev.ReviewError("Checkpoint blocked. Inspect the ledger before continuing")
                 due+=period

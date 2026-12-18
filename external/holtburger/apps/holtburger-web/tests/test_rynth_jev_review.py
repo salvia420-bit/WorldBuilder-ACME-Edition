@@ -25,6 +25,16 @@ def receipt():
 
 
 class JevReviewTest(unittest.TestCase):
+    def test_offline_price_checked_before_any_temporary_pause(self):
+        info=catalogue()
+        info["endpoints"][0]["status"]=-5
+        with self.assertRaises(j.ServiceUnavailable):
+            j.check_discount(info)
+        info["endpoints"][0]["pricing"]["discount"]=0
+        with self.assertRaises(j.ReviewError) as blocked:
+            j.check_discount(info)
+        self.assertNotIsInstance(blocked.exception,j.ServiceUnavailable)
+
     def test_discount_provider_and_ancillary_fees(self):
         j.check_discount(catalogue())
         for changes in ({"discount": .49}, {"completion": "0.001"}, {"request": "0.01"},

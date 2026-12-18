@@ -193,6 +193,11 @@ def check_discount(info):
                 or any(Decimal(str(v))!=0 for k,v in p.items() if k not in ("discount","prompt","completion"))):
             raise ReviewError("Discounted Jev rate not verified")
     if not any(p.get("tag")=="typesafe/zdr" and p.get("status")==0 for p in endpoints):
+        # The discounted endpoint can be listed but temporarily offline.
+        # No paid request has been reserved or sent at this point.
+        if any(p.get("tag")=="typesafe/zdr" and type(p.get("status")) is int and
+               p["status"]<0 for p in endpoints):
+            raise ServiceUnavailable("Discounted Jev endpoint unavailable")
         raise ReviewError("No active zero-retention endpoint")
 
 

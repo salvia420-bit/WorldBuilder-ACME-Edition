@@ -211,6 +211,33 @@ class LiveStudyTest(unittest.TestCase):
         with self.assertRaises(jev.ReviewError):
             jev.payload({"data":"x"*112000},field.QUESTIONS)
 
+    def test_outage_counts_a_missed_window_without_skipping_a_reserved_charge(self):
+        self.pilot("left")
+        for state in ("blocked","unresolved","invalid-receipt"):
+            clock=[self.now]
+            def wait(seconds):
+                clock[0]+=round(seconds*1000)
+            def results(home,names,end,key):
+                ok=end>self.now+1500000
+                return dict(expected=1,reviewed=int(ok),onTimeReceipts=int(ok),newConfirmedUsd="0",
+                            warnings=[] if ok else ["Service unavailable"],
+                            campaigns={"left":{"status":"reviewed" if ok else state}})
+            with patch.object(field,"clock_ms",side_effect=lambda:clock[0]), patch.object(field.time,"sleep",wait), \
+                 patch.object(field,"active_names",return_value=["left"]),patch.object(field,"emit") as progress, \
+                 patch.object(field.Stream,"candidate",return_value=None), \
+                 patch.object(jev,"checkpoint",side_effect=results) as review:
+                def run():
+                    field.watch(self.home,["left"],{},"offline",self.now+3004000,origin=None)
+                if state=="blocked":
+                    run()
+                    self.assertEqual(review.call_args.args[2],self.now+3000000)
+                    self.assertEqual(sum(c.kwargs.get("status")=="checkpoint-unavailable"
+                                         for c in progress.call_args_list),1)
+                else:
+                    with self.assertRaises(jev.ReviewError):
+                        run()
+                    self.assertEqual(review.call_count,1)
+
     def test_finite_loop_completes_due_checkpoint_and_stops(self):
         self.pilot("left")
         clock=[self.now]
