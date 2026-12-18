@@ -243,6 +243,21 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(report["events"]["pathChecks"], 2)
         self.assertEqual(report["movement"]["returnPercent"], 50)
 
+    def test_scout_returns_measure_short_loops_separately_from_journeys_and_recovery(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        def sample(at, x):
+            return (at, "sample", dict(at=at, pose=dict(objCellId=0x80120004, x=x, y=10), hp=50,
+                                        action="Progression", goal="scout::test"))
+        def leg(at, **fields):
+            return (at, "decision", dict(at=at, key="scout::test", kind="scout", **fields))
+        rows = [sample(0, 20), leg(10), sample(5000, 50), sample(29000, 30), sample(34000, 10),
+                leg(35000, journey="a"), sample(40000, 20), leg(41000, retreat=True), sample(45000, 30),
+                leg(46000), (47000, "arrival", dict(at=47000)), sample(48000, 60), sample(52000, 20)]
+        movement = review.summarize(prior, rows, 52000)["movement"]
+        self.assertEqual((movement["scoutM"],movement["scoutRepeatM"]),(20,20))
+        self.assertEqual((movement["journeyM"],movement["journeyRepeatM"]),(10,10))
+        self.assertIsNone(movement["returnPercent"])
+
     def test_indoor_rescues_are_distinct_from_dungeon_entries_and_attempts(self):
         prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
         rows = [(1, "sample", dict(at=1, hp=80, pack={"kitUses": 0})),

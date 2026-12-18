@@ -108,6 +108,8 @@ def summarize(prior, rows, end, levels=None):
     last_wall = pending = near_walk = remembered = None
     clocks, counts, outcomes = Counter(), Counter(), Counter()
     motion = farthest = 0
+    scout = None
+    scouting = Counter()
     max_gap = 0
     locks, exits = [], []
     burst = longest_burst = 0
@@ -134,6 +136,7 @@ def summarize(prior, rows, end, levels=None):
         elif kind in ("session", "arrival", "death", "disconnect"):
             counts[kind] += 1
             session_changed = True
+            scout = None
             pending = near_walk = remembered = None
             track.clear()
             if kind == "session":
@@ -179,6 +182,21 @@ def summarize(prior, rows, end, levels=None):
                 a, b = waypoint(prev), waypoint(e)
                 if a and b and 0 < dt and dist(a, b) <= 20 * dt / 1000 + 5:
                     motion += dist(a, b)
+                    # Pool metres, not ticks. Include short loops long before
+                    # the five-minute area check. A return to a store, a
+                    # retreat or a teleport isn't speculative exploration.
+                    if (scout and prev.get("goal")==scout[0] and prev.get("action")=="Progression"
+                            and prev.get("hp",0)>0 and e.get("hp",0)>0 and 1<=dist(a,b)<=96):
+                        past=[p for t,p in track if 30000<=at-t<=600000]
+                        if past:
+                            length=dist(a,b)
+                            steps=1+int(length//10)
+                            for i in range(steps):
+                                f=(i+.5)/steps
+                                xy=(a[0]+f*(b[0]-a[0]),a[1]+f*(b[1]-a[1]))
+                                scouting[scout[1]+"M"]+=length/steps
+                                if any(dist(xy,p)<=18 for p in past):
+                                    scouting[scout[1]+"RepeatM"]+=length/steps
             point = waypoint(e)
             if point and (e.get("hp") or 0) > 0:
                 # Separate a collision or stale view from a return trip.
@@ -539,6 +557,10 @@ def summarize(prior, rows, end, levels=None):
         elif kind == "hunt-result":
             counts["matched" if e.get("matched") else "unmatched"] += 1
         elif kind == "decision":
+            scout = None
+            if e.get("kind")=="scout" and e.get("key") and not any(e.get(k) for k in
+                ("retreat","conserve","stallApproach","dungeon","trophy","leadsTo","supplier","errand")):
+                scout = (e["key"],"journey" if e.get("journey") else "scout")
             pending = near_walk = remembered = None
             if e.get("restock"):
                 counts["restocksChosen"] += 1
@@ -778,6 +800,7 @@ def summarize(prior, rows, end, levels=None):
         "events": dict(counts),
         "outcomes": dict(outcomes),
         "movement": {"walkedM": round(motion), "zones48m": len(zones),
+                     **{k:round(scouting[k],1) for k in ("scoutM","scoutRepeatM","journeyM","journeyRepeatM")},
                      "longestHoldSec": round(longest_hold / 1000, 1),
                      "returnPercent": (round(100 * counts["pathReturns"] / counts["pathChecks"], 1)
                                        if counts["pathChecks"] else None),
@@ -856,6 +879,7 @@ def encounter_windows(home, names, stops, minutes=25):
             runs[name] = {**report["encounters"], "level":report["level"], "playedSec":seconds,
                           "unplayedSec":round(max(0,interval/1000-seconds),1),
                           **{k:report["pack"].get(k) for k in ("burdenPercent","kits","kitUses","pyreals","free")},
+                          **{k:report["movement"][k] for k in ("scoutM","scoutRepeatM","journeyM","journeyRepeatM")},
                           "magic":report["magic"],
                           "broker":report["broker"],
                           **{k+"Sec":report["seconds"].get(k,0) for k in
@@ -865,8 +889,12 @@ def encounter_windows(home, names, stops, minutes=25):
         total = {k:sum(r[k] for r in runs.values()) for k in
                  ("matched","unmatched","near","below60","above120",*metrics)}
         total["nearPercent"] = round(100*total["near"]/total["matched"],1) if total["matched"] else None
-        for key in ("playedSec","unplayedSec","burdenObservedSec","overCapacitySec","staminaObservedSec","exhaustedSec"):
+        for key in ("playedSec","unplayedSec","burdenObservedSec","overCapacitySec","staminaObservedSec","exhaustedSec",
+                    "scoutM","scoutRepeatM","journeyM","journeyRepeatM"):
             total[key] = round(sum(r[key] for r in runs.values()),1)
+        for r in [*runs.values(),total]:
+            for kind in ("scout","journey"):
+                r[kind+"RepeatPercent"] = round(100*r[kind+"RepeatM"]/r[kind+"M"],1) if r[kind+"M"] else None
         total.update(encounter_rates(total))
         return {"start":utc(stop-interval),"end":utc(stop),"campaigns":runs,"total":total}
 
