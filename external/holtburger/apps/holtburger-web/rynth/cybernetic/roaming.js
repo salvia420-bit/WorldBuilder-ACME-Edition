@@ -582,8 +582,8 @@ export function observeRoaming(m, pose, ready, emit) {
   // single visit into a departure as soon as the pilot regained HP.
   // Keep earlier headings, but start a fresh walk after this rest.
   const rest = m.supplyRest;
-  if (!s.departing && m.withdrawing && rest?.until > now && rest.settled &&
-      distance(rest.settled, pose) <= 2) {
+  if (!s.departing && (m.fatigue?.supplier || m.withdrawing && rest?.until > now && rest.settled &&
+      distance(rest.settled, pose) <= 2)) {
     s.path = [];
     return;
   }

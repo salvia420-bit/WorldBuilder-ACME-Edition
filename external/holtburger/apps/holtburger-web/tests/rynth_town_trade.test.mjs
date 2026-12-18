@@ -9,6 +9,7 @@ import {equipmentRoom,tradeRoom,shopOrder,needsShop,observeMarket} from "../rynt
 import {goals} from "../rynth/cybernetic/planner.js";
 import {buyerReturn,prepareSupply,townCounters} from "../rynth/cybernetic/resupply.js";
 import {counterTrip} from "../rynth/cybernetic/dungeons.js";
+import {fieldFatigue} from "../rynth/cybernetic/recovery.js";
 import {surveyArmor,armorMarket,armorOrder,armorPickup} from "../rynth/cybernetic/armor.js";
 
 const trade=townGuide(JSON.parse(readFileSync(new URL("../data/spells-catalog.json",import.meta.url))).spells);
@@ -435,6 +436,15 @@ test("a depleted hunter can recall and walk straight to a quoted +65 healer",()=
   assert.equal(ask(),undefined);
   stats.vitals[1].current=105;
   assert.equal(ask([{...pose,kind:"creature"}]),undefined);
+  const near=[{...pose,kind:"creature",x:pose.x+44}];
+  assert.equal(prepareSupply(c,pose,items,near),true);
+  assert.equal(m.fatigue.target,40);
+  const rest=fieldFatigue(c);
+  assert.equal(rest.observe(pose,near),true);
+  assert.equal(rest.observe(pose,[]),false);
+  m.roaming={departing:true};
+  assert.equal(ask(),key);
+  delete m.roaming;
   site.blocked=1;
   assert.equal(ask(),undefined);
   site.blocked=0;

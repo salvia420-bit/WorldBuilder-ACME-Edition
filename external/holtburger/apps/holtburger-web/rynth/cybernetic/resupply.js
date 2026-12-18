@@ -535,7 +535,7 @@ function homeBuyer(c,items,low) {
   const recent=m.prospects?.recent;
   if (!r?.trade || !m.meleeBuild || !host.TryGetPackRoom ||
       !host.TryGetBurden || m.prospects?.open || m.dungeons?.open || m.research?.pair ||
-      m.saleVisit?.until>now || m.resupply?.until>now || m.roaming?.departing ||
+      m.saleVisit?.until>now || m.resupply?.until>now ||
       m.burdenHold || m.injury?.at>now-30000 || health?.vitae) return;
   const calm=health?.pressure<=.5 && health.deficit<=3;
   if (!calm && !healedShopper(c)) return;
@@ -544,7 +544,7 @@ function homeBuyer(c,items,low) {
   if (!(burden>0 && burden<150 && (empty || burden>=90 && dry))) return;
   const healer=empty && homeElixir(c,m.returnPoint,items,host.TryGetPackRoomCached?.());
   if (healer) return healer;
-  if (!calm || low || !r.townBuyers?.length) return;
+  if (m.roaming?.departing || !calm || low || !r.townBuyers?.length) return;
   const room=tradeRoom(host,items,m,r.trade);
   if (!(room?.goods?.length>=6 && room.main.free>=2 && room.freeItemSlots>=2)) return;
   let best;
@@ -642,10 +642,14 @@ export function prepareSupply(c,pose,items,live) {
   if (!supplier) return false;
   // With a trained pair, finish the same rest at the threshold for
   // a quiet spell. Stopping at 55% immediately forces the slow recall.
+  // The normal recall costs no stamina. With an empty stack and a
+  // verified healer, take the first safe opening instead of waiting
+  // a minute for spell stamina when there may not even be a tie.
+  const elixir=loaded && homeElixir(c,m.returnPoint,items,c.bot.host.TryGetPackRoomCached?.())===supplier;
   const pair=loaded && c.magic?.tie && c.magic.recall && preparationTier(c)>=3;
-  const target=Math.ceil(st.max*(pair ? .7:loaded ? .55:.35));
+  const target=Math.ceil(st.max*(elixir ? .2:pair ? .7:loaded ? .55:.35));
   m.supplyPrepareAfter=now+300000;
-  m.fatigue={start:now,before:st.current,target,supplier};
+  m.fatigue={start:now,before:st.current,target,supplier,...(elixir && {elixir:true})};
   c.emit("supply-clear",{key:supplier,stamina:st.current,target,metres:distance(m.returnPoint,pose)});
   return true;
 }

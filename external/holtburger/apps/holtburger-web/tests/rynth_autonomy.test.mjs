@@ -4873,6 +4873,18 @@ test("one settled supply rest is not a series of returns after healing", () => {
   }
 });
 
+test("waiting to recall for supplies does not trigger an immediate departure",()=>{
+  const m=freshMemory(1),events=[],tick=ready=>observeRoaming(m,pose,ready,k=>events.push(k));
+  for(let i=0;i<25;i++) { m.elapsed=i*5000; tick(true); }
+  m.fatigue={supplier:"shop:30039:853082417",target:162};
+  for(let i=25;i<37;i++) { m.elapsed=i*5000; tick(false); }
+  delete m.fatigue;
+  m.elapsed+=5000;
+  tick(true);
+  assert.deepEqual(events,[]);
+  assert.equal(m.roaming.path.length,1);
+});
+
 test("XP cannot mask an outdoor loop, a forward journey does not trigger it", () => {
   for (const loop of [false,true]) {
     const m=freshMemory(1), events=[];
