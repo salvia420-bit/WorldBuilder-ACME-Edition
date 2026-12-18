@@ -21,7 +21,7 @@ import { delivery, finishTrophyFight, provenReturn, trophyChoices, trophyFor } f
 import { dueBonus } from "./broker.js";
 import { testResult, trialWeapon, tuskerTrial } from "./tusker.js";
 import { exitAllowed, exitArrival, exitMatch, nearbyExit } from "./surface.js";
-import { approachHazards, challengePlan, crossesHazard, encounterReview, productiveGroup, recentPeerGroup, recoveryCapacity, townTrial } from "./prospect.js";
+import { approachHazards, challengePlan, crossesHazard, encounterReview, productiveGroup, recentPeerGroup, recoveryCapacity, scoutGrounds, townTrial } from "./prospect.js";
 
 const outside = p => !!p?.objCellId && (p.objCellId & 65535) <= 64;
 const same = (p,q) => p.wcid === q.wcid && p.name === q.name;
@@ -514,6 +514,8 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     }
     if (!(plan?.target>=.8*c.stats.level))
       plan=townTrial(c,town.landing,review,town.grounds) || plan;
+    if (!onward && !(plan?.target>=.8*c.stats.level))
+      plan=scoutGrounds(c,town,review) || plan;
     if (!plan) continue;
     // A familiar lower tier in an isolated pair warrants a shorter
     // reserve than a new peer group. Count every nearby placement,
@@ -1168,9 +1170,12 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
             p.metres+distance(pose,t.gate)+120<=.8*localPeer.metres;
         }
         if (!localPeer || sparse && p.dungeon) return true;
-        if (!t.town || p.trial || p.target<localPeer.target) return false;
+        if (!t.town || p.trial) return false;
         const approach=t.direct ? 0 : t.home ? distance(t.home,t.gate)+120 : distance(pose,t.gate);
         const travel=p.metres+approach+120;
+        if (p.survey) return singleReport && (lone || weakArea || sparse || outlier) &&
+          travel<=Math.min(1400,localPeer.metres+600);
+        if (p.target<localPeer.target) return false;
         // The two isolated placements already passed the recovery
         // checks. Prefer them to a distant, uncorroborated sighting
         // only if the whole trip is shorter and the fit is better.
@@ -1666,7 +1671,7 @@ export function dungeonStudy(c,field) {
         trophy:run.outdoor.trophy,broker:run.outdoor.broker,focusSeller:run.outdoor.focusSeller,pawn:run.outdoor.pawn,
         scroll:run.outdoor.scroll,component:run.outdoor.component,
         target:run.outdoor.target,creature:run.outdoor.wcid,fieldKey:run.outdoor.key,metres:run.outdoor.metres,
-        samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
+        samples:run.outdoor.samples,survey:run.outdoor.survey,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
         prepMs:run.prepMs,dungeon:run.outdoor.dungeon,destination:run.outdoor.destination,
         recovering:run.outdoor.recovering,trial:run.outdoor.trial,replacedSighting:run.outdoor.replacedSighting,
         sparse:run.outdoor.sparse,paid:run.outdoor.paid,

@@ -47,10 +47,10 @@ export function landscape(tsv,levels) {
 // Landblock.PlaceEncounter uses grid intersections, clamped inside the
 // block. Count each point once even on a long approach passing its edge.
 const offset=n=>Math.max(.5,Math.min(191.5,24*n));
-export function routeExposure(map,from,to,level) {
+export function routeExposure(map,from,to,level,radius=80) {
   if (!map) return;
   const [x,y]=from, dx=to[0]-x, dy=to[1]-y, length=dx*dx+dy*dy;
-  const radius=80, first=(a,b)=>Math.max(0,Math.floor((Math.min(a,b)-radius)/192));
+  const first=(a,b)=>Math.max(0,Math.floor((Math.min(a,b)-radius)/192));
   const last=(a,b)=>Math.min(255,Math.floor((Math.max(a,b)+radius)/192));
   let rolls=0, high=0, peer=0, unknown=0;
   for (let i=first(x,to[0]);i<=last(x,to[0]);i++) {

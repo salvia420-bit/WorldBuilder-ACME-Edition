@@ -942,6 +942,20 @@ test("a scout comparison owns the chosen walk outcome and never claims a hunt",t
   assert.equal(partial.options[0].observed,undefined);
 });
 
+test("a generator survey includes both portal legs without awarding forecast kills",()=>{
+  const {j,send}=replay();
+  send(100,"field-transit-plan",{viaTown:"Uziz",fieldKey:"91,30",survey:{peer:6.8}});
+  send(45000,"field-transit-result",{reached:true});
+  send(45000,"journey",{key:"91,30",viaTown:"Uziz"});
+  send(130000,"journey-result",{key:"91,30",reason:"no-match"});
+  const trips=j.trips.filter(t=>t.route);
+  assert.equal(trips.length,1);
+  assert.equal(trips[0].route,"field:91,30");
+  assert.equal(trips[0].via,"Uziz");
+  assert.equal(trips[0].near,0);
+  assert.ok(trips[0].ms>=129900);
+});
+
 test("replay labels only the chosen connection, after the trip resolves",t=>{
   const {db,root,send}=journalFixture(t);
   const key="dungeon:12";

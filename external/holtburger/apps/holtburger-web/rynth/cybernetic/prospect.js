@@ -829,6 +829,45 @@ function emptySearch(c,review) {
   return {level:stats.level,typical:last.gain,...review,quiet:true,searchMs:now-last.at};
 }
 
+// Some productive outdoor regions have almost no fixed placements.
+// Treat weighted generator draws as a reason to scout, never as a
+// sighting, an attack target, or evidence that a kill paid XP.
+export function scoutGrounds(c,town,review) {
+  const {research:r,stats,health,memory:m,now}=c,map=r.landscape,s=m.prospects;
+  if (!map || !r.stones?.length || !review?.low || !(review.samples>=6 && review.near*4<=review.samples) ||
+      health?.vitae || !(health?.pressure<=.35 && health.deficit<=3) || !s) return;
+  const hp=stats.vitals[1], level=stats.level, pack=c.pack(), stock=c.routeStock?.();
+  if (!(hp.current>=.95*hp.max && staminaFraction(stats)>=.75 && pack.kitUses>=20 &&
+      pack.burdenPercent<=100 && stock?.elixirs>=3 && stock.active>=3)) return;
+  const from=xy(town.landing);
+  const stones=r.stones.filter(p=>gap(xy(p),from)<=240);
+  if (stones.length!==1) return;
+  const origin=xy(stones[0]);
+  if (!r.dungeons.network.gates.some(p=>gap(xy(p),origin)<=180)) return;
+  const area=routeExposure(map,origin,origin,level,850);
+  if (!(area?.peer>=12 && area.peer>=area.rolls/5 && area.high*4<=area.peer)) return;
+  const hazards=approachHazards(c,town.grounds,[],town.landing);
+  let best;
+  // Sample 16 directions, one landblock apart. The normal terrain
+  // planner still chooses every individual leg and sees live threats.
+  for (let i=0;i<16;i++) for (const radius of [336,528,720]) {
+    const center=[origin[0]+radius*Math.cos(i*Math.PI/8),origin[1]+radius*Math.sin(i*Math.PI/8)];
+    const site=routeExposure(map,center,center,level,144);
+    if (!(site?.peer>=4 && site.peer*3>=site.rolls && site.high<=.75 && site.unknown*2<=site.rolls) ||
+        s.cooldowns.some(p=>p.until>now && gap(p.center,center)<Math.max(240,p.radius || 0)) ||
+        s.losses.some(p=>avoidLoss(p,now) && gap(p.here,center)<360) ||
+        crossesHazard(from,center,hazards)) continue;
+    const exposure=routeExposure(map,from,center,level),metres=gap(from,center);
+    if (!(exposure?.high<=.5)) continue;
+    const score=3+site.peer*site.peer/site.rolls-site.high-metres/500;
+    if (!best || score>best.score) best={key:fieldKey(center),center,metres,score,exposure,
+      source:"generator",survey:site,level,target:Math.ceil(.8*level),challenge:true,
+      typical:review.typical,fromLevel:review.mean,reserveUses:20,
+      rate:s.receipts.filter(p=>now-p.at<=windowMs).reduce((a,b)=>a+b.gain,0)*60000/windowMs};
+  }
+  return best;
+}
+
 export function challengePlan(c,pose,review,remote,town,alternatives) {
   if (!(review?.low || review?.mixed || review?.quiet && !remote) || !outside(pose)) return;
   const {level,mean,typical} = review, {memory:m,research:r,stats,now} = c;

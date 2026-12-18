@@ -2401,6 +2401,50 @@ test("a walking trip can prepare for better encounters without committing to a s
   }
 });
 
+test("the Town Network can scout an outgrown region's alternative without inventing a creature",()=>{
+  const spawn={...pose,objCellId:0x78220013,x:64,y:64};
+  for(const mode of ["clear","weak","unknown","threat","empty","stale","crowded","cool","no-gate","observed"]) {
+    const {c,m,events}=fixture(),hubGate={...lobby,objCellId:0x70120,wcid:42821,name:"Portal to Uziz"};
+    const town={gate:hubGate,landing:{...spawn,town:true},name:"Uziz",grounds:[]};
+    c.research.dungeons.network={lb:7,refs:[],gates:[{...pose,wcid:41},
+      ...(mode==="no-gate"?[]:[{...spawn,wcid:42}])],towns:[town]};
+    c.research.stones=[{...spawn,name:"Life Stone",wcid:509}];
+    c.research.dungeons.sites[0]={...site,peak:50};
+    c.research.creatureLevels={5:8,44:20,99:60};
+    const profile=mode==="threat"?[[20,.7],[60,.3]]:mode==="weak"?[[8,1]]:[[20,1]];
+    c.research.landscape={profiles:mode==="unknown"?{}:{1:profile},blocks:{
+      [0x7a22]:Array.from({length:16},(_,i)=>[i%4,Math.floor(i/4)+1,1]).flat()}};
+    m.returnPoint={...pose,at:c.now};
+    c.health={pressure:0,deficit:0};
+    c.pack=()=>({kits:2,kitUses:29,burdenPercent:mode==="crowded"?101:92});
+    c.routeStock=()=>({active:4,elixirs:mode==="empty"?2:5});
+    c.bot.combat.underAttack=()=>false;
+    const field=fieldStudy(c),d=dungeonStudy(c,field);
+    if (mode==="observed") town.grounds=[{...spawn,wcid:99,level:60,via:"placed"}];
+    if (mode==="cool") m.dungeons.townUntil={42821:c.now+100};
+    for(let i=0;i<(mode==="stale"?5:10);i++)
+      evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
+    assert.equal(!!d.consider(pose,[],[]),mode==="clear",mode);
+    if(mode!=="clear") continue;
+    const plan=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(plan.exit,42821);
+    assert.equal(plan.creature,undefined);
+    assert.equal(plan.survey.peer,16);
+    assert.equal(plan.samples,undefined);
+    m.elapsed+=20000;
+    d.arrival(hubGate.objCellId);
+    d.observe(hubGate,[],[]);
+    m.elapsed+=30000;
+    d.arrival(spawn.objCellId);
+    d.observe(spawn,[],[]);
+    assert.equal(m.prospects.open?.source,"generator");
+    assert.equal(m.prospects.open.key,plan.fieldKey);
+    assert.equal(m.prospects.open.near,undefined);
+    field.finish("stalled");
+    assert.equal(m.portalHunts?.[42821],undefined);
+  }
+});
+
 test("a nearby exit is one leg of a peer dungeon trip and cannot establish dungeon entry", () => {
   const outside={...entry,objCellId:0x78220001};
   const hall={...lobby,objCellId:0x70120};

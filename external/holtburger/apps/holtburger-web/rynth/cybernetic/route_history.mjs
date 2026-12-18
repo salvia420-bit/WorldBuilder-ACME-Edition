@@ -9,7 +9,7 @@ const incomplete=new Set(["session","disconnect","end","run","cutoff","refresh"]
 const recoveries=new Set(["rest","fatigue","recover","recovery","heal"]);
 const preparation=new Set(["dungeon-rest","shop-rest","journey-prepare","field-transit-rest"]);
 const safeKey=k=>/^shop:\d+:\d+(,\d+)?$/.test(k);
-const keyOf=e=>e.dungeon ? "dungeon:"+e.dungeon : e.creature && /^\d+,\d+$/.test(e.fieldKey) ?
+const keyOf=e=>e.dungeon ? "dungeon:"+e.dungeon : (e.creature || e.survey) && /^\d+,\d+$/.test(e.fieldKey) ?
   "field:"+e.fieldKey : e.creature ? "via:"+e.exit+":"+e.creature :
   [e.supplier,e.focusSeller,e.pawn].find(safeKey) || (e.trophy && "delivery");
 
@@ -267,7 +267,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     }
     if (type==="field-transit-plan") {
       const key=keyOf(e);
-      if (e.creature || e.dungeon) {
+      if (e.creature || e.dungeon || e.survey) {
         plan(key,e,e.viaTown);
         trip.connecting=true;
         if (e.slot && e.exit && e.exit===e.wcid) trip.preparingRecall=true;
