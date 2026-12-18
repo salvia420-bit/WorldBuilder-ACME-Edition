@@ -1673,6 +1673,51 @@ test("Portal Recall uses the last personal crossing, keeps it through NoRecall a
   assert.equal(check(),undefined);
 });
 
+test("a recovered caster can repeat a measured recall on the reduced sheet with lower creatures out of reach",()=>{
+  const {c,m,known,gate,remember,stone,landing,pose,row,sheet,items}=traveller();
+  m.auraAt=c.now-1000;
+  c.stats.vitals[5].max=116;
+  c.life={conversion:{training:2,current:63}};
+  c.health={vitae:{multiplier:.97},pressure:.12};
+  c.research.creatureLevels={5:15,6:21};
+  c.pack=()=>({kitUses:160,burdenPercent:92});
+  items.find(p=>p.wcid===20631).stackSize=16;
+  row.current=134;row.base=133;
+  known.push(2645);
+  sheet();
+  remember();
+  const earned=m.portalHunts[gate.wcid];
+  earned.dungeon=658;
+  m.magicLink={...stone,at:c.now-8000};
+  const paid={recovering:true};
+  m.dungeons={open:{outdoor:{paid}}};
+  const leg={kind:"recall",network:gate.wcid};
+  const weak={kind:"creature",wcid:5};
+  const check=(p,near=38,extra={})=>{
+    const live=from=>[{...from,...p,x:from.x+near}];
+    return [linkedRecall(c,landing,{...leg,...extra},live(landing))?.spell,
+      portalRecall(c,pose,gate,live(pose))?.spell];
+  };
+  const veto=[undefined,undefined],both=[1635,2645];
+  assert.deepEqual(check(weak),veto);
+  m.magicReturnAt=m.dungeons.confirmedLink=c.now-5000;
+  assert.deepEqual(check(weak),both);
+  assert.deepEqual(check(weak,30),veto);
+  assert.deepEqual(check({...weak,wcid:6}),veto);
+  assert.deepEqual(check({...weak,wcid:99}),veto);
+  assert.deepEqual(check(weak,38,{rescue:true}),[undefined,2645]);
+  for (const [o,k,v] of [[c.magic,"current",119],[c.magic,"tapers",8],[c.life.conversion,"current",49],
+      [c.health.vitae,"multiplier",.94],[c.health,"pressure",.45],[m,"injury",{at:c.now-3000}]]) {
+    const before=o[k];o[k]=v;
+    assert.deepEqual(check(weak),veto,k);
+    o[k]=before;
+  }
+  m.portalLinks.last.mask|=0x100;
+  assert.deepEqual(check(weak),[1635,undefined]);
+  paid.recovering=false;
+  assert.deepEqual(check(weak),veto);
+});
+
 import {reportRecall} from "../rynth/cybernetic/contracts.js";
 test("a distant completed quota can use the proven life stone without retiring the task",()=>{
   const {c,m,row,sheet,items,stone,pose,landing}=traveller();

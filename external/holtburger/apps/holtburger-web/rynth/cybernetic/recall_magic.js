@@ -28,20 +28,31 @@ const available=(c,gate)=>gate?.wcid>0 && gate.name && Number.isInteger(gate.mas
 
 // A first life stone measurement can start five points sooner.
 // Keep a spare cast and physical recall. Never lower an escape cap.
-function quietTravel(c,pose,live,stone=false,report=false) {
+function quietTravel(c,pose,live,{stone,report,repeat}={}) {
   const {memory:m,magic:s,stats,bot:{combat,host},now}=c;
-  if (!s || !(preparationTier(c)>s.tier ||
+  if (!s || !(preparationTier(c)>s.tier || repeat && s.tier>=3 ||
       stone && s.tier===2 && s.tie && s.recall && m.magicReturnAt==null &&
       s.current>=115 && studyTier(c)===3 && c.life.conversion.current>=50)) return false;
   const hp=stats?.vitals?.[1], st=stats?.vitals?.[3];
   return outside(pose) && (!m.assignment || report) && !m.pending &&
     !m.withdrawing && !m.fatigue && m.recoveringSince==null && !(m.danger?.until>now) &&
-    !(m.injury?.at>now-45000) && !c.health?.vitae && !combat.locked &&
+    !(m.injury?.at>now-45000) && (!c.health?.vitae || repeat) && !combat.locked &&
     host.RecallToLifestone && combat.underAttack?.()===false &&
     hp?.max>0 && hp.current>=.95*hp.max && st?.max>0 && st.current>=.7*st.max &&
     s.copper>=3 && s.tapers>=9 &&
     (host.nearbyRangeM>=48 || host.nearbyRangeM===0) && Array.isArray(live) &&
-    !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48));
+    !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48 ||
+      repeat && distance(pose,p)>30 && c.research.creatureLevels?.[p.wcid]>0 &&
+      c.research.creatureLevels[p.wcid]<.8*stats.level));
+}
+
+// A known landing and a previous spell receipt permit a repeat on
+// the reduced sheet. Keep the ordinary recall for an emergency exit.
+function repeatCast(c,receipt) {
+  return receipt>=0 && receipt<=c.now && c.now-receipt<=21600000 &&
+    c.health?.vitae?.multiplier>=Math.fround(.95) && c.health.pressure<=.4 &&
+    c.magic?.current>=120 && c.life?.conversion?.current>=50 &&
+    c.pack()?.kitUses>=12 && c.pack().burdenPercent<=100;
 }
 
 export function travelReady(c,kind) {
@@ -115,7 +126,7 @@ export function stoneGoal(c,pose,live) {
   if (!c.magic?.tie || m.magicLink || !h.CastSpellAt || !(now-home.at<=7200000)) return;
   const key="revisit:tie:"+home.objCellId,metres=distance(pose,home);
   if (!(metres>8 && metres<=320) || m.cooldown[key]>now || m.places?.[key]?.at>=home.at) return;
-  const practice=quietTravel(c,pose,live,true);
+  const practice=quietTravel(c,pose,live,{stone:true});
   if (!ready(c,"tie",practice) || !ready(c,"recall",practice) ||
       homeStones(c,home).length!==1) return;
   return {...point(home),kind:"revisit",key,name:"Life Stone",errand:"tie",
@@ -140,7 +151,7 @@ export function linkCandidate(c,pose,live) {
   const {memory:m,bot:{host:h}}=c, home=m.returnPoint;
   if (m.magicLink || !matches(pose,home) || !(home.at<=c.now && c.now-home.at<=7200000) ||
       !h.CastSpellAt || !Array.isArray(live)) return;
-  const practice=quietTravel(c,pose,live,true);
+  const practice=quietTravel(c,pose,live,{stone:true});
   const spell=ready(c,"tie",practice);
   if (!spell || !ready(c,"recall",practice)) return;
   const stones=homeStones(c,home);
@@ -157,8 +168,10 @@ export function linkedRecall(c,pose,order,live) {
       !matches(link,m.returnPoint) || !(link.at<=c.now) ||
       (!isEnvCellId(pose.objCellId) && distance(link,pose)<=24)) return;
   if (order.report && reportRecall(c,pose,live)!==order.report) return;
+  const repeat=order.network && m.dungeons?.open?.outdoor?.paid?.recovering &&
+    m.magicReturnAt>=link.at && repeatCast(c,m.magicReturnAt);
   const practice=!order.rescue && !order.returnTrip && (order.buyer || order.supplier || order.network || order.report) &&
-    quietTravel(c,pose,live,true,!!order.report);
+    quietTravel(c,pose,live,{stone:true,report:order.report,repeat});
   const spell=ready(c,"recall",practice);
   if (spell) return {...order,spell,landing:point(link)};
 }
@@ -228,15 +241,18 @@ export function portalCandidate(c,pose,live,gate) {
 export function portalRecall(c,pose,gate,live) {
   const {memory:m,bot:{host:h}}=c;
   if (!outside(pose) || !gate?.wcid || !h.CastSelf || m.cooldown["portal-recall:"+gate.wcid]>c.now ||
-      c.health?.vitae || m.withdrawing || m.danger?.until>c.now || m.recoveringSince!=null ||
+      m.withdrawing || m.danger?.until>c.now || m.recoveringSince!=null ||
       !(c.pack()?.kitUses>=6) || c.stats.vitals[1].current<.95*c.stats.vitals[1].max) return;
   const row=hunt(c,gate.wcid);
   if (!row || row.name!==gate.name || outside(row.landing) && distance(row.landing,pose)<360) return;
+  const repeat=row.dungeon && repeatCast(c,m.dungeons?.confirmedLink);
+  const practice=quietTravel(c,pose,live,{repeat});
+  if (c.health?.vitae && !(repeat && practice)) return;
   for (const slot of [...slots,"last"]) {
     const link=m.portalLinks?.[slot];
     if (link?.wcid!==gate.wcid || link.name!==gate.name || !sameLanding(row.landing,link.landing) ||
         !available(c,link) || !(link.at<=c.now)) continue;
-    const spell=ready(c,slot+"Recall",quietTravel(c,pose,live));
+    const spell=ready(c,slot+"Recall",practice);
     if (spell) return {kind:"portal-recall",key:"portal-recall:"+gate.wcid,slot,wcid:gate.wcid,
       name:gate.name,spell,from:point(pose),landing:point(link.landing)};
   }
