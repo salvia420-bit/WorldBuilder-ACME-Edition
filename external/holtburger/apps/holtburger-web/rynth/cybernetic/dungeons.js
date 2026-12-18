@@ -72,7 +72,7 @@ function weakSample(site,level,mix,levels) {
     mix?.known>=4 && mix.near===0;
 }
 
-// Count direct XP receipts at the live level, including a level-up
+// Count matched XP receipts at the live level, including a level-up
 // inside the dungeon. Surface fights and hits during recall do not
 // belong to the population sample.
 export function indoorReceipt(run,e) {
@@ -90,6 +90,13 @@ export function indoorReceipt(run,e) {
     run.lastTest=e.at;
     delete run.firstContact;
   }
+}
+
+// A verified kill notification can arrive without an increment in the
+// melee loop. These observations overlap. Use the larger count as a
+// lower bound, never add the two or count awards during the return.
+function indoorCount(run,m) {
+  return Math.max(run.encounters?.known ?? 0,(run.exitKills ?? m.metrics.kills)-run.entryKills);
 }
 
 // A withdrawal remains a loss. Keep just enough evidence to consider
@@ -1502,7 +1509,7 @@ export function dungeonStudy(c,field) {
     const xp = m.lastXp - run.xp;
     const entered = run.entry != null;
     const indoorXp = entered ? (run.exitXp ?? m.lastXp) - run.entryXp : 0;
-    const indoorKills = entered ? (run.exitKills ?? m.metrics.kills) - run.entryKills : 0;
+    const indoorKills = entered ? indoorCount(run,m) : 0;
     const indoorMs = entered ? (run.exit ?? c.now) - run.entry : 0;
     const actual = rate(xp,duration);
     const productive = entered && indoorXp > 0 && indoorKills > 0;
@@ -2304,7 +2311,7 @@ export function dungeonStudy(c,field) {
       recovery.clear(pose,false);
       // Leave enough for the current lock to finish before recall. A
       // controlled stamina stop is evidence about endurance, not a death.
-      const kills = m.metrics.kills - run.entryKills;
+      const kills = indoorCount(run,m);
       if (!bot.combat.locked && !c.health?.vitae && (!run.trophy || kills>=8 || ms>=180000) &&
           weakSample(site,c.stats.level,run.encounters,c.research.creatureLevels))
         return leave("below-level",pose);

@@ -4616,6 +4616,39 @@ test("a precautionary withdrawal earns limited credit only through a healthy con
   }
 });
 
+test("overlapping melee counts and XP receipts set a floor on indoor kills before the return",()=>{
+  for(const [locks,awards] of [[1,4],[4,1],[4,4],[0,4]]) {
+    const {c,m,d,events}=fixture();
+    d.consider(pose,items);
+    d.sent(d.order(pose,items));
+    m.elapsed+=30000;
+    d.arrival(inside.objCellId);
+    d.observe(inside,items,[]);
+    const run=m.dungeons.open;
+    const pay=()=>indoorReceipt(run,{pose:inside,at:c.now,level:20,creatureLevel:18,gain:3100});
+    for(let i=0;i<awards;i++) { m.elapsed+=10000;pay(); }
+    m.elapsed+=(4-awards)*10000;
+    m.lastXp+=12400;
+    m.metrics.kills+=locks;
+    m.metrics.lastXpMs=m.elapsed;
+    c.stats.vitals[3].current=41;
+    d.observe(inside,items,[]);
+    assert.equal(run.phase,"inside");
+    m.elapsed+=5000;
+    c.stats.vitals[3].current=31;
+    d.observe(inside,items,[]);
+    assert.equal(run.phase,"return");
+    m.elapsed+=18000;
+    m.metrics.kills+=6;
+    pay();
+    d.observe(pose,items,[]);
+    const result=events.at(-1);
+    assert.equal(result.encounters.known,awards);
+    assert.equal(result.indoorKills,4);
+    assert.equal(result.staminaPerKill,24);
+  }
+});
+
 test("an early stamina return can pay for travel and changes the next admission budget", () => {
   const { c, m, d, events } = fixture();
   d.consider(pose,items);
