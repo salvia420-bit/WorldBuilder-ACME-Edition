@@ -708,9 +708,11 @@ function fieldLegs(options, m, pose, diverting) {
 // Prefer a fresh strip of ground before the larger loop detector fires.
 // Never remove a way out or displace a live target, supply or test.
 function freshScout(options,m,pose) {
-  const eligible=g=>fieldStep(g) && !g.stallApproach && !g.comparison && !g.trophy &&
-    (!g.test || g.test.name==="scout" && !g.test.parked);
   const first=options[0];
+  // The same experiment can be parked for every remaining heading.
+  // Compare like with like without reviving a lower-priority activity.
+  const eligible=g=>fieldStep(g) && !g.stallApproach && !g.comparison && !g.trophy &&
+    (!g.test || g.test.name==="scout") && !!g.test?.parked===!!first.test?.parked;
   if (!eligible(first) || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
       m.assignment || m.dungeons?.open || m.prospects?.open || m.research?.pair ||
       m.withdrawing || m.fatigue || m.danger?.until>m.elapsed || !m.roaming.recent?.length) return;

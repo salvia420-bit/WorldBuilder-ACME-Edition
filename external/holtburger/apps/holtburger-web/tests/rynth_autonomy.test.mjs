@@ -320,6 +320,9 @@ test("ordinary exploration favours fresh ground before declaring a loop, includi
   assert.equal(fallback,east);
   assert.equal(choose(east,north,true)[0],east);
   assert.equal(choose(east,{...north,score:20})[0],east);
+  const parked=g=>({...g,score:g.score-500,test:{name:"scout",parked:true}});
+  assert.equal(choose(parked(east),parked(north))[0].avoidedPath,true);
+  assert.equal(choose(east,{...north,test:{name:"scout",parked:true}})[0],east);
   assert.equal(roamOptions([east],m,from)[0],east);
   for(const extra of [{retreat:true},{quest:"a"},{comparison:1},{kind:"hunt",guid:3},{kind:"shop"},
       {journey:"a"},{avoidLevel:55},{dungeon:true},{stallApproach:"shop"},{test:{name:"scout",parked:true}}]) {
