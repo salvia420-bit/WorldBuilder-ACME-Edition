@@ -74,6 +74,10 @@ export function edgeWeight(rows) {
     const v=done.map(a=>a.after?.[key]-a.before?.[key]).filter(Number.isFinite);
     if (v.length) deltas[key]=median(v);
   }
+  // The first visible mana debit survives regeneration between
+  // samples. Never infer spell cost from a later arrival snapshot.
+  const costs=successes.filter(a=>!a.fallback && a.manaDrop>0).map(a=>-a.manaDrop);
+  if (costs.length) deltas.mana=median(costs);
   return {attempts:rows.length, resolved:done.length, successes:successes.length,
     pilots:new Set(done.map(a=>a.pilot)).size, elapsed, medianMs:median(done.map(a=>a.ms)),
     success:done.length ? successes.length/done.length : null,

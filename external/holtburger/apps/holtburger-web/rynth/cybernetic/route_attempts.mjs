@@ -1,11 +1,11 @@
 // Reconstruct the controller's receipts. Keep proof of each stage separate
 // from the outcome of the whole trip. An interrupted order has no label.
-import { doorSide, shopSide } from "./route_graph.js";
+import { area, doorSide, shopSide } from "./route_graph.js";
 import { isEnvCellId, landblockOf } from "../nav_frame.js";
 
 const trades=["buy","sell"];
 const transport=["portal","travel","recall","portal-recall"];
-const orderKinds=new Set([...trades,...transport,"shop","door","study","tie","give","equip"]);
+const orderKinds=new Set([...trades,...transport,"shop","door","study","tie","attune","give","equip"]);
 
 function receipt(p,e) {
   if (!p.sent || !p.wcid || !Number.isInteger(e.at) || e.at<p.at || e.at-p.at>20000) return;
@@ -114,12 +114,29 @@ export function actions(begin,finish) {
         return;
       }
       if (!orderKinds.has(e.kind)) return;
-      order={...e};
+      // An intended spell landing is a position. Only the separate
+      // arrival event can supply the observed destination cell.
+      order={...e,landing:undefined};
       if (e.kind==="shop" || transport.includes(e.kind)) shop=undefined;
       const action=e.kind==="portal" && walk?.key===e.key ? "portal-use" : e.kind;
       const a=start("order",action,e.key,e.from);
       if (e.wcid) a.wcid=e.wcid;
       if (e.expected) a.expected=e.expected;
+      if (e.kind==="attune" || e.kind==="tie" || e.kind==="recall" || e.kind==="portal-recall") {
+        a.destination=area(e.landing || e.stone || e.link?.landing);
+        if (e.spell) a.spell=e.spell;
+      }
+    }
+    if ((type==="magic-link" || type==="magic-recall") && order?.sent && order.spell &&
+        order.spell===e.spell && e.wcid===order.wcid && e.slot===order.slot &&
+        (type==="magic-link" ? order.kind==="tie" : ["recall","portal-recall"].includes(order.kind))) {
+      const a=waiting.get("order");
+      if (a && e.fallback) a.fallback=true;
+      if (a && e.ok && !e.fallback && Number.isInteger(e.manaBefore) && Number.isInteger(e.manaAfter) &&
+          e.manaBefore-e.manaAfter===e.manaDrop && e.manaDrop>0 && e.manaAfter>=0) {
+        a.manaDrop=e.manaDrop;
+        a.conversion=e.conversion;
+      }
     }
     if (type==="arrival") {
       shop=undefined;
@@ -161,10 +178,11 @@ export function actions(begin,finish) {
             {...sale,counter:!!counter});
         } else if (transport.includes(p.kind)) {
           const cell=p.landing;
-          const landed=!!cell && (!p.expected || landblockOf(cell)===p.expected) &&
+          const landed=Number.isInteger(cell) && cell>0 && (!p.expected || landblockOf(cell)===p.expected) &&
             (!p.dungeon || isEnvCellId(cell));
           stop("order",landed ? true : cell ? false : null,
-            landed ? "landed" : cell ? "unexpected-landing" : "unknown-landing",{cell});
+            landed ? waiting.get("order")?.fallback ? "fallback":"landed" :
+              cell ? "unexpected-landing" : "unknown-landing",{cell});
         } else {
           if (p.kind==="shop") {
             shop={key:p.key,guid:p.guid,at:e.at};
@@ -178,7 +196,7 @@ export function actions(begin,finish) {
               }
             }
           }
-          stop("order",true,p.kind==="study" ? "learned" : "confirmed",{spell:e.spell});
+          stop("order",true,p.kind==="study" ? "learned" : "confirmed",{spell:e.spell ?? p.spell});
         }
       }
     }

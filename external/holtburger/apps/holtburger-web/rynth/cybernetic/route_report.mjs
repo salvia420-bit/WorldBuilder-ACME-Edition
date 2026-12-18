@@ -57,18 +57,21 @@ function places(db) {
     if (kind==="door") return "Door side "+id(key);
     if (kind==="portal") return "Portal "+value+" · "+id(key);
     if (kind==="via") return "Network exit "+value;
+    if (kind==="quest") return value==="staff" ? "Banderling Camp · Warden" : "Expedition · "+value;
     return key==="continue" ? "Keep current plan":key;
   };
   return describe;
 }
 
-const direction=a=>[a.action,a.origin,a.target,a.placement || "",a.entrance || "",bands(a.before).join(".")].join("|");
-const tracked=new Set(["door","approach","portal","aura","study","buy","sell","pickup","delivery","reward"]);
+const direction=a=>[a.action,a.origin,a.target,a.placement || "",a.entrance || "",a.spell || "",a.destination || "",bands(a.before).join(".")].join("|");
+const tracked=new Set(["door","approach","portal","travel","recall","portal-recall","attune","tie",
+  "aura","study","buy","sell","pickup","delivery","reward"]);
 function edges(attempts,describe) {
   const groups=group(attempts.filter(a=>tracked.has(a.action)),direction);
   return [...groups].map(([key,rows])=>{
     const a=rows[0], results=group(rows,r=>r.result);
-    const to=describe(a.target)+(a.entrance ? " via "+a.entrance:"");
+    const to=describe(a.destination || a.target)+(a.entrance ? " via "+a.entrance:"")+
+      (a.spell && ["recall","portal-recall","tie"].includes(a.action) ? " · spell "+a.spell:"");
     return {id:id(key),action:a.action,from:describe(a.origin),to,bands:bands(a.before),
       ...edgeWeight(rows),results:Object.fromEntries([...results].map(([k,v])=>[k,v.length]))};
   }).sort((a,b)=>b.elapsed-a.elapsed);

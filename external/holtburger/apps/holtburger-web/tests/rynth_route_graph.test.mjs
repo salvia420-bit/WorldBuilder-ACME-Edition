@@ -319,6 +319,62 @@ test("server quota progress breaks a dry loop without creating a combat receipt"
   assert.equal(j.open.matched,0);
 });
 
+test("a portal recall has one measured debit and requires a real arrival",()=>{
+  const {j,send,sample}=replay();
+  const landing={objCellId:0x17b2002a,x:132,y:26,z:44};
+  const spell={spell:2645,slot:"last",wcid:42836};
+  const order={kind:"portal-recall",key:"portal-recall:42836"};
+  const cast={...spell,ok:true,manaBefore:111,manaAfter:94,manaDrop:17,conversion:64};
+  send(1,"issue",{...order,...spell,landing,sent:true});
+  send(3301,"magic-recall",cast);
+  send(3301,"confirmed",order);
+  assert.equal(j.attempts.length,1);
+  assert.equal(j.attempts[0].ok,null);
+  assert.equal(edgeWeight(j.attempts).deltas.mana,undefined);
+  send(3400,"issue",{...order,...spell,landing,sent:true});
+  send(3500,"magic-recall",{...cast,spell:1635,manaAfter:70,manaDrop:41});
+  send(3600,"arrival",{cell:landing.objCellId});
+  send(6700,"magic-recall",cast);
+  send(6700,"confirmed",order);
+  sample(6800,landing,{},{mana:96});
+  const a=j.attempts[1];
+  assert.equal(a.ok,true);
+  assert.equal(a.ms,3300);
+  assert.equal(a.spell,2645);
+  assert.equal(a.conversion,64);
+  assert.equal(a.destination,area(landing));
+  assert.equal(edgeWeight(j.attempts).deltas.mana,-17);
+});
+
+test("a confirmed ordinary fallback does not count as a paid spell cast",()=>{
+  const {j,send}=replay();
+  const order={kind:"recall",key:"recall"};
+  send(1,"issue",{...order,spell:1635,sent:true});
+  send(15100,"arrival",{cell:field.objCellId});
+  send(15120,"magic-recall",{spell:1635,fallback:true,ok:false,manaBefore:86,manaAfter:43,manaDrop:43});
+  send(15120,"confirmed",order);
+  assert.equal(j.attempts[0].result,"fallback");
+  assert.equal(edgeWeight(j.attempts).deltas.mana,undefined);
+});
+
+test("a Warden quest occupies one route through the Hub and back",()=>{
+  const {j,send,sample}=replay();
+  send(1,"expedition",{id:"staff"});
+  for(const [i,phase]of ["travel","hub","hunt","return","travel","hub","leave"].entries()){
+    send(i*1000+2,"journey",{id:"staff",phase});
+    if (phase==="hunt") send(i*1000+3,"combat-yield",{pose:field,level:25,wcid:11,gain:5000});
+  }
+  sample(6500);
+  send(7001,"journey",{id:"staff",phase:"done",reason:"back"});
+  const quest=j.trips.find(t=>t.route==="quest:staff");
+  assert.equal(quest.near,1);
+  assert.equal(quest.safeExit,true);
+  assert.equal(quest.partial,false);
+  assert.ok(quest.ms>=7000);
+  assert.ok(!j.trips.some(t=>t.route==="field:undefined"));
+  assert.ok(!j.choices.some(t=>t.actual==="field:undefined"));
+});
+
 test("a Warden can inspect and return a staff without consuming it",()=>{
   const {j,send}=replay();
   const trophy={wcid:1481,recipient:42124,listedXp:1650000};

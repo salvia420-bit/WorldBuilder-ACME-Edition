@@ -10,7 +10,8 @@ import { comparable, edgeWeight, publicTrip, rate, repeatedRoutes, reviewMs } fr
 
 const kinds=`run session end disconnect controller-build route-unavailable sample decision outcome death arrival xp combat-yield
   field-transit-plan field-transit-result field-transit-phase dungeon-plan dungeon-review dungeon-phase
-  dungeon-gate dungeon-refusal dungeon-result journey journey-arrival journey-result route-choice item-magic aura-plan aura-result aura-restore
+  dungeon-gate dungeon-refusal dungeon-result expedition journey journey-arrival journey-result route-choice item-magic aura-plan aura-result aura-restore
+  magic-link magic-recall
   issue confirmed unconfirmed interrupted shop-quote shop-reroute door-state door-appraisal door-blocked door-crossed
   trophy-pickup trophy-result contract-accepted contract-count contract-completed task-count retreat retreat-end fatigue
   fatigue-end rest-result stamina-rest dungeon-rest dungeon-recovery journey-rest journey-resume

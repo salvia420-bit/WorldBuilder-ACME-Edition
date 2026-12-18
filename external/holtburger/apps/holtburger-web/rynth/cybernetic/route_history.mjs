@@ -255,6 +255,22 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       state={...state,...magic};
     }
     if (type==="dungeon-review") lastReview=e;
+    // An expedition also emits journey, once per phase. It has a
+    // quest id in place of a field key. Count the Hub, hunt, proof
+    // and actual return as one trip, even across several landings.
+    if (type==="expedition" && e.id) plan("quest:"+e.id,e);
+    if (type==="journey" && e.id && !e.key) {
+      if (trip?.route!=="quest:"+e.id) {
+        plan("quest:"+e.id,e);
+        trip.missingStart=true;
+      }
+      if (e.phase==="hunt") trip.entered ??= at;
+      if (e.phase==="done" && e.reason!=="death") {
+        const back=e.reason==="back";
+        finish(back && trip.trophyXp ? "reward":e.reason,{safeExit:back && state.hp>0,failedEntry:!trip.entered && !trip.trophyXp});
+      } else phase=e.phase==="leave" ? "return" : e.phase;
+      return;
+    }
     if ((detail || onChoice) && ["route-choice","field-transit-plan","journey","dungeon-plan","decision"].includes(type))
       logChoice(type,e);
     // A planned rest commits time before the pilot knows which route
@@ -283,7 +299,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       }
     }
     if (type==="dungeon-plan") plan("dungeon:"+e.lb,e);
-    if (type==="journey") plan("field:"+e.key,e);
+    if (type==="journey" && e.key) plan("field:"+e.key,e);
     if (type==="dungeon-phase" || type==="field-transit-phase") {
       phase=e.phase;
       if (phase==="inside") current().entered=at;
