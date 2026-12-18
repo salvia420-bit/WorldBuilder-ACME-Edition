@@ -1303,6 +1303,7 @@ export function dungeonStudy(c,field) {
     if (c.routes && !redirects && !connection && !best.trophy) {
       const pose=bot.host.snap?.pose;
       const choices=options.map(p=>({key:"dungeon:"+p.lb,plan:p,
+        hub:!p.direct && p.shortcut && p.gate, approach:!p.direct && !p.shortcut && p.gate,
         walkMs:p.direct ? 10000 : p.shortcut ? 85000 : pose && p.gate ? 200*distance(pose,p.gate) : undefined,
         trial:!p.firstTier && p.nearShare>=.5 && p.n>=3,
         excluded:p===best ? undefined : p.score<hurdle ? "hurdle" : p.trophy ? "quest" :
@@ -1370,6 +1371,7 @@ export function dungeonStudy(c,field) {
       const choices=[transfer,...transfer.alternatives].map(t=>{
         const p=t.plan;
         return {key:p.dungeon ? "dungeon:"+p.dungeon : "field:"+p.key,via:p.viaTown,plan:t,
+          hub:!t.direct && t.town?.gate,tailMs:200*p.metres,
           walkMs:200*p.metres+(t.direct ? 10000:85000),trial:!p.trial && p.samples>=2,
           excluded:t===transfer ? undefined : p.trial || p.recovering || p.target<.8*c.stats.level ?
             "different-risk" : p.score<transfer.plan.score-1 ? "weak-lead" : undefined};

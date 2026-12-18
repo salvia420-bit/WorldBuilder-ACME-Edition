@@ -173,6 +173,37 @@ test("a landing by collision needs a matching observed pose and one successful o
   }
   assert.deepEqual(j.attempts.map(a=>a.ok),[true,null,null]);
   assert.equal(j.attempts[0].cell,floor.objCellId);
+  const g=routeSnapshot(new Map([["a",j]]),"a",{time:1016000,here:area(field)});
+  const option={key:"dungeon:22345",approach:{wcid:5,objCellId:field.objCellId},walkMs:3000};
+  assert.equal(compareRoutes(g,[option],j.state).rows[0].estimatedMs,4000);
+  assert.equal(compareRoutes({...g,here:area(floor)},[option],j.state).rows[0].estimatedMs,3000);
+});
+
+test("price the planned gate from its observed side without adding the same walk twice",()=>{
+  const {j,send,sample}=replay();
+  const gate={objCellId:floor.objCellId,wcid:55},key="portal:55:hub";
+  const enter=(at,from,ok)=>{
+    send(at,"arrival",{cell:from.objCellId});
+    send(at,"decision",{key,kind:"portal",objCellId:gate.objCellId,from});
+    if (ok) send(at+19000,"arrival",{goal:key,cell:field.objCellId});
+    send(at+20000,"outcome",{key,outcome:ok?"success":"blocked",pose:ok?field:from});
+    sample(at+20100,field);
+  };
+  enter(10,floor,false);
+  enter(21000,floor,true);
+  const choice={key:"field:5,5",via:"Town",hub:gate,walkMs:30000,tailMs:8000};
+  const estimate=(extra={})=>{
+    const g=routeSnapshot(new Map([["a",j]]),"a",{time:1120000,here:area(field)});
+    return compareRoutes(g,[{...choice,...extra}],j.state,{scope:"town"}).rows[0];
+  };
+  assert.equal(j.attempts[0].origin,area(floor));
+  assert.equal(estimate().edgeCostMs,40000);
+  assert.equal(estimate().estimatedMs,48000);
+  assert.equal(estimate({walkMs:80000}).estimatedMs,80000);
+  assert.equal(estimate({hub:{...gate,objCellId:gate.objCellId+1}}).edgeCostMs,null);
+  assert.equal(estimate({hub:undefined}).edgeCostMs,null);
+  enter(43000,{...floor,z:6},true);
+  assert.equal(estimate().edgeCostMs,null);
 });
 
 test("sell, restock and learn require their own receipts at that counter",()=>{

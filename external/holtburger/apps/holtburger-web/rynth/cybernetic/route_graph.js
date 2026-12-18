@@ -211,18 +211,23 @@ function estimate(graph,choice,state,scope) {
   const flag=graph.loops.find(l=>l.route===key && l.origin===graph.here &&
     l.until>graph.at && l.node===graph.here+"/"+band.join("."));
   let costMs=0,edges=0;
-  const path=graph.legs?.[key+"/"+(choice.via || "")];
-  const steps=choice.edges || Object.values(path || {}).map(r=>r.key);
+  const {hub,approach}=choice;
+  const gate=hub ? graph.hall?.["portal:"+hub.wcid+":hub|"+hub.objCellId] :
+    approach && ["portal",graph.here,"portal:"+approach.wcid+":approach",approach.objCellId].join("|");
+  const steps=choice.edges || (gate ? [gate]:[]);
   if (!row.resolved) for (const k of new Set(steps)) {
-    const e=graph.edges[k];
+    const e=graph.edges?.[k];
     if (e?.costMs!=null) {costMs+=e.costMs;edges++;}
   }
+  // A portal decision already covers the walk through that gate.
+  // Keep the full travel estimate as a floor, add only the onward walk.
+  const travel=edges && !choice.edges ? Math.max(choice.walkMs || 0,costMs+(choice.tailMs || 0)) :
+    edges ? (choice.walkMs || 0)+costMs : choice.walkMs;
   return {key,via:choice.via,...row,exact,supported,safe:riskFree,loop:flag,eligibleTrial:choice.trial,
     omitted:past.length>row.attempts ? {...(past.length>sameKind.length && {scope:past.length-sameKind.length}),
       direction:sameKind.length-sameWay.length,level:sameWay.length-peers.length,
       readiness:peers.length-history.length,origin:history.length-row.attempts} : undefined,
-    edgeCostMs:edges ? costMs : null,estimatedMs:row.resolved ? row.ms/row.resolved :
-      edges ? (choice.walkMs || 0)+costMs : choice.walkMs};
+    edgeCostMs:edges ? costMs : null,estimatedMs:row.resolved ? row.ms/row.resolved : travel};
 }
 
 // The first row is always the controller's choice. Rejected candidates

@@ -73,7 +73,7 @@ export function actions(begin,finish) {
       // batch does not establish another route into the building.
       const action=e.kind==="shop" ? e.distance<=5 && !e.entrance ? "reopen":"approach" :
         e.kind==="portal" ? "portal" : "walk";
-      const a=start("walk",action,e.key);
+      const a=start("walk",action,e.key,e.from);
       a.placement=e.objCellId;
       a.distance=e.distance;
       if (e.kind==="shop") a.entrance=shopSide(e.entrance);

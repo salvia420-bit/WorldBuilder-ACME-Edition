@@ -944,6 +944,7 @@ export function drive(c) {
       m.objective = { key: g.key, name: g.name, kind: g.kind, objCellId: g.objCellId };
       if (g.test && !dungeon?.travelling) lab?.begin(g, options.filter(o => o.test), pose);
       emit("decision", { ...m.objective, score: g.score, distance: g.distance, counter: c.goal.counter?.counter,
+        from: g.kind==="portal" || g.kind==="shop" ? {...pose} : undefined,
         reserveKit:g.reserveKit,errand:g.errand,
         stallApproach:g.stallApproach, paidRetry:g.paidRetry,
         retreat: withdrawing || undefined,

@@ -97,17 +97,15 @@ export function routeSnapshot(journals,pilot,{time=Date.now(),epoch,here,at,stat
   at ??= self.now;
   state ??= self.state;
   const trips=Object.create(null),groups=Object.create(null),edges=Object.create(null);
-  const counters=Object.create(null), legs=Object.create(null), blocked=new Map();
+  const counters=Object.create(null), hall=Object.create(null), blocked=new Map();
   const from=time-horizon;
   let index=0;
   for (const [name,j] of journals) {
     if (localOnly && name!==pilot) continue;
     const available=r=>r.time>=from && r.time<time;
-    const routes=new Map();
     for (const t of j.trips) {
       if (!t.route || !available(t) || !t.ready?.level || Math.abs(t.ready.level-state.level)>6) continue;
       add(trips,t.route,publicTrip(t,index));
-      routes.set(t.id,t);
     }
     if (j.open?.route && j.open.started<time)
       add(trips,j.open.route,publicTrip(j.open,index));
@@ -152,13 +150,13 @@ export function routeSnapshot(journals,pilot,{time=Date.now(),epoch,here,at,stat
       if (!comparable(state,a.before)) continue;
       const key=[a.action,a.origin,a.target,a.placement || ""].join("|");
       add(groups,key,a);
-      // Learn the actual forward legs. A walk to a portal or counter
-      // includes any doorway on it. Do not add nested door time twice.
-      const t=routes.get(a.trip);
-      if (a.action==="portal" && t?.route && a.start>=t.depart && (!t.entered || a.end<=t.entered)) {
-        const path=t.route+"/"+(t.via || "");
-        const seen=legs[path] ??= {};
-        if (!seen[a.target] || seen[a.target].time<a.time) seen[a.target]={time:a.time,key};
+      // Different hunts may share a hall exit. Require one verified
+      // starting floor for this placement, never stitch together all
+      // the portals previously used to reach the same hunting area.
+      if (a.action==="portal" && a.ok && a.placement && a.target.endsWith(":hub") &&
+          a.origin.startsWith("inside:"+(a.placement>>>16)+"@") && !a.origin.endsWith("?")) {
+        const gate=a.target+"|"+a.placement;
+        hall[gate]=!(gate in hall) || hall[gate]===key ? key : null;
       }
     }
     index++;
@@ -185,6 +183,6 @@ export function routeSnapshot(journals,pilot,{time=Date.now(),epoch,here,at,stat
   const recent=window.filter(r=>r.near).length, elapsed=Math.min(windowMs,self.active);
   const loops=repeatedRoutes(self.moves.filter(m=>m.time<time && m.session===self.session),
     at,self.progress,{windowMs,returns});
-  return {time,epoch,at,here,trips,edges,legs,counters,loops,
+  return {time,epoch,at,here,trips,edges,hall,counters,loops,
     recent:rate(recent,elapsed),activity:{near:recent,matched:window.filter(r=>r.matched).length,ms:elapsed}};
 }
