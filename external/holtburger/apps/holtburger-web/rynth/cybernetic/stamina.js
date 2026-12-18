@@ -153,15 +153,20 @@ export function repeatedDepletion(d,now) {
   return d?.n>=2 && d.low>=0 && d.low<=.12 && d.at>=0 && d.at<=now && now-d.at<=1800000;
 }
 
+function atSeller(c,seller) {
+  const pose=c.bot.host.snap?.pose;
+  return seller?.guid && seller.guid===c.vendor && seller.kind==="vendor" &&
+    pose?.objCellId && pose.objCellId===seller.objCellId && pose.cellResolved!==false &&
+    seller.cellResolved!==false && distance(pose,seller)<3.8;
+}
+
 // A danger mark belongs to the field where the pilot died. At the
 // other end of a confirmed respawn the healer may already be trading
 // before that mark expires. Only finish the transaction at hand.
 function homeCounter(c,seller) {
   const {memory:m,now,stats}=c, home=m.returnPoint, loss=m.danger;
   const pose=c.bot.host.snap?.pose,hp=stats.vitals[1],st=stats.vitals[3];
-  return seller?.guid && seller.guid===c.vendor && seller.kind==="vendor" &&
-    pose?.objCellId && pose.objCellId===seller.objCellId && isEnvCellId(pose.objCellId) &&
-    pose.cellResolved!==false && seller.cellResolved!==false && distance(pose,seller)<3.8 &&
+  return atSeller(c,seller) && isEnvCellId(pose.objCellId) &&
     home?.objCellId && loss?.pose?.objCellId && !isEnvCellId(home.objCellId) &&
     !isEnvCellId(loss.pose.objCellId) && home.at>=loss.until-120000 && home.at<=now &&
     !(m.injury?.at>home.at) && distance(home,loss.pose)>=720 && distance(home,pose)<=240 &&
@@ -180,7 +185,10 @@ export function staminaNeeds(c,items,room,seller,atCounter=false) {
   // couple of rescue doses left, include a nearby, known +65 counter.
   const topUp=town && !sold && !atCounter && count(items,elixir.wcid)<=2 &&
     Object.values(m.staminaStock || {}).some(q=>q.at<=now && now-q.at<21600000 && q.prices[elixir.wcid]>0);
-  if (c.variant!=="adaptive" || c.expedition || !m.quests.earlyExit || m.assignment || m.withdrawing ||
+  // A kill task still rules out a supply detour. If a sale has already
+  // opened this healer's shop, buy the rescue doses before leaving.
+  if (c.variant!=="adaptive" || c.expedition || !m.quests.earlyExit || m.withdrawing ||
+      m.assignment && !(town && atCounter && atSeller(c,seller)) ||
       m.dungeons?.open || m.fatigue || m.pending || m.recoveringSince!=null ||
       (m.danger?.until>now && !homeCounter(c,seller)) ||
       !(g?.potion===378 && g.elixir===2470 && g.refs?.length && stats.level>=10 &&

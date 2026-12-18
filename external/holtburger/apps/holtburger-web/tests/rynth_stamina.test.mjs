@@ -450,6 +450,35 @@ test("a 411 m supply walk gets one bounded approach to the loaded healer at the 
   assert.equal(c.now-g.start,145115);
 });
 
+test("an active kill task allows a purchase at the current healer without starting a shopping trip",()=>{
+  const {c,h,m,items,vendor,room}=setup();
+  c.research.trade={};
+  m.assignment={contact:33805,progress:0,count:15};
+  const key="shop:1384:2897674496";
+  const pose=h.snap.pose={objCellId:2897674496,x:23,y:20,z:70};
+  const healer={...pose,guid:34,wcid:1384,kind:"vendor",x:24};
+  Object.assign(room,{freeItemSlots:13,main:{free:7}});
+  items[1].stackSize=54640;
+  h.TryGetBurden=()=>87;
+  h.TryGetObjectWcid=()=>1384;
+  Object.assign(vendor,{items:[elixir],sellMultiplier:1.55});
+  const buy=(seller=healer)=>staminaOrder(c,vendor,items,room,key,seller);
+  assert.equal(buy(),undefined);
+  c.vendor=healer.guid;
+  assert.equal(staminaNeeds(c,items,room),undefined);
+  assert.equal(staminaNeeds(c,items,room,healer),undefined);
+  assert.equal(buy().wcid,2470);
+  assert.equal(buy().amount,12);
+  for(const change of [{x:35},{guid:88},{wcid:19},{kind:"other"},{cellResolved:false},{objCellId:2897674497}])
+    assert.equal(buy({...healer,...change}),undefined);
+  c.bot.combat.underAttack=()=>true;
+  assert.equal(buy(),undefined);
+  c.bot.combat.underAttack=()=>false;
+  m.pending={kind:"give"};
+  assert.equal(buy(),undefined);
+  assert.deepEqual(m.assignment,{contact:33805,progress:0,count:15});
+});
+
 test("a distant death mark keeps its travel veto but permits a safe purchase already at the respawn healer",()=>{
   const {c,h,m,vendor,items,room,hp}=setup();
   observeStamina(c,0);
