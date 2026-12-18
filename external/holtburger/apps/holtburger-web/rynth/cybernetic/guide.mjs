@@ -250,14 +250,25 @@ export function dungeonGuide(db, claims, conflicts) {
     hub.contactRefs = refs([wardens]);
   }
 
+  // Three identical display names but separate inbound portals. The
+  // position type 2 destinations in ACE are 01030375, 01040375 and
+  // 01050375 respectively. Each portal also has MinLevel 20.
+  const blackSpawn=new Map([[0x103,7246],[0x104,7244],[0x105,7242]]);
   const sites = [];
   for (const { lb, name } of rows) {
-    if (counts.get(name) !== 1 || !guide.has(name) || lb === hub?.lb) continue;
+    if (!guide.has(name) || lb === hub?.lb) continue;
     const evidence = guide.get(name);
+    const den=name==="Black Spawn Den" && blackSpawn.get(lb) && counts.get(name)===3 &&
+      evidence.some(p=>p.property==="landblocks" && p.value==="0103, 0104, 0105");
+    if (counts.get(name)!==1 && !den) continue;
     const limits = admission(evidence);
     const group = groups.get(lb);
     if (!limits || !group?.length || group.some(p => !Number.isInteger(p.level) || p.level <= 0 || conflicts.has(p.wcid))) continue;
-    const gates = portals.filter(p => p.name === name);
+    const gates = portals.filter(p => p.name === name && (!den || p.wcid===blackSpawn.get(lb)));
+    if (den) {
+      if (gates.length!==1 || limits.max<20) continue;
+      limits.min=Math.max(20,limits.min);
+    }
     // In this release many placements carry only the high 16 bits.
     // Keep the original stamp for evidence. Navigation derives a real
     // LandCell from the local position before dispatching a walk.
@@ -293,7 +304,7 @@ export function dungeonGuide(db, claims, conflicts) {
       alternatePeak: differences.length ? Math.max(...differences.map(c => number(c.value))) : undefined,
       mean: group.reduce((sum,p) => sum + p.level * p.n, 0) / n,
       population: group.map(({ wcid, level, n }) => ({ wcid, level, n })),
-      entrances, shortcut, refs: refs([...differences,...(indirect?.access || []),...evidence.filter(c => ["landblock","level_restriction","min_level",
+      entrances, shortcut, refs: refs([...differences,...(indirect?.access || []),...evidence.filter(c => ["landblock","landblocks","level_restriction","min_level",
         "max_level","level_requirement","map_id","access"].includes(c.property))]) });
   }
   return { hub, sites };

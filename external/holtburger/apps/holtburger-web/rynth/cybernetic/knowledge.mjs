@@ -9,6 +9,7 @@ import { passiveLevels } from "./awareness.js";
 import { surfaceGuide } from "./surface.js";
 import { networkGuide } from "./network.mjs";
 import { trophyGuide } from "./trophy_guide.mjs";
+import { tuskerGuide } from "./tusker.js";
 import { brokerGuide } from "./broker_guide.mjs";
 import { itemMagicGuide } from "./item_magic.js";
 import { townGuide } from "./town_trade.js";
@@ -413,6 +414,9 @@ export function worldModel(db, observations = []) {
          name LIKE '%Gem Seller%' OR name LIKE '%Blacksmith%' OR name LIKE '%Armorer%')
     AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();
   dungeons.network=networkGuide(db,claims,conflicts,undefined,observations);
+  // Several variants share a display name. Resolve these awards by
+  // the exact template, family, level and handbook row.
+  tuskerGuide(handbook(db,"creatures-tusker")?.guide,index,conflicts,dungeons.sites,listed);
   const exits=db.prepare(`SELECT cell objCellId,x,y,z,wcid,name,kind,via
     FROM placement JOIN entity USING(wcid) WHERE kind='portal' AND via='placed'
     AND name IN ('Surface','Surface Exit') AND NOT EXISTS(SELECT 1 FROM conflict c WHERE c.wcid=entity.wcid)`).all();

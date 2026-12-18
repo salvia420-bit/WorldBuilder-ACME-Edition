@@ -759,8 +759,15 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
       // enough to see it, require a fresh sighting after a failed walk.
       if (limitTravel && !p.guid && p.at != null && memory.elapsed - p.at > 30000 &&
           distance(pose, p) <= 48 && memory.places["hunt:" + id]?.streak) continue;
+      // The authorized melee test is limited to a live resident on this
+      // floor. Its path still goes through the dungeon crowd checks.
+      const run=indoor && memory.dungeons?.open;
+      const sample=autonomous && run?.phase==="inside" && run.trial && p.guid && match &&
+        p.objCellId>>>16===run.lb && pose.objCellId>>>16===run.lb && Math.abs(pose.z-p.z)<=3 &&
+        p.level===run.trial.tier && run.trial.residents.includes(p.wcid) &&
+        p.behavior==="Melee" && distance(pose,p)<=32;
       if (p.level && p.level > Math.max(5, stats.level + 3) &&
-          !(autonomous && p.guid && match && trialContact(memory,p))) continue;
+          !sample && !(autonomous && p.guid && match && trialContact(memory,p))) continue;
       const expected = p.level || stats.level;
       const need = stats.vitals[1]?.current / stats.vitals[1]?.max;
       const hard = ["Hard", "Elite", "Legendary"].includes(p.difficulty);
@@ -771,7 +778,7 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
         + (recentLoss ? 35 : 0)
         + (hard ? 20 : 0) + (ranged && need < .7 ? 10 : 0);
       const bonus = q.earlyExit && !quest ? yieldBonus(yields, p.wcid) : 0;
-      add(p, "hunt", (quest ? 100 : p.guid ? 40 : 25) - risk + bonus, 14 + expected,
+      add(p, "hunt", sample ? 120 : (quest ? 100 : p.guid ? 40 : 25) - risk + bonus, 14 + expected,
         bonus ? { yieldBonus: bonus } : {});
     }
     if (p.kind === "portal" && p.wcid !== 31061 && /^(Exit to |Outer Courtyard)/i.test(p.name))

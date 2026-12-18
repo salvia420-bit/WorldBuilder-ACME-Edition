@@ -18,6 +18,7 @@ import { random } from "./memory.js";
 import { passage,portalRecall,recordHunt,sameLanding } from "./recall_magic.js";
 import { delivery, provenReturn, trophyChoices, trophyFor } from "./trophies.js";
 import { dueBonus } from "./broker.js";
+import { testResult, trialWeapon, tuskerTrial } from "./tusker.js";
 import { exitAllowed, exitArrival, exitMatch, nearbyExit } from "./surface.js";
 import { approachHazards, challengePlan, crossesHazard, encounterReview, productiveGroup, recentPeerGroup, recoveryCapacity, townTrial } from "./prospect.js";
 
@@ -70,6 +71,14 @@ export function indoorReceipt(run,e) {
   const mix=run.encounters ??= {known:0,near:0};
   mix.known++;
   if (e.creatureLevel>=.8*e.level && e.creatureLevel<=1.2*e.level) mix.near++;
+  const trial=run.trial;
+  if (trial?.residents.includes(e.wcid) && e.creatureLevel===trial.tier && e.gain>=trial.xp) {
+    run.testWins=(run.testWins || 0)+1;
+    run.testXp=(run.testXp || 0)+e.gain;
+    run.slowestMs=Math.max(run.slowestMs || 0,e.at-(run.firstContact ?? run.lastTest ?? run.entry));
+    run.lastTest=e.at;
+    delete run.firstContact;
+  }
 }
 
 // A withdrawal remains a loss. Keep just enough evidence to consider
@@ -946,6 +955,19 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     }
     const threat = Math.max(s.peak,s.alternatePeak || 0);
     const fit = populationFit(s,level);
+    // Only the verified Facility Hub route can launch a higher Tusker
+    // trial. A projected rest or a redirect in the hall cannot start it.
+    if (s.tusker?.trial && threat>level+2 && !group && !inHub && !afterRest && shortcut &&
+        !s.alternatePeak && !research.evidence?.some(e=>e.predicate==="entryCrowd" &&
+          e.value===s.lb && e.samples>=1 && s.entrances.some(p=>same(p,e)))) {
+      const trial=tuskerTrial(c,s,live);
+      if (trial) {
+        results.push({lb:s.lb,name:s.name,score:trial.score,mean:s.mean,peak:s.peak,n:s.n,
+          nearShare:fit.near,gate:s.shortcut,shortcut:true,trial,entries:prior?.entries || 0,
+          reserve:Math.ceil(.8*stats.vitals[3].max),returnFloor:Math.ceil(.8*hp.max)});
+        continue;
+      }
+    }
     if (group && fit.near<.5) { reject("productiveField"); continue; }
     const shorter = threat>ceiling && shorterVisit(c,prior,threat,pack,stress);
     const ready = threat > ceiling &&
@@ -1079,7 +1101,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   // A good dungeon or a local group avoids the extra leg. Only spend
   // a transfer on a verified gap in the local level distribution.
   let transfer,localPeer;
-  const nearby=options.some(p=>p.nearShare>=.5);
+  const nearby=options.some(p=>p.nearShare>=.5 || p.trial);
   if (paidHunts && !nearby)
     transfer=townChoice(traveller,pose,{paid:paidHunts},admits,live,afterRest,()=>true);
   if (!transfer && sparse && !nearby)
@@ -1358,6 +1380,10 @@ export function dungeonStudy(c,field) {
       prior.withdrawal=withdrawalSample(result);
       if (prior.deaths) prior.provenReturn=provenReturn(result,prior.build);
     }
+    if (run.trial) {
+      if (entered) result.test=prior.test=testResult(run,result);
+      state.testAfter=c.now+(result.test?.safe ? 300000 : loss || closeCall ? 3600000:900000);
+    }
     emit("dungeon-result",result);
     delete state.open;
     run = site = probe = undefined;
@@ -1413,7 +1439,7 @@ export function dungeonStudy(c,field) {
   function select(options,baseline,hurdle,redirects = 0,connection) {
     let best = options[0];
     if (!best || best.score < hurdle) return;
-    if (c.routes && !redirects && !connection && !best.trophy) {
+    if (c.routes && !redirects && !connection && !best.trophy && !best.trial) {
       const pose=bot.host.snap?.pose;
       const choices=options.map(p=>({key:"dungeon:"+p.lb,plan:p,
         hub:!p.direct && p.shortcut && p.gate, approach:!p.direct && !p.shortcut && p.gate,
@@ -1429,14 +1455,17 @@ export function dungeonStudy(c,field) {
     // rate artificially lowered by the break we just requested.
     const prep = connection || (state.preparation?.until > c.now ? state.preparation : null);
     delete state.preparation;
+    const paid=connection?.outdoor?.paid ?? best.paid;
     if (prep) baseline = prep.baseline;
+    if (paid) baseline=paid.fieldRate;
+    if (best.trial) baseline=best.trial.baseline;
     run = state.open = { lb: site.lb, name: site.name, start: prep?.start ?? c.now, xp: prep?.xp ?? m.lastXp,
       baseline, prepMs: connection ? connection.prepMs : prep ? c.now - prep.start : undefined,
-      via:connection?.name,trophy:best.trophy,
+      via:connection?.name,trophy:best.trophy,paid,trial:best.trial,
       gate: best.gate, shortcut: best.shortcut, direct:best.direct, level: c.stats.level, returnFloor:best.returnFloor,
-      stepUp:!!(best.demonstrated || best.firstTier), shorter:best.shorter, redirects };
+      stepUp:!!(best.demonstrated || best.firstTier || best.trial), shorter:best.shorter, redirects };
     const pack = c.pack();
-    emit("dungeon-plan", { ...best, baseline, hurdle, level: c.stats.level, redirects, via:run.via,
+    emit("dungeon-plan", { ...best, paid, baseline, hurdle, level: c.stats.level, redirects, via:run.via,
       hp: c.stats.vitals[1].current, stamina: c.stats.vitals[3].current, targetHp: c.health?.target,
       kits: pack?.kits, kitUses: pack?.kitUses, prepMs:run.prepMs,
       refs: [...site.refs, ...(best.shortcut ? hub.refs : []),
@@ -1598,7 +1627,8 @@ export function dungeonStudy(c,field) {
     const limited = run.stepUp || !(c.pack()?.kitUses >= 3) || hp.current < (exposed ? .9:.8)*hp.max ||
       staminaFraction(c.stats) < (site.peak>=c.stats.level*.9 ? .55:.35) || state.sites[run.lb]?.closeCall ||
       !!run.returnFloor && hp.current < run.returnFloor + .12 * hp.max;
-    return roomPressure(graph,live,site,c.stats.level,excluded,limited,run.cells,c.research.landscape?.doorRange);
+    return roomPressure(graph,live,site,c.stats.level,excluded,limited,run.cells,c.research.landscape?.doorRange,
+      run.trial ? 2 : undefined);
   }
 
   // An arrival in a crowded cell can leave the very first lock active
@@ -1607,7 +1637,8 @@ export function dungeonStudy(c,field) {
   // enemies already below the finishing threshold.
   function releaseGroup(pose,live) {
     const {combat,host,loot}=bot, id=combat.locked;
-    if (!id || run.reason!=="crowded" || !(run.maxCrowd>=4) || run.attempts || run.released ||
+    const urgent=run.trial && ["crowded","reserve","withdrawal","stamina","dry"].includes(run.reason);
+    if (!id || !urgent && (run.reason!=="crowded" || !(run.maxCrowd>=4)) || run.attempts || run.released ||
         run.entry==null || !(c.now-run.exit>=500) || pose.objCellId>>>16!==run.lb ||
         bot.kernel?.action!=="Combat" || !host.RecallToLifestone || m.cooldown.recall>c.now ||
         c.goal || m.pending || c.killPending || loot?.pendingItem || loot?.reservePickup ||
@@ -1867,6 +1898,14 @@ export function dungeonStudy(c,field) {
       const warning = recovery.risk();
       if (warning) return leave(warning,pose);
       if (run.returnFloor && hp.current <= run.returnFloor) return leave("reserve",pose);
+      if (run.trial) {
+        if (!trialWeapon(run,items) || c.health?.vitae || !(c.pack()?.burdenPercent<=100))
+          return leave("reserve",pose);
+        if (bot.combat.locked) run.firstContact ??= c.now;
+        if (staminaFraction(c.stats)<.55) return leave("stamina",pose);
+        if (run.firstContact && c.now-run.firstContact>=60000) return leave("dry",pose);
+        if (!bot.combat.locked && run.testWins>=run.trial.quota) return leave("sampled",pose);
+      }
       if (run.collected && !bot.combat.locked) return leave("trophy",pose);
       // A combat lock can postpone the next route choice until after a
       // whole group has reached us. Keep observing the occupied room
@@ -1877,9 +1916,9 @@ export function dungeonStudy(c,field) {
         const present=pressure.present(pose);
         run.maxPresent=Math.max(run.maxPresent || 0,present);
         run.maxCrowd=Math.max(run.maxCrowd || 0,present);
-        if (present>pressure.limit) {
+        if (present>pressure.limit || run.trial && present>=pressure.limit) {
           run.surrounded ??= c.now;
-          if (present>=pressure.limit+2 || c.now-run.surrounded>=1000) {
+          if (run.trial || present>=pressure.limit+2 || c.now-run.surrounded>=1000) {
             emit("dungeon-group",{lb:run.lb,maximum:present,limit:pressure.limit,
               present,cell:pose.objCellId,combat:!!bot.combat.locked,uses:c.pack()?.kitUses});
             run.crowdSource="present";
@@ -1932,6 +1971,10 @@ export function dungeonStudy(c,field) {
       if (duration > 25000) leave("transfer-failed",pose);
       return;
     }
+    if (run.trial && (!trialWeapon(run,items) || !(c.routeStock?.()?.active>=4) ||
+        c.stats.level!==run.level || hp.current<.95*hp.max || staminaFraction(c.stats)<.75 ||
+        !(c.pack()?.burdenPercent<=95 && c.pack().kitUses>=20) || c.health?.vitae))
+      return leave("preparation",pose);
     if (run.phase === "hub" ? block !== (run.town ? network.lb : hub.lb) || !indoor : indoor && !atBuilding(pose,run.gate))
       return leave("unexpected-landing",pose);
     const gate = run.gate;
@@ -1995,6 +2038,7 @@ export function dungeonStudy(c,field) {
     if (!run) return choices;
     if (run.phase==="surface") return run.surface ? [run.surface]:[];
     if (run.phase === "inside") {
+      if (run.trial && !graph?.has(pose.objCellId)) return [];
       const pressure = pressureAt(graph,live,excluded);
       const goals = roomGoals(graph,pose,trophyChoices(c,pose,choices,graph),run,m,excluded,pressure);
       run.maxAhead=Math.max(run.maxAhead || 0,pressure.maximum);
@@ -2070,6 +2114,9 @@ export function dungeonStudy(c,field) {
         bot.host.RecallToLifestone && clearForRecall(c,pose,live))
       return {kind:"recall",key:"recall",from:pose,network:run.town};
     if (run.phase === "prepare") {
+      if (run.trial && (!trialWeapon(run,items) || !(c.routeStock?.()?.active>=4) ||
+          c.stats.vitals[1].current<run.returnFloor || c.health?.vitae))
+        return finish("preparation");
       const gem = gemIn(items,hub);
       if (!gem || c.stats.level < hub.min || !outside(pose)) return finish("no-transfer");
       return { kind: "travel", key: "hub-gem", guid: gem.guid, wcid: gem.wcid, from: pose, expected: hub.lb };

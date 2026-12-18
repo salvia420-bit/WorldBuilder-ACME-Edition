@@ -53,7 +53,7 @@ export function portalApproach(graph, pose, gate, live) {
 // Placements describe a population, not where today's fight will be.
 // Count distinct live attackable creatures, ignoring weaker bystanders,
 // other floors and rooms separated by more than two open connections.
-export function roomPressure(graph, live, site, level, excluded, depleted, visited, doorRange) {
+export function roomPressure(graph, live, site, level, excluded, depleted, visited, doorRange, limitOverride) {
   const levels = new Map(site.population.map(p=>[p.wcid,p.level]));
   const seen = new Set(), threats = [];
   for (const p of live) {
@@ -118,7 +118,7 @@ export function roomPressure(graph, live, site, level, excluded, depleted, visit
     // beyond melee range. Count distinct, live peers through open
     // passages before committing a tired character to that approach.
     // Never use the wider radius to infer current contact.
-    if (depleted && n>=1 && n<3) n=Math.max(n,scan(id,null,true));
+    if (limitOverride===2 || depleted && n>=1 && n<3) n=Math.max(n,scan(id,null,true));
     // The DAT anchor of a sloped cell is at its low end. Moving to
     // its centre can put us in sight of the group just over the crest.
     if (room.floorZMax - room.floorZMin >= 2) {
@@ -171,7 +171,7 @@ export function roomPressure(graph, live, site, level, excluded, depleted, visit
     slopes.set(id,result);
     return result;
   }
-  const limit=depleted ? 3 : 6;
+  const limit=limitOverride ?? (depleted ? 3 : 6);
   return { around, slope, present:pose=>scan(pose.objCellId,pose),
     follow:mobile?.length>=limit ? {pursuit,ahead} : undefined, limit, maximum:0, blocked:0 };
 }

@@ -1,7 +1,54 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {keepLight,meleeBuild,tradeRoom,shopOrder,needsShop} from "../rynth/cybernetic/economy.js";
-import {upgrade,outfit} from "../rynth/cybernetic/outfit.js";
+import {upgrade,outfit,tuskerWeapon,huntSwap} from "../rynth/cybernetic/outfit.js";
+
+test("a short Tusker hunt uses an identified, affordable weakness and restores the ordinary weapon",()=>{
+  const hand=0x100000, shield=0x200000;
+  const old={guid:1,wcid:4199,name:"Lightning Nekode",validLocations:hand,equipMask:hand,itemType:1};
+  const fire={...old,guid:2,wcid:3796,name:"Flaming Jambiya",equipMask:0};
+  const spear={...fire,guid:3,wcid:7772,name:"Trident"};
+  const guard={...old,guid:4,wcid:44,name:"Shield",itemType:2,validLocations:shield,equipMask:shield};
+  const bag=[old,spear,guard,fire];
+  const record={skill:44,offense:1.03,defense:1,requirements:[]};
+  const known=new Map([
+    [1,{...old,...record,damage:16,variance:.53,burden:133,delay:19,damageType:64}],
+    [2,{...fire,...record,damage:8,variance:.48,burden:29,delay:15,damageType:16}],
+    [3,{...spear,...record,damage:19,variance:.75,burden:850,delay:55,damageType:2}],
+    [4,{...guard,requirements:[],burden:420}],
+  ]);
+  const stats={level:34,skills:{44:{training:3,current:246}},attributes:{3:{current:124}}};
+  const pick=(items=bag,free=3)=>tuskerWeapon(items,known,stats,{main:{free}});
+  assert.equal(pick(bag,1),undefined);
+  assert.equal(pick([old,spear,fire]).item,3);
+  assert.equal(pick([old,guard]),undefined);
+  known.get(2).requirements=[[7,0,35]];
+  assert.equal(pick().item,3);
+  known.get(2).requirements=[];
+  const plan=pick();
+  assert.equal(plan.item,2);
+  assert.equal(plan.previous.item,1);
+  const run={phase:"prepare",trial:{hand:plan}};
+  const m={cooldown:{},dungeons:{open:run}};
+  const c={stats,now:200,memory:m,bot:{combat:{underAttack:()=>false},host:{}},tuskerWeapon:pick};
+  const choose=()=>huntSwap(c,bag,known);
+  assert.equal(choose().key,"hunt-equip");
+  assert.equal(choose().item,2);
+  m.huntHand=plan;
+  old.equipMask=0;
+  fire.equipMask=hand;
+  assert.equal(pick().previous,undefined);
+  assert.equal(choose(),undefined);
+  delete m.dungeons.open;
+  c.bot.combat.locked=true;
+  assert.equal(choose(),undefined);
+  c.bot.combat.locked=false;
+  assert.equal(choose().key,"hunt-restore");
+  assert.equal(choose().item,1);
+  bag.shift();
+  assert.equal(choose(),undefined);
+  assert.equal(m.huntHand,undefined);
+});
 
 test("compare the stowed weapon after a fresh appraisal during an ordinary casting swap",()=>{
   const hand=0x100000,wand=0x1000000,requests=[];

@@ -24,6 +24,7 @@ import { development, healthPriority, travelPriority } from "../rynth/cybernetic
 import { provision, supplyBusy } from "../rynth/cybernetic/provision.js";
 import { createSupplies } from "../rynth/vt/support/supplies.js";
 import { fieldFatigue, fieldRest, fieldWithdrawal } from "../rynth/cybernetic/recovery.js";
+import { tuskerGuide, tuskerTrial } from "../rynth/cybernetic/tusker.js";
 
 const pose = { objCellId: 0x44220001, x: 7, y: 8, z: 8 };
 const entry = { objCellId: 0x78220000, x: 4, y: 8, z: 8, name: "Vault", wcid: 92 };
@@ -48,6 +49,156 @@ function fixture() {
     pack: () => ({ kits: 1 }), research: { dungeons: { hub, sites: [site] }, listed: {} } };
   return { c, events, m: memory, d: dungeonStudy(c) };
 }
+
+function habitat() {
+  const {c,m,events}=fixture();
+  const hand={item:1,wcid:3796,damageType:16};
+  const bag=[...items,{guid:1,wcid:3796,equipMask:0x100000}];
+  const stats=c.stats;
+  stats.level=m.level=34;
+  stats.skills={6:{current:226},44:{current:246,training:3}};
+  stats.vitals={1:{current:161,max:161},3:{current:202,max:220}};
+  c.bot.combat.underAttack=()=>false;
+  c.health={pressure:0,deficit:1,expected:163};
+  const supply={kits:3,kitUses:38,mainFree:4,burdenPercent:93};
+  c.pack=()=>supply;
+  const stock={conversion:2,active:4,elixirs:3};
+  c.routeStock=()=>stock;
+  c.tuskerWeapon=()=>hand;
+  m.armor={bare:0};
+  m.metrics.exitMs=0;
+  m.yields={1484:{n:2,sum:20000}};
+  m.prospects={losses:[],recent:[]};
+  c.research.creatureLevels={1484:50,22519:60};
+  const area={...site,name:"Tusker Habitat",lb:23367,peak:60,mean:60,min:25,max:0,
+    entrances:[{...entry,wcid:22678}],shortcut:{...lobby,wcid:42180,section:25},
+    population:[{wcid:22519,n:40,level:60}],tusker:{xp:17500,trial:true},exits:[{wcid:10850}]};
+  const cell={...pose,objCellId:area.lb*65536+0x177};
+  c.research.dungeons.sites=[area];
+  const d=dungeonStudy(c);
+  return {c,m,d,events,bag,supply,hand,area,stock,stats,cell};
+}
+
+test("Tusker trials require corroborated melee templates, gates and a single population",()=>{
+  const page={tables:[{rows:[["Tusker Liberator","60","17,500","","Bludgeon / Best: Fire, Pierce"]]}]};
+  const index=new Map([[22519,{kind:"creature",family:"tusker",name:"Tusker Liberator",behavior:"Melee",level:60}]]);
+  for(const mode of ["ok","mixed","conflict","award","wrongGate","wrongHub","alternate","missing"]) {
+    const {area}=habitat();
+    delete area.tusker;
+    area.min=1;
+    const listed=mode==="award"?{22519:30000}:{};
+    if(mode==="mixed") area.population.push({wcid:999,level:60,n:1});
+    if(mode==="wrongHub") area.shortcut.wcid++;
+    if(mode==="wrongGate") area.entrances[0].wcid++;
+    if(mode==="alternate") area.alternatePeak=80;
+    tuskerGuide(mode==="missing"?null:page,index,new Set(mode==="conflict"?[22519]:[]),[area],listed);
+    assert.equal(!!area.tusker?.trial,mode==="ok",mode);
+    if(mode==="ok") {
+      assert.equal(listed[22519],17500);
+      assert.equal(area.min,25);
+    }
+  }
+});
+
+test("a first melee trial cannot skip preparation, a verified exit or a better current hunt",()=>{
+  for(const change of [p=>p.stock.active--,p=>p.stock.conversion--,p=>p.stock.elixirs=1,
+      p=>p.supply.kitUses=19,p=>p.supply.burdenPercent=96,p=>p.m.armor.bare=1,
+      p=>p.stats.skills[6].current=204,p=>p.stats.skills[44].current=219,p=>p.stats.vitals[1].current=150,
+      p=>p.c.tuskerWeapon=null,p=>p.area.exits=[],p=>p.m.yields[1484].n--,p=>p.m.assignment={},
+      p=>p.m.prospects.losses=[{at:p.c.now-60000}],p=>p.m.dungeons.testAfter=p.c.now+100,
+      p=>p.m.prospects.recent=[{at:p.c.now-30000,gain:90000}]]) {
+    const p=habitat();
+    assert.equal(tuskerTrial(p.c,p.area,[]).forecast,5833);
+    change(p);
+    assert.equal(tuskerTrial(p.c,p.area,[]),undefined,String(change));
+  }
+});
+
+test("the first higher-level Tusker visit counts real combat, recall and group risk",()=>{
+  for (const mode of ["paid","crowd","loss","swap","slow","wrong","expired"]) {
+    const {d,c,m,bag,stock,cell,area,events}=habitat();
+    assert.ok(d.consider(pose,bag,[]),mode);
+    const run=m.dungeons.open;
+    assert.equal(run.trial.quota,1);
+    if(mode==="swap") bag[1].equipMask=0;
+    const ticket=d.order(pose,bag,true,[]);
+    if(mode==="swap") {
+      assert.equal(ticket,undefined);
+      assert.equal(m.dungeons.open,undefined);
+      continue;
+    }
+    d.sent(ticket);
+    m.elapsed+=10000;
+    d.arrival(lobby.objCellId);
+    if (mode==="expired") stock.active--;
+    d.observe(lobby,bag,[]);
+    if (mode==="expired") {
+      assert.equal(run.reason,"preparation");
+      continue;
+    }
+    assert.equal(run.phase,"hub");
+    m.elapsed+=62000;
+    d.arrival(cell.objCellId);
+    const graph=new Map([[cell.objCellId,{pos:cell,neighbors:[],doors:[]}]]);
+    const pack=[1,2].map(guid=>({...cell,kind:"creature",wcid:22519,guid,x:cell.x+guid}));
+    d.observe(cell,bag,mode==="crowd"?pack:[],graph,new Set());
+    if (mode==="crowd") {
+      assert.equal(run.reason,"crowded");
+      assert.equal(run.maxPresent,2);
+      continue;
+    }
+    assert.equal(run.phase,"inside");
+    c.bot.combat.locked=true;
+    m.elapsed+=8000;
+    d.observe(cell,bag,[],graph,new Set());
+    m.elapsed+=mode==="slow"?61000:30000;
+    if(mode!=="slow") {
+      m.lastXp+=17500;
+      m.metrics.kills++;
+      indoorReceipt(run,{at:c.now,wcid:mode==="wrong"?1484:22519,creatureLevel:60,level:34,gain:17500,pose:cell});
+      c.bot.combat.locked=false;
+    }
+    d.observe(cell,bag,[],graph,new Set());
+    if(mode==="wrong") {
+      assert.equal(run.testWins,undefined);
+      assert.equal(run.phase,"inside");
+      continue;
+    }
+    assert.equal(run.reason,mode==="slow"?"dry":"sampled");
+    if(mode==="slow") continue;
+    assert.equal(run.encounters.near,0);
+    d.sent({kind:"recall"});
+    m.elapsed+=18000;
+    if(mode==="loss") c.stats.vitals[1].current=105;
+    d.arrival(pose.objCellId);
+    d.observe(pose,bag,[]);
+    const result=events.find(e=>e.type==="dungeon-result");
+    assert.equal(result.test.rate,Math.round(17500*60/128));
+    assert.equal(result.test.safe,mode==="paid");
+    assert.equal(result.test.slowestMs,30000);
+    assert.deepEqual(m.dungeons.sites[area.lb].test,result.test);
+  }
+});
+
+test("level 80 requires two quick safe level 60 wins using the same damage type",()=>{
+  const {c,m,area,hand,stats}=habitat();
+  const next={...area,lb:23370,peak:80,tusker:{trial:true,xp:30000},population:[{wcid:1628,n:50,level:80}]};
+  const previous={tier:60,safe:true,damageType:16,rate:8600,hp:161,stamina:220,wins:2,slowestMs:40000};
+  for (const bad of [{wins:1},{safe:false},{hp:170},{slowestMs:60001},{damageType:2},{}]) {
+    m.dungeons.sites[area.lb]={entries:1,test:{...previous,...bad}};
+    assert.equal(!!tuskerTrial(c,next,[]),!Object.keys(bad).length);
+  }
+  assert.equal(tuskerTrial(c,next,[]).quota,1);
+  assert.equal(tuskerTrial(c,area,[]).quota,3);
+  assert.ok(tuskerTrial(c,next,[]).score>tuskerTrial(c,area,[]).score);
+  m.dungeons.sites[area.lb].test.rate=11500;
+  assert.ok(tuskerTrial(c,next,[]).score<tuskerTrial(c,area,[]).score);
+  hand.damageType=2;
+  assert.equal(tuskerTrial(c,next,[]),undefined);
+  hand.damageType=16;
+  stats.skills[6].current=224;
+  assert.equal(tuskerTrial(c,next,[]),undefined);
+});
 
 function exitFixture() {
   const {c,m,events}=fixture();
@@ -2115,6 +2266,13 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
       assert.equal(trip.paid.tripRate,4726);
       assert.equal(trip.paid.fieldRate,3000);
       assert.equal(trip.sparse,undefined);
+      d.arrival(hall.objCellId);
+      d.observe(hall,[],[]);
+      m.elapsed+=30000;
+      d.arrival(outside.objCellId);
+      d.observe(outside,[],[]);
+      assert.equal(m.dungeons.open.baseline,3000);
+      assert.equal(m.dungeons.open.paid.tripRate,4726);
     }
     if (mode==="rest") assert.ok(m.fatigue?.target>120);
   }

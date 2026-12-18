@@ -17,7 +17,7 @@ import { trace } from "./trail.js";
 import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
 import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, shopArrival, protectSupplyRoom, returningStall, stallHeading, townCounters } from "./resupply.js";
-import { outfit, loreOrder, gearRank } from "./outfit.js";
+import { outfit, loreOrder, gearRank, tuskerWeapon, huntSwap } from "./outfit.js";
 import { armorOrder, armorPickup, armorRoom } from "./armor.js";
 import { expedition, isProof } from "./expedition.js";
 import { fieldGoals, supplyKey, trinket } from "./fieldwork.js";
@@ -131,6 +131,8 @@ export function drive(c) {
       adaptive && h.s?.terrainHeightAt ? (x,y)=>h.s.terrainHeightAt(x,y) : undefined);
   }
   let items = [], live = [], next = 0, nextRaise = 0, lastTaskKill, previousLock;
+  if (study && clothes && c.outfit==="auto")
+    c.tuskerWeapon=()=>tuskerWeapon(items,clothes.known,c.stats,h.TryGetPackRoomCached?.());
   if (study) c.routeStock = () => {
     if (!items.length) return;
     const carrying=Object.values(m.trophies || {}).some(t=>!t.paid && items.some(i=>i.guid===t.item));
@@ -448,6 +450,7 @@ export function drive(c) {
           !isEnvCellId(h.snap.pose.objCellId) && combat.underAttack?.()===false)
         return Math.min(acquisition,2.5);
       if (conserving || study?.travelling || dungeon?.travelling) return Math.min(acquisition, 4);
+      if (m.dungeons?.open?.trial && !combat.locked) return Math.min(acquisition,4);
       // Let the current encounter resolve. Only the next acquisition on
       // this walk has to wait until we are within the transit perimeter.
       return c.goal?.closeApproach && !combat.locked ? Math.min(acquisition, 5) : acquisition;
@@ -1623,6 +1626,13 @@ export function drive(c) {
           return;
         }
       }
+      const swap = clothes && !supplyBusy(c) && !c.urgentHeal && huntSwap(c,items,clothes.known);
+      if (swap) {
+        if (h.snap.combatMode===1) return tx.issue(swap);
+        h.ChangeCombatMode(1);
+        next=c.now+1000;
+        return;
+      }
       if (!m.headChange && study?.travelling && !dungeon?.active && !lab.onMission && !transfer?.focus() &&
           !enchant?.busy && enchant?.tick(pose,live,items,true)) return;
       if (!m.headChange && study && !study.active && !dungeon?.active && !lab.onMission && !combat.underAttack?.()) {
@@ -1684,6 +1694,7 @@ export function drive(c) {
       if (dungeon && !lab.onMission && dungeon.consider(pose,items,live)) {
         lab.settle();
         m.exploreUntil = 0;
+        if (m.dungeons?.open?.trial?.hand.previous) return;
         if (m.fatigue) {
           conserving = fatigue.observe(pose);
           return;

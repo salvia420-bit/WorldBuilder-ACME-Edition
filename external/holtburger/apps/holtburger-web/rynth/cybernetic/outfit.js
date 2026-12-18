@@ -29,7 +29,8 @@ export function appraisal(host, item) {
     ...([32768,1].includes(itemType) && {defense:host.TryGetObjectDoubleProperty?.(guid,29)}),
     ...(trinket(item) && { xpSpell: reply.spellBook?.includes(5154) }),
     skill: w?.weapon_skill || prop(48) || item.weaponSkill,
-    ...(w && { damage: w.damage, variance: w.damage_variance, delay: w.weapon_time, offense: w.weapon_offense }),
+    ...(w && { damage: w.damage, damageType:w.damage_type || prop(45),
+      variance: w.damage_variance, delay: w.weapon_time, offense: w.weapon_offense }),
   };
 }
 
@@ -48,6 +49,70 @@ function swings(units) {
     small=Math.floor(units%1600%1200/700);
   return [Math.max(1,1.5*top+middle+small),Math.max(1,3*top+2*middle+small),
     Math.max(1,6*top+4*middle+2*small)];
+}
+
+// For the listed melee Tuskers ACE ResistElectric is .25, ResistPierce
+// and ResistFire are 1.0. Their fire and pierce armor are also lower.
+// Compare conservative appraised rolls, with no credit for new spells.
+// A fast, light blade can beat a spear when both hands cross 1200 BU.
+export function tuskerWeapon(items,known,stats,room) {
+  const heavy=stats.skills?.[44], quick=stats.attributes?.[3]?.current;
+  if (!(quick>0 && heavy?.training===3 && heavy.current>=220)) return;
+  const held=items.find(i=>i.equipMask===HAND), shield=items.find(i=>i.equipMask===SHIELD);
+  const exact=i=>{
+    const row=i && known.get(i.guid);
+    if (row && row.wcid===i.wcid && row.name===i.name && row.validLocations===i.validLocations &&
+        i.itemType===row.itemType && Number.isInteger(row.burden) && row.burden>0 &&
+        !row.restricted && meets(row.requirements,stats)) return row;
+  };
+  const old=exact(held), offhand=shield ? exact(shield)?.burden : 0;
+  if (!old || offhand==null || old.skill!==44 || old.itemType!==1 || old.validLocations!==HAND ||
+      !meanRoll(old) || !Number.isInteger(old.delay)) return;
+  const bestType=p=>p.damageType===16 || p.damageType===2;
+  const info=p=>({item:p.guid,wcid:p.wcid,damageType:p.damageType});
+  if (bestType(old)) return info(old);
+  if (old.damageType!==64 || !(room?.main?.free>=2)) return;
+  const speed=p=>Math.max(.5,Math.min(2,1-quick/300+p.delay/150));
+  const rate=p=>meanRoll(p)/speed(p)/Math.sqrt(swings(p.burden+offhand)[1]);
+  let best;
+  for (const item of items) {
+    if (item.equipMask || item.itemType!==1 || item.validLocations!==HAND) continue;
+    const p=exact(item);
+    if (!p || !bestType(p) || p.skill!==44 || !(p.offense>=1 && p.defense>=1 && p.burden+offhand<1600) ||
+        !(p.delay>=0 && meanRoll(p)>0) || rate(p)<1.2*.25*rate(old) ||
+        best && rate(p)<=rate(best)) continue;
+    best=p;
+  }
+  if (best) return {...info(best),previous:info(old)};
+}
+
+export function huntSwap(c,items,known) {
+  const m=c.memory, run=m.dungeons?.open, old=m.huntHand;
+  if (m.magicSwap || m.headChange || m.withdrawing || m.recoveringSince!=null || m.pending || !items.length) return;
+  const equipped=row=>items.some(i=>i.guid===row.item && i.wcid===row.wcid && i.equipMask===HAND);
+  const ready=!c.bot.combat.locked && c.bot.combat.underAttack?.()===false &&
+    !c.bot.host.snap?.busy && !c.bot.host.snap?.castBusy;
+  if (old && !run) {
+    const previous=items.find(i=>i.guid===old.previous.item && i.wcid===old.previous.wcid);
+    if (!equipped(old) || !previous || previous.equipMask) { delete m.huntHand; return; }
+    const p=known.get(old.previous.item);
+    if (!p) return;
+    if (p.wcid!==previous.wcid || p.name!==previous.name || p.skill!==44 ||
+        p.validLocations!==HAND || p.restricted || !meets(p.requirements,c.stats)) {
+      delete m.huntHand;
+      return;
+    }
+    if (ready && !(m.cooldown["hunt-restore"]>c.now))
+      return {kind:"equip",key:"hunt-restore",item:p.guid,wcid:p.wcid,mask:HAND,huntRestore:true};
+    return;
+  }
+  const hand=run?.trial?.hand;
+  if (!old && ready && run?.phase==="prepare" && hand?.previous && !equipped(hand) &&
+      equipped(hand.previous) && !(m.cooldown["hunt-equip"]>c.now)) {
+    const plan=c.tuskerWeapon?.();
+    if (plan?.item===hand.item && plan.wcid===hand.wcid && plan.damageType===hand.damageType)
+      return {kind:"equip",key:"hunt-equip",item:hand.item,wcid:hand.wcid,mask:HAND,huntHand:hand};
+  }
 }
 
 // The field experiment found a Finesse weapon with two spells on a
@@ -154,6 +219,7 @@ export function upgrade(items, known, stats, memory, room, experiment = !!memory
           !(room?.main?.free >= 1)))) continue;
     const replaced = overlap[0] && get(overlap[0]);
     if (mask === HAND && i.itemType === 1 && !i.equipMask) {
+      if (memory.huntHand || memory.dungeons?.open?.trial?.hand) continue;
       // For a trained Soldier, demand a strict improvement in the
       // appraised roll without a slower animation or lower offense.
       if (stats.skills?.[p.skill]?.training !== 3 || !meanRoll(p) ||

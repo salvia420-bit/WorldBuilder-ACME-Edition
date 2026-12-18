@@ -273,6 +273,13 @@ export function transactions(c) {
     h.releaseItemAction(owner);
     m.pending = null;
     if (p.broker) brokerResult(c,p,ok);
+    if (p.kind==="equip" && (p.huntHand || p.huntRestore)) {
+      if (ok && p.huntHand) m.huntHand=p.huntHand;
+      if (ok && p.huntRestore) delete m.huntHand;
+      if (!ok) m.cooldown[p.key]=c.now+120000;
+      c.emit("hunt-weapon",{wcid:p.wcid,damageType:p.huntHand?.damageType,
+        restore:!!p.huntRestore,confirmed:ok});
+    }
     if (p.batch && p.sent && (!ok || sold.remaining.length)) {
       const site=m.markets?.[p.key];
       if (site) {
