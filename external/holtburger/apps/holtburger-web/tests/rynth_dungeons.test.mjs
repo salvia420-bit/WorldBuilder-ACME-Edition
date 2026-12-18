@@ -2467,7 +2467,8 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
   }
   // Six out of six peers can still be a very poor current hunt.
   // With no fights left in the sample the same safe route remains valid.
-  for (const mode of ["cheaper","near","contact","trial","wins","weak","late","slower","unknown"]) {
+  for (const mode of ["cheaper","near","contact","trial","wins","weak","late","slower","unknown",
+      "recall","empty","no-link","strong","busy","saw-peer","cold","no-stock","arrived-cold"]) {
     const {c,m,events,other}=make(true);
     const field={active:true,canUpgrade:false,finish(reason){this.active=false;this.reason=reason;}};
     const study=dungeonStudy(c,field);
@@ -2482,10 +2483,30 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
       remaining:mode==="near"?450:1800,trial:mode==="trial",localWins:mode==="wins"};
     if (mode==="contact") evidence(m.prospects,"combat-yield",{wcid:44,gain:2000,pose,at:c.now-60000});
     if (mode==="slower") evidence(m.prospects,"combat-yield",{wcid:5,gain:20500,pose,at:c.now-60000});
-    study.consider(pose,[],mode==="unknown"?undefined:[]);
+    const town=c.research.dungeons.network.towns[0];
+    if (["recall","empty","no-link","strong","busy","saw-peer","cold","no-stock","arrived-cold"].includes(mode)) {
+      const link={...town.gate,mask:1,landing:town.landing,dungeon:other.lb,
+        level:c.stats.level,at:c.now-300000,near:5,known:5,rate:8000};
+      m.portalLinks=mode==="no-link"?{}:{last:link};
+      m.portalHunts={[link.wcid]:link};
+      Object.assign(c.bot.host,{CastSelf:()=>true,TryGetKnownSpells:()=>[2645],
+        TryGetSpellRecord:id=>({id,power:100,school:3,isSelfTargeted:true})});
+      c.research.itemMagic={travel:{lastRecall:2645}};
+      c.magic={tier:3,training:2,current:135,mana:50,focus:true,caster:true,lastRecall:true,
+        tapers:3,copper:mode==="no-stock"?0:1};
+      Object.assign(m.prospects.open,{start:c.now-50000,remaining:90,source:"sighting",samples:1,
+        mix:{total:10,matches:mode==="strong"?4:1},matched:mode==="saw-peer"?1:0,
+        arrived:mode==="recall"?undefined:c.now-9000});
+      if (mode==="empty") m.prospects.challengeAfter=c.now+50000;
+      if (mode==="cold") m.dungeons.sites[other.lb].until=c.now+1;
+      if (mode==="arrived-cold") m.dungeons.networkAfter=c.now+1;
+    }
+    study.consider(pose,[],mode==="unknown"?undefined:mode==="busy"?[{...pose,wcid:5,kind:"creature"}]:[]);
     const trip=events.find(e=>e.type==="field-transit-plan");
-    assert.equal(trip?.dungeon,mode==="cheaper"?other.lb:undefined,mode);
-    assert.equal(field.reason,mode==="cheaper"?"upgrade":undefined,mode);
+    const expected=["cheaper","recall","empty"].includes(mode);
+    assert.equal(trip?.dungeon,expected?other.lb:undefined,mode);
+    assert.equal(field.reason,expected?"upgrade":undefined,mode);
+    if (expected && mode!=="cheaper") assert.equal(study.order(pose,[],true,[]).spell,2645);
   }
   for (const mode of ["paid","fresh","fast","busy","nearby","group","uncertain","stale","blocked",
       "injury","changed","death","fewer","burden","door","rest"]) {

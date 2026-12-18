@@ -931,12 +931,14 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     hp.current >= .9*hp.max && (afterRest || stamina>=.65) && stress<=.4 &&
     (!health?.vitae || research.dungeons.network && recoveryCapacity(c)) &&
     health?.deficit<=3 && pack?.kitUses>=(research.dungeons.network ? 5 : 6) && pack.burdenPercent<150 &&
-    (onward || !(history?.transferAfter>c.now)) && !(m.prospects?.challengeAfter>c.now) &&
-    !(m.cooldown.recall>c.now);
-  const sample=readyToTravel && encounterReview(c);
+    (onward || !(history?.transferAfter>c.now)) && !(m.cooldown.recall>c.now);
+  // A failed field search cools down other field searches. A personal
+  // dungeon with a better measured rate has its own respawn clock.
+  const explore=readyToTravel && !(m.prospects?.challengeAfter>c.now);
+  const sample=explore && encounterReview(c);
   const paidHunts=readyToTravel && !onward && pack.burdenPercent<=100 && pack.kitUses>=8 &&
     payingHunts(c,pose,live);
-  const sparse=readyToTravel && !group && !onward && research.dungeons.network && !health?.vitae &&
+  const sparse=explore && !group && !onward && research.dungeons.network && !health?.vitae &&
     pack.burdenPercent<=100 && pack.kitUses>=8 && sparseHunt(c,pose,live);
   // A forecast is used only to decide whether to rest. Do not mutate
   // the live vitals or record a destination before the next review.
@@ -1520,9 +1522,16 @@ export function dungeonStudy(c,field) {
     // off cooldown. Compare only a faster personal earning route.
     const walk=m.prospects?.open;
     const committed=field?.active && !field.canUpgrade;
+    // A single sighting mixed into a low group often costs more in
+    // fruitless searching than in walking. A personal portal can skip
+    // both, even after the pilot has reached the empty waypoint.
+    const thin=walk?.source==="sighting" && walk.samples===1 && !walk.personal &&
+      !walk.awardNearby && !walk.recentPeer && !(walk.placed>=2) && !walk.matched && !walk.near &&
+      walk.mix?.total>=6 && walk.mix.matches*3<walk.mix.total && c.now-walk.start>=30000;
+    const distant=walk?.arrived==null && walk?.remaining>=1000 && c.now-walk.start>=90000;
     const compare=committed && walk?.challenge && !walk.short && !walk.trial && !walk.contract &&
-      !walk.recovering && !walk.localWins && !walk.corroborated && walk.arrived==null &&
-      walk.remaining>=1000 && c.now-walk.start>=90000 && c.routes?.hunts &&
+      !walk.recovering && !walk.localWins && !walk.corroborated && c.routes?.hunts &&
+      (thin || distant) &&
       !(m.prospects.recent || []).some(p=>p.at>=walk.start && p.at<=c.now &&
         p.gain>0 && nearLevel(c.stats.level,c.research.creatureLevels?.[p.wcid]));
     if (run || committed && !compare || state.recovery || c.now < check || c.needsGrounds?.(pose) ||
@@ -1548,7 +1557,7 @@ export function dungeonStudy(c,field) {
       // Use the same network estimate as route selection, plus the
       // time for a full ordinary recall when the gate is near home.
       const transit=route.direct ? 10000 : route.home ? 105000 : 85000;
-      if (!((approach+plan.metres)*200+transit<walk.remaining*200)) return;
+      if (!(thin && route.direct) && !(distant && (approach+plan.metres)*200+transit<walk.remaining*200)) return;
     }
     const shop=field && !field.active && !route && !assessment.delivery && !eligible[0]?.trophy &&
       scrollRest(c,pose,items,live,admission(c),c.pack());
