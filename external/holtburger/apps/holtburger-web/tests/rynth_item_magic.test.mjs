@@ -1471,7 +1471,7 @@ test("the campaign uses RynthSuite only during a quiet weapon swap and waits for
   }
 });
 
-import { linkCandidate,linkedRecall,portalCandidate,portalRecall,recordHunt,passage,travelReady }
+import { linkCandidate,linkedRecall,portalCandidate,portalRecall,recordHunt,passage,travelReady,stoneGoal }
   from "../rynth/cybernetic/recall_magic.js";
 
 function traveller() {
@@ -1507,6 +1507,51 @@ function traveller() {
   const remember=(override={})=>recordHunt(c,pass(),{...trip,...override});
   return {...f,tx:transactions(c),known,sent,equip,gate,landing,probe,stone,pass,remember};
 }
+
+test("a supplied caster can measure a first sheltered life stone trip before tier III",()=>{
+  const {c,m,host,row,sheet,items,stone,pose,landing}=traveller();
+  row.current=row.base=119;
+  m.auraAt=c.now-1000;
+  c.stats.vitals[5].max=116;
+  c.life={conversion:{training:2,current:50}};
+  items.find(p=>p.wcid===20631).stackSize=18;
+  sheet();
+  const at={...pose,x:pose.x+145};
+  const ask=(live=[])=>stoneGoal(c,at,live);
+  const tie=(live=[stone])=>linkCandidate(c,pose,live);
+  const leg={kind:"recall",from:landing,network:42820};
+  assert.equal(travelReady(c,"tie"),undefined);
+  const visit=ask();
+  assert.equal(visit.errand,"tie");
+  assert.equal(visit.objCellId,pose.objCellId);
+  assert.equal(stoneGoal(c,pose,[]),undefined);
+  assert.equal(stoneGoal(c,landing,[]),undefined);
+  assert.equal(ask([{...at,kind:"creature"}]),undefined);
+  (m.places??={})[visit.key]={at:c.now};
+  assert.equal(ask(),undefined,"do not revisit the same landing");
+  assert.equal(tie().spell,2644);
+  assert.equal(tie([stone,{...pose,kind:"creature"}]),undefined);
+  host.TryGetObjectDescFlags=id=>[89,91].includes(id)?0x4000:0;
+  assert.equal(tie([stone,{...stone,guid:91}]),undefined);
+  for(const [obj,k,v] of [[c.life.conversion,"current",49],[m,"auraAt",undefined],
+      [m,"injury",{at:c.now-12000}],[c.magic,"current",114],[c.magic,"copper",2],
+      [c.magic,"tapers",8],[c.magic,"mana",49],[host,"nearbyRangeM",24],
+      [c.stats.vitals[1],"current",83],[c.stats.vitals[3],"current",46],[c,"health",{vitae:{}}]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(tie(),undefined,k);
+    obj[k]=old;
+  }
+  assert.equal(linkedRecall(c,landing,leg,[]),undefined);
+  m.magicLink={...stone,at:c.now};
+  assert.equal(linkedRecall(c,landing,leg,[]).spell,1635);
+  assert.equal(linkedRecall(c,landing,leg,[{...landing,kind:"creature"}]),undefined);
+  assert.equal(linkedRecall(c,landing,{...leg,rescue:true},[]),undefined);
+  assert.equal(linkedRecall(c,landing,{...leg,returnTrip:true},[]),undefined);
+  assert.equal(linkedRecall(c,{...landing,objCellId:0x87650101},leg,[]),undefined);
+  assert.equal(travelReady(c,"primaryRecall"),undefined);
+  m.magicReturnAt=c.now;
+  assert.equal(linkedRecall(c,landing,leg,[]),undefined);
+});
 
 test("life stone location, book, skill, surplus components and mana must all be real",()=>{
   const {c,m,host,row,sheet,stone,pose,landing,known}=traveller();

@@ -225,7 +225,7 @@ export function weaponMagic(c,tx,known) {
   function travel(pose,live,items,order,onSent,check) {
     if (job || !c.magic?.focus || bot.combat.locked || m.pending || supplyBusy(c) ||
         m.recoveringSince!=null || !pose?.objCellId || m.cooldown[order.key]>c.now) return false;
-    const verify=check || (order.kind==="recall" ? p=>linkedRecall(c,p,order) :
+    const verify=check || (order.kind==="recall" ? (p,l)=>linkedRecall(c,p,order,l) :
       order.kind==="portal-recall" ? p=>portalRecall(c,p,order) : undefined);
     const request=verify?.(pose,live);
     if (!request) return false;

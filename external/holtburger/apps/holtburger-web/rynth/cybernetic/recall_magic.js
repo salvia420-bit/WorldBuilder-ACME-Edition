@@ -3,7 +3,7 @@
 import { distance } from "./trail.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { SCHOOL } from "../skill_cap.js";
-import { travelSpells } from "./item_magic.js";
+import { studyTier, travelSpells } from "./item_magic.js";
 
 const outside=p=>!!p?.objCellId && (p.objCellId & 65535)>0 && (p.objCellId & 65535)<=64;
 const matches=(p,q)=>outside(p) && outside(q) && distance(p,q)<=12;
@@ -14,12 +14,35 @@ const available=(c,gate)=>gate?.wcid>0 && gate.name && Number.isInteger(gate.mas
   c.stats.level>=(gate.min || 1) && c.stats.level<=(gate.max || 275) &&
   !(c.memory.dungeons?.portals?.[gate.wcid]?.until>c.now);
 
+// Measure a first life stone link and return in the field, with
+// components to spare and a physical recall available on failure.
+// Never lower a portal, combat, rescue or dungeon threshold.
+function firstReturn(c,pose,live) {
+  const {memory:m,magic:s,stats,bot:{combat,host},now}=c;
+  if (s?.tier!==2 || !s.tie || !s.recall || m.magicReturnAt!=null) return false;
+  const hp=stats?.vitals?.[1], st=stats?.vitals?.[3];
+  return outside(pose) && !m.assignment && !m.pending &&
+    !m.withdrawing && !m.fatigue && m.recoveringSince==null && !(m.danger?.until>now) &&
+    !(m.injury?.at>now-45000) && !c.health?.vitae && !combat.locked &&
+    host.RecallToLifestone && combat.underAttack?.()===false &&
+    hp?.max>0 && hp.current>=.95*hp.max && st?.max>0 && st.current>=.7*st.max &&
+    s.current>=115 && studyTier(c)===3 &&
+    c.life.conversion.current>=50 && s.copper>=3 && s.tapers>=9 &&
+    (host.nearbyRangeM>=48 || host.nearbyRangeM===0) && Array.isArray(live) &&
+    !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48));
+}
+
 export function travelReady(c,kind) {
+  return ready(c,kind,false);
+}
+
+function ready(c,kind,practice) {
   const {magic:s,bot:{host:h},memory:m,now}=c;
   const [id,,power]=travelSpells[kind] || [];
   const tie=/tie$/i.test(kind),threshold=tie?2:1;
   if (!id || c.research?.itemMagic?.travel?.[kind]!==id || !(s?.training>=2 &&
-      s.tier>=(power===150 ? 4:3) && s.current>=power+35 && s.focus && s.caster &&
+      (s.tier>=(power===150 ? 4:3) && s.current>=power+35 ||
+        practice && (kind==="tie" || kind==="recall") && s.current>=power+15) && s.focus && s.caster &&
       s[kind] && s.mana>=50 && s.tapers>=3*threshold && s.copper>=threshold) ||
       m.cooldown["spell:"+id]>now) return;
   const spell=h.TryGetSpellRecord?.(id);
@@ -28,12 +51,32 @@ export function travelReady(c,kind) {
   return id;
 }
 
+// A scrivener and an archmage can be a short walk from the physical
+// bind. Walk to the verified landing once after stocking up. The
+// actual spell still requires a single matching live stone in range.
+export function stoneGoal(c,pose,live) {
+  const {memory:m,bot:{host:h,combat},now}=c,home=m.returnPoint;
+  if (!c.magic?.tie || m.magicLink || !outside(home) || !outside(pose) || !h.CastSpellAt ||
+      !(home.at<=now && now-home.at<=7200000) || m.pending || m.assignment || m.fatigue ||
+      m.withdrawing || m.dungeons?.open || m.prospects?.open || m.danger?.until>now ||
+      m.recoveringSince!=null || combat.locked || combat.underAttack?.()!==false ||
+      !Array.isArray(live) || live.some(p=>p.kind==="creature" && !(distance(pose,p)>36))) return;
+  const key="revisit:tie:"+home.objCellId,metres=distance(pose,home);
+  if (!(metres>8 && metres<=320) || m.cooldown[key]>now || m.places?.[key]?.at>=home.at) return;
+  const practice=firstReturn(c,pose,live);
+  if (!ready(c,"tie",practice) || !ready(c,"recall",practice) ||
+      c.research.stones?.filter(p=>matches(p,home)).length!==1) return;
+  return {...point(home),kind:"revisit",key,name:"Life Stone",errand:"tie",
+    distance:metres,score:200};
+}
+
 export function linkCandidate(c,pose,live) {
   const {memory:m,bot:{host:h}}=c, home=m.returnPoint;
   if (m.magicLink || !matches(pose,home) || !(home.at<=c.now && c.now-home.at<=7200000) ||
       !h.CastSpellAt || !Array.isArray(live)) return;
-  const spell=travelReady(c,"tie");
-  if (!spell || !travelReady(c,"recall")) return;
+  const practice=firstReturn(c,pose,live);
+  const spell=ready(c,"tie",practice);
+  if (!spell || !ready(c,"recall",practice)) return;
   const candidates=live.filter(p=>p.guid && p.wcid && matches(p,home) && distance(pose,p)<=10 &&
     (h.TryGetObjectDescFlags?.(p.guid)&0x4000) && c.research.stones?.some(s=>
       s.wcid===p.wcid && s.name===p.name && distance(s,p)<1));
@@ -42,13 +85,15 @@ export function linkCandidate(c,pose,live) {
   return {kind:"tie",key:"spell:"+spell,spell,guid:p.guid,wcid:p.wcid,stone:point(p)};
 }
 
-export function linkedRecall(c,pose,order) {
+export function linkedRecall(c,pose,order,live) {
   const {memory:m,bot:{host:h}}=c;
   const link=m.magicLink;
   if (order?.kind!=="recall" || !pose?.objCellId || !h.CastSelf ||
       !matches(link,m.returnPoint) || !(link.at<=c.now) ||
       (!isEnvCellId(pose.objCellId) && distance(link,pose)<=24)) return;
-  const spell=travelReady(c,"recall");
+  const practice=!order.rescue && !order.returnTrip && (order.buyer || order.supplier || order.network) &&
+    firstReturn(c,pose,live);
+  const spell=ready(c,"recall",practice);
   if (spell) return {...order,spell,landing:point(link)};
 }
 

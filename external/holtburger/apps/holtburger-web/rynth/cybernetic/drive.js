@@ -26,6 +26,7 @@ import { sameObject } from "./necklace.js";
 import { development, healthPriority, travelPriority } from "./development.js";
 import { readiness } from "./readiness.js";
 import { itemSheet, itemTraining, magicRank } from "./item_magic.js";
+import { stoneGoal } from "./recall_magic.js";
 import { lifeSheet, lifeTraining, lifeRank, lifeInventory } from "./life_magic.js";
 import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_shop.js";
 import { elixirRoom, lootCeiling, lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
@@ -910,7 +911,7 @@ export function drive(c) {
       : adaptive && !trip ? roamOptions(rankedOptions, m, pose, c.now<divertAfter) : rankedOptions;
     const blocked = exclusions();
     const handIn=trading && !conserving && !withdrawing &&
-      (trophyGoal(c,pose,items) || brokerGoal(c,pose,items));
+      (trophyGoal(c,pose,items) || brokerGoal(c,pose,items) || !counters && stoneGoal(c,pose,live));
     const directed = dungeon?.active ? dungeon.options(pose, live, rankedOptions,graph,blocked)
       : study && !handIn && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose,live) : preferred;
     // Both walks can still change after geometry, safety and stall
@@ -1067,7 +1068,7 @@ export function drive(c) {
       if (isEnvCellId(pose.objCellId)) return c.finish("superseded");
       if (m.metrics.kills > goal.initialKills && m.lastXp > goal.initialXp)
         return c.finish(d <= 48 ? "success" : "superseded");
-      if (d < 4) return c.finish("dry");
+      if (d < 4) return c.finish(goal.errand==="tie" ? "success":"dry");
     }
     if (goal.kind === "retrace") {
       if (m.lastXp > goal.initialXp) return c.finish("success");
@@ -1690,7 +1691,7 @@ export function drive(c) {
         // route. The usual terrain, door and safety planner still runs.
         if (!transfer?.focus() && !m.roaming?.departing) {
           const counters=townCounters(c,pose,items,live);
-          if (counters || brokerGoal(c,pose,items)) {
+          if (counters || brokerGoal(c,pose,items) || stoneGoal(c,pose,live)) {
             choose(pose,counters);
             if (c.goal) return follow(pose);
             return;
