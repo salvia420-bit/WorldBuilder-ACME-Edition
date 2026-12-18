@@ -4,6 +4,8 @@ export const distance = (a, b) => Math.hypot(
   worldX(a.objCellId, a.x) - worldX(b.objCellId, b.x),
   worldY(a.objCellId, a.y) - worldY(b.objCellId, b.y), a.z - b.z);
 
+export const outdoorTile = (x,y) => Math.floor(x/24) + "," + Math.floor(y/24);
+
 // The endpoints of two parallel steps can occupy different 24 m
 // tiles while covering the same patch. Use actual outdoor positions,
 // including the middle of the proposed step. A long stop counts once.

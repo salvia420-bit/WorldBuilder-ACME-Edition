@@ -4,7 +4,7 @@ import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js
 import { findPath, findExitPath, toLegs, isUprightDoor, walkableExitDoor, edgeKey } from "../indoor_router.js";
 import { count, needsShop, outOfKits, marketRoute, healingKit, lowKit, kitLimit, kitTarget, retrySupplier, reserveKit, paidOffers } from "./economy.js";
 import { utility, random } from "./memory.js";
-import { distance } from "./trail.js";
+import { distance, outdoorTile } from "./trail.js";
 import { productiveAreas } from "./grounds.js";
 import { poorAward, yieldBonus } from "./yields.js";
 import { doorCost, doorGraph } from "./doors.js";
@@ -25,7 +25,7 @@ export function distanceToGoal(pose, goal) {
 
 export function tile(p) {
   return isEnvCellId(p.objCellId) ? String(p.objCellId)
-    : [Math.floor(worldX(p.objCellId, p.x) / 24), Math.floor(worldY(p.objCellId, p.y) / 24)].join(",");
+    : outdoorTile(worldX(p.objCellId, p.x), worldY(p.objCellId, p.y));
 }
 
 // A short alternative gets its own tile, visit history and utility.

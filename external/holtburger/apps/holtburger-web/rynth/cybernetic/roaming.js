@@ -1,7 +1,7 @@
 // A productive loop never trips the XP watchdog. Use the path actually
 // travelled, including motion between fights, to detect a return to it.
 import { isEnvCellId, worldX, worldY } from "../nav_frame.js";
-import { distance, trailOverlap } from "./trail.js";
+import { distance, outdoorTile, trailOverlap } from "./trail.js";
 import { healer } from "./economy.js";
 import { crossesWall } from "./terrain.js";
 import { avoidLoss, screenedResident, trialContact } from "./prospect.js";
@@ -737,7 +737,20 @@ function freshScout(options,m,pose) {
       m.withdrawing || m.fatigue || m.danger?.until>m.elapsed || !m.roaming.recent?.length) return;
   const here=point(pose), cost=g=>trailOverlap(m.roaming.recent,m.elapsed,here,point(g));
   const prior=cost(first);
-  if (prior<10) return;
+  // A gap in the old visit map can score as new even when the walk
+  // to it covers a familiar street. Break close ties on full steps
+  // only, and never trade a fresh recent path for an older discovery.
+  if (prior<10) {
+    if (!m.visits || first.distance<36) return;
+    const unexplored=g=>{
+      const [x,y]=point(g);
+      return !m.visits[outdoorTile(x,y)] &&
+        !m.visits[outdoorTile((here[0]+x)/2,(here[1]+y)/2)];
+    };
+    if (unexplored(first)) return;
+    return options.find(g=>g!==first && eligible(g) && g.distance>=36 &&
+      g.score>=first.score-12 && unexplored(g) && cost(g)<=prior);
+  }
   let best, gain=0;
   for (const g of options.slice(1)) {
     if (!eligible(g) || g.score<first.score-36) continue;

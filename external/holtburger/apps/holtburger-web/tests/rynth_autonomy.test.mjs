@@ -338,6 +338,32 @@ test("ordinary exploration favours fresh ground before declaring a loop, includi
   assert.equal(choose()[0],east);
 });
 
+test("a new endpoint across familiar ground loses a close tie to an unexplored approach",()=>{
+  const from={objCellId:0x9eb40039,x:184,y:80,z:7};
+  const east={...from,objCellId:0x9fb40009,x:40,kind:"scout",score:90,distance:48};
+  const north={...from,y:128,kind:"scout",score:84,distance:48};
+  const x=worldX(from.objCellId,from.x), y=worldY(from.objCellId,from.y);
+  const visited=(a,b)=>Math.floor(a/24)+","+Math.floor(b/24);
+  const m={elapsed:3600000,visits:{[visited(x+24,y)]:3},roaming:{recent:[{at:3600000,xy:[x,y]}]}};
+  const choose=(other=north)=>roamOptions([east,other],m,from);
+  assert.equal(choose()[0].y,north.y);
+  assert.equal(choose()[1],east);
+  assert.equal(choose({...north,score:70})[0],east);
+  assert.equal(choose({...north,distance:24,y:104,shortStep:true})[0],east);
+  assert.equal(choose({...north,comparison:1})[0],east);
+  m.visits[visited(x,y+24)]=1;
+  assert.equal(choose()[0],east);
+  delete m.visits[visited(x,y+24)];
+  m.roaming.recent.unshift({at:m.elapsed-90000,xy:[x,y+48]});
+  assert.equal(choose()[0],east);
+  m.roaming.recent.shift();
+  m.fatigue={};
+  assert.equal(choose()[0],east);
+  delete m.fatigue;
+  m.prospects={open:{key:"target"}};
+  assert.equal(choose()[0],east);
+});
+
 test("a quick diversion remembers the approach only after leaving it and keeps the only safe way back",()=>{
   const from={...pose,x:84,y:80},x=worldX(from.objCellId,84),y=worldY(from.objCellId,80);
   const west={...from,x:36,kind:"scout",key:"west",distance:48,score:90};
