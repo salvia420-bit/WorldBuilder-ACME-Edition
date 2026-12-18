@@ -592,7 +592,7 @@ export function drive(c) {
       study && m.withdrawing && (m.withdrawalOrigin?.pursuer ||
         m.withdrawalOrigin?.crowd && staminaFraction(c.stats)<=.15) ||
       study && combat.locked && (hp?.current<.45*hp.max ||
-        hp?.current<=.8*hp.max && staminaFraction(c.stats)<=.4)
+        (hp?.current<=.8*hp.max || combat.underAttack?.()===true) && staminaFraction(c.stats)<=.4)
       ? nearby(h) : undefined;
     withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless,contact,
       dungeon && (nursing || prepare) ? ()=>dungeon.refillAfterRest(pose,items,contact) : undefined);

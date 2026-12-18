@@ -78,6 +78,19 @@ function pressed(c,pose,foes) {
     close.some(p=>levels[p.wcid]>=.6*c.stats.level);
 }
 
+// A kit can restore the entire HP bar while a group of weak attackers
+// drains the stamina needed to use the next one. At the handoff between
+// fights there may be no lock. This starts a walk, never a cancellation.
+function drainingPack(c,pose,foes) {
+  const levels=c.research?.creatureLevels;
+  if (!levels || !(c.stats.level>=10) || c.bot.combat.underAttack?.()!==true) return false;
+  const close=new Map();
+  for (const p of foes) if (distance(pose,p)<=12) close.set(p.guid,levels[p.wcid]);
+  if (close.size<4) return false;
+  const known=[...close.values()];
+  return known.every(level=>level>0) && known.filter(level=>level<.8*c.stats.level).length>known.length/2;
+}
+
 // A lone ranged attacker can drain stamina while staying just outside
 // the four metre recovery scan. Check the live group before and again
 // after releasing a motionless retreat, with no general range increase.
@@ -690,12 +703,16 @@ export function fieldWithdrawal(c) {
     }
     if (field && !active && !m.assignment && !m.dungeons?.open && !m.pending &&
         !c.goal?.quest && !c.goal?.search && !c.goal?.nest && !c.goal?.investigation &&
-        hp.current<=.8*hp.max && reserve<=.4 && recent.some(r=>r.hp-hp.current>=.10*hp.max)) {
+        reserve!=null && reserve<=.4) {
+      const hurt=hp.current<=.8*hp.max && recent.some(r=>r.hp-hp.current>=.10*hp.max);
+      const drain=recent.some(r=>r.reserve!=null && r.reserve-reserve>=.12);
       const foes=fieldFoes(bot.host,pose,live);
-      if (pressed(c,pose,foes)) breakAway={pose:{...pose},at:c.now,crowd:true};
+      if (drain && drainingPack(c,pose,foes))
+        breakAway={pose:{...pose},at:c.now,crowd:true,drain:true};
+      else if (hurt && pressed(c,pose,foes)) breakAway={pose:{...pose},at:c.now,crowd:true};
       // A level-20 caster drained seven charges from a level-21 fighter.
       // A heal or elixir alone cannot show that the fight is improving.
-      const caster=!hunt && !noKits && c.kitUses>0 && loneCaster(c,foes);
+      const caster=hurt && !hunt && !noKits && c.kitUses>0 && loneCaster(c,foes);
       if (caster && recent.some(r=>r.id===caster && r.uses-c.kitUses>=2) &&
           recent.some(r=>r.id===caster && r.hp-hp.current>=.25*hp.max))
         breakAway={pose:{...pose},at:c.now,caster};
@@ -735,7 +752,7 @@ export function fieldWithdrawal(c) {
       c.emit("retreat-extended",{pursuer:chased,hp:hp.current,stamina:c.stats.vitals[3].current,
         elapsedMs:c.now-breakAway.at,limit});
     }
-    if (field) recent.push({ hp: hp.current, at: c.now, id:bot.combat.locked, uses:c.kitUses });
+    if (field) recent.push({ hp: hp.current, reserve, at: c.now, id:bot.combat.locked, uses:c.kitUses });
     const landing = !!field && (m.dungeons?.recoverUntil > c.now && hp.current < hp.max * .5 ||
       noKits && m.resupply?.until>c.now && m.returnPoint?.at<=c.now && c.now-m.returnPoint.at<120000 &&
       hp.current<hp.max*.65);
@@ -837,7 +854,8 @@ export function fieldWithdrawal(c) {
         stamina: c.stats?.vitals?.[3]?.current,
         hunt:breakAway ? hunt?.target : undefined, enRoute:breakAway?.enRoute || undefined,
         preContact:breakAway?.preContact || undefined,
-        pair:breakAway?.pair,crowd:breakAway?.crowd,pursuer:breakAway?.pursuer,caster:breakAway?.caster ? true:undefined,
+        pair:breakAway?.pair,crowd:breakAway?.crowd,drain:breakAway?.drain,
+        pursuer:breakAway?.pursuer,caster:breakAway?.caster ? true:undefined,
         depleted:depleted || undefined, loaded:loadedRetreat || undefined, afterFatigue:spent || undefined,
         early: (retreat && hp.current > hp.max * .20) || undefined });
     }

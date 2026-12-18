@@ -633,6 +633,49 @@ test("a stationary crowd still pinning a released fighter can trigger a recall b
   }
 });
 
+test("a healed scout leaves low-level attackers before the last stamina goes to loot",()=>{
+  for(const mode of ["loot","locked","thin","duplicates","unknown","peer","quiet","door","stale",
+      "no drain","indoor","pending","quest","assigned","dungeon","far","healthy"]) {
+    const {c,m,bot,hp,calls,events}=setup("Loot");
+    delete m.fatigue;
+    c.stats.level=m.level=32;
+    const st=c.stats.vitals[3]={max:221,current:119};
+    hp.max=156;
+    c.research.creatureLevels={29298:8,7087:20,2575:30};
+    bot.combat.underAttack=()=>mode!=="quiet";
+    const live=[29298,7087,29298,2575].map((wcid,i)=>({...pose,kind:"creature",guid:41+i,wcid,x:pose.x+i+1}));
+    if(mode==="thin")live.pop();
+    if(mode==="far")live[2].x+=12;
+    if(mode==="duplicates")live[1].guid=41;
+    if(mode==="unknown")live[1].wcid=0;
+    if(mode==="peer")live[1].wcid=2575;
+    if(mode==="door")live.push({...pose,kind:"door"});
+    if(mode==="pending")m.pending={kind:"use"};
+    if(mode==="quest")c.goal={...goal,quest:"quest"};
+    if(mode==="assigned")m.assignment={};
+    if(mode==="dungeon")m.dungeons={open:{}};
+    const here=mode==="indoor"?{...pose,objCellId:pose.objCellId+256}:pose;
+    const withdraw=fieldWithdrawal(c);
+    // Clean, 00:56:28–36 UTC. A successful heal hid a steep drop.
+    for(const [at,life,energy] of [[0,154,108],[2000,154,104],[5000,116,83],[8000,154,66]]) {
+      m.elapsed=mode==="stale"?at*6:at;
+      if(mode==="locked" && at===8000) bot.combat.locked=41;
+      hp.current=life;
+      st.current=mode==="no drain"?75:mode==="healthy"?energy+40:energy;
+      withdraw.observe(here,hp,true,false,live);
+    }
+    const leave=mode==="loot"||mode==="locked";
+    assert.equal(!!m.withdrawing,leave,mode);
+    assert.equal(!!events.find(e=>e.type==="retreat"&&e.drain&&e.crowd),leave,mode);
+    assert.equal(withdraw.clearing(),mode==="loot",mode);
+    assert.deepEqual(calls,[],mode);
+    if(mode==="loot") {
+      assert.ok(events.some(e=>e.type==="retreat-loot"));
+      assert.equal(withdraw.observe({...pose,x:pose.x+49},hp,true,false,[]),false);
+    }
+  }
+});
+
 test("an exhausted mixed crowd warrants a walk before kits or stamina run out",()=>{
   for (const mode of ["walk","fatigue","thin","duplicate","other","unknown","far","vendor","quest",
       "door","stamina","quiet","unread","safe","stale","fresh","single","lost","busy","heal","finishing"]) {
