@@ -15,6 +15,23 @@ export function isProof(plan, item) {
 
 const hubGem = i => i.guid && i.wcid === 49563 && i.name === "Facility Hub Portal Gem" && !i.equipMask;
 
+// ACC lists four fixed spawns. The outdoor generator can add a second
+// group between the landing and camp. Never walk towards a map pin to
+// discover which group is actually there.
+function campView(plan,pose,live) {
+  let target, guards=0;
+  const seen=new Set();
+  for (const p of live) {
+    if (p.kind!=="creature" || distance(p,pose)>84 && distance(p,plan.camp)>44) continue;
+    if (!p.guid || seen.has(p.guid) || p.name!=="Banderling Bandit" ||
+        !(distance(p,plan.camp)<=65)) return {unsafe:true};
+    seen.add(p.guid);
+    if (p.wcid===plan.target && !target) target=p;
+    else if (p.wcid!==22809 || ++guards>3) return {unsafe:true};
+  }
+  return {target, guards};
+}
+
 // The Warden pays once. Keep the proof, quest state and eligibility
 // local. A clear departure and this pilot's wins against both variants
 // are mandatory before deliberately meeting four level-50 bandits.
@@ -36,7 +53,9 @@ export function staffTrip(c,pose,items,live,preparing=false) {
   const hp=stats.vitals[1],st=stats.vitals[3],pack=c.pack(),stock=c.routeStock?.();
   if (!pack || health?.vitae || !(hp.current>=.95*hp.max && st.current>=.8*st.max &&
       health?.deficit<=3 && health.pressure<=.35 && stock?.quest==="free" && pack.burdenPercent<=95)) return;
-  if (!proof && !(hp.max>=150 && m.meleeBuild && pack.kitUses>=20 && pack.mainFree>=2 && pack.free>=3 &&
+  if (!proof && !(hp.max>=150 && m.meleeBuild && m.armor?.bare===0 &&
+      (bot.host.nearbyRangeM===0 || bot.host.nearbyRangeM>=48) &&
+      pack.kitUses>=20 && pack.mainFree>=2 && pack.free>=3 &&
       stock.active>=4 && stock.elixirs>=3 && m.yields?.[plan.target]?.n>=1 && m.yields?.[22809]?.n>=3)) return;
   return {...plan,run:now,auto:true,retry:!!previous};
 }
@@ -85,10 +104,21 @@ export function expedition(c, plan) {
     return isProof(plan, { wcid: host.TryGetObjectWcid(guid), name: host.TryGetObjectName(guid) })
       ? "pickup" : "skip";
   };
-  let probeAt, inspected;
+  let probeAt, inspected, readyAt, carrier;
+  // The furthest guards are beyond the ordinary 60 m snapshot. Widen
+  // observation during this trip only. Combat keeps its own pull range.
+  const range=host.nearbyRangeM;
+  if (plan.camp && range>=48 && range<96) host.nearbyRangeM=96;
   function observe(pose, items, live = []) {
     if (trip.phase === "done" || m.recoveringSince != null) return;
     const region = pose.objCellId >>> 16;
+    if (plan.camp && region===plan.destination) {
+      if (m.withdrawing || m.fatigue || c.health?.vitae)
+        return transition("done","withdrawal");
+      if ((trip.phase==="leave" || !carrier && trip.phase!=="return") &&
+          (c.bot.combat.locked || c.bot.combat.underAttack?.()))
+        return transition("done","withdrawal");
+    }
     if (region === plan.hub && trip.phase !== "leave") {
       trip.start ??= c.now;
       trip.xp ??= m.lastXp;
@@ -141,7 +171,21 @@ export function expedition(c, plan) {
         }
         transition("return", "proof");
       }
-      if (plan.camp && (m.withdrawing || m.fatigue || c.health?.vitae || c.now-trip.at>180000 ||
+      if (plan.camp && trip.phase==="hunt") {
+        const view=campView(plan,pose,live);
+        if (view.unsafe || !(host.nearbyRangeM===0 || host.nearbyRangeM>=84)) {
+          if (c.bot.combat.locked || c.bot.combat.underAttack?.()) return transition("done","withdrawal");
+          return transition("leave","unsafe-camp");
+        }
+        if (!carrier) {
+          if (!view.target || view.guards!==3 || c.bot.combat.underAttack?.()!==false) readyAt=undefined;
+          else readyAt ??= c.now;
+          if (c.now-trip.at>=6000 && c.now-readyAt>=2000) carrier=view.target.guid;
+          else if (c.now-trip.at>=10000) return transition("leave","unverified-camp");
+        } else if (!trip.guardian && view.target?.guid!==carrier && !c.bot.combat.locked)
+          return transition("leave","lost-target");
+      }
+      if (plan.camp && (c.now-trip.at>180000 ||
           trip.phase==="return" && (c.now-trip.at>60000 || !proof || !items.some(hubGem))))
         transition("leave","withdrawal");
       if (trip.phase === "hunt") {
@@ -176,15 +220,13 @@ export function expedition(c, plan) {
     observe,
     target: wcid => { if (plan.target && wcid === plan.target && trip.phase === "hunt") trip.guardian = true; },
     died: () => { if (trip.phase !== "prepare") transition("done", "death"); },
-    focus: () => ["travel", "return", "leave"].includes(trip.phase) || !!plan.auto && trip.phase==="prepare",
+    focus: () => ["travel", "return", "leave"].includes(trip.phase) || !!plan.auto && trip.phase==="prepare" ||
+      !!plan.camp && trip.phase==="hunt" && !carrier,
     goals: (pose, items, live, atlas) => {
       if (plan.camp && trip.phase==="hunt") {
-        const p=live.find(p=>p.kind==="creature" && p.wcid===plan.target &&
-          p.name==="Banderling Bandit" && distance(p,plan.camp)<=65);
-        const key="revisit:camp:"+plan.target;
-        if (!p && (distance(pose,plan.camp)<5 || m.cooldown[key]>c.now)) return [];
-        return [{...(p || plan.camp),kind:p?"hunt":"revisit",key:p?"hunt:"+p.guid:key,
-          name:"Banderling Bandit",distance:distance(pose,p || plan.camp),score:300}];
+        const p=carrier && !trip.guardian && campView(plan,pose,live).target;
+        if (!p || p.guid!==carrier || m.cooldown["hunt:"+p.guid]>c.now) return [];
+        return [{...p,kind:"hunt",key:"hunt:"+p.guid,distance:distance(pose,p),score:300}];
       }
       if (trip.phase === "outside") {
         const p = [...live, ...atlas].find(i => i.kind === "portal" && i.name === plan.dungeon &&
@@ -235,6 +277,9 @@ export function expedition(c, plan) {
         transition("travel", "gem");
       }
     },
-    detach() { if (loot && plan.proof) loot.classify = classifier; },
+    detach() {
+      if (loot && plan.proof) loot.classify = classifier;
+      if (plan.camp && range>=48 && range<96 && host.nearbyRangeM===96) host.nearbyRangeM=range;
+    },
   };
 }

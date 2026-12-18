@@ -614,8 +614,8 @@ export function drive(c) {
         c.goal?.kind==="scout" && (!c.goal.journey || c.goal.avoidLevel>=1.5*c.stats.level)) ||
       study && m.withdrawing && (m.withdrawalOrigin?.pursuer ||
         m.withdrawalOrigin?.crowd && staminaFraction(c.stats)<=.15) ||
-      study && combat.locked && (hp?.current<.45*hp.max ||
-        (hp?.current<=.8*hp.max || combat.underAttack?.()===true) && staminaFraction(c.stats)<=.4)
+      study && combat.locked && (hp?.current<=.8*hp.max ||
+        combat.underAttack?.()===true && staminaFraction(c.stats)<=.4)
       ? nearby(h) : undefined;
     withdrawing = withdrawal.observe(pose, hp, adaptive && (!trip || c.expedition.auto) && m.quests.earlyExit,kitless,contact,
       dungeon && (nursing || prepare) ? ()=>dungeon.refillAfterRest(pose,items,contact) : undefined);
@@ -662,7 +662,7 @@ export function drive(c) {
       else if (adaptive && m.quests.earlyExit && !trip && !g.investigation && !g.quest &&
           !g.nest && !isEnvCellId(pose.objCellId) && !m.pending) c.finish("superseded");
     }
-    if (trip && combat.lastKillGuid)
+    if (trip && combat.lastKillGuid && combat.lastKillGuid!==lastTaskKill)
       trip.target(live.find(p => p.guid === combat.lastKillGuid)?.wcid || h.TryGetObjectWcid(combat.lastKillGuid));
     const taskKill = combat.lastKillGuid && combat.lastKillGuid !== lastTaskKill ? c.killed(combat.lastKillGuid) : null;
     lastTaskKill = combat.lastKillGuid;
@@ -683,7 +683,7 @@ export function drive(c) {
         if (bot.loot) bot.loot.deferNewCorpses=true;
       }
     }
-    const opening=release?.(pose,free,live,outdoor && !free,kitless);
+    const opening=release?.(pose,free,live,outdoor && !free || !!trip && c.expedition.auto,kitless);
     if (opening) defence=opening;
     if (study && m.quests.earlyExit) observeGrounds(c,live);
     contacts?.scan(pose,live);
@@ -818,6 +818,8 @@ export function drive(c) {
           ["hunt", "revisit", "retrace", "scout"].includes(c.goal?.kind)) c.finish("superseded");
     }
     trip?.observe(pose, items, live);
+    if (trip && c.expedition.camp && !m.pending && m.trip.phase!=="hunt" &&
+        (c.goal?.kind==="hunt" || c.goal?.key==="revisit:camp:"+c.expedition.target)) c.finish("superseded");
     if (trip && c.expedition.auto && m.trip.phase==="done") {
       trip.detach();
       transfer=dungeon;

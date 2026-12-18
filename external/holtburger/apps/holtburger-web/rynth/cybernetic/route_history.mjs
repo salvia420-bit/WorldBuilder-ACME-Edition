@@ -265,7 +265,10 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
         trip.missingStart=true;
       }
       if (e.phase==="hunt") trip.entered ??= at;
-      if (e.phase==="done" && e.reason!=="death") {
+      if (e.phase==="done" && e.reason==="withdrawal") {
+        withdrawal=at;
+        phase="return";
+      } else if (e.phase==="done" && e.reason!=="death") {
         const back=e.reason==="back";
         finish(back && trip.trophyXp ? "reward":e.reason,{safeExit:back && state.hp>0,failedEntry:!trip.entered && !trip.trophyXp});
       } else phase=e.phase==="leave" ? "return" : e.phase;

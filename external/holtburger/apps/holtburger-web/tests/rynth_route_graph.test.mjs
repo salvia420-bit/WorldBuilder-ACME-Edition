@@ -375,6 +375,22 @@ test("a Warden quest occupies one route through the Hub and back",()=>{
   assert.ok(!j.choices.some(t=>t.actual==="field:undefined"));
 });
 
+test("giving control back to field recovery is not a successful Warden exit",()=>{
+  for (const death of [true,false]) {
+    const {j,send,sample}=replay();
+    send(1,"expedition",{id:"staff"});
+    send(2,"journey",{id:"staff",phase:"hunt"});
+    send(500,"journey",{id:"staff",phase:"done",reason:"withdrawal"});
+    sample(5900,field,{}, {hp:55,fieldContext:{underAttack:true,within12:10}});
+    assert.equal(j.open.route,"quest:staff");
+    if (death) send(7000,"death");
+    else sample(7000,field,{}, {fieldContext:{underAttack:false,within12:0}});
+    const q=j.trips.find(t=>t.route==="quest:staff");
+    assert.equal(q.reason,death?"death":"withdrawal");
+    assert.equal(!!q.safeExit,!death);
+  }
+});
+
 test("a Warden can inspect and return a staff without consuming it",()=>{
   const {j,send}=replay();
   const trophy={wcid:1481,recipient:42124,listedXp:1650000};

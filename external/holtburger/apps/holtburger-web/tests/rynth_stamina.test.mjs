@@ -718,6 +718,28 @@ test("ownership, spell, quest and appraisal guards survive the emergency",()=>{
   }
 });
 
+test("a current outdoor pack under attack may use a full elixir before the last quarter",()=>{
+  for (const mode of ["ambush","withdrawing","quiet","distant","outdated","lower","above half","small"]) {
+    const {c,m,items,st}=setup();
+    for (const [spec,guid] of [[potion,40],[elixir,42]]) {
+      items.push({...spec,guid});
+      rememberSupply(m,{sent:true,before:0,kind:"buy",stamina:true,wcid:spec.wcid,amount:1},items);
+    }
+    st.max=mode==="small"?106:230;
+    st.current=mode==="small"?51:mode==="above half"?116:115;
+    m.withdrawing=mode==="withdrawing";
+    m.withdrawalOrigin={crowd:true};
+    c.fieldContext=()=>mode==="outdated"?undefined:{underAttack:mode!=="quiet",within12:mode==="distant"?2:6,
+      above120:["withdrawing","lower"].includes(mode)?0:5};
+    let rows;
+    c.bot.vt={support:{supplies:{setSessionItems:list=>rows=list,status:()=>({})}}};
+    provision(c)(items,items);
+    const doses=rows.filter(r=>r.type==="StaminaPotion");
+    assert.deepEqual(doses.map(r=>[r.wcid,r.combatAt]),
+      ["ambush","withdrawing"].includes(mode)?[[2470,50]]:[],mode);
+  }
+});
+
 test("use the full elixir under pressure when it fits, preserving the small dose at rest",()=>{
   for (const [mode,value,preferred] of [["quiet",41,378],["retreat",41,2470],["attacked",41,2470],
       ["depleted",10,2470],["short",17,378],["reserve",54,undefined]]) {

@@ -709,6 +709,36 @@ test("a healed scout leaves low-level attackers before the last stamina goes to 
   }
 });
 
+test("after a quest hands back control a strong group can warrant flight even with running stamina",()=>{
+  for (const mode of ["ten","thin","weak","dispersed","single hit","busy","nearly dead","quiet"]) {
+    const {c,m,bot,host,hp,calls,events}=setup("Combat");
+    c.stats.level=35;
+    c.stats.vitals[3]={max:230,current:172};
+    hp.max=162;
+    c.research.creatureLevels={1484:50,22809:50,22010:55,1612:20};
+    host.TryGetTargetHealthFraction=()=>mode==="nearly dead"?.05:.82;
+    host.CancelAttack=()=>calls.push("cancel");
+    host.StopStick=()=>calls.push("release");
+    const combat=bot.combat=new RynthCombatLoop(host,{log(){}});
+    Object.assign(combat,{locked:41,state:"ATTACK",mode:2,_engage:{target:41},_stuckTo:41,
+      underAttack:()=>mode!=="quiet"});
+    const release=fieldRelease(c),withdraw=fieldWithdrawal(c);
+    const live=Array.from({length:mode==="thin"?3:10},(_,i)=>({...pose,kind:"creature",
+      guid:41+i,wcid:i===0?1484:mode==="weak"?1612:i<4?22809:22010,x:pose.x+i+1}));
+    for (const [at,life] of [[0,162],[1400,141],[3000,121],[3800,117]]) {
+      m.elapsed=at;
+      hp.current=mode==="single hit"?(at<3000?162:121):life;
+      if (at===3800 && mode==="dispersed") live.length=2;
+      if (at===3800 && mode==="busy") host.snap.busy=true;
+      withdraw.observe(pose,hp,true,false,live);
+      release(pose,at===3800,live,at!==3800);
+    }
+    assert.equal(!!m.withdrawalOrigin?.crowd,!["thin","quiet","weak"].includes(mode),mode);
+    assert.deepEqual(calls,mode==="ten"?["cancel","release"]:[],mode);
+    if (mode==="ten") assert.equal(events.find(e=>e.type==="field-release").early,true);
+  }
+});
+
 test("an exhausted mixed crowd warrants a walk before kits or stamina run out",()=>{
   for (const mode of ["walk","fatigue","thin","duplicate","other","unknown","far","vendor","quest",
       "door","stamina","quiet","unread","safe","stale","fresh","single","lost","busy","heal","finishing"]) {

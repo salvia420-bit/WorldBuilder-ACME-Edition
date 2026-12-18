@@ -78,6 +78,15 @@ function pressed(c,pose,foes) {
     close.some(p=>levels[p.wcid]>=.6*c.stats.level);
 }
 
+// The landing outside Banderling Camp cost more than half a health
+// bar while stamina was still high. Count distinct stronger attackers
+// within reach again before giving up a melee lock.
+function overrun(c,pose,foes) {
+  if (!pressed(c,pose,foes)) return false;
+  const high=foes.filter(p=>c.research.creatureLevels[p.wcid]>1.2*c.stats.level && distance(pose,p)<=12);
+  return new Set(high.map(p=>p.guid)).size>=4;
+}
+
 // A kit can restore the entire HP bar while a group of weak attackers
 // drains the stamina needed to use the next one. At the handoff between
 // fights there may be no lock. This starts a walk, never a cancellation.
@@ -201,7 +210,10 @@ export function fieldRelease(c) {
       const drainingGroup=peer && origin.crowd && elapsedMs>=10000 && chase.hits>=2 &&
         chase.damage>=.15*hp.max && now-chase.hit<=6000 && st.current<=.3*st.max &&
         drained>=.15*st.max && c.health?.load?.percent>100;
-      const early=peer && origin.crowd && elapsedMs>=3000 && chase.hits>=2 &&
+      const surrounded=peer && origin.crowd && elapsedMs>=2500 && chase.hits>=2 &&
+        chase.damage>=.2*hp.max && hp.current<=.8*hp.max && now-chase.hit<=2500 &&
+        overrun(c,pose,fieldFoes(host,pose,live));
+      const early=surrounded || peer && origin.crowd && elapsedMs>=3000 && chase.hits>=2 &&
         chase.damage>=.15*hp.max && hp.current<=.8*hp.max && st.current<=.4*st.max &&
         now-chase.hit<=2500 || drainingGroup;
       const run=critical || burst || early || caster ? origin:m.fatigue;
@@ -736,16 +748,18 @@ export function fieldWithdrawal(c) {
     }
     if (field && !active && !m.assignment && !m.dungeons?.open && !m.pending &&
         !c.goal?.quest && !c.goal?.search && !c.goal?.nest && !c.goal?.investigation &&
-        reserve!=null && reserve<=.4) {
+        reserve!=null && (reserve<=.4 || hp.current<=.8*hp.max)) {
       const hurt=hp.current<=.8*hp.max && recent.some(r=>r.hp-hp.current>=.10*hp.max);
       const drain=recent.some(r=>r.reserve!=null && r.reserve-reserve>=.12);
       const foes=fieldFoes(bot.host,pose,live);
-      if (drain && drainingPack(c,pose,foes))
+      if (hurt && overrun(c,pose,foes) && recent.some(r=>r.hp-hp.current>=.2*hp.max))
+        breakAway={pose:{...pose},at:c.now,crowd:true};
+      else if (reserve<=.4 && drain && drainingPack(c,pose,foes))
         breakAway={pose:{...pose},at:c.now,crowd:true,drain:true};
-      else if (hurt && pressed(c,pose,foes)) breakAway={pose:{...pose},at:c.now,crowd:true};
+      else if (reserve<=.4 && hurt && pressed(c,pose,foes)) breakAway={pose:{...pose},at:c.now,crowd:true};
       // A level-20 caster drained seven charges from a level-21 fighter.
       // A heal or elixir alone cannot show that the fight is improving.
-      const caster=hurt && !hunt && !noKits && c.kitUses>0 && loneCaster(c,foes);
+      const caster=reserve<=.4 && hurt && !hunt && !noKits && c.kitUses>0 && loneCaster(c,foes);
       if (caster && recent.some(r=>r.id===caster && r.uses-c.kitUses>=2) &&
           recent.some(r=>r.id===caster && r.hp-hp.current>=.25*hp.max))
         breakAway={pose:{...pose},at:c.now,caster};

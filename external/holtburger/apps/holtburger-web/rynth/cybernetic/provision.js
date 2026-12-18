@@ -188,6 +188,12 @@ export function provision(c) {
     const check = c.health?.healing;
     const dungeon=memory.dungeons?.open, journey=memory.prospects?.open;
     const step=dungeon?.phase==="inside" && dungeon.stepUp && dungeon.returnFloor>0;
+    // Kits also need stamina. A crowd drained the last 48 points in
+    // seven seconds despite repeated heals. Use the same full-dose
+    // threshold as a difficult dungeon while that danger is present.
+    const field=autonomous && fraction<=.5 && !step && c.fieldContext?.(bot.host.snap?.pose);
+    const crowded=field?.underAttack && field.within12>=4 &&
+      (field.above120>=3 || memory.withdrawing && memory.withdrawalOrigin?.crowd);
     const peers=journey?.challenge && journey.target>=.8*c.stats.level && journey.arrived!=null &&
       journey.left==null;
     // Start early even between journeys. Keep an earlier, skill-based
@@ -286,7 +292,7 @@ export function provision(c) {
       // VT normally tops off idle stamina at 95%. Hold a bottle for
       // the point where a few swings could strand the next kit use.
       if (autonomous && result.type==="StaminaPotion") {
-        const early=step && wcid===2470 && result.boost===65 && vitals[VITAL.STAMINA].max-stamina>=65;
+        const early=(step || crowded) && wcid===2470 && result.boost===65 && vitals[VITAL.STAMINA].max-stamina>=65;
         if (fraction<=.25 || early && fraction<=.50)
           bottles.push({guid,wcid,type:result.type,boost:result.boost,...(early && {combatAt:50})});
         continue;

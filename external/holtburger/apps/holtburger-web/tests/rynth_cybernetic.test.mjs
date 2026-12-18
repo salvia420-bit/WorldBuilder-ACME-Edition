@@ -337,11 +337,11 @@ function banditTrip(){
     warden:42124,portal:42149,proof:{wcid:1481,name:"Quarter Staff of Fire"},target:1484,listedXp:1650000};
   const m=freshMemory(222),events=[];
   m.quests.earlyExit=true;
-  Object.assign(m,{returnPoint:start,meleeBuild:true,yields:{1484:{n:1},22809:{n:3}},lastXp:50000});
+  Object.assign(m,{returnPoint:start,meleeBuild:true,armor:{bare:0},yields:{1484:{n:1},22809:{n:3}},lastXp:50000});
   const items=[{wcid:49563,guid:82,name:"Facility Hub Portal Gem"}];
   const live=[{...hub,wcid:42124,kind:"other",guid:911,name:"Warden"},
     {...hub,wcid:42149,kind:"portal",guid:942,name:staff.name}];
-  const host={snap:{combatMode:1},UseObject:()=>true,GiveObject:()=>true,RecallToLifestone:()=>true,
+  const host={snap:{combatMode:1},nearbyRangeM:60,UseObject:()=>true,GiveObject:()=>true,RecallToLifestone:()=>true,
     RequestId(){},TryGetObjectIntProperty:(id,k)=>id===942 && k===86?35:undefined,
     TryGetObjectName:()=>staff.proof.name,TryGetObjectWcid:g=>g===442?1481:1,tryClaimItemAction:()=>true,releaseItemAction(){}};
   const stock={quest:"free",active:4,elixirs:3};
@@ -349,7 +349,8 @@ function banditTrip(){
     bot:{host,combat:{underAttack:()=>false},loot:{}},now:1234567,
     emit:(k,e)=>events.push([k,e]),finish(){},research:{staff},health:{deficit:1,pressure:.2},
     routeStock:()=>stock,pack:()=>({kitUses:165,free:8,mainFree:4,burdenPercent:87})};
-  return {c,m,stock,host,start,staff,landing,hub,items,live,events};
+  const group=[1484,22809,22809,22809].map((wcid,i)=>({...camp,kind:"creature",name:"Banderling Bandit",guid:71+i,wcid}));
+  return {c,m,stock,host,start,staff,landing,hub,items,live,events,group};
 }
 
 test("the single Warden hunt requires a clear departure, personal wins and an admissible landing",()=>{
@@ -364,6 +365,9 @@ test("the single Warden hunt requires a clear departure, personal wins and an ad
   stock.active=3;
   assert.equal(route(),undefined);
   stock.active=4;
+  m.armor.bare=2048;
+  assert.equal(route(),undefined);
+  m.armor.bare=0;
   assert.equal(staffTrip(c,start,items,[{...start,kind:"creature"}]),undefined);
   const trip=expedition(c,route());
   assert.equal(trip.order(start,items,true,[]).kind,"travel");
@@ -375,8 +379,52 @@ test("the single Warden hunt requires a clear departure, personal wins and an ad
   assert.equal(route(),undefined);
 });
 
+test("an outdoor quest never charges an unseen camp and hands a withdrawal back to field recovery",()=>{
+  for (const mode of ["partial","ten","under fire","retreat","lost"]) {
+    const {c,m,host,start,items,landing,hub,live,events,group}=banditTrip();
+    const route=()=>staffTrip(c,start,items,[]);
+    const trip=expedition(c,route());
+    trip.sent(trip.order(start,items,true,[]));
+    trip.observe(hub,items,live);
+    assert.equal(host.nearbyRangeM,96);
+    m.trip.verified=true;
+    for (const size of [1,2]) {
+      const seen=group.slice(0,size);
+      trip.observe(landing,items,seen);
+      assert.ok(trip.focus());
+      assert.deepEqual(trip.goals(landing,items,seen,group),[]);
+      c.now+=2000;
+    }
+    if (mode==="partial") {
+      c.now+=6100;
+      trip.observe(landing,items,group.slice(1));
+      assert.equal(m.trip.phase,"leave");
+    } else if (mode==="ten" || mode==="under fire") {
+      const other=Array.from({length:6},(_,i)=>({...group[1],guid:800+i,wcid:22010,name:"Olthoi Servant"}));
+      c.bot.combat.underAttack=()=>mode==="under fire";
+      trip.observe(landing,items,[...group,...other]);
+      assert.equal(m.trip.phase,mode==="ten"?"leave":"done");
+    } else {
+      trip.observe(landing,items,group);
+      c.now+=2100;
+      trip.observe(landing,items,group);
+      assert.equal(trip.goals(landing,items,group,[])[0].guid,71);
+      m.withdrawing=mode==="retreat";
+      trip.observe(landing,items,group.slice(1));
+      assert.equal(m.trip.phase,m.withdrawing?"done":"leave");
+    }
+    if (m.trip.phase==="done") {
+      assert.equal(events.at(-1)[1].reason,"withdrawal");
+      assert.equal(trip.order(landing,items,true,[]),undefined);
+    } else assert.equal(trip.order(landing,items,true,[]).kind,"recall");
+    assert.equal(route(),undefined);
+    trip.detach();
+    assert.equal(host.nearbyRangeM,60);
+  }
+});
+
 test("talk, inspect the gate, hunt outside and show a staff exactly once on the matching XP receipt",()=>{
-  const {c,m,staff,start,items,landing,hub,live,events}=banditTrip();
+  const {c,m,staff,start,items,landing,hub,live,events,group}=banditTrip();
   const tx=transactions(c);
   c.expedition=staffTrip(c,start,items,[]);
   const trip=expedition(c,c.expedition);
@@ -391,9 +439,12 @@ test("talk, inspect the gate, hunt outside and show a staff exactly once on the 
   tx.reconcile(hub,items);
   assert.ok(m.trip.verified);
   assert.equal(next().kind,"portal");
-  trip.observe(landing,items);
+  trip.observe(landing,items,group);
   assert.equal(m.trip.phase,"hunt");
-  assert.equal(trip.goals(landing,items,[],[])[0].wcid,1484);
+  assert.deepEqual(trip.goals(landing,items,group,[]),[]);
+  c.now+=6000;
+  trip.observe(landing,items,group);
+  assert.equal(trip.goals(landing,items,group,[])[0].wcid,1484);
   assert.equal(c.bot.loot.classify(442),"pickup");
   assert.equal(c.bot.loot.classify(444),"skip");
   const proof={...staff.proof,guid:442,itemType:1};
