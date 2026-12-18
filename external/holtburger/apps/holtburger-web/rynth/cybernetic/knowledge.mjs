@@ -72,6 +72,17 @@ export function crowdObserver() {
   };
 }
 
+// A cursor held while comparing other pilots or consulting the world
+// database can block a live writer for seconds. Finish each bounded read
+// before yielding. The append-only prefix stays fixed for the whole scan.
+export function* journalPages(page,after,end) {
+  while (after<end) {
+    const through=Math.min(end,after+512);
+    yield* page.all(after,through);
+    after=through;
+  }
+}
+
 export function collectEvidence(root, atlas, current) {
   const now=Date.now();
   const sources = signature(atlas.prepare("SELECT * FROM source").all());
@@ -99,11 +110,13 @@ export function collectEvidence(root, atlas, current) {
       // A failed trade or an empty shelf says nothing about the doorway.
       const visits = new Map();
       const dated=db.prepare("SELECT 1 FROM pragma_table_info('events') WHERE name='time'").get();
-      const rows = db.prepare(`SELECT type,data,${dated?"time":"NULL"} stamp FROM events WHERE type IN
+      const end=db.prepare("SELECT MAX(seq) AS last FROM events").get().last;
+      const rows = db.prepare(`SELECT type,data,${dated?"time":"NULL"} stamp FROM events NOT INDEXED
+        WHERE seq>? AND seq<=? AND (type IN
         ('run','session','end','disconnect','issue','confirmed','unconfirmed','interrupted','shop-skip','inventory','combat-yield','habitat','death','xp','arrival','contract-accepted','door-blocked','dungeon-gate','dungeon-plan','dungeon-result','dungeon-refusal')
-        OR (type IN ('decision','outcome') AND data->>'key' LIKE 'shop:%')
+        OR (type IN ('decision','outcome') AND data->>'key' LIKE 'shop:%'))
         ORDER BY seq`);
-      for (const { type, data, stamp } of rows.iterate()) {
+      for (const { type, data, stamp } of journalPages(rows,0,end)) {
         const e = JSON.parse(data);
         if (type === "run") valid = !!sources && sources === signature(e.sources);
         if (!valid) continue;

@@ -4,7 +4,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { campaignFolder } from "./store.mjs";
-import { signature } from "./knowledge.mjs";
+import { journalPages, signature } from "./knowledge.mjs";
 import { history } from "./route_history.mjs";
 import { comparable, edgeWeight, publicTrip, rate, repeatedRoutes, reviewMs } from "./route_graph.js";
 
@@ -46,15 +46,7 @@ function* rows(root,name,after,start,end,live) {
       const run=db.prepare("SELECT seq FROM events WHERE type='run' AND time<=? ORDER BY seq DESC LIMIT 1").get(start);
       if (run) after=run.seq-1;
     }
-    // A generator that yields an open SQLite cursor pins the read
-    // transaction across the other pilots and every replay comparison.
-    // Release it before yielding each bounded page to the consumer.
-    const page=db.prepare(select);
-    while (after<endSeq) {
-      const through=Math.min(endSeq,after+512);
-      yield* page.all(after,through);
-      after=through;
-    }
+    yield* journalPages(db.prepare(select),after,endSeq);
   } finally {db.close();}
 }
 

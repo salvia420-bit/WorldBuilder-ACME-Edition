@@ -785,6 +785,23 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { routeBusy, routeFeed, routeWorld } from "../rynth/cybernetic/route_feed.mjs";
 import { replayRoutes } from "../rynth/cybernetic/route_replay.mjs";
+import { journalPages } from "../rynth/cybernetic/knowledge.mjs";
+
+test("a journal reader releases SQLite before yielding and excludes concurrent appends",t=>{
+  const root=mkdtempSync(join(tmpdir(),"evidence-page-")),path=join(root,"campaign.sqlite");
+  const writer=new DatabaseSync(path),reader=new DatabaseSync(path,{readOnly:true});
+  t.after(()=>{reader.close();writer.close();rmSync(root,{recursive:true});});
+  writer.exec("PRAGMA busy_timeout=0; CREATE TABLE events(seq INTEGER PRIMARY KEY);"+
+    "INSERT INTO events VALUES (1),(512),(513),(1024),(1600)");
+  const page=reader.prepare("SELECT seq FROM events WHERE seq>? AND seq<=? ORDER BY seq");
+  const seen=[];
+  for (const e of journalPages(page,0,1600)) {
+    writer.exec("INSERT INTO events DEFAULT VALUES");
+    seen.push(e.seq);
+  }
+  assert.deepEqual(seen,[1,512,513,1024,1600]);
+  assert.deepEqual([...journalPages(page,1600,1605)].map(e=>e.seq),[1601,1602,1603,1604,1605]);
+});
 
 function journalFixture(t) {
   const root=mkdtempSync(join(tmpdir(),"route-"));
