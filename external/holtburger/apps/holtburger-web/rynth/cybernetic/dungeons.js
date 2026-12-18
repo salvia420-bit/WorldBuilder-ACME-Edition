@@ -12,7 +12,7 @@ import { healer, retrySupplier, tradeRoom, paidOffers, repeatedLoad } from "./ec
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
 import { needsElixirStop, refillFits, repeatedDepletion } from "./stamina.js";
-import { portalApproach, roomGoals, roomPressure } from "./rooms.js";
+import { inSection, portalApproach, roomGoals, roomPressure } from "./rooms.js";
 import { dungeonRecovery, fasterStaminaRest } from "./recovery.js";
 import { gateContact, portalRefusal } from "./access.js";
 import { random } from "./memory.js";
@@ -47,7 +47,7 @@ const rate = (xp, ms) => ms > 0 ? Math.round(xp * 60000 / ms) : 0;
 // Longest ACE linked-generator delay at each verified hunting ground.
 // 4219 = 7 minutes, 7924 = 5, 7932 = 4. A verified dry search
 // already spent 90 seconds waiting for the last group to respawn.
-const respawnMinutes={643:5,644:7,646:5,658:5,22344:5,22345:4,23366:5,23619:5};
+const respawnMinutes={193:7,643:5,644:7,646:5,658:5,22344:5,22345:4,23366:5,23619:5};
 
 // A lone stronger creature cannot justify repeating a room full of
 // starter encounters. Weight the residents by ACC placement counts.
@@ -481,6 +481,18 @@ export function payingHunts(c,pose,live) {
   return paid;
 }
 
+// Bound the estimate, never the live threat scan. An upper-floor
+// visit has to qualify on its own, including on the actual landing.
+const huntingArea=(site,level)=>site.upper && level<site.peak ? {...site,...site.upper}:site;
+
+function upperReady(c,site) {
+  const stock=c.routeStock?.(), pack=c.pack(), hp=c.stats.vitals[1];
+  return site.upper && !riskyLanding(c,site) && !c.health?.vitae &&
+    c.health?.pressure<=.35 && c.health.deficit<=3 && hp.current>=.95*hp.max &&
+    staminaFraction(c.stats)>=.75 && c.bot.host.RecallToLifestone && !(c.memory.cooldown.recall>c.now) &&
+    pack?.burdenPercent<=100 && pack.kitUses>=20 && stock?.elixirs>=3 && stock.active>=3;
+}
+
 // An observed outdoor exit can put another dungeon within walking
 // distance. Keep this a one-hop search. Evaluating the final leg with
 // only local sites also applies the normal admission and risk checks
@@ -494,10 +506,11 @@ function connectedSite(c,landing,grounds,destination,live,paid) {
           health?.pressure<=.35 && health.deficit<=3)) ||
       m.withdrawing || m.danger?.until>c.now || m.cooldown.recall>c.now ||
       c.bot.combat.locked || c.bot.combat.underAttack?.()) return;
-  const sites=research.dungeons.sites.filter(s=>{
+  const sites=research.dungeons.sites.filter(site=>{
+    const s=huntingArea(site,level);
     if (paid && !paid[s.lb] || health.vitae && !(paid[s.lb]?.recovering && s.peak<level) ||
         s.shortcut || s.entrances.length!==1 || s.entrances[0].building ||
-        destination!=null && s.lb!==destination || distance(landing,s.entrances[0])>600) return false;
+        destination!=null && s.lb!==destination || distance(landing,s.entrances[0])>(s.minZ!=null ? 900:600)) return false;
     const prior=m.dungeons?.sites[s.lb];
     return !prior?.closeCall && !prior?.deaths && !prior?.pathMisses && !s.alternatePeak &&
       s.peak<=Math.min(level+2,level*1.1) && populationFit(s,level).near>=.66;
@@ -1086,7 +1099,8 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   const traveller=(sample?.low || sparse || paidHunts) && afterRest ? {...c,stats:{...stats,vitals:{...stats.vitals,
     3:{...st,current:Math.ceil(.8*st.max)}}}} : c;
   const reject = why => { excluded[why] = (excluded[why] || 0) + 1; };
-  for (const s of sites) {
+  for (const site of sites) {
+    const s=huntingArea(site,level);
     const prior = history?.sites[s.lb];
     const linked=!inHub && m.portalLinks && clearForRecall(c,pose,live) && populationFit(s,level).near>=.5 &&
       s.entrances.filter(p=>admits(p,"approach")).map(p=>portalRecall(c,pose,p,live))
@@ -1124,6 +1138,12 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     }
     const threat = Math.max(s.peak,s.alternatePeak || 0);
     const fit = populationFit(s,level);
+    const upper=s.minZ!=null;
+    if (upper && (direct || shortcut || afterRest || group || fit.near<1 || !upperReady(c,site) ||
+        prior?.deaths || prior?.closeCall || threat>Math.min(demonstrated,level+2,level*1.1))) {
+      reject("section");
+      continue;
+    }
     // Only the verified Facility Hub route can launch a higher Tusker
     // trial. A projected rest or a redirect in the hall cannot start it.
     if (s.tusker?.trial && threat>level+2 && !group && !inHub && !afterRest && shortcut &&
@@ -1155,7 +1175,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
       stress<=.2 && hp.current>=.98*hp.max &&
       health?.expected>0 && hp.max>=.95*health.expected && pack.kitUses>=10 &&
       c.bot?.host?.RecallToLifestone && familiarTier(c,s) || undefined;
-    const stepUp = proven || !!firstTier;
+    const stepUp = proven || !!firstTier || upper;
     // One stronger creature need not rule out a whole starter dungeon.
     // For a nearby mixed population require corroborating ACC advice,
     // real spare charges, a healthy sheet and a larger return reserve.
@@ -1219,7 +1239,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     // Recovery is slow during a recall. Use this adventurer's observed
     // loss of HP at this site. A larger health pool can absorb the same
     // hit. Leave before a repeat would spend the last 35% of the bar.
-    const returnFloor = Math.max(stepUp ? Math.ceil((firstTier || shorter ? .8 : .7) * hp.max) : 0,
+    const returnFloor = Math.max(stepUp ? Math.ceil((upper || firstTier || shorter ? .8 : .7) * hp.max) : 0,
       trophy && prior?.deaths ? Math.ceil(.7*hp.max) : 0,
       prior?.recallLoss > hp.max * .15 ? Math.ceil(.35 * hp.max + prior.recallLoss) : 0) || undefined;
     if (returnFloor && hp.current < returnFloor + Math.floor(.05 * hp.max)) {
@@ -1228,7 +1248,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     }
     const capacity = stats.vitals[3].max;
     const reserve = Math.ceil(Math.max(minimum * capacity, risk ? .75 * capacity : 0,
-      firstTier || shorter ? .8 * capacity : stepUp ? .75 * capacity : trial ? .65 * capacity : 0,
+      upper || firstTier || shorter ? .8 * capacity : stepUp ? .75 * capacity : trial ? .65 * capacity : 0,
       Math.min(.85 * capacity,3 * (prior?.staminaPerKill || 0) + .2 * capacity)));
     if (!afterRest && stats.vitals[3].current < reserve) { reject("reserve"); continue; }
     const seconds = direct ? 10 : inHub ? distance(pose,s.shortcut) / 4 + 20 : shortcut ? 85 : walk / 5;
@@ -1257,7 +1277,8 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
       alternatePeak:s.alternatePeak, preferred, stress, shortcut,direct, trophy:trophy?.wcid,
       gate:direct ? s.entrances.find(p=>p.wcid===direct.wcid) : shortcut ? s.shortcut : land(entrance), entries: confidence,
       visits: prior?.visits || 0, reserve, staminaPerKill: prior?.staminaPerKill, returnFloor,
-      nearShare: fit.near, paid, demonstrated:proven ? demonstrated : undefined, firstTier, isolation, shorter,
+      nearShare: fit.near, paid, demonstrated:proven || upper ? demonstrated : undefined, firstTier, isolation, shorter,
+      ...(upper && {minZ:s.minZ,fullPeak:site.peak}),
       projectedHp:proven && hp.current<.95*hp.max ? restedHp : undefined,
       previousBuild:weight < 1 ? prior.build : undefined, penaltyWeight:weight < 1 ? weight : undefined,
       recommendation: trial ? s.recommended : undefined });
@@ -1606,7 +1627,7 @@ export function dungeonStudy(c,field) {
     run.exitXp = m.lastXp;
     run.exitKills = m.metrics.kills;
     if (run.phase==="inside" && floor?.pose===pose && floor.at===c.now && floor.lb===run.lb &&
-        !run.surface && !run.refusal) {
+        !run.surface && !run.refusal && run.minZ==null) {
       const {live,graph,excluded}=floor;
       const target=nearbyExit(c,site,pose,live,graph,excluded,reason);
       if (target) {
@@ -1670,7 +1691,7 @@ export function dungeonStudy(c,field) {
       via:connection?.name,trophy:best.trophy,paid,trial:best.trial,sparse:connection?.outdoor?.sparse,
       viaPassage:connection?.town && connection.outdoor?.dungeon===site.lb ?
         connection.outdoor.passage : undefined,
-      gate: best.gate, shortcut: best.shortcut, direct:best.direct, level: c.stats.level,
+      gate: best.gate, shortcut: best.shortcut, direct:best.direct, level: c.stats.level, minZ:best.minZ,
       returnFloor:paid?.recovering ? Math.max(best.returnFloor || 0,Math.ceil(.7*c.stats.vitals[1].max)):best.returnFloor,
       stepUp:!!(best.demonstrated || best.firstTier || best.trial), shorter:best.shorter, redirects };
     const pack = c.pack();
@@ -2071,6 +2092,7 @@ export function dungeonStudy(c,field) {
       trackVitals();
       run.cells = {};
       phase("inside","arrival");
+      if (run.minZ!=null && pose.objCellId!==site.upper?.entry) return leave("unexpected-landing",pose);
     } else if (!run.town && indoor && block === hub?.lb && run.phase !== "hub" && run.shortcut && landed) {
       if (run.phase==="transit" && run.gemGuid) run.hubAt=c.now;
       phase("hub","arrival");
@@ -2190,6 +2212,15 @@ export function dungeonStudy(c,field) {
       }
       run.cells[pose.objCellId] = true;
       const ms = c.now - run.entry;
+      if (run.minZ!=null) {
+        if (site.upper?.minZ!==run.minZ || !Number.isFinite(pose.z) || pose.z<run.minZ-.25 ||
+            ms>=3000 && !inSection(graph,pose.objCellId,run.minZ) ||
+            live?.some(p=>p.kind==="creature" && p.objCellId>>>16===run.lb &&
+              p.wcid!==site.upper.population[0].wcid && Math.abs(p.z-pose.z)<=6 && distance(p,pose)<=36))
+          return leave("boundary",pose);
+        if (c.health?.vitae || !(c.pack()?.burdenPercent<=100 && c.pack().kitUses>=6) ||
+            staminaFraction(c.stats)<.5) return leave("reserve",pose);
+      }
       const warning = recovery.risk();
       if (warning) return leave(warning,pose);
       if (run.returnFloor && hp.current <= run.returnFloor) return leave("reserve",pose);
@@ -2289,6 +2320,7 @@ export function dungeonStudy(c,field) {
       return leave("unexpected-landing",pose);
     const gate = run.gate;
     const dist = distance(pose,gate);
+    if (run.minZ!=null && dist<=72 && !upperReady(c,site)) return leave("preparation",pose);
     if (run.refusal && c.goal?.kind === "portal" && c.goal.dungeon === run.lb) c.finish("failure");
     if (run.gateFailed || run.refusal && (run.town || run.phase !== "hub" || run.contact ||
         !["quest-expired","quest-required"].includes(run.refusal.reason)) ||

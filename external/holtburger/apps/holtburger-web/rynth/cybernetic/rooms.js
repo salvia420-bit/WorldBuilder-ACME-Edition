@@ -184,10 +184,15 @@ function overhead(room) {
     room.doors.every(d=>d.normal && !walkableExitDoor(d));
 }
 
-function costed(graph, pose, g, excludeEdges, pressure) {
+export function inSection(graph,id,minZ) {
+  const floor=graph?.get(id)?.floorZMin;
+  return Number.isFinite(floor) && floor>=minZ;
+}
+
+function costed(graph, pose, g, excludeEdges, pressure, minZ) {
   const edgePenalty = (a,b) => doorCost(graph,a,b);
   const path = findPath(graph,pose.objCellId,g.objCellId,{ bodySized: true, excludeEdges, edgePenalty });
-  if (!path) return;
+  if (!path || minZ!=null && !path.every(id=>inSection(graph,id,minZ))) return;
   let metres = 0, delay = 0, crowd = 0, from = pose, step, lookout;
   const follow=pressure?.follow, exposed=follow && new Set(follow.pursuit(pose));
   for (let i = 1; i < path.length; i++) {
@@ -242,7 +247,13 @@ function costed(graph, pose, g, excludeEdges, pressure) {
 }
 
 export function roomGoals(graph, pose, choices, run, memory, excluded, pressure) {
+  // A walk can descend through a lower floor and come back up to a
+  // plausible destination. Require geometry for every intermediate
+  // cell and pass the same limit to the final route calculation.
+  const {minZ}=run;
+  if (minZ!=null && !inSection(graph,pose.objCellId,minZ)) return [];
   const eligible = choices.filter(g => g.objCellId >>> 16 === run.lb &&
+    (minZ==null || Number.isFinite(g.z) && g.z>=minZ && inSection(graph,g.objCellId,minZ)) &&
     (g.kind === "scout" && !overhead(graph?.get(g.objCellId)) ||
       (g.kind === "hunt" && (g.guid || !run.cells[g.objCellId]))));
   if (!graph?.has(pose.objCellId)) return eligible.map(g => ({ ...g, dungeon: run.lb }));
@@ -254,7 +265,7 @@ export function roomGoals(graph, pose, choices, run, memory, excluded, pressure)
     ...near.filter(g=>g.trophy).slice(0,8)]);
   const goals = new Map();
   for (const g of probes) {
-    const path = costed(graph,pose,g,excluded,pressure);
+    const path = costed(graph,pose,g,excluded,pressure,minZ);
     if (!path) continue;
     const { metres, delay, step, crowd } = path;
     // A verified drop can be several hundred metres from the entrance.
@@ -271,9 +282,9 @@ export function roomGoals(graph, pose, choices, run, memory, excluded, pressure)
         ...(g.trophy && {trophy:g.trophy}) };
     }
     if (!goals.has(goal.key) || goals.get(goal.key).score < score)
-      goals.set(goal.key,{ ...goal, score, dungeon: run.lb, routeMetres: metres, doorPenalty: delay, crowd });
+      goals.set(goal.key,{ ...goal, score, dungeon: run.lb, routeMetres: metres, doorPenalty: delay, crowd, minZ });
   }
-  if (!goals.size && !pressure?.blocked)
+  if (!goals.size && !pressure?.blocked && minZ==null)
     return eligible.filter(g => !g.trophy && !probes.has(g)).map(g => ({ ...g,dungeon:run.lb }));
   return [...goals.values()].sort((a,b) => b.score - a.score);
 }

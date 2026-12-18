@@ -483,6 +483,84 @@ test("a missing, changed, out-of-range or obstructed surface exit never authoris
   }
 });
 
+test("only the verified upper rooms can earn a visit and a changed landing or threat ends it", () => {
+  const db=new DatabaseSync(":memory:"), name="Blighted Rank Moarsman Tunnels";
+  try {
+    db.exec(`CREATE TABLE dungeon(lb,name);
+      CREATE TABLE placement(lb,cell,x,y,z,wcid,via);
+      CREATE TABLE entity(wcid,name,kind,level);
+      INSERT INTO dungeon VALUES(193,'Blighted Rank Moarsman Tunnels');
+      INSERT INTO entity VALUES(37421,'Blighted Rank Moarsman','creature',40),
+        (38146,'Ves the Mad','creature',80),(38154,'Blighted Rank Moarsman Tunnels','portal',NULL);
+      INSERT INTO placement VALUES(193,0xc101bf,70,-150,-53.99,38146,'placed'),
+        (0x4422,0x44220010,44,10,0,38154,'placed');`);
+    const add=db.prepare("insert into placement values(193,0xc10346,?,0,?,37421,'placed')");
+    for(let i=0;i<132;i++) add.run(i*18,i<26?-30:-54);
+    const guide=()=>dungeonGuide(db,[{name,kind:"dungeon",property:"level_restriction",value:"15+",refs:["limit"]}],new Set()).sites;
+    const [area]=guide();
+    assert.equal(area.peak,80);
+    assert.equal(area.upper.n,26);
+    assert.equal(area.upper.peak,40);
+    db.exec("update placement set z=-29 where wcid=38146");
+    assert.equal(guide()[0].upper,undefined);
+    for(const mode of ["departure","below","unproven","buffs","stamina","badGate","wrong","boss","descent","valid"]) {
+      const {c,m,stock,stats}=habitat();
+      c.research.dungeons.sites=[area];
+      stats.level=m.level=mode==="below"?37:38;
+      c.research.creatureLevels[1484]=40;
+      m.yields[1484].n=mode==="unproven"?2:3;
+      if (mode==="buffs") stock.active=2;
+      if (mode==="stamina") stats.vitals[3].current=170;
+      const d=dungeonStudy(c);
+      if (["below","unproven","buffs","stamina"].includes(mode)) {
+        assert.deepEqual(dungeonChoices(c,pose,[],false),[],mode);
+        continue;
+      }
+      assert.ok(d.consider(pose,[],[]),mode);
+      const run=m.dungeons.open;
+      assert.equal(run.minZ,-30);
+      assert.equal(run.returnFloor,Math.ceil(.8*stats.vitals[1].max));
+      if (mode==="departure") continue;
+      if (mode==="badGate") {
+        stock.elixirs=2;
+        d.observe(pose,[],[]);
+        assert.equal(m.dungeons.open,undefined);
+        continue;
+      }
+      const p={...inside,objCellId:area.upper.entry+(mode==="wrong"?1:0),z:0};
+      const graph=new Map([[p.objCellId,{pos:p,neighbors:[],floorZMin:0,floorZMax:0}]]);
+      d.arrival(p.objCellId);
+      d.observe(p,[],[],graph,new Set());
+      if (mode==="wrong") assert.equal(run.reason,"unexpected-landing");
+      else {
+        assert.equal(run.phase,"inside");
+        m.elapsed+=4000;
+        const threat=[{...p,kind:"creature",guid:99,wcid:mode==="boss"?38146:37421}];
+        d.observe({...p,z:mode==="descent"?-31:0},[],threat,graph,new Set());
+        if (mode==="valid") { assert.equal(run.phase,"inside"); continue; }
+        assert.equal(run.reason,"boundary");
+      }
+      assert.equal(d.order(p,[],true,[]).kind,"recall");
+    }
+  } finally { db.close(); }
+});
+
+test("a path between upper rooms cannot cross a lower or unverified floor, even after a replan",()=>{
+  const id=inside.objCellId,run={lb:id>>>16,cells:{},minZ:-30}, m=freshMemory(3);
+  const g=new Map([0,1,2].map(i=>[id+i,{neighbors:[id+i-1,id+i+1].filter(k=>k>=id && k<=id+2),
+    pos:{x:worldX(id,inside.x+6*i),y:worldY(id,inside.y),z:0},floorZMin:0,floorZMax:0}]));
+  const target={...inside,kind:"hunt",key:"test",distance:12,score:60,x:inside.x+12,z:0,objCellId:id+2};
+  const [walk]=roomGoals(g,inside,[target],run,m);
+  assert.equal(walk.minZ,-30);
+  assert.ok(route(g,inside,walk));
+  assert.deepEqual(roomGoals(null,inside,[target],run,m),[]);
+  for(const floor of [-31,null,undefined]) {
+    g.get(id+1).floorZMin=floor;
+    assert.deepEqual(roomGoals(g,inside,[target],run,m),[]);
+    assert.equal(route(g,inside,walk),null);
+  }
+});
+
 test("the guide separates floor count, admission, and unparsed restrictions", () => {
   const restriction = value => ({ property: "level_restriction", value });
   assert.deepEqual(admission([restriction("1 to 20"),restriction("5+"),{ property:"levels",value:"40" }]), {min:5,max:20});

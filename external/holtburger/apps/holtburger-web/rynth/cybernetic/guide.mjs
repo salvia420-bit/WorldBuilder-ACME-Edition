@@ -296,7 +296,22 @@ export function dungeonGuide(db, claims, conflicts) {
     });
     const positions = n >= 4 && n <= 512 ? residents.all(lb) : [];
     const spacing = positions.length ? placementSpacing(positions) : undefined;
-    sites.push({ lb, name, ...limits, n, peak, recommended, spacing,
+    // ACE portal 38154 lands at 00C1037C (z=0). The first 26 Rank
+    // Moarsmen are above the descent to -42. Ves is at -54. Keep the
+    // whole population for danger checks and invalidate this section
+    // if the fixed placements, entrance or admission evidence changes.
+    let upper;
+    if (lb===0xc1 && name==="Blighted Rank Moarsman Tunnels" && gates.length===1 &&
+        entrances[0]?.wcid===38154 && limits.min===15 && !differences.length && spacing &&
+        positions.length===133 && group.length===2 &&
+        group.some(p=>p.wcid===37421 && p.level===40 && p.n===132) &&
+        group.some(p=>p.wcid===38146 && p.level===80 && p.n===1) &&
+        positions.every(p=>p.level===40 || p.z<=-53)) {
+      const rooms=positions.filter(p=>p.z>=-30);
+      if (rooms.length===26) upper={entry:0xc1037c,minZ:-30,n:rooms.length,mean:40,peak:40,
+        population:[{wcid:37421,level:40,n:rooms.length}],spacing:placementSpacing(rooms)};
+    }
+    sites.push({ lb, name, ...limits, n, peak, recommended, spacing, upper,
       // Keep only complete fixed groups spanning different floors. No
       // object IDs or attack targets are obtained from this estimate.
       floors: spacing && Math.max(...positions.map(p=>p.z))-Math.min(...positions.map(p=>p.z)) >= 4

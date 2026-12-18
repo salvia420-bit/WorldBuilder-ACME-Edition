@@ -8,6 +8,7 @@ import { distance } from "./trail.js";
 import { productiveAreas } from "./grounds.js";
 import { poorAward, yieldBonus } from "./yields.js";
 import { doorCost, doorGraph } from "./doors.js";
+import { inSection } from "./rooms.js";
 import { screenedResident, trialContact } from "./prospect.js";
 import { awareness } from "./awareness.js";
 import { magicMarket } from "./magic_shop.js";
@@ -389,6 +390,8 @@ export function route(graph, pose, goal, excludeEdges, heightAt) {
       goal.objCellId >>> 16 === goal.hub && pose.z > goal.z + 1.5)
     path = hallDescent(graph,pose.objCellId,goal.objCellId,excludeEdges);
   if (!path) return null;
+  if (goal.minZ!=null && (!Number.isFinite(goal.z) || goal.z<goal.minZ ||
+      !path.every(id=>inSection(graph,id,goal.minZ)))) return null;
   if (goal.kind === "shop") return [...toLegs(graph, path, { doorways: true, lastCentre: false }), end];
   if (goal.dungeon || path.some((id,i) => i && doorCost(graph,path[i-1],id)))
     return [...toLegs(graph, path, { doorways: true, lastCentre: false }),end];
