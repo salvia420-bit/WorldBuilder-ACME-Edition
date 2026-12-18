@@ -5121,6 +5121,44 @@ test("a mixed mean can conceal a shortage of near-level fights, with no departur
   }
 });
 
+test("Field keeps moving through a kit heal while a stronger pack pursues him",()=>{
+  for (const mode of ["moving","gone","pair","one close","stalled","duplicate","pending","no attack","limit","expired"]) {
+    const {c,memory:m,events}=fixture();
+    const hp={current:162,max:162},st={current:159,max:230};
+    c.stats={level:35,vitals:{1:hp,3:st}};
+    c.bot={host:{nearbyRangeM:48},combat:{kills:0,locked:0,underAttack:()=>true},router:{state:"WALK"}};
+    c.research.creatureLevels={217:50};
+    c.goal={kind:"scout"};
+    const w=fieldWithdrawal(c);
+    const scan=(dx,gaps=[3,8,13])=>{
+      const p={...pose,x:pose.x+dx};
+      return w.observe(p,hp,true,false,gaps.map((gap,i)=>({...p,x:p.x+gap,wcid:217,
+        kind:"creature",guid:77+(mode==="duplicate"?i%2:i)})));
+    };
+    assert.ok(scan(0));
+    c.goal.retreat=true;
+    m.elapsed+=12000;
+    hp.current=112;
+    assert.ok(scan(mode==="stalled"?0:82));
+    m.elapsed+=mode==="expired"?23000:8400;
+    hp.current=161;
+    if (mode==="pending") m.pending={kind:"shop"};
+    if (mode==="no attack") c.bot.combat.underAttack=()=>false;
+    const gaps=mode==="gone"?[]:mode==="pair"?[3,8]:mode==="one close"?[5,18,21]:undefined;
+    const keep=mode==="moving";
+    assert.equal(scan(mode==="stalled"?0:mode==="limit"?205:109,gaps),keep,mode);
+    assert.equal(w.clearing(),keep,mode);
+    if (keep) {
+      m.elapsed+=4000;
+      c.goal=null; // between retreat steps
+      assert.ok(scan(148));
+      assert.equal(events.filter(e=>e.type==="retreat-extended").length,1);
+      m.elapsed+=11000;
+      assert.equal(scan(169),false);
+    }
+  }
+});
+
 test("Field can resume withdrawing after a long lock in the same stronger group",()=>{
   for (const mode of ["attacking","gone","single","duplicate","restored","town","supply","unknown"]) {
     const {c,memory:m,events}=fixture();

@@ -677,8 +677,8 @@ function pursuit(c,pose,live,continuingLevel) {
   // A pair of level 50s made Field turn back at the first 48 m
   // boundary as soon as only one remained in range. Keep clearing
   // that tier while attacked, within the existing time and distance.
-  if (attacked && continuingLevel && high>=continuingLevel) return high;
-  if (attacked ? high>=1.5*stats.level || threats.size>=2 : closing && threats.size>=3) return high;
+  if (attacked ? (continuingLevel && high>=continuingLevel) || high>=1.5*stats.level || threats.size>=2
+      : closing && threats.size>=3) return {level:high,count:threats.size};
 }
 
 // At low health a succession of new locks can keep a retreat from ever
@@ -728,7 +728,7 @@ export function fieldWithdrawal(c) {
     // available across that heal, without cutting off the current lock.
     const hunt=m.prospects?.open;
     if (field && !active && c.now>=pursuitAfter) {
-      const level=pursuit(c,pose,live);
+      const level=pursuit(c,pose,live)?.level;
       if (level) {
         breakAway={pose:{...pose},at:c.now,pursuer:level,preContact:bot.combat.underAttack?.()===false};
         pursuitAfter=c.now+30000;
@@ -774,16 +774,24 @@ export function fieldWithdrawal(c) {
     // still within reach. Preserve the movement opportunity after the
     // kill while a stronger group is still attacking. Never cancel
     // the fight or extend on a stale sighting.
-    const chased=field && breakAway?.pursuer && pursuit(c,pose,live,breakAway.pursuer);
-    const pressedRun=active && chased && reserve<=.4 &&
+    const chase=field && breakAway?.pursuer && pursuit(c,pose,live,breakAway.pursuer);
+    const chased=chase?.level;
+    // A kit restored Field to 161/162 while six stronger enemies still
+    // pursued him. Give a moving runner two more 48 m legs while a
+    // live pack follows, even with stamina left. Keep one hard deadline.
+    const running=active && chase?.count>=3 && (!c.goal || c.goal.retreat) && !bot.combat.locked &&
+      distance(pose,breakAway.pose)>=24;
+    const pressedRun=active && chased && (reserve<=.4 || running) &&
       new Set(fieldFoes(bot.host,pose,live).map(p=>p.guid)).size>=2;
     const limit=pinned || pressedRun ? 35000:20000;
+    const reach=running && pressedRun ? 204 : chased ? 108:48;
     if (breakAway && (!field || m.assignment || m.dungeons?.open || c.now-breakAway.at>=limit ||
-        distance(pose,breakAway.pose)>=(chased ? 108:48))) breakAway=undefined;
-    if (pressedRun && breakAway && !breakAway.extended && c.now-breakAway.at>=20000) {
+        distance(pose,breakAway.pose)>=reach)) breakAway=undefined;
+    if (pressedRun && breakAway && !breakAway.extended && (c.now-breakAway.at>=20000 ||
+        distance(pose,breakAway.pose)>=108)) {
       breakAway.extended=true;
       c.emit("retreat-extended",{pursuer:chased,hp:hp.current,stamina:c.stats.vitals[3].current,
-        elapsedMs:c.now-breakAway.at,limit});
+        elapsedMs:c.now-breakAway.at,limit,reach,threats:chase.count});
     }
     if (field) recent.push({ hp: hp.current, reserve, at: c.now, id:bot.combat.locked, uses:c.kitUses });
     const landing = !!field && (m.dungeons?.recoverUntil > c.now && hp.current < hp.max * .5 ||
