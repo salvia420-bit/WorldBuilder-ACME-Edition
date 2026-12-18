@@ -263,7 +263,14 @@ export function weaponMagic(c,tx,known) {
       !l.some(t=>t.kind==="creature" && distance(p,t)<30) && portalCandidate(c,p,l,goal));
   }
   function tieHome(pose,live,items) {
-    return !!c.magic?.tie && !m.magicLink && travel(pose,live,items,{key:"lifestone"},null,
+    if (!c.magic?.tie || !c.magic.recall || m.magicLink || !quiet(pose,live,false,true)) return false;
+    const home=m.returnPoint;
+    // A network trip can start walking on the very frame the physical
+    // recall lands, before the town's objects have streamed in.
+    if (home?.at<=c.now && c.now-home.at<2000 && distance(home,pose)<=8 &&
+        c.magic.mana>=50 && c.magic.copper>=2 && c.magic.tapers>=6 &&
+        !live.some(p=>p.guid && (h.TryGetObjectDescFlags?.(p.guid)&0x4000))) return true;
+    return travel(pose,live,items,{key:"lifestone"},null,
       (p,l)=>quiet(p,l,false,true) && linkCandidate(c,p,l));
   }
   function castTravel(pose,live) {

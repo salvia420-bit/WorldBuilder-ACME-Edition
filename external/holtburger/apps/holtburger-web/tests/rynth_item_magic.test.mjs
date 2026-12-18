@@ -1761,6 +1761,22 @@ test("only the just-confirmed physical home stop can start a stone tie during a 
   }
 });
 
+test("a network departure briefly waits for the live Life Stone after a physical landing",()=>{
+  for (const mode of ["streamed","missing","unsafe","no-mana"]) {
+    const {c,m,items,pose,stone,buffs}=traveller();
+    m.returnPoint.at=c.now;
+    m.dungeons={open:{phase:"approach",town:12,home:{...pose},homeSent:c.now-15000}};
+    if (mode==="no-mana") c.magic.mana=34;
+    assert.equal(buffs.tieHome(pose,[],items),mode!=="no-mana",mode);
+    assert.equal(m.magicSwap,undefined);
+    c.now+=mode==="missing"?2000:1200;
+    const live=mode==="streamed"?[stone]:mode==="unsafe"?[{...pose,kind:"creature"}]:[];
+    assert.equal(!!buffs.tieHome(pose,live,items),mode==="streamed",mode);
+    assert.equal(!!m.magicSwap,mode==="streamed",mode);
+    assert.equal(m.magicLink,undefined);
+  }
+});
+
 test("a placed landblock-only Life Stone can guide the walk, never prove the link",()=>{
   const {c,m,stone}=traveller();
   const pose={objCellId:0xa9b40019,x:84,y:7.1,z:94.005};
