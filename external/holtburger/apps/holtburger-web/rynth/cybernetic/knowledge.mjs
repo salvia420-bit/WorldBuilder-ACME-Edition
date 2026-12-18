@@ -154,6 +154,17 @@ export function collectEvidence(root, atlas, current) {
               if (order.name===actor.name && order.guid && order.from?.objCellId && e.at>=order.at)
                 shop={id,key:e.key,guid:order.guid,from:order.from,at:e.at};
               if (approach?.key === e.key) visits.set(e.key, { ...approach, predicate: "openedShop" });
+              else if (shop?.key===e.key && shop.guid===order.guid && shop.at===e.at &&
+                  shop.from.cellResolved!==false && /^shop:\d+:\d+,\d+$/.test(e.key) &&
+                  /Scrivener of Item/.test(actor.name)) {
+                // Outdoor counters are keyed by tile. Resolve the
+                // actual interaction to a single placed scrivener.
+                const placed=atlas.prepare(`SELECT cell objCellId,x,y,z FROM placement
+                  WHERE wcid=? AND via='placed' AND (cell & 65535) BETWEEN 1 AND 64`).all(id)
+                  .filter(p=>e.key==="shop:"+id+":"+tile(p) && distance(shop.from,p)<=6);
+                if (placed.length===1)
+                  visits.set(e.key,{id,cell:placed[0].objCellId,predicate:"openedShop"});
+              }
             }
             // A receipt proves this counter has supplied a particular
             // item. A new visitor must get a fresh price and stock list.

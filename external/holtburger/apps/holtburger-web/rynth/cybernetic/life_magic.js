@@ -218,11 +218,15 @@ export function lifeRank(c) {
         Number.isSafeInteger(r.nextCost) && r.nextCost>0 && r.nextCost<=stats.unspentXp)
       return {group,id,key,before:r.ranks,cost:r.nextCost};
   }
-  // ACE Creature_Magic.GetManaCost rolls at half and full PowerMod,
-  // which has a floor of 25. Stop there for the first tier, even if a
-  // higher Item spell exists, and never assume a saving on a cast.
+  // ACE rolls against half and full PowerMod. Start at the floor of
+  // 25. After a confirmed weapon cast, prepare for the 100 power
+  // recall. Keep the full-cost mana check on every actual order.
   if (s.conversion.useful && c.magic.tier>=1) {
-    const order=rank("skills",conversion,25);
+    const ready=established(c) && c.magic.tier>=2 && c.magic.focus && c.magic.tapers>=3 &&
+      c.research.itemMagic.travel?.recall===1635 && c.kitUses>=6 && c.health?.pressure<=.3 &&
+      c.health.deficit<=2 && !(c.health.load?.percent>100) && stats.vitals?.[5]?.max>=50;
+    const target=ready ? c.magic.recall || c.magic.primaryRecall || c.magic.secondaryRecall ? 80 : 50 : 25;
+    const order=rank("skills",conversion,target);
     if (order) return order;
   }
   if (trained(s) && trained(s.conversion) && established(c) && (s.known || s.scroll) && s.components) {

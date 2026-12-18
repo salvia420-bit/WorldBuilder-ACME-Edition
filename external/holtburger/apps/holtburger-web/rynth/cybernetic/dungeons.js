@@ -816,7 +816,11 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
 function shoppingTrip(c,pose,items,live,admits,pack) {
   if (!c.research.trade || !(pack?.kitUses>=6)) return;
   const low=encounterReview(c)?.low;
-  if (c.magic && (low || c.magic.focus && c.magic.auras?.every(a=>!a.spell))) {
+  const s=c.magic;
+  const travel=s?.focus && s.tier>=3 && c.stats.vitals[5]?.max>=50 &&
+    (!s.tie || !s.recall || s.tier>=4 && (!s.primaryTie || !s.primaryRecall));
+  if (s && (low || s.focus && s.auras?.every(a=>!a.spell) ||
+      travel && c.now-c.memory.metrics.lastXpMs>=90000)) {
     const transfer=focusTrip(c,pose,items,live,admits,pack);
     if (transfer) return transfer;
   }

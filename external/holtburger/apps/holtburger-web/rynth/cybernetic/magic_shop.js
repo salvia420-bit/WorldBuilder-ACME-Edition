@@ -71,7 +71,15 @@ function readable(c) {
   return scrolls.filter(r=>r.tier<=sheet.tier && !known.has(r.spell) &&
     (guide.auras.some(a=>a.spells.some(p=>p.id===r.spell && p.tier===r.tier) &&
       !a.spells.some(p=>p.tier>r.tier && p.tier<=sheet.tier && known.has(p.id))) ||
-      Object.values(guide.travel).includes(r.spell))).sort((a,b)=>b.tier-a.tier);
+      Object.values(guide.travel).includes(r.spell))).sort((a,b)=>
+        travelPriority(b)-travelPriority(a) || b.tier-a.tier);
+}
+
+// Buy each link with its return spell before optional aura upgrades.
+// Secondary links can wait until a primary pair is affordable.
+function travelPriority(r) {
+  return [2903,20618].includes(r.wcid) ? 3 : [20620,1565].includes(r.wcid) ? 2 :
+    [20621,20619].includes(r.wcid) ? 1 : 0;
 }
 
 export function magicInventory(c,items,room) {
@@ -146,7 +154,8 @@ export function magicNeeds(c,items,room) {
       !room.packs?.some(p=>p.free>=6) && (!m.magicPack || expand) && coins-reserve>=65) wanted.push(pack);
   if (!s.focus && bag>=1 && (coins-reserve>=500 || note)) wanted.push(focus);
   const tiers=new Set(s.auras.filter(a=>a.spell).map(a=>a.spell.tier));
-  if (s.tie || s.recall || s.primaryTie || s.primaryRecall || s.secondaryTie || s.secondaryRecall) tiers.add(3);
+  const travel=s.tie || s.recall || s.primaryTie || s.primaryRecall || s.secondaryTie || s.secondaryRecall;
+  if (travel) tiers.add(3);
   if (!tiers.size) tiers.add(1);
   if (room.main.free>=2) {
     const classic=!s.focus && c.research.itemMagic.auras.some(a=>a.spells.some(p=>verifiedFormula(p.formula)));
@@ -157,9 +166,19 @@ export function magicNeeds(c,items,room) {
       wanted.push(r);
     }
     if (s.focus || !classic && coins-reserve>=540) {
+      // Stock the next cast while already at an archmage. The
+      // scrivener who sells the spell cannot supply the components.
+      if (s.focus && m.auraAt!=null && m.auraAt<=c.now && s.tier>=2 && coins-reserve>=1000 &&
+          c.kitUses>=6 && c.life?.conversion?.training>=2 && room.main.free>=3 &&
+          c.bot.host.TryGetBurden?.()<=95) {
+        if (s.tier>=3 && c.research.itemMagic.travel?.recall) tiers.add(3);
+        if (s.tier<=4 && wanted.some(r=>r.tier===s.tier && r.spell && !r.life &&
+            !travelScroll.has(r.wcid))) tiers.add(s.tier);
+      }
       for (const r of components) {
         if (r.tier && !tiers.has(r.tier)) continue;
-        const goal=r.tier ? 4 : 4*taperCount[Math.max(...tiers)];
+        const reserve=travel && (r.tier===3 || !r.tier) ? (r.tier ? 2:6) : 0;
+        const goal=(r.tier ? 4 : 4*taperCount[Math.max(...tiers)])+reserve;
         const n=goal-count(items,r.wcid);
         if (n>0) wanted.push({...r,amount:n});
       }
@@ -189,18 +208,20 @@ const travelScroll=new Set([2903,20618,20620,1565,20621,20619]);
 // A verified visit by another hunter identifies an accessible counter.
 // The ACE template distinguishes the two apprentices with the same name.
 // Only a live quote can authorize a purchase at the end of the walk.
-export function apprenticeScroll(c,shop,key,needs) {
-  const [title,ids]=scribes[0];
+export function scrivenerScroll(c,shop,key,needs) {
+  const tier=1+scribes.findIndex(([title,ids])=>shop.name===title && ids.includes(shop.wcid));
   const {memory:m,research:r,now}=c;
-  if (shop.name!==title || !ids.includes(shop.wcid) || !needs ||
+  if (!(tier>=1 && tier<=4) || !needs ||
       !r.evidence?.some(p=>p.basis==="observation" && p.predicate==="openedShop" &&
-        p.kind==="vendor" && p.name===title && p.wcid===shop.wcid &&
+        p.kind==="vendor" && p.name===shop.name && p.wcid===shop.wcid &&
         p.value===shop.objCellId && p.samples>0)) return;
   const q=m.magicStock?.[key];
   for (const scroll of needs.wanted) {
-    if (!scroll.spell || scroll.life || scroll.tier!==1 || m.cooldown["study:"+scroll.spell]>now) continue;
+    if (!scroll.spell || scroll.life || (travelScroll.has(scroll.wcid) ? 3:scroll.tier)!==tier ||
+        tier>1 && !(m.auraAt!=null && m.auraAt<=now && c.magic.auras.some(a=>a.spell)) ||
+        m.cooldown["study:"+scroll.spell]>now) continue;
     const price=q?.at<=now && now-q.at<3600000
-      ? q.lines?.find(p=>p.wcid===scroll.wcid)?.price : scrollPrice[1];
+      ? q.lines?.find(p=>p.wcid===scroll.wcid)?.price : scrollPrice[scroll.tier];
     if (price>0 && price<=needs.coins-100) return {scroll:scroll.wcid,price};
   }
 }

@@ -653,6 +653,52 @@ test("a focus without spells can use a proven tier-one apprentice in a different
   assert.equal(trip(),undefined);
 });
 
+test("an established melee caster can reach the appropriate scrivener for upgrades and travel",()=>{
+  const {c,items,host,pose,m,room,money,sheet,row}=traditional();
+  Object.assign(m,{meleeBuild:true,level:26,elapsed:c.now,auraAt:c.now-1,dungeons:{townUntil:{}}});
+  c.health={deficit:0,pressure:0};
+  c.life={conversion:{training:2}};
+  c.research.trade={};
+  items.push({wcid:15269},{wcid:20631,stackSize:6});
+  host.TryGetKnownSpells=()=>[35,1599,1587,49];
+  host.TryGetPackRoomCached=()=>room;
+  host.TryGetBurden=()=>90;
+  money.stackSize=15000;
+  const landing={...pose,objCellId:0x24440001};
+  const town={name:"Holtburg",gate:{...pose,wcid:42824},landing,grounds:[]};
+  c.research.dungeons={network:{lb:7,gates:[{...pose,wcid:29111}],towns:[town]}};
+  const seller={...landing,x:125,objCellId:0x24440125,wcid:20216,
+    name:"Apprentice Scrivener of Item and War Magic",kind:"vendor",via:"placed"};
+  const journeyman={...seller,x:155,objCellId:0x24440126,wcid:20213,name:"Journeyman Scrivener of Item Magic"};
+  c.research.magicVendors=[seller,journeyman];
+  c.research.evidence=c.research.magicVendors.map(p=>({basis:"observation",name:p.name,kind:"vendor",
+    predicate:"openedShop",wcid:p.wcid,value:p.objCellId,samples:1}));
+  const trip=()=>focusTrip(c,pose,items,[],()=>true,{kitUses:142,burdenPercent:90});
+  sheet();
+  assert.equal(trip().plan.scroll,2782);
+  assert.equal(trip().plan.price,250);
+  assert.ok(magicNeeds(c,items,room).wanted.some(r=>r.wcid===689 && r.amount===4));
+  row.current=row.base=135;
+  sheet();
+  const key="shop:20213:"+journeyman.objCellId;
+  assert.equal(trip().plan.focusSeller,key);
+  assert.equal(trip().plan.scroll,2903);
+  assert.equal(trip().plan.price,1000);
+  assert.ok(magicNeeds(c,items,room).wanted.some(r=>r.wcid===686 && r.amount===4));
+  row.current=row.base=185;
+  host.TryGetKnownSpells=()=>[35,1599,1587,49,1635,2644,48];
+  Object.assign(c.research.itemMagic.travel,{primaryTie:47,primaryRecall:48});
+  sheet();
+  assert.equal(trip().plan.scroll,1565);
+  assert.equal(trip().plan.price,5000);
+  m.magicStock={[key]:{at:c.now,lines:[]}};
+  assert.notEqual(trip()?.plan.focusSeller,key);
+  m.magicStock[key].lines.push({wcid:1565,price:4720});
+  assert.equal(trip().plan.price,4720);
+  c.research.evidence[1].value++;
+  assert.notEqual(trip()?.plan.focusSeller,key);
+});
+
 test("a nearby ingredient stop can precede a departure after reading the first scroll",()=>{
   const {c,items,host,pose,m,room,money}=traditional();
   const seller={...pose,x:pose.x+77,wcid:2307,name:"Archmage Inyamkaya bint Ruz",kind:"vendor",via:"placed"};

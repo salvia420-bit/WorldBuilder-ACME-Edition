@@ -8,7 +8,7 @@ import { staminaFraction } from "./provision.js";
 import { approachHazards, crossesHazard, encounterReview, hazardDistance } from "./prospect.js";
 import { distance } from "./trail.js";
 import { tile } from "./planner.js";
-import { apprenticeScroll, magicMarket, magicNeeds } from "./magic_shop.js";
+import { scrivenerScroll, magicMarket, magicNeeds } from "./magic_shop.js";
 import { needsElixirStop, staminaMarket, staminaNeeds } from "./stamina.js";
 import { armorMarket } from "./armor.js";
 import { foci } from "./item_magic.js";
@@ -18,7 +18,7 @@ import { foci } from "./item_magic.js";
 export function focusSellers(c,items) {
   const {memory:m,now,magic:s,research:r,bot}=c;
   if (!(r?.trade && m.meleeBuild && s?.caster && s.training>=2 && s.tier>=1 &&
-      s.lead>0 && s.tapers>0 && c.life?.conversion?.training>=2 && c.kitUses>=6 &&
+      (s.lead>0 || s.focus && s.tier>=2 && m.auraAt!=null) && s.tapers>0 && c.life?.conversion?.training>=2 && c.kitUses>=6 &&
       !!s.focus===items.some(i=>i.wcid===foci))) return [];
   const room=bot.host.TryGetPackRoomCached?.();
   if (!(room?.main?.free>=2 && room.freeItemSlots>=2)) return [];
@@ -26,14 +26,14 @@ export function focusSellers(c,items) {
       s.auras.some(a=>a.book.some(id=>r.itemMagic.auras.find(p=>p.category===a.category)
         ?.spells.some(spell=>spell.id===id && spell.tier===1))))) return [];
   const needs=s.focus && magicNeeds(c,items,room);
-  if (s.focus && !needs?.wanted.some(i=>i.spell && i.tier===1 && !i.life)) return [];
+  if (s.focus && !needs?.wanted.some(i=>i.spell && !i.life)) return [];
   const coins=count(items,273),out=[];
   for (const p of r.magicVendors || []) {
     if (p.kind!=="vendor" || p.via!=="placed" || !p.wcid || !p.name) continue;
     const key="shop:"+p.wcid+":"+tile(p),site=m.markets?.[key],q=m.magicStock?.[key];
     if (m.cooldown[key]>now || site?.blocked) continue;
     if (s.focus) {
-      const offer=apprenticeScroll(c,p,key,needs);
+      const offer=scrivenerScroll(c,p,key,needs);
       if (offer) out.push({p,key,...offer});
       continue;
     }
@@ -42,7 +42,11 @@ export function focusSellers(c,items) {
     const price=q.lines?.find(i=>i.wcid===foci)?.price;
     if (price>0 && price<=25000 && coins-price>=100) out.push({p,key,price});
   }
-  return out;
+  // Never make a special trip for a weaker scroll while the preferred
+  // seller is accessible. All candidates still need a live quote.
+  if (!s.focus || !out.length) return out;
+  const first=needs.wanted.find(r=>out.some(o=>o.scroll===r.wcid));
+  return out.filter(o=>o.scroll===first.wcid);
 }
 
 // Field sold twenty gems, missed two doors and left with dozens of

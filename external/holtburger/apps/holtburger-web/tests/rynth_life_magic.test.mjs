@@ -200,6 +200,32 @@ test("rank Conversion toward ACE's minimum modified power without chasing penalt
   }
 });
 
+test("an established caster prepares Conversion for travel without chasing a debuff",()=>{
+  const {c,m,skills,items,vitals,book,refresh}=fixture();
+  Object.assign(skills[16],{training:2,base:25,current:27});
+  Object.assign(skills[32],{base:106,current:106});
+  c.research.itemMagic.travel={recall:1635};
+  items.push({wcid:15269},{wcid:20631,stackSize:6});
+  c.kitUses=8;
+  vitals[5].max=50;
+  c.health={pressure:0,deficit:0};
+  refresh();
+  assert.equal(lifeRank(c),undefined);
+  m.auraAt=c.now;
+  assert.equal(lifeRank(c).key,"skills:16");
+  skills[16].base=50;
+  assert.equal(lifeRank(c),undefined);
+  book.push(1635);
+  Object.assign(skills[32],{base:136,current:136});
+  refresh();
+  assert.equal(lifeRank(c).id,16);
+  c.health.load={percent:101};
+  assert.equal(lifeRank(c),undefined);
+  c.health.load.percent=95;
+  skills[16].current=80;
+  assert.equal(lifeRank(c),undefined);
+});
+
 test("Life spending needs a confirmed aura, repeated fatigue, a learned or held scroll and all five components",()=>{
   const {c,m,host,items,skills,vitals,refresh,prepare}=fixture();
   prepare();
