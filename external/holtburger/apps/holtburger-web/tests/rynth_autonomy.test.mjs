@@ -1460,6 +1460,35 @@ test("a loot tick between locks on the same attacker cannot make a peer search l
   }
 });
 
+test("a dry return closes that field without delaying the next peer hunt",()=>{
+  const {c,m,s,target,options,events,study}=rangeFixture();
+  c.stats.level=21;
+  c.research={creatureLevels:{8:8,44:20},regional:[]};
+  c.pack=()=>({kits:1,kitUses:6});
+  c.bot={combat:{locked:0}};
+  assert.ok(study.steer(options,pose)[0].journey);
+  m.elapsed+=100000;
+  study.observe(target);
+  const reward=()=>{
+    evidence(s,"combat-yield",{at:m.elapsed,gain:3000,pose:target,wcid:44});
+    m.lastXp+=3000;
+  };
+  for(let i=0;i<3;i++){m.elapsed+=5000;reward();}
+  c.goal={kind:"scout"};
+  c.fieldContext=()=>({underAttack:false,within12:0,peers:0,unknown:0,above120:0});
+  m.roaming={recent:[{at:m.elapsed,xy:s.open.center}]};
+  m.elapsed+=91000;
+  assert.equal(productiveGroup(c,target).paid,3);
+  study.observe(target,[]);
+  assert.equal(events.at(-1).reason,"depleted");
+  assert.equal(s.challengeAfter,m.elapsed);
+  assert.equal(s.cooldowns[0].until,m.elapsed+900000);
+  assert.equal(productiveGroup(c,target),undefined);
+  m.elapsed+=1000;
+  reward();
+  assert.equal(productiveGroup(c,target).paid,4);
+});
+
 test("a paid site releases a quiet scout on a dry second pass and keeps fresh fights",()=>{
   for (const mode of ["loop","lower","fresh","near","contact","moving","unknown","unseen",
       "first","brief","old","attack","busy","pending","hunt","quest","recovery"]) {
@@ -1498,6 +1527,7 @@ test("a paid site releases a quiet scout on a dry second pass and keeps fresh fi
       assert.equal(result.duration,200000);
       assert.equal(result.fieldXp,3000);
       assert.ok(s.cooldowns[0].until>m.elapsed);
+      assert.equal(s.challengeAfter,m.elapsed);
     }
   }
 });

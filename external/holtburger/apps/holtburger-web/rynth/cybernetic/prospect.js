@@ -504,6 +504,10 @@ export function recentPeerGroup(c,pose,live=[]) {
   const peers=recent.filter(p=>levels[p.wcid]>=.8*level && levels[p.wcid]<=1.2*level);
   if (peers.length<3 || 2*peers.length<recent.length || now-peers.at(-1).at>180000) return;
   const center=[0,1].map(i=>peers.reduce((sum,p)=>sum+p.here[i],0)/peers.length);
+  // A quiet second pass already checked this group. A subsequent
+  // peer receipt can reopen local pursuit during the travel cooldown.
+  if (m.prospects.cooldowns?.some(p=>p.until>now && p.depletedAt>=peers.at(-1).at &&
+      gap(center,p.center)<192)) return;
   if (m.prospects.losses?.some(r=>r.here && now-r.at<900000 && gap(center,r.here)<144) ||
       peers.filter(p=>gap(center,p.here)<=144).length<3) return;
   const paid=peers.filter(p=>now-p.at<=300000 && gap(center,p.here)<=144).length;
@@ -1267,9 +1271,13 @@ export function fieldStudy(c) {
       // They should never delay a newly viable level-20 destination.
       const intermediate=run.target < .8*c.stats.level && !run.near;
       if (intermediate) s.intermediateAfter=c.now+(run.matched ? 240000 : 90000);
-      s.challengeAfter = intermediate || recovered ? c.now : c.now + (promising ? 240000 : run.matched ? 60000 : 90000);
+      // A depleted group has already gone at least 90 seconds without
+      // a peer. Keep its own cooldown and let other hunts compete now.
+      s.challengeAfter = intermediate || recovered || reason==="depleted" ? c.now :
+        c.now + (promising ? 240000 : run.matched ? 60000 : 90000);
     }
     s.cooldowns.push({ center: run.center, until: c.now + wait,
+      depletedAt:reason==="depleted" ? c.now : undefined,
       paidAt:paidInterruption(result) ? c.now : undefined,
       withdrawalAt:reason==="withdrawal" && run.challenge && fieldXp!=null ? c.now : undefined,
       stallAt: reason==="stalled" && run.challenge && run.arrived==null && run.remaining<=240 &&
@@ -1379,12 +1387,7 @@ export function fieldStudy(c) {
           }
           return finish("no-match");
         }
-        if (searched(pose,live)) {
-          // Do not immediately steer back to the same paid group.
-          const group=productiveGroup(c,pose,live);
-          if (group) returning={at:group.at,until:c.now};
-          return finish("depleted");
-        }
+        if (searched(pose,live)) return finish("depleted");
         // Keep the useful group while no better option is available.
         // Once equipped and recovered, recheck the local ACC sample
         // even if earnings at the current site are excellent.
