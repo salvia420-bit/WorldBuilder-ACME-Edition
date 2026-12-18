@@ -5332,6 +5332,45 @@ test("Field keeps moving through a kit heal while a stronger pack pursues him",(
   }
 });
 
+test("Ward keeps a running start when a stronger pack drops just outside melee reach",()=>{
+  for (const mode of ["moving","first","sparse","nearby","duplicate","gap","town","quiet","hill","locked","outside"]) {
+    const {c,memory:m,events}=fixture();
+    const hp={current:143,max:143},st={current:179,max:204};
+    c.stats={level:27,vitals:{1:hp,3:st}};
+    c.bot={host:{nearbyRangeM:48},combat:{kills:0,locked:0,underAttack:()=>true},router:{state:"WALK"}};
+    c.research.creatureLevels={1:60,2:40};
+    c.goal={kind:"scout"};
+    const w=fieldWithdrawal(c);
+    const group=(p,gaps)=>gaps.map((x,i)=>({...p,x:p.x-x,guid:11+i,kind:"creature",wcid:i?2:1}));
+    const p={...pose,x:pose.x+109};
+    const pack=group(p,[17,23,26,29,31,32,39]);
+    if (mode==="first") {
+      assert.equal(w.observe(p,hp,true,false,pack.slice(2)),false);
+      continue;
+    }
+    assert.ok(w.observe(pose,hp,true,false,group(pose,[2,4,5])));
+    c.goal.retreat=true;
+    m.elapsed+=17100;
+    if(mode==="sparse") pack.length=3;
+    if(mode==="nearby") pack.splice(0,2);
+    if(mode==="duplicate") pack.forEach(f=>f.guid=11);
+    if(mode==="gap") c.bot.host.nearbyRangeM=24;
+    if(mode==="town") pack.push({...p,kind:"portal"});
+    if(mode==="quiet") c.bot.combat.underAttack=()=>false;
+    if(mode==="hill") pack.forEach(f=>f.z=p.z+14);
+    if(mode==="locked") c.bot.combat.locked=11;
+    if(mode==="outside") pack.forEach(f=>f.x=p.x-49);
+    const keep=mode==="moving" || mode==="nearby";
+    assert.equal(w.observe(p,hp,true,false,pack),keep,mode);
+    assert.equal(w.clearing(),keep,mode);
+    if (keep) {
+      assert.equal(events.at(-1).trailing,true);
+      m.elapsed+=17900;
+      assert.equal(w.observe(p,hp,true,false,pack),false);
+    }
+  }
+});
+
 test("Field can resume withdrawing after a long lock in the same stronger group",()=>{
   for (const mode of ["attacking","gone","single","duplicate","restored","town","supply","unknown"]) {
     const {c,memory:m,events}=fixture();

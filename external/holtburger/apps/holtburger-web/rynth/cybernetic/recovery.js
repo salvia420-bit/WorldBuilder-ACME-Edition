@@ -650,7 +650,7 @@ function overmatchedPair(c,pose,live) {
 // A level-50 wasp caught a level-25 runner at the end of an escape
 // leg. A new combat lock stopped the next step at full HP. Preserve
 // movement across headings while a much stronger attacker is close.
-function pursuit(c,pose,live,continuingLevel) {
+function pursuit(c,pose,live,continuingLevel,moving=false) {
   const {memory:m,bot,stats,goal}=c,levels=c.research?.creatureLevels;
   const attacked=bot.combat.underAttack?.()===true;
   const hunt=m.prospects?.open;
@@ -669,6 +669,11 @@ function pursuit(c,pose,live,continuingLevel) {
       goal && (!["scout","retrace","revisit","hunt"].includes(goal.kind) ||
         goal.quest || goal.search || goal.nest || goal.investigation) ||
       live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) return;
+  // At 108 m Ward still had seven stronger attackers inside the
+  // scan but none within 12 m. They caught him on the next lock.
+  // Widen only an existing running escape with a full live scan.
+  const trailing=continuingLevel && moving && attacked &&
+    (bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0) && new Set();
   const threats=new Set();
   let high=0,closest=Infinity,threat,closing=false;
   for (const p of live) {
@@ -676,6 +681,7 @@ function pursuit(c,pose,live,continuingLevel) {
         levels[p.wcid]>Math.max(stats.level+3,1.2*stats.level))) continue;
     const gap=distance(pose,p);
     if (attacked) {
+      if (trailing && gap<=48 && Math.abs(p.z-pose.z)<=10) trailing.add(p.guid);
       if (!(Math.abs(p.z-pose.z)<=5 && gap<=24)) continue;
     } else {
       if (!(levels[p.wcid]>=1.5*stats.level && Math.abs(p.z-pose.z)<=10 && gap<=48)) continue;
@@ -693,6 +699,7 @@ function pursuit(c,pose,live,continuingLevel) {
   // A pair of level 50s made Field turn back at the first 48 m
   // boundary as soon as only one remained in range. Keep clearing
   // that tier while attacked, within the existing time and distance.
+  if (trailing?.size>=4) return {level:continuingLevel,count:trailing.size,trailing:true};
   if (attacked ? (continuingLevel && high>=continuingLevel) || high>=1.5*stats.level || threats.size>=2
       : closing && threats.size>=3) return {level:high,count:threats.size,threat};
 }
@@ -793,15 +800,16 @@ export function fieldWithdrawal(c) {
     // still within reach. Preserve the movement opportunity after the
     // kill while a stronger group is still attacking. Never cancel
     // the fight or extend on a stale sighting.
-    const chase=field && breakAway?.pursuer && pursuit(c,pose,live,breakAway.pursuer);
+    const moving=active && breakAway?.pursuer && (!c.goal || c.goal.retreat) && !bot.combat.locked &&
+      distance(pose,breakAway.pose)>=24;
+    const chase=field && breakAway?.pursuer && pursuit(c,pose,live,breakAway.pursuer,moving);
     const chased=chase?.level;
     // A kit restored Field to 161/162 while six stronger enemies still
     // pursued him. Give a moving runner two more 48 m legs while a
     // live pack follows, even with stamina left. Keep one hard deadline.
-    const running=active && chase?.count>=3 && (!c.goal || c.goal.retreat) && !bot.combat.locked &&
-      distance(pose,breakAway.pose)>=24;
+    const running=moving && chase?.count>=3;
     const pressedRun=active && chased && (reserve<=.4 || running) &&
-      new Set(fieldFoes(bot.host,pose,live).map(p=>p.guid)).size>=2;
+      (chase.trailing || new Set(fieldFoes(bot.host,pose,live).map(p=>p.guid)).size>=2);
     const limit=pinned || pressedRun ? 35000:20000;
     const reach=running && pressedRun ? 204 : chased ? 108:48;
     if (breakAway && (!field || m.assignment || m.dungeons?.open || c.now-breakAway.at>=limit ||
@@ -810,7 +818,7 @@ export function fieldWithdrawal(c) {
         distance(pose,breakAway.pose)>=108)) {
       breakAway.extended=true;
       c.emit("retreat-extended",{pursuer:chased,hp:hp.current,stamina:c.stats.vitals[3].current,
-        elapsedMs:c.now-breakAway.at,limit,reach,threats:chase.count});
+        elapsedMs:c.now-breakAway.at,limit,reach,threats:chase.count,trailing:chase.trailing});
     }
     if (field) recent.push({ hp: hp.current, reserve, at: c.now, id:bot.combat.locked, uses:c.kitUses });
     const landing = !!field && (m.dungeons?.recoverUntil > c.now && hp.current < hp.max * .5 ||
