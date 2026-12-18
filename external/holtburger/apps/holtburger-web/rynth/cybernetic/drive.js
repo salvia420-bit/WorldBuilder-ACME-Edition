@@ -593,7 +593,8 @@ export function drive(c) {
         if (state!==magicState || nextMagic<=c.now) {
           const buff=bot.buff?.status;
           const active=h.TryGetSelfEnchantments?.()?.filter(e=>e.remainingS>0 &&
-            sheet.auras.some(a=>a.category===e.family)).map(e=>({id:e.spellId,seconds:Math.round(e.remainingS)}));
+            sheet.auras.some(a=>a.category===e.family)).map(e=>({id:e.spellId,seconds:Math.round(e.remainingS),
+              self:!!e.casterGuid && e.casterGuid===h.GetPlayerId?.()}));
           emit("item-magic",{...sheet,conversion:c.life?.conversion,trainingPlan:c.life?.plan,active,
             buffs:buff && {pending:buff.pending,desired:buff.desired,blocked:buff.blocked,enabled:bot.buff.enabled},
             refs:c.research.itemMagic.refs});

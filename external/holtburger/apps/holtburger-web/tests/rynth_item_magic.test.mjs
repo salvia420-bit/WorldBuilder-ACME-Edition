@@ -1404,6 +1404,61 @@ test("a quiet interval after arrival can restore an aura before the next spawn",
   }
 });
 
+test("a quiet approach can renew a personal spell without spending the return reserve",()=>{
+  for (const mode of ["ready","unknown","permanent","other","long","stronger","duplicate","injury",
+    "mana","tapers","link","near","closing","assigned","foreign"]) {
+    const {m,c,buffs,pose,items,registry,events}=ready();
+    m.auraAt=c.now-120000;
+    m.prospects={open:{start:c.now-90000,remaining:mode==="closing"?151:260}};
+    const e={family:154,spellId:1612,remainingS:380,casterGuid:101};
+    if (mode==="permanent") e.permanent=true;
+    if (mode==="unknown") delete e.casterGuid;
+    if (mode==="other") e.casterGuid=102;
+    if (mode==="long") e.remainingS=421;
+    if (mode==="stronger") e.spellId=1613;
+    if (mode==="duplicate") registry.push({...e,remainingS:720});
+    if (mode==="injury") m.injury={at:c.now-23000};
+    if (mode==="assigned") m.assignment={};
+    if (mode==="foreign") c.bot.buff={status:{}};
+    if (mode==="mana") c.magic.mana=52;
+    if (mode==="tapers") c.magic.tapers=4;
+    if (mode==="link") { m.magicLink={}; c.magic.recall=true; }
+    registry.push(e);
+    const live=[{...pose,kind:"creature",x:pose.x+(mode==="near"?47:53)}];
+    assert.equal(buffs.tick(pose,live,items,true),mode==="ready",mode);
+    if (mode==="ready") assert.equal(events.at(-1)[1].renew,380);
+  }
+});
+
+test("renewal requires a fresh personal timer and stops the campaign's one forced cast",async()=>{
+  for(const mode of ["renew","stale","other","same","contact","reserve"]) {
+    const {c,m,items,main,buffs,pose,registry,events}=ready();
+    const before=m.auraAt=c.now-300000;
+    registry.push({family:154,spellId:1612,remainingS:300,casterGuid:101});
+    let forced=0,cancelled=0;
+    const loop={status:{},desired:[1612],setSkillCap(){},setDesired(){},
+      setWornArmorEnabled(v){this.wornArmorEnabled=v;},forceRebuff(){forced++;},cancelForceRebuff(){cancelled++;}};
+    c.bot.setBuffs=async ids=>{c.bot.buff=loop;c.bot.buffSpec=ids;return ids;};
+    assert.equal(buffs.tick(pose,[],items),true);
+    main.equipMask=0;items[0].equipMask=0x1000000;
+    buffs.tick(pose,[],items);
+    await Promise.resolve();
+    loop.status={ready:true,desired:1,active:1,pending:0,itemBuffs:0,parked:[]};
+    if (mode==="reserve") c.magic.mana=52;
+    buffs.observe(pose,mode==="contact"?[{...pose,kind:"creature"}]:[],items);
+    assert.equal(m.auraAt,before);
+    const allowed=mode!=="contact" && mode!=="reserve";
+    assert.equal(forced,+allowed,mode);
+    if(mode!=="stale") registry[0].remainingS=mode==="same"?301:1799;
+    if(mode==="other") registry[0].casterGuid=103;
+    buffs.observe(pose,[],items);
+    assert.equal(forced,+allowed);
+    assert.equal(cancelled,+allowed);
+    assert.equal(events.at(-1)[1].reason,mode==="renew"?"active":"retained",mode);
+    assert.equal(m.auraAt,mode==="renew"?c.now:before);
+  }
+});
+
 test("a single supplied aura upgrade can use the campaign's own RynthSuite refresh once",async()=>{
   for(const mode of ["upgrade","repeat","existing","items","walked","parked","contact","mana","changed"]) {
     const {c,m,items,main,buffs,pose,registry,events}=ready();

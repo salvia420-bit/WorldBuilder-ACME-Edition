@@ -67,19 +67,30 @@ export function weaponReadiness(c,items) {
     usable:ready.length,active:auraTiers?.filter(Boolean).length,auraTiers};
 }
 
-export function missingAura(c,items,registry) {
+export function missingAura(c,items,registry,renew=false) {
   const sheet=c.magic;
   if (!(sheet?.tier && sheet.caster && sheet.mana>0) ||
       !Array.isArray(registry)) return;
+  let expiring;
   for (const aura of sheet.auras) {
     const entry=c.research.itemMagic.auras.find(a=>a.category===aura.category);
     if (!entry || c.memory.cooldown["aura:"+entry.category]>c.now) continue;
     const spell=castable(c,items,aura,entry);
     if (!spell) continue;
-    if (registry.some(e=>e.family===entry.category && e.remainingS>120 &&
-        (entry.spells.find(p=>p.id===e.spellId)?.tier ?? Infinity)>=spell.tier)) continue;
-    return {...spell,family:entry.family,category:entry.category};
+    const covering=registry.filter(e=>e.family===entry.category && e.remainingS>120 &&
+      (entry.spells.find(p=>p.id===e.spellId)?.tier ?? Infinity)>=spell.tier);
+    const pick={...spell,family:entry.family,category:entry.category};
+    if (!covering.length) return pick;
+    // A hunt can run ten minutes with no safe opportunity to unequip.
+    // Renew only our own short timers, after missing or higher tiers.
+    const old=covering[0];
+    if (renew && covering.length===1 && !old.permanent && old.spellId===spell.id &&
+        old.remainingS<=420 && old.casterGuid && old.casterGuid===c.bot.host.GetPlayerId?.() &&
+        (!expiring || old.remainingS<expiring.renew) && sheet.focus && sheet.mana>=spell.mana+50 &&
+        sheet.tapers>=taperCount[spell.tier]+3 && (!activeLink(c) || sheet.copper>(spell.tier===3 ? 1:0)))
+      expiring={...pick,renew:old.remainingS};
   }
+  return expiring;
 }
 
 export function weaponMagic(c,tx,known) {
@@ -112,7 +123,9 @@ export function weaponMagic(c,tx,known) {
         (walk.arrived==null ? walk.remaining>=120 : lull && walk.arrived<=c.now-30000) &&
         !waiting && !(m.injury?.at>c.now-45000) && !c.goal && !m.roaming?.departing &&
         c.kitUses>=6 && (lull || hp.current>=.95*hp.max && st.current>=.65*st.max))) return false;
-    const radius=!leg && !waiting && c.kitUses>=6 && hp.current>=.95*hp.max ? 36:60;
+    const openRoad=leg && lull && walk.arrived==null && walk.remaining>=240 &&
+      hp.current>=.95*hp.max && st.current>=.65*st.max;
+    const radius=openRoad ? 48 : !leg && !waiting && c.kitUses>=6 && hp.current>=.95*hp.max ? 36:60;
     const trip=m.dungeons?.open;
     // Ordinary recall can land next to the stone on the way to
     // the Town Network. Only the tie may use this brief stop.
@@ -153,7 +166,7 @@ export function weaponMagic(c,tx,known) {
       bot.buffSpec=[];
     }
     emit("aura-result",{family:spell.family,spell:spell.id,tier:spell.tier,reason,duration:c.now-start,
-      equipped:!!job.requested,upgrade:job.upgrade,
+      equipped:!!job.requested,upgrade:job.upgrade,renew:spell.renew,
       observed:landed?.spellId,remaining:landed?.remainingS,mana:c.stats.vitals[5]?.current});
     if (landed) m.auraAt=c.now;
     m.cooldown["aura:"+spell.category]=c.now+(landed ? 60000:180000);
@@ -176,7 +189,9 @@ export function weaponMagic(c,tx,known) {
     if (job.requested) {
       const registry=h.TryGetSelfEnchantments?.();
       const landed=registry?.find(e=>!e.permanent && e.family===job.spell.category &&
-        e.remainingS>120 && job.book.includes(e.spellId) && !job.prior.includes(e.spellId) &&
+        e.remainingS>120 && job.book.includes(e.spellId) &&
+        (job.spell.renew ? e.spellId===job.spell.id && e.casterGuid===h.GetPlayerId() &&
+          e.remainingS>job.spell.renew+60 : !job.prior.includes(e.spellId)) &&
         (!e.casterGuid || e.casterGuid===h.GetPlayerId()));
       if (landed) return release("active",landed);
       const status=bot.buff?.status;
@@ -198,7 +213,7 @@ export function weaponMagic(c,tx,known) {
             status.itemBuffs===0 && !status.itemPending && !status.parked?.includes(job.spell.id) &&
             c.magic?.focus && preparationTier(c)>=job.spell.tier && c.magic.mana>=job.spell.mana &&
             supplied(c.magic,items,job.spell) && quiet(pose,live,job.leg) &&
-            missingAura(c,items,registry.filter(e=>!onWand(e)))?.id===job.spell.id) {
+            missingAura(c,items,registry.filter(e=>!onWand(e)),!!job.spell.renew)?.id===job.spell.id) {
           job.upgrade=true;
           ownLoop.forceRebuff();
         } else return release("retained");
@@ -303,20 +318,24 @@ export function weaponMagic(c,tx,known) {
       if (!c.magic?.tier || !bot.setBuffs || bot.buffSpec?.length ||
           bot.buff?.status?.pending || bot.buff?.status?.desired || bot.buff?.enabled===false ||
           !(h.TryGetPackRoomCached?.()?.main?.free>=2) || !quiet(pose,live,leg)) return false;
+      const renew=(!bot.buff || bot.buff===ownLoop) && !c.goal && !m.assignment &&
+        m.auraAt!=null && m.auraAt<=c.now && !(m.injury?.at>c.now-60000) &&
+        c.stats.vitals[1].current>=.95*c.stats.vitals[1].max &&
+        c.stats.vitals[3].current>=.65*c.stats.vitals[3].max;
       // Finish the short post-cast recovery before choosing a walk if
       // another funded aura is ready. A refusal never holds movement.
       if (after>c.now) return after===m.auraAt+2000 &&
-        !!missingAura(c,items,h.TryGetSelfEnchantments?.());
+        !!missingAura(c,items,h.TryGetSelfEnchantments?.(),renew);
       if (!leg && tieHome(pose,live,items)) return true;
       const registry=h.TryGetSelfEnchantments?.();
-      const spell=missingAura(c,items,registry);
+      const spell=missingAura(c,items,registry,renew);
       const wand=spell && prepare(items);
       if (!wand) return false;
       job={spell,wand:wand.guid,start:c.now,focus:c.magic.focus,leg,
         prior:registry.filter(e=>e.family===spell.category && e.remainingS>120).map(e=>e.spellId),
         book:c.magic.auras.find(a=>a.category===spell.category).book};
       emit("aura-plan",{spell:spell.id,family:spell.family,tier:spell.tier,skill:c.magic.current,
-        mana:c.magic.mana,implement:wand.wcid,components:job.focus ? "focus":"formula",leg});
+        mana:c.magic.mana,implement:wand.wcid,components:job.focus ? "focus":"formula",leg,renew:spell.renew});
     }
     if (job.requested) return true;
     const wand=items.find(p=>p.guid===job.wand);
