@@ -9,6 +9,7 @@ import { passiveLevels } from "./awareness.js";
 import { surfaceGuide } from "./surface.js";
 import { networkGuide } from "./network.mjs";
 import { trophyGuide } from "./trophy_guide.mjs";
+import { brokerGuide } from "./broker_guide.mjs";
 import { itemMagicGuide } from "./item_magic.js";
 import { townGuide } from "./town_trade.js";
 import { lifeMagicGuide } from "./life_magic.js";
@@ -439,6 +440,7 @@ export function worldModel(db, observations = []) {
     rules: { offers, contracts, listed, grounds, fieldResults:results, dungeons,
       indoorGroups,indoorPairs:indoorPairs(db),
       trophies:trophyGuide(db,dungeons.sites,dungeons.network),
+      broker:brokerGuide(db,slug=>handbook(db,slug)?.guide,dungeons.network),
       stones,magicVendors,outdoorBuyers,itemMagic:itemMagicGuide(claims,dat.ladders,dat),
       trade:townGuide(dat.spells),townBuyers,
       lifeMagic:lifeMagicGuide(claims,dat),

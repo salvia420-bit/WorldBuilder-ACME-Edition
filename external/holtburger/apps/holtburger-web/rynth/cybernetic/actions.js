@@ -1,6 +1,7 @@
 // One outstanding transaction. Verify the effect, including after a relog.
 // A sent packet or a use-done event alone cannot confirm a reward.
 import { hearContract, acceptContract, guardConfirmed } from "./contracts.js";
+import { bonusReceipt, brokerResult, brokerStatus, hearBonus } from "./broker.js";
 import { count, shopOrder } from "./economy.js";
 import { distance } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
@@ -36,6 +37,8 @@ export function confirmed(order, { stats, items, pose, host }) {
       order.coins-count(items,273)===order.quoted && count(items,order.wcid)===order.before+(order.amount ?? 1)) :
       count(items,273)<order.coins && count(items,order.wcid)>=order.before+(order.amount ?? 1);
     case "cook": return rationConfirmed(order,items);
+    case "journal": return !!order.sent && items.length>0 && !items.some(i=>i.guid===order.item) &&
+      brokerStatus(host)?.active===true;
     case "charge": return charged(order,items,host);
     case "study": return items.length>0 && !items.some(i=>i.guid===order.item) &&
       !!host.TryGetKnownSpells?.().includes(order.spell);
@@ -57,6 +60,7 @@ export function confirmed(order, { stats, items, pose, host }) {
     case "unwear": return items.some(i => i.guid === order.item && trinket(i) && !i.equipMask);
     case "door": return !!(host.TryGetObjectState(order.guid) & 4);
     case "talk":
+      if (order.broker) return bonusReceipt(order,stats);
       if (order.contract) return guardConfirmed(order,stats) ?? (order.contract.report ? !!order.answered && !!order.rewarded &&
         stats.totalXp > order.before : !!order.accepted);
       if (order.quest === "polarStart") return !!order.accepted;
@@ -106,6 +110,7 @@ export function transactions(c) {
   c.message = (text,channel) => {
     if (c.research) hearContract(c, text, channel);
     const p = m.pending;
+    if (p?.broker) hearBonus(c,text,channel);
     if (channel===7 && p?.kind==="tie" && p.sent && !p.refused &&
         text.trim()==="You have successfully linked with the "+(p.slot ? "portal.":"life stone."))
       p.linked=true;
@@ -170,6 +175,7 @@ export function transactions(c) {
       cook: () => sendRation(c,order),
       charge: () => sendCharge(c,order),
       study: () => h.UseObject(item),
+      journal: () => h.UseObject(item),
       sell: () => h.SellToVendor(guid, (order.batch || [{item}]).map(i=>({itemGuid:i.item,amount:1}))),
       merge: () => h.MergeStacks(order.src, order.dst, order.amount),
       cram: () => h.MoveItemToContainer(item, order.pack, 0),
@@ -255,6 +261,7 @@ export function transactions(c) {
     }
     const wait = p.spell && p.refused ? 1500 :
       p.kind === "portal" && p.refused && !p.arrived ? 2000 : p.kind === "door" ? 3000 :
+      p.kind === "talk" && p.broker ? 30000 :
       (p.kind === "portal" || p.kind === "recall" || p.kind === "travel" || p.quest === "earlyExit") ? 20000 : 8000;
     // Holtburg published the destination one snapshot before the XP grant.
     // Hold the next order until it settles. A missing reward must not cause
@@ -265,6 +272,7 @@ export function transactions(c) {
     if (!ok && p.sent && !(p.kind === "door" && p.locked) && c.now - p.at < wait) return;
     h.releaseItemAction(owner);
     m.pending = null;
+    if (p.broker) brokerResult(c,p,ok);
     if (p.batch && p.sent && (!ok || sold.remaining.length)) {
       const site=m.markets?.[p.key];
       if (site) {
@@ -398,7 +406,7 @@ export function transactions(c) {
         return;
       }
       m.cooldown[p.key] = c.now + (p.kind==="cook" || p.kind==="charge" ? 1800000 : p.kind === "door" ? 1500 :
-        ["train","study","tie","portal-recall"].includes(p.kind) ? 600000 : 15000);
+        p.kind==="journal" ? 1800000 : ["train","study","tie","portal-recall"].includes(p.kind) ? 600000 : 15000);
       if (p.kind === "portal" && p.viaDoor && !p.refused && pose?.objCellId === p.from.objCellId &&
           c.goal?.key === p.key) return c.finish("blocked");
       if (p.inquiry || p.quest || p.expected || ["show", "shop", "buy", "sell"].includes(p.kind)) c.finish("failure");

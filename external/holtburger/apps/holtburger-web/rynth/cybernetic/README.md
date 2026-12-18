@@ -748,6 +748,31 @@ matching change on the character sheet. The report shows
 `contractsAccepted`, `contractWaits`, `contractsCompleted` and
 `contractGain`. Like trophy XP, this gain is already in total XP.
 
+The four starter taverns share one personal broker counter. The guide
+checks 41 jobs against ACC and both published reward tables against the
+shard's assistant awards. At a nearby broker, a supplied pilot can buy
+one Contract for Broker Contracts for 150 pyreals and use it. The client
+reads contract 61 from the journal. A kill, a purchase, an ordinary task
+or a repeated job cannot advance the observed count on its own.
+
+| Distinct completions | XP at this step |
+|---:|---:|
+| 5 | 7,500,000 |
+| 10 | 11,000,000 |
+| 15 | 15,000,000 |
+| 20 | 20,000,000 |
+| 25 | 25,000,000 |
+| 30 | 32,000,000 |
+| 35 | 40,000,000 |
+
+The pilot walks to a nearby assistant or compares the reachable Town
+Network approaches. Shoushi's assistant is Ohayashi Hiroshi. Three
+assistants say 25 for the last tier, so confirmation also requires the
+expected 40 million award and matching sheet gain. Each 25-minute report
+keeps the personal counter separate from `brokerTiersPaid`. The reported
+`brokerXp` is already included in total XP. An absent tracker means the
+total is unknown.
+
 ### Item Enchantment and repeat travel
 
 The sheet, ACC, the Rynth skill ladder and the spell catalog must agree.

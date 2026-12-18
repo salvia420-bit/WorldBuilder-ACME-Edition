@@ -11,6 +11,7 @@ import { record, progress } from "./memory.js";
 import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, reserveKit, reserveSlots,
   equipmentRoom, keepLight, meleeBuild, recentTrade, roomForKit, shopOrder, stockRoom, surplus, tradeRoom } from "./economy.js";
 import { transactions } from "./actions.js";
+import { brokerContact, brokerGoal, dueBonus, observeBroker, trackerOrder, trackerUse } from "./broker.js";
 import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
 import { trace } from "./trail.js";
 import { passCamp, watchApproach, newApproach } from "./awareness.js";
@@ -134,7 +135,9 @@ export function drive(c) {
     if (!items.length) return;
     const carrying=Object.values(m.trophies || {}).some(t=>!t.paid && items.some(i=>i.guid===t.item));
     return {elixirs:count(items,2470), potions:count(items,378), ...weaponReadiness(c,items),
-      quest:carrying ? "deliver" : m.assignment ? "assigned" :
+      ...(c.broker?.active && {brokerSolves:c.broker.solves,brokerPaidThrough:m.broker?.paidThrough,
+        brokerDone:c.broker.done}),
+      quest:carrying || dueBonus(c) ? "deliver" : m.assignment ? "assigned" :
         m.dungeons?.open?.trophy ? "collect" : "free"};
   };
   let scanAt, scanCell;
@@ -207,6 +210,8 @@ export function drive(c) {
   c.finish = outcome => {
     const g = c.goal;
     if (!g) return;
+    if (g.broker && g.kind==="talk" && outcome!=="success")
+      m.cooldown[g.key]=c.now+300000;
     dungeon?.outcome(g, outcome, h.snap.pose);
     const frame = g.doorFrame;
     if (frame && ["blocked","unreachable"].includes(outcome) &&
@@ -555,6 +560,7 @@ export function drive(c) {
     }
     const previous = items;
     items = h.TryGetPlayerInventory();
+    if (study) observeBroker(c);
     if (study && m.quests.earlyExit) m.meleeBuild=meleeBuild(c.stats,items);
     else if (m.meleeBuild) delete m.meleeBuild;
     const hp = c.stats?.vitals?.[1];
@@ -892,8 +898,10 @@ export function drive(c) {
       : conserving ? retreatOptions(rankedOptions.filter(g => g.kind !== "shop" || g.distance <= 5), pose, live, m)
       : adaptive && !trip ? roamOptions(rankedOptions, m, pose, c.now<divertAfter) : rankedOptions;
     const blocked = exclusions();
+    const handIn=trading && !conserving && !withdrawing &&
+      (trophyGoal(c,pose,items) || brokerGoal(c,pose,items));
     const directed = dungeon?.active ? dungeon.options(pose, live, rankedOptions,graph,blocked)
-      : study && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose,live) : preferred;
+      : study && !handIn && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose,live) : preferred;
     // Both walks can still change after geometry, safety and stall
     // checks. Commit a comparison only with the chosen first leg.
     let routeChoice;
@@ -906,8 +914,6 @@ export function drive(c) {
     const turned = adaptive && m.quests.earlyExit && !trip && !withdrawing && !conserving
       ? turnScout(passing, m, pose) : passing;
     const safe = survey && !dungeon?.active ? saferHeading(c,pose,live,turned) : turned;
-    const handIn=study && !study.active && !lab.onMission && !conserving && !withdrawing &&
-      trophyGoal(c,pose,items);
     if (safe[0]!==approach[0]) routeChoice=undefined;
     const options=trading && !withdrawing && !conserving && !handIn && !retry && counters ?
       buyerOrder(c,pose,safe,room,deferRoute) : safe;
@@ -1122,7 +1128,7 @@ export function drive(c) {
     // the corridor must not count as successful entry to the room.
     const outsideRoom = adaptive && m.quests.earlyExit && ((goal.kind === "scout" && !goal.quest &&
       !goal.investigation && !goal.search && !goal.nest) || (goal.dungeon && (goal.enter || goal.inquiry)) ||
-      goal.trade?.trophy) && isEnvCellId(goal.objCellId) &&
+      goal.trade?.trophy || goal.broker && goal.kind==="talk") && isEnvCellId(goal.objCellId) &&
       pose.objCellId !== goal.objCellId;
     if (!outsideRoom && goal.kind !== "leave" && (served || atCounter || isEnvCellId(goal.objCellId) === isEnvCellId(pose.objCellId)) &&
         d < (served ? 3.8 : goal.kind === "scout" ? 3 : goal.destination ? clickRange : shopRange)) {
@@ -1142,6 +1148,7 @@ export function drive(c) {
             i.name === "Pathwarden Token" && !i.equipMask)) return c.finish("missing");
       }
       if (goal.trade?.trophy && !canDeliver(c,pose,items,goal,target)) return c.finish("missing");
+      if (goal.broker && !brokerContact(c,pose,items,goal,target)) return c.finish("missing");
       if (goal.trade && !goal.trade.trophy && (m.submitted?.[goal.quest] || !items.some(i => i.guid === goal.item &&
           i.wcid === goal.trade.input.wcid && i.name === goal.trade.input.name && !i.equipMask &&
           !i.attuned && !i.bonded && !i.validLocations && i.stackSize === 1 && m.loot?.[i.guid] === i.wcid)))
@@ -1160,6 +1167,11 @@ export function drive(c) {
         return;
       }
       if (goal.kind === "shop" && c.vendor === target.guid) {
+        if (goal.broker) {
+          const order=trackerOrder(c,target,items,goal.key);
+          if (!order) return c.finish("unavailable");
+          return tx.issue(order);
+        }
         let stock = [];
         let order = shopOrder(h, target.guid, items, m, (rows, quote) => {
           stock = rows;
@@ -1229,9 +1241,11 @@ export function drive(c) {
       // portal appeared. Remember the object actually used on failure.
       if (goal.dungeon && goal.kind === "portal") goal.guid = target.guid;
       tx.issue({ key: goal.key, kind: goal.kind, guid: target.guid, name: target.name, inquiry:goal.inquiry,
+        ...(goal.broker && goal.kind==="talk" && {broker:goal.broker,solves:c.broker.solves,
+          rewards:c.research.broker.rewards}),
         expectedNote: goal.trade?.trophy ? expectedNote(c,goal,items) : undefined,
         expected: goal.destination, entrances: goal.entrances, dungeon: goal.dungeon, surface:goal.surface,
-        wcid: goal.dungeon || goal.trade?.trophy ? target.wcid : goal.proof, expectedXp: goal.proof && c.expedition?.listedXp,
+        wcid: goal.dungeon || goal.trade?.trophy || goal.broker ? target.wcid : goal.proof, expectedXp: goal.proof && c.expedition?.listedXp,
         contract: goal.contract, trade: goal.trade, item: goal.item, before: m.lastXp, quest: goal.quest, from: pose });
       return;
     }
@@ -1290,7 +1304,7 @@ export function drive(c) {
           delete goal.counter;
         }
       }
-      if (adaptive && (goal.kind === "shop" && !goal.counter || (goal.dungeon || goal.trade?.trophy) && goal.enter) &&
+      if (adaptive && (goal.kind === "shop" && !goal.counter || (goal.dungeon || goal.trade?.trophy || goal.broker && goal.kind==="talk") && goal.enter) &&
           !isEnvCellId(pose.objCellId) && isEnvCellId(goal.objCellId) && atThreshold(pose,legs,passageAttempt,m)) {
         emit("door-continue", { guid: passageAttempt.door.guid });
         legs.shift();
@@ -1441,7 +1455,7 @@ export function drive(c) {
       let preview;
       if (!isEnvCellId(pose.objCellId)) {
         try {
-          if (adaptive && !goal.fixture && (goal.kind === "shop" || (goal.dungeon || goal.trade?.trophy) && goal.enter)) {
+          if (adaptive && !goal.fixture && (goal.kind === "shop" || (goal.dungeon || goal.trade?.trophy || goal.broker) && goal.enter)) {
             const path = fixtureBypass(h.s,pose,remaining,c.atlas,live);
             if (path) {
               emit("fixture-detour",{ key:goal.key, ...path });
@@ -1636,7 +1650,8 @@ export function drive(c) {
         if (space) return tx.issue(space);
         const train=itemTraining(c,c.magic) || lifeTraining(c) || rationTraining(c,items,room);
         if (train) return tx.issue(train);
-        const operation=magicInventory(c,items,room) || lifeInventory(c,items) || rationCraft(c,items,room);
+        const operation=magicInventory(c,items,room) || lifeInventory(c,items) || rationCraft(c,items,room) ||
+          !supplyBusy(c) && !c.urgentHeal && trackerUse(c,items);
         if (operation) {
           if (h.snap.combatMode!==1) {
             h.ChangeCombatMode(1);
@@ -1650,7 +1665,7 @@ export function drive(c) {
         // route. The usual terrain, door and safety planner still runs.
         if (!transfer?.focus() && !m.roaming?.departing) {
           const counters=townCounters(c,pose,items,live);
-          if (counters) {
+          if (counters || brokerGoal(c,pose,items)) {
             choose(pose,counters);
             if (c.goal) return follow(pose);
             return;

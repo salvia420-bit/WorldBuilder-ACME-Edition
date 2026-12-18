@@ -17,6 +17,7 @@ import { gateContact, portalRefusal } from "./access.js";
 import { random } from "./memory.js";
 import { passage,portalRecall,recordHunt,sameLanding } from "./recall_magic.js";
 import { delivery, provenReturn, trophyChoices, trophyFor } from "./trophies.js";
+import { dueBonus } from "./broker.js";
 import { exitAllowed, exitArrival, exitMatch, nearbyExit } from "./surface.js";
 import { approachHazards, challengePlan, crossesHazard, encounterReview, productiveGroup, recentPeerGroup, recoveryCapacity, townTrial } from "./prospect.js";
 
@@ -312,8 +313,25 @@ export function trophyTown(c,pose,t,live,admits,afterRest=false) {
   const gate=recall ? nearest(home,gates) : local;
   if (recall && distance(home,gate)>180) return;
   return {lb:network.lb,gate,town,home:recall ? {...home}:undefined,
-    plan:{trophy:t.wcid,viaTown:town.name,destination:t.npc.name,
+    plan:{trophy:t.wcid,broker:t.broker,viaTown:town.name,destination:t.npc.name,
       metres:distance(town.landing,t.npc),reserveUses:0,score:3}};
+}
+
+// Every starter town pays the same personal reward. Prefer a local walk.
+// Otherwise price both the network gate and the walk from its landing.
+export function bonusTown(c,pose,live,admits,afterRest=false) {
+  const due=dueBonus(c);
+  if (!due) return;
+  const offices=c.research.broker.towns.filter(t=>!(c.memory.cooldown["broker:"+t.npc.wcid+":"+due.next]>c.now));
+  if (offices.some(t=>distance(pose,t.npc)<=320)) return;
+  let best;
+  for (const office of offices) {
+    const trip=trophyTown(c,pose,{...office,broker:due.next},live,admits,afterRest);
+    if (!trip) continue;
+    const metres=trip.plan.metres+distance(trip.home || pose,trip.gate)+(trip.home ? 120 : 0);
+    if (!best || metres<best.metres) best={trip,metres};
+  }
+  return best?.trip;
 }
 
 // The level mix can stay excellent for a long time after the last fight.
@@ -801,6 +819,10 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     const transfer=trophyTown(c,pose,held,live,admits,afterRest);
     return {options:[],transfer,delivery:held.wcid};
   }
+  if (!inHub && pack?.kitUses>=5 && pack.burdenPercent<=100 && !m.prospects?.open && dueBonus(c)) {
+    const transfer=bonusTown(c,pose,live,admits,afterRest);
+    if (transfer) return {options:[],transfer,delivery:transfer.plan.broker};
+  }
   const preferred = level * (.8 - .22 * stress);
   const ceiling = level * (1 - .20 * stress);
   // Some ACC ladders skip from 20 straight to 30. For a narrow gap,
@@ -1166,7 +1188,7 @@ export function dungeonStudy(c,field) {
       state.after = Math.max(state.after || 0,c.now + 120000);
       if (run.blockedHub && !run.town) state.hubAfter=Math.max(state.hubAfter||0,c.now+360000);
       emit("field-transit-result",{lb:run.lb,wcid:run.gate.wcid,target:run.outdoor.target,
-        supplier:run.outdoor.supplier,trophy:run.outdoor.trophy,focusSeller:run.outdoor.focusSeller,
+        supplier:run.outdoor.supplier,trophy:run.outdoor.trophy,broker:run.outdoor.broker,focusSeller:run.outdoor.focusSeller,
         pawn:run.outdoor.pawn,scroll:run.outdoor.scroll,
         viaTown:run.outdoor.viaTown,dungeon:run.outdoor.dungeon,reached,reason,duration});
       delete state.open;
@@ -1380,7 +1402,7 @@ export function dungeonStudy(c,field) {
     // Allow one ordinary decision before a new hunt. A blocked route
     // cannot hold the next review or interrupt a supply or trophy trip.
     if (field && !field.active && !supplyOnly && !route?.plan?.supplier && !route?.plan?.offers &&
-        !route?.plan?.focusSeller && !route?.plan?.trophy && !eligible[0]?.trophy && !(lastShop>c.now-120000)) {
+        !route?.plan?.focusSeller && !route?.plan?.trophy && !route?.plan?.broker && !eligible[0]?.trophy && !(lastShop>c.now-120000)) {
       const stop=localPreparation(c,pose,items,live);
       if (stop) {
         lastShop=c.now;
@@ -1463,7 +1485,7 @@ export function dungeonStudy(c,field) {
         recoveredHp:run.outdoor.recoveredHp,
         supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,offers:run.outdoor.offers,
         replacement:run.outdoor.replacement,afterDeath:run.outdoor.afterDeath,afterSupply:run.outdoor.afterSupply,
-        trophy:run.outdoor.trophy,focusSeller:run.outdoor.focusSeller,pawn:run.outdoor.pawn,scroll:run.outdoor.scroll,
+        trophy:run.outdoor.trophy,broker:run.outdoor.broker,focusSeller:run.outdoor.focusSeller,pawn:run.outdoor.pawn,scroll:run.outdoor.scroll,
         target:run.outdoor.target,creature:run.outdoor.wcid,fieldKey:run.outdoor.key,metres:run.outdoor.metres,
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
         prepMs:run.prepMs,dungeon:run.outdoor.dungeon,destination:run.outdoor.destination,
@@ -1677,7 +1699,7 @@ export function dungeonStudy(c,field) {
       phase("hub","arrival");
     } else if (["hub","transit","linked"].includes(run.phase) &&
         nearEntrance(pose,site.entrances) && landed) {
-      if (run.outdoor && !run.outdoor.supplier && !run.outdoor.trophy && !run.outdoor.focusSeller && !run.outdoor.pawn)
+      if (run.outdoor && !run.outdoor.supplier && !run.outdoor.trophy && !run.outdoor.broker && !run.outdoor.focusSeller && !run.outdoor.pawn)
         run.outdoor.passage=run.passage || passage(c,run.gate,probe,pose);
       if (c.goal?.dungeon) c.finish("success");
       if (!run.town && outside(pose) && run.shortcut && run.gate.wcid===site.shortcut?.wcid)
@@ -1687,6 +1709,14 @@ export function dungeonStudy(c,field) {
         const valid=held && held.wcid===run.outdoor.trophy && hp.current>=.72*hp.max &&
           clearDelivery(c,held,pose,town,live);
         if (!valid && held) m.trophies[held.wcid].after=c.now+600000;
+        return finish(valid ? "arrived" : "reassess");
+      }
+      if (run.outdoor?.broker) {
+        const town=network.towns.find(t=>t.gate.wcid===run.town);
+        const office=c.research.broker?.towns.find(t=>t.gate===run.town);
+        const valid=office && dueBonus(c)?.next===run.outdoor.broker && hp.current>=.8*hp.max &&
+          clearDelivery(c,office,pose,town,live);
+        if (!valid && m.broker) m.broker.after=c.now+600000;
         return finish(valid ? "arrived" : "reassess");
       }
       if (run.outdoor?.pawn) {

@@ -488,6 +488,18 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(r["events"]["xp"], 156000)
         self.assertEqual(r["events"]["contractGain"], 156000)
 
+    def test_personal_broker_counter_and_two_payments_do_not_double_count_xp(self):
+        prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
+        rows = [(1, "broker-progress", dict(solves=10)),
+                (2, "xp", dict(at=2, gain=18500000)),
+                (3, "broker-payout", dict(through=10, awards=[7500000, 11000000], gain=18500000)),
+                (4, "sample", dict(at=4, stock=dict(brokerSolves=10, brokerPaidThrough=10)))]
+        r = review.summarize(prior, rows, 5)
+        self.assertEqual(r["broker"], {"brokerSolves": 10, "brokerPaidThrough": 10})
+        self.assertEqual(r["events"]["brokerTiersPaid"], 2)
+        self.assertEqual(r["events"]["brokerXp"], 18500000)
+        self.assertEqual(r["events"]["xp"], 18500000)
+
     def test_a_retry_or_an_escape_cannot_add_another_dungeon_entry(self):
         prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}
         rows = [(1, "dungeon-escape", dict(reason="recall-failed", attempts=0)),

@@ -60,6 +60,7 @@ def journal(db, before, through):
          'trophy-pickup','trophy-result','field-detour','journey-detour','field-divert','continue-errand','field-alert',
          'interior-contact','interior-reserve','interior-release','journey-contract','field-rescue','field-release',
          'surface-exit','contract-completed','contract-accepted','contract-wait','journey-contact',
+         'broker-progress','broker-payout','broker-finished',
          'magic-link','magic-recall','magic-fallback','portal-yield','aura-result','skill-trained','magic-cancel',
          'item-magic','revitalize-result','stamina-demand',
          'door-appraisal','door-check','door-reposition','door-backout','door-backout-end',
@@ -430,6 +431,13 @@ def summarize(prior, rows, end, levels=None):
             counts["contractsCompleted"] += 1
             # The observed gain is already part of the character's XP.
             counts["contractGain"] += max(0, e.get("gain") or 0)
+        elif kind == "broker-progress":
+            counts["brokerUpdates"] += 1
+        elif kind == "broker-payout":
+            counts["brokerTiersPaid"] += len(e["awards"])
+            counts["brokerXp"] += e["gain"]
+        elif kind == "broker-finished":
+            counts["brokerFinished"] += 1
         elif kind == "surface-exit":
             counts["surfaceAttempts"] += 1
         elif kind == "interior-contact":
@@ -760,6 +768,7 @@ def summarize(prior, rows, end, levels=None):
         "maxXpAgeSec": round(max_gap / 1000, 1),
         "seconds": {k: round(v / 1000, 1) for k, v in clocks.items()},
         "pack": include(current.get("pack") or {}, "free mainFree kits kitUses burdenPercent pyreals spares"),
+        "broker": include(current.get("stock") or {}, "brokerSolves brokerPaidThrough brokerDone"),
         "magic": magic,
         **({"encounters":encounter_quality(pairs, counts["directAwards"])} if levels is not None else {}),
         "sheet": sheet,
@@ -836,6 +845,7 @@ def encounter_windows(home, names, stops, minutes=25):
                  "staminaIncidents","revitalized","zeroHeals","sell",
                  "pursuitRetreats","crowdedNearby","crowdedRoute","crowdedUnknown",
                  "doorStateDisagreements","saleProceeds","distinctBuyers",
+                 "brokerUpdates","brokerTiersPaid","brokerXp","brokerFinished",
                  "handyKitsBought","elixirsBought","tapersBought","leadBought","fociBought","tierOneAurasLearned",
                  "trophyPlans","trophyPickups","trophyTransfers","trophyTurnIns","trophyUnconfirmed","trophyXp")
         runs = {}
@@ -847,6 +857,7 @@ def encounter_windows(home, names, stops, minutes=25):
                           "unplayedSec":round(max(0,interval/1000-seconds),1),
                           **{k:report["pack"].get(k) for k in ("burdenPercent","kits","kitUses","pyreals","free")},
                           "magic":report["magic"],
+                          "broker":report["broker"],
                           **{k+"Sec":report["seconds"].get(k,0) for k in
                              ("burdenObserved","overCapacity","staminaObserved","exhausted")},
                           **{k:counts.get(k,0) for k in metrics}}

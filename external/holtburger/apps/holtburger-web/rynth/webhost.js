@@ -186,6 +186,7 @@ const CAPABILITY_CANDIDATES = {
   RecallToLifestone: ["teleToLifestone"],
   ForgetSpell: ["removeSpellFromBook"],
   GetKnownSpells: ["playerKnownSpells"],
+  GetContracts: ["playerContracts"],
   TickMovement: ["tickMovement"],
   // characters plane (retail Begin/EndCharacterSession neighbourhood)
   GetCharacterList: ["characterList"],
@@ -2088,6 +2089,24 @@ export class RynthWebHost {
   TryGetKnownSpells() {
     const v = this._live("GetKnownSpells");
     return v && typeof v.length === "number" ? Array.from(v) : [];
+  }
+  // ACE can omit the initial table when a character has no contracts.
+  // Preserve the distinction between an empty journal and a failed read.
+  TryGetContracts() {
+    let table, rows;
+    try {
+      if (!this._m.GetContracts) return null;
+      table = this._m.GetContracts();
+      if (!table) return [];
+      rows = table.trackers;
+      if (!Array.isArray(rows) || rows.length !== table.count) return null;
+      return rows.map(({ contractId, stage }) => ({ contractId, stage }));
+    } catch (_) {
+      return null;
+    } finally {
+      if (Array.isArray(rows)) for (const row of rows) row?.free?.();
+      table?.free?.();
+    }
   }
   TickMovement() {
     return this._act("TickMovement");
