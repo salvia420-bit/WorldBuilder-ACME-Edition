@@ -92,6 +92,9 @@ export function confirmed(order, { stats, items, pose, host }) {
       pose?.objCellId >>> 16 === order.expected;
     case "show": return !!order.rewarded && stats.totalXp >= order.before + order.expectedXp &&
       items.some(i => i.wcid === order.wcid);
+    case "attune": return !!(order.sent && order.attuned && order.guid && order.wcid===509 &&
+      order.stone?.objCellId && pose?.objCellId && !isEnvCellId(pose.objCellId) &&
+      distance(order.stone,pose)<=6);
     case "tie": return !!(order.sent && order.linked && !order.refused && order.guid &&
       (order.slot ? order.link?.wcid===order.wcid : order.stone?.objCellId));
     case "portal-recall": return !!order.sent && !!order.destination &&
@@ -111,6 +114,9 @@ export function transactions(c) {
     if (c.research) hearContract(c, text, channel);
     const p = m.pending;
     if (p?.broker) hearBonus(c,text,channel);
+    if (channel===7 && p?.kind==="attune" && p.sent &&
+        text.trim()==="You have attuned your spirit to this Lifestone. You will resurrect here after you die.")
+      p.attuned=true;
     if (channel===7 && p?.kind==="tie" && p.sent && !p.refused &&
         text.trim()==="You have successfully linked with the "+(p.slot ? "portal.":"life stone."))
       p.linked=true;
@@ -186,6 +192,7 @@ export function transactions(c) {
       raise: () => h[{ skills: "RaiseSkill", attributes: "RaiseAttribute", vitals: "RaiseVital" }[group]](id, cost),
       give: () => h.GiveObject(guid, item, 1),
       talk: () => h.UseObject(guid),
+      attune: () => h.UseObject(guid),
       door: () => h.UseObject(guid),
       portal: () => h.UseObject(guid),
       travel: () => h.UseObject(guid),
@@ -393,6 +400,17 @@ export function transactions(c) {
         if (!p.change) m.cooldown[p.key] = c.now + 900000;
         return;
       }
+    }
+    if (p.kind==="attune") {
+      if (ok) {
+        m.returnPoint={...pose,at:c.now};
+        // Changing the resurrection point does not move the spell
+        // link. Require a fresh targeted tie before any magical return.
+        delete m.magicLink;
+        delete m.magicReturnAt;
+      }
+      emit("stone-attunement",{town:p.town,ok,wcid:p.wcid,stamina:c.stats.vitals[3].current});
+      return c.finish(ok ? "success":"failure");
     }
     if (p.kind === "door") {
       // A later visit should get its own approach attempts. Keep the

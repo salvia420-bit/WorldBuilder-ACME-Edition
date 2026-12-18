@@ -26,7 +26,7 @@ import { sameObject } from "./necklace.js";
 import { development, healthPriority, travelPriority } from "./development.js";
 import { readiness } from "./readiness.js";
 import { itemSheet, itemTraining, magicRank } from "./item_magic.js";
-import { stoneGoal } from "./recall_magic.js";
+import { attuneOrder, stoneGoal } from "./recall_magic.js";
 import { reportRecall } from "./contracts.js";
 import { lifeSheet, lifeTraining, lifeRank, lifeInventory } from "./life_magic.js";
 import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_shop.js";
@@ -1070,6 +1070,17 @@ export function drive(c) {
     }
     if (goal.kind === "revisit") {
       if (isEnvCellId(pose.objCellId)) return c.finish("superseded");
+      if (goal.errand==="attune" && d<=5) {
+        stopWalk();
+        const order=attuneOrder(c,pose,live,goal);
+        if (!order) return c.finish("missing");
+        if (h.snap.combatMode!==1) {
+          h.ChangeCombatMode(1);
+          next=c.now+1000;
+          return;
+        }
+        return tx.issue(order);
+      }
       if (m.metrics.kills > goal.initialKills && m.lastXp > goal.initialXp)
         return c.finish(d <= 48 ? "success" : "superseded");
       if (d < 4) return c.finish(goal.errand==="tie" ? "success":"dry");

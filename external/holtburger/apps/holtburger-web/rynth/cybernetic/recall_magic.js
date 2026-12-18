@@ -1,6 +1,7 @@
 // Magic links belong to one character. Physical binding, a successful
 // crossing and a spell link are three distinct observations.
 import { distance } from "./trail.js";
+import { routeExposure } from "./landscape.js";
 import { isEnvCellId, worldXY, worldToOutdoorCell } from "../nav_frame.js";
 import { SCHOOL } from "../skill_cap.js";
 import { preparationTier, studyTier, travelSpells } from "./item_magic.js";
@@ -62,16 +63,56 @@ function ready(c,kind,practice) {
   return id;
 }
 
+// Do not bind from a forecast. A legal town crossing must already
+// have paid for a safe outdoor trip, including the approach time.
+function betterStone(c,pose) {
+  const {memory:m,research:r,stats,bot:{host:h},now}=c;
+  const net=r.dungeons?.network,home=m.returnPoint;
+  if (!m.portalHunts || !r.landscape || !net || !r.stones || !h.UseObject || !outside(home) ||
+      !outside(pose) || distance(home,pose)<2400 || c.health?.vitae || m.resupply?.until>now ||
+      m.saleVisit?.until>now || m.injury?.at>now-60000) return;
+  const hp=stats.vitals[1],st=stats.vitals[3],pack=c.pack(),stock=c.routeStock?.();
+  // Physical attunement consumes half the current stamina.
+  if (!(hp.current>=.95*hp.max && st.current>=.85*st.max && pack.kitUses>=12 &&
+      pack.burdenPercent<=100 && stock?.elixirs>=3 && stock.quest==="free" &&
+      (h.nearbyRangeM===0 || h.nearbyRangeM>=48))) return;
+  for (const t of net.towns) {
+    const row=hunt(c,t.gate.wcid);
+    if (!row || row.dungeon || !outside(row.landing) || row.name!==t.gate.name ||
+        row.at<home.at || now-row.at>1800000 || distance(row.landing,pose)>1000 ||
+        distance({...row.landing,z:0},t.landing)>48) continue;
+    const stones=r.stones.filter(p=>p.wcid===509 && p.name==="Life Stone" && distance(p,row.landing)<=240);
+    if (stones.length!==1) continue;
+    const stone=stonePoint(stones[0]),key="revisit:attune:"+stone.objCellId;
+    if (!outside(stone) || m.cooldown[key]>now || m.places?.[key]?.at>=row.at ||
+        !net.gates.some(p=>distance(p,stone)<=180) ||
+        !r.provisionVendors?.some(p=>distance(p,stone)<=250) ||
+        !r.magicVendors?.some(p=>distance(p,stone)<=250) ||
+        t.grounds.some(p=>distance(p,stone)<96 && p.level>stats.level+3)) continue;
+    const scan=p=>{
+      const xy=worldXY(p.objCellId,p.x,p.y);
+      return routeExposure(r.landscape,xy,xy,stats.level,850);
+    };
+    const old=scan(home),area=scan(stone);
+    if (!(old?.rolls>=20 && old.peer*10<old.rolls && area?.peer>=12 &&
+        area.peer*5>=area.rolls && 4*area.high<=area.peer)) continue;
+    return {...stone,kind:"revisit",key,errand:"attune",town:t.name,extended:true,
+      distance:distance(stone,pose),score:200};
+  }
+}
+
 // A scrivener and an archmage can be a short walk from the physical
 // bind. Walk to the verified landing once after stocking up. The
 // actual spell still requires a single matching live stone in range.
 export function stoneGoal(c,pose,live) {
   const {memory:m,bot:{host:h,combat},now}=c,home=m.returnPoint;
-  if (!c.magic?.tie || m.magicLink || !outside(home) || !outside(pose) || !h.CastSpellAt ||
-      !(home.at<=now && now-home.at<=7200000) || m.pending || m.assignment || m.fatigue ||
+  if (!outside(home) || !outside(pose) || !(home.at<=now) || m.pending || m.assignment || m.fatigue ||
       m.withdrawing || m.dungeons?.open || m.prospects?.open || m.danger?.until>now ||
       m.recoveringSince!=null || combat.locked || combat.underAttack?.()!==false ||
       !Array.isArray(live) || live.some(p=>p.kind==="creature" && !(distance(pose,p)>36))) return;
+  const move=betterStone(c,pose);
+  if (move) return move;
+  if (!c.magic?.tie || m.magicLink || !h.CastSpellAt || !(now-home.at<=7200000)) return;
   const key="revisit:tie:"+home.objCellId,metres=distance(pose,home);
   if (!(metres>8 && metres<=320) || m.cooldown[key]>now || m.places?.[key]?.at>=home.at) return;
   const practice=quietTravel(c,pose,live,true);
@@ -79,6 +120,20 @@ export function stoneGoal(c,pose,live) {
       homeStones(c,home).length!==1) return;
   return {...point(home),kind:"revisit",key,name:"Life Stone",errand:"tie",
     distance:metres,score:200};
+}
+
+function liveStone(h,pose,live,s) {
+  const candidates=live.filter(p=>p.guid && s.wcid===p.wcid && s.name===p.name &&
+    (h.TryGetObjectDescFlags?.(p.guid)&0x4000) && distance(s,p)<1 && distance(pose,p)<=10)
+    .map(stonePoint).filter(p=>outside(p));
+  if (candidates.length===1) return candidates[0];
+}
+
+export function attuneOrder(c,pose,live,goal) {
+  const stone=stoneGoal(c,pose,live);
+  if (stone?.errand!=="attune" || stone.key!==goal.key || stone.distance>5) return;
+  const p=liveStone(c.bot.host,pose,live,stone);
+  if (p) return {kind:"attune",key:stone.key,guid:p.guid,wcid:p.wcid,stone:point(p),town:stone.town};
 }
 
 export function linkCandidate(c,pose,live) {
@@ -90,12 +145,8 @@ export function linkCandidate(c,pose,live) {
   if (!spell || !ready(c,"recall",practice)) return;
   const stones=homeStones(c,home);
   if (stones.length!==1) return;
-  const [s]=stones;
-  const candidates=live.filter(p=>p.guid && s.wcid===p.wcid && s.name===p.name &&
-    (h.TryGetObjectDescFlags?.(p.guid)&0x4000) && distance(s,p)<1 && distance(pose,p)<=10)
-    .map(stonePoint).filter(p=>matches(p,home));
-  if (candidates.length!==1) return;
-  const [p]=candidates;
+  const p=liveStone(h,pose,live,stones[0]);
+  if (!matches(p,home)) return;
   return {kind:"tie",key:"spell:"+spell,spell,guid:p.guid,wcid:p.wcid,stone:point(p)};
 }
 

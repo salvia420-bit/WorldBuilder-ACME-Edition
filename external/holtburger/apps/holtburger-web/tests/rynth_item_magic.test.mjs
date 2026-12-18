@@ -1524,7 +1524,7 @@ test("the campaign uses RynthSuite only during a quiet weapon swap and waits for
   }
 });
 
-import { linkCandidate,linkedRecall,portalCandidate,portalRecall,recordHunt,passage,travelReady,stoneGoal }
+import { attuneOrder,linkCandidate,linkedRecall,portalCandidate,portalRecall,recordHunt,passage,travelReady,stoneGoal }
   from "../rynth/cybernetic/recall_magic.js";
 
 function traveller() {
@@ -1704,6 +1704,69 @@ test("a distant completed quota can use the proven life stone without retiring t
   m.returnPoint.at=c.now-7200001;
   assert.equal(ask(),undefined);
   assert.equal(m.assignment,task);
+});
+
+test("move a poor physical bind only after a paying outdoor visit and an exact local attunement",()=>{
+  for (const mode of ["complete","no-reply","ordinary-chat","elsewhere","no-gate","no-kit","no-archmage",
+      "low","loss","stale","dungeon","duplicate","crowd","outdated","no-stone","wrong-guid","refused"]) {
+    const {c,m,host,tx,gate,landing,remember,pose,stone,events}=traveller();
+    const here={...landing,x:18}, local={...stone,...here};
+    const complete="You have attuned your spirit to this Lifestone. You will resurrect here after you die.";
+    const use=[];
+    host.UseObject=id=>!!use.push(id) && mode!=="refused";
+    m.magicLink={...stone,at:c.now-5000};
+    const old=m.returnPoint,link=m.magicLink;
+    c.finish=status=>events.push(["finish",status]);
+    c.pack=()=>({burdenPercent:94,kitUses:24});
+    c.routeStock=()=>({elixirs:4,quest:"free"});
+    const points=Array.from({length:24},(_,i)=>[i%6,Math.floor(i/6),1]).flat();
+    c.research.landscape={blocks:{[pose.objCellId>>>16]:points,
+      [here.objCellId>>>16]:points.map((v,i)=>i%3===2?2:v)},profiles:{1:[[8,1]],2:[[30,1]]}};
+    c.research.stones.push(local);
+    c.research.provisionVendors=mode==="no-kit"?[]:[here];
+    c.research.magicVendors=mode==="no-archmage"?[]:[here];
+    c.research.dungeons={network:{gates:mode==="no-gate"?[]:[here],towns:[
+      {name:"Town",gate,landing:{...landing,z:0},grounds:[]}]}};
+    if (mode==="low") c.stats.vitals[3].current=99;
+    assert.equal(stoneGoal(c,here,[]),undefined);
+    remember({safe:mode!=="loss"});
+    if (mode==="stale") c.now+=1800001;
+    if (mode==="dungeon") m.portalHunts[gate.wcid].dungeon=658;
+    if (mode==="outdated") c.research.landscape.profiles[1]=[[30,1]];
+    const goal=stoneGoal(c,{...here,x:40},[]);
+    if (["no-gate","no-kit","no-archmage","low","loss","stale","dungeon","outdated"].includes(mode)) {
+      assert.equal(goal,undefined,mode);
+      continue;
+    }
+    assert.equal(goal?.errand,"attune",mode);
+    const live=mode==="no-stone"?[]:[local];
+    if (mode==="duplicate") live.push({...local});
+    if (mode==="crowd") live.push({...local,kind:"creature"});
+    if (mode==="wrong-guid") live[0]={...local,guid:155};
+    const order=attuneOrder(c,here,live,goal);
+    if (["duplicate","crowd","no-stone","wrong-guid"].includes(mode)) {
+      assert.equal(order,undefined,mode);
+      continue;
+    }
+    assert.equal(order.kind,"attune");
+    tx.issue(order);
+    assert.deepEqual(use,[89]);
+    assert.equal(m.returnPoint,old);
+    if (mode!=="no-reply") c.message(complete,mode==="ordinary-chat"?1:7);
+    c.now+=9100;
+    tx.reconcile(mode==="elsewhere"?pose:here,[]);
+    assert.equal(m.pending,null);
+    if (mode==="complete") {
+      assert.equal(m.returnPoint.objCellId,here.objCellId);
+      assert.equal(m.magicLink,undefined);
+      assert.equal(linkCandidate(c,here,[local]).spell,2644);
+      assert.equal(events.at(-1)[1],"success");
+    } else {
+      assert.equal(m.returnPoint,old);
+      assert.equal(m.magicLink,link);
+      assert.equal(events.at(-1)[1],"failure");
+    }
+  }
 });
 
 test("a supplied caster can measure a first sheltered life stone trip before tier III",()=>{
