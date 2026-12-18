@@ -782,6 +782,43 @@ function journalFixture(t) {
   return {db,events,root,send};
 }
 
+test("a peer learns an entrance hazard on the next refresh without restarting or sharing its own character",t=>{
+  const {db,root,send}=journalFixture(t);
+  const f=routeFeed(root,["solo"],{...routeWorld(db),detail:false});
+  const journals=f.refresh(0,1000000);
+  const self=replay("other").j;
+  const risks=(time,localOnly=false)=>routeSnapshot(new Map([...journals,["other",self]]),
+    "other",{time:1000000+time,localOnly}).crowds;
+  const gate={wcid:22654,lb:23621,name:"Tusker Abode"};
+  const arrival={cell:gate.lb*65536+260};
+  const result={...gate,crowd:5,entered:true,closeCall:true,indoorMs:599};
+  send(1000,"dungeon-gate",gate);
+  send(1300,"arrival",arrival);
+  send(1300,"arrival",arrival);
+  send(18500,"death");
+  f.refresh(0,1018500);
+  assert.deepEqual(risks(18501),[]);
+  send(18500,"dungeon-result",result);
+  f.refresh(0,1018500);
+  const hazard={...gate,maximum:5,time:1018500};
+  assert.deepEqual(risks(18500),[]);
+  assert.deepEqual(risks(18501),[hazard]);
+  assert.deepEqual(risks(18501,true),[]);
+  assert.deepEqual(routeSnapshot(journals,"solo",{time:1018501}).crowds,[]);
+  send(20000,"dungeon-gate",gate);
+  send(20100,"arrival",arrival);
+  send(20110,"session");
+  send(21200,"dungeon-result",result);
+  send(22000,"dungeon-gate",gate);
+  send(22100,"dungeon-refusal",gate);
+  send(22110,"arrival",arrival);
+  send(24000,"dungeon-result",result);
+  f.refresh(0,1024000);
+  assert.deepEqual(risks(24001),[hazard]);
+  f.refresh(1018501,1024000);
+  assert.deepEqual(risks(24001),[]);
+});
+
 test("a busy journal clears a decision window and can resume without replaying earlier awards",t=>{
   const {db,root,send,events}=journalFixture(t);
   const f=routeFeed(root,["solo"],{...routeWorld(db),detail:false});

@@ -24,6 +24,16 @@ import { approachHazards, challengePlan, crossesHazard, encounterReview, product
 
 const outside = p => !!p?.objCellId && (p.objCellId & 65535) <= 64;
 const same = (p,q) => p.wcid === q.wcid && p.name === q.name;
+
+// Higher-tier trials need just one witnessed dangerous landing. Match
+// the actual entrance, not the Facility Hub portal of the same name.
+function riskyLanding(c,s) {
+  const {routes,research,now}=c;
+  return research.evidence?.some(e=>e.predicate==="entryCrowd" && e.value===s.lb &&
+      e.samples>=1 && s.entrances.some(p=>same(p,e))) ||
+    routes?.crowds?.some(e=>now>=routes.at && now-routes.at<=30000 &&
+      e.lb===s.lb && e.name===s.name && e.maximum>=4 && s.entrances.some(p=>same(p,e)));
+}
 const allowed = (limit, level) => (!limit?.min || level >= limit.min) && (!limit?.max || level <= limit.max);
 const gemIn = (items, hub) => hub && items.find(i => same(i,hub.gem) && i.guid && !i.equipMask);
 const land = p => p.building ? { ...p } :
@@ -958,8 +968,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     // Only the verified Facility Hub route can launch a higher Tusker
     // trial. A projected rest or a redirect in the hall cannot start it.
     if (s.tusker?.trial && threat>level+2 && !group && !inHub && !afterRest && shortcut &&
-        !s.alternatePeak && !research.evidence?.some(e=>e.predicate==="entryCrowd" &&
-          e.value===s.lb && e.samples>=1 && s.entrances.some(p=>same(p,e)))) {
+        !s.alternatePeak && !riskyLanding(c,s)) {
       const trial=tuskerTrial(c,s,live);
       if (trial) {
         results.push({lb:s.lb,name:s.name,score:trial.score,mean:s.mean,peak:s.peak,n:s.n,
@@ -1984,7 +1993,7 @@ export function dungeonStudy(c,field) {
       if (duration > 25000) leave("transfer-failed",pose);
       return;
     }
-    if (run.trial && (!trialWeapon(run,items) || !(c.routeStock?.()?.active>=4) ||
+    if (run.trial && (riskyLanding(c,site) || !trialWeapon(run,items) || !(c.routeStock?.()?.active>=4) ||
         c.stats.level!==run.level || hp.current<.95*hp.max || staminaFraction(c.stats)<.75 ||
         !(c.pack()?.burdenPercent<=95 && c.pack().kitUses>=20) || c.health?.vitae))
       return leave("preparation",pose);
@@ -2127,7 +2136,7 @@ export function dungeonStudy(c,field) {
         bot.host.RecallToLifestone && clearForRecall(c,pose,live))
       return {kind:"recall",key:"recall",from:pose,network:run.town};
     if (run.phase === "prepare") {
-      if (run.trial && (!trialWeapon(run,items) || !(c.routeStock?.()?.active>=4) ||
+      if (run.trial && (riskyLanding(c,site) || !trialWeapon(run,items) || !(c.routeStock?.()?.active>=4) ||
           c.stats.vitals[1].current<run.returnFloor || c.health?.vitae))
         return finish("preparation");
       const gem = gemIn(items,hub);

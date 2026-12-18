@@ -41,6 +41,37 @@ export function seasonalSpawns(claims,creatures) {
 export const signature = sources => (sources || []).map(r => r.sha256).sort().join("/");
 const identity = ({ wcid, name, kind }) => ({ wcid, name, kind });
 
+// Startup research and the incremental feed must agree on the exact
+// entrance. A death can precede its result on the same tick. Only the
+// witnessed arrival survives it. Callers resolve the gate in their atlas.
+export function crowdObserver() {
+  let gate,entry;
+  return (type,e)=>{
+    if (type==="dungeon-gate") {
+      gate=Number.isInteger(e.wcid) && e.wcid>0 && e.name && Number.isInteger(e.lb) ? e : null;
+      entry=undefined;
+    } else if (type==="arrival") {
+      if (gate && Number.isInteger(e.cell) && e.cell>0 && e.cell<=0xffffffff &&
+          e.cell>>>16===gate.lb && (e.cell&65535)>=256 && e.at>=gate.at && e.at-gate.at<=180000)
+        entry={...gate,arrived:e.at};
+      gate=undefined;
+    } else if (type==="death") gate=undefined;
+    else if (type==="dungeon-result") {
+      const p=entry;
+      gate=entry=undefined;
+      if (!p || !e.entered || e.name!==p.name || e.lb!==p.lb || !(e.indoorMs>0 && e.indoorMs<=30000 &&
+          e.at>=p.arrived && e.at-p.arrived<=90000 && Number.isInteger(e.crowd) && e.crowd>=4)) return;
+      // A successful recall can hide a loss of half the starting health.
+      // Require an unpaid visit and a matching measured loss in that case.
+      const costly=e.reason==="crowded" && e.indoorKills===0 && e.indoorXp===0 &&
+        e.exitHp>0 && e.landingHp>0 && e.landingHp<=.5*e.exitHp &&
+        e.recallLoss>=e.exitHp-e.landingHp && e.returnMs>0;
+      if (e.closeCall===true || costly) return {wcid:p.wcid,name:p.name,lb:p.lb,maximum:e.crowd};
+    } else if (type==="run" || type==="session" || type==="end" || type==="disconnect" ||
+        type==="dungeon-plan" || type==="dungeon-refusal") gate=entry=undefined;
+  };
+}
+
 export function collectEvidence(root, atlas, current) {
   const now=Date.now();
   const sources = signature(atlas.prepare("SELECT * FROM source").all());
@@ -62,42 +93,30 @@ export function collectEvidence(root, atlas, current) {
     try {
       db.exec("PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF");
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='events' AND type='table'").get()) continue;
-      let valid = false, order, stock, approach, gate, shop, entry;
-      const crowded=new Map(),fights=new Set();
+      let valid = false, order, stock, approach, gate, shop;
+      const crowded=new Map(),fights=new Set(),observeCrowd=crowdObserver();
       // Only the last resolved visit per campaign votes on each approach.
       // A failed trade or an empty shelf says nothing about the doorway.
       const visits = new Map();
       const dated=db.prepare("SELECT 1 FROM pragma_table_info('events') WHERE name='time'").get();
       const rows = db.prepare(`SELECT type,data,${dated?"time":"NULL"} stamp FROM events WHERE type IN
-        ('run','session','issue','confirmed','unconfirmed','interrupted','shop-skip','inventory','combat-yield','habitat','death','xp','arrival','contract-accepted','door-blocked','dungeon-gate','dungeon-plan','dungeon-result','dungeon-refusal')
+        ('run','session','end','disconnect','issue','confirmed','unconfirmed','interrupted','shop-skip','inventory','combat-yield','habitat','death','xp','arrival','contract-accepted','door-blocked','dungeon-gate','dungeon-plan','dungeon-result','dungeon-refusal')
         OR (type IN ('decision','outcome') AND data->>'key' LIKE 'shop:%')
         ORDER BY seq`);
       for (const { type, data, stamp } of rows.iterate()) {
         const e = JSON.parse(data);
         if (type === "run") valid = !!sources && sources === signature(e.sources);
-        if (["run","session","dungeon-plan"].includes(type)) entry=undefined;
         if (!valid) continue;
-        if (type==="arrival" && gate && e.cell>>>16===gate.lb && (e.cell&65535)>=256 &&
-            e.at>=gate.at && e.at-gate.at<=180000) entry={...gate,arrived:e.at};
-        if (type==="dungeon-result" && entry) {
-          // Only a witnessed crowd at a matched entrance transfers.
-          // Different builds can have very different success rates.
-          // A successful recall can hide a loss of half the starting
-          // health in its animation. Count this only for a completely
-          // unpaid encounter with a confirmed return and matching loss.
-          const costly=e.reason==="crowded" && e.indoorKills===0 && e.indoorXp===0 &&
-            e.exitHp>0 && e.landingHp>0 && e.landingHp<=.5*e.exitHp &&
-            e.recallLoss>=e.exitHp-e.landingHp && e.returnMs>0;
-          if (e.entered && e.name===entry.name && e.lb===entry.lb && e.indoorMs>0 && e.indoorMs<=30000 &&
-              e.at>=entry.arrived && e.at-entry.arrived<=90000 && Number.isInteger(e.crowd) && e.crowd>=4 &&
-              (e.closeCall===true || costly) &&
+        const entry=observeCrowd(type,e);
+        if (entry) {
+          const portal=entities.get(entry.wcid);
+          if (portal?.kind==="portal" && portal.name===entry.name &&
               atlas.prepare("SELECT 1 FROM dungeon WHERE lb=? AND name=?").get(e.lb,e.name)) {
             const key=entry.wcid+":"+e.lb;
             const hazard=crowded.get(key) || note(entry.wcid,"entryCrowd",e.lb);
             crowded.set(key,hazard);
             hazard.maximum=Math.max(hazard.maximum || 0,e.crowd);
           }
-          entry=undefined;
         }
         if (["run","session","death","dungeon-plan","dungeon-result","arrival"].includes(type)) gate = null;
         if (["death", "run", "session", "interrupted", "unconfirmed"].includes(type)) order = stock = shop = null;

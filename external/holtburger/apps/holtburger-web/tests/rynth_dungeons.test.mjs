@@ -71,7 +71,7 @@ function habitat() {
   m.prospects={losses:[],recent:[]};
   c.research.creatureLevels={1484:50,22519:60};
   const area={...site,name:"Tusker Habitat",lb:23367,peak:60,mean:60,min:25,max:0,
-    entrances:[{...entry,wcid:22678}],shortcut:{...lobby,wcid:42180,section:25},
+    entrances:[{...entry,wcid:22678,name:"Tusker Habitat"}],shortcut:{...lobby,wcid:42180,section:25},
     population:[{wcid:22519,n:40,level:60}],tusker:{xp:17500,trial:true},exits:[{wcid:10850}]};
   const cell={...pose,objCellId:area.lb*65536+0x177};
   c.research.dungeons.sites=[area];
@@ -111,6 +111,33 @@ test("a first melee trial cannot skip preparation, a verified exit or a better c
     assert.equal(tuskerTrial(p.c,p.area,[]).forecast,5833);
     change(p);
     assert.equal(tuskerTrial(p.c,p.area,[]),undefined,String(change));
+  }
+});
+
+test("a witnessed landing can cancel the exact high tier trial up to the entry gate",()=>{
+  for (const phase of ["wrong","hub gate","stale","small","before","prepare","hub"]) {
+    const {c,m,d,area,bag}=habitat();
+    const signal={lb:area.lb,wcid:area.entrances[0].wcid,name:area.name,maximum:5};
+    const warn=()=>{c.routes={at:c.now-(phase==="stale"?30001:0),crowds:[signal]};};
+    if (phase==="wrong") signal.lb++;
+    if (phase==="hub gate") signal.wcid=area.shortcut.wcid;
+    if (phase==="small") signal.maximum=3;
+    if (!["prepare","hub"].includes(phase)) warn();
+    assert.equal(!!d.consider(pose,bag,[]),phase!=="before",phase);
+    if (phase==="prepare") {
+      warn();
+      assert.equal(d.order(pose,bag,true,[]),undefined);
+      assert.equal(m.dungeons.open,undefined);
+    }
+    if (phase==="hub") {
+      const run=m.dungeons.open;
+      d.sent(d.order(pose,bag,true,[]));
+      m.elapsed+=10000;
+      d.arrival(lobby.objCellId);
+      warn();
+      d.observe(lobby,bag,[]);
+      assert.equal(run.reason,"preparation");
+    }
   }
 });
 

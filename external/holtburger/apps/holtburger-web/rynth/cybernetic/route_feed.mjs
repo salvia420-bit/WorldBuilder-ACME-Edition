@@ -10,7 +10,7 @@ import { comparable, edgeWeight, publicTrip, rate, repeatedRoutes, reviewMs } fr
 
 const kinds=`run session end disconnect controller-build route-unavailable sample decision outcome death arrival xp combat-yield
   field-transit-plan field-transit-result field-transit-phase dungeon-plan dungeon-review dungeon-phase
-  dungeon-result journey journey-arrival journey-result route-choice item-magic aura-plan aura-result aura-restore
+  dungeon-gate dungeon-refusal dungeon-result journey journey-arrival journey-result route-choice item-magic aura-plan aura-result aura-restore
   issue confirmed unconfirmed interrupted shop-quote shop-reroute door-state door-appraisal door-blocked door-crossed
   trophy-pickup trophy-result contract-accepted contract-completed task-count retreat retreat-end fatigue
   fatigue-end rest-result stamina-rest dungeon-rest dungeon-recovery journey-rest journey-resume
@@ -121,11 +121,16 @@ export function routeSnapshot(journals,pilot,{time=Date.now(),epoch,here,at,stat
   state ??= self.state;
   const trips=Object.create(null),groups=Object.create(null),edges=Object.create(null);
   const counters=Object.create(null), hall=Object.create(null), blocked=new Map();
+  const crowds=[];
   const from=time-horizon;
   let index=0;
   for (const [name,j] of journals) {
     if (localOnly && name!==pilot) continue;
     const available=r=>r.time>=from && r.time<time;
+    // New warnings only veto a matching high-level trial. Never add
+    // votes here to the startup evidence from the same journals.
+    if (name!==pilot) for (const signal of j.crowds || [])
+      if (available(signal)) crowds.push(signal);
     for (const t of j.trips) {
       if (!t.route || !available(t) || !t.ready?.level || Math.abs(t.ready.level-state.level)>6) continue;
       add(trips,t.route,publicTrip(t,index));
@@ -206,6 +211,6 @@ export function routeSnapshot(journals,pilot,{time=Date.now(),epoch,here,at,stat
   const recent=window.filter(r=>r.near).length, elapsed=Math.min(windowMs,self.active);
   const loops=repeatedRoutes(self.moves.filter(m=>m.time<time && m.session===self.session),
     at,self.progress,{windowMs,returns});
-  return {time,epoch,at,here,trips,edges,hall,counters,loops,hunts:huntReturns(self.trips,state,from,time),
+  return {time,epoch,at,here,trips,edges,hall,counters,crowds,loops,hunts:huntReturns(self.trips,state,from,time),
     recent:rate(recent,elapsed),activity:{near:recent,matched:window.filter(r=>r.matched).length,ms:elapsed}};
 }

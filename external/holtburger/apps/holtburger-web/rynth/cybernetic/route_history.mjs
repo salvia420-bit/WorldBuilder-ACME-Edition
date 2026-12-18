@@ -2,7 +2,7 @@
 // a second campaign database. Every tick belongs to at most one trip.
 import { actions } from "./route_attempts.mjs";
 import { area, bands, nearLevel, readiness } from "./route_graph.js";
-import { signature } from "./knowledge.mjs";
+import { crowdObserver, signature } from "./knowledge.mjs";
 
 const source="journal";
 const incomplete=new Set(["session","disconnect","end","run","cutoff","refresh"]);
@@ -34,6 +34,7 @@ export function combatReceipt(levels,e) {
 
 export function history(pilot,{levels,world,onChoice,detail=true}={}) {
   const trips=[], attempts=[], segments=[], moves=[], choices=[], builds=[], receipts=[];
+  const crowds=[], observeCrowd=crowdObserver();
   let valid=false, session, build, mode, epoch, time, seq=0, at, state={}, sample={}, here;
   let trip, phase, casting, resting, level, visit, progress=0, near=0, lastSample, disconnected;
   let active=0, lastReview, recovery, withdrawal, magic, route, shopRest, lastXp;
@@ -182,6 +183,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     time=row.time;
     const type=row.type, e=typeof row.data==="string" ? JSON.parse(row.data) : row.data;
     if (type==="run" || type==="session" || type==="end" || type==="disconnect") {
+      observeCrowd(type,e);
       if (valid) {
         transactions.reset(type);
         finish(type);
@@ -202,6 +204,8 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       return;
     }
     if (!valid) return;
+    const crowd=observeCrowd(type,e);
+    if (crowd) crowds.push({...crowd,time});
     if (type==="controller-build" || type==="route-unavailable") {
       if (type==="controller-build") build=e.policy;
       else if (!e.retry) mode="off";
@@ -403,13 +407,13 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
   // Bound the long-lived projection without ever trimming the source.
   function expire(start) {
     if (detail) return;
-    for (const rows of [trips,attempts,receipts,moves,builds]) {
+    for (const rows of [trips,attempts,receipts,moves,builds,crowds]) {
       let old=0;
       while (rows[old]?.time<start) old++;
       if (old) rows.splice(0,old);
     }
   }
-  return {pilot,trips,attempts,segments,receipts,moves,builds,choices,read,expire,
+  return {pilot,trips,attempts,segments,receipts,moves,builds,choices,crowds,read,expire,
     get session(){return session;},get now(){return at;},get active(){return active;},
     get state(){return state;},get cursor(){return seq;},get progress(){return progress;},
     get open(){return trip && {...trip,time,end:at,after:state,reason:"cutoff"};},
