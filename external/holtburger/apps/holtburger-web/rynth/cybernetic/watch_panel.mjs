@@ -67,7 +67,7 @@ export function watchPanel() {
     if(s.next) text(fmt(s.next-s.total)+" XP TO GO",736,99,16,muted,600,"right");
     for(const x of [765,963,1147,1325,1499]) fill(x,28,1,70,line);
     metric(790,"XP  /  25 MIN",fmt(s.xp),gold);
-    metric(988,"XP  /  MIN",fmt(s.xp*60000/s.ms));
+    metric(988,"XP  /  HR PACE",fmt(s.hourly));
     metric(1172,"FIGHTS  /  25 M",fmt(s.matched+s.unknown));
     metric(1350,"NEAR  /  MIN",s.ms?(s.near*60000/s.ms).toFixed(2):"–",ice);
     metric(1524,"DEATHS  /  25 M",fmt(s.deathsRecent),s.deathsRecent?red:white);
@@ -98,19 +98,27 @@ export function watchPanel() {
     text("NEAR LEVEL",1808,292,14,ice,700,"center");
     text(s.near+" of "+s.matched+" matched",1808,376,19,white,700,"center",195);
     text("Level "+Math.ceil(.8*s.level)+"–"+Math.floor(1.2*s.level)+"  ·  "+s.unknown+" unknown",1808,404,16,muted,500,"center",198);
-    fill(1718,432,180,2,line);label("LAST FIGHTS",1718,464);
+    text(fmt(s.above)+" above band   +"+fmt(s.aboveXp)+" XP",1808,431,16,blue,700,"center",198);
+    fill(1718,456,180,2,line);label("LAST FIGHTS",1718,480);
     s.recent.forEach((f,i)=>{
-      const y=504+58*i;
-      fill(1718,y-12,3,38,f.near?ice:line);
+      const y=516+53*i;
+      fill(1718,y-12,3,38,f.near?ice:f.above?blue:line);
       text(f.name,1730,y,18,white,700,"left",170);
-      text("LV "+fmt(f.level),1730,y+23,15,f.near?ice:muted);
+      text("LV "+fmt(f.level),1730,y+23,15,f.near?ice:f.above?blue:muted);
       text("+"+fmt(f.gain)+" XP",1898,y+23,15,gold,600,"right",108);
     });
     if (!s.recent.length) text("No awards yet",1718,510,18,muted);
     fill(1718,790,180,2,line);
-    label("NEARBY",1718,822);
-    item("Creatures",1718,863,fmt(s.creatures));
-    item("Near level",1718,904,fmt(s.peers),ice);
+    if (s.indoor) {
+      label("LOCATION",1718,822);
+      text(s.dungeon || "Indoors",1718,860,20,white,700,"left",184);
+      if (s.target) item("Target level",1718,904,fmt(s.target),gold);
+      else item("Fights / 25 m",1718,904,fmt(s.matched+s.unknown),gold);
+    } else {
+      label("NEARBY",1718,822);
+      item("Creatures",1718,863,fmt(s.creatures));
+      item("Near level",1718,904,fmt(s.peers),ice);
+    }
     // Lower strip. Travel resets across transfers, so there is never a
     // fictitious straight line connecting the two sides of a portal.
     for(const x of [224,727,1202,1500]) fill(x,974,1,87,line);
@@ -140,7 +148,8 @@ export function watchPanel() {
     label("TRAIL  /  3 MIN",1525,985);
     const deg=(v,a,b)=>Math.abs(v).toFixed(1)+(v>=0?a:b);
     text(s.pos?deg(s.pos.ns,"N","S")+"  "+deg(s.pos.ew,"E","W"):s.indoor?"Indoors":"–",1525,1021,19,white);
-    text(s.remaining!=null ? fmt(s.remaining)+" m to target" : fmt(s.kills)+" lifetime kills",1525,1050,16,muted);
+    text(s.progress ? "Contract   "+s.progress.join(" / ") :
+      s.remaining!=null ? fmt(s.remaining)+" m to target" : fmt(s.kills)+" lifetime kills",1525,1050,16,muted);
     fill(1722,971,176,92,dim);
     for(let x=1744;x<1898;x+=22)fill(x,971,1,92,line);
     for(let y=994;y<1063;y+=23)fill(1722,y,176,1,line);

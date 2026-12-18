@@ -13,6 +13,8 @@ export function watchStats(db,world) {
   const log=[],vitals=[],trail=[];
   const find=world?.prepare("SELECT name,level FROM entity WHERE kind='creature' AND wcid=? AND level>0 " +
     "AND NOT EXISTS (SELECT 1 FROM conflict WHERE wcid=entity.wcid)");
+  const site=world?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dungeon'").get() &&
+    world.prepare("SELECT name FROM dungeon WHERE lb=?");
   let lastPlace,lastAt=0;
   function observe(type,e) {
     const at=e.at;
@@ -34,7 +36,7 @@ export function watchStats(db,world) {
       const q=Number.isInteger(e.wcid) && find?.get(e.wcid);
       const {level,near}=combatReceipt({[e.wcid]:q?.level},e);
       log.push({at,fight:true,name:level ? q.name?.slice(0,36) || "Creature":"Unmatched",
-        level:level ?? null,near,gain:number(e.gain)});
+        level:level ?? null,near,above:!!level && level>1.2*e.level,gain:number(e.gain)});
     } else if (type==="xp" && e.gain>0) log.push({at,xp:number(e.gain)});
     else if (type==="death") log.push({at,death:true});
   }
@@ -60,19 +62,29 @@ export function watchStats(db,world) {
     const pos=p?.objCellId && !isEnvCellId(p.objCellId) && [p.x,p.y].every(Number.isFinite) &&
       locDegrees(p.objCellId,p.x,p.y);
     const current=m.prospects?.open;
+    const above=matched.filter(f=>f.above);
+    const indoor=!!p?.objCellId && isEnvCellId(p.objCellId);
+    const run=m.dungeons?.open;
+    const here=indoor && site?.get(p.objCellId>>>16)?.name?.slice(0,36);
+    const visiting=indoor && run?.lb===p.objCellId>>>16 && run.entry<=now;
+    const task=m.assignment;
+    const progress=Number.isInteger(task?.count) && task.count>0 && Number.isInteger(task.progress) &&
+      task.progress>=0 && task.progress<=task.count ? [task.progress,task.count] : null;
     return {level,total,base:levels[level],next:levels[level+1],ms,
+      hourly:ms>0 ? Math.round(xp*3600000/ms) : null,above:above.length,
+      aboveXp:above.reduce((n,f)=>n+f.gain,0),dungeon:here || null,progress,
       hp:number(sample.hp),maxHp:number(sample.maxHp),stamina:number(sample.stamina),maxStamina:number(sample.maxStamina),
       mana:number(sample.mana),maxMana:number(sample.maxMana),burden:number(pack?.burdenPercent),
       kits:number(pack?.kits),uses:number(pack?.kitUses),free:number(pack?.free),coins:number(pack?.pyreals),
       elixirs:number(stock?.elixirs),potions:number(stock?.potions),tapers:number(stock?.tapers),
       auras:number(stock?.active),tier:number(stock?.tier),kills:number(m.metrics?.kills),
       danger:!!context?.underAttack,creatures:number(context?.creatures),peers:number(context?.peers),
-      target:number(current?.target),remaining:number(current?.remaining),
-      action:context?.withdrawing ? "Retreat" : context?.resting ? "Resting" :
+      target:number(visiting ? run.trial?.tier : current?.target),remaining:number(current?.remaining),
+      action:context?.withdrawing || run?.phase==="return" ? "Retreat" : context?.resting ? "Resting" :
         action==="Progression" ? current ? "Travelling" : "Exploring" : actions.has(action) ? action : "In world",
       near,matched:matched.length,unknown:fights.length-matched.length,deathsRecent:log.filter(e=>e.death).length,
       recent:fights.slice(-5).reverse(),distribution:matched.map(e=>e.level),xp,bars,
       vitals:vitals.map(([at,...v])=>[now-at,...v]),trail:trail.map(([,x,y])=>[x,y]),
-      pos:pos || null,indoor:!!p?.objCellId && isEnvCellId(p.objCellId)};
+      pos:pos || null,indoor};
   };
 }

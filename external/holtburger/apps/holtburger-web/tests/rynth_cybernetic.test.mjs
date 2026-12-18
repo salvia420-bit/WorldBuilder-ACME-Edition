@@ -4607,6 +4607,8 @@ test("dashboard carries forward only this pilot's verified combat, XP and recent
   db.exec(`CREATE TABLE events(seq INTEGER PRIMARY KEY, type TEXT, data TEXT);
     CREATE TABLE entity(wcid INTEGER, kind TEXT, name TEXT, level INTEGER);
     CREATE TABLE conflict(wcid INTEGER);
+    CREATE TABLE dungeon(lb INTEGER PRIMARY KEY, name TEXT);
+    INSERT INTO dungeon VALUES (0x1516,'Tusker Habitat');
     INSERT INTO entity VALUES (1,'creature','Hunter',30),(2,'creature','Private',27),(3,'creature','Rat',4);
     INSERT INTO conflict VALUES (2);`);
   const insert = db.prepare("INSERT INTO events(type,data) VALUES(?,?)");
@@ -4627,12 +4629,26 @@ test("dashboard carries forward only this pilot's verified combat, XP and recent
   assert.deepEqual(data.distribution,[30,4]);
   assert.deepEqual(data.bars.slice(-2),[450,60]);
   assert.equal(data.xp,510);
+  assert.equal(data.hourly,1224);
+  assert.equal(data.dungeon,null);
+  assert.equal(data.above,0);
   assert.equal(data.auras,2);
   assert.deepEqual(data.vitals.map(row=>row[1]),[45,49]);
   assert.equal(data.trail.length,2);
   assert.ok(!JSON.stringify(data).includes("Private"));
   memory.elapsed+=2000;
-  const inside=stats({ memory, pose:{ ...pose,objCellId:0x15160100 } });
+  db.exec("INSERT INTO entity VALUES (4,'creature','Tusker Liberator',60)");
+  memory.dungeons={open:{lb:0x1516,name:"Private",entry:memory.elapsed,trial:{tier:60}}};
+  memory.assignment={count:15,progress:14,target:"Private"};
+  const inside=stats({memory,pose:{ ...pose,objCellId:0x15160100 },events:[
+    {type:"combat-yield",wcid:4,at:memory.elapsed,level:34,gain:17500,creatureLevel:60}]});
+  assert.equal(inside.dungeon,"Tusker Habitat");
+  assert.equal(inside.target,60);
+  assert.deepEqual(inside.progress,[14,15]);
+  assert.equal(inside.above,1);
+  assert.equal(inside.aboveXp,17500);
+  assert.equal(inside.near,1);
+  assert.ok(!JSON.stringify(inside).includes("Private"));
   assert.equal(inside.trail.length,1);
   assert.equal(inside.deathsRecent,0);
   memory.elapsed+=1500000;
