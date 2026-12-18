@@ -2365,6 +2365,23 @@ test("a verified restock remains available in transit without claiming a complet
   assert.equal(study.active,false);
 });
 
+test("a prior sale does not prove a blocked street counter is reachable mid-journey",()=>{
+  for (const mode of ["blocked","near","fresh","other","expired","loaded","full","main","kits","supply","expected"]) {
+    const {c,m,study,options}=rangeFixture();
+    const key="shop:30033:869859590";
+    const shop={kind:"shop",key,buyer:"quote",priority:139,distance:mode==="near"?24:128,supplier:mode==="supply"};
+    c.pack=()=>({free:mode==="full"?5:13,mainFree:mode==="main"?1:5,kitUses:mode==="kits"?2:232,
+      burdenPercent:mode==="loaded"?97:92});
+    study.steer(options,pose);
+    const failedAt=c.now-(mode==="expired"?900000:123000);
+    m.markets={[mode==="other"?"shop:30033:1":key]:{blocked:1,failedAt,quote:{at:mode==="fresh"?c.now:failedAt-97000}}};
+    if (mode==="expected") m.saleVisit={key,until:c.now+60000};
+    const first=study.steer([shop,...options],pose)[0];
+    assert.equal(first===shop,mode!=="blocked",mode);
+    if (mode==="blocked") assert.ok(first.journey);
+  }
+});
+
 test("a distant trade lead cannot stall a stocked journey before arrival", () => {
   const { c,study,options,events,target } = rangeFixture();
   const shop = {kind:"shop",key:"shop:88:1",buyer:"title",distance:159,priority:139};

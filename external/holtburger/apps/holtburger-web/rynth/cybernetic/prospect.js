@@ -1436,16 +1436,22 @@ export function fieldStudy(c) {
         gap(xy(g),center)<=metres-24 && !crossesHazard(here,xy(g),hazards));
       return step ? [step,...options.filter(g=>g!==step)] : options;
     }
-    // An unquoted vendor can pull a stocked traveller off course long
-    // enough to mark a productive area unreachable. Keep a real buyer,
-    // supplier, immediate interaction or pack emergency ahead of travel.
+    // A vendor detour can mark a productive area unreachable. A price
+    // quote is still useful after a failed approach, but it cannot
+    // establish that we can reach the counter on this journey.
     const first = options[0];
     if (!ordinary(first)) {
       if (!run || run.arrived != null || first.kind !== "shop" || first.quest ||
-          !(first.distance > 24) || first.supplier || first.restock || first.buyer === "quote" || m.burdenHold)
+          !(first.distance > 24) || first.supplier || first.restock || m.burdenHold)
         return options;
       const pack = c.pack?.();
       if (!(pack?.free >= 1 && pack.kitUses >= 3 && pack.burdenPercent < 160)) return options;
+      if (first.buyer==="quote") {
+        const site=m.markets?.[first.key];
+        if (!(site?.blocked && site.quote?.at<=site.failedAt && site.failedAt<=c.now && c.now-site.failedAt<900000 &&
+            pack.free>=6 && pack.mainFree>=2 && pack.kitUses>=8 && pack.burdenPercent<=95) ||
+            m.saleVisit?.key===first.key && m.saleVisit.until>c.now) return options;
+      }
     }
     const supply = options.find(g => g.kind === "shop" && g.restock);
     if (supply) return [supply,...options.filter(g => g !== supply)];
