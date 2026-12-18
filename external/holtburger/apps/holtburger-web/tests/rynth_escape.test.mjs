@@ -100,6 +100,57 @@ test("leave ordinary loot before a kitless supplier trip is lost to burden",()=>
   }
 });
 
+test("a pinned scout can recall between Fire Wisp locks even after a stamina potion",()=>{
+  for (const mode of ["escape","moved","weak","quiet","locked","stale","light","gap","busy","healing",
+      "paid","loot","cooling","gate","dungeon","nearHome","unresolved","quest","noFoe","outOfReach"]) {
+    const {c,m,bot,hp,host,supplies,loot}=setup("Progression");
+    const start=1000000,check=trappedTraveller(c);
+    Object.assign(m,{level:26,withdrawing:true,withdrawalOrigin:{pose,pursuer:80},
+      returnPoint:{...pose,objCellId:mode==="nearHome"?0xaccd0013:0xb1cd0013,at:start-750000},
+      recallAfter:start+150000});
+    m.metrics.lastXpMs=mode==="paid"?start+5000:start-80000;
+    c.goal={...goal,retreat:true,quest:mode==="quest"};
+    hp.max=137;
+    c.stats.level=26;
+    c.stats.vitals[3].max=197;
+    c.research.creatureLevels[5748]=mode==="weak"?32:80;
+    bot.combat.underAttack=()=>mode!=="quiet";
+    if (mode==="cooling") m.rescueAfter=start+50000;
+    if (mode==="loot") loot.pendingItem=8;
+    if (mode==="busy") host.snap.castBusy=true;
+    if (mode==="dungeon") m.dungeons={open:{}};
+    const foe={...pose,wcid:5748,kind:"creature",guid:83,x:pose.x+(mode==="outOfReach"?8:3.2)};
+    const live=mode==="noFoe"?[]:[foe];
+    if (mode==="gate") live.push({...pose,kind:"portal"});
+    let rescue;
+    // The last successful heal covered a 47 HP cumulative loss.
+    for (const [sec,value,st] of [[0,122,96],[4,111,95],[7,98,96],[10,127,88],[12,121,88],
+        [16,115,87],[19,111,88],[21,104,87],[25,137,81],[26,137,81]]) {
+      if (mode==="gap" && sec>=12 && sec<19) continue;
+      m.elapsed=start+1000*sec;
+      hp.current=mode==="light"?116:value;
+      c.stats.vitals[3].current=st;
+      bot.combat.locked=mode==="locked"?83:0;
+      supplies.status=()=>({inFlight:mode==="healing" || sec===21});
+      if (sec>=21) {
+        m.withdrawing=false;
+        m.withdrawalOrigin.until=mode==="stale"?start+20000:start+320000;
+      }
+      const here={...pose,x:pose.x+(mode==="moved"?sec:0),cellResolved:mode!=="unresolved"};
+      rescue=check(here,true,false,live);
+      if (sec<25 || mode!=="escape") assert.equal(rescue,undefined,mode);
+      else {
+        assert.ok(rescue.pinned);
+        assert.equal(rescue.wcid,5748);
+        assert.equal(rescue.damage,47);
+        assert.equal(rescue.stalledMs,sec*1000);
+      }
+    }
+    bot.combat.locked=83;
+    assert.equal(check(pose,true,false,live),undefined);
+  }
+});
+
 test("one prior physical rescue can cover a second stationary crossfire late in its delay",()=>{
   for(const mode of ["replay","near","moving","gap","locked","trade","loot","rest","stamina","early",
       "late-arrival","different","interior","magic","refused","cooling","light","busy","below","recent"]) {

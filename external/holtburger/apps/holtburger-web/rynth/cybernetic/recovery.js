@@ -288,6 +288,12 @@ export function trappedTraveller(c) {
     const urgent=kitless && c.stats?.level>=10 && stamina!=null;
     const fading=c.stats?.level>=10 && stamina!=null && stamina<=.25;
     const cooling=(m.rescueAfter ?? m.recallAfter)>now;
+    // A potion can refill stamina through a failed escape. Keep the
+    // damage observation while still pinned at the withdrawal origin.
+    const origin=m.withdrawalOrigin;
+    const stuck=eligible && !kitless && !cooling && c.stats?.level>=10 && stamina!=null &&
+      (m.withdrawing || origin?.until>now) && origin?.pose && pose?.objCellId &&
+      distance(pose,origin.pose)<=.75;
     const prior=m.returnPoint?.rescuedAt;
     // A second stationary crossfire occurred twelve minutes after
     // a confirmed rescue. Allow just the last five minutes of that
@@ -298,7 +304,7 @@ export function trappedTraveller(c) {
     if (!eligible || !m.quests.earlyExit || m.pending || m.assignment || m.recoveringSince != null ||
         (cooling && !repeat) || m.cooldown.recall > now || !m.returnPoint?.objCellId ||
         !pose?.objCellId || isEnvCellId(pose.objCellId) || distance(m.returnPoint,pose) < 96 ||
-        !(hp?.max > 0 && hp.current > 0) || (!urgent && !fading && !(stamina!=null && stamina <= .05)) ||
+        !(hp?.max > 0 && hp.current > 0) || (!urgent && !fading && !stuck && !(stamina!=null && stamina <= .05)) ||
         c.goal?.quest || c.goal?.investigation || c.goal?.nest || c.goal?.search || c.goal?.kind === "recover") {
       hold = null;
       return;
@@ -326,11 +332,26 @@ export function trappedTraveller(c) {
           hp:hp.current,stamina:c.stats.vitals[3].current,repeatRescue:true};
       return;
     }
+    // A level 80 Fire Wisp held a level 26 scout in one spot through
+    // six locks and multiple heals. Use the opening between fights,
+    // only with a fresh attack from a much stronger group in reach.
+    if (stuck && now-hold.at>=20000 && hold.hits>=3 && now-hold.hit<=6000 &&
+        hold.damage>=.30*hp.max && hp.current>=.55*hp.max && m.metrics?.lastXpMs<=now-30000 &&
+        (!c.goal || c.goal.kind==="scout") && !m.dungeons?.open && !m.prospects?.open &&
+        pose.cellResolved!==false && m.returnPoint.at<=now && now-m.returnPoint.at<=7200000 &&
+        !isEnvCellId(m.returnPoint.objCellId) && distance(m.returnPoint,pose)>=480 &&
+        c.bot.combat.underAttack?.()===true && !loot?.pendingItem && !loot?.reservePickup &&
+        !c.killPending && !supplyBusy(c) && host?.RecallToLifestone && !host.snap?.busy && !host.snap?.castBusy) {
+      const foe=fieldFoes(host,pose,live).find(p=>distance(pose,p)<=6 &&
+        c.research?.creatureLevels?.[p.wcid]>=1.5*c.stats.level);
+      if (foe) return {stalledMs:now-hold.at,damage:hold.damage,hp:hp.current,
+        stamina:c.stats.vitals[3].current,pinned:true,wcid:foe.wcid};
+    }
     // Give the first step a chance. If the same four or more
     // attackers still surround us, use the release window before
     // another lock drains the reserve. The recall still needs a
     // stationary wind-up and a fresh scan on every tick.
-    const origin=m.withdrawalOrigin, pin=origin?.pinned;
+    const pin=origin?.pinned;
     if (Array.isArray(pin?.foes) && fading && !kitless && m.withdrawing && origin.crowd && origin.released &&
         now-origin.releasedAt>=750 && now-origin.releasedAt<=5500 && origin.peerAt<=origin.releasedAt &&
         now-origin.peerAt>=3000 && now-origin.peerAt<=25000 && origin.pose && distance(pose,origin.pose)<=.75 &&
