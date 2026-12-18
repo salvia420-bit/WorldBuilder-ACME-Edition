@@ -1448,6 +1448,40 @@ test("two independently observed Town Network transfers can start a surface jour
     for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
     return {c,m,d,field,town,events};
   };
+  // An automatic collision at the Holtburg entrance put the pilot
+  // in the correct hall before the arrival event reached the driver.
+  for (const mode of ["pose-first","event-first","missing","other"]) {
+    const {c,m,d,field,events}=make();
+    c.bot.host.TryGetObjectIntProperty=(_,prop)=>prop===87 ? 0:1;
+    assert.ok(d.consider(pose,[],[]));
+    const goal={...start,dungeon:7};
+    d.observe(pose,[],[start]);
+    if (mode==="event-first") d.arrival(hall.objCellId);
+    d.observe(mode==="event-first" ? pose:hall,[],[]);
+    assert.equal(m.dungeons.open.phase,"approach",mode);
+    assert.equal(d.awaitingLanding(goal),true,mode);
+    assert.equal(d.awaitingLanding({...goal,dungeon:9}),false);
+    if (mode!=="event-first") assert.deepEqual(d.options(hall,[gate],[]),[]);
+    m.elapsed+=mode==="missing" ? 3001:250;
+    if (mode==="other") d.arrival(lobby.objCellId);
+    else if (mode==="pose-first") d.arrival(hall.objCellId);
+    d.observe(hall,[],[gate]);
+    if (mode==="missing" || mode==="other") {
+      assert.equal(m.dungeons.open.reason,"unexpected-landing",mode);
+      assert.equal(field.active,false);
+      continue;
+    }
+    assert.equal(m.dungeons.open.phase,"hub",mode);
+    assert.equal(d.awaitingLanding(goal),false);
+    m.elapsed+=20000;
+    d.observe(landing,[],[]);
+    assert.equal(m.dungeons.open.phase,"hub");
+    assert.equal(field.active,false);
+    d.arrival(landing.objCellId);
+    d.observe(landing,[],[]);
+    assert.equal(events.find(e=>e.type==="field-transit-result").reached,true);
+    assert.ok(field.active);
+  }
   for(const change of [({m})=>{m.returnPoint=null},({m})=>{m.dungeons.bounds[410]={min:21}},
     ({m})=>{m.dungeons.bounds[411]={max:17}},({m})=>{m.dungeons.networkAfter=m.elapsed+100},
     ({town})=>town.grounds.pop(),({town})=>town.grounds.push({...landing,wcid:19,level:50}),

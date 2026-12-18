@@ -1227,7 +1227,7 @@ export function dungeonStudy(c,field) {
     entrances:[town.landing],refs:network.refs};
   let run = state.open, site = run && (run.town
     ? townSite(network?.towns.find(t=>t.gate.wcid===run.town)) : sites.find(s => s.lb === run.lb));
-  let check = 0, review = 0, probe, floor, stopped, arrivalAt;
+  let check = 0, review = 0, probe, floor, stopped, arrivalAt, poseAt;
   let lastShop;
   const examinedExits=new Set();
 
@@ -1247,6 +1247,7 @@ export function dungeonStudy(c,field) {
   function phase(name, reason) {
     if (run.phase === name) return;
     stopped=undefined;
+    poseAt=undefined;
     if (reason === "arrival" || reason === "near-entrance") {
       if (run.phase === "hub" && !run.town) delete state.hubMisses;
       if (run.gate && state.portals && run.phase !== "transit") delete state.portals[run.gate.wcid];
@@ -1771,6 +1772,19 @@ export function dungeonStudy(c,field) {
     else if (sameStop(pose)) stopped.last=c.now;
     else stopped={run,pose:{...pose},at:c.now,last:c.now};
     if (m.pending) return;
+    // Collision can publish a new position one observation before
+    // TELEPORT_ARRIVED. Hold the old walk briefly for that event only
+    // at its expected destination. Neither signal suffices by itself.
+    if (run.phase==="approach" || run.phase==="hub") {
+      const expected=indoor ?
+        block===(run.town ? network.lb : run.lb) && !(run.town && run.phase==="hub") :
+        run.phase==="hub" && nearEntrance(pose,site.entrances);
+      if (!run.signal && expected) {
+        poseAt ??= c.now;
+        if (c.now-poseAt<3000) return;
+      } else poseAt=undefined;
+      if (run.signal && !landed && !expected && c.now-arrivalAt<3000) return;
+    }
     if (run.phase==="linked") {
       if (!run.castAt && duration<=12000 && clearForRecall(c,pose,live) &&
           portalRecall(c,pose,run.gate,live)) return;
@@ -2106,6 +2120,7 @@ export function dungeonStudy(c,field) {
 
   function options(pose, live, choices, graph, excluded) {
     if (!run) return choices;
+    if (poseAt!=null && c.now-poseAt<3000) return [];
     if (run.phase==="surface") return run.surface ? [run.surface]:[];
     if (run.phase === "inside") {
       if (run.trial && (!graph?.has(pose.objCellId) || run.testWins>=run.trial.quota)) return [];
@@ -2276,8 +2291,9 @@ export function dungeonStudy(c,field) {
     // Let the next observation compare the actual landing and signal
     // before treating the parked router as evidence of a blocked path.
     awaitingLanding(g) {
-      return !!(run?.signal && g.kind==="portal" && g.dungeon===run.lb &&
-        arrivalAt>=run.at && c.now>=arrivalAt && c.now-arrivalAt<3000);
+      const at=run?.signal ? arrivalAt : poseAt;
+      return !!(run && g.kind==="portal" && g.dungeon===run.lb &&
+        at>=run.at && c.now>=at && c.now-at<3000);
     },
     outcome(g, reason, pose) {
       if (run?.phase==="inside" && g.dungeon===run.lb && pose && ["blocked","timeout"].includes(reason)) {
