@@ -1415,10 +1415,11 @@ export function dungeonStudy(c,field) {
       state.transferAfter = c.now + (reached ? 1200000 : 600000);
       if (run.town) {
         state.networkAfter=c.now+(reached ? 1200000 : 900000);
-        // An entrance failure says nothing about a town exit we did
-        // not reach. Keep the network delay and the real gate limits.
-        (state.townUntil ??= {})[run.town]=!reached && run.gate.wcid!==run.town ?
-          state.networkAfter : c.now+(reached ? 1800000 : 3600000);
+        // Neither a missed entrance nor a recall to the wrong place
+        // tested the town exit. Preserve any actual block on that walk.
+        const towns=state.townUntil ??= {};
+        towns[run.town]=!reached && (run.gate.wcid!==run.town || reason==="link-unconfirmed") ?
+          Math.max(state.networkAfter,towns[run.town] || 0) : c.now+(reached ? 1800000 : 3600000);
       } else (state.fieldUntil ??= {})[run.lb] = c.now + (reached ? 1800000 : 3600000);
       state.after = Math.max(state.after || 0,c.now + 120000);
       if (run.blockedHub && !run.town) state.hubAfter=Math.max(state.hubAfter||0,c.now+360000);

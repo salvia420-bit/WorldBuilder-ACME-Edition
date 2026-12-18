@@ -2782,7 +2782,7 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
   // Six out of six peers can still be a very poor current hunt.
   // With no fights left in the sample the same safe route remains valid.
   for (const mode of ["cheaper","near","contact","trial","wins","weak","late","slower","unknown",
-      "recall","empty","no-link","strong","busy","saw-peer","cold","no-stock","arrived-cold"]) {
+      "recall","held","empty","no-link","strong","busy","saw-peer","cold","no-stock","arrived-cold"]) {
     const {c,m,events,other}=make(true);
     const field={active:true,canUpgrade:false,finish(reason){this.active=false;this.reason=reason;}};
     const study=dungeonStudy(c,field);
@@ -2798,7 +2798,7 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     if (mode==="contact") evidence(m.prospects,"combat-yield",{wcid:44,gain:2000,pose,at:c.now-60000});
     if (mode==="slower") evidence(m.prospects,"combat-yield",{wcid:5,gain:20500,pose,at:c.now-60000});
     const town=c.research.dungeons.network.towns[0];
-    if (["recall","empty","no-link","strong","busy","saw-peer","cold","no-stock","arrived-cold"].includes(mode)) {
+    if (["recall","held","empty","no-link","strong","busy","saw-peer","cold","no-stock","arrived-cold"].includes(mode)) {
       const link={...town.gate,mask:1,landing:town.landing,dungeon:other.lb,
         level:c.stats.level,at:c.now-300000,near:5,known:5,rate:8000};
       m.portalLinks=mode==="no-link"?{}:{last:link};
@@ -2817,20 +2817,21 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     }
     study.consider(pose,[],mode==="unknown"?undefined:mode==="busy"?[{...pose,wcid:5,kind:"creature"}]:[]);
     const trip=events.find(e=>e.type==="field-transit-plan");
-    const expected=["cheaper","recall","empty"].includes(mode);
+    const expected=["cheaper","recall","held","empty"].includes(mode);
     assert.equal(trip?.dungeon,expected?other.lb:undefined,mode);
     assert.equal(field.reason,expected?"upgrade":undefined,mode);
     if (expected && mode!=="cheaper") {
       const request=study.order(pose,[],true,[]);
       assert.equal(request.spell,2645);
-      if (mode==="recall") study.sent(request);
+      if (mode!=="empty") study.sent(request);
       m.elapsed+=2000;
+      if (mode==="held") m.dungeons.townUntil={411:c.now+1200000};
       study.observe(pose,[],[{...pose,kind:"creature",wcid:5}]);
       assert.equal(m.dungeons.open,undefined);
       const end=events.findLast(e=>e.type==="field-transit-result");
       assert.equal(end.reason,mode==="empty"?"recall-cancelled":"link-unconfirmed");
       assert.equal(m.cooldown[request.key]-c.now,mode==="empty"?120000:600000);
-      assert.equal(m.dungeons.townUntil?.[411],mode==="empty"?undefined:c.now+3600000);
+      assert.equal(m.dungeons.townUntil?.[411],mode==="empty"?undefined:c.now+(mode==="held"?1200000:900000));
       assert.equal(m.portalLinks.last.wcid,411);
     }
   }
