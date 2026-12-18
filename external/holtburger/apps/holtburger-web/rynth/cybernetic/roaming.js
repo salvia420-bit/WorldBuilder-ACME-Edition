@@ -726,10 +726,12 @@ function fieldLegs(options, m, pose, diverting) {
 // Never remove a way out or displace a live target, supply or test.
 function freshScout(options,m,pose) {
   const first=options[0];
-  // The same experiment can be parked for every remaining heading.
-  // Compare like with like without reviving a lower-priority activity.
+  // The lab ranks all exits from a loop as "depart". Compare within
+  // that arm, including if all of its headings are parked.
+  const arm=m.roaming?.departing ? "depart" : "scout";
   const eligible=g=>fieldStep(g) && !g.stallApproach && !g.comparison && !g.trophy &&
-    (!g.test || g.test.name==="scout") && !!g.test?.parked===!!first.test?.parked;
+    (!g.test || g.test.name===arm) && g.test?.name===first.test?.name &&
+    !!g.test?.parked===!!first.test?.parked;
   if (!eligible(first) || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
       m.assignment || m.dungeons?.open || m.prospects?.open || m.research?.pair ||
       m.withdrawing || m.fatigue || m.danger?.until>m.elapsed || !m.roaming.recent?.length) return;

@@ -5248,6 +5248,30 @@ test("departure can avoid an earlier loop while respecting close targets, other 
   assert.equal(roamOptions([hunt, north], m, now)[0], hunt);
 });
 
+test("ranked departures use the recent trail even when a threat changes the exit",()=>{
+  const {lab,inputs,memory:m}=fixture();
+  const from={...pose,x:80,y:80},x=worldX(from.objCellId,80),y=worldY(from.objCellId,80);
+  const west={...from,x:32,kind:"scout",distance:48,key:"west",score:85};
+  const north={...west,x:80,y:128,key:"north",score:77};
+  const east={...west,x:128,key:"east",score:90};
+  m.elapsed=100000;
+  m.roaming={departing:true,center:[x,y],path:[],recent:[{at:30000,xy:[x-24,y]}]};
+  const ranked=lab.rank({...inputs,pose:from},[east,west,north]);
+  assert.ok(ranked.every(g=>g.test.name==="depart"));
+  const choices=ranked.filter(g=>g.key!=="east");
+  const choose=list=>roamOptions(list,m,from)[0];
+  assert.equal(choose(choices).key,"north");
+  assert.equal(choose(choices).avoidedPath,true);
+  assert.equal(choose([choices[0],{...choices[1],test:{name:"scout"}}]).key,"west");
+  const foe={...from,x:113,kind:"creature",wcid:217};
+  const c={memory:m,stats:{level:30},research:{creatureLevels:{217:50}},now:m.elapsed};
+  const divert=extra=>saferHeading(c,from,[foe,...extra],ranked)[0].key;
+  assert.equal(divert([]),"north");
+  assert.equal(divert([{...foe,x:80,y:119}]),"west");
+  m.roaming.center=[x+48,y];
+  assert.equal(divert([]),"west");
+});
+
 test("leaving a loop accounts for the recent approach without sacrificing outward progress",()=>{
   const m=freshMemory(2),now={...pose,x:70,y:70};
   const east={...now,kind:"scout",distance:48,x:118,score:84};
