@@ -2533,7 +2533,8 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
   // The town exit is eligible even though the dungeon gate forbids
   // tying. Only the completed round trip can earn a useful link.
   for (const mode of ["paid","unsafe","forbidden","wrong","depleted",
-      "blocked","other-block","recent","refusal","missing","unfunded","different"]) {
+      "blocked","other-block","recent","refusal","missing","unfunded","different",
+      "return","unverified","mismatch","unheld","no-tie","no-mana"]) {
     const {c,m,d,other,events}=make(true);
     const town=c.research.dungeons.network.towns[0],host=c.bot.host;
     const exit={...town.gate,kind:"portal",guid:102};
@@ -2579,7 +2580,8 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
       tapers:3,copper:mode==="depleted"?0:1};
     if (mode==="wrong") earned.dungeon++;
     m.elapsed+=3600000;
-    const held=["blocked","other-block","recent","refusal","missing","unfunded","different"].includes(mode);
+    const retry=["return","unverified","mismatch","unheld","no-tie","no-mana"].includes(mode);
+    const held=retry || ["blocked","other-block","recent","refusal","missing","unfunded","different"].includes(mode);
     if (held) {
       const failed=c.now-(mode==="recent"?800000:1050000);
       m.dungeons.townUntil[exit.wcid]=failed+3600000;
@@ -2589,15 +2591,29 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
       if(mode==="missing")delete m.portalLinks.primary;
       if(mode==="unfunded")c.magic.mana=49;
       if(mode==="different")earned.dungeon++;
+      if (retry) {
+        c.pack=()=>({kits:2,kitUses:29,burdenPercent:91});
+        if (mode!=="unverified") m.dungeons.confirmedLink=failed-900000;
+        if (mode==="mismatch") m.dungeons.townUntil[exit.wcid]++;
+        if (mode==="unheld") delete m.dungeons.townUntil[exit.wcid];
+        if (mode==="no-tie") delete m.portalLinks.primary;
+        if (mode==="no-mana") c.magic.mana=49;
+        m.dungeons.fieldSince=failed;
+        m.prospects.recent=[];
+        m.prospects.challengeAfter=c.now+60000;
+        c.routes={at:c.now,hunts:{[other.lb]:{safe:false,via:"East",xp:85000,ms:600000,
+          near:17,end:failed,attempts:3,blockedAt:failed}}};
+      }
     }
-    for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:c.now-i*5000});
-    if (held && mode!=="blocked") {
+    if (!retry) for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:c.now-i*5000});
+    if (held && mode!=="blocked" && mode!=="return") {
       assert.ok(!d.consider(pose,items,[]),mode);
       assert.ok(!m.dungeons.open);
       continue;
     }
     assert.ok(d.consider(pose,items,[]),mode);
     assert.equal(m.dungeons.open.phase,mode==="paid" || held?"linked":"approach",mode);
+    if (retry) assert.ok(m.dungeons.open.outdoor.paid?.blockedAt>0);
     if (mode==="paid" || held) {
       assert.equal(d.order(pose,items,true,[]).kind,"portal-recall");
       assert.equal(events.filter(e=>e.type==="portal-yield" && e.keep).length,1);

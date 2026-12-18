@@ -433,6 +433,15 @@ test("personal hunt rates include failed approaches and preparation, never liste
     {...trip,ready:{...state,level:15}},{...trip,ready:{...state,elixirs:0}},trip,
     {...trip,time:1000}],state,900,1000);
   assert.deepEqual(prior,{658:{attempts:2,ms:607810,xp:40000,near:8,safe:true,via:"Redspire",end:81000}});
+  const blocked={...failure,reason:"blocked",end:307000};
+  const result=(last,before=[trip,trip])=>huntReturns([...before,last],state,900,1000)[658];
+  assert.deepEqual(result(blocked),{attempts:3,ms:1115620,xp:80000,near:16,safe:false,
+    via:"Redspire",end:307000,blockedAt:307000});
+  for(const change of [{partial:true},{via:"Elsewhere"},{entered:23},{deaths:1},{overload:1},
+      {exhausted:1},{closeCall:true},{failedEntry:false},{reason:"link-unconfirmed"}])
+    assert.equal(result({...blocked,...change}).blockedAt,undefined);
+  for(const before of [[trip],[trip,trip,blocked],[trip,failure]])
+    assert.equal(result(blocked,before).blockedAt,undefined);
   for(const last of [failure,{...trip,near:2},{...trip,exhausted:100},{...trip,overload:500},
     {...trip,closeCall:true},{...trip,partial:true},{...trip,deaths:1},{...trip,safeExit:false}])
     assert.equal(huntReturns([trip,last],state,900,1000)[658].safe,false);

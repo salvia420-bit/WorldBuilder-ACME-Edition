@@ -96,6 +96,13 @@ export function huntReturns(trips,state,from,time) {
       row.ms+=t.ms;
       continue;
     }
+    // A blocked approach cost real time. It did not test the dungeon
+    // or a spell that bypasses the walk. Keep just that one distinction
+    // for the controller to verify against the actual gate and link.
+    if (row.safe && row.attempts>=2 && row.near>=8 && t.via && t.via===row.via &&
+        t.reason==="blocked" && t.failedEntry && !t.entered && !t.partial && t.ms>0 &&
+        !t.deaths && !t.exhausted && !t.overload && !t.closeCall) row.blockedAt=t.end;
+    else delete row.blockedAt;
     row.safe=false;
     if (t.partial || !(t.ms>0)) continue;
     row.attempts++;

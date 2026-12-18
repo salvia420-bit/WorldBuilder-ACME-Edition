@@ -418,7 +418,9 @@ export function payingHunts(c,pose,live) {
   let paid;
   for (const [lb,row] of Object.entries(routes.hunts)) {
     const prior=history?.sites?.[lb], mix=prior?.encounters;
-    if (!row.safe || !(row.ms>0 && row.end<=now && row.near>=3 && row.xp>0) ||
+    const bypass=!recovering && row.blockedAt>0 && row.blockedAt===row.end &&
+      history?.confirmedLink>=0 && history.confirmedLink<=now && now-history.confirmedLink<=21600000;
+    if (!(row.safe || bypass) || !(row.ms>0 && row.end<=now && row.near>=3 && row.xp>0) ||
         !prior || prior.until>now || prior.deaths || prior.closeCall || prior.pathMisses ||
         !(mix?.near>=3 && mix.near>=.8*mix.known) || prior.reason==="withdrawal" ||
         !(prior.recallLoss<=.25*stats.vitals[1].max)) continue;
@@ -427,6 +429,7 @@ export function payingHunts(c,pose,live) {
     const tripRate=rate(row.xp,row.ms);
     if (tripRate<=fieldRate || row.near*ms<near*row.ms) continue;
     (paid ??= {})[lb]={via:row.via,tripRate,fieldRate,attempts:row.attempts,
+      ...(bypass && {blockedAt:row.blockedAt}),
       tripMs:row.ms,fieldMs:ms,tripNear:row.near,fieldNear:near,recovering:recovering || undefined};
   }
   return paid;
@@ -540,6 +543,7 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     if (review.paid) {
       const paid=review.paid[plan?.dungeon];
       if (paid?.via!==town.name || plan.nearShare<.8 || plan.samples<8 || plan.exposure?.penalty) continue;
+      if (paid.blockedAt && !(held && until===paid.blockedAt+3600000)) continue;
       plan.paid=paid;
       plan.score+=Math.min(1,(paid.tripRate-paid.fieldRate)/paid.tripRate);
     }
@@ -1182,7 +1186,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     const isolation = peers?.length ? peers.reduce((n,p)=>n+p.single+.5*p.paired,0) /
       peers.reduce((n,p)=>n+p.n,0) : undefined;
     const exposure = isolation == null ? 0 : Math.max(0,.65-isolation);
-    const paid=fit.near>=.8 && !stepUp && paidHunts?.[s.lb] || undefined;
+    const paid=fit.near>=.8 && !stepUp && !paidHunts?.[s.lb]?.blockedAt && paidHunts?.[s.lb] || undefined;
     const score = 1 - Math.abs(s.mean - preferred) / Math.max(5,preferred) + .65 * fit.near - exposure
       - .35 * (threat - s.mean) / level - seconds / 600 + density * .16
       + .10 * Math.min(1,value / 3500) + .32 / Math.sqrt(1 + confidence) + weight * (prior?.value || 0)
