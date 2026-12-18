@@ -338,6 +338,27 @@ test("ordinary exploration favours fresh ground before declaring a loop, includi
   assert.equal(choose()[0],east);
 });
 
+test("a quick diversion remembers the approach only after leaving it and keeps the only safe way back",()=>{
+  const from={...pose,x:84,y:80},x=worldX(from.objCellId,84),y=worldY(from.objCellId,80);
+  const west={...from,x:36,kind:"scout",key:"west",distance:48,score:90};
+  const north={...west,x:84,y:128,key:"north",score:84};
+  const lead={...from,x:140,kind:"hunt",key:"hunt",distance:56};
+  const foe={...from,kind:"creature",wcid:217,x:117};
+  const m={elapsed:200000,roaming:{recent:[]}};
+  const c={memory:m,stats:{level:30},research:{creatureLevels:{217:50}},now:m.elapsed};
+  const choose=(age,metres,extra=[])=>{
+    m.roaming.recent=[{at:m.elapsed-age,xy:[x-metres,y]}];
+    return saferHeading(c,from,[foe,...extra],[lead,west,north])[0];
+  };
+  assert.equal(choose(7000,36).key,"north");
+  assert.equal(choose(5000,24).avoidedPath,true);
+  assert.equal(choose(4999,36).key,"west");
+  assert.equal(choose(7000,23).key,"west");
+  assert.equal(choose(7000,48,[{...foe,x:84,y:119}]).key,"west");
+  m.withdrawing=true;
+  assert.equal(choose(7000,48).key,"west");
+});
+
 test("a local shop visit preserves explored streets without importing an indoor path or earlier escape",()=>{
   for(const mode of ["shop","far","old","death","missing","portal"]) {
     const from={...pose,x:64,y:64}, east={...from,x:112,kind:"scout",score:90,distance:48};

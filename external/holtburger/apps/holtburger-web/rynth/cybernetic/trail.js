@@ -10,9 +10,13 @@ export const distance = (a, b) => Math.hypot(
 export function trailOverlap(recent,now,[x,y],[u,v]) {
   let middle=30,end=36;
   for (const p of recent || []) {
-    if (!(now-p.at>=15000 && now-p.at<=600000)) continue;
+    const age=now-p.at;
+    if (!(age>=5000 && age<=600000)) continue;
     const [a,b]=p.xy;
     if (Math.abs(u-a)>72 || Math.abs(v-b)>72) continue;
+    // A 48 m scout can reverse in seven seconds. During the first
+    // fifteen seconds count only ground we actually left by a tile.
+    if (age<15000 && Math.hypot(x-a,y-b)<24) continue;
     middle=Math.min(middle,Math.hypot((x+u)/2-a,(y+v)/2-b));
     end=Math.min(end,Math.hypot(u-a,v-b));
   }
