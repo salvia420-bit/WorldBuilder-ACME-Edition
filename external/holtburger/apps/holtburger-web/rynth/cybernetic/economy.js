@@ -341,6 +341,13 @@ export function observeMarket(memory, type, e) {
   if (type === "confirmed" && !["shop", "buy", "sell"].includes(e.kind)) return;
   site.blocked = 0;
   if (type === "confirmed") {
+    // Keep a paid elixir stop distinct from a kit purchase. A quote,
+    // another counter or a partial fill cannot complete this order.
+    const visit=memory.saleVisit;
+    if (e.kind==="buy" && e.stamina && e.wcid===2470 && visit?.elixir===e.wcid &&
+        visit.key===e.key && visit.arrivedAt<=e.at && e.at<visit.until &&
+        Number.isInteger(e.amount) && e.amount>0 && e.added===e.amount &&
+        e.spent>0 && e.quoted===e.spent) visit.paidAt=e.at;
     // Only a healing kit purchase proves personal resupply.
     if (e.kind === "buy" && !e.magic && !e.stamina && !e.ration && !e.armor) {
       site.bought = e.at;

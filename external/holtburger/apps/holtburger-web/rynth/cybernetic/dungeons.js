@@ -504,16 +504,27 @@ function connectionPlan(c,landing,review,grounds,town,dungeonOnly=false) {
 // minutes. A real purchase can instead support one onward dungeon leg.
 // Keep the original town blocked. Any new trip changes both clocks.
 function suppliedTown(c,pose,live) {
-  const {memory:m,now,research,stats}=c,history=m.dungeons,visit=m.resupply;
+  const {memory:m,now,research,stats}=c,history=m.dungeons;
+  const refill=m.saleVisit?.elixir===2470 && m.saleVisit.arrivedAt+1200000===history.networkAfter;
+  const visit=refill ? m.saleVisit : m.resupply;
   const at=visit?.arrivedAt, stall=visit?.stall, paid=m.markets?.[visit?.key];
-  if (!(Number.isFinite(at) && at>=0 && at+120000<=now && now<visit.until && visit.until===at+600000 &&
+  if (!(Number.isFinite(at) && at>=0 && at+120000<=now && now<at+600000 &&
       history?.networkAfter===at+1200000 && history.transferAfter===history.networkAfter &&
-      history.after===at+120000 && visit.key && visit.key===stall?.supplierKey && stall.samples>=3 &&
-      paid?.blocked===0 && paid.bought>=at && paid.bought<=now && paid.kitPaid>0 &&
-      paid.kitPaid===paid.quote?.kitCost && paid.quote.at>=at && paid.quote.at<=now &&
-      !(m.noKits?.[stall.wcid]?.at>=paid.quote.at) && stats.level>=10 &&
-      !c.health?.vitae &&
+      history.after===at+120000 && visit.key && paid?.blocked===0 && stats.level>=10 && !c.health?.vitae &&
       c.bot?.host?.RecallToLifestone && clearForRecall(c,pose,live))) return;
+  if (refill) {
+    // A Sanamar elixir trip can also replenish the kits. Use the
+    // actual exit and receipt, even if the five-minute shop walk ended.
+    const stock=c.routeStock?.();
+    if (!(visit.until===at+300000 && visit.paidAt>=at && visit.paidAt<=now &&
+        visit.paidAt<visit.until && stock?.elixirs>=3 && stock.active>=3 &&
+        stock.quest==="free" && c.pack()?.burdenPercent<=100)) return;
+    return research.dungeons.network?.towns.find(t=>t.gate.wcid===visit.town &&
+      history.townUntil?.[visit.town]===at+1800000 && distance(pose,t.landing)<=600);
+  }
+  if (!(visit.until===at+600000 && visit.key===stall?.supplierKey && stall.samples>=3 &&
+      paid.bought>=at && paid.bought<=now && paid.kitPaid>0 && paid.kitPaid===paid.quote?.kitCost &&
+      paid.quote.at>=at && paid.quote.at<=now && !(m.noKits?.[stall.wcid]?.at>=paid.quote.at))) return;
   return research.dungeons.network?.towns.find(t=>history.townUntil?.[t.gate.wcid]===at+1800000 &&
     t.shops?.some(p=>p.supplierKey===visit.key && p.via==="placed" && p.samples>=3) &&
     distance(pose,t.landing)<=600);
@@ -1039,7 +1050,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   const explore=readyToTravel && !(m.prospects?.challengeAfter>c.now);
   const sample=explore && encounterReview(c);
   const paidHunts=(readyToTravel || canDepart && research.dungeons.network && health?.vitae) &&
-    !onward && pack.burdenPercent<=100 && pack.kitUses>=8 &&
+    !group && pack.burdenPercent<=100 && pack.kitUses>=8 &&
     payingHunts(c,pose,live);
   const sparse=explore && !group && !onward && research.dungeons.network && !health?.vitae &&
     pack.burdenPercent<=100 && pack.kitUses>=8 && sparseHunt(c,pose,live);
@@ -1235,7 +1246,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   let transfer,localPeer;
   const nearby=options.some(p=>p.nearShare>=.5 || p.trial);
   if (paidHunts && !nearby)
-    transfer=townChoice(traveller,pose,{paid:paidHunts},admits,live,afterRest,()=>true);
+    transfer=townChoice(traveller,pose,{paid:paidHunts},admits,live,afterRest,()=>true,onward);
   if (!transfer && sparse && !nearby)
     transfer=townChoice(traveller,pose,{sparse},admits,live,afterRest,()=>true);
   if (!transfer && !group && sample?.low && m.prospects?.places && !nearby) {
@@ -2071,7 +2082,7 @@ export function dungeonStudy(c,field) {
           return finish("reassess");
         // townCounters rechecks the actual pack, distance and threats
         // after the transfer releases control. Only the live quote buys.
-        m.saleVisit={key,elixir,arrivedAt:c.now,until:c.now+300000};
+        m.saleVisit={key,elixir,town:run.town,arrivedAt:c.now,until:c.now+300000};
         m.shopAfter=c.now;
         return finish("arrived");
       }

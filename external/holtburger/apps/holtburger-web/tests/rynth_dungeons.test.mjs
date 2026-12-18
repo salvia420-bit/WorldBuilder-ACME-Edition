@@ -12,6 +12,7 @@ import { gateContact, portalRefusal } from "../rynth/cybernetic/access.js";
 import { healthAssessment, readiness, loadAssessment, staminaBreak, vitaeCost } from "../rynth/cybernetic/readiness.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
 import { freshMemory, record } from "../rynth/cybernetic/memory.js";
+import { observeMarket } from "../rynth/cybernetic/economy.js";
 import { approachDoor, senseDoors, examineDoor, passageBearing, crossedDoor, retryStep, doorGraph,
   frameDoor, frameExit, passageEdge, rememberPassage, atThreshold, vendorFromDoor, portalFromDoor } from "../rynth/cybernetic/doors.js";
 import { goals, route, hallBypass, stranded } from "../rynth/cybernetic/planner.js";
@@ -3005,6 +3006,47 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     const selected=events.find(e=>e.type==="field-transit-plan");
     assert.equal(selected?.dungeon,mode==="weak"?other.lb:undefined,mode);
     if (selected) assert.equal(selected.replacedSighting.weakArea,true);
+  }
+  // The elixir healer need not be a known kit counter. Use payment
+  // at this exact stop and require the supplies to remain in the pack.
+  for (const mode of ["paid","ready","quote","late","refused","partial","wrong","door","old","missing",
+      "stock","skill","busy","heavy","weak","changed","threat","other","early","same"]) {
+    const {c,m,d,events,other}=make(true),hs=m.dungeons;
+    const at=c.now-(mode==="old"?600000:mode==="early"?119999:390000);
+    const key="shop:30039:853082417";
+    c.bot.combat.underAttack=()=>false;
+    c.research.dungeons.network.towns.push({gate:{...hall,wcid:412},name:"West",landing:pose,grounds:[]});
+    hs.after=at+120000;
+    hs.transferAfter=hs.networkAfter=at+1200000;
+    hs.townUntil={412:at+1800000};
+    if (mode==="door") hs.townUntil[411]=c.now+60000;
+    if (mode==="changed") hs.networkAfter++;
+    m.saleVisit={key,elixir:2470,town:mode==="other"?413:mode==="same"?411:412,
+      arrivedAt:at,until:at+300000};
+    m.markets={[key]:{blocked:0}};
+    observeMarket(m,mode==="quote"?"shop-quote":"confirmed",{
+      at:at+(mode==="late"?301000:50000),key:mode==="wrong"?"shop:30039:25":key,kind:"buy",
+      wcid:2470,stamina:true,amount:4,spent:810,quoted:mode==="refused"?814:810,added:mode==="partial"?2:4});
+    assert.equal(m.markets[key].kitPaid,undefined);
+    c.routeStock=()=>({active:mode==="skill"?1:4,elixirs:mode==="stock"?2:11,quest:mode==="busy"?"assigned":"free"});
+    c.pack=()=>({kits:12,kitUses:172,burdenPercent:mode==="heavy"?101:93});
+    if (mode==="missing") delete m.saleVisit.town;
+    if (mode==="weak") other.population[0].n=other.n=6;
+    if (mode==="paid") {
+      hs.fieldSince=at;
+      hs.sites[other.lb]={entries:2,encounters:{near:8,known:8},recallLoss:0};
+      c.routes={at:c.now,hunts:{[other.lb]:{safe:true,via:"East",xp:72000,ms:507810,near:12,
+        end:at-60000,attempts:2}}};
+      m.prospects.recent=[];
+    }
+    d.consider(pose,[],mode==="threat"?[{...pose,kind:"creature",wcid:99}]:[]);
+    const trip=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(trip?.dungeon,["ready","paid"].includes(mode)?other.lb:undefined,mode);
+    if (trip) {
+      assert.equal(trip.afterSupply,"West");
+      assert.equal(trip.viaTown,"East");
+      assert.equal(!!trip.paid,mode==="paid");
+    }
   }
   // A completed supply trip can unlock one different, peer-rich
   // dungeon. Replay the 139/156 sheet and the exact 95% threshold.
