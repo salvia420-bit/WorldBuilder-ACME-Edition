@@ -12,7 +12,7 @@ import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, res
   equipmentRoom, keepLight, meleeBuild, recentTrade, roomForKit, shopOrder, stockRoom, surplus, tradeRoom } from "./economy.js";
 import { transactions } from "./actions.js";
 import { brokerContact, brokerGoal, dueBonus, observeBroker, trackerOrder, trackerUse } from "./broker.js";
-import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, trophyLoot } from "./trophies.js";
+import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, trophyLoot, trophySlots } from "./trophies.js";
 import { trace } from "./trail.js";
 import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
@@ -481,6 +481,7 @@ export function drive(c) {
       bot.loot.reserveSlots=!c.magic.focus && m.auraAt==null ? 8:5;
     bot.loot.trophy=study && trophyLoot(c,pose,items) || null;
     if (bot.loot.trophy) bot.loot.reserveSlots=2;
+    c.trophySlots=study && m.quests.earlyExit && (c.kitUses>=6 || m.trophies) ? trophySlots(c,items) : 0;
     const dt = c.now - lastLook;
     lastLook = c.now;
     // Back off before the run-speed modifier reaches zero at 200%.
@@ -517,9 +518,10 @@ export function drive(c) {
       }
     }
     lastLoot = m.metrics.loot;
-    const bottles=light && study && m.dungeons?.open?.phase==="inside" && elixirRoom(c,items);
+    const limited=light || c.trophySlots>0 && h.TryGetPackRoomCached?.()?.freeItemSlots<=c.trophySlots;
+    const bottles=limited && study && m.dungeons?.open?.phase==="inside" && elixirRoom(c,items);
     const proof=trip && c.expedition.camp && m.trip.phase==="hunt";
-    bot.loot.deferNewCorpses = hold || c.urgentHeal || light && !proof && !bot.loot.trophy && !bottles && !(study && armorRoom(c)) ||
+    bot.loot.deferNewCorpses = hold || c.urgentHeal || limited && !proof && !bot.loot.trophy && !bottles && !(study && armorRoom(c)) ||
       withdrawing || conserving || !!study?.travelling || !!dungeon?.travelling ||
       !!m.roaming?.departing || m.deferLootUntil > c.now || (m.pending?.kind === "unwear") ||
       !!m.headChange || m.pending?.kind === "removeHead" ||

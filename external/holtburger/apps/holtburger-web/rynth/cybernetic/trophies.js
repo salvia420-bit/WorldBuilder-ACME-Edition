@@ -32,18 +32,37 @@ function retry(c,site,prior,pack) {
     prior.recallLoss<=.2*hp.max && c.bot?.host?.RecallToLifestone && !(c.memory.cooldown.recall>c.now);
 }
 
+function available(c,t) {
+  const level=c.stats?.level;
+  return level>=10 && t.level>=.7*level && t.level<=1.15*level &&
+    !(c.memory.trophies?.[t.wcid]?.until>c.now) && t.points?.length &&
+    c.research.dungeons?.network?.towns.some(p=>p.name===t.town && p.gate.wcid===t.gate);
+}
+
+// Budget a single eligible pickup and its reward before ordinary loot
+// fills the pack. After pickup, keep only the spaces needed at hand-in.
+export function trophySlots(c,items) {
+  let slots=0;
+  for (const t of c.research?.trophies || []) {
+    const row=c.memory.trophies?.[t.wcid];
+    if (row && !row.paid && items.some(i=>i.guid===row.item && matches(i,t)))
+      return t.rewards;
+    if (available(c,t) && !items.some(i=>i.wcid===t.wcid))
+      slots=Math.max(slots,t.rewards+1);
+  }
+  return slots;
+}
+
 export function trophyFor(c,site,items) {
-  const {stats,memory:m,now}=c, hp=stats.vitals[1];
+  const {stats,memory:m}=c, hp=stats.vitals[1];
   if (!c.research?.trophies?.length || !(stats.level>=10 && hp?.current>=.9*hp.max) ||
       c.health?.vitae || m.burdenHold) return;
   const pack=c.pack(), prior=m.dungeons?.sites?.[site.lb];
   if (prior?.deaths && !retry(c,site,prior,pack)) return;
-  return c.research.trophies.find(t=>t.lb===site.lb && t.level>=.7*stats.level &&
-    t.level<=1.15*stats.level && site.population.some(p=>p.wcid===t.source && p.level===t.level) &&
-    !(m.trophies?.[t.wcid]?.until>now) && !items.some(i=>i.wcid===t.wcid) &&
+  return c.research.trophies.find(t=>t.lb===site.lb && available(c,t) &&
+    site.population.some(p=>p.wcid===t.source && p.level===t.level) && !items.some(i=>i.wcid===t.wcid) &&
     pack?.kitUses>=5 && pack.burdenPercent<150 && pack.mainFree>=2 &&
-    pack.free>=Math.max(3,t.rewards+1) && t.points?.length &&
-    c.research.dungeons.network?.towns.some(p=>p.name===t.town && p.gate.wcid===t.gate));
+    pack.free>=Math.max(3,t.rewards+1));
 }
 
 function pursuit(c,pose) {

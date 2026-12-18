@@ -38,6 +38,23 @@ function setup() {
   return {c,h,m,hp,st,str,room,vendor,items,events,used,order};
 }
 
+test("recheck pincer capacity during a corpse pickup without blocking a needed elixir",()=>{
+  const {c,h,room}=setup();
+  c.trophySlots=5;
+  h.TryGetBurden=()=>82;
+  h.TryGetObjectWcid=id=>id===91?2470:378;
+  h.TryGetObjectName=id=>id===91?"Stamina Elixir":"Stamina Potion";
+  h.TryGetPackRoomCached=()=>room;
+  h.TryGetObjectIntProperty=(g,k)=>({1:128,12:1,5:75})[k];
+  room.freeItemSlots=6;
+  assert.equal(lootFits(c,90),true);
+  room.freeItemSlots--;
+  assert.equal(lootFits(c,90),false);
+  assert.equal(lootFits(c,91),true);
+  c.trophySlots=0;
+  assert.equal(lootFits(c,90),true);
+});
+
 test("a stack of exact stamina elixirs may use supply capacity even at the ordinary loot ceiling",()=>{
   const {c,h,m,items,room}=setup();
   m.limitLoot=true;

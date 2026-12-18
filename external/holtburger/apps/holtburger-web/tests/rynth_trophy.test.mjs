@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { freshMemory } from "../rynth/cybernetic/memory.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
 import { canDeliver, delivery, expectedNote, focusNote, recordTrophy, trophyChoices, trophyFor, trophyGoal,
-  observeTrophyKill, trophyLoot } from "../rynth/cybernetic/trophies.js";
+  observeTrophyKill, trophyLoot, trophySlots } from "../rynth/cybernetic/trophies.js";
 import { trophyTown } from "../rynth/cybernetic/dungeons.js";
 import { movingErrand } from "../rynth/cybernetic/resupply.js";
 import { roomPressure } from "../rynth/cybernetic/rooms.js";
@@ -47,6 +47,30 @@ function pickup() {
   pack.free--;
   return {...l,goal:trophyGoal(c,landing,items)};
 }
+
+test("ordinary loot leaves space for one reachable pincer and its four hand-in items",()=>{
+  const {c,m,town}=lab();
+  delete m.dungeons.open;
+  assert.equal(trophySlots(c,[]),5);
+  assert.equal(trophySlots(c,items),0);
+  c.stats.level=45;
+  assert.equal(trophySlots(c,[]),0);
+  c.stats.level=30;
+  town.gate.wcid++;
+  assert.equal(trophySlots(c,[]),0);
+  town.gate.wcid--;
+  c.research.trophies.push({...source,wcid:10845});
+  assert.equal(trophySlots(c,[]),5);
+  m.trophies={10844:{until:c.now+1},10845:{until:c.now+1}};
+  assert.equal(trophySlots(c,[]),0);
+  c.now++;
+  assert.equal(trophySlots(c,[]),5);
+  const trip=pickup();
+  assert.equal(trophySlots(trip.c,items),4);
+  assert.equal(trophySlots(trip.c,[]),0);
+  trip.m.trophies[10844].paid=trip.c.now;
+  assert.equal(trophySlots(trip.c,items),0);
+});
 
 test("trophies need an eligible source, live capacity and a level-appropriate visit",()=>{
   const {c,pack,m}=lab();

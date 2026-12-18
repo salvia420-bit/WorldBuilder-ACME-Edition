@@ -541,7 +541,11 @@ function homeBuyer(c,items,low) {
   if (!calm && !healedShopper(c)) return;
   const burden=host.TryGetBurden(), empty=needsElixirStop(c,items);
   const dry=recent?.length && now>=600000 && !recent.some(p=>p.at>now-600000);
-  if (!(burden>0 && burden<150 && (empty || burden>=90 && dry))) return;
+  // A light but full pack can disqualify a pincer trip. Leave a poor
+  // hunt only when a proven counter will take several current offers.
+  const tight=c.trophySlots>0 && host.TryGetPackRoomCached?.()?.freeItemSlots<c.trophySlots &&
+    (dry || encounterReview(c)?.low);
+  if (!(burden>0 && burden<150 && (empty || burden>=90 && dry || tight))) return;
   const healer=empty && homeElixir(c,m.returnPoint,items,host.TryGetPackRoomCached?.());
   if (healer) return healer;
   if (m.roaming?.departing || !calm || low || !r.townBuyers?.length) return;

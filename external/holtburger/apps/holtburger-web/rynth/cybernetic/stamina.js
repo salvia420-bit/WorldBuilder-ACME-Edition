@@ -118,7 +118,7 @@ export function lootFits(c,item) {
     return name===elixir.name && prop(1)===elixir.type &&
       !(weight>n*elixir.weight) && elixirRoom(c,h.TryGetPlayerInventory?.(),n);
   }
-  if (m.limitLoot) return false;
+  if (m.limitLoot || c.trophySlots>0 && h.TryGetPackRoomCached?.()?.freeItemSlots<=c.trophySlots) return false;
   // Loot and town purchases share the same target. A free thirteenth
   // kit still takes a slot and competes with the next elixir refill.
   if (wcid && healingKit({wcid,name:h.TryGetObjectName?.(item)}) &&
