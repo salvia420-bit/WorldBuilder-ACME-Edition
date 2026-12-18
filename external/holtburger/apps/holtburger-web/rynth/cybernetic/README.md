@@ -821,16 +821,33 @@ restore the weapon. Only a new verified effect earns a cast receipt.
 The web host and buff loop share the first observation time for each
 spell and layer until the session changes.
 
-Item skill 135 is the current working floor for Lifestone Tie, Lifestone
-Recall and portal recalls. The primary and secondary portal ties require
-185. Check the book, live spell record, mana and component reserve before
-considering any of them. Physical binding, a portal crossing and a magical
-link are separate records. Repeating a destination requires an eligible
+RynthSuite defaults to tiers III and IV at Item skill 135 and 185. With
+Mana Conversion at 50 or above, a supplied caster who has already confirmed
+an aura can try a quiet preparation at 120 or 170. ACE gives a spell at
+Power + 20 about an 80% chance. The stream shows each family's highest
+observed effect in Blood Drinker, Defender, Heart Seeker and Swift Killer
+order. A lower enchantment can coexist while the stronger one is active.
+
+Lifestone Tie, Lifestone Recall and all three portal recalls have Power 100.
+Primary and secondary portal ties have Power 150. All seven travel spells
+require 50 available mana, a Copper Scarab and three Prismatic Tapers with
+the focus. Mana Conversion can reduce the actual debit. A sheltered first
+life stone test can start at 115 with enough components for three casts
+and an ordinary return available. Emergency and dungeon escapes keep the
+default threshold. Check the book, live spell record, mana and component
+reserve before considering any of them.
+
+Portal Recall (2645) uses the last verified recallable portal without a
+tie. A NoRecall crossing preserves that destination. Using another portal
+with unknown eligibility clears the prediction until a new landing has
+been verified. Primary and secondary ties belong to the character and
+survive those crossings. Repeating a destination requires an eligible
 assessed gate, a confirmed landing and a productive, safe personal hunt.
 NoTie, level restrictions, uncertain destinations and failed returns can
 disqualify a candidate. Inspect `magic-link`, `magic-recall` and
 `magic-fallback`. A rejected spell can fall back to ordinary lifestone
-recall after control returns.
+recall after control returns. Compare the first recorded mana drop with
+the pre-cast value. Regeneration between samples can reduce this delta.
 
 ### Optional Jev monitor
 

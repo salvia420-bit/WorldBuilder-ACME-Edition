@@ -489,6 +489,23 @@ test("weapon aura selection needs mana, components, a live registry and a usable
   assert.equal(choose(),undefined);
 });
 
+test("weapon tiers come from the registry with one entry per family even during a wand swap",()=>{
+  const {c,m,row,items,sheet,registry}=ready();
+  c.life={conversion:{training:2,current:62}};
+  row.current=120;
+  sheet();
+  registry.push({family:154,spellId:1612,remainingS:60},{family:154,spellId:1613,remainingS:1500},
+    {family:156,spellId:1602,remainingS:Infinity,permanent:true},
+    {family:152,spellId:1589,remainingS:0},{family:152,spellId:975312,remainingS:30});
+  const show=()=>weaponReadiness(c,items);
+  assert.deepEqual(show().auraTiers,[3,3,-1,0]);
+  assert.equal(show().active,3);
+  m.magicSwap=[items[0]];
+  assert.deepEqual(show().auraTiers,[3,0,-1,0]);
+  assert.equal(show().itemSkill,120);
+  assert.equal(show().manaConversion,62);
+});
+
 test("a lower spell can preserve two travel casts until the link is confirmed",()=>{
   const {c,m,row,items,sheet,host}=ready();
   host.TryGetKnownSpells=()=>[35,1612,1613,1635,2644];

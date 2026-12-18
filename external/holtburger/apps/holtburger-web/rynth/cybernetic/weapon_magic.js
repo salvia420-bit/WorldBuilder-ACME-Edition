@@ -42,12 +42,28 @@ export function weaponReadiness(c,items) {
   const s=c.magic;
   if (!s) return;
   const registry=c.bot.host.TryGetSelfEnchantments?.();
+  // Multiple tiers can coexist until the lower one expires. Report
+  // only the highest observed effect per family. A temporary wand
+  // cantrip disappears when the weapon goes back on.
+  const auraTiers=Array.isArray(registry) ? s.auras.map(a=>{
+    const spells=c.research.itemMagic.auras.find(p=>p.category===a.category)?.spells;
+    let tier=0;
+    for (const e of registry) {
+      if (e.family!==a.category || !(e.remainingS>0) || e.permanent && c.memory.magicSwap) continue;
+      const observed=spells?.find(p=>p.id===e.spellId)?.tier;
+      tier=observed ? Math.max(observed,tier) : tier || -1;
+    }
+    return tier;
+  }) : undefined;
   const ready=s.auras.filter(a=>s.caster && castable(c,items,a,
     c.research.itemMagic.auras.find(e=>e.category===a.category)));
-  return {tier:s.tier, conversion:c.life?.conversion?.training, focus:s.focus, tapers:s.tapers, lead:s.lead,
-    iron:s.iron,copper:s.copper,learned:s.auras.filter(a=>a.book.length).length, withinSkill:s.auras.filter(a=>a.spell).length,
-    usable:ready.length, active:Array.isArray(registry) ? s.auras.filter(a=>
-      registry.some(e=>e.family===a.category && e.remainingS>0)).length : undefined};
+  const cap=preparationTier(c);
+  return {tier:s.tier,itemSkill:s.current,manaConversion:c.life?.conversion?.current,
+    conversion:c.life?.conversion?.training, focus:s.focus, tapers:s.tapers, lead:s.lead,
+    iron:s.iron,copper:s.copper,learned:s.auras.filter(a=>a.book.length).length,
+    withinSkill:s.auras.filter(a=>a.spell || c.research.itemMagic.auras.find(p=>p.category===a.category)
+      ?.spells.some(p=>p.tier<=cap && a.book.includes(p.id))).length,
+    usable:ready.length,active:auraTiers?.filter(Boolean).length,auraTiers};
 }
 
 export function missingAura(c,items,registry) {

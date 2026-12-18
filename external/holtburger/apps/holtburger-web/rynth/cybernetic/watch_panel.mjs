@@ -143,8 +143,16 @@ export function watchPanel() {
     for(const i of [0,5,10,15,20])text(i*step||1,755+i*21,1055,14,muted,600,"center");
     label("WEAPON AURAS",1228,985);
     text(fmt(s.auras)+" / 4",1473,985,18,ice,700,"right");
-    for(let i=0;i<4;i++) fill(1228+62*i,1009,56,10,i<s.auras?ice:line);
-    text("Item Magic   ·   Tier "+fmt(s.tier),1228,1047,18,white);
+    for(let i=0;i<4;i++) {
+      const tier=s.auraTiers?.[i];
+      if (tier==null) fill(1228+62*i,1009,56,10,i<s.auras?ice:line);
+      else {
+        fill(1228+62*i,1001,56,24,tier>0?ice:line);
+        text(["BD","DEF","HS","SK"][i]+" "+(tier<0?"?":tier||"–"),1256+62*i,1013,15,
+          tier>0?ink:white,700,"center",52);
+      }
+    }
+    text("Item "+fmt(s.itemSkill)+"   ·   Mana Conv "+fmt(s.manaConversion),1228,1047,17,white,600,"left",244);
     label("TRAIL  /  3 MIN",1525,985);
     const deg=(v,a,b)=>Math.abs(v).toFixed(1)+(v>=0?a:b);
     text(s.pos?deg(s.pos.ns,"N","S")+"  "+deg(s.pos.ew,"E","W"):s.indoor?"Indoors":"–",1525,1021,19,white);

@@ -4624,7 +4624,8 @@ test("dashboard carries forward only this pilot's verified combat, XP and recent
   const events = [2,3,1].map(wcid=>({ type:"combat-yield", at:1501000, wcid, level:26,
     name:"Private", creatureLevel:wcid===3 ? 4:27, gain:20 }));
   events.push({ type:"xp", gain:60, at:1501000 },{ type:"chat", text:"Private" });
-  const data = stats({ memory, events, pose, hp:49, action:"Private", stock:{ active:2 } });
+  const data = stats({ memory, events, pose, hp:49, action:"Private",
+    stock:{active:2,itemSkill:128,manaConversion:53,auraTiers:[3,2,0,0]} });
   assert.deepEqual([data.near,data.matched,data.unknown,data.deathsRecent],[1,2,2,1]);
   assert.deepEqual(data.distribution,[30,4]);
   assert.deepEqual(data.bars.slice(-2),[450,60]);
@@ -4633,6 +4634,8 @@ test("dashboard carries forward only this pilot's verified combat, XP and recent
   assert.equal(data.dungeon,null);
   assert.equal(data.above,0);
   assert.equal(data.auras,2);
+  assert.deepEqual(data.auraTiers,[3,2,0,0]);
+  assert.deepEqual([data.itemSkill,data.manaConversion],[128,53]);
   assert.deepEqual(data.vitals.map(row=>row[1]),[45,49]);
   assert.equal(data.trail.length,2);
   assert.ok(!JSON.stringify(data).includes("Private"));
@@ -4640,9 +4643,10 @@ test("dashboard carries forward only this pilot's verified combat, XP and recent
   db.exec("INSERT INTO entity VALUES (4,'creature','Tusker Liberator',60)");
   memory.dungeons={open:{lb:0x1516,name:"Private",entry:memory.elapsed,trial:{tier:60}}};
   memory.assignment={count:15,progress:14,target:"Private"};
-  const inside=stats({memory,pose:{ ...pose,objCellId:0x15160100 },events:[
+  const inside=stats({memory,stock:{auraTiers:["Private",3,4,5]},pose:{ ...pose,objCellId:0x15160100 },events:[
     {type:"combat-yield",wcid:4,at:memory.elapsed,level:34,gain:17500,creatureLevel:60}]});
   assert.equal(inside.dungeon,"Tusker Habitat");
+  assert.equal(inside.auraTiers,null);
   assert.equal(inside.target,60);
   assert.deepEqual(inside.progress,[14,15]);
   assert.equal(inside.above,1);

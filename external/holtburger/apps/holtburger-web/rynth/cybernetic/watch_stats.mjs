@@ -78,6 +78,9 @@ export function watchStats(db,world) {
       kits:number(pack?.kits),uses:number(pack?.kitUses),free:number(pack?.free),coins:number(pack?.pyreals),
       elixirs:number(stock?.elixirs),potions:number(stock?.potions),tapers:number(stock?.tapers),
       auras:number(stock?.active),tier:number(stock?.tier),kills:number(m.metrics?.kills),
+      itemSkill:number(stock?.itemSkill),manaConversion:number(stock?.manaConversion),
+      auraTiers:Array.isArray(stock?.auraTiers) && stock.auraTiers.length===4 &&
+        stock.auraTiers.every(n=>Number.isInteger(n) && n>=-1 && n<=8) ? stock.auraTiers.slice() : null,
       danger:!!context?.underAttack,creatures:number(context?.creatures),peers:number(context?.peers),
       target:number(visiting ? run.trial?.tier : current?.target),remaining:number(current?.remaining),
       action:context?.withdrawing || run?.phase==="return" ? "Retreat" : context?.resting ? "Resting" :
