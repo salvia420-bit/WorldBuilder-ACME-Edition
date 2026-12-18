@@ -98,6 +98,11 @@ export function huntReturns(trips,state,from,time) {
     if (!/^dungeon:\d+$/.test(t.route) || !(t.time>=from && t.time<time) ||
         !comparable(t.ready,state)) continue;
     const key=Number(t.route.slice(8)), row=hunts[key] ??= {attempts:0,ms:0,xp:0,near:0};
+    if (t.reason==="recall-cancelled" && !t.partial && t.ms>0 && !t.failedEntry &&
+        !t.deaths && !t.exhausted && !t.overload && !t.closeCall) {
+      row.ms+=t.ms;
+      continue;
+    }
     row.safe=false;
     if (t.partial || !(t.ms>0)) continue;
     row.attempts++;

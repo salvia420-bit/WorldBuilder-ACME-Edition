@@ -13,6 +13,7 @@ import { observeMarket } from "./economy.js";
 import { replayFatigue, replayLoad, bottleChecks } from "./stamina.js";
 import { streetCrossing } from "./doors.js";
 import { indoorReceipt, withdrawalSample } from "./dungeons.js";
+import { travelSpells } from "./item_magic.js";
 import { provenReturn } from "./trophies.js";
 
 export function campaignFolder(root, id) {
@@ -73,10 +74,23 @@ export function lossesSinceHealth(db) {
 // post-recall shopping pause. When the journal shows the whole stop
 // inside that pause without even one route choice, keep the normal
 // network backoff but don't mark that particular gate inaccessible.
-export function replayIdleHall(state,rows) {
-  let home,entered,stopped,plan;
+export function replayIdleHall(state,rows,cooldown) {
+  let home,entered,stopped,plan,preparing;
   for (const {type,data} of rows) {
     const e=JSON.parse(data);
+    // Older pilots closed the whole network when the wand swap
+    // stopped before casting. Require the matching cancellation and
+    // exact original timers so later refusals and trips take precedence.
+    if (type==="magic-cancel" && preparing && e.at>=preparing.at && e.at-preparing.at<=5500 &&
+        e.at-e.duration>=preparing.start && e.at-e.duration<=preparing.at &&
+        e.spell===travelSpells[preparing.slot+"Recall"]?.[0] && e.spell>0) {
+      const {at,wcid}=preparing,key="portal-recall:"+wcid;
+      if (state.townUntil?.[wcid]===at+3600000 && state.transferAfter===at+600000 &&
+          state.networkAfter===at+900000 && cooldown?.[key]===at+600000)
+        state.transferAfter=state.networkAfter=state.townUntil[wcid]=cooldown[key]=e.at+120000;
+    }
+    preparing=undefined;
+    if (type==="magic-cancel") continue;
     if (type==="session" || type==="death") plan=undefined;
     if (type==="field-transit-plan") plan=e;
     if (type==="field-transit-phase") {
@@ -87,6 +101,9 @@ export function replayIdleHall(state,rows) {
                e.at-entered.at>=55000 && e.at-home.at<120000) stopped=e;
       else home=entered=stopped=undefined;
     } else if (type==="field-transit-result") {
+      if (plan?.slot && e.reason==="link-unconfirmed" && !e.reached &&
+          plan.exit===e.wcid && e.wcid===plan.wcid && e.viaTown===plan.viaTown &&
+          plan.lb===e.lb && e.at>=plan.at && e.at-plan.at<=12000) preparing={...e,start:plan.at,slot:plan.slot};
       // On older clients the hall position could beat the arrival
       // event. The result still names the entrance in that case.
       if (plan?.exit && e.wcid===plan.wcid && plan.exit!==e.wcid && plan.lb===e.lb &&
@@ -216,8 +233,8 @@ export class Store {
         restoreDungeonBuilds(this.db,this.memory.dungeons.sites);
         if (this.memory.dungeons.townUntil)
           replayIdleHall(this.memory.dungeons,this.db.prepare(`SELECT type,data FROM events WHERE
-            type IN ('decision','session','death','field-transit-plan','field-transit-phase','field-transit-result')
-            ORDER BY seq DESC LIMIT 256`).all().reverse());
+            type IN ('decision','session','death','field-transit-plan','field-transit-phase','field-transit-result','magic-cancel')
+            ORDER BY seq DESC LIMIT 256`).all().reverse(),this.memory.cooldown);
         this.memory.dungeons.landings ??= replayLandings(this.db.prepare(`SELECT type,data FROM events
           WHERE type IN ('arrival','dungeon-phase','death','session','run','dungeon-result') ORDER BY seq`).iterate());
         if (!this.memory.returnPoint) {

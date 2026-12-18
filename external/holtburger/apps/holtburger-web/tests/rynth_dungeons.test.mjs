@@ -1246,6 +1246,25 @@ test("a failed entrance cannot give an unvisited town exit an extra 45 minute de
   }
 });
 
+test("only the matching abandoned portal preparation releases a legacy transit delay",()=>{
+  const row=(type,e)=>({type,data:JSON.stringify(e)});
+  for (const mode of ["cancel","spell","duration","sent","death","exit","timer","key"]) {
+    const state={networkAfter:900000+5000,transferAfter:605000,townUntil:{42836:3605000,9:4000000}};
+    const key="portal-recall:42836", cooldown={[key]:mode==="key"?604999:605000};
+    const plan={wcid:42836,viaTown:"Redspire",lb:7,slot:"last",exit:mode==="exit"?9:42836,at:3000};
+    const rows=[row("field-transit-plan",plan),row("field-transit-result",
+      {wcid:42836,viaTown:"Redspire",lb:7,at:5000,reason:"link-unconfirmed",reached:false})];
+    if (mode==="death") rows.push(row("death",{}));
+    if (mode!=="sent") rows.push(row("magic-cancel",{at:5500,spell:mode==="spell"?1635:2645,
+      duration:mode==="duration"?4000:1100}));
+    if (mode==="timer") state.transferAfter++;
+    replayIdleHall(state,rows,cooldown);
+    assert.equal(state.townUntil[42836],mode==="cancel"?125500:3605000,mode);
+    assert.equal(state.townUntil[9],4000000);
+    if (mode==="cancel") assert.deepEqual([cooldown[key],state.transferAfter,state.networkAfter],[125500,125500,125500]);
+  }
+});
+
 test("a busy hall takes the clear aisle, retaining a sole passage and one measured reroute",()=>{
   const a=lobby.objCellId,b=a+1,f=a+2,d=a+3;
   const cell=(x,y,...neighbors)=>({pos:{x,y,z:8},neighbors});
@@ -2506,7 +2525,19 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     const expected=["cheaper","recall","empty"].includes(mode);
     assert.equal(trip?.dungeon,expected?other.lb:undefined,mode);
     assert.equal(field.reason,expected?"upgrade":undefined,mode);
-    if (expected && mode!=="cheaper") assert.equal(study.order(pose,[],true,[]).spell,2645);
+    if (expected && mode!=="cheaper") {
+      const request=study.order(pose,[],true,[]);
+      assert.equal(request.spell,2645);
+      if (mode==="recall") study.sent(request);
+      m.elapsed+=2000;
+      study.observe(pose,[],[{...pose,kind:"creature",wcid:5}]);
+      assert.equal(m.dungeons.open,undefined);
+      const end=events.findLast(e=>e.type==="field-transit-result");
+      assert.equal(end.reason,mode==="empty"?"recall-cancelled":"link-unconfirmed");
+      assert.equal(m.cooldown[request.key]-c.now,mode==="empty"?120000:600000);
+      assert.equal(m.dungeons.townUntil?.[411],mode==="empty"?undefined:c.now+3600000);
+      assert.equal(m.portalLinks.last.wcid,411);
+    }
   }
   for (const mode of ["paid","fresh","fast","busy","nearby","group","uncertain","stale","blocked",
       "injury","changed","death","fewer","burden","door","rest"]) {

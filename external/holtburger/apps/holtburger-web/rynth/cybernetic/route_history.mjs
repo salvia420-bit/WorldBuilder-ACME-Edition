@@ -270,6 +270,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       if (e.creature || e.dungeon) {
         plan(key,e,e.viaTown);
         trip.connecting=true;
+        if (e.slot && e.exit && e.exit===e.wcid) trip.preparingRecall=true;
       } else {
         if (trip?.route) finish("return");
         const t=current();
@@ -295,6 +296,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       } else if (phase==="shop" && e.kind!=="leave") phase=undefined;
       if (e.kind==="portal" && trip?.route) trip.gate=e.key;
     }
+    if (type==="issue" && e.kind==="portal-recall" && trip) delete trip.preparingRecall;
     if (type==="aura-plan") casting=true;
     if (type==="aura-result" || type==="aura-restore") casting=false;
     if (preparation.has(type) || type==="fatigue" || type==="journey-rest") resting=true;
@@ -364,7 +366,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     if (type==="dungeon-result" && trip?.route==="dungeon:"+e.lb) {
       const safeExit=!!(e.entered && e.returnMs>0 && e.landingHp>0);
       Object.assign(trip,{entered:e.entered ? trip.entered ?? at-(e.indoorMs || 0)-(e.returnMs || 0) : undefined,
-        safeExit,failedEntry:!e.entered,loss:e.recallLoss,crowd:e.crowd,crowdSource:e.crowdSource,
+        safeExit,failedEntry:!e.entered && e.reason!=="recall-cancelled",loss:e.recallLoss,crowd:e.crowd,crowdSource:e.crowdSource,
         minHp:e.minHp,arrivalHp:e.landingHp,closeCall:e.closeCall});
       // The controller holds the next departure through critical recovery.
       // Charge this interval once, to the visit that caused it.
@@ -386,7 +388,11 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
       finish(recovery.reason,{recoveryMs:e.elapsedMs});
     }
     if (type==="field-transit-result") {
-      if (!e.reached) finish(e.reason,{failedEntry:true});
+      // Earlier builds recorded a lost preparation as a failed
+      // portal. Issued spells retain their actual outcome.
+      if (!e.reached && (e.reason==="recall-cancelled" ||
+          e.reason==="link-unconfirmed" && trip?.preparingRecall)) finish("recall-cancelled");
+      else if (!e.reached) finish(e.reason,{failedEntry:true});
       else phase=trip?.preparing ? "shop" : "travel";
     }
     if (type==="journey-result" && trip?.route==="field:"+e.key) {

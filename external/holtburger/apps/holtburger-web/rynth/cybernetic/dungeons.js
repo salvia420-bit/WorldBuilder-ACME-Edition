@@ -1279,6 +1279,20 @@ export function dungeonStudy(c,field) {
       return;
     }
     const duration = c.now - run.start;
+    if (reason==="recall-cancelled") {
+      // A contact while equipping the wand says nothing about the
+      // portal or its destination. Charge the time, retry after the
+      // normal spell preparation delay, and leave admission intact.
+      m.cooldown[run.direct.key]=c.now+120000;
+      state.after=Math.max(state.after || 0,c.now+120000);
+      emit(run.outdoor ? "field-transit-result" : "dungeon-result",
+        {lb:run.lb,name:run.name,wcid:run.gate.wcid,reason,duration,
+          viaTown:run.outdoor?.viaTown,dungeon:run.outdoor?.dungeon,
+          reached:false,entered:false,xp:m.lastXp-run.xp});
+      delete state.open;
+      run=site=probe=undefined;
+      return;
+    }
     if (run.outdoor) {
       const reached = reason === "arrived";
       state.transferAfter = c.now + (reached ? 1200000 : 600000);
@@ -1798,9 +1812,11 @@ export function dungeonStudy(c,field) {
       if (run.signal && !landed && !expected && c.now-arrivalAt<3000) return;
     }
     if (run.phase==="linked") {
-      if (!run.castAt && duration<=12000 && clearForRecall(c,pose,live) &&
-          portalRecall(c,pose,run.gate,live)) return;
-      if (!run.castAt || !landed || !sameLanding(pose,run.direct.landing) ||
+      if (!run.castAt) {
+        if (duration<=12000 && clearForRecall(c,pose,live) && portalRecall(c,pose,run.gate,live)) return;
+        return finish("recall-cancelled");
+      }
+      if (!landed || !sameLanding(pose,run.direct.landing) ||
           state.confirmedLink!==run.castAt) {
         m.cooldown[run.direct.key]=c.now+600000;
         return leave("link-unconfirmed",pose);

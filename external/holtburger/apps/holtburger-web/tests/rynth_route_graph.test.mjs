@@ -352,6 +352,22 @@ test("personal hunt rates include failed approaches and preparation, never liste
   const other={trips:[trip],attempts:[]}, own={trips:[],attempts:[],receipts:[],moves:[],active:500};
   assert.deepEqual(routeSnapshot(new Map([["b",other],["a",own]]),"a",{state,time:1000}).hunts,{});
 });
+test("a cancelled wand swap costs time, but only an issued spell can fail the approach",()=>{
+  for (const issued of [false,true]) {
+    const {j,send}=replay();
+    send(100,"field-transit-plan",{wcid:42836,exit:42836,dungeon:658,slot:"last",viaTown:"Redspire"});
+    send(200,"field-transit-phase",{phase:"linked"});
+    if (issued) send(500,"issue",{kind:"portal-recall",key:"portal-recall:42836",spell:2645});
+    send(2000,"field-transit-result",{wcid:42836,dungeon:658,reason:"link-unconfirmed",reached:false});
+    const stop=j.trips.at(-1);
+    assert.equal(stop.reason,issued?"link-unconfirmed":"recall-cancelled");
+    const trip={...stop,time:1000100,reason:"safe",ms:500000,safeExit:true,near:8,combatXp:40000,failedEntry:false};
+    const r=huntReturns([trip,stop],trip.ready,1000000,1003000)[658];
+    assert.equal(r.ms,500000+stop.ms);
+    assert.equal(r.attempts,issued?2:1);
+    assert.equal(r.safe,!issued);
+  }
+});
 function circuits(count=3) {
   const a="field:1,1/"+bands(full).join("."), b="field:2,2/"+bands(full).join(".");
   return Array.from({length:count*2},(_,i)=>{
