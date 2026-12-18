@@ -1685,7 +1685,11 @@ export function dungeonStudy(c,field) {
     const thin=walk?.source==="sighting" && walk.samples===1 && !walk.personal &&
       !walk.awardNearby && !walk.recentPeer && !(walk.placed>=2) && !walk.matched && !walk.near &&
       walk.mix?.total>=6 && walk.mix.matches*3<walk.mix.total && c.now-walk.start>=30000;
-    const distant=walk?.arrived==null && walk?.remaining>=1000 && c.now-walk.start>=90000;
+    // A sparse field claimed a 1.18 km walk two stamina points
+    // before a proven dungeon became available. Recheck while the
+    // whole trip can still beat the walk to the first encounter.
+    const sparse=walk?.sparse===true && !walk.viaTown && !walk.viaHub;
+    const distant=walk?.arrived==null && walk?.remaining>=1000 && (sparse || c.now-walk.start>=90000);
     // A recovery group paid four times in a minute, followed by four
     // minutes of circling it. A fresh receipt or a live peer still wins.
     const depleted=walk?.recovering && walk.arrived<=c.now-90000 && walk.left==null;
@@ -1709,9 +1713,12 @@ export function dungeonStudy(c,field) {
     if (route?.home && route.plan?.focusSeller &&
         buyerReturn(c,pose,items,live)===route.plan.focusSeller) return;
     if (compare) {
-      const plan=route?.plan;
-      if (!plan?.paid || !plan.dungeon || !(plan.target>=.8*c.stats.level) ||
-          !(plan.paid.tripRate>=1.25*plan.paid.fieldRate) || !clearForRecall(c,pose,live)) return;
+      const plan=route?.plan, paid=plan?.paid;
+      // Use the graph's normal 15% margin only for repeated trips
+      // returning at least twice as many peers per minute.
+      const margin=sparse && paid?.attempts>=2 && paid.tripNear*paid.fieldMs>=2*paid.fieldNear*paid.tripMs ? 1.15 : 1.25;
+      if (!paid || !plan.dungeon || !(plan.target>=.8*c.stats.level) ||
+          !(paid.tripRate>=margin*paid.fieldRate) || !clearForRecall(c,pose,live)) return;
       const approach=route.direct ? 0 : distance(route.home || pose,route.gate);
       // Use the same network estimate as route selection, plus the
       // time for a full ordinary recall when the gate is near home.

@@ -2820,6 +2820,35 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     assert.equal(field.reason,eligible?"upgrade":undefined,mode);
     if (eligible) assert.equal(trip.recall,mode==="depleted",mode);
   }
+  // A distant walk can start just before the reserve for a better
+  // town connection is met. Compare again before walking past it.
+  for (const mode of ["advance","ordinary","closer","new","poor","few","contact","arrived",
+      "transfer","paid-group","recovering","pending","stamina","hazard"]) {
+    const {c,m,events,other}=make(true);
+    const field={active:true,canUpgrade:false,finish(reason){this.active=false;this.reason=reason;}};
+    const d=dungeonStudy(c,field);
+    c.bot.combat.underAttack=()=>false;
+    c.pack=()=>({kits:2,kitUses:30,burdenPercent:92});
+    const paid={safe:true,via:"East",xp:40000,ms:507810,near:8,end:c.now-540000,attempts:mode==="new"?1:2};
+    c.routes={at:c.now,hunts:{[other.lb]:paid}};
+    m.dungeons.sites[other.lb]={entries:2,encounters:{near:8,known:8},recallLoss:0};
+    m.dungeons.fieldSince=c.now-300000;
+    m.prospects.recent=[];
+    // About 18% better XP. Three field peers in five minutes
+    // leave the alternative short of doubling the peer rate.
+    for (let i=0;i<4;i++) evidence(m.prospects,"combat-yield",{
+      wcid:mode==="few" && i<3 || mode==="contact"?44:5,gain:mode==="poor"?5300:5000,pose,
+      at:c.now-(mode==="contact"?1000:30000+i*30000)});
+    m.prospects.open={start:c.now-7000,challenge:true,target:20,remaining:mode==="closer"?980:1180,
+      sparse:mode!=="ordinary",viaTown:mode==="transfer"?"East":undefined,
+      localWins:mode==="paid-group",recovering:mode==="recovering",arrived:mode==="arrived"?c.now:undefined};
+    if (mode==="pending") m.pending={kind:"use"};
+    if (mode==="stamina") c.stats.vitals[3].current=100;
+    d.consider(pose,[],mode==="hazard"?[{...pose,kind:"creature",wcid:5}]:[]);
+    const trip=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(trip?.dungeon,mode==="advance"?other.lb:undefined,mode);
+    assert.equal(field.reason,mode==="advance"?"upgrade":undefined,mode);
+  }
   // Six out of six peers can still be a very poor current hunt.
   // With no fights left in the sample the same safe route remains valid.
   for (const mode of ["cheaper","near","contact","trial","wins","weak","late","slower","unknown",
