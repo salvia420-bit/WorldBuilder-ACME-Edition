@@ -198,6 +198,63 @@ test("missing shirt trades only for the gap left by a spare cuirass and checks b
   assert.equal(m.markets[key].bought,undefined);
 });
 
+test("an unrelated appraisal does not block replacing bare arms on the way past a smith",()=>{
+  const {m,piece,observe,known,room,items,c,cash,vendor,buy}=suit();
+  piece(416,"Chainmail Pauldrons",0x800,213,400);
+  observe();items.pop();
+  const spare=piece(115,"Leather Boots",0x180,130,420,false);
+  known.delete(spare.guid);
+  observe();observe();
+  const market=()=>armorMarket(c,room(),null,{name:"Sedor the Blacksmith"},109,cash.stackSize);
+  vendor.items=[{itemGuid:555,wcid:89,name:"Studded Leather Pauldrons",stackSize:1,supply:-1,itemType:2,value:110}];
+  assert.equal(m.armor.examining,0x100);
+  assert.ok(market());
+  assert.equal(buy().armor,0x800);
+  assert.ok(!room().goods.includes(spare));
+  m.armor.examining=true;
+  assert.ok(!market());
+  assert.equal(buy(),undefined);
+  const shirt=piece(96,"Chainmail Shirt",0xe00,165,880,false);
+  known.delete(shirt.guid);
+  observe();
+  assert.ok(!market());
+  assert.equal(buy(),undefined);
+});
+
+test("only well supplied pilots can draw on the reserve for a bare slot",()=>{
+  const {m,cash,piece,observe,items,c,vendor,buy,room}=suit();
+  piece(55,"Chainmail Gauntlets",32,272,450);
+  observe();items.pop();observe();observe();
+  vendor.items=[{itemGuid:555,wcid:56,name:"Leather Gauntlets",stackSize:1,supply:-1,itemType:2,value:1100}];
+  const supply={elixirs:3,active:4,tapers:8};
+  const visit=()=>armorMarket(c,room(),null,{name:"Smith the Blacksmith"},109,cash.stackSize);
+  cash.stackSize=4840;
+  assert.equal(buy(),undefined);
+  c.routeStock=()=>supply;
+  const order=buy();
+  assert.equal(order.armor,32);
+  cash.stackSize=2500+order.quoted-1;
+  assert.equal(buy(),undefined);
+  cash.stackSize++;
+  assert.equal(buy().armor,32);
+  cash.stackSize=4000;
+  assert.ok(visit());
+  for(const k of ["active","elixirs","tapers"]){
+    c.routeStock=()=>({...supply,[k]:2});
+    assert.equal(buy(),undefined);
+    assert.ok(!visit());
+  }
+  c.routeStock=()=>supply;
+  cash.stackSize=4840;
+  c.kitUses=11;
+  assert.equal(buy(),undefined);
+  c.kitUses=24;
+  piece(123,"Thin Gloves",32,30,90);
+  observe();observe();
+  assert.equal(m.armor.bare,0);
+  assert.equal(buy(),undefined);
+});
+
 test("a light starter fallback keeps the upgrade need without admitting unrelated or overweight loot",()=>{
   const {m,h,items,c,piece,observe}=suit();
   piece(85,"Chainmail Coif",1,223,140);

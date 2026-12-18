@@ -37,14 +37,16 @@ export function surveyArmor(c,items,known) {
       !(stats.vitals?.[1]?.current>0) || !items.some(i=>i.equipMask===0x100000)) return;
   const worn=items.filter(i=>i.equipMask && (covers(i)&0x207f21));
   const spares=[];
+  let examining=0;
   for (const i of items) {
     const mask=covers(i),a=known.get(i.guid);
+    if (!a) examining|=mask&0x207f21;
     if (i.equipMask || !(mask>0 && !(mask&~0x207f21)) ||
         !fits(a,i) || !meets(a.requirements,stats) || m.cooldown["upgrade:"+i.guid]>now) continue;
     spares.push({i,a,mask});
   }
   const state=m.armor ??= {best:{},need:0,bare:0};
-  state.examining=items.some(i=>(covers(i)&0x207f21) && !known.has(i.guid));
+  state.examining=examining;
   let need=0,bare=0,shop=0;
   const keep={};
   for (const bit of locations) {
@@ -118,11 +120,14 @@ const stock=new Map([
   [25652,"Leather Tassets",8192,90,420,30],[25661,"Leather Boots",256,90,420,70]
 ].map(([id,name,bit,al,weight,value])=>[id,{name,bit,al,weight,value}]));
 
+// A pending boot appraisal can hold a boot purchase, but should not
+// send a pilot with bare arms past the blacksmith. Older checkpoints
+// only recorded a boolean. Wait for the first survey in that case.
 function ready(c,room) {
   const {memory:m,now}=c,s=m.armor;
-  return !!(s?.need && !s.check && !s.examining && s.at<=now && now-s.at<=4500 &&
+  return s?.need && !s.check && s.examining!==true && s.at<=now && now-s.at<=4500 &&
     !m.pending && !m.headChange && !m.magicSwap && m.recoveringSince==null &&
-    room?.main?.free>=2 && room.freeItemSlots>=3);
+    room?.main?.free>=2 && room.freeItemSlots>=3 ? s.need&~s.examining : 0;
 }
 
 // Allow a targeted pickup past the ordinary loot stop, never past
@@ -130,7 +135,7 @@ function ready(c,room) {
 // again because several items may come from one open corpse.
 export function armorRoom(c) {
   const h=c.bot.host;
-  return c.memory.armor?.need && c.kitUses>=6 && ready(c,h.TryGetPackRoomCached?.()) &&
+  return c.memory.armor?.need && c.kitUses>=6 && !!ready(c,h.TryGetPackRoomCached?.()) &&
     !c.memory.withdrawing && !c.memory.fatigue && loadAfter(c,100)<=98;
 }
 
@@ -139,7 +144,7 @@ export function armorPickup(c,id) {
   const h=c.bot.host,a=h.TryGetObjectAppraisal?.(id),s=c.memory.armor;
   if (!a?.identifySuccess || a.guid!==id || !h.TryGetObjectIntProperty) return false;
   const prop=k=>h.TryGetObjectIntProperty(id,k),mask=slot(prop(9)),al=prop(28),weight=prop(5);
-  if (![2,4].includes(prop(1)) || !(mask && !(mask&~s.need) && al>0 && weight>0 &&
+  if (![2,4].includes(prop(1)) || !(mask && !(mask&~s.need) && !(mask&s.examining) && al>0 && weight>0 &&
       loadAfter(c,weight)<=98) || !meets(wieldRequirements(prop),c.stats)) return false;
   const items=h.TryGetPlayerInventory?.();
   return !!items?.length && !items.some(p=>!p.equipMask && covers(p)===mask &&
@@ -151,18 +156,32 @@ export function wieldRequirements(prop) {
   return [158,270,273,276].filter(k=>prop(k)).map(k=>[prop(k),prop(k+1),prop(k+2)]);
 }
 
+// Only spend part of the supply reserve to cover a bare location.
+// Keep enough for a refill of elixirs, kits and casting components.
+function reserve(c,mask) {
+  if (mask&c.memory.armor.bare && c.kitUses>=12) {
+    const s=c.routeStock?.();
+    if (s?.elixirs>=3 && s.active>=3 && s.tapers>=3) return 2500;
+  }
+  return 4000;
+}
+
 export function armorMarket(c,room,site,p,metres,coins) {
   const {memory:m,now}=c;
-  if (!(ready(c,room) && m.armor.shop && coins>=4200 && metres<=180 &&
+  let mask=ready(c,room)&m.armor?.shop;
+  const quoted=site?.armorAt<=now && now-site.armorAt<900000;
+  if (quoted) mask&=site.armorStock;
+  if (!(mask && metres<=180 && coins>=reserve(c,mask)+200 &&
       loadAfter(c,100)<=98 && !site?.blocked)) return false;
-  if (site?.armorAt<=now && now-site.armorAt<900000) return !!(site.armorStock&m.armor.shop);
+  if (quoted) return true;
   return /\b(?:armou?rer|blacksmith)\b/i.test(p.name) ||
     metres<=100 && /\bshopkeep(?:er)?\b/i.test(p.name);
 }
 
 export function armorOrder(c,vendor,items,room,key) {
   const {memory:m,bot:{host:h},now}=c;
-  if (!(ready(c,room) && m.armor.shop && vendor?.vendorGuid &&
+  const mask=ready(c,room)&m.armor?.shop;
+  if (!(mask && vendor?.vendorGuid &&
       vendor.sellMultiplier>0 && vendor.sellMultiplier<=1.900001 &&
       key.startsWith("shop:"+h.TryGetObjectWcid?.(vendor.vendorGuid)+":") &&
       !h.TryGetObjectDataIdProperty?.(vendor.vendorGuid,57)) || m.cooldown[key]>now) return;
@@ -172,11 +191,11 @@ export function armorOrder(c,vendor,items,room,key) {
     const r=stock.get(i.wcid);
     if (!r || !i.itemGuid || i.name!==r.name || i.itemType!==2 || i.value!==r.value ||
         i.packSlot || i.stackSize!==1 || ![-1,0].includes(i.supply)) continue;
-    if (!(r.bit&m.armor.shop) || items.some(p=>p.wcid===i.wcid ||
+    offered|=r.bit;
+    if (!(r.bit&mask) || items.some(p=>p.wcid===i.wcid ||
         p.equipMask && (covers(p)&r.bit&m.armor.bare))) continue;
     const quoted=vendorLineCost(i,vendor,1),projected=loadAfter(c,r.weight);
-    if (!(quoted>0 && quoted+4000<=coins && projected<=98)) continue;
-    offered|=r.bit;
+    if (!(quoted>0 && quoted+reserve(c,r.bit)<=coins && projected<=98)) continue;
     const score=(m.armor.bare&r.bit ? 200:0)+r.al-r.weight/15-quoted/200;
     if (!best || score>best.score) best={score,order:{kind:"buy",guid:vendor.vendorGuid,
       item:i.itemGuid,amount:1,wcid:i.wcid,armor:r.bit,coins,before:0,quoted,projected:Math.ceil(projected)}};
