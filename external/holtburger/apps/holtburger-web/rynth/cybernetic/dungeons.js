@@ -895,7 +895,7 @@ function recoveryBudget(c,reserve,scroll) {
   return {measured,budget:Math.max(initial,Math.min(90,Math.floor(measured*5)),extended)};
 }
 
-export function counterTrip(c,pose,items,live,admits,pack,selling) {
+export function counterTrip(c,pose,items,live,admits,pack,selling,refillOnly=false) {
   const {memory:m,stats,health,now,bot,research:r}=c;
   const history=m.dungeons,network=r.dungeons.network,hp=stats.vitals[1],st=stats.vitals[3];
   // Pressure remembers the worst injury for fifteen minutes. The deficit
@@ -909,7 +909,7 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
     (!health.vitae || health.vitae.multiplier>=Math.fround(.95)) &&
     !(m.injury?.at>now-90000) && Array.isArray(live) &&
     !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48));
-  if (!network || !history || !outside(pose) || !r.trade || !m.meleeBuild || m.prospects?.open ||
+  if (!network || !history || !outside(pose) || !r.trade || !m.meleeBuild || m.prospects?.open && !refillOnly ||
       history.networkAfter>now || history.transferAfter>now || m.cooldown.recall>now ||
       m.shopAfter>now || m.focusVisit?.until>now || m.resupply?.until>now || m.saleVisit?.until>now ||
       m.injury?.at>now-30000 || m.danger?.until>now || m.assignment || m.pending || m.withdrawing ||
@@ -917,7 +917,7 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
         staminaFraction(stats)>=.45 && pack?.kitUses>=6 && pack.burdenPercent<=100 &&
         (bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0)) || !clearForRecall(c,pose,live)) return;
   const ordinary=(calm || recovered) && staminaFraction(stats)>=.65;
-  const sellers=!ordinary ? [] : selling ? pawnBuyers(c,items) : focusSellers(c,items);
+  const sellers=!ordinary || refillOnly ? [] : selling ? pawnBuyers(c,items) : focusSellers(c,items);
   if (selling && pack.burdenPercent<=95 && needsElixirStop(c,items) &&
       (ordinary || healedShopper(c) && !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48)))) {
     const room=bot.host.TryGetPackRoomCached?.();
@@ -968,6 +968,20 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
     }
   }
   return best;
+}
+
+// A normal break can end at 30%, below the 45% needed to get back
+// to a verified elixir counter. Forecast only stamina. The existing
+// shop break requires observed recovery and rechecks the entire trip.
+function refillRest(c,pose,items,live,admits,pack) {
+  const st=c.stats.vitals[3];
+  if (!(st?.max>0 && st.current>=.2*st.max && st.current<.45*st.max) ||
+      !needsElixirStop(c,items) || productiveGroup(c,pose,live)) return;
+  const reserve=Math.ceil(.45*st.max);
+  const rested={...c,stats:{...c.stats,vitals:{...c.stats.vitals,3:{...st,current:reserve}}}};
+  const trip=counterTrip(rested,pose,items,live,admits,pack,true,true);
+  if (trip?.plan.elixir) return {lb:trip.lb,name:trip.plan.viaTown,reserve,
+    elixir:trip.plan.elixir,metres:trip.plan.metres};
 }
 
 function shoppingTrip(c,pose,items,live,admits,pack) {
@@ -1746,7 +1760,17 @@ export function dungeonStudy(c,field) {
         supplyBusy(c) ||
         c.now - (m.metrics.exitMs || 0) < 120000) return;
     check = c.now + 15000;
-    const { options:eligible, transfer:route, ...assessment } = assessSites(c,pose,items,false,false,live,supplyOnly);
+    const { options:eligible, transfer:candidate, ...assessment } = assessSites(c,pose,items,false,false,live,supplyOnly);
+    let route=candidate;
+    // A single unpaid sighting claimed a 1.6 km walk after the last
+    // stamina potion. Compare a verified +65 seller only if no closer
+    // peer or proven trip is available. Keep the original walk open
+    // until the complete approach, price and remaining time pass.
+    if (compare && !route && distant && unpaid && walk.samples===1 && !walk.matched &&
+        !walk.recentPeer && !eligible.length && needsElixirStop(c,items) && Array.isArray(live) &&
+        !live.some(p=>p.kind==="creature" && nearLevel(c.stats.level,c.research.creatureLevels?.[p.wcid]) &&
+          distance(pose,p)<=96))
+      route=counterTrip(c,pose,items,live,admission(c),c.pack(),true,true);
     // The physical bind can already be in the destination town. Let
     // the ordinary return order below consider the same counter first.
     if (route?.home && route.plan?.focusSeller &&
@@ -1756,17 +1780,17 @@ export function dungeonStudy(c,field) {
       // Use the graph's normal 15% margin only for repeated trips
       // returning at least twice as many peers per minute.
       const margin=sparse && paid?.attempts>=2 && paid.tripNear*paid.fieldMs>=2*paid.fieldNear*paid.tripMs ? 1.15 : 1.25;
-      if (!paid || !plan.dungeon || !(plan.target>=.8*c.stats.level) ||
-          !(paid.tripRate>=margin*paid.fieldRate) || !clearForRecall(c,pose,live)) return;
+      if (!plan?.elixir && (!paid || !plan.dungeon || !(plan.target>=.8*c.stats.level) ||
+          !(paid.tripRate>=margin*paid.fieldRate)) || !clearForRecall(c,pose,live)) return;
       const approach=route.direct ? 0 : distance(route.home || pose,route.gate);
       // Use the same network estimate as route selection, plus the
       // time for a full ordinary recall when the gate is near home.
       const direct=route.direct && !route.direct.network;
-      const transit=direct ? 10000 : route.home ? 105000 : 85000;
+      const transit=(direct ? 10000 : route.home ? 105000 : 85000)+(plan.elixir ? 15000:0);
       if (!depleted && !(thin && direct) && !(distant && (approach+plan.metres)*200+transit<walk.remaining*200)) return;
     }
     const shop=field && !field.active && !route && !assessment.delivery && !eligible[0]?.trophy &&
-      scrollRest(c,pose,items,live,admission(c),c.pack());
+      (scrollRest(c,pose,items,live,admission(c),c.pack()) || refillRest(c,pose,items,live,admission(c),c.pack()));
     if (supplyOnly && !route && !shop) return;
     // Allow one ordinary decision before a new hunt. A blocked route
     // cannot hold the next review or interrupt a supply or trophy trip.
@@ -1783,7 +1807,8 @@ export function dungeonStudy(c,field) {
     // destination, including a feasible break to reach its reserve.
     const options = field?.active || field && assessment.localPeer ?
       eligible.filter(p=>p.nearShare>=.5) : eligible;
-    let transfer = field?.active && !route?.plan.trophy && !(route?.plan.target>=.8*c.stats.level) ? undefined : route;
+    let transfer = field?.active && !route?.plan.trophy && !route?.plan.elixir &&
+      !(route?.plan.target>=.8*c.stats.level) ? undefined : route;
     if (field && !compare && transfer?.alternatives && !transfer.plan.trial && !transfer.plan.recovering &&
         transfer.plan.target>=.8*c.stats.level) {
       const choices=[transfer,...transfer.alternatives].map(t=>{
@@ -1890,7 +1915,7 @@ export function dungeonStudy(c,field) {
     m.fatigue = { start:c.now, before:st.current, target, dungeon:chance.lb, surface:chance.surface };
     if (!shop && !chance.trial && chance.nearShare>=.8) m.fatigue.prepDoses=0;
     emit(shop ? "shop-rest" : chance.surface ? "journey-prepare" : chance.target ? "field-transit-rest":"dungeon-rest",
-      { lb:chance.lb, name:chance.name, metres:chance.metres, scroll:chance.scroll,
+      { lb:chance.lb, name:chance.name, metres:chance.metres, scroll:chance.scroll, elixir:chance.elixir,
       fieldTarget:chance.target, stamina:st.current, target, minimum:chance.reserve,
       max:st.max, budget, measured, score:chance.score, hurdle, projectedHp:chance.projectedHp,
       refs:chance.projectedHp ? [...rule.refs,...c.research.vitals.healthRest.refs] : rule.refs });

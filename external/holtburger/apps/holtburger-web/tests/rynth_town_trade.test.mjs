@@ -8,7 +8,7 @@ import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
 import {equipmentRoom,tradeRoom,shopOrder,needsShop,observeMarket} from "../rynth/cybernetic/economy.js";
 import {goals} from "../rynth/cybernetic/planner.js";
 import {buyerReturn,prepareSupply,townCounters} from "../rynth/cybernetic/resupply.js";
-import {counterTrip} from "../rynth/cybernetic/dungeons.js";
+import {counterTrip,dungeonStudy} from "../rynth/cybernetic/dungeons.js";
 import {fieldFatigue} from "../rynth/cybernetic/recovery.js";
 import {surveyArmor,armorMarket,armorOrder,armorPickup} from "../rynth/cybernetic/armor.js";
 
@@ -467,8 +467,9 @@ test("a depleted hunter can recall and walk straight to a quoted +65 healer",()=
   assert.equal(ask(),undefined);
 });
 
-test("a recovered hunter can get four or more elixirs through the network despite a small potion",()=>{
-  const {h,c,m,items,stats,cash,add}=healer();
+function networkHealer() {
+  const ctx=healer();
+  const {h,c,m,items,stats,cash,add}=ctx;
   c.now=m.elapsed=9000000;
   c.variant="adaptive";
   c.health={deficit:7,pressure:.89,expected:110,enduranceReview:{expected:200}};
@@ -496,6 +497,11 @@ test("a recovered hunter can get four or more elixirs through the network despit
   c.research.dungeons={network:{lb:7,gates:[{...home,wcid:29111}],towns:[town]}};
   m.dungeons={};
   const pack={kitUses:212,burdenPercent:82,pyreals:cash.stackSize};
+  return {...ctx,pack,pose,p,home,key,q,site,landing};
+}
+
+test("a recovered hunter can get four or more elixirs through the network despite a small potion",()=>{
+  const {h,c,m,items,cash,add,pack,pose,home,key,q,site,landing}=networkHealer();
   const trip=(live=[])=>counterTrip(c,pose,items,live,()=>true,pack,true);
   assert.equal(trip()?.plan.supplier,key);
   assert.equal(trip().plan.elixir,2470);
@@ -521,6 +527,76 @@ test("a recovered hunter can get four or more elixirs through the network despit
   assert.equal(trip()?.plan.supplier,key);
   add(2470,"Stamina Elixir",128,{value:150,weight:75});
   assert.equal(trip(),undefined);
+});
+
+test("an unpaid kilometre walk can yield to a quicker, verified heavy elixir refill",()=>{
+  for(const mode of ["refill","closer","slow","contact","paid","group","arrived","blind","combat","weak",
+      "missing","stock","busy","reserve","price","recent","partial","mixed","task"]) {
+    const {h,c,m,items,pack,pose,key,stats,site,q,add}=networkHealer();
+    c.pack=()=>pack;
+    const net=c.research.dungeons.network;
+    c.research.dungeons.sites=[{lb:643,entrances:[]}];
+    c.research.creatureLevels={42:30};
+    m.dungeons.bounds={};
+    m.dungeons.sites={};
+    if(mode==="slow") {
+      Object.assign(net.gates[0],{objCellId:pose.objCellId+0x2000000,x:90});
+      Object.assign(c.health,{pressure:.2,deficit:1});
+      stats.vitals[3].current=152;
+    }
+    const walk={start:c.now-6000,challenge:true,source:"sighting",target:30,
+      samples:mode==="group"?2:1,awardNearby:mode==="paid",recentPeer:mode==="recent",
+      remaining:mode==="closer"?900:mode==="slow"?1030:1599};
+    if (mode==="arrived") walk.arrived=c.now-500;
+    if (mode==="partial") walk.matched=1;
+    if (mode==="mixed") walk.viaTown="East";
+    if (mode==="task") walk.contract=true;
+    if (mode==="stock") add(2470,"Stamina Elixir",128,{value:150,weight:75});
+    if (mode==="weak") stats.vitals[3].current=89;
+    if (mode==="price") pack.pyreals=950;
+    if (mode==="missing") delete q.prices[2470];
+    if (mode==="blind") h.nearbyRangeM=46;
+    if (mode==="combat") c.bot.combat.underAttack=()=>true;
+    if (mode==="busy") site.blocked=1;
+    if (mode==="reserve") pack.kitUses=5;
+    m.prospects={open:walk,recent:[]};
+    c.routes={at:c.now,hunts:{}};
+    const field={active:true,canUpgrade:false,finish(reason){this.reason=reason;this.active=false;}};
+    const controller=dungeonStudy(c,field);
+    controller.consider(pose,items,mode==="contact"?[{...pose,x:82,kind:"creature",wcid:42}]:[]);
+    assert.equal(field.reason,mode==="refill"?"upgrade":undefined,mode);
+    assert.equal(m.dungeons.open?.outdoor?.supplier,mode==="refill"?key:undefined,mode);
+  }
+});
+
+test("a measured break can enable a new refill check without reserving a seller",()=>{
+  for(const mode of ["rest","unmeasured","blocked","no-cash","unknown","weak"]) {
+    const {c,m,pack,items,pose,stats,site,q,events}=networkHealer();
+    c.health.pressure=.4;
+    c.pack=()=>pack;
+    stats.vitals[3].current=mode==="weak"?35:65;
+    c.research.dungeons.sites=[{lb:643,entrances:[]}];
+    c.research.vitals={rest:{refs:["rest"]}};
+    m.dungeons.bounds={};
+    m.dungeons.sites={};
+    if(mode!=="unmeasured")m.lastBreak={at:c.now-5000,rate:10};
+    if(mode==="blocked")site.blocked=1;
+    if(mode==="no-cash")pack.pyreals=750;
+    if(mode==="unknown")delete q.prices[2470];
+    const d=dungeonStudy(c,{active:false});
+    d.consider(pose,items,[]);
+    assert.equal(m.fatigue?.target,mode==="rest"?96:undefined,mode);
+    assert.equal(m.dungeons.open,undefined);
+    assert.equal(events.find(([k])=>k==="shop-rest")?.[1].elixir,mode==="rest"?2470:undefined,mode);
+    if (mode==="rest") {
+      stats.vitals[3].current=96;
+      delete m.fatigue;
+      site.blocked=1;
+      c.now=m.elapsed+=24000;
+      d.consider(pose,items,[]);
+      assert.equal(m.dungeons.open,undefined);
+    }
+  }
 });
 
 test("finish an interrupted multi-vendor sale at a proven pawn shop in another town",()=>{
