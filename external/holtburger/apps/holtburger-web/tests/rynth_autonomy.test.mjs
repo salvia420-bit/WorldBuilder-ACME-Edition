@@ -972,6 +972,32 @@ test("mixed scans keep peers without volunteering to fight the nearest weak byst
   assert.equal(pass(),false);
 });
 
+test("the last verified quota advances toward the collector when a bystander prevents recall",()=>{
+  const {c,m,study,options,target}=rangeFixture();
+  c.stats.level=28;
+  m.quests.earlyExit=true;
+  m.assignment={subject:"Mukkir",progress:15,count:15,contact:33805,target:"Small Fledgling Mukkir",last:c.now};
+  const value={...m.assignment,minimum:10,quarry:[33804],locations:[target]};
+  c.research={contracts:[{subject:"Mukkir",value}],creatureLevels:{223:8,44:50}};
+  c.bot={combat:{underAttack:()=>false}};
+  const mob={...pose,wcid:223,kind:"creature",x:18};
+  const first=()=>study.steer(options,pose,[mob])[0];
+  assert.equal(first(),options[2]);
+  assert.equal(passLowerTarget(c,pose,42,12,8,223),true);
+  assert.equal(study.active,false);
+  mob.wcid=44;
+  assert.equal(first(),options[0]);
+  mob.wcid=223;
+  c.bot.combat.underAttack=()=>true;
+  assert.equal(first(),options[0]);
+  c.bot.combat.underAttack=()=>false;
+  value.locations=[pose];
+  assert.equal(first(),options[0]);
+  value.locations=[target];
+  m.assignment.progress=14;
+  assert.equal(first(),options[0]);
+});
+
 test("a bridge hunt that pays six times without peers yields to the next field review",()=>{
   for(const mode of ["dry","seen","paid","early","combat"]) {
     const {c,m,study,s,target,options,events}=rangeFixture();

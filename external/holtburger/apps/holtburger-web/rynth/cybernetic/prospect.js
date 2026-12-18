@@ -3,7 +3,7 @@
 import { worldXY } from "../nav_frame.js";
 import { staminaFraction } from "./provision.js";
 import { poorAward } from "./yields.js";
-import { contractQuarry } from "./contracts.js";
+import { contractQuarry, reportLocations } from "./contracts.js";
 import { recordHunt } from "./recall_magic.js";
 import { selectRoute } from "./route_policy.js";
 import { fieldKey } from "./route_graph.js";
@@ -435,7 +435,7 @@ export function passLowerTarget(c,pose,guid,metres,target,wcid) {
   // A level 8 Reedshark Pup 10 m beyond a shop kept pulling a level
   // 28 Mukkir hunter through the doorway until the assignment expired.
   if (m.assignment) return !!(wcid && c.research.creatureLevels?.[wcid]===target &&
-    contractQuarry(c)?.includes(wcid)===false);
+    (contractQuarry(c)?.includes(wcid)===false || reportLocations(c)?.length));
   return !!(run?.challenge && run.target>=.8*level || encounterReview(c)?.low);
 }
 
@@ -1300,8 +1300,25 @@ export function fieldStudy(c) {
     }
   }
   function steer(options, pose,live=[]) {
-    if (!options.length || run?.left != null || m.roaming?.departing || m.assignment && !sharedQuarry(c,run) ||
+    if (!options.length || run?.left != null || m.roaming?.departing ||
         m.withdrawing || m.pending || !outside(pose)) return options;
+    if (m.assignment && !sharedQuarry(c,run)) {
+      // The last kill ended the outbound leg. While the recall site
+      // is occupied, prefer a normal safe scout towards the collector.
+      // Keep nearby conversations, active defence and recovery first.
+      const places=reportLocations(c);
+      if (!places?.length || !ordinary(options[0]) || c.bot?.combat?.locked ||
+          c.bot?.combat?.underAttack?.()!==false || m.fatigue || m.burdenHold ||
+          !(staminaFraction(c.stats)>=.25 && c.stats.vitals[1].current>=.8*c.stats.vitals[1].max)) return options;
+      const here=xy(pose);
+      const center=places.map(xy).sort((a,b)=>gap(here,a)-gap(here,b))[0];
+      const metres=gap(here,center);
+      if (!(metres>240 && metres<=2400)) return options;
+      const hazards=approachHazards(c,c.research.regional || [],live);
+      const step=options.find(g=>g.kind==="scout" && ordinary(g) && outside(g) &&
+        gap(xy(g),center)<=metres-24 && !crossesHazard(here,xy(g),hazards));
+      return step ? [step,...options.filter(g=>g!==step)] : options;
+    }
     // An unquoted vendor can pull a stocked traveller off course long
     // enough to mark a productive area unreachable. Keep a real buyer,
     // supplier, immediate interaction or pack emergency ahead of travel.
