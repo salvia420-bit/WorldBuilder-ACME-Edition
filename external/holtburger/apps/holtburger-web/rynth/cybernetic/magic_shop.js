@@ -191,7 +191,10 @@ export function magicNeeds(c,items,room) {
         const reserve=(travel || preparing && tiers.has(3)) && (r.tier===3 || !r.tier) ? (r.tier ? 2:6) : 0;
         const goal=(r.tier ? 4 : 4*taperCount[Math.max(...tiers)])+reserve;
         const n=goal-count(items,r.wcid);
-        if (n>0) wanted.push({...r,amount:n});
+        // Keep buying the full set at the counter, but a single
+        // missing cast should not send a stocked hunter 500 m back.
+        if (n>0) wanted.push({...r,amount:n,...(s.focus && m.auraAt!=null &&
+          n<=(r.tier ? 1:taperCount[Math.max(...tiers)]) && {topOff:true})});
       }
     }
     for (const r of lifeNeeds(c,items,room)) if (!wanted.some(p=>p.wcid===r.wcid)) wanted.push(r);
@@ -279,8 +282,12 @@ export function magicMarket(m,needs,shop,key,metres) {
       !(shop.via==="placed" && site.blocked<4 &&
         m.elapsed-site.failedAt>=(site.blocked===2 ? 300000 : 3600000)) &&
       !stairCandidate(m,site,needs,shop,key)) return;
-  // A refill alone can justify a nearby counter, never a remote trip.
-  if (metres>90 && needs.wanted.every(r=>r.mana)) return;
+  // Filter before checking quotes so a distant merchant carrying
+  // only the last taper cannot win a trip for a missing scroll.
+  if (metres>90 && needs.wanted.some(r=>r.mana || r.topOff)) {
+    needs={...needs,wanted:needs.wanted.filter(r=>!r.mana && !r.topOff)};
+    if (!needs.wanted.length) return;
+  }
   const quote=m.magicStock?.[key];
   if (quote && m.elapsed-quote.at<3600000 && (quote.formula || !needs.wanted.some(r=>r.formula || r.life))) {
     if (needs.wanted.some(r=>quote.lines.some(l=>l.wcid===r.wcid &&

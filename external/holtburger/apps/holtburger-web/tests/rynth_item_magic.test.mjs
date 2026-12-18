@@ -1585,6 +1585,32 @@ test("quiet weapon casting at Power + 20 rechecks conversion and keeps link comp
   assert.equal(choose(120),1612);
 });
 
+test("buy the eighteenth taper locally without taking a 517 metre detour",()=>{
+  const {c,m,host,items,sheet,room,money}=traveller();
+  const shop={name:"Archmage",kind:"vendor",wcid:2304,via:"placed"},key="shop:2304:1";
+  host.TryGetBurden=()=>88;
+  m.elapsed=c.now;
+  m.auraAt=c.now-1000;
+  room.main.free=4;
+  money.stackSize=75000;
+  const stack=items.find(i=>i.wcid===20631);
+  stack.stackSize=17;
+  sheet();
+  const offer=()=>magicNeeds(c,items,room).wanted.find(i=>i.wcid===20631);
+  const needs={coins:money.stackSize,reserve:50,wanted:[offer(),{wcid:1564,spell:2645,tier:3}]};
+  m.magicStock={[key]:{formula:true,at:c.now,lines:[{wcid:20631,price:3}]}};
+  const visit=metres=>magicMarket(m,needs,shop,key,metres);
+  assert.equal(needs.wanted[0].amount,1);
+  assert.equal(visit(517),undefined);
+  assert.ok(visit(90));
+  delete m.magicStock[key];
+  assert.equal(visit(517),undefined);
+  assert.ok(visit(90));
+  stack.stackSize=7;
+  needs.wanted=[offer()];
+  assert.ok(visit(517));
+});
+
 test("an old filtered quote can omit Portal Recall but a new visit settles the price or absence",()=>{
   const {c,m,host,items,sheet,room,money,vendor,pose}=traveller();
   const shop={...pose,wcid:20213,name:"Journeyman Scrivener of Item Magic",kind:"vendor",via:"placed"};
