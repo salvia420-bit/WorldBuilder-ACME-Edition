@@ -442,6 +442,15 @@ test("personal hunt rates include failed approaches and preparation, never liste
     assert.equal(result({...blocked,...change}).blockedAt,undefined);
   for(const before of [[trip],[trip,trip,blocked],[trip,failure]])
     assert.equal(result(blocked,before).blockedAt,undefined);
+  const miss={...blocked,reason:"link-unconfirmed",end:328000,ms:21000};
+  assert.deepEqual(result(miss,[trip,trip,blocked]),{attempts:4,ms:1136620,xp:80000,near:16,safe:false,
+    via:"Redspire",end:328000,missedLinkAt:328000});
+  for (const change of [{partial:true},{via:"Elsewhere"},{entered:20},{deaths:1},{overload:1},
+      {exhausted:1},{closeCall:true},{failedEntry:false}])
+    assert.equal(result({...miss,...change}).missedLinkAt,undefined);
+  for (const before of [[trip],[trip,trip,blocked,miss],[trip,trip,miss],[trip,failure]])
+    assert.equal(result(miss,before).missedLinkAt,undefined);
+  assert.equal(result(blocked,[trip,trip,miss]).missedLinkAt,undefined);
   for(const last of [failure,{...trip,near:2},{...trip,exhausted:100},{...trip,overload:500},
     {...trip,closeCall:true},{...trip,partial:true},{...trip,deaths:1},{...trip,safeExit:false}])
     assert.equal(huntReturns([trip,last],state,900,1000)[658].safe,false);

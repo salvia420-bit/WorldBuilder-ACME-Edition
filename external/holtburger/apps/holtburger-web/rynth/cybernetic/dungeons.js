@@ -415,6 +415,14 @@ function spareGroup(c,run,prior,pack,ms) {
   return stock?.active>=3 && stock.elixirs>=3 && stock.quest==="free";
 }
 
+// Only successful Town Network arrivals set both twenty-minute
+// timers and the corresponding thirty-minute exit timer.
+function networkArrival(history) {
+  const at=history?.networkAfter-1200000;
+  if (at>=0 && history.transferAfter===history.networkAfter &&
+      Object.values(history.townUntil || {}).includes(at+1800000)) return at;
+}
+
 // Long-lived level mix and quiet wilderness are different questions.
 // A profitable personal circuit can be worth repeating even after a
 // good series of field kills. Compare equal units, including the whole
@@ -435,12 +443,16 @@ export function payingHunts(c,pose,live) {
   const xp=recent.reduce((sum,r)=>sum+r.gain,0);
   const near=recent.filter(r=>nearLevel(stats.level,levels[r.wcid])).length;
   const fieldRate=rate(xp,ms);
+  const arrival=networkArrival(history);
   let paid;
   for (const [lb,row] of Object.entries(routes.hunts)) {
     const prior=history?.sites?.[lb], mix=prior?.encounters;
-    const bypass=!recovering && row.blockedAt>0 && row.blockedAt===row.end &&
+    // A later network crossing permits reconsidering only the walk.
+    const walkOnly=!recovering && (row.missedLinkAt || row.blockedAt)===row.end && row.end>0 &&
+      prior?.entries>=2 && arrival>row.end && history.networkAfter<=now;
+    const bypass=!recovering && !walkOnly && row.blockedAt>0 && row.blockedAt===row.end &&
       history?.confirmedLink>=0 && history.confirmedLink<=now && now-history.confirmedLink<=21600000;
-    if (!(row.safe || bypass) || !(row.ms>0 && row.end<=now && row.near>=3 && row.xp>0) ||
+    if (!(row.safe || bypass || walkOnly) || !(row.ms>0 && row.end<=now && row.near>=3 && row.xp>0) ||
         !prior || prior.until>now || prior.deaths || prior.closeCall || prior.pathMisses ||
         !(mix?.near>=3 && mix.near>=.8*mix.known) || prior.reason==="withdrawal" ||
         !(prior.recallLoss<=.25*stats.vitals[1].max)) continue;
@@ -449,7 +461,7 @@ export function payingHunts(c,pose,live) {
     const tripRate=rate(row.xp,row.ms);
     if (tripRate<=fieldRate || row.near*ms<near*row.ms) continue;
     (paid ??= {})[lb]={via:row.via,tripRate,fieldRate,attempts:row.attempts,
-      ...(bypass && {blockedAt:row.blockedAt}),
+      ...(bypass && {blockedAt:row.blockedAt}),...(walkOnly && {walkOnly:true}),
       tripMs:row.ms,fieldMs:ms,tripNear:row.near,fieldNear:near,recovering:recovering || undefined};
   }
   return paid;
@@ -509,7 +521,7 @@ function suppliedTown(c,pose,live) {
   const visit=refill ? m.saleVisit : m.resupply;
   const at=visit?.arrivedAt, stall=visit?.stall, paid=m.markets?.[visit?.key];
   if (!(Number.isFinite(at) && at>=0 && at+120000<=now && now<at+600000 &&
-      history?.networkAfter===at+1200000 && history.transferAfter===history.networkAfter &&
+      networkArrival(history)===at &&
       history.after===at+120000 && visit.key && paid?.blocked===0 && stats.level>=10 && !c.health?.vitae &&
       c.bot?.host?.RecallToLifestone && clearForRecall(c,pose,live))) return;
   if (refill) {
@@ -632,12 +644,12 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     }
     // A no-tie dungeon can still be served by a legal town exit.
     // Only reuse the exact follow-up that earned this connection.
-    const direct=linked && !plan.trial && m.portalHunts?.[linked.wcid]?.dungeon===plan.dungeon &&
+    const direct=!plan.paid?.walkOnly && linked && !plan.trial && m.portalHunts?.[linked.wcid]?.dungeon===plan.dungeon &&
       plan.target>=.8*c.stats.level &&
       nearEntrance(linked.landing,[town.landing]) && linked;
     // A hall recall saves the walk to the network. It cannot bypass
     // a blocked or restricted exit or claim a direct dungeon landing.
-    const through=!direct && !held && hall?.network && !plan.trial && plan.target>=.8*c.stats.level;
+    const through=!plan.paid?.walkOnly && !direct && !held && hall?.network && !plan.trial && plan.target>=.8*c.stats.level;
     if ((held || approach>720 && !through) && !direct) continue;
     const score=plan.score+(direct ? .5 : through ? -.1 : -approach/1200);
     if (!eligible && best && best.plan.score>=score) continue;

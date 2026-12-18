@@ -2555,6 +2555,46 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     assert.equal(m.portalLinks.primary.wcid,99);
     assert.equal(m.portalHunts,undefined);
   }
+  for (const mode of ["walk","walk-block","early","other","pending","delayed","closed","single","unsafe","refusal","latest"]) {
+    const {c,m,d,other}=make(true);
+    m.elapsed+=5400000;
+    const net=c.research.dungeons.network,gate=net.gates[0],town=net.towns[0];
+    const failed=c.now-2700000,arrived=mode==="early"?failed-300000:c.now-1500000;
+    const plan={safe:false,via:mode==="other"?"West":"East",xp:85000,ms:700000,near:17,end:failed,
+      attempts:4,[mode==="walk-block"?"blockedAt":"missedLinkAt"]:mode==="latest"?failed-1:failed};
+    c.routes={at:c.now,hunts:{[other.lb]:plan}};
+    m.returnPoint.at=c.now-1000000;
+    m.dungeons.fieldSince=failed;
+    m.dungeons.sites[other.lb]={entries:mode==="single"?1:2,encounters:{near:8,known:8},recallLoss:0,
+      closeCall:mode==="unsafe"};
+    m.dungeons.networkAfter=m.dungeons.transferAfter=arrived+1200000;
+    m.dungeons.townUntil={412:arrived+1800000};
+    if (mode==="pending") m.dungeons.transferAfter++;
+    if (mode==="delayed") delete m.dungeons.townUntil[412];
+    if (mode==="closed") m.dungeons.townUntil[411]=c.now+100000;
+    if (mode==="refusal") m.dungeons.bounds[411]={min:91,max:200};
+    m.prospects.recent=[];
+    m.prospects.challengeAfter=c.now+60000;
+    c.pack=()=>({kits:4,kitUses:34,burdenPercent:91});
+    c.bot.combat.underAttack=()=>false;
+    const link={...town.gate,landing:town.landing,mask:129,at:c.now-300000,
+      near:5,known:5,level:c.stats.level,dungeon:other.lb,rate:6000};
+    m.portalLinks={primary:link,last:{...gate,mask:129,landing:hall,at:c.now-100000}};
+    m.portalHunts={[link.wcid]:link};
+    Object.assign(c.bot.host,{CastSelf:()=>true,TryGetKnownSpells:()=>[48,2645],
+      TryGetSpellRecord:id=>({id,power:100,school:3,isSelfTargeted:true})});
+    c.research.itemMagic={travel:{lastRecall:2645,primaryRecall:48}};
+    c.magic={tier:3,training:2,current:138,mana:70,focus:true,caster:true,lastRecall:true,primaryRecall:true,
+      tapers:9,copper:3};
+    d.consider({...pose,objCellId:0x47220001},items,[]);
+    const trip=m.dungeons.open;
+    assert.equal(!!trip,mode==="walk" || mode==="walk-block",mode);
+    if (!trip) continue;
+    assert.ok(trip.outdoor.paid.walkOnly);
+    assert.equal(trip.gate.wcid,410);
+    assert.equal(trip.direct,undefined);
+    assert.equal(trip.phase,"home");
+  }
   for (const mode of ["recall","wrong","refused","stale","closed","near","missing","lost","unpaid"]) {
     const {c,m,d,other,events}=make(true);
     const net=c.research.dungeons.network,gate=net.gates[0];
