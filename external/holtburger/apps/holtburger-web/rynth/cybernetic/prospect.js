@@ -439,8 +439,18 @@ export function passLowerTarget(c,pose,guid,metres,target) {
 // change, a dangerous pursuer or dwindling supplies can end the hold.
 export function productiveGroup(c,pose,live=[]) {
   const hp=c.stats.vitals?.[1];
-  if (c.health?.vitae || !hp || !(hp.current>=.8*hp.max) || c.health?.pressure>.35) return;
-  return recentPeerGroup(c,pose,live);
+  if (!hp || !(hp.current>=.8*hp.max) || c.health?.pressure>.35) return;
+  const group=recentPeerGroup(c,pose,live);
+  if (!group || !c.health?.vitae) return group;
+  // A small residual penalty should not send a well equipped melee
+  // character out of a group that is already paying it off. This is
+  // local only. No network trip or harder encounter is authorized.
+  const stock=c.routeStock?.(),pack=c.pack();
+  if (group.paid>=5 && group.above===0 && c.health.vitae.multiplier>=.9699 &&
+      hp.current>=.95*hp.max && hp.max>=.965*c.health.expected &&
+      staminaFraction(c.stats)>=.5 && c.health.pressure<=.3 && c.health.deficit<=2 &&
+      stock?.active>=4 && stock.elixirs>=2 && pack.kitUses>=8 && pack.burdenPercent<=98)
+    return group;
 }
 
 // Evidence of a paying neighbourhood can also inform a choice to
@@ -459,7 +469,9 @@ export function recentPeerGroup(c,pose,live=[]) {
   const center=[0,1].map(i=>peers.reduce((sum,p)=>sum+p.here[i],0)/peers.length);
   if (m.prospects.losses?.some(r=>r.here && now-r.at<900000 && gap(center,r.here)<144) ||
       peers.filter(p=>gap(center,p.here)<=144).length<3) return;
-  return {center,near:peers.length,total:recent.length,metres:gap(here,center),at:peers.at(-1).at};
+  const paid=peers.filter(p=>now-p.at<=300000 && gap(center,p.here)<=144).length;
+  const above=peers.filter(p=>levels[p.wcid]>level).length;
+  return {center,near:peers.length,total:recent.length,metres:gap(here,center),at:peers.at(-1).at,paid,above};
 }
 
 // Compare the neighbourhood, not just its best creature. Coarse sightings
@@ -1024,7 +1036,7 @@ const ordinary = g => !g.quest && !g.search && !g.nest && !g.investigation &&
 export function fieldStudy(c) {
   const { memory: m, emit } = c;
   const s = m.prospects ??= replayProspects([]);
-  let run, checkAfter = 0, reviewAfter = 0;
+  let run, checkAfter = 0, reviewAfter = 0, returning;
   function start(plan,at=c.now,xp=m.lastXp) {
     s.open = run = { ...plan, start:at, xp, best: plan.metres, remaining: plan.metres, moved: c.now };
     emit("journey", plan);
@@ -1285,12 +1297,24 @@ export function fieldStudy(c) {
         const match=options.find(g=>ordinary(g) && g.kind==="hunt" && g.guid && g.distance<=88 &&
           g.level>=.8*c.stats.level && g.level<=1.2*c.stats.level);
         if (match) return [match,...options.filter(g=>g!==match)];
-        if (group.metres>=110 && !(s.returnAfter>c.now)) {
-          const step=options.find(g=>ordinary(g) && g.kind==="scout" && outside(g) &&
+        // A single 48 m step every 30 s was losing ground to several
+        // ordinary scout legs in between. Finish one short return to a
+        // proven group. Stop on a stalled leg or a dry arrival. Only a
+        // new paid peer can renew the attempt.
+        const repeat=returning?.at===group.at;
+        const close=group.paid>=5 && staminaFraction(c.stats)>=.4 &&
+          c.bot?.combat?.underAttack?.()===false;
+        const advance=repeat && close && c.now<returning.until && group.metres>60 &&
+          group.metres<=returning.from-12;
+        if (advance || !repeat && group.metres>=110 && !(s.returnAfter>c.now)) {
+          const steps=options.filter(g=>ordinary(g) && g.kind==="scout" && outside(g) &&
             gap(xy(g),group.center)<=group.metres-24);
+          const threats=close && steps.length ? approachHazards(c,c.research.regional || [],live) : [];
+          const step=steps.find(g=>!crossesHazard(xy(pose),xy(g),threats));
           if (step) {
+            if (close) returning={at:group.at,from:group.metres,until:advance ? returning.until:c.now+60000};
             s.returnAfter=c.now+30000;
-            emit("field-return",group);
+            emit("field-return",{...group,continuing:advance || undefined});
             return [step,...options.filter(g=>g!==step)];
           }
         }

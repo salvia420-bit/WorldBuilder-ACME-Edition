@@ -113,13 +113,24 @@ export function magicRank(c) {
   const mana=c.stats.vitals?.[5];
   const travelTier=sheet.primaryTie || sheet.secondaryTie ? 4 :
     sheet.tie || sheet.recall || sheet.primaryRecall || sheet.secondaryRecall ? 3 : 0;
+  const travel=c.research.itemMagic.travel;
+  const aim=sheet.focus && sheet.tapers && m.auraAt!=null && m.auraAt<=c.now &&
+    travel.tie && travel.recall && c.kitUses>=5 && c.stats.level>=7 ?
+      (c.stats.level>=18 && travel.primaryTie && travel.primaryRecall ? 4 : c.stats.level>=12 ? 3:2) : 1;
+  // A looted tier III scroll in a tier II book used to bypass both
+  // attribute pricing and the pace limit until the spell was usable.
+  // A proven caster can prepare the mana for a full-cost recall before
+  // visiting the scrivener. Urgent health and burden ranks run first.
+  const transit=aim>=3 && sheet.tier>=2 && c.kitUses>=6 && c.life?.conversion?.training>=2 &&
+    c.health?.pressure<=.3 && c.health.deficit<3 && !c.health.vitae && !(c.health.load?.percent>100);
   const costs=sheet.auras.map(a=>a.spell?.mana || 0);
   const needed=Math.max(0,...costs,travelTier ? 50 : 0);
   // Field could afford two of four tier I casts after dying. Budget
   // the learned set at listed cost, up to the 50 mana of one recall.
   // Conversion savings are uncertain. Preserve the single-spell floor
   // and defer the extra ranks during health or supply recovery.
-  const auraBudget=sheet.focus && sheet.tapers>0 && m.auraAt!=null && m.auraAt<=c.now && c.kitUses>=6 &&
+  const auraBudget=transit && row.current>=travelSpells.recall[2] ? 50 :
+    sheet.focus && sheet.tapers>0 && m.auraAt!=null && m.auraAt<=c.now && c.kitUses>=6 &&
     c.life?.conversion?.training>=2 && c.health?.pressure<=.3 && c.health.deficit<3 && !c.health.vitae
     ? Math.min(50,costs.reduce((a,b)=>a+b,0)) : 0;
   if (needed && mana?.max>0 && mana.max<Math.max(needed+10,auraBudget) && Number.isInteger(mana.ranks) &&
@@ -133,14 +144,10 @@ export function magicRank(c) {
   // Reading only at the current tier used to make the next tier
   // unattainable. After a verified cast, start building toward II and
   // the tier III travel spells. Pace that investment alongside melee.
-  const travel=c.research.itemMagic.travel;
-  const aim=sheet.focus && sheet.tapers && m.auraAt!=null && m.auraAt<=c.now &&
-    travel.tie && travel.recall && c.kitUses>=5 && c.stats.level>=7 ?
-      (c.stats.level>=18 && travel.primaryTie && travel.primaryRecall ? 4 : c.stats.level>=12 ? 3:2) : 1;
   const tier=Math.max(learned,aim);
   if (!(row.base<TIER_DEFAULTS[tier-1] && row.current<TIER_DEFAULTS[tier-1])) return;
   let order={group:"skills",id:itemSkill,key:"skills:"+itemSkill,before:row.ranks,cost:row.nextCost};
-  if (aim>learned && sheet.tier>=learned) {
+  if (aim>sheet.tier && sheet.tier>=1) {
     if (m.practiceAfter>c.now) return;
     // ACC's (Focus + Self) / 4 also helps Mana Conversion via the
     // same attributes. Compare the marginal cost of four points with
@@ -155,11 +162,11 @@ export function magicRank(c) {
       }
     }
     // Small individual awards never build a double balance while
-    // cheaper ranks are available. After eight rank costs have been
-    // earned since the previous purchase, save for one rank. Let go
-    // on pressure, a health deficit or a pause in earnings.
+    // cheaper ranks are available. A stocked caster preparing travel
+    // can reserve one rank after earning three times its cost. Stop
+    // saving on pressure, a health deficit or a pause in earnings.
     if (order.cost*2>c.stats.unspentXp) {
-      if (!(m.lastXp-m.practiceXp>=8*order.cost && c.health?.pressure<.3 &&
+      if (!(m.lastXp-m.practiceXp>=(transit ? 3:8)*order.cost && c.health?.pressure<.3 &&
             c.health.deficit<3 && !c.health.vitae && c.now-m.metrics.lastXpMs<45000)) return;
       if (c.stats.unspentXp<order.cost) return {saving:true,cost:order.cost};
     }

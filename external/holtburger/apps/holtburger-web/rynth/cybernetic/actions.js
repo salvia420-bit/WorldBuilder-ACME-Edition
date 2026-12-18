@@ -219,12 +219,25 @@ export function transactions(c) {
       if (sent && c.bot.loot) c.bot.loot.deferNewCorpses = true;
     }
     m.pending = { ...order, at: c.now, sent };
+    if (sent && order.spell && ["tie","portal-recall","recall"].includes(kind)) {
+      const mana=c.stats.vitals?.[5]?.current;
+      if (Number.isInteger(mana) && mana>0) m.pending.manaBefore=mana;
+    }
     emit("issue", m.pending);
     return sent;
   }
   function reconcile(pose, items) {
     const p = m.pending;
     if (!p) return;
+    if (p.manaBefore && !p.fallback) {
+      // Regeneration can tick before casting or during portal space.
+      // Record the first visible debit, never the net change on landing.
+      const mana=c.stats.vitals?.[5]?.current;
+      if (Number.isInteger(mana) && mana>=0 && p.manaAfter==null) {
+        if (mana>=p.manaBefore) p.manaBefore=mana;
+        else p.manaAfter=mana;
+      }
+    }
     const sold=p.kind==="sell" && p.batch && receipt(p,items);
     const ok = p.batch ? !!sold && (!sold.remaining.length || c.now-p.at>=8000) :
       confirmed(p,{stats:c.stats,items,pose,host:h});
@@ -312,7 +325,9 @@ export function transactions(c) {
         }
       }
       emit(tie ? "magic-link":"magic-recall",{ok:ok && !p.fallback,spell:p.spell,
-        slot:p.slot,wcid:p.wcid,duration:c.now-p.at,destination:p.destination,fallback:p.fallback});
+        slot:p.slot,wcid:p.wcid,duration:c.now-p.at,destination:p.destination,fallback:p.fallback,
+        ...(p.manaAfter!=null && {manaBefore:p.manaBefore,manaAfter:p.manaAfter,
+          manaDrop:p.manaBefore-p.manaAfter,conversion:c.life?.conversion?.current})});
     }
     if (p.kind === "talk" && p.quest?.startsWith("warden-") && m.trip) {
       m.trip.spoken = true;

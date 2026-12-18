@@ -805,6 +805,33 @@ test("four learned weapon spells can earn a recovery reserve after a confirmed c
   assert.equal(buying(),true);
 });
 
+test("a learned but unusable third tier still prices Focus, Self and full recall mana",()=>{
+  const {c,m,row,sheet,host}=ready();
+  host.TryGetKnownSpells=()=>[35,1613];
+  Object.assign(row,{base:101,current:105,ranks:96,nextCost:69956});
+  sheet();
+  assert.equal(c.magic.tier,2);
+  assert.equal(c.magic.auras[0].highest,3);
+  c.life={conversion:{training:2}};
+  c.health={pressure:.1,deficit:1,load:{percent:88}};
+  c.stats.attributes={6:{base:10,ranks:0,nextCost:110}};
+  const mana=c.stats.vitals[5]={current:40,max:40,ranks:30,nextCost:250};
+  c.stats.unspentXp=70000;
+  m.auraAt=c.now-1;
+  assert.equal(magicRank(c).key,"vitals:5");
+  mana.max=50;
+  assert.equal(magicRank(c).key,"attributes:6");
+  m.practiceAfter=c.now+5000;
+  assert.equal(magicRank(c),undefined);
+  c.now+=5000;
+  c.stats.unspentXp=100;
+  m.metrics.lastXpMs=c.now;
+  m.lastXp=330;m.practiceXp=0;
+  assert.deepEqual(magicRank(c),{saving:true,cost:110});
+  m.lastXp--;
+  assert.equal(magicRank(c),undefined);
+});
+
 test("a live aura receipt can fund practice to the next tier without a higher scroll in the book",()=>{
   const {c,m,host,row,sheet}=ready();
   host.TryGetKnownSpells=()=>[35];
@@ -1228,6 +1255,23 @@ test("a link requires an explicit ACE magic message for the outstanding spell",(
   assert.equal(m.magicLink.wcid,509);
   assert.equal(linkCandidate(c,pose,[stone]),undefined);
   assert.deepEqual(sent,[[89,2644]]);
+});
+
+test("a confirmed spell recall preserves the observed mana drop through regeneration and landing",()=>{
+  const {tx,c,m,items,stone,pose,landing,events}=traveller();
+  m.magicLink={...stone,at:c.now};
+  c.life={conversion:{current:47}};
+  const mana=c.stats.vitals[5];
+  mana.current=57;
+  assert.equal(tx.issue(linkedRecall(c,landing,{kind:"recall",key:"recall",from:landing})),true);
+  for (mana.current of [58,22,23]) {
+    c.now+=500;
+    tx.reconcile(landing,items);
+  }
+  m.pending.destination=pose.objCellId;
+  tx.reconcile(pose,items);
+  const [,e]=events.find(([k])=>k==="magic-recall");
+  assert.deepEqual([e.ok,e.spell,e.manaBefore,e.manaAfter,e.manaDrop,e.conversion],[true,1635,58,22,36,47]);
 });
 
 test("an interrupted Lifestone Recall can fall back to ordinary recall once, never after a teleport",()=>{

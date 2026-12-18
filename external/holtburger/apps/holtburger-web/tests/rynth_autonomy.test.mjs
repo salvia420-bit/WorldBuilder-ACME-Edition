@@ -4938,6 +4938,49 @@ test("a good group holds the field only while current, safe, supplied and approp
   assert.equal(productiveGroup(c,pose),undefined);
 });
 
+test("finish one short walk back to a paying group while clearing minor vitae",()=>{
+  for (const mode of ["paid","dry","early","strong","stuck","unsafe","burden","supplies","aura","stamina","loss"]) {
+    const {c,m,s,study,events}=rangeFixture();
+    c.stats.level=34;
+    c.health={vitae:{multiplier:mode==="loss"?.95:.98},pressure:.1,deficit:1,expected:51};
+    c.bot={combat:{underAttack:()=>false}};
+    c.research={creatureLevels:{44:mode==="strong"?35:30,99:80},regional:[]};
+    c.routeStock=()=>({active:mode==="aura"?3:4,elixirs:mode==="supplies"?0:4});
+    c.pack=()=>({kits:12,kitUses:180,burdenPercent:mode==="burden"?101:88});
+    if(mode==="stamina")c.stats.vitals[3].current=15;
+    s.recent=[];
+    const step=x=>({...pose,kind:"scout",x,distance:48});
+    const site=step(206);
+    for(let i=0;i<(mode==="early"?4:8);i++)
+      evidence(s,"combat-yield",{at:c.now-10000*(8-i),pose:site,gain:5000,wcid:44});
+    if(mode==="unsafe")c.research.regional=[{...step(105),wcid:99}];
+    const steer=x=>study.steer([step(x-48),step(x+48)],step(x),[])[0].x;
+    if(!["paid","stuck","dry"].includes(mode)) {
+      assert.equal(steer(6),-42,mode);
+      continue;
+    }
+    assert.equal(steer(6),54);
+    m.elapsed+=7000;
+    if(mode==="stuck") {
+      assert.equal(steer(6),-42);
+      continue;
+    }
+    if(mode==="dry") {
+      m.elapsed+=60000;
+      assert.equal(steer(54),6);
+      continue;
+    }
+    assert.equal(steer(54),102);
+    m.elapsed+=7000;
+    assert.equal(steer(102),150);
+    m.elapsed+=7000;
+    assert.equal(steer(150),102);
+    m.elapsed+=31000;
+    assert.equal(steer(54),6);
+    assert.equal(events.filter(e=>e.type==="field-return" && e.continuing).length,2);
+  }
+});
+
 test("a mixed mean can conceal a shortage of near-level fights, with no departure in shadow",()=>{
   for (const mode of ["shadow","field","productive","threat","unmeasured","protected"]) {
     const {c,m,study,s,target,options,events}=rangeFixture();
