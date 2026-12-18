@@ -1666,6 +1666,28 @@ test("repeated outdoor awards can suggest a peer area without transferring perso
   assert.equal(pick(),undefined);
 });
 
+test("an empty search across a tile boundary discourages another long walk until new evidence arrives",()=>{
+  for (const mode of ["empty","personal","fresh","local","pair","duplicate","short","outside","expired","inner"]) {
+    const {c,m,s,target}=rangeFixture();
+    c.stats.level=35;
+    c.pack=()=>({kits:2,kitUses:26});
+    c.health={pressure:.1,deficit:0};
+    const a={...target,objCellId:target.objCellId+(mode==="short"?0:0x6000000),wcid:233,samples:3,level:30};
+    c.research={creatureLevels:{8:8,233:30},grounds:[a],regional:[]};
+    m.yields={233:{n:4,sum:20800}};
+    const pick=()=>challengePlan(c,pose,{low:true,level:35,mean:8,typical:1000});
+    const [x,y]=pick().center;
+    s.cooldowns.push({radius:100,center:[x+(mode==="outside"?144:mode==="inner"?80:96),y+(mode==="outside"?0:48)],
+      until:c.now+(mode==="expired"?0:6200000)});
+    if (mode==="personal" || mode==="fresh") {
+      for(let i=0;i<3;i++) evidence(s,"combat-yield",{pose:a,wcid:233,at:c.now-(mode==="fresh"?1000:2000000)-i*1000,gain:5000});
+    }
+    if (mode==="local" || mode==="inner") c.fieldSightings=new Map([[12,{...a,at:c.now}]]);
+    if (mode==="pair" || mode==="duplicate") c.research.regional=[0,mode==="pair"?12:0].map(dx=>({...a,x:a.x+dx,via:"placed"}));
+    assert.equal(!!pick(),["fresh","local","pair","short","outside","expired"].includes(mode),mode);
+  }
+});
+
 test("one distant sighting in a weak field can be rehabilitated by local XP or a second report",()=>{
   const {c,m,target}=rangeFixture();
   c.stats.level=30;

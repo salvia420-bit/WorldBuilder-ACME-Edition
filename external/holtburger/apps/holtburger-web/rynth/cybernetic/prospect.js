@@ -21,6 +21,7 @@ const interruptedWait = 120000;
 const retryWait = 300000;
 const reviewApproach = 1800000;
 const personalWindow = 21600000;
+const emptySearchRadius = 100;
 
 // A chase can end two squares away from the selected group. If an
 // arrived hunt ends in a fatal retreat, keep the actual loss position
@@ -1064,6 +1065,12 @@ export function challengePlan(c,pose,review,remote,town,alternatives) {
     // evidence than more reports of one creature. The added credit
     // offsets 600 m of walking and excludes a crowded approach.
     const sites=new Set(placed.map(q=>xy(q).join(","))).size;
+    // Clean walked another 2 km for a marker 107 m from an empty
+    // search. Check the whole 144 m neighbourhood for costly returns.
+    // Keep short visits, fresh evidence and distinct spawn locations.
+    if (!remote && !short && p.metres>=600 && !p.local && sites<2 &&
+        s.cooldowns.some(q=>q.radius===emptySearchRadius && q.until>now && gap(q.center,p.center)<144) &&
+        !recentPeer(p)) continue;
     // A single map marker over a kilometre away is a poor reason
     // to spend several minutes walking to a lower band. A second
     // placement, a sighting or actual peer awards can change that.
@@ -1270,7 +1277,7 @@ export function fieldStudy(c) {
       withdrawalAt:reason==="withdrawal" && run.challenge && fieldXp!=null ? c.now : undefined,
       stallAt: reason==="stalled" && run.challenge && run.arrived==null && run.remaining<=240 &&
         run.target>=.8*run.level && run.target<=1.2*run.level ? c.now : undefined,
-      radius:reason === "no-match" ? 100 : undefined });
+      radius:reason === "no-match" ? emptySearchRadius : undefined });
     delete s.open;
     run = null;
   }
