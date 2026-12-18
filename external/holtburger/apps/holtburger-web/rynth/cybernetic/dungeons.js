@@ -6,7 +6,7 @@ import { distance } from "./trail.js";
 import { routeExposure } from "./landscape.js";
 import { nearLevel } from "./route_graph.js";
 import { selectRoute } from "./route_policy.js";
-import { focusSellers, localAlternative, localPreparation, paidStall, pawnBuyers } from "./resupply.js";
+import { buyerReturn, focusArrival, focusSellers, localAlternative, localPreparation, paidStall, pawnBuyers } from "./resupply.js";
 import { studyTier } from "./item_magic.js";
 import { healer, retrySupplier, tradeRoom, paidOffers, repeatedLoad } from "./economy.js";
 import { poorAward } from "./yields.js";
@@ -1531,6 +1531,10 @@ export function dungeonStudy(c,field) {
         c.now - (m.metrics.exitMs || 0) < 120000) return;
     check = c.now + 15000;
     const { options:eligible, transfer:route, ...assessment } = assessSites(c,pose,items,false,false,live,supplyOnly);
+    // The physical bind can already be in the destination town. Let
+    // the ordinary return order below consider the same counter first.
+    if (route?.home && route.plan?.focusSeller &&
+        buyerReturn(c,pose,items,live)===route.plan.focusSeller) return;
     if (compare) {
       const plan=route?.plan;
       if (!plan?.paid || !plan.dungeon || !(plan.target>=.8*c.stats.level) ||
@@ -1878,17 +1882,11 @@ export function dungeonStudy(c,field) {
         return finish("arrived");
       }
       if (run.outdoor?.focusSeller) {
-        const stall=focusSellers(c,items).find(s=>s.key===run.outdoor.focusSeller);
         // Sanamar can have a weak creature on the landing pad. Save
         // the destination through combat. townCounters checks the
         // live threat scan again before allowing a walk or purchase.
-        if (!stall || !outside(pose) || !(distance(pose,stall.p)<=270) ||
-            hp.current<.75*hp.max) return finish("reassess");
-        m.focusVisit={key:stall.key,price:stall.price,...(stall.scroll && {scroll:stall.scroll}),
-          ...(stall.component && {component:stall.component}),
-          arrivedAt:c.now,until:c.now+300000};
-        m.shopAfter=c.now;
-        return finish("arrived");
+        return finish(hp.current>=.75*hp.max && focusArrival(c,items,run.outdoor.focusSeller,pose)
+          ? "arrived" : "reassess");
       }
       if (run.outdoor?.supplier) {
         const town=network.towns.find(t=>t.gate.wcid===run.town);

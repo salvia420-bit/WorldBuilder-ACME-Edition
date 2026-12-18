@@ -66,6 +66,19 @@ export function focusSellers(c,items) {
   return out;
 }
 
+// The same merchant can be reached directly from the lifestone or
+// through the Town Network. Check the book and the arrival afresh.
+export function focusArrival(c,items,key,pose) {
+  if (!pose?.objCellId || isEnvCellId(pose.objCellId) || !c.magic?.caster) return;
+  const stall=focusSellers(c,items).find(s=>s.key===key);
+  if (!stall || !(distance(pose,stall.p)<=270)) return;
+  const {price,scroll,component}=stall;
+  c.memory.focusVisit={key,price,...(scroll && {scroll}),...(component && {component}),
+    arrivedAt:c.now,until:c.now+300000};
+  c.memory.shopAfter=c.now;
+  return true;
+}
+
 // Field sold twenty gems, missed two doors and left with dozens of
 // weapons and scrolls. A different town is worthwhile only for a
 // substantial, saleable load and a proven, broad-access counter.
@@ -502,6 +515,28 @@ function homeBuyer(c,items) {
   return best?.key;
 }
 
+// Holtburg's journeyman is 159 m from the bind. A hunter can be too
+// far to see him in the local counter list and too close to justify
+// entering the network. Compare the two walks before spending a recall.
+function homeSpell(c,pose,items) {
+  const {memory:m,now,health,magic:s}=c;
+  if (!s?.focus || !(s.tier>=2 && m.auraAt!=null && m.auraAt<=now &&
+      now-m.metrics?.lastXpMs>=90000 && health?.pressure<=.65 && health.deficit<=5 &&
+      (!health.vitae || health.vitae.multiplier>=Math.fround(.95)) &&
+      c.bot.host.TryGetBurden?.()<=95) ||
+      m.prospects?.open || m.dungeons?.open || m.research?.pair || m.burdenHold ||
+      m.saleVisit?.until>now || m.resupply?.until>now || m.focusVisit?.until>now ||
+      m.injury?.at>now-30000 || m.magicShopAfter>now) return;
+  let best;
+  for (const offer of focusSellers(c,items)) {
+    const metres=distance(m.returnPoint,offer.p);
+    if (!(metres<=200 && distance(pose,offer.p)-metres>=360)) continue;
+    if (!best || offer.priority<best.priority || offer.priority===best.priority && metres<best.metres)
+      best={key:offer.key,priority:offer.priority,metres};
+  }
+  return best?.key;
+}
+
 // A jewellery duplicate can pay for a kit, but shops selling kits
 // often exclude jewellery. Seek terms from a nearby outdoor specialist
 // after repeat failures at the indoor counter. Never assume a sale.
@@ -517,7 +552,7 @@ export function buyerReturn(c,pose,items,live,prepare=false) {
       !bot.host.RecallToLifestone || !(bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0) ||
       bot.combat.locked || !Array.isArray(live) || !prepare && (bot.combat.underAttack?.()!==false ||
         live.some(p=>p.kind==="creature" && !(distance(pose,p)>48)))) return;
-  if (c.kitUses>=6) return homeBuyer(c,items);
+  if (c.kitUses>=6) return homeBuyer(c,items) || homeSpell(c,pose,items);
   if (prepare || !buyers?.length || count(items,273)>=100 ||
       !(c.kitUses===0 && !items.some(healingKit) || c.kitUses===1 && lowKit(items,1))) return;
   const room=bot.host.TryGetPackRoomCached?.();

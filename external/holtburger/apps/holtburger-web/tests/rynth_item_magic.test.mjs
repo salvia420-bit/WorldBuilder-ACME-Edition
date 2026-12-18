@@ -7,7 +7,7 @@ import {chargeOrder,sendCharge} from "../rynth/cybernetic/mana_charge.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {magicInventory,magicMarket,magicNeeds,magicOrder,tryShopStairs} from "../rynth/cybernetic/magic_shop.js";
 import {missingAura,weaponMagic,weaponReadiness} from "../rynth/cybernetic/weapon_magic.js";
-import {localPreparation} from "../rynth/cybernetic/resupply.js";
+import {buyerReturn,focusArrival,localPreparation} from "../rynth/cybernetic/resupply.js";
 import {focusTrip,scrollRest} from "../rynth/cybernetic/dungeons.js";
 import {starterSkills} from "../rynth/cybernetic/character.js";
 import {computeSkillBudget} from "../plugins/character-creation.js";
@@ -748,7 +748,7 @@ test("a trained traveller studies the next tier on a paid visit and keeps Rynth'
     itemType:8192,stackSize:1}],room);
   assert.equal(read().spell,1635);
   for(const [obj,key,value] of [[m,"auraAt",undefined],[c.life.conversion,"current",39],
-      [row,"current",114],[c.stats.vitals[5],"max",49],[c,"kitUses",5],
+      [row,"current",99],[c.stats.vitals[5],"max",49],[c,"kitUses",5],
       [money,"stackSize",4000],[room.main,"free",2],[c.life.conversion,"training",1]]) {
     const old=obj[key];obj[key]=value;
     assert.equal(offer(2903),undefined,key);
@@ -766,6 +766,47 @@ test("a trained traveller studies the next tier on a paid visit and keeps Rynth'
   assert.equal(offer(2784).spell,1614);
   assert.equal(offer(688).amount,4);
   assert.equal(c.magic.tier,3);
+});
+
+test("recall directly to a verified nearby scrivener and recheck the arrival",()=>{
+  const {c,m,items,host,pose,room,money,row,sheet}=traditional();
+  const home={...pose,objCellId:0xa9b40019,at:c.now-300000};
+  const p={...home,x:home.x+159,wcid:20213,name:"Journeyman Scrivener of Item Magic",kind:"vendor",via:"placed"};
+  const away={...home,objCellId:0xa6b40019,x:home.x+46};
+  Object.assign(m,{meleeBuild:true,level:28,elapsed:c.now,auraAt:c.now-20,returnPoint:home,markets:{}});
+  m.metrics.lastXpMs=c.now-120000;
+  c.health={pressure:.36,deficit:3};
+  c.research.trade={};
+  c.research.magicVendors=[p];
+  const report={basis:"observation",name:p.name,kind:"vendor",predicate:"openedShop",
+    wcid:p.wcid,value:p.objCellId,samples:1};
+  c.research.evidence=[report];
+  c.life={conversion:{training:2,current:50}};
+  items.push({wcid:15269},{wcid:20631,stackSize:8},{wcid:689,stackSize:4});
+  host.TryGetPackRoomCached=()=>room;
+  host.TryGetBurden=()=>89;
+  host.RecallToLifestone=()=>true;
+  money.stackSize=65000;
+  row.current=row.base=119;
+  c.stats.vitals[5].max=85;
+  sheet();
+  const ask=(at=away,live=[])=>buyerReturn(c,at,items,live);
+  const key=ask();
+  assert.match(key,/^shop:20213:/);
+  assert.equal(m.focusVisit,undefined);
+  assert.equal(ask(home),undefined);
+  assert.equal(ask(away,[{...away,kind:"creature"}]),undefined);
+  for(const [obj,k,v] of [[report,"samples",0],[m.metrics,"lastXpMs",c.now-30000],[m,"assignment",{}],
+      [m,"recallAfter",c.now+1],[m,"prospects",{open:{}}],[c.health,"pressure",.7],
+      [m,"magicShopAfter",c.now+1000],[home,"at",c.now-7200000],[m,"pending",{}]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(ask(),undefined,k);
+    obj[k]=old;
+  }
+  assert.equal(focusArrival(c,items,key,away),undefined);
+  assert.equal(focusArrival(c,items,key,home),true);
+  assert.equal(m.focusVisit.scroll,2903);
+  assert.equal(ask(),undefined);
 });
 
 test("a proven caster out of tapers can return to a confirmed component seller",()=>{
@@ -1001,6 +1042,27 @@ test("a live aura receipt can fund practice to the next tier without a higher sc
   assert.equal(magicRank(c).id,32);
   c.kitUses=0;
   assert.equal(magicRank(c),undefined);
+});
+
+test("a recovered melee caster with light vitae still compares cheaper attributes before recall",()=>{
+  const {c,m,row,sheet}=ready();
+  Object.assign(row,{current:114,base:115,nextCost:69906});
+  c.kitUses=30;
+  c.stats.vitals[5].max=85;
+  c.stats.unspentXp=13000;
+  c.stats.attributes={5:{base:69,ranks:59,nextCost:3300},6:{base:70,ranks:60,nextCost:3500}};
+  c.health={pressure:.5,deficit:4,vitae:{multiplier:Math.fround(.95)},load:{percent:85}};
+  c.life={conversion:{training:2,current:48}};
+  m.auraAt=c.now-10;
+  sheet();
+  assert.equal(magicRank(c).key,"attributes:5");
+  for(const [obj,k,v] of [[m,"practiceAfter",c.now+1000],[c.health,"pressure",.7],
+      [c.health,"deficit",6],[c.health.vitae,"multiplier",.94],[c.health.load,"percent",96],
+      [c.stats.vitals[1],"current",80],[c.stats.vitals[3],"current",35],[c,"kitUses",19]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(magicRank(c),undefined,k);
+    obj[k]=old;
+  }
 });
 
 test("practice compares four Focus or Self points with a skill rank and waits for the real increase",()=>{

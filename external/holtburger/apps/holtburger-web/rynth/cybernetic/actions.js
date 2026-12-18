@@ -11,7 +11,7 @@ import { nearEntrance } from "./dungeons.js";
 import { sameLanding } from "./recall_magic.js";
 import { trophyResult } from "./trophies.js";
 import { exitArrival } from "./surface.js";
-import { paidStall } from "./resupply.js";
+import { focusArrival, paidStall } from "./resupply.js";
 import { rationConfirmed, rationPrompt, sendRation } from "./rations.js";
 import { rememberSupply } from "./stamina.js";
 import { charged, sendCharge } from "./mana_charge.js";
@@ -467,7 +467,7 @@ export function transactions(c) {
       // two-minute delay was enough to walk straight out of town.
       const trade=c.research?.trade && m.meleeBuild && m.quests?.earlyExit && !p.network;
       m.shopAfter = c.now + (p.supplier || p.buyer || trade ? 0 : 120000);
-      if (p.buyer) {
+      if (p.buyer && !focusArrival(c,items,p.buyer,pose)) {
         m.saleAfter=c.now+3600000;
         m.saleVisit={key:p.buyer,until:c.now+120000};
       }

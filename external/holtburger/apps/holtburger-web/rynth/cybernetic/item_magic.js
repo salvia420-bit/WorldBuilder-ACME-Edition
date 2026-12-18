@@ -99,7 +99,8 @@ export function itemSheet(c,items) {
 // visit. Keep the combat and travel caps on the actual character sheet.
 export function studyTier(c) {
   const {magic:s,memory:m,life,now}=c;
-  return s?.focus && s.tier>=2 && s.tier<4 && s.current>=TIER_DEFAULTS[s.tier]-20 &&
+  return s?.focus && s.tier>=2 && s.tier<4 && s.current>=TIER_DEFAULTS[s.tier]-35 &&
+    Math.max(s.current,s.base || 0)>=TIER_DEFAULTS[s.tier]-20 &&
     m.auraAt!=null && m.auraAt<=now && life?.conversion?.training>=2 &&
     life.conversion.current>=40 && c.kitUses>=6 && c.stats?.vitals?.[5]?.max>=50
     ? s.tier+1 : s?.tier;
@@ -163,7 +164,15 @@ export function magicRank(c) {
     // ACC's (Focus + Self) / 4 also helps Mana Conversion via the
     // same attributes. Compare the marginal cost of four points with
     // one direct skill rank. Reprice after each confirmed increase.
-    if (c.life?.conversion?.training>=2 && c.kitUses>=6 && c.health?.pressure<=.3 &&
+    // Modest vitae can hide an inexpensive Focus or Self rank for an
+    // entire hunting trip. Compare those prices as the next tier nears.
+    // The existing health reserve still has priority in affordable().
+    const hp=c.stats.vitals[1],st=c.stats.vitals[3];
+    const preparing=studyTier(c)>sheet.tier && c.kitUses>=20 && c.health?.pressure<.7 &&
+      c.health.deficit<=5 && c.health.load?.percent<=95 &&
+      (!c.health.vitae || c.health.vitae.multiplier>=Math.fround(.95)) &&
+      hp?.max>0 && hp.current>=.85*hp.max && st?.max>0 && st.current>=.35*st.max;
+    if (preparing || c.life?.conversion?.training>=2 && c.kitUses>=6 && c.health?.pressure<=.3 &&
         !c.health.vitae && c.health.deficit<3 && !(c.health.load?.percent>100)) {
       for (const id of [6,5]) {
         const a=c.stats.attributes?.[id], key="attributes:"+id;
