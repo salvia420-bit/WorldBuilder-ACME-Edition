@@ -1,11 +1,11 @@
 // A productive loop never trips the XP watchdog. Use the path actually
 // travelled, including motion between fights, to detect a return to it.
 import { isEnvCellId, worldX, worldY } from "../nav_frame.js";
-import { distance } from "./trail.js";
+import { distance, trailOverlap } from "./trail.js";
 import { healer } from "./economy.js";
 import { crossesWall } from "./terrain.js";
 import { avoidLoss, screenedResident, trialContact } from "./prospect.js";
-import { awareness } from "./awareness.js";
+import { awareness, fieldStep } from "./awareness.js";
 
 const point = p => [worldX(p.objCellId, p.x), worldY(p.objCellId, p.y)];
 const separation = ([x,y], [a,b]) => Math.hypot(x-a, y-b);
@@ -692,10 +692,33 @@ function fieldLegs(options, m, pose, diverting) {
   return passable;
 }
 
+// Prefer a fresh strip of ground before the larger loop detector fires.
+// Never remove a way out or displace a live target, supply or test.
+function freshScout(options,m,pose) {
+  const eligible=g=>fieldStep(g) && !g.stallApproach && !g.comparison && !g.trophy &&
+    (!g.test || g.test.name==="scout" && !g.test.parked);
+  const first=options[0];
+  if (!eligible(first) || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
+      m.assignment || m.dungeons?.open || m.prospects?.open || m.research?.pair ||
+      m.withdrawing || m.danger?.until>m.elapsed || !m.roaming.recent?.length) return options;
+  const here=point(pose), cost=g=>trailOverlap(m.roaming.recent,m.elapsed,here,point(g));
+  const prior=cost(first);
+  if (prior<10) return options;
+  let best, gain=0;
+  for (const g of options.slice(1)) {
+    if (!eligible(g) || g.score<first.score-36) continue;
+    const saved=prior-cost(g), value=saved+(g.score-first.score);
+    if (saved>=10 && value>gain) { best=g; gain=value; }
+  }
+  return preferRoute(options,best);
+}
+
 export function roamOptions(options, m, pose, diverting=false) {
   options = fieldLegs(options, m, pose, diverting);
   const s = m.roaming;
-  if (!options.length || !s || (!s.departing && !(s.avoidUntil > m.elapsed))) return options;
+  if (!options.length || !s) return options;
+  if (!s.departing && !diverting) options=freshScout(options,m,pose);
+  if (!s.departing && !(s.avoidUntil > m.elapsed)) return options;
   // Do not displace urgent work, handoffs or an accepted assignment.
   const priority = g => !field(g) && (g.kind !== "shop" || g.priority >= 100 || g.distance < 5);
   // A nearby live encounter can still be used. Old spawn estimates,

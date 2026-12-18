@@ -1,6 +1,7 @@
 // Personal evidence for journeys beyond the local planner's horizon.
 // A square is a sample of returns, never a target for an interaction.
 import { worldXY } from "../nav_frame.js";
+import { trailOverlap } from "./trail.js";
 import { staminaFraction } from "./provision.js";
 import { poorAward } from "./yields.js";
 import { contractQuarry, reportLocations } from "./contracts.js";
@@ -1566,7 +1567,11 @@ export function fieldStudy(c) {
         const closest=Math.hypot(u-dx*ahead/length,v-dy*ahead/length);
         danger=Math.max(danger,2.5*(96-closest),2*(110-gap(point,loss.here)));
       }
-      const base=gap(point,run.center) + 2.5 * (36 - clearance) + danger;
+      // Break near ties on approach. Once inside the search area,
+      // spread out instead of circling the same empty centre.
+      const overlap=run.contract || run.trial ? 0 : trailOverlap(m.roaming?.recent,c.now,here,point);
+      const base=gap(point,run.center) + 2.5 * (36 - clearance) + danger +
+        overlap*(run.arrived==null ? .16 : .85);
       return {g,base,extra:exposure(here,point,low)};
     }
     const ranked=scouts.map(cost).sort((a,b)=>a.base-b.base);

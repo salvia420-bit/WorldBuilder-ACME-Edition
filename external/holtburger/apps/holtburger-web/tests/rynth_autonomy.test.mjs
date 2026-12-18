@@ -307,6 +307,34 @@ test("a successful scout does not immediately walk the same ground backwards unl
   assert.equal(roamOptions([back,next],m,from)[0],back);
 });
 
+test("ordinary exploration favours fresh ground before declaring a loop, including halfway across a leg",()=>{
+  const from={objCellId:0x9eb40039,x:184,y:80,z:7};
+  const east={...from,objCellId:0x9fb40009,x:40,kind:"scout",score:90,distance:48};
+  const north={...from,y:128,kind:"scout",score:81,distance:48};
+  const here=worldX(from.objCellId,from.x),y=worldY(from.objCellId,from.y);
+  const m={elapsed:800000,roaming:{recent:[{at:710000,xy:[here+24,y]}]}};
+  const choose=(a=east,b=north,diverting=false)=>roamOptions([a,b],m,from,diverting);
+  const [first,fallback]=choose();
+  assert.equal(first.y,north.y);
+  assert.equal(first.avoidedPath,true);
+  assert.equal(fallback,east);
+  assert.equal(choose(east,north,true)[0],east);
+  assert.equal(choose(east,{...north,score:20})[0],east);
+  assert.equal(roamOptions([east],m,from)[0],east);
+  for(const extra of [{retreat:true},{quest:"a"},{comparison:1},{kind:"hunt",guid:3},{kind:"shop"},
+      {journey:"a"},{avoidLevel:55},{dungeon:true},{stallApproach:"shop"},{test:{name:"scout",parked:true}}]) {
+    const protectedLeg={...east,...extra};
+    assert.equal(choose(protectedLeg)[0],protectedLeg);
+  }
+  m.prospects={open:{key:"a"}};
+  assert.equal(choose()[0],east);
+  delete m.prospects;
+  m.roaming.recent[0]={at:200000,xy:[here+48,y+4]};
+  assert.equal(choose()[0].y,north.y);
+  m.elapsed++;
+  assert.equal(choose()[0],east);
+});
+
 test("a field diversion can reverse the last climb when the remaining descents lead into a group",()=>{
   const from={objCellId:0x95d3000f,x:47,y:146,z:169};
   const down={...from,x:12,y:176,kind:"scout",distance:48};
@@ -1056,6 +1084,21 @@ test("an active journey bends around a live lower group without reversing or avo
     assert.equal(first.y,level===8?around.y:direct.y);
     assert.equal(events.some(e=>e.type==="journey-detour"),level===8);
     assert.equal(study.steer([direct,reverse],pose,[threat])[0].x,direct.x);
+  }
+});
+
+test("a journey prefers the unsearched side of a fork without walking away from the destination",()=>{
+  const {c,m,study}=rangeFixture();
+  c.stats.level=25;
+  c.research={creatureLevels:{8:8,44:20},regional:[]};
+  c.pack=()=>({kits:1,kitUses:6});
+  const step={...pose,kind:"scout",distance:48,x:pose.x+44};
+  const north={...step,y:pose.y+19}, south={...step,y:pose.y-19}, back={...step,x:pose.x-48};
+  const track=g=>({at:m.elapsed-70000,xy:[worldX(g.objCellId,g.x),worldY(g.objCellId,g.y)]});
+  for(const [old,fresh] of [[north,south],[south,north]]) {
+    m.roaming={recent:[track(old)]};
+    assert.equal(study.steer([old,back,fresh],pose)[0].y,fresh.y);
+    assert.equal(study.steer([old,back],pose)[0].x,old.x);
   }
 });
 
