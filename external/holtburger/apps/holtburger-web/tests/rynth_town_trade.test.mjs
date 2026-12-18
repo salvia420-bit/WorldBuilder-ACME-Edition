@@ -440,8 +440,12 @@ test("a depleted hunter can recall and walk straight to a quoted +65 healer",()=
   assert.equal(prepareSupply(c,pose,items,near),true);
   assert.equal(m.fatigue.target,40);
   const rest=fieldFatigue(c);
+  c.goal={kind:"scout",conserve:true};
+  c.finish=why=>{assert.equal(why,"superseded");c.goal=null;};
   assert.equal(rest.observe(pose,near),true);
+  assert.ok(c.goal);
   assert.equal(rest.observe(pose,[]),false);
+  assert.equal(c.goal,null);
   m.roaming={departing:true};
   assert.equal(ask(),key);
   delete m.roaming;

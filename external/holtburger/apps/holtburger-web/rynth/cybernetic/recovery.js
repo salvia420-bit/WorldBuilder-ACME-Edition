@@ -1040,7 +1040,13 @@ export function fieldFatigue(c) {
         if (hp.current<hp.max*.75 || fraction<.15) finish("interrupted");
         else if (value>=run.target && !c.bot.combat.locked && c.bot.combat.underAttack?.()===false &&
             Array.isArray(live) && !live.some(p=>p.kind==="creature" &&
-              (run.elixir ? !(distance(pose,p)>48) : distance(pose,p)<30))) finish("recovered");
+              (run.elixir ? !(distance(pose,p)>48) : distance(pose,p)<30))) {
+          // A retreat leg can cross a short clear patch. End that leg
+          // here so the normal stationary recall check sees the gap.
+          if (run.elixir && c.goal?.kind==="scout" && c.goal.conserve && !m.pending)
+            c.finish("superseded");
+          finish("recovered");
+        }
         else if (elapsed>=60000) finish("timeout");
         return !!m.fatigue;
       }

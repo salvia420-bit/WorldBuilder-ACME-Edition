@@ -524,9 +524,17 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
   let best,survey;
   const eligible=c.routes && !afterRest ? [] : undefined;
   for (const town of network.towns) {
-    if (distance({...pose,z:0},town.landing)<=2400 ||
-        m.dungeons?.townUntil?.[town.gate.wcid]>now || !admits(town.gate,"hub")) continue;
+    if (distance({...pose,z:0},town.landing)<=2400 || !admits(town.gate,"hub")) continue;
+    // A blocked walk inside the hall can suppress a town for an hour.
+    // After the network cools, only an independently verified spell
+    // to the same landing and hunting ground can skip that walk.
+    const until=m.dungeons?.townUntil?.[town.gate.wcid],held=until>now;
     const linked=!onward && clearForRecall(c,pose,live) && portalRecall(c,pose,town.gate,live);
+    if (held) {
+      const step=m.places?.["portal:"+town.gate.wcid+":hub"],failed=until-3600000;
+      if (!linked || step?.outcome!=="blocked" || !(step.at<=failed && failed-step.at<=90000 &&
+          m.dungeons.networkAfter===failed+900000 && m.dungeons.networkAfter<=now)) continue;
+    }
     if (approach>720 && !linked) continue;
     let plan=connectionPlan(c,town.landing,review,town.grounds,town,!!onward || !!review.sparse || !!review.paid);
     if (review.paid) {
@@ -589,7 +597,7 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     const direct=linked && !plan.trial && m.portalHunts?.[linked.wcid]?.dungeon===plan.dungeon &&
       plan.target>=.8*c.stats.level &&
       nearEntrance(linked.landing,[town.landing]) && linked;
-    if (approach>720 && !direct) continue;
+    if ((held || approach>720) && !direct) continue;
     const score=plan.score+(direct ? .5 : -approach/1200);
     if (!eligible && best && best.plan.score>=score) continue;
     const trip={lb:network.lb,gate:direct ? town.gate : via,town,direct:direct || undefined,

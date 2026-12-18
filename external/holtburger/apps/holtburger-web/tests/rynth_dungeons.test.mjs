@@ -2532,7 +2532,8 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
   }
   // The town exit is eligible even though the dungeon gate forbids
   // tying. Only the completed round trip can earn a useful link.
-  for (const mode of ["paid","unsafe","forbidden","wrong","depleted"]) {
+  for (const mode of ["paid","unsafe","forbidden","wrong","depleted",
+      "blocked","other-block","recent","refusal","missing","unfunded","different"]) {
     const {c,m,d,other,events}=make(true);
     const town=c.research.dungeons.network.towns[0],host=c.bot.host;
     const exit={...town.gate,kind:"portal",guid:102};
@@ -2578,10 +2579,26 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
       tapers:3,copper:mode==="depleted"?0:1};
     if (mode==="wrong") earned.dungeon++;
     m.elapsed+=3600000;
+    const held=["blocked","other-block","recent","refusal","missing","unfunded","different"].includes(mode);
+    if (held) {
+      const failed=c.now-(mode==="recent"?800000:1050000);
+      m.dungeons.townUntil[exit.wcid]=failed+3600000;
+      m.dungeons.networkAfter=failed+900000;
+      m.places["portal:"+exit.wcid+":hub"]={outcome:mode==="refusal"?"denied":"blocked",
+        at:failed-(mode==="other-block"?100000:30000)};
+      if(mode==="missing")delete m.portalLinks.primary;
+      if(mode==="unfunded")c.magic.mana=49;
+      if(mode==="different")earned.dungeon++;
+    }
     for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:c.now-i*5000});
+    if (held && mode!=="blocked") {
+      assert.ok(!d.consider(pose,items,[]),mode);
+      assert.ok(!m.dungeons.open);
+      continue;
+    }
     assert.ok(d.consider(pose,items,[]),mode);
-    assert.equal(m.dungeons.open.phase,mode==="paid"?"linked":"approach",mode);
-    if (mode==="paid") {
+    assert.equal(m.dungeons.open.phase,mode==="paid" || held?"linked":"approach",mode);
+    if (mode==="paid" || held) {
       assert.equal(d.order(pose,items,true,[]).kind,"portal-recall");
       assert.equal(events.filter(e=>e.type==="portal-yield" && e.keep).length,1);
     }
