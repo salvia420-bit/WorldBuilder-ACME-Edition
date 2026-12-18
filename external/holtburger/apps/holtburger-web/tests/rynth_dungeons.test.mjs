@@ -2556,9 +2556,10 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     assert.equal(m.portalLinks.primary.wcid,99);
     assert.equal(m.portalHunts,undefined);
   }
-  for (const mode of ["walk","walk-block","early","other","pending","delayed","closed","single","unsafe","refusal","latest"]) {
+  for (const mode of ["walk","walk-block","early","other","pending","delayed","closed","single","unsafe","refusal","latest",
+      "spell","old-cast","new-link","wrong-stone","dry","old-home"]) {
     const {c,m,d,other}=make(true);
-    m.elapsed+=5400000;
+    m.elapsed+=9000000;
     const net=c.research.dungeons.network,gate=net.gates[0],town=net.towns[0];
     const failed=c.now-2700000,arrived=mode==="early"?failed-300000:c.now-1500000;
     const plan={safe:false,via:mode==="other"?"West":"East",xp:85000,ms:700000,near:17,end:failed,
@@ -2587,14 +2588,27 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     c.research.itemMagic={travel:{lastRecall:2645,primaryRecall:48}};
     c.magic={tier:3,training:2,current:138,mana:70,focus:true,caster:true,lastRecall:true,primaryRecall:true,
       tapers:9,copper:3};
-    d.consider({...pose,objCellId:0x47220001},items,[]);
+    const far={...pose,objCellId:0x49220001};
+    if (["spell","old-cast","new-link","wrong-stone","dry","old-home"].includes(mode)) {
+      m.returnPoint.at=c.now-8000000;
+      m.magicLink={...pose,wcid:509,at:c.now-(mode==="new-link"?30000:8500000)};
+      if (mode==="wrong-stone") m.magicLink.x+=30;
+      if (mode!=="old-home") m.magicReturnAt=c.now-(mode==="old-cast"?7200001:500000);
+      c.research.itemMagic.travel.recall=1635;
+      c.magic.recall=true;
+      c.magic.mana=mode==="dry"?49:70;
+      c.bot.host.TryGetKnownSpells=()=>[1635];
+    }
+    d.consider(far,items,[]);
     const trip=m.dungeons.open;
-    assert.equal(!!trip,mode==="walk" || mode==="walk-block",mode);
+    assert.equal(!!trip,mode==="walk" || mode==="walk-block" || mode==="spell",mode);
     if (!trip) continue;
     assert.ok(trip.outdoor.paid.walkOnly);
     assert.equal(trip.gate.wcid,410);
     assert.equal(trip.direct,undefined);
     assert.equal(trip.phase,"home");
+    assert.equal(!!d.order(far,items,true,[]).spellOnly,mode==="spell");
+    if (mode==="spell") assert.equal(m.returnPoint.at,c.now-8000000);
   }
   for (const mode of ["recall","wrong","refused","stale","closed","near","missing","lost","unpaid"]) {
     const {c,m,d,other,events}=make(true);

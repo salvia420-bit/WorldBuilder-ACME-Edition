@@ -268,7 +268,7 @@ export function transactions(c) {
     }
     // A failed magical return must not strand a traveller. Do not
     // replay the spell or move after an unrecognised teleport.
-    if (!ok && p.kind==="recall" && p.spell && !p.fallback && !p.destination &&
+    if (!ok && p.kind==="recall" && p.spell && !p.spellOnly && !p.fallback && !p.destination &&
         (!p.sent || p.refused || c.now-p.at>=8500) && pose?.objCellId &&
         distance(p.from,pose)<3 && c.now-p.at<16000 && h.RecallToLifestone) {
       if (h.snap.busy || h.snap.castBusy) return;

@@ -1772,7 +1772,7 @@ export function drive(c) {
           } else if (c.now - departure.at < 1500) return;
           departure = null;
           if (enchant?.travel(pose,live,items,journey,p=>transfer.sent(p))) return;
-          if (journey.kind==="portal-recall") return;
+          if (journey.kind==="portal-recall" || journey.spellOnly) return;
           tx.issue(journey);
           if (m.pending) transfer.sent(journey);
           return;

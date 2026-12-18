@@ -2076,6 +2076,20 @@ test("a confirmed spell recall preserves the observed mana drop through regenera
   assert.deepEqual([e.ok,e.spell,e.manaBefore,e.manaAfter,e.manaDrop,e.conversion],[true,1635,58,22,36,47]);
 });
 
+test("a trip based only on a magical landing cannot fall back to a physical bind",()=>{
+  const {tx,c,m,items,stone,landing,sent}=traveller();
+  m.magicLink={...stone,at:c.now};
+  const leg={kind:"recall",key:"recall",network:411,spellOnly:true,from:landing};
+  tx.issue(linkedRecall(c,landing,leg,[]));
+  m.pending.refused=true;
+  tx.reconcile(landing,items);
+  c.now+=22000;
+  tx.reconcile(landing,items);
+  assert.deepEqual(sent,[[1635]]);
+  assert.ok(!m.pending);
+  assert.ok(!m.metrics.recalls);
+});
+
 test("an interrupted Lifestone Recall can fall back to ordinary recall once, never after a teleport",()=>{
   const {tx,c,m,items,stone,pose,landing,sent}=traveller();
   m.magicLink={...stone,at:c.now};

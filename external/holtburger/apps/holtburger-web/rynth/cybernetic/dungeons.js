@@ -562,7 +562,13 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
   // measured home landing was 86 m from that same gate. Charge the
   // ordinary recall estimate plus a margin before shortening the walk.
   const homeWalk=distance(home,nearHome);
-  const recall=now>=home.at && now-home.at<=7200000 && !(m.recallAfter>now) &&
+  // A recent cast can still reach the network after the last
+  // physical bind observation ages out. Require that exact spell
+  // and landing for the paid trip, with no ordinary fallback.
+  const spellOnly=now-home.at>7200000 && review.paid && m.magicReturnAt>=m.magicLink?.at &&
+    m.magicReturnAt<=now && now-m.magicReturnAt<=7200000 &&
+    !!linkedRecall(c,pose,{kind:"recall",network:true},live);
+  const recall=now>=home.at && (now-home.at<=7200000 || spellOnly) && !(m.recallAfter>now) &&
     distance(pose,local)>(review.paid ? homeWalk+240 : 720) && homeWalk<=180 &&
     (afterRest || clearForRecall(c,pose,live));
   const via=recall ? nearHome : local;
@@ -654,7 +660,8 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     const score=plan.score+(direct ? .5 : through ? -.1 : -approach/1200);
     if (!eligible && best && best.plan.score>=score) continue;
     const trip={lb:network.lb,gate:direct ? town.gate : through ? entry : via,town,
-      direct:direct || (through ? hall : undefined),home:!direct && !through && recall ? {...home} : undefined,
+      direct:direct || (through ? hall : undefined),
+      home:!direct && !through && recall ? {...home,...(spellOnly && {spellOnly:true})} : undefined,
       plan:{...plan,score,viaTown:town.name}};
     // A high scoring trip that fails the local comparison must not
     // hide another exit with a shorter, better-supported route.
@@ -2404,7 +2411,7 @@ export function dungeonStudy(c,field) {
       return portalRecall(c,pose,run.gate,live);
     if (run.phase==="home" && !run.homeSent && !(m.recallAfter>c.now) && outside(pose) &&
         bot.host.RecallToLifestone && clearForRecall(c,pose,live))
-      return {kind:"recall",key:"recall",from:pose,network:run.town};
+      return {kind:"recall",key:"recall",from:pose,network:run.town,...(run.home?.spellOnly && {spellOnly:true})};
     if (run.phase === "prepare") {
       if (run.trial && (riskyLanding(c,site) || !trialWeapon(run,items) || !(c.routeStock?.()?.active>=4) ||
           c.stats.vitals[1].current<run.returnFloor || c.health?.vitae))
