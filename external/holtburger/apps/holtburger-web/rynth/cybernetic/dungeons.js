@@ -17,7 +17,7 @@ import { dungeonRecovery, fasterStaminaRest } from "./recovery.js";
 import { gateContact, portalRefusal } from "./access.js";
 import { random } from "./memory.js";
 import { passage,portalRecall,recordHunt,sameLanding } from "./recall_magic.js";
-import { delivery, provenReturn, trophyChoices, trophyFor } from "./trophies.js";
+import { delivery, finishTrophyFight, provenReturn, trophyChoices, trophyFor } from "./trophies.js";
 import { dueBonus } from "./broker.js";
 import { testResult, trialWeapon, tuskerTrial } from "./tusker.js";
 import { exitAllowed, exitArrival, exitMatch, nearbyExit } from "./surface.js";
@@ -1987,7 +1987,8 @@ export function dungeonStudy(c,field) {
         run.maxCrowd=Math.max(run.maxCrowd || 0,present);
         if (present>pressure.limit || run.trial && present>=pressure.limit) {
           run.surrounded ??= c.now;
-          if (run.trial || present>=pressure.limit+2 || c.now-run.surrounded>=1000) {
+          if (run.trial || present>=pressure.limit+2 || c.now-run.surrounded>=1000 &&
+              !(present===4 && finishTrophyFight(c,run,site,pose,live))) {
             emit("dungeon-group",{lb:run.lb,maximum:present,limit:pressure.limit,
               present,cell:pose.objCellId,combat:!!bot.combat.locked,uses:c.pack()?.kitUses});
             run.crowdSource="present";

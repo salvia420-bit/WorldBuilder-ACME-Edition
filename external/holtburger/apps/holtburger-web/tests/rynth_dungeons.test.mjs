@@ -3565,6 +3565,62 @@ test("a live crowd can force a return during a lock but not through a closed doo
   assert.equal(events.find(e=>e.type==="dungeon-group").combat,true);
 });
 
+test("a stocked trophy hunter may finish the current four-way lock once without walking into four",()=>{
+  for (const mode of ["finish","switch","injured","stamina","bare","kits","vitae","leveled",
+    "elixirs","buffs","ranged","distant","fifth","today","close","trial","no-proof","other-hunt"]) {
+    const {c,m,d,events}=fixture();
+    const cell=inside.objCellId;
+    const pos={x:worldX(cell,inside.x),y:worldY(cell,inside.y),z:inside.z};
+    const graph=new Map([[cell,{pos,neighbors:[]}]]);
+    const group=[1,2,3,4].map(guid=>({...inside,kind:"creature",wcid:5,guid}));
+    d.consider(pose,items);
+    d.sent(d.order(pose,items));
+    d.arrival(cell);
+    d.observe(inside,items,[],graph);
+    const run=m.dungeons.open;
+    Object.assign(run,{stepUp:true,trophy:10844,returnFloor:101});
+    c.stats.skills={6:{current:205},44:{current:225}};
+    c.stats.vitals[1]={current:142,max:142};
+    c.stats.vitals[3]={current:177,max:201};
+    c.facts=new Map([[5,{level:15,behavior:"Melee"}]]);
+    m.armor={bare:0};
+    m.meleeBuild=true;
+    const prior=m.dungeons.sites[run.lb]={recallLoss:25,entries:1};
+    const pack={kits:12,kitUses:200,burdenPercent:88},stock={active:4,elixirs:11};
+    c.pack=()=>pack;
+    c.routeStock=()=>stock;
+    c.bot.combat.locked=1;
+    const scan=(dt=1000)=>{ m.elapsed+=dt;d.observe(inside,items,group,graph); };
+    scan();
+    if (mode==="injured") c.stats.vitals[1].current=120;
+    if (mode==="stamina") c.stats.vitals[3].current=115;
+    if (mode==="bare") m.armor.bare=1;
+    if (mode==="kits") pack.kitUses=19;
+    if (mode==="vitae") c.health={vitae:{multiplier:.98}};
+    if (mode==="leveled") c.facts.get(5).level=24;
+    if (mode==="elixirs") stock.elixirs=2;
+    if (mode==="buffs") stock.active=3;
+    if (mode==="ranged") c.facts.get(5).behavior="Missile";
+    if (mode==="distant") group[0].x+=6;
+    if (mode==="fifth") group.push({...group[1],guid:5});
+    if (mode==="today") prior.deaths=1;
+    if (mode==="close") prior.closeCall=true;
+    if (mode==="trial") run.trial={hold:true,hand:{item:99,wcid:42}};
+    if (mode==="no-proof") delete prior.recallLoss;
+    if (mode==="other-hunt") delete run.trophy;
+    scan();
+    if (mode==="finish" || mode==="switch") {
+      assert.equal(run.phase,"inside",mode);
+      if (mode==="switch") c.bot.combat.locked=2;
+      else {scan(7000);assert.equal(run.phase,"inside");}
+      scan();
+      assert.equal(events.filter(e=>e.type==="trophy-fight").length,1);
+    }
+    assert.equal(run.phase,"return",mode);
+    if (mode!=="trial") assert.equal(run.reason,"crowded",mode);
+  }
+});
+
 test("a crowded return can release the current melee owner, then overlap the stillness and kit waits",()=>{
   for (const mode of ["ready","near-kill","other","high","portal","pending","item","supplies","low","stale","thin"]) {
     const {c,m,events}=fixture();

@@ -54,6 +54,36 @@ function pursuit(c,pose) {
   if (t?.lb===run.lb && !(c.memory.trophies?.[t.wcid]?.until>c.now)) return t;
 }
 
+// The fourth melee opponent can join a fight already in progress.
+// Give the current target one short finishing window. This cannot
+// authorize a new pull, a walk into a group or a second target.
+export function finishTrophyFight(c,run,site,pose,live) {
+  const {stats,memory:m,now,bot:{combat}}=c, hp=stats.vitals[1],st=stats.vitals[3];
+  const prior=m.dungeons.sites[run.lb],id=combat.locked;
+  if (!id || run.trial || !run.stepUp || !run.trophy || run.collected || !m.meleeBuild ||
+      site.peak>stats.level+2 || c.health?.vitae || m.withdrawing || m.armor?.bare!==0 ||
+      prior?.deaths || prior?.closeCall || !(prior?.recallLoss<=.4*hp.max) ||
+      !(hp.max>=140 && hp.current>=.9*hp.max && hp.current>run.returnFloor+.12*hp.max &&
+        st.current>=.65*st.max && stats.skills?.[6]?.current>=200 && stats.skills[44]?.current>=220) ||
+      run.hold && (run.hold.guid!==id || now-run.hold.at>=8000)) return false;
+  const pack=c.pack(), stock=c.routeStock?.();
+  if (!(pack?.burdenPercent<=95 && pack.kitUses>=20 && stock?.active>=4 && stock.elixirs>=3))
+    return false;
+  const group=live.filter(p=>p.kind==="creature" && p.objCellId>>>16===site.lb &&
+    Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=13);
+  if (group.length!==4 || !group.some(p=>p.guid===id && distance(pose,p)<=5) ||
+      !group.every(p=>{
+        const fact=c.facts?.get(p.wcid);
+        return fact?.behavior==="Melee" && fact.level>0 && fact.level<=stats.level+2 &&
+          site.population.some(q=>q.wcid===p.wcid && q.level===fact.level);
+      })) return false;
+  if (!run.hold) {
+    run.hold={guid:id,at:now};
+    c.emit("trophy-fight",{lb:site.lb,trophy:run.trophy,hp:hp.current,stamina:st.current,uses:pack.kitUses});
+  }
+  return true;
+}
+
 // An ordinary trip may already have killed the exact source. Keep a
 // short-lived observation of this kill only. It cannot create a room
 // goal, change the decision to leave or survive a new visit or login.
