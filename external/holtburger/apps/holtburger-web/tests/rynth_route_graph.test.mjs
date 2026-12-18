@@ -326,7 +326,23 @@ test("a pincer has a pickup, a separate delivery and at most one paid reward",()
 });
 
 import { compareRoutes, publicTrip, repeatedRoutes, reviewMs, tripWeight } from "../rynth/cybernetic/route_graph.js";
-import { routeSnapshot } from "../rynth/cybernetic/route_feed.mjs";
+import { huntReturns, routeSnapshot } from "../rynth/cybernetic/route_feed.mjs";
+
+test("personal hunt rates include failed approaches and preparation, never listed XP or another pilot's rewards",()=>{
+  const state={level:34,hp:161,maxHp:161,stamina:184,maxStamina:229,elixirs:6,active:4,kitUses:100,burden:90};
+  const trip={route:"dungeon:658",via:"Redspire",time:950,end:81000,ms:507810,ready:state,safeExit:true,
+    combatXp:40000,xp:1040000,near:8};
+  const failure={...trip,ms:100000,failedEntry:true,safeExit:false,near:0,combatXp:0};
+  const prior=huntReturns([{...trip,time:800},failure,{...trip,partial:true},{...trip,route:"field:2,2"},
+    {...trip,ready:{...state,level:15}},{...trip,ready:{...state,elixirs:0}},trip,
+    {...trip,time:1000}],state,900,1000);
+  assert.deepEqual(prior,{658:{attempts:2,ms:607810,xp:40000,near:8,safe:true,via:"Redspire",end:81000}});
+  for(const last of [failure,{...trip,near:2},{...trip,exhausted:100},{...trip,overload:500},
+    {...trip,closeCall:true},{...trip,partial:true},{...trip,deaths:1},{...trip,safeExit:false}])
+    assert.equal(huntReturns([trip,last],state,900,1000)[658].safe,false);
+  const other={trips:[trip],attempts:[]}, own={trips:[],attempts:[],receipts:[],moves:[],active:500};
+  assert.deepEqual(routeSnapshot(new Map([["b",other],["a",own]]),"a",{state,time:1000}).hunts,{});
+});
 function circuits(count=3) {
   const a="field:1,1/"+bands(full).join("."), b="field:2,2/"+bands(full).join(".");
   return Array.from({length:count*2},(_,i)=>{

@@ -32,6 +32,11 @@ const atBuilding = (pose,gate) => !!gate?.building && isEnvCellId(pose.objCellId
 const nearest = (pose, points) => points.slice().sort((a,b) => distance(pose,a) - distance(pose,b))[0];
 const rate = (xp, ms) => ms > 0 ? Math.round(xp * 60000 / ms) : 0;
 
+// Longest ACE linked-generator delay at each verified hunting ground.
+// 4219 = 7 minutes, 7924 = 5, 7932 = 4. Start the clock at safety,
+// even when the first kills could already have respawned.
+const respawnMinutes={643:5,644:7,646:5,658:5,22344:5,22345:4,23366:5,23619:5};
+
 // A lone stronger creature cannot justify repeating a room full of
 // starter encounters. Weight the residents by ACC placement counts.
 export function populationFit(site,level) {
@@ -350,11 +355,44 @@ function sparseHunt(c,pose,live) {
   if (gap>=240000 || peers.length<3 && gap>=90000) return {near:peers.length,gap};
 }
 
+// Long-lived level mix and quiet wilderness are different questions.
+// A profitable personal circuit can be worth repeating even after a
+// good series of field kills. Compare equal units, including the whole
+// trip, and never advance an unverified or dangerous return.
+export function payingHunts(c,pose,live) {
+  const {routes,now,memory:m,research,stats}=c;
+  const history=m.dungeons, levels=research.creatureLevels;
+  const ms=Math.min(720000,now-(history?.fieldSince ?? m.metrics?.exitMs));
+  if (!routes?.hunts || c.routeStale || !(now>=routes.at && now-routes.at<=30000 && ms>=120000) ||
+      !levels || !Array.isArray(live) || c.health?.vitae || c.bot.combat.underAttack?.()!==false ||
+      live.some(p=>p.kind==="creature" && nearLevel(stats.level,levels[p.wcid]) && distance(pose,p)<=96))
+    return;
+  const outdoor=m.prospects?.recent;
+  if (!outdoor) return;
+  const recent=outdoor.filter(r=>r.at<=now && now-r.at<ms && r.gain>0);
+  const xp=recent.reduce((sum,r)=>sum+r.gain,0);
+  const near=recent.filter(r=>nearLevel(stats.level,levels[r.wcid])).length;
+  const fieldRate=rate(xp,ms);
+  let paid;
+  for (const [lb,row] of Object.entries(routes.hunts)) {
+    const prior=history?.sites?.[lb], mix=prior?.encounters;
+    if (!row.safe || !(row.ms>0 && row.end<=now && row.near>=3 && row.xp>0) ||
+        !prior || prior.until>now || prior.deaths || prior.closeCall || prior.pathMisses ||
+        !(mix?.near>=3 && mix.near>=.8*mix.known) || prior.reason==="withdrawal" ||
+        !(prior.recallLoss<=.25*stats.vitals[1].max)) continue;
+    const tripRate=rate(row.xp,row.ms);
+    if (tripRate<=fieldRate || row.near*ms<near*row.ms) continue;
+    (paid ??= {})[lb]={via:row.via,tripRate,fieldRate,attempts:row.attempts,
+      tripMs:row.ms,fieldMs:ms,tripNear:row.near,fieldNear:near};
+  }
+  return paid;
+}
+
 // An observed outdoor exit can put another dungeon within walking
 // distance. Keep this a one-hop search. Evaluating the final leg with
 // only local sites also applies the normal admission and risk checks
 // without allowing a second speculative transfer.
-function connectedSite(c,landing,grounds,destination,live) {
+function connectedSite(c,landing,grounds,destination,live,paid) {
   const {research,stats,health,memory:m}=c;
   const hp=stats.vitals[1],level=stats.level,pack=c.pack();
   if (!grounds?.length || !outside(landing) || !c.bot.host.RecallToLifestone ||
@@ -363,7 +401,7 @@ function connectedSite(c,landing,grounds,destination,live) {
       health.vitae || m.withdrawing || m.danger?.until>c.now || m.cooldown.recall>c.now ||
       c.bot.combat.locked || c.bot.combat.underAttack?.()) return;
   const sites=research.dungeons.sites.filter(s=>{
-    if (s.shortcut || s.entrances.length!==1 || s.entrances[0].building ||
+    if (paid && !paid[s.lb] || s.shortcut || s.entrances.length!==1 || s.entrances[0].building ||
         destination!=null && s.lb!==destination || distance(landing,s.entrances[0])>600) return false;
     const prior=m.dungeons?.sites[s.lb];
     return !prior?.closeCall && !prior?.deaths && !prior?.pathMisses && !s.alternatePeak &&
@@ -382,7 +420,7 @@ function connectionPlan(c,landing,review,grounds,town,dungeonOnly=false) {
   const surface=dungeonOnly ? undefined : challengePlan(c,landing,review,grounds,town);
   const peer=surface?.target>=.8*c.stats.level;
   if (peer && !surface.exposure?.penalty) return surface;
-  const site=connectedSite(c,landing,grounds);
+  const site=connectedSite(c,landing,grounds,undefined,undefined,review?.paid);
   if (!site) return surface;
   const metres=distance(landing,site.gate);
   const exposure=routeExposure(c.research.landscape,worldXY(landing.objCellId,landing.x,landing.y),
@@ -415,7 +453,7 @@ function suppliedTown(c,pose,live) {
 function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
   const {memory:m,research,now}=c;
   const network=research.dungeons.network;
-  if (!network || m.dungeons?.networkAfter>now && !onward || !(review?.low || review?.sparse) ||
+  if (!network || m.dungeons?.networkAfter>now && !onward || !(review?.low || review?.sparse || review?.paid) ||
       !(m.returnPoint?.objCellId && outside(m.returnPoint))) return;
   const gates=network.gates.filter(p=>admits(p,"approach"));
   if (!gates.length) return;
@@ -439,7 +477,13 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
         m.dungeons?.townUntil?.[town.gate.wcid]>now || !admits(town.gate,"hub")) continue;
     const linked=!onward && clearForRecall(c,pose,live) && portalRecall(c,pose,town.gate);
     if (approach>720 && !linked) continue;
-    let plan=connectionPlan(c,town.landing,review,town.grounds,town,!!onward || !!review.sparse);
+    let plan=connectionPlan(c,town.landing,review,town.grounds,town,!!onward || !!review.sparse || !!review.paid);
+    if (review.paid) {
+      const paid=review.paid[plan?.dungeon];
+      if (paid?.via!==town.name || plan.nearShare<.8 || plan.samples<8 || plan.exposure?.penalty) continue;
+      plan.paid=paid;
+      plan.score+=Math.min(1,(paid.tripRate-paid.fieldRate)/paid.tripRate);
+    }
     if (review.sparse) {
       if (!plan?.dungeon || plan.nearShare<.8 || plan.samples<8 || plan.exposure?.penalty) continue;
       plan.sparse=review.sparse;
@@ -839,7 +883,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     const transfer=shoppingTrip(c,pose,items,live,admits,pack);
     if (transfer) return {options:[],transfer};
   }
-  const paid=!inHub && health?.vitae && recentPeerGroup(c,pose,live);
+  const recentGroup=!inHub && health?.vitae && recentPeerGroup(c,pose,live);
   if (!inHub && !group && !afterRest && live && (pack?.kitUses<=4 || pack?.burdenPercent>100)) {
     const transfer=provenRefill(c,pose,live,admits,pack,false,items);
     if (transfer) return {options:[],transfer};
@@ -853,13 +897,15 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     (onward || !(history?.transferAfter>c.now)) && !(m.prospects?.challengeAfter>c.now) &&
     !(m.cooldown.recall>c.now);
   const sample=readyToTravel && encounterReview(c);
+  const paidHunts=readyToTravel && !onward && pack.burdenPercent<=100 && pack.kitUses>=8 &&
+    payingHunts(c,pose,live);
   const sparse=readyToTravel && !group && !onward && research.dungeons.network && !health?.vitae &&
     pack.burdenPercent<=100 && pack.kitUses>=8 && sparseHunt(c,pose,live);
   // A forecast is used only to decide whether to rest. Do not mutate
   // the live vitals or record a destination before the next review.
   const st=stats.vitals[3];
   const restedHp=afterRest ? preparationHealth(c) : hp.current;
-  const traveller=(sample?.low || sparse) && afterRest ? {...c,stats:{...stats,vitals:{...stats.vitals,
+  const traveller=(sample?.low || sparse || paidHunts) && afterRest ? {...c,stats:{...stats,vitals:{...stats.vitals,
     3:{...st,current:Math.ceil(.8*st.max)}}}} : c;
   const reject = why => { excluded[why] = (excluded[why] || 0) + 1; };
   for (const s of sites) {
@@ -947,7 +993,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     // The group just reduced vitae in the field. Give it a brief
     // chance before repeating a room with zero paid peers. Still
     // allow refills, first visits and an actual trophy objective.
-    if ((!health?.vitae || paid && paid.metres<=96 && c.now-paid.at<=90000) &&
+    if ((!health?.vitae || recentGroup && recentGroup.metres<=96 && c.now-recentGroup.at<=90000) &&
         (!incentive || prior?.triedTrophy) && weakSample(s,level,prior?.encounters,research.creatureLevels)) {
       reject("weakReceipts");
       continue;
@@ -1012,15 +1058,16 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     const isolation = peers?.length ? peers.reduce((n,p)=>n+p.single+.5*p.paired,0) /
       peers.reduce((n,p)=>n+p.n,0) : undefined;
     const exposure = isolation == null ? 0 : Math.max(0,.65-isolation);
+    const paid=fit.near>=.8 && !stepUp && paidHunts?.[s.lb] || undefined;
     const score = 1 - Math.abs(s.mean - preferred) / Math.max(5,preferred) + .65 * fit.near - exposure
       - .35 * (threat - s.mean) / level - seconds / 600 + density * .16
       + .10 * Math.min(1,value / 3500) + .32 / Math.sqrt(1 + confidence) + weight * (prior?.value || 0)
-      + (incentive ? Math.min(.45,trophy.xp/1500000) : 0);
+      + (incentive ? Math.min(.45,trophy.xp/1500000) : 0) + (paid ? 1-paid.fieldRate/paid.tripRate : 0);
     if (score > .25) results.push({ lb: s.lb, name: s.name, score, mean: s.mean, peak: s.peak, n: s.n,
       alternatePeak:s.alternatePeak, preferred, stress, shortcut,direct, trophy:trophy?.wcid,
       gate:direct ? s.entrances.find(p=>p.wcid===direct.wcid) : shortcut ? s.shortcut : land(entrance), entries: confidence,
       visits: prior?.visits || 0, reserve, staminaPerKill: prior?.staminaPerKill, returnFloor,
-      nearShare: fit.near, demonstrated:proven ? demonstrated : undefined, firstTier, isolation, shorter,
+      nearShare: fit.near, paid, demonstrated:proven ? demonstrated : undefined, firstTier, isolation, shorter,
       projectedHp:proven && hp.current<.95*hp.max ? restedHp : undefined,
       previousBuild:weight < 1 ? prior.build : undefined, penaltyWeight:weight < 1 ? weight : undefined,
       recommendation: trial ? s.recommended : undefined });
@@ -1033,7 +1080,9 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   // a transfer on a verified gap in the local level distribution.
   let transfer,localPeer;
   const nearby=options.some(p=>p.nearShare>=.5);
-  if (sparse && !nearby)
+  if (paidHunts && !nearby)
+    transfer=townChoice(traveller,pose,{paid:paidHunts},admits,live,afterRest,()=>true);
+  if (!transfer && sparse && !nearby)
     transfer=townChoice(traveller,pose,{sparse},admits,live,afterRest,()=>true);
   if (!transfer && !group && sample?.low && m.prospects?.places && !nearby) {
     const local=challengePlan(traveller,pose,sample);
@@ -1265,6 +1314,21 @@ export function dungeonStudy(c,field) {
     if (missed) prior.pathMisses = Math.min(4,(prior.pathMisses || 0)+1);
     const pathDelay = missed ? 600000 * 2 ** (prior.pathMisses-1) : 2700000;
     prior.until = c.now + (loss ? 7200000 : won && !weak ? 900000 : reason === "gate" ? 120000 : pathDelay);
+    const respawn=respawnMinutes[run.lb];
+    if (respawn && won && run.returned && !prior.deaths && !weak && !run.collected &&
+        run.encounters?.near>=3 && run.encounters.near>=.8*run.encounters.known &&
+        run.lowFraction>=.6 && hp.current>=.65*hp.max && recallLoss<=.25*hp.max &&
+        run.minStamina>=.2*c.stats.vitals[3].max && c.pack()?.kitUses>=8) {
+      prior.until=c.now+respawn*60000;
+      // Release only this successful connection. A different town's
+      // hold, missed portal or interrupted purchase stays untouched.
+      const gate=run.via && network?.towns.find(t=>t.name===run.via)?.gate.wcid;
+      if (gate && state.townUntil?.[gate]===state.networkAfter+600000 &&
+          state.transferAfter===state.networkAfter && state.networkAfter>prior.until &&
+          state.networkAfter-1200000>=run.start) {
+        state.transferAfter=state.networkAfter=state.townUntil[gate]=prior.until;
+      }
+    }
     // Two travellers can miss the same shared door on the same tick.
     // Stagger their next trip and increase the delay after repeated
     // obstructions. A failure at one far gate isn't a shared obstacle.
@@ -1437,6 +1501,7 @@ export function dungeonStudy(c,field) {
     const hurdle = .85 + Math.min(.3, baseline / 20000) - Math.min(.5, age / 1800000)
       - (gap > 60000 || m.roaming?.avoidUntil > c.now ? .25 : 0);
     const low = assessment.hold === "stamina" || !!assessment.excluded?.reserve || !!assessment.sparse ||
+      field && staminaFraction(c.stats)<.75 && !!payingHunts(c,pose,live) ||
       !!field && staminaFraction(c.stats)<.8 && c.pack()?.kitUses>=5 && !!encounterReview(c)?.low;
     let forecast;
     const rested = () => forecast ??= assessSites(c,pose,items,false,true,live);
@@ -1490,7 +1555,7 @@ export function dungeonStudy(c,field) {
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
         prepMs:run.prepMs,dungeon:run.outdoor.dungeon,destination:run.outdoor.destination,
         recovering:run.outdoor.recovering,trial:run.outdoor.trial,replacedSighting:run.outdoor.replacedSighting,
-        sparse:run.outdoor.sparse,
+        sparse:run.outdoor.sparse,paid:run.outdoor.paid,
         refs:run.town ? site.refs : [...site.refs,...hub.refs]});
       phase(run.direct ? "linked" : run.home ? "home" : run.town ? "approach":"prepare","selected");
       return true;

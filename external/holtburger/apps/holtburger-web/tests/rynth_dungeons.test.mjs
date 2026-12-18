@@ -70,6 +70,33 @@ function exitFixture() {
   return {c,d,m,run,events,inside,portal,lair,live,graph};
 }
 
+test("a safe paid return can reuse its own successful connection at respawn",()=>{
+  for(const change of ["return","weak","depleted","wrong-town","earlier","missing","other","damage","prior"]) {
+    const {c,m,run,events,lair}=exitFixture();
+    const lb=lair.lb=run.lb=658;
+    c.pack=()=>({kits:1,kitUses:40});
+    c.research.dungeons.network={towns:[{name:"Redspire",gate:{wcid:42836}}]};
+    Object.assign(run,{phase:"return",via:"Redspire",reason:"crowded",attempts:1,
+      exit:c.now-12000,exitHp:100,minStamina:change==="depleted"?10:100,lowFraction:change==="damage"?.5:.8,
+      encounters:{known:8,near:change==="weak"?4:8}});
+    const state=m.dungeons;
+    if (change==="prior") state.sites[lb]={deaths:1,visits:1,entries:1,value:-1};
+    const at=change==="earlier"?run.start-1:run.start+10000;
+    state.networkAfter=at+1200000;
+    state.transferAfter=state.networkAfter+(change==="other"?1:0);
+    state.townUntil={85:at+1900000,42836:at+(change==="wrong-town"?3600000:1800000)};
+    const d=dungeonStudy(c);
+    if (change!=="missing") d.arrival(pose.objCellId);
+    d.observe(pose,items,[]);
+    assert.ok(events.some(e=>e.type==="dungeon-result"));
+    const soon=["return","wrong-town","earlier","other"].includes(change);
+    assert.equal(state.sites[lb].until,c.now+(soon?300000:900000),change);
+    assert.equal(state.networkAfter,change==="return"?c.now+300000:at+1200000,change);
+    assert.equal(state.townUntil[85],at+1900000);
+    if(change==="return") assert.equal(state.townUntil[42836],c.now+300000);
+  }
+});
+
 test("an observed nearby surface portal requires an open route and a confirmed outdoor landing",()=>{
   const {c,d,m,run,events,inside,live,graph}=exitFixture();
   d.observe(inside,items,live,graph,new Set());
@@ -2057,6 +2084,40 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
   }
   // Six out of six peers can still be a very poor current hunt.
   // With no fights left in the sample the same safe route remains valid.
+  for (const mode of ["paid","fresh","fast","busy","nearby","group","uncertain","stale","blocked",
+      "injury","changed","death","fewer","burden","door","rest"]) {
+    const {c,m,d,events,other,source}=make(true);
+    const paid={safe:true,via:"East",xp:40000,ms:507810,near:8,end:c.now-540000,attempts:1};
+    c.routes={at:c.now,hunts:{[other.lb]:paid}};
+    const prior=m.dungeons.sites[other.lb]={entries:1,encounters:{near:8,known:8},recallLoss:0};
+    m.dungeons.fieldSince=c.now-(mode==="fresh"?119999:300000);
+    c.bot.combat.underAttack=()=>mode==="busy";
+    c.pack=()=>({kits:1,kitUses:10,burdenPercent:mode==="burden"?101:95});
+    m.prospects.recent=[];
+    for(let i=0;i<(mode==="group"?8:3);i++)
+      evidence(m.prospects,"combat-yield",{wcid:44,gain:mode==="fast"?8500:5000,pose:outside,at:c.now-30000-i*30000});
+    if(mode==="uncertain") paid.safe=false;
+    if(mode==="stale") c.routes.at-=30001;
+    if(mode==="blocked") prior.pathMisses=1;
+    if(mode==="injury") prior.recallLoss=40;
+    if(mode==="changed") paid.via="Other";
+    if(mode==="death") prior.deaths=1;
+    if(mode==="fewer") prior.encounters.near=2;
+    if(mode==="door") source.grounds.push(threat);
+    if(mode==="rest") {
+      c.stats.vitals[3].current=85;
+      c.research.vitals={rest:{refs:["regen"]}};
+    }
+    d.consider(pose,[],mode==="nearby"?[{...pose,kind:"creature",wcid:44}]:[]);
+    const trip=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(trip?.dungeon,mode==="paid"?other.lb:undefined,mode);
+    if (mode==="paid") {
+      assert.equal(trip.paid.tripRate,4726);
+      assert.equal(trip.paid.fieldRate,3000);
+      assert.equal(trip.sparse,undefined);
+    }
+    if (mode==="rest") assert.ok(m.fatigue?.target>120);
+  }
   for (const mode of ["gap","empty","few","recent","active","local","young","heavy","danger","cooldown",
       "unknown","low","noHome","noKits","unrecovered","noLive"]) {
     const {c,m,d,events,other,source}=make(true);

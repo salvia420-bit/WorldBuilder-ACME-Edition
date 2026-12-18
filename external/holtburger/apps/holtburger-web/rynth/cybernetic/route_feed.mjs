@@ -89,6 +89,29 @@ export function routeFeed(root,names,options) {
 const publicActions=new Set(["door","approach","portal","quote","buy","sell"]);
 const add=(map,key,row)=>(map[key] ??= []).push(row);
 
+// Use this pilot's own paid combat, including the cost of failed
+// approaches. A shop stop already attached to a trip is charged once.
+// Never capitalize a listed reward or borrow another pilot's XP.
+export function huntReturns(trips,state,from,time) {
+  const hunts={};
+  for (const t of trips) {
+    if (!/^dungeon:\d+$/.test(t.route) || !(t.time>=from && t.time<time) ||
+        !comparable(t.ready,state)) continue;
+    const key=Number(t.route.slice(8)), row=hunts[key] ??= {attempts:0,ms:0,xp:0,near:0};
+    row.safe=false;
+    if (t.partial || !(t.ms>0)) continue;
+    row.attempts++;
+    row.ms+=t.ms;
+    row.xp+=t.combatXp || 0;
+    row.near+=t.near || 0;
+    row.via=t.via;
+    row.end=t.end;
+    row.safe=!!(t.safeExit && t.near>=3 && t.combatXp>0 && !t.deaths && !t.exhausted &&
+      !t.overload && !t.closeCall && !t.failedEntry);
+  }
+  return hunts;
+}
+
 // The public graph has no character memory. Portal recall, quest state,
 // accepted tasks and personal cooldowns never leave the owner's controller.
 export function routeSnapshot(journals,pilot,{time=Date.now(),epoch,here,at,state,localOnly=false,
@@ -183,6 +206,6 @@ export function routeSnapshot(journals,pilot,{time=Date.now(),epoch,here,at,stat
   const recent=window.filter(r=>r.near).length, elapsed=Math.min(windowMs,self.active);
   const loops=repeatedRoutes(self.moves.filter(m=>m.time<time && m.session===self.session),
     at,self.progress,{windowMs,returns});
-  return {time,epoch,at,here,trips,edges,hall,counters,loops,
+  return {time,epoch,at,here,trips,edges,hall,counters,loops,hunts:huntReturns(self.trips,state,from,time),
     recent:rate(recent,elapsed),activity:{near:recent,matched:window.filter(r=>r.matched).length,ms:elapsed}};
 }
