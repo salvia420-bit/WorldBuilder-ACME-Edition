@@ -115,6 +115,14 @@ export function weaponMagic(c,tx,known) {
         distance(home,loss.pose)>=720 && distance(pose,home)<=12 && !(m.injury?.at>home.at) &&
         hp.current>=.95*hp.max && st.current>=.65*st.max)) return false;
     const walk=m.prospects?.open;
+    // Field had two clear stops at 43% stamina and no opportunity
+    // above half a bar before the next group. Use the full 60 m scan
+    // at a quiet stop for a proven caster with a spare healing reserve.
+    const tired=!(st.current>=.5*st.max);
+    if (tired && !(!tying && !settling && !waiting && !m.assignment && !c.goal &&
+        m.auraAt!=null && m.auraAt<=c.now && c.magic?.focus && c.life?.conversion?.current>=50 &&
+        hp.current>=.9*hp.max && st.current>=Math.max(80,.4*st.max) && c.kitUses>=12 &&
+        !c.health?.vitae && c.pack?.()?.burdenPercent<=100 && !(m.injury?.at>c.now-60000))) return false;
     // Keep the weapon out on final approach. Once on site a quiet
     // interval between spawns can be the first chance to rebuff.
     const lull=walk?.start<=c.now-60000 && m.auraAt!=null && m.auraAt<=c.now &&
@@ -125,7 +133,7 @@ export function weaponMagic(c,tx,known) {
         c.kitUses>=6 && (lull || hp.current>=.95*hp.max && st.current>=.65*st.max))) return false;
     const openRoad=leg && lull && walk.arrived==null && walk.remaining>=240 &&
       hp.current>=.95*hp.max && st.current>=.65*st.max;
-    const radius=openRoad ? 48 : !leg && !waiting && c.kitUses>=6 && hp.current>=.95*hp.max ? 36:60;
+    const radius=tired ? 60 : openRoad ? 48 : !leg && !waiting && c.kitUses>=6 && hp.current>=.95*hp.max ? 36:60;
     const trip=m.dungeons?.open;
     // Ordinary recall can land next to the stone on the way to
     // the Town Network. Only the tie may use this brief stop.
@@ -137,7 +145,7 @@ export function weaponMagic(c,tx,known) {
       !(m.injury?.at>c.now-45000) && contractQuarry(c);
     return m.quests.earlyExit && !m.withdrawing && !m.fatigue && (!m.assignment || task) && !m.pending &&
       m.recoveringSince==null && (!trip || atHome) && (!walk || leg) &&
-      hp.current>=.85*hp.max && st.current>=.5*st.max && !bot.combat.locked &&
+      hp.current>=.85*hp.max && !bot.combat.locked &&
       bot.combat.underAttack?.()===settling && !supplyBusy(c) && pose?.objCellId && !isEnvCellId(pose.objCellId) &&
       (h.nearbyRangeM>=radius || h.nearbyRangeM===0) && Array.isArray(live) &&
       !live.some(p=>p.kind==="creature" && !(distance(pose,p)>=radius));

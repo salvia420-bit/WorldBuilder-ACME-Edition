@@ -1434,6 +1434,34 @@ test("a quiet interval after arrival can restore an aura before the next spawn",
   }
 });
 
+test("a proven caster can replace a missing aura at 43% stamina only with a full clear scan",()=>{
+  for (const mode of ["ready","on-site","contact","short","early","vitae","loaded","hp","sta","uses",
+      "conversion","injury","first","approach","leaving","combat","abort"]) {
+    const {c,m,items,pose,buffs,events,host}=ready();
+    const leg=["on-site","approach","leaving"].includes(mode);
+    c.stats.vitals[1].current=mode==="hp"?97:105;
+    c.stats.vitals[3]={current:mode==="sta"?91:100,max:233};
+    c.life={conversion:{current:mode==="conversion"?49:80}};
+    c.kitUses=mode==="uses"?11:60;
+    c.pack=()=>({burdenPercent:mode==="loaded"?101:89});
+    if (mode!=="first") m.auraAt=c.now-2300000;
+    if (mode==="injury") m.injury={at:c.now-59000};
+    if (mode==="vitae") c.health={vitae:{multiplier:.95}};
+    if (mode==="early") c.goal={kind:"scout"};
+    if (mode==="combat") c.bot.combat.underAttack=()=>true;
+    if (mode==="short") host.nearbyRangeM=48;
+    if (leg) m.prospects={open:{start:c.now-72000,remaining:40,
+      arrived:mode==="approach"?undefined:c.now-45000,left:mode==="leaving"?c.now-300:undefined}};
+    const live=[{...pose,kind:"creature",x:pose.x+57}];
+    assert.equal(buffs.tick(pose,mode==="contact"?live:[],items,leg),["ready","on-site","abort"].includes(mode),mode);
+    if (mode==="abort") {
+      buffs.observe(pose,live,items);
+      assert.equal(events.at(-1)[1].reason,"interrupted");
+      assert.ok(m.magicSwap);
+    }
+  }
+});
+
 test("a quiet approach can renew a personal spell without spending the return reserve",()=>{
   for (const mode of ["ready","unknown","permanent","other","long","stronger","duplicate","injury",
     "mana","tapers","link","near","closing","assigned","foreign"]) {
