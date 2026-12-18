@@ -1345,12 +1345,21 @@ export function dungeonStudy(c,field) {
     const closeCall = entered && run.lowFraction < .35;
     const comparisonRate = rate(indoorXp,duration);
     const won = productive && !loss && !closeCall && !controlled && comparisonRate > run.baseline;
+    // A sparse-field trial has a measured ten-minute comparison. Clean
+    // earned 5,874 vs 6,613 XP/min but more than tripled the rate of
+    // near-level kills. Let that safe route compete again at respawn.
+    // Keep the actual XP loss in the reward and the next live comparison.
+    const weak=entered && weakSample(site,c.stats.level,run.encounters,c.research.creatureLevels);
+    const peerGain=!won && productive && !weak && !controlled && !closeCall && !loss &&
+      run.sparse?.near>=0 && duration>0 && comparisonRate>=.8*run.baseline &&
+      run.encounters?.near>=3 && run.encounters.near>=.8*run.encounters.known &&
+      run.encounters.near*600000>2*run.sparse.near*duration;
     const resultAtGate={...run.encounters,level:run.level,gain:indoorXp,duration,baseline:run.baseline,
       safe:productive && !loss && !closeCall && run.returned && run.lowFraction>=.55 && hp.current>=.6*hp.max};
     recordHunt(c,run.passage,resultAtGate);
     // Redspire permits ties but Tumerok Cavern does not. Carry just
     // the observed outdoor landing and charge the entire round trip.
-    if (run.viaPassage) recordHunt(c,{...run.viaPassage,dungeon:run.lb},resultAtGate);
+    if (run.viaPassage) recordHunt(c,{...run.viaPassage,dungeon:run.lb},{...resultAtGate,peerGain});
     const prior = state.sites[run.lb] ??= { visits: 0, entries: 0, deaths: 0, value: 0 };
     prior.visits++;
     if (entered) prior.entries++;
@@ -1362,7 +1371,6 @@ export function dungeonStudy(c,field) {
     const relative = (comparisonRate - run.baseline) / Math.max(1000,run.baseline);
     // A shared obstacle on the way to the Hub says very little about
     // the inhabitants. Learn about that path independently of the hunt.
-    const weak=entered && weakSample(site,c.stats.level,run.encounters,c.research.creatureLevels);
     const reward = loss ? -1 : closeCall ? -.65 : !entered ? 0 : !productive ? -.7 : weak ? -.25 :
       Math.max(-.6,Math.min(controlled ? .15 : .6,relative));
     if (entered) {
@@ -1393,7 +1401,7 @@ export function dungeonStudy(c,field) {
     const pathDelay = missed ? 600000 * 2 ** (prior.pathMisses-1) : 2700000;
     prior.until = c.now + (loss ? 7200000 : won && !weak ? 900000 : reason === "gate" ? 120000 : pathDelay);
     const respawn=respawnMinutes[run.lb];
-    if (respawn && won && run.returned && !prior.deaths && !weak && !run.collected &&
+    if (respawn && (won || peerGain) && run.returned && !prior.deaths && !weak && !run.collected &&
         run.encounters?.near>=3 && run.encounters.near>=.8*run.encounters.known &&
         run.lowFraction>=.6 && hp.current>=.65*hp.max && recallLoss<=.25*hp.max &&
         run.minStamina>=.2*c.stats.vitals[3].max && c.pack()?.kitUses>=8) {
@@ -1431,7 +1439,7 @@ export function dungeonStudy(c,field) {
       closeCall, controlled, contact:run.contact,
       refusal:run.refusal?.reason, gateAfter:run.gateAfter,
       hubAfter: run.blockedHub ? state.hubAfter : undefined, pathMisses:prior.pathMisses,
-      won, weak, reward, until: prior.until };
+      won, peerGain:peerGain || undefined, weak, reward, until: prior.until };
     if (entered) {
       prior.withdrawal=withdrawalSample(result);
       if (prior.deaths) prior.provenReturn=provenReturn(result,prior.build);
@@ -1517,7 +1525,7 @@ export function dungeonStudy(c,field) {
     if (best.trial) baseline=best.trial.baseline;
     run = state.open = { lb: site.lb, name: site.name, start: prep?.start ?? c.now, xp: prep?.xp ?? m.lastXp,
       baseline, prepMs: connection ? connection.prepMs : prep ? c.now - prep.start : undefined,
-      via:connection?.name,trophy:best.trophy,paid,trial:best.trial,
+      via:connection?.name,trophy:best.trophy,paid,trial:best.trial,sparse:connection?.outdoor?.sparse,
       viaPassage:connection?.town && connection.outdoor?.dungeon===site.lb ?
         connection.outdoor.passage : undefined,
       gate: best.gate, shortcut: best.shortcut, direct:best.direct, level: c.stats.level, returnFloor:best.returnFloor,

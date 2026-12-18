@@ -184,14 +184,14 @@ export function sameLanding(p,q) {
 
 // Retain only personal, productive trips. Include both travel legs in
 // the comparison. Never award a destination for incidental transit XP.
-export function recordHunt(c,gate,{near,known,level,gain,duration,baseline,safe}) {
+export function recordHunt(c,gate,{near,known,level,gain,duration,baseline,safe,peerGain}) {
   if (!gate?.wcid) return;
   const m=c.memory,book=m.portalHunts ??= {}, rate=Math.round(gain*60000/duration);
   const keep=available(c,gate) && safe && near>=2 && known>=near && 2*near>=known &&
-    gain>0 && duration>0 && rate>=Math.max(1,baseline) && level>=1;
+    gain>0 && duration>0 && (rate>=Math.max(1,baseline) || gate.dungeon && peerGain) && level>=1;
   if (keep) book[gate.wcid]={...gate,near,known,level,rate,at:c.now};
   else delete book[gate.wcid];
-  c.emit("portal-yield",{wcid:gate.wcid,near,known,rate,baseline,level,keep:!!keep});
+  c.emit("portal-yield",{wcid:gate.wcid,near,known,rate,baseline,level,peerGain:peerGain || undefined,keep:!!keep});
 }
 
 function hunt(c,wcid) {

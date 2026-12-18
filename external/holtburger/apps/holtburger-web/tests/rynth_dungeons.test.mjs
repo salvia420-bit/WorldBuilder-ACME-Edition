@@ -366,6 +366,31 @@ test("a safe paid return can reuse its own successful connection at respawn",()=
   }
 });
 
+test("a sparse hunt can more than double near-level throughput while slightly behind on XP",()=>{
+  for (const mode of ["paid","slow","unknown","mixed","costly","missing","hurt"]) {
+    const {c,m,run,events,lair}=exitFixture();
+    lair.lb=run.lb=658;
+    m.metrics.kills=3;
+    c.pack=()=>({kits:11,kitUses:226});
+    Object.assign(run,{level:20,phase:"return",reason:"crowded",via:"Redspire",attempts:1,
+      start:c.now-271899,entry:c.now-130997,exit:c.now-18899,exitHp:94,lowFraction:.8,minStamina:150,
+      entryXp:m.lastXp-26617,baseline:mode==="costly"?9000:6613,
+      sparse:mode==="unknown"?undefined:{near:mode==="slow"?4:2},
+      encounters:{known:mode==="mixed"?5:3,near:3},
+      viaPassage:{wcid:42836,name:"Portal to Redspire",mask:1,landing}});
+    const d=dungeonStudy(c);
+    if (mode==="hurt") run.lowFraction=.25;
+    if (mode!=="missing") d.arrival(pose.objCellId);
+    d.observe(pose,items,[]);
+    const result=events.find(e=>e.type==="dungeon-result");
+    assert.equal(result.comparisonRate,5874);
+    assert.equal(result.won,false);
+    assert.ok(result.reward<0);
+    assert.equal(result.until-c.now,mode==="paid"?300000:2700000,mode);
+    assert.equal(!!m.portalHunts?.[42836],mode==="paid",mode);
+  }
+});
+
 test("an observed nearby surface portal requires an open route and a confirmed outdoor landing",()=>{
   const {c,d,m,run,events,inside,live,graph}=exitFixture();
   d.observe(inside,items,live,graph,new Set());
