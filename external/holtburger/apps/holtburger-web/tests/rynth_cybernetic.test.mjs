@@ -22,7 +22,7 @@ import { appraisal, headOrder, loreOrder, meets, outfit, upgrade } from "../rynt
 import { fieldGoals } from "../rynth/cybernetic/fieldwork.js";
 import { nestGoals, noteNest } from "../rynth/cybernetic/nest.js";
 import { learnYield, replayYields, yieldBonus } from "../rynth/cybernetic/yields.js";
-import { expedition, missionGoals } from "../rynth/cybernetic/expedition.js";
+import { expedition, missionGoals, staffTrip } from "../rynth/cybernetic/expedition.js";
 
 const pose = { objCellId: 0x860201ad, x: 12.32, y: -28.48, z: 0 };
 const stats = { level: 1, totalXp: 0, skills: {}, attributes: {}, vitals: { 1: { current: 30, max: 30 } } };
@@ -327,6 +327,101 @@ test("a Hub trip requires the exact gem, a matching arrival, and an actual dunge
   trip.died();
   assert.equal(memory.trip.phase, "done");
   assert.equal(expedition(c, plan).order(start, [gem], true), undefined);
+});
+
+function banditTrip(){
+  const start={...pose,objCellId:0xa9b40019},hub={...pose,objCellId:0x8a0201a7};
+  const landing={objCellId:0x9eb60029,x:132,y:12,z:112.005};
+  const camp={...landing,wcid:1484,x:157,y:68,z:100};
+  const staff={id:"staff",tier:35,name:"Banderling Camp",camp,landing,hub:0x8a02,destination:0x9eb6,
+    warden:42124,portal:42149,proof:{wcid:1481,name:"Quarter Staff of Fire"},target:1484,listedXp:1650000};
+  const m=freshMemory(222),events=[];
+  m.quests.earlyExit=true;
+  Object.assign(m,{returnPoint:start,meleeBuild:true,yields:{1484:{n:1},22809:{n:3}},lastXp:50000});
+  const items=[{wcid:49563,guid:82,name:"Facility Hub Portal Gem"}];
+  const live=[{...hub,wcid:42124,kind:"other",guid:911,name:"Warden"},
+    {...hub,wcid:42149,kind:"portal",guid:942,name:staff.name}];
+  const host={snap:{combatMode:1},UseObject:()=>true,GiveObject:()=>true,RecallToLifestone:()=>true,
+    RequestId(){},TryGetObjectIntProperty:(id,k)=>id===942 && k===86?35:undefined,
+    TryGetObjectName:()=>staff.proof.name,TryGetObjectWcid:g=>g===442?1481:1,tryClaimItemAction:()=>true,releaseItemAction(){}};
+  const stock={quest:"free",active:4,elixirs:3};
+  const c={memory:m,stats:{level:35,totalXp:50000,vitals:{1:{current:160,max:160},3:{current:212,max:235}}},
+    bot:{host,combat:{underAttack:()=>false},loot:{}},now:1234567,
+    emit:(k,e)=>events.push([k,e]),finish(){},research:{staff},health:{deficit:1,pressure:.2},
+    routeStock:()=>stock,pack:()=>({kitUses:165,free:8,mainFree:4,burdenPercent:87})};
+  return {c,m,stock,host,start,staff,landing,hub,items,live,events};
+}
+
+test("the single Warden hunt requires a clear departure, personal wins and an admissible landing",()=>{
+  const {c,m,stock,start,items,landing,hub,live}=banditTrip();
+  const route=()=>staffTrip(c,start,items,[]);
+  c.stats.level=34;
+  assert.equal(route(),undefined);
+  c.stats.level=35;
+  m.yields[22809].n=2;
+  assert.equal(route(),undefined);
+  m.yields[22809].n=3;
+  stock.active=3;
+  assert.equal(route(),undefined);
+  stock.active=4;
+  assert.equal(staffTrip(c,start,items,[{...start,kind:"creature"}]),undefined);
+  const trip=expedition(c,route());
+  assert.equal(trip.order(start,items,true,[]).kind,"travel");
+  trip.observe(hub,items,live);
+  assert.deepEqual(trip.goals(hub,items,live,[]).map(p=>p.kind),["talk"]);
+  trip.observe({...landing,x:45},items);
+  assert.equal(m.trip.phase,"leave");
+  trip.died();
+  assert.equal(route(),undefined);
+});
+
+test("talk, inspect the gate, hunt outside and show a staff exactly once on the matching XP receipt",()=>{
+  const {c,m,staff,start,items,landing,hub,live,events}=banditTrip();
+  const tx=transactions(c);
+  c.expedition=staffTrip(c,start,items,[]);
+  const trip=expedition(c,c.expedition);
+  trip.sent(trip.order(start,items,true,[]));
+  c.now+=3500;
+  trip.observe(hub,items,live);
+  const next=()=>trip.goals(hub,items,live,[])[0];
+  tx.issue(next());
+  c.message("Warden tells you, Bring me an Acid Axe.");
+  assert.ok(!m.trip.verified);
+  c.message("Warden tells you, Their camp is located near 43.9N 25.1E.");
+  tx.reconcile(hub,items);
+  assert.ok(m.trip.verified);
+  assert.equal(next().kind,"portal");
+  trip.observe(landing,items);
+  assert.equal(m.trip.phase,"hunt");
+  assert.equal(trip.goals(landing,items,[],[])[0].wcid,1484);
+  assert.equal(c.bot.loot.classify(442),"pickup");
+  assert.equal(c.bot.loot.classify(444),"skip");
+  const proof={...staff.proof,guid:442,itemType:1};
+  items.push(proof);
+  trip.observe(landing,items);
+  assert.equal(m.trip.phase,"return");
+  assert.equal(trip.order(landing,items,true,[]),undefined);
+  c.now+=32000;
+  trip.sent(trip.order(landing,items,true,[]));
+  trip.observe(hub,items,live);
+  assert.equal(next().kind,"show");
+  tx.issue({...next(),wcid:proof.wcid,expectedXp:staff.listedXp,before:c.stats.totalXp});
+  c.message("You've earned 1,040 experience.");
+  assert.ok(!m.pending.rewarded);
+  c.message("You've earned 1,650,000 experience.");
+  assert.equal(confirmed(m.pending,{stats:c.stats,items}),false);
+  c.stats.totalXp+=staff.listedXp;
+  assert.equal(confirmed(m.pending,{stats:c.stats,items:[{...proof,guid:123}]}),false);
+  tx.reconcile(hub,items);
+  trip.observe(hub,items,live);
+  assert.equal(m.trip.phase,"leave");
+  assert.equal(m.trip.paid,true);
+  assert.equal(events.filter(([k])=>k==="trophy-pickup").length,1);
+  assert.equal(events.filter(([k,e])=>k==="trophy-result" && e.shown && e.xp===1650000).length,1);
+  trip.observe(start,items);
+  assert.equal(m.trip.phase,"done");
+  c.now+=3600000;
+  assert.equal(staffTrip(c,start,items,[]),undefined);
 });
 
 test("online feedback distinguishes earnings during a trip from a target-specific result", () => {

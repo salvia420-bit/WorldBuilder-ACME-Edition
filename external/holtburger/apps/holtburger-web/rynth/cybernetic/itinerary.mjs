@@ -7,10 +7,23 @@ const trips = {
   burrow: { portal: 42177, entrance: 22663, name: "Tusker Burrow", dungeon: "Tusker Burrow", tier: 15, hunt: "Female Tusker" },
   helm: { portal: 42171, name: "Halls of Helm", warden: 42143, dungeon: "Halls of the Helm",
     tier: 15, target: 1465, proof: { wcid: 1517, name: "Fiery Shield" } },
+  staff: { portal:42149, name:"Banderling Camp", warden:42124, tier:35, target:1484,
+    proof:{wcid:1481,name:"Quarter Staff of Fire"},
+    landing:{objCellId:0x9eb60029,x:132,y:12,z:112.005} },
   "green-mire": { portal: 42160, name: "Green Mire Grave", warden: 42133, dungeon: "Green Mire Grave", tier: 15 },
   folthid: { portal: 42158, name: "Folthid Estate", warden: 42130, dungeon: "Folthid Cellar", tier: 10 },
 };
 export const expeditionNames = [...Object.keys(trips), "necklace"];
+
+// Several camps have the same name. This shortcut goes outdoors.
+// Demand the matching ACC coordinates, exact population and Warden
+// before adding it as an optional route to an autonomous campaign.
+export function staffGuide(db) {
+  try { return itinerary(db,"staff"); }
+  catch (e) {
+    if (!/^(Missing |Ambiguous |Unexpected )/.test(e.message)) throw e;
+  }
+}
 
 function necklace(db) {
   const one = (sql, ...params) => {
@@ -100,7 +113,8 @@ export function itinerary(db, id) {
   if (plan.hunt) need("creature", plan.hunt, id === "lodge" ? "experience" : "experience_world_db", /^[0-9,]+$/);
   const portal = db.prepare("SELECT lb FROM placement JOIN entity USING(wcid) WHERE wcid=? AND name=? AND kind='portal'")
     .all(plan.portal, plan.name);
-  const rooms = db.prepare("SELECT lb FROM dungeon WHERE name=?").all(plan.dungeon);
+  const rooms = plan.landing ? [{lb:plan.landing.objCellId>>>16}] :
+    db.prepare("SELECT lb FROM dungeon WHERE name=?").all(plan.dungeon);
   if (portal.length !== 1 || rooms.length !== 1) throw new Error("Ambiguous or missing ACC route");
   const hub = portal[0].lb, destination = rooms[0].lb;
   const warden = !plan.warden || db.prepare("SELECT 1 FROM placement JOIN entity USING(wcid) WHERE lb=? AND wcid=? AND name='Warden' AND kind='npc'")
@@ -110,11 +124,25 @@ export function itinerary(db, id) {
     .all(destination);
   if (!population.length || (plan.target && !population.some(p => p.wcid === plan.target)))
     throw new Error("Missing ACC dungeon population");
+  let camp;
+  if (id==="staff") {
+    need("location",plan.name,"landblock",/^0x9EB6$/i);
+    need("location",plan.name,"coordinates",/^43\.9 N, 25\.1 E$/);
+    need("item",plan.proof.name,"turn_in",/^show to Warden of the Banderling Camp via Facility Hub for 1,650,000 experience \(level 35\+\)$/);
+    const bandits=db.prepare(`SELECT cell objCellId,x,y,z,wcid FROM placement JOIN entity USING(wcid)
+      WHERE lb=? AND kind='creature' AND name='Banderling Bandit' AND level=50 AND via='placed'`).all(destination);
+    camp=bandits.find(p=>p.wcid===plan.target);
+    if (hub!==0x8a02 || listed!=="1,650,000 experience" || population.length!==2 ||
+        population.reduce((n,p)=>n+p.n,0)!==4 || bandits.length!==4 || !camp ||
+        bandits.filter(p=>p.wcid===22809).length!==3 ||
+        bandits.some(p=>Math.hypot(p.x-157,p.y-69)>10))
+      throw new Error("Unexpected Banderling Camp");
+  }
   if (plan.hunt && population.some(p => p.name !== plan.hunt || p.level > plan.tier + 3))
     throw new Error("Unexpected hunt population");
   const exterior = plan.entrance && db.prepare("SELECT lb FROM placement JOIN entity USING(wcid) WHERE wcid=? AND name=? AND kind='portal'")
     .get(plan.entrance, plan.name);
   if (plan.entrance && !exterior) throw new Error("Missing exterior entrance");
-  return { id, ...plan, hub, destination, exterior: exterior?.lb, population,
+  return { id, ...plan, hub, destination, exterior: exterior?.lb, population, ...(camp && {camp}),
     listedXp: listed ? Number.parseInt(listed.replaceAll(",", ""), 10) : undefined, refs: [...refs] };
 }

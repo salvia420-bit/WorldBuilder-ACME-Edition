@@ -13,6 +13,34 @@ export function isProof(plan, item) {
   return !!plan?.proof && plan.proof.wcid === item.wcid && plan.proof.name === item.name;
 }
 
+const hubGem = i => i.guid && i.wcid === 49563 && i.name === "Facility Hub Portal Gem" && !i.equipMask;
+
+// The Warden pays once. Keep the proof, quest state and eligibility
+// local. A clear departure and this pilot's wins against both variants
+// are mandatory before deliberately meeting four level-50 bandits.
+export function staffTrip(c,pose,items,live,preparing=false) {
+  const {research:r,memory:m,stats,health,bot,now}=c,plan=r?.staff;
+  if (!plan?.camp || !m.quests.earlyExit || stats.level<plan.tier || m.trip?.shown && m.trip.id===plan.id ||
+      !pose?.objCellId || isEnvCellId(pose.objCellId) || !m.returnPoint?.objCellId ||
+      m.pending || m.withdrawing || m.fatigue || m.recoveringSince!=null || m.danger?.until>now ||
+      m.assignment || m.burdenHold || m.headChange || m.magicSwap || m.roaming?.departing ||
+      m.research?.pair || m.dungeons?.recovery || m.dungeons?.open || m.prospects?.open ||
+      m.dungeons?.hubAfter>now || m.cooldown["hub-gem"]>now || !items.some(hubGem) ||
+      !bot.host.RecallToLifestone || !bot.host.UseObject || !bot.host.GiveObject ||
+      bot.combat.locked || bot.combat.underAttack?.()!==false || !Array.isArray(live) ||
+      live.some(p=>p.kind==="creature" && !(distance(pose,p)>48))) return;
+  const proof=items.find(i=>isProof(plan,i)),previous=m.trip?.id===plan.id && m.trip;
+  if (proof?.equipMask) return;
+  if (!preparing && previous && (previous.offered || previous.retry || now-previous.at<300000 ||
+      previous.attempts && !proof)) return;
+  const hp=stats.vitals[1],st=stats.vitals[3],pack=c.pack(),stock=c.routeStock?.();
+  if (!pack || health?.vitae || !(hp.current>=.95*hp.max && st.current>=.8*st.max &&
+      health?.deficit<=3 && health.pressure<=.35 && stock?.quest==="free" && pack.burdenPercent<=95)) return;
+  if (!proof && !(hp.max>=150 && m.meleeBuild && pack.kitUses>=20 && pack.mainFree>=2 && pack.free>=3 &&
+      stock.active>=4 && stock.elixirs>=3 && m.yields?.[plan.target]?.n>=1 && m.yields?.[22809]?.n>=3)) return;
+  return {...plan,run:now,auto:true,retry:!!previous};
+}
+
 export function missionGoals(plan, trip, pose, items, live, atlas, memory) {
   if (!inHub(pose, plan)) return;
   const result = [];
@@ -25,10 +53,11 @@ export function missionGoals(plan, trip, pose, items, live, atlas, memory) {
         distance: distance(pose, p), ...extra });
   }
   const proof = items.find(i => isProof(plan, i) && !i.equipMask);
-  if (proof && trip.verified && !trip.shown)
+  if (proof && trip.verified && !trip.shown && !trip.offered)
     add(plan.warden, "Warden", "show", { item: proof.guid, proof: proof.wcid });
   if (plan.warden && !trip.spoken && !trip.shown) add(plan.warden, "Warden", "talk", { quest: "warden-" + plan.id });
-  if (!proof && !trip.shown) add(plan.portal, plan.name, "portal", { destination: plan.exterior || plan.destination });
+  if (!proof && !trip.shown && (!plan.camp || trip.verified && trip.admitted))
+    add(plan.portal, plan.name, "portal", { destination: plan.exterior || plan.destination });
   return result;
 }
 
@@ -38,6 +67,7 @@ export function expedition(c, plan) {
   if (plan.id === "necklace") return den(c, plan);
   if (m.trip?.id !== plan.id || m.trip.run !== plan.run) {
     m.trip = { id: plan.id, run: plan.run, phase: "prepare", at: c.now, attempts: 0 };
+    if (plan.auto) Object.assign(m.trip,{auto:true,retry:plan.retry});
     emit("expedition", { id: plan.id, listedXp: plan.listedXp, refs: plan.refs, population: plan.population });
   }
   const trip = m.trip;
@@ -55,7 +85,6 @@ export function expedition(c, plan) {
     return isProof(plan, { wcid: host.TryGetObjectWcid(guid), name: host.TryGetObjectName(guid) })
       ? "pickup" : "skip";
   };
-  const gem = items => items.find(i => i.wcid === 49563 && i.name === "Facility Hub Portal Gem" && !i.equipMask);
   let probeAt, inspected;
   function observe(pose, items, live = []) {
     if (trip.phase === "done" || m.recoveringSince != null) return;
@@ -66,6 +95,7 @@ export function expedition(c, plan) {
       trip.kills ??= m.metrics.kills;
       if (trip.phase !== "hub") {
         trip.spoken = false;
+        delete trip.admitted;
         transition("hub", "observed");
         probeAt = inspected = undefined;
       }
@@ -81,6 +111,7 @@ export function expedition(c, plan) {
           inspected = true;
           emit("gate-level", { id: plan.id, min, max, level: c.stats.level });
           if (min > c.stats.level || (max > 0 && max < c.stats.level)) transition("leave", "gate-level");
+          else if (plan.camp && min===plan.tier) trip.admitted=true;
         }
       }
       if (c.stats.level < plan.tier && c.now - trip.at > 8000) transition("leave", "below-tier");
@@ -89,13 +120,30 @@ export function expedition(c, plan) {
       // A long wing can take over a minute at high burden. Only allow
       // the extension after actually descending into the lower corridor.
       const budget = pose.z > 4 ? 45000 : pose.z < -4 ? 150000 : 90000;
-      if (trip.shown || c.now - trip.at > budget) transition("leave", trip.shown ? "reward" : "hub-timeout");
+      if (trip.shown || trip.offered && !m.pending) transition("leave",trip.paid ? "reward":"unconfirmed");
+      else if (c.now-trip.at>budget) transition("leave","hub-timeout");
+      if (plan.camp && trip.spoken && !trip.verified && !m.pending && c.now-(trip.heard ?? trip.at)>15000)
+        transition("leave","warden-unconfirmed");
     } else if (region === plan.destination && trip.phase !== "leave") {
+      if (plan.camp && trip.phase==="hub" && (!trip.verified || !trip.admitted ||
+          isEnvCellId(pose.objCellId) || !(distance(pose,plan.landing)<=24)))
+        return transition("leave","unexpected-landing");
       trip.start ??= c.now;
       trip.xp ??= m.lastXp;
       trip.kills ??= m.metrics.kills;
       if (trip.phase !== "hunt" && trip.phase !== "return") transition("hunt", "observed");
-      if (items.some(i => isProof(plan, i))) transition("return", "proof");
+      const proof=items.find(i=>isProof(plan,i) && !i.equipMask);
+      if (proof) {
+        if (plan.camp && !trip.proof) {
+          trip.proof=proof.guid;
+          emit("trophy-pickup",{lb:region,wcid:proof.wcid,name:proof.name,source:plan.target,
+            recipient:plan.warden,listedXp:plan.listedXp,show:true,refs:plan.refs});
+        }
+        transition("return", "proof");
+      }
+      if (plan.camp && (m.withdrawing || m.fatigue || c.health?.vitae || c.now-trip.at>180000 ||
+          trip.phase==="return" && (c.now-trip.at>60000 || !proof || !items.some(hubGem))))
+        transition("leave","withdrawal");
       if (trip.phase === "hunt") {
         const dry = c.now - Math.max(trip.at, m.metrics.lastXpMs || 0);
         const duration = c.now - (trip.start ?? trip.at);
@@ -120,7 +168,7 @@ export function expedition(c, plan) {
       // Leave the reserve available for a verified trophy. Ordinary
       // corpses otherwise compete with a limited number of pack slots.
       loot.reserveSlots = 1;
-      if (!trip.guardian) loot.deferNewCorpses = true;
+      if (!trip.guardian && !plan.camp) loot.deferNewCorpses = true;
     }
   }
 
@@ -128,8 +176,16 @@ export function expedition(c, plan) {
     observe,
     target: wcid => { if (plan.target && wcid === plan.target && trip.phase === "hunt") trip.guardian = true; },
     died: () => { if (trip.phase !== "prepare") transition("done", "death"); },
-    focus: () => ["travel", "return", "leave"].includes(trip.phase),
+    focus: () => ["travel", "return", "leave"].includes(trip.phase) || !!plan.auto && trip.phase==="prepare",
     goals: (pose, items, live, atlas) => {
+      if (plan.camp && trip.phase==="hunt") {
+        const p=live.find(p=>p.kind==="creature" && p.wcid===plan.target &&
+          p.name==="Banderling Bandit" && distance(p,plan.camp)<=65);
+        const key="revisit:camp:"+plan.target;
+        if (!p && (distance(pose,plan.camp)<5 || m.cooldown[key]>c.now)) return [];
+        return [{...(p || plan.camp),kind:p?"hunt":"revisit",key:p?"hunt:"+p.guid:key,
+          name:"Banderling Bandit",distance:distance(pose,p || plan.camp),score:300}];
+      }
       if (trip.phase === "outside") {
         const p = [...live, ...atlas].find(i => i.kind === "portal" && i.name === plan.dungeon &&
           (!plan.entrance || i.wcid === plan.entrance) && !isEnvCellId(i.objCellId) && distance(pose, i) <= 100);
@@ -142,7 +198,7 @@ export function expedition(c, plan) {
       if (trip.phase === "hub") return c.stats.level < plan.tier ? [] :
         missionGoals(plan, trip, pose, items, live, atlas, m);
     },
-    order(pose, items, prepared) {
+    order(pose, items, prepared, live) {
       if (trip.phase === "leave") {
         if ((trip.recalls || 0) >= 2 && c.now - trip.at > 60000) {
           transition("done", "recall-failed");
@@ -153,13 +209,16 @@ export function expedition(c, plan) {
         return;
       }
       if (trip.phase !== "prepare" && trip.phase !== "return") return;
+      if (plan.auto && trip.phase==="prepare" && (c.now-trip.at>20000 || !staffTrip(c,pose,items,live,true)))
+        return transition("done","preparation");
       // Our first equipped Soldier wandered at 27–31 HP for minutes,
       // fighting between regeneration ticks while waiting for 35%. The
       // gem goes to a safe staging area. Keep the combat and motion locks.
       if (trip.phase === "prepare" && ((!prepared && !(m.metrics.upgrades && c.now - trip.at > 8000)) ||
           !m.quests.earlyExit || c.stats.level < plan.tier || isEnvCellId(pose.objCellId) ||
           !(c.stats.vitals[1].current > 0))) return;
-      const item = gem(items);
+      const item = items.find(hubGem);
+      if (plan.camp && trip.phase==="return" && c.now-trip.gemAt<31000) return;
       if (!item || m.cooldown["hub-gem"] > c.now) return;
       return { kind: "travel", key: "hub-gem", guid: item.guid, wcid: item.wcid, from: pose, expected: plan.hub };
     },
@@ -169,6 +228,7 @@ export function expedition(c, plan) {
         trip.nextRecall = c.now + 30000;
       } else {
         trip.attempts++;
+        trip.gemAt=c.now;
         trip.start ??= c.now;
         trip.xp ??= m.lastXp;
         trip.kills ??= m.metrics.kills;

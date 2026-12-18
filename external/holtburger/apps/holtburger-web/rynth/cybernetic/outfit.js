@@ -201,7 +201,8 @@ export function upgrade(items, known, stats, memory, room, experiment = !!memory
     const mask = i.equipMask || i.validLocations;
     const p = get(i);
     if (!p || !mask || ![1, 2, 4].includes(i.itemType) ||
-        (!i.equipMask && i.wcid === 1517 && memory.trip?.id === "helm" && !memory.trip.shown)) continue;
+        (!i.equipMask && !memory.trip?.shown &&
+          (i.wcid === 1517 && memory.trip?.id === "helm" || i.wcid===1481 && i.name==="Quarter Staff of Fire"))) continue;
     const key = "upgrade:" + i.guid;
     const order = { kind: "equip", key, item: i.guid, wcid: i.wcid, mask, upgrade: true };
     const overlap = worn.filter(x => overlaps(x.equipMask,mask));

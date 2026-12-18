@@ -91,7 +91,7 @@ export function confirmed(order, { stats, items, pose, host }) {
     case "travel": return !!order.expected && order.destination >>> 16 === order.expected &&
       pose?.objCellId >>> 16 === order.expected;
     case "show": return !!order.rewarded && stats.totalXp >= order.before + order.expectedXp &&
-      items.some(i => i.wcid === order.wcid);
+      items.some(i => i.wcid === order.wcid && (!order.item || i.guid===order.item));
     case "attune": return !!(order.sent && order.attuned && order.guid && order.wcid===509 &&
       order.stone?.objCellId && pose?.objCellId && !isEnvCellId(pose.objCellId) &&
       distance(order.stone,pose)<=6);
@@ -141,13 +141,19 @@ export function transactions(c) {
         emit("task-count", { count });
       }
     }
-    if (c.expedition?.id === "helm" && m.trip?.phase === "hub" && !m.trip.verified &&
-        (p?.quest === "warden-helm" || c.now - m.trip.heard < 12000) &&
-        /^Warden tells you,.*(?:Halls of (?:the )?Helm|Guardian of the Helm|Superior Helmet|Fiery Shield)/i.test(text)) {
+    if (c.expedition?.warden && m.trip?.phase === "hub" && !m.trip.verified &&
+        (p?.quest === "warden-"+c.expedition.id || c.now - m.trip.heard < 12000) &&
+        (c.expedition.id==="helm" &&
+          /^Warden tells you,.*(?:Halls of (?:the )?Helm|Guardian of the Helm|Superior Helmet|Fiery Shield)/i.test(text) ||
+         c.expedition.id==="staff" &&
+          /^Warden tells you,.*(?:43\.9N 25\.1E|Banderling Bandits|Quarter Staff of Fire)/i.test(text))) {
       m.trip.verified = true;
       emit("warden-verified", { id: c.expedition.id });
     }
-    if (p?.kind === "show" && /You.ve earned [\d,]+ experience/i.test(text)) p.rewarded = true;
+    if (p?.kind === "show" && p.sent) {
+      const award=/^You['’]ve earned ([\d,]+) experience\.?$/i.exec(text.trim());
+      if (award && Number(award[1].replaceAll(",",""))>=p.expectedXp) p.rewarded=true;
+    }
     if (p?.kind === "give") {
       const award=/^You['’]ve earned ([\d,]+) experience\.?$/i.exec(text.trim());
       if (p.trade?.trophy && p.sent && award) {
@@ -213,6 +219,7 @@ export function transactions(c) {
     if (order.focusNote && sent) Object.assign(m.trophies[10844],{redeemSent:true,redeemBase:order.coins});
     if (order.trade && sent) (m.submitted ??= {})[order.quest] = true;
     if (order.quest === "necklace" && sent) m.necklaceGiven = true;
+    if (kind==="show" && sent && c.expedition?.camp && m.trip) m.trip.offered=true;
     if (kind === "unwear" && sent) {
       m.triedCharm = true;
       m.restoreCharm = item;
@@ -354,6 +361,9 @@ export function transactions(c) {
     if (p.kind === "show" && m.trip) {
       // A missing acknowledgement is not permission to hand it over again.
       m.trip.shown = true;
+      m.trip.paid = ok;
+      if (c.expedition?.camp) emit("trophy-result",{wcid:p.wcid,recipient:c.expedition.warden,
+        submitted:!!p.sent,confirmed:ok,shown:ok,listedXp:p.expectedXp,xp:ok ? p.expectedXp:0});
       if (ok) m.metrics.rewards++;
     }
     emit(ok ? "confirmed" : "unconfirmed", { key: p.key, kind: p.kind, duration: c.now - p.at,

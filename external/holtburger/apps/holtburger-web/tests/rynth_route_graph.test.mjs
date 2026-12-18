@@ -319,6 +319,21 @@ test("server quota progress breaks a dry loop without creating a combat receipt"
   assert.equal(j.open.matched,0);
 });
 
+test("a Warden can inspect and return a staff without consuming it",()=>{
+  const {j,send}=replay();
+  const trophy={wcid:1481,recipient:42124,listedXp:1650000};
+  send(1,"trophy-pickup",{...trophy,show:true});
+  const result={...trophy,submitted:true,confirmed:true,xp:trophy.listedXp};
+  send(2,"trophy-result",{...result,consumed:true});
+  assert.equal(j.open.trophyXp,0);
+  send(3,"trophy-result",{...result,shown:true,recipient:42123});
+  assert.equal(j.open.trophyXp,0);
+  for(let i=4;i<=5;i++)send(i,"trophy-result",{...result,shown:true});
+  assert.equal(j.open.trophyXp,1650000);
+  assert.equal(j.open.combatXp,0);
+  assert.deepEqual(j.attempts.filter(a=>a.ok).map(a=>a.action),["pickup","delivery","reward"]);
+});
+
 test("a pincer has a pickup, a separate delivery and at most one paid reward",()=>{
   const {j,send}=replay();
   const trophy={wcid:10844,recipient:10842,listedXp:750000};

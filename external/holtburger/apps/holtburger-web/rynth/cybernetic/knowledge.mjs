@@ -11,6 +11,7 @@ import { networkGuide } from "./network.mjs";
 import { trophyGuide } from "./trophy_guide.mjs";
 import { tuskerGuide } from "./tusker.js";
 import { brokerGuide } from "./broker_guide.mjs";
+import { staffGuide } from "./itinerary.mjs";
 import { itemMagicGuide } from "./item_magic.js";
 import { townGuide } from "./town_trade.js";
 import { lifeMagicGuide } from "./life_magic.js";
@@ -489,6 +490,7 @@ export function worldModel(db, observations = []) {
     rules: { offers, contracts, listed, grounds, fieldResults:results, dungeons,
       indoorGroups,indoorPairs:indoorPairs(db),
       trophies:trophyGuide(db,dungeons.sites,dungeons.network),
+      staff:staffGuide(db),
       broker:brokerGuide(db,slug=>handbook(db,slug)?.guide,dungeons.network),
       stones,magicVendors,outdoorBuyers,itemMagic:itemMagicGuide(claims,dat.ladders,dat),
       trade:townGuide(dat.spells),townBuyers,

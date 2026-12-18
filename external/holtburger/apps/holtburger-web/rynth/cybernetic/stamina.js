@@ -100,6 +100,11 @@ export function lootFits(c,item) {
   const {memory:m,bot:{host:h}}=c;
   if (!m.quests?.earlyExit) return true;
   const wcid=h.TryGetObjectWcid?.(item);
+  if (wcid===1481 && m.trip?.id==="staff" && m.trip.phase==="hunt") {
+    const weight=h.TryGetObjectIntProperty?.(item,5);
+    return h.TryGetObjectName?.(item)==="Quarter Staff of Fire" && weight===200 &&
+      h.TryGetPackRoomCached?.()?.main?.free>=1 && loadAfter(c,weight)<=98;
+  }
   const name=wcid===elixir.wcid && h.TryGetObjectName?.(item);
   if (name) {
     const prop=k=>h.TryGetObjectIntProperty?.(item,k), weight=prop(5);

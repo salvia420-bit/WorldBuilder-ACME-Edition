@@ -19,7 +19,7 @@ import { provision, staminaFraction, supplyBusy } from "./provision.js";
 import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, shopArrival, protectSupplyRoom, returningStall, stallHeading, townCounters } from "./resupply.js";
 import { outfit, loreOrder, gearRank, tuskerWeapon, huntSwap } from "./outfit.js";
 import { armorOrder, armorPickup, armorRoom } from "./armor.js";
-import { expedition, isProof } from "./expedition.js";
+import { expedition, isProof, staffTrip } from "./expedition.js";
 import { fieldGoals, supplyKey, trinket } from "./fieldwork.js";
 import { nestGoals, noteNest } from "./nest.js";
 import { sameObject } from "./necklace.js";
@@ -76,7 +76,7 @@ export function drive(c) {
     c.researchEvent = lab.event;
     c.confirmRaise = growth?.confirmed;
   }
-  const trip = expedition(c, c.expedition);
+  let trip = expedition(c, c.expedition);
   const study = lab && !trip ? fieldStudy(c) : null;
   const pickup=bot.loot?.allowPickup;
   if (study && bot.loot) bot.loot.allowPickup=item=>(lootFits(c,item) || armorPickup(c,item)) &&
@@ -91,7 +91,14 @@ export function drive(c) {
   const dungeon = lab && !trip ? dungeonStudy(c,study) : null;
   c.dungeonArrival = dungeon?.arrival;
   c.dungeonDenial = dungeon?.denial;
-  const transfer = trip || dungeon;
+  let transfer = trip || dungeon;
+  function startTrip(plan) {
+    lab.settle();
+    c.expedition=plan;
+    trip=transfer=expedition(c,plan);
+  }
+  if (dungeon && c.research.staff && m.trip?.id==="staff" && m.trip.auto && m.trip.phase!=="done")
+    startTrip({...c.research.staff,auto:true,run:m.trip.run,retry:m.trip.retry});
   const fatigue = lab && !trip ? fieldFatigue(c) : null;
   const release = study && fieldRelease(c);
   const trapped = lab && !trip && h.RecallToLifestone && trappedTraveller(c);
@@ -511,7 +518,8 @@ export function drive(c) {
     }
     lastLoot = m.metrics.loot;
     const bottles=light && study && m.dungeons?.open?.phase==="inside" && elixirRoom(c,items);
-    bot.loot.deferNewCorpses = hold || c.urgentHeal || light && !bot.loot.trophy && !bottles && !(study && armorRoom(c)) ||
+    const proof=trip && c.expedition.camp && m.trip.phase==="hunt";
+    bot.loot.deferNewCorpses = hold || c.urgentHeal || light && !proof && !bot.loot.trophy && !bottles && !(study && armorRoom(c)) ||
       withdrawing || conserving || !!study?.travelling || !!dungeon?.travelling ||
       !!m.roaming?.departing || m.deferLootUntil > c.now || (m.pending?.kind === "unwear") ||
       !!m.headChange || m.pending?.kind === "removeHead" ||
@@ -609,10 +617,10 @@ export function drive(c) {
       study && combat.locked && (hp?.current<.45*hp.max ||
         (hp?.current<=.8*hp.max || combat.underAttack?.()===true) && staminaFraction(c.stats)<=.4)
       ? nearby(h) : undefined;
-    withdrawing = withdrawal.observe(pose, hp, adaptive && !trip && m.quests.earlyExit,kitless,contact,
+    withdrawing = withdrawal.observe(pose, hp, adaptive && (!trip || c.expedition.auto) && m.quests.earlyExit,kitless,contact,
       dungeon && (nursing || prepare) ? ()=>dungeon.refillAfterRest(pose,items,contact) : undefined);
     conserving = !!fatigue?.observe(pose,live);
-    const outdoor=study && !dungeon?.active && !lab.onMission && !transfer?.focus();
+    const outdoor=study && !trip && !dungeon?.active && !lab.onMission && !transfer?.focus();
     const free=outdoor && !study.active;
     if (trapped) {
       rescue=trapped(pose,free,kitless,contact ?? live) || (free && elevatedStall(c,pose,live));
@@ -810,6 +818,11 @@ export function drive(c) {
           ["hunt", "revisit", "retrace", "scout"].includes(c.goal?.kind)) c.finish("superseded");
     }
     trip?.observe(pose, items, live);
+    if (trip && c.expedition.auto && m.trip.phase==="done") {
+      trip.detach();
+      transfer=dungeon;
+      trip=c.expedition=undefined;
+    }
     if (m.recoveringSince != null && c.now > m.recoveringSince + 5000 && c.stats.vitals[1]?.current > 0) {
       m.recoveringSince = null;
       m.metrics.respawns = (m.metrics.respawns || 0) + 1;
@@ -872,13 +885,13 @@ export function drive(c) {
     const recent = adaptive ? Object.values(m.seen).filter(p =>
       p.objCellId >>> 16 === region && c.now - p.at < 600000) : [];
     const room=tradeRoom(h,items,m,study && c.research.trade);
-    const trading=study && !study.active && !dungeon?.active && !lab.onMission;
+    const trading=study && !trip && !study.active && !dungeon?.active && !lab.onMission;
     const magic=trading && magicNeeds(c,items,room);
     const bottles=trading && staminaNeeds(c,items,room);
     const food=trading && !bottles && rationNeeds(c,items,room);
     const magicians=magic ? (c.research.magicVendors || []).filter(p=>distance(pose,p)<=540) : [];
     const provisions=bottles || food ? (c.research.provisionVendors || []).filter(p=>distance(pose,p)<=(bottles ? 450:360)) : [];
-    const retry=study && !study.active && !dungeon?.active && !lab.onMission &&
+    const retry=trading &&
       !withdrawing && !conserving && returningStall(c,pose,live,items);
     const leads=counters ? Array.from(counters.values(),s=>s.p):[];
     const atlas=[...leads,...surveySuppliers(pose), ...recent, ...magicians, ...provisions, ...(c.atlas ?? []), ...(lab?.grounds(pose) || [])];
@@ -909,7 +922,7 @@ export function drive(c) {
     const routes = adaptive && m.quests.earlyExit && !trip && (h.s?.terrainHeightAt || walls.length)
       ? fieldRoutes(candidates, pose, (x,y) => h.s?.terrainHeightAt?.(x,y), walls,
         survey ? g => shortScout(pose, g, m) : undefined, skipped, h.s) : candidates;
-    const rankedOptions = lab ? lab.rank(inputs, routes, study?.active || dungeon?.active || conserving) : routes;
+    const rankedOptions = lab && !trip ? lab.rank(inputs, routes, study?.active || dungeon?.active || conserving) : routes;
     const preferred = withdrawing ? retreatOptions(rankedOptions, pose, live, m)
       : conserving ? retreatOptions(rankedOptions.filter(g => g.kind !== "shop" || g.distance <= 5), pose, live, m)
       : adaptive && !trip ? roamOptions(rankedOptions, m, pose, c.now<divertAfter) : rankedOptions;
@@ -917,7 +930,7 @@ export function drive(c) {
     const handIn=trading && !conserving && !withdrawing &&
       (trophyGoal(c,pose,items) || brokerGoal(c,pose,items) || !counters && stoneGoal(c,pose,live));
     const directed = dungeon?.active ? dungeon.options(pose, live, rankedOptions,graph,blocked)
-      : study && !handIn && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose,live) : preferred;
+      : study && !trip && !handIn && m.quests.earlyExit && !withdrawing && !conserving ? study.steer(preferred, pose,live) : preferred;
     // Both walks can still change after geometry, safety and stall
     // checks. Commit a comparison only with the chosen first leg.
     let routeChoice;
@@ -1666,7 +1679,7 @@ export function drive(c) {
           enchant?.tieHome(pose,live,items)) return;
       if (!m.headChange && study?.active && !dungeon?.active && !lab.onMission && !transfer?.focus() &&
           !enchant?.busy && enchant?.tick(pose,live,items,true)) return;
-      if (!m.headChange && study && !study.active && !dungeon?.active && !lab.onMission && !combat.underAttack?.()) {
+      if (!trip && !m.headChange && study && !study.active && !dungeon?.active && !lab.onMission && !combat.underAttack?.()) {
         // Give the next confirmed kit priority over a new departure.
         // Only the live vendor within reach can continue this purchase.
         if (c.stats.vitals[1].current>=.75*c.stats.vitals[1].max && staminaFraction(c.stats)>=.5) {
@@ -1713,7 +1726,7 @@ export function drive(c) {
           }
         }
       }
-      const order = !dungeon?.focus() && clothes?.order(items);
+      const order = !transfer?.focus() && clothes?.order(items);
       if (order) {
         if (h.snap.combatMode !== 1) {
           h.ChangeCombatMode(1);
@@ -1722,7 +1735,12 @@ export function drive(c) {
         }
         return tx.issue(order);
       }
-      if (dungeon && !lab.onMission && dungeon.consider(pose,items,live)) {
+      if (!trip && dungeon && !dungeon.active && !study.active && !lab.onMission &&
+          clothes?.ready() && !supplyBusy(c) && !c.urgentHeal && !conserving && !withdrawing) {
+        const plan=staffTrip(c,pose,items,live);
+        if (plan) startTrip(plan);
+      }
+      if (!trip && dungeon && !lab.onMission && dungeon.consider(pose,items,live)) {
         lab.settle();
         m.exploreUntil = 0;
         if (m.dungeons?.open?.trial?.hand.previous) return;
@@ -1816,7 +1834,7 @@ export function drive(c) {
     if (c.goal && c.now - c.goal.start > 120000 && !(study && shopArrival(c,pose,live))) c.finish("timeout");
     // A lifestone recall defers shopping for two minutes. The same
     // timer must not hold a portal trip on the indoor landing pad.
-    if (!c.goal && !transfer?.focus() && !dungeon?.active &&
+    if (!c.goal && !trip && !transfer?.focus() && !dungeon?.active &&
         isEnvCellId(pose.objCellId) && m.shopAfter > c.now) return;
     if (!c.goal) choose(pose);
     if (c.goal) follow(pose);

@@ -337,16 +337,17 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
     }
     if (type==="trophy-pickup" && e.wcid) {
       const a=begin("pickup","trophy:"+e.wcid);
-      trophies.set(e.wcid,{at,recipient:e.recipient,listed:e.listedXp});
+      trophies.set(e.wcid,{at,recipient:e.recipient,listed:e.listedXp,show:e.show===true});
       resolve(a,true,"picked-up");
       progress++;
     }
     if (type==="trophy-result") {
       const picked=trophies.get(e.wcid);
       if (picked && !picked.paid && e.submitted && e.recipient===picked.recipient) {
-        const consumed=e.consumed===true;
-        resolve(begin("delivery","recipient:"+e.recipient),consumed,consumed ? "delivered" : "retained");
-        const paid=consumed && e.confirmed===true && e.xp>=picked.listed && picked.listed>0;
+        const delivered=picked.show ? e.shown===true && e.confirmed===true : e.consumed===true;
+        resolve(begin("delivery","recipient:"+e.recipient),delivered,
+          delivered ? picked.show ? "shown":"delivered" : "retained");
+        const paid=delivered && e.confirmed===true && e.xp>=picked.listed && picked.listed>0;
         resolve(begin("reward","trophy:"+e.wcid),!!paid,paid ? "rewarded" : "unconfirmed",
           {xp:paid ? e.xp : 0});
         if (paid) {

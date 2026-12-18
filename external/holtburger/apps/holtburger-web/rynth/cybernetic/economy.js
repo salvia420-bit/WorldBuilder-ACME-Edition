@@ -414,6 +414,8 @@ export function marketRoute(vendor, key, metres, room, memory, items, uses) {
 }
 
 function freeLoot(i, memory) {
+  if (i.wcid===1481 && i.name==="Quarter Staff of Fire" && !(memory.trip?.id==="staff" && memory.trip.paid))
+    return false;
   return i.wcid && memory.loot?.[i.guid] === i.wcid && !i.attuned && !i.bonded &&
     !i.equipMask && !i.requiresBackpackSlot && i.value > 0 && i.stackSize === 1;
 }
