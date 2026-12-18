@@ -2299,6 +2299,62 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
     return {c,m,d,field,source,other,events};
   }
+  // The town exit is eligible even though the dungeon gate forbids
+  // tying. Only the completed round trip can earn a useful link.
+  for (const mode of ["paid","unsafe","forbidden","wrong","depleted"]) {
+    const {c,m,d,other,events}=make(true);
+    const town=c.research.dungeons.network.towns[0],host=c.bot.host;
+    const exit={...town.gate,kind:"portal",guid:102};
+    host.TryGetObjectIntProperty=(guid,prop)=>prop===111 ? guid===102 && mode!=="forbidden" ? 1:49 : undefined;
+    assert.ok(d.consider(pose,items,[]));
+    d.arrival(hall.objCellId);
+    m.elapsed+=10000;
+    d.observe(hall,items,[exit]);
+    d.observe(hall,items,[exit]);
+    m.elapsed+=30000;
+    d.arrival(outside.objCellId);
+    d.observe(outside,items,[]);
+    assert.equal(m.dungeons.open.viaPassage?.wcid,mode==="forbidden"?undefined:exit.wcid);
+    assert.equal(m.portalHunts,undefined);
+    d.observe(outside,items,[{...entrance,kind:"portal",guid:103}]);
+    m.elapsed+=60000;
+    d.arrival(insideOther.objCellId);
+    d.observe(insideOther,items,[]);
+    m.elapsed+=100000;
+    m.lastXp+=25000;
+    m.metrics.kills+=5;
+    m.dungeons.open.encounters={near:5,known:5};
+    d.observe(insideOther,items,[]);
+    assert.equal(m.dungeons.open.phase,"return");
+    d.sent({kind:"recall"});
+    m.elapsed+=18000;
+    if (mode!=="unsafe") d.arrival(pose.objCellId);
+    d.observe(pose,items,[]);
+    assert.equal(m.portalHunts?.[entrance.wcid],undefined);
+    if (mode==="forbidden" || mode==="unsafe") {
+      assert.equal(m.portalHunts?.[exit.wcid],undefined);
+      continue;
+    }
+    const earned=m.portalHunts[exit.wcid];
+    assert.equal(earned.dungeon,other.lb);
+    assert.equal(earned.rate,Math.round(25000*60000/218000));
+    m.portalLinks={primary:{...earned}};
+    c.bot.combat.underAttack=()=>false;
+    Object.assign(host,{CastSelf:()=>true,TryGetKnownSpells:()=>[48],
+      TryGetSpellRecord:id=>({id,power:100,school:3,isSelfTargeted:true})});
+    c.research.itemMagic={travel:{primaryRecall:48}};
+    c.magic={tier:3,training:2,current:135,mana:50,focus:true,caster:true,primaryRecall:true,
+      tapers:3,copper:mode==="depleted"?0:1};
+    if (mode==="wrong") earned.dungeon++;
+    m.elapsed+=3600000;
+    for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:c.now-i*5000});
+    assert.ok(d.consider(pose,items,[]),mode);
+    assert.equal(m.dungeons.open.phase,mode==="paid"?"linked":"approach",mode);
+    if (mode==="paid") {
+      assert.equal(d.order(pose,items,true,[]).kind,"portal-recall");
+      assert.equal(events.filter(e=>e.type==="portal-yield" && e.keep).length,1);
+    }
+  }
   // Six out of six peers can still be a very poor current hunt.
   // With no fights left in the sample the same safe route remains valid.
   for (const mode of ["cheaper","near","contact","trial","wins","weak","late","slower","unknown"]) {

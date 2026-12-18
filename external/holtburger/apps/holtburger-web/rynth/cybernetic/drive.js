@@ -1641,6 +1641,8 @@ export function drive(c) {
         next=c.now+1000;
         return;
       }
+      if (!m.headChange && dungeon?.active && !lab.onMission && !c.urgentHeal &&
+          enchant?.tieHome(pose,live,items)) return;
       if (!m.headChange && study?.travelling && !dungeon?.active && !lab.onMission && !transfer?.focus() &&
           !enchant?.busy && enchant?.tick(pose,live,items,true)) return;
       if (!m.headChange && study && !study.active && !dungeon?.active && !lab.onMission && !combat.underAttack?.()) {

@@ -546,7 +546,10 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
       if (!familiar) continue;
       plan.reserveUses=5;
     }
-    const direct=linked && !plan.trial && !plan.dungeon && plan.target>=.8*c.stats.level &&
+    // A no-tie dungeon can still be served by a legal town exit.
+    // Only reuse the exact follow-up that earned this connection.
+    const direct=linked && !plan.trial && m.portalHunts?.[linked.wcid]?.dungeon===plan.dungeon &&
+      plan.target>=.8*c.stats.level &&
       nearEntrance(linked.landing,[town.landing]) && linked;
     if (approach>720 && !direct) continue;
     const score=plan.score+(direct ? .5 : -approach/1200);
@@ -1314,8 +1317,12 @@ export function dungeonStudy(c,field) {
     const closeCall = entered && run.lowFraction < .35;
     const comparisonRate = rate(indoorXp,duration);
     const won = productive && !loss && !closeCall && !controlled && comparisonRate > run.baseline;
-    recordHunt(c,run.passage,{...run.encounters,level:run.level,gain:indoorXp,duration,baseline:run.baseline,
-      safe:productive && !loss && !closeCall && run.returned && run.lowFraction>=.55 && hp.current>=.6*hp.max});
+    const resultAtGate={...run.encounters,level:run.level,gain:indoorXp,duration,baseline:run.baseline,
+      safe:productive && !loss && !closeCall && run.returned && run.lowFraction>=.55 && hp.current>=.6*hp.max};
+    recordHunt(c,run.passage,resultAtGate);
+    // Redspire permits ties but Tumerok Cavern does not. Carry just
+    // the observed outdoor landing and charge the entire round trip.
+    if (run.viaPassage) recordHunt(c,{...run.viaPassage,dungeon:run.lb},resultAtGate);
     const prior = state.sites[run.lb] ??= { visits: 0, entries: 0, deaths: 0, value: 0 };
     prior.visits++;
     if (entered) prior.entries++;
@@ -1483,6 +1490,8 @@ export function dungeonStudy(c,field) {
     run = state.open = { lb: site.lb, name: site.name, start: prep?.start ?? c.now, xp: prep?.xp ?? m.lastXp,
       baseline, prepMs: connection ? connection.prepMs : prep ? c.now - prep.start : undefined,
       via:connection?.name,trophy:best.trophy,paid,trial:best.trial,
+      viaPassage:connection?.town && connection.outdoor?.dungeon===site.lb ?
+        connection.outdoor.passage : undefined,
       gate: best.gate, shortcut: best.shortcut, direct:best.direct, level: c.stats.level, returnFloor:best.returnFloor,
       stepUp:!!(best.demonstrated || best.firstTier || best.trial), shorter:best.shorter, redirects };
     const pack = c.pack();
@@ -1524,10 +1533,11 @@ export function dungeonStudy(c,field) {
       const plan=route?.plan;
       if (!plan?.paid || !plan.dungeon || !(plan.target>=.8*c.stats.level) ||
           !(plan.paid.tripRate>=1.25*plan.paid.fieldRate) || !clearForRecall(c,pose,live)) return;
-      const approach=distance(route.home || pose,route.gate);
+      const approach=route.direct ? 0 : distance(route.home || pose,route.gate);
       // Use the same network estimate as route selection, plus the
       // time for a full ordinary recall when the gate is near home.
-      if (!((approach+plan.metres)*200+85000+(route.home ? 20000 : 0)<walk.remaining*200)) return;
+      const transit=route.direct ? 10000 : route.home ? 105000 : 85000;
+      if (!((approach+plan.metres)*200+transit<walk.remaining*200)) return;
     }
     const shop=field && !field.active && !route && !assessment.delivery && !eligible[0]?.trophy &&
       scrollRest(c,pose,items,live,admission(c),c.pack());

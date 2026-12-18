@@ -1312,6 +1312,25 @@ test("life stone location, book, skill, surplus components and mana must all be 
   assert.equal(back(),undefined);
 });
 
+test("only the just-confirmed physical home stop can start a stone tie during a network trip",()=>{
+  for (const mode of ["home","stale","unsafe","pending","late","hub","walking","low","wrong"]) {
+    const {c,m,items,pose,stone,buffs}=traveller();
+    const run={phase:"approach",town:12,home:{...pose},homeSent:c.now-22000};
+    m.dungeons={open:run};
+    const live=[stone];
+    if (mode==="stale") m.returnPoint.at=run.homeSent-1;
+    if (mode==="unsafe") live.push({...pose,kind:"creature"});
+    if (mode==="pending") m.pending={kind:"recall"};
+    if (mode==="late") m.returnPoint.at=c.now-12001;
+    if (mode==="hub") run.phase="hub";
+    if (mode==="walking") c.goal={kind:"scout"};
+    if (mode==="low") c.stats.vitals[3].current=60;
+    if (mode==="wrong") stone.x+=80;
+    assert.equal(!!buffs.tieHome(pose,live,items),mode==="home",mode);
+    assert.equal(!!m.magicSwap,mode==="home",mode);
+  }
+});
+
 test("a link requires an explicit ACE magic message for the outstanding spell",()=>{
   const {tx,c,m,items,pose,stone,sent}=traveller();
   const order=linkCandidate(c,pose,[stone]);

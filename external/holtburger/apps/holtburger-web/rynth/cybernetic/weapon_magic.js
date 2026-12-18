@@ -71,7 +71,7 @@ export function weaponMagic(c,tx,known) {
   let job,after=0,modeAt=0,ownLoop;
   // A disconnect may happen in Magic mode. Never retry a spell on the
   // strength of a saved job. Only the previous equipment survives it.
-  function quiet(pose,live,leg=false) {
+  function quiet(pose,live,leg=false,tying=false) {
     const hp=c.stats.vitals[1],st=c.stats.vitals[3];
     // The first empty scan at a town landing preceded four nearby
     // residents by 1.2 seconds. Let the clients finish loading before
@@ -93,8 +93,14 @@ export function weaponMagic(c,tx,known) {
         !waiting && !(m.injury?.at>c.now-45000) && !c.goal && !m.roaming?.departing &&
         c.kitUses>=6 && hp.current>=.95*hp.max && st.current>=.65*st.max)) return false;
     const radius=!leg && !waiting && c.kitUses>=6 && hp.current>=.95*hp.max ? 36:60;
+    const trip=m.dungeons?.open;
+    // Ordinary recall can land next to the stone on the way to
+    // the Town Network. Only the tie may use this brief stop.
+    const atHome=tying && trip?.phase==="approach" && trip.town && trip.home &&
+      trip.homeSent<=home?.at && home.at<=c.now && c.now-home.at<=12000 &&
+      !c.goal && !waiting && hp.current>=.95*hp.max && st.current>=.65*st.max;
     return m.quests.earlyExit && !m.withdrawing && !m.fatigue && !m.assignment && !m.pending &&
-      m.recoveringSince==null && !m.dungeons?.open && (!walk || leg) &&
+      m.recoveringSince==null && (!trip || atHome) && (!walk || leg) &&
       hp.current>=.85*hp.max && st.current>=.5*st.max && !bot.combat.locked &&
       bot.combat.underAttack?.()===false && !supplyBusy(c) && pose?.objCellId && !isEnvCellId(pose.objCellId) &&
       (h.nearbyRangeM>=radius || h.nearbyRangeM===0) && Array.isArray(live) &&
@@ -217,6 +223,10 @@ export function weaponMagic(c,tx,known) {
       bot.combat.underAttack?.()===false && !m.withdrawing &&
       !l.some(t=>t.kind==="creature" && distance(p,t)<30) && portalCandidate(c,p,l,goal));
   }
+  function tieHome(pose,live,items) {
+    return !!c.magic?.tie && !m.magicLink && travel(pose,live,items,{key:"lifestone"},null,
+      (p,l)=>quiet(p,l,false,true) && linkCandidate(c,p,l));
+  }
   function castTravel(pose,live) {
     const {verify,travel:order,onSent}=job;
     const next=verify(pose,live);
@@ -251,8 +261,7 @@ export function weaponMagic(c,tx,known) {
       // another funded aura is ready. A refusal never holds movement.
       if (after>c.now) return after===m.auraAt+2000 &&
         !!missingAura(c,items,h.TryGetSelfEnchantments?.());
-      if (!leg && c.magic.tie && travel(pose,live,items,{key:"lifestone"},null,
-          (p,l)=>quiet(p,l) && linkCandidate(c,p,l))) return true;
+      if (!leg && tieHome(pose,live,items)) return true;
       const registry=h.TryGetSelfEnchantments?.();
       const spell=missingAura(c,items,registry);
       const wand=spell && prepare(items);
@@ -296,7 +305,7 @@ export function weaponMagic(c,tx,known) {
     }).catch(()=>{request.failure="unavailable";});
     return true;
   }
-  return {tick,observe,restore,travel,tiePortal,stop:()=>release("session"),
+  return {tick,observe,restore,travel,tiePortal,tieHome,stop:()=>release("session"),
     dispose(){release("session");recovery.dispose();ownLoop?.setWornArmorEnabled(true);},
     get busy(){return !!job || !!m.magicSwap;}};
 }
