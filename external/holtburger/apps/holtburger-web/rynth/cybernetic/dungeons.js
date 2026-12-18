@@ -401,6 +401,20 @@ function recoveryStock(c) {
     stock?.active>=3 && stock.elixirs>=3 && stock.quest==="free";
 }
 
+// Fresh saw four on a rejected path but faced at most two, spent
+// no kit charges and kept 89% health. Allow one more small group on
+// a familiar visit. The room search still excludes the crowded path.
+function spareGroup(c,run,prior,pack,ms) {
+  if (run.trial || run.shorter || run.trophy || run.crowded!=null || run.surrounded!=null ||
+      !(prior?.entries && !prior.deaths && !prior.closeCall && run.maxAhead===4 && run.maxPresent>=1 &&
+        run.maxPresent<=2 && ms<180000 && run.encounters.near<6 &&
+        run.encounters.near>=.8*run.encounters.known && run.lowFraction>=.85 &&
+        run.minStamina>=.7*c.stats.vitals[3]?.max && c.health?.pressure<=.35 && !c.health.vitae &&
+        pack?.kitUses>=20 && pack.kitUses>=run.entryUses && pack.burdenPercent<=100)) return false;
+  const stock=c.routeStock?.();
+  return stock?.active>=3 && stock.elixirs>=3 && stock.quest==="free";
+}
+
 // Long-lived level mix and quiet wilderness are different questions.
 // A profitable personal circuit can be worth repeating even after a
 // good series of field kills. Compare equal units, including the whole
@@ -2194,7 +2208,8 @@ export function dungeonStudy(c,field) {
           m.lastXp>run.entryXp) return leave("peer-reserve",pose);
       if (run.stepUp && !bot.combat.locked && kills>=3 && run.maxCrowd>=4 &&
           run.encounters?.near>=3 && 2*run.encounters.near>=run.encounters.known &&
-          m.lastXp>run.entryXp) return leave("peer-reserve",pose);
+          m.lastXp>run.entryXp && !spareGroup(c,run,state.sites[run.lb],pack,ms))
+        return leave("peer-reserve",pose);
       const spent = kills >= 2 && run.entryStamina != null && run.minStamina != null
         ? (run.entryStamina - run.minStamina) / kills : state.sites[run.lb]?.staminaPerKill || 0;
       const buffer = state.sites[run.lb]?.closeCall ? .35 : .2;

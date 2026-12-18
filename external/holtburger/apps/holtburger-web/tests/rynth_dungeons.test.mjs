@@ -4153,6 +4153,36 @@ test("a step up ends between groups after three peer receipts and a live crowd w
   }
 });
 
+test("a familiar peer hunt can bypass four ahead while holding a full return reserve",()=>{
+  for (const mode of ["small","first","present","ahead","crowded","bleed","winded","kit","ready","time","quota","loss"]) {
+    const {c,m,d}=fixture();
+    d.consider(pose,items);
+    d.sent(d.order(pose,items));
+    d.arrival(inside.objCellId);
+    const pack={kits:12,kitUses:222,burdenPercent:88};
+    c.pack=()=>pack;
+    c.health={pressure:.1,deficit:0};
+    c.routeStock=()=>({active:4,elixirs:mode==="ready"?2:9,quest:"free"});
+    d.observe(inside,items,[]);
+    const run=m.dungeons.open;
+    Object.assign(run,{stepUp:true,maxPresent:mode==="present"?3:2,maxAhead:mode==="ahead"?5:4,
+      maxCrowd:mode==="ahead"?5:4,encounters:{known:4,near:4}});
+    m.dungeons.sites[run.lb]={entries:mode==="first"?0:2,deaths:mode==="loss"?1:0};
+    if (mode==="kit") pack.kitUses--;
+    if (mode==="crowded") run.crowded=c.now;
+    if (mode==="bleed") run.lowFraction=.82;
+    if (mode==="winded") run.minStamina=100;
+    if (mode==="quota") run.encounters={known:6,near:6};
+    m.metrics.kills+=4;
+    m.lastXp+=25245;
+    m.elapsed+=mode==="time"?180000:98000;
+    m.metrics.lastXpMs=m.elapsed;
+    d.observe(inside,items,[]);
+    assert.equal(run.phase,mode==="small"?"inside":"return",mode);
+    if (mode!=="small") assert.equal(run.reason,"peer-reserve",mode);
+  }
+});
+
 test("changing goals at a fixed spot cannot restart the same stalled dungeon walk forever", () => {
   for(const mode of ["xp","moved","stalled"]) {
     const {m,d}=fixture();
