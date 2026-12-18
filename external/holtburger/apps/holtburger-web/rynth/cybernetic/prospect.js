@@ -3,6 +3,7 @@
 import { worldXY } from "../nav_frame.js";
 import { staminaFraction } from "./provision.js";
 import { poorAward } from "./yields.js";
+import { contractQuarry } from "./contracts.js";
 import { recordHunt } from "./recall_magic.js";
 import { selectRoute } from "./route_policy.js";
 import { fieldKey } from "./route_graph.js";
@@ -423,14 +424,18 @@ export function travelRange(c,pose,live,range) {
 // A mixed group keeps the ordinary scan radius for actual peers. Filter
 // just the individual low-tier pull, even between two scouting legs.
 // Preserve immediate contact, unknown levels, selected hunts and defence.
-export function passLowerTarget(c,pose,guid,metres,target) {
+export function passLowerTarget(c,pose,guid,metres,target,wcid) {
   const {memory:m,goal:g,bot,stats}=c;
   const level=stats?.level,run=m.prospects?.open;
   if (!(level>=10 && target>0 && target<.8*level && metres>2.5 && m.quests.earlyExit &&
       outside(pose) && !bot.combat.locked && bot.combat.underAttack?.()===false) ||
-      g?.guid===guid || g?.quest || g?.investigation || g?.search || g?.nest || m.assignment ||
+      g?.guid===guid || g?.quest || g?.investigation || g?.search || g?.nest ||
       m.research?.pair || m.withdrawing || m.fatigue || m.pending || run?.trial ||
       m.dungeons?.open || m.recoveringSince!=null) return false;
+  // A level 8 Reedshark Pup 10 m beyond a shop kept pulling a level
+  // 28 Mukkir hunter through the doorway until the assignment expired.
+  if (m.assignment) return !!(wcid && c.research.creatureLevels?.[wcid]===target &&
+    contractQuarry(c)?.includes(wcid)===false);
   return !!(run?.challenge && run.target>=.8*level || encounterReview(c)?.low);
 }
 
@@ -745,11 +750,7 @@ function resident(run,p) {
 // safety. Preserve the original route, clock and threat checks only
 // when the ACC relation identifies the exact same quarry.
 export function assignedQuarry(c,wcid) {
-  const task=c.memory.assignment;
-  if (!task || !(task.progress<task.count) || task.report) return false;
-  return !!c.research.contracts?.some(({subject,value:r})=>subject===task.subject &&
-    r.contact===task.contact && r.count===task.count && r.target===task.target &&
-    r.minimum<=c.stats.level && r.quarry.includes(wcid));
+  return !!contractQuarry(c)?.includes(wcid);
 }
 
 export function sharedQuarry(c,run=c.memory.prospects?.open) {

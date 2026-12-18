@@ -395,12 +395,12 @@ export function drive(c) {
   // even between goals. Preserve close contacts and actual defence.
   if (study && !oldAvoid) combat.avoidPullFn = (guid,metres,me,pos) => {
     const level=c.stats?.level;
-    if (!m.quests.earlyExit || !(level>=10 && metres>2.5) || m.assignment ||
+    if (!m.quests.earlyExit || !(level>=10 && metres>2.5) ||
         c.goal?.quest || m.prospects?.open?.trial || !me.objCellId || !pos.objCellId ||
         isEnvCellId(me.objCellId) || isEnvCellId(pos.objCellId)) return false;
-    const target=c.research.creatureLevels?.[h.TryGetObjectWcid(guid)];
-    return target>Math.max(level+3,1.2*level) && combat.underAttack?.()===false ||
-      passLowerTarget(c,me,guid,metres,target);
+    const wcid=h.TryGetObjectWcid(guid),target=c.research.creatureLevels?.[wcid];
+    return !m.assignment && target>Math.max(level+3,1.2*level) && combat.underAttack?.()===false ||
+      passLowerTarget(c,me,guid,metres,target,wcid);
   };
   if (study && !oldPreference) combat.preferredTargetFn = range => {
     if (c.goal?.kind!=="hunt" || !c.goal.guid || conserving || withdrawing || escaping() ||

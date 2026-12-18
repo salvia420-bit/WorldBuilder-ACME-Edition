@@ -116,6 +116,16 @@ export function contractSteps(rules, inputs, candidates, actor, add, aims, have)
   }
 }
 
+// Only an unfinished assignment corroborated by its ACC record may
+// change which bystanders the pilot passes or when it can rebuff.
+export function contractQuarry(c) {
+  const task=c.memory.assignment;
+  if (!task || !(task.progress<task.count) || task.report) return;
+  return c.research.contracts?.find(({subject,value:r})=>subject===task.subject &&
+    r.contact===task.contact && r.count===task.count && r.target===task.target &&
+    r.minimum<=c.stats.level && r.quarry?.length)?.value.quarry;
+}
+
 export function reviewContract(c) {
   const m = c.memory, task = m.assignment;
   if (!task || m.pending || task.progress >= task.count) return;

@@ -954,6 +954,22 @@ test("mixed scans keep peers without volunteering to fight the nearest weak byst
   assert.equal(skip(124),true);
   m.assignment={};
   assert.equal(skip(124),false);
+  m.assignment={subject:"Mukkir",progress:8,count:15,contact:33805,target:"Small Fledgling Mukkir"};
+  c.research.contracts=[{subject:"Mukkir",value:{...m.assignment,minimum:10,quarry:[33804]}}];
+  c.research.creatureLevels={223:8,33804:20};
+  const pass=(wcid=223,d=10)=>passLowerTarget(c,pose,124,d,c.research.creatureLevels[wcid],wcid);
+  assert.equal(pass(),true);
+  assert.equal(pass(33804),false);
+  assert.equal(pass(99),false);
+  assert.equal(pass(223,2.5),false);
+  c.bot.combat.underAttack=()=>true;
+  assert.equal(pass(),false);
+  c.bot.combat.underAttack=()=>false;
+  m.assignment.contact++;
+  assert.equal(pass(),false);
+  m.assignment.contact--;
+  m.assignment.progress=15;
+  assert.equal(pass(),false);
 });
 
 test("a bridge hunt that pays six times without peers yields to the next field review",()=>{

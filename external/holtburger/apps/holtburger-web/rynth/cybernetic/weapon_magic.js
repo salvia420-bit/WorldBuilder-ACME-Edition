@@ -6,6 +6,7 @@ import { implement } from "./outfit.js";
 import { distance } from "./trail.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { supplyBusy } from "./provision.js";
+import { contractQuarry } from "./contracts.js";
 import { preparationTier,scarabs,taperCount } from "./item_magic.js";
 import { activeLink, formulaStocked, lifeRecovery, revitalize } from "./life_magic.js";
 import { linkCandidate,linkedRecall,portalCandidate,portalRecall } from "./recall_magic.js";
@@ -118,7 +119,10 @@ export function weaponMagic(c,tx,known) {
     const atHome=tying && trip?.phase==="approach" && trip.town && trip.home &&
       trip.homeSent<=home?.at && home.at<=c.now && c.now-home.at<=12000 &&
       !c.goal && !waiting && hp.current>=.95*hp.max && st.current>=.65*st.max;
-    return m.quests.earlyExit && !m.withdrawing && !m.fatigue && !m.assignment && !m.pending &&
+    const task=m.assignment && !tying && !leg && !c.goal && m.auraAt!=null &&
+      c.kitUses>=6 && hp.current>=.95*hp.max && st.current>=.65*st.max &&
+      !(m.injury?.at>c.now-45000) && contractQuarry(c);
+    return m.quests.earlyExit && !m.withdrawing && !m.fatigue && (!m.assignment || task) && !m.pending &&
       m.recoveringSince==null && (!trip || atHome) && (!walk || leg) &&
       hp.current>=.85*hp.max && st.current>=.5*st.max && !bot.combat.locked &&
       bot.combat.underAttack?.()===false && !supplyBusy(c) && pose?.objCellId && !isEnvCellId(pose.objCellId) &&

@@ -1338,6 +1338,24 @@ test("a clear pause between long scouting legs can prepare an aura, ending immed
   assert.equal(m.prospects.open,run);
 });
 
+test("a verified unfinished kill contract permits a quiet refresh between goals",()=>{
+  const {c,m,buffs,items,pose,events}=ready();
+  m.assignment={subject:"Mukkir",count:15,progress:8,contact:33805,target:"Small Fledgling Mukkir"};
+  m.auraAt=c.now-5000;
+  const ask=()=>buffs.tick(pose,[],items);
+  assert.equal(ask(),false);
+  c.research.contracts=[{subject:"Mukkir",value:{...m.assignment,minimum:10,quarry:[33804]}}];
+  for (const [obj,k,v] of [[m.assignment,"progress",15],[m.assignment,"contact",3],
+      [m,"injury",{at:c.now-20000}],[c,"goal",{kind:"talk"}],[c,"kitUses",5]]) {
+    const old=obj[k];obj[k]=v;
+    assert.equal(ask(),false,k);
+    obj[k]=old;
+  }
+  assert.equal(ask(),true);
+  assert.equal(events.at(-1)[0],"aura-plan");
+  assert.equal(m.assignment.progress,8);
+});
+
 test("after a confirmed aura a funded second one can finish before departure",async()=>{
   const {c,host,buffs,main,items,casts,pose,registry,orders,sheet}=ready();
   c.research.itemMagic=itemMagicGuide([...claims,{kind:"spell",name:"Aura of Swift Killer I",
