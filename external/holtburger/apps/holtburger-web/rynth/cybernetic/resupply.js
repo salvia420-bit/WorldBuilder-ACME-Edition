@@ -11,14 +11,24 @@ import { tile } from "./planner.js";
 import { scrivenerScroll, magicMarket, magicNeeds } from "./magic_shop.js";
 import { needsElixirStop, staminaMarket, staminaNeeds } from "./stamina.js";
 import { armorMarket } from "./armor.js";
-import { foci } from "./item_magic.js";
+import { foci, taper, scarabs, taperCount } from "./item_magic.js";
+
+// A long trip is worthwhile for a missing cast, not for topping off
+// a stack. Keep both halves of a learned lifestone route funded.
+function shortOfComponents(s,items) {
+  const tier=Math.max(1,...s.auras.map(a=>a.spell?.tier || 0));
+  const pair=s.tie && s.recall && s.tier>=3;
+  return s.tapers<(pair ? 6:taperCount[tier]) || !count(items,scarabs[tier]) ||
+    pair && s.copper<2;
+}
 
 // A new sale can fund a missing focus. Conversely, a hunter who bought
 // a focus from a higher-tier scrivener may still need the apprentice.
 export function focusSellers(c,items) {
   const {memory:m,now,magic:s,research:r,bot}=c;
+  const proven=s?.focus && s.tier>=2 && m.auraAt!=null && m.auraAt<=now;
   if (!(r?.trade && m.meleeBuild && s?.caster && s.training>=2 && s.tier>=1 &&
-      (s.lead>0 || s.focus && s.tier>=2 && m.auraAt!=null) && s.tapers>0 && c.life?.conversion?.training>=2 && c.kitUses>=6 &&
+      (s.lead>0 && s.tapers>0 || proven) && c.life?.conversion?.training>=2 && c.kitUses>=6 &&
       !!s.focus===items.some(i=>i.wcid===foci))) return [];
   const room=bot.host.TryGetPackRoomCached?.();
   if (!(room?.main?.free>=2 && room.freeItemSlots>=2)) return [];
@@ -26,13 +36,24 @@ export function focusSellers(c,items) {
       s.auras.some(a=>a.book.some(id=>r.itemMagic.auras.find(p=>p.category===a.category)
         ?.spells.some(spell=>spell.id===id && spell.tier===1))))) return [];
   const needs=s.focus && magicNeeds(c,items,room);
-  if (s.focus && !needs?.wanted.some(i=>i.spell && !i.life)) return [];
+  const components=proven && shortOfComponents(s,items) &&
+    needs?.wanted.filter(i=>i.wcid===taper || scarabs.includes(i.wcid));
+  if (s.focus && !(components?.length || needs?.wanted.some(i=>i.spell && !i.life))) return [];
   const coins=count(items,273),out=[];
   for (const p of r.magicVendors || []) {
     if (p.kind!=="vendor" || p.via!=="placed" || !p.wcid || !p.name) continue;
     const key="shop:"+p.wcid+":"+tile(p),site=m.markets?.[key],q=m.magicStock?.[key];
     if (m.cooldown[key]>now || site?.blocked) continue;
     if (s.focus) {
+      if (components?.length && site?.blocked===0 && q?.at<=now && now-q.at<21600000 &&
+          site.quote?.at>=q.at) {
+        const row=q.lines?.find(i=>components.some(w=>w.wcid===i.wcid) && i.price>0 && coins-i.price>=100);
+        if (row) {
+          out.push({p,key,component:row.wcid,price:row.price,priority:-1});
+          continue;
+        }
+      }
+      if (!s.tapers) continue;
       const offer=scrivenerScroll(c,p,key,needs);
       if (offer) out.push({p,key,...offer,priority:needs.wanted.findIndex(r=>r.wcid===offer.scroll)});
       continue;
@@ -116,7 +137,8 @@ export function townCounters(c,pose,items,live) {
     const supply=staminaMarket(m,bottles,p,key,metres);
     const armor=armorMarket(c,room,site,p,metres,coins);
     const reserved=m.focusVisit?.key===key && m.focusVisit.until>now &&
-      magic?.wanted.some(i=>i.wcid===(m.focusVisit.scroll ?? foci)) && m.focusVisit.price<=coins-100;
+      magic?.wanted.some(i=>i.wcid===(m.focusVisit.scroll ?? m.focusVisit.component ?? foci)) &&
+      m.focusVisit.price<=coins-100;
     const spell=reserved || magicMarket(m,magic,p,key,metres);
     const kits=held<kitTarget && (metres<=90 || !held && metres<=180) &&
       room.main.free>=3 && room.freeItemSlots>(m.auraAt==null ? 8:4) && coins>=120 && burden>0 && burden<=96 &&
@@ -149,8 +171,10 @@ export function localPreparation(c,pose,items,live) {
   const room=bot.host.TryGetPackRoomCached?.();
   if (!room) return;
   const bottles=staminaNeeds(c,items,room);
-  const magic=m.auraAt==null && !c.magic?.focus && magicNeeds(c,items,room);
-  const first=magic && magic.coins-magic.reserve>=75 && magic.wanted.some(p=>p.formula);
+  const dry=c.magic?.focus && m.auraAt!=null && shortOfComponents(c.magic,items);
+  const magic=(dry || m.auraAt==null && !c.magic?.focus) && magicNeeds(c,items,room);
+  const first=magic && magic.coins-magic.reserve>=75 && magic.wanted.some(p=>p.formula ||
+    dry && (p.wcid===taper || scarabs.includes(p.wcid)));
   if (!first && !bottles?.strong) return;
   for (const p of [...(bottles?.strong ? r.provisionVendors || [] : []),
        ...(first ? r.magicVendors || [] : [])]) {
@@ -159,7 +183,8 @@ export function localPreparation(c,pose,items,live) {
     if (!(metres<=180)) continue;
     const key="shop:"+p.wcid+":"+tile(p);
     if (bottles?.strong && staminaMarket(m,bottles,p,key,metres)) return {key,metres,need:"stamina"};
-    if (first && /archmage/i.test(p.name) && magicMarket(m,magic,p,key,metres))
+    if (first && (/archmage/i.test(p.name) || dry && m.magicStock?.[key]?.lines?.some(
+        i=>i.wcid===taper || scarabs.includes(i.wcid))) && magicMarket(m,magic,p,key,metres))
       return {key,metres,need:"ingredients"};
   }
 }

@@ -724,6 +724,85 @@ test("an established melee caster can reach the appropriate scrivener for upgrad
   assert.notEqual(trip()?.plan.focusSeller,key);
 });
 
+test("a trained traveller studies the next tier on a paid visit and keeps Rynth's cast limit",()=>{
+  const {c,items,m,host,room,money,row,sheet}=traditional();
+  row.current=row.base=124;
+  c.stats.vitals[5].max=85;
+  c.life={conversion:{training:2,current:50}};
+  host.TryGetBurden=()=>86;
+  m.auraAt=c.now-1;
+  items.push({wcid:15269},{wcid:20631,stackSize:4});
+  money.stackSize=19000;
+  const book=[35,1599,1587,49];
+  host.TryGetKnownSpells=()=>book;
+  const list=()=>{sheet();return magicNeeds(c,items,room).wanted;};
+  const offer=wcid=>list().find(r=>r.wcid===wcid);
+  assert.equal(list()[0].wcid,2903);
+  assert.equal(offer(20618).spell,2644);
+  assert.equal(offer(2783).spell,1613);
+  assert.equal(offer(20620),undefined);
+  assert.equal(offer(686).amount,6);
+  assert.equal(offer(20631).amount,14);
+  assert.equal(offer(689).amount,4);
+  const read=()=>magicInventory(c,[...items,{guid:123,wcid:2903,name:"Scroll of Lifestone Recall",
+    itemType:8192,stackSize:1}],room);
+  assert.equal(read().spell,1635);
+  for(const [obj,key,value] of [[m,"auraAt",undefined],[c.life.conversion,"current",39],
+      [row,"current",114],[c.stats.vitals[5],"max",49],[c,"kitUses",5],
+      [money,"stackSize",4000],[room.main,"free",2],[c.life.conversion,"training",1]]) {
+    const old=obj[key];obj[key]=value;
+    assert.equal(offer(2903),undefined,key);
+    obj[key]=old;
+  }
+  book.push(1613,1635,2644);
+  assert.equal(offer(2903),undefined);
+  assert.equal(c.magic.auras[0].spell.id,35);
+  assert.equal(travelReady(c,"recall"),undefined);
+  row.current=row.base=135;
+  assert.equal(sheet().auras[0].spell.id,1613);
+  row.current=row.base=165;
+  Object.assign(c.research.itemMagic.travel,{primaryTie:47,primaryRecall:48});
+  assert.equal(offer(1565).spell,47);
+  assert.equal(offer(2784).spell,1614);
+  assert.equal(offer(688).amount,4);
+  assert.equal(c.magic.tier,3);
+});
+
+test("a proven caster out of tapers can return to a confirmed component seller",()=>{
+  const {c,items,host,pose,m,room,money,sheet}=traditional();
+  Object.assign(m,{meleeBuild:true,level:26,elapsed:c.now,auraAt:c.now-1,dungeons:{townUntil:{}}});
+  c.health={deficit:0,pressure:0};
+  c.life={conversion:{training:2}};
+  c.research.trade={};
+  items.push({wcid:15269},{wcid:689,stackSize:5});
+  host.TryGetKnownSpells=()=>[35,1612];
+  host.TryGetPackRoomCached=()=>room;
+  host.TryGetBurden=()=>90;
+  money.stackSize=15000;
+  const landing={...pose,objCellId:0x24440001};
+  const town={name:"Holtburg",gate:{...pose,wcid:42824},landing,grounds:[]};
+  c.research.dungeons={network:{lb:7,gates:[{...pose,wcid:29111}],towns:[town]}};
+  const p={...landing,x:125,objCellId:0x24440125,wcid:2304,name:"Archmage",kind:"vendor",via:"placed"};
+  c.research.magicVendors=[p];
+  const key="shop:2304:"+p.objCellId;
+  const trip=()=>focusTrip(c,pose,items,[],()=>true,{kitUses:142,burdenPercent:90});
+  sheet();
+  assert.equal(trip(),undefined);
+  m.markets={[key]:{blocked:0,quote:{at:c.now}}};
+  m.magicStock={[key]:{at:c.now,lines:[{wcid:20631,price:30}]}};
+  assert.equal(trip().plan.component,20631);
+  assert.equal(localPreparation(c,landing,items,[]).need,"ingredients");
+  m.markets[key].blocked=1;
+  assert.equal(trip(),undefined);
+  m.markets[key].blocked=0;
+  m.magicStock[key].at=c.now-21600000;
+  assert.equal(trip(),undefined);
+  m.magicStock[key].at=c.now;
+  items.push({wcid:20631,stackSize:3});
+  sheet();
+  assert.equal(trip(),undefined,"topping off tapers alone cannot justify travel");
+});
+
 test("a nearby ingredient stop can precede a departure after reading the first scroll",()=>{
   const {c,items,host,pose,m,room,money}=traditional();
   const seller={...pose,x:pose.x+77,wcid:2307,name:"Archmage Inyamkaya bint Ruz",kind:"vendor",via:"placed"};

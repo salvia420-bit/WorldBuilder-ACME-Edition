@@ -7,6 +7,7 @@ import { routeExposure } from "./landscape.js";
 import { nearLevel } from "./route_graph.js";
 import { selectRoute } from "./route_policy.js";
 import { focusSellers, localAlternative, localPreparation, paidStall, pawnBuyers } from "./resupply.js";
+import { studyTier } from "./item_magic.js";
 import { healer, retrySupplier, tradeRoom, paidOffers, repeatedLoad } from "./economy.js";
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
@@ -791,7 +792,7 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
   // town must not hide a useful second seller. Walk locally on ties.
   let priority=Infinity;
   for (const s of sellers) if (distance(pose,s.p)<=540) priority=Math.min(priority,s.priority ?? 0);
-  if (!priority) return;
+  if (priority<=0) return;
   const gates=network.gates.filter(p=>admits(p,"approach"));
   const local=nearest(pose,gates);
   if (!local) return;
@@ -809,7 +810,7 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
   for (const town of network.towns) {
     if (!admits(town.gate,"hub") || history.townUntil?.[town.gate.wcid]>now ||
         distance(pose,town.landing)<1200) continue;
-    for (const {key,p,price,scroll,offers,retry,priority:rank=0} of sellers) {
+    for (const {key,p,price,scroll,component,offers,retry,priority:rank=0} of sellers) {
       if (rank>priority || rank===priority && !best) continue;
       const metres=distance(town.landing,p);
       if (!(metres<=(selling ? 320:240)) || crossesHazard(xy(town.landing),xy(p),
@@ -818,7 +819,7 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
       priority=rank;
       best={lb:network.lb,gate,town,home:recall ? {...home}:undefined,
         plan:{viaTown:town.name,metres,reserveUses:6,...(selling ? {pawn:key,offers,...(retry && {retry})}
-          : {focusSeller:key,price,...(scroll && {scroll})})}};
+          : {focusSeller:key,price,...(scroll && {scroll}),...(component && {component})})}};
     }
   }
   return best;
@@ -828,9 +829,10 @@ function shoppingTrip(c,pose,items,live,admits,pack) {
   if (!c.research.trade || !(pack?.kitUses>=6)) return;
   const low=encounterReview(c)?.low;
   const s=c.magic;
-  const travel=s?.focus && s.tier>=3 && c.stats.vitals[5]?.max>=50 &&
-    (!s.tie || !s.recall || s.tier>=4 && (!s.primaryTie || !s.primaryRecall));
-  if (s && (low || s.focus && s.auras?.every(a=>!a.spell) ||
+  const cap=studyTier(c);
+  const travel=s?.focus && cap>=3 && c.stats.vitals[5]?.max>=50 &&
+    (!s.tie || !s.recall || cap>=4 && (!s.primaryTie || !s.primaryRecall));
+  if (s && (low || s.focus && (!s.tapers || s.auras?.every(a=>!a.spell)) ||
       travel && c.now-c.memory.metrics.lastXpMs>=90000)) {
     const transfer=focusTrip(c,pose,items,live,admits,pack);
     if (transfer) return transfer;
@@ -1284,7 +1286,7 @@ export function dungeonStudy(c,field) {
       if (run.blockedHub && !run.town) state.hubAfter=Math.max(state.hubAfter||0,c.now+360000);
       emit("field-transit-result",{lb:run.lb,wcid:run.gate.wcid,target:run.outdoor.target,
         supplier:run.outdoor.supplier,trophy:run.outdoor.trophy,broker:run.outdoor.broker,focusSeller:run.outdoor.focusSeller,
-        pawn:run.outdoor.pawn,scroll:run.outdoor.scroll,
+        pawn:run.outdoor.pawn,scroll:run.outdoor.scroll,component:run.outdoor.component,
         viaTown:run.outdoor.viaTown,dungeon:run.outdoor.dungeon,reached,reason,duration});
       delete state.open;
       run = site = probe = undefined;
@@ -1629,7 +1631,8 @@ export function dungeonStudy(c,field) {
         recoveredHp:run.outdoor.recoveredHp,
         supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,offers:run.outdoor.offers,
         replacement:run.outdoor.replacement,afterDeath:run.outdoor.afterDeath,afterSupply:run.outdoor.afterSupply,
-        trophy:run.outdoor.trophy,broker:run.outdoor.broker,focusSeller:run.outdoor.focusSeller,pawn:run.outdoor.pawn,scroll:run.outdoor.scroll,
+        trophy:run.outdoor.trophy,broker:run.outdoor.broker,focusSeller:run.outdoor.focusSeller,pawn:run.outdoor.pawn,
+        scroll:run.outdoor.scroll,component:run.outdoor.component,
         target:run.outdoor.target,creature:run.outdoor.wcid,fieldKey:run.outdoor.key,metres:run.outdoor.metres,
         samples:run.outdoor.samples,viaTown:run.outdoor.viaTown,exit:run.town,recall:!!run.home,slot:run.direct?.slot,
         prepMs:run.prepMs,dungeon:run.outdoor.dungeon,destination:run.outdoor.destination,
@@ -1876,9 +1879,13 @@ export function dungeonStudy(c,field) {
       }
       if (run.outdoor?.focusSeller) {
         const stall=focusSellers(c,items).find(s=>s.key===run.outdoor.focusSeller);
+        // Sanamar can have a weak creature on the landing pad. Save
+        // the destination through combat. townCounters checks the
+        // live threat scan again before allowing a walk or purchase.
         if (!stall || !outside(pose) || !(distance(pose,stall.p)<=270) ||
-            !clearForRecall(c,pose,live) || hp.current<.75*hp.max) return finish("reassess");
+            hp.current<.75*hp.max) return finish("reassess");
         m.focusVisit={key:stall.key,price:stall.price,...(stall.scroll && {scroll:stall.scroll}),
+          ...(stall.component && {component:stall.component}),
           arrivedAt:c.now,until:c.now+300000};
         m.shopAfter=c.now;
         return finish("arrived");

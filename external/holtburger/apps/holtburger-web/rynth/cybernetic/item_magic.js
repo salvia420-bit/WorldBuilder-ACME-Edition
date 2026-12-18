@@ -94,6 +94,17 @@ export function itemSheet(c,items) {
     lead:amount(items,691),iron:amount(items,689),copper:amount(items,686)};
 }
 
+// ACE permits studying earlier than Rynth recommends casting. A proven
+// caster close to the next travel tier can learn it during this town
+// visit. Keep the combat and travel caps on the actual character sheet.
+export function studyTier(c) {
+  const {magic:s,memory:m,life,now}=c;
+  return s?.focus && s.tier>=2 && s.tier<4 && s.current>=TIER_DEFAULTS[s.tier]-20 &&
+    m.auraAt!=null && m.auraAt<=now && life?.conversion?.training>=2 &&
+    life.conversion.current>=40 && c.kitUses>=6 && c.stats?.vitals?.[5]?.max>=50
+    ? s.tier+1 : s?.tier;
+}
+
 export function itemTraining(c,sheet) {
   const {memory:m,stats,bot:{host:h}}=c, guide=c.research?.itemMagic;
   if (!sheet || c.variant!=="adaptive" || !m.quests.earlyExit || stats.level<10 || m.assignment ||
@@ -114,7 +125,7 @@ export function magicRank(c) {
   const travelTier=sheet.primaryTie || sheet.secondaryTie ? 4 :
     sheet.tie || sheet.recall || sheet.primaryRecall || sheet.secondaryRecall ? 3 : 0;
   const travel=c.research.itemMagic.travel;
-  const aim=sheet.focus && sheet.tapers && m.auraAt!=null && m.auraAt<=c.now &&
+  const aim=sheet.focus && (sheet.tapers || studyTier(c)>sheet.tier) && m.auraAt!=null && m.auraAt<=c.now &&
     travel.tie && travel.recall && c.kitUses>=5 && c.stats.level>=7 ?
       (c.stats.level>=18 && travel.primaryTie && travel.primaryRecall ? 4 : c.stats.level>=12 ? 3:2) : 1;
   // A looted tier III scroll in a tier II book used to bypass both

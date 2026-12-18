@@ -4,7 +4,7 @@ import { vendorLineCost, vendorRemaining, vendorAcceptability, vendorSaleCredit,
 import { planCram } from "../vt/support/inventory_mgr.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { count } from "./economy.js";
-import { foci, taper, scarabs, taperCount } from "./item_magic.js";
+import { foci, taper, scarabs, taperCount, studyTier } from "./item_magic.js";
 import { focusNote } from "./trophies.js";
 import { verifiedFormula, lifeNeeds, lifeStock } from "./life_magic.js";
 import { charges, refillOffers } from "./mana_charge.js";
@@ -68,7 +68,8 @@ function ingredients(c,items,room,budget) {
 function readable(c) {
   const guide=c.research.itemMagic, sheet=c.magic;
   const known=new Set(c.bot.host.TryGetKnownSpells?.() || []);
-  return scrolls.filter(r=>r.tier<=sheet.tier && !known.has(r.spell) &&
+  const cap=studyTier(c);
+  return scrolls.filter(r=>r.tier<=cap && !known.has(r.spell) &&
     (guide.auras.some(a=>a.spells.some(p=>p.id===r.spell && p.tier===r.tier) &&
       !a.spells.some(p=>p.tier>r.tier && p.tier<=sheet.tier && known.has(p.id))) ||
       Object.values(guide.travel).includes(r.spell))).sort((a,b)=>
@@ -154,6 +155,9 @@ export function magicNeeds(c,items,room) {
       !room.packs?.some(p=>p.free>=6) && (!m.magicPack || expand) && coins-reserve>=65) wanted.push(pack);
   if (!s.focus && bag>=1 && (coins-reserve>=500 || note)) wanted.push(focus);
   const tiers=new Set(s.auras.filter(a=>a.spell).map(a=>a.spell.tier));
+  const cap=studyTier(c);
+  const preparing=cap>s.tier && coins-reserve>=4000 && room.main.free>=3 &&
+    c.bot.host.TryGetBurden?.()<=95;
   const travel=s.tie || s.recall || s.primaryTie || s.primaryRecall || s.secondaryTie || s.secondaryRecall;
   if (travel) tiers.add(3);
   if (!tiers.size) tiers.add(1);
@@ -162,6 +166,10 @@ export function magicNeeds(c,items,room) {
     if (classic && coins-reserve>=35) wanted.push(...ingredients(c,items,room,coins-reserve));
     for (const r of readable(c)) {
       if (items.some(i=>matches(i,r))) continue;
+      // Keep enough cash for the scarabs, tapers and healing supplies.
+      // A premature portal recall has no target until its tie is usable.
+      if (r.tier>s.tier && (!preparing || coins-reserve<scrollPrice[r.tier]+2000 ||
+          [20620,20621].includes(r.wcid))) continue;
       if (!s.focus && coins-reserve<(classic && r.tier===1 ? 50:500)) continue;
       wanted.push(r);
     }
@@ -171,13 +179,15 @@ export function magicNeeds(c,items,room) {
       if (s.focus && m.auraAt!=null && m.auraAt<=c.now && s.tier>=2 && coins-reserve>=1000 &&
           c.kitUses>=6 && c.life?.conversion?.training>=2 && room.main.free>=3 &&
           c.bot.host.TryGetBurden?.()<=95) {
-        if (s.tier>=3 && c.research.itemMagic.travel?.recall) tiers.add(3);
+        if (cap>=3 && c.research.itemMagic.travel?.recall && (s.tier>=3 || preparing)) tiers.add(3);
+        if (preparing && cap===4 && (s.auras.some(a=>a.highest===cap) ||
+            wanted.some(r=>r.tier===cap && !travelScroll.has(r.wcid)))) tiers.add(cap);
         if (s.tier<=4 && wanted.some(r=>r.tier===s.tier && r.spell && !r.life &&
             !travelScroll.has(r.wcid))) tiers.add(s.tier);
       }
       for (const r of components) {
         if (r.tier && !tiers.has(r.tier)) continue;
-        const reserve=travel && (r.tier===3 || !r.tier) ? (r.tier ? 2:6) : 0;
+        const reserve=(travel || preparing && tiers.has(3)) && (r.tier===3 || !r.tier) ? (r.tier ? 2:6) : 0;
         const goal=(r.tier ? 4 : 4*taperCount[Math.max(...tiers)])+reserve;
         const n=goal-count(items,r.wcid);
         if (n>0) wanted.push({...r,amount:n});
