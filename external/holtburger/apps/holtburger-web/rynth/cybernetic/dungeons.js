@@ -373,11 +373,17 @@ function sparseHunt(c,pose,live) {
     nearLevel(stats.level,levels[r.wcid]));
   const gap=now-Math.max(now-600000,...peers.map(p=>p.at));
   if (gap>=240000 || peers.length<3 && gap>=90000) {
-    // An old weak sample can age out before the network reopens.
-    // Only a full ten minutes without ANY combat receipt qualifies.
-    const empty=gap>=600000 && recent.length>0 &&
-      recent.every(p=>p.at<=now-600000) && !m.prospects.open;
-    return {near:peers.length,gap,empty:empty || undefined};
+    // A single starter kill needn't restart a ten-minute search.
+    // Keep a quiet area distinct from one paying only low-level XP.
+    const search=gap>=600000 && recent.length && !m.prospects.open;
+    const awards=search && recent.filter(p=>p.at>now-600000);
+    // Compare the entire ten minutes with one actual recent peer kill.
+    const peer=awards?.length && recent.findLast(p=>p.at<=now-600000 && now-p.at<=1800000 &&
+      p.gain>0 && nearLevel(stats.level,levels[p.wcid]));
+    const outgrown=peer && awards.every(p=>p.at<=now-120000 &&
+      levels[p.wcid]>0 && levels[p.wcid]<.6*stats.level && p.gain>0) &&
+      awards.reduce((xp,p)=>xp+p.gain,0)<peer.gain;
+    return {near:peers.length,gap,empty:awards?.length===0 || undefined,outgrown:outgrown || undefined};
   }
 }
 
@@ -552,7 +558,7 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     }
     if (review.sparse) {
       if (!plan?.dungeon || plan.nearShare<.8 || plan.samples<8 || plan.exposure?.penalty) {
-        if (!review.sparse.empty || !(plan=scoutGrounds(c,town,review))) continue;
+        if (!(plan=scoutGrounds(c,town,review))) continue;
       }
       plan.sparse=review.sparse;
     }

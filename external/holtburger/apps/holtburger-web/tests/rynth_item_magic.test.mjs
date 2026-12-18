@@ -1808,7 +1808,8 @@ test("a distant completed quota can use the proven life stone without retiring t
 
 test("move a poor physical bind only after a paying outdoor visit and an exact local attunement",()=>{
   for (const mode of ["complete","no-reply","ordinary-chat","elsewhere","no-gate","no-kit","no-archmage",
-      "low","loss","stale","dungeon","duplicate","crowd","outdated","no-stone","wrong-guid","refused"]) {
+      "low","loss","stale","dungeon","duplicate","crowd","outdated","no-stone","wrong-guid","refused",
+      "potions","insufficient"]) {
     const {c,m,host,tx,gate,landing,remember,pose,stone,events}=traveller();
     const here={...landing,x:18}, local={...stone,...here};
     const complete="You have attuned your spirit to this Lifestone. You will resurrect here after you die.";
@@ -1818,7 +1819,7 @@ test("move a poor physical bind only after a paying outdoor visit and an exact l
     const old=m.returnPoint,link=m.magicLink;
     c.finish=status=>events.push(["finish",status]);
     c.pack=()=>({burdenPercent:94,kitUses:24});
-    c.routeStock=()=>({elixirs:4,quest:"free"});
+    c.routeStock=()=>({elixirs:["potions","insufficient"].includes(mode)?2:4,potions:mode==="potions"?3:2,quest:"free"});
     const points=Array.from({length:24},(_,i)=>[i%6,Math.floor(i/6),1]).flat();
     c.research.landscape={blocks:{[pose.objCellId>>>16]:points,
       [here.objCellId>>>16]:points.map((v,i)=>i%3===2?2:v)},profiles:{1:[[8,1]],2:[[30,1]]}};
@@ -1834,7 +1835,7 @@ test("move a poor physical bind only after a paying outdoor visit and an exact l
     if (mode==="dungeon") m.portalHunts[gate.wcid].dungeon=658;
     if (mode==="outdated") c.research.landscape.profiles[1]=[[30,1]];
     const goal=stoneGoal(c,{...here,x:40},[]);
-    if (["no-gate","no-kit","no-archmage","low","loss","stale","dungeon","outdated"].includes(mode)) {
+    if (["no-gate","no-kit","no-archmage","low","loss","stale","dungeon","outdated","insufficient"].includes(mode)) {
       assert.equal(goal,undefined,mode);
       continue;
     }
@@ -1856,7 +1857,7 @@ test("move a poor physical bind only after a paying outdoor visit and an exact l
     c.now+=9100;
     tx.reconcile(mode==="elsewhere"?pose:here,[]);
     assert.equal(m.pending,null);
-    if (mode==="complete") {
+    if (mode==="complete" || mode==="potions") {
       assert.equal(m.returnPoint.objCellId,here.objCellId);
       assert.equal(m.magicLink,undefined);
       assert.equal(linkCandidate(c,here,[local]).spell,2644);

@@ -7,6 +7,12 @@ import { isEnvCellId } from "../nav_frame.js";
 // (5, 19, 89, 90) supplies burden, value and boost for both bottles.
 const potion={wcid:378,name:"Stamina Potion",weight:15,value:75,boost:25,type:128};
 const elixir={wcid:2470,name:"Stamina Elixir",weight:75,value:150,boost:65,type:128};
+
+// Keep two fast doses for contact. Walking to scout a town allows time
+// for the smaller bottles to provide the remaining reserve.
+export function surveyReserve(stock) {
+  return stock?.elixirs>=3 || stock?.elixirs===2 && stock.potions*potion.boost>=elixir.boost;
+}
 const rations={wcid:23329,name:"Simple Field Rations",boost:75,type:32};
 const matches=(p,r)=>p.wcid===r.wcid && p.name===r.name && p.itemType===r.type;
 const supplies=[potion,elixir,rations];

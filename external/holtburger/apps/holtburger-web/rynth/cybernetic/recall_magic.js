@@ -6,6 +6,7 @@ import { isEnvCellId, worldXY, worldToOutdoorCell } from "../nav_frame.js";
 import { SCHOOL } from "../skill_cap.js";
 import { preparationTier, studyTier, travelSpells } from "./item_magic.js";
 import { reportRecall } from "./contracts.js";
+import { surveyReserve } from "./stamina.js";
 
 const outside=p=>!!p?.objCellId && (p.objCellId & 65535)>0 && (p.objCellId & 65535)<=64;
 const matches=(p,q)=>outside(p) && outside(q) && distance(p,q)<=12;
@@ -85,7 +86,7 @@ function betterStone(c,pose) {
   const hp=stats.vitals[1],st=stats.vitals[3],pack=c.pack(),stock=c.routeStock?.();
   // Physical attunement consumes half the current stamina.
   if (!(hp.current>=.95*hp.max && st.current>=.85*st.max && pack.kitUses>=12 &&
-      pack.burdenPercent<=100 && stock?.elixirs>=3 && stock.quest==="free" &&
+      pack.burdenPercent<=100 && surveyReserve(stock) && stock.quest==="free" &&
       (h.nearbyRangeM===0 || h.nearbyRangeM>=48))) return;
   for (const t of net.towns) {
     const row=hunt(c,t.gate.wcid);

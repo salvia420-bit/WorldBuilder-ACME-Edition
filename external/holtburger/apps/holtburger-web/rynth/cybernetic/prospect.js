@@ -2,6 +2,7 @@
 // A square is a sample of returns, never a target for an interaction.
 import { worldXY } from "../nav_frame.js";
 import { trailOverlap } from "./trail.js";
+import { surveyReserve } from "./stamina.js";
 import { staminaFraction } from "./provision.js";
 import { poorAward } from "./yields.js";
 import { contractQuarry, reportLocations } from "./contracts.js";
@@ -878,11 +879,11 @@ function emptySearch(c,review) {
 export function scoutGrounds(c,town,review) {
   const {research:r,stats,health,memory:m,now}=c,map=r.landscape,s=m.prospects;
   const weak=review?.low && review.samples>=6 && review.near*4<=review.samples;
-  if (!map || !r.stones?.length || !(weak || review?.sparse?.empty) ||
+  if (!map || !r.stones?.length || !(weak || review?.sparse?.empty || review?.sparse?.outgrown) ||
       health?.vitae || !(health?.pressure<=.35 && health.deficit<=3) || !s) return;
   const hp=stats.vitals[1], level=stats.level, pack=c.pack(), stock=c.routeStock?.();
   if (!(hp.current>=.95*hp.max && staminaFraction(stats)>=.75 && pack.kitUses>=20 &&
-      pack.burdenPercent<=100 && stock?.elixirs>=3 && stock.active>=3)) return;
+      pack.burdenPercent<=100 && surveyReserve(stock) && stock.active>=3)) return;
   const from=xy(town.landing);
   const stones=r.stones.filter(p=>gap(xy(p),from)<=240);
   if (stones.length!==1) return;

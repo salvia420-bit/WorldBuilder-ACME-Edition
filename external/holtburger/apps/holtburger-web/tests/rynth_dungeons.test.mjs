@@ -2457,7 +2457,8 @@ test("a walking trip can prepare for better encounters without committing to a s
 
 test("the Town Network can scout an outgrown region's alternative without inventing a creature",()=>{
   const spawn={...pose,objCellId:0x78220013,x:64,y:64};
-  for(const mode of ["clear","dry","active","brief","weak","unknown","threat","empty","stale","crowded","cool","no-gate","observed"]) {
+  for(const mode of ["clear","dry","active","brief","weak","unknown","threat","empty","stale","crowded","cool","no-gate","observed",
+      "mixed-stock","short-stock","slow-stock","outgrown","paying","unrated","peer"]) {
     const {c,m,events}=fixture(),hubGate={...lobby,objCellId:0x70120,wcid:42821,name:"Portal to Uziz"};
     const town={gate:hubGate,landing:{...spawn,town:true},name:"Uziz",grounds:[]};
     c.research.dungeons.network={lb:7,refs:[],gates:[{...pose,wcid:41},
@@ -2471,17 +2472,23 @@ test("the Town Network can scout an outgrown region's alternative without invent
     m.returnPoint={...pose,at:c.now};
     c.health={pressure:0,deficit:0};
     c.pack=()=>({kits:2,kitUses:29,burdenPercent:mode==="crowded"?101:92});
-    c.routeStock=()=>({active:4,elixirs:mode==="empty"?2:5});
+    c.routeStock=()=>({active:4,elixirs:mode==="slow-stock"?1:["mixed-stock","short-stock","empty"].includes(mode)?2:5,
+      potions:mode==="mixed-stock"?3:mode==="short-stock"?2:mode==="slow-stock"?12:0});
     c.bot.combat.underAttack=()=>false;
     const field=fieldStudy(c),d=dungeonStudy(c,field);
     if (mode==="observed") town.grounds=[{...spawn,wcid:99,level:60,via:"placed"}];
     if (mode==="cool") m.dungeons.townUntil={42821:c.now+100};
-    if (["dry","active","brief"].includes(mode)) {
+    if (["outgrown","paying","unrated","peer"].includes(mode)) {
+      m.dungeons.fieldSince=c.now-700000;
+      evidence(m.prospects,"combat-yield",{wcid:44,gain:5000,pose,at:c.now-690000});
+      evidence(m.prospects,"combat-yield",{wcid:mode==="unrated"?100:mode==="peer"?44:5,
+        gain:mode==="paying"?5000:1040,pose,at:c.now-180000});
+    } else if (["dry","active","brief"].includes(mode)) {
       m.dungeons.fieldSince=c.now-(mode==="brief"?599000:700000);
       evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:c.now-(mode==="active"?5000:650000)});
     } else for(let i=0;i<(mode==="stale"?5:10);i++)
         evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
-    const send=mode==="clear" || mode==="dry";
+    const send=["clear","dry","outgrown","mixed-stock"].includes(mode);
     assert.equal(!!d.consider(pose,[],[]),send,mode);
     if(!send) continue;
     const plan=events.find(e=>e.type==="field-transit-plan");
