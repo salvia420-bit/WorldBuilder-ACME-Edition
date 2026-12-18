@@ -102,16 +102,16 @@ async function enter(page, login, config) {
       url.searchParams.set("targetFps", values.focus ? "0" : values.inset ? "12" : "30");
       url.searchParams.set("skytime", "10");
       if (values.dashboard) {
-        // Four concurrent campaigns share the machine. A long outdoor
-        // walk followed by the hall used over 6 GiB in two Chrome
-        // processes. Retain the visible neighbourhood plus a perimeter
-        // for diagonal motion, and let distant terrain fill the horizon.
-        url.searchParams.set("pvsRingRadius", "2");
-        url.searchParams.set("lbCap", "48");
-        url.searchParams.set("entityReapRadius", "4");
-        url.searchParams.set("maxLiveGeom", "4200");
-        url.searchParams.set("warmParkBudgetMb", "64");
-        url.searchParams.set("farRadius", "5");
+        // Loading the hall and two dense towns in succession took
+        // over 6 GiB at radius two. Keep all eight neighbouring
+        // blocks for diagonal crossings and terrain at the horizon.
+        url.searchParams.set("pvsRingRadius", "1");
+        url.searchParams.set("objRadius", "1");
+        url.searchParams.set("lbCap", "16");
+        url.searchParams.set("entityReapRadius", "3");
+        url.searchParams.set("maxLiveGeom", "3000");
+        url.searchParams.set("warmParkBudgetMb", "32");
+        url.searchParams.set("farRadius", "4");
       }
     }
     url.searchParams.set("adaptiveRes", "off");
