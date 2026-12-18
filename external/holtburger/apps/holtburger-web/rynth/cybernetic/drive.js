@@ -1648,7 +1648,7 @@ export function drive(c) {
       }
       if (!m.headChange && dungeon?.active && !lab.onMission && !c.urgentHeal &&
           enchant?.tieHome(pose,live,items)) return;
-      if (!m.headChange && study?.travelling && !dungeon?.active && !lab.onMission && !transfer?.focus() &&
+      if (!m.headChange && study?.active && !dungeon?.active && !lab.onMission && !transfer?.focus() &&
           !enchant?.busy && enchant?.tick(pose,live,items,true)) return;
       if (!m.headChange && study && !study.active && !dungeon?.active && !lab.onMission && !combat.underAttack?.()) {
         // Give the next confirmed kit priority over a new departure.

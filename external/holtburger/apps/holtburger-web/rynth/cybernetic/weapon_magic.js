@@ -87,11 +87,14 @@ export function weaponMagic(c,tx,known) {
         distance(home,loss.pose)>=720 && distance(pose,home)<=12 && !(m.injury?.at>home.at) &&
         hp.current>=.95*hp.max && st.current>=.65*st.max)) return false;
     const walk=m.prospects?.open;
-    // A long, empty stretch between scouting legs is a chance to
-    // refresh expired auras. Keep the weapon out near the destination.
-    if (leg && !(walk?.start<=c.now-15000 && walk.arrived==null && walk.remaining>=120 &&
+    // Keep the weapon out on final approach. Once on site a quiet
+    // interval between spawns can be the first chance to rebuff.
+    const lull=walk?.start<=c.now-60000 && m.auraAt!=null && m.auraAt<=c.now &&
+      !(m.injury?.at>c.now-60000) && c.kitUses>=12 && walk.left==null;
+    if (leg && !(walk?.start<=c.now-15000 &&
+        (walk.arrived==null ? walk.remaining>=120 : lull && walk.arrived<=c.now-30000) &&
         !waiting && !(m.injury?.at>c.now-45000) && !c.goal && !m.roaming?.departing &&
-        c.kitUses>=6 && hp.current>=.95*hp.max && st.current>=.65*st.max)) return false;
+        c.kitUses>=6 && (lull || hp.current>=.95*hp.max && st.current>=.65*st.max))) return false;
     const radius=!leg && !waiting && c.kitUses>=6 && hp.current>=.95*hp.max ? 36:60;
     const trip=m.dungeons?.open;
     // Ordinary recall can land next to the stone on the way to
@@ -152,7 +155,7 @@ export function weaponMagic(c,tx,known) {
     }
     if (job.requested) {
       const registry=h.TryGetSelfEnchantments?.();
-      const landed=registry?.find(e=>e.family===job.spell.category &&
+      const landed=registry?.find(e=>!e.permanent && e.family===job.spell.category &&
         e.remainingS>120 && job.book.includes(e.spellId) && !job.prior.includes(e.spellId) &&
         (!e.casterGuid || e.casterGuid===h.GetPlayerId()));
       if (landed) return release("active",landed);
@@ -162,15 +165,20 @@ export function weaponMagic(c,tx,known) {
       // A previous tier can remain active for half an hour. Use one
       // RynthSuite refresh only on our own single-spell loop, never
       // on a user's buff list or a down-ranked or parked spell.
+      // An orb can grant Defender III only while it is held. It was
+      // absent on the melee loadout and disappears on restoration.
+      // Require the live source or an exact appraisal of this wand.
+      const onWand=e=>e.permanent && !job.prior.includes(e.spellId) &&
+        (e.casterGuid ? e.casterGuid===job.wand : known?.get(job.wand)?.book?.includes(e.spellId));
       if (job.configured && status?.ready && status.desired===1 && status.active===1 &&
           status.pending===0 && registry?.some(e=>e.family===job.spell.category &&
-            e.remainingS>120 && job.prior.includes(e.spellId))) {
+            e.remainingS>120 && (job.prior.includes(e.spellId) || onWand(e)))) {
         if (!job.upgrade && ownLoop && ownLoop===bot.buff && ownLoop.desired?.[0]===job.spell.id &&
             ownLoop.wornArmorEnabled===false && ownLoop.forceRebuff && ownLoop.cancelForceRebuff &&
             status.itemBuffs===0 && !status.itemPending && !status.parked?.includes(job.spell.id) &&
             c.magic?.focus && c.magic.tier>=job.spell.tier && c.magic.mana>=job.spell.mana &&
             supplied(c.magic,items,job.spell) && quiet(pose,live,job.leg) &&
-            missingAura(c,items,registry)?.id===job.spell.id) {
+            missingAura(c,items,registry.filter(e=>!onWand(e)))?.id===job.spell.id) {
           job.upgrade=true;
           ownLoop.forceRebuff();
         } else return release("retained");

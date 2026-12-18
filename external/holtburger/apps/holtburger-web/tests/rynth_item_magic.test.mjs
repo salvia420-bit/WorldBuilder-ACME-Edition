@@ -1272,6 +1272,23 @@ test("after a confirmed aura a funded second one can finish before departure",as
   assert.deepEqual(casts,[[35],[49]]);
 });
 
+test("a quiet interval after arrival can restore an aura before the next spawn",()=>{
+  for(const mode of ["clear","injured","approach","new","threat","left","low"]) {
+    const {c,m,items,pose,buffs}=ready();
+    m.auraAt=c.now-400000;
+    const walk={start:c.now-200000,arrived:c.now-45000,remaining:20};
+    m.prospects={open:walk};
+    c.stats.vitals[1].current=98;
+    c.stats.vitals[3].current=mode==="low"?60:72;
+    if(mode==="injured")m.injury={at:c.now-50000};
+    if(mode==="approach")delete walk.arrived;
+    if(mode==="new")walk.arrived=c.now-18000;
+    if(mode==="left")walk.left=c.now-1200;
+    const live=mode==="threat"?[{...pose,x:pose.x+55,kind:"creature"}]:[];
+    assert.equal(buffs.tick(pose,live,items,true),mode==="clear",mode);
+  }
+});
+
 test("a single supplied aura upgrade can use the campaign's own RynthSuite refresh once",async()=>{
   for(const mode of ["upgrade","repeat","existing","items","walked","parked","contact","mana","changed"]) {
     const {c,m,items,main,buffs,pose,registry,events}=ready();
@@ -1297,6 +1314,40 @@ test("a single supplied aura upgrade can use the campaign's own RynthSuite refre
     assert.equal(forced,+expected,mode);
     assert.equal(cancelled,+expected,mode);
     assert.equal(events.at(-1)[1].reason,mode==="upgrade"?"active":"retained",mode);
+  }
+});
+
+test("an orb granting Defender only while held cannot confirm or suppress the melee cast",async()=>{
+  const guide=traditional().c.research.itemMagic;
+  for(const mode of ["caster","appraised","other","unidentified","pending","missing"]) {
+    const {c,m,host,items,main,pose,registry,events,sheet,tx}=ready();
+    const orb=items[0],known=new Map([[orb.guid,{...orb,requirements:[],book:mode==="unidentified"?[]:[1602]}]]);
+    const buffs=weaponMagic(c,tx,known);
+    c.research.itemMagic=guide;
+    host.TryGetKnownSpells=()=>[1599,1601,1602];
+    sheet();
+    let forced=0,cancelled=0;
+    const loop={status:{},desired:[1601],setSkillCap(){},setDesired(){},
+      setWornArmorEnabled(v){this.wornArmorEnabled=v;},forceRebuff(){forced++;},cancelForceRebuff(){cancelled++;}};
+    c.bot.setBuffs=async ids=>{c.bot.buff=loop;c.bot.buffSpec=ids;return ids;};
+    assert.ok(buffs.tick(pose,[],items));
+    main.equipMask=0;orb.equipMask=0x1000000;
+    registry.push({family:156,spellId:1602,permanent:true,remainingS:Infinity,
+      casterGuid:mode==="other"?918:mode==="caster"?orb.guid:0});
+    buffs.tick(pose,[],items);
+    await Promise.resolve();
+    loop.status={ready:true,desired:1,active:1,pending:mode==="pending"?1601:0,itemBuffs:0};
+    if(mode==="missing") items.at(-1).stackSize=0;
+    buffs.observe(pose,[],items);
+    assert.equal(m.auraAt,undefined);
+    const expected=mode==="caster" || mode==="appraised";
+    assert.equal(forced,+expected,mode);
+    if(!expected)continue;
+    registry.push({family:156,spellId:1601,remainingS:1800,casterGuid:101});
+    buffs.observe(pose,[],items);
+    assert.equal(cancelled,1);
+    assert.equal(events.at(-1)[1].observed,1601);
+    assert.equal(m.auraAt,c.now);
   }
 });
 
