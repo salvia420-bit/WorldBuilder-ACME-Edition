@@ -9,6 +9,7 @@ import { distance } from "./trail.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
 
 const life=SCHOOL_SKILL[SCHOOL.Life], conversion=SKILL.ManaConversion, caster=0x1000000;
+const recallConversion=80;
 const schools={WarMagic:SCHOOL.War,LifeMagic:SCHOOL.Life,ItemEnchantment:SCHOOL.Item,
   CreatureEnchantment:SCHOOL.Creature,VoidMagic:SCHOOL.Void};
 const lead=691, taper=20631;
@@ -106,7 +107,8 @@ export function lifeMagicGuide(claims,dat) {
   // Marginal sheet prices may be smaller after natural proficiency
   // gains. Keep the DAT ceilings for only the ranks this policy buys.
   const costs={};
-  if (dat.xp) for (const [key,n] of [["trainedSkills",35],["specializedSkills",35],["vitals",65]]) {
+  if (dat.xp) for (const [key,n] of [["trainedSkills",recallConversion],
+      ["specializedSkills",recallConversion],["vitals",65]]) {
     const table=dat.xp[key]?.slice(0,n+1);
     if (!Array.isArray(table) || table.length!==n+1 || table[0]!==0 ||
         !table.every((x,i)=>Number.isSafeInteger(x) && (!i || x>table[i-1]))) return;
@@ -226,7 +228,8 @@ export function lifeRank(c) {
     const ready=established(c) && c.magic.tier>=2 && c.magic.focus && c.magic.tapers>=3 &&
       c.research.itemMagic.travel?.recall===1635 && c.kitUses>=6 && c.health?.pressure<=.3 &&
       c.health.deficit<=2 && !(c.health.load?.percent>100) && stats.vitals?.[5]?.max>=50;
-    const target=ready ? c.magic.recall || c.magic.lastRecall || c.magic.primaryRecall || c.magic.secondaryRecall ? 80 : 50 : 25;
+    const target=ready ? c.magic.recall || c.magic.lastRecall || c.magic.primaryRecall || c.magic.secondaryRecall ?
+      recallConversion : 50 : 25;
     const order=rank("skills",conversion,target);
     if (order) return order;
   }

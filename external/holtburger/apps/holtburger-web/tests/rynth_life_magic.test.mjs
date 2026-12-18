@@ -39,7 +39,11 @@ test("join the skill table, cited ACC costs, spell catalog and Rynth ladder",()=
   assert.deepEqual(guide.spells.map(p=>p.tapers),[1,2,3,3,4,4,4,4]);
   assert.deepEqual(guide.formula.map(r=>r.wcid),[691,774,783,755,751]);
   assert.equal(guide.costs.trainedSkills.slice(0,25).reduce((n,v)=>n+v,0),9625);
-  assert.equal(guide.costs.trainedSkills.reduce((n,v)=>n+v,0),20130);
+  assert.equal(guide.costs.trainedSkills.slice(0,35).reduce((n,v)=>n+v,0),20130);
+  assert.equal(guide.costs.trainedSkills.reduce((n,v)=>n+v,0),320252);
+  assert.equal(guide.costs.specializedSkills.reduce((n,v)=>n+v,0),128101);
+  const short={...dat.xp,trainedSkills:dat.xp.trainedSkills.slice(0,36)};
+  assert.equal(lifeMagicGuide(claims,{...dat,xp:short}),undefined);
   assert.equal(new Set(guide.refs).size,7);
   for (const i of [0,2,3])
     assert.equal(lifeMagicGuide([...claims,{...claims[i],value:"8"}],dat),undefined);
@@ -223,6 +227,36 @@ test("an established caster prepares Conversion for travel without chasing a deb
   assert.equal(lifeRank(c),undefined);
   c.health.load.percent=95;
   skills[16].current=80;
+  assert.equal(lifeRank(c),undefined);
+});
+
+test("a trained recall caster can pay the live price past rank 35 without exceeding the DAT ceiling",()=>{
+  const {c,m,skills,items,vitals,book,refresh}=fixture();
+  const mc=skills[16];
+  Object.assign(mc,{training:2,base:60,current:65,ranks:35,nextCost:89});
+  Object.assign(skills[32],{base:133,current:138});
+  c.research.itemMagic.travel={recall:1635};
+  items.push({wcid:15269},{wcid:20631,stackSize:16});
+  c.kitUses=137;
+  vitals[5].max=112;
+  c.health={pressure:.1,deficit:2,load:{percent:90}};
+  m.auraAt=c.now;
+  c.stats.unspentXp=1500;
+  refresh();
+  assert.equal(lifeRank(c),undefined);
+  book.push(1635);
+  refresh();
+  assert.deepEqual(lifeRank(c),{group:"skills",key:"skills:16",id:16,before:35,cost:89});
+  mc.nextCost=1379;
+  assert.equal(lifeRank(c),undefined);
+  mc.nextCost=1378;
+  assert.equal(lifeRank(c).cost,1378);
+  Object.assign(mc,{current:66,base:61,ranks:36,nextCost:1450});
+  c.stats.unspentXp=1449;
+  assert.equal(lifeRank(c),undefined);
+  c.stats.unspentXp++;
+  assert.equal(lifeRank(c).before,36);
+  mc.base=80;
   assert.equal(lifeRank(c),undefined);
 });
 
