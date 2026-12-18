@@ -2491,6 +2491,49 @@ test("a prior sale does not prove a blocked street counter is reachable mid-jour
   }
 });
 
+test("a short visit across a shop threshold stays on the outbound clock",()=>{
+  for (const mode of ["sale","outage","other","far","timeout","stall","death","attack","jump","trial"]) {
+    const {c,m,s,options,study,events}=rangeFixture();
+    c.stats.level=21;
+    c.research={creatureLevels:{8:8,44:20},regional:[]};
+    c.pack=()=>({kits:4,kitUses:80,burdenPercent:88});
+    c.bot={combat:{locked:0,underAttack:()=>mode==="attack"}};
+    const key=study.steer(options,pose)[0].journey;
+    assert.ok(key);
+    const street={...pose,x:75};
+    m.elapsed+=12000;
+    study.observe(street,[]);
+    m.streetPose={...street,at:c.now};
+    const shop={...street,x:mode==="far"?150:79,objCellId:0xabcd0101};
+    c.goal={...shop,kind:mode==="other"?"scout":"shop"};
+    if (mode==="death") m.recoveringSince=c.now;
+    if (mode==="trial") s.open.trial=true;
+    if (mode==="outage") m.streetPose.at-=60000;
+    if (mode==="stall") s.open.moved-=60000;
+    m.elapsed+=500;
+    study.observe(shop,[]);
+    const entered=["sale","timeout","jump"].includes(mode);
+    assert.equal(study.active,entered,mode);
+    if (!entered) continue;
+    c.goal={kind:"leave"};
+    m.elapsed+=mode==="timeout"?45000:8000;
+    study.observe(shop,[]);
+    if (mode==="timeout") assert.equal(study.active,false);
+    else {
+      m.elapsed+=1000;
+      study.observe({...street,x:mode==="jump"?145:76},[]);
+      assert.equal(study.active,mode==="sale",mode);
+      if (mode==="sale") {
+        assert.ok(study.travelling);
+        assert.equal(study.steer(options,street)[0].journey,key);
+        assert.equal(s.cooldowns.length,0);
+        study.finish("session");
+        assert.equal(events.at(-1).travelMs,21500);
+      }
+    }
+  }
+});
+
 test("a distant trade lead cannot stall a stocked journey before arrival", () => {
   const { c,study,options,events,target } = rangeFixture();
   const shop = {kind:"shop",key:"shop:88:1",buyer:"title",distance:159,priority:139};

@@ -1,7 +1,7 @@
 // Personal evidence for journeys beyond the local planner's horizon.
 // A square is a sample of returns, never a target for an interaction.
-import { worldXY } from "../nav_frame.js";
-import { trailOverlap } from "./trail.js";
+import { isEnvCellId, worldXY } from "../nav_frame.js";
+import { distance, trailOverlap } from "./trail.js";
 import { surveyReserve } from "./stamina.js";
 import { staminaFraction } from "./provision.js";
 import { poorAward } from "./yields.js";
@@ -1293,6 +1293,20 @@ export function fieldStudy(c) {
       return finish("session");
     }
     if (!run) return;
+    // Crossing a shop threshold on the way to a hunt is not a failed
+    // approach. Keep a brief stop on both travel clocks. Require a
+    // continuous return to the street we entered from.
+    const street=run.shop || (c.goal?.kind==="shop" && m.streetPose);
+    const nearby=outside(street) && pose && street.at<=c.now && c.now-street.at<=45000 && distance(street,pose)<48;
+    if (run.shop && !nearby) return finish("interrupted");
+    if (nearby && isEnvCellId(pose.objCellId) && c.now-run.moved<60000 && c.now-run.start<600000 &&
+        run.arrived==null && run.challenge && !run.trial && !run.short && !run.recovering &&
+        !m.assignment && !m.withdrawing && !m.fatigue && m.recoveringSince==null &&
+        !c.bot?.combat?.locked && c.bot?.combat?.underAttack?.()===false) {
+      run.shop=street;
+      return;
+    }
+    delete run.shop;
     if (!outside(pose) || m.assignment && !sharedQuarry(c,run) || m.recoveringSince != null)
       return finish("interrupted");
     if (m.assignment && !run.contract) {
