@@ -2068,6 +2068,30 @@ test("an interrupted Lifestone Recall can fall back to ordinary recall once, nev
   assert.deepEqual(sent,[[1635],["home"],[1635]]);
 });
 
+test("a walk into Town Network replaces the destination and cannot be mistaken for the old hunt",()=>{
+  const {c,m,known,remember,gate,pose,sheet}=traveller();
+  known.push(2645);
+  sheet();
+  remember();
+  assert.equal(portalRecall(c,pose,gate,[]).wcid,gate.wcid);
+  const entry={wcid:43065,name:"Portal to Town Network"}, landing={...pose,objCellId:0x70143};
+  c.research.dungeons={network:{lb:7,gates:[entry]}};
+  const cross=mask=>passage(c,entry,{...entry,checked:true,mask},landing);
+  cross(33);
+  assert.equal(portalRecall(c,pose,gate,[]).wcid,gate.wcid);
+  cross(129);
+  assert.equal(portalRecall(c,pose,gate,[]),undefined);
+  const cast=portalRecall(c,pose,entry,[]);
+  assert.equal(cast.network,true);
+  assert.equal(cast.landing.objCellId,landing.objCellId);
+  assert.equal(m.portalHunts[entry.wcid],undefined);
+  assert.equal(m.portalHunts[gate.wcid].near,3);
+  c.research.dungeons.network.gates=[];
+  assert.equal(portalRecall(c,pose,entry,[]),undefined);
+  cross(undefined);
+  assert.equal(m.portalLinks.last,undefined);
+});
+
 test("portal eligibility requires a live bitmask and fresh personal successes at a viable level",()=>{
   const {c,m,probe,pass,gate,remember,pose,row,sheet}=traveller();
   const tie=()=>portalCandidate(c,pose,[gate],gate);

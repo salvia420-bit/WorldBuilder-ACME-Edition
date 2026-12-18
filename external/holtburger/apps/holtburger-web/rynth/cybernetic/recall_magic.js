@@ -179,6 +179,10 @@ export function linkedRecall(c,pose,order,live) {
 // The client reports PortalBitmask as assessment property 111. ACE
 // uses NoRecall (0x20) for NoTie too. NoSummon (0x10) is independent.
 export function passage(c,gate,probe,landing) {
+  // Walking into a portal bypasses the explicit UseObject transaction.
+  // Only a known NoRecall crossing preserves the prior destination.
+  if (c.memory.portalLinks?.last && !(probe?.checked && gate?.wcid===probe.wcid &&
+      gate.name===probe.name && (probe.mask&0x20))) delete c.memory.portalLinks.last;
   if (!probe?.checked || gate?.wcid!==probe.wcid || gate.name!==probe.name ||
       !available(c,probe) || !landing?.objCellId) return;
   const {name,wcid,mask,min,max}=probe;
@@ -243,17 +247,23 @@ export function portalRecall(c,pose,gate,live) {
   if (!outside(pose) || !gate?.wcid || !h.CastSelf || m.cooldown["portal-recall:"+gate.wcid]>c.now ||
       m.withdrawing || m.danger?.until>c.now || m.recoveringSince!=null ||
       !(c.pack()?.kitUses>=6) || c.stats.vitals[1].current<.95*c.stats.vitals[1].max) return;
-  const row=hunt(c,gate.wcid);
+  // The hall is a transport leg, never evidence of a hunt. Require a
+  // personal, recent crossing of this actual entrance into this hall.
+  const last=m.portalLinks?.last, network=c.research?.dungeons?.network;
+  const hall=last?.wcid===gate.wcid && isEnvCellId(last.landing?.objCellId) &&
+    last.landing.objCellId>>>16===network?.lb && c.now-last.at<=21600000 && !c.health?.vitae &&
+    network.gates?.some(p=>p.wcid===gate.wcid && p.name===gate.name);
+  const row=hall ? last : hunt(c,gate.wcid);
   if (!row || row.name!==gate.name || outside(row.landing) && distance(row.landing,pose)<360) return;
   const repeat=row.dungeon && repeatCast(c,m.dungeons?.confirmedLink);
   const practice=quietTravel(c,pose,live,{repeat});
   if (c.health?.vitae && !(repeat && practice)) return;
-  for (const slot of [...slots,"last"]) {
+  for (const slot of hall ? ["last"] : [...slots,"last"]) {
     const link=m.portalLinks?.[slot];
     if (link?.wcid!==gate.wcid || link.name!==gate.name || !sameLanding(row.landing,link.landing) ||
         !available(c,link) || !(link.at<=c.now)) continue;
     const spell=ready(c,slot+"Recall",practice);
     if (spell) return {kind:"portal-recall",key:"portal-recall:"+gate.wcid,slot,wcid:gate.wcid,
-      name:gate.name,spell,from:point(pose),landing:point(link.landing)};
+      name:gate.name,spell,from:point(pose),landing:point(link.landing),...(hall && {network:true})};
   }
 }

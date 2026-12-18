@@ -524,6 +524,9 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     (afterRest || clearForRecall(c,pose,live));
   const via=recall ? nearHome : local;
   const approach=recall ? homeWalk+120 : distance(pose,local);
+  const entry=!onward && distance(pose,local)>240 && clearForRecall(c,pose,live) &&
+    gates.find(p=>p.wcid===m.portalLinks?.last?.wcid);
+  const hall=entry && portalRecall(c,pose,entry,live);
   let best,survey;
   const eligible=c.routes && !afterRest ? [] : undefined;
   for (const town of network.towns) {
@@ -538,7 +541,7 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
       if (!linked || step?.outcome!=="blocked" || !(step.at<=failed && failed-step.at<=90000 &&
           m.dungeons.networkAfter===failed+900000 && m.dungeons.networkAfter<=now)) continue;
     }
-    if (approach>720 && !linked) continue;
+    if (approach>720 && !linked && !hall?.network) continue;
     let plan=connectionPlan(c,town.landing,review,town.grounds,town,!!onward || !!review.sparse || !!review.paid);
     if (review.paid) {
       const paid=review.paid[plan?.dungeon];
@@ -601,11 +604,14 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     const direct=linked && !plan.trial && m.portalHunts?.[linked.wcid]?.dungeon===plan.dungeon &&
       plan.target>=.8*c.stats.level &&
       nearEntrance(linked.landing,[town.landing]) && linked;
-    if ((held || approach>720) && !direct) continue;
-    const score=plan.score+(direct ? .5 : -approach/1200);
+    // A hall recall saves the walk to the network. It cannot bypass
+    // a blocked or restricted exit or claim a direct dungeon landing.
+    const through=!direct && !held && hall?.network && !plan.trial && plan.target>=.8*c.stats.level;
+    if ((held || approach>720 && !through) && !direct) continue;
+    const score=plan.score+(direct ? .5 : through ? -.1 : -approach/1200);
     if (!eligible && best && best.plan.score>=score) continue;
-    const trip={lb:network.lb,gate:direct ? town.gate : via,town,direct:direct || undefined,
-      home:!direct && recall ? {...home} : undefined,
+    const trip={lb:network.lb,gate:direct ? town.gate : through ? entry : via,town,
+      direct:direct || (through ? hall : undefined),home:!direct && !through && recall ? {...home} : undefined,
       plan:{...plan,score,viaTown:town.name}};
     // A high scoring trip that fails the local comparison must not
     // hide another exit with a shorter, better-supported route.
@@ -1665,8 +1671,9 @@ export function dungeonStudy(c,field) {
       const approach=route.direct ? 0 : distance(route.home || pose,route.gate);
       // Use the same network estimate as route selection, plus the
       // time for a full ordinary recall when the gate is near home.
-      const transit=route.direct ? 10000 : route.home ? 105000 : 85000;
-      if (!depleted && !(thin && route.direct) && !(distant && (approach+plan.metres)*200+transit<walk.remaining*200)) return;
+      const direct=route.direct && !route.direct.network;
+      const transit=direct ? 10000 : route.home ? 105000 : 85000;
+      if (!depleted && !(thin && direct) && !(distant && (approach+plan.metres)*200+transit<walk.remaining*200)) return;
     }
     const shop=field && !field.active && !route && !assessment.delivery && !eligible[0]?.trophy &&
       scrollRest(c,pose,items,live,admission(c),c.pack());
@@ -1690,10 +1697,10 @@ export function dungeonStudy(c,field) {
     if (field && !compare && transfer?.alternatives && !transfer.plan.trial && !transfer.plan.recovering &&
         transfer.plan.target>=.8*c.stats.level) {
       const choices=[transfer,...transfer.alternatives].map(t=>{
-        const p=t.plan;
+        const p=t.plan, direct=t.direct && !t.direct.network;
         return {key:p.dungeon ? "dungeon:"+p.dungeon : "field:"+p.key,via:p.viaTown,plan:t,
-          hub:!t.direct && t.town?.gate,tailMs:200*p.metres,
-          walkMs:200*p.metres+(t.direct ? 10000:85000),trial:!p.trial && p.samples>=2,
+          hub:!direct && t.town?.gate,tailMs:200*p.metres,
+          walkMs:200*p.metres+(direct ? 10000:85000),trial:!p.trial && p.samples>=2,
           excluded:t===transfer ? undefined : p.trial || p.recovering || p.target<.8*c.stats.level ?
             "different-risk" : p.score<transfer.plan.score-1 ? "weak-lead" : undefined};
       });
@@ -1916,7 +1923,7 @@ export function dungeonStudy(c,field) {
         m.cooldown[run.direct.key]=c.now+600000;
         return leave("link-unconfirmed",pose);
       }
-      run.passage=m.portalHunts?.[run.gate.wcid];
+      if (!run.direct.network) run.passage=m.portalHunts?.[run.gate.wcid];
     }
     if (run.phase==="home") {
       if (run.homeSent && landed && outside(pose) &&
@@ -1971,7 +1978,9 @@ export function dungeonStudy(c,field) {
       recovery.clear(pose,true);
       return;
     }
-    if (run.town && run.phase==="approach" && indoor && block===network.lb && landed) {
+    if (run.town && (run.phase==="approach" || run.phase==="linked" && run.direct.network) &&
+        indoor && block===network.lb && landed) {
+      if (run.phase==="approach") passage(c,run.gate,probe,pose);
       if (c.goal?.dungeon) c.finish("success");
       phase("hub","arrival");
       run.gate=site.shortcut;
@@ -1995,8 +2004,9 @@ export function dungeonStudy(c,field) {
       phase("hub","arrival");
     } else if (["hub","transit","linked"].includes(run.phase) &&
         nearEntrance(pose,site.entrances) && landed) {
+      if (run.phase==="hub") run.passage=passage(c,run.gate,probe,pose);
       if (run.outdoor && !run.outdoor.supplier && !run.outdoor.trophy && !run.outdoor.broker && !run.outdoor.focusSeller && !run.outdoor.pawn)
-        run.outdoor.passage=run.passage || passage(c,run.gate,probe,pose);
+        run.outdoor.passage=run.passage;
       if (c.goal?.dungeon) c.finish("success");
       if (!run.town && outside(pose) && run.shortcut && run.gate.wcid===site.shortcut?.wcid)
         (state.landings ??= {})[site.lb]={wcid:run.gate.wcid,cell:pose.objCellId,at:c.now};

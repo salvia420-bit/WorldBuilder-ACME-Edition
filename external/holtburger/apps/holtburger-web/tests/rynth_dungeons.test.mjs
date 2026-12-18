@@ -2530,6 +2530,72 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     for(let i=0;i<10;i++)evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
     return {c,m,d,field,source,other,events};
   }
+  // A collision with the entrance can teleport without an issue
+  // transaction. A failed exit walk then leaves Last Portal in the hall.
+  for (const mode of ["cross","no-recall","unread"]) {
+    const {c,m,d}=make(true);
+    const gate={...c.research.dungeons.network.gates[0],guid:101,kind:"portal"};
+    c.bot.host.TryGetObjectIntProperty=(_,p)=>p===111 ? mode==="no-recall"?33:129 : undefined;
+    m.portalLinks={primary:{wcid:99},last:{wcid:411}};
+    assert.ok(d.consider(pose,items,[]));
+    if (mode!=="unread") d.observe(pose,items,[gate]);
+    d.arrival(hall.objCellId);
+    m.elapsed+=10000;
+    d.observe(hall,items,[]);
+    assert.equal(m.dungeons.open.phase,"hub");
+    assert.equal(m.portalLinks.last?.wcid,mode==="cross"?410:mode==="no-recall"?411:undefined,mode);
+    assert.equal(m.portalLinks.primary.wcid,99);
+    assert.equal(m.portalHunts,undefined);
+  }
+  for (const mode of ["recall","wrong","refused","stale","closed","near","missing","lost","unpaid"]) {
+    const {c,m,d,other,events}=make(true);
+    const net=c.research.dungeons.network,gate=net.gates[0];
+    const here=mode==="near"?pose:{...pose,objCellId:0x47220001};
+    const link={...gate,landing:hall,mask:129,at:c.now-(mode==="stale"?21600001:300000)};
+    m.portalLinks={last:link};
+    if (mode==="closed") m.dungeons.townUntil={411:c.now+1200000};
+    if (mode==="refused") m.dungeons.bounds[410]={min:90,max:275};
+    if (mode==="wrong") link.landing=insideOther;
+    m.dungeons.fieldSince=c.now-300000;
+    m.dungeons.sites[other.lb]={entries:2,encounters:{near:8,known:8},recallLoss:0};
+    m.prospects.recent=[];
+    m.prospects.challengeAfter=c.now+10000;
+    c.routes={at:c.now,hunts:{[other.lb]:{safe:mode!=="unpaid",via:"East",xp:80000,ms:600000,
+      near:15,end:c.now-300000,attempts:2}}};
+    c.pack=()=>({kits:3,kitUses:37,burdenPercent:91});
+    c.bot.combat.underAttack=()=>false;
+    Object.assign(c.bot.host,{CastSelf:()=>true,TryGetKnownSpells:()=>[2645],
+      TryGetSpellRecord:id=>({id,power:100,school:3,isSelfTargeted:true})});
+    c.research.itemMagic={travel:{lastRecall:2645}};
+    c.magic={tier:3,training:2,current:138,mana:70,focus:true,caster:true,lastRecall:true,
+      tapers:9,copper:mode==="missing"?0:3};
+    d.consider(here,items,[]);
+    const linked=["recall","lost"].includes(mode);
+    assert.equal(m.dungeons.open?.phase==="linked",linked,mode);
+    if (!linked) continue;
+    const cast=d.order(here,items,true,[]);
+    assert.equal(cast.wcid,gate.wcid);
+    assert.equal(cast.spell,2645);
+    d.sent(cast);
+    if (mode!=="lost") m.dungeons.confirmedLink=c.now;
+    d.arrival(hall.objCellId);
+    m.elapsed+=4000;
+    d.observe(hall,items,[]);
+    assert.equal(m.dungeons.open.phase,mode==="lost"?"return":"hub",mode);
+    assert.ok(!events.some(e=>e.type==="dungeon-plan"));
+    if(mode==="lost") continue;
+    assert.equal(m.dungeons.open.gate.wcid,411);
+    assert.equal(m.dungeons.open.passage,undefined);
+    const exit={...net.towns[0].gate,kind:"portal",guid:102};
+    c.bot.host.TryGetObjectIntProperty=(_,p)=>p===111?1:undefined;
+    d.observe(hall,items,[exit]);
+    d.arrival(outside.objCellId);
+    m.elapsed+=10000;
+    d.observe(outside,items,[]);
+    assert.equal(m.portalLinks.last.wcid,411);
+    assert.equal(m.dungeons.open.phase,"approach");
+    assert.equal(m.dungeons.open.lb,other.lb);
+  }
   // The town exit is eligible even though the dungeon gate forbids
   // tying. Only the completed round trip can earn a useful link.
   for (const mode of ["paid","unsafe","forbidden","wrong","depleted",
