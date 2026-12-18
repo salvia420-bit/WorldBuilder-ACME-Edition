@@ -1175,6 +1175,25 @@ test("only an unused gate entirely within the shopping pause retains the network
   }
 });
 
+test("a failed entrance cannot give an unvisited town exit an extra 45 minute delay",()=>{
+  const row=(type,e)=>({type,data:JSON.stringify(e)});
+  for (const mode of ["entrance","exit","death","reset","timers","other","failure"]) {
+    const state={networkAfter:1000000,townUntil:{42836:3700000,9:4000000}};
+    const plan={wcid:43065,lb:7,viaTown:"Redspire",exit:42836,at:3000};
+    const rows=[row("field-transit-plan",plan)];
+    const result={wcid:43065,lb:7,viaTown:"Redspire",at:100000,reason:"unexpected-landing",reached:false};
+    if(mode==="exit") result.wcid=42836;
+    if(mode==="reset" || mode==="death") rows.push(row(mode==="reset"?"session":"death",{}));
+    if(mode==="timers") state.networkAfter++;
+    if(mode==="other") result.viaTown="Elsewhere";
+    if(mode==="failure") result.reason="gate";
+    rows.push(row("field-transit-result",result));
+    replayIdleHall(state,rows);
+    assert.equal(state.townUntil[42836],mode==="entrance" ? 1000000:3700000,mode);
+    assert.equal(state.townUntil[9],4000000);
+  }
+});
+
 test("a busy hall takes the clear aisle, retaining a sole passage and one measured reroute",()=>{
   const a=lobby.objCellId,b=a+1,f=a+2,d=a+3;
   const cell=(x,y,...neighbors)=>({pos:{x,y,z:8},neighbors});
@@ -1469,6 +1488,11 @@ test("two independently observed Town Network transfers can start a surface jour
     if (mode==="missing" || mode==="other") {
       assert.equal(m.dungeons.open.reason,"unexpected-landing",mode);
       assert.equal(field.active,false);
+      m.dungeons.open.attempts=1;
+      d.arrival(pose.objCellId);
+      d.observe(pose,[],[]);
+      assert.equal(m.dungeons.townUntil[gate.wcid],c.now+900000);
+      assert.equal(m.dungeons.networkAfter,c.now+900000);
       continue;
     }
     assert.equal(m.dungeons.open.phase,"hub",mode);

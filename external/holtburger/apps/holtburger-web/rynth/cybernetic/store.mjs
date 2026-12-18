@@ -74,9 +74,11 @@ export function lossesSinceHealth(db) {
 // inside that pause without even one route choice, keep the normal
 // network backoff but don't mark that particular gate inaccessible.
 export function replayIdleHall(state,rows) {
-  let home,entered,stopped;
+  let home,entered,stopped,plan;
   for (const {type,data} of rows) {
     const e=JSON.parse(data);
+    if (type==="session" || type==="death") plan=undefined;
+    if (type==="field-transit-plan") plan=e;
     if (type==="field-transit-phase") {
       if (e.phase==="approach" && e.reason==="home") home=e;
       else if (e.phase==="hub" && e.reason==="arrival" && home?.name===e.name && e.at>=home.at)
@@ -85,6 +87,13 @@ export function replayIdleHall(state,rows) {
                e.at-entered.at>=55000 && e.at-home.at<120000) stopped=e;
       else home=entered=stopped=undefined;
     } else if (type==="field-transit-result") {
+      // On older clients the hall position could beat the arrival
+      // event. The result still names the entrance in that case.
+      if (plan?.exit && e.wcid===plan.wcid && plan.exit!==e.wcid && plan.lb===e.lb &&
+          e.viaTown===plan.viaTown && e.at>=plan.at && !e.reached && e.reason==="unexpected-landing" &&
+          state.networkAfter===e.at+900000 && state.townUntil?.[plan.exit]===e.at+3600000)
+        state.townUntil[plan.exit]=state.networkAfter;
+      plan=undefined;
       if (stopped && stopped.name===e.viaTown && !e.reached && e.reason==="blocked" &&
           e.at>=stopped.at && state.networkAfter===e.at+900000 &&
           state.townUntil?.[e.wcid]===e.at+3600000) state.townUntil[e.wcid]=state.networkAfter;
@@ -207,8 +216,8 @@ export class Store {
         restoreDungeonBuilds(this.db,this.memory.dungeons.sites);
         if (this.memory.dungeons.townUntil)
           replayIdleHall(this.memory.dungeons,this.db.prepare(`SELECT type,data FROM events WHERE
-            type IN ('decision','session','death','field-transit-phase','field-transit-result')
-            ORDER BY seq DESC LIMIT 128`).all().reverse());
+            type IN ('decision','session','death','field-transit-plan','field-transit-phase','field-transit-result')
+            ORDER BY seq DESC LIMIT 256`).all().reverse());
         this.memory.dungeons.landings ??= replayLandings(this.db.prepare(`SELECT type,data FROM events
           WHERE type IN ('arrival','dungeon-phase','death','session','run','dungeon-result') ORDER BY seq`).iterate());
         if (!this.memory.returnPoint) {
