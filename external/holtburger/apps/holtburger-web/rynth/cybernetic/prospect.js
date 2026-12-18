@@ -979,6 +979,11 @@ export function challengePlan(c,pose,review,remote,town,alternatives) {
     // evidence than more reports of one creature. The added credit
     // offsets 600 m of walking and excludes a crowded approach.
     const sites=new Set(placed.map(q=>xy(q).join(","))).size;
+    // A single map marker over a kilometre away is a poor reason
+    // to spend several minutes walking to a lower band. A second
+    // placement, a sighting or actual peer awards can change that.
+    if (!remote && p.target<.8*level && p.metres>=1200 && p.source==="atlas" &&
+        p.samples===1 && !p.local && !(outcomesHere?.peers>=2)) continue;
     const cluster=sites>=2 && placed.filter(q=>gap(xy(q),p.center)<16).length<=3
       ? Math.min(4,sites)*.22 : 0;
     const corroborated=cluster>0 && p.target>=.8*level && outcomesHere?.peers>=2 &&
@@ -1009,7 +1014,13 @@ export function challengePlan(c,pose,review,remote,town,alternatives) {
     const sparse=peer && !remote && !localWins && outcomesHere?.total>=5 &&
       outcomesHere.peers*4<outcomesHere.total;
     const support=localWins ? .6 : sparse ? -.45 : 0;
-    const score = mix.adjustment + (outcomesHere?.adjustment ?? 0) - (lone || outlier ? .65 : 0) -
+    // With vitae, a short approach to a familiar slightly lower
+    // group is worth more than old receipts across the map.
+    const recovery=!remote && c.health?.vitae && !short && p.target>=.75*level &&
+      p.target<level && p.metres<=900 && y?.n>=3 && gain>0 &&
+      (p.samples>=2 || p.local) && !exposure?.penalty && !crossesHazard(here,p.center,hazards);
+    const score = (recovery ? 2-p.metres/900 : 0) +
+      mix.adjustment + (outcomesHere?.adjustment ?? 0) - (lone || outlier ? .65 : 0) -
       (exposure?.penalty ?? 0) + support +
       cluster + (corroborated ? .5 : 0) + 3*(p.target>=.8*level) + 2*p.target/level + Math.min(p.samples,6)*.15 +
       (p.known ? .4 : 0) + Math.min(1,gain/typical/3) - p.metres/1200;
@@ -1039,7 +1050,9 @@ export function fieldStudy(c) {
   let run, checkAfter = 0, reviewAfter = 0, returning;
   function start(plan,at=c.now,xp=m.lastXp) {
     s.open = run = { ...plan, start:at, xp, best: plan.metres, remaining: plan.metres, moved: c.now };
-    emit("journey", plan);
+    if (plan.challenge && !plan.short && c.health?.vitae && plan.target<c.stats.level)
+      run.recovering=true;
+    emit("journey", run.recovering ? {...plan,recovering:true} : plan);
   }
   function landed(plan,pose,at,xp) {
     const hp=c.stats.vitals[1];
@@ -1106,6 +1119,7 @@ export function fieldStudy(c) {
       !m.withdrawing && c.stats.vitals[1].current >= .55 * c.stats.vitals[1].max;
     recordHunt(c,run.passage,{near:run.near,known:run.known,level:run.level,
       gain:fieldXp ?? 0,duration,baseline:run.rate,safe:promising});
+    const recovered=reason==="recovered";
     const interrupted = (reason === "session" || reason === "upgrade") && run.arrived == null;
     // Exhaustion on the way says little about the destination. Keep
     // the failed approach separate from deaths and landing receipts.
@@ -1123,7 +1137,7 @@ export function fieldStudy(c) {
       retry=!s.approaches.some(p=>p.key===run.key);
       s.approaches.push({key:run.key,here:xy(pose),at:c.now});
     }
-    const wait = interrupted ? interruptedWait : retry ? retryWait :
+    const wait = interrupted || recovered ? interruptedWait : retry ? retryWait :
       promising ? 900000 : better ? 1800000 : 7200000;
     const result={ key: run.key, reason, duration, xp, rate, previousRate: run.rate, better,
       near:run.near,known:run.arrived!=null && Number.isInteger(run.known) ? run.known : undefined,
@@ -1131,6 +1145,7 @@ export function fieldStudy(c) {
       diverted:diverted || undefined,
       viaHub:run.viaHub, viaTown:run.viaTown, transferMs:run.transferMs, restMs:run.restMs,
       target:run.target,matched:run.matched,challenge:run.challenge,fromLevel:run.fromLevel,escort:run.escort,
+      recovering:run.recovering,
       travelMs: (run.arrived ?? c.now) - run.start, remaining: run.remaining,
       combatMs:run.combatMs,
       awayMs: run.left == null ? undefined : c.now - run.left,
@@ -1143,7 +1158,7 @@ export function fieldStudy(c) {
       // They should never delay a newly viable level-20 destination.
       const intermediate=run.target < .8*c.stats.level && !run.near;
       if (intermediate) s.intermediateAfter=c.now+(run.matched ? 240000 : 90000);
-      s.challengeAfter = intermediate ? c.now : c.now + (promising ? 240000 : run.matched ? 60000 : 90000);
+      s.challengeAfter = intermediate || recovered ? c.now : c.now + (promising ? 240000 : run.matched ? 60000 : 90000);
     }
     s.cooldowns.push({ center: run.center, until: c.now + wait,
       paidAt:paidInterruption(result) ? c.now : undefined,
@@ -1170,6 +1185,15 @@ export function fieldStudy(c) {
     const hp = c.stats.vitals[1];
     const exposed=run.short && run.challenge && run.target>=.8*run.level;
     if (m.withdrawing || hp.current < hp.max * (exposed ? .8 : run.short ? .75 : .45)) return finish("withdrawal");
+    // A missing enchantment snapshot is not proof of recovery. End
+    // the detour on a clean live sheet and let productiveGroup keep
+    // a paying field. Do not interrupt a fight, contract or break.
+    if (run.recovering && !c.health?.vitae && !m.assignment && !m.pending && !m.fatigue &&
+        !c.bot?.combat?.locked && c.bot?.combat?.underAttack?.()===false &&
+        c.bot.host?.TryGetPortalTraveller?.()?.vitae===false) {
+      checkAfter=0;
+      return finish("recovered");
+    }
     if (run.viaTown && Array.isArray(live) && live.some(p=>p.kind==="creature" && outside(p) &&
         c.research.seasonal?.[p.wcid] && c.research.creatureLevels?.[p.wcid]>c.stats.level+3 &&
         gap(xy(p),xy(pose))<=96)) return finish("reassess");

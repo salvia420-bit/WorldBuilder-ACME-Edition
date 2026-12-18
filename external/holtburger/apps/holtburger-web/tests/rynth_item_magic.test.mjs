@@ -488,6 +488,28 @@ test("weapon aura selection needs mana, components, a live registry and a usable
   assert.equal(choose(),undefined);
 });
 
+test("a lower spell can preserve two travel casts until the link is confirmed",()=>{
+  const {c,m,row,items,sheet,host}=ready();
+  host.TryGetKnownSpells=()=>[35,1612,1613,1635,2644];
+  row.current=row.base=135;
+  const copper={wcid:686,stackSize:2};
+  items.push(copper);
+  const tapers=items.find(i=>i.wcid===20631);
+  const pick=()=>{sheet();return missingAura(c,items,[])?.id;};
+  tapers.stackSize=9;
+  assert.equal(pick(),1612);
+  copper.stackSize++;
+  assert.equal(pick(),1613);
+  tapers.stackSize--;
+  assert.equal(pick(),1612);
+  tapers.stackSize--;
+  assert.equal(pick(),35);
+  m.magicLink={at:c.now};
+  assert.equal(pick(),1613);
+  copper.stackSize=1;
+  assert.equal(pick(),1612);
+});
+
 function traditional() {
   const f=ready(),{c,room,host,sheet,items}=f;
   const read=name=>JSON.parse(readFileSync(new URL("../data/"+name+".json",import.meta.url)));
@@ -684,6 +706,9 @@ test("an established melee caster can reach the appropriate scrivener for upgrad
   assert.equal(trip().plan.focusSeller,key);
   assert.equal(trip().plan.scroll,2903);
   assert.equal(trip().plan.price,1000);
+  journeyman.x+=300;
+  assert.equal(trip().plan.scroll,2782,"the preferred scroll is too far from the town gate");
+  journeyman.x-=300;
   assert.ok(magicNeeds(c,items,room).wanted.some(r=>r.wcid===686 && r.amount===4));
   row.current=row.base=185;
   host.TryGetKnownSpells=()=>[35,1599,1587,49,1635,2644,48];

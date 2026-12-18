@@ -783,7 +783,12 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
         staminaFraction(stats)>=.65 && pack?.kitUses>=6 && pack.burdenPercent<=100 &&
         (bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0)) || !clearForRecall(c,pose,live)) return;
   const sellers=selling ? pawnBuyers(c,items) : focusSellers(c,items);
-  if (!sellers.length || sellers.some(s=>distance(pose,s.p)<=540)) return;
+  if (!sellers.length) return;
+  // Compare spell tiers only after checking portal access. A closed
+  // town must not hide a useful second seller. Walk locally on ties.
+  let priority=Infinity;
+  for (const s of sellers) if (distance(pose,s.p)<=540) priority=Math.min(priority,s.priority ?? 0);
+  if (!priority) return;
   const gates=network.gates.filter(p=>admits(p,"approach"));
   const local=nearest(pose,gates);
   if (!local) return;
@@ -801,11 +806,14 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
   for (const town of network.towns) {
     if (!admits(town.gate,"hub") || history.townUntil?.[town.gate.wcid]>now ||
         distance(pose,town.landing)<1200) continue;
-    for (const {key,p,price,scroll,offers,retry} of sellers) {
+    for (const {key,p,price,scroll,offers,retry,priority:rank=0} of sellers) {
+      if (rank>priority || rank===priority && !best) continue;
       const metres=distance(town.landing,p);
       if (!(metres<=(selling ? 320:240)) || crossesHazard(xy(town.landing),xy(p),
           approachHazards(c,town.grounds || [],[],town.landing))) continue;
-      if (!best || metres<best.plan.metres) best={lb:network.lb,gate,town,home:recall ? {...home}:undefined,
+      if (rank===priority && metres>=best.plan.metres) continue;
+      priority=rank;
+      best={lb:network.lb,gate,town,home:recall ? {...home}:undefined,
         plan:{viaTown:town.name,metres,reserveUses:6,...(selling ? {pawn:key,offers,...(retry && {retry})}
           : {focusSeller:key,price,...(scroll && {scroll})})}};
     }
@@ -1491,7 +1499,17 @@ export function dungeonStudy(c,field) {
 
   function consider(pose, items, live) {
     const supplyOnly=state.after>c.now;
-    if (run || (field?.active && !field.canUpgrade) || state.recovery || c.now < check || c.needsGrounds?.(pose) ||
+    // A weakly supported peer destination used to take exclusive
+    // control for up to ten minutes, even as a proven dungeon came
+    // off cooldown. Compare only a faster personal earning route.
+    const walk=m.prospects?.open;
+    const committed=field?.active && !field.canUpgrade;
+    const compare=committed && walk?.challenge && !walk.short && !walk.trial && !walk.contract &&
+      !walk.recovering && !walk.localWins && !walk.corroborated && walk.arrived==null &&
+      walk.remaining>=1000 && c.now-walk.start>=90000 && c.routes?.hunts &&
+      !(m.prospects.recent || []).some(p=>p.at>=walk.start && p.at<=c.now &&
+        p.gain>0 && nearLevel(c.stats.level,c.research.creatureLevels?.[p.wcid]));
+    if (run || committed && !compare || state.recovery || c.now < check || c.needsGrounds?.(pose) ||
         field && !field.active && c.research.trade && m.shopAfter>c.now && m.shopAfter<=c.now+3000 ||
         supplyOnly && (!field || field.active || !(state.fieldSince<=c.now-120000 &&
           (c.pack()?.kitUses<=4 || c.research.trade && m.meleeBuild && c.pack()?.kitUses>=6))) ||
@@ -1502,6 +1520,15 @@ export function dungeonStudy(c,field) {
         c.now - (m.metrics.exitMs || 0) < 120000) return;
     check = c.now + 15000;
     const { options:eligible, transfer:route, ...assessment } = assessSites(c,pose,items,false,false,live,supplyOnly);
+    if (compare) {
+      const plan=route?.plan;
+      if (!plan?.paid || !plan.dungeon || !(plan.target>=.8*c.stats.level) ||
+          !(plan.paid.tripRate>=1.25*plan.paid.fieldRate) || !clearForRecall(c,pose,live)) return;
+      const approach=distance(route.home || pose,route.gate);
+      // Use the same network estimate as route selection, plus the
+      // time for a full ordinary recall when the gate is near home.
+      if (!((approach+plan.metres)*200+85000+(route.home ? 20000 : 0)<walk.remaining*200)) return;
+    }
     const shop=field && !field.active && !route && !assessment.delivery && !eligible[0]?.trophy &&
       scrollRest(c,pose,items,live,admission(c),c.pack());
     if (supplyOnly && !route && !shop) return;
@@ -1521,7 +1548,7 @@ export function dungeonStudy(c,field) {
     const options = field?.active || field && assessment.localPeer ?
       eligible.filter(p=>p.nearShare>=.5) : eligible;
     let transfer = field?.active && !route?.plan.trophy && !(route?.plan.target>=.8*c.stats.level) ? undefined : route;
-    if (field && transfer?.alternatives && !transfer.plan.trial && !transfer.plan.recovering &&
+    if (field && !compare && transfer?.alternatives && !transfer.plan.trial && !transfer.plan.recovering &&
         transfer.plan.target>=.8*c.stats.level) {
       const choices=[transfer,...transfer.alternatives].map(t=>{
         const p=t.plan;

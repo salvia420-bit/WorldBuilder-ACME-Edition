@@ -34,7 +34,7 @@ export function focusSellers(c,items) {
     if (m.cooldown[key]>now || site?.blocked) continue;
     if (s.focus) {
       const offer=scrivenerScroll(c,p,key,needs);
-      if (offer) out.push({p,key,...offer});
+      if (offer) out.push({p,key,...offer,priority:needs.wanted.findIndex(r=>r.wcid===offer.scroll)});
       continue;
     }
     if (site?.blocked!==0 ||
@@ -42,11 +42,7 @@ export function focusSellers(c,items) {
     const price=q.lines?.find(i=>i.wcid===foci)?.price;
     if (price>0 && price<=25000 && coins-price>=100) out.push({p,key,price});
   }
-  // Never make a special trip for a weaker scroll while the preferred
-  // seller is accessible. All candidates still need a live quote.
-  if (!s.focus || !out.length) return out;
-  const first=needs.wanted.find(r=>out.some(o=>o.scroll===r.wcid));
-  return out.filter(o=>o.scroll===first.wcid);
+  return out;
 }
 
 // Field sold twenty gems, missed two doors and left with dozens of

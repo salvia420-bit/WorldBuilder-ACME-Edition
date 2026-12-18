@@ -1443,6 +1443,48 @@ test("a long interrupted lower-tier walk requires stronger evidence for the next
   }
 });
 
+test("one distant lower placement needs corroboration before a multi-minute walk",()=>{
+  const {c,m,target}=rangeFixture();
+  c.stats.level=27;
+  c.pack=()=>({kits:2,kitUses:20});
+  c.health={pressure:.1,deficit:0};
+  const marker={...target,objCellId:target.objCellId+0x6000000,wcid:1619,level:20,via:"placed"};
+  c.research={creatureLevels:{8:8,1619:20},regional:[marker]};
+  m.yields={1619:{n:4,sum:14560}};
+  const pick=()=>challengePlan(c,pose,{level:27,low:true,mean:8,typical:1040});
+  assert.equal(pick(),undefined);
+  c.research.regional.push({...marker,x:marker.x+1});
+  assert.ok(pick().metres>1200);
+});
+
+test("a local recovery walk ends on verified vitae clearance without interrupting a fight",()=>{
+  const {c,m,s,study,options,events,target}=rangeFixture();
+  c.stats.level=34;
+  c.pack=()=>({kits:2,kitUses:20,burdenPercent:90});
+  c.health={pressure:.2,deficit:0,vitae:{multiplier:.98}};
+  c.research={creatureLevels:{8:8,44:30},grounds:[{...target,wcid:44,samples:3}]};
+  m.yields={44:{n:6,sum:30000}};
+  let state;
+  c.bot={combat:{locked:false,underAttack:()=>false},host:{TryGetPortalTraveller:()=>state}};
+  study.steer(options,pose);
+  assert.equal(s.open.recovering,true);
+  delete c.health.vitae;
+  study.observe(pose,[]);
+  assert.equal(study.active,true,"unknown enchantments");
+  state={vitae:true};
+  study.observe(pose,[]);
+  assert.equal(study.active,true);
+  state.vitae=false;
+  c.bot.combat.locked=true;
+  study.observe(pose,[]);
+  assert.equal(study.active,true);
+  c.bot.combat.locked=false;
+  study.observe(pose,[]);
+  assert.equal(events.at(-1).reason,"recovered");
+  assert.equal(study.active,false);
+  assert.equal(s.challengeAfter,c.now);
+});
+
 test("a new ACC peer group en route can replace an intermediate destination before arrival",()=>{
   const {c,m,study,s,options,events}=rangeFixture();
   c.stats.level=29;

@@ -7,7 +7,7 @@ import { distance } from "./trail.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { supplyBusy } from "./provision.js";
 import { scarabs,taperCount } from "./item_magic.js";
-import { formulaStocked, lifeRecovery, revitalize } from "./life_magic.js";
+import { activeLink, formulaStocked, lifeRecovery, revitalize } from "./life_magic.js";
 import { linkCandidate,linkedRecall,portalCandidate,portalRecall } from "./recall_magic.js";
 
 const melee=0x100000, shield=0x200000, caster=0x1000000;
@@ -18,9 +18,21 @@ const supplied=(sheet,items,p)=>sheet?.focus ?
   sheet.tapers>=taperCount[p.tier] && stocked(items,scarabs[p.tier]) :
   p.tier===1 && formulaStocked(items,p.formula);
 
-function castable(sheet,items,aura,entry) {
-  return entry?.spells.filter(p=>aura.book.includes(p.id) && p.tier<=sheet.tier &&
-    p.mana>0 && sheet.mana>=p.mana && supplied(sheet,items,p)).at(-1);
+function castable(c,items,aura,entry) {
+  const sheet=c.magic;
+  const spells=entry?.spells.filter(p=>aura.book.includes(p.id) && p.tier<=sheet.tier &&
+    p.mana>0 && sheet.mana>=p.mana && supplied(sheet,items,p));
+  if (!spells?.length) return;
+  // Preserve enough for the link and return while a lower aura can
+  // do the job. Never give up the only available defensive buff.
+  if (sheet.focus && sheet.tier>=3 && (sheet.tie && sheet.recall ||
+      sheet.primaryTie && sheet.primaryRecall || sheet.secondaryTie && sheet.secondaryRecall)) {
+    const reserve=activeLink(c) ? 1 : 2;
+    if (sheet.copper>=reserve && sheet.tapers>=3*reserve)
+      return spells.filter(p=>sheet.tapers>=taperCount[p.tier]+3*reserve &&
+        (p.tier!==3 || sheet.copper>reserve)).at(-1) || spells.at(-1);
+  }
+  return spells.at(-1);
 }
 
 // The skill ceiling, a known spell, a supplied cast and a current
@@ -30,7 +42,7 @@ export function weaponReadiness(c,items) {
   const s=c.magic;
   if (!s) return;
   const registry=c.bot.host.TryGetSelfEnchantments?.();
-  const ready=s.auras.filter(a=>s.caster && castable(s,items,a,
+  const ready=s.auras.filter(a=>s.caster && castable(c,items,a,
     c.research.itemMagic.auras.find(e=>e.category===a.category)));
   return {tier:s.tier, conversion:c.life?.conversion?.training, focus:s.focus, tapers:s.tapers, lead:s.lead,
     iron:s.iron,copper:s.copper,learned:s.auras.filter(a=>a.book.length).length, withinSkill:s.auras.filter(a=>a.spell).length,
@@ -45,7 +57,7 @@ export function missingAura(c,items,registry) {
   for (const aura of sheet.auras) {
     const entry=c.research.itemMagic.auras.find(a=>a.category===aura.category);
     if (!entry || c.memory.cooldown["aura:"+entry.category]>c.now) continue;
-    const spell=castable(sheet,items,aura,entry);
+    const spell=castable(c,items,aura,entry);
     if (!spell) continue;
     if (registry.some(e=>e.family===entry.category && e.remainingS>120 &&
         (entry.spells.find(p=>p.id===e.spellId)?.tier ?? Infinity)>=spell.tier)) continue;

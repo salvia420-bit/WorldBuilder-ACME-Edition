@@ -123,7 +123,7 @@ const implement=i=>i.guid>0 && i.itemType===32768 && (i.equipMask===caster ||
 const scrollItem=items=>items.find(i=>matches(i,scroll) && i.guid && i.stackSize===1);
 const liveGuide=g=>g?.skill===life && g.cost===12 && g.conversion?.skill===conversion &&
   g.conversion.cost===6 && g.spells?.[0]?.id===1177 && g.refs?.length;
-const activeLink=c=>!!(c.memory.magicLink && c.magic?.recall ||
+export const activeLink=c=>!!(c.memory.magicLink && c.magic?.recall ||
   c.memory.portalLinks?.primary && c.magic?.primaryRecall ||
   c.memory.portalLinks?.secondary && c.magic?.secondaryRecall);
 const established=c=>Number.isFinite(c.memory.auraAt) && c.memory.auraAt>=0 && c.memory.auraAt<=c.now;

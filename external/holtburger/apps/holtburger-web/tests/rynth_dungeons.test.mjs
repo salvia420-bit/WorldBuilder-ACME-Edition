@@ -2301,6 +2301,26 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
   }
   // Six out of six peers can still be a very poor current hunt.
   // With no fights left in the sample the same safe route remains valid.
+  for (const mode of ["cheaper","near","contact","trial","wins","weak","late","slower","unknown"]) {
+    const {c,m,events,other}=make(true);
+    const field={active:true,canUpgrade:false,finish(reason){this.active=false;this.reason=reason;}};
+    const study=dungeonStudy(c,field);
+    const paid={safe:mode!=="weak",via:"East",xp:40000,ms:507810,near:8,end:c.now-540000,attempts:1};
+    c.routes={at:c.now,hunts:{[other.lb]:paid}};
+    m.dungeons.sites[other.lb]={entries:1,encounters:{near:8,known:8},recallLoss:0};
+    m.dungeons.fieldSince=c.now-300000;
+    c.bot.combat.underAttack=()=>false;
+    c.pack=()=>({kits:1,kitUses:10,burdenPercent:95});
+    m.prospects.recent=[];
+    m.prospects.open={start:c.now-(mode==="late"?89000:120000),challenge:true,target:20,
+      remaining:mode==="near"?450:1800,trial:mode==="trial",localWins:mode==="wins"};
+    if (mode==="contact") evidence(m.prospects,"combat-yield",{wcid:44,gain:2000,pose,at:c.now-60000});
+    if (mode==="slower") evidence(m.prospects,"combat-yield",{wcid:5,gain:20500,pose,at:c.now-60000});
+    study.consider(pose,[],mode==="unknown"?undefined:[]);
+    const trip=events.find(e=>e.type==="field-transit-plan");
+    assert.equal(trip?.dungeon,mode==="cheaper"?other.lb:undefined,mode);
+    assert.equal(field.reason,mode==="cheaper"?"upgrade":undefined,mode);
+  }
   for (const mode of ["paid","fresh","fast","busy","nearby","group","uncertain","stale","blocked",
       "injury","changed","death","fewer","burden","door","rest"]) {
     const {c,m,d,events,other,source}=make(true);
