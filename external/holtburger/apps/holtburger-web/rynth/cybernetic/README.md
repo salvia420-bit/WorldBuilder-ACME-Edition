@@ -163,7 +163,7 @@ cannot be distinguished by the hashes alone.
 
 Recompile `world.sqlite` with the command above after upgrading an older
 installation. The compiler now includes dungeon, attribute and mechanic
-claims. The tested ACC release yields 268 candidate sites and 22 identifiable
+claims. The tested ACC release yields 271 candidate sites and 22 identifiable
 Facility Hub links. These counts describe the index. Only a subset has a
 nearby entrance, suitable population, usable transport and level access for
 any particular character. An older atlas without these claims cannot run
@@ -176,6 +176,9 @@ is needed. `guide.mjs` matches unique dungeon names to ACC entrances and
 populations by landblock. It separates floor counts from level limits and
 discards ambiguous names, unparsed restrictions and unresolved creature
 levels. A higher documented alternate level can raise the safety check.
+The three Black Spawn Dens have distinct ACE portal destinations. The
+index checks each entrance against the corresponding ACC landblock.
+Their mixed populations keep them out of the melee Tusker trials.
 An explicit `alternate_access` claim can link a uniquely named Hub exit
 to a building containing a distinct cellar portal. The same estate name
 and level band must agree across the access claims. The portal remains
@@ -184,6 +187,27 @@ The controller can use an observed Facility Hub Portal Gem from the pack.
 The gem WCID comes from the tested client inventory. ACC supplies the
 destination and usage claims. A known portal restriction observed in the
 same world can narrow admission before a second character travels.
+
+At level 30 or above, a healthy, equipped Heavy Weapons specialist
+with two verified wins against level 50 or higher can compare a
+level 60 Tusker hunt with recent field combat XP per minute. The
+first estimate allows one minute to fight and two for travel. A
+repeat uses measured combat XP and elapsed time through landing.
+The controller checks both gates, a known exit, pack space, kits,
+elixirs, Mana Conversion, four active auras and an appraised fire or
+piercing weapon. A temporary weapon swap uses ordinary equipment
+transactions and restores the previous hand after the trip.
+
+An initial visit aims for one kill. A supplied specialist with at
+least 220 Melee Defense and 235 Heavy Weapons can finish a group of
+up to three level 60 residents if reserves hold. A fourth contact,
+depleted supplies, a stalled fight or a rapid loss can end the visit.
+The session can offer a verified +65 stamina elixir at half stamina
+during a step up. Rynth retains control of health priority and item
+cooldowns. A level 80 trial requires two quick wins on one successful
+level 60 trip, a matching damage type, stronger skills and enough HP
+and stamina. Check `hunt-weapon`, `dungeon-group` and the `test` field
+on `dungeon-result` for the actual attempt and return.
 
 At a free decision point, `dungeons.js` checks entrances within 1,100 m and
 shortcuts reachable with the current inventory. It scores population
@@ -1108,8 +1132,16 @@ and the broadcast. Omit `--dashboard` for full-frame gameplay.
 The counters use the last 25 minutes of this character's played time.
 Fights count combat XP awards. The near-level percentage uses only awards
 with a verified creature level, between 80% and 120% of the player's
-level at the time. Unmatched awards appear separately. Vital traces and
-the travel trail span three minutes. The trail resets on transfers. The
+level at the time. The panel also shows the count and XP of kills above
+120% of player level. Unmatched awards appear separately. Hourly pace
+projects total XP over the displayed active interval, including rewards.
+Verified kill XP and contract payments stay separate in the journal.
+If a corpse replaces a target before its zero-health reading arrives,
+a single private kill message can corroborate a fresh close-range lock
+when the full name, landblock and independently known XP amount agree.
+The controller discards the message at the next sheet sample.
+Vital traces and the travel trail span three minutes. The trail resets
+on transfers. The
 panels show in-game coordinates and pack counts. They exclude chat,
 account information, other pilots and operator settings.
 
