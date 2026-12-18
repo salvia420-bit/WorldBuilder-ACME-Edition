@@ -95,7 +95,7 @@ footer{padding:8px 0 36px;color:var(--hint);font-size:12px}
 </style>
 <header>
 <div class="badge"><svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="14" stroke="currentColor" fill="none"/><path d="M18 0v7M18 29v7M0 18h7M29 18h7" stroke="currentColor"/><path d="M11 26 15 14 26 9 21 21Z" fill="currentColor"/><circle cx="18" cy="18" r="2" fill="#122526"/></svg><strong>Holtburger</strong> / ROUTE REVIEW</div>
-<nav class="nav"><a href="#activity">Time</a><a href="#geography">Map</a><a href="#movements">Trips</a><a href="#choices">Decisions</a><a href="#advice">Jev</a></nav>
+<nav class="nav"><a href="#activity">Time</a><a href="#coverage">Scouting</a><a href="#geography">Map</a><a href="#movements">Trips</a><a href="#choices">Decisions</a><a href="#advice">Jev</a></nav>
 </header>
 <main>
 <div class="hero">
@@ -109,6 +109,14 @@ footer{padding:8px 0 36px;color:var(--hint);font-size:12px}
 <div class="bar"><p id="hint">Select a column to inspect that window. The strips below the lines show active coverage.</p><button id="reset" class="slim">All windows</button></div>
 <div id="pilotTable"></div>
 <details><summary>Build changes and observation coverage</summary><div id="changes"></div></details>
+</section>
+<section id="coverage">
+<div class="bar"><h2>How much ground did scouts retrace?</h2><label>Outdoor activity<select id="walk"><option value="scout">Open exploration</option><option value="journey">Directed journeys</option></select></label></div>
+<p id="walkTotal"></p>
+<div class="key" style="margin:16px 0 6px"><span><i class="dot" style="background:var(--acc)"></i>New ground</span><span><i class="dot" style="background:var(--amber)"></i>Quick return · 12–30 s</span><span><i class="dot" style="background:var(--bad)"></i>Repeat · 30 s–10 min</span></div>
+<div id="trail"></div>
+<p>Each segment compares the walk with positions sampled about every five seconds in the same window. A return passes within 18 m of an earlier position. A quick return also requires leaving by at least 24 m. Longer repeats count first. New ground means no recent match in the sample.</p>
+<p>Measurement starts after 30 seconds of outdoor history and resets on arrival, death or disconnect. Only measured movement on scout steps counts. Retreats and dungeon approaches are excluded.</p>
 </section>
 <section id="geography">
 <div class="bar"><div><h2>Where fights pay off</h2><p id="mapNote"></p></div>
@@ -185,6 +193,25 @@ function rect(x,y,w,h,c,attrs=""){
  return '<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" fill="'+c+'" '+attrs+'/>';
 }
 const tip=s=>' data-tip="'+esc(s)+'"';
+function trailChart(){
+ const kind=$("walk").value;
+ function measure(rows){
+  const metres=sum(rows,kind+"M"),quick=sum(rows,kind+"TurnM"),repeat=sum(rows,kind+"RepeatM");
+  return {metres,quick,repeat,back:quick+repeat};
+ }
+ const rows=selected().map(n=>({n,...measure(active().map(w=>w.campaigns[n]))}));
+ const r=measure(active().flatMap(w=>selected().map(n=>w.campaigns[n])));
+ $("walkTotal").textContent=r.metres?
+  num(r.back)+" of "+num(r.metres)+" measured metres covered familiar ground ("+pct(r.back,r.metres)+").":
+  "No walking samples with enough earlier outdoor history in this selection.";
+ const body=rows.map(({n,metres,quick,repeat,back})=>{
+  const mix=metres?'<div style="display:flex;min-width:142px;height:10px;border-radius:4px;overflow:hidden">'+
+    [[Math.max(0,metres-back),"--acc"],[quick,"--amber"],[repeat,"--bad"]].map(([v,c])=>
+     '<i style="flex:'+v+';background:var('+c+')"></i>').join("")+'</div>':"—";
+  return tr([tag(n),mix,num(metres),num(quick),num(repeat),pct(back,metres)]);
+ });
+ put("trail",table(["Pilot","Measured path","Total m","Quick m","Repeat m","Combined share"],body));
+}
 function lineChart(){
  const ids=selected(),names=ids.length>1?[...ids,"all"]:ids;
  put("keys",names.map(n=>"<span>"+tag(n)+"</span>").join("")+'<span>┆ Build change</span>');
@@ -455,7 +482,7 @@ function jev(){
   '<p>Scorable reviews have at least one paired label in a disjoint horizon per pilot. Uncertain routes use their own disjoint subset and cannot be added to all live reviews. The local forecast is binary. '+num(j.replay)+' replays and '+num(j.delayed)+' delayed replies are excluded. The budget covers all shared requests initiated through cutoff, using current ledger settlement.</p>');
 }
 function render(){
- totals();lineChart();drawMap();flowChart();
+ totals();lineChart();trailChart();drawMap();flowChart();
  const gaps=projected().filter(p=>!p.covered);
  $("hint").textContent=gaps.length?gaps.length+" pilot intervals have incomplete route coverage. The monitor supplies the comparison rates.":
  "Select a column to inspect that window. Coverage strips show active time. Every receipt and active interval reconciles to the monitor within rounding.";
@@ -470,6 +497,7 @@ $("foot").textContent="Local journal snapshot · "+new Date(D.end).toISOString()
 for(const id of ["pilot","period"])$(id).onchange=()=>{zoom=null;render();};
 for(const id of ["layer","band","sort"])$(id).onchange=()=>{zoom=null;drawMap();};
 $("edgeFilter").onchange=routes;
+$("walk").onchange=trailChart;
 $("reset").onclick=()=>{$("period").value="-1";zoom=null;render();};
 $("zoom").onclick=()=>{zoom=null;drawMap();};
 $("time").onclick=e=>{if(e.target.dataset.w!=null){$("period").value=e.target.dataset.w;zoom=null;render();}};

@@ -257,6 +257,13 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual((movement["scoutM"],movement["scoutRepeatM"]),(20,20))
         self.assertEqual((movement["journeyM"],movement["journeyRepeatM"]),(10,10))
         self.assertIsNone(movement["returnPercent"])
+        # The same 18-second turn is a return only if the pilot left
+        # that patch. The ten-minute column wins overlapping evidence.
+        for start,turn,quick,long in [(150,70,20,0),(150,32,0,0),(20,70,0,20)]:
+            rows=[sample(0,start),sample(20000,20),sample(27000,turn),sample(33000,30),
+                  leg(33500),sample(38000,10)]
+            met=review.summarize(prior,rows,38000)["movement"]
+            self.assertEqual((met["scoutM"],met["scoutTurnM"],met["scoutRepeatM"]),(20,quick,long))
 
     def test_indoor_rescues_are_distinct_from_dungeon_entries_and_attempts(self):
         prior = {key: ("", {}) for key in ("sample", "activity session", "xp", "run", "controller-build")}

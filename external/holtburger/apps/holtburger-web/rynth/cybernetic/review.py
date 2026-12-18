@@ -89,6 +89,10 @@ def encounter_quality(pairs, awards):
             "levels":dict(sorted(Counter(c for _,c in pairs).items()))}
 
 
+SCOUT_METRES = tuple(kind + suffix for kind in ("scout", "journey")
+                     for suffix in ("M", "RepeatM", "TurnM"))
+
+
 def summarize(prior, rows, end, levels=None):
     pairs = []
     magic = {}
@@ -189,6 +193,10 @@ def summarize(prior, rows, end, levels=None):
                             and prev.get("hp",0)>0 and e.get("hp",0)>0 and 1<=dist(a,b)<=96):
                         past=[p for t,p in track if 30000<=at-t<=600000]
                         if past:
+                            # A quick return must actually leave the area.
+                            # A slow walk or pause doesn't count. Attribute
+                            # each metre to the longer history first.
+                            recent=[(at-t,p) for t,p in track if 0<=at-t<30000]
                             length=dist(a,b)
                             steps=1+int(length//10)
                             for i in range(steps):
@@ -197,6 +205,10 @@ def summarize(prior, rows, end, levels=None):
                                 scouting[scout[1]+"M"]+=length/steps
                                 if any(dist(xy,p)<=18 for p in past):
                                     scouting[scout[1]+"RepeatM"]+=length/steps
+                                elif any(age>=12000 and dist(xy,p)<=18 and
+                                         any(dt<age and dist(xy,q)>=24 for dt,q in recent)
+                                         for age,p in recent):
+                                    scouting[scout[1]+"TurnM"]+=length/steps
             point = waypoint(e)
             if point and (e.get("hp") or 0) > 0:
                 # Separate a collision or stale view from a return trip.
@@ -800,7 +812,7 @@ def summarize(prior, rows, end, levels=None):
         "events": dict(counts),
         "outcomes": dict(outcomes),
         "movement": {"walkedM": round(motion), "zones48m": len(zones),
-                     **{k:round(scouting[k],1) for k in ("scoutM","scoutRepeatM","journeyM","journeyRepeatM")},
+                     **{k:round(scouting[k],1) for k in SCOUT_METRES},
                      "longestHoldSec": round(longest_hold / 1000, 1),
                      "returnPercent": (round(100 * counts["pathReturns"] / counts["pathChecks"], 1)
                                        if counts["pathChecks"] else None),
@@ -866,7 +878,7 @@ def encounter_windows(home, names, stops, minutes=25):
                  "aurasActive","conversionLearned","portalTies","portalRecalls","lifestoneSpellRecalls",
                  "bottlesBought","bottlesUsed","staminaFoodUsed","reportedStamina","rationsMade",
                  "staminaIncidents","revitalized","zeroHeals","sell",
-                 "pursuitRetreats","crowdedNearby","crowdedRoute","crowdedUnknown",
+                 "pursuitRetreats","crowdedNearby","crowdedRoute","crowdedUnknown","avoidedPath",
                  "doorStateDisagreements","saleProceeds","distinctBuyers",
                  "brokerUpdates","brokerTiersPaid","brokerXp","brokerFinished",
                  "handyKitsBought","elixirsBought","tapersBought","leadBought","fociBought","tierOneAurasLearned",
@@ -879,7 +891,7 @@ def encounter_windows(home, names, stops, minutes=25):
             runs[name] = {**report["encounters"], "level":report["level"], "playedSec":seconds,
                           "unplayedSec":round(max(0,interval/1000-seconds),1),
                           **{k:report["pack"].get(k) for k in ("burdenPercent","kits","kitUses","pyreals","free")},
-                          **{k:report["movement"][k] for k in ("scoutM","scoutRepeatM","journeyM","journeyRepeatM")},
+                          **{k:report["movement"][k] for k in SCOUT_METRES},
                           "magic":report["magic"],
                           "broker":report["broker"],
                           **{k+"Sec":report["seconds"].get(k,0) for k in
@@ -890,7 +902,7 @@ def encounter_windows(home, names, stops, minutes=25):
                  ("matched","unmatched","near","below60","above120",*metrics)}
         total["nearPercent"] = round(100*total["near"]/total["matched"],1) if total["matched"] else None
         for key in ("playedSec","unplayedSec","burdenObservedSec","overCapacitySec","staminaObservedSec","exhaustedSec",
-                    "scoutM","scoutRepeatM","journeyM","journeyRepeatM"):
+                    *SCOUT_METRES):
             total[key] = round(sum(r[key] for r in runs.values()),1)
         for r in [*runs.values(),total]:
             for kind in ("scout","journey"):
