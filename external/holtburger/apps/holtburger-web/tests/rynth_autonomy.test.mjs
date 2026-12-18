@@ -1172,6 +1172,28 @@ test("a journey prefers the unsearched side of a fork without walking away from 
   }
 });
 
+test("a setback on a peer journey justifies a small detour around the previous approach",()=>{
+  for (const mode of ["loop","progress","brief","trial","contract","only","stale","loss"]) {
+    const {c,m,study,s}=rangeFixture();
+    c.stats.level=25;
+    c.research={creatureLevels:{8:8,44:20},regional:[]};
+    c.pack=()=>({kits:1,kitUses:6});
+    const step={...pose,kind:"scout",distance:48};
+    const direct={...step,x:pose.x+48}, around={...step,x:pose.x+34,y:pose.y+34}, back={...step,x:pose.x-48};
+    const track=dx=>({at:m.elapsed-(mode==="stale"?605000:40000),xy:[worldX(pose.objCellId,pose.x)+dx,worldY(pose.objCellId,pose.y)]});
+    m.roaming={recent:[track(24),track(48)]};
+    assert.equal(study.steer([direct,around],pose)[0].x,direct.x);
+    if (mode!=="progress") s.open.best-=36;
+    if (mode==="trial") s.open.trial=true;
+    if (mode==="contract") s.open.contract=true;
+    if (mode==="loss") evidence(s,"death",{at:m.elapsed-40000,pose:{...pose,x:pose.x+48,y:pose.y+80}});
+    m.elapsed+=mode==="brief"?12000:18000;
+    const pick=study.steer(mode==="only"?[direct,back]:[direct,around,back],pose)[0];
+    assert.equal(pick.x,mode==="loop"?around.x:direct.x,mode);
+    assert.equal(pick.journey,s.open.key);
+  }
+});
+
 test("a promising distant field can be approached around a recent personal loss", () => {
   for (const age of [600000,1800000]) {
     const {c,m,study,s}=rangeFixture();

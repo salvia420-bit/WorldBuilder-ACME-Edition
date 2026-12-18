@@ -1592,6 +1592,11 @@ export function fieldStudy(c) {
     const low=run.challenge ? weakContacts(c,pose,live,run.arrived==null) : [];
     if (!path.length || gap(path.at(-1),here) >= 18) path.push(here);
     if (path.length > 10) path.shift();
+    // When a detour has taken us back beyond the best approach, a
+    // direct return can repeat the same turn. Spend at most 24 m of
+    // progress on fresh ground until the next successful advance.
+    const setback=run.challenge && !run.recovering && run.target>=.8*run.level &&
+      run.remaining>=run.best+12 && c.now-run.moved>=15000;
     function cost(g) {
       const point = xy(g);
       const clearance = Math.min(36, ...path.map(start => gap(point,start)));
@@ -1608,7 +1613,7 @@ export function fieldStudy(c) {
       // spread out instead of circling the same empty centre.
       const overlap=run.contract || run.trial ? 0 : trailOverlap(m.roaming?.recent,c.now,here,point);
       const base=gap(point,run.center) + 2.5 * (36 - clearance) + danger +
-        overlap*(run.arrived==null ? .16 : .85);
+        (run.arrived!=null ? overlap*.85 : setback ? Math.min(24,overlap*.4) : overlap*.16);
       return {g,base,extra:exposure(here,point,low)};
     }
     const ranked=scouts.map(cost).sort((a,b)=>a.base-b.base);
