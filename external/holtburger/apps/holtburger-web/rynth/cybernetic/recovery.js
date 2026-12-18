@@ -650,8 +650,9 @@ function overmatchedPair(c,pose,live) {
 // A level-50 wasp caught a level-25 runner at the end of an escape
 // leg. A new combat lock stopped the next step at full HP. Preserve
 // movement across headings while a much stronger attacker is close.
-function pursuit(c,pose,live,continuingLevel,moving=false) {
+function pursuit(c,pose,live,escape,moving=false) {
   const {memory:m,bot,stats,goal}=c,levels=c.research?.creatureLevels;
+  const continuingLevel=escape?.pursuer;
   const attacked=bot.combat.underAttack?.()===true;
   const hunt=m.prospects?.open;
   // A normal scout can meet the same group after the hunt ends.
@@ -699,7 +700,11 @@ function pursuit(c,pose,live,continuingLevel,moving=false) {
   // A pair of level 50s made Field turn back at the first 48 m
   // boundary as soon as only one remained in range. Keep clearing
   // that tier while attacked, within the existing time and distance.
-  if (trailing?.size>=4) return {level:continuingLevel,count:trailing.size,trailing:true};
+  // Fresh earned an extension against three attackers, then lost it
+  // 675 ms later when they slipped outside melee range. Keep the same
+  // deadline while a full scan still shows the trio and attacks continue.
+  if (trailing?.size>=(escape?.extended?3:4))
+    return {level:continuingLevel,count:trailing.size,trailing:true};
   if (attacked ? (continuingLevel && high>=continuingLevel) || high>=1.5*stats.level || threats.size>=2
       : closing && threats.size>=3) return {level:high,count:threats.size,threat};
 }
@@ -802,7 +807,7 @@ export function fieldWithdrawal(c) {
     // the fight or extend on a stale sighting.
     const moving=active && breakAway?.pursuer && (!c.goal || c.goal.retreat) && !bot.combat.locked &&
       distance(pose,breakAway.pose)>=24;
-    const chase=field && breakAway?.pursuer && pursuit(c,pose,live,breakAway.pursuer,moving);
+    const chase=field && breakAway?.pursuer && pursuit(c,pose,live,breakAway,moving);
     const chased=chase?.level;
     // A kit restored Field to 161/162 while six stronger enemies still
     // pursued him. Give a moving runner two more 48 m legs while a

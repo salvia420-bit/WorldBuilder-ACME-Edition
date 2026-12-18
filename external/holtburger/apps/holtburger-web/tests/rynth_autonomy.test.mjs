@@ -5435,6 +5435,36 @@ test("Field keeps moving through a kit heal while a stronger pack pursues him",(
   }
 });
 
+test("a confirmed chase survives a brief gap after healing while all three threats remain in sight",()=>{
+  for (const mode of ["running","pair","duplicate","quiet","partial","locked","limit","expired"]) {
+    const {c,memory:m,events}=fixture();
+    const hp={current:145,max:145};
+    c.stats={level:29,vitals:{1:hp,3:{current:194,max:209}}};
+    c.bot={host:{nearbyRangeM:48},combat:{kills:0,locked:0,underAttack:()=>true},router:{state:"WALK"}};
+    c.research.creatureLevels={217:50};
+    c.goal={kind:"scout"};
+    const w=fieldWithdrawal(c);
+    const scan=(dx,gaps)=>{
+      const p={...pose,x:pose.x+dx};
+      return w.observe(p,hp,true,false,gaps.map((gap,i)=>({...p,x:p.x-gap,wcid:217,
+        kind:"creature",guid:77+(dx>109 && mode==="duplicate"?i%2:i)})));
+    };
+    assert.ok(scan(0,[3,5,9]));
+    c.goal.retreat=true;
+    m.elapsed+=19300;
+    hp.current=139;
+    assert.ok(scan(109,[2,6,8]));
+    assert.equal(events.at(-1).type,"retreat-extended");
+    m.elapsed+=mode==="expired"?15700:675;
+    if (mode==="quiet") c.bot.combat.underAttack=()=>false;
+    if (mode==="partial") c.bot.host.nearbyRangeM=24;
+    if (mode==="locked") c.bot.combat.locked=77;
+    assert.equal(scan(mode==="limit"?204:115,mode==="pair"?[14,17]:[14,17,29]),mode==="running",mode);
+    assert.equal(w.clearing(),mode==="running",mode);
+    if (mode==="running") assert.equal(scan(120,[]),false);
+  }
+});
+
 test("Ward keeps a running start when a stronger pack drops just outside melee reach",()=>{
   for (const mode of ["moving","first","sparse","nearby","duplicate","gap","town","quiet","hill","locked","outside"]) {
     const {c,memory:m,events}=fixture();
