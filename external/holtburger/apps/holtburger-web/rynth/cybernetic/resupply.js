@@ -115,6 +115,27 @@ export function pawnBuyers(c,items,wall=Date.now()) {
   return out.some(row=>!row.retry) ? out.filter(row=>!row.retry) : out;
 }
 
+// A normal recall halves mana and costs no stamina. A recent personal
+// quote at the bind can end a depleted hunt before the longer rest
+// needed to cross town looking for an unknown buyer.
+function homeElixir(c,from,items,room) {
+  const {memory:m,now,research:r}=c;
+  if (!r.provisionVendors?.length || !needsElixirStop(c,items)) return;
+  const needs=staminaNeeds(c,items,room),id=r.stamina.elixir;
+  if (!needs?.wanted.some(i=>i.wcid===id)) return;
+  let best;
+  for (const p of r.provisionVendors) {
+    if (p.kind!=="vendor" || p.via!=="placed" || !p.wcid) continue;
+    const metres=distance(from,p);
+    if (!(metres<=200) || best && metres>=best.metres) continue;
+    const key="shop:"+p.wcid+":"+tile(p),q=m.staminaStock?.[key],price=q?.prices?.[id];
+    if (m.markets?.[key]?.blocked===0 && q?.at>=0 && q.at<=now && now-q.at<21600000 &&
+        price>0 && price<=needs.coins-needs.reserve && staminaMarket(m,needs,p,key,metres))
+      best={key,metres};
+  }
+  return best?.key;
+}
+
 // Reassess the remaining inventory after each transaction. A successful
 // gem sale need not end the visit while a shopkeeper still buys weapons.
 // Bound unsuccessful approaches so a closed counter cannot starve hunts.
@@ -124,9 +145,12 @@ export function townCounters(c,pose,items,live) {
   if (!(r?.trade && m.meleeBuild && m.quests.earlyExit && !m.assignment && !m.withdrawing &&
       !m.fatigue && !m.pending && !m.burdenHold && !m.dungeons?.open && !m.prospects?.open &&
       !(m.danger?.until>now || m.shopAfter>now || m.exploreUntil>now) && m.recoveringSince==null &&
-      !isEnvCellId(pose.objCellId) && hp.current>=.75*hp.max && staminaFraction(stats)>=.45 &&
+      !isEnvCellId(pose.objCellId) && hp.current>=.75*hp.max && staminaFraction(stats)>=.2 &&
       !bot.combat.locked && bot.combat.underAttack?.()===false && Array.isArray(live) &&
       !live.some(p=>p.kind==="creature" && !(distance(pose,p)>18)))) return;
+  const tired=staminaFraction(stats)<.45;
+  if (tired && !(m.saleVisit?.until>now && m.saleVisit.key &&
+      homeElixir(c,pose,items,bot.host.TryGetPackRoomCached?.())===m.saleVisit.key)) return;
   const sites=Object.values(m.markets || {});
   const failed=sites.filter(s=>s.blocked>0 && s.failedAt<=now && now-s.failedAt<180000).length;
   const places=new Map();
@@ -134,6 +158,7 @@ export function townCounters(c,pose,items,live) {
     if (p.kind!=="vendor" || !p.wcid || !p.name || !(p.guid || p.via==="placed")) continue;
     const metres=distance(pose,p);
     const key="shop:"+p.wcid+":"+tile(p),site=m.markets?.[key];
+    if (tired && key!==m.saleVisit.key) continue;
     const expected=m.saleVisit?.key===key && m.saleVisit.until>now && m.saleVisit.offers>=8;
     if (!(metres<=(expected ? 360:failed>=2 ? 5:270))) continue;
     if (places.has(key) || m.cooldown[key]>now || metres>5 &&
@@ -490,10 +515,10 @@ export function supplyReturn(c,pose,items,live) {
 // Revisit a buyer near a verified recall landing when a loaded hunt
 // has dried up or has exhausted its stamina supplies. Quoted terms
 // qualify the walk. The live counter must still accept each item.
-function homeBuyer(c,items) {
+function homeBuyer(c,items,low) {
   const {memory:m,now,health,research:r,bot:{host}}=c;
   const recent=m.prospects?.recent;
-  if (!r?.trade || !r.townBuyers?.length || !m.meleeBuild || !host.TryGetPackRoom ||
+  if (!r?.trade || !m.meleeBuild || !host.TryGetPackRoom ||
       !host.TryGetBurden || m.prospects?.open || m.dungeons?.open || m.research?.pair ||
       m.saleVisit?.until>now || m.resupply?.until>now || m.roaming?.departing ||
       m.burdenHold || m.injury?.at>now-30000 || health?.vitae ||
@@ -501,6 +526,9 @@ function homeBuyer(c,items) {
   const burden=host.TryGetBurden(), empty=needsElixirStop(c,items);
   const dry=recent?.length && now>=600000 && !recent.some(p=>p.at>now-600000);
   if (!(burden>0 && burden<150 && (empty || burden>=90 && dry))) return;
+  const healer=empty && homeElixir(c,m.returnPoint,items,host.TryGetPackRoomCached?.());
+  if (healer) return healer;
+  if (low || !r.townBuyers?.length) return;
   const room=tradeRoom(host,items,m,r.trade);
   if (!(room?.goods?.length>=6 && room.main.free>=2 && room.freeItemSlots>=2)) return;
   let best;
@@ -557,12 +585,13 @@ export function buyerReturn(c,pose,items,live,prepare=false) {
       m.recallAfter>now || m.cooldown.recall>now || m.saleAfter>now ||
       !pose?.objCellId || isEnvCellId(pose.objCellId) || !home?.objCellId || isEnvCellId(home.objCellId) ||
       !(now>=home.at && now-home.at<7200000 && distance(home,pose)>420 &&
-        stats.level>=10 && hp.current>=.9*hp.max && staminaFraction(stats)>=(prepare ? .2:.55)) ||
+        stats.level>=10 && hp.current>=.9*hp.max && staminaFraction(stats)>=.2) ||
       !bot.host.RecallToLifestone || !(bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0) ||
       bot.combat.locked || !Array.isArray(live) || !prepare && (bot.combat.underAttack?.()!==false ||
         live.some(p=>p.kind==="creature" && !(distance(pose,p)>48)))) return;
-  if (c.kitUses>=6) return homeBuyer(c,items) || homeSpell(c,pose,items);
-  if (prepare || !buyers?.length || count(items,273)>=100 ||
+  const low=!prepare && staminaFraction(stats)<.55;
+  if (c.kitUses>=6) return homeBuyer(c,items,low) || (!low ? homeSpell(c,pose,items) : undefined);
+  if (low || prepare || !buyers?.length || count(items,273)>=100 ||
       !(c.kitUses===0 && !items.some(healingKit) || c.kitUses===1 && lowKit(items,1))) return;
   const room=bot.host.TryGetPackRoomCached?.();
   if (!(room?.main?.free>=1 && room.freeItemSlots>=1) ||

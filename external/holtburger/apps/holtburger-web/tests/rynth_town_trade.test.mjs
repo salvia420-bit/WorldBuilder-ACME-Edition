@@ -341,6 +341,50 @@ test("a dry loaded hunt can recall to a proven buyer without waiting to run out 
   assert.equal(ask(),undefined);
 });
 
+test("a depleted hunter can recall and walk straight to a quoted +65 healer",()=>{
+  const {h,c,m,items,stats,cash}=healer();
+  c.kitUses=212;
+  c.now=m.elapsed=9000000;
+  c.variant="adaptive";
+  c.health={deficit:1,pressure:.2};
+  c.bot.combat={underAttack:()=>false};
+  h.TryGetPackRoomCached=h.TryGetPackRoom;
+  h.nearbyRangeM=60;
+  h.RecallToLifestone=()=>true;
+  const home=m.returnPoint={objCellId:0x12340001,x:10,y:10,z:5,at:c.now-6100000};
+  const pose={...home,objCellId:0x17340001};
+  const p={...home,kind:"vendor",via:"placed",objCellId:0x12340100,wcid:30039,name:"Healer Deme du Laur",x:145};
+  c.research.provisionVendors=[p];
+  c.research.stamina={potion:378,elixir:2470,refs:["ACC"]};
+  m.staminaDemand={level:30,at:c.now-600000,n:23,low:.11};
+  stats.vitals[3].current=45;
+  const ask=(live=[])=>buyerReturn(c,pose,items,live);
+  const key="shop:30039:"+p.objCellId;
+  const site=m.markets[key]={blocked:0};
+  const q={at:c.now-6000000,prices:{378:102}};
+  m.staminaStock={[key]:q};
+  assert.equal(ask(),undefined);
+  q.prices[2470]=203;
+  assert.equal(ask(),key);
+  assert.equal(ask([{...pose,kind:"creature"}]),undefined);
+  site.blocked=1;
+  assert.equal(ask(),undefined);
+  site.blocked=0;
+  q.prices[2470]=cash.stackSize;
+  assert.equal(ask(),undefined);
+  q.prices[2470]=203;
+  stats.vitals[3].current=39;
+  assert.equal(ask(),undefined);
+  stats.vitals[3].current=45;
+  assert.equal(townCounters(c,home,items,[]),undefined);
+  m.saleVisit={key,until:c.now+120000};
+  assert.equal(townCounters(c,home,items,[])?.get(key)?.errand,"stamina");
+  q.at=c.now-21600000;
+  assert.equal(townCounters(c,home,items,[]),undefined);
+  delete m.saleVisit;
+  assert.equal(ask(),undefined);
+});
+
 test("finish an interrupted multi-vendor sale at a proven pawn shop in another town",()=>{
   const {h,c,items,m,add,cash}=healer();
   c.kitUses=17;
