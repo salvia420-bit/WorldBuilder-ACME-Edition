@@ -366,6 +366,35 @@ test("a safe paid return can reuse its own successful connection at respawn",()=
   }
 });
 
+test("a dry paid trip credits a verified 90 seconds without XP before recall once",()=>{
+  for (const change of ["dry","no-proof","new-xp","recent","earlier","unverified"]) {
+    const {c,m,run,lair}=exitFixture();
+    lair.lb=run.lb=658;
+    c.pack=()=>({kits:2,kitUses:40});
+    c.research.dungeons.network={towns:[{name:"Redspire",gate:{wcid:42836}}]};
+    Object.assign(run,{phase:"return",via:"Redspire",reason:"dry",attempts:1,
+      start:c.now-200000,entry:c.now-155000,exit:c.now-12000,exitHp:100,minStamina:100,lowFraction:.8,
+      xp:m.lastXp-50000,entryXp:m.lastXp-50000,exitXp:m.lastXp-(change==="new-xp"?1000:0),
+      encounters:{known:8,near:8}});
+    m.metrics.lastXpMs=change==="no-proof"?undefined:change==="recent"?run.exit-89999:
+      change==="earlier"?run.entry-1:run.exit-90000;
+    const state=m.dungeons;
+    state.transferAfter=state.networkAfter=c.now+1050000;
+    state.townUntil={42836:state.networkAfter+600000};
+    const d=dungeonStudy(c);
+    if (change!=="unverified") d.arrival(pose.objCellId);
+    d.observe(pose,items,[]);
+    const expected=c.now+(change==="dry"?210000:300000);
+    assert.equal(state.after,expected,change);
+    if(change==="unverified")assert.equal(state.networkAfter,c.now+1050000);
+    else {
+      assert.equal(state.sites[658].until,expected,change);
+      assert.equal(state.networkAfter,expected);
+      assert.equal(state.townUntil[42836],expected);
+    }
+  }
+});
+
 test("a sparse hunt can more than double near-level throughput while slightly behind on XP",()=>{
   for (const mode of ["paid","slow","unknown","mixed","costly","missing","hurt"]) {
     const {c,m,run,events,lair}=exitFixture();

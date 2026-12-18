@@ -1129,6 +1129,39 @@ test("a below-band lead on an empty walk needs both personal wins and a nearby p
   assert.equal(pick(),undefined);
 });
 
+test("a long walk can wait for a safe repeated dungeon, but the next hunt still needs live clearance",()=>{
+  for(const change of ["soon","sampled","slow","ordinary","short","danger","cold","supplies","old","held","vitae","stale"]) {
+    const {c,m,s,study,target,options,events}=rangeFixture();
+    c.stats.level=25;
+    c.research={creatureLevels:{8:8,44:20},regional:[]};
+    c.bot={combat:{underAttack:()=>false}};
+    c.pack=()=>({kits:1,kitUses:change==="supplies"?4:12,burdenPercent:93});
+    if(change==="vitae")c.health={vitae:{multiplier:.97}};
+    const here={...pose,objCellId:pose.objCellId-(change==="short"?0:4)*0x1000000};
+    const local=options.map(p=>({...p,objCellId:here.objCellId}));
+    const at=c.now-1000,until=c.now+(["slow","ordinary","sampled"].includes(change)?275000:210000);
+    const site={encounters:{known:25,near:25},until,closeCall:change==="danger"};
+    m.dungeons={fieldSince:at,after:until,sites:{658:site},networkAfter:until+(change==="held"?1000:0)};
+    if(change==="slow" || change==="sampled")s.pace={at:change==="slow"?at:at-1800000,msPerMetre:260};
+    c.routes={trips:{},edges:{},loops:[],at:change==="stale"?at-30000:at,hunts:{658:{
+      safe:true,end:change==="old"?at-30000:at,attempts:change==="cold"?1:8,
+      near:55,ms:2813693,xp:277138}}};
+    const result=study.steer(local,here);
+    const hold=["soon","slow"].includes(change);
+    assert.equal(study.active,!hold,change);
+    if (hold) {
+      assert.equal(result,local);
+      const event=events.find(e=>e.type==="journey-deferred");
+      assert.equal(event.lb,658);
+      assert.ok(event.walkMs>event.waitMs);
+      assert.equal(m.dungeons.open,undefined);
+      m.elapsed=until;
+      study.steer(local,here);
+      assert.equal(study.active,true);
+    }
+  }
+});
+
 test("a good income on low tiers motivates a new area, with no credit for merely reaching it", () => {
   const {c,m,study,s,target,options,events} = rangeFixture();
   c.stats.level=25;

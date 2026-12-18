@@ -45,8 +45,8 @@ const nearest = (pose, points) => points.slice().sort((a,b) => distance(pose,a) 
 const rate = (xp, ms) => ms > 0 ? Math.round(xp * 60000 / ms) : 0;
 
 // Longest ACE linked-generator delay at each verified hunting ground.
-// 4219 = 7 minutes, 7924 = 5, 7932 = 4. Start the clock at safety,
-// even when the first kills could already have respawned.
+// 4219 = 7 minutes, 7924 = 5, 7932 = 4. A verified dry search
+// already spent 90 seconds waiting for the last group to respawn.
 const respawnMinutes={643:5,644:7,646:5,658:5,22344:5,22345:4,23366:5,23619:5};
 
 // A lone stronger creature cannot justify repeating a room full of
@@ -1468,7 +1468,9 @@ export function dungeonStudy(c,field) {
         run.encounters?.near>=3 && run.encounters.near>=.8*run.encounters.known &&
         run.lowFraction>=.6 && hp.current>=.65*hp.max && recallLoss<=.25*hp.max &&
         run.minStamina>=.2*c.stats.vitals[3].max && c.pack()?.kitUses>=8) {
-      prior.until=c.now+respawn*60000;
+      const dry=reason==="dry" && m.metrics.lastXpMs>=run.entry && run.exit<=c.now &&
+        run.exit-m.metrics.lastXpMs>=90000 && m.lastXp===run.exitXp;
+      prior.until=c.now+respawn*60000-(dry ? 90000 : 0);
       // Release only this successful connection. A different town's
       // hold, missed portal or interrupted purchase stays untouched.
       const gate=run.via && network?.towns.find(t=>t.name===run.via)?.gate.wcid;
@@ -1488,6 +1490,8 @@ export function dungeonStudy(c,field) {
     state.fieldSince = c.now;
     if (entered && run.trophy) prior.triedTrophy=true;
     state.after = c.now + (loss ? 480000 : run.collected ? 10000 : productive && !weak ? 300000 : 120000);
+    if (reason==="dry" && productive && !weak && run.returned)
+      state.after=Math.min(state.after,prior.until);
     const result = { lb: run.lb, name: run.name, reason, duration, entered, indoorMs, indoorXp, indoorKills,
       trophy:run.trophy,collected:run.collected,
       travelMs: (run.entry ?? c.now) - run.start - (run.prepMs || 0), prepMs:run.prepMs,

@@ -219,10 +219,39 @@ export function reconsiderInterrupted(s,now,rows,level,journeys=[]) {
 // make the next two-kilometre rumour a better recovery trip. A failed
 // walk says nothing about the residents or the value of a peer lead.
 function rememberLongWalk(s,e,level) {
+  // Include fights and recovery in the cost of the approach. Do not
+  // infer walking speed from a stopped or portal-assisted journey.
+  if (e.at>=0 && e.metres>=900 && e.travelMs>0 && e.fieldXp!=null &&
+      !e.viaHub && !e.viaTown && !e.prepMs && !(s.pace?.at>e.at))
+    s.pace={at:e.at,msPerMetre:Math.min(500,e.travelMs/e.metres)};
   if (e.challenge && e.target>0 && e.target<.8*(e.level ?? level) &&
       ["stalled","fatigue","withdrawal"].includes(e.reason) && e.remaining>240 &&
       e.travelMs>=150000 && e.travelMs===e.duration && e.fieldXp==null && !e.near && !e.matched)
     s.longWalkAt=Math.max(s.longWalkAt ?? 0,e.at);
+}
+
+// A fresh success can reopen before a two-kilometre walk even
+// reaches its first group. Keep nearby options, shopping and buffs
+// available during the wait. The dungeon must qualify again live.
+function earlierReturn(c,plan) {
+  const {memory:m,now,routes}=c,history=m.dungeons;
+  if (!(plan?.metres>=900 && !plan.short && !plan.recovering && !plan.trial &&
+      !m.assignment && !c.health?.vitae && history?.after>now && history.after-now<=300000 &&
+      routes?.hunts && routes.at<=now && now-routes.at<=30000 && !c.routeStale &&
+      c.pack()?.kitUses>=8 && c.pack().burdenPercent<=100)) return;
+  const pace=m.prospects.pace;
+  const ms=pace?.at<=now && now-pace.at<=1800000 ? Math.max(200,pace.msPerMetre) : 200;
+  const walkMs=Math.ceil(plan.metres*ms);
+  for (const [lb,row] of Object.entries(routes.hunts)) {
+    const site=history.sites?.[lb];
+    if (!(row.safe && row.end===history.fieldSince && row.attempts>=2 && row.near>=8 &&
+        row.ms>0 && row.xp>0 && site && !site.closeCall && !site.deaths && !site.pathMisses &&
+        site.encounters?.near>=3 && site.encounters.near>=.8*site.encounters.known &&
+        site.until<=history.after && !(history.transferAfter>history.after || history.networkAfter>history.after)))
+      continue;
+    const waitMs=history.after-now;
+    if (walkMs>waitMs+30000) return {lb:+lb,waitMs,walkMs,metres:plan.metres,key:plan.key};
+  }
 }
 
 export function evidence(s, type, e) {
@@ -1203,7 +1232,7 @@ export function fieldStudy(c) {
       viaHub:run.viaHub, viaTown:run.viaTown, transferMs:run.transferMs, restMs:run.restMs,
       target:run.target,matched:run.matched,challenge:run.challenge,fromLevel:run.fromLevel,escort:run.escort,
       recovering:run.recovering,
-      travelMs: (run.arrived ?? c.now) - run.start, remaining: run.remaining,
+      metres:run.metres, travelMs: (run.arrived ?? c.now) - run.start, remaining: run.remaining,
       combatMs:run.combatMs,
       awayMs: run.left == null ? undefined : c.now - run.left,
       fieldXp,comparisonRate,contactXp:run.contactXp,level:run.level };
@@ -1497,6 +1526,11 @@ export function fieldStudy(c) {
       if (review) emit("encounter-review",{ ...review, target:challenge?.target, metres:challenge?.metres });
       const plan = challenge || ordinaryPlan;
       if (!plan || !reachable(plan)) return options;
+      const pending=!prep && earlierReturn(c,plan);
+      if (pending) {
+        emit("journey-deferred",pending);
+        return options;
+      }
       if (prep?.surface) {
         delete m.dungeons.preparation;
         start({...plan,prepMs:c.now-prep.start,rate:prep.baseline},prep.start,prep.xp);
