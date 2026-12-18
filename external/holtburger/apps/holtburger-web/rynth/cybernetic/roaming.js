@@ -124,7 +124,7 @@ function bufferFor(risk,level,travelling) {
 // A hunt filter alone cannot keep an ordinary 48 m scout from walking
 // through a much stronger group. Check closest approach on the segment,
 // including a crossing between landblocks. Stay in the ranked list of
-// walkable headings and use the original ordering for equal exposure.
+// walkable headings. Compare fresh ground only at full clearance.
 export function saferHeading(c,pose,live,options) {
   const first = options[0], level = c.stats.level, levels = c.research?.creatureLevels;
   if (!exposed(first) || !levels || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
@@ -192,7 +192,13 @@ export function saferHeading(c,pose,live,options) {
     if (score>=48) break;
   }
   if (best===first || !(score>=48 || score>=before+5)) return options;
-  return [{...best,avoidLevel:Math.max(...risks.map(p=>p.level))},...options.filter(g=>g!==best)];
+  // The top-ranked goal may have been a hunt, so ordinary exploration
+  // never compared the fallback headings. Keep the same safety margin.
+  const fresh=score>=48 && m.roaming?.recent?.length && !m.roaming.departing &&
+    freshScout([best,...options.filter(g=>g!==best && fieldStep(g) && clearance(g)>=48)],m,pose);
+  const next=fresh || best;
+  return [{...next,...(fresh && {avoidedPath:true}),avoidLevel:Math.max(...risks.map(p=>p.level))},
+    ...options.filter(g=>g!==next)];
 }
 
 // On a successful escape heading a five-metre pull can still stop the
@@ -676,6 +682,13 @@ function fieldLegs(options, m, pose, diverting) {
       } else if (crosses(here,point(g),danger,48)) return "withdrawal";
     }
     if (g.kind === "hunt" && g.distance > 192) return "long-hunt";
+    // A 12 second turn around a camp can end at the same atlas lead.
+    // Let a new sighting or a live target reopen it immediately.
+    if (g.kind==="hunt" && !m.assignment && !m.prospects?.open) {
+      const last=m.places?.[g.key];
+      if (last?.divertedAt===last?.at && last?.outcome==="superseded" &&
+          !(g.at>last.at) && last.at<=m.elapsed && m.elapsed-last.at<90000) return "diverted-hunt";
+    }
     // Journey steering checks the last loss along the approach. A
     // remembered short hunt after arrival can cross the very same
     // group. Keep the live sightings and all walkable escape headings.
@@ -700,24 +713,24 @@ function freshScout(options,m,pose) {
   const first=options[0];
   if (!eligible(first) || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
       m.assignment || m.dungeons?.open || m.prospects?.open || m.research?.pair ||
-      m.withdrawing || m.danger?.until>m.elapsed || !m.roaming.recent?.length) return options;
+      m.withdrawing || m.fatigue || m.danger?.until>m.elapsed || !m.roaming.recent?.length) return;
   const here=point(pose), cost=g=>trailOverlap(m.roaming.recent,m.elapsed,here,point(g));
   const prior=cost(first);
-  if (prior<10) return options;
+  if (prior<10) return;
   let best, gain=0;
   for (const g of options.slice(1)) {
     if (!eligible(g) || g.score<first.score-36) continue;
     const saved=prior-cost(g), value=saved+(g.score-first.score);
     if (saved>=10 && value>gain) { best=g; gain=value; }
   }
-  return preferRoute(options,best);
+  return best;
 }
 
 export function roamOptions(options, m, pose, diverting=false) {
   options = fieldLegs(options, m, pose, diverting);
   const s = m.roaming;
   if (!options.length || !s) return options;
-  if (!s.departing && !diverting) options=freshScout(options,m,pose);
+  if (!s.departing && !diverting) options=preferRoute(options,freshScout(options,m,pose));
   if (!s.departing && !(s.avoidUntil > m.elapsed)) return options;
   // Do not displace urgent work, handoffs or an accepted assignment.
   const priority = g => !field(g) && (g.kind !== "shop" || g.priority >= 100 || g.distance < 5);

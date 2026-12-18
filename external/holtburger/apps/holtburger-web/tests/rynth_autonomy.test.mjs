@@ -392,6 +392,37 @@ test("scouting avoids higher-level groups on the segment, even across an outdoor
   assert.equal(west.avoidLevel,undefined);
 });
 
+test("a diverted atlas approach waits for a sighting and equal-clearance scouts avoid the old path",()=>{
+  const pose={objCellId:0x9eb40039,x:84,y:80,z:0};
+  const mob={...pose,kind:"creature",wcid:217,x:117};
+  const lure={...pose,x:154,kind:"hunt",key:"hunt:1:area",distance:70};
+  const west={...pose,x:36,kind:"scout",key:"w",distance:48,score:88};
+  const north={...west,x:84,y:128,key:"n",score:82};
+  const east={...west,x:132,key:"e",score:95};
+  const x=worldX(pose.objCellId,pose.x),y=worldY(pose.objCellId,pose.y);
+  const m={elapsed:200000,places:{},roaming:{recent:[{at:125000,xy:[x-48,y]},{at:120000,xy:[x-24,y]}]}};
+  const c={memory:m,stats:{level:30},research:{creatureLevels:{217:50}},now:m.elapsed};
+  const pick=(choices,extra=[])=>saferHeading(c,pose,[mob,...extra],choices);
+  const choices=[lure,west,east,north],safe=pick(choices);
+  assert.equal(safe[0].key,north.key);
+  assert.equal(safe[0].avoidedPath,true);
+  assert.equal(safe[0].avoidLevel,50);
+  assert.equal(new Set(safe.map(g=>g.key)).size,choices.length);
+  assert.equal(pick(choices,[{...mob,x:84,y:119}])[0].key,west.key);
+  assert.equal(pick([lure,west,east])[0].key,west.key);
+  const row=m.places[lure.key]={at:182000,divertedAt:182000,outcome:"superseded"};
+  const start=(g=lure)=>roamOptions([g,north],m,pose)[0];
+  assert.equal(start().diverted,"diverted-hunt");
+  assert.equal(start({...lure,guid:3}).guid,3);
+  assert.equal(start({...lure,at:183000}).kind,"hunt");
+  assert.equal(roamOptions([lure],m,pose)[0],lure);
+  m.elapsed=row.at+90000;
+  assert.equal(start(),lure);
+  m.elapsed--;
+  delete row.divertedAt;
+  assert.equal(start(),lure);
+});
+
 test("the pawn shop uses either ground-floor aisle instead of an opening over the counter",()=>{
   const a=0xa9b20113,b=a+1,upper=a+2,east=a+3,west=a+4;
   const g=new Map();

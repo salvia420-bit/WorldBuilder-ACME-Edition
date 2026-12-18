@@ -780,10 +780,12 @@ export function drive(c) {
           c.now >= divertAfter && c.stats.level >= 5 && !waitingDoor && owns()) {
         const risk=newThreat(c,pose,live);
         if (risk) {
+          const g=c.goal;
           divertAfter=c.now+12000;
-          emit("field-divert",{ key:c.goal.key,wcid:risk.wcid,level:c.research.creatureLevels[risk.wcid],
+          emit("field-divert",{ key:g.key,wcid:risk.wcid,level:c.research.creatureLevels[risk.wcid],
             metres:distance(pose,risk) });
           c.finish("superseded");
+          if (g.kind==="hunt" && !g.guid) m.places[g.key].divertedAt=c.now;
         } else if (!withdrawing && !conserving && c.now>=approachAfter && c.goal?.watch) {
           const alert=newApproach(c,pose,live);
           if (alert && passingThrough(c,pose)) {
