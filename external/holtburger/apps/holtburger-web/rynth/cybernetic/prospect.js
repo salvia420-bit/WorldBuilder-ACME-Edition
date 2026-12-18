@@ -142,12 +142,19 @@ export function preferredPeer(c,pose,live,perimeter) {
 // evidence of contact independently of the planned hunt. Hold only
 // the existing observation window, never credit the lock as a kill.
 function siteFight(c,run,pose,live) {
-  const {memory:m,stats}=c,hp=stats.vitals[1],id=c.bot?.combat?.locked;
+  const {memory:m,stats,opponent:last}=c,hp=stats.vitals[1],combat=c.bot?.combat;
+  // A brief loot tick between locks on the same attacker marked a
+  // paying field empty. Recheck the controller's last live opponent
+  // within its two-second lifetime. Never infer an award from a lock.
+  const recent=!combat?.locked && last?.at<=c.now && c.now-last.at<=2000 &&
+    combat?.underAttack?.()===true && last;
+  const id=combat?.locked || recent?.guid;
   if (!id || !outside(pose) || !Array.isArray(live) || run.remaining>144 ||
       m.fatigue || m.withdrawing || m.pending || m.danger?.until>c.now ||
       !(hp?.current>=.75*hp.max && staminaFraction(stats)>=.25)) return;
   const p=live.find(q=>q.guid===id && q.kind==="creature" && outside(q));
-  if (!p || gap(xy(p),xy(pose))>12 || gap(xy(p),run.center)>144 ||
+  if (!p || recent && (p.wcid!==recent.wcid || p.name!==recent.name || !p.name) ||
+      gap(xy(p),xy(pose))>12 || gap(xy(p),run.center)>144 ||
       Math.abs(p.z-pose.z)>3) return;
   const level=c.research.creatureLevels[p.wcid];
   if (level>=.8*stats.level && level<=Math.min(1.2*stats.level,stats.level+2) &&

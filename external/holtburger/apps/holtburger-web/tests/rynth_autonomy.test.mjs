@@ -1384,6 +1384,35 @@ test("a lock between goals can finish a peer encounter at the sample boundary wi
   }
 });
 
+test("a loot tick between locks on the same attacker cannot make a peer search look empty",()=>{
+  for (const mode of ["gap","quiet","expired","absent","name","identity","species","far","floor","pending","other","deadline"]) {
+    const {c,m,s,target,options,events,study}=rangeFixture();
+    c.stats.level=21;
+    c.research={creatureLevels:{8:8,44:20,45:20},regional:[]};
+    c.pack=()=>({kits:1,kitUses:6});
+    c.bot={combat:{locked:0,underAttack:()=>mode!=="quiet"}};
+    assert.ok(study.steer(options,pose)[0].journey);
+    m.elapsed+=90000;
+    study.observe(target);
+    m.elapsed+=mode==="deadline"?125000:90000;
+    c.opponent={guid:4,name:"Hunter",wcid:44,at:c.now-(mode==="expired"?2001:1400)};
+    const p={...target,kind:"creature",guid:mode==="identity"?5:4,wcid:mode==="species"?45:44,
+      name:mode==="name"?"Other":"Hunter",x:target.x+(mode==="far"?13:3),z:target.z+(mode==="floor"?4:0)};
+    if (mode==="pending") m.pending={kind:"talk"};
+    if (mode==="other") c.bot.combat.locked=5;
+    study.observe(target,mode==="absent"?[]:[p]);
+    assert.equal(study.active,mode==="gap",mode);
+    if (mode==="gap") {
+      assert.equal(s.open.near,0);
+      assert.equal(events.at(-1).type,"journey-contact");
+      m.elapsed+=9000;
+      evidence(s,"combat-yield",{at:m.elapsed,gain:5000,wcid:44,pose:target});
+      study.observe(target,[]);
+      assert.equal(s.open.near,1);
+    } else assert.equal(events.at(-1).reason,"no-match",mode);
+  }
+});
+
 test("a paid site releases a quiet scout on a dry second pass and keeps fresh fights",()=>{
   for (const mode of ["loop","lower","fresh","near","contact","moving","unknown","unseen",
       "first","brief","old","attack","busy","pending","hunt","quest","recovery"]) {
