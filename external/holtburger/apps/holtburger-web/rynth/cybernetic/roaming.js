@@ -194,8 +194,13 @@ export function saferHeading(c,pose,live,options) {
   if (best===first || !(score>=48 || score>=before+5)) return options;
   // The top-ranked goal may have been a hunt, so ordinary exploration
   // never compared the fallback headings. Keep the same safety margin.
-  const fresh=score>=48 && m.roaming?.recent?.length && !m.roaming.departing &&
-    freshScout([best,...options.filter(g=>g!==best && fieldStep(g) && clearance(g)>=48)],m,pose);
+  // A diversion can replace the leg chosen to leave a loop. Keep
+  // full clearance and the same outward progress allowance here too.
+  const center=m.roaming?.departing && m.roaming.center;
+  const radius=center && separation(center,point(best));
+  const fresh=score>=48 && m.roaming?.recent?.length &&
+    freshScout([best,...options.filter(g=>g!==best && fieldStep(g) && clearance(g)>=48 &&
+      (!center || separation(center,point(g))>=radius-12))],m,pose);
   const next=fresh || best;
   return [{...next,...(fresh && {avoidedPath:true}),avoidLevel:Math.max(...risks.map(p=>p.level))},
     ...options.filter(g=>g!==next)];

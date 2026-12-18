@@ -441,6 +441,14 @@ test("a diverted atlas approach waits for a sighting and equal-clearance scouts 
   assert.equal(new Set(safe.map(g=>g.key)).size,choices.length);
   assert.equal(pick(choices,[{...mob,x:84,y:119}])[0].key,west.key);
   assert.equal(pick([lure,west,east])[0].key,west.key);
+  // The highest ranked exit is blocked. Of the remaining two,
+  // only take fresh ground when it still leads out of the loop.
+  Object.assign(m.roaming,{departing:true,center:[x,y]});
+  assert.equal(pick(choices)[0].key,north.key);
+  assert.equal(pick(choices,[{...mob,x:84,y:119}])[0].key,west.key);
+  m.roaming.center=[x+48,y];
+  assert.equal(pick(choices)[0].key,west.key);
+  m.roaming.departing=false;
   const row=m.places[lure.key]={at:182000,divertedAt:182000,outcome:"superseded"};
   const start=(g=lure)=>roamOptions([g,north],m,pose)[0];
   assert.equal(start().diverted,"diverted-hunt");
