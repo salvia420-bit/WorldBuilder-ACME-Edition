@@ -5106,6 +5106,31 @@ test("departure can avoid an earlier loop while respecting close targets, other 
   assert.equal(roamOptions([hunt, north], m, now)[0], hunt);
 });
 
+test("leaving a loop accounts for the recent approach without sacrificing outward progress",()=>{
+  const m=freshMemory(2),now={...pose,x:70,y:70};
+  const east={...now,kind:"scout",distance:48,x:118,score:84};
+  const north={...east,x:70,y:118,score:76};
+  const step=p=>observeRoaming(m,p,true,()=>{});
+  step({...now,x:94});
+  m.elapsed+=70000;
+  step(now);
+  const s=m.roaming;
+  s.path=[s.path.at(-1)];
+  s.departing=true;
+  s.center=[...s.path[0].xy];
+  const choose=(other=north,divert=false)=>roamOptions([east,other],m,now,divert);
+  assert.equal(choose()[0].avoidedPath,true);
+  assert.equal(choose()[0].y,north.y);
+  assert.equal(choose()[1],east);
+  assert.equal(choose(north,true)[0],east);
+  assert.equal(choose({...north,y:104,distance:34})[0],east);
+  m.assignment={};
+  assert.equal(choose()[0],east);
+  delete m.assignment;
+  s.recent.unshift({at:m.elapsed-160000,xy:[s.center[0],s.center[1]+48]});
+  assert.equal(choose()[0],east);
+});
+
 test("the way to a remembered spawn beyond a cleared loop also matters", () => {
   const m = freshMemory(1), noop = () => {};
   for (let i=0; i<30; i++) {

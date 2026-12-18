@@ -769,10 +769,17 @@ export function roamOptions(options, m, pose, diverting=false) {
       outward.sort((a,b) => value(b) - value(a));
       const first = outward[0];
       const prior = olderClearance(s, m.elapsed, point(first));
-      if (prior >= 48) return reserve(outward);
+      const radius = separation(s.center, point(first));
+      // The older loop check starts at 150 s. The way out can still
+      // run right back along the approach from the last two minutes.
+      if (prior >= 48) {
+        const next=!diverting && freshScout(outward.filter(g=>
+          separation(s.center,point(g))>=radius-12 && value(g)>=value(first)-24 &&
+          olderClearance(s,m.elapsed,point(g))>=48),m,pose);
+        return reserve(preferRoute(outward,next));
+      }
       // Prefer a comparably useful outward step. Never trade a full
       // step of separation for a detour away from the older trail.
-      const radius = separation(s.center, point(first));
       const next = outward.find(g => value(g) >= value(first) - 36 &&
         separation(s.center, point(g)) >= radius - 24 &&
         olderClearance(s, m.elapsed, point(g)) >= prior + 24);
