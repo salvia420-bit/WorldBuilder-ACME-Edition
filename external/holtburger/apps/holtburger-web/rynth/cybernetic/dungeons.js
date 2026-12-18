@@ -6,12 +6,12 @@ import { distance } from "./trail.js";
 import { routeExposure } from "./landscape.js";
 import { nearLevel } from "./route_graph.js";
 import { selectRoute } from "./route_policy.js";
-import { buyerReturn, focusArrival, focusSellers, localAlternative, localPreparation, paidStall, pawnBuyers } from "./resupply.js";
+import { buyerReturn, elixirSellers, focusArrival, focusSellers, healedShopper, localAlternative, localPreparation, paidStall, pawnBuyers } from "./resupply.js";
 import { studyTier } from "./item_magic.js";
 import { healer, retrySupplier, tradeRoom, paidOffers, repeatedLoad } from "./economy.js";
 import { poorAward } from "./yields.js";
 import { staminaFraction, supplyBusy } from "./provision.js";
-import { needsElixirStop, repeatedDepletion } from "./stamina.js";
+import { needsElixirStop, refillFits, repeatedDepletion } from "./stamina.js";
 import { portalApproach, roomGoals, roomPressure } from "./rooms.js";
 import { dungeonRecovery, fasterStaminaRest } from "./recovery.js";
 import { gateContact, portalRefusal } from "./access.js";
@@ -825,10 +825,24 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
       history.networkAfter>now || history.transferAfter>now || m.cooldown.recall>now ||
       m.shopAfter>now || m.focusVisit?.until>now || m.resupply?.until>now || m.saleVisit?.until>now ||
       m.injury?.at>now-30000 || m.danger?.until>now || m.assignment || m.pending || m.withdrawing ||
-      m.fatigue || !(calm || recovered) || !(stats.level>=10 && hp.current>=.9*hp.max &&
-        staminaFraction(stats)>=.65 && pack?.kitUses>=6 && pack.burdenPercent<=100 &&
+      m.fatigue || !(stats.level>=10 && hp.current>=.9*hp.max &&
+        staminaFraction(stats)>=.45 && pack?.kitUses>=6 && pack.burdenPercent<=100 &&
         (bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0)) || !clearForRecall(c,pose,live)) return;
-  const sellers=selling ? pawnBuyers(c,items) : focusSellers(c,items);
+  const ordinary=(calm || recovered) && staminaFraction(stats)>=.65;
+  const sellers=!ordinary ? [] : selling ? pawnBuyers(c,items) : focusSellers(c,items);
+  if (selling && pack.burdenPercent<=95 && needsElixirStop(c,items) &&
+      (ordinary || healedShopper(c) && !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48)))) {
+    const room=bot.host.TryGetPackRoomCached?.();
+    const healers=elixirSellers(c,items,room);
+    // Buy enough to warrant a dedicated trip. A known seller near the
+    // bind or current position gets the ordinary direct approach first.
+    const home=m.returnPoint;
+    const bound=outside(home) && home.at<=now && now-home.at<7200000 &&
+      bot.host.RecallToLifestone && !(m.recallAfter>now);
+    if (!healers.some(s=>distance(pose,s.p)<=200 || bound && distance(home,s.p)<=200) &&
+        refillFits(c,items,room))
+      sellers.push(...healers.filter(s=>4*s.price+500<=pack.pyreals));
+  }
   if (!sellers.length) return;
   // Compare spell tiers only after checking portal access. A closed
   // town must not hide a useful second seller. Walk locally on ties.
@@ -839,6 +853,7 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
   const local=nearest(pose,gates);
   if (!local) return;
   const recall=distance(pose,local)>480,home=m.returnPoint;
+  if (!ordinary && !recall) return;
   if (recall && (!outside(home) || !(home.at<=now && now-home.at<7200000) ||
       !bot.host.RecallToLifestone || m.recallAfter>now)) return;
   const from=recall ? home:pose,gate=recall ? nearest(home,gates):local;
@@ -852,15 +867,16 @@ export function counterTrip(c,pose,items,live,admits,pack,selling) {
   for (const town of network.towns) {
     if (!admits(town.gate,"hub") || history.townUntil?.[town.gate.wcid]>now ||
         distance(pose,town.landing)<1200) continue;
-    for (const {key,p,price,scroll,component,offers,retry,priority:rank=0} of sellers) {
+    for (const {key,p,price,scroll,component,offers,retry,elixir,priority:rank=0} of sellers) {
       if (rank>priority || rank===priority && !best) continue;
       const metres=distance(town.landing,p);
-      if (!(metres<=(selling ? 320:240)) || crossesHazard(xy(town.landing),xy(p),
+      if (!(metres<=(elixir ? 200:selling ? 320:240)) || crossesHazard(xy(town.landing),xy(p),
           approachHazards(c,town.grounds || [],[],town.landing))) continue;
       if (rank===priority && metres>=best.plan.metres) continue;
       priority=rank;
       best={lb:network.lb,gate,town,home:recall ? {...home}:undefined,
-        plan:{viaTown:town.name,metres,reserveUses:6,...(selling ? {pawn:key,offers,...(retry && {retry})}
+        plan:{viaTown:town.name,metres,reserveUses:6,...(elixir ? {supplier:key,elixir,price} :
+          selling ? {pawn:key,offers,...(retry && {retry})}
           : {focusSeller:key,price,...(scroll && {scroll}),...(component && {component})})}};
     }
   }
@@ -935,6 +951,11 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     health?.vitae ? Math.min(1,6 * (1-health.vitae.multiplier)) : 0,
     empty || !pack?.kits ? .5 : lastCharge ? .35 : 0, hp.max < .9 * health?.expected ? .6 : 0);
   const minimum = .4 + .15 * stress;
+  if (!inHub && !afterRest && stamina>=.45 && stamina<minimum && !delivery(c,items) &&
+      needsElixirStop(c,items) && !productiveGroup(c,pose,live)) {
+    const transfer=counterTrip(c,pose,items,live,admits,pack,true);
+    if (transfer?.plan.elixir) return {options:[],transfer};
+  }
   if (stamina == null || (!afterRest && stamina < minimum)) return wait("stamina");
   const held=!inHub && delivery(c,items);
   if (held) {
@@ -1717,7 +1738,7 @@ export function dungeonStudy(c,field) {
         outdoor:transfer.plan,level:c.stats.level,baseline:prep?.baseline ?? baseline,
         prepMs:prep ? c.now-prep.start : undefined};
       emit("field-transit-plan",{lb:site.lb,wcid:run.gate.wcid,level:run.level,
-        supplier:run.outdoor.supplier,refill:run.outdoor.refill,missedDoors:run.outdoor.missedDoors,
+        supplier:run.outdoor.supplier,elixir:run.outdoor.elixir,refill:run.outdoor.refill,missedDoors:run.outdoor.missedDoors,
         recoveredHp:run.outdoor.recoveredHp,
         supplyBurden:run.outdoor.supplyBurden,stranded:run.outdoor.stranded,offers:run.outdoor.offers,
         replacement:run.outdoor.replacement,afterDeath:run.outdoor.afterDeath,afterSupply:run.outdoor.afterSupply,
@@ -1993,6 +2014,20 @@ export function dungeonStudy(c,field) {
         // live threat scan again before allowing a walk or purchase.
         return finish(hp.current>=.75*hp.max && focusArrival(c,items,run.outdoor.focusSeller,pose)
           ? "arrived" : "reassess");
+      }
+      if (run.outdoor?.elixir) {
+        const {supplier:key,elixir,price}=run.outdoor;
+        const quote=m.staminaStock?.[key];
+        if (!outside(pose) || hp.current<.8*hp.max || staminaFraction(c.stats)<.2 ||
+            !needsElixirStop(c,items) || c.pack()?.burdenPercent>95 || m.cooldown[key]>c.now ||
+            m.markets[key]?.blocked!==0 || !(quote?.at<=c.now && c.now-quote.at<21600000 &&
+              quote.prices[elixir]===price && c.pack()?.pyreals>=4*price+500))
+          return finish("reassess");
+        // townCounters rechecks the actual pack, distance and threats
+        // after the transfer releases control. Only the live quote buys.
+        m.saleVisit={key,elixir,arrivedAt:c.now,until:c.now+300000};
+        m.shopAfter=c.now;
+        return finish("arrived");
       }
       if (run.outdoor?.supplier) {
         const town=network.towns.find(t=>t.gate.wcid===run.town);

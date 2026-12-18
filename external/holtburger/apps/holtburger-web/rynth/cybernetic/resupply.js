@@ -115,25 +115,29 @@ export function pawnBuyers(c,items,wall=Date.now()) {
   return out.some(row=>!row.retry) ? out.filter(row=>!row.retry) : out;
 }
 
-// A normal recall halves mana and costs no stamina. A recent personal
-// quote at the bind can end a depleted hunt before the longer rest
-// needed to cross town looking for an unknown buyer.
-function homeElixir(c,from,items,room) {
+// Share the same actual prices, burden checks and stock evidence for
+// a short walk from home and a network exit in a different town.
+export function elixirSellers(c,items,room) {
   const {memory:m,now,research:r}=c;
-  if (!r.provisionVendors?.length || !needsElixirStop(c,items)) return;
+  if (!r.provisionVendors?.length || !needsElixirStop(c,items)) return [];
   const needs=staminaNeeds(c,items,room),id=r.stamina.elixir;
-  if (!needs?.wanted.some(i=>i.wcid===id)) return;
-  let best;
+  if (!needs?.wanted.some(i=>i.wcid===id)) return [];
+  const sellers=[];
   for (const p of r.provisionVendors) {
     if (p.kind!=="vendor" || p.via!=="placed" || !p.wcid) continue;
-    const metres=distance(from,p);
-    if (!(metres<=200) || best && metres>=best.metres) continue;
     const key="shop:"+p.wcid+":"+tile(p),q=m.staminaStock?.[key],price=q?.prices?.[id];
     if (m.markets?.[key]?.blocked===0 && q?.at>=0 && q.at<=now && now-q.at<21600000 &&
-        price>0 && price<=needs.coins-needs.reserve && staminaMarket(m,needs,p,key,metres))
-      best={key,metres};
+        price>0 && price<=needs.coins-needs.reserve && !(m.cooldown[key]>now))
+      sellers.push({key,p,price,elixir:id,priority:-1});
   }
-  return best?.key;
+  return sellers;
+}
+
+function homeElixir(c,from,items,room) {
+  const {memory:m,now}=c;
+  if (m.shopAfter>now || m.danger?.until>now) return;
+  return elixirSellers(c,items,room).filter(s=>distance(from,s.p)<=200)
+    .sort((a,b)=>distance(from,a.p)-distance(from,b.p))[0]?.key;
 }
 
 // Reassess the remaining inventory after each transaction. A successful
@@ -512,6 +516,17 @@ export function supplyReturn(c,pose,items,live) {
   return supplierNearHome(c,pose,items,live,false);
 }
 
+// Pressure and missing ranks can linger for minutes after the wound
+// heals. Use measured caps and recent injuries for a depleted shopper.
+export function healedShopper(c) {
+  const {memory:m,stats,health,now}=c;
+  const hp=stats.vitals[1],st=stats.vitals[3];
+  return !health?.vitae && health?.expected>0 && health.enduranceReview?.expected>0 &&
+    hp.max>=.95*health.expected && st?.max>=.95*health.enduranceReview.expected &&
+    hp.current>=.95*hp.max && !(m.injury?.at>now-90000) &&
+    m.staminaDemand?.n>=2 && c.kitUses>=12;
+}
+
 // Revisit a buyer near a verified recall landing when a loaded hunt
 // has dried up or has exhausted its stamina supplies. Quoted terms
 // qualify the walk. The live counter must still accept each item.
@@ -521,14 +536,15 @@ function homeBuyer(c,items,low) {
   if (!r?.trade || !m.meleeBuild || !host.TryGetPackRoom ||
       !host.TryGetBurden || m.prospects?.open || m.dungeons?.open || m.research?.pair ||
       m.saleVisit?.until>now || m.resupply?.until>now || m.roaming?.departing ||
-      m.burdenHold || m.injury?.at>now-30000 || health?.vitae ||
-      !(health?.pressure<=.5 && health.deficit<=3)) return;
+      m.burdenHold || m.injury?.at>now-30000 || health?.vitae) return;
+  const calm=health?.pressure<=.5 && health.deficit<=3;
+  if (!calm && !healedShopper(c)) return;
   const burden=host.TryGetBurden(), empty=needsElixirStop(c,items);
   const dry=recent?.length && now>=600000 && !recent.some(p=>p.at>now-600000);
   if (!(burden>0 && burden<150 && (empty || burden>=90 && dry))) return;
   const healer=empty && homeElixir(c,m.returnPoint,items,host.TryGetPackRoomCached?.());
   if (healer) return healer;
-  if (low || !r.townBuyers?.length) return;
+  if (!calm || low || !r.townBuyers?.length) return;
   const room=tradeRoom(host,items,m,r.trade);
   if (!(room?.goods?.length>=6 && room.main.free>=2 && room.freeItemSlots>=2)) return;
   let best;

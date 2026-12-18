@@ -237,7 +237,8 @@ export function staminaNeeds(c,items,room,seller,atCounter=false) {
   }
   const wanted=(held.length ? [elixir] : strong ? [elixir,potion] : [potion,elixir]).filter(r=>
     coins>=reserve+r.value && loadAfter(c,r.weight)<=100);
-  if (wanted.length) return {coins,reserve,wanted,strong,...(topUp && (held.length || !observed) && {nearby:true})};
+  if (wanted.length) return {coins,reserve,wanted,strong,...(topUp && (held.length || !observed) &&
+    {nearby:true,depleted:needsElixirStop(c,items) || undefined})};
   // A pilot died at 107% with six kit charges and no stamina.
   // shopOrder offers eligible excess gear first. If still above
   // capacity after sales, allow one 15-burden dose per 15 minutes
@@ -257,6 +258,13 @@ export const staminaVendorIds=[...traders.keys()];
 function kitReserve(items,room) {
   return Math.min(Math.max(0,kitTarget-items.filter(healingKit).length),
     Math.max(0,room.freeItemSlots-8));
+}
+
+// A dedicated network trip should leave room for several rescue doses
+// even if the healer replenishes the kits first.
+export function refillFits(c,items,room) {
+  return room?.main?.free>=2 && room.freeItemSlots>reserveSlots &&
+    loadAfter(c,4*elixir.weight+50*kitReserve(items,room))<=98;
 }
 
 // Field left the first two buyers at 48% burden, still carrying 22
@@ -283,7 +291,10 @@ export function staminaMarket(m,needs,shop,key,metres) {
   const q=m.staminaStock?.[key];
   if (needs.nearby) {
     const price=q?.prices[elixir.wcid];
-    if (metres<=90 && q?.at<=m.elapsed && m.elapsed-q.at<21600000 && price>0 &&
+    // Sanamar's proven +65 seller is 119 m from the network and
+    // 135 m from the bind. A remaining +25 dose is not an elixir.
+    const range=needs.depleted && shop.via==="placed" && site?.blocked===0 ? 200 : 90;
+    if (metres<=range && q?.at<=m.elapsed && m.elapsed-q.at<21600000 && price>0 &&
         price<=needs.coins-needs.reserve && needs.wanted.includes(elixir)) return 164;
     return;
   }
