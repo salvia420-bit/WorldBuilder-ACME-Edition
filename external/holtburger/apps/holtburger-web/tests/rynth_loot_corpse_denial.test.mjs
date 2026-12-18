@@ -336,6 +336,39 @@ await check("D1 a corpse ACE opens is looted as before, chat noise or not", () =
   assert.equal(loop._barred.size + loop._inUse.size, 0);
 });
 
+await check("Repeated interruption without progress parks an unreachable corpse", () => {
+  const h = makeHost();
+  h.corpsePos.x = 58;
+  const loop = new RynthLootLoop(h, { log: quiet });
+  run(loop, 1);
+  for (const x of [50.2, 50, 50.1]) {
+    advance(8000);
+    h.pose.x = x;
+    run(loop, 1);
+  }
+  assert.equal(loop.state, "SCAN");
+  assert.equal(h.calls.at(-1)[0], "stop");
+  assert.equal(loop._findCorpse(), null);
+  assert.equal(uses(h), 0);
+});
+
+await check("A long fight and interruptions with real progress preserve the approach", () => {
+  const h = makeHost();
+  h.corpsePos.x = 62;
+  const loop = new RynthLootLoop(h, { log: quiet });
+  run(loop, 1);
+  advance(32_000);
+  run(loop, 1);
+  assert.equal(h.calls.filter(([c]) => c === "move").length, 2);
+  for (const x of [51, 52, 54, 56, 60]) {
+    advance(8000);
+    h.pose.x = x;
+    run(loop, 1);
+  }
+  assert.equal(loop.state, "OPEN");
+  assert.equal(uses(h), 1);
+});
+
 Date.now = realNow;
 console.log(fail === 0 ? `rynth_loot_corpse_denial: all ${pass} checks passed` : `rynth_loot_corpse_denial: ${fail} FAILED (${pass} passed)`);
 process.exit(fail === 0 ? 0 : 1);

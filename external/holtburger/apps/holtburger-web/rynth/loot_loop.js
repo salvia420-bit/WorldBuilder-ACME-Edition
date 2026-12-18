@@ -1174,10 +1174,9 @@ export class RynthLootLoop {
   _resume(now, gap) {
     this.stateSince = now;
     if (this.state === "APPROACH") {
-      const pos = this.host.TryGetObjectPosition(this.corpse);
-      if (pos) this.host.MoveToPosition(pos.objCellId, pos.x, pos.y, pos.z, true);
+      if (this._approachProgress) this._approachProgress.resumes++;
       this._lastApproachD = undefined;
-      this._lastApproachIssue = now;
+      this._lastApproachIssue = 0; // reissue below only if still pursuing
     } else if (this.state === "OPEN") {
       this._openIssuedAt = now;
     }
@@ -1234,6 +1233,7 @@ export class RynthLootLoop {
         this.log(`corpse ${c.guid.toString(16)} d=${c.d.toFixed(1)}${kind ? ` (${kind === "own" ? "ours" : `${kind}'s kill`})` : ""}`);
         if (c.d > this._reachM()) {
           h.MoveToPosition(c.pos.objCellId, c.pos.x, c.pos.y, c.pos.z, true);
+          this._approachProgress = { best: c.d, at: now, resumes: 0 };
           this._lastApproachD = undefined;
           this._lastApproachIssue = Date.now();
           this._setState("APPROACH");
@@ -1256,23 +1256,26 @@ export class RynthLootLoop {
           this._issueOpen(true);
           return;
         }
+        // A single long fight gets a fresh walk. Repeated unwedge cycles
+        // cannot renew the same blocked approach forever.
+        const walk = this._approachProgress;
+        if (walk && d <= walk.best - 0.5) this._approachProgress = { best: d, at: now, resumes: 0 };
+        if (age > 20_000 || (this._approachProgress?.resumes >= 3 && now - this._approachProgress.at >= 20_000)) {
+          h.StopCompletely();
+          this._lastApproachD = undefined;
+          this._finishCorpse(now, "approach timeout");
+          return;
+        }
         // Progress watchdog: a MoveToPosition issued right after a combat
         // stick-release can be eaten by the in-flight cancel — if we're
         // not closing distance, re-issue rather than waiting out the
         // full timeout (the grind-bot smoke's "approach timeout" case).
-        if (this._lastApproachD !== undefined && d >= this._lastApproachD - 0.2) {
-          if (now - (this._lastApproachIssue || 0) > 3000) {
-            h.MoveToPosition(pos.objCellId, pos.x, pos.y, pos.z, true);
-            this._lastApproachIssue = now;
-          }
-        } else {
-          this._lastApproachIssue = this._lastApproachIssue || now;
+        if (!this._lastApproachIssue || (this._lastApproachD !== undefined &&
+            d >= this._lastApproachD - 0.2 && now - this._lastApproachIssue > 3000)) {
+          h.MoveToPosition(pos.objCellId, pos.x, pos.y, pos.z, true);
+          this._lastApproachIssue = now;
         }
         this._lastApproachD = d;
-        if (age > 20_000) {
-          this._lastApproachD = undefined;
-          this._finishCorpse(now, "approach timeout");
-        }
         return;
       }
       case "OPEN": {
