@@ -216,6 +216,12 @@ const scribes=[
 const scrollPrice=[0,50,250,1000,5000,10000,50000];
 const travelScroll=new Set([2903,20618,1564,20620,1565,20621,20619]);
 
+// We cache only recognized items. An absence on an older list (for
+// example Portal Recall before it was tracked) cannot rule out a stop.
+// Keep actual prices and require a fresh quote before spending.
+const recheck=(quote,offer)=>offer.spell && !offer.life && quote?.formula &&
+  quote.scrolls!==scrolls.length && !quote.lines.some(l=>l.wcid===offer.wcid);
+
 // A verified visit by another hunter identifies an accessible counter.
 // The ACE template distinguishes the two apprentices with the same name.
 // Only a live quote can authorize a purchase at the end of the walk.
@@ -231,7 +237,7 @@ export function scrivenerScroll(c,shop,key,needs) {
     if (!scroll.spell || scroll.life || (travelScroll.has(scroll.wcid) ? 3:scroll.tier)!==tier ||
         tier>1 && !(m.auraAt!=null && m.auraAt<=now && c.magic.auras.some(a=>a.spell)) ||
         m.cooldown["study:"+scroll.spell]>now) continue;
-    const price=q?.at<=now && now-q.at<3600000
+    const price=q?.at<=now && now-q.at<3600000 && !recheck(q,scroll)
       ? q.lines?.find(p=>p.wcid===scroll.wcid)?.price : scrollPrice[scroll.tier];
     if (price>0 && price<=needs.coins-100) return {scroll:scroll.wcid,price};
   }
@@ -279,7 +285,9 @@ export function magicMarket(m,needs,shop,key,metres) {
   if (quote && m.elapsed-quote.at<3600000 && (quote.formula || !needs.wanted.some(r=>r.formula || r.life))) {
     if (needs.wanted.some(r=>quote.lines.some(l=>l.wcid===r.wcid &&
         (l.price<=needs.coins-needs.reserve || needs.note && r.wcid===foci && l.price<=25000)))) return 168;
-    return;
+    const missing=needs.wanted.filter(r=>recheck(quote,r));
+    if (!missing.length || !scribes.some(([title,ids])=>title===shop.name && ids.includes(shop.wcid))) return;
+    needs={...needs,wanted:missing};
   }
   const title=shop.name || "";
   if (title==="Apprentice Scrivener of Life Magic" && [20217,30011].includes(shop.wcid) &&
@@ -313,7 +321,7 @@ export function magicOrder(c,vendor,items,room,key) {
     ...c.research.itemMagic.auras.flatMap(a=>a.spells.flatMap(p=>p.formula || []))];
   const stock=vendor.items.filter(i=>i.itemGuid && vendorRemaining(i)>0 && rows.some(r=>matches(i,r)));
   const lines=stock.map(i=>({wcid:i.wcid,price:vendorLineCost(i,vendor,1)})).filter(l=>l.price>0);
-  (c.memory.magicStock ??= {})[key]={at:c.now,lines,formula:true};
+  (c.memory.magicStock ??= {})[key]={at:c.now,lines,formula:true,scrolls:scrolls.length};
   c.emit("magic-quote",{key,lines});
   const note=needs.note, price=lines.find(l=>l.wcid===foci)?.price;
   if (note && price>coins-reserve && price<=25000 && !c.bot.combat?.locked &&

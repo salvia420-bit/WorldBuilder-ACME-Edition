@@ -5,7 +5,7 @@ import {itemMagicGuide,itemSheet,itemTraining,magicRank} from "../rynth/cybernet
 import {transactions,confirmed} from "../rynth/cybernetic/actions.js";
 import {chargeOrder,sendCharge} from "../rynth/cybernetic/mana_charge.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
-import {magicInventory,magicMarket,magicNeeds,magicOrder,tryShopStairs} from "../rynth/cybernetic/magic_shop.js";
+import {magicInventory,magicMarket,magicNeeds,magicOrder,scrivenerScroll,tryShopStairs} from "../rynth/cybernetic/magic_shop.js";
 import {missingAura,weaponMagic,weaponReadiness} from "../rynth/cybernetic/weapon_magic.js";
 import {buyerReturn,focusArrival,localPreparation} from "../rynth/cybernetic/resupply.js";
 import {focusTrip,scrollRest} from "../rynth/cybernetic/dungeons.js";
@@ -804,6 +804,15 @@ test("recall directly to a verified nearby scrivener and recheck the arrival",()
     assert.equal(ask(),undefined,k);
     obj[k]=old;
   }
+  m.metrics.lastXpMs=c.now-10000;
+  c.research.creatureLevels={8:8,30:30};
+  m.prospects={recent:[100000,60000,10000].map(ms=>({at:c.now-ms,gain:1040,wcid:8}))};
+  assert.equal(ask(),key);
+  m.prospects.recent[1].wcid=30;
+  assert.equal(ask(),undefined);
+  m.prospects.recent[1].wcid=99;
+  assert.equal(ask(),undefined);
+  m.metrics.lastXpMs=c.now-120000;
   assert.equal(focusArrival(c,items,key,away),undefined);
   assert.equal(focusArrival(c,items,key,home),true);
   assert.equal(m.focusVisit.scroll,2903);
@@ -1531,6 +1540,34 @@ test("quiet weapon casting at Power + 20 rechecks conversion and keeps link comp
   assert.equal(c.magic.tier,3);
   items.find(p=>p.wcid===686).stackSize=2;
   assert.equal(choose(120),1612);
+});
+
+test("an old filtered quote can omit Portal Recall but a new visit settles the price or absence",()=>{
+  const {c,m,host,items,sheet,room,money,vendor,pose}=traveller();
+  const shop={...pose,wcid:20213,name:"Journeyman Scrivener of Item Magic",kind:"vendor",via:"placed"};
+  const key="shop:20213:test";
+  host.TryGetBurden=()=>86;
+  m.elapsed=c.now;
+  m.auraAt=c.now-1000;
+  room.main.free=4;
+  money.stackSize=12000;
+  host.TryGetKnownSpells=()=>[47,48,2646,2647,1635,2644,35,1612,1613,1614,1602,1589,1624];
+  sheet();
+  c.research.evidence=[{basis:"observation",predicate:"openedShop",...shop,value:shop.objCellId,samples:1}];
+  const wanted=magicNeeds(c,items,room).wanted.filter(r=>r.wcid===1564);
+  const need={coins:money.stackSize,reserve:50,wanted};
+  const stop=()=>scrivenerScroll(c,shop,key,need);
+  const local=()=>magicMarket(m,need,shop,key,102);
+  m.magicStock={[key]:{formula:true,at:c.now,lines:[{wcid:2903,price:1000}]}};
+  assert.equal(stop().price,1000);
+  assert.ok(local());
+  magicOrder(c,vendor,items,room,key);
+  assert.equal(stop(),undefined);
+  assert.equal(local(),undefined);
+  vendor.items.push({wcid:1564,name:"Scroll of Portal Recall",itemType:8192,itemGuid:534,stackSize:1,value:975});
+  magicOrder(c,vendor,items,room,key);
+  assert.equal(stop().price,975);
+  assert.ok(local());
 });
 
 test("Portal Recall uses the last personal crossing, keeps it through NoRecall and requires paid combat",()=>{

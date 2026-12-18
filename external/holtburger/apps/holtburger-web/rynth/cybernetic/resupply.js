@@ -11,15 +11,17 @@ import { tile } from "./planner.js";
 import { scrivenerScroll, magicMarket, magicNeeds } from "./magic_shop.js";
 import { needsElixirStop, staminaMarket, staminaNeeds } from "./stamina.js";
 import { armorMarket } from "./armor.js";
-import { foci, taper, scarabs, taperCount } from "./item_magic.js";
+import { foci, preparationTier, taper, scarabs, taperCount } from "./item_magic.js";
 
 // A long trip is worthwhile for a missing cast, not for topping off
 // a stack. Keep both halves of a learned lifestone route funded.
-function shortOfComponents(s,items) {
+function shortOfComponents(c,items) {
+  const s=c.magic;
   const tier=Math.max(1,...s.auras.map(a=>a.spell?.tier || 0));
-  const pair=s.tie && s.recall && s.tier>=3;
-  return s.tapers<(pair ? 6:taperCount[tier]) || !count(items,scarabs[tier]) ||
-    pair && s.copper<2;
+  const pair=s.tie && s.recall && preparationTier(c)>=3;
+  const reserve=pair ? (s.tier>=3 ? 2:3) : 0;
+  return s.tapers<Math.max(taperCount[tier],reserve*3) || !count(items,scarabs[tier]) ||
+    reserve>0 && s.copper<reserve;
 }
 
 // A new sale can fund a missing focus. Conversely, a hunter who bought
@@ -36,7 +38,7 @@ export function focusSellers(c,items) {
       s.auras.some(a=>a.book.some(id=>r.itemMagic.auras.find(p=>p.category===a.category)
         ?.spells.some(spell=>spell.id===id && spell.tier===1))))) return [];
   const needs=s.focus && magicNeeds(c,items,room);
-  const components=proven && shortOfComponents(s,items) &&
+  const components=proven && shortOfComponents(c,items) &&
     needs?.wanted.filter(i=>i.wcid===taper || scarabs.includes(i.wcid));
   if (s.focus && !(components?.length || needs?.wanted.some(i=>i.spell && !i.life))) return [];
   const coins=count(items,273),out=[];
@@ -184,7 +186,7 @@ export function localPreparation(c,pose,items,live) {
   const room=bot.host.TryGetPackRoomCached?.();
   if (!room) return;
   const bottles=staminaNeeds(c,items,room);
-  const dry=c.magic?.focus && m.auraAt!=null && shortOfComponents(c.magic,items);
+  const dry=c.magic?.focus && m.auraAt!=null && shortOfComponents(c,items);
   const magic=(dry || m.auraAt==null && !c.magic?.focus) && magicNeeds(c,items,room);
   const first=magic && magic.coins-magic.reserve>=75 && magic.wanted.some(p=>p.formula ||
     dry && (p.wcid===taper || scarabs.includes(p.wcid)));
@@ -520,8 +522,15 @@ function homeBuyer(c,items) {
 // entering the network. Compare the two walks before spending a recall.
 function homeSpell(c,pose,items) {
   const {memory:m,now,health,magic:s}=c;
+  // Incidental kills on the way out of town should not reset the
+  // departure clock forever. Keep a paying hunt or unknown group.
+  const recent=m.prospects?.recent?.filter(p=>p.at<=now && now-p.at<=120000 && p.gain>0);
+  const weak=recent?.length>=3 && recent.every(p=>{
+    const level=c.research.creatureLevels?.[p.wcid];
+    return level>0 && level<.8*c.stats.level;
+  });
   if (!s?.focus || !(s.tier>=2 && m.auraAt!=null && m.auraAt<=now &&
-      now-m.metrics?.lastXpMs>=90000 && health?.pressure<=.65 && health.deficit<=5 &&
+      (now-m.metrics?.lastXpMs>=90000 || weak) && health?.pressure<=.65 && health.deficit<=5 &&
       (!health.vitae || health.vitae.multiplier>=Math.fround(.95)) &&
       c.bot.host.TryGetBurden?.()<=95) ||
       m.prospects?.open || m.dungeons?.open || m.research?.pair || m.burdenHold ||
