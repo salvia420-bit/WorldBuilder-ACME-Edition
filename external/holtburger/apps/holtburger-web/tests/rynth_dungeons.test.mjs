@@ -2557,6 +2557,92 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
       assert.equal(events.filter(e=>e.type==="portal-yield" && e.keep).length,1);
     }
   }
+  // A safe, frequently paid dungeon can clear vitae. The first decision
+  // gives authority to take the network only. Recheck at both landings.
+  for (const mode of ["paid","penalty","peak","entries","charges","uses","armor","elixirs","auras",
+      "injury","capacity","fresh damage","paid once","partial","approach","lost supplies","outside damage"]) {
+    const {c,m,d,events,other}=make(true);
+    const paid={safe:true,via:"East",xp:85000,ms:600000,near:17,end:c.now-180000,attempts:mode==="paid once"?1:3};
+    c.routes={at:c.now,hunts:{[other.lb]:paid}};
+    m.dungeons.sites[other.lb]={entries:mode==="entries"?1:3,encounters:{near:mode==="partial"?7:10,known:10},
+      spentUses:mode==="uses"?19:3,recallLoss:mode==="injury"?18:4};
+    m.dungeons.fieldSince=c.now-300000;
+    m.prospects.recent=[];
+    m.armor={bare:mode==="armor"?2048:0};
+    if (mode==="fresh damage") m.injury={at:c.now-10000};
+    m.level=c.stats.level=23;
+    if (mode==="peak") other.peak=23;
+    c.health={vitae:{multiplier:Math.fround(mode==="penalty"?.94:.95)},expected:mode==="capacity"?120:118,
+      enduranceReview:{expected:173},pressure:.5,deficit:4};
+    c.bot.combat.underAttack=()=>false;
+    c.pack=()=>({kits:2,kitUses:mode==="charges"?19:32,burdenPercent:93});
+    const stock={quest:"free",active:mode==="auras"?2:4,elixirs:mode==="elixirs"?2:4};
+    c.routeStock=()=>stock;
+    d.consider(pose,items,mode==="approach"?[{...pose,kind:"creature",wcid:5}]:[]);
+    const trip=events.find(e=>e.type==="field-transit-plan");
+    const eligible=["paid","lost supplies","outside damage"].includes(mode);
+    assert.equal(!!trip?.paid?.recovering,eligible,mode);
+    if (!eligible) continue;
+    assert.equal(trip.dungeon,other.lb);
+    const exit={...c.research.dungeons.network.towns[0].gate,kind:"portal",guid:102};
+    d.arrival(hall.objCellId);
+    m.elapsed+=10000;
+    d.observe(hall,items,[exit]);
+    d.observe(hall,items,[exit]);
+    m.elapsed+=30000;
+    if (mode==="lost supplies") stock.elixirs=2;
+    d.arrival(outside.objCellId);
+    d.observe(outside,items,[]);
+    if (mode==="lost supplies") {
+      assert.equal(m.dungeons.open,undefined);
+      continue;
+    }
+    assert.equal(m.dungeons.open.returnFloor,79);
+    if (mode==="outside damage") c.stats.vitals[1].current=97;
+    d.observe(outside,items,[{...entrance,kind:"portal",guid:103}]);
+    if (mode==="outside damage") {
+      assert.equal(m.dungeons.open,undefined);
+      assert.equal(events.findLast(e=>e.type==="dungeon-result").reason,"withdrawal");
+    } else {
+      assert.equal(m.dungeons.open.phase,"approach");
+      m.elapsed+=60000;
+      d.arrival(insideOther.objCellId);
+      d.observe(insideOther,items,[]);
+      assert.equal(m.dungeons.open.phase,"inside");
+      m.elapsed+=11000;
+      c.stats.vitals[1].current=79;
+      d.observe(insideOther,items,[]);
+      assert.equal(m.dungeons.open.reason,"reserve");
+    }
+  }
+  for (const mode of ["depleted","recent","short","stale","under attack","contract","first minute"]) {
+    const {c,m,other,events}=make(true);
+    const field={active:true,canUpgrade:false,finish(reason){this.active=false;this.reason=reason;}};
+    const study=dungeonStudy(c,field);
+    const paid={safe:true,via:"East",xp:277138,ms:2813693,near:55,end:c.now-180000,attempts:8};
+    c.routes={at:c.now,hunts:{[other.lb]:paid}};
+    m.dungeons.sites[other.lb]={entries:10,encounters:{near:25,known:25},spentUses:3,recallLoss:2};
+    m.dungeons.fieldSince=c.now-600000;
+    m.prospects.recent=[];
+    m.prospects.open={start:c.now-270000,arrived:c.now-(mode==="first minute"?59000:170000),
+      recovering:true,challenge:true,contract:mode==="contract",matched:4,near:4,target:20};
+    m.armor={bare:0};
+    m.level=c.stats.level=23;
+    c.health={vitae:{multiplier:.96},expected:118,enduranceReview:{expected:173},pressure:.35,deficit:3};
+    c.bot.combat.underAttack=()=>mode==="under attack";
+    c.pack=()=>({kits:3,kitUses:34,burdenPercent:93});
+    c.routeStock=()=>({quest:"free",active:4,elixirs:3});
+    if (mode==="stale") m.returnPoint.at=c.now-7200001;
+    const here={...pose,objCellId:mode==="short"?0x45220001:0x47220001};
+    for(const ms of [165000,145000,123000,mode==="recent"?75000:104000])
+      evidence(m.prospects,"combat-yield",{wcid:44,gain:5200,pose:here,at:c.now-ms});
+    study.consider(here,items,[]);
+    const trip=events.find(e=>e.type==="field-transit-plan");
+    const eligible=["depleted","short","stale"].includes(mode);
+    assert.equal(!!trip?.paid?.recovering,eligible,mode);
+    assert.equal(field.reason,eligible?"upgrade":undefined,mode);
+    if (eligible) assert.equal(trip.recall,mode==="depleted",mode);
+  }
   // Six out of six peers can still be a very poor current hunt.
   // With no fights left in the sample the same safe route remains valid.
   for (const mode of ["cheaper","near","contact","trial","wins","weak","late","slower","unknown",

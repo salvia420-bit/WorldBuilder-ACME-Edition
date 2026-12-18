@@ -381,6 +381,20 @@ function sparseHunt(c,pose,live) {
   }
 }
 
+// After a death the pressure score remembers the hit for 15 minutes.
+// Check the actual reduced capacities and supplies before allowing a
+// previously profitable, lower-level dungeon to clear the penalty.
+function recoveryStock(c) {
+  const {health,stats,memory:m}=c,hp=stats.vitals[1],st=stats.vitals[3];
+  if (!(health?.vitae?.multiplier>=Math.fround(.95) && health.expected>0 &&
+      health.enduranceReview?.expected>0 && hp.max>=.94*health.expected &&
+      st.max>=.94*health.enduranceReview.expected && health.pressure<=.65 && health.deficit<=5 &&
+      !(m.injury?.at>c.now-90000) && m.armor?.bare===0)) return false;
+  const pack=c.pack(),stock=c.routeStock?.();
+  return pack?.kits>0 && pack.kitUses>=20 && pack.burdenPercent<=100 &&
+    stock?.active>=3 && stock.elixirs>=3 && stock.quest==="free";
+}
+
 // Long-lived level mix and quiet wilderness are different questions.
 // A profitable personal circuit can be worth repeating even after a
 // good series of field kills. Compare equal units, including the whole
@@ -389,8 +403,10 @@ export function payingHunts(c,pose,live) {
   const {routes,now,memory:m,research,stats}=c;
   const history=m.dungeons, levels=research.creatureLevels;
   const ms=Math.min(720000,now-(history?.fieldSince ?? m.metrics?.exitMs));
+  const recovering=!!c.health?.vitae;
   if (!routes?.hunts || c.routeStale || !(now>=routes.at && now-routes.at<=30000 && ms>=120000) ||
-      !levels || !Array.isArray(live) || c.health?.vitae || c.bot.combat.underAttack?.()!==false ||
+      !levels || !Array.isArray(live) || c.bot.combat.underAttack?.()!==false ||
+      recovering && !(recoveryStock(c) && clearForRecall(c,pose,live)) ||
       live.some(p=>p.kind==="creature" && nearLevel(stats.level,levels[p.wcid]) && distance(pose,p)<=96))
     return;
   const outdoor=m.prospects?.recent;
@@ -406,10 +422,12 @@ export function payingHunts(c,pose,live) {
         !prior || prior.until>now || prior.deaths || prior.closeCall || prior.pathMisses ||
         !(mix?.near>=3 && mix.near>=.8*mix.known) || prior.reason==="withdrawal" ||
         !(prior.recallLoss<=.25*stats.vitals[1].max)) continue;
+    if (recovering && !(row.attempts>=2 && prior.entries>=2 && mix.near>=8 &&
+        prior.recallLoss<=.15*stats.vitals[1].max && prior.spentUses<=c.pack().kitUses/2)) continue;
     const tripRate=rate(row.xp,row.ms);
     if (tripRate<=fieldRate || row.near*ms<near*row.ms) continue;
     (paid ??= {})[lb]={via:row.via,tripRate,fieldRate,attempts:row.attempts,
-      tripMs:row.ms,fieldMs:ms,tripNear:row.near,fieldNear:near};
+      tripMs:row.ms,fieldMs:ms,tripNear:row.near,fieldNear:near,recovering:recovering || undefined};
   }
   return paid;
 }
@@ -423,11 +441,13 @@ function connectedSite(c,landing,grounds,destination,live,paid) {
   const hp=stats.vitals[1],level=stats.level,pack=c.pack();
   if (!grounds?.length || !outside(landing) || !c.bot.host.RecallToLifestone ||
       !(hp.current>=.95*hp.max && staminaFraction(stats)>=.75 && pack?.kits>0 && pack.kitUses>=8 &&
-        pack.burdenPercent<150 && health?.pressure<=.35 && health.deficit<=3) ||
-      health.vitae || m.withdrawing || m.danger?.until>c.now || m.cooldown.recall>c.now ||
+        pack.burdenPercent<150 && (health?.vitae ? paid && recoveryStock(c) :
+          health?.pressure<=.35 && health.deficit<=3)) ||
+      m.withdrawing || m.danger?.until>c.now || m.cooldown.recall>c.now ||
       c.bot.combat.locked || c.bot.combat.underAttack?.()) return;
   const sites=research.dungeons.sites.filter(s=>{
-    if (paid && !paid[s.lb] || s.shortcut || s.entrances.length!==1 || s.entrances[0].building ||
+    if (paid && !paid[s.lb] || health.vitae && !(paid[s.lb]?.recovering && s.peak<level) ||
+        s.shortcut || s.entrances.length!==1 || s.entrances[0].building ||
         destination!=null && s.lb!==destination || distance(landing,s.entrances[0])>600) return false;
     const prior=m.dungeons?.sites[s.lb];
     return !prior?.closeCall && !prior?.deaths && !prior?.pathMisses && !s.alternatePeak &&
@@ -492,10 +512,15 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
   // Recovery already seeks a calm spot. A contact here may preclude a
   // recall now, without precluding the break itself. Recheck at selection
   // and once again immediately before the actual recall order.
+  // A 620 m walk back to the network crossed a dangerous group. A
+  // measured home landing was 86 m from that same gate. Charge the
+  // ordinary recall estimate plus a margin before shortening the walk.
+  const homeWalk=distance(home,nearHome);
   const recall=now>=home.at && now-home.at<=7200000 && !(m.recallAfter>now) &&
-    distance(pose,local)>720 && distance(home,nearHome)<=180 && (afterRest || clearForRecall(c,pose,live));
+    distance(pose,local)>(review.paid ? homeWalk+240 : 720) && homeWalk<=180 &&
+    (afterRest || clearForRecall(c,pose,live));
   const via=recall ? nearHome : local;
-  const approach=recall ? distance(home,nearHome)+120 : distance(pose,local);
+  const approach=recall ? homeWalk+120 : distance(pose,local);
   let best,survey;
   const eligible=c.routes && !afterRest ? [] : undefined;
   for (const town of network.towns) {
@@ -530,23 +555,25 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     // including the neighbours of a different type.
     const known=m.yields?.[plan.wcid];
     if (c.health.vitae) {
+      const from=recall ? home:pose;
+      if (crossesHazard(worldXY(from.objCellId,from.x,from.y),worldXY(via.objCellId,via.x,via.y),
+          approachHazards(c,research.regional || [],live,recall ? home : undefined))) continue;
+      plan.recovering=true;
+      plan.reserveUses=plan.dungeon ? 20 : 8;
+    }
+    if (c.health.vitae && !plan.paid?.recovering) {
       // A familiar pair below the character's level may still be in
       // the peer band. Check both walks and require two distinct
       // placements with no nearby extra spawns or generators.
       if (!(plan.target>=.75*c.stats.level && plan.target<c.stats.level &&
           known?.n>=6 && known.sum>0 && plan.metres<=800 && plan.samples===2 &&
           !plan.exposure?.penalty && recoveryCapacity(c))) continue;
-      const from=recall ? home:pose;
-      if (crossesHazard(worldXY(from.objCellId,from.x,from.y),worldXY(via.objCellId,via.x,via.y),
-          approachHazards(c,research.regional || [],live,recall ? home : undefined))) continue;
       const neighbours=town.grounds.filter(p=>{
         const [x,y]=worldXY(p.objCellId,p.x,p.y);
         return Math.hypot(x-plan.center[0],y-plan.center[1])<=96;
       });
       if (neighbours.length!==2 || !neighbours.every(p=>p.wcid===plan.wcid && p.via==="placed") ||
           distance(neighbours[0],neighbours[1])<1) continue;
-      plan.recovering=true;
-      plan.reserveUses=8;
     }
     const familiar=plan.target<.8*c.stats.level && known?.n>=6 && known.sum>0 &&
       c.health.pressure<=.2 && plan.metres<=800 && town.grounds.filter(p=>{
@@ -942,16 +969,18 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   }
   const onward=!inHub && !group && !afterRest && history?.transferAfter>c.now && pack?.kits>=2 && pack.kitUses>=20 &&
     suppliedTown(c,pose,live);
-  const readyToTravel = (viaHub || research.dungeons.network) && !inHub && c.bot?.host?.RecallToLifestone &&
-    hp.current >= .9*hp.max && (afterRest || stamina>=.65) && stress<=.4 &&
-    (!health?.vitae || research.dungeons.network && recoveryCapacity(c)) &&
-    health?.deficit<=3 && pack?.kitUses>=(research.dungeons.network ? 5 : 6) && pack.burdenPercent<150 &&
+  const canDepart = (viaHub || research.dungeons.network) && !inHub && c.bot?.host?.RecallToLifestone &&
+    hp.current >= .9*hp.max && (afterRest || stamina>=.65) &&
+    pack?.kitUses>=(research.dungeons.network ? 5 : 6) && pack.burdenPercent<150 &&
     (onward || !(history?.transferAfter>c.now)) && !(m.cooldown.recall>c.now);
+  const readyToTravel=canDepart && stress<=.4 && health?.deficit<=3 &&
+    (!health.vitae || research.dungeons.network && recoveryCapacity(c));
   // A failed field search cools down other field searches. A personal
   // dungeon with a better measured rate has its own respawn clock.
   const explore=readyToTravel && !(m.prospects?.challengeAfter>c.now);
   const sample=explore && encounterReview(c);
-  const paidHunts=readyToTravel && !onward && pack.burdenPercent<=100 && pack.kitUses>=8 &&
+  const paidHunts=(readyToTravel || canDepart && research.dungeons.network && health?.vitae) &&
+    !onward && pack.burdenPercent<=100 && pack.kitUses>=8 &&
     payingHunts(c,pose,live);
   const sparse=explore && !group && !onward && research.dungeons.network && !health?.vitae &&
     pack.burdenPercent<=100 && pack.kitUses>=8 && sparseHunt(c,pose,live);
@@ -1541,10 +1570,11 @@ export function dungeonStudy(c,field) {
       via:connection?.name,trophy:best.trophy,paid,trial:best.trial,sparse:connection?.outdoor?.sparse,
       viaPassage:connection?.town && connection.outdoor?.dungeon===site.lb ?
         connection.outdoor.passage : undefined,
-      gate: best.gate, shortcut: best.shortcut, direct:best.direct, level: c.stats.level, returnFloor:best.returnFloor,
+      gate: best.gate, shortcut: best.shortcut, direct:best.direct, level: c.stats.level,
+      returnFloor:paid?.recovering ? Math.max(best.returnFloor || 0,Math.ceil(.7*c.stats.vitals[1].max)):best.returnFloor,
       stepUp:!!(best.demonstrated || best.firstTier || best.trial), shorter:best.shorter, redirects };
     const pack = c.pack();
-    emit("dungeon-plan", { ...best, paid, baseline, hurdle, level: c.stats.level, redirects, via:run.via,
+    emit("dungeon-plan", { ...best, paid, baseline, hurdle, level: c.stats.level, redirects, via:run.via,returnFloor:run.returnFloor,
       hp: c.stats.vitals[1].current, stamina: c.stats.vitals[3].current, targetHp: c.health?.target,
       kits: pack?.kits, kitUses: pack?.kitUses, prepMs:run.prepMs,
       refs: [...site.refs, ...(best.shortcut ? hub.refs : []),
@@ -1569,10 +1599,12 @@ export function dungeonStudy(c,field) {
       !walk.awardNearby && !walk.recentPeer && !(walk.placed>=2) && !walk.matched && !walk.near &&
       walk.mix?.total>=6 && walk.mix.matches*3<walk.mix.total && c.now-walk.start>=30000;
     const distant=walk?.arrived==null && walk?.remaining>=1000 && c.now-walk.start>=90000;
+    // A recovery group paid four times in a minute, followed by four
+    // minutes of circling it. A fresh receipt or a live peer still wins.
+    const depleted=walk?.recovering && walk.arrived<=c.now-90000 && walk.left==null;
     const compare=committed && walk?.challenge && !walk.short && !walk.trial && !walk.contract &&
-      !walk.recovering && !walk.localWins && !walk.corroborated && c.routes?.hunts &&
-      (thin || distant) &&
-      !(m.prospects.recent || []).some(p=>p.at>=walk.start && p.at<=c.now &&
+      (depleted || !walk.recovering && !walk.localWins && !walk.corroborated && (thin || distant)) &&
+      c.routes?.hunts && !(m.prospects.recent || []).some(p=>p.at>=(depleted?c.now-90000:walk.start) && p.at<=c.now &&
         p.gain>0 && nearLevel(c.stats.level,c.research.creatureLevels?.[p.wcid]));
     if (run || committed && !compare || state.recovery || c.now < check || c.needsGrounds?.(pose) ||
         field && !field.active && c.research.trade && m.shopAfter>c.now && m.shopAfter<=c.now+3000 ||
@@ -1597,7 +1629,7 @@ export function dungeonStudy(c,field) {
       // Use the same network estimate as route selection, plus the
       // time for a full ordinary recall when the gate is near home.
       const transit=route.direct ? 10000 : route.home ? 105000 : 85000;
-      if (!(thin && route.direct) && !(distant && (approach+plan.metres)*200+transit<walk.remaining*200)) return;
+      if (!depleted && !(thin && route.direct) && !(distant && (approach+plan.metres)*200+transit<walk.remaining*200)) return;
     }
     const shop=field && !field.active && !route && !assessment.delivery && !eligible[0]?.trophy &&
       scrollRest(c,pose,items,live,admission(c),c.pack());
@@ -1992,8 +2024,9 @@ export function dungeonStudy(c,field) {
         // Validate the same destination from the real landing. The new
         // run needs a fresh arrival signal before it can claim entry.
         const transfer=run;
+        const {dungeon,paid}=transfer.outdoor;
         const next=transfer.level===c.stats.level &&
-          connectedSite(c,pose,site.grounds,transfer.outdoor.dungeon,live);
+          connectedSite(c,pose,site.grounds,dungeon,live,paid && {[dungeon]:paid});
         finish(next ? "arrived" : "reassess");
         if (next) select([next],transfer.baseline,.65,0,transfer);
         return;
@@ -2108,7 +2141,7 @@ export function dungeonStudy(c,field) {
     if (m.withdrawing || m.fatigue || hp.current < .55 * hp.max || staminaFraction(c.stats) < .15)
       return leave("withdrawal",pose);
     if (run.via && (hp.current<.9*hp.max || staminaFraction(c.stats)<.55 ||
-        c.pack()?.kitUses<6 || c.health?.vitae || c.health?.pressure>.4))
+        c.pack()?.kitUses<6 || (c.health?.vitae ? !run.paid?.recovering || !recoveryStock(c) : c.health?.pressure>.4)))
       return leave("withdrawal",pose);
     if (["prepare","transit"].includes(run.phase)) {
       if (duration > 25000) leave("transfer-failed",pose);
