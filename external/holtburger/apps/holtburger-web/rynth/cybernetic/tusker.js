@@ -42,12 +42,17 @@ export function tuskerGuide(page,index,conflicts,sites,listed) {
   }
 }
 
-// Start with a single melee encounter. A trial never creates a peer
-// receipt. Distinct, measured wins at 60 can justify trying 80 later.
+// Start with one melee encounter. Harder kills keep their real levels.
+// Distinct, measured wins at 60 can justify trying 80 later.
 export function tuskerTrial(c,site,live) {
   if (!site.tusker?.trial || !site.exits?.length || !Array.isArray(live)) return;
   const {stats,memory:m,now,health,bot}=c, hp=stats.vitals[1],st=stats.vitals[3];
   const history=m.dungeons, last=history?.sites?.[site.lb], pack=c.pack();
+  // The first Habitat trip broke a full-health lock on seeing three
+  // Liberators. A clean return without a fight permits one further
+  // observation after the cooldown. Charge both trips.
+  const retry=site.peak===60 && last?.entries===1 && last.reason==="crowded" &&
+    last.test?.wins===0 && last.spentUses===0 && last.recallLoss<=.25*hp.max;
   if (!(stats.level>=30 && stats.level<site.peak && site.peak<=80 && hp.max>=145 &&
       hp.current>=.97*hp.max && st.current>=.8*st.max && hp.max>=.95*health?.expected &&
       health.pressure<=.3 && health.deficit<=3 && !health.vitae && m.armor?.bare===0 &&
@@ -56,7 +61,7 @@ export function tuskerTrial(c,site,live) {
       bot.host.RecallToLifestone && bot.combat.underAttack?.()===false && !bot.combat.locked) ||
       m.huntHand || m.assignment || m.prospects?.open || m.magicSwap || m.headChange ||
       m.cooldown["hunt-equip"]>now || m.cooldown.recall>now || history?.testAfter>now ||
-      last?.deaths || last?.closeCall || last?.until>now || last?.entries && !last.test?.safe ||
+      last?.deaths || last?.closeCall || last?.until>now || last?.entries && !last.test?.safe && !retry ||
       m.prospects?.losses?.some(p=>now-p.at<900000)) return;
   const stock=c.routeStock?.(),hand=c.tuskerWeapon?.();
   if (!hand || !(stock?.active>=4 && stock.elixirs>=2 && stock.conversion>=2)) return;
@@ -79,10 +84,14 @@ export function tuskerTrial(c,site,live) {
   // Budget a minute in combat and two minutes for both travel legs.
   // A wiki award can motivate a first sample. Only confirmed XP can
   // support a repeat. No trophy, drop or milestone is priced in here.
-  const forecast=last?.test?.rate ?? Math.round(site.tusker.xp/3);
+  const missed=retry ? last.test.duration || 180000 : 0;
+  const forecast=last?.test?.rate || Math.round(60000*site.tusker.xp/(180000+missed));
   if (!(forecast>baseline)) return;
   const quota=last?.test?.safe ? Math.min(4,last.test.wins+1) : 1;
+  const hold=!advanced && stats.skills[6].current>=220 && stats.skills[44].current>=235 &&
+    stock.elixirs>=3 && pack.kitUses>=30 && hp.max>=155;
   return {tier:site.peak,xp:site.tusker.xp,residents:site.population.map(p=>p.wcid),hand,
+    hold,missed,
     // Habitat's first same-floor placement is 37.9 m from the
     // landing. Abode starts with a pair within the 20 m awareness
     // radius, so prefer Habitat for an untested entry.
@@ -98,11 +107,12 @@ export function trialWeapon(run,items) {
 export function testResult(run,result) {
   const t=run.trial, p=run.build;
   if (!t || !p || !result.entered) return;
-  const ms=run.slowestMs, wins=run.testWins || 0, rate=Math.round(60000*(run.testXp || 0)/result.duration);
+  const ms=run.slowestMs, wins=run.testWins || 0, duration=result.duration+(t.missed || 0);
+  const rate=Math.round(60000*(run.testXp || 0)/duration);
   const safe=!!(result.reason==="sampled" && result.landingHp>=.75*p.hp && result.minHp>=.7*p.hp &&
     result.minStamina>=.5*p.stamina && result.recallLoss<=.15*p.hp && result.returnMs<=30000 &&
     result.entryUses-result.remainingUses<=2 && wins>=t.quota && ms>0 && ms<=90000 &&
     rate>t.baseline && !result.closeCall);
   return {tier:t.tier,wcid:t.hand.wcid,damageType:t.hand.damageType,hp:p.hp,stamina:p.stamina,
-    wins,slowestMs:ms,rate,safe};
+    wins,slowestMs:ms,duration,rate,safe};
 }

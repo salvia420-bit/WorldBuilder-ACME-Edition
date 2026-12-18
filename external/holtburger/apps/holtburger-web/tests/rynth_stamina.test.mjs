@@ -38,6 +38,51 @@ function setup() {
   return {c,h,m,hp,st,str,room,vendor,items,events,used,order};
 }
 
+test("a stack of exact stamina elixirs may use supply capacity even at the ordinary loot ceiling",()=>{
+  const {c,h,m,items,room}=setup();
+  m.limitLoot=true;
+  h.TryGetBurden=()=>91;
+  h.TryGetObjectWcid=id=>id===91?2470:378;
+  h.TryGetObjectName=id=>id===91?"Stamina Elixir":"Stamina Potion";
+  h.TryGetPackRoomCached=()=>room;
+  let n=2;
+  h.TryGetObjectIntProperty=(g,k)=>({1:128,12:n,5:75*n})[k];
+  assert.equal(lootFits(c,90),false);
+  assert.equal(lootFits(c,91),true);
+  items.push({...elixir,stackSize:11});
+  assert.equal(lootFits(c,91),false);
+  n=1;
+  assert.equal(lootFits(c,91),true);
+  room.freeItemSlots=2;
+  assert.equal(lootFits(c,91),false);
+  room.freeItemSlots=6;
+  h.TryGetBurden=()=>98;
+  assert.equal(lootFits(c,91),false);
+  h.TryGetBurden=()=>91;
+  h.TryGetObjectName=()=>"Other";
+  assert.equal(lootFits(c,91),false);
+});
+
+test("a verified looted elixir can sustain a harder fight before retreat, respecting user thresholds",()=>{
+  for (const mode of ["use","ordinary","light","early","disabled","custom","unknown","wrong","return"]) {
+    const {c,h,m,items,st,used}=setup();
+    const id=mode==="light"?40:42;
+    const drop={...(id===40?potion:elixir),guid:id};
+    items.push(drop);
+    if(mode!=="unknown") m.loot={[id]:drop.wcid};
+    m.dungeons={open:{phase:mode==="return"?"return":"inside",stepUp:mode!=="ordinary",returnFloor:110}};
+    st.current=mode==="early"?110:100;
+    if(mode==="wrong") h.TryGetObjectIntProperty=(g,k)=>k===89?4:k===90?25:null;
+    const options={getValue:key=>key==="RestamAt"?(mode==="disabled"?0:mode==="custom"?31:30):undefined};
+    const supplies=createSupplies({host:h,now:()=>c.now,log(){},options,subscribe(){}});
+    c.bot.vt={support:{supplies}};
+    const refresh=provision(c),fight={inCombat:true};
+    refresh(items,items);
+    if(supplies.slot.wants(fight)) supplies.slot.tick(fight);
+    assert.deepEqual(used,mode==="use"?[42]:[],mode);
+  }
+});
+
 test("inventory changes refresh live burden between stat snapshots on a hydrated character",()=>{
   let units=17460,bonus=0,strength=120;
   const session={playerBurden:.97,playerStats:()=>({attributes:[1,strength,120,20]}),

@@ -85,16 +85,31 @@ export function lootCeiling(c,items) {
   return Math.min(98,100*(base-20)/base);
 }
 
+// Bottles can use some of the room set aside for shopping. Keep the
+// same load limit and room for a weapon swap or a quest item.
+export function elixirRoom(c,items,n=1) {
+  return !!(items?.length && Number.isInteger(n) && n>0 &&
+    count(items,elixir.wcid)+n<=12 && c.bot.host.TryGetPackRoomCached?.()?.freeItemSlots>reserveSlots &&
+    loadAfter(c,n*elixir.weight)<=98);
+}
+
 // Burden can change several times while a single corpse is open.
 // Check the current reading before sending each new pickup. Keep a
 // margin for a bottle, a quest award or a stale inventory update.
 export function lootFits(c,item) {
   const {memory:m,bot:{host:h}}=c;
   if (!m.quests?.earlyExit) return true;
+  const wcid=h.TryGetObjectWcid?.(item);
+  const name=wcid===elixir.wcid && h.TryGetObjectName?.(item);
+  if (name) {
+    const prop=k=>h.TryGetObjectIntProperty?.(item,k), weight=prop(5);
+    const n=prop(12) ?? (weight===elixir.weight ? 1 : 0);
+    return name===elixir.name && prop(1)===elixir.type &&
+      !(weight>n*elixir.weight) && elixirRoom(c,h.TryGetPlayerInventory?.(),n);
+  }
   if (m.limitLoot) return false;
   // Loot and town purchases share the same target. A free thirteenth
   // kit still takes a slot and competes with the next elixir refill.
-  const wcid=h.TryGetObjectWcid?.(item);
   if (wcid && healingKit({wcid,name:h.TryGetObjectName?.(item)}) &&
       h.TryGetPlayerInventory?.()?.filter(healingKit).length>=kitTarget) return false;
   const burden=h.TryGetBurden?.(), weight=h.TryGetObjectIntProperty?.(item,5);

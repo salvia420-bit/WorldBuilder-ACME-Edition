@@ -118,7 +118,7 @@ export function roomPressure(graph, live, site, level, excluded, depleted, visit
     // beyond melee range. Count distinct, live peers through open
     // passages before committing a tired character to that approach.
     // Never use the wider radius to infer current contact.
-    if (limitOverride===2 || depleted && n>=1 && n<3) n=Math.max(n,scan(id,null,true));
+    if (limitOverride || depleted && n>=1 && n<3) n=Math.max(n,scan(id,null,true));
     // The DAT anchor of a sloped cell is at its low end. Moving to
     // its centre can put us in sight of the group just over the crest.
     if (room.floorZMax - room.floorZMin >= 2) {

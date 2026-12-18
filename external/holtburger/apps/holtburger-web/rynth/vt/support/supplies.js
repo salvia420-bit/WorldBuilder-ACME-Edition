@@ -204,7 +204,8 @@ export function createSupplies(deps = {}) {
       .map(({ guid, wcid, type, combatAt, retryAfterZero }) => ({ guid, wcid, type, sessionOnly: true,
         retryAfterZero: type === "HealthKit" && retryAfterZero === true,
         combatAt: type === "HealthKit" && Number.isInteger(combatAt) &&
-          combatAt > 60 && combatAt <= 85 ? combatAt : undefined }));
+          combatAt > 60 && combatAt <= 85 ? combatAt :
+          type==="StaminaPotion" && wcid===2470 && combatAt===50 ? 50 : undefined }));
     st.plan = null;
   }
   function entries() {
@@ -336,10 +337,11 @@ export function createSupplies(deps = {}) {
     const thr = axisThreshold(ax, fighting);
     const ordinary = thr > 0 && pct < thr;
     // A campaign with a high return reserve may need one of its own
-    // kits sooner. Never extend this to profile entries, other axes,
+    // kits or stamina elixirs sooner. Never extend this to profile entries,
     // idle use, or an explicitly disabled or nonstandard combat line.
-    const advance = e => e.sessionOnly && e.type === "HealthKit" && pct <= e.combatAt;
-    const early = !ordinary && ax.axis === "hp" && fighting && thr === ax.combatDflt &&
+    const advance = e => e.sessionOnly && (ax.axis==="hp" && e.type==="HealthKit" ||
+      ax.axis==="stam" && e.type==="StaminaPotion") && pct<=e.combatAt;
+    const early = !ordinary && fighting && thr === ax.combatDflt &&
       list.some(advance);
     // The separate emergency line is inclusive, applies to listed health
     // kits and potions outside magic mode, and leaves normal healing alone.

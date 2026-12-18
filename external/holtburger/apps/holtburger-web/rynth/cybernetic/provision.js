@@ -250,7 +250,7 @@ export function provision(c) {
       // The server appraises a particular object. A five-dose refill
       // and a leftover single share a WCID but need separate replies.
       // Keep the original per-template limit for incidental loot.
-      const request=paid ? guid : -wcid;
+      const request=paid || wcid===2470 ? guid : -wcid;
       if (result?.wcid !== wcid || result.awaiting && h.TryGetObjectAppraisal?.(guid)) {
         const flags = h.TryGetObjectDescFlags?.(guid);
         if (item.itemType === IT.MISC && !(flags & FOOD)) continue;
@@ -265,7 +265,7 @@ export function provision(c) {
           }
           if (requested.has(request) && c.now < requested.get(request) + 5000) continue;
           // A delayed response can still qualify this exact stack.
-          if (paid && requested.has(request)) info.awaiting=true;
+          if ((paid || wcid===2470) && requested.has(request)) info.awaiting=true;
         }
         result = { wcid, ...info };
         assessed.set(guid, result);
@@ -286,7 +286,9 @@ export function provision(c) {
       // VT normally tops off idle stamina at 95%. Hold a bottle for
       // the point where a few swings could strand the next kit use.
       if (autonomous && result.type==="StaminaPotion") {
-        if (fraction<=.25) bottles.push({guid,wcid,type:result.type,boost:result.boost});
+        const early=step && wcid===2470 && result.boost===65 && vitals[VITAL.STAMINA].max-stamina>=65;
+        if (fraction<=.25 || early && fraction<=.50)
+          bottles.push({guid,wcid,type:result.type,boost:result.boost,...(early && {combatAt:50})});
         continue;
       }
       if (vital && (vital.max - vital.current >= result.boost || vital.current < vital.max * .6))

@@ -28,7 +28,7 @@ import { readiness } from "./readiness.js";
 import { itemSheet, itemTraining, magicRank } from "./item_magic.js";
 import { lifeSheet, lifeTraining, lifeRank, lifeInventory } from "./life_magic.js";
 import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_shop.js";
-import { lootCeiling, lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
+import { elixirRoom, lootCeiling, lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
 import { rationNeeds, rationOrder, rationTraining, rationRank, rationCraft } from "./rations.js";
 import { weaponMagic, weaponReadiness } from "./weapon_magic.js";
 import { buyerEntrance, buyerOrder, recordRoute, scoutOrder } from "./route_policy.js";
@@ -505,7 +505,8 @@ export function drive(c) {
       }
     }
     lastLoot = m.metrics.loot;
-    bot.loot.deferNewCorpses = hold || c.urgentHeal || light && !bot.loot.trophy && !(study && armorRoom(c)) ||
+    const bottles=light && study && m.dungeons?.open?.phase==="inside" && elixirRoom(c,items);
+    bot.loot.deferNewCorpses = hold || c.urgentHeal || light && !bot.loot.trophy && !bottles && !(study && armorRoom(c)) ||
       withdrawing || conserving || !!study?.travelling || !!dungeon?.travelling ||
       !!m.roaming?.departing || m.deferLootUntil > c.now || (m.pending?.kind === "unwear") ||
       !!m.headChange || m.pending?.kind === "removeHead" ||

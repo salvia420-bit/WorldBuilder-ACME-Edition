@@ -964,7 +964,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
       if (trial) {
         results.push({lb:s.lb,name:s.name,score:trial.score,mean:s.mean,peak:s.peak,n:s.n,
           nearShare:fit.near,gate:s.shortcut,shortcut:true,trial,entries:prior?.entries || 0,
-          reserve:Math.ceil(.8*stats.vitals[3].max),returnFloor:Math.ceil(.8*hp.max)});
+          reserve:Math.ceil(.8*stats.vitals[3].max),returnFloor:Math.ceil((trial.hold ? .72:.8)*hp.max)});
         continue;
       }
     }
@@ -1628,7 +1628,7 @@ export function dungeonStudy(c,field) {
       staminaFraction(c.stats) < (site.peak>=c.stats.level*.9 ? .55:.35) || state.sites[run.lb]?.closeCall ||
       !!run.returnFloor && hp.current < run.returnFloor + .12 * hp.max;
     return roomPressure(graph,live,site,c.stats.level,excluded,limited,run.cells,c.research.landscape?.doorRange,
-      run.trial ? 2 : undefined);
+      run.trial ? run.trial.hold ? 4 : 2 : undefined);
   }
 
   // An arrival in a crowded cell can leave the very first lock active
@@ -1637,7 +1637,7 @@ export function dungeonStudy(c,field) {
   // enemies already below the finishing threshold.
   function releaseGroup(pose,live) {
     const {combat,host,loot}=bot, id=combat.locked;
-    const urgent=run.trial && ["crowded","reserve","withdrawal","stamina","dry"].includes(run.reason);
+    const urgent=run.trial && ["crowded","reserve","withdrawal","stamina","dry","sampled"].includes(run.reason);
     if (!id || !urgent && (run.reason!=="crowded" || !(run.maxCrowd>=4)) || run.attempts || run.released ||
         run.entry==null || !(c.now-run.exit>=500) || pose.objCellId>>>16!==run.lb ||
         bot.kernel?.action!=="Combat" || !host.RecallToLifestone || m.cooldown.recall>c.now ||
@@ -1899,12 +1899,25 @@ export function dungeonStudy(c,field) {
       if (warning) return leave(warning,pose);
       if (run.returnFloor && hp.current <= run.returnFloor) return leave("reserve",pose);
       if (run.trial) {
-        if (!trialWeapon(run,items) || c.health?.vitae || !(c.pack()?.burdenPercent<=100))
+        const pack=c.pack();
+        if (!trialWeapon(run,items) || c.health?.vitae || !(pack?.burdenPercent<=100 && pack.kitUses>=6))
           return leave("reserve",pose);
+        if (!(run.buffCheck>c.now)) {
+          run.buffCheck=c.now+3000;
+          if (!(c.routeStock?.()?.active>=4)) return leave("reserve",pose);
+        }
         if (bot.combat.locked) run.firstContact ??= c.now;
-        if (staminaFraction(c.stats)<.55) return leave("stamina",pose);
+        const supplied=run.trial.hold && items.some(i=>i.wcid===2470 && i.stackSize>0);
+        if (staminaFraction(c.stats)<(supplied ? .30:.55)) return leave("stamina",pose);
         if (run.firstContact && c.now-run.firstContact>=60000) return leave("dry",pose);
-        if (!bot.combat.locked && run.testWins>=run.trial.quota) return leave("sampled",pose);
+        // Let a stocked specialist finish the current group when a
+        // second monster locks immediately. Do not walk to a new room.
+        if (run.testWins>=run.trial.quota && (!bot.combat.locked || !run.trial.hold ||
+            run.testWins>=Math.max(3,run.trial.quota))) {
+          const looting=bot.loot && !bot.combat.locked && c.now-run.lastTest<8000 &&
+            bot.combat.underAttack?.()===false && (c.now-run.lastTest<1500 || bot.loot.state!=="SCAN");
+          if (!looting) return leave("sampled",pose);
+        }
       }
       if (run.collected && !bot.combat.locked) return leave("trophy",pose);
       // A combat lock can postpone the next route choice until after a
@@ -2038,7 +2051,7 @@ export function dungeonStudy(c,field) {
     if (!run) return choices;
     if (run.phase==="surface") return run.surface ? [run.surface]:[];
     if (run.phase === "inside") {
-      if (run.trial && !graph?.has(pose.objCellId)) return [];
+      if (run.trial && (!graph?.has(pose.objCellId) || run.testWins>=run.trial.quota)) return [];
       const pressure = pressureAt(graph,live,excluded);
       const goals = roomGoals(graph,pose,trophyChoices(c,pose,choices,graph),run,m,excluded,pressure);
       run.maxAhead=Math.max(run.maxAhead || 0,pressure.maximum);

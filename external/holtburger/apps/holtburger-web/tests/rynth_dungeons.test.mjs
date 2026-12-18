@@ -115,11 +115,13 @@ test("a first melee trial cannot skip preparation, a verified exit or a better c
 });
 
 test("the first higher-level Tusker visit counts real combat, recall and group risk",()=>{
-  for (const mode of ["paid","crowd","loss","swap","slow","wrong","expired"]) {
+  for (const mode of ["paid","crowd","limited","hold","drop","bottle","loss","swap","slow","wrong","expired"]) {
     const {d,c,m,bag,stock,cell,area,events}=habitat();
+    if(mode==="limited") stock.elixirs=2;
     assert.ok(d.consider(pose,bag,[]),mode);
     const run=m.dungeons.open;
     assert.equal(run.trial.quota,1);
+    assert.equal(run.trial.hold,mode!=="limited");
     if(mode==="swap") bag[1].equipMask=0;
     const ticket=d.order(pose,bag,true,[]);
     if(mode==="swap") {
@@ -140,22 +142,45 @@ test("the first higher-level Tusker visit counts real combat, recall and group r
     m.elapsed+=62000;
     d.arrival(cell.objCellId);
     const graph=new Map([[cell.objCellId,{pos:cell,neighbors:[],doors:[]}]]);
-    const pack=[1,2].map(guid=>({...cell,kind:"creature",wcid:22519,guid,x:cell.x+guid}));
-    d.observe(cell,bag,mode==="crowd"?pack:[],graph,new Set());
-    if (mode==="crowd") {
+    const count=mode==="crowd"?4:mode==="limited"?2:["hold","drop","bottle"].includes(mode)?3:0;
+    const pack=[1,2,3,4].slice(0,count).map(guid=>({...cell,kind:"creature",wcid:22519,guid,x:cell.x+guid}));
+    d.observe(cell,bag,pack,graph,new Set());
+    if (["crowd","limited"].includes(mode)) {
       assert.equal(run.reason,"crowded");
-      assert.equal(run.maxPresent,2);
+      assert.equal(run.maxPresent,count);
       continue;
     }
     assert.equal(run.phase,"inside");
-    c.bot.combat.locked=true;
+    c.bot.combat.locked=1;
     m.elapsed+=8000;
-    d.observe(cell,bag,[],graph,new Set());
+    if (mode==="drop") c.stats.vitals[1].current=116;
+    if (mode==="bottle") {
+      bag.push({wcid:2470,guid:90,stackSize:3});
+      // Gradual use can spend the elixir. Sudden loss of a third of
+      // the bar in 20 s still triggers normal dungeon recovery.
+      m.elapsed+=15000;
+      c.stats.vitals[3].current=102;
+    }
+    d.observe(cell,bag,pack,graph,new Set());
+    if (mode==="drop") {assert.equal(run.reason,"reserve");continue;}
+    assert.equal(run.phase,"inside");
+    if (mode==="bottle") {
+      c.stats.vitals[3].current=65;
+      d.observe(cell,bag,pack,graph,new Set());
+      assert.equal(run.reason,"stamina");
+      continue;
+    }
     m.elapsed+=mode==="slow"?61000:30000;
     if(mode!=="slow") {
       m.lastXp+=17500;
       m.metrics.kills++;
       indoorReceipt(run,{at:c.now,wcid:mode==="wrong"?1484:22519,creatureLevel:60,level:34,gain:17500,pose:cell});
+      if(mode==="hold") {
+        c.bot.combat.locked=2;
+        d.observe(cell,bag,pack.slice(1),graph,new Set());
+        assert.equal(run.phase,"inside");
+        assert.equal(run.maxPresent,3);
+      }
       c.bot.combat.locked=false;
     }
     d.observe(cell,bag,[],graph,new Set());
@@ -174,9 +199,23 @@ test("the first higher-level Tusker visit counts real combat, recall and group r
     d.observe(pose,bag,[]);
     const result=events.find(e=>e.type==="dungeon-result");
     assert.equal(result.test.rate,Math.round(17500*60/128));
-    assert.equal(result.test.safe,mode==="paid");
+    assert.equal(result.test.safe,mode!=="loss");
     assert.equal(result.test.slowestMs,30000);
     assert.deepEqual(m.dungeons.sites[area.lb].test,result.test);
+  }
+});
+
+test("only one repeat after an empty crowded trip, paying for the failed visit too",()=>{
+  const {c,m,area}=habitat();
+  const last=m.dungeons.sites[area.lb]={reason:"crowded",entries:1,recallLoss:40,spentUses:0,
+    until:c.now-1,test:{wins:0,rate:0,hp:161,stamina:220,duration:74517,damageType:16,safe:false}};
+  const trial=()=>tuskerTrial(c,area,[]);
+  assert.equal(trial().forecast,Math.round(17500*60000/(180000+74517)));
+  for (const [k,v] of [["entries",2],["spentUses",1],["deaths",1],["until",c.now+1000],
+    ["reason","reserve"],["recallLoss",41],["closeCall",true]]) {
+    const prev=last[k];last[k]=v;
+    assert.equal(trial(),undefined,k);
+    last[k]=prev;
   }
 });
 
