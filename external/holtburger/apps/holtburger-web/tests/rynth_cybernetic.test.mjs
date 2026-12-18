@@ -4599,6 +4599,46 @@ test("vital advancement waits for both a rank baseline and settled XP", () => {
   assert.equal(confirmed(order, { stats: s }), true);
 });
 
+test("dashboard carries forward only this pilot's verified combat, XP and recent vitals", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { watchStats } = await import("../rynth/cybernetic/watch_stats.mjs");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE events(seq INTEGER PRIMARY KEY, type TEXT, data TEXT);
+    CREATE TABLE entity(wcid INTEGER, kind TEXT, name TEXT, level INTEGER);
+    CREATE TABLE conflict(wcid INTEGER);
+    INSERT INTO entity VALUES (1,'creature','Hunter',30),(2,'creature','Private',27),(3,'creature','Rat',4);
+    INSERT INTO conflict VALUES (2);`);
+  const insert = db.prepare("INSERT INTO events(type,data) VALUES(?,?)");
+  const pose = { objCellId:0x15160008, x:90, y:100 };
+  for (const [type,data] of [
+    ["sample",{ at:500, hp:15, pose }], ["xp",{ at:1000, gain:999 }],
+    ["death",{ at:2000 }], ["xp",{ at:1441000, gain:450 }],
+    ["combat-yield",{ at:1441000, wcid:1, level:25, gain:450, creatureLevel:30 }],
+    ["sample",{ at:1499500, hp:45, pose }],
+  ]) insert.run(type, JSON.stringify(data));
+  const stats = watchStats(db,db);
+  const memory = { elapsed:1501000, lastXp:520, level:26, metrics:{ kills:7 }, account:"Private" };
+  const events = [2,3,1].map(wcid=>({ type:"combat-yield", at:1501000, wcid, level:26,
+    name:"Private", creatureLevel:wcid===3 ? 4:27, gain:20 }));
+  events.push({ type:"xp", gain:60, at:1501000 },{ type:"chat", text:"Private" });
+  const data = stats({ memory, events, pose, hp:49, action:"Private", stock:{ active:2 } });
+  assert.deepEqual([data.near,data.matched,data.unknown,data.deathsRecent],[1,2,2,1]);
+  assert.deepEqual(data.distribution,[30,4]);
+  assert.deepEqual(data.bars.slice(-2),[450,60]);
+  assert.equal(data.xp,510);
+  assert.equal(data.auras,2);
+  assert.deepEqual(data.vitals.map(row=>row[1]),[45,49]);
+  assert.equal(data.trail.length,2);
+  assert.ok(!JSON.stringify(data).includes("Private"));
+  memory.elapsed+=2000;
+  const inside=stats({ memory, pose:{ ...pose,objCellId:0x15160100 } });
+  assert.equal(inside.trail.length,1);
+  assert.equal(inside.deathsRecent,0);
+  memory.elapsed+=1500000;
+  assert.equal(stats({ memory }).recent.length,0);
+});
+
 test("focused viewer uses one native 1080p H.264 stream without publishing a game handle", async t => {
   assert.ok(browserOptions(true, false, true).args.includes("--window-size=1920,1080"));
   const viewer = await openViewer(0, "http://127.0.0.1:8765", false, true);

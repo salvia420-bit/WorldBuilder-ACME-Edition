@@ -1056,6 +1056,20 @@ forwards its video with silent stereo audio, with no inset or stats bar.
 Use the same local preview step before passing `--youtube`. Stop and
 restart this sender if the focused camera closes.
 
+For four live panels around one game, add `--dashboard` to the campaign
+command alongside `--watch --focus`. Keep `--focus` on the sender. The
+game renders at 1472 × 828 in the centre of the 1920 × 1080 video. Chromium
+draws the panels before encoding, so they appear in both the local preview
+and the broadcast. Omit `--dashboard` for full-frame gameplay.
+
+The counters use the last 25 minutes of this character's played time.
+Fights count combat XP awards. The near-level percentage uses only awards
+with a verified creature level, between 80% and 120% of the player's
+level at the time. Unmatched awards appear separately. Vital traces and
+the travel trail span three minutes. The trail resets on transfers. The
+panels show in-game coordinates and pack counts. They exclude chat,
+account information, other pilots and operator settings.
+
 The viewer is available to processes on the host. Keep it on loopback.
 For YouTube, follow [YouTube's encoder guide](https://support.google.com/youtube/answer/2907883?hl=en).
 Keep the stream key in OBS when using OBS. The campaign and its viewer

@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
+import { watchPanel } from "./watch_panel.mjs";
 
 export function browserOptions(render, headed = false, focus = false) {
   const args = ["--mute-audio"];
@@ -23,7 +24,7 @@ export function overlayData({ memory, hp, action, state }) {
     xp: m.xp - (m.exitXp || 0), kills: m.kills, deaths: m.deaths };
 }
 
-export async function openViewer(port, gameOrigin, inset = false, focus = false) {
+export async function openViewer(port, gameOrigin, inset = false, focus = false, dashboard) {
   const codec = focus ? "avc1.64002a" : "vp8";
   const html = readFileSync(new URL("viewer.html", import.meta.url), "utf8").replace("{{codec}}", codec);
   const viewers = new Set();
@@ -87,9 +88,25 @@ export async function openViewer(port, gameOrigin, inset = false, focus = false)
   return {
     url: "http://127.0.0.1:" + port + "/",
     get connected() { return producer?.readyState === WebSocket.OPEN; },
-    attach: page => page.evaluate(publishCanvas, { url: "ws://127.0.0.1:" + port + publishPath, inset, focus, codec }),
+    async attach(page) {
+      const panel=dashboard && await page.evaluateHandle(watchPanel);
+      try {
+        return await page.evaluate(publishCanvas, {url:"ws://127.0.0.1:"+port+publishPath, inset, focus, codec, panel});
+      } finally { await panel?.dispose(); }
+    },
     update(sample) {
-      latest = JSON.stringify(overlayData(sample));
+      if (dashboard) {
+        // Retain observations during camera reconnects. A failed overlay
+        // update must never disconnect the player.
+        try {
+          const stats = dashboard(sample);
+          if (producer?.readyState === WebSocket.OPEN && producer.bufferedAmount < 65536)
+            producer.send(JSON.stringify(stats));
+        } catch {
+          console.warn("Skipped gameplay dashboard update");
+        }
+      }
+      latest = JSON.stringify({...overlayData(sample),dashboard:dashboard ? true:undefined});
       for (const client of viewers) if (client.bufferedAmount < 1024 * 1024) client.send(latest);
     },
     close() {
@@ -103,7 +120,7 @@ export async function openViewer(port, gameOrigin, inset = false, focus = false)
 
 // Runs inside the game tab after entering the world. Capture just the 3D
 // canvas, never the page, other windows, system audio or microphone.
-async function publishCanvas({ url, inset, focus, codec }) {
+async function publishCanvas({ url, inset, focus, codec, panel }) {
   const canvas = document.getElementById("canvas");
   if (!canvas?.captureStream || !window.VideoEncoder || !window.MediaStreamTrackProcessor)
     throw new Error("Canvas capture requires Chromium with WebCodecs");
@@ -122,7 +139,10 @@ async function publishCanvas({ url, inset, focus, codec }) {
     socket.onerror = () => reject(new Error("Could not connect to local viewer"));
   });
   let active = false, key = true, lastKey = -Infinity;
-  socket.onmessage = e => { active = e.data === "start"; key = true; };
+  socket.onmessage = e => {
+    if (panel && e.data.startsWith("{")) return panel.update(JSON.parse(e.data));
+    active = e.data === "start"; key = true;
+  };
   const track = canvas.captureStream(config.framerate).getVideoTracks()[0];
   const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
   const encoder = new VideoEncoder({
@@ -145,7 +165,9 @@ async function publishCanvas({ url, inset, focus, codec }) {
         try {
           if (!active || encoder.encodeQueueSize > 2 || socket.bufferedAmount > 1048576) continue;
           const keyFrame = key || value.timestamp - lastKey >= 1000000;
-          encoder.encode(value, { keyFrame });
+          const decorated=panel?.frame(value);
+          try { encoder.encode(decorated || value, { keyFrame }); }
+          finally { decorated?.close(); }
           if (keyFrame) lastKey = value.timestamp;
           key = false;
         } finally { value.close(); }
@@ -159,5 +181,5 @@ async function publishCanvas({ url, inset, focus, codec }) {
   pump().catch(() => {});
   return { renderer: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
     width: config.width, height: config.height, codec, framerate: config.framerate,
-    canvas: [canvas.width, canvas.height], focused: document.hasFocus(), visible: !document.hidden };
+    canvas: [canvas.width, canvas.height], dashboard:!!panel, focused: document.hasFocus(), visible: !document.hidden };
 }

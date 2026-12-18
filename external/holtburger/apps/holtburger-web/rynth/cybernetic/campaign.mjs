@@ -14,6 +14,7 @@ import { campaignFolder, Store, createCampaign, localAtlas, lookupFacts, support
 import { formatTrials, trialEvidence } from "./evidence.mjs";
 import { evaluate, switchbacks } from "./evaluate.mjs";
 import { openViewer, browserOptions } from "./watch.mjs";
+import { watchStats } from "./watch_stats.mjs";
 import { collectEvidence, worldModel } from "./knowledge.mjs";
 import { routeBusy, routeFeed, routeSnapshot, routeWorld, campaigns } from "./route_feed.mjs";
 import { routeModes } from "./route_policy.js";
@@ -27,6 +28,7 @@ const { positionals: [command, ...ids], values } = parseArgs({ allowPositionals:
   one: { type: "boolean" }, "settle-seconds": { type: "string", default: "360" },
   watch: { type: "boolean" }, headed: { type: "boolean" }, "watch-port": { type: "string", default: "8770" },
   focus: { type: "boolean" },
+  dashboard: { type: "boolean" },
   autonomous: { type: "boolean" },
   protocol: { type: "boolean" },
   "checkpoint-minutes": { type: "string", default: "1" },
@@ -47,7 +49,7 @@ const checkpointMinutes = checkpointInterval(Number(values["checkpoint-minutes"]
 const settle = Number(values["settle-seconds"]) * 1000;
 const render = !!(values.watch || values.headed);
 const watchPort = Number(values["watch-port"]);
-const viewport = values.focus ? { width: 1920, height: 1080 } :
+const viewport = values.dashboard ? { width: 1472, height: 828 } : values.focus ? { width: 1920, height: 1080 } :
   values.inset ? { width: 640, height: 360 } : { width: 1280, height: 720 };
 const variants = ["baseline", "explore", "atlas", "adaptive"];
 const git = args => execFileSync("git", args, { encoding: "utf8" }).trim();
@@ -229,7 +231,8 @@ async function run(store) {
   try {
     if (values.watch) {
       const origin = new URL(supervisor.bootUrl({ account: "", password: "" })).origin;
-      viewer = await openViewer(watchPort, origin, values.inset, values.focus);
+      viewer = await openViewer(watchPort, origin, values.inset, values.focus,
+        values.dashboard ? watchStats(store.db,atlas) : undefined);
       console.error("Local gameplay viewer " + viewer.url);
     }
     const learningStart = store.memory?.elapsed || 0;
@@ -411,6 +414,7 @@ if (values.autonomous && (!["start","resume"].includes(command) || values.expedi
 if (values.protocol && render) throw new Error("Protocol mode cannot render video");
 if (values.inset && !values.watch) throw new Error("--inset requires --watch");
 if (values.focus && (!values.watch || values.inset)) throw new Error("--focus requires --watch without --inset");
+if (values.dashboard && !values.focus) throw new Error("--dashboard requires --watch --focus");
 if (values["town-tasks"] && (values.expedition || !["start", "resume"].includes(command) ||
     (command === "start" && (values.variant !== "adaptive" || !["Sanamar", "Holtburg"].includes(values.town)))))
   throw new Error("Use --town-tasks on an adaptive Sanamar or Holtburg run without an expedition");
