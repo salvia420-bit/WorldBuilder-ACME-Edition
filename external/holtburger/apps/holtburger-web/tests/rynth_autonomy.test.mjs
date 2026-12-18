@@ -1354,6 +1354,48 @@ test("a lock between goals can finish a peer encounter at the sample boundary wi
   }
 });
 
+test("a paid site releases a quiet scout on a dry second pass and keeps fresh fights",()=>{
+  for (const mode of ["loop","lower","fresh","near","contact","moving","unknown","unseen",
+      "first","brief","old","attack","busy","pending","hunt","quest","recovery"]) {
+    const {c,m,s,target,options,events,study}=rangeFixture();
+    c.stats.level=21;
+    c.research={creatureLevels:{8:8,44:20},regional:[]};
+    c.pack=()=>({kits:1,kitUses:6});
+    c.bot={combat:{locked:0}};
+    assert.ok(study.steer(options,pose)[0].journey);
+    m.elapsed+=100000;
+    study.observe(target);
+    const arrived=m.elapsed;
+    evidence(s,"combat-yield",{at:arrived,gain:3000,pose:target,wcid:44});
+    m.lastXp+=3000;
+    m.elapsed+=100000;
+    if (["fresh","lower"].includes(mode)) evidence(s,"combat-yield",{
+      at:m.elapsed-89999,gain:500,pose:target,wcid:mode==="lower"?8:44});
+    c.goal={kind:mode==="hunt"?"hunt":"scout"};
+    c.bot.combat.locked=mode==="busy"?2:0;
+    if (mode==="pending") m.pending={kind:"talk"};
+    if (mode==="quest") s.open.contract=true;
+    if (mode==="recovery") s.open.recovering=true;
+    const [x,y]=s.open.center;
+    m.roaming={recent:[{at:mode==="brief"?m.elapsed-29999:mode==="old"?arrived-1:arrived,
+      xy:[x+(mode==="moving"?25:24),y]}]};
+    if (mode==="first") m.roaming.recent=[];
+    if (mode!=="unseen") c.fieldContext=()=>({underAttack:mode==="attack",within12:+(mode==="contact"),
+      peers:0,unknown:+(mode==="unknown"),above120:0});
+    study.observe(target,mode==="near"?[{...target,x:target.x+82,kind:"creature",wcid:44}]:[]);
+    const stop=["loop","lower"].includes(mode);
+    assert.equal(study.active,!stop,mode);
+    if (stop) {
+      const result=events.at(-1);
+      assert.equal(result.reason,"depleted");
+      assert.equal(result.near,1);
+      assert.equal(result.duration,200000);
+      assert.equal(result.fieldXp,3000);
+      assert.ok(s.cooldowns[0].until>m.elapsed);
+    }
+  }
+});
+
 test("a live peer survives a replan mid-approach only during a bounded productive walk", () => {
   const {c,m}=rangeFixture();
   c.stats.level=29;

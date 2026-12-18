@@ -8,7 +8,7 @@ import { poorAward } from "./yields.js";
 import { contractQuarry, reportLocations } from "./contracts.js";
 import { recordHunt } from "./recall_magic.js";
 import { selectRoute } from "./route_policy.js";
-import { fieldKey } from "./route_graph.js";
+import { fieldKey, nearLevel } from "./route_graph.js";
 import { routeExposure } from "./landscape.js";
 import { awareness, exposure, weakContacts } from "./awareness.js";
 
@@ -1169,6 +1169,23 @@ export function fieldStudy(c) {
     run.near = arrivals.filter(n=>n >= run.level*.8 && n <= run.level*1.2).length;
     run.known = arrivals.filter(n=>n>0).length;
   }
+  // One early peer used to buy five minutes of circling. End the
+  // sample only on a second pass after a full dry search interval.
+  // A new receipt, even across the edge of the site, resets the clock.
+  function searched(pose,live) {
+    if (!run.near || run.left!=null || run.recovering || run.short || run.contract || run.trial ||
+        run.target<.8*run.level || c.now-run.arrived<90000 || c.goal?.kind!=="scout" ||
+        m.pending || m.assignment || m.danger?.until>c.now || c.bot?.combat?.locked ||
+        !Array.isArray(live)) return false;
+    const scan=c.fieldContext?.(pose);
+    if (!(scan?.underAttack===false && scan.within12===0 && scan.peers===0 &&
+        scan.above120===0 && scan.unknown===0)) return false;
+    const here=xy(pose), peer=p=>nearLevel(run.level,c.research.creatureLevels[p.wcid]);
+    return m.roaming?.recent?.some(p=>p.at>=run.arrived && c.now-p.at>=30000 &&
+      gap(p.xy,here)<=24) && !live.some(p=>p.kind==="creature" && outside(p) &&
+      peer(p) && gap(xy(p),here)<=96) &&
+      !s.recent.some(p=>p.at<=c.now && c.now-p.at<90000 && peer(p));
+  }
   // A single intermediate receipt can otherwise strand a recovered
   // character here for the entire five-minute comparison. Once there
   // has been time to sample a group, allow a newly viable peer area.
@@ -1200,10 +1217,10 @@ export function fieldStudy(c) {
     const comparisonRate = duration ? Math.max(0,xp-(run.contactXp || 0))*60000/duration : 0;
     const fieldXp=run.arrived==null ? undefined :
       Math.max(0,(run.departureXp ?? m.lastXp)-run.landingXp-(run.siteContactXp || 0));
-    const better = reason === "measured" && comparisonRate > run.rate;
+    const better = (reason === "measured" || reason === "depleted") && comparisonRate > run.rate;
     // A productive field can exhaust stamina. Review it after a break
     // instead of imposing the same two-hour delay as an empty search.
-    const promising = run.near >= 2 && ["fatigue","measured","left"].includes(reason) &&
+    const promising = run.near >= 2 && ["fatigue","measured","depleted","left"].includes(reason) &&
       !m.withdrawing && c.stats.vitals[1].current >= .55 * c.stats.vitals[1].max;
     recordHunt(c,run.passage,{near:run.near,known:run.known,level:run.level,
       gain:fieldXp ?? 0,duration,baseline:run.rate,safe:promising});
@@ -1357,6 +1374,12 @@ export function fieldStudy(c) {
             if (pursuingPeer(c,pose,live)) return;
           }
           return finish("no-match");
+        }
+        if (searched(pose,live)) {
+          // Do not immediately steer back to the same paid group.
+          const group=productiveGroup(c,pose,live);
+          if (group) returning={at:group.at,until:c.now};
+          return finish("depleted");
         }
         // Keep the useful group while no better option is available.
         // Once equipped and recovered, recheck the local ACC sample
