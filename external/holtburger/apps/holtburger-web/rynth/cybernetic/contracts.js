@@ -121,9 +121,34 @@ export function contractSteps(rules, inputs, candidates, actor, add, aims, have)
 export function contractQuarry(c) {
   const task=c.memory.assignment;
   if (!task || !(task.progress<task.count) || task.report) return;
+  return assignmentRule(c,task)?.quarry;
+}
+
+function assignmentRule(c,task) {
   return c.research.contracts?.find(({subject,value:r})=>subject===task.subject &&
     r.contact===task.contact && r.count===task.count && r.target===task.target &&
-    r.minimum<=c.stats.level && r.quarry?.length)?.value.quarry;
+    r.minimum<=c.stats.level && r.quarry?.length)?.value;
+}
+
+// The last kill can leave the player well outside the 260 m contact
+// search. Return to an observed bind near the collector. Only the
+// normal conversation and reward checks can retire the assignment.
+export function reportRecall(c,pose,live) {
+  const {memory:m,now,stats,bot:{host,combat}}=c,task=m.assignment,home=m.returnPoint;
+  const outside=p=>p?.objCellId && (p.objCellId&65535)>0 && (p.objCellId&65535)<=64;
+  if (!task || task.report || !(task.count>0 && task.progress===task.count && task.last<=now) ||
+      !outside(home) || !outside(pose) || !(now>=home.at && now-home.at<=7200000) ||
+      !m.quests.earlyExit || m.recallAfter>now || m.cooldown.recall>now ||
+      m.contractWait?.[task.subject]>now || m.cooldown["talk:"+task.contact+":report:"+task.subject]>now ||
+      m.pending || m.withdrawing || m.fatigue || m.recoveringSince!=null || m.danger?.until>now ||
+      m.dungeons?.open || m.prospects?.open || m.injury?.at>now-45000 || !host.RecallToLifestone ||
+      combat.locked || combat.underAttack?.()!==false || !(host.nearbyRangeM>=48 || host.nearbyRangeM===0) ||
+      !Array.isArray(live) || live.some(p=>p.kind==="creature" && !(distance(pose,p)>48))) return;
+  const hp=stats.vitals[1],st=stats.vitals[3];
+  if (!(hp.current>=.9*hp.max && st.current>=.55*st.max)) return;
+  const places=assignmentRule(c,task)?.locations;
+  if (places?.filter(p=>distance(home,p)<=200).length===1 &&
+      places.every(p=>distance(pose,p)>420)) return task.subject;
 }
 
 export function reviewContract(c) {

@@ -4,6 +4,7 @@ import { distance } from "./trail.js";
 import { isEnvCellId, worldXY, worldToOutdoorCell } from "../nav_frame.js";
 import { SCHOOL } from "../skill_cap.js";
 import { preparationTier, studyTier, travelSpells } from "./item_magic.js";
+import { reportRecall } from "./contracts.js";
 
 const outside=p=>!!p?.objCellId && (p.objCellId & 65535)>0 && (p.objCellId & 65535)<=64;
 const matches=(p,q)=>outside(p) && outside(q) && distance(p,q)<=12;
@@ -26,13 +27,13 @@ const available=(c,gate)=>gate?.wcid>0 && gate.name && Number.isInteger(gate.mas
 
 // A first life stone measurement can start five points sooner.
 // Keep a spare cast and physical recall. Never lower an escape cap.
-function quietTravel(c,pose,live,stone=false) {
+function quietTravel(c,pose,live,stone=false,report=false) {
   const {memory:m,magic:s,stats,bot:{combat,host},now}=c;
   if (!s || !(preparationTier(c)>s.tier ||
       stone && s.tier===2 && s.tie && s.recall && m.magicReturnAt==null &&
       s.current>=115 && studyTier(c)===3 && c.life.conversion.current>=50)) return false;
   const hp=stats?.vitals?.[1], st=stats?.vitals?.[3];
-  return outside(pose) && !m.assignment && !m.pending &&
+  return outside(pose) && (!m.assignment || report) && !m.pending &&
     !m.withdrawing && !m.fatigue && m.recoveringSince==null && !(m.danger?.until>now) &&
     !(m.injury?.at>now-45000) && !c.health?.vitae && !combat.locked &&
     host.RecallToLifestone && combat.underAttack?.()===false &&
@@ -104,8 +105,9 @@ export function linkedRecall(c,pose,order,live) {
   if (order?.kind!=="recall" || !pose?.objCellId || !h.CastSelf ||
       !matches(link,m.returnPoint) || !(link.at<=c.now) ||
       (!isEnvCellId(pose.objCellId) && distance(link,pose)<=24)) return;
-  const practice=!order.rescue && !order.returnTrip && (order.buyer || order.supplier || order.network) &&
-    quietTravel(c,pose,live,true);
+  if (order.report && reportRecall(c,pose,live)!==order.report) return;
+  const practice=!order.rescue && !order.returnTrip && (order.buyer || order.supplier || order.network || order.report) &&
+    quietTravel(c,pose,live,true,!!order.report);
   const spell=ready(c,"recall",practice);
   if (spell) return {...order,spell,landing:point(link)};
 }

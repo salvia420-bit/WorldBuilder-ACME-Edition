@@ -216,7 +216,7 @@ export function transactions(c) {
       if (!order.returnTrip) {
         // Preserve the travel delay for ordinary errands. Using the
         // town network must not consume the one emergency exit.
-        if (order.network || order.supplier || order.buyer) m.rescueAfter ??= m.recallAfter ?? 0;
+        if (order.network || order.supplier || order.buyer || order.report) m.rescueAfter ??= m.recallAfter ?? 0;
         else m.rescueAfter=c.now+900000;
         m.recallAfter=c.now+900000;
       }
@@ -474,7 +474,7 @@ export function transactions(c) {
         if (m.magicLink && !sameLanding(m.magicLink,pose)) delete m.magicLink;
       } else {
         m.magicReturnAt=c.now;
-        if (!p.returnTrip && !p.rescue && (p.network || p.buyer || p.supplier))
+        if (!p.returnTrip && !p.rescue && (p.network || p.buyer || p.supplier || p.report))
           m.recallAfter=c.now+180000;
       }
       // A rescued hunter may already be back beside a merchant. A

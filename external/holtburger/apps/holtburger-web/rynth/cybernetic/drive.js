@@ -27,6 +27,7 @@ import { development, healthPriority, travelPriority } from "./development.js";
 import { readiness } from "./readiness.js";
 import { itemSheet, itemTraining, magicRank } from "./item_magic.js";
 import { stoneGoal } from "./recall_magic.js";
+import { reportRecall } from "./contracts.js";
 import { lifeSheet, lifeTraining, lifeRank, lifeInventory } from "./life_magic.js";
 import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_shop.js";
 import { elixirRoom, lootCeiling, lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
@@ -1749,8 +1750,9 @@ export function drive(c) {
       const canSupply=lab && !trip && !dungeon?.active && !study?.active && !lab.onMission;
       const supplier = canSupply && supplyReturn(c,pose,items,live);
       const buyer=canSupply && !supplier && buyerReturn(c,pose,items,live);
+      const report=lab && !trip && !dungeon?.active && !study?.active && reportRecall(c,pose,live);
       if (adaptive && !dungeon?.active && !combat.locked && h.RecallToLifestone &&
-          (supplier || buyer || stranded(buildings.get(region)?.graph, pose, m, doors,live,
+          (supplier || buyer || report || stranded(buildings.get(region)?.graph, pose, m, doors,live,
              (h.nearbyRangeM>=48 || h.nearbyRangeM===0) && combat.underAttack?.()===false) ||
            (!trip && sealedFloor(buildings.get(region)?.graph, pose, m, live)) ||
            (refreshed() && c.now - m.lastRefresh >= 30000 && pinned()))) {
@@ -1765,7 +1767,7 @@ export function drive(c) {
         if (supplier) emit("supply-return",{ key:supplier,metres:distance(pose,m.returnPoint) });
         if (buyer) emit("buyer-return",{key:buyer,metres:distance(pose,m.returnPoint)});
         const order={ kind: "recall", key: "recall", from: pose, supplier:supplier || undefined,
-          buyer:buyer || undefined };
+          buyer:buyer || undefined, report:report || undefined };
         if (!enchant?.travel(pose,live,items,order)) tx.issue(order);
         return;
       }

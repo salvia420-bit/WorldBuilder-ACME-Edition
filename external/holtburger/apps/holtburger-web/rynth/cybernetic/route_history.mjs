@@ -354,7 +354,7 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
         }
       }
     }
-    if (type==="contract-accepted" || type==="contract-completed" || type==="task-count") progress++;
+    if (type==="contract-accepted" || type==="contract-count" || type==="contract-completed" || type==="task-count") progress++;
     // A resumed controller can inherit a preparation or approach from
     // an earlier session. Its duration spans both fragments. Preserve
     // the measured time in each, but neither is a complete trip.

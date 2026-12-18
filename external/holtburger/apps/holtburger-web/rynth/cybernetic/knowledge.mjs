@@ -397,7 +397,9 @@ export function worldModel(db, observations = []) {
     const quarry = names.get(target.name).filter(p => p.kind === "creature" && !conflicts.has(p.wcid)).map(p => p.wcid);
     if (quarry.length && !conflicts.has(contacts[0].wcid))
       contracts.push({ ...e, refs: refs(e, reward, ...levels), value: { ...e.value, minimum, quarry, target: target.name,
-        contact: contacts[0].wcid, npc: contacts[0].name, reward: number(reward.value) } });
+        contact: contacts[0].wcid, npc: contacts[0].name, reward: number(reward.value),
+        locations:db.prepare(`SELECT cell objCellId,x,y,z FROM placement
+          WHERE wcid=? AND via='placed' AND (cell&65535) BETWEEN 1 AND 64`).all(contacts[0].wcid) } });
   }
   const listed = {};
   for (const e of edges) if (e.predicate === "listedXp") {

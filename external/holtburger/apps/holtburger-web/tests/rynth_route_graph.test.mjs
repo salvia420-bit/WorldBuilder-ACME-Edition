@@ -310,6 +310,15 @@ test("resuming midway through preparation does not produce a short completed tri
   assert.equal(tripWeight(j.trips).resolved,0);
 });
 
+test("server quota progress breaks a dry loop without creating a combat receipt",()=>{
+  const {j,send}=replay();
+  const before=j.progress;
+  send(1,"contract-count",{subject:"Patrol",progress:15});
+  assert.equal(j.progress,before+1);
+  assert.equal(j.open.combatXp,0);
+  assert.equal(j.open.matched,0);
+});
+
 test("a pincer has a pickup, a separate delivery and at most one paid reward",()=>{
   const {j,send}=replay();
   const trophy={wcid:10844,recipient:10842,listedXp:750000};

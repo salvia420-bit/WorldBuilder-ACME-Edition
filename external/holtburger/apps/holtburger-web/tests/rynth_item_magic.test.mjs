@@ -1673,6 +1673,39 @@ test("Portal Recall uses the last personal crossing, keeps it through NoRecall a
   assert.equal(check(),undefined);
 });
 
+import {reportRecall} from "../rynth/cybernetic/contracts.js";
+test("a distant completed quota can use the proven life stone without retiring the task",()=>{
+  const {c,m,row,sheet,items,stone,pose,landing}=traveller();
+  row.current=row.base=121;
+  m.auraAt=c.now-1000;
+  c.stats.vitals[5].max=116;
+  c.life={conversion:{training:2,current:62}};
+  items.find(p=>p.wcid===20631).stackSize=18;
+  sheet();
+  m.magicLink={...stone,at:c.now};
+  const task=m.assignment={subject:"Patrol",contact:33805,target:"Mukkir",count:15,progress:14,last:c.now};
+  const locations=[{...pose,x:pose.x+110}];
+  c.research.contracts=[{subject:task.subject,value:{...task,minimum:10,quarry:[33804],locations}}];
+  const order={kind:"recall",from:landing,report:task.subject};
+  const ask=(live=[])=>linkedRecall(c,landing,order,live);
+  assert.equal(ask(),undefined);
+  task.progress=15;
+  assert.equal(reportRecall(c,landing,[]),task.subject);
+  assert.equal(ask().spell,1635);
+  assert.equal(linkedRecall(c,landing,{...order,report:"Other"},[]),undefined);
+  assert.equal(reportRecall(c,pose,[]),undefined);
+  assert.equal(ask([{...landing,kind:"creature"}]),undefined);
+  locations.push(pose);
+  assert.equal(ask(),undefined);
+  locations.pop();
+  m.recallAfter=c.now+1;
+  assert.equal(ask(),undefined);
+  delete m.recallAfter;
+  m.returnPoint.at=c.now-7200001;
+  assert.equal(ask(),undefined);
+  assert.equal(m.assignment,task);
+});
+
 test("a supplied caster can measure a first sheltered life stone trip before tier III",()=>{
   const {c,m,host,row,sheet,items,stone,pose,landing}=traveller();
   row.current=row.base=119;
