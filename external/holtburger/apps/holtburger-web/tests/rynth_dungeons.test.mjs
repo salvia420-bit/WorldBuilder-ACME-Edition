@@ -2837,7 +2837,8 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
   // A distant walk can start just before the reserve for a better
   // town connection is met. Compare again before walking past it.
   for (const mode of ["advance","ordinary","closer","new","poor","few","contact","arrived",
-      "transfer","paid-group","recovering","pending","stamina","hazard"]) {
+      "transfer","paid-group","recovering","pending","stamina","hazard",
+      "unpaid","unpriced","unverified","paid","placed","personal","local","transferred","nearby-peer"]) {
     const {c,m,events,other}=make(true);
     const field={active:true,canUpgrade:false,finish(reason){this.active=false;this.reason=reason;}};
     const d=dungeonStudy(c,field);
@@ -2856,12 +2857,20 @@ test("a nearby exit is one leg of a peer dungeon trip and cannot establish dunge
     m.prospects.open={start:c.now-7000,challenge:true,target:20,remaining:mode==="closer"?980:1180,
       sparse:mode!=="ordinary",viaTown:mode==="transfer"?"East":undefined,
       localWins:mode==="paid-group",recovering:mode==="recovering",arrived:mode==="arrived"?c.now:undefined};
+    if (["unpaid","unpriced","unverified","paid","placed","personal","local","transferred","nearby-peer"].includes(mode)) {
+      Object.assign(m.prospects.open,{sparse:false,source:"sighting",samples:3,recentPeer:true,
+        awardNearby:mode==="unverified"?undefined:mode==="paid",placed:mode==="placed"?2:undefined,
+        personal:mode==="personal"?1:undefined,local:mode==="local",viaHub:mode==="transferred"});
+      if (mode!=="unpriced") paid.xp=50000;
+      if (mode==="nearby-peer") evidence(m.prospects,"combat-yield",{wcid:44,gain:3000,pose,at:c.now-2000});
+    }
     if (mode==="pending") m.pending={kind:"use"};
     if (mode==="stamina") c.stats.vitals[3].current=100;
     d.consider(pose,[],mode==="hazard"?[{...pose,kind:"creature",wcid:5}]:[]);
     const trip=events.find(e=>e.type==="field-transit-plan");
-    assert.equal(trip?.dungeon,mode==="advance"?other.lb:undefined,mode);
-    assert.equal(field.reason,mode==="advance"?"upgrade":undefined,mode);
+    const upgrade=mode==="advance" || mode==="unpaid";
+    assert.equal(trip?.dungeon,upgrade?other.lb:undefined,mode);
+    assert.equal(field.reason,upgrade?"upgrade":undefined,mode);
   }
   // Six out of six peers can still be a very poor current hunt.
   // With no fights left in the sample the same safe route remains valid.

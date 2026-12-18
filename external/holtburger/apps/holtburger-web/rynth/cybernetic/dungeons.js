@@ -1695,8 +1695,13 @@ export function dungeonStudy(c,field) {
     // A sparse field claimed a 1.18 km walk two stamina points
     // before a proven dungeon became available. Recheck while the
     // whole trip can still beat the walk to the first encounter.
-    const sparse=walk?.sparse===true && !walk.viaTown && !walk.viaHub;
-    const distant=walk?.arrived==null && walk?.remaining>=1000 && (sparse || c.now-walk.start>=90000);
+    const localWalk=walk && !walk.viaTown && !walk.viaHub;
+    const sparse=localWalk && walk.sparse===true;
+    // Several sightings can describe the same unpaid lead. A recent
+    // win against another species alone cost Clean a five-minute search.
+    const unpaid=localWalk && walk.source==="sighting" && walk.awardNearby===false &&
+      !walk.local && !walk.personal && !(walk.placed>=2);
+    const distant=walk?.arrived==null && walk?.remaining>=1000 && (sparse || unpaid || c.now-walk.start>=90000);
     // A recovery group paid four times in a minute, followed by four
     // minutes of circling it. A fresh receipt or a live peer still wins.
     const depleted=walk?.recovering && walk.arrived<=c.now-90000 && walk.left==null;
