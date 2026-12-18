@@ -432,18 +432,29 @@ export function trappedTraveller(c) {
         hold.damage>=.22*hp.max && hp.current>=.35*hp.max)
       return { stalledMs:now-hold.at, lost:hold.peak-hp.current, damage:hold.damage,
         hp:hp.current, stamina:c.stats.vitals[3].current };
-    // A traveller at full health can still be pinned at zero stamina.
-    // Only allow the earlier exit after three different scout headings
-    // failed at this same stop. Small incidental awards can reset the
-    // ordinary progress timer without bringing the walker any closer.
-    if (fading && stamina<=.05 && now-hold.at>=60000 && hold.hits>=3 && now-hold.hit<=6000 &&
-        hold.peak-hp.current>=.06*hp.max && hp.current>=.7*hp.max && blockedScoutHere(m,pose) &&
+    // Fresh regenerated the damage from a Kilif Zefir between shots
+    // yet spent the last 50 stamina without moving. Still require three
+    // failed scout headings at this stop and a current attack. Never
+    // cancel a combat lock or issue an order during a retreat.
+    hold.energy ??= st?.current;
+    if (fading && stamina<=.15 && now-hold.at>=60000 && hp.current>=.7*hp.max && blockedScoutHere(m,pose) &&
         kernel?.action==="Progression" && (!c.goal || c.goal.kind==="scout") && !m.withdrawing &&
         !loot?.pendingItem && !loot?.reservePickup && !c.killPending && !supplyBusy(c) &&
         Object.entries(m.places || {}).filter(([key,p])=>key.startsWith("scout:") && p.outcome==="blocked" &&
-          p.at>=hold.at && p.at<=now).length>=3)
-      return {stalledMs:now-hold.at,lost:hold.peak-hp.current,damage:hold.damage,
-        hp:hp.current,stamina:c.stats.vitals[3].current,blocked:true};
+          p.at>=hold.at && p.at<=now).length>=3) {
+      const result={stalledMs:now-hold.at,lost:hold.peak-hp.current,damage:hold.damage,
+        hp:hp.current,stamina:st.current,blocked:true};
+      if (stamina<=.05 && hold.hits>=3 && now-hold.hit<=6000 && result.lost>=.06*hp.max) return result;
+      if (!run?.supplier && !run?.dungeon && !run?.surface && !m.prospects?.open && !m.dungeons?.open &&
+          m.returnPoint.at<=now && now-m.returnPoint.at<=7200000 && pose.cellResolved!==false &&
+          !isEnvCellId(m.returnPoint.objCellId) && host?.RecallToLifestone && !host.snap?.busy && !host.snap?.castBusy &&
+          c.bot.combat.underAttack?.()===true && hold.hits>=3 && now-hold.hit<=15000 &&
+          (hold.energy-st.current>=.04*st.max || stamina<=.05) && m.metrics.lastXpMs<=now-45000) {
+        const group=fieldFoes(host,pose,live), p=group[0], level=c.research?.creatureLevels?.[p?.wcid];
+        if (group.length===1 && level>0 && level<.8*c.stats.level && distance(pose,p)>4)
+          return {...result,pinned:true,wcid:p.wcid,staminaLoss:hold.energy-st.current};
+      }
+    }
     if (staminaFraction(c.stats)<=.05 && now-hold.at >= 20000 && hold.hits >= 2 && now-hold.hit <= 10000 &&
         hp.current <= hp.max*.7 && hold.peak-hp.current >= hp.max*.06)
       return { stalledMs:now-hold.at, lost:hold.peak-hp.current, hp:hp.current, stamina:c.stats.vitals[3].current };

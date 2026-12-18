@@ -277,6 +277,39 @@ test("minor awards do not hide a pinned, exhausted traveller who failed three sc
     assert.equal(replay(change),undefined);
 });
 
+test("repeated blocked scouts can leave the Zefir even when regeneration covers each hit",()=>{
+  for (const change of ["fading","empty","two","calm","moving","peer","more","locked","usage","shop","energy","advanced","door","no-hits"]) {
+    const {c,m,bot,hp}=setup("Progression"), start=1000000,check=trappedTraveller(c);
+    c.stats.level=27;
+    c.stats.vitals[3].max=198;
+    hp.max=137;
+    m.returnPoint={...pose,x:pose.x-200,at:start-30000};
+    m.roaming.barriers=[{at:start+55000,here:[171*192+pose.x,205*192+pose.y],z:pose.z}];
+    m.metrics.lastXpMs=change==="advanced"?start+57000:start-60000;
+    for(let i=1;i<=3;i++) m.places["scout::"+i]={at:start+18000*i,outcome:"blocked"};
+    if (change==="two") delete m.places["scout::1"];
+    const p={...pose,kind:"creature",wcid:2610,name:"Kilif Zefir",guid:61,x:pose.x+14};
+    const live=change==="more"?[p,{...p,guid:62}]:change==="door"?[p,{...pose,kind:"door"}]:[p];
+    c.research.creatureLevels[2610]=change==="peer"?25:15;
+    bot.combat.underAttack=()=>change!=="calm";
+    if(change==="locked")bot.combat.locked=61;
+    if(change==="usage")m.pending={kind:"buy"};
+    if(change==="shop")m.fatigue={supplier:true};
+    c.goal=goal;
+    let rescue;
+    for(let sec=0;sec<=62;sec+=2){
+      m.elapsed=start+sec*1000;
+      hp.current=change!=="no-hits" && sec%10===0?136:137;
+      c.stats.vitals[3].current=change==="empty"?0:change==="energy"?21:32-Math.floor(sec/5);
+      rescue=check(change==="moving"?{...pose,x:pose.x+sec}:pose,true,false,live);
+      if(sec<60)assert.equal(rescue,undefined);
+      if(rescue)c.goal=null;
+    }
+    assert.equal(!!rescue,["fading","empty"].includes(change),change);
+    if(rescue)assert.equal(rescue.wcid,2610);
+  }
+});
+
 test("settled field recovery receives the live scan before a new journey",()=>{
   const {c,m,host,bot,hp}=setup("Progression");
   hp.current=48;
