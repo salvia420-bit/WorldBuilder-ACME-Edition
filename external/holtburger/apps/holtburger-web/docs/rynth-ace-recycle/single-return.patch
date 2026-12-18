@@ -1,0 +1,30 @@
+--- a/Source/ACE.Server/Managers/GuidManager.cs
++++ b/Source/ACE.Server/Managers/GuidManager.cs
+@@ -127,4 +127,7 @@
+
+             private readonly Queue<Tuple<DateTime, uint>> recycledGuids = new Queue<Tuple<DateTime, uint>>();
++            // An ID can only be waiting for reuse once. A second release
++            // would otherwise let two live spawns receive the same ID.
++            private readonly HashSet<uint> pendingRecycle = new HashSet<uint>();
+
+             /// <summary>
+@@ -208,4 +211,5 @@
+                     {
+                         recycledGuids.Dequeue();
++                        pendingRecycle.Remove(result.Item2);
+                         return result.Item2;
+                     }
+@@ -293,6 +297,13 @@
+             {
+                 lock (this)
++                {
++                    if (!pendingRecycle.Add(guid))
++                    {
++                        log.WarnFormat("Ignoring duplicate return of dynamic GUID 0x{0:X8} pending reuse", guid);
++                        return;
++                    }
+                     recycledGuids.Enqueue(new Tuple<DateTime, uint>(DateTime.UtcNow, guid));
++                }
+             }
+
+             public override string ToString()
