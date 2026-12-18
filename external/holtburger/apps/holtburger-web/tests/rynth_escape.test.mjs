@@ -100,6 +100,52 @@ test("leave ordinary loot before a kitless supplier trip is lost to burden",()=>
   }
 });
 
+test("a distant attacker draining healing charges can pin a scout even while stamina rises",()=>{
+  for (const mode of ["wasp","peer","brief","two","cooling","moving","paid","busy","healing","gate",
+      "fresh","withdrawal","unknown","weak","quiet","distant","group","lock","gap","loot","supplier","near","range"]) {
+    const {c,m,bot,host,hp,supplies,loot}=setup("Progression");
+    const start=1000000,check=trappedTraveller(c);
+    Object.assign(m,{level:28,returnPoint:{...pose,objCellId:0xb1cd0013,at:start-900000}});
+    m.metrics.lastXpMs=mode==="paid"?start+40000:start-30000;
+    c.goal=goal;
+    hp.max=144;
+    c.stats.level=28;
+    c.stats.vitals[3].max=208;
+    c.research.creatureLevels[217]=mode==="unknown"?undefined:mode==="weak"?10:mode==="peer"?30:50;
+    bot.combat.underAttack=()=>mode!=="quiet";
+    if (mode==="cooling") m.rescueAfter=start+100000;
+    if (mode==="withdrawal") Object.assign(m,{withdrawing:true,withdrawalOrigin:{pose}});
+    if (mode==="lock") bot.combat.locked=54;
+    if (mode==="healing") supplies.status=()=>({inFlight:true});
+    if (mode==="busy") host.snap.busy=true;
+    if (mode==="loot") loot.pendingItem=34;
+    if (mode==="supplier") m.fatigue={supplier:"shop"};
+    if (mode==="range") host.nearbyRangeM=18;
+    const foe={...pose,kind:"creature",guid:54,wcid:217,x:pose.x+(mode==="distant"?25:mode==="near"?10:18)};
+    const live=[foe];
+    if (mode==="gate") live.push({...pose,kind:"portal"});
+    if (mode==="group") live.push({...foe,guid:56});
+    let rescue;
+    for(let sec=0;sec<=75;sec+=5) {
+      m.elapsed=start+1000*sec;
+      if (sec===30 && mode==="gap") continue;
+      if (sec===0 || sec===20 || sec===40 && mode!=="two" || sec===60 && mode==="gap")
+        blockedScout(m,pose,{...goal,y:pose.y+sec},"blocked");
+      hp.current=mode==="fresh" || sec%20!==15 ? 142:125;
+      c.stats.vitals[3].current=86+sec;
+      const here=mode==="moving" && sec>=45 ? {...pose,x:pose.x+2}:pose;
+      rescue=check(here,true,false,live);
+      if (rescue) break;
+      if (sec===55 && mode==="brief") break;
+    }
+    if (["wasp","peer","withdrawal"].includes(mode)) {
+      assert.equal(rescue?.stalledMs,60000,mode);
+      assert.ok(rescue.pinned && rescue.blocked);
+      assert.equal(rescue.wcid,217);
+    } else assert.equal(rescue,undefined,mode);
+  }
+});
+
 test("a pinned scout can recall between Fire Wisp locks even after a stamina potion",()=>{
   for (const mode of ["escape","moved","weak","quiet","locked","stale","light","gap","busy","healing",
       "paid","loot","cooling","gate","dungeon","nearHome","unresolved","quest","noFoe","outOfReach"]) {

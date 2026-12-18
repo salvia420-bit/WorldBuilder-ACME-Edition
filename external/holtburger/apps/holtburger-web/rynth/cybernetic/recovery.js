@@ -52,11 +52,11 @@ function trackDamage(hold,pose,hp,now,gapMs=5000) {
   return hold;
 }
 
-function fieldFoes(host,pose,live) {
-  if (!(host?.nearbyRangeM>=18 || host?.nearbyRangeM===0) || !Array.isArray(live) ||
+function fieldFoes(host,pose,live,range=15) {
+  if (!(host?.nearbyRangeM>=Math.max(18,range) || host?.nearbyRangeM===0) || !Array.isArray(live) ||
       live.some(p=>["door","portal","vendor"].includes(p.kind) && distance(pose,p)<12)) return [];
   return live.filter(p=>p.kind==="creature" && p.guid && (p.objCellId&65535)>0 &&
-    (p.objCellId&65535)<=64 && Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=15);
+    (p.objCellId&65535)<=64 && Math.abs(p.z-pose.z)<=3 && distance(pose,p)<=range);
 }
 
 function loneCaster(c,foes) {
@@ -338,8 +338,9 @@ export function trappedTraveller(c) {
     // A potion can refill stamina through a failed escape. Keep the
     // damage observation while still pinned at the withdrawal origin.
     const origin=m.withdrawalOrigin;
-    const stuck=eligible && !kitless && !cooling && c.stats?.level>=10 && stamina!=null &&
-      (m.withdrawing || origin?.until>now) && origin?.pose && pose?.objCellId &&
+    const supplied=eligible && !kitless && !cooling && c.stats?.level>=10 && stamina!=null && pose?.objCellId;
+    const blocked=supplied && blockedScoutHere(m,pose);
+    const stuck=supplied && (m.withdrawing || origin?.until>now) && origin?.pose &&
       distance(pose,origin.pose)<=.75;
     const prior=m.returnPoint?.rescuedAt;
     // A second stationary crossfire occurred twelve minutes after
@@ -351,7 +352,7 @@ export function trappedTraveller(c) {
     if (!eligible || !m.quests.earlyExit || m.pending || m.assignment || m.recoveringSince != null ||
         (cooling && !repeat) || m.cooldown.recall > now || !m.returnPoint?.objCellId ||
         !pose?.objCellId || isEnvCellId(pose.objCellId) || distance(m.returnPoint,pose) < 96 ||
-        !(hp?.max > 0 && hp.current > 0) || (!urgent && !fading && !stuck && !(stamina!=null && stamina <= .05)) ||
+        !(hp?.max > 0 && hp.current > 0) || (!urgent && !fading && !stuck && !blocked && !(stamina!=null && stamina <= .05)) ||
         c.goal?.quest || c.goal?.investigation || c.goal?.nest || c.goal?.search || c.goal?.kind === "recover") {
       hold = null;
       return;
@@ -379,20 +380,32 @@ export function trappedTraveller(c) {
           hp:hp.current,stamina:c.stats.vitals[3].current,repeatRescue:true};
       return;
     }
+    // A wasp at 18 m drained kit charges for minutes while stamina
+    // regenerated. Demand multiple failed walks at the same stop and a
+    // single distant contact before spending a healthy scout's recall.
+    const ranged=blocked && now-hold.at>=60000 && hp.current>=.7*hp.max &&
+      m.metrics?.lastXpMs<=now-60000 && !m.fatigue?.supplier && !m.fatigue?.dungeon &&
+      m.roaming.barriers.filter(p=>p.at>=hold.at && p.at<=now && p.until>now).length>=3;
     // A level 80 Fire Wisp held a level 26 scout in one spot through
     // six locks and multiple heals. Use the opening between fights,
     // only with a fresh attack from a much stronger group in reach.
-    if (stuck && now-hold.at>=20000 && hold.hits>=3 && now-hold.hit<=6000 &&
+    if ((stuck || ranged) && now-hold.at>=20000 && hold.hits>=3 && now-hold.hit<=6000 &&
         hold.damage>=.30*hp.max && hp.current>=.55*hp.max && m.metrics?.lastXpMs<=now-30000 &&
         (!c.goal || c.goal.kind==="scout") && !m.dungeons?.open && !m.prospects?.open &&
         pose.cellResolved!==false && m.returnPoint.at<=now && now-m.returnPoint.at<=7200000 &&
         !isEnvCellId(m.returnPoint.objCellId) && distance(m.returnPoint,pose)>=480 &&
         c.bot.combat.underAttack?.()===true && !loot?.pendingItem && !loot?.reservePickup &&
         !c.killPending && !supplyBusy(c) && host?.RecallToLifestone && !host.snap?.busy && !host.snap?.castBusy) {
-      const foe=fieldFoes(host,pose,live).find(p=>distance(pose,p)<=6 &&
+      const foe=stuck && fieldFoes(host,pose,live).find(p=>distance(pose,p)<=6 &&
         c.research?.creatureLevels?.[p.wcid]>=1.5*c.stats.level);
       if (foe) return {stalledMs:now-hold.at,damage:hold.damage,hp:hp.current,
         stamina:c.stats.vitals[3].current,pinned:true,wcid:foe.wcid};
+      if (ranged) {
+        const group=fieldFoes(host,pose,live,24), p=group[0];
+        if (group.length===1 && distance(pose,p)>12 && c.research?.creatureLevels?.[p.wcid]>=.8*c.stats.level)
+          return {stalledMs:now-hold.at,damage:hold.damage,hp:hp.current,
+            stamina:c.stats.vitals[3].current,pinned:true,blocked:true,wcid:p.wcid};
+      }
     }
     // Give the first step a chance. If the same four or more
     // attackers still surround us, use the release window before
