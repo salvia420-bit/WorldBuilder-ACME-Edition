@@ -1784,50 +1784,31 @@ test("one distant sighting in a weak field can be rehabilitated by local XP or a
   assert.equal(pick().source,"sighting");
 });
 
-test("a long interrupted lower-tier walk requires stronger evidence for the next distant fallback",()=>{
-  for (const mode of ["live","history","arrived","short","session","older","previous-tier","nearby","confirmed","peer"]) {
-    const {c,m,s,study,target,options}=rangeFixture();
+test("a kilometre walk below the band needs personal peer evidence in that field",()=>{
+  for (const mode of ["first","repeat","near","boundary","peer","map","shared","paid","old","cluster","vitae"]) {
+    const {c,m,s}=rangeFixture();
     c.stats.level=28;
     c.pack=()=>({kits:2,kitUses:20});
     c.health={pressure:.1,deficit:0};
-    const a={...target,objCellId:target.objCellId+0x6000000,wcid:1760,samples:1};
-    c.research={creatureLevels:{8:8,1760:20},grounds:[a],regional:[]};
+    if (mode==="vitae") c.health.vitae={multiplier:.97};
+    const a={...pose,objCellId:pose.objCellId+5*0x1000000,
+      x:pose.x+(mode==="near"?39:40),wcid:1760,samples:mode==="repeat"?3:1};
+    const levels={8:8,1760:mode==="peer"?25:20,1770:33};
+    c.research={creatureLevels:levels,grounds:[a],regional:[]};
     m.yields={1760:{n:4,sum:14560}};
     const pick=()=>challengePlan(c,pose,{level:28,low:true,mean:8,typical:1040});
-    assert.ok(pick().metres>1200);
-    if (mode==="live") {
-      study.steer(options,pose);
-      assert.equal(s.open.wcid,1760);
-      m.elapsed+=160000;
-      study.finish("stalled",pose);
-      s.cooldowns=[];
-      delete s.intermediateAfter;
-    } else {
-      const duration=mode==="short"?90000:300000;
-      const event={challenge:true,target:20,reason:mode==="session"?"session":"stalled",
-        level:mode==="previous-tier"?24:28,at:c.now-(mode==="older"?900000:5000),
-        remaining:750,duration,travelMs:duration,fieldXp:mode==="arrived"?0:undefined};
-      reconsiderInterrupted(s,c.now,[{data:JSON.stringify(event)}],28);
+    if (mode==="map") c.research.regional=[a,{...a,x:a.x+5}].map(q=>({...q,via:"placed",level:20}));
+    if (mode==="shared") c.research.fieldResults=[{...a,wcid:1770,samples:3}];
+    if (["paid","old","cluster"].includes(mode))
+      for(let i=0;i<(mode==="cluster"?3:1);i++)
+        evidence(s,"combat-yield",{wcid:1770,gain:5200,pose:a,at:c.now-(mode==="paid"?30000:2000000)-i*1500});
+    const plan=pick();
+    assert.equal(!!plan,["near","peer","paid","cluster"].includes(mode),mode);
+    if (plan) {
+      assert.equal(plan.wcid,1760,mode);
+      assert.equal(plan.metres,mode==="near"?999:1000);
     }
-    if (mode==="nearby") a.objCellId=target.objCellId;
-    if (mode==="confirmed") a.samples=2;
-    if (mode==="peer") c.research.creatureLevels[1760]=25;
-    assert.equal(!!pick(),!["live","history"].includes(mode),mode);
   }
-});
-
-test("one distant lower placement needs corroboration before a multi-minute walk",()=>{
-  const {c,m,target}=rangeFixture();
-  c.stats.level=27;
-  c.pack=()=>({kits:2,kitUses:20});
-  c.health={pressure:.1,deficit:0};
-  const marker={...target,objCellId:target.objCellId+0x6000000,wcid:1619,level:20,via:"placed"};
-  c.research={creatureLevels:{8:8,1619:20},regional:[marker]};
-  m.yields={1619:{n:4,sum:14560}};
-  const pick=()=>challengePlan(c,pose,{level:27,low:true,mean:8,typical:1040});
-  assert.equal(pick(),undefined);
-  c.research.regional.push({...marker,x:marker.x+1});
-  assert.ok(pick().metres>1200);
 });
 
 test("a local recovery walk ends on verified vitae clearance without interrupting a fight",()=>{

@@ -187,7 +187,7 @@ export function reconsiderInterrupted(s,now,rows,level,journeys=[]) {
   const attempts=new Map();
   const plans=new Map(Array.from(journeys,row=>JSON.parse(row.data)).map(p=>[p.at,p]));
   for (const e of Array.from(rows,row=>JSON.parse(row.data)).sort((a,b)=>a.at-b.at)) {
-    if (e.at<=now && now-e.at<900000) rememberLongWalk(s,e,level);
+    if (e.at<=now && now-e.at<900000) rememberPace(s,e);
     const paid=paidInterruption(e);
     if ((paid || e.reason==="withdrawal" && e.challenge && e.fieldXp!=null) && e.wait===7200000 &&
         e.at<=now && e.at+e.wait>now) {
@@ -225,19 +225,12 @@ export function reconsiderInterrupted(s,now,rows,level,journeys=[]) {
   }
 }
 
-// Reaching the 144 m cooldown boundary in a different cell does not
-// make the next two-kilometre rumour a better recovery trip. A failed
-// walk says nothing about the residents or the value of a peer lead.
-function rememberLongWalk(s,e,level) {
+function rememberPace(s,e) {
   // Include fights and recovery in the cost of the approach. Do not
   // infer walking speed from a stopped or portal-assisted journey.
   if (e.at>=0 && e.metres>=900 && e.travelMs>0 && e.fieldXp!=null &&
       !e.viaHub && !e.viaTown && !e.prepMs && !(s.pace?.at>e.at))
     s.pace={at:e.at,msPerMetre:Math.min(500,e.travelMs/e.metres)};
-  if (e.challenge && e.target>0 && e.target<.8*(e.level ?? level) &&
-      ["stalled","fatigue","withdrawal"].includes(e.reason) && e.remaining>240 &&
-      e.travelMs>=150000 && e.travelMs===e.duration && e.fieldXp==null && !e.near && !e.matched)
-    s.longWalkAt=Math.max(s.longWalkAt ?? 0,e.at);
 }
 
 // A fresh success can reopen before a two-kilometre walk even
@@ -1078,18 +1071,15 @@ export function challengePlan(c,pose,review,remote,town,alternatives) {
     if (!remote && !short && p.metres>=600 && !p.local && sites<2 &&
         s.cooldowns.some(q=>q.radius===emptySearchRadius && q.until>now && gap(q.center,p.center)<144) &&
         !recentPeer(p)) continue;
-    // A single map marker over a kilometre away is a poor reason
-    // to spend several minutes walking to a lower band. A second
-    // placement, a sighting or actual peer awards can change that.
-    if (!remote && p.target<.8*level && p.metres>=1200 && p.source==="atlas" &&
-        p.samples===1 && !p.local && !(outcomesHere?.peers>=2)) continue;
+    // Across 29 kilometre walks aimed below the band, even the approach
+    // paid no peers. A second low marker does not improve the level mix.
+    // Keep proven mixed fields and the separate recovery and town plans.
+    if (!remote && !short && !review.recovery &&
+        p.target<.8*level && p.metres>=1000 && !recentPeer(p) && !outcomes.localWins(p.center)) continue;
     const cluster=sites>=2 && placed.filter(q=>gap(xy(q),p.center)<16).length<=3
       ? Math.min(4,sites)*.22 : 0;
     const corroborated=cluster>0 && p.target>=.8*level && outcomesHere?.peers>=2 &&
       outcomesHere.peers*3>=outcomesHere.total;
-    if (p.target<.8*level && p.metres>=1200 && p.samples===1 && p.source==="sighting" &&
-        now>=s.longWalkAt && now-s.longWalkAt<900000 && !p.local && sites<2 &&
-        !(outcomesHere?.peers>=2)) continue;
     const lone=p.source==="sighting" && p.samples===1 && p.metres>600 && !(outcomesHere?.peers>=2);
     // An old personal kill and three sightings were counted as four
     // samples despite 77 lower-tier award votes in that neighbourhood.
@@ -1269,7 +1259,7 @@ export function fieldStudy(c) {
       combatMs:run.combatMs,
       awayMs: run.left == null ? undefined : c.now - run.left,
       fieldXp,comparisonRate,contactXp:run.contactXp,level:run.level };
-    rememberLongWalk(s,{...result,at:c.now},c.stats.level);
+    rememberPace(s,{...result,at:c.now});
     emit("journey-result",result);
     s.after = c.now + (interrupted ? interruptedWait : better ? 1200000 : 600000);
     if (run.challenge) {
