@@ -251,6 +251,10 @@ export function upgrade(items, known, stats, memory, room, experiment = !!memory
 // wrist at a time. A matching piece of clothing can replace a plain
 // layer without disturbing the armor or the Pathwarden trinket.
 const jewelrySlots=new Map([[0x8000,[0x8000]],[0x30000,[0x10000,0x20000]],[0xc0000,[0x40000,0x80000]]]);
+// Unequipping a bracelet restores both valid wrists. The transaction
+// must still put its successor (or the original) on the chosen side.
+export const fitsSlot=(i,mask)=>i.validLocations===mask ||
+  !!(i.itemType===8 && jewelrySlots.get(i.validLocations)?.includes(mask));
 const cloak=0x8000000;
 function extraSlots(i) {
   if (i.itemType===8) return jewelrySlots.get(i.validLocations);
@@ -300,6 +304,20 @@ export function accessories(items,known,c,room,study=false) {
     if (!a || unavailable(a,stats) || !usable(a,stats)) continue;
     for (const id of a.book || []) if (buffs[id]) families.add(buffs[id].family);
   }
+  // A zero-mana appraisal can precede the server dropping the spells.
+  // Keep the original until both observations agree. This never
+  // justifies buying Lore or replacing armor, a set or a trinket.
+  function spent(old,i) {
+    const a=known.get(old.guid),host=c.bot?.host;
+    if (study || c.bot?.combat?.locked || c.bot?.combat?.underAttack?.()!==false ||
+        old.itemType!==i.itemType || old.validLocations!==i.validLocations ||
+        a?.wcid!==old.wcid || a.name!==old.name || a.validLocations!==old.validLocations ||
+        a.itemType!==old.itemType || a.armor || a.set || a.restricted ||
+        !a.book?.length || a.mana!==0 || host?.TryGetObjectIntProperty?.(old.guid,107)!==0 ||
+        !(host.TryGetObjectIntProperty(i.guid,107)>1)) return false;
+    const active=host.TryGetSelfEnchantments?.();
+    return Array.isArray(active) && !active.some(e=>a.book.includes(e.spellId));
+  }
   let best;
   for (const i of items) {
     if (i.equipMask || !i.guid || !i.wcid || m.loot?.[i.guid]!==i.wcid) continue;
@@ -322,12 +340,15 @@ export function accessories(items,known,c,room,study=false) {
       }
     }
     if (!(value>0 && (!best || (study ? a.difficulty<best.difficulty : value>best.value)))) continue;
-    for (const mask of slots) {
+    const empty=slots.find(mask=>!worn.some(p=>overlaps(p.equipMask,mask)));
+    for (const mask of empty ? [empty]:slots) {
       const overlap=worn.filter(p=>overlaps(p.equipMask,mask)), old=overlap[0];
-      if (old && !(i.itemType===4 && mask!==cloak && overlap.length===1 &&
-          slot(old.equipMask)===slot(mask) && old.validLocations===old.equipMask && old.itemType===4 &&
-          known.get(old.guid)?.spells===0 && !known.get(old.guid).armor &&
-          room?.main?.free>=1 && !(m.cooldown.headChange>now))) continue;
+      if (old) {
+        if (mask===cloak || overlap.length!==1 || slot(old.equipMask)!==slot(mask) ||
+            !fitsSlot(old,old.equipMask) || !(room?.main?.free>=1) || m.cooldown.headChange>now) continue;
+        const plain=i.itemType===4 && old.itemType===4 && known.get(old.guid)?.spells===0 && !known.get(old.guid).armor;
+        if (!plain && !spent(old,i)) continue;
+      }
       best=study ? a : {kind:"equip",item:i.guid,wcid:i.wcid,key,mask,upgrade:true,value,before:0,
         ...(old && {replace:{item:old.guid,wcid:old.wcid,mask:old.equipMask}})};
       break;
@@ -401,7 +422,7 @@ export function headOrder(items, memory) {
   if (!change || !items.length) return;
   const mask = change.next.mask;
   const held = piece => items.some(i => i.guid === piece.item && i.wcid === piece.wcid &&
-    i.validLocations === (piece.mask ?? mask) && !i.equipMask);
+    fitsSlot(i,piece.mask ?? mask) && !i.equipMask);
   if (change.parts && (change.restore || !held(change.next))) {
     change.restore=true;
     const piece=change.parts.find(p=>items.some(i=>i.guid===p.item && i.wcid===p.wcid &&

@@ -15,6 +15,7 @@ import { focusArrival, paidStall } from "./resupply.js";
 import { rationConfirmed, rationPrompt, sendRation } from "./rations.js";
 import { rememberSupply } from "./stamina.js";
 import { charged, sendCharge } from "./mana_charge.js";
+import { fitsSlot } from "./outfit.js";
 
 // ACE can accept part of a basket. Require an exact payment for the
 // removed subset and identifiable, unchanged copies for any refusals.
@@ -56,7 +57,7 @@ export function confirmed(order, { stats, items, pose, host }) {
     case "equip": return items.some(i => i.guid === order.item && i.equipMask === order.mask &&
       (!order.wcid || i.wcid === order.wcid));
     case "removeHead": return items.some(i => i.guid === order.item && i.wcid === order.wcid &&
-      i.validLocations === (order.mask ?? order.next?.mask ?? 1) && !i.equipMask);
+      fitsSlot(i,order.mask ?? order.next?.mask ?? 1) && !i.equipMask);
     case "unwear": return items.some(i => i.guid === order.item && trinket(i) && !i.equipMask);
     case "door": return !!(host.TryGetObjectState(order.guid) & 4);
     case "talk":

@@ -807,6 +807,75 @@ function loreStudy() {
   return env;
 }
 
+test("a depleted accessory can be exchanged on the correct side and restored after a failed equip",()=>{
+  for (const [wcid,name,type,validLocations,mask,other] of [
+    [295,"Bracelet",8,0x30000,0x10000,0x20000],[297,"Ring",8,0xc0000,0x80000,0x40000],
+    [295,"Bracelet",8,0x30000,0x20000,0x10000],[297,"Ring",8,0xc0000,0x40000,0x80000],
+    [622,"Necklace",8,0x8000,0x8000],[2599,"Trousers",4,0xc4,0xc4]
+  ]) for (const fail of [true,false]) {
+    const {c,m,h,items,add,tx}=loreStudy();
+    const old=add(wcid,name,type,{validLocations,equipMask:mask,spells:[1109]});
+    const next=add(wcid,name,type,{validLocations,containerId:901,spells:[275]});
+    const opposite=other && add(wcid,name,type,{validLocations,equipMask:other,spells:[1109]});
+    c.bot.combat={locked:false,underAttack:()=>false};
+    h.TryGetObjectIntProperty=(g,k)=>({109:15,107:g===old.guid?0:400})[k];
+    h.TryGetSelfEnchantments=()=>[];
+    h.UnwieldItem=id=>{assert.equal(id,old.guid);old.equipMask=0;return true;};
+    h.SetWielded=(id,slot)=>{
+      assert.equal(slot,mask);
+      if (fail && id===next.guid) return false;
+      items.find(p=>p.guid===id).equipMask=mask;
+      return true;
+    };
+    const clothes=outfit(c),order=()=>clothes.order(items);
+    clothes.survey(items);
+    const change=order();
+    assert.equal(change.item,old.guid);
+    assert.equal(change.next.item,next.guid);
+    assert.equal(change.mask,mask);
+    tx.issue(change);
+    tx.reconcile({},items);
+    assert.equal(order().item,next.guid);
+    tx.issue(order());
+    c.now+=10000;
+    tx.reconcile({},items);
+    if (fail) {
+      const restore=order();
+      assert.equal(restore.item,old.guid);
+      assert.equal(restore.restore,true);
+      tx.issue(restore);
+      tx.reconcile({},items);
+    }
+    assert.equal(old.equipMask,fail?mask:0);
+    assert.equal(next.equipMask||0,fail?0:mask);
+    if (other) assert.equal(opposite.equipMask,other);
+    assert.ok(!m.headChange);
+    assert.equal(order(),undefined);
+  }
+});
+
+test("prefer an empty wrist and retain gear with active spells, armor, unknown mana or no space to swap",()=>{
+  for (const mode of ["empty","active","armor","set","stale","no-mana","locked","threat","unknown","no-room","no-spells"]) {
+    const {c,h,items,add}=loreStudy();
+    const old=add(295,"Bracelet",8,{validLocations:0x30000,equipMask:0x10000,spells:[1109]});
+    add(295,"Bracelet",8,{validLocations:0x30000,equipMask:mode==="empty"?0:0x20000});
+    const next=add(295,"Bracelet",8,{validLocations:0x30000,spells:[275]});
+    c.bot.combat={locked:mode==="locked",underAttack:()=>mode==="threat"};
+    h.TryGetSelfEnchantments=()=>mode==="unknown"?undefined:mode==="active"?[{spellId:1109}]:[];
+    h.TryGetObjectIntProperty=(g,k)=>k===107 ? (g===old.guid ? (mode==="stale"?1:0) : mode==="no-mana"?0:400) : undefined;
+    const known=new Map(items.map(i=>[i.guid,{...appraisal(h,i),difficulty:15,mana:i===old?0:400}]));
+    if (mode==="armor") known.get(old.guid).armor=10;
+    if (mode==="set") known.get(old.guid).set=51;
+    if (mode==="no-spells") known.get(old.guid).book=[];
+    const change=accessories(items,known,c,{main:{free:mode==="no-room"?0:1}});
+    if (mode==="empty") {
+      assert.equal(change.item,next.guid);
+      assert.equal(change.mask,0x20000);
+      assert.equal(change.replace,undefined);
+    } else assert.equal(change,undefined,mode);
+  }
+});
+
 test("pace Lore ranks against real, reachable effects and stop as soon as the slot is usable",()=>{
   const {c,m,h,stats,items,room,add,tx}=loreStudy();
   const necklace=add(622,"Necklace",8,{validLocations:0x8000,spells:[275],containerId:451});
