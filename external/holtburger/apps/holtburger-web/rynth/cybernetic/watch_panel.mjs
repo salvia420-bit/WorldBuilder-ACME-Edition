@@ -153,8 +153,7 @@ export function watchPanel() {
     }
   }
   fill(0,0,1920,1080,ink);
-  return {update,frame(source) {
+  return {canvas,update,frame(source) {
     g.drawImage(source,224,126,1472,828);
-    return new VideoFrame(canvas,{timestamp:source.timestamp,alpha:"discard"});
   }};
 }

@@ -127,6 +127,9 @@ async function publishCanvas({ url, inset, focus, codec, panel }) {
   const gl = canvas.getContext("webgl2");
   const info = gl?.getExtension("WEBGL_debug_renderer_info");
   if (!gl) throw new Error("3D game canvas has no WebGL2 context");
+  const live = panel && window.liveScene3d;
+  if (panel && (live?.renderer?.domElement !== canvas || live.liveApiCapture))
+    throw new Error("Game capture slot unavailable");
   const config = focus ? { codec, width: 1920, height: 1080, framerate: 60, bitrate: 12000000,
     bitrateMode: "constant", latencyMode: "realtime", avc: { format: "annexb" } } :
     { codec, width: inset ? 640 : 1280, height: inset ? 360 : 720,
@@ -138,13 +141,32 @@ async function publishCanvas({ url, inset, focus, codec, panel }) {
     socket.onopen = resolve;
     socket.onerror = () => reject(new Error("Could not connect to local viewer"));
   });
-  let active = false, key = true, lastKey = -Infinity;
+  // Copy the final draw in the renderer's task, before WebGL discards
+  // its drawing buffer. Only one canvas enters the video pipeline.
+  // Requesting a frame explicitly keeps stats updates from creating
+  // apparent motion if the renderer has stopped drawing.
+  const stream = panel ? panel.canvas.captureStream(0) : canvas.captureStream(config.framerate);
+  const track = stream.getVideoTracks()[0];
+  const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+  let active = false, key = true, lastKey = -Infinity, primed = !panel;
+  const draw = source => {
+    if (source === canvas && active && encoder.encodeQueueSize <= 2 && socket.bufferedAmount <= 1048576) {
+      panel.frame(source);
+      track.requestFrame();
+    }
+  };
+  function release() {
+    if (live?.liveApiCapture === draw) delete live.liveApiCapture;
+  }
   socket.onmessage = e => {
     if (panel && e.data.startsWith("{")) return panel.update(JSON.parse(e.data));
     active = e.data === "start"; key = true;
+    if (panel) {
+      if (!active) { primed = false; release(); }
+      else if (!live.liveApiCapture) live.liveApiCapture = draw;
+      else if (live.liveApiCapture !== draw) socket.close();
+    }
   };
-  const track = canvas.captureStream(config.framerate).getVideoTracks()[0];
-  const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
   const encoder = new VideoEncoder({
     output(chunk) {
       if (!active || socket.readyState !== WebSocket.OPEN) return;
@@ -156,7 +178,11 @@ async function publishCanvas({ url, inset, focus, codec, panel }) {
     error: () => socket.close(),
   });
   encoder.configure(config);
-  socket.onclose = () => { track.stop(); reader.cancel().catch(() => {}); };
+  socket.onclose = () => {
+    release();
+    track.stop();
+    reader.cancel().catch(() => {});
+  };
   async function pump() {
     try {
       while (socket.readyState === WebSocket.OPEN) {
@@ -164,10 +190,11 @@ async function publishCanvas({ url, inset, focus, codec, panel }) {
         if (done) break;
         try {
           if (!active || encoder.encodeQueueSize > 2 || socket.bufferedAmount > 1048576) continue;
+          // captureStream requests an initial frame even at zero fps.
+          // It can contain just the empty panel before the first draw.
+          if (!primed) { primed = true; continue; }
           const keyFrame = key || value.timestamp - lastKey >= 1000000;
-          const decorated=panel?.frame(value);
-          try { encoder.encode(decorated || value, { keyFrame }); }
-          finally { decorated?.close(); }
+          encoder.encode(value, { keyFrame });
           if (keyFrame) lastKey = value.timestamp;
           key = false;
         } finally { value.close(); }
