@@ -118,11 +118,18 @@ After compiling the atlas above, choose a new ID for the local test world.
 
 ```bash
 npm run campaign -- world "Academy Token"
+npm run campaign -- world quest-journal-contracts-system
 npm run campaign -- start learner-one --autonomous --protocol --minutes 11
 npm run campaign -- report learner-one
 node rynth/cybernetic/campaign.mjs evidence learner-one > learner-one.json
 npm run campaign -- resume learner-one --protocol --minutes 20
 ```
+
+Use an exact name for claims across all ACC categories or a page slug for
+the source tables and Q&A. The compiler keeps these pages in the local
+atlas. Rebuild an older atlas with the same command above to include them.
+The existing `research.py --ask` command searches the release by phrase.
+Only the facts needed for a decision go to the gameplay client.
 
 The ordinary creation defaults are a Soldier and the Holtburg starter.
 With a confirmed Item Enchantment guide, a new autonomous character

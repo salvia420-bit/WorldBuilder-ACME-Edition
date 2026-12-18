@@ -295,9 +295,22 @@ export function indoorPairs(db) {
   return rooms;
 }
 
+// Older atlases contain claims only. Look up the requested release
+// page on the host without sending the entire handbook to each pilot.
+export function handbook(db, slug) {
+  if (!slug || !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='handbook'").get()) return;
+  const rows=db.prepare("SELECT part,data FROM handbook WHERE slug=?").all(slug);
+  if (rows.length) return Object.fromEntries(rows.map(r=>[r.part,JSON.parse(r.data)]));
+}
+
+const decodeClaim=c=>({ ...c, basis: "claim", value: JSON.parse(c.value), refs: JSON.parse(c.refs) });
+
 export function worldModel(db, observations = []) {
-  const claims = db.prepare("SELECT kind,name,property,value,refs FROM claim").all()
-    .map(c => ({ ...c, basis: "claim", value: JSON.parse(c.value), refs: JSON.parse(c.refs) }));
+  // Keep unrelated categories out of the inference rules. Exact world
+  // queries below can still retrieve claims from every ACC category.
+  const claims = db.prepare(`SELECT kind,name,property,value,refs FROM claim WHERE kind IN
+    ('quest','vendor','item','creature','npc','skill','spell','recipe','dungeon','attribute','mechanic')`)
+    .all().map(decodeClaim);
   const edges = relationships(claims);
   const catalog = db.prepare(`SELECT wcid,name,kind,level,family,difficulty,behavior FROM entity
     UNION ALL SELECT wcid,name,CASE WHEN weenie_type=20 THEN 'container' ELSE 'item' END,NULL,NULL,NULL,NULL FROM extra`).all();
@@ -442,7 +455,8 @@ export function worldModel(db, observations = []) {
         locations: db.prepare(`SELECT lb,cell,x,y,z,wcid,via FROM placement JOIN entity USING(wcid)
           WHERE name=? COLLATE NOCASE`).all(name),
         dungeons: db.prepare("SELECT * FROM dungeon WHERE name=? COLLATE NOCASE").all(name),
-        claims: claims.filter(c => matches(c.name)),
+        claims: db.prepare("SELECT * FROM claim WHERE name=? COLLATE NOCASE").all(name).map(decodeClaim),
+        handbook: handbook(db,name),
         assumptions: [...edges, ...contracts].filter(e => matches(e.subject) || related(e.value)),
         observations: observations.filter(o => matches(o.name) || related(o.value)) };
     },

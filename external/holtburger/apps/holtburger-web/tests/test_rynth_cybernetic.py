@@ -625,10 +625,13 @@ class CompilerTest(unittest.TestCase):
                         for kind, name, prop, value in [
                                 ("dungeon", "Redoubt", "level_restriction", "1 to 20"),
                                 ("attribute", "Health", "formula", "Endurance / 2"),
-                                ("mechanic", "XP", "level_9_cumulative_xp", "59,000")]:
+                                ("mechanic", "XP", "level_9_cumulative_xp", "59,000"),
+                                ("town", "Shoushi", "service", "Contract Broker")]:
                             z.writestr(f"data/entities/{kind}.json", json.dumps([{
                                 "name": name, "attributes": {prop: [{"value": value, "claim_ids": [kind]}]}
                             }]))
+                        z.writestr("prose_v2/broker.json", json.dumps({"tables": [{"rows": [["30", "32,000,000"]]}]}))
+                        z.writestr("data/qa/broker.json", json.dumps({"pairs": [{"claim_ids": ["no-repeat"]}]}))
                 return subprocess.run([sys.executable, COMPILER, archive, world, "--ontology", ontology],
                                       capture_output=True, text=True)
 
@@ -650,11 +653,14 @@ class CompilerTest(unittest.TestCase):
 
             result = build("8602", guide=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout)["claim"], 4)
+            self.assertEqual(json.loads(result.stdout)["claim"], 5)
             db = research.readonly(world)
             try:
                 self.assertEqual(db.execute("SELECT kind,refs FROM claim WHERE kind!='item' ORDER BY kind").fetchall(),
-                                 [(k, json.dumps([k])) for k in ("attribute", "dungeon", "mechanic")])
+                                 [(k, json.dumps([k])) for k in ("attribute", "dungeon", "mechanic", "town")])
+                entries = dict(db.execute("SELECT part,data FROM handbook WHERE slug='broker'"))
+                self.assertEqual(json.loads(entries["guide"])["tables"][0]["rows"], [["30", "32,000,000"]])
+                self.assertEqual(json.loads(entries["qa"])["pairs"][0]["claim_ids"], ["no-repeat"])
             finally:
                 db.close()
 

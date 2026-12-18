@@ -32,6 +32,7 @@ def compile_world(archive, enrichment, output):
             CREATE TABLE placement(lb INTEGER, cell INTEGER, x REAL, y REAL, z REAL,
                                    wcid INTEGER REFERENCES entity, via TEXT);
             CREATE TABLE claim(kind TEXT, name TEXT, property TEXT, value TEXT, refs TEXT);
+            CREATE TABLE handbook(slug TEXT, part TEXT, data TEXT, PRIMARY KEY(slug,part)) WITHOUT ROWID;
             CREATE TABLE dungeon(lb INTEGER PRIMARY KEY, name TEXT, coords TEXT);
         """)
         for path in (archive, enrichment):
@@ -64,18 +65,32 @@ def compile_world(archive, enrichment, output):
         # The bot index's "levels" is a count of floors. Admission rules,
         # the Health formula and XP tables are in the structured guide.
         # Retain claim IDs, including differing claims for the same name.
-        kinds += [k for k in ("dungeon", "attribute", "mechanic")
-                  if prefix + f"entities/{k}.json" in source.namelist()]
+        # Keep every release category, including location, town and event
+        # prerequisites. A required core file missing still fails the rebuild.
+        entities = prefix + "entities/"
+        kinds += sorted({Path(path).stem for path in source.namelist()
+                         if path.startswith(entities) and path.endswith(".json")
+                         and "/" not in path[len(entities):]} - set(kinds))
         for kind in kinds:
             for row in read(f"entities/{kind}.json"):
                 for prop, values in row["attributes"].items():
                     for v in values:
                         db.execute("INSERT INTO claim VALUES(?,?,?,?,?)", (kind, row["name"], prop,
                                    json.dumps(v["value"], ensure_ascii=False), json.dumps(v["claim_ids"])))
+        # Tables can contain entire reward ladders where the structured
+        # claims mention only two steps. Keep pages local and addressable
+        # by source. Never inject arbitrary guide prose into the client.
+        for part, folder in (("guide", prefix.removesuffix("data/") + "prose_v2/"), ("qa", prefix + "qa/")):
+            for path in source.namelist():
+                if not path.startswith(folder) or not path.endswith(".json") or "/" in path[len(folder):]:
+                    continue
+                page = json.loads(source.read(path))
+                db.execute("INSERT INTO handbook VALUES(?,?,?)", (Path(path).stem, part,
+                           json.dumps(page, ensure_ascii=False, separators=(",", ":"))))
         db.execute("CREATE INDEX location ON placement(lb)")
         db.execute("CREATE INDEX by_name ON claim(kind, name COLLATE NOCASE)")
         return {t: db.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
-                for t in ("entity", "extra", "placement", "conflict", "claim", "dungeon")}
+                for t in ("entity", "extra", "placement", "conflict", "claim", "dungeon", "handbook")}
 
 
 if __name__ == "__main__":
