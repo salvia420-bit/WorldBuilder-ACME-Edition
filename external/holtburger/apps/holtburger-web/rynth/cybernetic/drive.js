@@ -1684,7 +1684,9 @@ export function drive(c) {
           enchant?.tieHome(pose,live,items)) return;
       if (!m.headChange && study?.active && !dungeon?.active && !lab.onMission && !transfer?.focus() &&
           !enchant?.busy && enchant?.tick(pose,live,items,true)) return;
-      if (!trip && !m.headChange && study && !study.active && !dungeon?.active && !lab.onMission && !combat.underAttack?.()) {
+      const free=!trip && !m.headChange && study && !study.active && !dungeon?.active && !lab.onMission;
+      if (free && !transfer?.focus() && enchant?.settle(pose,live,items)) return;
+      if (free && !combat.underAttack?.()) {
         // Give the next confirmed kit priority over a new departure.
         // Only the live vendor within reach can continue this purchase.
         if (c.stats.vitals[1].current>=.75*c.stats.vitals[1].max && staminaFraction(c.stats)>=.5) {

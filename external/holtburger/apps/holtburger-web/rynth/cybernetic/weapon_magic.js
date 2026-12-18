@@ -99,7 +99,7 @@ export function weaponMagic(c,tx,known) {
   let job,after=0,modeAt=0,ownLoop;
   // A disconnect may happen in Magic mode. Never retry a spell on the
   // strength of a saved job. Only the previous equipment survives it.
-  function quiet(pose,live,leg=false,tying=false) {
+  function quiet(pose,live,{leg=false,tying=false,settling=false}={}) {
     const hp=c.stats.vitals[1],st=c.stats.vitals[3];
     // The first empty scan at a town landing preceded four nearby
     // residents by 1.2 seconds. Let the clients finish loading before
@@ -138,7 +138,7 @@ export function weaponMagic(c,tx,known) {
     return m.quests.earlyExit && !m.withdrawing && !m.fatigue && (!m.assignment || task) && !m.pending &&
       m.recoveringSince==null && (!trip || atHome) && (!walk || leg) &&
       hp.current>=.85*hp.max && st.current>=.5*st.max && !bot.combat.locked &&
-      bot.combat.underAttack?.()===false && !supplyBusy(c) && pose?.objCellId && !isEnvCellId(pose.objCellId) &&
+      bot.combat.underAttack?.()===settling && !supplyBusy(c) && pose?.objCellId && !isEnvCellId(pose.objCellId) &&
       (h.nearbyRangeM>=radius || h.nearbyRangeM===0) && Array.isArray(live) &&
       !live.some(p=>p.kind==="creature" && !(distance(pose,p)>=radius));
   }
@@ -212,14 +212,14 @@ export function weaponMagic(c,tx,known) {
             ownLoop.wornArmorEnabled===false && ownLoop.forceRebuff && ownLoop.cancelForceRebuff &&
             status.itemBuffs===0 && !status.itemPending && !status.parked?.includes(job.spell.id) &&
             c.magic?.focus && preparationTier(c)>=job.spell.tier && c.magic.mana>=job.spell.mana &&
-            supplied(c.magic,items,job.spell) && quiet(pose,live,job.leg) &&
+            supplied(c.magic,items,job.spell) && quiet(pose,live,job) &&
             missingAura(c,items,registry.filter(e=>!onWand(e)),!!job.spell.renew)?.id===job.spell.id) {
           job.upgrade=true;
           ownLoop.forceRebuff();
         } else return release("retained");
       }
     }
-    if (!quiet(pose,live,job.leg) || c.now-job.start>35000 || !c.magic || job.focus!==c.magic.focus ||
+    if (!quiet(pose,live,job) || c.now-job.start>35000 || !c.magic || job.focus!==c.magic.focus ||
         !job.requested && !supplied(c.magic,items,job.spell)) return release("interrupted");
   }
   function equip(p,mask,restoring) {
@@ -278,7 +278,7 @@ export function weaponMagic(c,tx,known) {
       !l.some(t=>t.kind==="creature" && distance(p,t)<30) && portalCandidate(c,p,l,goal));
   }
   function tieHome(pose,live,items) {
-    if (!c.magic?.tie || !c.magic.recall || m.magicLink || !quiet(pose,live,false,true)) return false;
+    if (!c.magic?.tie || !c.magic.recall || m.magicLink || !quiet(pose,live,{tying:true})) return false;
     const home=m.returnPoint;
     // A network trip can start walking on the very frame the physical
     // recall lands, before the town's objects have streamed in.
@@ -286,7 +286,7 @@ export function weaponMagic(c,tx,known) {
         c.magic.mana>=50 && c.magic.copper>=2 && c.magic.tapers>=6 &&
         !live.some(p=>p.guid && (h.TryGetObjectDescFlags?.(p.guid)&0x4000))) return true;
     return travel(pose,live,items,{key:"lifestone"},null,
-      (p,l)=>quiet(p,l,false,true) && linkCandidate(c,p,l));
+      (p,l)=>quiet(p,l,{tying:true}) && linkCandidate(c,p,l));
   }
   function castTravel(pose,live) {
     const {verify,travel:order,onSent}=job;
@@ -304,6 +304,19 @@ export function weaponMagic(c,tx,known) {
       release("issued");
     }
   }
+  function available() {
+    return c.magic?.tier && bot.setBuffs && !bot.buffSpec?.length && !bot.buff?.status?.pending &&
+      !bot.buff?.status?.desired && bot.buff?.enabled!==false && h.TryGetPackRoomCached?.()?.main?.free>=2;
+  }
+  // The fatal swing stays in combat's ten-second history after a
+  // distant respawn. Stay armed at the stone for the remaining seconds
+  // only if there is an aura to replace. Never clear combat history.
+  function settle(pose,live,items) {
+    return !job && !m.magicSwap && !m.assignment && !c.urgentHeal && m.auraAt!=null &&
+      m.danger?.until>c.now && c.now-m.returnPoint?.at<7000 && after<=c.now &&
+      !!available() && quiet(pose,live,{settling:true}) &&
+      !!missingAura(c,items,h.TryGetSelfEnchantments?.());
+  }
   function tick(pose,live,items,leg=false) {
     if (restore(items)) return true;
     if (!job && !leg && c.life?.tier) {
@@ -315,9 +328,7 @@ export function weaponMagic(c,tx,known) {
       }
     }
     if (!job) {
-      if (!c.magic?.tier || !bot.setBuffs || bot.buffSpec?.length ||
-          bot.buff?.status?.pending || bot.buff?.status?.desired || bot.buff?.enabled===false ||
-          !(h.TryGetPackRoomCached?.()?.main?.free>=2) || !quiet(pose,live,leg)) return false;
+      if (!available() || !quiet(pose,live,{leg})) return false;
       const renew=(!bot.buff || bot.buff===ownLoop) && !c.goal && !m.assignment &&
         m.auraAt!=null && m.auraAt<=c.now && !(m.injury?.at>c.now-60000) &&
         c.stats.vitals[1].current>=.95*c.stats.vitals[1].max &&
@@ -348,7 +359,7 @@ export function weaponMagic(c,tx,known) {
     }
     if (!c.magic || job.focus!==c.magic.focus || !supplied(c.magic,items,job.spell) ||
         !(c.magic.mana>=job.spell.mana && preparationTier(c)>=job.spell.tier) ||
-        !quiet(pose,live,job.leg)) { release("changed"); return true; }
+        !quiet(pose,live,job)) { release("changed"); return true; }
     const request=job;
     request.requested=true;
     const creating=!bot.buff;
@@ -370,7 +381,7 @@ export function weaponMagic(c,tx,known) {
     }).catch(()=>{request.failure="unavailable";});
     return true;
   }
-  return {tick,observe,restore,travel,tiePortal,tieHome,stop:()=>release("session"),
+  return {tick,observe,restore,travel,tiePortal,tieHome,settle,stop:()=>release("session"),
     dispose(){release("session");recovery.dispose();ownLoop?.setWornArmorEnabled(true);},
     get busy(){return !!job || !!m.magicSwap;}};
 }

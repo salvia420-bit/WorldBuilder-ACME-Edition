@@ -1292,6 +1292,36 @@ test("a clear distant respawn allows a fresh weapon buff while the fatal area re
   }
 });
 
+test("a distant respawn waits briefly with weapon drawn for the fatal swing to age out",()=>{
+  for (const mode of ["clear","close","expired","mob","hurt","busy","healing","assigned","stock","short","first","old"]) {
+    const {c,m,buffs,items,orders,pose,host}=ready();
+    m.danger={pose:{...pose,objCellId:mode==="close"?0x12350001:0x123a0001},until:c.now+110000};
+    m.returnPoint={...pose,at:c.now-1500};
+    m.auraAt=c.now-70000;
+    c.bot.combat.underAttack=()=>true;
+    if (mode==="expired") m.returnPoint.at=c.now-7000;
+    if (mode==="hurt") m.injury={at:c.now-100};
+    if (mode==="busy") m.pending={};
+    if (mode==="assigned") m.assignment={};
+    if (mode==="healing") c.urgentHeal=true;
+    if (mode==="stock") c.magic.mana=0;
+    if (mode==="short") host.nearbyRangeM=48;
+    if (mode==="first") delete m.auraAt;
+    if (mode==="old") m.danger.until=c.now;
+    const live=mode==="mob"?[{...pose,kind:"creature",x:pose.x+49}]:[];
+    assert.equal(buffs.settle(pose,live,items),mode==="clear",mode);
+    assert.equal(buffs.tick(pose,live,items),false,mode);
+    assert.equal(orders.length,0);
+    assert.equal(m.magicSwap,undefined);
+    if (mode!=="clear") continue;
+    c.now+=3200;
+    c.bot.combat.underAttack=()=>false;
+    assert.equal(buffs.settle(pose,live,items),false);
+    assert.equal(buffs.tick(pose,live,items),true);
+    assert.equal(orders.length,1);
+  }
+});
+
 test("only a campaign-created buff loop defers automatic armor casts across wand swaps",async()=>{
   for (const existing of [false,true]) {
     const {c,m,buffs,main,items,pose,registry}=ready();
