@@ -268,7 +268,7 @@ def spending_windows(db,now):
     return {start:Decimal(n)/1000000000 for start,n in zip((0,now-86400,now-3600),amounts)}
 
 
-def decide(home,state,key,*,questions=QUESTIONS,paced=False):
+def decide(home,state,key,*,questions=QUESTIONS,paced=False,review_start=None):
     body,digest=payload(state,questions)
     with exchange(),closing(sqlite3.connect(home/"jev-usage.sqlite",isolation_level=None,timeout=12)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
@@ -312,10 +312,14 @@ def decide(home,state,key,*,questions=QUESTIONS,paced=False):
         db.execute("BEGIN IMMEDIATE")
         db.execute("UPDATE spend SET usd=?,result=? WHERE digest=?",(result["usd"],json.dumps(result),digest))
         if paced:
-            # Time spent waiting for the provider counts toward the
-            # interval. Idle time never creates a backlog of credit.
+            # Charge from the start of this review, including local
+            # evidence gathering. Never bank idle time or count work
+            # before another pilot's slot ended.
+            interval=float(Decimal(result["usd"])*86400/TARGET)
+            if review_start is not None and ready<=review_start<=start and start-review_start<interval:
+                start=review_start
             db.execute("UPDATE pace SET ready=?,pending=NULL WHERE id=1 AND pending=?",
-                       (max(start,ready)+float(Decimal(result["usd"])*86400/TARGET),digest))
+                       (start+interval,digest))
         db.execute("COMMIT")
         return result
 

@@ -67,17 +67,20 @@ class JevReviewTest(unittest.TestCase):
                 if json.loads(body)["state"]["level"]==21:
                     raise TimeoutError()
                 return receipt()
-            def paid(level):
-                return j.decide(home,{"level":level},"key",paced=True)
+            def paid(level,started=None):
+                return j.decide(home,{"level":level},"key",paced=True,review_start=started)
             with patch.object(j,"request",network),patch.object(j.time,"time",return_value=210000) as clock:
-                paid(12)
+                paid(12,clock.return_value-10)
                 self.assertTrue(paid(12)["cached"])
                 with self.assertRaises(j.PacingDelay) as fail:
                     paid(20)
                 self.assertAlmostEqual(fail.exception.seconds,j.cadence(1037),places=4)
                 self.assertAlmostEqual(j.cadence(10000,4),20.855,places=2)
                 clock.return_value+=1
-                paid(20)
+                paid(20,clock.return_value-.2)
+                with self.assertRaises(j.PacingDelay) as fail:
+                    paid(22)
+                self.assertAlmostEqual(fail.exception.seconds,j.cadence(1037)-.2,places=4)
                 clock.return_value+=5
                 with self.assertRaises(TimeoutError):
                     paid(21)

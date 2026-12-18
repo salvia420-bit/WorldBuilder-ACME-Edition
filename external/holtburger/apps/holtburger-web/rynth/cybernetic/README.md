@@ -794,6 +794,8 @@ token decision costs $0.00021. Multiply the verified cost by 86,400
 and divide by 3.48 for the shared interval in seconds. Four active
 pilots at that size average one fresh decision each every 21 seconds
 when there is enough new evidence. More pilots share the same budget.
+The interval includes time spent assembling the current review and
+waiting for the provider. Idle time creates no credit for a burst.
 Sparse activity and service latency can lower actual spend.
 
 The short checks and richer reviews share hard local caps of $3.50

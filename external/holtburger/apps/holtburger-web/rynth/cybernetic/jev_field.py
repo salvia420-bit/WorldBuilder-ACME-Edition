@@ -535,8 +535,9 @@ def watch(home,names,creatures,key,deadline,*,origin,allow_replay=True):
                      projectedDailyUsd=str(round(cost*86400/Decimal(str(elapsed)),4)) if elapsed>=60 else None)
                 next_status=now+60000
             if active and now>=ready and deadline-now>=5000:
+                review_start=clock_ms()
                 try:
-                    point=flow.candidate(active,now,allow_replay)
+                    point=flow.candidate(active,review_start,allow_replay)
                 except sqlite3.OperationalError as err:
                     if not busy(err):
                         raise
@@ -548,7 +549,8 @@ def watch(home,names,creatures,key,deadline,*,origin,allow_replay=True):
                 if point:
                     name,at,source,sig,state,digest,size=point
                     try:
-                        result=jev.decide(home,state,key,questions=QUESTIONS,paced=True)
+                        result=jev.decide(home,state,key,questions=QUESTIONS,paced=True,
+                                          review_start=review_start/1000)
                     except jev.PacingDelay as delay:
                         ready=clock_ms()+math.ceil(delay.seconds*1000)
                         if source=="live":
