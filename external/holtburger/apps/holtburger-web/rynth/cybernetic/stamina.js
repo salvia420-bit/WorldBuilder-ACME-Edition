@@ -155,6 +155,12 @@ export function recordedSupply(m,i) {
   }
 }
 
+// A looted +25 potion and a purchased +65 elixir have different
+// templates and cannot merge. Keep the purchase ledger independent.
+const smallBottle=(m,i)=>recordedSupply(m,i)===potion || !!(i.guid && matches(i,potion) &&
+  m.loot?.[i.guid]===potion.wcid && !m.supplied?.[i.guid] && !i.equipMask && !i.attuned && !i.bonded &&
+  i.stackSize>0 && !i.requiresBackpackSlot);
+
 // Prior paid quantities are ceilings for identification on login.
 // They are never carried into the current stock or counted as a purchase.
 export function bottleChecks(rows) {
@@ -219,7 +225,7 @@ export function staminaNeeds(c,items,room,seller,atCounter=false) {
   // Some healers only stock +25 potions. Keep those for lighter
   // deficits and still buy +65 elixirs at a subsequent counter.
   if (held.length && !(town && (atCounter || sold || topUp) &&
-      held.every(i=>[potion,elixir].includes(recordedSupply(m,i))) &&
+      held.every(i=>i.wcid===elixir.wcid ? recordedSupply(m,i)===elixir : smallBottle(m,i)) &&
       count(held,elixir.wcid)<12)) return;
   const coins=count(items,273), reserve=100;
   const strong=town || d.low<=.1 || d.n>=2;
@@ -261,7 +267,7 @@ export function needsElixirStop(c,items) {
   return g?.elixir===elixir.wcid && !!g.refs?.length && d?.level<=stats.level &&
     d.at>=0 && d.at<=now && now-d.at<3600000 && d.n>=1 && d.low>=0 &&
     (d.low<=.12 || d.n>=2 && d.low<=.25) && count(items,273)>=500 &&
-    items.filter(i=>supplies.some(r=>i.wcid===r.wcid)).every(i=>recordedSupply(m,i)===potion);
+    items.filter(i=>supplies.some(r=>i.wcid===r.wcid)).every(i=>smallBottle(m,i));
 }
 
 export function staminaMarket(m,needs,shop,key,metres) {

@@ -312,6 +312,30 @@ test("a low paid reserve permits a nearby proven elixir stop between sales",()=>
   assert.equal(stop(),undefined);
 });
 
+test("a looted potion can coexist with a new elixir purchase without becoming a paid stack",()=>{
+  const {m,c,items,room,h,order}=setup();
+  c.research.trade={};
+  items[1].stackSize=39952;
+  room.freeItemSlots=14;
+  h.TryGetBurden=()=>82;
+  const drop={...potion,guid:40};
+  items.push(drop);
+  assert.equal(order(),undefined);
+  m.loot={40:378};
+  const sale=order();
+  assert.equal(sale.wcid,2470);
+  assert.equal(sale.amount,12);
+  assert.equal(sale.before,0);
+  assert.equal(sale.paidStacks,undefined);
+  assert.equal(recordedSupply(m,drop),undefined);
+  drop.attuned=1;
+  assert.equal(order(),undefined);
+  delete drop.attuned;
+  items.push({...elixir,guid:42});
+  m.loot[42]=2470;
+  assert.equal(order(),undefined);
+});
+
 test("a potion-only healer does not block elixirs at the next buyer",()=>{
   const {m,c,items,room,h,vendor,order}=setup();
   c.research.trade={};
