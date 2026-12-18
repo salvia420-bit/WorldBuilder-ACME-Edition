@@ -5,7 +5,7 @@ import { visit } from "./grounds.js";
 import { assignment, newExperience, observer } from "./learning.js";
 import { portalSpaceActive } from "../portal_gate.js";
 import { INCAPABLE_NO_MODE } from "../combat_loop.js";
-import { learnYield } from "./yields.js";
+import { learnYield, noticeYield } from "./yields.js";
 import { evidence, replayProspects } from "./prospect.js";
 import { indoorReceipt } from "./dungeons.js";
 import { observeMarket } from "./economy.js";
@@ -55,6 +55,8 @@ export function installController(bot, options = {}) {
   } else delete memory.experience;
   let last, stats, state, nextAt = 0, disposed = false, missingLevel = false;
   let kills = 0, loot = 0, landing, hold;
+  let notification;
+  const paid=new Map();
   let surveyedCell, surveyedLevel;
   // A respawn can leave the client walking and trading normally while
   // every combat mode request fails. Count distinct kernel stand-downs
@@ -79,6 +81,7 @@ export function installController(bot, options = {}) {
   }
   function holdClock(reason) {
     last = null;
+    notification=controller.opponent=undefined;
     if (hold !== reason) emit("clock-hold", { reason });
     hold = reason;
   }
@@ -171,6 +174,8 @@ export function installController(bot, options = {}) {
   };
   host.onEvent(e => {
     if (disposed) return;
+    if (e.kind===K.CHAT_RECEIVED && e.u32b===6 && controller.opponent)
+      notification=notification==null ? e : false;
     if (e.kind === K.DEATH && e.u32 && e.u32 === host.GetPlayerId()) {
       landing = null;
       memory.trail = null;
@@ -260,6 +265,8 @@ export function installController(bot, options = {}) {
     const dt = last == null ? 0 : Math.max(0, now - last);
     last = now;
     const previousXp = memory.lastXp;
+    const target=controller.opponent, notice=notification;
+    notification=undefined;
     observe(memory, stats, dt, emit);
     // A death in the Drudge Hideout restored HP while the rendered client
     // continued walking the old dungeon. Wait for a consistent player pose
@@ -270,17 +277,22 @@ export function installController(bot, options = {}) {
     const status = bot.kernel.status;
     if (variant === "adaptive" && memory.recoveringSince == null && stats.vitals[1]?.current > 0)
       visit(memory.grounds ??= {}, host.snap.pose, memory.elapsed, status.kills - kills);
-    if (status.kills > kills || status.looted > loot) {
-      if (variant === "adaptive" && status.kills === kills + 1 && memory.lastXp > previousXp &&
-          !memory.pending && memory.recoveringSince == null && bot.combat.lastKillGuid) {
-        const wcid = controller.killed?.(bot.combat.lastKillGuid);
-        const gain = memory.lastXp - previousXp;
-        if (wcid) {
-          learnYield(memory.yields ??= {}, wcid, gain);
-          emit("combat-yield", { wcid, gain, level: stats.level,
-            creatureLevel: controller.research?.creatureLevels?.[wcid], pose: host.snap.pose });
-        }
+    if (variant==="adaptive" && memory.lastXp>previousXp && !memory.pending && memory.recoveringSince==null) {
+      const gain=memory.lastXp-previousXp;
+      const direct=status.kills===kills+1 && bot.combat.lastKillGuid && controller.killed?.(bot.combat.lastKillGuid);
+      const wcid=direct || status.kills===kills && notice && target && target.guid!==bot.combat.lastKillGuid &&
+        noticeYield(target,notice,host.snap.pose,memory.elapsed,gain,controller.research?.listed?.[target.wcid],
+          memory.yields?.[target.wcid],paid.get(target.wcid));
+      if (wcid) {
+        if (direct) paid.set(wcid,gain);
+        learnYield(memory.yields ??= {}, wcid, gain);
+        emit("combat-yield", { wcid, gain, level: stats.level, ...(!direct && {source:"killer-notification"}),
+          creatureLevel: controller.research?.creatureLevels?.[wcid], pose: host.snap.pose });
       }
+    }
+    if (target && (memory.lastXp!==previousXp || memory.elapsed-target.at>2000 ||
+        memory.pending || status.kills!==kills || notice!=null)) controller.opponent=undefined;
+    if (status.kills > kills || status.looted > loot) {
       memory.metrics.kills += status.kills - kills;
       memory.metrics.loot += status.looted - loot;
       kills = status.kills;

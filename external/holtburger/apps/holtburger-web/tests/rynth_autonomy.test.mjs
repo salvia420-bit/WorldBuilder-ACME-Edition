@@ -29,9 +29,27 @@ import { worldX, worldY } from "../rynth/nav_frame.js";
 import { supportsAutonomy } from "../rynth/cybernetic/store.mjs";
 import { fieldRest, fieldWithdrawal, fieldFatigue, trappedTraveller } from "../rynth/cybernetic/recovery.js";
 import { choosePosture, postureStudy } from "../rynth/cybernetic/posture.js";
+import { noticeYield } from "../rynth/cybernetic/yields.js";
 import { evidence, replayProspects, restorePrey, reconsiderInterrupted, destination, fieldStudy, challengePlan, encounterReview, productiveGroup, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, travelRange, passLowerTarget } from "../rynth/cybernetic/prospect.js";
 
 const pose = { objCellId: 0xabcd0001, x: 6, y: 12, z: 4 };
+test("a missed zero-HP observation needs a fresh private kill line and an independently known amount",()=>{
+  const p={...pose,guid:109,wcid:9257,name:"Silt Lurker",at:3100};
+  const message={u32:0,u32b:6,text:"You beat Silt Lurker to a lifeless pulp!"};
+  const pay={n:2,sum:10000};
+  const check=(edit={},body=message,location=pose,gain=5000)=>noticeYield({...p,...edit},body,location,3800,gain,undefined,pay);
+  assert.equal(check(),9257);
+  assert.equal(check({},{...message,text:"Silt Lurker is shattered by your assault!"}),9257);
+  for(const change of [{u32b:0},{u32:23},{text:"You killed Silt Lurker Captain!"},{text:"You killed Abyssal Silt Lurker!"}])
+    assert.equal(check({},{...message,...change}),undefined);
+  assert.equal(check({at:1700}),undefined);
+  assert.equal(check({guid:0}),undefined);
+  assert.equal(check({},message,pose,5082),undefined);
+  assert.equal(check({},message,{...pose,objCellId:0xabcc0002}),undefined);
+  assert.equal(noticeYield(p,message,pose,3800,5000),undefined);
+  assert.equal(noticeYield(p,message,pose,3800,5200,5000),9257);
+  assert.equal(noticeYield(p,message,pose,3800,5000,null,null,5000),9257);
+});
 const stats = { level: 5, vitals: { 1: { current: 50, max: 50 } }, skills: {}, attributes: {} };
 const pack = { free: 15, kits: 1, burdenPercent: 90, pyreals: 90 };
 function fixture() {

@@ -8,6 +8,24 @@ export function learnYield(rows, wcid, gain) {
   r.sum += gain;
 }
 
+// ACE can replace a dying monster with its corpse before Combat sees
+// zero HP. The private KillerNotification is category 6 with payload 0.
+// Broadcasts have a killer GUID. Never match a name from ordinary chat,
+// carry a message across sheet samples, or use the amount on its own.
+export function noticeYield(target,notice,pose,at,gain,listed,earned,previous) {
+  if (!target?.guid || !target.wcid || !target.name || !pose?.objCellId ||
+      target.objCellId>>>16!==pose.objCellId>>>16 || !(at>=target.at && at-target.at<=2000) ||
+      notice?.u32b!==6 || notice.u32!==0 || typeof notice.text!=="string" ||
+      !Number.isSafeInteger(gain) || gain<=0) return;
+  const name=target.name, line=notice.text;
+  const i=line.indexOf(name), end=i+name.length;
+  // Require a full victim name. Similar names can pay the same XP.
+  if (i<0 || i>0 && !/^(?:You \w+|Your (?:assault sends|attack stops|killing blow nearly turns|lightning coruscates over)|Blistered by lightning,|Electricity tears|The thunder of crushing|The deadly force of your attack is so strong that) $/.test(line.slice(0,i))) return;
+  if (!/^(?:!|'s | (?:apart|catches|cold|died|falls|in|inside-out|into|is|mightily|suffers|through|to|viciously)\b)/.test(line.slice(end))) return;
+  if (gain===listed || gain*100===104*listed || gain===previous ||
+      earned?.n>=2 && earned.sum===earned.n*gain) return target.wcid;
+}
+
 // Reject a choice of destination only through the existing eligibility
 // rules. Three pseudo-observations of 800 XP damp small samples.
 // Walk cost still matters.

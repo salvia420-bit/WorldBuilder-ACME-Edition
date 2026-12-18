@@ -655,6 +655,13 @@ export function drive(c) {
     live = contact ?? nearby(h);
     scanAt = c.now;
     scanCell = pose.objCellId;
+    if (study && combat.locked) {
+      const p=live.find(t=>t.guid===combat.locked && t.kind==="creature");
+      const f=p && c.facts.get(p.wcid);
+      if (f?.kind==="creature" && f.name===p.name && distance(pose,p)<=10)
+        c.opponent={guid:p.guid,wcid:p.wcid,name:p.name,objCellId:p.objCellId,at:c.now};
+      else if (combat.locked!==c.opponent?.guid) c.opponent=undefined;
+    }
     if (interior) {
       const retreat=interior(pose,live);
       if (retreat) {
