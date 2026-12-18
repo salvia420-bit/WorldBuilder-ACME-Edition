@@ -2428,7 +2428,7 @@ test("a walking trip can prepare for better encounters without committing to a s
 
 test("the Town Network can scout an outgrown region's alternative without inventing a creature",()=>{
   const spawn={...pose,objCellId:0x78220013,x:64,y:64};
-  for(const mode of ["clear","weak","unknown","threat","empty","stale","crowded","cool","no-gate","observed"]) {
+  for(const mode of ["clear","dry","active","brief","weak","unknown","threat","empty","stale","crowded","cool","no-gate","observed"]) {
     const {c,m,events}=fixture(),hubGate={...lobby,objCellId:0x70120,wcid:42821,name:"Portal to Uziz"};
     const town={gate:hubGate,landing:{...spawn,town:true},name:"Uziz",grounds:[]};
     c.research.dungeons.network={lb:7,refs:[],gates:[{...pose,wcid:41},
@@ -2447,10 +2447,14 @@ test("the Town Network can scout an outgrown region's alternative without invent
     const field=fieldStudy(c),d=dungeonStudy(c,field);
     if (mode==="observed") town.grounds=[{...spawn,wcid:99,level:60,via:"placed"}];
     if (mode==="cool") m.dungeons.townUntil={42821:c.now+100};
-    for(let i=0;i<(mode==="stale"?5:10);i++)
-      evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
-    assert.equal(!!d.consider(pose,[],[]),mode==="clear",mode);
-    if(mode!=="clear") continue;
+    if (["dry","active","brief"].includes(mode)) {
+      m.dungeons.fieldSince=c.now-(mode==="brief"?599000:700000);
+      evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:c.now-(mode==="active"?5000:650000)});
+    } else for(let i=0;i<(mode==="stale"?5:10);i++)
+        evidence(m.prospects,"combat-yield",{wcid:5,gain:1040,pose,at:m.elapsed-i*5000});
+    const send=mode==="clear" || mode==="dry";
+    assert.equal(!!d.consider(pose,[],[]),send,mode);
+    if(!send) continue;
     const plan=events.find(e=>e.type==="field-transit-plan");
     assert.equal(plan.exit,42821);
     assert.equal(plan.creature,undefined);

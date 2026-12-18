@@ -372,7 +372,13 @@ function sparseHunt(c,pose,live) {
   const peers=recent.filter(r=>r.gain>0 && r.at<=now && now-r.at<600000 &&
     nearLevel(stats.level,levels[r.wcid]));
   const gap=now-Math.max(now-600000,...peers.map(p=>p.at));
-  if (gap>=240000 || peers.length<3 && gap>=90000) return {near:peers.length,gap};
+  if (gap>=240000 || peers.length<3 && gap>=90000) {
+    // An old weak sample can age out before the network reopens.
+    // Only a full ten minutes without ANY combat receipt qualifies.
+    const empty=gap>=600000 && recent.length>0 &&
+      recent.every(p=>p.at<=now-600000) && !m.prospects.open;
+    return {near:peers.length,gap,empty:empty || undefined};
+  }
 }
 
 // Long-lived level mix and quiet wilderness are different questions.
@@ -490,7 +496,7 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     distance(pose,local)>720 && distance(home,nearHome)<=180 && (afterRest || clearForRecall(c,pose,live));
   const via=recall ? nearHome : local;
   const approach=recall ? distance(home,nearHome)+120 : distance(pose,local);
-  let best;
+  let best,survey;
   const eligible=c.routes && !afterRest ? [] : undefined;
   for (const town of network.towns) {
     if (distance({...pose,z:0},town.landing)<=2400 ||
@@ -505,7 +511,9 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
       plan.score+=Math.min(1,(paid.tripRate-paid.fieldRate)/paid.tripRate);
     }
     if (review.sparse) {
-      if (!plan?.dungeon || plan.nearShare<.8 || plan.samples<8 || plan.exposure?.penalty) continue;
+      if (!plan?.dungeon || plan.nearShare<.8 || plan.samples<8 || plan.exposure?.penalty) {
+        if (!review.sparse.empty || !(plan=scoutGrounds(c,town,review))) continue;
+      }
       plan.sparse=review.sparse;
     }
     if (onward) {
@@ -563,11 +571,16 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
     // A high scoring trip that fails the local comparison must not
     // hide another exit with a shorter, better-supported route.
     if (!competes(trip)) continue;
+    // A survey is a fallback. Preserve every qualified dungeon.
+    if (review.sparse && plan.survey) {
+      if (!survey || score>survey.plan.score) survey=trip;
+      continue;
+    }
     eligible?.push(trip);
     if (!best || best.plan.score<score) best=trip;
   }
   if (best && eligible?.length>1) best.alternatives=eligible.filter(t=>t!==best);
-  return best;
+  return best || survey;
 }
 
 // Compare the observed outdoor return with the populations, accessibility

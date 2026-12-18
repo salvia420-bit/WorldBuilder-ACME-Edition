@@ -1084,6 +1084,36 @@ test("a long empty walk reopens peer selection despite spell XP and an older goo
   }
 });
 
+test("a recovered body with vitae can seek a familiar lower group after a strong pre-death hunt",()=>{
+  for (const mode of ["clear","placed","worse","recent","sparse","too far","unknown","injured","low","loss","threat","under attack"]) {
+    const {c,m,s,target,options,study,events}=rangeFixture();
+    c.stats.level=25;
+    c.health={deficit:7,pressure:.8,expected:52,vitae:{multiplier:mode==="worse"?.94:Math.fround(.95)}};
+    c.pack=()=>({kitUses:120,burdenPercent:92});
+    c.routeStock=()=>({active:4,elixirs:mode==="low"?2:6,quest:"free"});
+    c.bot={combat:{locked:0,underAttack:()=>mode==="under attack"}};
+    c.research={creatureLevels:{8:25,44:20,52:55,1:4},regional:[]};
+    m.yields={44:{n:mode==="sparse"?5:6,sum:18000}};
+    s.after=c.now+300000; // the last hunt ended in withdrawal
+    s.losses=[{at:c.now-150000,here:mode==="loss"?[worldX(target.objCellId,target.x),worldY(target.objCellId,target.y)]:[0,0]}];
+    if (mode==="injured") m.injury={at:c.now-3000};
+    if (mode==="threat") c.research.regional.push({...target,wcid:52,level:55});
+    if (mode==="too far" || mode==="placed")
+      for(const p of Object.values(s.places)) for(const q of p.prey[44]||[]) q[1]+=500;
+    if (mode==="placed") c.research.regional=[{...target,x:target.x+500,wcid:44,level:20,via:"placed"}];
+    // Older receipts show peers. The new life has one recent kill.
+    for(const p of s.recent.filter(p=>p.wcid===8)) p.at-=180000;
+    evidence(s,"combat-yield",{at:c.now-2000,wcid:mode==="recent"?8:mode==="unknown"?77:1,gain:800,pose});
+    const step=study.steer(options.slice(1),pose,[])[0];
+    assert.equal(!!step.journey,mode==="clear" || mode==="placed",mode);
+    if (step.journey) {
+      assert.equal(s.open.recovering,true);
+      assert.equal(s.open.target,20);
+      assert.equal(events.find(e=>e.type==="encounter-review").recovery,true);
+    }
+  }
+});
+
 test("a below-band lead on an empty walk needs both personal wins and a nearby peer group",()=>{
   const {c,m,s,target}=rangeFixture();
   c.stats.level=26;

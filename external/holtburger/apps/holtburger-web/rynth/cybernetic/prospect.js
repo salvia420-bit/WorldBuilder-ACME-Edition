@@ -817,8 +817,21 @@ function checkTrial(c,run,pose,live) {
 // the last kill. Spell XP and a stationary rest are not hunting evidence.
 function emptySearch(c,review) {
   const {memory:m,now,stats}=c, path=m.roaming?.recent, last=m.prospects.recent.at(-1);
+  // A successful hunt before death can mask a long string of starter
+  // encounters after respawning. Use the new life for this decision.
+  // The destination still needs personal kills and a clear, short walk.
+  if (c.health?.vitae) {
+    const loss=m.prospects.losses.at(-1),hp=stats.vitals[1],stock=c.routeStock?.(),pack=c.pack();
+    if (!(loss?.at<=now-120000 && stats.level>=10 && c.health.vitae.multiplier>=Math.fround(.95) &&
+        hp.current>=.95*hp.max && hp.max>=.94*c.health.expected && staminaFraction(stats)>=.8 &&
+        pack?.kitUses>=12 && pack.burdenPercent<=100 && stock?.active>=3 && stock.elixirs>=3 &&
+        stock.quest==="free" && !(m.injury?.at>now-60000) && c.bot?.combat?.underAttack?.()===false) ||
+        m.prospects.recent.some(p=>p.at>loss.at && p.at>now-120000 &&
+          !(c.research.creatureLevels?.[p.wcid]<.6*stats.level))) return;
+    return {level:stats.level,typical:last?.gain || 1,...review,quiet:true,recovery:true,searchMs:now-loss.at};
+  }
   if (!(stats.level>=10 && last?.gain>0 && now-last.at>=240000 &&
-      path?.length>=24 && now-path.at(-1).at<=10000 && !c.health?.vitae &&
+      path?.length>=24 && now-path.at(-1).at<=10000 &&
       c.health?.pressure<=.3 && c.health.deficit<=2 && c.pack()?.burdenPercent<=100)) return;
   let moving=0;
   for (let i=path.length-1;i>0 && path[i-1].at>=now-240000;i--) {
@@ -834,7 +847,8 @@ function emptySearch(c,review) {
 // sighting, an attack target, or evidence that a kill paid XP.
 export function scoutGrounds(c,town,review) {
   const {research:r,stats,health,memory:m,now}=c,map=r.landscape,s=m.prospects;
-  if (!map || !r.stones?.length || !review?.low || !(review.samples>=6 && review.near*4<=review.samples) ||
+  const weak=review?.low && review.samples>=6 && review.near*4<=review.samples;
+  if (!map || !r.stones?.length || !(weak || review?.sparse?.empty) ||
       health?.vitae || !(health?.pressure<=.35 && health.deficit<=3) || !s) return;
   const hp=stats.vitals[1], level=stats.level, pack=c.pack(), stock=c.routeStock?.();
   if (!(hp.current>=.95*hp.max && staminaFraction(stats)>=.75 && pack.kitUses>=20 &&
@@ -1013,7 +1027,7 @@ export function challengePlan(c,pose,review,remote,town,alternatives) {
     const outcomesHere=outcomes.compare(p.center);
     // A level gap can leave only a familiar lower resident on the
     // approach. Require actual peer receipts in that same neighborhood.
-    if (review.quiet && p.target<.8*level && !(strong && y?.n>=3 && y.sum>0 &&
+    if (review.quiet && !review.recovery && p.target<.8*level && !(strong && y?.n>=3 && y.sum>0 &&
         outcomesHere?.peers>=3 && outcomesHere.peers*2>=outcomesHere.total)) continue;
     // A second spawn and peer awards in the same area are stronger
     // evidence than more reports of one creature. The added credit
@@ -1056,9 +1070,12 @@ export function challengePlan(c,pose,review,remote,town,alternatives) {
     const support=localWins ? .6 : sparse ? -.45 : 0;
     // With vitae, a short approach to a familiar slightly lower
     // group is worth more than old receipts across the map.
+    const radius=review.recovery && p.source==="atlas" && placed.some(q=>q.wcid===p.wcid) ? 1200 : 900;
     const recovery=!remote && c.health?.vitae && !short && p.target>=.75*level &&
-      p.target<level && p.metres<=900 && y?.n>=3 && gain>0 &&
+      p.target<level && p.metres<=radius && y?.n>=3 && gain>0 &&
       (p.samples>=2 || p.local) && !exposure?.penalty && !crossesHazard(here,p.center,hazards);
+    if (review.recovery && !(recovery && y.n>=6 && !outlier && !exposure?.high &&
+        !s.losses.some(loss=>avoidLoss(loss,now) && hazardDistance(here,p.center,loss.here)<144))) continue;
     const score = (recovery ? 2-p.metres/900 : 0) +
       mix.adjustment + (outcomesHere?.adjustment ?? 0) - (lone || outlier ? .65 : 0) -
       (exposure?.penalty ?? 0) + support +
