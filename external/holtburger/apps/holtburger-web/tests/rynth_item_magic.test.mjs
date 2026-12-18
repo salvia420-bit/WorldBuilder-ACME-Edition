@@ -7,7 +7,7 @@ import {chargeOrder,sendCharge} from "../rynth/cybernetic/mana_charge.js";
 import {freshMemory} from "../rynth/cybernetic/memory.js";
 import {magicInventory,magicMarket,magicNeeds,magicOrder,scrivenerScroll,tryShopStairs} from "../rynth/cybernetic/magic_shop.js";
 import {missingAura,weaponMagic,weaponReadiness} from "../rynth/cybernetic/weapon_magic.js";
-import {buyerReturn,focusArrival,localPreparation} from "../rynth/cybernetic/resupply.js";
+import {buyerReturn,focusArrival,localPreparation,prepareSupply} from "../rynth/cybernetic/resupply.js";
 import {focusTrip,scrollRest} from "../rynth/cybernetic/dungeons.js";
 import {starterSkills} from "../rynth/cybernetic/character.js";
 import {computeSkillBudget} from "../plugins/character-creation.js";
@@ -830,6 +830,14 @@ test("recall directly to a verified nearby scrivener and recheck the arrival",()
   m.prospects.recent[1].wcid=99;
   assert.equal(ask(),undefined);
   m.metrics.lastXpMs=c.now-120000;
+  c.magic.tie=c.magic.recall=true;
+  c.magic.current=120;
+  c.stats.vitals[3].current=Math.floor(c.stats.vitals[3].max*.48);
+  assert.equal(prepareSupply(c,away,items,[]),true);
+  assert.equal(m.fatigue.supplier,key);
+  assert.equal(m.fatigue.target,Math.ceil(.7*c.stats.vitals[3].max));
+  delete m.fatigue;
+  c.stats.vitals[3].current=c.stats.vitals[3].max;
   assert.equal(focusArrival(c,items,key,away),undefined);
   assert.equal(focusArrival(c,items,key,home),true);
   assert.equal(m.focusVisit.scroll,2903);
@@ -1709,20 +1717,59 @@ test("only the just-confirmed physical home stop can start a stone tie during a 
   }
 });
 
+test("a placed landblock-only Life Stone can guide the walk, never prove the link",()=>{
+  const {c,m,stone}=traveller();
+  const pose={objCellId:0xa9b40019,x:84,y:7.1,z:94.005};
+  m.returnPoint={...pose,at:c.now-40000};
+  const at={...pose,x:156,y:148};
+  const placed={...stone,objCellId:0xa9b40000,x:81.33,y:11.8,z:94};
+  const live={...placed,objCellId:pose.objCellId};
+  c.research.stones=[placed];
+  assert.equal(stoneGoal(c,at,[]).objCellId,pose.objCellId);
+  assert.equal(linkCandidate(c,pose,[]),undefined);
+  for (const p of [live,placed]) assert.equal(linkCandidate(c,pose,[p]).stone.objCellId,pose.objCellId);
+  for (const p of [{...live,x:84},{...live,objCellId:0xa9b40100},{...live,guid:90},
+      {...live,name:"Different stone"},{...live,wcid:510}])
+    assert.equal(linkCandidate(c,pose,[p]),undefined);
+  c.research.stones.push({...placed,x:82});
+  assert.equal(stoneGoal(c,at,[]),undefined);
+  assert.equal(linkCandidate(c,pose,[live]),undefined);
+  c.research.stones=[placed];
+  m.returnPoint.objCellId=placed.objCellId;
+  assert.equal(stoneGoal(c,at,[]),undefined);
+  assert.equal(linkCandidate(c,pose,[live]),undefined);
+});
+
 test("a link requires an explicit ACE magic message for the outstanding spell",()=>{
   const {tx,c,m,items,pose,stone,sent}=traveller();
   const order=linkCandidate(c,pose,[stone]);
+  m.recallAfter=c.now+600000;
+  m.rescueAfter=0;
   tx.issue(order);
   const text="You have successfully linked with the life stone.";
   c.message(text,1);
   c.message("You have successfully linked with the portal.",7);
   tx.reconcile(pose,items);
   assert.ok(!m.magicLink && m.pending);
+  assert.equal(m.recallAfter,c.now+600000);
   c.message(text,7);
   tx.reconcile(pose,items);
   assert.equal(m.magicLink.wcid,509);
+  assert.equal(m.recallAfter,c.now+120000);
+  assert.equal(m.rescueAfter,0);
   assert.equal(linkCandidate(c,pose,[stone]),undefined);
   assert.deepEqual(sent,[[89,2644]]);
+});
+
+test("tying at a recent rescue never shortens its cooldown",()=>{
+  const {tx,c,m,items,pose,stone}=traveller();
+  m.recallAfter=m.rescueAfter=c.now+600000;
+  tx.issue(linkCandidate(c,pose,[stone]));
+  c.message("You have successfully linked with the life stone.",7);
+  tx.reconcile(pose,items);
+  assert.equal(m.magicLink.wcid,509);
+  assert.equal(m.recallAfter,c.now+600000);
+  assert.equal(m.rescueAfter,c.now+600000);
 });
 
 test("a confirmed spell recall preserves the observed mana drop through regeneration and landing",()=>{

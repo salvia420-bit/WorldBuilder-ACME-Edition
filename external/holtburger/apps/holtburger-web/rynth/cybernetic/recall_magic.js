@@ -1,7 +1,7 @@
 // Magic links belong to one character. Physical binding, a successful
 // crossing and a spell link are three distinct observations.
 import { distance } from "./trail.js";
-import { isEnvCellId } from "../nav_frame.js";
+import { isEnvCellId, worldXY, worldToOutdoorCell } from "../nav_frame.js";
 import { SCHOOL } from "../skill_cap.js";
 import { preparationTier, studyTier, travelSpells } from "./item_magic.js";
 
@@ -9,6 +9,16 @@ const outside=p=>!!p?.objCellId && (p.objCellId & 65535)>0 && (p.objCellId & 655
 const matches=(p,q)=>outside(p) && outside(q) && distance(p,q)<=12;
 const slots=["primary","secondary"];
 const point=({objCellId,x,y,z})=>({objCellId,x,y,z});
+// Placed Life Stones can carry a landblock and local coordinates
+// without a landcell (e.g. Holtburg A9B40000). Resolve only the
+// stone, never a missing player position or an unverified arrival.
+function stonePoint(p) {
+  if (!p?.objCellId || (p.objCellId&65535)!==0 || !(p.x>=0 && p.x<192 && p.y>=0 && p.y<192)) return p;
+  const {lb}=worldToOutdoorCell(...worldXY(p.objCellId,p.x,p.y));
+  return {...p,objCellId:lb};
+}
+const homeStones=(c,home)=>c.research.stones?.filter(p=>
+  p.wcid && p.name && matches(stonePoint(p),home)) || [];
 const available=(c,gate)=>gate?.wcid>0 && gate.name && Number.isInteger(gate.mask) &&
   gate.mask>0 && !(gate.mask & (0x20|0x40|0x08)) && (!c.health?.vitae || !(gate.mask & 0x100)) &&
   c.stats.level>=(gate.min || 1) && c.stats.level<=(gate.max || 275) &&
@@ -65,7 +75,7 @@ export function stoneGoal(c,pose,live) {
   if (!(metres>8 && metres<=320) || m.cooldown[key]>now || m.places?.[key]?.at>=home.at) return;
   const practice=quietTravel(c,pose,live,true);
   if (!ready(c,"tie",practice) || !ready(c,"recall",practice) ||
-      c.research.stones?.filter(p=>matches(p,home)).length!==1) return;
+      homeStones(c,home).length!==1) return;
   return {...point(home),kind:"revisit",key,name:"Life Stone",errand:"tie",
     distance:metres,score:200};
 }
@@ -77,9 +87,12 @@ export function linkCandidate(c,pose,live) {
   const practice=quietTravel(c,pose,live,true);
   const spell=ready(c,"tie",practice);
   if (!spell || !ready(c,"recall",practice)) return;
-  const candidates=live.filter(p=>p.guid && p.wcid && matches(p,home) && distance(pose,p)<=10 &&
-    (h.TryGetObjectDescFlags?.(p.guid)&0x4000) && c.research.stones?.some(s=>
-      s.wcid===p.wcid && s.name===p.name && distance(s,p)<1));
+  const stones=homeStones(c,home);
+  if (stones.length!==1) return;
+  const [s]=stones;
+  const candidates=live.filter(p=>p.guid && s.wcid===p.wcid && s.name===p.name &&
+    (h.TryGetObjectDescFlags?.(p.guid)&0x4000) && distance(s,p)<1 && distance(pose,p)<=10)
+    .map(stonePoint).filter(p=>matches(p,home));
   if (candidates.length!==1) return;
   const [p]=candidates;
   return {kind:"tie",key:"spell:"+spell,spell,guid:p.guid,wcid:p.wcid,stone:point(p)};

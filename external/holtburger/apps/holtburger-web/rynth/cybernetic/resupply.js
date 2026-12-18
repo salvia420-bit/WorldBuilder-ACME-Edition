@@ -595,7 +595,10 @@ export function prepareSupply(c,pose,items,live) {
         live.some(p=>p.kind==="creature" && distance(pose,p)<30))) return false;
   const supplier=loaded ? buyerReturn(c,pose,items,live,true) : supplierNearHome(c,pose,items,live,true);
   if (!supplier) return false;
-  const target=Math.ceil(st.max*(loaded ? .55:.35));
+  // With a trained pair, finish the same rest at the threshold for
+  // a quiet spell. Stopping at 55% immediately forces the slow recall.
+  const pair=loaded && c.magic?.tie && c.magic.recall && preparationTier(c)>=3;
+  const target=Math.ceil(st.max*(pair ? .7:loaded ? .55:.35));
   m.supplyPrepareAfter=now+300000;
   m.fatigue={start:now,before:st.current,target,supplier};
   c.emit("supply-clear",{key:supplier,stamina:st.current,target,metres:distance(m.returnPoint,pose)});

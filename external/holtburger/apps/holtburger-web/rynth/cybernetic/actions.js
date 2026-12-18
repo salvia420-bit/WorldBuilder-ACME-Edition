@@ -317,7 +317,13 @@ export function transactions(c) {
       const tie=p.kind==="tie";
       if (tie && ok) {
         if (p.slot) (m.portalLinks ??= {})[p.slot]={...p.link,at:c.now};
-        else m.magicLink={...p.stone,wcid:p.wcid,at:c.now};
+        else {
+          m.magicLink={...p.stone,wcid:p.wcid,at:c.now};
+          // A newly verified spell link opens a faster route out of
+          // town. Only trim an errand delay, never a rescue or failure.
+          if (m.rescueAfter<=c.now && m.recallAfter>c.now+120000)
+            m.recallAfter=c.now+120000;
+        }
       }
       if (!ok) {
         m.cooldown["spell:"+p.spell]=c.now+300000;
@@ -466,7 +472,11 @@ export function transactions(c) {
         if (p.rescue && !p.interior && !p.repeatRescue && p.sent && p.at>=0 && p.at<=c.now)
           m.returnPoint.rescuedAt=p.at;
         if (m.magicLink && !sameLanding(m.magicLink,pose)) delete m.magicLink;
-      } else m.magicReturnAt=c.now;
+      } else {
+        m.magicReturnAt=c.now;
+        if (!p.returnTrip && !p.rescue && (p.network || p.buyer || p.supplier))
+          m.recallAfter=c.now+180000;
+      }
       // A rescued hunter may already be back beside a merchant. A
       // two-minute delay was enough to walk straight out of town.
       const trade=c.research?.trade && m.meleeBuild && m.quests?.earlyExit && !p.network;
