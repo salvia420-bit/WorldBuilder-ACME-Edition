@@ -39,7 +39,7 @@ import { abandonOnWithdrawal, blockedScout, clearingDanger, fieldRange, fieldStr
   retreatOptions, roamOptions, newThreat, saferHeading, turnScout, tryHop, stalledWalk, stalledContact, stalledBystander, recoveryContact,
   elevatedExit, elevatedStall } from "./roaming.js";
 import { fieldRoutes } from "./terrain.js";
-import { fieldStudy, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, passingThrough, passLowerTarget, travelRange, sharedQuarry } from "./prospect.js";
+import { fieldStudy, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, passingThrough, passLowerTarget, travelRange, assignedQuarry, sharedQuarry } from "./prospect.js";
 import { origin, prioritize } from "./learning.js";
 import { fieldRest, fieldWithdrawal, fieldFatigue, fieldRelease, trappedTraveller, interiorReserve, blockedEscape, fatigueAttacker } from "./recovery.js";
 
@@ -1321,6 +1321,11 @@ export function drive(c) {
         legs.shift();
       }
       if (adaptive && m.quests.earlyExit && !trip) {
+        // A 514 m map lead from the Royal Guard ran straight into a
+        // shop. Use the same local street geometry as the return trip
+        // from the first leg. Never delay a live combat target.
+        if (goal.kind==="hunt") goal.assigned=!goal.guid && !withdrawing &&
+          m.assignment?.target===goal.name && assignedQuarry(c,goal.wcid);
         goal.approachStep = approachStep(pose, legs[0], (x, y) => h.s?.terrainHeightAt?.(x, y),goal);
         if (goal.approachStep) legs = [goal.approachStep];
       }
@@ -1332,7 +1337,7 @@ export function drive(c) {
       const fromTown = adaptive && (goal.kind === "revisit" || leavingTown) &&
         Object.values(m.seen).some(p => p.kind === "vendor" && distance(pose, p) <= 96);
       goal.retryStreet = null;
-      if ((goal.kind === "shop" || goal.quest || goal.search || goal.dungeon || fromTown) && !isEnvCellId(pose.objCellId)) {
+      if ((goal.kind === "shop" || goal.quest || goal.search || goal.dungeon || goal.assigned || fromTown) && !isEnvCellId(pose.objCellId)) {
         try {
           const intermediate = goal.approachStep === legs[0];
           const route = adaptive && streetVia(pose, legs[0], intermediate,legs[1]);

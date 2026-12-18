@@ -124,12 +124,13 @@ export function weaponMagic(c,tx,known) {
     }
     const {spell,start}=job;
     if (job.requested && bot.buffSpec?.length===1 && bot.buffSpec[0]===spell.id) {
+      if (job.upgrade && ownLoop===bot.buff) ownLoop.cancelForceRebuff();
       bot.buff?.setDesired([]);
       bot.buff?.setSkillCap(null);
       bot.buffSpec=[];
     }
     emit("aura-result",{family:spell.family,spell:spell.id,tier:spell.tier,reason,duration:c.now-start,
-      equipped:!!job.requested,
+      equipped:!!job.requested,upgrade:job.upgrade,
       observed:landed?.spellId,remaining:landed?.remainingS,mana:c.stats.vitals[5]?.current});
     if (landed) m.auraAt=c.now;
     m.cooldown["aura:"+spell.category]=c.now+(landed ? 60000:180000);
@@ -158,12 +159,22 @@ export function weaponMagic(c,tx,known) {
       const status=bot.buff?.status;
       if (job.failure || status?.blocked && !status.pending) return release(job.failure || status.blocked);
       if (!held(items,job.wand)) return release("lost-implement");
-      // RynthSuite may hold the lower tier until its refresh window.
-      // A confirmed standing aura is not a fresh cast. Restore the
-      // weapon instead of spending 35 seconds waiting for no action.
+      // A previous tier can remain active for half an hour. Use one
+      // RynthSuite refresh only on our own single-spell loop, never
+      // on a user's buff list or a down-ranked or parked spell.
       if (job.configured && status?.ready && status.desired===1 && status.active===1 &&
           status.pending===0 && registry?.some(e=>e.family===job.spell.category &&
-            e.remainingS>120 && job.prior.includes(e.spellId))) return release("retained");
+            e.remainingS>120 && job.prior.includes(e.spellId))) {
+        if (!job.upgrade && ownLoop && ownLoop===bot.buff && ownLoop.desired?.[0]===job.spell.id &&
+            ownLoop.wornArmorEnabled===false && ownLoop.forceRebuff && ownLoop.cancelForceRebuff &&
+            status.itemBuffs===0 && !status.itemPending && !status.parked?.includes(job.spell.id) &&
+            c.magic?.focus && c.magic.tier>=job.spell.tier && c.magic.mana>=job.spell.mana &&
+            supplied(c.magic,items,job.spell) && quiet(pose,live,job.leg) &&
+            missingAura(c,items,registry)?.id===job.spell.id) {
+          job.upgrade=true;
+          ownLoop.forceRebuff();
+        } else return release("retained");
+      }
     }
     if (!quiet(pose,live,job.leg) || c.now-job.start>35000 || !c.magic || job.focus!==c.magic.focus ||
         !job.requested && !supplied(c.magic,items,job.spell)) return release("interrupted");

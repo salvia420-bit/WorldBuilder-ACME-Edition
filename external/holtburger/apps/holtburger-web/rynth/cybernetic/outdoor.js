@@ -41,7 +41,8 @@ export function approachStep(pose, leg, terrain,goal) {
   // An outdoor guard can be visible to the planner 260 m away. Recheck
   // long deliveries on the way, keeping the final interaction unchanged.
   if (goal && !(goal.kind==="shop" || goal.kind==="revisit" ||
-      goal.kind==="talk" && goal.contract || goal.kind==="give" && goal.trade?.trophy)) return;
+      goal.kind==="talk" && goal.contract || goal.kind==="hunt" && goal.assigned && !goal.guid ||
+      goal.kind==="give" && goal.trade?.trophy)) return;
   if (!leg || leg.portal || leg.stitch || leg.timeoutMs != null ||
       isEnvCellId(pose.objCellId) || isEnvCellId(leg.lb)) return;
   const x = worldX(pose.objCellId, pose.x), y = worldY(pose.objCellId, pose.y);

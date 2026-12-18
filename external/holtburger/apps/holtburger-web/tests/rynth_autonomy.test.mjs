@@ -3352,6 +3352,32 @@ test("a progressing 250 m report uses short street legs and preserves the final 
     assert.equal(approachStep(from,{...end,...extra},()=>16,guard),undefined);
 });
 
+test("a mapped contract hunt can leave Shoushi without entering the shop in its path",()=>{
+  const from={objCellId:0xdb560004,x:1.78125,y:72.41015625,z:20.005};
+  const end={lb:0xdc58003b,x:172.55,y:52.23,z:16};
+  const hunt={kind:"hunt",name:"Small Fledgling Mukkir",wcid:33804,assigned:true};
+  const x=p=>worldX(p.lb ?? p.objCellId,p.x),y=p=>worldY(p.lb ?? p.objCellId,p.y);
+  const ox=worldX(from.objCellId,0),oy=worldY(from.objCellId,0);
+  const walls=[[[ox+8,oy+81],[ox+28,oy+81]],[[ox+28,oy+81],[ox+28,oy+99]]];
+  assert.ok(crossesWall(x(from),y(from),x(end)-x(from),y(end)-y(from),walls));
+  for (const extra of [{assigned:false},{guid:832}])
+    assert.equal(approachStep(from,end,()=>20,{...hunt,...extra}),undefined);
+  let pose=from;
+  for(let i=0;i<10;i++) {
+    const step=approachStep(pose,end,()=>20,hunt);
+    const path=streetPlan(walls,pose,step||end,()=>20,[],!!step);
+    assert.ok(path);
+    if (!step) path.push(end);
+    for(const p of path) {
+      assert.equal(crossesWall(x(pose),y(pose),x(p)-x(pose),y(p)-y(pose),walls),false);
+      pose={...p,objCellId:p.lb};
+    }
+    if (!step) break;
+  }
+  assert.equal(pose.objCellId,end.lb);
+  assert.equal(pose.x,end.x);
+});
+
 test("a distant task across two seams can use a narrow street before reaching a blind corner",()=>{
   const id=0xda55002e, ox=worldX(id,0), oy=worldY(id,0);
   const from={objCellId:id,x:120.5,y:128.2,z:20};

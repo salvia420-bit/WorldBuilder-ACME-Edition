@@ -1193,6 +1193,34 @@ test("after a confirmed aura a funded second one can finish before departure",as
   assert.deepEqual(casts,[[35],[49]]);
 });
 
+test("a single supplied aura upgrade can use the campaign's own RynthSuite refresh once",async()=>{
+  for(const mode of ["upgrade","repeat","existing","items","walked","parked","contact","mana","changed"]) {
+    const {c,m,items,main,buffs,pose,registry,events}=ready();
+    registry.push({family:154,spellId:35,remainingS:1590,casterGuid:101});
+    let forced=0,cancelled=0;
+    const loop={status:{},desired:[mode==="walked"?35:1612],setSkillCap(){},setDesired(){},
+      setWornArmorEnabled(v){this.wornArmorEnabled=v;},forceRebuff(){forced++;},cancelForceRebuff(){cancelled++;}};
+    if(mode==="existing") c.bot.buff=loop;
+    c.bot.setBuffs=async ids=>{c.bot.buff=loop;c.bot.buffSpec=ids;return ids;};
+    buffs.tick(pose,[],items);
+    main.equipMask=0;items[0].equipMask=0x1000000;
+    buffs.tick(pose,[],items);
+    await Promise.resolve();
+    loop.status={ready:true,desired:1,active:1,pending:0,itemBuffs:mode==="items"?1:0,parked:mode==="parked"?[1612]:[]};
+    if(mode==="mana") c.magic.mana=5;
+    if(mode==="changed") items.at(-1).stackSize=0;
+    buffs.observe(pose,mode==="contact"?[{...pose,kind:"creature"}]:[],items);
+    const expected=mode==="upgrade" || mode==="repeat";
+    assert.equal(forced,+expected,mode);
+    assert.equal(m.auraAt,undefined);
+    if(mode==="upgrade") registry.push({family:154,spellId:1612,remainingS:1790,casterGuid:101});
+    buffs.observe(pose,[],items);
+    assert.equal(forced,+expected,mode);
+    assert.equal(cancelled,+expected,mode);
+    assert.equal(events.at(-1)[1].reason,mode==="upgrade"?"active":"retained",mode);
+  }
+});
+
 test("a standing lower tier can release the wand only when RynthSuite itself has no pending cast",async()=>{
   for (const mode of ["held","pending","expired","gone","loading","upgrade"]) {
     const {c,m,buffs,main,items,casts,orders,pose,registry,events}=ready();
