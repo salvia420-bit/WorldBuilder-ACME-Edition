@@ -6,7 +6,7 @@ import { implement } from "./outfit.js";
 import { distance } from "./trail.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { supplyBusy } from "./provision.js";
-import { scarabs,taperCount } from "./item_magic.js";
+import { preparationTier,scarabs,taperCount } from "./item_magic.js";
 import { activeLink, formulaStocked, lifeRecovery, revitalize } from "./life_magic.js";
 import { linkCandidate,linkedRecall,portalCandidate,portalRecall } from "./recall_magic.js";
 
@@ -19,13 +19,13 @@ const supplied=(sheet,items,p)=>sheet?.focus ?
   p.tier===1 && formulaStocked(items,p.formula);
 
 function castable(c,items,aura,entry) {
-  const sheet=c.magic;
-  const spells=entry?.spells.filter(p=>aura.book.includes(p.id) && p.tier<=sheet.tier &&
+  const sheet=c.magic,cap=preparationTier(c);
+  const spells=entry?.spells.filter(p=>aura.book.includes(p.id) && p.tier<=cap &&
     p.mana>0 && sheet.mana>=p.mana && supplied(sheet,items,p));
   if (!spells?.length) return;
   // Preserve enough for the link and return while a lower aura can
   // do the job. Never give up the only available defensive buff.
-  if (sheet.focus && sheet.tier>=3 && (sheet.tie && sheet.recall ||
+  if (sheet.focus && cap>=3 && (sheet.tie && sheet.recall || sheet.lastRecall ||
       sheet.primaryTie && sheet.primaryRecall || sheet.secondaryTie && sheet.secondaryRecall)) {
     const reserve=activeLink(c) ? 1 : 2;
     if (sheet.copper>=reserve && sheet.tapers>=3*reserve)
@@ -176,7 +176,7 @@ export function weaponMagic(c,tx,known) {
         if (!job.upgrade && ownLoop && ownLoop===bot.buff && ownLoop.desired?.[0]===job.spell.id &&
             ownLoop.wornArmorEnabled===false && ownLoop.forceRebuff && ownLoop.cancelForceRebuff &&
             status.itemBuffs===0 && !status.itemPending && !status.parked?.includes(job.spell.id) &&
-            c.magic?.focus && c.magic.tier>=job.spell.tier && c.magic.mana>=job.spell.mana &&
+            c.magic?.focus && preparationTier(c)>=job.spell.tier && c.magic.mana>=job.spell.mana &&
             supplied(c.magic,items,job.spell) && quiet(pose,live,job.leg) &&
             missingAura(c,items,registry.filter(e=>!onWand(e)))?.id===job.spell.id) {
           job.upgrade=true;
@@ -226,7 +226,7 @@ export function weaponMagic(c,tx,known) {
     if (job || !c.magic?.focus || bot.combat.locked || m.pending || supplyBusy(c) ||
         m.recoveringSince!=null || !pose?.objCellId || m.cooldown[order.key]>c.now) return false;
     const verify=check || (order.kind==="recall" ? (p,l)=>linkedRecall(c,p,order,l) :
-      order.kind==="portal-recall" ? p=>portalRecall(c,p,order) : undefined);
+      order.kind==="portal-recall" ? (p,l)=>portalRecall(c,p,order,l) : undefined);
     const request=verify?.(pose,live);
     if (!request) return false;
     const wand=prepare(items);
@@ -301,7 +301,7 @@ export function weaponMagic(c,tx,known) {
       return true;
     }
     if (!c.magic || job.focus!==c.magic.focus || !supplied(c.magic,items,job.spell) ||
-        !(c.magic.mana>=job.spell.mana && c.magic.tier>=job.spell.tier) ||
+        !(c.magic.mana>=job.spell.mana && preparationTier(c)>=job.spell.tier) ||
         !quiet(pose,live,job.leg)) { release("changed"); return true; }
     const request=job;
     request.requested=true;

@@ -124,6 +124,7 @@ const scrollItem=items=>items.find(i=>matches(i,scroll) && i.guid && i.stackSize
 const liveGuide=g=>g?.skill===life && g.cost===12 && g.conversion?.skill===conversion &&
   g.conversion.cost===6 && g.spells?.[0]?.id===1177 && g.refs?.length;
 export const activeLink=c=>!!(c.memory.magicLink && c.magic?.recall ||
+  c.memory.portalLinks?.last && c.magic?.lastRecall ||
   c.memory.portalLinks?.primary && c.magic?.primaryRecall ||
   c.memory.portalLinks?.secondary && c.magic?.secondaryRecall);
 const established=c=>Number.isFinite(c.memory.auraAt) && c.memory.auraAt>=0 && c.memory.auraAt<=c.now;
@@ -225,7 +226,7 @@ export function lifeRank(c) {
     const ready=established(c) && c.magic.tier>=2 && c.magic.focus && c.magic.tapers>=3 &&
       c.research.itemMagic.travel?.recall===1635 && c.kitUses>=6 && c.health?.pressure<=.3 &&
       c.health.deficit<=2 && !(c.health.load?.percent>100) && stats.vitals?.[5]?.max>=50;
-    const target=ready ? c.magic.recall || c.magic.primaryRecall || c.magic.secondaryRecall ? 80 : 50 : 25;
+    const target=ready ? c.magic.recall || c.magic.lastRecall || c.magic.primaryRecall || c.magic.secondaryRecall ? 80 : 50 : 25;
     const order=rank("skills",conversion,target);
     if (order) return order;
   }

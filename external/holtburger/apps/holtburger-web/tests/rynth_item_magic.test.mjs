@@ -115,6 +115,7 @@ const claims=[
   ["spell","Aura of Blood Drinker I","mana_cost","10"],
   ["spell","Aura of Blood Drinker II","mana_cost","20"],
   ["spell","Aura of Blood Drinker III","mana_cost","30"],
+  ["spell","Aura of Blood Drinker IV","mana_cost","40"],
   ...["Blood Drinker","Swift Killer","Defender","Heart Seeker"].map(n=>
     ["spell","Aura of "+n+" I","target","self weapon aura"])
 ].map(([kind,name,property,value])=>({kind,name,property,value,refs:["acc"]}));
@@ -1479,13 +1480,14 @@ function traveller() {
   const dat=JSON.parse(readFileSync(new URL("../data/spells-catalog.json",import.meta.url)));
   const parts=JSON.parse(readFileSync(new URL("../data/spell-components.json",import.meta.url)));
   const more=[
+    ["Portal Recall","client_spell_id","2645"],
     ["Primary Portal Tie","client_spell_id","47"],["Primary Portal Recall","client_spell_id","48"],
     ["Secondary Portal Tie","effect","links caster to a targeted portal"],
     ["Secondary Portal Recall","effect","transports caster to destination of portal last linked with Secondary Portal Tie"]
   ].map(([name,property,value])=>({name,kind:"spell",property,value,refs:["acc"]}));
   c.research.itemMagic=itemMagicGuide([...claims,...more],ladders,{spells:dat.spells,components:parts.components});
   assert.deepEqual(c.research.itemMagic.travel,{primaryTie:47,primaryRecall:48,secondaryTie:2646,
-    secondaryRecall:2647,tie:2644,recall:1635});
+    secondaryRecall:2647,lastRecall:2645,tie:2644,recall:1635});
   const known=[47,48,2646,2647,2644,1635],sent=[],equip=[];
   const gate={...pose,x:22,guid:87,wcid:1011,name:"Hunting ground",kind:"portal"};
   const landing={...pose,objCellId:0x87650001};
@@ -1493,7 +1495,7 @@ function traveller() {
   const stone={...pose,x:18,guid:89,wcid:509,name:"Life Stone"};
   Object.assign(host,{TryGetKnownSpells:()=>known,TryGetObjectIntProperty:(id,k)=>({111:probe.mask,86:probe.min,87:probe.max}[k]),
     TryGetObjectDescFlags:id=>id===89 ? 0x4000 : 0x40000,
-    TryGetSpellRecord:id=>({id,school:3,power:[47,2646].includes(id)?150:100,isSelfTargeted:[48,2647,1635].includes(id)}),
+    TryGetSpellRecord:id=>({id,school:3,power:[47,2646].includes(id)?150:100,isSelfTargeted:[48,2647,1635,2645].includes(id)}),
     CastSpellAt:(id,s)=>!!sent.push([id,s]),CastSelf:s=>!!sent.push([s]),RecallToLifestone:()=>!!sent.push(["home"]),
     SetWielded:(id,mask)=>!!equip.push([id,mask]),ChangeCombatMode:mode=>host.snap.combatMode=mode,tryClaimItemAction:()=>true});
   c.pack=()=>({kitUses:10});
@@ -1507,6 +1509,63 @@ function traveller() {
   const remember=(override={})=>recordHunt(c,pass(),{...trip,...override});
   return {...f,tx:transactions(c),known,sent,equip,gate,landing,probe,stone,pass,remember};
 }
+
+test("quiet weapon casting at Power + 20 rechecks conversion and keeps link components",()=>{
+  const {c,m,known,items,row,sheet}=traveller();
+  known.push(1612,1613,1614);
+  m.auraAt=c.now-1000;
+  c.stats.vitals[5].max=116;
+  c.life={conversion:{training:2,current:50}};
+  items.find(p=>p.wcid===20631).stackSize=18;
+  items.push({wcid:688,stackSize:4});
+  const choose=n=>{ row.current=row.base=n;sheet();return missingAura(c,items,[])?.id; };
+  assert.equal(choose(119),1612);
+  assert.equal(choose(120),1613);
+  assert.equal(c.magic.tier,2);
+  assert.equal(travelReady(c,"recall"),undefined);
+  c.life.conversion.current--;
+  assert.equal(choose(134),1612);
+  c.life.conversion.current++;
+  assert.equal(choose(169),1613);
+  assert.equal(choose(170),1614);
+  assert.equal(c.magic.tier,3);
+  items.find(p=>p.wcid===686).stackSize=2;
+  assert.equal(choose(120),1612);
+});
+
+test("Portal Recall uses the last personal crossing, keeps it through NoRecall and requires paid combat",()=>{
+  const {c,m,host,known,gate,probe,pass,remember,pose,row,sheet,items,tx,money,room}=traveller();
+  m.auraAt=c.now-1000;
+  c.stats.vitals[5].max=116;
+  c.life={conversion:{training:2,current:50}};
+  items.find(p=>p.wcid===20631).stackSize=18;
+  row.current=row.base=120;
+  host.TryGetBurden=()=>84;
+  room.main.free=4;
+  money.stackSize=9000;
+  sheet();
+  assert.equal(magicNeeds(c,items,room).wanted.find(r=>r.wcid===1564)?.spell,2645);
+  known.push(2645);
+  sheet();
+  const check=(live=[])=>portalRecall(c,pose,gate,live);
+  assert.equal(check(),undefined);
+  pass();
+  assert.equal(check(),undefined);
+  remember();
+  assert.equal(check().slot,"last");
+  assert.equal(check().spell,2645);
+  assert.equal(check([{...pose,kind:"creature"}]),undefined);
+  assert.equal(m.portalLinks.primary,undefined);
+  host.UseObject=()=>true;
+  probe.mask=49;
+  assert.ok(tx.issue({kind:"portal",key:"portal:other",guid:44,from:pose}));
+  delete m.pending;
+  assert.equal(check().spell,2645);
+  probe.mask=undefined;
+  assert.ok(tx.issue({kind:"portal",key:"portal:unknown",guid:45,from:pose}));
+  delete m.pending;
+  assert.equal(check(),undefined);
+});
 
 test("a supplied caster can measure a first sheltered life stone trip before tier III",()=>{
   const {c,m,host,row,sheet,items,stone,pose,landing}=traveller();

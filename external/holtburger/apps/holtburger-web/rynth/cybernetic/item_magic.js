@@ -16,6 +16,7 @@ export const taperCount=[0,1,2,3,3,4,4,4,4];
 // formula suggests. Both ties use Copper (3), with power 150.
 export const travelSpells={
   tie:[2644,"Lifestone Tie",100],recall:[1635,"Lifestone Recall",100],
+  lastRecall:[2645,"Portal Recall",100],
   primaryTie:[47,"Primary Portal Tie",150],primaryRecall:[48,"Primary Portal Recall",100],
   secondaryTie:[2646,"Secondary Portal Tie",150],secondaryRecall:[2647,"Secondary Portal Recall",100]
 };
@@ -106,6 +107,15 @@ export function studyTier(c) {
     ? s.tier+1 : s?.tier;
 }
 
+// At Power + 20 ACE's spell check is about 80%. Use a lower threshold
+// for quiet preparations with Mana Conversion, leaving combat caps and
+// the normal skill target for training alone.
+export function preparationTier(c) {
+  const {magic:s,life}=c;
+  return s?.training>=2 && life?.conversion?.current>=50 &&
+    s.current>=TIER_DEFAULTS[s.tier]-15 ? studyTier(c) : s?.tier;
+}
+
 export function itemTraining(c,sheet) {
   const {memory:m,stats,bot:{host:h}}=c, guide=c.research?.itemMagic;
   if (!sheet || c.variant!=="adaptive" || !m.quests.earlyExit || stats.level<10 || m.assignment ||
@@ -124,7 +134,7 @@ export function magicRank(c) {
   const affordable=r=>Number.isSafeInteger(r.nextCost) && r.nextCost>0 && r.nextCost<=c.stats.unspentXp;
   const mana=c.stats.vitals?.[5];
   const travelTier=sheet.primaryTie || sheet.secondaryTie ? 4 :
-    sheet.tie || sheet.recall || sheet.primaryRecall || sheet.secondaryRecall ? 3 : 0;
+    sheet.tie || sheet.recall || sheet.lastRecall || sheet.primaryRecall || sheet.secondaryRecall ? 3 : 0;
   const travel=c.research.itemMagic.travel;
   const aim=sheet.focus && (sheet.tapers || studyTier(c)>sheet.tier) && m.auraAt!=null && m.auraAt<=c.now &&
     travel.tie && travel.recall && c.kitUses>=5 && c.stats.level>=7 ?

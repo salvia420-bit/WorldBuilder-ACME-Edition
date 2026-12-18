@@ -199,6 +199,10 @@ export function transactions(c) {
       recall: () => order.spell ? h.CastSelf(order.spell) : h.RecallToLifestone(),
     };
     const sent = request[kind]();
+    // The server preserves the last recallable portal on a NoRecall
+    // crossing. Otherwise forget it until we verify the new landing.
+    if (sent && m.portalLinks?.last && (kind==="portal" || kind==="travel") &&
+        !(h.TryGetObjectIntProperty?.(guid,111)&0x20)) delete m.portalLinks.last;
     if (order.focusNote && sent) Object.assign(m.trophies[10844],{redeemSent:true,redeemBase:order.coins});
     if (order.trade && sent) (m.submitted ??= {})[order.quest] = true;
     if (order.quest === "necklace" && sent) m.necklaceGiven = true;

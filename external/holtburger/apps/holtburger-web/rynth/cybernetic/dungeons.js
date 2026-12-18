@@ -495,7 +495,7 @@ function townChoice(c,pose,review,admits,live,afterRest,competes,onward) {
   for (const town of network.towns) {
     if (distance({...pose,z:0},town.landing)<=2400 ||
         m.dungeons?.townUntil?.[town.gate.wcid]>now || !admits(town.gate,"hub")) continue;
-    const linked=!onward && clearForRecall(c,pose,live) && portalRecall(c,pose,town.gate);
+    const linked=!onward && clearForRecall(c,pose,live) && portalRecall(c,pose,town.gate,live);
     if (approach>720 && !linked) continue;
     let plan=connectionPlan(c,town.landing,review,town.grounds,town,!!onward || !!review.sparse || !!review.paid);
     if (review.paid) {
@@ -831,7 +831,8 @@ function shoppingTrip(c,pose,items,live,admits,pack) {
   const s=c.magic;
   const cap=studyTier(c);
   const travel=s?.focus && cap>=3 && c.stats.vitals[5]?.max>=50 &&
-    (!s.tie || !s.recall || cap>=4 && (!s.primaryTie || !s.primaryRecall));
+    (!s.tie || !s.recall || c.research.itemMagic?.travel?.lastRecall && !s.lastRecall ||
+      cap>=4 && (!s.primaryTie || !s.primaryRecall));
   if (s && (low || s.focus && (!s.tapers || s.auras?.every(a=>!a.spell)) ||
       travel && c.now-c.memory.metrics.lastXpMs>=90000)) {
     const transfer=focusTrip(c,pose,items,live,admits,pack);
@@ -947,7 +948,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
   for (const s of sites) {
     const prior = history?.sites[s.lb];
     const linked=!inHub && m.portalLinks && clearForRecall(c,pose,live) && populationFit(s,level).near>=.5 &&
-      s.entrances.filter(p=>admits(p,"approach")).map(p=>portalRecall(c,pose,p))
+      s.entrances.filter(p=>admits(p,"approach")).map(p=>portalRecall(c,pose,p,live))
         .find(p=>p && isEnvCellId(p.landing.objCellId) && p.landing.objCellId>>>16===s.lb);
     // Only count a site's level or population as a constraint if we
     // can approach it. Otherwise remote high-level sites swamp the log.
@@ -1772,7 +1773,7 @@ export function dungeonStudy(c,field) {
     if (m.pending) return;
     if (run.phase==="linked") {
       if (!run.castAt && duration<=12000 && clearForRecall(c,pose,live) &&
-          portalRecall(c,pose,run.gate)) return;
+          portalRecall(c,pose,run.gate,live)) return;
       if (!run.castAt || !landed || !sameLanding(pose,run.direct.landing) ||
           state.confirmedLink!==run.castAt) {
         m.cooldown[run.direct.key]=c.now+600000;
@@ -2177,7 +2178,7 @@ export function dungeonStudy(c,field) {
     if (!run) return;
     if (supplyBusy(c)) return;
     if (run.phase==="linked" && !run.castAt && clearForRecall(c,pose,live))
-      return portalRecall(c,pose,run.gate);
+      return portalRecall(c,pose,run.gate,live);
     if (run.phase==="home" && !run.homeSent && !(m.recallAfter>c.now) && outside(pose) &&
         bot.host.RecallToLifestone && clearForRecall(c,pose,live))
       return {kind:"recall",key:"recall",from:pose,network:run.town};

@@ -26,6 +26,7 @@ const scrolls=[
   [37665,5183,"Inscription of Aura of Blood Drinker Self",8],[37711,4400,"Inscription of Aura of Defender Self",8],
   [37811,4405,"Inscription of Aura of Heart Seeker Self",8],[37959,4417,"Inscription of Swift Killer Self",8],
   [2903,1635,"Scroll of Lifestone Recall",3],[20618,2644,"Scroll of Lifestone Tie",3],
+  [1564,2645,"Scroll of Portal Recall",3],
   [20620,48,"Scroll of Primary Portal Recall",3],[1565,47,"Scroll of Primary Portal Tie",4],
   [20621,2647,"Scroll of Secondary Portal Recall",3],[20619,2646,"Scroll of Secondary Portal Tie",4]
 ].map(([wcid,spell,name,tier])=>({wcid,spell,name,tier,type:8192}));
@@ -79,7 +80,7 @@ function readable(c) {
 // Buy each link with its return spell before optional aura upgrades.
 // Secondary links can wait until a primary pair is affordable.
 function travelPriority(r) {
-  return [2903,20618].includes(r.wcid) ? 3 : [20620,1565].includes(r.wcid) ? 2 :
+  return [2903,20618,1564].includes(r.wcid) ? 3 : [20620,1565].includes(r.wcid) ? 2 :
     [20621,20619].includes(r.wcid) ? 1 : 0;
 }
 
@@ -158,7 +159,7 @@ export function magicNeeds(c,items,room) {
   const cap=studyTier(c);
   const preparing=cap>s.tier && coins-reserve>=4000 && room.main.free>=3 &&
     c.bot.host.TryGetBurden?.()<=95;
-  const travel=s.tie || s.recall || s.primaryTie || s.primaryRecall || s.secondaryTie || s.secondaryRecall;
+  const travel=s.tie || s.recall || s.lastRecall || s.primaryTie || s.primaryRecall || s.secondaryTie || s.secondaryRecall;
   if (travel) tiers.add(3);
   if (!tiers.size) tiers.add(1);
   if (room.main.free>=2) {
@@ -167,7 +168,7 @@ export function magicNeeds(c,items,room) {
     for (const r of readable(c)) {
       if (items.some(i=>matches(i,r))) continue;
       // Keep enough cash for the scarabs, tapers and healing supplies.
-      // A premature portal recall has no target until its tie is usable.
+      // Only primary and secondary recalls require a corresponding tie.
       if (r.tier>s.tier && (!preparing || coins-reserve<scrollPrice[r.tier]+2000 ||
           [20620,20621].includes(r.wcid))) continue;
       if (!s.focus && coins-reserve<(classic && r.tier===1 ? 50:500)) continue;
@@ -213,7 +214,7 @@ const scribes=[
   ["Grand Master Scrivener of Item Magic",[20212,30028]]
 ];
 const scrollPrice=[0,50,250,1000,5000,10000,50000];
-const travelScroll=new Set([2903,20618,20620,1565,20621,20619]);
+const travelScroll=new Set([2903,20618,1564,20620,1565,20621,20619]);
 
 // A verified visit by another hunter identifies an accessible counter.
 // The ACE template distinguishes the two apprentices with the same name.

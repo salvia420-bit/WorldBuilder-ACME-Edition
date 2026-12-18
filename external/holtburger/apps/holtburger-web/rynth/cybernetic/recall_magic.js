@@ -3,7 +3,7 @@
 import { distance } from "./trail.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { SCHOOL } from "../skill_cap.js";
-import { studyTier, travelSpells } from "./item_magic.js";
+import { preparationTier, studyTier, travelSpells } from "./item_magic.js";
 
 const outside=p=>!!p?.objCellId && (p.objCellId & 65535)>0 && (p.objCellId & 65535)<=64;
 const matches=(p,q)=>outside(p) && outside(q) && distance(p,q)<=12;
@@ -14,20 +14,20 @@ const available=(c,gate)=>gate?.wcid>0 && gate.name && Number.isInteger(gate.mas
   c.stats.level>=(gate.min || 1) && c.stats.level<=(gate.max || 275) &&
   !(c.memory.dungeons?.portals?.[gate.wcid]?.until>c.now);
 
-// Measure a first life stone link and return in the field, with
-// components to spare and a physical recall available on failure.
-// Never lower a portal, combat, rescue or dungeon threshold.
-function firstReturn(c,pose,live) {
+// A first life stone measurement can start five points sooner.
+// Keep a spare cast and physical recall. Never lower an escape cap.
+function quietTravel(c,pose,live,stone=false) {
   const {memory:m,magic:s,stats,bot:{combat,host},now}=c;
-  if (s?.tier!==2 || !s.tie || !s.recall || m.magicReturnAt!=null) return false;
+  if (!s || !(preparationTier(c)>s.tier ||
+      stone && s.tier===2 && s.tie && s.recall && m.magicReturnAt==null &&
+      s.current>=115 && studyTier(c)===3 && c.life.conversion.current>=50)) return false;
   const hp=stats?.vitals?.[1], st=stats?.vitals?.[3];
   return outside(pose) && !m.assignment && !m.pending &&
     !m.withdrawing && !m.fatigue && m.recoveringSince==null && !(m.danger?.until>now) &&
     !(m.injury?.at>now-45000) && !c.health?.vitae && !combat.locked &&
     host.RecallToLifestone && combat.underAttack?.()===false &&
     hp?.max>0 && hp.current>=.95*hp.max && st?.max>0 && st.current>=.7*st.max &&
-    s.current>=115 && studyTier(c)===3 &&
-    c.life.conversion.current>=50 && s.copper>=3 && s.tapers>=9 &&
+    s.copper>=3 && s.tapers>=9 &&
     (host.nearbyRangeM>=48 || host.nearbyRangeM===0) && Array.isArray(live) &&
     !live.some(p=>p.kind==="creature" && !(distance(pose,p)>48));
 }
@@ -42,7 +42,7 @@ function ready(c,kind,practice) {
   const tie=/tie$/i.test(kind),threshold=tie?2:1;
   if (!id || c.research?.itemMagic?.travel?.[kind]!==id || !(s?.training>=2 &&
       (s.tier>=(power===150 ? 4:3) && s.current>=power+35 ||
-        practice && (kind==="tie" || kind==="recall") && s.current>=power+15) && s.focus && s.caster &&
+        practice && s.current>=power+((kind==="tie" || kind==="recall") ? 15:20)) && s.focus && s.caster &&
       s[kind] && s.mana>=50 && s.tapers>=3*threshold && s.copper>=threshold) ||
       m.cooldown["spell:"+id]>now) return;
   const spell=h.TryGetSpellRecord?.(id);
@@ -63,7 +63,7 @@ export function stoneGoal(c,pose,live) {
       !Array.isArray(live) || live.some(p=>p.kind==="creature" && !(distance(pose,p)>36))) return;
   const key="revisit:tie:"+home.objCellId,metres=distance(pose,home);
   if (!(metres>8 && metres<=320) || m.cooldown[key]>now || m.places?.[key]?.at>=home.at) return;
-  const practice=firstReturn(c,pose,live);
+  const practice=quietTravel(c,pose,live,true);
   if (!ready(c,"tie",practice) || !ready(c,"recall",practice) ||
       c.research.stones?.filter(p=>matches(p,home)).length!==1) return;
   return {...point(home),kind:"revisit",key,name:"Life Stone",errand:"tie",
@@ -74,7 +74,7 @@ export function linkCandidate(c,pose,live) {
   const {memory:m,bot:{host:h}}=c, home=m.returnPoint;
   if (m.magicLink || !matches(pose,home) || !(home.at<=c.now && c.now-home.at<=7200000) ||
       !h.CastSpellAt || !Array.isArray(live)) return;
-  const practice=firstReturn(c,pose,live);
+  const practice=quietTravel(c,pose,live,true);
   const spell=ready(c,"tie",practice);
   if (!spell || !ready(c,"recall",practice)) return;
   const candidates=live.filter(p=>p.guid && p.wcid && matches(p,home) && distance(pose,p)<=10 &&
@@ -92,7 +92,7 @@ export function linkedRecall(c,pose,order,live) {
       !matches(link,m.returnPoint) || !(link.at<=c.now) ||
       (!isEnvCellId(pose.objCellId) && distance(link,pose)<=24)) return;
   const practice=!order.rescue && !order.returnTrip && (order.buyer || order.supplier || order.network) &&
-    firstReturn(c,pose,live);
+    quietTravel(c,pose,live,true);
   const spell=ready(c,"recall",practice);
   if (spell) return {...order,spell,landing:point(link)};
 }
@@ -103,7 +103,11 @@ export function passage(c,gate,probe,landing) {
   if (!probe?.checked || gate?.wcid!==probe.wcid || gate.name!==probe.name ||
       !available(c,probe) || !landing?.objCellId) return;
   const {name,wcid,mask,min,max}=probe;
-  return {name,wcid,mask,min,max,landing:point(landing)};
+  const link={name,wcid,mask,min,max,landing:point(landing)};
+  // ACE tracks one LastPortalDID separately from primary/secondary
+  // ties. A successful crossing is still insufficient evidence of XP.
+  (c.memory.portalLinks ??= {}).last={...link,at:c.now};
+  return link;
 }
 
 export function sameLanding(p,q) {
@@ -145,7 +149,8 @@ export function portalCandidate(c,pose,live,gate) {
   if (!available(c,proof)) return;
   // Use an empty slot first. An expired or disqualified hunt may be
   // replaced. A productive existing link survives a marginal upgrade.
-  const options=slots.filter(k=>travelReady(c,k+"Tie") && travelReady(c,k+"Recall"))
+  const quiet=quietTravel(c,pose,live);
+  const options=slots.filter(k=>ready(c,k+"Tie",quiet) && ready(c,k+"Recall",quiet))
     .map(k=>({k,old:m.portalLinks?.[k],score:hunt(c,m.portalLinks?.[k]?.wcid)?.rate || 0}))
     .sort((a,b)=>a.score-b.score || !!a.old-!!b.old);
   const best=options[0];
@@ -154,18 +159,18 @@ export function portalCandidate(c,pose,live,gate) {
   return {kind:"tie",key:"tie:"+gate.wcid,spell,guid,wcid:row.wcid,slot,link:proof};
 }
 
-export function portalRecall(c,pose,gate) {
+export function portalRecall(c,pose,gate,live) {
   const {memory:m,bot:{host:h}}=c;
   if (!outside(pose) || !gate?.wcid || !h.CastSelf || m.cooldown["portal-recall:"+gate.wcid]>c.now ||
       c.health?.vitae || m.withdrawing || m.danger?.until>c.now || m.recoveringSince!=null ||
       !(c.pack()?.kitUses>=6) || c.stats.vitals[1].current<.95*c.stats.vitals[1].max) return;
   const row=hunt(c,gate.wcid);
   if (!row || row.name!==gate.name || outside(row.landing) && distance(row.landing,pose)<360) return;
-  for (const slot of slots) {
+  for (const slot of [...slots,"last"]) {
     const link=m.portalLinks?.[slot];
     if (link?.wcid!==gate.wcid || link.name!==gate.name || !sameLanding(row.landing,link.landing) ||
         !available(c,link) || !(link.at<=c.now)) continue;
-    const spell=travelReady(c,slot+"Recall");
+    const spell=ready(c,slot+"Recall",quietTravel(c,pose,live));
     if (spell) return {kind:"portal-recall",key:"portal-recall:"+gate.wcid,slot,wcid:gate.wcid,
       name:gate.name,spell,from:point(pose),landing:point(link.landing)};
   }

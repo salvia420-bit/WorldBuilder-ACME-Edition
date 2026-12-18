@@ -576,7 +576,7 @@ export function drive(c) {
       if (sheet) {
         if (m.auraAt!=null) m.practiceXp ??= m.lastXp;
         const state=[sheet.training,sheet.credits,sheet.creditSource,sheet.tier,sheet.caster,sheet.focus,sheet.tapers,sheet.tie,sheet.recall,
-          sheet.primaryTie,sheet.primaryRecall,sheet.secondaryTie,sheet.secondaryRecall,
+          sheet.lastRecall,sheet.primaryTie,sheet.primaryRecall,sheet.secondaryTie,sheet.secondaryRecall,
           c.life?.conversion.training,c.life?.plan].join("/");
         if (state!==magicState || nextMagic<=c.now) {
           const buff=bot.buff?.status;
