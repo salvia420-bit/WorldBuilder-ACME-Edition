@@ -1781,6 +1781,7 @@ export function dungeonStudy(c,field) {
       const {target,score,viaTown}=trip.plan;
       const minimum=trip.plan.trial ? .8 : target>c.stats.level || trip.plan.dungeon ? .75 : .65;
       return { lb:trip.lb, name:viaTown || sites.find(s=>s.lb===trip.lb)?.name, score,
+        nearShare:trip.plan.dungeon && !trip.plan.trial ? trip.plan.nearShare : undefined,
         reserve:Math.ceil(c.stats.vitals[3].max*minimum), target };
     };
     if (c.now >= review || options[0]?.score >= hurdle) {
@@ -1840,6 +1841,7 @@ export function dungeonStudy(c,field) {
     state.prepareAfter = c.now + 720000;
     state.preparation = { start:c.now, xp:m.lastXp, baseline, until:c.now + 170000, surface:chance.surface };
     m.fatigue = { start:c.now, before:st.current, target, dungeon:chance.lb, surface:chance.surface };
+    if (!shop && !chance.trial && chance.nearShare>=.8) m.fatigue.prepDoses=0;
     emit(shop ? "shop-rest" : chance.surface ? "journey-prepare" : chance.target ? "field-transit-rest":"dungeon-rest",
       { lb:chance.lb, name:chance.name, metres:chance.metres, scroll:chance.scroll,
       fieldTarget:chance.target, stamina:st.current, target, minimum:chance.reserve,

@@ -58,6 +58,28 @@ function examine(h, item, flags) {
   return { booster, boost, usable, special, identified: !!appraisal && appraisal.identifySuccess !== false, type };
 }
 
+// Walking clear can consume the entire break before a dungeon trip.
+// Help finish a funded rest without spending the combat reserve.
+// The normal supplies loop handles identification, thresholds and use.
+function prepBottle(c,hp,st) {
+  const m=c.memory,run=m.fatigue;
+  if (!(run?.dungeon && run.prepDoses>=0 && run.prepDoses<2 &&
+      run.start===m.dungeons?.preparation?.start && c.now-run.start>=10000 && c.now-run.start<85000 &&
+      hp.current>=.9*hp.max && st.current>.25*st.max && c.kitUses>=12 &&
+      !m.pending && !m.withdrawing && !m.assignment && m.recoveringSince==null &&
+      !c.bot.combat.locked && !supplyBusy(c))) return;
+  const scan=c.fieldContext?.(c.bot.host.snap?.pose);
+  if (!(scan?.underAttack===false && scan.within12===0 && scan.above120===0 && scan.unknown===0)) return;
+  const stock=c.routeStock?.(),need=run.target-st.current;
+  if (!(stock?.quest==="free" && stock.active>=3 && stock.elixirs>=1)) return;
+  if (!run.prepDoses && stock.elixirs>3 && need>=45 && need<=75 && st.max-st.current>=65) return 2470;
+  // Keep a full dose for combat and at least 195 points in total
+  // even when the healer sold mostly small bottles.
+  const small=2-run.prepDoses;
+  if (stock.potions>=4 && stock.elixirs*65+(stock.potions-small)*25>=195 &&
+      need>=15 && need<=25*small+10 && st.max-st.current>=25) return 378;
+}
+
 export function provision(c) {
   const { bot, memory, emit } = c;
   const h = bot.host;
@@ -107,6 +129,8 @@ export function provision(c) {
       // Allow a quiet interval before a transfer that requires idle hands.
       c.supplyAfter = c.now + 1500;
       const old = previous.find(i => i.guid === action.guid);
+      if (action.type==="StaminaPotion" && memory.fatigue?.prepDoses!=null)
+        memory.fatigue.prepDoses+=old?.wcid===378 ? 1 : 2;
       const before = previousVital[axes[action.type]];
       if (old && Number.isFinite(before)) pending = { old, action, before, at: c.now, uses: charges.get(old.guid),
         stamina: previousVital[VITAL.STAMINA] };
@@ -231,6 +255,8 @@ export function provision(c) {
     if (hold && !kitHeld) emit("kit-exhausted", { hp: hp.current, max: hp.max });
     kitHeld = hold;
     const bottles=[];
+    const prep=autonomous && memory.fatigue?.prepDoses!=null ?
+      prepBottle(c,hp,vitals[VITAL.STAMINA]) : undefined;
     // Consider only items already present on entry. Seeing a GUID
     // disappear, change or grow invalidates it for this whole session.
     if (items.length) for (const id of Object.keys(checks.supplied)) {
@@ -293,7 +319,8 @@ export function provision(c) {
       // the point where a few swings could strand the next kit use.
       if (autonomous && result.type==="StaminaPotion") {
         const early=(step || crowded) && wcid===2470 && result.boost===65 && vitals[VITAL.STAMINA].max-stamina>=65;
-        if (fraction<=.25 || early && fraction<=.50)
+        if (fraction<=.25 || early && fraction<=.50 ||
+            prep===wcid && paid && result.boost===(wcid===2470 ? 65:25))
           bottles.push({guid,wcid,type:result.type,boost:result.boost,...(early && {combatAt:50})});
         continue;
       }

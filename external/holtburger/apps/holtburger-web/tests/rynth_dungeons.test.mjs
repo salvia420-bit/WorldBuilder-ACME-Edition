@@ -2348,6 +2348,7 @@ test("two independently observed Town Network transfers can start a surface jour
     assert.equal(events.at(-1).type,"field-transit-rest");
     assert.equal(events.at(-1).fieldTarget,20);
     assert.equal(m.fatigue.target,113);
+    assert.equal(m.fatigue.prepDoses,undefined);
     assert.equal(d.active,false);
     st.current=m.fatigue.target;
     delete m.fatigue;
@@ -3182,6 +3183,7 @@ test("an intermediate hunt can yield to a measured break but only live HP author
     assert.equal(events.at(-1).type,"dungeon-rest");
     assert.equal(events.at(-1).projectedHp,137);
     assert.equal(m.fatigue.target,164);
+    assert.equal(m.fatigue.prepDoses,0);
     delete m.fatigue;
     m.elapsed+=90000;
     c.stats.vitals[3].current=mode==="still-low"?155:164;

@@ -753,6 +753,53 @@ test("a current outdoor pack under attack may use a full elixir before the last 
   }
 });
 
+test("a funded peer dungeon break can spend at most two small doses or one spare elixir",()=>{
+  for (const mode of ["small","last","large","attack","short","unknown","pressure","late","new","wrong","kit",
+      "health","buffs","reserve","empty","no-goal","close","insufficient","assignment","pending"]) {
+    const {c,m,h,st,hp,items}=setup();
+    const n=mode==="large"?5:mode==="last" || mode==="reserve"?1:3;
+    for (const [spec,guid,size] of [[potion,40,8],[elixir,42,n]]) {
+      items.push({...spec,guid,stackSize:size});
+      rememberSupply(m,{sent:true,before:0,kind:"buy",stamina:true,wcid:spec.wcid,amount:size},items);
+    }
+    st.max=231;st.current=mode==="close"?174:mode==="insufficient"?105:125;
+    const start=c.now-(mode==="late"?86000:mode==="new"?9000:30000);
+    m.fatigue={start,dungeon:7,target:181,prepDoses:0};
+    m.dungeons={preparation:{start}};
+    if (mode==="wrong") m.dungeons.preparation.start--;
+    if (mode==="no-goal") delete m.fatigue.prepDoses;
+    if (mode==="pending") m.pending={};
+    if (mode==="assignment") m.assignment={};
+    if (mode==="health") hp.current=125;
+    if (mode==="kit") h.TryGetObjectIntProperty=()=>0;
+    c.fieldContext=()=>mode==="short"?undefined:{underAttack:mode==="attack",within12:mode==="pressure"?1:0,
+      above120:0,unknown:mode==="unknown"?1:0};
+    c.routeStock=()=>({quest:"free",active:mode==="buffs"?2:4,elixirs:n,
+      potions:mode==="empty"?3:mode==="reserve"?7:8-m.fatigue.prepDoses});
+    let rows,lastAction;
+    c.bot.vt={support:{supplies:{setSessionItems:list=>rows=list,status:()=>({lastAction})}}};
+    const load=provision(c);
+    function offers() {
+      load(items,items);
+      return rows.filter(r=>r.type==="StaminaPotion").map(r=>r.wcid);
+    }
+    const small=mode==="small" || mode==="last";
+    const expected=small?[378]:mode==="large"?[2470]:[];
+    assert.deepEqual(offers(),expected,mode);
+    if (!expected.length) continue;
+    lastAction={kind:"use",type:"StaminaPotion",guid:small?40:42};
+    st.current+=25;
+    assert.deepEqual(offers(),[]);
+    c.now+=3500;
+    assert.deepEqual(offers(),small?[378]:[],mode);
+    if (small) lastAction={...lastAction};
+    assert.deepEqual(offers(),[]);
+    c.now+=3500;
+    assert.deepEqual(offers(),[]);
+    assert.equal(m.fatigue.prepDoses,2);
+  }
+});
+
 test("use the full elixir under pressure when it fits, preserving the small dose at rest",()=>{
   for (const [mode,value,preferred] of [["quiet",41,378],["retreat",41,2470],["attacked",41,2470],
       ["depleted",10,2470],["short",17,378],["reserve",54,undefined]]) {
