@@ -4472,6 +4472,148 @@ function observedEntrance() {
   return {...f,gate,rows,key,landing:0x47010123,street:{...pose}};
 }
 
+function passingEntrance(range=92) {
+  const gate={wcid:722,flags:0x40000,itemType:65536,distance:range};
+  const rows={41:gate},f=paidField(0,12,rows),{h,memory:m,c,now,pose}=f;
+  const key="portal:722:"+tile(h.TryGetObjectPosition(41));
+  const model=c.interactions.model;
+  m.progress=now-500;
+  const begin=(when=now+2000)=>{
+    // Extend the synthetic low-cost run past the ordinary outing threshold.
+    c.now=when;
+    for (let i=0;i<2;i++) c.award({pose,wcid:318,creatureLevel:12,gain:81});
+    m.discovery.smaller.start=when-302000;
+    m.metrics.lastXpMs=when;
+    return model.outing(pose,true,false);
+  };
+  return {...f,gate,rows,key,model,begin};
+}
+
+test("a passing glimpse offers a later look, never remote use or permission to enter",()=>{
+  const {c,h,memory:m,pose,tick,step,gate,rows,key,model,begin,now,events,ids,calls}=passingEntrance();
+  tick(now);
+  assert.deepEqual(ids,[]);
+  assert.equal(events.find(e=>e.type==="survey").closestPortal,92);
+  assert.ok(!m.discovery.openings?.[key] && !m.portals[key]);
+  delete rows[41];
+  const t=begin();
+  assert.equal(t.entrance,key);
+  assert.equal(t.inspect,true);
+  assert.ok(!t.toward.guid && !t.toward.wcid);
+  assert.ok(m.cooldown.inspectEntrance>c.now && !m.cooldown.untriedPortal);
+  assert.equal(model.canTryPortal({...t.toward,...gate,kind:"portal",guid:41,distance:30},key),false);
+  // Stop the directed walk at appraisal range. Later the real object
+  // streams back in with a new GUID and no appraisal.
+  pose.x+=31;
+  c.now+=6000;
+  model.outing(null,true,false);
+  assert.equal(t.entrance,undefined);
+  assert.equal(t.toward,undefined);
+  assert.equal(t.sought,key);
+  rows[73]={...gate,distance:61};
+  tick(now+9200);
+  assert.deepEqual(ids,[73]);
+  pose.x+=46;
+  rows[73].distance=15;
+  step(now+15000);
+  assert.notEqual(c.goal?.kind,"portal");
+  assert.deepEqual(calls,[]);
+  if (c.goal) c.finish("success");
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:5}}});
+  step(now+16000);
+  assert.equal(c.goal?.guid,73);
+  assert.equal(c.goal?.untried,true);
+  assert.equal(m.portals[key],undefined);
+  pose.x+=13;
+  rows[73].distance=2;
+  step(now+18200);
+  c.now=now+18500;
+  c.arrived(0x48110112);
+  assert.equal(events.find(e=>e.type==="interior-start").travel,16500);
+});
+
+test("unexamined entrances expire, respect stronger evidence and never direct a return",()=>{
+  for (const mode of ["stale","too far","risk","refused","blocked","restarted","cooling","restricted",
+      "mismatched","other direction","heading home"]) {
+    const f=passingEntrance(mode==="too far"?160:93);
+    const {memory:m,model,begin,now,tick,h,key,rows,gate,pose}=f;
+    if (mode==="restricted") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:90}}});
+    if (mode==="mismatched") h.TryGetObjectAppraisal=()=>({guid:177,identifySuccess:true});
+    if (mode==="heading home") m.discovery.outing={home:{...pose,x:pose.x-140},start:now-20000,
+      back:true,lowCost:true,kills:0,peak:140,radius:480};
+    tick(now);
+    if (mode==="heading home") {
+      const t=model.outing(null,true,false);
+      assert.ok(t.back && !t.toward && !t.entrance);
+      continue;
+    }
+    if (mode==="stale") {
+      // Keep a fresh run to isolate the age of the sighting.
+      m.discovery.smaller.at=now+1201000;
+      m.encounters.baselines[2].at=now+1201000;
+    }
+    if (mode==="risk") m.danger[tile(h.TryGetObjectPosition(41))]=now+30000;
+    if (mode==="refused") m.places[key]={failures:1};
+    if (mode==="blocked") m.cooldown[key]=now+18000;
+    if (mode==="cooling") m.cooldown.inspectEntrance=now+60000;
+    if (mode==="other direction") {
+      rows[83]={...gate,wcid:771,distance:123};
+      h.TryGetObjectAppraisal=guid=>guid===83?{guid,identifySuccess:true}:null;
+      tick(now+1000);
+    }
+    delete rows[41];
+    if (mode==="restarted") {
+      assert.equal(begin().entrance,key);
+      const restored=scene({},[],structuredClone(m));
+      Object.assign(restored.h.snap.pose,pose);
+      restored.c.now=now+3000;
+      const t=restored.c.interactions.model.outing(null,true,false);
+      assert.ok(t && !t.entrance && !t.toward && !t.inspect);
+      assert.ok(!m.discovery.openings?.[key]);
+      continue;
+    }
+    const t=begin(now+(mode==="stale"?1202000:2000));
+    assert.ok(t.lowCost,mode);
+    assert.equal(t.inspect,undefined,mode);
+    if (mode==="other direction") assert.match(t.entrance,/^portal:771:/);
+    else assert.equal(t.entrance,undefined,mode);
+  }
+});
+
+test("a passing glimpse is capacity limited and loses direction at expiry even mid-trip",()=>{
+  const {c,pose,gate,model,begin,now}=passingEntrance();
+  for (let i=0;i<9;i++) {
+    c.now=now+i;
+    const distance=81+3*i;
+    const p={...pose,...gate,x:pose.x+distance,distance,kind:"portal",guid:50+i,wcid:610+i};
+    assert.equal(model.opening(p,"portal:"+p.wcid+":"+tile(p),()=>assert.fail("too far")),false);
+  }
+  c.memory.discovery.smaller.at=now+1190000;
+  c.memory.encounters.baselines[2].at=now+1190000;
+  const t=begin(now+1199000);
+  assert.match(t.entrance,/^portal:611:/);
+  c.now+=2000;
+  model.outing(null,true,false);
+  assert.equal(t.toward,undefined);
+  assert.equal(t.entrance,undefined);
+});
+
+test("a fleeting entrance can be examined before ordinary pack items but after safety checks",()=>{
+  for (const mode of ["pack","kit","equipped","attacker","far","under attack"]) {
+    const {tick,now,ids,inventory,rows,combat}=passingEntrance(mode==="far"?95:56);
+    inventory.push({guid:136,wcid:514,itemType:2,equipMask:mode==="equipped"?4:0,
+      flags:mode==="kit"?0x10000:4});
+    if (mode==="attacker") rows[3]={flags:20,itemType:16,wcid:231,distance:8};
+    if (mode==="under attack") combat.attacker=12;
+    tick(now);
+    assert.deepEqual(ids,[mode==="attacker"?3:mode==="pack"?41:136],mode);
+    if (mode==="pack") {
+      tick(now+1200);
+      assert.deepEqual(ids,[41,136]);
+    }
+  }
+});
+
 function interior(mode="normal") {
   const f=observedEntrance();
   const {step,gate,now,c,rows,key,pose,landing,tick}=f;

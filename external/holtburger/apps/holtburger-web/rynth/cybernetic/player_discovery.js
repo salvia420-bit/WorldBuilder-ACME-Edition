@@ -316,7 +316,11 @@ export function discovery(c) {
     return j.prey.includes(wcid) || targets(j).some(w=>db.sources[wcid+":"+w]?.n>=2);
   }
   function targets(j) { return j.wanted.length || !j.lead ? j.wanted : [j.lead]; }
+  // Unappraised sightings only survive in the current session and life.
+  let glimpses={};
+  const recentGlimpse=key=>glimpses[key] && c.now>=glimpses[key].at && c.now-glimpses[key].at<=1200000;
   function reset() {
+    glimpses={};
     picks.clear(); visits=new WeakMap(); recentKills.length=0; lastKill=lastDelivery=undefined;
     endSearch("interrupted");
     delete db.smaller;
@@ -558,22 +562,38 @@ export function discovery(c) {
     return m.portals[key] ? c.voyages?.profitable(key,p) : !m.places[key]?.failures;
   }
   function opening(p,key,request) {
-    if (context()!=="outside" || !p.wcid || isEnvCellId(p.objCellId) || !(p.distance<=72) ||
+    if (context()!=="outside" || p.kind!=="portal" || !p.guid || !p.wcid || !p.objCellId ||
+        isEnvCellId(p.objCellId) || !(p.distance>=0 && p.distance<=144) ||
         !eligibleOpening(key,p) ||
         m.cooldown[key]>c.now || m.danger[tile(p)]>c.now) return false;
     const a=host.TryGetObjectAppraisal?.(p.guid);
-    if (!a?.identifySuccess || a.guid!==p.guid) {
-      if (!a && request) request(p.guid,"entrance:"+p.guid,30000);
+    if (a && (!a.identifySuccess || a.guid!==p.guid)) {
+      delete glimpses[key];
       return false;
     }
-    const props=a.properties || {}, ints=props.ints || {};
+    const props=a?.properties || {}, ints=props.ints || {};
     const min=ints.MinLevel ?? ints[86] ?? host.TryGetObjectIntProperty?.(p.guid,86) ?? 0;
     const max=ints.MaxLevel ?? ints[87] ?? host.TryGetObjectIntProperty?.(p.guid,87) ?? 0;
     if (!Number.isInteger(min) || !Number.isInteger(max) || !(m.level>0) || min>m.level ||
         max>0 && max<m.level || props.strings?.QuestRestriction || props.strings?.[37]) {
+      delete glimpses[key];
       if (db.openings) delete db.openings[key];
       return false;
     }
+    if (!a) {
+      // Only a live survey may remember an unexamined object. This short
+      // list never certifies access or supplies a GUID for an action.
+      if (request && host.TryGetObjectAppraisal) {
+        if (!m.portals[key] && !db.openings?.[key] &&
+            (!glimpses[key] || c.now-glimpses[key].at>=30000)) {
+          glimpses[key]={...pos(p),at:c.now};
+          trim(glimpses,8);
+        }
+        if (p.distance<=72) request(p.guid,"entrance:"+p.guid,30000);
+      }
+      return false;
+    }
+    delete glimpses[key];
     const rows=db.openings ??= {}, old=rows[key];
     if (!old || c.now-old.at>=30000 || min!==old.min || max!==old.max) {
       rows[key]={...pos(p),min,max,at:c.now};
@@ -583,14 +603,18 @@ export function discovery(c) {
   }
   function entranceLead(ground,radius) {
     if (m.cooldown.untriedPortal>c.now || m.cooldown.portal>c.now) return;
-    let best;
-    for (const [key,p] of Object.entries(db.openings || {})) {
-      if (p.at>c.now || c.now-p.at>3600000 || !eligibleOpening(key,p) ||
-          m.cooldown[key]>c.now || m.danger[tile(p)]>c.now || p.min>m.level || p.max>0 && p.max<m.level) continue;
-      const d=distance(p,ground);
-      if (d>50 && d<=radius-12 && (!best || d<best.distance)) best={key,toward:pos(p),distance:d};
+    for (const inspect of [false,true]) {
+      if (inspect && m.cooldown.inspectEntrance>c.now) return;
+      let best;
+      for (const [key,p] of Object.entries(inspect ? glimpses : db.openings || {})) {
+        if ((inspect ? !recentGlimpse(key) : p.at>c.now || c.now-p.at>3600000) || !eligibleOpening(key,p) ||
+            m.cooldown[key]>c.now || m.danger[tile(p)]>c.now || p.min>m.level || p.max>0 && p.max<m.level) continue;
+        const d=distance(p,ground);
+        if (d>(inspect ? 72 : 50) && d<=radius-12 && (!best || d<best.distance))
+          best={key,toward:pos(p),distance:d,inspect};
+      }
+      if (best) return best;
     }
-    return best;
   }
   function canTryPortal(p,key,continuing=false) {
     const t=db.outing, run=db.smaller;
@@ -681,9 +705,13 @@ export function discovery(c) {
       } else if (entrance) {
         db.outing.toward=entrance.toward;
         db.outing.entrance=entrance.key;
+        if (entrance.inspect) {
+          db.outing.inspect=true;
+          m.cooldown.inspectEntrance=c.now+1800000;
+        }
       }
       c.emit("outing-start",{kills:run.kills,mean:db.outing.mean,radius,...(proven && {lowCost:true}),
-        ...(entrance && {basis:"entrance",distance:entrance.distance}),
+        ...(entrance && {basis:entrance.inspect?"inspect":"entrance",distance:entrance.distance}),
         ...(destination && {basis:prior?"frequency":"yield",distance:destination.distance,
           support:destination.support,local:destination.local})});
       delete db.smaller;
@@ -691,11 +719,14 @@ export function discovery(c) {
     const t=db.outing, d=distance(pose,t.home);
     t.peak=Math.max(t.peak,Math.round(d));
     if (t.entrance && (m.cooldown.untriedPortal>c.now || m.cooldown[t.entrance]>c.now ||
-        !db.openings?.[t.entrance] || distance(pose,t.toward)<=36)) {
+        !db.openings?.[t.entrance] && !(t.inspect && recentGlimpse(t.entrance)) ||
+        distance(pose,t.toward)<=(t.inspect ? 72 : 36))) {
       // A remembered entrance cannot keep the player circling its
-      // location. Let the live survey and ordinary scouting take over.
+      // location. Still charge the approach if it crosses on this trip.
+      t.sought=t.entrance;
       delete t.toward;
       delete t.entrance;
+      delete t.inspect;
     }
     if (!t.unsafe && (unsafe || t.toward && m.danger[tile(t.toward)]>c.now)) {
       t.unsafe=true;

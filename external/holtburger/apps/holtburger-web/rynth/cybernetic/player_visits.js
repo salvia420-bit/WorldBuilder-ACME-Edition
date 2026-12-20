@@ -77,7 +77,7 @@ export function portalVisits(c) {
     }
     if (!outdoors(g) || !isEnvCellId(cell)) return;
     const t=m.discovery?.outing;
-    const start=t?.entrance===g.key ? t.start : g.start;
+    const start=t?.entrance===g.key || t?.sought===g.key ? t.start : g.start;
     if (!(start>=0 && start<=c.now)) return;
     trip={key:g.key,cell,start,entered:c.now,level:m.level,paid:0,xp:0,
       low:1,risk:false,baseline:prior,last:c.now};

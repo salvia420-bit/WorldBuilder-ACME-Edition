@@ -96,7 +96,7 @@ export function drivePlayer(c) {
     if (key.startsWith("give:") && r.outcome==="success") deliveryAt=Math.max(deliveryAt,r.at);
   const seen = new Map(), requested = new Map(), picked = new Set(), known = new Map();
   let stackAfter=0, kitUses=0;
-  let lootHold, stalledFoe;
+  let lootHold, stalledFoe, closestPortal;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
   const blocked = key => m.cooldown[key] > c.now;
@@ -296,6 +296,7 @@ export function drivePlayer(c) {
       if (!p?.objCellId || !Number.isFinite(distance(pose,p))) continue;
       const wcid=h.TryGetObjectWcid(guid);
       const row={...coord(p),kind,type,guid,wcid,flags,distance:distance(pose,p),at:c.now};
+      if (kind==="portal" && (closestPortal==null || row.distance<closestPortal)) closestPortal=row.distance;
       if (kind==="creature") {
         row.targetHp=targetHp;
         const level=h.TryGetCreatureLevel(guid,false);
@@ -393,19 +394,25 @@ export function drivePlayer(c) {
         if (rank>priority) {candidate=i.guid; priority=rank;}
       }
     }
-    if (candidate) request(candidate);
+    if (priority>=2) request(candidate);
     book.scan(c.now,items,known);
-    // Another spawn's level can justify an appraisal, never a distant
-    // charge. Spend spare assessment capacity on one promising candidate.
-    if (!combat.underAttack() && !combat.locked && !escape && !rest && hp()>=.9 && stam()>=.7) {
-      const prospect=live.find(p=>p.kind==="creature" && !p.avoid && p.distance>24 &&
-        p.distance<=80 && p.estimate>0 && p.estimate<=m.level*1.2);
-      if (prospect) request(prospect.guid,idKey(prospect),15000);
-      if (!m.pending && !practice.busy()) for (const p of live) if (p.kind==="portal") {
+    // An entrance can leave sight before a long pack inspection ends.
+    // Threats, healing kits and worn equipment retain first choice.
+    const quiet=!combat.underAttack() && !combat.locked && !escape && !rest && hp()>=.9 && stam()>=.7;
+    if (quiet && !m.pending && !practice.busy()) {
+      for (const p of live) if (p.kind==="portal") {
         const key=objectKey(p);
         if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.profitable(key,p))
           model.opening(p,key,request);
       }
+    }
+    if (priority===1) request(candidate);
+    // Another spawn's level can justify an appraisal, never a distant
+    // charge. Spend spare assessment capacity on one promising candidate.
+    if (quiet) {
+      const prospect=live.find(p=>p.kind==="creature" && !p.avoid && p.distance>24 &&
+        p.distance<=80 && p.estimate>0 && p.estimate<=m.level*1.2);
+      if (prospect) request(prospect.guid,idKey(prospect),15000);
     }
     const here=tile(pose);
     if (!m.visits[here]) m.metrics.discoveries++;
@@ -427,8 +434,10 @@ export function drivePlayer(c) {
       emit("survey",{...survey,appraised:known.size,carried:items.length,
         partialStacks:partial.length,extraStacks:partial.length-new Set(partial.map(i=>i.wcid)).size,
         portals:live.filter(p=>p.kind==="portal").length,
+        ...(closestPortal!=null && {closestPortal:Math.ceil(closestPortal)}),
         estimated:live.filter(p=>p.estimate).length,
         inBand:live.filter(p=>levelOf(p)>0 && levelOf(p)<=1.2*m.level && !p.avoid).length});
+      closestPortal=undefined;
       lastSurvey=c.now;
     }
   }
@@ -1049,7 +1058,8 @@ export function drivePlayer(c) {
           if (recheck && needsQuest(prev.outcome) && m.cooldown[key]===prev.at+questBackoff)
             delete m.cooldown[key];
           if (!recheck && tryEntrance(p,key)) add({...p,key,untried:true},78);
-          else if (recheck || c.now-m.progress>120000) add({...p,key,recheck},recheck?106+model.accessBonus(p.wcid):32);
+          else if (recheck || c.now-m.progress>120000 && m.discovery.outing?.entrance!==key &&
+              m.discovery.outing?.sought!==key) add({...p,key,recheck},recheck?106+model.accessBonus(p.wcid):32);
         }
       }
       for (const site of Object.values(m.sites)) if (c.now-site.at>45000 && c.now-site.at<3600000 &&
