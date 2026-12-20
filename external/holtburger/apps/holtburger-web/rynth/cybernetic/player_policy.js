@@ -200,7 +200,8 @@ export function trade(vendor, profile, items, known, loot, money, offers, free) 
 
 // Reclaim one occupied slot without throwing anything away. Only compare
 // partial stacks observed in this inventory, never gear, packs or scrolls.
-// The two smallest eligible stacks in a group fit if any two can fit.
+// Track the smallest main stack too. A smaller side stack can otherwise
+// hide a main stack that fits when a third stack turns up.
 export function partialStack(i) {
   return !!(i.guid && i.wcid && [32,64,128,0x100,0x1000].includes(i.itemType) &&
     !i.attuned && !i.bonded && !i.equipMask && !i.requiresBackpackSlot && !i.itemsCapacity &&
@@ -211,21 +212,31 @@ export function partialStack(i) {
 export function stackPlan(items,known,free,wanted,blocked) {
   if (!Number.isSafeInteger(free) || free<0 || free>12) return;
   const smallest=new Map();
+  let fallback;
   for (const i of items) {
     if (!partialStack(i)) continue;
     const a=known.get(i.guid);
     if (!a || a.wcid!==i.wcid || a.guid!==i.guid || a.flags==null || a.protectedItem ||
         a.role==="kit" || a.lesson || wanted(i.wcid) || blocked("merge:"+i.wcid)) continue;
     const group=[i.wcid,i.itemType,i.maxStackSize,a.flags,a.role,a.boost].join("/");
-    const other=smallest.get(group);
-    if (!other || i.stackSize<other.stackSize) smallest.set(group,i);
+    let pair=smallest.get(group);
+    if (!pair) smallest.set(group,pair={});
+    const other=i.containerId && pair.main && pair.main.stackSize+i.stackSize<=i.maxStackSize ?
+      pair.main : pair.any;
+    if (!pair.any || i.stackSize<pair.any.stackSize) pair.any=i;
+    if (!i.containerId && (!pair.main || i.stackSize<pair.main.stackSize)) pair.main=i;
     if (!other || i.guid===other.guid || i.stackSize+other.stackSize>i.maxStackSize) continue;
-    // Prefer freeing a main-pack slot when both stacks disappear into one.
+    // Keep looking if this would only free a side-pack slot. The main
+    // pack also needs space for equipping tools and restoring gear.
     const [src,dst]=i.containerId && !other.containerId || !!i.containerId===!!other.containerId &&
       other.stackSize<i.stackSize ? [other,i]:[i,other];
-    return {kind:"merge",key:"merge:"+src.wcid,wcid:src.wcid,itemType:src.itemType,
+    if (src.containerId && fallback) continue;
+    const order={kind:"merge",key:"merge:"+src.wcid,wcid:src.wcid,itemType:src.itemType,
       src:src.guid,dst:dst.guid,amount:src.stackSize,dstSize:dst.stackSize};
+    if (!src.containerId) return order;
+    fallback=order;
   }
+  return fallback;
 }
 
 export function receipt(order, items, known, stats, money) {

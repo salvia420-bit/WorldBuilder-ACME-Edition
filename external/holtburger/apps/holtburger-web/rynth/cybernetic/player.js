@@ -1383,10 +1383,30 @@ export function drivePlayer(c) {
     peaceUntil=c.now+1200;
     return true;
   }
-  function practiceSafe(rested=true) {
+  function quietForItems(range) {
     return !rest && !shop && !escape && !m.armorTrial && !combat.locked && !combat.underAttack() &&
       !busyLoot() && !c.goal?.interaction && !c.goal?.returnPortal && !c.goal?.untried && !c.goal?.repeatVisit && !c.goal?.issued &&
-      hp()>=.95 && stam()>=(rested ? .75 : .55) && !live.some(p=>p.kind==="creature" && p.distance<30);
+      !live.some(p=>p.kind==="creature" && p.distance<range);
+  }
+  function practiceSafe(rested=true) {
+    return hp()>=.95 && stam()>=(rested ? .75 : .55) && quietForItems(30);
+  }
+  function consolidate() {
+    if (c.now<stackAfter || !h.MergeStacks || h.has?.("MergeStacks")===false ||
+        m.discovery?.outing || hp()<.85 || stam()<.75) return false;
+    // A single internal transfer needs no gear change. While recovering,
+    // require extra clearance and a full main pack at the loot reserve.
+    const recovering=hp()<.95;
+    if (!quietForItems(recovering ? 48 : 30) || social.lootTask()) return false;
+    const {main,free}=c.pack();
+    if (recovering && (main!==0 || !Number.isSafeInteger(free) || roomForDrops(free))) return false;
+    stackAfter=c.now+15000;
+    const active=model.active();
+    const order=stackPlan(items,known,free,
+      wcid=>active.some(t=>t.wanted.includes(wcid) || model.leads(t,wcid)),blocked);
+    if (!order) return false;
+    issue(order,()=>h.MergeStacks(order.src,order.dst,order.amount));
+    return true;
   }
   function tick() {
     // Keep the single outstanding receipt, but allow evasive movement
@@ -1433,14 +1453,7 @@ export function drivePlayer(c) {
         i=>model.active().some(t=>t.wanted.includes(i.wcid)),blocked);
       if (lesson) return issue(lesson,()=>h.UseObject(lesson.guid));
     }
-    if (mode===1 && c.now>=stackAfter && h.MergeStacks && h.has?.("MergeStacks")!==false &&
-        !m.discovery?.outing && practiceSafe() && !social.lootTask()) {
-      stackAfter=c.now+15000;
-      const active=model.active();
-      const order=stackPlan(items,known,c.pack().free,
-        wcid=>active.some(t=>t.wanted.includes(wcid) || model.leads(t,wcid)),blocked);
-      if (order) return issue(order,()=>h.MergeStacks(order.src,order.dst,order.amount));
-    }
+    if (mode===1 && consolidate()) return;
     if (["scout","leave","revisit"].includes(c.goal?.kind) && !c.goal.returnPortal &&
         (interested() || returns.length) && !combat.underAttack()) {
       choose(pose,true);

@@ -815,6 +815,18 @@ test("a link requires an explicit missing binding, a unique family and a product
 });
 
 import { stackPlan, receipt as inventoryReceipt } from "../rynth/cybernetic/player_policy.js";
+test("a small side stack never hides a main stack that fits a later partner",()=>{
+  const make=(guid,stackSize,containerId)=>({guid,stackSize,containerId,wcid:88,itemType:32,maxStackSize:6,flags:1});
+  const items=[make(1,5,0),make(2,2,10),make(3,1,10)],known=new Map(items.map(i=>[i.guid,i]));
+  for (const first of items) {
+    const rest=items.filter(i=>i!==first);
+    for (const order of [[first,...rest],[first,...rest.reverse()]]) {
+      const plan=stackPlan(order,known,8,()=>false,()=>false);
+      assert.deepEqual([plan.src,plan.dst,plan.amount],[1,3,5]);
+    }
+  }
+});
+
 test("a cramped pack consolidates only complete ordinary stacks and verifies both sides",()=>{
   const a={guid:9,wcid:110,itemType:64,stackSize:35,maxStackSize:100,flags:1,containerId:0,equipMask:0},
     b={...a,guid:8,stackSize:65,containerId:17}, c={...b,guid:7,stackSize:88};

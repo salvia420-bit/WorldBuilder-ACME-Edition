@@ -3787,6 +3787,35 @@ test("the player asks for one safe stack merge, waits for quantities, then relea
   assert.equal(f.calls.length,1);
 });
 
+test("a full main pack can recover space below practice health only at a quiet reserve",()=>{
+  const item=(guid,wcid,containerId)=>({guid,stackSize:3,name:"Test",wcid,itemType:64,maxStackSize:20,
+    containerId,equipMask:0,flags:2});
+  const cases=["clear","healthy","side","low","tired","threat","guard","outing","main","unknown","room","missing","gear"];
+  for (const mode of cases) {
+    const f=scene(mode==="threat"?{3:{name:"Synthetic",wcid:20,level:6,distance:40,flags:16,itemType:16}}:{},
+      [item(101,78,1),item(102,78,2),item(103,79,1),item(104,79,0)]);
+    if (mode==="side") f.inventory.pop();
+    f.c.stats.vitals[1].current=mode==="healthy"?95:mode==="low"?84:85;
+    f.c.stats.vitals[3].current=mode==="tired"?74:75;
+    f.h.TryGetPackRoom=()=>({freeItemSlots:mode==="missing"?undefined:mode==="room"?9:8,
+      main:mode==="unknown"?undefined:{free:mode==="main"?1:0}});
+    if (mode==="guard") f.combat.attacker=3;
+    if (mode==="outing") f.memory.discovery.outing={home:{...f.h.snap.pose},start:1000,radius:300,kills:0,peak:0};
+    if (mode==="gear") f.memory.armorTrial={mask:2,sent:1500};
+    f.h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{}}});
+    f.h.MergeStacks=(src,dst,n)=>!!f.calls.push(["merge",src,dst,n]);
+    f.step(2000);
+    const expected=mode==="side"?[["merge",102,101,3]]:
+      ["clear","healthy"].includes(mode)?[["merge",104,103,3]]:[];
+    assert.deepEqual(f.calls.filter(a=>a[0]==="merge"),expected,mode);
+    if (expected.length) {
+      assert.equal(f.calls.length,1);
+      assert.equal(f.memory.pending?.kind,"merge");
+      assert.equal(f.c.goal,undefined);
+    }
+  }
+});
+
 test("stack work defers to safety, appraisals and a previous refusal",()=>{
   const item=guid=>({guid,stackSize:5,name:"Test",wcid:218,itemType:64,maxStackSize:20,
     containerId:0,equipMask:0,flags:2});
