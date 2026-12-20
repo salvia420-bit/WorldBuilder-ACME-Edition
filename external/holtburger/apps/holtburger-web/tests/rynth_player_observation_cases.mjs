@@ -749,9 +749,11 @@ test("an owned recall needs a recovery decision and a matched arrival after the 
   }
 });
 
+import { portalAppraisals } from "../rynth/cybernetic/player_portals.js";
 test("a link requires an explicit missing binding, a unique family and a productive observed crossing",()=>{
   for (const outcome of ["ready","refusal","unrelated","other-family","ambiguous","forgotten",
-      "wrong-map","no-return","unseen","dead","danger","moved","new-occupant","timeout","expired","restart","unsafe-return"]) {
+      "wrong-map","no-return","unseen","dead","danger","moved","new-occupant","timeout","expired","restart","unsafe-return",
+      "no-tie","no-appraisal","no-access"]) {
     const f=traveller();
     const link={id:127524,kind:5,category:f.spell.category,school:8,listed:7,self:false,targets:0x10010000};
     f.book.entries.set(link.id,link);
@@ -760,8 +762,12 @@ test("a link requires an explicit missing binding, a unique family and a product
     const target={guid:48,wcid:8,type:0x10000,portal};
     const trip=f.m.portals[portal]={from:{...pos},cell,at:f.c.now,life:0};
     f.c.visiblePortals=()=>outcome==="unseen"?[]:[target];
+    f.m.level=f.stats.level;
+    f.c.portalBook=portalAppraisals(f.c);
     Object.assign(f.h,{TryGetObjectPosition:()=>pos,TryGetObjectWcid:()=>8,
-      TryGetObjectIntProperty:()=>0x10000,TryGetObjectDescFlags:()=>0x40000});
+      TryGetObjectIntProperty:(_,id)=>id===1?0x10000:undefined,TryGetObjectDescFlags:()=>0x40000,
+      TryGetObjectAppraisal:guid=>outcome==="no-appraisal"?null:{guid,identifySuccess:true,
+        properties:{ints:{PortalBitmask:outcome==="no-tie"?32:16,MinLevel:outcome==="no-access"?22:5}}}});
     f.practice.travel.arrived(portal);
     for (let k=0;k<(outcome==="no-return"?2:3);k++)
       f.practice.travel.paid({gain:50,pose:{objCellId:outcome==="wrong-map"?0x13340001:cell}});
@@ -892,6 +898,31 @@ import { DatabaseSync as OutcomeDb } from "node:sqlite";
 import { mkdtempSync as tempStudy, rmSync as removeStudy } from "node:fs";
 import { tmpdir as studyRoot } from "node:os";
 import { join as studyPath } from "node:path";
+test("the portal report separates observed WCIDs and confirmed crossings and omits names and places",t=>{
+  const dir=tempStudy(studyPath(studyRoot(),"portal-study-"));
+  t.after(()=>removeStudy(dir,{recursive:true,force:true}));
+  const file=studyPath(dir,"campaign.sqlite"),database=new OutcomeDb(file);
+  database.exec("CREATE TABLE campaign(config TEXT,memory TEXT)");
+  const a="portal:65:private-data",b="portal:66:private-data",d="portal:65:other";
+  database.prepare("INSERT INTO campaign VALUES(?,?)").run(JSON.stringify({variant:"player"}),
+    JSON.stringify({level:10,elapsed:9000,portalFacts:{
+      [a]:{wcid:65,min:12,max:0,use:13,flags:32,advertised:456,at:7000,requiresQuest:true,restrictionTag:993,guid:988},
+      [b]:{wcid:66,at:6000,quest:true,questTag:"private-data"},
+      [d]:{wcid:65,at:3000,advertised:21},
+      ["portal:70:bad"]:{wcid:71,at:0}},
+      discovery:{openings:{[a]:{at:4000,min:3},"portal:75:private-data":{at:1000,min:13,max:0}}},
+      portals:{[b]:{wcid:66,cell:45,at:7000,visit:{paid:4,xp:730,risk:false}},[d]:{wcid:99,at:4000,cell:13}}}));
+  database.close();
+  assert.deepEqual(readOutcomes(file,"portals"),{available:true,level:10,portals:[
+    {wcid:65,ageSeconds:2,crossed:false,min:12,max:0,use:13,flags:32,advertised:456,requiresQuest:true,
+      restrictionTag:993,noRecallOrTie:true},
+    {wcid:66,ageSeconds:3,crossed:true,quest:true,paid:4,xp:730,risk:false},
+    {wcid:65,ageSeconds:6,crossed:false,advertised:21},
+    {wcid:75,ageSeconds:8,earlierLevelCheck:true,min:13}
+  ]});
+  assert.throws(()=>readOutcomes(file,"unsupported"));
+});
+
 test("encounter report reads a single snapshot with no events, hides private data and expires old preferences",t=>{
   const dir=tempStudy(studyPath(studyRoot(),"encounters-"));
   t.after(()=>removeStudy(dir,{recursive:true,force:true}));

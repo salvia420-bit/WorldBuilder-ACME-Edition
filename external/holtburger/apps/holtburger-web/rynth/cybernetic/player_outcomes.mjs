@@ -62,10 +62,57 @@ export function outcomeReport(state,level,now) {
     totals,pools,baselines,opponents};
 }
 
-export function readOutcomes(path) {
+// Deliberately omit the key, position, raw text, object handles and route.
+// Numeric tags can distinguish displayed hints. Only a real crossing has a landing.
+export function portalReport(facts,travel,level,now,openings) {
+  const portals=[];
+  for (const [key,r] of Object.entries(facts || {})) {
+    if (!(Number.isSafeInteger(r?.wcid) && r.wcid>0 && r.wcid<=0xffffffff &&
+        key.startsWith("portal:"+r.wcid+":") && Number.isFinite(r.at) && now>=r.at)) continue;
+    const trip=travel?.[key];
+    const crossed=!!(trip?.wcid===r.wcid && trip.cell && trip.at<=now);
+    const row={wcid:r.wcid,ageSeconds:Math.floor((now-r.at)/1000),crossed};
+    for (const field of ["min","max","use","flags","advertised","questTag","restrictionTag"]) {
+      const n=r[field];
+      if (Number.isSafeInteger(n) && n>=0 && n<=0xffffffff) row[field]=n;
+    }
+    if (r.quest===true) row.quest=true;
+    if (r.requiresQuest===true) row.requiresQuest=true;
+    if (row.flags&0x20) row.noRecallOrTie=true;
+    if (crossed && trip.visit) {
+      row.paid=amount(trip.visit.paid);
+      row.xp=amount(trip.visit.xp);
+      row.risk=!!trip.visit.risk;
+    }
+    portals.push(row);
+    if (portals.length>=128) break;
+  }
+  // Earlier builds saved the WCID in the entrance key and collapsed
+  // absent limits to zero. Report only their positive observations.
+  for (const [key,r] of Object.entries(openings || {})) {
+    if (portals.length>=128) break;
+    const id=/^portal:([1-9]\d{0,9}):/.exec(key);
+    if (!id || +id[1]>0xffffffff || facts?.[key] || !Number.isFinite(r?.at) || now<r.at) continue;
+    const row={wcid:+id[1],ageSeconds:Math.floor((now-r.at)/1000),earlierLevelCheck:true};
+    for (const field of ["min","max"])
+      if (Number.isSafeInteger(r[field]) && r[field]>0) row[field]=r[field];
+    portals.push(row);
+  }
+  portals.sort((a,b)=>a.ageSeconds-b.ageSeconds);
+  return portals.length?{available:true,level,portals}:{available:false};
+}
+
+export function readOutcomes(path,view="encounters") {
   const db=new DatabaseSync(path,{readOnly:true});
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=3000");
+    if (view==="portals") {
+      const row=db.prepare("SELECT memory->'portalFacts' facts,memory->'portals' travel,memory->'$.discovery.openings' openings,"+
+        "memory->>'level' level,memory->>'elapsed' elapsed FROM campaign WHERE config->>'variant'='player' LIMIT 1").get();
+      if (!row) throw Error("Missing player campaign");
+      return portalReport(JSON.parse(row.facts),JSON.parse(row.travel),row.level,row.elapsed,JSON.parse(row.openings));
+    }
+    if (view!=="encounters") throw Error("Unknown view");
     const row=db.prepare("SELECT memory->'encounters' ledger,memory->>'level' level,"+
       "memory->>'elapsed' elapsed FROM campaign WHERE config->>'variant'='player' LIMIT 1").get();
     if (!row) throw Error("Missing player campaign");
@@ -75,10 +122,10 @@ export function readOutcomes(path) {
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1])===fileURLToPath(import.meta.url)) {
   try {
-    if (process.argv.length!==3) throw Error("One journal path required");
-    console.log(JSON.stringify(readOutcomes(process.argv[2]),null,2));
+    if (process.argv.length<3 || process.argv.length>4) throw Error("One journal path required");
+    console.log(JSON.stringify(readOutcomes(process.argv[2],process.argv[3]),null,2));
   } catch {
-    console.error("Use player_outcomes.mjs with one readable player campaign.sqlite file.");
+    console.error("Use player_outcomes.mjs with one readable player campaign.sqlite file and an optional encounters or portals view.");
     process.exitCode=1;
   }
 }

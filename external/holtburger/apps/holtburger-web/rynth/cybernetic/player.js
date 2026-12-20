@@ -235,7 +235,7 @@ export function drivePlayer(c) {
     endPreparation("arrival");
     streak=undefined;
     if (crossed) {
-      m.portals[c.goal.key]={from:coord(c.goal),cell,at:c.now,life:m.metrics.deaths};
+      m.portals[c.goal.key]={wcid:c.goal.wcid,from:coord(c.goal),cell,at:c.now,life:m.metrics.deaths};
       // A confirmed hop resolves the long timeout for an explicit use.
       if (m.pending?.kind==="portal" && m.pending.key===c.goal.key) m.cooldown.portal=c.now+10000;
       c.finish("success");
@@ -296,7 +296,12 @@ export function drivePlayer(c) {
       if (!p?.objCellId || !Number.isFinite(distance(pose,p))) continue;
       const wcid=h.TryGetObjectWcid(guid);
       const row={...coord(p),kind,type,guid,wcid,flags,distance:distance(pose,p),at:c.now};
-      if (kind==="portal" && (closestPortal==null || row.distance<closestPortal)) closestPortal=row.distance;
+      if (kind==="portal") {
+        if (closestPortal==null || row.distance<closestPortal) closestPortal=row.distance;
+        // The client can identify portals before there is time to stop.
+        // Capture its reply even if the current task forbids a detour.
+        c.portalBook.read(row,objectKey(row));
+      }
       if (kind==="creature") {
         row.targetHp=targetHp;
         const level=h.TryGetCreatureLevel(guid,false);
@@ -404,6 +409,7 @@ export function drivePlayer(c) {
         const key=objectKey(p);
         if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.profitable(key,p))
           model.opening(p,key,request);
+        else if (c.goal?.kind==="portal" && c.goal.guid===p.guid) c.portalBook.read(p,key,request);
       }
     }
     if (priority===1) request(candidate);
@@ -463,7 +469,7 @@ export function drivePlayer(c) {
     if (died==null || !travelReady()) return [];
     const options=[];
     for (const [key,trip] of Object.entries(m.portals)) {
-      if (trip.visit?.risk) continue;
+      if (trip.visit?.risk || !c.portalBook.allows(key)) continue;
       // Older journals have a played timestamp but no life number. XP
       // can clear lossAt long before the entrance comes back into sight.
       if (trip.life==null ? !(trip.at<died) : trip.life>=m.metrics.deaths) continue;
@@ -1058,8 +1064,9 @@ export function drivePlayer(c) {
           if (recheck && needsQuest(prev.outcome) && m.cooldown[key]===prev.at+questBackoff)
             delete m.cooldown[key];
           if (!recheck && tryEntrance(p,key)) add({...p,key,untried:true},78);
-          else if (recheck || c.now-m.progress>120000 && m.discovery.outing?.entrance!==key &&
-              m.discovery.outing?.sought!==key) add({...p,key,recheck},recheck?106+model.accessBonus(p.wcid):32);
+          else if (c.portalBook.allows(key,recheck) && (recheck || c.now-m.progress>120000 &&
+              m.discovery.outing?.entrance!==key && m.discovery.outing?.sought!==key))
+            add({...p,key,recheck},recheck?106+model.accessBonus(p.wcid):32);
         }
       }
       for (const site of Object.values(m.sites)) if (c.now-site.at>45000 && c.now-site.at<3600000 &&
@@ -1289,6 +1296,7 @@ export function drivePlayer(c) {
         g.moving && !g.streetStep && combat.underAttack())) return c.finish("unsafe");
     if (g.kind==="portal") {
       if (target?.kind!=="portal" || objectKey(target)!==g.key || target.wcid!==g.wcid) return c.finish("lost");
+      if (!c.portalBook.allows(g.key,g.recheck)) return c.finish("interrupted");
       if ((g.untried || g.repeatVisit) && !tryEntrance(target,g.key,true)) return c.finish("unsafe");
       if (combat.underAttack() || hp()<=.95 || stam()<=.8) return c.finish("unsafe");
       // Give the router's contact leg a chance to trigger travel. A nearby

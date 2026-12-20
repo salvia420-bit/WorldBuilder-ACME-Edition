@@ -4472,6 +4472,109 @@ function observedEntrance() {
   return {...f,gate,rows,key,landing:0x47010123,street:{...pose}};
 }
 
+test("a portal inspection keeps WCID, displayed limits and restrictions apart from actual travel",()=>{
+  const gate={name:"Same label",flags:0x40000,itemType:65536,distance:12};
+  const rows={71:{...gate,wcid:912},72:{...gate,wcid:913},73:{...gate,wcid:914}};
+  const {h,combat,tick,memory:m,ids,events}=scene(rows);
+  combat.attacker=89;
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:guid===71?
+    {ints:{MinLevel:7,MaxLevel:19,PortalBitmask:32},strings:{QuestRestriction:"secret A",AppraisalPortalDestination:"A"}}:
+    guid===72?{ints:{86:5,87:0,111:16,369:8},strings:{33:"flag B",38:"B"}}:{}});
+  tick(2000);
+  tick(2500);
+  const key=wcid=>"portal:"+wcid+":"+tile(h.TryGetObjectPosition(71));
+  const a=m.portalFacts[key(912)], b=m.portalFacts[key(913)], unknown=m.portalFacts[key(914)];
+  assert.deepEqual([a.wcid,a.min,a.max,a.flags,a.requiresQuest],[912,7,19,32,true]);
+  assert.deepEqual([b.wcid,b.min,b.max,b.flags,b.use,b.quest,b.requiresQuest],[913,5,0,16,8,true,undefined]);
+  assert.notEqual(a.advertised,b.advertised);
+  assert.deepEqual(unknown,{wcid:914,at:2000});
+  assert.ok(!/Same label|secret A|flag B|guid|cell/.test(JSON.stringify(m.portalFacts)));
+  assert.equal(events.filter(e=>e.type==="portal-appraisal").length,3);
+  assert.deepEqual(m.portals,{});
+  assert.deepEqual(ids,[]);
+});
+
+test("a current portal appraisal veto applies to trials and dry walks while flags retain their meanings",()=>{
+  for (const [ints,strings,status,allow] of [
+    [{MinLevel:27},{},2,false],[{MaxLevel:25},{},2,false],[{UseRequiresLevel:28},{},2,false],
+    [{86:25,87:26,369:26},{},2,true],[{},{37:"Condition"},2,false],[{},{33:"Marker"},2,true],
+    [{111:2},{},4,false],[{111:4},{},64,false],[{111:8},{},2,false],
+    [{111:2},{},2,true],[{111:8},{},4,true],[{111:4},{},undefined,false],[{111:48},{},2,true]]) {
+    for (const dry of [true,false]) {
+      const f=dry?scene({6:{wcid:841,itemType:65536,flags:0x40000,distance:10}}):observedEntrance();
+      f.h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints,strings}});
+      f.h.TryGetPortalTraveller=()=>({pkStatus:status});
+      f.step(dry?160000:f.now);
+      const key=Object.keys(f.memory.portalFacts)[0];
+      assert.equal(f.c.portalBook.allows(key),allow);
+      if (strings[37]) assert.equal(f.c.portalBook.allows(key,true),true);
+      if (!dry || !allow) assert.equal(f.c.goal?.kind==="portal",allow,JSON.stringify({ints,strings,status,dry}));
+    }
+  }
+});
+
+test("a reused portal handle needs a fresh response and never transfers its former occupant's record",()=>{
+  const rows={2:{wcid:901,flags:0x40000,itemType:65536,distance:6}};
+  const {c,memory:m,h,tick,events}=scene(rows);
+  const read=()=>Object.values(m.portalFacts || {}).map(r=>[r.wcid,r.min]);
+  let min=34;
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:min}}});
+  tick(2000);
+  rows[2].wcid=902;
+  tick(3000);
+  assert.deepEqual(read(),[[901,34]]);
+  min=11;
+  c.portalBook.forget(2);
+  tick(4000);
+  tick(5000);
+  assert.deepEqual(read(),[[901,34],[902,11]]);
+  min=22;
+  c.portalBook.forget(2);
+  tick(6000);
+  assert.deepEqual(read(),[[901,34],[902,22]]);
+  assert.equal(events.filter(e=>e.type==="portal-appraisal").length,3);
+});
+
+test("portal records ignore invalid responses, keep distinct locations and cap retained observations",()=>{
+  const {c,memory:m,h}=scene({});
+  const read=wcid=>c.portalBook.read({kind:"portal",wcid,guid:wcid+4},"portal:"+wcid+":1");
+  for (const reply of [guid=>({guid,identifySuccess:false}),guid=>({guid:guid+1,identifySuccess:true}),
+    guid=>({guid,wcid:900,identifySuccess:true}),guid=>({guid,identifySuccess:true,properties:{ints:{86:7,87:5}}})]) {
+    h.TryGetObjectAppraisal=reply;
+    assert.equal(read(52),false);
+  }
+  assert.ok(!m.portalFacts);
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{86:2}}});
+  for (let i=100;i<=230;i++) { c.now+=500; read(i); }
+  c.portalBook.read({kind:"portal",wcid:230,guid:873},"portal:230:2");
+  assert.equal(Object.keys(m.portalFacts).length,128);
+  assert.ok(!m.portalFacts["portal:100:1"]);
+  assert.ok(m.portalFacts["portal:230:1"] && m.portalFacts["portal:230:2"]);
+});
+
+test("the normal portal identification gets a head start and at most one fallback per sighting",()=>{
+  for (const auto of [true,false]) {
+    const f=paidField(0,12,{20:{wcid:818,flags:0x40000,itemType:65536,distance:40}});
+    const {h,ids,c,memory:m,events}=f, tick=ms=>f.tick(f.now+ms);
+    h.autoIdentifiesPortals=true;
+    tick(1000);
+    const reply=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:11}}});
+    if (auto) h.TryGetObjectAppraisal=reply;
+    tick(2500);
+    assert.deepEqual(ids,[]);
+    for (let t=3000;t<=36000;t+=500) tick(t);
+    assert.deepEqual(ids,auto?[]:[20]);
+    h.TryGetObjectAppraisal=reply;
+    tick(36500);
+    const key=Object.keys(m.portalFacts)[0];
+    assert.equal(m.portalFacts[key].min,11);
+    c.portalBook.forget(20);
+    tick(37000);
+    assert.equal(events.filter(e=>e.type==="portal-appraisal").length,1);
+    assert.deepEqual(ids,auto?[]:[20]);
+  }
+});
+
 function passingEntrance(range=92) {
   const gate={wcid:722,flags:0x40000,itemType:65536,distance:range};
   const rows={41:gate},f=paidField(0,12,rows),{h,memory:m,c,now,pose}=f;

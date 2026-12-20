@@ -99,12 +99,15 @@ wb-bot select "$HOME/.config/rynth/profile.json" "$HOME/.config/rynth/private-lo
 wb-bot status
 wb-bot resume
 wb-bot encounters
+wb-bot portals
 wb-bot report
 wb-bot verify
 wb-bot pause
 ~~~
 
 `resume` requests one supervised session. The existing laptop uses `wb-bot tick` to check for a restart. The script never installs a timer. `pause` waits for the lock while the player saves. A blocked launch can mean a manual hold, cooldown, missing backup mount, occupied port, absent asset release or an unavailable guard. Check `wb-memory` and local logs before retrying.
+
+The read-only `wb-bot portals` report lists personal appraisals by WCID, including blocked entrances. It separates displayed restrictions from actual crossings and omits coordinates, player names and text. A new campaign may have no records yet.
 
 ### Dell safety and recovery
 

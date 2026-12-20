@@ -71,6 +71,12 @@ export function travelSpells(c,book,db) {
         h.TryGetObjectIntProperty?.(t.guid,1)!==PORTAL) return false;
     const p=h.TryGetObjectPosition?.(t.guid);
     if (!p?.objCellId || !(distance(p,trip.from)<3) || Math.abs(p.z-pose.z)>3) return false;
+    // The client displays the same prohibition bit for recall and ties.
+    // Inspect the live portal again before spending mana or binding it.
+    if (c.portalBook) {
+      const facts=c.portalBook.read({...t,kind:"portal"},t.portal,undefined,true);
+      if (!facts || facts.flags&0x20 || !c.portalBook.allows(t.portal)) return false;
+    }
     // Early rewards behind an outdoor entrance do not establish that
     // the player can get back alive or afford the round trip.
     if (isEnvCellId(trip.cell) && !isEnvCellId(trip.from.objCellId) &&

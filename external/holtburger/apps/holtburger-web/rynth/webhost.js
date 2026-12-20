@@ -650,6 +650,8 @@ export function observeLoginSkills(session) {
 }
 
 export class RynthWebHost {
+  // The session's ObjectCreate handler already identifies visible portals.
+  get autoIdentifiesPortals() { return true; }
   constructor(sessionHandle, opts = {}) {
     if (!sessionHandle) throw new Error("RynthWebHost: sessionHandle required");
     this.entityMap = opts.entityMap || (typeof window !== "undefined" ? window.entityMap : null);

@@ -2,6 +2,7 @@
 // Retain bounded evidence, never dialogue, live GUIDs or permission to transfer.
 import { solve } from "./regression.js";
 import { roomToExplore } from "./player_encounters.js";
+import { portalAppraisals } from "./player_portals.js";
 import { tile, distance } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
 
@@ -58,6 +59,7 @@ function contexts(words,name) {
 
 export function discovery(c) {
   const m=c.memory;
+  const portalBook=c.portalBook=portalAppraisals(c);
   const db=m.discovery ??= {jobs:{},responses:{},patterns:{},sources:{},episodes:[],
     effects:{},skills:{},routes:{},updates:0,plans:0};
   const {jobs,responses}=db;
@@ -321,6 +323,7 @@ export function discovery(c) {
   const recentGlimpse=key=>glimpses[key] && c.now>=glimpses[key].at && c.now-glimpses[key].at<=1200000;
   function reset() {
     glimpses={};
+    portalBook.reset();
     picks.clear(); visits=new WeakMap(); recentKills.length=0; lastKill=lastDelivery=undefined;
     endSearch("interrupted");
     delete db.smaller;
@@ -562,20 +565,15 @@ export function discovery(c) {
     return m.portals[key] ? c.voyages?.profitable(key,p) : !m.places[key]?.failures;
   }
   function opening(p,key,request) {
-    if (context()!=="outside" || p.kind!=="portal" || !p.guid || !p.wcid || !p.objCellId ||
-        isEnvCellId(p.objCellId) || !(p.distance>=0 && p.distance<=144) ||
-        !eligibleOpening(key,p) ||
+    if (p.kind!=="portal" || !p.guid || !p.wcid || !p.objCellId || !(p.distance>=0 && p.distance<=144)) return false;
+    const a=portalBook.read(p,key,request,!request);
+    if (context()!=="outside" || isEnvCellId(p.objCellId) || !eligibleOpening(key,p) ||
         m.cooldown[key]>c.now || m.danger[tile(p)]>c.now) return false;
-    const a=host.TryGetObjectAppraisal?.(p.guid);
-    if (a && (!a.identifySuccess || a.guid!==p.guid)) {
+    if (a===false) {
       delete glimpses[key];
       return false;
     }
-    const props=a?.properties || {}, ints=props.ints || {};
-    const min=ints.MinLevel ?? ints[86] ?? host.TryGetObjectIntProperty?.(p.guid,86) ?? 0;
-    const max=ints.MaxLevel ?? ints[87] ?? host.TryGetObjectIntProperty?.(p.guid,87) ?? 0;
-    if (!Number.isInteger(min) || !Number.isInteger(max) || !(m.level>0) || min>m.level ||
-        max>0 && max<m.level || props.strings?.QuestRestriction || props.strings?.[37]) {
+    if (!portalBook.allows(key)) {
       delete glimpses[key];
       if (db.openings) delete db.openings[key];
       return false;
@@ -589,11 +587,11 @@ export function discovery(c) {
           glimpses[key]={...pos(p),at:c.now};
           trim(glimpses,8);
         }
-        if (p.distance<=72) request(p.guid,"entrance:"+p.guid,30000);
       }
       return false;
     }
     delete glimpses[key];
+    const min=Math.max(a.min ?? 0,a.use ?? 0), max=a.max ?? 0;
     const rows=db.openings ??= {}, old=rows[key];
     if (!old || c.now-old.at>=30000 || min!==old.min || max!==old.max) {
       rows[key]={...pos(p),min,max,at:c.now};
@@ -607,7 +605,8 @@ export function discovery(c) {
       if (inspect && m.cooldown.inspectEntrance>c.now) return;
       let best;
       for (const [key,p] of Object.entries(inspect ? glimpses : db.openings || {})) {
-        if ((inspect ? !recentGlimpse(key) : p.at>c.now || c.now-p.at>3600000) || !eligibleOpening(key,p) ||
+        if ((inspect ? !recentGlimpse(key) : p.at>c.now || c.now-p.at>3600000) ||
+            !eligibleOpening(key,p) || !portalBook.allows(key) ||
             m.cooldown[key]>c.now || m.danger[tile(p)]>c.now || p.min>m.level || p.max>0 && p.max<m.level) continue;
         const d=distance(p,ground);
         if (d>(inspect ? 72 : 50) && d<=radius-12 && (!best || d<best.distance))

@@ -126,6 +126,7 @@ export function installController(bot, options) {
   const suspend=reason=>{last=null;hold=reason;pay(0,0,null,0,true);c.encounters.reset();};
   h.onEvent(e=>{
     if (disposed) return;
+    if (e.kind===K.OBJECT_APPRAISED) c.portalBook.forget(e.u32);
     if (portalErrors.has(e.u32) && (e.kind===K.USE_FAILED ||
         e.kind===K.CHAT_RECEIVED && [0,7,9].includes(e.u32b))) {
       c.portalRefusal(e.u32,portalErrors.get(e.u32));
