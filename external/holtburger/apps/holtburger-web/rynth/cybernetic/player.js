@@ -23,7 +23,7 @@ import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
 import { origin, prioritize } from "./learning.js";
-import { advance, balance, engage, fraction, hostile, inspectItem, ordinaryDrop, partialStack, receipt, roomForDrops, stackPlan, trade, upgrade } from "./player_policy.js";
+import { advance, balance, engage, fraction, hostile, inspectItem, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, stackPlan, trade, upgrade } from "./player_policy.js";
 
 const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
 const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
@@ -56,6 +56,7 @@ export function drivePlayer(c) {
   const study=c.encounters=encounters(c);
   const visits=c.voyages=portalVisits(c);
   const book=spellbook(h,emit);
+  const inspectCarried=packInspector(h);
   let studyAfter=c.now+60000;
   const practice=c.practice=magicPractice(c,book,issue,request);
   const armor=armorTrial(c,issue);
@@ -390,7 +391,7 @@ export function drivePlayer(c) {
     for (const i of items) {
       if (![1,2,4,32,128,0x100,0x2000,0x8000,0x400000].includes(i.itemType) &&
           !(combining && partialStack(i)) && !(h.TryGetObjectDescFlags(i.guid)&0x18000)) continue;
-      const row=inspectItem(h,i);
+      const row=inspectCarried(i);
       if (row) {
         known.set(i.guid,row);
         if (row.role==="kit") kitUses+=row.charges;

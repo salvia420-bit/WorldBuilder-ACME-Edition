@@ -56,7 +56,34 @@ const wearFields=new Map([158,270,273,276].flatMap((base,i)=>
     [base+j,name+(i?String(i+1):"")])));
 
 export function inspectItem(h, item) {
-  const guid = item.guid, a = h.TryGetObjectAppraisal(guid);
+  return inspectSnapshot(h,item,h.TryGetObjectAppraisal(item.guid));
+}
+
+// A failed identification can replace the reply without advancing
+// GetLastIdTime. Compare the current wire text on every survey. Only
+// decoding is shared, never the inventory row or live property checks.
+export function packInspector(h) {
+  if (!h.has?.("GetObjectAppraisal") || typeof h.call!=="function")
+    return item=>inspectItem(h,item);
+  const decoded=new Map();
+  return item=>{
+    const guid=item.guid, raw=h.call("GetObjectAppraisal",guid);
+    const old=decoded.get(guid);
+    if (old && old.raw===raw) return inspectSnapshot(h,item,old.reply);
+    decoded.delete(guid);
+    if (typeof raw!=="string" || !raw) return;
+    let reply;
+    try { reply=JSON.parse(raw); } catch { return; }
+    if (reply?.identifySuccess && reply.guid===guid && raw.length<=2048) {
+      if (decoded.size>=160) decoded.delete(decoded.keys().next().value);
+      decoded.set(guid,{raw,reply});
+    }
+    return inspectSnapshot(h,item,reply);
+  };
+}
+
+function inspectSnapshot(h,item,a) {
+  const guid=item.guid;
   if (!a?.identifySuccess || a.guid !== guid) return;
   const props = a.properties || {};
   const prop = (id,name=wearFields.get(id)) => props.ints?.[name] ?? props.ints?.[id] ?? h.TryGetObjectIntProperty(guid,id);

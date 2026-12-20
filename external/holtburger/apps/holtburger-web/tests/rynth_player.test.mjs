@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { playerProfile } from "../rynth/cybernetic/profile.mjs";
-import { advance, engage, hostile, balance, trade, receipt, inspectItem, upgrade } from "../rynth/cybernetic/player_policy.js";
+import { advance, engage, hostile, balance, trade, receipt, inspectItem, packInspector, upgrade } from "../rynth/cybernetic/player_policy.js";
 import { drivePlayer } from "../rynth/cybernetic/player.js";
 import { playerGraph } from "../rynth/cybernetic/player_stairs.js";
 import { doorGraph } from "../rynth/cybernetic/doors.js";
@@ -165,6 +165,60 @@ test("small payouts can accumulate for the highest priority valid rank",()=>{
   assert.equal(choose().cost,50);
   stats.unspentXp=NaN;
   assert.equal(choose(),undefined);
+});
+
+test("pack inspection reuses only identical replies and rechecks live fields",t=>{
+  const item={guid:7,wcid:11,itemType:128,stackSize:2};
+  const reply={guid:7,identifySuccess:true,properties:{ints:{Structure:8},floats:{HealkitMod:1}}};
+  let raw=JSON.stringify(reply),reads=0,charges=6,protectedNow=false;
+  const h=new RynthWebHost({getObjectAppraisal:()=>{reads++;return raw;},
+    objectIntProperty:(_,id)=>id===92 ? charges : undefined,
+    objectBoolProperty:(_,id)=>id===91 && protectedNow,getLastIdTime:()=>100});
+  const read=packInspector(h),parse=t.mock.method(JSON,"parse");
+  const first=read(item);
+  assert.equal(first.charges,6);
+  assert.equal(first.role,"kit");
+  first.requirements.push([1,2,3]);
+  charges=3;
+  const next=read({...item,stackSize:1});
+  assert.equal(next.stackSize,1);
+  assert.equal(next.charges,3);
+  assert.deepEqual(next.requirements,[]);
+  protectedNow=true;
+  assert.equal(read(item).role,undefined);
+  protectedNow=false;
+  assert.equal(read({...item,bonded:1}).protectedItem,true);
+  assert.equal(reads,4);
+  assert.equal(parse.mock.callCount(),1);
+  raw=JSON.stringify({...reply,properties:{...reply.properties,ints:{Structure:1}}});
+  assert.equal(read(item).charges,1);
+  assert.equal(parse.mock.callCount(),2);
+  for (const bad of [JSON.stringify({...reply,identifySuccess:false}),null,"","{","null",
+                     JSON.stringify({...reply,guid:8})]) {
+    raw=JSON.stringify(reply);
+    assert.equal(read(item).role,"kit");
+    raw=bad;
+    assert.equal(read(item),undefined);
+  }
+});
+
+test("pack inspection bounds session state and still reads larger replies",t=>{
+  let payload="";
+  const h=new RynthWebHost({getObjectAppraisal:guid=>JSON.stringify({guid,identifySuccess:true,payload})});
+  const read=packInspector(h),parse=t.mock.method(JSON,"parse");
+  for (let guid=1;guid<=161;guid++) assert.equal(read({guid}).guid,guid);
+  read({guid:161});
+  assert.equal(parse.mock.callCount(),161);
+  read({guid:1});
+  assert.equal(parse.mock.callCount(),162);
+  packInspector(h)({guid:1});
+  assert.equal(parse.mock.callCount(),163);
+  payload="x".repeat(2048);
+  for (let i=0;i<2;i++) assert.equal(read({guid:1}).guid,1);
+  assert.equal(parse.mock.callCount(),165);
+  const legacy={TryGetObjectAppraisal:g=>({guid:g,identifySuccess:true}),
+    TryGetObjectIntProperty:()=>null,TryGetObjectDescFlags:()=>0};
+  assert.deepEqual(packInspector(legacy)({guid:1}),inspectItem(legacy,{guid:1}));
 });
 
 test("named appraisal restrictions on any of four slots prevent premature wear",()=>{
