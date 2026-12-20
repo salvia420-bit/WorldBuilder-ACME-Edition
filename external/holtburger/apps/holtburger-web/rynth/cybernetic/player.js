@@ -343,6 +343,17 @@ export function drivePlayer(c) {
       unknown.find(p=>combat.recentAttacker(h.TryGetObjectName(p.guid)));
     const focus=attacker || unknown.find(p=>p.guid===combat.locked);
     if (focus) request(focus.guid,idKey(focus),6000);
+    // A long exchange is a reason to question a borrowed level. Leave
+    // time for the reply before the ordinary timeout. Only the client
+    // can supply a measurement for this individual.
+    if (fight && !fight.rechecked && combat.locked===fight.guid && !m.pending &&
+        c.now-fight.start>=12000 && c.now-fight.start<35000) {
+      const p=live.find(p=>p.guid===fight.guid && p.wcid===fight.wcid && p.estimate && !p.level);
+      if (p && due(p.guid,idKey(p),30000)) {
+        fight.rechecked=true;
+        request(p.guid,idKey(p),30000);
+      }
+    }
     for (const p of live) if (p.kind==="portal" && p.distance<45 && needsQuest(m.places[objectKey(p)]?.outcome))
       social.portalHint(p.guid,objectKey(p));
     for (const row of unknown) request(row.guid,idKey(row));
@@ -799,7 +810,9 @@ export function drivePlayer(c) {
       visits.caution();
       model.caution();
       escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid};
-      emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,...(local && {local:true})});
+      const exchange=locked && study.exchange(locked);
+      emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,
+        ...(local && {local:true}),...(exchange && {exchange})});
       study.finish("retreats");
       practice.abort("retreat");
       c.finish("retreat");

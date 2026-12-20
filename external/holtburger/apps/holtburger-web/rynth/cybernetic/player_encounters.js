@@ -330,5 +330,17 @@ export function encounters(c) {
     const r=metrics(row);
     return r.paid>=3 && !r.deaths && !r.danger && !r.retreats && r.health<=40*r.bouts;
   }
-  return {begin,see,track,kill,award,finish,reset,event,score,harmlessTimeout,silentAttempts};
+  // Summarize only the interrupted exchange, before finish folds it into
+  // the longer history. No labels, actor identifiers or extra event stream.
+  function exchange(actor) {
+    const f=fight;
+    if (!f || !actor?.guid || actor.guid!==f.guid || actor.wcid!==f.wcid) return;
+    const v=f.v;
+    return {ms:c.now-f.at,mode:f.mode,measured:actor.level>0,
+      landed:v[index.landed],received:v[index.received],damage:v[index.damage],taken:v[index.taken],
+      defended:v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic],
+      failed:v[index.evaded]+v[index.missed]+v[index.resisted],
+      terrain:v[index.terrain],fizzles:v[index.fizzles]};
+  }
+  return {begin,see,track,kill,award,finish,reset,event,score,harmlessTimeout,silentAttempts,exchange};
 }

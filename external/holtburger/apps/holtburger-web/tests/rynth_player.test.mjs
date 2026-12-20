@@ -556,6 +556,68 @@ test("a stable WCID supplies an estimate across spawns and restarts, never a mea
   assert.deepEqual(f.ids,[4]);
 });
 
+test("a prolonged lock may check an estimate once without promoting it to a measurement",()=>{
+  for (const mode of ["confirmed","changed","silent","known","new threat","replaced","busy"]) {
+    const rows={3:{type:42,distance:9},4:{type:42,distance:14}};
+    const f=assessmentFixture(rows);
+    f.c.memory.types[42]={level:7,at:0};
+    if (mode==="known") rows[3].level=7;
+    f.combat.locked=3;
+    f.tick(1000);
+    f.tick(12999);
+    assert.deepEqual(f.ids,[],mode);
+    if (mode==="new threat") {
+      rows[12]={type:33,distance:3};
+      f.combat.attacker=12;
+    }
+    if (mode==="replaced") f.combat.locked=4;
+    if (mode==="busy") f.c.memory.pending={kind:"recall",sent:13000};
+    f.tick(13000);
+    if (mode==="busy") {
+      assert.deepEqual(f.ids,[]);
+      f.c.memory.pending=null;
+    }
+    if (mode==="new threat") {
+      assert.deepEqual(f.ids,[12]);
+      rows[12].level=7;
+    }
+    f.tick(13900);
+    const expected=mode==="known" || mode==="replaced"?[]:mode==="new threat"?[12,3]:[3];
+    assert.deepEqual(f.ids,expected,mode);
+    if (mode==="replaced" || mode==="known") continue;
+    assert.equal(f.c.measured(3),undefined);
+    if (mode==="confirmed") rows[3].level=7;
+    if (mode==="changed") rows[3].level=61;
+    f.tick(15000);
+    assert.equal(f.c.measured(3),rows[3].level);
+    assert.equal(f.retreated(),mode==="changed",mode);
+    if (mode==="changed") {
+      assert.equal(f.c.memory.types[42].variable,true);
+      continue;
+    }
+    f.tick(21000);
+    f.tick(33000);
+    assert.deepEqual(f.ids,expected,mode);
+    assert.equal(f.c.measured(4),undefined);
+  }
+});
+test("an extended encounter respects a recent appraisal request for the same type",()=>{
+  const rows={1:{type:35,distance:44}};
+  const f=assessmentFixture(rows);
+  f.c.memory.types[35]={level:7,at:0};
+  f.tick(1000);
+  assert.deepEqual(f.ids,[1]);
+  delete rows[1];
+  rows[2]={type:35,distance:5};
+  f.combat.locked=2;
+  f.tick(1500);
+  f.tick(20000);
+  f.tick(30999);
+  assert.deepEqual(f.ids,[1]);
+  f.tick(31000);
+  assert.deepEqual(f.ids,[1,2]);
+  assert.equal(f.c.measured(2),undefined);
+});
 test("identify attackers first, share cooldown across spawns, then stop when the level arrives",()=>{
   const rows={1:{type:8,distance:1},2:{type:17,distance:2},3:{type:17,distance:3}};
   const f=assessmentFixture(rows);
@@ -3921,6 +3983,40 @@ test("a nearby ineligible opponent cannot repeatedly cancel a healthy recovery w
   assert.equal(cancelled,1);
 });
 
+test("a late appraisal localizes a harmless timeout and reports just that lock's exchanges",()=>{
+  for (const mode of ["confirmed","unanswered","hurt"]) {
+    const row={type:712,distance:8},f=assessmentFixture({11:row}), {c,combat}=f,study=c.encounters;
+    c.memory.types[712]={level:12,at:0};
+    combat.mode=2;
+    const actor={wcid:712,guid:9,level:12};
+    const send=data=>study.event({kind:K.COMBAT_EVENT,text:JSON.stringify(data)});
+    for (let i=0;i<3;i++) {
+      c.now=i*4000;
+      study.begin();study.see({...actor,at:c.now},"other");study.track(actor);
+      send({type:"damageDealt",defenderName:"other",damage:5});
+      c.now+=2500;
+      study.kill(actor.guid,1);
+      study.award({wcid:712,gain:37});
+    }
+    combat.locked=combat.attacker=11;
+    f.tick(12000);
+    f.tick(24500);
+    assert.deepEqual(f.ids,[11]);
+    if (mode!=="unanswered") row.level=12;
+    f.tick(25500);
+    assert.equal(study.exchange(actor),undefined);
+    send({type:"evadedAttacker",attackerName:"11"});
+    send({type:"evadedAttacker",attackerName:"11"});
+    send({type:"evadedTarget",defenderName:"unmatched"});
+    if (mode==="hurt") send({type:"damageTaken",attackerName:"11",damage:2});
+    f.tick(48000);
+    const r=f.events.find(e=>e.type==="retreat");
+    assert.equal(!!r?.local,mode==="confirmed",mode);
+    assert.deepEqual(r.exchange,{ms:36000,mode:2,measured:mode!=="unanswered",landed:0,damage:0,
+      received:mode==="hurt"?1:0,taken:mode==="hurt"?2:0,defended:2,failed:0,terrain:0,fizzles:0});
+    assert.equal(study.exchange({...actor,guid:11}),undefined);
+  }
+});
 test("a harmless timeout after repeated paid wins parks the opponent and site without avoiding the type",()=>{
   for (const mode of ["local","few","different-mode","loss","regained","debit","prior-retreat","peer","reserve"]) {
     const actor={guid:11,wcid:647,itemType:16,flags:16,level:mode==="peer"?26:12,distance:8,health:1};
