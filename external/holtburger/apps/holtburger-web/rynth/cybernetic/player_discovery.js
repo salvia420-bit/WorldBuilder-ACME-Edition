@@ -1,6 +1,7 @@
 // Local empirical model. No imports from the atlas, quest catalog or other journals.
 // Retain bounded evidence, never dialogue, live GUIDs or permission to transfer.
 import { solve } from "./regression.js";
+import { roomToExplore } from "./player_encounters.js";
 import { tile, distance } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
 
@@ -221,12 +222,15 @@ export function discovery(c) {
     if (recentKills.length>12) recentKills.shift();
   }
   const freshKill=()=>!!lastKill && c.now-lastKill.at<12000;
-  function corpseSource(corpse) {
+  const nearbyFind=corpse=>!!lastKill && !lastKill.objective && c.now-lastKill.at<=4000 &&
+    corpseSource(corpse,1.5)===lastKill;
+  function corpseSource(corpse,reach) {
     if (!freshKill()) return;
     const victim=host.TryGetObjectInstanceIdProperty?.(corpse,18);
     const name=host.TryGetObjectName(corpse)?.toLowerCase();
     const position=host.TryGetObjectPosition(corpse);
     if (!position?.objCellId || !name || !victim && recentKills.length>=12) return;
+    if (reach && !(distance(host.snap.pose,position)<=reach)) return;
     // Multi-kill searches need one unique match. An unknown neighbour or
     // a second possible source keeps the ordinary search eligible.
     let matched;
@@ -570,19 +574,23 @@ export function discovery(c) {
       const run=db.smaller;
       if (!ready || unsafe || !canExplore(ground)) return;
       const prior=(!db.range || c.now-db.range.at>=2700000) && previousGround(ground,run);
-      const depth=prior ? clamp(Math.ceil((prior.distance-200)/180),1,3) :
+      const proven=run.high>0 && run.high<.7*m.level && roomToExplore(m.encounters,c.now,m.level);
+      const previous=prior ? clamp(Math.ceil((prior.distance-200)/180),1,3) :
         run.high>0 && run.high<.7*m.level && db.range && c.now-db.range.at<2700000 ?
         clamp(db.range.count-1,0,3) : 0;
+      // Health, paid encounters and actual contacts must all support
+      // a wider first leg. Every step and pull keeps its usual gates.
+      const depth=Math.max(previous,proven?1:0);
       const radius=300+180*depth, outbound=75000+30000*depth;
       const destination=prior || depth>0 && previousGround(ground,run,radius);
       db.outing={home:pos(ground),start:c.now,mean:run.total/run.kills,kills:0,total:0,better:0,peak:0,
         rate:run.total/Math.max(1,c.now-run.start),radius,outbound,duration:outbound+75000+20000*depth};
-      m.cooldown.outing=c.now+720000+120000*depth;
+      m.cooldown.outing=c.now+(proven?420000:720000)+120000*depth;
       if (destination) {
         db.outing.toward=destination.toward;
         m.cooldown.priorField=c.now+3600000;
       }
-      c.emit("outing-start",{kills:run.kills,mean:db.outing.mean,radius,
+      c.emit("outing-start",{kills:run.kills,mean:db.outing.mean,radius,...(proven && {lowCost:true}),
         ...(destination && {basis:prior?"frequency":"yield",distance:destination.distance,
           support:destination.support,local:destination.local})});
       delete db.smaller;
@@ -770,7 +778,7 @@ export function discovery(c) {
       lastDelivery=undefined;
     }
   }
-  return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,search,searched,pickup,observe,leads,targets,
+  return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,
     reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,canExplore,outing,offCourse,caution,loop,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

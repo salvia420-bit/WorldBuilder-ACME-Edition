@@ -3377,3 +3377,37 @@ test("a nearby vendor on another floor cannot earn a visit without a vendor resp
     assert.equal(f.memory.discovery.effects["outside:shop:903"],undefined);
   }
 });
+
+test("checking for a lesson near reserve is limited to a matching fresh kill within reach",()=>{
+  const loot={enabled:true,state:"SCAN"};
+  const f=scene({},[],freshMemory(923),loot);
+  const model=f.c.interactions.model, pose=f.h.snap.pose;
+  let victim=44,range=5;
+  Object.assign(f.h,{
+    TryGetPackRoom:()=>({freeItemSlots:8}),CanUseObject:()=>true,
+    TryGetKnownSpells:()=>[818],TryGetSpellRecord:id=>({id,components:[]}),
+    TryGetObjectPosition:()=>({...pose,x:pose.x+range}),
+    TryGetObjectName:()=>"Remains of a bird",TryGetObjectInstanceIdProperty:()=>victim
+  });
+  f.step(1000);
+  const observe=()=>model.kill({...pose,label:"bird",wcid:55,at:f.c.now,guid:victim},true);
+  observe();
+  assert.equal(loot.allowSearch(88,{}),false);
+  range=1;
+  victim=45;
+  assert.equal(loot.allowSearch(88,{}),false);
+  victim=44;
+  const first={};
+  assert.equal(loot.allowSearch(88,first),true);
+  assert.equal(loot.allowSearch(88,first),true);
+  f.c.now+=4100;
+  assert.equal(loot.allowSearch(88,first),false);
+  victim=46;
+  observe();
+  assert.equal(loot.allowSearch(90,{}),false);
+  f.c.now+=90000;
+  victim=47;
+  observe();
+  assert.equal(loot.allowSearch(97,{}),true);
+  assert.equal(f.events.filter(e=>e.type==="lesson-search").length,2);
+});

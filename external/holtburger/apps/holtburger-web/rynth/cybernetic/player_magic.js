@@ -1,4 +1,5 @@
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
+import { inqSkillForSchool } from "../../scene3d/spell_range.js";
 import { meets } from "./armor.js";
 
 const PEACE=1, MAGIC=8;
@@ -107,6 +108,48 @@ function space(items,known,room) {
         a?.wcid===i.wcid && a.flags!=null && !a.protectedItem && [1,2,4].includes(i.itemType) &&
         a.validLocations && !a.role) return {spare:pin(i),pack:pack.guid};
   }
+}
+
+// A shortage opens a bounded opportunity for ordinary XP investment.
+// The standard client associates a spell school with a sheet skill.
+// Only recent, personally attempted spells can support a request, and
+// only trained skills can receive XP. This path cannot train a skill.
+export function practiceNeeds(db,book,stats,now) {
+  const weights={}, samples=new Map();
+  let costly=0, debt=0;
+  for (const [id,r] of Object.entries(db.spells)) {
+    if (now<r.at || now-r.at>3600000) continue;
+    const s=book.entries.get(+id);
+    if (!s) continue;
+    const skill=inqSkillForSchool(s.school), row=stats.skills?.[skill];
+    if (skill && row?.training>=2) {
+      const a=samples.get(skill) || {miss:0,success:0,latest:0};
+      a.miss+=r.fizzles || 0; a.success+=r.success;
+      if (r.fizzles) {
+        r.lastFizzle ??=r.at;
+        a.latest=Math.max(a.latest,r.lastFizzle);
+      }
+      samples.set(skill,a);
+    }
+    if (r.success && s.listed>0 && stats.vitals?.[5]?.max>0) {
+      const use=r.paidSamples>0?r.paidMana/r.paidSamples:s.listed;
+      if (use>.5*stats.vitals[5].max) {costly+=r.success; debt=Math.max(debt,use);}
+    }
+  }
+  const goals=db.goals ??= {};
+  for (const [skill,a] of samples) {
+    if (!a.miss || a.miss+a.success<2 || now-a.latest>3600000) continue;
+    const row=stats.skills[skill], key="skills:"+skill;
+    // Observe again after a few ranks. Old misses cannot fund an
+    // unlimited number of raises, including across a restart.
+    if (!goals[key] || goals[key].at<a.latest) {
+      const pressure=a.miss/(a.miss+a.success);
+      goals[key]={at:a.latest,until:row.ranks+Math.ceil(pressure*10),priority:1+pressure};
+    }
+    if (row.ranks<goals[key].until) weights[key]=goals[key].priority;
+  }
+  if (costly>=2 && stats.vitals[5].max<debt*2) weights["vitals:5"]=1;
+  return weights;
 }
 
 export function magicPractice(c,book,issue,request) {
@@ -340,12 +383,16 @@ export function magicPractice(c,book,issue,request) {
       r.success++; implement.success++;
       r.forms[p.form]=(r.forms[p.form] || 0)+1;
       r.next=c.now+60000;
-      if (p.debit>0) {implement.listed+=p.listed; implement.spent+=p.debit;}
+      if (p.debit>0) {
+        implement.listed+=p.listed; implement.spent+=p.debit;
+        r.paidMana=(r.paidMana || 0)+p.debit;
+        r.paidSamples=(r.paidSamples || 0)+1;
+      }
       db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000};
     } else {
       implement.failures++;
       r.next=c.now+Math.min(1800000,90000*2**Math.min(5,r.attempts-r.success-1));
-      if (p.code===0x0402) r.fizzles=(r.fizzles || 0)+1;
+      if (p.code===0x0402) {r.fizzles=(r.fizzles || 0)+1; r.lastFizzle=c.now;}
       if (p.code===0x0400) db.next=c.now+600000;
       if (p.refused && p.form && ![0x400,0x401,0x402,0x1d].includes(p.code))
         r.blocked[p.form]=c.now+300000;
@@ -357,5 +404,5 @@ export function magicPractice(c,book,issue,request) {
     cap(db.spells,96); cap(db.tools,16); cap(db.effects,128);
     abort(ok?"confirmed":p.refused?"refused":"unconfirmed");
   }
-  return {plan,step,busy,event,receipt,result,abort};
+  return {plan,step,busy,event,receipt,result,abort,needs:()=>practiceNeeds(db,book,c.stats,c.now)};
 }

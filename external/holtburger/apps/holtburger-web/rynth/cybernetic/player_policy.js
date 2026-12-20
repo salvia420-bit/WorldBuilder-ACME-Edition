@@ -23,17 +23,22 @@ export function engage(p, {hp, stamina, level, crowd, retreat, escaping, ready, 
     stamina >= (probing ? .55 : .75) && p.distance <= 7);
 }
 
-export function advance(stats, weaponSkill, blocked) {
+export function advance(stats, weaponSkill, blocked, demand={}) {
   const choices = [];
-  for (const [group, ids] of [["vitals",[1,3]],["attributes",[2,1,4,3]],
-                             ["skills",[weaponSkill,6,7,21]]]) {
+  const learned=Object.keys(demand).filter(k=>/^skills:\d+$/.test(k) && demand[k]>0)
+    .map(k=>Number(k.slice(7)));
+  const pools=demand["vitals:5"]>0?[1,3,5]:[1,3];
+  for (const [group, ids] of [["vitals",pools],["attributes",[2,1,4,3]],
+                             ["skills",[weaponSkill,6,7,21,...learned]]]) {
     for (const id of new Set(ids)) {
       const row = stats[group]?.[id], key = group+":"+id;
       if (!row || (group === "skills" && !(row.training >= 2)) || !Number.isInteger(row.ranks) ||
           !(Number.isSafeInteger(row.nextCost) && row.nextCost > 0) ||
           blocked(key)) continue;
-      const weight = group === "vitals" && id === 1 ? 3 : group === "skills" && id === weaponSkill ? 2 : 1;
-      choices.push({group,id,key,before:row.ranks,cost:row.nextCost,score:row.nextCost/weight});
+      const weight = group === "vitals" && id === 1 ? 3 : group === "skills" && id === weaponSkill ? 2 :
+        Math.max(1,Math.min(2,demand[key] || 1));
+      choices.push({group,id,key,before:row.ranks,cost:row.nextCost,score:row.nextCost/weight,
+        ...(demand[key]>0 && {basis:"practice"})});
     }
   }
   // Compare before checking the balance. Filtering first spends every

@@ -20,28 +20,73 @@ const fields=["bouts","wins","retreats","deaths","lost","ms","paid","xp","paidMs
   "physical","terrain","fizzles","critical","criticalAgainst","pressure","pressureN"];
 const index=Object.fromEntries(fields.map((key,i)=>[key,i]));
 const blank=()=>Array(fields.length).fill(0);
+const ratio=(n,d)=>d>0?n/d:null;
+// A recently encountered opponent can switch delivery even while our
+// mode stays the same. Allocate eight counters only for a channel actually
+// reported. Old saves have no split. Never infer one from their totals.
+const outcomes={hit:0,evade:1,resist:2,miss:3};
+const emptySource=()=>[0,0,0,0,0,0,0,0];
+function observeSource(fight,a,hp) {
+  const v=(fight.sources ??= {})[a.mode] ??= emptySource();
+  v[outcomes[a.outcome]]++;
+  if (a.outcome!=="hit") return;
+  v[4]+=a.damage;
+  if (a.critical) v[5]++;
+  if (hp>0) {v[6]+=thousandths(a.damage,hp); v[7]++;}
+}
+function sourceMetrics([hits,evades,resists,misses,damage,critical,pressure,samples]) {
+  const seen=hits+evades+resists+misses;
+  return {seen,hits,evades,resists,misses,damage,critical,samples,
+    avoidance:ratio(evades+resists+misses,seen),damagePerAttack:ratio(damage,seen),
+    meanPressure:ratio(pressure,1000*samples)};
+}
+// When rounding a decayed count down, reduce its associated sum in
+// proportion. Otherwise one old hit can leave damage behind after its
+// sample has vanished, inflating the next measurement.
+function age(v,pairs) {
+  const old=v.slice();
+  for (let i=0;i<v.length;i++) v[i]=Math.floor(old[i]/2);
+  for (const [sum,n] of pairs) v[sum]=old[n]>0 ? Math.round(old[sum]*v[n]/old[n]) : 0;
+}
+const sourcePairs=[[4,0],[6,7]];
+const rowPairs=[[index.xp,index.paid],[index.paidMs,index.paid],
+  [index.damage,index.landed],[index.taken,index.received],[index.pressure,index.pressureN]];
 const keyOf=(wcid,mode)=>wcid+"/"+mode;
 const valid=(row,now,level,opponent)=>row && now>=row.at && now-row.at<STALE &&
   Math.abs(level-row.level)<=Math.max(1,row.level*.2) &&
   (!opponent || !row.enemy || opponent===row.enemy);
-function update(table,key,now,level,enemy,values) {
+function update(table,key,now,level,enemy,fight) {
   let row=table[key];
   if (!valid(row,now,level,enemy)) row={level,enemy:enemy || 0,v:blank()};
   else if (!row.enemy && enemy) row.enemy=enemy;
-  const v=row.v, aged=v[index.bouts]>=32;
-  for (let i=0;i<v.length;i++) v[i]=(aged ? Math.round(v[i]/2) : v[i])+values[i];
+  const v=row.v;
+  if (v[index.bouts]>=32) {
+    age(v,rowPairs);
+    for (const mode in row.sources) age(row.sources[mode],sourcePairs);
+  }
+  for (let i=0;i<v.length;i++) v[i]+=fight.v[i];
+  for (const mode in fight.sources) {
+    const a=(row.sources ??= {})[mode] ??= emptySource(), b=fight.sources[mode];
+    for (let i=0;i<a.length;i++) a[i]+=b[i];
+  }
   row.at=now;
   return table[key]=row;
 }
 export function metrics(row) {
   if (!row?.v) return;
   const result=Object.fromEntries(fields.map((k,i)=>[k,row.v[i]]));
-  const ratio=(n,d)=>d>0?n/d:null;
   const {landed,evaded,resisted,missed,received,dodged,missesAgainst,blockedMagic,paidMs,xp}=result;
-  result.contact=ratio(landed,landed+evaded+resisted+missed);
+  const resolved=landed+evaded+resisted+missed;
+  result.contact=ratio(landed,resolved);
+  result.effectiveContact=ratio(landed,resolved+result.terrain+result.fizzles);
   result.avoidance=ratio(dodged+missesAgainst+blockedMagic,received+dodged+missesAgainst+blockedMagic);
   result.xpPerSecond=ratio(xp*1000,paidMs);
   result.meanPressure=ratio(result.pressure,result.pressureN*1000);
+  result.incoming={};
+  for (const mode in row.sources) {
+    const source=sourceMetrics(row.sources[mode]);
+    if (source.seen) result.incoming[mode]=source;
+  }
   return result;
 }
 
@@ -56,17 +101,40 @@ export function advantage(row,base) {
   const price=v=>(v[index.health]*3+v[index.stamina]*.25+v[index.mana]*.25+
     v[index.danger]*1000)/(1000*v[index.bouts]);
   const risk=limit((price(b)-price(r))*10,8);
-  const hits=r[index.landed], tries=hits+r[index.evaded]+r[index.resisted]+r[index.missed];
+  const hits=r[index.landed], tries=hits+r[index.evaded]+r[index.resisted]+r[index.missed]+
+    r[index.terrain]+r[index.fizzles];
   const defence=r[index.dodged]+r[index.blockedMagic]+r[index.missesAgainst];
   const incoming=defence+r[index.received];
   const contact=tries>=4 ? (hits/tries-.5)*4 : 0;
-  const avoid=incoming>=4 ? (defence/incoming-.5)*5 : 0;
+  let avoid=incoming>=4 ? (defence/incoming-.5)*5 : 0;
+  // Frequent harmless attacks can mask a different kind of attack that
+  // repeatedly costs a large share of current health. Discount that
+  // apparent advantage without giving an unobserved channel any credit.
+  if (avoid>0) for (const mode in row.sources) {
+    const [hit,evade,resist,miss,,,pressure,samples]=row.sources[mode];
+    if (samples<2) continue;
+    const share=pressure/(1000*(hit+evade+resist+miss+2));
+    avoid=Math.min(avoid,Math.max(0,2.5-15*share));
+  }
   let rate=0;
   if (k>=2 && b[index.paid]>=4 && r[index.paidMs]>0 && b[index.xp]>0) {
     rate=limit(7*Math.log2(r[index.xp]*b[index.paidMs]/(r[index.paidMs]*b[index.xp])),11);
   }
   const score=(rate+contact+avoid+risk-24*losses)*n/(n+4);
   return limit(k>=2?score:Math.min(0,score),16);
+}
+
+// A long run of low-cost wins can justify more exploration. Lack of
+// incoming records does not mean perfect defence. Require real outgoing
+// contact and either explicit avoidance or sustained low health costs.
+export function roomToExplore(db,now,level) {
+  const row=db?.baselines?.[db.mode];
+  if (!valid(row,now,level) || now-row.at>90000) return false;
+  const r=metrics(row);
+  return r.paid>=12 && r.wins>=.9*r.bouts && !r.deaths && !r.retreats && !r.danger &&
+    r.health<=40*r.bouts && r.landed>=6 && r.effectiveContact>=.75 &&
+    (r.dodged+r.missesAgainst+r.blockedMagic>=5 && r.avoidance>=.7 ||
+      r.paid>=20 && r.health<=15*r.bouts);
 }
 
 // One update per ordinary client event, without a DB insert, journal scan
@@ -153,6 +221,7 @@ export function encounters(c) {
     }
     if (!matched || actor.guid!==fight.guid || actor.wcid!==fight.wcid) return;
     if (a.dir==="in") {
+      observeSource(fight,a,prior);
       v[index[a.mode]]++;
       if (a.outcome==="hit") {
         v[index.received]++; v[index.taken]+=a.damage;
@@ -192,8 +261,8 @@ export function encounters(c) {
         if (!oldest || db.profiles[id].at<db.profiles[oldest].at) oldest=id;
       delete db.profiles[oldest];
     }
-    const row=update(db.profiles,key,c.now,f.level,f.enemy,v);
-    const base=update(db.baselines,f.mode,c.now,f.level,0,v);
+    const row=update(db.profiles,key,c.now,f.level,f.enemy,f);
+    const base=update(db.baselines,f.mode,c.now,f.level,0,f);
     db.bouts++;
     if (result==="wins") lastWin={row,base,at:c.now,wcid:f.wcid,ms:v[index.ms]};
   }

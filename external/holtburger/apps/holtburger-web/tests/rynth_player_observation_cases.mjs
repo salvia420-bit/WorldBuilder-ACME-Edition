@@ -499,3 +499,149 @@ test("spell receipts require the exact selected item in an authorized system cha
   f.settle();
   f.restore();
 });
+
+import { practiceNeeds } from "../rynth/cybernetic/player_magic.js";
+import { advance } from "../rynth/cybernetic/player_policy.js";
+import { inqSkillForSchool } from "../scene3d/spell_range.js";
+
+test("repeated casting trouble offers limited XP on an observed trained skill without training new ones",()=>{
+  const id=547134, school=4, skill=inqSkillForSchool(school), k="skills:"+skill;
+  const book={entries:new Map([[id,{school,listed:16}]])};
+  const row={ranks:6,training:1,nextCost:60};
+  const stats={vitals:{5:{max:20,nextCost:80,ranks:2}},skills:{[skill]:row},unspentXp:90};
+  const record={at:12000,attempts:4,success:2,fizzles:2,paidMana:32,paidSamples:2};
+  const db={spells:{[id]:record}};
+  const ask=()=>practiceNeeds(db,book,stats,15000);
+  const best=()=>advance(stats,null,()=>false,ask());
+  assert.equal(ask()[k],undefined);
+  assert.equal(best().key,"vitals:5");
+  row.training=2;
+  assert.equal(best().key,k);
+  assert.equal(best().basis,"practice");
+  row.ranks+=5;
+  record.at+=500; record.success++;
+  assert.equal(ask()[k],undefined);
+  stats.vitals[5].max=32;
+  assert.equal(best(),undefined);
+  record.lastFizzle=14000;
+  assert.equal(best().key,k);
+  assert.deepEqual(practiceNeeds(db,book,stats,3615000),{});
+  book.entries.clear();
+  assert.deepEqual(ask(),{});
+});
+
+import { roomToExplore } from "../rynth/cybernetic/player_encounters.js";
+test("extending a search needs recent paid and successful contacts with little damage",()=>{
+  const {c,db,study,enter,pay}=arena();
+  for (let i=0;i<12;i++) {
+    const actor=enter();
+    study.event(action({type:"evadedAttacker",attackerName:"Actor"}));
+    study.event(action({type:"damageDealt",defenderName:"Actor",damage:9}));
+    assert.equal(roomToExplore(db,c.now,10),false);
+    pay(actor);
+  }
+  assert.equal(roomToExplore(db,c.now,10),true);
+  assert.equal(roomToExplore(db,c.now,20),false);
+  assert.equal(roomToExplore(db,c.now+90100,10),false);
+  enter();
+  study.finish("retreats");
+  assert.equal(roomToExplore(db,c.now,10),false);
+});
+
+test("a single matchup separates avoided, resisted and landed attacks by delivery",()=>{
+  const {db,study,enter,pay,combat}=arena();
+  combat.mode=8;
+  const actor=enter(15);
+  study.event(action({type:"evadedAttacker",attackerName:"Actor"}));
+  study.event(action({type:"evadedAttacker",attackerName:"Actor"}));
+  study.event(line("You resist Actor's spell!"));
+  study.event(line("Critical hit! Actor blasts you for 12 points with X."));
+  study.event(line("You blast Actor for 7 points with Y."));
+  study.event(line("Your spell hit the ground."));
+  study.event({kind:K.USE_FAILED,u32:0x402});
+  pay(actor);
+  const r=metrics(db.profiles["15/8"]);
+  assert.equal(r.contact,1);
+  assert.equal(r.effectiveContact,1/3);
+  assert.equal(r.incoming.missile.avoidance,1);
+  assert.equal(r.incoming.missile.meanPressure,null);
+  assert.equal(r.incoming.magic.avoidance,.5);
+  assert.equal(r.incoming.magic.resists,1);
+  assert.equal(r.incoming.magic.critical,1);
+  assert.equal(r.incoming.magic.damagePerAttack,6);
+  assert.equal(r.incoming.magic.meanPressure,.3);
+  assert.equal(r.incoming.melee,undefined);
+  assert.deepEqual(metrics(db.baselines[8]).incoming,r.incoming);
+  const legacy={...db.profiles["15/8"],sources:undefined};
+  assert.deepEqual(metrics(legacy).incoming,{});
+  assert.equal(metrics(legacy).avoidance,.75);
+});
+
+test("aging clears costs of an expired hit before the next pressure sample",()=>{
+  const {db,study,enter,pay}=arena();
+  const actor=enter();
+  study.event(line("Actor blasts you for 20 points with X."));
+  pay(actor);
+  for(let k=1;k<32;k++) pay(enter());
+  enter();
+  study.event(line("Actor blasts you for 4 points with X."));
+  pay(actor);
+  const r=metrics(db.profiles["781/2"]);
+  assert.equal(r.meanPressure,.1);
+  assert.equal(r.taken,4);
+  assert.equal(r.incoming.magic.meanPressure,.1);
+  assert.equal(r.incoming.magic.damagePerAttack,4);
+  assert.equal(r.incoming.magic.samples,1);
+  assert.equal(r.xpPerSecond,150);
+  assert.equal(db.streams["in.magic"].damage,24);
+});
+
+
+test("numerous evades cannot hide a second channel with repeated heavy hits",()=>{
+  const {db,study,enter,pay}=arena();
+  let actor;
+  for (let i=0;i<6;i++) {
+    actor=enter();
+    for (let j=0;j<8;j++) study.event(action({type:"evadedAttacker",attackerName:"Actor"}));
+    study.event(line("Actor blasts you for 16 points with X."));
+    pay(actor);
+  }
+  const row=db.profiles["781/2"];
+  assert.ok(metrics(row).avoidance>.8);
+  const guarded=study.score(actor);
+  delete row.sources;
+  assert.ok(study.score(actor)>guarded);
+});
+
+
+import { lessonDrop, lessonRoom } from "../rynth/cybernetic/player_book.js";
+test("learning from a drop needs room, a new appraised lesson and no unfinished one",()=>{
+  const known=new Map(), items=[], ids=[400];
+  let response;
+  const h={TryGetKnownSpells:()=>ids,TryGetObjectWcid:()=>700,TryGetObjectIntProperty:(_,i)=>i===1?0x2000:undefined,
+    TryGetObjectAppraisal:()=>response,TryGetObjectDescFlags:()=>1,CanUseObject:()=>false,UseObject:()=>assert.fail(),
+    TryGetSpellRecord:()=>assert.fail()};
+  const verdict=(free=8,blocked=false)=>lessonDrop(h,3,items,known,{},free,()=>blocked);
+  assert.equal(verdict(7),"skip");
+  assert.equal(verdict(),"pending");
+  const did={Spell:400};
+  response={identifySuccess:true,guid:3,properties:{dids:did}};
+  assert.equal(verdict(),"skip");
+  did.Spell=411;
+  assert.equal(verdict(),"pickup");
+  assert.equal(verdict(8,true),"skip");
+  response.properties.bools={Retained:true};
+  assert.equal(verdict(),"skip");
+  delete response.properties.bools;
+  const item={guid:2,wcid:63,itemType:0x2000};
+  items.push(item);
+  assert.equal(lessonRoom(h,items,known,8),false);
+  known.set(2,{...item,lesson:532});
+  assert.equal(verdict(),"skip");
+  ids.push(532);
+  assert.equal(verdict(),"pickup");
+  ids.push(411);
+  assert.equal(verdict(),"skip");
+  h.has=()=>false;
+  assert.equal(lessonRoom(h,items,known,8),false);
+});

@@ -10,6 +10,8 @@ The player counts structured physical hits and evades once. Combat and magic mes
 
 The campaign's `encounters` object retains lifetime streams by direction and delivery, health, stamina and mana changes, plus up to 64 recent opponent and combat mode pairs. Pressure uses thousandths of the available health just before damage, with a matching previous vitality reading preferred when packets arrive out of order. The sheet can lag between updates. `metrics(row)` in `player_encounters.js` decodes a recent record. These rows reduce the weight of older observations after 32 encounters. They expire for decisions after an hour of play, significant level change or a contradictory measured enemy level. Only isolated wins with matching XP contribute to XP per second. Retreats, defeats, elapsed time, resource costs, hit rate and defences influence the comparison. Unmeasured ratios remain unknown.
 
+For each opponent and player mode, `metrics(row).incoming` separates the attacks actually seen by delivery, with hit, evade, miss and resist counts, damage, critical hits and mean pressure. Earlier totals are kept separate when this split was unavailable. `contact` covers attacks with a reported target outcome. `effectiveContact` also accounts for confirmed impacts on scenery and fizzles during a lock. The player discounts high overall avoidance when a different delivery repeatedly takes a large share of current health.
+
 Only an eligible first target or eligible walk can get a preference. Existing threats, safety checks, objectives and current locks have priority. The player keeps no raw combat event log in this accumulator. The separate operator journal and its checkpoints still grow with play. The spellbook view asks for the ordinary client details of entries on the live character only. It reports a small sample for inspection. Labels have no role in choices.
 
 ## Exploring available spells
@@ -20,7 +22,13 @@ One sequence owns equipment changes and the cast. It verifies pack room, can mov
 
 In clear conditions the player can briefly rest before a promising trial. An interruption, ten seconds without recovery or 24 seconds overall ends the wait. It rechecks the entire choice afterward. A writable object in the pack is only a candidate for study when an appraisal identifies the spell, the client's use check passes and the character has yet to learn it. Requested and protected items stay out of this path. Only the new live spellbook entry confirms learning.
 
+The player can pick up one unfamiliar lesson from an eligible personal kill. It checks the appraisal, spell ID, requirements, reservations and carried lessons, and looks up no spell details before learning it. With exactly eight free slots and a nonempty book it can check a newly identified personal kill within immediate reach once every 90 seconds. One qualifying lesson can use a slot, leaving at least seven. A refused lesson still in the pack blocks further optional lesson pickups. Reading requires another check in the player's inventory.
+
 The isolated launcher's read-only client files include the standard UI targeting helper at `ui/ac_spell_target_type.js`. The example sandbox definition is in `tools/rynth-player/runtime/player_runtime.py` in the repository. Site-specific credentials, supervision scripts, backups and journals remain local.
+
+Repeated fizzles let the trained skill associated with that school on the client compete for a few ordinary XP ranks. The same failure cannot fund another round after that allowance is used. Costly successful casts also let mana compete when the pool cannot cover two typical uses. Each purchase needs its current sheet cost and a confirmed rank change. Neither rule trains an untrained skill.
+
+A sustained run of low-level fights with recent paid wins, real hits and little health loss can justify an earlier, wider scouting trip. A failure, retreat, death or large hit reduces that opportunity. Missing enemy attack reports cannot raise the observed avoidance rate.
 
 ## Selecting a world
 

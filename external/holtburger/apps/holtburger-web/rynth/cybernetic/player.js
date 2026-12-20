@@ -15,7 +15,7 @@ import { doorWalls } from "./doors.js";
 import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
-import { learned, lessonFromPack, spellbook } from "./player_book.js";
+import { learned, lessonDrop, lessonFromPack, lessonRoom, spellbook } from "./player_book.js";
 import { magicPractice } from "./player_magic.js";
 import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
@@ -473,13 +473,24 @@ export function drivePlayer(c) {
     };
     const releaseWait=()=>{checkLootUntil=settleLootUntil=0;};
     const passed=new WeakSet();
+    let sample;
     loot.allowSearch=(g,e)=>{
       if (searchPolicy && !searchPolicy.call(loot,g,e)) return false;
-      // The loop only asks about ordinary personal kills. At the reserve,
-      // avoid a round trip when every item would fail the pickup filter.
+      // Once in a while inspect an immediate personal kill for a new
+      // lesson even near the reserve. Never travel to make a sample.
       if (reserveOnly && c.now>=expectedUntil && !social.lootTask()) {
-        if (!passed.has(e)) { passed.add(e); emit("search-reserve"); }
-        return false;
+        if (sample!==e || sample==null) {
+          if (blocked("lessonSearch") || !book.entries.size || hp()<.95 || stam()<.7 ||
+              !model.nearbyFind(g) || !lessonRoom(h,items,known,c.pack().free)) {
+            if (!passed.has(e)) { passed.add(e); emit("search-reserve"); }
+            return false;
+          }
+          if (!model.search(g,e,skipLimit,releaseWait)) return false;
+          sample=e;
+          m.cooldown.lessonSearch=c.now+90000;
+          emit("lesson-search");
+        }
+        return model.nearbyFind(g);
       }
       // A corpse can come back into view after a sampling decision.
       // Leave an older ordinary visit for when the walk passes close by.
@@ -505,6 +516,8 @@ export function drivePlayer(c) {
       if (!ready() || escape || m.pending || !(room>3)) return "skip";
       const wanted=social.wantsLoot(guid);
       if (wanted!=null) return wanted?"pickup":"skip";
+      if (h.TryGetObjectIntProperty(guid,1)===0x2000)
+        return lessonDrop(h,guid,h.TryGetPlayerInventory(),known,c.stats,room,blocked);
       return ordinaryDrop(h,guid,items,known,c.stats,room);
     };
     // Let the loot loop request an appraisal and apply its normal timeout.
@@ -1234,8 +1247,8 @@ export function drivePlayer(c) {
       const equip=!m.armorTrial && upgrade(items,known,c.stats,blocked);
       if (equip && !combat.underAttack()) return issue({kind:"equip",key:"equip:"+equip.guid,
         wcid:known.get(equip.guid).wcid,...equip},()=>h.SetWielded(equip.guid,equip.mask));
-      const weapon=items.find(i=>i.equipMask & 0x100000);
-      const raise=advance(c.stats,known.get(weapon?.guid)?.skill || weapon?.weaponSkill,blocked);
+      const weapon=items.find(i=>i.equipMask & (0x100000|0x400000|0x2000000));
+      const raise=advance(c.stats,known.get(weapon?.guid)?.skill || weapon?.weaponSkill,blocked,practice.needs());
       if (raise) {
         // Catch up after a windfall in small batches. Every step still
         // requires a changed rank and a fresh cost on the character sheet.

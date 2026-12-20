@@ -1,5 +1,34 @@
 import { inqTargetType } from "../../ui/ac_spell_target_type.js";
 import { meets } from "./armor.js";
+import { inspectItem } from "./player_policy.js";
+
+// One unfamiliar, appraised lesson at a time. The game can require an
+// item to be carried before its use check can succeed. An unopened
+// lesson still occupying a slot rules out further optional pickups.
+export function lessonRoom(h,items,known,free) {
+  if (!(free>=8) || !h.TryGetKnownSpells || h.has?.("GetKnownSpells")===false ||
+      !h.CanUseObject || !h.UseObject) return false;
+  const ids=h.TryGetKnownSpells();
+  if (!Array.isArray(ids)) return false;
+  for (const i of items) if (i.itemType===0x2000) {
+    const a=known.get(i.guid);
+    if (!a || a.wcid!==i.wcid || a.lesson && !ids.includes(a.lesson)) return false;
+  }
+  return true;
+}
+
+export function lessonDrop(h,guid,items,known,stats,free,blocked) {
+  if (!lessonRoom(h,items,known,free)) return "skip";
+  const wcid=h.TryGetObjectWcid(guid);
+  if (!wcid || h.TryGetObjectIntProperty(guid,1)!==0x2000 ||
+      items.some(i=>i.wcid===wcid)) return "skip";
+  const row=inspectItem(h,{guid,wcid,itemType:0x2000,equipMask:0});
+  if (!row) return "pending";
+  if (!row.lesson || row.protectedItem || row.flags==null || !meets(row.requirements,stats) ||
+      blocked("study:"+row.lesson)) return "skip";
+  const ids=h.TryGetKnownSpells();
+  return Array.isArray(ids) && !ids.includes(row.lesson) ? "pickup":"skip";
+}
 
 // A written item alone says nothing about what using it would do. Require
 // the appraised spell field and exclude protected or requested objects.
