@@ -17,18 +17,36 @@ const portalErrors=new Map([
   [0x058f,"character-restricted"],[0x0590,"character-restricted"],[0x0591,"vitae-restricted"]
 ]);
 
-// Link one isolated kill to a single sheet increment in either packet order.
-// Ambiguous or late rewards still count as XP, never as measured encounters.
+// Link one isolated kill to one sheet increment in either packet order.
+// Never combine increments. When there are two, a separate balance on
+// the same sheet can sometimes distinguish the one matching the kill.
 export function awards(commit) {
-  let kill, xp;
-  return (now, count, target, gain, reset=false) => {
+  let kill, xp, balance, level;
+  return (now, count, target, gain, reset=false, sheet, foe) => {
+    if (reset || now<kill?.at || now<xp?.at || count<0 || count>1 || count===1 && !target?.wcid) {
+      kill=xp=balance=level=undefined;
+      return;
+    }
     if (kill && now-kill.at>2500) kill=null;
     if (xp && now-xp.at>2500) xp=null;
-    if (reset || count>1 || count && kill || gain && xp) { kill=xp=null; return; }
+    const next=sheet?.unspentXp;
+    const moved=level>0 && level===sheet?.level && Number.isSafeInteger(balance) &&
+      balance>=0 && Number.isSafeInteger(next) && next>=0 ? next-balance : undefined;
+    balance=next;
+    level=sheet?.level;
+    // A partly spendable gain during this exact lock, then a single
+    // kill and a fully spendable gain together. Losing the lock or any
+    // intervening balance change removes that independent evidence.
+    if (xp?.foe && (xp.foe!==foe || !gain && moved!==0)) delete xp.foe;
+    const distinct=xp?.foe>0 && count===1 && gain>0 && moved===gain && now>xp.at;
+    if (count && kill || gain && xp && !distinct) { kill=xp=null; return; }
     if (count===1 && target?.wcid) kill={...target,at:now};
-    if (gain>0) xp={gain,at:now};
+    if (gain>0) {
+      xp={gain,at:now};
+      if (!count && Number.isSafeInteger(foe) && foe>0 && moved>0 && moved<gain) xp.foe=foe;
+    }
     if (kill && xp) {
-      commit({...kill,gain:xp.gain,at:now});
+      commit({...kill,gain:xp.gain,at:now,...(distinct && {balanceMatch:true})});
       kill=xp=null;
     }
   };
@@ -90,6 +108,7 @@ export function installController(bot, options) {
   drivePlayer(c);
   const recordSheet=sheetObserver(h,emit);
   const pay=awards(e=>{emit("combat-yield",e); c.award(e);});
+  let reliable=false;
   const suspend=reason=>{last=null;hold=reason;pay(0,0,null,0,true);c.encounters.reset();};
   h.onEvent(e=>{
     if (disposed) return;
@@ -158,12 +177,16 @@ export function installController(bot, options) {
     const before=m.lastXp ?? stats.totalXp;
     m.initialXp ??=stats.totalXp;
     observe(m,stats,last==null?0:Math.min(2000,Math.max(0,now-last)),emit);
+    const discontinuity=!reliable || last==null || now<last || now-last>2500;
+    reliable=stats===sheet;
     last=now;
     const count=combat.kills-kills, taken=kernel.status.looted-loot;
-    const guid=combat.lastKillGuid;
-    if (count) c.encounters.kill(guid,count);
-    pay(m.elapsed,count,count===1 && {wcid:c.killed(guid),creatureLevel:c.measured(guid),
-      level:stats.level,pose},m.lastXp-before,!!m.pending || m.recoveringSince!=null);
+    const guid=combat.lastKillGuid, wcid=count===1 && c.killed(guid);
+    const win=count && c.encounters.kill(guid,count);
+    const actor=count ? win && win===wcid ? guid : undefined : combat.locked;
+    pay(m.elapsed,count,count===1 && {wcid,creatureLevel:c.measured(guid),
+      level:stats.level,pose},m.lastXp-before,discontinuity || !reliable ||
+        !!m.pending || m.recoveringSince!=null,sheet,actor);
     if (count || taken) {
       m.metrics.kills+=count; m.metrics.loot+=taken;
       kills=combat.kills; loot=kernel.status.looted;

@@ -73,6 +73,46 @@ test("only isolated positive XP and kill pairs have attribution",()=>{
   pay(7100,0,null,0,true);pay(7200,1,{wcid:42},0);
   assert.deepEqual(log.map(e=>[e.wcid,e.gain]),[[87,50],[12,2]]);
 });
+test("a second XP change requires independent spendable evidence and a continuous lock",()=>{
+  const target={wcid:333}, actor=456;
+  for (const mode of ["clear","partial","full","flat","outlay","other","switch","gap","level","prior",
+      "missing","nonfinite","late","future","lost","stale","double","unknown","same tick","separate"]) {
+    const log=[],pay=awards(e=>log.push(e));
+    const tick=(at,n,gain,unspentXp,foe=actor,level=10)=>{
+      pay(at,n,n && mode!=="unknown"?target:null,gain,false,{unspentXp,level},foe);
+    };
+    tick(0,0,0,mode==="prior"?null:71);
+    const partial=mode==="full"?94:mode==="flat"?71:mode==="outlay"?66:75;
+    tick(500,0,23,partial,mode==="lost"?0:actor);
+    if (mode==="gap") tick(1000,0,0,partial,0);
+    if (mode==="switch") tick(1000,0,0,partial,actor+1);
+    if (mode==="level") tick(1000,0,0,partial,actor,11);
+    if (mode==="stale") tick(1000,0,0,partial+1);
+    const after=mode==="missing"?undefined:mode==="nonfinite"?Infinity:
+      (mode==="stale"?partial+1:partial)+(mode==="partial"?29:37);
+    const when=mode==="same tick"?500:mode==="future"?455:mode==="late"?3001:3000;
+    tick(when,mode==="double"?2:mode==="separate"?0:1,37,after,mode==="other"?actor+1:actor);
+    if (mode==="separate") tick(3500,1,0,after);
+    // After expiry the later gain stands alone.
+    assert.deepEqual(log,mode==="clear"?[{...target,gain:37,at:3000,balanceMatch:true}]:
+      mode==="late"?[{...target,gain:37,at:3001}]:[],mode);
+  }
+});
+test("a receipt cannot cross a reset, unknown kill or duplicate, and keeps ordinary packet order",()=>{
+  const log=[],pay=awards(e=>log.push(e)),target={wcid:345};
+  const sheet=unspentXp=>({unspentXp,level:8});
+  pay(0,0,null,0,false,sheet(40),412);
+  pay(500,0,null,35,false,sheet(42),412);
+  pay(1000,1,target,91,true,sheet(133),412);
+  pay(1200,1,null,38,false,sheet(171),415);
+  pay(1500,1,target,0);
+  pay(1600,1,target,0);
+  pay(1700,0,null,41);
+  pay(1800,1,target,0);
+  pay(1900,1,target,0);
+  pay(1950,0,null,73);
+  assert.deepEqual(log,[{...target,gain:41,at:1800},{...target,gain:73,at:1950}]);
+});
 test("sheet drives affordability and gear. Refuse untrained or unmet requirements",()=>{
   const stats={unspentXp:200,skills:{88:{training:2,nextCost:70,ranks:5}},vitals:{1:{nextCost:300,ranks:1}}};
   const item={guid:1,itemType:1,validLocations:0x100000,skill:88,requirements:[],damage:12,variance:.4};
@@ -375,6 +415,55 @@ function assessmentFixture(rows, memory=freshMemory(123), loot) {
   const tick=now=>{c.now=now; c.observe();};
   return {c,combat,ids,events,tick,retreated:()=>events.some(e=>e.type==="retreat")};
 }
+
+test("only a tracked win with matching balances can rescue a second sheet change",t=>{
+  let now=10000;
+  t.mock.method(Date,"now",()=>now);
+  for (const mode of ["clear","swap","fallback","untracked","pause","unchanged","late"]) {
+    const rows={17:{type:322,level:17,distance:3}};
+    const f=assessmentFixture(rows),{bot}=f.c,{host,combat}=bot;
+    f.c.detach();
+    let step;
+    bot.kernel.status={looted:0}; bot.kernel.aux.slots=[];
+    const sheet={...f.c.stats,totalXp:301,unspentXp:80};
+    Object.assign(host,{onTick:fn=>step=fn,onEvent:()=>{},GetPlayerId:()=>99,
+      TryGetPlayerStats:()=>sheet,GetBusyState:()=>0,TryGetPackRoom:()=>({freeItemSlots:32}),
+      GetCurrentCombatMode:()=>mode==="untracked"?1:2});
+    combat.locked=17;
+    const c=installController(bot,{seed:123});
+    step();
+    now+=500;
+    step();
+    now+=500;
+    sheet.totalXp+=37;
+    sheet.unspentXp+=mode==="unchanged"?0:3;
+    step();
+    now+=500;
+    if (mode==="swap") combat.locked=18;
+    if (mode==="pause") bot.kernel.operatorHeld=true;
+    if (mode==="fallback") sheet.totalXp-=50;
+    step();
+    bot.kernel.operatorHeld=false;
+    now+=mode==="late"?4000:500;
+    delete rows[17];
+    Object.assign(combat,{locked:0,kills:1,lastKillGuid:17});
+    Object.assign(sheet,{totalXp:378,unspentXp:sheet.unspentXp+40});
+    step();
+    const {events,memory}=c.sample();
+    assert.equal(events.some(e=>e.type==="error"),false,mode);
+    const paid=events.filter(e=>e.type==="combat-yield");
+    assert.equal(paid.length,mode==="clear"?1:0,mode);
+    if (paid.length) {
+      assert.equal(paid[0].gain,40);
+      assert.equal(paid[0].balanceMatch,true);
+      assert.equal(paid[0].foe,undefined);
+      assert.equal(memory.encounters.xp,40);
+      assert.equal(memory.discovery.yields[322].mean,40);
+    }
+    assert.equal(memory.metrics.xp,77);
+    c.dispose();
+  }
+});
 
 for (const entered of [true,false]) test(entered
   ? "indoor scouting ignores disconnected cells and recognises the routed room"
@@ -1503,6 +1592,29 @@ test("a limited field search stays for repeated returns and gives up on danger o
       const end=f.events.find(e=>e.type==="outing-end");
       assert.equal(end.reason,mode==="gains"?"reward":mode);
     }
+  }
+});
+
+test("two good payments cannot cancel a return triggered by trouble",()=>{
+  for (const reason of ["group","health","hazard","retreat","dry","danger tile","ordinary"]) {
+    const f=familiarField(), model=f.c.interactions.model;
+    f.step(337000);
+    const t=f.memory.discovery.outing;
+    f.h.snap.pose.x=180;
+    f.c.now+=reason==="dry"?91000:25000;
+    if (reason==="retreat") model.caution();
+    if (reason==="danger tile") f.memory.danger[tile(f.h.snap.pose)]=f.c.now+300000;
+    const warning=["group","health","hazard"].includes(reason)?reason:false;
+    model.outing(null,true,warning);
+    model.earned(418,190,24);
+    f.c.now+=6000;
+    model.earned(418,180,23);
+    const paid=f.events.some(e=>e.type==="outing-end" && e.reason==="reward");
+    assert.equal(paid,reason==="ordinary",reason);
+    assert.equal(t.total,370);
+    if (reason==="ordinary") continue;
+    assert.equal(model.outing(null,true,false),t);
+    assert.equal(t.back,true,reason);
   }
 });
 

@@ -289,6 +289,7 @@ export function encounters(c) {
     lastWin=undefined;
     if (count===1 && fight?.guid===guid) finish("wins");
     else fight=undefined;
+    return lastWin?.wcid;
   }
   function award(e) {
     const win=lastWin;

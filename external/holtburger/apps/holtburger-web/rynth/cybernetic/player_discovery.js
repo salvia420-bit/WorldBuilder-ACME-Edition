@@ -469,6 +469,10 @@ export function discovery(c) {
       const d=distance(host.snap.pose,trip.home);
       trip.peak=Math.max(trip.peak,Math.round(d));
       if (level>=.8*m.level) trip.peer=true;
+      if (!trip.unsafe && m.danger[tile(host.snap.pose)]>c.now) {
+        trip.unsafe=true;
+        trip.reason="hazard";
+      }
       if (atEdge(trip,d)) {
         if (!trip.edge || c.now-trip.edge.last>45000 ||
             trip.edge.center && distance(host.snap.pose,trip.edge.center)>120)
@@ -480,6 +484,9 @@ export function discovery(c) {
       if (d>85) {
         trip.kills++;
         trip.total+=gain;
+        // Keep the actual receipts on the way back. A few large ones
+        // cannot cancel a return prompted by a warning or a dry spell.
+        if (trip.unsafe || trip.dry) return;
         if (gain>trip.mean*1.2) trip.better++;
         if (trip.better>=2 && trip.total/trip.kills>trip.mean*1.1) endSearch("reward");
       }
