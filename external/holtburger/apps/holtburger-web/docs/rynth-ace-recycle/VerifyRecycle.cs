@@ -22,7 +22,7 @@ var type = server.GetType("ACE.Server.Managers.GuidManager")!
 // Isolate the allocator from its database constructor. Run the actual
 // queue operations, advancing the test entries past the six-hour delay.
 var instance = RuntimeHelpers.GetUninitializedObject(type);
-var queue = new Queue<Tuple<DateTime, uint>>();
+var queue = new Queue<(DateTime, uint)>();
 FieldInfo? Field(string name) => type.GetField(name, BindingFlags.NonPublic | BindingFlags.Instance);
 Field("recycledGuids")!.SetValue(instance, queue);
 Field("pendingRecycle")?.SetValue(instance, new HashSet<uint>());
@@ -37,7 +37,7 @@ void Advance()
     for (var i = queue.Count; i > 0; i--)
     {
         var entry = queue.Dequeue();
-        queue.Enqueue(Tuple.Create(entry.Item1.AddHours(-7), entry.Item2));
+        queue.Enqueue((entry.Item1.AddHours(-7), entry.Item2));
     }
 }
 void Check(bool ok, string why)
