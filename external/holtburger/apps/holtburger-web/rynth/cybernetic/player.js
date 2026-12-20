@@ -21,7 +21,7 @@ import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
 import { origin, prioritize } from "./learning.js";
-import { advance, balance, engage, fraction, hostile, inspectItem, ordinaryDrop, receipt, roomForDrops, trade, upgrade } from "./player_policy.js";
+import { advance, balance, engage, fraction, hostile, inspectItem, ordinaryDrop, partialStack, receipt, roomForDrops, stackPlan, trade, upgrade } from "./player_policy.js";
 
 const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
 const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
@@ -92,6 +92,7 @@ export function drivePlayer(c) {
   for (const [key,r] of Object.entries(m.places))
     if (key.startsWith("give:") && r.outcome==="success") deliveryAt=Math.max(deliveryAt,r.at);
   const seen = new Map(), requested = new Map(), picked = new Set(), known = new Map();
+  let stackAfter=0, kitUses=0;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
   const blocked = key => m.cooldown[key] > c.now;
@@ -181,10 +182,10 @@ export function drivePlayer(c) {
   c.leave=()=>stop();
   c.killed=guid=>seen.get(guid)?.wcid;
   c.measured=guid=>seen.get(guid)?.level;
+  const packRoom=()=>h.TryGetPackRoomCached ? h.TryGetPackRoomCached() : h.TryGetPackRoom();
   c.pack=()=>{
-    const room=h.TryGetPackRoom();
-    return {free:room?.freeItemSlots,main:room?.main?.free,
-      kitUses:[...known.values()].reduce((n,i)=>n+(i.role==="kit"?i.charges:0),0)};
+    const room=packRoom();
+    return {free:room?.freeItemSlots,main:room?.main?.free,kitUses};
   };
   function warn(p) {
     if (!p) return;
@@ -339,10 +340,16 @@ export function drivePlayer(c) {
     items=h.TryGetPlayerInventory();
     social.scan(items);
     known.clear();
+    kitUses=0;
+    const combining=h.MergeStacks && h.has?.("MergeStacks")!==false && packRoom()?.freeItemSlots<=12;
     for (const i of items) {
-      if (![1,2,4,32,128,0x100,0x2000,0x8000,0x400000].includes(i.itemType) && !(h.TryGetObjectDescFlags(i.guid)&0x8000)) continue;
+      if (![1,2,4,32,128,0x100,0x2000,0x8000,0x400000].includes(i.itemType) &&
+          !(combining && partialStack(i)) && !(h.TryGetObjectDescFlags(i.guid)&0x8000)) continue;
       const row=inspectItem(h,i);
-      if (row) known.set(i.guid,row);
+      if (row) {
+        known.set(i.guid,row);
+        if (row.role==="kit") kitUses+=row.charges;
+      }
       else request(i.guid);
     }
     book.scan(c.now,items,known);
@@ -369,7 +376,9 @@ export function drivePlayer(c) {
     if (c.now-lastSurvey>30000) {
       cap(m.visits,2048); cap(m.places,1024); cap(m.types,512); cap(m.vendors,128); cap(m.portals,128);
       for (const rows of [m.cooldown,m.danger]) for (const key in rows) if (rows[key]<=c.now) delete rows[key];
+      const partial=items.filter(partialStack);
       emit("survey",{...survey,appraised:known.size,carried:items.length,
+        partialStacks:partial.length,extraStacks:partial.length-new Set(partial.map(i=>i.wcid)).size,
         portals:live.filter(p=>p.kind==="portal").length,
         estimated:live.filter(p=>p.estimate).length,
         inBand:live.filter(p=>levelOf(p)>0 && levelOf(p)<=1.2*m.level && !p.avoid).length});
@@ -530,7 +539,7 @@ export function drivePlayer(c) {
       onSearchComplete?.call(loot,e,taken,attempted);
     };
     const drop=guid=>{
-      const room=h.TryGetPackRoom()?.freeItemSlots;
+      const room=packRoom()?.freeItemSlots;
       if (!ready() || escape || m.pending || !(room>3)) return "skip";
       const wanted=social.wantsLoot(guid);
       if (wanted!=null) return wanted?"pickup":"skip";
@@ -538,7 +547,7 @@ export function drivePlayer(c) {
       if (type===0x2000)
         return lessonDrop(h,guid,h.TryGetPlayerInventory(),known,c.stats,room,blocked);
       if (type===0x8000)
-        return castingDrop(h,guid,h.TryGetPlayerInventory(),known,c.stats,room,book);
+        return castingDrop(h,guid,h.TryGetPlayerInventory(),known,c.stats,room,book,m.magic?.tools,c.now);
       return ordinaryDrop(h,guid,items,known,c.stats,room);
     };
     // Let the loot loop request an appraisal and apply its normal timeout.
@@ -559,6 +568,10 @@ export function drivePlayer(c) {
   }
   function settle(ok) {
     const p=m.pending;
+    if (p.kind==="merge") {
+      stackAfter=c.now+(ok ? 5000 : 30000);
+      if (ok) m.metrics.merges=(m.metrics.merges || 0)+1;
+    }
     if (p.kind==="study") {
       if (ok) book.refresh();
       else if (!p.interrupted) m.cooldown[p.key]=c.now+1800000;
@@ -636,7 +649,7 @@ export function drivePlayer(c) {
         c.now-p.sent>=1200 && c.now-p.sent<3200 && !h.GetBusyState() && !h.snap.castBusy &&
         !combat.underAttack() && h.TryGetObjectWcid(p.guid)===p.wcid && h.TryGetObjectDescFlags(p.guid)&0x1000)
       p.examined=request(p.guid,"door:"+p.guid,6000);
-    const wornTimeout=(p.kind==="equip" || p.kind==="unwear" || p.kind==="repack") &&
+    const wornTimeout=(p.kind==="equip" || p.kind==="unwear" || p.kind==="repack" || p.kind==="merge") &&
       !h.GetBusyState() && !h.snap.castBusy && c.now-p.sent>3500;
     if (ok || threatened || p.interrupted || p.refused || p.locked || wornTimeout ||
         c.now-p.sent>(p.kind==="recall"?30000:p.kind==="cast"?12000:p.kind==="door"?3500:9000)) settle(!!ok);
@@ -1233,7 +1246,7 @@ export function drivePlayer(c) {
   function tick() {
     // Keep the single outstanding receipt, but allow evasive movement
     // while it is pending. No second item use can be issued here.
-    const evade=escape && ["heal","equip","unwear","repack","raise","cast","study"].includes(m.pending?.kind);
+    const evade=escape && ["heal","equip","unwear","repack","merge","raise","cast","study"].includes(m.pending?.kind);
     if (!ready() || c.now<next || m.pending && !evade || !hp()) return;
     next=c.now+250;
     const pose=h.snap.pose;
@@ -1274,6 +1287,14 @@ export function drivePlayer(c) {
       const lesson=lessonFromPack(h,items,known,c.stats,
         i=>model.active().some(t=>t.wanted.includes(i.wcid)),blocked);
       if (lesson) return issue(lesson,()=>h.UseObject(lesson.guid));
+    }
+    if (mode===1 && c.now>=stackAfter && h.MergeStacks && h.has?.("MergeStacks")!==false &&
+        !m.discovery?.outing && practiceSafe() && !social.lootTask()) {
+      stackAfter=c.now+15000;
+      const active=model.active();
+      const order=stackPlan(items,known,c.pack().free,
+        wcid=>active.some(t=>t.wanted.includes(wcid) || model.leads(t,wcid)),blocked);
+      if (order) return issue(order,()=>h.MergeStacks(order.src,order.dst,order.amount));
     }
     if (["scout","leave","revisit"].includes(c.goal?.kind) && !c.goal.returnPortal &&
         (interested() || returns.length) && !combat.underAttack()) {

@@ -3487,3 +3487,48 @@ test("an entrance sighting is only a bounded direction, never a remote crossing"
   assert.notEqual(f.c.goal?.kind,"portal");
   assert.equal(f.calls.length,0);
 });
+
+test("the player asks for one safe stack merge, waits for quantities, then releases the slot",()=>{
+  const make=(guid,stackSize)=>({guid,stackSize,name:"Test",wcid:182,itemType:64,maxStackSize:20,
+    containerId:0,equipMask:0,flags:2});
+  const f=scene({},[make(300,3),make(301,14)]);
+  f.h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{}}});
+  f.h.MergeStacks=(src,dst,amount)=>!!f.calls.push(["merge",src,dst,amount]);
+  f.step(1500);
+  assert.deepEqual(f.calls,[["merge",300,301,3]]);
+  f.inventory.shift();
+  f.step(2150);
+  assert.equal(f.memory.pending?.kind,"merge");
+  assert.equal(f.calls.length,1);
+  f.inventory[0].stackSize=17;
+  f.step(3100);
+  assert.equal(f.memory.metrics.merges,1);
+  assert.equal(f.events.filter(e=>e.type==="confirmed" && e.kind==="merge").length,1);
+  f.inventory.push(make(302,2));
+  f.step(4200);
+  assert.equal(f.calls.length,1);
+});
+
+test("stack work defers to safety, appraisals and a previous refusal",()=>{
+  const item=guid=>({guid,stackSize:5,name:"Test",wcid:218,itemType:64,maxStackSize:20,
+    containerId:0,equipMask:0,flags:2});
+  for (const mode of ["unsupported","busy","reserve","retained","refused","outing","foe"]) {
+    const f=scene(mode==="foe"?{3:{name:"Synthetic",wcid:20,level:6,distance:4,flags:16,itemType:16}}:{},
+      [item(801),item(802)]);
+    if (mode==="reserve") f.h.TryGetPackRoom=()=>({freeItemSlots:13});
+    if (mode==="busy") f.h.GetBusyState=()=>true;
+    if (mode==="unsupported") f.h.has=name=>name!=="MergeStacks";
+    if (mode==="outing") f.memory.discovery.outing={home:{...f.h.snap.pose},start:1000,radius:300,kills:0,peak:0};
+    f.h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,
+      properties:{ints:{},bools:{Retained:mode==="retained" && guid===801}}});
+    f.h.MergeStacks=(src,dst,n)=>{f.calls.push(["merge",src,dst,n]);return false;};
+    f.step(2000);
+    if (mode==="refused") {
+      assert.equal(f.memory.pending,null);
+      assert.ok(f.memory.cooldown["merge:218"]>32000);
+      f.step(36000);
+    }
+    assert.equal(f.calls.filter(a=>a[0]==="merge").length,mode==="refused"?1:0,mode);
+    assert.equal(f.memory.metrics.merges || 0,0);
+  }
+});

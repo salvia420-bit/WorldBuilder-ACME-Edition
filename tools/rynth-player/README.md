@@ -98,6 +98,7 @@ free -m
 wb-bot select "$HOME/.config/rynth/profile.json" "$HOME/.config/rynth/private-login.json"
 wb-bot status
 wb-bot resume
+wb-bot encounters
 wb-bot report
 wb-bot verify
 wb-bot pause

@@ -294,6 +294,7 @@ test("quiet spell practice restores equipment and requires a matching live effec
   assert.deepEqual(f.actions.map(x=>x[0]),["stow","equip","mode","cast","mode","stow","equip"]);
   assert.equal(f.m.magic.tools[41].spent,5);
   assert.equal(f.m.magic.tools[41].listed,7);
+  assert.equal(f.m.magic.tools[41].metered,1);
   assert.equal(f.m.magic.spells[f.spell.id].success,1);
   f.c.now+=120000;
   assert.equal(f.begin(),false);
@@ -807,4 +808,109 @@ test("a link requires an explicit missing binding, a unique family and a product
     f.c.now+=120000;
     assert.equal(f.begin(),false);
   }
+});
+
+import { stackPlan, receipt as inventoryReceipt } from "../rynth/cybernetic/player_policy.js";
+test("a cramped pack consolidates only complete ordinary stacks and verifies both sides",()=>{
+  const a={guid:9,wcid:110,itemType:64,stackSize:35,maxStackSize:100,flags:1,containerId:0,equipMask:0},
+    b={...a,guid:8,stackSize:65,containerId:17}, c={...b,guid:7,stackSize:88};
+  const items=[c,b,a],known=new Map(items.map(i=>[i.guid,{...i}]));
+  const plan=(free=8,wanted=()=>false,blocked=()=>false)=>stackPlan(items,known,free,wanted,blocked);
+  const order=plan();
+  assert.deepEqual([order.kind,order.src,order.dst,order.amount],["merge",9,8,35]);
+  assert.equal(plan(13),undefined);
+  assert.equal(plan(undefined,x=>x===110),undefined);
+  assert.equal(plan(8,()=>false,()=>true),undefined);
+  assert.equal(inventoryReceipt(order,[b,c]),false);
+  const after=[{...b,stackSize:100},c];
+  assert.equal(inventoryReceipt(order,[a,...after]),false);
+  assert.equal(inventoryReceipt(order,after),true);
+  assert.equal(inventoryReceipt({...order,interrupted:true},after),false);
+  assert.equal(inventoryReceipt({...order,refused:true},after),false);
+  assert.equal(inventoryReceipt(order,[{...after[0],wcid:111},c]),false);
+  known.delete(9);
+  assert.equal(plan(),undefined);
+  for (const diff of [{protectedItem:true},{flags:null},{wcid:111},{role:"kit"},{lesson:4}]) {
+    known.set(9,{...a,...diff});
+    assert.equal(plan(),undefined);
+  }
+  known.set(9,a);
+  for (const diff of [{attuned:1},{bonded:1},{equipMask:1},{requiresBackpackSlot:true},
+      {stackSize:36},{stackSize:0},{stackSize:.1},{maxStackSize:200},{guid:0},{itemType:32}]) {
+    assert.equal(stackPlan([b,c,{...a,...diff}],known,8,()=>false,()=>false),undefined);
+  }
+});
+
+test("observed high mana cost earns a single better tool while preserving the lesson reserve",()=>{
+  const f=workshop();
+  const history={ [f.wand.wcid]:{success:4,metered:3,listed:21,spent:21,at:9000} };
+  let modifier=.2, main=3;
+  Object.assign(f.h,{TryGetObjectIntProperty:(_,k)=>k===1?0x8000:undefined,TryGetObjectWcid:()=>812,
+    TryGetPackRoom:()=>({main:{free:main},freeItemSlots:9}),TryGetObjectDescFlags:()=>1,
+    TryGetObjectAppraisal:guid=>({guid,identifySuccess:true,
+      properties:{ints:{ValidLocations:0x1000000},floats:{ManaConversionMod:modifier}}})});
+  const verdict=(free=9,now=10000)=>castingDrop(f.h,71,f.items,f.known,f.stats,free,f.book,history,now);
+  const ledger=history[f.wand.wcid];
+  assert.equal(verdict(),"pickup");
+  assert.equal(verdict(8),"skip");
+  assert.equal(verdict(9,8000),"skip");
+  assert.equal(verdict(9,3610000),"skip");
+  main=1;
+  assert.equal(verdict(),"skip");
+  main=3;
+  ledger.metered=1;
+  assert.equal(verdict(),"skip");
+  ledger.metered=3;
+  ledger.spent=10;
+  assert.equal(verdict(),"skip");
+  ledger.spent=21;
+  modifier=0;
+  assert.equal(verdict(),"skip");
+  modifier=.25;
+  f.items.push({...f.wand,guid:89});
+  assert.equal(verdict(),"skip");
+});
+
+import { outcomeReport, readOutcomes } from "../rynth/cybernetic/player_outcomes.mjs";
+import { DatabaseSync as OutcomeDb } from "node:sqlite";
+import { mkdtempSync as tempStudy, rmSync as removeStudy } from "node:fs";
+import { tmpdir as studyRoot } from "node:os";
+import { join as studyPath } from "node:path";
+test("encounter report reads a single snapshot with no events, hides private data and expires old preferences",t=>{
+  const dir=tempStudy(studyPath(studyRoot(),"encounters-"));
+  t.after(()=>removeStudy(dir,{recursive:true,force:true}));
+  const file=studyPath(dir,"campaign.sqlite");
+  assert.throws(()=>readOutcomes(file));
+  const {c,db,enter,pay,study}=arena();
+  const target=enter();
+  study.event(action({type:"damageTaken",attackerName:"Actor",damage:12}));
+  study.event(action({type:"evadedAttacker",attackerName:"Actor"}));
+  study.event(action({type:"damageDealt",defenderName:"Actor",damage:10}));
+  study.event(action({type:"evadedTarget",defenderName:"Actor"}));
+  study.event({kind:K.USE_FAILED,u32:0x402});
+  pay(target);
+  const database=new OutcomeDb(file);
+  // A journal with only a campaign row cannot answer a historical scan.
+  database.exec("CREATE TABLE campaign(config TEXT,memory TEXT)");
+  database.prepare("INSERT INTO campaign VALUES(?,?)").run(JSON.stringify({variant:"player",label:"private-data"}),
+    JSON.stringify({level:10,elapsed:c.now,encounters:db,other:"private-data"}));
+  database.close();
+  const report=readOutcomes(file);
+  assert.equal(JSON.stringify(report).includes("private-data"),false);
+  assert.equal(report.available,true);
+  assert.equal(report.totals["out.melee"].contact,.5);
+  assert.equal(report.totals["out.magic"].contact,null);
+  assert.equal(report.totals["out.magic"].fizzle,1);
+  const exposure=Object.entries(report.totals).find(([k])=>k.startsWith("in."))[1];
+  assert.equal(exposure.meanHealthFraction,.3);
+  assert.equal(exposure.meanMaxHealthFraction,.15);
+  assert.equal(exposure.avoidance,.5);
+  assert.equal(report.opponents.length,1);
+  assert.equal(report.opponents[0].xpPerPaidSecond,150);
+  assert.equal(report.opponents[0].xpPerFightSecond,150);
+  const later=outcomeReport(db,10,c.now+3600000);
+  assert.equal(later.opponents.length,0);
+  assert.deepEqual(later.baselines,{});
+  assert.deepEqual(later.totals,report.totals);
+  assert.deepEqual(outcomeReport(null),{available:false});
 });

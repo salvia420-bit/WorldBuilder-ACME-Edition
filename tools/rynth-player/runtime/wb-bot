@@ -20,6 +20,9 @@ case "${1:-status}" in
     verify)
         exec python3 -B "$app/rynth/cybernetic/player_check.py" "$DERETH_HOME/$pilot/campaign.sqlite"
         ;;
+    encounters)
+        exec node --no-warnings "$app/rynth/cybernetic/player_outcomes.mjs" "$DERETH_HOME/$pilot/campaign.sqlite"
+        ;;
     status|report|evaluate)
         if [[ -e paused ]]; then echo 'Automatic play paused'
         elif [[ -e memory-trip.json && $(($(date +%s)-$(stat -c%Y memory-trip.json))) -lt 900 ]]; then echo 'Memory cooldown. Run wb-memory for details.'
@@ -67,5 +70,5 @@ RESUME
           DERETH_HOME="$DERETH_HOME" RYNTH_URL=http://127.0.0.1:18765/apps/holtburger-web/index.html \
           PYTHONDONTWRITEBYTECODE=1 python3 -u "$root/$launcher"
         ;;
-    *) echo 'Usage: wb-bot [status|memory|pause|resume|report|evaluate|verify|select PROFILE LOGIN [--lab]]' >&2; exit 2 ;;
+    *) echo 'Usage: wb-bot [status|memory|pause|resume|report|encounters|evaluate|verify|select PROFILE LOGIN [--lab]]' >&2; exit 2 ;;
 esac

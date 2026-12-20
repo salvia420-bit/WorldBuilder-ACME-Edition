@@ -41,15 +41,24 @@ const toolKey=(type,modifier)=>Number.isFinite(modifier)?type+"/"+modifier:type;
 
 // An ordinary find can replace a missing or weaker casting option.
 // Applying an item or spending currency is a different decision.
-export function castingDrop(h,guid,items,known,stats,free,book) {
-  if (!(free>12) || !book.entries.size || h.TryGetObjectIntProperty(guid,1)!==CASTER) return "skip";
+export function castingDrop(h,guid,items,known,stats,free,book,history,now) {
+  if (!(free>8) || !book.entries.size || h.TryGetObjectIntProperty(guid,1)!==CASTER) return "skip";
   const wcid=h.TryGetObjectWcid(guid);
   const tools=items.filter(i=>i.itemType===CASTER);
   if (!wcid || tools.length>=3 || tools.some(i=>i.equipMask || known.get(i.guid)?.wcid!==i.wcid))
     return "skip";
+  if (free<=12) {
+    // Spend one of the ordinary gear slots only after repeated personal
+    // casts at close to full cost. Keep space for gear changes and study.
+    const tool=tools.length===1 && usable(tools[0],known,stats);
+    const log=tool && history?.[toolKey(tool.wcid,tool.conversion)];
+    if (!(log?.metered>=3 && log.listed>0 && log.spent>=.9*log.listed &&
+        now>=log.at && now-log.at<3600000 && h.TryGetPackRoom?.()?.main?.free>=3)) return "skip";
+  }
   const row=inspectItem(h,{guid,wcid,itemType:CASTER,equipMask:0});
   if (!row) return "pending";
   if (row.flags==null || row.protectedItem || !(row.validLocations&HELD) ||
+      free<=12 && !(row.conversion>0) ||
       !meets(row.requirements,stats)) return "skip";
   for (const i of tools) {
     const current=usable(i,known,stats);
@@ -424,6 +433,7 @@ export function magicPractice(c,book,issue,request) {
       r.next=c.now+60000;
       if (p.debit>0) {
         implement.listed+=p.listed; implement.spent+=p.debit;
+        implement.metered=(implement.metered || 0)+1;
         r.paidMana=(r.paidMana || 0)+p.debit;
         r.paidSamples=(r.paidSamples || 0)+1;
       }

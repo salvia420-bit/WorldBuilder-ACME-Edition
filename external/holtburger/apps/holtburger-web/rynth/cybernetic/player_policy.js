@@ -198,8 +198,42 @@ export function trade(vendor, profile, items, known, loot, money, offers, free) 
   }
 }
 
+// Reclaim one occupied slot without throwing anything away. Only compare
+// partial stacks observed in this inventory, never gear, packs or scrolls.
+// The two smallest eligible stacks in a group fit if any two can fit.
+export function partialStack(i) {
+  return !!(i.guid && i.wcid && [32,64,128,0x100,0x1000].includes(i.itemType) &&
+    !i.attuned && !i.bonded && !i.equipMask && !i.requiresBackpackSlot && !i.itemsCapacity &&
+    Number.isSafeInteger(i.stackSize) && i.stackSize>0 && Number.isSafeInteger(i.maxStackSize) &&
+    i.stackSize<i.maxStackSize && i.maxStackSize<=0x7fffffff);
+}
+
+export function stackPlan(items,known,free,wanted,blocked) {
+  if (!Number.isSafeInteger(free) || free<0 || free>12) return;
+  const smallest=new Map();
+  for (const i of items) {
+    if (!partialStack(i)) continue;
+    const a=known.get(i.guid);
+    if (!a || a.wcid!==i.wcid || a.guid!==i.guid || a.flags==null || a.protectedItem ||
+        a.role==="kit" || a.lesson || wanted(i.wcid) || blocked("merge:"+i.wcid)) continue;
+    const group=[i.wcid,i.itemType,i.maxStackSize,a.flags,a.role,a.boost].join("/");
+    const other=smallest.get(group);
+    if (!other || i.stackSize<other.stackSize) smallest.set(group,i);
+    if (!other || i.guid===other.guid || i.stackSize+other.stackSize>i.maxStackSize) continue;
+    // Prefer freeing a main-pack slot when both stacks disappear into one.
+    const [src,dst]=i.containerId && !other.containerId || !!i.containerId===!!other.containerId &&
+      other.stackSize<i.stackSize ? [other,i]:[i,other];
+    return {kind:"merge",key:"merge:"+src.wcid,wcid:src.wcid,itemType:src.itemType,
+      src:src.guid,dst:dst.guid,amount:src.stackSize,dstSize:dst.stackSize};
+  }
+}
+
 export function receipt(order, items, known, stats, money) {
   switch (order.kind) {
+    case "merge":
+      return !order.interrupted && !order.refused && !items.some(i=>i.guid===order.src) &&
+        items.some(i=>i.guid===order.dst && i.wcid===order.wcid && i.itemType===order.itemType &&
+          i.stackSize===order.dstSize+order.amount);
     case "raise": return stats[order.group]?.[order.id]?.ranks > order.before;
     case "repack": return items.some(i=>i.guid===order.guid && i.wcid===order.wcid &&
       i.equipMask===0 && i.containerId===order.pack);

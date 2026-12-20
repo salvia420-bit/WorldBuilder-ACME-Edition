@@ -55,6 +55,7 @@ const keyOf=(wcid,mode)=>wcid+"/"+mode;
 const valid=(row,now,level,opponent)=>row && now>=row.at && now-row.at<STALE &&
   Math.abs(level-row.level)<=Math.max(1,row.level*.2) &&
   (!opponent || !row.enemy || opponent===row.enemy);
+export {valid as currentEncounter};
 function update(table,key,now,level,enemy,fight) {
   let row=table[key];
   if (!valid(row,now,level,enemy)) row={level,enemy:enemy || 0,v:blank()};
