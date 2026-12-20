@@ -461,10 +461,36 @@ export function drivePlayer(c) {
   const passBy=p=>!combat.locked && !combat.underAttack() && !escape && hp()>=.85 && stam()>=.55 &&
     c.goal?.guid!==p.guid && (model.offCourse(p,levelOf(p)) || p.distance>5 && study.silentAttempts(p)) &&
     !social.seeking(p.wcid) && !social.wantsHunt(p.guid);
+  // A resident creature can be visible through a wall. Only an actual
+  // assessment can motivate looking for a way in. The first leg stops
+  // outside, even when the client already has a complete indoor graph.
+  function inspectEntrance(p,approaching=false) {
+    if (p.kind!=="creature" || !p.wcid || !isEnvCellId(p.objCellId) || !(p.level>0) || p.level>1.2*m.level ||
+        p.level<.8*m.level && !social.wantsHunt(p.guid) || p.avoid || p.distance>96 ||
+        escape || rest || combat.locked || m.pending || hp()<.92 || stam()<.75 ||
+        !(c.pack().kitUses>=6) || m.lossAt!=null || m.recentDeaths?.some(at=>c.now-at<600000) ||
+        m.discovery.outing?.back || m.discovery.outing?.toward) return false;
+    let companions=0;
+    for (const other of live) if (other.kind==="creature" && other.guid!==p.guid) {
+      if (!isEnvCellId(other.objCellId) && other.distance<18) return false;
+      if (distance(other,p)<18 &&
+          (++companions>1 || other.avoid || !levelOf(other) || levelOf(other)>1.2*m.level)) return false;
+    }
+    if (!combat.underAttack()) return true;
+    // A recent kill may leave a short attacker warning. Permit only a
+    // street approach while clear. Never cross with that warning active.
+    const age=c.now-m.metrics.lastXpMs;
+    return age>=0 && age<10000 && (approaching || p.distance>30) &&
+      !live.some(t=>t.kind==="creature" && (!isEnvCellId(t.objCellId) && t.distance<48 ||
+        combat.recentAttacker(h.TryGetObjectName(t.guid))));
+  }
   function allowed(row) {
     if (practice.busy()) return false;
     const probing=fight?.guid===row.guid && fight.probe;
     const defended=combat.underAttack() && combat.recentAttacker(h.TryGetObjectName(row.guid));
+    if (!combat.locked && !(defended && row.distance<5) && isEnvCellId(row.objCellId) &&
+        (!isEnvCellId(h.snap.pose.objCellId) || c.goal?.enter && c.goal.kind==="hunt" &&
+          row.objCellId!==h.snap.pose.objCellId)) return false;
     if (armor.busy() && !defended && !combat.locked) return false;
     if (!combat.locked && !(defended && row.distance<5) &&
         (c.goal?.interaction || c.goal?.contact || c.goal?.recheck || c.goal?.returnPortal ||
@@ -968,14 +994,15 @@ export function drivePlayer(c) {
         const key=objectKey(p);
         if (p.kind==="creature") {
           const peer=levelOf(p)>=.8*m.level && levelOf(p)<=1.2*m.level;
+          const enter=!indoor && isEnvCellId(p.objCellId);
           // Only walk toward a distant foe if it has a measured, safe level.
           const approach=p.distance>24 && p.level>0 && p.level<=1.2*m.level && !p.avoid &&
             hp()>=.9 && stam()>=.7 && live.filter(t=>t.kind==="creature" && distance(p,t)<12).length<=2;
-          if (allowed(p) || approach && !throughGroup(p) && !passBy(p)) {
+          if (allowed(p) || (enter?inspectEntrance(p):approach) && !throughGroup(p) && !passBy(p)) {
             const objective=social.wantsHunt(p.guid);
             const payoff=objective?0:model.payoff(p.wcid);
             const matchup=objective?0:Math.round(study.score(p)*10)/10;
-            add({...p,kind:"hunt",key,objective,...(payoff && {payoff}),...(matchup && {matchup})},
+            add({...p,kind:"hunt",key,objective,...(enter && {enter:true}),...(payoff && {payoff}),...(matchup && {matchup})},
               objective?104:(peer?priorities.peer:priorities.smaller)+payoff+matchup);
           }
         }
@@ -1208,6 +1235,10 @@ export function drivePlayer(c) {
     } else if (g.guid && !target) return c.finish("lost");
     if (g.kind==="hunt" && (target.avoid || target.level>1.2*m.level || throughGroup(target) && combat.locked!==target.guid ||
         target.distance>24 && !target.level)) return c.finish("unsafe");
+    const entering=g.kind==="hunt" && g.enter && !isEnvCellId(pose.objCellId);
+    if (entering && (target.objCellId!==g.objCellId || !inspectEntrance(target,!!g.streetStep) ||
+        g.streetStep && (m.danger[tile(g.streetStep)]>c.now || exposed(pose,g.streetStep,live)) ||
+        g.moving && !g.streetStep && combat.underAttack())) return c.finish("unsafe");
     if (g.kind==="portal") {
       if (target?.kind!=="portal") return c.finish("lost");
       if ((g.untried || g.repeatVisit) && !tryEntrance(target,g.key,true)) return c.finish("unsafe");
@@ -1259,6 +1290,13 @@ export function drivePlayer(c) {
       }
       return;
     }
+    if (entering && g.streetStep && router.state==="DONE" && distance(pose,g.streetStep)<=2.5) {
+      // Re-plan from the ground outside with the current door states.
+      if (combat.underAttack()) return c.finish("unsafe");
+      stop();
+      g.moving=false;
+      delete g.streetStep;
+    }
     if (g.moving && ["DONE","FAILED"].includes(router.state)) {
       // A live target can be upstairs within five metres. Its interaction,
       // kill or travel receipt is the only evidence that it was reached.
@@ -1273,6 +1311,15 @@ export function drivePlayer(c) {
     if (needGeometry(cell)) return;
     const legs=route(passage.view(graph,doors),pose,g,undefined,terrain);
     if (!legs?.length) return c.finish("blocked");
+    if (entering) {
+      const outside={...legs[0],objCellId:legs[0].lb};
+      if (!outside.objCellId || isEnvCellId(outside.objCellId) || m.danger[tile(outside)]>c.now ||
+          exposed(pose,outside,live)) return c.finish("unsafe");
+      if (distance(pose,outside)>2.5) {
+        g.streetStep=coord(outside);
+        legs.length=1;
+      } else if (combat.underAttack()) return c.finish("unsafe");
+    }
     requireDoorCrossings(legs);
     if (g.kind==="portal") legs.at(-1).portal=true;
     else if (g.returnPortal) legs.at(-1).arriveM=6;

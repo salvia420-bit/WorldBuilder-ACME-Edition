@@ -117,6 +117,8 @@ The player checks the client's static scenery for stairs and ramps between stack
 
 When the live room and door graph connects to a visible object, prior immediate planning failures alone no longer lower its priority. Timed attempts, danger checks and cooldowns still apply. The journal retains the original observations.
 
+A creature visible from the street can be behind a wall. The player can investigate a measured opponent close to its own level, or a requested opponent within the ordinary limit. It checks reserves, visible company, recent deaths and active travel first. The client door graph must show a body-sized opening at floor level. The first walk ends outside. The player checks the target and plans again from there, without crossing during an attack warning. A close attacker can still trigger self-defence. Scouting through a street door never counts as a verified portal trip.
+
 Indoor scouting checks that the character actually enters the requested cell. Entering a new room along a route renews the 35-second walking deadline, up to two minutes per goal. Circling and movement acknowledgements cannot renew it. A street exit requires an outdoor boundary in the reachable map. A remembered portal or social opportunity interrupts an ordinary walk only if it wins the next choice.
 
 When retreating indoors the player prefers recently clear positions from this life and checks them again while moving. If none is available, the player looks for a reachable room away from visible danger, preferring familiar ground. Arriving in safety allows recovery before normal exploration resumes.

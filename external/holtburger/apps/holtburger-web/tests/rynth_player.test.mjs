@@ -4360,3 +4360,94 @@ test("interior visit requires current, consistent evidence for a chance crossing
     assert.equal(c.goal?.kind==="portal",mode==="ready",mode);
   }
 });
+
+async function streetHunt(t,mode="clear") {
+  const indoor=0x32120123,exit=0x3212ffff;
+  const rows={71:{name:"71",flags:20,itemType:16,wcid:502,level:24}};
+  const f=scene(rows),{h,c,combat,step}=f,pose=h.snap.pose;
+  const change={};
+  c.pack=()=>({free:12,kitUses:mode==="kits"?2:12});
+  h.TryGetObjectPosition=id=>id===71 ? {...pose,objCellId:change.cell ?? indoor,x:64,y:10,z:1} :
+    {...pose,x:rows[id].x,y:10,z:1,objCellId:rows[id].cell || pose.objCellId};
+  const before=globalThis.__hbSceneWasm;
+  t.after(()=>{if(before===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=before;});
+  globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+    {cellId:indoor,cellOriginX:9664,cellOriginY:3466,cellOriginZ:1,takePortalCellIds:()=>[exit],
+      takePortalDoorways:()=>mode==="sealed"?[]:[exit,9655,3466,2.5,-1,0,0,mode==="window"?1.2:3,1]}]};
+  if (mode==="small") rows[71].level=3;
+  if (mode==="large") rows[71].level=40;
+  if (mode==="unknown") rows[71].level=0;
+  if (mode==="hurt") c.stats.vitals[1].current=85;
+  if (mode==="warning" || mode==="grace") combat.attacker=99;
+  if (mode==="grace") f.memory.metrics.lastXpMs=999000;
+  if (mode==="crowd") for (const id of [81,82])
+    rows[id]={name:String(id),flags:20,itemType:16,wcid:id,level:5,x:67,cell:indoor};
+  step(1000000);
+  await new Promise(resolve=>setImmediate(resolve));
+  step(1000600);
+  return {...f,rows,pose,change,indoor,router:c.bot.router};
+}
+
+test("street hunt stops outside a measured doorway and acquires a target only after entering",async t=>{
+  const f=await streetHunt(t);
+  const {c,pose,router,combat,step,indoor}=f;
+  assert.equal(c.goal?.kind,"hunt");
+  assert.ok(c.goal.enter);
+  assert.ok(c.goal.streetStep);
+  assert.equal(router.route.length,1);
+  assert.equal(router.route[0].x,52.5);
+  Object.assign(pose,c.goal.streetStep);
+  assert.equal(combat.allowTarget(71,11.5),false);
+  router.state="DONE";
+  step(1007500);
+  assert.equal(router.state,"WALK");
+  assert.ok(router.route.some(l=>l.lb===indoor));
+  assert.equal(combat.allowTarget(71,11.5),false);
+  pose.objCellId=indoor;pose.x=60;
+  step(1008100);
+  assert.equal(combat.allowTarget(71,4),true);
+});
+
+for (const mode of ["window","sealed","kits","small","large","unknown","hurt","warning","crowd"]) {
+  test("street hunt refuses an unsafe or unproved entrance, "+mode,async t=>{
+    const {c,router,combat,indoor,calls}=await streetHunt(t,mode);
+    assert.notEqual(c.goal?.kind,"hunt");
+    assert.ok(!router.route?.some(l=>l.lb===indoor));
+    assert.equal(combat.allowTarget(71,4),false);
+    assert.deepEqual(calls,[]);
+  });
+}
+
+for (const mode of ["moved","crowd","threat","stronger","missing","injured","grace","clear"]) {
+  test("street hunt reassesses the target and surroundings at the door, "+mode,async t=>{
+    const f=await streetHunt(t,mode==="clear" || mode==="grace"?"grace":"clear");
+    const {c,rows,change,router,pose,step,indoor,combat}=f;
+    assert.ok(c.goal?.streetStep);
+    Object.assign(pose,c.goal.streetStep);
+    router.state="DONE";
+    if (mode==="moved") change.cell=indoor+1;
+    if (mode==="crowd") for (const id of [81,82])
+      rows[id]={name:String(id),flags:20,wcid:id,level:5,x:67,cell:indoor};
+    if (mode==="threat") rows[90]={name:"90",flags:20,wcid:743,level:61,x:53};
+    if (mode==="stronger") rows[71].level=45;
+    if (mode==="missing") delete rows[71];
+    if (mode==="injured") c.stats.vitals[1].current=81;
+    if (mode==="clear") delete combat.attacker;
+    step(1007500);
+    if (mode==="clear") {
+      assert.ok(router.route.some(l=>l.lb===indoor));
+      return;
+    }
+    assert.equal(c.goal,undefined);
+    assert.ok(!router.route?.some(l=>l.lb===indoor));
+    assert.deepEqual(f.calls,[]);
+  });
+}
+
+test("street hunt leaves close defence available to a measured attacker",async t=>{
+  const {combat,pose,step}=await streetHunt(t);
+  pose.x=61;
+  combat.attacker=71;
+  step(1005000);
+  assert.equal(combat.allowTarget(71,3),true);
+});
