@@ -1,6 +1,8 @@
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
 import { inqSkillForSchool } from "../../scene3d/spell_range.js";
 import { meets } from "./armor.js";
+import { inspectItem } from "./player_policy.js";
+import { travelSpells } from "./player_travel.js";
 
 const PEACE=1, MAGIC=8;
 const HELD=0x1000000, SECONDARY=0x200000, CASTER=0x8000;
@@ -33,6 +35,30 @@ function usable(i,known,stats) {
   return a?.flags!=null && i.wcid && a.wcid===i.wcid && meets(a.requirements,stats) && a;
 }
 
+// Loot rolls of the same type need not have the same displayed modifier.
+// Keep cost experience separate without saving a character's item GUID.
+const toolKey=(type,modifier)=>Number.isFinite(modifier)?type+"/"+modifier:type;
+
+// An ordinary find can replace a missing or weaker casting option.
+// Applying an item or spending currency is a different decision.
+export function castingDrop(h,guid,items,known,stats,free,book) {
+  if (!(free>12) || !book.entries.size || h.TryGetObjectIntProperty(guid,1)!==CASTER) return "skip";
+  const wcid=h.TryGetObjectWcid(guid);
+  const tools=items.filter(i=>i.itemType===CASTER);
+  if (!wcid || tools.length>=3 || tools.some(i=>i.equipMask || known.get(i.guid)?.wcid!==i.wcid))
+    return "skip";
+  const row=inspectItem(h,{guid,wcid,itemType:CASTER,equipMask:0});
+  if (!row) return "pending";
+  if (row.flags==null || row.protectedItem || !(row.validLocations&HELD) ||
+      !meets(row.requirements,stats)) return "skip";
+  for (const i of tools) {
+    const current=usable(i,known,stats);
+    if (current && current.validLocations&HELD &&
+        (current.conversion || 0)>=(row.conversion || 0)) return "skip";
+  }
+  return "pickup";
+}
+
 // A tool competes on its observed, appraised modifier and on this
 // character's successful costs. Never select a different tool over an
 // occupied hand. New tools need to pass the same requirements as old ones.
@@ -43,7 +69,7 @@ export function castingTool(items,known,stats,history) {
     if (i.itemType!==CASTER || held && held.guid!==i.guid || i.equipMask && i.equipMask!==HELD) continue;
     const a=usable(i,known,stats);
     if (!a || !(a.validLocations&HELD)) continue;
-    const r=history?.[i.wcid], trials=r?.attempts || 0;
+    const r=history?.[toolKey(i.wcid,a.conversion)], trials=r?.attempts || 0;
     const savings=r?.listed>0 ? 1-r.spent/r.listed:0;
     const benefit=Math.max(-1,Math.min(1,a.conversion || 0));
     const value=benefit+((savings*(r?.success || 0)-(r?.failures || 0))/(trials+4));
@@ -155,6 +181,7 @@ export function practiceNeeds(db,book,stats,now) {
 export function magicPractice(c,book,issue,request) {
   const {memory:m,emit}=c, {host:h}=c.bot;
   const db=m.magic ??= {spells:{},effects:{},tools:{},next:0};
+  const travel=travelSpells(c,book,db);
   let inspectAfter=c.now+12000, modeAt=-Infinity, modeCount=0, desired, lastBlock;
   const busy=()=>!!m.practice;
   const abort=reason=>{
@@ -179,8 +206,8 @@ export function magicPractice(c,book,issue,request) {
   // owns no gear or combat slot. Discard the candidate and look again
   // from scratch once rested, or let an interruption cancel the pause.
   let recovery, restAfter=0;
-  function plan(items,known,rested=true) {
-    if (recovery) {
+  function plan(items,known,rested=true,recalling=false) {
+    if (recovery && !recalling) {
       const stamina=c.stats?.vitals?.[3]?.current;
       if (stamina>recovery.high) {recovery.high=stamina; recovery.gain=c.now;}
       const ended=c.now-recovery.last>2000 || c.now-recovery.at>=24000 || c.now-recovery.gain>=10000;
@@ -189,12 +216,12 @@ export function magicPractice(c,book,issue,request) {
       emit("practice-rest",{ms:c.now-recovery.at,before:recovery.before,after:stamina,rested});
       recovery=undefined; inspectAfter=c.now;
     }
-    if (busy() || c.now<inspectAfter || c.now<db.next || !book.entries.size || m.pending ||
+    if (busy() || !recalling && c.now<inspectAfter || c.now<db.next || !book.entries.size || m.pending ||
         !h.CastSpellAt || !h.tryClaimCast || !h.ChangeCombatMode || !h.WieldItem || !h.UnwieldItem ||
         h.has?.("CastSpell")===false) return false;
     inspectAfter=c.now+10000;
-    const choice=practiceChoice(book,h,items,known,c.stats,db,c.now);
-    if (!choice) return block("no-ready-effect");
+    const choice=recalling ? travel.recall() : travel.link() || practiceChoice(book,h,items,known,c.stats,db,c.now);
+    if (!choice) return !recalling && block("no-ready-effect");
     const tool=castingTool(items,known,c.stats,db.tools);
     if (!tool) return block("no-ready-tool");
     const primary=items.filter(i=>i.equipMask&PRIMARY);
@@ -220,10 +247,12 @@ export function magicPractice(c,book,issue,request) {
       return true;
     }
     const {spell:s,target}=choice;
-    m.practice={at:c.now,id:s.id,target,original,companion,tool:pin(tool),slots,stage:"prepare"};
+    m.practice={at:c.now,id:s.id,target,original,companion,tool:pin(tool),slots,stage:"prepare",
+      ...(choice.travel && {travel:choice.travel})};
     modeCount=0; modeAt=-Infinity; desired=undefined; lastBlock=undefined;
     emit("practice-start",{spell:s.id,listed:s.listed,self:!!target.self,form:target.type,mask:target.mask,
-      equipped:!!tool.equipMask,slots,modifier:known.get(tool.guid)?.conversion});
+      equipped:!!tool.equipMask,slots,modifier:known.get(tool.guid)?.conversion,
+      ...(choice.travel && {travel:choice.travel})});
     return true;
   }
   function changeMode(mode,t) {
@@ -274,6 +303,7 @@ export function magicPractice(c,book,issue,request) {
     if (t.returning) return restore(t,items,known);
     const s=book.entries.get(t.id), tool=find(items,t.tool), old=find(items,t.original);
     if (!s || !tool || !usable(tool,known,c.stats) || t.original && !old) return abort("changed");
+    if (t.travel && !travel.valid(t,s)) return abort("travel-changed");
     if (tool.equipMask!==HELD) {
       if (!changeMode(PEACE,t)) return;
       if (tool.equipMask || items.some(i=>i.equipMask&HELD)) return abort("occupied");
@@ -298,18 +328,19 @@ export function magicPractice(c,book,issue,request) {
     if (!changeMode(MAGIC,t)) return;
     const mana=c.stats?.vitals?.[5]?.current, target=t.target;
     if (!(mana>=s.listed) || !h.TryGetKnownSpells?.()?.includes(s.id) ||
-        active(h,s,target,db,c.now,new Map())) return abort("no-longer-needed");
+        !t.travel && active(h,s,target,db,c.now,new Map())) return abort("no-longer-needed");
     const piece=!target.self && find(items,target);
     const stowed=piece && !piece.equipMask &&
       (piece.guid===old?.guid || piece.guid===find(items,t.companion)?.guid);
-    if (target.self ? target.guid!==h.GetPlayerId() :
+    if (!t.travel && (target.self ? target.guid!==h.GetPlayerId() :
         !piece || !(piece.itemType&s.targets) ||
-        piece.equipMask!==target.mask && !stowed) return abort("target-changed");
+        piece.equipMask!==target.mask && !stowed)) return abort("target-changed");
     if (!h.tryClaimCast(OWNER)) return abort("busy");
     t.stage="cast";
     issue({kind:"cast",key:"practice:cast",magic:true,id:s.id,target:target.guid,self:!!target.self,
-      tool:t.tool.wcid,form:target.type || 0,before:mana,listed:s.listed,seconds:s.seconds,
-      school:s.school,power:s.power},
+      tool:t.tool.wcid,modifier:known.get(t.tool.guid)?.conversion,
+      form:target.type || 0,before:mana,listed:s.listed,seconds:s.seconds,
+      school:s.school,power:s.power,...(t.travel && {travel:t.travel})},
       ()=>h.CastSpellAt(target.guid,s.id));
     if (!m.pending) h.releaseCast?.(OWNER);
   }
@@ -318,11 +349,16 @@ export function magicPractice(c,book,issue,request) {
     if (p?.kind!=="cast" || p.interrupted || !m.practice) return;
     if (e.kind===K.OBJECT_APPRAISED && p.examined && p.target===e.u32 &&
         appraisedEffect(h,m.practice.target,p.id)) p.appraised=true;
+    // Arrival can follow release of the cast claim. Travel still requires
+    // a debit and acknowledgement recorded under this exact claim.
+    if (p.travel && e.kind===K.TELEPORT_ARRIVED) return travel.event(p,e);
     if (h.castOwner?.()!==OWNER) return;
+    if (p.travel && travel.event(p,e)) return;
     if (e.kind===K.USE_DONE) p.ack=true;
     if (e.kind===K.USE_FAILED) {p.refused=true; p.code=e.u32;}
     if (e.kind===K.VITAL_MANA && Number.isFinite(e.f32) && e.u32<e.f32)
       p.debit=(p.debit || 0)+e.f32-e.u32;
+    if (p.travel) return;
     if (e.kind===K.CHAT_RECEIVED && [0,7].includes(e.u32b) && typeof e.text==="string" &&
         e.text.length<=512 && !/[\r\n]/.test(e.text)) {
       // A first-person system receipt may identify an enchanted item
@@ -342,6 +378,8 @@ export function magicPractice(c,book,issue,request) {
   }
   function receipt(p,items) {
     if (!m.practice || p.interrupted || p.refused || p.id!==m.practice.id) return false;
+    if (p.travel) return p.travel===m.practice.travel &&
+      (p.travel==="recall"?!!p.destination:p.travel==="link" && !!p.linked);
     const target=m.practice.target;
     if (!target.self && items && !find(items,target)) return false;
     const rows=rowsOf(h,target);
@@ -372,9 +410,10 @@ export function magicPractice(c,book,issue,request) {
       return;
     }
     const r=db.spells[p.id] ??= {attempts:0,success:0,forms:{},blocked:{}};
-    const implement=db.tools[p.tool] ??= {attempts:0,success:0,failures:0,listed:0,spent:0};
+    const implement=db.tools[toolKey(p.tool,p.modifier)] ??= {attempts:0,success:0,failures:0,listed:0,spent:0};
     r.at=implement.at=c.now;
     r.attempts++; implement.attempts++;
+    if (p.travel) travel.result(p,ok,r);
     if (p.debit>0) {
       r.mana=(r.mana || 0)+p.debit;
       r.metered=(r.metered || 0)+1;
@@ -388,21 +427,21 @@ export function magicPractice(c,book,issue,request) {
         r.paidMana=(r.paidMana || 0)+p.debit;
         r.paidSamples=(r.paidSamples || 0)+1;
       }
-      db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000};
+      if (!p.travel) db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000};
     } else {
       implement.failures++;
       r.next=c.now+Math.min(1800000,90000*2**Math.min(5,r.attempts-r.success-1));
       if (p.code===0x0402) {r.fizzles=(r.fizzles || 0)+1; r.lastFizzle=c.now;}
       if (p.code===0x0400) db.next=c.now+600000;
-      if (p.refused && p.form && ![0x400,0x401,0x402,0x1d].includes(p.code))
+      if (!p.travel && p.refused && p.form && ![0x400,0x401,0x402,0x1d].includes(p.code))
         r.blocked[p.form]=c.now+300000;
       if (!p.refused && (p.ack || p.debit>0)) {
         r.uncertain=(r.uncertain || 0)+1;
-        db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000,uncertain:true};
+        if (!p.travel) db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000,uncertain:true};
       }
     }
     cap(db.spells,96); cap(db.tools,16); cap(db.effects,128);
     abort(ok?"confirmed":p.refused?"refused":"unconfirmed");
   }
-  return {plan,step,busy,event,receipt,result,abort,needs:()=>practiceNeeds(db,book,c.stats,c.now)};
+  return {plan,step,busy,event,receipt,result,abort,travel,needs:()=>practiceNeeds(db,book,c.stats,c.now)};
 }

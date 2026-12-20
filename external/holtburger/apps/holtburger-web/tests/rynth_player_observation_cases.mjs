@@ -645,3 +645,166 @@ test("learning from a drop needs room, a new appraised lesson and no unfinished 
   h.has=()=>false;
   assert.equal(lessonRoom(h,items,known,8),false);
 });
+
+import { castingDrop } from "../rynth/cybernetic/player_magic.js";
+test("a found casting implement needs a usable improvement and a real reason to carry it",()=>{
+  const f=workshop();
+  const row=f.known.get(f.wand.guid);
+  let reply;
+  Object.assign(f.h,{TryGetObjectIntProperty:(_,k)=>k===1?0x8000:undefined,TryGetObjectWcid:()=>f.wand.wcid,
+    TryGetObjectDescFlags:()=>1,TryGetObjectAppraisal:()=>reply});
+  const verdict=(free=15)=>castingDrop(f.h,71,f.items,f.known,f.stats,free,f.book);
+  assert.equal(verdict(12),"skip");
+  assert.equal(verdict(),"pending");
+  const properties={ints:{ValidLocations:0x1000000},floats:{ManaConversionMod:.2}};
+  reply={guid:71,identifySuccess:true,properties};
+  assert.equal(verdict(),"pickup");
+  row.conversion=.2;
+  assert.equal(verdict(),"skip");
+  properties.floats.ManaConversionMod=.25;
+  properties.bools={Retained:true};
+  assert.equal(verdict(),"skip");
+  delete properties.bools;
+  properties.ints.ValidLocations=0;
+  assert.equal(verdict(),"skip");
+  properties.ints.ValidLocations=0x1000000;
+  assert.equal(verdict(),"pickup");
+  f.book.entries.clear();
+  assert.equal(verdict(),"skip");
+});
+
+test("lifetime results and XP cross the unsigned 32 bit boundary without growing the history",()=>{
+  const {db,study,enter,pay}=arena(), n=2**32-1;
+  db.bouts=db.paid=db.xp=n;
+  db.streams["out.melee"]={hit:n,damage:n,critical:n,peak:23};
+  db.streams["in.magic"]={resist:n};
+  const actor=enter();
+  study.event(action({type:"damageDealt",defenderName:"Actor",damage:12,criticalHit:true}));
+  study.event(line("You resist Actor's spell!"));
+  pay(actor,1800);
+  assert.equal(db.paid,n+1);
+  assert.equal(db.bouts,n+1);
+  assert.equal(db.xp,n+1800);
+  assert.equal(db.streams["in.magic"].resist,n+1);
+  assert.equal(db.streams["out.melee"].damage,n+12);
+  assert.equal(db.streams["out.melee"].critical,n+1);
+  assert.equal(Object.keys(db.profiles).length,1);
+  assert.equal(Object.keys(db.streams).length,2);
+});
+
+function traveller() {
+  const f=workshop();
+  f.spell.kind=6;
+  f.spell.seconds=0;
+  f.m.metrics={deaths:0};
+  f.m.portals={};
+  const pose={objCellId:0x21120001,x:3,y:6,z:1};
+  f.h.snap={pose};
+  const advanceToCast=(recall=true)=>{
+    f.c.now+=15000;
+    assert.ok(f.practice.plan(f.items,f.known,true,recall));
+    f.advance();f.settle();
+    f.advance();f.settle();
+    f.advance();f.advance();
+    assert.equal(f.m.pending.kind,"cast");
+    return f.m.pending;
+  };
+  return {...f,pose,advanceToCast};
+}
+
+test("an owned recall needs a recovery decision and a matched arrival after the cast",()=>{
+  for(const outcome of ["arrival","insufficient","targeted","unacknowledged","unpaid","late","refused","interrupted"]) {
+    const f=traveller();
+    assert.equal(f.begin(),false);
+    if (outcome==="insufficient") f.stats.vitals[5].current=1;
+    if (outcome==="targeted") f.spell.self=false;
+    if (["insufficient","targeted"].includes(outcome)) {
+      assert.equal(f.practice.plan(f.items,f.known,true,true),false);
+      assert.equal(f.actions.length,0);
+      continue;
+    }
+    const p=f.advanceToCast();
+    assert.equal(p.travel,"recall");
+    assert.equal(p.target,f.h.GetPlayerId());
+    if (outcome!=="unacknowledged") f.practice.event({kind:K.USE_DONE});
+    if (outcome!=="unpaid") f.practice.event({kind:K.VITAL_MANA,u32:13,f32:20});
+    assert.equal(f.practice.receipt(p,f.items),false);
+    if (outcome==="late") f.c.now+=16000;
+    if (outcome==="refused") f.practice.event({kind:K.USE_FAILED,u32:0x04a2});
+    if (outcome==="interrupted") p.interrupted=true;
+    const destination=0x13370001;
+    f.practice.event({kind:K.TELEPORT_ARRIVED,u32:destination});
+    const ok=f.practice.receipt(p,f.items);
+    assert.equal(ok,outcome==="arrival",outcome);
+    f.settle(ok);
+    f.restore();
+    assert.deepEqual(f.m.magic.effects,{});
+    if (ok) {
+      assert.equal(f.m.magic.spells[p.id].destination,destination);
+      f.c.now+=90001;
+      f.pose.objCellId=destination;
+      assert.equal(f.practice.travel.recall(),undefined);
+    }
+  }
+});
+
+test("a link requires an explicit missing binding, a unique family and a productive observed crossing",()=>{
+  for (const outcome of ["ready","refusal","unrelated","other-family","ambiguous","forgotten",
+      "wrong-map","no-return","unseen","dead","danger","moved","new-occupant","timeout","expired","restart"]) {
+    const f=traveller();
+    const link={id:127524,kind:5,category:f.spell.category,school:8,listed:7,self:false,targets:0x10010000};
+    f.book.entries.set(link.id,link);
+    const cell=0x12340001,portal="portal:8:test";
+    const pos={...f.pose,x:f.pose.x+5};
+    const target={guid:48,wcid:8,type:0x10000,portal};
+    const trip=f.m.portals[portal]={from:{...pos},cell,at:f.c.now,life:0};
+    f.c.visiblePortals=()=>outcome==="unseen"?[]:[target];
+    Object.assign(f.h,{TryGetObjectPosition:()=>pos,TryGetObjectWcid:()=>8,
+      TryGetObjectIntProperty:()=>0x10000,TryGetObjectDescFlags:()=>0x40000});
+    f.practice.travel.arrived(portal);
+    for (let k=0;k<(outcome==="no-return"?2:3);k++)
+      f.practice.travel.paid({gain:50,pose:{objCellId:outcome==="wrong-map"?0x13340001:cell}});
+    assert.equal(trip.paid || 0,outcome==="wrong-map"?0:outcome==="no-return"?2:3);
+    assert.equal(f.begin(),false);
+    const recall=f.advanceToCast();
+    f.practice.event({kind:K.CHAT_RECEIVED,u32:outcome==="refusal"?0x04a2:0x04a3,u32b:outcome==="unrelated"?3:7});
+    assert.equal(f.practice.receipt(recall),false);
+    f.settle(false);
+    f.restore();
+    f.c.now+=100000;
+    if (outcome==="other-family") link.category++;
+    if (outcome==="ambiguous") f.book.entries.set(93,{...link,id:93});
+    if (outcome==="forgotten") f.h.TryGetKnownSpells=()=>[f.spell.id];
+    if (outcome==="dead") f.m.metrics.deaths++;
+    if (outcome==="danger") f.m.danger={[cell]:f.c.now+9999999};
+    if (outcome==="expired") f.c.now+=1800001;
+    if (outcome==="restart") {f.restart(); assert.equal(f.begin(),false); continue;}
+    if (!["ready","timeout","moved","new-occupant"].includes(outcome)) {
+      assert.equal(f.begin(),false,outcome);
+      continue;
+    }
+    if (outcome==="moved" || outcome==="new-occupant") {
+      assert.equal(f.begin(),true);
+      if (outcome==="moved") pos.x+=9;
+      else f.h.TryGetObjectWcid=()=>34;
+      f.advance();
+      f.restore();
+      assert.equal(f.actions.filter(a=>a[0]==="cast").length,1);
+      continue;
+    }
+    const p=f.advanceToCast(false);
+    assert.equal(p.travel,"link");
+    assert.equal(p.target,48);
+    f.practice.event({kind:K.USE_DONE});
+    f.practice.event({kind:K.CHAT_RECEIVED,u32:0x04a1,u32b:3});
+    assert.equal(f.practice.receipt(p),false);
+    if (outcome==="ready") f.practice.event({kind:K.CHAT_RECEIVED,u32:0x04a1,u32b:7});
+    const ok=f.practice.receipt(p);
+    assert.equal(ok,outcome==="ready");
+    f.settle(ok);
+    f.restore();
+    assert.deepEqual(f.m.magic.effects,{});
+    f.c.now+=120000;
+    assert.equal(f.begin(),false);
+  }
+});

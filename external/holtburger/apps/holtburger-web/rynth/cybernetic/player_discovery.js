@@ -477,6 +477,7 @@ export function discovery(c) {
     db.smaller.kills++;
     db.smaller.total+=gain;
     db.smaller.high=Math.max(db.smaller.high || 0,level);
+    if (level<.7*m.level) db.smaller.lower=(db.smaller.lower || 0)+1;
     db.smaller.at=c.now;
   }
   function endSearch(reason) {
@@ -520,6 +521,51 @@ export function discovery(c) {
     return !!(!db.outing && context()==="outside" && ground && run?.kills>=16 &&
       c.now-run.start>=300000 && c.now-run.at<=90000 && distance(host.snap.pose,ground)<=75 &&
       m.lossAt==null && !m.recentDeaths?.some(at=>c.now-at<600000) && !(m.cooldown.outing>c.now));
+  }
+  // An observed entrance is a lead for an outdoor walk. A visit still
+  // needs the current object, its own successful appraisal and the usual
+  // travel checks. Neither a label nor an unknown destination says that
+  // the trip would be profitable.
+  function opening(p,key,request) {
+    if (context()!=="outside" || !p.wcid || isEnvCellId(p.objCellId) || !(p.distance<=72) ||
+        m.portals[key] || m.places[key]?.failures || m.cooldown[key]>c.now || m.danger[tile(p)]>c.now) return false;
+    const a=host.TryGetObjectAppraisal?.(p.guid);
+    if (!a?.identifySuccess || a.guid!==p.guid) {
+      if (!a && request) request(p.guid,"entrance:"+p.guid,30000);
+      return false;
+    }
+    const props=a.properties || {}, ints=props.ints || {};
+    const min=ints.MinLevel ?? ints[86] ?? host.TryGetObjectIntProperty?.(p.guid,86) ?? 0;
+    const max=ints.MaxLevel ?? ints[87] ?? host.TryGetObjectIntProperty?.(p.guid,87) ?? 0;
+    if (!Number.isInteger(min) || !Number.isInteger(max) || !(m.level>0) || min>m.level ||
+        max>0 && max<m.level || props.strings?.QuestRestriction || props.strings?.[37]) {
+      if (db.openings) delete db.openings[key];
+      return false;
+    }
+    const rows=db.openings ??= {}, old=rows[key];
+    if (!old || c.now-old.at>=30000 || min!==old.min || max!==old.max) {
+      rows[key]={...pos(p),min,max,at:c.now};
+      trim(rows,32);
+    }
+    return true;
+  }
+  function entranceLead(ground,radius) {
+    if (m.cooldown.untriedPortal>c.now || m.cooldown.portal>c.now) return;
+    let best;
+    for (const [key,p] of Object.entries(db.openings || {})) {
+      if (p.at>c.now || c.now-p.at>3600000 || m.portals[key] || m.places[key]?.failures ||
+          m.cooldown[key]>c.now || m.danger[tile(p)]>c.now || p.min>m.level || p.max>0 && p.max<m.level) continue;
+      const d=distance(p,ground);
+      if (d>50 && d<=radius-12 && (!best || d<best.distance)) best={key,toward:pos(p),distance:d};
+    }
+    return best;
+  }
+  function canTryPortal(p,key,continuing=false) {
+    const t=db.outing;
+    return !!(t?.lowCost && !t.back && !t.unsafe && !t.dry && c.now-t.start<t.outbound &&
+      (!t.toward || t.entrance===key) && (continuing || !(m.cooldown.untriedPortal>c.now)) &&
+      m.lossAt==null && !m.recentDeaths?.some(at=>c.now-at<600000) &&
+      p.distance<=48 && distance(t.home,p)<=t.radius && opening(p,key));
   }
   // One occasional return toward an area with substantially more
   // evidence than home. Count only this character's recent paid sites,
@@ -574,29 +620,46 @@ export function discovery(c) {
       const run=db.smaller;
       if (!ready || unsafe || !canExplore(ground)) return;
       const prior=(!db.range || c.now-db.range.at>=2700000) && previousGround(ground,run);
-      const proven=run.high>0 && run.high<.7*m.level && roomToExplore(m.encounters,c.now,m.level);
+      // A few wins just under the peer band need not outweigh the cost
+      // of the entire run. A peer still ends the run outright.
+      const smaller=run.high>0 && run.high<.8*m.level &&
+        (run.high<.7*m.level || run.lower>=.85*run.kills);
+      const proven=smaller && roomToExplore(m.encounters,c.now,m.level);
       const previous=prior ? clamp(Math.ceil((prior.distance-200)/180),1,3) :
-        run.high>0 && run.high<.7*m.level && db.range && c.now-db.range.at<2700000 ?
+        (proven || run.high>0 && run.high<.7*m.level) && db.range && c.now-db.range.at<2700000 ?
         clamp(db.range.count-1,0,3) : 0;
       // Health, paid encounters and actual contacts must all support
       // a wider first leg. Every step and pull keeps its usual gates.
       const depth=Math.max(previous,proven?1:0);
       const radius=300+180*depth, outbound=75000+30000*depth;
       const destination=prior || depth>0 && previousGround(ground,run,radius);
+      const entrance=proven && !destination && entranceLead(ground,radius);
       db.outing={home:pos(ground),start:c.now,mean:run.total/run.kills,kills:0,total:0,better:0,peak:0,
-        rate:run.total/Math.max(1,c.now-run.start),radius,outbound,duration:outbound+75000+20000*depth};
+        rate:run.total/Math.max(1,c.now-run.start),radius,outbound,duration:outbound+75000+20000*depth,
+        ...(proven && {lowCost:true})};
       m.cooldown.outing=c.now+(proven?420000:720000)+120000*depth;
       if (destination) {
         db.outing.toward=destination.toward;
         m.cooldown.priorField=c.now+3600000;
+      } else if (entrance) {
+        db.outing.toward=entrance.toward;
+        db.outing.entrance=entrance.key;
       }
       c.emit("outing-start",{kills:run.kills,mean:db.outing.mean,radius,...(proven && {lowCost:true}),
+        ...(entrance && {basis:"entrance",distance:entrance.distance}),
         ...(destination && {basis:prior?"frequency":"yield",distance:destination.distance,
           support:destination.support,local:destination.local})});
       delete db.smaller;
     }
     const t=db.outing, d=distance(pose,t.home);
     t.peak=Math.max(t.peak,Math.round(d));
+    if (t.entrance && (m.cooldown.untriedPortal>c.now || m.cooldown[t.entrance]>c.now ||
+        !db.openings?.[t.entrance] || distance(pose,t.toward)<=36)) {
+      // A remembered entrance cannot keep the player circling its
+      // location. Let the live survey and ordinary scouting take over.
+      delete t.toward;
+      delete t.entrance;
+    }
     if (!t.unsafe && (unsafe || t.toward && m.danger[tile(t.toward)]>c.now)) {
       t.unsafe=true;
       t.reason=typeof unsafe==="string"?unsafe:"hazard";
@@ -779,6 +842,7 @@ export function discovery(c) {
     }
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,
+    opening,canTryPortal,
     reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,canExplore,outing,offCourse,caution,loop,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

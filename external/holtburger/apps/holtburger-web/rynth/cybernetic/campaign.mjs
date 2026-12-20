@@ -46,7 +46,7 @@ function policyDigest() {
   const files = ["../bot.js","../webhost.js","../loot_loop.js","../combat_loop.js",
     "../indoor_router.js","../supervisor.cjs","../router.js","../kernel.js","../nav_frame.js",
     "player_signals.js","player_motion.js","player_encounters.js","../../plugins/stance-toggle.js",
-    "player_book.js","player_magic.js","../../ui/ac_spell_target_type.js","../../scene3d/spell_range.js",
+    "player_book.js","player_magic.js","player_travel.js","../../ui/ac_spell_target_type.js","../../scene3d/spell_range.js",
     "player.js","player_discovery.js","regression.js","player_stairs.js","player_passage.js","player_interactions.js","player_logout.js","player_ranking.js","player_policy.js","player_equipment.js","player_controller.js","protocol.js","profile.mjs","campaign.mjs",
     "memory.js","planner.js","trail.js","learning.js","evaluate.mjs","outdoor.js","terrain.js","doors.js","streets.js","../../plugins/commerce_logic.js"];
   for (const file of files) hash.update(file).update(readFileSync(join(base,file)));

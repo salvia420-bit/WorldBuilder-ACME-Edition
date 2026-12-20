@@ -3411,3 +3411,79 @@ test("checking for a lesson near reserve is limited to a matching fresh kill wit
   assert.equal(loot.allowSearch(97,{}),true);
   assert.equal(f.events.filter(e=>e.type==="lesson-search").length,2);
 });
+
+test("a profitable safe run can prompt a fresh, appraised, untried crossing",()=>{
+  for(const mode of ["ready","short","returning","supply","recent","entered","blocked","missing","restricted","quest","threat"]) {
+    const rows={1:{wcid:701,flags:0x40000,itemType:65536,distance:14}};
+    const f=widerField(rows), p=f.h.snap.pose;
+    const key="portal:701:"+tile({...p,x:p.x+14});
+    f.memory.progress=335000;
+    const ints={MinLevel:mode==="restricted"?40:3};
+    const strings=mode==="quest"?{QuestRestriction:"condition"}:{};
+    if (mode!=="missing") f.h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints,strings}});
+    f.trip.lowCost=mode!=="short";
+    if (mode==="returning") f.trip.back=true;
+    if (mode==="supply") f.c.pack=()=>({free:15,kitUses:2});
+    if (mode==="recent") f.memory.cooldown.untriedPortal=400000;
+    if (mode==="entered") f.memory.portals[key]={at:119000,life:0};
+    if (mode==="blocked") f.memory.places[key]={at:129000,failures:1};
+    if (mode==="threat") rows[2]={name:"A",flags:20,wcid:321,distance:10,level:15};
+    f.step(338000);
+    assert.equal(f.c.goal?.kind==="portal",mode==="ready",mode);
+    if (mode!=="ready") continue;
+    assert.equal(f.c.goal.key,key);
+    assert.ok(f.c.goal.untried);
+    assert.ok(f.memory.cooldown.untriedPortal>338000);
+    assert.equal(f.memory.portals[key],undefined);
+    ints.MaxLevel=2;
+    f.step(338600);
+    assert.equal(f.c.goal,undefined);
+    assert.equal(f.memory.portals[key],undefined);
+    assert.equal(f.calls.length,0);
+  }
+});
+
+test("an entrance sighting is only a bounded direction, never a remote crossing",()=>{
+  const f=familiarField(), m=f.memory, model=f.c.interactions.model;
+  const p=f.h.snap.pose;
+  f.combat.mode=2;
+  const study=f.c.encounters;
+  f.c.now=320000;
+  for(let i=0;i<12;i++) {
+    const actor={guid:81,wcid:236,level:15,at:f.c.now};
+    study.begin();study.see(actor,"a");study.track(actor);
+    for (const e of [{type:"evadedAttacker",attackerName:"A"},{type:"damageDealt",defenderName:"A",damage:8}])
+      study.event({kind:K.COMBAT_EVENT,text:JSON.stringify(e)});
+    f.c.now+=1000;
+    study.kill(actor.guid,1);study.award({wcid:236,gain:82});
+  }
+  f.h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MaxLevel:43}}});
+  p.objCellId+=0x01000000;
+  const seen={...p,kind:"portal",distance:15,x:p.x+15};
+  for(let i=1;i<=45;i++) {
+    seen.guid=i+30;
+    seen.wcid=i;
+    assert.ok(model.opening(seen,"portal:"+i+":"+tile(seen)));
+    f.c.now+=1;
+  }
+  p.objCellId-=0x01000000;
+  assert.equal(Object.keys(m.discovery.openings).length,32);
+  const row=Object.values(m.discovery.openings)[0];
+  assert.equal(row.guid,undefined);
+  assert.equal(row.wcid,undefined);
+  f.c.now=337000;
+  f.memory.metrics.lastXpMs=f.c.now;
+  f.step(f.c.now);
+  assert.equal(f.c.goal.kind,"scout");
+  assert.ok(f.c.goal.distance<=55);
+  assert.equal(f.c.goal.guid,undefined);
+  assert.ok(m.discovery.outing.entrance);
+  assert.equal(m.discovery.outing.toward.objCellId,seen.objCellId);
+  assert.ok(Math.cos(f.c.goal.bearing)>.5);
+  f.c.finish("success");
+  p.objCellId=seen.objCellId;
+  f.step(358000);
+  assert.equal(m.discovery.outing.entrance,undefined);
+  assert.notEqual(f.c.goal?.kind,"portal");
+  assert.equal(f.calls.length,0);
+});

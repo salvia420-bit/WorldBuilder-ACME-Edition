@@ -16,7 +16,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { learned, lessonDrop, lessonFromPack, lessonRoom, spellbook } from "./player_book.js";
-import { magicPractice } from "./player_magic.js";
+import { castingDrop, magicPractice } from "./player_magic.js";
 import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
@@ -211,7 +211,12 @@ export function drivePlayer(c) {
     if (m.recentDeaths.length>=3) kernel.holdForOperator();
   };
   c.arrived=cell=>{
-    practice.abort("arrival");
+    const returning=m.pending?.travel==="recall" && cell && m.pending.destination===cell;
+    if (!returning) {
+      if (m.pending?.travel) m.pending.interrupted=true;
+      practice.abort("arrival");
+    }
+    practice.travel.arrived(c.goal?.kind==="portal"?c.goal.key:undefined);
     study.reset();
     endPreparation("arrival");
     streak=undefined;
@@ -230,6 +235,7 @@ export function drivePlayer(c) {
   };
   c.award=(e)=>{
     study.award(e);
+    practice.travel.paid(e);
     const estimate=m.types[e.wcid];
     const inferred=!e.creatureLevel && !estimate?.variable ? estimate?.level : undefined;
     model.earned(e.wcid,e.gain,e.creatureLevel || inferred);
@@ -244,6 +250,8 @@ export function drivePlayer(c) {
   // A WCID is shared by spawns. Without one, keep the cooldown local to this GUID.
   const idKey=p=>p.wcid ? "creature:"+p.wcid : p.guid;
   const levelOf=p=>p.level ?? p.estimate;
+  c.visiblePortals=()=>live.filter(p=>p.kind==="portal" && p.wcid && p.distance<=8 && !blocked(objectKey(p)))
+    .map(p=>({guid:p.guid,wcid:p.wcid,type:p.type,portal:objectKey(p)}));
   function request(guid,key=guid,delay=60000) {
     if (c.exiting || !guid || assess>c.now || c.now-(requested.get(key) ?? -Infinity)<delay) return;
     requested.set(key,c.now);
@@ -344,6 +352,8 @@ export function drivePlayer(c) {
       const prospect=live.find(p=>p.kind==="creature" && !p.avoid && p.distance>24 &&
         p.distance<=80 && p.estimate>0 && p.estimate<=m.level*1.2);
       if (prospect) request(prospect.guid,idKey(prospect),15000);
+      if (!m.pending && !practice.busy() && (m.discovery.smaller || m.discovery.outing?.lowCost))
+        for (const p of live) if (p.kind==="portal") model.opening(p,objectKey(p),request);
     }
     const here=tile(pose);
     if (!m.visits[here]) m.metrics.discoveries++;
@@ -360,6 +370,7 @@ export function drivePlayer(c) {
       cap(m.visits,2048); cap(m.places,1024); cap(m.types,512); cap(m.vendors,128); cap(m.portals,128);
       for (const rows of [m.cooldown,m.danger]) for (const key in rows) if (rows[key]<=c.now) delete rows[key];
       emit("survey",{...survey,appraised:known.size,carried:items.length,
+        portals:live.filter(p=>p.kind==="portal").length,
         estimated:live.filter(p=>p.estimate).length,
         inBand:live.filter(p=>levelOf(p)>0 && levelOf(p)<=1.2*m.level && !p.avoid).length});
       lastSurvey=c.now;
@@ -375,6 +386,13 @@ export function drivePlayer(c) {
   const hp=()=>fraction(c.stats?.vitals[1]), stam=()=>fraction(c.stats?.vitals[3]);
   const ready=()=>!c.exiting && !c.suspended && !!c.stats && h.IsPlayerReady() && !portalSpaceActive(h) && m.recoveringSince==null;
   const travelReady=()=>!blocked("portal") && hp()>.95 && stam()>.8 && !combat.underAttack();
+  function tryEntrance(p,key,continuing=false) {
+    return !!(p && p.kind==="portal" && objectKey(p)===key && ready() && travelReady() &&
+      !escape && !rest && !combat.locked && !returns.length && !social.lootTask() && !interested() &&
+      !practice.busy() && !m.pending && c.pack().kitUses>=6 && model.canTryPortal(p,key,continuing) &&
+      !live.some(t=>t.kind==="creature" && (t.distance<30 || distance(t,p)<24)) &&
+      !exposed(h.snap.pose,p,live));
+  }
   function returnRoutes(pose) {
     const died=m.recentDeaths?.at(-1);
     if (died==null || !travelReady()) return [];
@@ -516,8 +534,11 @@ export function drivePlayer(c) {
       if (!ready() || escape || m.pending || !(room>3)) return "skip";
       const wanted=social.wantsLoot(guid);
       if (wanted!=null) return wanted?"pickup":"skip";
-      if (h.TryGetObjectIntProperty(guid,1)===0x2000)
+      const type=h.TryGetObjectIntProperty(guid,1);
+      if (type===0x2000)
         return lessonDrop(h,guid,h.TryGetPlayerInventory(),known,c.stats,room,blocked);
+      if (type===0x8000)
+        return castingDrop(h,guid,h.TryGetPlayerInventory(),known,c.stats,room,book);
       return ordinaryDrop(h,guid,items,known,c.stats,room);
     };
     // Let the loot loop request an appraisal and apply its normal timeout.
@@ -561,6 +582,7 @@ export function drivePlayer(c) {
       }
     }
     if (ok) {
+      if (p.travel==="recall") m.cooldown.recall=c.now+900000;
       const key={raise:"raises",buy:"purchases",sell:"sales",heal:"recoveries"}[p.kind];
       if (key) m.metrics[key]++;
       if (p.kind==="give" && p.interaction) deliveryAt=c.now;
@@ -820,7 +842,7 @@ export function drivePlayer(c) {
     const options=[];
     const add=(g,priority)=>{
       const d=distance(pose,g);
-      if (field && !g.returnPortal && !g.recheck && (!committed(g) ||
+      if (field && !g.returnPortal && !g.recheck && !g.untried && (!committed(g) ||
           g.kind==="portal" || g.kind==="shop" && (d>3 || !suppliesLow()))) return;
       if (blocked(g.key) || !Number.isFinite(d) || (!escape && m.danger[tile(g)]>c.now)) return;
       if (skirting && !g.returnPortal && !g.contact && !g.interaction &&
@@ -910,7 +932,8 @@ export function drivePlayer(c) {
           // only the quest delay, leaving any later safety cooldown intact.
           if (recheck && needsQuest(prev.outcome) && m.cooldown[key]===prev.at+questBackoff)
             delete m.cooldown[key];
-          if (recheck || c.now-m.progress>120000) add({...p,key,recheck},recheck?106+model.accessBonus(p.wcid):32);
+          if (!recheck && tryEntrance(p,key)) add({...p,key,untried:true},78);
+          else if (recheck || c.now-m.progress>120000) add({...p,key,recheck},recheck?106+model.accessBonus(p.wcid):32);
         }
       }
       for (const site of Object.values(m.sites)) if (c.now-site.at>45000 && c.now-site.at<3600000 &&
@@ -1009,6 +1032,7 @@ export function drivePlayer(c) {
     }
     if (g.bearing!=null && !escape) m.bearing=g.bearing;
     c.goal={...g,start:c.now,xp:m.lastXp};
+    if (g.untried) m.cooldown.untriedPortal=c.now+1800000;
     if (!escape) model.selected(c.goal);
     if (indoor) c.goal.enteredRooms=new Set([pose.objCellId]);
     emit("decision",{...g,source:origin(g),retreat:!!escape,...(field && {field:true}),
@@ -1027,13 +1051,26 @@ export function drivePlayer(c) {
     }
     return false;
   }
+  function recoverRoute(reason) {
+    // The spell is an alternative only after ordinary travel is already
+    // stranded. A failed trial leaves the regular recovery available.
+    if (!blocked("spellRecall") && h.GetCurrentCombatMode()===1 && practiceSafe() &&
+        !returns.length && !social.interested(committed) && clearSpot(h.snap.pose) &&
+        practice.plan(items,known,true,true)) {
+      m.cooldown.spellRecall=c.now+900000;
+      stop();
+      return;
+    }
+    if (typeof h.RecallToLifestone!=="function") return;
+    m.cooldown.recall=c.now+900000;
+    return issue({kind:"recall",key:"recall",reason},()=>h.RecallToLifestone());
+  }
   function walk(pose) {
     if (c.goal && expired(c.goal,pose)) c.finish("timeout");
     if (!c.goal && !escape && !loading && !returns.length && !blocked("recall") && !combat.locked && !combat.underAttack() &&
         !social.interested(committed) && clearSpot(pose) && model.stranded(tile(pose)) &&
         typeof h.RecallToLifestone==="function") {
-      m.cooldown.recall=c.now+900000;
-      return issue({kind:"recall",key:"recall",reason:"blocked approaches"},()=>h.RecallToLifestone());
+      return recoverRoute("blocked approaches");
     }
     if (!c.goal) choose(pose);
     const g=c.goal;
@@ -1044,8 +1081,7 @@ export function drivePlayer(c) {
       // dry spell on another map is not evidence that this room is sealed.
       noRouteSince ??= c.now;
       if (!loading && c.now-noRouteSince>30000 && c.now-m.progress>180000 && !blocked("recall") && !combat.underAttack()) {
-        m.cooldown.recall=c.now+900000;
-        issue({kind:"recall",key:"recall"},()=>h.RecallToLifestone());
+        recoverRoute("no route");
       }
       return;
     }
@@ -1091,6 +1127,7 @@ export function drivePlayer(c) {
         target.distance>24 && !target.level)) return c.finish("unsafe");
     if (g.kind==="portal") {
       if (target?.kind!=="portal") return c.finish("lost");
+      if (g.untried && !tryEntrance(target,g.key,true)) return c.finish("unsafe");
       if (combat.underAttack() || hp()<=.95 || stam()<=.8) return c.finish("unsafe");
       // Give the router's contact leg a chance to trigger travel. A nearby
       // point or a successful click alone cannot establish an arrival.
@@ -1190,7 +1227,7 @@ export function drivePlayer(c) {
   }
   function practiceSafe(rested=true) {
     return !rest && !shop && !escape && !m.armorTrial && !combat.locked && !combat.underAttack() &&
-      !busyLoot() && !c.goal?.interaction && !c.goal?.returnPortal && !c.goal?.issued &&
+      !busyLoot() && !c.goal?.interaction && !c.goal?.returnPortal && !c.goal?.untried && !c.goal?.issued &&
       hp()>=.95 && stam()>=(rested ? .75 : .55) && !live.some(p=>p.kind==="creature" && p.distance<30);
   }
   function tick() {
