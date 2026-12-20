@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+root=$HOME/.local/state/wb-headless
+cd "$root"
+app=$HOME/projects/WorldBuilder-ACME-Edition/external/holtburger/apps/holtburger-web
+export DERETH_HOME="$root/players"
+pilot=$(cat player-id 2>/dev/null || true)
+[[ ${1:-} == select || $pilot =~ ^player-[a-f0-9]{32}$ ]] || exit 1
+launcher=supervise.py
+if [[ -e host-lab ]]; then launcher=lab.py; fi
+export PATH="$root/node/bin:$HOME/.dotnet:/usr/local/bin:/usr/bin:/bin"
+cg=/sys/fs/cgroup/dev/builds
+case "${1:-status}" in
+    select)
+        shift
+        exec python3 -B "$root/select_player.py" "$@"
+        ;;
+    memory) exec python3 -B "$root/memory_guard.py" status ;;
+    verify)
+        exec python3 -B "$app/rynth/cybernetic/player_check.py" "$DERETH_HOME/$pilot/campaign.sqlite"
+        ;;
+    status|report|evaluate)
+        if [[ -e paused ]]; then echo 'Automatic play paused'
+        elif [[ -e memory-trip.json && $(($(date +%s)-$(stat -c%Y memory-trip.json))) -lt 900 ]]; then echo 'Memory cooldown. Run wb-memory for details.'
+        elif flock -n lock true; then echo 'Waiting for the next start check'
+        else echo 'Local supervisor active'; fi
+        if [[ -f players/$pilot/campaign.sqlite ]]; then
+            action=${1:-status}
+            cd "$app"
+            node --no-warnings rynth/cybernetic/campaign.mjs "${action/status/inspect}" "$pilot" | python3 -m json.tool
+        fi
+        ;;
+    pause|stop)
+        touch paused
+        echo 'Automatic play paused. Waiting for the campaign to save and close.'
+        flock -w 180 lock true
+        ;;
+    start|resume)
+        if [[ -f paused ]]; then
+            python3 -B - "$DERETH_HOME/$pilot/campaign.sqlite" <<'RESUME'
+import sqlite3,sys
+with sqlite3.connect(f'file:{sys.argv[1]}?mode=rw',uri=True) as db:
+    db.execute('UPDATE campaign SET paused=0 WHERE owner IS NULL AND paused=1')
+RESUME
+        fi
+        rm -f paused
+        nohup setsid "$root/wb-bot" run </dev/null >>logs/supervisor.log 2>&1 &
+        echo 'Requested local play. Check wb-bot status for progress.'
+        ;;
+    tick)
+        [[ ! -e paused ]] || exit 0
+        if [[ -e failed && $(($(date +%s)-$(stat -c%Y failed))) -lt 900 ]]; then exit 0; fi
+        nohup setsid "$root/wb-bot" run </dev/null >>logs/supervisor.log 2>&1 &
+        ;;
+    run)
+        exec 9>lock
+        flock -n 9 || exit 0
+        [[ ! -e paused && ( ! -f host-lab || -f seeded ) ]] || exit 0
+        [[ -w $cg/cgroup.procs && $(cat "$cg/memory.max") == 3758096384 && -z $(cat "$cg/cgroup.procs") ]] || exit 0
+        [[ $(free -m | awk '/^Mem:/{print $7}') -ge 2560 && $(df -BM / | awk 'END{print $4+0}') -gt 18432 ]] || exit 0
+        mountpoint -q /mnt/wbterminal1 || mountpoint -q /mnt/wbterminal2 || exit 0
+        if pgrep -x 'rustc|cargo|wasm-pack|chrome|chrome-headless' >/dev/null; then exit 0; fi
+        ulimit -c 0
+        exec python3 -B "$root/memory_guard.py" bot env -i HOME="$HOME" USER="${USER:-wbterminal}" PATH="$PATH" LANG=C.UTF-8 \
+          DOTNET_ROOT="$HOME/.dotnet" DOTNET_PROCESSOR_COUNT=2 DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+          DERETH_HOME="$DERETH_HOME" RYNTH_URL=http://127.0.0.1:18765/apps/holtburger-web/index.html \
+          PYTHONDONTWRITEBYTECODE=1 python3 -u "$root/$launcher"
+        ;;
+    *) echo 'Usage: wb-bot [status|memory|pause|resume|report|evaluate|verify|select PROFILE LOGIN [--lab]]' >&2; exit 2 ;;
+esac

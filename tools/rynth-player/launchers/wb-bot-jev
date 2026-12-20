@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Preview one offline Jev study or explicitly request a paid foreground review."""
+import argparse
+import os
+from pathlib import Path
+import re
+import resource
+import signal
+import subprocess
+import sys
+
+
+HOME = Path.home()
+ROOT = HOME / ".local/state/wb-headless"
+APP = HOME / "projects/WorldBuilder-ACME-Edition/external/holtburger/apps/holtburger-web"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--live", action="store_true", help="Use OpenRouter and the local key file. May incur charges.")
+    parser.add_argument("--minutes", type=int, default=25, help="Paid session length in minutes (1–1440)")
+    args = parser.parse_args()
+    if not 1 <= args.minutes <= 1440:
+        parser.error("Choose a duration between 1 and 1440 minutes")
+    os.umask(0o077)
+    sys.path.insert(0, str(ROOT))
+    import memory_guard
+    memory_guard.optional_entry()
+    if (ROOT / "paused").exists():
+        sys.exit("Campaign paused")
+    limit = 384 * 1024**2
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    pilot = (ROOT / "player-id").read_text().strip()
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", pilot):
+        sys.exit("Invalid campaign ID")
+    env = {
+        "HOME": str(HOME),
+        "DERETH_HOME": str(ROOT / "players"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PATH": f"{ROOT / 'node/bin'}:/usr/local/bin:/usr/bin:/bin",
+    }
+    command = [sys.executable, "-B", "rynth/cybernetic/jev_field.py", pilot, "--no-replay"]
+    if args.live:
+        command.extend(("--live", "--private-key-file", "--minutes", str(args.minutes)))
+
+    # The reviewer is the only process that ever opens the key. No pty,
+    # environment credential, command-line key, echoed input or prompt matching.
+    child = subprocess.Popen(command, cwd=APP, env=env, stdin=subprocess.DEVNULL)
+
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        while child.poll() is None:
+            if not memory_guard.optional_ok() or (ROOT / "paused").exists():
+                return 75
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        return child.returncode
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

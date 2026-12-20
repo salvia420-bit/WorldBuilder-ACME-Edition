@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Explicitly request a paid background review of an active, unpaused campaign."""
+import fcntl
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+HOME = Path.home()
+ROOT = HOME / ".local/state/wb-headless"
+JEV_LOCK = ROOT / "players/jev-monitor.lock"
+LOG = ROOT / "logs/jev.log"
+
+
+def main():
+    if sys.argv[1:] != ["--live"]:
+        raise SystemExit("Paid observer disabled. Use wb-bot-jev for a local preview.")
+    sys.path.insert(0, str(ROOT))
+    import memory_guard
+    camp = ROOT / "players" / (ROOT/"player-id").read_text().strip() / "campaign.sqlite"
+    if (ROOT / "paused").exists() or not memory_guard.optional_ok(starting=True):
+        return
+    lock_path = ROOT / "lock"
+    if not lock_path.exists():
+        return
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            return
+    if not JEV_LOCK.exists():
+        JEV_LOCK.touch(mode=0o600, exist_ok=True)
+    with JEV_LOCK.open("a") as monitor:
+        try:
+            fcntl.flock(monitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        else:
+            fcntl.flock(monitor, fcntl.LOCK_UN)
+    try:
+        with sqlite3.connect(f"file:{camp}?mode=ro", uri=True) as db:
+            owner = db.execute("SELECT owner FROM campaign WHERE paused=0").fetchone()
+            sample = db.execute("SELECT time FROM events WHERE type='sample' ORDER BY seq DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return
+    if not owner or not owner[0] or not sample or time.time() * 1000 - sample[0] > 20000:
+        return
+    os.umask(0o077)
+    with LOG.open("ab") as out:
+        child = subprocess.Popen(
+            [str(HOME / ".local/bin/wb-bot-jev"), "--live"],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    (ROOT / "logs/jev.pid").write_text(str(child.pid) + "\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,5 +1,7 @@
 # rynth/ — RynthSuite bot brain, ported to holtburger-web
 
+For the independent player, start with [the local setup](../../../../../tools/rynth-player/README.md) and [the player's evidence rules](cybernetic/PLAYER.md). The guided experiments and VT features described below use different inputs.
+
 The RynthAi bot (RynthSuite, ~51.5k C# lines driving the retail acclient) reimplemented
 against holtburger-web through the reimplemented `RynthCoreHost` seam.
 

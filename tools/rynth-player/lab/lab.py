@@ -1,0 +1,95 @@
+"""Optional laboratory owner. No player login, journal or decision API."""
+import json, os, signal, subprocess as sp, sys, time
+from pathlib import Path
+import database
+import memory_guard as guard
+from database import R
+from snapshot import snapshot
+RUN=R/'ace/Source/ACE.Server/bin/x64/Release/net10.0'
+PAUSE=R/'paused'
+STOP=False
+def stop(*_):
+    global STOP
+    STOP=True
+def log(*args): print(*args, flush=True)
+def child(args,name,cwd=R,console=False):
+    with (R/'logs'/f'{name}.log').open('ab') as out:
+        p=sp.Popen(args,cwd=cwd,stdin=sp.PIPE if console else sp.DEVNULL,stdout=out,stderr=sp.STDOUT)
+    (R/'logs'/f'{name}.pid').write_text(str(p.pid)+'\n')
+    return p
+
+def finish(p,command=None,wait=60):
+    if not p or p.poll() is not None: return
+    try:
+        if command:
+            p.stdin.write(command)
+            p.stdin.flush()
+        else: p.terminate()
+        p.wait(timeout=wait)
+    except (BrokenPipeError,sp.TimeoutExpired):
+        if p.poll() is None:
+            log('Timed out stopping',p.pid)
+            p.terminate()
+            try: p.wait(timeout=15)
+            except sp.TimeoutExpired: p.kill(); p.wait()
+
+def check_private():
+    cfg=json.loads((RUN/'Config.js').read_text())
+    assert cfg['Server']['Accounts']['DefaultAccessLevel']==0
+    assert cfg['Server']['Network']['Host']=='127.0.0.1' and cfg['Server']['Network']['Port']==19000
+    assert all(c['Host']=='127.0.0.1' and c['Port']==13306 for c in cfg['MySql'].values())
+    if database.query('select count(*) from ace_auth.account where accessLevel=5')!='1':
+        raise RuntimeError('ACE administrator guard failed')
+    if database.query("select count(*) from ace_auth.account where accountName!='reserved-local-admin' and accessLevel!=0")!='0':
+        PAUSE.touch()
+        raise RuntimeError('Unexpected ACE account permissions')
+
+
+def main():
+    if not guard.member(guard.BUILD) or not guard.capped(guard.BUILD):
+        raise RuntimeError('Missing memory cap')
+    guard.workload_score(300)
+    if STOP or PAUSE.exists() or guard.reason(guard.sample()): return
+    cfg=json.loads((R/'player.json').read_text())
+    if (cfg['host'],cfg['port'])!=('127.0.0.1',19000): raise RuntimeError('Disable lab host for another target')
+    db=ace=client=None
+    try:
+        db=database.start()
+        database.ready(db)
+        if STOP or PAUSE.exists() or guard.reason(guard.sample()): return
+        check_private()
+        logfile=R/'logs/ace.log'
+        offset=logfile.stat().st_size if logfile.exists() else 0
+        ace=child(['dotnet','ACE.Server.dll'],'ace',RUN,True)
+        with logfile.open('rb') as startup:
+            startup.seek(offset)
+            for _ in range(180):
+                if ace.poll()!=None: raise RuntimeError('ACE startup failed')
+                if b'Registering ModManager commands' in startup.read(256*1024): break
+                if STOP or PAUSE.exists(): return
+                time.sleep(1)
+            else: raise RuntimeError('ACE startup timeout')
+        if STOP or PAUSE.exists() or guard.reason(guard.sample()): return
+        client=sp.Popen([sys.executable,'-u',R/'supervise.py'])
+        while client.poll() is None:
+            if STOP or db.poll()!=None or ace.poll()!=None:
+                client.terminate()
+                break
+            time.sleep(1)
+        if client.wait(timeout=150): raise RuntimeError('Player closed with error')
+    finally:
+        finish(client,wait=120)
+        finish(ace,b'shutdown\n',90)
+        try:
+            if client and db.poll()==None and ace.returncode==0 and guard.backup_ok():
+                check_private()
+                snapshot()
+        finally: finish(db,wait=100)
+if __name__=='__main__':
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM,stop)
+    signal.signal(signal.SIGINT,stop)
+    try: main()
+    except Exception:
+        (R/'failed').touch()
+        raise

@@ -50,6 +50,12 @@
 
 ---
 
+## Dell laptop (`wbterminal`)
+
+For Rynth, read [the current player guide](external/holtburger/apps/holtburger-web/rynth/cybernetic/PLAYER.md) and [the installed launcher sources](tools/rynth-player/README.md). The player learns from its own client observations. ACC, other characters' maps, server databases and lab privileges are outside the player's inputs. Keep Pi's reviews and Jev's forecasts optional.
+
+Check `wb-memory` and `free -m`. A running campaign occupies the single heavy slot, including protocol mode and the optional lab. Wait for `wb-bot pause` to finish saving and verify `heavyBusy` is false before a build or full gate. Use `~/.local/bin/capped-build` with at least 2,560 MiB available and restore play only if you paused it and the reserve is healthy. Follow the Dell rules in `~/GEMINI.md`.
+
 ## Profile A — Vast.ai Linux Cloud GPU Workstation (`linux` / `/workspace/wb`)
 1. **Parallelism**: `mold` + `sccache` via `/etc/profile.d/wb-dev-pool.sh`; `CARGO_BUILD_JOBS=$(nproc)`, `HB_TEST_JOBS=$(nproc)`;
    `heavy_lock.mjs` heap 3072 MB on ≥32 GiB hosts.

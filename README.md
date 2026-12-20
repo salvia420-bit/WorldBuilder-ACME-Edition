@@ -53,6 +53,8 @@ Curated; full list per area lives in the linked method/handoff docs. Each line m
 
 ## Quick Start
 
+For the **independent RynthSuite player in Holtburger**, see the [local setup guide](tools/rynth-player/README.md). It covers the client, profile, offline checks and Dell supervisor. [Pi, Jev and OpenRouter](tools/rynth-player/REVIEWERS.md) are optional developer tools. Ordinary play needs no model key.
+
 **Download** — [Releases](https://github.com/Vanquish-6/WorldBuilder-ACME-Edition/releases)
 
 - *Edge (pre-release)*: latest commit, automated build — pick `ACME-WorldBuilderInstall-*.exe` and run it

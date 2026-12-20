@@ -1,0 +1,32 @@
+#!/bin/bash
+set -eu
+umask 077
+root=$HOME/.local/state/wb-headless
+cd "$root/stream"
+case "${1:-status}" in
+    status)
+        if [ -e enabled ]; then echo 'Automatic publishing enabled'; else echo 'Publishing disabled'; fi
+        if flock -n publisher.lock true; then echo 'Publisher idle'; else echo 'Publisher active'; fi
+        if [ -f status.json ]; then cat status.json; fi
+        exit 0 ;;
+    stop)
+        rm -f enabled
+        flock -w 45 publisher.lock true
+        echo 'Publishing stopped. The game is independent.'
+        exit 0 ;;
+    start)
+        [ -s "$HOME/.wb_youtube_stream_key" ] || exit 1
+        touch enabled ;;
+    tick)
+        if [ -f status.json ] && [ "$(( $(date +%s) - $(stat -c %Y status.json) ))" -lt 60 ] && grep -Eq 'resource-stop|output-interrupted|output-stalled' status.json; then exit 0; fi ;;
+    run)
+        ulimit -c 0
+        ulimit -v 786432
+        exec python3 -B "$root/memory_guard.py" optional env -i HOME="$HOME" LANG=C.UTF-8 PATH=/usr/bin:/bin MALLOC_ARENA_MAX=2 nice -n 10 ionice -c3 ../stream-venv/bin/python -B publisher.py live ;;
+    *) echo 'Usage: wb-stream [status|start|stop|tick]' >&2;exit 2 ;;
+esac
+[[ -e enabled ]] || exit 0
+[[ -w /sys/fs/cgroup/dev/wireagent/cgroup.procs && $(cat /sys/fs/cgroup/dev/wireagent/memory.max) == 4294967296 ]] || exit 1
+flock -n publisher.lock true || exit 0
+[ "$(free -m|awk '/^Mem:/{print $7}')" -ge 3072 ] || exit 0
+nohup setsid "$HOME/.local/bin/wb-stream" run </dev/null >/dev/null 2>&1 &

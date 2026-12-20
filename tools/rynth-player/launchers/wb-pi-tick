@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Run one optional Pi advisory review. Offline unless explicitly passed --live."""
+import fcntl
+import json
+import os
+import sqlite3
+import signal
+import tempfile
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+
+HOME = Path.home()
+ROOT = HOME / ".local/state/wb-headless"
+APP = HOME / "projects/WorldBuilder-ACME-Edition/external/holtburger/apps/holtburger-web"
+AGENT = ROOT / "pi-agent"
+PI = HOME / ".local/share/pi/node_modules/.bin/pi"
+LOCK = ROOT / "pi-overseer.lock"
+STATE = ROOT / "pi-overseer-state.json"
+LOG = ROOT / "logs/pi-overseer.log"
+sys.path.insert(0,str(ROOT))
+sys.path.insert(0, str(APP / "rynth/cybernetic"))
+JEV_DB = ROOT / "players/jev-usage.sqlite"
+INTERVAL_SEC = 1800
+FAIL_RETRY_SEC = 1200
+MAX_RUNS_PER_DAY = 100  # UTC-day safety backstop. Spending is checked separately.
+BUDGET_USD = Decimal("3.30")
+PI_RUN_RESERVE = Decimal("0.10")
+THINKING = "high"
+MODEL = "deepseek/deepseek-v4.1-flash"
+BUDGET_EXTENSION = AGENT / "rynth-budget.js"
+PI_RUN_TIMEOUT = 1500
+MIN_KEY_BALANCE = 0.50
+
+
+def key_usage():
+    # Check the same private Pi credential the CLI will use. Never evaluate
+    # commands inside the file, use a game login, or fall back to Jev's key.
+    try:
+        import jev_review
+        if AGENT.is_symlink() or (AGENT / "models.json").exists():
+            return None
+        auth = json.loads(jev_review.private_bytes(AGENT / "auth.json", 16384))
+        credential = auth["openrouter"]
+        if credential["type"] != "api_key":
+            return None
+        key = jev_review.checked_key(credential["key"])
+        data = jev_review.request("key", key)["data"]
+        return {"limit_remaining": charge(data["limit_remaining"])}
+    except Exception:
+        return None
+
+
+def campaign_paused():
+    try:
+        with sqlite3.connect(f"file:{CAMP_DB}?mode=ro", uri=True) as db:
+            row = db.execute("SELECT paused FROM campaign").fetchone()
+            return None if not row else bool(row[0])
+    except sqlite3.Error:
+        return None
+
+
+def charge(value):
+    amount = Decimal(str(value))
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("Invalid charge")
+    return amount
+
+
+def session_files():
+    def unreadable(error):
+        raise error
+
+    for base in (ROOT / "pi-sessions", AGENT / "sessions"):
+        if base == AGENT / "sessions" and not base.exists():
+            continue
+        if not base.is_dir() or base.is_symlink():
+            raise ValueError("Missing or linked session directory")
+        for folder, _, files in base.walk(on_error=unreadable):
+            for name in files:
+                if name.endswith(".jsonl"):
+                    path = folder / name
+                    if path.is_symlink() or not path.is_file():
+                        raise ValueError("Invalid session file")
+                    yield path
+
+
+def pi_spend_24h(now):
+    cutoff = datetime.fromtimestamp(now - 86400, timezone.utc)
+    total = Decimal(0)
+    for path in session_files():
+        if path.stat().st_mtime < now - 86400:
+            continue
+        with path.open() as stream:
+            for line in iter(lambda: stream.readline(2**21 + 1), ""):
+                if len(line) > 2**21:
+                    raise ValueError("Oversized session record")
+                if '"assistant"' not in line:
+                    continue
+                entry = json.loads(line, parse_float=Decimal)
+                message = entry.get("message")
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                if datetime.fromisoformat(entry["timestamp"]) >= cutoff:
+                    total += charge(message["usage"]["cost"]["total"])
+    return total
+
+
+def jev_spend_24h(now):
+    # Count both confirmed and reserved charges. An unreadable ledger is not zero.
+    with sqlite3.connect(f"file:{JEV_DB}?mode=ro", uri=True, timeout=2) as db:
+        rows = db.execute("SELECT usd FROM spend WHERE time>=?", (now - 86400,))
+        return sum((charge(usd) for (usd,) in rows), Decimal(0))
+
+
+LEDGER_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, InvalidOperation)
+
+
+def budget_status():
+    # Also used from inside Pi. Never take the overseer lock or contact a provider.
+    now = int(time.time())
+    try:
+        pi, jev = pi_spend_24h(now), jev_spend_24h(now)
+    except LEDGER_ERRORS:
+        raise SystemExit("Unable to verify the local Pi and Jev spending records.")
+    state = load_state()
+    today = time.strftime("%Y-%m-%d", time.gmtime(now))
+    print(json.dumps({
+        "reviewReady": memory_guard.optional_ok(),
+        "reviewCapped": memory_guard.member(memory_guard.LIGHT),
+        "pi24h": str(pi), "jev24h": str(jev), "total24h": str(pi + jev),
+        "budget": str(BUDGET_USD), "remainingUsd": str(max(0, BUDGET_USD - pi - jev)),
+        "runsToday": state.get("runsToday", 0) if state.get("day") == today else 0,
+        "maxRunsPerUtcDay": MAX_RUNS_PER_DAY, "model": MODEL, "thinking": THINKING,
+    }, indent=2))
+
+
+def load_state():
+    try:
+        data = json.loads(STATE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n")
+    os.replace(tmp, STATE)
+
+
+def log(text):
+    with LOG.open("a") as out:
+        out.write(text)
+        if not text.endswith("\n"):
+            out.write("\n")
+
+
+def overseer_command():
+    brief = AGENT / "AGENTS.md"
+    skill = AGENT / "skills/rynth-overseer/SKILL.md"
+    for required in (brief, skill, BUDGET_EXTENSION):
+        if required.is_symlink() or not required.is_file() or not os.access(required, os.R_OK) or not required.stat().st_size:
+            raise FileNotFoundError(required)
+    # Load the full workflow even after session resumption.
+    return [
+        str(PI), "--no-context-files", "--no-skills", "--no-mcp", "--no-extensions",
+        "--tools", "read,edit,write", "--session-dir", str(ROOT / "pi-sessions"),
+        "--provider", "openrouter", "--model", MODEL, "--extension", str(BUDGET_EXTENSION),
+        "--session-id", "observed-"+reviewer.PILOT, "--thinking", THINKING,
+        "--append-system-prompt", str(brief),
+        "--append-system-prompt", str(skill),
+    ]
+
+
+def overseer_env():
+    return {
+        "HOME": str(HOME),
+        "LANG": "C.UTF-8",
+        "PATH": f"{ROOT / 'node/bin'}:{HOME / '.local/bin'}:/usr/local/bin:/usr/bin:/bin",
+        "RYNTH_REVIEW_DIR": str(WORK),
+        "PI_CODING_AGENT_DIR": str(AGENT),
+        "PI_SKIP_VERSION_CHECK": "1",
+        "NODE_OPTIONS": "--max-old-space-size=256",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+def run_scheduled(cmd, env):
+    # Spool output so a long response cannot fill the scheduler's heap.
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        with subprocess.Popen(cmd, cwd=WORK, env=env, stdout=stdout, stderr=stderr,
+                              stdin=subprocess.DEVNULL, start_new_session=True) as proc:
+            until = time.monotonic() + PI_RUN_TIMEOUT
+            code = None
+            while proc.poll() is None:
+                if time.monotonic() >= until:
+                    code = 124
+                elif not memory_guard.optional_ok() or stdout.tell() + stderr.tell() > 2**20:
+                    code = 75
+                if code is not None:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
+                    break
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+        # Keep only the exit code. Provider messages and subprocess diagnostics
+        # never enter the launcher log. The private handoff contains the review.
+        return code if code is not None else proc.returncode
+
+
+def main():
+    usage = "Usage: wb-pi-tick --budget | --dry-run | --live (paid advisory review)"
+    if sys.argv[1:] in ([], ["--help"]):
+        print(usage)
+        return
+    if sys.argv[1:] not in (["--budget"], ["--dry-run"], ["--live"]):
+        raise SystemExit(usage)
+    global reviewer, memory_guard, WORK, CAMP_DB
+    import reviewer
+    import memory_guard
+    CAMP_DB = reviewer.CAMP / "campaign.sqlite"
+    WORK = reviewer.WORK
+    if sys.argv[1:] == ["--budget"]:
+        return budget_status()
+    dry_run = sys.argv[1:] == ["--dry-run"]
+    if not dry_run:
+        if not memory_guard.optional_ok(starting=True):
+            return
+        memory_guard.optional_entry()
+    os.umask(0o077)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    (ROOT / "logs").mkdir(parents=True, exist_ok=True)
+    with LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        now = int(time.time())
+        today = time.strftime("%Y-%m-%d", time.gmtime(now))
+        state = load_state()
+        if state.get("day") != today:
+            state["day"] = today
+            state["runsToday"] = 0
+        marker = (ROOT / "paused").exists()
+        failed = (ROOT / "failed").exists()
+        paused = campaign_paused()
+        crashed = bool(state.get("active"))
+        thinking = THINKING
+        if failed or paused is True or crashed:
+            reason = "safety"
+            detail = "supervisor-failed" if failed else ("campaign-paused" if paused is True else "pi-interrupted")
+            interval = FAIL_RETRY_SEC
+        elif marker and state.get("lastExit") not in (0, None):
+            reason = "safety"
+            detail = "paused-after-pi-error"
+            interval = FAIL_RETRY_SEC
+        elif paused is False and not marker:
+            reason = "routine"
+            detail = "campaign-running"
+            interval = INTERVAL_SEC
+        else:
+            return
+        try:
+            pi_spent = pi_spend_24h(now)
+            jev_spent = jev_spend_24h(now)
+        except LEDGER_ERRORS:
+            log(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))} skipped: local spending records unavailable")
+            return
+        total_spent = pi_spent + jev_spent
+        if reason == "routine":
+            ratio = total_spent / BUDGET_USD
+            if ratio >= Decimal("0.90"):
+                interval = 3600
+            elif ratio >= Decimal("0.75"):
+                interval = 2700
+        reserve = PI_RUN_RESERVE if reason == "routine" else Decimal("0.02")
+        if total_spent + reserve > BUDGET_USD:
+            log(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))} skipped: pi+Jev 24h ${total_spent:.4f} + reserve ${reserve:.2f} exceeds ${BUDGET_USD:.2f}\n")
+            return
+        last = int(state.get("lastRun") or 0)
+        if not dry_run and last and now - last < interval:
+            return
+        if int(state.get("runsToday") or 0) >= MAX_RUNS_PER_DAY:
+            return
+        try:
+            base_command = overseer_command()
+        except (OSError, ValueError) as exc:
+            log(f"Skipped Pi pass. Check the Rynth instructions and extension ({type(exc).__name__}).")
+            return
+        if not dry_run and not (PI.is_file() and os.access(PI, os.X_OK)):
+            raise SystemExit("Install the pinned optional Pi CLI first.")
+        usage = {} if dry_run else key_usage()
+        if usage is None:
+            log(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))} skipped: key usage unavailable or invalid key permissions\n")
+            return
+        remaining = usage.get("limit_remaining")
+        try:
+            remaining = float(remaining) if remaining is not None else None
+        except (TypeError, ValueError):
+            remaining = None
+        if remaining is not None and remaining < MIN_KEY_BALANCE:
+            log(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))} skipped: key allowance below minimum\n")
+            return
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        prompt = (
+            f"Requested Rynth {reason} review at {stamp}. Trigger {detail}. "
+            "Use the attached Rynth overseer workflow, starting with the handoff and snapshot. "
+            "Verify the current state before acting. Preserve any pending experiment. "
+            "Update HANDOFF.md and give a short decision with evidence."
+        )
+        cmd = [*base_command, "--print", prompt]
+        if dry_run:
+            print(json.dumps({
+                "now": now, "reason": reason, "detail": detail, "thinking": thinking,
+                "interval": interval, "runsToday": int(state.get("runsToday") or 0),
+                "remaining": remaining, "pi24h": round(pi_spent, 6), "jev24h": round(jev_spent, 6),
+                "total24h": round(total_spent, 6), "budget": BUDGET_USD,
+                "argv_count": len(cmd), "offline": True,
+                "reviewReady": memory_guard.optional_ok(starting=True),
+            }, indent=2, default=float))
+            print(prompt)
+            return
+        reviewer.prepare()
+        state.update({
+            "lastRun": now, "lastReason": reason, "lastDetail": detail,
+            "runsToday": int(state.get("runsToday") or 0) + 1, "active": True,
+        })
+        save_state(state)
+        log(f"\n=== {stamp} pi overseer trigger={reason} detail={detail} thinking={thinking} pi24h=${pi_spent:.4f} jev24h=${jev_spent:.4f} total24h=${total_spent:.4f}/${BUDGET_USD:.2f} ===")
+        env = overseer_env()
+        started = time.monotonic()
+        try:
+            code = run_scheduled(cmd, env)
+            timed_out = code == 124
+        except OSError:
+            code, timed_out = 127, False
+        elapsed = round(time.monotonic() - started, 1)
+        if code==0:
+            try:
+                if reviewer.validate() is not None:
+                    log("Advisory route proposal only. Automatic policy changes are disabled.")
+            except Exception as exc:
+                log("Player change rejected. " + type(exc).__name__)
+        after = key_usage() if memory_guard.optional_ok() else None
+        after_remaining = None
+        if after is not None:
+            try:
+                after_remaining = float(after.get("limit_remaining"))
+            except (TypeError, ValueError):
+                after_remaining = None
+        after_now = int(time.time())
+        state.update({
+            "lastExit": code, "lastElapsedSec": elapsed, "active": False,
+        })
+        try:
+            pi_after = pi_spend_24h(after_now)
+            jev_after = jev_spend_24h(after_now)
+        except LEDGER_ERRORS:
+            save_state(state)
+            log(f"=== end {stamp} exit={code} elapsed={elapsed}s local spending records unavailable ===")
+            return
+        state.update(lastPi24h=float(round(pi_after, 6)), lastJev24h=float(round(jev_after, 6)))
+        save_state(state)
+        log(f"=== end {stamp} exit={code}{' timeout' if timed_out else ''} elapsed={elapsed}s remaining={after_remaining if after_remaining is not None else 'n/a'} pi24h=${pi_after:.4f} jev24h=${jev_after:.4f} total24h=${pi_after + jev_after:.4f}/${BUDGET_USD:.2f} ===")
+
+
+if __name__ == "__main__":
+    main()

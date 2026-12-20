@@ -1,0 +1,151 @@
+"""Local, deterministic checks. No load generation, real signals or live state writes."""
+import os
+from pathlib import Path
+import signal
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'runtime'))
+import memory_guard as g
+import workload_priority as wp
+
+
+class GuardTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.multiple(g, ROOT=root, CG=root/'dev', PROC=root/'proc',
+                                         TRIP=root/'memory-trip.json'))
+        self.enterContext(patch.object(g.shutil, 'disk_usage', return_value=Mock(free=25*1024**3)))
+        for name, (cap, swap) in g.LIMITS.items():
+            path=g.CG/name
+            path.mkdir(parents=True)
+            (path/'memory.max').write_text(str(cap*g.MIB))
+            (path/'memory.swap.max').write_text(str(swap*g.MIB))
+            (path/'memory.oom.group').write_text('1')
+            (path/'memory.stat').write_text('anon 1048576\nkernel 2097152\nshmem 1048576\nfile 3999999999\n')
+            (path/'memory.swap.current').write_text('0')
+            (path/'memory.events').write_text('oom_kill 0\nmax 9999999\n')
+            (path/'cgroup.procs').touch()
+        (g.PROC/'self').mkdir(parents=True)
+        (g.PROC/'self/cgroup').write_text('0::/unprotected')
+        (g.PROC/'meminfo').write_text('MemAvailable: 4194304 kB\nSwapFree: 3145728 kB\n')
+
+    def test_cap_and_membership(self):
+        for group in (g.BUILD,g.LIGHT):
+            self.assertTrue(g.capped(group))
+            with self.assertRaises(SystemExit): g.check(group,inside=True)
+            (g.PROC/'self/cgroup').write_text(f'0::/dev/{group}\n')
+            g.check(group,inside=True)
+            (g.PROC/'self/cgroup').write_text('0::/unprotected')
+        (g.CG/g.BUILD/'memory.oom.group').write_text('0')
+        self.assertFalse(g.capped(g.BUILD))
+        self.assertFalse(g.optional_ok())
+
+    def test_absent_or_unlimited(self):
+        (g.CG/'memory.max').write_text('max')
+        self.assertFalse(g.capped(g.BUILD))
+        self.assertFalse(g.optional_ok())
+        (g.CG/'memory.max').unlink()
+        with self.assertRaises(SystemExit): g.check(g.BUILD)
+
+    def test_exclusion(self):
+        slots=g.CG/g.BUILD/'cgroup.procs'
+        slots.write_text(str(os.getpid()))
+        self.assertTrue(g.busy())
+        self.assertFalse(g.busy(ignore_self=True))
+        slots.write_text('8888')
+        with self.assertRaises(SystemExit): g.check(g.BUILD)
+        slots.write_text('')
+        (g.PROC/'8888').mkdir()
+        (g.PROC/'8888/comm').write_text('rustc')
+        with self.assertRaises(SystemExit): g.check(g.BUILD)
+
+    def test_review_yields_first(self):
+        m=g.sample()
+        self.assertTrue(g.optional_ok())
+        self.assertEqual(m['builds']['used'],4)
+        self.assertEqual(m['builds']['kills'],0)
+        m['available']=2800
+        self.assertIsNone(g.reason(m))
+        self.assertTrue(g.reason(m,light=True))
+        m['available']=2559
+        self.assertTrue(g.reason(m))
+        m['available']=1400
+        self.assertTrue(g.severe(m))
+
+    def test_pressure(self):
+        for key,val in [('diskFree',15000),('swapFree',1000)]:
+            self.assertTrue(g.reason(dict(g.sample(), **{key:val})))
+        m=g.sample()
+        m[g.LIGHT]['used']=800
+        self.assertTrue(g.reason(m,light=True,starting=True))
+        self.assertIsNone(g.reason(m,light=True))
+        m[g.BUILD]['swap']=256
+        self.assertTrue(g.reason(m))
+        m[g.BUILD].update(swap=0,used=2850)
+        self.assertTrue(g.reason(m))
+        (g.PROC/'meminfo').unlink()
+        self.assertFalse(g.optional_ok())
+
+    def test_repeated_trip(self):
+        with patch.object(g.time,'time',return_value=50000):
+            g.record_trip('RAM reserve')
+            self.assertFalse(g.optional_ok())
+            self.assertEqual(g.cooling(),900)
+            self.assertFalse((g.ROOT/'paused').exists())
+        with patch.object(g.time,'time',return_value=51000):
+            self.assertEqual(g.cooling(),0)
+            g.record_trip('RAM reserve')
+            self.assertTrue((g.ROOT/'paused').exists())
+
+    @patch.object(signal,'signal')
+    def test_group_loss_survives_supervisor(self,_):
+        (g.CG/g.BUILD/'memory.events').write_text('oom_kill 1\n')
+        proc=Mock(returncode=0)
+        proc.poll.return_value=0
+        g.watch(proc,0)
+        self.assertTrue(g.cooling())
+        self.assertTrue((g.ROOT/'failed').exists())
+
+    @patch.object(signal,'signal')
+    def test_normal_pause(self,_):
+        proc=Mock(returncode=0)
+        proc.poll.return_value=0
+        g.watch(proc,0)
+        self.assertFalse(g.TRIP.exists())
+        self.assertFalse((g.ROOT/'failed').exists())
+
+    @patch.object(signal,'signal')
+    def test_low_memory_requests_checkpoint(self,_):
+        (g.PROC/'meminfo').write_text('MemAvailable: 2000000 kB\nSwapFree: 3000000 kB\n')
+        proc=Mock(returncode=0)
+        proc.poll.side_effect=[None,0]
+        g.watch(proc,0)
+        proc.terminate.assert_called_once()
+        self.assertEqual(g.last_trip()[1],'RAM reserve')
+
+    @patch.object(signal,'signal')
+    @patch.object(os,'killpg')
+    def test_persistent_emergency_is_scoped(self,killpg,_):
+        (g.PROC/'meminfo').write_text('MemAvailable: 900000 kB\nSwapFree: 3000000 kB\n')
+        proc=Mock(returncode=-9,pid=321)
+        proc.poll.return_value=None
+        with patch.object(g.time,'monotonic',side_effect=[1,1,14]):
+            g.watch(proc,0)
+        killpg.assert_called_once_with(321,signal.SIGKILL)
+
+    def test_priority_scope(self):
+        tasks={'10':('codex','1','123'), '11':('bash','10','123'),
+               '12':('node','11','123'), '13':('python3','1','123'),
+               '14':('tailscaled','10','123')}
+        self.assertEqual(wp.target('10',tasks,''),-900)
+        self.assertEqual(wp.target('12',tasks,''),300)
+        self.assertIsNone(wp.target('11',tasks,''))
+        self.assertIsNone(wp.target('13',tasks,''))
+        self.assertIsNone(wp.target('14',tasks,'0::/dev/builds'))
+        self.assertEqual(wp.target('13',tasks,'0::/dev/wireagent'),500)
+
+if __name__=='__main__':
+    unittest.main()
