@@ -21,33 +21,47 @@ const portalErrors=new Map([
 // Never combine increments. When there are two, a separate balance on
 // the same sheet can sometimes distinguish the one matching the kill.
 export function awards(commit) {
-  let kill, xp, balance, level;
-  return (now, count, target, gain, reset=false, sheet, foe) => {
-    if (reset || now<kill?.at || now<xp?.at || count<0 || count>1 || count===1 && !target?.wcid) {
-      kill=xp=balance=level=undefined;
+  let pending, balance, level;
+  return (now, count, target, gain, reset=false, sheet, foe, tracked=false) => {
+    if (reset || now<pending?.at || count<0 || count>1 || count===1 && !target?.wcid) {
+      pending=balance=level=undefined;
       return;
     }
-    if (kill && now-kill.at>2500) kill=null;
-    if (xp && now-xp.at>2500) xp=null;
+    if (pending && now-pending.at>2500) pending=undefined;
     const next=sheet?.unspentXp;
     const moved=level>0 && level===sheet?.level && Number.isSafeInteger(balance) &&
       balance>=0 && Number.isSafeInteger(next) && next>=0 ? next-balance : undefined;
     balance=next;
     level=sheet?.level;
-    // A partly spendable gain during this exact lock, then a single
-    // kill and a fully spendable gain together. Losing the lock or any
-    // intervening balance change removes that independent evidence.
-    if (xp?.foe && (xp.foe!==foe || !gain && moved!==0)) delete xp.foe;
-    const distinct=xp?.foe>0 && count===1 && gain>0 && moved===gain && now>xp.at;
-    if (count && kill || gain && xp && !distinct) { kill=xp=null; return; }
-    if (count===1 && target?.wcid) kill={...target,at:now};
-    if (gain>0) {
-      xp={gain,at:now};
-      if (!count && Number.isSafeInteger(foe) && foe>0 && moved>0 && moved<gain) xp.foe=foe;
+    // Keep the identity only until the other packet arrives. A different
+    // actor breaks attribution even on a tick with no new gain or kill.
+    const actor=Number.isSafeInteger(foe) && foe>0 ? foe : undefined;
+    if (pending) {
+      pending.actor ??= actor;
+      if (actor && actor!==pending.actor) pending.changed=true;
+      if (!actor || !gain && moved!==0) pending.partial=false;
     }
-    if (kill && xp) {
-      commit({...kill,gain:xp.gain,at:now,...(distinct && {balanceMatch:true})});
-      kill=xp=null;
+    if (!count && !gain) return;
+    const prior=pending;
+    pending=undefined;
+    if (prior?.changed) return;
+    if (prior?.kill) {
+      if (!count && gain>0) commit({...prior.kill,gain,at:now});
+      return;
+    }
+    if (prior && count && gain>0) {
+      // Only an uninterrupted lock, a separately tracked win and a
+      // matching balance change can distinguish the second payment.
+      if (tracked && prior.partial && moved===gain && now>prior.at)
+        commit({...target,gain,at:now,balanceMatch:true});
+      return;
+    }
+    if (count) {
+      const amount=prior?.gain ?? gain;
+      if (amount>0) commit({...target,gain:amount,at:now});
+      else pending={kill:{...target},actor,at:now};
+    } else if (!prior && gain>0) {
+      pending={gain,actor,at:now,partial:!!actor && moved>0 && moved<gain};
     }
   };
 }
@@ -183,10 +197,10 @@ export function installController(bot, options) {
     const count=combat.kills-kills, taken=kernel.status.looted-loot;
     const guid=combat.lastKillGuid, wcid=count===1 && c.killed(guid);
     const win=count && c.encounters.kill(guid,count);
-    const actor=count ? win && win===wcid ? guid : undefined : combat.locked;
+    const actor=count ? guid : combat.locked;
     pay(m.elapsed,count,count===1 && {wcid,creatureLevel:c.measured(guid),
       level:stats.level,pose},m.lastXp-before,discontinuity || !reliable ||
-        !!m.pending || m.recoveringSince!=null,sheet,actor);
+        !!m.pending || m.recoveringSince!=null,sheet,actor,!!win && win===wcid);
     if (count || taken) {
       m.metrics.kills+=count; m.metrics.loot+=taken;
       kills=combat.kills; loot=kernel.status.looted;

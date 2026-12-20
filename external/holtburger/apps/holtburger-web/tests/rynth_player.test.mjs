@@ -73,13 +73,33 @@ test("only isolated positive XP and kill pairs have attribution",()=>{
   pay(7100,0,null,0,true);pay(7200,1,{wcid:42},0);
   assert.deepEqual(log.map(e=>[e.wcid,e.gain]),[[87,50],[12,2]]);
 });
+test("separate gains and kills cannot cross known actors even when both have the same type",()=>{
+  for (const first of ["gain","kill"]) for (const mode of ["same","quiet","changed","back","changed twice","delayed","late"]) {
+    const hits=[],pay=awards(e=>hits.push(e));
+    const tick=(now,kill,gain,who)=>pay(now,+kill,kill?{wcid:456}:null,gain,false,undefined,who);
+    const before=first==="kill";
+    tick(0,before,before?0:37,21);
+    if (mode==="back") tick(500,false,0,22);
+    if (mode==="quiet") tick(500,false,0,0);
+    if (mode==="changed twice") {tick(500,false,0,22);tick(1000,false,0,23);}
+    if (mode==="delayed") {tick(500,false,0,22);tick(1000,false,0,0);}
+    tick(mode==="late"?2501:2500,!before,before?37:0,mode==="changed"?22:mode==="delayed" && before?0:21);
+    assert.deepEqual(hits,["same","quiet"].includes(mode)?[{wcid:456,gain:37,at:2500}]:[],first+" "+mode);
+    pay(3000,0,null,0,true);
+    tick(3100,true,0,22);
+    tick(3600,true,9,23);
+    assert.equal(hits.length,["same","quiet"].includes(mode)?1:0);
+    tick(4100,true,81,25);
+    assert.deepEqual(hits.at(-1),{wcid:456,gain:81,at:4100});
+  }
+});
 test("a second XP change requires independent spendable evidence and a continuous lock",()=>{
   const target={wcid:333}, actor=456;
   for (const mode of ["clear","partial","full","flat","outlay","other","switch","gap","level","prior",
       "missing","nonfinite","late","future","lost","stale","double","unknown","same tick","separate"]) {
     const log=[],pay=awards(e=>log.push(e));
     const tick=(at,n,gain,unspentXp,foe=actor,level=10)=>{
-      pay(at,n,n && mode!=="unknown"?target:null,gain,false,{unspentXp,level},foe);
+      pay(at,n,n && mode!=="unknown"?target:null,gain,false,{unspentXp,level},foe,n===1);
     };
     tick(0,0,0,mode==="prior"?null:71);
     const partial=mode==="full"?94:mode==="flat"?71:mode==="outlay"?66:75;
@@ -995,6 +1015,90 @@ test("a newly visible group changes an optional scout leg without suppressing cl
   f.step(1500);
   assert.equal(f.c.goal.kind,"scout");
   assert.ok(Math.cos(f.c.goal.bearing-g.bearing)<.8);
+});
+
+test("a lone threat discovered during an outdoor step can change a free walk without blocking withdrawal",()=>{
+  for (const mode of ["scout","revisit","hunt","estimated","warning","behind","offset",
+      "underground","unknown","level","return","work","shelter","out of range"]) {
+    const rows={}, f=scene(rows);
+    const pose=f.h.snap.pose;
+    Object.assign(pose,{x:80,y:80});
+    f.memory.bearing=0;
+    f.step(500);
+    const g=f.c.goal,theta=g.bearing;
+    assert.equal(g.kind,"scout");
+    assert.equal(f.c.bot.router.state,"WALK");
+    const at=(d,s=0)=>({...pose,x:pose.x+d*Math.cos(theta)-s*Math.sin(theta),
+      y:pose.y+d*Math.sin(theta)+s*Math.cos(theta)});
+    rows[7]={flags:20,name:"Stone",wcid:722,level:mode==="estimated" || mode==="unknown"?0:
+      mode==="level" || mode==="warning"?24:60};
+    if (mode==="estimated") f.memory.types[722]={level:60,at:0};
+    if (mode==="warning") f.memory.cooldown["risk:722"]=15000;
+    const threat=at(mode==="behind"?-8:mode==="out of range"?g.distance+17:18,mode==="offset"?18:0);
+    if (mode==="underground") threat.objCellId=0x32120105;
+    f.h.TryGetObjectPosition=id=>id===7?threat:at(g.distance);
+    if (mode==="hunt") {
+      rows[9]={flags:20,name:"Flint",wcid:724,level:22};
+      Object.assign(g,{kind:"hunt",guid:9,wcid:724});
+    }
+    if (mode==="revisit") g.kind="revisit";
+    if (mode==="work") g.interaction=true;
+    if (mode==="shelter") g.refuge=true;
+    if (mode==="return") g.returnPortal="observed";
+    f.step(1100);
+    const abort=["scout","revisit","hunt","estimated","warning"].includes(mode);
+    const interrupted=f.events.find(e=>e.type==="outcome" && e.key===g.key);
+    if (mode==="return" || mode==="work") {
+      // Missing links and interactions have their own resolution.
+      assert.equal(interrupted?.outcome,"lost");
+      continue;
+    }
+    assert.equal(interrupted?.outcome,abort?"unsafe":undefined,mode);
+    if (!abort) {assert.equal(f.c.goal,g,mode);continue;}
+    assert.equal(interrupted.reason,"hazard");
+    assert.equal(f.c.bot.router.state,"IDLE");
+    assert.equal(f.c.goal,undefined);
+    assert.equal(f.memory.metrics.deaths,0);
+  }
+});
+
+test("a new threat is checked against the current outdoor detour and leaves an active defense alone",()=>{
+  for (const mode of ["detour","destination","locked","second leg","unknown range"]) {
+    const rows={},f=scene(rows),{pose}=f.h.snap;
+    Object.assign(pose,{x:90,y:90});
+    f.step(500);
+    const g=f.c.goal,{router}=f.c.bot;
+    const at=(d,a)=>({...pose,x:pose.x+d*Math.cos(a),y:pose.y+d*Math.sin(a)});
+    const detour=g.bearing+Math.PI/2;
+    const via=at(32,detour);
+    const next={lb:pose.objCellId,x:via.x,y:via.y,z:via.z};
+    router.route=mode==="unknown range"?[]:[next,...router.route];
+    rows[8]={flags:20,wcid:825,level:50,name:"Test"};
+    if (mode==="locked") f.combat.locked=12;
+    f.h.TryGetObjectPosition=()=>at(21,["destination","unknown range","second leg"].includes(mode)?g.bearing:detour);
+    f.step(1100);
+    if (mode==="detour" || mode==="unknown range") assert.equal(f.c.goal,undefined,mode);
+    else assert.equal(f.c.goal,g,mode);
+    if (mode==="second leg") {
+      router.leg=1;
+      f.step(1700);
+      assert.equal(f.c.goal,undefined);
+    }
+  }
+});
+test("an already scored crossing cannot force a cycle of stops in all directions",()=>{
+  const rows={},f=scene(rows),{pose}=f.h.snap;
+  Object.assign(pose,{x:90,y:90});
+  for (let i=1;i<=12;i++) rows[i]={flags:20,wcid:880+i,level:60,name:String(i)};
+  f.h.TryGetObjectPosition=id=>({...pose,x:pose.x+10*Math.cos(id*Math.PI/6),y:pose.y+10*Math.sin(id*Math.PI/6)});
+  f.step(500);
+  const g=f.c.goal;
+  assert.equal(g?.kind,"scout");
+  assert.ok(g.hazard);
+  f.step(1100);
+  assert.equal(f.c.goal,g);
+  assert.equal(f.c.bot.router.state,"WALK");
+  assert.ok(!f.events.some(e=>e.type==="outcome"));
 });
 
 test("a nearby win does not license a route past a stronger opponent",()=>{

@@ -82,7 +82,7 @@ export function drivePlayer(c) {
     return count;
   }
   const exposed=(from,to,threats)=>crossings(from,to,threats)>0;
-  let groups=[];
+  let groups=[],hard=[];
   const outward=()=>m.discovery?.outing && !m.discovery.outing.back;
   const cutsGroup=(pose,p)=>crossings(pose,p,groups,outward()?24:14)>0;
   const throughGroup=p=>p.distance>12 && !isEnvCellId(h.snap.pose.objCellId) &&
@@ -137,7 +137,7 @@ export function drivePlayer(c) {
     if (router.state==="WALK" || router.state==="PORTAL") router.cancel();
     anchor=undefined;
   };
-  c.finish = outcome => {
+  c.finish = (outcome,reason) => {
     stop();
     const g=c.goal;
     if (!g) return;
@@ -152,7 +152,8 @@ export function drivePlayer(c) {
     if (outcome!=="success") m.cooldown[g.key]=Math.max(m.cooldown[g.key] || 0,c.now+(interrupted?8000:60000));
     if (g.kind==="shop") m.cooldown.market=c.now+180000;
     if (g.kind==="scout" && outcome!=="success") delete m.bearing;
-    emit("outcome",{kind:g.kind,key:g.key,outcome,duration,...(g.errorCode && {errorCode:g.errorCode})});
+    emit("outcome",{kind:g.kind,key:g.key,outcome,duration,...(reason && {reason}),
+      ...(g.errorCode && {errorCode:g.errorCode})});
     c.goal=undefined;
   };
   c.portalRefusal=(code,reason)=>{
@@ -259,6 +260,7 @@ export function drivePlayer(c) {
   // A WCID is shared by spawns. Without one, keep the cooldown local to this GUID.
   const idKey=p=>p.wcid ? "creature:"+p.wcid : p.guid;
   const levelOf=p=>p.level ?? p.estimate;
+  const hazardous=p=>p.kind==="creature" && (p.avoid || levelOf(p)>1.2*m.level);
   c.visiblePortals=()=>live.filter(p=>p.kind==="portal" && p.wcid && p.distance<=8 && !blocked(objectKey(p)))
     .map(p=>({guid:p.guid,wcid:p.wcid,type:p.type,portal:objectKey(p)}));
   const due=(guid,key=guid,delay=60000)=>!c.exiting && guid && assess<=c.now &&
@@ -339,6 +341,7 @@ export function drivePlayer(c) {
       }
       else unknown.push(row);
     }
+    hard=live.filter(hazardous);
     const attacker=unknown.length && combat.underAttack() &&
       unknown.find(p=>combat.recentAttacker(h.TryGetObjectName(p.guid)));
     const focus=attacker || unknown.find(p=>p.guid===combat.locked);
@@ -929,7 +932,7 @@ export function drivePlayer(c) {
     const loop=indoor && !escape && !combat.underAttack() && model.loop(from);
     const street=reachable && [...reachable].some(id=>rooms.get(id).exits?.length);
     const field=!escape && (!indoor || street) && model.exploreField();
-    const hazards=live.filter(p=>p.kind==="creature" && (escape || p.avoid || levelOf(p)>1.2*m.level || groups.includes(p)));
+    const hazards=live.filter(p=>p.kind==="creature" && (escape || hazardous(p) || groups.includes(p)));
     // An already provisioned search may go around a distant group of
     // assessed weak opponents. A clear next leg is still mandatory.
     const nearby=hazards.filter(p=>p.distance<48);
@@ -953,6 +956,7 @@ export function drivePlayer(c) {
         if (g.kind==="hunt" && !combat.underAttack()) return;
         priority-=80+(escape?24*(risk-1):0);
         if (groups.length && exposed(pose,g,groups)) g.crowded=true;
+        if (!escape && hard.length && exposed(pose,g,hard)) g.hazard=true;
       }
       if (reachable && isEnvCellId(g.objCellId) && !reachable.has(g.objCellId) && g.kind!=="shop") return;
       // An exterior object cannot be reached by an indoor room search.
@@ -1228,7 +1232,17 @@ export function drivePlayer(c) {
     // walks once. An already unavoidable crossing must not cause a loop.
     if (!escape && !g.crowded && !g.returnPortal && !g.contact && !g.interaction &&
         ["scout","revisit"].includes(g.kind) && groups.length && cutsGroup(pose,g))
-      return c.finish("unsafe");
+      return c.finish("unsafe","group");
+    // A previously unseen individual can also make the current step
+    // unsafe. Test the leg being walked, including a detour. A known
+    // crossing already weighed at selection must not cause a retry loop.
+    if (hard.length && g.moving && router.state==="WALK" && !escape && !g.hazard && !g.refuge &&
+        !g.returnPortal && !g.contact && !g.interaction && !g.objective && !combat.locked &&
+        (g.kind==="scout" || g.kind==="revisit" || g.kind==="hunt" && !combat.underAttack())) {
+      const leg=router.route?.[router.leg];
+      const step=leg?.lb ? {...leg,objCellId:leg.lb} : g;
+      if (exposed(pose,step,hard)) return c.finish("unsafe","hazard");
+    }
     if (g.returnPortal) {
       if (!travelReady()) return c.finish("unsafe");
       const current=returns.find(r=>r.returnPortal===g.returnPortal);
