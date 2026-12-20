@@ -549,7 +549,8 @@ export function discovery(c) {
   // the trip would be profitable.
   function opening(p,key,request) {
     if (context()!=="outside" || !p.wcid || isEnvCellId(p.objCellId) || !(p.distance<=72) ||
-        m.portals[key] || m.places[key]?.failures || m.cooldown[key]>c.now || m.danger[tile(p)]>c.now) return false;
+        m.portals[key] && !c.voyages?.profitable(key,p) || m.places[key]?.failures ||
+        m.cooldown[key]>c.now || m.danger[tile(p)]>c.now) return false;
     const a=host.TryGetObjectAppraisal?.(p.guid);
     if (!a?.identifySuccess || a.guid!==p.guid) {
       if (!a && request) request(p.guid,"entrance:"+p.guid,30000);
@@ -574,7 +575,8 @@ export function discovery(c) {
     if (m.cooldown.untriedPortal>c.now || m.cooldown.portal>c.now) return;
     let best;
     for (const [key,p] of Object.entries(db.openings || {})) {
-      if (p.at>c.now || c.now-p.at>3600000 || m.portals[key] || m.places[key]?.failures ||
+      if (p.at>c.now || c.now-p.at>3600000 || m.portals[key] && !c.voyages?.profitable(key,p) ||
+          m.places[key]?.failures ||
           m.cooldown[key]>c.now || m.danger[tile(p)]>c.now || p.min>m.level || p.max>0 && p.max<m.level) continue;
       const d=distance(p,ground);
       if (d>50 && d<=radius-12 && (!best || d<best.distance)) best={key,toward:pos(p),distance:d};
@@ -582,11 +584,16 @@ export function discovery(c) {
     return best;
   }
   function canTryPortal(p,key,continuing=false) {
-    const t=db.outing;
-    return !!(t?.lowCost && !t.back && !t.unsafe && !t.dry && c.now-t.start<t.outbound &&
-      (!t.toward || t.entrance===key) && (continuing || !(m.cooldown.untriedPortal>c.now)) &&
-      m.lossAt==null && !m.recentDeaths?.some(at=>c.now-at<600000) &&
-      p.distance<=48 && distance(t.home,p)<=t.radius && opening(p,key));
+    const t=db.outing, run=db.smaller;
+    if (!continuing && m.cooldown.untriedPortal>c.now || m.lossAt!=null ||
+        m.recentDeaths?.some(at=>c.now-at<600000) || !(p.distance<=48)) return false;
+    // A chance sighting can be useful between longer trips, under the
+    // same travel safeguards. Never divert a directed walk or return.
+    const ready=t ? t.lowCost && !t.back && !t.unsafe && !t.dry && c.now-t.start<t.outbound &&
+      (!t.toward || t.entrance===key) && distance(t.home,p)<=t.radius :
+      m.portals[key] ? c.voyages?.profitable(key,p) :
+      run?.lower>=10 && run.at<=c.now && c.now-run.at<60000 && roomToExplore(m.encounters,c.now,m.level);
+    return !!ready && opening(p,key);
   }
   // One occasional return toward an area with substantially more
   // evidence than home. Count only this character's recent paid sites,

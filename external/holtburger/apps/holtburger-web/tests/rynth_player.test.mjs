@@ -4111,3 +4111,252 @@ test("outdoor pressure can follow a strip across cell boundaries without oscilla
     assert.ok(Math.abs(across)>320);
   }
 });
+
+function observedEntrance() {
+  const gate={wcid:705,flags:0x40000,itemType:65536,distance:15};
+  const rows={11:gate};
+  const f=paidField(0,12,rows), {h,pose,now}=f;
+  const key="portal:705:"+tile(h.TryGetObjectPosition(11));
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:2}}});
+  f.memory.progress=now-2000;
+  return {...f,gate,rows,key,landing:0x47010123,street:{...pose}};
+}
+
+function interior(mode="normal") {
+  const f=observedEntrance();
+  const {step,gate,now,c,rows,key,pose,landing,tick}=f;
+  step(now);
+  assert.equal(c.goal?.key,key);
+  assert.equal(c.goal.untried,true);
+  assert.equal(f.memory.discovery.outing,undefined);
+  assert.equal(f.memory.portals[key],undefined);
+  if (mode!=="distant") {
+    pose.x+=13;
+    gate.distance=2;
+    step(now+2400);
+    assert.equal(c.goal?.contactAt,now+2400);
+  }
+  c.now=now+(mode==="stale"?6000:3000);
+  c.arrived(landing);
+  delete rows[11];
+  pose.objCellId=landing;
+  tick(c.now+500);
+  return f;
+}
+
+test("interior visit needs an actual nearby crossing and a matching landing before a payment counts",()=>{
+  for (const mode of ["normal","distant","stale"]) {
+    const {events,c,pose,now}=interior(mode);
+    assert.equal(events.filter(e=>e.type==="interior-start").length,mode==="normal"?1:0);
+    c.now=now+60000;
+    c.award({pose,wcid:441,creatureLevel:23,gain:930});
+    c.award({pose:{...pose,objCellId:0x47020001},wcid:441,creatureLevel:23,gain:3000});
+    c.arrived(0x47020112);
+    const r=events.find(e=>e.type==="interior-result");
+    if (mode==="normal") {
+      assert.equal(r.paid,1);
+      assert.equal(r.xp,930);
+      assert.equal(r.reason,"interrupted");
+    } else assert.equal(r,undefined);
+  }
+});
+
+function returnedField(mode="good") {
+  const f=interior();
+  const {memory:m,c,now,tick,pose,street,key}=f;
+  for (let i=0;i<(mode==="single"?1:4);i++) {
+    c.now=now+18000+i*12000;
+    c.award({pose,wcid:441,creatureLevel:23,gain:mode==="slow"?45:mode==="recover"?200:510});
+  }
+  if (mode==="danger") {
+    c.stats.vitals[1].current=54;
+    tick(now+57000);
+    c.stats.vitals[1].current=96;
+  }
+  if (mode==="death") {
+    m.metrics.deaths++;
+    c.died();
+    c.arrived(street.objCellId);
+  } else {
+    if (mode==="retreat") c.voyages.caution();
+    c.now=now+70000;
+    c.arrived(street.objCellId);
+    Object.assign(pose,street);
+    if (mode==="recover" || mode==="depleted") c.stats.vitals[3].current=64;
+    tick(now+71000);
+    if (mode==="recover" || mode==="depleted") {
+      assert.equal(m.portals[key].visit,undefined);
+      c.stats.vitals[3].current=mode==="recover"?92:64;
+      tick(now+(mode==="recover"?186000:192000));
+    }
+  }
+  return f;
+}
+
+test("interior visit measures approach and recovery, excludes lucky single wins and unsafe outcomes",()=>{
+  for (const mode of ["good","danger","retreat","death","single","slow","recover","depleted"]) {
+    const {key,c,memory:m}=returnedField(mode);
+    const v=m.portals[key].visit;
+    assert.ok(v,mode);
+    assert.equal(v.duration,mode==="death"?54000:mode==="recover"?186000:mode==="depleted"?192000:71000);
+    assert.ok(v.baseline>0);
+    assert.equal(c.voyages.profitable(key),mode==="good",mode);
+    if (mode==="good") {
+      assert.equal(v.inside,67000);
+      assert.equal(v.paid,4);
+      assert.equal(v.xp,2040);
+      assert.equal(v.rate,Math.round(2040*60000/71000));
+      assert.ok(v.rate>v.baseline);
+    }
+    if (mode==="recover") {
+      assert.equal(v.recovery,116000);
+      assert.ok(60000*v.xp/v.inside>v.baseline && v.rate<v.baseline);
+    }
+  }
+});
+
+test("interior visit only repeats through a freshly seen safe appraised entrance in the same life",()=>{
+  const {memory:original,street,key,gate,now}=returnedField();
+  for (const mode of ["repeat","unseen","wrong","moved","missing","restricted","threat","death","supply",
+      "stale","level","cooldown","warning","other entrance","stopped"]) {
+    const m=structuredClone(original),distance=mode==="moved"?19:15;
+    const rows=mode==="unseen"?{}:{82:{...gate,distance,wcid:mode==="wrong"?923:gate.wcid}};
+    if (mode==="threat") rows[24]={flags:20,wcid:900,distance:10,level:13};
+    const f=scene(rows,[],m),time=now+(mode==="stale"?7800000:2100000);
+    Object.assign(f.h.snap.pose,street);
+    f.c.pack=()=>({kitUses:mode==="supply"?3:9,free:14});
+    m.elapsed=m.progress=time-100;
+    if (mode==="death") m.metrics.deaths++;
+    if (mode==="level") f.c.stats.level=m.level=39;
+    if (mode==="cooldown") m.cooldown.untriedPortal=time+5000;
+    if (mode==="warning") m.danger[m.portals[key].cell]=time+5000;
+    if (mode==="other entrance") m.discovery.outing={start:time-10,radius:480,home:street,
+      toward:{...street,x:street.x+180},entrance:"portal:993:12,52",lowCost:true,outbound:120000,peak:0};
+    const ints=mode==="restricted"?{MaxLevel:8}:{};
+    if (mode!=="missing") f.h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints}});
+    f.step(time);
+    assert.equal(f.c.goal?.kind==="portal",mode==="repeat" || mode==="stopped",mode);
+    if (mode==="repeat" || mode==="stopped") {
+      assert.ok(f.c.goal.repeatVisit);
+      assert.equal(f.c.goal.guid,82);
+      assert.equal(f.c.goal.key,key);
+      if (mode==="stopped") {
+        ints.MinLevel=60;
+        f.step(time+600);
+        assert.equal(f.c.goal,undefined);
+        assert.deepEqual(f.calls,[]);
+      }
+    }
+  }
+});
+
+test("interior visit waits for a clear landing, excludes surface XP, and compares current opportunity cost",()=>{
+  const {c,pose,street,rows,now,tick,memory:m,key}=interior();
+  for (let i=1;i<=4;i++) {
+    c.now=now+10000*i;
+    c.award({pose,wcid:44,creatureLevel:22,gain:460});
+  }
+  c.now=now+60000;
+  c.arrived(street.objCellId);
+  Object.assign(pose,street);
+  rows[66]={flags:20,wcid:777,level:13,distance:19};
+  tick(c.now+1000);
+  assert.equal(m.portals[key].visit,undefined);
+  c.award({pose,wcid:777,creatureLevel:13,gain:30000});
+  delete rows[66];
+  tick(now+70000);
+  assert.ok(c.voyages.profitable(key));
+  assert.equal(m.portals[key].visit.xp,1840);
+  tick(now+71000);
+  for(let i=1;i<=6;i++) {
+    c.now=now+71000+i*20000;
+    c.award({pose,wcid:777,creatureLevel:13,gain:1500});
+  }
+  assert.ok(!c.voyages.profitable(key));
+});
+
+test("interior visit respects active fights, recovery and recall cooldown on a quiet exit",async()=>{
+  for (const mode of ["dry","low rate","retreat","paying","attacked","blocked","crowded","low","stale"]) {
+    const f=interior(mode==="stale"?"stale":"normal"),{c,h,pose,now,rows,step,memory:m}=f;
+    let recalls=0;
+    h.RecallToLifestone=()=>!!++recalls;
+    const time=now+260000;
+    if (mode==="paying" || mode==="low rate") {
+      c.now=time-60000;
+      c.award({pose,wcid:75,creatureLevel:20,gain:mode==="paying"?9000:20});
+    }
+    if (mode==="attacked") f.combat.attacker=8;
+    if (mode==="blocked") m.cooldown.recall=time+40000;
+    if (mode==="crowded") rows[9]={name:"9",wcid:987,flags:20,distance:16,level:50};
+    if (mode==="retreat") c.voyages.caution();
+    if (mode==="low") c.stats.vitals[3].current=58;
+    m.progress=time-5000;
+    step(time);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(time+1200);
+    const reason={dry:"dry interior","low rate":"slow interior",retreat:"costly interior"}[mode];
+    assert.equal(recalls,reason?1:0,mode);
+    if (reason) {
+      assert.equal(m.pending.reason,reason);
+      assert.equal(m.pending.kind,"recall");
+      assert.ok(m.cooldown.recall>time);
+    }
+  }
+});
+
+test("interior visit loses active credit across a restart or an unrelated arrival",()=>{
+  const f=interior(), {key,pose,c,memory:m,street,now}=f;
+  c.award({pose,wcid:144,creatureLevel:19,gain:2300});
+  const copy=scene({},[],structuredClone(m));
+  Object.assign(copy.h.snap.pose,pose);
+  for(let i=0;i<4;i++) copy.c.award({pose,wcid:144,creatureLevel:19,gain:2300});
+  copy.c.arrived(street.objCellId);
+  Object.assign(copy.h.snap.pose,street);
+  copy.tick(now+20000);
+  assert.ok(!copy.memory.portals[key].visit);
+  assert.ok(!copy.c.voyages.profitable(key));
+  c.arrived(0x99110100);
+  assert.equal(m.portals[key].visit.reason,"interrupted");
+  assert.ok(!c.voyages.profitable(key));
+});
+
+test("interior visit requires a matching portal use if last contact is missing",()=>{
+  for (const mode of ["used","interrupted","stale","other","no landing","different landing"]) {
+    const {now,c,step,memory:m,landing,pose,key,tick,rows}=observedEntrance();
+    step(now);
+    c.now=now+9000;
+    m.pending={kind:"portal",guid:mode==="other"?12:11,key,arrived:true,
+      sent:mode==="stale"?now-3000:now+2000,interrupted:mode==="interrupted"};
+    c.arrived(mode==="no landing"?0:landing);
+    delete rows[11];
+    pose.objCellId=mode==="different landing"?0x53110111:landing;
+    tick(now+15000);
+    c.award({pose,wcid:64,creatureLevel:24,gain:830});
+    if (mode==="different landing") {
+      assert.equal(m.portals[key].visit.reason,"interrupted");
+      assert.equal(m.portals[key].visit.paid,0);
+    }
+    c.arrived(0x32120001);
+    pose.objCellId=0x32120001;
+    tick(now+26000);
+    assert.equal(m.portals[key].visit?.paid || 0,mode==="used"?1:0,mode);
+  }
+});
+
+test("interior visit requires current, consistent evidence for a chance crossing between trips",()=>{
+  for (const mode of ["few","stale","costly","supply","rest","danger","death","missing","restricted","cooldown","ready"]) {
+    const {now,step,memory:m,c,h,rows}=observedEntrance();
+    if (mode==="few") m.discovery.smaller.lower=2;
+    if (mode==="stale") m.discovery.smaller.at=now-90000;
+    if (mode==="costly") m.encounters.baselines={};
+    if (mode==="supply") c.pack=()=>({kitUses:4,free:15});
+    if (mode==="rest") c.stats.vitals[3].current=79;
+    if (mode==="danger") rows[24]={flags:20,wcid:900,distance:22,level:54};
+    if (mode==="death") m.recentDeaths=[now-300000];
+    if (mode==="missing") h.TryGetObjectAppraisal=()=>null;
+    if (mode==="restricted") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:71}}});
+    if (mode==="cooldown") m.cooldown.untriedPortal=now+60000;
+    step(now);
+    assert.equal(c.goal?.kind==="portal",mode==="ready",mode);
+  }
+});

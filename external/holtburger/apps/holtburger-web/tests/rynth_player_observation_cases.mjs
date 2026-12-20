@@ -751,7 +751,7 @@ test("an owned recall needs a recovery decision and a matched arrival after the 
 
 test("a link requires an explicit missing binding, a unique family and a productive observed crossing",()=>{
   for (const outcome of ["ready","refusal","unrelated","other-family","ambiguous","forgotten",
-      "wrong-map","no-return","unseen","dead","danger","moved","new-occupant","timeout","expired","restart"]) {
+      "wrong-map","no-return","unseen","dead","danger","moved","new-occupant","timeout","expired","restart","unsafe-return"]) {
     const f=traveller();
     const link={id:127524,kind:5,category:f.spell.category,school:8,listed:7,self:false,targets:0x10010000};
     f.book.entries.set(link.id,link);
@@ -778,6 +778,10 @@ test("a link requires an explicit missing binding, a unique family and a product
     if (outcome==="forgotten") f.h.TryGetKnownSpells=()=>[f.spell.id];
     if (outcome==="dead") f.m.metrics.deaths++;
     if (outcome==="danger") f.m.danger={[cell]:f.c.now+9999999};
+    if (outcome==="unsafe-return") {
+      trip.cell=0x12340123;
+      f.c.voyages={profitable:()=>false};
+    }
     if (outcome==="expired") f.c.now+=1800001;
     if (outcome==="restart") {f.restart(); assert.equal(f.begin(),false); continue;}
     if (!["ready","timeout","moved","new-occupant"].includes(outcome)) {

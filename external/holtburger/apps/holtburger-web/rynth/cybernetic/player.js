@@ -16,6 +16,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { fieldPressure } from "./player_field.js";
+import { portalVisits } from "./player_visits.js";
 import { learned, lessonDrop, lessonFromPack, lessonRoom, spellbook } from "./player_book.js";
 import { castingDrop, magicPractice } from "./player_magic.js";
 import { playerLogout } from "./player_logout.js";
@@ -53,6 +54,7 @@ export function drivePlayer(c) {
   const social=c.interactions=interactions(c,request);
   const model=social.model;
   const study=c.encounters=encounters(c);
+  const visits=c.voyages=portalVisits(c);
   const book=spellbook(h,emit);
   let studyAfter=c.now+60000;
   const practice=c.practice=magicPractice(c,book,issue,request);
@@ -196,6 +198,7 @@ export function drivePlayer(c) {
     else if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
   }
   c.died=()=>{
+    visits.caution(true);
     practice.abort("death");
     study.finish("deaths");
     study.reset();
@@ -220,6 +223,7 @@ export function drivePlayer(c) {
       if (m.pending?.travel) m.pending.interrupted=true;
       practice.abort("arrival");
     }
+    visits.arrived(c.goal,cell);
     practice.travel.arrived(c.goal?.kind==="portal"?c.goal.key:undefined);
     study.reset();
     endPreparation("arrival");
@@ -238,6 +242,7 @@ export function drivePlayer(c) {
     graph=undefined; geometryRetry=0; noRouteSince=undefined;
   };
   c.award=(e)=>{
+    visits.paid(e);
     study.award(e);
     practice.travel.paid(e);
     const estimate=m.types[e.wcid];
@@ -371,8 +376,11 @@ export function drivePlayer(c) {
       const prospect=live.find(p=>p.kind==="creature" && !p.avoid && p.distance>24 &&
         p.distance<=80 && p.estimate>0 && p.estimate<=m.level*1.2);
       if (prospect) request(prospect.guid,idKey(prospect),15000);
-      if (!m.pending && !practice.busy() && (m.discovery.smaller || m.discovery.outing?.lowCost))
-        for (const p of live) if (p.kind==="portal") model.opening(p,objectKey(p),request);
+      if (!m.pending && !practice.busy()) for (const p of live) if (p.kind==="portal") {
+        const key=objectKey(p);
+        if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.profitable(key,p))
+          model.opening(p,key,request);
+      }
     }
     const here=tile(pose);
     if (!m.visits[here]) m.metrics.discoveries++;
@@ -384,6 +392,8 @@ export function drivePlayer(c) {
         if (track.length>160) track.shift();
       }
     }
+    visits.observe(pose,hp(),stam(),!combat.locked && !combat.underAttack() && !escape &&
+      !live.some(p=>p.kind==="creature" && p.distance<24));
     returns=returnRoutes(pose);
     if (c.now-lastSurvey>30000) {
       cap(m.visits,2048); cap(m.places,1024); cap(m.types,512); cap(m.vendors,128); cap(m.portals,128);
@@ -419,6 +429,7 @@ export function drivePlayer(c) {
     if (died==null || !travelReady()) return [];
     const options=[];
     for (const [key,trip] of Object.entries(m.portals)) {
+      if (trip.visit?.risk) continue;
       // Older journals have a played timestamp but no life number. XP
       // can clear lossAt long before the entrance comes back into sight.
       if (trip.life==null ? !(trip.at<died) : trip.life>=m.metrics.deaths) continue;
@@ -759,6 +770,7 @@ export function drivePlayer(c) {
       const local=!!(fight && c.now-fight.start>35000 && hp()>=.9 && stam()>=.7 &&
         !isEnvCellId(pose.objCellId) && study.harmlessTimeout(locked));
       warn(fight || threat,local);
+      visits.caution();
       model.caution();
       escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid};
       emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,...(local && {local:true})});
@@ -889,7 +901,7 @@ export function drivePlayer(c) {
     const add=(g,priority)=>{
       const d=distance(pose,g);
       if (!field && g.accessLead) g={...g,accessLead:false};
-      if (field && !g.returnPortal && !g.recheck && !g.untried && (!committed(g) ||
+      if (field && !g.returnPortal && !g.recheck && !g.untried && !g.repeatVisit && (!committed(g) ||
           g.kind==="portal" || g.kind==="shop" && (d>3 || !suppliesLow()))) return;
       if (blocked(g.key) || !Number.isFinite(d) || (!escape && m.danger[tile(g)]>c.now)) return;
       if (skirting && !g.returnPortal && !g.contact && !g.interaction &&
@@ -971,7 +983,9 @@ export function drivePlayer(c) {
         if (p.kind==="shop" && (browse || p.distance<3 || suppliesLow() && p.distance<30) && !blocked("market") && !blocked(key) && !blocked("trade:"+p.guid)) {
           add({...p,key},m.vendors[key]?20:priorities.newShop);
         }
-        if (p.kind==="portal" && !m.portals[key] && travelReady()) {
+        if (p.kind==="portal" && travelReady() && m.portals[key] && visits.profitable(key,p)) {
+          if (tryEntrance(p,key)) add({...p,key,repeatVisit:true},78);
+        } else if (p.kind==="portal" && !m.portals[key] && travelReady()) {
           const prev=m.places[key];
           const recheck=deliveryAt>0 && prev?.failures>0 && (prev.at<deliveryAt || prev.outcome==="contact") &&
             c.now-deliveryAt<600000 && p.distance<45;
@@ -988,10 +1002,19 @@ export function drivePlayer(c) {
           !(m.visits[tile(site)]>c.now-40000)) add({...point(site,"revisit"),at:site.at},priorities.revisit+Math.min(20,site.kills*3));
     }
     if (indoor) {
+      // A measured visit can run dry even as new rooms keep appearing.
+      // Prefer a real street exit. Only recover from a quiet, free stop.
+      const leave=!redirect && !escape && !rest && !loading && !m.pending && !combat.locked &&
+        !combat.underAttack() && !returns.length && !social.interested(committed) && !social.lootTask() &&
+        !options.some(g=>g.objective || g.interaction || g.contact || g.recheck) && visits.leave();
+      if (leave && !street && !blocked("recall") && h.GetCurrentCombatMode()===1 &&
+          typeof h.RecallToLifestone==="function" && hp()>=.9 && stam()>=.75 &&
+          !live.some(p=>p.kind==="creature" && p.distance<30) &&
+          !options.some(g=>g.kind==="hunt")) return recoverRoute(leave);
       if (reachable && !escape) {
         // A dungeon can have travel portals and no outdoor boundary.
         // A cell centre is never an exit on its own.
-        if (street) add({...point(pose,"leave"),preferGround:true},loop || field?104:24);
+        if (street) add({...point(pose,"leave"),preferGround:true},loop || field || leave?104:24);
         for (const id of reachable) {
           if (id!==pose.objCellId && !m.visits[id]) add(point(roomCentre(graph,id),"scout"),28);
         }
@@ -1090,7 +1113,7 @@ export function drivePlayer(c) {
     }
     if (g.bearing!=null && !escape) m.bearing=g.bearing;
     c.goal={...g,start:c.now,xp:m.lastXp};
-    if (g.untried) m.cooldown.untriedPortal=c.now+1800000;
+    if (g.untried || g.repeatVisit) m.cooldown.untriedPortal=c.now+1800000;
     if (g.accessLead) m.cooldown.accessLead=c.now+600000;
     if (!escape) model.selected(c.goal);
     if (indoor) c.goal.enteredRooms=new Set([pose.objCellId]);
@@ -1187,12 +1210,13 @@ export function drivePlayer(c) {
         target.distance>24 && !target.level)) return c.finish("unsafe");
     if (g.kind==="portal") {
       if (target?.kind!=="portal") return c.finish("lost");
-      if (g.untried && !tryEntrance(target,g.key,true)) return c.finish("unsafe");
+      if ((g.untried || g.repeatVisit) && !tryEntrance(target,g.key,true)) return c.finish("unsafe");
       if (combat.underAttack() || hp()<=.95 || stam()<=.8) return c.finish("unsafe");
       // Give the router's contact leg a chance to trigger travel. A nearby
       // point or a successful click alone cannot establish an arrival.
       if (g.moving && target.distance<=2.3 && (router.route?.[router.leg]?.portal || router.failedLegPortal)) {
         if (h.CanUseObject?.(target.guid)===false) return c.finish("blocked");
+        if (objectKey(target)===g.key) g.contactAt=c.now;
         g.nearSince ??= c.now;
         // Point navigation stops about a metre short. For the final few
         // steps in this cell use the client's normal object approach once.
@@ -1287,7 +1311,7 @@ export function drivePlayer(c) {
   }
   function practiceSafe(rested=true) {
     return !rest && !shop && !escape && !m.armorTrial && !combat.locked && !combat.underAttack() &&
-      !busyLoot() && !c.goal?.interaction && !c.goal?.returnPortal && !c.goal?.untried && !c.goal?.issued &&
+      !busyLoot() && !c.goal?.interaction && !c.goal?.returnPortal && !c.goal?.untried && !c.goal?.repeatVisit && !c.goal?.issued &&
       hp()>=.95 && stam()>=(rested ? .75 : .55) && !live.some(p=>p.kind==="creature" && p.distance<30);
   }
   function tick() {

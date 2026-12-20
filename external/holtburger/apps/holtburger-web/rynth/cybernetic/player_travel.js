@@ -1,4 +1,5 @@
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
+import { isEnvCellId } from "../nav_frame.js";
 import { distance, tile } from "./planner.js";
 
 // Client SpellType and WeenieError enums. No spell identifiers or names.
@@ -70,6 +71,10 @@ export function travelSpells(c,book,db) {
         h.TryGetObjectIntProperty?.(t.guid,1)!==PORTAL) return false;
     const p=h.TryGetObjectPosition?.(t.guid);
     if (!p?.objCellId || !(distance(p,trip.from)<3) || Math.abs(p.z-pose.z)>3) return false;
+    // Early rewards behind an outdoor entrance do not establish that
+    // the player can get back alive or afford the round trip.
+    if (isEnvCellId(trip.cell) && !isEnvCellId(trip.from.objCellId) &&
+        !c.voyages?.profitable(t.portal,p)) return false;
     const range=distance(pose,p);
     return range>=3 && range<=8;
   }
