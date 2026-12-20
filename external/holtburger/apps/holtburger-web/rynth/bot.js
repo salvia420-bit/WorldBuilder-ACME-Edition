@@ -58,7 +58,8 @@ export async function createGrindBot(sessionHandle, config = {}) {
     config.vt === false ? Promise.resolve(null) : import(`${base}/vt/index.js`).catch(() => null),
   ]);
 
-  const feedback = cybernetic ? await import(`${base}/cybernetic/controller.js`) : null;
+  const feedback = cybernetic && config.campaign?.variant==="player" ?
+    await import(`${base}/cybernetic/player_controller.js`) : cybernetic ? await import(`${base}/cybernetic/controller.js`) : null;
   const host = new wh.RynthWebHost(sessionHandle, config.hostOpts || {});
   host.nearbyRangeM = config.nearbyRangeM ?? 60;
 

@@ -387,6 +387,11 @@ function spansWalkableFloor(a, b) {
  * pre-refinement callers) fall through unchanged.
  */
 export function isDropEdge(a, b) {
+  // A measured flight belongs to this opening only. Extending the room's
+  // floor span would also make other, unconnected shafts walkable.
+  const stairs = a.stairs?.get(b.cellId);
+  if (stairs && (stairs[0].cell === a.cellId || a.neighbors.includes(stairs[0].cell)) &&
+      (stairs.at(-1).cell === b.cellId || b.neighbors.includes(stairs.at(-1).cell))) return false;
   const dZ = Math.abs(b.pos.z - a.pos.z);
   if (dZ < FLAT_DZ_M) return false;
   const dHoriz = Math.hypot(b.pos.x - a.pos.x, b.pos.y - a.pos.y);
@@ -607,13 +612,15 @@ function aStarCells(nodes, fromCell, toCell, opts, bodySized) {
  * it guarantees the alignment waypoints survive at every real doorway.
  *
  * opts.doorways (default false; rynth-macro-nav-5): walk through the REAL
- * openings (node.doors). Each A->B transition is still exactly 2 legs (the
+ * openings (node.doors). Each ordinary A->B transition is exactly 2 legs (the
  * stalled-edge mapping in goto_compose.js counts on it): DOORWAY_STEP_M before
  * the doorway centroid on A's side and DOORWAY_STEP_M past it on B's, along
  * its normal, at the opening's lowest point (feet height), stamped with A's
  * and B's id and with arriveM = DOORWAY_ARRIVE_M. A step is clamped to half
  * the gap to the neighbouring doorway, so a thin door-frame cell (Holtburg's
  * are 0.5 m deep, two portals back to back) never makes the walk double back.
+ * Only the player's private graph has variable-length stair paths. These
+ * include the approach on a neighbouring floor if the stair ends at a seam.
  * A measured floorLinks pair follows the treads even through an open
  * upright frame. An observed door retains its actual approach. Without
  * either, use the doorwayApproach 30% / 50% pair. Ends at the last
@@ -650,6 +657,18 @@ export function toLegs(graph, path, opts = {}) {
       const d = steps[i];
       const a = nodes.get(aId);
       const b = nodes.get(bId);
+      const stairs = a?.stairs?.get(bId);
+      if (stairs) {
+        for (const p of stairs)
+          legs.push({ ...local(p.cell,p.x,p.y,p.z), stair:true, arriveM:.45,
+            ...(p.landing && {landing:true}) });
+        continue;
+      }
+      // The centre of an open wall can be several metres off the end of
+      // the stairs, behind a rail. Use the measured crossing in both directions.
+      if (d && !d.passage && i+1 < ids.length &&
+          (b?.stairs?.get(ids[i+2])?.[0].cell === aId ||
+           a?.stairs?.get(ids[i-1])?.[0].cell === bId)) continue;
       const link = a?.floorLinks?.get(bId) ?? b?.floorLinks?.get(aId)?.slice().reverse();
       // Only explicitly located treads may supersede an upright opening.
       if (a && b && link?.length === 2 && !d?.passage &&
@@ -1071,7 +1090,7 @@ function resolveFetchEnvCells(opts = {}) {
 // v' = q v q* (standard quaternion rotation, expanded) — shared by the
 // bbox-anchor fix and the floor-span scan below; both need to carry a
 // cell-local point/vector into the cell's world orientation.
-function rotateByQuat(x, y, z, qw, qx, qy, qz) {
+export function rotateByQuat(x, y, z, qw, qx, qy, qz) {
   const tx = 2 * (qy * z - qz * y), ty = 2 * (qz * x - qx * z), tz = 2 * (qx * y - qy * x);
   return [
     x + qw * tx + (qy * tz - qz * ty),

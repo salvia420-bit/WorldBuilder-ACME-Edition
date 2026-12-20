@@ -5,10 +5,8 @@ import {createHash} from "node:crypto";
 import {readFileSync,writeFileSync} from "node:fs";
 import {homedir} from "node:os";
 import {join,resolve} from "node:path";
-import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from "node:url";
 import {parseArgs} from "node:util";
-import {worldToDeg} from "../nav_frame.js";
 import {bands,edgeWeight,rate,reviewMs,tripWeight} from "./route_graph.js";
 import {replayRoutes} from "./route_replay.mjs";
 
@@ -35,32 +33,6 @@ export function outcome(t) {
   if (t.safeExit) return "Safe exit";
   if (t.purchases || t.sales || t.auras) return "Prepared";
   return "No fight";
-}
-
-function places(db) {
-  const names=new Map(db.prepare("SELECT lb,name FROM dungeon").all().map(r=>[r.lb,r.name]));
-  const vendors=new Map(db.prepare("SELECT wcid,name FROM entity WHERE kind='vendor'").all().map(r=>[r.wcid,r.name]));
-  const describe=key=>{
-    if (!key) return "Unlocated";
-    const [kind,value]=key.split(":");
-    if (kind==="dungeon") return names.get(+value) || "Dungeon "+value;
-    if (kind==="inside") {
-      const [lb,z]=value.split("@");
-      return (names.get(+lb) || "Interior "+lb)+" · "+z+" m";
-    }
-    if (kind==="field") {
-      const [x,y]=value.split(",").map(Number);
-      const {ns,ew}=worldToDeg(144*x+72,144*y+72);
-      return Math.abs(ns).toFixed(1)+(ns>=0?"N":"S")+" "+Math.abs(ew).toFixed(1)+(ew>=0?"E":"W");
-    }
-    if (kind==="shop") return (vendors.get(+value) || "Vendor "+value)+" · "+id(key);
-    if (kind==="door") return "Door side "+id(key);
-    if (kind==="portal") return "Portal "+value+" · "+id(key);
-    if (kind==="via") return "Network exit "+value;
-    if (kind==="quest") return value==="staff" ? "Banderling Camp · Warden" : "Expedition · "+value;
-    return key==="continue" ? "Keep current plan":key;
-  };
-  return describe;
 }
 
 const direction=a=>[a.action,a.origin,a.target,a.placement || "",a.entrance || "",a.spell || "",a.destination || "",bands(a.before).join(".")].join("|");
@@ -235,11 +207,9 @@ export function report(root,names,end,windows=6,warmup=12) {
   const flags=["--home",root,"--encounters","--windows",String(windows),"--end",String(end/1000),"--jev-status"];
   const stats=JSON.parse(execFileSync("python3",["-B",fileURLToPath(new URL("./review.py",import.meta.url)),
     ...flags,...names],{encoding:"utf8",maxBuffer:67108864}));
-  const db=new DatabaseSync(join(root,"world.sqlite"),{readOnly:true});
-  try {
-    db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON");
-    const describe=places(db);
-    const {journals,reviews}=replayRoutes(root,names,db,{start,end,warmup:warmup*3600000});
+  {
+    const describe=key=>key ? "Observed "+id(key) : "Unlocated";
+    const {journals,reviews}=replayRoutes(root,names,null,{start,end,warmup:warmup*3600000});
     const trips=[],attempts=[],cases=[];
     for (const j of journals.values()) {
       trips.push(...j.trips.filter(t=>t.time>start && t.time<=end));
@@ -264,7 +234,7 @@ export function report(root,names,end,windows=6,warmup=12) {
     return {...stats,start,end,names,warmup,edges:edges(attempts,describe),trips:tripTable(trips,describe),
       comparisons:comparisons(reviews,describe),cases:cases.sort((a,b)=>a.time-b.time),
       rollout:Object.fromEntries(names.map(name=>[name,rollout(stats.windows,name)]))};
-  } finally {db.close();}
+  }
 }
 
 export function render(data) {

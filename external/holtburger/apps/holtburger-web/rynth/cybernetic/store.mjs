@@ -32,10 +32,13 @@ export function createCampaign(root, id, config) {
   const dir = campaignFolder(root, id);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   mkdirSync(dir, { mode: 0o700 }); // refuse reuse, including concurrent starts
-  const suffix = [...randomBytes(9)].map(n => String.fromCharCode(97 + n % 26)).join("");
-  const account = "hbexp" + suffix;
-  const name = "Dereth " + suffix[0].toUpperCase() + suffix.slice(1);
-  writeFileSync(join(dir, "login.json"), JSON.stringify({ account, password: randomBytes(12).toString("hex") }), { mode: 0o600 });
+  let name;
+  if (config.variant !== "player") {
+    const suffix = [...randomBytes(9)].map(n => String.fromCharCode(97 + n % 26)).join("");
+    const account = "hbexp" + suffix;
+    name = "Dereth " + suffix[0].toUpperCase() + suffix.slice(1);
+    writeFileSync(join(dir, "login.json"), JSON.stringify({ account, password: randomBytes(12).toString("hex") }), { mode: 0o600 });
+  }
   const db = new DatabaseSync(join(dir, "campaign.sqlite"));
   db.exec(`
     CREATE TABLE campaign(config TEXT, memory TEXT, sample TEXT, owner INTEGER, paused INTEGER DEFAULT 0);
@@ -219,15 +222,22 @@ export class Store {
   }
   row() { return this.db.prepare("SELECT * FROM campaign").get(); }
   get paused() { return !!this.pauseQuery.get().paused; }
-  claim() {
-    const login = JSON.parse(readFileSync(join(this.dir, "login.json")));
+  claim(provided) {
+    const login = provided ?? JSON.parse(readFileSync(join(this.dir, "login.json")));
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const { owner, memory } = this.row();
-      if (running(owner)) throw new Error("Campaign already running");
+      if (this.config.variant==="player") {
+        // PIDs may be namespace-local or recycled. SQLite releases this lease even on a crash.
+        if (this.lease) throw Error("Campaign already running");
+        const lease=new DatabaseSync(join(this.dir,"lease.sqlite"));
+        try { lease.exec("BEGIN EXCLUSIVE"); }
+        catch { lease.close(); throw Error("Campaign already running"); }
+        this.lease=lease;
+      } else if (running(owner)) throw new Error("Campaign already running");
       this.memory = JSON.parse(memory);
       const lastXp = this.memory?.metrics.lastXpMs;
-      if (this.config.variant === "adaptive")
+      if (this.config.variant === "adaptive" && this.memory)
         this.memory.lossesSinceHealth ??= lossesSinceHealth(this.db);
       if (this.config.variant === "adaptive" && this.memory?.dungeons?.sites) {
         restoreDungeonBuilds(this.db,this.memory.dungeons.sites);
@@ -346,7 +356,8 @@ export class Store {
         const { exitMs, exitXp } = this.summary();
         if (exitXp) Object.assign(this.memory.metrics, { exitMs, exitXp });
       }
-      this.db.prepare("UPDATE campaign SET owner=?,paused=0").run(process.pid);
+      this.owner = this.lease && Number(process.env.PLAYER_SUPERVISOR) || process.pid;
+      this.db.prepare("UPDATE campaign SET owner=?,paused=0").run(this.owner);
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
@@ -355,7 +366,11 @@ export class Store {
     return login;
   }
   pause() { this.db.exec("UPDATE campaign SET paused=1"); }
-  release() { this.db.prepare("UPDATE campaign SET owner=NULL WHERE owner=?").run(process.pid); }
+  release() {
+    this.db.prepare("UPDATE campaign SET owner=NULL WHERE owner=?").run(this.owner);
+    this.lease?.close();
+    this.lease=undefined;
+  }
   insert(type, data) {
     const time = Date.now();
     const seq = this.db.prepare("INSERT INTO events(time,type,data) VALUES(?,?,?)")
@@ -419,6 +434,23 @@ export class Store {
     const sample = JSON.parse(row.sample);
     const ms = m?.elapsed || 0;
     const stats = m?.metrics;
+    let objectives=m?.quests;
+    if (this.config.variant==="player" && stats) {
+      // Show actual receipts across controller changes. A handover only
+      // counts toward rewards if the sheet increased during that order.
+      const rows=this.db.prepare(`
+        SELECT a.data->>'kind' AS kind, count(*) AS n,
+          sum(CASE WHEN a.data->>'kind'='give' AND EXISTS (
+            SELECT 1 FROM events x WHERE x.type='xp' AND x.seq BETWEEN a.seq-64 AND a.seq-1
+              AND x.data->>'contact'=1 AND x.data->>'gain'>0
+              AND x.data->>'at' BETWEEN a.data->>'sent' AND a.data->>'at'
+          ) THEN 1 ELSE 0 END) AS rewarded
+        FROM events a WHERE a.type='confirmed' AND a.data->>'kind' IN
+          ('talk','give','open','take','retrieve','read','unlock')
+        GROUP BY a.data->>'kind'`).all();
+      objectives=Object.fromEntries(rows.map(r=>[r.kind,r.n]));
+      stats.rewards=rows.find(r=>r.kind==="give")?.rewarded || 0;
+    }
     // Recover the exit boundary from pre-metric journals as well.
     if (m?.quests.earlyExit && !stats.exitXp) {
       const order = this.db.prepare(`SELECT seq,data->>'before' xp,data->>'key' k FROM events
@@ -433,11 +465,17 @@ export class Store {
     }
     const net = stats && stats.xp - (stats.exitXp || 0);
     const netMs = ms - (stats?.exitMs || 0);
-    return { ...this.config, running: running(row.owner), paused: !!row.paused, seconds: Math.round(ms / 1000),
+    return { ...this.config, running: !!this.lease || running(row.owner), paused: !!row.paused, seconds: Math.round(ms / 1000),
       level: m?.level, ...stats, xpPerHour: ms ? Math.round(stats.xp * 3600000 / ms) : null,
       xpExcludingExit: net, xpPerHourExcludingExit: netMs > 0 ? Math.round(net * 3600000 / netMs) : null,
       stalledPercent: ms ? +(stats.stalledMs * 100 / ms).toFixed(1) : null,
-      objectives: m?.quests, gapSeconds: m ? Math.floor((ms - m.progress) / 1000) : null,
+      objectives, gapSeconds: m ? Math.floor((ms - m.progress) / 1000) : null,
+      ...(m?.discovery && {learning:{
+        open:Object.values(m.discovery.jobs).filter(j=>j.status==="open").length,
+        updates:m.discovery.updates,plans:m.discovery.plans,
+        confirmedSources:Object.values(m.discovery.sources).filter(e=>e.n>=2).length,
+        learnedFrames:Object.values(m.discovery.patterns).filter(p=>p.wins>=2 && p.wins>2*p.misses).length
+      }}),
       state: sample?.state, action: sample?.action, goal: sample?.goal, pose: sample?.pose, hp: sample?.hp,
       unspent: sample?.unspent, pack: sample?.pack };
   }

@@ -26,7 +26,7 @@ export function evaluate(db, cutoff = Infinity) {
     group.nearHits += x[1] * reward;
   });
   for (const { type, data } of db.prepare(`SELECT type,data FROM events WHERE type IN
-    ('session','arrival','decision','death','outcome','xp') ORDER BY seq`).iterate()) {
+    ('session','arrival','decision','death','outcome','xp','field-lock','combat-yield','retreat') ORDER BY seq`).iterate()) {
     const e = JSON.parse(data);
     if (e.at > cutoff) break;
     collect(type, e);

@@ -1,0 +1,3379 @@
+import { runInNewContext } from "node:vm";
+import { DatabaseSync } from "node:sqlite";
+import { evaluate } from "../rynth/cybernetic/evaluate.mjs";
+import { newExperience, observer } from "../rynth/cybernetic/learning.js";
+import { finishPlayerLogout, playerLogout } from "../rynth/cybernetic/player_logout.js";
+import { RynthCombatLoop } from "../rynth/combat_loop.js";
+import { RynthLootLoop } from "../rynth/loot_loop.js";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { playerProfile } from "../rynth/cybernetic/profile.mjs";
+import { advance, engage, hostile, balance, trade, receipt, inspectItem, upgrade } from "../rynth/cybernetic/player_policy.js";
+import { drivePlayer } from "../rynth/cybernetic/player.js";
+import { playerGraph } from "../rynth/cybernetic/player_stairs.js";
+import { doorGraph } from "../rynth/cybernetic/doors.js";
+import { route, tile } from "../rynth/cybernetic/planner.js";
+import { RynthRouter } from "../rynth/router.js";
+import { freshMemory } from "../rynth/cybernetic/memory.js";
+import "./rynth_player_observation_cases.mjs";
+import { awards, installController, sheetObserver } from "../rynth/cybernetic/player_controller.js";
+import { Store, createCampaign } from "../rynth/cybernetic/store.mjs";
+import { RynthWebHost } from "../rynth/webhost.js";
+import { combatReceipt } from "../rynth/cybernetic/route_history.mjs";
+import { ClientEventKind as K } from "../scene3d/client_event_kinds.js";
+
+const world={world:"islands",revision:"17",host:"127.0.0.1",port:3456,bridge:"ws://127.0.0.1:8080/",manifest:"f".repeat(64)};
+const login={name:"Stranger",account:"fixture-account",password:"x".repeat(7)};
+test("each character, world, revision, endpoint and asset set owns a separate journal",()=>{
+  const {id,digest}=playerProfile(world,login);
+  for (const patch of [{revision:"2"},{world:"B"},{manifest:"0".repeat(64)},{port:1234}])
+    assert.notEqual(playerProfile({...world,...patch},login).id,id);
+  assert.notEqual(playerProfile(world,{...login,name:"Other"}).id,id);
+  assert.equal(playerProfile(world,{...login,password:"y".repeat(7)}).id,id);
+  assert.throws(()=>playerProfile({...world,bridge:"ws://example.org/"},login));
+  assert.throws(()=>playerProfile(world,{...login,name:""}));
+  const root=mkdtempSync(join(tmpdir(),"journal-"));
+  try {
+    createCampaign(root,id,{profile:digest,variant:"player"});
+    assert.equal(existsSync(join(root,id,"login.json")),false);
+    const s=new Store(root,id);
+    assert.equal(s.claim(login),login);
+    assert.throws(()=>s.claim(login));
+    s.release(); s.db.close();
+    assert.throws(()=>createCampaign(root,id,{variant:"player"}));
+  } finally {rmSync(root,{force:true,recursive:true});}
+});
+test("appraisal levels use real client shapes, missing observations stay unknown",()=>{
+  for (const ints of [{25:31},{Level:31}]) {
+    const h={TryGetObjectIntProperty:()=>0,TryGetObjectAppraisal:()=>({guid:55,properties:{ints}})};
+    assert.equal(RynthWebHost.prototype.TryGetCreatureLevel.call(h,55,false),31);
+    assert.equal(RynthWebHost.prototype.TryGetCreatureLevel.call(h,56,false),0);
+  }
+  assert.equal(combatReceipt(null,{wcid:1,level:30,creatureLevel:31}).near,true);
+  assert.equal(combatReceipt(null,{wcid:1,level:30}).matched,false);
+});
+test("an unknown foe requires isolation, readiness, escape and an explicit combat flag",()=>{
+  const p={kind:"creature",flags:16,type:16,distance:4};
+  const ctx={hp:1,stamina:1,level:10,crowd:1,retreat:true,ready:true};
+  assert.equal(engage(p,ctx),true);
+  for (const flags of [null,0,8,24,0x210,0x1010,0x40010]) assert.equal(hostile(flags,16),false);
+  for (const patch of [{hp:.87},{stamina:.61},{crowd:2},{retreat:false},{escaping:true},{waiting:true}])
+    assert.equal(engage(p,{...ctx,...patch}),false);
+  assert.equal(engage({...p,level:99},ctx),false);
+  assert.equal(engage({...p,level:11},ctx),true);
+});
+test("only isolated positive XP and kill pairs have attribution",()=>{
+  const log=[],pay=awards(e=>log.push(e));
+  pay(0,1,{wcid:87},0);pay(1500,0,null,50);
+  pay(3000,0,null,2);pay(3100,1,{wcid:12},0);
+  pay(3500,1,{wcid:34},0);pay(7000,0,null,23);
+  pay(7100,0,null,0,true);pay(7200,1,{wcid:42},0);
+  assert.deepEqual(log.map(e=>[e.wcid,e.gain]),[[87,50],[12,2]]);
+});
+test("sheet drives affordability and gear. Refuse untrained or unmet requirements",()=>{
+  const stats={unspentXp:200,skills:{88:{training:2,nextCost:70,ranks:5}},vitals:{1:{nextCost:300,ranks:1}}};
+  const item={guid:1,itemType:1,validLocations:0x100000,skill:88,requirements:[],damage:12,variance:.4};
+  const known=new Map([[1,item]]);
+  assert.equal(advance(stats,88,()=>false).cost,70);
+  assert.equal(upgrade([item],known,stats,()=>false).guid,1);
+  item.requirements=[[7,0,40]];
+  assert.equal(upgrade([item],known,stats,()=>false),undefined);
+  stats.skills[88].training=1;
+  assert.equal(advance(stats,88,()=>false),undefined);
+});
+test("small payouts can accumulate for the highest priority valid rank",()=>{
+  const stats={unspentXp:50,vitals:{1:{ranks:10,nextCost:120},3:{ranks:4,nextCost:50}},
+    skills:{88:{training:2,ranks:4,nextCost:90}}};
+  const choose=(blocked=()=>false)=>advance(stats,88,blocked);
+  assert.equal(choose(),undefined);
+  stats.unspentXp=90;
+  assert.equal(choose(),undefined);
+  assert.equal(choose(key=>key==="vitals:1").key,"skills:88");
+  stats.unspentXp=120;
+  assert.equal(choose().key,"vitals:1");
+  stats.vitals[1].nextCost=165;
+  stats.unspentXp=60;
+  assert.equal(choose(),undefined);
+  stats.unspentXp=90;
+  assert.equal(choose().key,"skills:88");
+  stats.skills[88].training=1;
+  assert.equal(choose().key,"vitals:3");
+  stats.vitals[1].nextCost=Infinity;
+  assert.equal(choose().cost,50);
+  stats.unspentXp=NaN;
+  assert.equal(choose(),undefined);
+});
+
+test("named appraisal restrictions on any of four slots prevent premature wear",()=>{
+  const item={guid:50,wcid:22,itemType:2,validLocations:512};
+  for (const suffix of ["","2","3","4"]) {
+    const ints={ArmorLevel:100,["WieldRequirements"+suffix]:7,["WieldDifficulty"+suffix]:20};
+    const h={TryGetObjectAppraisal:()=>({guid:50,identifySuccess:true,properties:{ints}}),
+      TryGetObjectIntProperty:()=>undefined,TryGetObjectDescFlags:()=>0};
+    const known=new Map([[50,inspectItem(h,item)]]);
+    assert.equal(upgrade([item],known,{level:19},()=>false),undefined);
+    assert.equal(upgrade([item],known,{level:20},()=>false).guid,50);
+    assert.equal(upgrade([item],known,{level:20},k=>k==="wear:512"),undefined);
+  }
+});
+
+test("custom supplies, alternate currency and two-sided trade receipts",()=>{
+  const h={TryGetObjectIntProperty:()=>undefined,TryGetObjectDescFlags:()=>0x8000,GetPlayerId:()=>1,
+    TryGetObjectAppraisal:()=>({guid:900,identifySuccess:true,properties:{ints:{89:2,90:15}}})};
+  const stock={guid:900,itemGuid:900,itemType:32,wcid:12709,stackSize:1,value:4};
+  const supply=inspectItem(h,stock);
+  assert.equal(supply.role,"health");
+  assert.equal(inspectItem(h,{...stock,bonded:1}).role,undefined);
+  const vendor={items:[stock],sellMultiplier:2,alternateCurrencyWcid:88};
+  const items=[{wcid:273,stackSize:999},{wcid:88,stackSize:100}];
+  const money=balance(h,items,88);
+  assert.equal(money,100);
+  assert.equal(balance(h,items,0),undefined);
+  const offers=new Map([[900,supply]]);
+  const buy=trade(vendor,null,items,new Map(),new Set(),money,offers,9);
+  assert.equal(buy.cost,8);
+  assert.equal(receipt(buy,items,null,null,92),false);
+  assert.equal(receipt(buy,[...items,stock],null,null,100),false);
+  assert.equal(receipt(buy,[...items,stock],null,null,92),true);
+  assert.equal(trade(vendor,null,items,new Map(),new Set(),10,offers,9),undefined);
+  assert.equal(trade(vendor,null,items,new Map(),new Set(),100,new Map(),9),undefined);
+});
+test("private sheet records training changes once without interpreting absent capabilities",()=>{
+  const events=[], host={TryGetSkillCredits:()=>0};
+  const record=sheetObserver(host,(kind,v)=>events.push({kind,...v}));
+  const sheet={level:4,skills:{85:{training:1,base:4,current:3,ranks:0}}};
+  record(0,sheet);
+  assert.deepEqual(events,[{kind:"capabilities",level:4,credits:0,known:null,skills:[[85,1,4,3,0]]}]);
+  host.TryGetKnownSpells=()=>[];
+  record(500,sheet);
+  record(15000,sheet);
+  sheet.skills[85].current=5;
+  record(30000,sheet);
+  assert.equal(events.length,2);
+  assert.equal(events[1].known,0);
+  sheet.skills[85].training=2;
+  record(45000,sheet);
+  assert.deepEqual(events[2].skills,[[85,2,4,5,0]]);
+  assert.equal(events[0].skills[0][1],1);
+});
+
+test("unfamiliar outdoor spawn, no atlas, no VT, death and restart",()=>{
+  let tick,event,walk;
+  const pose={objCellId:0x32120001,x:12,y:14,z:1};
+  const stats={level:1,totalXp:55,unspentXp:0,vitals:{1:{current:40,max:40},3:{current:33,max:33}}};
+  const host={snap:{pose},IsPlayerReady:()=>true,GetPlayerId:()=>4,onEvent:f=>event=f,onTick:f=>tick=f,
+    TryGetPlayerStats:()=>stats,TryGetPlayerInventory:()=>[],NearbyGuids:()=>[],GetBusyState:()=>0,
+    GetCurrentCombatMode:()=>1,TryGetPackRoom:()=>({freeItemSlots:40})};
+  const bot={host,kernel:{aux:{slots:[]},status:{looted:0}},combat:{kills:0,underAttack:()=>false},
+    router:{follow:legs=>walk=legs,state:"IDLE"}};
+  const c=installController(bot,{seed:1});
+  tick(); bot.kernel.aux.slots[0].tick();
+  assert.ok(walk?.length);
+  assert.equal(c.memory.metrics.xp,0);
+  assert.equal(c.sample().events.some(e=>e.type==="error"),false);
+  event({kind:K.DEATH,u32:4});c.dispose();
+  const next=installController(bot,{memory:c.memory});
+  tick();
+  assert.equal(next.memory.metrics.deaths,1);
+  assert.equal(next.memory.recoveringSince,null);
+  assert.equal(next.sample().events.some(e=>e.type==="respawn"),true);
+});
+
+test("a live target loses permission when it changes into a vendor, even if already locked",()=>{
+  const { _scanTargets, _selectTargetJs } = RynthCombatLoop.prototype;
+  assert.equal(typeof _scanTargets,"function");
+  let flags=16;
+  const pose={objCellId:0x1020001,x:1,y:2,z:0};
+  const host={snap:{seq:1},NearbyGuids:()=>[99],TryGetPlayerPose:()=>pose,ObjectIsPlayer:()=>false,
+    TryGetObjectIntProperty:(_g,id)=>id===1?16:0,TryGetObjectName:()=>null,
+    TryGetObjectPosition:()=>({...pose,x:2}),ObjectIsAttackable:()=>true,TryGetTargetHealthFraction:()=>.8};
+  const combat=new RynthCombatLoop(host,{log:()=>{}});
+  combat.allowTarget=()=>hostile(flags,16);
+  assert.equal(_selectTargetJs.call(combat),99);
+  flags=0x210; host.snap.seq++;
+  assert.equal(_selectTargetJs.call(combat),0);
+});
+test("a duplicate can only be sold after looting and a matching credit",()=>{
+  const worn={guid:8,wcid:19,itemType:2,equipMask:512,validLocations:512,armor:65};
+  const extra={...worn,guid:10,equipMask:0,value:100,stackSize:1,flags:0,armor:50};
+  const known=new Map([[8,worn],[10,extra]]);
+  const vendor={vendorGuid:123,items:[],alternateCurrencyWcid:0,buyMultiplier:.5};
+  const profile={vendorGuid:123,buyAcceptCategories:2,minValue:1,maxValue:200};
+  const proposal=ids=>trade(vendor,profile,[worn,extra],known,new Set(ids),90,new Map(),2);
+  assert.equal(proposal([]),undefined);
+  assert.equal(proposal([8]),undefined);
+  const sale=proposal([10]);
+  assert.equal(sale.kind,"sell");
+  assert.equal(receipt(sale,[worn],known,null,90),false);
+  assert.equal(receipt(sale,[worn],known,null,140),true);
+  extra.protectedItem=true;
+  assert.equal(proposal([10]),undefined);
+});
+test("an interrupted purchase without both receipts is quarantined and never replayed",()=>{
+  let tick;
+  const pose={objCellId:0x42010001,x:12,y:14,z:1};
+  const h={snap:{pose},IsPlayerReady:()=>true,GetPlayerId:()=>1,onEvent(){},onTick:f=>tick=f,
+    TryGetPlayerStats:()=>({level:4,totalXp:100,vitals:{1:{current:40,max:40},3:{current:33,max:33}}}),
+    TryGetPlayerInventory:()=>[],NearbyGuids:()=>[],TryGetObjectIntProperty:()=>100,TryGetPackRoom:()=>({freeItemSlots:12})};
+  const bot={host:h,kernel:{aux:{slots:[]},status:{looted:0}},combat:{kills:0,underAttack:()=>false},
+    router:{state:"IDLE"}};
+  const c=installController(bot,{seed:1});
+  c.memory.pending={kind:"buy",key:"shop:55",guid:55,wcid:1,cost:5,count:0,money:100,sent:0};
+  c.dispose();
+  const next=installController(bot,{memory:c.memory});
+  tick();
+  assert.equal(next.memory.pending,null);
+  assert.ok(next.memory.cooldown["trade:55"]>next.now);
+  assert.equal(next.memory.metrics.purchases,0);
+  assert.ok(next.sample().events.some(e=>e.type==="unconfirmed"));
+});
+
+function exitFixture() {
+  const calls=[], events=[];
+  const f={hp:100,ground:true,attacked:false,threats:[],mode:1,time:0,urgent:false};
+  const h={s:{},snap:{pose:{},tMs:Date.now()},IsPlayerReady:()=>true,
+    TryGetPlayerStats:()=>({vitals:{1:{current:f.hp,max:100}}}),
+    TryGetPlayerPoseLive:()=>({isOnGround:f.ground}),GetBusyState:()=>0,
+    GetCurrentCombatMode:()=>f.mode,ChangeCombatMode:m=>{calls.push("peace");f.mode=m;},
+    onEvent:fn=>events.push(fn),LogOffCharacter:()=>{calls.push("request");return !f.refused;}};
+  const bot={host:h,kernel:{stop:()=>calls.push("stop")},combat:{underAttack:()=>f.attacked,
+    disengage:()=>calls.push("disengage")},router:{cancel:()=>calls.push("cancel")}};
+  const c=bot.cybernetic={bot,memory:{}};
+  const logout=c.logout=playerLogout(c,()=>f.threats,()=>calls.push("retreat"));
+  const win={__sessionHandle:h.s,__bot:bot};
+  const page={evaluate:fn=>runInNewContext("("+fn.toString()+")()",{window:win,performance:{now:()=>f.time}})};
+  const event=kind=>events.forEach(fn=>fn({kind}));
+  const close=onSleep=>finishPlayerLogout(page,()=>calls.push("checkpoint"),()=>f.urgent,{
+    now:()=>f.time,sleep:async ms=>{f.time+=ms; h.snap.tMs=Date.now(); onSleep?.();}
+  });
+  return Object.assign(f,{calls,h,bot,win,logout,close,event});
+}
+
+test("orderly retirement saves before one request and confirms only a later roster",async()=>{
+  const f=exitFixture();
+  f.mode=2;
+  f.event(K.CHARACTER_LIST_RECEIVED);
+  const result=await f.close(()=>{
+    if (f.time>=2300) f.event(K.CHARACTER_LIST_RECEIVED);
+  });
+  assert.deepEqual(result,{reason:"clear",outcome:"confirmed"});
+  assert.ok(f.time>=2300);
+  assert.equal(f.win.__hbLoggedOff,true);
+  assert.equal(f.logout.request(),"confirmed");
+  assert.deepEqual(f.calls,["stop","disengage","cancel","peace","checkpoint","request"]);
+});
+
+test("damage, nearby threats and low HP delay exit until a quiet interval",()=>{
+  const f=exitFixture();
+  f.threats=[{}];
+  assert.equal(f.logout.prepare(0),"threat");
+  f.threats=[]; f.attacked=true;
+  assert.equal(f.logout.prepare(1000),"threat");
+  f.attacked=false; f.hp=60;
+  assert.equal(f.logout.prepare(2000),"threat");
+  assert.equal(f.logout.prepare(3000),"low-health");
+  f.hp=90;
+  assert.equal(f.logout.prepare(4000),"settling");
+  assert.equal(f.logout.prepare(5500),"clear");
+  assert.equal(f.calls.filter(c=>c==="retreat").length,1);
+});
+
+test("no logout packet while airborne, dead, in a portal or on a replaced session",()=>{
+  for (const reason of ["ungrounded","no-health","portal","replaced"]) {
+    const f=exitFixture();
+    if (reason==="ungrounded") f.ground=false;
+    if (reason==="no-health") f.hp=0;
+    if (reason==="portal") f.h.IsPortalSpaceActive=()=>true;
+    if (reason==="replaced") f.h.s={};
+    assert.equal(f.logout.prepare(0),reason);
+    assert.equal(f.logout.request(),reason);
+    assert.equal(f.calls.includes("request"),false);
+  }
+});
+
+test("pressure at shutdown or during retreat or ACK wait shortens the deadline",async()=>{
+  for (const trigger of [0,500,2400]) {
+    const f=exitFixture();
+    f.urgent=trigger===0;
+    f.attacked=trigger<1000;
+    const result=await f.close(()=>{if(f.time>=trigger) f.urgent=true;});
+    assert.deepEqual(result,{reason:"emergency",outcome:"timeout"});
+    assert.ok(f.time<=trigger+1250);
+    assert.equal(f.calls.filter(x=>x==="request").length,1);
+    assert.equal(f.calls.includes("retreat"),trigger===500);
+    assert.equal(f.win.__hbLoggedOff,undefined);
+  }
+});
+
+test("a server disconnect, expired wait or refused request cannot confirm logout",async()=>{
+  for (const outcome of ["disconnected","timeout","refused"]) {
+    const f=exitFixture();
+    f.attacked=true;
+    f.refused=outcome==="refused";
+    const result=await f.close(()=>{
+      if (outcome==="disconnected" && f.calls.includes("request")) {
+        f.event(K.DISCONNECTED);
+        f.event(K.CHARACTER_LIST_RECEIVED);
+      }
+    });
+    assert.deepEqual(result,{reason:"threat",outcome});
+    assert.equal(f.calls.filter(x=>x==="request").length,1);
+    assert.ok(f.time>=13000 && f.time<=43000);
+    assert.equal(f.win.__hbLoggedOff,undefined);
+  }
+});
+
+test("player retreats along a real route only when the observed refuge is still clear",()=>{
+  for (const occupied of [false,true]) {
+    const f=exitFixture();
+    let tick, walk, nearby=[];
+    const pose={objCellId:0x32120001,x:10,y:10,z:1};
+    f.h.snap.pose=pose;
+    Object.assign(f.h,{
+      onTick:fn=>tick=fn,GetPlayerId:()=>1,NearbyGuids:()=>nearby,
+      TryGetPlayerStats:()=>({level:1,totalXp:0,unspentXp:0,vitals:{1:{current:100,max:100},3:{current:50,max:50}}}),
+      TryGetPlayerInventory:()=>[],TryGetPackRoom:()=>({freeItemSlots:30}),
+      ObjectIsPlayer:()=>false,TryGetObjectDescFlags:()=>16,TryGetObjectIntProperty:()=>16,
+      TryGetTargetHealthFraction:()=>1,TryGetObjectWcid:()=>765,TryGetCreatureLevel:()=>2,
+      TryGetObjectPosition:id=>({...pose,x:id===2?35:8})
+    });
+    Object.assign(f.bot.kernel,{aux:{slots:[]},status:{looted:0}});
+    Object.assign(f.bot.combat,{kills:0});
+    f.bot.router.follow=legs=>{walk=legs;};
+    const c=installController(f.bot,{seed:123});
+    tick();
+    pose.x=30;
+    nearby=occupied?[2,3]:[2];
+    c.observe();
+    assert.equal(c.logout.prepare(0),"threat");
+    assert.equal(f.bot.combat.allowTarget(2,5),false);
+    if (occupied) assert.equal(walk,undefined);
+    else assert.equal(walk.at(-1).x,10);
+    c.dispose();
+  }
+});
+
+function assessmentFixture(rows, memory=freshMemory(123), loot) {
+  const ids=[],events=[];
+  const pose={objCellId:0x32120001,x:10,y:10,z:1};
+  const host={snap:{pose},IsPlayerReady:()=>true,NearbyGuids:()=>Object.keys(rows).map(Number),
+    TryGetObjectDescFlags:()=>16,ObjectIsPlayer:()=>false,TryGetObjectIntProperty:()=>16,
+    TryGetObjectPosition:g=>({...pose,x:pose.x+rows[g].distance}),TryGetObjectWcid:g=>rows[g].type,
+    TryGetTargetHealthFraction:g=>rows[g].health ?? 1,TryGetObjectName:g=>String(g),
+    TryGetCreatureLevel:(g,request)=>{assert.equal(request,false);return rows[g].level || 0;},
+    RequestId:g=>ids.push(g),TryGetPlayerInventory:()=>[]};
+  const combat={kills:0,underAttack:()=>!!combat.attacker,recentAttacker:name=>name===String(combat.attacker),
+    disengage:()=>{}};
+  const bot={host,combat,loot,router:{state:"IDLE"},kernel:{aux:{slots:[]}}};
+  const stats={level:26,vitals:{1:{current:100,max:100},3:{current:100,max:100}}};
+  memory.level=stats.level;
+  const c={memory,bot,stats,now:memory.elapsed,emit:(type,data)=>events.push({type,...data})};
+  drivePlayer(c);
+  const tick=now=>{c.now=now; c.observe();};
+  return {c,combat,ids,events,tick,retreated:()=>events.some(e=>e.type==="retreat")};
+}
+
+for (const entered of [true,false]) test(entered
+  ? "indoor scouting ignores disconnected cells and recognises the routed room"
+  : "indoor scouting cannot claim a nearby room without entering it",async t=>{
+  const {c,tick,events}=assessmentFixture({});
+  const {host,router,kernel}=c.bot;
+  const here=0x86020299, there=0x860202be;
+  host.snap.pose={objCellId:here,x:90.4609375,y:-15.77410888671875,z:.005};
+  host.GetBusyState=()=>0;
+  host.GetCurrentCombatMode=()=>1;
+  c.memory.cooldown["leave:"+here]=5000;
+  let legs;
+  router.follow=path=>{legs=path; router.state="WALK";};
+  const previous=globalThis.__hbSceneWasm;
+  t.after(()=>{
+    if (previous===undefined) delete globalThis.__hbSceneWasm;
+    else globalThis.__hbSceneWasm=previous;
+  });
+  // Client geometry uses world metres, including the landblock offset.
+  globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+    // Another room is closer but disconnected from this part of the map.
+    {cellId:here+1,cellOriginX:25821,cellOriginY:368,cellOriginZ:0,takePortalCellIds:()=>[]},
+    {cellId:here,cellOriginX:25818.46,cellOriginY:368.226,cellOriginZ:.005,takePortalCellIds:()=>[there]},
+    {cellId:there,cellOriginX:25824.516665286366,cellOriginY:357.48333532268083,cellOriginZ:0,takePortalCellIds:()=>[here]}
+  ]};
+  const step=now=>{tick(now); kernel.aux.slots[0].tick();};
+  step(0);
+  await new Promise(resolve=>setImmediate(resolve));
+  step(500);
+  const goal=events.find(e=>e.type==="decision");
+  assert.equal(goal?.kind,"scout");
+  assert.equal(goal.objCellId,there);
+  assert.ok(Math.abs(goal.distance-12.332)<.001,`unexpected scout distance ${goal.distance}`);
+  const {lb,x,y,z}=legs.at(-1);
+  assert.deepEqual({lb,x,y,z},{lb:there,x:goal.x,y:goal.y,z:goal.z});
+  assert.ok(y<0);
+  // The client can stop about a metre from a room centre. Entry is
+  // already observable even if the router is still pursuing the point.
+  host.snap.pose={objCellId:entered?lb:here,x:x-1.1,y,z};
+  router.cancel=()=>{router.state="IDLE";};
+  router.route=legs;
+  router.leg=legs.length-1;
+  if (!entered) router.state="DONE";
+  step(1000);
+  assert.equal(events.find(e=>e.type==="outcome")?.outcome,entered?"success":"blocked");
+  if (entered) assert.equal(router.state,"IDLE");
+  else {
+    assert.ok(c.memory.cooldown[goal.key]>1000);
+    step(1500);
+    assert.equal(events.filter(e=>e.type==="decision").length,1);
+  }
+});
+
+test("a distant estimate earns a paced appraisal before an approach",()=>{
+  const rows={1:{...guideNpc(),wcid:442,flags:20,distance:37}};
+  const f=scene(rows);
+  f.memory.types[442]={level:20,at:0,variable:false};
+  f.step(1000);
+  assert.deepEqual(f.ids,[1]);
+  assert.equal(f.c.goal.kind,"scout");
+  f.step(2000);
+  assert.deepEqual(f.ids,[1]);
+  f.c.finish("blocked");
+  rows[1].level=20;
+  f.step(3000);
+  assert.equal(f.c.goal.kind,"hunt");
+  assert.equal(f.c.measured(1),20);
+});
+
+test("a stable WCID supplies an estimate across spawns and restarts, never a measured kill",()=>{
+  const first=assessmentFixture({1:{type:42,distance:1},2:{type:42,distance:9,level:8}});
+  first.tick(0);
+  assert.deepEqual(first.ids,[]); // a later instance in this scan already answered
+  const rows={3:{type:42,distance:2},4:{type:42,distance:9}};
+  const f=assessmentFixture(rows,JSON.parse(JSON.stringify(first.c.memory)));
+  f.combat.locked=3;
+  f.tick(1000); f.tick(11000); f.tick(12000);
+  assert.deepEqual(f.ids,[]);
+  assert.equal(f.retreated(),false);
+  assert.equal(f.combat.allowTarget(3,2),true);
+  assert.equal(f.c.measured(3),undefined);
+  const lock=f.events.find(e=>e.type==="field-lock");
+  assert.equal(lock.estimate,8);
+  assert.equal(lock.probe,false);
+  rows[3].level=40;
+  f.tick(12500);
+  assert.equal(f.c.measured(3),40);
+  assert.equal(f.c.memory.types[42].variable,true);
+  assert.equal(f.retreated(),true);
+  assert.deepEqual(f.ids,[4]);
+});
+
+test("identify attackers first, share cooldown across spawns, then stop when the level arrives",()=>{
+  const rows={1:{type:8,distance:1},2:{type:17,distance:2},3:{type:17,distance:3}};
+  const f=assessmentFixture(rows);
+  f.combat.locked=1; f.combat.attacker=2;
+  f.tick(0); f.tick(500); f.tick(1000); f.tick(2000);
+  assert.deepEqual(f.ids,[2,1]);
+  delete rows[2]; f.combat.attacker=3;
+  f.tick(5999);
+  assert.deepEqual(f.ids,[2,1]);
+  f.tick(6000);
+  assert.deepEqual(f.ids,[2,1,3]);
+  rows[3].level=8;
+  rows[1].level=10;
+  f.tick(7000); f.tick(70000);
+  assert.deepEqual(f.ids,[2,1,3]);
+});
+
+test("no shared WCID means separate ID attempts, with a minute between passive retries",()=>{
+  const f=assessmentFixture({1:{type:0,distance:1},2:{type:0,distance:2}});
+  for (const at of [0,1000,5000,59999]) f.tick(at);
+  assert.deepEqual(f.ids,[1,2]);
+  f.tick(60000);
+  assert.deepEqual(f.ids,[1,2,1]);
+  assert.deepEqual(f.c.memory.types,{});
+});
+
+test("a late ID changes an active fight, while real damage can force an early retreat",()=>{
+  for (const outcome of ["weak","strong","hurt","no-answer","winning"]) {
+    const rows={1:{type:30,distance:1,health:-1},2:{type:7,distance:8,level:4}};
+    const f=assessmentFixture(rows);
+    f.combat.locked=f.combat.attacker=1;
+    f.tick(0);
+    assert.equal(f.retreated(),false);
+    rows[1].health=1;
+    f.tick(500);
+    if (outcome==="weak") rows[1].level=8;
+    if (outcome==="strong") rows[1].level=50;
+    if (outcome==="hurt") f.c.stats.vitals[1].current=82;
+    if (outcome==="winning") rows[1].health=.6;
+    f.tick(1000);
+    assert.equal(f.retreated(),["strong","hurt"].includes(outcome),outcome);
+    f.tick(3000); f.tick(9000);
+    assert.equal(f.retreated(),!["weak","winning"].includes(outcome),outcome);
+    f.tick(17000);
+    assert.equal(f.retreated(),outcome!=="weak",outcome);
+  }
+});
+
+for (const outcome of ["arrival","timeout","changed","stopped-short"]) test("portal contact before use, "+outcome,()=>{
+  const rows={1:{type:42,distance:1.18}};
+  const {c,tick,events}=assessmentFixture(rows);
+  const {host,router,kernel}=c.bot;
+  let portal=true,clicks=0,approaches=0;
+  host.PursueObject=(guid,radius)=>{assert.equal(guid,1); assert.ok(radius<.6); approaches++; return true;};
+  host.TryGetObjectDescFlags=()=>portal?0x40000:0x200;
+  host.GetBusyState=()=>0;
+  host.GetCurrentCombatMode=()=>1;
+  host.UseObject=guid=>{assert.equal(guid,1); clicks++; return true;};
+  router.follow=route=>Object.assign(router,{route,leg:0,state:"WALK"});
+  router.cancel=()=>{router.state="IDLE";};
+  const key="portal:fixture";
+  c.goal={...host.TryGetObjectPosition(1),guid:1,wcid:42,kind:"portal",start:0,key};
+  const step=now=>{tick(now); kernel.aux.slots[0].tick();};
+  step(0);
+  assert.equal(clicks,0);
+  assert.equal(router.route.at(-1).portal,true);
+  step(500);
+  step(1000);
+  assert.equal(clicks,0);
+  assert.equal(approaches,1);
+  if (outcome==="stopped-short") {
+    rows[1].distance=3;
+    router.state="FAILED";
+    step(1500);
+    assert.equal(events.find(e=>e.type==="outcome").outcome,"blocked");
+    assert.equal(clicks,0);
+  } else if (outcome==="arrival") {
+    c.arrived(0x22220001);
+    assert.equal(c.memory.portals[key].cell,0x22220001);
+    assert.equal(events.find(e=>e.type==="outcome").outcome,"success");
+    assert.equal(clicks,0);
+  } else {
+    if (outcome==="changed") portal=false;
+    step(3500);
+    if (outcome==="changed") assert.equal(events.find(e=>e.type==="outcome").outcome,"lost");
+    else step(4000); // outstanding use cannot be replayed
+    assert.equal(clicks,outcome==="timeout"?1:0);
+    assert.equal(c.memory.portals[key],undefined);
+    assert.ok(!events.some(e=>e.type==="outcome" && e.outcome==="success"));
+  }
+});
+
+test("repeated kills without XP defer pursuit of that type, preserving defence and fresh evidence",()=>{
+  for (const reset of ["xp","time"]) {
+    const rows={1:{type:42,distance:2,level:8},2:{type:7,distance:3,level:8}};
+    const {combat,c,tick}=assessmentFixture(rows);
+    c.memory.lastXp=100;
+    tick(0);
+    for (let n=1;n<=3;n++) {
+      combat.lastKillGuid=1;
+      combat.kills=n;
+      tick(n*10000);
+    }
+    tick(34000);
+    assert.equal(combat.allowTarget(1,2),false);
+    assert.equal(combat.allowTarget(2,3),true);
+    combat.attacker=1;
+    assert.equal(combat.allowTarget(1,2),true);
+    combat.attacker=0;
+    if (reset==="xp") c.memory.lastXp++;
+    tick(reset==="xp"?35000:151000);
+    assert.equal(combat.allowTarget(1,2),true);
+  }
+});
+
+function scene(rows, inventory=[], memory=freshMemory(910), loot) {
+  memory.experience ??= {arms:{}};
+  const f=assessmentFixture(rows,memory,loot);
+  const {c,combat}=f, {host:h,kernel,router}=c.bot, calls=[];
+  const find=g=>rows[g] || inventory.find(i=>i.guid===g);
+  Object.assign(h,{
+    GetBusyState:()=>false, GetCurrentCombatMode:()=>1, TryGetPackRoom:()=>({freeItemSlots:9}),
+    TryGetObjectName:g=>find(g)?.name, TryGetObjectDescFlags:g=>find(g)?.flags ?? 4,
+    TryGetObjectIntProperty:(g,k)=>k===1?find(g)?.itemType ?? 16:undefined,
+    TryGetObjectInstanceIdProperty:(g,k)=>k===44?find(g)?.pet:undefined,
+    TryGetObjectWcid:g=>find(g)?.wcid, ObjectIsPlayer:g=>!!find(g)?.player,
+    TryGetPlayerInventory:()=>inventory, TryGetObjectAppraisal:()=>null,
+    UseObject:g=>!!calls.push(["use",g]),GiveObject:(g,i,n)=>!!calls.push(["give",g,i,n]),
+    TakeObject:g=>!!calls.push(["take",g]), GetGroundContainerId:()=>0
+  });
+  router.follow=path=>{router.state="WALK";router.route=path;router.leg=0;};
+  router.cancel=()=>{router.state="IDLE";};
+  const step=ms=>{memory.elapsed=ms; f.tick(ms); kernel.aux.slots[0].tick();};
+  const reply=(text,u32=3)=>c.interactions.event({kind:K.CHAT_RECEIVED,u32,text});
+  return {...f,h,step,reply,calls,inventory,memory,combat};
+}
+
+const questItem=()=>({guid:201,wcid:567,name:"Cloud Shard",itemType:2048,flags:2,equipMask:0,
+  validLocations:0,stackSize:1,value:0});
+const guideNpc=()=>({name:"Quartz Diver",wcid:199,distance:2});
+
+test("scouts avoid crossing resident walls and release the temporary building meshes",async t=>{
+  const previous=globalThis.__hbSceneWasm;
+  t.after(()=>{if (previous===undefined) delete globalThis.__hbSceneWasm;
+    else globalThis.__hbSceneWasm=previous;});
+  let released=0;
+  const free=()=>released++;
+  globalThis.__hbSceneWasm={
+    fetch_landblock_objects:async()=>[{isBuilding:true,x:90,y:10,z:1,
+      qx:0,qy:0,qz:0,qw:1,modelId:1,free}],
+    fetchBuildingPlacement:async()=>({free,takePartMeshes:()=>[{free,
+      positions:[0,0,0,0,0,2,0,150,2,0,0,0,0,150,2,0,150,0]}]})
+  };
+  const f=scene({});
+  Object.assign(f.h.snap.pose,{x:80,y:80});
+  f.step(500);
+  f.c.finish("interrupted");
+  await new Promise(resolve=>setImmediate(resolve));
+  f.memory.bearing=0;
+  f.step(1600);
+  assert.equal(released,3);
+  const decision=f.events.filter(e=>e.type==="decision").at(-1);
+  assert.ok(decision.wallCrossingsAvoided>=3);
+  assert.equal(decision.kind,"scout");
+  assert.ok(decision.x<90);
+});
+
+test("a free exit search prefers a supported landing while a chosen doorway stays fixed",()=>{
+  const pose={objCellId:0x32120101,x:69,y:43,z:12};
+  const other=0x3212ffff;
+  const door=(x,dir)=>({other,normal:{x:dir,y:0,z:0},at:{x,y:3499,z:13.25},height:2.5,bottom:12});
+  const room={pos:{x:9665,y:3499,z:12},exits:[other],neighbors:[],doors:[door(9670,1),door(9660,-1)]};
+  const graph=new Map([[pose.objCellId,room]]);
+  const leave={...pose,kind:"leave",preferGround:true};
+  const terrain=x=>x>9665?8:12;
+  assert.ok(route(graph,pose,leave,undefined,terrain).at(-1).x<65);
+  assert.ok(route(graph,pose,leave).at(-1).x>65);
+  assert.ok(route(graph,pose,{...leave,preferGround:false},undefined,terrain).at(-1).x>65);
+  room.doors.pop();
+  assert.ok(route(graph,pose,leave,undefined,terrain).at(-1).x>65);
+});
+
+test("recall requires sustained failed outdoor walks without a change of floor, discovery or reward",()=>{
+  for (const mode of ["short","floor","discovery","reward","threat","dry"]) {
+    const f=scene({}), model=f.c.interactions.model;
+    let uses=0;
+    f.h.RecallToLifestone=()=>!!++uses;
+    f.tick(1000);
+    for (let i=0;i<(mode==="short"?4:5);i++) {
+      const pose=f.h.snap.pose;
+      const g={...pose,x:pose.x+24*(i+1),kind:"scout",key:"test"+i,start:215000+15000*i};
+      f.c.now=g.start;
+      model.selected(g);
+      f.c.now+=14000;
+      model.outcome(g,"blocked");
+    }
+    if (mode==="floor") f.h.snap.pose.z-=3;
+    if (mode==="discovery") f.memory.metrics.discoveries++;
+    if (mode==="reward") f.memory.progress=290000;
+    if (mode==="threat") f.combat.attacker=89;
+    f.step(300000);
+    f.step(301000);
+    assert.equal(uses,mode==="dry"?1:0,mode);
+    if (mode==="dry") {
+      assert.equal(f.memory.pending.kind,"recall");
+      assert.equal(f.memory.cooldown.recall,1200000);
+      assert.ok(!f.events.some(e=>e.type==="confirmed"));
+    }
+  }
+});
+
+test("return after death uses only nearby successful outdoor history until another gain",()=>{
+  for (const recovered of [true,false]) {
+    const f=scene({1:guideNpc()});
+    const pose=f.h.snap.pose;
+    f.c.now=5000;
+    f.c.award({pose:{...pose,x:101},gain:40,creatureLevel:23});
+    f.memory.lossAt=recovered?null:400000;
+    f.step(401000);
+    if (recovered) assert.equal(f.c.goal.kind,"talk");
+    else {
+      assert.ok(["scout","revisit"].includes(f.c.goal.kind));
+      assert.ok(f.events.some(e=>e.type==="decision" && e.field));
+    }
+  }
+});
+
+test("retreat can supersede wedged movement and a pending kit without reversing through a pursuer",()=>{
+  const rows={}, f=scene(rows);
+  let recovering=true, releases=0;
+  f.c.bot.kernel.unwedge={active:()=>recovering,cancel:()=>{recovering=false; releases++;}};
+  f.tick(0);
+  f.h.snap.pose.x+=34;
+  rows[1]={name:"1",wcid:433,flags:20,level:20,distance:-4};
+  f.c.stats.vitals[1].current=33;
+  f.memory.pending={kind:"heal",key:"heal:90",item:90,count:5,kit:true,vital:1,before:33,sent:400};
+  f.combat.attacker=1;
+  f.step(600);
+  assert.equal(releases,1);
+  assert.equal(f.c.goal.kind,"scout");
+  assert.ok(Math.cos(f.c.goal.bearing)>=-1e-6);
+  assert.equal(f.c.bot.router.state,"WALK");
+  assert.equal(f.memory.pending.kind,"heal");
+  assert.equal(f.calls.length,0);
+  const {x,y,z,objCellId}=f.c.goal;
+  Object.assign(f.h.snap.pose,{objCellId,x,y,z});
+  f.c.bot.router.state="DONE";
+  f.step(6000);
+  f.step(6600);
+  assert.equal(f.c.goal?.kind,"scout");
+  assert.equal(releases,1);
+});
+
+test("nearby pressure releases a recovery walk and idle loot without interrupting transfers",()=>{
+  for (const mode of ["active","idle","distant","reserved","transfer","pinned","other"]) {
+    let cancelled=0;
+    const calls=[];
+    const loot={enabled:true,state:"APPROACH",pendingItem:mode==="transfer"?8:null,
+      reservePickup:mode==="reserved"?{}:null,yieldForRetreat:owns=>{
+        calls.push(owns);loot.state="SCAN";return "APPROACH";
+      }};
+    const rows={1:{name:"1",flags:20,wcid:31,level:20,distance:mode==="distant"?20:4}};
+    const f=scene(rows,[],freshMemory(7),loot);
+    const kernel=f.c.bot.kernel;
+    kernel.action=mode==="other"?"Progression":"Loot";
+    kernel.unwedge={active:()=>!cancelled,cancel:()=>++cancelled};
+    if (mode!=="idle") f.combat.attacker=1;
+    if (mode==="pinned") f.combat.locked=1;
+    f.c.stats.vitals[1].current=77;
+    f.tick(500);
+    const close=!["idle","distant"].includes(mode);
+    assert.equal(loot.deferNewCorpses,close,mode);
+    assert.equal(cancelled,Number(close),mode);
+    assert.deepEqual(calls,close && !["transfer","reserved"].includes(mode)?[mode==="active"]:[],mode);
+    f.combat.attacker=undefined;
+    f.tick(800);
+    assert.equal(loot.deferNewCorpses,false);
+  }
+});
+
+test("recovery allows only a close solitary measured attacker with adequate reserves",()=>{
+  for (const mode of ["counter","waiting","crowd","far","hurt","drained","estimate","strong","other","pending","fleeing"]) {
+    const rows={}, f=scene(rows);
+    const {c,combat}=f;
+    c.stats.vitals[3].current=32;
+    f.tick(0);
+    c.stats.vitals[1].current=mode==="hurt"?78:86;
+    c.stats.vitals[3].current=mode==="drained"?51:65;
+    const distance=mode==="far"?6:2;
+    rows[1]={name:"1",flags:20,wcid:98,level:mode==="strong"?34:21,distance};
+    if (mode==="estimate") {
+      f.memory.types[98]={level:21,at:0};
+      delete rows[1].level;
+    }
+    if (mode==="crowd") rows[2]={...rows[1],distance:9,name:"2"};
+    if (mode!=="waiting") combat.attacker=mode==="other"?2:1;
+    if (mode==="fleeing") {
+      c.stats.vitals[1].current=48;
+      f.tick(400);
+      c.stats.vitals[1].current=86;
+    }
+    f.tick(600);
+    if (mode==="pending") f.memory.pending={kind:"heal"};
+    assert.equal(combat.allowTarget(1,distance),mode==="counter",mode);
+    if (mode==="counter") {
+      combat.locked=1;
+      f.tick(900);
+      assert.ok(f.events.some(e=>e.type==="field-lock" && e.recovering));
+      combat.locked=combat.attacker=undefined;
+      f.tick(1200);
+      assert.equal(combat.allowTarget(1,distance),false);
+    }
+  }
+});
+
+test("an assessed target can still cause an early retreat when losing on health",()=>{
+  for (const winning of [true,false]) {
+    const rows={1:{type:77,distance:2,health:1,level:22}};
+    const f=assessmentFixture(rows);
+    f.combat.locked=1;
+    f.tick(0);
+    f.c.stats.vitals[1].current=63;
+    rows[1].health=winning?.2:.95;
+    f.tick(1000);
+    assert.equal(f.retreated(),!winning);
+  }
+});
+
+test("open ground cannot license a pull into a visible group or a walk through it",()=>{
+  for (const mode of ["cluster","pair","behind","far","onward","locked","defence","new"]) {
+    const row=(n,distance)=>({name:String(n),flags:20,wcid:600+n,level:22,distance});
+    const rows={1:row(1,mode==="far" || mode==="onward"?40:mode==="defence"?3:21)};
+    if (mode!=="new") {
+      const d=mode==="behind"?-30:mode==="far"?40:mode==="onward"?14:rows[1].distance;
+      rows[2]=row(2,d+2);
+      if (mode!=="pair") rows[3]=row(3,d+4);
+      if (["behind","onward"].includes(mode)) rows[4]=row(4,d+5);
+    }
+    const f=scene(rows);
+    f.memory.bearing=0;
+    if (mode==="locked") f.combat.locked=1;
+    if (mode==="defence") f.combat.attacker=1;
+    f.step(500);
+    assert.equal(f.combat.allowTarget(1,rows[1].distance),
+      ["pair","behind","locked","defence","new"].includes(mode),mode);
+    if (["cluster","far","onward"].includes(mode)) {
+      assert.equal(f.c.goal.kind,"scout",mode);
+      const angle=f.c.goal.bearing;
+      assert.ok(Math.cos(angle)<=0 || Math.abs(Math.sin(angle))*(mode==="onward"?16:rows[1].distance)>=14,mode);
+    }
+    if (mode==="new") {
+      assert.equal(f.c.goal.kind,"hunt");
+      rows[2]=row(2,23);rows[3]=row(3,25);
+      f.step(1100);
+      assert.equal(f.combat.allowTarget(1,21),false);
+      assert.equal(f.c.goal,undefined);
+      assert.ok(f.events.some(e=>e.type==="outcome" && e.outcome==="unsafe"));
+      delete rows[3];f.tick(1700);
+      assert.equal(f.combat.allowTarget(1,21),true);
+    }
+  }
+});
+
+test("a newly visible group changes an optional scout leg without suppressing close defence",()=>{
+  const rows={}, f=scene(rows);
+  f.memory.bearing=0;
+  f.step(500);
+  const g=f.c.goal;
+  assert.equal(g.kind,"scout");
+  const {pose}=f.h.snap;
+  f.h.TryGetObjectPosition=id=>({...pose,x:pose.x+(17+id)*Math.cos(g.bearing),y:pose.y+(17+id)*Math.sin(g.bearing)});
+  for (let n=1;n<=3;n++) rows[n]={name:String(n),flags:20,wcid:800+n,level:22};
+  f.step(1000);
+  assert.equal(f.c.goal,undefined);
+  f.step(1500);
+  assert.equal(f.c.goal.kind,"scout");
+  assert.ok(Math.cos(f.c.goal.bearing-g.bearing)<.8);
+});
+
+test("a nearby win does not license a route past a stronger opponent",()=>{
+  const rows={1:{...guideNpc(),flags:20,distance:19,level:80},
+    2:{...guideNpc(),wcid:333,flags:20,distance:40,level:24}};
+  const f=scene(rows);
+  f.memory.bearing=0;
+  f.step(500);
+  assert.equal(f.c.goal.kind,"scout");
+  assert.ok(Math.cos(f.c.goal.bearing)<.7);
+  assert.equal(f.combat.allowTarget(1,19),false);
+});
+
+test("urgent retreat care keeps the current route and waits for peace, readiness and a receipt",()=>{
+  const kit={guid:93,wcid:94,itemType:0x400000,stackSize:1,equipMask:0};
+  const rows={1:{name:"1",flags:20,wcid:433,level:20,distance:4}};
+  const f=scene(rows,[kit]), {c,h,combat}=f, hp=c.stats.vitals[1];
+  let mode=2, busy=false, charges=10, changes=0, used=0, cancels=0;
+  h.GetPlayerId=()=>91;
+  h.GetBusyState=()=>busy;
+  h.GetCurrentCombatMode=()=>mode;
+  h.ChangeCombatMode=value=>{assert.equal(value,1);changes++;};
+  h.TryGetObjectIntProperty=(g,k)=>k===1?(g===93?kit.itemType:16):g===93 && k===92?charges:undefined;
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{Structure:10},floats:{HealkitMod:1}}});
+  h.UseItemOnTarget=(id,who)=>{assert.deepEqual([id,who],[93,91]);return !!++used;};
+  hp.current=39;
+  combat.attacker=1;
+  f.step(500);
+  assert.equal(changes,1);
+  assert.equal(c.bot.router.state,"WALK");
+  const path=c.bot.router.route;
+  c.bot.router.cancel=()=>{cancels++;};
+  f.step(1800);
+  mode=1; busy=true;
+  f.step(2100);
+  assert.equal(used,0);
+  busy=false;
+  f.step(2400);
+  assert.equal(used,1);
+  assert.equal(f.memory.pending.retreat,true);
+  f.step(3000);
+  hp.current=55;
+  f.step(3300);
+  assert.equal(f.memory.pending.count,10);
+  charges--;
+  f.step(3600);
+  assert.equal(f.memory.pending,null);
+  assert.equal(f.memory.metrics.recoveries,1);
+  assert.equal(cancels,0);
+  assert.equal(c.bot.router.route,path);
+  assert.equal(used,1);
+  hp.current=63;
+  f.step(7600);
+  assert.equal(used,1);
+});
+
+test("healing needs both a vital gain and evidence of a spent charge even with a stale appraisal",()=>{
+  const kit={guid:93,wcid:94,itemType:0x400000,stackSize:1,equipMask:0};
+  const f=scene({},[kit]);
+  const hp=f.c.stats.vitals[1];
+  let charges=10, used=0;
+  f.h.GetPlayerId=()=>91;
+  f.h.TryGetObjectIntProperty=(id,k)=>k===92?charges:k===1?kit.itemType:undefined;
+  f.h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{Structure:10},floats:{HealkitMod:1}}});
+  f.h.UseItemOnTarget=()=>!!++used;
+  hp.current=62;
+  f.step(500);
+  assert.equal(f.memory.pending.count,10);
+  hp.current=95;
+  f.step(2100);
+  assert.equal(f.memory.pending.kind,"heal");
+  assert.deepEqual(f.ids,[93]);
+  charges--;
+  f.step(2700);
+  assert.equal(f.memory.pending,null);
+  assert.equal(f.memory.metrics.recoveries,1);
+  assert.equal(f.c.pack().kitUses,9);
+  assert.equal(used,1);
+});
+
+test("pack filtering waits for appraisals, preserves requests, and keeps only useful ordinary drops",()=>{
+  const loot={enabled:true,state:"SCAN"};
+  const worn={guid:8,wcid:99,itemType:2,validLocations:512,equipMask:512,stackSize:1};
+  const f=scene({},[worn],freshMemory(312),loot);
+  let room=25, armor, kind=2;
+  f.h.TryGetPackRoom=()=>({freeItemSlots:room});
+  f.h.TryGetObjectWcid=g=>g===8?99:232;
+  f.h.TryGetObjectName=g=>g===8?"Old Plate":"Cloud Shard";
+  f.h.TryGetObjectIntProperty=(g,k)=>k===1?(g===8?2:kind):undefined;
+  f.h.TryGetObjectAppraisal=g=>g===8 || armor!=null ? {guid:g,identifySuccess:true,
+    properties:{ints:{9:512,28:g===8?75:armor,89:2,90:100}}}:null;
+  f.step(1000);
+  assert.equal(loot.classify(9),"pending");
+  assert.equal(loot.allowPickup(9),false);
+  armor=55;
+  assert.equal(loot.classify(9),"skip");
+  armor=100;
+  assert.equal(loot.classify(9),"pickup");
+  room=11;
+  assert.equal(loot.allowPickup(9),false);
+  kind=32;
+  assert.equal(loot.classify(9),"pickup");
+  room=6;
+  assert.equal(loot.classify(9),"skip");
+  kind=128;
+  const model=f.c.interactions.model;
+  model.talk({id:"10",requested:true},{...f.h.snap.pose,wcid:10},"request",[],[]);
+  model.bind("10",232);
+  assert.equal(loot.allowPickup(9),true);
+  room=3;
+  assert.equal(loot.allowPickup(9),false);
+  loot._ownCorpse=true;
+  assert.equal(loot.classify(9),undefined);
+  f.c.detach();
+  assert.equal(loot.classify,undefined);
+});
+
+test("interrupted field walks learn from their first lock alone, in play and on journal replay",t=>{
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,type TEXT,data TEXT)");
+  const write=db.prepare("INSERT INTO events(type,data) VALUES (?,?)");
+  const model=newExperience(), results=[];
+  const observe=observer(model,e=>results.push(e));
+  let start=0;
+  function send(type,delay,fields={}) {
+    const e={at:start+delay,...fields};
+    write.run(type,JSON.stringify(e));
+    observe(type,e);
+  }
+  function trip(kind,mode) {
+    start+=40000;
+    const initial=results.length;
+    send("session",0,{variant:mode==="other"?"other":"player"});
+    send("decision",100,{key:"walk",kind,objCellId:0x41230001,distance:34});
+    send("outcome",4100,{key:"walk",kind,outcome:"contact"});
+    if (mode!=="other") assert.equal(results.length,initial);
+    if (mode!=="absent") send("field-lock",mode==="later"?4200:4100,{wcid:44});
+    if (mode==="switch") send("field-lock",5200,{wcid:45});
+    if (["death","retreat","session","arrival","decision"].includes(mode)) send(mode,5300);
+    send("xp",5400,{gain:22});
+    send("combat-yield",mode==="late"?30101:30100,{wcid:mode==="wrong"?45:44,gain:22});
+    send("combat-yield",30101,{wcid:44,gain:22});
+    if (["session","arrival"].includes(mode)) assert.equal(results.length,initial);
+    else {
+      assert.equal(results.length,initial+1);
+      assert.equal(results.at(-1).reward,mode==="paired"?1:0,mode);
+    }
+  }
+  for (const mode of ["paired","other","later","absent","switch","death","retreat","decision",
+    "session","arrival","late","wrong"]) trip("revisit",mode);
+  trip("scout","paired");
+  assert.equal(model.hits,2);
+  assert.deepEqual(evaluate(db).model,model);
+});
+
+function armorScene(inventory,memory) {
+  const f=scene({},inventory,memory);
+  f.h.TryGetPackRoom=()=>({freeItemSlots:10,main:{free:2}});
+  f.h.TryGetObjectAppraisal=guid=>{
+    const row=inventory.find(i=>i.guid===guid);
+    if (!row || row.unknown) return;
+    return {guid,identifySuccess:true,properties:{ints:{9:row.validLocations,28:row.armor}}};
+  };
+  f.h.SetWielded=(guid,mask)=>!!f.calls.push(["equip",guid,mask]);
+  f.h.UnwieldItem=guid=>!!f.calls.push(["unwear",guid]);
+  return f;
+}
+const trialArmor=()=>[1,2].map((guid,i)=>({guid,wcid:890+guid,flags:0,itemType:2,stackSize:1,
+  name:"Glass Cuff",validLocations:512,armor:60+20*i,equipMask:i?0:512}));
+
+test("a rejected occupied slot can be upgraded only after the exact old piece reaches the pack",()=>{
+  const items=trialArmor(),f=armorScene(items);
+  f.step(5000);
+  assert.deepEqual(f.calls,[["equip",2,512]]);
+  f.memory.pending.refused=true;
+  f.step(5500);
+  assert.deepEqual(f.calls.at(-1),["unwear",1]);
+  f.step(6100);
+  assert.equal(f.calls.length,2);
+  items[0].equipMask=0;
+  f.step(6700);
+  assert.deepEqual(f.calls.at(-1),["equip",2,512]);
+  assert.equal(f.memory.pending.change,"replace");
+  f.step(7300);
+  assert.equal(f.calls.length,3);
+  items[1].equipMask=512;
+  f.step(7900);
+  assert.equal(f.memory.armorTrial,undefined);
+  assert.ok(f.events.some(e=>e.type==="armor-end" && e.reason==="equipped"));
+});
+
+test("armor replacement preserves current coverage through a refusal, interruption or missing replacement",()=>{
+  for (const mode of ["rejected","restart","lost","reused","different","new requirement","restore retry"]) {
+    const items=trialArmor();
+    let f=armorScene(items);
+    f.step(5000);
+    f.memory.pending.refused=true;
+    f.step(5500);
+    assert.equal(f.memory.pending.kind,"unwear");
+    items[0].equipMask=0;
+    if (mode==="restart") f=armorScene(items,structuredClone(f.memory));
+    if (mode==="lost") items.pop();
+    if (mode==="reused") items[1].wcid++;
+    if (mode==="new requirement") items[1].attuned=true;
+    if (mode==="different") items.push({...items[0],guid:3,wcid:996,equipMask:512});
+    f.step(6200);
+    if (mode==="different") {
+      assert.equal(f.calls.length,2);
+      assert.equal(f.memory.armorTrial,undefined);
+      continue;
+    }
+    if (["rejected","restore retry"].includes(mode)) {
+      assert.equal(f.memory.pending.change,"replace");
+      f.memory.pending.refused=true;
+      f.step(6800);
+    }
+    assert.equal(f.memory.pending.change,"restore",mode);
+    assert.deepEqual(f.calls.at(-1),["equip",1,512]);
+    if (mode==="restore retry") {
+      const count=f.calls.length;
+      f.memory.pending.refused=true;
+      f.step(7400);
+      assert.equal(f.calls.length,count);
+      f.step(10500);
+      assert.equal(f.calls.length,count+1);
+      assert.equal(f.memory.pending.change,"restore");
+    }
+    items[0].equipMask=512;
+    f.step(11100);
+    assert.equal(f.memory.armorTrial,undefined);
+    assert.ok(f.events.some(e=>e.type==="armor-end" && e.reason==="restored"));
+  }
+});
+
+test("no armor removal on a timeout, full main pack, low reserves, threats or special gear",()=>{
+  for (const mode of ["timeout","full","low","threat","protected","unknown","refusal"]) {
+    const items=trialArmor(),f=armorScene(items);
+    f.step(5000);
+    if (mode!=="timeout") f.memory.pending.refused=true;
+    if (mode==="protected") items[1].attuned=true;
+    if (mode==="unknown") items[0].unknown=true;
+    if (mode==="full") f.h.TryGetPackRoom=()=>({freeItemSlots:8,main:{free:0}});
+    if (mode==="low") f.c.stats.vitals[1].current=82;
+    if (mode==="threat") f.combat.attacker=20;
+    f.step(9000);
+    const check=f.events.find(e=>e.type==="armor-check");
+    if (mode==="protected") assert.equal(check.candidate,"protected");
+    if (mode==="unknown") assert.equal(check.worn,"unknown");
+    if (mode==="refusal") {
+      assert.equal(f.memory.pending.kind,"unwear");
+      f.memory.pending.refused=true;
+      f.step(10000);
+      assert.equal(f.memory.armorTrial,undefined);
+      assert.equal(f.calls.length,2);
+    } else assert.deepEqual(f.calls,[["equip",2,512]],mode);
+    assert.equal(items[0].equipMask,512);
+  }
+});
+
+test("a full main pack only permits a confirmed internal move to a verified personal side pack",()=>{
+  for (const mode of ["missing","full","denied","wrong","ok"]) {
+    const items=trialArmor(), f=armorScene(items);
+    items[1].containerId=0;
+    if (mode!=="missing") items.push({guid:500,wcid:401,containerId:0,requiresBackpackSlot:true,
+      itemsCapacity:6,itemType:512,equipMask:0});
+    let free=0;
+    f.h.TryGetPackRoom=()=>({freeItemSlots:9,main:{free},packs:[{guid:500,free:mode==="full"?0:3}]});
+    f.h.MoveItemToContainer=(...args)=>!!f.calls.push(["pack",...args]);
+    f.step(5000);
+    f.memory.pending.refused=true;
+    f.step(5600);
+    if (["missing","full"].includes(mode)) {
+      assert.equal(f.calls.length,1);
+      continue;
+    }
+    assert.deepEqual(f.calls.at(-1),["pack",2,500,0]);
+    if (mode==="denied") f.memory.pending.refused=true;
+    items[1].containerId=mode==="ok"?500:600;
+    free=1;
+    f.step(6200);
+    if (mode==="ok") assert.deepEqual(f.calls.at(-1),["unwear",1]);
+    else {
+      f.step(10100);
+      assert.equal(f.calls.length,2);
+      assert.equal(f.memory.armorTrial,undefined);
+    }
+  }
+});
+
+test("protected spares cannot block usable replacements or consume an occupied armor retry",()=>{
+  for (const itemType of [2,4]) {
+    const items=trialArmor().map(p=>({...p,itemType}));
+    const protectedSpare={...items[1],guid:3,wcid:37,armor:230,attuned:true};
+    items.push(protectedSpare);
+    const f=armorScene(items);
+    f.step(5000);
+    assert.deepEqual(f.calls,[["equip",2,512]]);
+    const g=armorScene([items[0],protectedSpare]);
+    g.step(5000);
+    assert.deepEqual(g.calls,[]);
+    assert.equal(g.memory.cooldown["wear:512"],undefined);
+    const empty=armorScene([protectedSpare]);
+    empty.step(5000);
+    assert.deepEqual(empty.calls,[["equip",3,512]]);
+  }
+});
+
+test("an unrelated spare never hides an upgrade to another slot during a search",()=>{
+  const loot={enabled:true,state:"SCAN"};
+  const item=(guid,mask,armor,equipMask=0)=>({guid,wcid:guid+42,name:"Stone Shell",flags:0,
+    itemType:2,validLocations:mask,armor,equipMask,stackSize:1});
+  const worn=item(9,512,70,512), spare=item(10,1,210), drop=item(11,512,95);
+  const f=scene({11:{...drop,distance:1}},[worn,spare],freshMemory(543),loot);
+  f.h.TryGetObjectAppraisal=guid=>{
+    const row=[worn,spare,drop].find(r=>r.guid===guid);
+    return {guid,identifySuccess:true,properties:{ints:{9:row.validLocations,28:row.armor}}};
+  };
+  f.h.TryGetPackRoom=()=>({freeItemSlots:24});
+  f.tick(5000);
+  assert.equal(loot.classify(11),"pickup");
+  spare.validLocations=512;
+  f.tick(5500);
+  assert.equal(loot.classify(11),"skip");
+  spare.attuned=true;
+  f.tick(5700);
+  assert.equal(loot.classify(11),"pickup");
+  const ordinary=f.h.TryGetObjectAppraisal;
+  f.h.TryGetObjectAppraisal=g=>g===11?{...ordinary(g),spellBook:[11]}:ordinary(g);
+  f.tick(5800);
+  assert.equal(loot.classify(11),"skip");
+  f.h.TryGetObjectAppraisal=ordinary;
+  spare.validLocations=1;
+  worn.attuned=true;
+  f.tick(6000);
+  assert.equal(loot.classify(11),"skip");
+});
+
+test("older ordinary searches do not interrupt walks unless close, needed or following a fresh kill",()=>{
+  const loot={enabled:true,state:"SCAN"}, f=scene({},[],freshMemory(458),loot);
+  let kits=20, dist=23;
+  f.c.pack=()=>({free:21,kitUses:kits});
+  const {pose}=f.h.snap;
+  f.h.TryGetObjectPosition=()=>({...pose,x:pose.x+dist});
+  const entry={};
+  const allowed=()=>loot.allowSearch(87,entry);
+  f.step(1000);
+  assert.equal(allowed(),true);
+  f.c.finish("success");
+  f.step(100000);
+  assert.ok(f.c.goal.moving);
+  assert.equal(allowed(),false);
+  assert.equal(allowed(),false);
+  assert.equal(f.events.filter(e=>e.type==="search-deferred").length,1);
+  dist=3;
+  assert.equal(allowed(),true);
+  dist=20; kits=4;
+  assert.equal(allowed(),true);
+  kits=20;
+  f.c.interactions.model.kill(undefined,false);
+  assert.equal(allowed(),true);
+  f.c.now+=12100;
+  assert.equal(allowed(),false);
+  const prior=f.c.interactions.lootTask;
+  f.c.interactions.lootTask=()=>true;
+  assert.equal(allowed(),true);
+  f.c.interactions.lootTask=prior;
+  f.c.goal=undefined;
+  assert.equal(allowed(),true);
+  assert.deepEqual(Object.keys(f.memory.discovery.searches || {}),[]);
+});
+
+test("completed searches teach bounded sampling and live needs override a skipped visit",()=>{
+  const loot={enabled:true,state:"SCAN"};
+  const f=scene({},[],freshMemory(493),loot);
+  const model=f.c.interactions.model;
+  let kits=22,guid=80,at=0;
+  f.c.pack=()=>({free:22,kitUses:kits});
+  const pose=f.h.snap.pose;
+  f.h.TryGetObjectPosition=()=>pose;
+  f.h.TryGetObjectName=()=>"Cache of Amber Quill";
+  f.h.TryGetObjectInstanceIdProperty=()=>guid;
+  function next({single=true,objective=false,wcid=247,mismatch=false}={}) {
+    f.c.now=at+=16000;
+    const entry={};
+    model.kill({...pose,label:"amber quill",wcid,at,guid:++guid},single,objective);
+    if (mismatch) guid++;
+    return entry;
+  }
+  const search=e=>loot.allowSearch(guid+100,e);
+  for (let i=1;i<=4;i++) {
+    assert.ok(search(next())); // interrupted approach
+    const e=next();
+    assert.ok(search(e));
+    loot.onSearchComplete(e,false);
+    loot.onSearchComplete(e,false);
+    assert.equal(f.memory.discovery.searches[247].dry,i);
+  }
+  for (const opts of [{single:false},{objective:true},{wcid:248},{mismatch:true}])
+    assert.ok(search(next(opts)));
+  const first=next();
+  for (let i=0;i<6;i++) assert.equal(search(first),false);
+  assert.equal(search(next()),false);
+  const sample=next();
+  assert.ok(search(sample));
+  assert.equal(f.events.filter(e=>e.type==="search-skipped").length,2);
+  loot.onSearchComplete(sample,false);
+  const low=next();
+  assert.equal(search(low),false);
+  kits=4;
+  assert.ok(search(low));
+  loot.onSearchComplete(low,false);
+  kits=22;
+  const request=next();
+  assert.equal(search(request),false);
+  model.talk({id:"91",requested:true},{...pose,wcid:91},"request",[],[]);
+  model.bind("91",247,true);
+  assert.ok(search(request));
+  loot.onSearchComplete(request,true);
+  assert.equal(f.memory.discovery.searches[247].dry,0);
+  f.c.detach();
+  assert.equal(loot.allowSearch,undefined);
+});
+
+test("a cluster permits one unique search match but never teaches item sources from ambiguous kills",()=>{
+  for (const mode of ["different","same","unknown","victim","older","objective"]) {
+    const f=scene({}), model=f.c.interactions.model, pose=f.h.snap.pose;
+    let released=0;
+    f.h.TryGetObjectName=g=>g===13?"Cache of Amber Quill":"Storm Seed";
+    f.h.TryGetObjectPosition=()=>pose;
+    f.h.TryGetObjectInstanceIdProperty=()=>mode==="victim" && f.c.now>=81000?8:undefined;
+    f.h.GetGroundContainerId=()=>13;
+    f.h.GetContainerContents=()=>[333];
+    f.h.TryGetObjectWcid=()=>700;
+    const kill=(guid,at,label="amber quill",single=true,objective=false)=>{
+      f.c.now=at;
+      model.kill({guid,at,...pose,label,wcid:245},single,objective);
+    };
+    for (let i=1;i<=4;i++) {
+      kill(9,i*15000);
+      const entry={};
+      assert.ok(model.search(13,entry,()=>2,()=>released++));
+      model.searched(entry,false,false,true);
+    }
+    kill(7,81000,["different","objective"].includes(mode)?"sky bead":"amber quill",mode!=="unknown");
+    kill(8,83000,mode==="older"?"sky bead":"amber quill",true,mode==="objective");
+    const entry={},keep=model.search(13,entry,()=>2,()=>released++);
+    assert.equal(keep,["same","unknown","objective"].includes(mode),mode);
+    assert.equal(released,Number(["different","victim"].includes(mode)),mode);
+    assert.ok(model.search(13,entry,()=>0,()=>released++));
+    model.pickup(333,13,[]);
+    model.observe([{guid:333,wcid:700}]);
+    assert.deepEqual(f.memory.discovery.sources,{});
+    assert.ok(model.search(13,{},()=>2,()=>released++));
+  }
+});
+
+test("gear reserves reduce search frequency while a useful pickup resets the interval",()=>{
+  const loot={enabled:true,state:"SCAN"};
+  const f=scene({},[],freshMemory(312),loot);
+  f.c.pack=()=>({free:9,kitUses:20});
+  f.h.TryGetObjectPosition=()=>f.h.snap.pose;
+  f.h.TryGetObjectName=()=>"Corpse of Jade Reed";
+  const next=(i,taken=false)=>{
+    const at=f.c.now=i*13000, entry={};
+    f.c.interactions.model.kill({...f.h.snap.pose,at,wcid:615,guid:i,label:"jade reed"},true);
+    const keep=loot.allowSearch(i+250,entry);
+    if (keep) loot.onSearchComplete(entry,taken,taken);
+    return keep;
+  };
+  for (let i=1;i<=4;i++) assert.ok(next(i));
+  for (let i=5;i<=8;i++) assert.equal(next(i),false);
+  assert.ok(next(9,true));
+  assert.ok(next(10));
+});
+
+test("ordinary visit filtering preserves ownership, personal recovery, reserved searches, and rare finds",()=>{
+  let corpse=0,desc,name,asked=0,done=0;
+  const pose={objCellId:0x32120001,x:10,y:10,z:1};
+  const h={TryGetPlayerPose:()=>pose,TryGetObjectPosition:()=>pose,NearbyGuids:()=>[corpse],
+    TryGetObjectWcid:()=>21,GetPlayerId:()=>1,TryGetObjectName:g=>g===1?"Tester":name,
+    TryGetObjectStringProperty:()=>desc,RequestId:()=>{},GetGroundContainerId:()=>corpse,
+    GetContainerContents:()=>[],GetBusyState:()=>0,IsPlayerReady:()=>true,UseObject:()=>true};
+  const loot=new RynthLootLoop(h,{log:()=>{}});
+  loot.optFn=()=>false;
+  loot.allowSearch=()=>{asked++;return false;};
+  const visit=(d="Killed by Tester.",n="Corpse of Amber Quill")=>{
+    corpse+=10; desc=d; name=n;
+    return loot._findCorpse()?.guid;
+  };
+  assert.equal(visit("Killed by Stranger."),undefined);
+  assert.equal(visit("Killed by Stranger.","Corpse of Tester"),corpse);
+  assert.equal(visit("Killed by Tester. This corpse generated a rare item!"),corpse);
+  loot.reservePickup={};
+  assert.equal(visit(),corpse);
+  loot.reservePickup=null;
+  assert.equal(asked,0);
+  assert.equal(visit(),undefined);
+  assert.equal(asked,1);
+  loot.allowSearch=()=>true;
+  loot.onSearchComplete=(entry,taken,attempted)=>{
+    assert.equal(taken,false);
+    assert.equal(attempted,false);
+    done++;
+  };
+  loot.tick();
+  loot.tick();
+  assert.equal(loot.state,"LOOT");
+  assert.equal(done,0);
+  loot._openedAt-=10000;
+  loot.tick();
+  assert.equal(loot.state,"SCAN");
+  assert.equal(done,1);
+});
+
+test("training after a windfall waits for each receipt and yields after three ranks",()=>{
+  const f=scene({}), calls=[];
+  f.c.stats.unspentXp=10000;
+  const hp=f.c.stats.vitals[1];
+  Object.assign(hp,{ranks:2,nextCost:120});
+  f.h.RaiseVital=(id,cost)=>!!calls.push([id,cost]);
+  f.step(1000);
+  f.step(1600);
+  assert.deepEqual(calls,[[1,120]]);
+  for (const at of [2100,2700,3400]) {
+    f.c.stats.unspentXp-=hp.nextCost;
+    hp.ranks++; hp.nextCost+=10;
+    f.step(at);
+  }
+  assert.deepEqual(calls,[[1,120],[1,130],[1,140]]);
+  assert.equal(f.memory.metrics.raises,3);
+  assert.equal(f.c.goal.kind,"scout");
+});
+
+test("observed combat gain distinguishes equally safe peers without licensing risky targets",()=>{
+  const f=scene({});
+  f.c.now=5000;
+  for (let i=0;i<4;i++) for (const [wcid,gain] of [[451,25],[452,300]])
+    f.c.award({pose:f.h.snap.pose,wcid,creatureLevel:24,gain});
+  const rows={1:{...guideNpc(),wcid:451,distance:31,flags:20,level:24},
+    2:{...guideNpc(),wcid:452,distance:39,flags:20,level:24}};
+  for (const [level,at,id] of [[24,11000,2],[60,11000,1],[24,3610000,1]]) {
+    rows[2].level=level;
+    // Separating the dangerous opponent leaves the other approach open.
+    rows[2].distance=level===60?-39:39;
+    const next=scene(rows,[],structuredClone(f.memory));
+    next.step(at);
+    assert.equal(next.c.goal.kind,"hunt");
+    assert.equal(next.c.goal.guid,id);
+    if (id===2) assert.ok(next.c.goal.payoff>0);
+    assert.equal(next.c.interactions.model.payoff(999),0);
+  }
+  rows[2].level=60;
+  const guarded=scene(rows,[],structuredClone(f.memory));
+  guarded.step(11000);
+  assert.equal(guarded.c.goal.kind,"scout"); // stronger foe eight metres past the target
+});
+
+function familiarField(rows={},count=16,level=15) {
+  const f=scene(rows), pose=f.h.snap.pose;
+  pose.x=45; pose.y=91;
+  f.c.pack=()=>({free:16,kitUses:20});
+  f.memory.bearing=0;
+  for (let i=1;i<=count;i++) {
+    f.c.now=i*21000;
+    f.c.award({pose,wcid:318,gain:82,creatureLevel:level});
+  }
+  return f;
+}
+
+test("travel preparation waits for actual stamina and never delays urgent work",()=>{
+  for (const mode of ["ready","stall","timeout","attacker","creature","reserves","absent","low"]) {
+    const rows={}, f=familiarField(rows), vital=f.c.stats.vitals[3];
+    vital.current=mode==="low"?47:60;
+    if (mode==="absent") delete f.c.stats.vitals[3];
+    f.step(337000);
+    assert.equal(f.memory.discovery.outing,undefined,mode);
+    if (mode==="low" || mode==="absent") {
+      assert.equal(f.memory.cooldown.prepareTrip,undefined,mode);
+      continue;
+    }
+    assert.equal(f.c.goal,undefined,mode);
+    if (mode==="ready") {
+      vital.current=65;
+      f.step(342000);
+      assert.equal(f.c.goal,undefined);
+      vital.current=75;
+      f.step(347000);
+      assert.equal(f.c.goal.outing,"out");
+    } else if (mode==="timeout") {
+      for (const ms of [345000,353000,361000,368000]) {vital.current++;f.step(ms);}
+    } else if (mode==="stall") {
+      f.step(348000);
+      assert.equal(f.c.goal.kind,"scout");
+      f.c.finish("interrupted");
+      f.step(349000);
+      assert.ok(f.c.goal);
+    } else {
+      if (mode==="attacker") f.combat.attacker=8;
+      if (mode==="creature") rows[8]={name:"8",wcid:318,flags:20,level:15,distance:5};
+      if (mode==="reserves") f.c.pack=()=>({free:16,kitUses:3});
+      f.step(339000);
+      if (mode==="creature") assert.equal(f.c.goal?.kind,"hunt");
+    }
+    assert.equal(!!f.memory.discovery.outing,mode==="ready",mode);
+    assert.deepEqual(f.events.filter(e=>e.type==="travel-ready").map(e=>e.reason),
+      [({ready:"ready",stall:"stalled",timeout:"timeout"})[mode] || "interrupted"],mode);
+  }
+});
+
+test("exploration needs a sustained run of outgrown fights, reserves and a free scouting decision",()=>{
+  for (const mode of ["few","peer","unsafe","short","recovering","recent death","busy","ready"]) {
+    const rows=mode==="unsafe"?{1:{flags:20,wcid:420,name:"Tall Glass",distance:40,level:81}}:
+      mode==="busy"?{1:{flags:20,wcid:412,name:"Little Glass",distance:22,level:24}}:{};
+    const f=familiarField(rows,mode==="few"?15:16,mode==="peer"?25:15);
+    if (mode==="short") f.c.pack=()=>({free:16,kitUses:2});
+    if (mode==="recovering") f.memory.lossAt=1000;
+    if (mode==="recent death") f.memory.recentDeaths=[301000];
+    f.h.snap.pose.x=90;
+    f.step(337000);
+    assert.equal(!!f.memory.discovery.outing,mode==="ready",mode);
+    if (mode==="busy") assert.equal(f.c.goal.kind,"hunt");
+    if (mode!=="ready") continue;
+    assert.equal(f.c.goal.outing,"out");
+    assert.ok(Math.cos(f.c.goal.bearing)>.5);
+    f.c.finish("success");
+    f.h.snap.pose.x=155;
+    f.step(413000);
+    assert.equal(f.c.goal.outing,"back");
+    assert.ok(Math.cos(f.c.goal.bearing)<-.5);
+    f.c.finish("success");
+    f.h.snap.pose.x=72;
+    f.step(425000);
+    assert.equal(f.memory.discovery.outing,undefined);
+    assert.ok(f.events.some(e=>e.type==="outing-end" && e.reason==="home"));
+  }
+});
+
+test("a limited field search stays for repeated returns and gives up on danger or timeout",()=>{
+  for (const mode of ["gains","distant","unsafe","expired","interrupted"]) {
+    const f=familiarField(), model=f.c.interactions.model;
+    f.step(337000);
+    const t=f.memory.discovery.outing;
+    assert.ok(t);
+    f.h.snap.pose.x=mode==="distant"?362:163;
+    f.c.now+=20000;
+    model.earned(418,190,25);
+    assert.equal(f.memory.discovery.outing,t);
+    if (mode==="gains") model.earned(418,180,25);
+    if (mode==="expired") f.c.now+=130001;
+    if (mode==="interrupted") model.reset();
+    const next=model.outing(null,true,mode==="unsafe");
+    if (mode==="unsafe" || mode==="distant") assert.ok(next.back);
+    else {
+      assert.equal(next,undefined);
+      assert.ok(f.memory.cooldown.outing>f.c.now);
+      const end=f.events.find(e=>e.type==="outing-end");
+      assert.equal(end.reason,mode==="gains"?"reward":mode);
+    }
+  }
+});
+
+test("repeated rewards can steer a search toward known ground but never issue a long walk",()=>{
+  for (const mode of ["ready","danger","loss","single","thin","small","distant","peer","stale","unknown",
+      "inside","equivalent","cooling","widening","dry","contact"]) {
+    const f=familiarField(), pose=f.h.snap.pose, m=f.memory;
+    const model=f.c.interactions.model;
+    const cluster=[];
+    for (let i=0;i<4;i++) {
+      const cell=mode==="distant"?0x2c120001:mode==="inside"?0x30120221:0x30120001;
+      const site={...pose,objCellId:cell,x:20+i*26,at:mode==="stale"?-3600000:300000,
+        level:mode==="peer"?26:mode==="unknown"?undefined:13,
+        kills:mode==="single"?40:mode==="thin"?2:5,xp:mode==="single"?3200:mode==="small"?50:410};
+      m.sites[tile(site)]=site;
+      cluster.push(site);
+      if (mode==="danger") m.danger[tile(site)]=500000;
+      if (mode==="single") break;
+      if (mode==="equivalent") {
+        const other={...site,objCellId:pose.objCellId,y:136};
+        m.sites[tile(other)]=other;
+      }
+    }
+    if (mode==="loss") {m.deathSite=cluster[0];m.recentDeaths=[-400000];}
+    if (mode==="cooling") m.cooldown.priorField=400000;
+    if (mode==="widening") m.discovery.range={at:300000,count:2};
+    f.step(337000);
+    const trip=m.discovery.outing;
+    const selected=["ready","dry","contact"].includes(mode);
+    assert.equal(!!trip?.toward,selected,mode);
+    if (!selected) continue;
+    assert.equal(trip.radius,480);
+    assert.ok(m.cooldown.priorField>337000);
+    assert.ok(f.events.some(e=>e.type==="outing-start" && e.support===20 && e.local===5));
+    assert.equal(f.c.goal.kind,"scout");
+    assert.ok(Math.cos(f.c.goal.bearing)<-.7);
+    assert.ok(f.c.goal.distance<=55);
+    if (mode==="contact") {
+      pose.x+=80;
+      m.danger[tile(trip.toward)]=600000;
+      assert.ok(model.outing(null,true,false).back);
+    } else if (mode==="dry") {
+      f.c.now+=91000;
+      pose.x+=80;
+      assert.ok(model.outing(null,true,false).back);
+    } else {
+      Object.assign(pose,trip.toward);
+      assert.equal(model.offCourse({...pose,x:pose.x+20,distance:20,wcid:318},15),false);
+      for (let i=0;i<3;i++) {f.c.now+=9500;model.earned(418,82,15);}
+      assert.equal(model.outing(null,true,false),undefined);
+      assert.ok(f.events.some(e=>e.type==="outing-end" && e.reason==="settled"));
+    }
+  }
+});
+
+test("a wider search can orient to replicated higher pay without extending its own range",()=>{
+  for (const mode of ["pay","single","equal","sparse","old","far","danger","near death","uncertain",
+      "strong","separate","cooling","local","new area","initial","hurt"]) {
+    const f=familiarField(), m=f.memory, model=f.c.interactions.model, pose=f.h.snap.pose;
+    if (mode!=="initial") m.discovery.range={at:330000,count:2};
+    const first={...pose,objCellId:mode==="far"?0x2e120001:0x30120001,x:37,
+      xp:mode==="equal"?172:mode==="sparse"?145:290,kills:mode==="sparse"?1:2,
+      at:mode==="old"?-6900000:-4000000,level:mode==="uncertain"?undefined:mode==="strong"?23:19};
+    const second={...first,x:mode==="separate"?177:76,kills:1,xp:mode==="equal"?86:145};
+    m.sites[tile(first)]=first;
+    if (mode!=="single") m.sites[tile(second)]=second;
+    if (mode==="danger") m.danger[tile(first)]=440000;
+    if (mode==="near death") {
+      m.deathSite={...first,x:first.x+170};
+      m.recentDeaths=[-2000000];
+    }
+    if (mode==="cooling") m.cooldown.priorField=400000;
+    if (mode==="local") {
+      const site={...first,objCellId:pose.objCellId,y:37,kills:4,xp:600};
+      m.sites[tile(site)]=site;
+    }
+    if (mode==="new area") m.discovery.range.at=-2800000;
+    f.c.now=337000;
+    const trip=model.outing(model.huntingGround(),true,mode==="hurt");
+    if (mode==="hurt") {assert.equal(trip,undefined);continue;}
+    assert.equal(trip.radius,["initial","new area"].includes(mode)?300:480,mode);
+    assert.equal(!!trip.toward,mode==="pay",mode);
+    if (mode==="pay") {
+      assert.ok(f.events.some(e=>e.type==="outing-start" && e.basis==="yield" && e.support===3));
+      assert.equal(trip.outbound,105000);
+      assert.equal(trip.duration,200000);
+      assert.equal(m.cooldown.priorField,3937000);
+      f.step(338000);
+      assert.equal(f.c.goal.kind,"scout");
+      assert.ok(f.c.goal.distance<=55);
+      assert.ok(Math.cos(f.c.goal.bearing)<-.7);
+    }
+  }
+});
+
+test("wider searches need replicated safe but ordinary returns and shrink on stale or adverse evidence",()=>{
+  for (const mode of ["safe","danger","dry","payoff","peer","expired","interrupt","unpaid"]) {
+    const f=familiarField(), model=f.c.interactions.model, pose=f.h.snap.pose;
+    let now=337000;
+    const start=()=>{
+      f.c.now=now;
+      f.memory.metrics.lastXpMs=now;
+      const trip=model.outing(model.huntingGround(),true,false);
+      assert.ok(trip);
+      return trip;
+    };
+    const rebuild=()=>{
+      now+=1300000;
+      pose.x=45;
+      for (let i=16;i>=0;i--) {
+        f.c.now=now-1000-i*21000;
+        f.c.award({pose,wcid:318,gain:82,creatureLevel:15});
+      }
+    };
+    for (let n=0;n<2;n++) {
+      const trip=start();
+      assert.equal(trip.radius,300);
+      pose.x=176;
+      f.c.now+=30000;
+      if (mode!=="unpaid") model.earned(451,82,15);
+      f.c.now=now+77000;
+      assert.ok(model.outing(null,true,false).back);
+      pose.x=45;
+      f.c.now=now+80000;
+      model.outing(null,true,false);
+      rebuild();
+    }
+    if (mode==="expired") { now+=3000000; rebuild(); }
+    const trial=start();
+    const wider=!["expired","unpaid"].includes(mode);
+    assert.equal(trial.radius,wider?480:300,mode);
+    pose.x=180;
+    f.c.now=now+40000;
+    if (mode==="danger") model.caution();
+    if (mode==="interrupt") model.reset();
+    if (mode==="payoff") {
+      model.earned(682,240,15);
+      model.earned(682,240,15);
+    } else if (mode!=="dry" && mode!=="unpaid") {
+      f.memory.metrics.lastXpMs=f.c.now;
+      model.earned(682,82,mode==="peer"?25:15);
+    }
+    f.c.now=now+92000;
+    const t=model.outing(null,true,false);
+    if (mode==="safe") assert.ok(!t.back);
+    if (mode==="danger" || mode==="dry") assert.ok(t.back);
+    if (mode==="payoff" || mode==="interrupt") assert.equal(t,undefined);
+    f.c.now=now+109000;
+    pose.x=45;
+    model.outing(null,true,false);
+    rebuild();
+    assert.equal(start().radius,mode==="safe"?660:300,mode);
+  }
+});
+
+function widerField(rows={}) {
+  const f=familiarField(rows), model=f.c.interactions.model;
+  f.memory.discovery.range={at:f.c.now-30000,count:2};
+  f.memory.metrics.lastXpMs=f.c.now=337000;
+  const trip=model.outing(model.huntingGround(),true,false);
+  assert.equal(trip.radius,480);
+  return {...f,trip,model};
+}
+
+test("a search can skirt a distant weak group only on a clear leg with ample reserves",()=>{
+  for (const mode of ["clear","unknown","peer","pressure","closer","health","stamina","kits","risk","surrounded","new"]) {
+    const rows={};
+    const n=mode==="surrounded"?16:3;
+    for (let i=1;i<=n;i++) rows[i]={name:String(i),flags:20,wcid:400+i,
+      level:mode==="unknown"?0:mode==="peer"?24:15,distance:(mode==="closer"?19:35)+i};
+    const f=mode==="new"?familiarField(rows):widerField(rows);
+    const pose=f.h.snap.pose;
+    if (mode!=="new") pose.x+=75;
+    if (mode==="surrounded") f.h.TryGetObjectPosition=id=>({...pose,
+      x:pose.x+27*Math.cos(id*Math.PI/8),y:pose.y+27*Math.sin(id*Math.PI/8)});
+    if (mode==="pressure") f.combat.attacker=1;
+    if (mode==="health") f.c.stats.vitals[1].current=89;
+    if (mode==="stamina") f.c.stats.vitals[3].current=70;
+    if (mode==="kits") f.c.pack=()=>({free:20,kitUses:5});
+    if (mode==="risk") f.memory.cooldown["risk:401"]=500000;
+    f.step(338000);
+    if (mode==="new") {
+      assert.equal(f.memory.discovery.outing,undefined);
+    } else if (mode==="clear") {
+      assert.equal(f.c.goal.outing,"out");
+      assert.ok(f.c.goal.skirt);
+      assert.ok(Math.cos(f.c.goal.bearing)<=0 || 36*Math.abs(Math.sin(f.c.goal.bearing))>=24);
+      assert.ok(!f.trip.back);
+    } else {
+      assert.ok(f.trip.back,mode);
+      assert.ok(f.trip.unsafe,mode);
+      assert.equal(f.events.find(e=>e.type==="outing-return")?.reason,
+        mode==="risk"?"hazard":mode==="surrounded"?"blocked":"group",mode);
+    }
+  }
+});
+
+test("a long search passes low reward detours while keeping close defence, quests and new opponents",()=>{
+  for (const mode of ["behind","forward","defence","close","task","new","peer","rich","dry","threat","back","lock"]) {
+    const row={flags:20,wcid:318,name:"8",level:15,distance:-20};
+    const f=widerField({8:row});
+    f.h.snap.pose.x+=75;
+    if (mode==="defence") f.combat.attacker=8;
+    if (mode==="forward") row.distance=20;
+    if (mode==="close") row.distance=-9;
+    if (mode==="new") row.wcid=940;
+    if (mode==="peer") row.level=26;
+    if (mode==="rich") f.memory.discovery.yields[318].mean=200;
+    if (mode==="task") {
+      f.model.talk({id:"91",requested:true},{...f.h.snap.pose,wcid:91},"request",[],[]);
+      f.model.bind("91",318,true);
+    }
+    if (mode==="threat") f.model.caution();
+    if (mode==="back") f.trip.back=true;
+    if (mode==="lock") f.combat.locked=8;
+    f.tick(mode==="dry"?386000:338000);
+    assert.equal(f.combat.allowTarget(8,Math.abs(row.distance)),mode!=="behind",mode);
+  }
+});
+
+for (const short of [false,true]) test(short
+  ? "a short scout also favors unvisited bearings and keeps a heading across a contact"
+  : "an extended scout favors unvisited bearings and keeps a heading across a contact",()=>{
+  const f=short?familiarField():widerField(), pose=f.h.snap.pose;
+  for (let a=-5;a<=5;a++) for (let d=72;d<=360;d+=48) {
+    const point={...pose,x:pose.x+d*Math.cos(a*Math.PI/6),y:pose.y+d*Math.sin(a*Math.PI/6)};
+    f.memory.visits[tile(point)]=290000;
+  }
+  f.step(338000);
+  assert.equal(f.c.goal.outing,"out");
+  const heading=f.c.goal.bearing;
+  assert.ok(Math.cos(heading)<-.85);
+  f.c.finish("contact");
+  f.h.snap.pose.x-=28;
+  f.step(340000);
+  assert.equal(f.memory.discovery.outing.heading,heading);
+  assert.equal(f.c.goal.outing,"out");
+  assert.ok(Math.cos(f.c.goal.bearing)<0);
+});
+
+test("a short search stays only for a faster safe cluster of rewards near its limit",()=>{
+  for (const mode of ["fast","near","scattered","left","same","late","danger","dry","supplies","few","cheap"]) {
+    const f=familiarField(), model=f.c.interactions.model, p=f.h.snap.pose;
+    const trip=model.outing(model.huntingGround(),true,false);
+    assert.equal(trip.radius,300);
+    p.objCellId+=0x01000000;
+    p.x=mode==="near"?61:139;
+    f.c.now+=41000;
+    for (let i=0;i<(mode==="few"?2:3);i++) {
+      if (mode==="scattered" && i===1) p.y+=135;
+      f.c.now+=mode==="same"?20000:11000;
+      f.memory.metrics.lastXpMs=f.c.now;
+      f.c.award({pose:p,wcid:618,gain:mode==="cheap"?61:82,creatureLevel:15});
+    }
+    if (mode==="left") p.y+=130;
+    if (mode==="late") f.c.now+=26000;
+    if (mode==="dry") trip.dry=true;
+    const next=model.outing(null,mode!=="supplies",mode==="danger");
+    assert.equal(next==null,mode==="fast",mode);
+    assert.equal(f.events.some(e=>e.type==="outing-end" && e.reason==="settled"),mode==="fast",mode);
+  }
+});
+
+test("a new hunting area requires repeated safe gains near the edge at a comparable rate",()=>{
+  for (const mode of ["slow","few","near","unsafe","cheap","sustained"]) {
+    const f=widerField(), pose=f.h.snap.pose;
+    if (mode!=="near") pose.objCellId+=0x01000000;
+    pose.x=140;
+    for (let i=0;i<(mode==="few"?2:3);i++) {
+      f.c.now=f.memory.metrics.lastXpMs=347000+i*(mode==="slow"?40000:15000);
+      f.c.award({pose,wcid:608,gain:mode==="cheap"?39:82,creatureLevel:16});
+    }
+    f.c.now+=1000;
+    const trip=f.model.outing(null,true,mode==="unsafe");
+    if (mode==="sustained") {
+      assert.equal(trip,undefined);
+      assert.ok(f.events.some(e=>e.type==="outing-end" && e.reason==="settled"));
+      assert.equal(f.model.huntingGround().objCellId,pose.objCellId);
+      assert.equal(f.memory.discovery.range.count,3);
+    } else assert.ok(trip,mode);
+  }
+});
+
+test("nearby rewards attract search briefly while danger and stale evidence release it",()=>{
+  for (const mode of ["near","danger","stale"]) {
+    const f=scene({});
+    const pose=f.h.snap.pose;
+    pose.x=132;
+    f.c.now=10000;
+    f.c.award({pose:{...pose,x:20},gain:100,creatureLevel:24});
+    f.memory.bearing=0;
+    if (mode==="danger") f.memory.danger[Object.keys(f.memory.sites)[0]]=90000;
+    f.step(mode==="stale"?3700000:20000);
+    assert.equal(f.c.goal.kind,"scout");
+    assert.equal(Math.cos(f.c.goal.bearing)<0,mode==="near",mode);
+  }
+});
+
+test("a local combat reward protects the next safe pull from incidental enquiries",()=>{
+  const rows={1:guideNpc(),2:{...guideNpc(),flags:20,level:24,wcid:421,distance:19}};
+  const f=scene(rows);
+  f.c.now=50000;
+  f.memory.progress=f.memory.metrics.lastXpMs=f.c.now;
+  f.c.award({pose:f.h.snap.pose,gain:51,creatureLevel:24});
+  const next=scene(rows,[],structuredClone(f.memory));
+  next.step(51000);
+  assert.equal(next.combat.allowTarget(2,19),true);
+  assert.equal(next.c.goal.kind,"hunt");
+  assert.deepEqual(next.calls,[]);
+  const later=scene(rows,[],structuredClone(f.memory));
+  later.step(231000);
+  assert.deepEqual(later.calls,[["use",1]]);
+  const away=scene(rows,[],structuredClone(f.memory));
+  away.h.snap.pose.objCellId=0x51200001;
+  away.step(51000);
+  assert.deepEqual(away.calls,[["use",1]]);
+});
+
+test("a completed outdoor scout on a slope keeps its bearing and still requires horizontal arrival",()=>{
+  for (const offset of [0,12]) {
+    const f=scene({});
+    f.step(1000);
+    const g=f.c.goal;
+    assert.equal(g.kind,"scout");
+    assert.equal(f.c.bot.router.state,"WALK");
+    Object.assign(f.h.snap.pose,{objCellId:g.objCellId,x:g.x+offset,y:g.y,z:g.z+15});
+    f.c.bot.router.state="DONE";
+    f.step(7000);
+    assert.equal(f.events.find(e=>e.type==="outcome")?.outcome,offset?"blocked":"success");
+    assert.equal(f.memory.bearing,offset?undefined:g.bearing);
+    assert.equal(f.memory.discovery.routes[g.fromTile+":"+g.key].misses,offset?1:0);
+  }
+});
+
+test("a run of dry outdoor stops frees scouting and combat across a restart",()=>{
+  const rows={}, f=scene(rows);
+  for (let i=1;i<=3;i++) {
+    rows[i]={...guideNpc(),wcid:200+i,distance:15};
+    f.step(10000*i);
+    assert.equal(f.c.goal?.kind,"talk");
+    f.c.finish("blocked");
+    delete rows[i];
+  }
+  rows[4]=guideNpc();
+  rows[5]={...guideNpc(),flags:0x200,wcid:499,distance:8};
+  const resumed=scene(rows,[],structuredClone(f.memory));
+  resumed.step(40000);
+  assert.equal(resumed.c.goal?.kind,"scout");
+  assert.equal(resumed.events.find(e=>e.type==="decision").field,true);
+  resumed.step(41000);
+  assert.equal(resumed.c.goal?.kind,"scout");
+  assert.deepEqual(resumed.calls,[]);
+  rows[6]={...guideNpc(),wcid:899,flags:20,level:24,distance:8};
+  const fight=scene(rows,[],structuredClone(f.memory));
+  fight.step(50000);
+  assert.equal(fight.c.goal?.kind,"hunt");
+  assert.equal(fight.combat.allowTarget(6,8),true);
+  rows[6].level=75;
+  fight.step(51000);
+  assert.equal(fight.combat.allowTarget(6,8),false);
+  delete rows[6];
+  f.step(340000);
+  assert.deepEqual(f.calls,[["use",4]]);
+});
+
+test("curiosity favours a new neutral over a routine hunt, never a player, pet, or enemy",()=>{
+  const rows={1:guideNpc(),2:{...guideNpc(),flags:20,level:26},3:{...guideNpc(),player:true},
+    4:{...guideNpc(),flags:12},5:{...guideNpc(),pet:87}};
+  const {step,calls,c,combat}=scene(rows);
+  step(0);
+  assert.deepEqual(calls,[["use",1]]);
+  assert.equal(c.goal.reason,"unfamiliar");
+  assert.equal(combat.allowTarget(2,2),false);
+  rows[1].player=true;
+  c.interactions.event({kind:K.CHAT_RECEIVED,u32:3,text:"Quartz Diver tells you, Hello"});
+  assert.ok(!c.memory.pending.answered);
+});
+
+test("conversation waits for the named reply, then a precise request and a matching delivery receipt",()=>{
+  const rows={1:guideNpc()};
+  const {step,calls,reply,inventory,memory,events}=scene(rows,[questItem(),{...questItem(),guid:302,wcid:898,name:"String"}]);
+  step(0);
+  reply("A player tells you, Give the Cloud Shard to me.");
+  reply("Quartz Diver tells you, Give the Cloud Shard to me.",1);
+  assert.ok(!memory.pending.answered);
+  reply("Quartz Diver tells you, Welcome.");
+  step(1600);
+  reply("Quartz Diver tells you, Find your Cloud Shard and drag it to me.");
+  step(3100);
+  assert.equal(calls.length,1);
+  step(4700);
+  assert.equal(events.find(e=>e.type==="confirmed").kind,"talk");
+  assert.deepEqual(calls[1],["give",1,201,1]);
+  reply("You give Quartz Diver Cloud Shard.");
+  step(5400);
+  assert.equal(memory.pending.kind,"give");
+  inventory.shift();
+  step(6100);
+  assert.equal(events.filter(e=>e.type==="confirmed" && e.kind==="give").length,1);
+  assert.equal(calls.length,2);
+  assert.doesNotMatch(JSON.stringify({events,memory}),/Diver|Cloud Shard|Welcome/);
+});
+
+test("a request cannot spend money, surrender equipment, skip training or replay an uncertain give",()=>{
+  for (const patch of [{value:1},{equipMask:1},{itemType:64},{attuned:1},{stackSize:2},{name:"Exit Pass"},{}]) {
+    const rows={1:guideNpc()}, item={...questItem(),...patch};
+    const {step,reply,calls,memory}=scene(rows,[item]);
+    step(0);
+    reply("Quartz Diver tells you, Bring me the "+item.name+".");
+    step(3500);
+    if (Object.keys(patch).length) assert.equal(calls.length,1);
+    else {
+      assert.equal(calls[1][0],"give");
+      const reboot=scene(rows,[item],structuredClone(memory));
+      reboot.step(4000);
+      reboot.step(910000);
+      reboot.reply("Quartz Diver tells you, Bring me the Cloud Shard.");
+      reboot.step(914000);
+      assert.ok(!reboot.calls.some(a=>a[0]==="give"));
+    }
+  }
+});
+
+test("a local collection request justifies ground armor, then a return visit",()=>{
+  const rows={1:guideNpc(),2:{name:"Moon Helm",flags:18,itemType:2,wcid:985,distance:1.2}};
+  const {step,calls,reply,inventory,events}=scene(rows);
+  step(0);
+  reply("Quartz Diver tells you, Find 1 piece of armor. Talk to me again.");
+  step(3000);
+  assert.deepEqual(calls[1],["take",2]);
+  inventory.push({...rows[2],guid:2,stackSize:1});
+  delete rows[2];
+  step(3700);
+  assert.equal(events.find(e=>e.type==="confirmed" && e.kind==="take")?.guid,2);
+  assert.deepEqual(calls[2],["use",1]);
+});
+
+test("readable scenery needs fresh pages from the selected book, and can suggest an NPC",()=>{
+  const rows={1:{flags:276,wcid:10001,name:"A torn sign",distance:1.5,itemType:8192}};
+  const {h,step,c,calls,events,memory}=scene(rows);
+  let book=6, body="", freed=0;
+  h.s={bookData:g=>calls.push(["read",g]),bookPageData:(g,i)=>calls.push(["page",g,i]),
+    playerBook:()=>({objectGuid:book, get pages(){return [{text:body,free:()=>freed++}];},free:()=>freed++})};
+  step(0);
+  assert.deepEqual(calls,[["use",1],["read",1]]);
+  c.interactions.event({kind:K.BOOK_UPDATED});
+  step(600);
+  assert.ok(memory.pending);
+  assert.equal(freed,1);
+  book=1;
+  c.interactions.event({kind:K.BOOK_UPDATED});
+  step(1200);
+  assert.deepEqual(calls[2],["page",1,0]);
+  body="Seek Quartz Diver today.";
+  rows[2]=guideNpc();
+  c.interactions.event({kind:K.BOOK_UPDATED});
+  step(1800);
+  assert.equal(freed,5);
+  assert.equal(events.find(e=>e.type==="confirmed")?.kind,"read");
+  assert.equal(c.goal.reason,"mentioned");
+  assert.doesNotMatch(JSON.stringify({events,memory}),/Diver|Seek/);
+});
+
+test("quest loot interest comes from local dialogue and expires after obtaining one",()=>{
+  const {h,step,c,reply,inventory}=scene({1:guideNpc()});
+  const item=questItem();
+  const name=h.TryGetObjectName, template=h.TryGetObjectWcid;
+  h.TryGetObjectName=g=>g===99?item.name:name(g);
+  h.TryGetObjectWcid=g=>g===99?item.wcid:template(g);
+  step(0);
+  assert.ok(!c.interactions.wantsLoot(99));
+  reply("Quartz Diver tells you, Retrieve the Cloud Shard. Bring it back to me.");
+  step(3500);
+  assert.ok(c.interactions.wantsLoot(99));
+  inventory.push(item);
+  step(4000);
+  assert.ok(!c.interactions.wantsLoot(99));
+});
+
+test("social follow-up routes back to a sighting but a replacement cannot receive an item",()=>{
+  const rows={1:guideNpc()}, {step,c,reply,calls,h,inventory}=scene(rows);
+  step(0);
+  reply("Quartz Diver tells you, Bring me the Cloud Shard.");
+  step(3500);
+  delete rows[1];
+  h.snap.pose.x+=24;
+  inventory.push(questItem());
+  step(4000);
+  assert.equal(c.goal.kind,"contact");
+  assert.equal(c.goal.guid,undefined);
+  rows[3]={...guideNpc(),player:true};
+  step(4500);
+  rows[3].player=false;
+  step(5000);
+  step(5500);
+  assert.equal(calls.length,1);
+  assert.ok(!calls.some(a=>a[0]==="give"));
+});
+
+test("chest interaction rejects corpses, locks, other containers and depleted pack space",()=>{
+  for (const fail of ["corpse","lock","space","owner","swapped",null]) {
+    const rows={1:{name:"Old Coffer",wcid:38,flags:fail==="corpse"?0x2015:21,itemType:512,distance:1.1}};
+    const {h,step,calls,inventory,events}=scene(rows);
+    const name=h.TryGetObjectName, type=h.TryGetObjectIntProperty, template=h.TryGetObjectWcid;
+    let open=0;
+    Object.assign(h,{GetGroundContainerId:()=>open,GetPlayerId:()=>234,
+      TryGetPackRoom:()=>({freeItemSlots:fail==="space"?4:10}),
+      TryGetObjectBoolProperty:()=>fail==="lock",TryGetObjectOwnershipInfo:()=>({container:fail==="owner"?2:1}),
+      TryGetObjectName:g=>g===5?"Juice":name(g),TryGetObjectWcid:g=>g===5?101:template(g),
+      TryGetObjectIntProperty:(g,k)=>g===5?({1:32,89:2,90:20})[k]:type(g,k),
+      GetContainerContents:()=>[5],CloseContainer:g=>{calls.push(["close",g]);open=0;},
+      MoveItemToContainer:(...args)=>!!calls.push(["retrieve",...args])});
+    step(0);
+    if (["corpse","lock","space"].includes(fail)) {
+      assert.equal(calls.length,0);
+      continue;
+    }
+    assert.deepEqual(calls,[["use",1]]);
+    open=fail==="swapped"?2:1;
+    step(1600);
+    if (fail) {
+      assert.ok(!calls.some(a=>a[0]==="retrieve"));
+      if (fail==="swapped") assert.equal(open,2);
+    } else {
+      assert.deepEqual(calls[1],["retrieve",5,234,0]);
+      inventory.push({guid:5,wcid:101,itemType:32,stackSize:1});
+      step(2100);
+      assert.deepEqual(calls[2],["close",1]);
+      assert.ok(events.some(e=>e.type==="confirmed" && e.kind==="retrieve"));
+    }
+  }
+});
+
+test("interaction uses only a uniquely labelled, compatible key on an observed lock",()=>{
+  for (const fail of ["mismatch","ambiguous","incompatible",null]) {
+    const key={name:"Map Room Key",guid:81,wcid:399,equipMask:0,itemType:0x4000};
+    const rows={1:{name:"Map Room Door",flags:0x1000,wcid:646,itemType:0x20000,distance:1.7}};
+    if (fail==="mismatch") key.name="West Vault Key";
+    const {h,step,calls,events}=scene(rows,fail==="ambiguous"?[key,{...key,guid:82}]:[key]);
+    let lock=true;
+    Object.assign(h,{TryGetObjectBoolProperty:(g,k)=>k===3 && lock,TryGetObjectState:()=>0,
+      CanUseWith:()=>fail!=="incompatible",UseItemOnTarget:(...args)=>!!calls.push(["key",...args])});
+    step(0);
+    if (fail) assert.equal(calls.length,0);
+    else {
+      assert.deepEqual(calls,[["key",81,1]]);
+      step(500);
+      assert.ok(!events.some(e=>e.type==="confirmed"));
+      lock=false;
+      step(1100);
+      assert.ok(events.some(e=>e.type==="confirmed" && e.kind==="unlock"));
+    }
+  }
+});
+
+test("interaction yields to incoming attacks and a stale reply cannot restart it",()=>{
+  const {step,memory,combat,reply,calls}=scene({1:guideNpc()});
+  step(0);
+  combat.attacker=22;
+  step(500);
+  assert.equal(memory.pending,null);
+  reply("Quartz Diver tells you, Bring me the Cloud Shard.");
+  step(4500);
+  assert.equal(calls.length,1);
+});
+
+test("curiosity grows during a dry spell but a confirmed conversation stays quiet",()=>{
+  const first=scene({1:guideNpc()});
+  const late=scene({1:guideNpc()});
+  first.step(0);
+  late.step(240000);
+  const score=f=>f.c.goal.score;
+  assert.ok(score(late)>score(first));
+  first.reply("Quartz Diver tells you, Welcome!");
+  first.step(3600);
+  first.step(4600);
+  assert.deepEqual(first.calls,[["use",1]]);
+  const reboot=scene({1:guideNpc()},[],structuredClone(first.memory));
+  reboot.step(5100);
+  assert.equal(reboot.calls.length,0);
+});
+
+test("interactions approach loose armor closely and skip filled slots and containers",()=>{
+  for (const mode of ["filled","carried","too far","missing"]) {
+    const rows={4:{flags:18,distance:mode==="too far"?2.4:1.2,itemType:2,wcid:880,name:"Twine Hat"}};
+    const bag=mode==="filled"?[{itemType:2,wcid:900,guid:10,validLocations:1,equipMask:1}]:[];
+    const {h,step,c,calls}=scene(rows,bag), property=h.TryGetObjectIntProperty;
+    h.TryGetObjectIntProperty=(g,k)=>k===9?1:property(g,k);
+    h.TryGetObjectInstanceIdProperty=(g,k)=>k===2 && mode==="carried"?8:undefined;
+    step(0);
+    if (mode==="too far") assert.equal(c.goal.kind,"take");
+    assert.deepEqual(calls,mode==="missing"?[["take",4]]:[]);
+  }
+});
+
+test("an observed handover can justify one fresh interaction with a previously refused portal",()=>{
+  for (const outcome of ["unconfirmed","success"]) {
+    const m=freshMemory(12);
+    m.progress=50000;
+    const key="portal:902:400,144";
+    m.places[key]={at:25000,failures:18,streak:18};
+    m.places["give:166:100:2"]={at:50000,outcome};
+    const {c,step}=scene({1:{wcid:902,flags:0x40000,itemType:65536,distance:4}},[],m);
+    step(51000);
+    assert.equal(c.goal?.kind,outcome==="success"?"portal":"scout");
+  }
+});
+
+test("combat on an interaction route does not count as a refusal or waive travel safety",()=>{
+  const m=freshMemory(12), key="portal:902:400,144";
+  m.progress=50000;
+  m.places[key]={at:25000,failures:2,streak:2};
+  m.places["give:166:100:2"]={at:50000,outcome:"success"};
+  const {c,step,combat}=scene({1:{wcid:902,flags:0x40000,itemType:65536,distance:4}},[],m);
+  step(51000);
+  assert.ok(c.goal.recheck);
+  c.finish("contact");
+  assert.deepEqual(m.places[key],{at:25000,failures:2,streak:2});
+  combat.attacker=5;
+  step(60000);
+  assert.notEqual(c.goal?.kind,"portal");
+  c.finish("success");
+  combat.attacker=0;
+  step(61000);
+  assert.equal(c.goal?.kind,"portal");
+  c.finish("unconfirmed");
+  step(200000);
+  assert.ok(!c.goal?.recheck);
+});
+
+test("interaction status counts receipts and separates a handover from XP during a handover",()=>{
+  const root=mkdtempSync(join(tmpdir(),"player-contact-"));
+  const {id,digest}=playerProfile(world,login);
+  let s;
+  try {
+    createCampaign(root,id,{profile:digest,variant:"player"});
+    s=new Store(root,id);
+    s.claim(login);
+    const memory=freshMemory(1);
+    memory.quests["old-objective"]=true;
+    memory.elapsed=12000;
+    s.save({memory,events:[
+      {type:"confirmed",kind:"talk",sent:1000,at:4000},
+      {type:"xp",gain:100,contact:true,at:4500},
+      {type:"confirmed",kind:"give",sent:5000,at:5500},
+      {type:"unconfirmed",kind:"take",at:6000},
+      {type:"xp",gain:15,contact:true,at:8000},
+      {type:"confirmed",kind:"give",sent:7400,at:8000}
+    ]});
+    assert.deepEqual(s.summary().objectives,{talk:1,give:2});
+    assert.equal(s.summary().rewards,1);
+  } finally {
+    s?.release();
+    s?.db.close();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+// A prior crossing stored by a controller that predates life numbers.
+// Killing something since respawn has already cleared lossAt and reset progress.
+const oldEntrance="portal:902:400,144";
+function afterDeath(distance=4) {
+  const m=freshMemory(216);
+  m.elapsed=m.progress=800000;
+  m.recentDeaths=[20000];
+  m.metrics.deaths=2;
+  m.lossAt=null;
+  const from={objCellId:0x32120001,x:10+distance,y:10,z:1};
+  m.portals={[oldEntrance]:{at:12000,from,cell:0x32120121}};
+  m.visits[0x32120121]=12501;
+  const portal={wcid:902,flags:0x40000,itemType:65536,distance};
+  return {portal,m};
+}
+
+test("return to a known portal after respawn survives XP and restart, once per life",()=>{
+  const {portal,m}=afterDeath();
+  const f=scene({19:portal},[],m);
+  f.step(800000);
+  assert.equal(f.c.goal?.key,oldEntrance);
+  assert.equal(f.c.goal?.guid,19);
+  assert.ok(f.c.bot.router.route.at(-1).portal);
+  assert.equal(m.portals[oldEntrance].at,12000);
+  f.c.arrived(0x32120121);
+  assert.equal(m.portals[oldEntrance].life,2);
+  const resumed=scene({83:portal},[],structuredClone(m));
+  resumed.step(1000000);
+  assert.notEqual(resumed.c.goal?.kind,"portal");
+  // The host increments the death counter before invoking the death handler.
+  resumed.memory.metrics.deaths++;
+  resumed.h.snap.pose={...resumed.h.snap.pose,objCellId:0x32120129};
+  resumed.c.died();
+  resumed.c.arrived(0x32120001);
+  resumed.h.snap.pose={...resumed.h.snap.pose,objCellId:0x32120001};
+  resumed.step(1000600);
+  assert.equal(resumed.c.goal?.key,oldEntrance);
+  assert.equal(resumed.c.goal?.guid,83);
+  assert.equal(resumed.memory.portals[oldEntrance].life,2);
+  assert.equal(resumed.calls.length,0);
+});
+
+test("a remembered portal location is approached without using or guessing an object",()=>{
+  const {portal,m}=afterDeath(12);
+  const rows={}, f=scene(rows,[],m);
+  f.step(800000);
+  assert.equal(f.c.goal?.kind,"revisit");
+  assert.equal(f.c.goal?.guid,undefined);
+  const last=f.c.bot.router.route.at(-1);
+  assert.ok(!last.portal && last.arriveM>=5);
+  rows[42]=portal;
+  f.step(800500);
+  f.step(801000);
+  assert.equal(f.c.goal?.guid,42);
+  assert.equal(f.c.goal?.kind,"portal");
+  rows[42].flags=0x200;
+  f.step(801500);
+  assert.equal(f.c.goal,undefined);
+  assert.equal(m.portals[oldEntrance].at,12000);
+  assert.ok(m.cooldown[oldEntrance]>801500);
+  assert.deepEqual(f.calls,[]);
+});
+
+test("a missing return portal times out as a lead without inventing a crossing",()=>{
+  const {m}=afterDeath(12);
+  const f=scene({},[],m);
+  f.step(800000);
+  f.h.snap.pose.x+=7;
+  f.step(800500);
+  assert.ok(m.cooldown["revisit:"+oldEntrance]>800500);
+  assert.ok(!m.places[oldEntrance]);
+  assert.ok(!f.calls.length);
+  assert.equal(m.portals[oldEntrance].at,12000);
+});
+
+test("return portal eligibility respects danger, health, cooldowns and arrival history",()=>{
+  for (const reason of ["no-death","already-there","unsafe-landing","unsafe-source","cooling","global","hurt","tired","attacked","other-site"]) {
+    const {portal,m}=afterDeath();
+    m.danger={};
+    if (reason==="no-death") delete m.recentDeaths;
+    if (reason==="already-there") m.visits[0x32120121]=21000;
+    if (reason==="unsafe-landing") m.danger[0x32120121]=810000;
+    if (reason==="unsafe-source") m.danger["400,144"]=810000;
+    if (reason==="cooling") m.cooldown[oldEntrance]=810000;
+    if (reason==="global") m.cooldown.portal=810000;
+    if (reason==="other-site") portal.distance=11;
+    const f=scene({9:portal},[],m);
+    if (reason==="attacked") f.combat.attacker=8;
+    if (reason==="hurt") f.c.stats.vitals[1].current=90;
+    if (reason==="tired") f.c.stats.vitals[3].current=70;
+    f.step(800000);
+    assert.ok(!f.c.goal?.returnPortal,reason);
+    assert.notEqual(f.c.goal?.kind,"portal",reason);
+    assert.deepEqual(f.calls,[],reason);
+  }
+});
+
+test("a return portal takes precedence over another pull while allowing close defence",()=>{
+  const {portal,m}=afterDeath();
+  const f=scene({1:portal,2:{flags:20,itemType:16,wcid:134,level:26,distance:3,name:"2"}},[],m);
+  f.tick(800000);
+  assert.equal(f.combat.allowTarget(2,3),false);
+  f.step(800500);
+  assert.equal(f.c.goal?.kind,"portal");
+  f.combat.attacker=2;
+  assert.equal(f.combat.allowTarget(2,3),true);
+});
+
+test("respawn in a fully explored interior can lead back through a live portal",async t=>{
+  const here=0x32120101, there=here+1, landing=here+8;
+  const key="portal:677:"+there;
+  const m=freshMemory(41);
+  m.metrics.deaths=1;
+  m.recentDeaths=[41000];
+  m.visits={[here]:12000,[there]:19000,[landing]:22000};
+  m.portals={[key]:{from:{objCellId:there,x:20,y:10,z:1},at:20000,cell:landing,life:0}};
+  const rows={}, f=scene(rows,[],m);
+  f.h.snap.pose.objCellId=here;
+  f.h.TryGetObjectPosition=()=>({...m.portals[key].from});
+  const previous=globalThis.__hbSceneWasm;
+  t.after(()=>{
+    if (previous===undefined) delete globalThis.__hbSceneWasm;
+    else globalThis.__hbSceneWasm=previous;
+  });
+  globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+    {cellId:here,cellOriginX:9610,cellOriginY:3466,cellOriginZ:1,takePortalCellIds:()=>[there]},
+    {cellId:there,cellOriginX:9620,cellOriginY:3466,cellOriginZ:1,takePortalCellIds:()=>[here]}
+  ]};
+  f.step(45000);
+  await new Promise(resolve=>setImmediate(resolve));
+  f.step(45500);
+  assert.equal(f.c.goal?.returnPortal,key);
+  assert.equal(f.c.bot.router.route.at(-1).lb,there);
+  assert.ok(!f.c.bot.router.route.at(-1).portal);
+  rows[501]={wcid:677,flags:0x40000,itemType:65536};
+  f.step(46000);
+  f.step(46500);
+  assert.equal(f.c.goal?.guid,501);
+  assert.ok(f.c.bot.router.route.at(-1).portal);
+  assert.equal(m.portals[key].life,0);
+  f.c.arrived(landing);
+  f.h.snap.pose.objCellId=landing;
+  f.step(47000);
+  assert.equal(m.portals[key].life,1);
+  assert.notEqual(f.c.goal?.key,key);
+  assert.deepEqual(f.calls,[]);
+});
+
+// Completely synthetic client placements. None of the identifiers or
+// directions have a meaning to the player.
+const lower=0x32120113, upper=lower+10;
+function panel(x,y,w,d,z,end=z) {
+  const a=[x,y,z],b=[x+w,y,end],c=[x+w,y+d,end],e=[x,y+d,z];
+  return [...a,...b,...c,...a,...c,...e];
+}
+function turn() {
+  return [...Array.from({length:4},(_,i)=>panel(-3+.75*i,0,.75,2,.3*(i+1))),
+    panel(0,0,2,2,1.5),...Array.from({length:5},(_,i)=>panel(0,2+.6*i,2,.6,1.8+.3*i))];
+}
+function stairScene(parts,{angle=0,reverse=true,empty=false,broken=false}={}) {
+  const freed=[],fetches=[];
+  const row=(id,other,z)=>({
+    cellId:id,cellOriginX:9610,cellOriginY:3466,cellOriginZ:z,
+    takePortalCellIds:()=>[other],
+    takePortalDoorways:()=>id===upper && !reverse ? [] :
+      [other,9610,3466,3,0,0,id===upper?-1:1,0,3],
+    takeMesh:()=>empty && id===upper ? null : {
+      bbox:[-6,-6,0,6,6,5],positions:panel(-6,-6,12,12,0),
+      normals:Array(6).fill([0,0,1]).flat(),free:()=>freed.push("floor")},
+    takeStaticObjects:()=>id===upper?[]:[{
+      did:987654,x:9610,y:3466,z:0,qw:Math.cos(angle/2),qx:0,qy:0,qz:Math.sin(angle/2),
+      aabbLocal:[-3,-1,0,3,5,3],free:()=>freed.push("object")
+    }],free:()=>freed.push("room")
+  });
+  const wasm={fetchEnvCellsInLandblock:async()=>[row(lower,upper,0),row(upper,lower,3)],
+    fetch_model_mesh:async id=>{
+      fetches.push(id);
+      return {get positions(){if (broken) throw Error("unavailable"); return parts.flat();},
+        free:()=>freed.push("model")};
+    }};
+  return {wasm,freed,fetches};
+}
+const upPose={objCellId:upper,x:11,y:16,z:3},downPose={objCellId:lower,x:6,y:11,z:0};
+
+test("unknown turning stairs route up and down through the platform and confirm the landing",async()=>{
+  const {wasm,freed,fetches}=stairScene(turn());
+  const graph=await playerGraph(lower,wasm);
+  const up=route(graph,downPose,{...upPose,kind:"talk"}).filter(l=>l.stair);
+  const down=route(graph,upPose,{...downPose,kind:"portal"}).filter(l=>l.stair);
+  assert.deepEqual(up,down.slice().reverse());
+  assert.ok(up.some(l=>l.x===11 && l.y===11 && l.z===1.5));
+  assert.deepEqual([up[0].lb,up.at(-1).lb],[lower,upper]);
+  assert.equal(graph.get(lower).floorZMax,0);
+  assert.deepEqual(fetches,[987654]);
+  assert.deepEqual(freed.sort(),["floor","floor","model","object","room","room"]);
+  const pose={...downPose},router=new RynthRouter({TryGetPlayerPose:()=>pose,MoveToPosition:()=>true,
+    GetPursuitStatus:()=>({now:2}),StopCompletely:()=>{}},{log:()=>{}});
+  router.follow(up);
+  for (const [index,leg] of up.entries()) {
+    Object.assign(pose,{x:leg.x,y:leg.y,z:leg.z+3,objCellId:leg.lb});
+    router.tick();
+    assert.equal(router.leg,index);
+    pose.z=leg.z;
+    if (leg.landing) {
+      pose.objCellId=leg.lb===upper?lower:upper;
+      router.tick();
+      assert.equal(router.leg,index);
+      pose.objCellId=leg.lb;
+    }
+    router.tick();
+    assert.equal(router.leg,index+1);
+  }
+  assert.equal(router.state,"DONE");
+});
+
+test("a rotated ramp uses client orientation and retains the real destination",async()=>{
+  const angle=.713,{wasm}=stairScene([panel(-3,-1,6,2,0,3)],{angle});
+  const graph=await playerGraph(upper,wasm);
+  const legs=route(graph,downPose,{...upPose,kind:"portal"});
+  const last=legs.filter(l=>l.stair).at(-1);
+  assert.ok(Math.abs(last.x-10-4*Math.cos(angle))<.001);
+  assert.ok(Math.abs(last.y-10-4*Math.sin(angle))<.001);
+  assert.equal(legs.at(-1).lb,upper);
+  assert.equal(legs.at(-1).stair,undefined);
+});
+
+test("a stair ending at an open wall aligns on the adjoining floor and honours a live lock",async()=>{
+  const {wasm}=stairScene(turn(),{empty:true}),adjacent=upper+5;
+  const rows=await wasm.fetchEnvCellsInLandblock();
+  const top=rows[1],seam=top.takePortalDoorways();
+  top.takePortalCellIds=()=>[lower,adjacent];
+  top.takePortalDoorways=()=>[...seam,adjacent,9610,3471,5,0,1,0,4,3];
+  rows.push({...rows[0],cellId:adjacent,cellOriginY:3476,cellOriginZ:3,
+    takeStaticObjects:()=>[],takePortalDoorways:()=>[upper,9610,3471,5,0,-1,0,4,3]});
+  wasm.fetchEnvCellsInLandblock=async()=>rows;
+  const graph=await playerGraph(upper,wasm);
+  const pose={...upPose,objCellId:adjacent,y:18};
+  const legs=route(graph,pose,downPose);
+  assert.ok(legs[0].landing && legs[0].lb===adjacent);
+  assert.equal(legs[0].x,11);
+  assert.equal(legs[0].y,16);
+  assert.ok(!legs.some(l=>l.doorway));
+  const locked=doorGraph(graph,[{guid:123,wx:9610,wy:3471,z:3,mode:"blocked"}]);
+  assert.equal(route(locked,pose,downPose),null);
+  assert.equal(route(locked,downPose,upPose),null);
+  assert.ok(route(graph,downPose,pose).at(-2).landing);
+});
+
+test("replanning on a landing follows the remaining treads in either direction",async()=>{
+  const {wasm}=stairScene(turn()),graph=await playerGraph(lower,wasm);
+  for (const objCellId of [lower,upper]) {
+    const mid={objCellId,x:11,y:11,z:1.5};
+    const up=route(graph,mid,upPose),down=route(graph,mid,downPose);
+    assert.ok(up[0].stair && up.every(l=>l.z>=mid.z));
+    assert.ok(down[0].stair && down.every(l=>l.z<=mid.z));
+    assert.ok(up.some(l=>l.landing && l.lb===upper));
+    assert.ok(down.some(l=>l.landing && l.lb===lower));
+  }
+});
+
+test("drops stay blocked without a continuous, supported, body-wide flight",async()=>{
+  for (const [parts,opts] of [
+    [turn().filter((_,i)=>i!==2)], [turn(),{reverse:false}], [turn(),{empty:true}],
+    [turn(),{broken:true}], [[panel(-3,-1,6,.55,0,3)]], [[panel(-1,-1,2,2,0,3)]],
+    [[panel(-3,-1,6,2,0),panel(-3,-1,6,2,3)]], [[]]
+  ]) {
+    const {wasm,freed}=stairScene(parts,opts);
+    const graph=await playerGraph(upper,wasm);
+    assert.equal(route(graph,upPose,downPose),null);
+    assert.equal(route(graph,downPose,upPose),null);
+    assert.equal(freed.filter(k=>k==="room").length,2);
+    if (opts?.broken) assert.ok(freed.includes("model"));
+  }
+});
+
+test("scouting continues after entering the lower cell mid-flight and never sidesteps off a stair",async t=>{
+  const f=scene({}), {wasm}=stairScene(turn()), previous=globalThis.__hbSceneWasm;
+  t.after(()=>{if(previous===undefined) delete globalThis.__hbSceneWasm; else globalThis.__hbSceneWasm=previous;});
+  globalThis.__hbSceneWasm=wasm;
+  f.h.snap.pose={...upPose};
+  f.memory.cooldown["leave:"+upper]=30000;
+  f.step(0);
+  await new Promise(resolve=>setImmediate(resolve));
+  f.step(500);
+  const router=f.c.bot.router;
+  assert.equal(f.c.goal?.objCellId,lower);
+  assert.equal(router.route[0].stair,true);
+  router.leg=1;
+  Object.assign(f.h.snap.pose,{objCellId:lower,z:2});
+  f.step(1000);
+  assert.equal(router.state,"WALK");
+  f.step(6000);
+  assert.equal(f.events.filter(e=>e.type==="detour").length,0);
+  assert.equal(f.events.find(e=>e.type==="outcome")?.outcome,"blocked");
+});
+
+test("a new path restores ordinary interest only after instant planning failures",async t=>{
+  const previous=globalThis.__hbSceneWasm;
+  t.after(()=>{if(previous===undefined) delete globalThis.__hbSceneWasm; else globalThis.__hbSceneWasm=previous;});
+  for (const mode of ["connected","actual attempt","cooldown","unreachable"]) {
+    const m=freshMemory(29),key="portal:448:"+lower;
+    const history={at:30000,failures:20,streak:20,cost:mode==="actual attempt"?1000:0,outcome:"blocked"};
+    m.places[key]={...history};
+    if (mode==="cooldown") m.cooldown[key]=250000;
+    const rows={},f=scene(rows,[],m);
+    f.h.snap.pose={...upPose};
+    f.h.TryGetObjectPosition=()=>({...downPose});
+    globalThis.__hbSceneWasm=stairScene(mode==="unreachable"?[]:turn()).wasm;
+    f.step(0);
+    await new Promise(resolve=>setImmediate(resolve));
+    rows[123]={flags:0x40000,itemType:65536,wcid:448};
+    f.step(200000);
+    assert.equal(f.c.goal?.key===key,mode==="connected",mode);
+    if (mode==="connected") {
+      assert.ok(f.c.bot.router.route.some(leg=>leg.stair));
+      assert.ok(f.c.bot.router.route.at(-1).portal);
+    }
+    assert.deepEqual(m.places[key],history);
+  }
+});
+
+function errand(inventory=[]) {
+  const rows={1:guideNpc()},f=scene(rows,inventory);
+  f.step(0);
+  f.reply("Quartz Diver tells you, The cavern held a collection of Ember Pearls.");
+  f.step(1100);
+  f.reply("Quartz Diver tells you, Find the Frost Drake and kill it. Bring back one of those pearls!");
+  f.step(4300);
+  return {...f,rows};
+}
+const pearl=()=>({...questItem(),itemType:128,name:"Ember Pearl",bonded:1,attuned:1});
+const instructions="The guild needs these pearls. Return this pearl to the Quartz Diver so that she can light the beacons.";
+const assessed=(LongDesc=instructions)=>({guid:201,identifySuccess:true,properties:{strings:{LongDesc}}});
+
+test("a plural request precedes loot, survives a return walk and requires a confirmed handover",()=>{
+  const f=errand(),{rows,c,h,events,inventory,calls,step,reply}=f;
+  const talk=events.find(e=>e.type==="confirmed" && e.kind==="talk");
+  assert.equal(talk.requests,0);
+  assert.equal(talk.requested,true);
+  assert.ok(c.interactions.seeking());
+  rows[45]={name:"Frost Drake",wcid:919,flags:20,itemType:16,distance:6,level:26};
+  rows[46]={name:"Ice Drake",wcid:920,flags:20,itemType:16,distance:5,level:26};
+  rows[201]=pearl();
+  assert.ok(c.interactions.wantsHunt(45));
+  assert.ok(!c.interactions.wantsHunt(46));
+  assert.ok(c.interactions.wantsLoot(201));
+  delete rows[45]; delete rows[46]; delete rows[201]; delete rows[1];
+  inventory.push(pearl());
+  h.TryGetObjectAppraisal=guid=>guid===201?assessed():null;
+  h.snap.pose.x+=25;
+  step(4900);
+  assert.equal(c.goal.kind,"contact");
+  h.snap.pose.x-=25;
+  rows[1]=guideNpc();
+  step(5500); step(6100);
+  assert.deepEqual(calls.at(-1),["give",1,201,1]);
+  assert.ok(!c.interactions.wantsLoot(201));
+  reply("Quartz Diver tells you, Thank you!");
+  step(6700);
+  assert.equal(f.memory.pending.kind,"give");
+  inventory.splice(0,1,{...questItem(),guid:301,wcid:900,name:"Pebble"});
+  step(7300);
+  assert.equal(events.filter(e=>e.type==="confirmed" && e.kind==="give").length,1);
+  assert.doesNotMatch(JSON.stringify({events,memory:f.memory}),/Diver|Pearl|Drake|guild|beacon/);
+});
+
+test("an unfinished request survives restart but needs a fresh reply and a complete appraisal",()=>{
+  const memory=structuredClone(errand().memory);
+  assert.ok(Object.values(memory.enquiries).some(e=>e.pending));
+  assert.doesNotMatch(JSON.stringify(memory),/Diver|Pearl|Drake/);
+  const f=scene({1:guideNpc()},[pearl()],memory);
+  f.h.TryGetObjectAppraisal=()=>assessed("");
+  f.step(5100);
+  assert.deepEqual(f.calls,[["use",1]]);
+  assert.deepEqual(f.ids,[]);
+  f.reply("Quartz Diver tells you, I lost several Ember Pearls. Bring back one of those pearls.");
+  f.step(8500); f.step(9500);
+  assert.deepEqual(f.ids,[201]);
+  assert.ok(!f.calls.some(a=>a[0]==="give"));
+  f.h.TryGetObjectAppraisal=()=>assessed();
+  f.step(10500);
+  assert.deepEqual(f.calls.at(-1),["give",1,201,1]);
+});
+
+test("a bound delivery needs matching live appraisal, recipient, item and safe conditions",()=>{
+  for (const mode of ["wrong npc","longer name","denied","two recipients","stale","failed","other item",
+    "inscribed","retained","worn","magic","duplicate","price","player","pet","attacked","sticky","no appraisal"]) {
+    const item=pearl(),f=errand([item]),answer=assessed();
+    if (mode==="wrong npc") answer.properties.strings.LongDesc="Give this pearl to the Moon Captain.";
+    if (mode==="longer name") answer.properties.strings.LongDesc="Return this pearl to the Quartz Diver Captain.";
+    if (mode==="denied") answer.properties.strings.LongDesc="Do not return this pearl to the Quartz Diver.";
+    if (mode==="two recipients") answer.properties.strings.LongDesc+=" Bring this pearl to the Captain.";
+    if (mode==="stale") answer.guid=222;
+    if (mode==="failed") answer.identifySuccess=false;
+    if (mode==="other item") answer.properties.strings.LongDesc="Return this key to the Quartz Diver.";
+    if (mode==="inscribed") answer.properties.strings.Inscription="personal";
+    if (mode==="retained") answer.properties.bools={Retained:true};
+    if (mode==="worn") item.equipMask=1;
+    if (mode==="magic") answer.spellBook=[123];
+    if (mode==="duplicate") f.inventory.push({...item,guid:210});
+    if (mode==="price") item.value=30;
+    if (mode==="player") f.rows[1].player=true;
+    if (mode==="pet") f.rows[1].pet=50;
+    if (mode==="attacked") f.combat.attacker=2;
+    if (mode==="sticky") item.attuned=2;
+    if (mode!=="no appraisal") f.h.TryGetObjectAppraisal=()=>answer;
+    f.step(4900);
+    assert.ok(!f.calls.some(a=>a[0]==="give"),mode);
+  }
+});
+
+test("an inventory reserve suppresses only searches for which no item could be accepted",()=>{
+  const loot={enabled:true,state:"SCAN"};
+  const f=scene({1:guideNpc()},[],freshMemory(484),loot);
+  let free=8;
+  f.h.TryGetPackRoom=()=>({freeItemSlots:free});
+  f.step(0);
+  const entry={};
+  for (let i=0;i<4;i++) assert.equal(loot.allowSearch(15,entry),false);
+  assert.equal(f.events.filter(e=>e.type==="search-reserve").length,1);
+  f.reply("Quartz Diver tells you, Retrieve the Cloud Shard. Bring it back to me.");
+  f.step(3500);
+  assert.ok(f.c.interactions.lootTask());
+  assert.ok(loot.allowSearch(15,entry));
+  const freshLoot={enabled:true,state:"SCAN"};
+  const resumed=scene({},[],structuredClone(f.memory),freshLoot);
+  resumed.h.TryGetPackRoom=()=>({freeItemSlots:free});
+  resumed.step(4300);
+  const j=resumed.c.interactions.model.active()[0];
+  assert.ok(j);
+  assert.equal(freshLoot.allowSearch(16,entry),false);
+  free=9;
+  resumed.tick(5200);
+  assert.ok(freshLoot.allowSearch(16,entry));
+  free=8;
+  resumed.tick(6000);
+  resumed.c.interactions.model.bind(j.id,564);
+  assert.ok(freshLoot.allowSearch(16,entry));
+});
+
+test("at the reserve an unbound memory never holds a new fight while a live hunt still does",()=>{
+  for (const objective of [false,true]) {
+    const f=errand(), job=f.c.interactions.model.active()[0];
+    if (objective) f.c.interactions.model.bind(job.id,315,true);
+    const rows={5:{name:"Frost Drake",flags:20,itemType:16,wcid:315,level:26,distance:5}};
+    const loot={enabled:true,state:"SCAN",corpseWorkPending:()=>false};
+    const g=scene(rows,[],structuredClone(f.memory),loot);
+    g.h.TryGetPackRoom=()=>({freeItemSlots:8});
+    g.step(5000);
+    g.combat.lastKillGuid=5;
+    g.combat.kills=1;
+    rows[6]={...rows[5],name:"Glass Drake",wcid:316};
+    delete rows[5];
+    g.tick(5500);
+    assert.equal(g.combat.allowTarget(6,5),!objective);
+    loot.state="CONFIRM";
+    assert.equal(g.combat.allowTarget(6,5),false);
+  }
+});
+
+test("a confirmed peace change releases the action wait while busy and unconfirmed changes stay gated",()=>{
+  for (const scenario of ["confirmed","busy","late"]) {
+    const f=scene({});
+    let mode=2, busy=false, requests=0;
+    f.h.GetCurrentCombatMode=()=>mode;
+    f.h.GetBusyState=()=>busy;
+    f.h.ChangeCombatMode=m=>{assert.equal(m,1);requests++;};
+    f.step(1000);
+    assert.equal(f.c.goal,undefined);
+    if (scenario!=="late") mode=1;
+    busy=scenario==="busy";
+    f.step(1500);
+    assert.equal(!!f.c.goal,scenario==="confirmed");
+    assert.equal(requests,1);
+    mode=1; busy=false;
+    f.step(3000);
+    assert.equal(f.c.goal.kind,"scout");
+  }
+});
+
+test("only relevant quests and pending corpse work extend the quiet period after a kill",()=>{
+  for (const mode of ["unrelated","objective","processing","pickup"]) {
+    const f=errand(), job=f.c.interactions.model.active()[0];
+    assert.ok(job);
+    if (mode==="objective") f.c.interactions.model.bind(job.id,315,true);
+    const rows={5:{name:"Frost Drake",flags:20,itemType:16,wcid:315,level:26,distance:5}};
+    const loot={enabled:true,state:"SCAN",corpseWorkPending:()=>mode==="processing"};
+    const g=scene(rows,[],structuredClone(f.memory),loot);
+    g.step(5000);
+    assert.equal(g.c.goal?.kind,"hunt");
+    g.combat.lastKillGuid=5;
+    g.combat.kills=1;
+    rows[6]={...rows[5],name:"Other Drake",wcid:316};
+    delete rows[5];
+    g.step(5500);
+    assert.equal(g.combat.allowTarget(6,5),false);
+    if (mode==="pickup") loot.state="CONFIRM";
+    g.step(7500);
+    assert.equal(g.combat.allowTarget(6,5),mode==="unrelated",mode);
+    g.step(10000);
+    assert.equal(g.combat.allowTarget(6,5),mode!=="pickup",mode);
+  }
+});
+
+test("only an empty optional search from the latest kill can release the pickup animation wait",()=>{
+  for (const mode of ["empty","failed","picked","quest","another","unknown"]) {
+    const f=errand(), job=f.c.interactions.model.active()[0];
+    if (mode==="quest") f.c.interactions.model.bind(job.id,315,true);
+    const rows={5:{name:"Frost Drake",flags:20,itemType:16,wcid:315,level:26,distance:5}};
+    const loot={enabled:true,state:"SCAN",corpseWorkPending:()=>true};
+    const g=scene(rows,[],structuredClone(f.memory),loot);
+    g.step(5000);
+    g.combat.lastKillGuid=5;
+    g.combat.kills=1;
+    rows[6]={...rows[5],name:"Other Drake",wcid:316};
+    delete rows[5];
+    g.step(5500);
+    assert.equal(g.combat.allowTarget(6,5),false);
+    const entry={};
+    rows[7]={name:"Corpse of Frost Drake",distance:5};
+    assert.ok(loot.allowSearch(7,entry));
+    if (mode==="another") g.c.interactions.model.kill(null,false);
+    loot.onSearchComplete(entry,mode==="picked",
+      mode==="unknown"?undefined:mode==="failed" || mode==="picked");
+    assert.equal(g.combat.allowTarget(6,5),mode==="empty",mode);
+    if (mode==="failed") assert.equal(g.memory.discovery.searches,undefined);
+    if (mode==="picked") assert.equal(g.memory.discovery.searches[315].dry,0);
+  }
+});
+
+test("the combat scan can prefer an explicit objective and stops once its item is carried",()=>{
+  const {h,combat,rows,step,inventory,c}=errand();
+  rows[5]={name:"Frost Drake",flags:20,itemType:16,wcid:315,level:26,distance:9};
+  rows[6]={name:"Ash Drake",flags:20,itemType:16,wcid:316,level:26,distance:6};
+  Object.assign(h,{TryGetPlayerPose:()=>h.snap.pose,ObjectIsAttackable:id=>id!==1});
+  const loop=new RynthCombatLoop(h,{log:()=>{}});
+  loop.allowTarget=combat.allowTarget;
+  loop.preferredTargetFn=combat.preferredTargetFn;
+  step(5000);
+  assert.equal(loop._scanTargets()[0]?.guid,5);
+  combat.attacker=6;
+  assert.equal(loop._scanTargets()[0]?.guid,6);
+  combat.attacker=0;
+  inventory.push(pearl());
+  step(5600);
+  assert.equal(loop._scanTargets()[0]?.guid,6);
+  c.detach();
+  assert.equal(combat.preferredTargetFn,undefined);
+});
+
+test("a named hunt cannot bypass danger checks or divert to an unrelated noun",()=>{
+  const f=errand();
+  f.rows[5]={name:"Frost Drake",flags:20,itemType:16,wcid:315,level:80,distance:6};
+  f.rows[24]={name:"Forest Pearl",wcid:711,flags:2,itemType:128,distance:1};
+  f.step(5000);
+  assert.equal(f.combat.allowTarget(5,6),false);
+  assert.notEqual(f.c.goal?.guid,5);
+  assert.ok(!f.c.interactions.wantsLoot(24));
+  assert.ok(!f.calls.some(x=>x[0]==="take"));
+});
+
+test("quest requests can lead to a loose task item without taking owned or unrelated objects",()=>{
+  const f=errand();
+  for (const [guid,name] of [[41,"Other Pearl"],[42,"Ember Pearl"],[43,"Ember Pearl"]])
+    f.rows[guid]={name,flags:2,itemType:128,wcid:1000+guid,distance:1};
+  f.h.TryGetObjectInstanceIdProperty=(guid,id)=>guid===42 && id===2?31:undefined;
+  f.step(5000);
+  assert.deepEqual(f.calls.at(-1),["take",43]);
+});
+
+test("an indirect request cannot authorize another quantity, recipient or negative instruction",()=>{
+  for (const line of ["Bring back one of those stones!","Bring back one of those pearls to the captain!",
+    "I also saw Frost Pearls. Bring back one of those pearls!","Bring me the Ember Pearls.",
+    "Do not bring back one of those pearls.","Bring me two of those pearls.","Bring a gift instead."]) {
+    const f=scene({1:guideNpc()},[pearl()]);
+    f.h.TryGetObjectAppraisal=()=>assessed();
+    f.step(0);
+    f.reply("Quartz Diver tells you, I saw Ember Pearls. "+line);
+    f.step(3500);
+    assert.equal(f.calls.length,1,line);
+    assert.equal(f.c.interactions.wantsLoot(201),undefined,line);
+  }
+});
+
+function gateFixture() {
+  const rows={5:{wcid:411,flags:0x40000,itemType:65536,distance:1}};
+  const f=scene(rows),{h,c:{bot},memory}=f;
+  f.c.detach();
+  bot.kernel.status={looted:0};
+  let event,activate;
+  Object.assign(h,{onTick:fn=>activate=fn,onEvent:fn=>event=fn,GetPlayerId:()=>91,
+    TryGetPlayerStats:()=>({...f.c.stats,totalXp:0,unspentXp:0})});
+  memory.elapsed=200000;
+  const c=installController(bot,{memory});
+  activate();
+  const step=time=>{memory.elapsed=time;c.observe();bot.kernel.aux.slots[0].tick();};
+  step(200000);
+  assert.equal(c.goal.kind,"portal");
+  const key=c.goal.key;
+  return {...f,step,rows,event,c,key};
+}
+
+test("an inventory failure must identify the pending item, and dry retries back off across a slot",()=>{
+  const {event,memory,c}=gateFixture();
+  const equip=guid=>memory.pending={kind:"equip",key:"equip:"+guid,wcid:77,guid,mask:512,sent:c.now};
+  equip(42);
+  event({kind:K.INVENTORY_ACTION_FAILED,u32:98,u32b:11});
+  c.observe();
+  assert.equal(memory.pending.guid,42);
+  event({kind:K.INVENTORY_ACTION_FAILED,u32:42,u32b:11});
+  c.observe();
+  assert.equal(memory.pending,null);
+  assert.equal(memory.cooldown["wear:512"],c.now+30000);
+  assert.equal(memory.cooldown["equip:42"],c.now+120000);
+  assert.equal(c.sample().events.find(e=>e.type==="unconfirmed").errorCode,11);
+  memory.elapsed+=31000;
+  equip(99);
+  memory.elapsed+=4000;
+  c.observe();
+  assert.equal(memory.pending,null);
+  assert.equal(memory.cooldown["wear:512"],c.now+60000);
+  assert.equal(memory.places["wear:512"].streak,2);
+  equip(100).interrupted=true;
+  event({kind:K.INVENTORY_ACTION_FAILED,u32:100,u32b:2});
+  assert.ok(!memory.pending.refused);
+  c.observe();
+  assert.equal(memory.places["wear:512"].streak,2);
+  memory.elapsed+=121000;
+  equip(99);
+  event({kind:K.INVENTORY_ACTION_FAILED,u32:99,u32b:0});
+  c.observe();
+  assert.equal(memory.cooldown["wear:512"],c.now+120000);
+  assert.equal(memory.cooldown["equip:99"],c.now+480000);
+});
+
+test("a portal-specific system error on contact stops movement before a click and leaves other gates usable",()=>{
+  const {c,calls,event,memory,key,rows,step}=gateFixture();
+  event({kind:K.CHAT_RECEIVED,u32:3,u32b:7,text:"You must complete a quest to interact with that portal."});
+  event({kind:K.CHAT_RECEIVED,u32:0x474,u32b:3});
+  event({kind:K.CHAT_RECEIVED,u32:0x4a1,u32b:7});
+  assert.equal(c.goal.key,key);
+  event({kind:K.CHAT_RECEIVED,u32:0x474,u32b:7,text:"arbitrary localized response"});
+  assert.equal(c.goal,undefined);
+  assert.equal(memory.places[key].outcome,"quest-required");
+  assert.equal(memory.portals[key],undefined);
+  assert.ok(!calls.length);
+  const events=c.sample().events;
+  assert.equal(events.find(e=>e.type==="outcome")?.errorCode,0x474);
+  assert.doesNotMatch(JSON.stringify({events,memory}),/localized/);
+  rows[9]={...rows[5],wcid:445};
+  step(205000);
+  assert.equal(c.goal.guid,9);
+});
+
+test("portal denials resolve an outstanding use without a timeout, duplicate result or false arrival",()=>{
+  for (const [kind,code,reason] of [[K.CHAT_RECEIVED,0x474,"quest-required"],
+    [K.USE_FAILED,0x446,"quest-expired"],[K.CHAT_RECEIVED,0x4ab,"level-low"]]) {
+    const {step,event,memory,key,c,calls}=gateFixture();
+    step(200500); step(203500);
+    assert.deepEqual(calls,[["use",5]]);
+    assert.equal(memory.pending.kind,"portal");
+    event({kind,u32:code,u32b:0});
+    event({kind,u32:code,u32b:7});
+    assert.equal(memory.pending,null);
+    assert.equal(memory.places[key].outcome,reason);
+    assert.equal(memory.portals[key],undefined);
+    assert.ok(memory.cooldown.portal<=memory.elapsed+10000);
+    const events=c.sample().events;
+    assert.equal(events.filter(e=>e.type==="refused" && e.errorCode===code).length,1);
+    assert.equal(events.filter(e=>e.type==="outcome").length,1);
+    assert.ok(!events.some(e=>e.type==="unconfirmed"));
+  }
+});
+
+test("a distant, mismatched or stale portal error cannot cancel another action",()=>{
+  for (const mode of ["distant","changed","elsewhere","unrelated","interrupted"]) {
+    const {event,c,key,rows,memory}=gateFixture();
+    if (mode==="distant") rows[5].distance=12;
+    if (mode==="changed") rows[5].wcid++;
+    if (mode==="elsewhere") c.bot.router.route[0].portal=false;
+    if (mode==="unrelated") memory.pending={kind:"door",key:"door:2",guid:2};
+    if (mode==="interrupted") memory.pending={kind:"portal",key,guid:5,interrupted:true};
+    event({kind:K.USE_FAILED,u32:0x474});
+    assert.equal(c.goal.key,key);
+    assert.equal(memory.pending?.refused,undefined);
+    assert.equal(memory.places[key],undefined);
+  }
+});
+
+test("a quest denial survives restart and only a later confirmed handover lifts its delay",()=>{
+  for (const [outcome,at,eligible] of [["success",50000,true],["unconfirmed",50000,false],["success",23000,false]]) {
+    const m=freshMemory(12),key="portal:902:400,144";
+    m.progress=50000;
+    m.places[key]={at:25000,outcome:"quest-required",failures:1,streak:1};
+    m.cooldown[key]=925000;
+    m.places["give:101:100:2"]={at,outcome};
+    const f=scene({1:{wcid:902,flags:0x40000,itemType:65536,distance:4}},[],m);
+    f.step(51000);
+    assert.equal(f.c.goal?.kind==="portal",eligible);
+    assert.equal(m.cooldown[key]>51000,!eligible);
+    assert.deepEqual(f.ids,[1]);
+  }
+});
+
+test("a nearby quest denial can be revisited once after a confirmed turn-in",()=>{
+  const {event,c,key,rows,inventory,step,h,calls}=gateFixture();
+  event({kind:K.CHAT_RECEIVED,u32:0x474,u32b:7});
+  h.TryGetObjectStringProperty=(id,n)=>id===5 && n===16?"Complete the Quartz Diver's task to enter.":undefined;
+  rows[1]=guideNpc();
+  inventory.push(questItem(),{...questItem(),guid:220,wcid:670,name:"Rock"});
+  step(201000);
+  assert.equal(c.goal.reason,"mentioned");
+  event({kind:K.CHAT_RECEIVED,u32:3,text:"Quartz Diver tells you, Please give me the Cloud Shard."});
+  step(204500);
+  assert.deepEqual(calls.at(-1),["give",1,201,1]);
+  event({kind:K.CHAT_RECEIVED,u32:3,text:"Quartz Diver tells you, Thanks!"});
+  inventory.shift();
+  step(205500);
+  assert.equal(c.goal?.key,key);
+  assert.ok(c.goal.recheck);
+  event({kind:K.CHAT_RECEIVED,u32:0x474,u32b:7});
+  step(210000);
+  assert.notEqual(c.goal?.key,key);
+});
+
+// Two rooms with a half-metre vestibule. Only the host knows whether
+// there is a physical door at the opening.
+async function passageScene(t) {
+  const here=0x32120141, frame=here+1, far=here+2;
+  const rows={25:{wcid:812,flags:0x1000,itemType:0}};
+  const f=scene(rows),{h,step,memory,c}=f;
+  const door={objCellId:frame,x:12,y:10,z:1};
+  h.snap.pose.objCellId=here;
+  h.TryGetObjectPosition=()=>({...door});
+  h.TryGetObjectState=()=>rows[25]?.state || 0;
+  h.TryGetObjectBoolProperty=(_,id)=>id===3 && !!rows[25]?.locked;
+  h.CanUseObject=()=>rows[25]?.usable!==false;
+  memory.visits[frame]=1;
+  const row=(id,x,edges)=>({cellId:id,cellOriginX:9600+x,cellOriginY:3466,cellOriginZ:1,
+    takePortalCellIds:()=>edges.map(([other])=>other),
+    takePortalDoorways:()=>edges.flatMap(([other,at,nx])=>[other,9600+at,3466,2.5,nx,0,0,3,1])});
+  const prev=globalThis.__hbSceneWasm;
+  t.after(()=>{if(prev===undefined) delete globalThis.__hbSceneWasm; else globalThis.__hbSceneWasm=prev;});
+  globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+    row(here,10,[[frame,12,1]]),row(frame,12.25,[[here,12,-1],[far,12.5,1]]),row(far,16,[[frame,12.5,-1]])]};
+  step(0);
+  await new Promise(resolve=>setImmediate(resolve));
+  step(500);
+  assert.equal(c.goal?.objCellId,far);
+  assert.ok(c.bot.router.route.some(l=>l.passage?.guid===25));
+  return {...f,router:c.bot.router,rows,door,here,frame,far};
+}
+
+test("an indoor door waits for contact, stops first, then resumes after a confirmed opening",async t=>{
+  const {router,h,step,calls,memory,rows,far,events}=await passageScene(t);
+  step(1000);
+  assert.equal(router.state,"WALK");
+  h.snap.pose.x=11.8;
+  step(1500);
+  assert.equal(router.state,"WALK");
+  step(2000);
+  assert.equal(router.state,"IDLE");
+  step(2500);
+  assert.deepEqual(calls,[]);
+  step(3000);
+  assert.deepEqual(calls,[["use",25]]);
+  assert.ok(memory.pending.range<.3);
+  assert.equal(memory.pending.source,"portal");
+  rows[25].state=4;
+  step(3500);
+  assert.equal(router.state,"WALK");
+  assert.ok(events.some(e=>e.type==="confirmed" && e.kind==="door"));
+  assert.ok(!events.some(e=>e.type==="outcome"));
+  Object.assign(h.snap.pose,{x:14,objCellId:far});
+  step(4000);
+  assert.equal(events.find(e=>e.type==="outcome")?.outcome,"success");
+  assert.ok(!events.some(e=>e.type==="error"));
+});
+
+test("a stopped door approach rechecks object identity, opening, position, permission and danger",async t=>{
+  for (const mode of ["gone","replaced","open","locked","moved","permission","attack","late"]) {
+    const {step,h,rows,calls,router,door,combat,events}=await passageScene(t);
+    h.snap.pose.x=11.85;
+    step(1000);step(1500);
+    assert.equal(router.state,"IDLE");
+    if (mode==="gone") delete rows[25];
+    if (mode==="replaced") rows[25].wcid++;
+    if (mode==="open") rows[25].state=4;
+    if (mode==="locked") rows[25].locked=true;
+    if (mode==="moved") door.y+=3;
+    if (mode==="permission") rows[25].usable=false;
+    if (mode==="attack") combat.attacker=5;
+    step(mode==="late"?5000:2500);
+    assert.deepEqual(calls,[],mode);
+    assert.ok(!events.some(e=>e.type==="error"),mode);
+  }
+});
+
+test("a missed door gets one retry without a lateral detour, then blocks only that crossing",async t=>{
+  const {step,h,calls,memory,router,events,rows,far,c}=await passageScene(t);
+  h.snap.pose.x=11.75;
+  step(1000);step(1500);step(2500);
+  step(4000);
+  assert.equal(memory.pending.examined,true);
+  step(6500);
+  assert.equal(memory.pending,null);
+  assert.equal(router.state,"WALK");
+  step(11000);
+  assert.equal(calls.length,1);
+  assert.ok(!events.some(e=>e.type==="detour"));
+  step(12500);step(13000);step(14000);
+  assert.equal(memory.pending.retry,true);
+  step(18000);step(19000);
+  assert.deepEqual(calls,[["use",25],["use",25]]);
+  assert.ok(memory.cooldown["door:25"]>100000);
+  assert.ok(!events.some(e=>e.kind==="leave" || e.type==="error"));
+  delete rows[25];
+  step(80000);
+  assert.equal(c.goal,undefined);
+  rows[25]={flags:0x1000,itemType:0,wcid:812,state:4};
+  step(81000);
+  assert.equal(c.goal?.objCellId,far);
+  assert.equal(calls.length,2);
+});
+
+test("a nearby scout waypoint cannot advance on pursuit completion outside the requested cell",()=>{
+  const here=0x32120141,there=here+1,pose={objCellId:here,x:6,y:10,z:1},moves=[];
+  const r=new RynthRouter({TryGetPlayerPose:()=>pose,MoveToPosition:(...a)=>!!moves.push(a),
+    GetPursuitStatus:()=>({now:2}),StopCompletely:()=>{}},{log:()=>{}});
+  r.follow([{lb:there,x:7,y:10,z:1,arriveM:1.65,enterCell:true}]);
+  r.tick();
+  assert.equal(r.state,"WALK");
+  assert.ok(moves[0][1]>7);
+  pose.objCellId=there;
+  r.tick();
+  assert.equal(r.state,"DONE");
+});
+
+test("a thin doorway keeps the far leg until crossing even when the door pivot falls behind",async t=>{
+  const {router,h,step,calls,door,far,frame}=await passageScene(t);
+  const legs=router.route.filter(l=>l.passage?.guid===25);
+  assert.equal(legs.length,4);
+  assert.deepEqual(legs.filter(l=>l.enterCell).map(l=>l.lb),[far]);
+  assert.equal(legs[1].lb,frame);
+  const moves=[];
+  const r=new RynthRouter({TryGetPlayerPose:()=>h.snap.pose,MoveToPosition:(...a)=>!!moves.push(a),
+    GetPursuitStatus:()=>({now:2}),StopCompletely:()=>{}},{log:()=>{}});
+  door.x=11.75;
+  h.snap.pose.x=11.9;
+  r.follow(legs);
+  for (let n=0;n<6;n++) r.tick();
+  assert.equal(r.leg,3);
+  assert.ok(moves.at(-1)[1]>legs[3].x);
+  router.leg=3;
+  step(1000);step(1500);step(2500);
+  assert.deepEqual(calls,[["use",25]]);
+  Object.assign(h.snap.pose,{x:12.75,objCellId:far});
+  r.tick();
+  assert.equal(r.state,"DONE");
+});
+
+test("a losing portal hint does not cancel and restart the same productive walk",()=>{
+  const {m}=afterDeath(14),key="revisit:"+oldEntrance;
+  m.places[key]={at:700000,streak:11,cost:12000,outcome:"blocked"};
+  m.sites={source:{objCellId:0x32120001,x:35,y:10,z:1,at:710000,kills:2,level:26}};
+  const f=scene({},[],m);
+  for (const ms of [800000,800500,801000,801500,802000]) f.step(ms);
+  assert.equal(f.c.goal.kind,"revisit");
+  assert.ok(!f.c.goal.returnPortal);
+  assert.equal(f.events.filter(e=>e.type==="decision").length,1);
+  assert.equal(f.c.bot.router.state,"WALK");
+});
+
+test("a long walk earns time only by entering new rooms on its route",async t=>{
+  for (const mode of ["progress","loop","off-route","stationary","limit"]) {
+    const {step,h,router,events,rows,frame,here,far,c}=await passageScene(t);
+    rows[25].state=4;
+    const key=c.goal.key;
+    const enter=(ms,id,x)=>{
+      Object.assign(h.snap.pose,{objCellId:id,x});
+      step(ms);
+    };
+    router.leg=1;
+    enter(30000,mode==="off-route"?here+10:mode==="stationary"?here:frame,12.2);
+    if (mode==="progress") enter(37000,far,15);
+    if (mode==="loop") {
+      enter(47000,here,10);
+      enter(61000,frame,12.2);
+      enter(68000,here,10);
+    }
+    if (mode==="limit") {
+      for (let i=1;i<=3;i++) {
+        router.route[1].lb=far+i;
+        enter(30000+29000*i,far+i,i%2?15:12);
+      }
+      enter(121000,far,16);
+    }
+    if (mode==="off-route" || mode==="stationary") enter(37000,here,10);
+    assert.equal(events.find(e=>e.type==="outcome" && e.key===key)?.outcome,
+      mode==="progress"?"success":"timeout",mode);
+    assert.ok(!events.some(e=>e.type==="error"),mode);
+  }
+});
+
+test("an indoor retreat rests in a clear room, drops a newly occupied refuge and never scouts while hurt",async t=>{
+  for (const occupied of [false,true]) {
+    const {step,h,c,events,rows,door,here,far}=await passageScene(t);
+    rows[25].state=4;
+    rows[40]={flags:16,itemType:16,wcid:544,level:20};
+    h.TryGetObjectPosition=id=>id===25?{...door}:{objCellId:far,x:id===40?24:10,y:10,z:1};
+    Object.assign(h.snap.pose,{objCellId:far,x:16});
+    c.stats.vitals[1].current=25;
+    step(1000);
+    assert.equal(c.goal?.objCellId,here);
+    assert.ok(c.goal.refuge);
+    if (occupied) rows[41]={...rows[40]};
+    else Object.assign(h.snap.pose,{objCellId:here,x:10});
+    step(1500);step(4000);
+    assert.equal(c.goal,undefined);
+    assert.equal(events.some(e=>e.type==="retreat-end"),!occupied);
+    assert.equal(events.filter(e=>e.type==="decision" && e.retreat).length,1);
+    assert.ok(!events.some(e=>e.type==="error"));
+  }
+});
+
+test("only a fresh appraisal of the pending door can resolve silence, never a use acknowledgement",()=>{
+  for (const mode of ["open","locked","stale","failed","wrong","interrupted"]) {
+    const {step,memory,event,h,c,rows,ids}=gateFixture();
+    c.finish("contact");
+    delete rows[5];
+    rows[9]={distance:1,wcid:43,itemType:0,flags:0x1000};
+    h.TryGetObjectState=()=>0;
+    h.TryGetObjectBoolProperty=()=>false;
+    h.TryGetObjectAppraisal=()=>({identifySuccess:mode!=="failed",guid:mode==="stale"?6:9,
+      properties:{bools:{Open:true,Locked:mode==="locked"}}});
+    memory.pending={kind:"door",key:"door:9",guid:9,wcid:43,sent:200000};
+    event({kind:K.USE_DONE});
+    event({kind:K.OBJECT_APPRAISED,u32:9});
+    step(200500);
+    assert.ok(memory.pending.acknowledged && !memory.pending.appraisedOpen);
+    step(201500);
+    assert.deepEqual(ids,[9]);
+    if (mode==="interrupted") memory.pending.interrupted=true;
+    event({kind:K.OBJECT_APPRAISED,u32:mode==="wrong"?8:9});
+    step(202000);
+    const events=c.sample().events;
+    assert.equal(events.some(e=>e.type==="confirmed" && e.kind==="door"),mode==="open",mode);
+    if (mode==="locked") assert.ok(memory.cooldown["door:9"]>300000);
+    if (["stale","failed","wrong"].includes(mode)) assert.ok(memory.pending);
+  }
+});
+
+function specimen(n) {
+  return {name:"Shardwear "+n,itemType:2,flags:18,wcid:820+n,distance:1.2};
+}
+function received(f,rows,n,at) {
+  assert.deepEqual(f.calls.at(-1),["take",n]);
+  f.inventory.push({...rows[n],guid:n,stackSize:1});
+  delete rows[n];
+  f.step(at);
+}
+const again=memory=>JSON.parse(JSON.stringify(memory));
+test("the outdoor budget preserves live requests and expires on actual progress",()=>{
+  const rows={1:guideNpc()},f=scene(rows);
+  f.step(0);
+  f.reply("Quartz Diver tells you, Gather 1 piece of armor.");
+  f.step(3400);
+  const model=f.c.interactions.model;
+  for (let i=0;i<3;i++) {
+    const g={kind:"open",key:"open:"+i,wcid:312+i,start:4000};
+    f.c.now=6000+i;
+    model.selected(g);
+    model.outcome(g,"blocked");
+  }
+  assert.equal(model.exploreField(),true);
+  rows[2]=specimen(2);
+  const resumed=scene(rows,[],again(f.memory));
+  resumed.step(10000);
+  assert.equal(resumed.c.interactions.model.exploreField(),true);
+  assert.deepEqual(resumed.calls,[["take",2]]);
+  received(resumed,rows,2,11000);
+  assert.equal(resumed.c.interactions.model.exploreField(),false);
+  assert.equal(resumed.memory.pending.reason,"report");
+});
+
+test("an indoor collection survives a checkpoint, death, expiry and a different reminder",()=>{
+  const rows={1:guideNpc(),2:specimen(2)}, f=scene(rows);
+  const room=0x30010131;
+  f.h.snap.pose.objCellId=room;
+  f.step(0);
+  f.reply("Quartz Diver tells you, Gather 3 different pieces of armor.");
+  f.step(3500);
+  received(f,rows,2,4100);
+  const job=Object.values(f.memory.discovery.jobs)[0];
+  assert.equal(job.needed,3);
+  assert.deepEqual(job.found,[822]);
+  assert.equal(f.memory.discovery.skills["inside:talk"].n,1);
+  // No fabricated completion when the NPC changes the subject.
+  f.c.interactions.model.talk({id:job.id,collect:0},job,"nearly there",f.inventory,[]);
+  f.c.died();
+  const root=mkdtempSync(join(tmpdir(),"player-learn-"));
+  const {id,digest}=playerProfile(world,login);
+  let db;
+  try {
+    createCampaign(root,id,{profile:digest,variant:"player"});
+    db=new Store(root,id);
+    db.claim(login);
+    db.save({memory:f.memory,events:f.events},true);
+    assert.equal(db.summary().learning.open,1);
+    db.release(); db.db.close(); db=new Store(root,id);
+    const bag=again(f.inventory);
+    bag[0].equipMask=16;
+    const scene2={9:guideNpc(),3:specimen(3),4:specimen(4)};
+    const resumed=scene(scene2,bag,db.memory);
+    resumed.h.snap.pose.objCellId=room;
+    resumed.step(1810000);
+    resumed.step(1810600);
+    const plan=resumed.events.find(e=>e.type==="plan");
+    assert.deepEqual(plan?.steps,["take","take","report"]);
+    received(resumed,scene2,resumed.calls.at(-1)[1],1811200);
+    received(resumed,scene2,resumed.calls.at(-1)[1],1811800);
+    assert.deepEqual(resumed.calls.at(-1),["use",9]);
+    assert.equal(resumed.memory.pending.reason,"report");
+    resumed.reply("Quartz Diver tells you, Very well done.");
+    resumed.step(1815200);
+    const d=resumed.memory.discovery;
+    assert.equal(d.jobs[job.id].status,"reported");
+    assert.ok(d.skills["collect:take"].n>=3);
+    assert.ok(d.plans>=3);
+    assert.doesNotMatch(JSON.stringify([resumed.memory,resumed.events]),/Diver|Shardwear|nearly|Gather|very well/i);
+  } finally {db?.db.close();rmSync(root,{force:true,recursive:true});}
+});
+
+test("lost, duplicated and missing pieces cannot trigger a collection report",()=>{
+  const rows={1:guideNpc(),2:specimen(2)},f=scene(rows);
+  f.step(0);f.reply("Quartz Diver tells you, Find 2 pieces of armor.");f.step(3100);
+  received(f,rows,2,3900);
+  f.inventory.pop();
+  rows[3]=specimen(3);
+  const r=scene(rows,[],again(f.memory));
+  r.step(28000);
+  received(r,rows,3,29000);
+  assert.ok(!r.calls.some(([op])=>op==="use"));
+  assert.equal(Object.values(r.memory.discovery.jobs)[0].status,"open");
+});
+
+test("a pickup from a matching corpse needs a receipt and replication to predict a hunt",()=>{
+  const f=scene({}), model=f.c.interactions.model, loot=questItem(), items=[];
+  let corpse=10;
+  const pose=f.h.snap.pose;
+  f.h.TryGetObjectName=g=>g===corpse?"Cache of Wild Plume":loot.name;
+  f.h.GetGroundContainerId=()=>corpse;
+  f.h.GetContainerContents=()=>[loot.guid];
+  f.h.TryGetObjectWcid=()=>loot.wcid;
+  f.h.TryGetObjectPosition=()=>pose;
+  function trial(at,single,confirmed) {
+    f.c.now=at;
+    model.kill({...pose,label:"wild plume",wcid:521,at},single);
+    model.pickup(loot.guid,++corpse,items);
+    f.c.now+=2000;
+    model.observe(confirmed?[loot]:[]);
+    model.reset();
+  }
+  trial(1000,true,false); trial(21000,false,true);
+  assert.deepEqual(f.memory.discovery.sources,{});
+  const request={prey:[],wanted:[loot.wcid]};
+  trial(41000,true,true);
+  assert.ok(!model.leads(request,521));
+  trial(61000,true,true);
+  assert.ok(model.leads(request,521));
+  assert.ok(!model.leads(request,522));
+  const s=scene({1:guideNpc()},[],again(f.memory));
+  s.step(65000);s.reply("Quartz Diver tells you, Bring me the Cloud Shard.");s.step(68100);
+  const j=Object.values(s.memory.discovery.jobs)[0];
+  assert.equal(j.lead,loot.wcid);
+  assert.deepEqual(j.wanted,[],"a statistical lead must not authorize a pickup");
+  const hunter={kind:"hunt",score:40,wcid:521,distance:5};
+  s.c.interactions.model.plan([hunter],[]);
+  assert.deepEqual(hunter.plan.steps,["hunt","loot","talk"]);
+  const independent=scene({});
+  assert.deepEqual(independent.memory.discovery.sources,{});
+  assert.doesNotMatch(JSON.stringify(s.memory),/Shard|Plume|Diver/);
+});
+
+test("learning a dialogue pattern never gives an item on an inferred request",()=>{
+  let memory=freshMemory(3);
+  for (let n=0;n<2;n++) {
+    const item={...questItem(),wcid:570+n,name:"Sky Stone "+n};
+    const f=scene({1:{...guideNpc(),wcid:900+n}},[item],memory);
+    f.step(n*10000);
+    f.reply("Quartz Diver tells you, Bring me the "+item.name+".");
+    f.step(n*10000+3100);
+    assert.deepEqual(f.calls.at(-1),["give",1,201,1]);
+    f.reply("You give Quartz Diver "+item.name+".");
+    f.inventory.splice(0,1,{guid:98,wcid:871,name:"Pebble"});
+    f.step(n*10000+3800);
+    memory=again(f.memory);
+  }
+  assert.ok(Object.values(memory.discovery.patterns).some(p=>p.wins===2));
+  const other=scene({1:guideNpc()},[questItem()],memory);
+  other.step(30000);
+  other.reply("Quartz Diver tells you, Show me the Cloud Shard.");
+  other.step(33500);
+  assert.deepEqual(other.calls,[["use",1]]);
+  assert.ok(Object.values(memory.discovery.responses).some(r=>r.hint===567));
+  assert.doesNotMatch(JSON.stringify(memory),/Cloud|Sky Stone|Show|Diver/);
+});
+
+test("unproductive replies lose novelty and approach failures stay distinct from use failures",()=>{
+  const original=scene({1:guideNpc()});
+  original.step(0); original.reply("Quartz Diver tells you, Hello."); original.step(3200);
+  const f=scene({1:guideNpc()},[],again(original.memory));
+  f.step(960000);
+  assert.equal(f.c.goal.reason,"recheck");
+  f.reply("Quartz Diver tells you, Hello."); f.step(963200);
+  const d=f.memory.discovery;
+  assert.equal(Object.values(d.responses)[0].repeats,1);
+  assert.ok(d.episodes.some(e=>e.kind==="effect" && e.action==="talk" && !e.changed));
+  const model=f.c.interactions.model;
+  const g={kind:"portal",key:"portal:88:4",wcid:88,start:963200};
+  model.selected(g);model.outcome(g,"blocked");
+  assert.ok(model.adjust(g,g.fromTile,0)<model.adjust(g,"another",0));
+  assert.equal(d.effects["outside:portal:88"],undefined);
+  const attempt={...g,learned:false,issued:true};
+  model.outcome(attempt,"unconfirmed");
+  model.outcome(attempt,"unconfirmed");
+  assert.equal(d.effects["outside:portal:88"].tries,1);
+  for (let i=0;i<400;i++) model.outcome({...g,learned:false,wcid:1000+i,key:"k"+i},"unconfirmed");
+  assert.ok(Object.keys(d.effects).length<=192 && Object.keys(d.routes).length<=160);
+  assert.equal(d.episodes.length,96);
+});
+
+test("repeated dry walks back off locally and reopen when the player discovers a new room",()=>{
+  const f=scene({}),model=f.c.interactions.model;
+  f.c.now=5000;
+  const goal={kind:"leave",key:"leave:110",start:5000};
+  for (let n=0;n<2;n++) {
+    const g={...goal};
+    model.selected(g);
+    model.outcome(g,"blocked");
+    assert.equal(model.exhausted(g,g.fromTile),n===1);
+    assert.ok(!model.exhausted(g,"other-side"));
+  }
+  f.memory.metrics.discoveries++;
+  assert.ok(!model.exhausted(goal,f.memory.discovery.episodes.at(-1).from));
+});
+
+test("a repeated instruction is not completion, and a second live reply is paced",()=>{
+  const rows={1:guideNpc(),2:specimen(2)},f=scene(rows);
+  const request="Quartz Diver tells you, Gather 1 piece of armor.";
+  f.step(0);f.reply(request);f.step(3300);
+  received(f,rows,2,4300);
+  assert.equal(f.memory.pending.reason,"report");
+  f.reply(request); f.step(7500);
+  assert.equal(Object.values(f.memory.discovery.jobs)[0].status,"open");
+  assert.equal(f.calls.length,3);
+  assert.ok(Object.values(f.memory.discovery.responses)[0].retry>7500);
+});
+
+test("the same planner works with new identities, quantities and categories",()=>{
+  for (const [n,type,name] of [[1,1,"weapons"],[4,4,"clothing"],[6,2,"armor"]]) {
+    const speaker="Witness "+n;
+    const rows={11:{name:speaker,wcid:1200+n,distance:1}};
+    for (let k=1;k<=n;k++) rows[k]={...specimen(k),itemType:type,wcid:7300+n*10+k};
+    const f=scene(rows);
+    f.step(0);
+    f.reply(speaker+" tells you, Collect "+n+" different pieces of "+name+".");
+    f.step(3400);
+    assert.deepEqual(f.events.find(e=>e.type==="plan").steps,[...Array(n).fill("take"),"report"]);
+    for (let k=0;k<n;k++) received(f,rows,f.calls.at(-1)[1],4400+1000*k);
+    assert.deepEqual(f.calls.at(-1),["use",11]);
+  }
+});
+
+test("an indoor loop spans distinct targets, ends on evidence and cannot follow a player across rooms",()=>{
+  const f=scene({}), model=f.c.interactions.model;
+  const base=0x43210121;
+  f.h.snap.pose.objCellId=base;
+  for (let n=0;n<5;n++) {
+    f.c.now=200000+15000*n;
+    const g={kind:n%2?"scout":"talk",key:"route:"+n,wcid:n+10,start:f.c.now-14000};
+    model.selected(g);
+    f.h.snap.pose.objCellId=base+n%2;
+    model.outcome(g,"blocked");
+    if (n<4) assert.equal(model.loop(String(base)),undefined);
+  }
+  assert.ok(model.loop(String(base)).has("talk:10"));
+  assert.equal(model.loop(String(base+7)),undefined);
+  const saved=again(f.memory);
+  for (const event of ["progress","discovery","door","outside","timeout","restart"]) {
+    const r=scene({},[],again(saved));
+    r.h.snap.pose.objCellId=event==="outside"?0x43210011:base;
+    r.c.now=event==="timeout"?610000:264000;
+    if (event==="progress") r.memory.progress=261000;
+    if (event==="discovery") r.memory.metrics.discoveries++;
+    if (event==="door") r.c.interactions.model.receipt({kind:"door",wcid:581},true);
+    assert.equal(!!r.c.interactions.model.loop(String(base)),event==="restart",event);
+  }
+});
+
+test("a nearby vendor on another floor cannot earn a visit without a vendor response",()=>{
+  for (const state of ["DONE","FAILED"]) {
+    const rows={81:{flags:516,wcid:903,itemType:16,distance:4,name:"Stranger"}};
+    const f=scene(rows),pose=f.h.snap.pose;
+    f.h.TryGetObjectPosition=()=>({...pose,z:pose.z+4});
+    f.step(195000);
+    assert.equal(f.c.goal?.kind,"shop");
+    f.c.bot.router.state=state;
+    f.step(196000);
+    assert.deepEqual(f.calls,[]);
+    const effect=f.events.find(e=>e.type==="player-learning");
+    assert.equal(effect.result,"blocked");
+    assert.equal(effect.approach,true);
+    assert.equal(f.memory.discovery.effects["outside:shop:903"],undefined);
+  }
+});

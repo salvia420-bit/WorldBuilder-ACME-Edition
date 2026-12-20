@@ -5,11 +5,12 @@ import { locDegrees, worldXY, isEnvCellId } from "../nav_frame.js";
 import { reviewMs } from "./route_graph.js";
 import { combatReceipt } from "./route_history.mjs";
 
-const levels=JSON.parse(readFileSync(new URL("../../data/xp-tables-full.json",import.meta.url))).levels;
+
 const number=v=>Number.isFinite(v) ? v : null;
 const actions=new Set(["Progression","Combat","Loot","Supplies","Healing","Recovery","Idle","Buffs"]);
 
 export function watchStats(db,world) {
+  const levels=world ? JSON.parse(readFileSync(new URL("../../data/xp-tables-full.json",import.meta.url))).levels : {};
   const log=[],vitals=[],trail=[];
   const find=world?.prepare("SELECT name,level FROM entity WHERE kind='creature' AND wcid=? AND level>0 " +
     "AND NOT EXISTS (SELECT 1 FROM conflict WHERE wcid=entity.wcid)");
@@ -34,8 +35,8 @@ export function watchStats(db,world) {
       trail.push([at,x,y]);
     } else if (type==="combat-yield") {
       const q=Number.isInteger(e.wcid) && find?.get(e.wcid);
-      const {level,near}=combatReceipt({[e.wcid]:q?.level},e);
-      log.push({at,fight:true,name:level ? q.name?.slice(0,36) || "Creature":"Unmatched",
+      const {level,near}=combatReceipt(world ? {[e.wcid]:q?.level} : null,e);
+      log.push({at,fight:true,name:level ? q?.name?.slice(0,36) || "Creature":"Unmatched",
         level:level ?? null,near,above:!!level && level>1.2*e.level,gain:number(e.gain)});
     } else if (type==="xp" && e.gain>0) log.push({at,xp:number(e.gain)});
     else if (type==="death") log.push({at,death:true});

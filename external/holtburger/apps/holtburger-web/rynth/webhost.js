@@ -621,6 +621,10 @@ function normalizeSpellRecord(r, id) {
     isUntargeted: firstBool(r.isUntargeted) ?? (typeof nctt === "number" ? nctt === 0 : false),
     isBeneficial: firstBool(r.isBeneficial, flags?.beneficial) ?? (bitfield & 0x4) !== 0,
     metaSpellType: finiteOr(r.metaSpellType, 0),
+    // Preserve the ordinary spellbook's list price and targeting formula.
+    // A missing price is unknown. The client may charge less on a cast.
+    baseMana: Number.isSafeInteger(r.baseMana) && r.baseMana >= 0 ? r.baseMana : null,
+    components: Object.freeze(Array.isArray(r.components) ? r.components.slice(0, 8) : []),
     duration: finiteOr(r.duration, 0),
     roughLevel: finiteOr(r.roughLevel, 0),
     baseRangeConstant: finiteOr(r.baseRangeConstant, 0),
@@ -1180,6 +1184,19 @@ export class RynthWebHost {
   TryGetObjectIntProperty(guid, stype) {
     return this._live("GetObjectIntProperty", guid, stype);
   }
+  TryGetCreatureLevel(guid, request = true) {
+    const g = Number(guid) >>> 0;
+    if (!g) return 0;
+    const direct = Number(this.TryGetObjectIntProperty(g, 25));
+    if (Number.isFinite(direct) && direct > 0) return direct;
+    const reply = this.TryGetObjectAppraisal(g);
+    const ints = reply?.properties?.ints;
+    const level = reply?.identifySuccess===false || (reply?.guid && reply.guid!==g) ? 0 :
+      Number(ints?.Level ?? ints?.[25] ?? reply?.level);
+    if (Number.isFinite(level) && level > 0) return level;
+    if (request) this._vtRequestCreatureId(g);
+    return 0;
+  }
   TryGetObjectQuadProperty(guid, stype) {
     return this._live("GetObjectQuadProperty", guid, stype);
   }
@@ -1550,6 +1567,8 @@ export class RynthWebHost {
       out = {
         vendorGuid: (v.vendorGuid ?? vendorGuid) >>> 0,
         vendorName: v.vendorName ?? "",
+        alternateCurrencyWcid: v.alternateCurrencyWcid,
+        alternateCurrencyAmount: v.alternateCurrencyAmount,
         buyMultiplier: Number(v.buyMultiplier ?? 1),
         sellMultiplier: Number(v.sellMultiplier ?? 1),
         items,
@@ -1819,14 +1838,15 @@ export class RynthWebHost {
   // ── economy actions (2026-07-17) ────────────────────────────────────
   /// items: [{itemGuid, amount}] — typed-array marshal for the wasm ABI
   /// (buyFromVendor(vendor_guid, Uint32Array, Int32Array), src/lib.rs).
-  BuyFromVendor(vendorGuid, items) {
+  BuyFromVendor(vendorGuid, items, currency) {
     const rows = Array.isArray(items) ? items : [];
     if (!rows.length) return false;
     return this._act(
       "BuyFromVendor",
       vendorGuid,
       Uint32Array.from(rows.map((r) => r.itemGuid >>> 0)),
-      Int32Array.from(rows.map((r) => Math.max(1, r.amount | 0)))
+      Int32Array.from(rows.map((r) => Math.max(1, r.amount | 0))),
+      ...(currency ? [currency] : [])
     );
   }
   SellToVendor(vendorGuid, items) {
@@ -2586,6 +2606,23 @@ export class RynthWebHost {
       } catch (_) {
         /* already released */
       }
+    }
+    return out;
+  }
+  // A client-visible effect list. One boxed row belongs to the caller
+  // of entityEnchantments, including when a getter fails.
+  TryGetEntityEffects(guid) {
+    if (!guid || typeof this.s?.entityEnchantments !== "function") return null;
+    let raw;
+    try { raw = this.s.entityEnchantments(guid >>> 0); } catch { return null; }
+    if (!Array.isArray(raw)) return null;
+    const out = [];
+    for (const e of raw) {
+      try {
+        const spellId = Number(e.spellId ?? e.spell_id ?? 0) >>> 0;
+        if (spellId) out.push({ spellId, family: Number(e.spellCategory ?? e.spell_category ?? 0) >>> 0,
+          casterGuid: Number(e.casterGuid ?? e.caster_guid ?? 0) >>> 0 });
+      } catch {} finally { try { e?.free?.(); } catch {} }
     }
     return out;
   }

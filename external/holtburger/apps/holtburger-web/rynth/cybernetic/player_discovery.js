@@ -1,0 +1,776 @@
+// Local empirical model. No imports from the atlas, quest catalog or other journals.
+// Retain bounded evidence, never dialogue, live GUIDs or permission to transfer.
+import { solve } from "./regression.js";
+import { tile, distance } from "./planner.js";
+import { isEnvCellId } from "../nav_frame.js";
+
+const pos=({objCellId,x,y,z})=>({objCellId,x,y,z});
+const clamp=(v,lo,hi)=>Math.min(hi,Math.max(lo,v));
+function trim(rows,n) {
+  const keys=Object.keys(rows);
+  if (keys.length>n) {
+    keys.sort((a,b)=>rows[a].at-rows[b].at);
+    for (const k of keys.slice(0,keys.length-n)) delete rows[k];
+  }
+}
+// Fingerprints are for ranking and detecting repetition only. A collision
+// must never be sufficient to issue a pickup, a transfer or an attack.
+function fingerprint(s) {
+  let n=2166136261;
+  for (let i=0;i<s.length;i++) n=Math.imul(n^s.charCodeAt(i),16777619);
+  return n>>>0;
+}
+const tokens=s=>s.split(" ").filter(Boolean).slice(0,160).map(fingerprint);
+const clean=s=>typeof s==="string" ? s.slice(0,96).toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim() : "";
+// Match a previously seen complete label even if the item is absent.
+// Ambiguous labels stay unbound. This supplies a search lead only.
+function mentionedSource(lines,sources) {
+  const labels=new Map();
+  for (const s of Object.values(sources)) if (s.n>=2 && s.label) {
+    if (!labels.has(s.label)) labels.set(s.label,s.item);
+    else if (labels.get(s.label)!==s.item) labels.set(s.label,null);
+  }
+  if (!labels.size) return;
+  const words=lines.split(" ").slice(0,160), found=new Set();
+  for (let i=0;i<words.length;i++) for (let n=1;n<=Math.min(8,words.length-i);n++) {
+    const phrase=words.slice(i,i+n).join(" ");
+    const id=fingerprint(phrase);
+    if (labels.has(id)) found.add(labels.get(id));
+  }
+  if (found.size===1) return [...found][0];
+}
+function contexts(words,name) {
+  const phrase=tokens(name), keys=[];
+  if (!phrase.length || phrase.length>12) return keys;
+  for (let i=0;i<=words.length-phrase.length;i++) {
+    if (!phrase.every((w,j)=>words[i+j]===w)) continue;
+    // Learn local two-word frames around observed entity labels. The
+    // language is irrelevant. No vocabulary is supplied to this model.
+    if (i>=2) keys.push("l:"+words[i-2]+":"+words[i-1]);
+    const j=i+phrase.length;
+    if (j+1<words.length) keys.push("r:"+words[j]+":"+words[j+1]);
+    if (i && j<words.length) keys.push("b:"+words[i-1]+":"+words[j]);
+    if (keys.length>=6) break;
+  }
+  return keys;
+}
+
+export function discovery(c) {
+  const m=c.memory;
+  const db=m.discovery ??= {jobs:{},responses:{},patterns:{},sources:{},episodes:[],
+    effects:{},skills:{},routes:{},updates:0,plans:0};
+  const {jobs,responses}=db;
+  const host=c.bot.host;
+  const open=j=>j?.status==="open";
+  const active=()=>Object.values(jobs).filter(open);
+  const has=(items,wcid)=>items.some(i=>i.wcid===wcid);
+  const context=()=>isEnvCellId(host.snap.pose.objCellId)?"inside":"outside";
+  let lastKill, lastDelivery;
+  const recentKills=[];
+  const acquisition=new Map();
+  const picks=new Map();
+  function episode(kind,fields) {
+    db.episodes.push({at:c.now,kind,...fields});
+    if (db.episodes.length>96) db.episodes.shift();
+  }
+  function remember(id,j) {
+    if (!jobs[id] && Object.keys(jobs).length>=48) {
+      // Completed history expires before unresolved work.
+      const oldest=Object.values(jobs).sort((a,b)=>Number(open(a))-Number(open(b)) || a.at-b.at)[0];
+      delete jobs[oldest.id];
+    }
+    jobs[id]=j;
+  }
+  function evidence(id,kind,changed) {
+    const key=kind+":"+id;
+    const e=db.effects[key] ??= {wins:0,tries:0};
+    const probability=(e.wins+1)/(e.tries+2);
+    e.at=c.now;
+    e.tries++;
+    if (changed) e.wins++;
+    trim(db.effects,192);
+    return {surprise:Math.abs(Number(changed)-probability),tries:e.tries};
+  }
+  // Credit the option across multiple actions. A successful click is not
+  // a reward in itself. Decay eligibility by steps and elapsed play time.
+  function credit(j,action,reward,terminal=false) {
+    const phase=j.needed?"collect":"deliver";
+    const key=phase+":"+action;
+    db.skills[key] ??= {value:0,n:0};
+    const trace=j.trace ??= [];
+    trace.push({key,at:c.now});
+    if (trace.length>8) trace.shift();
+    const seen=new Set();
+    for (let i=trace.length-1;i>=0;i--) {
+      const prev=trace[i];
+      if (seen.has(prev.key)) continue;
+      seen.add(prev.key);
+      const skill=db.skills[prev.key];
+      const decay=.82**(trace.length-1-i)/(1+Math.max(0,c.now-prev.at)/1800000);
+      const delta=reward-skill.value;
+      skill.value+=decay*delta/Math.sqrt(1+ ++skill.n);
+    }
+    if (terminal) j.trace=[];
+    db.updates++;
+  }
+  function reportable(j,items) {
+    return open(j) && j.needed>0 && j.found.filter(w=>has(items,w)).length>=j.needed;
+  }
+  function requestFor(id) { return open(jobs[id])?jobs[id]:undefined; }
+  function talk(p,row,lines,items,matched) {
+    const id=p.id, signature=fingerprint(lines), prior=responses[id];
+    const same=prior?.signature===signature;
+    const repeats=same?Math.min(32,prior.repeats+1):0;
+    const r=responses[id]={at:c.now,signature,repeats};
+    trim(responses,128);
+    const before=jobs[id];
+    const old=open(before)?before:undefined;
+    const done=p.reason==="report" && reportable(old,items) && !same && !p.collect;
+    p.response=same?"repeat":prior?"changed":"new";
+    if (done) {
+      // "reported" means returned with the collection and heard a new
+      // response. Do not infer a quest reward or permission to use an item.
+      old.status="reported";
+      old.at=c.now;
+      credit(old,"report",1,true);
+    }
+    const need=p.collect;
+    const fresh=need || p.requested;
+    if (fresh && !(before && !open(before) && before.signature===signature) &&
+        !(open(before) && before.needed && !need)) {
+      const itemType=need?p.collectionType:undefined;
+      const keep=open(before) && (need ? before.itemType===itemType : !before.needed);
+      const j=keep?before:{id,...pos(row),wcid:row.wcid,found:[],wanted:[],prey:[],start:c.now};
+      if (!need && !p.ambiguous) j.lead=mentionedSource(lines,db.sources);
+      // Preserve associations on a differently phrased reminder. Only
+      // fresh client checks can turn these prior leads into an action.
+      if (need) {
+        j.needed=Math.max(j.needed || 0,need);
+        j.itemType=itemType;
+        // Evidence predating the request must still be recent and carried.
+        for (const i of items) if (i.itemType===itemType && i.wcid && !j.found.includes(i.wcid) &&
+          Object.entries(m.places).some(([k,v])=>k.startsWith("take:"+i.wcid+":") &&
+            v.success && c.now-v.at<900000) && j.found.length<12) j.found.push(i.wcid);
+      }
+      Object.assign(j,{at:c.now,signature,status:"open"});
+      remember(id,j);
+      for (const i of matched) bind(id,i.wcid);
+      credit(j,"talk",same?-.35:.18);
+    } else if (old && !done) {
+      // A reminder that omits the quantity cannot cancel earlier evidence.
+      credit(old,p.reason==="report"?"report":"talk",same?-.4:0);
+    }
+    if (p.reason==="report" && !done) r.retry=c.now+Math.min(1800000,60000*2**Math.min(repeats,5));
+    if (!fresh && lines && !p.ambiguous && p.reason!=="report") {
+      // A learned frame can suggest a second look at an observed item.
+      // It cannot turn an inferred statement into transfer authorization.
+      const words=tokens(lines);
+      const possible=items.filter(i=>i.name && i.wcid && predicts(words,i.name));
+      if (possible.length===1) r.hint=possible[0].wcid;
+    }
+    episode("reply",{id,response:p.response,needed:need||0,remaining:!!requestFor(id)});
+    return {pending:!!requestFor(id),novel:!same && (!prior || done || !!fresh && !old)};
+  }
+  function predicts(words,name) {
+    return contexts(words,clean(name)).some(k=>{
+      const frame=db.patterns[k];
+      return frame?.wins>=2 && frame.wins>frame.misses*2;
+    });
+  }
+  function bind(id,wcid,hunt=false) {
+    const j=requestFor(id);
+    if (!j || j.needed || !wcid) return;
+    const ids=hunt?j.prey:j.wanted;
+    if (!ids.includes(wcid) && ids.length<8) ids.push(wcid);
+  }
+  function delivered(p,normalized,lines,ok) {
+    const j=requestFor(p.id);
+    if (!j || j.needed || !j.wanted.includes(p.itemWcid)) return;
+    for (const key of new Set(contexts(tokens(lines),normalized))) {
+      const frame=db.patterns[key] ??= {wins:0,misses:0};
+      if (ok) frame.wins++; else frame.misses++;
+      frame.at=c.now;
+    }
+    trim(db.patterns,96);
+    credit(j,"give",ok?1:-.65,true);
+    j.status=ok?"delivered":"uncertain";
+    j.at=c.now;
+    if (ok) lastDelivery={id:p.id,item:p.itemWcid,at:c.now};
+    episode("transfer",{id:p.id,item:p.itemWcid,ok});
+  }
+  function acquired(wcid,request,kind) {
+    if (!wcid) return;
+    for (const j of active()) {
+      if (j.needed) {
+        if (j.id!==request || j.found.includes(wcid) || j.found.length>=12) continue;
+        j.found.push(wcid);
+      } else if (!j.wanted.includes(wcid)) continue;
+      j.at=c.now;
+      credit(j,kind,.55);
+      episode("acquired",{id:j.id,item:wcid,via:kind});
+    }
+  }
+  // A recently observed kill is a candidate source only when a matching
+  // nearby open corpse contains the object AND that exact pickup arrived.
+  function kill(row,single,objective=false) {
+    while (recentKills.length && c.now-recentKills[0].at>=12000) recentKills.shift();
+    lastKill={at:c.now,alone:!recentKills.length};
+    if (single && row?.wcid && row.label && c.now-row.at<=8000)
+      Object.assign(lastKill,pos(row),{wcid:row.wcid,label:row.label,guid:row.guid,objective});
+    recentKills.push(lastKill);
+    if (recentKills.length>12) recentKills.shift();
+  }
+  const freshKill=()=>!!lastKill && c.now-lastKill.at<12000;
+  function corpseSource(corpse) {
+    if (!freshKill()) return;
+    const victim=host.TryGetObjectInstanceIdProperty?.(corpse,18);
+    const name=host.TryGetObjectName(corpse)?.toLowerCase();
+    const position=host.TryGetObjectPosition(corpse);
+    if (!position?.objCellId || !name || !victim && recentKills.length>=12) return;
+    // Multi-kill searches need one unique match. An unknown neighbour or
+    // a second possible source keeps the ordinary search eligible.
+    let matched;
+    for (const k of recentKills) {
+      if (c.now-k.at>=12000 || victim && k.guid && victim!==k.guid) continue;
+      if (!k.label) return;
+      if (!name.endsWith(" "+k.label) || !(distance(k,position)<6)) continue;
+      if (matched) return;
+      matched=k;
+    }
+    return matched;
+  }
+  // A book entry exists only while its corpse is in view. Repeated scans
+  // count once. Never remember its GUID, a refusal or an interrupted visit.
+  let visits=new WeakMap();
+  function search(corpse,entry,skipLimit,onSkip) {
+    let visit=visits.get(entry);
+    if (visit===null) return true;
+    if (!visit) {
+      const k=corpseSource(corpse);
+      if (!k || k.objective || k.visited) { visits.set(entry,null); return true; }
+      k.visited=true;
+      const row=db.searches?.[k.wcid];
+      const skip=!!(row?.dry>=4 && c.now-row.at<1800000 && row.skips<skipLimit(k.wcid));
+      visit={wcid:k.wcid,skip,kill:k};
+      visits.set(entry,visit);
+      if (skip) {
+        row.skips++;
+        if (k===lastKill) onSkip();
+        c.emit("search-skipped",{wcid:k.wcid,dry:row.dry});
+        return false;
+      }
+    }
+    if (visit.skip && !skipLimit(visit.wcid)) visit.skip=false;
+    return !visit.skip;
+  }
+  function searched(entry,taken,attempted,optional) {
+    const visit=visits.get(entry);
+    if (!visit || visit.skip) return;
+    visits.set(entry,null);
+    // A failed transfer is not evidence of poor contents. Never shorten
+    // settlement after a transfer, or for a newer overlapping kill.
+    if (attempted && !taken) return;
+    const early=!!optional && attempted===false && !taken && visit.kill===lastKill;
+    const rows=db.searches ??= {};
+    const old=rows[visit.wcid];
+    const dry=taken?0:1+(old && c.now-old.at<1800000 ? old.dry : 0);
+    rows[visit.wcid]={at:c.now,dry,skips:0};
+    trim(rows,96);
+    c.emit("searched",{wcid:visit.wcid,dry,taken,early});
+    return early;
+  }
+  function pickup(guid,corpse,items) {
+    if (!corpse || host.GetGroundContainerId?.()!==corpse ||
+        !host.GetContainerContents?.(corpse)?.includes(guid) || items.some(i=>i.guid===guid)) return;
+    const wcid=host.TryGetObjectWcid(guid);
+    if (!wcid || picks.size>=16) return;
+    // The looser search match cannot teach a quest source. For that we
+    // still need an isolated kill and an actual inventory receipt.
+    const source=lastKill?.alone ? corpseSource(corpse)?.wcid : undefined;
+    const nameOnItem=clean(host.TryGetObjectName(guid));
+    picks.set(guid,{wcid,at:c.now,source,corpse,label:nameOnItem.length>=3?fingerprint(nameOnItem):null});
+  }
+  function observe(items) {
+    for (const [guid,p] of picks) {
+      if (c.now-p.at>10000) { picks.delete(guid); continue; }
+      if (!items.some(i=>i.guid===guid && i.wcid===p.wcid)) continue;
+      picks.delete(guid);
+      acquired(p.wcid,null,"loot");
+      if (!p.source) continue;
+      const key=p.source+":"+p.wcid;
+      const e=db.sources[key] ??= {creature:p.source,item:p.wcid,n:0,label:p.label};
+      if (e.label!==p.label) e.label=null;
+      if (acquisition.get(key)===p.corpse) continue;
+      if (acquisition.size>=96) acquisition.delete(acquisition.keys().next().value);
+      acquisition.set(key,p.corpse);
+      e.n++; e.at=c.now;
+      trim(db.sources,96);
+      episode("source",{creature:p.source,item:p.wcid,observations:e.n});
+    }
+  }
+  function leads(j,wcid) {
+    return j.prey.includes(wcid) || targets(j).some(w=>db.sources[wcid+":"+w]?.n>=2);
+  }
+  function targets(j) { return j.wanted.length || !j.lead ? j.wanted : [j.lead]; }
+  function reset() {
+    picks.clear(); visits=new WeakMap(); recentKills.length=0; lastKill=lastDelivery=undefined;
+    endSearch("interrupted");
+    delete db.smaller;
+    delete db.range;
+  }
+
+  // Rank only candidates that passed the client's action and route checks.
+  // Future steps are hypotheses. Rebuild the graph on every real decision.
+  function plan(options,items) {
+    if (!options.length) return;
+    const tasks=active();
+    if (!tasks.length) return;
+    const ordered=options.filter(g=>g.interaction || g.contact || g.kind==="hunt")
+      .sort((a,b)=>b.score-a.score);
+    if (!ordered.length) return;
+    const own=new Set(items.map(i=>i.wcid));
+    for (const j of tasks) {
+      const ready=reportable(j,items);
+      const facts=new Set(), actions=[];
+      const add=(g,need,effect,action)=>actions.push({g,need,add:[effect],action,
+        cost:g?1+g.distance/24:1});
+      if (j.needed) {
+        const types=new Set(j.found.filter(w=>own.has(w)));
+        for (const g of ordered) {
+          if (types.size>=j.needed) break;
+          if (g.kind!=="take" || g.request!==j.id || types.has(g.wcid)) continue;
+          types.add(g.wcid);
+          add(g,[],"held:"+g.wcid,"take");
+        }
+        for (const w of types) if (own.has(w)) facts.add("held:"+w);
+        const report=ordered.find(g=>g.contact===j.id ||
+          (g.kind==="talk" && g.reason==="report" && g.wcid+":"+tile(g)===j.id));
+        if (types.size>=j.needed) add(report,[...types].map(w=>"held:"+w),"resolved","report");
+        // A partial collection is useful before the final object streams in.
+        else for (const a of actions) a.add.push("resolved");
+      } else {
+        const target=ordered.find(g=>g.contact===j.id ||
+          (["give","talk"].includes(g.kind) && g.wcid+":"+tile(g)===j.id));
+        for (const w of targets(j)) {
+          const held="held:"+w;
+          if (own.has(w)) facts.add(held);
+          const sources=new Set();
+          for (const g of ordered.slice(0,64)) {
+            if (g.kind==="take" && g.wcid===w || g.kind==="retrieve" && g.itemWcid===w)
+              add(g,[],held,g.kind);
+            if (g.kind==="hunt" && sources.size<4 && !sources.has(g.wcid) &&
+                (j.prey.includes(g.wcid) || db.sources[g.wcid+":"+w]?.n>=2)) {
+              sources.add(g.wcid);
+              add(g,[],"search:"+g.wcid,"hunt");
+              add(null,["search:"+g.wcid],held,"loot");
+            }
+          }
+          add(target,[held],"resolved",target?.kind==="give"?"give":"talk");
+        }
+        if (!targets(j).length) for (const g of ordered.slice(0,64))
+          if (g.kind==="hunt" && j.prey.includes(g.wcid)) add(g,[],"resolved","hunt");
+      }
+      if (!actions.some(a=>a.g)) continue;
+      const result=solve(facts,actions,["resolved"],96);
+      const first=result?.steps[0];
+      const g=first?.g;
+      if (!g || g.plan || (ready && g.kind==="take")) continue;
+      const skill=db.skills[(j.needed?"collect":"deliver")+":"+first.action];
+      g.plan={id:j.id,steps:result.steps.map(a=>a.action)};
+      g.score+=clamp(13+12*(skill?.value || 0)-result.cost,1,22);
+    }
+  }
+
+  // Low-level movement failures apply to one starting room. They must not
+  // overwhelm a successful approach from another side, or become evidence
+  // against the predicted effect of actually using an object.
+  function adjust(g,from,prior) {
+    const path=db.routes[from+":"+g.key];
+    const history=db.effects[context()+":"+g.kind+":"+(g.wcid || tile(g))];
+    const belief=history?(history.wins+1)/(history.tries+2):.5;
+    const visits=history?.tries || 0;
+    const novelty=6/Math.sqrt(1+visits);
+    const uncertainty=4*belief*(1-belief)/Math.sqrt(1+visits);
+    const strategy=db.skills[context()+":"+g.kind];
+    const bias=clamp(8*(strategy?.value||0)+novelty+4*uncertainty-5, -10,10);
+    // A failed approach can be tried again on a genuine change of origin.
+    const routeCost=path && c.now-path.at<300000 ? Math.min(50,path.misses*12) : 0;
+    const past=m.places[g.key];
+    const failures=!path && past?.outcome==="blocked" && past.cost===0 ? 0 : Math.min(4,prior);
+    return bias-Math.max(routeCost,10*failures);
+  }
+  function exhausted(g,from) {
+    const path=db.routes[from+":"+g.key];
+    if (!path || path.misses<2 || path.at<m.progress || c.now-path.at>300000) return false;
+    // The graph can change with door state. Only suppress another dry
+    // attempt when no new room has been discovered in the meantime.
+    return path.discoveries===m.metrics.discoveries;
+  }
+  // Learn the relative return only from unambiguous combat receipts.
+  // Share the same baseline across targets. Shrink small samples toward
+  // neutral so a single unusually large payment has limited influence.
+  function earned(wcid,gain,level) {
+    if (!wcid || !(gain>0)) return;
+    fieldGain(gain,level);
+    const yields=db.yields ??= {};
+    const row=yields[wcid] ??= {n:0,mean:0};
+    if (c.now-row.at>=3600000) {row.n=0; row.mean=0;}
+    row.at=c.now;
+    row.n++;
+    row.mean+=(gain-row.mean)/Math.min(row.n,8);
+    trim(yields,128);
+  }
+  function payoff(wcid) {
+    const row=db.yields?.[wcid];
+    if (!row || c.now-row.at>=3600000) return 0;
+    let total=0,weight=0;
+    for (const p of Object.values(db.yields)) if (c.now-p.at<3600000) {
+      const w=Math.min(p.n,8);
+      total+=p.mean*w;
+      weight+=w;
+    }
+    return clamp(8*Math.log2(row.mean*weight/total),-14,14)*row.n/(row.n+2);
+  }
+  // When the player has outgrown the local opponents, occasionally try
+  // another direction. Only paid kills contribute to this comparison.
+  const deadline=t=>t.duration ?? 150000;
+  const atEdge=(trip,d)=>trip.radius===300 ? d>=.75*trip.radius :
+    trip.radius>300 && d>=Math.max(260,trip.radius*.55);
+  function fieldGain(gain,level) {
+    if (context()!=="outside") {
+      delete db.smaller;
+      return endSearch("interior");
+    }
+    if (db.outing && c.now-db.outing.start>=deadline(db.outing)) endSearch("expired");
+    const trip=db.outing;
+    if (trip) {
+      const d=distance(host.snap.pose,trip.home);
+      trip.peak=Math.max(trip.peak,Math.round(d));
+      if (level>=.8*m.level) trip.peer=true;
+      if (atEdge(trip,d)) {
+        if (!trip.edge || c.now-trip.edge.last>45000 ||
+            trip.edge.center && distance(host.snap.pose,trip.edge.center)>120)
+          trip.edge={start:c.now,initial:gain,kills:0,total:0,center:pos(host.snap.pose)};
+        trip.edge.kills++;
+        trip.edge.total+=gain;
+        trip.edge.last=c.now;
+      } else delete trip.edge;
+      if (d>85) {
+        trip.kills++;
+        trip.total+=gain;
+        if (gain>trip.mean*1.2) trip.better++;
+        if (trip.better>=2 && trip.total/trip.kills>trip.mean*1.1) endSearch("reward");
+      }
+      return;
+    }
+    if (!(level>0 && level<.8*m.level)) {
+      delete db.smaller;
+      if (level>=.8*m.level) delete db.range;
+      return;
+    }
+    if (!db.smaller || c.now-db.smaller.at>180000)
+      db.smaller={start:c.now,kills:0,total:0};
+    db.smaller.kills++;
+    db.smaller.total+=gain;
+    db.smaller.high=Math.max(db.smaller.high || 0,level);
+    db.smaller.at=c.now;
+  }
+  function endSearch(reason) {
+    const t=db.outing;
+    if (!t) return;
+    // More distance must be earned by trips with safe, paid encounters
+    // away from home. Empty or dangerous trips convey no such evidence.
+    if (["home","expired","settled"].includes(reason) && t.peak>=125 && t.kills>0 &&
+        !t.better && !t.unsafe && !t.peer && !t.dry && !(m.danger[tile(t.home)]>c.now)) {
+      const previous=db.range && c.now-db.range.at<2700000 ? db.range.count : 0;
+      db.range={count:Math.min(4,previous+1),at:c.now};
+    } else delete db.range;
+    c.emit("outing-end",{reason,duration:c.now-t.start,peak:t.peak,kills:t.kills,gain:t.total,
+      edgeKills:t.edge?.kills || 0});
+    delete db.outing;
+  }
+  function caution() {
+    delete db.range;
+    delete db.smaller;
+    if (db.outing) db.outing.unsafe=true;
+  }
+  // Compare a detour with progress along the current leg. This is only a
+  // veto on optional pulls. It never authorizes an attack or identifies
+  // a target. Do not pass up a new opponent or an unusually good payout.
+  function offCourse(p,level) {
+    const t=db.outing;
+    if (!t || !(t.radius>300) || context()!=="outside" || isEnvCellId(p.objCellId) ||
+        t.unsafe || t.dry || !(p.distance>12 && level>0 && level<.7*m.level) ||
+        c.now-t.start>=deadline(t) || c.now-Math.max(m.metrics.lastXpMs || 0,t.start)>45000) return false;
+    const prior=db.yields?.[p.wcid];
+    if (!prior || prior.n<3 || c.now-prior.at>=3600000 || prior.mean>t.mean*1.1) return false;
+    if (!t.back && t.toward) {
+      const before=distance(host.snap.pose,t.toward);
+      return before>100 && before-distance(p,t.toward)<p.distance*.5;
+    }
+    const delta=distance(p,t.home)-distance(host.snap.pose,t.home);
+    return (t.back?-delta:delta)<p.distance*.5;
+  }
+  function canExplore(ground) {
+    const run=db.smaller;
+    return !!(!db.outing && context()==="outside" && ground && run?.kills>=16 &&
+      c.now-run.start>=300000 && c.now-run.at<=90000 && distance(host.snap.pose,ground)<=75 &&
+      m.lossAt==null && !m.recentDeaths?.some(at=>c.now-at<600000) && !(m.cooldown.outing>c.now));
+  }
+  // One occasional return toward an area with substantially more
+  // evidence than home. Count only this character's recent paid sites,
+  // limit the influence of any one spot and never target the death area.
+  function siteLevel(p) {
+    if (p.level>0) return p.level;
+    const row=p.estimatedType && m.types?.[p.estimatedType];
+    if (row?.level>0 && !row.variable) return row.level;
+  }
+  function previousGround(ground,run,budget=0) {
+    if (m.cooldown.priorField>c.now || !(run.high>0 && run.high<.7*m.level)) return;
+    const mean=run.total/run.kills;
+    // A search that has already earned a wider radius may use a few
+    // higher-paying sites for direction only. It cannot enlarge the
+    // radius. Look farther back, keeping farther from a recent death.
+    const horizon=budget?7200000:3600000;
+    const sites=Object.values(m.sites || {}).filter(p=>p.kills>0 && p.xp>0 && p.at<=c.now &&
+      c.now-p.at<horizon && !isEnvCellId(p.objCellId) && !(m.danger[tile(p)]>c.now) &&
+      (!budget || p.xp/p.kills>mean*1.2) &&
+      !(siteLevel(p)>.8*m.level) && (!m.deathSite || isEnvCellId(m.deathSite.objCellId) ||
+        distance(p,m.deathSite)>(budget?300:150) || c.now-m.recentDeaths?.at(-1)>=horizon));
+    if (sites.length<(budget?2:4)) return;
+    const support=center=>{
+      let visits=0,kills=0,total=0,assessed=0;
+      for (const p of sites) if (distance(p,center)<=100) {
+        const n=Math.min(5,p.kills);
+        visits++;
+        kills+=n;
+        total+=n*p.xp/p.kills;
+        if (siteLevel(p)>0) assessed++;
+      }
+      return {visits,kills,total,assessed};
+    };
+    const local=support(ground);
+    if (budget && local.kills>=3) return;
+    let best,score=0;
+    for (const p of sites) {
+      const d=distance(p,ground);
+      if (!(d>240 && d<=(budget || 800))) continue;
+      const r=support(p);
+      if (!r.assessed || r.total<2*local.total) continue;
+      if (budget ? r.visits<2 || r.kills<3 : r.visits<4 || r.kills<16 || r.total<.9*mean*r.kills) continue;
+      const value=r.total/(1+d/600)/(1+(c.now-p.at)/horizon);
+      if (value>score) {score=value;best={toward:pos(p),distance:d,support:r.kills,local:local.kills};}
+    }
+    return best;
+  }
+  function outing(ground,ready,unsafe) {
+    const pose=host.snap.pose;
+    if (context()!=="outside") return endSearch("interior");
+    if (!db.outing) {
+      const run=db.smaller;
+      if (!ready || unsafe || !canExplore(ground)) return;
+      const prior=(!db.range || c.now-db.range.at>=2700000) && previousGround(ground,run);
+      const depth=prior ? clamp(Math.ceil((prior.distance-200)/180),1,3) :
+        run.high>0 && run.high<.7*m.level && db.range && c.now-db.range.at<2700000 ?
+        clamp(db.range.count-1,0,3) : 0;
+      const radius=300+180*depth, outbound=75000+30000*depth;
+      const destination=prior || depth>0 && previousGround(ground,run,radius);
+      db.outing={home:pos(ground),start:c.now,mean:run.total/run.kills,kills:0,total:0,better:0,peak:0,
+        rate:run.total/Math.max(1,c.now-run.start),radius,outbound,duration:outbound+75000+20000*depth};
+      m.cooldown.outing=c.now+720000+120000*depth;
+      if (destination) {
+        db.outing.toward=destination.toward;
+        m.cooldown.priorField=c.now+3600000;
+      }
+      c.emit("outing-start",{kills:run.kills,mean:db.outing.mean,radius,
+        ...(destination && {basis:prior?"frequency":"yield",distance:destination.distance,
+          support:destination.support,local:destination.local})});
+      delete db.smaller;
+    }
+    const t=db.outing, d=distance(pose,t.home);
+    t.peak=Math.max(t.peak,Math.round(d));
+    if (!t.unsafe && (unsafe || t.toward && m.danger[tile(t.toward)]>c.now)) {
+      t.unsafe=true;
+      t.reason=typeof unsafe==="string"?unsafe:"hazard";
+    }
+    const last=Math.max(m.metrics.lastXpMs || 0,t.start);
+    if (c.now-last>=90000) t.dry=true;
+    if (c.now-t.start>=deadline(t) || m.danger[tile(t.home)]>c.now) return endSearch("expired");
+    // An equally productive new area can be the start of the next search.
+    // Require several encounters at its edge and compare both rewards
+    // and pace with what this player actually earned before setting out.
+    // Near home, a short run must be clearly faster to justify staying.
+    // Discount the first reward because arrival time isn't a fight interval.
+    const edge=t.edge, pace=t.radius===300?1.25:.8;
+    if (ready && !t.unsafe && !t.dry && atEdge(t,d) && edge?.kills>=3 && c.now-edge.last<=25000 &&
+        (!edge.center || distance(pose,edge.center)<=120) && edge.total/edge.kills>=.9*t.mean &&
+        (edge.total-edge.initial)/Math.max(12000,c.now-edge.start)>=pace*t.rate)
+      return endSearch("settled");
+    if (!t.back && (t.unsafe || t.dry || d>=(t.radius ?? 300) || c.now-t.start>=(t.outbound ?? 75000))) {
+      t.back=true;
+      const reason=t.unsafe ? t.reason || "retreat" : t.dry?"dry":d>=(t.radius ?? 300)?"distance":"time";
+      c.emit("outing-return",{unsafe:!!t.unsafe,dry:!!t.dry,distance:d,reason});
+    }
+    if (t.back && d<=55) return endSearch("home");
+    return t;
+  }
+  // Continue a local search only after a kill paired with a sheet gain.
+  // Average reward, repeat success, distance and age compete here. A new
+  // area with no history is still eligible for ordinary exploration.
+  function huntingGround() {
+    // After a death, seek a nearby known source of XP while recovering.
+    // Expire this longer look back on the first actual sheet gain.
+    const recovering=m.lossAt!=null && c.now-m.lossAt<600000;
+    if (context()!=="outside" && !recovering) return;
+    const pose=host.snap.pose;
+    let best, value=0;
+    for (const site of Object.values(m.sites || {})) {
+      const age=c.now-site.at;
+      if (!(site.xp>0 && site.kills>0 && age>=0 && (recovering || age<180000)) || isEnvCellId(site.objCellId) ||
+          siteLevel(site)>m.level*1.2 || m.danger[tile(site)]>c.now) continue;
+      const d=distance(pose,site);
+      if (!(d<240)) continue;
+      const score=Math.log1p(site.xp/site.kills)*Math.min(2,Math.sqrt(site.kills))*
+        (recovering?1/(1+age/3600000):1-age/180000)/(1+d/120);
+      if (score>value) {best=site; value=score;}
+    }
+    if (best) return {...best,until:recovering?m.lossAt+600000:best.at+180000};
+  }
+  // Many visible, individually novel objects can share the same bad
+  // approach. Budget optional stops across targets, using played time so
+  // that reconnecting doesn't buy another round of attempts.
+  function exploreField() {
+    // A successful hunt is new evidence for continuing the search nearby.
+    // A conversation reward alone does not imply a productive hunting area.
+    if (huntingGround() || db.outing && context()==="outside" && c.now-db.outing.start<deadline(db.outing)) return true;
+    if (context()!=="outside") return false;
+    let attempts=0, misses=0, spent=0;
+    for (let i=db.episodes.length-1;i>=0;i--) {
+      const e=db.episodes[i];
+      if (e.at<=m.progress || c.now-e.at>=300000) break;
+      if (e.kind!=="effect" || !String(e.from).includes(",") ||
+          !["talk","read","open","shop","portal"].includes(e.action)) continue;
+      attempts++;
+      if (e.approach || e.result==="unconfirmed") misses++;
+      spent+=e.duration || 0;
+      if (misses>=3 || attempts>=5 || spent>=65000) return true;
+    }
+    return false;
+  }
+  // A single bad crossing can block many unrelated destinations. Learn
+  // that pattern from movement outcomes even as the current goal changes.
+  // Never suppress an untried interaction or infer a blocked quest.
+  function loop(from) {
+    if (context()!=="inside" || c.now-m.progress<180000) return;
+    const rooms=new Set([from]),targets=new Set();
+    let count=0;
+    for (let i=db.episodes.length-1;i>=0;i--) {
+      const e=db.episodes[i];
+      if (e.at<=m.progress || c.now-e.at>240000 || e.kind==="acquired" ||
+          e.kind==="transfer" || e.kind==="receipt" && e.action==="door" && e.ok) break;
+      if (e.kind!=="effect") continue;
+      if (!e.approach || e.changed || e.discoveries!==m.metrics.discoveries ||
+          e.result==="lost" || !isEnvCellId(Number(e.from)) || !isEnvCellId(Number(e.to))) break;
+      rooms.add(e.from);
+      rooms.add(e.to);
+      if (rooms.size>3) break;
+      targets.add(e.action+":"+e.target);
+      if (++count>=5 && targets.size>=3 && (e.from===from || e.to===from)) return targets;
+    }
+  }
+  // An outside cell can be an enclosed porch. A route to an outside
+  // coordinate and a transition back onto that same porch are no proof
+  // that the player has reached open ground.
+  function stranded(here) {
+    if (context()!=="outside" || c.now-m.progress<=180000) return false;
+    const points=new Set(), cells=new Set([here]);
+    let attempts=0, spent=0;
+    for (let i=db.episodes.length-1;i>=0;i--) {
+      const e=db.episodes[i];
+      if (e.at<=m.progress || c.now-e.at>240000 || e.kind==="acquired" || e.kind==="transfer") break;
+      if (e.kind!=="effect") continue;
+      if (e.discoveries!==m.metrics.discoveries || !["scout","leave","revisit"].includes(e.action)) break;
+      cells.add(e.from); cells.add(e.to);
+      if (cells.size>5) break;
+      if (e.action==="leave" && e.result==="success") continue;
+      if (!e.approach || e.changed || e.result==="lost") break;
+      if (!String(e.from).includes(",")) continue;
+      if (here!==e.from || String(e.to).includes(",") && e.to!==here ||
+          !(Math.abs(e.startZ-host.snap.pose.z)<1.5)) break;
+      attempts++;
+      spent+=e.duration || 0;
+      points.add(e.target);
+      if (attempts>=5 && points.size>=3 && spent>=60000) return true;
+    }
+    return false;
+  }
+  function receipt(p,ok) {
+    if (p.interrupted) return;
+    const kind=p.kind;
+    if (p.interaction || kind==="portal" || kind==="shop") return;
+    const target=p.wcid || p.itemWcid || 0;
+    // A door is acknowledged here only after a state change. Generic
+    // actuator receipts use the existing controller's positive checks.
+    evidence(target,context()+":"+kind,ok);
+    episode("receipt",{action:kind,target,ok});
+  }
+  function access(item,portal) {
+    const observation=db.effects["access:"+item+":"+portal];
+    if (!observation) return 0;
+    return 12*(2*observation.wins-observation.tries)/(observation.tries+2);
+  }
+  function selected(g) {
+    if (g.outing==="out" && db.outing && Number.isFinite(g.bearing)) db.outing.heading ??= g.bearing;
+    g.fromTile=tile(host.snap.pose);
+    g.startZ=host.snap.pose.z;
+    g.startDiscoveries=m.metrics.discoveries;
+    g.region=context();
+    if (g.plan) {
+      db.plans++;
+      c.emit("plan",{id:g.plan.id,steps:g.plan.steps});
+    }
+  }
+  function outcome(g,result) {
+    if (!g.region || g.learned || ["contact","interrupted","unsafe"].includes(result)) return;
+    g.learned=true;
+    const routeKey=g.fromTile+":"+g.key;
+    const arrived=result==="success";
+    const failedApproach=!g.issued && ["blocked","timeout","lost"].includes(result);
+    const route=db.routes[routeKey] ??= {misses:0};
+    if (route.discoveries!==m.metrics.discoveries) route.misses=0;
+    route.discoveries=m.metrics.discoveries;
+    route.at=c.now;
+    if (failedApproach) route.misses++;
+    else if (arrived || g.issued) route.misses=0;
+    trim(db.routes,160);
+    const changed=g.changed ?? (arrived && (m.lastXp>g.xp || m.metrics.discoveries>g.startDiscoveries ||
+      ["give","take","retrieve","unlock","read","portal","leave"].includes(g.kind)));
+    const kind=g.region+":"+(failedApproach?"approach":g.kind);
+    const target=g.wcid || tile(g);
+    const {tries,surprise}=evidence(target,kind,changed);
+    // Incorporate both intrinsic progress and prediction error, discounted
+    // by evidence count. No amount of repeated success can farm novelty.
+    const reward=clamp((changed ? .75 : arrived ? -.15 : -.45)+
+      (arrived?(.18+surprise*.25)/Math.sqrt(tries):0)-Math.min(.3,(c.now-g.start)/180000),-1,1);
+    const skill=db.skills[kind] ??= {value:0,n:0};
+    skill.value+=(reward-skill.value)/Math.sqrt(1+ ++skill.n);
+    db.updates++;
+    if (g.plan && (!arrived || g.kind==="hunt")) {
+      const job=requestFor(g.plan.id);
+      if (job && !failedApproach) credit(job,g.kind,reward);
+    }
+    const fields={target,action:g.kind,from:g.fromTile,to:tile(host.snap.pose),result,duration:c.now-g.start,startZ:g.startZ,
+      discoveries:m.metrics.discoveries,approach:failedApproach,changed,score:Math.round(100*reward)};
+    episode("effect",fields);
+    c.emit("player-learning",fields);
+    if (g.kind==="portal" && (arrived || g.errorCode) && g.recheck && lastDelivery && c.now-lastDelivery.at<600000) {
+      const id=lastDelivery.item+":"+g.wcid;
+      evidence(id,"access",arrived);
+      episode("access",{item:lastDelivery.item,portal:g.wcid,arrived});
+      lastDelivery=undefined;
+    }
+  }
+  return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,search,searched,pickup,observe,leads,targets,
+    reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,canExplore,outing,offCourse,caution,loop,stranded,selected,outcome,responses,receipt,
+    accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
+}

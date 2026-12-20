@@ -6,7 +6,9 @@ import { worldX, worldY } from "../nav_frame.js";
 import { clearOfPortals, doorCost } from "./doors.js";
 import { distance } from "./trail.js";
 
-function centre(graph, objCellId) {
+// Graph positions are in world metres. Player goals use the destination
+// cell's landblock-local coordinates, which can be negative indoors.
+export function centre(graph, objCellId) {
   const { x,y,z } = graph.get(objCellId).pos;
   return { objCellId, x: x - worldX(objCellId,0), y: y - worldY(objCellId,0), z };
 }

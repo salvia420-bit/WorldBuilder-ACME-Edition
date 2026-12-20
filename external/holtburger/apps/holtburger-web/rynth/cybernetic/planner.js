@@ -1,7 +1,7 @@
 // Pure planning. Static rows are hypotheses. Only an observed GUID can become
 // the target of an interaction, and a name alone never authorizes a transfer.
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
-import { findPath, findExitPath, toLegs, isUprightDoor, walkableExitDoor, edgeKey } from "../indoor_router.js";
+import { findPath, findExitPath, toLegs, isUprightDoor, walkableExitDoor, edgeKey, isDropEdge } from "../indoor_router.js";
 import { count, needsShop, outOfKits, marketRoute, healingKit, lowKit, kitLimit, kitTarget, retrySupplier, reserveKit, paidOffers } from "./economy.js";
 import { utility, random } from "./memory.js";
 import { distance, outdoorTile } from "./trail.js";
@@ -163,9 +163,14 @@ function street(graph, cell, excludeEdges, approachFrom, avoid, heightAt) {
         if (balcony && Number.isFinite(floor) && Math.abs(floor-approachFrom.z)<.8 &&
             Math.abs(floor-bottom)>1.5) continue;
       }
-      const alternate = approachFrom?.kind === "leave" && metres > 1;
+      // A free choice of exit can prefer a ground-level landing over
+      // an open balcony. A named exit continues to keep its exact door.
+      const chooseGround=approachFrom?.kind==="leave" && approachFrom.preferGround && heightAt;
+      const landing=chooseGround ? heightAt(worldX(outside.lb,outside.x),worldY(outside.lb,outside.y)) : null;
+      const elevated=Number.isFinite(landing) && Math.abs(bottom-landing)>1.5;
+      const alternate = approachFrom?.kind === "leave" && !chooseGround && metres > 1;
       const score = travel + (door.passage?.cost ?? 0) + metres +
-        (balcony || aboveStreet ? 96 : 0) + (retry ? 48 : 0) + (alternate ? 1000 : 0);
+        (elevated?256:balcony || aboveStreet ? 96 : 0) + (retry ? 48 : 0) + (alternate ? 1000 : 0);
       if (!best || score < best.score)
         best = { path, exitCell, exitDoor: door, outside: { ...outside, arriveM: 1 }, score };
     }
@@ -355,6 +360,33 @@ function hallDescent(graph, start, end, excludeEdges) {
   return findPath(graph,start,end,{ bodySized:true,excludeEdges,edgePenalty,walkableOverrides:shafts });
 }
 
+// Combat or a newly visible target can interrupt a crossing. The room ID
+// often changes on the first step. Rejoin the flight at the nearest segment
+// at the observed height, in the direction of the newly planned path.
+function resumeStairs(graph,pose,path,exitDoor) {
+  const room=graph.get(path[0]);
+  if (!room?.stairs) return;
+  const x=worldX(pose.objCellId,pose.x),y=worldY(pose.objCellId,pose.y);
+  let best=1.65, match;
+  for (const [other,points] of room.stairs) {
+    if (isDropEdge(room,graph.get(other)) || !room.neighbors.includes(other)) continue;
+    const first=points[0].z,last=points.at(-1).z;
+    if (!(pose.z>Math.min(first,last)+.45 && pose.z<Math.max(first,last)-.45)) continue;
+    for (let i=1;i<points.length;i++) {
+      const a=points[i-1],b=points[i],dx=b.x-a.x,dy=b.y-a.y;
+      const t=Math.max(0,Math.min(1,((x-a.x)*dx+(y-a.y)*dy)/(dx*dx+dy*dy)));
+      const dz=pose.z-a.z-t*(b.z-a.z);
+      const d=Math.hypot(x-a.x-t*dx,y-a.y-t*dy,dz);
+      if (Math.abs(dz)<.75 && d<best) {
+        best=d;
+        match=path[1]===other ? {ids:path,skip:i} : {ids:[other,...path],skip:points.length-i};
+      }
+    }
+  }
+  if (match)
+    return toLegs(graph,match.ids,{doorways:true,lastCentre:false,exitDoor}).slice(match.skip);
+}
+
 export function route(graph, pose, goal, excludeEdges, heightAt) {
   const edgePenalty = (a,b) => doorCost(graph,a,b) + (goal.hub && goal.occupied?.includes(b) ? 24 : 0);
   if (goal.kind === "retrace") {
@@ -382,8 +414,11 @@ export function route(graph, pose, goal, excludeEdges, heightAt) {
   }
   if (!graph) return null;
   if (goal.kind === "leave") {
-    const exit = street(graph, pose.objCellId, excludeEdges, goal);
-    return exit && [...toLegs(graph, exit.path, { doorways: true, exitDoor: exit.exitDoor }), exit.outside];
+    const exit = street(graph, pose.objCellId, excludeEdges, goal,undefined,heightAt);
+    if (!exit) return exit;
+    const through=resumeStairs(graph,pose,exit.path,exit.exitDoor) ??
+      toLegs(graph,exit.path,{doorways:true,exitDoor:exit.exitDoor});
+    return [...through,exit.outside];
   }
   let path = findPath(graph, pose.objCellId, goal.objCellId, { bodySized: true, excludeEdges, edgePenalty });
   if (!path && goal.hub && pose.objCellId >>> 16 === goal.hub &&
@@ -392,8 +427,10 @@ export function route(graph, pose, goal, excludeEdges, heightAt) {
   if (!path) return null;
   if (goal.minZ!=null && (!Number.isFinite(goal.z) || goal.z<goal.minZ ||
       !path.every(id=>inSection(graph,id,goal.minZ)))) return null;
-  if (goal.kind === "shop") return [...toLegs(graph, path, { doorways: true, lastCentre: false }), end];
-  if (goal.dungeon || path.some((id,i) => i && doorCost(graph,path[i-1],id)))
+  const resumed=resumeStairs(graph,pose,path);
+  if (resumed) return [...resumed,end];
+  if (goal.kind === "shop" || goal.dungeon || path.some((id,i) => i &&
+      (graph.get(path[i-1])?.stairs?.has(id) || doorCost(graph,path[i-1],id))))
     return [...toLegs(graph, path, { doorways: true, lastCentre: false }),end];
   const legs = toLegs(graph, path).slice(1).map(l => ({ ...l, arriveM: 1.65 }));
   if (goal.kind !== "scout" || !legs.length) legs.push(end);

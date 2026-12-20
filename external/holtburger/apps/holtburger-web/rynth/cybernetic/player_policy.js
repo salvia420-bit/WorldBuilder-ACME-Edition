@@ -1,0 +1,218 @@
+// Only the protocol's property, category and equip-slot enums belong here.
+// Template numbers, names, prices and level bands are observations.
+import { meets, wieldRequirements } from "./armor.js";
+import { vendorPurchasePrice, vendorSaleCredit } from "../../plugins/commerce_logic.js";
+
+export function fraction(vital) {
+  return vital?.max > 0 && vital.current >= 0 && vital.current <= vital.max ? vital.current / vital.max : 0;
+}
+
+export function hostile(flags, type) {
+  return Number.isInteger(flags) && (flags & 0x10) !== 0 && !(flags & (8|0x200|0x1000|0x40000)) && type === 16;
+}
+
+// Risky probes are short, close, solitary, and require a way back.
+// A disappearing level never licenses an otherwise unsafe pull.
+export function engage(p, {hp, stamina, level, crowd, retreat, escaping, ready, defended, probing, waiting}) {
+  if (!ready || escaping || !p || p.kind !== "creature" || !(p.distance >= 0) ||
+      !hostile(p.flags,p.type) || hp < .5 || stamina < .18) return false;
+  if (defended && p.distance < 5) return true;
+  if (p.avoid || hp < .72 || stamina < .4 || crowd > 2 || !(level > 0)) return false;
+  if (p.level > 0) return p.level <= Math.max(level + 1, level * 1.2) && p.distance <= 24;
+  return !!(retreat && !waiting && crowd === 1 && hp >= (probing ? .8 : .92) &&
+    stamina >= (probing ? .55 : .75) && p.distance <= 7);
+}
+
+export function advance(stats, weaponSkill, blocked) {
+  const choices = [];
+  for (const [group, ids] of [["vitals",[1,3]],["attributes",[2,1,4,3]],
+                             ["skills",[weaponSkill,6,7,21]]]) {
+    for (const id of new Set(ids)) {
+      const row = stats[group]?.[id], key = group+":"+id;
+      if (!row || (group === "skills" && !(row.training >= 2)) || !Number.isInteger(row.ranks) ||
+          !(Number.isSafeInteger(row.nextCost) && row.nextCost > 0) ||
+          blocked(key)) continue;
+      const weight = group === "vitals" && id === 1 ? 3 : group === "skills" && id === weaponSkill ? 2 : 1;
+      choices.push({group,id,key,before:row.ranks,cost:row.nextCost,score:row.nextCost/weight});
+    }
+  }
+  // Compare before checking the balance. Filtering first spends every
+  // small payout on the cheapest rank and can starve health and weapon
+  // training. The weights bound the wait to at most three times the
+  // cheapest valid cost. Recheck the live sheet before each purchase.
+  const first=choices.sort((a,b)=>a.score-b.score)[0];
+  return first && Number.isSafeInteger(stats.unspentXp) && first.cost<=stats.unspentXp ? first : undefined;
+}
+
+// Appraisals can spell out a property instead of using its numeric key.
+// The client exposes four triples of requirement, skill and threshold.
+const wearFields=new Map([158,270,273,276].flatMap((base,i)=>
+  ["WieldRequirements","WieldSkillType","WieldDifficulty"].map((name,j)=>
+    [base+j,name+(i?String(i+1):"")])));
+
+export function inspectItem(h, item) {
+  const guid = item.guid, a = h.TryGetObjectAppraisal(guid);
+  if (!a?.identifySuccess || a.guid !== guid) return;
+  const props = a.properties || {};
+  const prop = (id,name=wearFields.get(id)) => props.ints?.[name] ?? props.ints?.[id] ?? h.TryGetObjectIntProperty(guid,id);
+  const flags = h.TryGetObjectDescFlags(guid);
+  const protectedItem = !!(item.attuned || item.bonded || prop(114,"Attuned") || prop(33,"Bonded") ||
+    flags & 0x11000000 || props.bools?.Retained || props.bools?.[91] || h.TryGetObjectBoolProperty?.(guid,91) ||
+    ["Quest","QuestRestriction","Inscription",33,37,7].some(k=>props.strings?.[k] ||
+      typeof k==="number" && h.TryGetObjectStringProperty?.(guid,k)) ||
+    a.spellBook?.length || prop(188) || prop(257) || prop(259));
+  const booster = prop(89,"BoosterEnum"), boost = prop(90,"BoostValue");
+  // Charges change in the inventory before an old appraisal is replaced.
+  const live=h.TryGetObjectIntProperty(guid,92), snapshot=prop(92,"Structure");
+  const charges=Number.isInteger(live) && live>=0 ? Math.min(live,snapshot ?? live) : snapshot;
+  const kit = props.floats?.HealkitMod ?? props.floats?.[100] ?? h.TryGetObjectDoubleProperty?.(guid,100);
+  const weapon = a.weaponProfile;
+  const lesson=item.itemType===0x2000 && (props.dids?.Spell ?? props.dids?.[28] ??
+    h.TryGetObjectDataIdProperty?.(guid,28));
+  const conversion=props.floats?.ManaConversionMod ?? props.floats?.[144];
+  const role = protectedItem ? undefined :
+    (flags & 0x8000 || item.itemType === 32) && boost > 0 && [2,4].includes(booster) ?
+    (booster === 2 ? "health" : "stamina") : kit > 0 && charges > 0 ? "kit" : undefined;
+  return { ...item, flags, protectedItem, role, boost, charges,
+    validLocations:item.validLocations || prop(9,"ValidLocations"),
+    requirements:wieldRequirements(prop), armor:prop(28,"ArmorLevel"),
+    ...(Number.isFinite(conversion) && {conversion}),
+    ...(Number.isSafeInteger(lesson) && lesson>0 && lesson<=0x7fffffff && {lesson}),
+    skill:weapon?.weapon_skill || prop(48,"WeaponSkill") || item.weaponSkill,
+    damage:weapon?.damage, variance:weapon?.damage_variance };
+}
+
+const wearMask=row=>row.itemType===1 ? 0x100000 : row.validLocations;
+
+export function upgrade(items, known, stats, blocked) {
+  const choices = [];
+  const score = item => {
+    if (!item) return 0;
+    if (item.itemType === 1) {
+      if (!(item.validLocations & 0x100000) || !(stats.skills?.[item.skill]?.training >= 2) ||
+          !(item.damage > 0 && item.variance >= 0 && item.variance <= 1)) return 0;
+      return item.damage * (1-item.variance/2);
+    }
+    return [2,4].includes(item.itemType) && item.armor > 0 ? item.armor : 0;
+  };
+  for (const item of items) {
+    const row = known.get(item.guid);
+    if (item.equipMask || !row || !score(row) || blocked("equip:"+item.guid) ||
+        !meets(row.requirements,stats)) continue;
+    const mask = wearMask(row);
+    if (!mask || mask & ~0x307f21 || blocked("wear:"+mask)) continue;
+    const worn = items.filter(i=>i.equipMask & mask);
+    if (worn.length && (worn.length !== 1 || worn[0].equipMask !== mask)) continue;
+    // A protected armor candidate cannot take part in an occupied-slot
+    // exchange. Do not let it hide a usable find or consume the slot retry.
+    if (worn.length && row.protectedItem && [2,4].includes(row.itemType)) continue;
+    const old = known.get(worn[0]?.guid);
+    if (worn.length && (!score(old) || old.protectedItem || old.itemType !== item.itemType ||
+        score(row) <= score(old)*1.1)) continue;
+    choices.push({guid:item.guid,mask,gain:score(row)-score(old)});
+  }
+  return choices.sort((a,b)=>b.gain-a.gain)[0];
+}
+
+// The same appraisal and wear checks apply on the ground and in the pack.
+// Leave space for requests and recovery. Never discard anything to make room.
+export const roomForDrops=free=>free>8;
+export function ordinaryDrop(h,guid,items,known,stats,free) {
+  const type=h.TryGetObjectIntProperty(guid,1);
+  const wcid=h.TryGetObjectWcid(guid);
+  if (!roomForDrops(free) || !wcid || ![1,2,4,32,64,128,0x400000].includes(type)) return "skip";
+  const same=items.filter(i=>i.wcid===wcid);
+  if (type===64) {
+    const size=h.TryGetObjectIntProperty(guid,12);
+    return same.length<2 || size>0 && same.some(i=>i.maxStackSize-i.stackSize>=size) ? "pickup":"skip";
+  }
+  const gear=[1,2,4].includes(type);
+  if (gear && free<=12) return "skip";
+  const flags=h.TryGetObjectDescFlags(guid);
+  if (type===128 && !(flags&0x8000)) {
+    // Novel miscellaneous items can establish a source. Stop taking
+    // samples once there are two, or when pack space is at a premium.
+    return free>48 && same.length<2?"pickup":"skip";
+  }
+  const row=inspectItem(h,{guid,wcid,itemType:type,equipMask:0});
+  if (!row) return "pending";
+  if (gear) {
+    const candidates=new Map(known);
+    candidates.set(guid,row);
+    // Compare this find only with spares for the same location. A large
+    // armor gain elsewhere cannot disqualify a weapon or another slot.
+    // Keep every worn piece in the check for conflicts and protected gear.
+    const mask=wearMask(row);
+    const competing=items.filter(i=>i.equipMask || wearMask(known.get(i.guid) || i)===mask);
+    const next=upgrade([...competing,row],candidates,stats,()=>false);
+    return next?.guid===guid?"pickup":"skip";
+  }
+  if (!row.role) return "skip";
+  const kit=row.role==="kit";
+  let supply=0;
+  for (const stock of known.values()) if (stock.role===row.role)
+    supply+=kit?stock.charges:stock.stackSize || 1;
+  return supply<(kit?12:4)?"pickup":"skip";
+}
+
+export function balance(h, items, currency) {
+  if (currency) return items.filter(i=>i.wcid===currency).reduce((n,i)=>n+i.stackSize,0);
+  const value = h.TryGetObjectIntProperty(h.GetPlayerId(),20);
+  if (Number.isSafeInteger(value) && value >= 0) return value;
+  const coins = items.filter(i=>i.itemType===64);
+  if (new Set(coins.map(i=>i.wcid)).size!==1 || coins.some(i=>!(i.value>0))) return;
+  return coins.reduce((n,i)=>n+i.value,0);
+}
+
+// Limit exposure to a single unit, keep a reserve and stop trading on a
+// discrepant receipt. The next session must open the vendor again.
+export function trade(vendor, profile, items, known, loot, money, offers, free) {
+  if (!Number.isSafeInteger(money) || money<0 || !vendor || vendor.alternateCurrencyWcid == null) return;
+  const currency = vendor.alternateCurrencyWcid;
+  for (const i of vendor.items) {
+    const row = offers.get(i.itemGuid);
+    if (!row?.role || row.wcid!==i.wcid || !i.wcid || i.wcid===currency || !i.itemGuid ||
+        !(vendor.sellMultiplier>0 && i.value>0 && free>4) || i.stackSize!==1) continue;
+    const cost = vendorPurchasePrice(i,vendor,1);
+    const count = items.filter(x=>x.wcid===i.wcid).reduce((n,x)=>n+x.stackSize,0);
+    if (Number.isSafeInteger(cost) && cost>0 && cost<=money/5 && count<2)
+      return {kind:"buy",item:i.itemGuid,wcid:i.wcid,currency,money,cost,count};
+  }
+  if (currency || !(vendor.buyMultiplier>0) || !profile || profile.vendorGuid!==vendor.vendorGuid) return;
+  for (const item of items) {
+    const row = known.get(item.guid);
+    if (!loot.has(item.guid) || !row || row.protectedItem || row.flags == null || item.equipMask ||
+        item.stackSize!==1 || ![1,2,4].includes(item.itemType) || !(item.value>0) ||
+        !(item.itemType & profile.buyAcceptCategories) || !(item.value >= profile.minValue && item.value <= profile.maxValue) ||
+        !items.some(i=>i.equipMask && i.itemType===item.itemType && i.wcid===item.wcid &&
+          i.validLocations===item.validLocations && (item.itemType===1 ?
+          known.get(i.guid)?.damage>=row.damage : known.get(i.guid)?.armor>=row.armor))) continue;
+    const credit = vendorSaleCredit(item,vendor,1);
+    if (Number.isSafeInteger(credit) && credit>0)
+      return {kind:"sell",item:item.guid,wcid:item.wcid,currency,money,cost:-credit,count:1};
+  }
+}
+
+export function receipt(order, items, known, stats, money) {
+  switch (order.kind) {
+    case "raise": return stats[order.group]?.[order.id]?.ranks > order.before;
+    case "repack": return items.some(i=>i.guid===order.guid && i.wcid===order.wcid &&
+      i.equipMask===0 && i.containerId===order.pack);
+    case "unwear": return items.some(i=>i.guid===order.guid && i.wcid===order.wcid && i.equipMask===0);
+    case "equip": return items.some(i=>i.guid===order.guid && (!order.wcid || i.wcid===order.wcid) &&
+      (order.change ? i.equipMask===order.mask : (i.equipMask & order.mask)===order.mask));
+    case "heal": {
+      const item = items.find(i=>i.guid===order.item);
+      const used = !item || (order.kit ? known.get(order.item)?.charges : item.stackSize)<order.count;
+      return used && stats.vitals[order.vital]?.current>order.before;
+    }
+    case "buy":
+    case "sell": {
+      const changed = order.kind==="buy" ?
+        items.filter(i=>i.wcid===order.wcid).reduce((n,i)=>n+i.stackSize,0)===order.count+1 :
+        !items.some(i=>i.guid===order.item);
+      return changed && money===order.money-order.cost;
+    }
+    default: return false;
+  }
+}

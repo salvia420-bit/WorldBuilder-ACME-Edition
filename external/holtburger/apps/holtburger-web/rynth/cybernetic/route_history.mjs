@@ -26,7 +26,7 @@ function activity(sample,phase,casting,resting) {
 }
 
 export function combatReceipt(levels,e) {
-  const level=levels[e.wcid];
+  const level=levels==null ? e.creatureLevel : levels[e.wcid];
   const matched=Number.isInteger(e.level) && e.level>0 && Number.isInteger(level) && level>0 &&
     (e.creatureLevel===undefined || e.creatureLevel===level);
   return {matched,near:matched && nearLevel(e.level,level),level:matched ? level : undefined};
@@ -189,7 +189,9 @@ export function history(pilot,{levels,world,onChoice,detail=true}={}) {
         finish(type);
       }
       if (type==="run") {
-        valid=!!world && signature(e.sources)===world;
+        valid=world ? signature(e.sources)===world :
+          e.config?.variant==="player" && pilot==="player-"+e.config.profile?.slice(0,32) &&
+          signature(e.sources)===e.config.profile;
         build=e.policy;
         mode=e.routes || "legacy";
         epoch=e.routeEpoch;

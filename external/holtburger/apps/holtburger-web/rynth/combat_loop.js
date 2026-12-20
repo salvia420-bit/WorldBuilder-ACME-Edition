@@ -1192,6 +1192,8 @@ export class RynthCombatLoop {
       const d = scanDist(me, pos); // global frame across outdoor seams; null across indoor landblocks
       if (d == null) continue;
       if (d > (g === this.locked ? keep : perim) || d < minD) continue;
+      // A player policy can withdraw permission on every snapshot, including a lock.
+      if (this.allowTarget && !this.allowTarget(g,d)) continue;
       if (!this.locked && this._avoidPull(g,d,me,pos)) continue;
       let v = null;
       if (vt) {
@@ -1485,7 +1487,7 @@ export class RynthCombatLoop {
       }
       // (VT layer: a lock in sight outside [AttackMinDistance, the disengage
       // range] is dropped at once — _lockOutOfRange.)
-      const why = now - this.lastSeenLockedAt < TARGET_SCAN_GRACE_MS ? this._lockOutOfRange() : "scan grace expired";
+      const why = this.allowTarget ? "player guard" : now - this.lastSeenLockedAt < TARGET_SCAN_GRACE_MS ? this._lockOutOfRange() : "scan grace expired";
       if (!why) return this.locked;
       this.log(`drop target ${this.locked.toString(16)} (${why})`);
       this.locked = 0;

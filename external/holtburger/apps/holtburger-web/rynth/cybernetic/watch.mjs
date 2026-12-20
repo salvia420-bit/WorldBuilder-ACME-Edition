@@ -6,12 +6,13 @@ import { randomBytes } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { watchPanel } from "./watch_panel.mjs";
 
-export function browserOptions(render, headed = false, focus = false) {
+export function browserOptions(render, headed = false, focus = false, wire = false) {
   const args = ["--mute-audio"];
   if (!render) args.push("--disable-gpu");
   else {
     args.push("--disable-renderer-backgrounding", "--disable-background-timer-throttling",
-      "--disable-backgrounding-occluded-windows", focus ? "--window-size=1920,1080" : "--window-size=1280,720");
+      "--disable-backgrounding-occluded-windows", wire ? "--window-size=736,414" :
+      focus ? "--window-size=1920,1080" : "--window-size=1280,720");
     if (!headed && process.platform === "linux")
       args.push("--headless=new", "--use-gl=angle", "--use-angle=gl-egl", "--ignore-gpu-blocklist");
   }
@@ -24,8 +25,9 @@ export function overlayData({ memory, hp, action, state }) {
     xp: m.xp - (m.exitXp || 0), kills: m.kills, deaths: m.deaths };
 }
 
-export async function openViewer(port, gameOrigin, inset = false, focus = false, dashboard) {
-  const codec = focus ? "avc1.64002a" : "vp8";
+export async function openViewer(port, gameOrigin, inset = false, focus = false, dashboard, wire = false) {
+  if (wire && (!dashboard || !focus || inset)) throw new Error("Wire requires the single dashboard");
+  const codec = focus && !wire ? "avc1.64002a" : "vp8";
   const html = readFileSync(new URL("viewer.html", import.meta.url), "utf8").replace("{{codec}}", codec);
   const viewers = new Set();
   const ws = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
@@ -89,9 +91,9 @@ export async function openViewer(port, gameOrigin, inset = false, focus = false,
     url: "http://127.0.0.1:" + port + "/",
     get connected() { return producer?.readyState === WebSocket.OPEN; },
     async attach(page) {
-      const panel=dashboard && await page.evaluateHandle(watchPanel);
+      const panel=dashboard && await page.evaluateHandle(watchPanel, wire);
       try {
-        return await page.evaluate(publishCanvas, {url:"ws://127.0.0.1:"+port+publishPath, inset, focus, codec, panel});
+        return await page.evaluate(publishCanvas, {url:"ws://127.0.0.1:"+port+publishPath, inset, focus, codec, panel, wire});
       } finally { await panel?.dispose(); }
     },
     update(sample) {
@@ -106,7 +108,7 @@ export async function openViewer(port, gameOrigin, inset = false, focus = false,
           console.warn("Skipped gameplay dashboard update");
         }
       }
-      latest = JSON.stringify({...overlayData(sample),dashboard:dashboard ? true:undefined});
+      latest = JSON.stringify({...overlayData(sample),dashboard:dashboard ? true:undefined,wire:wire || undefined});
       for (const client of viewers) if (client.bufferedAmount < 1024 * 1024) client.send(latest);
     },
     close() {
@@ -120,7 +122,7 @@ export async function openViewer(port, gameOrigin, inset = false, focus = false,
 
 // Runs inside the game tab after entering the world. Capture just the 3D
 // canvas, never the page, other windows, system audio or microphone.
-async function publishCanvas({ url, inset, focus, codec, panel }) {
+async function publishCanvas({ url, inset, focus, codec, panel, wire }) {
   const canvas = document.getElementById("canvas");
   if (!canvas?.captureStream || !window.VideoEncoder || !window.MediaStreamTrackProcessor)
     throw new Error("Canvas capture requires Chromium with WebCodecs");
@@ -130,7 +132,8 @@ async function publishCanvas({ url, inset, focus, codec, panel }) {
   const live = panel && window.liveScene3d;
   if (panel && (live?.renderer?.domElement !== canvas || live.liveApiCapture))
     throw new Error("Game capture slot unavailable");
-  const config = focus ? { codec, width: 1920, height: 1080, framerate: 60, bitrate: 12000000,
+  const config = wire ? {codec, width:960, height:540, framerate:12, bitrate:2100000, latencyMode:"realtime"} :
+    focus ? { codec, width: 1920, height: 1080, framerate: 60, bitrate: 12000000,
     bitrateMode: "constant", latencyMode: "realtime", avc: { format: "annexb" } } :
     { codec, width: inset ? 640 : 1280, height: inset ? 360 : 720,
     bitrate: inset ? 1100000 : 4000000, framerate: inset ? 12 : 30,

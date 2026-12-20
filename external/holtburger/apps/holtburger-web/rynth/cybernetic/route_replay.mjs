@@ -68,8 +68,8 @@ function buyerOutcome(j,r,selected) {
 }
 
 export function replayRoutes(root,names,db,{start,end,warmup=12*3600000}={}) {
-  const sites=dungeons(db), reviews=[];
-  const feed=routeFeed(root,names,{...routeWorld(db),onChoice:e=>{
+  const sites=db?dungeons(db):new Map(), reviews=[];
+  const feed=routeFeed(root,names,{...(db ? routeWorld(db) : {}),onChoice:e=>{
     if (e.time<=start || e.time>end) return;
     const {pilot,session,seq,time,at,here,trip,ready,mode,build,epoch}=e;
     const stamp={pilot,session,seq,time,at,here,trip,level:ready?.level,mode,build};

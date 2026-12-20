@@ -91,10 +91,33 @@ function learn(model, pending, reward) {
 // change or portal censors a pending observation. Death ends the trial
 // with the same label as any trip that produced no XP before it ended.
 export function observer(model, record = () => {}, lastXp = 0) {
-  let pending;
+  let pending, player=false;
+  function finish(at,hit) {
+    const trial=pending;
+    pending=null;
+    const shift=learn(model,trial,+hit);
+    record({...trial,reward:+hit,duration:at-trial.at,shift});
+  }
   return (type, e) => {
+    if (type === "session") player=e.variant==="player";
     if (type === "session" || type === "arrival") pending = null;
     if (type === "xp") lastXp = e.at;
+    // Combat interrupts a player's outdoor walk at acquisition. Its XP
+    // cannot have arrived yet. Follow just that lock, within the original
+    // 30 seconds. Sheet changes alone cannot pay for an interrupted walk.
+    if (pending?.contactAt!=null) {
+      if (type==="field-lock" && !pending.contactType && e.at===pending.contactAt && e.wcid>0) {
+        pending.contactType=e.wcid;
+        return;
+      }
+      if (type==="combat-yield") {
+        const hit=pending.contactType>0 && e.wcid===pending.contactType &&
+          e.gain>0 && e.at>pending.contactAt && e.at-pending.at<=30000;
+        return finish(e.at,hit);
+      }
+      if (!["death","retreat","decision","field-lock"].includes(type)) return;
+      finish(e.at,false);
+    }
     if (type === "decision") {
       pending = null;
       // Both a withdrawal and a directed journey deliberately pass up
@@ -106,12 +129,14 @@ export function observer(model, record = () => {}, lastXp = 0) {
     }
     if (!pending) return;
     const dt = e.at - pending.at;
+    if (player && type==="outcome" && e.key===pending.key && e.outcome==="contact" &&
+        (pending.arm==="scout" || pending.arm==="revisit") && dt>=0 && dt<30000) {
+      pending.contactAt=e.at;
+      return;
+    }
     const hit = type === "xp" && e.gain > 0 && dt > 0 && dt <= 30000;
     if (!hit && type !== "death" && !(type === "outcome" && e.key === pending.key)) return;
-    const trial = pending;
-    pending = null;
-    const shift = learn(model, trial, +hit);
-    record({ ...trial, reward: +hit, duration: dt, shift });
+    finish(e.at,hit);
   };
 }
 

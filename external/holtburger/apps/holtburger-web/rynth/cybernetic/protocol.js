@@ -3,12 +3,13 @@
 import * as wasm from "../../pkg/holtburger_web.js";
 import { createLandblockStream } from "../../app/landblock_stream.js";
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
+import { motion } from "./player_motion.js";
 
-export async function connect(account, password) {
+export async function connect(account, password, {bridge, host, port}) {
   await wasm.default();
   await wasm.init_resource_source("../../dist/manifest.json");
   window.__hbSceneWasm = window.__hbWasm = wasm;
-  const h = window.__sessionHandle = await wasm.start_session("ws://127.0.0.1:8080/", "127.0.0.1", 9000, account, password);
+  const h = window.__sessionHandle = await wasm.start_session(bridge, host, port, account, password);
   // start_session resolves only after receiving the character list.
   window.__bootState = "char-list-ready";
   const stream = createLandblockStream({ ...wasm, __hbWasmNs: wasm, METERS_PER_LANDBLOCK: 192, entityMap: new Map() });
@@ -20,7 +21,9 @@ export async function connect(account, password) {
         window.__rynthOnEvent?.(event);
       } finally { event.free(); }
     }
-    for (const update of h.pollEntityUpdates()) update.free();
+    for (const update of h.pollEntityUpdates()) {
+      try { motion(h,update); } finally { update.free(); }
+    }
     h.tickMovement();
     const pose = h.getLocalPlayerPose();
     if (!pose) return;

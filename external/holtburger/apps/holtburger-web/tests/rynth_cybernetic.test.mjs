@@ -2523,7 +2523,7 @@ test("an ontology prior requires matching names and never replaces live position
   assert.ok(unknown.score > prior.score);
 });
 
-test("a non-WASM file fails before creating the campaign or starting a browser", async t => {
+test("an unverified module override fails before creating a campaign or starting a browser", async t => {
   if (Number(process.versions.node.split(".")[0]) < 22) return t.skip("Campaign CLI requires Node 22");
   const { spawnSync } = await import("node:child_process");
   const { fileURLToPath } = await import("node:url");
@@ -2534,7 +2534,7 @@ test("a non-WASM file fails before creating the campaign or starting a browser",
   const script = fileURLToPath(new URL("../rynth/cybernetic/campaign.mjs", import.meta.url));
   const result = spawnSync(process.execPath, [script, "start", "bad-module", "--wasm", script],
     { encoding: "utf8", env: { ...process.env, DERETH_HOME: root }, timeout: 15000 });
-  assert.match(result.stderr, /Invalid WebAssembly module/);
+  assert.match(result.stderr, /Unknown option .--wasm/);
   assert.deepEqual(fs.readdirSync(root), []);
 });
 
@@ -2567,6 +2567,10 @@ test("a saved adaptive campaign learns former sites and exports only the reason 
   createCampaign(root, "grounds", { seed: 7, variant: "adaptive" });
   const store = new Store(root, "grounds");
   t.after(() => store.db.close());
+  // A new character has no checkpoint until its first in-world sample.
+  store.claim();
+  assert.equal(store.memory, null);
+  store.release();
   const street = { objCellId: 0x33d9000a, x: 35, y: 34, z: 52 };
   const memory = freshMemory(7);
   memory.elapsed = 5000;
@@ -4805,6 +4809,22 @@ test("dashboard carries forward only this pilot's verified combat, XP and recent
   assert.equal(stats({ memory }).recent.length,0);
 });
 
+test("wire camera scales the HUD and keeps its canvas endpoint private", async t => {
+  const origin = "http://127.0.0.1:18765";
+  assert.ok(browserOptions(true,false,true,true).args.includes("--window-size=736,414"));
+  await assert.rejects(openViewer(0,origin,false,true,undefined,true), /single dashboard/);
+  const viewer=await openViewer(0,origin,false,true,()=>({}),true);
+  t.after(()=>viewer.close());
+  const args=await viewer.attach({
+    evaluateHandle:(_,small)=>({small,dispose(){}}),
+    evaluate:(_,args)=>args
+  });
+  assert.ok(args.panel.small && args.wire);
+  assert.equal(args.codec,"vp8");
+  const html=await (await fetch(viewer.url)).text();
+  assert.ok(html.includes("vp8") && !html.includes(args.url));
+});
+
 test("focused viewer uses one native 1080p H.264 stream without publishing a game handle", async t => {
   assert.ok(browserOptions(true, false, true).args.includes("--window-size=1920,1080"));
   const viewer = await openViewer(0, "http://127.0.0.1:8765", false, true);
@@ -4864,7 +4884,7 @@ test("canvas feed is opt-in, restricted to local viewers and strips private fiel
   producer.close();
 });
 
-test("series recognizes completed played budgets and a different town cannot reuse an ID", async t => {
+test("legacy series and town selection are refused even with a populated atlas", async t => {
   if (Number(process.versions.node.split(".")[0]) < 22) return t.skip("Campaign CLI requires Node 22");
   const { createCampaign, Store } = await import("../rynth/cybernetic/store.mjs");
   const { spawnSync } = await import("node:child_process");
@@ -4887,9 +4907,10 @@ test("series recognizes completed played budgets and a different town cannot reu
   const series = town => spawnSync(process.execPath, ["--no-warnings", cli, "series", "trial", "--minutes", "1",
     "--academy", "train", "--seed", "2", "--town", town, "--one", "--settle-seconds", "0"],
     { env: { ...process.env, DERETH_HOME: root }, encoding: "utf8", timeout: 10000 });
-  const result = series("Holtburg");
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.stdout.trim().split("\n").map(line => JSON.parse(line).variant),
-    ["explore", "atlas", "adaptive", "baseline"]);
-  assert.match(series("Yaraq").stderr, /settings differ/);
+  for (const town of ["Holtburg","Yaraq"]) {
+    const result = series(town);
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,/Unknown option .--academy/);
+    assert.equal(result.stdout,"");
+  }
 });

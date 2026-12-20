@@ -1,10 +1,11 @@
 // Installed in the focused tab. Paint the margins only when a new
 // observation arrives. Every source frame replaces just the 16:9 centre.
-export function watchPanel() {
+export function watchPanel(small=false) {
   const canvas=document.createElement("canvas");
-  canvas.width=1920;
-  canvas.height=1080;
+  canvas.width=small?960:1920;
+  canvas.height=small?540:1080;
   const g=canvas.getContext("2d",{alpha:false});
+  if (small) g.scale(.5,.5);
   const white="#f6f8f4", muted="#a4bdc0", line="#254149", ice="#62e6c4", gold="#f5c36e";
   const ink="#07161e",red="#ff7d79",blue="#73baff", dim="#122c35";
   const nf=new Intl.NumberFormat("en-US");
@@ -60,7 +61,7 @@ export function watchPanel() {
     text("FIELD LOG",83,78,16,gold,700);
     const progress=ratio((s.total-s.base)/(s.next-s.base));
     text("LEVEL "+s.level,253,42,30,white,700);
-    text(s.next? (100*progress).toFixed(1)+"%  /  LV "+(s.level+1):"MAX LEVEL",736,43,19,gold,700,"right");
+    text(s.next? (100*progress).toFixed(1)+"%  /  LV "+(s.level+1):"XP TARGET UNKNOWN",736,43,19,gold,700,"right");
     bar(254,68,482,10,progress,gold);
     for(let i=1;i<20;i++) fill(254+i*24.1,68,2,10,ink);
     text(fmt(s.total)+" XP",254,99,16,muted);

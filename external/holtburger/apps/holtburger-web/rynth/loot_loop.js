@@ -264,6 +264,10 @@ export class RynthLootLoop {
     this.enabled = opts.enabled !== false;
     // A planner can pause new scans while the current transaction finishes.
     this.deferNewCorpses = false;
+    // Optional sampling policy for confirmed ordinary kills. The planner
+    // can decline a visit, never grant ownership or cancel a transaction.
+    this.allowSearch = null;
+    this.onSearchComplete = null;
     // Optional last check for ordinary loot in an already open corpse.
     this.allowPickup = null;
     this.reserveSlots = 0;
@@ -1007,6 +1011,12 @@ export class RynthLootLoop {
           continue;
         }
       } else if (entry && this._corpseVerdict(g, entry, o, now) !== "loot") continue;
+      if (this.allowSearch && !trophy && !this.reservePickup && entry?.kind === "own" &&
+          !entry.rareHint && !entry.desc?.rare && !this._isOwnCorpse(g, entry) &&
+          !this.allowSearch(g, entry)) {
+        if (this._killAt != null && entry.seenAt >= this._killAt) this._killAt = null;
+        continue;
+      }
       if (!best || d < best.d) best = { guid: g, d, pos };
     }
     if (seen) this._forgetGoneRefusals(seen, pruneBook);
@@ -1222,6 +1232,7 @@ export class RynthLootLoop {
         if (!c) return;
         if (this.reservePickup) this.reservePickup.started = true;
         this.corpse = c.guid;
+        this._beforeSearch = this.lootedCount;
         this._trophyVisit = c.trophy ? { ...c.trophy } : null;
         this._corpseRefusal = null;
         this._openTries = 0;
@@ -1428,6 +1439,11 @@ export class RynthLootLoop {
           if (!this._seenContents.size) this.emptyCorpses++;
         }
         this._assessAt.clear();
+        if (this.onSearchComplete && !this._trophyVisit && !this._ownCorpse && !this.reservePickup) {
+          const entry = this._book.get(this.corpse);
+          if (entry?.kind === "own" && !entry.rareHint && !entry.desc?.rare)
+            this.onSearchComplete(entry, this.lootedCount > this._beforeSearch, this._pickupTries.size > 0);
+        }
         this._finishCorpse(now, `corpse done (${this.lootedCount} looted total)`);
         return;
       }

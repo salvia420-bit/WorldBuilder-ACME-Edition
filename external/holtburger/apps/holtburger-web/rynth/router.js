@@ -76,14 +76,15 @@ import { portalSpaceActive, PORTAL_SPACE_MAX_HOLD_MS } from "./portal_gate.js";
 
 // MoveToPosition stops at a cylinder with a 0.6 m margin. At the
 // Sanamar stairs that left the feet 1.04 m from a 0.45 m waypoint,
-// outside even the fresh completion radius. Only on measured stairs,
-// put that margin past the centreline. Keep testing the actual feet
-// against the original waypoint on the intended floor.
+// outside even the fresh completion radius. For measured stairs and
+// the final step into a requested indoor cell, aim past that margin.
+// Test the actual feet against the original waypoint on the intended floor.
 function moveToLeg(h,l,pose) {
-  if (l.stair && !l.portal && isEnvCellId(l.lb) && isEnvCellId(pose?.objCellId) &&
+  const entering=l.enterCell && pose?.objCellId!==l.lb;
+  if ((l.stair || entering) && !l.portal && isEnvCellId(l.lb) && isEnvCellId(pose?.objCellId) &&
       pose.objCellId>>>16===l.lb>>>16) {
     const dx=l.x-pose.x,dy=l.y-pose.y,d=Math.hypot(dx,dy);
-    if (d>.45 && d<=12)
+    if (d>(entering ? .05 : .45) && d<=12)
       return h.MoveToPosition(l.lb,l.x+.6*dx/d,l.y+.6*dy/d,l.z,true);
   }
   return h.MoveToPosition(l.lb,l.x,l.y,l.z,true);
@@ -133,7 +134,13 @@ export class RynthRouter {
   }
 
   /** Begin following `route` (array of {lb,x,y,z,portal?}). */
-  follow(route, { portalAssist = false } = {}) {
+  follow(route, { portalAssist = false, continuous = false, previous } = {}) {
+    const leg = route.length === 1 && route[0];
+    this._continuous = !!(continuous && leg && !portalAssist && !leg.portal && !leg.stair &&
+      !leg.stitch && !leg.edge && leg.lb && !isEnvCellId(leg.lb));
+    const continuing = !!(this.pendingStop && this._continuous && previous === this.pendingStop &&
+      previous === this.route && !this._inPortalSpace());
+    if (!continuing) this.settleArrival();
     this.route = route.slice();
     this._portalAssist = portalAssist;
     this.leg = 0;
@@ -142,8 +149,26 @@ export class RynthRouter {
     this.failedLegPortal = false;
     this._clearPortalHold();
     this.state = this.route.length ? "WALK" : "DONE";
-    this._beginLeg();
+    // An exception or rejected replacement must never leave the prior
+    // mover running. Preserve the normal reissue policy on initial walks.
+    try {
+      const sent = this._beginLeg();
+      if (!continuing || sent !== false) this.pendingStop = null;
+    } finally {
+      if (this.pendingStop) {
+        this.state = "FAILED";
+        this.settleArrival();
+      }
+    }
     return this;
+  }
+
+  // Only the current route's owner can consume a deferred stop, and only
+  // during this heartbeat. Also settle on the next tick if a caller failed.
+  settleArrival() {
+    if (!this.pendingStop) return;
+    this.pendingStop = null;
+    this.host.StopCompletely();
   }
 
   // Hold this signal across async planning, portal waits and indoor graph
@@ -155,6 +180,8 @@ export class RynthRouter {
   }
 
   cancel() {
+    this.pendingStop = null;
+    this._continuous = false;
     const pending = this._cancellation;
     this._cancellation = null;
     this.state = "IDLE";
@@ -187,6 +214,7 @@ export class RynthRouter {
    *  pose has not jumped yet (the tunnel starts with PlayerTeleport; the
    *  destination position lands later). Resume decides hop vs no-hop. */
   _enterPortalHold(now, pose, why) {
+    this._continuous = false;
     if (pose) {
       [this._portalFromWx, this._portalFromWy] = worldXY(pose.objCellId, pose.x, pose.y);
       this._portalFromValid = true;
@@ -208,11 +236,12 @@ export class RynthRouter {
     return this.state === "DONE" || this.state === "FAILED";
   }
 
-  _beginLeg() {
+  _beginLeg(deferStop = false) {
     const l = this.route[this.leg];
     if (!l) {
       this.state = "DONE";
-      this.host.StopCompletely();
+      if (deferStop) this.pendingStop = this.route;
+      else this.host.StopCompletely();
       this.log(`route complete (${this.route.length} legs)`);
       return;
     }
@@ -241,14 +270,16 @@ export class RynthRouter {
       : l.stitch ? Math.min(this.legTimeoutMs, this.stitchTimeoutMs) : this.legTimeoutMs;
     this.portalArrivedAt = 0; // portal-leg contact window anchor (set on first arrival)
     this._portalStop = null;
-    moveToLeg(this.host,l,pose);
+    const issued = moveToLeg(this.host,l,pose);
     this.log(`leg ${this.leg + 1}/${this.route.length} -> lb=0x${(l.lb >>> 0).toString(16)} (${l.x.toFixed(0)},${l.y.toFixed(0)})`);
+    return issued;
   }
 
   /** Drive once per tick (call from a host.onTick or a kernel arm).
    *  Reentrancy-safe: a nested tick (host callback re-entering under a fast
    *  tick source) is a no-op. */
   tick() {
+    if (this.pendingStop) this.settleArrival();
     if (this.state !== "WALK" && this.state !== "PORTAL") return;
     if (this._inTick) return;
     this._inTick = true;
@@ -342,6 +373,7 @@ export class RynthRouter {
         this.lastLb = curLb;
         this.lastWx = wx;
         this.lastWy = wy;
+        this._continuous = false;
         this._clearPortalHold(); // a real hop — the resume consumes a portal leg
         this.state = "PORTAL";
         this.legStartAt = now;
@@ -368,7 +400,15 @@ export class RynthRouter {
     if (!inReach) this._portalStop = null;
     else if (!this._portalStop || Math.hypot(wx - this._portalStop.x, wy - this._portalStop.y) > 0.1)
       this._portalStop = { x: wx, y: wy, at: now };
-    const elevationOK = !l.stair || Math.abs(l.z-pose.z)<=.75;
+    const elevationOK = (!l.enterCell || pose.objCellId===l.lb) && (!l.stair || (l.landing
+      ? pose.objCellId===l.lb && Math.abs(l.z-pose.z)<=.4
+      : Math.abs(l.z-pose.z)<=.75));
+    // Same horizontal arrival rule as drive.follow for a plain scout.
+    // Never defer a pursuit latch, teleport, portal, or floor change.
+    if (this._continuous && d < 3 && !isEnvCellId(pose.objCellId)) {
+      this._advance(true);
+      return;
+    }
     if (d <= arriveM && elevationOK) {
       if (l.portal) {
         // A portal leg's completion condition is the HOP (teleport detection
@@ -503,7 +543,7 @@ export class RynthRouter {
     this._beginLeg();
   }
 
-  _advance() {
+  _advance(deferStop = false) {
     this.walked += 1;
     if (this.onArrive) {
       try {
@@ -513,7 +553,7 @@ export class RynthRouter {
       }
     }
     this.leg += 1;
-    this._beginLeg();
+    this._beginLeg(deferStop);
   }
 
   get status() {

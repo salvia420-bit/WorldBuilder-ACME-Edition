@@ -1,0 +1,1265 @@
+// The player has a local sheet, client collision geometry and one journal.
+// Every actionable GUID is rediscovered in this session.
+import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
+import { isDropEdge } from "../indoor_router.js";
+import { playerGraph } from "./player_stairs.js";
+import { portalSpaceActive } from "../portal_gate.js";
+import { approach, detour } from "./outdoor.js";
+import { distance, distanceToGoal, tile, route, sidestep } from "./planner.js";
+import { trailOverlap, outdoorTile } from "./trail.js";
+import { playerPassage, requireDoorCrossings } from "./player_passage.js";
+import { centre as roomCentre } from "./rooms.js";
+import { crossesWall, fieldRoutes } from "./terrain.js";
+import { streetPlan, streetRouter } from "./streets.js";
+import { doorWalls } from "./doors.js";
+import { random, record, progress } from "./memory.js";
+import { interactions } from "./player_interactions.js";
+import { encounters } from "./player_encounters.js";
+import { learned, lessonFromPack, spellbook } from "./player_book.js";
+import { magicPractice } from "./player_magic.js";
+import { playerLogout } from "./player_logout.js";
+import { armorTrial } from "./player_equipment.js";
+import { priorities } from "./player_ranking.js";
+import { origin, prioritize } from "./learning.js";
+import { advance, balance, engage, fraction, hostile, inspectItem, ordinaryDrop, receipt, roomForDrops, trade, upgrade } from "./player_policy.js";
+
+const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
+const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
+const needsQuest=reason=>reason==="quest-required" || reason==="quest-expired";
+const questBackoff=900000;
+const point = (p,kind)=>({...coord(p),kind,key:kind+":"+tile(p)});
+const cap = (rows,max) => {
+  const keys = Object.keys(rows);
+  if (keys.length > max) for (const k of keys.slice(0,keys.length-max)) delete rows[k];
+};
+
+// The client can stream several disconnected interiors at once. Walk the
+// current door graph once, retaining dead ends that patrol pruning would omit.
+function reachableRooms(graph, start) {
+  const rooms=new Set([start]);
+  for (const id of rooms) {
+    const room=graph.get(id);
+    for (const other of room.neighbors || []) {
+      if (!rooms.has(other) && graph.has(other) && !isDropEdge(room,graph.get(other))) rooms.add(other);
+    }
+  }
+  return rooms;
+}
+
+export function drivePlayer(c) {
+  const {bot, memory:m, emit} = c;
+  const {host:h, combat, router, loot, kernel} = bot;
+  const social=c.interactions=interactions(c,request);
+  const model=social.model;
+  const study=c.encounters=encounters(c);
+  const book=spellbook(h,emit);
+  let studyAfter=c.now+60000;
+  const practice=c.practice=magicPractice(c,book,issue,request);
+  const armor=armorTrial(c,issue);
+  const passage=playerPassage(c);
+  const streets=streetRouter();
+  const terrain=h.s?.terrainHeightAt && ((x,y)=>h.s.terrainHeightAt(x,y));
+  const wallsAt=pose=>streets.nearby(globalThis.__hbSceneWasm,pose,c.now);
+  const refuges=new Map();
+  const track=[];
+  const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
+  // A clear destination can still take the player straight through a
+  // threat. Only penalize movement that closes on it, never moving away.
+  function crossings(from,to,threats,clearance=14) {
+    if (isEnvCellId(from.objCellId) || isEnvCellId(to.objCellId)) return 0;
+    const [x,y]=xy(from), [u,v]=xy(to), dx=u-x, dy=v-y, len=dx*dx+dy*dy;
+    if (!len) return 0;
+    let count=0;
+    for (const p of threats) {
+      if (p.kind!=="creature" || isEnvCellId(p.objCellId)) continue;
+      const [a,b]=xy(p), rx=a-x, ry=b-y;
+      const t=Math.min(1,(dx*rx+dy*ry)/len);
+      if (t>0 && Math.hypot(rx-t*dx,ry-t*dy)<clearance) count++;
+    }
+    return count;
+  }
+  const exposed=(from,to,threats)=>crossings(from,to,threats)>0;
+  let groups=[];
+  const outward=()=>m.discovery?.outing && !m.discovery.outing.back;
+  const cutsGroup=(pose,p)=>crossings(pose,p,groups,outward()?24:14)>0;
+  const throughGroup=p=>p.distance>12 && !isEnvCellId(h.snap.pose.objCellId) &&
+    (groups.some(t=>t.guid===p.guid) || cutsGroup(h.snap.pose,p));
+  const clearSpot=p=>!(m.danger[tile(p)]>c.now) && !live.some(o=>
+    o.kind==="creature" && distance(p,o)<=12 || o.kind==="portal" && distance(p,o)<3);
+  // A handover can change access. A previously refused nearby portal
+  // deserves one fresh look, subject to the usual travel safety gates.
+  let deliveryAt=0;
+  for (const [key,r] of Object.entries(m.places))
+    if (key.startsWith("give:") && r.outcome==="success") deliveryAt=Math.max(deliveryAt,r.at);
+  const seen = new Map(), requested = new Map(), picked = new Set(), known = new Map();
+  let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
+  let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
+  const blocked = key => m.cooldown[key] > c.now;
+  let preparing;
+  function endPreparation(reason) {
+    if (!preparing) return;
+    emit("travel-ready",{reason,duration:c.now-preparing.start,before:preparing.before,
+      after:c.stats?.vitals?.[3]?.current});
+    preparing=undefined;
+  }
+  // Allow natural recovery before a longer walk. This never changes the
+  // required reserves and does not hold priority over combat or supplies.
+  function recoverForTravel(canStart) {
+    const current=c.stats?.vitals?.[3]?.current;
+    if (preparing) {
+      if (current>preparing.high) {preparing.high=current;preparing.last=c.now;}
+      if (!canStart) endPreparation("interrupted");
+      else if (stam()>=.75) endPreparation("ready");
+      else if (c.now-preparing.last>=10000) endPreparation("stalled");
+      else if (c.now-preparing.start>=30000) endPreparation("timeout");
+      return !!preparing;
+    }
+    if (!canStart || stam()>=.75 || blocked("prepareTrip")) return false;
+    preparing={start:c.now,last:c.now,before:current,high:current};
+    m.cooldown.prepareTrip=c.now+300000;
+    stop();
+    return true;
+  }
+  m.sites ??= {};
+  m.types ??= {};
+  m.vendors ??= {};
+  m.danger ??= {};
+  m.portals ??= {};
+  // Recheck any outstanding action against the first sheet. Never resend it.
+  if (m.pending) m.pending.interrupted=true;
+  const stop = () => {
+    passage.reset();
+    if (router.state==="WALK" || router.state==="PORTAL") router.cancel();
+    anchor=undefined;
+  };
+  c.finish = outcome => {
+    stop();
+    const g=c.goal;
+    if (!g) return;
+    const duration=c.now-g.start;
+    const interrupted=outcome==="contact" && !m.pending && (g.interaction || g.contact || g.returnPortal || g.kind==="portal");
+    // A fight on the way says nothing about the destination. Keep the
+    // previous result, give defence a head start, and reassess from sight.
+    if (!interrupted) {
+      model.outcome(g,outcome);
+      record(m,g.key,outcome,duration,m.lastXp-g.xp);
+    }
+    if (outcome!=="success") m.cooldown[g.key]=Math.max(m.cooldown[g.key] || 0,c.now+(interrupted?8000:60000));
+    if (g.kind==="shop") m.cooldown.market=c.now+180000;
+    if (g.kind==="scout" && outcome!=="success") delete m.bearing;
+    emit("outcome",{kind:g.kind,key:g.key,outcome,duration,...(g.errorCode && {errorCode:g.errorCode})});
+    c.goal=undefined;
+  };
+  c.portalRefusal=(code,reason)=>{
+    const g=c.goal,p=m.pending;
+    if (g?.kind!=="portal" || !g.guid || c.exiting) return;
+    if (p) {
+      if (p.interrupted || p.arrived || p.kind!=="portal" || p.key!==g.key ||
+          p.guid!==g.guid || c.now-p.sent>9000) return;
+    } else {
+      // Touch-triggered portals can refuse before the explicit use. Limit
+      // attribution to the current contact leg and the live nearby object.
+      const target=h.TryGetObjectPosition(g.guid);
+      if (!g.moving || !router.route?.[router.leg]?.portal || router.state!=="WALK" ||
+          !target?.objCellId || !(h.TryGetObjectDescFlags(g.guid)&0x40000) ||
+          h.TryGetObjectWcid(g.guid)!==g.wcid || !(distance(h.snap.pose,target)<=2.5)) return;
+    }
+    g.errorCode=code;
+    if (p) {
+      p.refused=true;
+      p.errorCode=code;
+      p.reason=reason;
+      // A definitive rejection resolves the outstanding-use timeout.
+      m.cooldown.portal=c.now+10000;
+      settle(false);
+    } else c.finish(reason);
+    if (needsQuest(reason)) {
+      // Back off this entrance alone. A later delivery may change access.
+      m.cooldown[g.key]=c.now+questBackoff;
+    }
+  };
+  c.leave=()=>stop();
+  c.killed=guid=>seen.get(guid)?.wcid;
+  c.measured=guid=>seen.get(guid)?.level;
+  c.pack=()=>{
+    const room=h.TryGetPackRoom();
+    return {free:room?.freeItemSlots,main:room?.main?.free,
+      kitUses:[...known.values()].reduce((n,i)=>n+(i.role==="kit"?i.charges:0),0)};
+  };
+  function warn(p) {
+    if (!p) return;
+    m.danger[tile(p)]=c.now+600000;
+    if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
+  }
+  c.died=()=>{
+    practice.abort("death");
+    study.finish("deaths");
+    study.reset();
+    endPreparation("death");
+    model.reset();
+    if (c.goal) model.outcome(c.goal,"death");
+    streak=undefined;
+    warn(fight || h.snap.pose);
+    stop();
+    m.recoveringSince=c.now;
+    if (m.pending) settle(false);
+    armor.interrupt();
+    c.goal=shop=escape=safe=fight=undefined;
+    refuges.clear();
+    m.deathSite=coord(h.snap.pose);
+    m.recentDeaths=[...(m.recentDeaths||[]).filter(t=>t>c.now-300000),c.now];
+    if (m.recentDeaths.length>=3) kernel.holdForOperator();
+  };
+  c.arrived=cell=>{
+    practice.abort("arrival");
+    study.reset();
+    endPreparation("arrival");
+    streak=undefined;
+    if (c.goal?.kind==="portal") {
+      m.portals[c.goal.key]={from:coord(c.goal),cell,at:c.now,life:m.metrics.deaths};
+      // A confirmed hop resolves the long timeout for an explicit use.
+      if (m.pending?.kind==="portal" && m.pending.key===c.goal.key) m.cooldown.portal=c.now+10000;
+      c.finish("success");
+    } else c.finish("interrupted");
+    model.reset();
+    armor.interrupt();
+    shop=escape=safe=fight=undefined;
+    refuges.clear();
+    delete m.bearing;
+    graph=undefined; geometryRetry=0; noRouteSince=undefined;
+  };
+  c.award=(e)=>{
+    study.award(e);
+    const estimate=m.types[e.wcid];
+    const inferred=!e.creatureLevel && !estimate?.variable ? estimate?.level : undefined;
+    model.earned(e.wcid,e.gain,e.creatureLevel || inferred);
+    const key=tile(e.pose);
+    const site=m.sites[key] || {kills:0,xp:0};
+    // Keep the most recently paid locations when the history fills up.
+    delete m.sites[key];
+    m.sites[key]={...coord(e.pose),at:c.now,kills:site.kills+1,xp:site.xp+e.gain,level:e.creatureLevel,
+      ...(inferred && {estimatedType:e.wcid})};
+    cap(m.sites,128);
+  };
+  // A WCID is shared by spawns. Without one, keep the cooldown local to this GUID.
+  const idKey=p=>p.wcid ? "creature:"+p.wcid : p.guid;
+  const levelOf=p=>p.level ?? p.estimate;
+  function request(guid,key=guid,delay=60000) {
+    if (c.exiting || !guid || assess>c.now || c.now-(requested.get(key) ?? -Infinity)<delay) return;
+    requested.set(key,c.now);
+    assess=c.now+600;
+    return h.RequestId(guid)!==false;
+  }
+  function survey(pose) {
+    live=[];
+    study.begin();
+    social.begin();
+    const nearby=h.NearbyGuids();
+    const survey={visible:nearby.length,creatures:0,unknown:0,unsafe:0};
+    for (const guid of nearby) {
+      const flags=h.TryGetObjectDescFlags(guid);
+      if (!guid || flags==null || flags&8 || h.ObjectIsPlayer(guid)) continue;
+      const type=h.TryGetObjectIntProperty(guid,1);
+      social.identify(guid,flags,type);
+      const targetHp=hostile(flags,type) ? h.TryGetTargetHealthFraction(guid) : 0;
+      const kind=flags&0x200?"shop":flags&0x1000?"door":flags&0x40000?"portal":
+        targetHp!==0?"creature":null;
+      if (!kind) continue;
+      if (kind==="creature") survey.creatures++;
+      const p=h.TryGetObjectPosition(guid);
+      if (!p?.objCellId || !Number.isFinite(distance(pose,p))) continue;
+      const wcid=h.TryGetObjectWcid(guid);
+      const row={...coord(p),kind,type,guid,wcid,flags,distance:distance(pose,p),at:c.now};
+      if (kind==="creature") {
+        row.targetHp=targetHp;
+        const level=h.TryGetCreatureLevel(guid,false);
+        if (Number.isInteger(level) && level>0) {
+          row.level=level;
+          if (wcid) {
+            const prev=m.types[wcid];
+            if (!prev?.variable && prev?.level!==level) {
+              const variable=prev?.level>0;
+              m.types[wcid]={level,at:c.now,variable};
+              emit("measured-level",{wcid,level,variable});
+            }
+          }
+        }
+        if (!row.level) survey.unknown++;
+        if (row.level>m.level*1.2) survey.unsafe++;
+        row.avoid=!!(blocked("risk:"+wcid) || m.danger[tile(p)]>c.now ||
+          (streak?.count>=3 && wcid===streak.wcid));
+        // Keep the name in the transient kill cache only.
+        seen.set(guid,{...row,label:h.TryGetObjectName?.(guid)?.toLowerCase()});
+        study.see(row,seen.get(guid).label);
+      }
+      live.push(row);
+    }
+    live.sort((a,b)=>a.distance-b.distance);
+    // Test the crowd where a walk would take us. A cluster may be
+    // visible from a clear starting point and disappear on the next survey.
+    groups=[];
+    if (!isEnvCellId(pose.objCellId)) {
+      const nearby=live.filter(p=>p.kind==="creature" && p.distance<=96 && !isEnvCellId(p.objCellId));
+      if (nearby.length>=3) for (const p of nearby) {
+        let count=0;
+        for (const q of nearby) {
+          if (q.distance>p.distance+13) break;
+          if (distance(p,q)<13 && ++count>=3) {groups.push(p);break;}
+        }
+      }
+    }
+    // Finish reading the whole scene first. Another spawn may have supplied
+    // the answer (or contradicted it) on this very tick. Only level is measured.
+    const unknown=[];
+    for (const row of live) if (row.kind==="creature" && !row.level) {
+      const prior=row.wcid && m.types[row.wcid];
+      if (prior?.level>0 && !prior.variable) {
+        row.estimate=prior.level;
+        seen.get(row.guid).estimate=row.estimate;
+      }
+      else unknown.push(row);
+    }
+    const attacker=unknown.length && combat.underAttack() &&
+      unknown.find(p=>combat.recentAttacker(h.TryGetObjectName(p.guid)));
+    const focus=attacker || unknown.find(p=>p.guid===combat.locked);
+    if (focus) request(focus.guid,idKey(focus),6000);
+    for (const p of live) if (p.kind==="portal" && p.distance<45 && needsQuest(m.places[objectKey(p)]?.outcome))
+      social.portalHint(p.guid);
+    for (const row of unknown) request(row.guid,idKey(row));
+    for (const [id,p] of seen) if (c.now-p.at>8000) seen.delete(id);
+    for (const [id,at] of requested) if (c.now-at>=60000) requested.delete(id);
+    items=h.TryGetPlayerInventory();
+    social.scan(items);
+    known.clear();
+    for (const i of items) {
+      if (![1,2,4,32,128,0x100,0x2000,0x8000,0x400000].includes(i.itemType) && !(h.TryGetObjectDescFlags(i.guid)&0x8000)) continue;
+      const row=inspectItem(h,i);
+      if (row) known.set(i.guid,row);
+      else request(i.guid);
+    }
+    book.scan(c.now,items,known);
+    // Another spawn's level can justify an appraisal, never a distant
+    // charge. Spend spare assessment capacity on one promising candidate.
+    if (!combat.underAttack() && !combat.locked && !escape && !rest && hp()>=.9 && stam()>=.7) {
+      const prospect=live.find(p=>p.kind==="creature" && !p.avoid && p.distance>24 &&
+        p.distance<=80 && p.estimate>0 && p.estimate<=m.level*1.2);
+      if (prospect) request(prospect.guid,idKey(prospect),15000);
+    }
+    const here=tile(pose);
+    if (!m.visits[here]) m.metrics.discoveries++;
+    m.visits[here]=c.now+1;
+    if (!isEnvCellId(pose.objCellId)) {
+      const prev=track.at(-1), point=xy(pose);
+      if (!prev || Math.hypot(point[0]-prev.xy[0],point[1]-prev.xy[1])>=8) {
+        track.push({xy:point,at:c.now});
+        if (track.length>160) track.shift();
+      }
+    }
+    returns=returnRoutes(pose);
+    if (c.now-lastSurvey>30000) {
+      cap(m.visits,2048); cap(m.places,1024); cap(m.types,512); cap(m.vendors,128); cap(m.portals,128);
+      for (const rows of [m.cooldown,m.danger]) for (const key in rows) if (rows[key]<=c.now) delete rows[key];
+      emit("survey",{...survey,appraised:known.size,carried:items.length,
+        estimated:live.filter(p=>p.estimate).length,
+        inBand:live.filter(p=>levelOf(p)>0 && levelOf(p)<=1.2*m.level && !p.avoid).length});
+      lastSurvey=c.now;
+    }
+  }
+  c.fieldContext=()=>{
+    if (isEnvCellId(h.snap.pose?.objCellId)) return;
+    const threats=live.filter(p=>p.kind==="creature" && p.distance<=48);
+    return {creatures:threats.length,peers:threats.filter(p=>p.level>=m.level*.8 && p.level<=m.level*1.2).length,
+      above120:threats.filter(p=>p.level>m.level*1.2).length,within12:threats.filter(p=>p.distance<=12).length,
+      underAttack:!!combat.underAttack()};
+  };
+  const hp=()=>fraction(c.stats?.vitals[1]), stam=()=>fraction(c.stats?.vitals[3]);
+  const ready=()=>!c.exiting && !c.suspended && !!c.stats && h.IsPlayerReady() && !portalSpaceActive(h) && m.recoveringSince==null;
+  const travelReady=()=>!blocked("portal") && hp()>.95 && stam()>.8 && !combat.underAttack();
+  function returnRoutes(pose) {
+    const died=m.recentDeaths?.at(-1);
+    if (died==null || !travelReady()) return [];
+    const options=[];
+    for (const [key,trip] of Object.entries(m.portals)) {
+      // Older journals have a played timestamp but no life number. XP
+      // can clear lossAt long before the entrance comes back into sight.
+      if (trip.life==null ? !(trip.at<died) : trip.life>=m.metrics.deaths) continue;
+      if (!trip.cell || !trip.from?.objCellId || blocked(key) || m.danger[tile(trip.from)]>c.now ||
+          m.danger[trip.cell]>c.now || m.visits[trip.cell]>died || pose.objCellId===trip.cell) continue;
+      const portal=live.find(p=>p.kind==="portal" && p.wcid && objectKey(p)===key && distance(p,trip.from)<3);
+      if (portal) {
+        options.push({...portal,key,returnPortal:key});
+        continue;
+      }
+      // An old location is only a scouting target. Stop short of it and
+      // reacquire the actual object before starting a portal leg.
+      const from=trip.from, d=distance(pose,from), hint="revisit:"+key;
+      if (d>6 && d<100 && !blocked(hint) && isEnvCellId(pose.objCellId)===isEnvCellId(from.objCellId) &&
+          (!isEnvCellId(from.objCellId) || pose.objCellId>>>16===from.objCellId>>>16))
+        options.push({...coord(from),kind:"revisit",key:hint,returnPortal:key,at:trip.at});
+    }
+    return options;
+  }
+  // A confirmed request or a collection in progress still gets service
+  // while ordinary enquiries give way to looking for productive ground.
+  const committed=g=>g.kind==="talk" ? g.reason==="report" || g.retained :
+    !["read","open"].includes(g.kind);
+  const interested=()=>social.interested(model.exploreField()?committed:null);
+  const busyLoot=()=>loot?.enabled && !combat.underAttack() && (c.now<checkLootUntil ||
+    loot.state!=="SCAN" || c.now<settleLootUntil && loot.corpseWorkPending?.());
+  const passBy=p=>!combat.locked && !combat.underAttack() && !escape && hp()>=.85 && stam()>=.55 &&
+    c.goal?.guid!==p.guid && model.offCourse(p,levelOf(p)) && !social.seeking(p.wcid) && !social.wantsHunt(p.guid);
+  function allowed(row) {
+    if (practice.busy()) return false;
+    const probing=fight?.guid===row.guid && fight.probe;
+    const defended=combat.underAttack() && combat.recentAttacker(h.TryGetObjectName(row.guid));
+    if (armor.busy() && !defended && !combat.locked) return false;
+    if (!combat.locked && !(defended && row.distance<5) &&
+        (c.goal?.interaction || c.goal?.contact || c.goal?.recheck || c.goal?.returnPortal ||
+         !c.goal && (interested() || returns.length))) return false;
+    // Give a fresh corpse time to arrive and let a pickup finish. A
+    // nearby attacker can still interrupt looting for self-defence.
+    if (!combat.locked && busyLoot()) return false;
+    if (combat.locked!==row.guid && throughGroup(row)) return false;
+    if (passBy(row)) return false;
+    const asked=requested.get(idKey(row));
+    const crowd=live.filter(p=>p.kind==="creature" && p.distance<13).length;
+    // A lone pursuer may keep damaging us faster than natural recovery.
+    // While resting, admit only the measured attacker already in reach.
+    // The ordinary rest still applies when the encounter ends.
+    const counter=rest && defended && row.distance<5 && crowd===1 && row.level>0 &&
+      row.level<=1.2*c.stats?.level && hp()>=.8 && stam()>=.55;
+    return engage({...row,level:levelOf(row)},{hp:hp(),stamina:stam(),level:c.stats?.level,
+      ready:ready() && !m.pending && (!rest || counter), escaping:!!escape, probing,
+      defended,
+      retreat:safe && distance(h.snap.pose,safe)>5 && distance(h.snap.pose,safe)<65,
+      waiting:!probing && (blocked("probe") || asked==null || c.now-asked<3000),
+      crowd});
+  }
+  combat.allowTarget=(guid,d)=>{
+    const row=seen.get(guid);
+    return !!row && c.now-row.at<=600 && hostile(h.TryGetObjectDescFlags(guid),h.TryGetObjectIntProperty(guid,1)) &&
+      row.wcid===h.TryGetObjectWcid(guid) && allowed({...row,distance:d});
+  };
+  // The combat scan can run before the walking planner. Use its bounded
+  // first-pull preference, which cannot admit a target or replace a lock.
+  const oldPreference=combat.preferredTargetFn;
+  if (!oldPreference) combat.preferredTargetFn=range=>{
+    if (combat.underAttack()) return;
+    if (social.seeking()) return live.find(p=>p.kind==="creature" && p.distance<=range &&
+      social.wantsHunt(p.guid) && allowed(p))?.guid;
+    // Scores cannot unlock an opponent or take over an existing fight.
+    // Pay a distance cost and leave the normal selector alone on ties.
+    let best, value=-Infinity, low=Infinity, high=-Infinity;
+    for (const p of live) {
+      if (p.kind!=="creature" || p.distance>range || !allowed(p)) continue;
+      const edge=study.score(p);
+      low=Math.min(low,edge); high=Math.max(high,edge);
+      const candidate=edge-.5*p.distance;
+      if (candidate>value) {value=candidate; best=p.guid;}
+    }
+    if (high-low>=1) return best;
+  };
+  combat.acquireRangeFn=()=>24;
+  combat.resyncPeace=true;
+  const classifier=loot?.classify;
+  const searchPolicy=loot?.allowSearch, onSearchComplete=loot?.onSearchComplete;
+  let reserveOnly=false, expectedUntil=0, peaceUntil=0;
+  if (loot) {
+    loot.optFn=k=>k==="CorpseApproachRangeMin"?1.5:false;
+    const skipLimit=wcid=>{
+      const pack=c.pack();
+      if (pack.kitUses<12 || hp()<.8 || stam()<.55 || social.seeking(wcid)) return 0;
+      return pack.free<=12 ? 4 : 2;
+    };
+    const releaseWait=()=>{checkLootUntil=settleLootUntil=0;};
+    const passed=new WeakSet();
+    loot.allowSearch=(g,e)=>{
+      if (searchPolicy && !searchPolicy.call(loot,g,e)) return false;
+      // The loop only asks about ordinary personal kills. At the reserve,
+      // avoid a round trip when every item would fail the pickup filter.
+      if (reserveOnly && c.now>=expectedUntil && !social.lootTask()) {
+        if (!passed.has(e)) { passed.add(e); emit("search-reserve"); }
+        return false;
+      }
+      // A corpse can come back into view after a sampling decision.
+      // Leave an older ordinary visit for when the walk passes close by.
+      // This supplies no evidence about its contents or the source.
+      if (c.goal?.moving && ["scout","revisit","hunt"].includes(c.goal.kind) &&
+          !model.freshKill() && c.now-sessionStart>90000 && c.now>=expectedUntil &&
+          hp()>=.8 && stam()>=.55 && c.pack().kitUses>=12 && !social.lootTask()) {
+        const p=h.TryGetObjectPosition?.(g);
+        if (p?.objCellId && distance(h.snap.pose,p)>4) {
+          if (!passed.has(e)) {passed.add(e); emit("search-deferred");}
+          return false;
+        }
+      }
+      return model.search(g,e,skipLimit,releaseWait);
+    };
+    loot.onSearchComplete=(e,taken,attempted)=>{
+      const optional=checkLootUntil<settleLootUntil && c.now<settleLootUntil;
+      if (model.searched(e,taken,attempted,optional)) releaseWait();
+      onSearchComplete?.call(loot,e,taken,attempted);
+    };
+    const drop=guid=>{
+      const room=h.TryGetPackRoom()?.freeItemSlots;
+      if (!ready() || escape || m.pending || !(room>3)) return "skip";
+      const wanted=social.wantsLoot(guid);
+      if (wanted!=null) return wanted?"pickup":"skip";
+      return ordinaryDrop(h,guid,items,known,c.stats,room);
+    };
+    // Let the loot loop request an appraisal and apply its normal timeout.
+    // Its own recovery, reserved actions and existing profile take precedence.
+    loot.classify=(guid,ctx)=>{
+      const verdict=classifier?.call(loot,guid,ctx);
+      if (verdict==="skip" || verdict==="pending") return verdict;
+      if (loot._isTrophy?.(guid)) return classifier ? verdict : "pickup";
+      if (loot._ownCorpse || loot.reservePickup) return verdict;
+      return drop(guid);
+    };
+    loot.allowPickup=guid=>{
+      if (drop(guid)!=="pickup") return false;
+      model.pickup(guid,loot.corpse,items);
+      if (!social.wantsLoot(guid)) picked.add(guid);
+      return true;
+    };
+  }
+  function settle(ok) {
+    const p=m.pending;
+    if (p.kind==="study") {
+      if (ok) book.refresh();
+      else if (!p.interrupted) m.cooldown[p.key]=c.now+1800000;
+    }
+    practice.result(p,ok);
+    model.receipt(p,ok);
+    if (!p.magic) armor.result(p,ok,items,known);
+    if (p.kind==="door") passage.result(p,ok);
+    // Several different pieces can fail for the same occupied location.
+    // Pace the whole slot, without declaring a missing reply a permanent
+    // restriction. Login interruptions are not equipment evidence.
+    if (p.kind==="equip" && !p.magic && !p.interrupted && p.change!=="restore") {
+      const slot="wear:"+p.mask;
+      record(m,slot,ok?"success":"unconfirmed",c.now-p.sent);
+      if (!ok) {
+        const delay=30000*2**Math.min(5,m.places[slot].streak-1);
+        m.cooldown[slot]=c.now+delay;
+        // Let a different piece compete after the slot reopens. Only a
+        // matching rejection puts this particular item on the longer wait.
+        if (p.refused) m.cooldown[p.key]=c.now+Math.min(3600000,4*delay);
+      }
+    }
+    if (ok) {
+      const key={raise:"raises",buy:"purchases",sell:"sales",heal:"recoveries"}[p.kind];
+      if (key) m.metrics[key]++;
+      if (p.kind==="give" && p.interaction) deliveryAt=c.now;
+      if (p.kind==="shop" && !p.interrupted) {
+        shop={guid:p.guid,until:c.now+12000,key:p.key};
+        m.cooldown.market=c.now+180000;
+      }
+      if (p.kind==="sell") picked.delete(p.item);
+      if (["buy","sell"].includes(p.kind)) {
+        const v=m.vendors[p.key];
+        if (v) v.lastTrade={wcid:p.wcid,cost:p.cost,currency:p.currency,at:c.now};
+      }
+      progress(m,false);
+    } else {
+      if (p.kind!=="door") m.cooldown[p.key]=Math.max(m.cooldown[p.key] || 0,c.now+120000);
+      if (["buy","sell"].includes(p.kind)) {
+        m.cooldown["trade:"+p.guid]=c.now+3600000;
+        shop=undefined;
+      }
+    }
+    if (p.interaction) social.settle(p,ok);
+    const denied=!ok && p.kind==="portal" && p.errorCode;
+    emit(ok?"confirmed":denied?"refused":"unconfirmed",{...p,duration:c.now-p.sent,
+      ...(ok && p.kind==="buy" && {spent:p.cost,added:1}),
+      ...(ok && p.kind==="sell" && {received:-p.cost})});
+    if (["shop","portal"].includes(p.kind)) c.finish(ok?"success":denied?p.reason:"unconfirmed");
+    m.pending=null;
+  }
+  function issue(order, send) {
+    if (m.pending || h.GetBusyState() || h.snap.castBusy) return;
+    if (order.kind!=="heal" || !escape) stop();
+    if (c.goal && c.goal.key===order.key) c.goal.issued=true;
+    m.pending={...order,sent:c.now,...(["buy","sell"].includes(order.kind) && {quoted:Math.abs(order.cost)})};
+    emit("issue",m.pending);
+    if (!send()) settle(false);
+  }
+  function reconcile() {
+    const p=m.pending;
+    if (!p) return;
+    const ok=p.interaction?social.receipt(p) : p.kind==="shop"?p.opened && h.TryGetVendorState(p.guid)?.vendorGuid===p.guid :
+      p.kind==="portal"?p.arrived : p.kind==="door"?!p.interrupted && !p.locked &&
+        h.TryGetObjectWcid(p.guid)===p.wcid && (p.open || p.appraisedOpen ||
+          !!(h.TryGetObjectState(p.guid)&4) || h.TryGetObjectBoolProperty(p.guid,2)===true) :
+      p.kind==="recall"?!!p.destination : p.kind==="cast"?practice.receipt(p,items) : p.kind==="study"?learned(h,p) :
+      receipt(p,items,known,c.stats,["buy","sell"].includes(p.kind)?balance(h,items,p.currency):undefined);
+    const threatened=p.interaction && combat.underAttack();
+    if (!ok && p.kind==="heal" && p.kit && !p.interrupted && !p.refused && !p.examined &&
+        c.now-p.sent>=1200 && c.now-p.sent<4000 && items.some(i=>i.guid===p.item))
+      p.examined=request(p.item,"kit:"+p.item,6000);
+    if (!ok && p.kind==="door" && !p.interrupted && !p.refused && !p.examined && !p.locked &&
+        c.now-p.sent>=1200 && c.now-p.sent<3200 && !h.GetBusyState() && !h.snap.castBusy &&
+        !combat.underAttack() && h.TryGetObjectWcid(p.guid)===p.wcid && h.TryGetObjectDescFlags(p.guid)&0x1000)
+      p.examined=request(p.guid,"door:"+p.guid,6000);
+    const wornTimeout=(p.kind==="equip" || p.kind==="unwear" || p.kind==="repack") &&
+      !h.GetBusyState() && !h.snap.castBusy && c.now-p.sent>3500;
+    if (ok || threatened || p.interrupted || p.refused || p.locked || wornTimeout ||
+        c.now-p.sent>(p.kind==="recall"?30000:p.kind==="cast"?12000:p.kind==="door"?3500:9000)) settle(!!ok);
+  }
+  let surveyedAt;
+  c.logout=playerLogout(c, ()=>{
+    if (surveyedAt!=null && Date.now()-surveyedAt<1200)
+      return live.filter(p=>p.kind==="creature" && p.distance<=12);
+  }, ()=>{
+    // Only a short retreat to a previously clear point from this life.
+    // Do not open doors, use portals or pick a new exploration goal.
+    const pose=h.snap.pose;
+    if (!safe || c.now-safe.at>90000 || isEnvCellId(pose.objCellId)!==isEnvCellId(safe.objCellId) ||
+        !(distance(pose,safe)>3 && distance(pose,safe)<=45) || m.danger[tile(safe)]>c.now ||
+        live.some(p=>p.kind==="creature" && distance(p,safe)<=12)) return;
+    const legs=route(graph,pose,safe);
+    if (!legs?.length || legs.some(l=>l.portal || l.stitch)) return;
+    const via=approach(h.s,pose,legs[0]);
+    router.follow(via?.length?[...via,...legs]:legs);
+  });
+  function losing(locked) {
+    const age=c.now-fight.start;
+    if (age>35000) return true;
+    if (fight.targetHp<0 && locked.targetHp>=0) fight.targetHp=locked.targetHp;
+    const loss=fight.startHp-hp();
+    const winning=locked.targetHp>=0 && fight.targetHp-locked.targetHp>Math.max(.1,loss);
+    if (locked.level) return loss>=.32 && hp()<=.7 && !winning;
+    if (loss>=.15 && !winning) return true;
+    if (!fight.probe) return false;
+    if (hp()<.8 || stam()<.55) return true;
+    // Let an ID arrive before a crowd alone triggers retreat. A healthy
+    // player visibly winning an unknown fight gets one more short window.
+    if (winning) return age>16000;
+    return age>8000 || age>=3000 && live.filter(p=>p.kind==="creature" && p.distance<12).length>1;
+  }
+  c.observe=()=>{
+    const pose=h.snap.pose;
+    if (!hp()) return;
+    if (m.recoveringSince!=null) {
+      emit("respawn",{pose:coord(pose),duration:c.now-m.recoveringSince});
+      m.recoveringSince=null;
+      rest=true;
+    }
+    // Avoid an endless pull loop in a new area. This is a brief pause in
+    // pursuit, never a claim about a creature's XP. Close defence still wins.
+    if (streak && (m.lastXp!==streak.xp || c.now-streak.at>=120000)) streak=undefined;
+    if (combat.kills>lastKills) {
+      const objective=c.goal?.objective && c.goal.guid===combat.lastKillGuid;
+      model.kill(seen.get(combat.lastKillGuid),combat.kills===lastKills+1,objective);
+      const wcid=c.killed(combat.lastKillGuid);
+      const expected=wcid && social.seeking(wcid) || objective;
+      if (expected) expectedUntil=c.now+4000;
+      if (expected || social.seeking() && (!reserveOnly || social.lootTask())) {
+        // An unrelated open request should not keep every empty kill
+        // waiting for the full delivery window. Preserve it for a known
+        // source, an explicit hunt, or a corpse being processed.
+        settleLootUntil=c.now+4000;
+        checkLootUntil=expected?settleLootUntil:c.now+1500;
+      }
+      const count=streak && streak.wcid===wcid ? streak.count+1 : 1;
+      const recentGain=m.metrics.lastXpMs!=null && c.now-m.metrics.lastXpMs<=2500;
+      streak=wcid && !recentGain && combat.kills===lastKills+1 ? {wcid,count,xp:m.lastXp,at:c.now} : undefined;
+    }
+    survey(pose);
+    surveyedAt=Date.now();
+    reconcile();
+    if (c.exiting) return;
+    if (m.pending && c.now-m.pending.sent<0) settle(false);
+    const locked=live.find(p=>p.kind==="creature" && p.guid===combat.locked);
+    study.track(locked);
+    if (preparing && (locked || combat.underAttack() || isEnvCellId(pose.objCellId) ||
+        live.some(p=>p.kind==="creature" && p.distance<30))) endPreparation("interrupted");
+    if (combat.kills>lastKills) {
+      lastKills=combat.kills;
+      if (c.goal?.guid===combat.lastKillGuid) c.finish("success");
+      fight=undefined;
+    }
+    if (locked && (locked.guid!==lastLock || fight && fight.wcid!==locked.wcid)) {
+      fight={...locked,start:c.now,startHp:hp(),probe:!levelOf(locked)};
+      if (fight.probe) m.cooldown.probe=c.now+120000;
+      if (c.goal && c.goal.guid!==fight.guid) c.finish("contact");
+      emit("field-lock",{wcid:locked.wcid,level:locked.level,estimate:locked.estimate,player:m.level,probe:fight.probe,
+        distance:locked.distance,attacking:combat.underAttack(),...(rest && {recovering:true})});
+    }
+    lastLock=locked?.guid;
+    if (!locked) fight=undefined;
+    if (fight) fight.probe=!levelOf(locked);
+    const risk=fight && (levelOf(locked)>Math.max(m.level+1,1.2*m.level) || losing(locked));
+    const threat=live.find(p=>p.kind==="creature" && p.distance<=10);
+    if (!escape && (risk || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
+        (threat && levelOf(threat)>1.2*m.level && threat.distance<6 && combat.underAttack()))) {
+      warn(fight || threat);
+      model.caution();
+      escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid};
+      emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe});
+      study.finish("retreats");
+      practice.abort("retreat");
+      c.finish("retreat");
+      combat.disengage();
+      fight=shop=undefined;
+    }
+    // A recovery walk owns the kernel ahead of both healing and combat.
+    // Give those actions a turn as soon as a nearby attacker is active.
+    const pressure=!!threat && combat.underAttack();
+    if ((pressure || escape && (threat || combat.underAttack())) && kernel.unwedge?.active?.())
+      kernel.unwedge.cancel?.("nearby threat");
+    if (escape && c.goal?.refuge && !clearSpot(c.goal)) {
+      refuges.delete(tile(c.goal));
+      c.finish("unsafe");
+    }
+    const sheltered=escape && isEnvCellId(pose.objCellId) && !combat.underAttack() &&
+      clearSpot(pose) && (c.goal?.refuge && distance(pose,c.goal)<3 || !c.goal && distance(escape.from,pose)>3);
+    const pursued=escape && !isEnvCellId(pose.objCellId) && live.some(p=>p.kind==="creature" &&
+      (p.distance<=12 || p.guid===escape.foe && p.distance<24));
+    if (escape && (sheltered || c.now>escape.until ||
+        distance(escape.from,pose)>30 && !pursued && !combat.underAttack())) {
+      escape=undefined; rest=true;
+      c.finish("withdrawn");
+      emit("retreat-end");
+    }
+    if (!threat && !combat.underAttack() && !escape && hp()>.85 && (!safe || distance(safe,pose)>14))
+      safe={...coord(pose),at:c.now};
+    if (!escape && isEnvCellId(pose.objCellId) && hp()>.85 && !combat.underAttack() && clearSpot(pose)) {
+      const key=tile(pose);
+      refuges.delete(key);
+      refuges.set(key,{...coord(pose),at:c.now});
+      if (refuges.size>32) refuges.delete(refuges.keys().next().value);
+    }
+    if (rest && hp()>=.9 && stam()>=.75) rest=false;
+    if (!escape && !combat.locked && (hp()<.7 || stam()<.35)) rest=true;
+    if (loot) {
+      const {free}=c.pack();
+      reserveOnly=Number.isFinite(free) && !roomForDrops(free);
+      loot.deferNewCorpses=!!(pressure || escape || rest || m.pending || armor.busy() || practice.busy() || !ready() || !(free>3));
+      if ((pressure || escape) && !loot.pendingItem && !loot.reservePickup &&
+          ["APPROACH","OPEN","LOOT"].includes(loot.state)) {
+        const state=loot.yieldForRetreat?.(kernel.action==="Loot" && !combat.locked);
+        if (state) emit("loot-yield",{state});
+      }
+    }
+  };
+
+  function supply() {
+    const vital=hp()<.8?1:stam()<.45?3:null;
+    if (!vital) return false;
+    for (const row of known.values()) {
+      const kit=row.role==="kit", key="heal:"+row.guid;
+      if (row.equipMask || blocked(key) || (vital===1?row.role!=="health" && !kit:row.role!=="stamina")) continue;
+      if (kit && stam()<.1) continue;
+      issue({kind:"heal",key,item:row.guid,kit,vital,before:c.stats.vitals[vital].current,...(escape && {retreat:true}),
+        count:kit?row.charges:row.stackSize},()=>kit?h.UseItemOnTarget(row.guid,h.GetPlayerId()):h.UseObject(row.guid));
+      return true;
+    }
+    return false;
+  }
+  function market() {
+    const {guid,key,until}=shop;
+    const v=h.TryGetVendorState(guid);
+    if (c.now<until && v?.vendorGuid===guid && live.some(p=>p.guid===guid && p.kind==="shop" && p.distance<5)) {
+      const offers=new Map();
+      for (const item of v.items) {
+        const guid=item.itemGuid;
+        if (!(item.itemType===32 || item.itemType===128 || h.TryGetObjectDescFlags(guid)&0x8000)) continue;
+        const known=inspectItem(h,{...item,guid});
+        if (known) offers.set(guid,known);
+        else request(guid);
+      }
+      m.vendors[key].offers=[...offers.values()].filter(i=>i.role).slice(0,16)
+        .map(i=>({role:i.role,wcid:i.wcid,value:i.value,currency:v.alternateCurrencyWcid,at:c.now}));
+      const money=balance(h,items,v.alternateCurrencyWcid);
+      const order=trade(v,h.TryGetVendorProfile(guid),items,known,picked,money,offers,c.pack().free);
+      if (order && !blocked("trade:"+guid)) {
+        const rows=[{itemGuid:order.item,amount:1}];
+        issue({...order,key,guid},()=>order.kind==="buy"?h.BuyFromVendor(guid,rows,order.currency):h.SellToVendor(guid,rows));
+      }
+      return;
+    }
+    m.cooldown[key]=c.now+600000;
+    shop=undefined;
+  }
+  function suppliesLow() {
+    // Inventory appraisals are staggered over login. Unknown stock alone
+    // cannot justify entering every building along a street.
+    if (c.pack().kitUses>=6 || [...known.values()].some(i=>i.role==="health")) return false;
+    return known.size>0 && c.now-sessionStart>90000;
+  }
+  const sessionStart=c.now;
+  function choose(pose,redirect=false) {
+    const indoor=isEnvCellId(pose.objCellId);
+    const rooms=indoor && graph?.has(pose.objCellId) ? passage.view(graph,passage.observe(live)) : null;
+    const reachable=rooms && reachableRooms(rooms,pose.objCellId);
+    const from=tile(pose);
+    const loop=indoor && !escape && !combat.underAttack() && model.loop(from);
+    const street=reachable && [...reachable].some(id=>rooms.get(id).exits?.length);
+    const field=!escape && (!indoor || street) && model.exploreField();
+    const hazards=live.filter(p=>p.kind==="creature" && (escape || p.avoid || levelOf(p)>1.2*m.level || groups.includes(p)));
+    // An already provisioned search may go around a distant group of
+    // assessed weak opponents. A clear next leg is still mandatory.
+    const nearby=hazards.filter(p=>p.distance<48);
+    const skirting=!escape && !indoor && outward() && nearby.length>0 && !combat.underAttack() &&
+      !combat.locked && hp()>=.92 && stam()>=.75 && c.pack().kitUses>=6 &&
+      nearby.every(p=>!p.avoid && p.distance>=24 && levelOf(p)>0 && levelOf(p)<.7*m.level);
+    const options=[];
+    const add=(g,priority)=>{
+      const d=distance(pose,g);
+      if (field && !g.returnPortal && !g.recheck && (!committed(g) ||
+          g.kind==="portal" || g.kind==="shop" && (d>3 || !suppliesLow()))) return;
+      if (blocked(g.key) || !Number.isFinite(d) || (!escape && m.danger[tile(g)]>c.now)) return;
+      if (skirting && !g.returnPortal && !g.contact && !g.interaction &&
+          ["scout","revisit"].includes(g.kind)) {
+        if (cutsGroup(pose,g)) return;
+        g.skirt=true;
+      }
+      const risk=indoor?0:crossings(pose,g,hazards);
+      if (risk) {
+        if (g.kind==="hunt" && !combat.underAttack()) return;
+        priority-=80+(escape?24*(risk-1):0);
+        if (groups.length && exposed(pose,g,groups)) g.crowded=true;
+      }
+      if (reachable && isEnvCellId(g.objCellId) && !reachable.has(g.objCellId) && g.kind!=="shop") return;
+      // An exterior object cannot be reached by an indoor room search.
+      // Walk out first and let the next survey acquire the target afresh.
+      if (indoor && !isEnvCellId(g.objCellId) && g.kind!=="leave") return;
+      // A history made up entirely of instant route failures says nothing
+      // about using the object. Reconsider it at its ordinary score once
+      // the live door graph connects. Keep cooldowns and real attempts.
+      const past=m.places[g.key];
+      const connected=g.guid && past?.outcome==="blocked" && past.cost===0 &&
+        !past.success && !past.deaths && reachable?.has(g.objCellId);
+      if (!escape && !g.recheck && !g.returnPortal && !connected && model.exhausted(g,from)) return;
+      if (loop && !g.returnPortal && !g.recheck && !connected && g.kind!=="leave" &&
+          (g.kind==="scout" || g.kind==="revisit" || loop.has(g.kind+":"+(g.wcid || tile(g))))) return;
+      const prior=g.recheck || connected ? 0 : past?.streak || 0;
+      const score=priority-d*priorities.distanceCost+
+        (escape || g.returnPortal ? -10*prior : model.adjust(g,from,prior));
+      // Removing a phantom street exit must not make a recent run of
+      // failed, low-priority walks the only activity in an enclosed room.
+      if (indoor && score<=0 && prior && past.outcome==="blocked" &&
+          !g.returnPortal && c.now-past.at<300000) return;
+      options.push({...g,distance:d,score});
+    };
+    if (escape && indoor && reachable) {
+      // A retreat is not a scouting opportunity. Prefer a recently clear
+      // position from this life. If cornered, use a reachable room with
+      // better separation from visible threats, favouring known ground.
+      for (const [key,p] of refuges) {
+        const d=distance(pose,p);
+        if (c.now-p.at>90000 || d<=3 || d>45 || !clearSpot(p)) continue;
+        add({...point(p,"revisit"),key:"refuge:"+key,refuge:true},120-d*.5);
+      }
+      if (!options.length && !clearSpot(pose)) {
+        const threats=live.filter(o=>o.kind==="creature" && distance(pose,o)<15);
+        for (const id of reachable) {
+          if (id===pose.objCellId || !threats.length) continue;
+          const p=roomCentre(rooms,id), d=distance(pose,p);
+          if (d>30 || d<4 || !clearSpot(p)) continue;
+          const separation=Math.min(25,...threats.map(o=>distance(p,o)));
+          add({...point(p,"revisit"),key:"refuge:"+id,refuge:true},
+            (m.visits[id]?70:40)+separation-d*.5);
+        }
+      }
+    } else if (escape && !indoor && safe && !isEnvCellId(safe.objCellId) && c.now-safe.at<90000 &&
+        distance(escape.from,pose)<8 && distance(pose,safe)>3 && distance(pose,safe)<65 &&
+        clearSpot(safe) && !exposed(pose,safe,hazards))
+      add({...point(safe,"revisit"),refuge:true},120);
+    if (!escape) {
+      social.goals(add);
+      for (const g of returns) add(g,g.guid?112:96);
+      for (const p of live) {
+        const key=objectKey(p);
+        if (p.kind==="creature") {
+          const peer=levelOf(p)>=.8*m.level && levelOf(p)<=1.2*m.level;
+          // Only walk toward a distant foe if it has a measured, safe level.
+          const approach=p.distance>24 && p.level>0 && p.level<=1.2*m.level && !p.avoid &&
+            hp()>=.9 && stam()>=.7 && live.filter(t=>t.kind==="creature" && distance(p,t)<12).length<=2;
+          if (allowed(p) || approach && !throughGroup(p) && !passBy(p)) {
+            const objective=social.wantsHunt(p.guid);
+            const payoff=objective?0:model.payoff(p.wcid);
+            const matchup=objective?0:Math.round(study.score(p)*10)/10;
+            add({...p,kind:"hunt",key,objective,...(payoff && {payoff}),...(matchup && {matchup})},
+              objective?104:(peer?priorities.peer:priorities.smaller)+payoff+matchup);
+          }
+        }
+        const browse=p.kind==="shop" && !m.vendors[key] && p.distance<=18 && c.now-m.progress>120000;
+        if (p.kind==="shop" && (browse || p.distance<3 || suppliesLow() && p.distance<30) && !blocked("market") && !blocked(key) && !blocked("trade:"+p.guid)) {
+          add({...p,key},m.vendors[key]?20:priorities.newShop);
+        }
+        if (p.kind==="portal" && !m.portals[key] && travelReady()) {
+          const prev=m.places[key];
+          const recheck=deliveryAt>0 && prev?.failures>0 && (prev.at<deliveryAt || prev.outcome==="contact") &&
+            c.now-deliveryAt<600000 && p.distance<45;
+          // The entrance may have been out of sight at handover. Release
+          // only the quest delay, leaving any later safety cooldown intact.
+          if (recheck && needsQuest(prev.outcome) && m.cooldown[key]===prev.at+questBackoff)
+            delete m.cooldown[key];
+          if (recheck || c.now-m.progress>120000) add({...p,key,recheck},recheck?106+model.accessBonus(p.wcid):32);
+        }
+      }
+      for (const site of Object.values(m.sites)) if (c.now-site.at>45000 && c.now-site.at<3600000 &&
+          distance(pose,site)>18 && distance(pose,site)<150 && (!site.level || site.level<=1.2*m.level) &&
+          !(m.visits[tile(site)]>c.now-40000)) add({...point(site,"revisit"),at:site.at},priorities.revisit+Math.min(20,site.kills*3));
+    }
+    if (indoor) {
+      if (reachable && !escape) {
+        // A dungeon can have travel portals and no outdoor boundary.
+        // A cell centre is never an exit on its own.
+        if (street) add({...point(pose,"leave"),preferGround:true},loop || field?104:24);
+        for (const id of reachable) {
+          if (id!==pose.objCellId && !m.visits[id]) add(point(roomCentre(graph,id),"scout"),28);
+        }
+      }
+    } else {
+      const theta=m.bearing ?? random(m)*Math.PI*2;
+      const here=xy(pose);
+      const ground=!escape && model.huntingGround();
+      // Start only when free. Never interrupt a lock or a task. A short
+      // combat tail with no remaining threats should not reverse a walk.
+      const free=!escape && !redirect && !combat.locked &&
+        !options.some(g=>g.guid || g.interaction || g.contact || g.returnPortal);
+      const idle=free && !combat.underAttack();
+      const unsafe=hp()<.8?"health":stam()<.5?"stamina":suppliesLow()?"supplies":
+        nearby.length && !skirting ? (nearby.some(p=>p.avoid || levelOf(p)>1.2*m.level)?"hazard":"group") : false;
+      const provisioned=idle && hp()>=.92 && c.pack().kitUses>=6;
+      if (!redirect && recoverForTravel(provisioned && !unsafe && model.canExplore(ground) &&
+          !live.some(p=>p.kind==="creature" && p.distance<30))) return;
+      const itinerary=!redirect && model.outing(ground,provisioned && stam()>=.75,unsafe);
+      const continuing=free && itinerary?.radius>300 &&
+        !live.some(p=>p.kind==="creature" && p.distance<24);
+      const trip=(idle || continuing) && itinerary;
+      const outside=p=>Math.max(0,distance(p,ground)-55);
+      for (let i=0;i<12;i++) {
+        const a=(theta+i*Math.PI/6)%(2*Math.PI), d=i%2?36:54;
+        const x=here[0]+Math.cos(a)*d, y=here[1]+Math.sin(a)*d;
+        if (Math.min(x,y)<0 || Math.max(x,y)>=49152) continue;
+        const q=worldToOutdoorCell(x,y,pose.z);
+        const p={...q,objCellId:q.lb};
+        const recent=m.visits[tile(p)]>c.now-180000 && m.visits[tile(p)];
+        const closest=Math.min(50,...live.filter(t=>t.kind==="creature").map(t=>distance(p,t)));
+        let bias=m.bearing==null ? 0 : Math.cos(a-theta)*12;
+        const overlap=escape?0:trailOverlap(track,c.now,here,[x,y]);
+        // Search around a recent success without walking back and forth
+        // over the exact same point. A dry search loses this bias.
+        let search=ground ? Math.max(-36,Math.min(36,outside(pose)-outside(p)))*
+          Math.min(1,(ground.until-c.now)/60000) : 0;
+        if (trip && !exposed(pose,p,hazards)) {
+          const delta=distance(p,trip.home)-distance(pose,trip.home);
+          search=18+(trip.back?-delta:delta)*.8+(!trip.back && !m.visits[tile(p)]?12:0);
+          if (trip.toward && !trip.back) {
+            // A previous success only scores the next visible scouting
+            // leg. Reassess proximity, safety and actual gains each turn.
+            const gap=q=>Math.max(0,distance(q,trip.toward)-50);
+            search=30+1.1*(gap(pose)-gap(p));
+            bias=0;
+          } else if (!trip.back) {
+            // Choose a less travelled direction using only our own tracks.
+            // Remember it across fights. Distant samples are for scoring,
+            // never for route clearance or movement beyond this local leg.
+            bias=Number.isFinite(trip.heading) ? 24*Math.cos(a-trip.heading) : 0;
+            for (let step=72;step<=Math.min(360,trip.radius);step+=48) {
+              const u=here[0]+Math.cos(a)*step, v=here[1]+Math.sin(a)*step;
+              if (Math.min(u,v)<0 || Math.max(u,v)>=49152) {bias-=32;break;}
+              const key=outdoorTile(u,v);
+              if (m.danger[key]>c.now) bias-=20;
+              else if (!m.visits[key]) bias+=3;
+              else if (m.visits[key]>c.now-1800000) bias-=4;
+            }
+          }
+        }
+        const shelter=Math.min(35,...live.filter(t=>t.kind==="shop" || t.kind==="door").map(t=>distance(p,t)));
+        const forward=escape?Math.min(25,distance(escape.from,p)-distance(escape.from,pose)):0;
+        const repeat=Math.max(recent?priorities.repeatPenalty:0,.7*overlap);
+        add({...point(p,"scout"),bearing:a,...(trip && {outing:trip.back?"back":"out"})},
+          escape?closest+forward:priorities.frontier+random(m)*5+
+          (trip?.back?0:bias)+search+shelter/3-repeat*(trip?.back ? .25 : 1));
+      }
+    }
+    if (!escape) model.plan(options,items);
+    // Only collision surfaces in the immediate client neighbourhood.
+    // Never wait on a mesh or infer an interactive object from a wall.
+    const walls=indoor?[]:wallsAt(pose);
+    const solid=walls.length?doorWalls(walls,passage.observe(live)).solid:[];
+    const skipped={};
+    const choices=fieldRoutes(options,pose,terrain,solid,null,skipped,h.s).sort((a,b)=>b.score-a.score);
+    const g=escape?choices[0]:prioritize(choices,m.experience,c.now-(m.metrics.lastXpMs||0),true)[0];
+    if (!g && skirting && !redirect) model.outing(null,false,"blocked");
+    if (!g) return;
+    if (redirect) {
+      // A hint can be visible yet unreachable or outranked. Keep walking
+      // until a different actionable interaction actually wins the choice.
+      if (!g.interaction && !g.contact && !g.returnPortal || g.key===c.goal.key) return;
+      stop();
+    }
+    if (g.bearing!=null && !escape) m.bearing=g.bearing;
+    c.goal={...g,start:c.now,xp:m.lastXp};
+    if (!escape) model.selected(c.goal);
+    if (indoor) c.goal.enteredRooms=new Set([pose.objCellId]);
+    emit("decision",{...g,source:origin(g),retreat:!!escape,...(field && {field:true}),
+      ...(skipped.walls && {wallCrossingsAvoided:skipped.walls})});
+  }
+  function expired(g,pose) {
+    // The default deadline can expire mid-walk on a long indoor route.
+    // Only a new occupied cell on this walk extends it. Reissued legs,
+    // bouncing between rooms and a door response alone buy no time.
+    if (c.now-g.start>120000 || c.now-(g.advancedAt ?? g.start)>35000) return true;
+    const id=pose.objCellId;
+    if (g.enteredRooms && isEnvCellId(id) && !g.enteredRooms.has(id) &&
+        router.state==="WALK" && router.route.slice(Math.max(0,router.leg-3),router.leg+2).some(l=>l.lb===id)) {
+      g.enteredRooms.add(id);
+      g.advancedAt=c.now;
+    }
+    return false;
+  }
+  function walk(pose) {
+    if (c.goal && expired(c.goal,pose)) c.finish("timeout");
+    if (!c.goal && !escape && !loading && !returns.length && !blocked("recall") && !combat.locked && !combat.underAttack() &&
+        !social.interested(committed) && clearSpot(pose) && model.stranded(tile(pose)) &&
+        typeof h.RecallToLifestone==="function") {
+      m.cooldown.recall=c.now+900000;
+      return issue({kind:"recall",key:"recall",reason:"blocked approaches"},()=>h.RecallToLifestone());
+    }
+    if (!c.goal) choose(pose);
+    const g=c.goal;
+    if (!g) {
+      if (preparing) {noRouteSince=undefined;return;}
+      if (escape) return;
+      // A freshly streamed interior may take several ticks to load. A long
+      // dry spell on another map is not evidence that this room is sealed.
+      noRouteSince ??= c.now;
+      if (!loading && c.now-noRouteSince>30000 && c.now-m.progress>180000 && !blocked("recall") && !combat.underAttack()) {
+        m.cooldown.recall=c.now+900000;
+        issue({kind:"recall",key:"recall"},()=>h.RecallToLifestone());
+      }
+      return;
+    }
+    // Switching between failed approaches inside the same loop does
+    // not demonstrate that the player has found a usable way out.
+    if (noRouteSince!=null && !model.loop(tile(pose))) noRouteSince=undefined;
+    if (g.refuge && distance(pose,g)<3) {
+      refuges.delete(tile(g));
+      m.cooldown[g.key]=c.now+30000;
+      return c.finish("success");
+    }
+    // The router can stop near a centre while still behind a wall, or
+    // pursue it long after entry. Use the observed cell in both cases.
+    const scoutingRoom=g.kind==="scout" && isEnvCellId(g.objCellId);
+    // The cell can change on the first step, a whole flight above its floor.
+    // Let the mover confirm the landing before completing a scout.
+    const onStairs=router.state==="WALK" && router.route?.[router.leg]?.stair;
+    if (scoutingRoom && pose.objCellId===g.objCellId) g.entered=true;
+    if (scoutingRoom && g.entered && !onStairs && router.state!=="FAILED") return c.finish("success");
+    const target=g.guid && live.find(p=>p.guid===g.guid && p.wcid===g.wcid);
+    // A pack can stream in after a safe leg started. Reconsider optional
+    // walks once. An already unavoidable crossing must not cause a loop.
+    if (!escape && !g.crowded && !g.returnPortal && !g.contact && !g.interaction &&
+        ["scout","revisit"].includes(g.kind) && groups.length && cutsGroup(pose,g))
+      return c.finish("unsafe");
+    if (g.returnPortal) {
+      if (!travelReady()) return c.finish("unsafe");
+      const current=returns.find(r=>r.returnPortal===g.returnPortal);
+      if (!current || g.guid && current.guid!==g.guid) return c.finish("lost");
+      if (!g.guid && current.guid) {
+        stop();
+        c.goal=undefined;
+        return;
+      }
+    }
+    if (g.contact && social.reacquired(g)) {
+      return c.finish("success");
+    }
+    if (g.interaction) {
+      if (social.act(g,pose,issue)!==false) return;
+    } else if (g.guid && !target) return c.finish("lost");
+    if (g.kind==="hunt" && (target.avoid || target.level>1.2*m.level || throughGroup(target) && combat.locked!==target.guid ||
+        target.distance>24 && !target.level)) return c.finish("unsafe");
+    if (g.kind==="portal") {
+      if (target?.kind!=="portal") return c.finish("lost");
+      if (combat.underAttack() || hp()<=.95 || stam()<=.8) return c.finish("unsafe");
+      // Give the router's contact leg a chance to trigger travel. A nearby
+      // point or a successful click alone cannot establish an arrival.
+      if (g.moving && target.distance<=2.3 && (router.route?.[router.leg]?.portal || router.failedLegPortal)) {
+        if (h.CanUseObject?.(target.guid)===false) return c.finish("blocked");
+        g.nearSince ??= c.now;
+        // Point navigation stops about a metre short. For the final few
+        // steps in this cell use the client's normal object approach once.
+        if (router.state==="WALK" && c.now-g.nearSince<2500) {
+          if (!g.approached && target.objCellId===pose.objCellId &&
+              Math.abs(target.z-pose.z)<.5 && target.distance>.6) {
+            g.approached=true;
+            h.PursueObject?.(target.guid,.2,0,false);
+          }
+          return;
+        }
+        m.cooldown.portal=c.now+600000;
+        return issue({kind:g.kind,key:g.key,guid:g.guid},()=>h.UseObject(g.guid));
+      }
+      delete g.nearSince;
+    }
+    if (g.kind==="shop" && target?.kind==="shop" && target.distance<=2.3) {
+      m.vendors[g.key]??={...coord(g),at:c.now};
+      return issue({kind:g.kind,key:g.key,guid:g.guid},()=>h.UseObject(g.guid));
+    }
+    const doors=passage.observe(live);
+    if (passage.handle(graph,pose,doors,stop,issue)) return;
+    if (router.state==="WALK") {
+      const remaining=router.route.slice(router.leg);
+      if (!anchor || distance(pose,anchor)>1.5) anchor={...coord(pose),at:c.now};
+      if (remaining.length && c.now-anchor.at>4100) {
+        // A blind lateral detour off a measured flight can lead into a shaft.
+        if (onStairs) return c.finish("blocked");
+        const attempt=g.detours || 0;
+        if (attempt>=2) return c.finish("blocked");
+        const leg=remaining[0];
+        const outdoor=!isEnvCellId(pose.objCellId) && !isEnvCellId(leg.lb);
+        const via=outdoor && approach(h.s,pose,leg,{stalled:true});
+        const bypass=via?.length ? via :
+          [(outdoor && detour(h.s,pose,leg,attempt)) || sidestep(pose,leg,attempt)];
+        g.detours=attempt+1;
+        anchor={...coord(pose),at:c.now};
+        emit("detour",{attempt:g.detours,kind:g.kind});
+        router.follow([...bypass,...remaining]);
+      }
+      return;
+    }
+    if (g.moving && ["DONE","FAILED"].includes(router.state)) {
+      // A live target can be upstairs within five metres. Its interaction,
+      // kill or travel receipt is the only evidence that it was reached.
+      // An outdoor frontier carries the starting elevation as a placeholder.
+      // Never use its error on a slope to teach that a completed walk failed.
+      const arrived=g.kind==="leave" ? !isEnvCellId(pose.objCellId) :
+        !g.guid && !g.contact && !g.returnPortal && !g.interaction && !scoutingRoom &&
+        (g.kind!=="scout" || !isEnvCellId(pose.objCellId)) && distanceToGoal(pose,g)<5;
+      return c.finish(arrived?"success":"blocked");
+    }
+    const cell=isEnvCellId(pose.objCellId)?pose.objCellId:g.objCellId;
+    if (needGeometry(cell)) return;
+    const legs=route(passage.view(graph,doors),pose,g,undefined,terrain);
+    if (!legs?.length) return c.finish("blocked");
+    requireDoorCrossings(legs);
+    if (g.kind==="portal") legs.at(-1).portal=true;
+    else if (g.returnPortal) legs.at(-1).arriveM=6;
+    else if (scoutingRoom && legs.at(-1).lb===g.objCellId) legs.at(-1).enterCell=true;
+    g.moving=true;
+    anchor={...coord(pose),at:c.now};
+    let via;
+    const first=legs[0];
+    if (!escape && !isEnvCellId(pose.objCellId) && !isEnvCellId(first.lb) &&
+        !first.portal && g.distance>=12 && g.distance<=150) {
+      const walls=wallsAt(pose), [x,y]=xy(pose);
+      if (walls.length && crossesWall(x,y,worldX(first.lb,first.x)-x,worldY(first.lb,first.y)-y,walls)) {
+        via=streetPlan(walls,pose,first,terrain,doors,false,h.s,legs[1]);
+        if (via?.length) emit("street-route",{kind:g.kind,legs:via.length});
+      }
+    }
+    via ??= approach(h.s,pose,first);
+    router.follow(via?.length?[...via,...legs]:legs);
+  }
+  function needGeometry(cell) {
+    if (!isEnvCellId(cell) || graph?.has(cell)) return false;
+    if (!loading && c.now>=geometryRetry) {
+      geometryRetry=c.now+10000;
+      loading=playerGraph(cell,globalThis.__hbSceneWasm,emit)
+        .then(rows=>{graph=rows; if (!rows) emit("geometry-missing");})
+        .catch(()=>emit("geometry-missing")).finally(()=>{loading=null;});
+    }
+    return true;
+  }
+  function requestPeace(mode) {
+    if (!(mode>1) || blocked("peace") || !h.ChangeCombatMode) return false;
+    m.cooldown.peace=c.now+5000;
+    h.ChangeCombatMode(1);
+    peaceUntil=c.now+1200;
+    return true;
+  }
+  function practiceSafe(rested=true) {
+    return !rest && !shop && !escape && !m.armorTrial && !combat.locked && !combat.underAttack() &&
+      !busyLoot() && !c.goal?.interaction && !c.goal?.returnPortal && !c.goal?.issued &&
+      hp()>=.95 && stam()>=(rested ? .75 : .55) && !live.some(p=>p.kind==="creature" && p.distance<30);
+  }
+  function tick() {
+    // Keep the single outstanding receipt, but allow evasive movement
+    // while it is pending. No second item use can be issued here.
+    const evade=escape && ["heal","equip","unwear","repack","raise","cast","study"].includes(m.pending?.kind);
+    if (!ready() || c.now<next || m.pending && !evade || !hp()) return;
+    next=c.now+250;
+    const pose=h.snap.pose;
+    if (!c.goal) needGeometry(pose.objCellId);
+    if (escape) {
+      // Repeated retreats can leave no turn for care. Keep running, use
+      // only a health supply in confirmed peace and wait for its receipt.
+      if (!m.pending && hp()<.6 && !blocked("flightCare") && !h.GetBusyState() && !h.snap.castBusy) {
+        const mode=h.GetCurrentCombatMode();
+        if (mode!==1) requestPeace(mode);
+        else if (supply()) m.cooldown.flightCare=c.now+5000;
+      }
+      return walk(pose);
+    }
+    if (h.GetBusyState() || h.snap.castBusy) return;
+    const mode=h.GetCurrentCombatMode();
+    if (practice.busy()) return practice.step(items,known,practiceSafe());
+    if (requestPeace(mode)) return;
+    // The host can confirm the change earlier. Keep the quiet period
+    // for a delayed update and always respect its live busy flag.
+    if (mode!==1 && c.now<peaceUntil) return;
+    if (supply()) return;
+    if (m.armorTrial && armor.step(items,known,!rest && !shop && !combat.locked && !combat.underAttack() &&
+        !busyLoot() && h.GetCurrentCombatMode()===1 && router.state!=="WALK" && hp()>=.9 && stam()>=.7 &&
+        !live.some(p=>p.kind==="creature" && p.distance<24))) return;
+    if (rest) { stop(); return; }
+    if (shop) return market();
+    if (busyLoot()) {
+      stop();
+      return;
+    }
+    if (mode===1 && practiceSafe(false) && practice.plan(items,known,stam()>=.75)) {
+      stop();
+      return;
+    }
+    if (mode===1 && c.now>=studyAfter && practiceSafe() && !social.lootTask() && h.UseObject) {
+      studyAfter=c.now+30000;
+      const lesson=lessonFromPack(h,items,known,c.stats,
+        i=>model.active().some(t=>t.wanted.includes(i.wcid)),blocked);
+      if (lesson) return issue(lesson,()=>h.UseObject(lesson.guid));
+    }
+    if (["scout","leave","revisit"].includes(c.goal?.kind) && !c.goal.returnPortal &&
+        (interested() || returns.length) && !combat.underAttack()) {
+      choose(pose,true);
+    }
+    if (c.now>=nextRaise && router.state!=="WALK") {
+      nextRaise=c.now+5000;
+      const equip=!m.armorTrial && upgrade(items,known,c.stats,blocked);
+      if (equip && !combat.underAttack()) return issue({kind:"equip",key:"equip:"+equip.guid,
+        wcid:known.get(equip.guid).wcid,...equip},()=>h.SetWielded(equip.guid,equip.mask));
+      const weapon=items.find(i=>i.equipMask & 0x100000);
+      const raise=advance(c.stats,known.get(weapon?.guid)?.skill || weapon?.weaponSkill,blocked);
+      if (raise) {
+        // Catch up after a windfall in small batches. Every step still
+        // requires a changed rank and a fresh cost on the character sheet.
+        const quiet=!combat.underAttack() && !combat.locked && !live.some(p=>p.kind==="creature" && p.distance<12);
+        if (quiet && c.stats.unspentXp>=2*raise.cost && ++raises<3) nextRaise=c.now+500;
+        else raises=0;
+        return issue({kind:"raise",...raise},()=>
+          h[{skills:"RaiseSkill",attributes:"RaiseAttribute",vitals:"RaiseVital"}[raise.group]](raise.id,raise.cost));
+      }
+      raises=0;
+    }
+    if (c.now>=nextMove) walk(pose);
+  }
+  const slot={name:"Progression",rank:()=>escape || practice.busy()?"beforeCombatPinned":"beforeIdle",enabled:()=>true,
+    wants:ctx=>!!escape || practice.busy() || !ctx.lootPinned && !ctx.buffPinned,
+    tick:()=>{try { tick(); } catch (e) {
+      emit("error",{reason:"player tick",operation:e.name}); c.finish("error"); nextMove=next=c.now+5000;
+    }},onLeave:c.leave};
+  kernel.aux.slots.push(slot);
+  c.detach=()=>{
+    stop();
+    delete combat.allowTarget;
+    if (loot) Object.assign(loot,{classify:classifier,allowSearch:searchPolicy,onSearchComplete});
+    combat.preferredTargetFn=oldPreference;
+    kernel.aux.slots.splice(kernel.aux.slots.indexOf(slot),1);
+  };
+}

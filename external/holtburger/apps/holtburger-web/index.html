@@ -4627,6 +4627,7 @@
           // goes — best-effort, the loop has to run once more to send it.
           // (Not again after a /logout the server already answered.)
           if (h && logOffOnUnloadEnabled() && !window.__hbLoggedOff
+            && !window.__bot?.cybernetic?.exiting // campaign owns the bounded logout handshake
             && (window.__bootState === "in-world" || window.__bootState === "ready")) {
             requestLogOff(h, (t) => window.__appendChatLine?.(t, 0));
           }

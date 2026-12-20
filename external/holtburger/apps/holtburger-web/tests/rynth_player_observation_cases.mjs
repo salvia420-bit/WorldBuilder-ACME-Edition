@@ -1,0 +1,501 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { ClientEventKind as K } from "../scene3d/client_event_kinds.js";
+import { combatSignal, observedStance } from "../rynth/cybernetic/player_signals.js";
+
+const action=data=>({kind:K.COMBAT_EVENT,text:JSON.stringify(data)});
+const line=(text,u32b=5)=>({kind:K.CHAT_RECEIVED,u32b,text});
+test("combat signals distinguish structured physical, attributed magic and projectile outcomes",()=>{
+  assert.deepEqual(combatSignal(action({type:"damageDealt",defenderName:"A",damage:19}),4),
+    {dir:"out",mode:"missile",outcome:"hit",label:"a",damage:19,critical:false});
+  assert.equal(combatSignal(action({type:"evadedAttacker",attackerName:"B"}),2).mode,"physical");
+  assert.equal(observedStance({entityMap:{getStance:()=>0x8000003f}},45),"missile");
+  assert.equal(combatSignal(line("You evaded B!"),2),undefined);
+  assert.equal(combatSignal(line("Critical hit! You blast A for 22 points with XYZ.",7)).damage,22);
+  assert.equal(combatSignal(line("A blasts you for 3 points with XYZ.")).dir,"in");
+  assert.equal(combatSignal(line("A resists your spell!")).outcome,"resist");
+  assert.equal(combatSignal(line("You resist A's spell!")).label,"a");
+  assert.equal(combatSignal(line("A misses you.")).label,"a");
+  assert.equal(combatSignal(line("Your projectile hit the environment."),8).mode,"magic");
+  assert.equal(combatSignal(line("Your missile hits the wall."),2).outcome,"terrain");
+  assert.equal(combatSignal({kind:K.USE_FAILED,u32:0x402}).outcome,"fizzle");
+  for (const e of [line("A resists your spell!",2),line("Your spell has fizzled!"),action({type:"attackDone"}),
+    {kind:K.COMBAT_EVENT,text:"{"},action({type:"damageTaken",damage:-1})]) assert.equal(combatSignal(e),undefined);
+});
+
+import { encounters, metrics, PROFILE_LIMIT } from "../rynth/cybernetic/player_encounters.js";
+
+function arena(memory={}) {
+  const combat={locked:3,mode:2};
+  const host={GetCurrentCombatMode:()=>combat.mode,entityMap:{getStance:()=>0x3f}};
+  const c={bot:{host,combat},now:0,memory,stats:{level:10,vitals:{1:{current:40,max:80}}}};
+  const study=encounters(c), db=memory.encounters;
+  const enter=(wcid=781)=>{
+    const actor={guid:3,wcid,level:10,at:c.now};
+    study.begin(); study.see(actor,"actor"); study.track(actor);
+    return actor;
+  };
+  const pay=(actor,gain=300,ms=2000)=>{
+    c.now+=ms;
+    study.kill(actor.guid,1);
+    study.award({wcid:actor.wcid,gain});
+  };
+  return {c,combat,db,host,study,enter,pay};
+}
+
+test("health costs use pre-hit health in both packet orders and attribute only unique actors",()=>{
+  for (const reversed of [false,true]) {
+    const {db,study,enter,pay}=arena(), actor=enter();
+    const events=[action({type:"damageTaken",attackerName:"Actor",damage:20,criticalHit:true}),
+      {kind:K.VITAL_HEALTH,u32:20,u32b:80,f32:40}];
+    for (const e of reversed?events.reverse():events) study.event(e);
+    study.event({kind:K.VITAL_STAMINA,u32:31,u32b:50,f32:41});
+    study.event({kind:K.VITAL_MANA,u32:7,u32b:10,f32:null});
+    study.event(action({type:"evadedAttacker",attackerName:"Actor"}));
+    study.event(action({type:"evadedTarget",defenderName:"Actor"}));
+    study.event(line("You resist Actor's spell!"));
+    study.event(line("Actor blasts you for 5 points with ABC."));
+    study.event(line("You blast Actor for 22 points with XYZ."));
+    study.see({...actor,guid:4},"actor");
+    study.event(action({type:"damageTaken",attackerName:"Actor",damage:10}));
+    study.event(action({type:"damageDealt",defenderName:"Actor",damage:50}));
+    pay(actor);
+    const report=metrics(db.profiles["781/2"]);
+    assert.equal(report.received,2);
+    assert.equal(report.missile,2);
+    assert.equal(report.magic,2);
+    assert.equal(report.taken,25);
+    assert.equal(report.stamina,200);
+    assert.equal(report.mana,0);
+    assert.equal(report.danger,1);
+    assert.equal(report.damage,22);
+    assert.equal(report.contact,.5);
+    assert.equal(report.avoidance,.5);
+    assert.equal(db.streams["in.missile"].pressure,500);
+    assert.equal(db.streams["in.missile"].ofMax,250);
+    assert.equal(db.streams["in.physical"].hit,1);
+    assert.equal(db.streams["out.melee"].damage,50);
+    assert.equal(db.unmatched,2);
+    assert.equal(db.pools[1].spent,20);
+    assert.equal(JSON.stringify(db).includes("actor"),false);
+  }
+});
+
+test("matchup ranking learns return, risk and mode from paid bouts and leaves uncertainty neutral",()=>{
+  const {c,db,combat,study,enter,pay}=arena();
+  const costly=enter(832);
+  pay(costly,1200,4000);
+  assert.equal(study.score(costly),0);
+  let easy;
+  for (let i=0;i<8;i++) {
+    easy=enter(456);
+    study.event(action({type:"evadedAttacker",attackerName:"Actor"}));
+    study.event(action({type:"damageDealt",defenderName:"Actor",damage:20}));
+    pay(easy,500,1000);
+    enter(832);
+    study.event(line("Actor blasts you for 25 points with Z."));
+    study.event(action({type:"evadedTarget",defenderName:"Actor"}));
+    if (i%4===0) study.finish("retreats"); else pay(costly,1200,8000);
+  }
+  assert.ok(study.score(easy)>0);
+  assert.ok(study.score(costly)<0);
+  assert.equal(metrics(db.profiles["456/2"]).xpPerSecond,500);
+  assert.equal(metrics(db.profiles["832/2"]).retreats,2);
+  assert.equal(metrics(db.profiles["832/2"]).meanPressure,.625);
+  assert.equal(study.score({...easy,level:85}),0);
+  combat.mode=8;
+  assert.equal(study.score(easy),0);
+  const cast=enter(456);
+  study.event({kind:K.USE_FAILED,u32:0x402});
+  study.event(line("Your spell hits the environment."));
+  pay(cast);
+  const r=metrics(db.profiles["456/8"]);
+  assert.equal(r.fizzles,1);
+  assert.equal(r.terrain,1);
+  assert.equal(r.contact,null);
+  assert.equal(r.avoidance,null);
+  combat.mode=2;
+  c.stats.level+=3;
+  assert.equal(study.score(easy),0);
+  c.stats.level-=3;
+  c.now+=3600000;
+  assert.equal(study.score(easy),0);
+});
+
+test("interruption and mixed or late kill receipts cannot reinforce a matchup",()=>{
+  const {db,c,study,enter}=arena();
+  enter(); study.kill(3,2);
+  enter(); study.kill(5,1);
+  enter(); study.reset();
+  assert.equal(db.bouts,0);
+  enter(); study.kill(3,1);
+  study.award({wcid:45,gain:100});
+  enter(); study.kill(3,1);
+  c.now+=2600;
+  study.award({wcid:781,gain:100});
+  enter(); study.finish("deaths");
+  assert.equal(db.bouts,3);
+  assert.equal(db.paid,0);
+  assert.equal(metrics(db.profiles["781/2"]).deaths,1);
+  assert.equal(metrics(db.profiles["781/2"]).xpPerSecond,null);
+});
+
+test("fixed-size profiles survive reload, bound enemy churn and keep lifetime streams",()=>{
+  const {db,study,enter,pay}=arena();
+  for (let i=0;i<PROFILE_LIMIT+60;i++) {
+    const actor=enter(i+1);
+    study.event(action({type:"evadedAttacker",attackerName:"Actor"}));
+    pay(actor);
+  }
+  assert.equal(Object.keys(db.profiles).length,PROFILE_LIMIT);
+  assert.equal(db.profiles["1/2"],undefined);
+  for (let i=0;i<100;i++) pay(enter(99));
+  assert.ok(metrics(db.profiles["99/2"]).bouts<=32);
+  const reloaded=arena(JSON.parse(JSON.stringify({encounters:db})));
+  assert.equal(reloaded.db.bouts,PROFILE_LIMIT+160);
+  assert.equal(reloaded.db.streams["in.missile"].evade,PROFILE_LIMIT+60);
+  assert.ok(JSON.stringify(reloaded.db).length<20000);
+});
+
+import { spellbook } from "../rynth/cybernetic/player_book.js";
+import { RynthWebHost } from "../rynth/webhost.js";
+
+test("spellbook details can only be read from the current live list and are bounded",()=>{
+  const events=[],read=[],allowed=new Set([3472,9842]);
+  const h=Object.create(RynthWebHost.prototype);
+  h.has=()=>true;
+  h.TryGetKnownSpells=()=>[...allowed];
+  h._live=(cap,id)=>{
+    assert.equal(cap,"GetSpellRecord");
+    assert.ok(allowed.has(id));
+    read.push(id);
+    return {id,name:"Synthetic "+id,school:5,metaSpellType:1,baseMana:3,flags:{beneficial:true},
+      components:[1,1,1,1,1,0,0,0,1],duration:60};
+  };
+  const b=spellbook(h,(_,e)=>events.push(e));
+  b.scan(0,[{itemType:0x8000}]);
+  assert.deepEqual(read,[3472,9842]);
+  assert.equal(b.entries.get(3472).listed,3);
+  assert.equal("name" in b.entries.get(3472),false);
+  assert.equal(h.TryGetSpellRecord(9842).components.length,8);
+  assert.ok(Object.isFrozen(h.TryGetSpellRecord(9842).components));
+  assert.equal(events[0].inventory.casters,1);
+  b.scan(10000,[{itemType:0x8000}]);
+  assert.equal(events.length,1);
+  allowed.clear();
+  for (let id=100;id<200;id++) allowed.add(id);
+  b.scan(20000,[]);
+  assert.ok(!b.entries.has(9842));
+  assert.equal(b.entries.size,32);
+  assert.equal(events[1].sample.length,8);
+  for (let i=1;i<=4;i++) b.scan(20000+2000*i,[]);
+  assert.equal(b.entries.size,100);
+  allowed.clear();
+  b.scan(40000,[]);
+  assert.equal(b.entries.size,0);
+});
+
+import { motion, recentStance } from "../rynth/cybernetic/player_motion.js";
+test("observed stance never survives replacement, expiry, session change or cache overflow",()=>{
+  const s={}, move={kind:5,guid:1,motionStance:0x8000003c};
+  motion(s,move,3000);
+  assert.equal(recentStance(s,1,4000),0x3c);
+  assert.equal(recentStance({},1,4000),0);
+  assert.equal(recentStance(s,1,13001),0);
+  motion(s,{kind:2,guid:1},4500);
+  assert.equal(recentStance(s,1,4501),0);
+  for (let guid=1;guid<=257;guid++) motion(s,{...move,guid},5000);
+  assert.equal(recentStance(s,1,5200),0);
+  assert.equal(recentStance(s,257,5200),0x3c);
+  motion(s,{kind:1,guid:257},5300);
+  assert.equal(recentStance(s,257,5400),0);
+});
+
+import { castingTool, magicPractice, practiceChoice } from "../rynth/cybernetic/player_magic.js";
+import { receipt } from "../rynth/cybernetic/player_policy.js";
+
+function workshop() {
+  const stats={level:8,vitals:{5:{current:20,max:20}}};
+  const journal=[], actions=[], effects=[];
+  const state={mode:1,free:1,claim:null};
+  const wand={guid:40,wcid:41,itemType:0x8000,equipMask:0,validLocations:0x1000000,containerId:0};
+  const weapon={guid:30,wcid:31,itemType:1,equipMask:0x100000,validLocations:0x100000,containerId:0};
+  const armor={guid:50,wcid:51,itemType:2,equipMask:2,validLocations:2,containerId:0};
+  const spell={id:654321,kind:1,school:9,category:773,beneficial:true,self:true,seconds:240,listed:7};
+  const book={entries:new Map([[spell.id,spell]])};
+  const items=[wand,weapon,armor];
+  const known=new Map(items.map(i=>[i.guid,{...i,flags:1,requirements:[]}]));
+  const h={has:()=>true,GetPlayerId:()=>33,GetCurrentCombatMode:()=>state.mode,
+    ChangeCombatMode:n=>{state.mode=n; actions.push(["mode",n]);},
+    TryGetSelfEnchantments:()=>effects,TryGetEntityEffects:()=>effects,
+    TryGetKnownSpells:()=>[...book.entries.keys()],TryGetSpellRecord:id=>({id,name:"Synthetic ability"}),
+    tryClaimCast:k=>!state.claim && !!(state.claim=k),castOwner:()=>state.claim,
+    releaseCast:k=>{if (state.claim===k) state.claim=null;},
+    TryGetPackRoom:()=>({main:{free:state.free},freeItemSlots:state.free+1,packs:[{guid:60,free:1}]}),
+    UnwieldItem:id=>!!actions.push(["stow",id]),WieldItem:(id,mask)=>!!actions.push(["equip",id,mask]),
+    MoveItemToContainer:(id,dest)=>!!actions.push(["move",id,dest]),
+    CastSpellAt:(id,s)=>!!actions.push(["cast",id,s])};
+  const c={bot:{host:h},memory:{},now:0,stats,emit:(k,v)=>journal.push([k,v])};
+  const m=c.memory;
+  const issue=(p,send)=>{
+    assert.equal(!!m.pending,false); m.pending={...p,sent:c.now}; assert.ok(send());
+  };
+  const request=id=>!!actions.push(["examine",id]);
+  let practice=magicPractice(c,book,issue,request);
+  const advance=(safe=true)=>{c.now+=500; practice.step(items,known,safe);};
+  const settle=(ok=true)=>{
+    const p=m.pending;
+    assert.ok(p);
+    if (ok && p.kind!=="cast") {
+      const i=items.find(i=>i.guid===p.guid);
+      if (p.kind==="repack") {i.containerId=p.pack; state.free++;}
+      else {i.equipMask=p.kind==="equip"?p.mask:0; state.free+=p.kind==="equip"?-1:1;}
+      assert.ok(receipt(p,items,known,stats));
+    }
+    practice.result(p,ok);
+    m.pending=null;
+  };
+  const begin=()=>{c.now+=15000;return practice.plan(items,known);};
+  const restore=()=>{
+    for (let i=0;practice.busy() && i<18;i++) {
+      advance();
+      if (m.pending) {assert.notEqual(m.pending.kind,"cast"); settle();}
+    }
+    assert.equal(practice.busy(),false);
+    assert.equal(weapon.equipMask,0x100000);
+    assert.equal(wand.equipMask,0);
+  };
+  const stage=()=>{
+    assert.ok(begin());
+    advance(); assert.equal(m.pending.step,"stow"); settle();
+    advance(); assert.equal(m.pending.step,"ready"); settle();
+    advance(); assert.equal(state.mode,8);
+  };
+  return {m,h,c,stats,advance,restore,settle,begin,stage,get practice(){return practice;},effects,items,known,spell,book,
+    wand,weapon,armor,state,journal,actions,restart:()=>{practice=magicPractice(c,book,issue,request);}};
+}
+
+test("quiet spell practice restores equipment and requires a matching live effect",()=>{
+  const f=workshop();
+  f.stage(); f.advance();
+  const p=f.m.pending;
+  assert.equal(p.kind,"cast");
+  assert.equal(p.target,33);
+  f.practice.event({kind:K.VITAL_MANA,u32:15,f32:20});
+  f.practice.event({kind:K.USE_DONE});
+  assert.equal(f.practice.receipt(p),false);
+  f.effects.push({spellId:f.spell.id,casterGuid:99});
+  assert.equal(f.practice.receipt(p),false);
+  f.effects[0].casterGuid=33;
+  assert.equal(f.practice.receipt(p),true);
+  f.settle();
+  assert.equal(f.state.claim,null);
+  f.restore();
+  assert.deepEqual(f.actions.map(x=>x[0]),["stow","equip","mode","cast","mode","stow","equip"]);
+  assert.equal(f.m.magic.tools[41].spent,5);
+  assert.equal(f.m.magic.tools[41].listed,7);
+  assert.equal(f.m.magic.spells[f.spell.id].success,1);
+  f.c.now+=120000;
+  assert.equal(f.begin(),false);
+  f.effects.length=0;
+  assert.equal(f.begin(),false);
+  f.c.now+=250000;
+  assert.ok(f.begin());
+});
+
+test("spell practice backs off on fizzle, pressure, disappearing spell, an occupied hand or restart",()=>{
+  for (const problem of ["fizzle","pressure","forget","restart","changed-hand","busy"]) {
+    const f=workshop();
+    f.stage();
+    if (problem==="fizzle") {
+      f.advance();
+      f.practice.event({kind:K.USE_FAILED,u32:0x402});
+      assert.ok(f.m.pending.refused);
+      assert.equal(f.practice.receipt(f.m.pending),false);
+      f.settle(false);
+      assert.equal(f.m.magic.spells[f.spell.id].fizzles,1);
+    } else if (problem==="changed-hand") {
+      f.wand.equipMask=0;
+      f.items.push({...f.weapon,guid:202,wcid:212,equipMask:0x100000});
+      f.advance(false);
+      assert.equal(f.state.mode,1);
+      f.advance(false);
+      assert.equal(f.practice.busy(),false);
+      assert.equal(f.weapon.equipMask,0);
+      assert.equal(f.journal.at(-1)[1].reason,"occupied");
+      continue;
+    } else if (problem==="restart") f.restart();
+    else {
+      if (problem==="forget") f.book.entries.clear();
+      if (problem==="busy") f.state.claim="other";
+      f.advance(problem!=="pressure");
+    }
+    f.restore();
+    assert.equal(f.actions.filter(a=>a[0]==="cast").length,problem==="fizzle"?1:0);
+    assert.equal(f.m.magic.spells[f.spell.id]?.success || 0,0);
+  }
+});
+
+test("gear spells require the owned compatible target and do not inherit success from a moved item",()=>{
+  for (const replaced of [false,true]) {
+    const f=workshop();
+    f.spell.self=false; f.spell.targets=2;
+    f.stage();
+    if (replaced) f.armor.wcid=303;
+    f.advance();
+    if (replaced) assert.equal(f.actions.some(x=>x[0]==="cast"),false);
+    else {
+      assert.equal(f.m.pending.target,f.armor.guid);
+      f.effects.push({spellId:f.spell.id,casterGuid:33});
+      f.practice.event({kind:K.USE_DONE});
+      assert.equal(f.practice.receipt(f.m.pending),true);
+      f.settle();
+    }
+    f.restore();
+  }
+});
+
+test("spell practice reserves real bag room, rechecks equipment and avoids unknown or hostile effects",()=>{
+  const f=workshop();
+  f.state.free=0;
+  assert.equal(f.begin(),false);
+  const spare={...f.armor,guid:47,equipMask:0};
+  f.items.push(spare,{guid:60,requiresBackpackSlot:true,itemsCapacity:10,containerId:0,equipMask:0});
+  f.known.set(47,{...spare,flags:1,protectedItem:true});
+  assert.equal(f.begin(),false);
+  f.known.get(47).protectedItem=false;
+  assert.ok(f.begin());
+  f.advance(); assert.deepEqual(f.actions[0],["move",47,60]); f.settle();
+  f.advance(); assert.equal(f.m.pending.step,"stow"); f.settle(false);
+  f.restore();
+  const pick=()=>practiceChoice(f.book,f.h,f.items,f.known,f.stats,f.m.magic,f.c.now);
+  for (const change of [{beneficial:false},{kind:2},{kind:6},{seconds:0},{listed:null},{listed:9999},
+                         {self:false,targets:0}]) {
+    const copy={...f.spell};
+    Object.assign(f.spell,change);
+    assert.equal(pick(),undefined);
+    f.book.entries.set(copy.id,copy);
+    f.spell=copy;
+  }
+  const second={...f.wand,guid:99,wcid:88};
+  f.items.push(second);
+  f.known.set(99,{...second,flags:1,conversion:.4,requirements:[[7,0,11]]});
+  assert.equal(castingTool(f.items,f.known,f.stats).guid,f.wand.guid);
+  f.stats.level=12;
+  assert.equal(castingTool(f.items,f.known,f.stats).guid,99);
+});
+
+import { lessonFromPack, learned } from "../rynth/cybernetic/player_book.js";
+
+test("a lesson needs an appraised usable ordinary scroll and a new live spellbook entry",()=>{
+  const thing={guid:1,wcid:11,itemType:0x2000,equipMask:0};
+  const row={...thing,requirements:[],flags:1};
+  const live=new Set([7411]);
+  const h={TryGetKnownSpells:()=>[...live],CanUseObject:()=>true};
+  const choice=(wanted=false,blocked=false)=>lessonFromPack(h,[thing],new Map([[1,row]]),{},()=>wanted,()=>blocked);
+  assert.equal(choice(),undefined);
+  row.lesson=7411;
+  assert.equal(choice(),undefined);
+  row.lesson=7412;
+  const order=choice();
+  assert.equal(order?.id,7412);
+  assert.equal(choice(true),undefined);
+  assert.equal(choice(false,true),undefined);
+  for (const changes of [{protectedItem:true},{flags:null},{wcid:98},{requirements:[[7,0,100]]}]) {
+    const saved={...row};
+    Object.assign(row,changes);
+    assert.equal(choice(),undefined);
+    Object.assign(row,{protectedItem:false},saved);
+  }
+  h.CanUseObject=()=>null;
+  assert.equal(choice(),undefined);
+  assert.equal(learned(h,order),false);
+  live.add(7412);
+  assert.equal(learned(h,order),true);
+  assert.equal(learned(h,{...order,interrupted:true}),false);
+});
+
+test("a quiet recovery leaves gear in place, expires, and requires fresh spell eligibility",()=>{
+  for (const outcome of ["ready","interrupted","forgot","stalled"]) {
+    const f=workshop();
+    f.c.now=15000;
+    f.stats.vitals[3]={current:70,max:100};
+    const decide=()=>f.practice.plan(f.items,f.known,f.stats.vitals[3].current>=75);
+    assert.ok(decide());
+    assert.equal(f.practice.busy(),false);
+    assert.deepEqual(f.actions,[]);
+    if (outcome==="ready" || outcome==="forgot") f.stats.vitals[3].current=80;
+    if (outcome==="forgot") f.book.entries.clear();
+    if (outcome==="stalled") {
+      for (let i=0;i<9;i++) {f.c.now+=1000; assert.ok(decide());}
+    }
+    f.c.now+=outcome==="interrupted"?3100:1000;
+    assert.equal(decide(),outcome==="ready");
+    assert.equal(f.practice.busy(),outcome==="ready");
+    assert.deepEqual(f.actions,[]);
+  }
+});
+
+test("a held tool can stow two hands and practice checks each exact restoration",()=>{
+  for (const changed of [false,true]) {
+    const f=workshop();
+    const shield={guid:48,wcid:49,itemType:2,equipMask:0x200000,validLocations:0x200000,containerId:0};
+    f.items.unshift(shield);
+    f.known.set(shield.guid,{...shield,requirements:[],flags:1});
+    f.spell.self=false; f.spell.targets=2;
+    assert.equal(f.begin(),false);
+    f.state.free=2;
+    f.stage();
+    assert.equal(f.m.practice.target.guid,f.armor.guid);
+    shield.equipMask=0;
+    f.state.free--;
+    if (changed) f.items.push({...shield,guid:99,wcid:808,equipMask:0x200000});
+    f.advance();
+    f.effects.push({spellId:f.spell.id,casterGuid:33});
+    f.practice.event({kind:K.USE_DONE});
+    assert.ok(f.practice.receipt(f.m.pending));
+    f.settle(); f.restore();
+    assert.equal(shield.equipMask,changed?0:0x200000);
+    assert.equal(f.journal.at(-1)[1].reason,changed?"occupied":"restored");
+  }
+});
+
+test("only a matching post-cast enchantment, never an inherent item spell, proves a change",()=>{
+  const f=workshop();
+  f.spell.self=false; f.spell.targets=2;
+  const a={guid:f.armor.guid,identifySuccess:true,identifyFlags:16,spellBook:[f.spell.id]};
+  f.h.TryGetObjectAppraisal=()=>a;
+  f.stage(); f.advance();
+  const p=f.m.pending;
+  f.practice.event({kind:K.USE_DONE});
+  f.c.now+=1800;
+  assert.equal(f.practice.receipt(p,f.items),false);
+  assert.deepEqual(f.actions.at(-1),["examine",a.guid]);
+  f.practice.event({kind:K.OBJECT_APPRAISED,u32:a.guid});
+  assert.equal(f.practice.receipt(p,f.items),false);
+  a.spellBook=[(f.spell.id|0x80000000)>>>0];
+  f.practice.event({kind:K.OBJECT_APPRAISED,u32:700});
+  assert.equal(f.practice.receipt(p,f.items),false);
+  assert.equal(f.actions.filter(x=>x[0]==="examine").length,1);
+  f.practice.event({kind:K.OBJECT_APPRAISED,u32:a.guid});
+  assert.equal(f.practice.receipt(p,f.items.filter(i=>i.guid!==a.guid)),false);
+  assert.equal(f.practice.receipt(p,f.items),true);
+  f.settle();
+  f.restore();
+});
+
+test("spell receipts require the exact selected item in an authorized system channel",()=>{
+  const f=workshop();
+  f.spell.self=false; f.spell.targets=2;
+  f.h.TryGetObjectName=()=>"Example";
+  f.stage(); f.advance();
+  const p=f.m.pending;
+  f.practice.event({kind:K.USE_DONE});
+  f.practice.event(line("You cast Synthetic ability on Example.",2));
+  f.practice.event(line("You cast Synthetic ability on Example Two.",7));
+  assert.equal(f.practice.receipt(p),false);
+  f.practice.event(line("You cast Synthetic ability on your Example, with a change.",7));
+  assert.equal(f.practice.receipt(p),true);
+  f.settle();
+  f.restore();
+});

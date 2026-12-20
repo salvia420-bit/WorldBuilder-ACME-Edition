@@ -1,0 +1,361 @@
+import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
+import { meets } from "./armor.js";
+
+const PEACE=1, MAGIC=8;
+const HELD=0x1000000, SECONDARY=0x200000, CASTER=0x8000;
+const PRIMARY=0x100000|0x400000|0x2000000;
+const OWNER="player-practice";
+const pin=i=>({guid:i.guid,wcid:i.wcid,mask:i.equipMask,type:i.itemType});
+const find=(items,p)=>p && items.find(i=>i.guid===p.guid && i.wcid===p.wcid && i.itemType===p.type);
+const rowsOf=(h,target)=>target.self?h.TryGetSelfEnchantments?.():h.TryGetEntityEffects?.(target.guid);
+const key=(s,t)=>s.id+"/"+(t.self?"self":t.guid);
+const sameEffect=(row,s)=>row.spellId===s.id || s.category>0 && row.family===s.category;
+function appraisedEffect(h,t,id) {
+  if (t.self) return false;
+  const a=h.TryGetObjectAppraisal?.(t.guid);
+  // The inspection UI distinguishes intrinsic spells from current
+  // enchantments by the high bit. A spell carried by an item is never
+  // proof that a cast modified it.
+  return !!(a?.identifySuccess && a.guid===t.guid && (a.identifyFlags&0x10) &&
+    Array.isArray(a.spellBook) && a.spellBook.some(raw=>
+      Number.isInteger(raw) && (raw&0x80000000) && (raw&0x7fffffff)===id));
+}
+const cap=(obj,n)=>{
+  const keys=Object.keys(obj);
+  if (keys.length<=n) return;
+  keys.sort((a,b)=>obj[a].at-obj[b].at);
+  for (let i=0;i<keys.length-n;i++) delete obj[keys[i]];
+};
+
+function usable(i,known,stats) {
+  const a=i && known.get(i.guid);
+  return a?.flags!=null && i.wcid && a.wcid===i.wcid && meets(a.requirements,stats) && a;
+}
+
+// A tool competes on its observed, appraised modifier and on this
+// character's successful costs. Never select a different tool over an
+// occupied hand. New tools need to pass the same requirements as old ones.
+export function castingTool(items,known,stats,history) {
+  const held=items.find(i=>i.equipMask&HELD);
+  let best,score=-Infinity;
+  for (const i of items) {
+    if (i.itemType!==CASTER || held && held.guid!==i.guid || i.equipMask && i.equipMask!==HELD) continue;
+    const a=usable(i,known,stats);
+    if (!a || !(a.validLocations&HELD)) continue;
+    const r=history?.[i.wcid], trials=r?.attempts || 0;
+    const savings=r?.listed>0 ? 1-r.spent/r.listed:0;
+    const benefit=Math.max(-1,Math.min(1,a.conversion || 0));
+    const value=benefit+((savings*(r?.success || 0)-(r?.failures || 0))/(trials+4));
+    if (value>score) {best=i; score=value;}
+  }
+  return best;
+}
+
+function active(h,s,t,db,now,cache) {
+  if (db.effects[key(s,t)]?.until>now) return true;
+  if (appraisedEffect(h,t,s.id)) return true;
+  if (!cache.has(t.guid)) cache.set(t.guid,rowsOf(h,t));
+  const rows=cache.get(t.guid);
+  // For self, a working registry is required. An unavailable equipment
+  // registry still permits a new trial with an explicit cast receipt.
+  if (!Array.isArray(rows)) return !!t.self;
+  return rows.some(row=>!row.isCooldown && sameEffect(row,s));
+}
+
+// Curiosity about personally known beneficial, finite effects only.
+// Never infer usefulness from a spell ID, title, target name or school.
+// Keep coverage, cost and sampling frequency comparable across builds.
+export function practiceChoice(book,h,items,known,stats,db,now) {
+  const mana=stats?.vitals?.[5], me=h.GetPlayerId?.();
+  if (!me || !(mana?.current>0 && mana.current>=.8*mana.max)) return;
+  let best,high=-Infinity;
+  const equipped=items.filter(i=>i.equipMask && i.wcid && known.get(i.guid)?.wcid===i.wcid &&
+    [1,2,4,0x100,CASTER].includes(i.itemType));
+  const cache=new Map();
+  for (const s of book.entries.values()) {
+    if (s.kind!==1 || !s.beneficial || !(s.seconds>0 && s.seconds<=86400) ||
+        !Number.isSafeInteger(s.listed) || s.listed<0 || s.listed>mana.current) continue;
+    const r=db.spells[s.id];
+    if (r?.next>now) continue;
+    const targets=s.self?[{self:true,guid:me}]:equipped.filter(i=>i.itemType&s.targets).map(pin);
+    for (const t of targets) {
+      const form=t.type || 0;
+      if (r?.blocked?.[form]>now || active(h,s,t,db,now,cache)) continue;
+      const n=r?.attempts || 0;
+      const reliable=((r?.success || 0)+1)/(n+2);
+      const familiar=r?.forms?.[form] || 0;
+      // Changing the held implement can also empty a second hand. Prefer
+      // compatible pieces whose location stays stable across that switch.
+      const stable=!(t.mask&(HELD|PRIMARY|SECONDARY));
+      const utility=2*reliable+2/(1+n)+(s.self?1:0)+Math.min(1,familiar*.5)+
+        Math.min(1,s.seconds/1800)-s.listed/Math.max(1,mana.max)-(stable?0:.75);
+      if (utility>high) {high=utility; best={spell:s,target:t};}
+    }
+  }
+  return best;
+}
+
+// Making main-pack room never sells or drops anything. Only an identified
+// ordinary spare goes into a side pack in the player's own inventory.
+function space(items,known,room) {
+  const pack=room?.packs?.find(p=>p.guid && p.free>0 && items.some(i=>i.guid===p.guid &&
+    i.requiresBackpackSlot && i.itemsCapacity>0 && i.containerId===0 && !i.equipMask));
+  if (!pack) return;
+  for (const i of items) {
+    const a=known.get(i.guid);
+    if (!i.containerId && !i.equipMask && i.wcid && !i.requiresBackpackSlot &&
+        a?.wcid===i.wcid && a.flags!=null && !a.protectedItem && [1,2,4].includes(i.itemType) &&
+        a.validLocations && !a.role) return {spare:pin(i),pack:pack.guid};
+  }
+}
+
+export function magicPractice(c,book,issue,request) {
+  const {memory:m,emit}=c, {host:h}=c.bot;
+  const db=m.magic ??= {spells:{},effects:{},tools:{},next:0};
+  let inspectAfter=c.now+12000, modeAt=-Infinity, modeCount=0, desired, lastBlock;
+  const busy=()=>!!m.practice;
+  const abort=reason=>{
+    if (!m.practice) return;
+    m.practice.stop ??=reason;
+    m.practice.returning=true;
+  };
+  abort("interrupted");
+  function end(reason) {
+    const t=m.practice;
+    if (!t) return;
+    emit("practice-end",{reason,stop:t.stop,ms:c.now-t.at,changed:!!t.changed});
+    delete m.practice;
+    db.next=Math.max(db.next,c.now+(reason==="restored"?45000:300000));
+    inspectAfter=db.next;
+  }
+  function block(reason) {
+    if (lastBlock!==reason) {emit("practice-deferred",{reason}); lastBlock=reason;}
+    return false;
+  }
+  // When walking keeps reserves just short, allow a quiet recovery. This
+  // owns no gear or combat slot. Discard the candidate and look again
+  // from scratch once rested, or let an interruption cancel the pause.
+  let recovery, restAfter=0;
+  function plan(items,known,rested=true) {
+    if (recovery) {
+      const stamina=c.stats?.vitals?.[3]?.current;
+      if (stamina>recovery.high) {recovery.high=stamina; recovery.gain=c.now;}
+      const ended=c.now-recovery.last>2000 || c.now-recovery.at>=24000 || c.now-recovery.gain>=10000;
+      recovery.last=c.now;
+      if (!ended && !rested) return true;
+      emit("practice-rest",{ms:c.now-recovery.at,before:recovery.before,after:stamina,rested});
+      recovery=undefined; inspectAfter=c.now;
+    }
+    if (busy() || c.now<inspectAfter || c.now<db.next || !book.entries.size || m.pending ||
+        !h.CastSpellAt || !h.tryClaimCast || !h.ChangeCombatMode || !h.WieldItem || !h.UnwieldItem ||
+        h.has?.("CastSpell")===false) return false;
+    inspectAfter=c.now+10000;
+    const choice=practiceChoice(book,h,items,known,c.stats,db,c.now);
+    if (!choice) return block("no-ready-effect");
+    const tool=castingTool(items,known,c.stats,db.tools);
+    if (!tool) return block("no-ready-tool");
+    const primary=items.filter(i=>i.equipMask&PRIMARY);
+    if (!tool.equipMask && (primary.length>1 || items.some(i=>i.itemType===1 && i.equipMask===SECONDARY)))
+      return block("multiple-weapons");
+    const old=primary[0];
+    if (!tool.equipMask && old && (!usable(old,known,c.stats) ||
+        !(known.get(old.guid).validLocations&old.equipMask))) return block("restore-uncertain");
+    const original=tool.equipMask?null:old && pin(old);
+    const extra=!tool.equipMask && items.find(i=>i.equipMask===SECONDARY);
+    if (extra && (!usable(extra,known,c.stats) || !(known.get(extra.guid).validLocations&SECONDARY)))
+      return block("second-hand-uncertain");
+    const companion=extra?pin(extra):null;
+    const room=h.TryGetPackRoom?.();
+    const slots=tool.equipMask?0:(old?1:0)+(companion?1:0)+(tool.containerId?1:0);
+    if (slots>0 && (!(room?.freeItemSlots>=slots) || room.main?.free==null ||
+        room.main.free<slots && (!space(items,known,room) || !h.MoveItemToContainer))) return block("no-space");
+    if (!rested) {
+      if (c.now<restAfter) return false;
+      const stamina=c.stats?.vitals?.[3]?.current;
+      restAfter=c.now+300000;
+      recovery={at:c.now,last:c.now,gain:c.now,high:stamina,before:stamina};
+      return true;
+    }
+    const {spell:s,target}=choice;
+    m.practice={at:c.now,id:s.id,target,original,companion,tool:pin(tool),slots,stage:"prepare"};
+    modeCount=0; modeAt=-Infinity; desired=undefined; lastBlock=undefined;
+    emit("practice-start",{spell:s.id,listed:s.listed,self:!!target.self,form:target.type,mask:target.mask,
+      equipped:!!tool.equipMask,slots,modifier:known.get(tool.guid)?.conversion});
+    return true;
+  }
+  function changeMode(mode,t) {
+    if (h.GetCurrentCombatMode()===mode) {desired=undefined; modeCount=0; return true;}
+    if (desired!==mode) {desired=mode; modeCount=0; modeAt=-Infinity;}
+    if (c.now-modeAt<2200) return false;
+    if (modeCount>=2) {
+      if (t.returning) end("mode-unconfirmed");
+      else abort("mode-unconfirmed");
+      return false;
+    }
+    modeAt=c.now; modeCount++;
+    h.ChangeCombatMode(mode);
+    return false;
+  }
+  function change(kind,p,mask,stage,send,extra={}) {
+    const t=m.practice;
+    t.stage=stage;
+    issue({kind,magic:true,change:"practice",step:stage,guid:p.guid,wcid:p.wcid,mask,
+      key:"practice:"+stage,...extra},send);
+  }
+  function restore(t,items,known) {
+    if (!changeMode(PEACE,t)) return;
+    const tool=find(items,t.tool), old=find(items,t.original);
+    if (t.retryAt>c.now) return;
+    if (!t.tool.mask && tool?.equipMask===HELD) {
+      if (!(h.TryGetPackRoom?.()?.main?.free>0)) return end("no-restore-space");
+      return change("unwear",t.tool,HELD,"put-back",()=>h.UnwieldItem(tool.guid));
+    }
+    const first=t.original && old?.equipMask!==t.original.mask;
+    const expected=first?t.original:t.companion;
+    const piece=find(items,expected);
+    if (!expected || piece?.equipMask===expected.mask) return end("restored");
+    if (piece?.equipMask || items.some(i=>i.equipMask&(first?PRIMARY|HELD:SECONDARY|HELD))) return end("occupied");
+    if (!piece || !usable(piece,known,c.stats)) {
+      t.checkAt ??= c.now;
+      if (c.now-t.checkAt>=8000) end("restore-unavailable");
+      return;
+    }
+    change("equip",expected,expected.mask,first?"restore":"restore-secondary",
+      ()=>h.WieldItem(piece.guid,expected.mask));
+  }
+  function step(items,known,safe) {
+    const t=m.practice;
+    if (!t || m.pending) return;
+    if (!safe) abort("pressure");
+    if (c.now-t.at>30000) abort("deadline");
+    if (t.returning) return restore(t,items,known);
+    const s=book.entries.get(t.id), tool=find(items,t.tool), old=find(items,t.original);
+    if (!s || !tool || !usable(tool,known,c.stats) || t.original && !old) return abort("changed");
+    if (tool.equipMask!==HELD) {
+      if (!changeMode(PEACE,t)) return;
+      if (tool.equipMask || items.some(i=>i.equipMask&HELD)) return abort("occupied");
+      const room=h.TryGetPackRoom?.();
+      if (t.stage==="prepare" || t.stage==="space") {
+        if (!(room?.main?.free>=t.slots)) {
+          const more=space(items,known,room);
+          if (!more || (t.moves || 0)>=t.slots) return abort("no-space");
+          t.moves=(t.moves || 0)+1;
+          return change("repack",more.spare,0,"space",
+            ()=>h.MoveItemToContainer(more.spare.guid,more.pack,0),{pack:more.pack});
+        }
+      }
+      if (old?.equipMask===t.original?.mask && old) {
+        if (!(room?.main?.free>0) || !usable(old,known,c.stats)) return abort("restore-uncertain");
+        return change("unwear",t.original,t.original.mask,"stow",()=>h.UnwieldItem(old.guid));
+      }
+      if (items.some(i=>i.equipMask&PRIMARY)) return abort("occupied");
+      if (tool.containerId && !(room?.main?.free>0)) return abort("no-space");
+      return change("equip",t.tool,HELD,"ready",()=>h.WieldItem(tool.guid,HELD));
+    }
+    if (!changeMode(MAGIC,t)) return;
+    const mana=c.stats?.vitals?.[5]?.current, target=t.target;
+    if (!(mana>=s.listed) || !h.TryGetKnownSpells?.()?.includes(s.id) ||
+        active(h,s,target,db,c.now,new Map())) return abort("no-longer-needed");
+    const piece=!target.self && find(items,target);
+    const stowed=piece && !piece.equipMask &&
+      (piece.guid===old?.guid || piece.guid===find(items,t.companion)?.guid);
+    if (target.self ? target.guid!==h.GetPlayerId() :
+        !piece || !(piece.itemType&s.targets) ||
+        piece.equipMask!==target.mask && !stowed) return abort("target-changed");
+    if (!h.tryClaimCast(OWNER)) return abort("busy");
+    t.stage="cast";
+    issue({kind:"cast",key:"practice:cast",magic:true,id:s.id,target:target.guid,self:!!target.self,
+      tool:t.tool.wcid,form:target.type || 0,before:mana,listed:s.listed,seconds:s.seconds,
+      school:s.school,power:s.power},
+      ()=>h.CastSpellAt(target.guid,s.id));
+    if (!m.pending) h.releaseCast?.(OWNER);
+  }
+  function event(e) {
+    const p=m.pending;
+    if (p?.kind!=="cast" || p.interrupted || !m.practice) return;
+    if (e.kind===K.OBJECT_APPRAISED && p.examined && p.target===e.u32 &&
+        appraisedEffect(h,m.practice.target,p.id)) p.appraised=true;
+    if (h.castOwner?.()!==OWNER) return;
+    if (e.kind===K.USE_DONE) p.ack=true;
+    if (e.kind===K.USE_FAILED) {p.refused=true; p.code=e.u32;}
+    if (e.kind===K.VITAL_MANA && Number.isFinite(e.f32) && e.u32<e.f32)
+      p.debit=(p.debit || 0)+e.f32-e.u32;
+    if (e.kind===K.CHAT_RECEIVED && [0,7].includes(e.u32b) && typeof e.text==="string" &&
+        e.text.length<=512 && !/[\r\n]/.test(e.text)) {
+      // A first-person system receipt may identify an enchanted item
+      // before the inventory refresh. Compare only this pending cast.
+      const title=h.TryGetSpellRecord?.(p.id)?.name;
+      const recipient=p.self?"yourself":h.TryGetObjectName?.(p.target) ||
+        find(h.TryGetPlayerInventory?.() || [],m.practice.target)?.name;
+      if (title && recipient) {
+        const prefix="You cast "+title+" on ";
+        if (e.text.startsWith(prefix)) {
+          const label=e.text.slice(prefix.length).replace(/^(?:the|your) /i,"");
+          if (label.startsWith(recipient) && /^(?:[.!]?|, .+| and .+)$/.test(label.slice(recipient.length)))
+            p.message=true;
+        }
+      }
+    }
+  }
+  function receipt(p,items) {
+    if (!m.practice || p.interrupted || p.refused || p.id!==m.practice.id) return false;
+    const target=m.practice.target;
+    if (!target.self && items && !find(items,target)) return false;
+    const rows=rowsOf(h,target);
+    const present=rows?.some(row=>row.spellId===p.id && !row.isCooldown &&
+      (!row.casterGuid || row.casterGuid===h.GetPlayerId()));
+    if (present) p.effect=true;
+    if (p.effect || p.message || p.appraised) return !!(p.ack || c.now-p.sent>=1500);
+    // An item effect can be absent from the character's registry. Request
+    // one post-cast appraisal through the same channel as other inspections.
+    if (!target.self && request && !p.examined && (p.ack || p.debit) &&
+        c.now-p.sent>=1500 && c.now-p.sent<8500 && !c.bot.combat?.underAttack?.())
+      p.examined=!!request(target.guid,"effect:"+target.guid,12000);
+    return false;
+  }
+  function result(p,ok) {
+    if (!p.magic) return;
+    const t=m.practice;
+    if (p.kind==="cast") h.releaseCast?.(OWNER);
+    if (!t) return;
+    if (p.interrupted) return abort("interrupted");
+    if (p.kind!=="cast") {
+      if (ok) {t.changed=true; t.retries=0;}
+      else if (!t.returning) abort("gear-refused");
+      else {
+        t.retries=(t.retries || 0)+1; t.retryAt=c.now+1500;
+        if (t.retries>=3) end("restore-refused");
+      }
+      return;
+    }
+    const r=db.spells[p.id] ??= {attempts:0,success:0,forms:{},blocked:{}};
+    const implement=db.tools[p.tool] ??= {attempts:0,success:0,failures:0,listed:0,spent:0};
+    r.at=implement.at=c.now;
+    r.attempts++; implement.attempts++;
+    if (p.debit>0) {
+      r.mana=(r.mana || 0)+p.debit;
+      r.metered=(r.metered || 0)+1;
+    }
+    if (ok) {
+      r.success++; implement.success++;
+      r.forms[p.form]=(r.forms[p.form] || 0)+1;
+      r.next=c.now+60000;
+      if (p.debit>0) {implement.listed+=p.listed; implement.spent+=p.debit;}
+      db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000};
+    } else {
+      implement.failures++;
+      r.next=c.now+Math.min(1800000,90000*2**Math.min(5,r.attempts-r.success-1));
+      if (p.code===0x0402) r.fizzles=(r.fizzles || 0)+1;
+      if (p.code===0x0400) db.next=c.now+600000;
+      if (p.refused && p.form && ![0x400,0x401,0x402,0x1d].includes(p.code))
+        r.blocked[p.form]=c.now+300000;
+      if (!p.refused && (p.ack || p.debit>0)) {
+        r.uncertain=(r.uncertain || 0)+1;
+        db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000,uncertain:true};
+      }
+    }
+    cap(db.spells,96); cap(db.tools,16); cap(db.effects,128);
+    abort(ok?"confirmed":p.refused?"refused":"unconfirmed");
+  }
+  return {plan,step,busy,event,receipt,result,abort};
+}

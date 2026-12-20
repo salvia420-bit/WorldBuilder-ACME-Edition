@@ -1,0 +1,181 @@
+import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
+import { portalSpaceActive } from "../portal_gate.js";
+import { freshMemory, observe, progress, stage } from "./memory.js";
+import { newExperience, observer } from "./learning.js";
+import { drivePlayer } from "./player.js";
+import { examineDoor } from "./doors.js";
+
+// UseDone carries an error as USE_FAILED. Standalone WeenieError packets
+// instead arrive as system, magic or transient chat with the code in u32.
+// Never infer a refusal from free text, player chat or an NPC's dialogue.
+const portalErrors=new Map([
+  [0x0474,"quest-required"],[0x0446,"quest-expired"],
+  [0x04ab,"level-low"],[0x04ac,"level-high"],[0x04a7,"travel-delay"],
+  [0x045c,"pk-restricted"],[0x045d,"pk-restricted"],[0x04f3,"pk-restricted"],
+  [0x04aa,"access-restricted"],[0x04c4,"guest-required"],[0x04a8,"advocate-required"],
+  [0x0466,"account-restricted"],[0x0554,"account-restricted"],[0x0592,"account-restricted"],
+  [0x058f,"character-restricted"],[0x0590,"character-restricted"],[0x0591,"vitae-restricted"]
+]);
+
+// Link one isolated kill to a single sheet increment in either packet order.
+// Ambiguous or late rewards still count as XP, never as measured encounters.
+export function awards(commit) {
+  let kill, xp;
+  return (now, count, target, gain, reset=false) => {
+    if (kill && now-kill.at>2500) kill=null;
+    if (xp && now-xp.at>2500) xp=null;
+    if (reset || count>1 || count && kill || gain && xp) { kill=xp=null; return; }
+    if (count===1 && target?.wcid) kill={...target,at:now};
+    if (gain>0) xp={gain,at:now};
+    if (kill && xp) {
+      commit({...kill,gain:xp.gain,at:now});
+      kill=xp=null;
+    }
+  };
+}
+
+// Private character sheet, sampled on change. Keep bulky skill rows out of
+// the frequent movement samples, and distinguish a missing spellbook API.
+export function sheetObserver(h,emit) {
+  let next=0, signature;
+  return (now,sheet)=>{
+    if (now<next || !sheet?.skills) return;
+    next=now+15000;
+    const skills=[];
+    for (const [id,row] of Object.entries(sheet.skills)) {
+      if (skills.length===128) break;
+      if (!(+id>0 && Number.isSafeInteger(+id) && Number.isInteger(row?.training))) continue;
+      skills.push([+id,row.training,row.base,row.current,row.ranks]);
+    }
+    if (!skills.length) return;
+    const credits=h.TryGetSkillCredits?.() ?? null;
+    const known=h.has?.("GetKnownSpells")===false ? null : h.TryGetKnownSpells?.()?.length ?? null;
+    const key=JSON.stringify([sheet.level,credits,known,skills.map(([id,t])=>[id,t])]);
+    if (key===signature) return;
+    signature=key;
+    emit("capabilities",{level:sheet.level,credits,known,skills});
+  };
+}
+
+export function installController(bot, options) {
+  const {host:h,kernel,combat}=bot;
+  const m=options.memory || freshMemory(options.seed);
+  const events=[];
+  let stats, hold="login", last, next=0, disposed=false, kills=0, loot=0, teach, landing, errors=0;
+  const emit=(type,data={})=>{
+    const e={...data,type,at:m.elapsed};
+    events.push(e);
+    if (events.length>1000) events.shift();
+    if (type!=="feedback") teach?.(type,e);
+  };
+  m.experience=options.experience || newExperience();
+  teach=observer(m.experience,feedback=>emit("feedback",feedback),m.metrics.lastXpMs);
+  const c={
+    bot,memory:m,emit,get stats(){return stats;},get now(){return m.elapsed;},
+    get suspended(){return !!(disposed || hold || kernel.operatorHeld);},
+    sample(){
+      const v=stats?.vitals || {},state=stage(m);
+      const refresh=state==="diagnose" && !m.pending && m.elapsed-(m.lastRefresh || 0)>=900000;
+      if (refresh) m.lastRefresh=m.elapsed;
+      return {memory:m,events:events.splice(0),state,action:kernel.action,hold,refresh,
+        held:!!kernel.operatorHeld,goal:c.goal?.key,pose:h.snap?.pose,
+        hp:v[1]?.current,maxHp:v[1]?.max,stamina:v[3]?.current,maxStamina:v[3]?.max,
+        mana:v[5]?.current,maxMana:v[5]?.max,unspent:stats?.unspentXp,
+        pack:c.pack(),fieldContext:c.fieldContext(),router:bot.router.status,combat:combat.status};
+    },
+    dispose(){disposed=true; c.detach();}
+  };
+  drivePlayer(c);
+  const recordSheet=sheetObserver(h,emit);
+  const pay=awards(e=>{emit("combat-yield",e); c.award(e);});
+  const suspend=reason=>{last=null;hold=reason;pay(0,0,null,0,true);c.encounters.reset();};
+  h.onEvent(e=>{
+    if (disposed) return;
+    if (portalErrors.has(e.u32) && (e.kind===K.USE_FAILED ||
+        e.kind===K.CHAT_RECEIVED && [0,7,9].includes(e.u32b))) {
+      c.portalRefusal(e.u32,portalErrors.get(e.u32));
+      return;
+    }
+    c.interactions.event(e);
+    c.practice.event(e);
+    if (!c.suspended) c.encounters.event(e);
+    if (e.kind===K.DEATH && e.u32 && e.u32===h.GetPlayerId()) {
+      m.metrics.deaths++; m.lossAt=m.elapsed;
+      emit("death",{pose:h.snap?.pose,goal:c.goal?.key});
+      c.died(); suspend("death");
+    }
+    if (e.kind===K.TELEPORT_ARRIVED) {
+      landing=e.u32; suspend("landing");
+      if (m.pending?.kind==="portal") m.pending.arrived=true;
+      if (m.pending?.kind==="recall") m.pending.destination=landing;
+      emit("arrival",{cell:landing,goal:c.goal?.key});
+      c.arrived(landing);
+    }
+    const p=m.pending;
+    if (e.kind===K.INVENTORY_ACTION_FAILED && p && !p.interrupted &&
+        (["equip","unwear","repack"].includes(p.kind) && p.guid===(e.u32>>>0) ||
+          p.kind==="heal" && p.item===(e.u32>>>0))) {
+      p.refused=true;
+      p.errorCode=e.u32b;
+    }
+    if (p?.kind==="door" && !p.interrupted) {
+      if (e.kind===K.USE_DONE) p.acknowledged=true;
+      if (e.kind===K.USE_FAILED) p.errorCode=e.u32;
+      if (e.kind===K.DOOR_STATE_CHANGED && p.guid===e.u32) p.open=!!e.u32b;
+      if (e.kind===K.OBJECT_APPRAISED && h.TryGetObjectWcid(p.guid)===p.wcid) {
+        const reply=examineDoor(h,p,e.u32);
+        if (reply) {
+          p.locked=reply.locked===true;
+          p.appraisedOpen=reply.open===true;
+        }
+      }
+    }
+    if (e.kind===K.VENDOR_OPENED && m.pending?.kind==="shop" && m.pending.guid===e.u32)
+      m.pending.opened=true;
+    if (e.kind===K.USE_FAILED && m.pending) m.pending.refused=true;
+  });
+  h.onTick(()=>{
+    if (disposed) return;
+    if (!h.snap?.pose || !h.IsPlayerReady() || kernel.operatorHeld || portalSpaceActive(h)) return suspend("player");
+    const now=Date.now();
+    if (now<next) return;
+    next=now+500;
+    const pose=h.snap.pose;
+    if (landing && (Math.abs((pose.objCellId>>>24)-(landing>>>24))>1 ||
+        Math.abs((pose.objCellId>>>16&255)-(landing>>>16&255))>1)) return suspend("landing");
+    landing=null;
+    const sheet=h.TryGetPlayerStats();
+    if (!(sheet?.vitals?.[1]?.current>0 && sheet.vitals[3]?.max>0)) return suspend("vitals");
+    if (!sheet.level || sheet.totalXp==null) return suspend("level");
+    if (m.lastXp>sheet.totalXp || m.level>sheet.level) {
+      // Login can publish a fallback sheet for several minutes.
+      stats={...sheet,level:m.level,totalXp:m.lastXp,unspentXp:0};
+    } else stats=sheet;
+    hold=undefined;
+    const before=m.lastXp ?? stats.totalXp;
+    m.initialXp ??=stats.totalXp;
+    observe(m,stats,last==null?0:Math.min(2000,Math.max(0,now-last)),emit);
+    last=now;
+    const count=combat.kills-kills, taken=kernel.status.looted-loot;
+    const guid=combat.lastKillGuid;
+    if (count) c.encounters.kill(guid,count);
+    pay(m.elapsed,count,count===1 && {wcid:c.killed(guid),creatureLevel:c.measured(guid),
+      level:stats.level,pose},m.lastXp-before,!!m.pending || m.recoveringSince!=null);
+    if (count || taken) {
+      m.metrics.kills+=count; m.metrics.loot+=taken;
+      kills=combat.kills; loot=kernel.status.looted;
+      emit("activity",{kills,loot}); progress(m,false);
+    }
+    try {
+      if (stats===sheet) recordSheet(m.elapsed,sheet);
+      c.observe(); errors=0;
+    }
+    catch (e) {
+      suspend("observation");
+      emit("error",{reason:"observation",operation:e.name});
+      if (++errors>=3) kernel.holdForOperator();
+    }
+  });
+  emit("session",{variant:"player",learning:"active",trained:m.experience.count});
+  return c;
+}
