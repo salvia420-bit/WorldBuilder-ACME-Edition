@@ -1,5 +1,6 @@
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
 import { drive } from "./drive.js";
+import { Execution } from "./execution.js";
 import { freshMemory, observe, progress, record, stage } from "./memory.js";
 import { visit } from "./grounds.js";
 import { assignment, newExperience, observer } from "./learning.js";
@@ -21,6 +22,8 @@ export function nearLanding(cell, destination) {
 export function installController(bot, options = {}) {
   const { variant = "adaptive", seed = 1, memory = freshMemory(seed) } = options;
   const host = bot.host;
+  const execution = variant === "adaptive" && options.execution && Object.values(options.execution).some(Boolean)
+    ? new Execution(options.execution, options.monotonic) : null;
   const events = [];
   let routeRevision=0, acceptedRevision=-1;
   const learning = variant === "adaptive" && options.learning && options.learning !== "off" ? options.learning : null;
@@ -53,10 +56,26 @@ export function installController(bot, options = {}) {
     teach = observer(memory.experience, ({ arm, mean, reward, duration, shift }) =>
       emit("feedback", { arm, mean, reward, duration, shift }), memory.metrics.lastXpMs);
   } else delete memory.experience;
-  let last, stats, state, nextAt = 0, disposed = false, missingLevel = false;
+  let last, stats, state, nextAt = 0, disposed = false, missingLevel = false, receiptHint;
   let kills = 0, loot = 0, landing, hold;
   let notification;
   const paid=new Map();
+  let pendingXp = [];
+  const recentXp = () => {
+    pendingXp = pendingXp.filter(entry => memory.elapsed - entry.at <= 8000);
+    return pendingXp;
+  };
+  const consumeRecentXp = () => {
+    const total = recentXp().reduce((sum, entry) => sum + entry.gain, 0);
+    pendingXp = [];
+    return total;
+  };
+  const creatureLevelOf = (wcid, guid) => {
+    const known = controller.research?.creatureLevels?.[wcid];
+    if (known > 0) return known;
+    const live = Number(guid && host.TryGetCreatureLevel?.(guid));
+    return live > 0 ? live : undefined;
+  };
   let surveyedCell, surveyedLevel;
   // A respawn can leave the client walking and trading normally while
   // every combat mode request fails. Count distinct kernel stand-downs
@@ -82,10 +101,13 @@ export function installController(bot, options = {}) {
   function holdClock(reason) {
     last = null;
     notification=controller.opponent=undefined;
+    pendingXp = [];
     if (hold !== reason) emit("clock-hold", { reason });
     hold = reason;
   }
   const controller = {
+    execution,
+    get suspended() { return !!(hold || landing || disposed || bot.kernel.operatorHeld); },
     research: variant === "adaptive" ? options.research : null,
     routeMode: options.routeMode || "off",
     get routeStale() {return acceptedRevision!==routeRevision;},
@@ -161,6 +183,7 @@ export function installController(bot, options = {}) {
         refreshReason: refresh ? (mismatch ? "landing mismatch" : refused ? "combat mode after respawn" :
           pinned ? "stationary field walk" : "persistent stagnation") : undefined,
         memory, events: events.splice(0), state, action: bot.kernel.action, hold,
+        ...(execution?.metrics && {execution:execution.snapshot()}),
         goal: controller.goal?.key, pose: host.snap?.pose, hp: stats?.vitals[1]?.current,
         fieldContext: controller.fieldContext?.(host.snap?.pose), stock:controller.routeStock?.(),
         routeRevision:options.routeMode && options.routeMode!=="off" ? routeRevision : undefined,
@@ -174,11 +197,19 @@ export function installController(bot, options = {}) {
   };
   host.onEvent(e => {
     if (disposed) return;
+    // Never dispatch from inside an event callback. Keep only the order
+    // identity; the next heartbeat will verify the effect independently.
+    if (execution?.timing && memory.pending &&
+        (e.kind===K.INVENTORY_UPDATED || e.kind===K.ENTITY_ATTACHED || e.kind===K.ENTITY_DETACHED ||
+         e.kind===K.VENDOR_OPENED || e.kind===K.DOOR_STATE_CHANGED))
+      receiptHint=memory.pending;
     if (e.kind===K.CHAT_RECEIVED && e.u32b===6 && controller.opponent)
       notification=notification==null ? e : false;
     if (e.kind === K.DEATH && e.u32 && e.u32 === host.GetPlayerId()) {
+      execution?.reset();
       landing = null;
       memory.trail = null;
+      pendingXp = [];
       memory.metrics.deaths++;
       if (variant === "adaptive" && memory.quests.earlyExit)
         afterDeath = { at: memory.elapsed, kills: bot.combat.kills, failures: 0 };
@@ -188,9 +219,11 @@ export function installController(bot, options = {}) {
       controller.died?.();
     }
     if (e.kind === K.TELEPORT_ARRIVED) {
+      execution?.reset();
       controller.dungeonArrival?.(e.u32);
       delete memory.roaming;
       memory.trail = null;
+      pendingXp = [];
       memory.streetPose = memory.blockedExit = null;
       if (variant !== "baseline" && bot.loot?.abandonApproach?.()) emit("loot-walk-ended");
       if (memory.recoveringSince != null && e.u32 && landing?.cell !== e.u32)
@@ -240,8 +273,24 @@ export function installController(bot, options = {}) {
   });
   host.onTick(() => {
     if (disposed) return;
+    // Router → kernel → here. Even a skipped slot or thrown decision must
+    // settle its deferred stop before this frame returns to the game.
+    if (execution) {
+      bot.router.settleArrival?.();
+      const pose = host.snap?.pose;
+      const active = stats && !controller.suspended && pose && host.IsPlayerReady() && !portalSpaceActive(host);
+      execution.heartbeat(active ? controller.phase?.() : null, pose, bot.router.state === "WALK");
+    }
     const now = Date.now();
-    if (now < nextAt) return;
+    const hint=receiptHint;
+    receiptHint=undefined;
+    if (now < nextAt) {
+      if (hint && hint===memory.pending && stats && !controller.suspended &&
+          !controller.killPending && memory.recoveringSince==null && host.snap?.pose &&
+          host.IsPlayerReady() && !portalSpaceActive(host))
+        controller.checkReceipt?.(hint);
+      return;
+    }
     nextAt = now + 500;
     if (bot.kernel.operatorHeld) return holdClock("operator");
     if (!host.snap?.pose || !host.IsPlayerReady()) return holdClock("player");
@@ -284,19 +333,41 @@ export function installController(bot, options = {}) {
         noticeYield(target,notice,host.snap.pose,memory.elapsed,gain,controller.research?.listed?.[target.wcid],
           memory.yields?.[target.wcid],paid.get(target.wcid));
       if (wcid) {
-        if (direct) paid.set(wcid,gain);
-        learnYield(memory.yields ??= {}, wcid, gain);
-        emit("combat-yield", { wcid, gain, level: stats.level, ...(!direct && {source:"killer-notification"}),
-          creatureLevel: controller.research?.creatureLevels?.[wcid], pose: host.snap.pose });
+        const total = gain + consumeRecentXp();
+        if (direct) paid.set(wcid,total);
+        learnYield(memory.yields ??= {}, wcid, total);
+        emit("combat-yield", { wcid, gain: total, level: stats.level, ...(!direct && {source:"killer-notification"}),
+          creatureLevel: creatureLevelOf(wcid, bot.combat.lastKillGuid), pose: host.snap.pose });
+      } else {
+        pendingXp.push({ at: memory.elapsed, gain });
+        recentXp();
       }
+    } else if (variant === "adaptive") {
+      recentXp();
     }
     if (target && (memory.lastXp!==previousXp || memory.elapsed-target.at>2000 ||
         memory.pending || status.kills!==kills || notice!=null)) controller.opponent=undefined;
     if (status.kills > kills || status.looted > loot) {
+      const confirmed = status.kills > kills ? status.kills - kills : 0;
+      const killGuid = confirmed ? bot.combat.lastKillGuid : 0;
       memory.metrics.kills += status.kills - kills;
       memory.metrics.loot += status.looted - loot;
       kills = status.kills;
       loot = status.looted;
+      if (variant === "adaptive" && confirmed) {
+        const directWcid = killGuid && controller.killed?.(killGuid);
+        const goal = controller.goal;
+        const wcid = directWcid || (goal?.kind === "hunt" && killGuid === goal.guid && goal.wcid);
+        const carried = consumeRecentXp();
+        if (wcid && carried > 0 && !memory.pending && memory.recoveringSince == null) {
+          paid.set(wcid, carried);
+          learnYield(memory.yields ??= {}, wcid, carried);
+          emit("combat-yield", { wcid, gain: carried, level: stats.level,
+            creatureLevel: creatureLevelOf(wcid, killGuid), pose: host.snap.pose });
+        }
+      } else if (variant === "adaptive") {
+        recentXp();
+      }
       progress(memory, false);
       emit("activity", { kills, loot });
     }

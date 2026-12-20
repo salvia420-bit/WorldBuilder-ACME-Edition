@@ -1,4 +1,5 @@
 import { edgeKey } from "../indoor_router.js";
+import { buildTune, attemptJumpLeg } from "../goto_compose.js";
 import { buildingGraph } from "./stairs.js";
 import { approach, approachStep, detour, seaLeg, fixtureBypass, rejoinStreet, resumeApproach, staleShopStep } from "./outdoor.js";
 import { streetRouter, portalDetour } from "./streets.js";
@@ -6,17 +7,17 @@ import { senseDoors, doorOnPath, doorGraph, doorWalls, crossedDoor, approachDoor
   retryStep, frameDoor, frameExit, rememberPassage, streetCrossing, atThreshold, vendorFromDoor, portalFromDoor } from "./doors.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { portalSpaceActive } from "../portal_gate.js";
-import { distance, distanceToGoal, goals, shortScout, tile, route, hallBypass, sidestep, indoorSidestep, advancement, sealedFloor, stranded } from "./planner.js";
+import { distance, distanceToGoal, goals, prepareScout, shortScout, tile, route, hallBypass, sidestep, indoorSidestep, advancement, sealedFloor, stranded } from "./planner.js";
 import { record, progress } from "./memory.js";
 import { count, healingKit, makeRoom, marketRoute, needsShop, rememberStock, reserveKit, reserveSlots,
   equipmentRoom, keepLight, meleeBuild, recentTrade, roomForKit, shopOrder, stockRoom, surplus, tradeRoom } from "./economy.js";
-import { transactions } from "./actions.js";
+import { confirmed, transactions } from "./actions.js";
 import { brokerContact, brokerGoal, dueBonus, observeBroker, trackerOrder, trackerUse } from "./broker.js";
 import { canDeliver, expectedNote, observeTrophyKill, recordTrophy, trophyGoal, trophyLoot, trophySlots } from "./trophies.js";
 import { trace } from "./trail.js";
 import { passCamp, watchApproach, newApproach } from "./awareness.js";
 import { provision, staminaFraction, supplyBusy } from "./provision.js";
-import { supplySearch, supplyReturn, buyerReturn, prepareSupply, movingErrand, shopArrival, protectSupplyRoom, returningStall, stallHeading, townCounters } from "./resupply.js";
+import { supplySearch, supplyReturn, buyerReturn, noteReturn, prepareSupply, movingErrand, shopArrival, protectSupplyRoom, returningStall, stallHeading, townCounters } from "./resupply.js";
 import { outfit, loreOrder, gearRank, tuskerWeapon, huntSwap } from "./outfit.js";
 import { armorOrder, armorPickup, armorRoom } from "./armor.js";
 import { expedition, isProof, staffTrip } from "./expedition.js";
@@ -30,6 +31,7 @@ import { attuneOrder, stoneGoal } from "./recall_magic.js";
 import { reportRecall } from "./contracts.js";
 import { lifeSheet, lifeTraining, lifeRank, lifeInventory } from "./life_magic.js";
 import { magicInventory, magicNeeds, magicOrder, tryShopStairs } from "./magic_shop.js";
+import { noteOrder } from "./trade_notes.js";
 import { elixirRoom, lootCeiling, lootFits, staminaNeeds, staminaOrder } from "./stamina.js";
 import { rationNeeds, rationOrder, rationTraining, rationRank, rationCraft } from "./rations.js";
 import { weaponMagic, weaponReadiness } from "./weapon_magic.js";
@@ -38,7 +40,7 @@ import { dungeonStudy } from "./dungeons.js";
 import { rampDetour } from "./rooms.js";
 import { laboratory } from "./experiment.js";
 import { abandonOnWithdrawal, blockedScout, clearingDanger, fieldRange, fieldStranded, observeRoaming, repeatedPull,
-  retreatOptions, roamOptions, newThreat, saferHeading, turnScout, tryHop, stalledWalk, stalledContact, stalledBystander, recoveryContact,
+  retreatOptions, roamOptions, newThreat, saferHeading, turnScout, tryHop, indoorHop, stalledWalk, stalledContact, stalledBystander, recoveryContact,
   elevatedExit, elevatedStall } from "./roaming.js";
 import { fieldRoutes } from "./terrain.js";
 import { fieldStudy, observeGrounds, scoutContacts, pursuingPeer, preferredPeer, passingThrough, passLowerTarget, travelRange, assignedQuarry, sharedQuarry } from "./prospect.js";
@@ -55,7 +57,9 @@ function nearby(h) {
     const kind = flags & 0x200 ? "vendor" : flags & 0x1000 ? "door" : flags & 0x40000 ? "portal"
       : h.TryGetObjectIntProperty(guid, 1) === 16 && h.ObjectIsAttackable(guid)
         && h.TryGetTargetHealthFraction(guid) !== 0 ? "creature" : "other";
-    rows.push({ ...p, guid, kind, name: h.TryGetObjectName(guid), wcid: h.TryGetObjectWcid(guid) });
+    const level = kind === "creature" ? Number(h.TryGetCreatureLevel?.(guid)) || 0 : 0;
+    rows.push({ ...p, guid, kind, name: h.TryGetObjectName(guid), wcid: h.TryGetObjectWcid(guid),
+      ...(level > 0 && { level }) });
   }
   return rows;
 }
@@ -63,6 +67,7 @@ function nearby(h) {
 export function drive(c) {
   const { bot, memory: m, emit } = c;
   const { host: h, router, combat, kernel } = bot;
+  const flow = c.execution;
   const adaptive = c.variant === "adaptive";
   const tx = transactions(c);
   const supplies = provision(c);
@@ -193,6 +198,51 @@ export function drive(c) {
       ...(c.research.outdoorBuyers || []).filter(p=>distance(pose,p)<=240)];
   }
   let walk, anchor, anchorAt, waitingDoor, closing, roomStep, clearedUntil;
+  let continuation, preview, modeWait, waitReason, avoidReturn;
+  let scannedAt, awaitScan=false;
+  const plainScout = g => g?.kind==="scout" && g.objCellId && !isEnvCellId(g.objCellId) &&
+    !g.quest && !g.search && !g.investigation && !g.nest && !g.dungeon && !g.retreat &&
+    !g.destination && !g.inquiry && !g.enter && !g.fixture &&
+    !g.conserve && !g.avoidLevel && !g.supplier && !g.buyer && !g.portalApproach &&
+    !g.approachStep && !g.retryStreet && !g.attempts && !g.detour && !g.shortStep;
+  const safeField = (pose,walking=false) => pose?.objCellId && !isEnvCellId(pose.objCellId) && m.quests.earlyExit &&
+    pose.cellResolved!==false && h.IsPlayerReady() &&
+    !awaitScan && !c.suspended && !c.killPending && !trip && !dungeon?.active && !transfer?.focus() &&
+    !h.snap.busy && !h.snap.castBusy && m.recoveringSince==null &&
+    c.stats?.vitals?.[1]?.current >= .55*c.stats?.vitals?.[1]?.max && staminaFraction(c.stats)>.15 &&
+    !lab?.onMission && !waitingDoor && !backout && !passageAttempt && !hopProbe &&
+    !conserving && !withdrawing && !m.fatigue && !m.withdrawing && !m.pending &&
+    !m.magicSwap && !c.urgentHeal && !rescue && !combat.locked && !combat.underAttack?.() &&
+    (walking || !bot.movementClaimed?.()) && !bot.unwedge?.active?.() && !supplyBusy(c) &&
+    !(m.danger?.until > c.now) && !live.some(p=>["portal","door","vendor"].includes(p.kind) &&
+      distance(pose,p)<8);
+
+  function stageScout(pose) {
+    if (!flow?.prepare || !m.quests.earlyExit || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
+        c.suspended || c.killPending || trip || dungeon?.active || combat.locked ||
+        m.recoveringSince!=null || withdrawing || m.danger?.until>c.now || c.urgentHeal) return;
+    // A read-only preview can borrow a wait, but never an actuator. During
+    // travel the origin is the predicted endpoint, not the present position.
+    const approach = owns() && router.state==="WALK" && plainScout(c.goal) &&
+      walk.length===1 && distanceToGoal(pose,c.goal)<=14;
+    const stationary = (!c.goal || c.goal.kind==="recover") &&
+      (enchant?.busy || c.goal?.kind==="recover" || m.pending && !["travel","portal","recall","portal-recall"].includes(m.pending.kind));
+    if (!approach && !stationary) return;
+    const origin = approach ? c.goal : pose;
+    if (flow.intent && flow.intent.seed===m.seed && c.now-flow.intent.at<=15000 &&
+        distanceToGoal(origin,flow.intent.origin)<4) return;
+    flow.intent={...prepareScout(origin,m), at:c.now};
+    flow.count("prepared");
+  }
+
+  function takePreview(pose) {
+    const draft=flow?.intent;
+    if (!draft) return;
+    flow.intent=null;
+    if (draft.seed===m.seed && c.now-draft.at<=15000 && safeField(pose) &&
+        distanceToGoal(pose,draft.origin)<4) return draft;
+    flow.count("discarded");
+  }
   let positions = [];
   let backout;
   let hopProbe;
@@ -212,7 +262,19 @@ export function drive(c) {
     closing = null;
   }
   function start(legs) {
-    router.follow(legs);
+    const continuous=!!(flow?.handoff && plainScout(c.goal) && legs.length===1 &&
+      legs[0].lb===c.goal.objCellId && legs[0].x===c.goal.x && legs[0].y===c.goal.y &&
+      !legs[0].portal && !legs[0].stitch && !legs[0].stair && !legs[0].edge && safeField(h.snap.pose));
+    const previous=continuous && continuation && router.pendingStop===continuation ? continuation : undefined;
+    router.follow(legs,{continuous,previous});
+    if (flow && router.state==="WALK") {
+      flow.command(plainScout(c.goal));
+      if (previous) {
+        flow.count("handoffs");
+        flow.record("handoff",flow.clock()-arrivalAt);
+      }
+      continuation=null;
+    }
     walk = router.route;
     anchor = h.snap.pose;
     positions = [{ ...anchor }];
@@ -221,6 +283,15 @@ export function drive(c) {
   c.finish = outcome => {
     const g = c.goal;
     if (!g) return;
+    if (flow) {
+      flow.wake();
+      const ordinary = outcome==="success" && plainScout(g);
+      flow.scoutEnd=ordinary ? flow.clock() : null;
+      if (!ordinary && !(g.kind==="recover" && outcome==="success")) flow.intent=null;
+      if (outcome==="blocked") flow.count("blockedWalks");
+      const avoid=flow.visit(ordinary && !g.journey && !m.assignment ? g.key : null,c.now,m.lastXp);
+      if (avoid) avoidReturn={key:avoid,until:c.now+12000};
+    }
     if (g.broker && g.kind==="talk" && outcome!=="success")
       m.cooldown[g.key]=c.now+300000;
     dungeon?.outcome(g, outcome, h.snap.pose);
@@ -289,6 +360,14 @@ export function drive(c) {
     m.objective = null;
   };
   c.leave = reason => {
+    router.settleArrival?.();
+    if (flow) {
+      if (owns() && router.state==="WALK") flow.count("interruptions");
+      flow.scoutEnd=null;
+      flow.history.length=0;
+      flow.intent=null;
+      flow.wake();
+    }
     if (c.goal?.kind==="recover" && c.goal.postureTrial && !c.goal.postureTrial.invalid)
       c.goal.interruptedBy=reason;
     rest.interrupt(c.goal);
@@ -377,7 +456,15 @@ export function drive(c) {
         return;
       }
     }
-    if (!m.pending) c.finish("timeout");
+    // The XP stage can change mid-stride. Apply the exploration bias at
+    // the next choice without cancelling a visibly advancing short scout.
+    // Retain the stall detector, the diagnosis stage and the leg timeout.
+    const moving = flow?.recovery && (state==="replan" || state==="relocate") &&
+      owns() && router.state==="WALK" && plainScout(c.goal) && safeField(h.snap.pose,true) &&
+      !m.assignment && c.now-c.goal.start<15000 && c.now-anchorAt<1500 &&
+      (c.goal.distance-distanceToGoal(h.snap.pose,c.goal)>1 || c.now-c.goal.start<1000);
+    if (moving) flow.count("movingReplans");
+    else if (!m.pending) c.finish("timeout");
     if (state === "relocate" || state === "diagnose") m.exploreUntil = c.now + 60000;
     else if (c.now - m.taskProgress < 120000) m.exploreUntil = c.now + 20000;
   };
@@ -527,9 +614,33 @@ export function drive(c) {
       !!m.headChange || m.pending?.kind === "removeHead" ||
       m.recoveringSince != null || m.pending?.kind === "recall" || !!escaping() || !!trip?.focus();
   }
+  c.checkReceipt = order => {
+    if (!order.sent || order.quest || order.broker || order.inquiry || order.trade ||
+        !["equip","door","shop"].includes(order.kind)) return;
+    const pose=h.snap.pose;
+    let inventory=items;
+    if (order.kind==="equip") {
+      inventory=h.TryGetPlayerInventoryCached?.() ?? h.TryGetPlayerInventory();
+      // Leave loot, stack changes and inventory discovery to the normal
+      // observer. Only accept an isolated equipment change here.
+      if (!inventory?.length || inventory.length!==items.length) return;
+      const prior = new Map(items.map(i=>[i.guid,i]));
+      if (inventory.some(i=>{
+        const old=prior.get(i.guid);
+        return !old || old.wcid!==i.wcid || old.stackSize!==i.stackSize;
+      })) return;
+    }
+    if (!confirmed(order,{stats:c.stats,items:inventory,pose,host:h})) return;
+    tx.reconcile(pose,inventory);
+    if (!m.pending) {
+      items=inventory;
+      flow.count("earlyReceipts");
+      flow.wake();
+    }
+  };
   c.observe = () => {
     const pose = h.snap.pose;
-    if (hopProbe) {
+    if (hopProbe && !hopProbe.indoor) {
       const elapsedMs = c.now - hopProbe.at, metres = distance(pose,hopProbe.pose);
       if (elapsedMs >= 8000 || metres >= 2 || m.recoveringSince != null) {
         emit("field-hop-end", { elapsedMs, metres,
@@ -670,6 +781,8 @@ export function drive(c) {
     const taskKill = combat.lastKillGuid && combat.lastKillGuid !== lastTaskKill ? c.killed(combat.lastKillGuid) : null;
     lastTaskKill = combat.lastKillGuid;
     live = contact ?? nearby(h);
+    awaitScan=false;
+    scannedAt=flow?.clock();
     scanAt = c.now;
     scanCell = pose.objCellId;
     if (study && combat.locked) {
@@ -754,6 +867,9 @@ export function drive(c) {
     }
     for (const p of live) {
       if (p.wcid) c.requestFact(p.wcid);
+      if (p.kind === "creature" && p.level > 0 && c.research?.creatureLevels &&
+          !(c.research.creatureLevels[p.wcid] > 0))
+        c.research.creatureLevels[p.wcid] = p.level;
       if (!p.wcid || !["creature", "vendor", "portal"].includes(p.kind)) continue;
       const key = p.wcid + ":" + tile(p);
       const known = m.seen[key];
@@ -761,8 +877,10 @@ export function drive(c) {
       const { guid, ...location } = p;
       m.seen[key] = { ...location, at: c.now, observations: (known?.observations || 0) + 1 };
     }
+    const pending=m.pending, busy=enchant?.busy;
     tx.reconcile(pose, items);
     enchant?.observe(pose,live,items);
+    if ((pending && !m.pending) || (busy && !enchant?.busy)) flow?.wake();
     dungeon?.observe(pose, items, live, dungeon.visited ? observed(buildings.get(region)?.graph) : undefined,
       dungeon.visited ? exclusions() : undefined);
     if (adaptive && m.quests.earlyExit && !trip) {
@@ -839,6 +957,7 @@ export function drive(c) {
     }
     lab?.observe(items, live, owns() && router.state === "WALK");
     growth?.observe();
+    stageScout(pose);
   };
 
   // A failed trip can end a few seconds before a scout walks straight
@@ -878,6 +997,7 @@ export function drive(c) {
   }
 
   function choose(pose,counters) {
+    preview=takePreview(pose);
     const graph = observed(buildings.get(region)?.graph);
     const experiment = c.experiment;
     const gap = c.now - (m.metrics.lastXpMs || 0);
@@ -902,7 +1022,7 @@ export function drive(c) {
       !withdrawing && !conserving && returningStall(c,pose,live,items);
     const leads=counters ? Array.from(counters.values(),s=>s.p):[];
     const atlas=[...leads,...surveySuppliers(pose), ...recent, ...magicians, ...provisions, ...(c.atlas ?? []), ...(lab?.grounds(pose) || [])];
-    const inputs = { pose, graph, live, items, stats: c.stats, memory: m, adaptive, autonomous: !!lab && !trip,
+    const inputs = { pose, graph, live, items, stats: c.stats, memory: m, adaptive, autonomous: !!lab && !trip, preview,
       nearbyRangeM: h.nearbyRangeM, kitUses:c.kitUses, burden:h.TryGetBurden?.(),
       outgrown:!!study && passingThrough(c,pose),
       facts: c.facts, academy: c.academy, exitRefs: c.exitRefs, room, magicNeeds:magic, bottles, food,counters,
@@ -930,9 +1050,14 @@ export function drive(c) {
       ? fieldRoutes(candidates, pose, (x,y) => h.s?.terrainHeightAt?.(x,y), walls,
         survey ? g => shortScout(pose, g, m) : undefined, skipped, h.s) : candidates;
     const rankedOptions = lab && !trip ? lab.rank(inputs, routes, study?.active || dungeon?.active || conserving) : routes;
-    const preferred = withdrawing ? retreatOptions(rankedOptions, pose, live, m)
+    let preferred = withdrawing ? retreatOptions(rankedOptions, pose, live, m)
       : conserving ? retreatOptions(rankedOptions.filter(g => g.kind !== "shop" || g.distance <= 5), pose, live, m)
       : adaptive && !trip ? roamOptions(rankedOptions, m, pose, c.now<divertAfter) : rankedOptions;
+    // Break A-B-A-B cycles before (never after) risk and mission steering.
+    // Preserve the original walk as fallback when alternatives are blocked.
+    if (avoidReturn?.until>c.now && !study?.active && !m.assignment && safeField(pose) &&
+        preferred[0]?.key===avoidReturn.key && preferred.some(g=>plainScout(g) && g.key!==avoidReturn.key))
+      preferred=[...preferred.slice(1),preferred[0]];
     const blocked = exclusions();
     const handIn=trading && !conserving && !withdrawing &&
       (trophyGoal(c,pose,items) || brokerGoal(c,pose,items) || !counters && stoneGoal(c,pose,live));
@@ -964,7 +1089,8 @@ export function drive(c) {
           g===safe[0] && g.kind==="shop" && !isEnvCellId(pose.objCellId) && isEnvCellId(g.objCellId))
         legs=buyerEntrance(c,pose,g,legs,alt=>plan(pose,alt,blocked));
       if (g.magicShop && !tryShopStairs(m,g,legs)) continue;
-      if (routeChoice && !handIn && g===options[0]) recordRoute(c,routeChoice);
+      if (routeChoice && !handIn && g===options[0]) recordRoute(c,flow?.metrics ?
+        {...routeChoice,continuation:!!(continuation && plainScout(g))} : routeChoice);
       if (g.kind === "shop" && g.restock && study?.active) study.finish("resupply");
       if (g.stallApproach && g.stallApproach===m.resupply?.key) m.resupply.walkAt ??= c.now;
       if (g.kind !== "scout") m.exploreUntil = 0;
@@ -1029,11 +1155,13 @@ export function drive(c) {
           first:options[0]?.key,departing:!!m.roaming.departing,skipped});
     }
     next = c.now + 2000;
+    waitReason="noRoute";
   }
 
   const streetVia = (pose, leg, intermediate, inward) => streets(globalThis.__hbSceneWasm, pose, leg, c.now,
     (x, y) => h.s?.terrainHeightAt?.(x, y),doors,intermediate,h.s,inward);
   function follow(pose) {
+    if (hopProbe?.running) return;
     const goal = c.goal;
     if (goal.kind === "recover") return rest.tick(goal);
     if (dungeon?.awaitingLanding(goal)) return;
@@ -1095,8 +1223,7 @@ export function drive(c) {
         const order=attuneOrder(c,pose,live,goal);
         if (!order) return c.finish("missing");
         if (h.snap.combatMode!==1) {
-          h.ChangeCombatMode(1);
-          next=c.now+1000;
+          requestPeace();
           return;
         }
         return tx.issue(order);
@@ -1209,8 +1336,7 @@ export function drive(c) {
       if (atCounter && (goal.objCellId !== target.objCellId || distance(target, goal) > .4 ||
           h.CanUseObject?.(target.guid) === false)) return c.finish("unreachable");
       if (h.snap.combatMode !== 1) {
-        h.ChangeCombatMode(1);
-        next = c.now + 1000;
+        requestPeace();
         return;
       }
       if (goal.kind === "shop" && c.vendor === target.guid) {
@@ -1235,6 +1361,13 @@ export function drive(c) {
             order=staminaOrder(c,vendor,items,room,goal.key,target) || armorOrder(c,vendor,items,room,goal.key) ||
               magicOrder(c,vendor,items,room,goal.key) ||
               rationOrder(c,vendor,items,room,goal.key) || order;
+          }
+        }
+        if (!order && study && !goal.reserveKit) {
+          const vendor=h.TryGetVendorState(target.guid);
+          if (vendor?.vendorGuid===target.guid) {
+            const room=h.TryGetPackRoom();
+            order=noteOrder(c,vendor,items,room,goal.key);
           }
         }
         if (!order) {
@@ -1332,7 +1465,14 @@ export function drive(c) {
       walk = null;
     }
     if (!owns()) {
-      let legs = plan(pose, goal, exclusions());
+      let legs;
+      if (preview?.leg && preview.key===goal.key && plainScout(goal) && safeField(pose)) {
+        // Already selected and terrain-checked at the current pose. Translate
+        // the provisional endpoint to the actual, freshly ranked bearing.
+        legs=[{...preview.leg,lb:goal.objCellId,x:goal.x,y:goal.y,z:goal.z}];
+        flow.count("matched");
+      } else legs = plan(pose, goal, exclusions());
+      preview=null;
       if (legs === undefined) return;
       if (!legs?.length) return c.finish("unreachable");
       // A door can become unavailable after we choose a shop. Remember
@@ -1473,6 +1613,27 @@ export function drive(c) {
       if (study && !study.active && !dungeon?.active && tryHop(c,pose,live,remaining[0],
           () => streets.nearby(globalThis.__hbSceneWasm,pose,c.now))) {
         hopProbe = { at:c.now, pose:{ ...pose } };
+        anchorAt = c.now;
+        return;
+      }
+      const room = buildings.get(region)?.graph?.get(pose.objCellId);
+      const hopPlan = !dungeon?.active ? indoorHop(c,pose,live,remaining[0],room?.floorZMax) : null;
+      if (hopPlan) {
+        stopWalk();
+        const probe = { at:c.now, pose:{ ...pose }, indoor:true, running:true };
+        hopProbe = probe;
+        emit("indoor-hop", { sent:true, headingDeg:hopPlan.headingDeg, drop:hopPlan.drop, stamina:c.stats.vitals[3]?.current });
+        const goal = c.goal;
+        const tune = buildTune({ pollMs:100, jumpApproachMinMs:200, jumpApproachMaxMs:400,
+          jumpPowerMin:.25, jumpLandingSettlePadMs:300, jumpAirborneTimeoutMs:3000 });
+        void attemptJumpLeg({
+          host:h,
+          isAborted:() => hopProbe !== probe || c.goal !== goal ||
+            !!combat?.locked || combat?.underAttack?.() === true
+        }, { meta:{ navType:"jmp", headingDeg:hopPlan.headingDeg, holdShift:hopPlan.holdShift, delayMs:hopPlan.delayMs } }, tune)
+          .then(r => emit("indoor-hop-end", { ok:!!r?.ok, aborted:!!r?.aborted, error:r?.error }))
+          .catch(e => emit("indoor-hop-end", { ok:false, error:String(e?.message || e) }))
+          .finally(() => { if (hopProbe === probe) hopProbe = null; });
         anchorAt = c.now;
         return;
       }
@@ -1634,19 +1795,91 @@ export function drive(c) {
     }
     backout = null;
   }
-  function tick() {
+  let arrivalAt;
+  function requestPeace() {
+    if (continuation) router.settleArrival();
+    h.ChangeCombatMode(1);
+    modeWait=true;
+    next=c.now+1000;
+    flow?.command();
+  }
+
+  // Leave non-optional restoration and quest ordering with their owners.
+  // A cooling-down optional action needn't block a different ready action.
+  const optional = order => flow?.recovery && !tx.eligible(order) ? null : order;
+
+  // Called by the owner after kernel arbitration. The normal no-goal
+  // path still decides whether to rest, cast, shop, fight or walk.
+  function canContinue(ctx,pose) {
+    if (!flow?.handoff || !owns() || router.pendingStop!==walk || !plainScout(c.goal) ||
+        ctx?.threat || ctx?.combatPinned || ctx?.buffPinned || ctx?.lootPinned ||
+        !safeField(pose) || !(distanceToGoal(pose,c.goal)<3) ||
+        !(flow.clock()-scannedAt<=750)) return false;
+    // A creature can enter between sheet observations. Check at the
+    // boundary only. Give the next observation priority on a new contact.
+    const current=nearby(h);
+    if (current.some(p=>p.kind==="creature" && (!live.some(q=>q.guid===p.guid && q.kind==="creature") ||
+        distance(pose,p)<12) || ["door","portal","vendor"].includes(p.kind) && distance(pose,p)<8)) return false;
+    live=current;
+    return true;
+  }
+
+  c.phase = () => {
+    const action=kernel.action;
+    if (m.recoveringSince!=null || action==="DeathRecovery") return "recovery";
+    if (action==="Combat" || action==="Loot" || action==="Supplies" || action==="Vitals" ||
+        action==="Unwedge" || action==="Advancement") return action;
+    if (m.pending) {
+      switch (m.pending.kind) {
+        case "buy": case "sell": case "shop": return "trade";
+        case "equip": case "unwear": case "removeHead": return "equipment";
+        case "raise": case "train": return "Advancement";
+        case "door": return "door";
+        case "recall": case "portal": case "portal-recall": case "travel": return "travel";
+        default: return "receipt";
+      }
+    }
+    if (enchant?.busy) return enchant.phase;
+    if (action==="Buffing" || h.snap.castBusy) return "casting";
+    if (router.state==="PORTAL" || c.goal?.waitForGate) return "portal";
+    if (owns() && router.state==="WALK") return "moving";
+    if (c.goal?.kind==="recover") return "recovery";
+    if (waitingDoor) return "door";
+    if (awaitScan || modeWait || h.snap.busy || c.killPending || recallWait || departure || hopProbe) return "settling";
+    if (next>c.now && (waitReason || flow?.timing)) return waitReason || "cooldown";
+    if (action==="Progression" && !c.goal && !(m.shopAfter>c.now) &&
+        (flow?.intent || flow?.scoutEnd!=null) && safeField(h.snap.pose))
+      return "ready";
+    return "unknown";
+  };
+
+  function tick(ctx) {
     // Let observe() attribute any intervening kill to this goal before
     // treating arrival as dry, resuming a stale walk or choosing a new one.
-    if (next > c.now || !ready() || c.killPending) return;
-    next = c.now + 250;
+    if (awaitScan || !ready() || c.killPending || (flow && c.suspended)) return;
+    if (modeWait && flow?.timing && h.snap.combatMode===1) {
+      next=0;
+      flow.wake();
+    }
+    if (next>c.now) return;
     const pose = h.snap.pose;
+    const arriving = flow?.handoff && !!walk && router.pendingStop===walk;
+    if (arriving) arrivalAt=flow.clock();
+    if (arriving && !canContinue(ctx,pose)) return;
+    if (flow?.timing && !flow.dispatch(arriving)) return;
+    modeWait=false;
+    waitReason=null;
+    next=flow?.timing ? 0 : c.now+250;
+    if (arriving) {
+      continuation=walk;
+      c.finish("success");
+    }
     if (backout && exitFrame(pose)) return;
     if (enchant?.busy && enchant.tick(pose,live,items)) return;
     if (rescue && !combat.locked && !transfer?.focus() && !supplyBusy(c)) {
       if (c.goal) c.finish("superseded");
       if (escaping() && h.snap.combatMode!==1) {
-        h.ChangeCombatMode(1);
-        next=c.now+1000;
+        requestPeace();
         return;
       }
       if (!recallWait?.rescue || distance(pose,recallWait.pose) > .3) {
@@ -1670,16 +1903,14 @@ export function drive(c) {
         const gear=clothes?.order(items);
         if (gear?.kind==="equip" && (gear.mask&m.armor.bare)) {
           if (h.snap.combatMode===1) return tx.issue(gear);
-          h.ChangeCombatMode(1);
-          next=c.now+1000;
+          requestPeace();
           return;
         }
       }
-      const swap = clothes && !supplyBusy(c) && !c.urgentHeal && huntSwap(c,items,clothes.known);
+      const swap = clothes && !supplyBusy(c) && !c.urgentHeal && optional(huntSwap(c,items,clothes.known));
       if (swap) {
         if (h.snap.combatMode===1) return tx.issue(swap);
-        h.ChangeCombatMode(1);
-        next=c.now+1000;
+        requestPeace();
         return;
       }
       if (!m.headChange && dungeon?.active && !lab.onMission && !c.urgentHeal &&
@@ -1699,7 +1930,7 @@ export function drive(c) {
             const key="shop:"+p.wcid+":"+tile(p);
             const room=h.TryGetPackRoomCached?.(), burden=h.TryGetBurden?.();
             const move=h.MoveItemToContainer && stockRoom(m,items,key,c.kitUses,room,burden);
-            if (move) return tx.issue(move);
+            if (optional(move)) return tx.issue(move);
             if (reserveKit(m,items,key,c.kitUses,room,burden)) {
               choose(pose);
               if (c.goal) return follow(pose);
@@ -1710,15 +1941,14 @@ export function drive(c) {
         const room=h.TryGetPackRoomCached?.();
         const space=h.MoveItemToContainer && !supplyBusy(c) && !c.urgentHeal &&
           equipmentRoom(m,items,room);
-        if (space) return tx.issue(space);
-        const train=itemTraining(c,c.magic) || lifeTraining(c) || rationTraining(c,items,room);
+        if (optional(space)) return tx.issue(space);
+        const train=optional(itemTraining(c,c.magic)) || optional(lifeTraining(c)) || optional(rationTraining(c,items,room));
         if (train) return tx.issue(train);
-        const operation=magicInventory(c,items,room) || lifeInventory(c,items) || rationCraft(c,items,room) ||
-          !supplyBusy(c) && !c.urgentHeal && trackerUse(c,items);
+        const operation=optional(magicInventory(c,items,room)) || optional(lifeInventory(c,items)) ||
+          optional(rationCraft(c,items,room)) || !supplyBusy(c) && !c.urgentHeal && optional(trackerUse(c,items));
         if (operation) {
           if (h.snap.combatMode!==1) {
-            h.ChangeCombatMode(1);
-            next=c.now+1000;
+            requestPeace();
             return;
           }
           return tx.issue(operation);
@@ -1736,10 +1966,9 @@ export function drive(c) {
         }
       }
       const order = !transfer?.focus() && clothes?.order(items);
-      if (order) {
+      if (order && (m.headChange || order.restore || optional(order))) {
         if (h.snap.combatMode !== 1) {
-          h.ChangeCombatMode(1);
-          next = c.now + 1000;
+          requestPeace();
           return;
         }
         return tx.issue(order);
@@ -1762,8 +1991,7 @@ export function drive(c) {
         const journey = transfer.order(pose, items, !clothes || clothes.ready(),live);
         if (journey) {
           if (h.snap.combatMode !== 1) {
-            h.ChangeCombatMode(1);
-            next = c.now + 1000;
+            requestPeace();
             return;
           }
           if (journey.returnTrip && dungeon) {
@@ -1788,9 +2016,11 @@ export function drive(c) {
       const canSupply=lab && !trip && !dungeon?.active && !study?.active && !lab.onMission;
       const supplier = canSupply && supplyReturn(c,pose,items,live);
       const buyer=canSupply && !supplier && buyerReturn(c,pose,items,live);
+      const noteSafe=lab && !trip && !dungeon?.active;
+      const note=noteSafe && !supplier && !buyer && noteReturn(c,pose,items,live);
       const report=lab && !trip && !dungeon?.active && !study?.active && reportRecall(c,pose,live);
       if (adaptive && !dungeon?.active && !combat.locked && h.RecallToLifestone &&
-          (supplier || buyer || report || stranded(buildings.get(region)?.graph, pose, m, doors,live,
+          (supplier || buyer || note || report || stranded(buildings.get(region)?.graph, pose, m, doors,live,
              (h.nearbyRangeM>=48 || h.nearbyRangeM===0) && combat.underAttack?.()===false) ||
            (!trip && sealedFloor(buildings.get(region)?.graph, pose, m, live)) ||
            (refreshed() && c.now - m.lastRefresh >= 30000 && pinned()))) {
@@ -1804,8 +2034,14 @@ export function drive(c) {
         recallWait = null;
         if (supplier) emit("supply-return",{ key:supplier,metres:distance(pose,m.returnPoint) });
         if (buyer) emit("buyer-return",{key:buyer,metres:distance(pose,m.returnPoint)});
+        if (note) {
+          const abortedStudy=!!study?.active, abortedLab=!!lab.onMission;
+          if (abortedStudy) study.finish("interrupted",pose);
+          if (abortedLab) lab.settle();
+          emit("note-return",{key:note,metres:distance(pose,m.returnPoint),cash:count(items,273),abortedStudy,abortedLab});
+        }
         const order={ kind: "recall", key: "recall", from: pose, supplier:supplier || undefined,
-          buyer:buyer || undefined, report:report || undefined };
+          buyer:buyer || undefined, note:note || undefined, report:report || undefined };
         if (!enchant?.travel(pose,live,items,order)) tx.issue(order);
         return;
       }
@@ -1864,12 +2100,27 @@ export function drive(c) {
       m.exploreUntil > c.now ? "beforeCombat" : resting() ? "beforeBuffing" : "beforeIdle",
     enabled: () => true,
     wants: ctx => !ctx.lootPinned && !ctx.buffPinned && (!!owns() || !bot.movementClaimed()),
-    tick: () => {
-      try { tick(); }
+    tick: ctx => {
+      const started=flow?.metrics && flow.clock();
+      try { tick(ctx); }
       catch (e) {
         emit("error", { message: String(e.message).slice(0, 180) });
         c.finish("error");
+        modeWait=false;
+        waitReason="error";
         next = c.now + 5000;
+      }
+      finally {
+        if (flow?.metrics) flow.record("dispatch",flow.clock()-started);
+        if (flow?.handoff && router.pendingStop) {
+          // A rejected handoff (including a busy host) must not be
+          // retried from the same stale contact or equipment snapshot.
+          flow.intent=null;
+          flow.count("guarded");
+          awaitScan=true;
+          router.settleArrival();
+        }
+        continuation=preview=null;
       }
     },
     onLeave: c.leave,

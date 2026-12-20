@@ -238,6 +238,62 @@ class EvidenceTest(unittest.TestCase):
         self.assertNotIn("previous", view)
         self.assertEqual(view["kitUses"], 0)
 
+    def test_avoided_creatures_survive_history_trimming_without_triggering_a_review(self):
+        self.sample(60000)
+        self.add(55000, "field-divert", wcid=7, level=100, key="private")
+        for age in range(50000, 0, -5000):
+            self.sample(age)
+        self.add(4600, "field-divert", wcid=8, level=115, name="private", pose={"x":99})
+        self.add(4200, "retreat", pursuer=60, target=2, threat="private", hp=60)
+        for age in range(3000, 2975, -1):
+            self.add(age, ("journey-arrival", "field-release", "health-hold")[age%3], hp=80)
+        cut = self.sample()
+        self.add(0, "retreat-extended", pursuer=150, trailing=True, source="private")
+        self.add(-1, "retreat-extended", pursuer=250)
+        levels = {7:100, 8:{"level":115}}
+        state = self.state(levels=levels, through_seq=cut)
+        view = decision_view(state)
+        self.assertEqual(view["fieldThreat"], {"event":"field-divert", "creatureLevel":115, "ageSec":4.6})
+        self.assertEqual((state["matched"], state["directAwards"], state["near"]), (0, 0, 0))
+        self.assertEqual(state["events"]["field-divert"], 2)
+        self.assertNotIn("private", json.dumps(view))
+        later = self.state(levels=levels)
+        self.assertEqual(later["fieldThreat"], {"event":"retreat-extended", "creatureLevel":150, "ageSec":0})
+        self.assertEqual(change_signature(state), change_signature(later))
+        self.assertEqual(change_signature(state), change_signature({**state,"fieldThreat":None}))
+
+    def test_field_threat_respects_level_consensus_and_real_time_cutoffs(self):
+        self.sample(185000)
+        self.add(180001, "field-divert", wcid=9, level=300)
+        self.add(180000, "field-divert", wcid=8, level=115)
+        for age in range(180000, 0, -5000):
+            self.sample(age)
+        self.add(4600, "field-divert", wcid=7, level=130)
+        self.add(4100, "retreat", pursuer=75)
+        self.add(3400, "retreat-extended", pursuer=True)
+        self.add(2500, "retreat-extended", pursuer="500")
+        self.add(1800, "retreat", pursuer=4294967295)
+        self.add(1200, "field-divert", wcid=7, level=0)
+        self.sample()
+        self.assertEqual(self.state(levels={7:100,8:115,9:300})["fieldThreat"],
+                         {"event":"field-divert", "creatureLevel":115, "ageSec":180})
+        self.assertEqual(self.state(levels={})["fieldThreat"],
+                         {"event":"retreat", "creatureLevel":75, "ageSec":4.1})
+        self.assertEqual(self.state()["fieldThreat"]["creatureLevel"], 130)
+
+    def test_field_threat_ends_at_a_transition_or_sample_gap(self):
+        for boundary in ("arrival", "session", "disconnect", "death", "gap", "clock"):
+            self.db.execute("DELETE FROM events")
+            self.sample(16000)
+            self.add(14000, "retreat", pursuer=90)
+            if boundary not in ("gap", "clock"):
+                self.add(9000, boundary)
+            if boundary != "gap":
+                self.sample(8000, **({"at":1} if boundary=="clock" else {}))
+            self.add(1200, "field-divert", level=24)
+            self.sample()
+            self.assertNotIn("fieldThreat", self.state(), boundary)
+
     def test_crowd_contact_is_measured_independently_of_peer_wins(self):
         scan = dict(creatures=6, peers=2, above120=0, within12=5, underAttack=True, raw="private")
         self.sample(71000, fieldContext=scan)

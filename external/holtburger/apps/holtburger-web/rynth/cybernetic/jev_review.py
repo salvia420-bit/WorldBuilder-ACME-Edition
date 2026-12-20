@@ -6,6 +6,8 @@ No saved credentials, free-form prompts or alternate providers.
 """
 import argparse
 import getpass
+import stat
+import warnings
 import hashlib
 import http.client
 import json
@@ -27,10 +29,10 @@ MODEL = "typesafe/jev-1.16"
 CANONICAL = "typesafe/jev-1.16-20261216"
 RATE = Decimal("0.000000021")
 LIMIT = Decimal("11.30")
-DAY = Decimal("3.50")
+DAY = Decimal("0.20")
 # One budget across every pilot and process using this study directory.
 # Leave room for the short 25-minute checks and final in-flight request.
-TARGET = Decimal("3.48")
+TARGET = Decimal("0.18")
 HOURLY = DAY/24
 # Larger than the complete 262,144-token input at the checked rate.
 # An uncertain network result keeps this amount reserved.
@@ -89,11 +91,7 @@ def number(value):
 
 def snapshot(home, name, end, minutes):
     """Positive allow-list. Never pass through names, notes, IDs, poses, messages or item data."""
-    world = home / "world.sqlite"
-    with closing(sqlite3.connect(world.resolve().as_uri()+"?mode=ro", uri=True)) as db:
-        levels = dict(db.execute("""SELECT wcid,level FROM entity WHERE kind='creature'
-            AND typeof(level)='integer' AND level>0 AND NOT EXISTS
-            (SELECT 1 FROM conflict WHERE conflict.wcid=entity.wcid)"""))
+    levels = "observed"
     start = end - minutes*60000
     data = review(home, name, start, end, levels=levels)
     events, fights = data["events"], data["encounters"]
@@ -209,10 +207,11 @@ def check_budget(rows,now,account,*,paced=False):
             return rows[since]
         return sum((Decimal(str(r["usd"])) for r in rows if r["time"]>=since),Decimal(0))
     use=account.get("usage")
-    today=account.get("usage_daily",0)
     remaining=account.get("limit_remaining")
-    if use is None or today is None or not 0<=Decimal(str(use))<=LIMIT-RESERVE or (
-            not 0<=Decimal(str(today))<=DAY-RESERVE) or (
+    # The account-wide usage_daily includes other applications sharing this
+    # key. Enforce Jev's rolling daily cap from the private ledger below,
+    # while still checking the key's reported lifetime usage and credit.
+    if use is None or not 0<=Decimal(str(use))<=LIMIT-RESERVE or (
             remaining is not None and Decimal(str(remaining))<RESERVE):
         raise ReviewError("Key usage or remaining allowance prevents a paid call")
     if spent(0)+RESERVE>LIMIT or spent(now-86400)+RESERVE>DAY:
@@ -451,14 +450,52 @@ def checkpoint(home,names,end,minutes=25,key=None):
             "warnings":warnings,"spending":budget,"campaigns":report}
 
 
+def checked_key(key):
+    if not re.fullmatch(r"sk-or-v1-[0-9a-f]{64}",key):
+        raise ReviewError("Invalid credential format")
+    return key
+
+
+def private_bytes(path,limit):
+    """Read a small owner-only, single-link regular file without following a symlink."""
+    os.umask(0o077)
+    try:
+        fd=os.open(path, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        try:
+            info=os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                    or stat.S_IMODE(info.st_mode) not in (0o400,0o600)
+                    or info.st_nlink!=1 or info.st_size>limit):
+                raise ReviewError("Use a private, owner-only credential file (mode 0600)")
+            data=os.read(fd,limit+1)
+            if len(data)!=info.st_size:
+                raise ReviewError("Credential file changed during read")
+        finally:
+            os.close(fd)
+        return data
+    except OSError:
+        raise ReviewError("Private credential file unavailable or invalid") from None
+
+
+def private_file_key():
+    """The optional local launcher passes a flag, never the credential."""
+    try:
+        data=private_bytes(Path.home()/".openrouter_api_key",256)
+        return checked_key(data.decode("ascii").removesuffix("\n"))
+    except UnicodeError:
+        raise ReviewError("Private credential file unavailable or invalid") from None
+
+
 def private_key():
     if not sys.stdin.isatty():
         raise ReviewError("A private terminal is required")
     os.umask(0o077)
-    key=getpass.getpass("OpenRouter key (hidden) ")
-    if not re.fullmatch(r"sk-or-v1-[0-9a-f]{64}",key):
-        raise ReviewError("Invalid credential format")
-    return key
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return checked_key(getpass.getpass("OpenRouter key (hidden) "))
+        except (getpass.GetPassWarning,OSError,EOFError):
+            raise ReviewError("A private terminal with hidden input is required") from None
 
 
 def main():

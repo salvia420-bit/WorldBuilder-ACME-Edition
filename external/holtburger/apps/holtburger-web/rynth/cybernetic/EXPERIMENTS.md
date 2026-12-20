@@ -2320,3 +2320,125 @@ a nearly finished enemy, pending item, cast, transaction or kill.
 The fixture covers changed locks, missing scans and duplicate
 contacts. Historical aggregate scans cannot prove all those checks
 would have passed during either fight.
+
+### Keep indoor retries through a consumed hop, and fill the yield record
+
+In the first local Academy run, the character was pinned at z=1.61 over
+a z=0 cell floor. Ninety-seven detours followed the same three-step
+sequence because the router retired the temporary hop or the body
+drifted under 1 m; the third attempt reset to the first side instead of
+backing up. Keep the retry sequence for the same stop even after the
+router advances to the original leg. A real move of 1 m, a new path or
+a different cell still resets it.
+
+A guarded forward hop uses the existing jump primitive only when the
+measured drop is 0.75-2.5 m, no portal is within 12 m, and combat and
+supplies are safe. The one observed hop (before the hold was shortened
+to a 250 ms walk-step) dropped the character onto the floor and into
+new cells. The campaign then reached level 7 with 112 discoveries and
+one death.
+
+Two evidence paths were repaired. XP receipts arrive before the kill
+confirmation, so accumulate recent unattributed XP for 8 seconds and
+attribute it when the kill confirms. Low-wcid creatures absent from ACC
+have no Level property; TryGetCreatureLevel checks the direct property,
+then the appraisal snapshot, and requests at most one appraisal per
+creature per minute. The next open question is resupply: the pilot held
+10,000 pyreals and 0 kits while the healer (715) failed twice and
+shopkeeper 718 was blocked.
+
+### A near-band-dominant mixed dungeon is a peer destination
+
+After the switch to official ACE master, the level-13 regular-player
+character produced 0-1 near-level wins per 25-minute window while still
+killing dozens of creatures. The dungeon review logged `candidates:0`
+with `peak:16` rejections. The current atlas shows Rithwic Crypt
+(near 0.965), Banderling Hovel (0.833) and Seaside Lair (1.000) are
+peer-rich at level 13, but each was rejected because `peak` (20/20/15)
+exceeded `Math.min(level+2, level*1.1)` (14.3). Rithwic Crypt also
+exceeded the 600 m approach cap in `connectedSite`. Holtburg Dungeon
+(near 0.559) stays excluded by the population fit.
+
+`mixedPeerSite(site,level)` admits a site when no wiki-only alternate
+peak is recorded, at least 80% of placements are in the 80-120% band
+and the mean is at or below `level*1.2`. `connectedSite` uses it to
+allow a 900 m approach and to tolerate a higher peak. `assessSites`
+adds a first-visit `mixedPeer` step-up guarded by the same healthy
+sheet, spare charges and stress limits as an all-peer hub destination.
+A prior withdrawal or close call still forces the shorter-sample path,
+so the first-visit guard is required.
+
+Targeted run: `capped-build node --test --test-concurrency=1
+tests/rynth_autonomy.test.mjs tests/rynth_cybernetic.test.mjs
+tests/rynth_dungeons.test.mjs` -> 523 pass, 0 fail. New unit tests
+cover the predicate and its counterexamples (below-80% population,
+alternate peak, mean above the band). Field effect unproven; the next
+two clean post-restart windows are the test.
+
+### Trade notes protect excess cash from death loss (2026-12-19)
+
+In the official ACE master checkout, `Player_Death.GetNumCoinsDropped`
+drops `coins / 2` loose pyreals at level >5; trade notes are bonded and
+excluded from death item loss. `Vendor.GetSellCost` charges 1.15x face
+for a promissory note and `GetBuyCost` pays 1.0x face. The rates are the
+same at every vendor: there is no cross-vendor arbitrage. A round trip
+loses 15% of face (13.04% of cash spent); relative to a 50% cash drop,
+the break-even unrecovered-death risk is about 26.1%.
+
+`trade_notes.js` protects excess above a 10,000-pyreal working reserve
+(35,000 while a Foci is missing), keeps one small note (<=5,000) when
+protecting more than 20,000, requires bulk notes at least
+`min(50,000, max(1,000, excess/10))`, and sells the smallest sufficient
+note (or up to six smaller notes) when cash falls below 2,000. It
+suppresses buying for 30 minutes after a sale. `noteMarkets` records
+live vendor stock and buyer profiles; `note-quote`, `note-policy` and
+`note-trade` events record fees and ledger totals.
+
+Live at ~03:23Z: with 192,021 loose pyreals the character recalled
+18.1 km to Holtburg. Vendor 9423 had no notes, 2304 showed faces
+100..250,000 and bought notes, and 712 showed small notes only. After
+skipping 712 for bulk it bought a 150,000 note (WCID 20628) for 172,500
+at 2304, taking cash from 191,259 to 18,759 and note face to 184,000.
+Ledger: 30 buys, 183,000 face, 27,450 fees (the first 29 small buys
+predate the budget-scaled floor). Targeted run: trade_notes + autonomy +
+cybernetic + dungeons = 532 pass, 0 fail under `capped-build`.
+
+### Repeated dungeon visits with no near-level awards
+
+In a sample of 41 entered visits, one dungeon accounted for 15 visits
+and 3,588.5 seconds including travel and return. All 51 matched indoor
+awards were below the near-level band. At the last visit, 21% of mapped
+residents were in band. Several dry trips still beat the preceding
+field XP rate and earned another chance after only 15 minutes.
+
+Replay plans and entered results in order by site. At level 10 or
+higher, consider mixed populations with a positive near-level share
+under one third and a peak no higher than the pilot. After two indoor
+samples with at least three matched awards each and no near-level wins,
+defer ordinary returns for two played hours if the latest visit ended
+dry or measured. Omit deferred visits from subsequent evidence. Protect
+recovery, new trophy objectives, and trials. Keep the safety cooldown
+independent. A new near-level result clears the extra delay.
+
+This replay deferred seven visits at the same site, totalling 1,552.82
+seconds with 22 matched awards and no near-level wins. It retained all
+42 near-level wins in the sample, including five at another dungeon
+with only 31% of placements in band. Alternative trips are unknown.
+Measure future returns, wins per played minute, and safety separately.
+
+### Check the last part of a stamina walk after recovery
+
+At level 25 a recovery walk continued for four seconds after fatigue
+ended. Three above-band creatures were visible before contact. Retreat
+began with a level 50 pursuer and the pilot died about 15 seconds later.
+Run the existing pre-contact group check on the remaining scout leg
+after verified recovery during that leg. Preserve active fatigue, rest
+timeouts, current locks, safe headings and the three-creature minimum.
+Exact earlier positions are unknown, so the synthetic crossing test
+establishes eligibility to turn, not whether the pilot would survive.
+
+Offline projections at two earlier forecast times recovered diversion
+levels 115 and 100 without changing the review trigger. An additional
+cut seven seconds before the latest death recovered the level 50 retreat
+report. These checks establish visibility only. Compare future missed
+losses and false alarms separately for each review version.

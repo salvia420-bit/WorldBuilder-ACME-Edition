@@ -43,7 +43,8 @@ _EVENTS = set(_COUNT_ONLY + """
     hunt-result decision outcome experiment-result issue confirmed unconfirmed development
     development-test development-result item-magic skill-trained loadout trinket health-review
     aura-result aura-plan aura-restore magic-link magic-recall portal-yield shop-quote
-    supply-outcome supply-search supply-rest health-hold kit-retry retreat retreat-end rest-result stamina-rest fatigue fatigue-end
+    supply-outcome supply-search supply-rest health-hold kit-retry retreat retreat-end retreat-extended
+    rest-result stamina-rest fatigue fatigue-end
     departure-result encounter-review dungeon-review dungeon-phase dungeon-result dungeon-group
     dungeon-recovery dungeon-escape journey-result journey-arrival field-transit-phase field-transit-result
     trophy-pickup trophy-result
@@ -394,6 +395,19 @@ def _trend(samples, end_ms, seconds):
     return result
 
 
+def _threat_level(kind, row, levels):
+    # A diversion carries a template and a level. A withdrawal reports
+    # the pursuer's level directly. Never expose the object or goal.
+    if kind == "field-divert":
+        level = _positive(row.get("level"))
+        if not level or not _creature(levels, _positive(row.get("wcid")), level):
+            return
+    else:
+        level = _positive(row.get("pursuer"))
+    if level and level <= 4096:
+        return level
+
+
 def _field_exposure(samples, end):
     """Use only contiguous, measured outdoor intervals. Counts do not establish aggression."""
     groups = defaultdict(Counter)
@@ -613,7 +627,8 @@ def _bounded(state, maximum):
                 "populations", "dungeonTrips", "fieldTrips", "previous", "outcomes", "actions",
                 "development", "gear", "trinket", "itemMagic", "encounterReview", "dungeonReview",
                 "events", "pack", "field", "dungeon", "unclassified", "seconds", "latestRescue",
-                "latestPortalYield", "health", "latestLock", "latestGate", "approach", "fieldExposure", "seenWithin48m",
+                "latestPortalYield", "health", "latestLock", "latestGate", "approach", "fieldExposure",
+                "fieldThreat", "seenWithin48m",
                 "latestEncounter", "latestDecision", "latestPlan", "lastDungeon", "support", "recentVitals",
                 "startLevel", "endLevel", "startKitUses", "endKitUses", "maxDrop", "unspent", "action",
                 "nearPerPlayedMinute", "nearPercent", "lastXpAgeSec", "minHp", "minStamina"):
@@ -664,6 +679,7 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
     center = None
     approach = deque(maxlen=128)
     recent = deque(maxlen=240)
+    threat = None
     last_clock = _number(sample.get("at"))
 
     for order, (wall, kind, e) in enumerate(rows):
@@ -673,6 +689,7 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
         at = _number(e.get("at"))
         if kind in ("session", "disconnect", "arrival", "death"):
             recent.clear()
+            threat = None
             approach.clear()
             sample, sample_wall, pending = {}, None, None
             inside = None
@@ -698,6 +715,8 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
         elif kind == "sample":
             before = _number(sample.get("at"))
             dt = at - before if at is not None and before is not None else 0
+            if sample_wall is not None and not (0 < dt <= 10000 and 0 < wall - sample_wall <= 10000):
+                threat = None
             for c in counters:
                 if at is not None and last_clock is not None and at >= last_clock:
                     c["playedMs"] += at - last_clock
@@ -787,6 +806,12 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
 
         if not now:
             continue
+        # Retain the highest report (latest on ties), even if the
+        # incident list rolls over. This does not trigger a new review.
+        if end_ms - wall <= 180000 and kind in ("field-divert", "retreat", "retreat-extended"):
+            tier = _threat_level(kind, e, levels)
+            if tier and (threat is None or tier >= threat["creatureLevel"]):
+                threat = {"event":kind, "creatureLevel":tier, "ageSec":age}
         if kind in _COUNT_ONLY or kind in ("retreat", "fatigue", "supply-search", "respawn",
                 "dungeon-refusal", "dungeon-contact", "dungeon-gate", "dungeon-group", "dungeon-escape",
                 "journey", "journey-arrival", "dungeon-plan", "field-transit-plan", "disconnect",
@@ -938,6 +963,9 @@ def build_evidence(db, end_ms, *, minutes=25, max_bytes=96000, levels=None, thro
         state["seenWithin48m"] = seen
     if exposure := _field_exposure(recent,end_ms):
         state["fieldExposure"] = exposure
+    if (threat and threat["creatureLevel"] > 1.2 * state["level"] and sample_wall is not None
+            and end_ms - sample_wall <= 10000 and inside is None):
+        state["fieldThreat"] = threat
     if (approach and plan and plan["status"] == "planned" and approach[-1][0] == wall
             and end_ms-wall <= 10000):
         state["approach"] = {"remainingMetres": approach[-1][1]}

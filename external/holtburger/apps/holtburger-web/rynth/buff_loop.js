@@ -1619,6 +1619,32 @@ export class RynthBuffLoop {
     return fam !== undefined && (this._rejectParkedUntil.get(fam) ?? 0) > now;
   }
 
+  // Read the same absolute deadlines as the cast path. status.parked lists
+  // keys, including expired entries, and doesn't include family rejections.
+  // Resolve a configured request to the tier the ladder will actually cast.
+  castReadiness(requested, family) {
+    const now = Date.now();
+    const index = this.rawDesired.indexOf(requested);
+    const resolved = index < 0 ? requested : this.desired[index] ?? requested;
+    const category = family ?? this._familyForSpell(resolved);
+    const spellUntil = this.parkedUntil.get(resolved) || 0;
+    const familyUntil = this._rejectParkedUntil.get(category) || 0;
+    const until = Math.max(spellUntil, familyUntil);
+    const blocked = this._blocked?.until > now ? this._blocked : null;
+    const modePark = this._magicParkedUntil > now && this.host.GetCurrentCombatMode?.() !== 8;
+    const reason = until > now ? (spellUntil >= familyUntil ? "spell-park" : "family-park")
+      : blocked?.reason || (modePark ? "mode-park" : null);
+    return {
+      requested, resolved, pending: this.pending?.spellId || 0,
+      itemPending: this._itemPending?.spellId || 0, ready: this.registryReady,
+      configured: index >= 0 && (!this.tierLadders || this._laddersBuilt),
+      parked: until > now, reason,
+      retryMs: Math.max(0, until - now, (blocked?.until || 0) - now,
+        modePark ? this._magicParkedUntil - now : 0),
+      last: this._lastSelfResult && { ...this._lastSelfResult },
+    };
+  }
+
   // B11 — any desired buff below threshold (real timers) means the set has
   // drifted; recast everything so the timers realign. PARKED families are
   // SKIPPED (finding 1): C# AnyBuffBelowThreshold ignores families in the
@@ -1725,6 +1751,7 @@ export class RynthBuffLoop {
   // the cap left, the re-resolution falls back to the highest known tier, and
   // walking UP from a fizzled tier to it is no walk — undo, let B9 park.
   _noShow(spellId, fam, now, { walk = true, retryAfterMs = 0 } = {}) {
+    this._lastSelfResult = { spellId, at: now, result: "no-show" };
     let walked = false;
     if (walk && this.tierLadders && fam !== undefined && !this._unresolvable.has(spellId)) {
       this._unresolvable.add(spellId);
@@ -1777,6 +1804,7 @@ export class RynthBuffLoop {
     const { code, cls } = p.refusal;
     const spellId = p.spellId;
     this.lastRefusal = { code, cls, spellId, at: now };
+    this._lastSelfResult = { spellId, at: now, result: cls };
     this.pending = null;
     this._release();
     const hex = `0x${code.toString(16).padStart(4, "0")}`;
@@ -2109,6 +2137,7 @@ export class RynthBuffLoop {
           ? this._remainingS(famEntry) > 0
           : this._isActiveReal(spellId);
       if (landed) {
+        this._lastSelfResult = { spellId, at: now, result: "confirmed" };
         this.noShows.delete(spellId);
         // B12 — mark the family recast this cycle so the force-rebuff pass
         // stops re-selecting it.

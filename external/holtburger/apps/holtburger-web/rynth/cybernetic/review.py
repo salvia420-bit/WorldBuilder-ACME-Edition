@@ -53,7 +53,7 @@ def journal(db, before, through):
     prior = {key: last(key.split()) for key in ("sample", "activity session", "xp", "controller-build",
                                                 "run", "health-review death")}
     rows = db.execute("""SELECT time,type,data FROM events WHERE seq>? AND seq<=? AND type IN
-        ('controller-build','session','run','disconnect','error','death','respawn','arrival',
+        ('controller-build','session','run','disconnect','error','death','respawn','arrival','pause','end','clock-hold',
          'activity','sample','xp','field-lock','hunt-result','outcome','decision','combat-yield',
          'departure','departure-result','detour','issue','confirmed','unconfirmed','development',
          'dungeon-review','dungeon-plan','dungeon-phase','dungeon-gate','dungeon-result','vital-query','health-review',
@@ -93,11 +93,104 @@ SCOUT_METRES = tuple(kind + suffix for kind in ("scout", "journey")
                      for suffix in ("M", "RepeatM", "TurnM"))
 
 
+class ExecutionReview:
+    """Difference per-login counters. Historical decision times are on a
+    coarser played clock and are never folded into command latency."""
+    phases = ("moving ready recovery receipt trade equipment travel casting equip restore configuration submission "
+              "registry confirmation Combat Loot Supplies Vitals Unwedge Advancement portal "
+              "door settling cooldown noRoute error unknown").split()
+    keys = ("commands stillMs walkStillMs gapMs starvations cycles prepared discarded matched earlyReceipts movingReplans "
+            "handoffs guarded interruptions repeatedOrders rejected blockedWalks").split()
+    bounds = (50, 100, 200, 300, 500, 750, 1000, 2000, 5000, 10000, ">10000")
+
+    def __init__(self, prior=None):
+        self.prev = prior
+        self.times, self.counts, self.aura = Counter(), Counter(), Counter()
+        self.hist = {k:Counter() for k in ("dispatch", "command", "handoff", "scoutGap")}
+        self.scout = self.finished = None
+        self.gaps = []
+
+    @staticmethod
+    def delta(old, new):
+        return new-old if type(old) is int and type(new) is int and 0 <= old <= new else 0
+
+    def add(self, kind, e, current=True):
+        if kind in ("session", "disconnect", "controller-build", "run", "pause", "end",
+                    "refresh", "arrival", "clock-hold", "respawn", "death"):
+            self.prev = self.scout = self.finished = None
+        elif kind == "sample":
+            prev, self.prev = self.prev, e
+            if e.get("held") or e.get("hold"):
+                self.prev = self.scout = self.finished = None
+                return
+            if not current or not prev or prev.get("held") or prev.get("hold"):
+                return
+            if not 0 < self.delta(prev.get("at"), e.get("at")) <= 10000:
+                return
+            a, b = prev.get("execution"), e.get("execution")
+            if not all(isinstance(s, dict) and s.get("v") == 1 and all(isinstance(s.get(k), dict)
+                       for k in ("time", "counts", "hist")) for s in (a,b)):
+                return
+            for key, fields, counter in (("time", self.phases, self.times), ("counts", self.keys, self.counts)):
+                for k in fields:
+                    n = self.delta(a[key].get(k,0), b[key].get(k,0))
+                    if n:
+                        counter[k] += n
+            for key, counter in self.hist.items():
+                before = a["hist"].get(key, [0]*len(self.bounds))
+                after = b["hist"].get(key)
+                if all(isinstance(h,list) and len(h)==len(self.bounds) for h in (before,after)):
+                    for i, (x,y) in enumerate(zip(before,after)):
+                        counter[i] += self.delta(x,y)
+        elif kind == "decision":
+            self.scout = e.get("key") if e.get("kind")=="scout" else None
+            if current and self.scout and self.finished is not None and type(e.get("at")) is int:
+                dt = e["at"]-self.finished
+                if dt >= 0:
+                    self.gaps.append(dt)
+            self.finished = None
+        elif kind == "outcome":
+            self.finished = e.get("at") if (self.scout and self.scout==e.get("key") and
+                            e.get("outcome")=="success" and type(e.get("at")) is int) else None
+            self.scout = None
+        elif kind == "aura-result" and current:
+            duration = self.delta(0, e.get("duration"))
+            reason = e.get("reason")
+            self.aura["attempts"] += 1
+            if duration >= 35000:
+                self.aura["long"] += 1
+                self.aura["longMs"] += duration
+            if reason in ("spell-park","family-park","mode-park","timeout","active","retained","interrupted"):
+                self.aura[reason] += 1
+
+    def summary(self):
+        def percentile(hist, pct):
+            total = sum(hist.values())
+            seen = 0
+            for i, bound in enumerate(self.bounds):
+                seen += hist[i]
+                if seen*100 >= total*pct:
+                    return bound
+        total = sum(self.times.values())
+        out = {"observedMs":total, "auras":dict(self.aura)}
+        if total:
+            out.update(phaseMs=dict(self.times), counts=dict(self.counts),
+                       readyMsPerMinute=round(60000*self.times["ready"]/total,1),
+                       latencyUpperMs={k:{"n":sum(h.values()),"p50":percentile(h,50),
+                                          "p95":percentile(h,95)} for k,h in self.hist.items() if sum(h.values())})
+        if self.gaps:
+            short = [g for g in self.gaps if 400<=g<=700]
+            out["scoutDecisionMs"] = {"n":len(self.gaps),"median":median(self.gaps),
+                                      "in400to700":len(short),"sum400to700":sum(short)}
+        return out
+
+
 def summarize(prior, rows, end, levels=None):
     pairs = []
     magic = {}
     buyers = set()
     prev = prior["sample"][1]
+    execution = ExecutionReview(prev)
     first = prev.get("at")
     last_xp = prior["xp"][1].get("at", 0)
     activity = prior["activity session"][1]
@@ -128,6 +221,7 @@ def summarize(prior, rows, end, levels=None):
         previous_health = {}
     resumed = False
     for wall, kind, e in rows:
+        execution.add(kind, e)
         at = e.get("at")
         if kind in ("session", "arrival", "death", "disconnect", "decision", "outcome", "xp", "activity"):
             last_lock = None
@@ -650,8 +744,8 @@ def summarize(prior, rows, end, levels=None):
         elif kind == "combat-yield":
             if levels is not None:
                 counts["directAwards"] += 1
-                level, creature = e.get("level"), levels.get(e.get("wcid"))
-                if type(level) is int and level > 0 and creature and e.get("creatureLevel",creature) == creature:
+                level, creature = e.get("level"), e.get("creatureLevel") if levels == "observed" else levels.get(e.get("wcid"))
+                if type(level) is int and level > 0 and type(creature) is int and creature > 0 and e.get("creatureLevel",creature) == creature:
                     pairs.append((level,creature))
             if pending and 0 <= at - pending[0] <= 1200:
                 counts["dryThenKill"] += 1
@@ -791,6 +885,7 @@ def summarize(prior, rows, end, levels=None):
     played = current["at"] - first if current else 0
     return {
         "policy": builds,
+        "execution": execution.summary(),
         "modes": modes,
         "lastRun": include(run, "learning outfit protocol autonomous townTasks watch"),
         "lastSampleAgeSec": round((end - last_wall) / 1000, 1) if last_wall is not None else None,
@@ -862,15 +957,11 @@ def encounter_rates(row):
 
 
 def encounter_windows(home, names, stops, minutes=25):
-    """Use the same clock and world lookup for charts and checkpoint comparisons."""
+    """Use the same clock and recorded levels for charts and checkpoint comparisons."""
     interval = minutes * 60000
     if interval <= 0 or any(a > b - interval for a, b in zip(stops, stops[1:])):
         raise ValueError("Encounter windows must be positive and disjoint")
-    with closing(sqlite3.connect((home / "world.sqlite").resolve().as_uri()+"?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        levels = dict(db.execute("""SELECT wcid,level FROM entity WHERE kind='creature'
-            AND typeof(level)='integer' AND level>0 AND NOT EXISTS
-            (SELECT 1 FROM conflict WHERE conflict.wcid=entity.wcid)"""))
+    levels = "observed"
 
     def window(stop):
         metrics=("kills","death","likelyGapDeaths","xp","directAwards","dungeonEntries",
@@ -892,7 +983,7 @@ def encounter_windows(home, names, stops, minutes=25):
                           "unplayedSec":round(max(0,interval/1000-seconds),1),
                           **{k:report["pack"].get(k) for k in ("burdenPercent","kits","kitUses","pyreals","free")},
                           **{k:report["movement"][k] for k in SCOUT_METRES},
-                          "magic":report["magic"],
+                          "magic":report["magic"], "execution":report["execution"],
                           "broker":report["broker"],
                           **{k+"Sec":report["seconds"].get(k,0) for k in
                              ("burdenObserved","overCapacity","staminaObserved","exhausted")},

@@ -158,7 +158,7 @@ def _versions(selected):
         features = row.get("features")
         if isinstance(features, dict):
             version = features.get("reviewVersion")
-            versions[f"v{version}" if type(version) is int and version in (2, 3, 4) else "original"].append(row)
+            versions[f"v{version}" if type(version) is int and version in (2, 3, 4, 5, 6) else "original"].append(row)
     result = {}
     for name, group in versions.items():
         scores = scorecard(group)

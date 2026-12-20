@@ -12,6 +12,7 @@ import {focusTrip,scrollRest} from "../rynth/cybernetic/dungeons.js";
 import {starterSkills} from "../rynth/cybernetic/character.js";
 import {computeSkillBudget} from "../plugins/character-creation.js";
 import {RynthWebHost,observeLoginSkills} from "../rynth/webhost.js";
+import {RynthBuffLoop} from "../rynth/buff_loop.js";
 
 test("campaign startup captures transient login credits once, only for a matching session and sheet",()=>{
   for(const mode of ["same","relogin","level","training","present zero","twice"]) {
@@ -2243,4 +2244,82 @@ test("a real travel job equips the wand, rechecks the target, waits for a receip
   tick();tick();tick();
   assert.deepEqual(equip.at(-1),[94,0x100000]);
   assert.equal(m.pending.restoring,true);
+});
+
+test("continuity skips a parked aura before swapping and returns when the park expires",()=>{
+  const {c,items,buffs,orders,pose}=ready();
+  c.execution={auras:true};
+  let parked=true;
+  c.bot.buff={status:{},castReadiness:(id,fam)=>{
+    assert.equal(id,1612);
+    assert.equal(fam,154);
+    return {parked, pending:0};
+  }};
+  assert.equal(buffs.tick(pose,[],items),false);
+  assert.equal(orders.length,0);
+  parked=false;
+  assert.equal(buffs.tick(pose,[],items),true);
+  assert.equal(orders.length,1);
+});
+
+test("the real loop's first no-show can retry, the second parks and a late receipt wins",async()=>{
+  for (const landed of [false,true]) {
+    const {c,m,buffs,main,items,pose,events,registry,host}=ready();
+    c.execution={auras:true};
+    host.s={};
+    c.bot.setBuffs=async ids=>{
+      c.bot.buffSpec=ids;
+      c.bot.buff=new RynthBuffLoop(host,ids,{log(){},tierLadders:false});
+      return ids;
+    };
+    buffs.tick(pose,[],items);
+    main.equipMask=0; items[0].equipMask=0x1000000;
+    c.now+=500;
+    buffs.tick(pose,[],items);
+    await Promise.resolve();
+    const loop=c.bot.buff;
+    loop._noShow(1612,154,Date.now());
+    buffs.observe(pose,[],items);
+    assert.equal(events.at(-1)[0],"aura-plan");
+    loop._noShow(1612,154,Date.now());
+    if (landed) registry.push({family:154,spellId:1612,remainingS:600,casterGuid:101});
+    c.now+=500;
+    buffs.observe(pose,[],items);
+    const [kind,result]=events.at(-1);
+    assert.equal(kind,"aura-result");
+    assert.equal(result.duration,1000);
+    if (landed) {
+      assert.equal(result.reason,"active");
+      assert.equal(m.auraAt,c.now);
+    } else {
+      assert.match(result.reason,/^(spell|family)-park$/);
+      assert.equal(result.castResult,"no-show");
+      assert.ok(result.retryMs>0);
+      assert.equal(m.auraAt,undefined);
+    }
+    assert.equal(buffs.restore(items),true);
+  }
+});
+
+test("continuity ends a parked aura promptly, protects an in-flight cast and restores equipment",async()=>{
+  const {c,m,buffs,main,items,orders,pose,events}=ready();
+  c.execution={auras:true};
+  buffs.tick(pose,[],items);
+  main.equipMask=0; items[0].equipMask=0x1000000;
+  c.now+=500;
+  buffs.tick(pose,[],items);
+  await Promise.resolve();
+  const status={parked:true, reason:"family-park", resolved:1612, pending:1612};
+  c.bot.buff.castReadiness=()=>status;
+  buffs.observe(pose,[],items);
+  assert.equal(events.at(-1)[0],"aura-plan");
+  status.pending=0;
+  c.now+=500;
+  buffs.observe(pose,[],items);
+  assert.equal(events.at(-1)[0],"aura-result");
+  assert.equal(events.at(-1)[1].reason,"family-park");
+  assert.equal(events.at(-1)[1].duration,1000);
+  assert.equal(m.auraAt,undefined);
+  assert.equal(buffs.restore(items),true);
+  assert.equal(orders.at(-1).item,94);
 });

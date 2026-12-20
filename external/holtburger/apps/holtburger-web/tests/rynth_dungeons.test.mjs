@@ -5,7 +5,7 @@ import { admission, vitalGuide, lookupVitals, lookupGrounds, lookupSuppliers, du
 import { replayLandings, replayIdleHall, restoreDungeonBuilds, lossesSinceHealth } from "../rynth/cybernetic/store.mjs";
 import { evidence, fieldStudy, townTrial, trialContact, encounterReview, approachHazards, productiveGroup } from "../rynth/cybernetic/prospect.js";
 import { seasonalSpawns } from "../rynth/cybernetic/knowledge.mjs";
-import { dungeonChoices, dungeonStudy, indoorReceipt, populationFit, supplyTown } from "../rynth/cybernetic/dungeons.js";
+import { dungeonChoices, dungeonStudy, indoorReceipt, populationFit, mixedPeerSite, supplyTown } from "../rynth/cybernetic/dungeons.js";
 import { surfaceGuide, nearbyExit, exitArrival } from "../rynth/cybernetic/surface.js";
 import { networkGuide } from "../rynth/cybernetic/network.mjs";
 import { gateContact, portalRefusal } from "../rynth/cybernetic/access.js";
@@ -5145,6 +5145,105 @@ test("a higher wiki level affects safety but cannot add peers to a known below-b
   assert.equal(choices()[0].nearShare,1);
   burrow.alternatePeak=20;
   assert.equal(choices().length,0);
+});
+
+test("complete near-band placement evidence lets a hub dungeon supply a first peer sample", () => {
+  const {c,m,d}=fixture();
+  const burrow={...site,lb:22344,name:"Tusker Burrow",mean:15,peak:15,alternatePeak:20,n:42,
+    min:1,max:275,population:[{wcid:236,level:15,n:37},{wcid:22589,level:15,n:5}],
+    spacing:[{level:15,n:42,single:5,paired:21}]};
+  c.research.dungeons.sites[0]=burrow;
+  c.research.creatureLevels={236:15,22589:15};
+  c.stats.level=m.level=13;
+  c.stats.vitals[1]={current:69,max:69};
+  c.stats.vitals[3]={current:106,max:106};
+  c.health={pressure:0,deficit:0,expected:69};
+  c.pack=()=>({kits:3,kitUses:30,burdenPercent:90});
+  const choices=()=>dungeonChoices(c,pose,items);
+  assert.equal(choices()[0]?.lb,22344);
+  assert.equal(choices()[0].stablePeer,true);
+  assert.equal(d.consider(pose,items),true);
+  assert.equal(m.dungeons.open?.stepUp,true);
+  delete m.dungeons.open;
+  delete burrow.spacing;
+  assert.deepEqual(choices(),[]);
+  burrow.spacing=[{level:15,n:42,single:5,paired:21}];
+  delete c.research.creatureLevels[22589];
+  assert.deepEqual(choices(),[]);
+  c.research.creatureLevels[22589]=15;
+  c.health={pressure:.3,deficit:0,expected:69};
+  assert.deepEqual(choices(),[]);
+});
+
+test("a near-band-dominant mixed population counts as a peer site despite a higher peak",()=>{
+  // Rithwic Crypt shape at level 13: a few level-20 outliers among an
+  // overwhelmingly level-15 population.
+  const crypt={lb:461,name:"Rithwic Crypt",mean:15.2,peak:20,n:57,
+    population:[{wcid:1622,level:15,n:55},{wcid:204,level:20,n:2}]};
+  assert.equal(mixedPeerSite(crypt,13),true);
+  // Holtburg Dungeon: only ~56% of placements are in band.
+  const vault={lb:502,name:"Holtburg Dungeon",mean:12.1,peak:20,n:68,
+    population:[{wcid:198,level:15,n:38},{wcid:16,level:8,n:30}]};
+  assert.equal(mixedPeerSite(vault,13),false);
+  // A wiki-only alternate peak still withholds the visit.
+  assert.equal(mixedPeerSite({...crypt,alternatePeak:30},13),false);
+  // A mean above the top of the band is not a mixed peer.
+  assert.equal(mixedPeerSite({...crypt,mean:16.5},13),false);
+});
+
+test("two visits with only lower awards delay a minority-peer room without blocking recovery",()=>{
+  for (const mode of ["dry","measured","first","few","priorFew","peer","priorPeer","rich","withdrawal",
+      "unknown","trophy","recovery"]) {
+    const {c,m,d,events}=fixture();
+    const n=mode==="rich" ? 16 : 8;
+    c.research.dungeons.sites[0]={...site,n:40,peak:18,mean:15+3*n/40,
+      population:[{wcid:5,level:15,n:40-n},{wcid:6,level:18,n}]};
+    c.research.creatureLevels={5:15,6:18};
+    c.health={pressure:0,deficit:0,expected:112};
+    if (mode!=="first") m.dungeons.sites[site.lb]={visits:1,entries:1,deaths:0,value:0,
+      encounters:mode==="unknown" ? undefined : {known:mode==="priorFew"?2:3,near:mode==="priorPeer"?1:0}};
+    assert.equal(d.consider(pose,items),true,mode);
+    d.sent(d.order(pose,items));
+    d.arrival(inside.objCellId);
+    d.observe(inside,items,[]);
+    const run=m.dungeons.open;
+    m.elapsed+=40000;
+    m.metrics.kills+=3;
+    m.lastXp+=20000;
+    run.encounters={known:mode==="few"?2:3,near:mode==="peer"?1:0};
+    if (mode==="trophy") run.trophy=123;
+    if (mode==="recovery") c.health.vitae={multiplier:.97};
+    const reason=["withdrawal","measured"].includes(mode)?mode:"dry";
+    d.finish(reason);
+    const result=events.at(-1), prior=m.dungeons.sites[site.lb];
+    if (mode!=="dry" && mode!=="measured") {
+      assert.equal(prior.weakUntil,undefined,mode);
+      assert.equal(result.weak,false,mode);
+      continue;
+    }
+    assert.ok(result.won && result.weak && result.reward<0);
+    assert.equal(prior.weakUntil,m.elapsed+7200000);
+    assert.equal(result.weakUntil,prior.weakUntil);
+    assert.ok(prior.until<prior.weakUntil);
+    m.elapsed=prior.until-1;
+    c.health.vitae={multiplier:.97};
+    assert.equal(dungeonChoices(c,pose,items).length,0);
+    delete c.health.vitae;
+    m.elapsed=prior.weakUntil-1;
+    assert.equal(dungeonChoices(c,pose,items).length,0);
+    c.health.vitae={multiplier:.97};
+    assert.equal(dungeonChoices(c,pose,items).length,1);
+    delete c.health.vitae;
+    c.pack=()=>({kits:3,kitUses:25,free:8,mainFree:3,burdenPercent:90});
+    c.research.dungeons.network={towns:[{name:"Port",gate:{wcid:40}}]};
+    c.research.trophies=[{lb:site.lb,wcid:123,source:6,level:18,points:[inside],
+      town:"Port",gate:40,xp:5000,rewards:1}];
+    assert.equal(dungeonChoices(c,pose,items)[0]?.trophy,123);
+    prior.triedTrophy=true;
+    assert.equal(dungeonChoices(c,pose,items).length,0);
+    m.elapsed++;
+    assert.equal(dungeonChoices(c,pose,items).length,1);
+  }
 });
 
 test("a profitable trip below the entire level band is not a reason to farm it repeatedly",()=>{

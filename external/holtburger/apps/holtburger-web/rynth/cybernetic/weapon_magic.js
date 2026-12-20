@@ -77,6 +77,10 @@ export function missingAura(c,items,registry,renew=false) {
     if (!entry || c.memory.cooldown["aura:"+entry.category]>c.now) continue;
     const spell=castable(c,items,aura,entry);
     if (!spell) continue;
+    if (c.execution?.auras) {
+      const state=c.bot.buff?.castReadiness?.(spell.id,entry.category);
+      if (state?.parked || state?.reason) continue;
+    }
     const covering=registry.filter(e=>e.family===entry.category && e.remainingS>120 &&
       (entry.spells.find(p=>p.id===e.spellId)?.tier ?? Infinity)>=spell.tier);
     const pick={...spell,family:entry.family,category:entry.category};
@@ -174,6 +178,8 @@ export function weaponMagic(c,tx,known) {
       bot.buffSpec=[];
     }
     emit("aura-result",{family:spell.family,spell:spell.id,tier:spell.tier,reason,duration:c.now-start,
+      ...(c.execution?.auras && {phase:job.phase || "equip",resolved:job.resolved,
+        retryMs:job.retryMs,castResult:job.castResult}),
       equipped:!!job.requested,upgrade:job.upgrade,renew:spell.renew,
       observed:landed?.spellId,remaining:landed?.remainingS,mana:c.stats.vitals[5]?.current});
     if (landed) m.auraAt=c.now;
@@ -203,6 +209,22 @@ export function weaponMagic(c,tx,known) {
         (!e.casterGuid || e.casterGuid===h.GetPlayerId()));
       if (landed) return release("active",landed);
       const status=bot.buff?.status;
+      const state=c.execution?.auras && job.configured &&
+        bot.buff?.castReadiness?.(job.spell.id,job.spell.category);
+      if (state) {
+        job.resolved=state.resolved;
+        const pending=state.pending || status?.pending || state.itemPending || status?.itemPending;
+        if (state.last?.spellId===state.resolved && state.last.at>=job.requestedAt)
+          job.castResult=state.last.result;
+        job.phase=pending ? "casting" : !state.ready ? "registry" :
+          job.castResult ? "confirmation" : "submission";
+        // A ladder may have just switched tiers. Its in-flight cast and
+        // a registry receipt take precedence over an earlier rejection.
+        if (!pending && (state.parked || state.reason)) {
+          job.retryMs=state.retryMs;
+          return release(state.reason || "spell-park");
+        }
+      }
       if (job.failure || status?.blocked && !status.pending) return release(job.failure || status.blocked);
       if (!held(items,job.wand)) return release("lost-implement");
       // A previous tier can remain active for half an hour. Use one
@@ -218,7 +240,7 @@ export function weaponMagic(c,tx,known) {
             e.remainingS>120 && (job.prior.includes(e.spellId) || onWand(e)))) {
         if (!job.upgrade && ownLoop && ownLoop===bot.buff && ownLoop.desired?.[0]===job.spell.id &&
             ownLoop.wornArmorEnabled===false && ownLoop.forceRebuff && ownLoop.cancelForceRebuff &&
-            status.itemBuffs===0 && !status.itemPending && !status.parked?.includes(job.spell.id) &&
+            status.itemBuffs===0 && !status.itemPending && !(state ? state.parked : status.parked?.includes(job.spell.id)) &&
             c.magic?.focus && preparationTier(c)>=job.spell.tier && c.magic.mana>=job.spell.mana &&
             supplied(c.magic,items,job.spell) && quiet(pose,live,job) &&
             missingAura(c,items,registry.filter(e=>!onWand(e)),!!job.spell.renew)?.id===job.spell.id) {
@@ -227,6 +249,7 @@ export function weaponMagic(c,tx,known) {
         } else return release("retained");
       }
     }
+    if (c.execution?.auras && c.now-job.start>35000) return release("timeout");
     if (!quiet(pose,live,job) || c.now-job.start>35000 || !c.magic || job.focus!==c.magic.focus ||
         !job.requested && !supplied(c.magic,items,job.spell)) return release("interrupted");
   }
@@ -369,6 +392,12 @@ export function weaponMagic(c,tx,known) {
         !(c.magic.mana>=job.spell.mana && preparationTier(c)>=job.spell.tier) ||
         !quiet(pose,live,job)) { release("changed"); return true; }
     const request=job;
+    if (c.execution?.auras) {
+      const state=bot.buff?.castReadiness?.(request.spell.id,request.spell.category);
+      if (state?.parked || state?.reason) { release(state.reason || "spell-park"); return true; }
+      request.phase="configuration";
+      request.requestedAt=Date.now();
+    }
     request.requested=true;
     const creating=!bot.buff;
     bot.setBuffs([request.spell.id]).then(list=>{
@@ -391,5 +420,6 @@ export function weaponMagic(c,tx,known) {
   }
   return {tick,observe,restore,travel,tiePortal,tieHome,settle,stop:()=>release("session"),
     dispose(){release("session");recovery.dispose();ownLoop?.setWornArmorEnabled(true);},
+    get phase(){return job?.phase || (job ? "equip" : m.magicSwap ? "restore" : undefined);},
     get busy(){return !!job || !!m.magicSwap;}};
 }

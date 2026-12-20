@@ -418,6 +418,35 @@ export function tryHop(c,pose,live,leg,walls) {
   return sent;
 }
 
+// An indoor walk pinned above the walkable floor is often perched on a
+// static object or ledge. The ordinary MoveTo driver cannot step off a drop
+// deeper than the player's 1.5 m step-down allowance. Try one bounded
+// forward hop toward the next leg only after the same stop has been pinned.
+export function indoorHop(c,pose,live,leg,floorZMax) {
+  const { bot:{host,combat},memory:m,stats,goal } = c;
+  const st = stats?.vitals?.[3];
+  if (!c.research || !goal || goal.kind === "recover" || !pose || !leg ||
+      !isEnvCellId(pose.objCellId) || !isEnvCellId(leg.lb) ||
+      (pose.objCellId >>> 16) !== (leg.lb >>> 16) || leg.portal ||
+      m.withdrawing || m.fatigue || m.burdenHold || m.pending || m.recoveringSince != null ||
+      (m.hopAfter || 0) > c.now || !(st?.max > 0 && st.current >= Math.max(30,.3*st.max))) return;
+  const floor=Number.isFinite(floorZMax) ? floorZMax : leg.z;
+  if (!Number.isFinite(floor) || !Number.isFinite(leg.z)) return;
+  const drop=pose.z-floor;
+  if (!(drop>.75 && drop<=2.5) || pose.z-leg.z<=.75) return;
+  if (combat?.locked || combat?.underAttack?.() !== false) return;
+  if (host.snap?.combatMode !== 1 || host.CanJumpNow?.() === false || typeof host.Jump !== "function") return;
+  if (live?.some(p => p.kind === "portal" && distance(pose,p) < 12)) return;
+  const load=host.TryGetBurden?.();
+  if (Number.isFinite(load) && load >= 150) return;
+  const dx=worldX(leg.lb,leg.x)-worldX(pose.objCellId,pose.x);
+  const dy=worldY(leg.lb,leg.y)-worldY(pose.objCellId,pose.y);
+  if (Math.hypot(dx,dy) < 1) return;
+  m.hopAfter=c.now+120000;
+  return { headingDeg:((Math.atan2(dx,dy)*180/Math.PI)%360+360)%360,
+    drop, power:.25, delayMs:250, holdShift:true };
+}
+
 // The random frontier rotates every decision. A wall can block several
 // adjacent destination tiles even when the exact goal is on cooldown.
 // Remember a direction only after an actual stall and a failed detour.

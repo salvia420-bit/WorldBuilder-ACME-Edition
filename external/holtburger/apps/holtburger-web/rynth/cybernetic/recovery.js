@@ -671,8 +671,12 @@ function pursuit(c,pose,live,escape,moving=false) {
   // A normal scout can meet the same group after the hunt ends.
   // Check the whole remaining segment. Its endpoint can lie beyond
   // the attackers, farther from them than our current position.
+  // A stamina walk can outlast recovery by several seconds. Recheck
+  // its remaining path only if this same leg saw recovery complete.
+  const recovered=goal?.conserve && !m.fatigue && !(m.fatigueAfter>c.now) &&
+    m.lastFatigue>=goal.start && m.lastFatigue<=c.now;
   const detour=!continuingLevel && goal?.kind==="scout" && !goal.dungeon && !goal.stallApproach &&
-    !goal.retreat && !goal.conserve && goal.start<=c.now && c.now-goal.start<=12000 &&
+    !goal.retreat && (!goal.conserve || recovered) && goal.start<=c.now && c.now-goal.start<=12000 &&
     (!hunt && !goal.journey || hunt?.challenge && goal.journey && goal.journey===hunt.key &&
       goal.avoidLevel>=1.5*stats.level) &&
     (bot.host?.nearbyRangeM>=48 || bot.host?.nearbyRangeM===0);

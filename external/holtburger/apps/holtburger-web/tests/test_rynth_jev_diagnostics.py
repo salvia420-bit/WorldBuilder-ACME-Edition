@@ -81,7 +81,11 @@ class DiagnosticsTest(unittest.TestCase):
         rows[-1]["observed"]["risk"] = "loss"
         rows.append(sample(2*GAP, reviewVersion=3))
         rows.append(sample(3*GAP, reviewVersion=4))
+        rows.append(sample(4*GAP, reviewVersion=5))
+        rows.append(sample(5*GAP, reviewVersion=6))
         versions = diagnostics.diagnostics(rows)["live"]["byReview"]
+        self.assertEqual(versions["v6"]["scored"], 1)
+        self.assertEqual(versions["v5"]["scored"], 1)
         self.assertEqual(versions["v4"]["scored"], 1)
         self.assertEqual(versions["v3"]["scored"], 1)
         self.assertEqual(versions["original"]["scored"], 1)

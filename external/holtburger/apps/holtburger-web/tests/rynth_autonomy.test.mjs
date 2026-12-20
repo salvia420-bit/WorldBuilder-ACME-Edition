@@ -14,7 +14,7 @@ import { development, unlock } from "../rynth/cybernetic/development.js";
 import { confirmed, transactions } from "../rynth/cybernetic/actions.js";
 import { headOrder, upgrade } from "../rynth/cybernetic/outfit.js";
 import { abandonOnWithdrawal, blockedScout, fieldRange, fieldStranded, observeRoaming, repeatedPull, retreatOptions,
-  roamOptions, saferHeading, newThreat, clearingDanger, turnScout, stalledWalk, stalledContact, stalledBystander, tryHop,
+  roamOptions, saferHeading, newThreat, clearingDanger, turnScout, stalledWalk, stalledContact, stalledBystander, tryHop, indoorHop,
   elevatedStall, elevatedExit } from "../rynth/cybernetic/roaming.js";
 import { crossesWall, steepTerrain, fieldRoutes } from "../rynth/cybernetic/terrain.js";
 import { approachStep, detour, seaLeg, rejoinStreet, resumeApproach, staleShopStep } from "../rynth/cybernetic/outdoor.js";
@@ -3271,6 +3271,34 @@ test("the kitless starter clears a slow decline in both vitals before the emerge
   assert.equal(w.observe(pose,hp,true,true),false);
 });
 
+test("a recovered stamina walk checks the remaining path before contact",()=>{
+  for (const mode of ["cross","active","old","future","timeout","retreat","away","pair","locked","assignment","pending"]) {
+    const {c,memory:m,events}=fixture();
+    const hp={current:123,max:131};
+    c.stats={level:25,vitals:{1:hp,3:{current:57,max:189}}};
+    c.bot={host:{nearbyRangeM:60},combat:{kills:0,locked:mode==="locked"?4:0,
+      underAttack:()=>false},router:{state:"WALK"}};
+    c.research.creatureLevels={217:50};
+    m.elapsed=60000;
+    m.lastFatigue=mode==="old"?55000:mode==="future"?61000:59000;
+    if(mode==="timeout")m.fatigueAfter=m.lastFatigue+60000;
+    if(mode==="active")m.fatigue={start:2000,early:true};
+    if(mode==="assignment")m.assignment={};
+    if(mode==="pending")m.pending={};
+    c.goal={...pose,kind:"scout",conserve:true,start:55500,retreat:mode==="retreat",
+      x:pose.x+(mode==="away"?-22:22)};
+    const group=[19,23,26].map((dx,i)=>({...pose,x:pose.x+dx,wcid:217,kind:"creature",guid:i+1}));
+    if(mode==="pair")group.pop();
+    const w=fieldWithdrawal(c);
+    assert.equal(w.observe(pose,hp,true,false,group),mode==="cross",mode);
+    if(mode==="cross") {
+      assert.equal(events.at(-1).preContact,true);
+      assert.equal(events.at(-1).pursuer,50);
+      assert.equal(w.clearing(),true);
+    }
+  }
+});
+
 test("an ordinary scout sees a high group before crossing its position after a hunt",()=>{
   for (const mode of ["cross","away","single","old","detached","occupied","dungeon","vendor","task","rest","retreat","level"]) {
     const {c,memory:m,events}=fixture();
@@ -5243,6 +5271,48 @@ test("a recent recall cannot mask an immobile field walk, and one low hop needs 
   assert.ok(attempt());
   assert.ok(!attempt());
   assert.deepEqual(sends,[.25]);
+});
+
+test("an indoor hop is planned only for a safe measured ledge above the next floor",()=>{
+  const id=0x860201af, leg={lb:0x860201bc,x:15.99,y:-80,z:0};
+  const base={objCellId:id,x:13.8,y:-82.4,z:1.61};
+  const setup=(patch={})=>{
+    const memory={...freshMemory(1),...(patch.memory||{})};
+    const host={snap:{combatMode:patch.combatMode??1},CanJumpNow:()=>patch.canJump??true,
+      TryGetBurden:()=>patch.burden??14,Jump:()=>{throw Error("planning must not jump");}};
+    const c={bot:{host,combat:{locked:patch.locked??0,underAttack:()=>patch.underAttack??false}},
+      memory,stats:{vitals:{1:{current:30,max:30},3:{current:patch.stamina??60,max:60}}},
+      now:1000,goal:{kind:patch.kind??"scout"},research:patch.research===false?null:{},emit(){}};
+    return {c,memory,pose:patch.pose??base,leg:patch.leg??leg,floor:patch.floor??0};
+  };
+  for (const patch of [
+    {floor:-1},{floor:1},{floor:3},{pose:{...base,z:.6}},{leg:{...leg,z:1.61}},
+    {leg:{...leg,portal:true}},{leg:{...leg,lb:0x860301bc}},{leg:{...leg,lb:1}},
+    {leg:{...leg,x:base.x+.2,y:base.y}},{burden:160},{canJump:false},{combatMode:2},
+    {locked:1},{underAttack:true},{stamina:20},{kind:"recover"},{research:false},
+    {memory:{fatigue:{}}},{memory:{burdenHold:true}},{memory:{withdrawing:true}},
+    {memory:{pending:{}}},{memory:{hopAfter:2000}},
+  ]) {
+    const s=setup(patch);
+    assert.equal(indoorHop(s.c,s.pose,[],s.leg,s.floor),undefined,JSON.stringify(patch));
+  }
+  const portal={...base,objCellId:id,x:base.x+3,kind:"portal",guid:1};
+  for (const live of [[portal],[{...base,kind:"creature",guid:2,x:base.x+3}]]) {
+    const s=setup();
+    assert.equal(Boolean(indoorHop(s.c,s.pose,live,s.leg,s.floor)),live[0].kind!=="portal");
+  }
+  const s=setup();
+  const plan=indoorHop(s.c,s.pose,[],s.leg,s.floor);
+  assert.ok(plan);
+  assert.ok(plan.drop>1.6 && plan.drop<1.62);
+  assert.ok(plan.headingDeg>0 && plan.headingDeg<90);
+  assert.equal(plan.delayMs,250);
+  assert.equal(plan.power,.25);
+  assert.equal(plan.holdShift,true);
+  assert.equal(s.memory.hopAfter,121000);
+  assert.equal(indoorHop(s.c,s.pose,[],s.leg,s.floor),undefined);
+  const fallback=setup();
+  assert.ok(indoorHop(fallback.c,fallback.pose,[],fallback.leg,undefined));
 });
 
 test("one settled supply rest is not a series of returns after healing", () => {

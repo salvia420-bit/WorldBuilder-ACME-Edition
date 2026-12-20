@@ -110,12 +110,15 @@ class ReviewTest(unittest.TestCase):
             db.close()
             result = review.encounter_monitor(home, ["player"], 120000, minutes=1)
             self.assertNotIn("PRIVATE", json.dumps(result))
-            self.assertEqual(result["baseline"]["total"]["below60"], 1)
-            self.assertEqual(result["baseline"]["total"]["matched"], 1)
+            self.assertEqual(result["baseline"]["total"]["below60"], 0)
+            self.assertEqual(result["baseline"]["total"]["matched"], 0)
             now = result["current"]["total"]
             self.assertEqual((now["directAwards"], now["matched"], now["near"]), (7, 3, 2))
             self.assertEqual((now["nearPercent"], now["above120"]), (66.7, 1))
             self.assertEqual(now["unmatched"], 4)
+            # Conflicting template data cannot override or fill a receipt.
+            (home/"world.sqlite").unlink()
+            self.assertEqual(result, review.encounter_monitor(home, ["player"], 120000, minutes=1))
             self.assertIsNone(now["nearPerMinute"])
             self.assertIsNone(now["xpPerMinute"])
             with sqlite3.connect(home / "player" / "campaign.sqlite") as db:

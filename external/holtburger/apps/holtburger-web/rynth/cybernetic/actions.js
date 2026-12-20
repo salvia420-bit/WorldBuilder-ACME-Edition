@@ -16,6 +16,7 @@ import { rationConfirmed, rationPrompt, sendRation } from "./rations.js";
 import { rememberSupply } from "./stamina.js";
 import { charged, sendCharge } from "./mana_charge.js";
 import { fitsSlot } from "./outfit.js";
+import { NOTE_BUY_AFTER_SELL_MS, noteTotalFace } from "./trade_notes.js";
 
 // ACE can accept part of a basket. Require an exact payment for the
 // removed subset and identifiable, unchanged copies for any refusals.
@@ -111,6 +112,14 @@ export function confirmed(order, { stats, items, pose, host }) {
 export function transactions(c) {
   const { memory: m, emit, bot: { host: h } } = c;
   const owner = "cybernetic";
+  let failed;
+  // Optional work can yield its place before we change stance or claim
+  // an item. An acknowledgement is still required for every issued order.
+  function eligible(order) {
+    return !!order && !(m.cooldown[order.key] > c.now) &&
+      !(failed?.until>c.now && failed.key===order.key && failed.kind===order.kind &&
+        failed.item===order.item && !order.restore && !order.restoring && !order.huntRestore && !order.quest);
+  }
   c.message = (text,channel) => {
     if (c.research) hearContract(c, text, channel);
     const p = m.pending;
@@ -167,7 +176,7 @@ export function transactions(c) {
     }
   };
   function issue(order) {
-    if (m.pending || m.cooldown[order.key] > c.now || h.snap.busy || h.snap.castBusy) return false;
+    if (m.pending || !eligible(order) || h.snap.busy || h.snap.castBusy) return false;
     if (order.quest === "earlyExit" && m.exitReadyAt > c.now) return false;
     if (order.focusNote && (order.kind!=="sell" || order.wcid!==2626 || !order.item ||
         m.trophies?.[10844]?.note!==order.item || m.trophies[10844].redeemSent)) return false;
@@ -180,7 +189,8 @@ export function transactions(c) {
     }
     if (order.kind === "train" && (c.stats.skills?.[order.id]?.training!==1 ||
         h.TryGetSkillCredits?.()!==order.beforeCredits || !(order.beforeCredits>=order.cost))) return false;
-    if (order.kind !== "raise" && order.kind !== "train" && !h.tryClaimItemAction(owner)) return false;
+    const usesItem = order.kind !== "raise" && order.kind !== "train";
+    if (usesItem && !h.tryClaimItemAction(owner)) return false;
     const { kind, guid, item, group, id, cost, mask } = order;
     const request = {
       shop: () => h.UseObject(guid),
@@ -189,7 +199,9 @@ export function transactions(c) {
       charge: () => sendCharge(c,order),
       study: () => h.UseObject(item),
       journal: () => h.UseObject(item),
-      sell: () => h.SellToVendor(guid, (order.batch || [{item}]).map(i=>({itemGuid:i.item,amount:1}))),
+      sell: () => h.SellToVendor(guid, (order.batch || [{item}]).map(i=>({
+        itemGuid:i.item, amount:order.noteSell ? order.amount : 1,
+      }))),
       merge: () => h.MergeStacks(order.src, order.dst, order.amount),
       cram: () => h.MoveItemToContainer(item, order.pack, 0),
       equip: () => h.SetWielded(item, mask),
@@ -212,7 +224,14 @@ export function transactions(c) {
       "portal-recall": () => h.CastSelf(order.spell),
       recall: () => order.spell ? h.CastSelf(order.spell) : h.RecallToLifestone(),
     };
-    const sent = request[kind]();
+    let sent;
+    try {
+      if (c.execution?.handoff) c.bot.router?.settleArrival?.();
+      sent = request[kind]();
+    } catch (err) {
+      if (usesItem) h.releaseItemAction(owner);
+      throw err;
+    }
     // The server preserves the last recallable portal on a NoRecall
     // crossing. Otherwise forget it until we verify the new landing.
     if (sent && m.portalLinks?.last && (kind==="portal" || kind==="travel") &&
@@ -231,13 +250,15 @@ export function transactions(c) {
       if (!order.returnTrip) {
         // Preserve the travel delay for ordinary errands. Using the
         // town network must not consume the one emergency exit.
-        if (order.network || order.supplier || order.buyer || order.report) m.rescueAfter ??= m.recallAfter ?? 0;
+        if (order.network || order.supplier || order.buyer || order.report || order.note) m.rescueAfter ??= m.recallAfter ?? 0;
         else m.rescueAfter=c.now+900000;
         m.recallAfter=c.now+900000;
       }
       if (sent && c.bot.loot) c.bot.loot.deferNewCorpses = true;
     }
     m.pending = { ...order, at: c.now, sent };
+    if (sent) c.execution?.command?.();
+    else c.execution?.count?.("rejected");
     if (sent && order.spell && ["tie","portal-recall","recall"].includes(kind)) {
       const mana=c.stats.vitals?.[5]?.current;
       if (Number.isInteger(mana) && mana>0) m.pending.manaBefore=mana;
@@ -305,6 +326,15 @@ export function transactions(c) {
     if (!ok && p.sent && !(p.kind === "door" && p.locked) && c.now - p.at < wait) return;
     h.releaseItemAction(owner);
     m.pending = null;
+    if (c.execution?.recovery && p.key) {
+      if (ok) failed=null;
+      else if (failed?.key===p.key && failed.kind===p.kind && failed.item===p.item &&
+          c.now-failed.at<120000) {
+        c.execution.count("repeatedOrders");
+        failed.at=c.now;
+        failed.n++;
+      } else failed={key:p.key,kind:p.kind,item:p.item,at:c.now,n:1};
+    }
     if (p.broker) brokerResult(c,p,ok);
     if (p.kind==="equip" && (p.huntHand || p.huntRestore)) {
       if (ok && p.huntHand) m.huntHand=p.huntHand;
@@ -328,6 +358,17 @@ export function transactions(c) {
       if (ok && p.kind==="charge") delete m.triedCharm;
     }
     if (ok && p.focusNote && m.trophies?.[10844]?.note===p.item) m.trophies[10844].credited=true;
+    if (ok && (p.noteBuy || p.noteSell)) {
+      const ledger = (m.noteLedger ??= { bought: 0, sold: 0, faceBought: 0, faceSold: 0, fees: 0, trades: 0 });
+      ledger.trades++;
+      if (p.noteBuy) { ledger.bought++; ledger.faceBought += p.noteFace || 0; ledger.fees += p.noteFee || 0; }
+      if (p.noteSell) { ledger.sold++; ledger.faceSold += p.noteFace || 0; m.noteBuyAfter = c.now + NOTE_BUY_AFTER_SELL_MS; }
+      ledger.cash = count(items, 273);
+      ledger.noteTotal = noteTotalFace(items);
+      ledger.at = c.now;
+      emit("note-trade", { action: p.noteSell ? "sell" : "buy", wcid: p.wcid, face: p.noteFace,
+        fee: p.noteFee, cash: ledger.cash, noteTotal: ledger.noteTotal, trades: ledger.trades });
+    }
     if (p.kind==="give" && p.trade?.trophy) trophyResult(c,p,ok,items);
     if (p.spell && ["tie","portal-recall","recall"].includes(p.kind)) {
       const tie=p.kind==="tie";
@@ -376,6 +417,8 @@ export function transactions(c) {
       ...(p.kind === "buy" && ok && { spent: p.coins - count(items, 273), added:count(items,p.wcid)-p.before }),
       ...(p.kind==="buy" && !p.magic && {wcid:p.wcid,before:p.before,reserveKit:p.reserveKit,armor:p.armor,
         amount:p.amount,quoted:p.quoted,projected:p.projected}),
+      ...((p.noteBuy || p.noteSell) && {noteBuy:!!p.noteBuy,noteSell:!!p.noteSell,noteFace:p.noteFace,
+        noteFee:p.noteFee,noteFeePct:p.noteFeePct,noteBreakEven:p.noteBreakEven}),
       ...((p.stamina || p.ration || p.kind==="cook") && {wcid:p.wcid,amount:p.amount,quoted:p.quoted,
         stamina:p.stamina,ration:p.ration,projected:p.projected,chance:p.chance}),
       ...(p.kind === "sell" && ok && {wcid:sold?.removed[0].wcid ?? p.wcid,received:count(items,273)-p.coins}),
@@ -469,6 +512,11 @@ export function transactions(c) {
       }
       m.cooldown[p.key] = c.now + (p.kind==="cook" || p.kind==="charge" ? 1800000 : p.kind === "door" ? 1500 :
         p.kind==="journal" ? 1800000 : ["train","study","tie","portal-recall"].includes(p.kind) ? 600000 : 15000);
+      // Only back off identical optional failures. Never defer restoration,
+      // a retreat, a quest receipt or a different weapon behind a failed swap.
+      if (failed?.n>=2 && ["equip","cram","merge"].includes(p.kind) &&
+          !p.restoring && !p.restore && !p.huntRestore && !p.quest && !m.magicSwap && !m.headChange)
+        failed.until=c.now+Math.min(60000,failed.n*15000);
       if (p.kind === "portal" && p.viaDoor && !p.refused && pose?.objCellId === p.from.objCellId &&
           c.goal?.key === p.key) return c.finish("blocked");
       if (p.inquiry || p.quest || p.expected || ["show", "shop", "buy", "sell"].includes(p.kind)) c.finish("failure");
@@ -510,7 +558,7 @@ export function transactions(c) {
       // A rescued hunter may already be back beside a merchant. A
       // two-minute delay was enough to walk straight out of town.
       const trade=c.research?.trade && m.meleeBuild && m.quests?.earlyExit && !p.network;
-      m.shopAfter = c.now + (p.supplier || p.buyer || trade ? 0 : 120000);
+      m.shopAfter = c.now + (p.supplier || p.buyer || p.note || trade ? 0 : 120000);
       if (p.buyer && !focusArrival(c,items,p.buyer,pose)) {
         m.saleAfter=c.now+3600000;
         m.saleVisit={key:p.buyer,until:c.now+120000};
@@ -549,5 +597,5 @@ export function transactions(c) {
     progress(m, ["give", "portal", "buy", "sell", "exchange", "retrieve"].includes(p.kind));
     if (p.inquiry || p.quest || ["portal", "buy", "sell", "show"].includes(p.kind)) c.finish("success");
   }
-  return { issue, reconcile };
+  return { issue, reconcile, eligible };
 }

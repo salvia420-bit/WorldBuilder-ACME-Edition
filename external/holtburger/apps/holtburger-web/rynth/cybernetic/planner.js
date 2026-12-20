@@ -465,12 +465,15 @@ export function sidestep(pose, leg, attempt) {
 
 // A failed sidestep is a temporary waypoint. Taking another perpendicular
 // to it aimed back at the original obstruction, then at the first failed
-// step again. Only replace our own unwalked step at the same stop.
+// step again. Keep the sequence at the same stop even after the router
+// retires the temporary step or the body drifts less than a metre.
 export function indoorSidestep(pose,legs,attempt,prior,positions) {
   if (!isEnvCellId(pose.objCellId) || !legs.length) return;
-  const replace=prior && prior.hop===legs[0] && prior.next===legs[1] &&
-    prior.pose.objCellId===pose.objCellId && distance(pose,prior.pose)<=.5;
-  const route=replace ? legs.slice(1) : legs;
+  const sameStop=prior && prior.pose.objCellId===pose.objCellId &&
+    distance(pose,prior.pose)<1;
+  const onHop=sameStop && prior.hop===legs[0] && prior.next===legs[1];
+  const replace=onHop || sameStop && prior.next===legs[0];
+  const route=onHop ? legs.slice(1) : legs;
   const next=route[0], count=replace ? prior.count+1 : 1;
   const back=replace ? prior.back : positions?.slice().reverse().find(p=>
     p.objCellId===pose.objCellId && Math.abs(p.z-pose.z)<.3 &&
@@ -499,7 +502,36 @@ export function shoppingDelay(memory) {
   return failed >= 2;
 }
 
-export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive, room, academy, exitRefs, facts, nearbyRangeM, visited, autonomous,
+// Prepare geometry only. The committed decision still ranks every candidate,
+// uses the actual feet and consumes exactly one draw of the campaign RNG.
+function bearings(angle) {
+  return Array.from({length:12},(_,i)=>{
+    const a = angle + i * Math.PI / 6;
+    return [48 * Math.cos(a),48 * Math.sin(a)];
+  });
+}
+
+function endpoint(pose,[dx,dy]) {
+  const p = worldToOutdoorCell(worldX(pose.objCellId,pose.x)+dx,worldY(pose.objCellId,pose.y)+dy,pose.z);
+  return {...p,objCellId:p.lb};
+}
+
+export function prepareScout(origin,m) {
+  const state = {seed:m.seed};
+  const offsets = bearings(random(state)*Math.PI*2);
+  let best;
+  for (const offset of offsets) {
+    const p = endpoint(origin,offset), id = tile(p);
+    const goal = {...p,kind:"scout",key:"scout::"+id,distance:48,priority:m.visits[id] ? -10 : 12,reward:10};
+    const score = utility(goal,m,true);
+    if (Number.isFinite(score) && (!best || score>best.score)) best={goal,score};
+  }
+  const {objCellId,x,y,z}=origin;
+  return {seed:m.seed,offsets,origin:{objCellId,x,y,z},key:best?.goal.key,
+    leg:best && route(null,origin,best.goal)[0]};
+}
+
+export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive, room, academy, exitRefs, facts, nearbyRangeM, visited, autonomous, preview,
   seekXp = false, limitTravel = false, yields = null, kitUses, burden, magicNeeds, bottles, food, counters, outgrown = false }) {
   const result = [];
   const q = memory.quests;
@@ -847,12 +879,9 @@ export function goals({ pose, live, atlas, memory, graph, items, stats, adaptive
     const indoorVendors=autonomous && q.earlyExit && !memory.withdrawing && !memory.fatigue ?
       [...live,...atlas].filter(p=>p.kind==="vendor" && (p.guid || p.via==="placed") &&
         isEnvCellId(p.objCellId) && distance(pose,p)<52) : [];
-    const angle = random(memory) * Math.PI * 2;
-    for (let i = 0; i < 12; i++) {
-      const a = angle + i * Math.PI / 6;
-      const p = worldToOutdoorCell(worldX(pose.objCellId, pose.x) + 48 * Math.cos(a),
-        worldY(pose.objCellId, pose.y) + 48 * Math.sin(a), pose.z);
-      const dest = { ...p, objCellId: p.lb };
+    const seed = memory.seed, angle = random(memory) * Math.PI * 2;
+    for (const offset of preview && preview.seed === seed ? preview.offsets : bearings(angle)) {
+      const dest = endpoint(pose,offset);
       if (indoorVendors.some(shop=>distance(dest,shop)<4)) continue;
       add(dest, "scout", memory.visits[tile(dest)] ? -10 : 12, 10);
     }

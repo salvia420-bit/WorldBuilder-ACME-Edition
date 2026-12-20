@@ -53,7 +53,9 @@ QUESTIONS = {
                    miss="No such award, including an idle interval, recovery, or only weaker kills."),
     "risk": choice("For the next 180 seconds with the current behaviour, predict a drop below 35% HP or death. "
                    "Compare past180s loss frequency with current hazards. Even at high HP, check "
-                   "seenWithin48m for stronger creatures or crowds, current attack, route exposure, "
+                   "seenWithin48m for stronger creatures or crowds. fieldThreat is the highest level "
+                   "above 120% in a diversion or retreat in the last 180s. A past diversion does not "
+                   "prove an ongoing chase. Check current attack, route exposure, "
                    "stamina, kit depletion and time to withdraw. Use hpPercentAtUse and actual healing "
                    "receipts. Low HP and depleted stamina can turn a spent charge into little or no healing. "
                    "recentVitals windows overlap and show net changes between samples. In fieldExposure, "
@@ -371,7 +373,7 @@ class Stream:
                             self.routes[name]=number
                         continue
                     state=evidence.decision_view(state)
-                    state["reviewVersion"]=4 if route else 3
+                    state["reviewVersion"]=6 if route else 5
                     if source=="live" and (prior:=self.reference(names,at,state)):
                         state["past180s"]=prior
                     body,digest=jev.payload(state,QUESTIONS)
@@ -473,7 +475,7 @@ def watch(home,names,creatures,key,deadline,*,origin,allow_replay=True):
         init_study(db)
         start=clock_ms()
         flow=Stream(db,home,start,creatures)
-        levels={wcid:fact["level"] for wcid,fact in creatures.items() if "level" in fact}
+        levels=None if creatures is None else {wcid:fact["level"] for wcid,fact in creatures.items() if "level" in fact}
         last_active=start
         n=0
         cost=Decimal(0)
@@ -602,10 +604,11 @@ def watch(home,names,creatures,key,deadline,*,origin,allow_replay=True):
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     parser.add_argument("ids",nargs="*")
     parser.add_argument("--active",action="store_true",help="Include all active autonomous campaigns under --home")
     parser.add_argument("--live",action="store_true",help="Private paid terminal session, otherwise one offline preview")
+    parser.add_argument("--private-key-file",action="store_true",help="With --live only, read the owner's private ~/.openrouter_api_key")
     parser.add_argument("--home",type=Path,default=os.getenv("DERETH_HOME") or Path.home()/".local/share/dereth")
     duration=parser.add_mutually_exclusive_group()
     duration.add_argument("--minutes",type=float,default=25,help="Paid session duration, 1–1440 (default 25)")
@@ -613,6 +616,8 @@ def main():
     parser.add_argument("--origin",type=int,metavar="SEC",help="Align the 25-minute checkpoints to this Unix second")
     parser.add_argument("--no-replay",action="store_true",help="Study fresh decisions only")
     args=parser.parse_args()
+    if args.private_key_file and not args.live:
+        parser.error("--private-key-file requires explicit --live")
     if bool(args.ids)==args.active:
         parser.error("Select campaign IDs or --active")
     if args.origin is not None and not 0<=args.origin<=time.time():
@@ -626,12 +631,10 @@ def main():
     active=active_names(args.home,args.ids,now)
     if not active:
         raise jev.ReviewError("No active autonomous pilots")
-    from jev_evidence import load_creatures
-    with readonly(args.home/"world.sqlite") as db:
-        creatures=load_creatures(db)
+    creatures=None
     if not args.live:
         return preview(args.home,active,creatures,now)
-    key=jev.private_key()
+    key=jev.private_file_key() if args.private_key_file else jev.private_key()
     deadline=args.until*1000 if args.until else clock_ms()+int(args.minutes*60000)
     watch(args.home,args.ids,creatures,key,deadline,origin=args.origin*1000 if args.origin is not None else None,
           allow_replay=not args.no_replay)

@@ -1,3 +1,5 @@
+> **Current player instructions** are in [Playing in an unfamiliar world](PLAYER.md). The older experiments and commands below describe the previous guided controller.
+
 # Cybernetic campaigns
 
 This is an opt-in controller for a normal local ACE character. It uses the same
@@ -159,6 +161,54 @@ ports. Repeat it on resume for a lower memory footprint. Omit it for
 Keep one `DERETH_HOME` per world. Two worlds with identical data releases
 cannot be distinguished by the hashes alone.
 
+### Continuous progression
+
+Autonomous runs enable six independent switches. For a controlled comparison,
+pass `--disable-execution=handoff,prepare` to the campaign command for one
+run. Use `--disable-execution=all` to return to the previous dispatch path.
+The run event records the effective switches. No change to a character's
+saved goals, learning weights or account is required.
+
+| Switch | Effect |
+| --- | --- |
+| `timing` | Pace progression with a monotonic 250 ms deadline and at most one dispatch per kernel heartbeat. A confirmed stance, equipment, door or vendor change can wake it early. Full observations still run every 500 ms. |
+| `prepare` | Compute one possible next scout leg and 12 bearings while approaching or waiting. Use a copy of the random seed. Discard stale proposals and rank again from the actual pose with current terrain and risks. |
+| `handoff` | At a plain outdoor scout arrival, let the same movement owner replace a single leg within the current heartbeat. Stop on a failed check, interruption or missing replacement. |
+| `auras` | Check the resolved spell and family deadlines before a swap and during casting. Release a parked job, restore equipment and require an enchantment receipt for credit. |
+| `recovery` | Back off repeated optional orders, break short alternating scout loops and let an advancing short walk finish across a replan. Keep stall, safety and goal timeouts. |
+| `metrics` | Attach cumulative phase durations, counters and latency histograms to ordinary samples. No separate polling task runs. |
+
+Movement stays subordinate to the kernel. The handoff can use the existing
+3 m scout boundary only with a recent observation and a fresh nearby check.
+Threats, injuries, pending work, recovery, doorways, portals and other
+movement owners can veto it. Combat, healing, rest, loading and confirmed
+transaction waits remain distinct from opportunities to dispatch work.
+The existing played clock still governs learning, rewards and game deadlines.
+
+Read `execution` in the normal offline review or field report. For example,
+use `python3 -B rynth/cybernetic/review.py learner-one --minutes 25 --end "$end"`
+with a completed interval and Unix end second. Compare disjoint intervals
+of similar field activity. Check safety, interruptions, blocked walks,
+retries and observed time alongside the following measures.
+
+* `readyMsPerMinute` covers free progression with a prepared or just-finished
+  scout and no known blocker. It is a narrow opportunity estimate.
+  `stillMs` and `walkStillMs` measure displacement separately. Keep unknown
+  phases and missing evidence separate from idle time.
+* `latencyUpperMs` reports bucket upper bounds for p50 and p95. `dispatch`
+  measures time inside the progression slot, `command` spans progression
+  walk starts, stance requests and sent orders, and `handoff` measures
+  accepted replacements. `scoutGap` covers a completed scout through the
+  next scout command. These clocks cannot measure server rendering latency.
+* `scoutDecisionMs` measures consecutive scout receipts on the coarse
+  played clock, including historical runs. `auras.longMs` sums the full
+  duration of attempts lasting at least 35 seconds. Neither gives a direct
+  estimate of time saved.
+* The optional Jev join counts reviewed route choices considered during
+  a continuation. Only disjoint observed risk outcomes count towards
+  losses. The controller's `handoffs` counter records actual replacements.
+  Review reads existing local evidence without making model requests.
+
 ### Dungeon selection and character growth
 
 Recompile `world.sqlite` with the command above after upgrading an older
@@ -187,6 +237,16 @@ The controller can use an observed Facility Hub Portal Gem from the pack.
 The gem WCID comes from the tested client inventory. ACC supplies the
 destination and usage claims. A known portal restriction observed in the
 same world can narrow admission before a second character travels.
+
+At level 10 or higher, a dungeon with some near-level residents but
+fewer than one third of its population in band can earn a two-hour
+break. Its peak must be at or below the pilot's level. Each of the
+last two entries must have at least three matched indoor awards and
+zero near-level wins. The second visit must end dry or measured during
+ordinary hunting. The controller records the XP comparison separately
+and checks `weakUntil` in played time when considering a return.
+Recovery and new trophy objectives keep their normal safety checks.
+A subsequent near-level indoor win clears this extra delay at return.
 
 At level 30 or above, a healthy, equipped Heavy Weapons specialist
 with two verified wins against level 50 or higher can compare a
@@ -731,6 +791,45 @@ node --no-warnings rynth/cybernetic/route_report.mjs \
   and overload before extending its scope. The report never switches
   a pilot's mode. Treat short observational comparisons as provisional.
 
+### Replay journeys and scouting decisions
+
+Run the [offline field review](field_review.py) from the web app with
+`DERETH_HOME` pointing to the atlas. Pass `--end` with a Unix second to
+reproduce an earlier cutoff. The review reads one pilot, uses the existing
+observer ledger when available and makes no requests or gameplay changes.
+
+```sh
+python3 -B rynth/cybernetic/field_review.py learner-one --minutes 50
+```
+
+* **Journeys.** Count a trip at its result. The review warms up on 50
+  minutes of earlier observations and freezes a directed graph at departure.
+  It groups outdoor samples into 12 m squares and 4 m elevation bands.
+  Only continuous walks connect them. Reverse shortest paths estimate travel
+  to previously observed positions inside the 72 m arrival radius. Sampling
+  and grouping make this approximate. Gaps in the map yield unknown costs.
+* **Warnings.** After 30 seconds without a 12 m improvement in either
+  distance, flag two repeated directed turns or a 36 m setback. Count the
+  time to the actual stall or arrival. Compare warned arrivals and genuine
+  stalls before considering a steering change. The 60-second live rule
+  remains in force. A protected activity resets the warning clock.
+* **Scouting.** On a witnessed return at the same level with reserves,
+  compare still-untried safe exits offered on an earlier visit. A poor
+  route or an empty loop can prompt one hypothetical trial per 25 played
+  minutes. The proposal identifies the zero-based option in the historical
+  choice. The controller retains its own selection. Unchosen yield is unknown.
+* **Forecasts.** Link live Jev route reviews by pilot and the signature of
+  the original event sequence. Compare the 180-second peer, risk and
+  progress forecasts with the saved local baseline on disjoint outcomes
+  within this report. Use a single report for pooled comparisons.
+  `liveUsd` includes only the listed live study receipts. It excludes
+  checkpoints, reservations and other services. Correct forecasts alone
+  cannot establish that an intervention would have helped.
+
+The [synthetic regression cases](../../tests/test_rynth_field_review.py)
+exercise safe detours, interruptions, exploratory returns and exact receipt
+matching without a browser or a campaign.
+
 ### Dungeon trophies
 
 An autonomous campaign can pursue a pincer or tusk when the ACC guide,
@@ -849,19 +948,52 @@ disqualify a candidate. Inspect `magic-link`, `magic-recall` and
 recall after control returns. Compare the first recorded mana drop with
 the pre-cast value. Regeneration between samples can reduce this delta.
 
+### Trade notes and death protection
+
+Above level 5, ACE drops half of carried loose pyreals on death; trade
+notes are bonded and are excluded from death item loss. Vendors sell every
+promissory note for 1.15x face and pay 1.0x face, so a round trip loses 15%
+of face (13.04% of cash spent). The rates are fixed by item type across
+vendors, so there is no vendor arbitrage. Relative to a 50% cash loss,
+note protection breaks even at a 26.1% unrecovered-death risk.
+
+`trade_notes.js` protects excess above a 10,000-pyreal working reserve
+(35,000 while a Foci is still needed), keeps at least one small note
+(<= 5,000) when protecting more than 20,000, and otherwise requires a bulk
+face of at least min(50,000, max(1,000, excess/10)) so small-only vendors
+are skipped while cash is large. Each purchase quotes one note and
+checks the total number of units held across stacks against the cash debit.
+Below 2,000 pyreals the pilot compares the smallest sufficient stack with
+combinations of up to six smaller stacks. ACE redeems the whole selected
+stack. The pilot checks room for the proceeds, verifies removal and exact
+payment, then reassesses the remaining shortfall. A confirmed sale
+suppresses new note purchases for 30 minutes of play. The pilot records
+live vendor stock and buyer profiles in
+`noteMarkets`; `note-quote`, `note-policy` and `note-trade` events record
+denominations, fees and ledger totals.
+
+Targeted check: `node --test tests/rynth_trade_notes.test.mjs` plus the
+autonomy, cybernetic and dungeon suites = 537 pass in the local checkout.
+
 ### Optional Jev monitor
 
-Each command runs from the web app directory. Preview the anonymous
-inputs and confirm which autonomous pilots are active before a paid run.
-Use campaign IDs in place of `--active` to restrict the study.
+For the laptop setup see the [local runbook and opt-in guide](../../../../../../docs/rynth-vast/README.md).
+From the web app directory, preview the inputs and check existing
+coverage for free. Substitute your campaign ID for `learner-one`.
 
 ```bash
 python3 rynth/cybernetic/jev_field.py --active
-python3 rynth/cybernetic/jev_field.py --active --live --minutes 1440
 python3 rynth/cybernetic/review.py learner-one --encounters --jev-status
 ```
 
-Only `--live` on the study command or `--jev` on the review command can
+The following separate command opts into a **paid** foreground study.
+Use campaign IDs in place of `--active` to restrict the study.
+
+```bash
+python3 rynth/cybernetic/jev_field.py --active --live --minutes 25
+```
+
+Both `--live` on the study command and `--jev` on the review command can
 incur charges. Enter the key at the hidden terminal prompt. The foreground
 monitor stops on Ctrl+C, at the end of the requested session, on loss of
 the required rate or when all pilots leave for five minutes. It never saves
@@ -871,18 +1003,19 @@ minutes. Pass `--origin SEC` to align the 25-minute checks with a past
 Unix second or `--until SEC` to stop at an absolute time within 24 hours.
 
 All pilots under one `DERETH_HOME` share a private `jev-usage.sqlite`.
-Keep the ledger intact across restarts. The monitor targets $3.48 of
-research per day at the verified Jev 1.16 rate of $0.021 per million
-input tokens, with free output and at least a 50% discount. A 10,000
-token decision costs $0.00021. Multiply the verified cost by 86,400
-and divide by 3.48 for the shared interval in seconds. Four active
-pilots at that size average one fresh decision each every 21 seconds
-when there is enough new evidence. More pilots share the same budget.
-The interval includes time spent assembling the current review and
-waiting for the provider. Idle time creates no credit for a burst.
-Sparse activity and service latency can lower actual spend.
+Keep the ledger intact across restarts. Field reviews target $0.18 per
+day ($0.0075 per hour) across all pilots. The required rate is $0.021
+per million input tokens, with free output and at least a 50% discount.
+At that rate a 10,000-token decision costs $0.00021. The shared wait is
+the verified cost multiplied by 86,400 and divided by 0.18. That gives
+100.8 seconds between reviews at this size, or about 403 seconds per
+pilot for four equally active pilots. The monitor includes evidence
+preparation and provider time in the interval. No unused allowance
+accumulates during idle periods. Review size, activity and service
+latency affect actual spend. The target leaves room for the shorter
+25-minute checks.
 
-The short checks and richer reviews share hard local caps of $3.50
+Short checks, field reviews and replays share hard local caps of $0.20
 over a rolling 24 hours and $11.30 total. The monitor checks the key's
 reported spend and available credit too. It does not change provider
 settings. Use one study directory per budget. External clients and
@@ -909,6 +1042,14 @@ occupancy. Consecutive samples can hide hits and heals between them.
 The summaries stop at a gap over ten seconds, a clock reset, death,
 session change, disconnection or arrival. A historical review always
 ends at its original journal sequence, even for simultaneous events.
+
+Field reviews 5 and 6 (ordinary and route) retain the highest reported
+creature level above 120% of the pilot's level in the last 180 seconds.
+`fieldThreat` contains only the event type, level and age. A diversion
+or withdrawal is evidence of recent danger. It cannot establish ongoing
+pursuit, earn a win or trigger a review by itself. Compact field reports
+show observed losses, misses and false alarms for Jev and the local rule
+on the same disjoint forecast windows.
 
 Field review version 2 keeps the 25-minute totals and sends a shorter
 history of recent decisions, fights and trips. The evidence is capped
@@ -1098,6 +1239,15 @@ spawn that paid out. The controller now waits for the next observed sheet
 when the kernel's session kill count is ahead of the observer's counter.
 
 ## Watch gameplay
+
+For the isolated laptop world, `--wire` selects one headless camera and
+the four-panel dashboard. It requires the private client on loopback port
+18765 and uses the local bridge and game ports 18080 and 19000. It renders
+736 × 414 with solid wireframe fills, low detail, one neighbouring ring
+and a 12 fps limit. The watch socket carries the dashboard as 960 × 540
+VP8. Publishing and the optional decision panels run in the separate
+local sender. The browser receives no streaming credentials. The laptop
+supervisor selects this mode on resume when its wire flag is present.
 
 Use `--watch` at launch or resume. It enables the 3D renderer and starts a
 read-only viewer at `http://127.0.0.1:8770/`. The default experiment disables

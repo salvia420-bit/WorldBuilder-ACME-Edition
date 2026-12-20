@@ -12,6 +12,7 @@ import { scrivenerScroll, magicMarket, magicNeeds } from "./magic_shop.js";
 import { needsElixirStop, staminaMarket, staminaNeeds } from "./stamina.js";
 import { armorMarket } from "./armor.js";
 import { foci, preparationTier, taper, scarabs, taperCount } from "./item_magic.js";
+import { noteNeeds, noteMarket } from "./trade_notes.js";
 
 // A long trip is worthwhile for a missing cast, not for topping off
 // a stack. Keep both halves of a learned lifestone route funded.
@@ -174,6 +175,7 @@ export function townCounters(c,pose,items,live) {
   if (!(room?.goods && room.main.free>=1 && room.freeItemSlots>=1)) return;
   const coins=count(items,273),held=items.filter(healingKit).length,burden=bot.host.TryGetBurden?.();
   const magic=c.magic && magicNeeds(c,items,room),bottles=staminaNeeds(c,items,room);
+  const notes=noteNeeds(c,items,room);
   const recent=sites.some(s=>s.sold<=now && now-s.sold<120000);
   const stops=new Map();
   for (const {p,key,metres,site,expected} of places.values()) {
@@ -189,14 +191,15 @@ export function townCounters(c,pose,items,live) {
       (site?.quote?.kitCost>0 && site.quote.kitCost<=20 && site.quote.at<=now && now-site.quote.at<21600000 ||
         healer(p) && !(m.noKits?.[p.wcid]?.at>=now-3600000) && !site?.quote);
     const sale=n>0 && (expected || n>=3 || known || recent || burden>=95 || metres<=60);
-    if (!(sale || spell || supply || kits || armor)) continue;
+    const note=notes ? noteMarket(m,notes,p,key,metres) : 0;
+    if (!(sale || spell || supply || kits || armor || note)) continue;
     const score=Math.max(sale ? (expected ? 260:150)+Math.min(45,n)+(known ? 8:0)+(burden>=95 ? 14:0):0,
       supply ? 169:0,reserved ? 235:spell ? m.auraAt==null ? 176:158:0,kits ? !held ? 199:146:0,
-      armor ? 182:0);
+      armor ? 182:0,note);
     stops.set(key,{p,priority:score+(metres<=5 ? 70:0),buyer:sale ? known ? "quote":"title":undefined,
       offers:sale ? n : undefined,
-      provisionShop:!!supply,magicShop:!!spell,restock:true,
-      errand:sale ? "sell" : supply ? "stamina" : armor ? "armor" : spell ? "magic" : "kits"});
+      provisionShop:!!supply,magicShop:!!spell,noteShop:!!note,restock:true,
+      errand:sale ? "sell" : supply ? "stamina" : armor ? "armor" : spell ? "magic" : kits ? "kits" : note ? "notes" : undefined});
   }
   if (stops.size) return stops;
 }
@@ -514,6 +517,32 @@ export function supplyReturn(c,pose,items,live) {
   if (c.bot.combat.underAttack?.()!==false ||
       live.some(p=>p.kind==="creature" && distance(pose,p)<30)) return;
   return supplierNearHome(c,pose,items,live,false);
+}
+
+export function noteReturn(c,pose,items,live) {
+  const {memory:m,now,stats,bot,research:r}=c;
+  const home=m.returnPoint,hp=stats?.vitals?.[1],st=stats?.vitals?.[3];
+  if (!r?.trade || !m.meleeBuild || !m.quests?.earlyExit || m.assignment || m.withdrawing ||
+      m.fatigue || m.pending || m.recoveringSince!=null || m.danger?.until>now ||
+      m.shopAfter>now || m.recallAfter>now || m.cooldown?.recall>now ||
+      !pose?.objCellId || isEnvCellId(pose.objCellId) || !home?.objCellId || isEnvCellId(home.objCellId) ||
+      !(now>=home.at && now-home.at<7200000) || distance(home,pose)<=480 ||
+      !bot.host.RecallToLifestone || bot.combat.locked || bot.combat.underAttack?.()!==false ||
+      !(bot.host.nearbyRangeM>=48 || bot.host.nearbyRangeM===0) || !Array.isArray(live) ||
+      live.some(p=>p.kind==="creature" && distance(pose,p)<=24) ||
+      !(hp?.max>0 && hp.current>=.7*hp.max && st?.max>0 && st.current>=.4*st.max)) return;
+  const room=bot.host.TryGetPackRoomCached?.() || bot.host.TryGetPackRoom?.();
+  const needs=noteNeeds(c,items,room);
+  if (needs?.mode!=="buy" || needs.budget<20000) return;
+  const places=[...(r.townBuyers||[]),...(r.magicVendors||[]),...(r.provisionVendors||[])];
+  let best;
+  for (const p of places) {
+    if (p.kind!=="vendor" || !p.wcid || !p.name || !(p.guid || p.via==="placed")) continue;
+    const metres=distance(home,p),key="shop:"+p.wcid+":"+tile(p);
+    if (!(metres<=270) || !noteMarket(m,needs,p,key,metres)) continue;
+    if (!best || metres<best.metres) best={key,metres};
+  }
+  return best?.key;
 }
 
 // Pressure and missing ranks can linger for minutes after the wound

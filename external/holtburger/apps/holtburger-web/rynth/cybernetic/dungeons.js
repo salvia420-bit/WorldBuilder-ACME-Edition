@@ -57,6 +57,16 @@ export function populationFit(site,level) {
   return { near, outgrown:level >= 10 && site.mean < .6 * level && near < 1/3 };
 }
 
+// A dungeon whose near band dominates is still a peer destination even
+// when a few stronger residents raise the world or wiki peak. The
+// population fit governs admission; one strong creature must not veto
+// an otherwise near-level starter population (e.g. Rithwic Crypt,
+// Banderling Hovel, Seaside Lair).
+export function mixedPeerSite(site,level) {
+  const fit=populationFit(site,level);
+  return !site.alternatePeak && fit.near>=.8 && site.mean<=level*1.2;
+}
+
 // A higher wiki estimate increases risk. It cannot create a peer.
 // In the Burrow both Female Tusker variants are 15 in the world and
 // all 42 placements resolve to those variants. The wiki gives 20.
@@ -515,12 +525,15 @@ function connectedSite(c,landing,grounds,destination,live,paid) {
       c.bot.combat.locked || c.bot.combat.underAttack?.()) return;
   const sites=research.dungeons.sites.filter(site=>{
     const s=huntingArea(site,level);
+    const fit=populationFit(s,level);
+    const mixed=mixedPeerSite(s,level);
     if (paid && !paid[s.lb] || health.vitae && !(paid[s.lb]?.recovering && s.peak<level) ||
         s.shortcut || s.entrances.length!==1 || s.entrances[0].building ||
-        destination!=null && s.lb!==destination || distance(landing,s.entrances[0])>(s.minZ!=null ? 900:600)) return false;
+        destination!=null && s.lb!==destination ||
+        distance(landing,s.entrances[0])>(s.minZ!=null || mixed ? 900:600)) return false;
     const prior=m.dungeons?.sites[s.lb];
     return !prior?.closeCall && !prior?.deaths && !prior?.pathMisses && !s.alternatePeak &&
-      s.peak<=Math.min(level+2,level*1.1) && populationFit(s,level).near>=.66;
+      (s.peak<=Math.min(level+2,level*1.1) || mixed) && fit.near>=.66;
   });
   if (!sites.length) return;
   const local={...c,research:{...research,dungeons:{sites}}};
@@ -1157,7 +1170,15 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
       reject("admission");
       continue;
     }
-    const threat = Math.max(s.peak,s.alternatePeak || 0);
+    // A complete placement set can disprove an older wiki-only peak.
+    // Only trust that when the whole mapped population is in the
+    // character's near-level band.
+    const complete = !!(s.spacing?.length && s.n >= 8 &&
+      s.spacing.reduce((sum,p)=>sum+p.n,0) === s.n &&
+      s.population.every(p => research.creatureLevels?.[p.wcid] === p.level));
+    const allPeer = complete && s.population.every(p => nearLevel(level,p.level));
+    const wikiPeak = allPeer ? 0 : (s.alternatePeak || 0);
+    const threat = Math.max(s.peak,wikiPeak);
     const fit = populationFit(s,level);
     const upper=s.minZ!=null;
     if (upper && (direct || shortcut || afterRest || group || fit.near<1 || !upperReady(c,site) ||
@@ -1168,7 +1189,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     // Only the verified Facility Hub route can launch a higher Tusker
     // trial. A projected rest or a redirect in the hall cannot start it.
     if (s.tusker?.trial && threat>level+2 && !group && !inHub && !afterRest && shortcut &&
-        !s.alternatePeak && !riskyLanding(c,s)) {
+        !wikiPeak && !riskyLanding(c,s)) {
       const trial=tuskerTrial(c,s,live);
       if (trial) {
         results.push({lb:s.lb,name:s.name,score:trial.score,mean:s.mean,peak:s.peak,n:s.n,
@@ -1180,7 +1201,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     if (group && fit.near<.5) { reject("productiveField"); continue; }
     const shorter = threat>ceiling && shorterVisit(c,prior,threat,pack,stress);
     const ready = threat > ceiling &&
-      fit.near >= .66 && !s.alternatePeak && !prior?.deaths && (shorter || !prior?.closeCall &&
+      fit.near >= .66 && !wikiPeak && !prior?.deaths && (shorter || !prior?.closeCall &&
       !["death","withdrawal","recall-failed"].includes(prior?.reason)) &&
       stress <= .35 && !health?.vitae && health?.deficit <= 3 && restedHp >= .95 * hp.max &&
       pack?.kits > 0 && pack.kitUses >= 6 && pack.burdenPercent < 150;
@@ -1196,13 +1217,26 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
       stress<=.2 && hp.current>=.98*hp.max &&
       health?.expected>0 && hp.max>=.95*health.expected && pack.kitUses>=10 &&
       c.bot?.host?.RecallToLifestone && familiarTier(c,s) || undefined;
-    const stepUp = proven || !!firstTier || upper;
+    // A complete, all-peer hub destination is a measured first sample
+    // of the next band. Do not let an older wiki-only peak hide it
+    // behind a long search for local peer awards.
+    const stablePeer = ready && !!link && allPeer && fit.near >= .9 &&
+      s.mean >= .8 * level && s.peak <= 1.2 * level &&
+      stress <= .25 && hp.current >= .95 * hp.max &&
+      health?.expected > 0 && hp.max >= .95 * health.expected && pack?.kitUses >= 10;
+    // A near-band-dominant mixed population is a measured peer sample
+    // even when a few stronger residents raise the peak. Keep the same
+    // healthy-sheet and spare-charge guards as an all-peer destination.
+    const mixedPeer = ready && !prior?.entries && mixedPeerSite(s,level) &&
+      stress <= .25 && hp.current >= .95 * hp.max &&
+      health?.expected > 0 && hp.max >= .95 * health.expected && pack?.kitUses >= 10;
+    const stepUp = proven || !!firstTier || upper || stablePeer || mixedPeer;
     // One stronger creature need not rule out a whole starter dungeon.
     // For a nearby mixed population require corroborating ACC advice,
     // real spare charges, a healthy sheet and a larger return reserve.
     const trial = threat > ceiling && !shortcut && walk <= 550 && !prior?.entries &&
       s.recommended?.level <= level && s.mean <= level * .85 && threat <= level + 1 &&
-      !s.alternatePeak && stress <= .25 && hp.current >= .92 * hp.max &&
+      !wikiPeak && stress <= .25 && hp.current >= .92 * hp.max &&
       health?.deficit <= 2 && pack?.kitUses >= 5 && pack?.burdenPercent < 155;
     if (threat > ceiling && !trial && !stepUp) { reject("peak"); continue; }
     if ((empty && (stress >= .7 || threat > level * .6)) ||
@@ -1216,7 +1250,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     // A first real trophy objective or a recovery hunt can justify
     // the detour. Never use a dangerous sub-level room for recovery.
     const recovery=health?.vitae && !prior?.closeCall && !prior?.deaths &&
-      (!s.alternatePeak || prior?.entries && prior.encounters?.known>=4);
+      (!wikiPeak || prior?.entries && prior.encounters?.known>=4);
     if (!recovery && (!incentive || prior?.triedTrophy) && knownBelow(s,level,research.creatureLevels)) {
       reject("belowBand");
       continue;
@@ -1224,8 +1258,10 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
     // The group just reduced vitae in the field. Give it a brief
     // chance before repeating a room with zero paid peers. Still
     // allow refills, first visits and an actual trophy objective.
+    const missedPeers=!health?.vitae && prior?.weakUntil>c.now && fit.near>0 && fit.near<1/3;
     if ((!health?.vitae || recentGroup && recentGroup.metres<=96 && c.now-recentGroup.at<=90000) &&
-        (!incentive || prior?.triedTrophy) && weakSample(s,level,prior?.encounters,research.creatureLevels)) {
+        (!incentive || prior?.triedTrophy) &&
+        (missedPeers || weakSample(s,level,prior?.encounters,research.creatureLevels))) {
       reject("weakReceipts");
       continue;
     }
@@ -1299,6 +1335,7 @@ function assessSites(c, pose, items, inHub, afterRest = false, live, supplyOnly=
       gate:direct ? s.entrances.find(p=>p.wcid===direct.wcid) : shortcut ? s.shortcut : land(entrance), entries: confidence,
       visits: prior?.visits || 0, reserve, staminaPerKill: prior?.staminaPerKill, returnFloor,
       nearShare: fit.near, paid, demonstrated:proven || upper ? demonstrated : undefined, firstTier, isolation, shorter,
+      stablePeer: stablePeer || undefined,
       ...(upper && {minZ:s.minZ,fullPeak:site.peak}),
       projectedHp:proven && hp.current<.95*hp.max ? restedHp : undefined,
       previousBuild:weight < 1 ? prior.build : undefined, penaltyWeight:weight < 1 ? weight : undefined,
@@ -1529,7 +1566,15 @@ export function dungeonStudy(c,field) {
     // earned 5,874 vs 6,613 XP/min but more than tripled the rate of
     // near-level kills. Let that safe route compete again at respawn.
     // Keep the actual XP loss in the reward and the next live comparison.
-    const weak=entered && weakSample(site,c.stats.level,run.encounters,c.research.creatureLevels);
+    // A few peers on the map kept earning quick returns for lower-tier
+    // XP alone. Require two actual indoor samples, and leave each visit
+    // free to find the peer group before judging it at the end.
+    const previous=state.sites[run.lb]?.encounters;
+    const share=entered && site?.population && populationFit(site,run.level).near;
+    const missedPeers=share>0 && share<1/3 && (reason==="dry" || reason==="measured") && !run.trophy &&
+      !run.trial && !run.paid?.recovering && !c.health?.vitae && run.level>=10 && site.peak<=run.level &&
+      previous?.known>=3 && previous.near===0 && run.encounters?.known>=3 && run.encounters.near===0;
+    const weak=entered && (missedPeers || weakSample(site,c.stats.level,run.encounters,c.research.creatureLevels));
     const peerGain=!won && productive && !weak && !controlled && !closeCall && !loss &&
       run.sparse?.near>=0 && duration>0 && comparisonRate>=.8*run.baseline &&
       run.encounters?.near>=3 && run.encounters.near>=.8*run.encounters.known &&
@@ -1554,6 +1599,10 @@ export function dungeonStudy(c,field) {
     const reward = loss ? -1 : closeCall ? -.65 : !entered ? 0 : !productive ? -.7 : weak ? -.25 :
       Math.max(-.6,Math.min(controlled ? .15 : .6,relative));
     if (entered) {
+      // Keep the ordinary safety clock independent so recovery and
+      // new trophy objectives retain their existing eligibility.
+      if (missedPeers) prior.weakUntil=c.now+7200000;
+      else if (run.encounters?.near || prior.weakUntil<=c.now) delete prior.weakUntil;
       prior.encounters=run.encounters;
       if (run.build) prior.build = run.build;
       else delete prior.build;
@@ -1623,7 +1672,7 @@ export function dungeonStudy(c,field) {
       closeCall, controlled, contact:run.contact,
       refusal:run.refusal?.reason, gateAfter:run.gateAfter,
       hubAfter: run.blockedHub ? state.hubAfter : undefined, pathMisses:prior.pathMisses,
-      won, peerGain:peerGain || undefined, weak, reward, until: prior.until };
+      won, peerGain:peerGain || undefined, weak, weakUntil:prior.weakUntil, reward, until: prior.until };
     if (entered) {
       prior.withdrawal=withdrawalSample(result);
       if (prior.deaths) prior.provenReturn=provenReturn(result,prior.build);
@@ -1714,7 +1763,7 @@ export function dungeonStudy(c,field) {
         connection.outdoor.passage : undefined,
       gate: best.gate, shortcut: best.shortcut, direct:best.direct, level: c.stats.level, minZ:best.minZ,
       returnFloor:paid?.recovering ? Math.max(best.returnFloor || 0,Math.ceil(.7*c.stats.vitals[1].max)):best.returnFloor,
-      stepUp:!!(best.demonstrated || best.firstTier || best.trial), shorter:best.shorter, redirects };
+      stepUp:!!(best.demonstrated || best.firstTier || best.trial || best.stablePeer), shorter:best.shorter, redirects };
     const pack = c.pack();
     emit("dungeon-plan", { ...best, paid, baseline, hurdle, level: c.stats.level, redirects, via:run.via,returnFloor:run.returnFloor,
       hp: c.stats.vitals[1].current, stamina: c.stats.vitals[3].current, targetHp: c.health?.target,

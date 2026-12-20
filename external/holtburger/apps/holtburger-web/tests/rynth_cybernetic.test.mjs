@@ -865,6 +865,63 @@ test("combat can end between campaign samples without a false dry walk or mispla
   c.dispose();
 });
 
+test("a delayed kill confirmation attributes the preceding XP receipts once and drops stale quest gain", t => {
+  let now = 1000, tick;
+  t.mock.method(Date, "now", () => now);
+  const here = { objCellId: 0x32d90001, x: 14, y: 35, z: 52 };
+  const target = { ...here, x: 54 };
+  const memory = freshMemory(1);
+  memory.quests.earlyExit = true;
+  const sheet = { ...stats, level: 7, totalXp: 500 };
+  const combat = { kills: 0, looted: 0 };
+  const host = { onEvent() {}, onTick(fn) { tick = fn; }, snap: { pose: here },
+    IsPlayerReady: () => true, TryGetPlayerStats: () => sheet, TryGetPlayerInventory: () => [],
+    NearbyGuids: () => combat.kills ? [] : [51], ObjectIsPlayer: () => false, TryGetObjectPosition: () => target,
+    TryGetObjectDescFlags: () => 0, TryGetObjectIntProperty: () => 16, TryGetCreatureLevel: () => 7, ObjectIsAttackable: () => true,
+    TryGetTargetHealthFraction: () => 1, TryGetObjectName: () => "Wolf", TryGetObjectWcid: () => 29,
+    TryGetPackRoom: () => null };
+  const router = { follow(legs) { this.route = legs; this.leg = 0; this.state = "WALK"; }, cancel() {} };
+  const bot = { host, combat, router, kernel: { status: combat, aux: { slots: [] } } };
+  const c = installController(bot, { learning: "off", memory });
+  tick();
+  bot.kernel.aux.slots[0].tick();
+  assert.equal(c.goal.kind, "hunt");
+  now += 500; sheet.totalXp += 120; tick();
+  now += 500; sheet.totalXp += 80; tick();
+  assert.equal(c.sample().events.filter(e => e.type === "combat-yield").length, 0);
+  host.snap.pose = target;
+  combat.kills = 1; combat.lastKillGuid = 51;
+  now += 500; tick();
+  let yields = c.sample().events.filter(e => e.type === "combat-yield");
+  assert.equal(yields.length, 1);
+  assert.equal(yields[0].wcid, 29);
+  assert.equal(yields[0].gain, 200);
+  assert.equal(yields[0].creatureLevel, 7);
+  assert.deepEqual(memory.yields[29], { n: 1, sum: 200 });
+  now += 500; sheet.totalXp += 2000; tick();
+  now += 6000; tick();
+  combat.kills = 2; combat.lastKillGuid = 52;
+  now += 500; tick();
+  yields = c.sample().events.filter(e => e.type === "combat-yield");
+  assert.equal(yields.length, 1);
+  c.dispose();
+});
+
+test("a live creature level checks the direct property, then an appraisal, and asks once per minute", () => {
+  const requests = [];
+  const host = new RynthWebHost({
+    objectIntProperty: (guid, key) => key === 25 && guid === 1 ? 7 : undefined,
+    getObjectAppraisal: guid => guid === 2 ? JSON.stringify({ level: 8 }) : "",
+    requestAppraisal: guid => { requests.push(guid); return true; },
+  }, { entityMap: new Map(), noEventTap: true });
+  assert.equal(host.TryGetCreatureLevel(1), 7);
+  assert.equal(host.TryGetCreatureLevel(2), 8);
+  assert.equal(host.TryGetCreatureLevel(3), 0);
+  assert.deepEqual(requests, [3]);
+  host.TryGetCreatureLevel(3);
+  assert.deepEqual(requests, [3]);
+});
+
 test("a real controller learns once, preserves shadow actions and resets no timers on a forecast", t => {
   let now = 5000, tick;
   t.mock.method(Date, "now", () => now);
@@ -1405,6 +1462,26 @@ test("stationary indoor retries replace only their own blocked waypoint, trying 
     }
     assert.equal(indoorSidestep({...p,objCellId:0x02840001},route,0),undefined);
   }
+});
+
+test("a consumed indoor sidestep keeps its retry sequence after small drift",()=>{
+  const p={objCellId:0x028401bd,x:50.669,y:-31.787,z:-6};
+  const leg={lb:0x028401bc,x:53.28,y:-30.14,z:-6};
+  const door={lb:0x028401c1,x:55,y:-30,z:-6,passage:{guid:458}};
+  const route=[leg,door];
+  const first=indoorSidestep(p,route,0,null,[]);
+  // The router can retire a temporary hop and the body can drift < 1 m
+  // before the next stall check. That is still the same failed stop.
+  const drifted={...p,x:p.x+.6};
+  const second=indoorSidestep(drifted,first.legs,1,first,[drifted]);
+  assert.equal(second.count,2);
+  assert.equal(second.next,leg);
+  assert.ok(Math.hypot(first.hop.x-second.hop.x,first.hop.y-second.hop.y)>4.9);
+  const afterHop={...drifted,x:drifted.x+.3};
+  const third=indoorSidestep(afterHop,second.legs.slice(1),2,second,[afterHop]);
+  assert.equal(third.count,3);
+  assert.deepEqual(third.legs.slice(1),[leg,door]);
+  assert.ok(third.hop.x<afterHop.x);
 });
 
 test("productive areas need two recent outdoor kills, absence, a dry spell and a safe return", () => {
