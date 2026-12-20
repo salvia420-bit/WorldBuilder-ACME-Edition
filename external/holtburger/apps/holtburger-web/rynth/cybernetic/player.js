@@ -93,6 +93,7 @@ export function drivePlayer(c) {
     if (key.startsWith("give:") && r.outcome==="success") deliveryAt=Math.max(deliveryAt,r.at);
   const seen = new Map(), requested = new Map(), picked = new Set(), known = new Map();
   let stackAfter=0, kitUses=0;
+  let lootHold, stalledFoe;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
   const blocked = key => m.cooldown[key] > c.now;
@@ -187,10 +188,11 @@ export function drivePlayer(c) {
     const room=packRoom();
     return {free:room?.freeItemSlots,main:room?.main?.free,kitUses};
   };
-  function warn(p) {
+  function warn(p,local=false) {
     if (!p) return;
     m.danger[tile(p)]=c.now+600000;
-    if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
+    if (local) stalledFoe={guid:p.guid,wcid:p.wcid,until:c.now+30000};
+    else if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
   }
   c.died=()=>{
     practice.abort("death");
@@ -253,8 +255,10 @@ export function drivePlayer(c) {
   const levelOf=p=>p.level ?? p.estimate;
   c.visiblePortals=()=>live.filter(p=>p.kind==="portal" && p.wcid && p.distance<=8 && !blocked(objectKey(p)))
     .map(p=>({guid:p.guid,wcid:p.wcid,type:p.type,portal:objectKey(p)}));
+  const due=(guid,key=guid,delay=60000)=>!c.exiting && guid && assess<=c.now &&
+    c.now-(requested.get(key) ?? -Infinity)>=delay;
   function request(guid,key=guid,delay=60000) {
-    if (c.exiting || !guid || assess>c.now || c.now-(requested.get(key) ?? -Infinity)<delay) return;
+    if (!due(guid,key,delay)) return;
     requested.set(key,c.now);
     assess=c.now+600;
     return h.RequestId(guid)!==false;
@@ -296,6 +300,7 @@ export function drivePlayer(c) {
         if (!row.level) survey.unknown++;
         if (row.level>m.level*1.2) survey.unsafe++;
         row.avoid=!!(blocked("risk:"+wcid) || m.danger[tile(p)]>c.now ||
+          (stalledFoe?.guid===guid && stalledFoe.wcid===wcid && stalledFoe.until>c.now) ||
           (streak?.count>=3 && wcid===streak.wcid));
         // Keep the name in the transient kill cache only.
         seen.set(guid,{...row,label:h.TryGetObjectName?.(guid)?.toLowerCase()});
@@ -342,16 +347,22 @@ export function drivePlayer(c) {
     known.clear();
     kitUses=0;
     const combining=h.MergeStacks && h.has?.("MergeStacks")!==false && packRoom()?.freeItemSlots<=12;
+    // A long pack can take over a minute to appraise after login. Let
+    // the client's healer flag order requests, never certify a charge.
+    let candidate, priority=0;
     for (const i of items) {
       if (![1,2,4,32,128,0x100,0x2000,0x8000,0x400000].includes(i.itemType) &&
-          !(combining && partialStack(i)) && !(h.TryGetObjectDescFlags(i.guid)&0x8000)) continue;
+          !(combining && partialStack(i)) && !(h.TryGetObjectDescFlags(i.guid)&0x18000)) continue;
       const row=inspectItem(h,i);
       if (row) {
         known.set(i.guid,row);
         if (row.role==="kit") kitUses+=row.charges;
+      } else if (priority<3 && due(i.guid)) {
+        const rank=h.TryGetObjectDescFlags(i.guid)&0x10000 ? 3 : i.equipMask ? 2 : 1;
+        if (rank>priority) {candidate=i.guid; priority=rank;}
       }
-      else request(i.guid);
     }
+    if (candidate) request(candidate);
     book.scan(c.now,items,known);
     // Another spawn's level can justify an appraisal, never a distant
     // charge. Spend spare assessment capacity on one promising candidate.
@@ -743,20 +754,33 @@ export function drivePlayer(c) {
     const threat=live.find(p=>p.kind==="creature" && p.distance<=10);
     if (!escape && (risk || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
         (threat && levelOf(threat)>1.2*m.level && threat.distance<6 && combat.underAttack()))) {
-      warn(fight || threat);
+      const local=!!(fight && c.now-fight.start>35000 && hp()>=.9 && stam()>=.7 &&
+        !isEnvCellId(pose.objCellId) && study.harmlessTimeout(locked));
+      warn(fight || threat,local);
       model.caution();
       escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid};
-      emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe});
+      emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,...(local && {local:true})});
       study.finish("retreats");
       practice.abort("retreat");
       c.finish("retreat");
       combat.disengage();
       fight=shop=undefined;
     }
-    // A recovery walk owns the kernel ahead of both healing and combat.
-    // Give those actions a turn as soon as a nearby attacker is active.
-    const pressure=!!threat && combat.underAttack();
-    if ((pressure || escape && (threat || combat.underAttack())) && kernel.unwedge?.active?.())
+    // A distant attacker can keep shooting while a corpse approach owns
+    // movement. Require an actual stall plus a fresh loss of health or
+    // sustained pressure beyond the attacker's brief grace period.
+    const attacked=combat.underAttack();
+    if (!attacked || combat.locked || m.pending || loot?.pendingItem || loot?.reservePickup ||
+        !loot?.enabled || !["APPROACH","OPEN","LOOT"].includes(loot.state)) lootHold=undefined;
+    else if (!lootHold || distance(pose,lootHold)>1.5 || c.now-lootHold.last>2500)
+      lootHold={...coord(pose),at:c.now,last:c.now,hp:hp()};
+    else lootHold.last=c.now;
+    const stalled=!!lootHold && (c.now-lootHold.at>=12000 || c.now-lootHold.at>=4000 && hp()<lootHold.hp);
+    const pressure=!!threat && attacked || stalled;
+    // Never cancel a recovery walk over and over for a threat that the
+    // player cannot engage. Urgent care, flight and live defence still win.
+    if (kernel.unwedge?.active?.() && (stalled || escape && (threat || attacked) ||
+        pressure && (combat.locked || hp()<.8 || stam()<.45 || allowed(threat))))
       kernel.unwedge.cancel?.("nearby threat");
     if (escape && c.goal?.refuge && !clearSpot(c.goal)) {
       refuges.delete(tile(c.goal));
@@ -782,6 +806,11 @@ export function drivePlayer(c) {
     }
     if (rest && hp()>=.9 && stam()>=.75) rest=false;
     if (!escape && !combat.locked && (hp()<.7 || stam()<.35)) rest=true;
+    // A free observation can confirm a promising area between decisions.
+    // Finish only the search preference, never cancel a movement or fight.
+    if (m.discovery?.outing?.edge?.kills>=3 && !escape && !rest && !m.pending && !combat.locked &&
+        !combat.underAttack() && hp()>=.92 && stam()>=.75 && c.pack().kitUses>=6 && clearSpot(pose) &&
+        !live.some(p=>p.kind==="creature" && p.distance<48)) model.settleGround();
     if (loot) {
       const {free}=c.pack();
       reserveOnly=Number.isFinite(free) && !roomForDrops(free);
@@ -789,7 +818,7 @@ export function drivePlayer(c) {
       if ((pressure || escape) && !loot.pendingItem && !loot.reservePickup &&
           ["APPROACH","OPEN","LOOT"].includes(loot.state)) {
         const state=loot.yieldForRetreat?.(kernel.action==="Loot" && !combat.locked);
-        if (state) emit("loot-yield",{state});
+        if (state) emit("loot-yield",{state,...(stalled && {stalledMs:c.now-lootHold.at})});
       }
     }
   };
@@ -982,7 +1011,7 @@ export function drivePlayer(c) {
       const itinerary=!redirect && model.outing(ground,provisioned && stam()>=.75,unsafe);
       const continuing=free && itinerary?.radius>300 &&
         !live.some(p=>p.kind==="creature" && p.distance<24);
-      const trip=(idle || continuing) && itinerary;
+      const trip=(idle || continuing) && itinerary && !model.promisingGround() ? itinerary : null;
       const outside=p=>Math.max(0,distance(p,ground)-55);
       for (let i=0;i<12;i++) {
         const a=(theta+i*Math.PI/6)%(2*Math.PI), d=i%2?36:54;

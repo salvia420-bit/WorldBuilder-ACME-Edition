@@ -78,7 +78,7 @@ export function castingTool(items,known,stats,history) {
     if (i.itemType!==CASTER || held && held.guid!==i.guid || i.equipMask && i.equipMask!==HELD) continue;
     const a=usable(i,known,stats);
     if (!a || !(a.validLocations&HELD)) continue;
-    const r=history?.[toolKey(i.wcid,a.conversion)], trials=r?.attempts || 0;
+    const r=history?.[toolKey(i.wcid,a.conversion)], trials=(r?.attempts || 0)-(r?.uncertain || 0);
     const savings=r?.listed>0 ? 1-r.spent/r.listed:0;
     const benefit=Math.max(-1,Math.min(1,a.conversion || 0));
     const value=benefit+((savings*(r?.success || 0)-(r?.failures || 0))/(trials+4));
@@ -118,7 +118,7 @@ export function practiceChoice(book,h,items,known,stats,db,now) {
       const form=t.type || 0;
       if (r?.blocked?.[form]>now || active(h,s,t,db,now,cache)) continue;
       const n=r?.attempts || 0;
-      const reliable=((r?.success || 0)+1)/(n+2);
+      const reliable=((r?.success || 0)+1)/(n-(r?.uncertain || 0)+2);
       const familiar=r?.forms?.[form] || 0;
       // Changing the held implement can also empty a second hand. Prefer
       // compatible pieces whose location stays stable across that switch.
@@ -430,6 +430,9 @@ export function magicPractice(c,book,issue,request) {
     if (ok) {
       r.success++; implement.success++;
       r.forms[p.form]=(r.forms[p.form] || 0)+1;
+      if (r.unverified) delete r.unverified[p.form];
+      delete r.blocked[p.form];
+      r.failStreak=0;
       r.next=c.now+60000;
       if (p.debit>0) {
         implement.listed+=p.listed; implement.spent+=p.debit;
@@ -439,13 +442,28 @@ export function magicPractice(c,book,issue,request) {
       }
       if (!p.travel) db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000};
     } else {
-      implement.failures++;
-      r.next=c.now+Math.min(1800000,90000*2**Math.min(5,r.attempts-r.success-1));
+      const uncertain=!p.refused && (p.ack || p.debit>0);
+      if (uncertain) implement.uncertain=(implement.uncertain || 0)+1;
+      else implement.failures++;
+      // An acknowledgement without a target effect or observable cost
+      // says little about the spell on other equipment. Back off on that
+      // form after repeated inconclusive trials. Never assume it landed.
+      if (uncertain && !p.travel && !p.self && p.form && !p.debit) {
+        const forms=r.unverified ??= {};
+        const last=forms[p.form];
+        const count=last && c.now-last.at<10800000 ? Math.min(4,last.count+1) : 1;
+        forms[p.form]={at:c.now,count};
+        if (count>=2) r.blocked[p.form]=c.now+Math.min(7200000,Math.max(p.seconds*1000,300000)*2**(count-1));
+        r.next=c.now+60000;
+      } else {
+        r.failStreak=Math.min(6,(r.failStreak || 0)+1);
+        r.next=c.now+Math.min(1800000,90000*2**(r.failStreak-1));
+      }
       if (p.code===0x0402) {r.fizzles=(r.fizzles || 0)+1; r.lastFizzle=c.now;}
       if (p.code===0x0400) db.next=c.now+600000;
       if (!p.travel && p.refused && p.form && ![0x400,0x401,0x402,0x1d].includes(p.code))
         r.blocked[p.form]=c.now+300000;
-      if (!p.refused && (p.ack || p.debit>0)) {
+      if (uncertain) {
         r.uncertain=(r.uncertain || 0)+1;
         if (!p.travel) db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000,uncertain:true};
       }

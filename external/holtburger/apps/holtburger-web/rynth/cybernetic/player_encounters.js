@@ -208,6 +208,7 @@ export function encounters(c) {
     // explicit preceding health of a matching vital loss within this tick.
     let prior=hp;
     if (a.dir==="in" && a.outcome==="hit") {
+      if (fight) fight.hit=true;
       if (debit?.at===c.now && debit.damage===a.damage) prior=debit.prior;
       debit=undefined;
     }
@@ -270,6 +271,7 @@ export function encounters(c) {
   function track(actor) {
     const health=c.stats?.vitals?.[1];
     hp=health?.current; max=health?.max;
+    if (fight && hp<fight.hp) fight.hit=true;
     if (fight && (!actor || actor.guid!==fight.guid || actor.wcid!==fight.wcid)) {
       if (!actor && c.now-fight.last<1800) return;
       if (c.now-fight.at>=2000) finish("lost");
@@ -303,5 +305,16 @@ export function encounters(c) {
     if (!valid(row,c.now,level,actor.level) || !valid(base,c.now,level)) return 0;
     return advantage(row,base);
   }
-  return {begin,see,track,kill,award,finish,reset,event,score};
+  // Silence alone is weak evidence. A timeout may be local only after
+  // several paid wins by this character in this mode without danger.
+  function harmlessTimeout(actor) {
+    const f=fight;
+    if (!f?.mode || f.guid!==actor.guid || f.wcid!==actor.wcid || f.hit || f.v[index.health] ||
+        !(hp>=f.hp && max===f.max && actor.level>0 && actor.level<f.level)) return false;
+    const row=db.profiles[keyOf(f.wcid,f.mode)];
+    if (!valid(row,c.now,f.level,actor.level)) return false;
+    const r=metrics(row);
+    return r.paid>=3 && !r.deaths && !r.danger && !r.retreats && r.health<=40*r.bouts;
+  }
+  return {begin,see,track,kill,award,finish,reset,event,score,harmlessTimeout};
 }

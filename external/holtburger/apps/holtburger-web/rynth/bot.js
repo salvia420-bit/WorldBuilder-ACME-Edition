@@ -28,10 +28,12 @@ import { portalSpaceActive } from "./portal_gate.js";
 
 export async function createGrindBot(sessionHandle, config = {}) {
   const cybernetic = config.controller === "cybernetic";
+  const independent = cybernetic && config.campaign?.variant === "player";
   if (cybernetic) {
     // One authority, even with a saved provider key or a URL exploration flag.
     config = { ...config, ai: false, explorePressure: false, netBrain: "off", control: false,
-      unwedge: config.unwedge === false ? false : { ...config.unwedge, adminTeleFallback: false } };
+      unwedge: config.unwedge === false ? false : { ...config.unwedge, adminTeleFallback: false,
+        ...(independent && { recallSpells: [], livelockRecall: false }) } };
   }
   // Sibling-module base derived from THIS module's URL: identical to the
   // old hardcoded "/apps/holtburger-web/rynth" when served from the page,
@@ -58,7 +60,7 @@ export async function createGrindBot(sessionHandle, config = {}) {
     config.vt === false ? Promise.resolve(null) : import(`${base}/vt/index.js`).catch(() => null),
   ]);
 
-  const feedback = cybernetic && config.campaign?.variant==="player" ?
+  const feedback = independent ?
     await import(`${base}/cybernetic/player_controller.js`) : cybernetic ? await import(`${base}/cybernetic/controller.js`) : null;
   const host = new wh.RynthWebHost(sessionHandle, config.hostOpts || {});
   host.nearbyRangeM = config.nearbyRangeM ?? 60;
@@ -119,6 +121,9 @@ export async function createGrindBot(sessionHandle, config = {}) {
     config.unwedge === false
       ? null
       : new uw.UnwedgeReflex(host, typeof config.unwedge === "object" && config.unwedge ? config.unwedge : {});
+  // Backtracking is a movement reflex. Only the independent controller
+  // can decide to recall, using its live book or the ordinary client action.
+  if (independent && unwedge) unwedge.allowEscalation = () => false;
 
   // VTank kernel slots (PLAN §3.13): an empty shell the layer fills once it
   // exists. Absent layer ⇒ aux undefined ⇒ the kernel's literal ladder.

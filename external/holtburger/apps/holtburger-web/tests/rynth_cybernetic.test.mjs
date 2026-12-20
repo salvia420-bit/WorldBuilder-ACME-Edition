@@ -4991,3 +4991,16 @@ test("legacy series and town selection are refused even with a populated atlas",
     assert.equal(result.stdout,"");
   }
 });
+
+test("independent movement recovery has no preset spells, recall escalation or administrative fallback",async t=>{
+  t.mock.method(RynthWebHost.prototype,"start",function(){});
+  const bot=await createGrindBot({},{controller:"cybernetic",vt:false,
+    campaign:{variant:"player",memory:freshMemory(1)},
+    unwedge:{adminTeleFallback:true,livelockRecall:true,recallSpells:[{id:765432}]}});
+  t.after(()=>bot.stop());
+  assert.deepEqual(bot.unwedge.recallSpells,[]);
+  assert.equal(bot.unwedge.adminTeleFallback,false);
+  assert.equal(bot.unwedge.livelockRecall,false);
+  assert.equal(bot.unwedge.allowEscalation(),false);
+  assert.equal(bot.unwedge._escalationSuppressed(),true);
+});

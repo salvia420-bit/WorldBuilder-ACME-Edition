@@ -440,6 +440,24 @@ export function discovery(c) {
   const deadline=t=>t.duration ?? 150000;
   const atEdge=(trip,d)=>trip.radius===300 ? d>=.75*trip.radius :
     trip.radius>300 && d>=Math.max(260,trip.radius*.55);
+  // Recent attackers can keep the player busy for several seconds after
+  // the last reward. Measure the pace between receipts, then allow one
+  // short window to reassess the same cluster while clear of threats.
+  function promisingGround() {
+    const t=db.outing, edge=t?.edge, pose=host.snap.pose;
+    if (!(edge?.kills>=3) || !edge.center || t.unsafe || t.dry || context()!=="outside" ||
+        c.now<t.start || c.now-t.start>=deadline(t) || c.now<edge.last || c.now-edge.last>25000 ||
+        !atEdge(t,distance(edge.center,t.home)) || !(distance(pose,edge.center)<=120) ||
+        m.danger[tile(t.home)]>c.now || m.danger[tile(edge.center)]>c.now || m.danger[tile(pose)]>c.now) return false;
+    const pace=t.radius===300?1.25:.8;
+    return edge.total/edge.kills>=.9*t.mean &&
+      (edge.total-edge.initial)/Math.max(12000,edge.last-edge.start)>=pace*t.rate;
+  }
+  function settleGround() {
+    if (!promisingGround()) return false;
+    endSearch("settled");
+    return true;
+  }
   function fieldGain(gain,level) {
     if (context()!=="outside") {
       delete db.smaller;
@@ -485,8 +503,11 @@ export function discovery(c) {
     if (!t) return;
     // More distance must be earned by trips with safe, paid encounters
     // away from home. Empty or dangerous trips convey no such evidence.
+    // A lone windfall in a long ordinary run is weak evidence that the
+    // search paid off. Keep the same mean improvement test as fieldGain.
+    const ordinary=!t.better || t.better===1 && t.kills>=10 && t.total<=1.1*t.mean*t.kills;
     if (["home","expired","settled"].includes(reason) && t.peak>=125 && t.kills>0 &&
-        !t.better && !t.unsafe && !t.peer && !t.dry && !(m.danger[tile(t.home)]>c.now)) {
+        ordinary && !t.unsafe && !t.peer && !t.dry && !(m.danger[tile(t.home)]>c.now)) {
       const previous=db.range && c.now-db.range.at<2700000 ? db.range.count : 0;
       db.range={count:Math.min(4,previous+1),at:c.now};
     } else delete db.range;
@@ -508,7 +529,7 @@ export function discovery(c) {
         t.unsafe || t.dry || !(p.distance>12 && level>0 && level<.7*m.level) ||
         c.now-t.start>=deadline(t) || c.now-Math.max(m.metrics.lastXpMs || 0,t.start)>45000) return false;
     const prior=db.yields?.[p.wcid];
-    if (!prior || prior.n<3 || c.now-prior.at>=3600000 || prior.mean>t.mean*1.1) return false;
+    if (!prior || prior.n<3 || c.now-prior.at>=3600000 || prior.mean>t.mean*1.1 || promisingGround()) return false;
     if (!t.back && t.toward) {
       const before=distance(host.snap.pose,t.toward);
       return before>100 && before-distance(p,t.toward)<p.distance*.5;
@@ -667,16 +688,7 @@ export function discovery(c) {
     const last=Math.max(m.metrics.lastXpMs || 0,t.start);
     if (c.now-last>=90000) t.dry=true;
     if (c.now-t.start>=deadline(t) || m.danger[tile(t.home)]>c.now) return endSearch("expired");
-    // An equally productive new area can be the start of the next search.
-    // Require several encounters at its edge and compare both rewards
-    // and pace with what this player actually earned before setting out.
-    // Near home, a short run must be clearly faster to justify staying.
-    // Discount the first reward because arrival time isn't a fight interval.
-    const edge=t.edge, pace=t.radius===300?1.25:.8;
-    if (ready && !t.unsafe && !t.dry && atEdge(t,d) && edge?.kills>=3 && c.now-edge.last<=25000 &&
-        (!edge.center || distance(pose,edge.center)<=120) && edge.total/edge.kills>=.9*t.mean &&
-        (edge.total-edge.initial)/Math.max(12000,c.now-edge.start)>=pace*t.rate)
-      return endSearch("settled");
+    if (ready && settleGround()) return;
     if (!t.back && (t.unsafe || t.dry || d>=(t.radius ?? 300) || c.now-t.start>=(t.outbound ?? 75000))) {
       t.back=true;
       const reason=t.unsafe ? t.reason || "retreat" : t.dry?"dry":d>=(t.radius ?? 300)?"distance":"time";
@@ -842,7 +854,7 @@ export function discovery(c) {
     }
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,
-    opening,canTryPortal,
+    opening,canTryPortal,promisingGround,settleGround,
     reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,canExplore,outing,offCourse,caution,loop,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

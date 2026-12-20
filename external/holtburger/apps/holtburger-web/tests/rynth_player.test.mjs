@@ -3686,3 +3686,167 @@ test("a rolled back player save retries the checkpoint and its receipt totals to
     rmSync(root,{recursive:true,force:true});
   }
 });
+
+test("pack appraisal prefers possible healing and worn gear, but only verified usable charges count",()=>{
+  const items=[{guid:20,wcid:21,itemType:2},{guid:30,wcid:31,itemType:2,equipMask:2},
+    {guid:40,wcid:41,itemType:0x400000,flags:0x10000}];
+  const f=scene({},items);
+  f.tick(1500);
+  assert.deepEqual(f.ids,[40]);
+  assert.equal(f.c.pack().kitUses,0);
+  f.tick(2000);
+  assert.deepEqual(f.ids,[40]);
+  f.tick(2300);
+  assert.deepEqual(f.ids,[40,30]);
+  f.tick(3100);
+  assert.deepEqual(f.ids,[40,30,20]);
+  let protectedItem=true;
+  f.h.TryGetObjectAppraisal=guid=>guid!==40?null:{guid,identifySuccess:true,properties:{
+    bools:{Retained:protectedItem},ints:{Structure:7},floats:{HealkitMod:1}}};
+  f.tick(3900);
+  assert.equal(f.c.pack().kitUses,0);
+  protectedItem=false;
+  f.tick(4700);
+  assert.equal(f.c.pack().kitUses,7);
+  assert.deepEqual(f.ids,[40,30,20]);
+});
+
+test("an unknown attacker still takes the first appraisal ahead of kit checks",()=>{
+  const f=scene({12:{flags:16,itemType:16,distance:7,wcid:231}},
+    [{guid:40,wcid:41,itemType:0x400000,flags:0x10000}]);
+  f.combat.attacker=12;
+  f.h.TryGetObjectName=guid=>String(guid);
+  f.tick(1500);
+  assert.deepEqual(f.ids,[12]);
+  f.tick(2200);
+  assert.deepEqual(f.ids,[12,40]);
+});
+
+test("recent pressure defers a fast edge result until a clear observation near the same fights",()=>{
+  for (const mode of ["ready","pressure","distant","expired","hazard","supplies","low","danger","locked","nearby"]) {
+    const rows={}, f=widerField(rows), pose=f.h.snap.pose;
+    pose.objCellId+=0x01000000;
+    pose.x=140;
+    for (let i=0;i<3;i++) {
+      f.c.now=f.memory.metrics.lastXpMs=350000+i*20000;
+      f.c.award({pose,wcid:608,gain:82,creatureLevel:16});
+    }
+    assert.ok(f.model.promisingGround());
+    f.combat.underAttack=()=>true;
+    f.tick(391000);
+    assert.ok(f.memory.discovery.outing);
+    assert.equal(f.model.outing(null,false,false),f.trip);
+    // The next safe look can be inside the radius and between decisions.
+    pose.x=mode==="distant"?10:100;
+    if (mode==="danger") f.memory.danger[tile(f.trip.edge.center)]=500000;
+    if (mode==="hazard") f.model.caution();
+    if (mode==="supplies") f.c.pack=()=>({free:16,kitUses:2});
+    if (mode==="low") f.c.stats.vitals[3].current=61;
+    if (mode==="locked") f.combat.locked=700;
+    if (mode==="nearby") rows[33]={wcid:44,flags:16,itemType:16,level:7,distance:21};
+    f.combat.underAttack=()=>mode==="pressure";
+    f.tick(mode==="expired"?416000:410000);
+    assert.equal(!f.memory.discovery.outing,mode==="ready",mode);
+    assert.equal(f.events.filter(e=>e.type==="outing-end" && e.reason==="settled").length,mode==="ready"?1:0);
+  }
+});
+
+test("one high reward among many ordinary gains preserves only safe, low-return search experience",()=>{
+  for (const mode of ["ordinary","few","high","repeat","danger","peer"]) {
+    const f=widerField(), pose=f.h.snap.pose;
+    pose.x=180;
+    for (let i=0;i<(mode==="few"?9:10);i++) {
+      f.c.now=f.memory.metrics.lastXpMs=346000+i*9000;
+      const gain=i===0?(mode==="high"?200:135):i===9 && mode==="repeat"?101:82;
+      f.c.award({pose,wcid:701,gain,creatureLevel:mode==="peer"?25:16});
+    }
+    f.c.now=448000;
+    if (mode==="danger") f.model.caution();
+    assert.ok(f.model.outing(null,true,false)?.back,mode);
+    pose.x=45;
+    f.c.now+=19000;
+    f.model.outing(null,true,false);
+    assert.equal(f.memory.discovery.range?.count,mode==="ordinary"?3:undefined,mode);
+  }
+});
+
+test("a stationary corpse search yields to sustained distant pressure, never a pending transfer",()=>{
+  for (const mode of ["loss","ongoing","moving","brief","gap","transfer","reserved","pending","quiet"]) {
+    const calls=[];
+    const loot={enabled:true,state:"APPROACH",pendingItem:mode==="transfer"?8:null,reservePickup:mode==="reserved"?{}:null,
+      yieldForRetreat:owns=>{calls.push(owns);loot.state="SCAN";return "APPROACH";}};
+    const f=scene({3:{name:"3",flags:20,wcid:31,level:19,distance:22}},[],freshMemory(1),loot);
+    const kernel=f.c.bot.kernel;
+    kernel.action="Loot";
+    let releases=0;
+    kernel.unwedge={active:()=>!releases,cancel:()=>++releases};
+    f.combat.attacker=mode==="quiet"?undefined:3;
+    for (let i=0;i<=12;i++) {
+      if (mode==="gap" && i>3 && i<10) continue;
+      if (mode==="brief" && i===9) f.combat.attacker=undefined;
+      if (mode==="moving") f.h.snap.pose.x+=2;
+      if (mode==="loss" && i===2) f.c.stats.vitals[1].current=96;
+      if (mode==="pending") f.memory.pending={kind:"heal",sent:i*1000,key:"heal:90",item:90,vital:1,before:100};
+      f.tick(i*1000);
+      const expected=Number(mode==="loss" && i>=4 || mode==="ongoing" && i>=12);
+      assert.equal(calls.length,expected,mode);
+      assert.equal(releases,expected,mode);
+    }
+    if (calls.length) assert.deepEqual(calls,[true]);
+  }
+});
+
+test("a nearby ineligible opponent cannot repeatedly cancel a healthy recovery walk",()=>{
+  const f=scene({1:{name:"1",flags:20,wcid:31,level:11,distance:8}});
+  let cancelled=0;
+  f.memory.cooldown["risk:31"]=90000;
+  f.c.bot.kernel.unwedge={active:()=>true,cancel:()=>cancelled++};
+  f.combat.attacker=1;
+  f.tick(1000); f.tick(1900);
+  assert.equal(cancelled,0);
+  f.c.stats.vitals[1].current=74;
+  f.tick(2900);
+  assert.equal(cancelled,1);
+});
+
+test("a harmless timeout after repeated paid wins parks the opponent and site without avoiding the type",()=>{
+  for (const mode of ["local","few","different-mode","loss","regained","debit","prior-retreat","peer","reserve"]) {
+    const actor={guid:11,wcid:647,itemType:16,flags:16,level:mode==="peer"?26:12,distance:8,health:1};
+    const rows={11:actor}, f=scene(rows), study=f.c.encounters;
+    f.combat.mode=mode==="different-mode"?4:2;
+    for (let i=0;i<(mode==="few"?2:3);i++) {
+      f.c.now=i*5000;
+      study.track(actor);
+      f.c.now+=2000;
+      study.kill(11,1);
+      study.award({wcid:647,gain:90});
+    }
+    if (mode==="prior-retreat") {study.track(actor);study.finish("retreats");}
+    f.combat.mode=2;
+    f.combat.locked=11;
+    f.combat.disengage=()=>{f.combat.locked=undefined;};
+    f.tick(16000);
+    if (mode==="loss" || mode==="regained") {
+      f.c.stats.vitals[1].current=95;
+      f.tick(23000);
+      if (mode==="regained") f.c.stats.vitals[1].current=100;
+    }
+    if (mode==="debit") study.event({kind:K.VITAL_HEALTH,u32:98,u32b:100,f32:100});
+    if (mode==="reserve") f.c.stats.vitals[3].current=66;
+    f.tick(52000);
+    const local=mode==="local";
+    assert.ok(f.retreated(),mode);
+    assert.equal(!!f.events.find(e=>e.type==="retreat")?.local,local,mode);
+    assert.equal(f.memory.cooldown["risk:647"]>52000,!local,mode);
+    assert.ok(Object.values(f.memory.danger).some(t=>t>52000));
+    if (!local) continue;
+    f.h.snap.pose.x+=70;
+    rows[12]={...actor,guid:12,distance:11};
+    f.tick(69000);
+    f.tick(70000);
+    assert.equal(f.combat.allowTarget(11,8),false);
+    assert.equal(f.combat.allowTarget(12,11),true);
+    f.tick(83000);
+    assert.equal(f.combat.allowTarget(11,8),true);
+  }
+});

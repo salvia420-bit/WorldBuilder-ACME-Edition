@@ -914,3 +914,73 @@ test("encounter report reads a single snapshot with no events, hides private dat
   assert.deepEqual(later.totals,report.totals);
   assert.deepEqual(outcomeReport(null),{available:false});
 });
+
+test("repeated empty acknowledgements cool only that spell and item form, then a receipt restores it",()=>{
+  const f=workshop();
+  Object.assign(f.spell,{self:false,targets:2});
+  const pick=()=>practiceChoice(f.book,f.h,f.items,f.known,f.stats,f.m.magic,f.c.now);
+  for (let n=1;n<=2;n++) {
+    f.stage(); f.advance();
+    const p=f.m.pending;
+    assert.equal(p.target,f.armor.guid);
+    f.practice.event({kind:K.USE_DONE});
+    f.c.now+=12500;
+    assert.equal(f.practice.receipt(p,f.items),false);
+    f.settle(false);
+    const r=f.m.magic.spells[f.spell.id], tool=f.m.magic.tools[41];
+    assert.equal(r.unverified[2].count,n);
+    assert.equal(r.uncertain,n);
+    assert.equal(r.success,0);
+    assert.equal(r.fizzles,undefined);
+    assert.equal(r.failStreak,undefined);
+    assert.equal(r.next,f.c.now+60000);
+    assert.equal(tool.failures,0);
+    assert.equal(tool.uncertain,n);
+    assert.equal(tool.spent,0);
+    assert.equal(tool.metered,undefined);
+    f.restore();
+    f.c.now+=70000;
+    assert.equal(pick(),undefined);
+    f.c.now+=190000;
+    f.restart();
+  }
+  const r=f.m.magic.spells[f.spell.id];
+  assert.ok(r.blocked[2]>f.c.now);
+  assert.equal(pick(),undefined);
+  f.spell.targets|=1;
+  assert.equal(pick().target.guid,f.weapon.guid);
+  f.spell.targets=2;
+  f.c.now=r.blocked[2]+1;
+  f.stage(); f.advance();
+  f.practice.event({kind:K.USE_DONE});
+  f.effects.push({spellId:f.spell.id,casterGuid:33});
+  assert.ok(f.practice.receipt(f.m.pending,f.items));
+  f.settle();
+  f.restore();
+  assert.equal(r.unverified[2],undefined);
+  assert.equal(r.success,1);
+  assert.equal(r.forms[2],1);
+});
+
+test("real fizzles back off consecutively and a later success clears the streak",()=>{
+  const f=workshop();
+  for (const delay of [90000,180000,0,90000]) {
+    f.stage(); f.advance();
+    if (delay) f.practice.event({kind:K.USE_FAILED,u32:0x402});
+    else {
+      f.practice.event({kind:K.USE_DONE});
+      f.effects.push({spellId:f.spell.id,casterGuid:33});
+    }
+    assert.equal(f.practice.receipt(f.m.pending,f.items),!delay);
+    f.settle(!delay);
+    const r=f.m.magic.spells[f.spell.id];
+    assert.equal(r.next,f.c.now+(delay || 60000));
+    assert.equal(r.unverified,undefined);
+    if (!delay) assert.equal(r.failStreak,0);
+    f.restore();
+    f.effects.length=0;
+    f.c.now+=300000;
+  }
+  assert.equal(f.m.magic.spells[f.spell.id].fizzles,3);
+  assert.equal(f.m.magic.tools[41].failures,3);
+});
