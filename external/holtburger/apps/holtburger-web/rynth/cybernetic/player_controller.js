@@ -114,6 +114,7 @@ export function installController(bot, options) {
     const p=m.pending;
     if (e.kind===K.INVENTORY_ACTION_FAILED && p && !p.interrupted &&
         (["equip","unwear","repack"].includes(p.kind) && p.guid===(e.u32>>>0) ||
+          p.kind==="merge" && (p.src===(e.u32>>>0) || p.dst===(e.u32>>>0)) ||
           p.kind==="heal" && p.item===(e.u32>>>0))) {
       p.refused=true;
       p.errorCode=e.u32b;

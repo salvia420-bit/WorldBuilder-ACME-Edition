@@ -207,6 +207,44 @@ export function restoreDungeonBuilds(db, sites) {
   }
 }
 
+// The player's append-only journal can span many runs. Keep one row of
+// counts at each ordinary checkpoint. Status is read-only, including for
+// legacy saves and when another process has written a newer tail.
+function interactionCounts(db,checkpoint=false) {
+  if (checkpoint) db.exec(`CREATE TABLE IF NOT EXISTS player_receipts(
+    id INTEGER PRIMARY KEY CHECK(id=1), through_seq INTEGER NOT NULL,
+    objectives TEXT NOT NULL, rewards INTEGER NOT NULL)`);
+  const exists=checkpoint || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='player_receipts'").get();
+  const saved=exists && db.prepare("SELECT through_seq,objectives,rewards FROM player_receipts WHERE id=1").get();
+  const through=db.prepare("SELECT seq FROM events WHERE type='confirmed' ORDER BY seq DESC LIMIT 1").get()?.seq || 0;
+  const valid=saved && saved.through_seq<=through;
+  const after=valid?saved.through_seq:0;
+  const objectives=valid?JSON.parse(saved.objectives):{};
+  let rewards=valid?saved.rewards:0;
+  if (after<through) {
+    // A handover counts toward rewards only with an increase during that
+    // order. The preceding XP event may fall on the other side of a save.
+    const rows=db.prepare(`
+      SELECT a.data->>'kind' AS kind, count(*) AS n,
+        sum(CASE WHEN a.data->>'kind'='give' AND EXISTS (
+          SELECT 1 FROM events x WHERE x.type='xp' AND x.seq BETWEEN a.seq-64 AND a.seq-1
+            AND x.data->>'contact'=1 AND x.data->>'gain'>0
+            AND x.data->>'at' BETWEEN a.data->>'sent' AND a.data->>'at'
+        ) THEN 1 ELSE 0 END) AS rewarded
+      FROM events a WHERE a.type='confirmed' AND a.seq>? AND a.seq<=? AND a.data->>'kind' IN
+        ('talk','give','open','take','retrieve','read','unlock')
+      GROUP BY a.data->>'kind'`).all(after,through);
+    for (const {kind,n,rewarded} of rows) {
+      objectives[kind]=(objectives[kind] || 0)+n;
+      rewards+=rewarded;
+    }
+  }
+  if (checkpoint && (!valid || after!==through))
+    db.prepare("INSERT OR REPLACE INTO player_receipts(id,through_seq,objectives,rewards) VALUES (1,?,?,?)")
+      .run(through,JSON.stringify(objectives),rewards);
+  return {objectives,rewards};
+}
+
 export class Store {
   constructor(root, id, checkpointMinutes = 1) {
     this.checkpointMs = checkpointInterval(checkpointMinutes) * 60000;
@@ -385,24 +423,25 @@ export class Store {
     const checkpoint = final || this.at == null || memory.elapsed - this.at >= this.checkpointMs;
     this.memory = memory;
     if (!changed && !checkpoint && memory.elapsed - this.saved < 5000) return;
-    this.saved = memory.elapsed;
-    this.action = sample.action;
     const json = JSON.stringify(memory);
     const lines = [];
     this.db.exec("BEGIN");
     try {
       this.db.prepare("UPDATE campaign SET memory=?,sample=?").run(json, JSON.stringify(sample));
       if (checkpoint) {
-        this.at = memory.elapsed;
         this.db.prepare("INSERT INTO checkpoints(time,memory) VALUES(?,?)").run(Date.now(), json);
       }
       for (const { type, ...data } of events) lines.push(this.insert(type, data));
       lines.push(this.insert("sample", { ...sample, at: memory.elapsed, xp: memory.lastXp, level: memory.level }));
+      if (checkpoint && this.config.variant==="player") interactionCounts(this.db,true);
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
       throw e;
     }
+    this.saved = memory.elapsed;
+    this.action = sample.action;
+    if (checkpoint) this.at = memory.elapsed;
     appendFileSync(join(this.dir, "events.jsonl"), lines.join(""));
   }
   report() {
@@ -436,20 +475,9 @@ export class Store {
     const stats = m?.metrics;
     let objectives=m?.quests;
     if (this.config.variant==="player" && stats) {
-      // Show actual receipts across controller changes. A handover only
-      // counts toward rewards if the sheet increased during that order.
-      const rows=this.db.prepare(`
-        SELECT a.data->>'kind' AS kind, count(*) AS n,
-          sum(CASE WHEN a.data->>'kind'='give' AND EXISTS (
-            SELECT 1 FROM events x WHERE x.type='xp' AND x.seq BETWEEN a.seq-64 AND a.seq-1
-              AND x.data->>'contact'=1 AND x.data->>'gain'>0
-              AND x.data->>'at' BETWEEN a.data->>'sent' AND a.data->>'at'
-          ) THEN 1 ELSE 0 END) AS rewarded
-        FROM events a WHERE a.type='confirmed' AND a.data->>'kind' IN
-          ('talk','give','open','take','retrieve','read','unlock')
-        GROUP BY a.data->>'kind'`).all();
-      objectives=Object.fromEntries(rows.map(r=>[r.kind,r.n]));
-      stats.rewards=rows.find(r=>r.kind==="give")?.rewarded || 0;
+      const counts=interactionCounts(this.db);
+      objectives=counts.objectives;
+      stats.rewards=counts.rewards;
     }
     // Recover the exit boundary from pre-metric journals as well.
     if (m?.quests.earlyExit && !stats.exitXp) {

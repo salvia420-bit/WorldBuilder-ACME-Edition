@@ -109,13 +109,32 @@ export function interactions(c,requestId) {
   const model=discovery(c);
   const nearby=new Map(), contacts=new Map();
   const books=[];
-  function portalHint(guid) {
+  let denied;
+  function portalHint(guid,key) {
     const text=textOf(h.TryGetObjectStringProperty?.(guid,16));
     if (!text) requestId?.(guid);
+    const at=m.places[key]?.at;
+    if (text && at<=c.now && c.now-at<600000 && (!denied || denied.at<=at))
+      denied={key,at,text,outcome:m.places[key].outcome};
     if (text && !books.includes(text)) {
       books.push(text);
       if (books.length>12) books.shift();
     }
+  }
+  // A refusal can give a short-lived reason to interrupt an otherwise
+  // productive hunt. A name in the visible description must resolve to
+  // just one neutral actor nearby. No dialogue or name leaves the session.
+  function accessContact() {
+    if (!denied || m.places[denied.key]?.at!==denied.at || m.places[denied.key].outcome!==denied.outcome ||
+        m.lossAt>=denied.at || c.now<denied.at ||
+        c.now-denied.at>=600000 || combat.locked || combat.underAttack()) return;
+    let match;
+    for (const p of nearby.values()) {
+      if (p.action!=="talk" || !mentions(denied.text,textOf(h.TryGetObjectName(p.guid)))) continue;
+      if (match) return;
+      match=p;
+    }
+    if (match && distance(h.snap.pose,match)<=24) return match;
   }
   const attempted=m.handovers ??= {};
   const enquiries=m.enquiries ??= {};
@@ -195,6 +214,7 @@ export function interactions(c,requestId) {
     model.observe(items);
     const tasks=model.active();
     const collecting=tasks.filter(t=>t.needed && !model.reportable(t,items));
+    const contact=m.cooldown.accessLead>c.now ? undefined : accessContact();
     const visible=new Set();
     for (const p of nearby.values()) {
       const id=idOf(p), d=distance(h.snap.pose,p);
@@ -217,7 +237,7 @@ export function interactions(c,requestId) {
           const repeat=retained?0:Math.min(60,15*(response?.repeats || 0));
           goal(p,"talk",lead?"mentioned":known?"recheck":"unfamiliar",
             (retained?134:lead?113:prev?.pending?100:hint?72:known?40:91)+curiosity-repeat,
-            retained?{retained:true}:{});
+            {...(retained && {retained:true}),...(!retained && lead && contact===p && {accessLead:true})});
         }
       } else if (p.action==="take" && available() && !items.some(i=>i.wcid===p.wcid)) {
         const request=collecting.find(t=>t.itemType===p.type && distance(t,p)<36);
@@ -420,6 +440,7 @@ export function interactions(c,requestId) {
     scan(items);
   }
   return {model,begin:()=>nearby.clear(),identify,scan,act,event,receipt,settle,wantsLoot,lootTask,wantsHunt,portalHint,
+    currentLead:g=>accessContact()?.guid===g.guid,
     seeking:wcid=>model.active().some(t=>!t.needed && (wcid==null || model.leads(t,wcid)) &&
       !model.targets(t).some(w=>items.some(i=>i.wcid===w))),
     reacquired:g=>[...nearby.values()].some(p=>p.action==="talk" && idOf(p)===g.contact),

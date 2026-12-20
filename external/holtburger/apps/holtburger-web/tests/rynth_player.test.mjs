@@ -3532,3 +3532,157 @@ test("stack work defers to safety, appraisals and a previous refusal",()=>{
     assert.equal(f.memory.metrics.merges || 0,0);
   }
 });
+
+test("an observed access refusal still permits one exact local lead on a productive hunt",()=>{
+  const f=gateFixture();
+  f.event({kind:K.CHAT_RECEIVED,u32:0x474,u32b:7});
+  f.h.TryGetObjectStringProperty=(id,n)=>id===5 && n===16?"Consult the Quartz Diver before entering.":undefined;
+  f.rows[1]=guideNpc();
+  f.memory.sites.home={...f.h.snap.pose,kills:15,level:8,xp:15000,at:200100};
+  f.memory.progress=200100;
+  f.step(201000);
+  assert.equal(f.c.goal?.kind,"talk");
+  assert.equal(f.c.goal?.reason,"mentioned");
+  assert.equal(f.c.goal?.accessLead,true);
+  assert.deepEqual(f.calls.at(-1),["use",1]);
+  assert.ok(f.memory.cooldown[f.key]>201000);
+  assert.equal(JSON.stringify(f.memory).includes("Quartz Diver"),false);
+});
+
+test("an access hint cannot promote ambiguous, stale, unsafe or unrelated encounters",()=>{
+  for (const mode of ["stale","unrelated","ambiguous","distance","threat","budget","partial","travel-delay"]) {
+    const f=gateFixture();
+    f.event({kind:K.CHAT_RECEIVED,u32:mode==="travel-delay"?0x4a7:0x474,u32b:7});
+    const hint=mode==="unrelated"?"A nearby task.":mode==="partial"?"Speak with Quartz Divers.":"Seek Quartz Diver.";
+    f.h.TryGetObjectStringProperty=(id,n)=>id===5 && n===16?hint:undefined;
+    f.rows[1]={...guideNpc(),distance:mode==="distance"?42:3};
+    if (mode==="ambiguous") f.rows[2]={...guideNpc(),wcid:709};
+    if (mode==="threat") f.combat.underAttack=()=>true;
+    if (mode==="budget") f.memory.cooldown.accessLead=300000;
+    const now=mode==="stale"?1200000:201000;
+    f.memory.sites.home={...f.h.snap.pose,kills:15,level:8,xp:15000,at:now-900};
+    f.memory.progress=now-900;
+    f.step(now);
+    assert.notEqual(f.c.goal?.kind,"talk",mode);
+  }
+});
+
+test("a lost or unsafe lead is abandoned en route without penalizing the contact",()=>{
+  for (const mode of ["missing","ambiguous","revoked","nearby"]) {
+    const f=gateFixture();
+    f.event({kind:K.CHAT_RECEIVED,u32:0x446,u32b:7});
+    f.h.TryGetObjectStringProperty=(id,n)=>id===5 && n===16?"Ask Quartz Diver.":undefined;
+    f.rows[1]={...guideNpc(),distance:8};
+    f.memory.sites.home={...f.h.snap.pose,kills:15,level:8,xp:15000,at:200100};
+    f.memory.progress=200100;
+    f.step(201000);
+    assert.equal(f.c.goal?.accessLead,true);
+    const goal=f.c.goal.key;
+    assert.equal(f.calls.length,0);
+    f.rows[1].distance=2;
+    if (mode==="missing") delete f.rows[1];
+    if (mode==="ambiguous") f.rows[2]={...guideNpc(),wcid:357};
+    if (mode==="revoked") f.memory.places[f.key].outcome="success";
+    if (mode==="nearby") f.rows[3]={flags:16,wcid:721,itemType:16,distance:17,level:7};
+    f.step(202100);
+    assert.notEqual(f.c.goal?.key,goal,mode);
+    assert.equal(f.calls.some(call=>call[0]==="use"),false,mode);
+    assert.equal(f.memory.places[goal],undefined,mode);
+  }
+});
+
+test("a merge can be refused by either stack while unrelated inventory errors are ignored",()=>{
+  for (const guid of [81,82]) {
+    const {event,memory,c}=gateFixture();
+    memory.pending={kind:"merge",key:"merge:91",src:81,dst:82,wcid:91,itemType:64,amount:2,dstSize:3,sent:c.now};
+    event({kind:K.INVENTORY_ACTION_FAILED,u32:83,u32b:11});
+    c.observe();
+    assert.equal(memory.pending?.refused,undefined);
+    event({kind:K.INVENTORY_ACTION_FAILED,u32:guid,u32b:11});
+    c.observe();
+    assert.equal(memory.pending,null);
+    assert.equal(memory.cooldown["merge:91"],c.now+120000);
+    assert.equal(memory.metrics.merges || 0,0);
+  }
+});
+
+test("player status reads a legacy journal and rolls up only newer receipts across checkpoints",()=>{
+  const root=mkdtempSync(join(tmpdir(),"player-receipts-"));
+  const {id,digest}=playerProfile(world,login);
+  let s,reader;
+  try {
+    createCampaign(root,id,{profile:digest,variant:"player"});
+    s=new Store(root,id);
+    s.claim(login);
+    const memory=freshMemory(1);
+    const save=(elapsed,events,final=false)=>{
+      memory.elapsed=elapsed;
+      s.save({memory,events,action:"test"},final);
+    };
+    const counts=()=>s.db.prepare("SELECT * FROM player_receipts").all();
+    save(1000,[{type:"confirmed",kind:"talk",at:900}]);
+    s.db.exec("DROP TABLE IF EXISTS player_receipts"); // journal from before the rollup
+    reader=new Store(root,id);
+    reader.db.exec("PRAGMA query_only=ON");
+    assert.deepEqual(reader.summary().objectives,{talk:1});
+    assert.equal(s.db.prepare("SELECT 1 FROM sqlite_master WHERE name='player_receipts'").get(),undefined);
+    save(2000,[{type:"xp",gain:11,contact:true,at:1800},{type:"confirmed",kind:"open",at:1900}],true);
+    const first=counts();
+    assert.equal(first.length,1);
+    assert.deepEqual(JSON.parse(first[0].objectives),{talk:1,open:1});
+    save(3000,[{type:"confirmed",kind:"give",sent:1500,at:2600},
+      {type:"confirmed",kind:"give",sent:2700,at:3000},{type:"unconfirmed",kind:"take",at:3000}]);
+    const expected={talk:1,open:1,give:2};
+    for (const db of [s,reader,s]) {
+      const result=db.summary();
+      assert.deepEqual(result.objectives,expected);
+      assert.equal(result.rewards,1);
+    }
+    assert.deepEqual(counts(),first);
+    save(4000,[{type:"confirmed",kind:"cast",at:3900}],true);
+    assert.equal(counts().length,1);
+    assert.ok(counts()[0].through_seq>first[0].through_seq);
+    assert.deepEqual(JSON.parse(counts()[0].objectives),expected);
+    s.release();
+    s.db.close();
+    s=new Store(root,id);
+    s.claim(login);
+    save(5000,[{type:"confirmed",kind:"read",at:4900}]);
+    assert.deepEqual(reader.summary().objectives,{...expected,read:1});
+    assert.equal(s.summary().rewards,1);
+  } finally {
+    reader?.db.close();
+    s?.release();
+    s?.db.close();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test("a rolled back player save retries the checkpoint and its receipt totals together",()=>{
+  const root=mkdtempSync(join(tmpdir(),"player-receipt-retry-"));
+  const {id,digest}=playerProfile(world,login);
+  let s;
+  try {
+    createCampaign(root,id,{profile:digest,variant:"player"});
+    s=new Store(root,id);
+    s.claim(login);
+    const memory=freshMemory(1);
+    memory.elapsed=1000;
+    s.save({memory,events:[{type:"confirmed",kind:"talk"}]});
+    memory.elapsed=121000;
+    const sample={memory,events:[{type:"confirmed",kind:"unlock"}]};
+    s.db.exec("CREATE TRIGGER abort_counts BEFORE INSERT ON player_receipts BEGIN SELECT RAISE(ABORT, 'simulated failure'); END");
+    assert.throws(()=>s.save(sample),/simulated failure/);
+    assert.equal(s.summary().seconds,1);
+    assert.deepEqual(s.summary().objectives,{talk:1});
+    s.db.exec("DROP TRIGGER abort_counts");
+    s.save(sample);
+    assert.equal(s.db.prepare("SELECT count(*) n FROM checkpoints").get().n,2);
+    assert.deepEqual(JSON.parse(s.db.prepare("SELECT objectives FROM player_receipts").get().objectives),{talk:1,unlock:1});
+    assert.equal(s.summary().seconds,121);
+  } finally {
+    s?.release();
+    s?.db.close();
+    rmSync(root,{recursive:true,force:true});
+  }
+});

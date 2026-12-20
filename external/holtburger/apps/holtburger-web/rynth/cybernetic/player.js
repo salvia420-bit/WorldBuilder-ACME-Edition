@@ -333,7 +333,7 @@ export function drivePlayer(c) {
     const focus=attacker || unknown.find(p=>p.guid===combat.locked);
     if (focus) request(focus.guid,idKey(focus),6000);
     for (const p of live) if (p.kind==="portal" && p.distance<45 && needsQuest(m.places[objectKey(p)]?.outcome))
-      social.portalHint(p.guid);
+      social.portalHint(p.guid,objectKey(p));
     for (const row of unknown) request(row.guid,idKey(row));
     for (const [id,p] of seen) if (c.now-p.at>8000) seen.delete(id);
     for (const [id,at] of requested) if (c.now-at>=60000) requested.delete(id);
@@ -426,9 +426,11 @@ export function drivePlayer(c) {
     }
     return options;
   }
-  // A confirmed request or a collection in progress still gets service
-  // while ordinary enquiries give way to looking for productive ground.
-  const committed=g=>g.kind==="talk" ? g.reason==="report" || g.retained :
+  // A confirmed request, collection or a specific safe lead still gets
+  // service while ordinary enquiries give way to looking for productive ground.
+  const safeEnquiry=g=>!escape && !rest && !combat.locked && !combat.underAttack() &&
+    hp()>=.9 && stam()>=.7 && !live.some(p=>p.kind==="creature" && (p.distance<24 || distance(p,g)<18));
+  const committed=g=>g.kind==="talk" ? g.reason==="report" || g.retained || g.accessLead && safeEnquiry(g) :
     !["read","open"].includes(g.kind);
   const interested=()=>social.interested(model.exploreField()?committed:null);
   const busyLoot=()=>loot?.enabled && !combat.underAttack() && (c.now<checkLootUntil ||
@@ -855,6 +857,7 @@ export function drivePlayer(c) {
     const options=[];
     const add=(g,priority)=>{
       const d=distance(pose,g);
+      if (!field && g.accessLead) g={...g,accessLead:false};
       if (field && !g.returnPortal && !g.recheck && !g.untried && (!committed(g) ||
           g.kind==="portal" || g.kind==="shop" && (d>3 || !suppliesLow()))) return;
       if (blocked(g.key) || !Number.isFinite(d) || (!escape && m.danger[tile(g)]>c.now)) return;
@@ -1046,6 +1049,7 @@ export function drivePlayer(c) {
     if (g.bearing!=null && !escape) m.bearing=g.bearing;
     c.goal={...g,start:c.now,xp:m.lastXp};
     if (g.untried) m.cooldown.untriedPortal=c.now+1800000;
+    if (g.accessLead) m.cooldown.accessLead=c.now+600000;
     if (!escape) model.selected(c.goal);
     if (indoor) c.goal.enteredRooms=new Set([pose.objCellId]);
     emit("decision",{...g,source:origin(g),retreat:!!escape,...(field && {field:true}),
@@ -1134,6 +1138,7 @@ export function drivePlayer(c) {
       return c.finish("success");
     }
     if (g.interaction) {
+      if (g.accessLead && !g.issued && (!safeEnquiry(g) || !social.currentLead(g))) return c.finish("contact");
       if (social.act(g,pose,issue)!==false) return;
     } else if (g.guid && !target) return c.finish("lost");
     if (g.kind==="hunt" && (target.avoid || target.level>1.2*m.level || throughGroup(target) && combat.locked!==target.guid ||
