@@ -698,7 +698,7 @@ for (const outcome of ["arrival","timeout","changed","stopped-short"]) test("por
   host.UseObject=guid=>{assert.equal(guid,1); clicks++; return true;};
   router.follow=route=>Object.assign(router,{route,leg:0,state:"WALK"});
   router.cancel=()=>{router.state="IDLE";};
-  const key="portal:fixture";
+  const key="portal:42:"+tile(host.TryGetObjectPosition(1));
   c.goal={...host.TryGetObjectPosition(1),guid:1,wcid:42,kind:"portal",start:0,key};
   const step=now=>{tick(now); kernel.aux.slots[0].tick();};
   step(0);
@@ -2463,8 +2463,13 @@ test("return to a known portal after respawn survives XP and restart, once per l
   assert.equal(f.c.goal?.guid,19);
   assert.ok(f.c.bot.router.route.at(-1).portal);
   assert.equal(m.portals[oldEntrance].at,12000);
+  f.h.snap.pose.x+=2;
+  portal.distance=2;
+  f.step(800500);
+  assert.equal(f.c.goal?.contactAt,800500);
   f.c.arrived(0x32120121);
   assert.equal(m.portals[oldEntrance].life,2);
+  portal.distance=4;
   const resumed=scene({83:portal},[],structuredClone(m));
   resumed.step(1000000);
   assert.notEqual(resumed.c.goal?.kind,"portal");
@@ -2579,9 +2584,13 @@ test("respawn in a fully explored interior can lead back through a live portal",
   assert.equal(f.c.goal?.guid,501);
   assert.ok(f.c.bot.router.route.at(-1).portal);
   assert.equal(m.portals[key].life,0);
+  Object.assign(f.h.snap.pose,{...m.portals[key].from,x:19});
+  f.c.bot.router.leg=f.c.bot.router.route.length-1;
+  f.step(47000);
+  assert.equal(f.c.goal?.contactAt,47000);
   f.c.arrived(landing);
   f.h.snap.pose.objCellId=landing;
-  f.step(47000);
+  f.step(47500);
   assert.equal(m.portals[key].life,1);
   assert.notEqual(f.c.goal?.key,key);
   assert.deepEqual(f.calls,[]);
@@ -4487,8 +4496,13 @@ function interior(mode="normal") {
 
 test("interior visit needs an actual nearby crossing and a matching landing before a payment counts",()=>{
   for (const mode of ["normal","distant","stale"]) {
-    const {events,c,pose,now}=interior(mode);
+    const {events,c,pose,now,memory:m,key}=interior(mode);
     assert.equal(events.filter(e=>e.type==="interior-start").length,mode==="normal"?1:0);
+    if (mode!=="normal") {
+      assert.equal(m.portals[key],undefined,mode);
+      assert.equal(m.places[key],undefined,mode);
+      assert.ok(!events.some(e=>e.type==="outcome" && e.outcome==="success" && e.key===key));
+    }
     c.now=now+60000;
     c.award({pose,wcid:441,creatureLevel:23,gain:930});
     c.award({pose:{...pose,objCellId:0x47020001},wcid:441,creatureLevel:23,gain:3000});
@@ -4559,7 +4573,7 @@ test("interior visit measures approach and recovery, excludes lucky single wins 
 test("interior visit only repeats through a freshly seen safe appraised entrance in the same life",()=>{
   const {memory:original,street,key,gate,now}=returnedField();
   for (const mode of ["repeat","unseen","wrong","moved","missing","restricted","threat","death","supply",
-      "stale","level","cooldown","warning","other entrance","stopped"]) {
+      "stale","level","cooldown","warning","other entrance","stopped","since resolved","new refusal"]) {
     const m=structuredClone(original),distance=mode==="moved"?19:15;
     const rows=mode==="unseen"?{}:{82:{...gate,distance,wcid:mode==="wrong"?923:gate.wcid}};
     if (mode==="threat") rows[24]={flags:20,wcid:900,distance:10,level:13};
@@ -4571,13 +4585,16 @@ test("interior visit only repeats through a freshly seen safe appraised entrance
     if (mode==="level") f.c.stats.level=m.level=39;
     if (mode==="cooldown") m.cooldown.untriedPortal=time+5000;
     if (mode==="warning") m.danger[m.portals[key].cell]=time+5000;
+    if (mode==="since resolved") m.places[key].failures++;
+    if (mode==="new refusal") Object.assign(m.places[key],{failures:1,streak:1,outcome:"quest-required"});
     if (mode==="other entrance") m.discovery.outing={start:time-10,radius:480,home:street,
       toward:{...street,x:street.x+180},entrance:"portal:993:12,52",lowCost:true,outbound:120000,peak:0};
     const ints=mode==="restricted"?{MaxLevel:8}:{};
     if (mode!=="missing") f.h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints}});
     f.step(time);
-    assert.equal(f.c.goal?.kind==="portal",mode==="repeat" || mode==="stopped",mode);
-    if (mode==="repeat" || mode==="stopped") {
+    const repeat=["repeat","stopped","since resolved"].includes(mode);
+    assert.equal(f.c.goal?.kind==="portal",repeat,mode);
+    if (repeat) {
       assert.ok(f.c.goal.repeatVisit);
       assert.equal(f.c.goal.guid,82);
       assert.equal(f.c.goal.key,key);
@@ -4662,13 +4679,20 @@ test("interior visit loses active credit across a restart or an unrelated arriva
 });
 
 test("interior visit requires a matching portal use if last contact is missing",()=>{
-  for (const mode of ["used","interrupted","stale","other","no landing","different landing"]) {
+  for (const mode of ["used","interrupted","stale","other","refused","old","no landing","different landing"]) {
     const {now,c,step,memory:m,landing,pose,key,tick,rows}=observedEntrance();
     step(now);
     c.now=now+9000;
-    m.pending={kind:"portal",guid:mode==="other"?12:11,key,arrived:true,
-      sent:mode==="stale"?now-3000:now+2000,interrupted:mode==="interrupted"};
+    m.pending={kind:"portal",guid:mode==="other"?12:11,key,refused:mode==="refused",
+      sent:mode==="stale"?now-3000:mode==="old"?now-1:now+2000,interrupted:mode==="interrupted"};
     c.arrived(mode==="no landing"?0:landing);
+    const accepted=mode==="used" || mode==="different landing";
+    assert.equal(m.pending.arrived,accepted,mode);
+    assert.equal(!!m.portals[key],accepted,mode);
+    if (!accepted) {
+      assert.equal(m.pending.interrupted,true,mode);
+      assert.equal(m.places[key],undefined,mode);
+    }
     delete rows[11];
     pose.objCellId=mode==="different landing"?0x53110111:landing;
     tick(now+15000);
@@ -4680,7 +4704,36 @@ test("interior visit requires a matching portal use if last contact is missing",
     c.arrived(0x32120001);
     pose.objCellId=0x32120001;
     tick(now+26000);
-    assert.equal(m.portals[key].visit?.paid || 0,mode==="used"?1:0,mode);
+    assert.equal(m.portals[key]?.visit?.paid || 0,mode==="used"?1:0,mode);
+  }
+});
+
+test("later conflicting evidence voids recent portal contact without overwriting a known route",()=>{
+  for (const mode of ["refusal","other use","interrupted use","stepped away","new object"]) {
+    const {step,now,c,gate,pose,key,memory:m,landing}=observedEntrance();
+    step(now);
+    pose.x+=13;
+    gate.distance=2;
+    step(now+2400);
+    assert.equal(c.goal.contactAt,now+2400);
+    if (mode==="stepped away") {
+      gate.distance=7;
+      pose.x-=5;
+      step(now+2900);
+    } else if (mode==="new object") {
+      gate.wcid++;
+      step(now+2900);
+      assert.equal(c.goal,undefined);
+    } else {
+      m.pending={kind:"portal",key,guid:mode==="other use"?23:11,sent:now+2450,
+        interrupted:mode==="interrupted use",refused:mode==="refusal"};
+    }
+    const prior={cell:0x72010003,at:23000,life:0};
+    m.portals[key]={...prior};
+    c.now=now+3200;
+    c.arrived(landing);
+    c.award({pose:{...pose,objCellId:landing},wcid:42,gain:350});
+    assert.deepEqual(m.portals[key],prior,mode);
   }
 });
 

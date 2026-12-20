@@ -141,7 +141,6 @@ export function installController(bot, options) {
     }
     if (e.kind===K.TELEPORT_ARRIVED) {
       landing=e.u32; suspend("landing");
-      if (m.pending?.kind==="portal") m.pending.arrived=true;
       if (m.pending?.kind==="recall") m.pending.destination=landing;
       emit("arrival",{cell:landing,goal:c.goal?.key});
       c.arrived(landing);

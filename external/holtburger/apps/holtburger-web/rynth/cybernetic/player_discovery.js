@@ -554,9 +554,12 @@ export function discovery(c) {
   // needs the current object, its own successful appraisal and the usual
   // travel checks. Neither a label nor an unknown destination says that
   // the trip would be profitable.
+  function eligibleOpening(key,p) {
+    return m.portals[key] ? c.voyages?.profitable(key,p) : !m.places[key]?.failures;
+  }
   function opening(p,key,request) {
     if (context()!=="outside" || !p.wcid || isEnvCellId(p.objCellId) || !(p.distance<=72) ||
-        m.portals[key] && !c.voyages?.profitable(key,p) || m.places[key]?.failures ||
+        !eligibleOpening(key,p) ||
         m.cooldown[key]>c.now || m.danger[tile(p)]>c.now) return false;
     const a=host.TryGetObjectAppraisal?.(p.guid);
     if (!a?.identifySuccess || a.guid!==p.guid) {
@@ -582,8 +585,7 @@ export function discovery(c) {
     if (m.cooldown.untriedPortal>c.now || m.cooldown.portal>c.now) return;
     let best;
     for (const [key,p] of Object.entries(db.openings || {})) {
-      if (p.at>c.now || c.now-p.at>3600000 || m.portals[key] && !c.voyages?.profitable(key,p) ||
-          m.places[key]?.failures ||
+      if (p.at>c.now || c.now-p.at>3600000 || !eligibleOpening(key,p) ||
           m.cooldown[key]>c.now || m.danger[tile(p)]>c.now || p.min>m.level || p.max>0 && p.max<m.level) continue;
       const d=distance(p,ground);
       if (d>50 && d<=radius-12 && (!best || d<best.distance)) best={key,toward:pos(p),distance:d};

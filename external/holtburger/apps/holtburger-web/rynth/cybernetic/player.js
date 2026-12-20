@@ -142,9 +142,10 @@ export function drivePlayer(c) {
     const g=c.goal;
     if (!g) return;
     const duration=c.now-g.start;
-    const interrupted=outcome==="contact" && !m.pending && (g.interaction || g.contact || g.returnPortal || g.kind==="portal");
-    // A fight on the way says nothing about the destination. Keep the
-    // previous result, give defence a head start, and reassess from sight.
+    const interrupted=outcome==="interrupted" && g.kind==="portal" ||
+      outcome==="contact" && !m.pending && (g.interaction || g.contact || g.returnPortal || g.kind==="portal");
+    // A fight or unrelated teleport on the way says nothing about the
+    // destination. Preserve the previous result and reassess from sight.
     if (!interrupted) {
       model.outcome(g,outcome);
       record(m,g.key,outcome,duration,m.lastXp-g.xp);
@@ -224,12 +225,16 @@ export function drivePlayer(c) {
       if (m.pending?.travel) m.pending.interrupted=true;
       practice.abort("arrival");
     }
-    visits.arrived(c.goal,cell);
-    practice.travel.arrived(c.goal?.kind==="portal"?c.goal.key:undefined);
+    const crossed=visits.arrived(c.goal,cell);
+    if (m.pending?.kind==="portal") {
+      m.pending.arrived=crossed;
+      if (!crossed) m.pending.interrupted=true;
+    }
+    practice.travel.arrived(crossed?c.goal.key:undefined);
     study.reset();
     endPreparation("arrival");
     streak=undefined;
-    if (c.goal?.kind==="portal") {
+    if (crossed) {
       m.portals[c.goal.key]={from:coord(c.goal),cell,at:c.now,life:m.metrics.deaths};
       // A confirmed hop resolves the long timeout for an explicit use.
       if (m.pending?.kind==="portal" && m.pending.key===c.goal.key) m.cooldown.portal=c.now+10000;
@@ -317,6 +322,12 @@ export function drivePlayer(c) {
       live.push(row);
     }
     live.sort((a,b)=>a.distance-b.distance);
+    // An observation that the player left the entrance overrides the
+    // short grace period for a delayed touch-triggered arrival.
+    const leg=c.goal;
+    if (leg?.kind==="portal" && leg.contactAt!=null &&
+        !live.some(p=>p.guid===leg.guid && p.distance<=2.3 && objectKey(p)===leg.key))
+      delete leg.contactAt;
     // Test the crowd where a walk would take us. A cluster may be
     // visible from a clear starting point and disappear on the next survey.
     groups=[];
@@ -1267,14 +1278,14 @@ export function drivePlayer(c) {
         g.streetStep && (m.danger[tile(g.streetStep)]>c.now || exposed(pose,g.streetStep,live)) ||
         g.moving && !g.streetStep && combat.underAttack())) return c.finish("unsafe");
     if (g.kind==="portal") {
-      if (target?.kind!=="portal") return c.finish("lost");
+      if (target?.kind!=="portal" || objectKey(target)!==g.key || target.wcid!==g.wcid) return c.finish("lost");
       if ((g.untried || g.repeatVisit) && !tryEntrance(target,g.key,true)) return c.finish("unsafe");
       if (combat.underAttack() || hp()<=.95 || stam()<=.8) return c.finish("unsafe");
       // Give the router's contact leg a chance to trigger travel. A nearby
       // point or a successful click alone cannot establish an arrival.
       if (g.moving && target.distance<=2.3 && (router.route?.[router.leg]?.portal || router.failedLegPortal)) {
         if (h.CanUseObject?.(target.guid)===false) return c.finish("blocked");
-        if (objectKey(target)===g.key) g.contactAt=c.now;
+        g.contactAt=c.now;
         g.nearSince ??= c.now;
         // Point navigation stops about a metre short. For the final few
         // steps in this cell use the client's normal object approach once.

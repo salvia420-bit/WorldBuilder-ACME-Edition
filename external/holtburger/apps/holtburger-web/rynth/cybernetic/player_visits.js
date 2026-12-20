@@ -56,6 +56,18 @@ export function portalVisits(c) {
     c.emit("interior-result",result);
   }
   function arrived(g,cell) {
+    // A teleport during a walk does not establish what caused it. Require
+    // the same evidence for the route, the spell link and the visit. An
+    // outstanding use takes precedence over an earlier close approach.
+    const p=m.pending;
+    const crossed=!!(cell && g?.kind==="portal" && g.guid && g.wcid && g.key &&
+      (p ? p.kind==="portal" && p.guid===g.guid && p.key===g.key && !p.interrupted && !p.refused &&
+        p.sent>=g.start && c.now>=p.sent && c.now-p.sent<=10000 :
+        g.contactAt>=g.start && c.now>=g.contactAt && c.now-g.contactAt<=2500));
+    landed(crossed ? g : undefined,cell);
+    return crossed;
+  }
+  function landed(g,cell) {
     const prior=baseline();
     outside();
     if (trip) {
@@ -63,13 +75,7 @@ export function portalVisits(c) {
       trip.exit={at:c.now,cell};
       return;
     }
-    // The goal alone is not proof. Require contact with the exact live
-    // object on the last portal leg or a matching outstanding explicit use.
-    const p=m.pending;
-    const used=p?.kind==="portal" && p.guid===g?.guid && p.key===g?.key && !p.interrupted &&
-      c.now>=p.sent && c.now-p.sent<=10000;
-    if (!g?.wcid || g.kind!=="portal" || !outdoors(g) || !isEnvCellId(cell) ||
-        !used && !(c.now>=g.contactAt && c.now-g.contactAt<=2500)) return;
+    if (!outdoors(g) || !isEnvCellId(cell)) return;
     const t=m.discovery?.outing;
     const start=t?.entrance===g.key ? t.start : g.start;
     if (!(start>=0 && start<=c.now)) return;
@@ -104,7 +110,10 @@ export function portalVisits(c) {
   // Returning is optional. Charge the whole approach, hunt, exit and
   // recovery. A few cheap victories on a losing trip cannot justify it.
   function profitable(key,p) {
-    const record=m.portals[key], v=record?.visit;
+    const record=m.portals[key], v=record?.visit, attempt=m.places[key];
+    // Failures are lifetime counts. A later successful crossing can
+    // resolve a refusal, while a new refusal cancels an old opportunity.
+    if (attempt?.failures && (attempt.streak!==0 || attempt.outcome!=="success")) return false;
     if (v?.reason!=="returned" || v.risk || !(v.paid>=3 && v.inside>0 && v.duration>=v.inside) ||
         !outdoors(record.from) || !isEnvCellId(record.cell) || !(v.level>0 && m.level>0) ||
         c.now<v.at || c.now-v.at>7200000 || record.life!==m.metrics.deaths ||
