@@ -984,3 +984,37 @@ test("real fizzles back off consecutively and a later success clears the streak"
   assert.equal(f.m.magic.spells[f.spell.id].fizzles,3);
   assert.equal(f.m.magic.tools[41].failures,3);
 });
+
+test("only repeated silent losses in the same combat mode can delay an optional pull",()=>{
+  for (const mode of ["silent","fresh","short","changed","expired","variable","win","hurt","evade","landed","miss","obstacle","danger"]) {
+    const f=arena();
+    for (let i=0;i<(mode==="short"?2:3);i++) {
+      const row={guid:3,wcid:67,at:f.c.now};
+      f.study.begin(); f.study.see(row,"actor"); f.study.track(row);
+      if (i===0) {
+        if (mode==="landed") f.study.event(action({type:"damageDealt",defenderName:"Actor",damage:2}));
+        if (mode==="evade") f.study.event(action({type:"evadedAttacker",attackerName:"Actor"}));
+        if (mode==="miss") f.study.event(line("Actor misses you."));
+        if (mode==="obstacle") f.study.event(line("Your missile hits the wall."));
+        if (mode==="hurt") f.study.event({kind:K.VITAL_HEALTH,u32:38,u32b:80,f32:40});
+      }
+      if (mode==="win" && i===0) f.pay(row);
+      else {
+        f.c.now+=2400;
+        if (mode==="danger" && i===0) f.study.finish("retreats");
+        else f.study.track(null);
+      }
+    }
+    if (mode==="changed") f.combat.mode=4;
+    if (mode==="expired") f.c.now+=30000;
+    if (mode==="variable") f.c.memory.types={67:{variable:true}};
+    const next={wcid:67,level:mode==="fresh"?10:undefined};
+    assert.equal(f.study.silentAttempts(next),mode==="silent",mode);
+    assert.equal(f.study.silentAttempts({wcid:657}),false);
+    if (mode==="silent") {
+      assert.equal(encounters(f.c).silentAttempts(next),true);
+      f.c.now+=30000;
+      assert.equal(f.study.silentAttempts(next),false);
+    }
+  }
+});

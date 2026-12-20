@@ -3850,3 +3850,136 @@ test("a harmless timeout after repeated paid wins parks the opponent and site wi
     assert.equal(f.combat.allowTarget(11,8),true);
   }
 });
+
+test("player reconnect can restore a committed observer and still agree exactly with full replay",()=>{
+  const root=mkdtempSync(join(tmpdir(),"player-observer-"));
+  const {id,digest}=playerProfile(world,login);
+  let s;
+  try {
+    createCampaign(root,id,{profile:digest,variant:"player"});
+    const open=()=>{
+      if (s) {s.release();s.db.close();}
+      s=new Store(root,id);
+      s.claim(login);
+    };
+    open();
+    const memory=freshMemory(3);
+    const revision="test-observer-1";
+    const run=events=>{
+      const teach=observer(memory.experience,()=>{},memory.metrics.lastXpMs);
+      for (const e of events) {
+        teach(e.type,e);
+        if (e.type==="xp") memory.metrics.lastXpMs=e.at;
+        memory.elapsed=e.at;
+      }
+      s.save({memory,events,emitted:events.length,action:"test"});
+    };
+    const session=at=>({type:"session",variant:"player",at});
+    const choose=at=>({type:"decision",key:"walk",kind:"scout",source:"geometry",objCellId:0x12120001,distance:28,at});
+    const contact=at=>({type:"outcome",key:"walk",outcome:"contact",at});
+    const lock=at=>({type:"field-lock",wcid:11,at});
+    const xp=at=>({type:"xp",gain:90,at});
+    const win=at=>({type:"combat-yield",wcid:11,gain:90,at});
+    memory.experience=s.playerExperience(revision);
+    run([session(100),choose(300),contact(500),lock(500),xp(1400),win(1400),
+      choose(1800),contact(1900),lock(1900)]);
+    s.log("end",{at:2000});
+    assert.equal(memory.experience.count,1);
+    const mark=JSON.parse(s.row().sample).observer;
+    assert.equal(mark.seq,s.db.prepare("SELECT max(seq) seq FROM events WHERE type='sample'").get().seq);
+    assert.equal(s.db.prepare("SELECT count(*) n FROM events WHERE data->'observer' IS NOT NULL").get().n,0);
+    open();
+    const stored=s.playerExperience(revision);
+    assert.equal(stored,s.memory.experience);
+    assert.deepEqual(stored,evaluate(s.db).model);
+    // A session censors an interrupted pull. It does not reset the XP clock.
+    memory.experience=stored;
+    run([session(2000),xp(2300),win(2300),choose(2800),xp(3000),choose(3100),{type:"death",at:4100}]);
+    open();
+    assert.equal(s.memory.experience.count,3);
+    assert.deepEqual(s.playerExperience(revision),evaluate(s.db).model);
+    assert.equal(s.playerExperience(revision),s.memory.experience);
+    assert.notEqual(s.playerExperience("revision-2"),s.memory.experience);
+    assert.deepEqual(s.playerExperience("revision-2"),evaluate(s.db).model);
+  } finally {
+    s?.release();
+    s?.db.close();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test("legacy, altered, incomplete and out-of-date player observers fall back to journal replay",()=>{
+  const root=mkdtempSync(join(tmpdir(),"player-fallback-"));
+  const {id,digest}=playerProfile(world,login);
+  let s;
+  try {
+    createCampaign(root,id,{profile:digest,variant:"player"});
+    s=new Store(root,id);
+    s.claim(login);
+    const memory=freshMemory(3);
+    memory.experience=newExperience();
+    let at=1000;
+    const save=(emitted=1)=>{
+      memory.elapsed=++at;
+      s.save({memory,emitted,events:[{type:"session",variant:"player",at}]});
+    };
+    const fallback=()=>{
+      const result=s.playerExperience("rev-1");
+      assert.notEqual(result,memory.experience);
+      assert.deepEqual(result,evaluate(s.db).model);
+    };
+    save(); // previous format
+    fallback();
+    save();
+    assert.equal(s.playerExperience("rev-1"),memory.experience);
+    memory.experience.count++;
+    fallback();
+    memory.experience.count--;
+    memory.elapsed+=1000;
+    fallback();
+    save(3); // two events missing from the transfer
+    assert.equal(JSON.parse(s.row().sample).observer,undefined);
+    save(4);
+    assert.equal(JSON.parse(s.row().sample).observer,undefined);
+    fallback();
+    save();
+    s.log("decision",{key:"walk",kind:"scout",source:"geometry",objCellId:0x12120001,distance:28,at:++at});
+    s.log("xp",{gain:400,at:++at});
+    fallback();
+    assert.equal(s.playerExperience("rev-1").count,1);
+  } finally {
+    s?.release();
+    s?.db.close();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test("a dropped player event stays detectable across subsequent reads of the bounded queue",()=>{
+  const {c}=gateFixture();
+  const initial=c.sample();
+  assert.equal(initial.emitted,initial.events.length);
+  for (let i=0;i<=1000;i++) c.emit("survey",{i});
+  const sample=c.sample();
+  assert.equal(sample.events.length,1000);
+  assert.equal(sample.emitted-initial.emitted,1001);
+  assert.equal(c.sample().emitted,sample.emitted);
+});
+
+test("repeated silent losses can defer selection but never drop a lock or stand down under attack",()=>{
+  for (const mode of ["optional","engaged","close","pressure","other","updated","later"]) {
+    const row={wcid:316,flags:20,level:mode==="updated"?16:0,name:"1",itemType:16,distance:mode==="close"?4:9};
+    const f=scene({1:row});
+    f.combat.mode=2;
+    f.memory.types={316:{level:16}};
+    for (let i=0;i<3;i++) {
+      f.c.encounters.track({guid:24,wcid:mode==="other"?415:316});
+      f.c.now+=2300;
+      f.c.encounters.track(null);
+    }
+    if (mode==="engaged") f.combat.locked=1;
+    if (mode==="pressure") f.combat.attacker=1;
+    f.tick(mode==="later"?39000:8000);
+    assert.equal(f.combat.allowTarget(1,row.distance),mode!=="optional",mode);
+    assert.equal(f.memory.cooldown["risk:316"],undefined);
+  }
+});

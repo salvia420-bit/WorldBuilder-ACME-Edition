@@ -61,10 +61,12 @@ export function installController(bot, options) {
   const {host:h,kernel,combat}=bot;
   const m=options.memory || freshMemory(options.seed);
   const events=[];
+  let emitted=0;
   let stats, hold="login", last, next=0, disposed=false, kills=0, loot=0, teach, landing, errors=0;
   const emit=(type,data={})=>{
     const e={...data,type,at:m.elapsed};
     events.push(e);
+    emitted++;
     if (events.length>1000) events.shift();
     if (type!=="feedback") teach?.(type,e);
   };
@@ -77,7 +79,7 @@ export function installController(bot, options) {
       const v=stats?.vitals || {},state=stage(m);
       const refresh=state==="diagnose" && !m.pending && m.elapsed-(m.lastRefresh || 0)>=900000;
       if (refresh) m.lastRefresh=m.elapsed;
-      return {memory:m,events:events.splice(0),state,action:kernel.action,hold,refresh,
+      return {memory:m,events:events.splice(0),emitted,state,action:kernel.action,hold,refresh,
         held:!!kernel.operatorHeld,goal:c.goal?.key,pose:h.snap?.pose,
         hp:v[1]?.current,maxHp:v[1]?.max,stamina:v[3]?.current,maxStamina:v[3]?.max,
         mana:v[5]?.current,maxMana:v[5]?.max,unspent:stats?.unspentXp,

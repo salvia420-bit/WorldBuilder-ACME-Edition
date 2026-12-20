@@ -40,6 +40,13 @@ const viewport = values.wire ? { width: 736, height: 414 } :
   values.inset ? { width: 640, height: 360 } : { width: 1280, height: 720 };
 class ElevatedAccount extends Error {}
 
+function observerRevision() {
+  const hash=createHash("sha256");
+  for (const file of ["learning.js","evaluate.mjs","player_controller.js"])
+    hash.update(file).update(readFileSync(new URL(file,import.meta.url)));
+  return hash.digest("hex");
+}
+
 function policyDigest() {
   const base = fileURLToPath(new URL(".", import.meta.url));
   const hash = createHash("sha256");
@@ -236,9 +243,11 @@ async function run(store, player) {
         if (!first) store.log("character-pin",{identity});
         if (done()) break;
         phase="install";
+        const experience=store.playerExperience(observerRevision());
+        const restored=experience===store.memory?.experience;
         await supervisor.installBot(page, { controller:"cybernetic", vt:false, vitals:false, buffs:[],
           campaign:{ ...store.config, memory:store.memory ?? undefined, learning:"active", learningStart,
-            experience:evaluate(store.db).model } });
+            experience } });
         phase="ready";
         // installBot returns before the first 10 Hz snapshot. Health checks
         // are meaningful only after the host has observed the player.
@@ -250,7 +259,8 @@ async function run(store, player) {
         });
         // Long trials can reload after a source change. Record the
         // controller at each successful installation, including retries.
-        store.log("controller-build", { at: store.memory?.elapsed || 0, policy: policyDigest(), manifest:player.manifest });
+        store.log("controller-build", { at: store.memory?.elapsed || 0, policy: policyDigest(),
+          observer:restored?"saved":"replay", manifest:player.manifest });
         phase="play";
         let lastLog = 0, lastHealth = 0, nextCapture = 0;
         let played = -1, advanced = Date.now();

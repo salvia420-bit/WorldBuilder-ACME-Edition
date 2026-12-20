@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { evaluate, observationsCurrent } from "./evaluate.mjs";
 import { findings } from "./findings.mjs";
 import { progressHistory } from "./evidence.mjs";
 import { replayTrail } from "./trail.js";
@@ -245,6 +246,14 @@ function interactionCounts(db,checkpoint=false) {
   return {objectives,rewards};
 }
 
+// The live observer already maintains the same counters as replay. Its
+// pending action is censored by the next session. Bind only the completed
+// model and clock to the code that produced them and the committed sample.
+function experienceStamp(memory,revision,seq) {
+  return createHash("sha256").update(JSON.stringify([revision,seq,memory.elapsed,
+    memory.metrics.lastXpMs,memory.experience])).digest("hex");
+}
+
 export class Store {
   constructor(root, id, checkpointMinutes = 1) {
     this.checkpointMs = checkpointInterval(checkpointMinutes) * 60000;
@@ -259,6 +268,16 @@ export class Store {
     this.memory = JSON.parse(row.memory);
   }
   row() { return this.db.prepare("SELECT * FROM campaign").get(); }
+  playerExperience(revision) {
+    if (this.config.variant!=="player" || !revision) throw Error("Expected a player observer revision");
+    this.observerRevision=revision;
+    this.observedEvents=0;
+    const mark=this.memory?.experience && this.db.prepare("SELECT sample->'observer' AS mark FROM campaign").get().mark;
+    const saved=mark && JSON.parse(mark);
+    if (saved && saved.stamp===experienceStamp(this.memory,revision,saved.seq) &&
+        observationsCurrent(this.db,saved.seq)) return this.memory.experience;
+    return evaluate(this.db).model;
+  }
   get paused() { return !!this.pauseQuery.get().paused; }
   claim(provided) {
     const login = provided ?? JSON.parse(readFileSync(join(this.dir, "login.json")));
@@ -418,7 +437,7 @@ export class Store {
   log(type, data) {
     appendFileSync(join(this.dir, "events.jsonl"), this.insert(type, data));
   }
-  save({ memory, events, ...sample }, final = false) {
+  save({ memory, events, emitted, ...sample }, final = false) {
     const changed = events.length || sample.action !== this.action;
     const checkpoint = final || this.at == null || memory.elapsed - this.at >= this.checkpointMs;
     this.memory = memory;
@@ -427,12 +446,21 @@ export class Store {
     const lines = [];
     this.db.exec("BEGIN");
     try {
-      this.db.prepare("UPDATE campaign SET memory=?,sample=?").run(json, JSON.stringify(sample));
       if (checkpoint) {
         this.db.prepare("INSERT INTO checkpoints(time,memory) VALUES(?,?)").run(Date.now(), json);
       }
       for (const { type, ...data } of events) lines.push(this.insert(type, data));
       lines.push(this.insert("sample", { ...sample, at: memory.elapsed, xp: memory.lastXp, level: memory.level }));
+      // A queue overflow or a lost transfer permanently disqualifies
+      // this session. Only replay on the next installation can reset it.
+      if (this.observerRevision && emitted!==this.observedEvents+events.length)
+        this.observerRevision=undefined;
+      // Store the marker only on the current row, never per journal event.
+      if (this.observerRevision && memory.experience) {
+        const {seq}=this.db.prepare("SELECT last_insert_rowid() AS seq").get();
+        sample.observer={seq,stamp:experienceStamp(memory,this.observerRevision,seq)};
+      }
+      this.db.prepare("UPDATE campaign SET memory=?,sample=?").run(json, JSON.stringify(sample));
       if (checkpoint && this.config.variant==="player") interactionCounts(this.db,true);
       this.db.exec("COMMIT");
     } catch (e) {
@@ -440,6 +468,7 @@ export class Store {
       throw e;
     }
     this.saved = memory.elapsed;
+    this.observedEvents=emitted;
     this.action = sample.action;
     if (checkpoint) this.at = memory.elapsed;
     appendFileSync(join(this.dir, "events.jsonl"), lines.join(""));

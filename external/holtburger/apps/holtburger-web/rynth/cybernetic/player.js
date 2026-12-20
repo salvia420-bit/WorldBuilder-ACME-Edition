@@ -447,7 +447,8 @@ export function drivePlayer(c) {
   const busyLoot=()=>loot?.enabled && !combat.underAttack() && (c.now<checkLootUntil ||
     loot.state!=="SCAN" || c.now<settleLootUntil && loot.corpseWorkPending?.());
   const passBy=p=>!combat.locked && !combat.underAttack() && !escape && hp()>=.85 && stam()>=.55 &&
-    c.goal?.guid!==p.guid && model.offCourse(p,levelOf(p)) && !social.seeking(p.wcid) && !social.wantsHunt(p.guid);
+    c.goal?.guid!==p.guid && (model.offCourse(p,levelOf(p)) || p.distance>5 && study.silentAttempts(p)) &&
+    !social.seeking(p.wcid) && !social.wantsHunt(p.guid);
   function allowed(row) {
     if (practice.busy()) return false;
     const probing=fight?.guid===row.guid && fight.probe;

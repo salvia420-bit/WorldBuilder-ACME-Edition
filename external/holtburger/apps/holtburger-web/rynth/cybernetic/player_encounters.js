@@ -305,6 +305,19 @@ export function encounters(c) {
     if (!valid(row,c.now,level,actor.level) || !valid(base,c.now,level)) return 0;
     return advantage(row,base);
   }
+  // Several locks vanishing before any exchange are a reason to pause
+  // optional attempts briefly. No label of danger or immunity follows.
+  function silentAttempts(actor) {
+    const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
+    const row=db.profiles[keyOf(actor.wcid,mode)];
+    if (!valid(row,c.now,c.stats?.level,actor.level) || actor.level && !row.enemy ||
+        m.types?.[actor.wcid]?.variable) return false;
+    const v=row.v, lost=v[index.lost];
+    return lost>=3 && lost===v[index.bouts] && c.now-row.at<Math.min(120000,10000*lost) &&
+      !v[index.health] && !v[index.landed] && !v[index.evaded] && !v[index.resisted] &&
+      !v[index.missed] && !v[index.received] && !v[index.dodged] && !v[index.blockedMagic] &&
+      !v[index.missesAgainst] && !v[index.terrain] && !v[index.fizzles];
+  }
   // Silence alone is weak evidence. A timeout may be local only after
   // several paid wins by this character in this mode without danger.
   function harmlessTimeout(actor) {
@@ -316,5 +329,5 @@ export function encounters(c) {
     const r=metrics(row);
     return r.paid>=3 && !r.deaths && !r.danger && !r.retreats && r.health<=40*r.bouts;
   }
-  return {begin,see,track,kill,award,finish,reset,event,score,harmlessTimeout};
+  return {begin,see,track,kill,award,finish,reset,event,score,harmlessTimeout,silentAttempts};
 }

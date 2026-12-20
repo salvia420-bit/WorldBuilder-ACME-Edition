@@ -1,5 +1,15 @@
 import { assignment, blockMs, newExperience, observer } from "./learning.js";
 
+// This is also the invalidation set for a saved online observer. An
+// ordinary run/end log after a save has no bearing on a field decision.
+const observations="('session','arrival','decision','death','outcome','xp','field-lock','combat-yield','retreat')";
+
+export function observationsCurrent(db,seq) {
+  return Number.isSafeInteger(seq) && seq>0 &&
+    db.prepare("SELECT type FROM events WHERE seq=?").get(seq)?.type==="sample" &&
+    !db.prepare(`SELECT 1 FROM events WHERE seq>? AND type IN ${observations} LIMIT 1`).get(seq);
+}
+
 // Predict before each update. These are outcomes of actions actually
 // taken. There is no logged propensity for unchosen actions, so this
 // cannot estimate the XP rate of a different controller.
@@ -25,8 +35,7 @@ export function evaluate(db, cutoff = Infinity) {
     group.near += x[1];
     group.nearHits += x[1] * reward;
   });
-  for (const { type, data } of db.prepare(`SELECT type,data FROM events WHERE type IN
-    ('session','arrival','decision','death','outcome','xp','field-lock','combat-yield','retreat') ORDER BY seq`).iterate()) {
+  for (const { type, data } of db.prepare(`SELECT type,data FROM events WHERE type IN ${observations} ORDER BY seq`).iterate()) {
     const e = JSON.parse(data);
     if (e.at > cutoff) break;
     collect(type, e);

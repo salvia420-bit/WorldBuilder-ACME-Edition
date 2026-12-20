@@ -18,7 +18,11 @@ For each opponent and player mode, `metrics(row).incoming` separates the attacks
 
 Only an eligible first target or eligible walk can get a preference. Existing threats, safety checks, objectives and current locks have priority. The player keeps no raw combat event log in this accumulator. The separate operator journal and its checkpoints still grow with play. The spellbook view asks for the ordinary client details of entries on the live character only. It reports a small sample for inspection. Labels have no role in choices.
 
+After at least three lost locks of one opponent type in the same combat mode with no observed exchange, optional attempts pause for 30 to 120 seconds. A fresh level observation can resolve a previously estimated opponent. Defense, a current lock and requested targets still have priority.
+
 At an ordinary player checkpoint, the journal also saves one row of confirmed interaction counts and the last confirmation it counted. Status reads add only the newer receipts. Older journals can still be read before their first updated checkpoint. A handover counts toward rewards only if the character sheet showed a gain during the order, including when a checkpoint falls in between.
+
+A reconnect can reuse completed field observations from the current save. It checks the code revision, saved values, clock and journal position. The live event count must also agree with the events received since login. A missing or incompatible record, lost batch or newer field evidence causes a full replay. Starting a new session always drops any unfinished prediction. Explicit evaluation still replays the journal.
 
 ## Exploring available spells
 
