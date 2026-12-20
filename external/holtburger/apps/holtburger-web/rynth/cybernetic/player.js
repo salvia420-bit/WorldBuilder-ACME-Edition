@@ -15,6 +15,7 @@ import { doorWalls } from "./doors.js";
 import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
+import { fieldPressure } from "./player_field.js";
 import { learned, lessonDrop, lessonFromPack, lessonRoom, spellbook } from "./player_book.js";
 import { castingDrop, magicPractice } from "./player_magic.js";
 import { playerLogout } from "./player_logout.js";
@@ -1013,6 +1014,11 @@ export function drivePlayer(c) {
       const continuing=free && itinerary?.radius>300 &&
         !live.some(p=>p.kind==="creature" && p.distance<24);
       const trip=(idle || continuing) && itinerary && !model.promisingGround() ? itinerary : null;
+      // Apply local pressure only to free walks. Preserve explicit leads,
+      // recovery, combat, entrances, settlement checks and the return leg.
+      const local=idle && !rest && !m.pending && (!itinerary || trip && !trip.back && !trip.toward);
+      const pressure=local && fieldPressure(m,pose,c.now,hazards,
+        provisioned && stam()>=.75,model.siteLevel);
       const outside=p=>Math.max(0,distance(p,ground)-55);
       for (let i=0;i<12;i++) {
         const a=(theta+i*Math.PI/6)%(2*Math.PI), d=i%2?36:54;
@@ -1027,7 +1033,7 @@ export function drivePlayer(c) {
         // Search around a recent success without walking back and forth
         // over the exact same point. A dry search loses this bias.
         let search=ground ? Math.max(-36,Math.min(36,outside(pose)-outside(p)))*
-          Math.min(1,(ground.until-c.now)/60000) : 0;
+          Math.min(1,(ground.until-c.now)/60000)*(1-(pressure?.drive || 0)) : 0;
         if (trip && !exposed(pose,p,hazards)) {
           const delta=distance(p,trip.home)-distance(pose,trip.home);
           search=18+(trip.back?-delta:delta)*.8+(!trip.back && !m.visits[tile(p)]?12:0);
@@ -1058,6 +1064,12 @@ export function drivePlayer(c) {
         add({...point(p,"scout"),bearing:a,...(trip && {outing:trip.back?"back":"out"})},
           escape?closest+forward:priorities.frontier+random(m)*5+
           (trip?.back?0:bias)+search+shelter/3-repeat*(trip?.back ? .25 : 1));
+      }
+      if (pressure) for (const g of options) if ((g.kind==="scout" || g.kind==="revisit") &&
+          !g.interaction && !g.returnPortal && !g.contact && !isEnvCellId(g.objCellId)) {
+        g.fieldShift=pressure.shift(g);
+        g.coverageDrive=Math.round(pressure.drive*100);
+        g.score+=g.fieldShift;
       }
     }
     if (!escape) model.plan(options,items);

@@ -855,6 +855,6 @@ export function discovery(c) {
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,
     opening,canTryPortal,promisingGround,settleGround,
-    reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,canExplore,outing,offCourse,caution,loop,stranded,selected,outcome,responses,receipt,
+    reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,canExplore,outing,offCourse,caution,loop,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

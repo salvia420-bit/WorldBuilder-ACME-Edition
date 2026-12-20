@@ -3983,3 +3983,131 @@ test("repeated silent losses can defer selection but never drop a lock or stand 
     assert.equal(f.memory.cooldown["risk:316"],undefined);
   }
 });
+
+import { fieldPressure } from "../rynth/cybernetic/player_field.js";
+
+// A short, cheap run built through the ordinary fight and reward observers.
+// Each victory is on the same side of the current position.
+function paidField(angle=0,level=12,rows={},mode=2) {
+  const f=scene(rows),{c,h,combat,memory:m}=f, study=c.encounters;
+  const pose=h.snap.pose;
+  pose.x=pose.y=96;
+  const at=(along,across=0)=>({...pose,x:96+along*Math.cos(angle)-across*Math.sin(angle),
+    y:96+along*Math.sin(angle)+across*Math.cos(angle)});
+  c.pack=()=>({free:16,kitUses:12});
+  combat.mode=mode;
+  for (let i=0;i<14;i++) {
+    c.now=1000000+i*10000;
+    const actor={guid:8,wcid:318,level,at:c.now};
+    study.begin(); study.see(actor,"actor"); study.track(actor);
+    for (const data of [{type:"evadedAttacker",attackerName:"Actor"},
+        {type:"damageDealt",defenderName:"Actor",damage:7}])
+      study.event({kind:K.COMBAT_EVENT,text:JSON.stringify(data)});
+    c.now+=1800;
+    study.kill(actor.guid,1);
+    c.award({wcid:318,creatureLevel:level,gain:81,pose:at(i%2?-38:-64,(i%3-1)*24)});
+  }
+  m.metrics.lastXpMs=c.now;
+  const now=c.now+1000;
+  const field=(threats=[],time=now,ready=true)=>fieldPressure(m,pose,time,threats,ready,c.interactions.model.siteLevel);
+  return {...f,at,pose,now,field};
+}
+
+test("outdoor pressure favours the margin between repeated easy wins and excessive danger at any angle",()=>{
+  for (const angle of [0,.71,Math.PI/2,-2.8]) for (const mode of [2,4,8]) {
+    const {at,field}=paidField(angle,12,{},mode);
+    const danger={...at(60),level:41};
+    const value=(p,x,y)=>p.shift({...at(x,y),kind:"scout"});
+    const easy=field(), both=field([danger]);
+    assert.equal(easy.drive,1);
+    assert.ok(value(easy,48,0)>value(easy,-48,0));
+    for (const side of [-48,48]) {
+      assert.ok(value(both,0,side)>value(both,48,0));
+      assert.ok(value(both,0,side)>value(both,-48,0));
+    }
+    assert.equal(value(field(Array(40).fill(danger)),48,0),value(both,48,0));
+  }
+});
+
+test("outdoor pressure requires evidence, fades on a dry walk and respects recovery and supplies",()=>{
+  for (const missing of ["contact","fresh","local","loss","death","kits","health","stamina","indoors"]) {
+    const f=paidField(), {memory:m,pose,now}=f;
+    if (missing==="contact") m.encounters.baselines={};
+    if (missing==="fresh") m.metrics.lastXpMs=now-60000;
+    if (missing==="local") pose.x+=320;
+    if (missing==="loss") m.lossAt=now-8000;
+    if (missing==="death") m.recentDeaths=[now-10000];
+    if (missing==="kits") f.c.pack=()=>({free:12,kitUses:5});
+    if (missing==="health") f.c.stats.vitals[1].current=86;
+    if (missing==="stamina") f.c.stats.vitals[3].current=63;
+    if (missing==="indoors") pose.objCellId=0x32120101;
+    f.step(now);
+    assert.equal(f.c.goal?.coverageDrive,undefined,missing);
+  }
+});
+
+test("outdoor pressure steers actual walks and still accepts an eligible hunt on uniformly easy ground",()=>{
+  for (const kind of ["walk","threat","hunt","return","lead"]) {
+    const rows={},f=paidField(0,12,rows),{memory:m,now}=f;
+    if (kind==="threat") rows[9]={name:"9",wcid:808,level:41,flags:20,distance:60};
+    if (kind==="hunt") rows[9]={name:"9",wcid:318,level:12,flags:20,distance:-16};
+    if (kind==="return" || kind==="lead") m.discovery.outing={start:now-10000,home:f.at(-100),
+      radius:480,peak:100,lowCost:true,back:kind==="return",...(kind==="lead" && {toward:f.at(-140)})};
+    m.bearing=0;
+    f.step(now);
+    const g=f.c.goal;
+    if (kind==="walk" || kind==="threat") {
+      assert.equal(g.kind,"scout",kind);
+      assert.equal(g.coverageDrive,100);
+      assert.ok(kind==="walk"?Math.cos(g.bearing)>.7:Math.abs(Math.cos(g.bearing))<.3);
+    } else {
+      assert.equal(g.coverageDrive,undefined,kind);
+      if (kind==="hunt") assert.equal(g.kind,"hunt");
+      else assert.equal(g.outing,kind==="return"?"back":"out");
+    }
+  }
+});
+
+test("outdoor pressure distinguishes repeated coverage from easy opponents and expires warnings",()=>{
+  const {memory:m,at,field,now}=paidField(0,24);
+  assert.equal(field(),undefined);
+  for (let i=-3;i<=1;i++) for (let j=-2;j<=2;j++) m.visits[tile(at(24*i,24*j))]=now-90000;
+  const old=field();
+  assert.ok(old.drive>0 && old.drive<=.55);
+  assert.ok(old.shift({...at(54),kind:"scout"})>old.shift({...at(-54),kind:"scout"}));
+  const key=tile(at(54));
+  m.danger[key]=now+600000;
+  const risk=field([],now,false);
+  assert.ok(risk.shift({...at(54),kind:"scout"})<risk.shift({...at(-54),kind:"scout"}));
+  assert.equal(field([],now+600001,false),undefined);
+  assert.equal(field([{...at(50),objCellId:0x32120101,level:99}],now+600001,false),undefined);
+});
+
+import { worldXY } from "../rynth/nav_frame.js";
+
+test("outdoor pressure can follow a strip across cell boundaries without oscillating",()=>{
+  for (const angle of [0,Math.PI/2,.47]) {
+    const rows={9:{name:"9",wcid:808,level:41,flags:20}};
+    const {c,h,memory:m,step,pose,now}=paidField(angle,12,rows);
+    const [u,v]=worldXY(pose.objCellId,pose.x,pose.y),a=Math.cos(angle),b=Math.sin(angle);
+    let along=0,across=0;
+    const offset=d=>({...pose,x:pose.x+a*(d-along),y:pose.y+b*(d-along)});
+    h.TryGetObjectPosition=()=>offset(64);
+    m.bearing=angle;
+    m.cooldown.outing=now+600000;
+    for (let i=0;i<10;i++) {
+      step(now+i*7500);
+      const g=c.goal;
+      assert.equal(g?.kind,"scout");
+      const [x,y]=worldXY(g.objCellId,g.x,g.y);
+      along=(x-u)*a+(y-v)*b;
+      across=(y-v)*a-(x-u)*b;
+      assert.ok(Math.abs(along)<44,JSON.stringify({angle,i,along,across,g}));
+      Object.assign(pose,{objCellId:g.objCellId,x:g.x,y:g.y});
+      c.finish("success");
+      c.award({wcid:318,creatureLevel:12,gain:81,pose:offset(-42)});
+      m.metrics.lastXpMs=c.now;
+    }
+    assert.ok(Math.abs(across)>320);
+  }
+});
