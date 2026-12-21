@@ -18,7 +18,7 @@ REPO = SOURCE.parents[1]
 STATE = Path(".local/state/wb-headless")
 BIN = Path(".local/bin")
 RUNTIME = (
-    "memory_guard.py", "player_backup.py", "player_runtime.py", "relay.py",
+    "backup_volumes.py", "memory_guard.py", "player_backup.py", "player_runtime.py", "relay.py",
     "select_player.py", "supervise.py", "wb-bot", "web.py", "workload_priority.py",
 )
 REVIEW = {

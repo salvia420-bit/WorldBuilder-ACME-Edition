@@ -120,6 +120,10 @@ The read-only `wb-bot skills` report shows the latest recorded sheet, its age in
 - After the gate, resume only if you paused an active campaign and the reserve is healthy. Honor existing holds and cooldowns. The launcher runs the client inside a private namespace with a writable journal and forwards only the loopback services it needs.
 - **Private backups contain the game login.** Protect the journal, profile history, login, logs and backup volumes as credentials. The [optional lab](lab/) needs a separately provisioned host and private database helper. Its snapshots also contain sensitive configuration. The [publisher](stream/) needs separate software and a separate private stream key. Neither is installed by `stage.py`.
 
+If a USB drive disconnects, Linux can keep the old mount listed even after the device reappears. The optional lab checks for a matching client release before opening the host database. Both backup writers check each volume separately, including creation of a temporary file in its save directory. A volume that fails this check is skipped and the remaining valid volumes can still receive a verified copy. With no writable external volume the backup fails explicitly. The local journal remains in its existing location.
+
+On recovery, check each mount against its configured UUID and confirm that the selected release is readable. Use `wb-bot verify` to check the campaign journal and confirm a new verified save on each healthy drive. The launcher leaves disk repair and mount administration to the operator.
+
 ## Test and publish safely
 
 From the repository root, with the app's Node dependencies installed, run the following offline tests serially. Use the Dell guard above when applicable.

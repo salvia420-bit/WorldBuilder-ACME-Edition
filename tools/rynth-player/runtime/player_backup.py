@@ -3,15 +3,13 @@ import hashlib, os, shutil, sqlite3, tarfile, tempfile, time
 from contextlib import closing
 from pathlib import Path
 from player_runtime import R, CAMP
+from backup_volumes import destinations
 
 def digest(path):
     with path.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
 
 def save():
-    disks=[Path('/mnt/wbterminal'+n) for n in ('1','2')]
-    targets=[d/'wb-headless/saves' for d in disks if d.is_mount() and shutil.disk_usage(d).free>20*1024**3]
-    if not targets: raise RuntimeError('No backup volume')
-    for t in targets: t.mkdir(parents=True,exist_ok=True,mode=0o700)
+    targets=destinations()
     name='player-'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())+'.tar.gz'
     with tempfile.TemporaryDirectory(dir=targets[0]) as tmp:
         tmp=Path(tmp)

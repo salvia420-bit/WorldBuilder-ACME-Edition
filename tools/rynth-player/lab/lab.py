@@ -52,6 +52,12 @@ def main():
     if STOP or PAUSE.exists() or guard.reason(guard.sample()): return
     cfg=json.loads((R/'player.json').read_text())
     if (cfg['host'],cfg['port'])!=('127.0.0.1',19000): raise RuntimeError('Disable lab host for another target')
+    # A removed disk may still appear in the mount table. Check the
+    # selected client release before opening the host or its database.
+    from web import roots
+    if not any(roots()):
+        log('Waiting for matching client assets')
+        return
     db=ace=client=None
     try:
         db=database.start()
