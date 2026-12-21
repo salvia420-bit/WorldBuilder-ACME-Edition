@@ -1175,3 +1175,38 @@ test("an indoor chase without an exchange pauses that individual only at the sam
     assert.equal(encounters(c).silentAttempts(actor),false);
   }
 });
+
+test("the skill report separates recorded balances, stale quotes and unresolved purchases",t=>{
+  const dir=tempStudy(studyPath(studyRoot(),"skill-study-"));
+  t.after(()=>removeStudy(dir,{recursive:true,force:true}));
+  const file=studyPath(dir,"campaign.sqlite"),db=new OutcomeDb(file);
+  t.after(()=>db.close());
+  db.exec("CREATE TABLE campaign(config TEXT,memory TEXT); CREATE TABLE events(seq INTEGER PRIMARY KEY,type TEXT,data TEXT);"+
+    "CREATE INDEX event_type ON events(type,seq)");
+  const memory={elapsed:40000,metrics:{trained:1}};
+  db.prepare("INSERT INTO campaign VALUES(?,?)").run(JSON.stringify({variant:"player"}),JSON.stringify(memory));
+  const event=(type,p)=>db.prepare("INSERT INTO events(type,data) VALUES(?,?)").run(type,JSON.stringify(p));
+  const read=()=>readOutcomes(file,"skills");
+  assert.deepEqual(read(),{available:false});
+  event("capabilities",{level:15,at:25000,known:0,credits:9,skills:[[805,1,0,3,0],[807,2,44,42,23]]});
+  event("training-interest",{id:805,cost:6,at:27000,saving:false,player:"private"});
+  event("training-wait",{reason:"credits",at:30000});
+  const d=read();
+  assert.equal(d.lastReportedCredits,9);
+  assert.equal(d.sheetAgeSeconds,15);
+  assert.equal(d.lastQuote.cost,6);
+  assert.equal(d.lastWait.reason,"credits");
+  assert.equal(d.skills[1].training,"trained");
+  assert.equal(d.skills[1].ranks,23);
+  event("session",{});
+  assert.equal(read().lastQuote,undefined);
+  assert.equal(read().lastWait,undefined);
+  const p={kind:"train",id:805,cost:6,sent:35000,player:"private"};
+  for (const state of [{pending:p},{training:{awaiting:p}}]) {
+    db.prepare("UPDATE campaign SET memory=?").run(JSON.stringify({...memory,...state}));
+    const result=read();
+    assert.equal(result.purchase.status,state.pending?"pending":"awaiting confirmation");
+    assert.equal(result.confirmedPurchases,1);
+    assert.ok(!JSON.stringify(result).includes("private"));
+  }
+});

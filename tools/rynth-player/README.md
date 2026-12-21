@@ -100,6 +100,7 @@ wb-bot status
 wb-bot resume
 wb-bot encounters
 wb-bot portals
+wb-bot skills
 wb-bot report
 wb-bot verify
 wb-bot pause
@@ -108,6 +109,8 @@ wb-bot pause
 `resume` requests one supervised session. The existing laptop uses `wb-bot tick` to check for a restart. The script never installs a timer. `pause` waits for the lock while the player saves. A blocked launch can mean a manual hold, cooldown, missing backup mount, occupied port, absent asset release or an unavailable guard. Check `wb-memory` and local logs before retrying.
 
 The read-only `wb-bot portals` report lists personal observations by WCID, including blocked entrances. It distinguishes a displayed restriction (`requiresQuest`), a server rejection (`refusal`) and a verified crossing (`crossed`). Two portals of one type at different locations keep separate records. The report omits coordinates, names and text. A new campaign may have no records yet.
+
+The read-only `wb-bot skills` report shows the latest recorded sheet, its age in played seconds, the last reported credit balance, skill names, training classes and ranks. It includes the latest training quote and wait reason for this session or an outstanding purchase. A quote can expire. Only a confirmed purchase counts. The operator command works offline.
 
 ### Dell safety and recovery
 

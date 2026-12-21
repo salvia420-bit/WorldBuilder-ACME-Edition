@@ -146,6 +146,7 @@ class Stage(unittest.TestCase):
         self.assertNotIn(marker.encode(), self.call(self.bin / "wb-bot","status"))
         self.assertEqual(json.loads(self.call(self.bin / "wb-bot","encounters")), {"available":False})
         self.assertEqual(json.loads(self.call(self.bin / "wb-bot","portals")), {"available":False})
+        self.assertEqual(json.loads(self.call(self.bin / "wb-bot","skills")), {"available":False})
         budget = json.loads(self.call(self.bin / "wb-pi-tick", "--budget"))
         self.assertEqual(budget["total24h"], "0")
         (self.state / "players/jev-usage.sqlite").unlink()

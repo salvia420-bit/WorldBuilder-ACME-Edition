@@ -1,7 +1,6 @@
-// Read-only, single-row diagnostics. The running player never imports this module.
-// Work depends on the bounded counters, not the length of the event journal.
+// Read-only diagnostics. The running player never imports this module.
 import { DatabaseSync } from "node:sqlite";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { advantage, metrics, PROFILE_LIMIT, currentEncounter } from "./player_encounters.js";
 import { needsQuest } from "./player_portals.js";
@@ -120,10 +119,61 @@ export function portalReport(facts,travel,level,now,openings,denials) {
   return portals.length?{available:true,level,portals:portals.slice(0,128)}:{available:false};
 }
 
+// Only the operator reads display names. Four indexed tail reads and
+// the current save keep the report independent of journal length.
+function skillReport(db) {
+  db.exec("BEGIN");
+  const row=db.prepare("SELECT memory->>'elapsed' now,memory->>'$.metrics.trained' trained,"+
+    "memory->'pending' pending,memory->'training' training FROM campaign WHERE config->>'variant'='player' LIMIT 1").get();
+  if (!row) throw Error("Missing player campaign");
+  const recent=db.prepare("SELECT seq,data FROM events WHERE type=? ORDER BY seq DESC LIMIT 1");
+  const sheet=JSON.parse(recent.get("capabilities")?.data ?? "null");
+  if (!sheet?.skills?.length || !Number.isFinite(sheet.at) || !(row.now>=sheet.at)) return {available:false};
+  const labels=new Map();
+  try {
+    const file=new URL("../../data/skill-table.json",import.meta.url);
+    for (const r of JSON.parse(readFileSync(file,"utf8")).skills) labels.set(r.skillIdInt,r.name);
+  } catch { /* IDs remain useful in a minimal installation. */ }
+  const age=at=>Number.isFinite(at) && row.now>=at ? Math.floor((row.now-at)/1000) : null;
+  const nonnegative=n=>Number.isSafeInteger(n) && n>=0 ? n : null;
+  const name=id=>({id,name:labels.get(id) ?? null});
+  const skills=[];
+  for (const item of sheet.skills.slice(0,128)) {
+    if (!Array.isArray(item)) continue;
+    const [id,t,base,current,ranks]=item;
+    if (!nonnegative(id) || !Number.isInteger(t) || t<0 || t>3) continue;
+    skills.push({...name(id),training:["unusable","untrained","trained","specialized"][t],
+      base:nonnegative(base),current:nonnegative(current),ranks:nonnegative(ranks)});
+  }
+  if (!skills.length) return {available:false};
+  const result={available:true,level:nonnegative(sheet.level),sheetAgeSeconds:age(sheet.at),
+    lastReportedCredits:nonnegative(sheet.credits),knownSpells:nonnegative(sheet.known),
+    confirmedPurchases:amount(row.trained)};
+  const pending=JSON.parse(row.pending), state=JSON.parse(row.training);
+  const p=pending?.kind==="train" ? pending : state?.awaiting;
+  const session=recent.get("session")?.seq ?? 0;
+  const proposal=recent.get("training-interest"), wait=recent.get("training-wait");
+  const interest=proposal?.seq>session && JSON.parse(proposal.data);
+  const warning=wait?.seq>session && JSON.parse(wait.data);
+  const last=state?.last?.at ?? -1;
+  if (p && nonnegative(p.id)) {
+    result.purchase={...name(p.id),cost:nonnegative(p.cost),ageSeconds:age(p.sent),
+      status:p===pending ? "pending" : "awaiting confirmation"};
+  } else {
+    if (interest?.at>last && nonnegative(interest.id)) result.lastQuote={...name(interest.id),
+      cost:nonnegative(interest.cost),ageSeconds:age(interest.at),saving:interest.saving===true};
+    if (warning?.at>last && wait.seq>(proposal?.seq ?? 0) &&
+        ["credits","sheet","panel","evidence"].includes(warning.reason))
+      result.lastWait={reason:warning.reason,ageSeconds:age(warning.at)};
+  }
+  return {...result,skills};
+}
+
 export function readOutcomes(path,view="encounters") {
   const db=new DatabaseSync(path,{readOnly:true});
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=3000");
+    if (view==="skills") return skillReport(db);
     if (view==="portals") {
       const row=db.prepare("SELECT memory->'portalFacts' facts,memory->'portals' travel,memory->'$.discovery.openings' openings,"+
         "memory->'portalDenials' denials,memory->>'level' level,memory->>'elapsed' elapsed FROM campaign WHERE config->>'variant'='player' LIMIT 1").get();
@@ -144,7 +194,7 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
     if (process.argv.length<3 || process.argv.length>4) throw Error("One journal path required");
     console.log(JSON.stringify(readOutcomes(process.argv[2],process.argv[3]),null,2));
   } catch {
-    console.error("Use player_outcomes.mjs with one readable player campaign.sqlite file and an optional encounters or portals view.");
+    console.error("Use player_outcomes.mjs with one readable player campaign.sqlite file and an optional encounters, skills or portals view.");
     process.exitCode=1;
   }
 }
