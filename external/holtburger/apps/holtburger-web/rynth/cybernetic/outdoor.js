@@ -2,10 +2,23 @@
 // A clear preview is only a candidate. The drive still measures displacement.
 import { spatialPreview } from "../../live-api/spatial.js";
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
+import { firstBlockingDisk, PORTAL_CLEARANCE_M, PORTAL_REACH_M, SIDE_STEP_MARGIN_M } from "../portal_hazards.js";
 import { crossesSea } from "../../app/terrain_water.js";
 import { distance } from "./trail.js";
 
 const position = p => ({ landblockId: p.lb ?? p.objCellId, coords: { x: p.x, y: p.y, z: p.z } });
+
+const metres=(p,cell=p.lb ?? p.objCellId)=>({wx:worldX(cell,p.x),wy:worldY(cell,p.y),z:p.z});
+
+// Only from a currently visible outdoor portal. Leave room to turn
+// inside the arrival radius at an intermediate A* corner.
+export const portalDisk=p=>({...metres(p),r:PORTAL_REACH_M+PORTAL_CLEARANCE_M+SIDE_STEP_MARGIN_M});
+
+export function crossesOpening(from,to,disks) {
+  const a=from.lb ?? from.objCellId, b=to.lb ?? to.objCellId;
+  return !!(disks?.length && a && b && !isEnvCellId(a) && !isEnvCellId(b) &&
+    firstBlockingDisk(metres(from,a),metres(to,b),disks));
+}
 
 export function seaLeg(session, pose, leg) {
   return !!leg && !isEnvCellId(pose.objCellId) && !isEnvCellId(leg.lb) &&
@@ -239,7 +252,7 @@ export function fixtureBypass(session,pose,legs,atlas,live,preview=spatialPrevie
 // A single sidestep can only solve a one-corner problem. Search a small
 // grid for a path with a clear final segment to a known shop entrance.
 // Bound the number of probes even in a completely enclosed courtyard.
-export function approach(session, pose, target, { preview = spatialPreview, stalled = false, failedStep } = {}) {
+export function approach(session, pose, target, { preview = spatialPreview, stalled = false, failedStep, portals } = {}) {
   if (!session?.getRenderSet || isEnvCellId(pose.objCellId) || isEnvCellId(target.lb)) return null;
   const x = worldX(pose.objCellId, pose.x), y = worldY(pose.objCellId, pose.y);
   const tx = worldX(target.lb, target.x), ty = worldY(target.lb, target.y);
@@ -257,6 +270,7 @@ export function approach(session, pose, target, { preview = spatialPreview, stal
     collision=localCollision(session);
   }
   const clear = (from, to) => {
+    if (portals?.length && crossesOpening(from,to,portals)) return false;
     const ax = worldX(from.lb ?? from.objCellId, from.x), ay = worldY(from.lb ?? from.objCellId, from.y);
     if (crossesSea(session,ax,ay,worldX(to.lb,to.x),worldY(to.lb,to.y))) return false;
     // A miss outside resident geometry isn't proof. Once a walk has

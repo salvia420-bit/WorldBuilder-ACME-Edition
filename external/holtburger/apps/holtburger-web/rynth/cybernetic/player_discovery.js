@@ -2,7 +2,7 @@
 // Retain bounded evidence, never dialogue, live GUIDs or permission to transfer.
 import { solve } from "./regression.js";
 import { roomToExplore } from "./player_encounters.js";
-import { openHeading } from "./player_field.js";
+import { openHeading, smallShare } from "./player_field.js";
 import { portalAppraisals, reportsContact } from "./player_portals.js";
 import { tile, distance } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
@@ -457,8 +457,13 @@ export function discovery(c) {
         c.now<t.start || c.now-t.start>=deadline(t) || c.now<edge.last || c.now-edge.last>25000 ||
         !atEdge(t,distance(edge.center,t.home)) || !(distance(pose,edge.center)<=120) ||
         m.danger[tile(t.home)]>c.now || m.danger[tile(edge.center)]>c.now || m.danger[tile(pose)]>c.now) return false;
-    const pace=t.radius===300?1.25:.8;
-    return edge.total/edge.kills>=.9*t.mean &&
+    // Another equally cheap patch must pay substantially faster to
+    // end a search early. A genuine gain per win keeps its chance.
+    const mean=edge.total/edge.kills;
+    const routine=t.lowCost && !t.peer && mean<=1.1*t.mean &&
+      smallShare(m.encounters,m.level,c.now,mean);
+    const pace=t.radius===300 || routine ? 1.25 : .8;
+    return mean>=.9*t.mean &&
       (edge.total-edge.initial)/Math.max(12000,edge.last-edge.start)>=pace*t.rate;
   }
   function settleGround() {
@@ -563,6 +568,21 @@ export function discovery(c) {
     delete db.range;
     delete db.smaller;
     if (db.outing) db.outing.unsafe=true;
+  }
+  // Between trips, even a single routine chase can crowd all the
+  // walking choices out of the ranking. Give the next few steps to
+  // exploration. A gap in actual rewards ends this preference.
+  function routineChase(p,level) {
+    const run=db.smaller;
+    if (db.outing || !(run?.lower>=10 && run.lower>=.85*run.kills && run.high<.8*m.level &&
+        run.at<=c.now && c.now-run.at<24000 && p.distance>24 && level>0 && level<.7*m.level) ||
+        context()!=="outside" || isEnvCellId(p.objCellId) || m.types?.[p.wcid]?.variable ||
+        m.lossAt!=null || m.recentDeaths?.some(at=>c.now-at<600000) ||
+        m.danger[tile(host.snap.pose)]>c.now) return false;
+    const prior=db.yields?.[p.wcid], mean=run.total/run.kills;
+    return !!(prior?.n>=3 && prior.at<=c.now && c.now-prior.at<3600000 && prior.mean<=mean*1.1 &&
+      smallShare(m.encounters,m.level,c.now,Math.max(prior.mean,mean)) &&
+      roomToExplore(m.encounters,c.now,m.level));
   }
   // Compare a detour with progress along the current leg. This is only a
   // veto on optional pulls. It never authorizes an attack or identifies
@@ -972,6 +992,6 @@ export function discovery(c) {
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,
     opening,rememberOpening,canTryPortal,promisingGround,settleGround,
-    reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,canExplore,outing,offCourse,caution,loop,stranded,selected,outcome,responses,receipt,
+    reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,canExplore,outing,offCourse,routineChase,caution,loop,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

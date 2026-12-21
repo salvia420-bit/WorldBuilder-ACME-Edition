@@ -1,6 +1,7 @@
 import { inqTargetType } from "../../ui/ac_spell_target_type.js";
 import { meets } from "./armor.js";
 import { inspectItem } from "./player_policy.js";
+import { vendorPurchasePrice } from "../../plugins/commerce_logic.js";
 
 // One unfamiliar, appraised lesson at a time. The game can require an
 // item to be carried before its use check can succeed. An unopened
@@ -24,10 +25,47 @@ export function lessonDrop(h,guid,items,known,stats,free,blocked) {
       items.some(i=>i.wcid===wcid)) return "skip";
   const row=inspectItem(h,{guid,wcid,itemType:0x2000,equipMask:0});
   if (!row) return "pending";
-  if (!row.lesson || row.protectedItem || row.flags==null || !meets(row.requirements,stats) ||
-      blocked("study:"+row.lesson)) return "skip";
+  if (!eligibleLesson(row,stats,blocked)) return "skip";
   const ids=h.TryGetKnownSpells();
   return Array.isArray(ids) && !ids.includes(row.lesson) ? "pickup":"skip";
+}
+
+const eligibleLesson=(row,stats,blocked)=>row?.lesson && !row.protectedItem && row.flags!=null &&
+  meets(row.requirements,stats) && !blocked("study:"+row.lesson);
+
+// Only from an already open shop. Use ordinary coins, keep a reserve,
+// and remember at most two quotes for the lifetime of this window.
+// An appraisal can identify a lesson without authorizing its use.
+export function lessonOffer(h,v,items,known,stats,pack,money,quotes,blocked,due) {
+  if (v.alternateCurrencyWcid!==0 || !(v.sellMultiplier>0 && Number.isFinite(v.sellMultiplier)) ||
+      !Number.isSafeInteger(money) || money<=0 || !h.BuyFromVendor ||
+      !(pack.kitUses>=12 && pack.main>=2 && pack.free>8) ||
+      !lessonRoom(h,items,known,pack.free)) return;
+  const held=new Set(items.map(i=>i.wcid));
+  let sample, best;
+  for (const i of v.items) {
+    const {itemGuid:id,wcid}=i;
+    if (i.itemType!==0x2000 || i.stackSize!==1 || i.packSlot ||
+        !Number.isSafeInteger(id) || id<=0 || !Number.isSafeInteger(wcid) || wcid<=0 ||
+        !(Number.isSafeInteger(i.value) && i.value>0) || held.has(wcid)) continue;
+    const cost=vendorPurchasePrice(i,v,1);
+    if (!(Number.isSafeInteger(cost) && cost>0 && cost<=money/20)) continue;
+    const quote=quotes.get(id);
+    if (!quote) {
+      if (quotes.size<2 && (!sample || cost<sample.cost) && due(id)) sample={id,wcid,cost};
+      continue;
+    }
+    if (!quote.sent || quote.wcid!==wcid || quote.cost!==cost ||
+        v.items.reduce((n,p)=>n+(p.itemGuid===id),0)!==1) continue;
+    const observed=h.TryGetObjectWcid?.(id);
+    if (observed && observed!==wcid) continue;
+    const row=inspectItem(h,{...i,guid:id});
+    if (!eligibleLesson(row,stats,blocked) || row.role) continue;
+    const ids=h.TryGetKnownSpells();
+    if (!Array.isArray(ids) || ids.includes(row.lesson) || best && best.cost<=cost) continue;
+    best={kind:"buy",currency:0,item:id,wcid,cost,count:0,money,lesson:row.lesson};
+  }
+  return best ? {order:best} : sample && {sample};
 }
 
 // A written item alone says nothing about what using it would do. Require
@@ -39,8 +77,7 @@ export function lessonFromPack(h,items,known,stats,wanted,blocked) {
   for (const i of items) {
     if (i.itemType!==0x2000 || i.equipMask || !i.guid || !i.wcid || i.bonded || i.attuned) continue;
     const row=known.get(i.guid);
-    if (!row?.lesson || row.wcid!==i.wcid || row.flags==null || row.protectedItem ||
-        !meets(row.requirements,stats) || wanted(i) || blocked("study:"+row.lesson)) continue;
+    if (row?.wcid!==i.wcid || !eligibleLesson(row,stats,blocked) || wanted(i)) continue;
     const ids=h.TryGetKnownSpells();
     if (!Array.isArray(ids) || ids.includes(row.lesson) || h.CanUseObject(i.guid)!==true) continue;
     return {kind:"study",key:"study:"+row.lesson,id:row.lesson,guid:i.guid,wcid:i.wcid};

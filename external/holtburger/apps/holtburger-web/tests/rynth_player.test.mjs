@@ -9006,3 +9006,313 @@ test("a stationary replan retires only the exact failed detour and preserves the
     assert.equal(hits.freed,hits.made);
   }
 });
+
+test("a naturally opened shop can supply one appraised unfamiliar lesson for ordinary coins",()=>{
+  for (const mode of ["learn","missing","swapped","different","price","expensive","currency","room","main","kit",
+      "quest","role","reserved","failed","duplicate","known","owned","appraisal","threat","cooldown","refused","timeout"]) {
+    const held={guid:15,wcid:377,itemType:128,equipMask:0,stackSize:1};
+    held.flags=0x10000;
+    const money={guid:20,wcid:166,itemType:64,stackSize:160,value:mode==="expensive"?159:160};
+    const stock={itemGuid:90,wcid:900,itemType:0x2000,stackSize:1,value:4};
+    const vendor={vendorGuid:34,alternateCurrencyWcid:mode==="currency"?166:0,sellMultiplier:2,items:[stock]};
+    const f=scene({34:{wcid:231,distance:1,flags:516,itemType:16}},[held,money]);
+    const {h,c,memory:m,step,ids,events,calls,combat}=f;
+    let known=[],appraised=false,usable=false;
+    if (mode==="owned") f.inventory.push({...stock,guid:60});
+    if (mode==="duplicate") vendor.items.push({...stock,wcid:404});
+    if (mode==="failed") h.RequestId=()=>false;
+    if (mode==="cooldown") m.cooldown.marketLesson=600000;
+    if (mode==="reserved") c.interactions.lootTask=()=>true;
+    h.GetPlayerId=()=>39;
+    h.TryGetPackRoom=()=>({freeItemSlots:mode==="room"?8:12,main:{free:mode==="main"?1:4}});
+    h.TryGetVendorState=()=>vendor;
+    h.TryGetVendorProfile=()=>null;
+    h.TryGetKnownSpells=()=>known;
+    h.CanUseObject=guid=>usable && guid===96;
+    h.TryGetObjectAppraisal=guid=>{
+      if (guid===15) return {guid,identifySuccess:true,properties:{ints:{Structure:mode==="kit"?11:17},floats:{HealkitMod:1}}};
+      if (guid===60) return {guid,identifySuccess:true,properties:{}};
+      if ((guid!==90 || !appraised) && guid!==96) return;
+      return {guid:mode==="appraisal"?91:guid,identifySuccess:true,properties:{dids:{Spell:522},
+        strings:{Quest:mode==="quest"?"reserved":undefined},
+        ints:{Structure:4},floats:{HealkitMod:mode==="role"?1:0}}};
+    };
+    h.BuyFromVendor=(g,rows,currency)=>{calls.push(["buy",g,rows,currency]);return mode!=="refused";};
+    step(100000);
+    assert.equal(m.pending?.kind,"shop",mode);
+    m.pending.opened=true;
+    step(100500);
+    assert.equal(calls.length,1,mode);
+    appraised=mode!=="missing";
+    if (mode==="known") known=[522];
+    if (mode==="swapped") stock.wcid=901;
+    if (mode==="different") h.TryGetObjectWcid=guid=>guid===90?818:undefined;
+    if (mode==="price") vendor.sellMultiplier=1;
+    if (mode==="threat") combat.attacker=5;
+    step(101500);
+    const purchase=["learn","refused","timeout"].includes(mode);
+    assert.equal(calls.some(r=>r[0]==="buy"),purchase,mode+" requests="+ids.join(","));
+    assert.equal(m.metrics.purchases,0);
+    if (!purchase) continue;
+    assert.deepEqual(calls[1],["buy",34,[{itemGuid:90,amount:1}],0]);
+    assert.equal(m.cooldown.marketLesson,3701500);
+    if (mode==="learn") {
+      f.inventory.push({...stock,guid:96,equipMask:0});
+      step(102500);
+      assert.equal(m.metrics.purchases,0);
+      money.value-=8;
+      step(103000);
+      assert.equal(m.metrics.purchases,1);
+      assert.equal(m.pending,null);
+      assert.equal(events.some(e=>e.type==="confirmed" && e.kind==="study"),false);
+    }
+    step(113000);
+    assert.equal(calls.filter(r=>r[0]==="buy").length,1);
+    assert.equal(calls.some(r=>r[0]==="use" && r[1]===96),false);
+    if (mode!=="learn") {assert.equal(m.metrics.purchases,0);continue;}
+    assert.equal(events.find(e=>e.type==="shop-survey").lessonRequests,1);
+    usable=true;
+    step(132000);
+    assert.equal(m.pending?.kind,"study");
+    assert.equal(calls.at(-1)[1],96);
+    step(132500);
+    assert.equal(m.pending?.kind,"study");
+    known=[522];step(133000);
+    assert.ok(events.some(e=>e.type==="confirmed" && e.kind==="study" && e.id===522));
+  }
+});
+
+test("lesson quotes are limited to two inexpensive inspections after supply checks",()=>{
+  for (const mode of ["no replies","declined","known","food","late"]) {
+    const kit={guid:15,wcid:377,itemType:128,flags:0x10000,equipMask:0,stackSize:1};
+    const money={guid:20,wcid:166,itemType:64,stackSize:400,value:400};
+    const stock=Array.from({length:8},(_,i)=>({itemGuid:90+i,wcid:900+i,itemType:0x2000,stackSize:1,value:9-i}));
+    const vendor={vendorGuid:34,alternateCurrencyWcid:0,sellMultiplier:2,items:stock};
+    if (mode==="food") stock.push({itemGuid:200,itemType:32,wcid:781,stackSize:1,value:3});
+    const f=scene({34:{wcid:231,distance:1,flags:516,itemType:16}},[kit,money]);
+    const {h,memory,step,calls,events}=f;
+    const asked=[];
+    h.RequestId=id=>{asked.push(id);return mode!=="declined";};
+    h.GetPlayerId=()=>39;
+    h.TryGetPackRoom=()=>({freeItemSlots:12,main:{free:4}});
+    h.TryGetVendorState=()=>vendor;
+    h.TryGetVendorProfile=()=>null;
+    h.TryGetKnownSpells=()=>[235];
+    h.CanUseObject=()=>true;
+    h.TryGetObjectAppraisal=guid=>{
+      if (guid===15) return {guid,identifySuccess:true,properties:{ints:{Structure:17},floats:{HealkitMod:1}}};
+      if (guid===200 && asked.includes(guid)) return {guid,identifySuccess:true,properties:{ints:{BoosterEnum:2,BoostValue:14}}};
+      if (mode==="known" || mode==="declined" || mode==="late" && asked.length===2)
+        return {guid,identifySuccess:true,properties:{dids:{Spell:mode==="known"?235:256}}};
+    };
+    h.BuyFromVendor=(g,r)=>!!calls.push(["buy",r[0].itemGuid]);
+    step(100000);
+    memory.pending.opened=true;
+    for (let ms=100500;ms<=113500;ms+=1000) step(ms);
+    if (mode==="food") {
+      assert.deepEqual(asked,[200]);
+      assert.deepEqual(calls[1],["buy",200]);
+    } else {
+      assert.deepEqual(asked,[97,96],mode);
+      assert.equal(calls.length,mode==="late"?2:1,mode);
+      if (mode==="late") assert.deepEqual(calls[1],["buy",97]);
+    }
+    const summary=events.find(e=>e.type==="shop-survey");
+    assert.equal(summary.written,8);
+    assert.equal(summary.lessonRequests || 0,["declined","food"].includes(mode)?0:2,mode);
+  }
+});
+
+import { crossesOpening, portalDisk } from "../rynth/cybernetic/outdoor.js";
+
+test("voluntary pulls check the live portal corridor before walking and before a client chase",()=>{
+  for (const mode of ["line","offset","floor","inside","behind","other side","defend","locked"]) {
+    const d=mode==="defend"?3:21;
+    const rows={1:{name:"1",flags:20,wcid:881,level:15,distance:d},
+      2:{wcid:875,itemType:65536,flags:0x40000,distance:10}};
+    const f=scene(rows),p=f.h.snap.pose;
+    const gate={...p,x:p.x+(mode==="behind"?-1:mode==="other side"?33:d/2),
+      y:p.y+(mode==="offset"?4:1.8),z:p.z+(mode==="floor"?9:0)};
+    if (mode==="inside") gate.objCellId=0x32120105;
+    if (mode==="defend") f.combat.attacker=1;
+    if (mode==="locked") f.combat.locked=1;
+    f.h.TryGetObjectPosition=g=>g===1?{...p,x:p.x+d}:gate;
+    f.step(500);
+    assert.equal(f.combat.allowTarget(1,d),mode!=="line",mode);
+    if (mode!=="line") continue;
+    assert.notEqual(f.c.goal?.kind,"hunt");
+    delete rows[2];
+    f.tick(1100);
+    assert.equal(f.combat.allowTarget(1,d),true);
+  }
+});
+
+test("outdoor A* checks all edges against visible portals, including the next landblock",()=>{
+  const {s,pose,leg}=flightFixture();
+  const gate=x=>portalDisk({objCellId:leg.lb,x,y:leg.y,z:leg.z});
+  const portals=[gate(6)],preview=()=>({blocked:false});
+  assert.equal(crossesOpening(pose,leg,portals),true);
+  const path=approach(s,pose,leg,{preview,portals});
+  assert.ok(path?.length);
+  let a=pose;
+  for (const b of [...path,leg]) {
+    assert.equal(crossesOpening(a,b,portals),false);
+    a=b;
+  }
+  assert.deepEqual(approach(s,pose,leg,{preview}),[]);
+  assert.equal(approach(s,pose,leg,{preview,portals:[gate(leg.x)]}),null);
+  assert.equal(crossesOpening({...leg,x:7},leg,portals),false);
+  assert.equal(crossesOpening({...leg,x:7},pose,portals),true);
+  assert.equal(crossesOpening(pose,{...leg,lb:0x33120110},portals),false);
+});
+
+test("a portal streamed into a free walk cancels only the affected leg",()=>{
+  for (const mode of ["crossing","out of reach","shelter","attacked","other room","behind"]) {
+    const rows={},f=scene(rows),pose=f.h.snap.pose;
+    Object.assign(pose,{x:80,y:80});
+    f.memory.bearing=0;
+    f.step(500);
+    const g=f.c.goal,angle=g.bearing,d=mode==="behind"?-1:13;
+    rows[3]={wcid:877,itemType:65536,flags:0x40000};
+    if (mode==="shelter") g.refuge=true;
+    if (mode==="attacked") f.combat.attacker=1;
+    const p={...pose,x:pose.x+d*Math.cos(angle),y:pose.y+d*Math.sin(angle)};
+    if (mode==="out of reach") {p.x-=6*Math.sin(angle);p.y+=6*Math.cos(angle);}
+    if (mode==="other room") p.objCellId=0x32120100;
+    f.h.TryGetObjectPosition=()=>p;
+    f.step(1100);
+    assert.equal(f.events.some(e=>e.type==="outcome" && e.reason==="portal path"),mode==="crossing",mode);
+    assert.deepEqual(f.calls,[]);
+  }
+});
+
+test("a free walk routes around a visible portal or stops if it cannot verify a way around",()=>{
+  for (const mode of ["visible","missing geometry","goal occupied"]) {
+    const rows={},f=scene(rows),{c,h,events}=f,{pose}=h.snap,{router}=c.bot;
+    Object.assign(pose,{x:80,y:80});
+    const {s}=flightFixture();
+    s.terrainHeightAt=()=>pose.z;
+    if (mode!=="missing geometry") h.s=s;
+    f.step(500);
+    const g=c.goal;
+    const p={...pose,x:(pose.x+g.x)/2,y:(pose.y+g.y)/2};
+    if (mode==="goal occupied") Object.assign(p,{x:g.x,y:g.y});
+    rows[52]={flags:0x40000,itemType:65536,wcid:879};
+    h.TryGetObjectPosition=()=>p;
+    router.cancel();
+    g.moving=false;
+    f.step(1100);
+    if (mode==="visible") {
+      const bypass=events.find(e=>e.type==="portal-detour");
+      assert.ok(bypass?.steps>0);
+      assert.equal(router.route.length,bypass.steps+1);
+      assert.equal(router.route.at(-1).x,g.x);
+      assert.equal(router.route.at(-1).y,g.y);
+      assert.ok(router.route.every((leg,i)=>!crossesOpening(i?router.route[i-1]:pose,leg,[portalDisk(p)])));
+    } else {
+      assert.equal(router.state,"IDLE");
+      assert.ok(events.some(e=>e.type==="outcome" && e.reason==="portal path"));
+    }
+    assert.deepEqual(f.calls,[]);
+  }
+});
+
+import { smallShare } from "../rynth/cybernetic/player_field.js";
+
+function longLevel(f) {
+  const {memory:m,now}=f, db=m.encounters;
+  db.levelPace={start:{at:now-3600000,level:m.level,paid:10,linkedXp:900},recent:[]};
+  db.paid=260;
+  db.xp=900+250*81;
+  return db;
+}
+
+test("a small reward is relative to credited combat XP and time on this or the last full level",()=>{
+  const f=progressPair(), db=longLevel(f), {memory:m,now}=f;
+  const cheap=(price=81)=>smallShare(db,m.level,now,price);
+  assert.equal(cheap(),true);
+  assert.equal(cheap(162),false);
+  assert.equal(cheap(0),false);
+  db.paid=30;
+  assert.equal(cheap(),false);
+  db.paid=260;
+  db.levelPace.start.at=now-30000;
+  assert.equal(cheap(),false);
+  db.levelPace.recent=[{from:m.level-1,to:m.level,ms:4500000,paid:250,linkedXp:250*81}];
+  assert.equal(cheap(),true);
+  assert.equal(cheap(150),false);
+  db.levelPace.recent[0].from--;
+  assert.equal(cheap(),false);
+  delete db.levelPace;
+  assert.equal(cheap(),false);
+});
+
+test("a prolonged run of cheap wins releases distant voluntary chases for a short search",()=>{
+  for (const mode of ["ready","unknown","close","peer","paid","few","recent danger","low","hurt",
+      "tired","variable","weak evidence","expired","no clock","new level","trip","attacked","locked"]) {
+    const rows={1:{name:"1",flags:20,wcid:318,distance:39,level:10}};
+    const f=progressPair(0,rows),{memory:m,c,combat,now,step,events}=f;
+    const db=longLevel(f);
+    if (mode==="unknown") rows[1].wcid=319;
+    if (mode==="close") rows[1].distance=18;
+    if (mode==="peer") rows[1].level=22;
+    if (mode==="paid") m.discovery.yields[318].mean=141;
+    if (mode==="few") m.discovery.yields[318].n=2;
+    if (mode==="recent danger") m.recentDeaths=[now-30000];
+    if (mode==="low") c.pack=()=>({free:14,kitUses:4});
+    if (mode==="hurt") c.stats.vitals[1].current=91;
+    if (mode==="tired") c.stats.vitals[3].current=72;
+    if (mode==="variable") m.types[318]={variable:true};
+    if (mode==="weak evidence") db.baselines={};
+    if (mode==="expired") m.discovery.smaller.at=now-24000;
+    if (mode==="no clock") delete db.levelPace;
+    if (mode==="new level") db.levelPace.start.level--;
+    if (mode==="trip") m.discovery.outing={home:{...f.pose},start:now-500,radius:300,mean:81};
+    if (mode==="attacked") combat.attacker=1;
+    if (mode==="locked") combat.locked=1;
+    step(now);
+    const skipped=events.some(e=>e.type==="decision" && e.passedChases===1);
+    assert.equal(skipped,mode==="ready",mode);
+    if (mode==="ready") {
+      assert.notEqual(c.goal?.kind,"hunt");
+      assert.equal(combat.allowTarget(1,39),false);
+    }
+    if (["ready","paid","expired","unknown","few"].includes(mode))
+      assert.equal(combat.allowTarget(1,20),true,mode);
+  }
+});
+
+test("cheap rewards keep a new direction competitive immediately after entering a new block",()=>{
+  for (const mode of ["cheap","fast","large","recovering"]) {
+    const f=progressPair(),{memory:m,now,first,other,choose}=f;
+    const db=longLevel(f);
+    m.discovery.blocks.last=now-1000;
+    if (mode==="fast") db.levelPace.start.at=now-10000;
+    if (mode==="large") m.discovery.smaller.total*=2;
+    if (mode==="recovering") m.lossAt=now-20000;
+    assert.equal(choose()===other,mode==="cheap",mode);
+    assert.equal(first.score,62);
+  }
+});
+
+test("a cheap patch has to improve rate or pay before it can end a wider search",()=>{
+  for (const mode of ["same","faster","better","ordinary","peer"]) {
+    const f=progressPair(),{memory:m,pose,now,c}=f;
+    if (mode!=="ordinary") longLevel(f);
+    const model=c.interactions.model;
+    m.discovery.smaller={start:now-300100,at:now-500,kills:20,lower:20,high:10,total:1620};
+    c.now=now;
+    const trip=model.outing(pose,true,false);
+    assert.ok(trip?.lowCost);
+    pose.objCellId+=0x02000000;
+    for (let i=0;i<3;i++) {
+      c.now=m.metrics.lastXpMs=now+40000+i*(mode==="faster"?9000:15000);
+      c.award({pose,wcid:601,gain:mode==="better"?95:81,creatureLevel:mode==="peer"?22:10});
+    }
+    assert.equal(model.promisingGround(),mode!=="same",mode);
+    if (mode==="same") {
+      assert.equal(model.outing(null,true,false),trip);
+      assert.equal(trip.back,undefined);
+    }
+  }
+});

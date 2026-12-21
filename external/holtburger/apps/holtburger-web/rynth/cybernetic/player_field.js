@@ -233,6 +233,18 @@ export function openHeading(map,pose,bearing) {
   return heading;
 }
 
+// Count only XP matched to the player's own wins. A partial level is
+// a lower bound. A last complete level supplies continuity at level-up.
+// No XP table or fixed price for a kill is needed.
+export function smallShare(db,level,now,reward) {
+  const pace=db?.levelPace, start=pace?.start;
+  if (!(level>0 && start?.level===level && start.at>=0 && start.at<=now && reward>0)) return false;
+  const slow=(ms,paid,xp)=>ms>=3600000 && paid>=64 && Number.isFinite(xp) && xp>=200*reward;
+  if (slow(now-start.at,db.paid-start.paid,db.xp-start.linkedXp)) return true;
+  const last=pace.recent?.at(-1);
+  return !!(last?.to===level && last.from===level-1 && slow(last.ms,last.paid,last.linkedXp));
+}
+
 // A well-paid route is worth returning to. When a routine old site
 // wins the short-term ranking, compare it with already eligible steps
 // that also make progress. Never create an action or cross a task.
@@ -249,10 +261,11 @@ export function onwardChoice(choices,m,pose,now,siteLevel) {
   if (!site || site.at!==first.at || !(site.kills>0 && site.xp>0)) return first;
   const level=siteLevel(site), mean=t?t.mean:run?.total/run?.kills;
   if (!(level>0 && level<.7*m.level && mean>0 && site.xp/site.kills<=1.1*mean)) return first;
+  const cheap=!t && smallShare(m.encounters,m.level,now,mean);
   if (t ? !t.lowCost || t.back || t.unsafe || t.dry || t.peer || t.sought ||
       !(now>=t.start && now-t.start<t.outbound) :
       !(run?.lower>=10 && run.lower>=.85*run.kills && run.high<.8*m.level &&
-        run.at<=now && now-run.at<45000 && now-blocks.last>300000)) return first;
+        run.at<=now && now-run.at<45000 && (cheap || now-blocks.last>300000))) return first;
   if (!roomToExplore(m.encounters,now,m.level)) return first;
   const dest=t?.toward, heading=t?.heading ?? (!dest ? openHeading(blocks,pose,m.bearing) : undefined);
   if (dest ? !(distance(pose,dest)>100) || m.danger[tileOf(dest)]>now : !Number.isFinite(heading)) return first;
@@ -266,7 +279,7 @@ export function onwardChoice(choices,m,pose,now,siteLevel) {
   const prior=along(first);
   if (prior>=.5) return first;
   const rank=g=>g.score+(g.forecast?.adjustment || 0);
-  const budget=t?28:24*unit((now-blocks.last-300000)/600000);
+  const budget=t?28:cheap?24:24*unit((now-blocks.last-300000)/600000);
   let best=first, score=rank(first), compared=0, bonus=0;
   for (let i=1;i<choices.length;i++) {
     const g=choices[i];

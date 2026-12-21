@@ -174,7 +174,7 @@ const legWorld = (leg) => ({ wx: lbBaseX(leg.lb) + leg.x, wy: lbBaseY(leg.lb) + 
 // The disk the straight segment a->b enters first, or null. A segment that
 // starts INSIDE a disk only counts when it heads toward the centre: a walk
 // that begins beside a portal may leave it (WebAC portalAvoid.ts).
-function firstBlockingDisk(a, b, disks, span) {
+export function firstBlockingDisk(a, b, disks, span = PORTAL_FLOOR_SPAN_M) {
   const dx = b.wx - a.wx;
   const dy = b.wy - a.wy;
   const len2 = dx * dx + dy * dy;
