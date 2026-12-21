@@ -52,6 +52,7 @@ function policyDigest() {
   const hash = createHash("sha256");
   const files = ["../bot.js","../webhost.js","../loot_loop.js","../combat_loop.js",
     "player_training.js",
+    "player_challenge.js",
     "../indoor_router.js","../supervisor.cjs","../router.js","../kernel.js","../nav_frame.js",
     "player_signals.js","player_motion.js","player_encounters.js","player_field.js","player_visits.js","player_portals.js","../../plugins/stance-toggle.js",
     "player_book.js","player_magic.js","player_travel.js","../../ui/ac_spell_target_type.js","../../scene3d/spell_range.js",

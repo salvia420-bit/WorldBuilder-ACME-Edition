@@ -4548,16 +4548,22 @@ test("outdoor pressure requires evidence, fades on a dry walk and respects recov
 });
 
 test("outdoor pressure steers actual walks and still accepts an eligible hunt on uniformly easy ground",()=>{
-  for (const kind of ["walk","threat","hunt","return","lead"]) {
+  for (const kind of ["walk","threat","cooling","trial","hunt","return","lead"]) {
     const rows={},f=paidField(0,12,rows),{memory:m,now}=f;
-    if (kind==="threat") rows[9]={name:"9",wcid:808,level:41,flags:20,distance:60};
+    // Level 41 is exactly the first trial ceiling for this history.
+    if (["threat","cooling","trial"].includes(kind))
+      rows[9]={name:"9",wcid:808,level:kind==="threat"?42:41,flags:20,distance:60};
+    if (kind==="cooling") m.cooldown.challenge=now+1000;
     if (kind==="hunt") rows[9]={name:"9",wcid:318,level:12,flags:20,distance:-16};
     if (kind==="return" || kind==="lead") m.discovery.outing={start:now-10000,home:f.at(-100),
       radius:480,peak:100,lowCost:true,back:kind==="return",...(kind==="lead" && {toward:f.at(-140)})};
     m.bearing=0;
     f.step(now);
     const g=f.c.goal;
-    if (kind==="walk" || kind==="threat") {
+    if (kind==="trial") {
+      assert.equal(g.kind,"hunt");
+      assert.equal(g.challenge.limit,41);
+    } else if (kind==="walk" || kind==="threat" || kind==="cooling") {
       assert.equal(g.kind,"scout",kind);
       assert.equal(g.coverageDrive,100);
       assert.ok(kind==="walk"?Math.cos(g.bearing)>.7:Math.abs(Math.cos(g.bearing))<.3);
@@ -5517,6 +5523,190 @@ test("a quiet dry interior considers an inspected portal without assuming it is 
     if (mode==="clear") {
       assert.equal(c.goal.key,key);
       assert.equal(memory.portals[key],undefined);
+    }
+  }
+});
+
+test("an isolated measured challenge can be approached and engaged above the ordinary limit",()=>{
+  for (const mode of [2,4,8]) {
+    const row={name:"39",level:38,distance:39,flags:20,wcid:775};
+    const f=paidField(0,10,{39:row},mode),{step,tick,c,pose,now,combat,events}=f;
+    step(now);
+    assert.equal(c.goal?.guid,39,mode);
+    assert.ok(c.goal?.challenge);
+    assert.equal(combat.allowTarget(39,39),false);
+    pose.x+=20;row.distance=19;
+    tick(now+2000);
+    assert.equal(combat.allowTarget(39,19),true);
+    combat.locked=39;combat.attacker=39;
+    pose.x+=16;row.distance=3;
+    tick(now+3900);
+    assert.ok(events.some(e=>e.type==="field-lock" && e.challenge));
+    assert.ok(!f.retreated());
+    row.health=.5;
+    tick(now+5500);
+    assert.ok(!f.retreated());
+    c.stats.vitals[1].current=80;
+    tick(now+6100);
+    assert.ok(f.retreated());
+    assert.equal(events.find(e=>e.type==="retreat")?.challenge,"reserves");
+    assert.equal(combat.allowTarget(39,3),false);
+  }
+});
+
+import { challengeRange, challengeFor } from "../rynth/cybernetic/player_challenge.js";
+
+test("a harder opponent cannot bypass the first trial requirements",()=>{
+  for (const mode of ["unproven","too high","recent loss","no room","estimate","cooling","other mode",
+    "risk","crowd","crossing","tired","out of kits","wounded","attacked","changing type","previous death","stale"]) {
+    const row={name:"39",level:38,distance:39,flags:20,wcid:775};
+    const rows={39:row}, f=paidField(0,10,rows),{step,c,pose,now,combat,memory:m}=f;
+    if (mode==="unproven") m.encounters.baselines={};
+    if (mode==="too high") row.level=65;
+    if (mode==="recent loss") m.lossAt=now-5500;
+    if (mode==="previous death") m.recentDeaths=[now-300000];
+    if (mode==="no room") row.distance=9;
+    if (mode==="cooling") m.cooldown.challenge=now+1;
+    if (mode==="other mode") combat.mode=8;
+    if (mode==="risk") m.cooldown["risk:775"]=now+8000;
+    if (mode==="crowd") rows[40]={name:"40",level:12,distance:45,flags:20,wcid:773};
+    if (mode==="crossing") {
+      row.distance=58;
+      rows[40]={name:"40",level:12,distance:29,flags:20,wcid:773};
+    }
+    if (mode==="estimate") {m.types[775]={level:38};row.level=0;}
+    if (mode==="tired") c.stats.vitals[3].current=74;
+    if (mode==="out of kits") c.pack=()=>({free:15,kitUses:3});
+    if (mode==="wounded") c.stats.vitals[1].current=94;
+    if (mode==="attacked") combat.attacker=3;
+    if (mode==="changing type") m.types[775]={level:37};
+    step(now+(mode==="stale"?130000:0));
+    assert.ok(!f.events.some(e=>e.type==="error"),mode);
+    assert.ok(!c.goal?.challenge,mode);
+    assert.equal(combat.allowTarget(39,16),false,mode);
+    if (mode==="estimate") assert.ok(f.ids.includes(39));
+  }
+});
+
+test("a tougher trial stops on a changed target, company, stalled progress or repeated misses",()=>{
+  for (const mode of ["changed","missing","crowd","mode","missed","stalled","winning","late crowd"]) {
+    const row={name:"39",level:38,distance:39,flags:20,wcid:775};
+    const rows={39:row}, f=paidField(0,10,rows),{step,tick,c,pose,now,combat,events}=f;
+    step(now);
+    assert.ok(c.goal?.challenge);
+    pose.x+=20;row.distance=19;
+    if (mode==="late crowd") {
+      rows[40]={name:"40",level:10,distance:29,flags:20,wcid:553};
+      step(now+1500);
+      assert.ok(!c.goal?.challenge);
+      assert.equal(combat.allowTarget(39,19),false);
+      continue;
+    }
+    combat.locked=39;tick(now+2000);
+    if (mode==="changed") row.level++;
+    if (mode==="missing") row.level=0;
+    if (mode==="mode") combat.mode=4;
+    if (mode==="crowd") rows[40]={name:"40",level:10,distance:29,flags:20,wcid:553};
+    if (mode==="missed") for (let i=0;i<3;i++) c.encounters.event({
+      kind:K.COMBAT_EVENT,text:JSON.stringify({type:"evadedTarget",defenderName:"39"})});
+    if (mode==="winning") row.health=.48;
+    tick(now+ (mode==="stalled" || mode==="winning" ? 10800:3200));
+    assert.equal(f.retreated(),mode!=="winning",mode);
+    if (mode==="winning") {
+      tick(now+23000);
+      assert.ok(f.retreated());
+    }
+    assert.ok(events.find(e=>e.type==="retreat")?.challenge,mode);
+    assert.ok(f.memory.cooldown["risk:775"]>c.now,mode);
+  }
+});
+
+test("only replicated measured and profitable wins raise the next challenge limit",()=>{
+  for (const mode of ["fair","unpaid","estimated","cheap","injury","different style","too few"]) {
+    const {c,memory:m,combat,now}=paidField(),study=c.encounters;
+    const candidate={level:42,wcid:990,guid:56};
+    assert.equal(challengeFor(challengeRange(m,now),candidate,m),undefined);
+    if (mode==="different style") combat.mode=8;
+    for (let i=0;i<3;i++) {
+      c.now+=2500;
+      const actor={guid:55,wcid:777,level:(mode==="estimated" && i>0)?undefined:39,at:c.now};
+      study.begin();study.see(actor,"other");study.track(actor);
+      study.event({kind:K.COMBAT_EVENT,text:JSON.stringify({type:"damageDealt",defenderName:"Other",damage:45})});
+      if (mode==="injury") study.event({kind:K.VITAL_HEALTH,u32:64,u32b:100,f32:100});
+      c.now+=2000;study.kill(actor.guid,1);
+      if (mode!=="unpaid" && !(mode==="too few" && i===2))
+        study.award({wcid:777,gain:mode==="cheap"?20:520});
+    }
+    if (mode==="different style") {combat.mode=2;m.encounters.mode=2;}
+    const range=challengeRange(m,c.now);
+    assert.equal(!!challengeFor(range,candidate,m),mode==="fair",mode);
+    const repeat=challengeFor(range,{...candidate,wcid:777,level:39},m);
+    assert.equal(!!repeat?.proven,mode==="fair",mode);
+    if (mode==="cheap") assert.equal(repeat,undefined);
+  }
+});
+
+test("a first measured success can be revisited without raising unrelated opponents after a low-level run",()=>{
+  const f=paidField(),{c,memory:m,now,pose}=f,study=c.encounters;
+  const p={wcid:512,guid:301,level:39,at:now};
+  c.now=now;study.begin();study.see(p,"tested");study.track(p);
+  study.event({kind:K.COMBAT_EVENT,text:JSON.stringify({type:"damageDealt",defenderName:"Tested",damage:45})});
+  c.now+=3000;study.kill(p.guid,1);
+  c.award({wcid:512,gain:480,creatureLevel:39,pose});
+  assert.equal(m.discovery.smaller,undefined);
+  m.cooldown.challenge=c.now+30000;
+  assert.equal(challengeFor(challengeRange(m,c.now),p,m),undefined);
+  c.now+=35000;
+  const r=challengeRange(m,c.now);
+  assert.ok(r.limit<p.level);
+  assert.equal(challengeFor(r,{...p,guid:302},m)?.proven,false);
+  assert.equal(challengeFor(r,{...p,guid:302,wcid:513},m),undefined);
+  assert.equal(challengeFor(r,{...p,guid:302,level:40},m),undefined);
+});
+
+test("a fresh credit window can pause a voluntary outdoor walk without touching travel or combat",()=>{
+  for (const mode of ["quiet","threat","interaction","refuge","paid trip","guid","stale","new quote","inside"]) {
+    const f=student();
+    const rows=mode==="threat"?{20:{wcid:206,flags:20,distance:25,level:14}}:{};
+    const {tick,step,h,c,memory:m,events}=scene(rows);
+    Object.assign(h,f.host);
+    f.stats.vitals={...c.stats.vitals,5:{current:30,max:30}};
+    Object.assign(c.stats,f.stats);
+    Object.assign(m.encounters,f.memory.encounters);
+    Object.assign(m.magic,f.memory.magic);
+    m.magic.spells[50].at=0;
+    m.level=c.stats.level;
+    f.balance(13,"session");
+    let panelReads=0;
+    h.TryGetTrainingOptions=()=>{panelReads++;return f.panel;};
+    tick(1000);tick(2000);tick(3000);
+    assert.equal(panelReads,0);
+    assert.equal(events.filter(e=>e.type==="training-wait").length,1);
+    f.balance(13);
+    tick(4010);
+    assert.equal(panelReads,1);
+    const pose=h.snap.pose, router=c.bot.router;
+    if (mode==="inside") pose.objCellId=0x51001101;
+    const g=c.goal={...pose,x:pose.x+45,kind:"scout",key:"scout:example",moving:true,start:4200};
+    if (mode==="interaction") g.contact=true;
+    if (mode==="guid") g.guid=441;
+    if (mode==="refuge") g.refuge=true;
+    if (mode==="paid trip") m.discovery.outing={home:{...pose},start:4300,radius:300};
+    if (mode==="stale") f.balance(13,"session");
+    if (mode==="new quote") f.panel.find(r=>r.id===900).cost++;
+    router.follow([{lb:g.objCellId,x:g.x,y:g.y,z:g.z}]);
+    step(5650);
+    assert.equal(f.calls.length,mode==="quiet"?1:0,mode);
+    if (mode==="quiet") {
+      assert.equal(m.pending.kind,"train");
+      assert.equal(c.goal,g);
+      assert.equal(g.moving,false);
+      assert.equal(router.state,"IDLE");
+      f.skills[900].training=2;f.balance(8);
+      step(6800);
+      assert.equal(m.pending,null);
+      assert.equal(router.state,"WALK");
+      assert.equal(c.goal,g);
     }
   }
 });

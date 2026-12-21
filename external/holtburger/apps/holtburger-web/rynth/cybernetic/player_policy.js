@@ -13,12 +13,13 @@ export function hostile(flags, type) {
 
 // Risky probes are short, close, solitary, and require a way back.
 // A disappearing level never licenses an otherwise unsafe pull.
-export function engage(p, {hp, stamina, level, crowd, retreat, escaping, ready, defended, probing, waiting}) {
+export function engage(p, {hp, stamina, level, crowd, retreat, escaping, ready, defended, probing, waiting, challenge}) {
   if (!ready || escaping || !p || p.kind !== "creature" || !(p.distance >= 0) ||
       !hostile(p.flags,p.type) || hp < .5 || stamina < .18) return false;
   if (defended && p.distance < 5) return true;
   if (p.avoid || hp < .72 || stamina < .4 || crowd > 2 || !(level > 0)) return false;
-  if (p.level > 0) return p.level <= Math.max(level + 1, level * 1.2) && p.distance <= 24;
+  if (p.level > 0) return (p.level <= Math.max(level + 1, level * 1.2) ||
+    p.level===challenge && p.level<=2.5*level) && p.distance <= 24;
   return !!(retreat && !waiting && crowd === 1 && hp >= (probing ? .8 : .92) &&
     stamina >= (probing ? .55 : .75) && p.distance <= 7);
 }

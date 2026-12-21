@@ -87,9 +87,13 @@ function balance(h) {
 
 export function skillTraining(c,issue,owned) {
   const {bot:{host:h},memory:m,emit}=c;
-  let next=c.now+3000, quote, signature, notice;
+  let next=c.now+500, quote, signature, notice;
   function wait(reason) {
     if (notice!==reason) emit("training-wait",{reason});
+    if (reason==="credits" || reason==="sheet") {
+      next=c.now+1000;
+      signature=undefined;
+    }
     notice=reason;
   }
   function sheet() {
@@ -135,6 +139,9 @@ export function skillTraining(c,issue,owned) {
     const last=m.training?.last;
     if (last && (c.now-last.at<60000 || !(m.encounters?.paid>=last.paid+3))) return;
     quote=undefined;
+    // A private balance can reappear for only a few seconds. Check
+    // the scalar once a second while missing, without reloading prices.
+    if (notice==="credits" && balance(h)==null) return wait("credits");
     const plan=read(items);
     if (!plan) return;
     notice=undefined;

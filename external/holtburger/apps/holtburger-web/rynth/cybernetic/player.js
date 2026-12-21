@@ -15,6 +15,7 @@ import { doorWalls } from "./doors.js";
 import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
+import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
 import { fieldPressure } from "./player_field.js";
 import { portalVisits } from "./player_visits.js";
 import { needsQuest } from "./player_portals.js";
@@ -74,13 +75,13 @@ export function drivePlayer(c) {
   const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
   // A clear destination can still take the player straight through a
   // threat. Only penalize movement that closes on it, never moving away.
-  function crossings(from,to,threats,clearance=14) {
+  function crossings(from,to,threats,clearance=14,except) {
     if (isEnvCellId(from.objCellId) || isEnvCellId(to.objCellId)) return 0;
     const [x,y]=xy(from), [u,v]=xy(to), dx=u-x, dy=v-y, len=dx*dx+dy*dy;
     if (!len) return 0;
     let count=0;
     for (const p of threats) {
-      if (p.kind!=="creature" || isEnvCellId(p.objCellId)) continue;
+      if (p.kind!=="creature" || isEnvCellId(p.objCellId) || except && p.guid===except) continue;
       const [a,b]=xy(p), rx=a-x, ry=b-y;
       const t=Math.min(1,(dx*rx+dy*ry)/len);
       if (t>0 && Math.hypot(rx-t*dx,ry-t*dy)<clearance) count++;
@@ -289,6 +290,16 @@ export function drivePlayer(c) {
     assess=c.now+600;
     return h.RequestId(guid)!==false;
   }
+  let lastRange, checkedAt;
+  function range() {
+    if (checkedAt!==c.now) {
+      lastRange=challengeRange(m,c.now);
+      checkedAt=c.now;
+    }
+    const mode=h.GetCurrentCombatMode?.();
+    const planned=mode>1 ? mode : combat.mode;
+    if (!planned || planned===lastRange?.mode) return lastRange;
+  }
   function survey(pose) {
     live=[];
     study.begin();
@@ -433,7 +444,13 @@ export function drivePlayer(c) {
     // Another spawn's level can justify an appraisal, never a distant
     // charge. Spend spare assessment capacity on one promising candidate.
     if (quiet) {
-      const prospect=live.find(p=>p.kind==="creature" && !p.avoid && p.distance>24 &&
+      // An estimated higher level justifies asking for the individual's
+      // actual sheet. It never admits the opponent to a trial.
+      const harder=live.find(p=>p.kind==="creature" && p.estimate>m.level*1.2 &&
+        p.distance<=60 && !p.avoid && canAssess(range(),p.wcid,p.estimate) &&
+        !isEnvCellId(pose.objCellId) && !isEnvCellId(p.objCellId) &&
+        due(p.guid,idKey(p),15000));
+      const prospect=harder || live.find(p=>p.kind==="creature" && !p.avoid && p.distance>24 &&
         p.distance<=80 && p.estimate>0 && p.estimate<=m.level*1.2);
       if (prospect) request(prospect.guid,idKey(prospect),15000);
     }
@@ -557,6 +574,18 @@ export function drivePlayer(c) {
       !live.some(t=>t.kind==="creature" && (!isEnvCellId(t.objCellId) && t.distance<48 ||
         combat.recentAttacker(h.TryGetObjectName(t.guid))));
   }
+  // Only a selected, freshly measured individual can use the higher
+  // limit. All other creatures still count as obstacles on this walk.
+  const company=p=>live.some(q=>q.kind==="creature" && q.guid!==p.guid &&
+    (q.distance<18 || distance(q,p)<20));
+  function clearTrial(p) {
+    const pose=h.snap.pose;
+    return p?.kind==="creature" && p.distance<=60 && !p.avoid && !throughGroup(p) &&
+      !isEnvCellId(pose.objCellId) && !isEnvCellId(p.objCellId) &&
+      safe && !isEnvCellId(safe.objCellId) && c.now-safe.at<90000 &&
+      distance(pose,safe)<65 && distance(safe,p)>18 && tile(safe)!==tile(p) && clearSpot(safe) &&
+      !exposed(pose,safe,live) && !company(p) && !crossings(pose,p,live,14,p.guid);
+  }
   function allowed(row) {
     if (practice.busy()) return false;
     const probing=fight?.guid===row.guid && fight.probe;
@@ -583,7 +612,8 @@ export function drivePlayer(c) {
       row.level<=1.2*c.stats?.level && hp()>=.8 && stam()>=.55;
     return engage({...row,level:levelOf(row)},{hp:hp(),stamina:stam(),level:c.stats?.level,
       ready:ready() && !m.pending && (!rest || counter), escaping:!!escape, probing,
-      defended,
+      defended,challenge:sameChallenge(c.goal,row) && (combat.locked===row.guid ||
+        hp()>=.96 && stam()>=.8 && clearTrial(row)) ? c.goal.challenge.level : undefined,
       retreat:safe && distance(h.snap.pose,safe)>5 && distance(h.snap.pose,safe)<65,
       waiting:!probing && (blocked("probe") || asked==null || c.now-asked<3000),
       crowd});
@@ -863,18 +893,27 @@ export function drivePlayer(c) {
     }
     if (locked && (locked.guid!==lastLock || fight && fight.wcid!==locked.wcid)) {
       fight={...locked,start:c.now,startHp:hp(),probe:!levelOf(locked)};
+      if (sameChallenge(c.goal,locked)) {
+        fight.challenge=c.goal.challenge;
+        if (!fight.challenge.proven) m.cooldown.challenge=c.now+60000;
+      }
       if (fight.probe) m.cooldown.probe=c.now+120000;
       if (c.goal && c.goal.guid!==fight.guid) c.finish("contact");
       emit("field-lock",{wcid:locked.wcid,level:locked.level,estimate:locked.estimate,player:m.level,probe:fight.probe,
-        distance:locked.distance,attacking:combat.underAttack(),...(rest && {recovering:true})});
+        distance:locked.distance,attacking:combat.underAttack(),...(rest && {recovering:true}),
+        ...(fight.challenge && {challenge:fight.challenge})});
     }
     lastLock=locked?.guid;
     if (!locked) fight=undefined;
     if (fight) fight.probe=!levelOf(locked);
-    const risk=fight && (levelOf(locked)>Math.max(m.level+1,1.2*m.level) || losing(locked));
+    const failed=fight?.challenge && stopChallenge(fight,locked,hp(),stam(),c.now-fight.start,
+      study.exchange(locked),company(locked));
+    const risk=fight && (fight.challenge ? failed :
+      levelOf(locked)>Math.max(m.level+1,1.2*m.level) || losing(locked));
     const threat=live.find(p=>p.kind==="creature" && p.distance<=10);
     if (!escape && (risk || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
-        (threat && levelOf(threat)>1.2*m.level && threat.distance<6 && combat.underAttack()))) {
+        (threat && levelOf(threat)>1.2*m.level && !sameChallenge(fight,threat) &&
+          threat.distance<6 && combat.underAttack()))) {
       const local=!!(fight && c.now-fight.start>35000 && hp()>=.9 && stam()>=.7 &&
         !isEnvCellId(pose.objCellId) && study.harmlessTimeout(locked));
       warn(fight || threat,local);
@@ -883,6 +922,7 @@ export function drivePlayer(c) {
       escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid};
       const exchange=locked && study.exchange(locked);
       emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,
+        ...(failed && {challenge:failed}),
         ...(local && {local:true}),...(exchange && {exchange})});
       study.finish("retreats");
       practice.abort("retreat");
@@ -920,7 +960,8 @@ export function drivePlayer(c) {
       c.finish("withdrawn");
       emit("retreat-end");
     }
-    if (!threat && !combat.underAttack() && !escape && hp()>.85 && (!safe || distance(safe,pose)>14))
+    if (!threat && !combat.underAttack() && !escape && !c.goal?.challenge && !fight?.challenge &&
+        hp()>.85 && (!safe || distance(safe,pose)>14))
       safe={...coord(pose),at:c.now};
     if (!escape && isEnvCellId(pose.objCellId) && hp()>.85 && !combat.underAttack() && clearSpot(pose)) {
       const key=tile(pose);
@@ -1019,7 +1060,7 @@ export function drivePlayer(c) {
         if (cutsGroup(pose,g)) return;
         g.skirt=true;
       }
-      const risk=indoor?0:crossings(pose,g,hazards);
+      const risk=indoor?0:crossings(pose,g,hazards,14,g.challenge && g.guid);
       if (risk) {
         if (g.kind==="hunt" && !combat.underAttack()) return;
         priority-=80+(escape?24*(risk-1):0);
@@ -1075,9 +1116,24 @@ export function drivePlayer(c) {
     if (!escape) {
       social.goals(add);
       for (const g of returns) add(g,g.guid?112:96);
+      const trial=!redirect && !indoor && !rest && !shop && !m.pending && !armor.busy() &&
+        !practice.busy() && !busyLoot() && !combat.locked && !combat.underAttack() &&
+        hp()>=.96 && stam()>=.8 && !returns.length && !interested() && !social.seeking() &&
+        !social.lootTask() && !m.discovery?.outing?.back && !m.discovery?.outing?.toward &&
+        live.some(p=>p.kind==="creature" && p.level>1.2*m.level && p.distance<=60) &&
+        c.pack().kitUses>=6 && range();
       for (const p of live) {
         const key=objectKey(p);
         if (p.kind==="creature") {
+          if (trial && !social.wantsHunt(p.guid)) {
+            const challenge=challengeFor(trial,p,m);
+            if (challenge && clearTrial(p) && !passBy(p)) {
+              const payoff=model.payoff(p.wcid), matchup=study.score(p);
+              add({...p,kind:"hunt",key,challenge,payoff,matchup},
+                priorities.peer+payoff+matchup-(challenge.proven?0:6));
+              continue;
+            }
+          }
           const peer=levelOf(p)>=.8*m.level && levelOf(p)<=1.2*m.level;
           const enter=!indoor && isEnvCellId(p.objCellId);
           // Only walk toward a distant foe if it has a measured, safe level.
@@ -1154,8 +1210,9 @@ export function drivePlayer(c) {
       const free=!escape && !redirect && !combat.locked &&
         !options.some(g=>g.guid || g.interaction || g.contact || g.returnPortal);
       const idle=free && !combat.underAttack();
+      const other=options.some(g=>g.challenge) ? nearby.filter(p=>!options.some(g=>sameChallenge(g,p))) : nearby;
       const unsafe=hp()<.8?"health":stam()<.5?"stamina":suppliesLow()?"supplies":
-        nearby.length && !skirting ? (nearby.some(p=>p.avoid || levelOf(p)>1.2*m.level)?"hazard":"group") : false;
+        other.length && !skirting ? (other.some(p=>p.avoid || levelOf(p)>1.2*m.level)?"hazard":"group") : false;
       const provisioned=idle && hp()>=.92 && c.pack().kitUses>=6;
       if (!redirect && recoverForTravel(provisioned && !unsafe && model.canExplore(ground) &&
           !live.some(p=>p.kind==="creature" && p.distance<30))) return;
@@ -1324,7 +1381,7 @@ export function drivePlayer(c) {
         (g.kind==="scout" || g.kind==="revisit" || g.kind==="hunt" && !combat.underAttack())) {
       const leg=router.route?.[router.leg];
       const step=leg?.lb ? {...leg,objCellId:leg.lb} : g;
-      if (exposed(pose,step,hard)) return c.finish("unsafe","hazard");
+      if (crossings(pose,step,hard,14,g.challenge && g.guid)) return c.finish("unsafe","hazard");
     }
     if (g.returnPortal) {
       if (!travelReady()) return c.finish("unsafe");
@@ -1343,7 +1400,9 @@ export function drivePlayer(c) {
       if (g.accessLead && !g.issued && (!safeEnquiry(g) || !social.currentLead(g))) return c.finish("contact");
       if (social.act(g,pose,issue)!==false) return;
     } else if (g.guid && !target) return c.finish("lost");
-    if (g.kind==="hunt" && (target.avoid || target.level>1.2*m.level || throughGroup(target) && combat.locked!==target.guid ||
+    if (g.challenge && (!sameChallenge(g,target) || !clearTrial(target) || hp()<.96 ||
+        stam()<.8 || combat.underAttack())) return c.finish("unsafe","challenge");
+    if (g.kind==="hunt" && (target.avoid || target.level>1.2*m.level && !g.challenge || throughGroup(target) && combat.locked!==target.guid ||
         target.distance>24 && !target.level)) return c.finish("unsafe");
     const entering=g.kind==="hunt" && g.enter && !isEnvCellId(pose.objCellId);
     if (entering && (target.objCellId!==g.objCellId || !inspectEntrance(target,!!g.streetStep) ||
@@ -1469,7 +1528,7 @@ export function drivePlayer(c) {
   }
   function quietForItems(range) {
     return !rest && !shop && !escape && !m.armorTrial && !combat.locked && !combat.underAttack() &&
-      !busyLoot() && !c.goal?.interaction && !c.goal?.returnPortal && !c.goal?.untried && !c.goal?.repeatVisit && !c.goal?.issued &&
+      !busyLoot() && !c.goal?.challenge && !c.goal?.interaction && !c.goal?.returnPortal && !c.goal?.untried && !c.goal?.repeatVisit && !c.goal?.issued &&
       !live.some(p=>p.kind==="creature" && p.distance<range);
   }
   function practiceSafe(rested=true) {
@@ -1527,6 +1586,19 @@ export function drivePlayer(c) {
       stop();
       return;
     }
+    // The private credit property can be brief. A free field walk can
+    // pause on clear ground for an independently verified purchase.
+    // Issue stops the router. The next step replans the same walk.
+    const g=c.goal;
+    const freeWalk=g?.moving && router.state==="WALK" && !isEnvCellId(pose.objCellId) &&
+      !isEnvCellId(g.objCellId) && !g.contact && !g.plan && !g.refuge && !g.guid &&
+      (g.kind==="scout" || g.kind==="revisit");
+    if (mode===1 && (!g && router.state!=="WALK" && router.state!=="PORTAL" || freeWalk) &&
+        !loading && !returns.length && !m.discovery?.outing && practiceSafe() && !interested() &&
+        !social.lootTask() && training.step(items)) {
+      if (freeWalk) g.moving=false;
+      return;
+    }
     if (mode===1 && practiceSafe(false) && practice.plan(items,known,stam()>=.75)) {
       stop();
       return;
@@ -1538,9 +1610,6 @@ export function drivePlayer(c) {
       if (lesson) return issue(lesson,()=>h.UseObject(lesson.guid));
     }
     if (mode===1 && consolidate()) return;
-    if (mode===1 && !c.goal && router.state!=="WALK" && router.state!=="PORTAL" && !loading &&
-        !returns.length && !m.discovery?.outing && practiceSafe() && !interested() &&
-        !social.lootTask() && training.step(items)) return;
     if (["scout","leave","revisit"].includes(c.goal?.kind) && !c.goal.returnPortal &&
         (interested() || returns.length) && !combat.underAttack()) {
       choose(pose,true);

@@ -66,7 +66,7 @@ export {valid as currentEncounter};
 // across opponents. Keep constant storage, including the weight decay.
 const direct=g=>g?.kind==="hunt" && g.guid && g.wcid && g.level>0 && g.objCellId &&
   !isEnvCellId(g.objCellId) && g.distance>=24 && g.distance<=72 && !g.enter &&
-  !g.objective && !g.plan && !g.interaction && !g.quest && !g.detours &&
+  !g.objective && !g.plan && !g.interaction && !g.quest && !g.detours && !g.challenge &&
   !g.returnPortal && !g.hazard && !g.crowded && !g.avoid;
 const fresh=(a,now)=>a && now>=a.at && now-a.at<STALE;
 function timing(row,now,limit,values) {
@@ -101,6 +101,7 @@ function update(table,key,now,level,enemy,fight) {
   const v=row.v;
   if (v[index.bouts]>=32) {
     age(v,rowPairs);
+    if (row.paidMeasured) row.paidMeasured=Math.floor(row.paidMeasured/2);
     for (const mode in row.sources) age(row.sources[mode],sourcePairs);
   }
   for (let i=0;i<v.length;i++) v[i]+=fight.v[i];
@@ -314,7 +315,8 @@ export function encounters(c) {
     const row=update(db.profiles,key,c.now,f.level,f.enemy,f);
     const base=update(db.baselines,f.mode,c.now,f.level,0,f);
     db.bouts++;
-    if (result==="wins") lastWin={row,base,at:c.now,wcid:f.wcid,ms:v[index.ms],walk:f.walk};
+    if (result==="wins") lastWin={row,base,at:c.now,wcid:f.wcid,ms:v[index.ms],walk:f.walk,
+      measured:f.enemy>0 && f.enemy===row.enemy};
   }
   function track(actor) {
     const health=c.stats?.vitals?.[1];
@@ -354,6 +356,7 @@ export function encounters(c) {
     lastWin=undefined;
     if (!win || e.wcid!==win.wcid || c.now-win.at>2500 || !(e.gain>0)) return;
     db.paid++; db.xp+=e.gain;
+    if (win.measured) win.row.paidMeasured=(win.row.paidMeasured || 0)+1;
     timedWin(win,c.now);
     for (const {v} of [win.row,win.base]) {
       v[index.paid]++; v[index.xp]+=e.gain; v[index.paidMs]+=win.ms;
