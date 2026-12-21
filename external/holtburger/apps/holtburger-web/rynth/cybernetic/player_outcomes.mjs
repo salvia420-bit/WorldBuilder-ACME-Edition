@@ -2,7 +2,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { advantage, metrics, PROFILE_LIMIT, currentEncounter } from "./player_encounters.js";
+import { advantage, metrics, PROFILE_LIMIT, currentEncounter, searchOutcomes, searchFields } from "./player_encounters.js";
 import { needsQuest } from "./player_portals.js";
 
 const fraction=(n,d)=>d>0 ? n/d : null;
@@ -58,8 +58,20 @@ export function outcomeReport(state,level,now) {
     if (opponents.length===PROFILE_LIMIT) break;
   }
   opponents.sort((a,b)=>a.ageSeconds-b.ageSeconds);
+  const searchTimes={};
+  for (const outcome of searchOutcomes) {
+    const row=state.searchTimes?.[outcome];
+    if (row) searchTimes[outcome]=Object.fromEntries(searchFields.map(k=>[k,amount(row[k])]));
+  }
+  const levelPace=[];
+  for (const r of state.levelPace?.recent?.slice(-2) || []) {
+    const {from,to,ms,xp}=r;
+    if (![from,to,ms,xp].every(n=>Number.isSafeInteger(n) && n>0) || to!==from+1) continue;
+    levelPace.push({from,to,playedSeconds:ms/1000,xp,xpPerHour:Math.round(3600000*xp/ms),
+      kills:amount(r.kills),deaths:amount(r.deaths),paid:amount(r.paid),linkedXp:amount(r.linkedXp)});
+  }
   return {available:true,level,bouts:state.bouts,paid:state.paid,xp:state.xp,unmatched:state.unmatched,
-    totals,pools,baselines,opponents};
+    totals,pools,baselines,opponents,searchTimes,levelPace};
 }
 
 // Deliberately omit the key, position, raw text, object handles and route.

@@ -201,10 +201,52 @@ export function countResult(db,a,hp,max) {
   }
 }
 
+// One row per terminal outcome across all personal searches. This is
+// independent of matching a corpse to a specific kill or inferring value.
+export const searchOutcomes=["complete","interrupted","walkTimeout","openFailed"];
+const stages=["walkMs","openMs","contentsMs","appraiseMs","confirmMs"];
+const counters=[...stages,"uses","openTimeouts","appraisalTimeouts","pickupTimeouts"];
+export const searchFields=["visits","taken","slow","longestMs",...counters];
+function recordSearch(db,visit) {
+  if (!searchOutcomes.includes(visit.outcome) ||
+      !counters.every(k=>Number.isSafeInteger(visit[k]) && visit[k]>=0)) return;
+  const rows=db.searchTimes ??= {};
+  const row=rows[visit.outcome] ??= Object.fromEntries(searchFields.map(k=>[k,0]));
+  const ms=stages.reduce((sum,k)=>sum+visit[k],0);
+  row.visits++;
+  if (visit.taken===true) row.taken++;
+  if (ms>=8000) row.slow++;
+  row.longestMs=Math.max(ms,row.longestMs);
+  for (const k of counters) row[k]+=visit[k];
+}
+
 export function encounters(c) {
   const {host:h,combat}=c.bot, m=c.memory;
   const db=m.encounters ??= {version:1,streams:{},pools:{},profiles:{},baselines:{},mode:0,
     bouts:0,paid:0,xp:0,unmatched:0};
+  // Observe the cost of a full level only between two consecutive
+  // level-ups. A first login halfway through a level is no starting line.
+  // Count all played time and XP, keeping linked combat income separate.
+  function levelChange(before,continuous) {
+    const {level,lastXp:xp,metrics:r}=m, at=c.now;
+    if (!continuous || !(before>0 && level===before+1 && xp>0 &&
+        Number.isFinite(r.lastXpMs) && at>=r.lastXpMs && at-r.lastXpMs<=2500)) {
+      delete db.levelPace;
+      return;
+    }
+    const start=db.levelPace?.start;
+    const next={level,at,xp,kills:r.kills,deaths:r.deaths,paid:db.paid,linkedXp:db.xp};
+    let recent=[];
+    if (start?.level===before && xp>start.xp && at>start.at &&
+        next.kills>=start.kills && next.deaths>=start.deaths && next.paid>=start.paid &&
+        next.linkedXp>=start.linkedXp) {
+      recent=db.levelPace.recent.slice(-1);
+      recent.push({from:before,to:level,ms:at-start.at,xp:xp-start.xp,
+        kills:next.kills-start.kills,deaths:next.deaths-start.deaths,
+        paid:next.paid-start.paid,linkedXp:next.linkedXp-start.linkedXp});
+    }
+    db.levelPace={start:next,recent};
+  }
   let fight, lastWin, hp, max, debit;
   const attempts=new Map();
   // Transient per-survey index. Two identically named actors are ambiguous,
@@ -439,5 +481,6 @@ export function encounters(c) {
       failed:v[index.evaded]+v[index.missed]+v[index.resisted],
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
-  return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange};
+  return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,
+    searchTiming:visit=>recordSearch(db,visit)};
 }

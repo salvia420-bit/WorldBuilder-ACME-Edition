@@ -387,6 +387,15 @@ export function drivePlayer(c) {
       unknown.find(p=>combat.recentAttacker(h.TryGetObjectName(p.guid)));
     const focus=attacker || unknown.find(p=>p.guid===combat.locked);
     if (focus) request(focus.guid,idKey(focus),6000);
+    // Recovery permits defence only against a measured individual.
+    // A level borrowed from an earlier spawn otherwise prevents both
+    // the normal unknown-actor request and a response to this pursuer.
+    else if (rest && !escape && !m.pending && !combat.locked && combat.underAttack()) {
+      const close=live.filter(p=>p.kind==="creature" && p.distance<13);
+      const p=close[0];
+      if (p?.estimate && counterRange(p,close.length) && combat.recentAttacker(h.TryGetObjectName(p.guid)))
+        request(p.guid,idKey(p),6000);
+    }
     // A long exchange is a reason to question a borrowed level. Leave
     // time for the reply before the ordinary timeout. Only the client
     // can supply a measurement for this individual.
@@ -586,6 +595,9 @@ export function drivePlayer(c) {
       distance(pose,safe)<65 && distance(safe,p)>18 && tile(safe)!==tile(p) && clearSpot(safe) &&
       !exposed(pose,safe,live) && !company(p) && !crossings(pose,p,live,14,p.guid);
   }
+  function counterRange(row,crowd) {
+    return row.distance<5 && crowd===1 && hp()>=.8 && stam()>=.55;
+  }
   function allowed(row) {
     if (practice.busy()) return false;
     const probing=fight?.guid===row.guid && fight.probe;
@@ -608,8 +620,7 @@ export function drivePlayer(c) {
     // A lone pursuer may keep damaging us faster than natural recovery.
     // While resting, admit only the measured attacker already in reach.
     // The ordinary rest still applies when the encounter ends.
-    const counter=rest && defended && row.distance<5 && crowd===1 && row.level>0 &&
-      row.level<=1.2*c.stats?.level && hp()>=.8 && stam()>=.55;
+    const counter=rest && defended && counterRange(row,crowd) && row.level>0 && row.level<=1.2*c.stats?.level;
     return engage({...row,level:levelOf(row)},{hp:hp(),stamina:stam(),level:c.stats?.level,
       ready:ready() && !m.pending && (!rest || counter), escaping:!!escape, probing,
       defended,challenge:sameChallenge(c.goal,row) && (combat.locked===row.guid ||
@@ -651,6 +662,7 @@ export function drivePlayer(c) {
   combat.resyncPeace=true;
   const classifier=loot?.classify;
   const searchPolicy=loot?.allowSearch, onSearchComplete=loot?.onSearchComplete;
+  const onSearchTiming=loot?.onSearchTiming;
   let reserveOnly=false, expectedUntil=0, peaceUntil=0;
   if (loot) {
     loot.optFn=k=>k==="CorpseApproachRangeMin"?1.5:false;
@@ -698,6 +710,10 @@ export function drivePlayer(c) {
       const optional=checkLootUntil<settleLootUntil && c.now<settleLootUntil;
       if (model.searched(e,taken,attempted,optional)) releaseWait();
       onSearchComplete?.call(loot,e,taken,attempted);
+    };
+    loot.onSearchTiming=visit=>{
+      study.searchTiming(visit);
+      onSearchTiming?.call(loot,visit);
     };
     const drop=guid=>{
       const room=packRoom()?.freeItemSlots;
@@ -1650,7 +1666,7 @@ export function drivePlayer(c) {
   c.detach=()=>{
     stop();
     delete combat.allowTarget;
-    if (loot) Object.assign(loot,{classify:classifier,allowSearch:searchPolicy,onSearchComplete});
+    if (loot) Object.assign(loot,{classify:classifier,allowSearch:searchPolicy,onSearchComplete,onSearchTiming});
     combat.preferredTargetFn=oldPreference;
     kernel.aux.slots.splice(kernel.aux.slots.indexOf(slot),1);
   };

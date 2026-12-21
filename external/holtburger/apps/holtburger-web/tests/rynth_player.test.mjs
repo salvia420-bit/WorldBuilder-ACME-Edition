@@ -119,6 +119,39 @@ test("a second XP change requires independent spendable evidence and a continuou
       mode==="late"?[{...target,gain:37,at:3001}]:[],mode);
   }
 });
+test("a partly spendable gain before a kill can only be displaced by a corroborated next sheet",()=>{
+  const target={wcid:347,level:10}, actor=612;
+  for (const mode of ["clear","last","unlocked","late","clock","earlier","second kill","actor","swap",
+      "interrupted","untracked","flat","missing","extra","level","outlay","partial","stale","empty","reset"]) {
+    const log=[],pay=awards(e=>log.push(e));
+    const tick=(at,n,gain,unspentXp,foe=actor,level=10,reset=false)=>
+      pay(at,n,n?target:null,gain,reset,{unspentXp,level},foe,n===1 && mode!=="untracked");
+    tick(100,0,0,81);
+    const first=mode==="flat"?81:85;
+    tick(600,0,42,first);
+    tick(1100,0,0,first,mode==="swap"?actor+1:mode==="interrupted"?0:actor);
+    const afterKill=mode==="outlay"?first-1:first;
+    tick(2600,1,0,afterKill);
+    assert.deepEqual(log,[],mode);
+    if (mode==="stale") tick(2900,0,0,afterKill,0);
+    const after=mode==="missing"?undefined:afterKill+(mode==="partial"?42:mode==="extra"?74:73);
+    const time=mode==="last"?3600:mode==="late"?3601:mode==="clock"?2600:mode==="earlier"?2500:3200;
+    tick(time,mode==="second kill"?1:0,mode==="empty"?0:73,after,mode==="actor"?actor+1:
+      mode==="unlocked" || mode==="last"?0:actor,mode==="level"?11:10,mode==="reset");
+    const valid=["clear","last","unlocked"].includes(mode);
+    assert.deepEqual(log,valid?[{...target,gain:73,at:time,balanceMatch:true,nextSheet:true}]:[],mode);
+    if (valid || mode==="empty") {
+      tick(3700,0,19,after+19,0);
+      assert.equal(log.length,valid?1:0,mode);
+    }
+  }
+  const ordinary=[],pay=awards(e=>ordinary.push(e));
+  pay(10,0,null,0,false,{level:10,unspentXp:30},actor);
+  pay(510,0,null,24,false,{level:10,unspentXp:54},actor);
+  pay(1010,1,target,0,false,{level:10,unspentXp:54},actor,true);
+  assert.deepEqual(ordinary,[{...target,gain:24,at:1010}]);
+});
+
 test("a receipt cannot cross a reset, unknown kill or duplicate, and keeps ordinary packet order",()=>{
   const log=[],pay=awards(e=>log.push(e)),target={wcid:345};
   const sheet=unspentXp=>({unspentXp,level:8});
@@ -491,10 +524,56 @@ function assessmentFixture(rows, memory=freshMemory(123), loot) {
   return {c,combat,ids,events,tick,retreated:()=>events.some(e=>e.type==="retreat")};
 }
 
+test("level pace starts at a witnessed level-up and counts only consecutive full spans",async t=>{
+  const {outcomeReport}=await import("../rynth/cybernetic/player_outcomes.mjs");
+  let now=10000, step;
+  t.mock.method(Date,"now",()=>now);
+  const f=assessmentFixture({}), {bot}=f.c;
+  f.c.detach();
+  bot.kernel.status={looted:0}; bot.kernel.aux.slots=[];
+  const sheet={...f.c.stats,level:7,totalXp:727,unspentXp:80};
+  Object.assign(bot.host,{onTick:fn=>step=fn,onEvent:()=>{},GetPlayerId:()=>98,
+    TryGetPlayerStats:()=>sheet,GetBusyState:()=>0,TryGetPackRoom:()=>({freeItemSlots:32}),
+    GetCurrentCombatMode:()=>1});
+  let c=installController(bot,{seed:124});
+  const tick=(level,totalXp,dt=500)=>{
+    now+=dt;
+    Object.assign(sheet,{level,totalXp});
+    step();
+    assert.ok(!c.sample().events.some(e=>e.type==="error"));
+    const {encounters,elapsed}=c.memory;
+    return outcomeReport(encounters,level,elapsed).levelPace;
+  };
+  assert.deepEqual(tick(7,727),[]);
+  assert.deepEqual(tick(8,750),[]);
+  assert.deepEqual(tick(8,800),[]);
+  const save=structuredClone(c.memory);
+  c.dispose();
+  c=installController(bot,{memory:save});
+  assert.deepEqual(tick(8,800,1800000),[]); // logged out
+  Object.assign(c.memory.encounters,{paid:3,xp:240});
+  Object.assign(c.memory.metrics,{kills:4,deaths:1});
+  assert.deepEqual(tick(9,1050,1500),[{from:8,to:9,xp:300,playedSeconds:2,xpPerHour:540000,
+    kills:4,deaths:1,paid:3,linkedXp:240}]);
+  assert.equal(tick(10,1500).length,2);
+  tick(10,2100);
+  const last=tick(11,2100);
+  assert.deepEqual(last.map(p=>[p.from,p.to,p.xp,p.paid]),[[9,10,450,0],[10,11,600,0]]);
+  assert.equal(c.memory.encounters.levelPace.recent.length,2);
+  assert.deepEqual(tick(13,4000),[]); // skipped level
+  assert.deepEqual(tick(14,5000),[]);
+  assert.deepEqual(tick(15,6250,5000),[]); // unobserved gap at a change
+  assert.deepEqual(tick(16,7650),[]);
+  assert.deepEqual(tick(16,8200,4000),[]); // XP while unsampled
+  assert.deepEqual(tick(17,9000),[]);
+  assert.equal(tick(18,11000).length,1);
+  c.dispose();
+});
+
 test("only a tracked win with matching balances can rescue a second sheet change",t=>{
   let now=10000;
   t.mock.method(Date,"now",()=>now);
-  for (const mode of ["clear","swap","fallback","untracked","pause","unchanged","late"]) {
+  for (const mode of ["clear","next","delayed switch","swap","fallback","untracked","pause","unchanged","late"]) {
     const rows={17:{type:322,level:17,distance:3}};
     const f=assessmentFixture(rows),{bot}=f.c,{host,combat}=bot;
     f.c.detach();
@@ -522,15 +601,22 @@ test("only a tracked win with matching balances can rescue a second sheet change
     now+=mode==="late"?4000:500;
     delete rows[17];
     Object.assign(combat,{locked:0,kills:1,lastKillGuid:17});
+    if (mode==="next" || mode==="delayed switch") {
+      step();
+      assert.equal(c.memory.encounters.paid,0);
+      if (mode==="delayed switch") combat.locked=18;
+      now+=600;
+    }
     Object.assign(sheet,{totalXp:378,unspentXp:sheet.unspentXp+40});
     step();
     const {events,memory}=c.sample();
     assert.equal(events.some(e=>e.type==="error"),false,mode);
     const paid=events.filter(e=>e.type==="combat-yield");
-    assert.equal(paid.length,mode==="clear"?1:0,mode);
+    assert.equal(paid.length,mode==="clear" || mode==="next"?1:0,mode);
     if (paid.length) {
       assert.equal(paid[0].gain,40);
       assert.equal(paid[0].balanceMatch,true);
+      assert.equal(!!paid[0].nextSheet,mode==="next");
       assert.equal(paid[0].foe,undefined);
       assert.equal(memory.encounters.xp,40);
       assert.equal(memory.discovery.yields[322].mean,40);
@@ -970,6 +1056,31 @@ test("nearby pressure releases a recovery walk and idle loot without interruptin
     f.combat.attacker=undefined;
     f.tick(800);
     assert.equal(loot.deferNewCorpses,false);
+  }
+});
+
+test("an estimated pursuer can prompt one appraisal during rest, never an unmeasured counterattack",()=>{
+  for (const mode of ["clear","strong","crowd","far","wrong","quiet","hurt","drained","walking"]) {
+    const rows={}, f=scene(rows);
+    const {c,combat,memory,ids}=f;
+    c.stats.vitals[3].current=mode==="walking"?90:32;
+    f.tick(0);
+    c.stats.vitals[1].current=mode==="hurt"?78:86;
+    c.stats.vitals[3].current=mode==="drained"?51:65;
+    memory.types[98]={level:21,at:0};
+    rows[1]={name:"1",flags:20,wcid:98,distance:mode==="far"?6:2};
+    if (mode==="crowd") rows[2]={...rows[1],name:"2",distance:9};
+    if (mode!=="quiet") combat.attacker=mode==="wrong"?2:1;
+    f.tick(600);
+    f.tick(1550);
+    const check=mode==="clear" || mode==="strong";
+    assert.deepEqual(ids,check?[1]:[],mode);
+    if (!check) continue;
+    assert.equal(combat.allowTarget(1,2),false);
+    rows[1].level=mode==="strong"?34:21;
+    f.tick(2200);
+    assert.equal(combat.allowTarget(1,2),mode==="clear");
+    assert.deepEqual(ids,[1]);
   }
 });
 
@@ -3065,6 +3176,40 @@ test("only an empty optional search from the latest kill can release the pickup 
     if (mode==="failed") assert.equal(g.memory.discovery.searches,undefined);
     if (mode==="picked") assert.equal(g.memory.discovery.searches[315].dry,0);
   }
+});
+
+test("ordinary search timing stays bounded and never teaches the player what was inside",async()=>{
+  const {outcomeReport}=await import("../rynth/cybernetic/player_outcomes.mjs");
+  let calls=0;
+  function listener() { assert.equal(this,loot); calls++; }
+  const loot={enabled:true,state:"SCAN",onSearchTiming:listener};
+  const {c,memory}=scene({},[],undefined,loot);
+  const db=memory.encounters;
+  const report=()=>outcomeReport(db,10,120000).searchTimes;
+  assert.deepEqual(report(),{});
+  const timing={outcome:"interrupted",taken:false,walkMs:300,openMs:7700,contentsMs:0,appraiseMs:0,
+    confirmMs:0,uses:2,openTimeouts:1,appraisalTimeouts:0,pickupTimeouts:0,guid:713,name:"private"};
+  for (let i=0;i<1000;i++) loot.onSearchTiming(timing);
+  loot.onSearchTiming({...timing,outcome:"complete",taken:true,openMs:250,openTimeouts:0});
+  loot.onSearchTiming({...timing,outcome:"__proto__"});
+  loot.onSearchTiming({...timing,openMs:-1});
+  assert.equal(calls,1003);
+  assert.equal(memory.discovery.searches,undefined);
+  const result=report();
+  assert.equal(result.interrupted.visits,1000);
+  assert.equal(result.interrupted.openMs,7700000);
+  assert.equal(result.interrupted.openTimeouts,1000);
+  assert.equal(result.interrupted.slow,1000);
+  assert.equal(result.interrupted.longestMs,8000);
+  assert.equal(result.complete.taken,1);
+  assert.equal(result.complete.slow,0);
+  assert.equal(JSON.stringify(db.searchTimes).includes("private"),false);
+  assert.equal(Object.keys(db.searchTimes).length,2);
+  db.searchTimes.complete.name="private";
+  db.searchTimes.private={};
+  assert.deepEqual(report(),result);
+  c.detach();
+  assert.equal(loot.onSearchTiming,listener);
 });
 
 test("the combat scan can prefer an explicit objective and stops once its item is carried",()=>{

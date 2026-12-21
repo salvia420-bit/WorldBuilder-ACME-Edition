@@ -268,6 +268,10 @@ export class RynthLootLoop {
     // can decline a visit, never grant ownership or cancel a transaction.
     this.allowSearch = null;
     this.onSearchComplete = null;
+    // Optional accounting for ordinary personal kills. Never a verdict
+    // about the contents, even if an interrupted visit received an item.
+    this.onSearchTiming = null;
+    this._searchTiming = null;
     // Optional last check for ordinary loot in an already open corpse.
     this.allowPickup = null;
     this.reserveSlots = 0;
@@ -378,12 +382,19 @@ export class RynthLootLoop {
     return state;
   }
 
-  _setState(s) {
+  _setState(s, outcome = "interrupted") {
     this.state = s;
     this.stateSince = Date.now();
     if (s === "SCAN") {
       this._assessAt.clear(); // per-corpse holds never leak across corpses
       this._trophyVisit = null;
+      const timing = this._searchTiming;
+      this._searchTiming = null;
+      if (timing && this.onSearchTiming === timing.observer) {
+        const { observer, ...counts } = timing;
+        try { observer.call(this, { outcome, taken: this.lootedCount > this._beforeSearch, ...counts }); }
+        catch (_) {} // A diagnostic listener cannot prevent cleanup or trigger a retry.
+      }
     }
   }
 
@@ -1145,6 +1156,7 @@ export class RynthLootLoop {
   }
 
   _issueOpen(countTry) {
+    if (this._searchTiming) this._searchTiming.uses++;
     if (countTry) this._openTries++;
     this._openIssuedAt = Date.now();
     this._openFailedAt = 0;
@@ -1156,7 +1168,7 @@ export class RynthLootLoop {
   // Leave the current corpse: close it when we had it open (see header), park
   // it for LOOTED_TTL_MS (park=false: the "in use" skip keeps its own clock),
   // back to SCAN.
-  _finishCorpse(now, why, park = true) {
+  _finishCorpse(now, why, park = true, outcome) {
     const h = this.host;
     if (this.corpse && h.GetGroundContainerId?.() === this.corpse && typeof h.CloseContainer === "function") {
       try { h.CloseContainer(this.corpse); } catch (_) {}
@@ -1172,7 +1184,7 @@ export class RynthLootLoop {
     this._pendingTag = null;
     this._ownCorpse = false;
     this._openRetryAt = 0; // a re-Use pending for THIS corpse must not fire on the next one
-    this._setState("SCAN");
+    this._setState("SCAN", outcome);
   }
 
   // The kernel ticks one loop per tick: while combat (or vitals / unwedge)
@@ -1201,6 +1213,18 @@ export class RynthLootLoop {
     const now = Date.now();
     const gap = this._lastTickAt ? now - this._lastTickAt : 0;
     this._lastTickAt = now;
+    // Charge each active interval to the preceding state. Leave out
+    // preemptions using the same boundary as the loop's resume logic.
+    const timing = this._searchTiming;
+    if (timing && gap > 0 && gap <= PREEMPT_GAP_MS) {
+      if (this.state === "APPROACH") timing.walkMs += gap;
+      else if (this.state === "OPEN") timing.openMs += gap;
+      else if (this.state === "CONFIRM") timing.confirmMs += gap;
+      else if (this.state === "LOOT") {
+        if (this._assessAt.size) timing.appraiseMs += gap;
+        else timing.contentsMs += gap;
+      }
+    }
     if (this.state !== "SCAN" && this.state !== "CONFIRM") {
       const approaching = this.state === "APPROACH";
       const expired = this._trophyVisit && approaching && now - this.stateSince >= 3000;
@@ -1238,9 +1262,16 @@ export class RynthLootLoop {
         this._openTries = 0;
         this._openBusyRetries = 0;
         this._pickupTries.clear();
-        const kind = this.optFn ? this._book.get(c.guid)?.kind : null;
+        const entry = this.optFn ? this._book.get(c.guid) : null;
+        const kind = entry?.kind;
         // Our own corpse: what we take back from it is never salvaged or read.
         this._ownCorpse = this.optFn ? this._isOwnCorpse(c.guid, this._bookEntry(c.guid, now)) : false;
+        if (this.onSearchTiming && kind === "own" && !entry.rareHint && !entry.desc?.rare &&
+            !this._ownCorpse && !this._trophyVisit && !this.reservePickup) {
+          this._searchTiming = { observer: this.onSearchTiming, walkMs: 0, openMs: 0,
+            contentsMs: 0, appraiseMs: 0, confirmMs: 0, uses: 0, openTimeouts: 0,
+            appraisalTimeouts: 0, pickupTimeouts: 0 };
+        }
         this.log(`corpse ${c.guid.toString(16)} d=${c.d.toFixed(1)}${kind ? ` (${kind === "own" ? "ours" : `${kind}'s kill`})` : ""}`);
         if (c.d > this._reachM()) {
           h.MoveToPosition(c.pos.objCellId, c.pos.x, c.pos.y, c.pos.z, true);
@@ -1274,7 +1305,7 @@ export class RynthLootLoop {
         if (age > 20_000 || (this._approachProgress?.resumes >= 3 && now - this._approachProgress.at >= 20_000)) {
           h.StopCompletely();
           this._lastApproachD = undefined;
-          this._finishCorpse(now, "approach timeout");
+          this._finishCorpse(now, "approach timeout", true, "walkTimeout");
           return;
         }
         // Progress watchdog: a MoveToPosition issued right after a combat
@@ -1317,8 +1348,9 @@ export class RynthLootLoop {
           return;
         }
         if (refused || busy || age > OPEN_TIMEOUT_MS) {
+          if (timing && !refused && !busy) timing.openTimeouts++;
           if (this._openTries >= MAX_OPEN_TRIES) {
-            this._finishCorpse(now, `open failed ${this._openTries}x — corpse parked`);
+            this._finishCorpse(now, `open failed ${this._openTries}x — corpse parked`, true, "openFailed");
             return;
           }
           this.log(refused || busy ? "open refused — retrying use" : "open timeout — retrying use");
@@ -1377,6 +1409,7 @@ export class RynthLootLoop {
                 return;
               }
               if (now - heldSince < APPRAISE_TIMEOUT_MS) return;
+              if (timing) timing.appraisalTimeouts++;
               this.log(`appraisal timeout on ${item.toString(16)} — loot profile skips it`);
               this.items.shift();
               this._assessAt.delete(item);
@@ -1422,6 +1455,7 @@ export class RynthLootLoop {
               return; // stay in LOOT; next tick re-checks
             }
             if (now - heldSince < APPRAISE_TIMEOUT_MS) return;
+            if (timing) timing.appraisalTimeouts++;
             this.log(`appraisal timeout on ${item.toString(16)} — judging unappraised`);
           }
           this.items.shift();
@@ -1444,7 +1478,7 @@ export class RynthLootLoop {
           if (entry?.kind === "own" && !entry.rareHint && !entry.desc?.rare)
             this.onSearchComplete(entry, this.lootedCount > this._beforeSearch, this._pickupTries.size > 0);
         }
-        this._finishCorpse(now, `corpse done (${this.lootedCount} looted total)`);
+        this._finishCorpse(now, `corpse done (${this.lootedCount} looted total)`, true, "complete");
         return;
       }
       case "CONFIRM": {
@@ -1479,6 +1513,7 @@ export class RynthLootLoop {
           }
           this._setState("LOOT");
         } else if (age > PICKUP_TIMEOUT_MS) {
+          if (timing) timing.pickupTimeouts++;
           this.log(`pickup timeout ${this.pendingItem.toString(16)} — skipping`);
           this._pendingTag = null;
           this.pendingItem = 0;

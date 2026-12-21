@@ -36,6 +36,16 @@ export function awards(commit) {
     // Keep the identity only until the other packet arrives. A different
     // actor breaks attribution even on a tick with no new gain or kill.
     const actor=Number.isSafeInteger(foe) && foe>0 ? foe : undefined;
+    if (pending?.nextSheet) {
+      // A tracked kill separated two updates. The actor often disappears
+      // on death. Another lock or even one intervening read ends the claim.
+      const prior=pending;
+      pending=undefined;
+      if (!count && (!actor || actor===prior.actor) && now>prior.at && now-prior.at<=1000 &&
+          gain>0 && moved===gain)
+        commit({...prior.kill,gain,at:now,balanceMatch:true,nextSheet:true});
+      return;
+    }
     if (pending) {
       pending.actor ??= actor;
       if (actor && actor!==pending.actor) pending.changed=true;
@@ -49,11 +59,14 @@ export function awards(commit) {
       if (!count && gain>0) commit({...prior.kill,gain,at:now});
       return;
     }
-    if (prior && count && gain>0) {
+    if (prior && count && (gain>0 || prior.mismatch)) {
       // Only an uninterrupted lock, a separately tracked win and a
-      // matching balance change can distinguish the second payment.
-      if (tracked && prior.partial && moved===gain && now>prior.at)
-        commit({...target,gain,at:now,balanceMatch:true});
+      // matching balance change can distinguish the second payment. A
+      // known mismatch before the kill cannot stand in for that payment.
+      if (tracked && prior.partial && now>prior.at) {
+        if (gain>0 && moved===gain) commit({...target,gain,at:now,balanceMatch:true});
+        else if (!gain && moved===0) pending={kill:{...target},actor,at:now,nextSheet:true};
+      }
       return;
     }
     if (count) {
@@ -61,7 +74,8 @@ export function awards(commit) {
       if (amount>0) commit({...target,gain:amount,at:now});
       else pending={kill:{...target},actor,at:now};
     } else if (!prior && gain>0) {
-      pending={gain,actor,at:now,partial:!!actor && moved>0 && moved<gain};
+      pending={gain,actor,at:now,mismatch:moved!=null && moved!==gain,
+        partial:!!actor && moved>0 && moved<gain};
     }
   };
 }
@@ -189,7 +203,7 @@ export function installController(bot, options) {
       stats={...sheet,level:m.level,totalXp:m.lastXp,unspentXp:0};
     } else stats=sheet;
     hold=undefined;
-    const before=m.lastXp ?? stats.totalXp;
+    const before=m.lastXp ?? stats.totalXp, previousLevel=m.level;
     m.initialXp ??=stats.totalXp;
     observe(m,stats,last==null?0:Math.min(2000,Math.max(0,now-last)),emit);
     const discontinuity=!reliable || last==null || now<last || now-last>2500;
@@ -207,6 +221,8 @@ export function installController(bot, options) {
       kills=combat.kills; loot=kernel.status.looted;
       emit("activity",{kills,loot}); progress(m,false);
     }
+    if (previousLevel!==m.level || discontinuity && m.lastXp>before)
+      c.encounters.levelChange(previousLevel,reliable && !discontinuity);
     try {
       if (stats===sheet) recordSheet(m.elapsed,sheet);
       c.observe(); errors=0;

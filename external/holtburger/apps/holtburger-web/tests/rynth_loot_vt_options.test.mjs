@@ -245,6 +245,77 @@ await check("X1 parseCorpseDescription: killer, rare, misadventure, admin '+'", 
   for (const t of ["", null, undefined, "A fine corpse.", "Killed by"]) assert.deepEqual(parseCorpseDescription(t), { killer: "", rare: false }, String(t));
 });
 
+await check("active search time separates appraisals from reading and waiting for inventory", () => {
+  const W = makeWorld(), loop = makeLoop(W), visits = [];
+  const item = addItem(W);
+  addCorpse(W, { dx: 4, items: [item] });
+  let reads = 0;
+  loop.classify = () => ++reads < 3 ? "pending" : "pickup";
+  loop.onSearchTiming = v => visits.push(v);
+  run(W, loop, 9);
+  assert.equal(loop.state, "CONFIRM");
+  assert.equal(loop.yieldForRetreat(true), undefined);
+  assert.equal(visits.length, 0);
+  run(W, loop, 8);
+  assert.deepEqual(visits, [{ outcome: "complete", taken: true, walkMs: 200, openMs: 200,
+    contentsMs: 300, appraiseMs: 200, confirmMs: 100, uses: 1,
+    openTimeouts: 0, appraisalTimeouts: 0, pickupTimeouts: 0 }]);
+  assert.equal(ids(W, item), 1);
+  assert.deepEqual(picked(W), [item]);
+});
+
+await check("search time excludes a long gap and keeps a fresh clock on retry", () => {
+  const W = makeWorld(), loop = makeLoop(W), visits = [];
+  addCorpse(W, { dx: 6 });
+  loop.onSearchTiming = v => visits.push(v);
+  run(W, loop, 3);
+  clock.t += 10000;
+  run(W, loop, 1);
+  assert.equal(loop.yieldForRetreat(true), "APPROACH");
+  assert.equal(visits[0].walkMs, 100);
+  assert.equal(visits[0].outcome, "interrupted");
+  run(W, loop, 16);
+  assert.equal(visits.length, 2);
+  assert.equal(visits[1].outcome, "complete");
+  assert.equal(visits[1].walkMs, 200);
+  assert.equal(visits[1].taken, false);
+});
+
+await check("unreachable, unopened, unappraised and unconfirmed visits are distinct", () => {
+  for (const mode of ["walk", "open", "appraise", "confirm"]) {
+    const W = makeWorld(), loop = makeLoop(W), visits = [];
+    addCorpse(W, { dx: 6, items: [addItem(W)] });
+    if (mode === "walk") W.host.MoveToPosition = () => true;
+    if (mode === "open") W.host.UseObject = () => true;
+    if (mode === "appraise") loop.classify = () => "pending";
+    if (mode === "confirm") W.host.MoveItemToContainer = () => true;
+    loop.onSearchTiming = v => visits.push(v);
+    run(W, loop, 220);
+    assert.equal(visits.length, 1, mode);
+    const [v] = visits;
+    assert.equal(v.outcome, mode === "walk" ? "walkTimeout" : mode === "open" ? "openFailed" : "complete");
+    assert.equal(v.taken, false);
+    assert.equal(v.uses, mode === "walk" ? 0 : mode === "open" ? 3 : 1);
+    assert.equal(v.openTimeouts, mode === "open" ? 3 : 0);
+    assert.equal(v.appraisalTimeouts, mode === "appraise" ? 1 : 0);
+    assert.equal(v.pickupTimeouts, mode === "confirm" ? 1 : 0);
+    assert.ok(v[mode + "Ms"] >= 2500);
+  }
+});
+
+await check("timing excludes recovery and rare kills and cannot block a completed visit", () => {
+  const W = makeWorld(), loop = makeLoop(W);
+  let calls = 0;
+  loop.onSearchTiming = () => { calls++; throw Error("observer"); };
+  addCorpse(W, { name: "Corpse of Tester" });
+  addCorpse(W, { desc: "Killed by Tester. This corpse generated a rare item!" });
+  addCorpse(W);
+  run(W, loop, 45);
+  assert.equal(uses(W), 3);
+  assert.equal(calls, 1);
+  assert.equal(loop.state, "SCAN");
+});
+
 // ── A: the reach ───────────────────────────────────────────────────────────
 await check("A1 CorpseApproachRangeMin 2 m: a corpse 3 m off is walked to, then Used within 2 m", () => {
   const W = makeWorld();
