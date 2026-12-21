@@ -10081,3 +10081,163 @@ test("assessment counters stay bounded and never hold target details or stale re
   assert.deepEqual(m.encounters.assessments,{near:{identified:0,limited:12,noLevel:0,unanswered:0,interrupted:68,replyMs:0}});
   c.detach();
 });
+
+test("an older price may discourage routine fights without inflating fresh rankings",()=>{
+  const hour=3600000;
+  for (const mode of ["recent","limit","longer","backwards","few","better","one better","variable","recovery"]) {
+    const f=progressPair(),{memory:m,now,c}=f,row=m.discovery.yields[318];
+    longLevel(f);
+    const model=c.interactions.model, decline=()=>model.routineChase({wcid:318},10);
+    if (mode==="few") row.n=2;
+    if (mode==="variable") m.types[318]={variable:true};
+    if (mode==="recovery") m.vitae=20;
+    if (mode==="one better") row.latest=125;
+    c.now=row.at+({"recent":hour,"limit":6*hour-1,"longer":6*hour,"backwards":-1}[mode] ?? 2*hour);
+    const cheap=["recent","limit","better"].includes(mode);
+    assert.equal(decline(),cheap,mode);
+    if (mode==="backwards") c.now=now;
+    else assert.equal(model.payoff(318),0,mode);
+    const price=mode==="better"?155:81;
+    model.earned(318,price,10);
+    if (mode!=="backwards") {
+      assert.equal(row.n,1,mode);
+      assert.equal(row.mean,price,mode);
+      assert.equal(decline(),["recent","limit","few","one better"].includes(mode),mode);
+      if (mode==="longer") assert.equal(row.earlier,undefined);
+      for (let i=0;i<7;i++) {c.now+=5000;model.earned(318,81,10);}
+      assert.equal(row.earlier,undefined);
+    }
+    c.detach();
+  }
+});
+
+test("a long lock gets one bounded finish only on fresh unhurt personal progress",()=>{
+  for (const mode of ["extend","estimated","late bar","no bar","regain","slow","pending","crowd","too late","low",
+    "tired","changed","no reply","miss","hit","small drop","single","stale hit","stale bar","vitae","recent loss",
+    "expires","counter","joins","frozen","fast","long cap"]) {
+    const p={name:"1",flags:20,wcid:424,level:14,distance:8,health:mode==="late bar" || mode==="no bar"?-1:1};
+    const rows={1:p};
+    const f=scene(rows),{c,combat,h,tick,memory:m,events,retreated}=f;
+    if (mode==="estimated") {m.types[424]={level:14,at:0};delete p.level;}
+    combat.mode=2;
+    combat.locked=combat.attacker=1;
+    if (mode==="changed") rows[2]={...p,name:"1",distance:16};
+    h.TryGetVitae=()=>mode==="vitae"?.95:1;
+    const send=data=>c.encounters.event({kind:K.COMBAT_EVENT,text:JSON.stringify(data)});
+    const hit=()=>send({type:"damageDealt",defenderName:"1",damage:9});
+    tick(1000);
+    if (mode==="late bar") p.health=1;
+    tick(3000);
+    if (mode!=="no reply") send({type:"evadedAttacker",attackerName:"1"});
+    if (mode!=="single" && mode!=="miss") {hit();hit();}
+    if (mode==="hit") send({type:"damageTaken",attackerName:"other",damage:2});
+    if (mode==="small drop") {
+      c.encounters.event({kind:K.VITAL_HEALTH,f32:100,u32:98,u32b:100});
+      c.encounters.event({kind:K.VITAL_HEALTH,f32:98,u32:100,u32b:100});
+    }
+    const bar=mode==="slow"?.49:mode==="fast"?.05:mode==="no bar"?-1:.39;
+    p.health=mode==="stale bar"?bar:mode==="regain"?.32:mode==="no bar"?-1:.65;
+    tick(31000);
+    if (mode==="stale hit") hit();
+    p.health=bar;
+    tick(35000);
+    if (mode!=="stale hit" && mode!=="miss") hit();
+    if (mode==="pending") m.pending={kind:"heal",item:0,sent:35000,key:"hold"};
+    if (mode==="crowd") rows[5]={...p,name:"5",distance:7,wcid:999};
+    if (mode==="low") c.stats.vitals[1].current=84;
+    if (mode==="tired") c.stats.vitals[3].current=57;
+    if (mode==="recent loss") m.lossAt=31000;
+    const extended=["extend","estimated","late bar","expires","counter","joins","frozen","fast","long cap"].includes(mode);
+    tick(mode==="too late"?39600:36100);
+    const windows=()=>events.filter(e=>e.type==="fight-progress");
+    assert.equal(windows().length,Number(extended),mode);
+    assert.equal(retreated(),!extended,mode);
+    if (extended) {
+      const w=windows()[0];
+      assert.equal(w.left,Math.round(bar*100));
+      assert.ok(w.ms+w.extra<=60000);
+      if (mode==="counter") send({type:"damageTaken",attackerName:"other",damage:5});
+      if (mode==="joins") rows[6]={...p,name:"6",distance:8,wcid:999};
+      tick(36500);
+      assert.equal(retreated(),mode==="joins" || mode==="counter",mode);
+      if (mode==="frozen" || mode==="expires") {
+        tick(39100);
+        if (mode==="frozen") hit();
+        else p.health=.3;
+        tick(40000);
+        assert.ok(retreated(),mode);
+      }
+      if (mode==="long cap" || mode==="fast") {
+        for (let t=37000;t<36100+w.extra;t+=1000) {
+          p.health-=.005;
+          tick(t);
+          assert.equal(retreated(),false,mode);
+          hit();
+        }
+        tick(36100+w.extra);
+        assert.ok(retreated(),mode);
+        if (mode==="long cap") assert.equal(w.ms+w.extra,60000);
+        else assert.equal(w.extra,4000);
+        assert.equal(windows().length,1);
+      }
+    }
+    c.detach();
+  }
+});
+
+test("an old request with no identifiable target stays open without blocking a free walk",()=>{
+  const f=errand(),{c,rows,tick}=f;
+  const j=c.interactions.model.active()[0];
+  assert.ok(c.interactions.seeking());
+  assert.ok(c.interactions.lootTask());
+  assert.deepEqual(j.wanted,[]);
+  assert.deepEqual(j.prey,[]);
+  delete rows[1];
+  tick(920000);
+  assert.equal(c.interactions.lootTask(),false);
+  assert.equal(c.interactions.seeking(),false);
+  assert.equal(c.interactions.model.requestFor(j.id),j);
+  const next=scene({},[],structuredClone(f.memory));
+  const social=next.c.interactions;
+  next.tick(922000);
+  assert.equal(social.seeking(),false);
+  const old=social.model.requestFor(j.id);
+  assert.ok(old);
+  old.lead=608;
+  assert.equal(social.seeking(),true);
+  delete old.lead;
+  social.model.bind(j.id,610,true);
+  assert.equal(social.seeking(),true);
+  assert.equal(social.seeking(610),true);
+  assert.equal(social.seeking(611),false);
+  social.model.bind(j.id,612);
+  next.inventory.push({wcid:612,guid:801,flags:2});
+  next.tick(923000);
+  assert.equal(social.seeking(),false);
+  assert.equal(social.lootTask(),true);
+  c.detach();next.c.detach();
+});
+
+test("a dormant request leaves direction and challenge checks available until the player finds a lead",()=>{
+  for (const mode of ["stale","wanted","prey","lead","second","supplies","loss","penalty"]) {
+    for (const chance of [false,true]) {
+      const f=chance?paidField(0,10,{39:{name:"39",level:38,distance:39,flags:20,wcid:775}}):progressPair();
+      const {memory:m,now,c,h,step}=f;
+      if (!chance) longLevel(f);
+      for (let i=1;i<=2;i++) {
+        const job={id:"unknown-"+i,start:10,at:30,status:"open",prey:[],wanted:[],found:[]};
+        m.discovery.jobs[job.id]=job;
+        if (mode==="wanted" || mode==="second" && i===2) job.wanted.push(72);
+        if (mode==="prey") job.prey.push(73);
+        if (mode==="lead") job.lead=74;
+      }
+      if (mode==="supplies") c.pack=()=>({free:16,kitUses:5});
+      if (mode==="loss") m.lossAt=now-1000;
+      if (mode==="penalty") h.TryGetVitae=()=>.94;
+      step(now);
+      assert.equal(c.interactions.model.active().length,2);
+      assert.equal(!!(chance?c.goal?.challenge:c.goal?.freshHeading),mode==="stale",mode+" "+chance);
+      c.detach();
+    }
+  }
+});

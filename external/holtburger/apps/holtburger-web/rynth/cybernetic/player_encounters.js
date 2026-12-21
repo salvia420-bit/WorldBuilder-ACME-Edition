@@ -341,6 +341,7 @@ export function encounters(c,onAttack) {
     if (after>prior) {p.gains++; p.restored+=after-prior; return;}
     const delta=prior-after;
     p.spent+=delta; p.drops++; p.peak=Math.max(p.peak,delta);
+    if (fight && slot===1) fight.hit=true;
     if (fight && e.u32b>0) {
       const i=slot===1?index.health:slot===3?index.stamina:index.mana;
       fight.v[i]+=thousandths(delta,e.u32b);
@@ -393,6 +394,7 @@ export function encounters(c,onAttack) {
       else if (a.outcome==="miss") v[index.missesAgainst]++;
     } else if (a.outcome==="hit") {
       v[index.landed]++; v[index.damage]+=a.damage;
+      if (a.damage>0) fight.lastDamage=c.now;
       if (a.critical) v[index.critical]++;
     } else if (a.outcome==="evade") v[index.evaded]++;
     else if (a.outcome==="resist") v[index.resisted]++;
@@ -543,11 +545,12 @@ export function encounters(c,onAttack) {
   }
   // An unappraised defender can be making progress even when the
   // opponent's health bar is missing. Use only this uninterrupted lock.
-  function unhurtExchange(actor,start) {
+  function unhurtExchange(actor,start,finishing=false) {
     const f=fight;
     if (!f?.mode || f.wcid!==actor.wcid || f.guid!==actor.guid || f.at!==start ||
         f.last!==c.now || f.hit || !(hp>=f.hp && max===f.max)) return false;
     const v=f.v;
+    if (finishing && (v[index.landed]<3 || !(f.lastDamage<=c.now && c.now-f.lastDamage<5000))) return false;
     return v[index.landed]>0 && v[index.damage]>0 &&
       v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic]>0;
   }

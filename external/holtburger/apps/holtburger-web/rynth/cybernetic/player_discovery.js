@@ -9,6 +9,7 @@ import { isEnvCellId } from "../nav_frame.js";
 
 const pos=({objCellId,x,y,z})=>({objCellId,x,y,z});
 const clamp=(v,lo,hi)=>Math.min(hi,Math.max(lo,v));
+const priceMemory=6*3600000;
 function trim(rows,n) {
   const keys=Object.keys(rows);
   if (keys.length>n) {
@@ -426,10 +427,25 @@ export function discovery(c) {
     fieldGain(gain,level);
     const yields=db.yields ??= {};
     const row=yields[wcid] ??= {n:0,mean:0};
-    if (c.now-row.at>=3600000) {row.n=0; row.mean=0;}
+    const age=c.now-row.at;
+    // Keep a longer comparison only across gaps in the one-hour
+    // ranking. An older price can veto a routine pull, never earn a
+    // bonus or change the short-term ranking of other opponents.
+    if (age>=3600000 || age<0) {
+      if (age>=3600000 && age<priceMemory) row.earlier ??= {n:Math.min(row.n,8),mean:row.mean};
+      else delete row.earlier;
+      row.n=0; row.mean=0;
+    }
     row.at=c.now;
+    row.latest=gain;
     row.n++;
     row.mean+=(gain-row.mean)/Math.min(row.n,8);
+    if (row.n>=8) delete row.earlier;
+    else if (row.earlier) {
+      const r=row.earlier;
+      r.n=Math.min(r.n+1,8);
+      r.mean+=(gain-r.mean)/r.n;
+    }
     trim(yields,128);
   }
   function payoff(wcid) {
@@ -573,8 +589,10 @@ export function discovery(c) {
   // accidental encounter or a brief pause buy another round of pulls.
   function routineChase(p,level) {
     const prior=db.yields?.[p.wcid];
-    return !!(p.wcid && !m.types?.[p.wcid]?.variable && prior?.n>=3 &&
-      prior.at<=c.now && c.now-prior.at<3600000 && weakReward(m,c.now,level,prior.mean));
+    const evidence=prior?.earlier ?? prior;
+    return !!(p.wcid && !m.types?.[p.wcid]?.variable && evidence?.n>=3 && prior.at<=c.now &&
+      c.now-prior.at<priceMemory && weakReward(m,c.now,level,
+        Math.max(prior.mean,evidence.mean,prior.latest ?? prior.mean)));
   }
   // Compare a detour with progress along the current leg. This is only a
   // veto on optional pulls. It never authorizes an attack or identifies

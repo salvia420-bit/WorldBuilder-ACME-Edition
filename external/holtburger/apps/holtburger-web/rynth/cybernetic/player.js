@@ -1155,10 +1155,34 @@ export function drivePlayer(c) {
     const via=approach(h.s,pose,legs[0]);
     router.follow(via?.length?[...via,...legs]:legs);
   });
+  // Forecast a finish only from this uninterrupted lock. A stale bar,
+  // an incoming hit or a new neighbour ends the extra time immediately.
+  function finishing(locked,age) {
+    const left=locked.targetHp, drop=fight.targetHp-left;
+    if (age>=60000 || fight.probe || m.lossAt!=null || c.lastPenalty || m.pending ||
+        !(hp()>=.9 && stam()>=.6 && left>0 && left<=fight.low && drop>0 &&
+          fight.fallAt<=c.now && c.now-fight.fallAt<5000) ||
+        live.some(p=>p.kind==="creature" && p.guid!==locked.guid && p.distance<12) ||
+        !study.unhurtExchange(locked,fight.start,true)) return false;
+    if (!fight.finishBy) {
+      const remaining=age*left/drop;
+      if (!(remaining<=60000-age)) return false;
+      const extra=Math.min(60000-age,Math.max(4000,Math.ceil(remaining*1.5)));
+      fight.finishBy=c.now+extra;
+      emit("fight-progress",{ms:age,left:Math.round(100*left),expectedMs:Math.round(remaining),extra});
+    }
+    return c.now<fight.finishBy;
+  }
   function losing(locked) {
     const age=c.now-fight.start;
-    if (age>35000) return true;
-    if (fight.targetHp<0 && locked.targetHp>=0) fight.targetHp=locked.targetHp;
+    if (locked.targetHp>=0 && locked.targetHp<=1) {
+      if (!(fight.targetHp>=0 && fight.targetHp<=1)) fight.targetHp=locked.targetHp;
+      if (locked.targetHp<(fight.low ?? fight.targetHp)) {
+        fight.low=locked.targetHp;
+        fight.fallAt=c.now;
+      }
+    }
+    if (age>35000) return !finishing(locked,age);
     const loss=fight.startHp-hp();
     const winning=locked.targetHp>=0 && fight.targetHp-locked.targetHp>Math.max(.1,loss);
     if (locked.level) return loss>=.32 && hp()<=.7 && !winning;
@@ -1207,7 +1231,7 @@ export function drivePlayer(c) {
       const wcid=c.killed(combat.lastKillGuid);
       const expected=wcid && social.seeking(wcid) || objective;
       if (expected) expectedUntil=c.now+4000;
-      if (expected || social.seeking() && (!reserveOnly || social.lootTask())) {
+      if (expected || social.awaitingDrop() && (!reserveOnly || social.lootTask())) {
         // An unrelated open request should not keep every empty kill
         // waiting for the full delivery window. Preserve it for a known
         // source, an explicit hunt, or a corpse being processed.

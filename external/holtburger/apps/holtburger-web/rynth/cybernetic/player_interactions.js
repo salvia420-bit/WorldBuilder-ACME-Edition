@@ -278,8 +278,9 @@ export function interactions(c,requestId) {
   }
   // A remembered request can outlive the actual words. Without a known
   // target or live dialogue there is no way to identify a requested drop.
-  const lootTask=()=>model.active().some(t=>!t.needed &&
-    (t.wanted.length || t.prey.length || t.lead || contacts.has(t.id)));
+  const actionable=t=>!t.needed && (t.wanted.length || t.prey.length || t.lead || contacts.has(t.id));
+  const missing=t=>!t.needed && !model.targets(t).some(w=>items.some(i=>i.wcid===w));
+  const lootTask=()=>model.active().some(actionable);
   function wantsLoot(guid) {
     const name=textOf(h.TryGetObjectName(guid)), wcid=h.TryGetObjectWcid(guid);
     if (!name || !wcid) return;
@@ -441,8 +442,10 @@ export function interactions(c,requestId) {
   }
   return {model,begin:()=>nearby.clear(),identify,scan,act,event,receipt,settle,wantsLoot,lootTask,wantsHunt,portalHint,
     currentLead:g=>accessContact()?.guid===g.guid,
-    seeking:wcid=>model.active().some(t=>!t.needed && (wcid==null || model.leads(t,wcid)) &&
-      !model.targets(t).some(w=>items.some(i=>i.wcid===w))),
+    // An unresolved request still deserves the short post-kill wait
+    // for a new drop, even without a lead to guide the next walk.
+    awaitingDrop:()=>model.active().some(missing),
+    seeking:wcid=>model.active().some(t=>actionable(t) && missing(t) && (wcid==null || model.leads(t,wcid))),
     reacquired:g=>[...nearby.values()].some(p=>p.action==="talk" && idOf(p)===g.contact),
     goals:add=>{for (const {g,weight} of choices) add(g,weight);},
     interested:accept=>choices.some(({g,weight})=>weight>=90 && (!accept || accept(g)) && distance(h.snap.pose,g)<24)};
