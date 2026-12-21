@@ -10465,3 +10465,415 @@ test("stamina charges count toward stamina stock while emergency health kits ret
   offers.get(101).charges=0;
   assert.equal(buy(),undefined);
 });
+
+function freeExplorer(penalty=0,rows={}) {
+  const f=progressPair(0,rows),{h,memory:m,now}=f;
+  m.sites={};
+  m.metrics.lastXpMs=now-240000;
+  delete m.discovery.smaller;
+  h.TryGetVitae=()=>1-penalty/100;
+  m.bearing=Math.PI;
+  return f;
+}
+
+test("a free scout crosses familiar ground toward the nearest unknown landblock without a kill streak",()=>{
+  for (const penalty of [0,4,12]) {
+    const f=freeExplorer(penalty),{h,step,now,memory:m,c}=f;
+    const visited=m.discovery.blocks.count;
+    const start=h.snap.pose.objCellId>>>16;
+    step(now);
+    const g=c.goal;
+    assert.equal(g.kind,"scout");
+    assert.equal(g.frontier?.block,start+256);
+    assert.ok(g.x>h.snap.pose.x);
+    assert.equal(g.objCellId>>>16,start);
+    assert.equal(m.discovery.blocks.count,visited);
+    assert.equal(m.discovery.outing,undefined);
+    c.finish("success");
+    Object.assign(h.snap.pose,{x:180});
+    step(now+6000);
+    assert.equal(c.goal.frontier.block,start+256);
+    assert.equal(c.goal.objCellId>>>16,start+256);
+    assert.ok(c.goal.frontier.crossing);
+    assert.equal(m.discovery.blocks.count,visited);
+    const target=c.goal;
+    c.finish("success");
+    Object.assign(h.snap.pose,{x:target.x,y:target.y,objCellId:target.objCellId});
+    step(now+12000);
+    assert.equal(m.discovery.blocks.count,visited+1);
+    assert.notEqual(c.goal?.frontier?.block,start+256);
+    c.detach();
+  }
+});
+
+test("a free scout abandons a blocked frontier without crediting a visit or snapping back",()=>{
+  const f=freeExplorer(),{step,now,memory:m,c}=f;
+  const n=m.discovery.blocks.count;
+  step(now);
+  const first=c.goal.frontier.block;
+  c.finish("blocked");
+  step(now+80000);
+  assert.ok(c.goal.frontier);
+  assert.notEqual(first,c.goal.frontier.block);
+  assert.equal(m.discovery.blocks.count,n);
+  c.detach();
+});
+
+test("fresh land does not displace survival, an actual target, a return, or a task",()=>{
+  for (const mode of ["attack","injured","loss","died","serious","danger","quest","peer","tired","travel"]) {
+    const rows=mode==="peer"?{1:{name:"1",flags:20,wcid:780,distance:20,level:26}}:{};
+    const {step,now,memory:m,c,combat,pose}=freeExplorer(mode==="serious"?20:0,rows);
+    if (mode==="attack") combat.attacker=1;
+    if (mode==="injured") c.stats.vitals[1].current=68;
+    if (mode==="tired") c.stats.vitals[3].current=28;
+    if (mode==="loss") m.lossAt=now-30000;
+    if (mode==="died") m.recentDeaths=[now-50000];
+    if (mode==="danger") m.danger[tile(pose)]=now+60000;
+    if (mode==="quest") c.interactions.seeking=()=>true;
+    if (mode==="travel") m.discovery.outing={start:now-9000,home:{...pose,x:25},back:true,radius:300};
+    step(now);
+    assert.equal(c.goal?.frontier,undefined,mode);
+    c.detach();
+  }
+});
+
+function stoneScene(distance=2) {
+  const rows={7:{name:"any label",itemType:0x10000000,flags:0x4004,wcid:7841,distance}};
+  const f=scene(rows), {memory:m,h,c:{bot}}=f;
+  f.c.detach();
+  bot.kernel.status={looted:0};
+  let event,tick;
+  Object.assign(h,{onTick:fn=>tick=fn,onEvent:fn=>event=fn,GetPlayerId:()=>91,
+    TryGetPlayerStats:()=>({...f.c.stats,totalXp:0,unspentXp:0})});
+  m.elapsed=800000;
+  const c=installController(bot,{memory:m});
+  tick();
+  const step=ms=>{m.elapsed=ms; c.observe(); bot.kernel.aux.slots[0].tick();};
+  const confirm=(u32b=7,text="You have attuned your spirit to this Lifestone. You will resurrect here after you die.")=>
+    event({kind:K.CHAT_RECEIVED,u32:7,u32b,text});
+  return {...f,c,rows,step,event,confirm};
+}
+
+test("a fresh visible lifestone can replace a distant binding only after a personal confirmation",()=>{
+  for (const mode of ["first","distant","ordinary chat","click","refusal","conflict","interrupted","stale","moved","travel"]) {
+    const {step,memory:m,rows,c,h,event,calls,confirm}=stoneScene(38);
+    const old=mode==="first"?undefined:m.sanctuary={...h.snap.pose,wcid:rows[7].wcid,x:850,at:100000};
+    step(800000);
+    assert.equal(c.goal.kind,"attune",mode);
+    assert.equal(calls.length,0);
+    confirm();
+    Object.assign(h.snap.pose,{x:46});
+    rows[7].distance=2;
+    step(807000);
+    assert.deepEqual(calls,[["use",7]],mode);
+    assert.equal(m.pending.kind,"attune");
+    assert.equal(m.sanctuary,old);
+    event({kind:K.USE_DONE});
+    if (mode==="refusal") event({kind:K.USE_FAILED,u32:123});
+    if (mode==="conflict") rows[7].wcid++;
+    if (mode==="interrupted") m.pending.interrupted=true;
+    if (mode==="moved") h.snap.pose.x+=20;
+    if (mode==="travel") c.arrived(h.snap.pose.objCellId);
+    if (mode==="stale") m.elapsed+=12000;
+    if (mode!=="click") confirm(mode==="ordinary chat"?3:7);
+    step(mode==="stale"?820000:807600);
+    if (mode==="first" || mode==="distant") {
+      assert.equal(m.sanctuary.wcid,7841);
+      assert.equal(m.sanctuary.x,48);
+      assert.equal(m.sanctuary.guid,undefined);
+      assert.equal(m.pending?.kind,undefined);
+      c.finish("interrupted");
+      step(1200000);
+      assert.equal(calls.length,1);
+    } else {
+      assert.equal(m.sanctuary,old,mode);
+      step(821000);
+      assert.equal(m.sanctuary,old,mode);
+    }
+    c.dispose();
+  }
+});
+
+test("attunement excludes misleading names, bind stones, unsafe approaches and replaced objects",()=>{
+  for (const mode of ["name","type","bind","player","near","recent","denied","unclear","danger","hurt","busy",
+      "combat","crowd","distant","changed","incoming","no route"]) {
+    const {step,memory:m,rows,c,h,calls,combat}=stoneScene(["changed","incoming"].includes(mode)?23:2);
+    if (mode==="name") {rows[7].flags=4;rows[7].name="Lifestone";}
+    if (mode==="type") rows[7].itemType=16;
+    if (mode==="bind") rows[7].flags|=0x08000000;
+    if (mode==="player") rows[7].player=true;
+    if (mode==="near" || mode==="recent")
+      m.sanctuary={...h.snap.pose,wcid:9000,x:mode==="near"?45:600,at:mode==="recent"?792000:5000};
+    if (mode==="denied") h.CanUseObject=()=>false;
+    if (mode==="unclear") rows[7].wcid=0;
+    if (mode==="danger") m.danger[tile(h.snap.pose)]=900000;
+    if (mode==="hurt") c.stats.vitals[1].current=55;
+    if (mode==="busy") c.interactions.seeking=()=>true;
+    if (mode==="combat") combat.attacker=1;
+    if (mode==="crowd") rows[3]={name:"3",flags:20,wcid:300,distance:26,level:10};
+    if (mode==="distant") rows[7].distance=130;
+    if (mode==="no route") rows[4]={flags:0x40000,wcid:880,distance:1};
+    step(800000);
+    if (mode==="changed" || mode==="incoming") {
+      assert.equal(c.goal.kind,"attune");
+      h.snap.pose.x+=21;
+      rows[7].distance=2;
+      if (mode==="changed") rows[7].flags=0;
+      else combat.attacker=3;
+      step(804000);
+    }
+    assert.equal(calls.some(a=>a[0]==="use" && a[1]===7),false,mode);
+    c.dispose();
+  }
+});
+
+function searchField(penalty=0,d=450) {
+  const rows={};
+  const f=freeExplorer(penalty,rows),{h,now,pose,memory:m,c}=f;
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  const p=worldToOutdoorCell(x-d,y,pose.z);
+  const record={objCellId:p.lb,x:p.x,y:p.y,z:1,min:0,max:0,at:now-900000};
+  const key="portal:371:"+tile(record);
+  h.RecallToLifestone=()=>true;
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:10}}});
+  m.progress=now;
+  m.portalFacts={[key]:{wcid:371,at:record.at}};
+  m.discovery.openings={[key]:record};
+  const visible=(distance=23)=>rows[81]={flags:0x40000,itemType:65536,wcid:371,distance};
+  const view=(time=now)=>{m.elapsed=time;f.tick(time);};
+  return {...f,rows,key,record,visible,view};
+}
+
+test("a free traveller can appraise and try an actual entrance without a sequence of weak kills",()=>{
+  for (const mode of ["clear","mild","worse","stale","death","short","tired","recall","restricted","missing",
+      "quest","enemy","bad","hold","moved","reset"]) {
+    const f=searchField(mode==="worse"?6:mode==="mild" || mode==="stale"?5:0);
+    const {h,step,c,memory:m,rows,now,visible,calls}=f;
+    visible();
+    if (mode==="stale") {f.tick(now-6000);h.TryGetVitae=()=>null;}
+    if (mode==="death") m.recentDeaths=[now-240000];
+    if (mode==="short") c.pack=()=>({kitUses:4,free:20});
+    if (mode==="tired") c.stats.vitals[3].current=73;
+    if (mode==="recall") m.cooldown.recall=now+60000;
+    if (mode==="restricted") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:60}}});
+    if (mode==="missing") h.TryGetObjectAppraisal=()=>null;
+    if (mode==="quest") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{strings:{QuestRestriction:"proof"}}});
+    if (mode==="enemy") rows[14]={flags:20,wcid:120,distance:33,level:8};
+    if (mode==="bad") m.lossAt=now-30000;
+    if (mode==="hold") m.cooldown.untriedPortal=now+10000;
+    step(now);
+    const valid=["clear","mild","moved","reset"].includes(mode);
+    assert.equal(c.goal?.kind==="portal",valid,mode);
+    if (valid) {
+      assert.equal(c.goal.untried,true);
+      if (mode==="moved") rows[81].wcid=878;
+      if (mode==="reset") h.TryGetVitae=()=>.9;
+      step(now+5000);
+      assert.equal(c.goal?.kind==="portal",!["moved","reset"].includes(mode),mode);
+      assert.equal(calls.length,0);
+      assert.equal(Object.keys(m.portals).length,0);
+    }
+    c.detach();
+  }
+});
+
+test("an old appraisal gives a direction only until a local search finds the same portal again",()=>{
+  for (const mode of ["approach","dry","unknown","denied","wrong","distant","failing","danger","cooldown",
+      "costly","stale","too strong","penalty","lost","changed","late"]) {
+    const f=searchField(mode==="penalty"?12:1,mode==="distant"?3200:450);
+    const {c,h,now,step,key,record,memory:m,calls}=f;
+    if (mode==="unknown") delete m.portalFacts[key];
+    if (mode==="denied") m.portalDenials={[key]:{at:now-30000}};
+    if (mode==="wrong") m.portalFacts[key].wcid=300;
+    if (mode==="failing") m.places[key]={failures:1,outcome:"unconfirmed"};
+    if (mode==="danger") m.danger[tile(record)]=now+100000;
+    if (mode==="cooldown") m.cooldown["seek:"+key]=now+100000;
+    if (mode==="costly") c.pack=()=>({kitUses:3,free:20});
+    if (mode==="stale") record.at=m.portalFacts[key].at=now-100000000;
+    if (mode==="too strong") record.min=m.portalFacts[key].min=80;
+    if (mode==="lost") m.lossAt=now-10000;
+    if (mode==="dry") m.discovery.blocks.last=now-100;
+    step(now);
+    const seek=["approach","dry","changed","late"].includes(mode);
+    assert.equal(c.goal?.frontier?.entrance,seek?key:undefined,mode);
+    if (seek) {
+      assert.equal(c.goal.kind,"scout");
+      assert.ok(c.goal.x<h.snap.pose.x);
+      assert.equal(c.goal.guid,undefined);
+      c.finish("success");
+      if (mode==="changed") m.portalFacts[key].requiresQuest=true;
+      step(now+(mode==="late"?95000:6000));
+      assert.equal(c.goal?.frontier?.entrance,["late","changed"].includes(mode)?undefined:key,mode);
+    }
+    assert.equal(calls.length,0);
+    assert.equal(Object.keys(m.portals).length,0);
+    c.detach();
+  }
+});
+
+function revisitableField() {
+  const f=searchField(0,600),{memory:m,now,record,key,c,pose}=f;
+  const visit={reason:"returned",at:now-2400000,paid:15,xp:22500,level:m.level-1,inside:480000,
+    duration:600000,lowHp:94,risk:false,baseline:3900,rate:2250};
+  const prior=m.portals[key]={cell:0x31890103,from:record,wcid:371,life:0,at:visit.at-480000,visit};
+  m.metrics.deaths=1;
+  m.recentDeaths=[now-1200000];
+  const view=c.voyages;
+  c.now=now-300000;
+  view.arrived(null,pose.objCellId);
+  view.observe(pose,1,1,true);
+  c.now=now-120000;
+  view.paid({wcid:555,pose,gain:5000});
+  c.now=now;
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  const track=Array.from({length:10},(_,i)=>({xy:[x+i*18,y],at:now-27000+i*3000}));
+  return {...f,visit,prior,track};
+}
+
+test("a previously safe interior can earn another survey when returns outside fall, including its approach",()=>{
+  for (const mode of ["good","faster","route cost","no pace","fresh","few","shallow","depleted","risk","refund",
+      "warning","death in site","death nearby","too old","moved","diverged","failed","refusal","bad arrival"]) {
+    const {c,pose,now,key,memory:m,visit,prior,record,track}=revisitableField();
+    const v=c.voyages;
+    assert.equal(v.profitable(key),false);
+    if (mode==="faster") v.paid({wcid:64,pose,gain:7200});
+    if (mode==="route cost") v.paid({wcid:64,pose,gain:4100});
+    if (mode==="no pace") track.length=0;
+    if (mode==="fresh") m.recentDeaths=[now-20000];
+    if (mode==="few") visit.paid=3;
+    if (mode==="shallow") visit.inside=20000;
+    if (mode==="depleted") visit.lowHp=38;
+    if (mode==="risk") visit.risk=true;
+    if (mode==="refund") visit.reason="recovery";
+    if (mode==="warning") m.danger[prior.cell]=now+30000;
+    if (mode==="death in site") m.deathSite={...pose,objCellId:prior.cell+4};
+    if (mode==="death nearby") m.deathSite={...record,x:record.x+31};
+    if (mode==="too old") visit.at=now-86400001;
+    if (mode==="moved") prior.from={...record,x:record.x+48};
+    if (mode==="diverged") visit.level=5;
+    if (mode==="failed") m.places[key]={failures:1,streak:1,outcome:"blocked"};
+    if (mode==="refusal") m.portalDenials={[key]:{at:now-600}};
+    if (mode==="bad arrival") prior.cell=pose.objCellId;
+    const lead=v.direction(pose,track,c.interactions.model.eligibleOpening);
+    assert.equal(lead?.key,mode==="good"?key:undefined,mode);
+    if (mode==="good") {
+      assert.ok(lead.repeat);
+      assert.equal(lead.guid,undefined);
+      assert.equal(m.portals[key].visit,visit);
+      v.caution();
+      assert.equal(v.direction(pose,track,c.interactions.model.eligibleOpening),undefined);
+    }
+    if (mode==="route cost") assert.ok(v.repeatable(key,record,0));
+    c.detach();
+  }
+});
+
+test("a measured visit charges the preceding outdoor search only to the entrance it reached",()=>{
+  for (const mode of ["found","other","retreat","missed"]) {
+    const {memory:m,c,now,pose,key,step,record,events}=searchField(0);
+    step(now);
+    assert.equal(c.goal.frontier.entrance,key);
+    c.finish("success");
+    if (mode==="retreat") c.voyages.caution();
+    c.now=now+89000;
+    c.goal={...record,kind:"portal",guid:123,wcid:371,key:mode==="other"?"portal:372:2,3":key,
+      start:now+82000,contactAt:mode==="missed"?undefined:c.now-500};
+    c.arrived(0x31890103);
+    const event=events.find(e=>e.type==="interior-start");
+    assert.equal(event?.travel,mode==="missed"?undefined:mode==="found"?89000:7000,mode);
+    assert.equal(c.voyages.direction(pose,[],()=>true),undefined);
+    assert.equal(m.portals[key]?.visit,undefined);
+    c.detach();
+  }
+});
+
+test("repeated free scout steps add occupied blocks even with an old bearing and no rewards",()=>{
+  const f=freeExplorer(3),{memory:m,step,now,c,h}=f;
+  const start=m.discovery.blocks.count;
+  const next=new Set(), origin=worldXY(h.snap.pose.objCellId,h.snap.pose.x,h.snap.pose.y);
+  let fresh=0,previous=start,metres=0;
+  for (let i=0;i<64;i++) {
+    step(now+i*6000);
+    const g=c.goal;
+    assert.equal(g.kind,"scout");
+    assert.ok(g.frontier);
+    if (m.discovery.blocks.count>previous) {
+      fresh++;
+      next.add(h.snap.pose.objCellId>>>16);
+      assert.equal(next.size,fresh);
+    }
+    assert.equal(m.discovery.blocks.count,start+fresh);
+    previous=m.discovery.blocks.count;
+    metres+=g.distance;
+    assert.ok(g.distance<=54.0001);
+    Object.assign(h.snap.pose,{objCellId:g.objCellId,x:g.x,y:g.y});
+    c.finish("success");
+  }
+  assert.ok(fresh>=10,JSON.stringify({fresh,metres}));
+  const [x,y]=worldXY(h.snap.pose.objCellId,h.snap.pose.x,h.snap.pose.y);
+  const travel=Math.hypot(x-origin[0],y-origin[1]);
+  assert.ok(travel>.25*metres,JSON.stringify({fresh,metres,travel}));
+  assert.equal(m.discovery.outing,undefined);
+  c.detach();
+});
+
+test("the player can reacquire a former entrance locally and include the walk in the new visit",()=>{
+  const f=revisitableField(), {now,pose,record,memory:m,c,view,visible,step,h,calls,events,key,track}=f;
+  assert.ok(c.voyages.direction(pose,track,c.interactions.model.eligibleOpening)?.repeat);
+  Object.assign(pose,{...record,x:record.x-20});
+  visible(20);
+  step(now+110000);
+  assert.equal(c.goal?.kind,"portal");
+  assert.equal(c.goal?.repeatVisit,true);
+  assert.equal(c.goal?.key,key);
+  assert.equal(calls.length,0);
+  pose.x=record.x-1;
+  f.rows[81].distance=1;
+  view(now+114000);
+  assert.ok(c.observeContact());
+  c.arrived(0x31890103);
+  assert.equal(m.portals[key].life,1);
+  const e=events.find(e=>e.type==="interior-start");
+  assert.equal(e.travel,114000);
+  assert.ok(m.cooldown.untriedPortal>c.now);
+  assert.equal(m.portals[key].visit,undefined);
+  c.detach();
+});
+
+test("an optional lifestone walk cannot outrank a clear step through a wall, a cliff or open sea",async()=>{
+  const {fieldRoutes}=await import("../rynth/cybernetic/terrain.js");
+  const {rememberSeaBlock}=await import("../app/terrain_water.js");
+  const pose={objCellId:0x32120001,x:177,y:91,z:2};
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  const stone={...pose,kind:"attune",guid:9,objCellId:0x33120001,x:21,distance:36};
+  const step={...pose,kind:"scout",x:141,distance:36};
+  const session={};
+  assert.deepEqual(fieldRoutes([stone,step],pose,null,[],null,{},session),[stone,step]);
+  assert.deepEqual(fieldRoutes([stone,step],pose,null,[[[x+11,y-10],[x+11,y+10]]]),[step]);
+  assert.deepEqual(fieldRoutes([stone,step],pose,u=>Math.max(0,10*(u-x-11))),[step]);
+  rememberSeaBlock(session,0x33120000,Array(81).fill(17));
+  assert.deepEqual(fieldRoutes([stone,step],pose,null,[],null,{},session),[step]);
+});
+
+test("a long gap between gains cannot bypass access, appraisal, retreat or recall checks on a portal survey",()=>{
+  for (const mode of ["clear","unreadable","strong","enemy","cooldown","retreat","poor","tired","stone"]) {
+    const f=searchField(),{step,memory:m,c,h,rows,visible,now}=f;
+    visible(2);
+    m.progress=now-420000;
+    // A rejected portal cannot become eligible just because all the
+    // local scouting alternatives are cooling down.
+    for (let i=0;i<12;i++) m.cooldown["scout:"+tile(f.at(54*Math.cos(i*Math.PI/6),54*Math.sin(i*Math.PI/6)))]=now+5000;
+    for (let i=0;i<12;i++) m.cooldown["scout:"+tile(f.at(36*Math.cos(i*Math.PI/6),36*Math.sin(i*Math.PI/6)))]=now+5000;
+    if (mode==="unreadable") h.TryGetObjectAppraisal=()=>null;
+    if (mode==="strong") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:99}}});
+    if (mode==="enemy") rows[12]={flags:20,distance:25,level:43,wcid:330};
+    if (mode==="cooldown") m.cooldown.untriedPortal=now+40000;
+    if (mode==="retreat") m.cooldown.surveyPortal=now+70000;
+    if (mode==="poor") c.pack=()=>({free:12,kitUses:2});
+    if (mode==="tired") c.stats.vitals[3].current=77;
+    if (mode==="stone") m.cooldown.recall=now+120000;
+    step(now);
+    assert.equal(c.goal?.kind==="portal",mode==="clear",mode);
+    c.detach();
+  }
+});

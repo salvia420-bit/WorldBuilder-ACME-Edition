@@ -162,6 +162,88 @@ export function occupyLandblock(m,pose,now=m.elapsed) {
   if (map.count>before || map.last==null || now<map.last) map.last=now;
 }
 
+// The map contains only occupied blocks. Pick a direction across it, never
+// a route through unseen terrain. A local step must survive the movement
+// and hazard filters before it can compete. The next survey alone can
+// mark a crossing. The goal survives brief fights and missing observations.
+const knownBlock=(map,b)=>!!(map.words[b>>>5] & (1<<(b&31)));
+const validBlock=b=>Number.isInteger(b) && b>=0 && b<65536 && (b>>>8)<side && (b&255)<side;
+function frontierPoint(map,db,x,y,now,bearing) {
+  const a=Math.floor(x/192), b=Math.floor(y/192);
+  const f=db.frontier ??= {misses:[]};
+  f.misses=f.misses.filter(r=>r.at<=now && now-r.at<900000 && !knownBlock(map,r.block));
+  const gap=(u,v)=>Math.hypot(u-x,v-y);
+  if (validBlock(f.block) && !knownBlock(map,f.block) && Number.isFinite(f.x) && Number.isFinite(f.y) &&
+      f.at<=now && f.at>=f.start && now-f.start<600000 && gap(f.x,f.y)<=f.best+360) {
+    const d=gap(f.x,f.y);
+    if (d<=f.best-12) {f.at=now;f.best=d;}
+    if (now-f.at<75000) return f;
+    f.misses.push({block:f.block,at:now});
+    if (f.misses.length>16) f.misses.shift();
+  }
+  delete f.block;
+  // Square rings, nearest first. Stop once even a point on the nearest
+  // face of the next ring cannot improve the best available direction.
+  const missed=new Set(f.misses.map(row=>row.block));
+  let best=Infinity;
+  const test=(i,j)=>{
+    if (i<0 || i>=side || j<0 || j>=side) return;
+    const block=i*256+j;
+    if (knownBlock(map,block) || missed.has(block)) return;
+    const u=i*192+96, v=j*192+96, d=gap(u,v);
+    // Weakly favour continuing a good course. This cannot outweigh
+    // the difference between an adjacent block and a second ring.
+    const rank=d-(Number.isFinite(bearing)?32*Math.cos(Math.atan2(v-y,u-x)-bearing):0);
+    if (rank>=best) return;
+    best=rank;
+    Object.assign(f,{block,x:u,y:v,best:d,start:now,at:now});
+  };
+  for (let r=1;r<side && (r-.5)*192-32<best;r++) {
+    for (let i=-r;i<=r;i++) {test(a+i,b-r);test(a+i,b+r);}
+    for (let j=1-r;j<r;j++) {test(a-r,b+j);test(a+r,b+j);}
+  }
+  if (f.block!=null) return f;
+}
+
+// An actual step into unknown ground outranks another circuit of the
+// same area. Between crossings choose progress, including lateral moves
+// round obstacles. A remembered portal can supply a separate bearing.
+export function frontierChoice(first,options,m,pose,now,clear,lead) {
+  const map=m.discovery?.blocks;
+  if (!first || !map?.words || !(map.count>=8 && map.count<side*side) ||
+      !pose?.objCellId || isEnvCellId(pose.objCellId) || m.danger[tileOf(pose)]>now ||
+      first.guid || first.refuge || first.contact || first.returnPortal || first.interaction ||
+      first.objective || first.plan || first.lookForPortal || first.emptySearch?.toward ||
+      !["scout","revisit"].includes(first.kind)) return first;
+  const [x,y]=position(pose);
+  if (!(x>=0 && x<outdoorSpan && y>=0 && y<outdoorSpan)) return first;
+  const goal=lead || frontierPoint(map,m.discovery,x,y,now,m.bearing);
+  if (!goal) return first;
+  const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
+  const before=gap(x,y);
+  let best=-Infinity,choice,detail;
+  for (const g of options) {
+    if (g.kind!=="scout" || g.guid || g.refuge || g.contact || g.objective || g.interaction ||
+        g.returnPortal || g.crowded || g.closeGroup || g.hazard || g.avoid || g.plan ||
+        !g.objCellId || isEnvCellId(g.objCellId) || m.danger[tileOf(g)]>now || !clear(g)) continue;
+    const [u,v]=position(g), block=landblockOf(g.objCellId);
+    if (!validBlock(block) || !(Math.hypot(x-u,y-v)>0)) continue;
+    const crossing=!knownBlock(map,block);
+    const gain=before-gap(u,v);
+    const fresh=crossing && !lead && !goal.misses.some(r=>r.block===block);
+    const recent=m.visits[tileOf(g)]>now-90000;
+    const score=(fresh?180:0)+gain-(recent?28:0)+Math.max(-10,Math.min(10,(g.score || 0)*.3));
+    if (score<=best || !fresh && gain< -10) continue;
+    choice=g;
+    detail={...(lead?{entrance:lead.key}:{block:goal.block}),gain:Math.round(gain),
+      ...(crossing && {crossing:true}),changed:g!==first};
+    best=score;
+  }
+  if (!choice) return first;
+  choice.frontier=detail;
+  return choice;
+}
+
 // Estimate coverage over a neighbourhood rather than the exact cell of a
 // proposed endpoint. Standing still refreshes just one timestamp.
 function coverage(visits,now,x,y) {

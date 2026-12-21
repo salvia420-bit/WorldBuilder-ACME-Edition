@@ -1,4 +1,4 @@
-import { isEnvCellId } from "../nav_frame.js";
+import { isEnvCellId, worldXY } from "../nav_frame.js";
 import { distance, tile } from "./planner.js";
 
 const outdoors=p=>p?.objCellId && !isEnvCellId(p.objCellId);
@@ -18,7 +18,7 @@ export function outdoorLanding(cell) {
 // never let one entrance collect another location's rewards.
 export function portalVisits(c) {
   const m=c.memory;
-  let trip, local, since, buckets=[];
+  let trip, local, since, lead, buckets=[];
   // Only the room where the player actually stood is a walking target.
   // Neither a portal's position nor its advertised name says how to get
   // there, where it leads or whether it can be used.
@@ -106,7 +106,8 @@ export function portalVisits(c) {
   function landed(g,cell) {
     views.clear();
     local=undefined;
-    const prior=baseline();
+    const prior=baseline(), search=lead;
+    lead=undefined;
     outside();
     if (trip) {
       if (!trip.seen || trip.exit || !cell || isEnvCellId(cell)) return finish("interrupted");
@@ -115,7 +116,8 @@ export function portalVisits(c) {
     }
     if (!outdoors(g) || !isEnvCellId(cell)) return;
     const t=m.discovery?.outing;
-    const start=t?.entrance===g.key || t?.sought===g.key ? t.start : g.start;
+    const start=t?.entrance===g.key || t?.sought===g.key ? t.start :
+      search?.key===g.key && search.start<=g.start ? search.start : g.start;
     if (!(start>=0 && start<=c.now)) return;
     trip={key:g.key,cell,start,entered:c.now,level:m.level,paid:0,xp:0,
       low:1,risk:false,baseline:prior,last:c.now};
@@ -154,6 +156,8 @@ export function portalVisits(c) {
     else if (quiet && hp>=.9 && stamina>=.75) finish("returned");
   }
   function caution(death=false) {
+    if (lead) endSearch("danger");
+    m.cooldown.surveyPortal=c.now+120000;
     if (trip) trip.risk=true;
     if (local) local.risk=true;
     if (death) {local=undefined;views.clear();finish("death");outside();}
@@ -172,6 +176,92 @@ export function portalVisits(c) {
         m.danger[tile(record.from)]>c.now || p && !(distance(p,record.from)<3)) return false;
     const comparison=Math.max(v.baseline,baseline());
     return comparison>0 && v.rate>comparison*1.1;
+  }
+  // A voluntary search needs a way out. A small, currently visible
+  // penalty after recovery need not veto a travel decision. It never
+  // changes the opponent limits or the clearance required for the walk.
+  function surveyReady() {
+    return !!(outdoors(c.bot.host.snap?.pose) && m.discovery?.blocks?.count>=8 &&
+      typeof c.bot.host.RecallToLifestone==="function" && !(m.cooldown.recall>c.now) &&
+      !(m.cooldown.surveyPortal>c.now) && !m.discovery.outing && !trip && m.lossAt==null &&
+      !m.recentDeaths?.some(at=>c.now-at<600000) && (!c.lastPenalty ||
+        m.vitae===c.lastPenalty && m.vitae>0 && m.vitae<=5));
+  }
+  // A safe, well sampled interior need not lose its value forever
+  // because the outdoor run five minutes before it happened to pay well.
+  // Compare against a new window, including the cost of getting there.
+  function repeatable(key,p,walk=0) {
+    if (profitable(key,p) && !walk) return true;
+    const rec=m.portals[key], v=rec?.visit, attempt=m.places[key], death=m.deathSite;
+    if (!surveyReady() || since==null || c.now-since<180000 || v?.reason!=="returned" ||
+        v.risk || !(v.lowHp>=80 && v.paid>=8 && v.inside>=120000 && v.duration>=v.inside &&
+        v.xp>0 && v.level>0 && Math.abs(m.level-v.level)<=Math.max(1,v.level*.2) &&
+        c.now>=v.at && c.now-v.at<=86400000 && walk>=0) ||
+        !outdoors(rec.from) || !isEnvCellId(rec.cell) || p && !(distance(rec.from,p)<3) ||
+        attempt?.failures && (attempt.streak!==0 || attempt.outcome!=="success") ||
+        m.danger[rec.cell]>c.now || m.danger[tile(rec.from)]>c.now ||
+        death && (isEnvCellId(death.objCellId) ? sameInterior(rec.cell,death) : distance(rec.from,death)<192))
+      return false;
+    return pace(v.xp,v.duration+walk)>1.15*baseline();
+  }
+  function endSearch(reason) {
+    if (!lead) return;
+    m.cooldown["seek:"+lead.key]=c.now+900000;
+    c.emit("entrance-search-end",{reason,duration:c.now-lead.start,closest:Math.round(lead.best)});
+    lead=undefined;
+  }
+  // Estimate travel time from consecutive occupied positions. Skip
+  // teleports, login gaps and brief samples without a useful baseline.
+  function approachTime(track,d) {
+    let metres=0, ms=0;
+    for (let i=track.length-1;i>0 && c.now-track[i].at<=120000;i--) {
+      const a=track[i-1], b=track[i], dt=b.at-a.at;
+      const step=Math.hypot(b.xy[0]-a.xy[0],b.xy[1]-a.xy[1]);
+      if (dt>0 && dt<=15000 && step<=60) {ms+=dt;metres+=step;}
+    }
+    if (ms>=15000 && metres>0) return Math.round(d*ms/metres);
+  }
+  // A remembered appraisal supplies a bearing, never a portal action.
+  // Reacquire the actual object under a fresh appraisal to attempt use.
+  function direction(pose,track,eligible) {
+    if (!surveyReady() || m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
+    const db=m.discovery;
+    function inspect(key) {
+      const rec=m.portals[key], p=rec?.from || db.openings?.[key], a=m.portalFacts?.[key];
+      if (!outdoors(p) || !a?.wcid || key!=="portal:"+a.wcid+":"+tile(p) ||
+          rec && rec.wcid!==a.wcid || !(a.at<=c.now && c.now-a.at<=86400000) ||
+          m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now || m.danger[tile(p)]>c.now ||
+          p.min>m.level || p.max>0 && p.max<m.level || !c.portalBook.allows(key)) return;
+      const d=distance(pose,p);
+      if (!(d<=2304)) return;
+      const walk=rec && d>72 ? approachTime(track,d) : 0;
+      if (rec ? walk==null || !repeatable(key,p,walk) : !eligible(key,p)) return;
+      const [x,y]=worldXY(p.objCellId,p.x,p.y);
+      return {key,x,y,d,repeat:!!rec};
+    }
+    if (lead) {
+      const r=inspect(lead.key);
+      if (!r) return endSearch("unavailable");
+      if (r.d<lead.best-18) {lead.best=r.d;lead.at=c.now;}
+      if (c.now-lead.at>=90000 || c.now-lead.start>=600000) return endSearch("stalled");
+      // Once in sighting range ordinary local choices handle the last
+      // few metres. Never turn the old position into a contact leg.
+      if (r.d<=48) return;
+      return r;
+    }
+    let best,score=-Infinity;
+    const dry=c.now-db.blocks.last>=180000 || c.now-m.metrics.lastXpMs>=120000;
+    for (const key of new Set([...Object.keys(m.portals),...Object.keys(db.openings || {})])) {
+      const r=inspect(key);
+      if (!r || r.d<=48 || r.d>144 && !r.repeat && (!dry || m.cooldown.examineArea>c.now)) continue;
+      const rank=(r.d<=144?5000:r.repeat?2500:0)-r.d;
+      if (rank>score) {best=r;score=rank;}
+    }
+    if (!best) return;
+    lead={key:best.key,start:c.now,best:best.d,at:c.now};
+    if (!best.repeat && best.d>144) m.cooldown.examineArea=c.now+600000;
+    c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat});
+    return best;
   }
   function leave() {
     if (!trip && local?.paid) {
@@ -201,6 +291,6 @@ export function portalVisits(c) {
     }
     return true;
   }
-  return {paid,arrived,observe,caution,profitable,leave,sight,view,backtrack,
+  return {paid,arrived,observe,caution,profitable,repeatable,surveyReady,direction,leave,sight,view,backtrack,
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }

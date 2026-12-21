@@ -622,7 +622,7 @@ export function discovery(c) {
   // travel checks. Neither a label nor an unknown destination says that
   // the trip would be profitable.
   function eligibleOpening(key,p) {
-    if (m.portals[key]) return c.voyages?.profitable(key,p);
+    if (m.portals[key]) return c.voyages?.repeatable(key,p);
     const r=m.places[key];
     if (!r?.failures) return true;
     // A blocked walk alone cannot prove an entrance unusable. Allow
@@ -706,14 +706,15 @@ export function discovery(c) {
   }
   function canTryPortal(p,key,continuing=false) {
     const t=db.outing, run=db.smaller;
-    if (!continuing && m.cooldown.untriedPortal>c.now || m.lossAt!=null || c.lastPenalty ||
+    const survey=c.voyages?.surveyReady();
+    if (!continuing && m.cooldown.untriedPortal>c.now || m.lossAt!=null || c.lastPenalty && !survey ||
         m.recentDeaths?.some(at=>c.now-at<600000) || !(p.distance<=48)) return false;
     // A chance sighting can be useful between longer trips, under the
     // same travel safeguards. Never divert a directed walk or return.
     const ready=t ? t.lowCost && !t.back && !t.unsafe && !t.dry && c.now-t.start<t.outbound &&
       (!t.toward || t.entrance===key) && distance(t.home,p)<=t.radius :
-      m.portals[key] ? c.voyages?.profitable(key,p) :
-      roomToExplore(m.encounters,c.now,m.level) &&
+      m.portals[key] ? c.voyages?.repeatable(key,p) :
+      survey || roomToExplore(m.encounters,c.now,m.level) &&
         (run?.lower>=10 && run.at<=c.now && c.now-run.at<60000 || weakNeighbourhood());
     return !!ready && opening(p,key);
   }
@@ -1022,7 +1023,7 @@ export function discovery(c) {
     }
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,
-    opening,rememberOpening,canTryPortal,weakNeighbourhood,promisingGround,settleGround,
+    opening,rememberOpening,canTryPortal,eligibleOpening,weakNeighbourhood,promisingGround,settleGround,
     reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,weakSite,beyondRecovery,canExplore,outing,offCourse,routineChase,caution,loop,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

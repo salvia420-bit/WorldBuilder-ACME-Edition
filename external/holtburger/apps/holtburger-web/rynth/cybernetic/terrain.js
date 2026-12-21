@@ -51,7 +51,7 @@ export function fieldRoutes(options, pose, height, walls = [], shorter, skipped,
   if (session) {
     // Do this before the slope fallback. No bridge can make the client
     // walk into an entirely water block, even during a retreat.
-    const safe = options.filter(g => !["scout","hunt","revisit"].includes(g.kind) ||
+    const safe = options.filter(g => !["scout","hunt","revisit","attune"].includes(g.kind) ||
       !g.objCellId || isEnvCellId(g.objCellId) ||
       !crossesSea(session,x,y,worldX(g.objCellId,g.x),worldY(g.objCellId,g.y)));
     if (safe.length < options.length) {
@@ -63,7 +63,7 @@ export function fieldRoutes(options, pose, height, walls = [], shorter, skipped,
   const open = (g, original) => {
     const dx = worldX(g.objCellId, g.x) - x, dy = worldY(g.objCellId, g.y) - y;
     const metres = Math.hypot(dx, dy);
-    if (g.kind === "scout" && crossesWall(x,y,dx,dy,walls)) {
+    if ((g.kind === "scout" || g.kind === "attune") && crossesWall(x,y,dx,dy,walls)) {
       if (original) wallsHit++;
       return false;
     }
@@ -75,8 +75,9 @@ export function fieldRoutes(options, pose, height, walls = [], shorter, skipped,
   let count = 0;
   const blocked = [];
   const passable = options.filter(g => {
-    if (!["scout","hunt","revisit"].includes(g.kind) || g.quest || g.search || g.nest ||
-        g.investigation || !g.objCellId || isEnvCellId(g.objCellId) || g.distance <= 12) return true;
+    if (!["scout","hunt","revisit","attune"].includes(g.kind) || g.quest || g.search || g.nest ||
+        g.investigation || !g.objCellId || isEnvCellId(g.objCellId) ||
+        g.kind!=="attune" && g.distance <= 12) return true;
     const good = open(g, true);
     if (g.kind === "scout") {
       if (good) count++;

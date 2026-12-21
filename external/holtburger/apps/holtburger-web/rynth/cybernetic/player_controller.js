@@ -161,6 +161,13 @@ export function installController(bot, options) {
       c.arrived(landing);
     }
     const p=m.pending;
+    // Only the server's personal attunement receipt can change home.
+    // A use acknowledgement and a player repeating the text cannot.
+    if (p?.kind==="attune" && !p.interrupted && !p.refused && !c.suspended &&
+        e.kind===K.CHAT_RECEIVED && e.u32===7 && e.u32b===7 &&
+        c.now>=p.sent && c.now-p.sent<=9000 && typeof e.text==="string" &&
+        e.text.trim()==="You have attuned your spirit to this Lifestone. You will resurrect here after you die.")
+      p.attuned=true;
     if (e.kind===K.INVENTORY_ACTION_FAILED && p && !p.interrupted &&
         (["equip","unwear","repack"].includes(p.kind) && p.guid===(e.u32>>>0) ||
           p.kind==="merge" && (p.src===(e.u32>>>0) || p.dst===(e.u32>>>0)) ||

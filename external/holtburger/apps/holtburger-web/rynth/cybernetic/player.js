@@ -17,7 +17,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
-import { drySearch, fieldPressure, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
+import { drySearch, fieldPressure, frontierChoice, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, reportsContact } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonOffer, lessonRoom, spellbook } from "./player_book.js";
@@ -105,7 +105,7 @@ export function drivePlayer(c) {
   // before then if the line could trigger unintended travel.
   const freePull=()=>!escape && !combat.locked && !combat.underAttack();
   const portalInLine=p=>openings.length && freePull() && crossesOpening(h.snap.pose,p,openings);
-  const avoidOpenings=g=>openings.length && (g.kind==="hunt" ? freePull() : isFreeWalk(g)) ? openings : undefined;
+  const avoidOpenings=g=>openings.length && (g.kind==="attune" || (g.kind==="hunt" ? freePull() : isFreeWalk(g))) ? openings : undefined;
   // The nearest member can be inside the crowd radius while the rest
   // are just beyond it. A short pursuit still closes on the whole group.
   const throughGroup=p=>p.distance>=5 && !isEnvCellId(h.snap.pose.objCellId) &&
@@ -127,7 +127,7 @@ export function drivePlayer(c) {
   const distant=new Map();
   let checks=0, answers=0, alternatives=0, alternativeAnswers=0;
   let stackAfter=0, kitUses=0;
-  let lootHold, stalledFoe, closestPortal, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery;
+  let lootHold, stalledFoe, closestPortal, closestStone, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
   const blocked = key => m.cooldown[key] > c.now;
@@ -313,6 +313,7 @@ export function drivePlayer(c) {
     endPreparation("arrival");
     streak=undefined;
     if (crossed) {
+      if (c.goal.untried || c.goal.repeatVisit) m.cooldown.untriedPortal=c.now+300000;
       delete m.portalDenials?.[c.goal.key];
       m.portals[c.goal.key]={wcid:c.goal.wcid,from:coord(c.goal),cell,at:c.now,life:m.metrics.deaths};
       // A confirmed hop resolves the long timeout for an explicit use.
@@ -411,9 +412,11 @@ export function drivePlayer(c) {
       const flags=h.TryGetObjectDescFlags(guid);
       if (!guid || flags==null || flags&8 || h.ObjectIsPlayer(guid)) continue;
       const type=h.TryGetObjectIntProperty(guid,1);
-      social.identify(guid,flags,type);
+      if (flags&(0x4000|0x08000000)) {
+        if (!stone(flags,type)) continue;
+      } else social.identify(guid,flags,type);
       const targetHp=hostile(flags,type) ? h.TryGetTargetHealthFraction(guid) : 0;
-      const kind=flags&0x200?"shop":flags&0x1000?"door":flags&0x40000?"portal":
+      const kind=stone(flags,type)?"attune":flags&0x200?"shop":flags&0x1000?"door":flags&0x40000?"portal":
         targetHp!==0?"creature":null;
       if (!kind) continue;
       if (kind==="creature") survey.creatures++;
@@ -421,6 +424,8 @@ export function drivePlayer(c) {
       if (!p?.objCellId || !Number.isFinite(distance(pose,p))) continue;
       const wcid=h.TryGetObjectWcid(guid);
       const row={...coord(p),kind,type,guid,wcid,flags,distance:distance(pose,p),at:c.now};
+      if (kind==="attune" && wcid && !isEnvCellId(p.objCellId) && !isEnvCellId(pose.objCellId))
+        closestStone=Math.min(closestStone ?? Infinity,row.distance);
       if (kind==="portal") {
         if (!isEnvCellId(pose.objCellId) && !isEnvCellId(row.objCellId)) openings.push(portalDisk(row));
         if (closestPortal==null || row.distance<closestPortal) closestPortal=row.distance;
@@ -567,7 +572,7 @@ export function drivePlayer(c) {
           c.portalBook.read(p,key,request);
         } else if (m.portalDenials?.[key]) {
           if (p.distance<45) c.portalBook.read(p,key,request);
-        } else if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.profitable(key,p) ||
+        } else if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.surveyReady() || visits.profitable(key,p) ||
             p.distance<=48 && !c.lastPenalty && (lowReturns ??= model.weakNeighbourhood()))
           model.opening(p,key,request);
         else if (c.goal?.kind==="portal" && c.goal.guid===p.guid) c.portalBook.read(p,key,request);
@@ -606,9 +611,10 @@ export function drivePlayer(c) {
         portals:live.filter(p=>p.kind==="portal").length,
         ...(m.discovery.blocks && {landblocks:m.discovery.blocks.count}),
         ...(closestPortal!=null && {closestPortal:Math.ceil(closestPortal)}),
+        ...(closestStone!=null && {closestStone:Math.ceil(closestStone)}),
         estimated:live.filter(p=>p.estimate).length,
         inBand:live.filter(p=>levelOf(p)>0 && levelOf(p)<=1.2*m.level && !p.avoid).length});
-      closestPortal=undefined;
+      closestPortal=closestStone=undefined;
       checks=answers=alternatives=alternativeAnswers=0;
       lastSurvey=c.now;
     }
@@ -656,6 +662,33 @@ export function drivePlayer(c) {
     return passive?"walk":true;
   };
   const travelReady=()=>!blocked("portal") && hp()>.95 && stam()>.8 && !combat.underAttack();
+  // The public object flag identifies a lifestone. A bind stone is a
+  // separate class. Neither a name nor a remembered object ID suffices.
+  function stone(flags,type) {
+    return !!(flags&0x4000) && !(flags&(8|16|0x200|0x1000|0x2000|0x40000|0x08000000)) &&
+      (!type || type===0x10000000);
+  }
+  function canAttune(p) {
+    const pose=h.snap.pose, old=m.sanctuary;
+    if (!p?.guid || !p.wcid || p.kind!=="attune" || !h.UseObject ||
+        !ready() || isEnvCellId(pose.objCellId) || isEnvCellId(p.objCellId) ||
+        !(p.distance<=60) || blocked(objectKey(p)) || m.danger[tile(p)]>c.now ||
+        m.danger[tile(pose)]>c.now || m.lossAt!=null || c.lastPenalty>=20 ||
+        old && (!(c.now-old.at>=300000) || !(distance(old,p)>=384)) ||
+        escape || rest || combat.locked || combat.underAttack() || shop || m.pending ||
+        !clearSpot(pose) || !clearSpot(p) || hp()<.95 || stam()<.75 ||
+        returns.length || busyLoot() || social.seeking() || social.lootTask() ||
+        social.interested(committed) || m.discovery.outing?.back || m.discovery.outing?.toward ||
+        live.some(q=>q.kind==="creature" && (q.distance<32 || distance(q,p)<32)) ||
+        crossings(pose,p,live,20) || crossesOpening(pose,p,openings)) return false;
+    return true;
+  }
+  function attuned(p) {
+    if (!p.attuned || p.refused || p.interrupted || !(p.sent<=c.now && c.now-p.sent<=9000) ||
+        c.goal?.kind!=="attune" || c.goal.key!==p.key || c.goal.guid!==p.guid || !p.stone) return false;
+    return live.some(q=>q.kind==="attune" && q.guid===p.guid && q.wcid===p.wcid &&
+      objectKey(q)===p.key && distance(q,p.stone)<1 && q.distance<=6);
+  }
   const visiblePortal=key=>live.some(p=>p.kind==="portal" && objectKey(p)===key);
   function outdoorExit(p,key) {
     const record=m.portals[key];
@@ -704,6 +737,10 @@ export function drivePlayer(c) {
     const options=[];
     for (const [key,trip] of Object.entries(m.portals)) {
       if (trip.visit?.risk || !c.portalBook.allows(key)) continue;
+      // A completed round trip is no longer a broken route after a
+      // death. Reconsider this entrance on current returns and access.
+      if (trip.visit?.reason==="returned" && !isEnvCellId(trip.from?.objCellId) &&
+          isEnvCellId(trip.cell) && visits.surveyReady()) continue;
       // Older journals have a played timestamp but no life number. XP
       // can clear lossAt long before the entrance comes back into sight.
       if (trip.life==null ? !(trip.at<died) : trip.life>=m.metrics.deaths) continue;
@@ -1089,6 +1126,7 @@ export function drivePlayer(c) {
       }
     }
     if (ok) {
+      if (p.kind==="attune") m.sanctuary={...p.stone,wcid:p.wcid,at:c.now};
       if (p.kind==="heal" && p.vital===1 && !p.retreat && !p.interrupted && !p.refused && !escape &&
           !combat.locked && h.snap?.pose && !isEnvCellId(h.snap.pose.objCellId))
         recovery={...coord(h.snap.pose),at:c.now,hp:hp(),max:c.stats.vitals[1].max};
@@ -1129,7 +1167,8 @@ export function drivePlayer(c) {
     emit(ok?"confirmed":denied?"refused":"unconfirmed",{...p,duration:c.now-p.sent,
       ...(ok && p.kind==="buy" && {spent:p.cost,added:1}),
       ...(ok && p.kind==="sell" && {received:-p.cost})});
-    if (["shop","portal"].includes(p.kind)) c.finish(ok?"success":denied?p.reason:"unconfirmed");
+    if (["shop","portal"].includes(p.kind) || p.kind==="attune" && c.goal?.key===p.key)
+      c.finish(ok?"success":denied?p.reason:"unconfirmed");
     m.pending=null;
   }
   function issue(order, send) {
@@ -1148,7 +1187,7 @@ export function drivePlayer(c) {
       p.kind==="portal"?p.arrived : p.kind==="door"?!p.interrupted && !p.locked &&
         h.TryGetObjectWcid(p.guid)===p.wcid && (p.open || p.appraisedOpen ||
           !!(h.TryGetObjectState(p.guid)&4) || h.TryGetObjectBoolProperty(p.guid,2)===true) :
-      p.kind==="train"?training.confirmed(p) :
+      p.kind==="attune"?attuned(p) : p.kind==="train"?training.confirmed(p) :
       p.kind==="recall"?!!p.destination : p.kind==="cast"?practice.receipt(p,items) : p.kind==="study"?learned(h,p) :
       (p.kind!=="heal" || !p.retry || retryUsed(p)) &&
         receipt(p,items,known,c.stats,["buy","sell"].includes(p.kind)?balance(h,items,p.currency):undefined);
@@ -1646,6 +1685,7 @@ export function drivePlayer(c) {
         c.pack().kitUses>=6 && range();
       for (const p of live) {
         const key=objectKey(p);
+        if (!redirect && p.kind==="attune" && canAttune(p)) add({...p,key},102);
         if (p.kind==="creature") {
           if (portalInLine(p)) continue;
           if (trial && !social.wantsHunt(p.guid)) {
@@ -1681,9 +1721,9 @@ export function drivePlayer(c) {
           if (resupply || browse || p.distance<3)
             add({...p,key,...(resupply && {resupply:true})},resupply?priorities.peer:m.vendors[key]?20:priorities.newShop);
         }
-        if (p.kind==="portal" && c.lastPenalty) continue;
-        if (p.kind==="portal" && travelReady() && m.portals[key] && visits.profitable(key,p)) {
-          if (tryEntrance(p,key)) add({...p,key,repeatVisit:true},78);
+        if (p.kind==="portal" && c.lastPenalty && !visits.surveyReady()) continue;
+        if (p.kind==="portal" && travelReady() && m.portals[key] && visits.repeatable(key,p)) {
+          if (tryEntrance(p,key)) add({...p,key,repeatVisit:true},96);
         } else if (p.kind==="portal" && !m.portals[key] && travelReady()) {
           const denial=m.portalDenials?.[key], prev=m.places[key];
           const recheck=deliveryAt>0 && deliveryAt<=c.now && (!denial || denial.at<deliveryAt) &&
@@ -1693,8 +1733,12 @@ export function drivePlayer(c) {
           // only the quest delay, leaving any later safety cooldown intact.
           if (recheck && denial && m.cooldown[key]===denial.at+questBackoff)
             delete m.cooldown[key];
-          if (!recheck && tryEntrance(p,key)) add({...p,key,untried:true},78);
-          else if (c.portalBook.allows(key,recheck) && (recheck || c.now-m.progress>120000 &&
+          if (!recheck && tryEntrance(p,key)) add({...p,key,untried:true},88);
+          // Once outdoor surveys are available, a dry spell must not
+          // bypass their fresh appraisal and safety checks. Preserve
+          // early travel, interior exits and earned access rechecks.
+          else if (!c.lastPenalty && c.portalBook.allows(key,recheck) && (recheck ||
+              (indoor || isEnvCellId(p.objCellId) || !(m.discovery.blocks?.count>=8)) && c.now-m.progress>120000 &&
               m.discovery.outing?.entrance!==key && m.discovery.outing?.sought!==key))
             add({...p,key,recheck},recheck?106+model.accessBonus(p.wcid):32);
         }
@@ -1907,6 +1951,19 @@ export function drivePlayer(c) {
         !nearby.length && hp()>=.92 && stam()>=.75 && c.pack().kitUses>=6 &&
         !interested() && !social.lootTask() && !model.promisingGround())
       g=onwardChoice(ranked,m,pose,c.now,model.siteLevel);
+    // Prefer leaving known ground at every free decision. The player
+    // need not earn a streak on the very opponents it is passing up.
+    if (optional && (g?.kind==="scout" || g?.kind==="revisit" && model.weakSite(m.sites[tile(g)])) &&
+        !combat.locked && !combat.underAttack() && !shop && !rest && !m.pending &&
+        !m.discovery.outing && !social.interested(committed) && !social.lootTask() && !busyLoot() &&
+        hp()>=.9 && stam()>=.65 && c.lastPenalty<20 && m.lossAt==null &&
+        !m.recentDeaths?.some(t=>c.now-t<120000)) {
+      const avoid=live.filter(p=>p.kind==="creature" && (!levelOf(p) || hazards.includes(p)));
+      const lead=hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6 && !interested() &&
+        !(m.danger[tile(pose)]>c.now) && visits.direction(pose,track,model.eligibleOpening);
+      g=frontierChoice(g,ranked,m,pose,c.now,p=>!crossings(pose,p,avoid,18) &&
+        !crossesOpening(pose,p,openings),lead);
+    }
     if (!g && open && !redirect) crossingsSeen.noAlternative();
     if (!g && skirting && !redirect) model.outing(null,false,"blocked");
     if (!g) return;
@@ -1918,7 +1975,7 @@ export function drivePlayer(c) {
     }
     if (g.bearing!=null && !escape) m.bearing=g.bearing;
     c.goal={...g,start:c.now,xp:m.lastXp};
-    if (g.untried || g.repeatVisit) m.cooldown.untriedPortal=c.now+1800000;
+    if (g.untried || g.repeatVisit) m.cooldown.untriedPortal=c.now+60000;
     if (g.accessLead) m.cooldown.accessLead=c.now+600000;
     if (!escape) model.selected(c.goal);
     if (indoor) c.goal.enteredRooms=new Set([pose.objCellId]);
@@ -2123,6 +2180,18 @@ export function drivePlayer(c) {
       if (g.accessLead && !g.issued && (!safeEnquiry(g) || !social.currentLead(g))) return c.finish("contact");
       if (social.act(g,pose,issue)!==false) return;
     } else if (g.guid && !target) return c.finish("lost");
+    if (g.kind==="attune") {
+      if (!canAttune(target) || g.key!==objectKey(target) || distance(target,g)>=1 ||
+          router.state==="WALK" && router.route?.[router.leg] &&
+          crossings(pose,{...router.route[router.leg],objCellId:router.route[router.leg].lb},live,20))
+        return c.finish("unsafe");
+      if (target.distance<=2.3) {
+        if (h.GetCurrentCombatMode()!==1 || h.CanUseObject?.(target.guid)===false ||
+            !stone(h.TryGetObjectDescFlags(target.guid),h.TryGetObjectIntProperty(target.guid,1)) ||
+            h.TryGetObjectWcid(target.guid)!==g.wcid) return c.finish("interrupted");
+        return issue({kind:g.kind,key:g.key,guid:g.guid,wcid:g.wcid,stone:coord(target)},()=>h.UseObject(g.guid));
+      }
+    }
     if (g.resupply && !safeShop(target)) return c.finish("unsafe","supplies");
     if (g.challenge && (!sameChallenge(g,target) || !clearTrial(target) || hp()<.96 ||
         stam()<.8 || combat.underAttack())) return c.finish("unsafe","challenge");
@@ -2141,7 +2210,8 @@ export function drivePlayer(c) {
         g.moving && !g.streetStep && combat.underAttack())) return c.finish("unsafe");
     if (g.kind==="portal") {
       if (target?.kind!=="portal" || objectKey(target)!==g.key || target.wcid!==g.wcid) return c.finish("lost");
-      if (c.lastPenalty && !g.departure && !outdoorExit(target,g.key)) return c.finish("interrupted");
+      if (c.lastPenalty && !g.departure && !outdoorExit(target,g.key) &&
+          !((g.untried || g.repeatVisit) && visits.surveyReady())) return c.finish("interrupted");
       if (g.departure && (!visits.leave() || !clearDeparture(target) ||
           !c.portalBook.read(target,g.key,undefined,true))) return c.finish("interrupted");
       if (!c.portalBook.allows(g.key,g.recheck)) return c.finish("interrupted");
