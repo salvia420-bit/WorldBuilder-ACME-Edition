@@ -7104,3 +7104,174 @@ test("local indoor A* can step away from shallow wall contact without clearing a
     assert.ok(plan.queries<=1024);
   }
 });
+
+test("a doorway approach can end in its original room without expanding a grid",async()=>{
+  const {toLegs}=await import("../rynth/indoor_router.js");
+  for (const mode of ["clear","gap","other","enter"]) {
+    const {pose,s,to,count}=collisionRoom("clear"), here=pose.objCellId;
+    const node=x=>({pos:{x,y:3466,z:1},doors:[]});
+    const graph=new Map([[here,node(9610)],[to,node(9618)]]);
+    const steps=toLegs(graph,[here,to],{doorways:true,lastCentre:false});
+    assert.equal(steps.length,2);
+    if (mode==="other") s.resolveViewerCell=()=>to+1;
+    const mesh=s.sweepSphereAgainstCellMesh;
+    if (mode==="gap") s.sweepSphereAgainstCellMesh=(...a)=>a[2]>a[5] && a[0]>9611 ? undefined : mesh(...a);
+    for (const leg of steps) {
+      assert.equal(leg.lb,to);
+      const before=count.probes;
+      const plan=roomPath(s,pose,{...leg,enterCell:mode==="enter"});
+      if (mode==="clear") {
+        assert.equal(plan,undefined);
+        assert.equal(count.probes-before,2);
+      } else {
+        assert.equal(plan.kind,mode==="gap"?"floor":"boundary");
+        assert.equal(plan.via.length,0);
+      }
+    }
+    assert.equal(count.made,count.freed);
+  }
+});
+
+test("a stationary scout can finish an observed thin crossing but must actually enter",async t=>{
+  const old=globalThis.__hbSceneWasm;
+  t.after(()=>{if(old===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
+  for (const stop of [1.04,1.2788225]) {
+    const {pose,s,to,count}=collisionRoom("clear"), here=pose.objCellId, moves=[];
+    const {c,h,step,events}=scene({},[],undefined,undefined,true);
+    const router=c.bot.router,p=h.snap.pose;
+    Object.assign(p,pose);
+    s.resolveViewerCell=(x,y,z,X)=>X>9617.8?to:here;
+    Object.assign(h,{s,TryGetPlayerPose:()=>p,GetPursuitStatus:()=>({now:2}),StopCompletely:()=>{},
+      MoveToPosition:(...a)=>!!moves.push(a)});
+    const row=(cellId,x,links)=>({cellId,cellOriginX:9600+x,cellOriginY:3466,cellOriginZ:1,
+      takePortalCellIds:()=>links,takePortalDoorways:()=>[]});
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[row(here,10,[to]),row(to,18,[here])]};
+    step(0);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(500);
+    assert.equal(c.goal?.objCellId,to);
+    assert.equal(moves.length,1);
+    p.x=moves[0][1]-stop;
+    assert.ok(p.x<17.8 && p.x>17.25);
+    router.tick();
+    step(1000); step(1650);
+    assert.equal(moves.length,1);
+    step(2100);
+    assert.equal(moves.length,2);
+    const arrived=moves[1][1]-stop;
+    assert.ok(Math.abs(arrived-18)<1e-6);
+    assert.equal(router.route[0].x,18);
+    assert.equal(router.state,"WALK");
+    step(2600); step(3600);
+    assert.equal(moves.length,2);
+    assert.equal(c.goal?.objCellId,to);
+    assert.equal(events.filter(e=>e.type==="entry-retry").length,1);
+    p.x=arrived;p.objCellId=to;
+    router.tick();
+    step(4100);
+    assert.ok(events.some(e=>e.type==="outcome" && e.outcome==="success"));
+    assert.equal(count.made,count.freed);
+  }
+});
+
+test("entry corrections require a stable close goal and current collision evidence",()=>{
+  for (const mode of ["clear","gap","prop","body","same","other","moved","pause","hunt","task","threat","far",
+      "unresolved","rise","stair","doorway","portal","passage","localStep","missing","stale","unloaded","blind"]) {
+    const {s,pose,leg,to,count}=collisionRoom("clear"), here=pose.objCellId;
+    const c={now:100,goal:{kind:"scout",objCellId:to},emit:()=>{}};
+    const r=roomCrossings(c);
+    r.entered(here);
+    pose.x=mode==="far"?16.7:17.55;
+    if (mode==="rise") pose.z+=.17;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="task") c.goal.objective=true;
+    if (mode==="hunt") c.goal.kind="hunt";
+    if (["stair","doorway","portal","passage","localStep"].includes(mode)) leg[mode]=true;
+    s.resolveViewerCell=(x,y,z,X)=>mode==="other"?to+1:mode!=="same" && X>9617.8?to:here;
+    assert.equal(r.finishEntry(s,pose,leg,true),undefined);
+    if (mode==="gap") s.sweepSphereAgainstCellMesh=()=>undefined;
+    if (mode==="prop") s.sweepSphereAgainstEntities=()=>({t:.7});
+    if (mode==="body") s.sweepSphereAgainstObjects=()=>({t:.4});
+    if (mode==="missing") delete s.clipCameraToCellSpace;
+    if (mode==="moved") pose.x+=.08;
+    if (mode==="stale") c.goal={...c.goal};
+    if (mode==="unloaded") s.getRenderSet=()=>[here];
+    if (mode==="blind") s.resolveViewerCell=()=>{throw Error("no scene");};
+    c.now+=mode==="pause"?4000:1200;
+    const retry=r.finishEntry(s,pose,leg,mode!=="threat");
+    assert.equal(!!retry,mode==="clear",mode);
+    if (retry) {
+      assert.ok(Math.abs(retry.entryGap-.45)<1e-6);
+      assert.equal(leg.entryGap,undefined);
+      c.now+=1200;
+      assert.equal(r.finishEntry(s,pose,leg,true),undefined);
+    }
+    assert.equal(count.made,count.freed);
+  }
+});
+
+test("stalled loot walks use active time since progress and the player's completed searches",t=>{
+  let now=100000;
+  t.mock.method(Date,"now",()=>now);
+  for (const mode of ["stuck","slow","new","none","advance","held","arrived","rare","pending",
+      "reserve","recover","hurt","drained","task","supplies","suspended","previous"]) {
+    const pose={objCellId:0x32120101,x:10,y:10,z:1};
+    let far=18, moves=0, stopped=0, opened=0;
+    const h={TryGetPlayerPose:()=>pose,TryGetObjectPosition:()=>({...pose,x:far}),NearbyGuids:()=>[21],
+      TryGetObjectWcid:()=>21,GetPlayerId:()=>1,TryGetObjectName:g=>g===1?"Tester":"Corpse of Amber Quill",
+      TryGetObjectStringProperty:()=>"Killed by Tester.",RequestId:()=>{},GetGroundContainerId:()=>0,
+      GetContainerContents:()=>[],GetBusyState:()=>0,IsPlayerReady:()=>true,UseObject:()=>{opened++;return true;},
+      MoveToPosition:()=>{moves++;return true;},StopCompletely:()=>stopped++};
+    const loot=new RynthLootLoop(h,{log:()=>{}});
+    const previous=ms=>mode==="previous" && ms>=10000;
+    loot.stopSearchWalk=previous;
+    const {c,memory,events}=scene({},[],freshMemory(953),loot);
+    Object.assign(c.bot.host.snap.pose,pose);
+    c.pack=()=>({free:14,kitUses:mode==="supplies"?10:18});
+    if (mode!=="none") memory.encounters.searchTimes={
+      complete:{visits:mode==="new"?11:12,walkMs:mode==="slow"?24000:12000}};
+    const tick=(n=1)=>{for(let i=0;i<n;i++){now+=100;c.now+=100;loot.tick();}};
+    tick(91);
+    assert.equal(loot.state,"APPROACH");
+    assert.ok(moves>=3);
+    if (mode==="advance") pose.x+=.75;
+    if (mode==="held") {now+=45000;c.now+=45000;}
+    if (mode==="suspended") {now+=1500;c.now+=1500;}
+    if (mode==="rare") loot._book.get(21).rareHint=true;
+    if (mode==="pending") loot.pendingItem=57;
+    if (mode==="reserve") loot.reservePickup={started:true};
+    if (mode==="recover") loot._ownCorpse=true;
+    if (mode==="task") c.interactions.lootTask=()=>true;
+    if (mode==="hurt") c.stats.vitals[1].current=75;
+    if (mode==="drained") c.stats.vitals[3].current=50;
+    tick(29);
+    if (mode==="arrived") far=pose.x+1;
+    tick();
+    const ended=mode==="stuck" || mode==="previous";
+    if (mode==="arrived") {
+      assert.equal(loot.state,"OPEN");
+      assert.equal(opened,1);
+    } else assert.equal(loot.state,ended?"SCAN":"APPROACH",mode);
+    assert.equal(events.some(e=>e.type==="search-stall"),ended && mode!=="previous",mode);
+    if (ended) {
+      assert.equal(memory.encounters.searchTimes.walkTimeout.visits,1);
+      assert.equal(memory.encounters.searchTimes.walkTimeout.walkMs,mode==="previous"?10000:12000);
+      assert.equal(stopped,1);
+      assert.equal(memory.discovery.searches,undefined);
+    }
+    if (mode==="held" || mode==="suspended") {
+      tick();
+      assert.equal(loot.state,"SCAN");
+      assert.equal(memory.encounters.searchTimes.walkTimeout.walkMs,12000);
+    }
+    if (mode==="slow") {
+      tick(39);
+      assert.equal(loot.state,"APPROACH");
+      tick();
+      assert.equal(loot.state,"SCAN");
+      assert.equal(memory.encounters.searchTimes.walkTimeout.walkMs,16000);
+    }
+    c.detach();
+    assert.equal(loot.stopSearchWalk,previous);
+  }
+});

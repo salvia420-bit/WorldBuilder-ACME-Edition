@@ -85,8 +85,12 @@ function moveToLeg(h,l,pose) {
   if ((l.stair || l.localStep || entering) && !l.portal && isEnvCellId(l.lb) && isEnvCellId(pose?.objCellId) &&
       pose.objCellId>>>16===l.lb>>>16) {
     const dx=l.x-pose.x,dy=l.y-pose.y,d=Math.hypot(dx,dy);
-    if (d>(entering ? .05 : .45) && d<=12)
-      return h.MoveToPosition(l.lb,l.x+.6*dx/d,l.y+.6*dy/d,l.z,true);
+    if (d>(entering ? .05 : .45) && d<=12) {
+      const short = entering && !l.stair && !l.doorway && !l.passage && l.entryGap>0 &&
+        l.entryGap<=.75 && d<=.75 && Math.abs(l.z-pose.z)<=.12;
+      const aim = .6+(short ? Math.min(l.entryGap,d) : 0);
+      return h.MoveToPosition(l.lb,l.x+aim*dx/d,l.y+aim*dy/d,l.z,true);
+    }
   }
   return h.MoveToPosition(l.lb,l.x,l.y,l.z,true);
 }

@@ -19,12 +19,12 @@ export function optionalWalk(g) {
 // Forget a jam once we get out of the room. A collision at one approach
 // says nothing about the reverse trip, a different floor or a later visit.
 export function roomCrossings(c) {
-  let here, trial, anchor;
+  let here, trial, anchor, close, corrected;
   const waiting=new Map();
   function entered(id) {
     if (id!==here || !id) {
       here=id;
-      trial=anchor=undefined;
+      trial=anchor=close=corrected=undefined;
       waiting.clear();
     }
   }
@@ -71,6 +71,32 @@ export function roomCrossings(c) {
     }
     return false;
   }
+  // The mover can finish inside its stopping cylinder with the feet
+  // still on the near side of a thin cell. Measure the residual distance
+  // while still, then compensate once, only over a supported crossing.
+  function finishEntry(s,pose,leg,quiet) {
+    const g=c.goal;
+    if (!quiet || !g || g===corrected || g.kind!=="scout" || !optionalWalk(g) ||
+        pose.objCellId!==here || !isEnvCellId(here) || pose.cellResolved===false ||
+        !leg?.enterCell || leg.lb!==g.objCellId || leg.lb===here || leg.lb>>>16!==here>>>16 ||
+        !(Math.abs(leg.z-pose.z)<=.12)) {
+      close=undefined;
+      return;
+    }
+    const gap=distance(pose,leg);
+    if (!(gap>.05 && gap<=.75)) { close=undefined; return; }
+    if (!close || close.goal!==g || close.leg!==leg || c.now<close.at || c.now-close.at>2200 ||
+        distance(pose,close)>.05 || Math.abs(pose.z-close.z)>.05) {
+      close={goal:g,leg,x:pose.x,y:pose.y,z:pose.z,at:c.now};
+      return;
+    }
+    if (c.now-close.at<850) return;
+    corrected=g;
+    close=undefined;
+    if (!probe(s,pose,leg,false,true)) return;
+    c.emit("entry-retry",{gapCm:Math.round(100*gap)});
+    return {...leg,entryGap:gap};
+  }
   // Measure failures of the next actual room transition. Do not attach
   // them to distant objectives, stairs, passage actions or a moving body.
   function stall(rooms,pose,legs,attempt) {
@@ -105,10 +131,14 @@ export function roomCrossings(c) {
       }
     }
   }
-  return {entered,observe,stranded,excluded,stall,noAlternative};
+  return {entered,observe,stranded,excluded,stall,noAlternative,finishEntry};
 }
 
 export function roomPath(s,pose,leg,object=false) {
+  return probe(s,pose,leg,object,false);
+}
+
+function probe(s,pose,leg,object,finish) {
   const cell=pose?.objCellId, to=leg?.lb;
   if (!isEnvCellId(cell) || !isEnvCellId(to) || pose.cellResolved===false || leg.portal || leg.stitch || leg.stair ||
       leg.doorway || leg.passage || leg.localStep || !(Math.abs(leg.z-pose.z)<=.25) ||
@@ -124,12 +154,13 @@ export function roomPath(s,pose,leg,object=false) {
     end.y-=1.5*(end.y-from.y)/d;
     d-=1.5;
   }
-  if (!(d>=2 && d<=12)) return;
+  if (finish ? !(d>.05 && d<=.75) : !(d>=2 && d<=12)) return;
   try {
     const resident=s.getRenderSet(1);
     if (!resident?.includes(cell) || !resident.includes(to) || !s.getRenderSet(0)?.includes(cell)) return;
     const cells=cell===to ? Uint32Array.of(cell) : Uint32Array.of(cell,to);
-    const plan=search(s,pose,from,end,d,pose.z,cells);
+    const plan=search(s,pose,from,end,d,pose.z,cells,leg.enterCell,finish);
+    if (finish) return plan;
     if (object && plan?.via.length) plan.via.push({lb:cell,x:pose.x+end.x-from.x,
       y:pose.y+end.y-from.y,z:pose.z,arriveM:.7,localStep:true});
     return plan;
@@ -139,7 +170,7 @@ export function roomPath(s,pose,leg,object=false) {
   }
 }
 
-function search(s,pose,from,end,d,z,cells) {
+function search(s,pose,from,end,d,z,cells,enter,finish) {
   const cell=cells[0], to=cells.at(-1);
   let probes=0, queries=2, limited=false, touching=false; // two render-set queries
   function support(x,y) {
@@ -216,9 +247,13 @@ function search(s,pose,from,end,d,z,cells) {
       } else if (crossed) return "boundary";
       if (!support(x,y)) return "floor";
     }
-    if (b===end && to!==cell && !crossed) return "boundary";
+    // Intermediate approach points can deliberately be on this side
+    // of the opening, even though the route uses the neighbour's id.
+    // Require a crossing on a requested entry or a proposed bypass.
+    if (b===end && to!==cell && !crossed && (enter || a!==from)) return "boundary";
   }
   const kind=blocked(from,end);
+  if (finish) return !kind && support(from.x,from.y);
   if (!kind || !support(from.x,from.y)) return;
   const result=via=>({kind,probes,queries,via,...(touching && {touching:true})});
   // Every detour needs the same last point. If the floor breaks there

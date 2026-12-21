@@ -685,7 +685,7 @@ export function drivePlayer(c) {
   combat.resyncPeace=true;
   const classifier=loot?.classify;
   const searchPolicy=loot?.allowSearch, onSearchComplete=loot?.onSearchComplete;
-  const onSearchTiming=loot?.onSearchTiming;
+  const onSearchTiming=loot?.onSearchTiming, stopSearchWalk=loot?.stopSearchWalk;
   let reserveOnly=false, expectedUntil=0, peaceUntil=0;
   if (loot) {
     loot.optFn=k=>k==="CorpseApproachRangeMin"?1.5:false;
@@ -746,6 +746,15 @@ export function drivePlayer(c) {
       const optional=checkLootUntil<settleLootUntil && c.now<settleLootUntil;
       if (model.searched(e,taken,attempted,optional)) releaseWait();
       onSearchComplete?.call(loot,e,taken,attempted);
+    };
+    loot.stopSearchWalk=ms=>{
+      if (stopSearchWalk?.call(loot,ms)===true) return true;
+      const done=m.encounters?.searchTimes?.complete;
+      if (!(ms>=12000 && done?.visits>=12 && ms>=8*done.walkMs/done.visits) ||
+          c.now<expectedUntil || social.lootTask() || hp()<.8 || stam()<.55 ||
+          !(c.pack().kitUses>=12)) return false;
+      emit("search-stall",{ms,meanMs:Math.round(done.walkMs/done.visits)});
+      return true;
     };
     loot.onSearchTiming=(visit,startedAt)=>{
       study.searchTiming(visit);
@@ -1602,6 +1611,12 @@ export function drivePlayer(c) {
     if (passage.handle(graph,pose,doors,stop,issue)) return;
     if (router.state==="WALK") {
       let remaining=router.route.slice(router.leg);
+      const retry=crossingsSeen.finishEntry(h.s,pose,remaining.length===1 && remaining[0],
+        !escape && !combat.locked && !combat.underAttack());
+      if (retry) {
+        anchor={...coord(pose),at:c.now};
+        return router.follow([retry]);
+      }
       if (!anchor || distance(pose,anchor)>1.5) anchor={...coord(pose),at:c.now};
       if (remaining.length && c.now-anchor.at>4100) {
         // A blind lateral detour off a measured flight can lead into a shaft.
@@ -1827,7 +1842,7 @@ export function drivePlayer(c) {
   c.detach=()=>{
     stop();
     delete combat.allowTarget;
-    if (loot) Object.assign(loot,{classify:classifier,allowSearch:searchPolicy,onSearchComplete,onSearchTiming});
+    if (loot) Object.assign(loot,{classify:classifier,allowSearch:searchPolicy,stopSearchWalk,onSearchComplete,onSearchTiming});
     combat.preferredTargetFn=oldPreference;
     kernel.aux.slots.splice(kernel.aux.slots.indexOf(slot),1);
   };

@@ -267,6 +267,7 @@ export class RynthLootLoop {
     // Optional sampling policy for confirmed ordinary kills. The planner
     // can decline a visit, never grant ownership or cancel a transaction.
     this.allowSearch = null;
+    this.stopSearchWalk = null;
     this.onSearchComplete = null;
     // Optional accounting for ordinary personal kills. Never a verdict
     // about the contents, even if an interrupted visit received an item.
@@ -1268,8 +1269,9 @@ export class RynthLootLoop {
         const kind = entry?.kind;
         // Our own corpse: what we take back from it is never salvaged or read.
         this._ownCorpse = this.optFn ? this._isOwnCorpse(c.guid, this._bookEntry(c.guid, now)) : false;
-        if (this.onSearchTiming && kind === "own" && !entry.rareHint && !entry.desc?.rare &&
-            !this._ownCorpse && !this._trophyVisit && !this.reservePickup) {
+        const ordinary = kind === "own" && !entry.rareHint && !entry.desc?.rare &&
+          !this._ownCorpse && !this._trophyVisit && !this.reservePickup;
+        if (this.onSearchTiming && ordinary) {
           this._searchTiming = { observer: this.onSearchTiming, startedAt: now, walkMs: 0, openMs: 0,
             contentsMs: 0, appraiseMs: 0, confirmMs: 0, uses: 0, openTimeouts: 0,
             appraisalTimeouts: 0, pickupTimeouts: 0 };
@@ -1277,7 +1279,8 @@ export class RynthLootLoop {
         this.log(`corpse ${c.guid.toString(16)} d=${c.d.toFixed(1)}${kind ? ` (${kind === "own" ? "ours" : `${kind}'s kill`})` : ""}`);
         if (c.d > this._reachM()) {
           h.MoveToPosition(c.pos.objCellId, c.pos.x, c.pos.y, c.pos.z, true);
-          this._approachProgress = { best: c.d, at: now, resumes: 0 };
+          this._approachProgress = { best: c.d, at: now, resumes: 0, retries: 0, stalledMs: 0,
+            optional: ordinary && this.stopSearchWalk ? entry : null };
           this._lastApproachD = undefined;
           this._lastApproachIssue = Date.now();
           this._setState("APPROACH");
@@ -1303,8 +1306,20 @@ export class RynthLootLoop {
         // A single long fight gets a fresh walk. Repeated unwedge cycles
         // cannot renew the same blocked approach forever.
         const walk = this._approachProgress;
-        if (walk && d <= walk.best - 0.5) this._approachProgress = { best: d, at: now, resumes: 0 };
-        if (age > 20_000 || (this._approachProgress?.resumes >= 3 && now - this._approachProgress.at >= 20_000)) {
+        if (walk && d <= walk.best - 0.5) {
+          Object.assign(walk, { best: d, at: now, resumes: 0, retries: 0, stalledMs: 0 });
+        } else if (walk?.optional && gap > 0 && gap <= PREEMPT_GAP_MS) {
+          walk.stalledMs += gap;
+        }
+        // A personal search can yield after repeated movement commands
+        // without progress. Charge active walking only. Reach, explicit
+        // refusals and protected loot always take precedence.
+        const expired = age > 20_000 || (walk?.resumes >= 3 && now - walk.at >= 20_000);
+        const giveUp = !expired && walk?.optional && walk.retries >= 2 &&
+          !walk.optional.rareHint && !walk.optional.desc?.rare && !this._ownCorpse &&
+          !this.pendingItem && !this._trophyVisit && !this.reservePickup &&
+          this.stopSearchWalk?.(walk.stalledMs) === true;
+        if (expired || giveUp) {
           h.StopCompletely();
           this._lastApproachD = undefined;
           this._finishCorpse(now, "approach timeout", true, "walkTimeout");
@@ -1316,6 +1331,7 @@ export class RynthLootLoop {
         // full timeout (the grind-bot smoke's "approach timeout" case).
         if (!this._lastApproachIssue || (this._lastApproachD !== undefined &&
             d >= this._lastApproachD - 0.2 && now - this._lastApproachIssue > 3000)) {
+          if (walk?.optional && this._lastApproachIssue) walk.retries++;
           h.MoveToPosition(pos.objCellId, pos.x, pos.y, pos.z, true);
           this._lastApproachIssue = now;
         }
