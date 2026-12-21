@@ -17,6 +17,43 @@ function coverage(visits,now,x,y) {
   return unit(sum/16);
 }
 
+// Look farther than a single step when cheap wins keep leading back
+// into the same field. Each paid tile contributes at most one vote.
+// A more lucrative or uncertain part of the field stays open.
+export function smallerGround(m,pose,now,siteLevel) {
+  const {smaller:run,outing:trip}=m.discovery;
+  if (trip && (!trip.lowCost || trip.peer || trip.toward || trip.back || trip.dry || trip.unsafe)) return;
+  const mean=trip?.mean ?? (run?.total/run?.kills);
+  if (!(mean>0)) return;
+  const [x,y]=position(pose);
+  let seen=0, weak=0, sx=0, sy=0, weight=0;
+  for (const row of Object.values(m.sites)) {
+    const age=now-row.at;
+    if (!(row.xp>0 && row.kills>0 && age>=0 && age<1800000) || isEnvCellId(row.objCellId)) continue;
+    const [u,v]=position(row), dx=x-u, dy=y-v, d=Math.hypot(dx,dy);
+    if (d>=960) continue;
+    // A nearby, repeatedly more valuable spot warrants following the
+    // ordinary local choices, even if it was surrounded by cheap wins.
+    const valuable=row.xp/row.kills>=1.2*mean;
+    if (valuable && row.kills>=3 && d<=360 && age<600000) return;
+    if (d<144) continue;
+    seen++;
+    const level=siteLevel(row);
+    if (!(level>0 && level<.7*m.level)) continue;
+    weak++;
+    if (valuable) continue;
+    const w=(1-age/1800000)*unit((960-d)/360);
+    sx+=w*dx/d;
+    sy+=w*dy/d;
+    weight+=w;
+  }
+  if (seen<12 || weak<.85*seen || weight<6) return;
+  const length=Math.hypot(sx,sy);
+  if (length<.3*weight) return;
+  const strength=unit(weight/18)*unit((length/weight-.3)/.5);
+  return [strength*sx/length,strength*sy/length];
+}
+
 // Only for free local walks. Both sides can discourage a heading, so a
 // clear lateral step can beat a reversal. There is no assumed direction,
 // world layout, preferred opponent or requirement to find a harder fight.
@@ -64,6 +101,11 @@ export function fieldPressure(m,pose,now,threats,ready,siteLevel) {
     drive=unit((60000-gap)/30000)*Math.max(.55*repeated,weak);
   }
   if (!drive && !hard.length) return;
+  const away=drive>=.75 && weak>=.75 && !hard.length && smallerGround(m,pose,now,siteLevel);
+  const area=away && (g=>{
+    const [u,v]=position(g), d=Math.hypot(u-x,v-y);
+    return d ? Math.round(12*drive*((u-x)*away[0]+(v-y)*away[1])/d) : 0;
+  });
 
   function shift(g) {
     const [u,v]=position(g),d=Math.hypot(u-x,v-y);
@@ -87,5 +129,5 @@ export function fieldPressure(m,pose,now,threats,ready,siteLevel) {
     }
     return Math.round(adjustment);
   }
-  return {drive,shift};
+  return {drive,shift,area:area || undefined};
 }

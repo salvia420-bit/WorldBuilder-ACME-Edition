@@ -1273,7 +1273,9 @@ export function drivePlayer(c) {
       }
       if (pressure) for (const g of options) if ((g.kind==="scout" || g.kind==="revisit") &&
           !g.interaction && !g.returnPortal && !g.contact && !isEnvCellId(g.objCellId)) {
-        g.fieldShift=pressure.shift(g);
+        const area=pressure.area?.(g);
+        if (area) g.areaShift=area;
+        g.fieldShift=pressure.shift(g)+(area || 0);
         g.coverageDrive=Math.round(pressure.drive*100);
         g.score+=g.fieldShift;
       }

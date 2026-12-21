@@ -5742,3 +5742,56 @@ test("a fresh credit window can pause a voluntary outdoor walk without touching 
     }
   }
 });
+
+function windingField(angle=0,count=24,options={}) {
+  const f=paidField(angle,10), {at,now,memory:m}=f;
+  for (let i=0; i<count; i++) {
+    const p=at(-240-40*(i%6),40*(Math.floor(i/6)-1.5));
+    m.sites[tile(p)]={...p,at:now-160000,level:10,kills:1,xp:81,...options};
+  }
+  m.bearing=angle;
+  m.cooldown.outing=now+600000;
+  return f;
+}
+
+test("paid ground beyond the current patch can influence the next free walk in any direction",()=>{
+  for (const angle of [0,.7,Math.PI/2,-2.67]) {
+    const {at,now,pose,field,step,c,events}=windingField(angle);
+    const r=field();
+    assert.equal(r.area(at(48)),12);
+    assert.equal(r.area(at(-48)),-12);
+    assert.ok(Math.abs(r.area(at(0,54)))<=1);
+    assert.equal(r.area(pose),0);
+    step(now);
+    assert.equal(c.goal.kind,"scout");
+    assert.ok(c.goal.areaShift>0 && c.goal.areaShift<=12);
+    assert.equal(c.goal.fieldShift,r.shift(c.goal)+c.goal.areaShift);
+    assert.equal(events.find(e=>e.type==="decision").areaShift,c.goal.areaShift);
+  }
+});
+
+test("a broad preference needs sustained weak evidence and yields to danger, pay and travel",()=>{
+  for (const o of [{level:0},{level:25},{at:-900000},{xp:0},{xp:140},{objCellId:0x32120101}]) {
+    assert.equal(windingField(0,24,o).field()?.area,undefined);
+  }
+  assert.equal(windingField(0,11,{kills:100,xp:8100}).field().area,undefined);
+  for (const mode of ["paid","mixed","symmetric","danger","death","remote","injured","dry","warning",
+                      "back","toward","peer","unsafe","no history","too far"]) {
+    const f=windingField(), {at,now,memory:m,field}=f;
+    if (mode==="paid") m.sites[tile(at(-288))]={...at(-288),at:now-1000,level:12,kills:5,xp:486};
+    if (mode==="mixed" || mode==="symmetric") {
+      for (let i=0;i<24;i++) {
+        const p=at(240+40*(i%6),40*(Math.floor(i/6)-1.5));
+        m.sites[tile(p)]={...p,at:now-160000,level:mode==="mixed"?26:10,kills:1,xp:81};
+      }
+    }
+    if (mode==="death") m.recentDeaths=[now-100000];
+    if (mode==="warning") m.danger[tile(at(66))]=now+10000;
+    if (mode==="no history") delete m.discovery.smaller;
+    if (mode==="too far") for (const p of Object.values(m.sites)) if (p.x<0) p.x-=1000;
+    if (["back","toward","peer","unsafe","remote"].includes(mode))
+      m.discovery.outing={lowCost:mode!=="remote",mean:81,[mode]:true};
+    const threats=mode==="danger"?[{...at(55),level:40}]:[];
+    assert.equal(field(threats,now+(mode==="dry"?61000:0),mode!=="injured")?.area,undefined,mode);
+  }
+});
