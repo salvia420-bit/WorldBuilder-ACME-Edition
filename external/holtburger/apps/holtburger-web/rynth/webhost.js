@@ -2183,6 +2183,14 @@ export class RynthWebHost {
   // Only the live Skills panel's price and effect text. Character
   // presets and world metadata never cross into the controller.
   TryGetTrainingOptions() {
+    return this._skillPanel(false);
+  }
+  // A skill that needed no credits can still have XP ranks. Only the
+  // practice reader may see its effect, without a purchase quote.
+  TryGetPracticeSkills() {
+    return this._skillPanel(true);
+  }
+  _skillPanel(practice) {
     const raw = this._live("GetCharacterGenCatalog");
     const rows = raw instanceof Map ? raw.get("skills") : raw?.skills;
     const guid = this.GetPlayerId();
@@ -2191,10 +2199,15 @@ export class RynthWebHost {
     const options = [];
     for (const entry of rows) {
       const row = plainFromMaps(entry);
-      if (!row || row.retired !== false || !(row.trainedCost > 0)) continue;
+      if (!row || row.retired !== false ||
+          !(row.trainedCost > 0 || practice && row.trainedCost === 0)) continue;
       const { skillId: id, trainedCost: cost, description } = row;
       if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(cost) ||
           typeof description !== "string" || description.length > 2048) return null;
+      if (cost === 0) {
+        options.push({ id, description });
+        continue;
+      }
       // The creation screen may give a different price for a single
       // skill. Keep its description for coverage and ranking. The player
       // must reject that price if this is the skill it wants to train.

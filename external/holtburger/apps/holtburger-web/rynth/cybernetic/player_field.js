@@ -66,7 +66,7 @@ function paidArea(m,pose,now,siteLevel,passed,since) {
 
 export function drySearch(c,track,siteLevel) {
   const {memory:m,emit}=c;
-  let since=c.now,check=0,turn;
+  let since=c.now,contact=c.now,check=0,turn;
   function end(reason) {
     if (reason==="reward" || reason==="travel" || reason==="death") since=c.now;
     if (!turn) return;
@@ -74,6 +74,7 @@ export function drySearch(c,track,siteLevel) {
     turn=undefined;
   }
   function observe(pose,pressure) {
+    if (pressure || isEnvCellId(pose.objCellId)) contact=c.now;
     if (!turn) return;
     if (isEnvCellId(pose.objCellId)) return end("travel");
     if (pressure) return end("pressure");
@@ -82,6 +83,33 @@ export function drySearch(c,track,siteLevel) {
     if (d<=120) end("near");
     else if (c.now-turn.advanced>=30000) end("stalled");
     else if (c.now-turn.start>=150000) end("timeout");
+  }
+  // A distant sighting can reset the empty-scene clock even when no
+  // opponent is eligible. Require actual arrivals at three different
+  // paid sites with neither a discovery nor a reward before discounting
+  // a checked, low-paying patch. A new fight resets the evidence.
+  function rechecked() {
+    const start=Math.max(since,contact,m.metrics.lastXpMs,c.now-150000);
+    if (!(c.now-start>=60000)) return;
+    const rows=m.discovery.episodes, targets=new Set();
+    for (let i=rows.length-1;i>=0;i--) {
+      const e=rows[i];
+      if (e.at<start) break;
+      const source=m.sites[e.target];
+      if (e.kind!=="effect" || e.action!=="revisit" || e.changed!==false ||
+          e.result!=="success" || !(e.at<=c.now && e.at-e.duration>=start) ||
+          !(source?.at<=start && source.xp>0 && source.kills>0) || isEnvCellId(source.objCellId)) continue;
+      targets.add(e.target);
+      if (targets.size<3) continue;
+      const passed=emptyTrail(track,c.now,start);
+      if (!passed) return;
+      return p=>{
+        if (!passed(p)) return false;
+        const site=m.sites[tileOf(p)], level=site && siteLevel(site);
+        return !!(site && site.at===p.at && level>0 && level<.7*m.level && site.kills>0 &&
+          smallShare(m.encounters,m.level,c.now,site.xp/site.kills));
+      };
+    }
   }
   function direction(pose,free) {
     if (!free || isEnvCellId(pose.objCellId)) return end("interrupted");
@@ -101,7 +129,7 @@ export function drySearch(c,track,siteLevel) {
     emit("dry-turn",{unpaid:c.now-paid,sites:area.count,distance:Math.round(area.d)});
     return area.site;
   }
-  return {end,observe,direction};
+  return {end,observe,direction,rechecked};
 }
 
 // One bit for each occupied outdoor landblock. Seed once from this

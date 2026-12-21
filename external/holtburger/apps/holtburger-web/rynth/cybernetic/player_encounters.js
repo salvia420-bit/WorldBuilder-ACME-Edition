@@ -250,7 +250,7 @@ function recordSearch(db,visit) {
   for (const k of counters) row[k]+=visit[k];
 }
 
-export function encounters(c) {
+export function encounters(c,onAttack) {
   const {host:h,combat}=c.bot, m=c.memory;
   const db=m.encounters ??= {version:1,streams:{},pools:{},profiles:{},baselines:{},mode:0,
     bouts:0,paid:0,xp:0,unmatched:0};
@@ -277,7 +277,7 @@ export function encounters(c) {
     }
     db.levelPace={start:next,recent};
   }
-  let fight, lastWin, hp, max, debit;
+  let fight, lastWin, hp, max, debit, impact;
   const attempts=new Map();
   // Transient per-survey index. Two identically named actors are ambiguous,
   // even while one is our target. A name is never part of a saved profile.
@@ -289,7 +289,7 @@ export function encounters(c) {
   function reset() {
     names.clear();
     attempts.clear();
-    fight=lastWin=hp=max=debit=undefined;
+    fight=lastWin=hp=max=debit=impact=undefined;
   }
   function vital(e,slot) {
     const prior=e.f32, after=e.u32;
@@ -321,11 +321,13 @@ export function encounters(c) {
     // explicit preceding health of a matching vital loss within this tick.
     let prior=hp;
     if (a.dir==="in" && a.outcome==="hit") {
+      if (a.damage>0) impact=c.now;
       if (fight) fight.hit=true;
       if (debit?.at===c.now && debit.damage===a.damage) prior=debit.prior;
       debit=undefined;
     }
     countResult(db,a,prior,max,c.now);
+    if (matched && actor.at<=c.now && a.dir==="in") onAttack?.(a,actor,max);
     if (a.label && !matched) db.unmatched++;
     if (!fight) return;
     const v=fight.v;
@@ -512,5 +514,6 @@ export function encounters(c) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,
+    hitAfter:at=>impact>at && c.now>=impact && c.now-impact<3000,
     searchTiming:visit=>recordSearch(db,visit)};
 }

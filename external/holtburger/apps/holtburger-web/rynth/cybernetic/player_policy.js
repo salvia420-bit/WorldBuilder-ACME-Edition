@@ -1,6 +1,7 @@
 // Only the protocol's property, category and equip-slot enums belong here.
 // Template numbers, names, prices and level bands are observations.
 import { meets, wieldRequirements } from "./armor.js";
+import { priceRanks } from "./player_growth.js";
 import { vendorPurchasePrice, vendorSaleCredit } from "../../plugins/commerce_logic.js";
 
 export function fraction(vital) {
@@ -24,28 +25,29 @@ export function engage(p, {hp, stamina, level, crowd, retreat, escaping, ready, 
     stamina >= (probing ? .55 : .75) && p.distance <= 7);
 }
 
-export function advance(stats, weaponSkill, blocked, demand={}) {
+export function advance(stats, weaponSkill, blocked, demand={},returns,upkeep={}) {
   const choices = [];
-  const learned=Object.keys(demand).filter(k=>/^skills:\d+$/.test(k) && demand[k]>0)
+  const learned=Object.keys({...upkeep,...demand}).filter(k=>/^skills:\d+$/.test(k) && (demand[k]>0 || upkeep[k]>0))
     .map(k=>Number(k.slice(7)));
   const pools=demand["vitals:5"]>0?[1,3,5]:[1,3];
   for (const [group, ids] of [["vitals",pools],["attributes",[2,1,4,3]],
-                             ["skills",[weaponSkill,6,7,21,...learned]]]) {
+                             ["skills",[weaponSkill,21,...learned]]]) {
     for (const id of new Set(ids)) {
       const row = stats[group]?.[id], key = group+":"+id;
       if (!row || (group === "skills" && !(row.training >= 2)) || !Number.isInteger(row.ranks) ||
           !(Number.isSafeInteger(row.nextCost) && row.nextCost > 0) ||
           blocked(key)) continue;
       const weight = group === "vitals" && id === 1 ? 3 : group === "skills" && id === weaponSkill ? 2 :
+        upkeep[key]>0 && !demand[key] ? Math.max(.25,Math.min(1,upkeep[key])) :
         Math.max(1,Math.min(2,demand[key] || 1));
       choices.push({group,id,key,before:row.ranks,cost:row.nextCost,score:row.nextCost/weight,
         ...(demand[key]>0 && {basis:"practice"})});
     }
   }
+  priceRanks(choices,stats,returns,blocked);
   // Compare before checking the balance. Filtering first spends every
   // small payout on the cheapest rank and can starve health and weapon
-  // training. The weights bound the wait to at most three times the
-  // cheapest valid cost. Recheck the live sheet before each purchase.
+  // training. Recheck the live sheet before each purchase.
   const first=choices.sort((a,b)=>a.score-b.score)[0];
   return first && Number.isSafeInteger(stats.unspentXp) && first.cost<=stats.unspentXp ? first : undefined;
 }

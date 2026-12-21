@@ -140,6 +140,49 @@ export function portalReport(facts,travel,level,now,openings,denials) {
   return portals.length?{available:true,level,portals:portals.slice(0,128)}:{available:false};
 }
 
+// Expose the economics, without providing a second way to reconstruct
+// the opponents, locations or contact times behind a comparison.
+function rankReport(state,name,age) {
+  const prices=[], defences=[];
+  const rate=r=>({samples:amount(r.n),baseGain:amount(r.gain),
+    xpPerPoint:r.gain>0?Math.round(amount(r.xp)/r.gain):null});
+  for (const [key,r] of Object.entries(state?.returns || {}).slice(0,128)) {
+    if (!/^(skills|attributes|vitals):[1-9][0-9]{0,9}$/.test(key) || !(r?.n>0)) continue;
+    const [group,id]=key.split(":");
+    const entry={group,...(group==="skills"?name(+id):{id:+id}),...rate(r)};
+    if (group==="attributes") {
+      entry.skills=[];
+      for (const [k,link] of Object.entries(r.links || {}).slice(0,128))
+        if (Number.isSafeInteger(+k) && +k>0 && link?.gain>0 && link.n>=link.gain)
+          entry.skills.push({...name(+k),...rate(link),established:link.n>=4 && link.gain>=2});
+    }
+    prices.push(entry);
+  }
+  for (const mode of ["melee","missile","magic"]) {
+    const span=state?.samples?.[mode], prior=state?.reviews?.[mode], t=state?.defence?.[mode];
+    const id=prior?.id ?? t?.id ?? span?.id;
+    if (!Number.isSafeInteger(id) || id<=0) continue;
+    const data={mode,...name(id)};
+    if (span?.id===id) {
+      let n=0,saves=0;
+      for (const r of Object.values(span.sources || {}).slice(0,8)) {
+        n+=amount(r?.[0]); saves+=amount(r?.[1]);
+      }
+      data.observed={ageSeconds:age(span.at),base:amount(span.base),attempts:n,avoided:saves};
+    }
+    if (t?.id===id && age(t.at)!=null && age(t.at)<1800)
+      data.remainingXp=amount(t.remaining);
+    if (prior?.id===id) {
+      data.trial={xp:amount(prior.spent),baseGain:amount(prior.gain),verified:!prior.invalid};
+      const r=prior.last;
+      if (r) data.lastComparison={ageSeconds:age(r.at),matched:amount(r.pairs),
+        savedPerThousand:amount(r.saved),nextCost:amount(r.price),budget:amount(r.budget)};
+    }
+    defences.push(data);
+  }
+  return {...(prices.length && {rankReturns:prices}),...(defences.length && {defences})};
+}
+
 // Only the operator reads display names. Four indexed tail reads and
 // the current save keep the report independent of journal length.
 function skillReport(db) {
@@ -187,7 +230,7 @@ function skillReport(db) {
         ["credits","sheet","panel","price","evidence"].includes(warning.reason))
       result.lastWait={reason:warning.reason,ageSeconds:age(warning.at)};
   }
-  return {...result,skills};
+  return {...result,...rankReport(state,name,age),skills};
 }
 
 export function readOutcomes(path,view="encounters") {

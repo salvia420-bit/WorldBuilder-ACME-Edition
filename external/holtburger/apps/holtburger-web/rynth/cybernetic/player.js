@@ -58,7 +58,7 @@ export function drivePlayer(c) {
   const {host:h, combat, router, loot, kernel} = bot;
   const social=c.interactions=interactions(c,request);
   const model=social.model;
-  const study=c.encounters=encounters(c);
+  const study=c.encounters=encounters(c,(a,actor,max)=>training.attack(a,actor,max));
   const visits=c.voyages=portalVisits(c);
   const book=spellbook(h,emit);
   const training=skillTraining(c,issue,()=>new Set([...book.entries.values()].filter(s=>
@@ -127,7 +127,7 @@ export function drivePlayer(c) {
   const distant=new Map();
   let checks=0, answers=0, alternatives=0, alternativeAnswers=0;
   let stackAfter=0, kitUses=0;
-  let lootHold, stalledFoe, closestPortal, pinned, delayedSearch, careRetry, missedExit;
+  let lootHold, stalledFoe, closestPortal, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
   const blocked = key => m.cooldown[key] > c.now;
@@ -264,7 +264,7 @@ export function drivePlayer(c) {
     m.recoveringSince=c.now;
     if (m.pending) settle(false);
     armor.interrupt();
-    c.goal=shop=escape=pinned=safe=fight=careRetry=missedExit=undefined;
+    c.goal=shop=escape=pinned=restPressure=safe=fight=careRetry=missedExit=recovery=undefined;
     refuges.clear();
     m.deathSite=coord(h.snap.pose);
     m.recentDeaths=[...(m.recentDeaths||[]).filter(t=>t>c.now-300000),c.now];
@@ -300,7 +300,7 @@ export function drivePlayer(c) {
     } else c.finish("interrupted");
     model.reset();
     armor.interrupt();
-    shop=escape=pinned=safe=fight=careRetry=missedExit=undefined;
+    shop=escape=pinned=restPressure=safe=fight=careRetry=missedExit=recovery=undefined;
     refuges.clear();
     delete m.bearing;
     graph=undefined; geometryRetry=0; noRouteSince=undefined;
@@ -471,6 +471,7 @@ export function drivePlayer(c) {
     }
     hard=live.filter(hazardous);
     companyRisk=peerGroup(outdoorFoes,m.level);
+    observeRestPressure(pose);
     const attacker=unknown.length && combat.underAttack() &&
       unknown.find(p=>combat.recentAttacker(h.TryGetObjectName(p.guid)));
     const focus=attacker || unknown.find(p=>p.guid===combat.locked);
@@ -749,8 +750,36 @@ export function drivePlayer(c) {
       distance(pose,safe)<65 && distance(safe,p)>18 && tile(safe)!==tile(p) && clearSpot(safe) &&
       !exposed(pose,safe,live) && !company(p) && !crossings(pose,p,live,14,p.guid);
   }
+  // A group can catch up after a successful retreat. Count continuous
+  // pressure only while stationary, with steady health and no competing
+  // work. The observed group permits an appraisal, never a blind attack.
+  function observeRestPressure(pose) {
+    const old=restPressure;
+    restPressure=undefined;
+    if (!rest || escape || pinned || m.pending || combat.locked || !combat.underAttack() ||
+        isEnvCellId(pose.objCellId) || hp()<.8 || stam()<.65 || router.state==="WALK") return;
+    const close=live.filter(p=>p.kind==="creature" && p.distance<13);
+    if (close.length<2 || close.length>4 || close.some(p=>!p.wcid || isEnvCellId(p.objCellId) || p.avoid ||
+        !(levelOf(p)>0 && levelOf(p)<.8*m.level)) ||
+        !close.some(p=>p.distance<3 && combat.recentAttacker(h.TryGetObjectName(p.guid)))) return;
+    const same=old && c.now>=old.last && c.now-old.last<=1500 && distance(old,pose)<=1.5 && hp()>=old.hp &&
+      old.members.size===close.length && close.every(p=>old.members.get(p.guid)===p.wcid);
+    const run=restPressure=same ? old :
+      {...coord(pose),at:c.now,members:new Map(close.map(p=>[p.guid,p.wcid]))};
+    run.last=c.now;
+    run.hp=hp();
+    if (!run.ready && c.now-run.at>=8000) {
+      run.ready=true;
+      emit("rest-pressure",{ms:c.now-run.at,nearby:close.length});
+    }
+  }
   function counterRange(row,crowd) {
     if (row.distance<5 && crowd===1 && hp()>=.8 && stam()>=.55) return true;
+    if (restPressure?.ready && row.at===restPressure.last && c.now-restPressure.last<=600 &&
+        restPressure.members.get(row.guid)===row.wcid &&
+        distance(h.snap.pose,restPressure)<=1.5 && !isEnvCellId(row.objCellId) &&
+        row.distance<3 && levelOf(row)>0 && levelOf(row)<.8*m.level && hp()>=.8 && stam()>=.65)
+      return true;
     // A blocked escape can leave several attackers on top of us. Don't
     // require natural recovery to outpace them before defending in place.
     return !!pinned && c.now<pinned.until && distance(h.snap.pose,pinned)<=1.5 &&
@@ -999,6 +1028,9 @@ export function drivePlayer(c) {
       }
     }
     if (ok) {
+      if (p.kind==="heal" && p.vital===1 && !p.retreat && !p.interrupted && !p.refused && !escape &&
+          !combat.locked && h.snap?.pose && !isEnvCellId(h.snap.pose.objCellId))
+        recovery={...coord(h.snap.pose),at:c.now,hp:hp(),max:c.stats.vitals[1].max};
       if (p.travel==="recall") m.cooldown.recall=c.now+900000;
       if (p.kind==="heal" && p.retry && p.retryUntil===m.cooldown[p.key]) delete m.cooldown[p.key];
       const key={raise:"raises",buy:"purchases",sell:"sales",heal:"recoveries"}[p.kind];
@@ -1044,6 +1076,7 @@ export function drivePlayer(c) {
     if (order.kind!=="heal" || !escape) stop();
     if (c.goal && c.goal.key===order.key) c.goal.issued=true;
     m.pending={...order,sent:c.now,...(["buy","sell"].includes(order.kind) && {quoted:Math.abs(order.cost)})};
+    if (order.kind==="raise") training.beforeRaise(m.pending);
     emit("issue",m.pending);
     if (!send()) settle(false);
   }
@@ -1179,18 +1212,27 @@ export function drivePlayer(c) {
     const risk=fight && (fight.challenge ? failed :
       levelOf(locked)>Math.max(m.level+1,1.2*m.level) || losing(locked));
     const threat=live.find(p=>p.kind==="creature" && p.distance<=10);
-    if (!escape && (risk || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
+    // A distant attacker can undo each treatment before the next one.
+    // Leave while mobile instead of spending the whole pack in place.
+    if (recovery && (escape || combat.locked || c.now<recovery.at || c.now-recovery.at>30000 ||
+        recovery.max!==c.stats.vitals[1].max || isEnvCellId(pose.objCellId) || distance(recovery,pose)>2))
+      recovery=undefined;
+    const exposedCare=recovery && !m.pending && !shop && hp()<.8 && recovery.hp-hp()>=.2 &&
+      study.hitAfter(recovery.at);
+    if (!escape && (risk || exposedCare || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
         (threat && levelOf(threat)>1.2*m.level && !sameChallenge(fight,threat) &&
           threat.distance<6 && combat.underAttack()))) {
       const local=!!(fight && c.now-fight.start>35000 && hp()>=.9 && stam()>=.7 &&
         !isEnvCellId(pose.objCellId) && study.harmlessTimeout(locked));
-      warn(fight || threat,local);
+      warn(exposedCare?pose:fight || threat,local);
+      recovery=undefined;
       visits.caution();
       model.caution();
       pinned=undefined;
       escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid};
       const exchange=locked && study.exchange(locked);
       emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,
+        ...(exposedCare && {exposedCare:true}),
         ...(failed && {challenge:failed}),
         ...(local && {local:true}),...(exchange && {exchange})});
       study.finish("retreats");
@@ -1642,14 +1684,14 @@ export function drivePlayer(c) {
         !live.some(p=>p.distance<48 && ["shop","portal","creature"].includes(p.kind));
       const pressure=local && fieldPressure(m,pose,c.now,hazards,
         limited || provisioned && stam()>=.75,model.siteLevel,limited);
-      // Let a first return compete. Once we have already looked there
-      // without contact, stop pulling the next scouts back to that patch.
-      // A newly seen creature or a fresh gain resets the whole comparison.
-      const searching=local && !itinerary && provisioned && !unsafe && stam()>=.75 &&
-        c.now-quietSince>=15000 && m.lossAt==null && !(m.danger[tile(pose)]>c.now) &&
+      const canSearch=local && !itinerary && provisioned && !unsafe && stam()>=.75 &&
+        m.lossAt==null && !(m.danger[tile(pose)]>c.now) &&
         !m.recentDeaths?.some(t=>c.now-t<600000) && !social.seeking() && !social.lootTask() && !interested();
-      const searched=searching && c.now-quietSince>=60000 && c.now-m.metrics.lastXpMs>=60000 &&
+      const searching=canSearch && c.now-quietSince>=15000;
+      const empty=searching && c.now-quietSince>=60000 && c.now-m.metrics.lastXpMs>=60000 &&
         emptyTrail(track,c.now,Math.max(quietSince,m.metrics.lastXpMs));
+      const searched=empty || canSearch && !returns.length && !live.some(p=>p.kind==="creature" &&
+        (p.distance<=24 || p.distance<=48 && !(levelOf(p)>0 && levelOf(p)<.7*m.level))) && dry.rechecked();
       const toward=dry.direction(pose,searching && !ground && !returns.length &&
         !options.some(g=>g.objective || g.kind!=="revisit"));
       const cleared=searched && searched(ground);
@@ -1710,7 +1752,8 @@ export function drivePlayer(c) {
           (trip?.back?0:bias)+search+shelter/3-repeat*(trip?.back ? .25 : 1));
       }
       if (passed || cleared) for (const g of options)
-        if (g.kind==="scout" || g.kind==="revisit") g.emptySearch={passed,cleared:!!cleared};
+        if (g.kind==="scout" || g.kind==="revisit")
+          g.emptySearch={passed,cleared:!!cleared,...(!empty && {rechecked:true})};
       if (pressure) for (const g of options) if ((g.kind==="scout" || g.kind==="revisit") &&
           !g.interaction && !g.returnPortal && !g.contact && !isEnvCellId(g.objCellId)) {
         const area=pressure.area?.(g), trail=pressure.trail?.(g);
@@ -2262,12 +2305,14 @@ export function drivePlayer(c) {
       if (equip && !combat.underAttack()) return issue({kind:"equip",key:"equip:"+equip.guid,
         wcid:known.get(equip.guid).wcid,...equip},()=>h.SetWielded(equip.guid,equip.mask));
       const weapon=items.find(i=>i.equipMask & (0x100000|0x400000|0x2000000));
-      const raise=advance(c.stats,known.get(weapon?.guid)?.skill || weapon?.weaponSkill,blocked,
-        {...practice.needs(),...training.needs()});
-      if (raise) {
+      const first=advance(c.stats,known.get(weapon?.guid)?.skill || weapon?.weaponSkill,blocked,
+        {...practice.needs(),...training.needs()},m.training?.returns,training.upkeep());
+      if (first) {
         // Catch up after a windfall in small batches. Every step still
         // requires a changed rank and a fresh cost on the character sheet.
         const quiet=!combat.underAttack() && !combat.locked && !live.some(p=>p.kind==="creature" && p.distance<12);
+        const raise=quiet && hp()>=.9 && stam()>=.75 && !live.some(p=>p.kind==="creature" && p.distance<30) &&
+          training.explore(first,blocked) || first;
         if (quiet && c.stats.unspentXp>=2*raise.cost && ++raises<3) nextRaise=c.now+500;
         else raises=0;
         return issue({kind:"raise",...raise},()=>

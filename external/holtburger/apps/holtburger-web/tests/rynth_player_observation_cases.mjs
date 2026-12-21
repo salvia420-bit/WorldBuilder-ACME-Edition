@@ -1218,6 +1218,21 @@ test("the skill report separates recorded balances, stale quotes and unresolved 
     assert.equal(result.confirmedPurchases,1);
     assert.ok(!JSON.stringify(result).includes("private"));
   }
+  const training={returns:{"attributes:9":{n:8,gain:8,xp:800,links:{807:{n:8,gain:2,xp:800}}},
+    "skills:805":{n:2,gain:0,xp:100}},samples:{magic:{id:807,base:40,at:37000,
+      sources:{"private":[24,7,1230]}}},reviews:{magic:{id:807,spent:220,gain:2,before:{private:true},
+        last:{at:37000,pairs:12,saved:14,budget:70,price:180}}}};
+  db.prepare("UPDATE campaign SET memory=?").run(JSON.stringify({...memory,training}));
+  const report=read();
+  assert.equal(report.rankReturns[0].xpPerPoint,100);
+  assert.equal(report.rankReturns[0].skills[0].xpPerPoint,400);
+  assert.equal(report.rankReturns[0].skills[0].established,true);
+  assert.equal(report.rankReturns[1].xpPerPoint,null);
+  assert.equal(report.defences[0].observed.avoided,7);
+  assert.equal(report.defences[0].lastComparison.matched,12);
+  assert.equal(report.defences[0].lastComparison.savedPerThousand,14);
+  assert.equal(report.defences[0].trial.xp,220);
+  assert.ok(!JSON.stringify(report).includes("private"));
 });
 
 function castingComparison() {

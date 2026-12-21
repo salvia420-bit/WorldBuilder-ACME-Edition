@@ -1,3 +1,5 @@
+import { defenceStudy, rankStudy } from "./player_growth.js";
+
 // Consider the effects described on the Skills panel. Nothing here
 // identifies a build, a character, a particular skill or a price.
 const valid=n=>Number.isSafeInteger(n) && n>0 && n<=0xffffffff;
@@ -110,6 +112,7 @@ function balance(h) {
 
 export function skillTraining(c,issue,owned) {
   const {bot:{host:h},memory:m,emit}=c;
+  const ranks=rankStudy(c), protection=defenceStudy(c,identify);
   let next=c.now+500, quote, signature, notice;
   function wait(reason) {
     if (notice!==reason) {
@@ -131,6 +134,19 @@ export function skillTraining(c,issue,owned) {
     return s?.skills[p.id]?.training===2 && s.level===p.level && balance(h)===p.credits-p.cost;
   }
   function result(p,ok) {
+    if (p.kind==="raise") {
+      const gain=ranks.finish(p,ok);
+      if (ok && p.via) {
+        // An indirect purchase consumes one opportunity too, even when
+        // this particular attribute step added no whole skill point.
+        const a=m.training?.practice, goal=m.magic?.goals?.["skills:"+p.via];
+        const rank=c.stats.skills?.[p.via]?.ranks;
+        if (a?.id===p.via && a.until>rank) a.until--;
+        if (goal?.until>rank) goal.until--;
+      }
+      if (ok) protection.purchase(p,gain);
+      return;
+    }
     const a=m.training?.practice;
     if (a && p.kind==="cast" && ok && !p.interrupted && !p.refused && valid(p.debit) &&
         Number.isSafeInteger(p.sent) && p.sent>=a.since && p.sent<=c.now) {
@@ -240,6 +256,39 @@ export function skillTraining(c,issue,owned) {
     return {["skills:"+a.id]:1+fraction(mana,paid*pool)};
   }
   let defencesAt, available;
+  function identify(mode) {
+    if (!available || c.now<defencesAt || c.now-defencesAt>=60000) {
+      const panel=h.TryGetPracticeSkills ? h.TryGetPracticeSkills() : h.TryGetTrainingOptions?.();
+      available=defences(panel,c.stats.skills);
+      defencesAt=c.now;
+    }
+    return available[mode];
+  }
+  // An established defence can earn ordinary upkeep through frequent
+  // successful use. This does not give an experimental skill an uncapped
+  // path around its review or give every attack equal XP priority.
+  function upkeep() {
+    const db=m.encounters, result={};
+    if (!(db?.paid>=12)) return result;
+    for (const mode of deliveries) {
+      if (m.training?.defence?.[mode]) continue;
+      const prior=m.training?.reviews?.[mode];
+      if (prior) {
+        // A good outcome can remove the pressure that prompted the
+        // purchase. Record its measured value even with no further bids.
+        const s=c.stats.skills?.[prior.id];
+        if (s?.training>=2) protection.limit(mode,prior.id,s);
+        continue;
+      }
+      const row=db.streams?.["in."+mode];
+      const saves=(row?.evade || 0)+(row?.resist || 0), hits=row?.hit || 0, n=saves+hits;
+      if (n<32 || saves-hits<=Math.sqrt(n) || !hits) continue;
+      const id=identify(mode);
+      if (!id || !(c.stats.skills?.[id]?.training>=2)) continue;
+      result["skills:"+id]=saves/n*fraction(n*8,db.paid);
+    }
+    return result;
+  }
   function needs() {
     let demand=conservation();
     const db=m.encounters, now=c.now;
@@ -255,30 +304,34 @@ export function skillTraining(c,issue,owned) {
         trial=undefined;
       }
       if (!trial && !observed) continue;
-      // Fetch the panel only when there is a reason to practise. The
-      // character's XP balance and rank price are checked by advance.
-      if (!available || now<defencesAt || now-defencesAt>=60000) {
-        available=defences(h.TryGetTrainingOptions?.(),c.stats.skills);
-        defencesAt=now;
-      }
-      const id=available[mode], skill=c.stats.skills?.[id];
+      const id=identify(mode), skill=c.stats.skills?.[id];
       if (!id || !(skill?.training>=2 && Number.isSafeInteger(skill.ranks) &&
           skill.ranks>=0 && Number.isSafeInteger(skill.nextCost) && skill.nextCost>0)) continue;
+      if (trial && (!(skill.nextCost<=trial.remaining) || trial.bought>=trial.until-trial.from ||
+          trial.level!==c.stats.level || trial.training!==skill.training || trial.nextRank!==skill.ranks ||
+          trial.base!==skill.base || !trial.bought && !protection.baseline(mode,id,skill))) {
+        delete m.training.defence[mode];
+        trial=undefined;
+      }
       if (!trial || trial.id!==id) {
         if (!observed) continue;
+        const remaining=protection.limit(mode,id,skill);
+        if (skill.nextCost>remaining) continue;
         const pressure=fraction(r.loss,200*r.attempts);
         const ranks=Math.ceil(6*pressure);
         const rows=(m.training ??= {}).defence ??= {};
-        trial=rows[mode]={id,at:now,from:skill.ranks,until:skill.ranks+ranks,weight:1+pressure};
+        trial=rows[mode]={id,at:now,from:skill.ranks,until:skill.ranks+ranks,weight:1+pressure,
+          remaining,bought:0,level:c.stats.level,training:skill.training,nextRank:skill.ranks,base:skill.base};
         // Consume the short window once, even across a save and reload.
         // Lifetime accounting and untrained skill choices are separate.
         delete db.exposure[mode];
-        emit("defence-practice",{id,mode,attempts:r.attempts,hits:r.hits,loss:r.loss,ranks});
+        emit("defence-practice",{id,mode,attempts:r.attempts,hits:r.hits,loss:r.loss,ranks,
+          budget:remaining,price:skill.nextCost});
       }
       if (skill.ranks>=trial.from && skill.ranks<trial.until)
         (demand ??= {})["skills:"+id]=trial.weight;
     }
     return demand;
   }
-  return {observe,step,result,confirmed,needs};
+  return {observe,step,result,confirmed,needs,upkeep,beforeRaise:ranks.start,explore:ranks.explore,attack:protection.observe};
 }

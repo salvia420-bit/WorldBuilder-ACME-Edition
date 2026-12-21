@@ -5605,7 +5605,7 @@ function student() {
   for (const id of [900,901,902,903,904,905]) skills[id]={training:1,ranks:0};
   const stats={level:14,totalXp:100000,skills,vitals:{1:{max:110},5:{max:30}}};
   const memory={cooldown:{},metrics:{},magic:{spells:{50:{at:9000,success:20,paidSamples:18,paidMana:270}}},
-    encounters:{paid:210,pools:{1:{spent:900,drops:32}},streams:{}}};
+    encounters:{paid:210,xp:315000,pools:{1:{spent:900,drops:32}},streams:{}}};
   const panel=[
     {id:111,cost:3,description:"Helps you heal wounds."},
     {id:902,cost:11,description:"Cast magical protections to restore health."},
@@ -7353,7 +7353,7 @@ test("empty trail measures continuous passes across block borders with time and 
   assert.ok(!emptyTrail(rows,250000,0));
 });
 
-function emptyField(mode) {
+function emptyField(mode,prepare) {
   const rows={},f=paidField(0,12,rows),{now,memory:m,step,tick,pose,c}=f;
   const site={...pose,x:45,y:80,kills:8,xp:8000,level:12,at:now-5000};
   m.sites={[tile(site)]:site};
@@ -7382,6 +7382,7 @@ function emptyField(mode) {
   if (mode==="pressure") f.combat.attacker=88;
   if (mode==="first") {site.y=20;site.x=140;m.sites={[tile(site)]:site};}
   if (mode==="hunt") rows[76]={level:15,wcid:208,flags:20,distance:19};
+  prepare?.({f,rows,site,end});
   step(end);
   return f;
 }
@@ -8754,6 +8755,18 @@ test("an experienced, stocked search can skip a final unanswered use with occasi
   }
 });
 
+function earlierDefence(f,mode,id) {
+  const {policy,skills,c}=f;
+  if (skills[id]) Object.assign(skills[id],{base:18,current:23});
+  // Simulate a prior group of uniquely identified outcomes. The short
+  // pressure counter in each case below is deliberately independent.
+  for (let i=0;i<12;i++) {
+    c.now+=10;
+    policy.attack({dir:"in",mode,outcome:i===0?(mode==="magic"?"resist":"evade"):"hit",damage:i?20:0},
+      {wcid:31,level:16},100);
+  }
+}
+
 test("fresh damage can invite limited XP practice for a defence identified on the live panel",()=>{
   for (const [mode,description] of [["magic","Helps you resist spells."],
       ["missile","Evade incoming missiles."],["melee","Avoid melee attacks."]]) {
@@ -8762,6 +8775,7 @@ test("fresh damage can invite limited XP practice for a defence identified on th
     const id=701+description.length;
     panel.push({id,cost:5,description});
     skills[id]={training:2,ranks:9,nextCost:250};
+    earlierDefence(f,mode,id);
     stats.unspentXp=249;
     const db=memory.encounters;
     const hit=(outcome,damage)=>countResult(db,{dir:"in",mode,outcome,damage},45,100,c.now+=30);
@@ -8771,19 +8785,19 @@ test("fresh damage can invite limited XP practice for a defence identified on th
     hit("hit",20);
     const need=policy.needs(), key="skills:"+id;
     assert.equal(need[key],1.75);
-    assert.deepEqual(events,[["defence-practice",{id,mode,hits:3,attempts:4,loss:600,ranks:5}]]);
+    assert.deepEqual(events,[["defence-practice",{id,mode,hits:3,attempts:4,loss:600,ranks:5,
+      budget:1500,price:250}]]);
     assert.equal(advance(stats,undefined,()=>false,need),undefined);
     stats.unspentXp=500;
     assert.equal(advance(stats,undefined,()=>true,need),undefined);
     assert.equal(advance(stats,undefined,()=>false,need).id,id);
     assert.equal(db.exposure[mode],undefined);
     assert.equal(db.streams["in."+mode].damage,60);
-    skills[id].ranks+=4;
     const saved=structuredClone(memory);
     c.memory=saved;
     const next=f.attach();
     assert.deepEqual(next.needs(),need);
-    skills[id].ranks++;
+    skills[id].ranks+=4;
     assert.equal(next.needs(),undefined);
     assert.equal(events.length,1);
     for (let n=0;n<3;n++)
@@ -8815,6 +8829,7 @@ test("old, unclear or light damage cannot select a defence by itself",()=>{
     if (reason==="duplicate") panel.push({...entry});
     if (reason==="denied") f.host.TryGetTrainingOptions=()=>null;
     if (reason==="cast") entry.description="Cast magic to resist injury and restore health.";
+    earlierDefence(f,"magic",772);
     const record=(outcome,damage,mode="magic")=>countResult(db,{dir:"in",mode,outcome,damage},20,100,c.now);
     if (reason!=="no avoidance") record("resist",0,reason==="wrong"?"melee":"magic");
     if (reason==="rare") for (let n=0;n<20;n++) record("resist",0);
@@ -8844,6 +8859,7 @@ test("delivery practice is bounded and a live skill change closes the allowance"
   assert.equal(reads,0);
   assert.equal(db.exposure.missile.attempts,32);
   assert.equal(db.streams["in.missile"].evade,3200);
+  earlierDefence(f,"missile",904);
   record("hit",18);record("hit",18);record("hit",18);
   assert.ok(policy.needs()["skills:904"]>1);
   for (let i=0;i<100;i++) assert.ok(policy.needs()["skills:904"]>1);
@@ -9315,4 +9331,481 @@ test("a cheap patch has to improve rate or pay before it can end a wider search"
       assert.equal(trip.back,undefined);
     }
   }
+});
+
+test("three unchanged returns discount only cheap ground actually checked since the last fight",()=>{
+  for (const mode of ["ready","two","same","fight","new area","unknown","large","peer","later","miss",
+      "fresh gain","unpaid","arrival","level","late","short","different height","stale"]) {
+    const start=4000000;
+    const {c,memory:m}=scene({});
+    c.now=m.metrics.lastXpMs=start;
+    longLevel({memory:m,now:start});
+    const rows=Array.from({length:33},(_,i)=>({xy:[384+72-i*9,64],z:3,at:start+2000*i}));
+    const site={objCellId:0x0100003b,x:191,y:64,z:2,at:start-10000,kills:3,xp:243,level:10};
+    const dry=drySearch(c,rows,p=>p.level);
+    for (let i=0;i<(mode==="two"?2:3);i++) {
+      const p={...site,x:site.x-i*40};
+      m.sites[tile(p)]=i?p:site;
+      m.discovery.episodes.push({at:start+12000+i*20000,kind:"effect",action:"revisit",
+        result:i===2 && mode==="miss"?"blocked":"success",changed:i===1 && mode==="new area",
+        target:mode==="same"?tile(site):tile(p),duration:3000});
+    }
+    c.now=start+64000;
+    if (mode==="fight") dry.observe(site,true);
+    if (mode==="arrival") dry.end("travel");
+    if (mode==="fresh gain") m.metrics.lastXpMs=c.now-3000;
+    if (mode==="unknown") delete site.level;
+    if (mode==="large") site.xp=3000;
+    if (mode==="peer") site.level=m.level;
+    if (mode==="later") site.at=c.now-4000;
+    if (mode==="unpaid") site.xp=0;
+    if (mode==="level") m.level++;
+    if (mode==="late") c.now+=160000;
+    if (mode==="short") rows.length=20;
+    if (mode==="different height") site.z+=10;
+    const checked=dry.rechecked();
+    const p=mode==="stale"?{...site,at:site.at-300}:site;
+    assert.equal(!!checked?.(p),mode==="ready",mode);
+  }
+});
+
+test("old low-pay returns can lose priority despite a distant sighting only after repeated clear visits",()=>{
+  for (const mode of ["ready","two","near","better","active","threat","unknown","supplies","loss","trip"]) {
+    const {c}=emptyField("sighting",({f,rows,site,end})=>{
+      const {c,memory:m,now}=f, db=longLevel(f);
+      db.levelPace.start.at=now-90000;
+      db.levelPace.recent=[{from:m.level-1,to:m.level,ms:4200000,paid:270,linkedXp:270*81}];
+      site.xp=8*(mode==="better"?270:81);
+      for (let i=0;i<(mode==="two"?2:3);i++) {
+        const p=i?{...site,x:36,y:i===1?24:146}:site;
+        m.sites[tile(p)]=p;
+        m.discovery.episodes.push({at:now+14000+i*22000,kind:"effect",action:"revisit",changed:false,
+          result:"success",target:tile(p),duration:3000});
+      }
+      if (mode==="active") rows[99]={flags:20,wcid:991,level:12,distance:40};
+      if (mode==="near" || mode==="unknown") rows[99]={flags:20,wcid:991,level:0,distance:mode==="near"?18:35};
+      if (mode==="threat") f.combat.attacker=98;
+      if (mode==="supplies") c.pack=()=>({free:13,kitUses:3});
+      if (mode==="loss") m.lossAt=end-2000;
+      if (mode==="trip") m.discovery.outing={home:{...f.pose},start:end-1500,mean:81,radius:300};
+    });
+    if (mode==="ready") {
+      assert.equal(c.goal?.kind,"scout");
+      assert.ok(c.goal.emptySearch?.rechecked);
+      assert.equal(c.goal.emptySearch.cleared,true);
+      assert.ok(c.goal.emptySearch.passed>=1);
+    } else assert.ok(!c.goal?.emptySearch?.rechecked,mode);
+  }
+});
+
+test("a trained skill with zero credit price can compete for XP without a new skill order",()=>{
+  for (const mode of ["trained","free only","untrained","unknown cost","ambiguous","retired","no rank price","no player"]) {
+    const f=student(),{skills,host,c,memory,stats,policy,calls}=f;
+    const id=587,description="Helps you resist magic from harmful spells.";
+    const row={skillId:id,trainedCost:0,description,retired:mode==="retired",name:"omit"};
+    const rows=[row];
+    const paid={skillId:803,trainedCost:9,description:"Allows casting on equipment.",retired:false};
+    if (mode!=="free only") rows.push(paid);
+    if (mode==="unknown cost") delete row.trainedCost;
+    if (mode==="ambiguous") {
+      rows.push({...row,skillId:588});
+      skills[588]={training:2,ranks:7,nextCost:900};
+    }
+    const h=new RynthWebHost({playerGuid:()=>mode==="no player"?0:321,
+      objectIntProperty:(guid,k)=>k===188?4:undefined,
+      getCharacterGenCatalog:()=>new Map([["skills",rows.map(r=>new Map(Object.entries(r)))]]),
+      getSkillCostsForHeritage:(heritage,skill)=>skill===803?{trainedCost:9}:undefined
+    },{noEventTap:true});
+    host.TryGetPracticeSkills=()=>h.TryGetPracticeSkills();
+    host.TryGetTrainingOptions=()=>h.TryGetTrainingOptions();
+    const purchase=host.TryGetTrainingOptions();
+    assert.deepEqual(purchase,mode==="free only" || mode==="no player"?null:
+      [{id:803,cost:9,description:paid.description}]);
+    const record=host.TryGetPracticeSkills()?.find(r=>r.id===id);
+    assert.deepEqual(record,["unknown cost","retired","no player"].includes(mode)?undefined:{id,description});
+    skills[id]={training:mode==="untrained"?1:2,ranks:mode==="untrained"?0:7,nextCost:mode==="no rank price"?0:900};
+    earlierDefence(f,"magic",id);
+    stats.unspentXp=950;
+    for (const outcome of ["resist","hit","hit","hit"])
+      countResult(memory.encounters,{dir:"in",mode:"magic",outcome,damage:outcome==="hit"?20:0},90,100,c.now+=500);
+    const want=policy.needs();
+    if (mode==="trained" || mode==="free only") {
+      assert.ok(want["skills:"+id]>0);
+      assert.equal(advance(stats,undefined,()=>false,want).id,id);
+    } else assert.equal(want,undefined,mode);
+    assert.deepEqual(calls,[]);
+  }
+});
+
+test("a steady resting player can answer an appraised close attacker after a group catches up",()=>{
+  for (const mode of ["ready","estimated","wrong","quiet","pause","injury","far","gap","move","change","more",
+      "peer","hurt","winded","pending","room","travel","mixed","ambiguous","danger","walking","delay"]) {
+    const rows={},f=scene(rows),{h,c,combat,events,ids,memory:m}=f;
+    const vitals=c.stats.vitals;
+    vitals[3].current=31;
+    f.tick(0);
+    vitals[3].current=mode==="winded"?63:96;
+    vitals[1].current=mode==="hurt"?79:87;
+    combat.attacker=mode==="quiet"?undefined:mode==="wrong"?15:2;
+    for (let i=1;i<=(mode==="more"?5:4);i++)
+      rows[i]={name:String(i),flags:20,wcid:30+i,level:mode==="peer" && i===3?22:14,distance:i===2?(mode==="far"?4:1.5):3+i};
+    if (mode==="estimated") {m.types[32]={level:14,at:50};delete rows[2].level;}
+    if (mode==="ambiguous") delete rows[1].level;
+    if (mode==="danger") rows[2].level=39;
+    if (mode==="room") h.snap.pose.objCellId=0x32120101;
+    if (mode==="mixed") {
+      const position=h.TryGetObjectPosition;
+      h.TryGetObjectPosition=i=>i===1?{...position(i),objCellId:0x32120101}:position(i);
+    }
+    for (let t=1000;t<=9000;t+=1000) {
+      if (t===6000) {
+        if (mode==="gap") continue;
+        if (mode==="move") h.snap.pose.x+=3;
+        if (mode==="pause") combat.attacker=undefined;
+        if (mode==="injury") vitals[1].current--;
+        if (mode==="change") rows[1].wcid++;
+        if (mode==="travel") c.arrived(h.snap.pose.objCellId);
+        if (mode==="walking") c.bot.router.state="WALK";
+      }
+      if (t===7000 && mode==="pause") combat.attacker=2;
+      f.tick(t);
+      if(t<9000) assert.equal(combat.allowTarget(2,rows[2].distance),false,mode);
+    }
+    if (mode==="pending") m.pending={kind:"heal"};
+    if (mode==="delay") c.now+=850;
+    assert.equal(combat.allowTarget(2,rows[2].distance),mode==="ready",mode);
+    assert.equal(combat.allowTarget(1,2),false,mode);
+    if (mode==="estimated") {
+      assert.deepEqual(ids,[2]);
+      rows[2].level=14;
+      f.tick(9500);
+      assert.equal(combat.allowTarget(2,1.5),true);
+      assert.equal(events.filter(e=>e.type==="rest-pressure").length,1);
+      combat.attacker=undefined;
+      f.tick(10000);
+      assert.equal(combat.allowTarget(2,1.5),false);
+    }
+    if (mode==="ready") assert.ok(events.some(e=>e.type==="rest-pressure" && e.nearby===4));
+  }
+});
+
+function paidRank(f,p,change,ok=true) {
+  const {stats,c,policy}=f;
+  const r=stats[p.group][p.id];
+  const order={kind:"raise",sent:c.now,before:r.ranks,cost:r.nextCost,key:p.group+":"+p.id,...p};
+  policy.beforeRaise(order);
+  c.now+=500;
+  if (ok) {
+    r.ranks++; r.base++; r.current++;
+    stats.unspentXp-=order.cost;
+  }
+  change?.(r,order);
+  policy.result(order,ok);
+}
+
+test("indirect advancement counts zero returns, uses fresh prices and ignores temporary bonuses",()=>{
+  const f=student(),{stats,memory,skills}=f;
+  const target=skills[709]={base:4,current:9,ranks:2,training:2,nextCost:650};
+  const control=skills[710]={...target};
+  const a={base:15,current:20,ranks:0,nextCost:80};
+  stats.attributes={35:a};
+  stats.unspentXp=50000;
+  const choose=(id=709,block=()=>false)=>advance(stats,undefined,block,{["skills:"+id]:2},memory.training?.returns);
+  for (let i=1;i<=14;i++) {
+    paidRank(f,{group:"attributes",id:35},()=>{
+      if (i%7===0) target.base++;
+      control.current+=2;
+      stats.totalXp+=10; stats.unspentXp+=10;
+    });
+    if (i<14) assert.equal(choose().id,709);
+  }
+  const link=memory.training.returns["attributes:35"].links[709];
+  assert.deepEqual(link,{training:2,n:14,gain:2,xp:1120});
+  assert.equal(choose().key,"attributes:35");
+  assert.equal(choose().perPoint,560);
+  assert.equal(choose(710).id,710);
+  assert.equal(choose(709,k=>k==="attributes:35").id,709);
+  a.nextCost=100;
+  assert.equal(choose().id,709);
+  a.nextCost=80;
+  target.training=3;
+  assert.equal(choose().id,709);
+  target.training=2;
+  stats.unspentXp=79;
+  assert.equal(choose(),undefined);
+});
+
+test("rank learning requires one confirmed rank, the exact debit and a consistent sheet",()=>{
+  for (const reason of ["good","bad debit","wrong class","jump","refused","mixed","level","late","fail","no gain"]) {
+    const f=student(),{stats,memory,skills}=f;
+    stats.attributes={42:{base:11,current:11}};
+    stats.unspentXp=5000;
+    skills[833]={base:10,current:14,training:3,ranks:4,nextCost:150};
+    paidRank(f,{group:"skills",id:833},(r,p)=>{
+      if (reason==="bad debit") stats.unspentXp++;
+      if (reason==="wrong class") r.training--;
+      if (reason==="jump") r.ranks++;
+      if (reason==="refused") p.refused=true;
+      if (reason==="mixed") stats.attributes[42].base++;
+      if (reason==="level") stats.level++;
+      if (reason==="late") f.c.now+=10000;
+      if (reason==="no gain") r.base--;
+    },reason!=="fail");
+    const row=memory.training?.returns?.["skills:833"];
+    if (reason==="good") assert.deepEqual(row,{training:3,n:1,gain:1,xp:150});
+    else if (reason==="no gain") assert.equal(row.gain,0);
+    else assert.equal(row,undefined,reason);
+  }
+});
+
+function exposureFixture() {
+  const f=student(),{c,stats,memory,skills,panel,policy}=f;
+  stats.unspentXp=12000;
+  memory.encounters.xp=210000;
+  const row=skills[776]={training:2,ranks:5,nextCost:450,current:15,base:11};
+  panel.push({id:776,cost:2,description:"Helps you resist spells."});
+  const fire=(blocked,wcid=56,level=24,damage=24)=>{
+    const a={dir:"in",mode:"magic",outcome:blocked?"resist":"hit",damage:blocked?0:damage};
+    c.now+=100;
+    countResult(memory.encounters,a,100,100,c.now);
+    policy.attack(a,{level,wcid},100);
+  };
+  const raise=()=>paidRank(f,{group:"skills",id:776});
+  return {...f,fire,raise,row};
+}
+
+test("damage cannot buy unlimited ranks, even after a reload or several new windows",()=>{
+  for (const reason of ["expensive","no pay","few","raise","flat","different","level","bonus","mixed","worse","improved"]) {
+    const f=exposureFixture(),{c,memory,fire,policy,row,raise}=f;
+    if (reason==="expensive") row.nextCost=1001;
+    if (reason==="no pay") delete memory.encounters.xp;
+    for (let i=0;i<20;i++) fire(i<3);
+    const demand=policy.needs();
+    if (reason==="expensive" || reason==="no pay") {
+      assert.equal(demand,undefined);
+      assert.equal(memory.encounters.exposure.magic.hits,17);
+      continue;
+    }
+    assert.ok(demand["skills:776"]);
+    raise();
+    assert.ok(policy.needs()["skills:776"]);
+    raise();
+    assert.equal(policy.needs(),undefined);
+    const prior=memory.training.reviews.magic;
+    assert.deepEqual([prior.spent,prior.gain],[900,2]);
+    const count=reason==="few"?11:20;
+    if (reason==="bonus") row.current+=7;
+    if (reason==="mixed") row.base++,row.current++;
+    if (reason==="raise") row.nextCost=6000;
+    for (let i=0;i<count;i++)
+      fire(i<(reason==="flat"?3:reason==="few"?8:13),reason==="different"?57:56,reason==="level"?25:24,
+        reason==="worse"?80:24);
+    const saved=c.memory=structuredClone(memory), next=f.attach();
+    if (reason==="improved") {
+      assert.ok(next.needs()["skills:776"]);
+      assert.ok(f.events.some(([t,v])=>t==="defence-review" && v.pairs===20 && v.saved>0));
+    } else {
+      assert.equal(next.needs(),undefined,reason);
+      c.now+=1800001;
+      for (let i=0;i<10;i++)
+        countResult(saved.encounters,{dir:"in",mode:"magic",outcome:"hit",damage:50},100,100,c.now+=100);
+      assert.equal(next.needs(),undefined,reason);
+    }
+  }
+});
+
+test("renewed damage after treatment can dislodge a stationary outdoor player before the kit is drained",()=>{
+  for (const mode of ["renewed","moved","returned","small","quiet","old","stale","different max","refused",
+      "flight","inside","earlier","miss","other","unconfirmed"]) {
+    const f=scene({}),{c,h,memory,events}=f, v=c.stats.vitals[1];
+    const hit=()=>c.encounters.event({kind:K.CHAT_RECEIVED,u32b:7,text:mode==="miss"?
+      "You resist the spell cast by Someone.":"Someone burns you for 33 points with heat."});
+    if (mode==="inside") h.snap.pose.objCellId=0x32120102;
+    f.tick(100);
+    if (mode==="earlier") hit();
+    memory.pending={kind:"heal",key:"heal:90",item:90,count:2,kit:true,vital:mode==="other"?3:1,
+      before:mode==="unconfirmed"?100:62,sent:200,retreat:mode==="flight",refused:mode==="refused"};
+    f.tick(1400);
+    if (mode==="returned") {
+      h.snap.pose.x+=4;
+      f.tick(1900);
+      h.snap.pose.x-=4;
+    }
+    if (mode==="moved") h.snap.pose.x+=4;
+    c.now=mode==="old"?34000:3000;
+    if (!["earlier","quiet"].includes(mode)) hit();
+    if (mode==="different max") v.max=106;
+    v.current=mode==="small"?94:67;
+    f.step(c.now+(mode==="stale"?4000:200));
+    const withdrawal=events.find(e=>e.type==="retreat");
+    assert.equal(!!withdrawal?.exposedCare,mode==="renewed",mode);
+    if (mode==="renewed") {
+      assert.equal(c.bot.router.state,"WALK");
+      assert.equal(c.goal.kind,"scout");
+    }
+    c.detach();
+  }
+});
+
+test("a cheap attribute experiment spends only spare earnings and preserves the selected rank",()=>{
+  const f=student(),{stats,skills,policy,memory}=f;
+  skills[922]={base:20,current:20,ranks:10,training:3,nextCost:3000};
+  stats.unspentXp=3200;
+  const a={base:12,current:12,ranks:1,nextCost:190};
+  stats.attributes={44:a,67:{...a,nextCost:320}};
+  const first=advance(stats,922,()=>false);
+  assert.equal(first.id,922);
+  const ask=(p=first)=>policy.explore(p,()=>false);
+  assert.equal(ask().key,"attributes:44");
+  assert.equal(policy.explore(first,k=>k==="attributes:44"),undefined);
+  assert.equal(ask({...first,basis:"practice"}),undefined);
+  stats.unspentXp=3189;
+  assert.equal(ask(),undefined);
+  stats.unspentXp=3500;
+  paidRank(f,ask());
+  assert.equal(stats.unspentXp,3310);
+  assert.equal(ask(),undefined);
+  const next=f.attach();
+  memory.encounters.paid+=12;
+  assert.equal(next.explore(first,()=>false).id,44);
+  memory.encounters.xp=50000;
+  assert.equal(ask(),undefined);
+  memory.encounters.xp=360000;
+  a.ranks=16;
+  assert.equal(ask(),undefined);
+});
+
+test("ordinary defence spending follows measured usefulness and frequency without fixed defence ids",()=>{
+  const {skills,memory,policy,stats,panel}=student();
+  skills[709]={training:3,nextCost:250,ranks:55};
+  panel.push({id:709,cost:4,description:"Resist spells."});
+  stats.vitals[1]={max:120,nextCost:1000,ranks:40};
+  stats.unspentXp=3000;
+  const row=memory.encounters.streams["in.magic"]={hit:12,resist:140};
+  const best=()=>advance(stats,null,()=>false,{},undefined,policy.upkeep()).key;
+  assert.equal(best(),"skills:709");
+  row.hit=120;
+  assert.equal(best(),"vitals:1");
+  row.hit=400;
+  assert.deepEqual(policy.upkeep(),{});
+  row.hit=12;
+  memory.encounters.paid=10000;
+  assert.equal(best(),"vitals:1");
+  memory.encounters.paid=210;
+  memory.training={reviews:{magic:{id:709,spent:800}}};
+  assert.deepEqual(policy.upkeep(),{});
+});
+
+test("a fresh comparison requires a measurable baseline and cannot use ambiguous or unobserved attackers",()=>{
+  for (const reason of ["yes","remembered","mixed","few","unknown","variable","conflict","expired","bonus","no max","miss"]) {
+    const f=exposureFixture(),{c,policy,memory,row}=f;
+    if (["remembered","variable","conflict"].includes(reason))
+      memory.types={73:{level:reason==="conflict"?25:24,variable:reason==="variable"}};
+    const attack=(i,damage=20)=>{
+      const a={dir:"in",mode:"magic",outcome:i===0?"resist":"hit",damage:i===0?0:damage};
+      countResult(memory.encounters,a,100,100,c.now+=10);
+      const actor={wcid:reason==="mixed"?i+1:73,level:["unknown","remembered"].includes(reason)?undefined:24};
+      policy.attack(reason==="miss"?{...a,outcome:"miss"}:a,actor,reason==="no max"?0:100);
+    };
+    for (let n=0;n<(reason==="few"?11:12);n++) attack(n);
+    if (reason==="expired") {
+      c.now+=610000;
+      for (let j=0;j<3;j++)
+        countResult(memory.encounters,{dir:"in",mode:"magic",outcome:"hit",damage:23},80,100,c.now+=10);
+    }
+    if (reason==="bonus") row.current++;
+    assert.equal(!!policy.needs(),["yes","remembered"].includes(reason),reason);
+  }
+});
+
+test("a defence trial counts indirect costs, confirmed gains and zero returns against both limits",()=>{
+  const f=exposureFixture(),{stats,memory,policy,fire,row}=f;
+  stats.attributes={51:{base:10,current:10,ranks:1,nextCost:160}};
+  for (let i=0;i<20;i++) fire(i<4);
+  memory.training.returns={"attributes:51":{links:{776:{training:2,n:4,gain:2}}}};
+  for (let i=0;i<6;i++) {
+    const demand=policy.needs();
+    const chosen=advance(stats,null,()=>false,demand,memory.training.returns);
+    if (i===5) {
+      assert.equal(chosen,undefined);
+      break;
+    }
+    if (i<3) {
+      assert.equal(chosen.key,"attributes:51");
+      paidRank(f,chosen,()=>{if (i===1) {row.base++;row.current++;}});
+    } else {
+      // No path can continue once the next direct quote exceeds the
+      // remainder, even if there is another cheap attribute.
+      assert.equal(chosen?.key,i===3?"attributes:51":undefined);
+      if (chosen) paidRank(f,chosen);
+    }
+  }
+  const review=memory.training.reviews.magic;
+  assert.equal(review.spent,640);
+  assert.equal(review.gain,1);
+});
+
+test("only a later level with doubled linked returns can fund another inconclusive trial",()=>{
+  for (const reason of ["both","same level","same pay","cost","unverified"]) {
+    const f=exposureFixture(),{c,stats,memory,policy,fire,raise,row}=f;
+    for (let i=0;i<18;i++) fire(i<2);
+    assert.ok(policy.needs());
+    raise();
+    if (reason==="unverified") paidRank(f,{group:"skills",id:776},()=>stats.unspentXp++);
+    else raise();
+    assert.equal(policy.needs(),undefined);
+    c.now+=7200001;
+    if (reason!=="same level") stats.level++;
+    if (reason!=="same pay") memory.encounters.xp*=2;
+    if (reason==="cost") row.nextCost=1101;
+    for (let i=0;i<18;i++) fire(i<2);
+    assert.equal(!!policy.needs(),reason==="both",reason);
+    if (reason==="both") {
+      assert.equal(memory.training.defence.magic.remaining,1100);
+      raise();
+      assert.equal(memory.training.reviews.magic.total,1350);
+    }
+  }
+});
+
+test("paired avoidance does not credit an opponent switch, a damage roll or lost perfect defences",async()=>{
+  const {avoidedLoss}=await import("../rynth/cybernetic/player_growth.js");
+  const a={id:7,level:18,bonus:3,training:2,base:19,start:100,at:200,
+    sources:{a:[40,4,7200],b:[30,30,0]}};
+  const compare=sources=>avoidedLoss(a,{...a,start:300,at:600,base:20,sources});
+  assert.equal(compare({other:[100,100,0]}),undefined);
+  assert.equal(compare({a:[40,4,2000]}).saved,0);
+  assert.equal(compare({a:[40,26,2800],b:[30,2,5600]}).saved,0);
+  assert.ok(compare({a:[40,26,2800],b:[30,30,0]}).saved>0);
+  assert.equal(compare({a:[10,1,1800],b:[45,45,0]}).saved,0);
+});
+
+test("an indirect attribute purchase also consumes an outstanding casting practice opportunity",()=>{
+  const f=student(),{stats,skills,memory}=f;
+  stats.attributes={68:{ranks:8,base:14,current:14,nextCost:150}};
+  stats.unspentXp=3000;
+  memory.magic.goals={"skills:111":{until:skills[111].ranks+1}};
+  memory.training={practice:{id:111,until:skills[111].ranks+1}};
+  const p={group:"attributes",id:68,via:111};
+  paidRank(f,p,undefined,false);
+  assert.equal(memory.training.practice.until,13);
+  paidRank(f,p);
+  assert.equal(memory.training.practice.until,12);
+  assert.equal(memory.magic.goals["skills:111"].until,12);
+  assert.equal(skills[111].ranks,12);
+});
+
+test("materialized rank measurements reprice a direct skill and keep the evidence bounded",()=>{
+  const f=student(),{stats,skills,memory}=f;
+  stats.unspentXp=200000;
+  stats.vitals[1]={ranks:6,nextCost:600};
+  skills[131]={base:20,current:28,ranks:12,training:3,nextCost:220};
+  const best=()=>advance(stats,131,()=>false,{},memory.training?.returns).key;
+  assert.equal(best(),"skills:131");
+  for (let i=0;i<3;i++) paidRank(f,{group:"skills",id:131},r=>r.base--);
+  assert.equal(best(),"vitals:1");
+  for (let i=0;i<90;i++) paidRank(f,{group:"skills",id:131});
+  assert.equal(best(),"skills:131");
+  const actual=memory.training.returns["skills:131"];
+  assert.ok(actual.n<=32 && actual.gain<=actual.n);
 });
