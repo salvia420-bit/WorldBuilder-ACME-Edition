@@ -1,5 +1,6 @@
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
 import { combatSignal, observedStance } from "./player_signals.js";
+import { isEnvCellId } from "../nav_frame.js";
 
 // Counters are per character. No names, chat, GUIDs or raw event list are
 // saved. A campaign sample/checkpoint carries the accumulator as usual.
@@ -20,6 +21,9 @@ const fields=["bouts","wins","retreats","deaths","lost","ms","paid","xp","paidMs
   "physical","terrain","fizzles","critical","criticalAgainst","pressure","pressureN"];
 const index=Object.fromEntries(fields.map((key,i)=>[key,i]));
 const blank=()=>Array(fields.length).fill(0);
+const quiet=v=>!v[index.health] && !v[index.landed] && !v[index.evaded] && !v[index.resisted] &&
+  !v[index.missed] && !v[index.received] && !v[index.dodged] && !v[index.blockedMagic] &&
+  !v[index.missesAgainst] && !v[index.terrain] && !v[index.fizzles];
 const ratio=(n,d)=>d>0?n/d:null;
 // A recently encountered opponent can switch delivery even while our
 // mode stays the same. Allocate eight counters only for a channel actually
@@ -56,6 +60,40 @@ const valid=(row,now,level,opponent)=>row && now>=row.at && now-row.at<STALE &&
   Math.abs(level-row.level)<=Math.max(1,row.level*.2) &&
   (!opponent || !row.enemy || opponent===row.enemy);
 export {valid as currentEncounter};
+
+// Time starts with a direct outdoor decision and ends at a matched win.
+// Separate walking from fighting. Only the walking model is pooled
+// across opponents. Keep constant storage, including the weight decay.
+const direct=g=>g?.kind==="hunt" && g.guid && g.wcid && g.level>0 && g.objCellId &&
+  !isEnvCellId(g.objCellId) && g.distance>=24 && g.distance<=72 && !g.enter &&
+  !g.objective && !g.plan && !g.interaction && !g.quest && !g.detours &&
+  !g.returnPortal && !g.hazard && !g.crowded && !g.avoid;
+const fresh=(a,now)=>a && now>=a.at && now-a.at<STALE;
+function timing(row,now,limit,values) {
+  const t=fresh(row.timing,now)?row.timing:(row.timing={n:0});
+  const weight=t.n>=limit ? .5 : 1;
+  for (const k in values) t[k]=(t[k] || 0)*weight+values[k];
+  t.n=t.n*weight+1;
+  t.at=now;
+}
+function timedWin(win,now) {
+  if (!win.walk) return;
+  const {distance:d,delay}=win.walk;
+  timing(win.base,now,32,{d,dd:d*d,delay,product:d*delay,fight:win.ms});
+  timing(win.row,now,16,{fight:win.ms});
+}
+function estimate(base,row,d,now) {
+  const b=base.timing, t=row.timing;
+  if (!fresh(b,now) || !fresh(t,now) || b.n<12 || t.n<2) return;
+  const mean=b.d/b.n, variance=b.dd/b.n-mean*mean;
+  if (!(variance>=9)) return;
+  const slope=(b.product/b.n-mean*b.delay/b.n)/variance;
+  if (!(slope>0)) return;
+  const move=Math.max(0,b.delay/b.n+slope*(d-mean));
+  const fight=(t.fight+2*b.fight/b.n)/(t.n+2);
+  const ms=move+fight;
+  return Number.isFinite(ms) && ms>=500 ? Math.round(ms) : undefined;
+}
 function update(table,key,now,level,enemy,fight) {
   let row=table[key];
   if (!valid(row,now,level,enemy)) row={level,enemy:enemy || 0,v:blank()};
@@ -167,6 +205,7 @@ export function encounters(c) {
   const db=m.encounters ??= {version:1,streams:{},pools:{},profiles:{},baselines:{},mode:0,
     bouts:0,paid:0,xp:0,unmatched:0};
   let fight, lastWin, hp, max, debit;
+  const attempts=new Map();
   // Transient per-survey index. Two identically named actors are ambiguous,
   // even while one is our target. A name is never part of a saved profile.
   const names=new Map();
@@ -176,6 +215,7 @@ export function encounters(c) {
   }
   function reset() {
     names.clear();
+    attempts.clear();
     fight=lastWin=hp=max=debit=undefined;
   }
   function vital(e,slot) {
@@ -256,6 +296,14 @@ export function encounters(c) {
     v[index.health]=Math.max(v[index.health],thousandths(f.hp-hp,f.max),
       thousandths(v[index.taken],f.max));
     if (v[index.health]>=450) v[index.danger]=1;
+    // A winning type can still have one unreachable individual nearby.
+    // Remember only this room and vantage point for a short time.
+    attempts.delete(f.guid);
+    const pose=h.snap?.pose;
+    if (result==="lost" && !f.hit && quiet(v) && isEnvCellId(f.cell) && isEnvCellId(pose?.objCellId)) {
+      if (attempts.size>=16) attempts.delete(attempts.keys().next().value);
+      attempts.set(f.guid,{wcid:f.wcid,cell:f.cell,from:pose.objCellId,x:pose.x,y:pose.y,z:pose.z,at:c.now});
+    }
     const key=keyOf(f.wcid,f.mode);
     if (!db.profiles[key] && Object.keys(db.profiles).length>=PROFILE_LIMIT) {
       let oldest;
@@ -266,7 +314,7 @@ export function encounters(c) {
     const row=update(db.profiles,key,c.now,f.level,f.enemy,f);
     const base=update(db.baselines,f.mode,c.now,f.level,0,f);
     db.bouts++;
-    if (result==="wins") lastWin={row,base,at:c.now,wcid:f.wcid,ms:v[index.ms]};
+    if (result==="wins") lastWin={row,base,at:c.now,wcid:f.wcid,ms:v[index.ms],walk:f.walk};
   }
   function track(actor) {
     const health=c.stats?.vitals?.[1];
@@ -279,9 +327,19 @@ export function encounters(c) {
     }
     if (!actor?.wcid || !(hp>0 && max>0)) return;
     const mode=modeOf(h.GetCurrentCombatMode?.()) || modeOf(combat.mode);
-    if (!fight) fight={at:c.now,hp,max,wcid:actor.wcid,guid:actor.guid,level:c.stats?.level,
-      enemy:actor.level,mode,v:blank()};
+    if (!fight) {
+      fight={at:c.now,hp,max,wcid:actor.wcid,guid:actor.guid,level:c.stats?.level,
+        enemy:actor.level,mode,v:blank()};
+      const g=c.goal, here=h.snap?.pose?.objCellId;
+      if (direct(g) && g.moving && !g.timed && g.guid===actor.guid && g.wcid===actor.wcid &&
+          g.level===actor.level && here && !isEnvCellId(here) && actor.objCellId && !isEnvCellId(actor.objCellId) &&
+          c.now>g.start && c.now-g.start<=35000) {
+        g.timed=true;
+        fight.walk={distance:g.distance,delay:c.now-g.start};
+      }
+    }
     fight.last=c.now;
+    fight.cell=actor.objCellId;
     if (actor.level) fight.enemy=actor.level;
     if (mode) fight.mode=db.mode=mode;
   }
@@ -296,6 +354,7 @@ export function encounters(c) {
     lastWin=undefined;
     if (!win || e.wcid!==win.wcid || c.now-win.at>2500 || !(e.gain>0)) return;
     db.paid++; db.xp+=e.gain;
+    timedWin(win,c.now);
     for (const {v} of [win.row,win.base]) {
       v[index.paid]++; v[index.xp]+=e.gain; v[index.paidMs]+=win.ms;
     }
@@ -306,18 +365,53 @@ export function encounters(c) {
     if (!valid(row,c.now,level,actor.level) || !valid(base,c.now,level)) return 0;
     return advantage(row,base);
   }
+  // Only compare already eligible, same-level alternatives close in the
+  // existing ranking. Do not add a second XP bonus to the overall score.
+  function compare(choices) {
+    const first=choices[0], here=h.snap?.pose?.objCellId;
+    if (!direct(first) || !here || isEnvCellId(here) || combat.locked || combat.underAttack?.()) return first;
+    const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
+    const base=db.baselines[mode], level=c.stats?.level;
+    if (!valid(base,c.now,level) || !(base.timing?.n>=12)) return first;
+    function duration(g) {
+      const row=db.profiles[keyOf(g.wcid,mode)];
+      if (!valid(row,c.now,level,g.level) || row.enemy!==g.level || m.types?.[g.wcid]?.variable ||
+          m.places?.[g.key]?.streak || row.v[index.deaths] || row.v[index.retreats] || row.v[index.danger]) return;
+      return estimate(base,row,g.distance,c.now);
+    }
+    const initial=duration(first);
+    if (!initial) return first;
+    const rank=g=>g.score+(g.forecast?.adjustment || 0);
+    let best=first, ratio=1, ms=initial, compared=0;
+    for (let i=1;i<choices.length;i++) {
+      const g=choices[i];
+      if (g.kind!=="hunt" || g.objective || g.plan) break;
+      if (!direct(g) || g.level!==first.level || g.guid===first.guid ||
+          !(Math.abs(rank(first)-rank(g))<=6) || (g.matchup || 0)<Math.min(0,first.matchup || 0)) continue;
+      const other=duration(g);
+      if (!other) continue;
+      compared++;
+      const rate=initial/other*2**(((g.payoff || 0)-(first.payoff || 0))/8);
+      if (rate>=1.15 && rate>ratio) {best=g;ms=other;ratio=rate;}
+    }
+    // Record simultaneous alternatives. A more accurate duration on
+    // successful walks alone does not establish higher realized XP.
+    if (compared) first.timing={compared,ms,initial,gainPct:Math.round((ratio-1)*100),suggested:best!==first};
+    return first;
+  }
   // Several locks vanishing before any exchange are a reason to pause
   // optional attempts briefly. No label of danger or immunity follows.
   function silentAttempts(actor) {
+    const p=attempts.get(actor.guid), here=h.snap?.pose;
+    if (p && p.wcid===actor.wcid && p.cell===actor.objCellId && p.from===here?.objCellId &&
+        c.now>=p.at && c.now-p.at<30000 &&
+        Math.hypot(here.x-p.x,here.y-p.y,here.z-p.z)<6) return true;
     const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
     const row=db.profiles[keyOf(actor.wcid,mode)];
     if (!valid(row,c.now,c.stats?.level,actor.level) || actor.level && !row.enemy ||
         m.types?.[actor.wcid]?.variable) return false;
     const v=row.v, lost=v[index.lost];
-    return lost>=3 && lost===v[index.bouts] && c.now-row.at<Math.min(120000,10000*lost) &&
-      !v[index.health] && !v[index.landed] && !v[index.evaded] && !v[index.resisted] &&
-      !v[index.missed] && !v[index.received] && !v[index.dodged] && !v[index.blockedMagic] &&
-      !v[index.missesAgainst] && !v[index.terrain] && !v[index.fizzles];
+    return lost>=3 && lost===v[index.bouts] && c.now-row.at<Math.min(120000,10000*lost) && quiet(v);
   }
   // Silence alone is weak evidence. A timeout may be local only after
   // several paid wins by this character in this mode without danger.
@@ -342,5 +436,5 @@ export function encounters(c) {
       failed:v[index.evaded]+v[index.missed]+v[index.resisted],
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
-  return {begin,see,track,kill,award,finish,reset,event,score,harmlessTimeout,silentAttempts,exchange};
+  return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange};
 }

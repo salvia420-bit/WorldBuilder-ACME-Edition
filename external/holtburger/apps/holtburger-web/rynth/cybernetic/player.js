@@ -20,6 +20,8 @@ import { portalVisits } from "./player_visits.js";
 import { needsQuest } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonRoom, spellbook } from "./player_book.js";
 import { castingDrop, magicPractice } from "./player_magic.js";
+import { skillTraining } from "./player_training.js";
+import { inqSkillForSchool } from "../../scene3d/spell_range.js";
 import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
@@ -56,6 +58,9 @@ export function drivePlayer(c) {
   const study=c.encounters=encounters(c);
   const visits=c.voyages=portalVisits(c);
   const book=spellbook(h,emit);
+  const training=skillTraining(c,issue,()=>new Set([...book.entries.values()].filter(s=>
+    s.beneficial && s.kind===1 && s.seconds>0 && s.listed!=null && s.listed<=c.stats.vitals[5]?.max
+  ).map(s=>inqSkillForSchool(s.school))));
   const inspectCarried=packInspector(h);
   let studyAfter=c.now+60000;
   const practice=c.practice=magicPractice(c,book,issue,request);
@@ -468,6 +473,22 @@ export function drivePlayer(c) {
   };
   const hp=()=>fraction(c.stats?.vitals[1]), stam=()=>fraction(c.stats?.vitals[3]);
   const ready=()=>!c.exiting && !c.suspended && !!c.stats && h.IsPlayerReady() && !portalSpaceActive(h) && m.recoveringSince==null;
+  // A touch-triggered crossing can happen between two half-second
+  // surveys. Check just the current object at the host's tick rate.
+  c.observeContact=()=>{
+    const g=c.goal;
+    if (g?.kind!=="portal" || !g.moving || !g.guid || !g.wcid || m.pending ||
+        !ready() || !(router.route?.[router.leg]?.portal || router.failedLegPortal)) return;
+    const p=h.TryGetObjectPosition(g.guid), wcid=h.TryGetObjectWcid(g.guid);
+    if (!p?.objCellId || !(h.TryGetObjectDescFlags(g.guid)&0x40000) || wcid!==g.wcid ||
+        !(distance(h.snap.pose,p)<=2.3) || objectKey({...p,kind:"portal",wcid})!==g.key ||
+        h.CanUseObject?.(g.guid)===false) {
+      delete g.contactAt;
+      return;
+    }
+    g.contactAt=c.now;
+    return true;
+  };
   const travelReady=()=>!blocked("portal") && hp()>.95 && stam()>.8 && !combat.underAttack();
   function tryEntrance(p,key,continuing=false) {
     return !!(p && p.kind==="portal" && objectKey(p)===key && ready() && travelReady() &&
@@ -544,6 +565,7 @@ export function drivePlayer(c) {
         (!isEnvCellId(h.snap.pose.objCellId) || c.goal?.enter && c.goal.kind==="hunt" &&
           row.objCellId!==h.snap.pose.objCellId)) return false;
     if (armor.busy() && !defended && !combat.locked) return false;
+    if (!combat.locked && !combat.underAttack() && c.goal?.kind==="portal") return false;
     if (!combat.locked && !(defended && row.distance<5) &&
         (c.goal?.interaction || c.goal?.contact || c.goal?.recheck || c.goal?.returnPortal ||
          !c.goal && (interested() || returns.length))) return false;
@@ -568,6 +590,11 @@ export function drivePlayer(c) {
   }
   combat.allowTarget=(guid,d)=>{
     const row=seen.get(guid);
+    // A different room can be above or behind us. Let the walking
+    // planner route there before the combat loop starts a direct chase.
+    const cell=h.snap.pose?.objCellId;
+    if (row && !combat.locked && !combat.underAttack() && d>5 && isEnvCellId(cell) &&
+        isEnvCellId(row.objCellId) && cell!==row.objCellId) return false;
     return !!row && c.now-row.at<=600 && hostile(h.TryGetObjectDescFlags(guid),h.TryGetObjectIntProperty(guid,1)) &&
       row.wcid===h.TryGetObjectWcid(guid) && allowed({...row,distance:d});
   };
@@ -681,6 +708,7 @@ export function drivePlayer(c) {
       else if (!p.interrupted) m.cooldown[p.key]=c.now+1800000;
     }
     practice.result(p,ok);
+    training.result(p,ok);
     model.receipt(p,ok);
     if (!p.magic) armor.result(p,ok,items,known);
     if (p.kind==="door") passage.result(p,ok);
@@ -743,6 +771,7 @@ export function drivePlayer(c) {
       p.kind==="portal"?p.arrived : p.kind==="door"?!p.interrupted && !p.locked &&
         h.TryGetObjectWcid(p.guid)===p.wcid && (p.open || p.appraisedOpen ||
           !!(h.TryGetObjectState(p.guid)&4) || h.TryGetObjectBoolProperty(p.guid,2)===true) :
+      p.kind==="train"?training.confirmed(p) :
       p.kind==="recall"?!!p.destination : p.kind==="cast"?practice.receipt(p,items) : p.kind==="study"?learned(h,p) :
       receipt(p,items,known,c.stats,["buy","sell"].includes(p.kind)?balance(h,items,p.currency):undefined);
     const threatened=p.interaction && combat.underAttack();
@@ -821,6 +850,7 @@ export function drivePlayer(c) {
     surveyedAt=Date.now();
     reconcile();
     if (c.exiting) return;
+    training.observe(items);
     if (m.pending && c.now-m.pending.sent<0) settle(false);
     const locked=live.find(p=>p.kind==="creature" && p.guid===combat.locked);
     study.track(locked);
@@ -1092,10 +1122,21 @@ export function drivePlayer(c) {
       const leave=!redirect && !escape && !rest && !loading && !m.pending && !combat.locked &&
         !combat.underAttack() && !returns.length && !social.interested(committed) && !social.lootTask() &&
         !options.some(g=>g.objective || g.interaction || g.contact || g.recheck) && visits.leave();
+      // An appraised portal on the current room graph is an opportunity,
+      // not evidence of its destination. Do not follow a known indoor
+      // loop or make a blind detour past a nearby threat.
+      if (leave && !street && travelReady() && reachable) for (const p of live) {
+        if (p.kind!=="portal" || !p.wcid || p.distance>60 || !reachable.has(p.objCellId)) continue;
+        const key=objectKey(p), cell=m.portals[key]?.cell;
+        if (blocked(key) || cell && isEnvCellId(cell) || !c.portalBook.read(p,key,request) ||
+            !c.portalBook.allows(key) || live.some(t=>t.kind==="creature" &&
+              (t.distance<12 || distance(t,p)<12))) continue;
+        add({...p,key,departure:leave},cell?120:105);
+      }
       if (leave && !street && !blocked("recall") && h.GetCurrentCombatMode()===1 &&
           typeof h.RecallToLifestone==="function" && hp()>=.9 && stam()>=.75 &&
           !live.some(p=>p.kind==="creature" && p.distance<30) &&
-          !options.some(g=>g.kind==="hunt")) return recoverRoute(leave);
+          !options.some(g=>g.kind==="hunt" || g.departure)) return recoverRoute(leave);
       if (reachable && !escape) {
         // A dungeon can have travel portals and no outdoor boundary.
         // A cell centre is never an exit on its own.
@@ -1187,7 +1228,8 @@ export function drivePlayer(c) {
     const solid=walls.length?doorWalls(walls,passage.observe(live)).solid:[];
     const skipped={};
     const choices=fieldRoutes(options,pose,terrain,solid,null,skipped,h.s).sort((a,b)=>b.score-a.score);
-    const g=escape?choices[0]:prioritize(choices,m.experience,c.now-(m.metrics.lastXpMs||0),true)[0];
+    const ranked=escape ? choices : prioritize(choices,m.experience,c.now-(m.metrics.lastXpMs||0),true);
+    const g=escape || redirect || indoor || returns.length || social.seeking() ? ranked[0] : study.compare(ranked);
     if (!g && skirting && !redirect) model.outing(null,false,"blocked");
     if (!g) return;
     if (redirect) {
@@ -1316,7 +1358,7 @@ export function drivePlayer(c) {
       // point or a successful click alone cannot establish an arrival.
       if (g.moving && target.distance<=2.3 && (router.route?.[router.leg]?.portal || router.failedLegPortal)) {
         if (h.CanUseObject?.(target.guid)===false) return c.finish("blocked");
-        g.contactAt=c.now;
+        if (!c.observeContact()) return;
         g.nearSince ??= c.now;
         // Point navigation stops about a metre short. For the final few
         // steps in this cell use the client's normal object approach once.
@@ -1453,7 +1495,7 @@ export function drivePlayer(c) {
   function tick() {
     // Keep the single outstanding receipt, but allow evasive movement
     // while it is pending. No second item use can be issued here.
-    const evade=escape && ["heal","equip","unwear","repack","merge","raise","cast","study"].includes(m.pending?.kind);
+    const evade=escape && ["heal","equip","unwear","repack","merge","raise","cast","study","train"].includes(m.pending?.kind);
     if (!ready() || c.now<next || m.pending && !evade || !hp()) return;
     next=c.now+250;
     const pose=h.snap.pose;
@@ -1496,6 +1538,9 @@ export function drivePlayer(c) {
       if (lesson) return issue(lesson,()=>h.UseObject(lesson.guid));
     }
     if (mode===1 && consolidate()) return;
+    if (mode===1 && !c.goal && router.state!=="WALK" && router.state!=="PORTAL" && !loading &&
+        !returns.length && !m.discovery?.outing && practiceSafe() && !interested() &&
+        !social.lootTask() && training.step(items)) return;
     if (["scout","leave","revisit"].includes(c.goal?.kind) && !c.goal.returnPortal &&
         (interested() || returns.length) && !combat.underAttack()) {
       choose(pose,true);
@@ -1506,7 +1551,8 @@ export function drivePlayer(c) {
       if (equip && !combat.underAttack()) return issue({kind:"equip",key:"equip:"+equip.guid,
         wcid:known.get(equip.guid).wcid,...equip},()=>h.SetWielded(equip.guid,equip.mask));
       const weapon=items.find(i=>i.equipMask & (0x100000|0x400000|0x2000000));
-      const raise=advance(c.stats,known.get(weapon?.guid)?.skill || weapon?.weaponSkill,blocked,practice.needs());
+      const raise=advance(c.stats,known.get(weapon?.guid)?.skill || weapon?.weaponSkill,blocked,
+        {...practice.needs(),...training.needs()});
       if (raise) {
         // Catch up after a windfall in small batches. Every step still
         // requires a changed rank and a fresh cost on the character sheet.

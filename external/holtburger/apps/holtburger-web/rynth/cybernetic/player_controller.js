@@ -173,6 +173,7 @@ export function installController(bot, options) {
   h.onTick(()=>{
     if (disposed) return;
     if (!h.snap?.pose || !h.IsPlayerReady() || kernel.operatorHeld || portalSpaceActive(h)) return suspend("player");
+    if (!hold && c.goal?.kind==="portal") c.observeContact();
     const now=Date.now();
     if (now<next) return;
     next=now+500;

@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { playerProfile } from "../rynth/cybernetic/profile.mjs";
 import { advance, engage, hostile, balance, trade, receipt, inspectItem, packInspector, upgrade } from "../rynth/cybernetic/player_policy.js";
 import { drivePlayer } from "../rynth/cybernetic/player.js";
+import { skillTraining, trainingPlan } from "../rynth/cybernetic/player_training.js";
 import { playerGraph } from "../rynth/cybernetic/player_stairs.js";
 import { doorGraph } from "../rynth/cybernetic/doors.js";
 import { route, tile } from "../rynth/cybernetic/planner.js";
@@ -5239,4 +5240,283 @@ test("street hunt leaves close defence available to a measured attacker",async t
   combat.attacker=71;
   step(1005000);
   assert.equal(combat.allowTarget(71,3),true);
+});
+
+function student() {
+  const skills={};
+  for (const id of [111,112,113,114]) skills[id]={training:2,ranks:12};
+  for (const id of [900,901,902,903,904,905]) skills[id]={training:1,ranks:0};
+  const stats={level:14,totalXp:100000,skills,vitals:{1:{max:110},5:{max:30}}};
+  const memory={cooldown:{},metrics:{},magic:{spells:{50:{at:9000,success:20,paidSamples:18,paidMana:270}}},
+    encounters:{paid:210,pools:{1:{spent:900,drops:32}},streams:{}}};
+  const panel=[
+    {id:111,cost:3,description:"Helps you heal wounds."},
+    {id:902,cost:11,description:"Cast magical protections to restore health."},
+    {id:900,cost:5,description:"Reduces mana used by spells."},
+    {id:904,cost:4,description:"Avoid missile attacks."},
+    {id:901,cost:7,description:"Cast spells affecting attributes."},
+    {id:905,cost:1,description:"Enhance ornamental trinkets."},
+    {id:903,cost:9,description:"Cast spells on equipment."}
+  ];
+  let credits=13, source="property", live=stats;
+  const calls=[], events=[];
+  const host={GetPlayerId:()=>123,TryGetTrainingOptions:()=>panel,TryGetPlayerStats:()=>live,
+    TryGetSkillCredits(){this.skillCreditSource=source;return credits;},
+    TrainSkill(id,cost){calls.push([id,cost]);return true;}};
+  const c={memory,bot:{host},stats,now:10000,emit:(t,p)=>events.push([t,p])};
+  const issue=(order,send)=>{memory.pending={...order,sent:c.now};send();};
+  const gear=[{equipMask:1},{equipMask:2},{equipMask:4}];
+  const known=new Set();
+  const attach=()=>skillTraining(c,issue,()=>known);
+  const policy=attach();
+  function review(t=5000) {c.now+=t;policy.observe(gear);}
+  function step(t=2000) {c.now+=t;return policy.step(gear);}
+  return {panel,c,skills,stats,memory,host,policy,known,gear,calls,events,attach,review,step,
+    balance(n,from="property"){credits=n;source=from;},sheet(s){live=s;}};
+}
+
+test("skill choices depend on observed need, coverage and panel quotes",()=>{
+  const {panel,c,skills,stats,memory,known}=student();
+  const plan=()=>trainingPlan(panel,stats,memory,c.now,4,known)?.id;
+  assert.equal(plan(),900);
+  panel.reverse();
+  assert.equal(plan(),900);
+  const s=memory.magic.spells[50];
+  s.paidMana=18;
+  assert.equal(plan(),901);
+  skills[901].training=2;
+  assert.equal(plan(),903);
+  skills[903].training=2;
+  assert.equal(plan(),902);
+  skills[902].training=3;
+  assert.equal(plan(),undefined);
+  memory.encounters.streams["in.missile"]={hit:22,damage:800};
+  assert.equal(plan(),904);
+  memory.encounters.streams["in.missile"].evade=500;
+  assert.equal(plan(),undefined);
+  delete memory.encounters.streams["in.missile"];
+  known.add(901);
+  assert.equal(plan(),undefined);
+  skills[901].training=1;
+  delete memory.magic.spells[50];
+  assert.equal(plan(),901);
+  known.clear();
+  assert.equal(plan(),undefined);
+  memory.magic.spells[50]={...s,paidMana:270,at:c.now-3600001};
+  assert.equal(plan(),undefined);
+  memory.magic.spells[50].at=c.now;
+  const row=panel.find(r=>r.id===900);
+  row.id=955;skills[955]=skills[900];delete skills[900];
+  assert.equal(plan(),955);
+  panel.push({...row,cost:1});
+  assert.equal(plan(),undefined);
+});
+
+test("skill quote requires independent fresh readings and saves for a useful option",()=>{
+  for (const change of [f=>f.balance(15),f=>f.balance(13,"session"),
+    f=>f.panel.find(r=>r.id===900).cost++,f=>f.skills[900].training=2,
+    f=>f.host.GetPlayerId=()=>456,f=>f.sheet({...f.stats,level:1,totalXp:0}),
+    f=>f.host.TryGetTrainingOptions=()=>null,f=>f.memory.pending={kind:"cast"}]) {
+    const f=student();
+    f.review();
+    assert.equal(f.events.length,1);
+    assert.equal(f.step(50),false);
+    change(f);
+    assert.equal(f.step(),false);
+    assert.deepEqual(f.calls,[]);
+  }
+  const f=student();
+  f.balance(4);
+  f.review();
+  assert.equal(f.events[0][1].saving,true);
+  assert.equal(f.events[0][1].id,900);
+  assert.equal(f.step(),false);
+  f.balance(13,"session");f.review(20000);
+  f.balance(13);assert.equal(f.step(),false);
+  f.review(20000);assert.equal(f.step(),true);
+  assert.deepEqual(f.calls,[[900,5]]);
+});
+
+test("skill training needs both receipts, survives a restart and waits for new practice",()=>{
+  const f=student(), {memory,policy,c,skills}=f;
+  f.balance(5);
+  f.review();f.step();
+  const p=memory.pending;
+  assert.equal(policy.confirmed(p),false);
+  f.balance(0);
+  assert.equal(policy.confirmed(p),false);
+  f.balance(0,"snapshot");
+  skills[p.id].training=2;
+  assert.equal(policy.confirmed(p),false);
+  f.balance(5);
+  assert.equal(policy.confirmed(p),false);
+  policy.result(p,false);
+  memory.pending=null;
+  const reloaded=f.attach();
+  c.now+=60000;
+  reloaded.observe(f.gear);
+  assert.equal(reloaded.step(f.gear),false);
+  assert.ok(memory.training.awaiting);
+  f.balance(0);
+  c.now+=20000;reloaded.observe(f.gear);
+  assert.equal(memory.training.awaiting,undefined);
+  assert.equal(memory.metrics.trained,1);
+  assert.equal(f.events.at(-1)[0],"confirmed");
+  f.balance(20);
+  c.now+=61000;reloaded.observe(f.gear);
+  assert.equal(reloaded.step(f.gear),false);
+  assert.equal(reloaded.needs(),undefined);
+  const cast={kind:"cast",debit:10,sent:c.now};
+  reloaded.result(cast,false);reloaded.result(cast,true);
+  assert.equal(reloaded.needs(),undefined);
+  reloaded.result(cast,true);
+  assert.ok(reloaded.needs()["skills:900"]>0);
+  skills[900].ranks+=3;
+  assert.equal(reloaded.needs(),undefined);
+  memory.encounters.paid+=3;
+  c.now+=20000;reloaded.observe(f.gear);
+  c.now+=2000;assert.ok(reloaded.step(f.gear));
+  assert.deepEqual(f.calls,[[900,5],[901,7]]);
+});
+
+test("the host offers only real skill descriptions and rejects a conflicting credit quote",()=>{
+  const entry={skillId:802,description:"Cast a spell on a weapon",trainedCost:8,retired:false,name:"omit"};
+  let price=8;
+  const catalog=new Map([["skills",[new Map(Object.entries(entry)),{...entry,skillId:805,retired:true}]],
+    ["starterAreas",["omit"]]]);
+  const h=new RynthWebHost({playerGuid:()=>104,objectIntProperty:(g,id)=>id===188?4:undefined,
+    getCharacterGenCatalog:()=>catalog,
+    getSkillCostsForHeritage:(heritage,skill)=>heritage===4 && skill===802 && {trainedCost:price}
+  },{noEventTap:true});
+  assert.deepEqual(h.TryGetTrainingOptions(),[{id:802,description:entry.description,cost:8}]);
+  price=9;
+  assert.equal(h.TryGetTrainingOptions(),null);
+  catalog.clear();
+  assert.equal(h.TryGetTrainingOptions(),null);
+});
+
+test("new skill credits wait for a quiet turn and confirm independently of rank XP",()=>{
+  for (const mode of ["free","threat","walking","attack","stale","unavailable","unsent"]) {
+    const f=student();
+    const rows=mode==="threat"?{20:{wcid:206,flags:20,distance:25,level:14}}:{};
+    const {tick,step,h,c,memory,combat,events}=scene(rows);
+    Object.assign(h,f.host);
+    f.stats.vitals={...c.stats.vitals,5:{current:30,max:30}};
+    Object.assign(c.stats,f.stats);
+    Object.assign(memory.encounters,f.memory.encounters);
+    Object.assign(memory.magic,f.memory.magic);
+    memory.level=c.stats.level;
+    if (mode==="stale") f.balance(13,"session");
+    if (mode==="unavailable") h.has=cap=>cap!=="TrainSkill";
+    if (mode==="attack") combat.attacker=8;
+    if (mode==="unsent") h.TrainSkill=()=>false;
+    tick(10000);
+    if (mode==="walking") c.goal={kind:"scout",key:"test",start:11000};
+    step(12000);
+    if (mode==="unsent") {
+      assert.equal(memory.pending,null);
+      assert.equal(memory.training.awaiting,undefined);
+      assert.ok(memory.cooldown["train:900"]>c.now);
+    }
+    if (mode!=="free") {
+      assert.deepEqual(f.calls,[],mode);
+      continue;
+    }
+    assert.deepEqual(f.calls,[[900,5]]);
+    assert.equal(memory.pending.kind,"train");
+    f.balance(8);
+    tick(12400);
+    assert.equal(memory.pending.kind,"train");
+    f.skills[900].training=2;
+    tick(13100);
+    assert.equal(memory.pending,null);
+    assert.equal(memory.metrics.trained,1);
+    assert.equal(memory.metrics.raises,0);
+    assert.equal(events.filter(e=>e.type==="confirmed" && e.kind==="train").length,1);
+  }
+});
+
+test("a touch between surveys still requires this object on this portal leg",()=>{
+  for (const mode of ["crossed","distant","other type","other leg","blocked","lost contact"]) {
+    const {c,now,h,gate,pose,step,key,landing,memory}=observedEntrance();
+    step(now);
+    pose.x+=13;
+    gate.distance=2;
+    if (mode==="other leg") c.bot.router.route[c.bot.router.leg].portal=false;
+    if (mode==="other type") gate.wcid++;
+    if (mode==="blocked") h.CanUseObject=()=>false;
+    if (mode==="distant") {pose.x-=4;gate.distance=6;}
+    c.observeContact();
+    if (mode==="lost contact") {
+      assert.equal(c.goal.contactAt,now);
+      pose.x-=4;gate.distance=6;
+      c.observeContact();
+    }
+    c.now+=400;
+    c.arrived(landing);
+    assert.equal(memory.portals[key]?.cell,mode==="crossed"?landing:undefined,mode);
+  }
+});
+
+test("a portal walk or a separate room defers optional pulls and keeps defence",()=>{
+  for (const mode of ["walk","different room","same room"]) {
+    const {c,step,tick,rows,h,now,combat,pose}=observedEntrance();
+    if (mode==="walk") step(now);
+    else {delete rows[11];pose.objCellId=0x51060101;}
+    rows[90]={name:"90",level:15,wcid:560,distance:8,flags:20};
+    const position=h.TryGetObjectPosition;
+    if (mode==="different room") h.TryGetObjectPosition=id=>({...position(id),objCellId:0x51060102});
+    tick(now+1000);
+    assert.equal(combat.allowTarget(90,8),mode==="same room",mode);
+    combat.attacker=90;
+    assert.equal(combat.allowTarget(90,3),true,mode);
+    combat.attacker=undefined;combat.locked=90;
+    assert.equal(combat.allowTarget(90,8),true,mode);
+  }
+});
+
+test("an unexplained landing can go dry without teaching a portal route",()=>{
+  const {c,tick,pose,street,now,key,memory,events}=interior("distant");
+  tick(now+150000);
+  assert.equal(c.voyages.leave(),undefined);
+  c.award({pose,wcid:200,creatureLevel:17,gain:470});
+  tick(now+180000);
+  assert.equal(c.voyages.leave(),undefined);
+  tick(now+272000);
+  assert.equal(c.voyages.leave(),"dry interior");
+  c.voyages.caution();
+  assert.equal(c.voyages.leave(),"costly interior");
+  c.arrived(street.objCellId);
+  assert.equal(c.voyages.leave(),undefined);
+  assert.equal(memory.portals[key],undefined);
+  assert.ok(!events.some(e=>e.type==="interior-start" || e.type==="interior-result"));
+});
+
+test("a quiet dry interior considers an inspected portal without assuming it is an exit",async t=>{
+  const before=globalThis.__hbSceneWasm;
+  t.after(()=>{if(before===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=before;});
+  for (const mode of ["clear","unread","high level","nearby","denied","interior loop"]) {
+    const {c,h,pose,now,rows,step,memory}=interior("distant");
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+      {cellId:pose.objCellId,cellOriginX:pose.x,cellOriginY:pose.y,cellOriginZ:pose.z,
+        takePortalCellIds:()=>[],takePortalDoorways:()=>[]}]};
+    c.award({pose,wcid:145,creatureLevel:15,gain:500});
+    rows[72]={distance:16,wcid:520,flags:0x40000,itemType:65536};
+    const key="portal:520:"+tile(h.TryGetObjectPosition(72));
+    if (mode==="nearby") rows[51]={flags:20,itemType:16,wcid:55,level:35,distance:7};
+    if (mode==="unread") h.TryGetObjectAppraisal=()=>null;
+    if (mode==="high level") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:52}}});
+    if (mode==="denied") c.portalBook.deny(key,"quest-required");
+    if (mode==="interior loop") memory.portals[key]={cell:pose.objCellId,from:{...pose},at:c.now};
+    const time=now+140000;
+    memory.progress=time-2000;
+    step(time);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(time+1000);
+    assert.equal(c.goal?.departure,mode==="clear"?"dry interior":undefined,mode);
+    if (mode==="clear") {
+      assert.equal(c.goal.key,key);
+      assert.equal(memory.portals[key],undefined);
+    }
+  }
 });

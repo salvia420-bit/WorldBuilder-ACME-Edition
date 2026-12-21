@@ -10,7 +10,7 @@ const pace=(xp,ms)=>ms>0 ? Math.round(60000*xp/ms) : 0;
 // never let one entrance collect another location's rewards.
 export function portalVisits(c) {
   const m=c.memory;
-  let trip, since, buckets=[];
+  let trip, local, since, buckets=[];
   function outside() {
     since=undefined;
     buckets=[];
@@ -27,7 +27,13 @@ export function portalVisits(c) {
   function paid(e) {
     if (!(e.gain>0 && e.wcid && e.pose?.objCellId)) return;
     if (!trip) {
-      if (!outdoors(e.pose)) return;
+      if (!outdoors(e.pose)) {
+        if (local && sameInterior(local.cell,e.pose)) {
+          local.paid++;
+          local.last=c.now;
+        }
+        return;
+      }
       since ??= c.now;
       const last=buckets.at(-1);
       if (last && c.now-last.at<15000) last.xp+=e.gain;
@@ -68,6 +74,7 @@ export function portalVisits(c) {
     return crossed;
   }
   function landed(g,cell) {
+    local=undefined;
     const prior=baseline();
     outside();
     if (trip) {
@@ -85,8 +92,19 @@ export function portalVisits(c) {
   }
   function observe(pose,hp,stamina,quiet) {
     if (!trip) {
-      if (outdoors(pose)) since ??=c.now;
-      else if (since!=null) outside();
+      if (outdoors(pose)) {
+        since ??=c.now;
+        local=undefined;
+      } else {
+        if (since!=null) outside();
+        // Even after a login or an unexplained landing we can observe
+        // this stay. It can justify leaving, never credit an entrance.
+        if (isEnvCellId(pose?.objCellId)) {
+          if (!local || !sameInterior(local.cell,pose))
+            local={cell:pose.objCellId,paid:0,last:c.now};
+          if (hp<.6) local.risk=true;
+        }
+      }
       return;
     }
     trip.low=Math.min(trip.low,hp);
@@ -105,7 +123,8 @@ export function portalVisits(c) {
   }
   function caution(death=false) {
     if (trip) trip.risk=true;
-    if (death) {finish("death");outside();}
+    if (local) local.risk=true;
+    if (death) {local=undefined;finish("death");outside();}
   }
   // Returning is optional. Charge the whole approach, hunt, exit and
   // recovery. A few cheap victories on a losing trip cannot justify it.
@@ -123,6 +142,10 @@ export function portalVisits(c) {
     return comparison>0 && v.rate>comparison*1.1;
   }
   function leave() {
+    if (!trip && local?.paid) {
+      if (local.risk) return "costly interior";
+      if (c.now-local.last>=120000) return "dry interior";
+    }
     if (!trip?.seen || trip.exit) return;
     if (trip.risk) return "costly interior";
     const time=c.now-trip.entered, gap=c.now-trip.last;

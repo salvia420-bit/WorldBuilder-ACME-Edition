@@ -1072,3 +1072,106 @@ test("only repeated silent losses in the same combat mode can delay an optional 
     }
   }
 });
+
+function timedHunts(n=12,change=()=>{}) {
+  const f=arena(),{c,combat,host,study,pay}=f;
+  const objCellId=0x67030023;
+  host.snap={pose:{objCellId}};
+  const first={kind:"hunt",guid:3,wcid:130,objCellId,distance:29,score:61,level:10};
+  const other={...first,wcid:131,guid:5,distance:36,score:59};
+  for (let i=0;i<n;i++) {
+    const slow=i%2===0;
+    const g=c.goal={...first,wcid:slow?130:131,start:c.now,moving:true,distance:27+i%8*4};
+    const actor={guid:g.guid,level:g.level,wcid:g.wcid,objCellId};
+    change(g,actor);
+    c.now+=Math.round(g.distance*120);
+    study.track(actor);
+    pay(actor,400,slow?7000:1200);
+  }
+  combat.locked=0;c.goal=undefined;
+  return {...f,first,other};
+}
+
+test("matched outdoor hunt timing records a close alternative, decays and stays bounded",()=>{
+  const {study,first,other,db,c}=timedHunts(130);
+  const best=study.compare([first,other]);
+  assert.equal(best,first);
+  assert.equal(best.timing.suggested,true);
+  assert.equal(best.timing.compared,1);
+  assert.ok(best.timing.ms<best.timing.initial && best.timing.gainPct>=15);
+  assert.ok(db.baselines[2].timing.n<=32);
+  assert.ok(db.profiles["130/2"].timing.n<=16);
+  const old=structuredClone(c.memory);
+  c.now+=3600000;
+  delete first.timing;
+  assert.equal(study.compare([first,other]),first);
+  assert.equal(first.timing,undefined);
+  assert.deepEqual(c.memory,old);
+});
+
+test("time estimates cannot reopen vetoes, override tasks, or promote a worse matchup",()=>{
+  for (const mode of ["threat","lock","indoors","risk","blocked","quest","entrance","task",
+      "change","different","far","pay","weak","no level","forecast","mode","history","variable"]) {
+    const {study,first,other,combat,host,db,c}=timedHunts();
+    const choices=[first,other];
+    if (mode==="threat") combat.underAttack=()=>true;
+    if (mode==="lock") combat.locked=3;
+    if (mode==="indoors") host.snap.pose.objCellId=0x51070100;
+    if (mode==="risk") other.avoid=true;
+    if (mode==="blocked") {other.key="test";c.memory.places={test:{streak:1}};}
+    if (mode==="quest") first.objective=true;
+    if (mode==="entrance") other.enter=true;
+    if (mode==="task") choices.splice(1,0,{kind:"talk"});
+    if (mode==="change") c.stats.level=20;
+    if (mode==="different") other.level=9;
+    if (mode==="far") other.score=49;
+    if (mode==="pay") other.payoff=-10;
+    if (mode==="weak") other.matchup=-2;
+    if (mode==="no level") delete first.level;
+    if (mode==="forecast") first.forecast={adjustment:7};
+    if (mode==="mode") combat.mode=8;
+    if (mode==="history") db.profiles["131/2"].timing.n=1;
+    if (mode==="variable") c.memory.types={131:{variable:true}};
+    assert.equal(study.compare(choices),first,mode);
+    assert.ok(!first.timing?.suggested,mode);
+  }
+});
+
+test("unpaid, indirect and interrupted pursuits do not teach a shortcut",()=>{
+  for (const change of [g=>g.guid=4,g=>g.objective=true,g=>g.detours=1,g=>g.moving=false,
+    g=>g.objCellId=0x77110140,(g,p)=>p.wcid=400,(g,p)=>p.objCellId=0x77110140]) {
+    const {db}=timedHunts(2,change);
+    assert.equal(db.baselines[2]?.timing,undefined);
+  }
+  const {study,c,db,first}=timedHunts(0);
+  c.goal={...first,moving:true,start:c.now};
+  c.now+=2100;
+  study.track(first);
+  c.now+=2300;study.kill(first.guid,1);
+  assert.equal(db.baselines[2].timing,undefined);
+  study.award({gain:300,wcid:first.wcid+1});
+  assert.equal(db.baselines[2].timing,undefined);
+  const few=timedHunts(11);
+  assert.equal(few.study.compare([few.first,few.other]),few.first);
+  assert.equal(few.first.timing,undefined);
+});
+
+test("an indoor chase without an exchange pauses that individual only at the same vantage point",()=>{
+  for (const mode of ["silent","hit","room","moved","restart","other","expired"]) {
+    const {study,c,host,enter,pay}=arena();
+    pay(enter());
+    const pose={objCellId:0x32050110,x:134,y:142,z:6};
+    host.snap={pose};
+    const actor={guid:74,wcid:781,level:10,objCellId:0x32050111};
+    study.track(actor);
+    if (mode==="hit") c.stats.vitals[1].current-=5;
+    c.now+=3000;study.track(null);
+    if (mode==="room") pose.objCellId++;
+    if (mode==="moved") pose.x+=7;
+    if (mode==="restart") study.reset();
+    if (mode==="other") actor.guid++;
+    if (mode==="expired") c.now+=30000;
+    assert.equal(!!study.silentAttempts(actor),mode==="silent",mode);
+    assert.equal(encounters(c).silentAttempts(actor),false);
+  }
+});

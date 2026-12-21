@@ -1,0 +1,195 @@
+// Consider the effects described on the Skills panel. Nothing here
+// identifies a build, a character, a particular skill or a price.
+const valid=n=>Number.isSafeInteger(n) && n>0 && n<=0xffffffff;
+const fraction=(x,scale)=>Math.min(1,Math.max(0,x/scale)) || 0;
+
+function effect(description) {
+  const text=description.toLowerCase();
+  const spell=/\b(spells?|cast|magic|magical)\b/.test(text);
+  if (spell && /\b(reduces?|save[sd]?|less)\b/.test(text) && /\bmana\b/.test(text)) return "conserve";
+  if (spell && /\bcast\b/.test(text)) {
+    if (/\b(vital|protections?|healing|restore)\b/.test(text)) return "protection";
+    if (/\b(abilities|attributes|skills?)\b/.test(text)) return "ability";
+    if (/\b(items?|weapons?|armor|equipment)\b/.test(text)) return "equipment";
+  }
+  if (/\bheal\b/.test(text) && /\b(injuries|wounds?|health)\b/.test(text)) return "care";
+  if (/\b(evade|avoid|resist)\b/.test(text))
+    return ["melee","missile","magic"].find(x=>text.includes(x));
+}
+
+function usage(m,now) {
+  let paid=0, mana=0;
+  for (const r of Object.values(m.magic?.spells || {})) {
+    if (!(r.at<=now && now-r.at<=3600000 && valid(r.paidSamples) &&
+        r.paidSamples<=r.success && valid(r.paidMana))) continue;
+    paid+=r.paidSamples;
+    mana+=r.paidMana;
+  }
+  return {paid,mana};
+}
+
+// Some alternatives meet the same need. Prefer using existing coverage
+// before paying again for it. Compare utility before checking the balance.
+export function trainingPlan(panel,stats,m,now,equipped,known=new Set()) {
+  if (!Array.isArray(panel) || !panel.length || panel.length>256 || !stats?.skills) return;
+  const seen=new Set(), covered=new Set(), options=[];
+  for (const item of panel) {
+    const {id,cost,description}=item || {};
+    if (!valid(id) || seen.has(id) || !valid(cost) || typeof description!=="string") return;
+    seen.add(id);
+    const row=stats.skills[id], kind=effect(description);
+    if (row?.training>=2 && kind) covered.add(kind);
+    if ((row?.training===0 || row?.training===1) && row.ranks===0 && (kind || known.has(id)))
+      options.push({id,cost,kind,before:row.training});
+  }
+  const {paid,mana}=usage(m,now);
+  const pool=stats.vitals?.[5]?.max, hp=stats.vitals?.[1]?.max;
+  const db=m.encounters;
+  if (!valid(hp) || !db || !(db.paid>=5)) return;
+  const skills=Object.values(stats.skills).filter(r=>r.training>=2 && r.ranks>0).length;
+  const health=db.pools?.[1];
+  const loss=fraction(health?.spent,hp*2)*fraction(health?.drops,8);
+  const casts=valid(pool) ? fraction(paid,8) : 0;
+  const work=fraction(db.paid,24);
+  const strain=casts*fraction(mana,paid*pool*.5);
+  const benefits={
+    conserve:paid>=4 ? strain : 0,
+    ability:work*fraction(skills,4)*casts,
+    equipment:work*fraction(equipped,3)*casts,
+    protection:loss*casts*(covered.has("care") ? .75 : 1),
+    care:covered.has("protection") ? 0 : loss
+  };
+  let best;
+  for (const row of options) {
+    const {id,kind,cost}=row;
+    if (kind && covered.has(kind) && !known.has(id)) continue;
+    const incoming=db.streams?.["in."+kind];
+    // Use damage per observed attack. Even trivial hits eventually
+    // add up to a full health bar over a long campaign.
+    const tested=(incoming?.hit || 0)+(incoming?.evade || 0)+(incoming?.resist || 0)+(incoming?.miss || 0);
+    const danger=tested ? fraction(incoming.damage,hp*.1*tested)*fraction(tested,12) : 0;
+    const need=known.has(id) ? 1+work*.25 : benefits[kind] ?? danger;
+    if (!(need>=.5)) continue;
+    const score=need/Math.sqrt(cost);
+    if (!best || score>best.score || score===best.score && id<best.id)
+      best={id,cost,before:row.before,basis:known.has(id)?"spellbook":kind,score};
+  }
+  return best;
+}
+
+function balance(h) {
+  const n=h.TryGetSkillCredits?.();
+  // The host can preserve the last positive balance for display after a
+  // partial login. Never spend it or accept a placeholder zero as a debit.
+  if (Number.isSafeInteger(n) && n>=0 && n<=0xffffffff &&
+      (h.skillCreditSource==="property" || h.skillCreditSource==="snapshot" && n>0)) return n;
+}
+
+export function skillTraining(c,issue,owned) {
+  const {bot:{host:h},memory:m,emit}=c;
+  let next=c.now+3000, quote, signature, notice;
+  function wait(reason) {
+    if (notice!==reason) emit("training-wait",{reason});
+    notice=reason;
+  }
+  function sheet() {
+    const stats=h.TryGetPlayerStats?.();
+    if (stats?.level===c.stats?.level && valid(stats?.level) &&
+        stats.totalXp===c.stats.totalXp && Number.isSafeInteger(stats.totalXp) && stats.totalXp>0 &&
+        stats.skills && Object.keys(stats.skills).length>0) return stats;
+  }
+  function confirmed(p) {
+    if (!valid(p.player) || p.player!==h.GetPlayerId?.()) return false;
+    const s=sheet();
+    return s?.skills[p.id]?.training===2 && s.level===p.level && balance(h)===p.credits-p.cost;
+  }
+  function result(p,ok) {
+    const a=m.training?.practice;
+    if (a && p.kind==="cast" && ok && p.debit>0 && p.sent>=a.since)
+      a.newCasts=Math.min(2,(a.newCasts || 0)+1);
+    if (p.kind!=="train") return;
+    const db=m.training ??= {};
+    quote=undefined;
+    if (!ok) {
+      if (!p.unsent) db.awaiting={...p};
+      return;
+    }
+    delete db.awaiting;
+    db.last={at:c.now,paid:m.encounters?.paid || 0};
+    if (p.basis==="conserve") db.practice={id:p.id,since:c.now};
+    m.metrics.trained=(m.metrics.trained || 0)+1;
+  }
+  // A delayed balance, login or dropped reply must never cause another
+  // spend. Reconcile the outstanding debit without blocking self defence.
+  function observe(items) {
+    if (c.now<next || m.pending || !h.TrainSkill || h.has?.("TrainSkill")===false) return;
+    next=c.now+15000;
+    const p=m.training?.awaiting;
+    if (p) {
+      if (confirmed(p)) {
+        result(p,true);
+        emit("confirmed",{...p,late:true,duration:c.now-p.sent});
+      }
+      return;
+    }
+    const last=m.training?.last;
+    if (last && (c.now-last.at<60000 || !(m.encounters?.paid>=last.paid+3))) return;
+    quote=undefined;
+    const plan=read(items);
+    if (!plan) return;
+    notice=undefined;
+    const key=JSON.stringify(plan);
+    if (signature!==key) {
+      signature=key;
+      emit("training-interest",{id:plan.id,basis:plan.basis,credits:plan.credits,
+        cost:plan.cost,saving:plan.cost>plan.credits});
+    }
+    if (plan.cost<=plan.credits && !(m.cooldown[plan.key]>c.now)) {
+      quote={key,at:c.now};
+      next=c.now+45000;
+    }
+  }
+  function read(items) {
+    const player=h.GetPlayerId?.(), s=sheet();
+    if (!valid(player) || !s) return wait("sheet");
+    const credits=balance(h);
+    if (credits==null) return wait("credits");
+    const panel=h.TryGetTrainingOptions?.();
+    if (!panel?.length) return wait("panel");
+    const option=trainingPlan(panel,s,m,c.now,items.filter(i=>i.equipMask).length,owned());
+    if (!option) return wait("evidence");
+    const {id,cost,before,basis}=option;
+    if (c.stats.skills?.[id]?.training!==before) return;
+    return {kind:"train",key:"train:"+id,player,id,cost,credits,before,basis,level:s.level};
+  }
+  function step(items) {
+    if (!quote || m.pending || m.training?.awaiting || c.now-quote.at<1500) return false;
+    const {key,at}=quote;
+    quote=undefined;
+    next=c.now+10000;
+    const p=c.now-at<=45000 && read(items);
+    if (!p || key!==JSON.stringify(p) || m.cooldown[p.key]>c.now) return false;
+    issue(p,()=>{
+      const sent=h.TrainSkill(p.id,p.cost);
+      if (sent===false) m.pending.unsent=true;
+      return sent;
+    });
+    return true;
+  }
+  function needs() {
+    const a=m.training?.practice;
+    if (!a) return;
+    const {paid,mana}=usage(m,c.now);
+    const row=c.stats.skills?.[a.id], pool=c.stats.vitals?.[5]?.max;
+    if (!(row?.training>=2 && valid(pool) && paid>=2 && mana>=paid*pool*.25)) return;
+    // Re-evaluate after each small block of practice. Only later
+    // confirmed mana payments can open another block.
+    if (row.ranks>=(a.until || 0)) {
+      if (!(a.newCasts>=2)) return;
+      a.until=row.ranks+3;
+      a.newCasts=0;
+    }
+    return {["skills:"+a.id]:1+fraction(mana,paid*pool)};
+  }
+  return {observe,step,result,confirmed,needs};
+}

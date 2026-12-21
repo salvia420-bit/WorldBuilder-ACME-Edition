@@ -2180,6 +2180,26 @@ export class RynthWebHost {
   // `area.startAreaId`, …), so with real data `openWizard` saw no heritages
   // and refused to open (2026-10-09, found on the 1070 from the new character
   // screen). Plain objects here; an already-plain value passes through.
+  // Only the live Skills panel's price and effect text. Character
+  // presets and world metadata never cross into the controller.
+  TryGetTrainingOptions() {
+    const raw = this._live("GetCharacterGenCatalog");
+    const rows = raw instanceof Map ? raw.get("skills") : raw?.skills;
+    const guid = this.GetPlayerId();
+    if (!guid || !Array.isArray(rows) || !rows.length || rows.length > 256) return null;
+    const heritage = this.TryGetObjectIntProperty(guid, 188);
+    const options = [];
+    for (const entry of rows) {
+      const row = plainFromMaps(entry);
+      if (!row || row.retired !== false || !(row.trainedCost > 0)) continue;
+      const { skillId: id, trainedCost: cost, description } = row;
+      if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(cost) ||
+          typeof description !== "string" || description.length > 2048) return null;
+      if (heritage > 0 && this.TryGetSkillCostsForHeritage(heritage, id)?.trainedCost !== cost) return null;
+      options.push({ id, cost, description });
+    }
+    return options;
+  }
   TryGetCharacterGenCatalog() {
     return plainFromMaps(this._live("GetCharacterGenCatalog")) ?? null;
   }

@@ -4,6 +4,12 @@ Run `wb-bot status` for the current character's progress and `wb-bot verify` for
 
 The local `capabilities` event records the character's sheet at login and when level, training, credit balance or known spell count changes. Skill rows use client ID, training class, base, current value and ranks, in that order. Missing spellbook support gives an unknown count. A value of zero means the client returned an empty list at that time.
 
+## Learning new skills
+
+The player can spend skill credits during a quiet stop. It reads the current client’s skill descriptions and training prices, checks any available heritage price and considers only untrained entries on its own sheet. The rule uses English effect descriptions, measured spell costs, incoming damage, healing coverage, equipped items, practiced abilities and spells in the character’s book. A new school does not add spells. An unfamiliar description without a relevant known spell provides no reason to buy. Higher costs reduce the score. An expensive first choice can lead to saving.
+
+The player requires matching observations of the character, level, candidate, class, balance and price at least 1.5 seconds apart. A cached balance is for display only. The journal records `training-interest` when the preferred option changes, and `training-wait` for missing observations. A `train` order succeeds only after the live sheet shows both the new training class and the exact debit. If one reply is missing, the player keeps playing and waits for the other before spending again, including after login. It needs a minute and three more paid fights before another purchase. Further XP for resource savings requires more confirmed costly casts. Two new payments can support a trial of three ranks at the usual XP budget.
+
 ## Combat observations
 
 Run `wb-bot encounters` on the updated launcher. From the web app directory use `node --no-warnings rynth/cybernetic/player_outcomes.mjs /path/to/campaign.sqlite` for a standalone report. This read-only tool selects the encounter counters, played time and level from one saved campaign row. It needs no event history. It does not output chat, character names, account settings, locations or object GUIDs. An older campaign may have no observations yet.
@@ -27,6 +33,12 @@ After at least three lost locks of one opponent type in the same combat mode wit
 At an ordinary player checkpoint, the journal also saves one row of confirmed interaction counts and the last confirmation it counted. Status reads add only the newer receipts. Older journals can still be read before their first updated checkpoint. A handover counts toward rewards only if the character sheet showed a gain during the order, including when a checkpoint falls in between.
 
 A reconnect can reuse completed field observations from the current save. It checks the code revision, saved values, clock and journal position. The live event count must also agree with the events received since login. A missing or incompatible record, lost batch or newer field evidence causes a full replay. Starting a new session always drops any unfinished prediction. Explicit evaluation still replays the journal.
+
+### Comparing outdoor hunts
+
+A directly approached target must lead to a matching win and payment before it teaches a duration. The player estimates walking time from its own distances and delays in each combat mode. It combines that with fight duration against each opponent type. It keeps sums with decreasing weights in the existing bounded profiles. Twelve walks, varied distances, an increasing travel time with distance and two samples per opponent type are required.
+
+The comparison applies only to eligible direct hunts 24 to 72 metres away, at the same measured opponent level and within six points of the leading choice. It records when a candidate would improve expected XP per second by at least 15 percent. The original ranking still chooses the target. A `timing` field on the decision reports the number of eligible alternatives, estimated milliseconds and whether the comparison suggested a switch. The prediction is conditional on reaching a paid win. Failures and danger are separate vetoes.
 
 ## Exploring available spells
 
@@ -65,6 +77,12 @@ The player can remember up to 32 outdoor entrances from personal appraisals for 
 An outdoor entrance gets a hunting record only after matching portal contact or use, a teleport and observation of the interior. Only positive combat receipts on that landing’s map block during the same visit count. An unrelated transfer, a different interior, death or a restart cannot carry the hunt forward. The player can keep searching while the interior pays. Two dry minutes, a sustained poor return or a costly retreat can prompt an exit at a free decision. A reachable street exit takes precedence over recovery by recall. Combat, immediate threats, work in progress and the usual recovery cooldown still apply.
 
 A repeat visit requires three or more paid wins, a safe return and a combat XP rate over 110 percent of the stronger of the previous and current outdoor comparisons. A trip aimed at inspecting an entrance counts from departure even when the player paused for an appraisal before crossing. The rate includes the approach, hunt, return and time to regain 90 percent health and 75 percent stamina in safety. A retreat, health below 60 percent or two minutes without recovery prevents qualification. A visit is evidence for up to two played hours in the same life and level range. The player must see the entrance again and recheck access, reserves and threats. A later successful crossing can resolve an earlier refusal. A fresh refusal cancels the opportunity again. Links to these interiors also require a qualifying visit. The latest result shares the existing capped portal record. The journal reports `interior-start` and `interior-result` without names or routes.
+
+### Contact and interior recovery
+
+During the final approach the player also checks the selected portal at each ready host tick. It needs a matching type, location and live object within 2.3 metres, or a matching pending use, followed by an arrival. It defers optional fights during portal walks. When the player and a target occupy different indoor cells, an elective chase beyond five metres starts with room navigation. After losing an indoor target without an exchange, it can skip an optional repeat beyond five metres for 30 seconds from the same vantage point. This delay applies only to the same individual and rooms, and expires after moving six metres. Attacks and existing locks retain priority.
+
+Even without a verified crossing, the player can notice when a stay becomes dangerous or rewards stop after a paid encounter. This observation lasts only for that stay. It cannot identify an entrance or justify a return. When ready to leave an enclosed interior, the player may try a reachable, inspected portal before using a recall. An unknown destination stays unknown until the player crosses.
 
 ## Selecting a world
 
