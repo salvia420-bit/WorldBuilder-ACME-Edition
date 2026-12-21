@@ -77,6 +77,15 @@ export function portalVisits(c) {
       trip.paid++;
       trip.xp+=e.gain;
       trip.last=c.now;
+      // Only places where this character earned a measured reward on
+      // this visit can suggest another look. Keep no names or targets.
+      const {objCellId,x,y,z}=e.pose;
+      if (![x,y,z].every(Number.isFinite)) return;
+      const cells=trip.rooms ??= new Map();
+      const row=cells.get(objCellId) || {paid:0,xp:0};
+      cells.delete(objCellId);
+      if (cells.size>=16) cells.delete(cells.keys().next().value);
+      cells.set(objCellId,{point:{objCellId,x,y,z},paid:row.paid+1,xp:row.xp+e.gain,at:c.now});
     }
   }
   function finish(reason) {
@@ -274,6 +283,33 @@ export function portalVisits(c) {
     if (gap>=120000) return "dry interior";
     if (time>=240000 && gap>=45000 && pace(trip.xp,time)<.65*trip.baseline) return "slow interior";
   }
+  // A short pause after a productive run is an opportunity to check
+  // an earlier room. No extension to the ordinary dry departure clock.
+  function betweenFights() {
+    return !!(trip?.seen && !trip.exit && !trip.risk && trip.low>=.8 && trip.paid>=6 &&
+      c.now-trip.last>=30000 && sameInterior(trip.cell,c.bot.host.snap?.pose));
+  }
+  function paidRoom(pose,clear) {
+    if (!betweenFights() || leave() || !trip.rooms || c.now-trip.last>=90000 ||
+        trip.paid-(trip.checked || 0)<3 || !(trip.baseline>0) ||
+        pace(trip.xp,c.now-trip.start)<=1.15*trip.baseline) return;
+    let best, high=0;
+    for (const [id,r] of trip.rooms) {
+      if (r.paid<3 || id===pose.objCellId || r.at<=(trip.probedAt ?? -1) || c.now-r.at<90000 ||
+          c.now-r.at>600000 || !(m.visits[id]>=trip.entered && c.now-m.visits[id]>=90000) ||
+          m.danger[id]>c.now || !clear(r.point)) continue;
+      const d=distance(pose,r.point);
+      if (!(d>5 && d<=60)) continue;
+      const score=r.xp/(30+d);
+      if (score>high) {high=score;best=r.point;}
+    }
+    return best;
+  }
+  function checkedRoom() {
+    if (!trip) return;
+    trip.checked=trip.paid;
+    trip.probedAt=c.now;
+  }
   // A previous life may have seen both ends of a short round trip.
   // Let a healthy visit sample the rooms before prioritizing a trip
   // straight back. Preserve onward travel and the normal exit decision.
@@ -292,5 +328,6 @@ export function portalVisits(c) {
     return true;
   }
   return {paid,arrived,observe,caution,profitable,repeatable,surveyReady,direction,leave,sight,view,backtrack,
+    betweenFights,paidRoom,checkedRoom,
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }

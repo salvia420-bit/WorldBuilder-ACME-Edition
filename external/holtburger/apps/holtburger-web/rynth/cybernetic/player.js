@@ -1590,6 +1590,8 @@ export function drivePlayer(c) {
     const from=tile(pose);
     const loop=indoor && !escape && !combat.underAttack() && model.loop(from);
     const street=reachable && [...reachable].some(id=>rooms.get(id).exits?.length);
+    const roomSearch=indoor && !street && !redirect && !escape && !rest && !shop && !m.pending &&
+      !combat.locked && !combat.underAttack() && !social.lootTask() && visits.betweenFights();
     const field=!escape && (!indoor || street) && model.exploreField();
     const hazards=live.filter(p=>p.kind==="creature" && (escape || hazardous(p) || groups.includes(p)));
     // An already provisioned search may go around a distant group of
@@ -1603,7 +1605,7 @@ export function drivePlayer(c) {
     const passedSites=[];
     const add=(g,priority)=>{
       const d=distance(pose,g);
-      if (coolingExit && supplyChest(g) && m.places[g.key]?.streak>0 &&
+      if ((coolingExit || roomSearch) && supplyChest(g) && m.places[g.key]?.streak>0 &&
           c.pack().kitUses>=12 && !social.lootTask()) return;
       if (!field && g.accessLead) g={...g,accessLead:false};
       if (field && !g.returnPortal && !g.recheck && !g.untried && !g.repeatVisit && (!committed(g) ||
@@ -1755,6 +1757,14 @@ export function drivePlayer(c) {
       // A measured visit can run dry even as new rooms keep appearing.
       // Prefer a real street exit. Only recover from a quiet, free stop.
       const stranded=reachable && !street && crossingsSeen.stranded();
+      if (roomSearch && reachable && !stranded && !returns.length && !loading && !busyLoot() &&
+          !options.some(g=>g.guid || g.objective || g.interaction || g.contact || g.plan) &&
+          !social.interested(committed) && !c.lastPenalty && m.lossAt==null &&
+          hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6 && clearSpot(pose)) {
+        const room=visits.paidRoom(pose,p=>(open || reachable).has(p.objCellId) && clearSpot(p) &&
+          !blocked("scout:"+tile(p)));
+        if (room) add({...point(room,"scout"),paidRoom:true},64);
+      }
       const leave=!redirect && !escape && !rest && !loading && !m.pending && !combat.locked &&
         !combat.underAttack() && !returns.length && !social.interested(committed) && !social.lootTask() &&
         !options.some(g=>g.objective || g.interaction || g.contact || g.recheck) &&
@@ -1975,6 +1985,7 @@ export function drivePlayer(c) {
     }
     if (g.bearing!=null && !escape) m.bearing=g.bearing;
     c.goal={...g,start:c.now,xp:m.lastXp};
+    if (g.paidRoom) visits.checkedRoom();
     if (g.untried || g.repeatVisit) m.cooldown.untriedPortal=c.now+60000;
     if (g.accessLead) m.cooldown.accessLead=c.now+600000;
     if (!escape) model.selected(c.goal);
@@ -2119,6 +2130,9 @@ export function drivePlayer(c) {
     // pursue it long after entry. Use the observed cell in both cases.
     if (g.gap) return c.finish("unsafe","unsupported floor");
     const scoutingRoom=g.kind==="scout" && isEnvCellId(g.objCellId);
+    if (g.paidRoom && (visits.leave() || !visits.betweenFights() || !clearSpot(pose) || !clearSpot(g) ||
+        combat.locked || combat.underAttack() || hp()<.9 || stam()<.7 ||
+        router.state==="WALK" && !safeViewLeg(pose,router.route?.[router.leg]))) return c.finish("interrupted");
     // The cell can change on the first step, a whole flight above its floor.
     // Let the mover confirm the landing before completing a scout.
     const onStairs=router.state==="WALK" && router.route?.[router.leg]?.stair;
@@ -2359,7 +2373,7 @@ export function drivePlayer(c) {
     const exclude=!escape && optionalWalk(g) ? crossingsSeen.excluded() : undefined;
     const legs=route(passage.view(graph,doors),pose,g,exclude,terrain);
     if (!legs?.length) return c.finish("blocked");
-    if (g.lookForPortal && !legs.every(leg=>safeViewLeg(pose,leg))) return c.finish("unsafe");
+    if ((g.lookForPortal || g.paidRoom) && !legs.every(leg=>safeViewLeg(pose,leg))) return c.finish("unsafe");
     if (entering) {
       const outside={...legs[0],objCellId:legs[0].lb};
       if (!outside.objCellId || isEnvCellId(outside.objCellId) || m.danger[tile(outside)]>c.now ||

@@ -10877,3 +10877,97 @@ test("a long gap between gains cannot bypass access, appraisal, retreat or recal
     c.detach();
   }
 });
+
+function paidRooms(mode="quiet") {
+  const f=interior(), {pose,now,c,memory:m,tick}=f;
+  const first={...pose};
+  function reward(t) {
+    tick(now+t);
+    c.award({pose:{...pose},wcid:84131,creatureLevel:13,gain:mode==="slow"?5:900});
+  }
+  reward(10000);
+  reward(20000);
+  if (mode!=="single pair") reward(30000);
+  Object.assign(pose,{objCellId:first.objCellId+1,x:pose.x+12});
+  reward(60000);
+  reward(80000);
+  reward(100000);
+  if (mode==="single pair") reward(101000);
+  m.progress=now+142000;
+  c.now=m.elapsed=now+145000;
+  return {...f,first};
+}
+
+test("a productive room earns one quiet check during this visit without prolonging a dry stay",()=>{
+  const {c,pose,first,now}=paidRooms(), v=c.voyages;
+  assert.deepEqual(v.paidRoom(pose,()=>true),first);
+  assert.equal(v.paidRoom(pose,()=>false),undefined);
+  v.checkedRoom();
+  assert.equal(v.paidRoom(pose,()=>true),undefined);
+  c.now=now+220000;
+  assert.equal(v.leave(),"dry interior");
+  assert.equal(v.paidRoom(pose,()=>true),undefined);
+});
+
+test("a paid room needs enough combat rewards, a real stay, separation and a better pace than outside",()=>{
+  for (const mode of ["single pair","slow","unseen","danger","recent","early","late","retreat","lost","wrong cell"]) {
+    const {c,pose,memory:m,first,now}=paidRooms(mode), v=c.voyages, id=first.objCellId;
+    if (mode==="unseen") delete m.visits[id];
+    if (mode==="danger") m.danger[id]=c.now+10000;
+    if (mode==="recent") m.visits[id]=c.now-1000;
+    if (mode==="early") c.now=now+125000;
+    if (mode==="late") c.now=now+201000;
+    if (mode==="retreat") v.caution();
+    if (mode==="lost") c.arrived(0x43210133);
+    if (mode==="wrong cell") pose.objCellId=0x43210133;
+    assert.equal(v.paidRoom(pose,()=>true),undefined,mode);
+  }
+});
+
+test("a quiet paid room check uses connected rooms and gives way to supplies or a live threat",async t=>{
+  const old=globalThis.__hbSceneWasm;
+  t.after(()=>{if(old===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
+  for (const mode of ["walk","depleted","new chest","blocked","risk","pressure","expiry"]) {
+    const {pose,first,c,h,now,step,memory:m,rows}=paidRooms();
+    const a=first.objCellId,b=pose.objCellId;
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+      {cellId:a,cellOriginX:first.x,cellOriginY:first.y,cellOriginZ:first.z,takePortalCellIds:()=>[b]},
+      {cellId:b,cellOriginX:pose.x,cellOriginY:pose.y,cellOriginZ:pose.z,takePortalCellIds:()=>mode==="blocked"?[]:[a]}
+    ]};
+    rows[22]={name:"Unfamiliar Chest",wcid:833,flags:21,itemType:512,distance:16};
+    if (mode!=="new chest") m.places["open:833:"+b]={outcome:"unconfirmed",at:now+15000,
+      failures:1,streak:1,success:0,cost:1500};
+    if (mode==="depleted") c.pack=()=>({free:20,kitUses:4});
+    if (mode==="risk") m.danger[a]=c.now+60000;
+    step(now+145500);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(now+146500);
+    if (mode==="depleted" || mode==="new chest") {
+      assert.equal(c.goal?.kind,"open",mode);
+      continue;
+    }
+    const walk=["walk","pressure","expiry"].includes(mode);
+    assert.equal(!!c.goal?.paidRoom,walk,mode);
+    if (!walk) continue;
+    assert.equal(c.goal.kind,"scout");
+    assert.equal(c.goal.objCellId,a);
+    assert.ok(!c.goal.guid);
+    if (mode==="pressure") rows[40]={flags:20,wcid:6003,distance:4,level:44};
+    if (mode==="walk") Object.assign(h.snap.pose,first);
+    step(now+(mode==="expiry"?221000:147500));
+    assert.ok(!c.goal?.paidRoom,mode);
+  }
+});
+
+test("a paid room check does not restart on the same receipts after a fight elsewhere",()=>{
+  const {c,pose,first,now}=paidRooms(), v=c.voyages;
+  v.checkedRoom();
+  for (let i=0;i<3;i++) {
+    c.now=now+150000+i*8000;
+    c.award({pose,wcid:9821,creatureLevel:14,gain:900});
+  }
+  c.now=now+210000;
+  assert.equal(v.paidRoom(pose,()=>true),undefined);
+  assert.notEqual(first.objCellId,pose.objCellId);
+  assert.ok(!v.leave());
+});
