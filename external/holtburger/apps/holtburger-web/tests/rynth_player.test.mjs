@@ -10971,3 +10971,77 @@ test("a paid room check does not restart on the same receipts after a fight else
   assert.notEqual(first.objCellId,pose.objCellId);
   assert.ok(!v.leave());
 });
+
+function quietCare() {
+  const rows={}, inventory=[
+    {guid:41,wcid:3030,itemType:0x8000,equipMask:0x1000000,validLocations:0x1000000},
+    {guid:42,wcid:3090,itemType:32,equipMask:0,stackSize:2},
+    {guid:43,wcid:3091,itemType:32,equipMask:0,stackSize:3}
+  ];
+  const f=scene(rows,inventory), {c,h,calls}=f;
+  const state={mode:1,owner:null};
+  c.stats.vitals[3].current=40;
+  c.stats.vitals[5]={current:30,max:30};
+  Object.assign(h,{
+    TryGetKnownSpells:()=>[7325],
+    TryGetSpellRecord:id=>({id,name:"Invented",isBeneficial:true,metaSpellType:3,baseMana:8,
+      duration:0,isSelfTargeted:true,components:[],school:7}),
+    TryGetObjectAppraisal:guid=>({guid,identifySuccess:true,properties:{ints:guid===41?{}:{89:guid===42?4:2,90:35}}}),
+    GetPlayerId:()=>9,GetCurrentCombatMode:()=>state.mode,ChangeCombatMode:n=>{state.mode=n;},
+    tryClaimCast:key=>!!(state.owner=key),castOwner:()=>state.owner,releaseCast:()=>{state.owner=null;},
+    CastSpellAt:(id,spell)=>!!calls.push(["cast",id,spell]),
+    WieldItem:()=>assert.fail(),UnwieldItem:()=>assert.fail()
+  });
+  const earned={attempts:3,success:3,restored:{vital:3,points:90,samples:3},forms:{0:3},blocked:{}};
+  c.memory.magic.spells[7325]=earned;
+  return {...f,state,rows,earned};
+}
+
+test("direct care can replace a stamina supply on a quiet turn only after observed success",()=>{
+  for (const mode of ["quiet","unseen","threat","hurt","not enough mana","attack","rest","misfit","low","weak"]) {
+    const {c,memory:m,step,rows,calls,combat,earned}=quietCare();
+    if (mode==="unseen") delete m.magic.spells[7325];
+    if (mode==="threat") rows[90]={flags:20,wcid:842,distance:39,level:2};
+    if (mode==="hurt") c.stats.vitals[1].current=70;
+    if (mode==="not enough mana") c.stats.vitals[5].current=4;
+    if (mode==="attack") combat.attacker=90;
+    if (mode==="misfit") earned.restored.vital=1;
+    if (mode==="weak") earned.restored.points=6;
+    if (mode==="low") c.stats.vitals[3].current=24;
+    if (mode==="rest") {
+      c.stats.vitals[3].current=30;
+      c.now=17000; c.observe();
+      c.stats.vitals[3].current=40;
+    }
+    step(20000);
+    if (!["quiet","rest"].includes(mode)) {
+      assert.ok(!m.practice,mode);
+      assert.equal(m.pending.kind,"heal",mode);
+      assert.equal(m.pending.item,mode==="hurt"?43:42,mode);
+      continue;
+    }
+    assert.equal(m.practice?.boost,3,mode);
+    step(20500); step(21000);
+    assert.deepEqual(calls,[["cast",9,7325]],mode);
+    c.practice.event({kind:K.VITAL_MANA,f32:30,u32:25,u32b:30});
+    c.practice.event({kind:K.CHAT_RECEIVED,u32:7,u32b:7,text:"You cast Invented and restore 37 points of your stamina."});
+    c.practice.event({kind:K.VITAL_STAMINA,f32:40,u32:77,u32b:100});
+    c.stats.vitals[3].current=77;
+    step(23000); step(24000);
+    assert.deepEqual(earned.restored,{vital:3,points:127,samples:4});
+    assert.equal(m.practice,undefined);
+    assert.deepEqual(calls,[["cast",9,7325]]);
+  }
+});
+
+test("direct care cancels when the quiet stop is no longer safe",()=>{
+  const {memory:m,step,rows,calls}=quietCare();
+  step(20000);
+  assert.equal(m.practice.boost,3);
+  rows[91]={flags:20,wcid:5312,distance:36,level:5};
+  step(20500);
+  assert.ok(!m.practice || m.practice.returning);
+  assert.deepEqual(calls,[]);
+  step(21500);
+  assert.deepEqual(calls,[["use",42]]);
+});

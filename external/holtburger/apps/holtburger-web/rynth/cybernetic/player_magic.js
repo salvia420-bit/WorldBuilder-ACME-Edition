@@ -230,6 +230,39 @@ export function practiceChoice(book,h,items,known,stats,db,now,missing) {
   return best;
 }
 
+// Boost is the client's immediate vital-change type. The beneficiary,
+// price and kind must be explicit. A transfer, group cast or timed
+// effect cannot qualify. Only an actual receipt tells us which vital.
+function restoration(book,h,stats,db,now) {
+  const v=stats?.vitals, health=v?.[1], stamina=v?.[3], mana=v?.[5];
+  if (![health,stamina,mana].every(p=>p?.max>0 && p.current>0 && p.current<=p.max) ||
+      health.current<.8*health.max || stamina.current<.35*stamina.max || mana.current<.8*mana.max) return;
+  const need=slot=>slot===1 ? health.current<=.9*health.max && stamina.current>=.45*stamina.max :
+    slot===3 && stamina.current<=.6*stamina.max;
+  const want=need(1)?1:need(3)?3:0;
+  if (!want) return;
+  const me=h.GetPlayerId?.();
+  if (!me) return;
+  let best,high=-Infinity;
+  for (const s of book.entries.values()) {
+    if (s.kind!==3 || !s.self || !s.beneficial || s.seconds!==0 ||
+        !Number.isSafeInteger(s.listed) || !(s.listed>0 && mana.current-s.listed>=.2*mana.max)) continue;
+    const r=db.spells[s.id], known=r?.restored;
+    if (r?.next>now || (known ? !need(known.vital) : stamina.current<.45*stamina.max)) continue;
+    if (stamina.current<.45*stamina.max && !(known?.vital===3 &&
+        stamina.current+known.points/known.samples>=.45*stamina.max)) continue;
+    // Below the ordinary supply threshold, only a demonstrated match
+    // can take a turn. Compare effective points per mana, including
+    // failed attempts and capping the possible benefit by the deficit.
+    const vital=known?.vital || want, pool=v[vital];
+    const cost=r?.paidSamples ? r.paidMana/r.paidSamples : s.listed;
+    const score=known ? 1+Math.min(pool.max-pool.current,known.points/known.samples)*
+      (known.samples+1)/((r.attempts+2)*Math.max(1,cost)) : 1/(1+(r?.attempts || 0)+s.listed/mana.max);
+    if (score>high) {best={spell:s,target:{self:true,guid:me},boost:vital};high=score;}
+  }
+  return best;
+}
+
 // Making main-pack room never sells or drops anything. Only an identified
 // ordinary spare goes into a side pack in the player's own inventory.
 function space(items,known,room) {
@@ -314,9 +347,15 @@ export function magicPractice(c,book,issue,request) {
   // owns no gear or combat slot. Discard the candidate and look again
   // from scratch once rested, or let an interruption cancel the pause.
   const missing=new Map();
-  let recovery, restAfter=0;
-  function plan(items,known,rested=true,recalling=false) {
-    if (recovery && !recalling) {
+  let recovery, restAfter=0, refillAfter=inspectAfter;
+  function replenish(items,known) {
+    if (busy() || m.pending || c.now<refillAfter || c.now<db.next) return false;
+    refillAfter=c.now+5000;
+    const care=restoration(book,h,c.stats,db,c.now);
+    return !!care && !!h.TryGetKnownSpells?.()?.includes(care.spell.id) && plan(items,known,true,false,care);
+  }
+  function plan(items,known,rested=true,recalling=false,care) {
+    if (recovery && !recalling && !care) {
       const stamina=c.stats?.vitals?.[3]?.current;
       if (stamina>recovery.high) {recovery.high=stamina; recovery.gain=c.now;}
       const ended=c.now-recovery.last>2000 || c.now-recovery.at>=24000 || c.now-recovery.gain>=10000;
@@ -325,11 +364,11 @@ export function magicPractice(c,book,issue,request) {
       emit("practice-rest",{ms:c.now-recovery.at,before:recovery.before,after:stamina,rested});
       recovery=undefined; inspectAfter=c.now;
     }
-    if (busy() || !recalling && c.now<inspectAfter || c.now<db.next || !book.entries.size || m.pending ||
+    if (busy() || !recalling && !care && c.now<inspectAfter || c.now<db.next || !book.entries.size || m.pending ||
         !h.CastSpellAt || !h.tryClaimCast || !h.ChangeCombatMode || !h.WieldItem || !h.UnwieldItem ||
         h.has?.("CastSpell")===false) return false;
     inspectAfter=c.now+10000;
-    const choice=recalling ? travel.recall() : travel.link() ||
+    const choice=recalling ? travel.recall() : care || travel.link() ||
       practiceChoice(book,h,items,known,c.stats,db,c.now,missing);
     if (!choice) return !recalling && block("no-ready-effect");
     if (choice.renew && !rested) return false;
@@ -360,7 +399,8 @@ export function magicPractice(c,book,issue,request) {
       return true;
     }
     const {spell:s,target}=choice;
-    const timing=choice.renew?{renew:choice.renew}:choice.lost?{lost:true}:{};
+    if (care) recovery=undefined;
+    const timing=care?{boost:care.boost}:choice.renew?{renew:choice.renew}:choice.lost?{lost:true}:{};
     m.practice={at:c.now,id:s.id,target,original,companion,tool:pin(tool),slots,stage:"prepare",...timing,
       ...(choice.travel && {travel:choice.travel})};
     modeCount=0; modeAt=-Infinity; desired=undefined; lastBlock=undefined;
@@ -419,6 +459,10 @@ export function magicPractice(c,book,issue,request) {
     const s=book.entries.get(t.id), tool=find(items,t.tool), old=find(items,t.original);
     if (!s || !tool || !usable(tool,known,c.stats) || t.original && !old) return abort("changed");
     if (t.travel && !travel.valid(t,s)) return abort("travel-changed");
+    if (t.boost) {
+      const current=restoration(book,h,c.stats,db,c.now);
+      if (current?.spell!==s || current.boost!==t.boost) return abort("no-longer-needed");
+    }
     if (tool.equipMask!==HELD) {
       if (!changeMode(PEACE,t)) return;
       if (tool.equipMask || items.some(i=>i.equipMask&HELD)) return abort("occupied");
@@ -443,7 +487,7 @@ export function magicPractice(c,book,issue,request) {
     if (!changeMode(MAGIC,t)) return;
     const mana=c.stats?.vitals?.[5]?.current, target=t.target;
     if (!(mana>=s.listed) || !h.TryGetKnownSpells?.()?.includes(s.id)) return abort("no-longer-needed");
-    if (!t.travel) {
+    if (!t.travel && !t.boost) {
       const current=windowFor(h,s,target,db,c.now,new Map(),missing);
       if (!current || !!current.renew!==!!t.renew || current.renew>t.renew ||
           !!current.lost!==!!t.lost) return abort("no-longer-needed");
@@ -459,6 +503,7 @@ export function magicPractice(c,book,issue,request) {
     issue({kind:"cast",key:"practice:cast",magic:true,id:s.id,target:target.guid,self:!!target.self,
       tool:t.tool.wcid,modifier:known.get(t.tool.guid)?.conversion,
       form:target.type || 0,before:mana,listed:s.listed,seconds:s.seconds,
+      ...(t.boost && {boost:t.boost,pools:{1:c.stats.vitals[1].current,3:c.stats.vitals[3].current}}),
       school:s.school,power:s.power,...(t.travel && {travel:t.travel}),...(t.renew && {renew:t.renew})},
       ()=>h.CastSpellAt(target.guid,s.id));
     if (!m.pending) h.releaseCast?.(OWNER);
@@ -478,11 +523,26 @@ export function magicPractice(c,book,issue,request) {
     if (e.kind===K.VITAL_MANA && Number.isFinite(e.f32) && e.u32<e.f32)
       p.debit=(p.debit || 0)+e.f32-e.u32;
     if (p.travel) return;
+    if (p.boost) {
+      if (p.refused || !(p.sent<=c.now && c.now-p.sent<=12000)) return;
+      const slot=e.kind===K.VITAL_HEALTH?1:e.kind===K.VITAL_STAMINA?3:0;
+      if (slot && e.u32>e.f32 && e.f32>=p.pools[slot] && e.u32<=c.stats.vitals[slot].max) {
+        const rise=p.rise ??= {};
+        rise[slot]=Math.max(rise[slot] || 0,e.u32-e.f32);
+      }
+    }
     if (e.kind===K.CHAT_RECEIVED && [0,7].includes(e.u32b) && typeof e.text==="string" &&
         e.text.length<=512 && !/[\r\n]/.test(e.text)) {
       // A first-person system receipt may identify an enchanted item
       // before the inventory refresh. Compare only this pending cast.
       const title=h.TryGetSpellRecord?.(p.id)?.name;
+      if (p.boost) {
+        if (e.u32!==7 || e.u32b!==7) return;
+        const line=/^You cast (.+) and restore ([1-9]\d{0,6}) points? of your (health|stamina)\.?$/.exec(e.text);
+        if (line && line[1]===title)
+          p.restored ??= {vital:line[3]==="health"?1:3,points:Number(line[2])};
+        return;
+      }
       const recipient=p.self?"yourself":h.TryGetObjectName?.(p.target) ||
         find(h.TryGetPlayerInventory?.() || [],m.practice.target)?.name;
       if (title && recipient) {
@@ -500,6 +560,13 @@ export function magicPractice(c,book,issue,request) {
     if (p.travel) return p.travel===m.practice.travel &&
       (p.travel==="recall"?!!p.destination:p.travel==="link" && !!p.linked);
     const target=m.practice.target;
+    if (p.boost || m.practice.boost) {
+      const v=p.restored, pool=c.stats?.vitals?.[v?.vital];
+      return !!(p.boost===m.practice.boost && p.self && target.self && p.target===target.guid &&
+        target.guid===h.GetPlayerId() && p.debit>0 && p.sent<=c.now && c.now-p.sent<=12000 &&
+        (p.ack || c.now-p.sent>=1500) && v?.points>0 && p.rise?.[v.vital]===v.points &&
+        pool?.current>=p.pools[v.vital]+v.points);
+    }
     if (!target.self && items && !find(items,target)) return false;
     const rows=rowsOf(h,target);
     const present=Array.isArray(rows) && rows.some(row=>row?.spellId===p.id && !row.isCooldown &&
@@ -553,7 +620,12 @@ export function magicPractice(c,book,issue,request) {
         r.paidMana=(r.paidMana || 0)+p.debit;
         r.paidSamples=(r.paidSamples || 0)+1;
       }
-      if (!p.travel) {
+      if (p.boost) {
+        const {vital,points}=p.restored;
+        if (r.restored?.vital!==vital) r.restored={vital,points:0,samples:0};
+        r.restored.points+=points;
+        r.restored.samples++;
+      } else if (!p.travel) {
         const k=key(p,t.target), previous=db.effects[k];
         if (p.self && previous && !previous.uncertain && c.now>=previous.until) {
           const late=Math.min(180000,p.seconds*100,c.now-previous.until);
@@ -586,11 +658,12 @@ export function magicPractice(c,book,issue,request) {
         r.blocked[p.form]=c.now+300000;
       if (uncertain) {
         r.uncertain=(r.uncertain || 0)+1;
-        if (!p.travel && !p.renew) db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000,uncertain:true};
+        if (!p.travel && !p.renew && !p.boost)
+          db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000,uncertain:true};
       }
     }
     cap(db.spells,96); cap(db.tools,16); cap(db.effects,128);
     abort(ok?"confirmed":p.refused?"refused":"unconfirmed");
   }
-  return {plan,step,busy,event,receipt,result,abort,travel,needs:()=>practiceNeeds(db,book,c.stats,c.now)};
+  return {plan,replenish,step,busy,event,receipt,result,abort,travel,needs:()=>practiceNeeds(db,book,c.stats,c.now)};
 }

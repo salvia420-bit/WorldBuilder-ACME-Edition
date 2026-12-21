@@ -2426,14 +2426,21 @@ export function drivePlayer(c) {
     peaceUntil=c.now+1200;
     return true;
   }
-  function quietForItems(range) {
-    return !rest && !shop && !escape && !m.armorTrial && !combat.locked && !combat.underAttack() &&
+  function quietForItems(range,resting=false) {
+    return (!rest || resting) && !shop && !escape && !m.armorTrial && !combat.locked && !combat.underAttack() &&
       !busyLoot() && !c.goal?.challenge && !c.goal?.interaction && !c.goal?.returnPortal && !c.goal?.departure &&
       !c.goal?.untried && !c.goal?.repeatVisit && !c.goal?.issued &&
       !live.some(p=>p.kind==="creature" && p.distance<range);
   }
   function practiceSafe(rested=true) {
     return hp()>=.95 && stam()>=(rested ? .75 : .55) && quietForItems(30);
+  }
+  function safeToReplenish() {
+    const g=c.goal;
+    return hp()>=.8 && stam()>=.35 && quietForItems(48,true) && !loading && !returns.length && clearSpot(h.snap.pose) &&
+      router.state!=="PORTAL" && !m.discovery?.outing && !interested() && !social.lootTask() &&
+      (g ? !g.guid && !g.plan && !g.contact && !g.refuge && !g.objective && !g.lookForPortal &&
+        !g.paidRoom && (g.kind==="scout" || g.kind==="revisit") : router.state!=="WALK");
   }
   function consolidate() {
     if (c.now<stackAfter || !h.MergeStacks || h.has?.("MergeStacks")===false ||
@@ -2472,11 +2479,16 @@ export function drivePlayer(c) {
     }
     if (h.GetBusyState() || h.snap.castBusy) return;
     const mode=h.GetCurrentCombatMode();
-    if (practice.busy()) return practice.step(items,known,practiceSafe());
+    if (practice.busy()) return practice.step(items,known,m.practice.boost?safeToReplenish():practiceSafe());
     if (requestPeace(mode)) return;
     // The host can confirm the change earlier. Keep the quiet period
     // for a delayed update and always respect its live busy flag.
     if (mode!==1 && c.now<peaceUntil) return;
+    if (mode===1 && (hp()<=.9 || stam()<=.6) && safeToReplenish() && practice.replenish(items,known)) {
+      stop();
+      if (c.goal) c.goal.moving=false;
+      return;
+    }
     if (supply()) return;
     if (m.armorTrial && armor.step(items,known,!rest && !shop && !combat.locked && !combat.underAttack() &&
         !busyLoot() && h.GetCurrentCombatMode()===1 && router.state!=="WALK" && hp()>=.9 && stam()>=.7 &&

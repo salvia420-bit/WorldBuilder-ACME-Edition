@@ -1573,3 +1573,157 @@ test("a cast message followed by an old countdown cannot manufacture an early lo
     assert.equal(f.begin(),updated);
   }
 });
+
+function restorativePractice() {
+  const f=workshop();
+  const {stats,spell,c,practice,items,known,advance,settle,m}=f;
+  Object.assign(stats.vitals,{1:{current:100,max:100},3:{current:51,max:100}});
+  Object.assign(spell,{kind:3,seconds:0});
+  c.now=16000;
+  const tryCare=()=>practice.replenish(items,known);
+  const prepare=()=>{
+    assert.ok(tryCare());
+    advance(); assert.equal(m.pending.step,"stow");settle();
+    advance(); assert.equal(m.pending.step,"ready");settle();
+    advance(); assert.equal(f.state.mode,8);
+  };
+  const cast=()=>{
+    prepare();
+    advance(); assert.equal(m.pending.kind,"cast");
+    assert.equal(m.pending.target,33);
+  };
+  const debit=()=>practice.event({kind:K.VITAL_MANA,u32:16,u32b:20,f32:20});
+  const report=(axis="stamina",name="Synthetic ability",points=22,channel=7)=>
+    practice.event({kind:K.CHAT_RECEIVED,u32:channel,u32b:7,
+      text:"You cast "+name+" and restore "+points+" points of your "+axis+"."});
+  const increase=(slot=3,points=22)=>{
+    const v=stats.vitals[slot], old=v.current;
+    v.current+=points;
+    practice.event({kind:slot===1?K.VITAL_HEALTH:K.VITAL_STAMINA,f32:old,u32:v.current,u32b:v.max});
+  };
+  return {...f,tryCare,prepare,cast,debit,report,increase};
+}
+
+test("direct care needs a real shortfall and a live affordable beneficial self boost",()=>{
+  for (const mode of ["transfer","enchantment","group","other","harm","no price","price","reserve","full",
+      "critical","low","timed","forgotten","pending","cooldown","unknown","unseen","no wand"]) {
+    const f=restorativePractice(), {spell,stats,m}=f, pools=stats.vitals;
+    if (mode==="transfer") spell.kind=4;
+    if (mode==="enchantment") spell.kind=1;
+    if (mode==="group") spell.kind=11;
+    if (mode==="other") spell.self=false;
+    if (mode==="harm") spell.beneficial=false;
+    if (mode==="no price") spell.listed=null;
+    if (mode==="price") spell.listed=17;
+    if (mode==="reserve") pools[5].current=10;
+    if (mode==="full") pools[3].current=100;
+    if (mode==="critical") pools[1].current=72;
+    if (mode==="low") pools[3].current=41;
+    if (mode==="timed") spell.seconds=25;
+    if (mode==="forgotten") f.h.TryGetKnownSpells=()=>[];
+    if (mode==="pending") m.pending={kind:"heal"};
+    if (mode==="cooldown") m.magic.next=25000;
+    if (mode==="unknown") delete pools[1].max;
+    if (mode==="unseen") f.book.entries.clear();
+    if (mode==="no wand") f.known.delete(f.wand.guid);
+    assert.equal(f.tryCare(),false,mode);
+    assert.equal(m.practice,undefined,mode);
+    assert.deepEqual(f.actions,[],mode);
+  }
+});
+
+test("direct care learns the measured vital, points and mana from its own cast and restores the original weapon",()=>{
+  for (const axis of ["health","stamina"]) {
+    const f=restorativePractice(), {stats,m,practice,c,spell}=f;
+    if (axis==="health") Object.assign(stats.vitals[1],{current:80,max:100});
+    f.cast();
+    const slot=axis==="health"?1:3, n=slot===1?15:22;
+    assert.equal(m.pending.boost,slot);
+    if (slot===1) f.report(axis,undefined,n);
+    f.debit(); f.increase(slot,n);
+    assert.equal(practice.receipt(m.pending),false);
+    if (slot===3) f.report();
+    c.now+=1600;
+    assert.ok(practice.receipt(m.pending));
+    f.settle(); f.restore();
+    const r=m.magic.spells[spell.id];
+    assert.deepEqual(r.restored,{vital:slot,points:n,samples:1});
+    assert.equal(r.paidMana,4);
+    assert.equal(r.success,1);
+    assert.deepEqual(m.magic.effects,{});
+    assert.equal(f.state.claim,null);
+    c.now+=61000;
+    stats.vitals[1].current=slot===1?100:85;
+    stats.vitals[3].current=slot===1?53:100;
+    assert.ok(!f.tryCare(),"another shortfall is not a reason to repeat");
+    c.now+=6000;
+    stats.vitals[slot].current=slot===1?85:40;
+    assert.ok(f.tryCare());
+    assert.equal(m.practice.boost,slot);
+  }
+});
+
+test("direct care ignores generic acknowledgements, passive recovery and unmatched spell receipts",()=>{
+  for (const mode of ["silent","no debit","no rise","stale sheet","wrong gain","other","transfer","channel",
+      "negative","refused","lost claim","late","changed player","wrong line","different pool","foreign effect"]) {
+    const f=restorativePractice(), {m,practice,state,c,stats}=f;
+    f.cast();
+    const p=m.pending;
+    if (mode==="lost claim") state.claim="outside";
+    if (mode==="changed player") f.h.GetPlayerId=()=>44;
+    if (mode==="late") c.now+=13000;
+    if (mode!=="no debit") f.debit();
+    if (mode!=="no rise") f.increase(3,mode==="wrong gain"?5:22);
+    else stats.vitals[3].current+=22;
+    if (mode==="stale sheet") stats.vitals[3].current=51;
+    practice.event({kind:K.USE_DONE});
+    if (mode==="foreign effect") f.effects.push({spellId:p.id,casterGuid:33,isBeneficial:true});
+    if (mode==="wrong line" || mode==="transfer") practice.event({kind:K.CHAT_RECEIVED,u32:7,u32b:7,
+      text:mode==="wrong line"?"You cast Synthetic ability on yourself.":
+        "You cast Synthetic ability on yourself and lose 20 points of health and also gain 22 points of stamina"});
+    else if (!["silent","foreign effect"].includes(mode))
+      f.report(mode==="different pool"?"health":"stamina",mode==="other"?"Not yours":undefined,
+        mode==="negative"?-22:22,mode==="channel"?3:7);
+    if (mode==="refused") practice.event({kind:K.USE_FAILED,u32:0x402});
+    c.now+=2000;
+    assert.ok(!practice.receipt(p),mode);
+    f.settle(false); f.restore();
+    assert.equal(m.magic.spells[p.id].restored,undefined);
+    assert.equal(m.magic.spells[p.id].success,0);
+    assert.deepEqual(m.magic.effects,{});
+    assert.ok(m.magic.spells[p.id].next>c.now);
+  }
+});
+
+test("direct care rechecks the spell, resources and safety before committing the cast",()=>{
+  for (const mode of ["healthy","forgotten","pressure","mana","changed","gear"]) {
+    const f=restorativePractice();
+    f.prepare();
+    if (mode==="healthy") f.stats.vitals[3].current=90;
+    if (mode==="forgotten") f.h.TryGetKnownSpells=()=>[];
+    if (mode==="mana") f.stats.vitals[5].current=5;
+    if (mode==="changed") f.spell.beneficial=false;
+    if (mode==="gear") f.known.delete(f.wand.guid);
+    f.advance(mode!=="pressure");
+    assert.equal(f.m.practice.returning,true,mode);
+    f.restore();
+    assert.ok(!f.actions.some(([k])=>k==="cast"),mode);
+  }
+});
+
+test("direct care prefers a reliable useful gain per observed mana after conservation",()=>{
+  const f=restorativePractice(), a=f.spell, b={...a,id:93026,listed:12};
+  f.book.entries.set(b.id,b);
+  const record=(price,points,uses=5)=>({forms:{},blocked:{},attempts:5,success:uses,paidSamples:uses,
+    paidMana:price*uses,restored:{vital:3,points:points*uses,samples:uses}});
+  f.m.magic.spells[a.id]=record(7,28);
+  f.m.magic.spells[b.id]=record(3,20);
+  assert.ok(f.tryCare());
+  assert.equal(f.m.practice.id,b.id);
+  const g=restorativePractice();
+  g.book.entries.set(b.id,b);
+  g.m.magic.spells[a.id]=record(7,28);
+  g.m.magic.spells[b.id]=record(3,20,1);
+  assert.ok(g.tryCare());
+  assert.equal(g.m.practice.id,a.id);
+});
