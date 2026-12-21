@@ -2,6 +2,7 @@
 // identifies a build, a character, a particular skill or a price.
 const valid=n=>Number.isSafeInteger(n) && n>0 && n<=0xffffffff;
 const fraction=(x,scale)=>Math.min(1,Math.max(0,x/scale)) || 0;
+const deliveries=["melee","missile","magic"];
 
 function effect(description) {
   const text=description.toLowerCase();
@@ -14,7 +15,29 @@ function effect(description) {
   }
   if (/\bheal\b/.test(text) && /\b(injuries|wounds?|health)\b/.test(text)) return "care";
   if (/\b(evade|avoid|resist)\b/.test(text))
-    return ["melee","missile","magic"].find(x=>text.includes(x));
+    return deliveries.find(x=>text.includes(x));
+}
+
+// Infer one trained defence per delivery from the live panel. Ambiguous
+// descriptions and duplicate rows do not identify a skill to practise.
+function defences(panel,skills) {
+  const found={}, seen=new Set();
+  if (!Array.isArray(panel) || panel.length>256) return {};
+  for (const row of panel) {
+    const {id,description,disputed}=row || {};
+    if (!valid(id) || seen.has(id) || typeof description!=="string" || description.length>2048) return {};
+    seen.add(id);
+    if (disputed || !(skills?.[id]?.training>=2)) continue;
+    const text=description.toLowerCase();
+    if (!/\b(evade|avoid|resist)\b/.test(text)) continue;
+    const modes=deliveries.filter(k=>k==="magic" ? /\b(magic|magical|spells?)\b/.test(text) :
+      k==="missile" ? /\bmissiles?\b/.test(text) : /\bmelee\b/.test(text));
+    if (modes.length!==1) continue;
+    const mode=modes[0], classified=effect(text);
+    if (classified && classified!==mode) continue;
+    found[mode]=found[mode]==null?id:0;
+  }
+  return found;
 }
 
 function usage(m,now) {
@@ -195,7 +218,7 @@ export function skillTraining(c,issue,owned) {
     });
     return true;
   }
-  function needs() {
+  function conservation() {
     const a=m.training?.practice;
     if (!a?.costs?.length) return;
     const row=c.stats.skills?.[a.id], pool=c.stats.vitals?.[5]?.max;
@@ -215,6 +238,47 @@ export function skillTraining(c,issue,owned) {
       a.reviewed=last;
     }
     return {["skills:"+a.id]:1+fraction(mana,paid*pool)};
+  }
+  let defencesAt, available;
+  function needs() {
+    let demand=conservation();
+    const db=m.encounters, now=c.now;
+    for (const mode of deliveries) {
+      const r=db?.exposure?.[mode], total=db?.streams?.["in."+mode];
+      const observed=r?.hits>=3 && r.loss>=500 && r.loss>=50*r.attempts &&
+        r.lastHit<=now && now-r.lastHit<600000 && r.at<=now && now-r.start<1800000 &&
+        (total?.evade>0 || total?.resist>0);
+      let trial=m.training?.defence?.[mode];
+      if (trial && (!(trial.at<=now && now-trial.at<1800000) ||
+          c.stats.skills?.[trial.id]?.ranks>=trial.until)) {
+        delete m.training.defence[mode];
+        trial=undefined;
+      }
+      if (!trial && !observed) continue;
+      // Fetch the panel only when there is a reason to practise. The
+      // character's XP balance and rank price are checked by advance.
+      if (!available || now<defencesAt || now-defencesAt>=60000) {
+        available=defences(h.TryGetTrainingOptions?.(),c.stats.skills);
+        defencesAt=now;
+      }
+      const id=available[mode], skill=c.stats.skills?.[id];
+      if (!id || !(skill?.training>=2 && Number.isSafeInteger(skill.ranks) &&
+          skill.ranks>=0 && Number.isSafeInteger(skill.nextCost) && skill.nextCost>0)) continue;
+      if (!trial || trial.id!==id) {
+        if (!observed) continue;
+        const pressure=fraction(r.loss,200*r.attempts);
+        const ranks=Math.ceil(6*pressure);
+        const rows=(m.training ??= {}).defence ??= {};
+        trial=rows[mode]={id,at:now,from:skill.ranks,until:skill.ranks+ranks,weight:1+pressure};
+        // Consume the short window once, even across a save and reload.
+        // Lifetime accounting and untrained skill choices are separate.
+        delete db.exposure[mode];
+        emit("defence-practice",{id,mode,attempts:r.attempts,hits:r.hits,loss:r.loss,ranks});
+      }
+      if (skill.ranks>=trial.from && skill.ranks<trial.until)
+        (demand ??= {})["skills:"+id]=trial.weight;
+    }
+    return demand;
   }
   return {observe,step,result,confirmed,needs};
 }

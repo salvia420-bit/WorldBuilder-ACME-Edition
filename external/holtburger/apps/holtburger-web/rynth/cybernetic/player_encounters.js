@@ -193,10 +193,27 @@ export function roomToExplore(db,now,level) {
 // One update per ordinary client event, without a DB insert, journal scan
 // or per-event registration of new keys. The channel/outcome vocabulary
 // comes exclusively from combatSignal.
-export function countResult(db,a,hp,max) {
+export function countResult(db,a,hp,max,now) {
   const key=a.dir+"."+a.mode;
   const t=db.streams[key] ??= {};
   t[a.outcome]=(t[a.outcome] || 0)+1;
+  // Keep ambiguous physical damage in the lifetime totals only. A
+  // defence trial needs a known delivery and a measured health cost.
+  if (a.dir==="in" && (a.mode==="melee" || a.mode==="missile" || a.mode==="magic") &&
+      Number.isSafeInteger(now) && now>=0 &&
+      (a.outcome==="hit" || a.outcome==="miss" || a.outcome==="resist" || a.outcome==="evade")) {
+    const rows=db.exposure ??= {};
+    let r=rows[a.mode];
+    if (!r || now<r.at || now-r.start>=1800000 || r.attempts>=32)
+      r=rows[a.mode]={start:now,attempts:0,hits:0,loss:0};
+    r.at=now;
+    r.attempts++;
+    if (a.outcome==="hit" && a.damage>0 && max>0) {
+      r.hits++;
+      r.loss+=Math.min(1000,thousandths(a.damage,max));
+      r.lastHit=now;
+    }
+  }
   if (a.outcome!=="hit") return;
   t.damage=(t.damage || 0)+a.damage;
   t.peak=Math.max(t.peak || 0,a.damage);
@@ -308,7 +325,7 @@ export function encounters(c) {
       if (debit?.at===c.now && debit.damage===a.damage) prior=debit.prior;
       debit=undefined;
     }
-    countResult(db,a,prior,max);
+    countResult(db,a,prior,max,c.now);
     if (a.label && !matched) db.unmatched++;
     if (!fight) return;
     const v=fight.v;

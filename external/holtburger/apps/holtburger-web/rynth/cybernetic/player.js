@@ -97,9 +97,10 @@ export function drivePlayer(c) {
   let groups=[],hard=[],companyRisk=[];
   const outward=()=>m.discovery?.outing && !m.discovery.outing.back;
   const cutsGroup=(pose,p)=>crossings(pose,p,groups,outward()?24:14)>0;
-  const freeApproach=g=>companyRisk.length && !escape && !rest && !m.pending && !combat.locked &&
+  const isFreeWalk=g=>!escape && !rest && !m.pending && !combat.locked &&
     !combat.underAttack() && !g.refuge && !g.objective && !g.returnPortal && !g.contact && !g.interaction &&
     !g.plan && !g.recheck && !g.lookForPortal && (g.kind==="scout" || g.kind==="revisit");
+  const freeApproach=g=>companyRisk.length && isFreeWalk(g);
   // The nearest member can be inside the crowd radius while the rest
   // are just beyond it. A short pursuit still closes on the whole group.
   const throughGroup=p=>p.distance>=5 && !isEnvCellId(h.snap.pose.objCellId) &&
@@ -189,7 +190,10 @@ export function drivePlayer(c) {
     if (outcome!=="success") m.cooldown[g.key]=Math.max(m.cooldown[g.key] || 0,c.now+(interrupted?8000:60000));
     if (g.kind==="shop") m.cooldown.market=c.now+180000;
     if (g.kind==="scout" && outcome!=="success") delete m.bearing;
+    const afterHop=g.hop && h.snap.pose?.objCellId && !isEnvCellId(h.snap.pose.objCellId) ?
+      distance(g.hop,h.snap.pose) : undefined;
     emit("outcome",{kind:g.kind,key:g.key,outcome,duration,...(reason && {reason}),
+      ...(afterHop<=150 && {afterHop:Math.round(afterHop*10)/10}),
       ...(g.errorCode && {errorCode:g.errorCode})});
     c.goal=undefined;
   };
@@ -807,6 +811,7 @@ export function drivePlayer(c) {
   const classifier=loot?.classify;
   const searchPolicy=loot?.allowSearch, onSearchComplete=loot?.onSearchComplete;
   const onSearchTiming=loot?.onSearchTiming, stopSearchWalk=loot?.stopSearchWalk;
+  const stopSearchOpen=loot?.stopSearchOpen;
   let reserveOnly=false, expectedUntil=0, peaceUntil=0;
   if (loot) {
     loot.optFn=k=>k==="CorpseApproachRangeMin"?1.5:false;
@@ -878,10 +883,22 @@ export function drivePlayer(c) {
       emit("search-stall",{ms,meanMs:Math.round(done.walkMs/done.visits)});
       return true;
     };
+    loot.stopSearchOpen=ms=>{
+      if (stopSearchOpen?.call(loot,ms)===true) return true;
+      const {complete:done,openFailed:failed}=m.encounters?.searchTimes || {};
+      // Keep a full trial every fourth failure, even if no completed
+      // search has taken as long as this wait for the container alone.
+      if (!(Number.isSafeInteger(ms) && ms>=12000 && done?.visits>=48 &&
+          done.longestMs>0 && ms>done.longestMs && failed?.openTimeouts>=12 &&
+          failed.visits%4<3) || !ready() || c.now<expectedUntil || social.lootTask() ||
+          !(hp()>=.8 && stam()>=.55 && c.pack().kitUses>=12)) return false;
+      emit("search-retry-skipped",{ms,longestMs:done.longestMs});
+      return true;
+    };
     loot.onSearchTiming=(visit,startedAt)=>{
       study.searchTiming(visit);
       const silent=visit.outcome==="openFailed" && Number.isSafeInteger(visit.openTimeouts) &&
-        visit.openTimeouts>=3 && visit.uses===visit.openTimeouts;
+        visit.openTimeouts>=2 && visit.uses===visit.openTimeouts;
       const walk=visit.outcome==="walkTimeout" && visit.uses===0 && visit.openMs===0;
       const spent=walk?visit.walkMs:visit.openMs;
       if ((silent || walk) && visit.taken===false && Number.isSafeInteger(spent) && spent>=12000) {
@@ -1773,25 +1790,34 @@ export function drivePlayer(c) {
     }});
   }
   // The router still owns movement. A low jump may release a collision
-  // at the feet, but never resets the stall clock or extends the flight.
-  function flightHop(pose,leg) {
-    if (!escape || escape.triedHop || !leg?.escapeStep || blocked("flightHop") ||
-        escape.until-c.now<1500 || !combat.underAttack() || combat.locked || m.pending ||
+  // at the feet, but never resets the stall clock or extends the walk.
+  function walkHop(pose,leg,g) {
+    const quiet=!escape, owner=escape || g, key=quiet?"walkHop":"flightHop";
+    if (quiet && !g.stationary) return;
+    if (owner.triedHop || !leg?.lb || blocked(key) || combat.locked || m.pending ||
         h.snap.castBusy || h.GetBusyState() || !(stam()>=.4 && c.stats.vitals[3]?.current>=30) ||
         !h.Jump || h.s?.canJumpNow?.()!==true) return;
+    if (quiet) {
+      if (c.now-g.stationary.at<5500 || !isFreeWalk(g) ||
+          g.guid || g.outing || g.streetStep || g.departure || g.hazard || g.crowded ||
+          g.enter || m.discovery.outing || m.lossAt!=null || !ready() || !clearSpot(pose) ||
+          returns.length || social.seeking() || social.lootTask() || social.interested(committed) ||
+          hp()<.9 || stam()<.75 || !g.moving || isEnvCellId(g.objCellId)) return;
+    } else if (!leg.escapeStep || escape.until-c.now<1500 || !combat.underAttack()) return;
     const p=h.TryGetPlayerPoseLive?.(),load=h.TryGetBurden?.();
     if (p?.isOnGround!==true || !(p.landblockId && p.landblockId>>>16===pose.objCellId>>>16) ||
         !(Math.hypot(p.x-pose.x,p.y-pose.y,p.z-pose.z)<.25) ||
         !(Number.isFinite(load) && load>=0 && load<150)) return;
-    escape.triedHop=true;
-    if (!clearHop(h.s,{...p,objCellId:pose.objCellId},leg,live)) {
-      emit("escape-hop",{clear:false});
+    owner.triedHop=true;
+    const event=quiet?"walk-hop":"escape-hop";
+    if (!clearHop(h.s,{...p,objCellId:pose.objCellId},leg,live,quiet)) {
+      emit(event,{clear:false});
       return;
     }
-    m.cooldown.flightHop=c.now+120000;
+    m.cooldown[key]=c.now+120000;
     const sent=h.Jump(.01)===true;
-    if (sent) escape.hop=coord(pose);
-    emit("escape-hop",{clear:true,sent});
+    if (sent) owner.hop=coord(pose);
+    emit(event,{clear:true,sent});
   }
   function walk(pose) {
     if (c.goal && expired(c.goal,pose)) c.finish("timeout");
@@ -1944,8 +1970,14 @@ export function drivePlayer(c) {
       // walking timeout. Respond to lost motion while the threat is live.
       const walkedMs=c.now-anchor.at-healingDelay(m.pending);
       const early=walkedMs<=4100;
+      if (g.stationary) {
+        const p=g.stationary, gap=c.now-p.last;
+        if (gap<0 || gap>1500 || !isFreeWalk(g) || pose.objCellId!==p.objCellId ||
+            !(distance(p,pose)<.4 && Math.abs(pose.z-p.z)<.25)) delete g.stationary;
+        else p.last=c.now;
+      }
       if (early && walkedMs>=1500 && g.detours===2 && distance(anchor,pose)<.5)
-        flightHop(pose,remaining[0]);
+        walkHop(pose,remaining[0],g);
       const urgent=early && !anchor.tested && escape && !isEnvCellId(pose.objCellId) &&
         combat.underAttack() && !(g.detours>=2) && live.some(p=>p.kind==="creature" && p.distance<=12);
       if (remaining.length && (!early || urgent && walkedMs>=1500)) {
@@ -1978,14 +2010,31 @@ export function drivePlayer(c) {
         }
         const failed=remaining[0];
         if (failed.escapeStep && remaining.length>1) remaining=remaining.slice(1);
+        // An inserted detour is not a destination. If the entire
+        // temporary prefix still matches, retry its original leg once
+        // from the same feet. Keep every subsequent leg intact.
+        const prior=g.stationary;
+        const retire=attempt===1 && prior?.via?.length && prior.next===remaining[prior.via.length] &&
+          prior.via.every((p,i)=>p===remaining[i]) ? prior.via.length : 0;
+        if (retire) remaining=remaining.slice(retire);
         const leg=remaining[0];
         const outdoor=!isEnvCellId(pose.objCellId) && !isEnvCellId(leg.lb);
+        if (outdoor && !attempt && isFreeWalk(g) && distance(anchor,pose)<.4)
+          g.stationary={...coord(pose),at:c.now,last:c.now};
         const turn=outdoor && flightTurn(g,pose,leg,failed);
         // A missing or inconclusive early probe cannot replace the
         // route. Wait for the normal timeout before ordinary recovery.
         if (early && !turn) {anchor.tested=true; return;}
-        const via=outdoor ? turn || approach(h.s,pose,leg,{stalled:true}) :
+        const via=outdoor ? turn || approach(h.s,pose,leg,{stalled:true,failedStep:retire?failed:undefined}) :
           align || aroundObstacle(pose,g,leg,remaining.length===1);
+        if (retire) {
+          emit("field-replan",{retired:retire,steps:via?.length || 0});
+          if (!via?.length) return c.finish("blocked","no alternate step");
+        } else if (g.stationary && !attempt && via?.length && !g.guid && !g.streetStep &&
+            !g.enter && !g.departure && !isEnvCellId(g.objCellId)) {
+          g.stationary.via=via;
+          g.stationary.next=leg;
+        }
         if (!outdoor && via===null) return c.finish("unsafe","unsupported floor");
         // Do not substitute an untested sidestep for a failed local
         // collision search. Keep the ordinary leg and measure progress.
@@ -2189,7 +2238,7 @@ export function drivePlayer(c) {
   c.detach=()=>{
     stop();
     delete combat.allowTarget;
-    if (loot) Object.assign(loot,{classify:classifier,allowSearch:searchPolicy,stopSearchWalk,onSearchComplete,onSearchTiming});
+    if (loot) Object.assign(loot,{classify:classifier,allowSearch:searchPolicy,stopSearchWalk,stopSearchOpen,onSearchComplete,onSearchTiming});
     combat.preferredTargetFn=oldPreference;
     kernel.aux.slots.splice(kernel.aux.slots.indexOf(slot),1);
   };

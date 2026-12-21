@@ -74,6 +74,11 @@ test("health costs use pre-hit health in both packet orders and attribute only u
     assert.equal(db.streams["in.missile"].pressure,500);
     assert.equal(db.streams["in.missile"].ofMax,250);
     assert.equal(db.streams["in.physical"].hit,1);
+    assert.deepEqual(Object.keys(db.exposure).sort(),["magic","missile"]);
+    assert.equal(db.exposure.missile.attempts,2);
+    assert.equal(db.exposure.missile.loss,250);
+    assert.equal(db.exposure.magic.attempts,2);
+    assert.equal(db.exposure.magic.loss,63);
     assert.equal(db.streams["out.melee"].damage,50);
     assert.equal(db.unmatched,2);
     assert.equal(db.pools[1].spent,20);

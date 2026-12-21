@@ -25,13 +25,15 @@ export function escapeTurn(s,pose,leg,live,misses=[]) {
 // A previously clear turn can close while the player is trying to walk.
 // Recheck the actual facing and headroom on the same turn immediately
 // before a minimum-height jump. This cannot select a new route.
-export function clearHop(s,pose,leg,live) {
-  if (!leg?.escapeStep || !Number.isFinite(pose?.heading) ||
+export function clearHop(s,pose,leg,live,quiet=false) {
+  if (!leg?.lb || !Number.isFinite(pose?.heading) ||
+      (quiet ? leg.escapeStep || leg.portal || leg.door ||
+        live.some(p=>p.kind==="creature" && !(distance(pose,p)>24)) : !leg.escapeStep) ||
       live.some(p=>["portal","door","shop"].includes(p.kind) && distance(pose,p)<12)) return false;
-  return flightProbe(s,pose,leg,live,[],true)===true;
+  return flightProbe(s,pose,leg,live,[],true,quiet)===true;
 }
 
-function flightProbe(s,pose,leg,live,misses,hop) {
+function flightProbe(s,pose,leg,live,misses,hop,quiet=false) {
   if (!pose?.objCellId || !leg?.lb || isEnvCellId(pose.objCellId) || isEnvCellId(leg.lb) ||
       !s?.terrainHeightAt || escapeLayers.some(k=>typeof s[k]!=="function")) return;
   const x=worldX(pose.objCellId,pose.x), y=worldY(pose.objCellId,pose.y);
@@ -40,24 +42,9 @@ function flightProbe(s,pose,leg,live,misses,hop) {
   if (!(Math.hypot(dx,dy)>=(hop?reach-.5:reach))) return;
   const close=live.filter(p=>p.kind==="creature" && p.distance<=12 && !isEnvCellId(p.objCellId))
     .slice(0,12).map(p=>[worldX(p.objCellId,p.x)-x,worldY(p.objCellId,p.y)-y]);
-  if (!close.length) return;
-  let queries=0;
+  if (quiet ? !hop || close.length || Math.hypot(dx,dy)>12 : !close.length) return;
+  const collision=localCollision(s), wall=collision.wall;
   const from={x,y,z:pose.z};
-  function wall(i,a,b,height,lb,back=false) {
-    const args=[a.x,a.y,a.z+height,b.x,b.y,b.z+height,.48];
-    queries++;
-    const hit=i<2?s[escapeLayers[i]](...args,lb):i===2?s.sweepSphereAgainstEntities(...args,18):
-      s.sweepSphereAgainstObjects(...args,0,true);
-    if (!hit) return false;
-    try {
-      // A body already touching the character may allow departure.
-      // Check the reverse line too so contact cannot hide another body.
-      if (back) return !(hit.t>=.995 && hit.t<=1);
-      if (hit.t===0 && hit.normalX*(b.x-a.x)+hit.normalY*(b.y-a.y)>.05)
-        return wall(i,b,a,height,lb,true);
-      return true;
-    } finally {hit.free?.();}
-  }
   function test(a) {
     const ux=Math.cos(a),uy=Math.sin(a),u=x+reach*ux,v=y+reach*uy;
     if (Math.min(u,v)<0 || Math.max(u,v)>=255*192 || crossesSea(s,x,y,u,v)) return;
@@ -85,7 +72,9 @@ function flightProbe(s,pose,leg,live,misses,hop) {
     if (hop) {
       // LocalPlayerPose yaw is counterclockwise from north.
       const facing=pose.heading+Math.PI/2;
-      return Math.cos(facing-heading)>.98 && !!test(facing)?.step;
+      const aligned=Math.cos(facing-heading);
+      return aligned>.98 && !!test(facing)?.step &&
+        (!quiet || aligned>.9999 || !!test(heading)?.step);
     }
     const reason=misses.length?"stalled":test(heading)?.reason;
     if (!reason) return;
@@ -96,11 +85,31 @@ function flightProbe(s,pose,leg,live,misses,hop) {
       const path=test(angle);
       if (path?.step && (!best || path.score>best.score)) best=path;
     }
-    return {reason,queries,step:best?.step};
+    return {reason,queries:collision.queries,step:best?.step};
   } catch {
     // Older clients and unloaded terrain leave the ordinary route alone.
     return;
   }
+}
+
+function localCollision(s) {
+  let queries=0;
+  function wall(i,a,b,height,lb,back=false) {
+    const args=[a.x,a.y,a.z+height,b.x,b.y,b.z+height,.48];
+    queries++;
+    const hit=i<2?s[escapeLayers[i]](...args,lb):i===2?s.sweepSphereAgainstEntities(...args,18):
+      s.sweepSphereAgainstObjects(...args,0,true);
+    if (!hit) return false;
+    try {
+      // A body already touching the character may allow departure.
+      // Check the reverse line too so contact cannot hide another body.
+      if (back) return !(hit.t>=.995 && hit.t<=1);
+      if (hit.t===0 && hit.normalX*(b.x-a.x)+hit.normalY*(b.y-a.y)>.05)
+        return wall(i,b,a,height,lb,true);
+      return true;
+    } finally {hit.free?.();}
+  }
+  return {wall,get queries(){return queries;}};
 }
 
 // A fight can pin a merchant walk well short of the shop while the
@@ -230,22 +239,42 @@ export function fixtureBypass(session,pose,legs,atlas,live,preview=spatialPrevie
 // A single sidestep can only solve a one-corner problem. Search a small
 // grid for a path with a clear final segment to a known shop entrance.
 // Bound the number of probes even in a completely enclosed courtyard.
-export function approach(session, pose, target, { preview = spatialPreview, stalled = false } = {}) {
+export function approach(session, pose, target, { preview = spatialPreview, stalled = false, failedStep } = {}) {
   if (!session?.getRenderSet || isEnvCellId(pose.objCellId) || isEnvCellId(target.lb)) return null;
   const x = worldX(pose.objCellId, pose.x), y = worldY(pose.objCellId, pose.y);
   const tx = worldX(target.lb, target.x), ty = worldY(target.lb, target.y);
   const range = Math.hypot(tx - x, ty - y);
   if (range > 120 || range < 4) return null;
+  const misses = stalled ? [[x + 3 * (tx - x) / range, y + 3 * (ty - y) / range]] : [];
+  let collision;
+  if (failedStep) {
+    if (!stalled || !failedStep.lb || isEnvCellId(failedStep.lb) ||
+        escapeLayers.some(k=>typeof session[k]!=="function")) return null;
+    const dx=worldX(failedStep.lb,failedStep.x)-x, dy=worldY(failedStep.lb,failedStep.y)-y;
+    const d=Math.hypot(dx,dy);
+    if (!(d>=4 && d<=12)) return null;
+    misses.push([x+3*dx/d,y+3*dy/d]);
+    collision=localCollision(session);
+  }
   const clear = (from, to) => {
     const ax = worldX(from.lb ?? from.objCellId, from.x), ay = worldY(from.lb ?? from.objCellId, from.y);
     if (crossesSea(session,ax,ay,worldX(to.lb,to.x),worldY(to.lb,to.y))) return false;
     // A miss outside resident geometry isn't proof. Once a walk has
     // actually stalled, avoid the next three metres of that failed line.
-    if (stalled) {
+    for (const [mx,my] of misses) {
       const dx = worldX(to.lb, to.x) - ax, dy = worldY(to.lb, to.y) - ay;
-      const rx = x + 3 * (tx - x) / range - ax, ry = y + 3 * (ty - y) / range - ay;
+      const rx = mx - ax, ry = my - ay;
       const t = Math.max(0, Math.min(1, (rx * dx + ry * dy) / (dx * dx + dy * dy || 1)));
       if (Math.hypot(rx - t * dx, ry - t * dy) < 2.9) return false;
+    }
+    // Extra sweeps are limited to the eight neighbours of the actual
+    // feet on the second stall. A distant actor can move before arrival.
+    if (collision && from===pose) {
+      const start={x,y,z:pose.z}, end={x:worldX(to.lb,to.x),y:worldY(to.lb,to.y),z:to.z};
+      try {
+        for (let i=0;i<4;i++) if (collision.wall(i,start,end,.8,to.lb) ||
+            collision.wall(i,start,end,1.35,to.lb)) return false;
+      } catch { return false; }
     }
     return !sweep(session, preview, from, to).blocked;
   };

@@ -268,6 +268,7 @@ export class RynthLootLoop {
     // can decline a visit, never grant ownership or cancel a transaction.
     this.allowSearch = null;
     this.stopSearchWalk = null;
+    this.stopSearchOpen = null;
     this.onSearchComplete = null;
     // Optional accounting for ordinary personal kills. Never a verdict
     // about the contents, even if an interrupted visit received an item.
@@ -1367,7 +1368,17 @@ export class RynthLootLoop {
         }
         if (refused || busy || age > OPEN_TIMEOUT_MS) {
           if (timing && !refused && !busy) timing.openTimeouts++;
-          if (this._openTries >= MAX_OPEN_TRIES) {
+          // Only the last retry of an unanswered ordinary search can be
+          // optional. Check live ownership and protections again after
+          // interruptions. A busy response or refusal still gets a retry.
+          const entry = timing && this._book.get(this.corpse);
+          const skipRetry = timing && this._openTries === MAX_OPEN_TRIES - 1 &&
+            timing.observer === this.onSearchTiming && timing.uses === this._openTries &&
+            timing.openTimeouts === timing.uses && entry?.kind === "own" &&
+            !entry.rareHint && !entry.desc?.rare && !this._ownCorpse &&
+            !this.pendingItem && !this._trophyVisit && !this.reservePickup &&
+            this.stopSearchOpen?.(timing.openMs) === true;
+          if (this._openTries >= MAX_OPEN_TRIES || skipRetry) {
             this._finishCorpse(now, `open failed ${this._openTries}x — corpse parked`, true, "openFailed");
             return;
           }

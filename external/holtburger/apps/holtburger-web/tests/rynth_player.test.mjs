@@ -14,6 +14,7 @@ import { playerProfile } from "../rynth/cybernetic/profile.mjs";
 import { advance, engage, hostile, balance, trade, receipt, inspectItem, packInspector, upgrade } from "../rynth/cybernetic/player_policy.js";
 import { drivePlayer } from "../rynth/cybernetic/player.js";
 import { skillTraining, trainingPlan } from "../rynth/cybernetic/player_training.js";
+import { countResult } from "../rynth/cybernetic/player_encounters.js";
 import { playerGraph } from "../rynth/cybernetic/player_stairs.js";
 import { roomCrossings, roomPath } from "../rynth/cybernetic/player_path.js";
 import { doorGraph } from "../rynth/cybernetic/doors.js";
@@ -7738,7 +7739,7 @@ test("an appraisal prefers a clear possible peer, respects priority and measures
   }
 });
 
-import { clearHop } from "../rynth/cybernetic/outdoor.js";
+import { approach, clearHop } from "../rynth/cybernetic/outdoor.js";
 
 test("a low escape hop rechecks the facing, terrain, bodies and extra headroom",()=>{
   for (const mode of ["clear","wrong yaw","no heading","ceiling","body","slope","portal","lost","ordinary"]) {
@@ -8678,5 +8679,330 @@ test("room A* can correct the middle of a departure or chest walk without issuin
     assert.equal(c.goal.guid,17);
     assert.deepEqual(calls,[]);
     assert.equal(count.freed,count.made);
+  }
+});
+
+test("an experienced, stocked search can skip a final unanswered use with occasional full retries",t=>{
+  let now=100000;
+  t.mock.method(Date,"now",()=>now);
+  for (const mode of ["silent","probe","few","unproven","slow","replied","busy","refused","rare",
+      "details","ownership","recovery","pending","wanted","short","hurt","drained","held","preempted",
+      "fallback","previous"]) {
+    const pose={objCellId:0x32120001,x:10,y:10,z:1}, visible=[21,22], opened=[];
+    let container=0;
+    const h={TryGetPlayerPose:()=>pose,TryGetObjectPosition:()=>pose,NearbyGuids:()=>visible,
+      TryGetObjectWcid:()=>21,GetPlayerId:()=>1,TryGetObjectName:g=>g===1?"Tester":"Corpse of Amber Quill",
+      TryGetObjectStringProperty:()=>"Killed by Tester.",RequestId:()=>{},GetGroundContainerId:()=>container,
+      GetContainerContents:()=>[],GetBusyState:()=>0,IsPlayerReady:()=>true,UseObject:g=>!!opened.push(g)};
+    const loot=new RynthLootLoop(h,{log:()=>{}});
+    const previous=ms=>mode==="previous" && ms>=12000;
+    loot.stopSearchOpen=previous;
+    const {c,memory,events}=scene({},[],freshMemory(963),loot);
+    c.pack=()=>({free:14,kitUses:mode==="short"?10:18});
+    const counts={taken:false,walkMs:500,contentsMs:0,appraiseMs:0,confirmMs:0,appraisalTimeouts:0,pickupTimeouts:0};
+    for (let i=0;i<(mode==="few"?47:48);i++)
+      loot.onSearchTiming({...counts,outcome:"complete",openMs:mode==="slow"?12000:300,uses:1,openTimeouts:0});
+    const failed=mode==="probe"?7:mode==="unproven" || mode==="previous"?3:4;
+    for (let i=0;i<failed;i++)
+      loot.onSearchTiming({...counts,outcome:"openFailed",openMs:18300,uses:3,openTimeouts:3});
+    now+=61000;
+    c.now=now;
+    const tick=(n=1)=>{for(let i=0;i<n;i++){now+=100;c.now+=100;loot.tick();}};
+    tick(62);
+    assert.deepEqual(opened,[21,21],mode);
+    assert.equal(loot.state,"OPEN");
+    if (mode==="busy") loot._lastBusyAt=now;
+    if (mode==="refused") loot._openFailedAt=now;
+    if (mode==="rare") loot._book.get(21).rareHint=true;
+    if (mode==="details") loot._book.get(21).desc={rare:true};
+    if (mode==="ownership") loot._book.get(21).kind="other";
+    if (mode==="recovery") loot._ownCorpse=true;
+    if (mode==="pending") loot.pendingItem=34;
+    if (mode==="wanted") c.interactions.lootTask=()=>true;
+    if (mode==="hurt") c.stats.vitals[1].current=60;
+    if (mode==="drained") c.stats.vitals[3].current=47;
+    if (mode==="held") c.suspended=true;
+    if (mode==="preempted") {now+=40000; c.now+=40000;}
+    if (mode==="fallback") loot.stopSearchOpen=null;
+    tick(60);
+    assert.equal(loot.state,"OPEN",mode);
+    if (mode==="replied") container=21;
+    tick();
+    if (mode==="preempted") {
+      assert.equal(loot.state,"OPEN");
+      tick();
+    }
+    const early=["silent","previous","preempted"].includes(mode);
+    assert.equal(events.some(e=>e.type==="search-retry-skipped"),early && mode!=="previous",mode);
+    assert.equal(loot.state,early?"SCAN":mode==="replied"?"LOOT":"OPEN",mode);
+    const row=memory.encounters.searchTimes.openFailed;
+    assert.equal(row.visits,failed+Number(early),mode);
+    if (early) {
+      assert.equal(row.uses,failed*3+2);
+      assert.equal(row.openTimeouts,row.uses);
+      assert.equal(row.openMs,failed*18300+12200);
+      tick();
+      assert.deepEqual(opened,[21,21]);
+      assert.equal(events.filter(e=>e.type==="search-backoff").length,1);
+      visible.push(26);
+      tick();
+      assert.deepEqual(opened,[21,21,26]);
+    } else assert.equal(opened.length,mode==="replied"?2:3,mode);
+    assert.equal(memory.discovery.searches,undefined);
+    c.detach();
+    assert.equal(loot.stopSearchOpen,previous);
+  }
+});
+
+test("fresh damage can invite limited XP practice for a defence identified on the live panel",()=>{
+  for (const [mode,description] of [["magic","Helps you resist spells."],
+      ["missile","Evade incoming missiles."],["melee","Avoid melee attacks."]]) {
+    const f=student(),{c,skills,panel,policy,stats,events,memory}=f;
+    panel.splice(panel.findIndex(s=>s.id===904),1);
+    const id=701+description.length;
+    panel.push({id,cost:5,description});
+    skills[id]={training:2,ranks:9,nextCost:250};
+    stats.unspentXp=249;
+    const db=memory.encounters;
+    const hit=(outcome,damage)=>countResult(db,{dir:"in",mode,outcome,damage},45,100,c.now+=30);
+    hit(mode==="magic"?"resist":"evade",0);
+    hit("hit",20);hit("hit",20);
+    assert.equal(policy.needs(),undefined);
+    hit("hit",20);
+    const need=policy.needs(), key="skills:"+id;
+    assert.equal(need[key],1.75);
+    assert.deepEqual(events,[["defence-practice",{id,mode,hits:3,attempts:4,loss:600,ranks:5}]]);
+    assert.equal(advance(stats,undefined,()=>false,need),undefined);
+    stats.unspentXp=500;
+    assert.equal(advance(stats,undefined,()=>true,need),undefined);
+    assert.equal(advance(stats,undefined,()=>false,need).id,id);
+    assert.equal(db.exposure[mode],undefined);
+    assert.equal(db.streams["in."+mode].damage,60);
+    skills[id].ranks+=4;
+    const saved=structuredClone(memory);
+    c.memory=saved;
+    const next=f.attach();
+    assert.deepEqual(next.needs(),need);
+    skills[id].ranks++;
+    assert.equal(next.needs(),undefined);
+    assert.equal(events.length,1);
+    for (let n=0;n<3;n++)
+      countResult(saved.encounters,{dir:"in",mode,outcome:"hit",damage:25},90,100,c.now+=1000);
+    assert.equal(next.needs()[key],2);
+    assert.equal(events.length,2);
+    assert.deepEqual(f.calls,[]);
+    c.now+=1800000;
+    assert.equal(next.needs(),undefined);
+  }
+});
+
+test("old, unclear or light damage cannot select a defence by itself",()=>{
+  for (const reason of ["stale","expired","backwards","unknown","physical","out","untrained","missing",
+      "unpriced","uncertain","two modes","two skills","duplicate","denied","small","rare","no avoidance",
+      "interrupted","wrong","no max","cast","no reading"]) {
+    const f=student(),{c,skills,panel,policy,events,memory}=f;
+    const db=memory.encounters;
+    const entry={id:772,description:"Resist harmful magic.",cost:4};
+    const row=skills[772]={training:3,ranks:1,nextCost:8};
+    panel.push(entry);
+    if (reason==="unknown") entry.description="A mysterious effect.";
+    if (reason==="untrained") row.training=1;
+    if (reason==="missing") delete skills[772];
+    if (reason==="unpriced") row.nextCost=0;
+    if (reason==="uncertain") entry.disputed=true;
+    if (reason==="two modes") entry.description="Avoid melee and magic.";
+    if (reason==="two skills") {panel.push({...entry,id:773});skills[773]={...row};}
+    if (reason==="duplicate") panel.push({...entry});
+    if (reason==="denied") f.host.TryGetTrainingOptions=()=>null;
+    if (reason==="cast") entry.description="Cast magic to resist injury and restore health.";
+    const record=(outcome,damage,mode="magic")=>countResult(db,{dir:"in",mode,outcome,damage},20,100,c.now);
+    if (reason!=="no avoidance") record("resist",0,reason==="wrong"?"melee":"magic");
+    if (reason==="rare") for (let n=0;n<20;n++) record("resist",0);
+    for(let n=0;n<3;n++) {
+      c.now+=100;
+      if (reason==="interrupted" && n===1) c.now+=1800000;
+      countResult(db,{dir:reason==="out"?"out":"in",mode:reason==="physical"?"physical":"magic",
+        outcome:"hit",damage:reason==="small"?9:20},10,reason==="no max"?undefined:100,
+        reason==="no reading"?undefined:c.now);
+    }
+    if (reason==="stale") c.now+=600000;
+    if (reason==="expired") {c.now+=1800000;record("hit",20);}
+    if (reason==="backwards") c.now-=2000;
+    assert.equal(policy.needs(),undefined,reason);
+    assert.deepEqual(events,[],reason);
+  }
+});
+
+test("delivery practice is bounded and a live skill change closes the allowance",()=>{
+  const f=student(),{skills,c,memory,policy,panel}=f;
+  const db=memory.encounters;
+  const row=skills[904]={training:2,ranks:1,nextCost:310};
+  let reads=0;
+  f.host.TryGetTrainingOptions=()=>{reads++;return panel;};
+  const record=(outcome,damage)=>countResult(db,{dir:"in",mode:"missile",outcome,damage},70,100,c.now+=10);
+  for (let i=0;i<3200;i++) {record("evade",0);policy.needs();}
+  assert.equal(reads,0);
+  assert.equal(db.exposure.missile.attempts,32);
+  assert.equal(db.streams["in.missile"].evade,3200);
+  record("hit",18);record("hit",18);record("hit",18);
+  assert.ok(policy.needs()["skills:904"]>1);
+  for (let i=0;i<100;i++) assert.ok(policy.needs()["skills:904"]>1);
+  assert.equal(reads,1);
+  row.training=1;
+  assert.equal(policy.needs(),undefined);
+  row.training=2;
+  c.now+=60000;
+  panel.find(s=>s.id===904).description="Quiet step.";
+  assert.equal(policy.needs(),undefined);
+  assert.equal(reads,2);
+  assert.deepEqual(f.calls,[]);
+});
+
+test("a quiet jump requires a short safe outdoor detour with clearance along both bearings",()=>{
+  for (const mode of ["flat","slope","drop","turning","ceiling","facing","path","missing","short",
+      "far","door","portal","retreat","indoor","near","uncertain"]) {
+    const {s,pose,hit,hits}=flightFixture();
+    pose.heading=-Math.PI/2+.1;
+    const live=[],leg={lb:0x33120004,x:4,y:90,z:5};
+    if (mode==="slope") s.terrainHeightAt=x=>5+(x-0x32*192-190)*.18;
+    if (mode==="drop") s.terrainHeightAt=x=>Math.abs(x-0x32*192-191.5)<.1?4:5;
+    if (mode==="turning") pose.heading+=.3;
+    if (mode==="ceiling") s.sweepSphereAgainstBuildingMesh=(x,y,z)=>z>6.7?hit():undefined;
+    if (mode==="facing") s.sweepSphereAgainstStatics=(x,y,z,a,b)=>b>y?hit():undefined;
+    if (mode==="path") s.sweepSphereAgainstObjects=(x,y,z,a,b)=>b===y?hit():undefined;
+    if (mode==="missing") delete s.sweepSphereAgainstEntities;
+    if (mode==="short") leg.x=1;
+    if (mode==="far") leg.x=11;
+    if (mode==="door") live.push({...pose,x:189,kind:"door"});
+    if (mode==="portal") leg.portal=true;
+    if (mode==="retreat") leg.escapeStep=true;
+    if (mode==="indoor") leg.lb=0x33120101;
+    if (mode==="near") live.push({...pose,x:169,distance:21,kind:"creature"});
+    if (mode==="uncertain") live.push({kind:"creature"});
+    assert.equal(clearHop(s,pose,leg,live,true),mode==="flat",mode);
+    assert.equal(hits.made,hits.freed);
+  }
+});
+
+test("two failed outdoor turns permit one quiet hop without extending a scout",()=>{
+  for (const mode of ["sent","refused","brief movement","preempted","cooldown","travelling","hazard",
+      "objective","repairs","locked","necessary","stamina","health","weight","airborne","unknown","ceiling","lost pose"]) {
+    const f=scene({}),{c,h,memory,combat,events,step}=f,{pose}=h.snap;
+    const {s}=flightFixture(),jumps=[];
+    Object.assign(pose,{x:89,y:89});
+    s.terrainHeightAt=()=>pose.z;
+    s.canJumpNow=()=>true;
+    Object.assign(h,{s,TryGetBurden:()=>mode==="weight"?170:90,
+      Jump:power=>{jumps.push(power);return mode!=="refused";}});
+    for (let ms=500;ms<=9500;ms+=500) {
+      if (mode==="brief movement" && ms===6500) pose.x+=.5;
+      if (mode==="brief movement" && ms===7000) pose.x-=.5;
+      if (mode==="preempted" && ms>5500 && ms<7500) continue;
+      step(ms);
+    }
+    const g=c.goal,{router}=c.bot,route=router.route,leg=route[0];
+    assert.equal(g.detours,2,mode);
+    assert.equal(jumps.length,0);
+    const yaw=Math.atan2(pose.x-leg.x,leg.y-pose.y);
+    h.TryGetPlayerPoseLive=()=>({...pose,isOnGround:mode!=="airborne",landblockId:pose.objCellId,
+      heading:yaw,z:mode==="lost pose"?pose.z+.27:pose.z});
+    if (mode==="cooldown") memory.cooldown.walkHop=13000;
+    if (mode==="travelling") g.outing="out";
+    if (mode==="hazard") g.hazard=true;
+    if (mode==="objective") g.objective=true;
+    if (mode==="repairs") memory.lossAt=8000;
+    if (mode==="locked") combat.locked=2;
+    if (mode==="necessary") c.interactions.lootTask=()=>true;
+    if (mode==="stamina") c.stats.vitals[3].current=62;
+    if (mode==="health") c.stats.vitals[1].current=85;
+    if (mode==="unknown") delete s.sweepSphereAgainstStatics;
+    if (mode==="ceiling") s.sweepSphereAgainstBuildingMesh=()=>({t:.7});
+    step(10000);step(10500);
+    assert.equal(jumps.length,0,mode);
+    step(11000);step(11500);
+    const tried=mode==="sent" || mode==="refused";
+    assert.deepEqual(jumps,tried?[.01]:[],mode);
+    if (tried) {
+      assert.equal(events.filter(e=>e.type==="walk-hop").length,1);
+      assert.equal(events.find(e=>e.type==="walk-hop").sent,mode==="sent");
+      assert.equal(memory.cooldown.walkHop,131000);
+      assert.equal(memory.cooldown.flightHop,undefined);
+      assert.equal(router.route,route);
+      assert.equal(g.start,500);
+      step(14000);
+      const result=events.find(e=>e.type==="outcome");
+      assert.equal(result.outcome,"blocked");
+      assert.equal(result.afterHop,mode==="sent"?0:undefined);
+    }
+  }
+});
+
+test("a second outdoor approach avoids both measured failures and checks the first edge against live bodies",()=>{
+  for (const mode of ["free","actor","body","thrown","overlap","unknown","same","inside"]) {
+    const {s,pose,leg,hit,hits}=flightFixture();
+    const failedStep={lb:pose.objCellId,x:pose.x,y:pose.y+6,z:pose.z};
+    let checks=0,previews=0;
+    const preview=()=>{previews++;return {blocked:false};};
+    const bodies=(x,y,z,u,v,r,skip,me)=>{
+      checks++;
+      if (mode==="thrown") throw new Error("unloaded");
+      if (mode==="overlap") {
+        const leaving=Math.abs(x-(0x32*192+190))<.01 && Math.abs(y-(0x12*192+90))<.01;
+        return leaving?hit(0,(u-x)/6,(v-y)/6):hit(1);
+      }
+      if (mode==="body" || mode==="actor" && z>6) return hit(.25);
+    };
+    if (mode==="actor") s.sweepSphereAgainstEntities=bodies;
+    else s.sweepSphereAgainstObjects=bodies;
+    if (mode==="unknown") delete s.sweepSphereAgainstStatics;
+    if (mode==="same") failedStep.y=pose.y;
+    if (mode==="inside") failedStep.lb=0x32120101;
+    const result=approach(s,pose,leg,{preview,stalled:true,failedStep});
+    if (mode==="free" || mode==="overlap") {
+      assert.ok(result?.length,mode);
+      const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+      const [a,b]=worldXY(result[0].lb,result[0].x,result[0].y);
+      assert.ok(a<=x && b<=y,mode);
+      assert.ok(checks>0);
+      assert.ok(previews<=216);
+    } else assert.equal(result,null,mode);
+    assert.ok(checks<=32);
+    assert.equal(hits.freed,hits.made);
+  }
+});
+
+test("a stationary replan retires only the exact failed detour and preserves the original route",()=>{
+  for (const mode of ["retry","occupied","changed","advanced","stale","interrupted"]) {
+    const f=scene({}),{c,h,events,step}=f,{pose}=h.snap;
+    const {s,hit,hits}=flightFixture();
+    Object.assign(pose,{x:89,y:89});
+    s.terrainHeightAt=()=>pose.z;
+    h.s=s;
+    step(500);
+    const {router}=c.bot, before=router.route.slice();
+    for (let ms=1000;ms<=5000;ms+=500) step(ms);
+    const first=router.route[0], prefix=router.route.length-before.length;
+    assert.ok(prefix>0);
+    if (mode==="changed") router.route[0]={...first};
+    if (mode==="advanced") pose.x+=.6;
+    if (mode==="occupied") s.sweepSphereAgainstEntities=()=>hit(.3);
+    for (let ms=5500;ms<=9500;ms+=500) {
+      if (mode==="stale" && ms<7000) continue;
+      if (mode==="interrupted") c.goal.objective=ms===6000;
+      step(ms);
+    }
+    const log=events.find(e=>e.type==="field-replan");
+    if (mode==="retry") {
+      assert.equal(log?.retired,prefix);
+      assert.ok(log.steps>0);
+      assert.equal(router.route.length,log.steps+before.length);
+      assert.equal(router.route.includes(first),false);
+      assert.ok(before.every((p,i)=>p===router.route[i+log.steps]));
+    } else if (mode==="occupied") {
+      assert.equal(log?.steps,0);
+      assert.equal(events.find(e=>e.type==="outcome")?.reason,"no alternate step");
+      assert.ok(hits.made>0);
+    } else assert.equal(log,undefined,mode);
+    assert.equal(hits.freed,hits.made);
   }
 });
