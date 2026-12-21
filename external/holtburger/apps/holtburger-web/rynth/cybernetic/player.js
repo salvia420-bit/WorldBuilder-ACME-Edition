@@ -697,8 +697,8 @@ export function drivePlayer(c) {
     const releaseWait=()=>{checkLootUntil=settleLootUntil=0;};
     const passed=new WeakSet();
     let sample;
-    loot.allowSearch=(g,e)=>{
-      if (searchPolicy && !searchPolicy.call(loot,g,e)) return false;
+    loot.allowSearch=(g,e,pos)=>{
+      if (searchPolicy && !searchPolicy.call(loot,g,e,pos)) return false;
       // Once in a while inspect an immediate personal kill for a new
       // lesson even near the reserve. Never travel to make a sample.
       if (reserveOnly && c.now>=expectedUntil && !social.lootTask()) {
@@ -715,16 +715,16 @@ export function drivePlayer(c) {
         }
         return model.nearbyFind(g);
       }
-      // After an entire set of silent opens, give the field walk a
-      // turn before trying other ordinary drops already present. The
-      // loot book stamps first sight in wall time. New drops keep their
-      // own opportunity even while neighbouring entries are deferred.
+      // A stalled approach says nothing about an item within reach.
+      // Give other walks a turn before repeating the same effort.
+      // A new drop, even during a long preemption, keeps its chance.
       if (delayedSearch && c.now<delayedSearch.until && Number.isFinite(e?.seenAt) &&
           e.seenAt<=delayedSearch.before && c.now>=expectedUntil && !social.lootTask() &&
+          (!delayedSearch.walk || pos?.objCellId && distance(h.snap.pose,pos)>1.5) &&
           hp()>=.8 && stam()>=.55 && c.pack().kitUses>=12) {
         if (!delayedSearch.reported) {
           delayedSearch.reported=true;
-          emit("search-backoff",{remaining:delayedSearch.until-c.now});
+          emit("search-backoff",{reason:delayedSearch.walk?"walk":"open",remaining:delayedSearch.until-c.now});
         }
         return false;
       }
@@ -734,7 +734,7 @@ export function drivePlayer(c) {
       if (c.goal?.moving && ["scout","revisit","hunt"].includes(c.goal.kind) &&
           !model.freshKill() && c.now-sessionStart>90000 && c.now>=expectedUntil &&
           hp()>=.8 && stam()>=.55 && c.pack().kitUses>=12 && !social.lootTask()) {
-        const p=h.TryGetObjectPosition?.(g);
+        const p=pos || h.TryGetObjectPosition?.(g);
         if (p?.objCellId && distance(h.snap.pose,p)>4) {
           if (!passed.has(e)) {passed.add(e); emit("search-deferred");}
           return false;
@@ -747,13 +747,18 @@ export function drivePlayer(c) {
       if (model.searched(e,taken,attempted,optional)) releaseWait();
       onSearchComplete?.call(loot,e,taken,attempted);
     };
-    loot.onSearchTiming=visit=>{
+    loot.onSearchTiming=(visit,startedAt)=>{
       study.searchTiming(visit);
-      if (visit.outcome==="openFailed" && visit.taken===false &&
-          Number.isSafeInteger(visit.openTimeouts) && visit.openTimeouts>=3 && visit.uses===visit.openTimeouts &&
-          Number.isSafeInteger(visit.openMs) && visit.openMs>=12000)
-        delayedSearch={before:Date.now()-visit.openMs,until:c.now+60000};
-      onSearchTiming?.call(loot,visit);
+      const silent=visit.outcome==="openFailed" && Number.isSafeInteger(visit.openTimeouts) &&
+        visit.openTimeouts>=3 && visit.uses===visit.openTimeouts;
+      const walk=visit.outcome==="walkTimeout" && visit.uses===0 && visit.openMs===0;
+      const spent=walk?visit.walkMs:visit.openMs;
+      if ((silent || walk) && visit.taken===false && Number.isSafeInteger(spent) && spent>=12000) {
+        const latest=Date.now()-spent;
+        const before=Number.isSafeInteger(startedAt) ? Math.min(startedAt,latest) : latest;
+        delayedSearch={before,walk,until:c.now+60000};
+      }
+      onSearchTiming?.call(loot,visit,startedAt);
     };
     const drop=guid=>{
       const room=packRoom()?.freeItemSlots;
@@ -1445,17 +1450,30 @@ export function drivePlayer(c) {
     m.cooldown.recall=c.now+900000;
     return issue({kind:"recall",key:"recall",reason},()=>h.RecallToLifestone());
   }
-  function aroundObstacle(pose,g,legs) {
+  function aroundObstacle(pose,g,leg,final) {
     if (escape || !optionalWalk(g) || combat.locked || combat.underAttack() ||
         !isEnvCellId(pose.objCellId)) return;
-    const path=roomPath(h.s,pose,legs[0],!!g.guid && legs.length===1);
+    const path=roomPath(h.s,pose,leg,!!g.guid && final);
     if (!path) return;
     if (path.kind==="body") g.bodyBlocked=true;
-    emit("room-path",{obstacle:path.kind,probes:path.probes,queries:path.queries,steps:path.via.length});
+    emit("room-path",{obstacle:path.kind,probes:path.probes,queries:path.queries,steps:path.via.length,
+      ...(path.touching && {touching:true})});
     // The route assumes a continuous level floor. A measured gap with no
     // supported alternative is a reason to skip this optional walk.
     if (path.kind==="floor" && !path.via.length) return null;
     return path.via;
+  }
+  function followWalk(g,legs) {
+    if (legs.length<2 || !optionalWalk(g) || escape) return router.follow(legs);
+    router.follow(legs,{beforeNext(pose,leg,previous,final) {
+      // Inserted turns and their final approach were checked together.
+      // Only replan original legs, with the geometry at the new feet.
+      if (g!==c.goal || leg.localStep || previous?.localStep) return;
+      const via=aroundObstacle(pose,g,leg,final);
+      if (via!==null) return via;
+      g.gap=true;
+      return false;
+    }});
   }
   function walk(pose) {
     if (c.goal && expired(c.goal,pose)) c.finish("timeout");
@@ -1487,6 +1505,7 @@ export function drivePlayer(c) {
     }
     // The router can stop near a centre while still behind a wall, or
     // pursue it long after entry. Use the observed cell in both cases.
+    if (g.gap) return c.finish("unsafe","unsupported floor");
     const scoutingRoom=g.kind==="scout" && isEnvCellId(g.objCellId);
     // The cell can change on the first step, a whole flight above its floor.
     // Let the mover confirm the landing before completing a scout.
@@ -1606,7 +1625,7 @@ export function drivePlayer(c) {
         const leg=remaining[0];
         const outdoor=!isEnvCellId(pose.objCellId) && !isEnvCellId(leg.lb);
         const via=outdoor ? approach(h.s,pose,leg,{stalled:true}) :
-          align || aroundObstacle(pose,g,remaining);
+          align || aroundObstacle(pose,g,leg,remaining.length===1);
         if (!outdoor && via===null) return c.finish("unsafe","unsupported floor");
         // Do not substitute an untested sidestep for a failed local
         // collision search. Keep the ordinary leg and measure progress.
@@ -1615,7 +1634,7 @@ export function drivePlayer(c) {
         g.detours=attempt+1;
         anchor={...coord(pose),at:c.now};
         emit("detour",{attempt:g.detours,kind:g.kind});
-        router.follow([...bypass,...remaining]);
+        followWalk(g,[...bypass,...remaining]);
       }
       return;
     }
@@ -1667,10 +1686,10 @@ export function drivePlayer(c) {
         if (via?.length) emit("street-route",{kind:g.kind,legs:via.length});
       }
     }
-    via ??= aroundObstacle(pose,g,legs);
+    via ??= aroundObstacle(pose,g,first,legs.length===1);
     if (via===null && isEnvCellId(pose.objCellId)) return c.finish("unsafe","unsupported floor");
     via ??= approach(h.s,pose,first);
-    router.follow(via?.length?[...via,...legs]:legs);
+    followWalk(g,via?.length?[...via,...legs]:legs);
   }
   function needGeometry(cell) {
     if (!isEnvCellId(cell) || graph?.has(cell)) return false;

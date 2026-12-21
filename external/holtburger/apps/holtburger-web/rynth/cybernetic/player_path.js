@@ -110,7 +110,7 @@ export function roomCrossings(c) {
 
 export function roomPath(s,pose,leg,object=false) {
   const cell=pose?.objCellId, to=leg?.lb;
-  if (!isEnvCellId(cell) || !isEnvCellId(to) || leg.portal || leg.stitch || leg.stair ||
+  if (!isEnvCellId(cell) || !isEnvCellId(to) || pose.cellResolved===false || leg.portal || leg.stitch || leg.stair ||
       leg.doorway || leg.passage || leg.localStep || !(Math.abs(leg.z-pose.z)<=.25) ||
       methods.some(name=>typeof s?.[name]!=="function")) return;
   const from={x:worldX(cell,pose.x),y:worldY(cell,pose.y)};
@@ -141,7 +141,7 @@ export function roomPath(s,pose,leg,object=false) {
 
 function search(s,pose,from,end,d,z,cells) {
   const cell=cells[0], to=cells.at(-1);
-  let probes=0, queries=2, limited=false; // two render-set queries
+  let probes=0, queries=2, limited=false, touching=false; // two render-set queries
   function support(x,y) {
     // A level walkway can be a placed solid above a lower room floor.
     for (let layer=0;layer<2;layer++) {
@@ -154,7 +154,7 @@ function search(s,pose,from,end,d,z,cells) {
     }
     return false;
   }
-  function wall(layer,a,b,height,radius,depart=true) {
+  function wall(layer,a,b,height,radius,reverseOf) {
     queries++;
     const args=[a.x,a.y,z+height,b.x,b.y,z+height,radius];
     const hit=layer<2 ? s[layers[layer]](...args,cells) :
@@ -164,10 +164,25 @@ function search(s,pose,from,end,d,z,cells) {
     try {
       // A first contact right at the feet can mask a second obstruction.
       // Allow a step away only when the reverse sweep is clear up to it.
-      if (depart && hit.t===0 && a===from &&
-          hit.normalX*(b.x-a.x)+hit.normalY*(b.y-a.y)>.05)
-        return wall(layer,b,a,height,radius,false);
-      return depart || !(hit.t>=.995);
+      if (!reverseOf) {
+        if (hit.t===0 && a===from) {
+          touching=true;
+          if (hit.normalX*(b.x-a.x)+hit.normalY*(b.y-a.y)>.05)
+            return wall(layer,b,a,height,radius,hit);
+        }
+        return true;
+      }
+      if (hit.t>=.995 && hit.t<=1) return false;
+      // The first sweep has 2 cm of padding over the movement
+      // sphere. A wall can therefore meet it before the feet move.
+      // Accept only the same nearby surface, in that padding, while
+      // moving away. The body and door layers get no extra allowance.
+      if (layer>=2 || !(hit.t>0 && hit.t<1)) return true;
+      const t=1-hit.t;
+      const normalDistance=t*(hit.normalX*(a.x-b.x)+hit.normalY*(a.y-b.y));
+      return !(normalDistance>0 && normalDistance<=.025 && t*distance(a,b)<=.08 &&
+        hit.normalX*reverseOf.normalX+hit.normalY*reverseOf.normalY>=.99 &&
+        Math.hypot(hit.x-reverseOf.x,hit.y-reverseOf.y,hit.z-reverseOf.z)<=.09);
     } finally { hit.free?.(); }
   }
   function blocked(a,b) {
@@ -205,6 +220,10 @@ function search(s,pose,from,end,d,z,cells) {
   }
   const kind=blocked(from,end);
   if (!kind || !support(from.x,from.y)) return;
+  const result=via=>({kind,probes,queries,via,...(touching && {touching:true})});
+  // Every detour needs the same last point. If the floor breaks there
+  // too, expanding the grid cannot yield a supported walk.
+  if (kind==="floor" && !support(end.x,end.y)) return result([]);
   // A* on a one-metre grid oriented along the existing leg. A visible
   // final segment realizes the Euclidean lower bound. Check each edge
   // as it is considered. Failed edges do not invalidate a whole node.
@@ -226,7 +245,7 @@ function search(s,pose,from,end,d,z,cells) {
       if (canFollow(turns)) {
         const via=turns.map(q=>({lb:cell,x:pose.x+q.x-from.x,y:pose.y+q.y-from.y,z,
           arriveM:.7,localStep:true}));
-        return {kind,probes,queries,via};
+        return result(via);
       }
     }
     for (const [i,j] of [[p.i+1,p.j],[p.i,p.j+1],[p.i,p.j-1],[p.i-1,p.j]]) {
@@ -240,7 +259,7 @@ function search(s,pose,from,end,d,z,cells) {
       pending.push(q);
     }
   }
-  return {kind,probes,queries,via:[]};
+  return result([]);
   // Carry the mover's stopping margin through successive turns. The
   // next segment starts from the predicted feet, not the grid corner.
   function canFollow(turns) {

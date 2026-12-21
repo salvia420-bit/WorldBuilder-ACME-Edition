@@ -391,8 +391,10 @@ export class RynthLootLoop {
       const timing = this._searchTiming;
       this._searchTiming = null;
       if (timing && this.onSearchTiming === timing.observer) {
-        const { observer, ...counts } = timing;
-        try { observer.call(this, { outcome, taken: this.lootedCount > this._beforeSearch, ...counts }); }
+        // A visit interrupted by a fight can span much more wall time
+        // than its active duration. Keep its start out of the counters.
+        const { observer, startedAt, ...counts } = timing;
+        try { observer.call(this, { outcome, taken: this.lootedCount > this._beforeSearch, ...counts }, startedAt); }
         catch (_) {} // A diagnostic listener cannot prevent cleanup or trigger a retry.
       }
     }
@@ -1024,7 +1026,7 @@ export class RynthLootLoop {
       } else if (entry && this._corpseVerdict(g, entry, o, now) !== "loot") continue;
       if (this.allowSearch && !trophy && !this.reservePickup && entry?.kind === "own" &&
           !entry.rareHint && !entry.desc?.rare && !this._isOwnCorpse(g, entry) &&
-          !this.allowSearch(g, entry)) {
+          !this.allowSearch(g, entry, pos)) {
         if (this._killAt != null && entry.seenAt >= this._killAt) this._killAt = null;
         continue;
       }
@@ -1268,7 +1270,7 @@ export class RynthLootLoop {
         this._ownCorpse = this.optFn ? this._isOwnCorpse(c.guid, this._bookEntry(c.guid, now)) : false;
         if (this.onSearchTiming && kind === "own" && !entry.rareHint && !entry.desc?.rare &&
             !this._ownCorpse && !this._trophyVisit && !this.reservePickup) {
-          this._searchTiming = { observer: this.onSearchTiming, walkMs: 0, openMs: 0,
+          this._searchTiming = { observer: this.onSearchTiming, startedAt: now, walkMs: 0, openMs: 0,
             contentsMs: 0, appraiseMs: 0, confirmMs: 0, uses: 0, openTimeouts: 0,
             appraisalTimeouts: 0, pickupTimeouts: 0 };
         }

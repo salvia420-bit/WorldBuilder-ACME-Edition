@@ -505,7 +505,7 @@ test("player retreats along a real route only when the observed refuge is still 
   }
 });
 
-function assessmentFixture(rows, memory=freshMemory(123), loot) {
+function assessmentFixture(rows, memory=freshMemory(123), loot, realRouter=false) {
   const ids=[],events=[];
   const pose={objCellId:0x32120001,x:10,y:10,z:1};
   const host={snap:{pose},IsPlayerReady:()=>true,NearbyGuids:()=>Object.keys(rows).map(Number),
@@ -516,7 +516,8 @@ function assessmentFixture(rows, memory=freshMemory(123), loot) {
     RequestId:g=>ids.push(g),TryGetPlayerInventory:()=>[]};
   const combat={kills:0,underAttack:()=>!!combat.attacker,recentAttacker:name=>name===String(combat.attacker),
     disengage:()=>{}};
-  const bot={host,combat,loot,router:{state:"IDLE"},kernel:{aux:{slots:[]}}};
+  const router=realRouter ? new RynthRouter(host,{log:()=>{}}) : {state:"IDLE"};
+  const bot={host,combat,loot,router,kernel:{aux:{slots:[]}}};
   const stats={level:26,vitals:{1:{current:100,max:100},3:{current:100,max:100}}};
   memory.level=stats.level;
   const c={memory,bot,stats,now:memory.elapsed,emit:(type,data)=>events.push({type,...data})};
@@ -895,9 +896,9 @@ test("repeated kills without XP defer pursuit of that type, preserving defence a
   }
 });
 
-function scene(rows, inventory=[], memory=freshMemory(910), loot) {
+function scene(rows, inventory=[], memory=freshMemory(910), loot, realRouter=false) {
   memory.experience ??= {arms:{}};
-  const f=assessmentFixture(rows,memory,loot);
+  const f=assessmentFixture(rows,memory,loot,realRouter);
   const {c,combat}=f, {host:h,kernel,router}=c.bot, calls=[];
   const find=g=>rows[g] || inventory.find(i=>i.guid===g);
   Object.assign(h,{
@@ -910,8 +911,10 @@ function scene(rows, inventory=[], memory=freshMemory(910), loot) {
     UseObject:g=>!!calls.push(["use",g]),GiveObject:(g,i,n)=>!!calls.push(["give",g,i,n]),
     TakeObject:g=>!!calls.push(["take",g]), GetGroundContainerId:()=>0
   });
-  router.follow=path=>{router.state="WALK";router.route=path;router.leg=0;};
-  router.cancel=()=>{router.state="IDLE";};
+  if (!realRouter) {
+    router.follow=path=>{router.state="WALK";router.route=path;router.leg=0;};
+    router.cancel=()=>{router.state="IDLE";};
+  }
   const step=ms=>{memory.elapsed=ms; f.tick(ms); kernel.aux.slots[0].tick();};
   const reply=(text,u32=3)=>c.interactions.event({kind:K.CHAT_RECEIVED,u32,text});
   return {...f,h,step,reply,calls,inventory,memory,combat};
@@ -6666,7 +6669,7 @@ test("local indoor A* detours around loaded physics at foot and head height and 
 
 test("local indoor A* cannot authorize an unloaded or unsupported route or skip a protected step",()=>{
   for (const mode of ["clear","throw","missing","solid","outside","portal","stitch","stair","doorway",
-      "passage","localStep","rise","wrong room","not loaded","old session","outside start","long","dangerous floor"]) {
+      "passage","localStep","rise","wrong room","not loaded","old session","outside start","long","dangerous floor","unresolved"]) {
     const {s,pose,leg,count,to}=collisionRoom(["clear","throw","solid"].includes(mode)?mode:"prop");
     if (mode==="missing") s.sweepSphereAgainstCellMesh=()=>undefined;
     if (mode==="dangerous floor") s.clipCameraToCellSpace=()=>.2;
@@ -6675,10 +6678,12 @@ test("local indoor A* cannot authorize an unloaded or unsupported route or skip 
     if (mode==="not loaded") s.getRenderSet=()=>[pose.objCellId];
     if (mode==="old session") delete s.sweepSphereAgainstCellStatics;
     if (mode==="rise") leg.z+=.4;
+    if (mode==="unresolved") pose.cellResolved=false;
     if (mode==="long") leg.x+=30;
     if (mode==="outside start") pose.objCellId=0x32120008;
     if (["portal","stitch","stair","doorway","passage","localStep"].includes(mode)) leg[mode]=true;
     const result=roomPath(s,pose,leg);
+    if (mode==="unresolved") assert.equal(count.probes,0);
     assert.ok(!result?.via.length,mode);
     assert.ok((result?.probes??0)<=96);
     assert.equal(count.freed,count.made,mode);
@@ -6758,6 +6763,7 @@ test("an occupied room can use local physics and a different branch for another 
       assert.equal(c.goal,undefined);
       assert.equal(router.state,"IDLE");
       assert.ok(events.some(e=>e.type==="room-path" && e.obstacle==="floor" && !e.steps));
+      assert.equal(events.find(e=>e.type==="room-path").probes,1);
       assert.ok(events.some(e=>e.type==="outcome" && e.outcome==="unsafe"));
       continue;
     }
@@ -6831,7 +6837,7 @@ test("local indoor A* bounds total live queries even when the expected crossing 
 });
 
 test("local indoor A* waypoints survive the real router stopping margin and require an actual entry",()=>{
-  for (const mode of ["prop","body","floor"]) {
+  for (const stop of [.6,1,1.05,1.2788225]) for (const mode of ["prop","body","floor"]) {
     const {s,pose,leg,to}=collisionRoom(mode);
     const moves=[],plan=roomPath(s,pose,leg);
     const router=new RynthRouter({TryGetPlayerPose:()=>pose,MoveToPosition:(...a)=>!!moves.push(a),
@@ -6840,7 +6846,9 @@ test("local indoor A* waypoints survive the real router stopping margin and requ
     for (let n=0;n<100 && router.state==="WALK";n++) {
       const [,x,y]=moves.at(-1);
       const d=Math.hypot(x-pose.x,y-pose.y);
-      const k=Math.min(.16,Math.max(0,d-.6))/(d||1);
+      // MoveToPosition uses a cylinder distance, which can include
+      // the player's own radius in addition to the 0.6 m margin.
+      const k=Math.min(.16,Math.max(0,d-stop))/(d||1);
       pose.x+=k*(x-pose.x);pose.y+=k*(y-pose.y);
       if (mode==="floor") assert.ok(Math.abs(pose.x-12)>=.45 || Math.abs(pose.y-10)>=1.3);
       else assert.ok(Math.hypot(pose.x-12.5,pose.y-10)>=.92,mode);
@@ -6917,5 +6925,182 @@ test("a motionless interior with repeated failed walks can recover despite chang
       assert.ok(m.cooldown.recall>c.now);
       assert.equal(m.pending.destination,undefined);
     }
+  }
+});
+
+test("local indoor A* checks newly loaded physics before starting the next room",async t=>{
+  const prev=globalThis.__hbSceneWasm;
+  t.after(()=>{if(prev===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=prev;});
+  for (const mode of ["gap","prop","floor","clear","task","defence"]) {
+    const {pose,s,to,count}=collisionRoom(mode==="task" || mode==="defence"?"prop":mode);
+    const here=pose.objCellId, start=here-1, moves=[];
+    const {h,c,step,memory,events,combat}=scene({},[],undefined,undefined,true);
+    Object.assign(h.snap.pose,{...pose,objCellId:start,x:4});
+    Object.assign(h,{TryGetPlayerPose:()=>h.snap.pose,MoveToPosition:(...a)=>!!moves.push(a),
+      StopCompletely:()=>moves.push(["stop"]),GetPursuitStatus:()=>({now:2})});
+    const router=c.bot.router;
+    if (mode==="gap") {
+      const mesh=s.sweepSphereAgainstCellMesh;
+      s.sweepSphereAgainstCellMesh=(...a)=>a[2]>a[5] && a[0]>9611 ? undefined : mesh(...a);
+    }
+    const row=(cellId,x,links)=>({cellId,cellOriginX:9600+x,cellOriginY:3466,cellOriginZ:1,
+      takePortalCellIds:()=>links,takePortalDoorways:()=>[]});
+    memory.visits[here]=1;
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+      row(start,4,[here]),row(here,10,[start,to]),row(to,18,[here])]};
+    step(0);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(500);
+    assert.equal(c.goal?.objCellId,to,mode);
+    assert.deepEqual(router.route.map(l=>l.lb),[here,to],mode);
+    assert.equal(moves.at(-1)[0],here);
+    assert.equal(count.probes,0);
+    if (mode==="task") c.goal.objective=true;
+    if (mode==="defence") combat.attacker=99;
+    h.s=s;
+    Object.assign(h.snap.pose,pose);
+    router.tick();
+    const paths=()=>events.filter(e=>e.type==="room-path");
+    if (mode==="gap") {
+      assert.equal(router.state,"FAILED");
+      assert.equal(moves.at(-1)[0],"stop");
+      assert.ok(!moves.some(a=>a[0]===to));
+      step(1100);
+      assert.ok(events.some(e=>e.type==="outcome" && e.outcome==="unsafe"));
+    } else if (mode==="prop" || mode==="floor") {
+      const turn=router.route[router.leg];
+      assert.ok(turn.localStep);
+      assert.equal(moves.at(-1)[0],here);
+      assert.equal(router.route.at(-1).lb,to);
+      assert.ok(router.route.at(-1).enterCell);
+      assert.ok(paths()[0].steps>0);
+      // Even a fresh movement completion cannot double a checked turn.
+      Object.assign(h.snap.pose,{x:turn.x-1.1,y:turn.y});
+      router.tick();
+      assert.equal(router.route[router.leg],turn);
+      for (const p of router.route.filter(l=>l.localStep)) {
+        Object.assign(h.snap.pose,{x:p.x,y:p.y});
+        router.tick();
+      }
+      assert.equal(moves.at(-1)[0],to);
+      assert.equal(paths().length,1);
+      assert.equal(router.state,"WALK");
+      Object.assign(h.snap.pose,{x:17,y:10,objCellId:to});
+      router.tick();
+      assert.equal(router.state,"DONE");
+    } else {
+      assert.equal(moves.at(-1)[0],to);
+      assert.equal(paths().length,0);
+      assert.equal(count.probes>0,mode==="clear");
+    }
+    assert.equal(count.made,count.freed);
+    // An unrelated route has no preview installed.
+    router.cancel();
+    router.follow([{lb:here,x:10,y:10,z:1},{lb:to,x:18,y:10,z:1}]);
+    const before=count.probes;
+    Object.assign(h.snap.pose,pose);
+    router.tick();
+    assert.equal(count.probes,before);
+    assert.equal(moves.at(-1)[0],to);
+  }
+});
+
+test("a timed out walk only holds older optional drops out of reach",t=>{
+  let now=170000;
+  t.mock.method(Date,"now",()=>now);
+  for (const mode of ["far","near","before","during","fresh","unknown","short","invalid","started",
+      "busy","picked","interrupted","wanted","supply","hurt","drained","arrived","died"]) {
+    const loot={enabled:true,state:"SCAN"}, f=scene({},[],freshMemory(52),loot);
+    const {c,h,memory,events}=f;
+    f.tick(5000);
+    c.pack=()=>({free:15,kitUses:mode==="supply"?5:21});
+    const entry={seenAt:mode==="fresh"?now+50:mode==="during"?now-30000:mode==="before"?now-40000:now-45000};
+    const pos={...h.snap.pose,x:h.snap.pose.x+(mode==="near"?1.5:8)};
+    const check=()=>loot.allowSearch(9,entry,mode==="unknown"?undefined:pos);
+    const visit={outcome:"walkTimeout",taken:false,walkMs:21000,openMs:0,contentsMs:0,appraiseMs:0,
+      confirmMs:0,uses:0,openTimeouts:0,appraisalTimeouts:0,pickupTimeouts:0};
+    if (mode==="short") visit.walkMs=11999;
+    if (mode==="invalid") visit.walkMs=NaN;
+    if (mode==="started") visit.openMs=100;
+    if (mode==="busy") visit.uses=1;
+    if (mode==="picked") visit.taken=true;
+    if (mode==="interrupted") visit.outcome="interrupted";
+    loot.onSearchTiming(visit,now-40000);
+    now+=500;
+    c.now+=500;
+    if (mode==="wanted") c.interactions.lootTask=()=>true;
+    if (mode==="hurt") c.stats.vitals[1].current=78;
+    if (mode==="drained") c.stats.vitals[3].current=50;
+    if (mode==="arrived") c.arrived(h.snap.pose.objCellId);
+    if (mode==="died") c.died();
+    assert.equal(check(),!["far","before"].includes(mode),mode);
+    if (mode==="far") {
+      pos.x=h.snap.pose.x+1;
+      assert.equal(check(),true);
+      pos.x=h.snap.pose.x+12;
+      assert.equal(check(),false);
+      assert.deepEqual(events.filter(e=>e.type==="search-backoff").map(e=>e.reason),["walk"]);
+      c.now+=60000;
+      assert.equal(check(),true);
+    }
+    assert.equal(memory.discovery.searches,undefined);
+  }
+});
+
+test("an unreachable batch gets one ordinary loot walk before exploration resumes",t=>{
+  let now=100000;
+  t.mock.method(Date,"now",()=>now);
+  const visible=[21,22,23], moves=[], opens=[];
+  const pose={objCellId:0x32120101,x:10,y:10,z:1};
+  const h={TryGetPlayerPose:()=>pose,TryGetObjectPosition:g=>({...pose,x:g===24?11:g-2}),
+    NearbyGuids:()=>visible,TryGetObjectWcid:()=>21,GetPlayerId:()=>1,TryGetObjectName:g=>g===1?"Tester":"Corpse of Amber Quill",
+    TryGetObjectStringProperty:()=>"Killed by Tester.",RequestId:()=>{},GetGroundContainerId:()=>0,
+    GetContainerContents:()=>[],GetBusyState:()=>0,IsPlayerReady:()=>true,UseObject:g=>!!opens.push(g),
+    MoveToPosition:(cell,x)=>!!moves.push(x),StopCompletely:()=>{}};
+  const loot=new RynthLootLoop(h,{log:()=>{}});
+  const f=scene({},[],freshMemory(956),loot);
+  Object.assign(f.h.snap.pose,pose);
+  const {c,memory,events}=f;
+  c.pack=()=>({free:14,kitUses:18});
+  const tick=()=>{now+=100;c.now=now-100000;loot.tick();};
+  for (let i=0;i<220;i++) tick();
+  assert.deepEqual([...new Set(moves)],[19]);
+  assert.deepEqual(opens,[]);
+  assert.equal(loot.state,"SCAN");
+  assert.equal(memory.encounters.searchTimes.walkTimeout.visits,1);
+  assert.equal(events.filter(e=>e.type==="search-backoff" && e.reason==="walk").length,1);
+  assert.equal(memory.discovery.searches,undefined);
+  visible.push(24);
+  tick();
+  assert.deepEqual(opens,[24]);
+});
+
+test("local indoor A* can step away from shallow wall contact without clearing another obstacle",()=>{
+  for (const mode of ["room","prop","body","entity","deep","reversed","second","other surface","no point"]) {
+    const {s,pose,leg,count}=collisionRoom("clear");
+    const layer=mode==="prop"?"sweepSphereAgainstCellStatics":mode==="body"?"sweepSphereAgainstObjects":
+      mode==="entity"?"sweepSphereAgainstEntities":"sweepSphereAgainstCellMesh";
+    const original=s[layer], wall=3466-(mode==="deep" ? .43 : .48);
+    let contacts=0;
+    s[layer]=(...args)=>{
+      const [x,y,z,X,Y,Z,r]=args;
+      // A short wall beside the start, ending well before the goal.
+      if (Z!==z || Math.min(y,Y)-r>wall || Math.min(x,X)>9611 ||
+          Math.max(x,X)>9611 && y+(Y-y)*(9611-x)/(X-x)>wall+r) return original(...args);
+      const back=y>wall+r;
+      const t=back?(y-wall-r)/(y-Y):0;
+      const point=x+(X-x)*t;
+      contacts++;
+      return {t:back && mode==="second" ? .65 : t,
+        x:mode==="no point"?undefined:point+(mode==="other surface" && back?1:0),y:wall,z,
+        normalX:0,normalY:mode==="reversed" && back?-1:1,normalZ:0,free(){contacts--;}};
+    };
+    const plan=roomPath(s,pose,leg);
+    assert.ok(plan?.touching,mode);
+    assert.equal(plan.via.length>0,mode==="room" || mode==="prop",mode);
+    if (plan.via.length) assert.ok(plan.via[0].y>pose.y);
+    assert.equal(contacts,0);
+    assert.equal(count.freed,count.made);
+    assert.ok(plan.queries<=1024);
   }
 });

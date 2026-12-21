@@ -77,11 +77,12 @@ import { portalSpaceActive, PORTAL_SPACE_MAX_HOLD_MS } from "./portal_gate.js";
 // MoveToPosition stops at a cylinder with a 0.6 m margin. At the
 // Sanamar stairs that left the feet 1.04 m from a 0.45 m waypoint,
 // outside even the fresh completion radius. For measured stairs and
-// the final step into a requested indoor cell, aim past that margin.
+// local turns and the final step into a requested indoor cell, aim
+// past that margin.
 // Test the actual feet against the original waypoint on the intended floor.
 function moveToLeg(h,l,pose) {
   const entering=l.enterCell && pose?.objCellId!==l.lb;
-  if ((l.stair || entering) && !l.portal && isEnvCellId(l.lb) && isEnvCellId(pose?.objCellId) &&
+  if ((l.stair || l.localStep || entering) && !l.portal && isEnvCellId(l.lb) && isEnvCellId(pose?.objCellId) &&
       pose.objCellId>>>16===l.lb>>>16) {
     const dx=l.x-pose.x,dy=l.y-pose.y,d=Math.hypot(dx,dy);
     if (d>(entering ? .05 : .45) && d<=12)
@@ -134,7 +135,7 @@ export class RynthRouter {
   }
 
   /** Begin following `route` (array of {lb,x,y,z,portal?}). */
-  follow(route, { portalAssist = false, continuous = false, previous } = {}) {
+  follow(route, { portalAssist = false, continuous = false, previous, beforeNext } = {}) {
     const leg = route.length === 1 && route[0];
     this._continuous = !!(continuous && leg && !portalAssist && !leg.portal && !leg.stair &&
       !leg.stitch && !leg.edge && leg.lb && !isEnvCellId(leg.lb));
@@ -142,6 +143,7 @@ export class RynthRouter {
       previous === this.route && !this._inPortalSpace());
     if (!continuing) this.settleArrival();
     this.route = route.slice();
+    this._beforeNext = beforeNext;
     this._portalAssist = portalAssist;
     this.leg = 0;
     this.walked = 0;
@@ -181,6 +183,7 @@ export class RynthRouter {
 
   cancel() {
     this.pendingStop = null;
+    this._beforeNext = undefined;
     this._continuous = false;
     const pending = this._cancellation;
     this._cancellation = null;
@@ -236,8 +239,8 @@ export class RynthRouter {
     return this.state === "DONE" || this.state === "FAILED";
   }
 
-  _beginLeg(deferStop = false) {
-    const l = this.route[this.leg];
+  _beginLeg(deferStop = false, advancing = false) {
+    let l = this.route[this.leg];
     if (!l) {
       this.state = "DONE";
       if (deferStop) this.pendingStop = this.route;
@@ -259,6 +262,21 @@ export class RynthRouter {
     if (this._inPortalSpace()) {
       this._enterPortalHold(Date.now(), pose, `up at leg ${this.leg + 1}/${this.route.length}`);
       return;
+    }
+    // A walking policy may see new geometry on arrival. Inspect the
+    // next step before issuing movement, once per advance. A preview
+    // can only insert turns before the original leg or stop the walk.
+    if (advancing && pose && this._beforeNext) {
+      const via = this._beforeNext(pose, l, this.route[this.leg - 1], this.leg === this.route.length - 1);
+      if (via === false) {
+        this.state = "FAILED";
+        this.host.StopCompletely();
+        return false;
+      }
+      if (via?.length) {
+        this.route.splice(this.leg, 0, ...via);
+        l = this.route[this.leg];
+      }
     }
     this.legStartAt = Date.now();
     this.lastReissueAt = Date.now();
@@ -443,7 +461,9 @@ export class RynthRouter {
     // live: routed(4) to a next-room NPC with an unchanged pose, then the
     // straight-line pursue wedged on the wall exactly as before routing).
     const ps = h.GetPursuitStatus ? h.GetPursuitStatus() : { now: 0 };
-    if (ps.now === 2 && d <= arriveM * 2 && !l.portal && elevationOK) {
+    // A local turn was checked with the stated arrival radius. Even a
+    // fresh pursuit completion cannot safely double that radius.
+    if (ps.now === 2 && d <= arriveM * 2 && !l.portal && !l.localStep && elevationOK) {
       this._advance();
       return;
     }
@@ -553,7 +573,7 @@ export class RynthRouter {
       }
     }
     this.leg += 1;
-    this._beginLeg(deferStop);
+    this._beginLeg(deferStop, true);
   }
 
   get status() {
