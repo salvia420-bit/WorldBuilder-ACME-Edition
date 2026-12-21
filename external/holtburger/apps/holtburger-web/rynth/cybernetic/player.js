@@ -121,7 +121,7 @@ export function drivePlayer(c) {
   const distant=new Map();
   let checks=0, answers=0, alternatives=0, alternativeAnswers=0;
   let stackAfter=0, kitUses=0;
-  let lootHold, stalledFoe, closestPortal, pinned, delayedSearch, careRetry;
+  let lootHold, stalledFoe, closestPortal, pinned, delayedSearch, careRetry, missedExit;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
   const blocked = key => m.cooldown[key] > c.now;
@@ -179,6 +179,13 @@ export function drivePlayer(c) {
       model.outcome(g,outcome);
       record(m,g.key,outcome,duration,m.lastXp-g.xp);
     }
+    // A blocked walk to an already travelled exit is distinct from a
+    // rejected use. Reaching the actual room can change the former.
+    if (outcome==="blocked" && !reason && !m.pending && !blocked(g.key) && g.moving &&
+        leavingPortal(g) && outdoorExit(g,g.key) && !g.contactAt && !g.approached &&
+        isEnvCellId(h.snap.pose?.objCellId) && h.snap.pose.objCellId!==g.objCellId &&
+        (h.snap.pose.objCellId>>>16)===(g.objCellId>>>16) && !blocked("exitRoom") && visits.leave())
+      missedExit={key:g.key,guid:g.guid,wcid:g.wcid,cell:g.objCellId,at:c.now,until:c.now+60000};
     if (outcome!=="success") m.cooldown[g.key]=Math.max(m.cooldown[g.key] || 0,c.now+(interrupted?8000:60000));
     if (g.kind==="shop") m.cooldown.market=c.now+180000;
     if (g.kind==="scout" && outcome!=="success") delete m.bearing;
@@ -248,7 +255,7 @@ export function drivePlayer(c) {
     m.recoveringSince=c.now;
     if (m.pending) settle(false);
     armor.interrupt();
-    c.goal=shop=escape=pinned=safe=fight=careRetry=undefined;
+    c.goal=shop=escape=pinned=safe=fight=careRetry=missedExit=undefined;
     refuges.clear();
     m.deathSite=coord(h.snap.pose);
     m.recentDeaths=[...(m.recentDeaths||[]).filter(t=>t>c.now-300000),c.now];
@@ -284,7 +291,7 @@ export function drivePlayer(c) {
     } else c.finish("interrupted");
     model.reset();
     armor.interrupt();
-    shop=escape=pinned=safe=fight=careRetry=undefined;
+    shop=escape=pinned=safe=fight=careRetry=missedExit=undefined;
     refuges.clear();
     delete m.bearing;
     graph=undefined; geometryRetry=0; noRouteSince=undefined;
@@ -547,6 +554,7 @@ export function drivePlayer(c) {
     }
     visits.observe(pose,hp(),stam(),!combat.locked && !combat.underAttack() && !escape &&
       !live.some(p=>p.kind==="creature" && p.distance<24));
+    checkExitRoom(pose);
     returns=returnRoutes(pose);
     if (c.now-lastSurvey>30000) {
       cap(m.visits,2048); cap(m.places,1024); cap(m.types,512); cap(m.vendors,128); cap(m.portals,128);
@@ -609,6 +617,36 @@ export function drivePlayer(c) {
   };
   const travelReady=()=>!blocked("portal") && hp()>.95 && stam()>.8 && !combat.underAttack();
   const visiblePortal=key=>live.some(p=>p.kind==="portal" && objectKey(p)===key);
+  function outdoorExit(p,key) {
+    const record=m.portals[key];
+    return !!(p?.kind==="portal" && p.guid && p.wcid && isEnvCellId(p.objCellId) &&
+      record?.wcid===p.wcid && outdoorLanding(record.cell) && record.from?.objCellId===p.objCellId &&
+      distance(p,record.from)<3);
+  }
+  const leavingPortal=g=>g?.kind==="portal" && g.guid && !g.issued && !g.contactReported &&
+    isEnvCellId(g.objCellId) && (g.departure || g.returnPortal===g.key && outdoorExit(g,g.key) && visits.leave());
+  const supplyChest=g=>g?.kind==="open" && g.action==="open" && g.reason==="supplies" &&
+    g.interaction && !g.issued && g.guid && !g.objective && !g.plan && isEnvCellId(g.objCellId);
+  function checkExitRoom(pose) {
+    const miss=missedExit;
+    if (!miss) return;
+    if (c.now<miss.at || c.now>=miss.until || m.cooldown[miss.key]!==miss.until ||
+        !visits.leave() || !c.portalBook.allows(miss.key) || m.danger[miss.cell]>c.now) {
+      missedExit=undefined;
+      return;
+    }
+    if (pose.objCellId!==miss.cell || pose.cellResolved===false || !travelReady() || m.pending ||
+        escape || rest || combat.locked ||
+        live.some(t=>t.kind==="portal" && t.guid!==miss.guid && t.distance<3)) return;
+    const p=live.find(t=>t.guid===miss.guid && t.wcid===miss.wcid && t.objCellId===miss.cell);
+    if (!outdoorExit(p,miss.key) || p.distance>12 || !clearDeparture(p)) return;
+    // Restore eligibility only. Normal selection and every travel,
+    // identity and contact check still apply before a use or credit.
+    delete m.cooldown[miss.key];
+    m.cooldown.exitRoom=c.now+120000;
+    missedExit=undefined;
+    emit("exit-room",{delay:c.now-miss.at});
+  }
   const clearDeparture=p=>!live.some(t=>t.kind==="creature" && (t.distance<12 || distance(t,p)<12));
   const safeViewLeg=(pose,leg)=>leg?.lb && !(leg.lb!==pose.objCellId && m.danger[leg.lb]>c.now) &&
     !live.some(p=>p.objCellId===leg.lb && (p.kind==="creature" || p.kind==="portal") &&
@@ -814,12 +852,13 @@ export function drivePlayer(c) {
       // A corpse can come back into view after a sampling decision.
       // Leave an older ordinary visit for when the walk passes close by.
       // This supplies no evidence about its contents or the source.
-      if (c.goal?.moving && ["scout","revisit","hunt"].includes(c.goal.kind) &&
+      const exit=!!(c.goal?.moving && leavingPortal(c.goal));
+      if (c.goal?.moving && (exit || ["scout","revisit","hunt"].includes(c.goal.kind)) &&
           !model.freshKill() && c.now-sessionStart>90000 && c.now>=expectedUntil &&
           hp()>=.8 && stam()>=.55 && c.pack().kitUses>=12 && !social.lootTask()) {
         const p=pos || h.TryGetObjectPosition?.(g);
         if (p?.objCellId && distance(h.snap.pose,p)>4) {
-          if (!passed.has(e)) {passed.add(e); emit("search-deferred");}
+          if (!passed.has(e)) {passed.add(e); emit("search-deferred",exit?{exit:true}:undefined);}
           return false;
         }
       }
@@ -1313,6 +1352,13 @@ export function drivePlayer(c) {
     const indoor=isEnvCellId(pose.objCellId);
     const rooms=indoor && graph?.has(pose.objCellId) ? passage.view(graph,passage.observe(live)) : null;
     const reachable=rooms && reachableRooms(rooms,pose.objCellId);
+    // A long exit walk may have stopped at the last doorway. While
+    // that untried exit is still in view, let normal room choices run
+    // before repeating a failed supply stop or spending a recall.
+    const coolingExit=!!(indoor && !escape && !rest && !combat.locked && !combat.underAttack() &&
+      missedExit && missedExit.until>c.now && (loading || reachable?.has(missedExit.cell)) && visits.leave() &&
+      live.some(p=>p.guid===missedExit.guid && p.distance<=24 && outdoorExit(p,missedExit.key) &&
+        clearDeparture(p)));
     const exclude=rooms && !escape && crossingsSeen.excluded();
     const open=exclude && reachableRooms(rooms,pose.objCellId,exclude);
     const from=tile(pose);
@@ -1329,6 +1375,8 @@ export function drivePlayer(c) {
     const options=[];
     const add=(g,priority)=>{
       const d=distance(pose,g);
+      if (coolingExit && supplyChest(g) && m.places[g.key]?.streak>0 &&
+          c.pack().kitUses>=12 && !social.lootTask()) return;
       if (!field && g.accessLead) g={...g,accessLead:false};
       if (field && !g.returnPortal && !g.recheck && !g.untried && !g.repeatVisit && (!committed(g) ||
           g.kind==="portal" || g.kind==="shop" && !g.resupply)) return;
@@ -1492,7 +1540,7 @@ export function drivePlayer(c) {
       // A sighting through a wall can keep suggesting the same impossible
       // hunt. After repeated failures, still protect close defence and
       // any actual exit from the current survey.
-      if (leave && !street && !blocked("recall") && h.GetCurrentCombatMode()===1 &&
+      if (leave && !street && !coolingExit && !blocked("recall") && h.GetCurrentCombatMode()===1 &&
           typeof h.RecallToLifestone==="function" && hp()>=.9 && stam()>=.75 &&
           !live.some(p=>p.kind==="creature" && p.distance<30 &&
             (!stranded || p.distance<5 || p.objCellId===pose.objCellId)) &&
@@ -1683,8 +1731,12 @@ export function drivePlayer(c) {
     m.cooldown.recall=c.now+900000;
     return issue({kind:"recall",key:"recall",reason},()=>h.RecallToLifestone());
   }
+  // Correct only the walk between rooms on the way to an exit or a
+  // supply chest. The original approach and use have their own checks.
+  const canRoute=(g,final=false)=>optionalWalk(g) ||
+    !final && !g.objective && !g.plan && (supplyChest(g) || leavingPortal(g));
   function aroundObstacle(pose,g,leg,final) {
-    if (escape || !optionalWalk(g) || combat.locked || combat.underAttack() ||
+    if (escape || !canRoute(g,final) || combat.locked || combat.underAttack() ||
         !isEnvCellId(pose.objCellId)) return;
     const path=roomPath(h.s,pose,leg,!!g.guid && final);
     if (!path) return;
@@ -1709,7 +1761,7 @@ export function drivePlayer(c) {
     if (turn.step) return [turn.step];
   }
   function followWalk(g,legs) {
-    if (legs.length<2 || !optionalWalk(g) || escape) return router.follow(legs);
+    if (legs.length<2 || !canRoute(g) || escape) return router.follow(legs);
     router.follow(legs,{beforeNext(pose,leg,previous,final) {
       // Inserted turns and their final approach were checked together.
       // Only replan original legs, with the geometry at the new feet.

@@ -8441,3 +8441,242 @@ test("a spent but ineffective retreat kit can have one emergency retry without c
     }
   }
 });
+
+test("a stationary indoor body just past a door pivot needs a unique opposing hit on both checks",()=>{
+  for (const mode of ["straight","angled","too far","lateral","no collision","glancing","behind normal",
+      "corridor wall","unknown","open","ignored","outdoor","other cell","unresolved","other leaf","stairs",
+      "portal","moved","missed again","lost permission","identity","busy","second leaf","not solid","rising"]) {
+    const {pose,c,room,door,legs,router,h,s,state,api,hit,combat,memory}=streetDoorFixture();
+    const a=mode==="angled"?2.09:0,x=Math.cos(a),y=Math.sin(a);
+    const past=mode==="too far"?.31:.22, side=mode==="lateral"?.4:.03;
+    if (mode!=="outdoor") pose.objCellId=room;
+    if (mode==="unresolved") pose.cellResolved=false;
+    Object.assign(door,{objCellId:mode==="other cell"?room+3:pose.objCellId,
+      x:pose.x-past*x-side*y,y:pose.y-past*y+side*x});
+    c.goal={kind:"portal",guid:94,wcid:95,objCellId:room+2,returnPortal:"portal"};
+    legs.splice(0,legs.length,
+      {x:pose.x+2*x,y:pose.y+2*y,z:pose.z+(mode==="rising"?1:0),lb:room+1,
+        stair:mode==="stairs",portal:mode==="portal",...(mode==="other leaf" && {passage:{guid:92}})},
+      {x:pose.x+4*x,y:pose.y+4*y,z:pose.z,lb:room+2,portal:true});
+    router.follow(legs);
+    let collision=mode!=="no collision",attempt;
+    if (mode==="not solid") h.TryGetObjectState=()=>0;
+    if (mode==="ignored") h.TryGetObjectState=()=>0x10010;
+    if (mode==="open") state.open=true;
+    if (mode==="unknown") state.permission=undefined;
+    s.sweepSphereAgainstEntities=(x0,y0,z,u,v,w,r)=>{
+      assert.equal(r,.28);
+      if (!collision) return;
+      const depth=mode==="corridor wall"?.75:.19, normal=mode==="behind normal"?1:mode==="glancing"?-.1:-1;
+      return {...hit(depth/Math.hypot(u-x0,v-y0)),normalX:normal*x,normalY:normal*y,normalZ:0};
+    };
+    const run=ms=>{
+      c.now=memory.elapsed=ms;
+      const others=mode==="second leaf"?[{...door,guid:93,y:door.y+.18}]:[];
+      return api.handle(null,pose,api.observe([door,...others]),()=>{api.reset();router.cancel();},p=>{attempt=p;});
+    };
+    run(500);
+    assert.equal(router.state,"WALK",mode);
+    run(1000);
+    assert.equal(attempt,undefined,mode);
+    if (mode==="moved") pose.y+=.15;
+    if (mode==="missed again") collision=false;
+    if (mode==="lost permission") state.permission=false;
+    if (mode==="identity") door.wcid++;
+    if (mode==="busy") combat.attacker=85;
+    run(1600);
+    assert.equal(attempt,undefined,mode);
+    run(1850);
+    assert.equal(!!attempt,["straight","angled"].includes(mode),mode);
+    if (attempt) {
+      assert.equal(attempt.guid,door.guid);
+      assert.equal(attempt.source,"physics");
+      assert.equal(attempt.pressed,true);
+      assert.equal(attempt.street,undefined);
+    }
+    assert.equal(state.freed,state.made,mode);
+  }
+});
+
+test("an actual interior exit walk defers distant ordinary searches with the usual exceptions",()=>{
+  for (const mode of ["depart","previous","fresh","task","close","needed","hurt","low stamina",
+      "still paying","unknown","entrance","other landing","pending","only seen"]) {
+    const loot={enabled:true,state:"SCAN"},f=scene({},[],freshMemory(794),loot);
+    const {c,h,memory,events}=f,{pose}=h.snap;
+    pose.objCellId=0x55120102;
+    f.tick(1000);
+    c.pack=()=>({free:18,kitUses:mode==="needed"?5:15});
+    const key="portal:66:"+pose.objCellId;
+    const p={...pose,kind:"portal",key,guid:50,wcid:66,moving:true};
+    memory.portals[key]={from:{...pose},wcid:66,cell:mode==="other landing"?pose.objCellId+1:0x44120002};
+    if (mode==="unknown") delete memory.portals[key];
+    c.award({pose,wcid:83,creatureLevel:12,gain:660});
+    c.now=memory.elapsed=mode==="still paying"?98000:150000;
+    c.goal={...p,returnPortal:key};
+    if (mode==="depart") c.goal={...p,departure:"dry interior"};
+    if (mode==="entrance") c.goal={...p,objCellId:0x44120001};
+    if (mode==="pending") c.goal.issued=true;
+    if (mode==="only seen") c.goal.moving=false;
+    if (mode==="fresh") c.interactions.model.kill(undefined,false);
+    if (mode==="task") c.interactions.lootTask=()=>true;
+    if (mode==="hurt") c.stats.vitals[1].current=77;
+    if (mode==="low stamina") c.stats.vitals[3].current=50;
+    const e={},position={...pose,x:pose.x+(mode==="close"?1:9)};
+    h.TryGetObjectPosition=()=>position;
+    const skip=mode==="depart" || mode==="previous";
+    for (let n=0;n<2;n++) assert.equal(loot.allowSearch(77,e,position),!skip,mode);
+    assert.equal(events.filter(e=>e.type==="search-deferred" && e.exit).length,skip?1:0,mode);
+    assert.equal(c.goal.key,key);
+  }
+});
+
+test("a blocked exit approach can be reconsidered after actually entering its room",()=>{
+  for (const mode of ["arrival","not there","nearby room","denied","identity","moved","vanished",
+      "use sent","contact","blocked use","timeout","new warning","hurt","attacked","paid","expired",
+      "changed delay","unknown landing","indoor landing","same cell","wrong goal","second miss",
+      "near","unresolved","another portal"]) {
+    const rows={},f=scene(rows),{memory:m,h,c,combat,events}=f,{pose}=h.snap;
+    const here=0x44330111,there=here+1;
+    pose.objCellId=here;
+    f.tick(500);
+    c.award({pose,wcid:52,creatureLevel:8,gain:500});
+    c.now=m.elapsed=145000;
+    assert.equal(c.voyages.leave(),"dry interior");
+    const p={...pose,objCellId:there,x:pose.x+6},key="portal:713:"+there;
+    rows[20]={wcid:713,flags:0x40000,itemType:65536};
+    h.TryGetObjectPosition=()=>({...p});
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:1}}});
+    if (mode!=="unknown landing") m.portals[key]={from:{...p},cell:mode==="indoor landing"?here:0x1107000a,wcid:713,at:500};
+    const goal={...p,key,guid:20,wcid:713,kind:"portal",moving:true,
+      returnPortal:key,start:c.now-21000,distance:35,xp:m.lastXp};
+    if (mode==="same cell") pose.objCellId=there;
+    if (mode==="wrong goal") delete goal.returnPortal;
+    if (mode==="use sent") goal.issued=true;
+    if (mode==="contact") goal.contactReported=true;
+    c.goal={...goal};
+    c.finish(mode==="timeout"?"timeout":"blocked",mode==="blocked use"?"no-contact":undefined);
+    const until=m.cooldown[key];
+    assert.equal(until,205000,mode);
+    f.tick(146000);
+    assert.equal(m.cooldown[key],until,mode);
+    if (mode==="denied") c.portalBook.deny(key,"quest-required");
+    if (mode==="identity") rows[20].wcid++;
+    if (mode==="moved") p.x+=4;
+    if (mode==="vanished") delete rows[20];
+    if (mode==="new warning") m.danger[there]=188000;
+    if (mode==="hurt") c.stats.vitals[1].current=57;
+    if (mode==="attacked") combat.attacker=57;
+    if (mode==="paid") c.award({pose,wcid:52,creatureLevel:8,gain:500});
+    if (mode==="changed delay") m.cooldown[key]+=30000;
+    if (mode!=="not there") pose.objCellId=mode==="nearby room"?there+1:there;
+    if (mode==="near" || mode==="another portal") pose.x=p.x-2;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="another portal") rows[21]={...rows[20],wcid:714};
+    c.now=m.elapsed=mode==="expired"?206000:151000;
+    f.tick(c.now);
+    const retry=mode==="arrival" || mode==="second miss" || mode==="near";
+    assert.equal(events.filter(e=>e.type==="exit-room").length,retry?1:0,mode);
+    assert.equal(m.cooldown[key],retry || mode==="expired"?undefined:mode==="changed delay"?235000:until,mode);
+    assert.deepEqual(f.calls,[],mode);
+    if (mode==="second miss") {
+      pose.objCellId=here;
+      c.goal={...goal};
+      c.finish("blocked");
+      pose.objCellId=there;
+      f.tick(160000);
+      assert.equal(m.cooldown[key],211000);
+      assert.equal(events.filter(e=>e.type==="exit-room").length,1);
+    }
+  }
+});
+
+test("a cooling exit approach leaves time to explore its room before another failed chest or recall",async t=>{
+  const old=globalThis.__hbSceneWasm;
+  t.after(()=>{if(old===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
+  for (const mode of ["defer","new chest","short","not leaving","different","previous use","missing"]) {
+    const {c,h,pose,now,rows,step,memory:m}=interior("distant");
+    const a=pose.objCellId,b=a+1,key="portal:711:"+b;
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+      {cellId:a,cellOriginX:pose.x,cellOriginY:pose.y,cellOriginZ:pose.z,takePortalCellIds:()=>[b]},
+      {cellId:b,cellOriginX:pose.x+10,cellOriginY:pose.y,cellOriginZ:pose.z,takePortalCellIds:()=>[a]}
+    ]};
+    c.award({pose,wcid:145,creatureLevel:15,gain:700});
+    const portal={...pose,objCellId:b,x:pose.x+12};
+    const position=h.TryGetObjectPosition;
+    h.TryGetObjectPosition=id=>id===73?portal:position(id);
+    if (mode!=="missing") rows[73]={wcid:mode==="different"?713:711,flags:0x40000,itemType:65536};
+    rows[82]={name:"Blank Coffer",wcid:724,flags:21,itemType:512,distance:14};
+    const when=now+(mode==="not leaving"?65000:150000);
+    c.now=m.elapsed=when;
+    m.progress=when-5000;
+    if (mode==="short") c.pack=()=>({free:20,kitUses:4});
+    if (mode!=="new chest") m.places["open:724:"+a]={outcome:"unconfirmed",at:when-121000,
+      failures:1,streak:1,success:0,cost:1500};
+    m.portals[key]={from:{...portal},wcid:711,cell:0x44550003,at:now-5000};
+    c.goal={...portal,key,guid:73,wcid:711,kind:"portal",moving:true,issued:mode==="previous use",
+      returnPortal:key,start:when-21000,distance:35,xp:m.lastXp};
+    c.finish("blocked");
+    let recalled=0;
+    h.RecallToLifestone=()=>!!++recalled;
+    step(when+500);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(when+1500);
+    assert.equal(recalled,0,mode);
+    assert.equal(c.goal?.kind,mode==="defer"?"scout":"open",mode);
+    if (mode==="defer") {
+      assert.equal(c.goal.objCellId,b);
+      assert.equal(m.cooldown[key],when+60000);
+      Object.assign(pose,{objCellId:b,x:portal.x-6});
+      step(when+4500);
+      assert.equal(m.cooldown[key],undefined);
+    }
+  }
+});
+
+test("room A* can correct the middle of a departure or chest walk without issuing the final action",async t=>{
+  const old=globalThis.__hbSceneWasm;
+  t.after(()=>{if(old===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
+  for (const mode of ["chest","departure","defence","task","issued","contact","approach"]) {
+    const {pose,s,to,count}=collisionRoom("prop");
+    const here=pose.objCellId,start=here-1,end=to+1,moves=[];
+    const portal=["departure","contact","approach"].includes(mode);
+    const rows={17:portal?{wcid:81,flags:0x40000,itemType:65536}:
+      {name:"Unused Chest",wcid:55,flags:21,itemType:512}};
+    const {h,c,step,memory,events,combat,calls}=scene(rows,[],undefined,undefined,true);
+    const position={...pose,x:23,objCellId:end};
+    Object.assign(h.snap.pose,{...pose,objCellId:start,x:4});
+    Object.assign(h,{TryGetPlayerPose:()=>h.snap.pose,TryGetObjectPosition:()=>position,
+      TryGetObjectAppraisal:guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:1}}}),
+      MoveToPosition:(...a)=>!!moves.push(a),StopCompletely:()=>moves.push(["stop"]),
+      GetPursuitStatus:()=>({now:2})});
+    const row=(cellId,x,links)=>({cellId,cellOriginX:9600+x,cellOriginY:3466,cellOriginZ:1,
+      takePortalCellIds:()=>links,takePortalDoorways:()=>[]});
+    memory.visits[here]=1;
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+      row(start,4,[here]),row(here,10,[start,to]),row(to,18,[here,end]),row(end,23,[to])]};
+    if (portal) c.voyages.leave=()=>"dry interior";
+    step(0);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(500);
+    const {router}=c.bot;
+    assert.equal(c.goal?.kind,portal?"portal":"open",mode);
+    assert.equal(c.goal.guid,17,mode);
+    const last={...router.route.at(-1)};
+    assert.deepEqual(router.route.slice(0,2).map(l=>l.lb),[here,to],mode);
+    if (mode==="task") c.goal.objective=true;
+    if (mode==="defence") combat.attacker=91;
+    if (mode==="issued") c.goal.issued=true;
+    if (mode==="contact") c.goal.contactReported=true;
+    if (mode==="approach") delete c.goal.departure;
+    h.s=s;
+    Object.assign(h.snap.pose,pose);
+    router.tick();
+    const use=mode==="departure" || mode==="chest";
+    assert.equal(!!router.route[router.leg].localStep,use,mode);
+    assert.equal(events.filter(e=>e.type==="room-path" && e.steps>0).length,use?1:0,mode);
+    assert.deepEqual(last,router.route.at(-1),mode);
+    assert.equal(c.goal.guid,17);
+    assert.deepEqual(calls,[]);
+    assert.equal(count.freed,count.made);
+  }
+});
