@@ -7515,3 +7515,173 @@ test("an outdoor retreat hands off a chase and tries fresh escape turns under ac
     assert.equal(turns().length,2);
   }
 });
+
+test("retreat stalls count walking time outside bounded healing waits, including a receipt",()=>{
+  for (const mode of ["confirmed","pending","moving"]) {
+    const kit={guid:93,wcid:94,itemType:128,flags:0x10000,stackSize:1,equipMask:0};
+    const f=scene({1:{name:"1",flags:20,wcid:433,level:20,distance:2}},[kit]);
+    const {c,h,combat,events,step}=f, hp=c.stats.vitals[1];
+    const {s}=flightFixture();
+    s.terrainHeightAt=()=>1;
+    h.s=s;
+    let charges=10;
+    h.GetPlayerId=()=>91;
+    h.TryGetObjectIntProperty=(g,k)=>k===1?(g===93?kit.itemType:16):g===93 && k===92?charges:undefined;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{Structure:10},floats:{HealkitMod:1}}});
+    h.UseItemOnTarget=()=>true;
+    hp.current=39;
+    combat.attacker=1;
+    step(500);
+    assert.ok(f.memory.pending.retreat);
+    const route=c.bot.router.route;
+    const turns=()=>events.filter(e=>e.type==="escape-turn" && e.reason==="stalled");
+    step(2100);
+    if (mode==="moving") h.snap.pose.x+=3;
+    if (mode!=="pending") { hp.current=98;charges--; }
+    step(2500);
+    assert.equal(!!f.memory.pending,mode==="pending");
+    const due=mode==="pending"?5000:4000;
+    step(due-300);
+    assert.equal(turns().length,0,mode);
+    assert.equal(c.bot.router.route,route,mode);
+    step(due);
+    assert.equal(turns().length,1,mode);
+    assert.ok(c.bot.router.route[0].escapeStep,mode);
+    hp.current=98;
+    step(15600);
+    assert.equal(events.filter(e=>e.type==="retreat-end").length,1,mode);
+  }
+});
+
+test("a pursuer after a long retreat permits only measured close defence during recovery",()=>{
+  for (const mode of ["defend","estimated","distant","wrong","too strong","hurt","drained","pending",
+    "short","no attack","expired","moved","lost contact","arrived","interior"]) {
+    const rows={1:{name:"1",flags:20,wcid:31,level:15,distance:1},
+      2:{name:"2",flags:20,wcid:32,level:mode==="too strong"?34:18,distance:mode==="distant"?3.5:2}};
+    const f=scene(rows), {c,combat,h,memory,events}=f;
+    const pose=h.snap.pose;
+    if (mode==="estimated") {
+      memory.types[32]={level:18,at:0};
+      delete rows[2].level;
+    }
+    combat.attacker=mode==="wrong"?3:2;
+    c.stats.vitals[1].current=49;
+    f.step(1000);
+    pose.x+=mode==="short"?24:45;
+    c.stats.vitals[1].current=mode==="hurt"?77:87;
+    c.stats.vitals[3].current=mode==="drained"?40:60;
+    if (mode==="no attack") combat.attacker=undefined;
+    if (mode==="interior") pose.objCellId=0x32120103;
+    f.tick(16100);
+    const end=events.find(e=>e.type==="retreat-end");
+    assert.equal(!!end?.followed,!["short","no attack","interior"].includes(mode),mode);
+    assert.ok(!end?.blocked,mode);
+    f.tick(17800);
+    assert.equal(combat.allowTarget(2,2),false,mode);
+    if (mode==="moved") pose.x+=2;
+    if (mode==="lost contact") combat.attacker=undefined;
+    if (mode==="arrived") c.arrived(pose.objCellId);
+    f.tick(mode==="expired"?47000:18300);
+    if (mode==="lost contact") combat.attacker=2;
+    if (mode==="pending") memory.pending={kind:"heal"};
+    assert.equal(combat.allowTarget(1,1),false,mode);
+    assert.equal(combat.allowTarget(2,rows[2].distance),mode==="defend",mode);
+    if (mode==="defend") {
+      combat.locked=2;
+      f.tick(19000);
+      assert.ok(events.some(e=>e.type==="field-lock" && e.followed && !e.cornered && e.recovering));
+    }
+  }
+});
+
+test("a public healer flag is an appraisal lead even on miscellaneous or unfamiliar drops",()=>{
+  for (const mode of ["misc","other","ordinary","unknown","protected","empty","missing","carried","room","learned"]) {
+    const loot={enabled:true,state:"SCAN"};
+    const held={guid:11,wcid:43,itemType:128,flags:0x10000,equipMask:0,stackSize:1};
+    const f=scene({},[held],freshMemory(91),loot);
+    const {h}=f;
+    h.TryGetPackRoom=()=>({freeItemSlots:mode==="room"?8:11});
+    h.TryGetObjectWcid=g=>g===11 || mode==="learned"?43:44;
+    h.TryGetObjectDescFlags=g=>g===11 || !["ordinary","learned"].includes(mode)?0x10000:4;
+    h.TryGetObjectIntProperty=(g,k)=>k===1?g!==11 && mode==="other"?2048:128:undefined;
+    h.TryGetObjectAppraisal=guid=>guid!==11 && mode==="unknown"?null:{guid,identifySuccess:true,properties:{
+      ints:{Structure:guid===11?(mode==="carried"?12:3):mode==="empty"?0:16},
+      bools:{Retained:guid!==11 && mode==="protected"},
+      floats:{HealkitMod:guid!==11 && mode==="missing"?0:1}
+    }};
+    f.tick(1000);
+    assert.deepEqual(f.memory.kitTypes,[43]);
+    assert.equal(loot.classify(9),["misc","other","learned"].includes(mode)?"pickup":
+      mode==="unknown"?"pending":"skip",mode);
+    assert.equal(loot.allowPickup(9),["misc","other","learned"].includes(mode),mode);
+  }
+});
+
+test("a safe supply stop can compete with a productive hunt but yields to danger and reserves",()=>{
+  for (const mode of ["clear","pressured","foe","reserve","space","early","stale","range","busy","cooldown","cancel"]) {
+    const rows={81:{flags:516,wcid:903,itemType:16,distance:mode==="range"?31:18,name:"Stranger"}};
+    const held={guid:11,wcid:43,itemType:128,flags:0x10000,equipMask:0,stackSize:1};
+    const f=scene(rows,[held]), {c,h,combat,memory}=f;
+    const now=mode==="early"?80000:101000;
+    if (mode==="foe") rows[2]={flags:20,wcid:65,distance:33,name:"2",level:19};
+    if (mode==="pressured") combat.attacker=1;
+    if (mode==="busy") c.stats.vitals[3].current=65;
+    if (mode==="space") h.TryGetPackRoom=()=>({freeItemSlots:4});
+    h.TryGetObjectAppraisal=guid=>mode==="stale"?null:{guid,identifySuccess:true,properties:{
+      ints:{Structure:mode==="reserve"?6:4},floats:{HealkitMod:1}}};
+    memory.sites.here={...h.snap.pose,x:50,at:now-1000,kills:1,xp:100};
+    memory.progress=now-1000;
+    if (mode==="cooldown") memory.cooldown.market=now+1500;
+    f.step(now);
+    const win=mode==="clear" || mode==="cancel";
+    assert.equal(c.goal?.kind==="shop",win,mode);
+    if (!win) continue;
+    assert.ok(f.events.some(e=>e.kind==="shop" && e.field && e.resupply),mode);
+    rows[81].distance=2;
+    if (mode==="cancel") rows[2]={flags:20,wcid:35,distance:15,name:"2",level:25};
+    f.step(now+750);
+    assert.deepEqual(f.calls,mode==="clear"?[["use",81]]:[],mode);
+  }
+});
+
+test("stock from an opened vendor still needs its own appraisal, price and two receipts",()=>{
+  for (const mode of ["flag","learned","unknown","ignored","protected","empty","expensive","threat","reserve"]) {
+    const rows={81:{flags:516,wcid:903,itemType:16,distance:2,name:"Stranger"}};
+    const held={guid:11,wcid:43,itemType:128,flags:0x10000,equipMask:0,stackSize:1};
+    const money={guid:12,wcid:88,itemType:64,stackSize:100};
+    const f=scene(rows,[held,money]), {h,memory,ids,step,calls}=f;
+    const stock={itemGuid:83,wcid:mode==="learned"?43:906,itemType:2048,stackSize:1,value:mode==="expensive"?12:4};
+    const other={itemGuid:82,wcid:904,itemType:128,stackSize:1,value:5};
+    const vendor={vendorGuid:81,alternateCurrencyWcid:88,sellMultiplier:2,items:[other,stock]};
+    const flag=h.TryGetObjectDescFlags;
+    h.TryGetObjectDescFlags=g=>g===83 && mode!=="learned" && mode!=="ignored"?0x10000:flag(g);
+    h.TryGetVendorState=()=>vendor;
+    h.TryGetVendorProfile=()=>null;
+    h.BuyFromVendor=(guid,items,currency)=>!!calls.push(["buy",guid,items,currency]);
+    let appraised=false;
+    h.TryGetObjectAppraisal=guid=>guid===11 || (guid===83 && appraised)?{guid,identifySuccess:true,properties:{
+      ints:{Structure:guid===11?(mode==="reserve"?12:4):mode==="empty"?0:16},
+      bools:{Retained:guid===83 && mode==="protected"},floats:{HealkitMod:1}}}:null;
+    step(101000);
+    assert.equal(memory.pending?.kind,"shop",mode);
+    assert.deepEqual(calls,[["use",81]]);
+    memory.pending.opened=true;
+    step(101500);
+    assert.equal(ids[0],mode==="ignored"?82:83,mode);
+    assert.equal(memory.pending,null);
+    appraised=mode!=="unknown";
+    if (mode==="threat") f.combat.attacker=1;
+    step(102500);
+    const buys=["flag","learned"].includes(mode);
+    assert.equal(memory.pending?.kind==="buy",buys,mode);
+    if (!buys) {assert.equal(calls.length,1);continue;}
+    assert.deepEqual(calls[1],["buy",81,[{itemGuid:83,amount:1}],88]);
+    f.inventory.push({...stock,guid:96});
+    step(103000);
+    assert.equal(memory.metrics.purchases,0);
+    money.stackSize-=8;
+    f.tick(103500);
+    assert.equal(memory.metrics.purchases,1);
+    assert.equal(memory.pending,null);
+  }
+});

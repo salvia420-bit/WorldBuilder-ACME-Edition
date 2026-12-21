@@ -150,10 +150,21 @@ export function upgrade(items, known, stats, blocked) {
 // The same appraisal and wear checks apply on the ground and in the pack.
 // Leave space for requests and recovery. Never discard anything to make room.
 export const roomForDrops=free=>free>8;
-export function ordinaryDrop(h,guid,items,known,stats,free) {
+// The category and the public description use different bit fields.
+// Food and healer flags can prompt an appraisal in any ordinary category.
+export const supplyFlags=0x18000;
+function needSupply(known,role) {
+  let supply=0;
+  for (const stock of known.values()) if (stock.role===role)
+    supply+=role==="kit" ? stock.charges : stock.stackSize || 1;
+  return supply<(role==="kit"?12:4);
+}
+export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes) {
   const type=h.TryGetObjectIntProperty(guid,1);
   const wcid=h.TryGetObjectWcid(guid);
-  if (!roomForDrops(free) || !wcid || ![1,2,4,32,64,128,0x400000].includes(type)) return "skip";
+  if (!roomForDrops(free) || !wcid || !(type>0)) return "skip";
+  const flagged=h.TryGetObjectDescFlags(guid)&supplyFlags || kitTypes?.includes(wcid);
+  if (!flagged && ![1,2,4,32,64,128,0x400000].includes(type)) return "skip";
   const same=items.filter(i=>i.wcid===wcid);
   if (type===64) {
     const size=h.TryGetObjectIntProperty(guid,12);
@@ -161,8 +172,7 @@ export function ordinaryDrop(h,guid,items,known,stats,free) {
   }
   const gear=[1,2,4].includes(type);
   if (gear && free<=12) return "skip";
-  const flags=h.TryGetObjectDescFlags(guid);
-  if (type===128 && !(flags&0x8000)) {
+  if (type===128 && !flagged) {
     // Novel miscellaneous items can establish a source. Stop taking
     // samples once there are two, or when pack space is at a premium.
     return free>48 && same.length<2?"pickup":"skip";
@@ -180,12 +190,7 @@ export function ordinaryDrop(h,guid,items,known,stats,free) {
     const next=upgrade([...competing,row],candidates,stats,()=>false);
     return next?.guid===guid?"pickup":"skip";
   }
-  if (!row.role) return "skip";
-  const kit=row.role==="kit";
-  let supply=0;
-  for (const stock of known.values()) if (stock.role===row.role)
-    supply+=kit?stock.charges:stock.stackSize || 1;
-  return supply<(kit?12:4)?"pickup":"skip";
+  return row.role && needSupply(known,row.role)?"pickup":"skip";
 }
 
 export function balance(h, items, currency) {
@@ -202,15 +207,21 @@ export function balance(h, items, currency) {
 export function trade(vendor, profile, items, known, loot, money, offers, free) {
   if (!Number.isSafeInteger(money) || money<0 || !vendor || vendor.alternateCurrencyWcid == null) return;
   const currency = vendor.alternateCurrencyWcid;
+  let purchase;
   for (const i of vendor.items) {
     const row = offers.get(i.itemGuid);
-    if (!row?.role || row.wcid!==i.wcid || !i.wcid || i.wcid===currency || !i.itemGuid ||
+    if (!row?.role || row.protectedItem || row.wcid!==i.wcid || !i.wcid || i.wcid===currency || !i.itemGuid ||
+        !needSupply(known,row.role) || (row.role==="kit" && !(row.charges>0)) ||
         !(vendor.sellMultiplier>0 && i.value>0 && free>4) || i.stackSize!==1) continue;
     const cost = vendorPurchasePrice(i,vendor,1);
     const count = items.filter(x=>x.wcid===i.wcid).reduce((n,x)=>n+x.stackSize,0);
-    if (Number.isSafeInteger(cost) && cost>0 && cost<=money/5 && count<2)
-      return {kind:"buy",item:i.itemGuid,wcid:i.wcid,currency,money,cost,count};
+    if (Number.isSafeInteger(cost) && cost>0 && cost<=money/5 && count<2) {
+      const order={kind:"buy",item:i.itemGuid,wcid:i.wcid,currency,money,cost,count};
+      if (row.role==="kit") return order;
+      purchase ??= order;
+    }
   }
+  if (purchase) return purchase;
   if (currency || !(vendor.buyMultiplier>0) || !profile || profile.vendorGuid!==vendor.vendorGuid) return;
   for (const item of items) {
     const row = known.get(item.guid);

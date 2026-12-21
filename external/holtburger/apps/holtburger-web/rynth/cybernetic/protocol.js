@@ -4,6 +4,7 @@ import * as wasm from "../../pkg/holtburger_web.js";
 import { createLandblockStream } from "../../app/landblock_stream.js";
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
 import { motion } from "./player_motion.js";
+import { collisionCell, collisionWindow } from "./protocol_collision.js";
 
 export async function connect(account, password, {bridge, host, port}) {
   await wasm.default();
@@ -13,6 +14,7 @@ export async function connect(account, password, {bridge, host, port}) {
   // start_session resolves only after receiving the character list.
   window.__bootState = "char-list-ready";
   const stream = createLandblockStream({ ...wasm, __hbWasmNs: wasm, METERS_PER_LANDBLOCK: 192, entityMap: new Map() });
+  const retain=collisionWindow(wasm.enqueueClearLandblockCollision, window.__onLandblockEvicted);
   let region, retry = 0;
   function pump() {
     for (const event of h.poll_events()) {
@@ -25,13 +27,11 @@ export async function connect(account, password, {bridge, host, port}) {
       try { motion(h,update); } finally { update.free(); }
     }
     h.tickMovement();
-    const pose = h.getLocalPlayerPose();
-    if (!pose) return;
-    const cell = pose.landblockId >>> 0;
-    pose.free();
+    const cell = collisionCell(h);
     if (!cell || (cell >>> 16 === region && performance.now() < retry)) return;
     region = cell >>> 16;
     retry = performance.now() + 10000;
+    retain(cell);
     for (const load of [stream.ensureCellContainersForLandblock, stream.ensureTerrainAroundLandblock,
       stream.ensureBuildingAabbsAroundLandblock]) load(cell).catch(() => { retry = performance.now() + 2000; });
   }

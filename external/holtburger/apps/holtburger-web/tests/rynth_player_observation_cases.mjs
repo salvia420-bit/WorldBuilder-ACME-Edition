@@ -1338,3 +1338,57 @@ test("casting comparisons exclude travel, unsent, late and pre-training receipts
     assert.equal(w.m.magic.tools[41].costs,undefined);
   }
 });
+
+test("aging keeps only classified fights and preserves costs per fight",()=>{
+  for (const legacy of [false,true]) {
+    const {c,db,study,enter,pay}=arena();
+    for (let k=0;k<32;k++) {
+      const actor=enter();
+      study.event({kind:K.VITAL_STAMINA,u32:31,u32b:50,f32:41});
+      if (k<27) pay(actor);
+      else { c.now+=2000;study.finish(k===27?"deaths":k===28?"retreats":"lost"); }
+    }
+    const rows=[db.profiles["781/2"],db.baselines[2]];
+    // Older saves can contain a denominator left over from an earlier
+    // rounding step. It must not become a win or a new observation.
+    if (legacy) for (const row of rows) row.v[4]--;
+    const actor=enter();
+    study.event({kind:K.VITAL_STAMINA,u32:31,u32b:50,f32:41});
+    pay(actor);
+    for (const row of rows) {
+      const r=metrics(row);
+      assert.equal(r.bouts,15);
+      assert.equal(r.wins,14);
+      assert.equal(r.paid,14);
+      assert.equal(r.lost,1);
+      assert.equal(r.ms,2000*r.bouts);
+      assert.equal(r.stamina,200*r.bouts);
+      assert.equal(r.xpPerSecond,150);
+    }
+    for(let i=0;i<128;i++) pay(enter());
+    for (const row of rows) {
+      const r=metrics(row);
+      assert.equal(r.bouts,r.wins);
+      assert.equal(r.bouts,r.paid);
+      assert.equal(r.lost+r.deaths+r.retreats,0);
+      assert.ok(r.bouts<=32);
+    }
+    assert.equal(db.bouts,161);
+    assert.equal(db.paid,156);
+    assert.equal(db.xp,156*300);
+  }
+});
+
+test("an aged paid subset cannot outlast the fights that contain it",()=>{
+  const {c,db,study,enter,pay}=arena();
+  for (let i=0;i<30;i++) pay(enter(),300,30000);
+  for (const result of ["lost","retreats"]) {
+    enter(); c.now+=500; study.finish(result);
+  }
+  pay(enter(),300,500);
+  const r=metrics(db.baselines[2]);
+  assert.equal(r.paid,16);
+  assert.equal(r.bouts,16);
+  assert.equal(r.ms,r.paidMs);
+  assert.equal(r.ms,450500);
+});

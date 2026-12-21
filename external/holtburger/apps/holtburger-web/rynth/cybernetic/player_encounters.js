@@ -47,13 +47,26 @@ function sourceMetrics([hits,evades,resists,misses,damage,critical,pressure,samp
 // When rounding a decayed count down, reduce its associated sum in
 // proportion. Otherwise one old hit can leave damage behind after its
 // sample has vanished, inflating the next measurement.
-function age(v,pairs) {
+function age(v,pairs,encounter=false) {
   const old=v.slice();
   for (let i=0;i<v.length;i++) v[i]=Math.floor(old[i]/2);
+  // A rounded half of the total can exceed the sum of the four
+  // rounded outcomes. That discrepancy can survive every later decay,
+  // even after an uninterrupted run of wins. Keep only counted bouts.
+  if (encounter) v[index.bouts]=v[index.wins]+v[index.retreats]+v[index.deaths]+v[index.lost];
   for (const [sum,n] of pairs) v[sum]=old[n]>0 ? Math.round(old[sum]*v[n]/old[n]) : 0;
+  if (encounter) {
+    // The fights with an XP receipt have their own clock. Account for
+    // the remaining time separately so a subset cannot outlast the total.
+    const other=old[index.bouts]-old[index.paid];
+    const elapsed=Math.max(0,old[index.ms]-old[index.paidMs]);
+    v[index.ms]=v[index.paidMs]+(other>0 ?
+      Math.round(elapsed*(v[index.bouts]-v[index.paid])/other) : 0);
+  }
 }
 const sourcePairs=[[4,0],[6,7]];
 const rowPairs=[[index.xp,index.paid],[index.paidMs,index.paid],
+  [index.health,index.bouts],[index.stamina,index.bouts],[index.mana,index.bouts],
   [index.damage,index.landed],[index.taken,index.received],[index.pressure,index.pressureN]];
 const keyOf=(wcid,mode)=>wcid+"/"+mode;
 const valid=(row,now,level,opponent)=>row && now>=row.at && now-row.at<STALE &&
@@ -100,7 +113,7 @@ function update(table,key,now,level,enemy,fight) {
   else if (!row.enemy && enemy) row.enemy=enemy;
   const v=row.v;
   if (v[index.bouts]>=32) {
-    age(v,rowPairs);
+    age(v,rowPairs,true);
     if (row.paidMeasured) row.paidMeasured=Math.floor(row.paidMeasured/2);
     for (const mode in row.sources) age(row.sources[mode],sourcePairs);
   }
