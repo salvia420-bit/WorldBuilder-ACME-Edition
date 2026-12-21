@@ -2443,6 +2443,40 @@ test("an observed handover can justify one fresh interaction with a previously r
   }
 });
 
+test("combat during an outdoor walk leaves the route unjudged and keeps the retry delay",()=>{
+  for (const kind of ["scout","revisit"]) {
+    const {c,memory:m,step,events}=scene({});
+    step(51000);
+    const g=c.goal;
+    assert.equal(g.region,"outside");
+    const key=kind+":walk";
+    Object.assign(g,{key,kind});
+    const before={at:2000,success:1,failures:2,streak:2,cost:3600,outcome:"blocked"};
+    m.places[key]={...before};
+    c.finish("contact");
+    assert.equal(c.goal,undefined);
+    assert.deepEqual(m.places[key],before);
+    assert.equal(m.cooldown[key],111000);
+    assert.ok(events.some(e=>e.type==="outcome" && e.key===key && e.outcome==="contact"));
+    c.goal={...g};
+    c.finish("blocked");
+    assert.equal(m.places[key].failures,3);
+    assert.equal(m.places[key].streak,3);
+    assert.equal(m.cooldown[key],171000);
+  }
+});
+
+test("a first encounter preserves outdoor exploration without claiming arrival",()=>{
+  const {c,memory:m,step,events}=scene({});
+  step(51000);
+  const {key,kind}=c.goal;
+  assert.equal(kind,"scout");
+  c.finish("contact");
+  assert.equal(m.places[key],undefined);
+  assert.equal(m.cooldown[key],111000);
+  assert.equal(events.filter(e=>e.type==="outcome" && e.key===key).length,1);
+});
+
 test("combat on an interaction route does not count as a refusal or waive travel safety",()=>{
   const m=freshMemory(12), key="portal:902:400,144";
   m.progress=50000;
@@ -3204,6 +3238,68 @@ test("a quest denial survives restart and only a later confirmed handover lifts 
     assert.equal(m.cooldown[key]>51000,!eligible);
     assert.deepEqual(f.ids,[1]);
   }
+});
+
+test("a quest refusal survives field history turnover, fresh ID and a restart",()=>{
+  const {event,memory:m,key,step,c,rows}=gateFixture();
+  m.discovery.openings={[key]:{at:191000,min:2}};
+  event({kind:K.CHAT_RECEIVED,u32:0x474,u32b:7});
+  assert.equal(m.discovery.openings[key],undefined);
+  for (let i=0;i<1100;i++) m.places["scout:"+i]={outcome:"success",at:210000+i};
+  step(230001);
+  assert.equal(m.places[key],undefined);
+  assert.equal(c.portalBook.allows(key),false);
+  const saved=structuredClone(m);
+  const fresh=scene(rows,[],saved);
+  fresh.h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:2}}});
+  fresh.step(2000000);
+  assert.equal(saved.portalFacts[key].min,2);
+  assert.equal(fresh.c.portalBook.allows(key),false);
+  assert.notEqual(fresh.c.goal?.key,key);
+  assert.equal(fresh.c.portalBook.allows(key+":other"),true);
+  assert.equal(fresh.c.portalBook.allows(key.replace("411","412")),true);
+  const changed=structuredClone(m);
+  changed.places["give:101:100:2"]={at:1999000,outcome:"success"};
+  const retry=scene(rows,[],changed);
+  retry.step(2000000);
+  assert.equal(retry.c.goal?.key,key);
+  assert.ok(retry.c.goal.recheck);
+  retry.c.goal.contactAt=retry.c.now;
+  retry.c.arrived(0x37100101);
+  assert.equal(changed.portalDenials[key],undefined);
+  assert.equal(retry.c.portalBook.allows(key),true);
+});
+
+test("a refusal and a missing description do not restart identification on the same sighting",()=>{
+  for (const identified of [false,true]) {
+    const m=freshMemory(12),key="portal:902:400,144";
+    m.places[key]={at:25000,outcome:"quest-required",failures:1,streak:1};
+    const f=scene({1:{wcid:902,flags:0x40000,itemType:65536,distance:4}},[],m);
+    f.h.autoIdentifiesPortals=true;
+    if (identified) f.h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true});
+    f.step(51000);
+    assert.deepEqual(f.ids,[]);
+    for(let t=52000;t<=119000;t+=1000) f.step(t);
+    assert.deepEqual(f.ids,identified?[]:[1]);
+  }
+});
+
+test("saved quest refusals keep the 128 most recent and ignore crossings and other failures",()=>{
+  const m=freshMemory(9),key=i=>"portal:"+i+":1";
+  m.elapsed=500000;
+  for (let i=130;i>=1;i--) m.places[key(i)]={at:i,outcome:"quest-expired",failures:1};
+  m.places[key(20)]={at:1000,outcome:"blocked",failures:1};
+  m.portals={[key(50)]:{wcid:50,cell:47,at:56}};
+  m.places["scout:xx"]={at:900,outcome:"quest-required"};
+  const {c}=scene({},[],m);
+  assert.equal(Object.keys(m.portalDenials).length,128);
+  assert.equal(c.portalBook.allows(key(20)),true);
+  assert.equal(c.portalBook.allows(key(50)),true);
+  assert.equal(c.portalBook.allows(key(130)),false);
+  c.portalBook.deny(key(140),"quest-required",2000);
+  assert.equal(Object.keys(m.portalDenials).length,128);
+  assert.equal(c.portalBook.allows(key(1)),true);
+  assert.equal(c.portalBook.allows(key(140)),false);
 });
 
 test("a nearby quest denial can be revisited once after a confirmed turn-in",()=>{

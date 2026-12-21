@@ -910,13 +910,20 @@ test("the portal report separates observed WCIDs and confirmed crossings and omi
       [b]:{wcid:66,at:6000,quest:true,questTag:"private-data"},
       [d]:{wcid:65,at:3000,advertised:21},
       ["portal:70:bad"]:{wcid:71,at:0}},
+      portalDenials:{
+        [a]:{at:8000,reason:"quest-required",guid:99,text:"private-data"},
+        [b]:{at:5000,reason:"quest-expired"},
+        ["portal:99:private-data"]:{at:5000,reason:"quest-expired"},
+        ["portal:80:private-data"]:{at:4000,reason:"private-data"},
+        ["portal:81:private-data"]:{at:10000,reason:"quest-required"}},
       discovery:{openings:{[a]:{at:4000,min:3},"portal:75:private-data":{at:1000,min:13,max:0}}},
       portals:{[b]:{wcid:66,cell:45,at:7000,visit:{paid:4,xp:730,risk:false}},[d]:{wcid:99,at:4000,cell:13}}}));
   database.close();
   assert.deepEqual(readOutcomes(file,"portals"),{available:true,level:10,portals:[
     {wcid:65,ageSeconds:2,crossed:false,min:12,max:0,use:13,flags:32,advertised:456,requiresQuest:true,
-      restrictionTag:993,noRecallOrTie:true},
+      restrictionTag:993,noRecallOrTie:true,refusal:"quest-required",refusalAgeSeconds:1},
     {wcid:66,ageSeconds:3,crossed:true,quest:true,paid:4,xp:730,risk:false},
+    {wcid:99,ageSeconds:4,refusal:"quest-expired",refusalAgeSeconds:4},
     {wcid:65,ageSeconds:6,crossed:false,advertised:21},
     {wcid:75,ageSeconds:8,earlierLevelCheck:true,min:13}
   ]});

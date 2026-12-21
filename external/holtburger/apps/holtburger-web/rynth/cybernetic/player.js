@@ -17,6 +17,7 @@ import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { fieldPressure } from "./player_field.js";
 import { portalVisits } from "./player_visits.js";
+import { needsQuest } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonRoom, spellbook } from "./player_book.js";
 import { castingDrop, magicPractice } from "./player_magic.js";
 import { playerLogout } from "./player_logout.js";
@@ -27,7 +28,6 @@ import { advance, balance, engage, fraction, hostile, inspectItem, ordinaryDrop,
 
 const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
 const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
-const needsQuest=reason=>reason==="quest-required" || reason==="quest-expired";
 const questBackoff=900000;
 const point = (p,kind)=>({...coord(p),kind,key:kind+":"+tile(p)});
 const cap = (rows,max) => {
@@ -93,8 +93,10 @@ export function drivePlayer(c) {
   // A handover can change access. A previously refused nearby portal
   // deserves one fresh look, subject to the usual travel safety gates.
   let deliveryAt=0;
-  for (const [key,r] of Object.entries(m.places))
+  for (const [key,r] of Object.entries(m.places)) {
     if (key.startsWith("give:") && r.outcome==="success") deliveryAt=Math.max(deliveryAt,r.at);
+    if (needsQuest(r.outcome)) c.portalBook.deny(key,r.outcome,r.at);
+  }
   const seen = new Map(), requested = new Map(), picked = new Set(), known = new Map();
   let stackAfter=0, kitUses=0;
   let lootHold, stalledFoe, closestPortal;
@@ -143,11 +145,14 @@ export function drivePlayer(c) {
     const g=c.goal;
     if (!g) return;
     const duration=c.now-g.start;
+    // Reassess an interrupted interaction from sight, with a short delay.
     const interrupted=outcome==="interrupted" && g.kind==="portal" ||
       outcome==="contact" && !m.pending && (g.interaction || g.contact || g.returnPortal || g.kind==="portal");
-    // A fight or unrelated teleport on the way says nothing about the
-    // destination. Preserve the previous result and reassess from sight.
-    if (!interrupted) {
+    // Contact leaves the route untested. Keep the full walking cooldown
+    // and emit the event so the observer can check for a reward.
+    const fieldContact=outcome==="contact" && g.region==="outside" &&
+      (g.kind==="scout" || g.kind==="revisit") && !g.refuge && !g.guid;
+    if (!interrupted && !fieldContact) {
       model.outcome(g,outcome);
       record(m,g.key,outcome,duration,m.lastXp-g.xp);
     }
@@ -183,6 +188,7 @@ export function drivePlayer(c) {
     } else c.finish(reason);
     if (needsQuest(reason)) {
       // Back off this entrance alone. A later delivery may change access.
+      c.portalBook.deny(g.key,reason);
       m.cooldown[g.key]=c.now+questBackoff;
     }
   };
@@ -236,6 +242,7 @@ export function drivePlayer(c) {
     endPreparation("arrival");
     streak=undefined;
     if (crossed) {
+      delete m.portalDenials?.[c.goal.key];
       m.portals[c.goal.key]={wcid:c.goal.wcid,from:coord(c.goal),cell,at:c.now,life:m.metrics.deaths};
       // A confirmed hop resolves the long timeout for an explicit use.
       if (m.pending?.kind==="portal" && m.pending.key===c.goal.key) m.cooldown.portal=c.now+10000;
@@ -375,6 +382,8 @@ export function drivePlayer(c) {
         request(p.guid,idKey(p),30000);
       }
     }
+    // An old refusal can veto a detour, but only a current refusal can
+    // supply an access hint for a nearby conversation.
     for (const p of live) if (p.kind==="portal" && p.distance<45 && needsQuest(m.places[objectKey(p)]?.outcome))
       social.portalHint(p.guid,objectKey(p));
     for (const row of unknown) request(row.guid,idKey(row));
@@ -408,7 +417,9 @@ export function drivePlayer(c) {
     if (quiet && !m.pending && !practice.busy()) {
       for (const p of live) if (p.kind==="portal") {
         const key=objectKey(p);
-        if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.profitable(key,p))
+        if (m.portalDenials?.[key]) {
+          if (p.distance<45) c.portalBook.read(p,key,request);
+        } else if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.profitable(key,p))
           model.opening(p,key,request);
         else if (c.goal?.kind==="portal" && c.goal.guid===p.guid) c.portalBook.read(p,key,request);
       }
@@ -1057,12 +1068,13 @@ export function drivePlayer(c) {
         if (p.kind==="portal" && travelReady() && m.portals[key] && visits.profitable(key,p)) {
           if (tryEntrance(p,key)) add({...p,key,repeatVisit:true},78);
         } else if (p.kind==="portal" && !m.portals[key] && travelReady()) {
-          const prev=m.places[key];
-          const recheck=deliveryAt>0 && prev?.failures>0 && (prev.at<deliveryAt || prev.outcome==="contact") &&
+          const denial=m.portalDenials?.[key], prev=m.places[key];
+          const recheck=deliveryAt>0 && deliveryAt<=c.now && (!denial || denial.at<deliveryAt) &&
+            (prev ? prev.failures>0 && (prev.at<deliveryAt || prev.outcome==="contact") : !!denial) &&
             c.now-deliveryAt<600000 && p.distance<45;
           // The entrance may have been out of sight at handover. Release
           // only the quest delay, leaving any later safety cooldown intact.
-          if (recheck && needsQuest(prev.outcome) && m.cooldown[key]===prev.at+questBackoff)
+          if (recheck && denial && m.cooldown[key]===denial.at+questBackoff)
             delete m.cooldown[key];
           if (!recheck && tryEntrance(p,key)) add({...p,key,untried:true},78);
           else if (c.portalBook.allows(key,recheck) && (recheck || c.now-m.progress>120000 &&

@@ -111,8 +111,8 @@ export function interactions(c,requestId) {
   const books=[];
   let denied;
   function portalHint(guid,key) {
+    // One request budget covers the entire portal, including its description.
     const text=textOf(h.TryGetObjectStringProperty?.(guid,16));
-    if (!text) requestId?.(guid);
     const at=m.places[key]?.at;
     if (text && at<=c.now && c.now-at<600000 && (!denied || denied.at<=at))
       denied={key,at,text,outcome:m.places[key].outcome};

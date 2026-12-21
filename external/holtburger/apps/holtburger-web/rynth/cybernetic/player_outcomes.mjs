@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { advantage, metrics, PROFILE_LIMIT, currentEncounter } from "./player_encounters.js";
+import { needsQuest } from "./player_portals.js";
 
 const fraction=(n,d)=>d>0 ? n/d : null;
 const amount=x=>Number.isFinite(x) && x>=0 ? x : 0;
@@ -64,8 +65,22 @@ export function outcomeReport(state,level,now) {
 
 // Deliberately omit the key, position, raw text, object handles and route.
 // Numeric tags can distinguish displayed hints. Only a real crossing has a landing.
-export function portalReport(facts,travel,level,now,openings) {
-  const portals=[];
+export function portalReport(facts,travel,level,now,openings,denials) {
+  const portals=[], seen=new Set();
+  function append(key,row) {
+    const d=denials?.[key],trip=travel?.[key];
+    if (needsQuest(d?.reason) && Number.isFinite(d.at) && d.at>=0 && d.at<=now &&
+        !(trip?.cell && trip.wcid===row.wcid && trip.at>=d.at && trip.at<=now)) {
+      row.refusal=d.reason;
+      row.refusalAgeSeconds=Math.floor((now-d.at)/1000);
+    }
+    if (row.ageSeconds==null) {
+      if (!row.refusal) return;
+      row.ageSeconds=row.refusalAgeSeconds;
+    }
+    seen.add(key);
+    portals.push(row);
+  }
   for (const [key,r] of Object.entries(facts || {})) {
     if (!(Number.isSafeInteger(r?.wcid) && r.wcid>0 && r.wcid<=0xffffffff &&
         key.startsWith("portal:"+r.wcid+":") && Number.isFinite(r.at) && now>=r.at)) continue;
@@ -84,22 +99,25 @@ export function portalReport(facts,travel,level,now,openings) {
       row.xp=amount(trip.visit.xp);
       row.risk=!!trip.visit.risk;
     }
-    portals.push(row);
-    if (portals.length>=128) break;
+    append(key,row);
   }
   // Earlier builds saved the WCID in the entrance key and collapsed
   // absent limits to zero. Report only their positive observations.
   for (const [key,r] of Object.entries(openings || {})) {
-    if (portals.length>=128) break;
     const id=/^portal:([1-9]\d{0,9}):/.exec(key);
     if (!id || +id[1]>0xffffffff || facts?.[key] || !Number.isFinite(r?.at) || now<r.at) continue;
     const row={wcid:+id[1],ageSeconds:Math.floor((now-r.at)/1000),earlierLevelCheck:true};
     for (const field of ["min","max"])
       if (Number.isSafeInteger(r[field]) && r[field]>0) row[field]=r[field];
-    portals.push(row);
+    append(key,row);
+  }
+  // An entrance can refuse contact without a successful identification.
+  for (const key of Object.keys(denials || {})) {
+    const id=/^portal:([1-9]\d{0,9}):/.exec(key);
+    if (id && +id[1]<=0xffffffff && !seen.has(key)) append(key,{wcid:+id[1]});
   }
   portals.sort((a,b)=>a.ageSeconds-b.ageSeconds);
-  return portals.length?{available:true,level,portals}:{available:false};
+  return portals.length?{available:true,level,portals:portals.slice(0,128)}:{available:false};
 }
 
 export function readOutcomes(path,view="encounters") {
@@ -108,9 +126,10 @@ export function readOutcomes(path,view="encounters") {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=3000");
     if (view==="portals") {
       const row=db.prepare("SELECT memory->'portalFacts' facts,memory->'portals' travel,memory->'$.discovery.openings' openings,"+
-        "memory->>'level' level,memory->>'elapsed' elapsed FROM campaign WHERE config->>'variant'='player' LIMIT 1").get();
+        "memory->'portalDenials' denials,memory->>'level' level,memory->>'elapsed' elapsed FROM campaign WHERE config->>'variant'='player' LIMIT 1").get();
       if (!row) throw Error("Missing player campaign");
-      return portalReport(JSON.parse(row.facts),JSON.parse(row.travel),row.level,row.elapsed,JSON.parse(row.openings));
+      return portalReport(JSON.parse(row.facts),JSON.parse(row.travel),row.level,row.elapsed,
+        JSON.parse(row.openings),JSON.parse(row.denials));
     }
     if (view!=="encounters") throw Error("Unknown view");
     const row=db.prepare("SELECT memory->'encounters' ledger,memory->>'level' level,"+

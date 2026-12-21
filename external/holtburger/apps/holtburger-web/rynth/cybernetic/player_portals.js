@@ -1,6 +1,7 @@
-// Client appraisals only. An advertised destination is a display hint,
+// Client evidence only. An advertised destination is a display hint,
 // never a landing, route, label match, or permission to use an entrance.
 const limit=128;
+export const needsQuest=reason=>reason==="quest-required" || reason==="quest-expired";
 function marker(value) {
   if (typeof value!=="string" || !value.trim()) return;
   let n=2166136261;
@@ -25,6 +26,18 @@ function properties(h,p,a) {
 
 export function portalAppraisals(c) {
   const h=c.bot.host, m=c.memory;
+  // The client can report a quest requirement only at contact. Keep it
+  // apart from the appraisal and from high-turnover movement history.
+  function deny(key,reason,at=c.now) {
+    if (!needsQuest(reason) || !/^portal:[1-9]\d*:/.test(key) || !(at>=0 && Number.isFinite(at)) ||
+        m.portals?.[key]?.cell && m.portals[key].at>=at) return;
+    delete m.discovery?.openings?.[key];
+    const rows=m.portalDenials ??= {};
+    if (rows[key]?.at>=at) return;
+    rows[key]={at,reason};
+    const keys=Object.keys(rows);
+    if (keys.length>limit) delete rows[keys.reduce((a,b)=>rows[a].at<=rows[b].at?a:b)];
+  }
   // Object handles live only in this session. Keep a single compact sheet
   // per observed type and location, including inaccessible entrances.
   const live=new Map();
@@ -75,6 +88,7 @@ export function portalAppraisals(c) {
     return s.facts;
   }
   function allows(key,recheck=false) {
+    if (m.portalDenials?.[key] && !recheck) return false;
     const r=m.portalFacts?.[key];
     // Absence of a restriction only clears this veto. Entering still
     // needs the controller's own evidence for the action.
@@ -88,5 +102,5 @@ export function portalAppraisals(c) {
     const block=status===4?2:status===0x40?4:status===2?8:0;
     return !!block && !(r.flags&block);
   }
-  return {read,allows,forget,reset:()=>live.clear()};
+  return {read,allows,deny,forget,reset:()=>live.clear()};
 }
