@@ -9,6 +9,23 @@ const position=p=>worldXY(p.objCellId,p.x,p.y);
 const side=255;
 export const outdoorSpan=side*192;
 
+// Look only at the closest outdoor creatures in the live survey. A
+// cluster can have a strong member off centre. Give its companions
+// room too, without turning a pair or a line of distant singles into a
+// group. Estimates here come from the same player's stable appraisals.
+export function peerGroup(nearby,level) {
+  if (!(level>0) || nearby.length<3) return [];
+  const front=nearby.slice(0,24);
+  const peer=p=>(p.level || p.estimate)>=.8*level;
+  if (!front.some(peer)) return [];
+  const members=new Set();
+  for (const p of front) {
+    const close=front.filter(q=>Math.abs(p.distance-q.distance)<18 && distance(p,q)<18);
+    if (close.length>=3 && close.some(peer)) for (const q of close) members.add(q);
+  }
+  return [...members];
+}
+
 // A long search can earn unrelated XP without finding another fight.
 // Look for several distinct, measured rewards in the same neighbourhood.
 // Rank a direction only. No site becomes a waypoint or a target.
@@ -223,7 +240,7 @@ export function onwardChoice(choices,m,pose,now,siteLevel) {
   const first=choices[0], {blocks,smaller:run,outing:t}=m.discovery;
   const ordinary=g=>g.objCellId && !isEnvCellId(g.objCellId) && !g.interaction && !g.contact &&
     !g.refuge && !g.returnPortal && !g.objective && !g.plan && !g.challenge && !g.enter &&
-    !g.crowded && !g.hazard && !g.avoid && !g.recheck && !g.accessLead;
+    !g.crowded && !g.closeGroup && !g.hazard && !g.avoid && !g.recheck && !g.accessLead;
   if (first?.kind!=="revisit" || first.at==null || !ordinary(first) || first.guid ||
       !pose?.objCellId || isEnvCellId(pose.objCellId) || !(blocks?.count>=8) || m.lossAt!=null ||
       m.recentDeaths?.some(at=>now-at<600000) || m.danger[tileOf(pose)]>now ||

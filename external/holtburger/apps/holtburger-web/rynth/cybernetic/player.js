@@ -17,7 +17,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
-import { drySearch, fieldPressure, occupyLandblock, onwardChoice, outdoorSpan } from "./player_field.js";
+import { drySearch, fieldPressure, occupyLandblock, onwardChoice, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, reportsContact } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonRoom, spellbook } from "./player_book.js";
@@ -94,13 +94,18 @@ export function drivePlayer(c) {
     return count;
   }
   const exposed=(from,to,threats)=>crossings(from,to,threats)>0;
-  let groups=[],hard=[];
+  let groups=[],hard=[],companyRisk=[];
   const outward=()=>m.discovery?.outing && !m.discovery.outing.back;
   const cutsGroup=(pose,p)=>crossings(pose,p,groups,outward()?24:14)>0;
+  const freeApproach=g=>companyRisk.length && !escape && !rest && !m.pending && !combat.locked &&
+    !combat.underAttack() && !g.refuge && !g.objective && !g.returnPortal && !g.contact && !g.interaction &&
+    !g.plan && !g.recheck && !g.lookForPortal && (g.kind==="scout" || g.kind==="revisit");
   // The nearest member can be inside the crowd radius while the rest
   // are just beyond it. A short pursuit still closes on the whole group.
   const throughGroup=p=>p.distance>=5 && !isEnvCellId(h.snap.pose.objCellId) &&
-    (groups.some(t=>t.guid===p.guid) || cutsGroup(h.snap.pose,p));
+    (groups.some(t=>t.guid===p.guid) || cutsGroup(h.snap.pose,p) ||
+      companyRisk.length>0 && !escape && !combat.locked && !combat.underAttack() &&
+        crossings(h.snap.pose,p,companyRisk,24)>0);
   const clearSpot=p=>!(m.danger[tile(p)]>c.now) && !live.some(o=>
     o.kind==="creature" && distance(p,o)<=12 || o.kind==="portal" && distance(p,o)<3);
   // A handover can change access. A previously refused nearby portal
@@ -116,7 +121,7 @@ export function drivePlayer(c) {
   const distant=new Map();
   let checks=0, answers=0, alternatives=0, alternativeAnswers=0;
   let stackAfter=0, kitUses=0;
-  let lootHold, stalledFoe, closestPortal, pinned, delayedSearch;
+  let lootHold, stalledFoe, closestPortal, pinned, delayedSearch, careRetry;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
   const blocked = key => m.cooldown[key] > c.now;
@@ -243,7 +248,7 @@ export function drivePlayer(c) {
     m.recoveringSince=c.now;
     if (m.pending) settle(false);
     armor.interrupt();
-    c.goal=shop=escape=pinned=safe=fight=undefined;
+    c.goal=shop=escape=pinned=safe=fight=careRetry=undefined;
     refuges.clear();
     m.deathSite=coord(h.snap.pose);
     m.recentDeaths=[...(m.recentDeaths||[]).filter(t=>t>c.now-300000),c.now];
@@ -279,7 +284,7 @@ export function drivePlayer(c) {
     } else c.finish("interrupted");
     model.reset();
     armor.interrupt();
-    shop=escape=pinned=safe=fight=undefined;
+    shop=escape=pinned=safe=fight=careRetry=undefined;
     refuges.clear();
     delete m.bearing;
     graph=undefined; geometryRetry=0; noRouteSince=undefined;
@@ -426,14 +431,13 @@ export function drivePlayer(c) {
     // Test the crowd where a walk would take us. A cluster may be
     // visible from a clear starting point and disappear on the next survey.
     groups=[];
-    if (!isEnvCellId(pose.objCellId)) {
-      const nearby=live.filter(p=>p.kind==="creature" && p.distance<=96 && !isEnvCellId(p.objCellId));
-      if (nearby.length>=3) for (const p of nearby) {
-        let count=0;
-        for (const q of nearby) {
-          if (q.distance>p.distance+13) break;
-          if (distance(p,q)<13 && ++count>=3) {groups.push(p);break;}
-        }
+    const outdoorFoes=isEnvCellId(pose.objCellId)?[]:
+      live.filter(p=>p.kind==="creature" && p.distance<=96 && !isEnvCellId(p.objCellId));
+    if (outdoorFoes.length>=3) for (const p of outdoorFoes) {
+      let count=0;
+      for (const q of outdoorFoes) {
+        if (q.distance>p.distance+13) break;
+        if (distance(p,q)<13 && ++count>=3) {groups.push(p);break;}
       }
     }
     // Finish reading the whole scene first. Another spawn may have supplied
@@ -448,6 +452,7 @@ export function drivePlayer(c) {
       else unknown.push(row);
     }
     hard=live.filter(hazardous);
+    companyRisk=peerGroup(outdoorFoes,m.level);
     const attacker=unknown.length && combat.underAttack() &&
       unknown.find(p=>combat.recentAttacker(h.TryGetObjectName(p.guid)));
     const focus=attacker || unknown.find(p=>p.guid===combat.locked);
@@ -565,6 +570,7 @@ export function drivePlayer(c) {
     if (isEnvCellId(h.snap.pose?.objCellId)) return;
     const threats=live.filter(p=>p.kind==="creature" && p.distance<=48);
     return {creatures:threats.length,peers:threats.filter(p=>p.level>=m.level*.8 && p.level<=m.level*1.2).length,
+      ...(companyRisk.length && {peerGroup:companyRisk.length}),
       above120:threats.filter(p=>p.level>m.level*1.2).length,within12:threats.filter(p=>p.distance<=12).length,
       underAttack:!!combat.underAttack()};
   };
@@ -881,6 +887,20 @@ export function drivePlayer(c) {
     if (!escape || !anchor || p?.kind!=="heal" || !p.retreat || !(p.sent<=c.now)) return 0;
     return Math.max(0,Math.min(c.now,p.sent+3000)-Math.max(anchor.at,p.sent));
   }
+  // Under fire a spent charge and net health gain can diverge. Require
+  // the very same tool, with exactly one fewer charge and one left.
+  // A live count takes precedence over any delayed appraisal.
+  function sameKit(row,wcid,count) {
+    if (!wcid || row?.wcid!==wcid || row.role!=="kit" || row.equipMask ||
+        !(count>0 && row.charges===count)) return false;
+    const live=h.TryGetObjectIntProperty(row.guid,92);
+    return live==null || live===count;
+  }
+  function retryUsed(p) {
+    if (p.interrupted || p.refused || p.errorCode) return false;
+    if (p.count===1 && !items.some(i=>i.guid===p.item)) return true;
+    return sameKit(known.get(p.item),p.toolWcid,p.count-1);
+  }
   function settle(ok) {
     const p=m.pending;
     if (anchor) anchor.at+=healingDelay(p);
@@ -913,6 +933,7 @@ export function drivePlayer(c) {
     }
     if (ok) {
       if (p.travel==="recall") m.cooldown.recall=c.now+900000;
+      if (p.kind==="heal" && p.retry && p.retryUntil===m.cooldown[p.key]) delete m.cooldown[p.key];
       const key={raise:"raises",buy:"purchases",sell:"sales",heal:"recoveries"}[p.kind];
       if (key) m.metrics[key]++;
       if (p.kind==="give" && p.interaction) deliveryAt=c.now;
@@ -928,6 +949,15 @@ export function drivePlayer(c) {
       }
       progress(m,false);
     } else {
+      // Keep the ordinary failure cooldown. One short emergency
+      // exception can be used if no other health supply is available.
+      if (p.kind==="heal" && p.retreat && p.kit && p.vital===1 && !p.retry &&
+          !p.interrupted && !p.refused && !p.errorCode && c.now-p.sent>9000 &&
+          !blocked(p.key) && !blocked("flightRetry") && m.recoveringSince==null &&
+          escape && hp()<.52 && combat.underAttack() && sameKit(known.get(p.item),p.toolWcid,p.count-1)) {
+        p.chargeSpent=true;
+        careRetry={at:c.now,item:p.item,wcid:p.toolWcid,charges:p.count-1,until:c.now+120000};
+      }
       if (p.kind!=="door") m.cooldown[p.key]=Math.max(m.cooldown[p.key] || 0,c.now+120000);
       if (["buy","sell"].includes(p.kind)) {
         m.cooldown["trade:"+p.guid]=c.now+3600000;
@@ -959,7 +989,8 @@ export function drivePlayer(c) {
           !!(h.TryGetObjectState(p.guid)&4) || h.TryGetObjectBoolProperty(p.guid,2)===true) :
       p.kind==="train"?training.confirmed(p) :
       p.kind==="recall"?!!p.destination : p.kind==="cast"?practice.receipt(p,items) : p.kind==="study"?learned(h,p) :
-      receipt(p,items,known,c.stats,["buy","sell"].includes(p.kind)?balance(h,items,p.currency):undefined);
+      (p.kind!=="heal" || !p.retry || retryUsed(p)) &&
+        receipt(p,items,known,c.stats,["buy","sell"].includes(p.kind)?balance(h,items,p.currency):undefined);
     const threatened=p.interaction && combat.underAttack();
     if (!ok && p.kind==="heal" && p.kit && !p.interrupted && !p.refused && !p.examined &&
         c.now-p.sent>=1200 && c.now-p.sent<4000 && items.some(i=>i.guid===p.item))
@@ -1007,6 +1038,8 @@ export function drivePlayer(c) {
   c.observe=()=>{
     const pose=h.snap.pose;
     if (!hp()) return;
+    if (careRetry && (c.now-careRetry.at>30000 || c.now<careRetry.at || hp()>=.52 || !combat.underAttack()))
+      careRetry=undefined;
     const pressured=escape || combat.locked || combat.underAttack();
     dry.observe(pose,pressured);
     passage.measure(pose,pressured);
@@ -1179,13 +1212,27 @@ export function drivePlayer(c) {
   function supply() {
     const vital=hp()<.8?1:stam()<.45?3:null;
     if (!vital) return false;
+    function use(row,retry=false) {
+      const kit=row.role==="kit", key="heal:"+row.guid;
+      const again=retry && {retry:true,retryUntil:careRetry.until};
+      if (retry) m.cooldown.flightRetry=careRetry.until;
+      if (vital===1) careRetry=undefined;
+      issue({kind:"heal",key,item:row.guid,kit,vital,before:c.stats.vitals[vital].current,
+        ...(escape && {retreat:true,...(kit && {toolWcid:row.wcid})}),...again,
+        count:kit?row.charges:row.stackSize},()=>kit?h.UseItemOnTarget(row.guid,h.GetPlayerId()):h.UseObject(row.guid));
+      return true;
+    }
     for (const row of known.values()) {
       const kit=row.role==="kit", key="heal:"+row.guid;
       if (row.equipMask || blocked(key) || (vital===1?row.role!=="health" && !kit:row.role!=="stamina")) continue;
       if (kit && stam()<.1) continue;
-      issue({kind:"heal",key,item:row.guid,kit,vital,before:c.stats.vitals[vital].current,...(escape && {retreat:true}),
-        count:kit?row.charges:row.stackSize},()=>kit?h.UseItemOnTarget(row.guid,h.GetPlayerId()):h.UseObject(row.guid));
-      return true;
+      return use(row);
+    }
+    if (careRetry && escape && vital===1 && hp()<.52 && stam()>=.1 && combat.underAttack() &&
+        c.now-careRetry.at>=3000 && c.now-careRetry.at<=30000 && !blocked("flightRetry") &&
+        m.cooldown["heal:"+careRetry.item]===careRetry.until) {
+      const row=known.get(careRetry.item);
+      if (sameKit(row,careRetry.wcid,careRetry.charges)) return use(row,true);
     }
     return false;
   }
@@ -1297,6 +1344,12 @@ export function drivePlayer(c) {
         priority-=80+(escape?24*(risk-1):0);
         if (groups.length && exposed(pose,g,groups)) g.crowded=true;
         if (!escape && hard.length && exposed(pose,g,hard)) g.hazard=true;
+      }
+      // Walking past a group just outside the pull veto can still
+      // invite the whole group to follow. Prefer a wider clear leg.
+      if (freeApproach(g) && crossings(pose,g,companyRisk,24)) {
+        if (!risk) priority-=56;
+        g.closeGroup=true;
       }
       if (reachable && isEnvCellId(g.objCellId) && !reachable.has(g.objCellId) && g.kind!=="shop") return;
       if (open && optionalWalk(g) && !open.has(g.objCellId)) return;
@@ -1731,6 +1784,12 @@ export function drivePlayer(c) {
     if (!escape && !g.crowded && !g.returnPortal && !g.contact && !g.interaction &&
         ["scout","revisit"].includes(g.kind) && groups.length && cutsGroup(pose,g))
       return c.finish("unsafe","group");
+    if (!g.crowded && !g.closeGroup && freeApproach(g)) {
+      const leg=g.moving && router.state==="WALK" && router.route?.[router.leg];
+      if (crossings(pose,g,companyRisk,24) || leg?.lb &&
+          crossings(pose,{...leg,objCellId:leg.lb},companyRisk,24))
+        return c.finish("unsafe","company");
+    }
     // A previously unseen individual can also make the current step
     // unsafe. Test the leg being walked, including a detour. A known
     // crossing already weighed at selection must not cause a retry loop.

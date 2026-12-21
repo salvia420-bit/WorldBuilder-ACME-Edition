@@ -8275,3 +8275,169 @@ test("a blocked shop walk uses one measured street step and still requires reach
   assert.deepEqual(calls,[["use",60],["use",99]]);
   assert.equal(state.made,state.freed);
 });
+
+test("a walk steers wide of a visible peer group even when the centre misses the usual margin",()=>{
+  for (const mode of ["peer","estimate","pair","small","unknown","separated","behind","far side",
+      "inner room","shelter","interaction","objective","locked","threat","bend"]) {
+    const rows={},f=scene(rows),{pose}=f.h.snap;
+    Object.assign(pose,{x:80,y:80});
+    f.memory.bearing=0;
+    f.step(500);
+    const g=f.c.goal,angle=g.bearing;
+    const at=(d,s)=>({...pose,x:pose.x+d*Math.cos(angle)-s*Math.sin(angle),
+      y:pose.y+d*Math.sin(angle)+s*Math.cos(angle)});
+    const bodies={};
+    const offset=mode==="far side"?29:17;
+    for (let i=1;i<=(mode==="pair"?2:3);i++) {
+      rows[i]={name:String(i),flags:20,wcid:770+i,level:i!==1 || mode==="small"?8:
+        mode==="estimate" || mode==="unknown"?0:25};
+      bodies[i]=at(mode==="behind"?-16:mode==="separated" && i===3?55:19+i,offset+i-1);
+      if (mode==="inner room") bodies[i].objCellId=0x32120100;
+    }
+    if (mode==="estimate") f.memory.types[771]={level:25,at:400};
+    if (mode==="shelter") g.refuge=true;
+    if (mode==="interaction") g.contact=true;
+    if (mode==="objective") g.objective=true;
+    if (mode==="locked") f.combat.locked=2;
+    if (mode==="threat") f.combat.attacker=2;
+    if (mode==="bend") {
+      Object.assign(g,at(32,-35));
+      f.c.bot.router.route[0]={...at(36,0),lb:pose.objCellId};
+    }
+    f.h.TryGetObjectPosition=id=>bodies[id];
+    f.step(1100);
+    const blocked=f.events.some(e=>e.type==="outcome" && e.reason==="company");
+    const risk=["peer","estimate","bend"].includes(mode);
+    assert.equal(blocked,risk,mode);
+    if (!risk) continue;
+    assert.equal(f.c.goal,undefined);
+    f.memory.bearing=angle;
+    f.step(1650);
+    const next=f.c.goal;
+    assert.equal(next.kind,"scout",mode);
+    assert.equal(next.crowded,undefined,mode);
+    const unit=[Math.cos(next.bearing),Math.sin(next.bearing)];
+    for (const p of Object.values(bodies)) {
+      const x=p.x-pose.x,y=p.y-pose.y;
+      const along=Math.min(next.distance,x*unit[0]+y*unit[1]);
+      assert.ok(along<=0 || Math.hypot(x-unit[0]*along,y-unit[1]*along)>=24,mode);
+    }
+    // Splitting up releases the additional margin on the next survey.
+    delete rows[2];
+    f.tick(2400);
+    assert.equal(f.c.fieldContext().peerGroup,undefined);
+  }
+});
+
+test("a peer on the edge of a loose group changes optional pursuit only while the group is visible",()=>{
+  const foe=(id,distance,level)=>({name:String(id),flags:20,wcid:800+id,level,distance});
+  for (const mode of ["edge","measured later","weak","two","far","lock","defend"]) {
+    const rows={1:foe(1,mode==="defend"?3:21,mode==="weak"?8:mode==="measured later"?0:26),
+      2:foe(2,37,8)};
+    if (mode!=="two") rows[3]=foe(3,mode==="far"?58:53,8);
+    const f=scene(rows);
+    if (mode==="lock") f.combat.locked=1;
+    if (mode==="defend") f.combat.attacker=1;
+    f.step(500);
+    assert.equal(f.combat.allowTarget(1,rows[1].distance),!["edge","measured later"].includes(mode),mode);
+    if (mode==="measured later") {
+      rows[1].level=26;
+      f.tick(1100);
+      assert.equal(f.combat.allowTarget(1,21),false);
+    }
+    if (mode!=="edge" && mode!=="measured later") continue;
+    assert.equal(f.c.fieldContext().peerGroup,3);
+    delete rows[3];
+    f.tick(1700);
+    assert.equal(f.combat.allowTarget(1,21),true);
+    assert.equal(f.c.fieldContext().peerGroup,undefined);
+  }
+});
+
+test("a spent but ineffective retreat kit can have one emergency retry without claiming recovery",()=>{
+  for (const mode of ["success","again","consumed twice","unchanged","refused","interrupted","quiet",
+      "different type","different count","gone","rallied","busy","fresh supply","earlier block","last charge",
+      "appraisal only","stale appraisal","death","travel","fresh threat","lost retry","swap retry","stale retry",
+      "final use","expired","no stamina","failed retry"]) {
+    const kit={guid:93,wcid:94,itemType:0x400000,stackSize:1,equipMask:0};
+    const rows={1:{name:"1",flags:20,wcid:433,level:20,distance:4}};
+    const f=scene(rows,[kit]),{c,h,combat,memory}=f, hp=c.stats.vitals[1];
+    let charges=mode==="last charge"?1:mode==="final use"?2:10,snapshot=charges,busy=false;
+    const sent=[];
+    h.GetPlayerId=()=>91;
+    h.GetBusyState=()=>busy;
+    h.TryGetObjectIntProperty=(g,k)=>k===1?(g===93 || g===95?kit.itemType:16):
+      k===92?(g===95?5:mode==="appraisal only"?undefined:charges):undefined;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{
+      ints:{Structure:guid===95?5:snapshot},floats:{HealkitMod:1}}});
+    h.UseItemOnTarget=(id,who)=>{assert.equal(who,91);sent.push(id);return true;};
+    hp.current=20;
+    combat.attacker=1;
+    f.step(500);
+    assert.deepEqual(sent,[93],mode);
+    f.step(2500);
+    if (mode==="earlier block") memory.cooldown["heal:93"]=160000;
+    if (mode==="refused") memory.pending.refused=true;
+    if (mode==="interrupted") memory.pending.interrupted=true;
+    if (mode!=="unchanged" && mode!=="stale appraisal") charges-=mode==="consumed twice"?2:1;
+    if (mode==="appraisal only" || mode==="stale appraisal") snapshot--;
+    hp.current=18;
+    f.step(4900);
+    f.step(9700);
+    assert.equal(memory.pending,null,mode);
+    assert.equal(memory.metrics.recoveries,0,mode);
+    assert.ok(memory.cooldown["heal:93"]>=120000,mode);
+    assert.deepEqual(sent,[93],mode);
+    if (mode==="quiet") combat.attacker=undefined;
+    if (mode==="different type") kit.wcid++;
+    if (mode==="different count") charges--;
+    if (mode==="gone") f.inventory.length=0;
+    if (mode==="rallied") hp.current=55;
+    if (mode==="busy") busy=true;
+    if (mode==="fresh supply") f.inventory.push({...kit,guid:95});
+    if (mode==="death") c.died();
+    if (mode==="travel") c.arrived(0x32130001);
+    if (mode==="fresh threat") combat.attacker=undefined;
+    if (mode==="expired") busy=true;
+    if (mode==="no stamina") c.stats.vitals[3].current=9;
+    f.step(12000);
+    assert.deepEqual(sent,mode==="fresh supply"?[93,95]:[93],mode);
+    if (mode==="fresh threat") combat.attacker=1;
+    if (mode==="expired") {
+      for (let ms=13000;ms<=41000;ms+=1000) f.step(ms);
+      busy=false;f.step(42000);
+      assert.deepEqual(sent,[93]);
+      continue;
+    }
+    f.step(13200);
+    const invalid=["lost retry","swap retry","stale retry","failed retry"].includes(mode);
+    const eligible=invalid || ["success","again","appraisal only","final use"].includes(mode);
+    assert.deepEqual(sent,eligible?[93,93]:mode==="fresh supply"?[93,95]:[93],mode);
+    if (!eligible) continue;
+    assert.equal(memory.pending.retry,true);
+    assert.equal(memory.pending.count,mode==="final use"?1:9);
+    assert.equal(f.events.filter(e=>e.type==="unconfirmed" && e.chargeSpent).length,1);
+    charges--;
+    if (mode==="appraisal only") snapshot--;
+    if (mode==="lost retry" || mode==="final use") f.inventory.length=0;
+    if (mode==="swap retry") kit.wcid++;
+    if (mode==="stale retry") {charges++;snapshot=charges-1;}
+    if (mode==="failed retry") memory.pending.refused=true;
+    if (mode!=="again") hp.current=76;
+    f.step(14100);
+    if (invalid) {
+      f.step(23200);
+      assert.equal(memory.metrics.recoveries,0,mode);
+      assert.ok(memory.cooldown["heal:93"]>23200,mode);
+    } else if (mode!=="again") {
+      assert.equal(memory.metrics.recoveries,1);
+      assert.equal(memory.pending,null);
+      assert.ok(!(memory.cooldown["heal:93"]>14100));
+    } else {
+      for (let ms=15000;ms<42000;ms+=1000) f.step(ms);
+      assert.deepEqual(sent,[93,93]);
+      assert.equal(memory.metrics.recoveries,0);
+      assert.ok(memory.cooldown["heal:93"]>42000);
+    }
+  }
+});
