@@ -111,9 +111,8 @@ pub struct WorldState {
     pub(crate) object_blob_queue_enabled: bool,
     /// held-3 — the queued blobs themselves (`state::blob_queue`).
     pub(crate) object_blobs: super::blob_queue::ObjectBlobQueue,
-    /// Last PlayerDescription private property dump (lvl=0 soak bug,
-    /// 2026-07-18). ACE sends the local player's Level/XP/etc. exactly once
-    /// per login; any path that rebuilds the player entity from a public
+    /// Last PlayerDescription private property dump with later level, XP
+    /// and skill credit updates applied. Rebuilding from a public
     /// baseline (ObjectCreate after an entity remove — the merge in
     /// `upsert_entity_from_create` has nothing to merge from) would lose
     /// them until relog. Kept here so the upsert can always re-seed.
@@ -308,8 +307,8 @@ impl WorldState {
     /// [`Self::player_description_properties`]'s stash, for the
     /// `playerEntityProps` diagnostic. `RunRateInputs.aug_joat` can say a
     /// property is ABSENT from the live bag; only a comparison against the
-    /// login dump can say whether the wire ever carried it. Read-only; the
-    /// upsert re-seed keeps owning the write side.
+    /// login dump can say whether the wire ever carried it. Advancement
+    /// balances reflect later updates. The augmentation stays as received.
     pub fn player_description_properties(
         &self,
     ) -> Option<&holtburger_common::properties::WorldObjectProperties> {

@@ -128,7 +128,7 @@ pub(super) async fn handle(ctx: &mut LoopCtx, message: GameMessage) -> LoopFlow 
                         .borrow_mut()
                         .insert(u32::from(data.public_weenie_desc.guid), table_did);
                 }
-                w.add_entity(entity);
+                seed_player_movement(w, entity);
                 let _ = w.set_local_player_runtime_pose(pos);
                 *entity_seeded = true;
                 console_log_str(&format!(

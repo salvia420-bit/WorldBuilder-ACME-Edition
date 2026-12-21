@@ -567,7 +567,7 @@ pub(super) async fn handle(ctx: &mut LoopCtx, message: GameMessage) -> LoopFlow 
                                         String::from("LocalPlayer"),
                                         pos,
                                     );
-                                w.add_entity(entity);
+                                seed_player_movement(w, entity);
                                 let _ = w
                                     .set_local_player_runtime_pose(pos);
                                 *entity_seeded = true;

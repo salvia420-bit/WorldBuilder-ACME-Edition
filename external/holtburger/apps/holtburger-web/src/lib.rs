@@ -39510,8 +39510,7 @@ fn resolve_sound_table_did(stable_id: Option<u32>, setup_id: u32) -> u32 {
 /// path never enters `routing::handle_message` or the `tick()` sweep, which
 /// is also why the aug trace stayed quiet — the wipe is not on a hooked path.
 ///
-/// THE FIX. Mirror liveness.rs's guard at the only insert site, so there is
-/// no raw `entities.insert` left in the ObjectCreate path. For
+/// Apply the same merge to public creates and the first movement seed. For
 /// `guid == world.player.guid` the incoming create is rebased on the live bag,
 /// or — when the entity has already been removed (explicit delete + recreate) —
 /// on the stashed login `PlayerDescription` dump, and merged. `merge` extends
@@ -39525,9 +39524,9 @@ fn resolve_sound_table_did(stable_id: Option<u32>, setup_id: u32) -> u32 {
 /// `mod tests_object_create_local_player_rebase` and include a reproduction of
 /// the raw-insert wipe, so the guard is not speculative.
 #[cfg(any(target_arch = "wasm32", test))]
-fn insert_object_create_entity(
-    world: &mut holtburger_world::WorldState,
-    mut entity: holtburger_world::entity::Entity,
+fn preserve_player_properties(
+    world: &holtburger_world::WorldState,
+    entity: &mut holtburger_world::entity::Entity,
 ) {
     use holtburger_common::properties::WorldObjectProperties;
 
@@ -39543,7 +39542,27 @@ fn insert_object_create_entity(
             entity.properties = merged;
         }
     }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn insert_object_create_entity(
+    world: &mut holtburger_world::WorldState,
+    mut entity: holtburger_world::entity::Entity,
+) {
+    preserve_player_properties(world, &mut entity);
     world.entities.insert(entity);
+}
+
+// The movement loop can seed a second time after the public ObjectCreate
+// has already been merged. Keep add_entity's spatial and body bookkeeping
+// while preserving the private properties supplied by PlayerDescription.
+#[cfg(any(target_arch = "wasm32", test))]
+fn seed_player_movement(
+    world: &mut holtburger_world::WorldState,
+    mut entity: holtburger_world::entity::Entity,
+) {
+    preserve_player_properties(world, &mut entity);
+    world.add_entity(entity);
 }
 
 /// Returns `true` if the entity is now owned by the player
@@ -62261,7 +62280,7 @@ mod tests_entity_bsp_door_collision {
     }
 
     #[test]
-    fn lateral_offset_walk_ploughs_through_the_leaf_on_the_circle_arm() {
+    fn lateral_offset_walk_crosses_the_leaf_on_the_circle_arm() {
         // The pinned parity gap. Same walk with no resident geometry
         // (the pre-COL-03 behaviour): the disc at the door's origin has
         // radius 0.40 + 0.48 = 0.88, so the tangent slide carries the
@@ -64541,6 +64560,7 @@ mod tests_object_create_local_player_rebase {
             .ints
             .insert(PropertyInt::AugmentationJackOfAllTrades, 1);
         properties.ints.insert(PropertyInt::Level, 42);
+        properties.ints.insert(PropertyInt::AvailableSkillCredits, 8);
         properties.int64s.insert(PropertyInt64::TotalExperience, 13);
 
         let description = GameMessage::GameEvent(Box::new(GameEventMessage {
@@ -64619,6 +64639,95 @@ mod tests_object_create_local_player_rebase {
             world.player_int_property(PropertyInt::AugmentationJackOfAllTrades),
             None,
             "reproduction: the named live victim (aug_joat 1 -> null)"
+        );
+    }
+
+    #[test]
+    fn movement_seed_preserves_credits_after_public_create_and_first_xp() {
+        use holtburger_protocol::messages::PrivateUpdatePropertyInt64Data;
+        let mut world = logged_in_world();
+        super::insert_object_create_entity(&mut world, public_weenie_recreate());
+        // The former second insert discarded even the successfully merged bag.
+        let mut old = logged_in_world();
+        old.add_entity(public_weenie_recreate());
+        assert_eq!(
+            old.player_int_property(PropertyInt::AvailableSkillCredits),
+            None
+        );
+
+        super::seed_player_movement(&mut world, public_weenie_recreate());
+        let update =
+            GameMessage::PrivateUpdatePropertyInt64(Box::new(PrivateUpdatePropertyInt64Data {
+                sequence: 1,
+                guid: Guid::NULL,
+                property: PropertyInt64::TotalExperience as u32,
+                value: 1000,
+            }));
+        let _ = world.handle_message(&update);
+        assert_eq!(world.player_total_experience(), 1000);
+        assert_eq!(world.player_int_property(PropertyInt::Level), Some(42));
+        assert_eq!(
+            world.player_int_property(PropertyInt::ContainersCapacity),
+            Some(7)
+        );
+        assert_eq!(
+            world.player_int_property(PropertyInt::AvailableSkillCredits),
+            Some(8)
+        );
+
+        let position_only =
+            Entity::new(PLAYER, "LocalPlayer".to_string(), WorldPosition::default());
+        super::seed_player_movement(&mut world, position_only);
+        assert_eq!(
+            world.player_int_property(PropertyInt::AvailableSkillCredits),
+            Some(8)
+        );
+        assert_eq!(world.player_total_experience(), 1000);
+        assert_eq!(
+            world.player_int_property(PropertyInt::ContainersCapacity),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn movement_seed_and_recreate_keep_real_debits_even_during_removal() {
+        use holtburger_protocol::messages::{
+            PrivateUpdatePropertyIntData, PublicUpdatePropertyIntData,
+        };
+        let mut world = logged_in_world();
+        let update = |sequence, value| {
+            GameMessage::PrivateUpdatePropertyInt(Box::new(PrivateUpdatePropertyIntData {
+                sequence,
+                guid: Guid::NULL,
+                property: PropertyInt::AvailableSkillCredits as u32,
+                value,
+            }))
+        };
+        let _ = world.handle_message(&update(1, 5));
+        super::seed_player_movement(&mut world, public_weenie_recreate());
+        assert_eq!(
+            world.player_int_property(PropertyInt::AvailableSkillCredits),
+            Some(5)
+        );
+        world.entities.remove(PLAYER);
+        super::insert_object_create_entity(&mut world, public_weenie_recreate());
+        assert_eq!(
+            world.player_int_property(PropertyInt::AvailableSkillCredits),
+            Some(5)
+        );
+        world.entities.remove(PLAYER);
+        let _ = world.handle_message(&update(2, 0));
+        let other = GameMessage::PublicUpdatePropertyInt(Box::new(PublicUpdatePropertyIntData {
+            sequence: 3,
+            guid: Guid(0x8000_0001),
+            property: PropertyInt::AvailableSkillCredits as u32,
+            value: 9,
+        }));
+        let _ = world.handle_message(&other);
+        super::seed_player_movement(&mut world, public_weenie_recreate());
+        assert_eq!(
+            world.player_int_property(PropertyInt::AvailableSkillCredits),
+            Some(0)
         );
     }
 

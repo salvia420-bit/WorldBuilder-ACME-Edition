@@ -8,7 +8,7 @@ use crate::spatial::{
 };
 use holtburger_common::math::Quaternion;
 use holtburger_common::position::WorldPosition;
-use holtburger_common::properties::WorldObjectExt as _;
+use holtburger_common::properties::{PropertyInt64, WorldObjectExt as _};
 use holtburger_common::sequence::is_newer_u16;
 use std::collections::HashSet;
 use holtburger_protocol::messages::movement::{
@@ -1980,6 +1980,23 @@ impl WorldState {
     ) -> Guid {
         let target_guid = self.resolve_property_target_guid(guid);
 
+        // Recreating the local entity after a remove uses the private
+        // description as its base. Never restore an old balance after a
+        // debit, including one received while the entity was absent.
+        if target_guid != Guid::NULL
+            && target_guid == self.player.guid
+            && matches!(
+                update,
+                PropertyUpdate::Int(PropertyInt::AvailableSkillCredits | PropertyInt::Level, _)
+                    | PropertyUpdate::Int64(
+                        PropertyInt64::TotalExperience | PropertyInt64::AvailableExperience,
+                        _
+                    )
+            )
+            && let Some(properties) = self.player_description_properties.as_mut()
+        {
+            properties.apply(update.clone());
+        }
         if let Some(entity) = self.entities.get_mut(target_guid) {
             entity.set_property(update.clone());
         } else if let Some(vendor) = self.vendor.as_mut()
