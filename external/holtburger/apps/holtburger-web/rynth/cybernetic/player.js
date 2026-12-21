@@ -891,6 +891,10 @@ export function drivePlayer(c) {
       if (c.goal?.guid===combat.lastKillGuid) c.finish("success");
       fight=undefined;
     }
+    // Losing the lock cannot buy another full trial on the same walk.
+    // A confirmed kill above already ended the attempt successfully.
+    if (fight?.challenge && c.goal?.challenge && c.goal.guid===fight.guid &&
+        (locked?.guid!==fight.guid || locked.wcid!==fight.wcid)) c.finish("lost","challenge");
     if (locked && (locked.guid!==lastLock || fight && fight.wcid!==locked.wcid)) {
       fight={...locked,start:c.now,startHp:hp(),probe:!levelOf(locked)};
       if (sameChallenge(c.goal,locked)) {

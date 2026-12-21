@@ -5795,3 +5795,30 @@ test("a broad preference needs sustained weak evidence and yields to danger, pay
     assert.equal(field(threats,now+(mode==="dry"?61000:0),mode!=="injured")?.area,undefined,mode);
   }
 });
+
+test("a broken combat lock cannot restart a harder trial or extend its clock",()=>{
+  for (const result of ["lost","switched","won"]) {
+    const row={name:"39",level:38,distance:39,flags:20,wcid:775},rows={39:row};
+    const {step,tick,c,pose,now,combat,events,memory}=paidField(0,10,rows);
+    step(now);
+    assert.ok(c.goal?.challenge);
+    const old=c.goal.key;
+    pose.x+=20;row.distance=19;
+    combat.locked=39;tick(now+2000);
+    assert.equal(combat.allowTarget(39,19),true);
+    combat.locked=0;
+    if (result==="switched") {
+      rows[41]={name:"41",level:10,distance:3,flags:20,wcid:784};
+      combat.locked=41;
+    }
+    if (result==="won") {combat.kills=1; combat.lastKillGuid=39;delete rows[39];}
+    tick(now+5100);
+    assert.ok(!c.goal?.challenge,result);
+    const end=events.find(e=>e.type==="outcome" && e.key===old);
+    assert.equal(end?.outcome,result==="won"?"success":"lost",result);
+    if (result!=="won") {
+      assert.equal(combat.allowTarget(39,19),false);
+      assert.ok(memory.cooldown[old]>c.now);
+    }
+  }
+});
