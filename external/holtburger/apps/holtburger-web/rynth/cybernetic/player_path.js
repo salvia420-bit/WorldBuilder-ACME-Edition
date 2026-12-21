@@ -19,12 +19,12 @@ export function optionalWalk(g) {
 // Forget a jam once we get out of the room. A collision at one approach
 // says nothing about the reverse trip, a different floor or a later visit.
 export function roomCrossings(c) {
-  let here, trial;
+  let here, trial, anchor;
   const waiting=new Map();
   function entered(id) {
     if (id!==here || !id) {
       here=id;
-      trial=undefined;
+      trial=anchor=undefined;
       waiting.clear();
     }
   }
@@ -34,6 +34,42 @@ export function roomCrossings(c) {
   }
   function noAlternative() {
     for (const [key,until] of waiting) waiting.set(key,Math.min(until,c.now+8000));
+  }
+  // New appraisals through a wall do not demonstrate movement. Keep
+  // requiring a fresh quiet spell at the feet, including after login.
+  function observe(p,quiet) {
+    entered(p?.objCellId);
+    if (!quiet || !isEnvCellId(here) || p.cellResolved===false ||
+        ![p.x,p.y,p.z].every(Number.isFinite)) {
+      anchor=undefined;
+      return;
+    }
+    if (!anchor || c.now<anchor.at || c.now-anchor.last>5000 ||
+        Math.hypot(p.x-anchor.x,p.y-anchor.y)>2.5 || Math.abs(p.z-anchor.z)>.45)
+      anchor={at:c.now,x:p.x,y:p.y,z:p.z};
+    anchor.last=c.now;
+  }
+  function stranded() {
+    const m=c.memory;
+    if (!anchor || c.now-anchor.at<60000 || c.now-anchor.last>1200 ||
+        !(c.now-Math.max(m.progress,m.metrics.lastXpMs||0)>180000)) return false;
+    const episodes=m.discovery?.episodes || [], targets=new Set();
+    let attempts=0, spent=0;
+    for (let i=episodes.length-1;i>=0;i--) {
+      const e=episodes[i];
+      if (e.at<=m.progress || e.at>c.now || c.now-e.at>240000 || e.kind==="acquired" ||
+          e.kind==="transfer" || e.kind==="receipt" && e.ok && e.action==="door") break;
+      if (e.kind!=="effect") continue;
+      if (!e.approach || e.changed || e.from!==String(here) || e.to!==e.from ||
+          !["blocked","timeout"].includes(e.result) || !["scout","revisit","hunt","read"].includes(e.action) ||
+          !(Math.abs(e.startZ-anchor.z)<=.5)) break;
+      if (e.duration<3000) continue;
+      if (!attempts && e.at<anchor.at) break;
+      targets.add(e.action+":"+e.target);
+      spent+=Math.min(30000,e.duration);
+      if (++attempts>=5 && targets.size>=3 && spent>=45000) return true;
+    }
+    return false;
   }
   // Measure failures of the next actual room transition. Do not attach
   // them to distant objectives, stairs, passage actions or a moving body.
@@ -69,7 +105,7 @@ export function roomCrossings(c) {
       }
     }
   }
-  return {entered,excluded,stall,noAlternative};
+  return {entered,observe,stranded,excluded,stall,noAlternative};
 }
 
 export function roomPath(s,pose,leg,object=false) {
@@ -107,12 +143,16 @@ function search(s,pose,from,end,d,z,cells) {
   const cell=cells[0], to=cells.at(-1);
   let probes=0, queries=2, limited=false; // two render-set queries
   function support(x,y) {
-    queries++;
-    const hit=s.sweepSphereAgainstCellMesh(x,y,z+.65,x,y,z-.55,.05,cells);
-    if (!hit) return false;
-    try {
-      return hit.normalZ>=.8 && Math.abs(.6-1.2*hit.t)<=.23;
-    } finally { hit.free?.(); }
+    // A level walkway can be a placed solid above a lower room floor.
+    for (let layer=0;layer<2;layer++) {
+      queries++;
+      const hit=s[layers[layer]](x,y,z+.65,x,y,z-.55,.05,cells);
+      if (!hit) continue;
+      try {
+        if (hit.normalZ>=.8 && Math.abs(.6-1.2*hit.t)<=.23) return true;
+      } finally { hit.free?.(); }
+    }
+    return false;
   }
   function wall(layer,a,b,height,radius,depart=true) {
     queries++;
@@ -135,7 +175,7 @@ function search(s,pose,from,end,d,z,cells) {
     // Reserve the worst case before each segment. Two heights in four
     // layers, possible reverse sweeps, boundary and initial floor checks,
     // then cell and floor for each sample. Never accept a partial test.
-    if (limited || probes>=segmentLimit || queries+18+2*n>queryLimit) {
+    if (limited || probes>=segmentLimit || queries+19+3*n>queryLimit) {
       limited=true;
       return "budget";
     }

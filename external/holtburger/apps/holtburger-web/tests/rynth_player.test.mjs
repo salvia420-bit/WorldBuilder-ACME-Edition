@@ -6732,11 +6732,17 @@ test("only repeat stalls on one flat adjacent crossing influence the next option
 test("an occupied room can use local physics and a different branch for another destination",async t=>{
   const prev=globalThis.__hbSceneWasm;
   t.after(()=>{if(prev===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=prev;});
-  for (const mode of ["prop","blocked","culdesac","direct","escorted"]) {
+  for (const mode of ["prop","blocked","culdesac","direct","escorted","gap","platform"]) {
     const {pose,s,to}=collisionRoom(mode), here=pose.objCellId, side=to+1, far=to+2;
     const f=scene({}), {h,c,step,memory,events}=f;
     Object.assign(h.snap.pose,pose);
     if (mode==="prop") h.s=s;
+    if (mode==="gap" || mode==="platform") {
+      h.s=s;
+      const mesh=s.sweepSphereAgainstCellMesh;
+      s.sweepSphereAgainstCellMesh=(...args)=>args[2]>args[5] && args[0]>9611 ? undefined : mesh(...args);
+      if (mode==="platform") s.sweepSphereAgainstCellStatics=(...args)=>mesh(...args);
+    }
     const row=(cellId,x,y,links)=>({cellId,cellOriginX:9600+x,cellOriginY:3456+y,cellOriginZ:1,
       takePortalCellIds:()=>links,takePortalDoorways:()=>[]});
     const alt=mode==="blocked";
@@ -6748,6 +6754,19 @@ test("an occupied room can use local physics and a different branch for another 
     await new Promise(resolve=>setImmediate(resolve));
     step(500);
     const router=c.bot.router;
+    if (mode==="gap") {
+      assert.equal(c.goal,undefined);
+      assert.equal(router.state,"IDLE");
+      assert.ok(events.some(e=>e.type==="room-path" && e.obstacle==="floor" && !e.steps));
+      assert.ok(events.some(e=>e.type==="outcome" && e.outcome==="unsafe"));
+      continue;
+    }
+    if (mode==="platform") {
+      assert.equal(router.state,"WALK");
+      assert.equal(router.route[0].lb,to);
+      assert.ok(!events.some(e=>e.type==="room-path"));
+      continue;
+    }
     assert.equal(c.goal?.objCellId,to,mode);
     if (mode==="prop") {
       assert.ok(router.route[0].localStep);
@@ -6831,5 +6850,72 @@ test("local indoor A* waypoints survive the real router stopping margin and requ
     }
     assert.equal(router.state,"DONE",mode);
     assert.equal(pose.objCellId,to);
+  }
+});
+
+test("a motionless interior with repeated failed walks can recover despite changing distant sightings",async t=>{
+  const prev=globalThis.__hbSceneWasm;
+  t.after(()=>{if(prev===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=prev;});
+  const here=0x321201d2, there=here+1;
+  const row=(id,x,n)=>({cellId:id,cellOriginX:9600+x,cellOriginY:3466,cellOriginZ:1,
+    takePortalCellIds:()=>[n],takePortalDoorways:()=>[]});
+  globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[row(here,10,there),row(there,19,here)]};
+  for (const mode of ["quiet","distant","other room","few","same target","short","moved","height","door",
+      "new room","fresh gain","attack","damaged","tired","unresolved","gap","clock","active","close","same room",
+      "needed","cooldown","success","different origin","lost","no service","unwedge"]) {
+    const rows={}, f=scene(rows), {h,step,c,tick,combat,memory:m}=f, pose=h.snap.pose;
+    let calls=0, cancellations=0;
+    pose.objCellId=here;
+    if (mode!=="no service") h.RecallToLifestone=()=>!!++calls;
+    step(200000);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(200600);
+    c.finish("interrupted");
+    const model=c.interactions.model;
+    for (let i=0;i<6;i++) {
+      const now=201000+12000*i;
+      tick(now);
+      const g={kind:i%2 && mode!=="same target"?"hunt":"scout",objCellId:there,key:"route:"+i,
+        wcid:mode==="same target"?5:i+8,start:now};
+      if (mode==="different origin" && i===4) pose.objCellId=there;
+      model.selected(g);
+      pose.objCellId=here;
+      for (let j=1;j<=4;j++) tick(now+3000*j);
+      if (mode==="short") g.start=c.now-500;
+      m.metrics.discoveries++;
+      if (mode!=="few" || i<4) model.outcome(g,i===4 && mode==="success"?"success":i===4 && mode==="lost"?"lost":"blocked");
+    }
+    assert.equal(model.loop(String(here)),undefined);
+    if (mode==="door") model.receipt({kind:"door"},true);
+    if (mode==="moved") pose.x+=3;
+    if (mode==="height") pose.z+=1;
+    if (mode==="new room") pose.objCellId=there;
+    if (mode==="fresh gain") m.metrics.lastXpMs=c.now-200;
+    if (mode==="attack") combat.attacker=8;
+    if (mode==="active") combat.locked=88;
+    if (mode==="damaged") c.stats.vitals[1].current=83;
+    if (mode==="tired") c.stats.vitals[3].current=60;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="clock") m.progress=c.now-1000;
+    if (mode==="needed") c.interactions.lootTask=()=>true;
+    if (mode==="cooldown") m.cooldown.recall=c.now+40000;
+    if (["close","other room","same room","distant"].includes(mode)) {
+      rows[3]={flags:20,level:16,wcid:100,distance:mode==="close"?3:mode==="distant"?40:9};
+      h.TryGetObjectPosition=()=>({...pose,objCellId:mode==="same room"?here:there,x:pose.x+rows[3].distance});
+    }
+    if (mode==="unwedge") {
+      c.goal={kind:"scout",key:"unused",objCellId:there,start:c.now-50000};
+      c.bot.kernel.unwedge={active:()=>true,cancel:()=>cancellations++};
+    }
+    step(c.now+(mode==="gap"?6500:600));
+    const expected=["quiet","distant","other room","unwedge"].includes(mode);
+    assert.equal(calls,Number(expected),mode);
+    if (mode==="unwedge") assert.equal(cancellations,1);
+    if (expected) {
+      assert.equal(m.pending.reason,"blocked room");
+      assert.equal(m.pending.kind,"recall");
+      assert.ok(m.cooldown.recall>c.now);
+      assert.equal(m.pending.destination,undefined);
+    }
   }
 });

@@ -907,7 +907,8 @@ export function drivePlayer(c) {
   c.observe=()=>{
     const pose=h.snap.pose;
     if (!hp()) return;
-    crossingsSeen.entered(pose.objCellId);
+    crossingsSeen.observe(pose,ready() && !m.pending && !escape && !combat.locked &&
+      !combat.underAttack() && hp()>=.9 && stam()>=.75);
     if (m.recoveringSince!=null) {
       emit("respawn",{pose:coord(pose),duration:c.now-m.recoveringSince});
       m.recoveringSince=null;
@@ -1008,9 +1009,14 @@ export function drivePlayer(c) {
     const pressure=!!threat && attacked || stalled;
     // Never cancel a recovery walk over and over for a threat that the
     // player cannot engage. Urgent care, flight and live defence still win.
-    if (kernel.unwedge?.active?.() && (stalled || escape && (threat || attacked) ||
-        pressure && (combat.locked || hp()<.8 || stam()<.45 || allowed(threat))))
-      kernel.unwedge.cancel?.("nearby threat");
+    if (kernel.unwedge?.active?.()) {
+      if (stalled || escape && (threat || attacked) ||
+          pressure && (combat.locked || hp()<.8 || stam()<.45 || allowed(threat)))
+        kernel.unwedge.cancel?.("nearby threat");
+      else if (c.goal && optionalWalk(c.goal) && !blocked("recall") &&
+          typeof h.RecallToLifestone==="function" && crossingsSeen.stranded())
+        kernel.unwedge.cancel?.("repeated blocked walks");
+    }
     if (escape && c.goal?.refuge && !clearSpot(c.goal)) {
       refuges.delete(tile(c.goal));
       c.finish("unsafe");
@@ -1248,9 +1254,11 @@ export function drivePlayer(c) {
     if (indoor) {
       // A measured visit can run dry even as new rooms keep appearing.
       // Prefer a real street exit. Only recover from a quiet, free stop.
+      const stranded=reachable && !street && crossingsSeen.stranded();
       const leave=!redirect && !escape && !rest && !loading && !m.pending && !combat.locked &&
         !combat.underAttack() && !returns.length && !social.interested(committed) && !social.lootTask() &&
-        !options.some(g=>g.objective || g.interaction || g.contact || g.recheck) && visits.leave();
+        !options.some(g=>g.objective || g.interaction || g.contact || g.recheck) &&
+        (stranded ? "blocked room" : visits.leave());
       // An appraised portal on the current room graph is an opportunity,
       // not evidence of its destination. Do not follow a known indoor
       // loop or make a blind detour past a nearby threat.
@@ -1273,10 +1281,14 @@ export function drivePlayer(c) {
             lookForPortal:key,departure:leave},m.portals[key]?.cell?112:96);
         }
       }
+      // A sighting through a wall can keep suggesting the same impossible
+      // hunt. After repeated failures, still protect close defence and
+      // any actual exit from the current survey.
       if (leave && !street && !blocked("recall") && h.GetCurrentCombatMode()===1 &&
           typeof h.RecallToLifestone==="function" && hp()>=.9 && stam()>=.75 &&
-          !live.some(p=>p.kind==="creature" && p.distance<30) &&
-          !options.some(g=>g.kind==="hunt" || g.departure)) return recoverRoute(leave);
+          !live.some(p=>p.kind==="creature" && p.distance<30 &&
+            (!stranded || p.distance<5 || p.objCellId===pose.objCellId)) &&
+          !options.some(g=>g.departure || g.kind==="hunt" && !stranded)) return recoverRoute(leave);
       if (reachable && !escape) {
         // A dungeon can have travel portals and no outdoor boundary.
         // A cell centre is never an exit on its own.
@@ -1440,6 +1452,9 @@ export function drivePlayer(c) {
     if (!path) return;
     if (path.kind==="body") g.bodyBlocked=true;
     emit("room-path",{obstacle:path.kind,probes:path.probes,queries:path.queries,steps:path.via.length});
+    // The route assumes a continuous level floor. A measured gap with no
+    // supported alternative is a reason to skip this optional walk.
+    if (path.kind==="floor" && !path.via.length) return null;
     return path.via;
   }
   function walk(pose) {
@@ -1592,6 +1607,7 @@ export function drivePlayer(c) {
         const outdoor=!isEnvCellId(pose.objCellId) && !isEnvCellId(leg.lb);
         const via=outdoor ? approach(h.s,pose,leg,{stalled:true}) :
           align || aroundObstacle(pose,g,remaining);
+        if (!outdoor && via===null) return c.finish("unsafe","unsupported floor");
         // Do not substitute an untested sidestep for a failed local
         // collision search. Keep the ordinary leg and measure progress.
         const bypass=via?.length || !outdoor && (local || via) ? via || [] :
@@ -1651,7 +1667,9 @@ export function drivePlayer(c) {
         if (via?.length) emit("street-route",{kind:g.kind,legs:via.length});
       }
     }
-    via ??= aroundObstacle(pose,g,legs) ?? approach(h.s,pose,first);
+    via ??= aroundObstacle(pose,g,legs);
+    if (via===null && isEnvCellId(pose.objCellId)) return c.finish("unsafe","unsupported floor");
+    via ??= approach(h.s,pose,first);
     router.follow(via?.length?[...via,...legs]:legs);
   }
   function needGeometry(cell) {
