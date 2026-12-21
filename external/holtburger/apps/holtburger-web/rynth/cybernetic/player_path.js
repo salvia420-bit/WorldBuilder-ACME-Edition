@@ -6,6 +6,8 @@ import { doorTooLow, edgeKey, isDropEdge, toLegs } from "../indoor_router.js";
 const layers=["sweepSphereAgainstCellMesh","sweepSphereAgainstCellStatics",
   "sweepSphereAgainstEntities","sweepSphereAgainstObjects"];
 const kinds=["room","prop","entity","body"];
+const streetLayers=[...layers,"sweepSphereAgainstStatics","sweepSphereAgainstBuildingMesh"];
+const streetKinds=[...kinds,"static","building"];
 const methods=[...layers,"getRenderSet","clipCameraToCellSpace","resolveViewerCell"];
 const distance=(a,b)=>Math.hypot(b.x-a.x,b.y-a.y);
 const segmentLimit=96, queryLimit=1024;
@@ -170,18 +172,100 @@ function probe(s,pose,leg,object,finish) {
   }
 }
 
+// Use the same short downward probe for a room and for the indoor side
+// of a street entrance. A placed solid can support a level walkway.
+function floorAt(s,layer,x,y,z,cells) {
+  const hit=s[layers[layer]](x,y,z+.65,x,y,z-.55,.05,cells);
+  if (!hit) return false;
+  try {
+    return hit.normalZ>=.8 && Math.abs(.6-1.2*hit.t)<=.23;
+  } finally { hit.free?.(); }
+}
+
+// On a stalled street crossing the next few doorway legs may all sit
+// inside the mover's stopping distance. Only join faces of the same
+// observed leaf. Require a supported landing in the planned room.
+export function streetStep(s,pose,legs,door,{nx,ny}) {
+  const cell=pose.objCellId,z=pose.z;
+  if (!cell || isEnvCellId(cell) || pose.cellResolved===false || !door?.guid ||
+      door.locked || door.mode!=="open" || !(Math.abs(Math.hypot(nx,ny)-1)<.01)) return;
+  const x=worldX(cell,pose.x),y=worldY(cell,pose.y);
+  const dx=door.wx-x,dy=door.wy-y,gap=dx*nx+dy*ny;
+  if (!(gap>=-.2 && gap<=1.45 && Math.abs(dx*ny-dy*nx)<=.6 && Math.abs(door.z-z)<.45)) return;
+  let skip=0;
+  const rooms=[];
+  for (const l of legs) {
+    if (l.passage?.guid!==door.guid) break;
+    if (++skip>4 || !l.doorway || l.stair || l.portal || l.stitch || l.localStep ||
+        !isEnvCellId(l.lb) || l.lb>>>16!==cell>>>16 || !(Math.abs(l.z-z)<=.2)) return;
+    const u=worldX(l.lb,l.x)-door.wx,v=worldY(l.lb,l.y)-door.wy;
+    if (!(Math.abs(u*ny-v*nx)<=.6 && Math.abs(u*nx+v*ny)<=1.45)) return;
+    if (rooms.at(-1)!==l.lb) rooms.push(l.lb);
+  }
+  if (!skip || rooms.length>2 || skip===legs.length) return;
+  const cells=Uint32Array.from(rooms),to=rooms.at(-1);
+  let queries=0;
+  function test(side) {
+    const u=door.wx+nx*1.6-ny*side,v=door.wy+ny*1.6+nx*side;
+    const steps=Math.ceil(Math.hypot(u-x,v-y)/.45);
+    if (steps>8) return {reason:"distance"};
+    for (const h of [.72,1.35]) {
+      const args=[x,y,z+h,u,v,z+h,.48];
+      for (const [i,method] of streetLayers.entries()) {
+        queries++;
+        const extra=i<2 ? [cells] : i===2 ? [18] : i===3 ? [0,true] : [cell];
+        const hit=s[method](...args,...extra);
+        if (hit) {
+          hit.free?.();
+          return {reason:streetKinds[i]};
+        }
+      }
+    }
+    // Outdoors resolveViewerCell identifies the volume at the endpoint.
+    // Check each sample in order as well as the final point.
+    let room=-1;
+    for (let i=1;i<=steps;i++) {
+      const a=x+(u-x)*i/steps,b=y+(v-y)*i/steps;
+      queries++;
+      const id=s.resolveViewerCell(x,y,z+1,a,b,z+1,.3,cell);
+      if (i>=steps-1 && id!==to) return {reason:"boundary"};
+      if (id===cell && room===-1) {
+        queries++;
+        if (!(Math.abs(s.terrainHeightAt(a,b)-z)<=.23)) return {reason:"terrain"};
+        continue;
+      }
+      const index=rooms.indexOf(id);
+      if (index<0 || index<room) return {reason:"boundary"};
+      room=index;
+      queries++;
+      if (!floorAt(s,0,a,b,z,cells)) {
+        queries++;
+        if (!floorAt(s,1,a,b,z,cells)) return {reason:"floor"};
+      }
+    }
+    if (rooms[room]!==to) return {reason:"boundary"};
+    return {step:{lb:to,x:pose.x+u-x,y:pose.y+v-y,z,doorway:true,enterCell:true,
+      passage:legs[skip-1].passage,arriveM:.8},skip};
+  }
+  try {
+    const first=test(0);
+    if (!first.step && ["room","prop","static","building"].includes(first.reason)) {
+      for (const offset of [.25,-.25]) {
+        const other=test(offset);
+        if (other.step) return {...other,reason:first.reason,queries};
+      }
+    }
+    return {...first,queries};
+  } catch { return {reason:"unavailable",queries}; }
+}
+
 function search(s,pose,from,end,d,z,cells,enter,finish) {
   const cell=cells[0], to=cells.at(-1);
   let probes=0, queries=2, limited=false, touching=false; // two render-set queries
   function support(x,y) {
-    // A level walkway can be a placed solid above a lower room floor.
     for (let layer=0;layer<2;layer++) {
       queries++;
-      const hit=s[layers[layer]](x,y,z+.65,x,y,z-.55,.05,cells);
-      if (!hit) continue;
-      try {
-        if (hit.normalZ>=.8 && Math.abs(.6-1.2*hit.t)<=.23) return true;
-      } finally { hit.free?.(); }
+      if (floorAt(s,layer,x,y,z,cells)) return true;
     }
     return false;
   }

@@ -299,7 +299,7 @@ export function longerTrail(visits,now,x,y,drive) {
 // Only for free local walks. Both sides can discourage a heading, so a
 // clear lateral step can beat a reversal. There is no assumed direction,
 // world layout, preferred opponent or requirement to find a harder fight.
-export function fieldPressure(m,pose,now,threats,ready,siteLevel) {
+export function fieldPressure(m,pose,now,threats,ready,siteLevel,limited=false) {
   if (isEnvCellId(pose.objCellId)) return;
   const [x,y]=position(pose);
   const hard=[],soft=[];
@@ -342,6 +342,9 @@ export function fieldPressure(m,pose,now,threats,ready,siteLevel) {
     weak=lower*unit(small/Math.max(1,nearby*.8));
     drive=unit((60000-gap)/30000)*Math.max(.55*repeated,weak);
   }
+  // A depleted traveller can still prefer a less familiar short walk.
+  // Keep every safety penalty and stay below the regional search gate.
+  if (limited) drive=hard.length ? 0 : drive*.45;
   if (!drive && !hard.length) return;
   const region=drive>=.6 && weak>=.75 && !hard.length && weakRegion(m,pose,now,siteLevel);
   const away=drive>=.75 && region?.away;

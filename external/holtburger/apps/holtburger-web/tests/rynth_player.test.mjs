@@ -7940,3 +7940,338 @@ test("an unsafe hunt records a lost appraisal separately from a new group",()=>{
     assert.equal(c.goal,undefined);
   }
 });
+
+import { streetStep } from "../rynth/cybernetic/player_path.js";
+import { playerPassage } from "../rynth/cybernetic/player_passage.js";
+
+function streetDoorFixture() {
+  const f=scene({}),{c,h,memory,events,combat}=f,pose=h.snap.pose;
+  const room=0x32120136,door={...pose,kind:"door",guid:60,wcid:263,x:11.5};
+  const [wx,wy]=worldXY(door.objCellId,door.x,door.y);
+  Object.assign(door,{wx,wy});
+  const passage={guid:60,mode:"use"};
+  const legs=[11.1,11.9].map(x=>({x,y:10,z:1,lb:room,doorway:true,passage}));
+  legs.push({x:15,y:10,z:1,lb:room});
+  c.goal={kind:"shop",guid:99,objCellId:room};
+  const state={open:false,permission:true,ground:true,made:0,freed:0};
+  const hit=(t=.5)=>{state.made++;return {t,normalZ:1,free(){state.freed++;}};};
+  const s={terrainHeightAt:()=>1,
+    sweepSphereAgainstEntities:(x,y,z,u,v,w,r)=>!state.open && x<=wx && u>=wx &&
+      r===.28 ? hit((wx-x)/(u-x)) : undefined,
+    sweepSphereAgainstObjects:()=>{},sweepSphereAgainstStatics:()=>{},sweepSphereAgainstBuildingMesh:()=>{},
+    sweepSphereAgainstCellMesh:(x,y,z,u,v,w)=>z>w?hit():undefined,
+    sweepSphereAgainstCellStatics:()=>{},resolveViewerCell:(x,y,z,u)=>u>=wx+.1?room:pose.objCellId};
+  Object.assign(h,{s,TryGetObjectState:()=>0x10000|(state.open?4:0),
+    TryGetObjectDescFlags:()=>0x1000, TryGetObjectWcid:()=>door.wcid, CanUseObject:()=>state.permission,
+    TryGetPlayerPoseLive:()=>({...pose,isOnGround:state.ground,landblockId:pose.objCellId})});
+  const api=playerPassage(c),router=c.bot.router;
+  const sense=()=>api.observe([door]);
+  let use;
+  const handle=ms=>{
+    c.now=memory.elapsed=ms;
+    return api.handle(null,pose,sense(),()=>{api.reset();router.cancel();},p=>{use=p;});
+  };
+  const send=()=>{
+    handle(1000);
+    handle(1750);
+    assert.ok(use?.street?.early);
+    state.open=true;
+    c.now=memory.elapsed=2250;
+    api.result(use,true);
+    pose.x=11.24;
+  };
+  router.follow(legs);
+  return {...f,c,h,pose,room,door,legs,state,hit,s,api,router,sense,events,combat,handle,send,use:()=>use};
+}
+
+test("a usable street door can stop short only after physical contact and two live checks",()=>{
+  for (const mode of ["clear","missing","stale","open","lost","ambiguous","wrong","busy","late","unrelated"]) {
+    const {c,h,s,pose,legs,door,state,combat,router,handle,use}=streetDoorFixture();
+    if (mode==="missing") state.permission=null;
+    if (mode==="unrelated") legs[0].passage.guid=44;
+    if (mode==="ambiguous") s.sweepSphereAgainstEntities=()=>undefined;
+    handle(1000);
+    if (["missing","unrelated","ambiguous"].includes(mode)) {
+      assert.equal(router.state,"WALK",mode);
+      continue;
+    }
+    assert.equal(router.state,"IDLE",mode);
+    handle(1650);
+    assert.equal(use(),undefined);
+    if (mode==="wrong") door.wcid++;
+    if (mode==="lost") pose.y+=1;
+    if (mode==="busy") combat.locked=88;
+    if (mode==="stale") state.permission=null;
+    if (mode==="open") state.open=true;
+    handle(mode==="late"?4250:1750);
+    assert.equal(!!use(),mode==="clear",mode);
+    if (mode==="clear") {
+      assert.deepEqual(use().street,{nx:1,ny:0,early:true,rooms:[legs[0].lb]});
+      assert.ok(use().range>=1.4);
+    }
+    assert.equal(state.made,state.freed);
+  }
+});
+
+test("joining an open threshold needs a supported, unobstructed approach into the intended room",()=>{
+  for (const mode of ["clear","offset","prop","body","entity","static","building","ceiling","wrong","gap","unknown",
+    "stair","stitch","portal","locked","slope","missing","different","near side","reversal","support","two rooms"]) {
+    const f=streetDoorFixture(),{s,pose,state,legs,door,hit,room}=f;
+    state.open=true;pose.x=11.2;
+    door.mode="open";
+    if (mode==="offset") s.sweepSphereAgainstBuildingMesh=(x,y,z,u,v)=>Math.abs(y-v)<.1?hit():undefined;
+    if (mode==="prop") s.sweepSphereAgainstCellStatics=()=>hit();
+    if (mode==="body") s.sweepSphereAgainstObjects=()=>hit();
+    if (mode==="entity") s.sweepSphereAgainstEntities=()=>hit();
+    if (mode==="static") s.sweepSphereAgainstStatics=()=>hit();
+    if (mode==="building") s.sweepSphereAgainstBuildingMesh=()=>hit();
+    if (mode==="ceiling") s.sweepSphereAgainstCellMesh=(x,y,z,u,v,w)=>z>2.2?hit():undefined;
+    if (mode==="wrong") s.resolveViewerCell=()=>room+5;
+    if (mode==="near side") s.resolveViewerCell=()=>pose.objCellId;
+    if (mode==="reversal") s.resolveViewerCell=(x,y,z,u)=>u>door.wx+.7?pose.objCellId:room;
+    if (mode==="gap") s.sweepSphereAgainstCellMesh=()=>undefined;
+    if (mode==="support") {
+      s.sweepSphereAgainstCellMesh=()=>undefined;
+      s.sweepSphereAgainstCellStatics=(x,y,z,u,v,w)=>z>w?hit():undefined;
+    }
+    if (mode==="missing") delete s.sweepSphereAgainstObjects;
+    if (mode==="unknown") pose.cellResolved=false;
+    if (mode==="different") legs[0].passage.guid=77;
+    if (mode==="locked") door.locked=true;
+    if (mode==="slope") legs[1].z+=1;
+    if (["portal","stitch","stair"].includes(mode)) legs[0][mode]=true;
+    if (mode==="two rooms") {
+      legs[0].lb=room-1;
+      s.resolveViewerCell=(x,y,z,u)=>u>door.wx+.7?room:room-1;
+    }
+    const plan=streetStep(s,pose,legs,door,{nx:1,ny:0});
+    assert.equal(!!plan?.step,["clear","offset","support","two rooms"].includes(mode),mode);
+    if (plan?.step) {
+      assert.ok(plan.step.enterCell);
+      assert.equal(plan.skip,2);
+      assert.equal(plan.step.lb,room);
+      assert.ok(plan.step.x>12 && plan.step.x<14);
+      assert.equal(plan.step.y!==pose.y,mode==="offset");
+    }
+    if (plan) assert.ok(plan.queries<=108);
+    assert.equal(state.made,state.freed,mode);
+  }
+});
+
+test("opening a street door proves no crossing and allows only one local retry on fresh evidence",()=>{
+  for (const mode of ["cross","closed","moved","different","room","lost","pressure","locked","busy","airborne",
+    "receipt","interrupted","stale","unresolved","outside","expired"]) {
+    const {c,h,pose,room,door,legs,state,send,api,events,combat,sense}=streetDoorFixture();
+    send();
+    api.measure(pose,false);
+    c.now=c.memory.elapsed=7000;
+    if (mode==="pressure") combat.attacker=99;
+    if (mode==="locked") combat.locked=99;
+    if (mode==="moved") door.x+=.7;
+    if (mode==="different") door.wcid++;
+    if (mode==="room") legs[0].lb++;
+    if (mode==="lost") door.guid++;
+    if (mode==="closed") state.open=false;
+    if (mode==="busy") h.snap.castBusy=true;
+    if (mode==="airborne") state.ground=false;
+    if (mode==="receipt") c.memory.pending={kind:"equip"};
+    if (mode==="stale") h.TryGetPlayerPoseLive=()=>({...pose,x:pose.x-1,landblockId:pose.objCellId,isOnGround:true});
+    if (mode==="interrupted") c.goal={...c.goal};
+    if (mode==="expired") c.now+=20000;
+    const retry=api.retry(pose,legs,sense());
+    assert.equal(!!retry,["cross","outside","unresolved"].includes(mode),mode);
+    if (retry) {
+      assert.equal(retry.length,2);
+      assert.equal(retry.at(-1),legs.at(-1));
+      assert.ok(retry[0].enterCell);
+      assert.equal(api.retry(pose,legs,sense()),undefined);
+    }
+    assert.ok(!events.some(e=>e.type==="street-entry"));
+    const arrival={...pose,x:13.1,objCellId:mode==="outside"?pose.objCellId:room,
+      cellResolved:mode!=="unresolved"};
+    if (retry) api.measure(arrival,false);
+    else api.measure(pose,combat.locked || combat.underAttack());
+    c.now+=20000;
+    api.measure(pose,false);
+    const results=events.filter(e=>e.type==="street-entry");
+    assert.equal(results.length,1,mode);
+    assert.equal(results[0].reason==="entered",mode==="cross",mode);
+    assert.equal(results[0].adjusted,!!retry);
+    assert.equal(state.made,state.freed);
+  }
+});
+
+import { outdoorLanding } from "../rynth/cybernetic/player_visits.js";
+
+test("a remembered outdoor landing resolves to the same visit key as the player's feet",()=>{
+  for (const id of [0x32120000,0xa5630000,0xfe160000]) for (let i=1;i<=64;i++) {
+    const cell=(id+i)>>>0,p=outdoorLanding(cell);
+    const [x,y]=worldXY(cell,p.x,p.y);
+    assert.equal(worldToOutdoorCell(x,y).lb,cell);
+    assert.equal(tile(p),tile({...p,x:p.x-11.9,y:p.y+11.9}));
+  }
+  for (const cell of [0,0x12340041,0x32120123,0x3212ffff]) assert.equal(outdoorLanding(cell),undefined);
+});
+
+test("after death, recovery defers a short round trip only while the new interior is worth sampling",()=>{
+  for (const mode of ["near","short","short end","slow","danger","recent death","recovering","paid","onward",
+      "already visited","unsafe landing","different floor","unconfirmed"]) {
+    const f=interior(mode==="unconfirmed"?"distant":"normal");
+    const {memory:m,rows,c,landing,h,now,events,step,pose}=f;
+    const cell=["onward","already visited","unsafe landing"].includes(mode)?0x34120034:0x32120035;
+    const key="portal:854:"+landing;
+    m.metrics.deaths=2;
+    m.recentDeaths=[now-(mode==="recent death"?5000:700000)];
+    rows[16]={wcid:854,flags:0x40000,itemType:65536,distance:9};
+    m.portals[key]={from:h.TryGetObjectPosition(16),cell,wcid:854,at:now-800000,life:1};
+    if (mode==="different floor") pose.objCellId=0x47120123;
+    if (mode==="already visited") m.visits[tile(outdoorLanding(cell))]=now-500;
+    if (mode==="unsafe landing") m.danger[tile(outdoorLanding(cell))]=now+500000;
+    if (mode==="recovering") m.lossAt=now-50000;
+    if (mode==="danger") c.voyages.caution();
+    if (mode.startsWith("short")) c.pack=()=>({kitUses:0,free:7});
+    if (mode==="paid") {
+      c.now=now+103000;
+      c.award({wcid:992,creatureLevel:21,gain:3400,pose});
+    }
+    step(now+(mode==="short end"?49000:["paid","slow"].includes(mode)?124000:9000));
+    const deferred=["near","short","paid"].includes(mode);
+    assert.equal(events.some(e=>e.type==="interior-survey"),deferred,mode);
+    const returning=!deferred && !["already visited","unsafe landing","different floor"].includes(mode);
+    assert.equal(c.goal?.returnPortal===key,returning,mode);
+  }
+});
+
+test("low supplies allow a limited local preference only after a sustained easy run",()=>{
+  for (const mode of ["plain","too soon","unmeasured","hazard","portal","shop","hungry","winded","loss",
+    "recent","no baseline","pressure","near","mixed"]) {
+    const rows={},f=paidField(0,12,rows),{c,memory:m,pose,now,step,combat}=f;
+    c.pack=()=>({free:9,kitUses:0});
+    const run=m.discovery.smaller;
+    Object.assign(run,{start:now-240000,kills:19,lower:19,total:19*81});
+    if (mode==="too soon") run.start=now-150000;
+    if (mode==="unmeasured") run.high=0;
+    if (mode==="mixed") run.high=23;
+    if (mode==="hazard") m.danger[tile(pose)]=now+25000;
+    if (mode==="portal") rows[10]={wcid:732,flags:0x40000,itemType:65536,distance:28};
+    if (mode==="shop") rows[10]={wcid:733,flags:0x200,itemType:16,distance:40};
+    if (mode==="hungry") c.stats.vitals[1].current=95;
+    if (mode==="winded") c.stats.vitals[3].current=80;
+    if (mode==="loss") m.lossAt=now-39000;
+    if (mode==="recent") m.recentDeaths=[now-300000];
+    if (mode==="no baseline") m.encounters.baselines={};
+    if (mode==="pressure") combat.attacker=45;
+    if (mode==="near") rows[10]={wcid:734,level:18,flags:20,itemType:16,distance:12};
+    step(now);
+    assert.equal(!!c.goal?.limited,mode==="plain",mode);
+    assert.equal(m.discovery.outing,undefined);
+    if (mode==="plain") {
+      assert.ok(c.goal.coverageDrive>0 && c.goal.coverageDrive<=45);
+      assert.ok(!c.goal.areaShift && !c.goal.trailShift && !c.goal.challenge);
+    }
+  }
+});
+
+test("a shop can spare two inspections for unfamiliar singles but needs the exact supply appraisal to buy",()=>{
+  for (const mode of ["verified","missing","changed","protected","too expensive","stack","equipped","no money",
+    "threat","stocked","failed request"]) {
+    const worn={guid:15,wcid:377,itemType:1,equipMask:1,stackSize:1};
+    const cash={guid:20,wcid:166,itemType:64,stackSize:100};
+    const stock=Array.from({length:5},(_,i)=>({itemGuid:90-i,wcid:900-i,itemType:2048,stackSize:1,value:6-i}));
+    const item=stock.at(-1);
+    const vendor={vendorGuid:34,alternateCurrencyWcid:166,sellMultiplier:2,items:stock};
+    const f=scene({34:{wcid:231,distance:1,flags:516,itemType:16}},[worn,cash]);
+    const {h,memory:m,step,ids,events,calls,combat}=f;
+    let exposed=false;
+    if (mode==="no money") cash.stackSize=0;
+    if (mode==="stack") item.stackSize=2;
+    if (mode==="equipped") item.packSlot=true;
+    if (mode==="too expensive") vendor.sellMultiplier=30;
+    if (mode==="failed request") h.RequestId=()=>false;
+    h.TryGetVendorState=()=>vendor;
+    h.TryGetVendorProfile=()=>null;
+    h.TryGetObjectAppraisal=guid=>{
+      if (!(guid===15 || guid===86 && exposed)) return;
+      const kit=guid===86 || mode==="stocked";
+      return {guid,identifySuccess:true,properties:{ints:{Structure:kit?20:0},
+        floats:{HealkitMod:kit?1:0},bools:{Retained:mode==="protected"}}};
+    };
+    h.BuyFromVendor=(g,orders)=>!!calls.push(["buy",orders]);
+    step(100000);
+    assert.equal(m.pending?.kind,"shop");
+    m.pending.opened=true;
+    step(100500);
+    assert.equal(calls.length,1);
+    exposed=mode!=="missing";
+    if (mode==="changed") item.wcid++;
+    if (mode==="threat") combat.attacker=5;
+    step(101500);
+    assert.equal(m.pending?.kind==="buy",mode==="verified",mode);
+    assert.equal(m.metrics.purchases,0,mode);
+    if (mode==="verified") {
+      assert.deepEqual(calls[1],["buy",[{itemGuid:86,amount:1}]]);
+      continue;
+    }
+    for (let i=0;i<12;i++) step(102500+1000*i);
+    assert.equal(m.metrics.purchases,0);
+    assert.ok(ids.filter(id=>id>=86).length<=2);
+    const summaries=events.filter(e=>e.type==="shop-survey");
+    assert.equal(summaries.length,1,mode);
+    const [report]=summaries;
+    assert.equal(report.stock,5);
+    assert.equal(report.extra,["stocked","failed request"].includes(mode)?0:mode==="threat"?1:2,mode);
+    assert.equal(report.requests,report.extra);
+    assert.equal(report.orders,0);
+    if (mode==="changed" || mode==="missing") assert.equal(report.supplies,0);
+  }
+});
+
+test("a blocked shop walk uses one measured street step and still requires reaching the merchant",async t=>{
+  const f=streetDoorFixture(),{c,h,step,room,pose,router,door,events,calls,state,memory:m}=f;
+  c.goal=undefined;
+  router.cancel();
+  const seller={x:17,y:10,z:1,objCellId:room};
+  h.NearbyGuids=()=>[60,99];
+  h.TryGetObjectPosition=g=>g===60?{...door}:seller;
+  h.TryGetObjectWcid=g=>g===60?door.wcid:131;
+  h.TryGetObjectDescFlags=g=>g===60?0x1000:0x204;
+  h.TryGetObjectIntProperty=(_,k)=>k===1?16:undefined;
+  const prior=globalThis.__hbSceneWasm;
+  t.after(()=>{if(prior===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=prior;});
+  globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+    {cellId:room,cellOriginX:9616,cellOriginY:3466,cellOriginZ:1,
+      takePortalCellIds:()=>[0x3212ffff],
+      takePortalDoorways:()=>[0x3212ffff,door.wx,door.wy,2.5,-1,0,0,3,1]}]};
+  step(155000);
+  await new Promise(resolve=>setImmediate(resolve));
+  step(155500);
+  assert.equal(c.goal?.kind,"shop");
+  const doorLeg=()=>router.route.findIndex(l=>l.doorway && l.passage?.guid===60);
+  assert.ok(doorLeg()>=0);
+  router.leg=doorLeg();
+  step(156000);
+  assert.equal(router.state,"IDLE");
+  step(157000);
+  assert.ok(m.pending?.street.early);
+  assert.deepEqual(calls,[["use",60]]);
+  state.open=true;
+  pose.x=11.24;
+  step(157500);
+  assert.equal(m.pending,null);
+  assert.ok(doorLeg()>=0 && router.state==="WALK");
+  router.leg=doorLeg();
+  step(162000);
+  assert.ok(events.some(e=>e.type==="street-step" && e.found));
+  assert.equal(router.route[0].lb,room);
+  assert.ok(router.route[0].enterCell);
+  assert.equal(router.route.at(-1).x,17);
+  assert.equal(c.goal.detours,1);
+  Object.assign(pose,{objCellId:room,x:13.2});
+  step(162500);
+  assert.equal(events.find(e=>e.type==="street-entry")?.reason,"entered");
+  assert.deepEqual(calls,[["use",60]]);
+  pose.x=16;
+  step(163000);
+  assert.deepEqual(calls,[["use",60],["use",99]]);
+  assert.equal(state.made,state.freed);
+});

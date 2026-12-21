@@ -5,6 +5,14 @@ const outdoors=p=>p?.objCellId && !isEnvCellId(p.objCellId);
 const sameInterior=(cell,pose)=>isEnvCellId(pose?.objCellId) && cell>>>16===pose.objCellId>>>16;
 const pace=(xp,ms)=>ms>0 ? Math.round(60000*xp/ms) : 0;
 
+// Reverse worldToOutdoorCell for the tile of an observed landing.
+// Its centre is for comparison only. It is never a walking target.
+export function outdoorLanding(cell) {
+  const index=(cell&65535)-1;
+  if (index<0 || index>=64) return;
+  return {objCellId:cell,x:24*(index>>3)+12,y:24*(index&7)+12};
+}
+
 // Learn only from this character's own crossing. The observation is local
 // to a session. A restart, a second interior or a different landing must
 // never let one entrance collect another location's rewards.
@@ -176,6 +184,23 @@ export function portalVisits(c) {
     if (gap>=120000) return "dry interior";
     if (time>=240000 && gap>=45000 && pace(trip.xp,time)<.65*trip.baseline) return "slow interior";
   }
-  return {paid,arrived,observe,caution,profitable,leave,sight,view,
+  // A previous life may have seen both ends of a short round trip.
+  // Let a healthy visit sample the rooms before prioritizing a trip
+  // straight back. Preserve onward travel and the normal exit decision.
+  function backtrack(pose,landing) {
+    if (!trip?.seen || trip.exit || !sameInterior(trip.cell,pose) || leave() ||
+        m.lossAt!=null || c.now-m.recentDeaths?.at(-1)<600000) return false;
+    const entry=m.portals[trip.key];
+    if (entry?.at!==trip.entered || !outdoors(entry.from) ||
+        !(distance(entry.from,{...landing,z:entry.from.z})<=120)) return false;
+    const short=!(c.pack().kitUses>=6);
+    if (short && c.now-trip.entered>=45000) return false;
+    if (!trip.survey) {
+      trip.survey=true;
+      c.emit("interior-survey",{short});
+    }
+    return true;
+  }
+  return {paid,arrived,observe,caution,profitable,leave,sight,view,backtrack,
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }
