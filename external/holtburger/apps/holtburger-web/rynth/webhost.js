@@ -2195,10 +2195,14 @@ export class RynthWebHost {
       const { skillId: id, trainedCost: cost, description } = row;
       if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(cost) ||
           typeof description !== "string" || description.length > 2048) return null;
-      if (heritage > 0 && this.TryGetSkillCostsForHeritage(heritage, id)?.trainedCost !== cost) return null;
-      options.push({ id, cost, description });
+      // The creation screen may give a different price for a single
+      // skill. Keep its description for coverage and ranking. The player
+      // must reject that price if this is the skill it wants to train.
+      const disputed = heritage > 0 &&
+        this.TryGetSkillCostsForHeritage(heritage, id)?.trainedCost !== cost;
+      options.push({ id, cost, description, ...(disputed && { disputed: true }) });
     }
-    return options;
+    return options.some(row => !row.disputed) ? options : null;
   }
   TryGetCharacterGenCatalog() {
     return plainFromMaps(this._live("GetCharacterGenCatalog")) ?? null;

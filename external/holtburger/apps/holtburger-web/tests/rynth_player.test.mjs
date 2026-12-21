@@ -5397,8 +5397,40 @@ test("the host offers only real skill descriptions and rejects a conflicting cre
   assert.deepEqual(h.TryGetTrainingOptions(),[{id:802,description:entry.description,cost:8}]);
   price=9;
   assert.equal(h.TryGetTrainingOptions(),null);
+  catalog.get("skills").push({...entry,skillId:803});
+  assert.equal(h.TryGetTrainingOptions(),null);
+  price=8;
+  assert.deepEqual(h.TryGetTrainingOptions(),[
+    {id:802,description:entry.description,cost:8},
+    {id:803,description:entry.description,cost:8,disputed:true}
+  ]);
   catalog.clear();
   assert.equal(h.TryGetTrainingOptions(),null);
+});
+
+test("a different heritage price only blocks spending on the selected skill",()=>{
+  for (const when of ["unrelated","first","second","covered","duplicate"]) {
+    const f=student(), wanted=f.panel.find(r=>r.id===900);
+    if (when==="first") wanted.disputed=true;
+    if (when==="unrelated") f.panel.find(r=>r.id===901).disputed=true;
+    if (when==="covered") f.panel.find(r=>r.id===111).disputed=true;
+    if (when==="duplicate") f.panel.push({...wanted,disputed:true});
+    f.review();
+    if (when==="second") wanted.disputed=true;
+    const allowed=when==="unrelated" || when==="covered";
+    assert.equal(f.step(),allowed,when);
+    assert.deepEqual(f.calls,allowed ? [[900,5]] : [],when);
+    if (when==="first" || when==="second")
+      assert.ok(f.events.some(([t,d])=>t==="training-wait" && d.reason==="price"));
+    if (when==="second") {
+      delete wanted.disputed;
+      f.review(15000);
+      assert.equal(f.events.at(-1)[0],"training-interest");
+      assert.equal(f.step(1000),false);
+      assert.equal(f.step(1000),true);
+      assert.deepEqual(f.calls,[[900,5]]);
+    }
+  }
 });
 
 test("new skill credits wait for a quiet turn and confirm independently of rank XP",()=>{

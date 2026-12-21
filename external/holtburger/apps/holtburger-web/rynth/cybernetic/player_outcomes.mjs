@@ -163,7 +163,7 @@ function skillReport(db) {
     if (interest?.at>last && nonnegative(interest.id)) result.lastQuote={...name(interest.id),
       cost:nonnegative(interest.cost),ageSeconds:age(interest.at),saving:interest.saving===true};
     if (warning?.at>last && wait.seq>(proposal?.seq ?? 0) &&
-        ["credits","sheet","panel","evidence"].includes(warning.reason))
+        ["credits","sheet","panel","price","evidence"].includes(warning.reason))
       result.lastWait={reason:warning.reason,ageSeconds:age(warning.at)};
   }
   return {...result,skills};

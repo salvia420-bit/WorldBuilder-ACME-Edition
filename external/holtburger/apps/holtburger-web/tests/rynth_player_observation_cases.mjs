@@ -1196,6 +1196,8 @@ test("the skill report separates recorded balances, stale quotes and unresolved 
   assert.equal(d.sheetAgeSeconds,15);
   assert.equal(d.lastQuote.cost,6);
   assert.equal(d.lastWait.reason,"credits");
+  event("training-wait",{reason:"price",at:31000});
+  assert.deepEqual(read().lastWait,{reason:"price",ageSeconds:9});
   assert.equal(d.skills[1].training,"trained");
   assert.equal(d.skills[1].ranks,23);
   event("session",{});

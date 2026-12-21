@@ -89,11 +89,11 @@ export function skillTraining(c,issue,owned) {
   const {bot:{host:h},memory:m,emit}=c;
   let next=c.now+500, quote, signature, notice;
   function wait(reason) {
-    if (notice!==reason) emit("training-wait",{reason});
-    if (reason==="credits" || reason==="sheet") {
-      next=c.now+1000;
+    if (notice!==reason) {
+      emit("training-wait",{reason});
       signature=undefined;
     }
+    if (reason==="credits" || reason==="sheet") next=c.now+1000;
     notice=reason;
   }
   function sheet() {
@@ -165,6 +165,9 @@ export function skillTraining(c,issue,owned) {
     if (!panel?.length) return wait("panel");
     const option=trainingPlan(panel,s,m,c.now,items.filter(i=>i.equipMask).length,owned());
     if (!option) return wait("evidence");
+    // Recheck the chosen skill on both reads. A disagreement about it
+    // must never redirect the credits to a less useful choice.
+    if (panel.some(r=>r.id===option.id && r.disputed)) return wait("price");
     const {id,cost,before,basis}=option;
     if (c.stats.skills?.[id]?.training!==before) return;
     return {kind:"train",key:"train:"+id,player,id,cost,credits,before,basis,level:s.level};
