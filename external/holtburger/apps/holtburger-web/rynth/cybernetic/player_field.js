@@ -1,5 +1,5 @@
 import { isEnvCellId, landblockOf, worldXY } from "../nav_frame.js";
-import { distance, outdoorTile } from "./trail.js";
+import { distance, emptyTrail, outdoorTile } from "./trail.js";
 import { roomToExplore } from "./player_encounters.js";
 
 const unit=x=>Math.max(0,Math.min(1,x));
@@ -8,6 +8,84 @@ const position=p=>worldXY(p.objCellId,p.x,p.y);
 // the last byte value has no outdoor terrain.
 const side=255;
 export const outdoorSpan=side*192;
+
+// A long search can earn unrelated XP without finding another fight.
+// Look for several distinct, measured rewards in the same neighbourhood.
+// Rank a direction only. No site becomes a waypoint or a target.
+function paidArea(m,pose,now,siteLevel,passed,since) {
+  const sites=[];
+  const death=m.deathSite && !isEnvCellId(m.deathSite.objCellId) &&
+    !(now-m.recentDeaths?.at(-1)>=3600000) && m.deathSite;
+  for (const [key,p] of Object.entries(m.sites)) {
+    const age=now-p.at,level=siteLevel(p),cell=p.objCellId&65535;
+    // A visit on an earlier productive loop does not show that the
+    // neighbourhood has already been searched on this empty walk.
+    if (!(cell>=1 && cell<=64 && p.kills>0 && p.xp>0 && age>=0 && age<3600000 &&
+        level>0 && level<=1.2*m.level) || m.danger[key]>now || passed(p) ||
+        m.visits[key]>Math.max(since+1,p.at+60000) || death && distance(death,p)<240) continue;
+    const [x,y]=position(p);
+    if (key!==outdoorTile(x,y)) continue;
+    const weight=Math.min(3,p.kills)/(1+age/1800000);
+    sites.push({p,x,y,weight,value:weight*p.xp/p.kills});
+  }
+  let best;
+  for (const site of sites) {
+    const d=distance(site.p,pose);
+    if (!(d>=200 && d<=1100)) continue;
+    let count=0,total=0,weight=0;
+    for (const q of sites) {
+      const dx=site.x-q.x,dy=site.y-q.y;
+      if (dx*dx+dy*dy>120*120 || Math.abs(site.p.z-q.p.z)>36) continue;
+      count++;
+      total+=q.value;
+      weight+=q.weight;
+    }
+    if (count<3) continue;
+    const score=total/Math.sqrt(weight)/(1+d/600);
+    if (score>0 && (!best || score>best.score)) best={site:site.p,d,count,score};
+  }
+  return best;
+}
+
+export function drySearch(c,track,siteLevel) {
+  const {memory:m,emit}=c;
+  let since=c.now,check=0,turn;
+  function end(reason) {
+    if (reason==="reward" || reason==="travel" || reason==="death") since=c.now;
+    if (!turn) return;
+    emit("dry-end",{reason,duration:c.now-turn.start,closer:Math.round(turn.d-turn.best)});
+    turn=undefined;
+  }
+  function observe(pose,pressure) {
+    if (!turn) return;
+    if (isEnvCellId(pose.objCellId)) return end("travel");
+    if (pressure) return end("pressure");
+    const d=distance(turn.site,pose);
+    if (d<=turn.best-12) {turn.best=d;turn.advanced=c.now;}
+    if (d<=120) end("near");
+    else if (c.now-turn.advanced>=30000) end("stalled");
+    else if (c.now-turn.start>=150000) end("timeout");
+  }
+  function direction(pose,free) {
+    if (!free || isEnvCellId(pose.objCellId)) return end("interrupted");
+    if (turn) return turn.site;
+    if (m.cooldown.dryReturn>c.now || c.now<check || c.now-since<180000) return;
+    // At most 128 paid sites and one comparison per minute of dry play.
+    check=c.now+60000;
+    let paid=0;
+    for (const p of Object.values(m.sites)) if (p.kills>0 && p.xp>0 && p.at>paid) paid=p.at;
+    if (!paid || c.now-paid<180000) return;
+    const start=Math.max(paid,since);
+    const passed=emptyTrail(track,c.now,start);
+    const area=passed && paidArea(m,pose,c.now,siteLevel,passed,start);
+    if (!area) return;
+    m.cooldown.dryReturn=c.now+900000;
+    turn={...area,best:area.d,start:c.now,advanced:c.now};
+    emit("dry-turn",{unpaid:c.now-paid,sites:area.count,distance:Math.round(area.d)});
+    return area.site;
+  }
+  return {end,observe,direction};
+}
 
 // One bit for each occupied outdoor landblock. Seed once from this
 // character's own retained walking history. Never import another journal,

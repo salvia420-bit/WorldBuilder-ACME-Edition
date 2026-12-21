@@ -4,7 +4,7 @@ import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js
 import { edgeKey, isDropEdge } from "../indoor_router.js";
 import { playerGraph } from "./player_stairs.js";
 import { portalSpaceActive } from "../portal_gate.js";
-import { approach, detour, escapeTurn } from "./outdoor.js";
+import { approach, clearHop, detour, escapeTurn } from "./outdoor.js";
 import { distance, distanceToGoal, tile, route, sidestep } from "./planner.js";
 import { emptyTrail, trailOverlap, outdoorTile } from "./trail.js";
 import { playerPassage, requireDoorCrossings } from "./player_passage.js";
@@ -17,7 +17,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
-import { fieldPressure, occupyLandblock, onwardChoice, outdoorSpan } from "./player_field.js";
+import { drySearch, fieldPressure, occupyLandblock, onwardChoice, outdoorSpan } from "./player_field.js";
 import { portalVisits } from "./player_visits.js";
 import { needsQuest, reportsContact } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonRoom, spellbook } from "./player_book.js";
@@ -75,6 +75,7 @@ export function drivePlayer(c) {
   const wallsAt=pose=>streets.nearby(globalThis.__hbSceneWasm,pose,c.now);
   const refuges=new Map();
   const track=[];
+  const dry=drySearch(c,track,model.siteLevel);
   let quietSince;
   const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
   // A clear destination can still take the player straight through a
@@ -224,6 +225,7 @@ export function drivePlayer(c) {
     else if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
   }
   c.died=()=>{
+    dry.end("death");
     crossingsSeen.entered();
     delayedSearch=undefined;
     visits.caution(true);
@@ -247,6 +249,7 @@ export function drivePlayer(c) {
     if (m.recentDeaths.length>=3) kernel.holdForOperator();
   };
   c.arrived=cell=>{
+    dry.end("travel");
     crossingsSeen.entered();
     quietSince=undefined;
     delayedSearch=undefined;
@@ -280,6 +283,7 @@ export function drivePlayer(c) {
     graph=undefined; geometryRetry=0; noRouteSince=undefined;
   };
   c.award=(e)=>{
+    dry.end("reward");
     visits.paid(e);
     study.award(e);
     practice.travel.paid(e);
@@ -995,6 +999,7 @@ export function drivePlayer(c) {
   c.observe=()=>{
     const pose=h.snap.pose;
     if (!hp()) return;
+    dry.observe(pose,escape || combat.locked || combat.underAttack());
     crossingsSeen.observe(pose,ready() && !m.pending && !escape && !combat.locked &&
       !combat.underAttack() && hp()>=.9 && stam()>=.75);
     if (m.recoveringSince!=null) {
@@ -1126,9 +1131,11 @@ export function drivePlayer(c) {
       const followed=!!(pursued && attacked && threat && distance(escape.from,pose)>30);
       if (blockedWalk || followed)
         pinned={...coord(pose),at:c.now,until:c.now+30000,followed};
+      const hop=escape.hop;
       escape=undefined; rest=true;
       c.finish(blockedWalk?"blocked":"withdrawn");
-      emit("retreat-end",blockedWalk?{blocked:true}:followed?{followed:true}:{});
+      emit("retreat-end",{...(blockedWalk?{blocked:true}:followed?{followed:true}:{}),
+        ...(hop && {afterHop:Math.round(distance(hop,pose)*10)/10})});
     }
     if (!threat && !combat.underAttack() && !escape && !c.goal?.challenge && !fight?.challenge &&
         hp()>.85 && (!safe || distance(safe,pose)>14))
@@ -1440,11 +1447,13 @@ export function drivePlayer(c) {
       // Let a first return compete. Once we have already looked there
       // without contact, stop pulling the next scouts back to that patch.
       // A newly seen creature or a fresh gain resets the whole comparison.
-      const searched=local && !itinerary && provisioned && !unsafe && stam()>=.75 &&
-        c.now-quietSince>=60000 && c.now-m.metrics.lastXpMs>=60000 && m.lossAt==null &&
-        !(m.danger[tile(pose)]>c.now) && !m.recentDeaths?.some(t=>c.now-t<600000) &&
-        !social.seeking() && !social.lootTask() && !interested() &&
+      const searching=local && !itinerary && provisioned && !unsafe && stam()>=.75 &&
+        c.now-quietSince>=15000 && m.lossAt==null && !(m.danger[tile(pose)]>c.now) &&
+        !m.recentDeaths?.some(t=>c.now-t<600000) && !social.seeking() && !social.lootTask() && !interested();
+      const searched=searching && c.now-quietSince>=60000 && c.now-m.metrics.lastXpMs>=60000 &&
         emptyTrail(track,c.now,Math.max(quietSince,m.metrics.lastXpMs));
+      const toward=dry.direction(pose,searching && !ground && !returns.length &&
+        !options.some(g=>g.objective || g.kind!=="revisit"));
       const cleared=searched && searched(ground);
       let passed=0;
       if (searched) for (const g of options) {
@@ -1468,7 +1477,10 @@ export function drivePlayer(c) {
         // over the exact same point. A dry search loses this bias.
         let search=ground && !cleared ? Math.max(-36,Math.min(36,outside(pose)-outside(p)))*
           Math.min(1,(ground.until-c.now)/60000)*(1-(pressure?.drive || 0)) : 0;
-        if (trip && !exposed(pose,p,hazards)) {
+        if (toward && !exposed(pose,p,hazards)) {
+          search=.8*(distance(pose,toward)-distance(p,toward));
+          bias=0;
+        } else if (trip && !exposed(pose,p,hazards)) {
           const delta=distance(p,trip.home)-distance(pose,trip.home);
           search=18+(trip.back?-delta:delta)*.8+(!trip.back && !m.visits[tile(p)]?12:0);
           if (trip.toward && !trip.back) {
@@ -1607,6 +1619,27 @@ export function drivePlayer(c) {
       return false;
     }});
   }
+  // The router still owns movement. A low jump may release a collision
+  // at the feet, but never resets the stall clock or extends the flight.
+  function flightHop(pose,leg) {
+    if (!escape || escape.triedHop || !leg?.escapeStep || blocked("flightHop") ||
+        escape.until-c.now<1500 || !combat.underAttack() || combat.locked || m.pending ||
+        h.snap.castBusy || h.GetBusyState() || !(stam()>=.4 && c.stats.vitals[3]?.current>=30) ||
+        !h.Jump || h.s?.canJumpNow?.()!==true) return;
+    const p=h.TryGetPlayerPoseLive?.(),load=h.TryGetBurden?.();
+    if (p?.isOnGround!==true || !(p.landblockId && p.landblockId>>>16===pose.objCellId>>>16) ||
+        !(Math.hypot(p.x-pose.x,p.y-pose.y,p.z-pose.z)<.25) ||
+        !(Number.isFinite(load) && load>=0 && load<150)) return;
+    escape.triedHop=true;
+    if (!clearHop(h.s,{...p,objCellId:pose.objCellId},leg,live)) {
+      emit("escape-hop",{clear:false});
+      return;
+    }
+    m.cooldown.flightHop=c.now+120000;
+    const sent=h.Jump(.01)===true;
+    if (sent) escape.hop=coord(pose);
+    emit("escape-hop",{clear:true,sent});
+  }
   function walk(pose) {
     if (c.goal && expired(c.goal,pose)) c.finish("timeout");
     if (!c.goal && !escape && !loading && !returns.length && !blocked("recall") && !combat.locked && !combat.underAttack() &&
@@ -1693,8 +1726,12 @@ export function drivePlayer(c) {
     if (g.resupply && !safeShop(target)) return c.finish("unsafe","supplies");
     if (g.challenge && (!sameChallenge(g,target) || !clearTrial(target) || hp()<.96 ||
         stam()<.8 || combat.underAttack())) return c.finish("unsafe","challenge");
-    if (g.kind==="hunt" && (target.avoid || target.level>1.2*m.level && !g.challenge || throughGroup(target) && combat.locked!==target.guid ||
-        target.distance>24 && !target.level)) return c.finish("unsafe");
+    if (g.kind==="hunt") {
+      const reason=target.avoid?"avoid":target.level>1.2*m.level && !g.challenge?"level":
+        throughGroup(target) && combat.locked!==target.guid?"group":
+        target.distance>24 && !target.level?"unmeasured":undefined;
+      if (reason) return c.finish("unsafe",reason);
+    }
     const entering=g.kind==="hunt" && g.enter && !isEnvCellId(pose.objCellId);
     if (entering && (target.objCellId!==g.objCellId || !inspectEntrance(target,!!g.streetStep) ||
         g.streetStep && (m.danger[tile(g.streetStep)]>c.now || exposed(pose,g.streetStep,live)) ||
@@ -1748,6 +1785,8 @@ export function drivePlayer(c) {
       // walking timeout. Respond to lost motion while the threat is live.
       const walkedMs=c.now-anchor.at-healingDelay(m.pending);
       const early=walkedMs<=4100;
+      if (early && walkedMs>=1500 && g.detours===2 && distance(anchor,pose)<.5)
+        flightHop(pose,remaining[0]);
       const urgent=early && !anchor.tested && escape && !isEnvCellId(pose.objCellId) &&
         combat.underAttack() && !(g.detours>=2) && live.some(p=>p.kind==="creature" && p.distance<=12);
       if (remaining.length && (!early || urgent && walkedMs>=1500)) {

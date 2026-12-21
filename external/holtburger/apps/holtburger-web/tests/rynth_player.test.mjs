@@ -7737,3 +7737,206 @@ test("an appraisal prefers a clear possible peer, respects priority and measures
     assert.equal(answers,mode==="clear"?1:0,mode);
   }
 });
+
+import { clearHop } from "../rynth/cybernetic/outdoor.js";
+
+test("a low escape hop rechecks the facing, terrain, bodies and extra headroom",()=>{
+  for (const mode of ["clear","wrong yaw","no heading","ceiling","body","slope","portal","lost","ordinary"]) {
+    const {s,pose,leg,hit,hits,live}=flightFixture();
+    pose.heading=-Math.PI/2;
+    leg.escapeStep=true;
+    if (mode==="ordinary") delete leg.escapeStep;
+    if (mode==="wrong yaw") pose.heading=Math.PI/2;
+    if (mode==="no heading") delete pose.heading;
+    if (mode==="ceiling") s.sweepSphereAgainstBuildingMesh=(x,y,z)=>z>6.7?hit():undefined;
+    if (mode==="body") s.sweepSphereAgainstObjects=()=>hit();
+    if (mode==="slope") s.terrainHeightAt=x=>5+(x-0x32*192-190)*.18;
+    if (mode==="portal") live.push({...pose,kind:"portal",x:189});
+    if (mode==="lost") delete s.sweepSphereAgainstStatics;
+    assert.equal(clearHop(s,pose,leg,live),mode==="clear",mode);
+    assert.equal(hits.made,hits.freed);
+    if (mode==="ceiling" || mode==="body") assert.equal(hits.made,1);
+  }
+});
+
+test("two stationary escape turns can prompt one ordinary jump without extending the route or retreat",()=>{
+  for (const mode of ["sent","refused","moved","cooldown","quiet","stamina","burden","unknown","airborne",
+    "unavailable","busy","locked","turning","stale","closed"]) {
+    const {c,h,memory,combat,events,step}=scene({1:{name:"1",flags:20,wcid:43,level:46,distance:2}});
+    const {s}=flightFixture(),pose=h.snap.pose;
+    s.terrainHeightAt=()=>1;
+    s.canJumpNow=()=>mode!=="unavailable";
+    const jumps=[];
+    Object.assign(h,{s,TryGetBurden:()=>mode==="burden"?150:mode==="unknown"?undefined:100,
+      Jump:power=>{jumps.push(power);return mode!=="refused";}});
+    combat.attacker=1;
+    c.stats.vitals[1].current=48;
+    step(1000);
+    step(2500);
+    step(4000);
+    const route=c.bot.router.route,leg=route[0];
+    assert.ok(leg.escapeStep);
+    const yaw=Math.atan2(pose.x-leg.x,leg.y-pose.y);
+    h.TryGetPlayerPoseLive=()=>({...pose,isOnGround:mode!=="airborne",landblockId:pose.objCellId,
+      heading:mode==="turning"?yaw+1:yaw,x:mode==="stale"?pose.x+1:pose.x});
+    if (mode==="stamina") c.stats.vitals[3].current=39;
+    if (mode==="quiet") combat.attacker=undefined;
+    if (mode==="cooldown") memory.cooldown.flightHop=7000;
+    if (mode==="busy") h.GetBusyState=()=>true;
+    if (mode==="moved") pose.x+=2;
+    if (mode==="locked") combat.locked=1;
+    if (mode==="closed") s.sweepSphereAgainstObjects=()=>({t:.7});
+    step(5200);
+    assert.equal(jumps.length,0,mode);
+    step(5500);
+    step(6250);
+    const tried=mode==="sent" || mode==="refused";
+    assert.deepEqual(jumps,tried?[.01]:[],mode);
+    // Taking a new combat lock independently interrupts the walk.
+    if (mode!=="locked") assert.equal(c.bot.router.route,route,mode);
+    if (tried) {
+      assert.equal(memory.cooldown.flightHop,125500);
+      assert.equal(events.find(e=>e.type==="escape-hop").sent,mode==="sent");
+    }
+    if (mode==="sent") pose.y+=3;
+    step(16250);
+    const end=events.find(e=>e.type==="retreat-end");
+    assert.ok(end,mode);
+    assert.equal(end.afterHop,mode==="sent"?3:undefined,mode);
+  }
+});
+
+import { drySearch } from "../rynth/cybernetic/player_field.js";
+import { worldToOutdoorCell } from "../rynth/nav_frame.js";
+
+function leanWalk(mode) {
+  const rows={},f=paidField(0,12,rows),{now,memory:m,pose,c,step,tick}=f;
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  const spot=(east,north)=>{
+    const p=worldToOutdoorCell(x+east,y+north,1);
+    return {...p,objCellId:p.lb};
+  };
+  m.sites={};
+  const end=now+191000;
+  for (let j=0;j<4;j++) {
+    const p=spot(-590-j*32,0);
+    m.sites[tile(p)]={...p,kills:2,xp:4600,level:17,at:now-30000};
+  }
+  for (let i=0;i<4;i++) {
+    const p=spot(250,i*27);
+    m.sites[tile(p)]={...p,kills:2,xp:300,level:11,at:now-30000};
+  }
+  m.metrics.lastXpMs=m.progress=end-3000;
+  m.bearing=0;
+  const track=[];
+  for (let i=0;i<32;i++) {
+    const p=spot(0,-372+i*12);
+    Object.assign(pose,p);
+    tick(now+i*6000);
+    track.push({xy:[x,y-372+i*12],z:p.z,at:c.now});
+  }
+  if (mode==="hunt") rows[90]={level:18,wcid:241,flags:20,distance:18};
+  if (mode==="pressure") f.combat.attacker=90;
+  if (mode==="hurt") c.stats.vitals[1].current=87;
+  if (mode==="drained") c.stats.vitals[3].current=67;
+  if (mode==="low") c.pack=()=>({free:10,kitUses:4});
+  if (mode==="danger") m.danger[tile(pose)]=end+40000;
+  if (mode==="recover") m.lossAt=now;
+  if (mode==="cooldown") m.cooldown.dryReturn=end+5000;
+  if (mode==="recent") m.recentDeaths=[now];
+  if (mode==="kill") c.award({wcid:318,creatureLevel:15,gain:700,pose});
+  if (mode==="hop") c.arrived(pose.objCellId);
+  if (mode!=="fixture") step(end);
+  return {...f,end,spot,track};
+}
+
+test("a long unpaid search weighs local scouts using only confirmed combat income",()=>{
+  for (const mode of ["dry","hunt","pressure","hurt","drained","low","danger","recover","recent","cooldown","kill","hop"]) {
+    const {events,memory:m,c,end,pose,spot}=leanWalk(mode);
+    const turn=events.find(e=>e.type==="dry-turn");
+    assert.equal(!!turn,mode==="dry",mode);
+    if (!turn) continue;
+    assert.ok(turn.unpaid>=180000);
+    assert.equal(turn.sites,4);
+    assert.equal(m.cooldown.dryReturn,end+900000);
+    assert.equal(c.goal.kind,"scout");
+    assert.ok(c.goal.distance<=55 && c.goal.x<pose.x);
+    assert.equal(c.goal.guid,undefined);
+    c.award({wcid:44,creatureLevel:16,gain:500,pose:spot(0,0)});
+    assert.equal(events.find(e=>e.type==="dry-end").reason,"reward");
+  }
+});
+
+test("a dry return needs multiple distinct safe paid tiles and continuous recent steps",()=>{
+  for (const mode of ["ok","old pass","missing","stale","unknown","danger","hard","dead","inside","passed","few","jump","brief","broke","wrong tile"]) {
+    const {c,track,end,spot,memory:m}=leanWalk("fixture");
+    c.now=end-200000;
+    const dry=drySearch(c,track,p=>p.level);
+    const last=spot(0,0);
+    m.sites={};
+    for (let i=0;i<(mode==="few"?2:4);i++) {
+      const p=spot(-360,i*26);
+      if (mode==="inside") p.objCellId=(p.objCellId&0xffff0000|0x108+i)>>>0;
+      const key=tile(p);
+      m.sites[key]={...p,kills:4,xp:mode==="missing"?0:3000,
+        level:mode==="unknown"?0:mode==="hard"?42:16,at:mode==="stale"?end-3700000:end-205000};
+      if (mode==="wrong tile") m.sites[key].x+=70;
+      if (mode==="passed") m.visits[key]=end-50000;
+      if (mode==="old pass") {
+        m.sites[key].at=end-650000;
+        m.visits[key]=end-300000;
+      }
+      if (mode==="danger") m.danger[key]=end+5000;
+    }
+    if (mode==="dead") {m.deathSite=spot(-390,23);m.recentDeaths=[end-610000];}
+    if (mode==="jump") track[10].xy[0]+=64;
+    if (mode==="brief") track.splice(0,26);
+    c.now=end;
+    if (mode==="broke") dry.end("travel");
+    assert.equal(!!dry.direction(last,true),mode==="ok" || mode==="old pass",mode);
+  }
+});
+
+test("return direction expires on pressure, a poor approach, nearby ground or another activity",()=>{
+  for (const reason of ["near","pressure","stalled","interrupted","travel","timeout","death"]) {
+    const {c,track,end,spot,events}=leanWalk("fixture");
+    c.now=end-205000;
+    const dry=drySearch(c,track,p=>p.level);
+    c.now=end;
+    const p=spot(0,0),site=dry.direction(p,true);
+    assert.ok(site);
+    c.now+=19000;
+    dry.observe(spot(-35,0),false);
+    assert.equal(dry.direction(spot(-35,0),true),site);
+    if (reason==="timeout") {
+      for (let i=2;i<=8;i++) {
+        c.now=end+i*19000;
+        dry.observe(spot(-35*i,0),false);
+      }
+    }
+    if (reason==="pressure") dry.observe(p,true);
+    if (reason==="interrupted") dry.direction(p,false);
+    if (reason==="travel") dry.observe({...p,objCellId:0x32120125},false);
+    if (reason==="death") dry.end("death");
+    if (reason==="near") dry.observe(spot(-570,0),false);
+    if (reason==="stalled") {c.now+=31000;dry.observe(p,false);}
+    assert.deepEqual(events.filter(e=>e.type==="dry-end").map(e=>e.reason),[reason]);
+    assert.equal(dry.direction(p,true),undefined);
+    assert.equal(events.filter(e=>e.type==="dry-turn").length,1);
+  }
+});
+
+test("an unsafe hunt records a lost appraisal separately from a new group",()=>{
+  for (const reason of ["unmeasured","group"]) {
+    const rows={8:{wcid:480,level:24,flags:20,distance:37}};
+    const {c,events,step}=scene(rows);
+    step(20000);
+    assert.equal(c.goal?.kind,"hunt");
+    if (reason==="unmeasured") rows[8].level=0;
+    else for (const i of [9,10]) rows[i]={wcid:480,level:24,flags:20,distance:30+i};
+    step(21100);
+    assert.ok(events.some(e=>e.type==="outcome" && e.kind==="hunt" && e.outcome==="unsafe" &&
+      e.reason===reason),reason);
+    assert.equal(c.goal,undefined);
+  }
+});

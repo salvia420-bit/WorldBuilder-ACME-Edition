@@ -19,12 +19,25 @@ export function seaLeg(session, pose, leg) {
 const escapeLayers=["sweepSphereAgainstStatics","sweepSphereAgainstBuildingMesh",
   "sweepSphereAgainstEntities","sweepSphereAgainstObjects"];
 export function escapeTurn(s,pose,leg,live,misses=[]) {
+  return flightProbe(s,pose,leg,live,misses,false);
+}
+
+// A previously clear turn can close while the player is trying to walk.
+// Recheck the actual facing and headroom on the same turn immediately
+// before a minimum-height jump. This cannot select a new route.
+export function clearHop(s,pose,leg,live) {
+  if (!leg?.escapeStep || !Number.isFinite(pose?.heading) ||
+      live.some(p=>["portal","door","shop"].includes(p.kind) && distance(pose,p)<12)) return false;
+  return flightProbe(s,pose,leg,live,[],true)===true;
+}
+
+function flightProbe(s,pose,leg,live,misses,hop) {
   if (!pose?.objCellId || !leg?.lb || isEnvCellId(pose.objCellId) || isEnvCellId(leg.lb) ||
       !s?.terrainHeightAt || escapeLayers.some(k=>typeof s[k]!=="function")) return;
   const x=worldX(pose.objCellId,pose.x), y=worldY(pose.objCellId,pose.y);
   const dx=worldX(leg.lb,leg.x)-x,dy=worldY(leg.lb,leg.y)-y;
   const reach=4.5,heading=Math.atan2(dy,dx);
-  if (!(Math.hypot(dx,dy)>=reach)) return;
+  if (!(Math.hypot(dx,dy)>=(hop?reach-.5:reach))) return;
   const close=live.filter(p=>p.kind==="creature" && p.distance<=12 && !isEnvCellId(p.objCellId))
     .slice(0,12).map(p=>[worldX(p.objCellId,p.x)-x,worldY(p.objCellId,p.y)-y]);
   if (!close.length) return;
@@ -49,13 +62,14 @@ export function escapeTurn(s,pose,leg,live,misses=[]) {
     const ux=Math.cos(a),uy=Math.sin(a),u=x+reach*ux,v=y+reach*uy;
     if (Math.min(u,v)<0 || Math.max(u,v)>=255*192 || crossesSea(s,x,y,u,v)) return;
     const z=s.terrainHeightAt(u,v);
-    if (!Number.isFinite(z) || Math.abs(z-pose.z)>reach*.6) return;
+    if (!Number.isFinite(z) || Math.abs(z-pose.z)>(hop ? .5 : reach*.6)) return;
     for (const t of [1/3,2/3]) {
       const floor=s.terrainHeightAt(x+t*reach*ux,y+t*reach*uy);
       if (!Number.isFinite(floor) || Math.abs(floor-pose.z-t*(z-pose.z))>.25) return;
     }
     const end={x:u,y:v,z},p=worldToOutdoorCell(u,v,z);
-    for (let i=0;i<4;i++) if (wall(i,from,end,.8,p.lb) || wall(i,from,end,1.35,p.lb))
+    for (let i=0;i<4;i++) if (wall(i,from,end,.8,p.lb) || wall(i,from,end,1.35,p.lb) ||
+        hop && wall(i,from,end,1.85,p.lb))
       return {reason:["static","building","entity","body"][i]};
     let gap=12;
     for (const [rx,ry] of close) {
@@ -68,6 +82,11 @@ export function escapeTurn(s,pose,leg,live,misses=[]) {
   try {
     const floor=s.terrainHeightAt(x,y);
     if (!Number.isFinite(floor) || Math.abs(floor-pose.z)>.35) return;
+    if (hop) {
+      // LocalPlayerPose yaw is counterclockwise from north.
+      const facing=pose.heading+Math.PI/2;
+      return Math.cos(facing-heading)>.98 && !!test(facing)?.step;
+    }
     const reason=misses.length?"stalled":test(heading)?.reason;
     if (!reason) return;
     let best;
