@@ -19,7 +19,7 @@ import { encounters } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
 import { fieldPressure, occupyLandblock, onwardChoice, outdoorSpan } from "./player_field.js";
 import { portalVisits } from "./player_visits.js";
-import { needsQuest } from "./player_portals.js";
+import { needsQuest, reportsContact } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonRoom, spellbook } from "./player_book.js";
 import { castingDrop, magicPractice } from "./player_magic.js";
 import { skillTraining } from "./player_training.js";
@@ -521,14 +521,29 @@ export function drivePlayer(c) {
     if (g?.kind!=="portal" || !g.moving || !g.guid || !g.wcid || m.pending ||
         !ready() || !(router.route?.[router.leg]?.portal || router.failedLegPortal)) return;
     const p=h.TryGetObjectPosition(g.guid), wcid=h.TryGetObjectWcid(g.guid);
+    const pose=h.snap.pose;
     if (!p?.objCellId || !(h.TryGetObjectDescFlags(g.guid)&0x40000) || wcid!==g.wcid ||
-        !(distance(h.snap.pose,p)<=2.3) || objectKey({...p,kind:"portal",wcid})!==g.key ||
-        h.CanUseObject?.(g.guid)===false) {
+        !(distance(pose,p)<=2.3) || objectKey({...p,kind:"portal",wcid})!==g.key) {
       delete g.contactAt;
       return;
     }
+    const usable=h.CanUseObject?.(g.guid), state=h.TryGetObjectState?.(g.guid) ?? 0;
+    const passive=usable===false;
+    // CanUseObject gates clicks. Only a matching, appraised contact
+    // volume may finish an already authorised walk without a click.
+    const walk=passive && reportsContact(state) && p.objCellId===pose.objCellId &&
+      Math.abs(p.z-pose.z)<.5 && !live.some(q=>q.kind==="portal" && q.guid!==g.guid &&
+        distance(q,pose)<=2.5) && c.portalBook.read(g,g.key,undefined,true) && c.portalBook.allows(g.key);
+    if (!g.contactReported) {
+      g.contactReported=true;
+      emit("portal-contact",{wcid,state,usable:usable ?? null,walk:!!walk,distance:distance(pose,p)});
+    }
+    if (passive && !walk) {
+      delete g.contactAt;
+      return false;
+    }
     g.contactAt=c.now;
-    return true;
+    return passive?"walk":true;
   };
   const travelReady=()=>!blocked("portal") && hp()>.95 && stam()>.8 && !combat.underAttack();
   const visiblePortal=key=>live.some(p=>p.kind==="portal" && objectKey(p)===key);
@@ -1585,8 +1600,9 @@ export function drivePlayer(c) {
       // Give the router's contact leg a chance to trigger travel. A nearby
       // point or a successful click alone cannot establish an arrival.
       if (g.moving && target.distance<=2.3 && (router.route?.[router.leg]?.portal || router.failedLegPortal)) {
-        if (h.CanUseObject?.(target.guid)===false) return c.finish("blocked");
-        if (!c.observeContact()) return;
+        const contact=c.observeContact();
+        if (contact===false) return c.finish("blocked","no-contact");
+        if (!contact) return;
         g.nearSince ??= c.now;
         // Point navigation stops about a metre short. For the final few
         // steps in this cell use the client's normal object approach once.
@@ -1598,6 +1614,7 @@ export function drivePlayer(c) {
           }
           return;
         }
+        if (contact==="walk") return c.finish("blocked","no-crossing");
         m.cooldown.portal=c.now+600000;
         return issue({kind:g.kind,key:g.key,guid:g.guid},()=>h.UseObject(g.guid));
       }

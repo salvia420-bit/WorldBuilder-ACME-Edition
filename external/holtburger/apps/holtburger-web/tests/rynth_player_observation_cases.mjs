@@ -1214,3 +1214,127 @@ test("the skill report separates recorded balances, stale quotes and unresolved 
     assert.ok(!JSON.stringify(result).includes("private"));
   }
 });
+
+function castingComparison() {
+  const f=workshop();
+  const other={...f.wand,guid:51,wcid:41};
+  f.items.push(other);
+  f.known.get(f.wand.guid).conversion=.01;
+  f.known.set(other.guid,{...other,flags:1,conversion:.03,requirements:[]});
+  f.spell.power=11;
+  f.spell.seconds=30;
+  const first=f.m.magic.tools["41/0.01"]={attempts:80,success:80,failures:0,listed:560,spent:140};
+  const second=f.m.magic.tools["41/0.03"]={attempts:2,success:1,failures:1,listed:7,spent:7};
+  const cast=(debit,failure)=>{
+    f.c.now+=60000;
+    f.stage(); f.advance();
+    const p=f.m.pending;
+    const start=f.journal.filter(([kind])=>kind==="practice-start").at(-1)[1];
+    assert.equal(p.modifier,start.modifier);
+    if (debit) f.practice.event({kind:K.VITAL_MANA,u32:20-debit,f32:20});
+    if (failure==="refused") f.practice.event({kind:K.USE_FAILED,u32:0x402});
+    else f.practice.event({kind:K.USE_DONE});
+    if (failure==="interrupted") p.interrupted=true;
+    if (!failure) f.effects.push({spellId:p.id,casterGuid:33});
+    assert.equal(f.practice.receipt(p),!failure);
+    f.settle(!failure);
+    f.effects.length=0;
+    f.restore();
+    assert.equal(other.equipMask,0);
+    return start;
+  };
+  return {f,other,first,second,cast};
+}
+
+test("casting comparisons split existing practice, prefer measured cost and start over after training",()=>{
+  const {f,first,second,cast}=castingComparison();
+  assert.equal(castingTool(f.items,f.known,f.stats,f.m.magic.tools),f.wand);
+  for (let i=0;i<4;i++) {
+    assert.equal(cast(7).modifier,.03);
+    assert.equal(cast(1).modifier,.01);
+  }
+  const observed=cast(2);
+  assert.equal(observed.modifier,.01);
+  assert.deepEqual(observed.comparison,{reason:"observed",attempts:4,measured:4,other:4});
+  assert.equal(first.spent,146);
+  assert.equal(second.spent,35);
+  f.m.training={practice:{since:f.c.now}};
+  f.restart();
+  const fresh=cast(3);
+  assert.equal(fresh.modifier,.03);
+  assert.deepEqual(fresh.comparison,{reason:"sample",attempts:0,measured:0,other:0});
+  assert.equal(cast(4).modifier,.01);
+  f.spell.listed++;
+  assert.equal(cast(3).comparison.measured,0);
+  f.spell.listed--;
+  f.spell.power++;
+  assert.equal(cast(2).comparison.other,0);
+  f.spell.power--;
+  f.c.now+=7200001;
+  assert.equal(cast(3).comparison.measured,0);
+  assert.equal(f.actions.filter(([a])=>a==="cast").length,14);
+});
+
+test("casting comparisons defer a failed tool and never price uncertain or interrupted casts",()=>{
+  const {f,second,cast}=castingComparison();
+  assert.equal(cast(4,"uncertain").modifier,.03);
+  const row=second.costs["9/11/7"];
+  assert.equal(row.samples[0][1],null);
+  f.c.now+=91000;
+  assert.equal(cast(4).modifier,.01);
+  assert.equal(cast(0,"refused").modifier,.03);
+  f.c.now+=91000;
+  const safer=cast(4);
+  assert.equal(safer.modifier,.01);
+  assert.equal(safer.comparison.reason,"defer");
+  assert.equal(safer.comparison.other,0);
+  assert.equal(row.samples[1][1],0);
+  f.c.now+=610000;
+  const before=JSON.stringify(f.m.magic.tools);
+  cast(1,"interrupted");
+  assert.equal(JSON.stringify(f.m.magic.tools),before);
+});
+
+test("casting comparisons bound history and keep appraised requirements and occupied hands",()=>{
+  const {f,other,first,cast}=castingComparison();
+  f.known.get(other.guid).requirements=[[7,0,f.stats.level+1]];
+  for (let i=0;i<14;i++) {
+    const r=cast(3);
+    assert.equal(r.modifier,.01);
+    assert.equal(r.comparison,undefined);
+  }
+  assert.equal(first.costs["9/11/7"].samples.length,12);
+  for (let i=0;i<5;i++) {f.spell.power++; cast(4);}
+  assert.equal(Object.keys(first.costs).length,4);
+  assert.equal(first.costs["9/11/7"],undefined);
+  f.stats.level++;
+  f.wand.equipMask=0x1000000;
+  f.c.now+=60000;
+  assert.ok(f.begin());
+  assert.equal(f.m.practice.tool.guid,f.wand.guid);
+  assert.equal(f.journal.at(-1)[1].comparison,undefined);
+});
+
+test("casting comparisons exclude travel, unsent, late and pre-training receipts",()=>{
+  const f=traveller(), alt={...f.wand,guid:44,wcid:42};
+  f.items.push(alt);
+  f.known.set(alt.guid,{...alt,flags:1,conversion:.07,requirements:[]});
+  const familiar=f.m.magic.tools[41]={attempts:40,success:40,failures:0,listed:280,spent:90};
+  const p=f.advanceToCast();
+  assert.equal(p.tool,41);
+  assert.equal(f.journal.at(-1)[1].comparison,undefined);
+  f.practice.event({kind:K.USE_DONE});
+  f.practice.event({kind:K.VITAL_MANA,u32:13,f32:20});
+  f.practice.event({kind:K.TELEPORT_ARRIVED,u32:0x13370001});
+  assert.ok(f.practice.receipt(p,f.items));
+  f.settle(); f.restore();
+  assert.equal(familiar.costs,undefined);
+  for (const patch of [{sent:1},{sent:1e9},{unsent:true}]) {
+    const w=workshop();
+    w.m.training={practice:{since:5}};
+    w.stage(); w.advance();
+    Object.assign(w.m.pending,{debit:2},patch);
+    w.settle();
+    assert.equal(w.m.magic.tools[41].costs,undefined);
+  }
+});

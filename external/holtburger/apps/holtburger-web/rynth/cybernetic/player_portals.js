@@ -2,6 +2,12 @@
 // never a landing, route, label match, or permission to use an entrance.
 const limit=128;
 export const needsQuest=reason=>reason==="quest-required" || reason==="quest-expired";
+// PhysicsState from the visible object, independent of its click action.
+// A transparent contact volume must report collisions and cannot ignore
+// them. Invisible objects and missing state are not evidence of a walk-in.
+const ETHEREAL=0x04, REPORT=0x08, IGNORE=0x10, NO_DRAW=0x20;
+export const reportsContact=state=>
+  (state&(ETHEREAL|REPORT|IGNORE|NO_DRAW))===(ETHEREAL|REPORT);
 function marker(value) {
   if (typeof value!=="string" || !value.trim()) return;
   let n=2166136261;

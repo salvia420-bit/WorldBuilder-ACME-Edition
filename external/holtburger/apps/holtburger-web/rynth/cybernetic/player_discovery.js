@@ -3,7 +3,7 @@
 import { solve } from "./regression.js";
 import { roomToExplore } from "./player_encounters.js";
 import { openHeading } from "./player_field.js";
-import { portalAppraisals } from "./player_portals.js";
+import { portalAppraisals, reportsContact } from "./player_portals.js";
 import { tile, distance } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
 
@@ -592,7 +592,15 @@ export function discovery(c) {
   // travel checks. Neither a label nor an unknown destination says that
   // the trip would be profitable.
   function eligibleOpening(key,p) {
-    return m.portals[key] ? c.voyages?.profitable(key,p) : !m.places[key]?.failures;
+    if (m.portals[key]) return c.voyages?.profitable(key,p);
+    const r=m.places[key];
+    if (!r?.failures) return true;
+    // A blocked walk alone cannot prove an entrance unusable. Allow
+    // one later sighting with collision evidence, never a remote lead,
+    // a rejected use, a quest denial or another visit after a death.
+    return r.failures===1 && r.outcome==="blocked" && !r.deaths && c.now-r.at>=1800000 &&
+      p?.kind==="portal" && p.guid>0 && !m.portalDenials?.[key] &&
+      reportsContact(host.TryGetObjectState?.(p.guid));
   }
   // A passive client appraisal may arrive during combat or recovery.
   // Keep the observed location without asking for a detour or a use.

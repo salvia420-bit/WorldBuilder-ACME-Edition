@@ -7275,3 +7275,57 @@ test("stalled loot walks use active time since progress and the player's complet
     assert.equal(loot.stopSearchWalk,previous);
   }
 });
+
+test("physical portal contact needs a fresh matching walk-in and never clicks an unusable object",()=>{
+  for (const mode of ["cross","no hop","unknown","solid","ignored","invisible","restriction","stale","other portal","wrong floor"]) {
+    const {c,h,rows,now,step,gate,pose,calls,landing,key,memory,events}=observedEntrance();
+    const walks=[];
+    h.CanUseObject=()=>false;
+    h.PursueObject=id=>!!walks.push(id);
+    h.TryGetObjectState=()=>({unknown:0,solid:8,ignored:0x1c,invisible:0x2c}[mode] ?? 0x0c);
+    step(now);
+    assert.equal(c.goal?.key,key,mode);
+    pose.x+=13;
+    gate.distance=2;
+    if (mode==="wrong floor") {
+      const position=h.TryGetObjectPosition;
+      h.TryGetObjectPosition=id=>({...position(id),z:pose.z+.8});
+    }
+    if (mode==="restriction") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MaxLevel:1}}});
+    if (mode==="stale") h.TryGetObjectAppraisal=()=>null;
+    if (mode==="other portal") rows[12]={...gate,wcid:710};
+    step(now+2400);
+    const expected=mode==="cross" || mode==="no hop";
+    assert.deepEqual(walks,expected?[11]:[],mode);
+    if (expected) {
+      step(now+3100);
+      assert.equal(walks.length,1);
+      const contacts=events.filter(e=>e.type==="portal-contact");
+      assert.equal(contacts.length,1);
+      assert.ok(contacts[0].walk && contacts[0].usable===false);
+      if (mode==="no hop") {
+        step(now+5100);
+        assert.ok(events.some(e=>e.type==="outcome" && e.reason==="no-crossing"));
+      }
+    }
+    c.now+=200;
+    c.arrived(landing);
+    assert.equal(memory.portals[key]?.cell,mode==="cross"?landing:undefined,mode);
+    assert.ok(!memory.pending);
+    assert.deepEqual(calls,[],mode);
+  }
+});
+
+test("a single blocked portal approach can be reconsidered only from fresh collision evidence",()=>{
+  for (const mode of ["seen","early","twice","rejected","absent","denied","restricted","missing physics"]) {
+    const {h,c,now,gate,memory:m,key}=observedEntrance();
+    const p={...h.TryGetObjectPosition(11),...gate,kind:"portal",guid:11};
+    m.places[key]={failures:mode==="twice"?2:1,at:now,outcome:mode==="rejected"?"unconfirmed":"blocked"};
+    c.now=now+(mode==="early"?1799999:1800000);
+    h.TryGetObjectState=()=>mode==="missing physics"?0:0x0c;
+    if (mode==="absent") delete p.guid;
+    if (mode==="denied") m.portalDenials={[key]:{at:now}};
+    if (mode==="restricted") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:99}}});
+    assert.equal(c.interactions.model.opening(p,key),mode==="seen",mode);
+  }
+});

@@ -68,23 +68,86 @@ export function castingDrop(h,guid,items,known,stats,free,book,history,now) {
   return "pickup";
 }
 
-// A tool competes on its observed, appraised modifier and on this
-// character's successful costs. Never select a different tool over an
-// occupied hand. New tools need to pass the same requirements as old ones.
-export function castingTool(items,known,stats,history) {
+// Compare like costs and difficulties. If either school or difficulty is
+// missing, compare only repeated observations of the very same spell.
+const costGroup=s=>Number.isSafeInteger(s?.listed) && s.listed>0 &&
+  (Number.isSafeInteger(s.school) && Number.isSafeInteger(s.power)
+    ? s.school+"/"+s.power+"/"+s.listed : "spell/"+s.id+"/"+s.listed);
+const costWindow=2*3600000;
+function recordCost(tool,p,ok,since,now) {
+  const group=costGroup(p);
+  if (!group || p.travel || p.interrupted || p.unsent ||
+      !Number.isSafeInteger(p.sent) || p.sent<since || p.sent>now) return;
+  const costs=tool.costs ??= {};
+  const row=costs[group] ??= {samples:[]};
+  if (p.sent<=row.at) return;
+  // Zero marks a refusal. A missing receipt or an unmetered success
+  // consumes a trial but never votes for a cheaper or less reliable tool.
+  const debit=p.refused?0:ok && Number.isFinite(p.debit) && p.debit>0?p.debit:null;
+  row.at=p.sent;
+  row.samples.push([p.sent,debit]);
+  if (row.samples.length>12) row.samples.shift();
+  cap(costs,4);
+}
+
+// Split only existing practice opportunities between the two strongest
+// appraised alternatives. Old full-price casts before conservation
+// training can still establish familiarity, but cannot decide the price.
+function compareTools(options,spell,since,now) {
+  const group=costGroup(spell);
+  if (!group || options.length<2) return;
+  const pair=options.sort((a,b)=>b.benefit-a.benefit || b.value-a.value).slice(0,2);
+  const start=Math.max(since,now-costWindow);
+  for (const o of pair) {
+    const samples=o.log?.costs?.[group]?.samples || [];
+    let n=0,paid=0,failed=0,total=0,hold=false;
+    for (const [at,debit] of samples) {
+      if (at<start || at>now) continue;
+      n++;
+      hold=debit===0 ? now-at<600000 : debit===null && now-at<120000;
+      if (debit===0) failed++;
+      else if (debit>0) {paid++; total+=debit;}
+    }
+    Object.assign(o,{n,paid,failed,total,hold});
+  }
+  const [a,b]=pair;
+  let pick,reason;
+  if (a.hold!==b.hold) {pick=a.hold?b:a; reason="defer";}
+  else if (Math.min(a.n,b.n)<4) {
+    pick=a.n<=b.n?a:b; reason="sample";
+  } else {
+    // Shrink small samples toward their shared mean. The displayed
+    // modifier breaks ties even before the first cost is known.
+    const mean=(a.total+b.total)/(a.paid+b.paid || 1);
+    const score=o=>o.benefit+((o.paid*mean-o.total)/spell.listed-o.failed)/(o.paid+o.failed+4);
+    pick=score(a)>=score(b)?a:b;
+    reason="observed";
+  }
+  return {...pick,comparison:{reason,attempts:pick.n,measured:pick.paid,other:(pick===a?b:a).paid}};
+}
+
+// Never select a different tool over an occupied hand. New tools need
+// to pass the same requirements as old ones. Travel does not run trials.
+function chooseTool(items,known,stats,history,spell,since,now) {
   const held=items.find(i=>i.equipMask&HELD);
-  let best,score=-Infinity;
+  const options=new Map();
   for (const i of items) {
     if (i.itemType!==CASTER || held && held.guid!==i.guid || i.equipMask && i.equipMask!==HELD) continue;
     const a=usable(i,known,stats);
     if (!a || !(a.validLocations&HELD)) continue;
-    const r=history?.[toolKey(i.wcid,a.conversion)], trials=(r?.attempts || 0)-(r?.uncertain || 0);
+    const k=toolKey(i.wcid,a.conversion);
+    if (options.has(k)) continue;
+    const r=history?.[k], trials=(r?.attempts || 0)-(r?.uncertain || 0);
     const savings=r?.listed>0 ? 1-r.spent/r.listed:0;
     const benefit=Math.max(-1,Math.min(1,a.conversion || 0));
     const value=benefit+((savings*(r?.success || 0)-(r?.failures || 0))/(trials+4));
-    if (value>score) {best=i; score=value;}
+    options.set(k,{item:i,log:r,benefit,value});
   }
-  return best;
+  const rows=[...options.values()];
+  return compareTools(rows,spell,since,now) || rows.sort((a,b)=>b.value-a.value)[0];
+}
+export function castingTool(items,known,stats,history) {
+  return chooseTool(items,known,stats,history)?.item;
 }
 
 function active(h,s,t,db,now,cache) {
@@ -231,7 +294,9 @@ export function magicPractice(c,book,issue,request) {
     inspectAfter=c.now+10000;
     const choice=recalling ? travel.recall() : travel.link() || practiceChoice(book,h,items,known,c.stats,db,c.now);
     if (!choice) return !recalling && block("no-ready-effect");
-    const tool=castingTool(items,known,c.stats,db.tools);
+    const selected=chooseTool(items,known,c.stats,db.tools,choice.travel?null:choice.spell,
+      m.training?.practice?.since ?? 0,c.now);
+    const tool=selected?.item;
     if (!tool) return block("no-ready-tool");
     const primary=items.filter(i=>i.equipMask&PRIMARY);
     if (!tool.equipMask && (primary.length>1 || items.some(i=>i.itemType===1 && i.equipMask===SECONDARY)))
@@ -261,6 +326,7 @@ export function magicPractice(c,book,issue,request) {
     modeCount=0; modeAt=-Infinity; desired=undefined; lastBlock=undefined;
     emit("practice-start",{spell:s.id,listed:s.listed,self:!!target.self,form:target.type,mask:target.mask,
       equipped:!!tool.equipMask,slots,modifier:known.get(tool.guid)?.conversion,
+      ...(selected.comparison && {comparison:selected.comparison}),
       ...(choice.travel && {travel:choice.travel})});
     return true;
   }
@@ -422,6 +488,7 @@ export function magicPractice(c,book,issue,request) {
     const implement=db.tools[toolKey(p.tool,p.modifier)] ??= {attempts:0,success:0,failures:0,listed:0,spent:0};
     r.at=implement.at=c.now;
     r.attempts++; implement.attempts++;
+    recordCost(implement,p,ok,m.training?.practice?.since ?? 0,c.now);
     if (p.travel) travel.result(p,ok,r);
     if (p.debit>0) {
       r.mana=(r.mana || 0)+p.debit;
