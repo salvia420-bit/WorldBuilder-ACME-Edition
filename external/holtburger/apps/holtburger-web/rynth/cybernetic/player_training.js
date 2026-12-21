@@ -109,8 +109,17 @@ export function skillTraining(c,issue,owned) {
   }
   function result(p,ok) {
     const a=m.training?.practice;
-    if (a && p.kind==="cast" && ok && p.debit>0 && p.sent>=a.since)
-      a.newCasts=Math.min(2,(a.newCasts || 0)+1);
+    if (a && p.kind==="cast" && ok && !p.interrupted && !p.refused && valid(p.debit) &&
+        Number.isSafeInteger(p.sent) && p.sent>=a.since && p.sent<=c.now) {
+      // Repeating a spell refreshes its lifetime record. Keep the actual
+      // post-training costs separately so old full-price casts age out.
+      const costs=a.costs ??= [];
+      if (!costs.length || p.sent>costs.at(-1)[0]) {
+        costs.push([p.sent,p.debit]);
+        if (costs.length>16) costs.shift();
+        delete a.newCasts;
+      }
+    }
     if (p.kind!=="train") return;
     const db=m.training ??= {};
     quote=undefined;
@@ -188,16 +197,22 @@ export function skillTraining(c,issue,owned) {
   }
   function needs() {
     const a=m.training?.practice;
-    if (!a) return;
-    const {paid,mana}=usage(m,c.now);
+    if (!a?.costs?.length) return;
     const row=c.stats.skills?.[a.id], pool=c.stats.vitals?.[5]?.max;
-    if (!(row?.training>=2 && valid(pool) && paid>=2 && mana>=paid*pool*.25)) return;
-    // Re-evaluate after each small block of practice. Only later
-    // confirmed mana payments can open another block.
+    if (!(row?.training>=2 && valid(pool))) return;
+    let paid=0,mana=0,fresh=0,recent=0,last;
+    for (const [at,cost] of a.costs) {
+      if (!(at>=a.since && at<=c.now && c.now-at<=3600000 && valid(cost))) continue;
+      paid++;mana+=cost;last=at;
+      if (a.reviewed==null || at>a.reviewed) {fresh++;recent+=cost;}
+    }
+    if (paid<2 || mana<paid*pool*.25) return;
+    // New ranks require support from both the rolling window and the
+    // payments since the last decision. A restart grants no new trial.
     if (row.ranks>=(a.until || 0)) {
-      if (!(a.newCasts>=2)) return;
+      if (fresh<2 || recent<fresh*pool*.25) return;
       a.until=row.ranks+3;
-      a.newCasts=0;
+      a.reviewed=last;
     }
     return {["skills:"+a.id]:1+fraction(mana,paid*pool)};
   }

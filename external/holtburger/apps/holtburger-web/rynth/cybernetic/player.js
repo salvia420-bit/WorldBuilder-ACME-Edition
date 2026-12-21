@@ -16,7 +16,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
-import { fieldPressure, occupyLandblock, outdoorSpan } from "./player_field.js";
+import { fieldPressure, occupyLandblock, onwardChoice, outdoorSpan } from "./player_field.js";
 import { portalVisits } from "./player_visits.js";
 import { needsQuest } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonRoom, spellbook } from "./player_book.js";
@@ -92,7 +92,9 @@ export function drivePlayer(c) {
   let groups=[],hard=[];
   const outward=()=>m.discovery?.outing && !m.discovery.outing.back;
   const cutsGroup=(pose,p)=>crossings(pose,p,groups,outward()?24:14)>0;
-  const throughGroup=p=>p.distance>12 && !isEnvCellId(h.snap.pose.objCellId) &&
+  // The nearest member can be inside the crowd radius while the rest
+  // are just beyond it. A short pursuit still closes on the whole group.
+  const throughGroup=p=>p.distance>=5 && !isEnvCellId(h.snap.pose.objCellId) &&
     (groups.some(t=>t.guid===p.guid) || cutsGroup(h.snap.pose,p));
   const clearSpot=p=>!(m.danger[tile(p)]>c.now) && !live.some(o=>
     o.kind==="creature" && distance(p,o)<=12 || o.kind==="portal" && distance(p,o)<3);
@@ -105,7 +107,7 @@ export function drivePlayer(c) {
   }
   const seen = new Map(), requested = new Map(), picked = new Set(), known = new Map();
   let stackAfter=0, kitUses=0;
-  let lootHold, stalledFoe, closestPortal;
+  let lootHold, stalledFoe, closestPortal, pinned;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
   const blocked = key => m.cooldown[key] > c.now;
@@ -226,7 +228,7 @@ export function drivePlayer(c) {
     m.recoveringSince=c.now;
     if (m.pending) settle(false);
     armor.interrupt();
-    c.goal=shop=escape=safe=fight=undefined;
+    c.goal=shop=escape=pinned=safe=fight=undefined;
     refuges.clear();
     m.deathSite=coord(h.snap.pose);
     m.recentDeaths=[...(m.recentDeaths||[]).filter(t=>t>c.now-300000),c.now];
@@ -256,7 +258,7 @@ export function drivePlayer(c) {
     } else c.finish("interrupted");
     model.reset();
     armor.interrupt();
-    shop=escape=safe=fight=undefined;
+    shop=escape=pinned=safe=fight=undefined;
     refuges.clear();
     delete m.bearing;
     graph=undefined; geometryRetry=0; noRouteSince=undefined;
@@ -394,9 +396,9 @@ export function drivePlayer(c) {
     // the normal unknown-actor request and a response to this pursuer.
     else if (rest && !escape && !m.pending && !combat.locked && combat.underAttack()) {
       const close=live.filter(p=>p.kind==="creature" && p.distance<13);
-      const p=close[0];
-      if (p?.estimate && counterRange(p,close.length) && combat.recentAttacker(h.TryGetObjectName(p.guid)))
-        request(p.guid,idKey(p),6000);
+      const p=close.find(row=>row.estimate && counterRange(row,close.length) &&
+        combat.recentAttacker(h.TryGetObjectName(row.guid)) && due(row.guid,idKey(row),6000));
+      if (p) request(p.guid,idKey(p),6000);
     }
     // A long exchange is a reason to question a borrowed level. Leave
     // time for the reply before the ordinary timeout. Only the client
@@ -471,7 +473,7 @@ export function drivePlayer(c) {
     if (!m.visits[here]) m.metrics.discoveries++;
     m.visits[here]=c.now+1;
     if (!isEnvCellId(pose.objCellId)) {
-      occupyLandblock(m,pose);
+      occupyLandblock(m,pose,c.now);
       const prev=track.at(-1), point=xy(pose);
       if (!prev || Math.hypot(point[0]-prev.xy[0],point[1]-prev.xy[1])>=8) {
         track.push({xy:point,at:c.now});
@@ -607,7 +609,11 @@ export function drivePlayer(c) {
       !exposed(pose,safe,live) && !company(p) && !crossings(pose,p,live,14,p.guid);
   }
   function counterRange(row,crowd) {
-    return row.distance<5 && crowd===1 && hp()>=.8 && stam()>=.55;
+    if (row.distance<5 && crowd===1 && hp()>=.8 && stam()>=.55) return true;
+    // A blocked escape can leave several attackers on top of us. Don't
+    // require natural recovery to outpace them before defending in place.
+    return !!pinned && c.now<pinned.until && distance(h.snap.pose,pinned)<=1.5 &&
+      !isEnvCellId(row.objCellId) && row.distance<3 && hp()>=.7 && stam()>=.3;
   }
   function allowed(row) {
     if (practice.busy()) return false;
@@ -628,7 +634,6 @@ export function drivePlayer(c) {
     if (passBy(row)) return false;
     const asked=requested.get(idKey(row));
     const crowd=live.filter(p=>p.kind==="creature" && p.distance<13).length;
-    // A lone pursuer may keep damaging us faster than natural recovery.
     // While resting, admit only the measured attacker already in reach.
     // The ordinary rest still applies when the encounter ends.
     const counter=rest && defended && counterRange(row,crowd) && row.level>0 && row.level<=1.2*c.stats?.level;
@@ -903,6 +908,8 @@ export function drivePlayer(c) {
       const recentGain=m.metrics.lastXpMs!=null && c.now-m.metrics.lastXpMs<=2500;
       streak=wcid && !recentGain && combat.kills===lastKills+1 ? {wcid,count,xp:m.lastXp,at:c.now} : undefined;
     }
+    if (pinned && (c.now>=pinned.until || isEnvCellId(pose.objCellId) ||
+        distance(pose,pinned)>1.5 || !combat.underAttack())) pinned=undefined;
     survey(pose);
     surveyedAt=Date.now();
     reconcile();
@@ -932,6 +939,7 @@ export function drivePlayer(c) {
       if (c.goal && c.goal.guid!==fight.guid) c.finish("contact");
       emit("field-lock",{wcid:locked.wcid,level:locked.level,estimate:locked.estimate,player:m.level,probe:fight.probe,
         distance:locked.distance,attacking:combat.underAttack(),...(rest && {recovering:true}),
+        ...(pinned && rest && {cornered:true}),
         ...(fight.challenge && {challenge:fight.challenge})});
     }
     lastLock=locked?.guid;
@@ -950,6 +958,7 @@ export function drivePlayer(c) {
       warn(fight || threat,local);
       visits.caution();
       model.caution();
+      pinned=undefined;
       escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid};
       const exchange=locked && study.exchange(locked);
       emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,
@@ -985,11 +994,16 @@ export function drivePlayer(c) {
       clearSpot(pose) && (c.goal?.refuge && distance(pose,c.goal)<3 || !c.goal && distance(escape.from,pose)>3);
     const pursued=escape && !isEnvCellId(pose.objCellId) && live.some(p=>p.kind==="creature" &&
       (p.distance<=12 || p.guid===escape.foe && p.distance<24));
+    if (escape && (isEnvCellId(pose.objCellId) || distance(escape.from,pose)>1.5)) escape.moved=true;
     if (escape && (sheltered || c.now>escape.until ||
         distance(escape.from,pose)>30 && !pursued && !combat.underAttack())) {
+      // A timeout alone says nothing about whether a walk was attempted.
+      // Require both stalled detours, no progress and continuing pressure.
+      if (escape.stalled && !escape.moved && pursued && attacked)
+        pinned={...coord(pose),until:c.now+30000};
       escape=undefined; rest=true;
-      c.finish("withdrawn");
-      emit("retreat-end");
+      c.finish(pinned?"blocked":"withdrawn");
+      emit("retreat-end",pinned?{blocked:true}:{});
     }
     if (!threat && !combat.underAttack() && !escape && !c.goal?.challenge && !fight?.challenge &&
         hp()>.85 && (!safe || distance(safe,pose)>14))
@@ -1000,7 +1014,7 @@ export function drivePlayer(c) {
       refuges.set(key,{...coord(pose),at:c.now});
       if (refuges.size>32) refuges.delete(refuges.keys().next().value);
     }
-    if (rest && hp()>=.9 && stam()>=.75) rest=false;
+    if (rest && hp()>=.9 && stam()>=.75) { rest=false; pinned=undefined; }
     if (!escape && !combat.locked && (hp()<.7 || stam()<.35)) rest=true;
     // A free observation can confirm a promising area between decisions.
     // Finish only the search preference, never cancel a movement or fight.
@@ -1331,7 +1345,12 @@ export function drivePlayer(c) {
     const skipped={};
     const choices=fieldRoutes(options,pose,terrain,solid,null,skipped,h.s).sort((a,b)=>b.score-a.score);
     const ranked=escape ? choices : prioritize(choices,m.experience,c.now-(m.metrics.lastXpMs||0),true);
-    const g=escape || redirect || indoor || returns.length || social.seeking() ? ranked[0] : study.compare(ranked);
+    const optional=!escape && !redirect && !indoor && !returns.length && !social.seeking();
+    let g=optional ? study.compare(ranked) : ranked[0];
+    if (optional && field && g?.kind==="revisit" && !combat.locked && !combat.underAttack() && !rest && !m.pending &&
+        !nearby.length && hp()>=.92 && stam()>=.75 && c.pack().kitUses>=6 &&
+        !interested() && !social.lootTask() && !model.promisingGround())
+      g=onwardChoice(ranked,m,pose,c.now,model.siteLevel);
     if (!g && skirting && !redirect) model.outing(null,false,"blocked");
     if (!g) return;
     if (redirect) {
@@ -1507,7 +1526,10 @@ export function drivePlayer(c) {
         // A blind lateral detour off a measured flight can lead into a shaft.
         if (onStairs) return c.finish("blocked");
         const attempt=g.detours || 0;
-        if (attempt>=2) return c.finish("blocked");
+        if (attempt>=2) {
+          if (escape && !isEnvCellId(pose.objCellId)) escape.stalled=true;
+          return c.finish("blocked");
+        }
         const leg=remaining[0];
         const outdoor=!isEnvCellId(pose.objCellId) && !isEnvCellId(leg.lb);
         const via=outdoor && approach(h.s,pose,leg,{stalled:true});

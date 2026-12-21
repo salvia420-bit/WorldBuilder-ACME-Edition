@@ -1,5 +1,5 @@
 import { isEnvCellId, landblockOf, worldXY } from "../nav_frame.js";
-import { outdoorTile } from "./trail.js";
+import { distance, outdoorTile } from "./trail.js";
 import { roomToExplore } from "./player_encounters.js";
 
 const unit=x=>Math.max(0,Math.min(1,x));
@@ -19,7 +19,7 @@ function mark(map,block) {
   map.words[word]=(bits|bit)>>>0;
   map.count++;
 }
-export function occupyLandblock(m,pose) {
+export function occupyLandblock(m,pose,now=m.elapsed) {
   const cell=pose?.objCellId, id=cell&65535;
   if (!(id>=1 && id<=64)) return;
   let map=m.discovery.blocks;
@@ -33,7 +33,9 @@ export function occupyLandblock(m,pose) {
         mark(map,(a>>>3)*256+(b>>>3));
     }
   }
+  const before=map.count;
   mark(map,landblockOf(cell));
+  if (map.count>before || map.last==null || now<map.last) map.last=now;
 }
 
 // Estimate coverage over a neighbourhood rather than the exact cell of a
@@ -135,6 +137,56 @@ export function openHeading(map,pose,bearing) {
   }
   return heading;
 }
+
+// A well-paid route is worth returning to. When a routine old site
+// wins the short-term ranking, compare it with already eligible steps
+// that also make progress. Never create an action or cross a task.
+export function onwardChoice(choices,m,pose,now,siteLevel) {
+  const first=choices[0], {blocks,smaller:run,outing:t}=m.discovery;
+  const ordinary=g=>g.objCellId && !isEnvCellId(g.objCellId) && !g.interaction && !g.contact &&
+    !g.refuge && !g.returnPortal && !g.objective && !g.plan && !g.challenge && !g.enter &&
+    !g.crowded && !g.hazard && !g.avoid && !g.recheck && !g.accessLead;
+  if (first?.kind!=="revisit" || first.at==null || !ordinary(first) || first.guid ||
+      !pose?.objCellId || isEnvCellId(pose.objCellId) || !(blocks?.count>=8) || m.lossAt!=null ||
+      m.recentDeaths?.some(at=>now-at<600000) || m.danger[tileOf(pose)]>now ||
+      !(m.metrics.lastXpMs<=now && now-m.metrics.lastXpMs<45000)) return first;
+  const site=m.sites[tileOf(first)];
+  if (!site || site.at!==first.at || !(site.kills>0 && site.xp>0)) return first;
+  const level=siteLevel(site), mean=t?t.mean:run?.total/run?.kills;
+  if (!(level>0 && level<.7*m.level && mean>0 && site.xp/site.kills<=1.1*mean)) return first;
+  if (t ? !t.lowCost || t.back || t.unsafe || t.dry || t.peer || t.sought ||
+      !(now>=t.start && now-t.start<t.outbound) :
+      !(run?.lower>=10 && run.lower>=.85*run.kills && run.high<.8*m.level &&
+        run.at<=now && now-run.at<45000 && now-blocks.last>300000)) return first;
+  if (!roomToExplore(m.encounters,now,m.level)) return first;
+  const dest=t?.toward, heading=t?.heading ?? (!dest ? openHeading(blocks,pose,m.bearing) : undefined);
+  if (dest ? !(distance(pose,dest)>100) || m.danger[tileOf(dest)]>now : !Number.isFinite(heading)) return first;
+  const [x,y]=position(pose);
+  function along(g) {
+    const [u,v]=position(g), d=Math.hypot(u-x,v-y);
+    if (!(d>0)) return 0;
+    return dest ? (distance(pose,dest)-distance(g,dest))/d :
+      ((u-x)*Math.cos(heading)+(v-y)*Math.sin(heading))/d;
+  }
+  const prior=along(first);
+  if (prior>=.5) return first;
+  const rank=g=>g.score+(g.forecast?.adjustment || 0);
+  const budget=t?28:24*unit((now-blocks.last-300000)/600000);
+  let best=first, score=rank(first), compared=0, bonus=0;
+  for (let i=1;i<choices.length;i++) {
+    const g=choices[i];
+    if (!["hunt","revisit","scout"].includes(g.kind) || !ordinary(g)) break;
+    if (m.danger[tileOf(g)]>now || g.kind==="hunt" && (!g.guid || !(g.level>0) || g.level>1.2*m.level)) continue;
+    const forward=along(g);
+    if (!(forward>=.35 && forward-prior>=.5)) continue;
+    compared++;
+    const gain=Math.round(budget*unit((forward-prior)/1.5));
+    if (rank(g)+gain>score) {score=rank(g)+gain;best=g;bonus=gain;}
+  }
+  if (compared) best.course={compared,bonus,changed:best!==first};
+  return best;
+}
+function tileOf(p) {return outdoorTile(...position(p));}
 
 // Compare directions, never destinations. Average neighbouring headings
 // so grazing a grid line cannot make an otherwise familiar path look new.

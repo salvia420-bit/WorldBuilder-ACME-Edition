@@ -1119,6 +1119,60 @@ test("recovery allows only a close solitary measured attacker with adequate rese
   }
 });
 
+test("outdoor recovery can defend in a crowd only after a stationary failed retreat",()=>{
+  for (const mode of ["defend","estimated","distant","wrong","too strong","hurt","drained","pending",
+    "timeout","incomplete","moved back","no attack","expired","escaped","lost contact","changed","arrived","interior"]) {
+    const rows={1:{name:"1",flags:20,wcid:31,level:15,distance:1},
+      2:{name:"2",flags:20,wcid:32,level:mode==="too strong"?34:18,distance:mode==="distant"?3.5:2}};
+    const f=scene(rows), {c,combat,h,memory,events,ids}=f;
+    const pose=h.snap.pose;
+    if (mode==="estimated") {
+      memory.types[32]={level:18,at:0};
+      delete rows[2].level;
+    }
+    combat.attacker=mode==="wrong"?3:2;
+    c.stats.vitals[1].current=49;
+    f.step(1000);
+    assert.equal(c.bot.router.state,"WALK",mode);
+    c.stats.vitals[1].current=mode==="hurt"?66:82;
+    c.stats.vitals[3].current=mode==="drained"?25:43;
+    if (mode==="moved back") {
+      pose.x+=3;
+      f.tick(2000);
+      pose.x-=3;
+    }
+    if (mode!=="timeout") for (const ms of [5300,9600]) f.step(ms);
+    if (!["timeout","incomplete"].includes(mode)) for (const ms of [13900,14400]) f.step(ms);
+    assert.equal(combat.allowTarget(2,2),false,mode);
+    if (mode==="no attack") combat.attacker=undefined;
+    if (mode==="interior") pose.objCellId=0x32120103;
+    f.tick(16100);
+    const blocked=!["timeout","incomplete","moved back","no attack","interior"].includes(mode);
+    assert.equal(!!events.find(e=>e.type==="retreat-end")?.blocked,blocked,mode);
+    if (mode==="escaped") pose.x+=2;
+    if (mode==="lost contact") combat.attacker=undefined;
+    if (mode==="arrived") c.arrived(pose.objCellId);
+    f.tick(mode==="expired"?47000:16800);
+    if (mode==="lost contact") combat.attacker=2;
+    if (mode==="pending") memory.pending={kind:"heal"};
+    if (mode==="changed") rows[2].wcid=33;
+    assert.equal(combat.allowTarget(1,1),false,mode);
+    assert.equal(combat.allowTarget(2,rows[2].distance),mode==="defend",mode);
+    if (mode==="defend") {
+      combat.locked=2;
+      f.tick(17400);
+      assert.ok(events.some(e=>e.type==="field-lock" && e.cornered && e.recovering));
+    }
+    if (mode==="estimated") {
+      f.tick(17600);
+      assert.deepEqual(ids,[2]);
+      rows[2].level=18;
+      f.tick(18300);
+      assert.equal(combat.allowTarget(2,2),true);
+    }
+  }
+});
+
 test("an assessed target can still cause an early retreat when losing on health",()=>{
   for (const winning of [true,false]) {
     const rows={1:{type:77,distance:2,health:1,level:22}};
@@ -1133,13 +1187,13 @@ test("an assessed target can still cause an early retreat when losing on health"
 });
 
 test("open ground cannot license a pull into a visible group or a walk through it",()=>{
-  for (const mode of ["cluster","pair","behind","far","onward","locked","defence","new"]) {
+  for (const mode of ["cluster","pair","behind","far","onward","locked","defence","new","near edge","near pair"]) {
     const row=(n,distance)=>({name:String(n),flags:20,wcid:600+n,level:22,distance});
-    const rows={1:row(1,mode==="far" || mode==="onward"?40:mode==="defence"?3:21)};
+    const rows={1:row(1,mode.startsWith("near")?10:mode==="far" || mode==="onward"?40:mode==="defence"?3:21)};
     if (mode!=="new") {
       const d=mode==="behind"?-30:mode==="far"?40:mode==="onward"?14:rows[1].distance;
-      rows[2]=row(2,d+2);
-      if (mode!=="pair") rows[3]=row(3,d+4);
+      rows[2]=row(2,d+(mode.startsWith("near")?5:2));
+      if (mode!=="pair" && mode!=="near pair") rows[3]=row(3,d+4);
       if (["behind","onward"].includes(mode)) rows[4]=row(4,d+5);
     }
     const f=scene(rows);
@@ -1148,8 +1202,8 @@ test("open ground cannot license a pull into a visible group or a walk through i
     if (mode==="defence") f.combat.attacker=1;
     f.step(500);
     assert.equal(f.combat.allowTarget(1,rows[1].distance),
-      ["pair","behind","locked","defence","new"].includes(mode),mode);
-    if (["cluster","far","onward"].includes(mode)) {
+      ["pair","behind","locked","defence","new","near pair"].includes(mode),mode);
+    if (["cluster","far","onward","near edge"].includes(mode)) {
       assert.equal(f.c.goal.kind,"scout",mode);
       const angle=f.c.goal.bearing;
       assert.ok(Math.cos(angle)<=0 || Math.abs(Math.sin(angle))*(mode==="onward"?16:rows[1].distance)>=14,mode);
@@ -4630,7 +4684,7 @@ test("repeated silent losses can defer selection but never drop a lock or stand 
   }
 });
 
-import { fieldPressure, longerTrail, occupyLandblock, openHeading } from "../rynth/cybernetic/player_field.js";
+import { fieldPressure, longerTrail, occupyLandblock, onwardChoice, openHeading } from "../rynth/cybernetic/player_field.js";
 
 // A short, cheap run built through the ordinary fight and reward observers.
 // Each victory is on the same side of the current position.
@@ -5600,6 +5654,9 @@ test("skill training needs both receipts, survives a restart and waits for new p
   reloaded.result(cast,false);reloaded.result(cast,true);
   assert.equal(reloaded.needs(),undefined);
   reloaded.result(cast,true);
+  assert.equal(reloaded.needs(),undefined);
+  c.now+=5000;
+  reloaded.result({...cast,sent:c.now},true);
   assert.ok(reloaded.needs()["skills:900"]>0);
   skills[900].ranks+=3;
   assert.equal(reloaded.needs(),undefined);
@@ -5607,6 +5664,40 @@ test("skill training needs both receipts, survives a restart and waits for new p
   c.now+=20000;reloaded.observe(f.gear);
   c.now+=2000;assert.ok(reloaded.step(f.gear));
   assert.deepEqual(f.calls,[[900,5],[901,7]]);
+});
+
+test("rank demand uses distinct recent post-training costs and never renews old full-price casts",()=>{
+  const f=student(),{skills,c,policy,memory}=f;
+  skills[900].training=2;
+  memory.training={practice:{id:900,since:c.now-500,newCasts:2}};
+  const a=memory.training.practice;
+  const cast=(debit,extra={},ok=true)=>{c.now+=5000;policy.result({kind:"cast",sent:c.now,debit,...extra},ok);};
+  assert.equal(policy.needs(),undefined);
+  cast(20,{sent:a.since-1});cast(20,{sent:c.now+6000});cast(20,{refused:true});
+  cast(20,{interrupted:true});cast(20,{},false);cast(0);cast(-1);
+  assert.equal(a.costs,undefined);
+  cast(1);cast(2);
+  assert.equal(policy.needs(),undefined);
+  cast(20);cast(20);
+  assert.ok(policy.needs()["skills:900"]>1);
+  assert.equal(a.until,3);
+  skills[900].ranks=3;
+  assert.equal(f.attach().needs(),undefined);
+  cast(1);cast(2);
+  assert.equal(policy.needs(),undefined);
+  cast(25);cast(25);
+  assert.ok(policy.needs()["skills:900"]>1);
+  assert.equal(a.until,6);
+  for (let i=0;i<25;i++) cast(2);
+  assert.equal(a.costs.length,16);
+  assert.equal(policy.needs(),undefined);
+  c.now+=3600001;
+  memory.magic.spells[50].at=c.now;
+  cast(12);
+  assert.equal(f.attach().needs(),undefined);
+  cast(12);
+  assert.ok(policy.needs()["skills:900"]>1);
+  assert.equal(a.until,6);
 });
 
 test("the host offers only real skill descriptions and rejects a conflicting credit quote",()=>{
@@ -6305,6 +6396,108 @@ test("a paid moving hunt can establish a new return point only once, with the sa
     move(420);
     assert.equal(model.outing(null,true,false),undefined);
     assert.equal(events.filter(e=>e.type==="outing-end").at(-1).reason,"home");
+  }
+});
+
+function progressPair(angle=0,rows={}) {
+  const f=paidField(angle,10,rows,2,3600000),{at,pose,now,memory:m,c}=f;
+  for (let x=-4;x<=0;x++) for (let y=-4;y<=4;y++) m.visits[tile(at(192*x,192*y))]=now-1000000;
+  occupyLandblock(m,pose,now-940000);
+  const old={...at(-36),at:now-76000,kills:8,xp:648,level:10};
+  m.sites[tile(old)]=old;
+  const first={...at(-36),kind:"revisit",at:old.at,distance:36,score:62,forecast:{adjustment:2}};
+  const other={...at(48),kind:"scout",distance:48,score:47,forecast:{adjustment:-1}};
+  const choose=(options=[first,other])=>onwardChoice(options,m,pose,now,c.interactions.model.siteLevel);
+  return {...f,old,first,other,choose};
+}
+
+test("a familiar low return can yield to an eligible step toward less visited country",()=>{
+  for (const angle of [0,Math.PI/2,-Math.PI/2,Math.PI]) {
+    const {first,other,choose}=progressPair(angle);
+    assert.equal(choose(),other);
+    assert.deepEqual(other.course,{compared:1,bonus:24,changed:true});
+    assert.equal(first.score,62);
+    assert.equal(other.score,47);
+  }
+  for (const kind of ["hunt","revisit","scout"]) {
+    const {other,first,choose}=progressPair();
+    other.kind=kind;
+    if (kind==="hunt") Object.assign(other,{guid:40,level:10,wcid:320});
+    const far={...other,score:30};
+    assert.equal(choose([first,far]),first);
+    assert.deepEqual(first.course,{compared:1,bonus:0,changed:false});
+    assert.equal(choose(),other);
+  }
+});
+
+test("a course comparison protects earnings, safety, tasks, recent discoveries and time limits",()=>{
+  for (const mode of ["young","richer","peer","loot","mixed","unknown","stale","future","site",
+      "contact","foreign","recover","death","pressure","danger","warning","lost","unready","first",
+      "indoor","bad estimate","challenge","interaction","objective","crowd","hazard","turn","plan","lateral"]) {
+    const {first,other,old,memory:m,now,at,pose,choose}=progressPair();
+    if (mode==="young") occupyLandblock(m,{...pose,objCellId:0x41130001},now-10000);
+    if (mode==="richer") old.xp=800;
+    if (mode==="peer") old.level=21;
+    if (mode==="loot") first.returnPortal="pending";
+    if (mode==="mixed") m.discovery.smaller.lower=10;
+    if (mode==="unknown") delete old.level;
+    if (mode==="stale") m.metrics.lastXpMs=now-46000;
+    if (mode==="future") m.discovery.smaller.at=now+6000;
+    if (mode==="site") first.at-=10;
+    if (mode==="contact") first.contact=true;
+    if (mode==="foreign") delete m.sites[tile(old)];
+    if (mode==="recover") m.lossAt=now-300000;
+    if (mode==="death") m.recentDeaths=[now-210000];
+    if (mode==="pressure") m.encounters.baselines={};
+    if (mode==="danger") m.danger[tile(pose)]=now+3000;
+    if (mode==="warning") m.danger[tile(other)]=now+3000;
+    if (mode==="lost") other.kind="hunt";
+    if (mode==="unready") other.kind="shop";
+    if (mode==="first") first.kind="scout";
+    if (mode==="indoor") other.objCellId=0x34440123;
+    if (mode==="bad estimate") Object.assign(other,{kind:"hunt",guid:876,estimate:9});
+    if (mode==="challenge") other.challenge={};
+    if (mode==="interaction") other.interaction=true;
+    if (mode==="objective") other.objective=true;
+    if (mode==="crowd") other.crowded=true;
+    if (mode==="hazard") other.hazard=true;
+    if (mode==="turn") Object.assign(other,at(-48));
+    if (mode==="plan") first.plan={};
+    if (mode==="lateral") Object.assign(other,at(0,48));
+    assert.equal(choose(),first,mode);
+  }
+});
+
+test("a paid outing keeps a destination across routine choices but never steers against its return",()=>{
+  for (const mode of ["forward","directed","near","back","unsafe","peer","dry","sought","poor","late"]) {
+    const {first,other,memory:m,at,now,choose}=progressPair();
+    const t=m.discovery.outing={start:now-5000,outbound:105000,lowCost:true,mean:81,heading:0};
+    m.discovery.blocks.last=now-100;
+    delete m.discovery.smaller;
+    if (mode==="directed") {t.heading=Math.PI;t.toward=at(160);}
+    if (mode==="near") t.toward=at(65);
+    if (mode==="poor") t.lowCost=false;
+    if (mode==="late") t.start=now-106000;
+    if (["back","unsafe","peer","dry","sought"].includes(mode)) t[mode]=true;
+    assert.equal(choose(),["forward","directed"].includes(mode)?other:first,mode);
+  }
+});
+
+test("an actual outdoor ranking can favour a live hunt over returning to a familiar cheap site",()=>{
+  for (const mode of ["quiet","recent","attacked","kit","injured","tired","danger","valuable"]) {
+    const f=progressPair(0,{71:{wcid:709,flags:20,level:10,distance:48}});
+    const {memory:m,c,now,pose,combat,old,step}=f;
+    if (mode==="recent") occupyLandblock(m,{...pose,objCellId:0x44150002},now-20000);
+    if (mode==="attacked") combat.attacker=71;
+    if (mode==="kit") c.pack=()=>({free:15,kitUses:4});
+    if (mode==="injured") c.stats.vitals[1].current=89;
+    if (mode==="tired") c.stats.vitals[3].current=67;
+    if (mode==="danger") m.danger[tile(pose)]=now+80000;
+    if (mode==="valuable") old.xp=1450;
+    step(now);
+    assert.equal(!!c.goal?.course?.changed,mode==="quiet",mode);
+    if (mode==="quiet") assert.equal(c.goal.guid,71);
+    if (mode==="recent" || mode==="valuable") assert.equal(c.goal.kind,"revisit",mode);
   }
 });
 
