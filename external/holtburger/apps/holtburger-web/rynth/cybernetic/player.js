@@ -107,7 +107,7 @@ export function drivePlayer(c) {
   }
   const seen = new Map(), requested = new Map(), picked = new Set(), known = new Map();
   let stackAfter=0, kitUses=0;
-  let lootHold, stalledFoe, closestPortal, pinned;
+  let lootHold, stalledFoe, closestPortal, pinned, delayedSearch;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
   const blocked = key => m.cooldown[key] > c.now;
@@ -215,6 +215,7 @@ export function drivePlayer(c) {
     else if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
   }
   c.died=()=>{
+    delayedSearch=undefined;
     visits.caution(true);
     practice.abort("death");
     study.finish("deaths");
@@ -235,6 +236,7 @@ export function drivePlayer(c) {
     if (m.recentDeaths.length>=3) kernel.holdForOperator();
   };
   c.arrived=cell=>{
+    delayedSearch=undefined;
     const returning=m.pending?.travel==="recall" && cell && m.pending.destination===cell;
     if (!returning) {
       if (m.pending?.travel) m.pending.interrupted=true;
@@ -708,6 +710,19 @@ export function drivePlayer(c) {
         }
         return model.nearbyFind(g);
       }
+      // After an entire set of silent opens, give the field walk a
+      // turn before trying other ordinary drops already present. The
+      // loot book stamps first sight in wall time. New drops keep their
+      // own opportunity even while neighbouring entries are deferred.
+      if (delayedSearch && c.now<delayedSearch.until && Number.isFinite(e?.seenAt) &&
+          e.seenAt<=delayedSearch.before && c.now>=expectedUntil && !social.lootTask() &&
+          hp()>=.8 && stam()>=.55 && c.pack().kitUses>=12) {
+        if (!delayedSearch.reported) {
+          delayedSearch.reported=true;
+          emit("search-backoff",{remaining:delayedSearch.until-c.now});
+        }
+        return false;
+      }
       // A corpse can come back into view after a sampling decision.
       // Leave an older ordinary visit for when the walk passes close by.
       // This supplies no evidence about its contents or the source.
@@ -729,6 +744,10 @@ export function drivePlayer(c) {
     };
     loot.onSearchTiming=visit=>{
       study.searchTiming(visit);
+      if (visit.outcome==="openFailed" && visit.taken===false &&
+          Number.isSafeInteger(visit.openTimeouts) && visit.openTimeouts>=3 && visit.uses===visit.openTimeouts &&
+          Number.isSafeInteger(visit.openMs) && visit.openMs>=12000)
+        delayedSearch={before:Date.now()-visit.openMs,until:c.now+60000};
       onSearchTiming?.call(loot,visit);
     };
     const drop=guid=>{

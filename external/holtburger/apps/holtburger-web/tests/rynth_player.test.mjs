@@ -1657,6 +1657,74 @@ test("an unrelated spare never hides an upgrade to another slot during a search"
   assert.equal(loot.classify(11),"skip");
 });
 
+test("three unanswered opens briefly defer only older optional searches, without teaching a dry kill",t=>{
+  let now=90000;
+  t.mock.method(Date,"now",()=>now);
+  for (const mode of ["silent","new","no time","fresh","one","refused","busy","picked","complete",
+    "interrupted","bad clock","wanted","supply","hurt","drained","arrived","died"]) {
+    const loot={enabled:true,state:"SCAN"}, f=scene({},[],freshMemory(46),loot);
+    const {c,memory,events}=f;
+    f.tick(5000);
+    c.pack=()=>({free:15,kitUses:mode==="supply"?5:21});
+    const seenAt=mode==="new"?now-1000:mode==="fresh"?now+120:mode==="no time"?undefined:now-20000;
+    const entry={seenAt};
+    const check=()=>loot.allowSearch(8,entry);
+    assert.equal(check(),true);
+    const visit={outcome:"openFailed",taken:false,walkMs:500,openMs:18300,contentsMs:0,
+      appraiseMs:0,confirmMs:0,uses:3,openTimeouts:3,appraisalTimeouts:0,pickupTimeouts:0};
+    if (mode==="one") visit.uses=visit.openTimeouts=1;
+    if (mode==="refused") visit.openTimeouts=2;
+    if (mode==="busy") visit.uses=4;
+    if (mode==="bad clock") visit.openMs=NaN;
+    if (mode==="picked") visit.taken=true;
+    if (["complete","interrupted"].includes(mode)) visit.outcome=mode;
+    loot.onSearchTiming(visit);
+    now+=600;
+    c.now+=600;
+    if (mode==="wanted") c.interactions.lootTask=()=>true;
+    if (mode==="hurt") c.stats.vitals[1].current=78;
+    if (mode==="drained") c.stats.vitals[3].current=50;
+    if (mode==="arrived") c.arrived(f.h.snap.pose.objCellId);
+    if (mode==="died") c.died();
+    assert.equal(check(),mode!=="silent",mode);
+    if (mode==="silent") {
+      assert.equal(loot.allowSearch(9,{seenAt:now-24000}),false);
+      assert.equal(loot.allowSearch(10,{seenAt:now}),true);
+      assert.equal(events.filter(e=>e.type==="search-backoff").length,1);
+      c.now+=60000;
+      assert.equal(check(),true);
+    }
+    assert.equal(memory.discovery.searches,undefined);
+  }
+});
+
+test("a silent group of ordinary drops costs one open cycle and a later drop stays eligible",t=>{
+  let now=100000;
+  t.mock.method(Date,"now",()=>now);
+  const pose={objCellId:0x32120001,x:10,y:10,z:1}, visible=[21,22,23,24,25], opened=[];
+  const h={TryGetPlayerPose:()=>pose,TryGetObjectPosition:()=>pose,NearbyGuids:()=>visible,
+    TryGetObjectWcid:()=>21,GetPlayerId:()=>1,TryGetObjectName:g=>g===1?"Tester":"Corpse of Amber Quill",
+    TryGetObjectStringProperty:()=>"Killed by Tester.",RequestId:()=>{},GetGroundContainerId:()=>0,
+    GetContainerContents:()=>[],GetBusyState:()=>0,IsPlayerReady:()=>true,UseObject:g=>!!opened.push(g)};
+  const loot=new RynthLootLoop(h,{log:()=>{}});
+  const {c,memory,events}=scene({},[],freshMemory(920),loot);
+  c.pack=()=>({free:14,kitUses:18});
+  const tick=()=>{
+    now+=100;
+    c.now=now-100000;
+    loot.tick();
+  };
+  for (let i=0;i<220;i++) tick();
+  assert.deepEqual(opened,[21,21,21]);
+  assert.equal(loot.state,"SCAN");
+  assert.equal(memory.encounters.searchTimes.openFailed.openTimeouts,3);
+  assert.equal(events.filter(e=>e.type==="search-backoff").length,1);
+  assert.equal(memory.discovery.searches,undefined);
+  visible.push(26);
+  tick();
+  assert.deepEqual(opened,[21,21,21,26]);
+});
+
 test("older ordinary searches do not interrupt walks unless close, needed or following a fresh kill",()=>{
   const loot={enabled:true,state:"SCAN"}, f=scene({},[],freshMemory(458),loot);
   let kits=20, dist=23;
