@@ -15,6 +15,7 @@ import { advance, engage, hostile, balance, trade, receipt, inspectItem, packIns
 import { drivePlayer } from "../rynth/cybernetic/player.js";
 import { skillTraining, trainingPlan } from "../rynth/cybernetic/player_training.js";
 import { playerGraph } from "../rynth/cybernetic/player_stairs.js";
+import { roomCrossings, roomPath } from "../rynth/cybernetic/player_path.js";
 import { doorGraph } from "../rynth/cybernetic/doors.js";
 import { route, tile } from "../rynth/cybernetic/planner.js";
 import { RynthRouter } from "../rynth/router.js";
@@ -6593,5 +6594,242 @@ test("a broken combat lock cannot restart a harder trial or extend its clock",()
       assert.equal(combat.allowTarget(39,19),false);
       assert.ok(memory.cooldown[old]>c.now);
     }
+  }
+});
+
+function collisionRoom(mode) {
+  const pose={objCellId:0x32120123,x:10,y:10,z:1}, to=pose.objCellId+1;
+  const leg={lb:to,x:18,y:10,z:1,enterCell:true};
+  const ox=9610, oy=3466, count={made:0,freed:0,probes:0};
+  const hit=(t,z=0)=>{
+    count.made++;
+    let free=false;
+    return {t,normalZ:z,normalX:0,normalY:1,free(){assert.ok(!free);free=true;count.freed++;}};
+  };
+  const world=(x,y)=>{assert.ok(Math.abs(x-ox)<15 && Math.abs(y-oy)<15);};
+  const gap=(x,y)=>Math.abs(x-ox-2)<.45 && Math.abs(y-oy)<1.3;
+  function sweep(kind,x,y,z,X,Y,Z,r) {
+    world(x,y);
+    world(X,Y);
+    if (mode==="throw") throw Error("unloaded");
+    if (mode==="solid" && kind==="prop" && (x-ox<3 && X-ox>=3 || x-ox>=3 && X-ox<3)) return hit(.5);
+    if (kind!==mode && !(kind==="room" && mode==="high" && z>2)) return;
+    const u=X-x,v=Y-y;
+    const f=Math.min(1,Math.max(0,((ox+2.5-x)*u+(oy-y)*v)/(u*u+v*v)));
+    if (Math.hypot(x+u*f-ox-2.5,y+v*f-oy)<r+.42) return hit(f);
+  }
+  const s={
+    getRenderSet:n=>n===0?[pose.objCellId]:[pose.objCellId,to],
+    resolveViewerCell:(x,y,z,X,Y)=>mode==="outside" && Math.abs(Y-oy)>.1 ? to+1 :
+      X>ox+5 ? to : pose.objCellId,
+    clipCameraToCellSpace:()=>undefined,
+    sweepSphereAgainstCellMesh(x,y,z,X,Y,Z,r,ids) {
+      assert.ok(ids instanceof Uint32Array && ids.includes(pose.objCellId));
+      if (z>Z) {
+        if (mode==="missing" || mode==="floor" && gap(x,y)) return;
+        return hit(.5,1);
+      }
+      count.probes++;
+      return sweep("room",x,y,z,X,Y,Z,r);
+    },
+    sweepSphereAgainstCellStatics:(...a)=>sweep("prop",...a),
+    sweepSphereAgainstEntities:(...a)=>sweep("entity",...a),
+    sweepSphereAgainstObjects:(...a)=>{
+      assert.equal(a[7],0);assert.equal(a[8],true);
+      return sweep("body",...a);
+    }
+  };
+  return {s,pose,leg,count,to,sweep};
+}
+
+test("local indoor A* detours around loaded physics at foot and head height and frees every hit",()=>{
+  for (const mode of ["room","prop","entity","body","high","floor"]) {
+    const {s,pose,leg,count,sweep}=collisionRoom(mode);
+    const plan=roomPath(s,pose,leg);
+    assert.equal(plan?.kind,mode==="high"?"room":mode,mode);
+    assert.ok(plan.via.length && plan.via.length<=10,mode);
+    assert.ok(plan.probes<=96);
+    let p=pose;
+    for (const l of [...plan.via,leg]) {
+      if (l!==leg) {
+        assert.equal(l.lb,pose.objCellId);
+        assert.ok(l.localStep && !l.stair && !l.portal && !l.enterCell);
+      }
+      if (mode!=="floor")
+        assert.ok(!sweep(plan.kind,p.x+9600,p.y+3456,2.35,l.x+9600,l.y+3456,2.35,.5));
+      p=l;
+    }
+    assert.ok(count.made>0 && count.freed===count.made,mode);
+    assert.equal(leg.enterCell,true);
+  }
+});
+
+test("local indoor A* cannot authorize an unloaded or unsupported route or skip a protected step",()=>{
+  for (const mode of ["clear","throw","missing","solid","outside","portal","stitch","stair","doorway",
+      "passage","localStep","rise","wrong room","not loaded","old session","outside start","long","dangerous floor"]) {
+    const {s,pose,leg,count,to}=collisionRoom(["clear","throw","solid"].includes(mode)?mode:"prop");
+    if (mode==="missing") s.sweepSphereAgainstCellMesh=()=>undefined;
+    if (mode==="dangerous floor") s.clipCameraToCellSpace=()=>.2;
+    if (mode==="outside") s.resolveViewerCell=()=>to+1;
+    if (mode==="wrong room") s.getRenderSet=n=>n?[pose.objCellId,to]:[to];
+    if (mode==="not loaded") s.getRenderSet=()=>[pose.objCellId];
+    if (mode==="old session") delete s.sweepSphereAgainstCellStatics;
+    if (mode==="rise") leg.z+=.4;
+    if (mode==="long") leg.x+=30;
+    if (mode==="outside start") pose.objCellId=0x32120008;
+    if (["portal","stitch","stair","doorway","passage","localStep"].includes(mode)) leg[mode]=true;
+    const result=roomPath(s,pose,leg);
+    assert.ok(!result?.via.length,mode);
+    assert.ok((result?.probes??0)<=96);
+    assert.equal(count.freed,count.made,mode);
+  }
+});
+
+test("only repeat stalls on one flat adjacent crossing influence the next optional walk",()=>{
+  for (const mode of ["hold","reset","elapsed","moving","door","low","stairs","different goal","one","other cell",
+      "other edge","different floor","portal","task","retreat","departure","body"]) {
+    const {pose,leg,to}=collisionRoom("clear"), here=pose.objCellId;
+    const doorway={other:to,at:{x:9614,y:3465,z:2.5},normal:{x:1,y:0,z:0},bottom:1,height:3};
+    const a={cellId:here,pos:{x:9610,y:3466,z:1},neighbors:[to],doors:[doorway]};
+    const b={cellId:to,pos:{x:9618,y:3466,z:1},neighbors:[here],doors:[]};
+    const graph=new Map([[here,a],[to,b]]);
+    if (mode==="door") doorway.passage={guid:3};
+    if (mode==="low") doorway.height=.65;
+    if (mode==="stairs") a.stairs=new Map([[to,[{cell:here},{cell:to}]]]);
+    if (mode==="different floor") b.pos.z+=1.5;
+    const goal={kind:"read",objCellId:to,interaction:true};
+    if (mode==="portal") goal.kind="portal";
+    if (mode==="task") goal.objective=true;
+    if (mode==="retreat") goal.refuge=true;
+    if (mode==="departure") goal.departure=true;
+    const c={goal,now:0,emit:()=>{}}, r=roomCrossings(c);
+    r.entered(here);
+    const first=r.stall(graph,pose,[leg],0);
+    if (mode==="hold") {
+      assert.equal(first.length,2);
+      assert.ok(first.every(p=>p.doorway));
+      assert.equal(first[0].lb,here);
+      assert.equal(first[1].lb,to);
+    }
+    if (mode==="moving") pose.y+=4;
+    if (mode==="different goal") c.goal={...goal};
+    if (mode==="other edge") leg.lb=to+4;
+    if (mode==="body") c.goal.bodyBlocked=true;
+    if (mode!=="one") r.stall(graph,pose,[leg],1);
+    c.now=9000;
+    r.stall(graph,pose,[leg],2);
+    if (mode==="reset") r.entered();
+    if (mode==="other cell") {r.entered(to);r.entered(here);}
+    if (mode==="elapsed") c.now+=60000;
+    assert.equal(r.excluded()?.size??0,Number(mode==="hold"),mode);
+    if (mode==="hold") {
+      assert.equal(route(graph,pose,{...pose,kind:"scout",objCellId:to},r.excluded()),null);
+      assert.ok(route(graph,pose,{...pose,kind:"scout",objCellId:to})?.length);
+    }
+  }
+});
+
+test("an occupied room can use local physics and a different branch for another destination",async t=>{
+  const prev=globalThis.__hbSceneWasm;
+  t.after(()=>{if(prev===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=prev;});
+  for (const mode of ["prop","blocked","culdesac","direct","escorted"]) {
+    const {pose,s,to}=collisionRoom(mode), here=pose.objCellId, side=to+1, far=to+2;
+    const f=scene({}), {h,c,step,memory,events}=f;
+    Object.assign(h.snap.pose,pose);
+    if (mode==="prop") h.s=s;
+    const row=(cellId,x,y,links)=>({cellId,cellOriginX:9600+x,cellOriginY:3456+y,cellOriginZ:1,
+      takePortalCellIds:()=>links,takePortalDoorways:()=>[]});
+    const alt=mode==="blocked";
+    memory.visits[side]=1;
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+      row(here,10,10,[to,side]),row(to,18,10,[here,far]),
+      row(side,10,26,alt?[here,far]:[here]),row(far,24,10,alt?[to,side]:[to])]};
+    step(0);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(500);
+    const router=c.bot.router;
+    assert.equal(c.goal?.objCellId,to,mode);
+    if (mode==="prop") {
+      assert.ok(router.route[0].localStep);
+      assert.equal(router.route.at(-1).lb,to);
+      assert.equal(router.route.at(-1).enterCell,true);
+      assert.ok(events.some(e=>e.type==="room-path" && e.obstacle==="prop" && e.steps>0));
+      s.sweepSphereAgainstCellStatics=()=>undefined;
+      step(4800);
+      assert.equal(router.route.length,1);
+      assert.equal(router.route[0].lb,to);
+      assert.ok(router.route[0].enterCell);
+      continue;
+    }
+    if (mode==="direct") {
+      h.snap.pose.objCellId=to;
+      step(1400);
+      assert.equal(c.goal,undefined);
+      assert.ok(!events.some(e=>e.type==="crossing-blocked"));
+      continue;
+    }
+    if (mode==="escorted") c.goal.objective=true;
+    for (const ms of [4800,9100,13400,14000]) step(ms);
+    assert.equal(events.some(e=>e.type==="crossing-blocked"),mode!=="escorted",mode);
+    if (mode==="culdesac") {
+      assert.equal(c.goal,undefined);
+      step(19000);
+      assert.equal(c.goal,undefined);
+      step(22500);
+      assert.equal(c.goal?.objCellId,far);
+      assert.equal(router.route[0].lb,to);
+    } else {
+      assert.equal(c.goal?.objCellId,far,mode);
+      assert.equal(router.route[0].lb,mode==="escorted"?to:side,mode);
+    }
+  }
+});
+
+test("local indoor A* stops before an interactive prop and does not assume a fresh sweep is still clear",()=>{
+  const {s,pose,leg,count}=collisionRoom("prop");
+  leg.lb=pose.objCellId;
+  s.resolveViewerCell=()=>pose.objCellId;
+  const plan=roomPath(s,pose,leg,true);
+  assert.ok(plan?.via.length>1);
+  const stop=plan.via.at(-1);
+  assert.equal(stop.x,16.5);assert.equal(stop.y,10);
+  assert.equal(leg.x,18);
+  s.sweepSphereAgainstCellStatics=()=>undefined;
+  assert.equal(roomPath(s,pose,leg,true),undefined);
+  assert.equal(count.made,count.freed);
+});
+
+test("local indoor A* bounds total live queries even when the expected crossing never resolves",()=>{
+  const {s,pose,leg,count}=collisionRoom("clear");
+  s.resolveViewerCell=()=>pose.objCellId;
+  let calls=0;
+  const api=Object.fromEntries(Object.entries(s).map(([k,fn])=>[k,(...args)=>{calls++;return fn(...args);}]));
+  const plan=roomPath(api,pose,leg);
+  assert.ok(plan && !plan.via.length);
+  assert.equal(plan.queries,calls);
+  assert.ok(calls<=1024 && plan.probes<96);
+  assert.equal(count.made,count.freed);
+});
+
+test("local indoor A* waypoints survive the real router stopping margin and require an actual entry",()=>{
+  for (const mode of ["prop","body","floor"]) {
+    const {s,pose,leg,to}=collisionRoom(mode);
+    const moves=[],plan=roomPath(s,pose,leg);
+    const router=new RynthRouter({TryGetPlayerPose:()=>pose,MoveToPosition:(...a)=>!!moves.push(a),
+      GetPursuitStatus:()=>({now:0}),StopCompletely:()=>{}},{log:()=>{}});
+    router.follow([...plan.via,leg]);
+    for (let n=0;n<100 && router.state==="WALK";n++) {
+      const [,x,y]=moves.at(-1);
+      const d=Math.hypot(x-pose.x,y-pose.y);
+      const k=Math.min(.16,Math.max(0,d-.6))/(d||1);
+      pose.x+=k*(x-pose.x);pose.y+=k*(y-pose.y);
+      if (mode==="floor") assert.ok(Math.abs(pose.x-12)>=.45 || Math.abs(pose.y-10)>=1.3);
+      else assert.ok(Math.hypot(pose.x-12.5,pose.y-10)>=.92,mode);
+      if (pose.x>15) pose.objCellId=to;
+      if (pose.objCellId!==to) assert.notEqual(router.state,"DONE");
+      router.tick();
+    }
+    assert.equal(router.state,"DONE",mode);
+    assert.equal(pose.objCellId,to);
   }
 });

@@ -1,13 +1,14 @@
 // The player has a local sheet, client collision geometry and one journal.
 // Every actionable GUID is rediscovered in this session.
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
-import { isDropEdge } from "../indoor_router.js";
+import { edgeKey, isDropEdge } from "../indoor_router.js";
 import { playerGraph } from "./player_stairs.js";
 import { portalSpaceActive } from "../portal_gate.js";
 import { approach, detour } from "./outdoor.js";
 import { distance, distanceToGoal, tile, route, sidestep } from "./planner.js";
 import { trailOverlap, outdoorTile } from "./trail.js";
 import { playerPassage, requireDoorCrossings } from "./player_passage.js";
+import { optionalWalk, roomCrossings, roomPath } from "./player_path.js";
 import { centre as roomCentre } from "./rooms.js";
 import { crossesWall, fieldRoutes } from "./terrain.js";
 import { streetPlan, streetRouter } from "./streets.js";
@@ -40,12 +41,13 @@ const cap = (rows,max) => {
 
 // The client can stream several disconnected interiors at once. Walk the
 // current door graph once, retaining dead ends that patrol pruning would omit.
-function reachableRooms(graph, start) {
+function reachableRooms(graph, start, exclude) {
   const rooms=new Set([start]);
   for (const id of rooms) {
     const room=graph.get(id);
     for (const other of room.neighbors || []) {
-      if (!rooms.has(other) && graph.has(other) && !isDropEdge(room,graph.get(other))) rooms.add(other);
+      if (!rooms.has(other) && graph.has(other) && !exclude?.has(edgeKey(id,other)) &&
+          !isDropEdge(room,graph.get(other))) rooms.add(other);
     }
   }
   return rooms;
@@ -67,6 +69,7 @@ export function drivePlayer(c) {
   const practice=c.practice=magicPractice(c,book,issue,request);
   const armor=armorTrial(c,issue);
   const passage=playerPassage(c);
+  const crossingsSeen=roomCrossings(c);
   const streets=streetRouter();
   const terrain=h.s?.terrainHeightAt && ((x,y)=>h.s.terrainHeightAt(x,y));
   const wallsAt=pose=>streets.nearby(globalThis.__hbSceneWasm,pose,c.now);
@@ -215,6 +218,7 @@ export function drivePlayer(c) {
     else if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
   }
   c.died=()=>{
+    crossingsSeen.entered();
     delayedSearch=undefined;
     visits.caution(true);
     practice.abort("death");
@@ -236,6 +240,7 @@ export function drivePlayer(c) {
     if (m.recentDeaths.length>=3) kernel.holdForOperator();
   };
   c.arrived=cell=>{
+    crossingsSeen.entered();
     delayedSearch=undefined;
     const returning=m.pending?.travel==="recall" && cell && m.pending.destination===cell;
     if (!returning) {
@@ -902,6 +907,7 @@ export function drivePlayer(c) {
   c.observe=()=>{
     const pose=h.snap.pose;
     if (!hp()) return;
+    crossingsSeen.entered(pose.objCellId);
     if (m.recoveringSince!=null) {
       emit("respawn",{pose:coord(pose),duration:c.now-m.recoveringSince});
       m.recoveringSince=null;
@@ -1101,6 +1107,8 @@ export function drivePlayer(c) {
     const indoor=isEnvCellId(pose.objCellId);
     const rooms=indoor && graph?.has(pose.objCellId) ? passage.view(graph,passage.observe(live)) : null;
     const reachable=rooms && reachableRooms(rooms,pose.objCellId);
+    const exclude=rooms && !escape && crossingsSeen.excluded();
+    const open=exclude && reachableRooms(rooms,pose.objCellId,exclude);
     const from=tile(pose);
     const loop=indoor && !escape && !combat.underAttack() && model.loop(from);
     const street=reachable && [...reachable].some(id=>rooms.get(id).exits?.length);
@@ -1132,6 +1140,7 @@ export function drivePlayer(c) {
         if (!escape && hard.length && exposed(pose,g,hard)) g.hazard=true;
       }
       if (reachable && isEnvCellId(g.objCellId) && !reachable.has(g.objCellId) && g.kind!=="shop") return;
+      if (open && optionalWalk(g) && !open.has(g.objCellId)) return;
       // An exterior object cannot be reached by an indoor room search.
       // Walk out first and let the next survey acquire the target afresh.
       if (indoor && !isEnvCellId(g.objCellId) && g.kind!=="leave") return;
@@ -1275,6 +1284,15 @@ export function drivePlayer(c) {
         for (const id of reachable) {
           if (id!==pose.objCellId && !m.visits[id]) add(point(roomCentre(graph,id),"scout"),28);
         }
+        // If every new objective shares the same jammed approach, step
+        // back to a recently occupied clear room on another branch.
+        if (open && !options.length && !combat.underAttack() && !combat.locked && hp()>.85) {
+          for (const p of refuges.values()) {
+            if (p.objCellId===pose.objCellId || !open.has(p.objCellId) || c.now-p.at>90000 ||
+                distance(pose,p)>36 || !clearSpot(p)) continue;
+            add({...point(p,"revisit"),backtrack:true},32);
+          }
+        }
       }
     } else {
       const theta=m.bearing ?? random(m)*Math.PI*2;
@@ -1370,6 +1388,7 @@ export function drivePlayer(c) {
         !nearby.length && hp()>=.92 && stam()>=.75 && c.pack().kitUses>=6 &&
         !interested() && !social.lootTask() && !model.promisingGround())
       g=onwardChoice(ranked,m,pose,c.now,model.siteLevel);
+    if (!g && open && !redirect) crossingsSeen.noAlternative();
     if (!g && skirting && !redirect) model.outing(null,false,"blocked");
     if (!g) return;
     if (redirect) {
@@ -1413,6 +1432,15 @@ export function drivePlayer(c) {
     if (typeof h.RecallToLifestone!=="function") return;
     m.cooldown.recall=c.now+900000;
     return issue({kind:"recall",key:"recall",reason},()=>h.RecallToLifestone());
+  }
+  function aroundObstacle(pose,g,legs) {
+    if (escape || !optionalWalk(g) || combat.locked || combat.underAttack() ||
+        !isEnvCellId(pose.objCellId)) return;
+    const path=roomPath(h.s,pose,legs[0],!!g.guid && legs.length===1);
+    if (!path) return;
+    if (path.kind==="body") g.bodyBlocked=true;
+    emit("room-path",{obstacle:path.kind,probes:path.probes,queries:path.queries,steps:path.via.length});
+    return path.via;
   }
   function walk(pose) {
     if (c.goal && expired(c.goal,pose)) c.finish("timeout");
@@ -1539,20 +1567,34 @@ export function drivePlayer(c) {
     const doors=passage.observe(live);
     if (passage.handle(graph,pose,doors,stop,issue)) return;
     if (router.state==="WALK") {
-      const remaining=router.route.slice(router.leg);
+      let remaining=router.route.slice(router.leg);
       if (!anchor || distance(pose,anchor)>1.5) anchor={...coord(pose),at:c.now};
       if (remaining.length && c.now-anchor.at>4100) {
         // A blind lateral detour off a measured flight can lead into a shaft.
         if (onStairs) return c.finish("blocked");
+        // A moving obstacle may already have left. Replan from the feet
+        // to the original step rather than stacking turns on a failed one.
+        const local=remaining[0].localStep;
+        if (local) {
+          const index=remaining.findIndex(l=>!l.localStep);
+          if (index<0) return c.finish("blocked");
+          remaining=remaining.slice(index);
+        }
         const attempt=g.detours || 0;
+        const align=!escape && isEnvCellId(pose.objCellId) &&
+          !combat.underAttack() && !combat.locked &&
+          crossingsSeen.stall(passage.view(graph,doors),pose,remaining,attempt);
         if (attempt>=2) {
           if (escape && !isEnvCellId(pose.objCellId)) escape.stalled=true;
           return c.finish("blocked");
         }
         const leg=remaining[0];
         const outdoor=!isEnvCellId(pose.objCellId) && !isEnvCellId(leg.lb);
-        const via=outdoor && approach(h.s,pose,leg,{stalled:true});
-        const bypass=via?.length ? via :
+        const via=outdoor ? approach(h.s,pose,leg,{stalled:true}) :
+          align || aroundObstacle(pose,g,remaining);
+        // Do not substitute an untested sidestep for a failed local
+        // collision search. Keep the ordinary leg and measure progress.
+        const bypass=via?.length || !outdoor && (local || via) ? via || [] :
           [(outdoor && detour(h.s,pose,leg,attempt)) || sidestep(pose,leg,attempt)];
         g.detours=attempt+1;
         anchor={...coord(pose),at:c.now};
@@ -1580,7 +1622,8 @@ export function drivePlayer(c) {
     }
     const cell=isEnvCellId(pose.objCellId)?pose.objCellId:g.objCellId;
     if (needGeometry(cell)) return;
-    const legs=route(passage.view(graph,doors),pose,g,undefined,terrain);
+    const exclude=!escape && optionalWalk(g) ? crossingsSeen.excluded() : undefined;
+    const legs=route(passage.view(graph,doors),pose,g,exclude,terrain);
     if (!legs?.length) return c.finish("blocked");
     if (g.lookForPortal && !legs.every(leg=>safeViewLeg(pose,leg))) return c.finish("unsafe");
     if (entering) {
@@ -1608,7 +1651,7 @@ export function drivePlayer(c) {
         if (via?.length) emit("street-route",{kind:g.kind,legs:via.length});
       }
     }
-    via ??= approach(h.s,pose,first);
+    via ??= aroundObstacle(pose,g,legs) ?? approach(h.s,pose,first);
     router.follow(via?.length?[...via,...legs]:legs);
   }
   function needGeometry(cell) {
