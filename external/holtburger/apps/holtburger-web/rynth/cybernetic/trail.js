@@ -6,6 +6,35 @@ export const distance = (a, b) => Math.hypot(
 
 export const outdoorTile = (x,y) => Math.floor(x/24) + "," + Math.floor(y/24);
 
+// A long search can pass the same empty patch under several different
+// tile keys. Measure the ground actually covered after the last sighting
+// or gain, away from the first few steps and the current approach.
+export function emptyTrail(recent,now,since) {
+  if (!(since>=0 && now-since>=60000)) return;
+  const cutoff=Math.max(since,now-180000), points=[];
+  let prev,walked=0;
+  for (const p of recent) {
+    if (p.at<cutoff || p.at>now) continue;
+    if (prev) {
+      const d=Math.hypot(p.xy[0]-prev.xy[0],p.xy[1]-prev.xy[1]);
+      if (d>40 || p.at<=prev.at) return;
+      walked+=d;
+    }
+    prev=p;
+    if (walked>=60 && now-p.at>=12000) points.push(p);
+  }
+  if (walked<240 || !points.length) return;
+  return site=>{
+    if (!site?.objCellId || isEnvCellId(site.objCellId) || !(site.at<=since)) return false;
+    const x=worldX(site.objCellId,site.x), y=worldY(site.objCellId,site.y);
+    for (const p of points) {
+      const dx=x-p.xy[0], dy=y-p.xy[1];
+      if (dx*dx+dy*dy<=32*32 && Math.abs(p.z-site.z)<6) return true;
+    }
+    return false;
+  };
+}
+
 // The endpoints of two parallel steps can occupy different 24 m
 // tiles while covering the same patch. Use actual outdoor positions,
 // including the middle of the proposed step. A long stop counts once.

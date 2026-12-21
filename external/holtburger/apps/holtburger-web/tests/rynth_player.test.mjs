@@ -7329,3 +7329,189 @@ test("a single blocked portal approach can be reconsidered only from fresh colli
     assert.equal(c.interactions.model.opening(p,key),mode==="seen",mode);
   }
 });
+
+import { emptyTrail } from "../rynth/cybernetic/trail.js";
+
+test("empty trail measures continuous passes across block borders with time and height limits",()=>{
+  const rows=Array.from({length:33},(_,i)=>({xy:[384+72-i*9,64],z:3,at:2000*i}));
+  const site={objCellId:0x0100003b,x:191,y:64,z:2,at:0};
+  const checked=emptyTrail(rows,64000,0);
+  assert.ok(checked(site));
+  assert.ok(checked({...site,x:171}));
+  assert.ok(!checked({...site,x:191,z:12}));
+  assert.ok(!checked({...site,at:4000}));
+  assert.ok(!checked({...site,objCellId:0x01000100}));
+  assert.ok(!checked({...site,y:99}));
+  assert.ok(!checked({...site,objCellId:0x0000003b,x:168}));
+  assert.ok(!checked({...site,objCellId:0x02000001,x:72}));
+  assert.ok(!emptyTrail(rows,59999,0));
+  assert.ok(!emptyTrail(rows,64000,15000));
+  assert.ok(!emptyTrail(rows,64000,undefined));
+  assert.ok(!emptyTrail(rows.slice(0,20),64000,0));
+  assert.ok(!emptyTrail(rows.slice(0,2).concat(rows.slice(12)),64000,0));
+  assert.ok(!emptyTrail(rows,250000,0));
+});
+
+function emptyField(mode) {
+  const rows={},f=paidField(0,12,rows),{now,memory:m,step,tick,pose,c}=f;
+  const site={...pose,x:45,y:80,kills:8,xp:8000,level:12,at:now-5000};
+  m.sites={[tile(site)]:site};
+  m.metrics.lastXpMs=now-5000;
+  m.progress=now-5000;
+  m.bearing=0;
+  const path=[];
+  for (let i=0;i<=5;i++) path.push([96-12*i,24]);
+  for (let i=1;i<=11;i++) path.push([36,24+12*i]);
+  for (let i=1;i<=7;i++) path.push([36+12*i,156]);
+  for (let i=1;i<=6;i++) path.push([120,156-12*i]);
+  for (const [i,[x,y]] of path.entries()) {
+    pose.x=x;pose.y=y;
+    if (i===22 && mode==="sighting") rows[38]={level:15,wcid:200,flags:20,distance:40};
+    if (i===23) delete rows[38];
+    tick(now+i*3000);
+  }
+  const end=now+90000;
+  if (mode==="gain") m.metrics.lastXpMs=end-14000;
+  if (mode==="kit") c.pack=()=>({free:11,kitUses:3});
+  if (mode==="tired") c.stats.vitals[3].current=64;
+  if (mode==="hurt") c.stats.vitals[1].current=86;
+  if (mode==="danger") m.danger[tile(pose)]=end+50000;
+  if (mode==="loss") m.lossAt=end-40000;
+  if (mode==="recent") m.recentDeaths=[end-250000];
+  if (mode==="pressure") f.combat.attacker=88;
+  if (mode==="first") {site.y=20;site.x=140;m.sites={[tile(site)]:site};}
+  if (mode==="hunt") rows[76]={level:15,wcid:208,flags:20,distance:19};
+  step(end);
+  return f;
+}
+
+test("empty field stops circling a checked site only on a safe and uninterrupted local search",()=>{
+  for (const mode of ["empty","first","gain","kit","tired","hurt","danger","loss","recent","pressure","sighting","hunt"]) {
+    const {c}=emptyField(mode);
+    if (mode==="empty") {
+      assert.equal(c.goal?.kind,"scout");
+      assert.deepEqual(c.goal.emptySearch,{passed:1,cleared:true});
+    } else assert.ok(!c.goal?.emptySearch,mode);
+  }
+});
+
+import { escapeTurn } from "../rynth/cybernetic/outdoor.js";
+
+function flightFixture() {
+  const hits={made:0,freed:0,probes:0};
+  const hit=(t=.3,normalX=-1)=>{hits.made++;return {t,normalX,normalY:0,free(){hits.freed++;}};};
+  const pose={objCellId:0x3212003c,x:190,y:90,z:5},leg={lb:0x33120004,x:15,y:90,z:5};
+  const live=[{...pose,x:188,distance:2,kind:"creature"}];
+  const s={terrainHeightAt:()=>5,getRenderSet:()=>[],sweepSphereAgainstStatics:()=>{},
+    sweepSphereAgainstBuildingMesh:()=>{},sweepSphereAgainstEntities:()=>{},sweepSphereAgainstObjects:()=>{}};
+  return {s,hits,hit,pose,leg,live,turn:(misses=[])=>escapeTurn(s,pose,leg,live,misses)};
+}
+
+test("escape turns check both heights, world axes, local body exemption and cleanup",()=>{
+  for (const kind of ["body","entity","static","building","crowd"]) {
+    const {s,hit,hits,turn,live,pose}=flightFixture();
+    assert.equal(turn(),undefined);
+    let args;
+    const key={body:"sweepSphereAgainstObjects",entity:"sweepSphereAgainstEntities",
+      static:"sweepSphereAgainstStatics",building:"sweepSphereAgainstBuildingMesh"}[kind];
+    if (kind==="crowd") live[0].x=pose.x+2;
+    else s[key]=(...a)=>{
+      if (a[2]>6 && a[3]>a[0]+4.4 && Math.abs(a[4]-a[1])<.1) {args=a;return hit();}
+    };
+    const result=turn();
+    assert.equal(result.reason,kind);
+    assert.ok(result.step?.escapeStep && result.step.arriveM===1);
+    assert.ok(result.queries<=192);
+    if (key) {
+      assert.equal(hits.made,1);
+      assert.equal(hits.freed,1);
+      assert.equal(args[0],0x32*192+190);
+      assert.equal(args[1],0x12*192+90);
+      assert.equal(args[6],.48);
+      if (kind==="body") assert.deepEqual(args.slice(7),[0,true]);
+      if (kind==="entity") assert.equal(args[7],18);
+      if (kind==="building" || kind==="static") assert.equal(args[7]>>>24,0x33);
+    }
+  }
+});
+
+test("the first escape turn cannot depend on missing ground or bypass a second obstruction",()=>{
+  for (const mode of ["touch","masked","cliff","midpoint","unavailable","broken","indoors","empty","raised","distant"]) {
+    const {s,hit,hits,turn,live,pose,leg}=flightFixture();
+    const x0=0x32*192+190;
+    if (mode==="touch" || mode==="masked") {
+      s.sweepSphereAgainstObjects=(x,y,z,u,v)=>{
+        if (Math.abs(x-x0)<.01 && Math.abs(y-(0x12*192+90))<.01) return hit(0,1);
+        return hit(mode==="touch"?.999:.7);
+      };
+    }
+    if (mode==="cliff") s.terrainHeightAt=(x,y)=>x===x0 && y===0x12*192+90?5:18;
+    if (mode==="midpoint") s.terrainHeightAt=(x,y)=>Math.abs(Math.hypot(x-x0,y-0x12*192-90)-1.5)<.1?3:5;
+    if (mode==="unavailable") delete s.sweepSphereAgainstObjects;
+    if (mode==="broken") s.sweepSphereAgainstEntities=()=>{throw Error("scene gone");};
+    if (mode==="indoors") leg.lb=0x33120104;
+    if (mode==="raised") pose.z+=5;
+    if (mode==="distant") live[0].distance=13;
+    if (mode==="empty") live.length=0;
+    const result=turn([0]);
+    assert.equal(!!result?.step,mode==="touch",mode);
+    if (mode==="touch") {
+      assert.equal(result.reason,"stalled");
+      assert.ok(Math.abs(result.step.y-90)>3);
+    }
+    assert.equal(hits.freed,hits.made);
+  }
+});
+
+test("an outdoor retreat hands off a chase and tries fresh escape turns under active pressure",()=>{
+  for (const mode of ["released","pending kill","quiet","moved","no opening"]) {
+    const f=scene({1:{name:"1",flags:20,wcid:119,level:15,distance:2}});
+    const {combat,c,h,events,step}=f;
+    const {s}=flightFixture();
+    s.terrainHeightAt=()=>1;
+    h.s=s;
+    combat.locked=1;
+    combat.attacker=1;
+    let yielded=0,paused=0;
+    combat.yieldForRetreat=id=>{
+      assert.equal(id,1);
+      yielded++;
+      if (mode==="pending kill") return false;
+      combat.locked=0;
+      return true;
+    };
+    combat.disengage=()=>paused++;
+    c.stats.vitals[1].current=48;
+    step(1000);
+    assert.equal(yielded,1);
+    assert.equal(paused,mode==="pending kill"?1:0);
+    const turns=()=>events.filter(e=>e.type==="escape-turn" && e.reason==="stalled");
+    step(2000);
+    assert.equal(turns().length,0);
+    const original=c.bot.router.route;
+    if (mode==="no opening") s.sweepSphereAgainstObjects=()=>({t:.4});
+    if (mode==="quiet") combat.attacker=undefined;
+    if (mode==="moved") h.snap.pose.x-=3;
+    step(2500);
+    if (mode==="quiet" || mode==="moved") {assert.equal(turns().length,0); continue;}
+    assert.equal(turns().length,1);
+    if (mode==="no opening") {
+      assert.equal(turns()[0].found,false);
+      step(4000);
+      assert.equal(turns().length,1);
+      assert.equal(c.bot.router.route,original);
+      continue;
+    }
+    assert.ok(turns()[0].found);
+    const route=c.bot.router.route;
+    assert.ok(route[0].escapeStep);
+    step(4000);
+    const next=c.bot.router.route;
+    assert.equal(turns().length,2);
+    assert.equal(next.length,route.length);
+    assert.deepEqual(next.at(-1),route.at(-1));
+    assert.notDeepEqual(next[0],route[0]);
+    step(5500);
+    assert.equal(turns().length,2);
+  }
+});

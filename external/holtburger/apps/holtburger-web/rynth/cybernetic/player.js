@@ -4,9 +4,9 @@ import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js
 import { edgeKey, isDropEdge } from "../indoor_router.js";
 import { playerGraph } from "./player_stairs.js";
 import { portalSpaceActive } from "../portal_gate.js";
-import { approach, detour } from "./outdoor.js";
+import { approach, detour, escapeTurn } from "./outdoor.js";
 import { distance, distanceToGoal, tile, route, sidestep } from "./planner.js";
-import { trailOverlap, outdoorTile } from "./trail.js";
+import { emptyTrail, trailOverlap, outdoorTile } from "./trail.js";
 import { playerPassage, requireDoorCrossings } from "./player_passage.js";
 import { optionalWalk, roomCrossings, roomPath } from "./player_path.js";
 import { centre as roomCentre } from "./rooms.js";
@@ -75,6 +75,7 @@ export function drivePlayer(c) {
   const wallsAt=pose=>streets.nearby(globalThis.__hbSceneWasm,pose,c.now);
   const refuges=new Map();
   const track=[];
+  let quietSince;
   const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
   // A clear destination can still take the player straight through a
   // threat. Only penalize movement that closes on it, never moving away.
@@ -241,6 +242,7 @@ export function drivePlayer(c) {
   };
   c.arrived=cell=>{
     crossingsSeen.entered();
+    quietSince=undefined;
     delayedSearch=undefined;
     const returning=m.pending?.travel==="recall" && cell && m.pending.destination===cell;
     if (!returning) {
@@ -479,11 +481,14 @@ export function drivePlayer(c) {
     const here=tile(pose);
     if (!m.visits[here]) m.metrics.discoveries++;
     m.visits[here]=c.now+1;
+    if (isEnvCellId(pose.objCellId) || escape || combat.locked || combat.underAttack() ||
+        live.some(p=>p.kind==="creature" && p.distance<=60)) quietSince=undefined;
+    else quietSince ??= c.now;
     if (!isEnvCellId(pose.objCellId)) {
       occupyLandblock(m,pose,c.now);
       const prev=track.at(-1), point=xy(pose);
       if (!prev || Math.hypot(point[0]-prev.xy[0],point[1]-prev.xy[1])>=8) {
-        track.push({xy:point,at:c.now});
+        track.push({xy:point,z:pose.z,at:c.now});
         if (track.length>160) track.shift();
       }
     }
@@ -1022,7 +1027,9 @@ export function drivePlayer(c) {
       study.finish("retreats");
       practice.abort("retreat");
       c.finish("retreat");
-      combat.disengage();
+      // An ordinary pause keeps the chase lock. Let the combat loop
+      // release a live chase on retreat while preserving pending kills.
+      if (!locked || !combat.yieldForRetreat?.(locked.guid)) combat.disengage();
       fight=shop=undefined;
     }
     // A distant attacker can keep shooting while a corpse approach owns
@@ -1359,6 +1366,22 @@ export function drivePlayer(c) {
       const local=idle && !rest && !m.pending && (!itinerary || trip && !trip.back && !trip.toward);
       const pressure=local && fieldPressure(m,pose,c.now,hazards,
         provisioned && stam()>=.75,model.siteLevel);
+      // Let a first return compete. Once we have already looked there
+      // without contact, stop pulling the next scouts back to that patch.
+      // A newly seen creature or a fresh gain resets the whole comparison.
+      const searched=local && !itinerary && provisioned && !unsafe && stam()>=.75 &&
+        c.now-quietSince>=60000 && c.now-m.metrics.lastXpMs>=60000 && m.lossAt==null &&
+        !(m.danger[tile(pose)]>c.now) && !m.recentDeaths?.some(t=>c.now-t<600000) &&
+        !social.seeking() && !social.lootTask() && !interested() &&
+        emptyTrail(track,c.now,Math.max(quietSince,m.metrics.lastXpMs));
+      const cleared=searched && searched(ground);
+      let passed=0;
+      if (searched) for (const g of options) {
+        if (g.kind!=="revisit" || g.guid || g.refuge || g.returnPortal || g.objective ||
+            g.interaction || g.contact || g.crowded || g.hazard || !searched(g)) continue;
+        g.score-=48;
+        passed++;
+      }
       const outside=p=>Math.max(0,distance(p,ground)-55);
       for (let i=0;i<12;i++) {
         const a=(theta+i*Math.PI/6)%(2*Math.PI), d=i%2?36:54;
@@ -1372,7 +1395,7 @@ export function drivePlayer(c) {
         const overlap=escape?0:trailOverlap(track,c.now,here,[x,y]);
         // Search around a recent success without walking back and forth
         // over the exact same point. A dry search loses this bias.
-        let search=ground ? Math.max(-36,Math.min(36,outside(pose)-outside(p)))*
+        let search=ground && !cleared ? Math.max(-36,Math.min(36,outside(pose)-outside(p)))*
           Math.min(1,(ground.until-c.now)/60000)*(1-(pressure?.drive || 0)) : 0;
         if (trip && !exposed(pose,p,hazards)) {
           const delta=distance(p,trip.home)-distance(pose,trip.home);
@@ -1405,6 +1428,8 @@ export function drivePlayer(c) {
           escape?closest+forward:priorities.frontier+random(m)*5+
           (trip?.back?0:bias)+search+shelter/3-repeat*(trip?.back ? .25 : 1));
       }
+      if (passed || cleared) for (const g of options)
+        if (g.kind==="scout" || g.kind==="revisit") g.emptySearch={passed,cleared:!!cleared};
       if (pressure) for (const g of options) if ((g.kind==="scout" || g.kind==="revisit") &&
           !g.interaction && !g.returnPortal && !g.contact && !isEnvCellId(g.objCellId)) {
         const area=pressure.area?.(g), trail=pressure.trail?.(g);
@@ -1486,6 +1511,18 @@ export function drivePlayer(c) {
     // supported alternative is a reason to skip this optional walk.
     if (path.kind==="floor" && !path.via.length) return null;
     return path.via;
+  }
+  function flightTurn(g,pose,leg,failed) {
+    if (!escape || isEnvCellId(pose.objCellId) || !combat.underAttack()) return;
+    if (failed) {
+      const [x,y]=xy(pose);
+      const angles=g.stalledAngles ??= [];
+      angles.push(Math.atan2(worldY(failed.lb,failed.y)-y,worldX(failed.lb,failed.x)-x));
+    }
+    const turn=escapeTurn(h.s,pose,leg,live,g.stalledAngles);
+    if (!turn) return;
+    emit("escape-turn",{reason:turn.reason,queries:turn.queries,found:!!turn.step});
+    if (turn.step) return [turn.step];
   }
   function followWalk(g,legs) {
     if (legs.length<2 || !optionalWalk(g) || escape) return router.follow(legs);
@@ -1635,7 +1672,12 @@ export function drivePlayer(c) {
         return router.follow([retry]);
       }
       if (!anchor || distance(pose,anchor)>1.5) anchor={...coord(pose),at:c.now};
-      if (remaining.length && c.now-anchor.at>4100) {
+      // Two close attackers can exhaust a health bar before the usual
+      // walking timeout. Respond to lost motion while the threat is live.
+      const early=c.now-anchor.at<=4100;
+      const urgent=early && !anchor.tested && escape && !isEnvCellId(pose.objCellId) &&
+        combat.underAttack() && !(g.detours>=2) && live.some(p=>p.kind==="creature" && p.distance<=12);
+      if (remaining.length && (!early || urgent && c.now-anchor.at>=1500)) {
         // A blind lateral detour off a measured flight can lead into a shaft.
         if (onStairs) return c.finish("blocked");
         // A moving obstacle may already have left. Replan from the feet
@@ -1654,9 +1696,15 @@ export function drivePlayer(c) {
           if (escape && !isEnvCellId(pose.objCellId)) escape.stalled=true;
           return c.finish("blocked");
         }
+        const failed=remaining[0];
+        if (failed.escapeStep && remaining.length>1) remaining=remaining.slice(1);
         const leg=remaining[0];
         const outdoor=!isEnvCellId(pose.objCellId) && !isEnvCellId(leg.lb);
-        const via=outdoor ? approach(h.s,pose,leg,{stalled:true}) :
+        const turn=outdoor && flightTurn(g,pose,leg,failed);
+        // A missing or inconclusive early probe cannot replace the
+        // route. Wait for the normal timeout before ordinary recovery.
+        if (early && !turn) {anchor.tested=true; return;}
+        const via=outdoor ? turn || approach(h.s,pose,leg,{stalled:true}) :
           align || aroundObstacle(pose,g,leg,remaining.length===1);
         if (!outdoor && via===null) return c.finish("unsafe","unsupported floor");
         // Do not substitute an untested sidestep for a failed local
@@ -1721,7 +1769,9 @@ export function drivePlayer(c) {
     via ??= aroundObstacle(pose,g,first,legs.length===1);
     if (via===null && isEnvCellId(pose.objCellId)) return c.finish("unsafe","unsupported floor");
     via ??= approach(h.s,pose,first);
-    followWalk(g,via?.length?[...via,...legs]:legs);
+    const course=via?.length?[...via,...legs]:legs;
+    const turn=flightTurn(g,pose,course[0]);
+    followWalk(g,turn?[...turn,...course]:course);
   }
   function needGeometry(cell) {
     if (!isEnvCellId(cell) || graph?.has(cell)) return false;

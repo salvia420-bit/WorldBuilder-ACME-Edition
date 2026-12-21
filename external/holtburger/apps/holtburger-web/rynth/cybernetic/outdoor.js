@@ -13,6 +13,77 @@ export function seaLeg(session, pose, leg) {
       worldX(leg.lb,leg.x),worldY(leg.lb,leg.y));
 }
 
+// The ordinary outdoor preview sees fixed scenery. For a short escape
+// also test the solid doors and moving bodies visible in the live scene.
+// This only offers a first turn, never a destination or a claim of success.
+const escapeLayers=["sweepSphereAgainstStatics","sweepSphereAgainstBuildingMesh",
+  "sweepSphereAgainstEntities","sweepSphereAgainstObjects"];
+export function escapeTurn(s,pose,leg,live,misses=[]) {
+  if (!pose?.objCellId || !leg?.lb || isEnvCellId(pose.objCellId) || isEnvCellId(leg.lb) ||
+      !s?.terrainHeightAt || escapeLayers.some(k=>typeof s[k]!=="function")) return;
+  const x=worldX(pose.objCellId,pose.x), y=worldY(pose.objCellId,pose.y);
+  const dx=worldX(leg.lb,leg.x)-x,dy=worldY(leg.lb,leg.y)-y;
+  const reach=4.5,heading=Math.atan2(dy,dx);
+  if (!(Math.hypot(dx,dy)>=reach)) return;
+  const close=live.filter(p=>p.kind==="creature" && p.distance<=12 && !isEnvCellId(p.objCellId))
+    .slice(0,12).map(p=>[worldX(p.objCellId,p.x)-x,worldY(p.objCellId,p.y)-y]);
+  if (!close.length) return;
+  let queries=0;
+  const from={x,y,z:pose.z};
+  function wall(i,a,b,height,lb,back=false) {
+    const args=[a.x,a.y,a.z+height,b.x,b.y,b.z+height,.48];
+    queries++;
+    const hit=i<2?s[escapeLayers[i]](...args,lb):i===2?s.sweepSphereAgainstEntities(...args,18):
+      s.sweepSphereAgainstObjects(...args,0,true);
+    if (!hit) return false;
+    try {
+      // A body already touching the character may allow departure.
+      // Check the reverse line too so contact cannot hide another body.
+      if (back) return !(hit.t>=.995 && hit.t<=1);
+      if (hit.t===0 && hit.normalX*(b.x-a.x)+hit.normalY*(b.y-a.y)>.05)
+        return wall(i,b,a,height,lb,true);
+      return true;
+    } finally {hit.free?.();}
+  }
+  function test(a) {
+    const ux=Math.cos(a),uy=Math.sin(a),u=x+reach*ux,v=y+reach*uy;
+    if (Math.min(u,v)<0 || Math.max(u,v)>=255*192 || crossesSea(s,x,y,u,v)) return;
+    const z=s.terrainHeightAt(u,v);
+    if (!Number.isFinite(z) || Math.abs(z-pose.z)>reach*.6) return;
+    for (const t of [1/3,2/3]) {
+      const floor=s.terrainHeightAt(x+t*reach*ux,y+t*reach*uy);
+      if (!Number.isFinite(floor) || Math.abs(floor-pose.z-t*(z-pose.z))>.25) return;
+    }
+    const end={x:u,y:v,z},p=worldToOutdoorCell(u,v,z);
+    for (let i=0;i<4;i++) if (wall(i,from,end,.8,p.lb) || wall(i,from,end,1.35,p.lb))
+      return {reason:["static","building","entity","body"][i]};
+    let gap=12;
+    for (const [rx,ry] of close) {
+      const t=Math.min(reach,rx*ux+ry*uy);
+      if (t>0 && Math.hypot(rx-t*ux,ry-t*uy)<1.25) return {reason:"crowd"};
+      gap=Math.min(gap,Math.hypot(rx-reach*ux,ry-reach*uy));
+    }
+    return {score:gap+2*Math.cos(a-heading),step:{...p,arriveM:1,escapeStep:true}};
+  }
+  try {
+    const floor=s.terrainHeightAt(x,y);
+    if (!Number.isFinite(floor) || Math.abs(floor-pose.z)>.35) return;
+    const reason=misses.length?"stalled":test(heading)?.reason;
+    if (!reason) return;
+    let best;
+    for (const n of [1,-1,2,-2,3,-3,4,-4,5,-5,6]) {
+      const angle=heading+n*Math.PI/6;
+      if (misses.some(a=>Math.cos(angle-a)>.75)) continue;
+      const path=test(angle);
+      if (path?.step && (!best || path.score>best.score)) best=path;
+    }
+    return {reason,queries,step:best?.step};
+  } catch {
+    // Older clients and unloaded terrain leave the ordinary route alone.
+    return;
+  }
+}
+
 // A fight can pin a merchant walk well short of the shop while the
 // preview keeps adding detours from the very same spot. Rebuild once
 // after contact, within the original trip deadline. A real doorway
