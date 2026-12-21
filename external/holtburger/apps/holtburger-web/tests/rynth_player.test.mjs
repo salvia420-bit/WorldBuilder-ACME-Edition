@@ -4891,10 +4891,10 @@ test("outdoor pressure can follow a strip across cell boundaries without oscilla
   }
 });
 
-function observedEntrance() {
+function observedEntrance(start=1000000) {
   const gate={wcid:705,flags:0x40000,itemType:65536,distance:15};
   const rows={11:gate};
-  const f=paidField(0,12,rows), {h,pose,now}=f;
+  const f=paidField(0,12,rows,2,start), {h,pose,now}=f;
   const key="portal:705:"+tile(h.TryGetObjectPosition(11));
   h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:2}}});
   f.memory.progress=now-2000;
@@ -9263,7 +9263,7 @@ test("a small reward is relative to credited combat XP and time on this or the l
   assert.equal(cheap(),false);
 });
 
-test("a prolonged run of cheap wins releases distant voluntary chases for a short search",()=>{
+test("known low returns stop voluntary pulls at either range without a recent winning streak",()=>{
   for (const mode of ["ready","unknown","close","peer","paid","few","recent danger","low","hurt",
       "tired","variable","weak evidence","expired","no clock","new level","trip","attacked","locked"]) {
     const rows={1:{name:"1",flags:20,wcid:318,distance:39,level:10}};
@@ -9288,13 +9288,10 @@ test("a prolonged run of cheap wins releases distant voluntary chases for a shor
     if (mode==="locked") combat.locked=1;
     step(now);
     const skipped=events.some(e=>e.type==="decision" && e.passedChases===1);
-    assert.equal(skipped,mode==="ready",mode);
-    if (mode==="ready") {
-      assert.notEqual(c.goal?.kind,"hunt");
-      assert.equal(combat.allowTarget(1,39),false);
-    }
-    if (["ready","paid","expired","unknown","few"].includes(mode))
-      assert.equal(combat.allowTarget(1,20),true,mode);
+    const keep=["unknown","peer","paid","few","variable","no clock","new level","locked"].includes(mode);
+    assert.equal(skipped,!keep,mode);
+    if (!keep) assert.notEqual(c.goal?.kind,"hunt",mode);
+    assert.equal(combat.allowTarget(1,20),keep,mode);
   }
 });
 
@@ -9808,4 +9805,279 @@ test("materialized rank measurements reprice a direct skill and keep the evidenc
   assert.equal(best(),"skills:131");
   const actual=memory.training.returns["skills:131"];
   assert.ok(actual.n<=32 && actual.gain<=actual.n);
+});
+
+test("measured vitae reopens weak fights only during serious recovery and clears on a fresh reading",()=>{
+  for (const [value,mayFight] of [[1,false],[.95,false],[.81,false],[.8,true],[.80000001,true],[.6,true],
+      [null,false],[undefined,false],[0,false],[-.7,false],[NaN,false],[1.2,false]]) {
+    const rows={1:{name:"One",flags:20,wcid:318,distance:18,level:10}};
+    const f=progressPair(0,rows),{c,h,now,memory:m,combat}=f;
+    longLevel(f);
+    m.vitae=40;
+    h.TryGetVitae=()=>value;
+    f.tick(now);
+    assert.equal(combat.allowTarget(1,18),mayFight,String(value));
+    if (mayFight) {
+      h.TryGetVitae=()=>.81;
+      f.tick(now+4001);
+      assert.equal(m.vitae,19);
+      assert.equal(combat.allowTarget(1,18),false);
+      h.TryGetVitae=()=>.7;
+      f.tick(now+8002);
+      assert.equal(combat.allowTarget(1,18),true);
+      h.TryGetVitae=()=>null;
+      f.tick(now+12003);
+      assert.equal(m.vitae,undefined);
+      assert.equal(combat.allowTarget(1,18),false);
+    }
+    c.detach();
+  }
+});
+
+test("weak encounters protect active locks, actual attackers and requests without chasing unrelated swings",()=>{
+  for (const mode of ["locked","defended","hit","evaded","elsewhere","stale","unrelated","quiet","seeking","wanted"]) {
+    const d=mode==="defended" || mode==="unrelated" || mode==="quiet"?3:19;
+    const f=progressPair(0,{1:{name:"1",flags:20,wcid:318,distance:d,level:10}});
+    const {combat,c,now}=f;
+    longLevel(f);
+    if (mode==="locked") combat.locked=1;
+    if (mode==="seeking") c.interactions.seeking=id=>id===318;
+    if (mode==="wanted") c.interactions.wantsHunt=id=>id===1;
+    if (["defended","hit","evaded","stale"].includes(mode)) combat.attacker=1;
+    if (mode==="elsewhere" || mode==="unrelated") combat.attacker=2;
+    if (["hit","stale","elsewhere"].includes(mode)) {
+      c.now=now-(mode==="stale"?4000:20);
+      c.encounters.event({kind:K.COMBAT_EVENT,text:JSON.stringify({type:"damageTaken",attackerName:String(combat.attacker),damage:8})});
+    }
+    f.tick(now);
+    assert.equal(combat.allowTarget(1,d),["locked","defended","hit","seeking","wanted"].includes(mode),mode);
+    c.detach();
+  }
+});
+
+test("a current penalty tempers new fights before it becomes severe",()=>{
+  for (const [reading,level,ok] of [[1,30,true],[.95,30,false],[.95,24,true],[.8,22,false],[.6,16,false],[.6,15,true]]) {
+    const f=progressPair(0,{1:{name:"1",flags:20,wcid:701,distance:18,level}});
+    longLevel(f);
+    f.h.TryGetVitae=()=>reading;
+    f.tick(f.now);
+    assert.equal(f.combat.allowTarget(1,18),ok,reading+" "+level);
+    f.c.detach();
+  }
+});
+
+test("remembered low return sites lose their attraction through gaps, while good pay and recovery remain",()=>{
+  for (const mode of ["ordinary","isolated","aged","exceptional","peer","unknown","unearned","recovery"]) {
+    const f=progressPair(),{memory,c,now,h,old,events}=f;
+    const db=longLevel(f);
+    memory.sites={[tile(old)]:old};
+    if (mode==="isolated") delete memory.discovery.smaller;
+    if (mode==="aged") {memory.metrics.lastXpMs=now-400000; old.at=now-590000;}
+    if (mode==="exceptional") old.xp=8*300;
+    if (mode==="peer") old.level=24;
+    if (mode==="unknown") delete old.level;
+    if (mode==="unearned") db.levelPace.start.at=now-1000;
+    h.TryGetVitae=()=>mode==="recovery"?.75:1;
+    f.step(now);
+    const decline=["ordinary","isolated","aged"].includes(mode);
+    assert.equal(c.interactions.model.weakSite(old),decline,mode);
+    assert.equal(events.some(e=>e.type==="decision" && e.passedSites>0),decline,mode);
+    if (decline) assert.equal(c.goal?.kind,"scout",mode);
+    c.detach();
+  }
+});
+
+test("a small share still protects unusually good returns on lower opponents",()=>{
+  const f=progressPair(),{memory:m,c,now,old}=f;
+  const db=longLevel(f);
+  db.paid=1210;db.xp=900+1200*81;
+  old.xp=old.kills*243;
+  c.now=now;
+  assert.equal(smallShare(db,m.level,now,243),true);
+  assert.equal(c.interactions.model.weakSite(old),false);
+  old.xp=old.kills*80;
+  assert.equal(c.interactions.model.weakSite(old),true);
+  c.detach();
+});
+
+test("declining weak kills still leaves room to inspect a visible portal without a fresh kill streak",()=>{
+  for (const mode of ["yes","sparse","valuable","weak baseline","expired","recovery","vitae","restricted","unappraised"]) {
+    const f=observedEntrance(3600000),{memory:m,h,now,step,c}=f;
+    const db=longLevel(f);
+    delete m.discovery.smaller;
+    if (mode==="weak baseline") db.baselines={};
+    if (mode==="sparse") m.sites=Object.fromEntries(Object.entries(m.sites).slice(0,2));
+    if (mode==="valuable") for (const s of Object.values(m.sites)) s.xp*=4;
+    if (mode==="expired") for (const s of Object.values(m.sites)) s.at-=600000;
+    if (mode==="recovery") m.lossAt=now-60000;
+    if (mode==="vitae") h.TryGetVitae=()=>.95;
+    if (mode==="restricted") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:60}}});
+    if (mode==="unappraised") h.TryGetObjectAppraisal=()=>null;
+    step(now);
+    assert.equal(c.goal?.kind==="portal",mode==="yes",mode);
+    if (mode==="unappraised") assert.ok(f.ids.includes(11));
+    c.detach();
+  }
+});
+
+test("the host keeps a missing vitae reading distinct from a readable empty list",()=>{
+  const h=new RynthWebHost({},{noEventTap:true});
+  h.TryGetSelfEnchantments=()=>null;
+  assert.equal(h.TryGetVitae(1),null);
+  h.TryGetSelfEnchantments=()=>[];
+  assert.equal(h.TryGetVitae(),null);
+  assert.equal(h.TryGetVitae(1),1);
+  h.TryGetSelfEnchantments=()=>[{spellId:666,statValue:.78}];
+  assert.equal(h.TryGetVitae(1),.78);
+});
+
+test("a recovery walk ignores unassessed and over-budget sites even across a missing effect read",()=>{
+  for (const level of [undefined,10,20,21,27]) {
+    const f=progressPair(),{c,h,old,memory:m,now}=f;
+    longLevel(f);
+    old.level=level;
+    m.sites={[tile(old)]:old};
+    const model=c.interactions.model;
+    h.TryGetVitae=()=>.8;
+    f.step(now);
+    const ok=level===10 || level===20;
+    assert.equal(!!model.huntingGround(),ok,String(level));
+    if (!ok) assert.notEqual(c.goal?.kind,"revisit");
+    h.TryGetVitae=()=>null;
+    f.tick(now+4001);
+    assert.equal(model.beyondRecovery(level),!ok,String(level));
+    assert.equal(!!model.huntingGround(),ok,String(level));
+    h.TryGetVitae=()=>1;
+    f.tick(now+8002);
+    assert.equal(model.beyondRecovery(level),false);
+    c.detach();
+  }
+});
+
+test("a long dry spell alone cannot send a weakened player through a new entrance",()=>{
+  for (const weakened of [false,true]) {
+    const {now,h,step,c,memory:m}=observedEntrance();
+    m.sites={};
+    delete m.discovery.smaller;
+    m.progress=now-160000;
+    m.metrics.lastXpMs=m.progress;
+    h.TryGetVitae=()=>weakened?.95:1;
+    step(now);
+    assert.equal(c.goal?.kind==="portal",!weakened);
+    c.detach();
+  }
+});
+
+test("unreadable native enchantments do not report a cleared penalty",()=>{
+  for (const value of [null,undefined,{},42,[]]) {
+    const h=new RynthWebHost({playerEnchantments:()=>value},{noEventTap:true});
+    assert.equal(h.TryGetVitae(1),Array.isArray(value)?1:null);
+  }
+});
+
+test("a clean close defensive exchange may use the remaining probe time even without a health bar",()=>{
+  for (const mode of ["clear","recheck","distant","unrelated","no attack","hit","hurt","drop","no damage",
+    "no defence","crowded name","drained","penalty","recent death","retarget","switched"]) {
+    const rows={1:{name:"1",flags:20,wcid:491,distance:mode==="distant"?5:2,health:-1},
+      2:{name:mode==="crowded name"?"1":"2",flags:20,wcid:492,distance:3}};
+    const {c,h,tick,events,memory,combat,retreated}=scene(rows);
+    combat.attacker=mode==="no attack"?undefined:mode==="unrelated"?2:1;
+    combat.locked=1;
+    combat.mode=2;
+    h.TryGetVitae=()=>mode==="penalty"?.95:1;
+    if (mode==="recent death") memory.lossAt=500;
+    const action=p=>c.encounters.event({kind:K.COMBAT_EVENT,text:JSON.stringify(p)});
+    tick(1000);
+    if (mode!=="no damage") action({type:"damageDealt",defenderName:"1",damage:9});
+    if (mode!=="no defence") action({type:"evadedAttacker",attackerName:"1"});
+    if (mode==="hit") action({type:"damageTaken",attackerName:"2",damage:1});
+    if (mode==="hurt") c.stats.vitals[1].current=89;
+    if (mode==="drop") c.stats.vitals[1].current=99;
+    if (mode==="drained") c.stats.vitals[3].current=58;
+    if (mode==="retarget") combat.locked=2;
+    if (mode==="switched") rows[1].wcid=493;
+    tick(1500);
+    if (mode==="drop") c.stats.vitals[1].current=100;
+    tick(3999);
+    assert.equal(retreated(),false,mode);
+    tick(4000);
+    if (["retarget","switched"].includes(mode)) tick(4500);
+    const continued=["clear","recheck"].includes(mode);
+    assert.equal(retreated(),!continued,mode);
+    assert.equal(events.filter(e=>e.type==="defence-window").length,continued?1:0,mode);
+    if (continued) {
+      tick(5500);
+      assert.equal(retreated(),false);
+      if (mode==="recheck") action({type:"damageTaken",attackerName:"2",damage:1});
+      tick(6000);
+      assert.equal(retreated(),mode==="recheck");
+      if (mode==="clear") {
+        tick(8999);
+        assert.equal(retreated(),false);
+        tick(9000);
+        assert.ok(retreated());
+      }
+      assert.equal(events.filter(e=>e.type==="defence-window").length,1);
+    }
+    c.detach();
+  }
+});
+
+test("fresh creature replies separate measured levels, explicit refusals and missing replies",async()=>{
+  const {outcomeReport}=await import("../rynth/cybernetic/player_outcomes.mjs");
+  for (const mode of ["answered","number","denied","no level","invalid","duplicate","stale","late","other",
+      "changed","malformed","reset","unsent","far","combat","rollback","unrelated","known"]) {
+    const row={name:"n",flags:20,wcid:398,distance:mode==="far"?63:12};
+    if (mode==="known") row.level=6;
+    const f=scene({1:row}),{c,h,combat,memory:m,tick,ids}=f;
+    const r={guid:mode==="other"?2:1,identifySuccess:mode!=="denied",properties:{ints:{Level:12}}};
+    if (mode==="no level") delete r.properties.ints.Level;
+    if (mode==="invalid") r.properties.ints.Level=-3;
+    if (mode==="number") r.properties.ints={25:7};
+    if (mode==="malformed") delete r.identifySuccess;
+    if (mode==="combat") combat.attacker=1;
+    if (mode==="unsent") h.RequestId=()=>false;
+    h.TryGetObjectAppraisal=g=>r;
+    tick(1000);
+    const db=m.encounters,study=c.encounters;
+    assert.equal(db.assessments,undefined);
+    if (mode==="changed") row.wcid++;
+    if (mode==="reset") study.reset();
+    c.now=mode==="rollback"?999:mode==="late"?6001:1250;
+    const answer=()=>study.event({kind:K.OBJECT_APPRAISED,u32:mode==="unrelated"?2:1});
+    if (mode!=="stale") answer();
+    if (mode==="duplicate") answer();
+    c.now=6002;
+    study.begin();
+    if (mode==="unsent" || mode==="known") {
+      assert.equal(db.assessments,undefined);
+      c.detach();
+      continue;
+    }
+    const group=mode==="far"?"far":mode==="combat"?"combat":"near";
+    const outcome=["reset","changed","rollback"].includes(mode)?"interrupted":
+      ["malformed","stale","late","other","unrelated"].includes(mode)?"unanswered":
+      mode==="denied"?"limited":["no level","invalid"].includes(mode)?"noLevel":"identified";
+    assert.deepEqual(ids,[1],mode);
+    const results=outcomeReport(db,m.level,c.now).assessments;
+    assert.deepEqual(Object.keys(results),[group],mode);
+    const totals=results[group];
+    assert.equal(totals[outcome],1,mode);
+    assert.equal(totals.replies+totals.unanswered+totals.interrupted,1,mode);
+    assert.equal(totals.meanReplyMs,totals.replies?250:null,mode);
+    assert.equal(totals.levelPerReply,totals.replies?Number(outcome==="identified"):null,mode);
+    c.detach();
+  }
+});
+
+test("assessment counters stay bounded and never hold target details or stale replies",()=>{
+  const f=scene({}),{c,h,memory:m}=f,study=c.encounters;
+  const finish=guid=>study.event({kind:K.OBJECT_APPRAISED,u32:guid});
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:false,properties:{ints:{Level:80}}});
+  h.TryGetObjectWcid=g=>g+2000;
+  c.now=456;
+  for(let i=1;i<=80;i++) study.checking({kind:"creature",guid:i,wcid:i+2000,at:456,distance:3},false);
+  for(let i=1;i<=80;i++) finish(i);
+  assert.deepEqual(m.encounters.assessments,{near:{identified:0,limited:12,noLevel:0,unanswered:0,interrupted:68,replyMs:0}});
+  c.detach();
 });

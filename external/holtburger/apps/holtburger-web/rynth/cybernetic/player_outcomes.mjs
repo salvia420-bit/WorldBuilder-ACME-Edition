@@ -63,6 +63,15 @@ export function outcomeReport(state,level,now) {
     const row=state.searchTimes?.[outcome];
     if (row) searchTimes[outcome]=Object.fromEntries(searchFields.map(k=>[k,amount(row[k])]));
   }
+  const assessments={};
+  for (const group of ["near","far","combat"]) {
+    const row=state.assessments?.[group];
+    if (!row) continue;
+    const result=Object.fromEntries(["identified","limited","noLevel","unanswered","interrupted"].map(k=>[k,amount(row[k])]));
+    const replies=result.identified+result.limited+result.noLevel;
+    assessments[group]={...result,replies,levelPerReply:fraction(result.identified,replies),
+      meanReplyMs:fraction(amount(row.replyMs),replies)};
+  }
   const levelPace=[];
   for (const r of state.levelPace?.recent?.slice(-2) || []) {
     const {from,to,ms,xp}=r;
@@ -71,7 +80,7 @@ export function outcomeReport(state,level,now) {
       kills:amount(r.kills),deaths:amount(r.deaths),paid:amount(r.paid),linkedXp:amount(r.linkedXp)});
   }
   return {available:true,level,bouts:state.bouts,paid:state.paid,xp:state.xp,unmatched:state.unmatched,
-    totals,pools,baselines,opponents,searchTimes,levelPace};
+    totals,pools,baselines,opponents,searchTimes,levelPace,...(Object.keys(assessments).length && {assessments})};
 }
 
 // Deliberately omit the key, position, raw text, object handles and route.

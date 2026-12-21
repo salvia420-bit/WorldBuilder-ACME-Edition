@@ -282,11 +282,50 @@ export function encounters(c,onAttack) {
   // Transient per-survey index. Two identically named actors are ambiguous,
   // even while one is our target. A name is never part of a saved profile.
   const names=new Map();
-  const begin=()=>names.clear();
+  // Observe existing identify requests only. A prior cached answer
+  // alone, a missing response or a reused object is never a failure.
+  const waiting=new Map();
+  function finishCheck(guid,answer,ms=0) {
+    const pending=waiting.get(guid);
+    if (!pending) return;
+    waiting.delete(guid);
+    const table=db.assessments ??= {};
+    const r=table[pending.group] ??= {identified:0,limited:0,noLevel:0,unanswered:0,interrupted:0,replyMs:0};
+    r[answer]++;
+    r.replyMs+=ms;
+  }
+  function checking(row,pressured) {
+    if (!row?.guid || !row.wcid || row.kind!=="creature" || row.at!==c.now || row.level>0 ||
+        !(row.distance>=0 && Number.isFinite(row.distance))) return;
+    if (waiting.has(row.guid)) finishCheck(row.guid,"interrupted");
+    if (waiting.size>=12) finishCheck(waiting.keys().next().value,"interrupted");
+    waiting.set(row.guid,{at:c.now,wcid:row.wcid,group:pressured?"combat":row.distance<=24?"near":"far"});
+  }
+  function answer(guid) {
+    const request=waiting.get(guid);
+    if (!request) return;
+    const ms=c.now-request.at;
+    if (!(ms>=0) || h.TryGetObjectWcid?.(guid)!==request.wcid) return finishCheck(guid,"interrupted");
+    if (ms>5000) return finishCheck(guid,"unanswered");
+    const reply=h.TryGetObjectAppraisal?.(guid);
+    if (reply?.guid!==guid || typeof reply.identifySuccess!=="boolean") return;
+    if (!reply.identifySuccess) return finishCheck(guid,"limited",ms);
+    const ints=reply.properties?.ints;
+    const level=ints?.Level ?? ints?.[25] ?? reply.level;
+    finishCheck(guid,Number.isSafeInteger(level) && level>0?"identified":"noLevel",ms);
+  }
+  function begin() {
+    names.clear();
+    for (const [guid,p] of waiting) {
+      if (c.now<p.at) finishCheck(guid,"interrupted");
+      else if (c.now-p.at>5000) finishCheck(guid,"unanswered");
+    }
+  }
   function see(actor,label) {
     if (label) names.set(label,names.has(label)?null:actor);
   }
   function reset() {
+    for (const guid of waiting.keys()) finishCheck(guid,"interrupted");
     names.clear();
     attempts.clear();
     fight=lastWin=hp=max=debit=impact=undefined;
@@ -308,6 +347,7 @@ export function encounters(c,onAttack) {
     }
   }
   function event(e) {
+    if (e.kind===K.OBJECT_APPRAISED) return answer(e.u32);
     const slot=pools.get(e.kind);
     if (slot) return vital(e,slot);
     if (e.kind!==K.COMBAT_EVENT && e.kind!==K.CHAT_RECEIVED && e.kind!==K.USE_FAILED) return;
@@ -501,6 +541,16 @@ export function encounters(c,onAttack) {
     const r=metrics(row);
     return r.paid>=3 && !r.deaths && !r.danger && !r.retreats && r.health<=40*r.bouts;
   }
+  // An unappraised defender can be making progress even when the
+  // opponent's health bar is missing. Use only this uninterrupted lock.
+  function unhurtExchange(actor,start) {
+    const f=fight;
+    if (!f?.mode || f.wcid!==actor.wcid || f.guid!==actor.guid || f.at!==start ||
+        f.last!==c.now || f.hit || !(hp>=f.hp && max===f.max)) return false;
+    const v=f.v;
+    return v[index.landed]>0 && v[index.damage]>0 &&
+      v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic]>0;
+  }
   // Summarize only the interrupted exchange, before finish folds it into
   // the longer history. No labels, actor identifiers or extra event stream.
   function exchange(actor) {
@@ -514,6 +564,6 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,
-    hitAfter:at=>impact>at && c.now>=impact && c.now-impact<3000,
+    checking,unhurtExchange,hitAfter:at=>impact>at && c.now>=impact && c.now-impact<3000,
     searchTiming:visit=>recordSearch(db,visit)};
 }

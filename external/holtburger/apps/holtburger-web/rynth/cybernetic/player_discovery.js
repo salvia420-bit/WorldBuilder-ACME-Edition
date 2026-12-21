@@ -2,7 +2,7 @@
 // Retain bounded evidence, never dialogue, live GUIDs or permission to transfer.
 import { solve } from "./regression.js";
 import { roomToExplore } from "./player_encounters.js";
-import { openHeading, smallShare } from "./player_field.js";
+import { openHeading, smallShare, weakReward } from "./player_field.js";
 import { portalAppraisals, reportsContact } from "./player_portals.js";
 import { tile, distance } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
@@ -569,20 +569,12 @@ export function discovery(c) {
     delete db.smaller;
     if (db.outing) db.outing.unsafe=true;
   }
-  // Between trips, even a single routine chase can crowd all the
-  // walking choices out of the ranking. Give the next few steps to
-  // exploration. A gap in actual rewards ends this preference.
+  // Once a type has actually paid several times, do not make every
+  // accidental encounter or a brief pause buy another round of pulls.
   function routineChase(p,level) {
-    const run=db.smaller;
-    if (db.outing || !(run?.lower>=10 && run.lower>=.85*run.kills && run.high<.8*m.level &&
-        run.at<=c.now && c.now-run.at<24000 && p.distance>24 && level>0 && level<.7*m.level) ||
-        context()!=="outside" || isEnvCellId(p.objCellId) || m.types?.[p.wcid]?.variable ||
-        m.lossAt!=null || m.recentDeaths?.some(at=>c.now-at<600000) ||
-        m.danger[tile(host.snap.pose)]>c.now) return false;
-    const prior=db.yields?.[p.wcid], mean=run.total/run.kills;
-    return !!(prior?.n>=3 && prior.at<=c.now && c.now-prior.at<3600000 && prior.mean<=mean*1.1 &&
-      smallShare(m.encounters,m.level,c.now,Math.max(prior.mean,mean)) &&
-      roomToExplore(m.encounters,c.now,m.level));
+    const prior=db.yields?.[p.wcid];
+    return !!(p.wcid && !m.types?.[p.wcid]?.variable && prior?.n>=3 &&
+      prior.at<=c.now && c.now-prior.at<3600000 && weakReward(m,c.now,level,prior.mean));
   }
   // Compare a detour with progress along the current leg. This is only a
   // veto on optional pulls. It never authorizes an attack or identifies
@@ -696,14 +688,15 @@ export function discovery(c) {
   }
   function canTryPortal(p,key,continuing=false) {
     const t=db.outing, run=db.smaller;
-    if (!continuing && m.cooldown.untriedPortal>c.now || m.lossAt!=null ||
+    if (!continuing && m.cooldown.untriedPortal>c.now || m.lossAt!=null || c.lastPenalty ||
         m.recentDeaths?.some(at=>c.now-at<600000) || !(p.distance<=48)) return false;
     // A chance sighting can be useful between longer trips, under the
     // same travel safeguards. Never divert a directed walk or return.
     const ready=t ? t.lowCost && !t.back && !t.unsafe && !t.dry && c.now-t.start<t.outbound &&
       (!t.toward || t.entrance===key) && distance(t.home,p)<=t.radius :
       m.portals[key] ? c.voyages?.profitable(key,p) :
-      run?.lower>=10 && run.at<=c.now && c.now-run.at<60000 && roomToExplore(m.encounters,c.now,m.level);
+      roomToExplore(m.encounters,c.now,m.level) &&
+        (run?.lower>=10 && run.at<=c.now && c.now-run.at<60000 || weakNeighbourhood());
     return !!ready && opening(p,key);
   }
   // One occasional return toward an area with substantially more
@@ -713,6 +706,24 @@ export function discovery(c) {
     if (p.level>0) return p.level;
     const row=p.estimatedType && m.types?.[p.estimatedType];
     if (row?.level>0 && !row.variable) return row.level;
+  }
+  const weakSite=p=>!!(p?.kills>0 && p.xp>0 && p.at<=c.now &&
+    weakReward(m,c.now,siteLevel(p),p.xp/p.kills));
+  // An unreadable list never grants an exception to the low-return
+  // rule. Keep the last observed restriction until the next good read.
+  const beyondRecovery=level=>!!c.lastPenalty && !(level>0 && level<=m.level*(1-c.lastPenalty/100));
+  // Passing up repeat pulls also makes it harder to build a long win
+  // streak. Distinct personally paid sites can support checking an
+  // entrance already in sight. All travel and danger checks still apply.
+  function weakNeighbourhood() {
+    let all=0,cheap=0;
+    for (const p of Object.values(m.sites || {})) {
+      if (!p.objCellId || isEnvCellId(p.objCellId) || !(p.at<=c.now && c.now-p.at<600000 &&
+          p.kills>0 && p.xp>0 && distance(host.snap.pose,p)<=240)) continue;
+      all++;
+      if (weakSite(p)) cheap++;
+    }
+    return cheap>=3 && cheap>=.75*all;
   }
   function previousGround(ground,run,budget=0) {
     if (m.cooldown.priorField>c.now || !(run.high>0 && run.high<.7*m.level)) return;
@@ -838,23 +849,25 @@ export function discovery(c) {
   // Average reward, repeat success, distance and age compete here. A new
   // area with no history is still eligible for ordinary exploration.
   function huntingGround() {
-    // After a death, seek a nearby known source of XP while recovering.
-    // Expire this longer look back on the first actual sheet gain.
-    const recovering=m.lossAt!=null && c.now-m.lossAt<600000;
+    // After a death allow a longer look back. A serious, directly
+    // observed penalty can persist well beyond the first XP receipt.
+    const serious=m.vitae>=20;
+    const recovering=serious || m.lossAt!=null && c.now-m.lossAt<600000;
     if (context()!=="outside" && !recovering) return;
     const pose=host.snap.pose;
     let best, value=0;
     for (const site of Object.values(m.sites || {})) {
       const age=c.now-site.at;
       if (!(site.xp>0 && site.kills>0 && age>=0 && (recovering || age<180000)) || isEnvCellId(site.objCellId) ||
-          siteLevel(site)>m.level*1.2 || m.danger[tile(site)]>c.now) continue;
+          siteLevel(site)>m.level*1.2 || m.danger[tile(site)]>c.now ||
+          beyondRecovery(siteLevel(site)) || serious && age>=3600000) continue;
       const d=distance(pose,site);
       if (!(d<240)) continue;
       const score=Math.log1p(site.xp/site.kills)*Math.min(2,Math.sqrt(site.kills))*
         (recovering?1/(1+age/3600000):1-age/180000)/(1+d/120);
       if (score>value) {best=site; value=score;}
     }
-    if (best) return {...best,until:recovering?m.lossAt+600000:best.at+180000};
+    if (best) return {...best,until:serious?c.now+60000:recovering?m.lossAt+600000:best.at+180000};
   }
   // Many visible, individually novel objects can share the same bad
   // approach. Budget optional stops across targets, using played time so
@@ -991,7 +1004,7 @@ export function discovery(c) {
     }
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,
-    opening,rememberOpening,canTryPortal,promisingGround,settleGround,
-    reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,canExplore,outing,offCourse,routineChase,caution,loop,stranded,selected,outcome,responses,receipt,
+    opening,rememberOpening,canTryPortal,weakNeighbourhood,promisingGround,settleGround,
+    reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,weakSite,beyondRecovery,canExplore,outing,offCourse,routineChase,caution,loop,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

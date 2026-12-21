@@ -2522,8 +2522,9 @@ export class RynthWebHost {
     } catch (_) {
       return null;
     }
+    if (!Array.isArray(raw)) return null;
     const copies = [];
-    for (const e of Array.isArray(raw) ? raw : []) {
+    for (const e of raw) {
       try {
         copies.push({
           spellId: Number(e.spellId ?? e.spell_id ?? 0) >>> 0,
@@ -2584,13 +2585,13 @@ export class RynthWebHost {
     for (const key of book.keys()) if (!seen.has(key)) book.delete(key);
     return rows;
   }
-  /** Vitae multiplier: the statValue of the spell-666 row; null when there is
-   *  no vitae row (or enchantments are unreadable). */
-  TryGetVitae() {
+  /** A caller can distinguish a readable list with no penalty from an
+   *  unavailable list. Keep the legacy null default for other clients. */
+  TryGetVitae(clear = null) {
     const rows = this.TryGetSelfEnchantments();
     if (!rows) return null;
     const v = rows.find((r) => r.spellId === SPELL_ID_VITAE);
-    return v ? v.statValue : null;
+    return v ? v.statValue : clear;
   }
 
   /** Only send known facts. An unreadable enchantment list and an empty one

@@ -38,7 +38,8 @@ function paidArea(m,pose,now,siteLevel,passed,since) {
     // A visit on an earlier productive loop does not show that the
     // neighbourhood has already been searched on this empty walk.
     if (!(cell>=1 && cell<=64 && p.kills>0 && p.xp>0 && age>=0 && age<3600000 &&
-        level>0 && level<=1.2*m.level) || m.danger[key]>now || passed(p) ||
+        level>0 && level<=1.2*m.level) || weakReward(m,now,level,p.xp/p.kills) ||
+        m.danger[key]>now || passed(p) ||
         m.visits[key]>Math.max(since+1,p.at+60000) || death && distance(death,p)<240) continue;
     const [x,y]=position(p);
     if (key!==outdoorTile(x,y)) continue;
@@ -271,6 +272,20 @@ export function smallShare(db,level,now,reward) {
   if (slow(now-start.at,db.paid-start.paid,db.xp-start.linkedXp)) return true;
   const last=pace.recent?.at(-1);
   return !!(last?.to===level && last.from===level-1 && slow(last.ms,last.paid,last.linkedXp));
+}
+
+// An opponent's level alone cannot predict the payout. Require a small
+// share of personally earned combat XP and preserve exceptional returns
+// even in a long level. Only serious, measured vitae lifts this veto.
+export function weakReward(m,now,level,reward) {
+  const db=m.encounters;
+  if (m.vitae>=20 || !(level>0 && level<.7*m.level && Number.isFinite(reward) && reward>0) ||
+      !smallShare(db,m.level,now,reward)) return false;
+  const {start,recent}=db.levelPace;
+  const paid=db.paid-start.paid, xp=db.xp-start.linkedXp;
+  if (paid>=64 && xp>0) return reward*paid<=2*xp;
+  const last=recent?.at(-1);
+  return !!(last?.to===m.level && last.paid>=64 && reward*last.paid<=2*last.linkedXp);
 }
 
 // A well-paid route is worth returning to. When a routine old site
