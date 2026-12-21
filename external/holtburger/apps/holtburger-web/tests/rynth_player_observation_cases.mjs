@@ -1412,3 +1412,164 @@ test("an aged paid subset cannot outlast the fights that contain it",()=>{
   assert.equal(r.ms,r.paidMs);
   assert.equal(r.ms,450500);
 });
+
+function expiringPractice() {
+  const f=workshop();
+  f.spell.seconds=1000;
+  f.c.now=1000000;
+  const {id,category}=f.spell;
+  const skill=f.m.magic.spells[id]={success:5,attempts:5,forms:{0:5},blocked:{},leadMs:60000};
+  const effect=f.m.magic.effects[id+"/self"]={at:58000,until:1058000,seen:true};
+  const row={spellId:id,casterGuid:33,family:category,isBeneficial:true,durationS:1000,remainingS:43};
+  f.effects.push(row);
+  return {f,skill,effect,row};
+}
+
+test("a familiar self effect can be renewed only in its observed window in a quiet moment",()=>{
+  for (const mode of ["due","early","ally","missing owner","uncertain","permanent","short","cooldown","wrong",
+      "family","stronger","unknown time","missing","inexperienced","unreliable","no delay","fresh loss",
+      "too late","malformed"]) {
+    const {f,skill,row,effect}=expiringPractice();
+    if (mode==="early") row.remainingS=90;
+    if (mode==="too late") {effect.until=1018000;row.remainingS=3;}
+    if (mode==="malformed") f.effects.push(null);
+    if (mode==="ally") row.casterGuid=70;
+    if (mode==="missing owner") row.casterGuid=0;
+    if (mode==="uncertain") effect.uncertain=true;
+    if (mode==="permanent") row.permanent=true;
+    if (mode==="short") row.durationS=240;
+    if (mode==="cooldown") row.isCooldown=true;
+    if (mode==="wrong") row.isBeneficial=false;
+    if (mode==="family") row.spellId++;
+    if (mode==="stronger") f.effects.push({...row,spellId:12,remainingS:140});
+    if (mode==="unknown time") row.remainingS=NaN;
+    if (mode==="missing") f.h.TryGetSelfEnchantments=()=>null;
+    if (mode==="inexperienced") skill.success=skill.attempts=skill.forms[0]=2;
+    if (mode==="unreliable") skill.attempts=7;
+    if (mode==="no delay") delete skill.leadMs;
+    if (mode==="fresh loss") f.effects.length=0;
+    assert.equal(f.begin(),mode==="due",mode);
+    if (mode==="due") {
+      assert.equal(f.m.practice.renew,43);
+      f.advance(false);
+      f.restore();
+      assert.equal(f.actions.some(a=>a[0]==="cast"),false);
+    }
+  }
+});
+
+test("early renewal requires a new effect or a direct receipt and cannot claim the old timer",()=>{
+  for (const mode of ["renew","stale","other","no debit","changed","occupied","interrupted","expired","message"]) {
+    const {f,row,skill}=expiringPractice();
+    f.stage();
+    if (mode==="changed") row.remainingS=980;
+    if (mode==="occupied") f.effects.push({...row,spellId:2});
+    if (mode==="expired") f.effects.length=0;
+    f.advance(mode!=="interrupted");
+    if (["changed","occupied","interrupted","expired"].includes(mode)) {
+      assert.equal(f.m.pending?.kind,undefined,mode);
+      f.restore();
+      assert.equal(f.actions.some(a=>a[0]==="cast"),false,mode);
+      continue;
+    }
+    const p=f.m.pending;
+    assert.equal(p.renew,43,mode);
+    f.practice.event({kind:K.USE_DONE});
+    if (mode!=="no debit") f.practice.event({kind:K.VITAL_MANA,u32:16,f32:20});
+    assert.equal(f.practice.receipt(p),false,mode);
+    if (mode==="other") row.casterGuid=55;
+    if (mode==="message") f.practice.event({kind:K.CHAT_RECEIVED,u32b:0,text:"You cast Synthetic ability on yourself."});
+    if (!["message","stale"].includes(mode)) row.remainingS=998;
+    f.c.now+=1800;
+    const valid=mode==="renew" || mode==="message";
+    assert.equal(f.practice.receipt(p),valid,mode);
+    f.settle(valid);
+    f.restore();
+    assert.equal(skill.success,valid?6:5,mode);
+    assert.equal(f.m.magic.effects[f.spell.id+"/self"].uncertain,undefined);
+    assert.equal(f.m.magic.effects[f.spell.id+"/self"].until>1500000,valid,mode);
+    assert.equal(f.begin(),false);
+  }
+});
+
+
+test("only a measured delay following a confirmed self effect teaches a bounded renewal lead",()=>{
+  for (const mode of ["first","late","long","uncertain","rejected","equipment"]) {
+    const f=workshop(), {spell,m}=f;
+    f.c.now=800000;
+    const k=spell.id+(mode==="equipment"?"/50":"/self");
+    if (mode==="equipment") Object.assign(spell,{self:false,targets:2});
+    if (mode!=="first") m.magic.effects[k]={at:550000,until:mode==="long"?600000:799000,
+      uncertain:mode==="uncertain"};
+    f.stage(); f.advance();
+    f.effects.push({spellId:spell.id,casterGuid:33});
+    f.practice.event({kind:K.USE_DONE});
+    if (mode==="rejected") f.practice.event({kind:K.USE_FAILED,u32:0x402});
+    assert.equal(f.practice.receipt(m.pending),mode!=="rejected");
+    f.settle(mode!=="rejected");
+    const r=m.magic.spells[spell.id];
+    assert.equal(r.leadMs,mode==="late"?18000:mode==="long"?24000:undefined,mode);
+    f.restore();
+  }
+});
+
+test("an early disappearance requires two usable self readings and a new check at release",()=>{
+  for (const mode of ["confirmed","returned","expired evidence","restart","unavailable","not seen","uncertain","ally","family"]) {
+    const {f,effect,row}=expiringPractice();
+    effect.until=1800000;
+    f.effects.length=0;
+    if (mode==="not seen") delete effect.seen;
+    if (mode==="uncertain") effect.uncertain=true;
+    assert.equal(f.begin(),false,mode);
+    if (mode==="restart") f.restart();
+    if (mode==="expired evidence") f.c.now+=30000;
+    if (mode==="unavailable") {
+      f.h.TryGetSelfEnchantments=()=>null;
+      assert.equal(f.begin(),false);
+      f.h.TryGetSelfEnchantments=()=>f.effects;
+    }
+    if (mode==="returned") f.effects.push(row);
+    if (!["confirmed","ally","family"].includes(mode)) {
+      assert.equal(f.begin(),false,mode);
+      continue;
+    }
+    f.stage();
+    assert.equal(f.m.practice.lost,true);
+    if (mode==="ally") f.effects.push({...row,casterGuid:44});
+    if (mode==="family") f.effects.push({...row,spellId:412});
+    f.advance();
+    assert.equal(f.m.pending?.kind,mode==="confirmed"?"cast":undefined,mode);
+    if (mode==="confirmed") {
+      f.effects.push(row);
+      f.practice.event({kind:K.USE_DONE});
+      assert.ok(f.practice.receipt(f.m.pending));
+      f.settle();
+    }
+    f.restore();
+    assert.equal(f.m.magic.spells[f.spell.id].leadMs,60000);
+  }
+});
+
+test("a cast message followed by an old countdown cannot manufacture an early loss",()=>{
+  for (const updated of [false,true]) {
+    const {f,row,effect,skill}=expiringPractice();
+    skill.leadMs=150000;
+    row.durationS=f.spell.seconds=1800;
+    row.remainingS=130;
+    effect.until=1145000;
+    f.stage();
+    f.advance();
+    f.practice.event({kind:K.USE_DONE});
+    f.practice.event({kind:K.CHAT_RECEIVED,u32b:0,text:"You cast Synthetic ability on yourself."});
+    assert.ok(f.practice.receipt(f.m.pending));
+    f.settle();
+    f.restore();
+    f.c.now=skill.next;
+    row.remainingS=updated?1725:54;
+    assert.equal(f.begin(),false);
+    f.effects.length=0;
+    f.c.now+=60000;
+    assert.equal(f.begin(),false);
+    assert.equal(f.begin(),updated);
+  }
+});

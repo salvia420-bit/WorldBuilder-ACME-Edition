@@ -543,8 +543,8 @@ export function drivePlayer(c) {
       const row=inspectCarried(i);
       if (row) {
         known.set(i.guid,row);
-        if (row.role==="kit") {
-          kitUses+=row.charges;
+        if (row.targetedKit) {
+          if (row.role==="kit") kitUses+=row.charges;
           // Vendor listings can omit the public flags of a carried tool.
           // Remember an appraisal lead only. Never copy a charge or price.
           if (row.wcid && m.kitTypes.length<16 && !m.kitTypes.includes(row.wcid)) m.kitTypes.push(row.wcid);
@@ -821,6 +821,21 @@ export function drivePlayer(c) {
       !isEnvCellId(row.objCellId) && row.distance<3 &&
       (pinned.followed ? c.now>=pinned.at+2000 && hp()>=.8 && stam()>=.45 : hp()>=.7 && stam()>=.3);
   }
+  function continueDefence(row,crowd) {
+    if (crowd<=2 || crowd>5 || row.distance>=5 || !combat.underAttack() || escape || rest || m.pending ||
+        hp()<.9 || stam()<.6 || m.lossAt!=null || combat.locked!==row.guid ||
+        fight?.guid!==row.guid || fight.wcid!==row.wcid || fight.probe || fight.challenge) return false;
+    const neighbours=[];
+    for (const p of live) {
+      if (p.kind!=="creature" || p.distance>=18 && distance(p,row)>=20) continue;
+      const level=levelOf(p);
+      if (!p.wcid || p.avoid || m.types[p.wcid]?.variable ||
+          !(level>0 && level<=m.level) || model.beyondRecovery(level)) return false;
+      if (p.guid!==row.guid) neighbours.push(p);
+      if (neighbours.length>4) return false;
+    }
+    return neighbours.length>=2 && study.steadyDefence(row,fight.start,neighbours);
+  }
   function allowed(row,checkRoutine=true) {
     if (practice.busy()) return false;
     const probing=fight?.guid===row.guid && fight.probe;
@@ -838,19 +853,30 @@ export function drivePlayer(c) {
     if (!combat.locked && busyLoot()) return false;
     if (portalInLine(row)) return false;
     if (combat.locked!==row.guid && throughGroup(row)) return false;
+    // A follower can be just outside the current crowd count when we
+    // stop. Use the same separation as a measured trial for an optional
+    // first attack without a level. Preserve a lock and close defence.
+    if (!combat.locked && !levelOf(row) && !(defended && row.distance<5) && company(row))
+      return false;
     if (passBy(row) || checkRoutine && passRoutine(row,defended)) return false;
     const asked=requested.get(idKey(row));
     const crowd=live.filter(p=>p.kind==="creature" && p.distance<13).length;
     // While resting, admit only the measured attacker already in reach.
     // The ordinary rest still applies when the encounter ends.
     const counter=rest && defended && counterRange(row,crowd) && row.level>0 && row.level<=1.2*c.stats?.level;
-    return engage({...row,level:levelOf(row)},{hp:hp(),stamina:stam(),level:c.stats?.level,
+    const continuing=!defended && combat.locked===row.guid && continueDefence(row,crowd);
+    const permit=engage({...row,level:levelOf(row)},{hp:hp(),stamina:stam(),level:c.stats?.level,
       ready:ready() && !m.pending && (!rest || counter), escaping:!!escape, probing,
       defended,challenge:sameChallenge(c.goal,row) && (combat.locked===row.guid ||
         hp()>=.96 && stam()>=.8 && clearTrial(row)) ? c.goal.challenge.level : undefined,
       retreat:safe && distance(h.snap.pose,safe)>5 && distance(h.snap.pose,safe)<65,
       waiting:!probing && (blocked("probe") || asked==null || c.now-asked<3000),
-      crowd});
+      crowd,continuing});
+    if (permit && continuing && !fight.focus) {
+      fight.focus=true;
+      emit("defence-focus",{ms:c.now-fight.start,crowd});
+    }
+    return permit;
   }
   combat.allowTarget=(guid,d)=>{
     const row=seen.get(guid);
@@ -1394,19 +1420,19 @@ export function drivePlayer(c) {
     const vital=hp()<.8?1:stam()<.45?3:null;
     if (!vital) return false;
     function use(row,retry=false) {
-      const kit=row.role==="kit", key="heal:"+row.guid;
+      const kit=row.targetedKit, key="heal:"+row.guid;
       const again=retry && {retry:true,retryUntil:careRetry.until};
       if (retry) m.cooldown.flightRetry=careRetry.until;
       if (vital===1) careRetry=undefined;
       issue({kind:"heal",key,item:row.guid,kit,vital,before:c.stats.vitals[vital].current,
-        ...(escape && {retreat:true,...(kit && {toolWcid:row.wcid})}),...again,
+        ...(escape && {retreat:true}),...(kit && {toolWcid:row.wcid}),...again,
         count:kit?row.charges:row.stackSize},()=>kit?h.UseItemOnTarget(row.guid,h.GetPlayerId()):h.UseObject(row.guid));
       return true;
     }
     for (const row of known.values()) {
-      const kit=row.role==="kit", key="heal:"+row.guid;
-      if (row.equipMask || blocked(key) || (vital===1?row.role!=="health" && !kit:row.role!=="stamina")) continue;
-      if (kit && stam()<.1) continue;
+      if (row.equipMask || blocked("heal:"+row.guid) ||
+          (vital===1 ? row.role!=="health" && row.role!=="kit" : row.role!=="stamina")) continue;
+      if (row.targetedKit && stam()<.1) continue;
       return use(row);
     }
     if (careRetry && escape && vital===1 && hp()<.52 && stam()>=.1 && combat.underAttack() &&
@@ -1534,7 +1560,7 @@ export function drivePlayer(c) {
       !combat.locked && hp()>=.92 && stam()>=.75 && c.pack().kitUses>=6 &&
       nearby.every(p=>!p.avoid && p.distance>=24 && levelOf(p)>0 && levelOf(p)<.7*m.level);
     const options=[];
-    let passedChases=0;
+    let passedChases=0, passedSmall=false;
     const passedSites=[];
     const add=(g,priority)=>{
       const d=distance(pose,g);
@@ -1639,6 +1665,7 @@ export function drivePlayer(c) {
           if (allowed(p,false) || (enter?inspectEntrance(p):approach) && !throughGroup(p) && !passBy(p)) {
             if (passRoutine(p,combat.underAttack() && combat.recentAttacker(h.TryGetObjectName(p.guid)))) {
               passedChases++;
+              if (p.distance<=48 && levelOf(p)>0 && levelOf(p)<.7*m.level) passedSmall=true;
               continue;
             }
             const objective=social.wantsHunt(p.guid);
@@ -1766,9 +1793,18 @@ export function drivePlayer(c) {
         !live.some(p=>p.distance<48 && ["shop","portal","creature"].includes(p.kind));
       const pressure=local && fieldPressure(m,pose,c.now,hazards,
         !c.lastPenalty && (limited || provisioned && stam()>=.75),model.siteLevel,limited);
-      const canSearch=local && !itinerary && provisioned && !unsafe && stam()>=.75 &&
+      // A small remaining penalty can persist through a long walk past
+      // familiar low returns. Change the bearing of an ordinary step
+      // only. Leave the limits on destinations, trials and pulls intact.
+      const recoveryHeading=unsafe==="vitae" && m.vitae>0 && m.vitae<=5 && m.vitae===c.lastPenalty &&
+        passedSmall && (!ground || outgrown) && c.now-m.metrics.lastXpMs>=90000 &&
+        hp()>=.95 && stam()>=.8 && !nearby.length &&
+        !live.some(p=>p.kind==="creature" && p.distance<=48 &&
+          (p.distance<=12 || !(levelOf(p)>0 && levelOf(p)<.7*m.level)));
+      const canTurn=local && !itinerary && provisioned && (!unsafe || recoveryHeading) && stam()>=.75 &&
         m.lossAt==null && !(m.danger[tile(pose)]>c.now) &&
         !m.recentDeaths?.some(t=>c.now-t<600000) && !social.seeking() && !social.lootTask() && !interested();
+      const canSearch=canTurn && !unsafe;
       const searching=canSearch && c.now-quietSince>=15000;
       const empty=searching && c.now-quietSince>=60000 && c.now-m.metrics.lastXpMs>=60000 &&
         emptyTrail(track,c.now,Math.max(quietSince,m.metrics.lastXpMs));
@@ -1780,7 +1816,7 @@ export function drivePlayer(c) {
       const cleared=outgrown || recheckedGround;
       // Reaching another familiar spawn should not reverse a safe free
       // walk. Only adjust already eligible short legs, never a return.
-      const heading=canSearch && !toward && !returns.length &&
+      const heading=canTurn && !toward && !returns.length &&
         (outgrown || passedSites.length || passedChases) ? openHeading(m.discovery.blocks,pose,m.bearing) : undefined;
       let passed=0;
       // Count independently verified fruitless walks even when their
@@ -1839,7 +1875,7 @@ export function drivePlayer(c) {
         const forward=escape?Math.min(25,distance(escape.from,p)-distance(escape.from,pose)):0;
         const repeat=Math.max(recent?priorities.repeatPenalty:0,.7*overlap);
         add({...point(p,"scout"),bearing:a,...(trip && {outing:trip.back?"back":"out"}),
-          ...(Number.isFinite(heading) && {freshHeading:true})},
+          ...(Number.isFinite(heading) && {freshHeading:true,...(recoveryHeading && {recoveryHeading:true})})},
           escape?closest+forward:priorities.frontier+random(m)*5+
           (trip?.back?0:bias)+search+shelter/3-repeat*(trip?.back ? .25 : 1));
       }

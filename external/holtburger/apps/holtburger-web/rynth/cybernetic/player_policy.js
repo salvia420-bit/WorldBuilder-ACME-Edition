@@ -14,11 +14,11 @@ export function hostile(flags, type) {
 
 // Risky probes are short, close, solitary, and require a way back.
 // A disappearing level never licenses an otherwise unsafe pull.
-export function engage(p, {hp, stamina, level, crowd, retreat, escaping, ready, defended, probing, waiting, challenge}) {
+export function engage(p, {hp, stamina, level, crowd, retreat, escaping, ready, defended, probing, waiting, challenge, continuing}) {
   if (!ready || escaping || !p || p.kind !== "creature" || !(p.distance >= 0) ||
       !hostile(p.flags,p.type) || hp < .5 || stamina < .18) return false;
   if (defended && p.distance < 5) return true;
-  if (p.avoid || hp < .72 || stamina < .4 || crowd > 2 || !(level > 0)) return false;
+  if (p.avoid || hp < .72 || stamina < .4 || crowd > 2 && !continuing || !(level > 0)) return false;
   if (p.level > 0) return (p.level <= Math.max(level + 1, level * 1.2) ||
     p.level===challenge && p.level<=2.5*level) && p.distance <= 24;
   return !!(retreat && !waiting && crowd === 1 && hp >= (probing ? .8 : .92) &&
@@ -105,10 +105,20 @@ function inspectSnapshot(h,item,a) {
   const lesson=item.itemType===0x2000 && (props.dids?.Spell ?? props.dids?.[28] ??
     h.TryGetObjectDataIdProperty?.(guid,28));
   const conversion=props.floats?.ManaConversionMod ?? props.floats?.[144];
-  const role = protectedItem ? undefined :
-    (flags & 0x8000 || item.itemType === 32) && boost > 0 && [2,4].includes(booster) ?
-    (booster === 2 ? "health" : "stamina") : kit > 0 && charges > 0 ? "kit" : undefined;
-  return { ...item, flags, protectedItem, role, boost, charges,
+  // A healer's boost is a skill modifier. Use the disclosed vital and
+  // the remaining charges, even if the object also carries a food flag.
+  // Keep the ordinary healer default on clients that omit the vital.
+  let role;
+  if (!protectedItem && kit>0) {
+    if (Number.isFinite(kit) && Number.isSafeInteger(charges) && charges>0) {
+      if (booster==null || booster===0 || booster===1 || booster===2) role="kit";
+      else if (booster===3 || booster===4) role="stamina";
+    }
+  } else if (!protectedItem && (flags & 0x8000 || item.itemType===32) && boost>0) {
+    if (booster===2) role="health";
+    else if (booster===4) role="stamina";
+  }
+  return { ...item, flags, protectedItem, role, boost, charges, targetedKit:!!role && kit>0,
     validLocations:item.validLocations || prop(9,"ValidLocations"),
     requirements:wieldRequirements(prop), armor:prop(28,"ArmorLevel"),
     ...(Number.isFinite(conversion) && {conversion}),
@@ -158,7 +168,7 @@ export const supplyFlags=0x18000;
 function needSupply(known,role) {
   let supply=0;
   for (const stock of known.values()) if (stock.role===role)
-    supply+=role==="kit" ? stock.charges : stock.stackSize || 1;
+    supply+=role==="kit" || stock.targetedKit ? stock.charges : stock.stackSize || 1;
   return supply<(role==="kit"?12:4);
 }
 export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes) {
@@ -213,7 +223,7 @@ export function trade(vendor, profile, items, known, loot, money, offers, free) 
   for (const i of vendor.items) {
     const row = offers.get(i.itemGuid);
     if (!row?.role || row.protectedItem || row.wcid!==i.wcid || !i.wcid || i.wcid===currency || !i.itemGuid ||
-        !needSupply(known,row.role) || (row.role==="kit" && !(row.charges>0)) ||
+        !needSupply(known,row.role) || ((row.role==="kit" || row.targetedKit) && !(row.charges>0)) ||
         !(vendor.sellMultiplier>0 && i.value>0 && free>4) || i.stackSize!==1) continue;
     const cost = vendorPurchasePrice(i,vendor,1);
     const count = items.filter(x=>x.wcid===i.wcid).reduce((n,x)=>n+x.stackSize,0);
@@ -258,7 +268,7 @@ export function stackPlan(items,known,free,wanted,blocked) {
     if (!partialStack(i)) continue;
     const a=known.get(i.guid);
     if (!a || a.wcid!==i.wcid || a.guid!==i.guid || a.flags==null || a.protectedItem ||
-        a.role==="kit" || a.lesson || wanted(i.wcid) || blocked("merge:"+i.wcid)) continue;
+        a.role==="kit" || a.targetedKit || a.lesson || wanted(i.wcid) || blocked("merge:"+i.wcid)) continue;
     const group=[i.wcid,i.itemType,i.maxStackSize,a.flags,a.role,a.boost].join("/");
     let pair=smallest.get(group);
     if (!pair) smallest.set(group,pair={});
@@ -293,7 +303,16 @@ export function receipt(order, items, known, stats, money) {
     case "equip": return items.some(i=>i.guid===order.guid && (!order.wcid || i.wcid===order.wcid) &&
       (order.change ? i.equipMask===order.mask : (i.equipMask & order.mask)===order.mask));
     case "heal": {
+      if (order.refused || order.interrupted || order.errorCode) return false;
       const item = items.find(i=>i.guid===order.item);
+      if (order.kit && order.toolWcid) {
+        const row=known.get(order.item);
+        const used=!item ? order.count===1 :
+          item.wcid===order.toolWcid && row?.wcid===order.toolWcid &&
+          row.charges===order.count-1 && (row.charges===0 ||
+            row.targetedKit && row.role===(order.vital===3?"stamina":"kit"));
+        return used && stats.vitals[order.vital]?.current>order.before;
+      }
       const used = !item || (order.kit ? known.get(order.item)?.charges : item.stackSize)<order.count;
       return used && stats.vitals[order.vital]?.current>order.before;
     }

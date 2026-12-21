@@ -150,21 +150,54 @@ export function castingTool(items,known,stats,history) {
   return chooseTool(items,known,stats,history)?.item;
 }
 
-function active(h,s,t,db,now,cache) {
-  if (db.effects[key(s,t)]?.until>now) return true;
-  if (appraisedEffect(h,t,s.id)) return true;
+// A duration estimate protects equipment whose effects may be absent from
+// the registry. For self, two complete readings can also reveal a lost
+// enchantment. Never infer a missing effect from an unavailable registry.
+function windowFor(h,s,t,db,now,cache,missing) {
+  const effect=db.effects[key(s,t)], live=effect?.until>now;
+  if (live && (!t.self || effect.uncertain || !(now>=effect.at))) return;
+  if (appraisedEffect(h,t,s.id)) return;
   if (!cache.has(t.guid)) cache.set(t.guid,rowsOf(h,t));
   const rows=cache.get(t.guid);
-  // For self, a working registry is required. An unavailable equipment
-  // registry still permits a new trial with an explicit cast receipt.
-  if (!Array.isArray(rows)) return !!t.self;
-  return rows.some(row=>!row.isCooldown && sameEffect(row,s));
+  if (!Array.isArray(rows) || t.self && rows.some(row=>!Number.isInteger(row?.spellId) || row.spellId<=0)) {
+    if (t.self) missing?.delete(s.id);
+    return t.self?undefined:{};
+  }
+  if (!t.self) return rows.some(row=>!row.isCooldown && sameEffect(row,s))?undefined:{};
+  const matches=rows.filter(row=>!row.isCooldown && sameEffect(row,s));
+  if (!matches.length && live) {
+    if (!effect.seen || !missing) return;
+    const old=missing.get(s.id);
+    if (!old || old.effect!==effect || now<old.at || now-old.at>30000) {
+      if (missing.size>=128) missing.delete(missing.keys().next().value);
+      missing.set(s.id,{effect,at:now});
+      return;
+    }
+    if (now-old.at<10000) return;
+    return {lost:true};
+  }
+  missing?.delete(s.id);
+  if (!matches.length) return {};
+  const row=matches[0], r=db.spells[s.id];
+  if (matches.length!==1 || row.spellId!==s.id || row.casterGuid!==t.guid ||
+      !row.isBeneficial || row.permanent || !Number.isFinite(row.durationS) || !(row.durationS>0)) return;
+  // A direct cast message can arrive while the host still displays
+  // the previous countdown. Its expiry cannot prove a second loss.
+  if (live && Number.isFinite(row.remainingS) && row.remainingS>0 &&
+      Math.abs(row.remainingS*1000-(effect.until-now))<=5000) effect.seen=true;
+  // Use the delay this player experienced on an earlier renewal. Trust
+  // the visible timer only for a single personal, reliable self spell.
+  if (!live || !r || !(r.forms?.[0]>=3 && r.success>=.9*r.attempts && r.leadMs>0) || r.failStreak) return;
+  const lead=Math.min(r.leadMs/1000,s.seconds/10,row.durationS/10,180);
+  if (Number.isFinite(row.remainingS) && row.remainingS>0 && row.remainingS<=lead &&
+      effect.until-now<=lead*1000+5000)
+    return {renew:row.remainingS};
 }
 
 // Curiosity about personally known beneficial, finite effects only.
 // Never infer usefulness from a spell ID, title, target name or school.
 // Keep coverage, cost and sampling frequency comparable across builds.
-export function practiceChoice(book,h,items,known,stats,db,now) {
+export function practiceChoice(book,h,items,known,stats,db,now,missing) {
   const mana=stats?.vitals?.[5], me=h.GetPlayerId?.();
   if (!me || !(mana?.current>0 && mana.current>=.8*mana.max)) return;
   let best,high=-Infinity;
@@ -179,7 +212,10 @@ export function practiceChoice(book,h,items,known,stats,db,now) {
     const targets=s.self?[{self:true,guid:me}]:equipped.filter(i=>i.itemType&s.targets).map(pin);
     for (const t of targets) {
       const form=t.type || 0;
-      if (r?.blocked?.[form]>now || active(h,s,t,db,now,cache)) continue;
+      if (r?.blocked?.[form]>now) continue;
+      const window=windowFor(h,s,t,db,now,cache,missing);
+      // Do not start a tool change if the timer will run out mid-swap.
+      if (!window || window.renew && window.renew<10) continue;
       const n=r?.attempts || 0;
       const reliable=((r?.success || 0)+1)/(n-(r?.uncertain || 0)+2);
       const familiar=r?.forms?.[form] || 0;
@@ -188,7 +224,7 @@ export function practiceChoice(book,h,items,known,stats,db,now) {
       const stable=!(t.mask&(HELD|PRIMARY|SECONDARY));
       const utility=2*reliable+2/(1+n)+(s.self?1:0)+Math.min(1,familiar*.5)+
         Math.min(1,s.seconds/1800)-s.listed/Math.max(1,mana.max)-(stable?0:.75);
-      if (utility>high) {high=utility; best={spell:s,target:t};}
+      if (utility>high) {high=utility; best={spell:s,target:t,...window};}
     }
   }
   return best;
@@ -277,6 +313,7 @@ export function magicPractice(c,book,issue,request) {
   // When walking keeps reserves just short, allow a quiet recovery. This
   // owns no gear or combat slot. Discard the candidate and look again
   // from scratch once rested, or let an interruption cancel the pause.
+  const missing=new Map();
   let recovery, restAfter=0;
   function plan(items,known,rested=true,recalling=false) {
     if (recovery && !recalling) {
@@ -292,8 +329,10 @@ export function magicPractice(c,book,issue,request) {
         !h.CastSpellAt || !h.tryClaimCast || !h.ChangeCombatMode || !h.WieldItem || !h.UnwieldItem ||
         h.has?.("CastSpell")===false) return false;
     inspectAfter=c.now+10000;
-    const choice=recalling ? travel.recall() : travel.link() || practiceChoice(book,h,items,known,c.stats,db,c.now);
+    const choice=recalling ? travel.recall() : travel.link() ||
+      practiceChoice(book,h,items,known,c.stats,db,c.now,missing);
     if (!choice) return !recalling && block("no-ready-effect");
+    if (choice.renew && !rested) return false;
     const selected=chooseTool(items,known,c.stats,db.tools,choice.travel?null:choice.spell,
       m.training?.practice?.since ?? 0,c.now);
     const tool=selected?.item;
@@ -321,10 +360,11 @@ export function magicPractice(c,book,issue,request) {
       return true;
     }
     const {spell:s,target}=choice;
-    m.practice={at:c.now,id:s.id,target,original,companion,tool:pin(tool),slots,stage:"prepare",
+    const timing=choice.renew?{renew:choice.renew}:choice.lost?{lost:true}:{};
+    m.practice={at:c.now,id:s.id,target,original,companion,tool:pin(tool),slots,stage:"prepare",...timing,
       ...(choice.travel && {travel:choice.travel})};
     modeCount=0; modeAt=-Infinity; desired=undefined; lastBlock=undefined;
-    emit("practice-start",{spell:s.id,listed:s.listed,self:!!target.self,form:target.type,mask:target.mask,
+    emit("practice-start",{spell:s.id,listed:s.listed,self:!!target.self,form:target.type,mask:target.mask,...timing,
       equipped:!!tool.equipMask,slots,modifier:known.get(tool.guid)?.conversion,
       ...(selected.comparison && {comparison:selected.comparison}),
       ...(choice.travel && {travel:choice.travel})});
@@ -402,8 +442,12 @@ export function magicPractice(c,book,issue,request) {
     }
     if (!changeMode(MAGIC,t)) return;
     const mana=c.stats?.vitals?.[5]?.current, target=t.target;
-    if (!(mana>=s.listed) || !h.TryGetKnownSpells?.()?.includes(s.id) ||
-        !t.travel && active(h,s,target,db,c.now,new Map())) return abort("no-longer-needed");
+    if (!(mana>=s.listed) || !h.TryGetKnownSpells?.()?.includes(s.id)) return abort("no-longer-needed");
+    if (!t.travel) {
+      const current=windowFor(h,s,target,db,c.now,new Map(),missing);
+      if (!current || !!current.renew!==!!t.renew || current.renew>t.renew ||
+          !!current.lost!==!!t.lost) return abort("no-longer-needed");
+    }
     const piece=!target.self && find(items,target);
     const stowed=piece && !piece.equipMask &&
       (piece.guid===old?.guid || piece.guid===find(items,t.companion)?.guid);
@@ -415,7 +459,7 @@ export function magicPractice(c,book,issue,request) {
     issue({kind:"cast",key:"practice:cast",magic:true,id:s.id,target:target.guid,self:!!target.self,
       tool:t.tool.wcid,modifier:known.get(t.tool.guid)?.conversion,
       form:target.type || 0,before:mana,listed:s.listed,seconds:s.seconds,
-      school:s.school,power:s.power,...(t.travel && {travel:t.travel})},
+      school:s.school,power:s.power,...(t.travel && {travel:t.travel}),...(t.renew && {renew:t.renew})},
       ()=>h.CastSpellAt(target.guid,s.id));
     if (!m.pending) h.releaseCast?.(OWNER);
   }
@@ -458,8 +502,10 @@ export function magicPractice(c,book,issue,request) {
     const target=m.practice.target;
     if (!target.self && items && !find(items,target)) return false;
     const rows=rowsOf(h,target);
-    const present=rows?.some(row=>row.spellId===p.id && !row.isCooldown &&
-      (!row.casterGuid || row.casterGuid===h.GetPlayerId()));
+    const present=Array.isArray(rows) && rows.some(row=>row?.spellId===p.id && !row.isCooldown &&
+      (p.renew ? row.casterGuid===h.GetPlayerId() && p.debit>0 && row.isBeneficial &&
+        !row.permanent && Number.isFinite(row.remainingS) && row.remainingS>p.renew+5 :
+        !row.casterGuid || row.casterGuid===h.GetPlayerId()));
     if (present) p.effect=true;
     if (p.effect || p.message || p.appraised) return !!(p.ack || c.now-p.sent>=1500);
     // An item effect can be absent from the character's registry. Request
@@ -507,7 +553,15 @@ export function magicPractice(c,book,issue,request) {
         r.paidMana=(r.paidMana || 0)+p.debit;
         r.paidSamples=(r.paidSamples || 0)+1;
       }
-      if (!p.travel) db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000};
+      if (!p.travel) {
+        const k=key(p,t.target), previous=db.effects[k];
+        if (p.self && previous && !previous.uncertain && c.now>=previous.until) {
+          const late=Math.min(180000,p.seconds*100,c.now-previous.until);
+          r.leadMs=Math.round(r.leadMs>0 ? .75*r.leadMs+.25*late : late);
+        }
+        db.effects[k]={at:c.now,until:c.now+p.seconds*1000,...(p.self && p.effect && {seen:true})};
+        if (p.self) missing.delete(p.id);
+      }
     } else {
       const uncertain=!p.refused && (p.ack || p.debit>0);
       if (uncertain) implement.uncertain=(implement.uncertain || 0)+1;
@@ -532,7 +586,7 @@ export function magicPractice(c,book,issue,request) {
         r.blocked[p.form]=c.now+300000;
       if (uncertain) {
         r.uncertain=(r.uncertain || 0)+1;
-        if (!p.travel) db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000,uncertain:true};
+        if (!p.travel && !p.renew) db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000,uncertain:true};
       }
     }
     cap(db.spells,96); cap(db.tools,16); cap(db.effects,128);

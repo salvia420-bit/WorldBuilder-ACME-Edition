@@ -10241,3 +10241,227 @@ test("a dormant request leaves direction and challenge checks available until th
     }
   }
 });
+
+test("a voluntary test of an unidentified contact needs separation on both sides",()=>{
+  for (const mode of ["alone","behind","around target","following","late","gone","identified","defence",
+      "different attacker","distant","bystander"]) {
+    const rows={}, f=scene(rows);
+    const {c,h,combat,ids,tick}=f;
+    h.snap.pose.x=80;
+    tick(1000);
+    h.snap.pose.x=96;
+    rows[1]={name:"1",flags:20,wcid:401,distance:4};
+    tick(1600);
+    assert.ok(ids.includes(1));
+    if (!["alone","late"].includes(mode)) {
+      rows[2]={name:"2",flags:20,player:mode==="bystander",wcid:402,
+        distance:mode==="behind"?-16:mode==="distant"?28:21};
+      if (mode==="following") {
+        rows[3]={name:"3",flags:20,wcid:403,distance:16,level:30};
+        rows[4]={name:"4",flags:20,wcid:404,distance:19};
+      }
+    }
+    tick(4400);
+    if (mode==="late") rows[2]={name:"2",flags:20,wcid:402,distance:16};
+    if (mode==="gone") delete rows[2];
+    if (mode==="identified") rows[1].level=c.stats.level;
+    if (mode==="defence") combat.attacker=1;
+    if (mode==="different attacker") combat.attacker=2;
+    tick(4900);
+    const expected=["alone","distant","bystander","gone","identified","defence"].includes(mode);
+    assert.equal(combat.allowTarget(1,4),expected,mode);
+    assert.equal(f.retreated(),false);
+    c.detach();
+  }
+});
+
+test("close defence can finish a productive exchange when a different attacker takes the next swing",()=>{
+  for (const mode of ["steady","chip","unpaid","unfamiliar","miss","retreat","no attack","ambiguous",
+      "new arrival","expensive","accumulated","health debit","loss","low health","low stamina","stamina debit",
+      "high","blocked","unassessed","beyond reach","old hit","long","changed mode","other","no contact",
+      "interrupted","recheck","cool","changed level","penalty","no defence","recovered","sustained"]) {
+    const foe=(i,d)=>({name:String(i),flags:20,wcid:600+i,level:18,distance:d});
+    const rows={1:foe(1,2),2:foe(2,3),3:foe(3,6)};
+    const f=scene(rows);
+    const {c,combat,tick,h,memory:m,events}=f,study=c.encounters;
+    combat.mode=2;
+    const event=p=>study.event({kind:K.COMBAT_EVENT,text:JSON.stringify(p)});
+    const attack=(id,n)=>event({type:"damageTaken",attackerName:String(id),damage:n});
+    const evade=id=>event({type:"evadedAttacker",attackerName:String(id)});
+    const strike=id=>event({type:"damageDealt",defenderName:String(id),damage:5});
+    for (const guid of [2,3]) {
+      if (guid===3 && mode==="unfamiliar") continue;
+      c.now=guid*2500;
+      const actor={...rows[guid],guid,at:c.now};
+      study.begin();study.see(actor,String(guid));study.track(actor);
+      if (mode==="expensive" && guid===2) attack(guid,17);
+      else if (mode!=="no contact") evade(guid);
+      strike(guid);
+      c.now+=2000;
+      if (mode==="retreat" && guid===3) study.finish("retreats");
+      else {
+        study.kill(guid,1);
+        if (mode!=="unpaid") study.award({wcid:actor.wcid,gain:388});
+      }
+    }
+    if (mode==="ambiguous") rows[3].name="1";
+    if (mode==="blocked") m.cooldown["risk:603"]=30000;
+    if (mode==="high") rows[2].level=37;
+    if (mode==="unassessed") delete rows[3].level;
+    if (mode==="changed level") rows[3].level=16;
+    if (mode==="penalty") h.TryGetVitae=()=>.6;
+    combat.attacker=combat.locked=1;
+    tick(10000);
+    assert.equal(combat.allowTarget(1,2),true,mode);
+    if (mode!=="no defence") evade(1);
+    if (mode!=="miss") strike(1);
+    if (mode==="chip" || mode==="recheck") attack(3,2);
+    if (mode==="loss") attack(2,6);
+    if (mode==="accumulated") {attack(2,3);attack(3,3);}
+    if (mode==="health debit") study.event({kind:K.VITAL_HEALTH,f32:100,u32:94,u32b:100});
+    if (mode==="stamina debit") study.event({kind:K.VITAL_STAMINA,f32:100,u32:70,u32b:100});
+    if (mode==="low health") c.stats.vitals[1].current=84;
+    if (mode==="low stamina") c.stats.vitals[3].current=56;
+    if (mode==="beyond reach") rows[1].distance=6;
+    if (mode==="new arrival") rows[4]=foe(4,14);
+    if (mode==="long") {
+      tick(17500);
+      strike(1);
+    }
+    if (mode==="sustained") {
+      tick(13500);
+      strike(1);
+    }
+    if (mode==="recovered") {
+      c.stats.vitals[1].current=94;
+      tick(10500);
+      c.stats.vitals[1].current=100;
+    }
+    if (mode==="changed mode") combat.mode=4;
+    if (mode==="other") combat.locked=2;
+    if (mode==="cool") m.cooldown["risk:601"]=33000;
+    if (mode==="interrupted") m.pending={kind:"heal",sent:10900,item:11,vital:1,before:100,count:1};
+    combat.attacker=mode==="no attack"?undefined:2;
+    tick(mode==="long"?18000:["old hit","sustained"].includes(mode)?14000:11000);
+    const keep=["steady","chip","unpaid","recheck","sustained"].includes(mode);
+    assert.equal(combat.allowTarget(1,rows[1].distance),keep,mode);
+    assert.equal(combat.allowTarget(1,rows[1].distance),keep,mode);
+    assert.equal(events.filter(e=>e.type==="defence-focus").length,keep?1:0,mode);
+    if (mode==="recheck") {
+      attack(3,5);
+      tick(11500);
+      assert.equal(combat.allowTarget(1,2),false);
+    }
+    c.detach();
+  }
+});
+
+test("mild recovery lets a dry walk favor new ground after a priced refusal without expanding combat",()=>{
+  for (const mode of ["dry","one","more","serious","current danger","loss","fresh","short","unknown",
+      "near","hazard","unreadable","injured","tired","supplies","alone","busy","other","pressure"]) {
+    const rows={1:{name:"1",flags:20,wcid:318,distance:19,level:10}};
+    const f=progressPair(0,rows),{memory:m,c,combat,h,now,step}=f;
+    longLevel(f);
+    let value=mode==="more"?.94:mode==="serious"?.8:mode==="one"?.99:.95;
+    h.TryGetVitae=()=>value;
+    m.metrics.lastXpMs=now-(mode==="short"?12000:150000);
+    m.recentDeaths=[now-(mode==="fresh"?400000:760000)];
+    m.sites={};
+    if (mode==="current danger") m.danger[tile(h.snap.pose)]=now+10000;
+    if (mode==="loss") m.lossAt=now-120000;
+    if (mode==="near") rows[1].distance=9;
+    if (mode==="unknown") rows[2]={name:"2",flags:20,wcid:800,distance:35};
+    if (mode==="other" || mode==="hazard") rows[2]={name:"2",flags:20,wcid:800,distance:36,
+      level:mode==="hazard"?50:27};
+    if (mode==="alone") delete rows[1];
+    if (mode==="injured") c.stats.vitals[1].current=92;
+    if (mode==="tired") c.stats.vitals[3].current=77;
+    if (mode==="supplies") c.pack=()=>({free:16,kitUses:5});
+    if (mode==="pressure") combat.attacker=1;
+    if (mode==="busy") c.interactions.seeking=()=>true;
+    if (mode==="unreadable") {f.tick(now-5000);value=null;}
+    step(now);
+    const permitted=mode==="dry" || mode==="one";
+    assert.equal(!!c.goal?.recoveryHeading,permitted,mode);
+    if (permitted) {
+      assert.ok(c.goal.freshHeading);
+      assert.equal(c.goal.kind,"scout");
+      assert.equal(combat.allowTarget(1,19),false);
+      assert.equal(c.interactions.model.beyondRecovery(26),true);
+      assert.equal(m.discovery.outing,undefined);
+    }
+    c.detach();
+  }
+});
+
+test("an appraised stamina kit refills its own pool and cannot stand in for emergency health",()=>{
+  for (const mode of ["stamina","numeric","health","unknown","undisclosed","mana","depleted","protected",
+      "tired","full","injured","low both","refused","no charge","no rise","ordinary"]) {
+    const tool={guid:93,wcid:44,flags:0x10000,itemType:0x400000,stackSize:1,equipMask:0};
+    const f=scene({},[tool]),{c,h,memory:m,step}=f;
+    let charges=mode==="depleted"?0:16,boost=mode==="health"?2:mode==="mana"?6:
+      mode==="unknown"?88:mode==="undisclosed"?undefined:4;
+    const hp=c.stats.vitals[1],st=c.stats.vitals[3],calls=[];
+    hp.current=["injured","health","low both","mana","unknown","undisclosed"].includes(mode)?69:100;
+    st.current=mode==="tired"?6:mode==="full" || mode==="injured"?100:40;
+    if (mode==="ordinary") {tool.flags=0x8000;tool.itemType=32;tool.stackSize=2;}
+    h.GetPlayerId=()=>91;
+    h.TryGetObjectIntProperty=(g,k)=>k===1?tool.itemType:k===92?charges:undefined;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{
+      ints:mode==="numeric"?{89:3,92:16}:{BoosterEnum:boost,Structure:16,BoostValue:12},
+      floats:mode==="ordinary"?{}:{HealkitMod:1.5},bools:{Retained:mode==="protected"}}});
+    h.UseItemOnTarget=(id,who)=>{calls.push([id,who]);return true;};
+    h.UseObject=id=>{calls.push([id]);return true;};
+    step(1000);
+    const health=["health","undisclosed"].includes(mode);
+    assert.equal(c.pack().kitUses,health?16:0,mode);
+    const expected=health || ["stamina","numeric","refused","no charge","no rise","ordinary"].includes(mode);
+    assert.deepEqual(calls,expected?[mode==="ordinary"?[93]:[93,91]]:[],mode);
+    if (expected) {
+      assert.equal(m.pending.vital,health?1:3,mode);
+      assert.equal(m.pending.kit,mode!=="ordinary",mode);
+      if (mode==="refused") m.pending.refused=true;
+      if (mode!=="no charge") {charges--;tool.stackSize--;}
+      if (health) hp.current=90;
+      else if (mode!=="no rise") st.current=75;
+      step(1500);
+      const ok=!["refused","no charge","no rise"].includes(mode);
+      assert.equal(f.events.some(e=>e.type==="confirmed" && e.kind==="heal"),ok,mode);
+    }
+    c.detach();
+  }
+});
+
+test("a new kit receipt needs one use from the right tool and a gain in the intended vital",()=>{
+  const order={kind:"heal",item:35,toolWcid:52,kit:true,vital:3,before:20,count:5};
+  const tool={guid:35,wcid:52,role:"stamina",targetedKit:true,charges:4};
+  const stats={vitals:{1:{current:100},3:{current:50}}};
+  const check=(p,entry)=>receipt({...order,...p},entry?[entry]:[],new Map([[35,entry]]),stats);
+  assert.equal(check({},tool),true);
+  for (const patch of [{interrupted:true},{refused:true},{errorCode:4},{count:6},{vital:1},{before:51}])
+    assert.equal(check(patch,tool),false);
+  for (const patch of [{wcid:56},{role:"kit"},{targetedKit:false},{charges:2},{charges:5}])
+    assert.equal(check({},{...tool,...patch}),false);
+  assert.equal(check({}),false);
+  assert.equal(check({count:1}),true);
+  assert.equal(check({count:1},{...tool,charges:0,targetedKit:false,role:undefined}),true);
+});
+
+test("stamina charges count toward stamina stock while emergency health kits retain purchase priority",()=>{
+  const stock={guid:301,wcid:201,itemType:128,stackSize:1,targetedKit:true,role:"stamina",charges:8};
+  const v={vendorGuid:691,sellMultiplier:1,alternateCurrencyWcid:0,items:[]},offers=new Map();
+  for (let i=1;i<=2;i++) {
+    const item={itemGuid:100+i,wcid:80+i,itemType:128,stackSize:1,value:2};
+    v.items.push(item);
+    offers.set(item.itemGuid,{...item,role:i===1?"stamina":"kit",targetedKit:true,charges:12});
+  }
+  const buy=(stock=[])=>trade(v,undefined,stock,new Map(stock.map(i=>[i.guid,i])),
+    new Set(),1000,offers,10);
+  assert.equal(buy().item,102);
+  assert.equal(buy([stock]).item,102);
+  v.items.pop();
+  assert.equal(buy([stock]),undefined);
+  assert.equal(buy([{...stock,charges:1}]).item,101);
+  offers.get(101).charges=0;
+  assert.equal(buy(),undefined);
+});

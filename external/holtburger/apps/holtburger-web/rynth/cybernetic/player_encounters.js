@@ -363,7 +363,12 @@ export function encounters(c,onAttack) {
     let prior=hp;
     if (a.dir==="in" && a.outcome==="hit") {
       if (a.damage>0) impact=c.now;
-      if (fight) fight.hit=true;
+      if (fight) {
+        fight.hit=true;
+        // Count the whole exchange even when a second attacker cannot
+        // be matched. Do not charge its damage to the selected opponent.
+        fight.incoming=(fight.incoming || 0)+a.damage;
+      }
       if (debit?.at===c.now && debit.damage===a.damage) prior=debit.prior;
       debit=undefined;
     }
@@ -437,7 +442,10 @@ export function encounters(c,onAttack) {
   function track(actor) {
     const health=c.stats?.vitals?.[1];
     hp=health?.current; max=health?.max;
-    if (fight && hp<fight.hp) fight.hit=true;
+    if (fight && hp<fight.hp) {
+      fight.hit=true;
+      fight.drop=Math.max(fight.drop || 0,fight.hp-hp);
+    }
     if (fight && (!actor || actor.guid!==fight.guid || actor.wcid!==fight.wcid)) {
       if (!actor && c.now-fight.last<1800) return;
       if (c.now-fight.at>=2000) finish("lost");
@@ -459,7 +467,10 @@ export function encounters(c,onAttack) {
     fight.last=c.now;
     fight.cell=actor.objCellId;
     if (actor.level) fight.enemy=actor.level;
-    if (mode) fight.mode=db.mode=mode;
+    if (mode) {
+      if (fight.mode && fight.mode!==mode) fight.switched=true;
+      fight.mode=db.mode=mode;
+    }
   }
   function kill(guid,count) {
     lastWin=undefined;
@@ -554,6 +565,36 @@ export function encounters(c,onAttack) {
     return v[index.landed]>0 && v[index.damage]>0 &&
       v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic]>0;
   }
+  // A new swing elsewhere can make a defender lose its target. Allow
+  // continuity only for the first few seconds of an inexpensive exchange.
+  // Health updates and combat messages can describe the same damage.
+  function steadyDefence(actor,start,others) {
+    const f=fight;
+    if (!f?.mode || f.switched || f.guid!==actor.guid || f.wcid!==actor.wcid || f.at!==start ||
+        f.last!==c.now || !(c.now>=start && c.now-start<8000 && f.lastDamage>=start &&
+          c.now>=f.lastDamage && c.now-f.lastDamage<2500 && max===f.max && max>0)) return false;
+    const v=f.v;
+    if (v[index.received]+v[index.dodged]+v[index.blockedMagic]+v[index.missesAgainst]<1 ||
+        v[index.stamina]>200 || v[index.health]>40 ||
+        Math.max(f.incoming || 0,f.drop || 0,f.hp-hp)>.04*max) return false;
+    // Each other close opponent needs actual recent incoming experience
+    // from this fighting style. One dangerous channel overrides the rest.
+    for (const p of others) {
+      const row=db.profiles[keyOf(p.wcid,f.mode)];
+      if (!valid(row,c.now,f.level,p.level ?? p.estimate)) return false;
+      const a=row.v;
+      if (a[index.retreats] || a[index.deaths] || a[index.danger] ||
+          a[index.health]>40*a[index.bouts]) return false;
+      let seen=false;
+      for (const mode in row.sources) {
+        const [hits,evades,resists,misses,,,cost,n]=row.sources[mode];
+        if (hits>n || cost>40*n) return false;
+        if (hits+evades+resists+misses>0) seen=true;
+      }
+      if (!seen) return false;
+    }
+    return true;
+  }
   // Summarize only the interrupted exchange, before finish folds it into
   // the longer history. No labels, actor identifiers or extra event stream.
   function exchange(actor) {
@@ -567,6 +608,6 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,
-    checking,unhurtExchange,hitAfter:at=>impact>at && c.now>=impact && c.now-impact<3000,
+    checking,unhurtExchange,steadyDefence,hitAfter:at=>impact>at && c.now>=impact && c.now-impact<3000,
     searchTiming:visit=>recordSearch(db,visit)};
 }
