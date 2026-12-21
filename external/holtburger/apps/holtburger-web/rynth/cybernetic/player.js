@@ -110,6 +110,10 @@ export function drivePlayer(c) {
     if (needsQuest(r.outcome)) c.portalBook.deny(key,r.outcome,r.at);
   }
   const seen = new Map(), requested = new Map(), picked = new Set(), known = new Map();
+  // At most one request per 600ms, forgotten after 15s or on travel.
+  // The journal gets only interval counts, never the pending IDs.
+  const distant=new Map();
+  let checks=0, answers=0, alternatives=0, alternativeAnswers=0;
   let stackAfter=0, kitUses=0;
   let lootHold, stalledFoe, closestPortal, pinned, delayedSearch;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
@@ -226,6 +230,7 @@ export function drivePlayer(c) {
     practice.abort("death");
     study.finish("deaths");
     study.reset();
+    distant.clear();
     endPreparation("death");
     model.reset();
     if (c.goal) model.outcome(c.goal,"death");
@@ -257,6 +262,7 @@ export function drivePlayer(c) {
     }
     practice.travel.arrived(crossed?c.goal.key:undefined);
     study.reset();
+    distant.clear();
     endPreparation("arrival");
     streak=undefined;
     if (crossed) {
@@ -301,6 +307,36 @@ export function drivePlayer(c) {
     requested.set(key,c.now);
     assess=c.now+600;
     return h.RequestId(guid)!==false;
+  }
+  function assessDistant(pose) {
+    if (c.exiting || c.now<assess) return;
+    let prospect, blockedFirst=false, rank=-1;
+    // A recently checked type can stay closest for a whole walk.
+    // Pick among types whose own retry delay has actually elapsed.
+    for (const p of live) {
+      if (p.distance>80) break;
+      if (p.kind!=="creature" || !(p.estimate>0) || p.avoid) continue;
+      if (p.estimate>m.level*1.2) {
+        if (p.distance<=60 && !isEnvCellId(pose.objCellId) && !isEnvCellId(p.objCellId) &&
+            due(p.guid,idKey(p),15000) && canAssess(range(),p.wcid,p.estimate)) {
+          prospect=p; blockedFirst=false; break;
+        }
+        continue;
+      }
+      if (p.distance<=24 || rank===3) continue;
+      if (!due(p.guid,idKey(p),15000)) {
+        if (!prospect) blockedFirst=true;
+        continue;
+      }
+      // Prefer a clear approach, then a possible peer. Distance breaks
+      // ties because the current survey is already ordered by distance.
+      const score=(throughGroup(p)?0:2)+(p.estimate>=.8*m.level?1:0);
+      if (score>rank) {prospect=p; rank=score;}
+    }
+    if (!prospect || !request(prospect.guid,idKey(prospect),15000)) return;
+    checks++;
+    if (blockedFirst) alternatives++;
+    distant.set(prospect.guid,{wcid:prospect.wcid,until:c.now+15000,alternative:blockedFirst});
   }
   let lastRange, checkedAt;
   function range() {
@@ -366,6 +402,15 @@ export function drivePlayer(c) {
       live.push(row);
     }
     live.sort((a,b)=>a.distance-b.distance);
+    for (const [guid,check] of distant) {
+      const row=seen.get(guid);
+      if (c.now>=check.until || row?.wcid!==check.wcid) distant.delete(guid);
+      else if (row.at===c.now && row.level>0) {
+        distant.delete(guid);
+        answers++;
+        if (check.alternative) alternativeAnswers++;
+      }
+    }
     // An observation that the player left the entrance overrides the
     // short grace period for a delayed touch-triggered arrival.
     const leg=c.goal;
@@ -474,17 +519,7 @@ export function drivePlayer(c) {
     if (priority===1) request(candidate);
     // Another spawn's level can justify an appraisal, never a distant
     // charge. Spend spare assessment capacity on one promising candidate.
-    if (quiet) {
-      // An estimated higher level justifies asking for the individual's
-      // actual sheet. It never admits the opponent to a trial.
-      const harder=live.find(p=>p.kind==="creature" && p.estimate>m.level*1.2 &&
-        p.distance<=60 && !p.avoid && canAssess(range(),p.wcid,p.estimate) &&
-        !isEnvCellId(pose.objCellId) && !isEnvCellId(p.objCellId) &&
-        due(p.guid,idKey(p),15000));
-      const prospect=harder || live.find(p=>p.kind==="creature" && !p.avoid && p.distance>24 &&
-        p.distance<=80 && p.estimate>0 && p.estimate<=m.level*1.2);
-      if (prospect) request(prospect.guid,idKey(prospect),15000);
-    }
+    if (quiet) assessDistant(pose);
     const here=tile(pose);
     if (!m.visits[here]) m.metrics.discoveries++;
     m.visits[here]=c.now+1;
@@ -507,6 +542,7 @@ export function drivePlayer(c) {
       for (const rows of [m.cooldown,m.danger]) for (const key in rows) if (rows[key]<=c.now) delete rows[key];
       const partial=items.filter(partialStack);
       emit("survey",{...survey,appraised:known.size,carried:items.length,
+        ...((checks || answers) && {distant:{checks,answers,alternatives,alternativeAnswers}}),
         ...(live.some(p=>p.kind==="shop" && p.distance<30) && {shopNearby:true}),
         partialStacks:partial.length,extraStacks:partial.length-new Set(partial.map(i=>i.wcid)).size,
         portals:live.filter(p=>p.kind==="portal").length,
@@ -515,6 +551,7 @@ export function drivePlayer(c) {
         estimated:live.filter(p=>p.estimate).length,
         inBand:live.filter(p=>levelOf(p)>0 && levelOf(p)<=1.2*m.level && !p.avoid).length});
       closestPortal=undefined;
+      checks=answers=alternatives=alternativeAnswers=0;
       lastSurvey=c.now;
     }
   }

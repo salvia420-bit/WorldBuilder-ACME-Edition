@@ -7685,3 +7685,55 @@ test("stock from an opened vendor still needs its own appraisal, price and two r
     assert.equal(memory.pending,null);
   }
 });
+
+test("one cooling type cannot mask a different distant appraisal or authorize a chase",()=>{
+  const rows={1:{type:31,distance:29},2:{type:31,distance:36},3:{type:64,distance:59}};
+  const f=assessmentFixture(rows), {c,tick,ids,events}=f;
+  c.memory.types[31]={level:14,at:0};
+  c.memory.types[64]={level:17,at:0};
+  tick(0);
+  tick(599);
+  assert.deepEqual(ids,[1]);
+  tick(600);
+  assert.deepEqual(ids,[1,3]);
+  assert.equal(c.measured(3),undefined);
+  assert.equal(f.combat.allowTarget(3,59),false);
+  rows[3].level=17;
+  tick(1200);
+  tick(14999);
+  assert.equal(c.measured(3),17);
+  assert.deepEqual(ids,[1,3]);
+  delete rows[1];
+  tick(15000);
+  assert.deepEqual(ids,[1,3,2]);
+  tick(30001);
+  const totals=events.filter(e=>e.type==="survey" && e.distant).reduce((sum,e)=>{
+    for (const [key,n] of Object.entries(e.distant)) sum[key]=(sum[key]||0)+n;
+    return sum;
+  },{});
+  assert.deepEqual(totals,{checks:4,answers:1,alternatives:1,alternativeAnswers:1});
+});
+
+test("an appraisal prefers a clear possible peer, respects priority and measures only its own response",()=>{
+  for (const mode of ["clear","crowd","beyond","avoid","changed","travel","late","failure","attacker","unknown"]) {
+    const rows={1:{type:11,distance:31},2:{type:12,distance:mode==="beyond"?81:57}};
+    if (mode==="crowd") {rows[3]={type:22,level:9,distance:62};rows[4]={type:23,level:9,distance:65};}
+    if (mode==="unknown") rows[3]={type:100,distance:58};
+    const {c,combat,tick,events,ids}=assessmentFixture(rows);
+    c.memory.types[11]={level:9,at:0};
+    c.memory.types[12]={level:25,at:0};
+    if (mode==="attacker") combat.attacker=7;
+    if (mode==="avoid") c.memory.cooldown["risk:12"]=9000;
+    if (mode==="failure") c.bot.host.RequestId=g=>{ids.push(g);return false;};
+    tick(0);
+    const near=["crowd","beyond","avoid"].includes(mode);
+    assert.deepEqual(ids,mode==="attacker"?[]:[mode==="unknown"?3:near?1:2],mode);
+    if (mode==="changed") rows[2].type=14;
+    if (mode==="travel") c.arrived(0x45230001);
+    rows[2].level=25;
+    tick(mode==="late"?15000:500);
+    tick(31000);
+    const answers=events.reduce((n,e)=>n+(e.distant?.answers||0),0);
+    assert.equal(answers,mode==="clear"?1:0,mode);
+  }
+});
