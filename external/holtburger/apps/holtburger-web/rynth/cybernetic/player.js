@@ -16,7 +16,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
-import { fieldPressure } from "./player_field.js";
+import { fieldPressure, occupyLandblock, outdoorSpan } from "./player_field.js";
 import { portalVisits } from "./player_visits.js";
 import { needsQuest } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonRoom, spellbook } from "./player_book.js";
@@ -324,7 +324,9 @@ export function drivePlayer(c) {
         if (closestPortal==null || row.distance<closestPortal) closestPortal=row.distance;
         // The client can identify portals before there is time to stop.
         // Capture its reply even if the current task forbids a detour.
-        c.portalBook.read(row,objectKey(row));
+        const key=objectKey(row), facts=c.portalBook.read(row,key);
+        if (facts && isEnvCellId(row.objCellId)) visits.sight(pose,row,key,facts);
+        else if (facts) model.rememberOpening(row,key,facts);
       }
       if (kind==="creature") {
         row.targetHp=targetHp;
@@ -442,7 +444,9 @@ export function drivePlayer(c) {
     if (quiet && !m.pending && !practice.busy()) {
       for (const p of live) if (p.kind==="portal") {
         const key=objectKey(p);
-        if (m.portalDenials?.[key]) {
+        if (isEnvCellId(pose.objCellId) && isEnvCellId(p.objCellId) && p.distance<=60) {
+          c.portalBook.read(p,key,request);
+        } else if (m.portalDenials?.[key]) {
           if (p.distance<45) c.portalBook.read(p,key,request);
         } else if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.profitable(key,p))
           model.opening(p,key,request);
@@ -467,6 +471,7 @@ export function drivePlayer(c) {
     if (!m.visits[here]) m.metrics.discoveries++;
     m.visits[here]=c.now+1;
     if (!isEnvCellId(pose.objCellId)) {
+      occupyLandblock(m,pose);
       const prev=track.at(-1), point=xy(pose);
       if (!prev || Math.hypot(point[0]-prev.xy[0],point[1]-prev.xy[1])>=8) {
         track.push({xy:point,at:c.now});
@@ -483,6 +488,7 @@ export function drivePlayer(c) {
       emit("survey",{...survey,appraised:known.size,carried:items.length,
         partialStacks:partial.length,extraStacks:partial.length-new Set(partial.map(i=>i.wcid)).size,
         portals:live.filter(p=>p.kind==="portal").length,
+        ...(m.discovery.blocks && {landblocks:m.discovery.blocks.count}),
         ...(closestPortal!=null && {closestPortal:Math.ceil(closestPortal)}),
         estimated:live.filter(p=>p.estimate).length,
         inBand:live.filter(p=>levelOf(p)>0 && levelOf(p)<=1.2*m.level && !p.avoid).length});
@@ -516,6 +522,11 @@ export function drivePlayer(c) {
     return true;
   };
   const travelReady=()=>!blocked("portal") && hp()>.95 && stam()>.8 && !combat.underAttack();
+  const visiblePortal=key=>live.some(p=>p.kind==="portal" && objectKey(p)===key);
+  const clearDeparture=p=>!live.some(t=>t.kind==="creature" && (t.distance<12 || distance(t,p)<12));
+  const safeViewLeg=(pose,leg)=>leg?.lb && !(leg.lb!==pose.objCellId && m.danger[leg.lb]>c.now) &&
+    !live.some(p=>p.objCellId===leg.lb && (p.kind==="creature" || p.kind==="portal") &&
+      distance({...leg,objCellId:leg.lb},p)<(p.kind==="creature"?12:3));
   function tryEntrance(p,key,continuing=false) {
     return !!(p && p.kind==="portal" && objectKey(p)===key && ready() && travelReady() &&
       !escape && !rest && !combat.locked && !returns.length && !social.lootTask() && !interested() &&
@@ -606,7 +617,7 @@ export function drivePlayer(c) {
         (!isEnvCellId(h.snap.pose.objCellId) || c.goal?.enter && c.goal.kind==="hunt" &&
           row.objCellId!==h.snap.pose.objCellId)) return false;
     if (armor.busy() && !defended && !combat.locked) return false;
-    if (!combat.locked && !combat.underAttack() && c.goal?.kind==="portal") return false;
+    if (!combat.locked && !combat.underAttack() && (c.goal?.kind==="portal" || c.goal?.lookForPortal)) return false;
     if (!combat.locked && !(defended && row.distance<5) &&
         (c.goal?.interaction || c.goal?.contact || c.goal?.recheck || c.goal?.returnPortal ||
          !c.goal && (interested() || returns.length))) return false;
@@ -1098,7 +1109,7 @@ export function drivePlayer(c) {
       const connected=g.guid && past?.outcome==="blocked" && past.cost===0 &&
         !past.success && !past.deaths && reachable?.has(g.objCellId);
       if (!escape && !g.recheck && !g.returnPortal && !connected && model.exhausted(g,from)) return;
-      if (loop && !g.returnPortal && !g.recheck && !connected && g.kind!=="leave" &&
+      if (loop && !g.returnPortal && !g.recheck && !g.departure && !connected && g.kind!=="leave" &&
           (g.kind==="scout" || g.kind==="revisit" || loop.has(g.kind+":"+(g.wcid || tile(g))))) return;
       const prior=g.recheck || connected ? 0 : past?.streak || 0;
       const score=priority-d*priorities.distanceCost+
@@ -1204,10 +1215,21 @@ export function drivePlayer(c) {
       if (leave && !street && travelReady() && reachable) for (const p of live) {
         if (p.kind!=="portal" || !p.wcid || p.distance>60 || !reachable.has(p.objCellId)) continue;
         const key=objectKey(p), cell=m.portals[key]?.cell;
-        if (blocked(key) || cell && isEnvCellId(cell) || !c.portalBook.read(p,key,request) ||
-            !c.portalBook.allows(key) || live.some(t=>t.kind==="creature" &&
-              (t.distance<12 || distance(t,p)<12))) continue;
+        if (blocked(key) || cell && isEnvCellId(cell) || !c.portalBook.read(p,key,request,true) ||
+            !c.portalBook.allows(key) || !clearDeparture(p)) continue;
         add({...p,key,departure:leave},cell?120:105);
+      }
+      // If the object streamed out, try a previous observation point on
+      // this same connected floor plan. This walk has no contact leg.
+      if (leave && !street && travelReady() && reachable && !options.some(g=>g.departure)) {
+        for (const key of visits.sightings()) {
+          const v=visits.view(key,pose);
+          if (!v || visiblePortal(key) || !reachable.has(v.cell) || !reachable.has(v.point.objCellId) ||
+              !clearDeparture(v.point) || !clearSpot(v.point)) continue;
+          const d=distance(pose,v.point);
+          if (d>5 && d<=96) add({...point(v.point,"revisit"),key:"view:"+key,
+            lookForPortal:key,departure:leave},m.portals[key]?.cell?112:96);
+        }
       }
       if (leave && !street && !blocked("recall") && h.GetCurrentCombatMode()===1 &&
           typeof h.RecallToLifestone==="function" && hp()>=.9 && stam()>=.75 &&
@@ -1249,7 +1271,7 @@ export function drivePlayer(c) {
       for (let i=0;i<12;i++) {
         const a=(theta+i*Math.PI/6)%(2*Math.PI), d=i%2?36:54;
         const x=here[0]+Math.cos(a)*d, y=here[1]+Math.sin(a)*d;
-        if (Math.min(x,y)<0 || Math.max(x,y)>=49152) continue;
+        if (Math.min(x,y)<0 || Math.max(x,y)>=outdoorSpan) continue;
         const q=worldToOutdoorCell(x,y,pose.z);
         const p={...q,objCellId:q.lb};
         const recent=m.visits[tile(p)]>c.now-180000 && m.visits[tile(p)];
@@ -1276,7 +1298,7 @@ export function drivePlayer(c) {
             bias=Number.isFinite(trip.heading) ? 24*Math.cos(a-trip.heading) : 0;
             for (let step=72;step<=Math.min(360,trip.radius);step+=48) {
               const u=here[0]+Math.cos(a)*step, v=here[1]+Math.sin(a)*step;
-              if (Math.min(u,v)<0 || Math.max(u,v)>=49152) {bias-=32;break;}
+              if (Math.min(u,v)<0 || Math.max(u,v)>=outdoorSpan) {bias-=32;break;}
               const key=outdoorTile(u,v);
               if (m.danger[key]>c.now) bias-=20;
               else if (!m.visits[key]) bias+=3;
@@ -1293,9 +1315,10 @@ export function drivePlayer(c) {
       }
       if (pressure) for (const g of options) if ((g.kind==="scout" || g.kind==="revisit") &&
           !g.interaction && !g.returnPortal && !g.contact && !isEnvCellId(g.objCellId)) {
-        const area=pressure.area?.(g);
+        const area=pressure.area?.(g), trail=pressure.trail?.(g);
         if (area) g.areaShift=area;
-        g.fieldShift=pressure.shift(g)+(area || 0);
+        if (trail) g.trailShift=trail;
+        g.fieldShift=pressure.shift(g)+(area || 0)+(trail || 0);
         g.coverageDrive=Math.round(pressure.drive*100);
         g.score+=g.fieldShift;
       }
@@ -1405,6 +1428,19 @@ export function drivePlayer(c) {
       const step=leg?.lb ? {...leg,objCellId:leg.lb} : g;
       if (crossings(pose,step,hard,14,g.challenge && g.guid)) return c.finish("unsafe","hazard");
     }
+    if (g.lookForPortal) {
+      if (visiblePortal(g.lookForPortal)) {
+        visits.forget(g.lookForPortal);
+        return c.finish("success");
+      }
+      if (!visits.view(g.lookForPortal,pose) || !visits.leave() || !travelReady() ||
+          !clearDeparture(g) || !clearSpot(g) || combat.locked ||
+          router.state==="WALK" && !safeViewLeg(pose,router.route?.[router.leg])) return c.finish("unsafe");
+      if (g.objCellId===pose.objCellId && distance(pose,g)<3) {
+        visits.forget(g.lookForPortal);
+        return c.finish("lost");
+      }
+    }
     if (g.returnPortal) {
       if (!travelReady()) return c.finish("unsafe");
       const current=returns.find(r=>r.returnPortal===g.returnPortal);
@@ -1432,6 +1468,8 @@ export function drivePlayer(c) {
         g.moving && !g.streetStep && combat.underAttack())) return c.finish("unsafe");
     if (g.kind==="portal") {
       if (target?.kind!=="portal" || objectKey(target)!==g.key || target.wcid!==g.wcid) return c.finish("lost");
+      if (g.departure && (!visits.leave() || !clearDeparture(target) ||
+          !c.portalBook.read(target,g.key,undefined,true))) return c.finish("interrupted");
       if (!c.portalBook.allows(g.key,g.recheck)) return c.finish("interrupted");
       if ((g.untried || g.repeatVisit) && !tryEntrance(target,g.key,true)) return c.finish("unsafe");
       if (combat.underAttack() || hp()<=.95 || stam()<=.8) return c.finish("unsafe");
@@ -1503,6 +1541,7 @@ export function drivePlayer(c) {
     if (needGeometry(cell)) return;
     const legs=route(passage.view(graph,doors),pose,g,undefined,terrain);
     if (!legs?.length) return c.finish("blocked");
+    if (g.lookForPortal && !legs.every(leg=>safeViewLeg(pose,leg))) return c.finish("unsafe");
     if (entering) {
       const outside={...legs[0],objCellId:legs[0].lb};
       if (!outside.objCellId || isEnvCellId(outside.objCellId) || m.danger[tile(outside)]>c.now ||
@@ -1550,7 +1589,8 @@ export function drivePlayer(c) {
   }
   function quietForItems(range) {
     return !rest && !shop && !escape && !m.armorTrial && !combat.locked && !combat.underAttack() &&
-      !busyLoot() && !c.goal?.challenge && !c.goal?.interaction && !c.goal?.returnPortal && !c.goal?.untried && !c.goal?.repeatVisit && !c.goal?.issued &&
+      !busyLoot() && !c.goal?.challenge && !c.goal?.interaction && !c.goal?.returnPortal && !c.goal?.departure &&
+      !c.goal?.untried && !c.goal?.repeatVisit && !c.goal?.issued &&
       !live.some(p=>p.kind==="creature" && p.distance<range);
   }
   function practiceSafe(rested=true) {

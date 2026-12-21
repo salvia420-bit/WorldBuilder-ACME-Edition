@@ -2,6 +2,7 @@
 // Retain bounded evidence, never dialogue, live GUIDs or permission to transfer.
 import { solve } from "./regression.js";
 import { roomToExplore } from "./player_encounters.js";
+import { openHeading } from "./player_field.js";
 import { portalAppraisals } from "./player_portals.js";
 import { tile, distance } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
@@ -465,6 +466,30 @@ export function discovery(c) {
     endSearch("settled");
     return true;
   }
+  // A steady series of wins on the move can leave the last cluster
+  // behind. Once per undirected, low-cost outing, make the last paid
+  // position the return point. A new stretch must pay for itself too.
+  function extendSearch(t,pose,d) {
+    const edge=t.lastEdge;
+    if (!t.exploring || t.extended || t.peer || t.unsafe || t.dry || t.toward || t.sought ||
+        !atEdge(t,d) || !edge || !atEdge(t,distance(edge,t.home)) || distance(edge,pose)>144 ||
+        !(c.now>=edge.at && c.now-edge.at<45000 && t.priorPay>=t.start &&
+          t.priorPay<=t.lastPay && t.lastPay<=c.now && c.now-t.priorPay<60000) ||
+        !(t.kills>=3 && t.total>=.8*t.kills*t.mean && t.total>=.5*t.rate*(c.now-t.start)) ||
+        m.danger[tile(edge)]>c.now || m.danger[tile(pose)]>c.now || m.lossAt!=null ||
+        !roomToExplore(m.encounters,c.now,m.level)) return false;
+    const added=Math.min(t.outbound,105000);
+    t.home=pos(edge);
+    t.outbound+=added;
+    t.duration+=added;
+    t.extended=true;
+    delete t.edge;
+    delete t.lastEdge;
+    const heading=openHeading(db.blocks,pose,t.heading);
+    if (heading!=null) t.heading=heading;
+    c.emit("outing-extend",{distance:Math.round(d),kills:t.kills,gain:t.total,extraMs:added});
+    return true;
+  }
   function fieldGain(gain,level) {
     if (context()!=="outside") {
       delete db.smaller;
@@ -479,6 +504,11 @@ export function discovery(c) {
       if (!trip.unsafe && m.danger[tile(host.snap.pose)]>c.now) {
         trip.unsafe=true;
         trip.reason="hazard";
+      }
+      if (trip.exploring && !trip.extended && !trip.back) {
+        trip.priorPay=trip.lastPay;
+        trip.lastPay=c.now;
+        if (atEdge(trip,d)) trip.lastEdge={...pos(host.snap.pose),at:c.now};
       }
       if (atEdge(trip,d)) {
         if (!trip.edge || c.now-trip.edge.last>45000 ||
@@ -564,6 +594,21 @@ export function discovery(c) {
   function eligibleOpening(key,p) {
     return m.portals[key] ? c.voyages?.profitable(key,p) : !m.places[key]?.failures;
   }
+  // A passive client appraisal may arrive during combat or recovery.
+  // Keep the observed location without asking for a detour or a use.
+  // An entrance above our level may become usable on a later walk.
+  function rememberOpening(p,key,a) {
+    if (!a || a!==m.portalFacts?.[key] || a.wcid!==p.wcid || !p.objCellId ||
+        !(p.distance>=0 && p.distance<=144) || isEnvCellId(p.objCellId) || context()!=="outside" ||
+        m.portalDenials?.[key] || a.requiresQuest) return;
+    const min=Math.max(a.min ?? 0,a.use ?? 0), max=a.max ?? 0;
+    const rows=db.openings ??= {}, old=rows[key];
+    if (!old || c.now-old.at>=30000 || min!==old.min || max!==old.max) {
+      rows[key]={...pos(p),min,max,at:c.now};
+      trim(rows,32);
+    }
+    delete glimpses[key];
+  }
   function opening(p,key,request) {
     if (p.kind!=="portal" || !p.guid || !p.wcid || !p.objCellId || !(p.distance>=0 && p.distance<=144)) return false;
     const a=portalBook.read(p,key,request,!request);
@@ -573,9 +618,9 @@ export function discovery(c) {
       delete glimpses[key];
       return false;
     }
+    if (a) rememberOpening(p,key,a);
     if (!portalBook.allows(key)) {
       delete glimpses[key];
-      if (db.openings) delete db.openings[key];
       return false;
     }
     if (!a) {
@@ -590,27 +635,33 @@ export function discovery(c) {
       }
       return false;
     }
-    delete glimpses[key];
-    const min=Math.max(a.min ?? 0,a.use ?? 0), max=a.max ?? 0;
-    const rows=db.openings ??= {}, old=rows[key];
-    if (!old || c.now-old.at>=30000 || min!==old.min || max!==old.max) {
-      rows[key]={...pos(p),min,max,at:c.now};
-      trim(rows,32);
-    }
     return true;
   }
   function entranceLead(ground,radius) {
     if (m.cooldown.untriedPortal>c.now || m.cooldown.portal>c.now) return;
-    for (const inspect of [false,true]) {
+    // A safe round trip earns its own chance to return, even if the
+    // original sighting is older than the short list of untried leads.
+    for (const source of ["return","observed","glimpse"]) {
+      const inspect=source==="glimpse", repeat=source==="return";
       if (inspect && m.cooldown.inspectEntrance>c.now) return;
       let best;
-      for (const [key,p] of Object.entries(inspect ? glimpses : db.openings || {})) {
-        if ((inspect ? !recentGlimpse(key) : p.at>c.now || c.now-p.at>3600000) ||
-            !eligibleOpening(key,p) || !portalBook.allows(key) ||
-            m.cooldown[key]>c.now || m.danger[tile(p)]>c.now || p.min>m.level || p.max>0 && p.max<m.level) continue;
+      for (const [key,row] of Object.entries(repeat ? m.portals || {} : inspect ? glimpses : db.openings || {})) {
+        const p=repeat ? row.from : row;
+        if (!p?.objCellId || isEnvCellId(p.objCellId) || !repeat && m.portals[key] ||
+            repeat && (!(row.wcid>0) || key!=="portal:"+row.wcid+":"+tile(p)) ||
+            m.cooldown["seek:"+key]>c.now || m.cooldown[key]>c.now || m.danger[tile(p)]>c.now ||
+            p.min>m.level || p.max>0 && p.max<m.level || !portalBook.allows(key)) continue;
+        if (inspect && !recentGlimpse(key)) continue;
+        if (source==="observed") {
+          // An old level check alone has a short lifetime. Keep a full
+          // personal appraisal for this life, bounded by the 32 locations.
+          const facts=m.portalFacts?.[key];
+          if (!(p.at<=c.now) || p.at<m.recentDeaths?.at(-1) || c.now-p.at>3600000 &&
+              !(facts?.at<=c.now && key==="portal:"+facts.wcid+":"+tile(p))) continue;
+        }
         const d=distance(p,ground);
-        if (d>(inspect ? 72 : 50) && d<=radius-12 && (!best || d<best.distance))
-          best={key,toward:pos(p),distance:d,inspect};
+        if (d>(inspect ? 72 : 50) && d<=radius-12 && (!best || d<best.distance) && eligibleOpening(key,p))
+          best={key,toward:pos(p),distance:d,inspect,repeat};
       }
       if (best) return best;
     }
@@ -692,8 +743,10 @@ export function discovery(c) {
       // a wider first leg. Every step and pull keeps its usual gates.
       const depth=Math.max(previous,proven?1:0);
       const radius=300+180*depth, outbound=75000+30000*depth;
-      const destination=prior || depth>0 && previousGround(ground,run,radius);
-      const entrance=proven && !destination && entranceLead(ground,radius);
+      const lead=proven && entranceLead(ground,radius);
+      const destination=!(lead && !lead.inspect && (lead.repeat || m.portalFacts?.[lead.key])) &&
+        (prior || depth>0 && previousGround(ground,run,radius));
+      const entrance=!destination && lead;
       db.outing={home:pos(ground),start:c.now,mean:run.total/run.kills,kills:0,total:0,better:0,peak:0,
         rate:run.total/Math.max(1,c.now-run.start),radius,outbound,duration:outbound+75000+20000*depth,
         ...(proven && {lowCost:true})};
@@ -704,13 +757,21 @@ export function discovery(c) {
       } else if (entrance) {
         db.outing.toward=entrance.toward;
         db.outing.entrance=entrance.key;
+        // Search the same old position at most once per half hour.
+        // Encountering the actual object still uses the live checks.
+        m.cooldown["seek:"+entrance.key]=c.now+1800000;
         if (entrance.inspect) {
           db.outing.inspect=true;
           m.cooldown.inspectEntrance=c.now+1800000;
         }
+      } else if (proven && db.blocks?.count>=8) {
+        db.outing.exploring=true;
+        const heading=openHeading(db.blocks,pose,m.bearing);
+        if (heading!=null) db.outing.heading=heading;
       }
       c.emit("outing-start",{kills:run.kills,mean:db.outing.mean,radius,...(proven && {lowCost:true}),
-        ...(entrance && {basis:entrance.inspect?"inspect":"entrance",distance:entrance.distance}),
+        ...(db.outing.heading!=null && {basis:"coverage"}),
+        ...(entrance && {basis:entrance.inspect?"inspect":entrance.repeat?"return":"entrance",distance:entrance.distance}),
         ...(destination && {basis:prior?"frequency":"yield",distance:destination.distance,
           support:destination.support,local:destination.local})});
       delete db.smaller;
@@ -718,7 +779,8 @@ export function discovery(c) {
     const t=db.outing, d=distance(pose,t.home);
     t.peak=Math.max(t.peak,Math.round(d));
     if (t.entrance && (m.cooldown.untriedPortal>c.now || m.cooldown[t.entrance]>c.now ||
-        !db.openings?.[t.entrance] && !(t.inspect && recentGlimpse(t.entrance)) ||
+        !portalBook.allows(t.entrance) || !eligibleOpening(t.entrance,t.toward) ||
+        !m.portals[t.entrance] && !db.openings?.[t.entrance] && !(t.inspect && recentGlimpse(t.entrance)) ||
         distance(pose,t.toward)<=(t.inspect ? 72 : 36))) {
       // A remembered entrance cannot keep the player circling its
       // location. Still charge the approach if it crosses on this trip.
@@ -736,6 +798,7 @@ export function discovery(c) {
     if (c.now-t.start>=deadline(t) || m.danger[tile(t.home)]>c.now) return endSearch("expired");
     if (ready && settleGround()) return;
     if (!t.back && (t.unsafe || t.dry || d>=(t.radius ?? 300) || c.now-t.start>=(t.outbound ?? 75000))) {
+      if (ready && extendSearch(t,pose,d)) return t;
       t.back=true;
       const reason=t.unsafe ? t.reason || "retreat" : t.dry?"dry":d>=(t.radius ?? 300)?"distance":"time";
       c.emit("outing-return",{unsafe:!!t.unsafe,dry:!!t.dry,distance:d,reason});
@@ -900,7 +963,7 @@ export function discovery(c) {
     }
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,
-    opening,canTryPortal,promisingGround,settleGround,
+    opening,rememberOpening,canTryPortal,promisingGround,settleGround,
     reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,canExplore,outing,offCourse,caution,loop,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

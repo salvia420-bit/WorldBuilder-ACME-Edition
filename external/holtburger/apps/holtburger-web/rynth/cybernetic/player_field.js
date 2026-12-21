@@ -1,9 +1,40 @@
-import { isEnvCellId, worldXY } from "../nav_frame.js";
+import { isEnvCellId, landblockOf, worldXY } from "../nav_frame.js";
 import { outdoorTile } from "./trail.js";
 import { roomToExplore } from "./player_encounters.js";
 
 const unit=x=>Math.max(0,Math.min(1,x));
 const position=p=>worldXY(p.objCellId,p.x,p.y);
+// Each axis uses an address byte. As in the client's terrain reader,
+// the last byte value has no outdoor terrain.
+const side=255;
+export const outdoorSpan=side*192;
+
+// One bit for each occupied outdoor landblock. Seed once from this
+// character's own retained walking history. Never import another journal,
+// a proposed destination, a streamed neighbour or an indoor cell.
+function mark(map,block) {
+  if ((block>>>8)>=side || (block&255)>=side) return;
+  const word=block>>>5, bit=1<<(block&31), bits=map.words[word] || 0;
+  if (bits&bit) return;
+  map.words[word]=(bits|bit)>>>0;
+  map.count++;
+}
+export function occupyLandblock(m,pose) {
+  const cell=pose?.objCellId, id=cell&65535;
+  if (!(id>=1 && id<=64)) return;
+  let map=m.discovery.blocks;
+  if (!map) {
+    map=m.discovery.blocks={words:{},count:0};
+    for (const key in m.visits) {
+      const i=key.indexOf(",");
+      if (i<=0 || !(m.visits[key]>0)) continue;
+      const a=Number(key.slice(0,i)), b=Number(key.slice(i+1));
+      if (Number.isInteger(a) && a>=0 && a<side*8 && Number.isInteger(b) && b>=0 && b<side*8)
+        mark(map,(a>>>3)*256+(b>>>3));
+    }
+  }
+  mark(map,landblockOf(cell));
+}
 
 // Estimate coverage over a neighbourhood rather than the exact cell of a
 // proposed endpoint. Standing still refreshes just one timestamp.
@@ -20,7 +51,7 @@ function coverage(visits,now,x,y) {
 // Look farther than a single step when cheap wins keep leading back
 // into the same field. Each paid tile contributes at most one vote.
 // A more lucrative or uncertain part of the field stays open.
-export function smallerGround(m,pose,now,siteLevel) {
+function weakRegion(m,pose,now,siteLevel) {
   const {smaller:run,outing:trip}=m.discovery;
   if (trip && (!trip.lowCost || trip.peer || trip.toward || trip.back || trip.dry || trip.unsafe)) return;
   const mean=trip?.mean ?? (run?.total/run?.kills);
@@ -49,9 +80,90 @@ export function smallerGround(m,pose,now,siteLevel) {
   }
   if (seen<12 || weak<.85*seen || weight<6) return;
   const length=Math.hypot(sx,sy);
-  if (length<.3*weight) return;
+  if (length<.3*weight) return {};
   const strength=unit(weight/18)*unit((length/weight-.3)/.5);
-  return [strength*sx/length,strength*sy/length];
+  return {away:[strength*sx/length,strength*sy/length]};
+}
+
+export function smallerGround(m,pose,now,siteLevel) {
+  return weakRegion(m,pose,now,siteLevel)?.away;
+}
+
+// Summarise the existing, capped trail once a minute per player. Five
+// distinct 24 m tiles fill a block. Standing still or fighting at one
+// spot cannot fill it. Forget old tracks gradually between two and six
+// played hours. There is no new persistent map or cross-player history.
+const histories=new WeakMap();
+function visitedBlocks(visits,now) {
+  const old=histories.get(visits);
+  if (old && now>=old.at && now-old.at<60000) return old.rows;
+  const rows=new Map();
+  for (const key in visits) {
+    const i=key.indexOf(","),age=now-visits[key];
+    if (i<=0 || !(visits[key]>0 && age>=-1 && age<21600000)) continue;
+    const u=Math.floor(Number(key.slice(0,i))/8),v=Math.floor(Number(key.slice(i+1))/8);
+    if (!(u>=0 && u<side && v>=0 && v<side)) continue;
+    const block=u*256+v, w=.2*unit((21600000-age)/14400000);
+    rows.set(block,unit((rows.get(block) || 0)+w));
+  }
+  histories.set(visits,{rows,at:now});
+  return rows;
+}
+
+const directions=Array.from({length:12},(_,i)=>[Math.cos(i*Math.PI/6),Math.sin(i*Math.PI/6)]);
+// Only nominate a direction when several adjacent headings have more
+// unseen ground. All movement still uses the current local candidates.
+export function openHeading(map,pose,bearing) {
+  if (!(map?.count>=8) || isEnvCellId(pose?.objCellId)) return;
+  const [x,y]=position(pose);
+  const clear=directions.map(([dx,dy])=>{
+    let sum=0;
+    for (let k=1;k<=8;k++) {
+      const a=Math.floor(x/192+k*dx),b=Math.floor(y/192+k*dy);
+      if (a<0 || b<0 || a>=side || b>=side) break;
+      const block=a*256+b;
+      if (!(map.words[block>>>5]&(1<<(block&31)))) sum+=9-k;
+    }
+    return sum;
+  });
+  const scores=clear.map((v,i)=>(v*2+clear[(i+1)%12]+clear[(i+11)%12])/4);
+  if (Math.max(...scores)-Math.min(...scores)<6) return;
+  let heading,best=-Infinity;
+  for (let i=0;i<scores.length;i++) {
+    const a=i*Math.PI/6,score=scores[i]+(Number.isFinite(bearing)?2*Math.cos(a-bearing):0);
+    if (score>best) {best=score;heading=a;}
+  }
+  return heading;
+}
+
+// Compare directions, never destinations. Average neighbouring headings
+// so grazing a grid line cannot make an otherwise familiar path look new.
+export function longerTrail(visits,now,x,y,drive) {
+  const rows=visitedBlocks(visits,now);
+  if (rows.size<6) return;
+  const seen=new Set();
+  const costs=directions.map(([a,b])=>{
+    let total=0;
+    for (let d=192;d<=768;d+=96) {
+      const u=Math.floor((x+d*a)/192),v=Math.floor((y+d*b)/192);
+      if (u<0 || v<0 || u>=side || v>=side) {total++;continue;}
+      const block=u*256+v, weight=rows.get(block) || 0;
+      if (weight>=.4) seen.add(block);
+      total+=weight;
+    }
+    return total/7;
+  });
+  if (seen.size<6) return;
+  const mean=costs.reduce((a,b)=>a+b)/12;
+  const values=costs.map((v,i)=>mean-(2*v+costs[(i+1)%12]+costs[(i+11)%12])/4);
+  if (Math.max(...values)-Math.min(...values)<.2) return;
+  return g=>{
+    const [u,v]=position(g);
+    if (u===x && v===y) return 0;
+    const angle=(Math.atan2(v-y,u-x)*6/Math.PI+12)%12,i=Math.floor(angle);
+    const delta=values[i]+(values[(i+1)%12]-values[i])*(angle-i);
+    return Math.round(drive*Math.max(-20,Math.min(20,36*delta)));
+  };
 }
 
 // Only for free local walks. Both sides can discourage a heading, so a
@@ -101,7 +213,9 @@ export function fieldPressure(m,pose,now,threats,ready,siteLevel) {
     drive=unit((60000-gap)/30000)*Math.max(.55*repeated,weak);
   }
   if (!drive && !hard.length) return;
-  const away=drive>=.75 && weak>=.75 && !hard.length && smallerGround(m,pose,now,siteLevel);
+  const region=drive>=.6 && weak>=.75 && !hard.length && weakRegion(m,pose,now,siteLevel);
+  const away=drive>=.75 && region?.away;
+  const trail=region ? longerTrail(m.visits,now,x,y,drive) : undefined;
   const area=away && (g=>{
     const [u,v]=position(g), d=Math.hypot(u-x,v-y);
     return d ? Math.round(12*drive*((u-x)*away[0]+(v-y)*away[1])/d) : 0;
@@ -129,5 +243,5 @@ export function fieldPressure(m,pose,now,threats,ready,siteLevel) {
     }
     return Math.round(adjustment);
   }
-  return {drive,shift,area:area || undefined};
+  return {drive,shift,area:area || undefined,trail};
 }

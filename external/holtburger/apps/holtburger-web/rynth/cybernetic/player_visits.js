@@ -11,6 +11,28 @@ const pace=(xp,ms)=>ms>0 ? Math.round(60000*xp/ms) : 0;
 export function portalVisits(c) {
   const m=c.memory;
   let trip, local, since, buckets=[];
+  // Only the room where the player actually stood is a walking target.
+  // Neither a portal's position nor its advertised name says how to get
+  // there, where it leads or whether it can be used.
+  const views=new Map();
+  function sight(pose,p,key,facts) {
+    if (!isEnvCellId(p.objCellId) || !sameInterior(p.objCellId,pose) ||
+        !(p.distance>=5 && p.distance<=60) || !facts || facts!==m.portalFacts?.[key] ||
+        facts.wcid!==p.wcid || !c.portalBook.allows(key)) return;
+    const old=views.get(key);
+    if (old?.facts===facts && old.range<=p.distance && c.now-old.at<300000) return;
+    views.delete(key);
+    if (views.size>=8) views.delete(views.keys().next().value);
+    const {objCellId,x,y,z}=pose;
+    views.set(key,{point:{objCellId,x,y,z},cell:p.objCellId,at:c.now,range:p.distance,facts});
+  }
+  function view(key,pose) {
+    const v=views.get(key), cell=m.portals[key]?.cell;
+    if (!v || !sameInterior(v.cell,pose) || !(c.now>=v.at && c.now-v.at<=1800000) ||
+        m.portalFacts?.[key]!==v.facts || !c.portalBook.allows(key) || m.cooldown[key]>c.now ||
+        m.danger[v.cell]>c.now || m.danger[v.point.objCellId]>c.now || cell && isEnvCellId(cell)) return;
+    return v;
+  }
   function outside() {
     since=undefined;
     buckets=[];
@@ -74,6 +96,7 @@ export function portalVisits(c) {
     return crossed;
   }
   function landed(g,cell) {
+    views.clear();
     local=undefined;
     const prior=baseline();
     outside();
@@ -91,6 +114,7 @@ export function portalVisits(c) {
     c.emit("interior-start",{travel:c.now-start,baseline:prior});
   }
   function observe(pose,hp,stamina,quiet) {
+    for (const [key,v] of views) if (!sameInterior(v.cell,pose) || c.now-v.at>1800000) views.delete(key);
     if (!trip) {
       if (outdoors(pose)) {
         since ??=c.now;
@@ -124,7 +148,7 @@ export function portalVisits(c) {
   function caution(death=false) {
     if (trip) trip.risk=true;
     if (local) local.risk=true;
-    if (death) {local=undefined;finish("death");outside();}
+    if (death) {local=undefined;views.clear();finish("death");outside();}
   }
   // Returning is optional. Charge the whole approach, hunt, exit and
   // recovery. A few cheap victories on a losing trip cannot justify it.
@@ -152,5 +176,6 @@ export function portalVisits(c) {
     if (gap>=120000) return "dry interior";
     if (time>=240000 && gap>=45000 && pace(trip.xp,time)<.65*trip.baseline) return "slow interior";
   }
-  return {paid,arrived,observe,caution,profitable,leave};
+  return {paid,arrived,observe,caution,profitable,leave,sight,view,
+    sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }

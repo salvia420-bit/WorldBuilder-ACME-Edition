@@ -106,9 +106,18 @@ export function portalReport(facts,travel,level,now,openings,denials) {
     if (r.requiresQuest===true) row.requiresQuest=true;
     if (row.flags&0x20) row.noRecallOrTie=true;
     if (crossed && trip.visit) {
-      row.paid=amount(trip.visit.paid);
-      row.xp=amount(trip.visit.xp);
-      row.risk=!!trip.visit.risk;
+      const v=trip.visit;
+      row.paid=amount(v.paid);
+      row.xp=amount(v.xp);
+      row.risk=!!v.risk;
+      if (["returned","recovery","death","interrupted"].includes(v.reason)) row.result=v.reason;
+      if (Number.isSafeInteger(v.duration) && v.duration>0 &&
+          Number.isSafeInteger(v.inside) && v.inside>=0 && v.inside<=v.duration) {
+        row.tripSeconds=Math.round(v.duration/1000);
+        row.insideSeconds=Math.round(v.inside/1000);
+        row.combatXpPerMinute=Math.round(row.xp*60000/v.duration);
+        if (Number.isSafeInteger(v.baseline) && v.baseline>0) row.outdoorXpPerMinute=v.baseline;
+      }
     }
     append(key,row);
   }
