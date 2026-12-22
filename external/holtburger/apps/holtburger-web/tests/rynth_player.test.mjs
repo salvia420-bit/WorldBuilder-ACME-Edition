@@ -17304,3 +17304,198 @@ test("a return verifies the appraised tools in the live pack before approach and
     c.detach();
   }
 });
+
+test("fresh payments can sustain a circuit of independently paid rooms without replaying old receipts",()=>{
+  for (const mode of ["productive","empty","few","danger","blocked","recent","stale","retreat","browsing"]) {
+    const {c,pose,memory:m,first,now,events}=paidRooms(), v=c.voyages;
+    const second={...pose};
+    assert.deepEqual(v.paidRoom(pose,()=>true),first);
+    v.checkedRoom(first);
+    Object.assign(pose,first);
+    const pay=(point,t)=>{
+      c.now=m.elapsed=now+t;
+      m.visits[point.objCellId]=c.now;
+      c.award({pose:{...point},wcid:912,creatureLevel:12,gain:900});
+    };
+    if (mode!=="empty") {
+      pay(first,153000);
+      pay(first,165000);
+      if (mode!=="few") pay(first,174000);
+    }
+    c.now=now+210000;
+    if (mode==="danger") m.danger[second.objCellId]=c.now+30000;
+    if (mode==="recent") m.visits[second.objCellId]=c.now-15000;
+    if (mode==="stale") c.now+=600001;
+    if (mode==="retreat") v.caution();
+    if (mode==="browsing") v.browsing(41000);
+    const next=v.paidRoom(pose,()=>mode!=="blocked");
+    const worth=mode==="productive" || mode==="browsing";
+    assert.equal(next?.objCellId,worth?second.objCellId:undefined,mode);
+    if (worth) {
+      v.checkedRoom(next);
+      Object.assign(pose,second);
+      assert.equal(v.paidRoom(pose,()=>true),undefined);
+      for (const t of [218000,226000,236000]) pay(second,t);
+      c.now=now+270000;
+      const again=v.paidRoom(pose,()=>true);
+      assert.deepEqual(again,first);
+      v.checkedRoom(again);
+      c.now=now+271000;
+      c.arrived(0x32120003);
+      pose.objCellId=0x32120003;
+      c.now+=2000;
+      v.observe(pose,1,1,true);
+      const result=events.find(e=>e.type==="interior-result");
+      assert.equal(result.roomChecks,3);
+      assert.equal(result.roomsRepaid,2);
+      assert.equal(result.paid,12);
+      assert.equal(result.xp,10800);
+    }
+    c.detach();
+  }
+});
+
+function circuitAfterWalk(mode,scale=1) {
+  const f=moderateReturn(),{c,h,now,pose,memory:m,key,track,record,prior,visit}=f;
+  const v=c.voyages, t=c.now;
+  c.now=t-300000;
+  v.arrived(null,pose.objCellId);
+  v.observe(pose,1,1,true);
+  c.now=t-120000;
+  v.paid({wcid:555,pose,gain:5000*scale});
+  c.now=t;
+  const field={ms:REVIEW_MS,paid:11,xp:5500*scale,deaths:0};
+  if (mode==="empty") field.xp=field.paid=0;
+  if (mode==="better outside") field.xp=36000*scale;
+  m.strategy.last=field;
+  const end=m.economy.last;
+  Object.assign(end,{linked:field.xp,paid:field.paid,rate:Math.round(hourly(field.xp,field.ms))});
+  // A strong prior visit can justify the journey but is not evidence
+  // of a new reward once the player is inside again.
+  visit.xp=160000*scale;
+  visit.baseline*=scale;
+  if (mode==="mixed") field.ms-=15000;
+  if (mode==="unpaired") end.linked++;
+  if (mode==="deaths") field.deaths++;
+  if (mode==="wrong counts") field.paid++;
+  if (mode==="none") delete m.strategy.last;
+  const lead=v.direction(pose,track,c.interactions.model.eligibleOpening);
+  assert.equal(lead?.key,key,mode);
+  // No earnings during the intervening walk and no usable newer review.
+  c.now=m.elapsed=t+340000;
+  if (mode==="rising") {
+    m.strategy.last={...field,xp:52000*scale};
+    end.linked=52000*scale;
+  } else delete m.strategy.last;
+  const landing=prior.cell;
+  const portal={...record,guid:81,wcid:prior.wcid,key,kind:"portal",repeatVisit:true,
+    start:c.now-2000,contactAt:c.now-500};
+  assert.ok(v.arrived(portal,landing),mode);
+  const first={objCellId:landing,x:10,y:12,z:0};
+  const second={...first,objCellId:landing+1,x:25};
+  let n=0;
+  const stand=(room,ms)=>{
+    Object.assign(pose,room);
+    c.now=m.elapsed=t+340000+ms;
+    m.visits[room.objCellId]=c.now;
+    v.observe(pose,mode==="hurt"?.83:1,1,true);
+  };
+  const earn=(room,ms)=>{
+    stand(room,ms);
+    v.paid({wcid:127,pose:{...pose},gain:700*scale});
+    n++;
+  };
+  stand(first,500);
+  for (const ms of [10000,16000,24000,32000]) earn(first,ms);
+  for (const ms of [55000,69000,87000,101000]) if (mode!=="few" || n<7) earn(second,ms);
+  stand(second,140000);
+  h.TryGetVitae=()=>.89;
+  const {current,urgent,kit}=urgentPack(c);
+  c.pack=()=>({kitUses:kit.charges,staminaDoses:mode==="empty pack"?0:3});
+  c.measuredReserve=current;
+  if (mode==="low supplies") kit.charges=4;
+  if (mode==="no evidence") delete c.measuredReserve;
+  if (mode==="short") urgent.gain/=3;
+  if (mode==="new death") m.recentDeaths.push(c.now-20000);
+  if (mode==="unclear") delete m.vitae;
+  if (mode==="worsened") c.lastPenalty=m.vitae=13;
+  if (mode==="loss") m.lossAt=c.now-4000;
+  if (mode==="warned") v.caution();
+  if (mode==="recovered") c.lastPenalty=m.vitae=0;
+  return {...f,first,second,v};
+}
+
+test("a paid circuit retains the witnessed outdoor alternative across a long quiet approach",()=>{
+  for (const mode of ["steady","empty","better outside","rising","mixed","unpaired","wrong counts",
+      "deaths","none","hurt","few","low supplies","empty pack","no evidence","short","new death",
+      "unclear","worsened","loss","warned","recovered"]) {
+    const {v,first,pose,c}=circuitAfterWalk(mode);
+    const worth=["steady","empty","recovered"].includes(mode);
+    assert.equal(v.paidRoom(pose,()=>true)?.objCellId,worth?first.objCellId:undefined,mode);
+    if (worth) {
+      assert.ok(v.stocked());
+      assert.equal(v.paidRoom(pose,()=>false),undefined);
+      c.now+=120000;
+      assert.equal(v.leave(),"dry interior");
+      assert.equal(v.paidRoom(pose,()=>true),undefined);
+    }
+    c.detach();
+  }
+  for (const scale of [.1,10,10000]) {
+    const {v,first,pose,c}=circuitAfterWalk("steady",scale);
+    assert.deepEqual(v.paidRoom(pose,()=>true),first);
+    c.detach();
+  }
+});
+
+test("a paid return distinguishes incidental earnings along the way from a sustained alternative",()=>{
+  for (const mode of ["one","two","burst","new ground","veto","warning","supplies","death",
+      "no motion","deferred","stalled","arrived","timed out","fresh review","other destination"]) {
+    const {c,pose,key,memory:m,visit,track,record,prior,events,now}=moderateReturn(),v=c.voyages;
+    c.now=now-300000;
+    v.arrived(null,pose.objCellId);
+    v.observe(pose,1,1,true);
+    c.now=now;
+    visit.xp=36000;
+    const leg=v.direction(pose,track,c.interactions.model.eligibleOpening);
+    assert.equal(leg?.key,key,mode);
+    const times=mode==="one"?[10000]:mode==="burst"?[10000,12000,14000,17000]:
+      mode==="new ground"?[1000,17000,33000,49000,65000]:[11000,51000];
+    for(const t of times) {
+      c.now=now+t;
+      v.paid({wcid:119,pose,gain:mode==="one"?40000:5000});
+    }
+    const dt=mode==="stalled"?95000:mode==="timed out"?610000:78000;
+    c.now=now+dt;
+    const moved=track.map(t=>({...t,at:t.at+dt}));
+    if (mode==="other destination") {
+      // With no matching search the ordinary comparison remains in force.
+      const p={...record,x:record.x+90};
+      const id="portal:391:"+tile(p);
+      m.portals[id]={...prior,wcid:391,from:p};
+      assert.equal(v.repeatable(id,p,leg.walk),false);
+    }
+    if (mode==="veto") m.portalDenials={[key]:{at:c.now}};
+    if (mode==="warning") m.danger[prior.cell]=c.now+3000;
+    if (mode==="supplies") c.pack=()=>({kitUses:5});
+    if (mode==="death") m.recentDeaths.push(c.now-15000);
+    if (mode==="fresh review") m.economy.last={ms:REVIEW_MS,closed:c.now-1000,deaths:0,rate:200000};
+    if (mode==="deferred") v.caution();
+    if (mode==="no motion") moved.length=0;
+    const next=v.direction(pose,moved,c.interactions.model.eligibleOpening);
+    const keep=["one","two","burst","arrived","other destination"].includes(mode);
+    assert.equal(next?.key,keep?key:undefined,mode);
+    if (mode==="arrived") {
+      assert.ok(v.arrived({...record,guid:89,kind:"portal",key,wcid:371,
+        start:c.now-1000,contactAt:c.now-800},prior.cell));
+      const entered=events.find(e=>e.type==="interior-start");
+      assert.equal(entered.approachXp,10000);
+      assert.equal(entered.approachPaid,2);
+      assert.equal(entered.travel,dt);
+      assert.ok(entered.baseline>0 && entered.baseline<10000/5);
+    }
+    assert.equal(m.expeditions[key].history.n,1);
+    assert.equal(m.expeditions[key].history.xp,visit.xp);
+    c.detach();
+  }
+});

@@ -2269,7 +2269,7 @@ export function drivePlayer(c) {
     const passedSites=[];
     const add=(g,priority)=>{
       const d=distance(pose,g);
-      if (supplyChest(g) && c.pack().kitUses>=12 && !social.lootTask() &&
+      if (supplyChest(g) && visits.stocked() && !social.lootTask() &&
           ((coolingExit || roomSearch) && m.places[g.key]?.streak>0 ||
             d>4 && visits.browsed() && !social.seeking())) return;
       if (!field && g.accessLead) g={...g,accessLead:false};
@@ -2453,7 +2453,7 @@ export function drivePlayer(c) {
       const stranded=reachable && !street && crossingsSeen.stranded();
       if (roomSearch && reachable && !stranded && !returns.length && !loading && !busyLoot() &&
           !options.some(g=>g.guid || g.objective || g.interaction || g.contact || g.plan) &&
-          !social.interested(committed) && !c.lastPenalty && m.lossAt==null &&
+          !social.interested(committed) && (!c.lastPenalty || readPenalty()===c.lastPenalty) && m.lossAt==null &&
           hp()>=.95 && stam()>=(visits.rested() ? .7 : .8) && c.pack().kitUses>=6 && clearSpot(pose)) {
         const room=visits.paidRoom(pose,p=>(open || reachable).has(p.objCellId) && clearSpot(p) &&
           !blocked("scout:"+tile(p)));
@@ -2774,7 +2774,7 @@ export function drivePlayer(c) {
       src.tried=src.at;
       m.cooldown.sourceTrial=c.now+600000;
     }
-    if (g.paidRoom) visits.checkedRoom();
+    if (g.paidRoom) visits.checkedRoom(g);
     if (g.untried || g.repeatVisit) m.cooldown.untriedPortal=c.now+60000;
     if (g.accessLead) m.cooldown.accessLead=c.now+600000;
     if (!escape) model.selected(c.goal);
@@ -2931,7 +2931,8 @@ export function drivePlayer(c) {
     // pursue it long after entry. Use the observed cell in both cases.
     if (g.gap) return c.finish("unsafe","unsupported floor");
     const scoutingRoom=g.kind==="scout" && isEnvCellId(g.objCellId);
-    if (g.paidRoom && (visits.leave() || !visits.betweenFights() || !clearSpot(pose) || !clearSpot(g) ||
+    if (g.paidRoom && (visits.leave() || !visits.betweenFights() || !visits.roomReady() ||
+        c.lastPenalty && readPenalty()!==c.lastPenalty || !clearSpot(pose) || !clearSpot(g) ||
         combat.locked || combat.underAttack() || hp()<.9 || stam()<.7 ||
         router.state==="WALK" && !safeViewLeg(pose,router.route?.[router.leg]))) return c.finish("interrupted");
     // The cell can change on the first step, a whole flight above its floor.

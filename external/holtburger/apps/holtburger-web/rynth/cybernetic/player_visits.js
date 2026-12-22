@@ -116,6 +116,36 @@ export function portalVisits(c) {
     for (const b of buckets) if (b.at>=start) xp+=b.xp;
     return pace(xp,c.now-start);
   }
+  // A payment made on the approach is real XP but a poor argument
+  // for abandoning that same approach. Discount a concentrated burst
+  // by the root sum of squares of the 15s payment buckets. One burst
+  // has no independent support. Sustained earnings converge toward
+  // the full field rate. Preserve the comparison made before leaving.
+  function alternative(key) {
+    const rate=baseline();
+    if (!lead?.repeat || key!==lead.key || !lead.earned || rate<=lead.reference ||
+        m.discovery?.outing || lead.start>c.now || c.now-lead.start>=lead.budget) return rate;
+    const start=Math.max(since ?? c.now,c.now-300000);
+    let xp=0,squares=0;
+    for (const b of buckets) if (b.at>=start) {
+      xp+=b.xp;
+      squares+=b.xp*b.xp;
+    }
+    const supported=pace(Math.max(0,xp-Math.sqrt(squares)),c.now-start);
+    return Math.min(rate,Math.max(lead.reference,supported));
+  }
+  // A long approach can empty the five-minute payment window. Keep
+  // the cost of the outdoor time we displaced. Require matching field
+  // and earnings records so an earlier interior cannot price itself.
+  function outdoorRate() {
+    const field=m.strategy?.last, end=m.economy?.last;
+    if (!(field?.ms>=.75*REVIEW_MS && field.ms<=end?.ms && end.ms-field.ms<=2500 &&
+        end.closed<=c.now && c.now-end.closed<=REVIEW_MS && !end.skipped &&
+        end.deaths===0 && field.deaths===0 && field.paid===end.paid &&
+        field.xp===end.linked && Number.isSafeInteger(field.xp) && field.xp>=0 &&
+        Number.isSafeInteger(field.paid) && field.paid>=0 && !!field.xp===!!field.paid)) return;
+    return field.xp*60000/field.ms;
+  }
   function paid(e) {
     if (!(e.gain>0 && e.wcid && e.pose?.objCellId)) return;
     finishWithdrawal("combat");
@@ -128,8 +158,10 @@ export function portalVisits(c) {
         return;
       }
       since ??= c.now;
-      if (lead?.repeat && lead.start<c.now && Number.isSafeInteger(e.gain))
+      if (lead?.repeat && lead.start<c.now && Number.isSafeInteger(e.gain)) {
         lead.earned+=e.gain;
+        lead.paid++;
+      }
       const last=buckets.at(-1);
       if (last && c.now-last.at<15000) last.xp+=e.gain;
       else {
@@ -151,7 +183,15 @@ export function portalVisits(c) {
       const row=cells.get(objCellId) || {paid:0,xp:0};
       cells.delete(objCellId);
       if (cells.size>=16) cells.delete(cells.keys().next().value);
-      cells.set(objCellId,{point:{objCellId,x,y,z},paid:row.paid+1,xp:row.xp+e.gain,at:c.now});
+      // The first payment after a check is evidence for a new visit.
+      // Reaching the room, opening a container or seeing a spawn is not.
+      if (row.checked!=null && !row.paid && c.now>row.checked && c.now-row.checked<=90000)
+        trip.repaid=(trip.repaid || 0)+1;
+      row.point={objCellId,x,y,z};
+      row.paid++;
+      row.xp+=e.gain;
+      row.at=c.now;
+      cells.set(objCellId,row);
     }
   }
   // Price the gaps between the player's own paid wins, including the
@@ -204,6 +244,10 @@ export function portalVisits(c) {
     const result={reason,at:c.now,level:t.level,paid:t.paid,xp:t.xp,inside,duration,travel:t.entered-t.start,
       recovery:t.exit?c.now-t.exit.at:0,lowHp:Math.floor(t.low*100),risk:t.risk,
       baseline:t.baseline,rate:pace(t.xp,duration),...(t.browsing && {browseMs:t.browsing})};
+    if (t.checks>0) {
+      result.roomChecks=t.checks;
+      result.roomsRepaid=t.repaid || 0;
+    }
     const record=m.portals[t.key];
     if (record?.at===t.entered && record.cell===t.cell) {
       record.visit=result;
@@ -227,7 +271,7 @@ export function portalVisits(c) {
     finishWithdrawal("transfer");
     views.clear();
     local=undefined;
-    const prior=baseline(), search=lead;
+    const prior=alternative(g?.key), search=lead;
     lead=undefined;
     outside();
     if (trip) {
@@ -240,9 +284,16 @@ export function portalVisits(c) {
     const start=t?.entrance===g.key || t?.sought===g.key ? t.start :
       search?.key===g.key && search.start<=g.start ? search.start : g.start;
     if (!(start>=0 && start<=c.now)) return;
+    const earlier=search?.key===g.key && start===search.start ? search.outside : undefined;
+    const field=outdoorRate();
+    const comparison=prior>0 || earlier!=null || field!=null ?
+      Math.max(prior,earlier || 0,field || 0) : undefined;
     trip={key:g.key,cell,start,entered:c.now,level:m.level,paid:0,xp:0,
-      low:1,risk:false,baseline:prior,last:c.now};
-    c.emit("interior-start",{travel:c.now-start,baseline:prior});
+      low:1,risk:false,baseline:prior,last:c.now,comparison,
+      penalty:m.vitae===c.lastPenalty ? m.vitae : undefined};
+    c.emit("interior-start",{travel:c.now-start,baseline:prior,
+      ...(search?.key===g.key && start===search.start && search.paid &&
+        {approachXp:search.earned,approachPaid:search.paid})});
   }
   function observe(pose,hp,stamina,quiet,withdrawing=false,defender) {
     if (withdrawal) observeWithdrawal(pose,withdrawing,quiet?undefined:defender);
@@ -300,12 +351,12 @@ export function portalVisits(c) {
     // A one-off withdrawal can end today's visit. A later, inexpensive
     // return still requires a fresh safety window and sufficient stock.
     if (c.lastPenalty>5 || quote?.concern || quote?.n>1)
-      return qualified(key,p,0,quote,Math.max(v.baseline,baseline()));
+      return qualified(key,p,0,quote,Math.max(v.baseline,alternative(key)));
     if (v.reason!=="returned" || v.risk || !(v.paid>=3 && v.inside>0 && v.duration>=v.inside) ||
         !(v.level>0 && m.level>0) ||
         c.now<v.at || c.now-v.at>7200000 || record.life!==m.metrics.deaths ||
         Math.abs(m.level-v.level)>Math.max(1,.2*v.level)) return false;
-    const comparison=Math.max(v.baseline,baseline());
+    const comparison=Math.max(v.baseline,alternative(key));
     return comparison>0 && v.rate>comparison*1.1;
   }
   // A voluntary search needs a way out. A small, currently visible
@@ -351,7 +402,7 @@ export function portalVisits(c) {
   // Compare against a new window, including the cost of getting there.
   function repeatable(key,p,walk=0) {
     if (profitable(key,p) && !walk) return true;
-    return qualified(key,p,walk,expeditions.quote(key,walk),baseline());
+    return qualified(key,p,walk,expeditions.quote(key,walk),alternative(key));
   }
   function qualified(key,p,walk,quote,comparison) {
     const rec=m.portals[key], v=rec?.visit, attempt=m.places[key], death=m.deathSite;
@@ -457,7 +508,9 @@ export function portalVisits(c) {
     const budget=Math.min(REVIEW_MS,Math.max(600000,Math.ceil(1.3*(best.walk || 0))));
     const rec=m.portals[best.key];
     lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,at:c.now,budget,
-      ...(best.repeat && {cell:rec.cell,visit:rec.visit?.at,walk:best.walk,earned:0})};
+      outside:outdoorRate(),
+      ...(best.repeat && {cell:rec.cell,visit:rec.visit?.at,walk:best.walk,earned:0,paid:0,
+        reference:baseline()})};
     const distant=!best.repeat && best.d>144;
     if (distant) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,
@@ -483,13 +536,31 @@ export function portalVisits(c) {
     return !!(trip?.seen && !trip.exit && !trip.risk && trip.low>=.8 && trip.paid>=6 &&
       c.now-trip.last>=30000 && sameInterior(trip.cell,c.bot.host.snap?.pose));
   }
+  function earning() {
+    return trip?.comparison>=0 && pace(trip.xp,c.now-trip.start)>1.15*trip.comparison;
+  }
+  function stocked() {
+    const pack=c.pack?.();
+    if (pack?.kitUses>=12) return true;
+    return !!(trip?.seen && !trip.exit && !trip.risk && trip.paid>=6 && trip.low>=.9 &&
+      pack?.staminaDoses>0 && sameInterior(trip.cell,c.bot.host.snap?.pose) && earning() &&
+      c.lastPenalty>=0 && m.vitae===c.lastPenalty && c.lastPenalty<15 &&
+      supplied({lowHp:Math.floor(trip.low*100)}));
+  }
+  // A recovering player can check a paid room only while the visit
+  // itself shows a stable reserve. No change to pulling or exit rules.
+  function roomReady() {
+    if (!c.lastPenalty) return true;
+    return !!(trip?.paid>=8 && trip.low>=.9 && trip.penalty<15 && c.lastPenalty>0 &&
+      c.lastPenalty<=trip.penalty && m.vitae===c.lastPenalty && m.lossAt==null &&
+      !m.recentDeaths?.some(t=>c.now-t<REVIEW_MS) && stocked());
+  }
   function paidRoom(pose,clear) {
     if (!betweenFights() || leave() || !trip.rooms || c.now-trip.last>=90000 ||
-        trip.paid-(trip.checked || 0)<3 || !(trip.baseline>0) ||
-        pace(trip.xp,c.now-trip.start)<=1.15*trip.baseline) return;
+        trip.paid-(trip.checked || 0)<3 || !earning() || !roomReady()) return;
     let best, high=0;
     for (const [id,r] of trip.rooms) {
-      if (r.paid<3 || id===pose.objCellId || r.at<=(trip.probedAt ?? -1) || c.now-r.at<90000 ||
+      if (r.paid<3 || id===pose.objCellId || c.now-r.at<90000 ||
           c.now-r.at>600000 || !(m.visits[id]>=trip.entered && c.now-m.visits[id]>=90000) ||
           m.danger[id]>c.now || !clear(r.point)) continue;
       const d=distance(pose,r.point);
@@ -499,10 +570,20 @@ export function portalVisits(c) {
     }
     return best;
   }
-  function checkedRoom() {
+  // Spend only this room's receipts. A productive second room keeps
+  // its own claim, but another check always needs three new payments.
+  function checkedRoom(point) {
     if (!trip) return;
     trip.checked=trip.paid;
-    trip.probedAt=c.now;
+    const room=trip.rooms?.get(point?.objCellId);
+    if (!room) {
+      // A check without a matching observation must not grant a retry.
+      trip.rooms?.clear();
+      return;
+    }
+    room.paid=room.xp=0;
+    room.checked=c.now;
+    trip.checks=(trip.checks || 0)+1;
   }
   // A previous life may have seen both ends of a short round trip.
   // Let a healthy visit sample the rooms before prioritizing a trip
@@ -522,6 +603,6 @@ export function portalVisits(c) {
     return true;
   }
   return {paid,arrived,observe,caution,profitable,repeatable,surveyReady,direction,returning,deferTransfer,leave,sight,view,backtrack,
-    betweenFights,paidRoom,checkedRoom,resumeHunt,rested,browsing,browsed,
+    betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }
