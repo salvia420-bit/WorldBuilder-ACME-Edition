@@ -30,7 +30,7 @@ import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
 import { origin, prioritize } from "./learning.js";
-import { advance, balance, engage, fraction, hostile, inspectItem, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, stackPlan, supplyFlags, trade, upgrade } from "./player_policy.js";
+import { advance, balance, countSupply, engage, fraction, hostile, inspectItem, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
 
 const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
 const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
@@ -132,17 +132,17 @@ export function drivePlayer(c) {
     if (key.startsWith("give:") && r.outcome==="success") deliveryAt=Math.max(deliveryAt,r.at);
     if (needsQuest(r.outcome)) c.portalBook.deny(key,r.outcome,r.at);
   }
-  const seen = new Map(), requested = new Map(), picked = new Set(), known = new Map();
+  const seen = new Map(), requested = new Map(), known = new Map();
   // At most one request per 600ms, forgotten after 15s or on travel.
   // The journal gets only interval counts, never the pending IDs.
   const distant=new Map();
   let checks=0, answers=0, alternatives=0, alternativeAnswers=0;
-  let stackAfter=0, kitUses=0, carriedHealth=false, carriedStamina=false;
+  let stackAfter=0, stock=supplyStock(), carriedHealth=false, carriedStamina=false;
   let lootHold, stalledFoe, closestPortal, closestStone, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
   const blocked = key => m.cooldown[key] > c.now;
-  let preparing;
+  let preparing, otherShop;
   function endPreparation(reason) {
     if (!preparing) return;
     emit("travel-ready",{reason,duration:c.now-preparing.start,before:preparing.before,
@@ -229,7 +229,10 @@ export function drivePlayer(c) {
         (h.snap.pose.objCellId>>>16)===(g.objCellId>>>16) && !blocked("exitRoom") && visits.leave())
       missedExit={key:g.key,guid:g.guid,wcid:g.wcid,cell:g.objCellId,at:c.now,until:c.now+60000};
     if (outcome!=="success") m.cooldown[g.key]=Math.max(m.cooldown[g.key] || 0,c.now+(interrupted?8000:60000));
-    if (g.kind==="shop") m.cooldown.market=c.now+180000;
+    if (g.kind==="shop") {
+      m.cooldown.market=c.now+180000;
+      if (g.resupply && outcome==="blocked") allowAlternative(g.key);
+    }
     if (g.kind==="scout" && outcome!=="success") delete m.bearing;
     const afterHop=g.hop && h.snap.pose?.objCellId && !isEnvCellId(h.snap.pose.objCellId) ?
       distance(g.hop,h.snap.pose) : undefined;
@@ -272,9 +275,27 @@ export function drivePlayer(c) {
   c.killed=guid=>seen.get(guid)?.wcid;
   c.measured=guid=>seen.get(guid)?.level;
   const packRoom=()=>h.TryGetPackRoomCached ? h.TryGetPackRoomCached() : h.TryGetPackRoom();
+  function earnedItems() {
+    const goods=m.discovery.goods, picked=new Set();
+    if (!goods || !items.length) return picked;
+    const wanted=new Set(model.active().flatMap(t=>model.targets(t)));
+    const held=new Map(items.map(i=>[i.guid,i]));
+    for (const [id,r] of Object.entries(goods)) {
+      const guid=Number(id), item=held.get(guid);
+      if (!item && c.now-sessionStart<90000) continue;
+      if (!item || item.wcid!==r.wcid || item.itemType!==r.type || item.value!==r.value ||
+          item.stackSize!==1 || r.at>c.now) {
+        delete goods[id];
+        continue;
+      }
+      if (!wanted.has(item.wcid) && !m.kitTypes.includes(item.wcid)) picked.add(guid);
+    }
+    return picked;
+  }
   c.pack=()=>{
     const room=packRoom();
-    return {free:room?.freeItemSlots,main:room?.main?.free,kitUses};
+    return {free:room?.freeItemSlots,main:room?.main?.free,kitUses:stock.kitUses,kits:stock.kits,
+      staminaDoses:stock.staminaDoses};
   };
   function warn(p,local=false) {
     if (!p) return;
@@ -622,7 +643,7 @@ export function drivePlayer(c) {
     items=h.TryGetPlayerInventory();
     social.scan(items);
     known.clear();
-    kitUses=0;
+    stock=supplyStock();
     carriedHealth=carriedStamina=false;
     const combining=h.MergeStacks && h.has?.("MergeStacks")!==false && packRoom()?.freeItemSlots<=12;
     // A long pack can take over a minute to appraise after login. Let
@@ -631,14 +652,14 @@ export function drivePlayer(c) {
     for (const i of items) {
       if (![1,2,4,32,128,0x100,0x2000,0x8000,0x400000].includes(i.itemType) &&
           !(combining && partialStack(i)) && !(h.TryGetObjectDescFlags(i.guid)&supplyFlags) &&
-          !m.kitTypes.includes(i.wcid)) continue;
+          !m.kitTypes.includes(i.wcid) && !(shop?.delivery && shop.delivery.wcid===i.wcid)) continue;
       const row=inspectCarried(i);
       if (row) {
         known.set(i.guid,row);
+        countSupply(stock,row);
         if (row.role==="health") carriedHealth=true;
         if (row.role==="stamina") carriedStamina=true;
         if (row.targetedKit) {
-          if (row.role==="kit") kitUses+=row.charges;
           // Vendor listings can omit the public flags of a carried tool.
           // Remember an appraisal lead only. Never copy a charge or price.
           if (row.wcid && m.kitTypes.length<16 && !m.kitTypes.includes(row.wcid)) m.kitTypes.push(row.wcid);
@@ -721,7 +742,12 @@ export function drivePlayer(c) {
       cap(m.visits,2048); cap(m.places,1024); cap(m.types,512); cap(m.vendors,128); cap(m.portals,128);
       for (const rows of [m.cooldown,m.danger]) for (const key in rows) if (rows[key]<=c.now) delete rows[key];
       const partial=items.filter(partialStack);
+      const burden=h.TryGetBurden?.(), goods=earnedItems();
+      const coins=balance(h,items,0);
       emit("survey",{...survey,appraised:known.size,carried:items.length,
+        ...(Number.isSafeInteger(burden) && burden>=0 && {burdenPercent:burden}),
+        ...(Number.isSafeInteger(coins) && coins>=0 && {coins}),
+        spares:goods.size?spareItems(items,known,goods).length:0,
         ...((checks || answers) && {distant:{checks,answers,alternatives,alternativeAnswers}}),
         ...(live.some(p=>p.kind==="shop" && p.distance<30) && {shopNearby:true}),
         partialStacks:partial.length,extraStacks:partial.length-new Set(partial.map(i=>i.wcid)).size,
@@ -1225,8 +1251,7 @@ export function drivePlayer(c) {
     };
     loot.allowPickup=guid=>{
       if (drop(guid)!=="pickup") return false;
-      model.pickup(guid,loot.corpse,items);
-      if (!social.wantsLoot(guid)) picked.add(guid);
+      model.pickup(guid,loot.corpse,items,social.wantsLoot(guid)==null);
       return true;
     };
   }
@@ -1298,12 +1323,18 @@ export function drivePlayer(c) {
       if (key) m.metrics[key]++;
       if (p.kind==="give" && p.interaction) deliveryAt=c.now;
       if (p.kind==="shop" && !p.interrupted) {
-        shop={guid:p.guid,until:c.now+12000,key:p.key,extra:new Map(),lessons:new Map(),
+        shop={guid:p.guid,until:c.now+12000,opened:c.now,key:p.key,resupply:p.resupply,
+          extra:new Map(),lessons:new Map(),
           stats:{stock:0,singles:0,hints:0,requests:0,appraised:0,supplies:0,orders:0}};
         m.cooldown.market=c.now+180000;
       }
-      if (p.kind==="sell") picked.delete(p.item);
+      if (p.kind==="sell" && m.discovery.goods) delete m.discovery.goods[p.item];
       if (["buy","sell"].includes(p.kind)) {
+        if (shop?.guid===p.guid && shop.key===p.key) {
+          shop.until=Math.min(shop.opened+45000,Math.max(shop.until,c.now+4500));
+          if (p.kind==="buy" && p.supply)
+            shop.delivery={wcid:p.wcid,supply:p.supply,before:p.before};
+        }
         const v=m.vendors[p.key];
         if (v) v.lastTrade={wcid:p.wcid,cost:p.cost,currency:p.currency,at:c.now};
       }
@@ -1320,6 +1351,7 @@ export function drivePlayer(c) {
       }
       if (p.kind!=="door") m.cooldown[p.key]=Math.max(m.cooldown[p.key] || 0,c.now+120000);
       if (["buy","sell"].includes(p.kind)) {
+        if (p.kind==="sell" && m.discovery.goods) delete m.discovery.goods[p.item];
         m.cooldown["trade:"+p.guid]=c.now+3600000;
         closeShop("unconfirmed");
       }
@@ -1469,17 +1501,27 @@ export function drivePlayer(c) {
   // an incoming hit or a new neighbour ends the extra time immediately.
   function finishing(locked,age) {
     const left=locked.targetHp, drop=fight.targetHp-left;
-    if (age>=60000 || fight.probe || m.lossAt!=null || c.lastPenalty || m.pending ||
-        !(hp()>=.9 && stam()>=.6 && left>0 && left<=fight.low && drop>0 &&
-          fight.fallAt<=c.now && c.now-fight.fallAt<5000) ||
-        live.some(p=>p.kind==="creature" && p.guid!==locked.guid && p.distance<12) ||
-        !study.unhurtExchange(locked,fight.start,true)) return false;
+    const noBar=left===-1 && fight.targetHp===-1;
+    if (age>=60000 || fight.probe || m.lossAt!=null || m.pending || hp()<.9 || stam()<.6 ||
+        live.some(p=>p.kind==="creature" && p.guid!==locked.guid && p.distance<12)) return false;
+    if (!noBar && !(left>0 && left<=fight.low && drop>0 &&
+        fight.fallAt<=c.now && c.now-fight.fallAt<5000)) return false;
+    if (c.lastPenalty || noBar || fight.sustained) {
+      const level=levelOf(locked);
+      if (!(hp()>=.95 && level>0 && level<=m.level && level===levelOf(fight)) ||
+          m.types[locked.wcid]?.variable || model.beyondRecovery(level) ||
+          c.lastPenalty && c.lastPenalty!==m.vitae || !study.sustainedExchange(locked,fight.start)) return false;
+      fight.sustained=true;
+    } else if (!study.unhurtExchange(locked,fight.start,true)) return false;
     if (!fight.finishBy) {
-      const remaining=age*left/drop;
-      if (!(remaining<=60000-age)) return false;
-      const extra=Math.min(60000-age,Math.max(4000,Math.ceil(remaining*1.5)));
+      // No estimate from a missing bar. Only allow one brief extension
+      // while actual damage and replies continue. Never renew the clock.
+      const remaining=noBar?null:age*left/drop;
+      if (!noBar && !(remaining<=60000-age)) return false;
+      const extra=Math.min(60000-age,noBar?10000:Math.max(4000,Math.ceil(remaining*1.5)));
       fight.finishBy=c.now+extra;
-      emit("fight-progress",{ms:age,left:Math.round(100*left),expectedMs:Math.round(remaining),extra});
+      emit("fight-progress",{ms:age,extra,...(noBar?{damageOnly:true}:
+        {left:Math.round(100*left),expectedMs:Math.round(remaining)}),...(c.lastPenalty && {vitae:c.lastPenalty})});
     }
     return c.now<fight.finishBy;
   }
@@ -1645,6 +1687,8 @@ export function drivePlayer(c) {
       pinned=undefined;
       escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid,crowdedCare};
       const exchange=locked && study.exchange(locked);
+      if (exchange?.ms>=35000 && locked.targetHp>=0 && locked.targetHp<=1)
+        exchange.left=Math.round(locked.targetHp*100);
       emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,
         ...(exposedCare && {exposedCare:true}),
         ...(unprotected && {unprotected:true}),
@@ -1787,6 +1831,8 @@ export function drivePlayer(c) {
   }
   function closeShop(reason) {
     if (!shop) return;
+    if (shop.resupply && !shop.stats.orders && !shop.stats.supplies &&
+        (reason==="timeout" || reason==="closed")) allowAlternative(shop.key);
     emit("shop-survey",{reason,...shop.stats,extra:shop.extra.size});
     shop=undefined;
   }
@@ -1811,7 +1857,7 @@ export function drivePlayer(c) {
         // two inexpensive unfamiliar listings. Never infer a role or
         // charge count from price, type, or another item's appraisal.
         if (!hinted && extra.get(id)!==item.wcid) {
-          if (kitUses<6 && extra.size<2 && !extra.has(id) && !item.packSlot &&
+          if (stock.kitUses<6 && extra.size<2 && !extra.has(id) && !item.packSlot &&
               item.wcid!==v.alternateCurrencyWcid && due(id) && (!sample || item.value<sample.value))
             sample=item;
           continue;
@@ -1837,11 +1883,25 @@ export function drivePlayer(c) {
       stats.appraised=Math.max(stats.appraised,offers.size);
       stats.supplies=Math.max(stats.supplies,m.vendors[key].offers.length);
       // Allow a promising tool time to answer before spending elsewhere.
-      if (awaitingKit && kitUses<6 && until-c.now>9000 && ![...offers.values()].some(i=>i.role==="kit")) return;
+      if (awaitingKit && stock.kitUses<6 && until-c.now>9000 && ![...offers.values()].some(i=>i.role==="kit")) return;
       const money=balance(h,items,v.alternateCurrencyWcid);
       stats.balanceKnown=Number.isSafeInteger(money) && money>=0;
+      if (stats.balanceKnown && shop.reserve==null) {
+        shop.reserve=Math.ceil(money/2);
+        shop.currency=v.alternateCurrencyWcid;
+      }
+      if (!stats.balanceKnown || shop.currency!==v.alternateCurrencyWcid) return;
+      // Confirm the role of the newly received item before placing
+      // another order, even if the merchant lists an alternative.
+      if (shop.delivery) {
+        const {wcid,supply,before}=shop.delivery;
+        const held=items.filter(i=>i.wcid===wcid);
+        if (!(stock[supply]>before) || !held.length || held.some(i=>known.get(i.guid)?.wcid!==i.wcid)) return;
+        delete shop.delivery;
+      }
       const pack=c.pack();
-      let order=trade(v,h.TryGetVendorProfile(guid),items,known,picked,money,offers,pack.free);
+      let order=trade(v,h.TryGetVendorProfile(guid),items,known,earnedItems(),money,offers,
+        pack.free,shop.reserve,pack.main);
       if (written) stats.written=Math.max(stats.written || 0,written);
       if (written && !order && !stats.orders && !candidate && !sample && !awaitingKit &&
           !blocked("trade:"+guid) && !blocked("marketLesson") && !social.lootTask() &&
@@ -1858,6 +1918,7 @@ export function drivePlayer(c) {
         }
         order=lesson?.order;
       }
+      if (order?.kind==="buy" && money-order.cost<shop.reserve) return;
       if (order && !blocked("trade:"+guid)) {
         if (order.lesson) m.cooldown.marketLesson=c.now+3600000;
         stats.orders++;
@@ -1888,7 +1949,32 @@ export function drivePlayer(c) {
     const uncertain=c.pack().kitUses===0 && !carriedStamina;
     return model.kitLead(p.wcid,level,uncertain,study.cheapWins);
   }
-  const safeShop=p=>p.kind==="shop" && p.distance<30 && c.pack().free>4 && safeEnquiry(p) && suppliesLow();
+  // A wall or a single unhelpful stock list tells us nothing about
+  // another merchant. Permit one different, previously unopened stall.
+  function allowAlternative(key) {
+    if (!blocked("secondShop") && suppliesLow())
+      otherShop={key,until:m.cooldown.market};
+  }
+  const availableShop=(p,key)=>!blocked(key) && !blocked("trade:"+p.guid) &&
+    (!blocked("market") || otherShop?.until===m.cooldown.market && otherShop.key!==key &&
+      !m.vendors[key] && !blocked("secondShop") && p.distance<30 && suppliesLow());
+  function safeShop(p) {
+    if (p.kind!=="shop" || !safeEnquiry(p)) return false;
+    const pose=h.snap.pose;
+    if (!(p.distance<30) && !(p.distance<=60 && depleted() && !isEnvCellId(pose.objCellId) &&
+        hp()>=.95 && stam()>=.8 && !m.discovery.outing && !returns.length && !social.seeking() &&
+        !social.lootTask() && !crossings(pose,p,live,24) && !crossesOpening(pose,p,openings))) return false;
+    const {free,main}=c.pack();
+    if (free>4 && suppliesLow()) return true;
+    // A nearby restock is worthwhile even before an emergency. Keep
+    // the regular field reserve and leave an active trip alone.
+    if (!known.size || c.now-sessionStart<=90000 || m.discovery.outing || returns.length ||
+        social.seeking() || social.lootTask()) return false;
+    if (roomForDrops(free) && (stock.kits<supplyTarget || stock.staminaDoses<supplyTarget)) return true;
+    // Full packs can still make room for a purchase by selling a spare.
+    return (free<=12 || main<=1 || h.TryGetBurden?.()>=100) &&
+      spareItems(items,known,earnedItems()).some(i=>main==null || main>1 || !i.containerId);
+  }
   const sessionStart=c.now;
   function choose(pose,redirect=false) {
     const indoor=isEnvCellId(pose.objCellId);
@@ -2054,9 +2140,9 @@ export function drivePlayer(c) {
           }
         }
         const browse=p.kind==="shop" && !m.vendors[key] && p.distance<=18 && c.now-m.progress>120000;
-        if (p.kind==="shop" && !blocked("market") && !blocked(key) && !blocked("trade:"+p.guid)) {
+        if (p.kind==="shop" && availableShop(p,key)) {
           const resupply=safeShop(p);
-          if (resupply || browse || p.distance<3)
+          if (resupply || !blocked("market") && (browse || p.distance<3))
             add({...p,key,...(resupply && {resupply:true})},resupply?priorities.peer:m.vendors[key]?20:priorities.newShop);
         }
         if (p.kind==="portal" && c.lastPenalty && !visits.surveyReady()) continue;
@@ -2342,14 +2428,18 @@ export function drivePlayer(c) {
       // A hint can be visible yet unreachable or outranked. Keep walking
       // until a different actionable interaction actually wins the choice.
       if (g.key===c.goal.key) return;
-      if (redirect==="attune") {
-        if (g.kind!=="attune") return;
+      if (redirect==="attune" || redirect==="shop") {
+        if (g.kind!==redirect || redirect==="shop" && !g.resupply) return;
         g.passing=true;
       } else if (!g.interaction && !g.contact && !g.returnPortal) return;
       stop();
     }
     if (g.bearing!=null && !escape) m.bearing=g.bearing;
     c.goal={...g,start:c.now,xp:m.lastXp};
+    if (g.kind==="shop" && blocked("market")) {
+      m.cooldown.secondShop=c.now+180000;
+      otherShop=undefined;
+    }
     if (g.forSupplies) {
       const src=m.discovery.sources[g.wcid+":"+g.forSupplies];
       src.tried=src.at;
@@ -2394,10 +2484,14 @@ export function drivePlayer(c) {
     m.cooldown.recall=c.now+900000;
     return issue({kind:"recall",key:"recall",reason},()=>h.RecallToLifestone());
   }
-  // Correct only the walk between rooms on the way to an exit or a
-  // supply chest. The original approach and use have their own checks.
+  // Keep the selected merchant, the final approach and the live
+  // transaction checks. Only the intervening walk can be corrected.
+  const shopWalk=g=>g.kind==="shop" && g.guid && g.wcid && !g.issued && !shop && !m.pending &&
+    isEnvCellId(g.objCellId) && safeEnquiry(g) && live.some(p=>p.kind==="shop" &&
+      p.guid===g.guid && p.wcid===g.wcid && p.objCellId===g.objCellId && distance(p,g)<2);
   const canRoute=(g,final=false)=>optionalWalk(g) ||
-    !final && !g.objective && !g.plan && (supplyChest(g) || leavingPortal(g) || g.kind==="leave" && g.preferGround);
+    !final && !g.objective && !g.plan &&
+      (supplyChest(g) || leavingPortal(g) || shopWalk(g) || g.kind==="leave" && g.preferGround);
   function aroundObstacle(pose,g,leg,final) {
     if (escape || !canRoute(g,final) || combat.locked || combat.underAttack() ||
         !isEnvCellId(pose.objCellId)) return;
@@ -2405,7 +2499,7 @@ export function drivePlayer(c) {
     if (!path) return;
     if (path.kind==="body") g.bodyBlocked=true;
     emit("room-path",{obstacle:path.kind,probes:path.probes,queries:path.queries,steps:path.via.length,
-      ...(path.touching && {touching:true})});
+      ...(path.touching && {touching:true}),...(g.kind==="shop" && {shop:true})});
     // The route assumes a continuous level floor. A measured gap with no
     // supported alternative is a reason to skip this optional walk.
     if (path.kind==="floor" && !path.via.length) return null;
@@ -2643,7 +2737,7 @@ export function drivePlayer(c) {
     }
     if (g.kind==="shop" && target?.kind==="shop" && target.distance<=2.3) {
       m.vendors[g.key]??={...coord(g),at:c.now};
-      return issue({kind:g.kind,key:g.key,guid:g.guid},()=>h.UseObject(g.guid));
+      return issue({kind:g.kind,key:g.key,guid:g.guid,...(g.resupply && {resupply:true})},()=>h.UseObject(g.guid));
     }
     const doors=passage.observe(live);
     if (passage.handle(graph,pose,doors,stop,issue)) return;
@@ -2934,6 +3028,12 @@ export function drivePlayer(c) {
       // Keep the route intact unless the stone wins.
       g.checkedStone=true;
       choose(pose,"attune");
+    } else if (freeWalk && g.kind==="scout" && !g.checkedMarket && !g.issued && !g.outing &&
+        !g.frontier?.entrance && !g.relief && !m.discovery.outing && !loading && isFreeWalk(g) &&
+        depleted() && !social.lootTask() && !social.seeking() &&
+        live.some(p=>p.kind==="shop" && availableShop(p,objectKey(p)) && safeShop(p))) {
+      g.checkedMarket=true;
+      choose(pose,"shop");
     }
     if (c.now>=nextRaise && router.state!=="WALK") {
       nextRaise=c.now+5000;

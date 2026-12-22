@@ -105,6 +105,15 @@ function inspectSnapshot(h,item,a) {
   const lesson=item.itemType===0x2000 && (props.dids?.Spell ?? props.dids?.[28] ??
     h.TryGetObjectDataIdProperty?.(guid,28));
   const conversion=props.floats?.ManaConversionMod ?? props.floats?.[144];
+  // A miscellaneous object must explicitly be unusable before a
+  // plain duplicate can be considered for sale. Missing flags do not
+  // qualify it. Do not trade magic, crafted or modified equipment.
+  const inert=item.itemType===128 && prop(16,"ItemUseable")===1 && !charges && !booster &&
+    !boost && !kit && !item.validLocations && !prop(9,"ValidLocations");
+  const special=!!(props.dids?.Spell || props.dids?.[28] || props.ints?.RareId || props.ints?.[17] ||
+    props.ints?.ItemSpellcraft || props.ints?.[106] || props.ints?.ItemMaxMana || props.ints?.[108] ||
+    props.ints?.NumTimesTinkered || props.ints?.[171] || props.strings?.TinkerName || props.strings?.[39] ||
+    props.strings?.CraftsmanName || props.strings?.[25] || props.strings?.ScribeName || props.strings?.[8]);
   // A healer's boost is a skill modifier. Use the disclosed vital and
   // the remaining charges, even if the object also carries a food flag.
   // Keep the ordinary healer default on clients that omit the vital.
@@ -119,6 +128,7 @@ function inspectSnapshot(h,item,a) {
     else if (booster===4) role="stamina";
   }
   return { ...item, flags, protectedItem, role, boost, charges, targetedKit:!!role && kit>0,
+    ...(inert && {inert:true}),...(special && {special:true}),
     validLocations:item.validLocations || prop(9,"ValidLocations"),
     requirements:wieldRequirements(prop), armor:prop(28,"ArmorLevel"),
     ...(Number.isFinite(conversion) && {conversion}),
@@ -165,11 +175,33 @@ export const roomForDrops=free=>free>8;
 // The category and the public description use different bit fields.
 // Food and healer flags can prompt an appraisal in any ordinary category.
 export const supplyFlags=0x18000;
-function needSupply(known,role) {
-  let supply=0;
-  for (const stock of known.values()) if (stock.role===role)
-    supply+=role==="kit" || stock.targetedKit ? stock.charges : stock.stackSize || 1;
-  return supply<(role==="kit"?12:4);
+// Pack targets count tools and doses. The remaining uses on a tool
+// still matter when deciding whether to travel, fight or treat a wound.
+export const supplyTarget=12;
+export function countSupply(stock,row) {
+  if (row.protectedItem || row.equipMask || !row.role) return;
+  if (row.targetedKit) {
+    if (!(Number.isSafeInteger(row.charges) && row.charges>0)) return;
+    if (row.role==="kit") { stock.kits++; stock.kitUses+=row.charges; }
+    else if (row.role==="stamina") stock.staminaUses+=row.charges;
+    return;
+  }
+  const n=row.stackSize ?? 1;
+  if (!(Number.isSafeInteger(n) && n>0)) return;
+  if (row.role==="stamina") stock.staminaDoses+=n;
+  else if (row.role==="health") stock.healthDoses+=n;
+}
+export function supplyStock(known) {
+  const stock={kits:0,kitUses:0,staminaDoses:0,healthDoses:0,staminaUses:0};
+  if (known) for (const row of known.values()) countSupply(stock,row);
+  return stock;
+}
+function needSupply(stock,row) {
+  if (!row?.role || row.protectedItem || row.equipMask) return false;
+  if (row.role==="kit") return row.targetedKit && row.charges>0 && stock.kits<supplyTarget;
+  if (row.role==="stamina") return row.targetedKit ? row.charges>0 && stock.staminaUses<4 :
+    stock.staminaDoses<supplyTarget;
+  return row.role==="health" && stock.healthDoses<4;
 }
 export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes) {
   const type=h.TryGetObjectIntProperty(guid,1);
@@ -202,51 +234,91 @@ export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes) {
     const next=upgrade([...competing,row],candidates,stats,()=>false);
     return next?.guid===guid?"pickup":"skip";
   }
-  return row.role && needSupply(known,row.role)?"pickup":"skip";
+  return row.role && needSupply(supplyStock(known),row)?"pickup":"skip";
 }
 
 export function balance(h, items, currency) {
   if (currency) return items.filter(i=>i.wcid===currency).reduce((n,i)=>n+i.stackSize,0);
-  const value = h.TryGetObjectIntProperty(h.GetPlayerId(),20);
+  const guid=h.GetPlayerId?.();
+  const value = guid ? h.TryGetObjectIntProperty?.(guid,20) : undefined;
   if (Number.isSafeInteger(value) && value >= 0) return value;
   const coins = items.filter(i=>i.itemType===64);
   if (new Set(coins.map(i=>i.wcid)).size!==1 || coins.some(i=>!(i.value>0))) return;
   return coins.reduce((n,i)=>n+i.value,0);
 }
 
+// One verified receipt and a fresh appraisal are necessary to offer a
+// spare. A remembered class, label, price or inventory position alone
+// is never sale authority. Keep the last copy and all usable supplies.
+export function spareItems(items,known,loot) {
+  const keep=other=>other && !other.protectedItem && !other.special && !other.role && !other.lesson &&
+    !other.attuned && !other.bonded && !other.requiresBackpackSlot && !other.itemsCapacity &&
+    !other.containersCapacity && !(other.maxStackSize>1);
+  return items.filter(item=>{
+    const row=known.get(item.guid);
+    if (!loot.has(item.guid) || !keep(row) || row.flags==null || row.guid!==item.guid ||
+        row.wcid!==item.wcid || !item.wcid || item.equipMask || item.stackSize!==1 ||
+        ![1,2,4,128].includes(item.itemType) || !(item.value>0)) return false;
+    return items.some(i=>{
+      if (i.guid===item.guid || i.wcid!==item.wcid || i.itemType!==item.itemType ||
+          i.validLocations!==item.validLocations) return false;
+      const other=known.get(i.guid);
+      if (!keep(other) || other.guid!==i.guid || other.wcid!==i.wcid) return false;
+      if (item.itemType===128) return !i.equipMask && !i.validLocations && i.stackSize===1 &&
+        i.value===item.value && i.name && i.name===item.name && row.flags===other.flags &&
+        row.inert && other.inert && (!loot.has(i.guid) || i.guid<item.guid);
+      if (!i.equipMask) return false;
+      if (item.itemType===1) return row.damage>0 && other.damage>=row.damage && other.skill===row.skill &&
+        row.variance>=0 && other.variance<=row.variance;
+      return row.armor>0 && other.armor>=row.armor;
+    });
+  });
+}
+
 // Limit exposure to a single unit, keep a reserve and stop trading on a
 // discrepant receipt. The next session must open the vendor again.
-export function trade(vendor, profile, items, known, loot, money, offers, free) {
+export function trade(vendor, profile, items, known, loot, money, offers, free, reserve=0, main) {
   if (!Number.isSafeInteger(money) || money<0 || !vendor || vendor.alternateCurrencyWcid == null) return;
   const currency = vendor.alternateCurrencyWcid;
-  let purchase;
+  const stock=supplyStock(known);
+  let purchase, best=-Infinity;
   for (const i of vendor.items) {
     const row = offers.get(i.itemGuid);
     if (!row?.role || row.protectedItem || row.wcid!==i.wcid || !i.wcid || i.wcid===currency || !i.itemGuid ||
-        !needSupply(known,row.role) || ((row.role==="kit" || row.targetedKit) && !(row.charges>0)) ||
+        !needSupply(stock,row) ||
         !(vendor.sellMultiplier>0 && i.value>0 && free>4) || i.stackSize!==1) continue;
     const cost = vendorPurchasePrice(i,vendor,1);
-    const count = items.filter(x=>x.wcid===i.wcid).reduce((n,x)=>n+x.stackSize,0);
-    if (Number.isSafeInteger(cost) && cost>0 && cost<=money/5 && count<2) {
-      const order={kind:"buy",item:i.itemGuid,wcid:i.wcid,currency,money,cost,count};
-      if (row.role==="kit") return order;
-      purchase ??= order;
+    const same=items.filter(x=>x.wcid===i.wcid);
+    const count=same.reduce((n,x)=>n+x.stackSize,0);
+    // A delivery can arrive before its appraisal. Wait for the new
+    // item's own role and quantity before buying this type again.
+    if (!Number.isSafeInteger(count) || count<0 ||
+        same.some(x=>known.get(x.guid)?.wcid!==x.wcid)) continue;
+    if (Number.isSafeInteger(cost) && cost>0 && cost<=money/5 && money-cost>=reserve &&
+        (main==null || main>1)) {
+      const priority=row.role==="kit" ? (stock.kitUses<6?5:3) :
+        row.role==="stamina" && !row.targetedKit ? (stock.staminaDoses?2:4) : 1;
+      const value=priority+1/(1+cost/(row.targetedKit?row.charges:1));
+      if (value<=best) continue;
+      best=value;
+      const supply=row.role==="kit"?"kits":row.role==="health"?"healthDoses":
+        row.targetedKit?"staminaUses":"staminaDoses";
+      purchase={kind:"buy",item:i.itemGuid,wcid:i.wcid,currency,money,cost,count,supply,before:stock[supply]};
     }
   }
-  if (purchase) return purchase;
-  if (currency || !(vendor.buyMultiplier>0) || !profile || profile.vendorGuid!==vendor.vendorGuid) return;
-  for (const item of items) {
-    const row = known.get(item.guid);
-    if (!loot.has(item.guid) || !row || row.protectedItem || row.flags == null || item.equipMask ||
-        item.stackSize!==1 || ![1,2,4].includes(item.itemType) || !(item.value>0) ||
-        !(item.itemType & profile.buyAcceptCategories) || !(item.value >= profile.minValue && item.value <= profile.maxValue) ||
-        !items.some(i=>i.equipMask && i.itemType===item.itemType && i.wcid===item.wcid &&
-          i.validLocations===item.validLocations && (item.itemType===1 ?
-          known.get(i.guid)?.damage>=row.damage : known.get(i.guid)?.armor>=row.armor))) continue;
+  if (purchase && (best>=5 || roomForDrops(free))) return purchase;
+  if (currency || !(vendor.buyMultiplier>0) || !profile || profile.vendorGuid!==vendor.vendorGuid) return purchase;
+  let sale;
+  for (const item of spareItems(items,known,loot)) {
+    if (main!=null && main<=1 && item.containerId) continue;
+    if (!(item.itemType & profile.buyAcceptCategories) ||
+        !(profile.hasNoMin===true || item.value>=profile.minValue) ||
+        !(profile.hasNoMax===true || item.value<=profile.maxValue)) continue;
     const credit = vendorSaleCredit(item,vendor,1);
-    if (Number.isSafeInteger(credit) && credit>0)
-      return {kind:"sell",item:item.guid,wcid:item.wcid,currency,money,cost:-credit,count:1};
+    if (Number.isSafeInteger(credit) && credit>0 && (!sale || credit>-sale.cost))
+      sale={kind:"sell",item:item.guid,wcid:item.wcid,currency,money,cost:-credit,count:1};
   }
+  return sale || purchase;
 }
 
 // Reclaim one occupied slot without throwing anything away. Only compare
@@ -318,6 +390,7 @@ export function receipt(order, items, known, stats, money) {
     }
     case "buy":
     case "sell": {
+      if (order.interrupted || order.refused || order.errorCode) return false;
       const changed = order.kind==="buy" ?
         items.filter(i=>i.wcid===order.wcid).reduce((n,i)=>n+i.stackSize,0)===order.count+1 :
         !items.some(i=>i.guid===order.item);

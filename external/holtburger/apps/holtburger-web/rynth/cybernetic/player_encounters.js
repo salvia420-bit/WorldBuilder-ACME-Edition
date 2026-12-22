@@ -385,6 +385,7 @@ export function encounters(c,onAttack) {
     if (!matched || actor.guid!==fight.guid || actor.wcid!==fight.wcid) return;
     if (a.dir==="in") {
       observeSource(fight,a,prior);
+      if (a.outcome!=="hit") fight.lastDefence=c.now;
       v[index[a.mode]]++;
       if (a.outcome==="hit") {
         v[index.received]++; v[index.taken]+=a.damage;
@@ -602,6 +603,17 @@ export function encounters(c,onAttack) {
     return v[index.landed]>0 && v[index.damage]>0 &&
       v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic]>0;
   }
+  // A much stronger case is needed during recovery or without a
+  // health reading. Require fresh replies on both sides of one lock.
+  function sustainedExchange(actor,start) {
+    const f=fight;
+    if (!unhurtExchange(actor,start,true) || f.switched || c.now-f.lastDamage>=3500 ||
+        !(f.lastDefence<=c.now && c.now-f.lastDefence<5000)) return false;
+    const v=f.v, landed=v[index.landed];
+    const missed=v[index.evaded]+v[index.missed]+v[index.resisted]+v[index.terrain]+v[index.fizzles];
+    return landed>=8 && landed>=3*missed &&
+      v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic]>=6;
+  }
   // Price every hit during this lock, including damage that could not
   // be assigned to the selected attacker. Use the larger observation
   // when the health event and combat message describe the same loss.
@@ -658,7 +670,7 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,
-    checking,unhurtExchange,steadyDefence,onlyRetreats,retreatCost,inexpensiveDefence,cheapWins,
+    checking,unhurtExchange,sustainedExchange,steadyDefence,onlyRetreats,retreatCost,inexpensiveDefence,cheapWins,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

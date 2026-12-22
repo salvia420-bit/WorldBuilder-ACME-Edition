@@ -287,7 +287,7 @@ export function discovery(c) {
     c.emit("searched",{wcid:visit.wcid,dry,taken,early});
     return early;
   }
-  function pickup(guid,corpse,items) {
+  function pickup(guid,corpse,items,ordinary=false) {
     if (!corpse || host.GetGroundContainerId?.()!==corpse ||
         !host.GetContainerContents?.(corpse)?.includes(guid) || items.some(i=>i.guid===guid)) return;
     const wcid=host.TryGetObjectWcid(guid);
@@ -296,14 +296,24 @@ export function discovery(c) {
     // still need an isolated kill and an actual inventory receipt.
     const source=lastKill?.alone ? corpseSource(corpse)?.wcid : undefined;
     const nameOnItem=clean(host.TryGetObjectName(guid));
-    picks.set(guid,{wcid,at:c.now,source,corpse,label:nameOnItem.length>=3?fingerprint(nameOnItem):null});
+    picks.set(guid,{wcid,at:c.now,source,corpse,ordinary,label:nameOnItem.length>=3?fingerprint(nameOnItem):null});
   }
   function observe(items) {
     for (const [guid,p] of picks) {
       if (c.now-p.at>10000) { picks.delete(guid); continue; }
-      if (!items.some(i=>i.guid===guid && i.wcid===p.wcid)) continue;
+      const item=items.find(i=>i.guid===guid && i.wcid===p.wcid);
+      if (!item) continue;
       picks.delete(guid);
       acquired(p.wcid,null,"loot");
+      // Sale provenance only. Record a personally received singleton,
+      // even when overlapping kills leave its source uncertain. Neither
+      // the offer nor the completed pickup authorizes a future sale.
+      if (p.ordinary && !item.equipMask && item.stackSize===1 && item.value>0 &&
+          [1,2,4,128].includes(item.itemType) && !item.attuned && !item.bonded) {
+        const goods=db.goods ??= {};
+        goods[guid]={wcid:p.wcid,type:item.itemType,value:item.value,at:c.now};
+        trim(goods,128);
+      }
       if (!p.source) continue;
       const key=p.source+":"+p.wcid;
       const e=db.sources[key] ??= {creature:p.source,item:p.wcid,n:0,label:p.label};
