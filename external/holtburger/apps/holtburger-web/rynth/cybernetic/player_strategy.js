@@ -47,23 +47,53 @@ export function groundQuote(row,prior,now,approach=0) {
 
 // Compute a directional preference from visited neighbours. No
 // unoccupied block gets a predicted inhabitant, route or payout.
-export function neighbourhood(db,block,now,reference) {
+export function neighbourhood(db,block,now,reference,level) {
   if (!(reference>0) || !db?.blocks) return 0;
   let total=0,weight=0;
+  let crossings=0, ms=0, weightedMs=0, xp=0, paid=0, earning=0, support=0, danger=false;
   const a=block>>>8, b=block&255;
   for (let i=Math.max(0,a-1);i<=Math.min(254,a+1);i++)
     for (let j=Math.max(0,b-1);j<=Math.min(254,b+1);j++) {
       const r=db.blocks[i*256+j];
-      if (!r || now<r.at || now-r.at>=horizon || !(r.ms>=MINUTE || r.retreats || r.deaths)) continue;
+      if (!r || !(now>=r.at && now-r.at<horizon)) continue;
+      const w=unit(1-(now-r.at)/horizon)/(1+Math.abs(i-a)+Math.abs(j-b));
+      if (r.ms<MINUTE && !r.retreats && !r.deaths) {
+        // Short crossings are usually all the evidence available at a
+        // frontier. Count each visited neighbour once. No single quick
+        // pass or isolated payout can attract a new expedition.
+        if (i===a && j===b || !(r.ms>=5000) || level && r.level!==level ||
+            !Number.isSafeInteger(r.paid) || r.paid<0 || !Number.isSafeInteger(r.xp) ||
+            r.xp<0 || (r.xp>0)!==(r.paid>0)) continue;
+        crossings++;
+        ms+=r.ms;
+        weightedMs+=w*r.ms;
+        xp+=w*r.xp;
+        paid+=r.paid;
+        if (r.paid) earning++;
+        support+=w;
+        continue;
+      }
       const quote=groundQuote(r,reference,now);
       if (!quote) continue;
-      const w=unit(1-(now-r.at)/horizon)/(1+Math.abs(i-a)+Math.abs(j-b));
       const bad=r.deaths || r.retreats>r.paid;
+      if (bad || r.retreats) danger=true;
       const tilt=bad ? -1 : r.paid>=3 ? 2*unit(quote.value/(2*reference))-1 :
         -unit(r.ms/(3*MINUTE))*(r.paid===0?1:.4);
       total+=tilt*w;
       weight+=w;
     }
+  // Do not average away a known retreat or death. Fade both the
+  // contribution and its confidence as the neighbourhood ages.
+  if (!danger && crossings>=3 && ms>=MINUTE && weightedMs>0) {
+    const ratio=hourly(xp,weightedMs)/reference;
+    const tilt=ratio<1 ? ratio-1 : paid>=3 && earning>=2 ? unit(ratio-1)*unit(paid/6) : 0;
+    if (tilt) {
+      // Empty passages cannot make a poor direction look better.
+      const prior=total/Math.max(.75,weight);
+      const pooled=(total+tilt*support*unit(ms/(3*MINUTE)))/Math.max(.75,weight+support);
+      return !paid ? Math.min(prior,pooled) : pooled;
+    }
+  }
   return total/Math.max(.75,weight);
 }
 
@@ -192,6 +222,34 @@ export function strategy(c) {
     if (b==null || !e.wcid || !(Number.isSafeInteger(e.gain) && e.gain>0)) return;
     payment={block:b,gain:e.gain,p:site(e.pose),low:!!(level>0 && level<.7*m.level)};
   }
+  // One actual stop of a free walk, charged to the ground beneath
+  // the character. Do not mark an obstructing creature's block visited.
+  function obstruct(pose,p) {
+    if (!current || outdoor(pose)!==current.block || outdoor(p)==null ||
+        p.kind!=="creature" || !p.guid || !p.wcid || !(m.level>0)) return;
+    const prior=m.types?.[p.wcid];
+    const level=p.level ?? (!prior?.variable && prior?.level===p.estimate ? p.estimate : undefined);
+    const reason=Number.isSafeInteger(level) && level>1.2*m.level ? "higher" :
+      p.avoid || p.costly ? "risk" : level>0 ? "recovery" : "unknown";
+    const stops=db.window.obstacles ??= {};
+    stops[reason]=(stops[reason] || 0)+1;
+    if (reason==="higher") touch(current.block).overAt=c.now;
+  }
+  function overmatched(state) {
+    const last=Math.max(db.lastPaid ?? 0,m.economy?.productive ?? 0);
+    if (!(state.vitae>=0 && state.vitae<15 && state.vitae===(m.vitae ?? 0) &&
+        state.health>=.95 && state.stamina>=.8 && state.stock>=6 &&
+        db.lastPaid>0 && c.now-last>=SPAN)) return false;
+    const death=m.recentDeaths?.at(-1);
+    if (death!=null && c.now-death<10*MINUTE) return false;
+    let blocks=0;
+    for (const key in db.blocks) {
+      const r=db.blocks[key];
+      if (r.level===m.level && r.overAt>last && (death==null || r.overAt>death) &&
+          r.overAt<=c.now && c.now-r.overAt<REVIEW_MS && ++blocks>=3) return true;
+    }
+    return false;
+  }
   function sample(pose,continuous,newBlock) {
     const ms=c.now-at, b=outdoor(pose);
     at=c.now;
@@ -259,6 +317,7 @@ export function strategy(c) {
       if (boundary && w.ms>0) {
         const {ms,xp,paid,low,newMs,visits,retreats,deaths}=w;
         db.last={ms,xp,paid,low,newMs,visits,retreats,deaths,rate:Math.round(hourly(xp,ms)),
+          ...(w.obstacles && {obstacles:w.obstacles}),
           ...(prior && {mode:prior.mode,expected:prior.value})};
         c.emit("strategy-review",db.last);
       }
@@ -294,7 +353,9 @@ export function strategy(c) {
     if (!p || !current || p.start>c.now || c.now-p.start>=REVIEW_MS ||
         state.vitae>=20 || state.health<.9 || state.vitae>=10 && state.stock===0 ||
         state.stamina<.65 || m.lossAt!=null || m.recentDeaths?.some(t=>c.now-t<120000)) return;
-    if (tactical && tactical.block===current.block && tactical.returning===!!target) return tactical;
+    const shift=p.mode==="explore" && !target && overmatched(state);
+    if (tactical && tactical.block===current.block && tactical.returning===!!target &&
+        !!tactical.overmatched===shift) return tactical;
     const row=db.blocks[current.block];
     const local=groundQuote(row,p.reference,c.now);
     const score=local?.confidence>=.5 ? local.value : 0;
@@ -304,8 +365,9 @@ export function strategy(c) {
     const explore=p.mode==="explore" && !harvest && p.reference>0;
     const expansion=explore ? unit(p.bonus/p.reference) : 0;
     tactical={at:c.now,block:current.block,reference:p.reference,mode:harvest?"hunt":explore?"explore":"free",
+      ...(explore && shift && {overmatched:true}),
       local:score,expansion,search:Math.max(0,p.estimate-p.risk),returning:!!target};
     return tactical;
   }
-  return {tick,paid,loss,transfer,direction,intent,cancel};
+  return {tick,paid,loss,transfer,direction,intent,cancel,obstruct};
 }

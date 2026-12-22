@@ -3,6 +3,7 @@ import { openSea, crossesSea } from "../../app/terrain_water.js";
 import { distance, emptyTrail, outdoorTile, trailOverlap } from "./trail.js";
 import { roomToExplore } from "./player_encounters.js";
 import { neighbourhood } from "./player_strategy.js";
+import { REVIEW_MS } from "./player_economy.js";
 
 const unit=x=>Math.max(0,Math.min(1,x));
 const position=p=>worldXY(p.objCellId,p.x,p.y);
@@ -198,27 +199,31 @@ export function closesOn(dx,dy,rx,ry,clearance) {
 // They can rank another step, never supply an actor or mark a whole area.
 export function interruptedApproaches() {
   const recent=new Map();
-  const turns=[];
+  const turns=[], stalls=[];
   let heading;
   function clearAll() {
     recent.clear();
     turns.length=0;
+    stalls.length=0;
     heading=undefined;
   }
-  function mark(now,pose,step,hard) {
+  function mark(now,pose,step,hard,notice) {
     if (isEnvCellId(pose.objCellId) || isEnvCellId(step.objCellId)) return;
     const [x,y]=position(pose), [u,v]=position(step);
-    let count=0;
+    let count=0, nearest, range=Infinity;
     for (const p of hard) {
       if (!p.guid || !p.wcid || p.kind!=="creature" || isEnvCellId(p.objCellId)) continue;
       const [a,b]=position(p);
       if (!closesOn(u-x,v-y,a-x,b-y,48)) continue;
+      const d=Math.hypot(a-x,b-y);
+      if (d<range) {range=d;nearest=p;}
       recent.delete(p.guid);
       if (recent.size===8) recent.delete(recent.keys().next().value);
       recent.set(p.guid,{x:a,y:b,wcid:p.wcid,at:now,seen:now});
       count++;
     }
     if (count && turns.at(-1)?.at!==now) {
+      if (nearest) notice?.(nearest);
       const d=Math.hypot(u-x,v-y);
       turns.push({x,y,dx:(u-x)/d,dy:(v-y)/d,at:now});
       if (turns.length>12) turns.shift();
@@ -288,7 +293,8 @@ export function interruptedApproaches() {
       net=Math.hypot(x-a,y-b);
       u=a; v=b; at=p.at;
     }
-    if (!heading && !(walked>=280 && now-at>=60000 && net<=.35*walked && net<=144)) return;
+    const circling=walked>=280 && now-at>=60000 && net<=.35*walked && net<=144;
+    if (!heading && !circling) return;
     const avoid=outdoorWarnings(m,now);
     let best,score=-Infinity,aim;
     for (const q of ranked) {
@@ -315,10 +321,54 @@ export function interruptedApproaches() {
     }
     if (!best) return;
     heading ??= {x,y,...aim,start:now};
+    // A slow but successful detour needs room. Require independent
+    // bouts of aimless walking and new stops before considering recall.
+    while (stalls.length && (stalls[0].at<since || now-stalls[0].at>420000 ||
+        stalls[0].at>now)) stalls.shift();
+    const last=stalls.at(-1);
+    if (circling && (!last || now-last.at>=60000) &&
+        blocked.filter(p=>p.at>(last?.at ?? since)).length>=2) {
+      stalls.push({x,y,at:now});
+      if (stalls.length>8) stalls.shift();
+    }
+    const nearby=stalls.filter(p=>Math.hypot(x-p.x,y-p.y)<=240);
+    const exhausted=now-since>=300000 && nearby.length>=4 && now-nearby.at(-1).at<=30000 &&
+      !first.frontier?.continuing && knownBlock(map,landblockOf(best.objCellId));
     return {...best,detourHeading:{walked:Math.round(walked),net:Math.round(net),
+      ...(exhausted && {stalls:nearby.length,span:now-nearby[0].at}),
       interrupted:blocked.length,changed:first!==best}};
   }
   return {mark,observe,crosses,alternative,departure,clear:clearAll};
+}
+
+// Only a confirmed binding can provide an alternative to an exhausted
+// search. The landing must offer room to explore and be clear of known
+// danger. The caller checks current footing, enemies and active work.
+export function detourRecall(m,pose,step,now) {
+  const h=step?.detourHeading, home=m.sanctuary, map=m.discovery?.blocks;
+  const last=Math.max(m.economy?.productive ?? m.metrics?.lastXpMs ?? now,m.strategy?.lastPaid ?? 0);
+  if (!(h?.stalls>=4 && h.span>=180000 && step.kind==="scout" &&
+      map?.words && map.last>=0 && now-map.last>=300000 && last>=0 && now-last>=REVIEW_MS &&
+      home?.wcid>0 && home.at>=0 && home.at<now-h.span && now-home.at<6*3600000) ||
+      m.lossAt!=null || m.discovery.outing || m.recentDeaths?.some(t=>now-t<REVIEW_MS) ||
+      m.cooldown?.recall>now || m.cooldown?.detourRecall>now || step.relief || step.guid ||
+      step.objective || step.plan || step.frontier?.crossing) return;
+  for (const p of [pose,step,home]) {
+    const id=p?.objCellId, cell=id&65535;
+    if (!(Number.isSafeInteger(id) && id>0 && id<=0xffffffff && cell>=1 && cell<=64 &&
+        p.cellResolved!==false && validBlock(id>>>16) && knownBlock(map,id>>>16) &&
+        p.x>=0 && p.x<192 && p.y>=0 && p.y<192 && Number.isFinite(p.z)) ||
+        m.danger[tileOf(p)]>now || m.cooldown?.[tileOf(p)]>now) return;
+  }
+  const [x,y]=position(home), [u,v]=position(pose), dist=Math.hypot(u-x,v-y);
+  if (dist<768 || outdoorWarnings(m,now).some(([a,b])=>Math.hypot(a-x,b-y)<144)) return;
+  let fresh=0;
+  const i=home.objCellId>>>24, j=home.objCellId>>>16&255;
+  for (let a=Math.max(i-2,0);a<=Math.min(i+2,side-1);a++)
+    for (let b=Math.max(j-2,0);b<=Math.min(j+2,side-1);b++)
+      if (!knownBlock(map,a*256+b)) fresh++;
+  if (fresh>=3) return {kind:"recall",key:"recall",reason:"exhausted detours",bound:home.at,
+    stalls:h.stalls,span:h.span,range:Math.round(dist),fresh};
 }
 
 // Compare directions only when picking the next unoccupied block.
@@ -355,6 +405,50 @@ function frontierMargin(m,x,y,now,siteLevel,avoid) {
   const dx=a*high.x-b*low.x, dy=a*high.y-b*low.y;
   const length=Math.hypot(dx,dy);
   if (length>=.25) return {x:48*dx/Math.max(1,length),y:48*dy/Math.max(1,length)};
+}
+
+// A succession of over-level stops can put the search on the wrong
+// side of a difficulty gradient. Only the character's own receipts can
+// suggest which way to turn. Keep one vote per occupied block and stop
+// using distant evidence well before reaching the old hunting ground.
+function earningSide(m,x,y,now,siteLevel,avoid) {
+  const db=m.encounters, start=db?.levelPace?.start, died=m.recentDeaths?.at(-1);
+  const penalty=m.vitae ?? 0;
+  if (!siteLevel || !(penalty>=0 && penalty<15) || m.lossAt!=null || died!=null && now-died<600000 ||
+      !(m.level>0 && start?.level===m.level && start.at>=0 && start.at<=now)) return;
+  const paid=db.paid-start.paid, xp=db.xp-start.linkedXp;
+  if (!(Number.isSafeInteger(paid) && paid>=64 && Number.isSafeInteger(xp) && xp>0)) return;
+  const votes=new Map(), horizon=6*3600000;
+  for (const key in m.sites) {
+    const p=m.sites[key], cell=p.objCellId&65535, b=landblockOf(p.objCellId);
+    if (!(Number.isSafeInteger(p.objCellId) && p.objCellId>0 && p.objCellId<=0xffffffff &&
+        cell>=1 && cell<=64 && p.cellResolved!==false && validBlock(b) && knownBlock(m.discovery.blocks,b) &&
+        p.x>=0 && p.x<192 && p.y>=0 && p.y<192 && p.kills>=1 && p.xp>0 &&
+        p.at<=now && now-p.at<horizon && p.at>=start.at) ||
+        died!=null && p.at<=died || m.danger[key]>now || tileOf(p)!==key) continue;
+    const [a,bY]=position(p), dx=a-x, dy=bY-y, d=Math.hypot(dx,dy);
+    if (!(d>768) || avoid.some(([u,v])=>Math.hypot(u-a,v-bY)<144)) continue;
+    const prior=votes.get(b);
+    if (prior && prior.at>=p.at) continue;
+    const level=siteLevel(p), gain=p.kills===1 ? p.xp : p.lastGain;
+    const eligible=Number.isSafeInteger(level) && level>0 && level<=m.level*(1-penalty/100) &&
+      Number.isSafeInteger(gain) && gain>=xp/paid && gain<=p.xp;
+    const w=eligible ? (1-(now-p.at)/horizon)/(1+d/3840) : 0;
+    votes.set(b,{at:p.at,w,x:dx/d,y:dy/d});
+  }
+  let east=0,north=0,weight=0,squares=0,n=0;
+  for (const vote of votes.values()) if (vote.w>0) {
+    east+=vote.w*vote.x;
+    north+=vote.w*vote.y;
+    weight+=vote.w;
+    squares+=vote.w*vote.w;
+    n++;
+  }
+  const length=Math.hypot(east,north);
+  if (n>=3 && weight>=.5 && weight*weight>=2.25*squares && length>=.6*weight) {
+    const scale=88/Math.max(weight,1);
+    return {x:east*scale,y:north*scale};
+  }
 }
 
 function setAside(f,now,blocked=false) {
@@ -397,7 +491,9 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
   const f=db.frontier ??= {misses:[]};
   f.misses=f.misses.filter(r=>r.at<=now && now-r.at<(r.blocked?180000:900000) && !knownBlock(map,r.block));
   const gap=(u,v)=>Math.hypot(u-x,v-y);
-  if (validBlock(f.block) && !knownBlock(map,f.block) && Number.isFinite(f.x) && Number.isFinite(f.y) &&
+  const mismatched=intent?.mode==="explore" && intent.overmatched && !intent.returning && !!siteLevel;
+  if ((f.pressureShift==null || mismatched) &&
+      validBlock(f.block) && !knownBlock(map,f.block) && Number.isFinite(f.x) && Number.isFinite(f.y) &&
       !openSea(session,f.x,f.y) && f.at<=now && f.at>=f.start && now-f.start<600000 && gap(f.x,f.y)<=f.best+360) {
     const d=gap(f.x,f.y);
     if (d<=f.best-12) {f.at=now;f.best=d;}
@@ -408,8 +504,10 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
   delete f.block;
   delete f.margin;
   delete f.yieldShift;
+  delete f.pressureShift;
   delete f.sea;
   const margin=frontierMargin(m,x,y,now,siteLevel,avoid);
+  const regional=!margin && mismatched && earningSide(m,x,y,now,siteLevel,avoid);
   const reach=intent?.mode==="explore" && intent.reference>0 ? 48+48*unit(intent.expansion) : 0;
   // Square rings, nearest first. Stop once even a point on the nearest
   // face of the next ring cannot improve the best available direction.
@@ -423,18 +521,21 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
     // A resident, entirely wet block cannot be entered. It remains
     // unvisited. Do not infer anything from height or an absent mesh.
     if (openSea(session,u,v)) {f.sea=(f.sea || 0)+1;return;}
-    // All biases together stay below one extra block. Only a visited
-    // neighbour contributes evidence for an unknown direction.
+    // All biases together stay below one extra block. A distant
+    // direction replaces ordinary momentum and never adds to it.
     const bias=margin && d>0 ? (margin.x*(u-x)+margin.y*(v-y))/d : 0;
-    const shift=reach ? reach*neighbourhood(m.strategy,block,now,intent.reference) : 0;
-    const rank=d-bias-shift-(Number.isFinite(bearing)?32*Math.cos(Math.atan2(v-y,u-x)-bearing):0);
+    const shift=reach ? reach*neighbourhood(m.strategy,block,now,intent.reference,m.level) : 0;
+    const course=regional && d>0 ? (regional.x*(u-x)+regional.y*(v-y))/d :
+      Number.isFinite(bearing)?32*Math.cos(Math.atan2(v-y,u-x)-bearing):0;
+    const rank=d-bias-shift-course;
     if (rank>=best) return;
     best=rank;
     Object.assign(f,{block,x:u,y:v,best:d,start:now,at:now});
     if (margin) f.margin=Math.round(bias);
     if (reach) f.yieldShift=Math.round(shift);
+    if (regional) f.pressureShift=Math.round(course);
   };
-  const bonus=(margin?80:32)+reach;
+  const bonus=(regional?88:margin?80:32)+reach;
   for (let r=1;r<side && (r-.5)*192-bonus<best;r++) {
     for (let i=-r;i<=r;i++) {test(a+i,b-r);test(a+i,b+r);}
     for (let j=1-r;j<r;j++) {test(a-r,b+j);test(a+r,b+j);}
@@ -515,6 +616,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       lead?{entrance:lead.key}:{block:goal.block}),gain:Math.round(gain),
       ...(goal.margin && {margin:goal.margin}),
       ...(goal.yieldShift && {yieldShift:goal.yieldShift}),
+      ...(goal.pressureShift!=null && {pressureShift:goal.pressureShift}),
       ...(harvest && {harvest:true}),
       ...(lead?.continuing && {continuing:true}),
       ...(crossing && {crossing:true}),changed:g!==first};

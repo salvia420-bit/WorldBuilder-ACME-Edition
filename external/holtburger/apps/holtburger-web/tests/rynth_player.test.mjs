@@ -16268,3 +16268,451 @@ test("only current close defence against the same pursuer can extend the measure
     c.detach();
   }
 });
+
+function passingInspection(mode) {
+  const a={name:"Passing",flags:20,wcid:391,distance:56};
+  const rows={1:a}, f=scene(rows), {c,h,ids,combat,memory:m,tick}=f;
+  if (mode==="estimate" || mode==="recovery") m.types[a.wcid]={level:23,at:0};
+  if (mode==="recovery") h.TryGetVitae=()=>.8;
+  if (mode==="unsent") h.RequestId=g=>{ids.push(g);return false;};
+  if (mode==="combat") combat.attacker=1;
+  tick(0);
+  assert.deepEqual(ids,[1],mode);
+  combat.attacker=undefined;
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:false});
+  function reply(at,ok=false,level,guid=1) {
+    c.now=at;
+    h.TryGetObjectAppraisal=g=>({guid:g,identifySuccess:ok,properties:{ints:{Level:level}}});
+    c.encounters.event({kind:K.OBJECT_APPRAISED,u32:guid});
+  }
+  if (mode!=="cached") reply(250,mode==="success" || mode==="no level",mode==="success"?21:undefined);
+  for(let ms=500;ms<=5000;ms+=500) {
+    if(mode==="missed survey" && ms>=1000 && ms<=2500) continue;
+    if(mode==="lost" && ms===3000) delete rows[1];
+    if(mode==="lost" && ms===3500) rows[1]=a;
+    if(mode==="transfer" && ms===3000) c.arrived(h.snap.pose.objCellId);
+    if(mode==="different handle" && ms===3000) {delete rows[1];rows[2]=a;}
+    if(mode==="exchanged" && ms===3000) {a.wcid=422;a.level=15;}
+    if(mode==="exchanged" && ms===3500) {a.wcid=391;delete a.level;}
+    if(mode==="changed" && ms===3000) a.level=19;
+    if(mode==="risk" && ms===3000) m.cooldown["risk:"+a.wcid]=17000;
+    if(mode==="close" && ms===3000) a.distance=22;
+    if(mode==="gone" && ms===3000) a.distance=84;
+    if(mode==="work") c.goal={kind:"talk",guid:231,start:0,key:"task"};
+    if(mode==="busy") h.GetBusyState=()=>true;
+    tick(ms);
+  }
+  tick(5249);
+  if (mode==="pressure") combat.attacker=1;
+  if (mode==="new actor") rows[2]={name:"New",flags:20,wcid:462,distance:32};
+  if (mode==="rejected") h.RequestId=g=>{ids.push(g);return false;};
+  tick(5250);
+  return {...f,reply,a,rows};
+}
+
+test("a limited appraisal allows one passing follow-up only for the continuously visible original creature",()=>{
+  for (const mode of ["limited","estimate","recovery","unsent","cached","success","no level","combat","lost",
+      "missed survey","transfer","different handle","exchanged","changed","risk","close","gone","work",
+      "pressure","new actor","busy","rejected"]) {
+    const {c,tick,ids,a,reply,memory:m}=passingInspection(mode);
+    const sent=["limited","estimate"].includes(mode);
+    assert.deepEqual(ids,sent || mode==="rejected"?[1,1]:mode==="new actor"?[1,2]:[1],mode);
+    assert.equal(!!m.encounters.rechecks,sent,mode);
+    if (sent) {
+      assert.equal(c.measured(1),undefined);
+      assert.equal(c.bot.combat.allowTarget(1,56),false);
+      assert.equal(m.encounters.rechecks.sent,1);
+      reply(5350);
+      reply(5450);
+      for(let ms=5500;ms<15000;ms+=500) tick(ms);
+      assert.deepEqual(ids,[1,1]);
+      assert.equal(m.encounters.rechecks.limited,1);
+      assert.equal(c.measured(1),undefined);
+      assert.equal(m.encounters.rechecks.readings,0);
+      assert.ok(!Object.values(m.encounters.rechecks).includes(a.wcid));
+    }
+    c.detach();
+  }
+});
+
+test("a passing follow-up learns from a fresh reply and backs off after persistently limited checks",()=>{
+  for(const mode of ["direct","missing","no level","different","transfer","poor","normal","recent","restore"]) {
+    const {c,memory:m,h,ids,events,reply,tick,a,rows}=passingInspection("estimate");
+    const q=m.encounters.rechecks;
+    const success=mode==="direct";
+    if(mode==="different") a.wcid++;
+    if(mode==="transfer") c.encounters.reset();
+    if(mode!=="missing") reply(5500,success || mode==="no level",success?19:undefined);
+    if(success) {
+      a.level=19;tick(5700);
+      assert.equal(c.measured(1),19);
+      assert.equal(c.bot.combat.allowTarget(1,56),false);
+      assert.equal(q.identified,1);
+      assert.equal(q.readings,1);
+      delete rows[1];
+      tick(38000);
+      assert.equal(events.reduce((sum,e)=>sum+(e.distant?.answers||0),0),0);
+    }
+    if(mode==="missing") {delete rows[1];tick(13000);assert.equal(q.unanswered,1);}
+    if(mode==="transfer" || mode==="different") assert.equal(q.interrupted,1);
+    if(mode==="no level") assert.equal(q.noLevel,1);
+    if(["poor","normal","recent","restore"].includes(mode)) {
+      const study=c.encounters;
+      delete rows[1];
+      function pass(at,actor,limited=true) {
+        const row={guid:actor,wcid:1400+actor,distance:46,at,kind:"creature"};
+        rows[actor]={flags:20,wcid:row.wcid,distance:46};
+        c.now=at;study.begin();study.see(row);
+        study.checking(row,false);
+        reply(at+80,false,undefined,actor);
+        for (let t=at+500;t<=at+5500;t+=500) {
+          c.now=row.at=t;
+          study.begin();study.see(row);
+        }
+        const ok=study.secondLook(row,at);
+        if (ok) {
+          study.checking(row,false,true);
+          reply(c.now+80,!limited,limited?undefined:18,actor);
+        }
+        delete rows[actor];
+        return ok;
+      }
+      const first=6100;
+      assert.equal(pass(first,2),false);
+      if(mode!=="recent") {
+        const denied=mode!=="normal";
+        for(let i=0;i<9;i++) assert.equal(pass(22000+25000*i,3+i,denied),true,mode);
+        assert.equal(q.samples,10);
+        assert.equal(pass(247000,23),!denied,mode);
+        if(mode==="restore") {
+          assert.equal(pass(361000,29,false),true);
+          assert.equal(pass(386000,30),true);
+        }
+      }
+    }
+    if(["different","transfer","missing"].includes(mode)) assert.equal(q.samples,0);
+    assert.deepEqual(ids,[1,1]);
+    assert.ok(Object.values(q).every(Number.isFinite));
+    c.detach();
+  }
+});
+
+test("the observer reports follow-ups separately without inflating totals or exposing handles",async()=>{
+  const {outcomeReport}=await import("../rynth/cybernetic/player_outcomes.mjs");
+  const {c,reply,memory:m}=passingInspection("limited");
+  reply(5700,true,22);
+  const before=structuredClone(m.encounters);
+  const a=outcomeReport(m.encounters,m.level,c.now);
+  assert.equal(a.assessments.far.replies,2);
+  assert.equal(a.assessments.far.levelPerReply,.5);
+  assert.deepEqual(a.rechecks,{sent:1,identified:1,limited:0,noLevel:0,unanswered:0,interrupted:0,
+    levelPerReply:1,intervalSeconds:15});
+  assert.deepEqual(m.encounters,before);
+  const q=before.rechecks;
+  Object.assign(q,{sent:10,limited:10,identified:0,samples:10,readings:0});
+  assert.equal(outcomeReport(before,m.level,c.now).rechecks.intervalSeconds,120);
+  delete before.rechecks;
+  assert.equal(outcomeReport(before,m.level,c.now).rechecks,undefined);
+  c.detach();
+});
+
+test("short crossings carry directional evidence only as a supported neighbourhood",()=>{
+  const block=0x7777, now=24000000, reference=18000, level=23;
+  const around=[block-1,block+256,block-255,block+1,block-256];
+  const row=(ms=23000,xp=0,paid=0)=>({at:now-1,ms,xp,paid,retreats:0,deaths:0,level});
+  const tilt=rows=>neighbourhood({blocks:Object.fromEntries(rows.map((v,i)=>[around[i],v]))},
+    block,now,reference,level);
+  for (const change of [{ms:4000},{ms:13000},{level:level-1},{at:now+1},{at:now-21600000},
+      {at:NaN},{xp:-8},{paid:-2},{paid:.5},{xp:10},{paid:1},{xp:NaN}])
+    assert.equal(tilt([row(),row(),{...row(),...change}]),0,JSON.stringify(change));
+  assert.equal(tilt([row(59000),row(59000)]),0);
+  const dry=[row(),row(),row()];
+  const copy=structuredClone(dry), poor=tilt(dry);
+  assert.ok(poor<0 && poor>=-1);
+  assert.deepEqual(dry,copy);
+  assert.ok(tilt(dry.map(v=>({...v,at:now-21200000})))>poor);
+  assert.ok(tilt(dry.map(v=>({...v,ms:50000})))<poor);
+  const empty=row(200000);
+  assert.ok(tilt([empty,...dry])<=tilt([empty]));
+  assert.equal(tilt([row(23000,500000,1),row(),row()]),0);
+  assert.equal(tilt([row(23000,500000,6),row(),row()]),0);
+  const paid=[row(23000,2200,2),row(31000,2700,3),row(13000,1800,1)];
+  assert.ok(tilt(paid)>0 && tilt(paid)<=1);
+  const weak=paid.map(v=>({...v,xp:2}));
+  assert.ok(tilt(weak)<0);
+  for (const change of [{retreats:1},{deaths:1}]) {
+    const warning={...row(),...change};
+    assert.ok(tilt([warning])<0);
+    assert.equal(tilt([warning,...paid]),tilt([warning]));
+  }
+  assert.equal(neighbourhood({blocks:{[block]:row(),[block+1]:row(),[block-1]:row()}},
+    block,now,reference,level),0);
+  assert.equal(neighbourhood({blocks:{1:row(),256:row(),255:row(),65535:row()}},0,now,reference,level),0);
+});
+
+test("only distinct occupied blocks with recent higher stops can turn an idle search",()=>{
+  const {m,tick,db,pose,place,state,plan,now}=decisionGround();
+  const s={...state,vitae:11};
+  m.vitae=11;
+  db.lastPaid=m.economy.productive=now-500000;
+  db.plan={start:now,mode:"explore",reference:12000,bonus:8000,estimate:15000,risk:2000};
+  const actor={...pose,kind:"creature",guid:27,wcid:12,level:29};
+  const stop=(id,p=actor)=>{
+    const here=place(id);
+    tick(500,here);
+    plan.obstruct(here,p);
+  };
+  stop(4006,{...actor,level:undefined});
+  stop(4006,{...actor,level:18});
+  stop(4006,{...actor,level:12,costly:"hit"});
+  for (let i=0;i<8;i++) stop(4006);
+  assert.equal(plan.intent(s).overmatched,undefined);
+  assert.equal(db.blocks[4002],undefined);
+  m.types={12:{level:29,variable:true}};
+  stop(4007,{...actor,level:undefined,estimate:29});
+  assert.equal(db.blocks[4007].overAt,undefined);
+  m.types[12].variable=false;
+  stop(4007,{...actor,level:undefined,estimate:29});
+  stop(4008,{...actor,cellResolved:false});
+  plan.obstruct(pose,actor);
+  assert.equal(plan.intent(s).overmatched,undefined);
+  stop(4008);
+  assert.equal(plan.intent(s).overmatched,true);
+  assert.deepEqual(db.window.obstacles,{unknown:2,risk:1,recovery:1,higher:10});
+  for (const change of [{stock:5},{health:.94},{stamina:.79},{vitae:0},{vitae:15}]) {
+    assert.ok(!plan.intent({...s,...change})?.overmatched);
+    assert.equal(plan.intent(s).overmatched,true);
+  }
+  const first=db.blocks[4006].overAt;
+  for (const change of [{level:3},{overAt:Infinity},{overAt:m.elapsed-REVIEW_MS},{overAt:db.lastPaid}]) {
+    Object.assign(db.blocks[4006],change);
+    assert.ok(!plan.intent(s)?.overmatched);
+    Object.assign(db.blocks[4006],{overAt:first,level:m.level});
+  }
+  m.recentDeaths=[m.elapsed-300000];
+  assert.ok(!plan.intent(s)?.overmatched);
+  m.recentDeaths=[];
+  assert.equal(plan.intent(s).overmatched,true);
+  plan.paid({pose:place(4008),gain:480,wcid:21},12);
+  tick(500,place(4008));
+  assert.ok(!plan.intent(s)?.overmatched);
+  m.economy.slot++;
+  tick(500,place(4008));
+  assert.deepEqual(db.last.obstacles,{unknown:2,risk:1,recovery:1,higher:10});
+  assert.equal(db.window.obstacles,undefined);
+  plan.transfer();
+  plan.obstruct(place(4008),actor);
+  assert.equal(db.window.obstacles,undefined);
+});
+
+test("a blocked walk reports the nearest real obstruction just once",()=>{
+  const {pose,north,now}=openMargins(), a=interruptedApproaches(), seen=[];
+  const p={...pose,kind:"creature",guid:12,wcid:6};
+  const hard=[{...p,y:152},{...p,guid:33,y:101},{...p,guid:44,y:94},
+    {...p,kind:"vendor",guid:4,y:98},{...p,guid:0,y:97}];
+  for(let i=0;i<3;i++) assert.equal(a.mark(now,pose,north,hard,r=>seen.push(r.guid)),2);
+  assert.deepEqual(seen,[33]);
+  a.mark(now+1,pose,north,[],r=>seen.push(r.guid));
+  assert.deepEqual(seen,[33]);
+});
+
+
+test("distant payments can suggest a fresh side only while overmatched and ready",()=>{
+  for (const mode of ["go","same","mixed","scattered","weak","wrong","close","unsupported","high","recent",
+      "injury","unsettled","alias","missing","unknown","old","future","few","level","dead","threat","warn",
+      "blocked","locked","not free","returning","supplier","unready","clock","faded","replaced","early"]) {
+    const {m,pose,north,south,now:begin}=openMargins();
+    const now=mode==="faded"?21500000:begin;
+    m.vitae=mode==="injury"?15:11;
+    m.encounters.levelPace.start.at=mode==="early"?now-50000:0;
+    if (mode==="old") m.encounters.levelPace.start.at=now-100000;
+    if (mode==="few") m.encounters.paid=63;
+    if (mode==="level") m.encounters.levelPace.start.level++;
+    if (mode==="dead") m.recentDeaths=[now-630000];
+    if (mode==="recent") m.recentDeaths=[now-1000];
+    if (mode==="unsettled") m.lossAt=now-1000;
+    const loc=(offset,x)=>({...pose,objCellId:pose.objCellId+offset*65536,x});
+    for (let i=0;i<3;i++) {
+      const last=i===2;
+      const offset=mode==="same"?8:mode==="close"?i+2:
+        mode==="scattered" && last?-9:8+i;
+      const site={...loc(offset,60+36*i),level:20,kills:1,xp:700,at:now-650000};
+      if (mode==="early") site.at=now-60000;
+      if (mode==="faded" && !last) site.at=0;
+      if (mode==="replaced" && last) {
+        const later={...site,x:44,at:now-4000,xp:100};
+        m.sites[tile(later)]=later;
+      }
+      if (last) {
+        if (mode==="high") site.level=27;
+        if (mode==="wrong") site.level=NaN;
+        if (mode==="weak") site.xp=399;
+        if (mode==="mixed") Object.assign(site,{xp:5000,kills:3,lastGain:100});
+        if (mode==="missing") site.kills=3;
+        if (mode==="unknown") delete site.level;
+        if (mode==="future") site.at=now+1;
+        if (mode==="clock") site.at=NaN;
+        if (mode==="warn") m.danger[tile(site)]=now+10000;
+      }
+      if (mode!=="unsupported" || !last) occupyLandblock(m,site,now-600000);
+      m.sites[tile(site)+(mode==="alias" && last?" ": "")]=site;
+    }
+    const map=structuredClone(m.discovery.blocks), [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const intent={mode:mode==="not free"?"hunt":"explore",overmatched:true,reference:5000,expansion:.5,
+      returning:mode==="returning"};
+    const threats=mode==="threat"?[{...pose,y:156}]:[];
+    const first=mode==="locked"?{...south,objective:true}:south;
+    if (mode==="blocked") north.hazard=true;
+    const lead=mode==="supplier"?{x,y:y-300,supplier:true}:undefined;
+    const choose=()=>frontierChoice(first,[south,north],m,pose,now,()=>true,lead,
+      mode==="unready"?undefined:p=>p.level,threats,{intent});
+    const pick=choose();
+    assert.deepEqual(m.discovery.blocks,map);
+    if (mode==="go") {
+      assert.equal(pick,north,mode);
+      assert.ok(pick.frontier.pressureShift>0 && pick.frontier.pressureShift<=88);
+      assert.equal(pick.frontier.block,(pose.objCellId>>>16)+1);
+      delete intent.overmatched;
+      assert.equal(choose(),south);
+      assert.equal(m.discovery.frontier.pressureShift,undefined);
+    } else assert.equal(pick,first,mode);
+  }
+});
+
+test("an exhausted detour needs separate sustained stalls, no progress and a familiar next step",()=>{
+  for (const mode of ["stuck","once","rushed","thin","new","gain","transfer","aged","forward","unknown","moving"]) {
+    const a=interruptedApproaches(),{m,pose,north,south,now}=openMargins();
+    m.discovery.blocks.last=m.metrics.lastXpMs=now-500000;
+    if (mode==="unknown") {pose.y=146;south.y=97;}
+    const obs={...pose,x:146,guid:93,wcid:33,kind:"creature"};
+    const east={...north,x:pose.x+51,y:pose.y,score:80};
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    let picked;
+    for(let i=0;i<4;i++) {
+      const t=now-(3-i)*(mode==="rushed"?40000:mode==="aged"?180000:68000);
+      if (i===2) {
+        if (mode==="transfer") a.clear();
+        if (mode==="new") m.discovery.blocks.last=t;
+        if (mode==="gain") m.metrics.lastXpMs=t;
+      }
+      const track=Array.from({length:49},(_,j)=>({at:t-(48-j)*2400,xy:[x+8*(8-Math.abs(8-j%16)),y]}));
+      if (mode==="moving") for (let j=0;j<49;j++) track[j].xy=[x+(j-48)*8,y];
+      if (mode!=="once" || !i) {
+        a.mark(t-42000,pose,east,[obs]);
+        if (mode!=="thin") a.mark(t-30000,pose,east,[obs]);
+      }
+      if (mode==="forward") east.frontier={crossing:true};
+      const q=mode==="unknown"?{...north,objCellId:north.objCellId+65536,y:3}:north;
+      picked=a.departure(t,pose,east,[q,south],m,track,undefined,()=>true);
+      if (i<3) assert.equal(picked?.detourHeading.stalls,undefined);
+    }
+    if (mode==="stuck") {
+      assert.equal(picked.detourHeading.stalls,4);
+      assert.equal(picked.detourHeading.span,204000);
+    } else assert.equal(picked?.detourHeading.stalls,undefined,mode);
+  }
+});
+
+import {detourRecall} from "../rynth/cybernetic/player_field.js";
+
+test("drought recall requires an exhausted free search and a distant, bound, open alternative",()=>{
+  for (const mode of ["allowed","unbound","new binding","old binding","danger","beyond","current","cool",
+      "again","near","death","loss","productive","payment","no history","moved","low","short","other",
+      "fresh","change","near danger","blocked","out","relief","unknown","unresolved","outing","indoor","low room"]) {
+    const {pose,m,now,north}=openMargins();
+    const home=m.sanctuary={...pose,objCellId:pose.objCellId+12*65536,wcid:345,at:now-5400000};
+    if (mode==="near") home.objCellId=pose.objCellId-65536;
+    if (mode!=="unknown") occupyLandblock(m,home,now-5300000);
+    if (mode==="low room") for (let i=-2;i<=2;i++) for(let j=-2;j<=2;j++)
+      occupyLandblock(m,{...home,objCellId:home.objCellId+(i*256+j)*65536},now-5200000);
+    m.discovery.blocks.last=now-320000;
+    m.economy={productive:now-REVIEW_MS};
+    const g={...north,detourHeading:{stalls:5,span:253000}};
+    if (mode==="unbound") delete m.sanctuary;
+    if (mode==="new binding") home.at=now-200000;
+    if (mode==="old binding") home.at=now-21600000;
+    if (mode==="danger") m.danger[tile(home)]=now+2000;
+    if (mode==="current") m.danger[tile(pose)]=now+10000;
+    if (mode==="beyond") home.x=192;
+    if (mode==="near danger") m.danger[tile({...home,x:22})]=now+30000;
+    if (mode==="blocked") m.cooldown[tile(home)]=now+30000;
+    if (mode==="cool") m.cooldown.recall=now+1000;
+    if (mode==="again") m.cooldown.detourRecall=now+1000;
+    if (mode==="death") m.recentDeaths=[now-300000];
+    if (mode==="loss") m.lossAt=now-380000;
+    if (mode==="productive") m.economy.productive++;
+    if (mode==="payment") m.strategy={lastPaid:now-90000};
+    if (mode==="no history") delete m.discovery.blocks.last;
+    if (mode==="moved") m.discovery.blocks.last=now-260000;
+    if (mode==="low") g.detourHeading.stalls=3;
+    if (mode==="short") g.detourHeading.span=70000;
+    if (mode==="other") g.kind="hunt";
+    if (mode==="fresh") g.objCellId+=65536;
+    if (mode==="change") g.frontier={crossing:true};
+    if (mode==="out") home.objCellId=0xffff0001;
+    if (mode==="relief") g.relief=true;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="outing") m.discovery.outing={};
+    if (mode==="indoor") home.objCellId+=256;
+    const old=structuredClone(m);
+    const order=detourRecall(m,pose,g,now);
+    assert.deepEqual(m,old);
+    if (mode==="allowed") assert.deepEqual(order,{kind:"recall",key:"recall",reason:"exhausted detours",
+      bound:home.at,stalls:5,span:253000,range:2304,fresh:24});
+    else assert.equal(order,undefined,mode);
+  }
+});
+
+test("an exhausted free scout can request one recall and verify the observed landing",()=>{
+  for (const mode of ["exact","other","rebound","air"]) {
+    const rows={}, f=scene(rows), {c,memory:m,h,step,events}=f;
+    const pose=h.snap.pose, base=3100000;
+    let foe, requests=0;
+    Object.assign(pose,{x:96,y:96,cellResolved:true});
+    c.pack=()=>({free:17,kitUses:11});
+    h.TryGetObjectPosition=()=>foe;
+    h.TryGetVitae=()=>.92;
+    h.TryGetPlayerPoseLive=()=>({...pose,isOnGround:mode!=="air",landblockId:pose.objCellId});
+    h.RecallToLifestone=()=>!!++requests;
+    const home=m.sanctuary={...pose,wcid:123,objCellId:pose.objCellId+9*65536+36,at:400000};
+    m.progress=m.metrics.lastXpMs=m.economy.productive=base-1800000;
+    for (const p of [pose,home]) occupyLandblock(m,p,base-1450000);
+    for(let i=0;i<260 && !requests;i++) {
+      const t=base+1500*i;
+      pose.x=64+8*(8-Math.abs(8-i%16));
+      if (c.goal) c.finish("success");
+      step(t);
+      if (!c.goal || c.goal.kind!=="scout" || i%12!==2) continue;
+      const a=c.goal.bearing;
+      rows[8]={flags:20,wcid:443,level:60,distance:51};
+      foe={...pose,x:pose.x+51*Math.cos(a),y:pose.y+51*Math.sin(a)};
+      step(t+600);
+      delete rows[8];
+    }
+    const stops=events.filter(e=>e.type==="outcome" && e.obstructions).length;
+    const detours=events.filter(e=>e.type==="decision" && e.detourHeading);
+    assert.ok(stops>=8 && detours.length>0,mode);
+    if (mode==="air") {
+      assert.ok(detours.some(e=>e.detourHeading.stalls>=4));
+      assert.equal(requests,0);
+      c.detach();
+      continue;
+    }
+    assert.equal(requests,1,mode);
+    assert.ok(m.pending.stalls>=4);
+    assert.equal(m.pending.bound,home.at);
+    assert.equal(m.pending.reason,"exhausted detours");
+    assert.equal(c.goal,undefined);
+    assert.ok(m.cooldown.detourRecall>=c.now+3*REVIEW_MS);
+    step(c.now+2500);
+    assert.equal(requests,1);
+    if (mode==="rebound") home.at=c.now;
+    m.pending.destination=home.objCellId+(mode==="other"?65536:0);
+    c.arrived(m.pending.destination);
+    step(c.now+500);
+    assert.equal(events.some(e=>e.type==="confirmed" && e.kind==="recall" && e.stalls>=4),
+      mode==="exact",mode);
+    assert.equal(m.pending?.stalls,undefined);
+    c.detach();
+  }
+});

@@ -2,7 +2,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { advantage, metrics, PROFILE_LIMIT, currentEncounter, searchOutcomes, searchFields } from "./player_encounters.js";
+import { advantage, metrics, PROFILE_LIMIT, currentEncounter, searchOutcomes, searchFields, recheckInterval } from "./player_encounters.js";
 import { needsQuest } from "./player_portals.js";
 
 const fraction=(n,d)=>d>0 ? n/d : null;
@@ -72,6 +72,14 @@ export function outcomeReport(state,level,now) {
     assessments[group]={...result,replies,levelPerReply:fraction(result.identified,replies),
       meanReplyMs:fraction(amount(row.replyMs),replies)};
   }
+  const q=state.rechecks;
+  const rechecks=q && Object.fromEntries(["sent","identified","limited","noLevel","unanswered","interrupted"]
+    .map(k=>[k,amount(q[k])]));
+  if (rechecks) {
+    const n=rechecks.identified+rechecks.limited+rechecks.noLevel;
+    rechecks.levelPerReply=fraction(rechecks.identified,n);
+    rechecks.intervalSeconds=recheckInterval(q)/1000;
+  }
   const levelPace=[];
   for (const r of state.levelPace?.recent?.slice(-2) || []) {
     const {from,to,ms,xp}=r;
@@ -80,7 +88,8 @@ export function outcomeReport(state,level,now) {
       kills:amount(r.kills),deaths:amount(r.deaths),paid:amount(r.paid),linkedXp:amount(r.linkedXp)});
   }
   return {available:true,level,bouts:state.bouts,paid:state.paid,xp:state.xp,unmatched:state.unmatched,
-    totals,pools,baselines,opponents,searchTimes,levelPace,...(Object.keys(assessments).length && {assessments})};
+    totals,pools,baselines,opponents,searchTimes,levelPace,...(Object.keys(assessments).length && {assessments}),
+    ...(rechecks && {rechecks})};
 }
 
 // Deliberately omit the key, position, raw text, object handles and route.

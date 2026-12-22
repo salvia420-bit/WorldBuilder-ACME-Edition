@@ -18,7 +18,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
-import { closesOn, deferFrontier, drySearch, fieldPressure, frontierChoice, interruptedApproaches, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
+import { closesOn, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, reportsContact } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonOffer, lessonRoom, spellbook } from "./player_book.js";
@@ -31,7 +31,7 @@ import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
 import { origin } from "./learning.js";
-import { economy, walkingCost } from "./player_economy.js";
+import { economy, REVIEW_MS, walkingCost } from "./player_economy.js";
 import { freshMarket, marketStudy, resupplyPlan } from "./player_supply.js";
 import { strategy } from "./player_strategy.js";
 import { investment } from "./player_returns.js";
@@ -445,13 +445,13 @@ export function drivePlayer(c) {
     .map(p=>({guid:p.guid,wcid:p.wcid,type:p.type,portal:objectKey(p)}));
   const due=(guid,key=guid,delay=60000)=>!c.exiting && guid && assess<=c.now &&
     c.now-(requested.get(key) ?? -Infinity)>=delay;
-  function request(guid,key=guid,delay=60000) {
+  function request(guid,key=guid,delay=60000,repeat=false) {
     if (!due(guid,key,delay)) return;
     requested.set(key,c.now);
     assess=c.now+600;
     if (h.RequestId(guid)===false) return false;
     const p=seen.get(guid);
-    if (p && key===idKey(p)) study.checking(p,!!combat.locked || combat.underAttack());
+    if (p && key===idKey(p)) study.checking(p,!!combat.locked || combat.underAttack(),repeat);
     return true;
   }
   function assessDistant(pose) {
@@ -509,6 +509,22 @@ export function drivePlayer(c) {
       else usableFirst++;
     }
     distant.set(prospect.guid,{wcid:prospect.wcid,until:c.now+15000,alternative:blockedFirst,revised});
+  }
+  function recheckField(pose,foes) {
+    // Last priority in the ordinary shared appraisal slot. A limited
+    // reply may warrant one more look while passing. Never wait for it.
+    if (c.now<assess || c.exiting || !foes.length || m.pending || practice.busy() || armor.busy() ||
+        busyLoot() || h.snap.castBusy || h.GetBusyState?.() || m.lossAt!=null || m.discovery.outing ||
+        pose.cellResolved===false || c.goal && !fieldWalk(c.goal)) return;
+    for (const p of foes) {
+      if (p.distance>80) break;
+      if (p.distance<=24 || p.level || p.avoid || p.costly ||
+          !study.secondLook(p,requested.get(idKey(p))) ||
+          p.estimate && (p.estimate>1.2*m.level || model.beyondRecovery(p.estimate) ||
+            model.routineChase(p,p.estimate)) || throughGroup(p) || portalInLine(p)) continue;
+      if (request(p.guid,idKey(p),5000,true)) distant.delete(p.guid);
+      return;
+    }
   }
   let lastRange, checkedAt;
   function range() {
@@ -790,6 +806,7 @@ export function drivePlayer(c) {
         if (p) request(p.guid,idKey(p),15000);
       }
       assessDistant(pose);
+      recheckField(pose,outdoorFoes);
     }
     const here=tile(pose);
     if (!m.visits[here]) m.metrics.discoveries++;
@@ -1493,7 +1510,7 @@ export function drivePlayer(c) {
       releasedRecall=undefined;
     const p=m.pending;
     if (!p) return;
-    if (p.kind==="recall" && (p.trapped || p.provision)) {
+    if (p.kind==="recall" && (p.trapped || p.provision || p.stalls)) {
       const landing=p.destination && outdoorLanding(p.destination);
       if (p.destination && !(landing && m.sanctuary?.at===p.bound &&
           distance(m.sanctuary,{...landing,z:m.sanctuary.z})<48)) return settle(false);
@@ -2649,7 +2666,8 @@ export function drivePlayer(c) {
       const short=recovering || lead?.continuing;
       const avoid=short?live:live.filter(p=>p.kind==="creature" && (!levelOf(p) || hazards.includes(p)));
       const limit=Math.min(54,g.distance)+.01;
-      const provisioned=!c.lastPenalty && hp()>=.95 && supplied;
+      const provisioned=(!c.lastPenalty || intent?.overmatched && c.lastPenalty<15) &&
+        hp()>=.95 && supplied;
       g=frontierChoice(g,ranked,m,pose,c.now,p=>(!short || p.distance<=limit) &&
         !crossings(pose,p,avoid,short?24:18) && !crossesOpening(pose,p,openings),
         lead,provisioned?model.siteLevel:undefined,hard,{session:h.s,track,intent});
@@ -2675,6 +2693,20 @@ export function drivePlayer(c) {
           fieldWalk(q) && !crossings(pose,q,hazards,48) &&
           !crossings(pose,q,live.filter(p=>p.kind==="creature" && !levelOf(p)),24) &&
           !crossesOpening(pose,q,openings)) || g;
+    }
+    if (g?.detourHeading?.stalls && freeChoice && !c.goal && !preparing && !returning &&
+        ready() && c.now-quietSince>=5000 && !study.hitAfter(c.now-15000,15000) &&
+        h.GetCurrentCombatMode()===1 && !h.GetBusyState() && !h.snap.castBusy &&
+        !practice.busy() && !armor.busy() && !returns.length && !interested() &&
+        typeof h.RecallToLifestone==="function" && h.has?.("RecallToLifestone")!==false &&
+        router.state!=="WALK" && router.state!=="PORTAL" && clearSpot(pose) && grounded(pose) &&
+        !live.some(p=>p.distance<=60 && ["creature","shop","attune","portal"].includes(p.kind))) {
+      const order=detourRecall(m,pose,g,c.now);
+      if (order) {
+        m.cooldown.recall=c.now+900000;
+        m.cooldown.detourRecall=c.now+3*REVIEW_MS;
+        return issue(order,()=>h.RecallToLifestone());
+      }
     }
     if (!g && open && !redirect) crossingsSeen.noAlternative();
     if (!g && skirting && !redirect) model.outing(null,false,"blocked");
@@ -2894,7 +2926,10 @@ export function drivePlayer(c) {
         !g.narrow && needsSpace()) && isFreeWalk(g) ? 48 : 14;
       if (crossings(pose,step,hard,clearance,g.challenge && g.guid)) {
         if (clearance===48 && fieldWalk(g) && !g.frontier?.entrance) {
-          g.obstructions=interruptedWalks.mark(c.now,pose,step,hard);
+          const free=isFreeWalk(g) && !g.relief && !g.frontier?.supplier &&
+            !g.frontier?.fieldReturn && !g.frontier?.continuing;
+          g.obstructions=interruptedWalks.mark(c.now,pose,step,hard,
+            free ? p=>fieldPlan.obstruct(pose,p) : undefined);
           if (g.obstructions && g.frontier?.block!=null)
             g.frontierDelay=deferFrontier(m,pose,g,c.now);
         }

@@ -1,12 +1,17 @@
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
 import { combatSignal, observedStance } from "./player_signals.js";
-import { learnRisk, riskSample, escapeResult } from "./player_risk.js";
+import { learnRisk, riskSample, escapeResult, posterior } from "./player_risk.js";
 import { isEnvCellId } from "../nav_frame.js";
 
 // Counters are per character. No names, chat, GUIDs or raw event list are
 // saved. A campaign sample/checkpoint carries the accumulator as usual.
 export const PROFILE_LIMIT=64;
 const STALE=3600000;
+// Preserve spare capacity if even the optimistic estimate is poor.
+// An occasional new observation can reopen the shorter interval.
+export function recheckInterval(q) {
+  return q?.samples>=10 && posterior(q.readings,q.samples)?.upper<.18 ? 120000 : 15000;
+}
 const modeOf=n=>n===2 || n===4 || n===8 ? n : 0;
 const limit=(x,n)=>Math.max(-n,Math.min(n,x));
 const thousandths=(v,base)=>base>0 ? Math.round(1000*v/base) : 0;
@@ -284,9 +289,10 @@ export function encounters(c,onAttack) {
   // Transient per-survey index. Two identically named actors are ambiguous,
   // even while one is our target. A name is never part of a saved profile.
   const names=new Map();
-  // Observe existing identify requests only. A prior cached answer
-  // alone, a missing response or a reused object is never a failure.
-  const waiting=new Map();
+  // Only a fresh limited response to a sent request can prompt
+  // another look. No handle or label survives a reset or a transfer.
+  const waiting=new Map(), limited=new Map();
+  let lastSurvey;
   function finishCheck(guid,answer,ms=0) {
     const pending=waiting.get(guid);
     if (!pending) return;
@@ -295,13 +301,38 @@ export function encounters(c,onAttack) {
     const r=table[pending.group] ??= {identified:0,limited:0,noLevel:0,unanswered:0,interrupted:0,replyMs:0};
     r[answer]++;
     r.replyMs+=ms;
+    if (pending.repeat) {
+      const q=db.rechecks;
+      q[answer]++;
+      if (answer==="interrupted" || answer==="unanswered") return;
+      if (q.samples>=32) {q.samples/=2;q.readings/=2;}
+      q.samples++;
+      if (answer==="identified") q.readings++;
+    } else if (pending.group!=="combat" && answer==="limited" && ms<=1500 && lastSurvey>=pending.at) {
+      if (limited.size>=12) limited.delete(limited.keys().next().value);
+      limited.set(guid,{wcid:pending.wcid,requested:pending.at,at:c.now,seen:lastSurvey});
+    }
   }
-  function checking(row,pressured) {
+  function checking(row,pressured,repeat=false) {
     if (!row?.guid || !row.wcid || row.kind!=="creature" || row.at!==c.now || row.level>0 ||
         !(row.distance>=0 && Number.isFinite(row.distance))) return;
+    limited.delete(row.guid);
     if (waiting.has(row.guid)) finishCheck(row.guid,"interrupted");
     if (waiting.size>=12) finishCheck(waiting.keys().next().value,"interrupted");
-    waiting.set(row.guid,{at:c.now,wcid:row.wcid,group:pressured?"combat":row.distance<=24?"near":"far"});
+    waiting.set(row.guid,{at:c.now,wcid:row.wcid,repeat,group:pressured?"combat":row.distance<=24?"near":"far"});
+    if (repeat) {
+      const q=db.rechecks ??= {sent:0,identified:0,limited:0,noLevel:0,unanswered:0,interrupted:0,
+        samples:0,readings:0};
+      q.sent++;
+      q.last=c.now;
+    }
+  }
+  function secondLook(row,requested) {
+    const p=limited.get(row.guid);
+    if (!p || p.wcid!==row.wcid || p.requested!==requested || p.seen!==c.now ||
+        c.now-p.at<5000 || c.now-requested>=15000 || row.level>0 || waiting.has(row.guid)) return false;
+    const q=db.rechecks;
+    return !q || c.now-q.last>=recheckInterval(q);
   }
   function answer(guid) {
     const request=waiting.get(guid);
@@ -318,16 +349,26 @@ export function encounters(c,onAttack) {
   }
   function begin() {
     names.clear();
+    for (const [id,p] of limited) if (p.seen!==lastSurvey || c.now<p.at || c.now-p.seen>1500 ||
+        c.now-p.requested>=15000) limited.delete(id);
+    lastSurvey=c.now;
     for (const [guid,p] of waiting) {
       if (c.now<p.at) finishCheck(guid,"interrupted");
       else if (c.now-p.at>5000) finishCheck(guid,"unanswered");
     }
   }
   function see(actor,label) {
+    const p=limited.get(actor.guid);
+    if (p) {
+      if (actor.wcid!==p.wcid || actor.level>0 || actor.kind!=="creature") limited.delete(actor.guid);
+      else p.seen=c.now;
+    }
     if (label) names.set(label,names.has(label)?null:actor);
   }
   function reset() {
     for (const guid of waiting.keys()) finishCheck(guid,"interrupted");
+    limited.clear();
+    lastSurvey=undefined;
     names.clear();
     attempts.clear();
     fight=lastWin=hp=max=debit=impact=flight=undefined;
@@ -691,7 +732,7 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,escaped,
-    checking,unhurtExchange,sustainedExchange,steadyDefence,onlyRetreats,retreatCost,inexpensiveDefence,cheapWins,
+    checking,secondLook,unhurtExchange,sustainedExchange,steadyDefence,onlyRetreats,retreatCost,inexpensiveDefence,cheapWins,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }
