@@ -211,7 +211,13 @@ export function drivePlayer(c) {
     // and emit the event so the observer can check for a reward.
     const fieldContact=outcome==="contact" && g.region==="outside" &&
       (g.kind==="scout" || g.kind==="revisit") && !g.refuge && !g.guid;
-    if (!interrupted && !fieldContact) {
+    // An optional approach can lose its clearance before the player
+    // reaches the object. Preserve any prior results for that entrance.
+    const deferred=outcome==="unsafe" && g.deferred && g.kind==="portal";
+    if (deferred) {
+      const seek="seek:"+g.key;
+      m.cooldown[seek]=Math.max(m.cooldown[seek] || 0,c.now+900000);
+    } else if (!interrupted && !fieldContact) {
       model.outcome(g,outcome);
       record(m,g.key,outcome,duration,m.lastXp-g.xp);
     }
@@ -228,6 +234,7 @@ export function drivePlayer(c) {
     const afterHop=g.hop && h.snap.pose?.objCellId && !isEnvCellId(h.snap.pose.objCellId) ?
       distance(g.hop,h.snap.pose) : undefined;
     emit("outcome",{kind:g.kind,key:g.key,outcome,duration,...(reason && {reason}),
+      ...(deferred && {deferred:true}),
       ...(afterHop<=150 && {afterHop:Math.round(afterHop*10)/10}),
       ...(g.errorCode && {errorCode:g.errorCode})});
     c.goal=undefined;
@@ -804,12 +811,14 @@ export function drivePlayer(c) {
   const safeViewLeg=(pose,leg)=>leg?.lb && !(leg.lb!==pose.objCellId && m.danger[leg.lb]>c.now) &&
     !live.some(p=>p.objCellId===leg.lb && (p.kind==="creature" || p.kind==="portal") &&
       distance({...leg,objCellId:leg.lb},p)<(p.kind==="creature"?12:3));
-  function tryEntrance(p,key,continuing=false) {
-    return !!(p && p.kind==="portal" && objectKey(p)===key && ready() && travelReady() &&
-      !escape && !rest && !combat.locked && !returns.length && !social.lootTask() && !interested() &&
-      !practice.busy() && !m.pending && c.pack().kitUses>=6 && model.canTryPortal(p,key,continuing) &&
-      !live.some(t=>t.kind==="creature" && (t.distance<30 || distance(t,p)<24)) &&
-      !exposed(h.snap.pose,p,live));
+  function entranceDelay(p,key,continuing=false) {
+    if (p?.kind!=="portal" || objectKey(p)!==key) return "identity";
+    if (!ready() || !travelReady() || escape || rest || combat.locked) return "readiness";
+    if (returns.length || social.lootTask() || interested() || practice.busy() || m.pending) return "busy";
+    if (!(c.pack().kitUses>=6)) return "supplies";
+    if (!model.canTryPortal(p,key,continuing)) return "eligibility";
+    if (live.some(t=>t.kind==="creature" && (t.distance<30 || distance(t,p)<24))) return "company";
+    if (exposed(h.snap.pose,p,live)) return "crossing";
   }
   function returnRoutes(pose) {
     const died=m.recentDeaths?.at(-1);
@@ -830,6 +839,10 @@ export function drivePlayer(c) {
       if (c.lastPenalty && !landing) continue;
       if (landing && (m.danger[tile(landing)]>c.now || m.visits[tile(landing)]>died && !visits.leave())) continue;
       const portal=live.find(p=>p.kind==="portal" && p.wcid && objectKey(p)===key && distance(p,trip.from)<3);
+      if (landing && isOutdoorCell(pose.objCellId) && !c.goal?.returnPortal &&
+          (portal || distance(pose,trip.from)<100) && !combat.locked && !escape && !rest &&
+          !(m.danger[tile(pose)]>c.now) && c.pack().kitUses>=6 &&
+          visits.deferTransfer(trip.from,pose,track,model.eligibleOpening)) continue;
       if (landing && isEnvCellId(pose.objCellId) && (portal || distance(pose,trip.from)<100) &&
           !combat.locked && !escape && !rest && !live.some(p=>hazardous(p) && p.distance<36) &&
           visits.backtrack(pose,landing)) continue;
@@ -1907,7 +1920,7 @@ export function drivePlayer(c) {
         }
         if (p.kind==="portal" && c.lastPenalty && !visits.surveyReady()) continue;
         if (p.kind==="portal" && travelReady() && m.portals[key] && visits.repeatable(key,p)) {
-          if (tryEntrance(p,key)) add({...p,key,repeatVisit:true},96);
+          if (!entranceDelay(p,key)) add({...p,key,repeatVisit:true},96);
         } else if (p.kind==="portal" && !m.portals[key] && travelReady()) {
           const denial=m.portalDenials?.[key], prev=m.places[key];
           const recheck=deliveryAt>0 && deliveryAt<=c.now && (!denial || denial.at<deliveryAt) &&
@@ -1917,7 +1930,7 @@ export function drivePlayer(c) {
           // only the quest delay, leaving any later safety cooldown intact.
           if (recheck && denial && m.cooldown[key]===denial.at+questBackoff)
             delete m.cooldown[key];
-          if (!recheck && tryEntrance(p,key)) add({...p,key,untried:true},88);
+          if (!recheck && !entranceDelay(p,key)) add({...p,key,untried:true},88);
           // Once outdoor surveys are available, a dry spell must not
           // bypass their fresh appraisal and safety checks. Preserve
           // early travel, interior exits and earned access rechecks.
@@ -2442,7 +2455,15 @@ export function drivePlayer(c) {
       if (g.departure && (!visits.leave() || !clearDeparture(target) ||
           !c.portalBook.read(target,g.key,undefined,true))) return c.finish("interrupted");
       if (!c.portalBook.allows(g.key,g.recheck)) return c.finish("interrupted");
-      if ((g.untried || g.repeatVisit) && !tryEntrance(target,g.key,true)) return c.finish("unsafe");
+      if (g.untried || g.repeatVisit) {
+        const delay=entranceDelay(target,g.key,true);
+        if (delay) {
+          g.deferred=!g.issued && !g.contactReported && g.contactAt==null && !g.approached &&
+            g.errorCode==null && !m.pending && !m.portalDenials?.[g.key] && target.distance>2.3 &&
+            isOutdoorCell(pose.objCellId) && isOutdoorCell(target.objCellId) && distance(g,target)<1;
+          return c.finish("unsafe",delay);
+        }
+      }
       if (combat.underAttack() || hp()<=.95 || stam()<=.8) return c.finish("unsafe");
       // Give the router's contact leg a chance to trigger travel. A nearby
       // point or a successful click alone cannot establish an arrival.

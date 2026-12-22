@@ -19,6 +19,7 @@ export function outdoorLanding(cell) {
 export function portalVisits(c) {
   const m=c.memory;
   let trip, local, since, lead, buckets=[];
+  const checkpoints=[];
   // Only the room where the player actually stood is a walking target.
   // Neither a portal's position nor its advertised name says how to get
   // there, where it leads or whether it can be used.
@@ -44,6 +45,36 @@ export function portalVisits(c) {
   function outside() {
     since=undefined;
     buckets=[];
+    checkpoints.length=0;
+  }
+  // Small incidental gains can keep the XP clock fresh for an entire
+  // walk. Compare total progress over two windows with this character's
+  // own sustained combat earnings. Never transfer a window across a
+  // level, arrival, indoor stay, rollback or session boundary.
+  function checkpoint() {
+    const xp=m.lastXp, at=c.now, level=m.level, last=checkpoints.at(-1);
+    if (!(Number.isSafeInteger(xp) && xp>0 && level>0)) {
+      checkpoints.length=0;
+      return;
+    }
+    if (last && (xp<last.xp || level!==last.level || at<last.at || at-last.at>90000))
+      checkpoints.length=0;
+    if (checkpoints.length && at-last.at<60000) return;
+    if (checkpoints.length===4) checkpoints.shift();
+    checkpoints.push({xp,at,level});
+  }
+  function slowProgress() {
+    const first=checkpoints[0], db=m.encounters, history=db?.levelPace, start=history?.start;
+    if (checkpoints.length<4 || !(start?.level===m.level && start.at>=0 && start.at<=first.at &&
+        first.level===m.level && c.now>=checkpoints[3].at && c.now-checkpoints[3].at<60000 &&
+        m.lastXp>=checkpoints[3].xp)) return;
+    const reliable=(ms,paid,xp)=>ms>=3600000 && paid>=64 && Number.isFinite(xp) && xp>0 ? pace(xp,ms) : 0;
+    const prev=history.recent?.at(-1);
+    const reference=Math.max(reliable(c.now-start.at,db.paid-start.paid,db.xp-start.linkedXp),
+      prev?.from===m.level-1 && prev.to===m.level ? reliable(prev.ms,prev.paid,prev.linkedXp) : 0);
+    const rate=p=>pace(m.lastXp-p.xp,c.now-p.at);
+    const walk=rate(first), recent=rate(checkpoints[2]);
+    if (3*Math.max(walk,recent)<2*reference) return {walk,recent,reference};
   }
   function baseline() {
     const t=m.discovery?.outing;
@@ -180,6 +211,7 @@ export function portalVisits(c) {
     if (!trip) {
       if (outdoors(pose)) {
         since ??=c.now;
+        checkpoint();
         local=undefined;
       } else {
         if (since!=null) outside();
@@ -258,7 +290,8 @@ export function portalVisits(c) {
   }
   function endSearch(reason) {
     if (!lead) return;
-    m.cooldown["seek:"+lead.key]=c.now+900000;
+    const key="seek:"+lead.key;
+    m.cooldown[key]=Math.max(m.cooldown[key] || 0,c.now+900000);
     c.emit("entrance-search-end",{reason,duration:c.now-lead.start,closest:Math.round(lead.best)});
     lead=undefined;
   }
@@ -294,6 +327,23 @@ export function portalVisits(c) {
         !surveyReady() || m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
     return !!bearing(lead.key,pose,track);
   }
+  // Several entrances can share the same tile. A previous crossing
+  // between two outdoor places need not take over at the very end of
+  // a different search. This cannot select or renew the search.
+  function deferTransfer(from,pose,track,eligible) {
+    if (!lead || c.now-lead.at>=90000 || c.now-lead.start>=600000 || !outdoors(from) ||
+        !surveyReady() || m.cooldown.portal>c.now ||
+        m.cooldown.untriedPortal>c.now && !(c.goal?.untried || c.goal?.repeatVisit)) return false;
+    const p=m.portals[lead.key]?.from || m.discovery.openings?.[lead.key];
+    if (!outdoors(p) || !(distance(p,from)<=48)) return false;
+    const r=bearing(lead.key,pose,track,eligible);
+    if (!r || r.d>144 || r.repeat!==lead.repeat) return false;
+    if (!lead.deferred) {
+      lead.deferred=true;
+      c.emit("transfer-deferred",{range:Math.round(r.d),separation:Math.round(distance(p,from)),repeat:r.repeat});
+    }
+    return true;
+  }
   // A remembered appraisal supplies a bearing, never a portal action.
   // Reacquire the actual object under a fresh appraisal to attempt use.
   function direction(pose,track,eligible,continueOnly=false) {
@@ -315,16 +365,18 @@ export function portalVisits(c) {
     }
     let best,score=-Infinity;
     const dry=c.now-db.blocks.last>=180000 || c.now-m.metrics.lastXpMs>=120000;
+    const slow=!dry && !(m.cooldown.examineArea>c.now) && slowProgress();
     for (const key of new Set([...Object.keys(m.portals),...Object.keys(db.openings || {})])) {
       const r=bearing(key,pose,track,eligible);
-      if (!r || r.d<=48 || r.d>144 && !r.repeat && (!dry || m.cooldown.examineArea>c.now)) continue;
+      if (!r || r.d<=48 || r.d>144 && !r.repeat && (!(dry || slow) || m.cooldown.examineArea>c.now)) continue;
       const rank=(r.d<=144?5000:r.repeat?2500:0)-r.d;
       if (rank>score) {best=r;score=rank;}
     }
     if (!best) return;
     lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,at:c.now};
-    if (!best.repeat && best.d>144) m.cooldown.examineArea=c.now+600000;
-    c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat});
+    const distant=!best.repeat && best.d>144;
+    if (distant) m.cooldown.examineArea=c.now+600000;
+    c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,...(distant && slow && {pace:slow})});
     return best;
   }
   function leave() {
@@ -382,7 +434,7 @@ export function portalVisits(c) {
     }
     return true;
   }
-  return {paid,arrived,observe,caution,profitable,repeatable,surveyReady,direction,returning,leave,sight,view,backtrack,
+  return {paid,arrived,observe,caution,profitable,repeatable,surveyReady,direction,returning,deferTransfer,leave,sight,view,backtrack,
     betweenFights,paidRoom,checkedRoom,resumeHunt,rested,browsing,browsed,
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }

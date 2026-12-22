@@ -653,10 +653,11 @@ export function discovery(c) {
         p?.objCellId && distance(p,seen)<1) return false;
     const r=m.places[key];
     if (!r?.failures) return true;
-    // A blocked walk alone cannot prove an entrance unusable. Allow
+    // A blocked or unsafe walk cannot prove an entrance unusable. Allow
     // one later sighting with collision evidence, never a remote lead,
     // a rejected use, a quest denial or another visit after a death.
-    return r.failures===1 && r.outcome==="blocked" && !r.deaths && c.now-r.at>=1800000 &&
+    return r.failures===1 && (r.outcome==="blocked" || r.outcome==="unsafe") &&
+      !r.deaths && c.now-r.at>=1800000 &&
       p?.kind==="portal" && p.guid>0 && !m.portalDenials?.[key] &&
       reportsContact(host.TryGetObjectState?.(p.guid));
   }
