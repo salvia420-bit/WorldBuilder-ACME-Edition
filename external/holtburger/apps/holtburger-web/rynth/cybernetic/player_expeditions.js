@@ -10,7 +10,8 @@ import { projectedLoss } from "./player_costs.js";
 const limit=48;
 const confirmed=r=>r?.wcid>0 && r.from?.objCellId && !isEnvCellId(r.from.objCellId) &&
   isEnvCellId(r.cell) && [r.from.x,r.from.y,r.from.z].every(Number.isFinite);
-const same=(s,r)=>s && s.wcid===r.wcid && s.cell===r.cell && distance(s.from,r.from)<3;
+const same=(s,r)=>s?.from?.objCellId && r?.from?.objCellId &&
+  s.wcid===r.wcid && s.cell===r.cell && distance(s.from,r.from)<3;
 const valid=v=>v && ["returned","recovery","death"].includes(v.reason) &&
   v.at>=0 && v.level>0 && v.inside>0 && v.duration>=v.inside &&
   Number.isFinite(v.duration) && Number.isSafeInteger(v.xp) && v.xp>=0 &&
@@ -73,6 +74,27 @@ export function rememberVisit(book,key,record,now) {
   return s;
 }
 
+// Only a search deliberately stopped by the controller can charge an
+// approach. A restart, another portal, a revised landing or an older
+// visit cannot add a loss. Keep the indoor history independent.
+const freshness=(row,now)=>row && row.at<=now && now-row.at<12*REVIEW_MS ?
+  Math.pow(.5,(now-row.at)/(3*REVIEW_MS)) : 0;
+export function searchCost(s,record,leg,now) {
+  if (!leg?.repeat || !confirmed(record) || !same(s,record)) return;
+  const ms=now-leg.start;
+  if (record.visit?.at!==s.at ||
+      s.at!==leg.visit || s.cell!==leg.cell || !Number.isSafeInteger(ms) ||
+      !(leg.start>=s.at && ms>=15000 && ms<=2*REVIEW_MS) || !(leg.walk>0) ||
+      !Number.isSafeInteger(leg.earned) || leg.earned<0 ||
+      s.stopped?.at>=leg.start) return;
+  const old=s.stopped;
+  // Decay and cap the effective weight even if the same destination
+  // is attempted several times in rapid succession.
+  const w=old ? Math.min(freshness(old,now),7/Math.max(1,old.n)) : 0;
+  s.stopped={at:now,n:1+(old?.n || 0)*w,ms:ms+(old?.ms || 0)*w,xp:leg.earned+(old?.xp || 0)*w};
+  return {ms,xp:leg.earned};
+}
+
 // Compare a repeated journey with outdoor alternatives. Price the
 // remaining approach once, replacing any known part of the old walk.
 // Earlier visits without a separate travel time keep their full cost.
@@ -81,7 +103,12 @@ export function destination(s,now,walk=0,loss=0) {
   const {rate,n,se}=rateEstimate(s.history);
   if (!n) return;
   const elapsed=s.history.ms+Math.max(0,walk*n-s.approach)+s.expenses+s.deaths*loss;
-  const estimate=hourly(s.history.xp,elapsed);
+  // A productive detour may cover its own time. Its payments cannot
+  // make a destination more valuable than the completed trips justify.
+  const w=freshness(s.stopped,now);
+  const missed=w ? w*s.stopped.ms : 0;
+  const credit=missed>0 ? Math.min(s.stopped.xp*w,missed*s.history.xp/elapsed) : 0;
+  const estimate=hourly(s.history.xp+credit,elapsed+missed);
   // Within one trip we have only payment counts. For repeated trips
   // use the observed scatter of the whole journeys as well.
   const noise=Math.max(estimate/Math.sqrt(1+s.paid),rate>0 && se ? estimate*se/rate : 0);
@@ -91,7 +118,8 @@ export function destination(s,now,walk=0,loss=0) {
   const penalty=estimate*((s.withdrawals ? .13*hazard.mean:0)+(s.deaths ? .15*lossRisk.mean:0)+.25*caution);
   const value=Math.max(0,estimate-.08*noise-penalty)/(1+.35*s.dry);
   return {n,estimate,noise,lower:Math.max(0,estimate-1.96*noise),upper:estimate+1.96*noise,
-    value,hazard,lossRisk,blocked:now<s.until};
+    value,hazard,lossRisk,blocked:now<s.until,
+    ...(missed && {searchMs:Math.round(missed),searchCredit:Math.round(credit)})};
 }
 
 export function expeditionBook(c) {

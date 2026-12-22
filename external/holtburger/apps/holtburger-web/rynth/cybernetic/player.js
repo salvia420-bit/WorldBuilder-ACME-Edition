@@ -32,7 +32,7 @@ import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
 import { origin } from "./learning.js";
 import { economy, walkingCost } from "./player_economy.js";
-import { marketStudy, resupplyPlan } from "./player_supply.js";
+import { freshMarket, marketStudy, resupplyPlan } from "./player_supply.js";
 import { strategy } from "./player_strategy.js";
 import { investment } from "./player_returns.js";
 import { advance, balance, countSupply, engage, fraction, healingSkill, hostile, needSupply, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
@@ -41,19 +41,24 @@ const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
 const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
 const questBackoff=900000;
 const point = (p,kind)=>({...coord(p),kind,key:kind+":"+tile(p)});
-const cap = (rows,max) => {
-  const keys = Object.keys(rows);
+const cap = (rows,max,retain) => {
+  let keys = Object.keys(rows);
   if (keys.length<=max) return;
+  const count=keys.length-max;
+  if (retain) {
+    const disposable=keys.filter(k=>!retain(k));
+    if (disposable.length>=count) keys=disposable;
+  }
   // Numeric room IDs enumerate before every outdoor tile string,
   // including right after a restart. Compare played time explicitly.
   const at=k=>typeof rows[k]==="number" ? rows[k] : rows[k]?.at ?? -1;
-  if (keys.length===max+1) {
+  if (count===1) {
     const oldest=keys.reduce((a,b)=>at(a)<=at(b)?a:b);
     delete rows[oldest];
     return;
   }
   keys.sort((a,b)=>at(a)-at(b));
-  for (let i=0;i<keys.length-max;i++) delete rows[keys[i]];
+  for (let i=0;i<count;i++) delete rows[keys[i]];
 };
 
 // The client can stream several disconnected interiors at once. Walk the
@@ -147,6 +152,7 @@ export function drivePlayer(c) {
   // The journal gets only interval counts, never the pending IDs.
   const distant=new Map();
   let checks=0, answers=0, alternatives=0, alternativeAnswers=0;
+  let compared=0, usableFirst=0, rateFirst=0, revisedAnswers=0;
   let stackAfter=0, stock=supplyStock(), carriedHealth=false, carriedStamina=false;
   let lootHold, stalledFoe, closestPortal, closestStone, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
@@ -321,6 +327,7 @@ export function drivePlayer(c) {
     else if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
   }
   c.died=()=>{
+    releasedRecall=undefined;
     rates.died();
     fieldPlan.loss(true);
     provision.finish("death");
@@ -355,6 +362,14 @@ export function drivePlayer(c) {
     if (m.recentDeaths.length>=3) kernel.holdForOperator();
   };
   c.arrived=cell=>{
+    const released=releasedRecall;
+    releasedRecall=undefined;
+    if (released && c.now>=released.released && c.now-released.sent<=30000 &&
+        !m.pending?.travel && !m.pending?.interrupted && (!m.pending || m.pending.kind==="heal") &&
+        m.lossAt==null && m.recoveringSince==null && cell===released.cell &&
+        m.sanctuary?.at===released.bound && cell===m.sanctuary.objCellId)
+      emit("recall-arrival",{sent:released.sent,duration:c.now-released.sent,
+        released:released.released,trapped:true});
     rates.end();
     fieldPlan.transfer();
     if (!m.pending?.provision) provision.finish("transfer");
@@ -441,7 +456,8 @@ export function drivePlayer(c) {
   }
   function assessDistant(pose) {
     if (c.exiting || c.now<assess) return;
-    let prospect, blockedFirst=false, rank=-1;
+    let prospect, blockedFirst=false, rank=-1, trial=false, revised=false, priced=false;
+    const pool=[];
     // A recently checked type can stay closest for a whole walk.
     // Pick among types whose own retry delay has actually elapsed.
     for (const p of live) {
@@ -450,11 +466,11 @@ export function drivePlayer(c) {
       if (p.estimate>m.level*1.2) {
         if (p.distance<=60 && !isEnvCellId(pose.objCellId) && !isEnvCellId(p.objCellId) &&
             due(p.guid,idKey(p),15000) && canAssess(range(),p.wcid,p.estimate)) {
-          prospect=p; blockedFirst=false; break;
+          prospect=p; blockedFirst=false; trial=true; break;
         }
         continue;
       }
-      if (p.distance<=24 || rank===3) continue;
+      if (p.distance<=24 || rank===3 && pool.length>=8) continue;
       if (!due(p.guid,idKey(p),15000)) {
         if (!prospect) blockedFirst=true;
         continue;
@@ -463,11 +479,36 @@ export function drivePlayer(c) {
       // ties because the current survey is already ordered by distance.
       const score=(throughGroup(p)?0:2)+(p.estimate>=.8*m.level?1:0);
       if (score>rank) {prospect=p; rank=score;}
+      if (score>=2 && pool.length<8 && !pool.some(q=>q.wcid===p.wcid)) pool.push(p);
+    }
+    // Spend the same single spare request on a useful question. An
+    // earlier spawn can rank an inquiry, never approve a chase. Retain
+    // the original fallback when none would help with a field decision.
+    const compare=!trial && pool.length>1 && pool.includes(prospect) &&
+      !isEnvCellId(pose.objCellId) && !m.pending && !m.discovery.outing && !returns.length &&
+      !social.seeking() && !social.lootTask() && !interested() && !practice.busy() && !armor.busy();
+    if (compare) {
+      const state={health:hp(),stock:stock.kitUses+(carriedHealth?1:0),vitae:c.lastPenalty};
+      const usable=pool.filter(p=>!isEnvCellId(p.objCellId) && !p.costly &&
+        !model.beyondRecovery(p.estimate) && !model.routineChase(p,p.estimate) && !portalInLine(p) &&
+        rates.safe(p,{...state,group:groupAt(p)}));
+      const pick=usable.length>1 && rates.prefer(usable,{...state,groupAt,walk:walkingCost(track,c.now)});
+      const fallback=usable.includes(prospect) ? prospect :
+        usable.find(p=>p.estimate>=.8*m.level) || usable[0] || prospect;
+      const selected=pick && usable.find(p=>p.guid===pick) || fallback;
+      revised=selected!==prospect;
+      priced=selected!==fallback;
+      prospect=selected;
     }
     if (!prospect || !request(prospect.guid,idKey(prospect),15000)) return;
     checks++;
     if (blockedFirst) alternatives++;
-    distant.set(prospect.guid,{wcid:prospect.wcid,until:c.now+15000,alternative:blockedFirst});
+    if (compare) compared++;
+    if (revised) {
+      if (priced) rateFirst++;
+      else usableFirst++;
+    }
+    distant.set(prospect.guid,{wcid:prospect.wcid,until:c.now+15000,alternative:blockedFirst,revised});
   }
   let lastRange, checkedAt;
   function range() {
@@ -603,6 +644,7 @@ export function drivePlayer(c) {
         distant.delete(guid);
         answers++;
         if (check.alternative) alternativeAnswers++;
+        if (check.revised) revisedAnswers++;
       }
     }
     // An observation that the player left the entrance overrides the
@@ -764,7 +806,10 @@ export function drivePlayer(c) {
       }
     }
     visits.observe(pose,hp(),stam(),!combat.locked && !combat.underAttack() && !escape &&
-      !live.some(p=>p.kind==="creature" && p.distance<24));
+      !live.some(p=>p.kind==="creature" && p.distance<24),
+      !combat.locked && !shop && !!(escape || !c.goal && (rest || m.pending?.trapped ||
+        m.pending?.kind==="heal" || !m.pending && combat.underAttack())),
+      !shop && combat.locked && combat.underAttack() ? seen.get(combat.locked) : undefined);
     if (provision.seeking()) {
       if (escape || combat.locked || combat.underAttack() || hp()<.9 || c.lastPenalty>=20)
         provision.finish("danger");
@@ -775,7 +820,11 @@ export function drivePlayer(c) {
     returns=returnRoutes(pose);
     if (c.now-lastSurvey>30000) {
       const treatments=care.pack(known);
-      cap(m.visits,2048); cap(m.places,1024); cap(m.types,512); cap(m.vendors,128); cap(m.portals,128);
+      cap(m.visits,2048); cap(m.types,512); cap(m.vendors,128); cap(m.portals,128);
+      // Scouting can fill the shared history before a shop quote expires.
+      // Reserve the last approach (including a failure) inside the same
+      // limit for at most 128 recently observed markets. Never invent one.
+      cap(m.places,1024,k=>freshMarket(m.vendors[k],c.now));
       for (const rows of [m.cooldown,m.danger]) for (const key in rows) if (rows[key]<=c.now) delete rows[key];
       const partial=items.filter(partialStack);
       const burden=h.TryGetBurden?.(), goods=earnedItems();
@@ -786,6 +835,7 @@ export function drivePlayer(c) {
         ...(Number.isSafeInteger(coins) && coins>=0 && {coins}),
         spares:goods.size?spareItems(items,known,goods).length:0,
         ...((checks || answers) && {distant:{checks,answers,alternatives,alternativeAnswers}}),
+        ...((compared || revisedAnswers) && {assessmentOrder:{compared,usableFirst,rateFirst,revisedAnswers}}),
         ...(live.some(p=>p.kind==="shop" && p.distance<30) && {shopNearby:true}),
         partialStacks:partial.length,extraStacks:partial.length-new Set(partial.map(i=>i.wcid)).size,
         portals:live.filter(p=>p.kind==="portal").length,
@@ -798,6 +848,7 @@ export function drivePlayer(c) {
       closestPortal=closestStone=undefined;
       compass={checks:0,portals:0,stones:0};
       checks=answers=alternatives=alternativeAnswers=0;
+      compared=usableFirst=rateFirst=revisedAnswers=0;
       lastSurvey=c.now;
     }
   }
@@ -1426,6 +1477,7 @@ export function drivePlayer(c) {
   function issue(order, send) {
     rates.costs.interrupt(order.kind);
     if (m.pending || h.GetBusyState() || h.snap.castBusy) return;
+    if (order.kind!=="heal") releasedRecall=undefined;
     if (order.kind!=="heal" || !escape) stop();
     if (c.goal && c.goal.key===order.key) c.goal.issued=true;
     m.pending={...order,sent:c.now,...(["buy","sell"].includes(order.kind) && {quoted:Math.abs(order.cost)})};
@@ -1433,7 +1485,12 @@ export function drivePlayer(c) {
     emit("issue",m.pending);
     if (!send()) settle(false);
   }
+  // Releasing the receipt permits urgent care. A later exact return
+  // can still be observed without settling anything a second time.
+  let releasedRecall;
   function reconcile() {
+    if (releasedRecall && (c.now<releasedRecall.released || c.now-releasedRecall.sent>30000))
+      releasedRecall=undefined;
     const p=m.pending;
     if (!p) return;
     if (p.kind==="recall" && (p.trapped || p.provision)) {
@@ -1443,7 +1500,12 @@ export function drivePlayer(c) {
       // An attack may interrupt the attempt. Release it for care once
       // the player is free and has lost health, without claiming travel.
       if (!p.destination && c.now-p.sent>=2000 && hp()<.8 && !h.GetBusyState() &&
-          !h.snap.castBusy && study.hitAfter(p.sent,30000)) return settle(false);
+          !h.snap.castBusy && study.hitAfter(p.sent,30000)) {
+        if (p.trapped && !p.interrupted && !p.errorCode && !p.refused && m.sanctuary?.at===p.bound &&
+            m.sanctuary?.objCellId && c.now-p.sent<30000)
+          releasedRecall={sent:p.sent,bound:p.bound,cell:m.sanctuary.objCellId,released:c.now};
+        return settle(false);
+      }
     }
     const ok=p.interaction?social.receipt(p) : p.kind==="shop"?p.opened && h.TryGetVendorState(p.guid)?.vendorGuid===p.guid :
       p.kind==="portal"?p.arrived : p.kind==="door"?!p.interrupted && !p.locked &&
@@ -1535,10 +1597,27 @@ export function drivePlayer(c) {
       home?.wcid && home.at>=0 && home.at<r.at && isOutdoorCell(home.objCellId) &&
       distance(home,pose)>144 && !(m.danger[tile(home)]>c.now) &&
       !blocked("recall") && typeof h.RecallToLifestone==="function" &&
-      !combat.locked && !c.goal && !shop && !loading && !armor.busy() && !practice.busy() &&
+      !combat.locked && !m.pending && !shop && !loading && !armor.busy() && !practice.busy() &&
+      (!escape ? !c.goal : r.blocked>=3 && !escape.moved && (!c.goal || fieldWalk(c.goal))) &&
       combat.underAttack() && hp()>=.9 && stam()>=.4 &&
       !live.some(p=>p.kind==="portal" && p.distance<6) &&
       live.some(p=>p.kind==="creature" && p.distance<12 && isOutdoorCell(p.objCellId)) && grounded(pose);
+  }
+  function recallFromTrap() {
+    const order={kind:"recall",key:"recall",reason:"blocked retreats",trapped:true,
+      bound:m.sanctuary.at,attempts:trap.blocked,heals:trap.heals};
+    if (escape) {
+      order.inFlight=true;
+      const stalled=!!escape.stalled;
+      study.escaped(stalled ? false : undefined);
+      escape=undefined;
+      rest=true;
+      c.finish(stalled?"blocked":"interrupted","blocked retreats");
+      emit("retreat-end",{...(stalled && {blocked:true}),recalling:true});
+    }
+    trap=undefined;
+    m.cooldown.recall=c.now+900000;
+    return issue(order,()=>h.RecallToLifestone());
   }
   let surveyedAt;
   c.logout=playerLogout(c, ()=>{
@@ -1641,15 +1720,17 @@ export function drivePlayer(c) {
     // search. Charge the active kernel owner while preserving the
     // attack signal for all reactive decisions.
     const looting=kernel.action==="Loot" && !escape;
+    const waited=!!preparing || practice.waiting();
+    const treated=m.pending?.kind==="heal" || !!m.practice?.boost;
     rates.tick({continuous,wall,health:hp(),stamina:stam(),dead:m.lossAt!=null || m.recoveringSince!=null,
       combat:!looting && !!(kernel.action==="Combat" || combat.locked || combat.underAttack() || escape),loot:looting,
       supply:!!shop || c.goal?.kind==="shop" || !!m.pending?.provision || !!c.goal?.frontier?.supplier ||
         ["buy","sell","shop"].includes(m.pending?.kind),
-      rest:!!rest || m.pending?.kind==="heal",treated:m.pending?.kind==="heal"});
+      rest:!!rest || treated,treated,waited});
     if (careRetry && (c.now-careRetry.at>30000 || c.now<careRetry.at || hp()>=.52 || !combat.underAttack()))
       careRetry=undefined;
     const pressured=escape || combat.locked || combat.underAttack();
-    earnings.mana(continuous,!!rest && !pressured);
+    earnings.mana(continuous,(!!rest || waited) && !pressured && !treated);
     const health=c.stats.vitals[1].current;
     if (pressured || isEnvCellId(pose.objCellId) || health<lastHealth) stableSince=undefined;
     else stableSince ??= c.now;
@@ -1757,7 +1838,7 @@ export function drivePlayer(c) {
         !isEnvCellId(pose.objCellId) && study.harmlessTimeout(locked));
       warn(exposedCare || crowdedCare ? pose : fight || threat,local);
       recovery=undefined;
-      visits.caution();
+      visits.caution(false,locked || threat);
       model.caution();
       pinned=undefined;
       escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid,crowdedCare};
@@ -3141,6 +3222,10 @@ export function drivePlayer(c) {
     const pose=h.snap.pose;
     if (!c.goal) needGeometry(pose.objCellId);
     if (escape) {
+      // A heal can buy a safe instant that is gone at the end of the
+      // walk. Only stop an ordinary escape after three measured stalls.
+      if (trap?.blocked>=3 && !m.pending && !h.GetBusyState() && !h.snap.castBusy &&
+          h.GetCurrentCombatMode()===1 && trapped(pose)) return recallFromTrap();
       // Repeated retreats can leave no turn for care. Keep running, use
       // only a health supply in confirmed peace and wait for its receipt.
       if (!m.pending && hp()<.6 && !blocked("flightCare") && !h.GetBusyState() && !h.snap.castBusy) {
@@ -3157,13 +3242,7 @@ export function drivePlayer(c) {
     // The host can confirm the change earlier. Keep the quiet period
     // for a delayed update and always respect its live busy flag.
     if (mode!==1 && c.now<peaceUntil) return;
-    if (mode===1 && trapped(pose)) {
-      const order={kind:"recall",key:"recall",reason:"blocked retreats",trapped:true,
-        bound:m.sanctuary.at,attempts:trap.blocked,heals:trap.heals};
-      trap=undefined;
-      m.cooldown.recall=c.now+900000;
-      return issue(order,()=>h.RecallToLifestone());
-    }
+    if (mode===1 && trapped(pose)) return recallFromTrap();
     if (mode===1 && physicallyStuck(pose)) {
       obstruction=undefined;
       if (c.goal) c.finish("blocked","no displacement");

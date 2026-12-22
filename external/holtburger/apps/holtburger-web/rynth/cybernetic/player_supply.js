@@ -5,7 +5,7 @@ import { needSupply } from "./player_policy.js";
 import { validTreatment } from "./player_treatment.js";
 
 const outdoor=p=>p?.objCellId && !isEnvCellId(p.objCellId) && [p.x,p.y,p.z].every(Number.isFinite);
-const recent=(now,at,limit)=>now>=at && now-at<limit;
+export const freshMarket=(row,now)=>row?.at>=0 && now>=row.at && now-row.at<21600000;
 const blocked=(m,key,now)=>m.cooldown[key]>now || m.danger[key]>now;
 
 // One observation of *availability* per market session. Zero replies
@@ -26,7 +26,7 @@ export function marketStudy(v,stats,now) {
 export function supplierQuote(m,v,key,pose,state) {
   const {now,stock,money,empty,walk,pace,delay=0,canRecall}=state;
   if (!outdoor(v) || !outdoor(pose) || !(walk>0) || !(money>0) ||
-      !recent(now,v.at,21600000) || !/^shop:[1-9][0-9]*:/.test(key) ||
+      !freshMarket(v,now) || !/^shop:[1-9][0-9]*:/.test(key) ||
       key.split(":").slice(2).join(":")!==tile(v) ||
       blocked(m,key,now) || blocked(m,tile(v),now) || v.deferred>now) return;
   const attempt=m.places[key];
@@ -35,7 +35,7 @@ export function supplierQuote(m,v,key,pose,state) {
   const unknown=!offers.length && empty && !v.probed && (!v.checked || v.checked.asked>0 && !v.checked.measured && now-v.checked.at>=REVIEW_MS);
   let best=0;
   for (const q of offers) {
-    if (!validTreatment(q) || !recent(now,q.at,21600000) || !needSupply(stock,q) || q.currency!==0 ||
+    if (!validTreatment(q) || !freshMarket(q,now) || !needSupply(stock,q) || q.currency!==0 ||
         !Number.isSafeInteger(q.cost) || !(q.cost>0 && q.cost<money) ||
         q.cost>money/5 && !(empty && q.role==="kit" && q.charges>=6) ||
         empty && q.role!=="kit" && q.role!=="health" || !(q.quality>0 && q.quality<=100)) continue;

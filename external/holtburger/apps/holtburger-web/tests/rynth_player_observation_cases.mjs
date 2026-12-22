@@ -427,7 +427,9 @@ test("a quiet recovery leaves gear in place, expires, and requires fresh spell e
     f.c.now=15000;
     f.stats.vitals[3]={current:70,max:100};
     const decide=()=>f.practice.plan(f.items,f.known,f.stats.vitals[3].current>=75);
+    assert.equal(f.practice.waiting(),false);
     assert.ok(decide());
+    assert.equal(f.practice.waiting(),true);
     assert.equal(f.practice.busy(),false);
     assert.deepEqual(f.actions,[]);
     if (outcome==="ready" || outcome==="forgot") f.stats.vitals[3].current=80;
@@ -436,7 +438,9 @@ test("a quiet recovery leaves gear in place, expires, and requires fresh spell e
       for (let i=0;i<9;i++) {f.c.now+=1000; assert.ok(decide());}
     }
     f.c.now+=outcome==="interrupted"?3100:1000;
+    assert.equal(f.practice.waiting(),outcome!=="interrupted");
     assert.equal(decide(),outcome==="ready");
+    assert.equal(f.practice.waiting(),false);
     assert.equal(f.practice.busy(),outcome==="ready");
     assert.deepEqual(f.actions,[]);
   }

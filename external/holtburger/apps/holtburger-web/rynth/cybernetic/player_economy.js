@@ -285,7 +285,11 @@ export function economy(c) {
     const {continuous,wall,health,stamina}=input;
     const ms=c.now-at;
     const xp=continuous && last && m.lastXp>=last.xp ? m.lastXp-last.xp : 0;
-    const step=phase || activity(input);
+    // The controller can stop an otherwise free walk to recover after
+    // this clock samples its action. The wait is visible on the next
+    // observation, and belongs to the interval just spent. Never charge
+    // an additional tick on release or displace a higher priority owner.
+    const step=phase==="travel" && continuous && input.waited ? "recovery" : phase || activity(input);
     if (payments || xp>0) {
       // A trickle of incidental XP counts as income but should not
       // repeatedly reset an empty search. A typical payment has to

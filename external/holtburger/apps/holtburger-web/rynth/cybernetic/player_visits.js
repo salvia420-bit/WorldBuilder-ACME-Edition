@@ -1,6 +1,6 @@
 import { isEnvCellId, worldXY } from "../nav_frame.js";
 import { distance, tile } from "./planner.js";
-import { expeditionBook } from "./player_expeditions.js";
+import { expeditionBook, searchCost } from "./player_expeditions.js";
 import { REVIEW_MS, walkingCost } from "./player_economy.js";
 
 const outdoors=p=>p?.objCellId && !isEnvCellId(p.objCellId);
@@ -21,7 +21,35 @@ export function outdoorLanding(cell) {
 export function portalVisits(c) {
   const m=c.memory;
   const expeditions=expeditionBook(c);
-  let trip, local, since, lead, buckets=[];
+  let trip, local, since, lead, withdrawal, buckets=[];
+  // A stopped approach can be followed by a long retreat. Charge only
+  // consecutive observed time until free, never spawn a second search
+  // or change the risk estimate of a room that was not entered.
+  function finishWithdrawal(reason) {
+    if (!withdrawal) return;
+    const ms=withdrawal.last-withdrawal.start;
+    if (ms>0) c.emit("entrance-withdrawal",{ms,reason});
+    withdrawal=undefined;
+  }
+  function observeWithdrawal(pose,withdrawing,defender) {
+    const w=withdrawal;
+    if (!w) return;
+    const r=m.portals[w.key], elapsed=c.now-w.last;
+    if (!outdoors(pose) || pose.cellResolved===false || r?.cell!==w.cell || r?.wcid!==w.type ||
+        r?.visit?.at!==w.visit || m.expeditions[w.key]?.stopped!==w.price ||
+        !Number.isSafeInteger(elapsed) || elapsed<0 || elapsed>2000)
+      return finishWithdrawal("interrupted");
+    // A close defensive lock on the original pursuer is still a
+    // consequence of this journey. Never follow it into a new hunt.
+    const defending=w.foe && w.actor && defender?.guid===w.foe && defender.wcid===w.actor &&
+      defender.at===c.now && defender.kind==="creature" && defender.distance>=0 && defender.distance<5 &&
+      outdoors(defender) && !c.goal && !m.pending;
+    if (!withdrawing && !defending) return finishWithdrawal("released");
+    const end=Math.min(c.now,w.start+REVIEW_MS/2);
+    w.price.ms+=end-w.last;
+    w.last=end;
+    if (end-w.start>=REVIEW_MS/2) finishWithdrawal("limit");
+  }
   const checkpoints=[];
   // Only the room where the player actually stood is a walking target.
   // Neither a portal's position nor its advertised name says how to get
@@ -90,6 +118,7 @@ export function portalVisits(c) {
   }
   function paid(e) {
     if (!(e.gain>0 && e.wcid && e.pose?.objCellId)) return;
+    finishWithdrawal("combat");
     if (!trip) {
       if (!outdoors(e.pose)) {
         if (local && sameInterior(local.cell,e.pose)) {
@@ -99,6 +128,8 @@ export function portalVisits(c) {
         return;
       }
       since ??= c.now;
+      if (lead?.repeat && lead.start<c.now && Number.isSafeInteger(e.gain))
+        lead.earned+=e.gain;
       const last=buckets.at(-1);
       if (last && c.now-last.at<15000) last.xp+=e.gain;
       else {
@@ -193,6 +224,7 @@ export function portalVisits(c) {
     return crossed;
   }
   function landed(g,cell) {
+    finishWithdrawal("transfer");
     views.clear();
     local=undefined;
     const prior=baseline(), search=lead;
@@ -212,7 +244,8 @@ export function portalVisits(c) {
       low:1,risk:false,baseline:prior,last:c.now};
     c.emit("interior-start",{travel:c.now-start,baseline:prior});
   }
-  function observe(pose,hp,stamina,quiet) {
+  function observe(pose,hp,stamina,quiet,withdrawing=false,defender) {
+    if (withdrawal) observeWithdrawal(pose,withdrawing,quiet?undefined:defender);
     for (const [key,v] of views) if (!sameInterior(v.cell,pose) || c.now-v.at>1800000) views.delete(key);
     if (!trip) {
       if (outdoors(pose)) {
@@ -245,12 +278,12 @@ export function portalVisits(c) {
     if (c.now-trip.exit.at>=120000) finish("recovery");
     else if (quiet && hp>=.9 && stamina>=.75) finish("returned");
   }
-  function caution(death=false) {
-    if (lead) endSearch("danger");
+  function caution(death=false,foe) {
+    if (lead) endSearch("danger",foe);
     m.cooldown.surveyPortal=c.now+120000;
     if (trip) trip.risk=true;
     if (local) local.risk=true;
-    if (death) {local=undefined;views.clear();finish("death");outside();}
+    if (death) {finishWithdrawal("death");local=undefined;views.clear();finish("death");outside();}
   }
   // Returning is optional. Charge the whole approach, hunt, exit and
   // recovery. A few cheap victories on a losing trip cannot justify it.
@@ -323,11 +356,16 @@ export function portalVisits(c) {
     if (c.lastPenalty>5 && (m.expeditions[key]?.deaths!==0 || m.expeditions[key]?.streak>1)) return false;
     return returnValue(quote)>1.15*Math.max(previous,60*comparison);
   }
-  function endSearch(reason) {
+  function endSearch(reason,foe) {
     if (!lead) return;
     const key="seek:"+lead.key;
     m.cooldown[key]=Math.max(m.cooldown[key] || 0,c.now+900000);
-    c.emit("entrance-search-end",{reason,duration:c.now-lead.start,closest:Math.round(lead.best)});
+    const cost=lead.repeat && searchCost(m.expeditions[lead.key],m.portals[lead.key],lead,c.now);
+    if (cost && reason==="danger")
+      withdrawal={key:lead.key,type:m.portals[lead.key].wcid,cell:lead.cell,visit:lead.visit,start:c.now,last:c.now,
+        foe:foe?.guid,actor:foe?.wcid,price:m.expeditions[lead.key].stopped};
+    c.emit("entrance-search-end",{reason,duration:c.now-lead.start,closest:Math.round(lead.best),
+      ...(cost && {approach:cost})});
     lead=undefined;
   }
   function bearing(key,pose,track,eligible) {
@@ -345,7 +383,8 @@ export function portalVisits(c) {
     if (rec ? !(walk<=.75*REVIEW_MS) || !repeatable(key,p,walk) : !eligible?.(key,p)) return;
     const [x,y]=worldXY(p.objCellId,p.x,p.y);
     const quote=rec && expeditions.quote(key,walk);
-    return {key,x,y,d,repeat:!!rec,...(quote && {value:Math.round(returnValue(quote)),walk})};
+    return {key,x,y,d,repeat:!!rec,...(quote && {value:Math.round(returnValue(quote)),walk,
+      ...(quote.searchMs && {searchMs:quote.searchMs,searchCredit:quote.searchCredit})})};
   }
   // A witnessed return earns priority over another optional stop only
   // while the same entrance still pays for the remaining walk. Asking
@@ -404,10 +443,13 @@ export function portalVisits(c) {
     }
     if (!best) return;
     const budget=Math.min(REVIEW_MS,Math.max(600000,Math.ceil(1.3*(best.walk || 0))));
-    lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,at:c.now,budget};
+    const rec=m.portals[best.key];
+    lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,at:c.now,budget,
+      ...(best.repeat && {cell:rec.cell,visit:rec.visit?.at,walk:best.walk,earned:0})};
     const distant=!best.repeat && best.d>144;
     if (distant) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,
+      ...(best.searchMs && {searchMs:best.searchMs,searchCredit:best.searchCredit}),
       ...(c.lastPenalty>5 && {residual:c.lastPenalty}),
       ...(best.repeat && {expected:best.value,approach:best.walk,budget}),...(distant && slow && {pace:slow})});
     return best;

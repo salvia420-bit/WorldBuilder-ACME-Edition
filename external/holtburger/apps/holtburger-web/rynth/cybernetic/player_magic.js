@@ -348,6 +348,10 @@ export function magicPractice(c,book,issue,request) {
   // from scratch once rested, or let an interruption cancel the pause.
   const missing=new Map();
   let recovery, restAfter=0, refillAfter=inspectAfter;
+  // Only the quiet wait owns this time. A stale plan, gear change or
+  // actual cast cannot extend the passive regeneration sample.
+  const waiting=()=>!!(recovery && !busy() && !m.pending && recovery.last<=c.now &&
+    c.now-recovery.last<=2000);
   function replenish(items,known) {
     if (busy() || m.pending || c.now<refillAfter || c.now<db.next) return false;
     refillAfter=c.now+5000;
@@ -665,5 +669,5 @@ export function magicPractice(c,book,issue,request) {
     cap(db.spells,96); cap(db.tools,16); cap(db.effects,128);
     abort(ok?"confirmed":p.refused?"refused":"unconfirmed");
   }
-  return {plan,replenish,step,busy,event,receipt,result,abort,travel,needs:()=>practiceNeeds(db,book,c.stats,c.now)};
+  return {plan,replenish,step,busy,waiting,event,receipt,result,abort,travel,needs:()=>practiceNeeds(db,book,c.stats,c.now)};
 }
