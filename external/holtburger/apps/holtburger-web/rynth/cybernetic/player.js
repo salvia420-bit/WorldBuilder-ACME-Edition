@@ -36,7 +36,17 @@ const questBackoff=900000;
 const point = (p,kind)=>({...coord(p),kind,key:kind+":"+tile(p)});
 const cap = (rows,max) => {
   const keys = Object.keys(rows);
-  if (keys.length > max) for (const k of keys.slice(0,keys.length-max)) delete rows[k];
+  if (keys.length<=max) return;
+  // Numeric room IDs enumerate before every outdoor tile string,
+  // including right after a restart. Compare played time explicitly.
+  const at=k=>typeof rows[k]==="number" ? rows[k] : rows[k]?.at ?? -1;
+  if (keys.length===max+1) {
+    const oldest=keys.reduce((a,b)=>at(a)<=at(b)?a:b);
+    delete rows[oldest];
+    return;
+  }
+  keys.sort((a,b)=>at(a)-at(b));
+  for (let i=0;i<keys.length-max;i++) delete rows[keys[i]];
 };
 
 // The client can stream several disconnected interiors at once. Walk the
@@ -337,8 +347,6 @@ export function drivePlayer(c) {
     model.earned(e.wcid,e.gain,e.creatureLevel || inferred);
     const key=tile(e.pose);
     const site=m.sites[key] || {kills:0,xp:0};
-    // Keep the most recently paid locations when the history fills up.
-    delete m.sites[key];
     m.sites[key]={...coord(e.pose),at:c.now,kills:site.kills+1,xp:site.xp+e.gain,level:e.creatureLevel,
       ...(inferred && {estimatedType:e.wcid})};
     cap(m.sites,128);
@@ -1592,7 +1600,8 @@ export function drivePlayer(c) {
     const street=reachable && [...reachable].some(id=>rooms.get(id).exits?.length);
     const roomSearch=indoor && !street && !redirect && !escape && !rest && !shop && !m.pending &&
       !combat.locked && !combat.underAttack() && !social.lootTask() && visits.betweenFights();
-    const field=!escape && (!indoor || street) && model.exploreField();
+    const delay=!escape && street && model.streetDelay();
+    const field=!!delay || !escape && (!indoor || street) && model.exploreField();
     const hazards=live.filter(p=>p.kind==="creature" && (escape || hazardous(p) || groups.includes(p)));
     // An already provisioned search may go around a distant group of
     // assessed weak opponents. A clear next leg is still mandatory.
@@ -1765,10 +1774,15 @@ export function drivePlayer(c) {
           !blocked("scout:"+tile(p)));
         if (room) add({...point(room,"scout"),paidRoom:true},64);
       }
-      const leave=!redirect && !escape && !rest && !loading && !m.pending && !combat.locked &&
+      const free=!redirect && !escape && !rest && !loading && !m.pending && !combat.locked &&
         !combat.underAttack() && !returns.length && !social.interested(committed) && !social.lootTask() &&
-        !options.some(g=>g.objective || g.interaction || g.contact || g.recheck) &&
-        (stranded ? "blocked room" : visits.leave());
+        !options.some(g=>g.objective || g.interaction || g.contact || g.recheck);
+      if (free && delay==="blocked street" && !shop && !busyLoot() && !coolingExit &&
+          !options.some(g=>g.guid || g.plan) && !blocked("recall") &&
+          typeof h.RecallToLifestone==="function" && h.GetCurrentCombatMode()===1 &&
+          hp()>=.9 && stam()>=.75 && clearSpot(pose) &&
+          !live.some(p=>p.kind==="creature" && p.distance<30)) return recoverRoute(delay);
+      const leave=free && (stranded ? "blocked room" : visits.leave());
       // An appraised portal on the current room graph is an opportunity,
       // not evidence of its destination. Do not follow a known indoor
       // loop or make a blind detour past a nearby threat.
@@ -2025,7 +2039,7 @@ export function drivePlayer(c) {
   // Correct only the walk between rooms on the way to an exit or a
   // supply chest. The original approach and use have their own checks.
   const canRoute=(g,final=false)=>optionalWalk(g) ||
-    !final && !g.objective && !g.plan && (supplyChest(g) || leavingPortal(g));
+    !final && !g.objective && !g.plan && (supplyChest(g) || leavingPortal(g) || g.kind==="leave" && g.preferGround);
   function aroundObstacle(pose,g,leg,final) {
     if (escape || !canRoute(g,final) || combat.locked || combat.underAttack() ||
         !isEnvCellId(pose.objCellId)) return;

@@ -888,6 +888,41 @@ export function discovery(c) {
     }
     if (best) return {...best,until:serious?c.now+60000:recovering?m.lossAt+600000:best.at+180000};
   }
+  // Count costly approaches across rooms. Once outside, keep the budget
+  // for local errands, but never carry failed exits across a boundary.
+  function streetDelay() {
+    const last=Math.max(m.progress,m.metrics.lastXpMs || 0);
+    if (c.now-last<180000) return;
+    const block=host.snap.pose.objCellId>>>16;
+    const local=id=>isEnvCellId(id) && id>>>16===block;
+    let continuous=context()==="inside", exits=0, exitTime=0;
+    let stops=0, spent=0, first, multiple=false;
+    for (let i=db.episodes.length-1;i>=0;i--) {
+      const e=db.episodes[i];
+      if (e.at<=last || e.at>c.now || c.now-e.at>300000 || e.kind==="acquired" || e.kind==="transfer") break;
+      // Opening a door warrants a fresh exit attempt. It doesn't repay
+      // the time spent approaching other objects in the same building.
+      if (e.kind==="receipt" && e.ok && (e.action==="door" || e.action==="recall")) continuous=false;
+      if (e.kind!=="effect") continue;
+      if (e.action==="portal" && e.result==="success") break;
+      const from=local(e.from), to=local(e.to);
+      if (!from || !to || e.action==="leave" && e.result==="success") continuous=false;
+      if (!e.approach || e.changed || !(e.duration>=3000) ||
+          e.result!=="blocked" && e.result!=="timeout") continue;
+      if (continuous && e.action==="leave") {
+        exits++;
+        exitTime+=Math.min(30000,e.duration);
+      } else if ((from || to) && ["talk","read","open","shop"].includes(e.action)) {
+        const target=e.action+":"+e.target;
+        first ??= target;
+        multiple ||= first!==target;
+        stops++;
+        spent+=Math.min(30000,e.duration);
+      }
+    }
+    if (exits>=3 && exitTime>=30000 && c.now-last>=300000) return "blocked street";
+    if (multiple && stops>=3 && spent>=45000) return "stalled";
+  }
   // Many visible, individually novel objects can share the same bad
   // approach. Budget optional stops across targets, using played time so
   // that reconnecting doesn't buy another round of attempts.
@@ -896,6 +931,7 @@ export function discovery(c) {
     // A conversation reward alone does not imply a productive hunting area.
     if (huntingGround() || db.outing && context()==="outside" && c.now-db.outing.start<deadline(db.outing)) return true;
     if (context()!=="outside") return false;
+    if (streetDelay()) return true;
     let attempts=0, misses=0, spent=0;
     for (let i=db.episodes.length-1;i>=0;i--) {
       const e=db.episodes[i];
@@ -1024,6 +1060,6 @@ export function discovery(c) {
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,
     opening,rememberOpening,canTryPortal,eligibleOpening,weakNeighbourhood,promisingGround,settleGround,
-    reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,weakSite,beyondRecovery,canExplore,outing,offCourse,routineChase,caution,loop,stranded,selected,outcome,responses,receipt,
+    reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,weakSite,beyondRecovery,canExplore,outing,offCourse,routineChase,caution,loop,streetDelay,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

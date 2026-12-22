@@ -8638,11 +8638,12 @@ test("a cooling exit approach leaves time to explore its room before another fai
 test("room A* can correct the middle of a departure or chest walk without issuing the final action",async t=>{
   const old=globalThis.__hbSceneWasm;
   t.after(()=>{if(old===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
-  for (const mode of ["chest","departure","defence","task","issued","contact","approach"]) {
+  for (const mode of ["chest","departure","street","defence","task","issued","contact","approach"]) {
     const {pose,s,to,count}=collisionRoom("prop");
     const here=pose.objCellId,start=here-1,end=to+1,moves=[];
     const portal=["departure","contact","approach"].includes(mode);
-    const rows={17:portal?{wcid:81,flags:0x40000,itemType:65536}:
+    const street=mode==="street";
+    const rows=street?{}:{17:portal?{wcid:81,flags:0x40000,itemType:65536}:
       {name:"Unused Chest",wcid:55,flags:21,itemType:512}};
     const {h,c,step,memory,events,combat,calls}=scene(rows,[],undefined,undefined,true);
     const position={...pose,x:23,objCellId:end};
@@ -8654,17 +8655,23 @@ test("room A* can correct the middle of a departure or chest walk without issuin
     const row=(cellId,x,links)=>({cellId,cellOriginX:9600+x,cellOriginY:3466,cellOriginZ:1,
       takePortalCellIds:()=>links,takePortalDoorways:()=>[]});
     memory.visits[here]=1;
+    const finalRoom=row(end,street?40:23,street?[to,0x3212ffff]:[to]);
+    if (street) {
+      memory.visits[to]=memory.visits[end]=1;
+      finalRoom.takePortalDoorways=()=>[0x3212ffff,9642,3466,2.5,-1,0,0,3,1];
+    }
     globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
-      row(start,4,[here]),row(here,10,[start,to]),row(to,18,[here,end]),row(end,23,[to])]};
+      row(start,street?8:4,[here]),row(here,10,[start,to]),row(to,street?36:18,[here,end]),finalRoom]};
     if (portal) c.voyages.leave=()=>"dry interior";
     step(0);
     await new Promise(resolve=>setImmediate(resolve));
     step(500);
     const {router}=c.bot;
-    assert.equal(c.goal?.kind,portal?"portal":"open",mode);
-    assert.equal(c.goal.guid,17,mode);
+    assert.equal(c.goal?.kind,street?"leave":portal?"portal":"open",mode);
+    assert.equal(c.goal.guid,street?undefined:17,mode);
     const last={...router.route.at(-1)};
-    assert.deepEqual(router.route.slice(0,2).map(l=>l.lb),[here,to],mode);
+    if (street) router.leg=1; // second half of the first open crossing
+    assert.deepEqual(router.route.slice(router.leg,router.leg+2).map(l=>l.lb),[here,to],mode);
     if (mode==="task") c.goal.objective=true;
     if (mode==="defence") combat.attacker=91;
     if (mode==="issued") c.goal.issued=true;
@@ -8673,11 +8680,11 @@ test("room A* can correct the middle of a departure or chest walk without issuin
     h.s=s;
     Object.assign(h.snap.pose,pose);
     router.tick();
-    const use=mode==="departure" || mode==="chest";
+    const use=mode==="departure" || mode==="chest" || street;
     assert.equal(!!router.route[router.leg].localStep,use,mode);
     assert.equal(events.filter(e=>e.type==="room-path" && e.steps>0).length,use?1:0,mode);
     assert.deepEqual(last,router.route.at(-1),mode);
-    assert.equal(c.goal.guid,17);
+    assert.equal(c.goal.guid,street?undefined:17);
     assert.deepEqual(calls,[]);
     assert.equal(count.freed,count.made);
   }
@@ -11044,4 +11051,136 @@ test("direct care cancels when the quiet stop is no longer safe",()=>{
   assert.deepEqual(calls,[]);
   step(21500);
   assert.deepEqual(calls,[["use",42]]);
+});
+
+test("a full trail remembers recently visited indoor rooms across surveys and a restart",()=>{
+  const f=scene({}), {c,h,memory:m,tick}=f;
+  const a=0x81330124,b=a+1;
+  for (let i=0;i<2048;i++) m.visits[i+",7"]=i+1;
+  // A recent return to an early key must also survive.
+  m.visits["0,7"]=90000;
+  h.snap.pose.objCellId=a;
+  tick(100000);
+  const first=m.metrics.discoveries;
+  assert.equal(Object.keys(m.visits).length,2048);
+  assert.equal(m.visits[a],100001);
+  assert.equal(m.visits["1,7"],undefined);
+  h.snap.pose.objCellId=b;
+  tick(131000);
+  h.snap.pose.objCellId=a;
+  tick(163000);
+  assert.equal(m.metrics.discoveries,first+1);
+  assert.equal(m.visits[b],131001);
+  assert.equal(m.visits["0,7"],90000);
+  assert.equal(m.visits["2,7"],undefined);
+  const copy=scene({},[],JSON.parse(JSON.stringify(m)));
+  copy.h.snap.pose.objCellId=b;
+  copy.tick(196000);
+  assert.equal(copy.memory.metrics.discoveries,first+1);
+  assert.equal(copy.memory.visits[a],163001);
+  assert.equal(copy.memory.visits[b],196001);
+  assert.equal(Object.keys(copy.memory.visits).length,2048);
+});
+
+test("a newly paid room survives a full history of outdoor hunting sites",()=>{
+  const f=scene({}),{c,memory:m}=f;
+  for (let i=0;i<128;i++) m.sites[i+",3"]={at:i+1,xp:300,kills:1};
+  const pose={x:10,y:2,z:1,objCellId:0x81400103};
+  c.now=300000;
+  c.award({wcid:452,pose,gain:900,creatureLevel:26});
+  assert.equal(m.sites[pose.objCellId]?.xp,900);
+  assert.equal(m.sites["0,3"],undefined);
+  c.now+=5000;
+  c.award({wcid:452,pose,gain:1250,creatureLevel:26});
+  assert.equal(m.sites[pose.objCellId].xp,2150);
+  assert.equal(m.sites[pose.objCellId].kills,2);
+  assert.equal(Object.keys(m.sites).length,128);
+});
+
+test("bounded memories evict old observations ahead of recent low IDs and recently updated routes",()=>{
+  const {memory:m,tick}=scene({});
+  for (const [table,n] of [["types",512],["portals",128],["places",1024],["vendors",128]]) {
+    m[table][1]={at:98000};
+    m[table][2]={at:94000};
+    for (let i=3;i<=n+1;i++) m[table][i]={at:1000+i};
+  }
+  tick(100000);
+  for (const [table,n] of [["types",512],["portals",128],["places",1024],["vendors",128]]) {
+    assert.equal(m[table][1]?.at,98000);
+    assert.equal(m[table][2]?.at,94000);
+    assert.equal(m[table][3],undefined);
+    assert.equal(Object.keys(m[table]).length,n);
+  }
+});
+
+function streetFailures(f,action,count=3,duration=16000) {
+  const {c,h}=f, model=c.interactions.model, pose=h.snap.pose, start=pose.objCellId;
+  for (let i=0;i<count;i++) {
+    const g={...pose,kind:action,wcid:action==="talk"?410+i:undefined,key:"attempt"+i,start:310000+20000*i};
+    c.now=g.start;
+    model.selected(g);
+    pose.objCellId=start+i+1;
+    c.now+=duration;
+    f.memory.metrics.discoveries++;
+    model.outcome(g,"blocked");
+  }
+  c.now=400000;
+}
+
+test("a building shares its stalled errand budget across rooms and the street",()=>{
+  for (const mode of ["stalled","short","one target","fresh","different","expired","door","item","transfer","XP","portal"]) {
+    const f=scene({}), {memory:m,c,h}=f, model=c.interactions.model;
+    h.snap.pose.objCellId=0x32120124;
+    streetFailures(f,"talk",3,mode==="short"?9000:16000);
+    const episodes=m.discovery.episodes;
+    if (mode==="one target") for (const e of episodes) e.target=1;
+    if (mode==="different") h.snap.pose.objCellId=0x33120124;
+    if (mode==="expired") c.now+=301000;
+    if (mode==="fresh") m.progress=335000;
+    if (mode==="XP") m.metrics.lastXpMs=345000;
+    if (mode==="door") episodes.push({at:390000,kind:"receipt",action:"door",ok:true});
+    if (mode==="item") episodes.push({at:390000,kind:"acquired"});
+    if (mode==="transfer") episodes.push({at:390000,kind:"transfer"});
+    if (mode==="portal") episodes.push({at:390000,kind:"effect",action:"portal",result:"success"});
+    const delayed=mode==="stalled" || mode==="door";
+    assert.equal(model.streetDelay(),delayed?"stalled":undefined,mode);
+    h.snap.pose.objCellId-=0x120;
+    assert.equal(model.exploreField(),delayed,mode);
+  }
+});
+
+test("street recovery needs sustained failed exits on one uninterrupted safe indoor walk",async t=>{
+  const old=globalThis.__hbSceneWasm;
+  t.after(()=>{if (old===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
+  for (const mode of ["blocked","errands","dungeon","short","few","boundary","cooldown","threat","hurt","spent","busy","changed","missing","nearby","door","recall"]) {
+    const rows=mode==="nearby"?{7:{flags:16,wcid:911,level:16,distance:22}}:{};
+    const f=scene(rows), {c,h,memory:m,step}=f, pose=h.snap.pose;
+    pose.objCellId=0x32120124;
+    streetFailures(f,mode==="errands"?"talk":"leave",mode==="few"?2:3,mode==="short"?4000:16000);
+    let uses=0;
+    if (mode!=="missing") h.RecallToLifestone=()=>!!++uses;
+    if (mode==="boundary") m.discovery.episodes[1].to="400,146";
+    if (mode==="door" || mode==="recall") m.discovery.episodes.push({at:390000,kind:"receipt",action:mode,ok:true});
+    if (mode==="cooldown") m.cooldown.recall=500000;
+    if (mode==="threat") f.combat.attacker=38;
+    if (mode==="hurt") c.stats.vitals[1].current=85;
+    if (mode==="spent") c.stats.vitals[3].current=68;
+    if (mode==="busy") h.GetBusyState=()=>1;
+    if (mode==="changed") m.discovery.episodes[1].changed=true;
+    const room=pose.objCellId, street=mode!=="dungeon";
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+      {cellId:room,cellOriginX:9610,cellOriginY:3466,cellOriginZ:1,
+        takePortalCellIds:()=>street?[0x3212ffff]:[],
+        takePortalDoorways:()=>street?[0x3212ffff,9616,3466,2.5,-1,0,0,3,1]:[]}]};
+    step(400000);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(401000);
+    assert.equal(uses,mode==="blocked"?1:0,mode);
+    if (mode==="errands") assert.equal(c.goal?.kind,"leave");
+    if (uses) {
+      assert.equal(m.pending.reason,"blocked street");
+      assert.ok(m.cooldown.recall>=1300000);
+      assert.ok(!f.events.some(e=>e.type==="confirmed"));
+    }
+  }
 });
