@@ -360,6 +360,11 @@ export function drivePlayer(c) {
     stop();
     m.recoveringSince=c.now;
     if (m.pending) settle(false);
+    if (spentReserve) {
+      if (spentReserve.death!=null || c.now<spentReserve.at || c.now-spentReserve.at>30000)
+        spentReserve=undefined;
+      else spentReserve.death=c.now;
+    }
     armor.interrupt();
     c.goal=shop=escape=pinned=restPressure=safe=fight=careRetry=missedExit=recovery=undefined;
     refuges.clear();
@@ -369,6 +374,11 @@ export function drivePlayer(c) {
     if (m.recentDeaths.length>=3) kernel.holdForOperator();
   };
   c.arrived=cell=>{
+    if (spentReserve) {
+      if (spentReserve.death!=null && spentReserve.death===m.recoveringSince &&
+          !spentReserve.landed && cell) spentReserve.landed=cell;
+      else spentReserve=undefined;
+    }
     const released=releasedRecall;
     releasedRecall=undefined;
     if (released && c.now>=released.released && c.now-released.sent<=30000 &&
@@ -1504,6 +1514,38 @@ export function drivePlayer(c) {
     if (p.count===1 && !items.some(i=>i.guid===p.item)) return true;
     return sameKit(known.get(p.item),p.toolWcid,p.count-1);
   }
+  // A spent charge under fire can leave every kit unavailable in
+  // the next life. Keep one short-lived observation in this session.
+  // A new appraisal can restore eligibility, never credit a recovery.
+  let spentReserve;
+  function reviewReserve(pose) {
+    const r=spentReserve;
+    if (!r) return;
+    if (c.now<r.at || c.now>=r.until || m.cooldown[r.key]!==r.until ||
+        r.death!=null && c.now-r.death>60000) {
+      spentReserve=undefined;
+      return;
+    }
+    if (!r.landed || !ready() || m.recoveringSince!=null || c.now-r.death<10000) return;
+    const previous=r.seen;
+    delete r.seen;
+    if (pose.cellResolved===false || pose.objCellId>>>16!==r.landed>>>16 || combat.locked ||
+        combat.underAttack() || escape || m.pending || binding() || h.GetBusyState() || h.snap.castBusy ||
+        !grounded(pose) || !(hp()>=.75 && stam()>=.4)) return;
+    const row=known.get(r.item);
+    if (!sameKit(row,r.wcid,r.charges) || !row.targetedKit ||
+        h.TryGetObjectIntProperty(r.item,92)!==r.charges ||
+        !items.some(i=>i.guid===r.item && i.wcid===r.wcid && !i.equipMask)) {
+      spentReserve=undefined;
+      return;
+    }
+    if (care.choose(known,1,true,q=>q.targetedKit && !blocked("heal:"+q.guid))) return;
+    r.seen=c.now;
+    if (!(previous<=c.now-500 && c.now-previous<=1500 && c.now-r.at>=20000)) return;
+    delete m.cooldown[r.key];
+    spentReserve=undefined;
+    emit("kit-rechecked",{wait:c.now-r.at,charges:r.charges});
+  }
   // A spent retreat kit can be followed by another hit before a gain
   // is visible. Two current observations of exactly one spent charge
   // can release a different supply. Never count this as a recovery.
@@ -1612,6 +1654,9 @@ export function drivePlayer(c) {
         p.chargeSpent=true;
         careRetry={at:c.now,item:p.item,wcid:p.toolWcid,charges:p.count-1,until:c.now+120000};
       }
+      if (p.kind==="heal" && p.kit && p.vital===1 && p.chargeSpent && !p.retry &&
+          !blocked(p.key) && p.count>1 && h.TryGetObjectIntProperty(p.item,92)===p.count-1)
+        spentReserve={item:p.item,wcid:p.toolWcid,charges:p.count-1,key:p.key,at:c.now,until:c.now+120000};
       if (p.kind!=="door") m.cooldown[p.key]=Math.max(m.cooldown[p.key] || 0,c.now+120000);
       if (["buy","sell"].includes(p.kind)) {
         if (p.kind==="sell" && m.discovery.goods) delete m.discovery.goods[p.item];
@@ -1632,6 +1677,7 @@ export function drivePlayer(c) {
     rates.costs.interrupt(order.kind);
     if (m.pending || h.GetBusyState() || h.snap.castBusy) return;
     if (order.kind!=="heal") releasedRecall=undefined;
+    if (spentReserve && order.item===spentReserve.item) spentReserve=undefined;
     if (order.kind!=="heal" || !escape) stop();
     if (c.goal && c.goal.key===order.key) c.goal.issued=true;
     m.pending={...order,sent:c.now,...(["buy","sell"].includes(order.kind) && {quoted:Math.abs(order.cost)})};
@@ -1989,6 +2035,7 @@ export function drivePlayer(c) {
         distance(pose,pinned)>1.5 || !combat.underAttack())) pinned=undefined;
     const before=m.discovery.blocks?.count;
     survey(pose);
+    reviewReserve(pose);
     if (c.now-sessionStart>=90000)
       rates.costs.inventory(items,known,packRoom()?.freeItemSlots,continuous);
     fieldPlan.tick(pose,continuous,track,{health:hp(),stamina:stam(),vitae:c.lastPenalty,

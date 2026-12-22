@@ -19211,3 +19211,75 @@ test("duplicate personal death notices charge one loss until recovery and leave 
     c.dispose();
   }
 });
+
+test("after a witnessed respawn only the same spent kit can rejoin an otherwise blocked reserve",()=>{
+  for (const mode of ["last","cast","spare","death only","ordinary travel","distant","different tool","conflict",
+    "swapped","lost","more","changed","early","late","interrupted","denied","stale","air","attacked","another death",
+    "second trip","ordinary retry","read once","bad count","conflicting hold","unchanged","other life"]) {
+    const kit={guid:93,wcid:94,itemType:0x400000,stackSize:1,equipMask:0};
+    const f=scene({1:{name:"1",flags:20,wcid:433,level:20,distance:4}},[kit]);
+    const {c,h,combat,memory:m,step,events}=f, hp=c.stats.vitals[1], sent=[];
+    let charges=10;
+    const pose=h.snap.pose,home=0x32120003;
+    h.GetPlayerId=()=>91;
+    h.TryGetPlayerPoseLive=()=>({...pose,isOnGround:mode!=="air",landblockId:pose.objCellId});
+    h.TryGetObjectIntProperty=(g,k)=>k===1?(g===93 || g===95?kit.itemType:16):
+      k===92?(g===95?5:mode==="stale"?undefined:charges):undefined;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{
+      ints:{Structure:guid===95?5:charges},floats:{HealkitMod:1}}});
+    h.UseItemOnTarget=id=>{sent.push(id);return true;};
+    hp.current=20;
+    combat.attacker=1;
+    step(500);
+    assert.deepEqual(sent,[93]);
+    step(2200);
+    if (mode==="interrupted") m.pending.interrupted=true;
+    if (mode==="denied") m.pending.refused=true;
+    if (mode==="bad count") charges--;
+    if (mode!=="unchanged") charges--;
+    hp.current=15;
+    step(9700);
+    assert.ok(m.cooldown["heal:93"]>100000,mode);
+    if (mode==="late") c.now=40500;
+    if (mode==="ordinary retry") step(13200);
+    if (mode!=="ordinary travel") c.died();
+    if (mode!=="death only") c.arrived(mode==="distant"?0x32220003:home);
+    combat.attacker=0;
+    pose.objCellId=home;
+    hp.current=93;
+    const first=c.now+500;
+    f.tick(first);
+    if (mode==="another death") {c.died();c.arrived(home);}
+    if (mode==="second trip") c.arrived(home);
+    if (mode==="cast") h.snap.castBusy=true;
+    if (mode==="attacked") combat.attacker=1;
+    if (mode==="spare") f.inventory.push({...kit,guid:95});
+    if (mode==="different tool") kit.wcid++;
+    if (mode==="conflict") charges--;
+    if (mode==="changed") charges++;
+    if (mode==="swapped") kit.guid=95;
+    if (mode==="lost") f.inventory.length=0;
+    if (mode==="more") kit.equipMask=1;
+    if (mode==="conflicting hold") m.cooldown["heal:93"]+=5000;
+    const end=mode==="early"?first+17000:mode==="other life"?first+62000:first+21000;
+    f.tick(end-500);
+    assert.ok(m.cooldown["heal:93"]>end,mode);
+    if (mode!=="read once") f.tick(end);
+    const restored=mode==="last";
+    assert.equal(events.filter(e=>e.type==="kit-rechecked").length,restored?1:0,mode);
+    assert.equal(m.metrics.recoveries,0,mode);
+    assert.equal(sent.length,mode==="ordinary retry"?2:1,mode);
+    if (restored) {
+      assert.ok(!m.cooldown["heal:93"]);
+      combat.attacker=1;
+      hp.current=30;
+      step(end+500);
+      assert.deepEqual(sent,[93,93]);
+      assert.ok(!m.pending.retry);
+      charges--;hp.current=78;
+      step(end+2000);
+      assert.equal(m.metrics.recoveries,1);
+    } else assert.ok(m.cooldown["heal:93"]>end,mode);
+    c.detach();
+  }
+});
