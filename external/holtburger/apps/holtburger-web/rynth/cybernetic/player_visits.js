@@ -318,6 +318,18 @@ export function portalVisits(c) {
       !m.recentDeaths?.some(at=>c.now-at<600000) && (!c.lastPenalty ||
         m.vitae===c.lastPenalty && m.vitae>0 && m.vitae<15));
   }
+  // Keep the normal travel reserve. A smaller pack can cover a known
+  // return only if recent urgent treatments conservatively cover six
+  // successes and a full health pool beyond the stressed prior dip.
+  function supplied(v) {
+    const count=c.pack?.().kitUses;
+    if (count>=12) return true;
+    if (!(count>=6 && v.lowHp<=100)) return false;
+    const reserve=c.measuredReserve?.();
+    const dip=(100-v.lowHp+c.lastPenalty)/100;
+    return !!(reserve?.charges<=count && reserve.successes>=6 &&
+      reserve.successes<=reserve.charges && reserve.pools>=1+dip);
+  }
   // A moderate residual penalty may allow a return to a well sampled
   // interior only. Keep the general survey closed. Stress the previous
   // minimum health by the full current penalty and reserve a clear exit.
@@ -329,7 +341,7 @@ export function portalVisits(c) {
       v.inside>=300000 && v.lowHp-c.lastPenalty>=60 && v.at<=c.now && c.now-v.at<=86400000 &&
       last?.ms>=REVIEW_MS*.75 && !last.skipped && last.deaths===0 &&
       last.closed<=c.now && c.now-last.closed<=REVIEW_MS && last.rate>=0 &&
-      !m.recentDeaths?.some(at=>c.now-at<REVIEW_MS) && c.pack?.().kitUses>=12);
+      !m.recentDeaths?.some(at=>c.now-at<REVIEW_MS) && supplied(v));
   }
   function returnValue(q) {
     return c.lastPenalty>5 ? Math.min(q.lower,q.value)*(1-c.lastPenalty/100) : q.value;

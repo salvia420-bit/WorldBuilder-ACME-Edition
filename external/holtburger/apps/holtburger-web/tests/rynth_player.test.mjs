@@ -17178,3 +17178,129 @@ test("the approach price excludes movement already timed inside an effective com
   assert.equal(quote(44).expected.travel,4000);
   assert.ok(quote(44).rate<quote(24).rate);
 });
+
+function urgentPack(c,charges=9) {
+  const kit={guid:91,wcid:811,role:"kit",targetedKit:true,charges,multiplier:1,boost:20};
+  const care=treatments(c);
+  const urgent={n:8,ok:8,time:13400,full:4,gain:c.stats.vitals[1].max*1.24,at:c.now-120000};
+  care.remember(kit).urgent=urgent;
+  const known=new Map([[kit.guid,kit]]);
+  const current=()=>care.reserve(known,r=>!(c.memory.cooldown["heal:"+r.guid]>c.now));
+  return {kit,care,urgent,known,current};
+}
+
+test("measured emergency reserve prices usable charges by reliability, time and current health",()=>{
+  for (const mode of ["ready","small","slow","blocked","calm","old","few","capped","mixed","future",
+      "variant","other","stamina","equipped","gone","protected","oversized","changed","failed","charges"]) {
+    const {c}=scene({});
+    c.now=40000000;
+    const {current,kit,urgent,care,known}=urgentPack(c);
+    const base=current();
+    assert.ok(base.successes>=6 && base.successes<9 && base.pools>=1.4);
+    if (mode==="small") urgent.gain/=4;
+    if (mode==="slow") urgent.time=48000;
+    if (mode==="blocked") c.memory.cooldown["heal:"+kit.guid]=c.now+1;
+    if (mode==="calm") {
+      const a=care.remember(kit);
+      a.calm=a.urgent;
+      delete a.urgent;
+    }
+    if (mode==="old") urgent.at-=30000000;
+    if (mode==="few") Object.assign(urgent,{n:2,ok:2,full:2,time:3800});
+    if (mode==="capped") urgent.full=0;
+    if (mode==="future") urgent.at=c.now+1;
+    if (mode==="mixed") {
+      kit.charges=4;
+      known.set(92,{...kit,guid:92,charges:5});
+      known.set(93,{...kit,guid:93,wcid:912,charges:99});
+    }
+    if (mode==="variant") kit.multiplier=2;
+    if (mode==="other") kit.wcid++;
+    if (mode==="stamina") kit.role="stamina";
+    if (mode==="equipped") kit.equipMask=1;
+    if (mode==="gone") known.clear();
+    if (mode==="protected") kit.protectedItem=true;
+    if (mode==="oversized") urgent.gain=Infinity;
+    if (mode==="changed") c.stats.vitals[1].max*=4;
+    if (mode==="failed") Object.assign(urgent,{n:16,ok:6,time:9700});
+    if (mode==="charges") kit.charges=1;
+    const r=current();
+    assert.equal(r.successes>=6 && r.pools>=1.4,["ready","mixed"].includes(mode),mode);
+    if (mode==="mixed") {
+      assert.equal(r.charges,9);
+      assert.ok(Math.abs(r.pools-base.pools)<1e-9);
+    }
+    c.detach();
+  }
+});
+
+test("a smaller proven healing reserve can finance only the same measured interior and is rechecked",()=>{
+  for (const mode of ["enough","weak","slow","unknown","spent","split","penalty","death","cost",
+      "drought","cooling","fresh","risk","veto","few","no way out","new","shallow"]) {
+    const {c,pose,now,memory:m,key,visit,track,h}=moderateReturn();
+    const {kit,current,urgent}=urgentPack(c);
+    c.pack=()=>({kitUses:mode==="split"?7:kit.charges});
+    c.measuredReserve=current;
+    if (mode==="weak") urgent.gain/=4;
+    if (mode==="slow") urgent.time*=3;
+    if (mode==="unknown") delete c.measuredReserve;
+    if (mode==="penalty") c.lastPenalty=m.vitae=16;
+    if (mode==="death") m.recentDeaths.push(now-30000);
+    if (mode==="cost") m.economy.last.rate=350000;
+    if (mode==="drought") visit.paid=visit.xp=0;
+    if (mode==="cooling") m.cooldown.recall=now+60000;
+    if (mode==="fresh") visit.at=now-10000;
+    if (mode==="risk") visit.lowHp=66;
+    if (mode==="veto") m.portalDenials={[key]:{at:now}};
+    if (mode==="few") visit.paid=3;
+    if (mode==="no way out") delete h.RecallToLifestone;
+    if (mode==="new") delete m.portals[key];
+    if (mode==="shallow") visit.inside=60000;
+    const v=c.voyages;
+    assert.equal(v.surveyReady(),false,mode);
+    const lead=v.direction(pose,track,c.interactions.model.eligibleOpening);
+    assert.equal(lead?.key,mode==="enough"||mode==="spent"?key:undefined,mode);
+    if (mode==="spent") {
+      assert.ok(v.returning(pose,track));
+      kit.charges-=3;
+      assert.ok(!v.returning(pose,track));
+      assert.equal(v.direction(pose,track,c.interactions.model.eligibleOpening),undefined);
+      assert.equal(v.repeatable(key,m.portals[key].from),false);
+    }
+    c.detach();
+  }
+});
+
+test("a return verifies the appraised tools in the live pack before approach and again before contact",()=>{
+  for (const mode of ["ready","spent","blocked","changed","withdrawn","inaccessible","low","unseen","stale"]) {
+    const {c,h,now,pose,visible,record,step,inventory,key,memory:m,calls}=moderateReturn();
+    const {kit,urgent}=urgentPack(c);
+    c.pack=()=>({kitUses:kit.charges,free:12});
+    inventory.push({guid:kit.guid,wcid:kit.wcid,itemType:128,flags:0x10000,stackSize:1});
+    const prior=h.TryGetObjectAppraisal;
+    let lost=false;
+    h.TryGetObjectAppraisal=g=>g!==kit.guid?prior(g):lost?null:{guid:g,identifySuccess:true,
+      properties:{ints:{Structure:kit.charges,BoostValue:kit.boost,BoosterEnum:2},
+        floats:{HealkitMod:kit.multiplier}}};
+    h.TryGetVitae=()=>.89;
+    Object.assign(pose,{...record,x:record.x-18});
+    if (mode!=="unseen") visible(18);
+    if (mode==="low") urgent.gain/=6;
+    if (mode==="stale") urgent.at=now+50000;
+    if (mode==="inaccessible") m.portalDenials={[key]:{at:now-5000}};
+    step(now);
+    const yes=["ready","spent","blocked","changed","withdrawn"].includes(mode);
+    assert.equal(c.goal?.kind==="portal",yes,mode);
+    if (yes) {
+      assert.ok(c.goal.repeatVisit);
+      if (mode==="spent") kit.charges=5;
+      if (mode==="blocked") m.cooldown["heal:"+kit.guid]=now+10000;
+      if (mode==="changed") kit.multiplier=1.8;
+      if (mode==="withdrawn") lost=true;
+      step(now+4500);
+      assert.equal(c.goal?.kind==="portal",mode==="ready",mode);
+    }
+    assert.equal(calls.length,0);
+    c.detach();
+  }
+});

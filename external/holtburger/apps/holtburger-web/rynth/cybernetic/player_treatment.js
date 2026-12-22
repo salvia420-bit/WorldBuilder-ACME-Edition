@@ -1,6 +1,7 @@
 // Appraisals are evidence about one use. Stack height and remaining
 // charges affect inventory and price, never the strength of a treatment.
 import { vendorPurchasePrice } from "../../plugins/commerce_logic.js";
+import { posterior } from "./player_risk.js";
 
 const limit=64, hour=3600000;
 const vitalOf=r=>r.role==="stamina"?3:r.role==="health" || r.role==="kit"?1:0;
@@ -68,6 +69,33 @@ export function treatments(c) {
     const waste=urgent?0:Math.max(0,power-used)*.08;
     const score=(used*reliability-waste)/(1+ms/(urgent?1800:12000));
     return {score:Math.max(0,score),power,reliability,ms,n};
+  }
+  // How much urgent healing is actually in the pack? Only the same
+  // appraised tool and measured, uncapped urgent uses can support
+  // a smaller expedition load. Borrow no evidence from calm uses.
+  function reserve(known,allowed) {
+    const max=c.stats?.vitals?.[1]?.max;
+    if (!(Number.isFinite(max) && max>0)) return;
+    let charges=0, successes=0, pools=0;
+    for (const [guid,row] of known) {
+      if (!guid || row?.guid!==guid || row.role!=="kit" || !row.targetedKit ||
+          !valid(row) || !allowed(row)) continue;
+      const a=m.treatment?.profiles?.[key(row)]?.urgent;
+      if (!(a?.at>=0 && a.at<=c.now && a.full>0 && a.full<=a.ok && a.ok<=a.n &&
+          a.time>0 && a.time<=6000*a.ok && a.gain>0 && Number.isFinite(a.gain))) continue;
+      const weight=ageWeight(c.now,a.at);
+      if (!(a.n*weight>=3 && a.full*weight>=1)) continue;
+      const reliability=posterior(a.ok*weight,a.n*weight);
+      if (!(reliability?.lower>0)) continue;
+      const effective=row.charges*reliability.lower;
+      // Price at most a half-pool wound and discount slow treatments
+      // using the same emergency response time as item selection.
+      const gain=Math.min(.5,a.gain/a.full/max);
+      charges+=row.charges;
+      successes+=effective;
+      pools+=effective*gain*Math.min(1,1800*a.ok/a.time);
+    }
+    return {charges,successes,pools};
   }
   function choose(known,slot,urgent,allowed) {
     const pool=c.stats.vitals[slot], missing=pool.max-pool.current;
@@ -233,5 +261,5 @@ export function treatments(c) {
     }
     return Math.round(best);
   }
-  return {remember,estimate,choose,begin,finish,pack,quotes,preference,reset:()=>{pending=undefined;}};
+  return {remember,estimate,reserve,choose,begin,finish,pack,quotes,preference,reset:()=>{pending=undefined;}};
 }

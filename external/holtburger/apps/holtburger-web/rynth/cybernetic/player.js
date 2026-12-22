@@ -320,6 +320,7 @@ export function drivePlayer(c) {
     return {free:room?.freeItemSlots,main:room?.main?.free,kitUses:stock.kitUses,kits:stock.kits,
       staminaDoses:stock.staminaDoses};
   };
+  c.measuredReserve=()=>care.reserve(known,row=>!blocked("heal:"+row.guid));
   function warn(p,local=false) {
     if (!p) return;
     m.danger[tile(p)]=c.now+600000;
