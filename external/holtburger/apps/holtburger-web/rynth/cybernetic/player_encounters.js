@@ -608,6 +608,7 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,
-    checking,unhurtExchange,steadyDefence,hitAfter:at=>impact>at && c.now>=impact && c.now-impact<3000,
+    checking,unhurtExchange,steadyDefence,
+    hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

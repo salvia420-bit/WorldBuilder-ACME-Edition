@@ -585,14 +585,39 @@ export function discovery(c) {
     delete db.smaller;
     if (db.outing) db.outing.unsafe=true;
   }
+  const upperPrice=row=>Math.max(row.mean,row.earlier?.mean ?? row.mean,row.latest ?? row.mean);
   // Once a type has actually paid several times, do not make every
   // accidental encounter or a brief pause buy another round of pulls.
   function routineChase(p,level) {
     const prior=db.yields?.[p.wcid];
     const evidence=prior?.earlier ?? prior;
     return !!(p.wcid && !m.types?.[p.wcid]?.variable && evidence?.n>=3 && prior.at<=c.now &&
-      c.now-prior.at<priceMemory && weakReward(m,c.now,level,
-        Math.max(prior.mean,evidence.mean,prior.latest ?? prior.mean)));
+      c.now-prior.at<priceMemory && weakReward(m,c.now,level,upperPrice(prior)));
+  }
+  // An optional detour costs more than an encounter along the way.
+  // Require a current level and a payment from this very type. The
+  // bounded price book may only veto the walk, never recommend a fight.
+  function lowDetour(p) {
+    const {wcid,level}=p, type=m.types?.[wcid], row=db.yields?.[wcid];
+    if (!wcid || !level || type?.level!==level || type.variable || !(row?.n>0) || !(row.at>=0) ||
+        !(p.distance>24 && Number.isFinite(p.distance)) || !p.objCellId ||
+        isEnvCellId(p.objCellId) || context()!=="outside" ||
+        m.lossAt!=null || !weakReward(m,c.now,level,upperPrice(row))) return false;
+    const age=c.now-row.at;
+    if (age>=priceMemory) return age<86400000 && (row.earlier ?? row).n>=8;
+    if (!(age>=0 && age<3600000)) return false;
+    // With little evidence from this type, look for consistent low
+    // returns from other stable types at exactly this measured level.
+    // A higher retained average or latest payment keeps the trial open.
+    let peers=0, highest=0;
+    for (const id in db.yields) {
+      const other=m.types[id], price=db.yields[id];
+      if (price===row || other?.level!==level || other.variable || !(price.n>0) ||
+          !(price.at>=0 && price.at<=c.now && c.now-price.at<priceMemory)) continue;
+      highest=Math.max(highest,upperPrice(price));
+      if ((price.earlier ?? price).n>=2) peers++;
+    }
+    return peers>=4 && weakReward(m,c.now,level,highest);
   }
   // Compare a detour with progress along the current leg. This is only a
   // veto on optional pulls. It never authorizes an attack or identifies
@@ -623,6 +648,9 @@ export function discovery(c) {
   // the trip would be profitable.
   function eligibleOpening(key,p) {
     if (m.portals[key]) return c.voyages?.repeatable(key,p);
+    const seen=db.openings?.[key];
+    if (!p?.guid && seen?.inactiveAt<=c.now && c.now-seen.inactiveAt<1800000 &&
+        p?.objCellId && distance(p,seen)<1) return false;
     const r=m.places[key];
     if (!r?.failures) return true;
     // A blocked walk alone cannot prove an entrance unusable. Allow
@@ -641,10 +669,16 @@ export function discovery(c) {
         m.portalDenials?.[key] || a.requiresQuest) return;
     const min=Math.max(a.min ?? 0,a.use ?? 0), max=a.max ?? 0;
     const rows=db.openings ??= {}, old=rows[key];
-    if (!old || c.now-old.at>=30000 || min!==old.min || max!==old.max) {
+    const moved=old && distance(old,p)>=1;
+    const active=m.portals[key] ? true : portalBook.contactEvidence(p,key,a);
+    if (!old || moved || c.now-old.at>=30000 || min!==old.min || max!==old.max) {
       rows[key]={...pos(p),min,max,at:c.now};
+      if (!moved && old?.inactiveAt!=null) rows[key].inactiveAt=old.inactiveAt;
       trim(rows,32);
+      if (!rows[key]) return;
     }
+    if (active===true) delete rows[key].inactiveAt;
+    if (active===false) rows[key].inactiveAt=c.now;
     delete glimpses[key];
   }
   function opening(p,key,request) {
@@ -1059,7 +1093,7 @@ export function discovery(c) {
     }
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,
-    opening,rememberOpening,canTryPortal,eligibleOpening,weakNeighbourhood,promisingGround,settleGround,
+    opening,rememberOpening,canTryPortal,eligibleOpening,weakNeighbourhood,promisingGround,settleGround,lowDetour,
     reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,weakSite,beyondRecovery,canExplore,outing,offCourse,routineChase,caution,loop,streetDelay,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

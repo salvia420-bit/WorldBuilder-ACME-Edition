@@ -67,6 +67,7 @@ export function portalAppraisals(c) {
       // The web client issues IdentifyObject on portal creation. Allow
       // that response to arrive before making one fallback request.
       s.facts=undefined;
+      delete s.inactive;
       if (request && !s.asked && p.distance<=72 && (!h.autoIdentifiesPortals || c.now-s.start>=2000)) {
         const sent=request(p.guid,"entrance:"+key,30000);
         if (sent!=null) s.asked=true;
@@ -93,6 +94,33 @@ export function portalAppraisals(c) {
     }
     return s.facts;
   }
+  // Two appraised sightings of the same static object with neither
+  // a click nor a contact trigger can spare a long optional return.
+  // Live access, recovery, and contact decisions remain independent.
+  function contactEvidence(p,key,facts) {
+    const s=live.get(p.guid);
+    if (!s || s.facts!==facts || s.key!==key || s.wcid!==p.wcid || s.last!==c.now) return;
+    const state=h.TryGetObjectState?.(p.guid);
+    if (!Number.isSafeInteger(state) || state<0 || state>0xffffffff ||
+        state&(NO_DRAW|0x4000) || p.flags&(0x40|0x80)) {
+      delete s.inactive;
+      return;
+    }
+    const usable=h.CanUseObject?.(p.guid);
+    if (usable===true || reportsContact(state)) {
+      delete s.inactive;
+      return true;
+    }
+    if (usable!==false || (state&(ETHEREAL|REPORT|IGNORE))!==(ETHEREAL|IGNORE)) {
+      delete s.inactive;
+      return;
+    }
+    const prev=s.inactive;
+    if (!prev || prev.facts!==facts || prev.cell!==p.objCellId || prev.x!==p.x || prev.y!==p.y || prev.z!==p.z ||
+        c.now-prev.at>3000 || c.now<prev.at) {
+      s.inactive={facts,cell:p.objCellId,x:p.x,y:p.y,z:p.z,at:c.now};
+    } else if (c.now-prev.at>=500) return false;
+  }
   function allows(key,recheck=false) {
     if (m.portalDenials?.[key] && !recheck) return false;
     const r=m.portalFacts?.[key];
@@ -108,5 +136,5 @@ export function portalAppraisals(c) {
     const block=status===4?2:status===0x40?4:status===2?8:0;
     return !!block && !(r.flags&block);
   }
-  return {read,allows,deny,forget,reset:()=>live.clear()};
+  return {read,allows,deny,forget,contactEvidence,reset:()=>live.clear()};
 }
