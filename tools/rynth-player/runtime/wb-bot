@@ -26,8 +26,10 @@ case "${1:-status}" in
     status|report|evaluate)
         if [[ -e paused ]]; then echo 'Automatic play paused'
         elif [[ -e memory-trip.json && $(($(date +%s)-$(stat -c%Y memory-trip.json))) -lt 900 ]]; then echo 'Memory cooldown. Run wb-memory for details.'
-        elif flock -n lock true; then echo 'Waiting for the next start check'
-        else echo 'Local supervisor active'; fi
+        elif ! flock -n lock true; then echo 'Local supervisor active'
+        elif ! python3 -B -c 'from web import roots; raise SystemExit(not any(roots()))' >/dev/null 2>&1; then
+            echo 'Waiting for matching client assets'
+        else echo 'Waiting for the next start check'; fi
         if [[ -f players/$pilot/campaign.sqlite ]]; then
             action=${1:-status}
             cd "$app"

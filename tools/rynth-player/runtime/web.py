@@ -8,19 +8,34 @@ HB=(repo/'external/holtburger').resolve()
 APP=HB/'apps/holtburger-web'
 sys.path.insert(0,str(HB/'scripts'))
 import serve
+def matching_release(directory,digest):
+    try:
+        root=directory.resolve(strict=True)
+        manifest=(root/'manifest.json').resolve(strict=True)
+        if not manifest.is_relative_to(root) or not manifest.is_file():
+            return
+        with manifest.open('rb') as source:
+            if hashlib.file_digest(source,'sha256').hexdigest()==digest:
+                return root
+    except (OSError,RuntimeError):
+        # A disconnected disk can still have an entry in the mount table.
+        return
+
 def roots(profile_path=None):
     profile=json.loads((profile_path or R/'player.json').read_text())
     if profile.get('assets'):
-        d=Path(profile['assets']).resolve(strict=True)
-        if hashlib.sha256((d/'manifest.json').read_bytes()).hexdigest()==profile['manifest']:
+        d=matching_release(Path(profile['assets']),profile['manifest'])
+        if d is not None:
             yield d
         return
     for i in (1,2):
         disk=Path(f'/mnt/wbterminal{i}')
         d=disk/'wbterminal-ssd-archive-2026-11-29/ssd-home-snapshot/hb-serve/dist/current'
         try:
-            if disk.is_mount() and hashlib.sha256((d/'manifest.json').read_bytes()).hexdigest()==profile['manifest']:
-                yield d.resolve()
+            if disk.is_mount():
+                match=matching_release(d,profile['manifest'])
+                if match is not None:
+                    yield match
         except OSError:
             pass
 class Local(serve.Handler):
@@ -47,8 +62,13 @@ class Local(serve.Handler):
                 return str(R/'absent')
             for d in archives:
                 file=d/rel
-                if file.is_file() and file.resolve().is_relative_to(d):
-                    return str(file)
+                try:
+                    if file.is_file() and file.resolve(strict=True).is_relative_to(d):
+                        return str(file)
+                except (OSError,RuntimeError):
+                    # If one mounted release disappears during this session,
+                    # a second verified copy can still answer the request.
+                    continue
         return str(R/'absent')
     def log_message(self,fmt,*args):
         if len(args)>1 and str(args[1]).startswith(('4','5')):

@@ -1,5 +1,6 @@
 """Exercise the public installation in an empty home. Never starts a game or a model."""
 from contextlib import closing
+import errno
 import hashlib
 import importlib.util
 import json
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parents[1]
 REPO = HERE.parents[1]
@@ -111,6 +113,37 @@ class Stage(unittest.TestCase):
                      "/apps/holtburger-web/rynth/cybernetic/jev_field.py"):
             self.assertEqual(handler.translate_path(path),str(web.R/"absent"))
 
+    def test_interrupted_client_lookups_try_the_other_verified_release(self):
+        self.addCleanup(setattr,sys,"path",list(sys.path))
+        spec=importlib.util.spec_from_file_location("mapped_web",HERE/"runtime/web.py")
+        web=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(web)
+        a,b=self.root/"a",self.root/"b"
+        digest=hashlib.sha256(b"{}").hexdigest()
+        for directory in (a,b):
+            directory.mkdir()
+            (directory/"manifest.json").write_bytes(b"{}")
+            (directory/"pack").write_bytes(b"payload")
+        web.archives=[web.matching_release(d,digest) for d in (a,b)]
+        self.assertEqual(web.archives,[a,b])
+        handler=object.__new__(web.Local)
+        handler.directory=str(web.HB)
+        self.assertEqual(handler.translate_path("/dist/pack"),str(a/"pack"))
+        for broken in ("is_file","resolve"):
+            original=getattr(Path,broken)
+            def missing(path,*args,**kwargs):
+                if path.is_relative_to(a): raise OSError(errno.EIO,"media unavailable")
+                return original(path,*args,**kwargs)
+            with self.subTest(broken=broken), patch.object(Path,broken,missing):
+                self.assertIsNone(web.matching_release(a,digest))
+                self.assertEqual(handler.translate_path("/dist/pack"),str(b/"pack"))
+                self.assertEqual(handler.translate_path("/dist/absent"),str(web.R/"absent"))
+        (a/"manifest.json").unlink()
+        (a/"manifest.json").symlink_to(b/"manifest.json")
+        self.assertIsNone(web.matching_release(a,digest))
+        self.assertIsNone(web.matching_release(self.root/"unmounted",digest))
+        self.assertIsNone(web.matching_release(b,"0"*64))
+
     def test_profile_selection_and_budget_offline(self):
         self.stage("--stage", self.home, "--with-reviewers")
         project = self.home / "projects/WorldBuilder-ACME-Edition"
@@ -143,7 +176,20 @@ class Stage(unittest.TestCase):
             self.assertIsNone(owner)
             self.assertEqual(json.loads(cfg)["variant"],"player")
         self.assertTrue((self.state / "paused").exists())
-        self.assertNotIn(marker.encode(), self.call(self.bin / "wb-bot","status"))
+        status = self.bin / "wb-bot"
+        paused = self.call(status,"status")
+        self.assertIn(b"Automatic play paused",paused)
+        self.assertNotIn(marker.encode(),paused)
+        (self.state / "paused").unlink()
+        self.assertIn(b"Waiting for the next start check",self.call(status,"status"))
+        (assets / "manifest.json").write_bytes(b"changed")
+        for remove in (False, True):
+            if remove: (assets / "manifest.json").unlink()
+            waiting=self.call(status,"status")
+            self.assertIn(b"Waiting for matching client assets",waiting)
+            self.assertNotIn(marker.encode(),waiting)
+            self.assertNotIn(str(assets).encode(),waiting)
+        (self.state / "paused").touch()
         self.assertEqual(json.loads(self.call(self.bin / "wb-bot","encounters")), {"available":False})
         self.assertEqual(json.loads(self.call(self.bin / "wb-bot","portals")), {"available":False})
         self.assertEqual(json.loads(self.call(self.bin / "wb-bot","skills")), {"available":False})

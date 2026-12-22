@@ -122,6 +122,8 @@ The read-only `wb-bot skills` report shows the latest recorded sheet, its age in
 
 If a USB drive disconnects, Linux can keep the old mount listed even after the device reappears. The optional lab checks for a matching client release before opening the host database. Both backup writers check each volume separately, including creation of a temporary file in its save directory. A volume that fails this check is skipped and the remaining valid volumes can still receive a verified copy. With no writable external volume the backup fails explicitly. The local journal remains in its existing location.
 
+When play is idle, `wb-bot status` reports `Waiting for matching client assets` if none of the selected manifests is readable and matches the profile. An explicit `assets` directory takes precedence over the two default copies. During a session a failed file lookup on one verified copy can fall through to the other. The check covers the manifest and does not guarantee that every shard is present.
+
 On recovery, check each mount against its configured UUID and confirm that the selected release is readable. Use `wb-bot verify` to check the campaign journal and confirm a new verified save on each healthy drive. The launcher leaves disk repair and mount administration to the operator.
 
 ## Test and publish safely
