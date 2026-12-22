@@ -14208,3 +14208,264 @@ test("a streamed all-water frontier stays unvisited and loses its bearing only w
     assert.equal(m.discovery.frontier.misses.length,0);
   }
 });
+import { activity, ambition, curiosity, economy, economical, fightQuote, hourly, measureRate, progression,
+  rateEstimate, REVIEW_MS, sustainable, walkingCost } from "../rynth/cybernetic/player_economy.js";
+
+test("economic reward uses total XP over all occupied time, including failures",()=>{
+  const a={};
+  assert.equal(measureRate(a,500,0),false);
+  assert.equal(measureRate(a,-1,1000),false);
+  measureRate(a,3600,10000);
+  measureRate(a,0,80000);
+  assert.equal(rateEstimate(a).rate,144000);
+  assert.ok(rateEstimate(a).se>0);
+  assert.equal(rateEstimate(a).n,2);
+  const b={};
+  for (const ms of [10000,40000,5000]) measureRate(b,ms/100,ms);
+  assert.equal(rateEstimate(b).se,0);
+  const small=sustainable({xp:320,travel:3000,combat:1000,loot:1000});
+  const large={xp:4800,travel:8000,combat:25000,loot:2000,recovery:12000,resupply:8000};
+  assert.ok(sustainable(large)>small);
+  assert.ok(sustainable({...large,death:25000})<small);
+  assert.equal(sustainable({xp:850,travel:-1,combat:15}),0);
+  assert.equal(hourly(10,0),0);
+});
+
+test("economic review follows the 21.5 minute grid, counts time once and ignores login jumps",()=>{
+  assert.equal(REVIEW_MS,1290000);
+  const seen=[], m=freshMemory(23);
+  m.lastXp=1100;
+  const c={get now(){return m.elapsed;},memory:m,emit:(k,d)=>seen.push([k,d])};
+  let rates=economy(c);
+  const wall=180000+REVIEW_MS*20;
+  function sample(dt,gain,mode={},continuous=true,at=wall+m.elapsed+dt) {
+    m.elapsed+=dt;m.lastXp+=gain;
+    rates.tick({wall:at,health:1,stamina:1,continuous,...mode});
+  }
+  sample(0,0);
+  const g={kind:"scout",distance:26,objCellId:0x34560006};
+  rates.selected(g,true);
+  sample(15000,0,{combat:true,rest:true});
+  rates.paid({wcid:8,gain:350});
+  sample(3000,350,{loot:true});
+  sample(8000,0,{rest:true});
+  sample(30000,0,{supply:true});
+  sample(7000,0,{dead:true});
+  rates.died();
+  sample(45000,0);
+  assert.equal(m.economy.options.scout.xp,350);
+  assert.equal(m.economy.options.scout.ms,63000);
+  rates=economy(c);
+  sample(0,100000,{},false,wall+REVIEW_MS-1);
+  assert.equal(seen.length,0);
+  sample(0,0,{},true,wall+REVIEW_MS);
+  sample(0,0,{},true,wall+REVIEW_MS);
+  assert.equal(seen.length,1);
+  const [kind,d]=seen[0];
+  assert.equal(kind,"economy-review");
+  assert.deepEqual([d.travel,d.combat,d.loot,d.recovery,d.resupply,d.death],[15000,3000,8000,30000,7000,45000]);
+  assert.equal(d.ms,108000);
+  assert.equal(d.xp,350);
+  assert.equal(d.deaths,1);
+  assert.equal(d.linked,350);
+  assert.equal(d.paid,1);
+  assert.equal(d.rate,Math.round(hourly(350,108000)));
+  assert.equal(m.economy.window.ms,0);
+  assert.equal(activity({combat:true,dead:true}),"death");
+  assert.equal(activity({loot:true,combat:true}),"combat");
+  sample(5000,7,{},true,wall+4*REVIEW_MS);
+  assert.equal(seen.at(-1)[1].skipped,2);
+  assert.equal(seen.at(-1)[1].xp,7);
+});
+
+test("economic pressure uses only witnessed levels and responds to stagnation, reserves and danger",()=>{
+  const m={level:9,elapsed:2500000,lastXp:13000,encounters:{levelPace:{
+    start:{level:9,xp:12000,at:500000},recent:[{from:7,to:8,xp:2000,ms:3600000},
+      {from:8,to:9,xp:3000,ms:3600000}]}}};
+  const p=progression(m,1000);
+  assert.equal(p.estimated,true);
+  assert.equal(p.remaining,3500);
+  assert.equal(p.target,4500);
+  assert.equal(progression(m,1000,17500).remaining,4500);
+  assert.ok(p.pressure>progression(m,10000).pressure);
+  const goal=ambition(m,{recent:{},trend:{}}), calm={stock:8,health:1};
+  const explore={...calm,dry:160000,familiar:.88,trivial:.95};
+  const high=curiosity(goal,explore);
+  assert.ok(high>curiosity(goal,calm));
+  for (const change of [{health:.7},{vitae:25},{stock:0},{threats:3},{local:goal.benchmark*2}])
+    assert.ok(high>curiosity(goal,{...explore,...change}));
+  assert.equal(curiosity(goal,{...explore,vitae:40}),0);
+  m.encounters.levelPace.recent[1].to=8;
+  assert.equal(progression(m,100),undefined);
+});
+
+test("economic quotes include observed losses, upkeep, approach, and self recovery",()=>{
+  const ledger={loot:12000,recovery:45000,resupply:5600,paid:8};
+  const base={bouts:12,paid:10,xp:12000,ms:74000,health:480,stamina:520,deaths:0};
+  const g={distance:45};
+  const rate=(extra={},loss=0,delay={},walk=190)=>fightQuote(g,base,{...base,...extra},ledger,walk,loss,delay).rate;
+  assert.ok(rate({xp:120000})>5*rate());
+  assert.ok(rate({paid:3,xp:3600})<rate());
+  assert.ok(rate({deaths:1},360000)<rate());
+  assert.ok(rate({health:4000},0,{health:120000})<rate());
+  assert.ok(rate({},0,{},310)<rate());
+  assert.ok(rate({stamina:9000},0,{stamina:180000})<rate());
+  assert.equal(walkingCost([],0),undefined);
+  const track=[{xy:[0,0],at:0},{xy:[48,0],at:9600},{xy:[1000,0],at:9800},{xy:[1000,30],at:15800}];
+  assert.equal(walkingCost(track,15800),200);
+});
+test("economic ranking changes a paid choice without crossing protected work or personal boundaries",()=>{
+  function history(xp) {
+    const v=Array(33).fill(0);
+    v[0]=v[1]=v[6]=10;
+    v[5]=v[8]=90000;
+    v[7]=xp;
+    return {level:11,enemy:12,v,at:100};
+  }
+  const m={elapsed:61000,level:11,lastXp:24000,metrics:{},encounters:{mode:2,
+    profiles:{"1/2":history(500),"2/2":history(25000)},baselines:{2:history(12000)}}};
+  const c={memory:m,get now(){return m.elapsed;}};
+  const rates=economy(c), db=m.economy;
+  db.recent={reward:3000,time:120000};
+  const a={guid:55,wcid:1,kind:"hunt",score:90,distance:24,objCellId:0x11330006,level:12};
+  const b={...a,guid:56,wcid:2,score:45,distance:32};
+  const state={free:true,health:1,stock:12,walk:210};
+  const choices=[a,b];
+  const result=rates.rank(choices,state);
+  assert.equal(result[0],b);
+  assert.equal(b.economics.over,"hunt");
+  assert.equal(choices[0],a);
+  assert.equal(rates.prefer([{...a,kind:"creature"},{...b,kind:"creature"}],state),b.guid);
+  assert.equal(rates.prefer([{...a,wcid:12},b],state),undefined);
+  assert.equal(rates.prefer([a,{...a,guid:65}],state),undefined);
+  assert.equal(rates.prefer([a,b],{...state,walk:undefined}),undefined);
+  for (const patch of [{kind:"shop"},{kind:"portal"},{kind:"attune"},{objective:true},{relief:true},
+      {enter:true},{contact:true},{forSupplies:true},{exposed:true},{plan:true},{crowded:true},{challenge:{}}]) {
+    const first={...a,...patch};
+    assert.equal(rates.rank([first,b],state)[0],first);
+    assert.equal(rates.rank([a,first,b],state)[0],a);
+  }
+  assert.equal(economical(choices,m,db,{...state,free:false}),choices);
+  m.types={2:{variable:true}};
+  assert.equal(rates.rank(choices,state)[0],a);
+  assert.equal(rates.prefer(choices,state),undefined);
+  assert.deepEqual(economy({memory:freshMemory(5)}).rank(choices,state),choices);
+});
+
+test("economic return history charges empty revisits even if the last sighting paid well",()=>{
+  const m=freshMemory(7);
+  m.level=7;m.lastXp=3700;
+  const rates=economy({memory:m,get now(){return m.elapsed;}});
+  const a={kind:"revisit",distance:31,objCellId:0x11030006,x:34,y:24,z:0};
+  for (let i=0;i<90;i++) {
+    const target={...a,objCellId:a.objCellId+(i<<16)};
+    rates.selected(target,true);m.elapsed+=19000;rates.end();
+  }
+  assert.equal(Object.keys(m.economy.returns).length,64);
+  assert.equal(m.economy.options.revisit.n,90);
+  for (let i=0;i<3;i++) {
+    rates.selected(a,true);
+    m.elapsed+=14000;
+    rates.end();
+  }
+  const row=m.economy.returns[tile(a)];
+  assert.equal(row.dry,3);
+  rates.selected(a,true);m.elapsed+=13000;
+  rates.paid({wcid:11,gain:700});
+  rates.end();
+  assert.equal(row.dry,0);
+});
+import { posterior, impactTail, impactSample, learnRisk, escapeResult, dangerEstimate, riskSample, voluntaryRisk, uncertaintyCost } from "../rynth/cybernetic/player_risk.js";
+
+test("risk posterior learns from misses without assuming immunity",()=>{
+  const sparse=posterior(0,3), evaded=posterior(2,200);
+  assert.ok(sparse.mean>0 && evaded.mean>0);
+  assert.ok(sparse.upper>5*evaded.upper);
+  assert.ok(evaded.lower<=evaded.mean && evaded.mean<evaded.upper);
+  assert.ok(evaded.sd<sparse.sd && evaded.upper<.05);
+  assert.equal(posterior(1,0),undefined);
+  assert.equal(posterior(0,0).mean,.5);
+});
+
+test("risk damage tail and variance remain bounded across large changes",()=>{
+  const s={};
+  for (let i=0;i<1600;i++) impactSample(s,5,100);
+  assert.ok(s.n<=128);
+  assert.equal(s.bins.length,16);
+  assert.ok(impactTail(s)>=.05 && impactTail(s)<.08);
+  for (let i=0;i<16;i++) impactSample(s,70,100);
+  assert.ok(impactTail(s)>=.7 && impactTail(s)<=.8);
+  assert.ok(s.m2>0 && s.mean<.3);
+  const count=s.n;
+  impactSample(s,90,undefined);
+  assert.equal(count,s.n);
+});
+
+test("risk keeps delivery, escape, current health and multiple attackers separate",()=>{
+  const r={}, f={sources:{melee:[1,13,0,1],magic:[1,0,3,0],missile:[0,0,0,3]},group:2};
+  riskSample(f,{mode:"melee",outcome:"hit",damage:3},120);
+  riskSample(f,{mode:"magic",outcome:"hit",damage:49},120);
+  riskSample(f,{mode:"missile",outcome:"evade",damage:0},120);
+  riskSample(f,{mode:"physical",outcome:"hit",damage:100},120);
+  for (let i=0;i<50;i++) learnRisk(r,f);
+  assert.equal(r.risk.group,2);
+  assert.equal(r.risk.physical,undefined);
+  escapeResult(r,null);
+  assert.equal(r.risk.escape,undefined);
+  escapeResult(r,true);escapeResult(r,false);escapeResult(r,true);
+  const summary={bouts:14,retreats:1,lost:0,deaths:0,landed:20,evaded:3,resisted:1,
+    missed:0,terrain:6,fizzles:3,incoming:{melee:{seen:180},magic:{seen:43},missile:{seen:24}}};
+  const a=dangerEstimate(r.risk,summary);
+  const b=dangerEstimate(r.risk,summary,{health:.6,group:2});
+  assert.ok(a.outgoing.mean<.63);
+  assert.ok(a.escape.mean>.5 && a.escape.n===3);
+  assert.ok(a.incoming.magic.mean>a.incoming.melee.mean);
+  assert.ok(a.incoming.magic.tail>a.incoming.melee.tail);
+  assert.equal(a.incoming.missile.tail,undefined);
+  assert.ok(b.predicted>3*a.predicted && b.safety>a.safety);
+  assert.ok(a.known && b.spike>a.spike);
+  assert.deepEqual(dangerEstimate(r.risk,{...summary,incoming:{}}).incoming.magic.n,r.risk.magic.n);
+});
+test("risk constraints protect a severe penalty independently of the payout",()=>{
+  const p={known:true,casualty:posterior(0,9),exposure:18,predicted:.04,safety:.15,spike:.16};
+  const calm={health:.98,group:1,stock:0,vitae:36};
+  assert.ok(voluntaryRisk(p,calm));
+  assert.equal(voluntaryRisk(undefined,calm),false);
+  assert.equal(voluntaryRisk(p,{...calm,group:3}),false);
+  assert.equal(voluntaryRisk({...p,safety:.6,xp:10000000},calm),false);
+  assert.ok(voluntaryRisk(undefined,{vitae:5}));
+  assert.equal(voluntaryRisk({...p,safety:1.5},{vitae:5,stock:10}),false);
+  assert.ok(uncertaintyCost(p)<uncertaintyCost({...p,safety:.7}));
+  assert.ok(uncertaintyCost({...p,escape:posterior(10,10)})<uncertaintyCost({...p,escape:posterior(0,10)}));
+});
+
+test("wounded flight keeps moving past a brief gap to the same pursuer only",()=>{
+  for (const mode of ["same","timeout","drained","ready","far","changed","unrelated","unused","portal"]) {
+    const rows={1:{name:"1",flags:20,wcid:83,level:16,distance:5}};
+    const f=scene(rows);
+    if (mode!=="unused") f.memory.kitTypes.push(100);
+    f.c.stats.vitals[1].current=44;
+    f.step(500);
+    assert.ok(f.retreated(),mode);
+    f.h.snap.pose.x+=36;
+    rows[1].distance=mode==="far"?42:29;
+    if (mode==="changed") rows[1].wcid++;
+    if (mode==="unrelated") {rows[2]=rows[1];delete rows[1];}
+    if (mode==="drained") f.c.stats.vitals[3].current=46;
+    if (mode==="ready") f.c.stats.vitals[1].current=92;
+    if (mode==="portal") f.c.arrived(0x33220002);
+    f.tick(5500);
+    const continuing=["same","timeout"].includes(mode);
+    const count=type=>f.events.filter(e=>e.type===type).length;
+    assert.equal(count("retreat-clearance"),Number(continuing),mode);
+    if (mode==="portal") continue;
+    assert.equal(count("retreat-end"),Number(!continuing),mode);
+    if (!continuing) continue;
+    f.tick(16000);
+    assert.equal(count("retreat-end"),0);
+    assert.equal(count("retreat-clearance"),1);
+    if (mode==="same") rows[1].distance=40;
+    f.tick(mode==="timeout"?28000:17300);
+    assert.equal(count("retreat-end"),1,mode);
+  }
+});

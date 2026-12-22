@@ -232,7 +232,7 @@ export function installController(bot, options) {
       c.encounters.levelChange(previousLevel,reliable && !discontinuity);
     try {
       if (stats===sheet) recordSheet(m.elapsed,sheet);
-      c.observe(); errors=0;
+      c.observe({continuous:reliable && !discontinuity,wall:now}); errors=0;
     }
     catch (e) {
       suspend("observation");

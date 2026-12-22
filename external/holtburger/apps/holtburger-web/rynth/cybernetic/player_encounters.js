@@ -1,5 +1,6 @@
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
 import { combatSignal, observedStance } from "./player_signals.js";
+import { learnRisk, riskSample, escapeResult } from "./player_risk.js";
 import { isEnvCellId } from "../nav_frame.js";
 
 // Counters are per character. No names, chat, GUIDs or raw event list are
@@ -118,6 +119,7 @@ function update(table,key,now,level,enemy,fight) {
     for (const mode in row.sources) age(row.sources[mode],sourcePairs);
   }
   for (let i=0;i<v.length;i++) v[i]+=fight.v[i];
+  learnRisk(row,fight);
   for (const mode in fight.sources) {
     const a=(row.sources ??= {})[mode] ??= emptySource(), b=fight.sources[mode];
     for (let i=0;i<a.length;i++) a[i]+=b[i];
@@ -277,7 +279,7 @@ export function encounters(c,onAttack) {
     }
     db.levelPace={start:next,recent};
   }
-  let fight, lastWin, hp, max, debit, impact;
+  let fight, lastWin, hp, max, debit, impact, flight;
   const attempts=new Map();
   // Transient per-survey index. Two identically named actors are ambiguous,
   // even while one is our target. A name is never part of a saved profile.
@@ -328,7 +330,7 @@ export function encounters(c,onAttack) {
     for (const guid of waiting.keys()) finishCheck(guid,"interrupted");
     names.clear();
     attempts.clear();
-    fight=lastWin=hp=max=debit=impact=undefined;
+    fight=lastWin=hp=max=debit=impact=flight=undefined;
   }
   function vital(e,slot) {
     const prior=e.f32, after=e.u32;
@@ -385,6 +387,7 @@ export function encounters(c,onAttack) {
     if (!matched || actor.guid!==fight.guid || actor.wcid!==fight.wcid) return;
     if (a.dir==="in") {
       observeSource(fight,a,prior);
+      riskSample(fight,a,max);
       if (a.outcome!=="hit") fight.lastDefence=c.now;
       v[index[a.mode]]++;
       if (a.outcome==="hit") {
@@ -407,6 +410,7 @@ export function encounters(c,onAttack) {
     else if (a.outcome==="miss") v[index.missed]++;
   }
   function finish(result) {
+    if (result==="deaths") escaped(false);
     const f=fight;
     fight=undefined;
     if (!f?.mode || !f.wcid || !(f.level>0)) return;
@@ -436,11 +440,21 @@ export function encounters(c,onAttack) {
     }
     const row=update(db.profiles,key,c.now,f.level,f.enemy,f);
     const base=update(db.baselines,f.mode,c.now,f.level,0,f);
+    if (result==="retreats") flight={at:c.now,row,base};
     db.bouts++;
     if (result==="wins") lastWin={row,base,at:c.now,wcid:f.wcid,ms:v[index.ms],walk:f.walk,
       measured:f.enemy>0 && f.enemy===row.enemy};
   }
-  function track(actor) {
+  // Charge only this flight. An unexplained reset, transfer or a
+  // timeout with no evidence of pursuit is censored.
+  function escaped(clear) {
+    if (flight && c.now>=flight.at && c.now-flight.at<=30000) {
+      escapeResult(flight.row,clear);
+      escapeResult(flight.base,clear);
+    }
+    flight=undefined;
+  }
+  function track(actor,group=1) {
     const health=c.stats?.vitals?.[1];
     hp=health?.current; max=health?.max;
     if (fight && hp<fight.hp) {
@@ -466,6 +480,7 @@ export function encounters(c,onAttack) {
       }
     }
     fight.last=c.now;
+    fight.group=Math.max(fight.group || 1,Math.min(16,group));
     fight.cell=actor.objCellId;
     if (actor.level) fight.enemy=actor.level;
     if (mode) {
@@ -669,7 +684,7 @@ export function encounters(c,onAttack) {
       failed:v[index.evaded]+v[index.missed]+v[index.resisted],
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
-  return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,
+  return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,escaped,
     checking,unhurtExchange,sustainedExchange,steadyDefence,onlyRetreats,retreatCost,inexpensiveDefence,cheapWins,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};

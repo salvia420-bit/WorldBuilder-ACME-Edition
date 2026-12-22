@@ -30,7 +30,8 @@ import { isOutdoorCell, RADAR_RANGE_OUTDOOR, ODF_LIFESTONE, ODF_PORTAL, ODF_BIND
 import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
-import { origin, prioritize } from "./learning.js";
+import { origin } from "./learning.js";
+import { economy, walkingCost } from "./player_economy.js";
 import { advance, balance, countSupply, engage, fraction, hostile, needSupply, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
 
 const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
@@ -72,6 +73,7 @@ export function drivePlayer(c) {
   const social=c.interactions=interactions(c,request);
   const model=social.model;
   const study=c.encounters=encounters(c,(a,actor,max)=>training.attack(a,actor,max));
+  const rates=c.economy=economy(c);
   const visits=c.voyages=portalVisits(c);
   const book=spellbook(h,emit);
   const training=skillTraining(c,issue,()=>new Set([...book.entries.values()].filter(s=>
@@ -310,6 +312,7 @@ export function drivePlayer(c) {
     else if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
   }
   c.died=()=>{
+    rates.died();
     interruptedWalks.clear();
     trap=obstruction=undefined;
     vitaeAt=undefined;
@@ -341,6 +344,7 @@ export function drivePlayer(c) {
     if (m.recentDeaths.length>=3) kernel.holdForOperator();
   };
   c.arrived=cell=>{
+    rates.end();
     interruptedWalks.clear();
     care.reset();
     trap=obstruction=undefined;
@@ -380,6 +384,7 @@ export function drivePlayer(c) {
     graph=undefined; geometryRetry=0; noRouteSince=undefined;
   };
   c.award=(e)=>{
+    rates.paid(e);
     interruptedWalks.clear();
     dry.end("reward");
     visits.paid(e);
@@ -960,6 +965,9 @@ export function drivePlayer(c) {
     if (combat.locked===p.guid || defended && (p.distance<5 || p.distance<=24 && study.hitAfter(c.now-3000)))
       return;
     if (p.costly && freePull() && c.goal?.guid!==p.guid) return "damage";
+    if (freePull() && !defended && c.goal?.guid!==p.guid && !rates.safe(p,{
+        health:hp(),stock:stock.kitUses+(carriedHealth?1:0),vitae:c.lastPenalty,
+        group:groupAt(p)})) return "damage";
     const level=levelOf(p);
     if (model.beyondRecovery(level) || !level && !isEnvCellId(h.snap.pose.objCellId) &&
         !isEnvCellId(p.objCellId) && depleted()) return "recovery";
@@ -1008,6 +1016,12 @@ export function drivePlayer(c) {
   // limit. All other creatures still count as obstacles on this walk.
   const company=p=>live.some(q=>q.kind==="creature" && q.guid!==p.guid &&
     (q.distance<18 || distance(q,p)<20));
+  function groupAt(p) {
+    let count=1;
+    for (const q of live) if (q.kind==="creature" && q.guid!==p.guid &&
+        (q.distance<=12 || distance(q,p)<=12) && ++count>=16) break;
+    return count;
+  }
   function clearTrial(p) {
     const pose=h.snap.pose;
     return p?.kind==="creature" && p.distance<=60 && !p.avoid && !throughGroup(p) &&
@@ -1123,18 +1137,26 @@ export function drivePlayer(c) {
   // first-pull preference, which cannot admit a target or replace a lock.
   const oldPreference=combat.preferredTargetFn;
   if (!oldPreference) combat.preferredTargetFn=range=>{
-    if (combat.underAttack()) return;
+    if (combat.underAttack() || combat.locked) return;
     if (social.seeking()) return live.find(p=>p.kind==="creature" && p.distance<=range &&
       social.wantsHunt(p.guid) && allowed(p))?.guid;
     // Scores cannot unlock an opponent or take over an existing fight.
     // Pay a distance cost and leave the normal selector alone on ties.
     let best, value=-Infinity, low=Infinity, high=-Infinity;
+    const pulls=[];
     for (const p of live) {
       if (p.kind!=="creature" || p.distance>range || !allowed(p)) continue;
+      pulls.push(p);
       const edge=study.score(p);
       low=Math.min(low,edge); high=Math.max(high,edge);
       const candidate=edge-.5*p.distance;
       if (candidate>value) {value=candidate; best=p.guid;}
+    }
+    if (pulls.length>=2 && !escape && !m.pending && !rest && !shop && !c.goal?.challenge &&
+        !c.goal?.objective && !m.discovery.outing && !social.lootTask()) {
+      const picked=rates.prefer(pulls,{walk:walkingCost(track,c.now),groupAt,
+        health:hp(),stock:stock.kitUses+(carriedHealth?1:0),vitae:c.lastPenalty});
+      if (picked) return picked;
     }
     if (high-low>=1) return best;
   };
@@ -1587,10 +1609,14 @@ export function drivePlayer(c) {
     }
     return false;
   }
-  c.observe=()=>{
+  c.observe=({continuous=true,wall=Date.now()}={})=>{
     const pose=h.snap.pose;
     if (!hp()) return;
     condition();
+    rates.tick({continuous,wall,health:hp(),stamina:stam(),dead:m.lossAt!=null || m.recoveringSince!=null,
+      combat:!!(combat.locked || combat.underAttack() || escape),loot:kernel.action==="Loot",
+      supply:!!shop || c.goal?.kind==="shop" || ["buy","sell","shop"].includes(m.pending?.kind),
+      rest:!!rest || m.pending?.kind==="heal",treated:m.pending?.kind==="heal"});
     if (careRetry && (c.now-careRetry.at>30000 || c.now<careRetry.at || hp()>=.52 || !combat.underAttack()))
       careRetry=undefined;
     const pressured=escape || combat.locked || combat.underAttack();
@@ -1637,7 +1663,7 @@ export function drivePlayer(c) {
     training.observe(items);
     if (m.pending && c.now-m.pending.sent<0) settle(false);
     const locked=live.find(p=>p.kind==="creature" && p.guid===combat.locked);
-    study.track(locked);
+    study.track(locked,locked ? groupAt(locked) : 1);
     if (preparing && (locked || combat.underAttack() || isEnvCellId(pose.objCellId) ||
         live.some(p=>p.kind==="creature" && p.distance<30))) endPreparation("interrupted");
     if (combat.kills>lastKills) {
@@ -1699,6 +1725,12 @@ export function drivePlayer(c) {
       model.caution();
       pinned=undefined;
       escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid,crowdedCare};
+      // A quiet tick after one sprint can be shorter than the time it
+      // takes a pursuer to catch us. Track only actors actually close
+      // at the start. Do not treat a new sighting as the same pursuit.
+      if (depleted() && hp()<.8 && isOutdoorCell(pose.objCellId))
+        escape.near=live.filter(p=>p.kind==="creature" && p.wcid &&
+          (p.distance<=12 || p.guid===escape.foe)).slice(0,6).map(p=>[p.guid,p.wcid]);
       const exchange=locked && study.exchange(locked);
       if (exchange?.ms>=35000 && locked.targetHp>=0 && locked.targetHp<=1)
         exchange.left=Math.round(locked.targetHp*100);
@@ -1752,8 +1784,19 @@ export function drivePlayer(c) {
     const pursued=escape && !isEnvCellId(pose.objCellId) && live.some(p=>p.kind==="creature" &&
       (p.distance<=12 || p.guid===escape.foe && p.distance<24 || escape.crowdedCare && outmatches(p)));
     if (escape && (isEnvCellId(pose.objCellId) || distance(escape.from,pose)>1.5)) escape.moved=true;
+    const trailing=escape?.near?.length && isOutdoorCell(pose.objCellId) &&
+      live.some(p=>p.kind==="creature" && p.distance<36 &&
+        escape.near.some(([id,type])=>p.guid===id && p.wcid===type));
+    const separate=trailing && escape.moved && !escape.stalled && !attacked && !threat &&
+      !combat.locked && !m.pending && depleted() && hp()<.8 && stam()>=.55 &&
+      distance(escape.from,pose)>30;
+    if (separate && !escape.extended && c.now<=escape.until) {
+      escape.extended=true;
+      escape.until+=12000;
+      emit("retreat-clearance",{hp:hp(),stamina:stam()});
+    }
     if (escape && (sheltered || c.now>escape.until ||
-        distance(escape.from,pose)>30 && !pursued && !combat.underAttack())) {
+        distance(escape.from,pose)>30 && !pursued && !attacked && !separate)) {
       // A timeout alone says nothing about whether a walk was attempted.
       // Require both stalled detours, no progress and continuing pressure.
       const blockedWalk=escape.stalled && !escape.moved && pursued && attacked;
@@ -1776,6 +1819,8 @@ export function drivePlayer(c) {
           pose.cellResolved!==false && c.now>=hop.at && c.now-hop.at<=15000 &&
           Math.abs(hop.z-pose.z)<=2.5 && moved>=4 && moved<=12)
         hopLanding={...coord(pose),at:c.now,sent:hop.at,foe:threat.guid,wcid:threat.wcid};
+      study.escaped(sheltered || !pursued && !attacked && !threat && !trailing && escape.moved ? true :
+        blockedWalk || followed || attacked && pursued ? false : undefined);
       escape=undefined; rest=true;
       c.finish(blockedWalk?"blocked":"withdrawn");
       emit("retreat-end",{...(blockedWalk?{blocked:true}:followed?{followed:true}:{}),
@@ -2068,6 +2113,7 @@ export function drivePlayer(c) {
         g.skirt=true;
       }
       const risk=indoor?0:crossings(pose,g,hazards,14,g.challenge && g.guid);
+      if (risk && !escape) g={...g,exposed:true};
       if (escape?.crowdedCare && !risk && crossings(pose,g,hard,48)) priority-=64;
       if (risk) {
         if (g.kind==="hunt" && !combat.underAttack()) return;
@@ -2434,8 +2480,17 @@ export function drivePlayer(c) {
     const solid=walls.length?doorWalls(walls,passage.observe(live)).solid:[];
     const skipped={};
     const choices=fieldRoutes(options,pose,terrain,solid,null,skipped,h.s).sort((a,b)=>b.score-a.score);
-    const ranked=escape ? choices : prioritize(choices,m.experience,c.now-(m.metrics.lastXpMs||0),true);
     const optional=!escape && !redirect && !indoor && !returns.length && !social.seeking();
+    // Legacy contact forecasts remain in the replay diagnostics. Only
+    // measured rates can re-order free economic opportunities here.
+    const freeChoice=optional && !combat.locked && !combat.underAttack() && !rest && !shop &&
+      !m.pending && !m.discovery.outing && !busyLoot() && !social.lootTask() && !returning;
+    const run=m.discovery.smaller;
+    const ranked=freeChoice ? rates.rank(choices,{free:true,walk:walkingCost(track,c.now),groupAt,
+      health:hp(),stock:stock.kitUses+(carriedHealth?1:0),vitae:c.lastPenalty,
+      threats:nearby.length,dry:c.now-(m.metrics.lastXpMs || 0),
+      trivial:run && c.now-run.at<120000 && run.kills>0 ? run.lower/run.kills : 0,
+      familiar:Math.min(1,(c.now-(m.discovery.blocks?.last ?? c.now))/180000)}) : choices;
     let g=optional ? study.compare(ranked) : ranked[0];
     if (optional && field && !c.lastPenalty && g?.kind==="revisit" && !combat.locked && !combat.underAttack() && !rest && !m.pending &&
         !nearby.length && hp()>=.92 && stam()>=.75 && c.pack().kitUses>=6 &&
@@ -2496,6 +2551,7 @@ export function drivePlayer(c) {
     }
     if (g.bearing!=null && !escape) m.bearing=g.bearing;
     c.goal={...g,start:c.now,xp:m.lastXp};
+    if (!escape) rates.selected(g,freeChoice);
     if (g.kind==="shop" && blocked("market")) {
       m.cooldown.secondShop=c.now+180000;
       otherShop=undefined;
