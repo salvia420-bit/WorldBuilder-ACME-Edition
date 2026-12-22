@@ -3,12 +3,13 @@ import { isEnvCellId } from "../nav_frame.js";
 import { hourly, measureRate, rateEstimate, REVIEW_MS } from "./player_economy.js";
 import { posterior } from "./player_risk.js";
 import { projectedLoss } from "./player_costs.js";
+import { portalView } from "./player_portals.js";
 
 // An entrance is identified by the observed type AND its position.
 // A conflicting landing invalidates the old association. This book can
 // price a sighting. It never supplies an object ID or a walking target.
 const limit=48;
-const confirmed=r=>r?.wcid>0 && r.from?.objCellId && !isEnvCellId(r.from.objCellId) &&
+const confirmed=r=>r?.wcid>0 && !!portalView(r.from) &&
   isEnvCellId(r.cell) && [r.from.x,r.from.y,r.from.z].every(Number.isFinite);
 const same=(s,r)=>s?.from?.objCellId && r?.from?.objCellId &&
   s.wcid===r.wcid && s.cell===r.cell && distance(s.from,r.from)<3;

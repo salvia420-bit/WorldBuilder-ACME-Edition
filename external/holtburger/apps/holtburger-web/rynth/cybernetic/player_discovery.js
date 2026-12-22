@@ -3,7 +3,7 @@
 import { solve } from "./regression.js";
 import { roomToExplore } from "./player_encounters.js";
 import { openHeading, smallShare, weakReward } from "./player_field.js";
-import { portalAppraisals, reportsContact } from "./player_portals.js";
+import { portalAppraisals, portalView, reportsContact } from "./player_portals.js";
 import { tile, distance } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
 
@@ -701,14 +701,24 @@ export function discovery(c) {
   // An entrance above our level may become usable on a later walk.
   function rememberOpening(p,key,a) {
     if (!a || a!==m.portalFacts?.[key] || a.wcid!==p.wcid || !p.objCellId ||
-        !(p.distance>=0 && p.distance<=144) || isEnvCellId(p.objCellId) || context()!=="outside" ||
+        !(p.distance>=0 && p.distance<=144) || context()!=="outside" ||
         m.portalDenials?.[key] || a.requiresQuest) return;
     const min=Math.max(a.min ?? 0,a.use ?? 0), max=a.max ?? 0;
     const rows=db.openings ??= {}, old=rows[key];
     const moved=old && distance(old,p)>=1;
-    const active=m.portals[key] ? true : portalBook.contactEvidence(p,key,a);
-    if (!old || moved || c.now-old.at>=30000 || min!==old.min || max!==old.max) {
-      rows[key]={...pos(p),min,max,at:c.now};
+    const room=isEnvCellId(p.objCellId), pose=host.snap.pose;
+    const active=!room && m.portals[key] ? true : portalBook.contactEvidence(p,key,a);
+    // A room may be visible across a wall or a landblock boundary.
+    // Save the observed approach separately from the actor's identity.
+    if (room && (pose.cellResolved===false || !portalView({...p,viewpoint:pose}) ||
+        key!=="portal:"+a.wcid+":"+tile(p) || active!==true)) {
+      if (old && active===false) old.inactiveAt=c.now;
+      return;
+    }
+    const closer=room && (!old?.viewpoint || distance(pose,p)+6<distance(old.viewpoint,p));
+    if (!old || moved || closer || c.now-old.at>=30000 || min!==old.min || max!==old.max) {
+      const viewpoint=room && (moved || closer ? pos(pose) : old.viewpoint);
+      rows[key]={...pos(p),min,max,at:c.now,...(room && {viewpoint})};
       if (!moved && old?.inactiveAt!=null) rows[key].inactiveAt=old.inactiveAt;
       trim(rows,32);
       if (!rows[key]) return;
@@ -720,8 +730,14 @@ export function discovery(c) {
   function opening(p,key,request) {
     if (p.kind!=="portal" || !p.guid || !p.wcid || !p.objCellId || !(p.distance>=0 && p.distance<=144)) return false;
     const a=portalBook.read(p,key,request,!request);
-    if (context()!=="outside" || isEnvCellId(p.objCellId) || !eligibleOpening(key,p) ||
+    if (context()!=="outside" || !eligibleOpening(key,p) ||
         m.cooldown[key]>c.now || m.danger[tile(p)]>c.now) return false;
+    if (isEnvCellId(p.objCellId)) {
+      if (!a || host.snap.pose.cellResolved===false || portalBook.contactEvidence(p,key,a)!==true ||
+          !portalView({...p,viewpoint:host.snap.pose}) || !portalBook.allows(key)) return false;
+      rememberOpening(p,key,a);
+      return true;
+    }
     if (a===false) {
       delete glimpses[key];
       return false;
@@ -755,7 +771,10 @@ export function discovery(c) {
       let best;
       for (const [key,row] of Object.entries(repeat ? m.portals || {} : inspect ? glimpses : db.openings || {})) {
         const p=repeat ? row.from : row;
-        if (!p?.objCellId || isEnvCellId(p.objCellId) || !repeat && m.portals[key] ||
+        const entry=portalView(p);
+        if (!entry || m.danger[tile(entry)]>c.now || !repeat && m.portals[key] ||
+            isEnvCellId(p.objCellId) && !(m.portalFacts?.[key]?.wcid>0 &&
+              key==="portal:"+m.portalFacts[key].wcid+":"+tile(p)) ||
             repeat && (!(row.wcid>0) || key!=="portal:"+row.wcid+":"+tile(p)) ||
             m.cooldown["seek:"+key]>c.now || m.cooldown[key]>c.now || m.danger[tile(p)]>c.now ||
             p.min>m.level || p.max>0 && p.max<m.level || !portalBook.allows(key)) continue;
@@ -767,9 +786,9 @@ export function discovery(c) {
           if (!(p.at<=c.now) || p.at<m.recentDeaths?.at(-1) || c.now-p.at>3600000 &&
               !(facts?.at<=c.now && key==="portal:"+facts.wcid+":"+tile(p))) continue;
         }
-        const d=distance(p,ground);
+        const d=distance(entry,ground);
         if (d>(inspect ? 72 : 50) && d<=radius-12 && (!best || d<best.distance) && eligibleOpening(key,p))
-          best={key,toward:pos(p),distance:d,inspect,repeat};
+          best={key,toward:pos(entry),distance:d,inspect,repeat};
       }
       if (best) return best;
     }
@@ -778,7 +797,8 @@ export function discovery(c) {
     const t=db.outing, run=db.smaller;
     const survey=c.voyages?.surveyReady(key);
     if (!continuing && m.cooldown.untriedPortal>c.now || m.lossAt!=null || c.lastPenalty && !survey ||
-        m.recentDeaths?.some(at=>c.now-at<600000) || !(p.distance<=48)) return false;
+        m.recentDeaths?.some(at=>c.now-at<600000) ||
+        !(p.distance<=(isEnvCellId(p.objCellId) && c.lastPenalty<=5 ? 96 : 48))) return false;
     // A chance sighting can be useful between longer trips, under the
     // same travel safeguards. Never divert a directed walk or return.
     const ready=t ? t.lowCost && !t.back && !t.unsafe && !t.dry && c.now-t.start<t.outbound &&

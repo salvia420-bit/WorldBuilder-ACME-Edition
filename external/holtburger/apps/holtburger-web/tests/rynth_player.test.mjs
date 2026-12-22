@@ -5193,6 +5193,7 @@ test("a fleeting entrance can be examined before ordinary pack items but after s
 
 function interior(mode="normal") {
   const f=observedEntrance();
+  if (mode==="measured") f.h.TryGetVitae=()=>1;
   const {step,gate,now,c,rows,key,pose,landing,tick}=f;
   step(now);
   assert.equal(c.goal?.key,key);
@@ -13295,9 +13296,9 @@ function lateExchange(mode) {
   const rows={1:actor},f=scene(rows),{combat,h,c,memory:m,tick}=f;
   combat.locked=combat.attacker=1;
   combat.mode=2;
-  let read=mode==="none"?1:.84;
+  let read=["none","spending","borrowed","low opening"].includes(mode)?1:.84;
   h.TryGetVitae=()=>read;
-  if (mode==="estimate") {delete actor.level;m.types[706]={level:18,at:100};}
+  if (mode==="estimate" || mode==="borrowed") {delete actor.level;m.types[706]={level:18,at:100};}
   if (mode==="too high") actor.level=22;
   if (mode==="unknown") delete actor.level;
   if (mode==="weak start") c.stats.vitals[1].current=94;
@@ -13325,7 +13326,7 @@ function lateExchange(mode) {
   if (mode==="late damage") strike();
   if (mode==="changed level") actor.level=19;
   if (mode==="crowd") rows[2]={flags:20,wcid:804,name:"Green",level:10,distance:11};
-  if (mode==="tired") c.stats.vitals[3].current=59;
+  if (mode==="tired" || mode==="low opening") c.stats.vitals[3].current=59;
   if (mode==="death") m.lossAt=30000;
   if (mode==="pending") m.pending={kind:"equip",key:"wear:3",item:1,sent:34400};
   if (mode==="variable") m.types[706].variable=true;
@@ -18370,5 +18371,843 @@ test("a stronger solo trial earns one fixed finish window only from fresh contac
       assert.equal(events.filter(e=>e.type==="trial-progress").length,1,mode);
     }
     c.detach();
+  }
+});
+
+test("an active distant search and an unrelated outdoor circuit cannot both own the next walk",()=>{
+  for (const mode of ["survey","return","preparation","no search","stalled","refused","old","cooling",
+      "outgrown","unresolved","failed","moving","near","danger","missing","changed"]) {
+    const f=mode==="return"?walkingToPaidGround():searchField();
+    const {c,memory:m,pose,now,key,record,step,events,calls}=f;
+    if (mode!=="no search" && mode!=="return") {
+      step(now);
+      assert.equal(c.goal?.frontier?.entrance,key,mode);
+      c.finish("success");
+    }
+    const at=now+(mode==="stalled"?100000:6000);
+    m.discovery.smaller={start:at-310000,at:at-500,kills:20,lower:20,high:10,total:1620};
+    m.sites[tile(pose)]={...pose,at:at-500,kills:6,xp:486,level:10};
+    m.metrics.lastXpMs=at-500;
+    if (mode==="refused") m.portalDenials={[key]:{at}};
+    if (mode==="old") m.portalFacts[key].at=at-90000000;
+    if (mode==="cooling") m.cooldown.portal=at+50000;
+    if (mode==="outgrown") record.max=m.level-1;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="failed") m.places[key]={failures:1,outcome:"blocked",at:at-1000000};
+    if (mode==="moving") record.x-=75;
+    if (mode==="near") Object.assign(pose,{...record,x:record.x+32});
+    if (mode==="danger") m.danger[tile(record)]=at+1000;
+    if (mode==="missing") delete m.discovery.openings[key];
+    if (mode==="changed") m.portalFacts[key].wcid++;
+    if (mode==="preparation") c.stats.vitals[3].current=72;
+    const active=["survey","return","preparation"].includes(mode);
+    c.now=at;
+    const model=c.interactions.model;
+    if (mode!=="near") assert.ok(model.canExplore(model.huntingGround()),mode);
+    const started=events.filter(e=>e.type==="entrance-search").length;
+    assert.equal(!!c.voyages.inTransit(pose,f.track || [],model.eligibleOpening),active,mode);
+    assert.equal(events.filter(e=>e.type==="entrance-search").length,started);
+    if (mode==="unresolved" || mode==="near") { c.detach(); continue; }
+    step(at);
+    assert.equal(!!m.discovery.outing,!active,mode);
+    assert.equal(!!m.cooldown.prepareTrip,false,mode);
+    if (active && mode!=="preparation") assert.equal(c.goal?.frontier?.entrance,key,mode);
+    assert.deepEqual(calls,[],mode);
+    c.detach();
+  }
+});
+
+
+test("a distant scout retains a measured recovery through the stamina threshold without closing on a creature",()=>{
+  for (const mode of ["crossing","healing","stamina","behind","ahead","nearby","hunt","lost stamina",
+      "injury","gap","unresolved","no change","low","low health","too late","no lead","no supply"]) {
+    const {step,view,key,now,rows,h,events,memory:m,c,pose,calls}=searchField();
+    if (mode!=="no lead") {
+      step(now);
+      assert.equal(c.goal?.frontier?.entrance,key,mode);
+      c.finish("success");
+    }
+    const health=c.stats.vitals[1],stamina=c.stats.vitals[3];
+    health.current=mode==="low health"?86:92;
+    stamina.current=mode==="crossing"?79:mode==="low"?62:88;
+    const at=now+(mode==="too late"?91000:0);
+    for (let t=1;t<=9;t++) {
+      if (mode==="gap" && t>=5 && t<=7) continue;
+      if (t===5 && mode!=="no change") {
+        if (mode==="crossing" || mode==="stamina") stamina.current+=2;
+        else health.current++;
+      }
+      if (t===7 && mode==="injury") health.current--;
+      if (t===7 && mode==="lost stamina") stamina.current--;
+      pose.cellResolved=!(mode==="unresolved" && t===7);
+      view(at+t*1000);
+    }
+    if (mode==="no supply") c.pack=()=>({kitUses:3,free:10});
+    if (["behind","ahead","nearby","hunt"].includes(mode)) {
+      rows[5]={flags:20,wcid:323,level:mode==="hunt"?11:m.level*2,distance:mode==="nearby"?22:39,name:"5"};
+      h.TryGetObjectPosition=()=>({...pose,x:pose.x+(mode==="ahead"?-1:1)*rows[5].distance});
+    }
+    step(at+10000);
+    const kept=["crossing","healing","stamina","behind","ahead"].includes(mode),g=c.goal;
+    assert.equal(g?.frontier?.entrance,kept?key:undefined,mode);
+    if (mode==="hunt") assert.equal(g?.kind,"hunt");
+    if (kept) {
+      assert.ok(g.frontier.continuing && g.kind==="scout" && !g.guid,mode);
+      assert.ok(g.distance<=54.01,mode);
+      if (mode==="ahead") assert.ok(g.x>=pose.x && g.frontier.gain>=-10,mode);
+      else assert.ok(g.x<pose.x,mode);
+    }
+    assert.equal(events.filter(e=>e.type==="entrance-search").length,mode==="no lead"?0:1,mode);
+    assert.deepEqual(calls,[],mode);
+    c.detach();
+  }
+});
+
+test("one recovered timeout can preserve a paying interior without erasing the withdrawal or the exit clock",()=>{
+  for (const mode of ["recovered","quiet","another","second after","drop later","low stock","dry","null","missing",
+      "costly","low","weak","few","slow","early","late","spent","injured","tired","same room",
+      "unresolved","danger","wrong room","wrong level","unmeasured","stale","arrival","gap","pressured",
+      "pending","committed","recent death","penalty","lost","changed","short","interrupted","unknown vita"]) {
+    const {c,pose,now,memory:m,events,street,key}=interior(mode==="unknown vita"?"normal":"measured");
+    const v=c.voyages;
+    const offset=mode==="early"?130000:230000;
+    for (let i=0;i<(mode==="few"?6:10);i++) {
+      c.now=now+10000+i*11000;
+      v.observe(pose,1,1,true);
+      v.paid({pose,wcid:230,gain:mode==="slow"?1:1300});
+    }
+    if (mode!=="early" && mode!=="spent") {
+      c.now=now+offset-42000;
+      v.paid({pose,wcid:230,gain:mode==="slow"?1:1300});
+    }
+    const stopped=c.now=now+offset;
+    c.pack=()=>({kitUses:mode==="weak"?11:18});
+    const actor={kind:"creature",at:c.now,level:m.level-2,wcid:230,guid:701,...pose};
+    if (mode==="wrong level") actor.level=m.level+2;
+    if (mode==="unmeasured") delete actor.level;
+    if (mode==="stale") actor.at--;
+    if (mode==="wrong room") actor.objCellId+=65536;
+    if (mode==="recent death") m.recentDeaths=[c.now-20000];
+    if (mode==="penalty") c.lastPenalty=m.vitae=2;
+    if (mode==="lost") m.lossAt=c.now-8000;
+    v.observe(pose,mode==="low"?.73:.79,.82,false);
+    const cost=mode==="costly"?.26:mode==="missing"?undefined:mode==="null"?null:mode==="quiet"?0:.21;
+    v.caution(false,actor,cost);
+    assert.equal(v.leave(),"costly interior",mode);
+    if (mode==="another") v.caution(false,actor,cost);
+    if (mode==="same room") pose.x+=20;
+    else pose.objCellId++;
+    if (mode==="arrival") pose.objCellId+=65536;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="danger") m.danger[pose.objCellId]=stopped+90000;
+    if (mode==="pending") m.pending={kind:"heal"};
+    if (mode==="committed") c.goal={kind:"portal",departure:"costly interior"};
+    if (mode==="changed") delete m.vitae;
+    if (mode==="short") c.pack=()=>({kitUses:7});
+    const view=t=>{
+      c.now=stopped+t+(mode==="late"?45000:10000);
+      v.observe(pose,mode==="injured"?.92:1,mode==="tired"?.72:.8,
+        mode!=="pressured" && (mode!=="interrupted" || t!==500));
+    };
+    view(0);
+    assert.ok(v.leave() || mode==="arrival",mode);
+    view(500);
+    view(mode==="gap"?4000:1000);
+    const again=["recovered","quiet","second after","drop later","low stock","dry"].includes(mode);
+    assert.equal(events.filter(e=>e.type==="interior-recovered").length,+again,mode);
+    if (again) {
+      assert.equal(v.leave(),undefined,mode);
+      assert.equal(v.betweenFights(),false);
+      if (mode==="second after") {
+        v.caution(false,{...actor,at:c.now,...pose},.1);
+        pose.objCellId++;
+        view(3000);view(4000);
+        assert.equal(v.leave(),"costly interior");
+      }
+      if (mode==="drop later" || mode==="low stock") {
+        if (mode==="low stock") c.pack=()=>({kitUses:10});
+        v.observe(pose,mode==="low stock"?1:.69,.8,false);
+        assert.equal(v.leave(),"costly interior");
+      }
+      if (mode==="dry") {
+        c.now=stopped+80000;
+        assert.equal(v.leave(),"dry interior");
+      }
+      c.now+=100;
+      v.arrived(null,street.objCellId);
+      Object.assign(pose,street);
+      v.observe(pose,1,1,true);
+      assert.equal(m.portals[key].visit.risk,true);
+      assert.equal(m.expeditions[key].withdrawals,1);
+    } else if (mode!=="arrival") assert.equal(v.leave(),"costly interior",mode);
+    c.detach();
+  }
+});
+
+test("an indoor timeout measures the whole exchange before deciding whether recovery can save the trip",()=>{
+  for (const mode of ["restored","two hits","two debits","double reported","changed gear","group","tired",
+      "estimate","unknown","larger","no cost","under pressure","earlier","earlier hp","different pool"]) {
+    const {c,pose,tick,now,rows,combat,memory:m,events}=interior("measured");
+    const v=c.voyages;
+    const lock=now+190000;
+    for (let i=0;i<10;i++) {
+      c.now=now+14000+i*19000;
+      v.observe(pose,1,1,true);
+      v.paid({pose,wcid:230,gain:1300});
+    }
+    const id=76, a=rows[id]={flags:20,wcid:230,distance:3,name:"Target",
+      level:mode==="larger"?m.level+2:mode==="estimate" || mode==="unknown"?0:m.level-3};
+    if (mode==="estimate") m.types[a.wcid]={level:m.level-3,at:lock-1000};
+    if (mode==="group") rows[77]={flags:20,wcid:231,distance:20,name:"Other",level:m.level*2};
+    combat.locked=combat.attacker=id;
+    tick(lock);
+    const event=e=>c.encounters.event(e);
+    const hit=n=>event({kind:K.COMBAT_EVENT,text:JSON.stringify({
+      type:"damageTaken",attackerName:"Other",damage:n})});
+    const debit=n=>{
+      event({kind:K.VITAL_HEALTH,f32:100,u32:100-n,u32b:100});
+      event({kind:K.VITAL_HEALTH,f32:100-n,u32:100,u32b:100});
+    };
+    if (mode==="two debits") { debit(15);debit(15); }
+    if (mode==="two hits") { hit(16);hit(14); }
+    if (mode==="double reported") { hit(20);debit(20); }
+    if (mode==="restored") debit(23);
+    if (mode==="changed gear") combat.mode=8;
+    if (mode==="different pool") c.stats.vitals[1].max=112;
+    if (mode==="tired") c.stats.vitals[3].current=65;
+    if (mode==="earlier hp") c.stats.vitals[1].current=58;
+    tick(lock+(mode==="earlier hp"?11000:mode==="unknown"?9000:35200));
+    if (mode==="earlier") v.caution();
+    assert.ok(events.some(e=>e.type==="retreat"),mode);
+    assert.equal(v.leave(),"costly interior",mode);
+    delete rows[id];
+    delete rows[77];
+    c.goal=undefined;
+    pose.objCellId++;
+    for (let i=0;i<3;i++) {
+      c.now=lock+52000+i*500;
+      v.observe(pose,1,1,mode!=="under pressure");
+    }
+    const r=events.find(e=>e.type==="interior-recovered");
+    const amount={"no cost":0,restored:230,"double reported":200}[mode];
+    assert.equal(r?.spent,amount,mode);
+    assert.equal(v.leave(),amount==null?"costly interior":undefined,mode);
+    c.detach();
+  }
+});
+
+test("the last part of an unhurt finish can spend stamina only against a falling bar and a fixed deadline",()=>{
+  for (const mode of ["closing","borrowed","low opening","no bar","low","border","poor reserve",
+      "many debits","new pool","other mode","other foe","wound","pending","penalty","unknown",
+      "not close","stalled","stale","expired","continue","decline","too late"]) {
+    const f=lateExchange(mode==="low opening" || mode==="borrowed"?mode:mode==="penalty"?"strong":"spending");
+    const {c,actor,tick,rows,combat,memory:m,strike,avoid,wound,events,retreated,h}=f;
+    const reserve=()=>events.filter(e=>e.type==="fight-reserve");
+    if (mode==="low opening") {
+      assert.ok(retreated());
+      assert.equal(reserve().length,0);
+      c.detach();
+      continue;
+    }
+    const window=events.find(e=>e.type==="fight-progress");
+    assert.ok(window && window.left===31,mode);
+    const s=c.stats.vitals[3];
+    s.current=mode==="low"?44:mode==="poor reserve"?46:mode==="border"?45:59;
+    actor.health=mode==="no bar"?-1:mode==="stalled"?.31:mode==="not close"?.27:
+      mode==="poor reserve"?.21:mode==="border"?.05:.10;
+    if (mode==="many debits") {
+      for(let i=0;i<3;i++){
+        c.encounters.event({kind:K.VITAL_STAMINA,f32:100,u32:55,u32b:100});
+        c.encounters.event({kind:K.VITAL_STAMINA,f32:55,u32:100,u32b:100});
+      }
+    }
+    if (mode==="new pool") s.max=115;
+    if (mode==="other mode") combat.mode=8;
+    if (mode==="other foe") rows[2]={flags:20,wcid:707,name:"Other",level:10,distance:9};
+    if (mode==="wound") wound();
+    if (mode==="unknown") {delete m.vitae; h.TryGetVitae=()=>undefined;}
+    if (mode==="pending") m.pending={kind:"equip",key:"wear:3",item:1,sent:37600};
+    if (mode!=="stale") {strike();avoid();}
+    tick(mode==="expired"?36200+window.extra:mode==="too late"?58700:mode==="stale"?42000:37800);
+    const keep=["closing","borrowed","border","continue","decline"].includes(mode);
+    assert.equal(reserve().length,+keep,mode);
+    assert.equal(!retreated(),keep,mode);
+    if (keep) {
+      assert.ok(reserve()[0].reserve>=35 && reserve()[0].reserve<reserve()[0].stamina,mode);
+      strike(); avoid(); actor.health=.03;
+      if (mode==="decline") s.current=40;
+      tick(39100);
+      assert.equal(retreated(),mode==="decline",mode);
+      assert.equal(reserve().length,1);
+      assert.equal(events.filter(e=>e.type==="fight-progress").length,1);
+    }
+    c.detach();
+  }
+});
+
+test("an ordinary scout pinned by a pursuer can use one checked hop without renewing a danger warning",()=>{
+  for (const mode of ["clear","refused","first leg","motion","unresolved","gap","no threat","not attacked",
+      "no sweeps","overhead","lock","wrong feet","cooldown","wounded","exhausted","portal","rotating","preempted"]) {
+    const rows={7:{name:"7",flags:20,wcid:540,distance:7,level:15}};
+    const {c,h,combat,events,memory:m,step}=scene(rows),{pose}=h.snap;
+    const {s,hit,hits}=flightFixture(),jumps=[];
+    pose.x=pose.y=90;
+    s.terrainHeightAt=()=>pose.z;
+    s.canJumpNow=()=>true;
+    if (mode==="no sweeps") delete s.sweepSphereAgainstEntities;
+    if (mode==="overhead") s.sweepSphereAgainstBuildingMesh=(x,y,z)=>z>pose.z+1.7?hit():undefined;
+    const warning=90000;
+    m.cooldown["risk:540"]=warning;
+    combat.attacker=mode==="not attacked"?0:7;
+    if (mode==="no threat") rows[7].distance=18;
+    if (mode==="portal") rows[8]={flags:0x40000,itemType:65536,wcid:115,distance:9};
+    if (mode==="cooldown") m.cooldown.flightHop=100000;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="wounded") c.stats.vitals[1].current=76;
+    if (mode==="exhausted") c.stats.vitals[3].current=60;
+    Object.assign(h,{s,TryGetBurden:()=>98,Jump:force=>{jumps.push(force);return mode!=="refused";},
+      TryGetPlayerPoseLive:()=>{
+        const r=c.bot.router,leg=r.route?.[r.leg];
+        const angle=leg?Math.atan2(pose.x-leg.x,leg.y-pose.y):0;
+        return {...pose,isOnGround:true,landblockId:pose.objCellId,
+          x:pose.x+(mode==="wrong feet"?1:0),heading:angle+(mode==="rotating"?Math.PI:0)};
+      }});
+    for(let ms=500;ms<=(mode==="first leg"?14000:54000);ms+=500) {
+      if (mode==="motion" && ms%5000===0) pose.y+=.62;
+      if (mode==="gap" && ms%8000<3000) continue;
+      if (mode==="lock" && ms>12000) combat.locked=7;
+      if (mode==="preempted" && ms%4000<1000) combat.attacker=0;
+      else if (mode==="preempted") combat.attacker=7;
+      step(ms);
+    }
+    const tries=events.filter(e=>e.type==="pressure-hop" && e.clear);
+    const expect=mode==="clear" || mode==="refused";
+    assert.equal(tries.length,+expect,mode);
+    assert.deepEqual(jumps,expect?[.01]:[],mode);
+    if (expect) {
+      assert.equal(tries[0].sent,mode==="clear");
+      assert.ok(events.filter(e=>e.type==="pressure-turn" && e.found).length>=2);
+      assert.equal(events.some(e=>e.type==="retreat"),false);
+      assert.equal(m.cooldown["risk:540"],warning);
+      assert.ok(m.cooldown.flightHop>120000);
+    }
+    assert.equal(hits.made,hits.freed);
+    c.detach();
+  }
+});
+
+test("a nearby personal kill gives stalled feet one fresh chance to walk before recalling",()=>{
+  for (const mode of ["moved","still","repeated","distant","unknown","not locked","two","no route"]) {
+    const {c,walk,pose,rows,combat,requests,events,step}=trappedOutdoor();
+    walk(500,73500);
+    rows[2]={flags:20,itemType:16,name:"2",wcid:753,distance:mode==="distant"?16:5,level:12};
+    if (mode!=="not locked") combat.locked=2;
+    for(let t=74000;t<=84000;t+=500) step(t);
+    assert.equal(requests.length,0);
+    delete rows[2];
+    combat.locked=0;
+    combat.lastKillGuid=mode==="unknown"?6:2;
+    combat.kills=mode==="two"?2:1;
+    step(84500);
+    const grace=["moved","still","repeated","no route"].includes(mode);
+    assert.equal(events.filter(e=>e.type==="field-clearance").length,+grace,mode);
+    if (grace) {
+      assert.equal(requests.length,0,mode);
+      if (mode==="moved") pose.x+=2;
+      if (mode==="repeated") {
+        rows[3]={flags:20,itemType:16,name:"3",wcid:754,distance:5,level:12};
+        combat.locked=3;
+      }
+      if (mode==="no route") c.bot.host.GetBusyState=()=>true;
+      walk(85000,92000);
+      if (mode==="repeated") {
+        delete rows[3];
+        combat.lastKillGuid=3;combat.kills++;combat.locked=0;
+      }
+      walk(92500,96000);
+      assert.equal(requests.length,0,mode);
+      assert.equal(events.filter(e=>e.type==="field-clearance").length,1,mode);
+      if (mode==="no route") {
+        walk(96500,113500);
+        c.bot.host.GetBusyState=()=>false;
+        step(114000);
+        assert.equal(requests.length,0);
+      }
+      walk(mode==="no route"?114500:96500,116000);
+      if (mode==="moved") assert.equal(requests.length,0);
+      else assert.ok(requests[0]>=96500 && requests[0]<=116000,mode);
+    } else {
+      walk(85000,89000);
+      assert.ok(requests[0]<90000,mode);
+    }
+    c.detach();
+  }
+});
+
+test("a retreat can switch supplies on a verified spent charge before an ineffective kit expires",()=>{
+  for (const mode of ["switch","one point","gain","quiet","busy","cast","gap","stale","unchanged","double",
+    "no spare","spare blocked","interrupted","refused","different tool","steady","too early"]) {
+    const kit={guid:93,wcid:94,itemType:0x400000,stackSize:1,equipMask:0};
+    const f=scene({1:{name:"1",flags:20,wcid:433,level:20,distance:4}},[kit]);
+    const {c,h,combat,memory}=f, hp=c.stats.vitals[1], sent=[];
+    let charges=10, spare=5,busy=false;
+    h.GetPlayerId=()=>91;
+    h.GetBusyState=()=>busy;
+    h.TryGetObjectIntProperty=(g,k)=>k===1?(g===93 || g===95?kit.itemType:16):
+      k===92?(g===95?spare:charges):undefined;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{
+      ints:{Structure:guid===95?spare:mode==="stale"?9:charges},floats:{HealkitMod:1}}});
+    h.UseItemOnTarget=(id,who)=>{assert.equal(who,91);sent.push(id);return true;};
+    hp.current=31;
+    combat.attacker=1;
+    f.step(500);
+    assert.deepEqual(sent,[93],mode);
+    const original=memory.pending;
+    if (mode!=="no spare") f.inventory.push({...kit,guid:95});
+    if (mode==="spare blocked") memory.cooldown["heal:95"]=60000;
+    if (mode==="quiet") combat.attacker=undefined;
+    if (mode==="busy") busy=true;
+    if (mode==="cast") h.snap.castBusy=true;
+    if (mode==="interrupted") original.interrupted=true;
+    if (mode==="refused") original.refused=true;
+    if (mode==="different tool") kit.wcid++;
+    charges=["unchanged","stale"].includes(mode)?10:mode==="double"?8:9;
+    hp.current=mode==="gain"?48:mode==="one point"?32:mode==="steady"?31:25;
+    f.step(1800);
+    if (mode!=="gap") f.step(2600);
+    f.step(mode==="too early"?3499:3500);
+    if (mode==="gain") {
+      assert.equal(memory.metrics.recoveries,1);
+      assert.ok(!original.releasedForCare);
+      continue;
+    }
+    assert.equal(memory.metrics.recoveries,0,mode);
+    if (["switch","one point","steady"].includes(mode)) {
+      assert.equal(original.releasedForCare,true,mode);
+      assert.equal(original.chargeSpent,true,mode);
+      assert.ok(memory.cooldown["heal:93"]>=123500,mode);
+      if (mode!=="switch") {
+        assert.deepEqual(sent,[93],mode);
+        f.step(5500);
+      }
+      assert.deepEqual(sent,[93,95],mode);
+      assert.equal(memory.pending.item,95,mode);
+      assert.ok(!memory.pending.retry,mode);
+      hp.current=74;spare--;
+      f.step(7500);
+      assert.equal(memory.metrics.recoveries,1,mode);
+    } else {
+      assert.deepEqual(sent,[93],mode);
+      assert.ok(!original.releasedForCare,mode);
+    }
+  }
+});
+
+test("a second stalled escape turn prefers a level clear line and rechecks it before jumping",()=>{
+  for (const mode of ["slope","overhang","low roof","shut","crowd","old","none"]) {
+    const {s,pose,leg,live,hits,hit}=flightFixture();
+    const misses=mode==="old"?[0]:[0,Math.PI],x=0x32*192+pose.x;
+    if (mode==="slope" || mode==="old") s.terrainHeightAt=u=>5+.35*(u-x);
+    if (["overhang","low roof"].includes(mode))
+      s.sweepSphereAgainstBuildingMesh=(a,b,z,u)=>z>6.7 && (mode==="low roof" || u-a>1)?hit():undefined;
+    if (mode==="none") s.sweepSphereAgainstStatics=()=>hit();
+    const original=escapeTurn(s,pose,leg,live,misses);
+    const turn=escapeTurn(s,pose,leg,live,misses,false,true);
+    assert.ok(turn.queries<=192);
+    if (["old","low roof","none"].includes(mode)) {
+      assert.deepEqual(turn.step,original.step);
+      assert.ok(!turn.headroom);
+    } else {
+      assert.ok(turn.headroom && turn.step.escapeStep);
+      const alt=turn.step;
+      if (mode==="slope" || mode==="overhang") assert.notDeepEqual(alt,original.step);
+      if (mode==="shut") s.sweepSphereAgainstEntities=()=>hit();
+      if (mode==="crowd") live.push({...pose,kind:"door"});
+      const proof={};
+      const [x0,y0]=worldXY(pose.objCellId,pose.x,pose.y),[x1,y1]=worldXY(alt.lb,alt.x,alt.y);
+      pose.heading=Math.atan2(x0-x1,y1-y0);
+      assert.equal(clearHop(s,pose,alt,live,false,false,proof),!["shut","crowd"].includes(mode),mode);
+      assert.equal(proof.obstacle,mode==="shut"?"entity":mode==="crowd"?"nearby":undefined);
+    }
+    assert.equal(hits.made,hits.freed,mode);
+  }
+});
+
+
+test("a longer run under the same pursuit needs a complete new blocked escape before one retry",()=>{
+  for (const mode of ["level","downhill","drop","far","moving","unresolved","gap","separated","new","hurt",
+      "locked","airborne","no obstacle","failed","ceiling"]) {
+    const rows={1:{name:"1",flags:20,wcid:43,level:46,distance:2}};
+    const {c,h,combat,step,events}=scene(rows), pose=h.snap.pose;
+    const {s}=flightFixture(), jumps=[];
+    s.terrainHeightAt=()=>pose.z;
+    s.canJumpNow=()=>true;
+    combat.attacker=1;
+    c.stats.vitals[1].current=88;
+    let ground=true;
+    Object.assign(h,{s,TryGetBurden:()=>90,Jump:power=>{jumps.push(power);return mode!=="failed";},
+      TryGetPlayerPoseLive:()=>{
+        const leg=c.bot.router.route[0];
+        return {...pose,isOnGround:ground,landblockId:pose.objCellId,heading:Math.atan2(pose.x-leg.x,leg.y-pose.y)};
+      }});
+    for (let t=1000;t<=5500;t+=500) step(t);
+    assert.deepEqual(jumps,[.01],mode);
+    pose.y+=mode==="far"?38:18;
+    if (mode==="downhill") pose.z-=6;
+    if (mode==="drop") pose.z-=16;
+    if (mode==="airborne") ground=false;
+    for (let t=6000;t<=16500;t+=500) step(t);
+    ground=true;
+    if (mode==="ceiling") s.sweepSphereAgainstEntities=(a,b,z)=>z>pose.z+1.7?{t:.7}:undefined;
+    for (let t=17000;t<=47000;t+=500) {
+      if (mode==="gap" && t>=18500 && t<21000) continue;
+      if (mode==="unresolved") pose.cellResolved=t!==19000;
+      if (mode==="moving" && t===18500) pose.x+=3;
+      if (mode==="separated") combat.attacker=t===19000?0:1;
+      if (mode==="new" && t===19000) rows[1].wcid++;
+      if (mode==="hurt") c.stats.vitals[1].current=54;
+      if (mode==="locked" && t>=31500) combat.locked=1;
+      if (mode==="no obstacle" && t===21500) pose.y+=1.6;
+      step(t);
+      if (t<31500) assert.equal(jumps.length,1,mode);
+    }
+    const sent=mode==="level" || mode==="downhill";
+    assert.deepEqual(jumps,sent?[.01,.01]:[.01],mode);
+    assert.equal(events.filter(e=>e.type==="escape-hop" && e.retry && e.reblocked && e.sent).length,sent?1:0,mode);
+    c.detach();
+  }
+});
+
+test("an urgent health kit begun between retreats can release only a fresh continuing emergency",()=>{
+  for (const mode of ["pressed","late","quiet","normal","busy"]) {
+    const kit={guid:93,wcid:94,itemType:0x400000,stackSize:1,equipMask:0};
+    const f=scene({1:{name:"1",flags:20,wcid:433,level:46,distance:2}},[kit]);
+    const {c,h,combat,memory}=f, hp=c.stats.vitals[1], sent=[];
+    let charges=10;
+    h.GetPlayerId=()=>91;
+    h.TryGetObjectIntProperty=(g,k)=>k===1?(g===93 || g===95?kit.itemType:16):
+      k===92?(g===95?5:charges):undefined;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{
+      ints:{Structure:guid===95?5:charges},floats:{HealkitMod:1}}});
+    h.UseItemOnTarget=id=>{sent.push(id);return true;};
+    hp.current=90;
+    combat.attacker=1;
+    f.step(500);
+    assert.equal(memory.pending,null);
+    hp.current=mode==="normal"?72:27;
+    if (mode==="quiet" || mode==="normal") combat.attacker=undefined;
+    f.step(15900);
+    assert.deepEqual(sent,[93],mode);
+    const order=memory.pending;
+    assert.ok(!order.retreat);
+    f.inventory.push({...kit,guid:95});
+    if (mode==="normal") combat.attacker=1;
+    hp.current=24;
+    f.step(mode==="late"?17500:16400);
+    charges--;
+    if (mode==="busy") h.GetBusyState=()=>true;
+    for (const at of [17600,18100,18700,19200]) f.step(at);
+    assert.equal(memory.metrics.recoveries,0,mode);
+    assert.deepEqual(sent,mode==="pressed"?[93,95]:[93],mode);
+    assert.equal(!!order.releasedForCare,mode==="pressed",mode);
+    c.detach();
+  }
+});
+
+async function streetPortal(t,mode="clear") {
+  const f=searchField(mode==="penalty"?10:0), {c,now,h,visible,pose,step,rows,memory:m}=f;
+  const room=0x32120123,exit=0x3212ffff, actor={objCellId:room,x:64,y:10,z:1};
+  const key="portal:371:"+room;
+  Object.assign(pose,{objCellId:0x32120001,x:10,y:10,z:1});
+  m.discovery.openings={};
+  m.portalFacts={};
+  visible(54);
+  h.TryGetObjectPosition=id=>id===81?{...actor}:undefined;
+  h.CanUseObject=()=>mode==="click";
+  h.TryGetObjectState=()=>mode==="inactive"?0x14:0xc;
+  if (mode==="new") h.TryGetObjectAppraisal=()=>null;
+  if (mode==="restricted") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:80}}});
+  if (mode==="quest") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{strings:{QuestRestriction:"test"}}});
+  if (mode==="short") c.pack=()=>({free:16,kitUses:3});
+  if (mode==="danger") m.danger[room]=now+60000;
+  if (mode==="unresolved") pose.cellResolved=false;
+  if (mode==="stale") m.recentDeaths=[now-210000];
+  const before=globalThis.__hbSceneWasm;
+  globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+    {cellId:room,cellOriginX:9664,cellOriginY:3466,cellOriginZ:1,takePortalCellIds:()=>[exit],
+      takePortalDoorways:()=>mode==="sealed"?[]:[exit,9655,3466,2.5,-1,0,0,mode==="window"?1.2:3,1]}]};
+  try {
+    step(now);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(now+600);
+  } finally {
+    if (before===undefined) delete globalThis.__hbSceneWasm;
+    else globalThis.__hbSceneWasm=before;
+  }
+  return {...f,room,actor,rows,portalKey:key,router:c.bot.router};
+}
+
+test("an appraised portal in a room needs a measured entrance, fresh contact and a real landing",async t=>{
+  const f=await streetPortal(t);
+  const {c,memory:m,portalKey:key,pose,router,step,room,now,calls}=f;
+  assert.equal(c.goal?.kind,"portal");
+  assert.ok(c.goal.enter && c.goal.untried && c.goal.streetStep);
+  assert.equal(m.discovery.openings[key].objCellId,room);
+  assert.equal(m.discovery.openings[key].viewpoint.x,10);
+  assert.equal(router.route.length,1);
+  assert.ok(!router.route[0].portal);
+  assert.ok(!m.portals[key]);
+  Object.assign(pose,c.goal.streetStep);
+  router.state="DONE";
+  step(now+5000);
+  assert.equal(router.state,"WALK");
+  assert.ok(router.route.at(-1).portal);
+  assert.equal(router.route.at(-1).lb,room);
+  assert.equal(c.observeContact(),undefined);
+  router.leg=router.route.length-1;
+  pose.x=63;
+  assert.equal(c.observeContact(),undefined);
+  pose.objCellId=room;
+  step(now+6000);
+  assert.equal(c.observeContact(),"walk");
+  assert.ok(!m.portals[key]);
+  assert.equal(calls.length,0);
+  c.arrived(0x22770101);
+  assert.equal(m.portals[key].from.objCellId,room);
+  assert.equal(m.portals[key].from.viewpoint.x,10);
+  assert.equal(m.portals[key].cell,0x22770101);
+  assert.ok(f.events.some(e=>e.type==="interior-start" && e.travel>=6000));
+  c.detach();
+});
+
+test("seeing a portal past a wall never waives appraisal, contact, safety or reachability",async t=>{
+  for (const mode of ["inactive","new","restricted","quest","short","danger","unresolved","stale","penalty",
+      "sealed","window","lost","shifted","updated","denied","hit","foreign","click"]) {
+    const f=await streetPortal(t,mode);
+    const {c,h,memory:m,portalKey:key,pose,actor,rows,router,step,room,now,calls}=f;
+    if (["lost","shifted","updated","denied","hit","foreign","click"].includes(mode)) {
+      assert.ok(c.goal?.streetStep,mode);
+      Object.assign(pose,c.goal.streetStep);
+      router.state="DONE";
+      step(now+5000);
+      assert.ok(router.route.at(-1).portal,mode);
+      router.leg=router.route.length-1;
+      pose.objCellId=mode==="foreign"?0x35120100:room;
+      pose.x=63;
+      if (mode==="lost") delete rows[81];
+      if (mode==="shifted") actor.x+=1.5;
+      if (mode==="updated") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:90}}});
+      if (mode==="denied") m.portalDenials={[key]:{at:now+5050,reason:"quest-required"}};
+      if (mode==="hit") f.combat.attacker=99;
+      step(now+6000);
+      if (mode==="click") {
+        assert.ok(c.goal.inRoom);
+        router.state="FAILED";router.failedLegPortal=true;
+        step(now+6700);
+        assert.deepEqual(calls,[["use",81]]);
+        assert.equal(m.pending?.kind,"portal");
+        assert.ok(!f.events.some(e=>e.type==="interior-start"));
+      } else assert.ok(!c.goal?.enter,mode);
+    } else {
+      assert.ok(!c.goal?.enter,mode);
+      if (["inactive","new","unresolved","quest"].includes(mode)) assert.ok(!m.discovery.openings[key],mode);
+      if (mode==="restricted") assert.equal(m.discovery.openings[key].min,80);
+    }
+    assert.ok(!m.portals[key],mode);
+    if (mode!=="click") assert.equal(calls.length,0,mode);
+    assert.ok(!f.events.some(e=>e.type==="interior-start"),mode);
+    c.detach();
+  }
+});
+
+test("a room sighting can guide a search only through its own outdoor viewpoint",()=>{
+  for (const mode of ["seen","other room","missing","changed type","unresolved","removed","day","danger","room","denied"]) {
+    const {c,step,memory:m,pose,calls,record,now,events}=searchField(0,430);
+    const room=(record.objCellId&0xffff0000)>>>0,cell=room+0x125, key="portal:371:"+cell;
+    const viewpoint={...record};
+    const entrance={...record,objCellId:cell,x:record.x+35,viewpoint};
+    m.discovery.openings={[key]:entrance};
+    m.portalFacts={[key]:{wcid:371,at:record.at}};
+    if (mode==="other room") entrance.objCellId++;
+    if (mode==="missing") delete entrance.viewpoint;
+    if (mode==="changed type") m.portalFacts[key].wcid++;
+    if (mode==="unresolved") viewpoint.cellResolved=false;
+    if (mode==="removed") viewpoint.y+=180;
+    if (mode==="day") m.portalFacts[key].at=now-86400001;
+    if (mode==="danger") m.danger[tile(viewpoint)]=now+30000;
+    if (mode==="room") m.danger[tile(entrance)]=now+30000;
+    if (mode==="denied") m.portalDenials={[key]:{at:now-3500}};
+    step(now);
+    if (mode==="seen") {
+      assert.equal(c.goal.frontier.entrance,key);
+      assert.equal(c.goal.kind,"scout");
+      assert.ok(!c.goal.guid && c.goal.x<pose.x);
+      assert.equal(events.find(e=>e.type==="entrance-search").distance,430);
+    } else assert.ok(!c.goal?.frontier?.entrance,mode);
+    assert.equal(Object.keys(m.portals).length,0);
+    assert.equal(calls.length,0);
+    c.detach();
+  }
+});
+
+test("a paying stay reached through a doorway retains its actual portal identity and outdoor baseline",async t=>{
+  const f=await streetPortal(t),{c,memory:m,portalKey:key,pose,router,tick,step,room,now,rows}=f;
+  const street={...pose};
+  Object.assign(pose,c.goal.streetStep);
+  router.state="DONE";
+  step(now+5000);
+  router.leg=router.route.length-1;
+  Object.assign(pose,{objCellId:room,x:63});
+  step(now+6000);
+  assert.equal(c.observeContact(),"walk");
+  const landing=0x22770101;
+  c.arrived(landing);
+  delete rows[81];
+  Object.assign(pose,{objCellId:landing,x:30,y:65});
+  tick(now+7000);
+  for (let i=0;i<6;i++) {
+    c.now=now+9000+i*12000;
+    c.award({pose,wcid:441,creatureLevel:23,gain:510});
+  }
+  c.now=now+75000;
+  c.arrived(street.objCellId);
+  Object.assign(pose,street);
+  tick(now+76000);
+  const rec=m.portals[key];
+  assert.equal(rec.visit?.paid,6);
+  assert.ok(rec.visit.baseline>0);
+  assert.equal(m.expeditions[key].paid,6);
+  assert.equal(m.expeditions[key].from.objCellId,room);
+  assert.ok(c.voyages.profitable(key,rec.from));
+  assert.ok(!c.voyages.profitable(key,street));
+  delete rec.from.viewpoint;
+  assert.ok(!c.voyages.profitable(key,rec.from));
+  c.detach();
+});
+
+test("repeatedly pinned by one stronger attacker, defence stays local and needs new damage to continue",()=>{
+  for (const mode of ["landed","no progress","moved","gap","lost","supply","missed","paid","name","quiet","worn",
+      "weak","changed","pressure","closer","far","tired","hurt","two","other","no pressure","stopped","danger","limit"]) {
+    const actor={name:"1",wcid:51,level:41,flags:20,distance:2,health:1};
+    const rows={1:actor};
+    const {c,h,step,tick,combat,events,memory:m}=scene(rows), pose=h.snap.pose;
+    const {s}=flightFixture();
+    s.terrainHeightAt=()=>pose.z;
+    h.s=s;
+    combat.mode=2;
+    combat.attacker=1;
+    c.stats.vitals[3].current=68;
+    if (mode==="name") rows[2]={...actor,distance:22};
+    if (mode==="two") rows[2]={...actor,distance:5,name:"2"};
+    if (mode==="far") actor.distance=4;
+    if (mode==="other") combat.attacker=3;
+    if (mode==="danger") h.TryGetVitae=()=>.9;
+    const signal=d=>c.encounters.event({kind:K.COMBAT_EVENT,text:JSON.stringify(d)});
+    let at;
+    for (let t=500;t<=72000;t+=500) {
+      if (mode==="tired") c.stats.vitals[3].current=42;
+      if (mode==="hurt") c.stats.vitals[1].current=86;
+      if (mode==="worn") m.cooldown.repel=130000;
+      if (mode==="no pressure" && t>=48000) combat.attacker=0;
+      if (mode==="weak") actor.level=25;
+      if (mode==="supply") h.GetBusyState=()=>true;
+      if (mode==="changed" && t===54000) actor.wcid++;
+      step(t);
+      if (events.filter(e=>e.type==="retreat-end" && e.blocked).length>=4 && combat.allowTarget(1,actor.distance)) {
+        at=t;break;
+      }
+    }
+    if (["far","tired","hurt","name","two","other","no pressure","worn","supply","changed"].includes(mode)) {
+      assert.ok(!at,mode);c.detach();continue;
+    }
+    if (mode==="weak") {assert.ok(!events.some(e=>e.type==="blocked-defence"));c.detach();continue;}
+    assert.ok(at,mode);
+    combat.locked=1;
+    const start=at+500,n=events.length;
+    tick(start);
+    assert.ok(events.slice(n).some(e=>e.type==="blocked-defence"),mode);
+    for (let d=500;d<=7000;d+=500) {
+      if (mode==="gap" && d<3500) continue;
+      if (d%1500===0) {
+        if (mode!=="missed" && mode!=="no progress") {
+          signal({type:"damageDealt",defenderName:"1",damage:10});
+          actor.health-=.08;
+        }
+        if (mode==="missed") signal({type:"evadedTarget",defenderName:"1"});
+      }
+      if (d===3500) {
+        if (mode==="moved") pose.x+=1;
+        if (mode==="lost") actor.distance=4;
+        if (mode==="quiet") combat.attacker=undefined;
+        if (mode==="pressure") c.stats.vitals[1].current-=16;
+        if (mode==="closer") rows[2]={...actor,name:"2",distance:10};
+      }
+      tick(start+d);
+    }
+    const held=["landed","paid","stopped","danger","limit"].includes(mode);
+    assert.equal(events.slice(n).some(e=>e.type==="retreat"),!held,mode);
+    if (held) {
+      for (let d=7500;d<=20500;d+=500) {
+        if (mode==="paid" && d===9500) combat.kills++;
+        if (mode!=="stopped" && d%2000===0) signal({type:"damageDealt",defenderName:"1",damage:8});
+        if (mode==="paid" && d>=9500) {combat.locked=0;combat.attacker=0;delete rows[1];}
+        tick(start+d);
+      }
+      assert.equal(events.slice(n).some(e=>e.type==="retreat"),mode!=="paid",mode);
+    }
+    c.detach();
+  }
+});
+
+test("duplicate personal death notices charge one loss until recovery and leave three real deaths protected",t=>{
+  let now=10000;
+  t.mock.method(Date,"now",()=>now);
+  for (const mode of ["live","zero","landing","restart","old save","gap"]) {
+    const f=assessmentFixture({}),{bot}=f.c;
+    f.c.detach();
+    let tick,event,holds=0;
+    bot.kernel.status={looted:0};
+    bot.kernel.holdForOperator=()=>{holds++;bot.kernel.operatorHeld=true;};
+    const sheet={...f.c.stats,level:7,totalXp:727,unspentXp:80};
+    Object.assign(bot.host,{onTick:fn=>tick=fn,onEvent:fn=>event=fn,GetPlayerId:()=>98,
+      TryGetPlayerStats:()=>sheet,GetBusyState:()=>0,TryGetPackRoom:()=>({freeItemSlots:32}),
+      GetCurrentCombatMode:()=>1});
+    function install(memory) {
+      bot.kernel.aux.slots=[];
+      return installController(bot,{seed:123,memory});
+    }
+    let c=install();
+    const m=c.memory;
+    const die=()=>event({kind:K.DEATH,u32:98});
+    const advance=()=>{now+=600;tick();};
+    tick(); advance();
+    event({kind:K.DEATH,u32:17});
+    die();
+    assert.equal(m.metrics.deaths,1,mode);
+    const first=c.sample().events;
+    assert.equal(first.filter(e=>e.type==="death").length,1);
+    if (mode==="zero") {sheet.vitals[1].current=0;advance();}
+    if (mode==="gap") now+=45000;
+    if (mode==="landing") event({kind:K.TELEPORT_ARRIVED,u32:bot.host.snap.pose.objCellId});
+    if (mode==="restart" || mode==="old save") {
+      if (mode==="old save") m.recentDeaths.push(m.recentDeaths[0]);
+      c.dispose();c=install(m);
+    }
+    die();die();
+    assert.equal(m.metrics.deaths,1,mode);
+    assert.equal(m.recentDeaths.length,1,mode);
+    assert.equal(holds,0,mode);
+    assert.ok(!c.sample().events.some(e=>["death","death-cost"].includes(e.type)),mode);
+    sheet.vitals[1].current=90;
+    advance();advance();
+    assert.ok(c.sample().events.some(e=>e.type==="respawn"),mode);
+    die();die();
+    assert.equal(m.metrics.deaths,2,mode);
+    assert.equal(holds,0,mode);
+    advance();advance();die();die();
+    assert.equal(m.metrics.deaths,3,mode);
+    assert.equal(holds,1,mode);
+    assert.equal(c.sample().events.filter(e=>e.type==="death").length,2);
+    c.dispose();
   }
 });

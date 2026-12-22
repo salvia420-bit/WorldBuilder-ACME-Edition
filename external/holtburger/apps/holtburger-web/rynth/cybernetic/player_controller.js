@@ -107,6 +107,11 @@ export function sheetObserver(h,emit) {
 export function installController(bot, options) {
   const {host:h,kernel,combat}=bot;
   const m=options.memory || freshMemory(options.seed);
+  // Old saves could contain duplicate notices in one played tick.
+  // Normalize only the short safety window. Historical life numbers
+  // still identify previous crossings, claims and expedition results.
+  if (Array.isArray(m.recentDeaths) && m.recentDeaths.length>1)
+    m.recentDeaths=[...new Set(m.recentDeaths)];
   const events=[];
   let emitted=0;
   let stats, hold="login", last, next=0, disposed=false, kills=0, loot=0, teach, landing, errors=0;
@@ -152,6 +157,11 @@ export function installController(bot, options) {
   };
   h.onEvent(e=>{
     if (disposed) return;
+    const personalDeath=e.kind===K.DEATH && e.u32 && e.u32===h.GetPlayerId();
+    // Multiple personal notifications can describe one death. The
+    // first opens recovery and the first playable sheet closes it.
+    // Run no second cost, encounter or safety update in between.
+    if (personalDeath && m.recoveringSince!=null) return;
     if (e.kind===K.OBJECT_APPRAISED) c.portalBook.forget(e.u32);
     if (portalErrors.has(e.u32) && (e.kind===K.USE_FAILED ||
         e.kind===K.CHAT_RECEIVED && [0,7,9].includes(e.u32b))) {
@@ -161,7 +171,7 @@ export function installController(bot, options) {
     c.interactions.event(e);
     c.practice.event(e);
     if (!c.suspended) c.encounters.event(e);
-    if (e.kind===K.DEATH && e.u32 && e.u32===h.GetPlayerId()) {
+    if (personalDeath) {
       m.metrics.deaths++; m.lossAt=m.elapsed;
       const gap=beforeHold && Date.now()-beforeHold.at;
       const exchange=beforeHold && gap>=0 && gap<=1500 ?

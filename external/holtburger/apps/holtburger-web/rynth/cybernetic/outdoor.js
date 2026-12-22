@@ -31,8 +31,8 @@ export function seaLeg(session, pose, leg) {
 // This only offers a first turn, never a destination or a claim of success.
 const escapeLayers=["sweepSphereAgainstStatics","sweepSphereAgainstBuildingMesh",
   "sweepSphereAgainstEntities","sweepSphereAgainstObjects"];
-export function escapeTurn(s,pose,leg,live,misses=[],ranged=false) {
-  return flightProbe(s,pose,leg,live,misses,false,false,ranged);
+export function escapeTurn(s,pose,leg,live,misses=[],ranged=false,preferHop=false) {
+  return flightProbe(s,pose,leg,live,misses,false,false,ranged,undefined,preferHop);
 }
 
 // Closest horizontal approach to a runner moving along a segment during
@@ -145,36 +145,47 @@ export function hopFacing(pose,leg) {
 // A previously clear turn can close while the player is trying to walk.
 // Recheck the actual facing and headroom on the same turn immediately
 // before a minimum-height jump. This cannot select a new route.
-export function clearHop(s,pose,leg,live,quiet=false,ranged=false) {
+export function clearHop(s,pose,leg,live,quiet=false,ranged=false,proof) {
   if (!leg?.lb || !Number.isFinite(pose?.heading) ||
       (quiet ? leg.escapeStep || leg.portal || leg.door ||
-        live.some(p=>p.kind==="creature" && !(distance(pose,p)>24)) : !leg.escapeStep) ||
-      live.some(p=>["portal","door","shop"].includes(p.kind) && distance(pose,p)<12)) return false;
-  return flightProbe(s,pose,leg,live,[],true,quiet,ranged)===true;
+        live.some(p=>p.kind==="creature" && !(distance(pose,p)>24)) : !leg.escapeStep)) {
+    if (proof) proof.obstacle="route";
+    return false;
+  }
+  if (live.some(p=>["portal","door","shop"].includes(p.kind) && distance(pose,p)<12)) {
+    if (proof) proof.obstacle="nearby";
+    return false;
+  }
+  const ok=flightProbe(s,pose,leg,live,[],true,quiet,ranged,proof)===true;
+  if (proof && !ok) proof.obstacle ??= "scene";
+  return ok;
 }
 
-function flightProbe(s,pose,leg,live,misses,hop,quiet=false,ranged=false) {
+function flightProbe(s,pose,leg,live,misses,hop,quiet=false,ranged=false,proof,preferHop=false) {
+  function blocked(reason) {
+    if (hop && proof) proof.obstacle=reason;
+  }
   if (!pose?.objCellId || !leg?.lb || isEnvCellId(pose.objCellId) || isEnvCellId(leg.lb) ||
       !s?.terrainHeightAt || escapeLayers.some(k=>typeof s[k]!=="function")) return;
   const x=worldX(pose.objCellId,pose.x), y=worldY(pose.objCellId,pose.y);
   const dx=worldX(leg.lb,leg.x)-x,dy=worldY(leg.lb,leg.y)-y;
   const reach=4.5,heading=Math.atan2(dy,dx);
-  if (!(Math.hypot(dx,dy)>=(hop?reach-.5:reach))) return;
+  if (!(Math.hypot(dx,dy)>=(hop?reach-.5:reach))) return blocked("short");
   const close=live.filter(p=>p.kind==="creature" && p.distance<=12 && !isEnvCellId(p.objCellId))
     .slice(0,12).map(p=>[worldX(p.objCellId,p.x)-x,worldY(p.objCellId,p.y)-y]);
   const remote=ranged && !quiet && live.some(p=>p.kind==="creature" && p.distance>12 &&
     p.distance<=60 && p.objCellId && !isEnvCellId(p.objCellId));
-  if (quiet ? !hop || close.length || Math.hypot(dx,dy)>12 : !close.length && !remote) return;
+  if (quiet ? !hop || close.length || Math.hypot(dx,dy)>12 : !close.length && !remote) return blocked("range");
   const collision=localCollision(s), wall=collision.wall;
   const from={x,y,z:pose.z};
   function test(a) {
     const ux=Math.cos(a),uy=Math.sin(a),u=x+reach*ux,v=y+reach*uy;
-    if (Math.min(u,v)<0 || Math.max(u,v)>=255*192 || crossesSea(s,x,y,u,v)) return;
+    if (Math.min(u,v)<0 || Math.max(u,v)>=255*192 || crossesSea(s,x,y,u,v)) return blocked("boundary");
     const z=s.terrainHeightAt(u,v);
-    if (!Number.isFinite(z) || Math.abs(z-pose.z)>(hop ? .5 : reach*.6)) return;
+    if (!Number.isFinite(z) || Math.abs(z-pose.z)>(hop ? .5 : reach*.6)) return blocked("grade");
     for (const t of [1/3,2/3]) {
       const floor=s.terrainHeightAt(x+t*reach*ux,y+t*reach*uy);
-      if (!Number.isFinite(floor) || Math.abs(floor-pose.z-t*(z-pose.z))>.25) return;
+      if (!Number.isFinite(floor) || Math.abs(floor-pose.z-t*(z-pose.z))>.25) return blocked("uneven");
     }
     const end={x:u,y:v,z},p=worldToOutdoorCell(u,v,z);
     for (let i=0;i<4;i++) if (wall(i,from,end,.8,p.lb) || wall(i,from,end,1.35,p.lb) ||
@@ -186,26 +197,42 @@ function flightProbe(s,pose,leg,live,misses,hop,quiet=false,ranged=false) {
       if (t>0 && Math.hypot(rx-t*ux,ry-t*uy)<1.25) return {reason:"crowd"};
       gap=Math.min(gap,Math.hypot(rx-reach*ux,ry-reach*uy));
     }
-    return {score:gap+2*Math.cos(a-heading),step:{...p,arriveM:1,escapeStep:true}};
+    return {score:gap+2*Math.cos(a-heading),step:{...p,arriveM:1,escapeStep:true},end};
   }
   try {
     const floor=s.terrainHeightAt(x,y);
-    if (!Number.isFinite(floor) || Math.abs(floor-pose.z)>.35) return;
+    if (!Number.isFinite(floor) || Math.abs(floor-pose.z)>.35) return blocked("ground");
     if (hop) {
       // LocalPlayerPose yaw is counterclockwise from north.
       const facing=pose.heading+Math.PI/2;
       const aligned=Math.cos(facing-heading);
-      return aligned>.98 && !!test(facing)?.step &&
-        (!quiet || aligned>.9999 || !!test(heading)?.step);
+      if (!(aligned>.98)) return blocked("yaw");
+      const path=test(facing);
+      if (!path?.step) return path?.reason ? blocked(path.reason) : undefined;
+      if (quiet && !(aligned>.9999)) {
+        const route=test(heading);
+        if (!route?.step) return route?.reason ? blocked(route.reason) : undefined;
+      }
+      return true;
     }
     const reason=misses.length?"stalled":test(heading)?.reason;
     if (!reason) return;
+    const options=preferHop && misses.length>=2 ? [] : undefined;
     let best;
     for (const n of [1,-1,2,-2,3,-3,4,-4,5,-5,6]) {
       const angle=heading+n*Math.PI/6;
       if (misses.some(a=>Math.cos(angle-a)>.75)) continue;
       const path=test(angle);
       if (path?.step && (!best || path.score>best.score)) best=path;
+      if (path?.step && options && Math.abs(path.end.z-pose.z)<=.5) options.push(path);
+    }
+    // On the last turn, a runner who still cannot get moving may need
+    // headroom. Preserve the walk when no suitable turn can be proved.
+    // Each layer can also require a reverse sweep for initial contact.
+    if (options) for (const path of options.sort((a,b)=>b.score-a.score)) {
+      if (collision.queries>192-8) break;
+      if (!escapeLayers.some((_,i)=>wall(i,from,path.end,1.85,path.step.lb)))
+        return {reason,queries:collision.queries,step:path.step,headroom:true};
     }
     return {reason,queries:collision.queries,step:best?.step};
   } catch {

@@ -1,3 +1,16 @@
+import { isEnvCellId } from "../nav_frame.js";
+import { distance } from "./trail.js";
+
+// The origin still identifies the actual portal. For a portal indoors
+// an outdoor bearing needs a separate point where the player stood.
+export function portalView(p) {
+  if (!p?.objCellId) return;
+  if (!isEnvCellId(p.objCellId)) return p;
+  const v=p.viewpoint, n=v?.objCellId&65535;
+  if (n>=1 && n<=64 && v.cellResolved!==false && [v.x,v.y,v.z,p.x,p.y,p.z].every(Number.isFinite) &&
+      distance(v,p)<=144) return v;
+}
+
 // Client evidence only. An advertised destination is a display hint,
 // never a landing, route, label match, or permission to use an entrance.
 const limit=128;

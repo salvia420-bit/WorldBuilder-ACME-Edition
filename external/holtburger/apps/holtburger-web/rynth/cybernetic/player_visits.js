@@ -1,4 +1,5 @@
 import { isEnvCellId, worldXY } from "../nav_frame.js";
+import { portalView } from "./player_portals.js";
 import { distance, tile } from "./planner.js";
 import { expeditionBook, searchCost } from "./player_expeditions.js";
 import { REVIEW_MS, walkingCost } from "./player_economy.js";
@@ -21,7 +22,7 @@ export function outdoorLanding(cell) {
 export function portalVisits(c) {
   const m=c.memory;
   const expeditions=expeditionBook(c);
-  let trip, local, since, lead, withdrawal, buckets=[];
+  let trip, local, since, lead, withdrawal, doorway, buckets=[];
   // A stopped approach can be followed by a long retreat. Charge only
   // consecutive observed time until free, never spawn a second search
   // or change the risk estimate of a room that was not entered.
@@ -255,6 +256,11 @@ export function portalVisits(c) {
     }
     c.emit("interior-result",result);
   }
+  function priceDoorway(g) {
+    // Entering a building clears the outdoor payment buckets before
+    // a possible transfer. Preserve their price for this walk only.
+    doorway={key:g.key,start:g.start,prior:alternative(g.key)};
+  }
   function arrived(g,cell) {
     // A teleport during a walk does not establish what caused it. Require
     // the same evidence for the route, the spell link and the visit. An
@@ -271,7 +277,9 @@ export function portalVisits(c) {
     finishWithdrawal("transfer");
     views.clear();
     local=undefined;
-    const prior=alternative(g?.key), search=lead;
+    const prior=g?.enter && g.inRoom && doorway?.key===g.key && doorway.start===g.start ?
+      doorway.prior : alternative(g?.key), search=lead;
+    doorway=undefined;
     lead=undefined;
     outside();
     if (trip) {
@@ -279,7 +287,8 @@ export function portalVisits(c) {
       trip.exit={at:c.now,cell};
       return;
     }
-    if (!outdoors(g) || !isEnvCellId(cell)) return;
+    if (!portalView(g) || !isEnvCellId(cell) || isEnvCellId(g.objCellId) &&
+        (!g.enter || !g.inRoom || g.objCellId>>>16===cell>>>16)) return;
     const t=m.discovery?.outing;
     const start=t?.entrance===g.key || t?.sought===g.key ? t.start :
       search?.key===g.key && search.start<=g.start ? search.start : g.start;
@@ -319,7 +328,12 @@ export function portalVisits(c) {
     trip.low=Math.min(trip.low,hp);
     if (hp<.6) trip.risk=true;
     if (!trip.exit) {
-      if (sameInterior(trip.cell,pose)) {trip.seen=true;return;}
+      if (sameInterior(trip.cell,pose)) {
+        trip.seen=true;
+        if (trip.recheck) reconsider(pose,hp,stamina,quiet);
+        if (trip.continued && !reserveForHunt()) delete trip.continued;
+        return;
+      }
       if (!trip.seen && c.now-trip.entered<=5000) return;
       if (!trip.seen || !outdoors(pose)) return finish("interrupted");
       trip.exit={at:c.now,cell:pose.objCellId};
@@ -330,10 +344,51 @@ export function portalVisits(c) {
     if (c.now-trip.exit.at>=120000) finish("recovery");
     else if (quiet && hp>=.9 && stamina>=.75) finish("returned");
   }
-  function caution(death=false,foe) {
+  // Leave the danger mark and withdrawal in the expedition record.
+  // Only a single timed-out exchange on a paying visit can earn
+  // another local search after actually escaping to a different room.
+  function reserveForHunt() {
+    return trip.low>=.75 && c.lastPenalty===0 && trip.penalty===0 && m.vitae===0 && m.lossAt==null &&
+      !m.recentDeaths?.some(t=>c.now-t<REVIEW_MS) && c.pack?.().kitUses>=12;
+  }
+  function stillPaying() {
+    return c.now>=trip.last && c.now-trip.last<90000 && reserveForHunt() && earning();
+  }
+  function reconsider(pose,hp,stamina,quiet) {
+    const r=trip.recheck;
+    if (c.now<r.at || c.now-r.at>=45000 || !stillPaying()) {
+      delete trip.recheck;
+      return;
+    }
+    if (!quiet || hp<.95 || stamina<.75 || pose.cellResolved===false ||
+        pose.objCellId===r.room || m.danger[pose.objCellId]>c.now || m.pending || c.goal) {
+      delete r.clear;
+      return;
+    }
+    if (!r.clear || r.clear.room!==pose.objCellId || c.now<=r.clear.at || c.now-r.clear.at>2000) {
+      r.clear={room:pose.objCellId,at:c.now};
+      return;
+    }
+    if (c.now-r.clear.at<1000) return;
+    delete trip.recheck;
+    trip.continued=true;
+    c.emit("interior-recovered",{ms:c.now-r.at,paid:trip.paid,spent:Math.round(1000*r.cost),
+      rate:pace(trip.xp,c.now-trip.start),comparison:Math.round(trip.comparison)});
+  }
+  function caution(death=false,foe,cost) {
     if (lead) endSearch("danger",foe);
     m.cooldown.surveyPortal=c.now+120000;
-    if (trip) trip.risk=true;
+    if (trip) {
+      delete trip.recheck;
+      delete trip.continued;
+      const pose=c.bot.host.snap?.pose;
+      if (!death && !trip.risk && trip.seen && !trip.exit && trip.paid>=8 &&
+          c.now-trip.entered>=180000 && Number.isFinite(cost) && cost>=0 && cost<=.25 &&
+          foe?.kind==="creature" && foe.at===c.now && foe.level>0 && foe.level<=m.level &&
+          sameInterior(trip.cell,foe) && sameInterior(trip.cell,pose) && pose.cellResolved!==false &&
+          stillPaying()) trip.recheck={room:pose.objCellId,at:c.now,cost};
+      trip.risk=true;
+    }
     if (local) local.risk=true;
     if (death) {finishWithdrawal("death");local=undefined;views.clear();finish("death");outside();}
   }
@@ -344,7 +399,8 @@ export function portalVisits(c) {
     // Failures are lifetime counts. A later successful crossing can
     // resolve a refusal, while a new refusal cancels an old opportunity.
     if (attempt?.failures && (attempt.streak!==0 || attempt.outcome!=="success")) return false;
-    if (!v || !outdoors(record.from) || !isEnvCellId(record.cell) ||
+    if (!v || !portalView(record.from) || !isEnvCellId(record.cell) ||
+        m.danger[tile(portalView(record.from))]>c.now ||
         m.danger[record.cell]>c.now || m.danger[tile(record.from)]>c.now ||
         p && !(distance(p,record.from)<3)) return false;
     const quote=expeditions.quote(key);
@@ -414,7 +470,7 @@ export function portalVisits(c) {
     if (!lead?.repeat || lead.key!==key || !lead.paid || c.lastPenalty>5 ||
         m.discovery?.outing || staleLead() || !(lead.initial>0 && lead.best<lead.initial-18) ||
         !(price>60*lead.reference) || !outdoors(pose) || pose.cellResolved===false) return full;
-    const d=distance(pose,from);
+    const d=distance(pose,portalView(from) || from);
     if (!(d>=0 && d<lead.initial-18)) return full;
     return Math.max(1.15*60*lead.reference,price*(1+.15*d/lead.initial));
   }
@@ -423,7 +479,8 @@ export function portalVisits(c) {
     const lastDeath=m.recentDeaths?.at(-1);
     if (!surveyReady(key) || since==null || c.now-since<180000 || !quote?.canRetry ||
         !(v?.at<=c.now && walk>=0) || quote.concern && !(c.pack?.().kitUses>=6) ||
-        !outdoors(rec.from) || !isEnvCellId(rec.cell) || p && !(distance(rec.from,p)<3) ||
+        !portalView(rec.from) || m.danger[tile(portalView(rec.from))]>c.now ||
+        !isEnvCellId(rec.cell) || p && !(distance(rec.from,p)<3) ||
         attempt?.failures && (attempt.streak!==0 || attempt.outcome!=="success") ||
         m.danger[rec.cell]>c.now || m.danger[tile(rec.from)]>c.now ||
         death && (lastDeath==null || c.now-lastDeath<4*REVIEW_MS) &&
@@ -449,8 +506,8 @@ export function portalVisits(c) {
     const previous=lead.reading, dt=previous && c.now-previous.at;
     delete lead.reading;
     if (pose.cellResolved===false || staleLead()) return;
-    const p=m.portals[lead.key]?.from || m.discovery.openings?.[lead.key];
-    if (!outdoors(p)) return;
+    const p=portalView(m.portals[lead.key]?.from || m.discovery.openings?.[lead.key]);
+    if (!p) return;
     const continuous=dt>0 && dt<=2000;
     const defended=!quiet && defender?.kind==="creature" && defender.at===c.now && defender.distance<=60;
     if (continuous && previous.defended && defended) {
@@ -459,15 +516,16 @@ export function portalVisits(c) {
     }
     approachDistance(distance(pose,p));
     const reading=lead.reading={at:c.now,defended,hp,stamina};
-    // A short scout during recovery can retain a distant bearing only
-    // while stamina is visibly returning and health has stayed stable.
-    if (!quiet || !(hp>=.9 && stamina>=.55 && stamina<.8)) return;
+    // Crossing the stamina threshold need not break a recovery streak
+    // while health is still returning. Neither vital may have dropped.
+    if (!quiet || !(hp>=.9 && stamina>=.55 && (hp<.95 || stamina<.8))) return;
     reading.restoring=continuous && previous.restoring && hp>=previous.hp && stamina>=previous.stamina ?
-      previous.restoring : {since:c.now,stamina};
+      previous.restoring : {since:c.now,stamina,hp};
   }
   function recoveringDirection() {
     const r=lead?.reading, start=r?.restoring;
-    return !!(start && r.at===c.now && c.now-start.since>=6000 && r.stamina>start.stamina);
+    return !!(start && r.at===c.now && c.now-start.since>=6000 &&
+      (r.stamina>start.stamina || r.stamina>=.8 && r.hp>start.hp));
   }
   // Only continuous time under a witnessed attack can pause the short
   // stall timer. All elapsed time is charged to the trip and its budget.
@@ -491,17 +549,18 @@ export function portalVisits(c) {
   function bearing(key,pose,track,eligible) {
     const rec=m.portals[key], p=rec?.from || m.discovery.openings?.[key], a=m.portalFacts?.[key];
     if (c.lastPenalty>5 && (!rec || !surveyReady(key))) return;
-    if (!outdoors(p) || !a?.wcid || key!=="portal:"+a.wcid+":"+tile(p) ||
+    const view=portalView(p);
+    if (!view || m.danger[tile(view)]>c.now || !a?.wcid || key!=="portal:"+a.wcid+":"+tile(p) ||
         rec && rec.wcid!==a.wcid || !(a.at<=c.now && c.now-a.at<=86400000) ||
         m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now || m.danger[tile(p)]>c.now ||
         p.min>m.level || p.max>0 && p.max<m.level || !c.portalBook.allows(key)) return;
-    const d=distance(pose,p);
+    const d=distance(pose,view);
     if (!Number.isFinite(d) || !rec && d>2304) return;
     // A return can pay for a longer approach. Reserve at least a
     // quarter of this review interval for hunting, exit and recovery.
     const walk=rec && d>72 ? Math.round(d*walkingCost(track,c.now)) : 0;
     if (rec ? !(walk<=.75*REVIEW_MS) || !repeatable(key,p,walk) : !eligible?.(key,p)) return;
-    const [x,y]=worldXY(p.objCellId,p.x,p.y);
+    const [x,y]=worldXY(view.objCellId,view.x,view.y);
     const quote=rec && expeditions.quote(key,walk);
     return {key,x,y,d,repeat:!!rec,...(quote && {value:Math.round(returnValue(quote)),walk,
       ...(quote.searchMs && {searchMs:quote.searchMs,searchCredit:quote.searchCredit})})};
@@ -509,10 +568,20 @@ export function portalVisits(c) {
   // A witnessed return earns priority over another optional stop only
   // while the same entrance still pays for the remaining walk. Asking
   // about it never starts a search or renews the progress clock.
-  function returning(pose,track) {
-    if (!lead?.repeat || staleLead() ||
+  function currentBearing(pose,track,eligible) {
+    if (!lead || !outdoors(pose) || pose.cellResolved===false || staleLead() ||
         !surveyReady(lead.key) || m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
-    return !!bearing(lead.key,pose,track);
+    const r=bearing(lead.key,pose,track,eligible);
+    if (r && r.repeat===lead.repeat) return r;
+  }
+  function returning(pose,track) {
+    return !!(lead?.repeat && currentBearing(pose,track));
+  }
+  // An existing walk to an appraised entrance already serves the purpose
+  // of leaving weak ground. Do not plan a second circuit with a different
+  // destination or a return to the place where the player last fought.
+  function inTransit(pose,track,eligible) {
+    return currentBearing(pose,track,eligible)?.d>48;
   }
   // Several entrances can share the same tile. A previous crossing
   // between two outdoor places need not take over at the very end of
@@ -521,8 +590,8 @@ export function portalVisits(c) {
     if (!lead || staleLead() || !outdoors(from) ||
         !surveyReady(lead.key) || m.cooldown.portal>c.now ||
         m.cooldown.untriedPortal>c.now && !(c.goal?.untried || c.goal?.repeatVisit)) return false;
-    const p=m.portals[lead.key]?.from || m.discovery.openings?.[lead.key];
-    if (!outdoors(p) || !(distance(p,from)<=48)) return false;
+    const p=portalView(m.portals[lead.key]?.from || m.discovery.openings?.[lead.key]);
+    if (!p || !(distance(p,from)<=48)) return false;
     const r=bearing(lead.key,pose,track,eligible);
     if (!r || r.d>144 || r.repeat!==lead.repeat) return false;
     if (!lead.deferred) {
@@ -591,7 +660,7 @@ export function portalVisits(c) {
       if (c.now-local.last>=120000) return "dry interior";
     }
     if (!trip?.seen || trip.exit) return;
-    if (trip.risk) return "costly interior";
+    if (trip.risk && !trip.continued) return "costly interior";
     const time=c.now-trip.entered, gap=c.now-trip.last;
     if (gap>=120000) return "dry interior";
     if (time>=240000 && gap>=45000 && pace(trip.xp,time)<.65*trip.baseline) return "slow interior";
@@ -658,8 +727,9 @@ export function portalVisits(c) {
     if (!trip?.seen || trip.exit || !sameInterior(trip.cell,pose) || leave() ||
         m.lossAt!=null || c.now-m.recentDeaths?.at(-1)<600000) return false;
     const entry=m.portals[trip.key];
-    if (entry?.at!==trip.entered || !outdoors(entry.from) ||
-        !(distance(entry.from,{...landing,z:entry.from.z})<=120)) return false;
+    const origin=portalView(entry?.from);
+    if (entry?.at!==trip.entered || !origin ||
+        !(distance(origin,{...landing,z:origin.z})<=120)) return false;
     const short=!(c.pack().kitUses>=6);
     if (short && c.now-trip.entered>=45000) return false;
     if (!trip.survey) {
@@ -668,7 +738,7 @@ export function portalVisits(c) {
     }
     return true;
   }
-  return {paid,arrived,observe,caution,profitable,repeatable,surveyReady,direction,returning,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
+  return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }

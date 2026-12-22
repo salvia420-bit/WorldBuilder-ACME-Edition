@@ -399,7 +399,10 @@ export function encounters(c,onAttack) {
     const delta=prior-after;
     if (slot===1) lastDrop={at:c.now,before:prior,after};
     p.spent+=delta; p.drops++; p.peak=Math.max(p.peak,delta);
-    if (fight && slot===1) fight.hit=true;
+    if (fight && slot===1) {
+      fight.hit=true;
+      fight.spent=(fight.spent || 0)+delta;
+    }
     if (fight && e.u32b>0) {
       const i=slot===1?index.health:slot===3?index.stamina:index.mana;
       fight.v[i]+=thousandths(delta,e.u32b);
@@ -535,7 +538,9 @@ export function encounters(c,onAttack) {
     if (!actor?.wcid || !(hp>0 && max>0)) return;
     const mode=modeOf(h.GetCurrentCombatMode?.()) || modeOf(combat.mode);
     if (!fight) {
+      const s=c.stats?.vitals?.[3];
       fight={at:c.now,hp,max,wcid:actor.wcid,guid:actor.guid,level:c.stats?.level,
+        stamina:s?.current,ceiling:s?.max,
         enemy:actor.level,mode,v:blank(),sample:c.investment?.weapon(actor,mode)};
       const g=c.goal, here=h.snap?.pose?.objCellId;
       if (direct(g) && g.moving && !g.timed && g.guid===actor.guid && g.wcid===actor.wcid &&
@@ -702,17 +707,29 @@ export function encounters(c,onAttack) {
     const reply=onPace ? Math.min(7500,Math.max(5000,2*age/defended)) : 5000;
     return c.now-f.lastDamage<strike && c.now-f.lastDefence<reply;
   }
-  // Price every hit during this lock, including damage that could not
-  // be assigned to the selected attacker. Use the larger observation
-  // when the health event and combat message describe the same loss.
-  // Keep just the current exchange. Price unassigned incoming blows too.
-  // A heal or natural regeneration cannot erase exposure already seen.
-  function trialCost(actor,start) {
+  // Estimate the remaining cost twice at the observed pace. Do not
+  // price a change of style, actor or stamina pool across one lock.
+  function finishReserve(actor,start,remaining) {
+    const f=fight,s=c.stats?.vitals?.[3];
+    if (!f?.mode || f.switched || f.guid!==actor?.guid || f.wcid!==actor.wcid ||
+        f.at!==start || f.last!==c.now || !(s?.max>0 && s.max===f.ceiling &&
+        f.stamina>0 && f.stamina<=s.max && s.current>0 && s.current<=s.max &&
+        remaining>0 && remaining<=.5)) return;
+    const spent=Math.max(f.v[index.stamina]/1000,(f.stamina-s.current)/s.max);
+    if (spent>0) return s.current/s.max-2*remaining*spent;
+  }
+  // Use the greater of total health lost and incoming damage, including
+  // unmatched hits. A recovery cannot erase earlier losses, and health
+  // updates and combat messages can describe the same blow.
+  function lockCost(actor,start) {
     const f=fight;
     if (!f?.mode || f.switched || f.guid!==actor?.guid || f.wcid!==actor.wcid || f.at!==start ||
-        f.last!==c.now || !(max>0 && f.max===max && f.lastDamage>=start &&
-        f.lastDamage<=c.now && c.now-f.lastDamage<5000)) return;
-    return Math.max(f.incoming || 0,f.drop || 0,f.hp-hp)/max;
+        f.last!==c.now || !(max>0 && f.max===max)) return;
+    return Math.max(f.incoming || 0,f.spent || 0,f.drop || 0,f.hp-hp)/max;
+  }
+  function trialCost(actor,start) {
+    if (fight?.lastDamage>=start && fight.lastDamage<=c.now && c.now-fight.lastDamage<5000)
+      return lockCost(actor,start);
   }
   function inexpensiveDefence(actor,start) {
     if (!(trialCost(actor,start)<=.05)) return false;
@@ -763,7 +780,7 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,lastExchange,levelChange,escaped,
-    checking,secondLook,unhurtExchange,sustainedExchange,steadyDefence,onlyRetreats,retreatCost,trialCost,inexpensiveDefence,cheapWins,
+    checking,secondLook,unhurtExchange,sustainedExchange,steadyDefence,onlyRetreats,retreatCost,lockCost,trialCost,finishReserve,inexpensiveDefence,cheapWins,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

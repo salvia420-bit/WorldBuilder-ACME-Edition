@@ -450,7 +450,11 @@ export function receipt(order, items, known, stats, money) {
           item.wcid===order.toolWcid && row?.wcid===order.toolWcid &&
           row.charges===order.count-1 && (row.charges===0 ||
             row.targetedKit && row.role===(order.vital===3?"stamina":"kit"));
-        return used && stats.vitals[order.vital]?.current>order.before;
+        const pool=stats.vitals[order.vital];
+        // A solitary point during a retreat can be natural recovery.
+        // At the cap the small gain is all that could be observed.
+        const noise=(order.retreat || order.flightOverlap) && order.vital===1 && pool?.current<pool?.max?1:0;
+        return used && pool?.current>order.before+noise;
       }
       const used = !item || (order.kit ? known.get(order.item)?.charges : item.stackSize)<order.count;
       return used && stats.vitals[order.vital]?.current>order.before;
