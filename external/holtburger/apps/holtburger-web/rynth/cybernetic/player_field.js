@@ -622,7 +622,8 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
   const mismatched=intent?.mode==="explore" && intent.overmatched && !intent.returning && !!siteLevel;
   if ((f.pressureShift==null || mismatched) &&
       validBlock(f.block) && !knownBlock(map,f.block) && Number.isFinite(f.x) && Number.isFinite(f.y) &&
-      !openSea(session,f.x,f.y) && f.at<=now && f.at>=f.start && now-f.start<600000 && gap(f.x,f.y)<=f.best+360) {
+      !openSea(session,f.x,f.y) && (!!f.wet===crossesSea(session,x,y,f.x,f.y)) &&
+      f.at<=now && f.at>=f.start && now-f.start<600000 && gap(f.x,f.y)<=f.best+360) {
     const d=gap(f.x,f.y);
     if (d<=f.best-12) {f.at=now;f.best=d;}
     if (now-f.at<75000) return f;
@@ -635,6 +636,8 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
   delete f.pressureShift;
   delete f.outward;
   delete f.sea;
+  delete f.wet;
+  delete f.skirtSea;
   const margin=frontierMargin(m,x,y,now,siteLevel,avoid);
   const regional=!margin && mismatched && earningSide(m,x,y,now,siteLevel,avoid);
   const reach=intent?.mode==="explore" && intent.reference>0 ? 48+48*unit(intent.expansion) : 0;
@@ -644,7 +647,7 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
   // Square rings, nearest first. Stop once even a point on the nearest
   // face of the next ring cannot improve the best available direction.
   const missed=new Set(f.misses.map(row=>row.block));
-  let best=Infinity;
+  let best=Infinity,across=Infinity;
   const test=(i,j)=>{
     if (i<0 || i>=side || j<0 || j>=side) return;
     const block=i*256+j;
@@ -653,8 +656,8 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
     // A resident, entirely wet block cannot be entered. It remains
     // unvisited. Do not infer anything from height or an absent mesh.
     if (openSea(session,u,v)) {f.sea=(f.sea || 0)+1;return;}
-    // All biases together stay below one extra block. A distant
-    // direction replaces ordinary momentum and never adds to it.
+    // Directional biases together stay below one extra block.
+    // A distant direction replaces ordinary momentum.
     const bias=margin && d>0 ? (margin.x*(u-x)+margin.y*(v-y))/d : 0;
     const shift=reach ? reach*neighbourhood(m.strategy,block,now,intent.reference,m.level) : 0;
     const course=regional && d>0 ? (regional.x*(u-x)+regional.y*(v-y))/d :
@@ -662,7 +665,17 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
       Number.isFinite(bearing)?32*Math.cos(Math.atan2(v-y,u-x)-bearing):0;
     const rank=d-bias-shift-course;
     if (rank>=best) return;
-    best=rank;
+    // An unknown block beyond an observed stretch of open sea is
+    // a poor straight bearing. Allow the same twelve-block search
+    // span used for an untried entrance. Keep a finite fallback
+    // on enclosed islands. Only local routing can approve a step.
+    const wet=crossesSea(session,x,y,u,v);
+    if (wet) across=Math.min(across,rank);
+    const cost=rank+(wet?12*192:0);
+    if (cost>=best) return;
+    best=cost;
+    if (wet) f.wet=true;
+    else delete f.wet;
     Object.assign(f,{block,x:u,y:v,best:d,start:now,at:now});
     if (margin) f.margin=Math.round(bias);
     if (reach) f.yieldShift=Math.round(shift);
@@ -674,7 +687,10 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
     for (let i=-r;i<=r;i++) {test(a+i,b-r);test(a+i,b+r);}
     for (let j=1-r;j<r;j++) {test(a-r,b+j);test(a+r,b+j);}
   }
-  if (f.block!=null) return f;
+  if (f.block!=null) {
+    if (!f.wet && across<best) f.skirtSea=true;
+    return f;
+  }
 }
 
 // Read back the actual path, not the last two destinations. Only an
@@ -760,6 +776,8 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   }
   if (!choice) return first;
   if (!lead && goal.sea) detail.sea=goal.sea;
+  if (!lead && goal.skirtSea) detail.skirtSea=true;
+  if (!lead && goal.wet) detail.beyondSea=true;
   if (alternate && alternate!==choice && !detail.crossing && detail.gain<=12 &&
       retraced(track,now,Math.max(goal.start,m.metrics?.lastXpMs || 0),x,y,...position(choice))) {
     choice=alternate;

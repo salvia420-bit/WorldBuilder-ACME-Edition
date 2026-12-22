@@ -19978,3 +19978,83 @@ test("a recent interchange landing can lose value before a field rate exists",as
     c.detach();
   }
 });
+
+test("a coastal scout can turn away from a bearing behind known open sea",async()=>{
+  const {rememberSeaBlock,crossesSea}=await import("../app/terrain_water.js");
+  for (const mode of ["original","late","partial","different session","closed"]) {
+    const {m,now,pose,north,south}=openMargins(), session={};
+    delete m.discovery.blocks;
+    const start=pose.objCellId>>>16;
+    for(let i=-4;i<=0;i++) for(let j=-4;j<=4;j++)
+      occupyLandblock(m,{...pose,objCellId:(start+i*256+j)*65536+1},now-80000);
+    m.sanctuary={...pose,objCellId:pose.objCellId-6*256*65536,wcid:479,at:now-120000};
+    m.bearing=0;
+    const east={...north,x:pose.x+48,y:pose.y};
+    const choose=t=>frontierChoice(east,[east,north,south],m,pose,t,()=>true,undefined,
+      undefined,[],{session});
+    const wet=(i,j,q=Array(81).fill(17))=>rememberSeaBlock(mode==="different session"?{}:session,
+      (start+i*256+j)*65536,q);
+    for(let j=-5;j<=5;j++) wet(1,j);
+    if (mode==="late") {
+      wet(1,0,Array(81).fill(5));
+      assert.equal(choose(now-1000),east);
+      wet(1,0);
+    }
+    if (mode==="partial") wet(1,0,[0,...Array(80).fill(17)]);
+    if (mode==="closed") for(let i=-4;i<=0;i++) {
+      wet(i,-5);wet(i,5);
+      for(let j=-5;j<=5;j++) wet(-5,j);
+    }
+    const old=structuredClone(m.discovery.blocks),q=choose(now);
+    const r=m.discovery.frontier;
+    const water=["original","late"].includes(mode);
+    assert.equal(!!q.frontier?.skirtSea,water,mode);
+    assert.equal(!!q.frontier?.beyondSea,mode==="closed",mode);
+    assert.equal(crossesSea(session,...worldXY(pose.objCellId,pose.x,pose.y),r.x,r.y),mode==="closed");
+    if (mode==="closed") {
+      wet(1,0,Array(81).fill(5));
+      const clear=choose(now+1000);
+      assert.equal(clear.frontier?.block,start+256);
+      assert.equal(clear.frontier?.beyondSea,undefined);
+    }
+    assert.deepEqual(m.discovery.blocks,old);
+  }
+});
+
+test("a scout can leave familiar ground along a shore as more water comes into view",async()=>{
+  const {rememberSeaBlock,crossesSea}=await import("../app/terrain_water.js");
+  for (const penalty of [0,19,21]) {
+    const f=freeExplorer(penalty);
+    const {c,memory:m,pose,h,tick,now,step,calls}=f;
+    h.s={};
+    m.visits={};
+    delete m.discovery.blocks;
+    const x=pose.objCellId>>>24;
+    for (let i=-4;i<=0;i++) for (let j=-4;j<=4;j++)
+      occupyLandblock(m,{...pose,objCellId:pose.objCellId+(i*256+j)*65536},now-600000);
+    m.sanctuary={...pose,wcid:588,objCellId:pose.objCellId-10*256*65536,at:now-800000};
+    tick(now-45000);
+    m.economy.productive=m.discovery.blocks.last=now-300000;
+    const known=m.discovery.blocks.count;
+    let skirted=0;
+    for (let n=0;n<41 && m.discovery.blocks.count===known;n++) {
+      const block=pose.objCellId>>>16,y=block&255;
+      assert.ok(block>>>8<=x);
+      if ((block>>>8)===x) for(let j=-1;j<=1;j++)
+        rememberSeaBlock(h.s,((x+1)*256+y+j)*65536,Array(81).fill(17));
+      step(now+n*6500);
+      const g=c.goal;
+      assert.equal(g.kind,"scout",penalty);
+      if (g.frontier?.skirtSea) skirted++;
+      assert.ok(g.distance<=54.01 && !g.guid);
+      const a=worldXY(pose.objCellId,pose.x,pose.y),b=worldXY(g.objCellId,g.x,g.y);
+      assert.equal(crossesSea(h.s,...a,...b),false);
+      c.finish("success");
+      Object.assign(pose,{objCellId:g.objCellId,x:g.x,y:g.y,z:g.z});
+    }
+    assert.ok(skirted>0,penalty);
+    assert.ok(m.discovery.blocks.count>known,penalty);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
