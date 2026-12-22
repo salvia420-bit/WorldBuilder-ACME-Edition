@@ -495,6 +495,15 @@ export function encounters(c,onAttack) {
     if (!valid(row,c.now,level,actor.level) || !valid(base,c.now,level)) return 0;
     return advantage(row,base);
   }
+  // A retreat alone says little about an opponent. Require a matched
+  // hit of the same kind and no wins or interrupted locks in this record.
+  function onlyRetreats(actor,channel) {
+    const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
+    const row=db.profiles[keyOf(actor.wcid,mode)];
+    return !!(mode && valid(row,c.now,c.stats?.level,actor.level ?? actor.estimate) &&
+      row.level===c.stats.level && c.now-row.at<1800000 && row.sources?.[channel]?.[0]>0 &&
+      row.v[index.retreats]>0 && row.v[index.retreats]===row.v[index.bouts] && !row.v[index.paid]);
+  }
   // Only compare already eligible, same-level alternatives close in the
   // existing ranking. Do not add a second XP bonus to the overall score.
   function compare(choices) {
@@ -565,6 +574,19 @@ export function encounters(c,onAttack) {
     return v[index.landed]>0 && v[index.damage]>0 &&
       v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic]>0;
   }
+  // Price every hit during this lock, including damage that could not
+  // be assigned to the selected attacker. Use the larger observation
+  // when the health event and combat message describe the same loss.
+  function inexpensiveDefence(actor,start) {
+    const f=fight;
+    if (!f?.mode || f.switched || f.guid!==actor.guid || f.wcid!==actor.wcid ||
+        f.at!==start || f.last!==c.now || !(max>0 && f.max===max && f.lastDamage>=start &&
+          f.lastDamage<=c.now && c.now-f.lastDamage<5000)) return false;
+    const v=f.v;
+    return v[index.landed]>=4 && v[index.damage]>0 && v[index.health]<=50 &&
+      v[index.dodged]+v[index.blockedMagic]+v[index.missesAgainst]>=2 &&
+      Math.max(f.incoming || 0,f.drop || 0,f.hp-hp)<=.05*max;
+  }
   // A new swing elsewhere can make a defender lose its target. Allow
   // continuity only for the first few seconds of an inexpensive exchange.
   // Health updates and combat messages can describe the same damage.
@@ -608,7 +630,7 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,
-    checking,unhurtExchange,steadyDefence,
+    checking,unhurtExchange,steadyDefence,onlyRetreats,inexpensiveDefence,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

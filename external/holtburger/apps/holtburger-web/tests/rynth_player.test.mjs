@@ -12441,3 +12441,330 @@ test("a nearby outdoor transfer from a previous life cannot take over a healthy 
     c.detach();
   }
 });
+
+test("the cost of incoming attacks survives a broken lock without assigning harm to similar opponents",()=>{
+  for (const mode of ["matched","reload","estimated","rare","small","few hits","few losses","unmatched","unknown",
+      "other","variable","other level","changed","expired","fresh evade","unrelated","old format",
+      "changed defence","untrained","player level","clock","missing","decay"]) {
+    const f=exposureFixture(),{c,stats,memory:m,policy,fire,row,attach}=f;
+    const actor={wcid:56,level:24};
+    m.types={56:{level:24},78:{level:24}};
+    const hits=mode==="few hits"?2:mode==="small"?12:mode==="decay"?50:4;
+    const damage=mode==="small"?10:mode==="few losses"?21:mode==="few hits"?70:30;
+    for (let i=0;i<hits;i++) fire(false,mode==="unmatched" && i%2?78:56,24,damage);
+    for (let i=0;i<(mode==="rare"?20:6);i++) fire(true);
+    const r=m.training.samples.magic.sources["56/24"];
+    if (mode==="estimated") {delete actor.level; actor.estimate=24;}
+    if (mode==="unknown") delete actor.level;
+    if (mode==="other") actor.wcid=78;
+    if (mode==="variable") m.types[56].variable=true;
+    if (mode==="other level") actor.level=23;
+    if (mode==="changed") row.current++;
+    if (mode==="expired") c.now+=300000;
+    if (mode==="fresh evade") {c.now+=300000;fire(true);}
+    if (mode==="unrelated") {c.now+=300000;fire(false,78);}
+    if (mode==="old format") r.pop();
+    if (mode==="changed defence") {row.base++;row.current++;}
+    if (mode==="untrained") row.training=1;
+    if (mode==="player level") stats.level++;
+    if (mode==="clock") c.now=r[3]-100;
+    if (mode==="missing") delete m.types[56];
+    if (mode==="reload") m.training=structuredClone(m.training);
+    if (mode==="decay") assert.equal(r[3],c.now-600);
+    const expected=["matched","reload","estimated","decay"].includes(mode);
+    assert.equal((mode==="reload"?attach():policy).costly(actor),expected?"magic":undefined,mode);
+    assert.equal(policy.costly({wcid:78,level:24}),undefined,mode);
+  }
+});
+
+test("recent high damage can deter a voluntary outdoor pull without changing defence or a live lock",()=>{
+  for (const mode of ["melee","missile","magic","near","old","variable","changed","locked","attacked","defended",
+      "quest","seeking","other","inside","unknown","known estimate","committed"]) {
+    const rows={9:{flags:20,wcid:705,name:"9",level:26,distance:mode==="near"?12:mode==="defended"?3:36}};
+    const f=scene(rows),{c,memory:m,combat,h,step,events}=f, now=720000;
+    const channel=mode==="missile" || mode==="magic"?mode:"melee";
+    m.types[705]={level:26,variable:mode==="variable"};
+    c.stats.skills={701:{training:2,base:23,current:27,ranks:8}};
+    const source=mode==="other"?"706/26":"705/26";
+    m.training={samples:{[channel]:{id:701,training:2,level:26,base:23,bonus:4,start:now-310000,at:now-500,
+      sources:{[source]:[14,9,1350,now-(mode==="old"?300000:1000)]}}}};
+    if (mode==="changed") c.stats.skills[701].current++;
+    if (mode==="locked") combat.locked=9;
+    if (mode==="defended" || mode==="attacked") combat.attacker=9;
+    if (mode==="quest") c.interactions.wantsHunt=guid=>guid===9;
+    if (mode==="seeking") c.interactions.seeking=id=>id===705;
+    if (mode==="inside") h.snap.pose.objCellId=0x32120110;
+    if (mode==="unknown" || mode==="known estimate") delete rows[9].level;
+    if (mode==="unknown") delete m.types[705];
+    if (mode==="committed") c.goal={kind:"hunt",guid:9,wcid:705,key:"creature:705",start:now-500,xp:0};
+    step(now);
+    const warn=["melee","missile","magic","near","known estimate"].includes(mode);
+    assert.equal(!!c.fieldContext()?.costly,warn,mode);
+    if (warn) {
+      assert.notEqual(c.goal?.kind,"hunt",mode);
+      assert.equal(combat.allowTarget(9,12),false,mode);
+      if (mode!=="known estimate") assert.ok(events.some(e=>e.type==="decision" && e.passedCostly===1),mode);
+      combat.attacker=9;
+      assert.equal(combat.allowTarget(9,3),true,mode);
+    } else if (["old","changed","other","locked","defended","committed"].includes(mode))
+      assert.equal(combat.allowTarget(9,3),true,mode);
+    assert.equal(m.cooldown["risk:705"],undefined,mode);
+    c.detach();
+  }
+});
+
+test("only a uniquely visible recent attacker can leave a warning during treatment or retreat",()=>{
+  for (const mode of ["matched","ambiguous","missing","stale","speech","mixed","no health","unknown defence"]) {
+    const rows={7:{name:"First",wcid:740,flags:20,distance:18,level:26}};
+    if (mode==="ambiguous") rows[8]={...rows[7],wcid:741};
+    const {tick,h,c,combat,memory:m}=scene(rows);
+    c.stats.skills={702:{training:2,base:22,current:27,ranks:7}};
+    h.TryGetPracticeSkills=()=>mode==="unknown defence"?[]:[{id:702,description:"Resist spells."}];
+    const study=c.encounters;
+    for (let i=0;i<4;i++) {
+      tick(1000000+5000*i);
+      study.event({kind:K.VITAL_HEALTH,f32:99,u32:100,u32b:mode==="no health"?0:100});
+      if (mode==="stale") c.now+=1200;
+      const label=mode==="missing" || mode==="mixed" && i===1?"Stranger":"First";
+      study.event({kind:K.CHAT_RECEIVED,u32b:mode==="speech"?2:5,text:label+" burns you for 26 points with a spark."});
+    }
+    tick(1020000);
+    assert.equal(!!c.fieldContext().costly,mode==="matched",mode);
+    assert.equal(m.encounters.bouts,0,mode);
+    assert.equal(m.encounters.paid,0,mode);
+    assert.equal(combat.allowTarget(7,18),mode!=="matched",mode);
+    if (mode==="matched") {
+      assert.deepEqual(m.training.samples.magic.sources["740/26"],[4,0,1040,1015000]);
+      tick(1315000);
+      assert.equal(c.fieldContext().costly,undefined);
+      assert.equal(combat.allowTarget(7,18),true);
+    }
+    c.detach();
+  }
+});
+
+test("only a matched withdrawal can lengthen a costly warning against a much smaller opponent",()=>{
+  for (const mode of ["delayed","estimated","evades","won","different","similar","changed style","late",
+      "no retreat","missing loss","few hits","different source","interruption","old record","cooled"]) {
+    const lv=mode==="similar"?20:12;
+    const rows={6:{name:"Amber",flags:20,level:lv,wcid:95,distance:17}};
+    const {c,combat,memory:m,tick,h}=scene(rows), study=c.encounters, start=100000;
+    combat.mode=2;
+    c.stats.skills={702:{training:2,base:22,current:27,ranks:7}};
+    h.TryGetPracticeSkills=()=>[{id:702,description:"Resist spells."}];
+    const actor={guid:6,wcid:95,level:lv,at:start};
+    tick(start);
+    if (mode==="estimated") {delete rows[6].level;delete actor.level;actor.estimate=lv;}
+    const spell=()=>study.event({kind:K.CHAT_RECEIVED,u32b:5,
+      text:"Amber burns you for "+(mode==="missing loss"?16:20)+" points with a spark."});
+    study.track(actor);
+    if (mode==="different source")
+      study.event({kind:K.COMBAT_EVENT,text:JSON.stringify({type:"damageTaken",attackerName:"Amber",damage:20})});
+    else spell();
+    c.now+=250;
+    study.finish(mode==="no retreat"?"lost":"retreats");
+    if (mode==="different source") spell();
+    spell();
+    if (mode!=="few hits") spell();
+    if (mode==="won" || mode==="interruption") {
+      study.track(actor);
+      study.finish(mode==="won"?"wins":"lost");
+    }
+    if (mode==="evades") for(let i=0;i<17;i++)
+      study.event({kind:K.COMBAT_EVENT,text:JSON.stringify({type:"evadedAttacker",attackerName:"Amber"})});
+    if (mode==="old record") m.training.samples.magic.sources["95/"+lv].pop();
+    if (mode==="different") rows[6].wcid=96;
+    if (mode==="changed style") h.GetCurrentCombatMode=()=>4;
+    if (mode==="cooled") {
+      const r=m.training.samples.magic.sources["95/"+lv];
+      r[3]=start;
+    }
+    tick(start+(mode==="late"?1800250:mode==="cooled"?1800000:1200000));
+    const held=["delayed","estimated","evades"].includes(mode);
+    assert.equal(!!c.fieldContext()?.costly,held,mode);
+    if (held) {
+      assert.equal(combat.allowTarget(6,17),false,mode);
+      combat.attacker=6;
+      assert.equal(combat.allowTarget(6,2),true,mode);
+    }
+    c.detach();
+  }
+});
+
+function blockedRetreats(mode) {
+  const kit={guid:93,wcid:94,itemType:128,flags:0x10000,stackSize:1,equipMask:0};
+  const rows={1:{name:"1",flags:20,wcid:433,level:20,distance:2}};
+  const f=scene(rows,[kit]),{c,h,combat,events,step,memory:m}=f;
+  const {s}=flightFixture(), pose=h.snap.pose, hp=c.stats.vitals[1], requests=[];
+  s.terrainHeightAt=()=>1;
+  h.s=s;
+  let charges=12;
+  h.GetPlayerId=()=>91;
+  h.TryGetObjectIntProperty=(g,k)=>k===1?(g===93?kit.itemType:16):g===93 && k===92?charges:undefined;
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{Structure:charges},floats:{HealkitMod:1}}});
+  h.UseItemOnTarget=()=>true;
+  h.TryGetPlayerPoseLive=()=>({...pose,isOnGround:mode!=="air",landblockId:pose.objCellId});
+  h.RecallToLifestone=()=>{requests.push(c.now);return mode!=="rejected";};
+  m.sanctuary={...outdoorLanding(0x33130004),z:39,wcid:668,at:100};
+  if (mode==="unbound") delete m.sanctuary;
+  if (mode==="close") Object.assign(m.sanctuary,pose);
+  if (mode==="danger") m.danger[tile(m.sanctuary)]=90000;
+  if (mode==="cooldown") m.cooldown.recall=90000;
+  combat.attacker=1;
+  const noCare=mode==="empty" || mode==="stocked";
+  if (noCare) f.inventory.length=0;
+  if (mode==="stocked") c.pack=()=>({kitUses:1,free:7});
+  const losses=noCare?[500,30500,61500]:[500,18500,36500];
+  for (let ms=500;ms<=(noCare?82000:62000) && !requests.length;ms+=500) {
+    if (losses.includes(ms)) hp.current=42;
+    if (noCare && losses.includes(ms-1000)) hp.current=94;
+    if (m.pending?.kind==="heal" && ms-m.pending.sent>=1000) {
+      hp.current=97;
+      charges--;
+    }
+    if (mode==="moved" && ms===35000) pose.x+=1;
+    if (mode==="lost" && ms===35000) combat.attacker=undefined;
+    if (mode==="lost" && ms===35500) combat.attacker=1;
+    if (mode==="gap" && ms>=32000 && ms<=35000) continue;
+    if (mode==="tired" && ms>=50000) c.stats.vitals[3].current=35;
+    if (mode==="hurt" && ms>=50000) hp.current=88;
+    if (mode==="locked" && ms>=50000) combat.locked=1;
+    if (mode==="missed" && ms===36500) hp.current=97;
+    step(ms);
+  }
+  return {...f,requests,hp,rows};
+}
+
+test("two failed withdrawals and repeated treatment can earn one recall to a confirmed distant stone",()=>{
+  const {c,requests,memory:m,events,step}=blockedRetreats("ready");
+  assert.ok(events.filter(e=>e.type==="retreat-end" && e.blocked).length>=2);
+  assert.equal(requests.length,1);
+  assert.equal(m.pending.kind,"recall");
+  assert.equal(m.pending.trapped,true);
+  assert.ok(m.pending.heals>=2);
+  assert.ok(m.pending.attempts>=2);
+  assert.ok(m.cooldown.recall>=c.now+900000);
+  step(c.now+2000);
+  assert.equal(requests.length,1);
+  m.pending.destination=m.sanctuary.objCellId;
+  c.arrived(m.pending.destination);
+  step(c.now+500);
+  assert.ok(events.some(e=>e.type==="confirmed" && e.kind==="recall" && e.trapped));
+  c.detach();
+});
+
+test("emergency recall requires an observed binding, no progress and a healthy uncommitted moment",()=>{
+  for (const mode of ["unbound","close","danger","cooldown","moved","lost","gap","air","tired","hurt","locked","missed"]) {
+    const {c,requests,events}=blockedRetreats(mode);
+    assert.equal(requests.length,0,mode);
+    assert.ok(!events.some(e=>e.kind==="recall" && e.trapped),mode);
+    c.detach();
+  }
+});
+
+test("a failed emergency recall yields to treatment and cannot claim an unrelated arrival",()=>{
+  for (const mode of ["wrong","indoor","rejected","interrupted","busy","timeout","changed"]) {
+    const {c,requests,hp,memory:m,events,step,h}=blockedRetreats(mode);
+    assert.equal(requests.length,1,mode);
+    if (mode==="wrong" || mode==="indoor" || mode==="changed") {
+      m.pending.destination=mode==="changed"?m.sanctuary.objCellId:mode==="indoor"?0x33130100:0x51110001;
+      if (mode==="changed") m.sanctuary.at=c.now;
+      c.arrived(m.pending.destination);
+      step(c.now+500);
+    } else if (mode==="interrupted" || mode==="busy") {
+      step(c.now+1500);
+      c.encounters.event({kind:K.COMBAT_EVENT,text:JSON.stringify({type:"damageTaken",attackerName:"1",damage:36})});
+      hp.current=59;
+      h.GetBusyState=()=>mode==="busy";
+      step(c.now+1000);
+      if (mode==="busy") {
+        assert.equal(m.pending?.kind,"recall");
+        h.GetBusyState=()=>false;
+        step(c.now+500);
+      }
+      assert.equal(m.pending?.kind,"heal",mode);
+    } else step(c.now+31000);
+    assert.equal(events.filter(e=>e.kind==="recall" && e.type==="unconfirmed").length,1,mode);
+    assert.ok(!events.some(e=>e.kind==="recall" && e.type==="confirmed"),mode);
+    assert.equal(requests.length,1,mode);
+    assert.ok(m.cooldown.recall>c.now,mode);
+    c.detach();
+  }
+});
+
+test("a trapped defender keeps a visibly winning close lock only while the whole exchange is inexpensive",()=>{
+  for (const mode of ["steady","ceiling","hurt","other hit","missed","no evades","fading","stopped","unmeasured",
+      "far","different","moved","drained","neighbour","change","penalty","no trap","wait"]) {
+    const {c,combat,rows,h,tick,events,hp,memory:m}=mode==="no trap" ?
+      (()=>{
+        const rows={1:{name:"1",flags:20,wcid:449,distance:2}};
+        const f=scene(rows);
+        return {...f,rows,hp:f.c.stats.vitals[1]};
+      })() : blockedRetreats("unbound");
+    const defender=rows[1];
+    defender.wcid=449;
+    delete defender.level;
+    defender.health=1;
+    const start=c.now+500, first=events.length;
+    const signal=d=>c.encounters.event({kind:K.COMBAT_EVENT,text:JSON.stringify(d)});
+    hp.current=100;
+    combat.locked=combat.attacker=1;
+    combat.mode=2;
+    if (mode==="penalty") h.TryGetVitae=()=>.95;
+    tick(start);
+    for (let elapsed=500;elapsed<=16500;elapsed+=500) {
+      if (elapsed%2000===0) {
+        if (mode!=="missed" && !(mode==="stopped" && elapsed>10000))
+          signal({type:"damageDealt",defenderName:"1",damage:5});
+        if (mode!=="no evades") signal({type:"evadedAttacker",attackerName:"1"});
+        if (mode!=="fading" || elapsed<=10000) defender.health-=.04;
+      }
+      if (elapsed===14000) {
+        if (mode==="far") defender.distance=6;
+        if (mode==="other hit") signal({type:"damageTaken",attackerName:"Elsewhere",damage:6});
+        if (mode==="different") combat.attacker=2;
+        if (mode==="moved") h.snap.pose.y+=1;
+        if (mode==="drained") c.stats.vitals[3].current=54;
+        if (mode==="neighbour") rows[2]={name:"2",wcid:753,flags:20,level:12,distance:5};
+        if (mode==="change") combat.mode=4;
+        if (mode==="unmeasured") defender.health=-1;
+        if (mode==="hurt") hp.current=94;
+      }
+      if (elapsed===15000 && mode==="hurt") hp.current=100;
+      if (mode==="wait" && elapsed>=14500 && elapsed<16500) continue;
+      tick(start+elapsed);
+    }
+    const held=mode==="steady" || mode==="ceiling";
+    assert.equal(events.slice(first).some(e=>e.type==="cornered-defence"),held,mode);
+    assert.equal(events.slice(first).some(e=>e.type==="retreat"),!held,mode);
+    if (held) {
+      for(let elapsed=17000;elapsed<=35500;elapsed+=500) {
+        if (mode==="steady") signal({type:"damageTaken",attackerName:"1",damage:17});
+        if (elapsed%2000===0) {
+          signal({type:"damageDealt",defenderName:"1",damage:6});
+          defender.health-=.02;
+        }
+        tick(start+elapsed);
+        if (events.slice(first).some(e=>e.type==="retreat")) break;
+      }
+      assert.equal(c.now-start,mode==="steady"?17000:35500,mode);
+      assert.equal(events.slice(first).filter(e=>e.type==="cornered-defence").length,1,mode);
+      assert.ok(events.slice(first).some(e=>e.type==="retreat"),mode);
+    }
+    c.detach();
+  }
+});
+
+test("without known kit charges a third blocked escape can justify recall after a full minute",()=>{
+  for (const mode of ["empty","stocked"]) {
+    const {c,requests,memory:m,events}=blockedRetreats(mode);
+    assert.ok(events.filter(e=>e.type==="retreat-end" && e.blocked).length>=3,mode);
+    assert.equal(requests.length,mode==="empty"?1:0,mode);
+    if (mode==="empty") {
+      assert.ok(requests[0]>=75500);
+      assert.equal(m.pending.attempts,3);
+      assert.equal(m.pending.heals,0);
+    }
+    c.detach();
+  }
+});

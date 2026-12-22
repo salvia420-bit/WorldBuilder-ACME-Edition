@@ -333,5 +333,6 @@ export function skillTraining(c,issue,owned) {
     }
     return demand;
   }
-  return {observe,step,result,confirmed,needs,upkeep,beforeRaise:ranks.start,explore:ranks.explore,attack:protection.observe};
+  return {observe,step,result,confirmed,needs,upkeep,beforeRaise:ranks.start,explore:ranks.explore,
+    attack:protection.observe,costly:protection.costly};
 }

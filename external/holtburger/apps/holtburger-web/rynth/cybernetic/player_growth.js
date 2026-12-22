@@ -175,8 +175,34 @@ export function defenceStudy(c,identify) {
     const r=sources[key] ??= [0,0,0];
     if (r[0]>=48) for (let i=0;i<3;i++) r[i]/=2;
     r[0]++;
-    if (a.outcome==="hit") r[2]+=Math.min(1000,Math.round(1000*a.damage/max));
-    else r[1]++;
+    if (a.outcome==="hit") {
+      r[2]+=Math.min(1000,Math.round(1000*a.damage/max));
+      r[3]=now;
+    } else r[1]++;
+  }
+  // Include uniquely identified hits received when a heal or retreat
+  // had already broken our attack lock. Neither an unrelated hit nor a
+  // fresh evade may renew this short warning about a voluntary fight.
+  function costly(actor) {
+    const known=m.types?.[actor.wcid], samples=m.training?.samples, level=actor.level ?? actor.estimate;
+    if (!samples || !positive(actor.wcid) || !positive(level) || known?.variable || known?.level!==level) return;
+    const key=actor.wcid+"/"+level;
+    for (const mode of ["melee","missile","magic"]) {
+      const row=samples[mode], r=row?.sources?.[key];
+      if (!r || !(Number.isFinite(r[3]) && r[3]>=row.start && r[3]<=row.at && row.at<=c.now &&
+          c.now-r[3]<1800000 && c.now-row.start<=7200000) || row.level!==c.stats?.level) continue;
+      const s=c.stats.skills?.[row.id];
+      if (!trained(s) || s.training!==row.training || s.base!==row.base ||
+          s.current-s.base!==row.bonus) continue;
+      const [n,avoided,loss]=r, hits=n-avoided;
+      // Substantial cost both per hit and per attempt, including
+      // evades and resists. Never mix a cheap channel into a costly one.
+      if (!(hits>=3 && avoided>=0 && loss<=1000*hits && 16*loss>=1000*n && loss>=150*hits)) continue;
+      if (loss>=1000 && c.now-r[3]<300000) return mode;
+      // Repeated damage from a much smaller opponent backed by an
+      // actual withdrawal can be a poor trade even after recovery.
+      if (loss>=500 && level<.7*row.level && c.encounters?.onlyRetreats?.(actor,mode)) return mode;
+    }
   }
   function baseline(mode,id,s) {
     const now=m.training?.samples?.[mode];
@@ -246,5 +272,5 @@ export function defenceStudy(c,identify) {
       if (m.encounters.exposure) delete m.encounters.exposure[mode];
     }
   }
-  return {observe,limit,purchase,baseline};
+  return {observe,limit,purchase,baseline,costly};
 }
