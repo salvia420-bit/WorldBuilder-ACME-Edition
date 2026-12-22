@@ -31,8 +31,10 @@ export function transferBook(c,outdoorLanding) {
     if (!Number.isFinite(d)) return;
     const block=land.objCellId>>>16;
     const row=m.strategy?.blocks?.[block], prior=m.strategy?.plan?.reference;
-    const quote=prior>0 && row?.level===m.level && groundQuote(row,prior,c.now);
-    if (quote && (row.deaths || row.retreats && quote.risk>=.5*quote.estimate)) return;
+    const current=row && row.level===m.level && fresh(row.at,c.now);
+    const quote=prior>0 && current && groundQuote(row,prior,c.now);
+    if (current && (row.deaths || row.retreats>=2 && row.retreats>row.paid) ||
+        quote && row.retreats && quote.risk>=.5*quote.estimate) return;
     const paid=!!(quote && quote.confidence>=.5 && quote.value>prior && !row.dry);
     return {key,block,paid,back:d<120,d,at:known.at};
   }
@@ -72,13 +74,23 @@ export function transferBook(c,outdoorLanding) {
     }
     if (!changed || t.exits.size<MIN) return;
     const q=count(t.exits,origin);
-    if (q.options<MIN) return;
+    t.checkedAt=c.now;
+    t.viable=q.options>=MIN;
+    if (!t.viable) return;
     if (!t.hub) c.emit("transfer-options",q);
-    t.hub=q;
+    t.hub=true;
   }
   function ready(t) {
-    return !!(t?.hub && !t.exit && !t.paid && !t.risk && t.seen && t.low>=.9 &&
-      c.now-t.entered>=8000 && c.now-t.entered<120000 && !c.goal?.objective);
+    if (!(t?.hub && !t.exit && !t.paid && !t.risk && t.seen && t.low>=.9 &&
+        c.now-t.entered>=8000 && c.now-t.entered<120000 && !c.goal?.objective)) return false;
+    // Access can change after the first appraisal. Recheck once per
+    // observation even when no additional doors have appeared.
+    if (t.checkedAt!==c.now) {
+      const origin=portalView(m.portals[t.key]?.from);
+      t.checkedAt=c.now;
+      t.viable=!!origin && count(t.exits,origin).options>=MIN;
+    }
+    return t.viable;
   }
   // Keep the ordinary exit checks. Among eligible doors favour
   // productive landings, then new opportunities, then older crossings.
@@ -103,7 +115,8 @@ export function transferBook(c,outdoorLanding) {
     const q=count(exits,origin);
     if (q.options<MIN) return;
     const rows=m.transfers ??= {};
-    rows[t.key]={cell:t.cell,entered:t.entered,at:c.now,exits};
+    rows[t.key]={cell:t.cell,entered:t.entered,at:c.now,exits,
+      ...(t.signature!=null && {signature:t.signature})};
     const keys=Object.keys(rows);
     if (keys.length>12) delete rows[keys.reduce((a,b)=>rows[a].at<=rows[b].at?a:b)];
     c.emit("transfer-learned",{...q,inside:result.inside});
@@ -120,6 +133,7 @@ export function transferBook(c,outdoorLanding) {
     if (!origin || r.at!==b.entered || r.cell!==b.cell || v?.at!==b.at || v.reason!=="returned" ||
         key!==id(r.wcid,tile(r.from)) || m.portalFacts?.[key]?.wcid!==r.wcid ||
         !fresh(m.portalFacts[key].at,c.now) ||
+        b.signature!=null && b.signature!==m.portalFacts[key].advertised ||
         v.risk || !(v.lowHp>=90 && v.inside>0) || m.danger[tile(origin)]>c.now ||
         m.danger[r.cell]>c.now || m.danger[tile(r.from)]>c.now || !c.portalBook.allows(key) ||
         p && !(distance(p,r.from)<3)) return;
@@ -131,5 +145,32 @@ export function transferBook(c,outdoorLanding) {
     if (!(cost<allowance)) return;
     return {...q,net:Math.round(allowance-cost)};
   }
-  return {survey,ready,rank,finish,value};
+  // A second entrance can be interesting before it has a destination.
+  // Require a matching type AND the same inspected destination marker
+  // that was present at a real crossing. Any disagreement between
+  // observed landings defeats the comparison. No route is copied.
+  function resemblance(key,p,walk=0) {
+    if (!m.transfers || !p?.objCellId || m.portals[key] || !(walk>=0) || m.places[key]?.failures ||
+        m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now || m.danger[tile(p)]>c.now) return;
+    const a=m.portalFacts?.[key];
+    if (a?.advertised==null || p.wcid!=null && p.wcid!==a.wcid ||
+        key!==id(a.wcid,tile(p)) || !fresh(a.at,c.now) ||
+        !c.portalBook.allows(key)) return;
+    let best;
+    for (const other in m.transfers) {
+      const b=m.transfers[other], first=m.portals[other];
+      if (b.signature!==a.advertised || first?.wcid!==a.wcid ||
+          !first.from || !(distance(first.from,p)>=3)) continue;
+      const offer=value(other,first.from);
+      if (!offer || 2*walk>=offer.net) continue;
+      for (const k in m.portals) {
+        const r=m.portals[k];
+        if (r.wcid===a.wcid && r.cell!==b.cell) return;
+      }
+      const net=Math.round(offer.net/2)-walk;
+      if (!best || best.net<net) best={options:offer.options,net};
+    }
+    return best;
+  }
+  return {survey,ready,rank,finish,value,resemblance};
 }

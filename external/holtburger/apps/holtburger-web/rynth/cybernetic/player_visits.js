@@ -304,6 +304,9 @@ export function portalVisits(c) {
     trip={key:g.key,cell,start,entered:c.now,level:m.level,paid:0,xp:0,
       low:1,risk:false,baseline:prior,last:c.now,comparison,
       penalty:m.vitae===c.lastPenalty ? m.vitae : undefined};
+    const a=m.portalFacts?.[g.key];
+    if (a?.wcid===g.wcid && a.advertised!=null && a.at<=c.now && c.now-a.at<=40000)
+      trip.signature=a.advertised;
     c.emit("interior-start",{travel:c.now-start,baseline:prior,
       ...(search?.key===g.key && start===search.start && search.paid &&
         {approachXp:search.earned,approachPaid:search.paid})});
@@ -605,6 +608,11 @@ export function portalVisits(c) {
     const [x,y]=worldXY(view.objCellId,view.x,view.y);
     if (route) return {key,x,y,d,repeat:true,transfer:route,walk};
     if (allowance) return {key,x,y,d,repeat:false,allowance,walk};
+    if (!rec && m.transfers) {
+      const cost=d>72 ? Math.round(d*walkingCost(track,c.now)) : 0;
+      const similar=transfers.resemblance(key,p,cost);
+      if (similar) return {key,x,y,d,repeat:false,similar};
+    }
     const quote=rec && expeditions.quote(key,walk);
     return {key,x,y,d,repeat:!!rec,...(quote && {value:Math.round(returnValue(quote)),walk,
       ...(quote.searchMs && {searchMs:quote.searchMs,searchCredit:quote.searchCredit})})};
@@ -652,7 +660,8 @@ export function portalVisits(c) {
     const db=m.discovery;
     if (lead) {
       const r=bearing(lead.key,pose,track,eligible);
-      if (!r || !!r.transfer!==!!lead.transfer) return endSearch("unavailable");
+      if (!r || !!r.transfer!==!!lead.transfer || lead.similar && !r.similar)
+        return endSearch("unavailable");
       approachDistance(r.d);
       if (staleLead()) return endSearch("stalled");
       if (lead.repeat && lead.paid && !lead.repriced && r.value>0) {
@@ -681,7 +690,10 @@ export function portalVisits(c) {
       // Keep the preference for shorter walks between untried leads.
       // Time saved in exploration is separate from XP. Prefer a paid
       // return, then a proven interchange, then an untried entrance.
-      const rank=r.transfer ? -1/(1+r.transfer.net) : r.repeat ? r.value || 0 : -r.d;
+      // A similar untried entrance can compete with one up to twice
+      // as near. It always remains below measured connections.
+      const interest=r.similar ? Math.min(1,r.similar.net/120000) : 0;
+      const rank=r.transfer ? -1/(1+r.transfer.net) : r.repeat ? r.value || 0 : -r.d/(1+interest);
       if (rank>score) {best=r;score=rank;}
     }
     if (!best) return;
@@ -692,12 +704,14 @@ export function portalVisits(c) {
       ...(best.allowance && {fieldSurvey:true,penalty:c.lastPenalty}),
       outside:outdoorRate(),
       ...(best.transfer && {transfer:true}),
+      ...(best.similar && {similar:true}),
       ...(best.repeat && {cell:rec.cell,visit:rec.visit?.at,walk:best.walk,earned:0,paid:0,
         reference:baseline()})};
     const distant=!best.repeat && best.d>144;
     if (best.allowance) m.cooldown.fieldSurvey=c.now+REVIEW_MS;
     if (distant) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,
+      ...(best.similar && {similar:best.similar}),
       ...(best.searchMs && {searchMs:best.searchMs,searchCredit:best.searchCredit}),
       ...(c.lastPenalty>5 && {residual:c.lastPenalty}),
       ...(best.allowance && {fieldSurvey:true,approach:best.walk,budget}),
@@ -792,7 +806,8 @@ export function portalVisits(c) {
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
-    transfer,surveyAllowance,inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
+    transfer,surveyAllowance,resemblance:transfers.resemblance,
+    inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
     exitPreference:p=>transfers.rank(trip,p),
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }

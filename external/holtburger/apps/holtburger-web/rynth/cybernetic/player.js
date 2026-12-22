@@ -2573,6 +2573,13 @@ export function drivePlayer(c) {
             d>4 && visits.browsed() && !social.seeking())) return;
       if (!field && g.accessLead) g={...g,accessLead:false};
       if (returning && g.untried) return;
+      if (g.untried && g.kind==="portal" && !g.fieldSurvey) {
+        const similar=visits.resemblance(g.key,g);
+        if (similar) {
+          g={...g,similar};
+          priority+=Math.min(7,Math.ceil(similar.net/20000));
+        }
+      }
       if (field && !g.returnPortal && !g.recheck && !g.untried && !g.repeatVisit && (!committed(g) ||
           g.kind==="portal" || g.kind==="shop" && !g.resupply)) return;
       if (blocked(g.key) || !Number.isFinite(d) || (!escape && m.danger[tile(g)]>c.now)) return;

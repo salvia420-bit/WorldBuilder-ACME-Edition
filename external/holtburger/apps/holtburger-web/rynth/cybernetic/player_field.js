@@ -229,18 +229,84 @@ export function closesOn(dx,dy,rx,ry,clearance) {
   return t>0 && Math.hypot(rx-t*dx,ry-t*dy)<clearance;
 }
 
+// A successful way in is evidence about which side of a pocket
+// connects to other ground. Adjacent 24 m observations suggest a
+// bearing only. They cannot certify an edge, a height or a shortcut.
+// Search at most 256 occupied tiles, once per series of failed turns.
+function earlierGround(m,now,since,x,y,avoid,session) {
+  const map=m.discovery.blocks, visits=m.visits;
+  // Waiting inside the pocket should not erase the approach. Bound
+  // the older observations relative to the last actual progress.
+  const start=Math.max(0,since-REVIEW_MS,now-6*3600000,m.recentDeaths?.at(-1) ?? 0);
+  if (!visits || start>=since) return;
+  const i=Math.floor(x/24), j=Math.floor(y/24);
+  const root={i,j,x,y,depth:0};
+  const queue=[root], seen=new Set([i*2048+j]);
+  for (let k=0;k<queue.length;k++) {
+    const p=queue[k];
+    if (p.depth>=18) break;
+    for (let u=p.i-1;u<=p.i+1;u++) for (let v=p.j-1;v<=p.j+1;v++) {
+      if (u<0 || v<0 || u>=8*side || v>=8*side || seen.has(u*2048+v)) continue;
+      const key=u+","+v, at=visits[key];
+      if (!(at>start && at<=now+1) || m.danger[key]>now) continue;
+      const b=(u>>3)*256+(v>>3), tx=24*u+12, ty=24*v+12;
+      if (!knownBlock(map,b) || avoid.some(([a,b])=>Math.hypot(a-tx,b-ty)<48) ||
+          crossesSea(session,p.x,p.y,tx,ty)) continue;
+      const row=m.strategy?.blocks?.[b];
+      if (row && row.level===m.level && row.at>start && row.at<=now &&
+          (row.deaths || row.retreats>=2 && row.retreats>row.paid)) continue;
+      const next={i:u,j:v,x:tx,y:ty,depth:p.depth+1,prev:p};
+      if (at<=since+1 && b!==(i>>3)*256+(j>>3) && Math.hypot(tx-x,ty-y)>=192) {
+        const path=[];
+        for (let n=next;n!==root;n=n.prev) path.push([n.x,n.y]);
+        return {path:path.reverse(),start:now,at:now,best:Infinity};
+      }
+      if (queue.length>=256) return;
+      queue.push(next);
+      seen.add(u*2048+v);
+    }
+  }
+}
+
+// Look only a few tiles ahead and release the bearing on a stall,
+// a gap, a warning or fresh progress. Normal scouting owns each leg.
+function earlierBearing(route,now,since,x,y,avoid) {
+  if (route.start<since || route.at>now || now-route.at>=30000 || now-route.start>=120000) return;
+  const path=route.path;
+  let distance=Infinity,index=-1;
+  for (let i=0;i<Math.min(path.length,4);i++) {
+    const d=Math.hypot(path[i][0]-x,path[i][1]-y);
+    if (d<distance) {distance=d;index=i;}
+  }
+  if (distance>72) return;
+  const reached=index+(distance<=24?1:0);
+  if (reached>0) {
+    path.splice(0,reached);
+    route.best=Infinity;
+    route.at=now;
+  }
+  if (!path.length) return;
+  const d=Math.hypot(path[0][0]-x,path[0][1]-y);
+  if (d<route.best-8) {route.best=d;route.at=now;}
+  const [a,b]=path[Math.min(2,path.length-1)];
+  if (avoid.some(([u,v])=>closesOn(a-x,b-y,u-x,v-y,48))) return;
+  return {x:a,y:b,left:path.length};
+}
+
 // A short turn can take the obstruction just outside the survey radius.
 // Keep only the positions that actually interrupted a wide scouting step.
 // They can rank another step, never supply an actor or mark a whole area.
 export function interruptedApproaches() {
   const recent=new Map();
   const turns=[], stalls=[];
-  let heading;
+  let heading, route, retry=0;
   function clearAll() {
     recent.clear();
     turns.length=0;
     stalls.length=0;
     heading=undefined;
+    route=undefined;
+    retry=0;
   }
   function mark(now,pose,step,hard,notice) {
     if (isEnvCellId(pose.objCellId) || isEnvCellId(step.objCellId)) return;
@@ -318,7 +384,7 @@ export function interruptedApproaches() {
         Math.hypot(heading.x-x,heading.y-y)>160)) heading=undefined;
     const blocked=turns.filter(p=>p.at>=since && now>=p.at && now-p.at<120000 &&
       Math.hypot(x-p.x,y-p.y)<=160);
-    if (!heading && blocked.length<2) return;
+    if (!heading && !route && blocked.length<2) return;
     let walked=0,net=0,at=now,u=x,v=y;
     for (let i=track.length-1;i>=0;i--) {
       const p=track[i], [a,b]=p.xy;
@@ -329,9 +395,11 @@ export function interruptedApproaches() {
       u=a; v=b; at=p.at;
     }
     const circling=walked>=280 && now-at>=60000 && net<=.35*walked && net<=144;
-    if (!heading && !circling) return;
     const avoid=outdoorWarnings(m,now);
-    let best,score=-Infinity,aim;
+    const guide=route && earlierBearing(route,now,since,x,y,avoid);
+    if (!guide) route=undefined;
+    if (!guide && !heading && (blocked.length<2 || !circling)) return;
+    let best,score=-Infinity,aim,back,preference=-Infinity;
     for (const q of ranked) {
       if (q.kind!=="scout" || q.guid || q.objective || q.contact || q.interaction || q.refuge ||
           q.outing || q.departure || q.plan || q.relief || q.streetStep || q.returnPortal ||
@@ -349,12 +417,25 @@ export function interruptedApproaches() {
           repeat+=unit((dx*p.dx+dy*p.dy-.5)*2);
       }
       const novel=!knownBlock(map,landblockOf(q.objCellId));
+      const overlap=trailOverlap(track,now,[x,y],[a,b]);
       const follow=heading ? (dx*heading.dx+dy*heading.dy)*44 : 0;
-      const value=(novel?150:0)+follow-2*trailOverlap(track,now,[x,y],[a,b])-
-        Math.min(120,repeat*75)+Math.max(-12,Math.min(12,(q.score || 0)*.25));
+      const prior=Math.max(-12,Math.min(12,(q.score || 0)*.25))-Math.min(120,repeat*75);
+      const value=(novel?150:0)+follow-2*overlap+prior;
       if (value>score) {best=q;score=value;aim={dx,dy};}
+      if (guide && !novel && repeat<.5) {
+        const gain=Math.hypot(guide.x-x,guide.y-y)-Math.hypot(guide.x-a,guide.y-b);
+        const price=gain-.15*overlap+prior;
+        if (gain>=.3*d && price>preference) {preference=price;back=q;}
+      }
     }
-    if (!best) return;
+    // A remembered lane may have closed. If nothing advances on it,
+    // release it immediately and take the ordinary detour this turn.
+    if (!best) {route=undefined;return;}
+    if (guide && (!back || !knownBlock(map,landblockOf(best.objCellId)))) {
+      route=undefined;
+      back=undefined;
+    }
+    if (back) best=back;
     heading ??= {x,y,...aim,start:now};
     // A slow but successful detour needs room. Require independent
     // bouts of aimless walking and new stops before considering recall.
@@ -367,9 +448,15 @@ export function interruptedApproaches() {
       if (stalls.length>8) stalls.shift();
     }
     const nearby=stalls.filter(p=>Math.hypot(x-p.x,y-p.y)<=240);
-    const exhausted=now-since>=300000 && nearby.length>=4 && now-nearby.at(-1).at<=30000 &&
+    if (!route && circling && nearby.length>=2 && now>=retry && now-since>=180000 &&
+        knownBlock(map,landblockOf(best.objCellId))) {
+      route=earlierGround(m,now,since,x,y,avoid,session);
+      retry=now+180000;
+    }
+    const exhausted=!route && now-since>=300000 && nearby.length>=4 && now-nearby.at(-1).at<=30000 &&
       !first.frontier?.continuing && knownBlock(map,landblockOf(best.objCellId));
     return {...best,detourHeading:{walked:Math.round(walked),net:Math.round(net),
+      ...(back && {backtrack:guide.left}),
       ...(exhausted && {stalls:nearby.length,span:now-nearby[0].at}),
       interrupted:blocked.length,changed:first!==best}};
   }
