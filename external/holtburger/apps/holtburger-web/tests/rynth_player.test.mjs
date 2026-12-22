@@ -7813,8 +7813,8 @@ test("two stationary escape turns can prompt one ordinary jump without extending
 import { drySearch } from "../rynth/cybernetic/player_field.js";
 import { worldToOutdoorCell } from "../rynth/nav_frame.js";
 
-function leanWalk(mode) {
-  const rows={},f=paidField(0,12,rows),{now,memory:m,pose,c,step,tick}=f;
+function leanWalk(mode,start) {
+  const rows={},f=paidField(0,12,rows,2,start),{now,memory:m,pose,c,step,tick}=f;
   const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
   const spot=(east,north)=>{
     const p=worldToOutdoorCell(x+east,y+north,1);
@@ -13096,4 +13096,145 @@ test("the current kit appraisal controls repeated withdrawal caution immediately
   fresh.tick(now+1500);
   assert.equal(fresh.c.fieldContext().costly,undefined);
   assert.equal(fresh.combat.allowTarget(4,17),true);
+});
+
+test("a verified penalty and empty treatment reserve can admit a nearby cheap recovery fight",()=>{
+  for (const mode of ["ready","edge","small","first pack","missing","stock","booster","hurt","tired","new company",
+      "too far","lost","cost","level change","other style","unmeasured","expired","outdoor danger"]) {
+    const {c,step,h,combat,now,memory:m,rows,inventory,profile}=kitSource();
+    h.TryGetVitae=()=>mode==="edge"?.85:mode==="small"?.86:mode==="missing"?null:.82;
+    if (mode==="first pack") m.kitTypes.length=0;
+    if (mode==="stock") c.pack=()=>({free:13,kitUses:1});
+    if (mode==="booster") {
+      inventory[0].itemType=32;
+      h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{BoosterEnum:2,BoostValue:3}}});
+    }
+    if (mode==="hurt") c.stats.vitals[1].current=89;
+    if (mode==="tired") c.stats.vitals[3].current=71;
+    if (mode==="new company") rows[2]={...rows[1],distance:34};
+    if (mode==="too far") rows[1].distance=25;
+    if (mode==="lost") profile.v[0]++;
+    if (mode==="cost") profile.v[9]++;
+    if (mode==="level change") profile.level--;
+    if (mode==="other style") h.GetCurrentCombatMode=()=>8;
+    if (mode==="unmeasured") profile.enemy=0;
+    if (mode==="expired") profile.at=now-21600000;
+    if (mode==="outdoor danger") m.cooldown["risk:318"]=now+25000;
+    // Test the fight on its recovery value, independently of any supply lead.
+    m.discovery.sources={};
+    step(now);
+    const allowed=["ready","edge"].includes(mode);
+    assert.equal(combat.allowTarget(1,rows[1].distance),allowed,mode);
+    assert.equal(c.goal?.kind==="hunt",allowed,mode);
+    assert.equal(c.goal?.forSupplies,undefined,mode);
+    if (allowed) {
+      h.TryGetVitae=()=>undefined;
+      c.now=now+5000;
+      c.observe();
+      assert.equal(combat.allowTarget(1,18),false);
+      assert.equal(c.lastPenalty>0,true);
+    }
+  }
+});
+
+test("a recovery bearing needs separate paid tiles, enough kills, a clear trail and an observed penalty",()=>{
+  for (const mode of ["ok","old","too far","same","weak evidence","unmeasured","above","blocked","death",
+      "missing","too small","disconnected","early","penalty changed","near","stalled","timeout","reward"]) {
+    const {c,track,end,spot,events,memory:m}=leanWalk("fixture",24000000);
+    c.now=end-200000;
+    const dry=drySearch(c,track,p=>p.level),last=spot(0,0);
+    m.sites={};
+    const dx=mode==="too far"?3300:2400;
+    for (let i=0;i<2;i++) {
+      const p=spot(dx,mode==="same"?0:32*i);
+      m.sites[tile(p)]={...p,xp:1000*(i+1),kills:mode==="weak evidence"?1:i+1,
+        at:mode==="old"?end-21600000:end-7200000,level:mode==="unmeasured"?0:mode==="above"?20:12};
+      if (mode==="blocked" && i===0) m.danger[tile(p)]=end+3000;
+    }
+    if (mode==="death") {m.deathSite=spot(dx+100,8);m.recentDeaths=[end-4000000];}
+    if (mode==="disconnected") track[14].xy[0]+=100;
+    m.vitae=c.lastPenalty=mode==="too small"?14:18;
+    if (mode==="missing") delete m.vitae;
+    c.now=mode==="early"?end-25000:end;
+    const choice=dry.direction(last,true,true);
+    const allow=["ok","penalty changed","near","stalled","timeout","reward"].includes(mode);
+    assert.equal(!!choice,allow,mode);
+    if (!allow) continue;
+    assert.ok(events.some(e=>e.type==="dry-turn" && e.relief && e.sites===2));
+    if (mode==="ok") {
+      c.now+=160000;
+      dry.observe(spot(900,0),false);
+      assert.equal(dry.direction(spot(900,0),true,true),choice);
+      continue;
+    }
+    if (mode==="penalty changed") {
+      m.vitae=c.lastPenalty=14;
+      assert.equal(dry.direction(last,true,true),undefined);
+    } else if (mode==="reward") dry.end("reward");
+    else {
+      c.now+=mode==="stalled"?31000:mode==="timeout"?480001:500;
+      dry.observe(mode==="near"?spot(dx,12):mode==="timeout"?spot(950,0):last,false);
+    }
+    assert.equal(events.find(e=>e.type==="dry-end")?.reason,mode==="penalty changed"?"interrupted":mode,mode);
+  }
+});
+
+test("a depleted recovery bearing affects short local scouting only",()=>{
+  for (const mode of ["clear","mild","stock","serious","threat","recent death site","unreadable","injured","shop"]) {
+    const f=leanWalk("fixture",24000000), {events,c,step,h,spot,end,memory:m,pose}=f;
+    m.kitTypes.push(910);
+    h.TryGetVitae=()=>mode==="mild"?.86:mode==="serious"?.8:mode==="unreadable"?null:.82;
+    c.pack=()=>({free:11,kitUses:["stock","serious"].includes(mode)?7:0});
+    if (mode==="threat") f.combat.attacker=1;
+    if (mode==="injured") c.stats.vitals[1].current=88;
+    if (mode==="recent death site") {m.deathSite=spot(-2100,0);m.recentDeaths=[end-120000];}
+    if (mode==="shop") m.pending={kind:"shop",guid:3,key:"pending",sent:end-100};
+    m.sites={};
+    for (let j=0;j<3;j++) {
+      const p=spot(-2100,j*32);
+      m.sites[tile(p)]={...p,kills:2,xp:1600,level:9,at:end-7200000};
+    }
+    step(end);
+    const selected=!!events.find(e=>e.type==="dry-turn" && e.relief);
+    assert.equal(selected,mode==="clear" || mode==="serious",mode);
+    if (selected) {
+      assert.equal(c.goal?.kind,"scout",mode);
+      assert.equal(c.goal?.relief,true,mode);
+      assert.equal(c.goal?.frontier,undefined,mode);
+      assert.ok(c.goal.distance<=55 && c.goal.x<pose.x,mode);
+      assert.equal(c.goal.guid,undefined);
+    }
+  }
+});
+
+test("wide clearance survives a fresh scout during recovery without reversing a safe departure",()=>{
+  for (const mode of ["over budget","unknown","empty","supplied","eligible","away","waived","closer"]) {
+    const rows={},f=scene(rows),{memory:m,c,h,step,events}=f;
+    Object.assign(h.snap.pose,{x:88,y:88});
+    h.TryGetVitae=()=>mode==="empty" || mode==="supplied"?1:.85;
+    if (mode==="empty" || mode==="supplied") m.kitTypes.push(413);
+    if (mode==="supplied") c.pack=()=>({free:14,kitUses:8});
+    step(1000);
+    const g=c.goal,a=g.bearing;
+    assert.equal(g.kind,"scout");
+    assert.equal(g.frontier,undefined);
+    if (mode==="waived" || mode==="closer") g.narrow=true;
+    const ahead=mode==="away"?-15:20,side=mode==="closer"?7:25;
+    rows[3]={flags:20,wcid:83,name:"3",distance:32};
+    if (!["unknown","empty","supplied"].includes(mode)) rows[3].level=mode==="eligible"?18:24;
+    const p=h.snap.pose;
+    const x=p.x+ahead*Math.cos(a)-side*Math.sin(a),y=p.y+ahead*Math.sin(a)+side*Math.cos(a);
+    h.TryGetObjectPosition=()=>({...p,x,y});
+    step(1600);
+    const stop=["over budget","unknown","empty","closer"].includes(mode);
+    assert.equal(events.some(e=>e.type==="outcome" && e.reason==="hazard"),stop,mode);
+    if (stop) {
+      step(3000);
+      if (c.goal) {
+        assert.equal(c.goal.kind,"scout",mode);
+        const a=c.goal.bearing;
+        assert.ok((x-p.x)*Math.cos(a)+(y-p.y)*Math.sin(a)<=0,mode);
+      }
+    }
+  }
 });

@@ -370,6 +370,8 @@ export function drivePlayer(c) {
   const idKey=p=>p.wcid ? "creature:"+p.wcid : p.guid;
   const levelOf=p=>p.level ?? p.estimate;
   const depleted=()=>m.kitTypes.length>0 && !carriedHealth && c.pack().kitUses===0;
+  const needsSpace=()=>c.lastPenalty>0 || depleted();
+  const needsRelief=()=>m.vitae>=15 && m.vitae===c.lastPenalty && (m.vitae>=20 || depleted());
   // Refusing a fight is of little use if the next free walk runs into
   // the same creature. Keep an escape route open during recovery.
   const exposedWhileWeak=p=>!isEnvCellId(p.objCellId) &&
@@ -655,7 +657,7 @@ export function drivePlayer(c) {
     // Use the current pack, even when the last charge just disappeared.
     // Neither price applies to an active lock or close defence.
     if (outdoorFoes.length && freePull() && !rest) {
-      const vulnerable=c.lastPenalty || depleted();
+      const vulnerable=needsSpace();
       for (const p of outdoorFoes) {
         if (p.avoid || p.guid===c.goal?.guid) continue;
         const mode=training.costly(p) || vulnerable && study.retreatCost(p);
@@ -931,6 +933,14 @@ export function drivePlayer(c) {
     }
     const reason=model.routineChase(p,level) ? "routine" :
       freePull() && c.goal?.guid!==p.guid && model.lowDetour(p) ? "detour" : undefined;
+    // Before the general recovery threshold, consider only a nearby
+    // opponent with repeated clean payments in the current style.
+    if (reason==="routine" && needsRelief() && p.distance<=24 && freePull() &&
+        hp()>=.9 && stam()>=.75 && !rest && !m.pending && !shop && !p.avoid && !p.costly &&
+        !isEnvCellId(h.snap.pose.objCellId) && !isEnvCellId(p.objCellId) &&
+        !(m.danger[tile(h.snap.pose)]>c.now) && !company(p) && !returns.length &&
+        !interested() && !social.seeking() && !social.lootTask() &&
+        !m.discovery.outing && study.cheapWins(p.wcid,level,c.now-6*3600000)) return;
     if (reason && !social.seeking(p.wcid) && !social.wantsHunt(p.guid)) return reason;
   }
   // A resident creature can be visible through a wall. Only an actual
@@ -1905,6 +1915,7 @@ export function drivePlayer(c) {
     // An already provisioned search may go around a distant group of
     // assessed weak opponents. A clear next leg is still mandatory.
     const nearby=hazards.filter(p=>p.distance<48);
+    const vulnerable=!indoor && hard.length && freePull() && needsSpace();
     const skirting=!escape && !indoor && outward() && nearby.length>0 && !combat.underAttack() &&
       !combat.locked && hp()>=.92 && stam()>=.75 && c.pack().kitUses>=6 &&
       nearby.every(p=>!p.avoid && p.distance>=24 && levelOf(p)>0 && levelOf(p)<.7*m.level);
@@ -1933,6 +1944,12 @@ export function drivePlayer(c) {
         priority-=80+(escape?24*(risk-1):0);
         if (groups.length && exposed(pose,g,groups)) g.crowded=true;
         if (!escape && hard.length && exposed(pose,g,hard)) g.hazard=true;
+      }
+      // Replacing an interrupted frontier leg with an ordinary scout
+      // should not immediately cut the clearance back to fourteen metres.
+      if (vulnerable && !g.hazard && isFreeWalk(g) && crossings(pose,g,hard,48)) {
+        if (!risk) priority-=72;
+        g.narrow=true;
       }
       // Walking past a group just outside the pull veto can still
       // invite the whole group to follow. Prefer a wider clear leg.
@@ -2188,8 +2205,11 @@ export function drivePlayer(c) {
         emptyTrail(track,c.now,Math.max(quietSince,m.metrics.lastXpMs));
       const searched=empty || canSearch && !returns.length && !live.some(p=>p.kind==="creature" &&
         (p.distance<=24 || p.distance<=48 && !(levelOf(p)>0 && levelOf(p)<.7*m.level))) && dry.rechecked();
-      const toward=dry.direction(pose,searching && (!ground || outgrown) && !returns.length &&
-        !options.some(g=>g.objective || g.kind!=="revisit"));
+      const relief=local && !itinerary && needsRelief() && hp()>=.9 && stam()>=.8 &&
+        !shop && !busyLoot() && !social.seeking() && !social.lootTask() && !interested() &&
+        !(m.danger[tile(pose)]>c.now) && !live.some(p=>p.kind==="creature" && p.distance<24);
+      const toward=dry.direction(pose,(searching || relief) && (!ground || outgrown) && !returns.length &&
+        !options.some(g=>g.objective || g.kind!=="revisit"),relief);
       const recheckedGround=searched && searched(ground);
       const cleared=outgrown || recheckedGround;
       // Reaching another familiar spawn should not reverse a safe free
@@ -2222,7 +2242,8 @@ export function drivePlayer(c) {
         // over the exact same point. A dry search loses this bias.
         let search=ground && !cleared ? Math.max(-36,Math.min(36,outside(pose)-outside(p)))*
           Math.min(1,(ground.until-c.now)/60000)*(1-(pressure?.drive || 0)) : 0;
-        if (toward && !exposed(pose,p,hazards)) {
+        const returningForXP=relief && toward && !crossings(pose,p,hazards,48) && !crossesOpening(pose,p,openings);
+        if (toward && (relief?returningForXP:!exposed(pose,p,hazards))) {
           search=.8*(distance(pose,toward)-distance(p,toward));
           bias=0;
         } else if (trip && !exposed(pose,p,hazards)) {
@@ -2253,6 +2274,7 @@ export function drivePlayer(c) {
         const forward=escape?Math.min(25,distance(escape.from,p)-distance(escape.from,pose)):0;
         const repeat=Math.max(recent?priorities.repeatPenalty:0,.7*overlap);
         add({...point(p,"scout"),bearing:a,...(trip && {outing:trip.back?"back":"out"}),
+          ...(returningForXP && {relief:true}),
           ...(Number.isFinite(heading) && {freshHeading:true,...(recoveryHeading && {recoveryHeading:true})})},
           escape?closest+forward:priorities.frontier+random(m)*5+
           (trip?.back?0:bias)+search+shelter/3-repeat*(trip?.back ? .25 : 1));
@@ -2292,7 +2314,7 @@ export function drivePlayer(c) {
     const recovering=hp()<.9 && hp()>=.8 && optional && g?.kind==="scout" &&
       !c.lastPenalty && c.now-stableSince>=30000 && c.now-m.metrics.lastXpMs>=45000 &&
       stam()>=.75 && c.pack().kitUses>=6 && !live.some(p=>p.kind==="creature" && p.distance<24);
-    if (optional && (g?.kind==="scout" || g?.kind==="revisit" && model.weakSite(m.sites[tile(g)])) &&
+    if (optional && !g?.relief && (g?.kind==="scout" || g?.kind==="revisit" && model.weakSite(m.sites[tile(g)])) &&
         !combat.locked && !combat.underAttack() && !shop && !rest && !m.pending &&
         !m.discovery.outing && !social.interested(committed) && !social.lootTask() && !busyLoot() &&
         (hp()>=.9 || recovering) && stam()>=.65 && c.lastPenalty<20 && m.lossAt==null &&
@@ -2517,7 +2539,8 @@ export function drivePlayer(c) {
         (g.kind==="scout" || g.kind==="revisit" || g.kind==="hunt" && !combat.underAttack())) {
       const leg=router.route?.[router.leg];
       const step=leg?.lb ? {...leg,objCellId:leg.lb} : g;
-      const clearance=(g.frontier?.block!=null || g.frontier?.continuing) && isFreeWalk(g) ? 48 : 14;
+      const clearance=(g.frontier?.block!=null || g.frontier?.continuing ||
+        !g.narrow && needsSpace()) && isFreeWalk(g) ? 48 : 14;
       if (crossings(pose,step,hard,clearance,g.challenge && g.guid)) return c.finish("unsafe","hazard");
     }
     if (g.lookForPortal) {

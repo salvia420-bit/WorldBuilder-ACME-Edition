@@ -29,36 +29,39 @@ export function peerGroup(nearby,level) {
 // A long search can earn unrelated XP without finding another fight.
 // Look for several distinct, measured rewards in the same neighbourhood.
 // Rank a direction only. No site becomes a waypoint or a target.
-function paidArea(m,pose,now,siteLevel,passed,since) {
+function paidArea(m,pose,now,siteLevel,passed,since,relief) {
   const sites=[];
+  const horizon=relief?6*3600000:3600000;
   const death=m.deathSite && !isEnvCellId(m.deathSite.objCellId) &&
-    !(now-m.recentDeaths?.at(-1)>=3600000) && m.deathSite;
+    !(now-m.recentDeaths?.at(-1)>=horizon) && m.deathSite;
   for (const [key,p] of Object.entries(m.sites)) {
     const age=now-p.at,level=siteLevel(p),cell=p.objCellId&65535;
     // A visit on an earlier productive loop does not show that the
     // neighbourhood has already been searched on this empty walk.
-    if (!(cell>=1 && cell<=64 && p.kills>0 && p.xp>0 && age>=0 && age<3600000 &&
-        level>0 && level<=1.2*m.level) || weakReward(m,now,level,p.xp/p.kills) ||
+    if (!(cell>=1 && cell<=64 && p.kills>0 && p.xp>0 && age>=0 && age<horizon &&
+        level>0 && level<=1.2*m.level) || (relief ?
+        level>=.7*m.level || level>m.level*(1-m.vitae/100) : weakReward(m,now,level,p.xp/p.kills)) ||
         m.danger[key]>now || passed(p) ||
         m.visits[key]>Math.max(since+1,p.at+60000) || death && distance(death,p)<240) continue;
     const [x,y]=position(p);
     if (key!==outdoorTile(x,y)) continue;
-    const weight=Math.min(3,p.kills)/(1+age/1800000);
-    sites.push({p,x,y,weight,value:weight*p.xp/p.kills});
+    const kills=Math.min(3,p.kills),weight=kills/(1+age/(horizon/2));
+    sites.push({p,x,y,kills,weight,value:weight*p.xp/p.kills});
   }
   let best;
   for (const site of sites) {
     const d=distance(site.p,pose);
-    if (!(d>=200 && d<=1100)) continue;
-    let count=0,total=0,weight=0;
+    if (!(d>=200 && d<=(relief?16*192:1100))) continue;
+    let count=0,kills=0,total=0,weight=0;
     for (const q of sites) {
       const dx=site.x-q.x,dy=site.y-q.y;
       if (dx*dx+dy*dy>120*120 || Math.abs(site.p.z-q.p.z)>36) continue;
       count++;
+      kills+=q.kills;
       total+=q.value;
       weight+=q.weight;
     }
-    if (count<3) continue;
+    if (count<(relief?2:3) || kills<3) continue;
     const score=total/Math.sqrt(weight)/(1+d/600);
     if (score>0 && (!best || score>best.score)) best={site:site.p,d,count,score};
   }
@@ -83,7 +86,7 @@ export function drySearch(c,track,siteLevel) {
     if (d<=turn.best-12) {turn.best=d;turn.advanced=c.now;}
     if (d<=120) end("near");
     else if (c.now-turn.advanced>=30000) end("stalled");
-    else if (c.now-turn.start>=150000) end("timeout");
+    else if (c.now-turn.start>=(turn.relief?480000:150000)) end("timeout");
   }
   // A distant sighting can reset the empty-scene clock even when no
   // opponent is eligible. Require actual arrivals at three different
@@ -112,8 +115,9 @@ export function drySearch(c,track,siteLevel) {
       };
     }
   }
-  function direction(pose,free) {
-    if (!free || isEnvCellId(pose.objCellId)) return end("interrupted");
+  function direction(pose,free,relief=false) {
+    if (!free || isEnvCellId(pose.objCellId) || turn && turn.relief!==relief ||
+        relief && !(m.vitae>=15 && m.vitae===c.lastPenalty)) return end("interrupted");
     if (turn) return turn.site;
     if (m.cooldown.dryReturn>c.now || c.now<check || c.now-since<180000) return;
     // At most 128 paid sites and one comparison per minute of dry play.
@@ -123,11 +127,11 @@ export function drySearch(c,track,siteLevel) {
     if (!paid || c.now-paid<180000) return;
     const start=Math.max(paid,since);
     const passed=emptyTrail(track,c.now,start);
-    const area=passed && paidArea(m,pose,c.now,siteLevel,passed,start);
+    const area=passed && paidArea(m,pose,c.now,siteLevel,passed,start,relief);
     if (!area) return;
     m.cooldown.dryReturn=c.now+900000;
-    turn={...area,best:area.d,start:c.now,advanced:c.now};
-    emit("dry-turn",{unpaid:c.now-paid,sites:area.count,distance:Math.round(area.d)});
+    turn={...area,best:area.d,start:c.now,advanced:c.now,relief};
+    emit("dry-turn",{unpaid:c.now-paid,sites:area.count,distance:Math.round(area.d),...(relief && {relief:true})});
     return area.site;
   }
   return {end,observe,direction,rechecked};
