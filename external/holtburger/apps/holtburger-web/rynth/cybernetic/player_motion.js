@@ -1,12 +1,53 @@
-// The low-memory client has no renderer. Retain just the stance word
-// the regular HUD would show for a recent motion. Forget departures,
-// replacement spawns, stale stances and the entire cache on reconnect.
+import { isEnvCellId, worldX, worldY } from "../nav_frame.js";
+
+// The low-memory client has no renderer. Retain the recent stance the
+// HUD would show and a few seconds of moving projectiles. Forget
+// departures, replacement spawns and the entire cache on reconnect.
 const sessions=new WeakMap();
+const flights=new WeakMap();
+
+// Same launch observation as scene3d/entities.js. Copy only coordinates
+// and velocity before the session frees the update. No shooter, target,
+// spell lookup or inferred hit. A new vector invalidates the old path.
+function launch(session,id,u,now) {
+  const {vx,vy,vz}=u;
+  if (!(vx*vx+vy*vy>1e-4) || typeof session?.entityIsProjectile!=="function") return;
+  const {landblockId:lb,x,y,z}=u;
+  if (!lb || isEnvCellId(lb) || u.physicsTranslucency>=1 ||
+      ![now,x,y,z,vx,vy,vz].every(Number.isFinite)) return;
+  try {
+    if (!session.entityIsProjectile(id)) return;
+    const gravity=!!session.entityProjectileHasGravity?.(id);
+    let rows=flights.get(session);
+    if (!rows) flights.set(session,rows=new Map());
+    rows.set(id,{x:worldX(lb,x),y:worldY(lb,y),z,vx,vy,vz,gravity,now});
+    if (rows.size>8) rows.delete(rows.keys().next().value);
+  } catch { /* Optional visual hints must never break the frame pump. */ }
+}
+
+export function recentFlights(session,now=performance.now()) {
+  const rows=flights.get(session);
+  if (!rows?.size) return;
+  const shots=[];
+  for (const [id,p] of rows) {
+    const age=(now-p.now)/1000;
+    if (!(age>=0 && age<=2)) rows.delete(id);
+    else shots.push({...p,age});
+  }
+  if (shots.length) return shots;
+}
+export function forgetFlights(session) {flights.delete(session);}
+
 export function motion(session,update,now=performance.now()) {
   const kind=update.kind;
-  if (kind!==1 && kind!==2 && kind!==5) return;
+  if (kind!==1 && kind!==2 && kind!==4 && kind!==5) return;
   const guid=update.guid>>>0;
   if (!guid) return;
+  if (kind!==5) {
+    flights.get(session)?.delete(guid);
+    if (kind===1) launch(session,guid,update,now);
+    if (kind===4) return;
+  }
   let map=sessions.get(session);
   if (kind!==5) {map?.delete(guid); return;}
   if (!map) sessions.set(session,map=new Map());

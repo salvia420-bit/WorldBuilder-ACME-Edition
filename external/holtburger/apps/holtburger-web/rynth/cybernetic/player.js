@@ -5,7 +5,8 @@ import { treatments } from "./player_treatment.js";
 import { edgeKey, isDropEdge } from "../indoor_router.js";
 import { playerGraph } from "./player_stairs.js";
 import { portalSpaceActive } from "../portal_gate.js";
-import { approach, clearHop, crossesOpening, detour, escapeTurn, portalDisk } from "./outdoor.js";
+import { approach, clearHop, crossesOpening, detour, dodgeTurn, escapeTurn, hopFacing, portalDisk } from "./outdoor.js";
+import { recentFlights } from "./player_motion.js";
 import { distance, distanceToGoal, tile, route, sidestep } from "./planner.js";
 import { emptyTrail, trailOverlap, outdoorTile } from "./trail.js";
 import { playerPassage, requireDoorCrossings } from "./player_passage.js";
@@ -134,8 +135,9 @@ export function drivePlayer(c) {
   const avoidOpenings=g=>openings.length && (g.kind==="attune" || (g.kind==="hunt" ? freePull() : isFreeWalk(g))) ? openings : undefined;
   // The nearest member can be inside the crowd radius while the rest
   // are just beyond it. A short pursuit still closes on the whole group.
-  const throughGroup=p=>p.distance>=5 && !isEnvCellId(h.snap.pose.objCellId) &&
+  const throughGroup=(p,pull=true)=>p.distance>=5 && !isEnvCellId(h.snap.pose.objCellId) &&
     (groups.some(t=>t.guid===p.guid) || cutsGroup(h.snap.pose,p) ||
+      pull && hard.length>0 && freePull() && needsSpace() && crossings(h.snap.pose,p,hard,48,p.guid)>0 ||
       companyRisk.length>0 && !escape && !combat.locked && !combat.underAttack() &&
         crossings(h.snap.pose,p,companyRisk,24)>0);
   const clearSpot=p=>!(m.danger[tile(p)]>c.now) && !live.some(o=>
@@ -481,7 +483,8 @@ export function drivePlayer(c) {
       }
       // Prefer a clear approach, then a possible peer. Distance breaks
       // ties because the current survey is already ordered by distance.
-      const score=(throughGroup(p)?0:2)+(p.estimate>=.8*m.level?1:0);
+      // The recovery buffer governs movement. Asking from here needs no approach.
+      const score=(throughGroup(p,false)?0:2)+(p.estimate>=.8*m.level?1:0);
       if (score>rank) {prospect=p; rank=score;}
       if (score>=2 && pool.length<8 && !pool.some(q=>q.wcid===p.wcid)) pool.push(p);
     }
@@ -1693,9 +1696,13 @@ export function drivePlayer(c) {
         fight.fallAt<=c.now && c.now-fight.fallAt<5000)) return false;
     if (c.lastPenalty || noBar || fight.sustained) {
       const level=levelOf(locked);
+      // A visible drop after the first forecast can bridge a slightly
+      // longer interval between blows, only if the new estimate still
+      // fits the original deadline. The finish clock is never restarted.
+      const onPace=!noBar && left<fight.finishLeft && c.now+age*left/drop<=fight.finishBy;
       if (!(hp()>=.95 && level>0 && level<=m.level && level===levelOf(fight)) ||
           m.types[locked.wcid]?.variable || model.beyondRecovery(level) ||
-          c.lastPenalty && c.lastPenalty!==m.vitae || !study.sustainedExchange(locked,fight.start)) return false;
+          c.lastPenalty && c.lastPenalty!==m.vitae || !study.sustainedExchange(locked,fight.start,onPace)) return false;
       fight.sustained=true;
     } else if (!study.unhurtExchange(locked,fight.start,true)) return false;
     if (!fight.finishBy) {
@@ -1705,6 +1712,7 @@ export function drivePlayer(c) {
       if (!noBar && !(remaining<=60000-age)) return false;
       const extra=Math.min(60000-age,noBar?10000:Math.max(4000,Math.ceil(remaining*1.5)));
       fight.finishBy=c.now+extra;
+      if (!noBar) fight.finishLeft=left;
       emit("fight-progress",{ms:age,extra,...(noBar?{damageOnly:true}:
         {left:Math.round(100*left),expectedMs:Math.round(remaining)}),...(c.lastPenalty && {vitae:c.lastPenalty})});
     }
@@ -1902,7 +1910,14 @@ export function drivePlayer(c) {
       if (exchange?.ms>=35000 && locked.targetHp>=0 && locked.targetHp<=1)
         exchange.left=Math.round(locked.targetHp*100);
       fieldPlan.loss();
-      emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,
+      const cause=failed?"challenge":risk ?
+        (levelOf(locked)>Math.max(m.level+1,1.2*m.level)?"level":"exchange") :
+        exposedCare?"treatment":crowdedCare?"crowd":unprotected?"unprotected":
+        hp()<.52?"health":stam()<.2?"stamina":"stronger attacker";
+      const nearby=live.filter(nearbyFoe);
+      emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,cause,
+        nearby:nearby.length,unknown:nearby.filter(p=>!levelOf(p)).length,
+        higher:nearby.filter(p=>levelOf(p)>1.2*m.level).length,
         ...(exposedCare && {exposedCare:true}),
         ...(unprotected && {unprotected:true}),
         ...(crowdedCare && {crowdedCare:true}),
@@ -1989,9 +2004,10 @@ export function drivePlayer(c) {
         hopLanding={...coord(pose),at:c.now,sent:hop.at,foe:threat.guid,wcid:threat.wcid};
       study.escaped(sheltered || !pursued && !attacked && !threat && !trailing && escape.moved ? true :
         blockedWalk || followed || attacked && pursued ? false : undefined);
+      const summary=c.flightSummary();
       escape=undefined; rest=true;
       c.finish(blockedWalk?"blocked":"withdrawn");
-      emit("retreat-end",{...(blockedWalk?{blocked:true}:followed?{followed:true}:{}),
+      emit("retreat-end",{...summary,...(blockedWalk?{blocked:true}:followed?{followed:true}:{}),
         ...(hop && {afterHop:Math.round(moved*10)/10})});
     }
     if (!threat && !combat.underAttack() && !escape && !c.goal?.challenge && !fight?.challenge &&
@@ -2684,18 +2700,21 @@ export function drivePlayer(c) {
     const recovering=hp()<.9 && hp()>=.8 && optional && g?.kind==="scout" &&
       !c.lastPenalty && c.now-stableSince>=30000 && c.now-m.metrics.lastXpMs>=45000 &&
       stam()>=.75 && c.pack().kitUses>=6 && !live.some(p=>p.kind==="creature" && p.distance<24);
+    const restoring=optional && g?.kind==="scout" && visits.recoveringDirection() &&
+      c.lastPenalty<=5 && !openings.length && !live.some(p=>p.kind==="creature" && p.distance<48);
     if (optional && !g?.relief && (g?.kind==="scout" || g?.kind==="revisit" && model.weakSite(m.sites[tile(g)])) &&
         !combat.locked && !combat.underAttack() && !shop && !rest && !m.pending &&
         !m.discovery.outing && !social.interested(committed) && !social.lootTask() && !busyLoot() &&
-        (hp()>=.9 || recovering) && stam()>=.65 && c.lastPenalty<20 && m.lossAt==null &&
+        (hp()>=.9 || recovering) && (stam()>=.65 || restoring) && c.lastPenalty<20 && m.lossAt==null &&
         !m.recentDeaths?.some(t=>c.now-t<120000)) {
       // If already taking a free step, steady health can preserve an
       // existing distant bearing. Never initiate travel while recovering.
       const resume=hp()>=.9 && hp()<.95 && g.kind==="scout" && c.now-stableSince>=30000 &&
         !openings.length && !live.some(p=>p.kind==="creature" && p.distance<24);
       const supplied=stam()>=.8 && c.pack().kitUses>=6;
-      const entrance=(hp()>=.95 || resume) && supplied && !interested() &&
-        !(m.danger[tile(pose)]>c.now) && visits.direction(pose,track,model.eligibleOpening,resume);
+      const entrance=((hp()>=.95 || resume) && supplied || restoring && c.pack().kitUses>=6) &&
+        !interested() && !(m.danger[tile(pose)]>c.now) &&
+        visits.direction(pose,track,model.eligibleOpening,resume || restoring);
       const supplyLead=!entrance && hp()>=.95 && stam()>=.8 && suppliesLow() &&
         !interested() && !live.some(p=>p.kind==="creature" && p.distance<48) &&
         provision.direction(pose);
@@ -2708,9 +2727,10 @@ export function drivePlayer(c) {
       const limit=Math.min(54,g.distance)+.01;
       const provisioned=(!c.lastPenalty || intent?.overmatched && c.lastPenalty<15) &&
         hp()>=.95 && supplied;
-      g=frontierChoice(g,ranked,m,pose,c.now,p=>(!short || p.distance<=limit) &&
-        !crossings(pose,p,avoid,short?24:18) && !crossesOpening(pose,p,openings),
-        lead,provisioned?model.siteLevel:undefined,hard,{session:h.s,track,intent});
+      if (stam()>=.65 || entrance)
+        g=frontierChoice(g,ranked,m,pose,c.now,p=>(!short || p.distance<=limit) &&
+          !crossings(pose,p,avoid,short?24:18) && !crossesOpening(pose,p,openings),
+          lead,provisioned?model.siteLevel:undefined,hard,{session:h.s,track,intent});
       if (recovering && g.frontier) g.frontier.recovering=true;
     }
     // A lost sighting may change only a free walking choice. Use a
@@ -2847,6 +2867,58 @@ export function drivePlayer(c) {
     emit("escape-turn",{reason:turn.reason,queries:turn.queries,found:!!turn.step});
     if (turn.step) return [turn.step];
   }
+  c.flightSummary=()=>escape?.shots?{flight:{...escape.shots}}:{};
+
+  // A raw sidestep cancels MoveTo. Keep the router as the sole mover
+  // and limit a turn to two temporary legs, then the original course.
+  function avoidShot(g,pose,remaining) {
+    if (!escape || !remaining.length || !anchor || !isOutdoorCell(pose.objCellId) ||
+        !isOutdoorCell(anchor.objCellId) || g.detours || escape.stalled) return;
+    const [x,y]=xy(pose);
+    const arc=escape.arc;
+    if (arc) {
+      const lateral=Math.abs((y-arc.y)*arc.ux-(x-arc.x)*arc.uy);
+      if (Number.isFinite(lateral) && lateral<5)
+        escape.shots.maxSideCm=Math.max(escape.shots.maxSideCm,Math.round(lateral*100));
+      if (remaining[0].dodgeStep && c.now-anchor.at>=1500 && distance(anchor,pose)<.5) {
+        // A moving obstacle can invalidate a clear preview. Drop the
+        // temporary legs once and restore the ordinary stall handling.
+        escape.shots.stalled=true;
+        escape.arc=undefined;
+        const original=remaining.filter(p=>!p.dodgeStep);
+        if (!original.length) return;
+        anchor={...coord(pose),at:c.now};
+        followWalk(g,original);
+        return true;
+      }
+      if (remaining[0].dodgeStep) return;
+      escape.arc=undefined;
+    }
+    const dt=(c.now-anchor.at)/1000;
+    if (!(dt>=.2 && dt<=1 && escape.until-c.now>1800) || m.pending || combat.locked ||
+        h.snap.castBusy || h.GetBusyState() || escape.shots?.stalled ||
+        escape.shots?.turns>=3 || remaining[0].escapeStep || remaining[0].dodgeStep) return;
+    const shots=recentFlights(h.s);
+    if (!shots || shots.at(-1).now===escape.handledLaunch) return;
+    const [a,b]=xy(anchor);
+    const turn=dodgeTurn(h.s,pose,remaining[0],live,{vx:(x-a)/dt,vy:(y-b)/dt},shots,escape.side);
+    if (!turn) return;
+    const stats=escape.shots ??= {warnings:0,turns:0,maxSideCm:0};
+    const stamp=shots.at(-1).now;
+    if (escape.seenLaunch!==stamp) {stats.warnings++;escape.seenLaunch=stamp;}
+    stats.etaMs=turn.etaMs;
+    if (!turn.via) {stats.last=turn.reason;return;}
+    stats.last="turn";
+    stats.turns++;
+    escape.handledLaunch=stamp;
+    escape.side=turn.side;
+    const end=turn.via.at(-1),dx=worldX(end.lb,end.x)-x,dy=worldY(end.lb,end.y)-y,d=Math.hypot(dx,dy);
+    escape.arc={x,y,ux:dx/d,uy:dy/d};
+    anchor={...coord(pose),at:c.now};
+    emit("escape-dodge",{side:turn.side,etaMs:turn.etaMs});
+    followWalk(g,[...turn.via,...remaining]);
+    return true;
+  }
   function followWalk(g,legs) {
     // A street route or a stalled walk can insert a different first
     // turn. Never replace a failed search with a blind straight walk.
@@ -2873,7 +2945,13 @@ export function drivePlayer(c) {
       hopLanding.sent+120000===m.cooldown[key] && c.now-hopLanding.sent>=8000 &&
       c.now-hopLanding.at<=30000 && distance(hopLanding,pose)<=1.5 &&
       live.some(p=>p.kind==="creature" && p.guid===hopLanding.foe && p.wcid===hopLanding.wcid && p.distance<=10));
-    if (owner.triedHop || !leg?.lb || blocked(key) && !retry || combat.locked || m.pending ||
+    const aligning=!quiet && owner.aligning;
+    if (aligning && (aligning.leg!==leg || aligning.noTurn!==noTurn || c.now<aligning.at ||
+        c.now-aligning.at>1500 || !(distance(aligning,pose)<.5))) {
+      delete owner.aligning;
+      return;
+    }
+    if (owner.triedHop && !aligning || !leg?.lb || blocked(key) && !retry || combat.locked || m.pending ||
         h.snap.castBusy || h.GetBusyState() || !(stam()>=.4 && c.stats.vitals[3]?.current>=30) ||
         !h.Jump || h.s?.canJumpNow?.()!==true) return;
     if (quiet) {
@@ -2887,17 +2965,32 @@ export function drivePlayer(c) {
     if (p?.isOnGround!==true || !(p.landblockId && p.landblockId>>>16===pose.objCellId>>>16) ||
         !(Math.hypot(p.x-pose.x,p.y-pose.y,p.z-pose.z)<.25) ||
         !(Number.isFinite(load) && load>=0 && load<150)) return;
-    owner.triedHop=true;
-    if (retry) hopLanding=undefined;
+    const feet={...p,objCellId:pose.objCellId};
     const event=quiet?"walk-hop":"escape-hop";
-    if (!clearHop(h.s,{...p,objCellId:pose.objCellId},leg,live,quiet)) {
-      emit(event,{clear:false,...(retry && {retry:true}),...(noTurn && {noTurn:true})});
+    // A turn in progress is different from a blocked jump. Leave the
+    // run intact. On the same stationary step allow a short window for
+    // the feet to line up, then repeat every safety check before launch.
+    if (!quiet && hopFacing(feet,leg)===false) {
+      if (!aligning) {
+        owner.triedHop=true;
+        owner.aligning={...coord(pose),leg,at:c.now,noTurn};
+        emit(event,{clear:false,turning:true,...(retry && {retry:true}),...(noTurn && {noTurn:true})});
+      }
+      return;
+    }
+    owner.triedHop=true;
+    delete owner.aligning;
+    if (retry) hopLanding=undefined;
+    const proof={...(aligning && {alignedMs:c.now-aligning.at}),...(retry && {retry:true}),
+      ...(noTurn && {noTurn:true})};
+    if (!clearHop(h.s,feet,leg,live,quiet)) {
+      emit(event,{clear:false,...proof});
       return;
     }
     m.cooldown[key]=c.now+120000;
     const sent=h.Jump(.01)===true;
     if (sent) owner.hop={...coord(pose),at:c.now,retry};
-    emit(event,{clear:true,sent,...(retry && {retry:true}),...(noTurn && {noTurn:true})});
+    emit(event,{clear:true,sent,...proof});
   }
   function walk(pose) {
     if (c.goal && expired(c.goal,pose)) c.finish("timeout");
@@ -2964,7 +3057,7 @@ export function drivePlayer(c) {
         (g.kind==="scout" || g.kind==="revisit" || g.kind==="hunt" && !combat.underAttack())) {
       const leg=router.route?.[router.leg];
       const step=leg?.lb ? {...leg,objCellId:leg.lb} : g;
-      const clearance=(g.frontier?.block!=null || g.frontier?.continuing || g.avoidedRecent || g.detourHeading ||
+      const clearance=(g.frontier?.block!=null || g.frontier?.entrance || g.frontier?.continuing || g.avoidedRecent || g.detourHeading ||
         !g.narrow && needsSpace()) && isFreeWalk(g) ? 48 : 14;
       if (crossings(pose,step,hard,clearance,g.challenge && g.guid)) {
         if (clearance===48 && fieldWalk(g) && !g.frontier?.entrance) {
@@ -3091,6 +3184,7 @@ export function drivePlayer(c) {
         anchor={...coord(pose),at:c.now};
         return router.follow([retry]);
       }
+      if (escape && avoidShot(g,pose,remaining)) return;
       if (!anchor || distance(pose,anchor)>1.5) anchor={...coord(pose),at:c.now};
       // Two close attackers can exhaust a health bar before the usual
       // walking timeout. Respond to lost motion while the threat is live.
@@ -3102,8 +3196,8 @@ export function drivePlayer(c) {
             !(distance(p,pose)<.4 && Math.abs(pose.z-p.z)<.25)) delete g.stationary;
         else p.last=c.now;
       }
-      if (early && walkedMs>=1500 && g.detours===2 && distance(anchor,pose)<.5)
-        walkHop(pose,remaining[0],g);
+      if (early && walkedMs>=1500 && (g.detours===2 || escape?.aligning?.noTurn) && distance(anchor,pose)<.5)
+        walkHop(pose,remaining[0],g,!!escape?.aligning?.noTurn);
       const urgent=early && !anchor.tested && escape && !isEnvCellId(pose.objCellId) &&
         combat.underAttack() && !(g.detours>=2) && live.some(p=>p.kind==="creature" && p.distance<=12);
       if (remaining.length && (!early || urgent && walkedMs>=1500)) {
@@ -3135,6 +3229,7 @@ export function drivePlayer(c) {
           }
         }
         const failed=remaining[0];
+        if (failed.dodgeStep) remaining=remaining.filter(p=>!p.dodgeStep);
         if (failed.escapeStep && remaining.length>1) remaining=remaining.slice(1);
         // An inserted detour is not a destination. If the entire
         // temporary prefix still matches, retry its original leg once

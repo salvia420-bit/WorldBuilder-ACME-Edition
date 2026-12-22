@@ -142,8 +142,14 @@ export function installController(bot, options) {
   drivePlayer(c);
   const recordSheet=sheetObserver(h,emit);
   const pay=awards(e=>{emit("combat-yield",e); c.award(e);});
-  let reliable=false;
-  const suspend=reason=>{last=null;hold=reason;pay(0,0,null,0,true);c.encounters.reset();};
+  let reliable=false, beforeHold;
+  const suspend=reason=>{
+    // A zero-health sheet or loss of the pose can precede the death
+    // notice by a tick. Keep only an anonymous summary for that gap.
+    if (reason!=="vitals" && reason!=="player") beforeHold=undefined;
+    else if (!hold) beforeHold={at:Date.now(),summary:c.encounters.lastExchange()};
+    last=null; hold=reason; pay(0,0,null,0,true); c.encounters.reset();
+  };
   h.onEvent(e=>{
     if (disposed) return;
     if (e.kind===K.OBJECT_APPRAISED) c.portalBook.forget(e.u32);
@@ -157,7 +163,10 @@ export function installController(bot, options) {
     if (!c.suspended) c.encounters.event(e);
     if (e.kind===K.DEATH && e.u32 && e.u32===h.GetPlayerId()) {
       m.metrics.deaths++; m.lossAt=m.elapsed;
-      emit("death",{pose:h.snap?.pose,goal:c.goal?.key});
+      const gap=beforeHold && Date.now()-beforeHold.at;
+      const exchange=beforeHold && gap>=0 && gap<=1500 ?
+        {...beforeHold.summary,holdMs:gap} : c.encounters.lastExchange();
+      emit("death",{pose:h.snap?.pose,goal:c.goal?.key,...exchange,...c.flightSummary()});
       c.died(); suspend("death");
     }
     if (e.kind===K.TELEPORT_ARRIVED) {
@@ -215,7 +224,7 @@ export function installController(bot, options) {
       // Login can publish a fallback sheet for several minutes.
       stats={...sheet,level:m.level,totalXp:m.lastXp,unspentXp:0};
     } else stats=sheet;
-    hold=undefined;
+    hold=beforeHold=undefined;
     const before=m.lastXp ?? stats.totalXp, previousLevel=m.level;
     m.initialXp ??=stats.totalXp;
     observe(m,stats,last==null?0:Math.min(2000,Math.max(0,now-last)),emit);

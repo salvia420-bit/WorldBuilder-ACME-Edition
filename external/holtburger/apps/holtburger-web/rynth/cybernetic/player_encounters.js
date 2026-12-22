@@ -1,5 +1,6 @@
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
 import { combatSignal, observedStance } from "./player_signals.js";
+import { forgetFlights } from "./player_motion.js";
 import { learnRisk, riskSample, escapeResult, posterior } from "./player_risk.js";
 import { isEnvCellId } from "../nav_frame.js";
 
@@ -285,6 +286,16 @@ export function encounters(c,onAttack) {
     db.levelPace={start:next,recent};
   }
   let fight, lastWin, hp, max, debit, impact, flight;
+  // Only the last few personal messages survive to a death summary.
+  // Never attribute a hit to the lock just because it was active.
+  const recent=[];
+  let lastDrop;
+  function lastExchange() {
+    const fresh=p=>p && c.now>=p.at && c.now-p.at<=6000;
+    const age=({at,...p})=>({...p,agoMs:c.now-at});
+    const incoming=recent.filter(fresh).map(age);
+    return {...(incoming.length && {incoming}),...(fresh(lastDrop) && {lastDrop:age(lastDrop)})};
+  }
   const attempts=new Map();
   // Transient per-survey index. Two identically named actors are ambiguous,
   // even while one is our target. A name is never part of a saved profile.
@@ -366,6 +377,9 @@ export function encounters(c,onAttack) {
     if (label) names.set(label,names.has(label)?null:actor);
   }
   function reset() {
+    forgetFlights(h.s);
+    recent.length=0;
+    lastDrop=undefined;
     for (const guid of waiting.keys()) finishCheck(guid,"interrupted");
     limited.clear();
     lastSurvey=undefined;
@@ -383,6 +397,7 @@ export function encounters(c,onAttack) {
     const p=db.pools[slot] ??= {spent:0,restored:0,drops:0,gains:0,peak:0};
     if (after>prior) {p.gains++; p.restored+=after-prior; return;}
     const delta=prior-after;
+    if (slot===1) lastDrop={at:c.now,before:prior,after};
     p.spent+=delta; p.drops++; p.peak=Math.max(p.peak,delta);
     if (fight && slot===1) fight.hit=true;
     if (fight && e.u32b>0) {
@@ -401,6 +416,12 @@ export function encounters(c,onAttack) {
     const actor=a.label && names.get(a.label);
     const matched=actor && c.now-actor.at<=1100;
     if (matched && a.dir==="in" && a.mode==="physical") a.mode=observedStance(h,actor.guid);
+    if (a.dir==="in") {
+      if (recent.length===8) recent.shift();
+      recent.push({at:c.now,mode:a.mode,outcome:a.outcome,...(a.damage>0 && {damage:a.damage}),
+        ...(a.critical && {critical:true}),...(matched && actor.at<=c.now && {
+          locked:actor.guid===combat.locked})});
+    }
     // Damage and the health update can arrive in either order. Prefer the
     // explicit preceding health of a matching vital loss within this tick.
     let prior=hp;
@@ -667,14 +688,19 @@ export function encounters(c,onAttack) {
   }
   // A much stronger case is needed during recovery or without a
   // health reading. Require fresh replies on both sides of one lock.
-  function sustainedExchange(actor,start) {
+  function sustainedExchange(actor,start,onPace=false) {
     const f=fight;
-    if (!unhurtExchange(actor,start,true) || f.switched || c.now-f.lastDamage>=3500 ||
-        !(f.lastDefence<=c.now && c.now-f.lastDefence<5000)) return false;
+    if (!unhurtExchange(actor,start,true) || f.switched || !(f.lastDefence<=c.now)) return false;
     const v=f.v, landed=v[index.landed];
+    const defended=v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic];
     const missed=v[index.evaded]+v[index.missed]+v[index.resisted]+v[index.terrain]+v[index.fizzles];
-    return landed>=8 && landed>=3*missed &&
-      v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic]>=6;
+    if (landed<8 || landed<3*missed || defended<6) return false;
+    // Keep the stricter opening test. With a corroborating health bar
+    // allow roughly two intervals at this fight's measured cadence.
+    const age=c.now-start;
+    const strike=onPace ? Math.min(5000,Math.max(3500,2*age/landed)) : 3500;
+    const reply=onPace ? Math.min(7500,Math.max(5000,2*age/defended)) : 5000;
+    return c.now-f.lastDamage<strike && c.now-f.lastDefence<reply;
   }
   // Price every hit during this lock, including damage that could not
   // be assigned to the selected attacker. Use the larger observation
@@ -731,7 +757,7 @@ export function encounters(c,onAttack) {
       failed:v[index.evaded]+v[index.missed]+v[index.resisted],
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
-  return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,escaped,
+  return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,lastExchange,levelChange,escaped,
     checking,secondLook,unhurtExchange,sustainedExchange,steadyDefence,onlyRetreats,retreatCost,inexpensiveDefence,cheapWins,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};

@@ -296,6 +296,7 @@ export function portalVisits(c) {
         {approachXp:search.earned,approachPaid:search.paid})});
   }
   function observe(pose,hp,stamina,quiet,withdrawing=false,defender) {
+    if (lead && outdoors(pose)) measureSearch(pose,hp,stamina,quiet,defender);
     if (withdrawal) observeWithdrawal(pose,withdrawing,quiet?undefined:defender);
     for (const [key,v] of views) if (!sameInterior(v.cell,pose) || c.now-v.at>1800000) views.delete(key);
     if (!trip) {
@@ -404,6 +405,19 @@ export function portalVisits(c) {
     if (profitable(key,p) && !walk) return true;
     return qualified(key,p,walk,expeditions.quote(key,walk),alternative(key));
   }
+  // A new trip must beat the field by the full departure margin.
+  // Once a paid return has actually advanced, charge the part of the
+  // margin still at risk to new receipts earned along the route. Keep
+  // the original price floor and recompute if the player turns back.
+  function requiredReturn(key,from,price) {
+    const full=1.15*price,pose=c.bot.host.snap?.pose;
+    if (!lead?.repeat || lead.key!==key || !lead.paid || c.lastPenalty>5 ||
+        m.discovery?.outing || staleLead() || !(lead.initial>0 && lead.best<lead.initial-18) ||
+        !(price>60*lead.reference) || !outdoors(pose) || pose.cellResolved===false) return full;
+    const d=distance(pose,from);
+    if (!(d>=0 && d<lead.initial-18)) return full;
+    return Math.max(1.15*60*lead.reference,price*(1+.15*d/lead.initial));
+  }
   function qualified(key,p,walk,quote,comparison) {
     const rec=m.portals[key], v=rec?.visit, attempt=m.places[key], death=m.deathSite;
     const lastDeath=m.recentDeaths?.at(-1);
@@ -417,7 +431,49 @@ export function portalVisits(c) {
       return false;
     const previous=c.lastPenalty>5 ? m.economy.last.rate : 0;
     if (c.lastPenalty>5 && (m.expeditions[key]?.deaths!==0 || m.expeditions[key]?.streak>1)) return false;
-    return returnValue(quote)>1.15*Math.max(previous,60*comparison);
+    return returnValue(quote)>requiredReturn(key,rec.from,Math.max(previous,60*comparison));
+  }
+  // Measure progress at the feet even between route selections. Keep
+  // the threshold separate from the closest sample so small advances
+  // add up, but circling the same patch never renews the clock.
+  function approachDistance(d) {
+    if (!Number.isFinite(d)) return;
+    lead.closest=Math.min(lead.closest,d);
+    if (d<lead.best-18) {
+      lead.best=d;
+      lead.at=c.now;
+      lead.defending=0;
+    }
+  }
+  function measureSearch(pose,hp,stamina,quiet,defender) {
+    const previous=lead.reading, dt=previous && c.now-previous.at;
+    delete lead.reading;
+    if (pose.cellResolved===false || staleLead()) return;
+    const p=m.portals[lead.key]?.from || m.discovery.openings?.[lead.key];
+    if (!outdoors(p)) return;
+    const continuous=dt>0 && dt<=2000;
+    const defended=!quiet && defender?.kind==="creature" && defender.at===c.now && defender.distance<=60;
+    if (continuous && previous.defended && defended) {
+      lead.defending+=dt;
+      lead.combatMs+=dt;
+    }
+    approachDistance(distance(pose,p));
+    const reading=lead.reading={at:c.now,defended,hp,stamina};
+    // A short scout during recovery can retain a distant bearing only
+    // while stamina is visibly returning and health has stayed stable.
+    if (!quiet || !(hp>=.9 && stamina>=.55 && stamina<.8)) return;
+    reading.restoring=continuous && previous.restoring && hp>=previous.hp && stamina>=previous.stamina ?
+      previous.restoring : {since:c.now,stamina};
+  }
+  function recoveringDirection() {
+    const r=lead?.reading, start=r?.restoring;
+    return !!(start && r.at===c.now && c.now-start.since>=6000 && r.stamina>start.stamina);
+  }
+  // Only continuous time under a witnessed attack can pause the short
+  // stall timer. All elapsed time is charged to the trip and its budget.
+  function staleLead() {
+    return c.now<lead.start || c.now-lead.start>=lead.budget ||
+      c.now-lead.at-lead.defending>=90000;
   }
   function endSearch(reason,foe) {
     if (!lead) return;
@@ -427,7 +483,8 @@ export function portalVisits(c) {
     if (cost && reason==="danger")
       withdrawal={key:lead.key,type:m.portals[lead.key].wcid,cell:lead.cell,visit:lead.visit,start:c.now,last:c.now,
         foe:foe?.guid,actor:foe?.wcid,price:m.expeditions[lead.key].stopped};
-    c.emit("entrance-search-end",{reason,duration:c.now-lead.start,closest:Math.round(lead.best),
+    c.emit("entrance-search-end",{reason,duration:c.now-lead.start,closest:Math.round(lead.closest),
+      ...(lead.combatMs>0 && {combatMs:lead.combatMs}),
       ...(cost && {approach:cost})});
     lead=undefined;
   }
@@ -453,7 +510,7 @@ export function portalVisits(c) {
   // while the same entrance still pays for the remaining walk. Asking
   // about it never starts a search or renews the progress clock.
   function returning(pose,track) {
-    if (!lead?.repeat || c.now-lead.at>=90000 || c.now-lead.start>=lead.budget ||
+    if (!lead?.repeat || staleLead() ||
         !surveyReady(lead.key) || m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
     return !!bearing(lead.key,pose,track);
   }
@@ -461,7 +518,7 @@ export function portalVisits(c) {
   // between two outdoor places need not take over at the very end of
   // a different search. This cannot select or renew the search.
   function deferTransfer(from,pose,track,eligible) {
-    if (!lead || c.now-lead.at>=90000 || c.now-lead.start>=lead.budget || !outdoors(from) ||
+    if (!lead || staleLead() || !outdoors(from) ||
         !surveyReady(lead.key) || m.cooldown.portal>c.now ||
         m.cooldown.untriedPortal>c.now && !(c.goal?.untried || c.goal?.repeatVisit)) return false;
     const p=m.portals[lead.key]?.from || m.discovery.openings?.[lead.key];
@@ -483,8 +540,16 @@ export function portalVisits(c) {
     if (lead) {
       const r=bearing(lead.key,pose,track,eligible);
       if (!r) return endSearch("unavailable");
-      if (r.d<lead.best-18) {lead.best=r.d;lead.at=c.now;}
-      if (c.now-lead.at>=90000 || c.now-lead.start>=lead.budget) return endSearch("stalled");
+      approachDistance(r.d);
+      if (staleLead()) return endSearch("stalled");
+      if (lead.repeat && lead.paid && !lead.repriced && r.value>0) {
+        const field=60*alternative(lead.key);
+        const required=requiredReturn(lead.key,m.portals[lead.key].from,field);
+        if (required<r.value && r.value<=1.15*field) {
+          lead.repriced=true;
+          c.emit("entrance-pace",{remaining:Math.round(r.d),value:r.value,field,required:Math.round(required)});
+        }
+      }
       // Leave more than a full scouting step outside sighting range.
       // Recovery can preserve a heading, never start the final approach.
       if (continueOnly) return r.d>144 ? {...r,continuing:true} : undefined;
@@ -507,7 +572,8 @@ export function portalVisits(c) {
     if (!best) return;
     const budget=Math.min(REVIEW_MS,Math.max(600000,Math.ceil(1.3*(best.walk || 0))));
     const rec=m.portals[best.key];
-    lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,at:c.now,budget,
+    lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,closest:best.d,at:c.now,budget,
+      initial:best.d,defending:0,combatMs:0,
       outside:outdoorRate(),
       ...(best.repeat && {cell:rec.cell,visit:rec.visit?.at,walk:best.walk,earned:0,paid:0,
         reference:baseline()})};
@@ -602,7 +668,7 @@ export function portalVisits(c) {
     }
     return true;
   }
-  return {paid,arrived,observe,caution,profitable,repeatable,surveyReady,direction,returning,deferTransfer,leave,sight,view,backtrack,
+  return {paid,arrived,observe,caution,profitable,repeatable,surveyReady,direction,returning,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }

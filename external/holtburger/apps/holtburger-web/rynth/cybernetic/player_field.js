@@ -573,9 +573,10 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       !["scout","revisit"].includes(first.kind)) return first;
   const [x,y]=position(pose);
   if (!(x>=0 && x<outdoorSpan && y>=0 && y<outdoorSpan)) return first;
-  const guarded=!lead || lead.continuing || lead.supplier || lead.fieldReturn;
-  const avoid=guarded?outdoorWarnings(m,now):[];
-  if (guarded) for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
+  // A remembered entrance supplies a bearing only. It cannot promote
+  // a narrow leg through the margin around a live threat or recent loss.
+  const avoid=outdoorWarnings(m,now);
+  for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
   const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent);
   if (!goal) return first;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
@@ -584,7 +585,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   let alternate,sideScore=-Infinity;
   for (const g of options) {
     if (g.kind!=="scout" || g.guid || g.refuge || g.contact || g.objective || g.interaction ||
-        g.returnPortal || g.crowded || g.closeGroup || g.hazard || g.avoid || g.plan ||
+        g.returnPortal || g.crowded || g.closeGroup || g.hazard || g.avoid || g.plan || g.narrow ||
         !g.objCellId || isEnvCellId(g.objCellId) || m.danger[tileOf(g)]>now || !clear(g)) continue;
     const [u,v]=position(g), block=landblockOf(g.objCellId);
     if (!validBlock(block) || !(Math.hypot(x-u,y-v)>0) || crossesSea(session,x,y,u,v)) continue;

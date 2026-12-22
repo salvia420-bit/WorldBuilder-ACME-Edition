@@ -35,6 +35,113 @@ export function escapeTurn(s,pose,leg,live,misses=[]) {
   return flightProbe(s,pose,leg,live,misses,false);
 }
 
+// Closest horizontal approach to a runner moving along a segment during
+// [start,end]. Work in metres along and across the original escape line.
+function approachGap(p,start,end,x,y,vx,vy) {
+  const a=p.x+start*p.vx-x, b=p.y+start*p.vy-y;
+  const dx=p.vx-vx, dy=p.vy-vy, speed2=dx*dx+dy*dy;
+  const dt=speed2>0 ? Math.min(end-start,Math.max(0,-(a*dx+b*dy)/speed2)) : 0;
+  const t=start+dt;
+  const z=p.z+p.vz*t-(p.gravity?4.9*t*t:0);
+  return {gap:z<-.5 || z>2.6?Infinity:Math.hypot(a+dx*dt,b+dy*dt),t};
+}
+
+// A brief outward step and a return to the same line, only during an
+// existing outdoor escape. Estimate both paths against all visible shots.
+// Never treat an estimated gap or a launch as a registered miss or hit.
+export function dodgeTurn(s,pose,leg,live,stride,shots,lastSide) {
+  if (!shots?.length || !stride || !pose?.objCellId || pose.cellResolved===false ||
+      !leg?.lb || leg.escapeStep || leg.dodgeStep || leg.portal || leg.door || leg.localStep ||
+      isEnvCellId(pose.objCellId) || isEnvCellId(leg.lb)) return;
+  const x=worldX(pose.objCellId,pose.x), y=worldY(pose.objCellId,pose.y);
+  const dx=worldX(leg.lb,leg.x)-x,dy=worldY(leg.lb,leg.y)-y,d=Math.hypot(dx,dy);
+  const ux=dx/d,uy=dy/d,speed=Math.hypot(stride.vx,stride.vy);
+  if (!(d>=14 && speed>=2 && speed<=20 && stride.vx*ux+stride.vy*uy>=.97*speed)) return;
+  const paths=[];
+  const limit=Math.min(1.8,10/speed);
+  let first;
+  for (const shot of shots) {
+    const {vx,vy,vz,age,gravity}=shot;
+    const a=shot.x+age*vx-x,b=shot.y+age*vy-y;
+    const p={x:a*ux+b*uy,y:b*ux-a*uy,vx:vx*ux+vy*uy,vy:vy*ux-vx*uy,
+      z:shot.z+age*vz-(gravity?4.9*age*age:0)-pose.z,vz:vz-(gravity?9.8*age:0),gravity};
+    const straight=approachGap(p,0,limit,0,0,speed,0);
+    paths.push({p,straight});
+    if (straight.gap<1.35 && straight.t>.15 && straight.t<limit &&
+        (!first || straight.t<first.t)) first=straight;
+  }
+  if (!first) return;
+  const etaMs=Math.round(1000*first.t);
+  const hold=reason=>({reason,etaMs});
+  if (live.some(p=>p.kind==="creature" && p.distance<4)) return hold("contact");
+  if (!s?.terrainHeightAt || escapeLayers.some(k=>typeof s[k]!=="function")) return hold("scene");
+  const span=5,width=2.25,seconds=Math.hypot(span,width)/speed;
+  function benefit(side) {
+    // Allow for the command reaching the mover and for early handoff
+    // within the turn radius. Refuse to trade one collision for another.
+    const delay=.12,mid=seconds+delay,back=mid+seconds;
+    const wing=side*width*.8, run=span/seconds, lateral=wing/seconds;
+    let clearance=Infinity;
+    for (const {p,straight} of paths) {
+      const gap=Math.min(approachGap(p,0,delay,0,0,speed,0).gap,
+        approachGap(p,delay,mid,speed*delay,0,run,lateral).gap,
+        approachGap(p,mid,back,speed*delay+span,wing,run,-lateral).gap);
+      if (!(gap>=1.35 && (straight.gap>=1.35 || gap>=straight.gap+.45))) return 0;
+      clearance=Math.min(gap,clearance);
+    }
+    return clearance;
+  }
+  const candidates=[lastSide===1?-1:1,lastSide===1?1:-1].map(side=>({side,gap:benefit(side)}))
+    .filter(p=>p.gap>0).sort((a,b)=>b.gap-a.gap);
+  if (!candidates.length) return hold("clearance");
+  const {wall}=localCollision(s);
+  const portals=live.filter(p=>p.kind==="portal").map(portalDisk);
+  const bodies=live.filter(p=>p.kind==="creature" && !isEnvCellId(p.objCellId) && p.distance<24)
+    .map(p=>metres(p));
+  function point(f,l) {
+    const u=x+f*ux-l*uy,v=y+f*uy+l*ux;
+    if (!(Math.min(u,v)>=0 && Math.max(u,v)<255*192)) return;
+    const z=s.terrainHeightAt(u,v);
+    if (Number.isFinite(z)) return {x:u,y:v,z,leg:worldToOutdoorCell(u,v,z)};
+  }
+  function clear(a,b) {
+    if (!a || !b || Math.abs(b.z-a.z)>1.25 || crossesSea(s,a.x,a.y,b.x,b.y) ||
+        crossesOpening(a.leg,b.leg,portals)) return false;
+    const dx=b.x-a.x,dy=b.y-a.y;
+    for (const p of bodies) {
+      const rx=p.wx-a.x,ry=p.wy-a.y,t=Math.min(1,(rx*dx+ry*dy)/(dx*dx+dy*dy));
+      if (t>0 && Math.hypot(rx-t*dx,ry-t*dy)<14) return false;
+    }
+    for (const t of [.25,.5,.75]) {
+      const z=s.terrainHeightAt(a.x+t*dx,a.y+t*dy);
+      if (!Number.isFinite(z) || Math.abs(z-a.z-t*(b.z-a.z))>.25) return false;
+    }
+    for (let i=0;i<4;i++)
+      if (wall(i,a,b,.8,b.leg.lb) || wall(i,a,b,1.35,b.leg.lb)) return false;
+    return true;
+  }
+  try {
+    const start=point(0,0),end=point(2*span,0);
+    if (!start || Math.abs(start.z-pose.z)>.35) return hold("ground");
+    for (const {side} of candidates) {
+      const mid=point(span,side*width);
+      if (clear(start,mid) && clear(mid,end))
+        return {side,etaMs,via:[mid,end].map(p=>({...p.leg,arriveM:1.15,dodgeStep:true}))};
+    }
+    return hold("obstacle");
+  } catch { return hold("scene"); }
+}
+
+// A recheck can be useful while the mover is still turning toward an
+// escape leg. Use the live yaw, including when the step crosses a seam.
+export function hopFacing(pose,leg) {
+  if (!pose?.objCellId || !leg?.lb || !Number.isFinite(pose.heading) ||
+      isEnvCellId(pose.objCellId) || isEnvCellId(leg.lb)) return;
+  const dx=worldX(leg.lb,leg.x)-worldX(pose.objCellId,pose.x);
+  const dy=worldY(leg.lb,leg.y)-worldY(pose.objCellId,pose.y);
+  if (Math.hypot(dx,dy)>=4) return Math.cos(pose.heading+Math.PI/2-Math.atan2(dy,dx))>.98;
+}
+
 // A previously clear turn can close while the player is trying to walk.
 // Recheck the actual facing and headroom on the same turn immediately
 // before a minimum-height jump. This cannot select a new route.
