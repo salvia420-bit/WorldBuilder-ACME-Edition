@@ -13848,3 +13848,307 @@ test("emergency resupply can spend the ordinary reserve once on the cheapest usa
     c.detach();
   }
 });
+
+import { treatments } from "../rynth/cybernetic/player_treatment.js";
+
+test("treatment quality compares strength per use across the pack under pressure",()=>{
+  for (const mode of ["kit","reverse","stamina","bonus","only weak","out","blocked","refused","wrong","weak drink"]) {
+    const a={guid:90,wcid:804,itemType:128,flags:0x10000,stackSize:1};
+    const b={...a,guid:91,wcid:805};
+    const drink={guid:92,wcid:806,itemType:32,flags:0x8000,stackSize:12};
+    const inv=mode==="reverse"?[b,drink,a]:[a,b,drink];
+    if (mode==="only weak") inv.splice(1);
+    const f=scene({},inv),{h,memory:m,c,step,events}=f;
+    const charges={90:30,91:mode==="out"?0:2};
+    c.stats.vitals[1].current=mode==="stamina"?100:37;
+    c.stats.vitals[3].current=mode==="stamina"?15:90;
+    h.GetPlayerId=()=>333;
+    h.TryGetObjectAppraisal=g=>({guid:g,identifySuccess:true,properties:g===92?
+      {ints:{BoosterEnum:mode==="weak drink"?2:4,BoostValue:mode==="weak drink"?6:40}}:
+      {ints:{Structure:charges[g],BoostValue:mode==="bonus" && g===91?20:0,
+        BoosterEnum:g===91 && mode==="wrong"?4:2},floats:{HealkitMod:g===90 || mode==="bonus" ? .6:1.8}}});
+    h.UseItemOnTarget=()=>true;
+    if (mode==="blocked") m.cooldown["heal:91"]=12000;
+    step(1000);
+    const expected=mode==="stamina"?92:["out","only weak","blocked","wrong"].includes(mode)?90:91;
+    const p=m.pending;
+    assert.equal(p?.item,expected,mode);
+    assert.equal(p.treatment.urgent,true,mode);
+    assert.equal(p.treatment.type,inv.find(i=>i.guid===expected).wcid,mode);
+    if (mode==="refused") p.refused=true;
+    if (p.kit) charges[p.item]--;
+    else drink.stackSize--;
+    c.stats.vitals[p.vital].current+=23;
+    step(2000);
+    const event=events.find(e=>["confirmed","unconfirmed"].includes(e.type) && e.kind==="heal");
+    assert.equal(event?.measured?.gain,mode==="refused"?undefined:23,mode);
+    c.detach();
+  }
+});
+
+test("treatment learning requires a clean dose and treats capped gains as lower bounds",()=>{
+  for (const mode of ["clean","capped","contested","one point","changed","full timeout","early","hit",
+      "refused","interrupted","missing stack","stale","lost","not spent","several gains","max changed"]) {
+    const c={now:200,memory:{encounters:{pools:{1:{spent:4,gains:2}}}},stats:{vitals:{1:{max:100,current:40}}}};
+    const t=treatments(c);
+    const item={guid:14,wcid:210,role:"health",stackSize:3,boost:38};
+    const p={item:14,vital:1,before:40,sent:c.now,count:3,treatment:t.begin(item,true)};
+    const remaining={...item,stackSize:2};
+    let ok=true;
+    c.now+=1000;c.stats.vitals[1].current=65;
+    if (mode==="capped") c.stats.vitals[1].current=100;
+    if (mode==="one point") c.stats.vitals[1].current=41;
+    if (mode==="max changed") c.stats.vitals[1].max=105;
+    if (mode==="contested") c.memory.encounters.pools[1].spent++;
+    if (mode==="several gains") c.memory.encounters.pools[1].gains+=2;
+    if (mode==="refused") p.refused=true;
+    if (mode==="interrupted") p.interrupted=true;
+    if (mode==="stale") p.sent--;
+    if (mode==="lost") remaining.stackSize=1;
+    if (mode==="not spent") remaining.stackSize=3;
+    if (mode==="changed") remaining.wcid=339;
+    if (mode==="early" || mode==="full timeout") {
+      ok=false;c.stats.vitals[1].current=40;
+      if (mode==="full timeout") c.now+=8200;
+    }
+    t.finish(p,ok,mode==="missing stack"?[]:[remaining],new Map(),mode==="hit");
+    const q=t.estimate(item,true);
+    if (["clean","capped","full timeout"].includes(mode)) {
+      assert.equal(q.n,1,mode);
+      assert.equal(!!p.measured.capped,mode==="capped",mode);
+      assert.equal(q.power,mode==="clean"?(38*2+25)/3:38,mode);
+      assert.equal(q.reliability<1,mode==="full timeout",mode);
+    } else assert.equal(q.n,0,mode);
+  }
+});
+
+test("a later appraised treatment can outrank a cheap weak one before the first purchase",()=>{
+  for (const mode of ["kits","bottles","absent","ineligible","weak only","late","expensive","high cost","same","emergency"]) {
+    const worn={guid:28,wcid:48,itemType:1,equipMask:1,stackSize:1};
+    const cash={guid:29,wcid:36,itemType:64,stackSize:100,value:100};
+    const bottle=mode==="bottles";
+    const a={itemGuid:81,wcid:111,itemType:bottle?32:128,value:mode==="emergency"?33:1,stackSize:1};
+    const b={...a,itemGuid:82,wcid:112,value:mode==="expensive"?125:mode==="high cost" || mode==="emergency"?67:15};
+    const vendor={vendorGuid:34,sellMultiplier:1,alternateCurrencyWcid:0,items:[a,b]};
+    const f=scene({34:{wcid:67,itemType:16,flags:516,distance:2}},[worn,cash]);
+    const {c,h,memory:m,step,events,calls}=f;
+    m.kitTypes=bottle?[]:[111,112];
+    let ready=false;
+    h.TryGetVendorState=()=>vendor;
+    h.TryGetVendorProfile=()=>null;
+    h.TryGetObjectAppraisal=guid=>{
+      if (guid===28) return {guid,identifySuccess:true,properties:{}};
+      if (guid!==81 && !(guid===82 && ready)) return;
+      const strong=guid===82 && mode!=="same";
+      return {guid,identifySuccess:true,properties:{
+        ints:bottle?{BoosterEnum:4,BoostValue:strong?42:8}:{Structure:strong?6:30},
+        floats:bottle?{}:{HealkitMod:strong?1.8:.5},
+        bools:{Retained:strong && mode==="ineligible"}}};
+    };
+    h.BuyFromVendor=(g,items)=>!!calls.push(["buy",items]);
+    step(101000);
+    const key=m.pending.key;
+    m.pending.opened=true;
+    step(101500);
+    assert.equal(m.pending,null,mode);
+    if (mode==="absent") vendor.items=[];
+    if (mode==="weak only") vendor.items=[a];
+    ready=mode!=="late";
+    step(102500);
+    if (mode==="late" || mode==="emergency" || mode==="absent") {
+      assert.equal(m.pending,null,mode);
+      step(106200);
+    }
+    if (mode==="absent") {
+      assert.equal(m.pending,null,mode);
+      assert.equal(m.vendors[key].offers.length,1);
+    } else {
+      const expected=["kits","bottles","emergency"].includes(mode)?82:81;
+      assert.equal(m.pending?.item,expected,mode);
+      assert.ok(m.pending.quality>0,mode);
+      assert.equal(!!m.pending.essential,mode==="emergency",mode);
+      const notes=m.vendors[key].offers;
+      const high=notes.filter(q=>q.high);
+      assert.equal(high.length,["late","ineligible","weak only","same"].includes(mode)?0:1,mode);
+      if (high.length) assert.equal(high[0].wcid,112,mode);
+      assert.ok(notes.every(q=>q.at>0 && !q.guid && !q.itemGuid && q.cost>0));
+      assert.equal(m.metrics.purchases,0);
+    }
+    c.detach();
+  }
+});
+
+test("treatment quality at a familiar shop affects only live, eligible and affordable visits",()=>{
+  for (const mode of ["known","old","stranger","stale price","unaffordable","different","currency","stocked",
+      "distant","new leader","same strength","pressure","backwards"]) {
+    const cash={guid:100,wcid:13,value:100,stackSize:100,itemType:64};
+    const gear={guid:101,wcid:17,itemType:1,stackSize:1,equipMask:1};
+    const rows={10:{flags:516,itemType:16,wcid:62,distance:6},11:{flags:516,itemType:16,wcid:63,distance:10}};
+    const f=scene(rows,[cash,gear]),{h,memory:m,c,step,events}=f;
+    const t=treatments(c);
+    c.now=1000;
+    const clock=c.now;
+    const low={role:"kit",targetedKit:true,multiplier:.5,charges:20,wcid:41,stackSize:1};
+    const high={...low,multiplier:mode==="same strength" ? .5:1.5,wcid:42};
+    t.remember(low);
+    const quotes=t.quotes({sellMultiplier:1,alternateCurrencyWcid:mode==="currency"?15:0},
+      new Map([[25,{...high,itemGuid:25,guid:25,itemType:128,value:mode==="unaffordable"?120:12}]]));
+    const entry={at:clock,offers:JSON.parse(JSON.stringify(quotes))};
+    if (mode==="stale price") delete entry.offers[0].cost;
+    if (mode==="backwards") entry.offers[0].at=800000;
+    if (mode==="new leader") t.remember({...high,wcid:43,multiplier:2.8});
+    if (mode==="old") c.now+=7*3600000;
+    assert.equal(t.preference(entry,()=>false,100,false),0);
+    if (mode==="stocked") {
+      for (let i=0;i<12;i++) f.inventory.push({...low,guid:120+i,itemType:128});
+    }
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:guid>=120 ?
+      {ints:{Structure:15},floats:{HealkitMod:.5}}:{}});
+    const k="shop:63:"+tile({...h.snap.pose,x:20});
+    m.vendors[k]=entry;
+    if (mode==="stranger") delete rows[11];
+    if (mode==="distant") rows[11].distance=50;
+    if (mode==="different") rows[11].wcid=99;
+    if (mode==="pressure") f.combat.attacker=1;
+    step(c.now+101000);
+    const chosen=events.find(e=>e.source==="live" && e.kind==="shop" && e.qualityShop);
+    assert.equal(!!chosen,mode==="known",mode);
+    if (chosen) assert.equal(chosen.guid,11);
+    assert.ok(!m.pending);
+    c.detach();
+  }
+});
+
+test("measured treatment outcomes change the pressure ranking and fade during a long absence",()=>{
+  const c={now:100,memory:{},stats:{vitals:{1:{max:100,current:40},3:{max:100,current:30}}}};
+  const t=treatments(c);
+  const small={role:"health",stackSize:1,guid:31,wcid:133,boost:30};
+  const large={...small,guid:32,wcid:134,boost:42};
+  const make=(r,delay,gain,urgent)=>{
+    const pool=c.stats.vitals[1];
+    const action={item:r.guid,vital:1,before:40,sent:c.now,count:1,treatment:t.begin(r,urgent)};
+    c.now+=delay;
+    pool.current+=gain;
+    t.finish(action,gain>0,[],new Map(),false);
+    assert.equal(action.measured?.gain,gain);
+    pool.current=40;
+  };
+  const choose=(x,u)=>x.choose(new Map([[32,large],[31,small]]),1,u,()=>true).row.guid;
+  assert.equal(choose(t,true),32);
+  for (let i=0;i<4;i++) {
+    make(large,4000,42,true);make(small,500,30,true);
+    make(large,500,42,false);make(small,500,30,false);
+  }
+  assert.equal(choose(t,true),31);
+  assert.equal(choose(t,false),32);
+  const resume=treatments({...c,memory:JSON.parse(JSON.stringify(c.memory))});
+  assert.equal(choose(resume,true),31);
+  const replacement={...large,boost:45};
+  assert.equal(t.estimate(replacement,true).n,0);
+  assert.equal(t.estimate({...large,role:"stamina"},true).n,0);
+  for (let i=0;i<12;i++) make(large,9200,0,true);
+  assert.ok(t.estimate(large,true).reliability<.5);
+  c.now+=36*3600000;
+  assert.equal(choose(t,true),32);
+});
+
+test("treatment records are bounded and charges, collisions and clipped gains cannot inflate output",()=>{
+  const c={now:200,memory:{},stats:{vitals:{1:{max:100,current:35},3:{max:130,current:40}}}};
+  const t=treatments(c);
+  const row={role:"kit",targetedKit:true,multiplier:1,charges:12,guid:14,wcid:101};
+  const record=(gain,reason)=>{
+    const p={item:14,vital:1,before:35,count:12,sent:c.now,treatment:t.begin(row,true)};
+    c.now+=1500;
+    c.stats.vitals[1].current+=gain;
+    const left={...row,charges:reason==="stale"?12:11};
+    if (reason==="collision") left.wcid++;
+    if (reason==="travel") t.reset();
+    t.finish(p,true,[left],new Map([[14,left]]),false);
+    assert.equal(p.measured?.gain,reason?undefined:gain);
+    c.stats.vitals[1].current=35;
+  };
+  for (const reason of ["travel","stale","collision"]) record(33,reason);
+  assert.equal(t.estimate(row,true).n,0);
+  record(65);
+  assert.equal(t.estimate(row,true).power,25);
+  for (let i=0;i<50;i++) record(38);
+  assert.ok(t.estimate(row,true).power>37);
+  assert.equal(t.estimate({...row,role:"stamina"},true).power,32.5);
+  assert.ok(t.estimate(row,true).n<=16.00001);
+  for (let i=0;i<300;i++) {c.now++;t.remember({...row,wcid:i+200});}
+  assert.equal(Object.keys(c.memory.treatment.profiles).length,64);
+  assert.equal(t.estimate(row,true).n,0);
+  assert.ok(JSON.stringify(c.memory.treatment).length<11000);
+});
+
+test("a treatment survey records changed quality once and the best weak sample earns no shop bonus",()=>{
+  const c={now:500,memory:{},stats:{vitals:{1:{max:100,current:51},3:{max:120,current:88}}}};
+  const t=treatments(c);
+  const weak={role:"health",stackSize:5,guid:33,wcid:300,boost:2};
+  const slightlyBetter={...weak,guid:34,wcid:301,boost:5};
+  const pack=new Map([[33,weak],[34,slightlyBetter]]);
+  const v={alternateCurrencyWcid:0,sellMultiplier:1};
+  const price=r=>t.quotes(v,new Map([[r.guid,{...r,itemGuid:r.guid,itemType:32,stackSize:1,value:5}]]));
+  const shown=t.pack(pack);
+  assert.equal(shown.health.types,2);
+  assert.equal(shown.health.strength,5);
+  assert.equal(shown.health.evidence,0);
+  assert.equal(shown.health.ms,1000);
+  assert.equal(t.pack(pack),undefined);
+  weak.stackSize=1;
+  pack.set(36,{...weak,guid:36});
+  assert.equal(t.pack(pack),undefined);
+  const offers=price(slightlyBetter);
+  assert.equal(offers.length,1);
+  assert.equal(!!offers[0].high,false);
+  assert.equal(t.preference({offers},()=>true,100,false),0);
+  assert.equal(t.choose(pack,1,true,()=>true).row.guid,34);
+  const strong={...weak,wcid:307,guid:41,boost:54};
+  const good=price(strong);
+  assert.equal(good[0].high,true);
+  assert.ok(t.preference({offers:good},()=>true,100,false)>0);
+  pack.set(41,strong);
+  const updated=t.pack(pack);
+  assert.equal(updated.health.strength,54);
+  assert.ok(updated.health.best>shown.health.best);
+  assert.deepEqual(t.pack(new Map()),{});
+  assert.equal(t.pack(new Map()),undefined);
+});
+
+test("a quiet stamina drink can enable the next treatment but never counts as the heal",()=>{
+  for (const mode of ["ready","other care","not enough","stale","threat","blocked","used","charged","refused","critical"]) {
+    const tool={guid:31,wcid:401,itemType:128,flags:0x10000,stackSize:1};
+    const bottle={guid:32,wcid:402,itemType:32,flags:0x8000,stackSize:2};
+    const health={...bottle,guid:33,wcid:403};
+    const inv=mode==="other care"?[tool,bottle,health]:[tool,bottle];
+    const f=scene({},inv),{c,h,memory:m,step,combat}=f;
+    c.stats.vitals[1].current=mode==="critical"?43:63;
+    c.stats.vitals[3].current=4;
+    if (mode==="threat") combat.attacker=9;
+    if (mode==="blocked") m.cooldown["heal:31"]=6000;
+    h.GetPlayerId=()=>77;
+    h.UseItemOnTarget=()=>true;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{
+      ints:{BoosterEnum:guid===32?4:2,BoostValue:mode==="not enough"?5:12,Structure:12},
+      floats:guid===31 || mode==="charged"?{HealkitMod:1.5}:{}}});
+    step(1000);
+    if (mode==="other care") {
+      assert.equal(m.pending?.item,33);assert.equal(m.pending.vital,1);
+    } else if (["ready","stale","used","refused"].includes(mode)) {
+      assert.equal(m.pending?.item,32,mode);
+      assert.equal(m.pending?.vital,3,mode);
+      assert.equal(m.pending?.forKit,true,mode);
+      step(1400);
+      assert.equal(m.pending?.item,32);
+      if (mode==="used") inv.shift();
+      if (mode==="refused") m.pending.refused=true;
+      if (mode!=="stale" && mode!=="refused") c.stats.vitals[3].current+=12;
+      bottle.stackSize--;
+      step(2100);
+      assert.equal(m.pending?.item===31,mode==="ready",mode);
+      assert.equal(c.stats.vitals[1].current,63);
+      if (mode==="ready") assert.equal(m.pending.vital,1);
+    } else assert.equal(m.pending,null,mode);
+    c.detach();
+  }
+});

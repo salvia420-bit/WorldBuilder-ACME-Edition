@@ -178,6 +178,7 @@ function itemProperties(h,item,a) {
     else if (booster===4) role="stamina";
   }
   return { ...item, flags, protectedItem, role, boost, charges, targetedKit:!!role && kit>0,
+    ...(role && kit>0 && {multiplier:kit}),
     ...(inert && {inert:true}),...(special && {special:true}),
     validLocations:item.validLocations || prop(9,"ValidLocations"),
     requirements:wieldRequirements(prop), armor:prop(28,"ArmorLevel"),
@@ -246,14 +247,14 @@ export function supplyStock(known) {
   if (known) for (const row of known.values()) countSupply(stock,row);
   return stock;
 }
-function needSupply(stock,row) {
+export function needSupply(stock,row) {
   if (!row?.role || row.protectedItem || row.equipMask) return false;
   if (row.role==="kit") return row.targetedKit && row.charges>0 && stock.kits<supplyTarget;
   if (row.role==="stamina") return row.targetedKit ? row.charges>0 && stock.staminaUses<4 :
     stock.staminaDoses<supplyTarget;
   return row.role==="health" && stock.healthDoses<4;
 }
-export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes) {
+export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes,observeSupply) {
   const type=h.TryGetObjectIntProperty(guid,1);
   const wcid=h.TryGetObjectWcid(guid);
   if (!roomForDrops(free) || !wcid || !(type>0)) return "skip";
@@ -284,6 +285,7 @@ export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes) {
     const next=upgrade([...competing,row],candidates,stats,()=>false);
     return next?.guid===guid?"pickup":"skip";
   }
+  if (row.role) observeSupply?.(row);
   return row.role && needSupply(supplyStock(known),row)?"pickup":"skip";
 }
 
@@ -344,9 +346,8 @@ export function trade(vendor, profile, items, known, loot, money, offers, free, 
     // item's own role and quantity before buying this type again.
     if (!Number.isSafeInteger(count) || count<0 ||
         same.some(x=>known.get(x.guid)?.wcid!==x.wcid)) continue;
-    // An empty pack makes one usable treatment tool worth more than
-    // the usual reserve. Prefer any qualifying kit within budget, then
-    // the least expensive emergency option. Never borrow or barter.
+    // Prefer any qualifying kit within budget. For a first tool outside
+    // the usual reserve, compare quality and the total cash needed.
     const within=cost<=money/5 && money-cost>=reserve;
     const essential=!within && firstKit && currency===0 && cost<money && !count &&
       !stock.kitUses && !stock.healthDoses && row.role==="kit" && row.targetedKit && !row.special &&
@@ -354,12 +355,16 @@ export function trade(vendor, profile, items, known, loot, money, offers, free, 
     if (Number.isSafeInteger(cost) && cost>0 && (within || essential) && (main==null || main>1)) {
       const priority=row.role==="kit" ? (stock.kitUses<6?6:3) :
         row.role==="stamina" && !row.targetedKit ? (stock.staminaDoses?2:4) : 1;
-      const value=essential ? 5+1/(1+cost) : priority+1/(1+cost/(row.targetedKit?row.charges:1));
+      const tier=essential?5:priority;
+      const price=essential ? cost : cost/(row.targetedKit?row.charges:1);
+      const priceScore=1/(1+price);
+      const value=tier+(Number.isFinite(row.quality) ? row.quality*(.9+.1*priceScore) : priceScore);
       if (value<=best) continue;
       best=value;
       const supply=row.role==="kit"?"kits":row.role==="health"?"healthDoses":
         row.targetedKit?"staminaUses":"staminaDoses";
       purchase={kind:"buy",item:i.itemGuid,wcid:i.wcid,currency,money,cost,count,supply,before:stock[supply],
+        ...(Number.isFinite(row.quality) && {quality:Math.round(row.quality*100)}),
         ...(essential && {essential:true})};
     }
   }

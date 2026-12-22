@@ -1,6 +1,7 @@
 // The player has a local sheet, client collision geometry and one journal.
 // Every actionable GUID is rediscovered in this session.
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
+import { treatments } from "./player_treatment.js";
 import { edgeKey, isDropEdge } from "../indoor_router.js";
 import { playerGraph } from "./player_stairs.js";
 import { portalSpaceActive } from "../portal_gate.js";
@@ -30,7 +31,7 @@ import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
 import { origin, prioritize } from "./learning.js";
-import { advance, balance, countSupply, engage, fraction, hostile, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
+import { advance, balance, countSupply, engage, fraction, hostile, needSupply, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
 
 const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
 const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
@@ -77,6 +78,7 @@ export function drivePlayer(c) {
     s.beneficial && s.kind===1 && s.seconds>0 && s.listed!=null && s.listed<=c.stats.vitals[5]?.max
   ).map(s=>inqSkillForSchool(s.school))));
   const inspectCarried=packInspector(h);
+  const care=treatments(c);
   let studyAfter=c.now+60000;
   const practice=c.practice=magicPractice(c,book,issue,request);
   const armor=armorTrial(c,issue);
@@ -340,6 +342,7 @@ export function drivePlayer(c) {
   };
   c.arrived=cell=>{
     interruptedWalks.clear();
+    care.reset();
     trap=obstruction=undefined;
     closeShop("travel");
     dry.end("travel");
@@ -746,12 +749,14 @@ export function drivePlayer(c) {
     checkExitRoom(pose);
     returns=returnRoutes(pose);
     if (c.now-lastSurvey>30000) {
+      const treatments=care.pack(known);
       cap(m.visits,2048); cap(m.places,1024); cap(m.types,512); cap(m.vendors,128); cap(m.portals,128);
       for (const rows of [m.cooldown,m.danger]) for (const key in rows) if (rows[key]<=c.now) delete rows[key];
       const partial=items.filter(partialStack);
       const burden=h.TryGetBurden?.(), goods=earnedItems();
       const coins=balance(h,items,0);
       emit("survey",{...survey,appraised:known.size,carried:items.length,
+        ...(treatments && {treatments}),
         ...(Number.isSafeInteger(burden) && burden>=0 && {burdenPercent:burden}),
         ...(Number.isSafeInteger(coins) && coins>=0 && {coins}),
         spares:goods.size?spareItems(items,known,goods).length:0,
@@ -1245,7 +1250,7 @@ export function drivePlayer(c) {
         return lessonDrop(h,guid,h.TryGetPlayerInventory(),known,c.stats,room,blocked);
       if (type===0x8000)
         return castingDrop(h,guid,h.TryGetPlayerInventory(),known,c.stats,room,book,m.magic?.tools,c.now);
-      return ordinaryDrop(h,guid,items,known,c.stats,room,m.kitTypes);
+      return ordinaryDrop(h,guid,items,known,c.stats,room,m.kitTypes,care.remember);
     };
     // Let the loot loop request an appraisal and apply its normal timeout.
     // Its own recovery, reserved actions and existing profile take precedence.
@@ -1285,6 +1290,7 @@ export function drivePlayer(c) {
   }
   function settle(ok) {
     const p=m.pending;
+    if (p.kind==="heal") care.finish(p,ok,items,known,study.hitAfter(p.sent,12000));
     if (anchor) anchor.at+=healingDelay(p);
     if (p.kind==="merge") {
       stackAfter=c.now+(ok ? 5000 : 30000);
@@ -1812,21 +1818,31 @@ export function drivePlayer(c) {
   function supply() {
     const vital=hp()<.8?1:stam()<.45?3:null;
     if (!vital) return false;
-    function use(row,retry=false) {
-      const kit=row.targetedKit, key="heal:"+row.guid;
+    const urgent=!!(escape || combat.underAttack() || study.hitAfter(c.now-4000,4000) ||
+      (vital===1?hp()<.5:stam()<.2));
+    function use(row,retry=false,count=1,forKit=false) {
+      const kit=row.targetedKit, key="heal:"+row.guid, slot=forKit?3:vital;
       const again=retry && {retry:true,retryUntil:careRetry.until};
       if (retry) m.cooldown.flightRetry=careRetry.until;
-      if (vital===1) careRetry=undefined;
-      issue({kind:"heal",key,item:row.guid,kit,vital,before:c.stats.vitals[vital].current,
+      if (slot===1) careRetry=undefined;
+      issue({kind:"heal",key,item:row.guid,kit,vital:slot,before:c.stats.vitals[slot].current,
+        ...(forKit && {forKit:true}),
+        treatment:care.begin(row,urgent,count),
         ...(escape && {retreat:true}),...(kit && {toolWcid:row.wcid}),...again,
         count:kit?row.charges:row.stackSize},()=>kit?h.UseItemOnTarget(row.guid,h.GetPlayerId()):h.UseObject(row.guid));
       return true;
     }
-    for (const row of known.values()) {
-      if (row.equipMask || blocked("heal:"+row.guid) ||
-          (vital===1 ? row.role!=="health" && row.role!=="kit" : row.role!=="stamina")) continue;
-      if (row.targetedKit && stam()<.1) continue;
-      return use(row);
+    const best=care.choose(known,vital,urgent,row=>!blocked("heal:"+row.guid) && (!row.targetedKit || stam()>=.1));
+    if (best) return use(best.row,false,best.count);
+    // At a quiet stop, a drink can make an otherwise usable health
+    // tool available again. Record only the stamina action. The next
+    // survey must independently establish that healing is possible.
+    if (vital===1 && !urgent && !combat.locked && stam()<.1 && clearSpot(h.snap.pose) &&
+        care.choose(known,1,false,r=>r.targetedKit && !blocked("heal:"+r.guid))) {
+      const pool=c.stats.vitals[3];
+      const drink=care.choose(known,3,false,r=>!r.targetedKit && !blocked("heal:"+r.guid) &&
+        pool.current+r.boost>=.1*pool.max);
+      if (drink) return use(drink.row,false,drink.count,true);
     }
     if (careRetry && escape && vital===1 && hp()<.52 && stam()>=.1 && combat.underAttack() &&
         c.now-careRetry.at>=3000 && c.now-careRetry.at<=30000 && !blocked("flightRetry") &&
@@ -1882,15 +1898,20 @@ export function drivePlayer(c) {
         extra.set(sample.itemGuid,sample.wcid);
         stats.requests++;
       }
-      m.vendors[key].offers=[...offers.values()].filter(i=>i.role).slice(0,16)
-        .map(i=>({role:i.role,wcid:i.wcid,value:i.value,currency:v.alternateCurrencyWcid,at:c.now}));
+      const quotes=care.quotes(v,offers);
+      if (quotes.length) {
+        m.vendors[key].offers=quotes;
+        m.vendors[key].at=c.now;
+        const high=quotes.filter(q=>q.high).length;
+        if (high) stats.highQuality=Math.max(stats.highQuality || 0,high);
+      } else m.vendors[key].offers ??= [];
       stats.stock=Math.max(stats.stock,v.items.length);
       stats.singles=Math.max(stats.singles,singles);
       stats.hints=Math.max(stats.hints,hints);
       stats.appraised=Math.max(stats.appraised,offers.size);
       const matched=[...offers.values()].filter(i=>i.stockReply).length;
       if (matched) stats.stockReplies=Math.max(stats.stockReplies || 0,matched);
-      stats.supplies=Math.max(stats.supplies,m.vendors[key].offers.length);
+      stats.supplies=Math.max(stats.supplies,quotes.length);
       // Allow a promising tool time to answer before spending elsewhere.
       if (awaitingKit && stock.kitUses<6 && until-c.now>9000 && ![...offers.values()].some(i=>i.role==="kit")) return;
       const money=balance(h,items,v.alternateCurrencyWcid);
@@ -1929,7 +1950,16 @@ export function drivePlayer(c) {
         }
         order=lesson?.order;
       }
-      // Let lower quotes arrive before using the opening reserve.
+      // Compare plausible alternatives in the same category before
+      // paying for the first reply. Bound the wait on missing replies.
+      if (order?.supply && !stats.orders && c.now-shop.opened<4500) {
+        const first=offers.get(order.item);
+        if (first && v.items.some(i=>i.itemGuid!==order.item && !offers.has(i.itemGuid) &&
+            i.itemType===first.itemType && i.stackSize===1 && i.value>0 && !i.packSlot &&
+            (i.itemType===32 || i.itemType===128 || m.kitTypes.includes(i.wcid) ||
+              h.TryGetObjectDescFlags(i.itemGuid)&supplyFlags))) return;
+      }
+      // Let other quotes arrive before using the opening reserve.
       if (order?.essential) {
         if (!firstKit || c.now-shop.opened<4500 || (candidate || awaitingKit) && until-c.now>2000) return;
       } else if (order?.kind==="buy" && money-order.cost<shop.reserve) return;
@@ -2156,8 +2186,12 @@ export function drivePlayer(c) {
         const browse=p.kind==="shop" && !m.vendors[key] && p.distance<=18 && c.now-m.progress>120000;
         if (p.kind==="shop" && availableShop(p,key)) {
           const resupply=safeShop(p);
-          if (resupply || !blocked("market") && (browse || p.distance<3))
-            add({...p,key,...(resupply && {resupply:true})},resupply?priorities.peer:m.vendors[key]?20:priorities.newShop);
+          if (resupply || !blocked("market") && (browse || p.distance<3)) {
+            const qualityShop=resupply && m.vendors[key]?.offers?.length ?
+              care.preference(m.vendors[key],r=>needSupply(stock,r),balance(h,items,0),depleted()):0;
+            add({...p,key,...(resupply && {resupply:true}),...(qualityShop && {qualityShop})},
+              resupply?priorities.peer+qualityShop:m.vendors[key]?20:priorities.newShop);
+          }
         }
         if (p.kind==="portal" && c.lastPenalty && !visits.surveyReady()) continue;
         if (p.kind==="portal" && travelReady() && m.portals[key] && visits.repeatable(key,p)) {
