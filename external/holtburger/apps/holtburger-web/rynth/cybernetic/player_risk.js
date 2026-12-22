@@ -119,7 +119,9 @@ export function dangerEstimate(risk,summary,{health=1,group=1}={}) {
   const proven=summary.paid>=3 && summary.paid===summary.bouts && summary.wins===summary.bouts &&
     !summary.health && !summary.danger && !summary.received;
   const casualty=posterior(summary.deaths,summary.bouts);
-  return {outgoing,escape,incoming,casualty,group:risk?.group,exposure,predicted,safety,uncertain,
+  const setbacks=posterior(summary.retreats+summary.deaths,summary.bouts);
+  const heavy=posterior(summary.danger,summary.bouts);
+  return {outgoing,escape,incoming,casualty,setbacks,heavy,group:risk?.group,exposure,predicted,safety,uncertain,
     spike:peak/health,known:!!(exposure && clean || proven)};
 }
 
@@ -131,6 +133,15 @@ export function voluntaryRisk(risk,state) {
   if (vitae>=35 && (!risk?.known || risk.casualty.n<3 || stock<1 && health<.95 ||
       group>1 || risk.safety>.35 || risk.spike>.4 || risk.uncertain>.22 || risk.casualty.mean>.15)) return false;
   if (!risk || risk.exposure<3) return true;
+  // A few paid wins can coexist with frequent withdrawals. While
+  // weakened, pause new pulls for one review when both interruption
+  // and large losses are established and one more observed hard hit
+  // on top of ordinary attrition would reach the retreat threshold.
+  const ready=health>=.95 && stock>=6 && vitae<15 && risk.safety<.52 &&
+    risk.spike<.5 && risk.casualty?.mean<=.1;
+  if (state.recent && !ready && risk.setbacks?.n>=4 &&
+      risk.setbacks.lower>=.2 && risk.heavy?.lower>=.1 && risk.spike>0 &&
+      risk.predicted>0 && health*(1-risk.predicted-risk.spike)<.52) return false;
   const margin=clamp((40-vitae)/20);
   const limit=(.5+.7*margin)*(stock>0 ? 1 : .84);
   return !(risk.safety>=limit || risk.spike>=1 && risk.predicted>.15 ||

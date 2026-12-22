@@ -442,7 +442,11 @@ export function encounters(c,onAttack) {
     const base=update(db.baselines,f.mode,c.now,f.level,0,f);
     if (result==="retreats") flight={at:c.now,row,base};
     db.bouts++;
-    if (result==="wins") lastWin={row,base,at:c.now,wcid:f.wcid,ms:v[index.ms],walk:f.walk,
+    const sample=!f.switched && f.group===1 && f.sample?.parts[1]===f.enemy &&
+      (v[index.landed] || v[index.evaded] || v[index.resisted] || v[index.missed] || v[index.terrain]) ?
+      f.sample : undefined;
+    if (sample && result!=="wins") c.investment?.battle(sample,0,v[index.ms]);
+    if (result==="wins") lastWin={row,base,sample,at:c.now,wcid:f.wcid,ms:v[index.ms],walk:f.walk,
       measured:f.enemy>0 && f.enemy===row.enemy};
   }
   // Charge only this flight. An unexplained reset, transfer or a
@@ -470,7 +474,7 @@ export function encounters(c,onAttack) {
     const mode=modeOf(h.GetCurrentCombatMode?.()) || modeOf(combat.mode);
     if (!fight) {
       fight={at:c.now,hp,max,wcid:actor.wcid,guid:actor.guid,level:c.stats?.level,
-        enemy:actor.level,mode,v:blank()};
+        enemy:actor.level,mode,v:blank(),sample:c.investment?.weapon(actor,mode)};
       const g=c.goal, here=h.snap?.pose?.objCellId;
       if (direct(g) && g.moving && !g.timed && g.guid===actor.guid && g.wcid===actor.wcid &&
           g.level===actor.level && here && !isEnvCellId(here) && actor.objCellId && !isEnvCellId(actor.objCellId) &&
@@ -500,6 +504,7 @@ export function encounters(c,onAttack) {
     if (!win || e.wcid!==win.wcid || c.now-win.at>2500 || !(e.gain>0)) return;
     db.paid++; db.xp+=e.gain;
     if (win.measured) win.row.paidMeasured=(win.row.paidMeasured || 0)+1;
+    if (win.measured && win.sample) c.investment?.battle(win.sample,e.gain,win.ms);
     timedWin(win,c.now);
     for (const {v} of [win.row,win.base]) {
       v[index.paid]++; v[index.xp]+=e.gain; v[index.paidMs]+=win.ms;
@@ -552,7 +557,9 @@ export function encounters(c,onAttack) {
   // existing ranking. Do not add a second XP bonus to the overall score.
   function compare(choices) {
     const first=choices[0], here=h.snap?.pose?.objCellId;
-    if (!direct(first) || !here || isEnvCellId(here) || combat.locked || combat.underAttack?.()) return first;
+    // Legacy contact-ranked scores are not comparable to this timing
+    // diagnostic. Never apply the old binary adjustment to a choice.
+    if (!direct(first) || first.forecast || !here || isEnvCellId(here) || combat.locked || combat.underAttack?.()) return first;
     const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
     const base=db.baselines[mode], level=c.stats?.level;
     if (!valid(base,c.now,level) || !(base.timing?.n>=12)) return first;
@@ -564,13 +571,12 @@ export function encounters(c,onAttack) {
     }
     const initial=duration(first);
     if (!initial) return first;
-    const rank=g=>g.score+(g.forecast?.adjustment || 0);
     let best=first, ratio=1, ms=initial, compared=0;
     for (let i=1;i<choices.length;i++) {
       const g=choices[i];
       if (g.kind!=="hunt" || g.objective || g.plan) break;
-      if (!direct(g) || g.level!==first.level || g.guid===first.guid ||
-          !(Math.abs(rank(first)-rank(g))<=6) || (g.matchup || 0)<Math.min(0,first.matchup || 0)) continue;
+      if (!direct(g) || g.forecast || g.level!==first.level || g.guid===first.guid ||
+          !(Math.abs(first.score-g.score)<=6) || (g.matchup || 0)<Math.min(0,first.matchup || 0)) continue;
       const other=duration(g);
       if (!other) continue;
       compared++;

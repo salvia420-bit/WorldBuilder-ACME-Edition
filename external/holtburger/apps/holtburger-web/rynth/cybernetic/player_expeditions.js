@@ -23,6 +23,9 @@ export function rememberVisit(book,key,record,now) {
       !valid(v) || !(now>=v.at && v.at>=record.at)) return;
   let s=book[key];
   if (!same(s,record)) {
+    // A changed landing needs its own later visit. A stale result
+    // cannot overwrite the old history or pay for a different room.
+    if (s && !(v.at>s.at)) return;
     if (!s && Object.keys(book).length>=limit) {
       let oldest;
       for (const k in book) if (!oldest || book[k].at<book[oldest].at) oldest=k;

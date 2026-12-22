@@ -263,9 +263,10 @@ export function portalVisits(c) {
         m.danger[record.cell]>c.now || m.danger[tile(record.from)]>c.now ||
         p && !(distance(p,record.from)<3)) return false;
     const quote=expeditions.quote(key);
+    if (!quote && m.expeditions?.[key]) return false;
     // A one-off withdrawal can end today's visit. A later, inexpensive
     // return still requires a fresh safety window and sufficient stock.
-    if (quote?.concern || quote?.n>1)
+    if (c.lastPenalty>5 || quote?.concern || quote?.n>1)
       return qualified(key,p,0,quote,Math.max(v.baseline,baseline()));
     if (v.reason!=="returned" || v.risk || !(v.paid>=3 && v.inside>0 && v.duration>=v.inside) ||
         !(v.level>0 && m.level>0) ||
@@ -277,12 +278,28 @@ export function portalVisits(c) {
   // A voluntary search needs a way out. A small, currently visible
   // penalty after recovery need not veto a travel decision. It never
   // changes the opponent limits or the clearance required for the walk.
-  function surveyReady() {
+  function travelWindow() {
     return !!(outdoors(c.bot.host.snap?.pose) && m.discovery?.blocks?.count>=8 &&
       typeof c.bot.host.RecallToLifestone==="function" && !(m.cooldown.recall>c.now) &&
       !(m.cooldown.surveyPortal>c.now) && !m.discovery.outing && !trip && m.lossAt==null &&
       !m.recentDeaths?.some(at=>c.now-at<600000) && (!c.lastPenalty ||
-        m.vitae===c.lastPenalty && m.vitae>0 && m.vitae<=5));
+        m.vitae===c.lastPenalty && m.vitae>0 && m.vitae<15));
+  }
+  // A moderate residual penalty may allow a return to a well sampled
+  // interior only. Keep the general survey closed. Stress the previous
+  // minimum health by the full current penalty and reserve a clear exit.
+  function surveyReady(key) {
+    if (!travelWindow()) return false;
+    if (!(c.lastPenalty>5)) return true;
+    const v=key && m.portals[key]?.visit, last=m.economy?.last;
+    return !!(v?.reason==="returned" && v.level<=m.level && v.paid>=16 &&
+      v.inside>=300000 && v.lowHp-c.lastPenalty>=60 && v.at<=c.now && c.now-v.at<=86400000 &&
+      last?.ms>=REVIEW_MS*.75 && !last.skipped && last.deaths===0 &&
+      last.closed<=c.now && c.now-last.closed<=REVIEW_MS && last.rate>=0 &&
+      !m.recentDeaths?.some(at=>c.now-at<REVIEW_MS) && c.pack?.().kitUses>=12);
+  }
+  function returnValue(q) {
+    return c.lastPenalty>5 ? Math.min(q.lower,q.value)*(1-c.lastPenalty/100) : q.value;
   }
   // A safe, well sampled interior need not lose its value forever
   // because the outdoor run five minutes before it happened to pay well.
@@ -294,7 +311,7 @@ export function portalVisits(c) {
   function qualified(key,p,walk,quote,comparison) {
     const rec=m.portals[key], v=rec?.visit, attempt=m.places[key], death=m.deathSite;
     const lastDeath=m.recentDeaths?.at(-1);
-    if (!surveyReady() || since==null || c.now-since<180000 || !quote?.canRetry ||
+    if (!surveyReady(key) || since==null || c.now-since<180000 || !quote?.canRetry ||
         !(v?.at<=c.now && walk>=0) || quote.concern && !(c.pack?.().kitUses>=6) ||
         !outdoors(rec.from) || !isEnvCellId(rec.cell) || p && !(distance(rec.from,p)<3) ||
         attempt?.failures && (attempt.streak!==0 || attempt.outcome!=="success") ||
@@ -302,7 +319,9 @@ export function portalVisits(c) {
         death && (lastDeath==null || c.now-lastDeath<4*REVIEW_MS) &&
           (isEnvCellId(death.objCellId) ? sameInterior(rec.cell,death) : distance(rec.from,death)<192))
       return false;
-    return quote.value>1.15*60*comparison;
+    const previous=c.lastPenalty>5 ? m.economy.last.rate : 0;
+    if (c.lastPenalty>5 && (m.expeditions[key]?.deaths!==0 || m.expeditions[key]?.streak>1)) return false;
+    return returnValue(quote)>1.15*Math.max(previous,60*comparison);
   }
   function endSearch(reason) {
     if (!lead) return;
@@ -313,6 +332,7 @@ export function portalVisits(c) {
   }
   function bearing(key,pose,track,eligible) {
     const rec=m.portals[key], p=rec?.from || m.discovery.openings?.[key], a=m.portalFacts?.[key];
+    if (c.lastPenalty>5 && (!rec || !surveyReady(key))) return;
     if (!outdoors(p) || !a?.wcid || key!=="portal:"+a.wcid+":"+tile(p) ||
         rec && rec.wcid!==a.wcid || !(a.at<=c.now && c.now-a.at<=86400000) ||
         m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now || m.danger[tile(p)]>c.now ||
@@ -325,14 +345,14 @@ export function portalVisits(c) {
     if (rec ? !(walk<=.75*REVIEW_MS) || !repeatable(key,p,walk) : !eligible?.(key,p)) return;
     const [x,y]=worldXY(p.objCellId,p.x,p.y);
     const quote=rec && expeditions.quote(key,walk);
-    return {key,x,y,d,repeat:!!rec,...(quote && {value:Math.round(quote.value),walk})};
+    return {key,x,y,d,repeat:!!rec,...(quote && {value:Math.round(returnValue(quote)),walk})};
   }
   // A witnessed return earns priority over another optional stop only
   // while the same entrance still pays for the remaining walk. Asking
   // about it never starts a search or renews the progress clock.
   function returning(pose,track) {
     if (!lead?.repeat || c.now-lead.at>=90000 || c.now-lead.start>=lead.budget ||
-        !surveyReady() || m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
+        !surveyReady(lead.key) || m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
     return !!bearing(lead.key,pose,track);
   }
   // Several entrances can share the same tile. A previous crossing
@@ -340,7 +360,7 @@ export function portalVisits(c) {
   // a different search. This cannot select or renew the search.
   function deferTransfer(from,pose,track,eligible) {
     if (!lead || c.now-lead.at>=90000 || c.now-lead.start>=lead.budget || !outdoors(from) ||
-        !surveyReady() || m.cooldown.portal>c.now ||
+        !surveyReady(lead.key) || m.cooldown.portal>c.now ||
         m.cooldown.untriedPortal>c.now && !(c.goal?.untried || c.goal?.repeatVisit)) return false;
     const p=m.portals[lead.key]?.from || m.discovery.openings?.[lead.key];
     if (!outdoors(p) || !(distance(p,from)<=48)) return false;
@@ -355,7 +375,7 @@ export function portalVisits(c) {
   // A remembered appraisal supplies a bearing, never a portal action.
   // Reacquire the actual object under a fresh appraisal to attempt use.
   function direction(pose,track,eligible,continueOnly=false) {
-    if (continueOnly && !lead || !surveyReady() ||
+    if (continueOnly && !lead || !travelWindow() ||
         m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
     const db=m.discovery;
     if (lead) {
@@ -388,6 +408,7 @@ export function portalVisits(c) {
     const distant=!best.repeat && best.d>144;
     if (distant) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,
+      ...(c.lastPenalty>5 && {residual:c.lastPenalty}),
       ...(best.repeat && {expected:best.value,approach:best.walk,budget}),...(distant && slow && {pace:slow})});
     return best;
   }

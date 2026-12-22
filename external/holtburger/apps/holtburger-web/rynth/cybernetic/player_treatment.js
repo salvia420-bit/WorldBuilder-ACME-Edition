@@ -129,6 +129,7 @@ export function treatments(c) {
       }
     }
     p.measured={gain:delta,...(pool.current===max && {capped:true})};
+    if (pool.current<max) c.investment?.treatment(row,slot,urgent,ms,delta,max);
   }
   // Compare stock against the same half-pool wound under pressure.
   // Keep a little weight on a deeper deficit to distinguish strong

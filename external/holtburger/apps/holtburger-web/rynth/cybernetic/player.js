@@ -18,7 +18,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
-import { closesOn, drySearch, fieldPressure, frontierChoice, interruptedApproaches, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
+import { closesOn, deferFrontier, drySearch, fieldPressure, frontierChoice, interruptedApproaches, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, reportsContact } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonOffer, lessonRoom, spellbook } from "./player_book.js";
@@ -34,7 +34,8 @@ import { origin } from "./learning.js";
 import { economy, walkingCost } from "./player_economy.js";
 import { marketStudy, resupplyPlan } from "./player_supply.js";
 import { strategy } from "./player_strategy.js";
-import { advance, balance, countSupply, engage, fraction, hostile, needSupply, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
+import { investment } from "./player_returns.js";
+import { advance, balance, countSupply, engage, fraction, healingSkill, hostile, needSupply, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
 
 const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
 const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
@@ -149,6 +150,8 @@ export function drivePlayer(c) {
   let stackAfter=0, stock=supplyStock(), carriedHealth=false, carriedStamina=false;
   let lootHold, stalledFoe, closestPortal, closestStone, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
+  const instrument=()=>items.find(i=>i.equipMask & (0x100000|0x400000|0x2000000));
+  const earnings=c.investment=investment(c,()=>known.get(instrument()?.guid),healingSkill);
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
   const blocked = key => m.cooldown[key] > c.now;
   let preparing, otherShop;
@@ -247,6 +250,7 @@ export function drivePlayer(c) {
       distance(g.hop,h.snap.pose) : undefined;
     emit("outcome",{kind:g.kind,key:g.key,outcome,duration,...(reason && {reason}),
       ...(g.obstructions && {obstructions:g.obstructions}),
+      ...(g.frontierDelay && {frontierDelay:g.frontierDelay}),
       ...(deferred && {deferred:true}),
       ...(afterHop<=150 && {afterHop:Math.round(afterHop*10)/10}),
       ...(g.errorCode && {errorCode:g.errorCode})});
@@ -1645,6 +1649,7 @@ export function drivePlayer(c) {
     if (careRetry && (c.now-careRetry.at>30000 || c.now<careRetry.at || hp()>=.52 || !combat.underAttack()))
       careRetry=undefined;
     const pressured=escape || combat.locked || combat.underAttack();
+    earnings.mana(continuous,!!rest && !pressured);
     const health=c.stats.vitals[1].current;
     if (pressured || isEnvCellId(pose.objCellId) || health<lastHealth) stableSince=undefined;
     else stableSince ??= c.now;
@@ -2274,7 +2279,7 @@ export function drivePlayer(c) {
               resupply?priorities.peer+qualityShop:m.vendors[key]?20:priorities.newShop);
           }
         }
-        if (p.kind==="portal" && c.lastPenalty && !visits.surveyReady()) continue;
+        if (p.kind==="portal" && c.lastPenalty && !visits.surveyReady(key)) continue;
         if (p.kind==="portal" && travelReady() && m.portals[key] && visits.repeatable(key,p)) {
           if (!entranceDelay(p,key)) add({...p,key,repeatVisit:true},96);
         } else if (p.kind==="portal" && !m.portals[key] && travelReady()) {
@@ -2807,8 +2812,11 @@ export function drivePlayer(c) {
       const clearance=(g.frontier?.block!=null || g.frontier?.continuing || g.avoidedRecent || g.detourHeading ||
         !g.narrow && needsSpace()) && isFreeWalk(g) ? 48 : 14;
       if (crossings(pose,step,hard,clearance,g.challenge && g.guid)) {
-        if (clearance===48 && fieldWalk(g) && !g.frontier?.entrance)
+        if (clearance===48 && fieldWalk(g) && !g.frontier?.entrance) {
           g.obstructions=interruptedWalks.mark(c.now,pose,step,hard);
+          if (g.obstructions && g.frontier?.block!=null)
+            g.frontierDelay=deferFrontier(m,pose,g,c.now);
+        }
         return c.finish("unsafe","hazard");
       }
     }
@@ -2873,7 +2881,7 @@ export function drivePlayer(c) {
     if (g.kind==="portal") {
       if (target?.kind!=="portal" || objectKey(target)!==g.key || target.wcid!==g.wcid) return c.finish("lost");
       if (c.lastPenalty && !g.departure && !outdoorExit(target,g.key) &&
-          !((g.untried || g.repeatVisit) && visits.surveyReady())) return c.finish("interrupted");
+          !((g.untried || g.repeatVisit) && visits.surveyReady(g.key))) return c.finish("interrupted");
       if (g.departure && (!visits.leave() || !clearDeparture(target) ||
           !c.portalBook.read(target,g.key,undefined,true))) return c.finish("interrupted");
       if (!c.portalBook.allows(g.key,g.recheck)) return c.finish("interrupted");
@@ -3223,9 +3231,9 @@ export function drivePlayer(c) {
       const equip=!m.armorTrial && upgrade(items,known,c.stats,blocked);
       if (equip && !combat.underAttack()) return issue({kind:"equip",key:"equip:"+equip.guid,
         wcid:known.get(equip.guid).wcid,...equip},()=>h.SetWielded(equip.guid,equip.mask));
-      const weapon=items.find(i=>i.equipMask & (0x100000|0x400000|0x2000000));
+      const weapon=instrument();
       const first=advance(c.stats,known.get(weapon?.guid)?.skill || weapon?.weaponSkill,blocked,
-        {...practice.needs(),...training.needs()},m.training?.returns,training.upkeep());
+        {...practice.needs(),...training.needs()},m.training?.returns,training.upkeep(),earnings.values());
       if (first) {
         // Catch up after a windfall in small batches. Every step still
         // requires a changed rank and a fresh cost on the character sheet.

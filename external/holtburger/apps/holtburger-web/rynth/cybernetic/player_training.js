@@ -144,9 +144,13 @@ export function skillTraining(c,issue,owned) {
         if (a?.id===p.via && a.until>rank) a.until--;
         if (goal?.until>rank) goal.until--;
       }
-      if (ok) protection.purchase(p,gain);
+      if (ok) {
+        protection.purchase(p,gain);
+        c.investment?.bought(p,gain);
+      }
       return;
     }
+    if (p.kind==="cast") c.investment?.cast(p,ok);
     const a=m.training?.practice;
     if (a && p.kind==="cast" && ok && !p.interrupted && !p.refused && valid(p.debit) &&
         Number.isSafeInteger(p.sent) && p.sent>=a.since && p.sent<=c.now) {

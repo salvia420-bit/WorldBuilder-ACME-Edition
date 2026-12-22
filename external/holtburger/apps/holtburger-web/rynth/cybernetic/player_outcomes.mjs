@@ -189,7 +189,20 @@ function rankReport(state,name,age) {
     }
     defences.push(data);
   }
-  return {...(prices.length && {rankReturns:prices}),...(defences.length && {defences})};
+  const taskReturns=[];
+  for (const t of Object.values(state?.productivity || {}).slice(0,8)) {
+    const a=t?.live,r=t?.last;
+    if (!Number.isSafeInteger(a?.id) || a.id<=0 ||
+        !["weapon","treatment","casting","conservation"].includes(a.kind)) continue;
+    const q={kind:a.kind,...name(a.id),ageSeconds:age(a.at),base:amount(a.base),
+      observations:amount(a.n),prior:amount(t.before?.n)};
+    if (r) q.comparison={ageSeconds:age(r.at),matched:amount(r.pairs),groups:amount(r.groups),
+      spent:amount(r.spent),points:amount(r.points),unit:t.unit==="mana"?"mana":"ms",
+      saved:Number.isSafeInteger(r.saved)?r.saved:null,exposure:amount(r.exposure)};
+    taskReturns.push(q);
+  }
+  return {...(prices.length && {rankReturns:prices}),...(defences.length && {defences}),
+    ...(taskReturns.length && {taskReturns})};
 }
 
 // Only the operator reads display names. Four indexed tail reads and

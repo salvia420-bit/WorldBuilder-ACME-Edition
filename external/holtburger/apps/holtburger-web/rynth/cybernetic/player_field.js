@@ -357,20 +357,54 @@ function frontierMargin(m,x,y,now,siteLevel,avoid) {
   if (length>=.25) return {x:48*dx/Math.max(1,length),y:48*dy/Math.max(1,length)};
 }
 
+function setAside(f,now,blocked=false) {
+  f.misses.push({block:f.block,at:now,...(blocked && {blocked:true})});
+  if (f.misses.length>16) f.misses.shift();
+  delete f.retries;
+  delete f.block;
+}
+
+// A series of confirmed obstructions on the same outward approach is
+// stronger evidence than elapsed time alone. Stop aiming at this block
+// briefly. Never label it visited, close an entrance or ban a passage.
+export function deferFrontier(m,pose,g,now) {
+  const f=m.discovery?.frontier,map=m.discovery?.blocks,step=g?.frontier;
+  if (!map?.words || !validBlock(f?.block) || !Array.isArray(f.misses) ||
+      !pose?.objCellId || isEnvCellId(pose.objCellId) || pose.cellResolved===false ||
+      !(f.start<=f.at && f.at<=now && now-f.at<75000 && now-f.start<600000) ||
+      knownBlock(map,f.block) || step?.block!==f.block || !(step.gain>0) ||
+      g.kind!=="scout" || !g.objCellId || isEnvCellId(g.objCellId) || g.guid || g.relief ||
+      g.objective || g.plan || g.departure || g.returnPortal || g.detourHeading ||
+      step.entrance || step.supplier || step.fieldReturn || step.continuing || step.harvest ||
+      step.crossing && landblockOf(g.objCellId)!==f.block || !(g.obstructions>0)) return;
+  const [x,y]=position(pose), d=Math.hypot(f.x-x,f.y-y);
+  if (!Number.isFinite(d) || !(d<=f.best+360)) return;
+  const progress=Math.max(f.at,map.last ?? 0,m.economy?.productive ?? m.metrics?.lastXpMs ?? 0);
+  let r=f.retries;
+  if (r && now===r.at) return;
+  if (!r || now<r.at || now-r.start>=90000 || progress>r.start || d<=r.best-12)
+    r=f.retries={at:now,start:now,best:d,n:0};
+  r.at=now;
+  r.n++;
+  if (r.n<3 || now-r.start<10000) return;
+  setAside(f,now,true);
+  return {interruptions:r.n,ms:now-r.start};
+}
+
 function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
   const db=m.discovery,map=db.blocks,bearing=m.bearing;
   const a=Math.floor(x/192), b=Math.floor(y/192);
   const f=db.frontier ??= {misses:[]};
-  f.misses=f.misses.filter(r=>r.at<=now && now-r.at<900000 && !knownBlock(map,r.block));
+  f.misses=f.misses.filter(r=>r.at<=now && now-r.at<(r.blocked?180000:900000) && !knownBlock(map,r.block));
   const gap=(u,v)=>Math.hypot(u-x,v-y);
   if (validBlock(f.block) && !knownBlock(map,f.block) && Number.isFinite(f.x) && Number.isFinite(f.y) &&
       !openSea(session,f.x,f.y) && f.at<=now && f.at>=f.start && now-f.start<600000 && gap(f.x,f.y)<=f.best+360) {
     const d=gap(f.x,f.y);
     if (d<=f.best-12) {f.at=now;f.best=d;}
     if (now-f.at<75000) return f;
-    f.misses.push({block:f.block,at:now});
-    if (f.misses.length>16) f.misses.shift();
+    setAside(f,now);
   }
+  delete f.retries;
   delete f.block;
   delete f.margin;
   delete f.yieldShift;
@@ -660,9 +694,8 @@ export function onwardChoice(choices,m,pose,now,siteLevel,session) {
   }
   const prior=along(first);
   if (prior>=.5) return first;
-  const rank=g=>g.score+(g.forecast?.adjustment || 0);
   const budget=t?28:cheap?24:24*unit((now-blocks.last-300000)/600000);
-  let best=first, score=rank(first), compared=0, bonus=0;
+  let best=first, score=first.score, compared=0, bonus=0;
   for (let i=1;i<choices.length;i++) {
     const g=choices[i];
     if (!["hunt","revisit","scout"].includes(g.kind) || !ordinary(g)) break;
@@ -671,7 +704,7 @@ export function onwardChoice(choices,m,pose,now,siteLevel,session) {
     if (!(forward>=.35 && forward-prior>=.5)) continue;
     compared++;
     const gain=Math.round(budget*unit((forward-prior)/1.5));
-    if (rank(g)+gain>score) {score=rank(g)+gain;best=g;bonus=gain;}
+    if (g.score+gain>score) {score=g.score+gain;best=g;bonus=gain;}
   }
   if (compared) best.course={compared,bonus,changed:best!==first};
   return best;

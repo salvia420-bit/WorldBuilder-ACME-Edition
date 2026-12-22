@@ -14535,6 +14535,8 @@ test("expedition clock charges the whole trip once, tracks changing returns and 
   assert.equal(a.history.xp,visit.xp);
   assert.equal(destination(a,now+10*REVIEW_MS).blocked,false);
   const copy=structuredClone(db);
+  assert.equal(rememberVisit(copy,key,{...b,cell:prior.cell+5},now),undefined);
+  assert.deepEqual(copy,db);
   rememberVisit(copy,key,{...b,cell:prior.cell+5,visit:{...visit,at:now+1}},now+1);
   assert.equal(copy[key].history.n,1);
   assert.equal(db[key].history.n,2);
@@ -15358,4 +15360,529 @@ test("economic clock keeps every XP gain while small incidental receipts do not 
   assert.equal(d.productive,m.elapsed);
   assert.equal(d.ledger.xp,2252);
   assert.equal(d.ledger.linked,110);
+});
+import { investment, marginalReturn, rankValue } from "../rynth/cybernetic/player_returns.js";
+import { healingSkill } from "../rynth/cybernetic/player_policy.js";
+
+function measuredStudent(id=740) {
+  const f=student(), {memory:m,c,stats,skills}=f;
+  stats.unspentXp=30000;
+  skills[id]={training:2,base:40,current:45,nextCost:100,ranks:10};
+  m.economy={ledger:{paid:15,linked:25000,ms:900000},delay:{}};
+  const implement={skill:id,guid:90997813,wcid:311,damage:24,variance:.34};
+  const i=c.investment=investment(c,()=>implement,healingSkill);
+  function bout({actor={},mode=2,xp=1000,ms=10000,change=()=>{}}={}) {
+    const sample=i.weapon({level:15,wcid:188,distance:3,...actor},mode);
+    c.now+=ms;
+    change();
+    i.battle(sample,xp,ms);
+  }
+  function block(n=8,props) {for (let k=0;k<n;k++) bout(props);}
+  const buy=fn=>paidRank(f,{group:"skills",id},fn);
+  return {...f,implement,i,bout,block,buy,row:()=>m.training?.productivity?.["weapon/"+id]};
+}
+
+test("skill return compares productive time within matched tasks and discounts noisy evidence",()=>{
+  const f=measuredStudent(),{memory:m,skills,c,i,block,buy,row}=f;
+  block();
+  block(10,{actor:{wcid:77},ms:50000});
+  buy();
+  block(7,{ms:5000});
+  assert.deepEqual(i.values(),{});
+  block(12,{actor:{wcid:78},ms:2000});
+  assert.deepEqual(i.values(),{});
+  block(1,{ms:5000});
+  const r=row();
+  assert.deepEqual(marginalReturn(r.before,r.live),{groups:1,pairs:8,saved:20000,exposure:40000});
+  assert.equal(r.last.spent,100);
+  assert.equal(i.values()["skills:740"].weight,1.25);
+  assert.equal(f.events.filter(([t])=>t==="skill-return").length,1);
+  assert.ok(!JSON.stringify(r).includes(String(f.implement.guid)));
+  assert.deepEqual(investment({...c,memory:structuredClone(m)},()=>f.implement,healingSkill).values(),i.values());
+  m.economy.ledger.paid=3;
+  assert.deepEqual(i.values(),{});
+  m.economy.ledger.paid++;
+  skills[740].nextCost=20000;
+  assert.ok(i.values()["skills:740"].weight<1.05);
+  skills[740].current++;
+  assert.deepEqual(i.values(),{});
+  skills[740].current--;
+  c.now+=7200001;
+  assert.deepEqual(i.values(),{});
+  block(1);
+  assert.equal(row().live.n,1);
+  const g=measuredStudent();
+  g.block();
+  g.buy();
+  g.block(4,{xp:500});
+  g.block(4,{xp:1550});
+  assert.equal(g.row().last.saved,0);
+  assert.equal(g.i.values()["skills:740"].weight,1);
+});
+
+test("skill return rejects a different task, tool, class, sheet, or unconfirmed debit",()=>{
+  for (const mode of ["debit","class","level","rank","base","bonus","damage","variance","id",
+      "enemy","higher","mode","range","variable","interrupted","late","changed","no weapon","untrained"]) {
+    const f=measuredStudent(),{memory:m,c,i,skills,stats,implement:w,block,buy}=f;
+    const s=skills[740];
+    block();
+    buy((r,p)=>{
+      if (mode==="debit") stats.unspentXp++;
+      if (mode==="class") r.training++;
+      if (mode==="interrupted") p.interrupted=true;
+      if (mode==="late") c.now+=9001;
+    });
+    const props={actor:{}};
+    if (mode==="level") stats.level++;
+    if (mode==="rank") s.ranks++;
+    if (mode==="base") {s.base++;s.current++;}
+    if (mode==="bonus") s.current++;
+    if (mode==="damage") w.damage++;
+    if (mode==="variance") w.variance=.28;
+    if (mode==="id") w.wcid++;
+    if (mode==="enemy") props.actor.wcid=189;
+    if (mode==="higher") props.actor.level=16;
+    if (mode==="range") props.actor.distance=14;
+    if (mode==="mode") props.mode=4;
+    if (mode==="variable") m.types={188:{variable:true}};
+    if (mode==="changed") props.change=()=>w.guid++;
+    if (mode==="no weapon") w.guid=0;
+    if (mode==="untrained") s.training=1;
+    block(8,{ms:2000,...props});
+    assert.deepEqual(i.values(),{},mode);
+  }
+});
+
+test("skill return includes failed work and prices successive increases without clearing prior debits",()=>{
+  const {block,buy,stats,row,i}=measuredStudent();
+  block();
+  buy();
+  stats.skills[740].nextCost=150;
+  buy();
+  block(8,{xp:0});
+  assert.equal(row().last.spent,250);
+  assert.equal(row().last.points,2);
+  assert.equal(row().last.saved,-80000);
+  const v=i.values()["skills:740"];
+  assert.equal(v.weight,.75);
+  assert.ok(v.hourly<0);
+  assert.equal(rankValue({...row().last,pairs:7},25000,100),undefined);
+  assert.equal(rankValue({...row().last,spent:0},25000,100),undefined);
+  assert.equal(rankValue(row().last,0,100),undefined);
+  assert.equal(rankValue(row().last,25000,0),undefined);
+});
+
+test("skill return influences only eligible quotes and never overrides a reserve or a block",()=>{
+  const f=measuredStudent(),{stats,skills,i,block,buy}=f;
+  block();
+  buy();
+  block(8,{ms:2000});
+  skills[healingSkill]={...skills[740],nextCost:46};
+  assert.equal(advance(stats,740,()=>false).id,healingSkill);
+  const choice=(id=740,deny=()=>false,q=i.values())=>advance(stats,id,deny,{},undefined,{},q);
+  assert.equal(choice().id,740);
+  assert.equal(choice().cost,100);
+  assert.equal(choice().returnWeight,12500);
+  assert.equal(choice(null).id,healingSkill);
+  assert.equal(choice(740,k=>k==="skills:740").id,healingSkill);
+  assert.equal(choice(740,()=>false,{"skills:740":{weight:NaN}}).id,healingSkill);
+  stats.unspentXp=99;
+  assert.equal(choice(),undefined);
+  stats.unspentXp=100;
+  skills[healingSkill].nextCost=39;
+  assert.equal(choice(740,()=>false,{"skills:740":{weight:900}}).id,healingSkill);
+});
+
+test("skill return keeps both summary tables bounded over repeated observations",()=>{
+  const {skills,c,memory:m,i}=measuredStudent();
+  for (let id=740;id<=750;id++) {
+    skills[id]={...skills[740]};
+    for (let x=0;x<12;x++) {
+      c.now++;
+      i.task("casting",id,[x],1,1000);
+    }
+  }
+  for (let k=0;k<480;k++) i.task("casting",750,[11],1,1000);
+  const a=m.training.productivity;
+  assert.equal(Object.keys(a).length,8);
+  assert.equal(a["casting/740"],undefined);
+  const tasks=a["casting/750"].live.tasks;
+  assert.equal(Object.keys(tasks).length,8);
+  assert.equal(tasks[0],undefined);
+  assert.ok(tasks[11].n<=48);
+  assert.equal(rateEstimate(tasks[11]).rate,3600);
+});
+test("skill return measures clean kit outcomes at equal urgency and counts spent failures",()=>{
+  const f=measuredStudent(healingSkill),{c,i,memory:m,stats,buy}=f;
+  const t=treatments(c);
+  function use(delta,urgent=false,spent=true) {
+    const item={guid:77539211,wcid:869,role:"kit",targetedKit:true,multiplier:1.5,boost:12,charges:16};
+    const left={...item,charges:spent?15:16};
+    const pool=stats.vitals[1]={max:100,current:42};
+    const p={item:item.guid,before:42,count:16,vital:1,sent:c.now,treatment:t.begin(item,urgent)};
+    c.now+=delta?2000:9500;
+    pool.current+=delta;
+    t.finish(p,delta>0,[left],new Map([[item.guid,left]]),false);
+  }
+  for (let n=0;n<7;n++) use(15);
+  use(0);
+  assert.equal(m.economy.delay.treatment.n,7);
+  buy();
+  for (let n=0;n<8;n++) {
+    use(30,true);
+    use(58);
+    use(42,false,false);
+  }
+  assert.deepEqual(i.values(),{});
+  for (let n=0;n<8;n++) use(34);
+  const row=m.training.productivity["treatment/"+healingSkill];
+  assert.equal(row.before.n,8);
+  assert.equal(row.live.n,16);
+  assert.equal(row.last.pairs,8);
+  assert.ok(row.last.saved>0);
+  assert.ok(i.values()["skills:"+healingSkill].weight>1);
+});
+
+test("skill return separates school success, tool changes, fizzles and verified mana savings",()=>{
+  const f=measuredStudent(740),{c,i,memory:m,stats,skills,buy,policy}=f;
+  skills[32]={...skills[740]};
+  m.training={practice:{id:740,since:c.now}};
+  function cast(props={},ok=true) {
+    const p={kind:"cast",magic:true,id:601,tool:721,form:2,listed:16,debit:15,
+      school:3,modifier:.12,sent:c.now,...props};
+    c.now+=2000;
+    policy.result(p,ok);
+  }
+  for (let k=0;k<8;k++) {
+    cast();
+    cast({interrupted:true});
+    cast({travel:true});
+    cast({refused:true,code:0x0400},false);
+    cast({refused:true,code:0x0402},false);
+  }
+  buy();
+  paidRank(f,{group:"skills",id:32});
+  for (let k=0;k<8;k++) cast({modifier:.18,debit:4});
+  assert.deepEqual(i.values(),{});
+  for (let k=0;k<8;k++) cast({debit:6});
+  assert.ok(i.values()["skills:32"].weight>1);
+  const con=m.training.productivity["conservation/740"];
+  assert.equal(con.before.n,8);
+  assert.equal(con.last.saved,29);
+  assert.equal(con.unit,"mana");
+  assert.equal(i.values()["skills:740"],undefined);
+  stats.vitals[5]={max:100,current:10};
+  const regen=()=>{i.mana(true,true);c.now+=5100;stats.vitals[5].current+=2;i.mana(true,true);};
+  regen();
+  i.mana(false,true);
+  m.pending={kind:"cast"};
+  regen();
+  assert.equal(m.economy.delay.mana.n,1);
+  delete m.pending;
+  regen();
+  assert.ok(i.values()["skills:740"].weight>1);
+  assert.equal(i.values()["skills:32"].weight,1.25);
+});
+
+test("skill return uses measured recovery delays for proved defence trials with current bonuses",()=>{
+  const f=measuredStudent(),{c,i,memory:m,stats}=f;
+  const q={id:740,at:1200,gain:2,spent:110,before:{id:740,level:stats.level,training:2,
+    bonus:5,base:38,start:200},last:{at:9000,pairs:14,saved:30}};
+  m.training={reviews:{melee:q}};
+  assert.deepEqual(i.values(),{});
+  m.economy.delay.health=100000;
+  assert.ok(i.values()["skills:740"].weight>1);
+  c.pack=()=>({kitUses:9});
+  assert.deepEqual(i.values(),{});
+  m.economy.delay.treatment={at:5000,n:3,pool:1.2,ms:3000};
+  const v=i.values()["skills:740"];
+  assert.ok(v.weight>1 && v.weight<1.25);
+  q.invalid=true;
+  assert.deepEqual(i.values(),{});
+  q.invalid=false;
+  stats.skills[740].current++;
+  assert.deepEqual(i.values(),{});
+});
+import { deferFrontier } from "../rynth/cybernetic/player_field.js";
+
+test("frontier interruptions defer one blocked destination and only temporarily",()=>{
+  const {m,pose,north,south,now,choose}=openMargins();
+  const pick=choose(), f=m.discovery.frontier;
+  assert.equal(pick,south);
+  const count=m.discovery.blocks.count, block=f.block;
+  const g={...pick,obstructions:2};
+  assert.equal(deferFrontier(m,pose,g,now+2000),undefined);
+  assert.equal(deferFrontier(m,pose,g,now+2000),undefined);
+  assert.equal(f.retries.n,1);
+  assert.equal(deferFrontier(m,pose,g,now+9000),undefined);
+  const copy=structuredClone(m);
+  const review=deferFrontier(copy,pose,g,now+16000);
+  assert.deepEqual(review,{ms:14000,interruptions:3});
+  assert.equal(deferFrontier(copy,pose,g,now+16000),undefined);
+  const next=copy.discovery.frontier;
+  assert.equal(next.block,undefined);
+  assert.deepEqual(next.misses,[{block,at:now+16000,blocked:true}]);
+  const select=at=>frontierChoice(south,[south,north],copy,pose,at,()=>true);
+  assert.equal(select(now+17000),north);
+  assert.notEqual(next.block,block);
+  assert.equal(copy.discovery.blocks.count,count);
+  // Neither outside check marks terrain occupied. The earlier choice
+  // becomes eligible again after the short warning expires.
+  assert.equal(select(now+196000),south);
+  assert.equal(next.block,block);
+  assert.ok(!next.misses.some(r=>r.block===block));
+  assert.equal(copy.discovery.blocks.count,count);
+});
+
+test("frontier interruptions respect fresh evidence, trip intent, crossings and progress",()=>{
+  for (const mode of ["one","duplicate","short","stale","future","progress","nearer","new block","earnings",
+      "visited","unconfirmed","cross","destination","deviation","hunt","portal","return","stock","plan",
+      "relief","detour","inside","unresolved","bound"]) {
+    const {m,pose,now,choose}=openMargins();
+    const g={...choose(),obstructions:1}, f=m.discovery.frontier;
+    const block=f.block;
+    if (mode==="bound") f.misses=Array.from({length:16},(_,i)=>({block:128+i,at:now-46000}));
+    deferFrontier(m,pose,g,now+1000);
+    if (mode!=="one") deferFrontier(m,pose,g,now+3500);
+    const until=now+(mode==="short"?8000:mode==="duplicate"?3500:mode==="stale"?78000:22000);
+    if (mode==="progress") f.at=now+4000;
+    if (mode==="future") f.at=until+1;
+    if (mode==="nearer") pose.y-=24;
+    if (mode==="new block") m.discovery.blocks.last=now+4000;
+    if (mode==="earnings") m.economy={productive:now+4000};
+    if (mode==="visited") occupyLandblock(m,{...pose,objCellId:block*65536+1},now+3000);
+    if (mode==="unconfirmed") delete g.obstructions;
+    if (mode==="cross") g.frontier.crossing=true;
+    if (mode==="destination") g.frontier.block++;
+    if (mode==="deviation") g.frontier.gain=-4;
+    if (mode==="hunt") g.frontier.harvest=true;
+    if (mode==="portal") g.frontier.entrance="test";
+    if (mode==="return") g.frontier.fieldReturn=true;
+    if (mode==="stock") g.frontier.supplier=true;
+    if (mode==="plan") g.plan=true;
+    if (mode==="relief") g.relief=true;
+    if (mode==="detour") g.detourHeading={};
+    if (mode==="inside") pose.objCellId=0x41410108;
+    if (mode==="unresolved") pose.cellResolved=false;
+    const outcome=deferFrontier(m,pose,g,until);
+    assert.equal(!!outcome,mode==="bound",mode);
+    assert.equal(f.misses.length,mode==="bound"?16:0,mode);
+    if (!outcome) assert.equal(f.block,block);
+    else assert.equal(f.misses.at(-1).block,block);
+  }
+});
+test("recent costly mixed outcomes can pause a voluntary pull even after some paid wins",()=>{
+  for (const mode of ["repeated","depleted","well","restored","dangerous","injured","weak hits","rare","low injury","large quote","few","elapsed",
+      "class change","level","style","variable","stale","new type","unmatched","range","estimate"]) {
+    const m=freshMemory(498), now=3000000;
+    m.level=18;m.elapsed=now;
+    const c={now,memory:m,emit(){}}, e=economy(c);
+    const v=Array(33).fill(0);
+    v[0]=8; v[1]=v[6]=3; v[2]=5; v[5]=80000; v[7]=mode==="large quote"?3000000:3000;
+    v[8]=25000; v[9]=3000; v[12]=4; v[13]=40;
+    if (mode==="rare") {v[2]=1; v[1]=7;}
+    if (mode==="low injury") v[12]=1;
+    if (mode==="few") {v[0]=3;v[2]=2;v[1]=v[6]=1;v[12]=2;}
+    const hit=mode==="weak hits"?3:mode==="dangerous"?54:30;
+    const row={at:now-5000,level:18,v,enemy:mode==="estimate"?0:14};
+    m.types={177:{level:14}};
+    m.encounters={profiles:{"177/2":row},mode:2,baselines:{}};
+    if (mode!=="unmatched") {
+      row.sources={magic:[8,0,0,0,8*hit,0,80*hit,8]};
+      const r={sources:row.sources};
+      for (let j=0;j<8;j++) riskSample(r,{mode:"magic",outcome:"hit",damage:hit},100);
+      learnRisk(row,r);
+    }
+    const actor={wcid:177,level:14,distance:18};
+    if (mode==="elapsed") row.at=now-REVIEW_MS;
+    if (mode==="stale") row.at=now-3600000;
+    if (mode==="class change") actor.level=15;
+    if (mode==="level") row.level=17;
+    if (mode==="style") m.encounters.mode=4;
+    if (mode==="variable") m.types[177].variable=true;
+    if (mode==="new type") actor.wcid++;
+    if (mode==="range") actor.distance=49;
+    if (mode==="estimate") {actor.estimate=14;delete actor.level;}
+    const state={health:mode==="injured" ? .85 : 1,stock:mode==="depleted"?0:20,group:1,
+      vitae:["well","depleted"].includes(mode)?0:["restored","dangerous","injured"].includes(mode)?8:16};
+    assert.equal(e.safe(actor,state),!["repeated","depleted","large quote","range","estimate","dangerous","injured"].includes(mode),mode);
+  }
+});
+function moderateReturn() {
+  const f=revisitableField(),{c,now,visit,memory:m}=f;
+  c.lastPenalty=m.vitae=11;
+  m.economy.last={ms:REVIEW_MS,closed:now-160000,rate:18000,deaths:0};
+  m.recentDeaths=[now-REVIEW_MS*2];
+  visit.at=now-2*REVIEW_MS-20000;
+  f.prior.at=visit.at-visit.inside;
+  Object.assign(visit,{paid:32,xp:72000,lowHp:79,risk:true,baseline:900});
+  c.pack=()=>({kitUses:24});
+  return f;
+}
+
+test("a residual penalty can price a robust personally returned expedition without opening general surveys",()=>{
+  for (const mode of ["good","familiar","fast field","partial","no review","too old","death","skipped","short",
+      "few","too weak","low","unsafe","repeated","other level","depleted","unreadable","high","recent","danger",
+      "failed","denied","exit","cooling","untried","changed arrival","no time","moved","dry","no route"]) {
+    const {c,pose,now,key,memory:m,visit,prior,record,track}=moderateReturn();
+    const v=c.voyages,last=m.economy.last;
+    if (mode==="fast field") last.rate=350000;
+    if (mode==="partial") last.ms=10000;
+    if (mode==="no review") delete m.economy.last;
+    if (mode==="too old") last.closed-=REVIEW_MS;
+    if (mode==="death") last.deaths=1;
+    if (mode==="skipped") last.skipped=1;
+    if (mode==="short") visit.inside=40000;
+    if (mode==="few") visit.paid=8;
+    if (mode==="low") visit.lowHp=70;
+    if (mode==="too weak") visit.xp=3000;
+    if (mode==="familiar") {visit.risk=false;visit.lowHp=90;}
+    if (mode==="unsafe") visit.reason="recovery";
+    if (mode==="repeated" || mode==="changed arrival") {
+      v.repeatable(key,record);
+      if (mode==="repeated") m.expeditions[key].streak=2;
+      else prior.cell=0x77120103;
+    }
+    if (mode==="other level") visit.level=m.level+1;
+    if (mode==="depleted") c.pack=()=>({kitUses:10});
+    if (mode==="unreadable") delete m.vitae;
+    if (mode==="high") c.lastPenalty=m.vitae=15;
+    if (mode==="recent") m.recentDeaths=[now-1100000];
+    if (mode==="danger") m.danger[prior.cell]=now+100000;
+    if (mode==="failed") m.places[key]={failures:1,streak:1,outcome:"blocked"};
+    if (mode==="denied") m.portalDenials={[key]:{at:now-600}};
+    if (mode==="exit") delete c.bot.host.RecallToLifestone;
+    if (mode==="cooling") m.cooldown.surveyPortal=now+3000;
+    if (mode==="untried") delete m.portals[key];
+    if (mode==="no time") track.splice(0);
+    if (mode==="moved") prior.from={...record,x:record.x+48};
+    if (mode==="dry") visit.xp=visit.paid=0;
+    if (mode==="no route") m.cooldown.recall=now+6000;
+    assert.equal(v.surveyReady(),false,mode);
+    const lead=v.direction(pose,track,c.interactions.model.eligibleOpening);
+    const yes=mode==="good" || mode==="familiar";
+    assert.equal(lead?.key,yes?key:undefined,mode);
+    if (yes) {
+      const q=destination(m.expeditions[key],now,lead.walk);
+      assert.equal(lead.value,Math.round(Math.min(q.lower,q.value)*.89));
+      assert.ok(v.returning(pose,track));
+      c.pack=()=>({kitUses:5});
+      assert.ok(!v.returning(pose,track));
+      assert.equal(v.direction(pose,track,c.interactions.model.eligibleOpening),undefined);
+      assert.equal(v.repeatable(key,record),false);
+    }
+    c.detach();
+  }
+});
+test("a residual return requires a live reappraisal and cannot spend the identity of a previous portal",()=>{
+  for (const mode of ["ready","not visible","lookalike","missing","restricted","monster","under fire",
+      "exhausted","failed","changed","worse","spent","warning","refusal","unreadable"]) {
+    const {h,step,pose,c,memory:m,calls,record,key,now,visible,rows,combat}=moderateReturn();
+    h.TryGetVitae=()=>.89;
+    Object.assign(pose,{...record,x:record.x-18});
+    if (mode!=="not visible") visible(18);
+    if (mode==="lookalike") rows[81].wcid++;
+    if (mode==="missing") h.TryGetObjectAppraisal=()=>null;
+    if (mode==="restricted") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:60}}});
+    if (mode==="monster") rows[92]={flags:20,wcid:777,distance:26,level:7};
+    if (mode==="under fire") combat.attacker=92;
+    if (mode==="exhausted") c.stats.vitals[3].current=70;
+    if (mode==="failed") m.places[key]={streak:1,outcome:"blocked",failures:1};
+    step(now);
+    const yes=["ready","changed","worse","spent","warning","refusal","unreadable"].includes(mode);
+    assert.equal(c.goal?.kind==="portal",yes,mode);
+    if (yes) {
+      assert.equal(c.goal.guid,81);
+      assert.equal(c.goal.repeatVisit,true);
+      if (mode==="changed") rows[81].wcid++;
+      if (mode==="worse") h.TryGetVitae=()=>.81;
+      if (mode==="unreadable") h.TryGetVitae=()=>null;
+      if (mode==="spent") c.pack=()=>({kitUses:11,free:12});
+      if (mode==="warning") m.cooldown.surveyPortal=now+70000;
+      if (mode==="refusal") m.portalDenials={[key]:{at:now+100}};
+      step(now+5000);
+      assert.equal(c.goal?.kind==="portal",mode==="ready",mode);
+    }
+    assert.equal(calls.length,0,mode);
+    c.detach();
+  }
+});
+test("skill return in live encounter accounting accepts just one measured solo contact and its own receipt",()=>{
+  for (const mode of ["win","withdrawal","missed pay","other pay","multiple","switch","two","no contact",
+      "late","estimate","bonus","level","unseen","replaced","style","other label","stale","twice"]) {
+    const w={guid:15342101,wcid:281,flags:4,itemType:1,equipMask:0x100000};
+    const hilt={weapon_skill:912,damage:19,damage_variance:.4};
+    const f=scene({},[w]),{memory:m,c,h,combat,tick}=f,study=c.encounters;
+    c.stats.skills={912:{training:2,base:76,current:89,ranks:57,nextCost:196}};
+    h.TryGetObjectAppraisal=guid=>mode==="unseen"?null:{guid,identifySuccess:true,weaponProfile:hilt};
+    combat.mode=mode==="style"?8:2;
+    tick(16000);
+    const actor={guid:7,wcid:575,level:14,at:c.now,distance:4};
+    if (mode==="estimate") {actor.estimate=14;delete actor.level;}
+    study.begin();study.see(actor,"actor");study.track(actor,mode==="two"?2:1);
+    if (mode==="stale") c.now+=1400;
+    if (mode!=="no contact") study.event({kind:K.COMBAT_EVENT,text:JSON.stringify({
+      type:"damageDealt",defenderName:mode==="other label"?"Other":"Actor",damage:17})});
+    if (mode==="switch") {combat.mode=4;study.track(actor);}
+    if (mode==="level") {actor.level=15;study.track(actor);}
+    if (mode==="bonus") c.stats.skills[912].current++;
+    if (mode==="replaced") w.equipMask=0;
+    c.now+=3400;
+    if (mode==="withdrawal") study.finish("retreats");
+    else study.kill(actor.guid,mode==="multiple"?2:1);
+    if (mode==="late") c.now+=2700;
+    const pay={wcid:mode==="other pay"?576:575,pose:h.snap.pose,gain:500,creatureLevel:14};
+    if (mode!=="missed pay") c.award(pay);
+    if (mode==="twice") c.award(pay);
+    const yes=["win","withdrawal","twice"].includes(mode);
+    const r=m.training?.productivity?.["weapon/912"];
+    assert.equal(!!r,yes,mode);
+    if (yes) {
+      assert.equal(r.live.n,1);
+      const [t]=Object.values(r.live.tasks);
+      assert.equal(t.ms,3400);
+      assert.equal(t.xp,mode==="withdrawal"?0:500);
+      assert.ok(!JSON.stringify(r).includes(String(w.guid)));
+    }
+    c.detach();
+  }
+});
+test("skill return report shows matched work and cost without exposing equipment or task signatures",async()=>{
+  const {readOutcomes}=await import("../rynth/cybernetic/player_outcomes.mjs");
+  const {c,block,buy,memory:m,implement}=measuredStudent();
+  block();
+  buy();
+  block(8,{ms:5000});
+  m.elapsed=c.now+3000;
+  const root=mkdtempSync(join(tmpdir(),"player-tasks-")), file=join(root,"state.sqlite");
+  const db=new DatabaseSync(file);
+  try {
+    db.exec("CREATE TABLE campaign(memory TEXT,config TEXT); CREATE TABLE events(seq INTEGER PRIMARY KEY,type TEXT,data TEXT)");
+    db.prepare("INSERT INTO campaign VALUES(?,?)").run(JSON.stringify(m),JSON.stringify({variant:"player"}));
+    db.prepare("INSERT INTO events VALUES(1,'capabilities',?)").run(JSON.stringify({
+      skills:[[740,2,41,46,11]],at:c.now,credits:2,level:c.stats.level}));
+    const report=readOutcomes(file,"skills");
+    assert.equal(report.available,true);
+    assert.equal(report.taskReturns.length,1);
+    const [r]=report.taskReturns;
+    assert.equal(r.kind,"weapon");
+    assert.equal(r.id,740);
+    assert.equal(r.prior,8);
+    assert.equal(r.observations,8);
+    assert.equal(r.ageSeconds,3);
+    assert.deepEqual(r.comparison,{ageSeconds:3,matched:8,groups:1,spent:100,points:1,unit:"ms",saved:20000,exposure:40000});
+    assert.ok(!JSON.stringify(report).includes(String(implement.guid)));
+    assert.ok(!JSON.stringify(report).includes("188/15/"));
+    assert.deepEqual(JSON.parse(db.prepare("SELECT memory FROM campaign").get().memory),JSON.parse(JSON.stringify(m)));
+  } finally {db.close();rmSync(root,{recursive:true,force:true});}
+});
+test("historical contact adjustments cannot affect an outdoor heading",()=>{
+  for (const direction of [1,-1]) {
+    const {first,other,choose}=progressPair();
+    first.forecast.adjustment=direction*1000;
+    other.forecast.adjustment=-direction*1000;
+    assert.equal(choose(),other);
+    other.score=15;
+    assert.equal(choose(),first);
+  }
 });

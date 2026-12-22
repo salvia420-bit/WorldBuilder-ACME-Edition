@@ -25,13 +25,14 @@ export function engage(p, {hp, stamina, level, crowd, retreat, escaping, ready, 
     stamina >= (probing ? .55 : .75) && p.distance <= 7);
 }
 
-export function advance(stats, weaponSkill, blocked, demand={},returns,upkeep={}) {
+export const healingSkill=21;
+export function advance(stats, weaponSkill, blocked, demand={},returns,upkeep={},values={}) {
   const choices = [];
   const learned=Object.keys({...upkeep,...demand}).filter(k=>/^skills:\d+$/.test(k) && (demand[k]>0 || upkeep[k]>0))
     .map(k=>Number(k.slice(7)));
   const pools=demand["vitals:5"]>0?[1,3,5]:[1,3];
   for (const [group, ids] of [["vitals",pools],["attributes",[2,1,4,3]],
-                             ["skills",[weaponSkill,21,...learned]]]) {
+                             ["skills",[weaponSkill,healingSkill,...learned]]]) {
     for (const id of new Set(ids)) {
       const row = stats[group]?.[id], key = group+":"+id;
       if (!row || (group === "skills" && !(row.training >= 2)) || !Number.isInteger(row.ranks) ||
@@ -40,7 +41,10 @@ export function advance(stats, weaponSkill, blocked, demand={},returns,upkeep={}
       const weight = group === "vitals" && id === 1 ? 3 : group === "skills" && id === weaponSkill ? 2 :
         upkeep[key]>0 && !demand[key] ? Math.max(.25,Math.min(1,upkeep[key])) :
         Math.max(1,Math.min(2,demand[key] || 1));
-      choices.push({group,id,key,before:row.ranks,cost:row.nextCost,score:row.nextCost/weight,
+      const value=group==="skills" && values[key];
+      const factor=Number.isFinite(value?.weight) ? Math.max(.75,Math.min(1.25,value.weight)) : 1;
+      choices.push({group,id,key,before:row.ranks,cost:row.nextCost,score:row.nextCost/(weight*factor),
+        ...(factor!==1 && {returnWeight:Math.round(10000*factor)}),
         ...(demand[key]>0 && {basis:"practice"})});
     }
   }

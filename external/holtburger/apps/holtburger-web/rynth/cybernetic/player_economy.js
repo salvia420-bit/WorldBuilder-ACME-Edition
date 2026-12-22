@@ -332,7 +332,8 @@ export function economy(c) {
         g.level>0 && g.level<=m.level*(1-state.vitae/100)) return true;
     if (!row || m.types?.[g.wcid]?.variable || !currentEncounter(row,c.now,m.level,g.level || g.estimate))
       return voluntaryRisk(undefined,state);
-    return voluntaryRisk(dangerEstimate(row.risk,metrics(row),state),state);
+    return voluntaryRisk(dangerEstimate(row.risk,metrics(row),state),{...state,
+      recent:row.level===m.level && c.now-row.at<REVIEW_MS});
   }
   // The combat loop can choose before the route planner. All live
   // candidates must already be allowed, observed and comparable.

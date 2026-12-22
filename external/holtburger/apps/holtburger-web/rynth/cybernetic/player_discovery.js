@@ -768,7 +768,7 @@ export function discovery(c) {
   }
   function canTryPortal(p,key,continuing=false) {
     const t=db.outing, run=db.smaller;
-    const survey=c.voyages?.surveyReady();
+    const survey=c.voyages?.surveyReady(key);
     if (!continuing && m.cooldown.untriedPortal>c.now || m.lossAt!=null || c.lastPenalty && !survey ||
         m.recentDeaths?.some(at=>c.now-at<600000) || !(p.distance<=48)) return false;
     // A chance sighting can be useful between longer trips, under the
