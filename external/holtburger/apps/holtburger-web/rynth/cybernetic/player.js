@@ -17,7 +17,7 @@ import { doorWalls } from "./doors.js";
 import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
-import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
+import { challengeRange, challengeFor, canAssess, recoveryChallenge, sameChallenge, stopChallenge } from "./player_challenge.js";
 import { closesOn, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, reportsContact } from "./player_portals.js";
@@ -31,11 +31,11 @@ import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
 import { origin } from "./learning.js";
-import { economy, REVIEW_MS, walkingCost } from "./player_economy.js";
+import { competitiveFight, economy, REVIEW_MS, walkingCost } from "./player_economy.js";
 import { freshMarket, marketStudy, resupplyPlan } from "./player_supply.js";
 import { strategy } from "./player_strategy.js";
 import { investment } from "./player_returns.js";
-import { advance, balance, countSupply, engage, fraction, healingSkill, hostile, needSupply, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
+import { advance, balance, countSupply, engage, engagementRange, fraction, healingSkill, hostile, needSupply, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
 
 const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
 const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
@@ -196,15 +196,18 @@ export function drivePlayer(c) {
   let vitaeAt;
   c.lastPenalty=0;
   delete m.vitae;
+  function readPenalty() {
+    const value=h.TryGetVitae?.(1);
+    if (Number.isFinite(value) && value>0 && value<=1) return Math.round(100*(1-value));
+  }
   function condition() {
     if (vitaeAt<=c.now && c.now-vitaeAt<4000) return;
     vitaeAt=c.now;
-    const value=h.TryGetVitae?.(1);
-    if (!(Number.isFinite(value) && value>0 && value<=1)) {
+    const penalty=readPenalty();
+    if (penalty==null) {
       delete m.vitae;
       return;
     }
-    const penalty=Math.round(100*(1-value));
     c.lastPenalty=penalty;
     if (m.vitae!==penalty) emit("vitae",{penalty});
     m.vitae=penalty;
@@ -490,7 +493,7 @@ export function drivePlayer(c) {
     if (compare) {
       const state={health:hp(),stock:stock.kitUses+(carriedHealth?1:0),vitae:c.lastPenalty};
       const usable=pool.filter(p=>!isEnvCellId(p.objCellId) && !p.costly &&
-        !model.beyondRecovery(p.estimate) && !model.routineChase(p,p.estimate) && !portalInLine(p) &&
+        !model.beyondRecovery(p.estimate) && !lowReturn(p,p.estimate) && !portalInLine(p) &&
         rates.safe(p,{...state,group:groupAt(p)}));
       const pick=usable.length>1 && rates.prefer(usable,{...state,groupAt,walk:walkingCost(track,c.now)});
       const fallback=usable.includes(prospect) ? prospect :
@@ -521,7 +524,7 @@ export function drivePlayer(c) {
       if (p.distance<=24 || p.level || p.avoid || p.costly ||
           !study.secondLook(p,requested.get(idKey(p))) ||
           p.estimate && (p.estimate>1.2*m.level || model.beyondRecovery(p.estimate) ||
-            model.routineChase(p,p.estimate)) || throughGroup(p) || portalInLine(p)) continue;
+            lowReturn(p,p.estimate)) || throughGroup(p) || portalInLine(p)) continue;
       if (request(p.guid,idKey(p),5000,true)) distant.delete(p.guid);
       return;
     }
@@ -533,8 +536,7 @@ export function drivePlayer(c) {
       lastRange=challengeRange(m,c.now);
       checkedAt=c.now;
     }
-    const mode=h.GetCurrentCombatMode?.();
-    const planned=mode>1 ? mode : combat.mode;
+    const planned=fightingStyle();
     if (!planned || planned===lastRange?.mode) return lastRange;
   }
   function noticePortal(pose,row) {
@@ -1047,6 +1049,19 @@ export function drivePlayer(c) {
   const passBy=p=>!combat.locked && !combat.underAttack() && !escape && hp()>=.85 && stam()>=.55 &&
     c.goal?.guid!==p.guid && (model.offCourse(p,levelOf(p)) || p.distance>5 && study.silentAttempts(p)) &&
     !social.seeking(p.wcid) && !social.wantsHunt(p.guid);
+  // A small share of a level can still be worth the time to earn it.
+  // This comparison affects only optional fights currently in view.
+  function lowReturn(p,level,detour=false) {
+    const reason=model.routineChase(p,level) ? "routine" :
+      detour && model.lowDetour(p) ? "detour" : undefined;
+    if (!reason || !freePull() || rest || shop || m.pending || returns.length || interested() ||
+        social.seeking() || social.lootTask() || provision.seeking() || m.discovery.outing ||
+        practice.busy() || armor.busy() || busyLoot()) return reason;
+    if (!competitiveFight(m,p,{now:c.now,mode:fightingStyle(),health:hp(),stamina:stam(),
+        group:groupAt(p),stock:c.pack().kitUses,vitae:c.lastPenalty,
+        walk:p.distance>engagementRange ? walkingCost(track,c.now) : 0}))
+      return reason;
+  }
   // Do not drop a lock. A nearby attacker or a fresh damaging attack
   // can still require defence, even from a familiar low-return type.
   function skipReason(p,defended) {
@@ -1057,7 +1072,7 @@ export function drivePlayer(c) {
         health:hp(),stock:stock.kitUses+(carriedHealth?1:0),vitae:c.lastPenalty,
         group:groupAt(p)})) return "damage";
     const level=levelOf(p);
-    if (model.beyondRecovery(level) || !level && !isEnvCellId(h.snap.pose.objCellId) &&
+    if (model.beyondRecovery(level) && !retesting(p) || !level && !isEnvCellId(h.snap.pose.objCellId) &&
         !isEnvCellId(p.objCellId) && depleted()) return "recovery";
     const g=c.goal;
     if (g?.forSupplies && g.guid===p.guid) {
@@ -1065,8 +1080,7 @@ export function drivePlayer(c) {
           c.now-g.start>=12000 || !supplySafe(p)) return "supplies";
       return;
     }
-    const reason=model.routineChase(p,level) ? "routine" :
-      freePull() && c.goal?.guid!==p.guid && model.lowDetour(p) ? "detour" : undefined;
+    const reason=lowReturn(p,level,freePull() && c.goal?.guid!==p.guid);
     // Before the general recovery threshold, consider only a nearby
     // opponent with repeated clean payments in the current style.
     if (reason==="routine" && needsRelief() && p.distance<=24 && freePull() &&
@@ -1117,6 +1131,21 @@ export function drivePlayer(c) {
       safe && !isEnvCellId(safe.objCellId) && c.now-safe.at<90000 &&
       distance(pose,safe)<65 && distance(safe,p)>18 && tile(safe)!==tile(p) && clearSpot(safe) &&
       !exposed(pose,safe,live) && !company(p) && !crossings(pose,p,live,14,p.guid);
+  }
+  function fightingStyle() {
+    const mode=h.GetCurrentCombatMode?.();
+    return mode>1 ? mode : combat.mode;
+  }
+  // Recheck the exact individual on every approach and before any
+  // voluntary lock. An estimate may never stand in for this reading.
+  function retesting(p) {
+    const g=c.goal, trial=g?.challenge;
+    return !!trial?.recovery && sameChallenge(g,p) && trial.mode===fightingStyle() &&
+      trial.recovery===c.lastPenalty && trial.recovery===m.vitae && !p.costly &&
+      !m.types?.[p.wcid]?.variable && c.now>=g.start && c.now-g.start<12000 &&
+      hp()>=.98 && stam()>=.9 && c.pack().kitUses>=6 && !combat.underAttack() &&
+      !m.pending && !m.discovery.outing && !returns.length && m.lossAt==null && clearTrial(p) &&
+      trial.recovery===readPenalty();
   }
   // A group can catch up after a successful retreat. Count continuous
   // pressure only while stationary, with steady health and no competing
@@ -1825,8 +1854,10 @@ export function drivePlayer(c) {
     lastLock=locked?.guid;
     if (!locked) fight=undefined;
     if (fight) fight.probe=!levelOf(locked);
-    const failed=fight?.challenge && stopChallenge(fight,locked,hp(),stam(),c.now-fight.start,
-      study.exchange(locked),company(locked));
+    const failed=fight?.challenge && (stopChallenge(fight,locked,hp(),stam(),c.now-fight.start,
+      study.exchange(locked),company(locked)) || fight.challenge.recovery &&
+      (fight.challenge.recovery!==readPenalty() || fight.challenge.mode!==fightingStyle() ||
+       losing(locked)) && "recovery");
     const risk=fight && (fight.challenge ? failed :
       levelOf(locked)>Math.max(m.level+1,1.2*m.level) || losing(locked));
     const threat=live.find(p=>p.kind==="creature" && p.distance<=10);
@@ -2321,20 +2352,28 @@ export function drivePlayer(c) {
     if (!escape) {
       social.goals(add);
       for (const g of returns) add(g,g.guid?112:96);
-      const trial=!redirect && !indoor && !rest && !shop && !m.pending && !armor.busy() &&
+      const readyForTrial=!redirect && !indoor && !rest && !shop && !m.pending && !armor.busy() &&
         !practice.busy() && !busyLoot() && !combat.locked && !combat.underAttack() &&
         hp()>=.96 && stam()>=.8 && !returns.length && !interested() && !social.seeking() &&
-        !social.lootTask() && !m.discovery?.outing?.back && !m.discovery?.outing?.toward &&
+        !social.lootTask() && !m.discovery?.outing?.back && !m.discovery?.outing?.toward;
+      const trial=readyForTrial &&
         live.some(p=>p.kind==="creature" && p.level>1.2*m.level && p.distance<=60) &&
         c.pack().kitUses>=6 && range();
+      const retest=readyForTrial && !returning && !provision.seeking() && !preparing && !loading &&
+        c.lastPenalty>0 && c.lastPenalty<15 && !blocked("recoveryTrial") &&
+        live.some(p=>p.kind==="creature" && p.level>0 && p.level<=m.level &&
+          model.beyondRecovery(p.level) && p.distance<=48) &&
+        {now:c.now,mode:fightingStyle(),vitae:c.lastPenalty,health:hp(),stamina:stam(),
+          stock:c.pack().kitUses,walk:walkingCost(track,c.now)};
       for (const p of live) {
         const key=objectKey(p);
         if (p.kind==="attune" && (!redirect || redirect==="attune") && canAttune(p)) add({...p,key},102);
         if (p.kind==="creature") {
           if (portalInLine(p)) continue;
-          if (trial && !p.costly && !social.wantsHunt(p.guid)) {
-            const challenge=challengeFor(trial,p,m);
-            if (challenge && clearTrial(p) && !passBy(p)) {
+          if ((trial || retest) && !p.costly && !social.wantsHunt(p.guid)) {
+            const challenge=trial ? challengeFor(trial,p,m) : recoveryChallenge(m,p,retest);
+            if (challenge && clearTrial(p) && !passBy(p) &&
+                (!challenge.recovery || challenge.recovery===readPenalty())) {
               const payoff=model.payoff(p.wcid), matchup=study.score(p);
               add({...p,kind:"hunt",key,challenge,payoff,matchup},
                 priorities.peer+payoff+matchup-(challenge.proven?0:6));
@@ -2723,6 +2762,7 @@ export function drivePlayer(c) {
     }
     if (g.bearing!=null && !escape) m.bearing=g.bearing;
     c.goal={...g,start:c.now,xp:m.lastXp};
+    if (g.challenge?.recovery) m.cooldown.recoveryTrial=c.now+REVIEW_MS;
     if (!escape) rates.selected(g,freeChoice);
     if (g.kind==="shop" && blocked("market")) {
       m.cooldown.secondShop=c.now+180000;
@@ -2979,8 +3019,9 @@ export function drivePlayer(c) {
       }
     }
     if (g.resupply && !safeShop(target)) return c.finish("unsafe","supplies");
-    if (g.challenge && (!sameChallenge(g,target) || !clearTrial(target) || hp()<.96 ||
-        stam()<.8 || combat.underAttack())) return c.finish("unsafe","challenge");
+    if (g.challenge && (g.challenge.recovery ? !retesting(target) :
+        !sameChallenge(g,target) || !clearTrial(target) || hp()<.96 || stam()<.8 || combat.underAttack()))
+      return c.finish("unsafe","challenge");
     if (g.kind==="hunt") {
       if (portalInLine(target)) return c.finish("unsafe","portal path");
       if (skipReason(target,combat.underAttack() && combat.recentAttacker(h.TryGetObjectName(target.guid))))

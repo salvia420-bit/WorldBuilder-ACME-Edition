@@ -2,6 +2,9 @@
 // recent results from the character's current fighting style let it
 // attempt a harder fight. No information about unseen opponents.
 import { currentEncounter, metrics, roomToExplore } from "./player_encounters.js";
+import { ambition, fightQuote, REVIEW_MS, sustainable } from "./player_economy.js";
+import { projectedLoss } from "./player_costs.js";
+import { dangerEstimate, impactTail, posterior, voluntaryRisk } from "./player_risk.js";
 
 const clamp=x=>Math.max(0,Math.min(1,x));
 const safe=r=>r.paid>=3 && r.wins>=.9*r.bouts && !r.retreats && !r.deaths &&
@@ -58,6 +61,70 @@ export function challengeFor(range,p,m) {
   return {level:p.level,mode:range.mode,limit:Math.max(p.level,range.limit),proven:range.proven.has(p.wcid)};
 }
 
+// A penalty can leave almost no opponents between the recovery limit
+// and familiar low returns. Test one previously successful match at or
+// below the player's own level. This never raises the general ceiling
+// or refreshes an old profile. A new exchange writes its own record.
+export function recoveryChallenge(m,p,state) {
+  const {now,mode,vitae,health,stamina,stock,walk}=state;
+  const db=m.encounters, e=m.economy, level=m.level, id=p.wcid;
+  const last=Math.max(e?.productive ?? 0,m.strategy?.lastPaid ?? 0);
+  if (!(Number.isSafeInteger(vitae) && m.vitae===vitae && vitae>0 && vitae<15 &&
+      health>=.98 && health<=1 && stamina>=.9 && stamina<=1 && stock>=6 &&
+      db?.mode===mode && [2,4,8].includes(mode) && id && p.guid && p.kind==="creature" &&
+      Number.isSafeInteger(p.level) && Number.isSafeInteger(level) &&
+      p.level<=level && p.level>level*(1-vitae/100) && p.distance>0 && p.distance<=48 &&
+      m.types?.[id]?.level===p.level && !m.types[id].variable && walk>0 &&
+      last>0 && now-last>=300000 && e?.ledger?.paid>0 && e.ledger.ms>=300000) ||
+      m.cooldown?.recoveryTrial>now || m.cooldown?.challenge>now || m.lossAt!=null ||
+      m.discovery?.outing || m.recentDeaths?.some(t=>now-t<REVIEW_MS) || p.avoid || p.costly) return;
+  const row=db.profiles?.[id+"/"+mode], half=6*3600000;
+  if (!(row?.at>=0 && row.at<=now && now-row.at<2*half && row.level===level &&
+      row.enemy===p.level && row.paidMeasured>0)) return;
+  for (const style of [2,4,8]) {
+    const other=db.profiles[id+"/"+style];
+    if (!other || other===row || now-other.at>=2*half) continue;
+    const r=metrics(other);
+    if (!r || r.retreats || r.deaths || r.lost || r.danger) return;
+  }
+  const r=metrics(row), weight=Math.pow(.5,(now-row.at)/half);
+  if (!r || !safe(r) || r.bouts!==r.paid || r.bouts!==r.wins || r.lost ||
+      !(r.bouts*weight>=3 && r.xp>0 && r.paidMs>0 && r.ms>=r.paidMs)) return;
+  const risk=dangerEstimate(row.risk,r,{health,group:1});
+  if (!risk?.known || !voluntaryRisk(risk,{health,vitae,stock,group:1,recent:true}) ||
+      !(risk.exposure*weight>=8 && risk.outgoing?.n>0 &&
+        posterior(r.landed*weight,risk.outgoing.n*weight)?.lower>=.7)) return;
+  let burden=0, spike=0, attempts=0, hits=0;
+  for (const [kind,src] of Object.entries(r.incoming)) {
+    if (!risk.incoming[kind] || src.samples!==src.hits) return;
+    const hit=posterior(src.hits*weight,src.seen*weight);
+    if (!hit || !src.hits && hit.upper>.1) return;
+    attempts+=src.seen;
+    hits+=src.hits;
+    if (!src.hits) continue;
+    if (!(src.meanPressure>0)) return;
+    const cost=row.risk?.[kind]?.cost;
+    // Older records contain only the sum. Allow for all of that
+    // pressure arriving at once if there is no complete impact tail.
+    const peak=cost?.n>=src.hits ? impactTail(cost,1) : src.meanPressure*src.hits;
+    if (!(peak>0)) return;
+    spike=Math.max(spike,peak);
+    burden+=src.seen/r.bouts*hit.upper*src.meanPressure;
+  }
+  if (hits!==r.received || attempts!==r.received+r.dodged+r.missesAgainst+r.blockedMagic ||
+      !(attempts*weight>=8 && (Math.max(burden,risk.safety)+spike)/(1-vitae/100)<.3*health)) return;
+  // For this one retest the whole matched history supplies the prior.
+  // Charge even an unobserved setback at the observed price of death.
+  const loss=projectedLoss(m), chance=posterior(r.paid*weight,r.bouts*weight).lower;
+  const quote=fightQuote(p,r,undefined,e.ledger,walk,loss,e.delay);
+  if (!quote || !(loss>0 && chance>0)) return;
+  const expected=quote.expected;
+  const rate=sustainable({...expected,xp:expected.xp*chance,death:(1-chance)*loss});
+  const alternative=Math.max(ambition(m,e).rate,m.strategy?.plan?.value || 0);
+  if (!(alternative>0 && rate>1.2*alternative)) return;
+  return {level:p.level,mode,limit:p.level,proven:false,recovery:vitae,rate:Math.round(rate)};
+}
+
 // Test the particular target that was assessed, never a lookalike.
 // A new opponent, serious loss or repeated failures end the trial early.
 export function sameChallenge(g,p) {
@@ -68,6 +135,7 @@ export function sameChallenge(g,p) {
 export function stopChallenge(g,p,hp,stamina,elapsed,exchange,company) {
   if (!sameChallenge(g,p)) return "identity";
   if (company) return "company";
+  if (g.challenge.recovery && (hp<.9 || g.startHp-hp>=.1 || stamina<.65)) return "reserves";
   if (hp<.8 || g.startHp-hp>=.18 || stamina<.5) return "reserves";
   if (exchange) {
     if (exchange.mode && exchange.mode!==g.challenge.mode) return "mode";

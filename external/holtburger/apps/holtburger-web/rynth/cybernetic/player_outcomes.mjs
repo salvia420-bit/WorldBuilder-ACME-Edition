@@ -286,6 +286,8 @@ export function economyReport(e,plan,level) {
       xpPerHour:hourly(s.xp,s.ms)} : undefined;
   }
   const p=plan?.plan, l=e.losses?.last;
+  const stops=record=>record?.obstacles && Object.fromEntries(
+    ["higher","risk","recovery","unknown"].map(k=>[k,amount(record.obstacles[k])]));
   return {available:true,level:amount(level),sinceInstallation:totals(e.ledger),current:totals(e.window),
     ...(e.last && {last:{...totals(e.last),benchmark:amount(e.last.target),
       pressurePercent:amount(e.last.pressure),skipped:amount(e.last.skipped),
@@ -295,6 +297,8 @@ export function economyReport(e,plan,level) {
       expected:amount(p.estimate),uncertaintyBonus:amount(p.bonus),riskDeduction:amount(p.risk),
       value:amount(p.value),approachMs:amount(p.approach)}}),
     ...(plan && {ground:{firstVisits:rate(plan.fresh),revisits:rate(plan.familiar),
+      ...(plan.last?.obstacles && {lastOutdoorStops:stops(plan.last)}),
+      ...(plan.window?.obstacles && {currentStops:stops(plan.window)}),
       strategies:Object.fromEntries(modes.filter(k=>plan.plans?.[k]?.ms>0).map(k=>[k,rate(plan.plans[k])]))}}),
     ...(l && {lastLoss:{complete:!!l.complete,readyMs:amount(l.recovery),returnMs:amount(l.returnMs),
       extraVitaeMs:amount(l.penalized),shortfallMs:amount(l.lost),replacementMs:amount(l.replacement)}})};

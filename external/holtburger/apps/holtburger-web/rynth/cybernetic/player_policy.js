@@ -12,6 +12,7 @@ export function hostile(flags, type) {
   return Number.isInteger(flags) && (flags & 0x10) !== 0 && !(flags & (8|0x200|0x1000|0x40000)) && type === 16;
 }
 
+export const engagementRange=24;
 // Risky probes are short, close, solitary, and require a way back.
 // A disappearing level never licenses an otherwise unsafe pull.
 export function engage(p, {hp, stamina, level, crowd, retreat, escaping, ready, defended, probing, waiting, challenge, continuing}) {
@@ -20,7 +21,7 @@ export function engage(p, {hp, stamina, level, crowd, retreat, escaping, ready, 
   if (defended && p.distance < 5) return true;
   if (p.avoid || hp < .72 || stamina < .4 || crowd > 2 && !continuing || !(level > 0)) return false;
   if (p.level > 0) return (p.level <= Math.max(level + 1, level * 1.2) ||
-    p.level===challenge && p.level<=2.5*level) && p.distance <= 24;
+    p.level===challenge && p.level<=2.5*level) && p.distance <= engagementRange;
   return !!(retreat && !waiting && crowd === 1 && hp >= (probing ? .8 : .92) &&
     stamina >= (probing ? .55 : .75) && p.distance <= 7);
 }

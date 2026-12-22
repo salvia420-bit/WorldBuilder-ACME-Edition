@@ -15315,7 +15315,11 @@ test("earnings report checks both clocks and omits raw locations, identities, eq
   db.losses.last={replacement:1590,inventory:{name:"SECRET"}};
   const plan={blocks:{location:"SECRET"},fresh:{ms:360000,xp:1000,n:6},plan:{mode:"return",block:"SECRET",
     value:54000},plans:{hunt:{xp:4000,ms:100000,n:5},SECRET:{xp:4000,ms:1,n:9}}};
+  plan.last={obstacles:{higher:9,risk:1,unknown:5,recovery:7,position:"SECRET"}};
+  plan.window={obstacles:{higher:1,risk:-1,unknown:"SECRET"}};
   const row=economyReport(db,plan,17);
+  assert.deepEqual(row.ground.lastOutdoorStops,{higher:9,risk:1,recovery:7,unknown:5});
+  assert.deepEqual(row.ground.currentStops,{higher:1,risk:0,recovery:0,unknown:0});
   assert.equal(row.last.balanced,true);
   assert.equal(row.current.balanced,false);
   assert.equal(row.last.xpPerHour,36000);
@@ -16715,4 +16719,462 @@ test("an exhausted free scout can request one recall and verify the observed lan
     assert.equal(m.pending?.stalls,undefined);
     c.detach();
   }
+});
+
+import {recoveryChallenge} from "../rynth/cybernetic/player_challenge.js";
+
+function observedPeer(style=2,kind="melee") {
+  const now=12*3600000, p={wcid:776,guid:18,level:25,distance:37,flags:20,kind:"creature"};
+  const m=freshMemory(370);
+  m.elapsed=now;
+  m.vitae=10;
+  m.level=26;
+  m.types={[p.wcid]:{level:p.level,at:now}};
+  const v=Array(33).fill(0);
+  v[0]=v[1]=v[6]=12;
+  v[5]=v[8]=120000;
+  v[7]=42000; v[9]=160; v[10]=640; v[13]=60; v[18]=2; v[19]=40;
+  v[22]=12;v[31]=116;v[32]=2;
+  const row={level:m.level,enemy:p.level,at:now-4*3600000,paidMeasured:5,v,
+    sources:{[kind]:[2,40,0,0,12,0,116,2]}};
+  m.encounters={mode:style,profiles:{[p.wcid+"/"+style]:row}};
+  m.economy={productive:now-360000,lossMs:360000,recent:{time:1300000,reward:6000},
+    ledger:{ms:2600000,travel:1900000,combat:500000,loot:20000,recovery:140000,
+      resupply:40000,death:0,xp:12000,linked:12000,paid:14}};
+  m.strategy={lastPaid:now-360000,plan:{value:22000}};
+  const s={now,vitae:m.vitae,health:1,stock:9,stamina:1,mode:style,walk:160};
+  return {m,p,s,row,v,now};
+}
+
+test("only a profitable repeat of the same measured near-peer can qualify during mild recovery",()=>{
+  for (const [style,delivery] of [[2,"melee"],[4,"missile"],[8,"magic"]]) {
+    const {m,p,s,row,now}=observedPeer(style,delivery);
+    const original=structuredClone({m,p,s});
+    const q=recoveryChallenge(m,p,s);
+    assert.ok(q?.rate>22000);
+    assert.equal(q.recovery,10);
+    assert.equal(q.limit,p.level);
+    assert.deepEqual({m,p,s},original);
+    for (const change of [{mode:0},{mode:44},{stock:5},{stamina:.89},{health:.97},{vitae:11},{walk:0},
+        {walk:Infinity},{walk:30000},{now:now-100000}])
+      assert.equal(recoveryChallenge(m,p,{...s,...change}),undefined,JSON.stringify(change));
+    for(const change of [{level:0,estimate:25},{level:24},{level:27},{level:23},{distance:49},{guid:0},
+        {wcid:777},{avoid:true},{costly:true},{level:NaN},{distance:0}])
+      assert.equal(recoveryChallenge(m,{...p,...change},s),undefined,JSON.stringify(change));
+    const age=row.at;
+    row.at=now;
+    assert.ok(recoveryChallenge(m,p,s).rate>q.rate);
+    row.at=age;
+    m.economy.lossMs*=1.5;
+    assert.ok(recoveryChallenge(m,p,s).rate<q.rate);
+    m.economy.delay={stamina:30000000};
+    assert.equal(recoveryChallenge(m,p,s),undefined);
+  }
+});
+
+test("old recovery evidence cannot buy permission past setbacks, uncertainty, cost or progress",()=>{
+  for(const reason of ["old","future","level","variable","low","deaths","missing","injury","no hits",
+      "no source","resets","cheap","pressure","unmeasured","penalty","active","unsettled","recent",
+      "no style","partial","loss","response","other style","rate","rhythm","dry","cooldown","busy",
+      "died","small","chance","slow","weak","disagree","late","opening","no price","unclassified","record"]) {
+    const {m,p,s,row,v,now}=observedPeer();
+    switch(reason) {
+      case "old":row.at=0;break;
+      case "future":row.at=now+1;break;
+      case "level":row.level--;break;
+      case "variable":m.types[p.wcid].variable=true;break;
+      case "low":m.vitae=s.vitae=1;break;
+      case "deaths":v[3]=1;break;
+      case "missing":delete m.types[p.wcid];break;
+      case "injury":v[9]=610;break;
+      case "no hits":v[13]=0;break;
+      case "no source":delete row.sources;break;
+      case "resets":v[4]=1;break;
+      case "cheap":v[7]=250;break;
+      case "pressure":row.sources.melee[6]=910;v[7]=1e9;break;
+      case "unmeasured":row.paidMeasured=0;break;
+      case "penalty":m.vitae=s.vitae=15;break;
+      case "active":m.cooldown.challenge=now+1;break;
+      case "unsettled":m.lossAt=now-40000;break;
+      case "recent":m.economy.productive=now-290000;break;
+      case "no style":m.encounters.mode=4;break;
+      case "partial":row.sources.melee[7]--;break;
+      case "loss":v[12]=1;break;
+      case "response":v[2]=1;break;
+      case "other style":m.encounters.profiles[p.wcid+"/4"]=structuredClone(row);
+        m.encounters.profiles[p.wcid+"/4"].v[2]++;break;
+      case "rate":m.strategy.plan.value=3000000;break;
+      case "rhythm":m.economy.recent.reward=400000;break;
+      case "dry":m.strategy.lastPaid=now-20000;break;
+      case "cooldown":m.cooldown.recoveryTrial=now+1;break;
+      case "busy":m.discovery={outing:{}};break;
+      case "died":m.recentDeaths=[now-1100000];break;
+      case "small":v[0]=v[1]=v[6]=4;break;
+      case "chance":v[14]=30;break;
+      case "slow":v[5]=v[8]=23000000;break;
+      case "weak":v[6]=10;break;
+      case "disagree":row.enemy--;break;
+      case "late":m.economy.ledger.ms=20000;break;
+      case "opening":m.economy.ledger.paid=0;break;
+      case "no price":m.economy.lossMs=0;break;
+      case "unclassified":v[18]++;break;
+      case "record":delete m.encounters.profiles[p.wcid+"/2"];break;
+    }
+    assert.equal(recoveryChallenge(m,p,s),undefined,reason);
+  }
+});
+
+function readyForRetest(style=2) {
+  const rows={}, f=scene(rows), {c,memory:m,h,combat,step,tick}=f;
+  const {now,row,p,m:prior}=observedPeer(style);
+  combat.mode=style;
+  h.TryGetVitae=()=>.90;
+  const pose=h.snap.pose;
+  pose.y=96;
+  c.pack=()=>({free:17,kitUses:9});
+  for (let i=0;i<11;i++) {
+    pose.x=16+8*i;
+    m.elapsed=now-(11-i)*1900;
+    tick(m.elapsed);
+  }
+  rows[p.guid]={...p};
+  Object.assign(m.economy,prior.economy);
+  m.strategy.lastPaid=prior.strategy.lastPaid;
+  m.metrics.lastXpMs=m.progress=m.economy.productive;
+  m.encounters.mode=style;
+  m.encounters.profiles[p.wcid+"/"+style]=row;
+  m.types=prior.types;
+  return {...f,pose,now,actor:rows[p.guid],rows,start:()=>step(now)};
+}
+
+test("a recovery exception follows one measured individual and leaves the normal retreat intact",()=>{
+  for(const mode of [2,4,8]) {
+    const {actor,c,start,tick,now,memory:m,pose,combat,events,retreated}=readyForRetest(mode);
+    start();
+    assert.equal(c.goal?.guid,actor.guid,JSON.stringify([c.goal?.kind,c.goal?.distance,m.vitae,m.encounters.mode,m.footing]));
+    assert.ok(c.goal.challenge?.recovery);
+    assert.equal(m.cooldown.recoveryTrial,now+REVIEW_MS);
+    assert.equal(combat.allowTarget(actor.guid,actor.distance),false);
+    pose.x+=20; actor.distance-=20;
+    tick(now+2000);
+    assert.equal(combat.allowTarget(actor.guid,actor.distance),true);
+    combat.locked=actor.guid;
+    combat.attacker=actor.guid;
+    actor.distance=3;pose.x+=14;
+    tick(now+3300);
+    assert.ok(events.some(e=>e.type==="field-lock" && e.challenge?.recovery===10));
+    assert.equal(retreated(),false);
+    c.stats.vitals[1].current=88;
+    tick(now+3800);
+    assert.equal(events.find(e=>e.type==="retreat")?.challenge,"reserves");
+    c.detach();
+  }
+});
+
+test("a paid history cannot waive a fresh level, recovery supplies, isolation or active work",()=>{
+  for(const mode of ["estimate","close","cost","penalty","warning","injured","tired","travel","recent",
+      "visible","outgoing","stale","different","lost","vitae","pack","company","wound","fatigue",
+      "mode","timeout","replaced","changed","blocked","no retry"]) {
+    const {c,memory:m,rows,actor,pose,combat,now,h,tick,start,step}=readyForRetest();
+    const prior=["estimate","close","cost","penalty","warning","injured","tired","travel",
+      "recent","visible","outgoing","stale","different"].includes(mode);
+    if (mode==="estimate") actor.level=undefined;
+    if (mode==="close") rows[9]={...actor,wcid:555,distance:actor.distance-5};
+    if (mode==="cost") m.economy.lossMs=40000000;
+    if (mode==="penalty") h.TryGetVitae=()=>.84;
+    if (mode==="warning") m.cooldown["risk:"+actor.wcid]=now+5000;
+    if (mode==="injured") c.stats.vitals[1].current=97;
+    if (mode==="tired") c.stats.vitals[3].current=87;
+    if (mode==="travel") actor.distance=49;
+    if (mode==="recent") m.recentDeaths=[now-540000];
+    if (mode==="visible") actor.level=27;
+    if (mode==="outgoing") m.encounters.profiles[actor.wcid+"/2"].v[13]=1;
+    if (mode==="stale") m.encounters.profiles[actor.wcid+"/2"].at=0;
+    if (mode==="different") combat.mode=8;
+    start();
+    if (prior) {
+      assert.ok(!c.goal?.challenge?.recovery,mode);
+      assert.equal(m.cooldown.recoveryTrial,undefined,mode);
+      c.detach();
+      continue;
+    }
+    assert.ok(c.goal?.challenge?.recovery,mode);
+    if (mode==="no retry") {
+      c.finish("interrupted");
+      step(now+3500);
+      assert.ok(!c.goal?.challenge?.recovery);
+      c.detach();
+      continue;
+    }
+    pose.x+=20;actor.distance-=20;
+    if (mode==="lost") actor.level=undefined;
+    if (mode==="vitae") h.TryGetVitae=()=>null;
+    if (mode==="pack") c.pack=()=>({free:19,kitUses:4});
+    if (mode==="company") rows[9]={...actor,wcid:555,distance:actor.distance-3};
+    if (mode==="wound") c.stats.vitals[1].current=96;
+    if (mode==="fatigue") c.stats.vitals[3].current=88;
+    if (mode==="mode") combat.mode=8;
+    if (mode==="replaced") actor.wcid++;
+    if (mode==="changed") actor.level=26;
+    if (mode==="blocked") m.cooldown["risk:"+actor.wcid]=now+8000;
+    tick(now+(mode==="timeout"?12000:800));
+    assert.equal(combat.allowTarget(actor.guid,actor.distance),false,mode);
+    c.detach();
+  }
+});
+
+test("recovery pricing respects damage tails, missing delivery evidence and a second threat channel",()=>{
+  for(const mode of ["known","heavy","missing","unattributed","sparse","evades","new exposure","mixed"]) {
+    const {m,p,s,row,v}=observedPeer(), src=row.sources.melee;
+    const cost={};
+    row.risk={melee:{hit:2,n:42,cost}};
+    if (mode==="evades" || mode==="sparse") {
+      const n=mode==="evades"?160:14;
+      v[18]=v[9]=v[22]=v[31]=v[32]=0;
+      v[19]=n;
+      row.sources.melee=[0,n,0,0,0,0,0,0];
+      row.risk.melee={hit:0,n};
+    } else {
+      const a=mode==="heavy" || mode==="missing"?37:6;
+      src[4]=v[22]=a+4;
+      src[6]=v[31]=10*(a+4);
+      impactSample(cost,4,100);
+      if (mode!=="missing") impactSample(cost,a,100);
+      if (mode==="unattributed") {
+        row.sources.physical=src;
+        delete row.sources.melee;
+      }
+      if (mode==="new exposure" || mode==="mixed") {
+        const n=mode==="mixed"?70:2;
+        v[20]=n;
+        row.sources.magic=[0,0,n,0,0,0,0,0];
+      }
+    }
+    assert.equal(!!recoveryChallenge(m,p,s),["known","evades","mixed"].includes(mode),mode);
+  }
+});
+
+test("a recovery trial stops at a live change even if the usual four-second reading is unchanged",()=>{
+  for (const reason of ["penalty","unreadable","mode","stamina","company"]) {
+    const {actor,c,start,tick,now,pose,combat,h,rows,events}=readyForRetest();
+    start();
+    pose.x+=20;actor.distance-=20;
+    tick(now+1200);
+    assert.equal(combat.allowTarget(actor.guid,actor.distance),true);
+    combat.locked=combat.attacker=actor.guid;
+    actor.distance=3;pose.x+=14;
+    tick(now+1900);
+    if (reason==="penalty") h.TryGetVitae=()=>.88;
+    if (reason==="unreadable") h.TryGetVitae=()=>null;
+    if (reason==="mode") combat.mode=8;
+    if (reason==="stamina") c.stats.vitals[3].current=62;
+    if (reason==="company") rows[7]={...actor,distance:8,wcid:319};
+    tick(now+2200);
+    assert.equal(events.find(e=>e.type==="retreat")?.challenge,
+      ["company","mode"].includes(reason)?reason:reason==="stamina"?"reserves":"recovery",reason);
+    c.detach();
+  }
+});
+
+import {competitiveFight} from "../rynth/cybernetic/player_economy.js";
+import {weakReward} from "../rynth/cybernetic/player_field.js";
+
+function relativeMarket(level,scale=1,style=2) {
+  const now=36000000,pay=1000*scale,enemy=Math.max(1,Math.floor(level/2));
+  const p={kind:"creature",wcid:88,guid:45,level:enemy,distance:14};
+  const s={now,health:1,stamina:1,vitae:0,group:1,stock:10,mode:style,walk:180};
+  const profile=(n,xp,ms)=>{
+    const v=Array(33).fill(0);
+    v[0]=v[1]=v[6]=n;
+    v[5]=v[8]=ms;v[7]=xp;v[13]=n*3;
+    return {v,level,enemy,at:now-20000};
+  };
+  const row=profile(12,pay*12,24000),base=profile(24,pay*48,336000);
+  const m=freshMemory(992);
+  m.elapsed=now;m.level=level;m.lastXp=pay*1024;
+  m.types={[p.wcid]:{level:enemy,at:now-1500}};
+  m.encounters={mode:style,paid:512,xp:m.lastXp,
+    levelPace:{start:{level,at:now-8*3600000,xp:0,linkedXp:0,paid:0},recent:[]},
+    profiles:{[p.wcid+"/"+style]:row},baselines:{[style]:base}};
+  m.economy={ledger:{ms:3600000,travel:3208000,combat:336000,loot:24000,recovery:32000,resupply:0,
+    death:0,xp:pay*48,paid:24},recent:{time:3600000,reward:pay*48}};
+  return {m,now,p,s,base,row,pay};
+}
+
+test("the same payment can be valuable, routine or unknown at any scale and on different templates",()=>{
+  for (const [level,scale,style] of [[1,1,2],[3,.01,4],[18,1,8],[92,100,2],[274,1,4],[275,10000,8]]) {
+    const {m,p,s,now,pay,row}=relativeMarket(level,scale,style);
+    const worth=()=>competitiveFight(m,p,s);
+    assert.equal(weakReward(m,now,p.level,pay),level>1);
+    assert.equal(weakReward(m,now,p.level,pay*2.1),false);
+    assert.equal(worth(),true);
+    p.distance=72;
+    assert.equal(worth(),false);
+    p.distance=9;
+    row.v[5]=row.v[8]=500000;
+    assert.equal(worth(),false);
+    row.v[5]=row.v[8]=24000;
+    assert.equal(worth(),true);
+    m.encounters.xp=pay*250;
+    m.encounters.paid=512;
+    assert.equal(weakReward(m,now,p.level,pay),false);
+    delete m.encounters.levelPace;
+    assert.equal(weakReward(m,now,p.level,pay/10),false);
+    delete m.encounters.profiles;
+    assert.equal(worth(),false);
+  }
+});
+
+test("small payments need credible personal time and cost evidence to compete with a free walk",()=>{
+  for(const mode of ["hungry","hazard","crowded","unknown","different","past","stale","avoid","no price",
+      "invalid","unmeasured","unclear","severe","lost","danger","short","few","recovery","deaths",
+      "retreat","supply","loot","trend","plan","new","risk","conflict","injured","busy","time","object"]) {
+    const {m,p,s,row,now,pay}=relativeMarket(43);
+    switch(mode) {
+      case "hungry":s.stamina=.7;break;
+      case "hazard":p.hazard=true;break;
+      case "crowded":s.group=2;break;
+      case "unknown":delete p.wcid;break;
+      case "different":s.mode=8;break;
+      case "past":row.level--;break;
+      case "stale":row.at=now-3600000;break;
+      case "avoid":p.avoid=true;break;
+      case "no price":delete m.economy;break;
+      case "invalid":p.distance=NaN;break;
+      case "unmeasured":p.estimate=p.level;delete p.level;p.distance=30;break;
+      case "unclear":p.distance=32;delete s.walk;break;
+      case "severe":s.vitae=15;break;
+      case "lost":m.lossAt=now;break;
+      case "danger":row.v[12]=1;break;
+      case "short":m.economy.ledger.ms=110000;break;
+      case "few":row.v[6]=2;break;
+      case "recovery":row.v[10]=4200;m.economy.delay={stamina:180000};break;
+      case "deaths":row.v[3]=1;break;
+      case "retreat":row.v[2]=1;break;
+      case "supply":s.stock=4;break;
+      case "loot":m.economy.ledger.loot=3600000;break;
+      case "trend":m.economy.trend={time:1200000,reward:pay*800};break;
+      case "plan":m.strategy={plan:{start:now-30000,value:pay*1000}};break;
+      case "new":m.recentDeaths=[now-300000];break;
+      case "risk":p.costly=true;break;
+      case "conflict":m.types[p.wcid].variable=true;break;
+      case "injured":s.health=.8;break;
+      case "busy":m.discovery={outing:{}};break;
+      case "time":row.at=now+1;break;
+      case "object":p.kind="vendor";break;
+    }
+    assert.equal(competitiveFight(m,p,s),false,mode);
+  }
+});
+
+test("a live opponent competes on personal hourly return without promoting a trip to its last site",()=>{
+  for (const mode of ["quick","slow","first","variable","fighting","inactive","outgrown","different",
+      "detour","unfamiliar","ready","unaffordable","anonymous","cold","higher","close","vital","equipped","far"]) {
+    const scale=mode==="different"?100:1;
+    const {m,p,s,now,row,pay}=relativeMarket(26,scale);
+    const rows={45:{...p,flags:20,itemType:16,name:"Test"}};
+    const f=scene(rows),{c,step,memory:b,combat,h,events}=f;
+    c.pack=()=>({free:17,kitUses:12});
+    h.TryGetVitae=()=>1;
+    combat.mode=s.mode;
+    Object.assign(h.snap.pose,{x:96,y:96});
+    Object.assign(b.economy,m.economy);
+    Object.assign(b.encounters,m.encounters);
+    b.lastXp=m.lastXp;
+    b.types=m.types;
+    b.progress=b.metrics.lastXpMs=now-90000;
+    const price={n:12,mean:pay,latest:pay,at:now-20000};
+    b.discovery.yields={[p.wcid]:price};
+    if (mode==="slow") row.v[5]=row.v[8]=250000;
+    if (mode==="first") delete b.encounters.levelPace;
+    if (mode==="variable") b.types[p.wcid].variable=true;
+    if (mode==="fighting") combat.locked=45;
+    if (mode==="inactive") row.at=now-3600000;
+    if (mode==="outgrown") {b.level=c.stats.level=42;}
+    if (mode==="detour") rows[45].distance=60;
+    if (mode==="unfamiliar") delete b.discovery.yields[p.wcid];
+    if (mode==="ready") {b.encounters.baselines[s.mode]=structuredClone(row);}
+    if (mode==="unaffordable") b.economy.ledger.resupply=1200000;
+    if (mode==="anonymous") delete rows[45].level;
+    if (mode==="cold") {
+      b.level=c.stats.level=1;
+      rows[45].level=1;
+      b.types={};
+      b.discovery.yields={};
+      delete b.encounters.levelPace;
+      b.encounters.profiles={};
+      b.encounters.baselines={};
+    }
+    if (mode==="higher") {
+      price.mean=price.latest=3*pay;
+      row.v[5]=row.v[8]=250000;
+    }
+    if (mode==="close") rows[45].distance=4;
+    if (mode==="vital") c.stats.vitals[1].current=89;
+    if (mode==="equipped") combat.mode=4;
+    if (mode==="far") rows[45].distance=23.9;
+    step(now);
+    const refusal=["slow","inactive","detour","unaffordable","vital","equipped"].includes(mode);
+    const skipped=events.some(q=>q.type==="decision" && q.passedChases);
+    assert.equal(skipped,refusal,mode);
+    if (mode!=="detour") assert.equal(combat.allowTarget(45,rows[45].distance),!refusal,mode);
+    if (mode==="quick") {
+      const remembered={...h.snap.pose,at:now-20000,kills:12,xp:12*pay,level:p.level};
+      assert.equal(c.interactions.model.weakSite(remembered),true);
+    }
+    c.detach();
+  }
+});
+
+test("relative payout evidence follows only witnessed progression from an empty first level",()=>{
+  const run=(scale,block)=>{
+    const {c,h,memory:m}=scene({});
+    h.snap.pose.objCellId=block*65536+1;
+    const db=m.encounters;
+    c.stats.level=m.level=1;
+    m.lastXp=m.elapsed=c.now=0;
+    const result=[];
+    assert.equal(weakReward(m,c.now,1,1),false);
+    while(m.level<275) {
+      const before=m.level, price=scale*(before*before+1);
+      c.now+=4000000;
+      m.elapsed=m.metrics.lastXpMs=c.now;
+      m.metrics.kills+=260;
+      db.paid+=260;
+      m.lastXp+=260*price;
+      db.xp+=260*price;
+      c.stats.level=++m.level;
+      c.encounters.levelChange(before,true);
+      const recent=db.levelPace.recent;
+      assert.equal(recent.length,Math.min(2,m.level-2));
+      const old=weakReward(m,c.now,Math.max(1,Math.floor(m.level/2)),price);
+      const better=weakReward(m,c.now,Math.max(1,Math.floor(m.level/2)),price*1.1);
+      assert.equal(old,m.level>2);
+      assert.equal(better,false);
+      const progress=progression(m,price);
+      assert.equal(!!progress,m.level>2);
+      result.push([old,better,(progress?.cost || 0)/scale,progress?.pressure || 0]);
+    }
+    c.detach();
+    return result;
+  };
+  const ordinary=run(1,0x1818), scaled=run(100,0xcccc);
+  assert.equal(ordinary.length,274);
+  assert.equal(ordinary.length,scaled.length);
+  ordinary.forEach(([old,better,cost,pressure],i)=>{
+    const other=scaled[i];
+    assert.deepEqual([old,better],other.slice(0,2));
+    assert.ok(Math.abs(cost-other[2])<=4*Number.EPSILON*Math.max(1,cost));
+    assert.ok(Math.abs(pressure-other[3])<=4*Number.EPSILON);
+  });
+});
+
+test("the approach price excludes movement already timed inside an effective combat lock",()=>{
+  const row={ms:30000,bouts:6,paid:6,xp:6000,health:0,stamina:60,deaths:0};
+  const ledger={paid:20,loot:9000,recovery:15000,resupply:0};
+  const quote=d=>fightQuote({distance:d},row,row,ledger,200,10000);
+  assert.equal(quote(1).expected.travel,0);
+  assert.equal(quote(24).expected.travel,0);
+  assert.equal(quote(44).expected.travel,4000);
+  assert.ok(quote(44).rate<quote(24).rate);
 });

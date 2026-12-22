@@ -2,6 +2,7 @@ import { tile } from "./planner.js";
 import { currentEncounter, metrics } from "./player_encounters.js";
 import { dangerEstimate, uncertaintyCost, voluntaryRisk } from "./player_risk.js";
 import { lossStudy, projectedLoss } from "./player_costs.js";
+import { engagementRange } from "./player_policy.js";
 
 // Rates always use played milliseconds. Keep travel, combat, loot,
 // recovery, resupply and death intervals mutually exclusive. Expected
@@ -50,7 +51,9 @@ export function progression(m,rate,nextTotal) {
   const growth=previous?.to===last.from && previous.xp>0 ?
     clamp(last.xp/previous.xp,1,2) : 1;
   const exact=Number.isSafeInteger(nextTotal) && nextTotal>m.lastXp;
-  const cost=exact ? nextTotal-start.xp : Math.round(last.xp*growth);
+  // Round only the reported forecast. Intermediate rounding would
+  // change relative pace when the same rewards use different units.
+  const cost=exact ? nextTotal-start.xp : last.xp*growth;
   const remaining=Math.max(0,cost-(m.lastXp-start.xp));
   const elapsed=m.elapsed-start.at;
   const projected=rate>0 && remaining>0 ? elapsed+remaining*HOUR/rate : undefined;
@@ -111,8 +114,8 @@ const eligible=g=>g && ["hunt","revisit","scout"].includes(g.kind) &&
   !g.departure && !g.forSupplies && !g.outing && !g.exposed && !g.skirt && !g.hazard && !g.crowded &&
   !g.closeGroup && !g.avoid && !g.narrow;
 
-function exposures(m,g) {
-  const db=m.encounters, mode=db?.mode, when=m.elapsed;
+function exposures(m,g,when=m.elapsed) {
+  const db=m.encounters, mode=db?.mode;
   const base=db?.baselines?.[mode], row=db?.profiles?.[g.wcid+"/"+mode];
   return {
     base:currentEncounter(base,when,m.level) ? metrics(base) : undefined,
@@ -139,9 +142,50 @@ export function fightQuote(g,base,row,ledger,walk,lossMs,delay) {
   const xp=chance*gain;
   const recovery=Math.max(health*(delay?.health || 0),stamina*(delay?.stamina || 0),
     !delay?.health && !delay?.stamina ? chance*cost("recovery") : 0);
-  const expected={xp,travel:g.distance*walk,combat,loot:chance*cost("loot"),
+  const travel=g.distance<=engagementRange ? 0 : (g.distance-engagementRange)*walk;
+  const expected={xp,travel,combat,loot:chance*cost("loot"),
     recovery,resupply:chance*cost("resupply"),death:deaths*lossMs};
   return {n,paid,expected,rate:sustainable(expected),deaths};
+}
+
+// Reconsider an apparently small payment only for the individual in
+// view. A fight begins at the lock, so any remaining movement inside
+// engagement range already belongs to the observed combat duration.
+// A longer approach must pay for its extra walking. No location, name
+// or absolute XP cutoff can qualify a match.
+export function competitiveFight(m,g,state) {
+  const db=m.economy, combat=m.encounters;
+  const {now,walk,health,stamina,stock,group,mode,vitae}=state;
+  const level=g.level || g.estimate, type=m.types?.[g.wcid];
+  if (!(g.kind==="creature" && g.guid && g.wcid && level>0 && !type?.variable && type?.level===level &&
+      g.distance>=0 && Number.isFinite(g.distance) && mode && mode===combat?.mode &&
+      health>=.9 && stamina>=.75 && stock>=6 && group===1 && vitae<15 && vitae>=0 &&
+      db?.ledger?.ms>=120000 && db.ledger.paid>=3) ||
+      g.avoid || g.costly || g.hazard || m.lossAt!=null || m.discovery?.outing ||
+      m.recentDeaths?.some(t=>now-t<600000)) return false;
+  const approach=g.distance>engagementRange;
+  if (approach && !(g.level>0 && walk>0 && Number.isFinite(walk))) return false;
+  const record=combat.profiles?.[g.wcid+"/"+mode];
+  if (record?.level!==m.level) return false;
+  const {base,row,risk}=exposures(m,g,now);
+  if (!(base?.paid>=3 && row?.paid>=3 && row.ms>0 && row.paid<=row.bouts) ||
+      row.deaths || row.retreats || row.danger) return false;
+  const exposure=dangerEstimate(risk,row,state);
+  if (!voluntaryRisk(exposure,{...state,recent:now-record.at<REVIEW_MS})) return false;
+  const loss=projectedLoss(m);
+  const quote=fightQuote(g,base,row,db.ledger,walk,loss,db.delay);
+  if (!(quote?.rate>0)) return false;
+  const plan=m.strategy?.plan;
+  const alternative=plan?.start<=now && now-plan.start<REVIEW_MS && !plan.ended ? plan.value : 0;
+  const target=Math.max(ambition(m,db).benchmark,alternative || 0);
+  if (!(target>0)) return false;
+  // With no other sampled type there is no independent style comparison.
+  // A fast local fight must still clear the player's own progression
+  // benchmark, with a larger margin for a short record.
+  const usual=base.paid>=row.paid+3 ?
+    fightQuote({distance:0},base,undefined,db.ledger,0,loss,db.delay)?.rate : 0;
+  const value=quote.rate*(1-uncertaintyCost(exposure));
+  return value>Math.max(usual,target*(1+1/Math.sqrt(row.paid)));
 }
 
 function observeChoice(db,a,at) {
@@ -274,7 +318,7 @@ export function economy(c) {
       db.last={...d,closed:c.now,rate:Math.round(hourly(d.xp,d.ms)),linkedRate:Math.round(hourly(d.linked,d.ms)),
         projectedLossMs:projectedLoss(m),
         target:Math.round(plan.benchmark),pressure:Math.round(100*(plan.progress?.pressure || 0)),
-        ...(plan.progress && {estimatedCost:plan.progress.cost}),
+        ...(plan.progress && {estimatedCost:Math.round(plan.progress.cost)}),
         ...(slot-db.slot>1 && {skipped:slot-db.slot-1})};
       c.emit("economy-review",db.last);
     }
