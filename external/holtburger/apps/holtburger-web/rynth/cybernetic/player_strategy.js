@@ -155,6 +155,38 @@ export function opportunity(m,db,pose,walk,state,now) {
   return out;
 }
 
+// Independent blocks matter here. Walking past the same obstruction
+// repeatedly cannot make one unsuccessful approach look regional.
+function overmatchedGround(m,now) {
+  const db=m.strategy;
+  const last=Math.max(db?.lastPaid ?? 0,m.economy?.productive ?? 0);
+  if (!(db?.lastPaid>0 && now-last>=SPAN)) return false;
+  const death=m.recentDeaths?.at(-1);
+  if (death!=null && now-death<10*MINUTE) return false;
+  let blocks=0;
+  for (const key in db.blocks) {
+    const r=db.blocks[key];
+    if (r.level===m.level && r.overAt>last && (death==null || r.overAt>death) &&
+        r.overAt<=now && now-r.overAt<REVIEW_MS && ++blocks>=3) return true;
+  }
+  return false;
+}
+
+// Searching a constrained field has a measured cost of its own.
+// Allow one alternative only when a full loss and the approach fit
+// inside the recent shortfall, reserving half an interval for recovery.
+export function surveyBudget(m,now) {
+  const e=m.economy?.last, f=m.strategy?.last, live=m.strategy?.window;
+  if (!(e?.ms>=.75*REVIEW_MS && e.closed<=now && now-e.closed<REVIEW_MS && !e.skipped &&
+      e.deaths===0 && e.rate>=0 && 2*e.rate<e.target && e.travel>=.75*e.ms &&
+      f?.ms>=.75*e.ms && f.retreats===0 && f.deaths===0 && live?.retreats===0 && live.deaths===0 &&
+      Number.isFinite(m.strategy.slot) && m.strategy.slot===m.economy.slot &&
+      e.projectedLossMs>0 && e.projectedLossMs<REVIEW_MS/2) ||
+      m.recentDeaths?.some(t=>now-t<REVIEW_MS) || !overmatchedGround(m,now)) return;
+  const spare=Math.min(REVIEW_MS/2,e.travel*(1-e.rate/e.target))-e.projectedLossMs;
+  if (spare>=MINUTE) return Math.round(spare);
+}
+
 // Sample whole visits and split long stays at one minute. All the
 // recovery, loot and fruitless searching on that ground remain in
 // elapsed time. Never count missed ticks or borrow another login's
@@ -236,19 +268,8 @@ export function strategy(c) {
     if (reason==="higher") touch(current.block).overAt=c.now;
   }
   function overmatched(state) {
-    const last=Math.max(db.lastPaid ?? 0,m.economy?.productive ?? 0);
-    if (!(state.vitae>=0 && state.vitae<15 && state.vitae===(m.vitae ?? 0) &&
-        state.health>=.95 && state.stamina>=.8 && state.stock>=6 &&
-        db.lastPaid>0 && c.now-last>=SPAN)) return false;
-    const death=m.recentDeaths?.at(-1);
-    if (death!=null && c.now-death<10*MINUTE) return false;
-    let blocks=0;
-    for (const key in db.blocks) {
-      const r=db.blocks[key];
-      if (r.level===m.level && r.overAt>last && (death==null || r.overAt>death) &&
-          r.overAt<=c.now && c.now-r.overAt<REVIEW_MS && ++blocks>=3) return true;
-    }
-    return false;
+    return state.vitae>=0 && state.vitae<15 && state.vitae===(m.vitae ?? 0) &&
+      state.health>=.95 && state.stamina>=.8 && state.stock>=6 && overmatchedGround(m,c.now);
   }
   function sample(pose,continuous,newBlock) {
     const ms=c.now-at, b=outdoor(pose);

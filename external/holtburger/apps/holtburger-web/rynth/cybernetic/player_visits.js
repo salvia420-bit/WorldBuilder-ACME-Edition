@@ -1,6 +1,7 @@
 import { isEnvCellId, worldXY } from "../nav_frame.js";
 import { portalView } from "./player_portals.js";
 import { transferBook } from "./player_transfers.js";
+import { surveyBudget } from "./player_strategy.js";
 import { distance, tile } from "./planner.js";
 import { expeditionBook, searchCost } from "./player_expeditions.js";
 import { REVIEW_MS, walkingCost } from "./player_economy.js";
@@ -421,15 +422,36 @@ export function portalVisits(c) {
     const comparison=Math.max(v.baseline,alternative(key));
     return comparison>0 && v.rate>comparison*1.1;
   }
+  // After sustained trouble on foot, one appraised outdoor trial can
+  // compete with more walking. Never use this to reopen a failed route,
+  // carry a lead through a fight or enter a building during recovery.
+  function surveyAllowance(key) {
+    const approach=lead?.fieldSurvey && lead.key===key;
+    if (!(c.lastPenalty>5 && c.lastPenalty<20 && m.vitae===c.lastPenalty &&
+        m.lossAt==null && m.recoveringSince==null && c.pack?.().kitUses>=12) ||
+        c.bot.host.has?.("RecallToLifestone")===false || c.bot.host.snap?.pose?.cellResolved===false ||
+        m.cooldown.fieldSurvey>c.now && !approach && !(key && c.goal?.fieldSurvey && c.goal.key===key)) return;
+    if (key) {
+      const a=m.portalFacts?.[key], p=m.discovery?.openings?.[key];
+      if (!a || !outdoors(p) || key!=="portal:"+a.wcid+":"+tile(p) ||
+          !(a.at<=c.now && c.now-a.at<REVIEW_MS && p.triggerAt<=c.now && c.now-p.triggerAt<REVIEW_MS) ||
+          m.portals[key] || m.places[key]?.failures || m.places[key]?.deaths || m.cooldown[key]>c.now ||
+          m.cooldown["seek:"+key]>c.now || m.danger[tile(p)]>c.now || !c.portalBook.allows(key)) return;
+    }
+    const budget=surveyBudget(m,c.now);
+    if (!approach || !budget) return budget;
+    const left=Math.min(budget,lead.budget)-(c.now-lead.start);
+    if (left>0 && !staleLead() && lead.penalty===c.lastPenalty) return left;
+  }
   // A voluntary search needs a way out. A small, currently visible
   // penalty after recovery need not veto a travel decision. It never
   // changes the opponent limits or the clearance required for the walk.
-  function travelWindow() {
+  function travelWindow(allowance) {
     return !!(outdoors(c.bot.host.snap?.pose) && m.discovery?.blocks?.count>=8 &&
       typeof c.bot.host.RecallToLifestone==="function" && !(m.cooldown.recall>c.now) &&
       !(m.cooldown.surveyPortal>c.now) && !m.discovery.outing && !trip && m.lossAt==null &&
       !m.recentDeaths?.some(at=>c.now-at<600000) && (!c.lastPenalty ||
-        m.vitae===c.lastPenalty && m.vitae>0 && m.vitae<15));
+        m.vitae===c.lastPenalty && m.vitae>0 && (m.vitae<15 || allowance)));
   }
   // Keep the normal travel reserve. A smaller pack can cover a known
   // return only if recent urgent treatments conservatively cover six
@@ -443,12 +465,16 @@ export function portalVisits(c) {
     return !!(reserve?.charges<=count && reserve.successes>=6 &&
       reserve.successes<=reserve.charges && reserve.pools>=1+dip);
   }
-  // A moderate residual penalty may allow a return to a well sampled
-  // interior only. Keep the general survey closed. Stress the previous
-  // minimum health by the full current penalty and reserve a clear exit.
+  // Keep a constrained field trial separate from a proven hunting
+  // return. For a return, stress the minimum by the full penalty.
   function surveyReady(key) {
+    if (!(c.lastPenalty>5)) return travelWindow();
+    if (!key) return false;
+    if (!m.portals[key]) {
+      const budget=surveyAllowance(key);
+      return !!budget && travelWindow(budget);
+    }
     if (!travelWindow()) return false;
-    if (!(c.lastPenalty>5)) return true;
     const v=key && m.portals[key]?.visit, last=m.economy?.last;
     return !!(v?.reason==="returned" && v.level<=m.level && v.paid>=16 &&
       v.inside>=300000 && v.lowHp-c.lastPenalty>=60 && v.at<=c.now && c.now-v.at<=86400000 &&
@@ -559,7 +585,6 @@ export function portalVisits(c) {
   }
   function bearing(key,pose,track,eligible) {
     const rec=m.portals[key], p=rec?.from || m.discovery.openings?.[key], a=m.portalFacts?.[key];
-    if (c.lastPenalty>5 && (!rec || !surveyReady(key))) return;
     const view=portalView(p);
     if (!view || m.danger[tile(view)]>c.now || !a?.wcid || key!=="portal:"+a.wcid+":"+tile(p) ||
         rec && rec.wcid!==a.wcid || !(a.at<=c.now && c.now-a.at<=86400000) ||
@@ -569,13 +594,17 @@ export function portalVisits(c) {
     if (!Number.isFinite(d) || !rec && d>2304) return;
     // A return can pay for a longer approach. Reserve at least a
     // quarter of this review interval for hunting, exit and recovery.
-    const walk=rec && d>72 ? Math.round(d*walkingCost(track,c.now)) : 0;
+    const allowance=!rec && c.lastPenalty>5 && surveyAllowance(key);
+    if (c.lastPenalty>5 && (rec ? !surveyReady(key) : !allowance || !travelWindow(allowance))) return;
+    const walk=(rec && d>72 || allowance) ? Math.round(d*walkingCost(track,c.now)) : 0;
+    if (allowance && !(1.3*walk<allowance)) return;
     if (rec && !(walk<=.75*REVIEW_MS)) return;
     const paid=rec && pays(key,p,walk);
     const route=rec && !paid ? transfer(key,p,walk) : undefined;
     if (rec ? !route && !paid : !eligible?.(key,p)) return;
     const [x,y]=worldXY(view.objCellId,view.x,view.y);
     if (route) return {key,x,y,d,repeat:true,transfer:route,walk};
+    if (allowance) return {key,x,y,d,repeat:false,allowance,walk};
     const quote=rec && expeditions.quote(key,walk);
     return {key,x,y,d,repeat:!!rec,...(quote && {value:Math.round(returnValue(quote)),walk,
       ...(quote.searchMs && {searchMs:quote.searchMs,searchCredit:quote.searchCredit})})};
@@ -618,7 +647,7 @@ export function portalVisits(c) {
   // A remembered appraisal supplies a bearing, never a portal action.
   // Reacquire the actual object under a fresh appraisal to attempt use.
   function direction(pose,track,eligible,continueOnly=false) {
-    if (continueOnly && !lead || !travelWindow() ||
+    if (continueOnly && !lead || !travelWindow(c.lastPenalty>=15 && surveyAllowance(lead?.key)) ||
         m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
     const db=m.discovery;
     if (lead) {
@@ -656,19 +685,22 @@ export function portalVisits(c) {
       if (rank>score) {best=r;score=rank;}
     }
     if (!best) return;
-    const budget=Math.min(REVIEW_MS,Math.max(600000,Math.ceil(1.3*(best.walk || 0))));
+    const budget=best.allowance || Math.min(REVIEW_MS,Math.max(600000,Math.ceil(1.3*(best.walk || 0))));
     const rec=m.portals[best.key];
     lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,closest:best.d,at:c.now,budget,
       initial:best.d,defending:0,combatMs:0,
+      ...(best.allowance && {fieldSurvey:true,penalty:c.lastPenalty}),
       outside:outdoorRate(),
       ...(best.transfer && {transfer:true}),
       ...(best.repeat && {cell:rec.cell,visit:rec.visit?.at,walk:best.walk,earned:0,paid:0,
         reference:baseline()})};
     const distant=!best.repeat && best.d>144;
+    if (best.allowance) m.cooldown.fieldSurvey=c.now+REVIEW_MS;
     if (distant) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,
       ...(best.searchMs && {searchMs:best.searchMs,searchCredit:best.searchCredit}),
       ...(c.lastPenalty>5 && {residual:c.lastPenalty}),
+      ...(best.allowance && {fieldSurvey:true,approach:best.walk,budget}),
       ...(best.transfer ? {transfer:best.transfer,approach:best.walk,budget} :
         best.repeat && {expected:best.value,approach:best.walk,budget}),...(distant && slow && {pace:slow})});
     return best;
@@ -760,7 +792,7 @@ export function portalVisits(c) {
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
-    transfer,inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
+    transfer,surveyAllowance,inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
     exitPreference:p=>transfers.rank(trip,p),
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }

@@ -723,8 +723,16 @@ export function discovery(c) {
       trim(rows,32);
       if (!rows[key]) return;
     }
-    if (active===true) delete rows[key].inactiveAt;
-    if (active===false) rows[key].inactiveAt=c.now;
+    if (active===true) {
+      delete rows[key].inactiveAt;
+      // An appraisal can arrive even for a decorative object. Keep
+      // evidence of an actual trigger separate from access and use.
+      if (!room && !m.portals[key]) rows[key].triggerAt=rows[key].at;
+    }
+    if (active===false) {
+      rows[key].inactiveAt=c.now;
+      delete rows[key].triggerAt;
+    }
     delete glimpses[key];
   }
   function opening(p,key,request) {

@@ -808,7 +808,8 @@ export function drivePlayer(c) {
           c.portalBook.read(p,key,request);
         } else if (m.portalDenials?.[key]) {
           if (p.distance<45) c.portalBook.read(p,key,request);
-        } else if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.surveyReady() || visits.profitable(key,p) ||
+        } else if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.surveyReady() ||
+            !m.portals[key] && isOutdoorCell(p.objCellId) && visits.surveyAllowance() || visits.profitable(key,p) ||
             p.distance<=48 && !c.lastPenalty && (lowReturns ??= model.weakNeighbourhood()))
           model.opening(p,key,request);
         else if (c.goal?.kind==="portal" && c.goal.guid===p.guid) c.portalBook.read(p,key,request);
@@ -910,6 +911,12 @@ export function drivePlayer(c) {
     const p=h.TryGetObjectPosition(g.guid), wcid=h.TryGetObjectWcid(g.guid);
     const pose=h.snap.pose;
     if (!p?.objCellId || !(h.TryGetObjectDescFlags(g.guid)&0x40000) || wcid!==g.wcid ||
+        g.fieldSurvey && (!travelReady() || !visits.surveyReady(g.key) || !(distance(p,g)<1) ||
+          !isOutdoorCell(pose.objCellId) || !isOutdoorCell(p.objCellId) || m.danger[tile(pose)]>c.now ||
+          readPenalty()!==g.entryPenalty || c.lastPenalty!==g.entryPenalty ||
+          !markerVisible(g.guid,h.TryGetObjectDescFlags(g.guid)) ||
+          !c.portalBook.read(g,g.key,undefined,true) || !c.portalBook.allows(g.key) ||
+          c.portalBook.contactEvidence(g,g.key,m.portalFacts[g.key])!==true) ||
         g.enter && (pose.objCellId!==g.objCellId || g.streetStep || pose.cellResolved===false ||
           !(distance(p,g)<1) || !c.portalBook.read(g,g.key,undefined,true) ||
           !c.portalBook.allows(g.key) || c.portalBook.contactEvidence(g,g.key,m.portalFacts[g.key])!==true) ||
@@ -1030,6 +1037,16 @@ export function drivePlayer(c) {
     if (returns.length || social.lootTask() || interested() || practice.busy() || m.pending) return "busy";
     if (!(c.pack().kitUses>=6)) return "supplies";
     const g=continuing && c.goal;
+    if (g?.fieldSurvey || c.lastPenalty>5 && !m.portals[key]) {
+      const pose=h.snap.pose;
+      if (!visits.surveyReady(key) || readPenalty()!==c.lastPenalty || !isOutdoorCell(pose.objCellId) ||
+          !isOutdoorCell(p.objCellId) || pose.cellResolved===false || m.danger[tile(pose)]>c.now ||
+          g && (g.entryPenalty!==c.lastPenalty || !(distance(g,p)<1)) ||
+          !(c.now-quietSince>=5000 && c.now-stableSince>=30000) ||
+          live.some(t=>t.kind==="creature" && distance(t,p)<48)) return "eligibility";
+      if (!markerVisible(p.guid,p.flags) || !c.portalBook.read(p,key,undefined,true) ||
+          c.portalBook.contactEvidence(p,key,m.portalFacts[key])!==true) return "evidence";
+    }
     if (g?.enter && isEnvCellId(h.snap.pose.objCellId)) {
       // The exterior survey authorised this one approach. The episode
       // ends on leaving its building, losing sight or changing access.
@@ -2721,7 +2738,8 @@ export function drivePlayer(c) {
           // only the quest delay, leaving any later safety cooldown intact.
           if (recheck && denial && m.cooldown[key]===denial.at+questBackoff)
             delete m.cooldown[key];
-          if (!recheck && !entranceDelay(p,key)) add({...p,key,untried:true},88);
+          if (!recheck && !entranceDelay(p,key)) add({...p,key,untried:true,
+            ...(c.lastPenalty>5 && {fieldSurvey:true,entryPenalty:c.lastPenalty})},88);
           // Once outdoor surveys are available, a dry spell must not
           // bypass their fresh appraisal and safety checks. Preserve
           // early travel, interior exits and earned access rechecks.
@@ -3084,6 +3102,7 @@ export function drivePlayer(c) {
     c.goal={...g,start:c.now,xp:m.lastXp};
     if (g.kind==="portal" && g.enter) visits.priceDoorway(c.goal);
     if (g.challenge?.recovery) m.cooldown.recoveryTrial=c.now+REVIEW_MS;
+    if (g.fieldSurvey) m.cooldown.fieldSurvey=c.now+REVIEW_MS;
     if (!escape) rates.selected(g,freeChoice);
     if (g.kind==="shop" && blocked("market")) {
       m.cooldown.secondShop=c.now+180000;

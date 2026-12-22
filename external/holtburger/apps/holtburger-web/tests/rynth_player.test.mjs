@@ -16635,7 +16635,8 @@ test("an exhausted detour needs separate sustained stalls, no progress and a fam
 import {detourRecall} from "../rynth/cybernetic/player_field.js";
 
 test("drought recall requires an exhausted free search and a distant, bound, open alternative",()=>{
-  for (const mode of ["allowed","unbound","new binding","old binding","danger","beyond","current","cool",
+  for (const mode of ["allowed","older level","outside","one retreat","prior","paid ground","loss at home",
+      "repeat retreat","unbound","new binding","old binding","danger","beyond","current","cool",
       "again","near","death","loss","productive","payment","no history","moved","low","short","other",
       "fresh","change","near danger","blocked","out","relief","unknown","unresolved","outing","indoor","low room"]) {
     const {pose,m,now,north}=openMargins();
@@ -16647,6 +16648,14 @@ test("drought recall requires an exhausted free search and a distant, bound, ope
     m.discovery.blocks.last=now-320000;
     m.economy={productive:now-REVIEW_MS};
     const g={...north,detourHeading:{stalls:5,span:253000}};
+    const row={at:now-2*REVIEW_MS,level:m.level,paid:0,retreats:0,deaths:1};
+    if (mode==="older level") row.level--;
+    if (mode==="prior") row.at=home.at-1000;
+    if (mode==="one retreat") Object.assign(row,{deaths:0,retreats:1});
+    if (mode==="repeat retreat") Object.assign(row,{deaths:0,retreats:3});
+    if (mode==="paid ground") Object.assign(row,{deaths:0,retreats:3,paid:6});
+    if (["older level","outside","one retreat","prior","paid ground","loss at home","repeat retreat"].includes(mode))
+      m.strategy={blocks:{[(home.objCellId>>>16)+(mode==="outside"?1:0)]:row}};
     if (mode==="unbound") delete m.sanctuary;
     if (mode==="new binding") home.at=now-200000;
     if (mode==="old binding") home.at=now-21600000;
@@ -16676,7 +16685,8 @@ test("drought recall requires an exhausted free search and a distant, bound, ope
     const old=structuredClone(m);
     const order=detourRecall(m,pose,g,now);
     assert.deepEqual(m,old);
-    if (mode==="allowed") assert.deepEqual(order,{kind:"recall",key:"recall",reason:"exhausted detours",
+    if (["allowed","older level","outside","one retreat","prior","paid ground"].includes(mode))
+      assert.deepEqual(order,{kind:"recall",key:"recall",reason:"exhausted detours",
       bound:home.at,stalls:5,span:253000,range:2304,fresh:24});
     else assert.equal(order,undefined,mode);
   }
@@ -19511,4 +19521,191 @@ test("an interchange values actual destinations and stops recommending exhausted
   assert.equal(events.filter(e=>e.type==="transfer-learned").length,1);
   assert.equal(m.portals[key].visit.xp,0);
   c.detach();
+});
+
+function constrainedField(penalty=10,d=450) {
+  const f=searchField(penalty,d);
+  const {memory:m,c,now,h,pose,record,key}=f;
+  const tick=ms=>{c.now=m.elapsed=ms;c.observe({wall:180000+6*REVIEW_MS+100000+ms-now});};
+  const step=ms=>{tick(ms);c.bot.kernel.aux.slots[0].tick();};
+  h.TryGetObjectState=()=>0x0c;
+  h.CanUseObject=()=>false;
+  tick(now-45000);
+  m.economy.productive=m.strategy.lastPaid=now-400000;
+  m.metrics.lastXpMs=now-400000;
+  const summary=m.economy.last={ms:1200000,closed:now-100000,travel:1000000,rate:30000,
+    target:120000,deaths:0,projectedLossMs:160000};
+  const field=m.strategy.last={ms:1100000,retreats:0,deaths:0};
+  const block=pose.objCellId>>>16;
+  for(let i=1;i<=3;i++) m.strategy.blocks[block+i]={level:m.level,at:now-100000,overAt:now-i*80000};
+  const track=[0,1,2].map(i=>({at:now-20000+i*10000,xy:[i*51,0]}));
+  m.discovery.blocks.last=now-500000;
+  m.portalFacts[key].at=record.triggerAt=record.at=now-700000;
+  c.now=m.elapsed=now;
+  return {...f,summary,field,track,block,tick,step};
+}
+
+test("an overmatched field can justify one priced recovery survey using a fresh live trigger",()=>{
+  for (const mode of ["border","light","severe","high price","zero","no price","short review","stale","skipped",
+      "normal pace","low travel","retreated","death","recent","current","fewer","earlier","different level",
+      "paid","busy","recall","unsupported","stock","injured","tired","lost","stale penalty","danger","failed",
+      "quest","restricted","hidden","no appraisal","decoration","missing state","creature","held","home"]) {
+    const f=constrainedField(mode==="light"?6:mode==="severe"?20:19,-23);
+    const {c,step,now,memory:m,summary,field,block,key,pose,rows,h,record,calls}=f;
+    f.visible();
+    if (mode==="high price") summary.projectedLossMs=590000;
+    if (mode==="zero") summary.projectedLossMs=0;
+    if (mode==="no price") delete summary.projectedLossMs;
+    if (mode==="short review") summary.ms=900000;
+    if (mode==="stale") summary.closed=now-REVIEW_MS;
+    if (mode==="skipped") summary.skipped=1;
+    if (mode==="normal pace") summary.rate=summary.target/2;
+    if (mode==="low travel") summary.travel=.74*summary.ms;
+    if (mode==="retreated") field.retreats=1;
+    if (mode==="death") summary.deaths=1;
+    if (mode==="recent") m.recentDeaths=[now-899000];
+    if (mode==="current") m.strategy.window.retreats=1;
+    if (mode==="fewer") delete m.strategy.blocks[block+2];
+    if (mode==="earlier") m.strategy.blocks[block+2].overAt=now-405000;
+    if (mode==="different level") m.strategy.blocks[block+2].level--;
+    if (mode==="paid") m.economy.productive=now-200000;
+    if (mode==="busy") h.GetBusyState=()=>true;
+    if (mode==="recall") m.cooldown.recall=now+30000;
+    if (mode==="unsupported") h.has=name=>name!=="RecallToLifestone";
+    if (mode==="stock") c.pack=()=>({free:10,kitUses:11});
+    if (mode==="injured") c.stats.vitals[1].current=93;
+    if (mode==="tired") c.stats.vitals[3].current=78;
+    if (mode==="lost") m.lossAt=now-9000;
+    if (mode==="stale penalty") h.TryGetVitae=()=>null;
+    if (mode==="danger") m.danger[tile(record)]=now+60000;
+    if (mode==="failed") m.places[key]={failures:1,at:now-3000000,outcome:"blocked"};
+    if (mode==="quest") m.portalDenials={[key]:{at:now-50000,reason:"quest-required"}};
+    if (mode==="restricted") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:70}}});
+    if (mode==="hidden") h.TryGetObjectBoolProperty=(g,k)=>k===71;
+    if (mode==="no appraisal") h.TryGetObjectAppraisal=()=>null;
+    if (mode==="decoration") h.TryGetObjectState=()=>0x14;
+    if (mode==="missing state") h.TryGetObjectState=()=>null;
+    if (mode==="creature") rows[9]={flags:20,wcid:120,level:8,distance:39};
+    if (mode==="held") m.cooldown.fieldSurvey=now+20000;
+    if (mode==="home") rows[9]={wcid:413,distance:18,flags:0x4000,itemType:0x10000000};
+    step(now);
+    const trial=mode==="border" || mode==="light";
+    if (mode==="home") assert.equal(c.goal.kind,"attune");
+    assert.equal(c.goal?.kind==="portal",trial,mode);
+    if (trial) {
+      assert.ok(c.goal.fieldSurvey && c.goal.untried && !c.goal.repeatVisit);
+      assert.equal(c.goal.key,key);
+      assert.equal(m.cooldown.fieldSurvey,now+REVIEW_MS);
+      assert.equal(c.voyages.surveyReady(),false);
+      assert.equal(c.voyages.surveyReady(key),true);
+      assert.equal(m.discovery.openings[key].triggerAt,now);
+      pose.x+=21;
+      rows[81].distance=2;
+      step(now+1400);
+      assert.equal(c.goal?.contactAt,now+1400,mode);
+      assert.deepEqual(m.portals,{});
+      c.now=now+2100;
+      c.arrived(0x12340101);
+      assert.equal(m.portals[key].cell,0x12340101);
+    }
+    assert.deepEqual(calls,[],mode);
+    c.detach();
+  }
+});
+
+test("a recovery survey can reserve a bearing but cannot reuse it, teleport or ignore the cost of travel",()=>{
+  for (const mode of ["near","scaled","moderate","long","costly","stale","missing","failed","denied","reset",
+      "now paid","late","wrong","lost","blocked","unsafe","unknown","unresolved","too far"]) {
+    const f=constrainedField(mode==="moderate"?12:19,mode==="long"?2020:mode==="too far"?2350:450);
+    const {c,now,memory:m,summary,pose,record,key,calls,events,track}=f;
+    if (mode==="scaled") {summary.rate*=100;summary.target*=100;}
+    if (mode==="costly") summary.projectedLossMs=560000;
+    if (mode==="stale") m.portalFacts[key].at=now-REVIEW_MS;
+    if (mode==="missing") delete record.triggerAt;
+    if (mode==="failed") m.places[key]={failures:1,at:now-3000000,outcome:"blocked"};
+    if (mode==="denied") m.portalDenials={[key]:{at:now-50000,reason:"quest-required"}};
+    if (mode==="wrong") m.portalFacts[key].wcid+=1;
+    if (mode==="lost") m.recoveringSince=now-10000;
+    if (mode==="blocked") m.cooldown["seek:"+key]=now+1000;
+    if (mode==="unsafe") m.danger[tile(record)]=now+60000;
+    if (mode==="unknown") delete m.portalFacts[key];
+    if (mode==="unresolved") pose.cellResolved=false;
+    const positive=["near","scaled","moderate","reset","now paid","late"].includes(mode);
+    const seek=()=>c.voyages.direction(pose,track,c.interactions.model.eligibleOpening);
+    const lead=seek();
+    assert.equal(!!lead,positive,mode);
+    if (positive) {
+      const e=events.find(e=>e.type==="entrance-search");
+      assert.ok(e.fieldSurvey && !e.repeat && e.approach>0 && e.approach*1.3<e.budget,mode);
+      assert.equal(e.budget,485000);
+      assert.equal(lead.key,key);
+      assert.ok(!lead.guid && !c.goal);
+      assert.equal(m.cooldown.fieldSurvey,now+REVIEW_MS);
+      assert.ok(seek(),mode);
+      const end=["reset","now paid","late"].includes(mode);
+      if (mode==="reset") m.vitae=c.lastPenalty=12;
+      if (mode==="now paid") m.economy.productive=now;
+      c.now+=mode==="late"?92000:10000;
+      const next=seek();
+      assert.equal(!!next,!end,mode);
+      if (next) assert.equal(next.allowance,e.budget-10000);
+      assert.equal(c.voyages.surveyReady(),false);
+      assert.equal(c.goal,undefined);
+    }
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+  const f=constrainedField(18);
+  assert.equal(f.c.voyages.direction(f.pose,[],()=>true),undefined);
+  for (const offset of [80,40]) {
+    f.pose.x+=offset;
+    f.tick(f.now-offset*250);
+    f.pose.x-=offset;
+  }
+  f.step(f.now);
+  assert.equal(f.c.goal?.frontier?.entrance,f.key);
+  assert.equal(f.c.goal?.kind,"scout");
+  assert.ok(!f.c.goal.guid);
+  assert.deepEqual(f.calls,[]);
+  f.c.detach();
+});
+
+test("a recovery survey ends when its appraisal, clearance, resources or proof change before contact",()=>{
+  for (const mode of ["lost","hidden","changed","replaced","fresh","attack","nearby","travel","stock",
+      "expired","missing","declined","denied","paid","reset","unresolved","combat","low"]) {
+    const f=constrainedField(17,-23);
+    const {c,h,rows,pose,step,now,memory:m,key,combat,summary,calls}=f;
+    const gate=f.visible();
+    step(now);
+    const g=c.goal;
+    assert.equal(g.fieldSurvey,true,mode);
+    pose.x+=21;
+    gate.distance=2;
+    if (mode==="lost") h.TryGetObjectAppraisal=()=>null;
+    if (mode==="hidden") h.TryGetObjectState=()=>0x20;
+    if (mode==="changed") h.TryGetObjectState=()=>0x14;
+    if (mode==="replaced") gate.wcid++;
+    if (mode==="fresh") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MaxLevel:5}}});
+    if (mode==="attack") combat.attacker=77;
+    if (mode==="nearby") rows[74]={flags:20,wcid:120,level:8,distance:39};
+    if (mode==="travel") m.cooldown.recall=now+10000;
+    if (mode==="stock") c.pack=()=>({free:12,kitUses:11});
+    if (mode==="expired") summary.closed=now-REVIEW_MS+900;
+    if (mode==="missing") h.TryGetVitae=()=>null;
+    if (mode==="declined") h.TryGetVitae=()=>.82;
+    if (mode==="denied") c.portalBook.deny(key,"quest-required");
+    if (mode==="paid") m.economy.productive=now+250;
+    if (mode==="reset") pose.x+=6;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="combat") combat.locked=45;
+    if (mode==="low") c.stats.vitals[1].current=92;
+    step(now+1300);
+    assert.equal(g.contactAt,undefined,mode);
+    assert.equal(m.portals[key],undefined);
+    assert.deepEqual(calls,[],mode);
+    assert.equal(m.cooldown.fieldSurvey,now+REVIEW_MS);
+    if (c.goal===g) c.finish("interrupted");
+    assert.equal(c.voyages.surveyReady(key),false,mode);
+    c.detach();
+  }
 });

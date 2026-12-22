@@ -396,6 +396,12 @@ export function detourRecall(m,pose,step,now) {
         m.danger[tileOf(p)]>now || m.cooldown?.[tileOf(p)]>now) return;
   }
   const [x,y]=position(home), [u,v]=position(pose), dist=Math.hypot(u-x,v-y);
+  // A short-lived warning can expire while the binding is still
+  // current. Consult the player's own record at this level before
+  // choosing the landing as a way out of an unproductive walk.
+  const ground=m.strategy?.blocks?.[landblockOf(home.objCellId)];
+  if (ground && ground.level===m.level && ground.at>=home.at && ground.at<=now &&
+      (ground.deaths>0 || ground.retreats>=2 && ground.retreats>ground.paid)) return;
   if (dist<768 || outdoorWarnings(m,now).some(([a,b])=>Math.hypot(a-x,b-y)<144)) return;
   let fresh=0;
   const i=home.objCellId>>>24, j=home.objCellId>>>16&255;
