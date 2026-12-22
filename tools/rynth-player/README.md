@@ -99,6 +99,7 @@ wb-bot select "$HOME/.config/rynth/profile.json" "$HOME/.config/rynth/private-lo
 wb-bot status
 wb-bot resume
 wb-bot encounters
+wb-bot economy
 wb-bot portals
 wb-bot skills
 wb-bot report
@@ -107,6 +108,8 @@ wb-bot pause
 ~~~
 
 `resume` requests one supervised session. The existing laptop uses `wb-bot tick` to check for a restart. The script never installs a timer. `pause` waits for the lock while the player saves. A blocked launch can mean a manual hold, cooldown, missing backup mount, occupied port, absent asset release or an unavailable guard. Check `wb-memory` and local logs before retrying.
+
+The read-only `wb-bot economy` report shows the current and last 21½-minute earnings windows, time by activity, the current plan and measured outdoor returns. It checks whether the six time categories sum to the played clock. These counters start when the player first runs the earnings policy. A partial window can cover less than 21½ minutes.
 
 The read-only `wb-bot portals` report lists personal observations by WCID, including blocked entrances. It distinguishes a displayed restriction (`requiresQuest`), a server rejection (`refusal`) and a verified crossing (`crossed`). Two portals of one type at different locations keep separate records. The report omits coordinates, names and text. A new campaign may have no records yet.
 

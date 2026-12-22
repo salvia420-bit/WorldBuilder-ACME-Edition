@@ -305,6 +305,7 @@ export function discovery(c) {
       if (!item) continue;
       picks.delete(guid);
       acquired(p.wcid,null,"loot");
+      if (p.ordinary) c.economy?.costs?.acquired(p.wcid,item.stackSize ?? 1,c.now-p.at);
       // Sale provenance only. Record a personally received singleton,
       // even when overlapping kills leave its source uncertain. Neither
       // the offer nor the completed pickup authorizes a future sale.

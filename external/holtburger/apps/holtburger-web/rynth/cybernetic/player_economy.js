@@ -1,6 +1,7 @@
 import { tile } from "./planner.js";
 import { currentEncounter, metrics } from "./player_encounters.js";
 import { dangerEstimate, uncertaintyCost, voluntaryRisk } from "./player_risk.js";
+import { lossStudy, projectedLoss } from "./player_costs.js";
 
 // Rates always use played milliseconds. Keep travel, combat, loot,
 // recovery, resupply and death intervals mutually exclusive. Expected
@@ -172,7 +173,7 @@ function decisionValue(g,m,db,state,goal,beta) {
   if (kind==="hunt") {
     const {base,row,risk:history}=exposures(m,g);
     const exposure=dangerEstimate(history,row,state.groupAt ? {...state,group:state.groupAt(g)} : state);
-    const price=fightQuote(g,base,row,db.ledger,state.walk,db.lossMs || m.metrics.lastDeathToXpMs || 0,db.delay);
+    const price=fightQuote(g,base,row,db.ledger,state.walk,projectedLoss(m),db.delay);
     if (!price || !price.n) return;
     n=price.n;
     const weight=n/(n+3);
@@ -185,10 +186,21 @@ function decisionValue(g,m,db,state,goal,beta) {
     const dry=r && m.elapsed>=r.at && m.elapsed-r.at<HOUR ? r.dry : 0;
     if (r && m.elapsed>=r.at && m.elapsed-r.at<HOUR)
       estimate=smooth(prior,pace(r),learningWeight(r,30000));
+    // A recently productive block supplies a local prior for a new
+    // free decision. The individual tile can still run dry first.
+    if (state.intent?.mode==="hunt" && state.intent.block===(g.objCellId>>>16))
+      estimate=smooth(estimate,state.intent.local,.35);
     estimate/=1+dry;
     novelty=.2/(1+dry);
   } else {
     novelty=state.familiar>.5 ? 1 : .75;
+    if (state.intent?.mode==="explore") {
+      // First visits keep an independent exposure clock. This value
+      // includes rewards earned outside a planner-issued hunt.
+      estimate=smooth(estimate,state.intent.search,.5);
+      novelty*=1+.4*state.intent.expansion;
+    } else if (state.intent?.mode==="hunt" && state.intent.block===(g.objCellId>>>16))
+      novelty*=.35;
   }
   // Uncertainty about the next area survives many previous scouting
   // decisions elsewhere. A well sampled arm alone is not a surveyed map.
@@ -219,6 +231,7 @@ export function economical(choices,m,db,state) {
   const {g,q}=rows[0];
   g.economics={estimate:Math.round(q.estimate),bonus:Math.round(q.bonus),risk:Math.round(q.risk),
     value:Math.round(q.value),n:q.n,alternatives:rows.length-1,
+    ...(state.intent && {plan:state.intent.mode}),
     ...(g!==choices[0] && {over:choices[0].kind})};
   return rows.map(r=>r.g).concat(choices.slice(rows.length));
 }
@@ -226,6 +239,8 @@ export function economical(choices,m,db,state) {
 export function economy(c) {
   const m=c.memory;
   const db=m.economy ??= {ledger:empty(),recent:{},trend:{},options:{},returns:{},delay:{}};
+  const costs=lossStudy(c);
+  if (db.productive==null && Number.isFinite(m.metrics?.lastXpMs)) db.productive=m.metrics.lastXpMs;
   let active, at=m.elapsed, last, phase, close, linked=0, payments=0;
   function end() {
     if (active) observeChoice(db,active,c.now);
@@ -242,6 +257,7 @@ export function economy(c) {
     if (active) active.xp+=e.gain;
   }
   function died() {
+    costs.died();
     db.ledger.deaths++;
     if (db.window) db.window.deaths++;
     db.lossAt=c.now;
@@ -255,7 +271,8 @@ export function economy(c) {
     const d=db.window;
     if (d?.ms>0) {
       const plan=ambition(m,db);
-      db.last={...d,rate:Math.round(hourly(d.xp,d.ms)),linkedRate:Math.round(hourly(d.linked,d.ms)),
+      db.last={...d,closed:c.now,rate:Math.round(hourly(d.xp,d.ms)),linkedRate:Math.round(hourly(d.linked,d.ms)),
+        projectedLossMs:projectedLoss(m),
         target:Math.round(plan.benchmark),pressure:Math.round(100*(plan.progress?.pressure || 0)),
         ...(plan.progress && {estimatedCost:plan.progress.cost}),
         ...(slot-db.slot>1 && {skipped:slot-db.slot-1})};
@@ -269,6 +286,14 @@ export function economy(c) {
     const ms=c.now-at;
     const xp=continuous && last && m.lastXp>=last.xp ? m.lastXp-last.xp : 0;
     const step=phase || activity(input);
+    if (payments || xp>0) {
+      // A trickle of incidental XP counts as income but should not
+      // repeatedly reset an empty search. A typical payment has to
+      // be learned before making the distinction.
+      const b=m.encounters;
+      const reference=b?.paid>=12 && b.xp>0 ? b.xp/b.paid : 0;
+      if (payments || xp>=reference || last && m.level>last.level) db.productive=c.now;
+    }
     if (ms>0) {
       for (const d of [db.ledger,db.window ??= empty()]) {
         d.ms+=ms; d[step]+=ms; d.xp+=xp; d.linked+=linked; d.paid+=payments;
@@ -290,8 +315,9 @@ export function economy(c) {
       if (c.now>db.lossAt) db.lossMs=smooth(db.lossMs,c.now-db.lossAt,.25);
       delete db.lossAt;
     }
+    if (db.losses.open) costs.tick({ms,continuous,health,stamina,linked});
     at=c.now;
-    last={health,stamina,xp:m.lastXp};
+    last={health,stamina,xp:m.lastXp,level:m.level};
     phase=activity(input);
     linked=payments=0;
     review(wall);
@@ -323,7 +349,7 @@ export function economy(c) {
     }
     if (best && top>1.05*next) return best;
   }
-  return {selected,paid,died,end,tick,safe,prefer,rank:(choices,state)=>economical(choices,m,db,state)};
+  return {selected,paid,died,end,tick,safe,prefer,costs,rank:(choices,state)=>economical(choices,m,db,state)};
 }
 
 // Milliseconds per metre of real movement. Discard transfers, time
@@ -336,4 +362,17 @@ export function walkingCost(track,now) {
     if (dt>0 && dt<=15000 && d>0 && d<=60) {time+=dt;metres+=d;}
   }
   if (time>=15000 && metres>0) return time/metres;
+}
+
+// A low XP rate belongs in the strategy review. A client refresh is
+// useful only after a full interval without real progress. Kernel and
+// renderer watchdogs stay independent.
+export function stalledReview(m,review,quiet) {
+  if (!review || !quiet || m.pending || m.recoveringSince!=null || m.lossAt!=null ||
+      m.discovery?.outing || review.skipped || review.xp || review.paid || review.deaths ||
+      review.combat>0 || review.resupply>0 || review.loot>0 || review.recovery>0 ||
+      !(review.ms>=REVIEW_MS*.95 && m.elapsed>=REVIEW_MS &&
+        review.closed<=m.elapsed && m.elapsed-review.closed<=15000)) return false;
+  const last=Math.max(m.progress || 0,m.lastRefresh || 0,m.discovery?.blocks?.last || 0);
+  return m.elapsed-last>=REVIEW_MS;
 }

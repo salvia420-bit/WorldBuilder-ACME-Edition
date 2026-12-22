@@ -242,11 +242,53 @@ function skillReport(db) {
   return {...result,...rankReport(state,name,age),skills};
 }
 
+// Read only the current bounded counters. The character never reads
+// this report. Whitelist fields to keep routes, identities and raw
+// inventory out of operator summaries.
+export function economyReport(e,plan,level) {
+  if (!e?.ledger) return {level:amount(level),available:false};
+  const fields=["travel","combat","loot","recovery","resupply","death"];
+  const modes=["explore","hunt","return","recover"];
+  const hourly=(xp,ms)=>ms>0?Math.round(3600000*amount(xp)/ms):null;
+  function totals(s) {
+    if (!s) return;
+    const ms=amount(s.ms), xp=amount(s.xp), linked=amount(s.linked);
+    const time=Object.fromEntries(fields.map(k=>[k,amount(s[k])]));
+    return {playedMs:ms,xp,xpPerHour:hourly(xp,ms),linkedXp:linked,linkedPerHour:hourly(linked,ms),
+      payments:amount(s.paid),deaths:amount(s.deaths),milliseconds:time,
+      balanced:fields.every(k=>Number.isSafeInteger(s[k]) && s[k]>=0) &&
+        fields.reduce((a,k)=>a+time[k],0)===s.ms};
+  }
+  function rate(s) {
+    return s?.ms>0 ? {samples:amount(s.n),playedMs:amount(s.ms),xp:amount(s.xp),
+      xpPerHour:hourly(s.xp,s.ms)} : undefined;
+  }
+  const p=plan?.plan, l=e.losses?.last;
+  return {available:true,level:amount(level),sinceInstallation:totals(e.ledger),current:totals(e.window),
+    ...(e.last && {last:{...totals(e.last),benchmark:amount(e.last.target),
+      pressurePercent:amount(e.last.pressure),skipped:amount(e.last.skipped),
+      estimatedLevelCost:e.last.estimatedCost>0?amount(e.last.estimatedCost):null,
+      projectedDeathMs:amount(e.last.projectedLossMs)}}),
+    ...(p && modes.includes(p.mode) && {plan:{mode:p.mode,ended:!!p.ended,
+      expected:amount(p.estimate),uncertaintyBonus:amount(p.bonus),riskDeduction:amount(p.risk),
+      value:amount(p.value),approachMs:amount(p.approach)}}),
+    ...(plan && {ground:{firstVisits:rate(plan.fresh),revisits:rate(plan.familiar),
+      strategies:Object.fromEntries(modes.filter(k=>plan.plans?.[k]?.ms>0).map(k=>[k,rate(plan.plans[k])]))}}),
+    ...(l && {lastLoss:{complete:!!l.complete,readyMs:amount(l.recovery),returnMs:amount(l.returnMs),
+      extraVitaeMs:amount(l.penalized),shortfallMs:amount(l.lost),replacementMs:amount(l.replacement)}})};
+}
+
 export function readOutcomes(path,view="encounters") {
   const db=new DatabaseSync(path,{readOnly:true});
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=3000");
     if (view==="skills") return skillReport(db);
+    if (view==="economy") {
+      const row=db.prepare("SELECT memory->'economy' economy,memory->'strategy' strategy,"+
+        "memory->>'level' level FROM campaign WHERE config->>'variant'='player' LIMIT 1").get();
+      if (!row) throw Error("Missing player campaign");
+      return economyReport(JSON.parse(row.economy),JSON.parse(row.strategy),row.level);
+    }
     if (view==="portals") {
       const row=db.prepare("SELECT memory->'portalFacts' facts,memory->'portals' travel,memory->'$.discovery.openings' openings,"+
         "memory->'portalDenials' denials,memory->>'level' level,memory->>'elapsed' elapsed FROM campaign WHERE config->>'variant'='player' LIMIT 1").get();
@@ -267,7 +309,7 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
     if (process.argv.length<3 || process.argv.length>4) throw Error("One journal path required");
     console.log(JSON.stringify(readOutcomes(process.argv[2],process.argv[3]),null,2));
   } catch {
-    console.error("Use player_outcomes.mjs with one readable player campaign.sqlite file and an optional encounters, skills or portals view.");
+    console.error("Use player_outcomes.mjs with one readable player campaign.sqlite file and an optional encounters, economy, skills or portals view.");
     process.exitCode=1;
   }
 }

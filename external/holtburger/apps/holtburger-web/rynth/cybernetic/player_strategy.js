@@ -1,0 +1,311 @@
+import { worldXY } from "../nav_frame.js";
+import { distance, tile } from "./planner.js";
+import { ambition, curiosity, hourly, measureRate, rateEstimate, REVIEW_MS, walkingCost } from "./player_economy.js";
+
+// A strategy prices the next stretch of play. It can influence the
+// ranking of a free choice or the bearing of a clear local step. It has
+// no way to issue a command, select an object, or modify a safety limit.
+const MINUTE=60000, SPAN=5*MINUTE, horizon=6*60*MINUTE, cap=128;
+const unit=x=>Math.min(1,Math.max(0,x));
+const outdoor=p=>{
+  const id=p?.objCellId, n=id&65535;
+  if (Number.isSafeInteger(id) && id>0 && id<=0xffffffff && n>=1 && n<=64 &&
+      id>>>24<255 && (id>>>16&255)<255 && p.cellResolved!==false &&
+      Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z)) return id>>>16;
+};
+const site=p=>({objCellId:p.objCellId,x:p.x,y:p.y,z:p.z});
+const fresh=(map,b)=>!!map?.words && !(map.words[b>>>5] & (1<<(b&31)));
+const sum=()=>({ms:0,xp:0,paid:0,low:0,retreats:0,deaths:0});
+const windowTotals=()=>({...sum(),newMs:0,visits:0});
+const mean=(s,prior,weight)=>s?.ms>0 ? (s.xp*3600000+prior*weight)/(s.ms+weight) : prior;
+const blend=(a,b,u)=>a+(b-a)*unit(u);
+// Once several complete choices of one kind have finished, shrink a
+// new quote towards what that strategy actually delivered. The small
+// weight preserves real differences among individual destinations.
+function calibrated(db,mode,quote) {
+  const s=db.plans?.[mode];
+  if (!(s?.n>=3 && s.ms>=2*REVIEW_MS)) return quote;
+  return blend(quote,Math.min(2*quote,hourly(s.xp,s.ms)),.2*unit(s.n/8));
+}
+
+// Reduce the weight of a short burst, a dry revisit, a cost paid
+// after the last win and any reward whose supporting observations
+// have aged. Only the price of the next journey is still unpaid.
+export function groundQuote(row,prior,now,approach=0) {
+  if (!row || row.at>now || now-row.at>=horizon || !(row.ms>0 && approach>=0 && approach<REVIEW_MS)) return;
+  const recent=row.last!=null && row.last<=now ? unit(1-(now-row.last)/horizon) : 0;
+  const confidence=unit(row.paid/6)*unit(row.ms/MINUTE)*recent;
+  const gross=mean(row,prior,2*MINUTE);
+  const declining=unit((row.dry || 0)/3);
+  const danger=unit(((row.retreats || 0)+3*(row.deaths || 0))/(1+row.paid));
+  const estimate=blend(prior,gross,Math.max(confidence,unit(row.ms/(4*MINUTE))))*
+    (1-.8*declining)*(1-approach/REVIEW_MS);
+  const uncertainty=estimate/Math.sqrt(1+row.ms/MINUTE+row.paid);
+  return {confidence,estimate,uncertainty,risk:estimate*danger,
+    value:estimate*(1-danger),distanceCost:approach};
+}
+
+// Compute a directional preference from visited neighbours. No
+// unoccupied block gets a predicted inhabitant, route or payout.
+export function neighbourhood(db,block,now,reference) {
+  if (!(reference>0) || !db?.blocks) return 0;
+  let total=0,weight=0;
+  const a=block>>>8, b=block&255;
+  for (let i=Math.max(0,a-1);i<=Math.min(254,a+1);i++)
+    for (let j=Math.max(0,b-1);j<=Math.min(254,b+1);j++) {
+      const r=db.blocks[i*256+j];
+      if (!r || now<r.at || now-r.at>=horizon || !(r.ms>=MINUTE || r.retreats || r.deaths)) continue;
+      const quote=groundQuote(r,reference,now);
+      if (!quote) continue;
+      const w=unit(1-(now-r.at)/horizon)/(1+Math.abs(i-a)+Math.abs(j-b));
+      const bad=r.deaths || r.retreats>r.paid;
+      const tilt=bad ? -1 : r.paid>=3 ? 2*unit(quote.value/(2*reference))-1 :
+        -unit(r.ms/(3*MINUTE))*(r.paid===0?1:.4);
+      total+=tilt*w;
+      weight+=w;
+    }
+  return total/Math.max(.75,weight);
+}
+
+export function opportunity(m,db,pose,walk,state,now) {
+  const goal=ambition(m,m.economy), w=db.window;
+  const typical=goal.rate || goal.benchmark;
+  const freshPay=calibrated(db,"explore",mean(db.fresh.recent || db.fresh,typical,2*SPAN));
+  const familiarPay=mean(db.familiar.recent || db.familiar,typical,2*SPAN);
+  const here=outdoor(pose);
+  const localRow=db.blocks[here], local=groundQuote(localRow,typical,now);
+  const typicalSearch=Math.max(typical,(freshPay+familiarPay)/2);
+  const familiar=1-w.newMs/Math.max(1,w.ms);
+  const dry=Math.max(0,now-(m.economy.productive ?? m.metrics.lastXpMs ?? 0));
+  const beta=curiosity(goal,{...state,dry,familiar,trivial:w.low/Math.max(w.paid,1),
+    local:local?.confidence>=.5?local.value:0});
+  const scale=Math.max(goal.benchmark,typicalSearch);
+  const {se}=rateEstimate(db.fresh);
+  const uncertainty=Math.max(.25*typicalSearch,Math.min(se ?? .5*scale,scale),
+    scale/Math.sqrt(1+(db.fresh.n || 0)));
+  const recent=unit((now-(db.lastPaid ?? 0))/SPAN);
+  const bonus=beta*uncertainty;
+  const cost=db.fresh.recent;
+  const risk=cost?.ms>0 ? freshPay*unit((cost.retreats+3*cost.deaths)/(2+cost.paid)) : 0;
+  const scout=freshPay+bonus-risk;
+  const current=local && local.confidence>=.5 ? calibrated(db,"hunt",local.value)*(1-.8*recent) : 0;
+  const out={mode:"explore",start:now,estimate:Math.round(freshPay),bonus:Math.round(bonus),
+    risk:Math.round(risk),value:Math.round(scout),reference:Math.round(typicalSearch),beta:Math.round(100*beta),
+    known:Math.round(familiarPay),local:Math.round(current)};
+  if (state.health<.85 || state.vitae>=20 || state.stock<=0 && state.vitae>=10 ||
+      m.lossAt!=null || m.recoveringSince!=null || state.threats>=3 ||
+      m.recentDeaths?.some(t=>t<=now && now-t<120000)) {
+    out.mode="recover";
+    out.bonus=out.value=out.estimate=out.risk=0;
+    return out;
+  }
+  if (current>scout && localRow.last!=null && now-localRow.last<120000 && !localRow.dry) {
+    Object.assign(out,{mode:"hunt",estimate:Math.round(current+local.risk*(1-.8*recent)),
+      bonus:0,risk:Math.round(local.risk*(1-.8*recent)),value:Math.round(current),block:here});
+  }
+  if (state.stock<6 || state.vitae>5 || state.health<.95 || state.stamina<.8 ||
+      !(walk>0) || here==null || state.threats || m.recentDeaths?.some(t=>now-t<600000)) return out;
+  for (const key in db.blocks) {
+    const r=db.blocks[key], p=r.p;
+    if (!p || outdoor(p)!==Number(key) || r.level!==m.level || r.paid<4 ||
+        r.ms<MINUTE || r.dry>=2 || !(r.last<=now && now-r.last<horizon/2) ||
+        r.deaths || r.retreats || r.deferred>now || m.danger[tile(p)]>now ||
+        m.visits[tile(p)]>now-MINUTE) continue;
+    const d=distance(pose,p), approach=d*walk;
+    if (!(d>90 && approach<REVIEW_MS/2)) continue;
+    const q=groundQuote(r,typical,now,approach);
+    if (!q || q.confidence<.5) continue;
+    const more=Math.min(q.value*.1,beta*q.uncertainty*.2);
+    const score=calibrated(db,"return",q.value)+more;
+    if (!(score>Math.max(typicalSearch,scout,current)*1.15 &&
+        (out.mode!=="return" || score>out.value))) continue;
+    Object.assign(out,{mode:"return",block:Number(key),estimate:Math.round(score-more+q.risk),
+      bonus:Math.round(more),risk:Math.round(q.risk),value:Math.round(score),approach:Math.round(approach)});
+  }
+  return out;
+}
+
+// Sample whole visits and split long stays at one minute. All the
+// recovery, loot and fruitless searching on that ground remain in
+// elapsed time. Never count missed ticks or borrow another login's
+// position, payout, stock or bearing.
+export function strategy(c) {
+  const m=c.memory;
+  const db=m.strategy ??= {blocks:{},fresh:{},familiar:{},window:windowTotals(),plans:{}};
+  let at=c.now, current, segment, payment, target, tactical;
+  function touch(block) {
+    const entries=db.blocks;
+    if (!entries[block] && Object.keys(entries).length>=cap) {
+      let first;
+      for (const key in entries) if (first==null || entries[key].at<entries[first].at) first=key;
+      delete entries[first];
+    }
+    const old=entries[block];
+    if (old && (old.at>c.now || c.now-old.at>=horizon || old.level && old.level!==m.level))
+      delete entries[block];
+    const row=entries[block] ??= {...sum(),dry:0,level:m.level};
+    row.at=c.now;
+    return row;
+  }
+  function close(leave=false) {
+    if (segment?.ms>0) {
+      const {xp,ms,unseen,block}=segment;
+      const profile=unseen ? db.fresh : db.familiar;
+      measureRate(profile,xp,ms);
+      const recent=profile.recent ??= sum();
+      const fade=Math.exp(-ms/(3*REVIEW_MS));
+      for (const k of ["xp","ms","retreats","deaths","paid"]) recent[k]=recent[k]*fade+segment[k];
+      const r=db.blocks[block];
+      if (r && !xp && ms>=30000) r.dry=Math.min(6,r.dry+1);
+    }
+    segment=undefined;
+    if (leave) current=undefined;
+  }
+  function cancel(reason) {
+    if (!target) return;
+    const row=db.blocks[target.block];
+    if (row) row.deferred=c.now+(reason==="nearby"?SPAN:REVIEW_MS);
+    c.emit("field-return-end",{reason,ms:c.now-target.start});
+    target=undefined;
+    if (db.plan?.mode==="return") db.plan.ended=true;
+  }
+  function transfer() {
+    cancel("transfer");
+    close(true);
+    payment=undefined;
+    tactical=undefined;
+    at=c.now;
+  }
+  function loss(dead=false) {
+    if (current) {
+      const field=dead?"deaths":"retreats";
+      touch(current.block)[field]++;
+      db.window[field]++;
+      if (segment) segment[field]++;
+    }
+    cancel(dead?"death":"danger");
+    if (dead) transfer();
+    tactical=undefined;
+  }
+  function paid(e,level) {
+    const b=outdoor(e.pose);
+    if (b==null || !e.wcid || !(Number.isSafeInteger(e.gain) && e.gain>0)) return;
+    payment={block:b,gain:e.gain,p:site(e.pose),low:!!(level>0 && level<.7*m.level)};
+  }
+  function sample(pose,continuous,newBlock) {
+    const ms=c.now-at, b=outdoor(pose);
+    at=c.now;
+    const receipt=payment;
+    payment=undefined;
+    if (!continuous || ms<0 || ms>2500 || b==null) {
+      if (b==null) cancel("interior");
+      close(true);
+      return;
+    }
+    const w=db.window;
+    if (b!==current?.block) {
+      close(true);
+      current={block:b,unseen:!!newBlock || fresh(m.discovery?.blocks,b)};
+      w.visits++;
+    }
+    if (!(ms>0)) return;
+    const row=touch(b);
+    segment ??= {...current,...sum()};
+    row.ms+=ms; segment.ms+=ms; w.ms+=ms;
+    if (current.unseen) w.newMs+=ms;
+    if (db.trial) db.trial.ms+=ms;
+    if (receipt?.block===b) {
+      for (const r of [row,w]) {
+        r.xp+=receipt.gain;
+        r.paid++;
+        if (receipt.low) r.low++;
+      }
+      row.level=m.level;
+      row.p=receipt.p;
+      row.last=db.lastPaid=c.now;
+      row.dry=0;
+      segment.xp+=receipt.gain;
+      segment.paid++;
+      if (db.trial) db.trial.xp+=receipt.gain;
+    }
+    if (segment.ms>=MINUTE) close();
+  }
+  function tick(pose,continuous,track,state) {
+    sample(pose,continuous,state.newBlock);
+    const slot=m.economy.slot;
+    if (slot==null) return;
+    db.slot ??= slot;
+    const boundary=slot>db.slot;
+    if (target) {
+      const r=db.blocks[target.block];
+      if (!r?.p || !current || state.health<.9 || state.stamina<.65 ||
+          state.vitae>5 || state.stock<6 || r.deaths || r.retreats || m.danger[tile(r.p)]>c.now)
+        cancel("unavailable");
+      else {
+        const d=distance(pose,r.p);
+        if (d<target.best-12) {target.at=c.now;target.best=d;}
+        if (d<=54) cancel("nearby");
+        else if (c.now-target.at>=90000 || c.now-target.start>=target.budget) cancel("stalled");
+      }
+    }
+    const w=db.window;
+    // Start once after observing enough outdoor time if this character
+    // lacks a plan. Subsequent reviews share the economy's clock.
+    const due=boundary || (!db.plan && current && w.ms>=SPAN);
+    if (due) {
+      close();
+      const prior=db.plan;
+      if (prior && db.trial?.ms>0) measureRate(db.plans[prior.mode] ??= {},db.trial.xp,db.trial.ms);
+      if (boundary && w.ms>0) {
+        const {ms,xp,paid,low,newMs,visits,retreats,deaths}=w;
+        db.last={ms,xp,paid,low,newMs,visits,retreats,deaths,rate:Math.round(hourly(xp,ms)),
+          ...(prior && {mode:prior.mode,expected:prior.value})};
+        c.emit("strategy-review",db.last);
+      }
+      if (boundary) db.slot=slot;
+      const walking=walkingCost(track,c.now);
+      const plan=current && w.ms>=MINUTE && opportunity(m,db,pose,walking,state,c.now);
+      if (target) cancel("review");
+      if (plan) {
+        db.plan=plan;
+        if (plan.mode==="return") {
+          const d=distance(pose,db.blocks[plan.block].p);
+          target={block:plan.block,start:c.now,best:d,at:c.now,
+            budget:Math.min(REVIEW_MS,Math.ceil(1.5*plan.approach)+MINUTE)};
+        }
+        c.emit("field-plan",plan);
+      } else delete db.plan;
+      db.trial=plan?{ms:0,xp:0}:undefined;
+      if (boundary) db.window=windowTotals();
+    }
+    if (due || tactical && c.now-tactical.at>=15000) tactical=undefined;
+  }
+  function direction(pose) {
+    if (!target) return;
+    const row=db.blocks[target.block], p=row?.p;
+    if (!p || m.danger[tile(p)]>c.now || !current || outdoor(pose)==null) return;
+    const d=distance(pose,p);
+    if (d<=54) return;
+    const [x,y]=worldXY(p.objCellId,p.x,p.y);
+    return {x,y,d,fieldReturn:true};
+  }
+  function intent(state) {
+    const p=db.plan;
+    if (!p || !current || p.start>c.now || c.now-p.start>=REVIEW_MS ||
+        state.vitae>=20 || state.health<.9 || state.vitae>=10 && state.stock===0 ||
+        state.stamina<.65 || m.lossAt!=null || m.recentDeaths?.some(t=>c.now-t<120000)) return;
+    if (tactical && tactical.block===current.block && tactical.returning===!!target) return tactical;
+    const row=db.blocks[current.block];
+    const local=groundQuote(row,p.reference,c.now);
+    const score=local?.confidence>=.5 ? local.value : 0;
+    const focused=p.mode==="hunt" && p.block===current.block;
+    const harvest=!target && score>(focused?1:1.5)*p.reference &&
+      c.now-row.last<120000 && !row.dry && !row.retreats && !row.deaths;
+    const explore=p.mode==="explore" && !harvest && p.reference>0;
+    const expansion=explore ? unit(p.bonus/p.reference) : 0;
+    tactical={at:c.now,block:current.block,reference:p.reference,mode:harvest?"hunt":explore?"explore":"free",
+      local:score,expansion,search:Math.max(0,p.estimate-p.risk),returning:!!target};
+    return tactical;
+  }
+  return {tick,paid,loss,transfer,direction,intent,cancel};
+}

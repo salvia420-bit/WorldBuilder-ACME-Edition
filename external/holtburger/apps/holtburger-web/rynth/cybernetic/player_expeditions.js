@@ -2,6 +2,7 @@ import { distance, tile } from "./planner.js";
 import { isEnvCellId } from "../nav_frame.js";
 import { hourly, measureRate, rateEstimate, REVIEW_MS } from "./player_economy.js";
 import { posterior } from "./player_risk.js";
+import { projectedLoss } from "./player_costs.js";
 
 // An entrance is identified by the observed type AND its position.
 // A conflicting landing invalidates the old association. This book can
@@ -110,7 +111,7 @@ export function expeditionBook(c) {
     if (!confirmed(r) || !valid(r.visit)) return;
     const s=rememberVisit(book,key,r,c.now);
     if (!s || !same(s,r) || s.at!==r.visit.at) return;
-    const q=destination(s,c.now,walk,m.economy?.lossMs || m.metrics?.lastDeathToXpMs || 0);
+    const q=destination(s,c.now,walk,projectedLoss(m));
     if (!q) return;
     const recent=s.lastPaid<=c.now && c.now-s.lastPaid<=86400000;
     const appraised=m.portalFacts?.[key];

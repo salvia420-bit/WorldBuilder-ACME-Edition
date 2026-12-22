@@ -14584,3 +14584,778 @@ test("expedition returns can support a longer measured walk while an unseen or c
     }
   }
 });
+import { marketStudy, supplierQuote, resupplyPlan } from "../rynth/cybernetic/player_supply.js";
+
+function stockJourney() {
+  const m=freshMemory(93),now=8000000;
+  const xy=(cell,x=60)=>({objCellId:cell,x,y:90,z:12});
+  const pose=xy(0x22220014), home=xy(0x33220014), v={...xy(0x33220024,102),at:now-700000,offers:[]};
+  const key="shop:99:"+tile(v);
+  m.sanctuary={...home,wcid:44,at:now-880000};
+  m.places[key]={success:1,streak:0,outcome:"success"};
+  m.vendors={[key]:v};m.danger={};m.elapsed=now;m.level=22;
+  const stock={kits:0,kitUses:0,healthDoses:0,staminaDoses:2,staminaUses:0};
+  const state={now,stock,money:180,empty:true,walk:220,pace:25000,delay:200000,canRecall:true};
+  const events=[];
+  const c={memory:m,get now(){return m.elapsed;},emit:(type,data)=>events.push({type,...data})};
+  economy(c);
+  m.economy.ledger.recovery=200000;
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  const track=Array.from({length:10},(_,i)=>({xy:[x+i*11,y],at:now-27000+i*3000}));
+  return {m,v,pose,home,key,state,now,c,events,track};
+}
+
+test("restock compares a witnessed shop with travel and downtime without guessing its stock",()=>{
+  for (const mode of ["first","unbound","no travel","expensive","unknown balance","unseen","unconfirmed",
+      "unhealthy landing","unhealthy walk","first time","empty shelf","replies pending","been there",
+      "late","cold","equipped","different site","wrong type","confirmed","wrong currency"]) {
+    const {m,v,pose,key,state,now}=stockJourney();
+    if (mode==="unbound") delete m.sanctuary;
+    if (mode==="no travel") state.canRecall=false;
+    if (mode==="expensive") state.walk=4000;
+    if (mode==="unknown balance") state.money=undefined;
+    if (mode==="unseen") delete m.places[key];
+    if (mode==="unconfirmed") m.places[key].outcome="unconfirmed";
+    if (mode==="unhealthy landing") m.danger[tile(m.sanctuary)]=now+90000;
+    if (mode==="unhealthy walk") m.danger[tile(v)]=now+90000;
+    if (mode==="first time") m.places[key].success=0;
+    if (mode==="empty shelf") marketStudy(v,{stock:7,singles:7,requests:7,appraised:7,supplies:0},now-2000000);
+    if (mode==="replies pending") marketStudy(v,{stock:7,singles:7,requests:7,appraised:0,supplies:0},now);
+    if (mode==="been there") v.probed=true;
+    if (mode==="late") v.at=now-21600000;
+    if (mode==="cold") state.walk=undefined;
+    if (mode==="equipped") state.empty=false;
+    if (mode==="different site") v.x+=66;
+    if (mode==="confirmed" || mode==="wrong currency") v.offers=[{wcid:778,at:now-700000,role:"kit",
+      targetedKit:true,multiplier:1,charges:9,quality:64,cost:24,currency:mode==="confirmed"?0:2}];
+    const q=supplierQuote(m,v,mode==="wrong type"?"portal:99:"+tile(v):key,pose,state);
+    assert.equal(!!q,mode==="first" || mode==="confirmed",mode);
+    if (q) {assert.equal(q.unknown,mode==="first");assert.ok(q.recall && q.net>0);}
+  }
+});
+
+test("restock issues one return proposal only and needs an actual receipt before choosing any bearing",()=>{
+  for (const mode of ["arrived","interrupted","failed","reconnected"]) {
+    const {m,v,key,state,now,pose,c,track,events}=stockJourney();
+    let plan=resupplyPlan(c);
+    const order=plan.examine(pose,track,state);
+    assert.equal(order.kind,"recall");
+    assert.equal(order.provision,key);
+    assert.equal(plan.direction(pose),undefined);
+    order.sent=now;m.elapsed+=15000;
+    if (mode==="interrupted") order.interrupted=true;
+    if (mode==="reconnected") plan=resupplyPlan(c);
+    plan.landed(order,mode!=="failed");
+    const lead=plan.direction(m.sanctuary);
+    assert.equal(!!lead,mode==="arrived");
+    if (lead) {
+      assert.equal(lead.supplier,true);
+      assert.equal(lead.guid,undefined);
+      assert.equal(plan.direction(v),undefined);
+    }
+    assert.equal(plan.examine(pose,track,state),undefined);
+    assert.equal(events.filter(e=>e.type==="supply-trip").length,1);
+    assert.ok(v.probed);
+  }
+});
+
+import { stalledReview } from "../rynth/cybernetic/player_economy.js";
+
+test("strategy review cannot refresh a client for travelling or for recovering without XP",()=>{
+  const now=REVIEW_MS*2;
+  const m={elapsed:now,progress:1,discovery:{blocks:{last:20}}};
+  const r={closed:now-1500,ms:REVIEW_MS,travel:REVIEW_MS};
+  assert.ok(stalledReview(m,r,true));
+  assert.ok(!stalledReview(m,r,false));
+  for (const row of [{xp:10},{paid:1},{resupply:1200},{loot:1000},{combat:2000},{deaths:1},
+      {recovery:3000},{skipped:2},{closed:now-25000},{ms:REVIEW_MS/2}])
+    assert.ok(!stalledReview(m,{...r,...row},true));
+  for (const state of [{pending:{}},{progress:now-12000},{discovery:{outing:{}}},
+    {discovery:{blocks:{last:now-60000}}},{lastRefresh:now-10000},{lossAt:now-1500}])
+    assert.ok(!stalledReview({...m,...state},r,true));
+});
+
+test("restock starts at a quiet walking boundary and waits for the known binding before inspecting a live shop",()=>{
+  for (const mode of ["via home","occupied","funds","too hurt","no room","unseen","wrong landing","blocked recall",
+      "stale inventory","busy","pending","recent death","under attack","steep penalty","no service","falling","stale position"]) {
+    const {m,v,home,pose,key,now}=stockJourney();
+    const worn={guid:15,wcid:377,itemType:1,equipMask:1,stackSize:1};
+    const cash={guid:20,wcid:166,itemType:64,stackSize:100,value:100};
+    const rows={};
+    const f=scene(rows,mode==="funds"?[worn]:[worn,cash],m);
+    const {c,h,events,step,calls,combat}=f;
+    Object.assign(h.snap.pose,pose,{cellResolved:true});
+    m.kitTypes=[851];
+    h.TryGetVitae=()=>mode==="steep penalty"?.79:.84;
+    h.TryGetPlayerPoseLive=()=>({...h.snap.pose,isOnGround:mode!=="falling",
+      landblockId:mode==="stale position"?home.objCellId:h.snap.pose.objCellId});
+    h.TryGetObjectAppraisal=guid=>guid===15 && mode!=="stale inventory" ?
+      {guid,identifySuccess:true,properties:{}}:undefined;
+    if(mode!=="no service") h.RecallToLifestone=()=>!!calls.push(["recall"]);
+    if(mode==="occupied") rows[2]={wcid:768,flags:20,distance:32,level:32};
+    if(mode==="too hurt") c.stats.vitals[1].current=88;
+    if(mode==="no room") h.TryGetPackRoom=()=>({freeItemSlots:4});
+    if(mode==="unseen") delete m.places[key];
+    if(mode==="blocked recall") m.cooldown.recall=now+500000;
+    if(mode==="busy") h.GetBusyState=()=>true;
+    if(mode==="recent death") m.recentDeaths=[now+50000];
+    if(mode==="under attack") combat.attacker=36;
+    for(let i=0;i<12;i++) {
+      h.snap.pose.x=12+i*11;
+      f.tick(now+68000+i*3000);
+    }
+    if (mode==="pending") m.pending={kind:"study",sent:now+101000};
+    step(now+102000);
+    const via=mode==="via home" || mode==="wrong landing";
+    assert.ok(!events.some(e=>e.type==="error"),mode+" "+JSON.stringify(events.at(-1)));
+    assert.equal(calls.filter(x=>x[0]==="recall").length,+via,mode);
+    if (via) {
+      assert.equal(m.pending.kind,"recall");
+      assert.equal(m.pending.provision,key);
+      assert.equal(c.goal,undefined);
+      step(now+105000);
+      assert.equal(calls.length,1);
+      if(mode==="wrong landing") home.objCellId=0x41220003;
+      Object.assign(h.snap.pose,home);
+      m.pending.destination=home.objCellId;
+      c.arrived(home.objCellId);
+      step(now+115000);
+      if (mode==="via home") {
+        assert.ok(events.some(e=>e.type==="confirmed" && e.reason==="resupply"));
+        assert.equal(calls.length,1);
+        assert.equal(c.goal?.frontier?.supplier,true);
+        c.finish("interrupted");
+        Object.assign(h.snap.pose,v,{x:v.x-1});
+        rows[34]={wcid:99,distance:1,flags:516,itemType:16};
+        step(now+120000);step(now+120500);
+        assert.equal(m.pending?.kind,"shop");
+        assert.deepEqual(calls,[["recall"],["use",34]]);
+      } else {
+        assert.equal(c.goal?.frontier?.supplier,undefined);
+        assert.ok(events.some(e=>e.type==="supply-end" && e.reason==="unconfirmed"));
+      }
+    }
+    c.detach();
+  }
+});
+
+test("restock prices time on foot, disengages on stalled progress and protects productive play",()=>{
+  const q={targetedKit:true,wcid:28,role:"kit",charges:8,quality:72,cost:14,currency:0,multiplier:1};
+  for(const mode of ["foot","stalled","paid","unavailable","revised","invalid","expensive","danger","expired"]) {
+    const {m,v,key,state,now,pose,c,events,track}=stockJourney();
+    m.vendors={};
+    Object.assign(v,pose,{x:pose.x+91,offers:[{...q,at:now-26000}]});
+    const slot="shop:99:"+tile(v);
+    m.places[slot]=m.places[key];
+    m.vendors[slot]=v;
+    if(mode==="paid") {
+      m.economy.recent={time:200000,reward:5200};
+      m.economy.ledger.recovery=1800;
+      m.metrics.lastXpMs=now-10000;
+    }
+    if(mode==="revised") marketStudy(v,{stock:8,singles:5,requests:4,appraised:4,supplies:0},now);
+    if(mode==="invalid") delete v.offers[0].multiplier;
+    if(mode==="expensive") v.offers[0].cost=state.money;
+    if(mode==="danger") m.danger[slot]=now+10000;
+    if(mode==="expired") v.offers[0].at=now-21990000;
+    const plan=resupplyPlan(c);
+    assert.equal(plan.examine(pose,track,state),undefined);
+    const valid=["foot","stalled","unavailable"].includes(mode);
+    assert.equal(plan.seeking(),valid,mode);
+    assert.equal(events.filter(e=>e.type==="supply-trip").length,+valid,mode);
+    if(!valid) continue;
+    const lead=plan.direction(pose);
+    assert.ok(lead.supplier && lead.d>75);
+    m.elapsed+=90000;
+    if(mode==="unavailable") m.danger[slot]=m.elapsed+10000;
+    const again=plan.direction({...pose,x:pose.x+(mode==="stalled"?5:25)});
+    assert.equal(!!again,mode==="foot",mode);
+    if(!again) assert.equal(events.at(-1).reason,mode);
+  }
+});
+
+import { groundQuote, neighbourhood, strategy, opportunity } from "../rynth/cybernetic/player_strategy.js";
+
+test("field strategy charges the trip, counts empty revisits and distrusts a single large receipt",()=>{
+  const now=31000000, prior=12000;
+  const row={xp:18000,ms:230000,paid:12,retreats:0,deaths:0,dry:0,last:now-18000,at:now-4000};
+  const full=groundQuote(row,prior,now);
+  assert.ok(full.value>prior && full.confidence>.9);
+  for (const [diff,approach=0] of [[{retreats:4}],[{deaths:1}],[{dry:2}],[{},REVIEW_MS/3],[{ms:850000}]])
+    assert.ok(groundQuote({...row,...diff},prior,now,approach).value<full.value);
+  assert.ok(groundQuote({...row,paid:1},prior,now).confidence<.2);
+  assert.equal(groundQuote(row,prior,now,REVIEW_MS),undefined);
+  assert.equal(groundQuote(row,prior,now+21600000),undefined);
+  assert.equal(groundQuote({...row,at:now+1},prior,now),undefined);
+  const db={blocks:{1234:{...row}}};
+  assert.ok(neighbourhood(db,1235,now,prior)>0);
+  assert.equal(neighbourhood(db,1236,now,prior),0);
+  db.blocks[1234].deaths=1;
+  assert.ok(neighbourhood(db,1235,now,prior)<0);
+  db.blocks={255:row};
+  assert.equal(neighbourhood(db,256,now,prior),0);
+});
+
+test("field strategy attributes an active corpse search to loot during residual attack pressure",()=>{
+  const f=scene({});
+  const {c,combat,memory:m}=f;
+  f.tick(0);
+  combat.attacker=84;
+  c.bot.kernel.action="Loot";
+  m.elapsed=500;f.tick(m.elapsed);
+  m.elapsed=1500;f.tick(m.elapsed);
+  assert.equal(m.economy.ledger.loot,1000);
+  assert.equal(combat.underAttack(),true);
+  assert.equal(m.economy.ledger.ms,1500);
+  assert.equal(m.economy.ledger.combat,0);
+  c.bot.kernel.action="Combat";
+  m.elapsed=2000;f.tick(m.elapsed);
+  m.elapsed=2500;f.tick(m.elapsed);
+  assert.equal(m.economy.ledger.loot,1500);
+  assert.equal(m.economy.ledger.combat,500);
+  assert.equal(m.economy.ledger.ms,2500);
+  c.detach();
+});
+
+function decisionGround() {
+  const m=freshMemory(65), now=7*REVIEW_MS, events=[];
+  Object.assign(m,{level:16,lastXp:277000,elapsed:now,danger:{},discovery:{blocks:{words:{},count:0}}});
+  m.metrics.lastXpMs=now-5000;
+  const c={memory:m,get now(){return m.elapsed},emit:(type,e)=>events.push({type,...e})};
+  economy(c);
+  m.economy.slot=300;
+  m.economy.recent={time:180000,reward:1400};
+  const plan=strategy(c), db=m.strategy;
+  const place=(id,x=49)=>({objCellId:id*65536+19,x,y:72,z:9});
+  const pose=place(4002), other=place(4006);
+  const state={health:1,stamina:1,stock:11,vitae:0,threats:0};
+  const good=(p=other)=>({p,at:now-81000,ms:180000,paid:9,xp:38000,deaths:0,
+    level:m.level,dry:0,last:now-81000,retreats:0});
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  const track=()=>Array.from({length:10},(_,i)=>({at:c.now-(9-i)*2500,xy:[x+i*12,y]}));
+  const tick=(dt=500,p=pose,continuous=true,s=state)=>{
+    m.elapsed+=dt;
+    plan.tick(p,continuous,track(),s);
+    if (p) occupyLandblock(m,p,m.elapsed);
+  };
+  return {m,c,plan,db,now,pose,other,state,good,place,tick,events};
+}
+
+test("field strategy returns only for an attainable, supported surplus, even if an old reward was large",()=>{
+  for(const mode of ["open","familiar","current","same site","few","short","depleted","slow","too far","no time",
+      "changed level","unsettled","just here","miss","deferred","injury","threat","old","future","retreat",
+      "alias","dead","stamina","supplies","danger","penalty","nearby death","death"]) {
+    const {m,db,state,pose,other,good,now,place}=decisionGround();
+    let r=db.blocks[4006]=good(), walk=220;
+    db.window.ms=700000;
+    if(mode==="familiar") delete db.blocks[4006];
+    if(mode==="current") {
+      r=db.blocks[4002]=good(pose);
+      r.xp*=3;
+      r.last=r.at=db.lastPaid=now;
+    }
+    if(mode==="same site") r.p=pose;
+    if(mode==="few") r.paid=2;
+    if(mode==="short") r.ms=9000;
+    if(mode==="depleted") r.dry=2;
+    if(mode==="slow") r.xp=1000;
+    if(mode==="too far") walk=920;
+    if(mode==="no time") walk=undefined;
+    if(mode==="changed level") r.level--;
+    if(mode==="unsettled") m.lossAt=now-10000;
+    if(mode==="just here") m.visits[tile(other)]=now-20000;
+    if(mode==="miss") r.last=undefined;
+    if(mode==="deferred") r.deferred=now+120000;
+    if(mode==="injury") state.health=.78;
+    if(mode==="threat") state.threats=1;
+    if(mode==="old") r.last=now-13000000;
+    if(mode==="future") r.last=now+1000;
+    if(mode==="retreat") r.retreats=1;
+    if(mode==="alias") r.p=place(5000);
+    if(mode==="dead") r.deaths=1;
+    if(mode==="stamina") state.stamina=.72;
+    if(mode==="supplies") state.stock=5;
+    if(mode==="danger") m.danger[tile(other)]=now+9000;
+    if(mode==="penalty") state.vitae=14;
+    if(mode==="nearby death") m.recentDeaths=[now-501000];
+    if(mode==="death") m.recentDeaths=[now-59000];
+    const p=opportunity(m,db,pose,walk,state,now);
+    assert.equal(p.mode,mode==="open"?"return":mode==="current"?"hunt":
+      ["injury","unsettled","death"].includes(mode)?"recover":"explore",mode);
+    assert.ok(Math.abs(p.value-(p.estimate+p.bonus-p.risk))<=1);
+    assert.ok(Number.isFinite(p.beta) && p.value>=0);
+    if(p.mode==="return") assert.equal(p.block,4006);
+  }
+});
+
+test("field strategy accounts for travel and failed visits across grid and session boundaries",()=>{
+  const {m,db,plan,events,tick,pose,other}=decisionGround();
+  for (let i=1;i<=645;i++) {
+    if (i===645) m.economy.slot++;
+    if (i===9 || i===56) plan.paid({pose,wcid:112,gain:450},7);
+    if (i===17) plan.loss();
+    if (i===135) plan.paid({pose:other,wcid:481,gain:2100},18);
+    if (i===220) plan.paid({pose:other,wcid:482,gain:6000},18);
+    tick(2000,i>=120 && i<200 ? other : pose);
+  }
+  assert.equal(events.filter(e=>e.type==="strategy-review").length,1);
+  assert.equal(db.last.ms,REVIEW_MS);
+  assert.equal(db.last.newMs,398000);
+  assert.equal(db.last.xp,3000);
+  assert.equal(db.last.paid,3);
+  assert.equal(db.last.retreats,1);
+  assert.equal(db.last.low,2);
+  assert.equal(db.last.visits,3);
+  assert.equal(db.familiar.ms+db.fresh.ms,REVIEW_MS);
+  assert.equal(db.familiar.xp,0);
+  assert.equal(db.fresh.xp,3000);
+  assert.equal(db.fresh.recent.retreats>0,true);
+  assert.equal(db.plans.explore.ms,REVIEW_MS-300000);
+  assert.ok(db.blocks[4002].dry>=2);
+  assert.equal(db.blocks[4002].paid,2);
+  assert.equal(db.blocks[4002].xp,900);
+  assert.equal(db.blocks[4006].paid,1);
+  assert.equal(db.window.ms,0);
+  tick(500);
+  assert.equal(db.window.ms,500);
+  const after=structuredClone(db);
+  tick(3500000,pose,false);
+  plan.paid({pose,wcid:112,gain:9900},7);
+  tick(2500,pose,false);
+  tick(500,{...pose,objCellId:pose.objCellId|0x100});
+  tick(2000,{...pose,cellResolved:false});
+  assert.equal(db.window.ms,after.window.ms);
+  assert.equal(db.window.xp,0);
+  assert.equal(m.discovery.blocks.count,2);
+  const review=events.find(e=>e.type==="strategy-review");
+  assert.equal(review.ms,REVIEW_MS);
+});
+
+test("field strategy keeps a measured return on a leash and abandons it on uncertainty",()=>{
+  for (const mode of ["open","arrived","hazard","threat","healing","stamina","supply","vitae","dry","interior",
+      "transfer","lost","expired","reconstructed","death","held"]) {
+    const {m,c,db,state,pose,other,plan,good,tick,events}=decisionGround();
+    db.blocks[4006]=good();
+    for(let i=0;i<150;i++) tick(2000);
+    assert.equal(db.plan.mode,"return");
+    assert.ok(plan.direction(pose)?.fieldReturn);
+    assert.equal(plan.direction(pose)?.guid,undefined);
+    assert.equal(plan.intent(state).returning,true);
+    let point=pose;
+    if(mode==="open") point={...pose,y:pose.y+45};
+    if(mode==="arrived") point=other;
+    if(mode==="hazard") m.danger[tile(other)]=c.now+120000;
+    if(mode==="threat") plan.loss();
+    if(mode==="healing") state.health=.85;
+    if(mode==="stamina") state.stamina=.61;
+    if(mode==="supply") state.stock=2;
+    if(mode==="vitae") state.vitae=8;
+    if(mode==="dry") m.elapsed+=90500;
+    if(mode==="interior") point={...pose,objCellId:pose.objCellId|0x100};
+    if(mode==="transfer") plan.transfer();
+    if(mode==="lost") delete db.blocks[4006];
+    if(mode==="expired") m.elapsed+=REVIEW_MS;
+    if(mode==="reconstructed") {
+      const again=strategy(c);
+      again.tick(pose,false,[],state);
+      assert.equal(again.direction(pose),undefined);
+      continue;
+    }
+    if(mode==="death") plan.loss(true);
+    tick(500,point,mode!=="held");
+    assert.equal(!!plan.direction(point),mode==="open",mode);
+    if(mode!=="open") assert.equal(events.filter(e=>e.type==="field-return-end").length,1,mode);
+  }
+});
+
+test("field strategy caps personal records and never turns an interior or malformed pose into evidence",()=>{
+  const {m,plan,db,place,tick,pose}=decisionGround();
+  for(let i=1;i<=250;i++) {
+    const p=place(1000+i);
+    if (i%5===0) plan.paid({pose:p,wcid:9,gain:17},6);
+    tick(1500,p);
+  }
+  assert.equal(Object.keys(db.blocks).length,128);
+  assert.equal(db.blocks[1001],undefined);
+  assert.equal(db.blocks[1250].paid,1);
+  const n=db.window.ms;
+  for(const p of [{...pose,objCellId:0},{...pose,objCellId:0xffff0005},{...pose,x:NaN},
+    {...pose,objCellId:0x13220100},{...pose,cellResolved:false},{...pose,objCellId:9999999999}]) {
+    plan.paid({pose:p,wcid:1,gain:1},7);
+    tick(2000,p);
+  }
+  assert.equal(db.window.ms,n);
+  assert.equal(db.window.xp,17*50);
+  const other=decisionGround();
+  assert.deepEqual(other.db.blocks,{});
+  assert.ok(JSON.stringify(m.strategy).length<52000);
+});
+
+test("field strategy holds its grid while tactics switch for exceptional ground and a dry spell",()=>{
+  const {db,state,plan,pose,tick,m,events}=decisionGround();
+  for(let i=0;i<150;i++) tick(2000);
+  assert.equal(db.plan.mode,"explore");
+  assert.equal(plan.intent(state).mode,"explore");
+  for(let i=0;i<6;i++) {
+    plan.paid({pose,wcid:999,gain:8100},15);
+    tick(2000);
+  }
+  assert.equal(plan.intent(state).mode,"explore");
+  tick(2000);tick(2000);
+  const spot=plan.intent(state);
+  assert.equal(spot.mode,"hunt");
+  assert.ok(spot.local>spot.reference);
+  assert.equal(plan.intent({...state,health:.8}),undefined);
+  assert.equal(plan.intent({...state,vitae:20}),undefined);
+  for(let i=0;i<170;i++) tick(2000);
+  assert.equal(plan.intent(state).mode,"explore");
+  assert.equal(events.filter(e=>e.type==="field-plan").length,1);
+  assert.equal(events.filter(e=>e.type==="strategy-review").length,0);
+  m.economy.slot++;
+  tick(2000);
+  tick(2000);
+  assert.equal(events.filter(e=>e.type==="strategy-review").length,1);
+  assert.equal(events.filter(e=>e.type==="field-plan").length,2);
+  assert.equal(db.plans.explore.n,1);
+  assert.equal(db.plans.explore.xp,48600);
+});
+
+test("field strategy learns new and familiar ground separately, calibrates only completed choices and prices losses",()=>{
+  const {m,db,state,pose,now}=decisionGround();
+  const price=()=>opportunity(m,db,pose,160,state,now);
+  const ordinary=price();
+  db.fresh.recent={xp:48000,ms:240000,paid:8,retreats:0,deaths:0};
+  const strong=price();
+  assert.ok(strong.estimate>ordinary.estimate);
+  db.familiar.recent={...db.fresh.recent,xp:1000000};
+  assert.equal(price().estimate,strong.estimate);
+  const prior=price();
+  db.fresh.recent.deaths++;
+  assert.ok(price().risk>prior.risk && price().value<prior.value);
+  db.plans.explore={n:2,xp:0,ms:REVIEW_MS*4};
+  assert.equal(price().estimate,strong.estimate);
+  db.plans.explore.n++;
+  assert.ok(price().estimate<strong.estimate);
+});
+
+test("field strategy influences a nearby frontier without marking a crossing or overriding safety",()=>{
+  for(const mode of ["new","warn","blocked","threat","old","quiet","supplier","entrance","return","locked"]) {
+    const {m,pose,north,south,now}=openMargins();
+    const here=pose.objCellId>>>16;
+    const blocks={};
+    m.strategy={blocks};
+    for(const offset of [0,256,-256]) {
+      const block=here+2+offset;
+      occupyLandblock(m,{...pose,objCellId:block*65536+1},now);
+      blocks[block]={xp:55000,ms:180000,paid:12,last:now-45000,retreats:0,
+        dry:0,deaths:mode==="warn"?1:0,at:mode==="old"?now-22100000:now};
+    }
+    const first=mode==="locked"?{...south,objective:true}:south;
+    if(mode==="blocked") north.hazard=true;
+    const threats=mode==="threat"?[{...pose,y:pose.y+57}]:[];
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const lead=mode==="supplier"?{x,y:y-300,supplier:true}:mode==="entrance"?{x,y:y-300,key:"route"}:
+      mode==="return"?{x,y:y+300,fieldReturn:true}:undefined;
+    const intent=mode==="quiet"?undefined:{mode:"explore",reference:6000,expansion:1};
+    const picked=frontierChoice(first,[south,north],m,pose,now,()=>true,lead,undefined,threats,{intent});
+    assert.equal(picked,["new","return"].includes(mode)?north:first,mode);
+    assert.equal(m.discovery.blocks.count,12);
+    if(mode==="new") assert.ok(picked.frontier.yieldShift>0);
+    if(lead && mode==="return") assert.ok(picked.frontier.fieldReturn && !picked.frontier.entrance);
+  }
+});
+
+test("field strategy can keep a productive local revisit above novelty until that tile runs dry",()=>{
+  const {m,db,pose,state}=decisionGround();
+  const g={...pose,kind:"revisit",distance:44};
+  const scan={...pose,kind:"scout",distance:32};
+  const field={free:true,walk:175,...state};
+  const rates=economy({memory:m,get now(){return m.elapsed;}});
+  const choose=intent=>rates.rank([{...scan},{...g}],{...field,intent,local:intent?.local || 0})[0];
+  const hunt={mode:"hunt",local:150000,block:pose.objCellId>>>16};
+  assert.equal(choose().kind,"scout");
+  assert.equal(choose(hunt).kind,"revisit");
+  assert.equal(choose(hunt).economics.plan,"hunt");
+  assert.equal(choose({...hunt,block:hunt.block+1}).kind,"scout");
+  m.economy.returns[tile(g)]={time:60000,reward:0,dry:10,at:m.elapsed-5500};
+  assert.equal(choose(hunt).kind,"scout");
+  assert.equal(choose({mode:"explore",expansion:1,search:15300}).kind,"scout");
+  assert.deepEqual(db.blocks,{});
+});
+
+import { projectedLoss, shortfall } from "../rynth/cybernetic/player_costs.js";
+
+function lossClock() {
+  const m=freshMemory(158),events=[];
+  Object.assign(m,{elapsed:460000,level:12,lastXp:28000,vitae:4});
+  const c={memory:m,get now(){return m.elapsed;},emit:(type,e)=>events.push({type,...e})};
+  let e=economy(c);
+  const costs=e.costs, db=m.economy, book=db.losses;
+  const reconnect=()=>{e=economy(c);e.tick({continuous:false,health:1,stamina:1});};
+  Object.assign(db.ledger,{travel:120000,combat:80000,ms:200000,linked:2000,xp:2000,paid:5});
+  const tick=(ms,penalty,gain=0,continuous=true,health=1,stamina=1)=>{
+    m.elapsed+=ms;
+    m.vitae=penalty;
+    if(gain) {m.lastXp+=gain;e.paid({wcid:9,gain});}
+    e.tick({continuous,health,stamina,dead:book.open && book.open.first==null});
+  };
+  const items=Array.from({length:10},(_,i)=>({guid:210+i,wcid:480+i,itemType:1,equipMask:i===0?4:0,stackSize:1}));
+  items[1].itemType=128;
+  const known=new Map([[items[1].guid,{guid:items[1].guid,wcid:items[1].wcid,role:"kit",targetedKit:true}]]);
+  const frames=(data=items,free=29,continuous=true)=>costs.inventory(data,known,free,continuous);
+  return {m,c,e,db,book,costs,events,tick,items,known,frames,reconnect};
+}
+
+test("death costs split time to readiness and first payment from the measured shortfall under additional vitae",()=>{
+  assert.equal(shortfall(120000,400,36000),80000);
+  assert.equal(shortfall(120000,1500,36000),0);
+  assert.equal(shortfall(120000,200,0),0);
+  for (const mode of ["slow","fast","missing","reconnect","no baseline"]) {
+    const {e,db,m,tick,events,book,c,reconnect}=lossClock();
+    if (mode==="no baseline") db.ledger.paid=3;
+    e.died();
+    const start=m.elapsed;
+    for(let i=1;i<=65;i++) {
+      if (mode==="reconnect" && i===24) reconnect();
+      const vitae=mode==="missing"?undefined:i<=54?10:4;
+      tick(1000,vitae,i===20?2000:i===35?mode==="fast"?900:80:0,true,i<7?.7:1);
+    }
+    assert.equal(db.lossMs,20000);
+    const last=book.last;
+    if (mode==="missing") {
+      assert.equal(last,undefined);
+      for(let i=0;i<16;i++) tick(1000,undefined);
+      assert.equal(book.last.reason,"unmeasured");
+      assert.equal(book.last.penalized,0);
+      assert.equal(projectedLoss(m),20000);
+      continue;
+    }
+    assert.ok(last.complete);
+    assert.equal(last.reason,"recovered");
+    assert.equal(last.recovery,7000);
+    assert.equal(last.returnMs,13000);
+    assert.equal(last.penalized,mode==="reconnect"?52000:53000);
+    assert.equal(last.reduced,mode==="reconnect"?33000:34000);
+    assert.equal(last.earned,mode==="fast"?900:80);
+    assert.equal(last.lost,mode==="fast" || mode==="no baseline"?0:mode==="reconnect"?25000:26000);
+    assert.equal(last.projected,20000+last.lost);
+    assert.equal(projectedLoss(m),last.projected);
+    assert.equal(db.ledger.ms,200000+c.now-start);
+    assert.equal(db.ledger.paid,mode==="no baseline"?5:7);
+    assert.equal(events.filter(e=>e.type==="death-cost").length,1);
+  }
+});
+
+test("death costs require two consistent inventories on each side and never price missing identities",()=>{
+  for(const mode of ["loss","worn","uncertain","stale","duplicate","reappeared","unseen","new inventory","new handle",
+      "busy","missing pack","changed appraisal","death gap","empty","consumed","transfer","loot","restored","same count"]) {
+    const {c,m,e,costs,book,items,known,tick,frames,events}=lossClock();
+    if(mode!=="unseen") {
+      costs.acquired(480,1,1350);
+      costs.acquired(481,2,2600);
+    }
+    frames();
+    tick(2000,4);
+    if(mode!=="uncertain") frames();
+    if(mode==="stale") tick(4100,4);
+    if(mode==="busy") m.pending={kind:"heal"};
+    e.died();
+    m.pending=null;
+    const after=items.slice(2);
+    if(mode==="worn") after.push({...items[0],equipMask:0});
+    if(mode==="duplicate") after[1].guid=after[0].guid;
+    if(mode==="new inventory") after.push({guid:894,wcid:811,itemType:1,stackSize:1});
+    if(mode==="new handle") after.push({...items[0],guid:988,equipMask:0},{...items[1],guid:991});
+    if(mode==="same count") after.push(items[1],items[0]);
+    if(mode==="empty") after.length=0;
+    if(mode==="consumed") costs.interrupt("heal");
+    if(mode==="loot") m.metrics.loot++;
+    if(mode==="transfer") costs.interrupt("give");
+    if(mode==="changed appraisal") known.clear();
+    tick(0,10,0,false);
+    frames(after,30,false);
+    if(mode==="death gap") frames(after,30,false);
+    for(let i=1;i<=7;i++) {
+      tick(2000,10);
+      const pack=mode==="reappeared" && i>=4?items:after;
+      frames(pack,mode==="missing pack"?null:31);
+    }
+    const out=book.open?.inventory;
+    const counted=events.some(e=>e.type==="replacement-observed");
+    const valid=["loss","worn","changed appraisal","unseen","restored"].includes(mode);
+    assert.equal(counted,valid,mode);
+    if(valid) {
+      assert.equal(out.gear,mode==="worn"?0:1);
+      assert.equal(out.supplies,1);
+      assert.equal(out.ms,mode==="unseen"?0:mode==="worn"?1300:2650);
+      if(mode==="restored") costs.acquired(481,1,1750);
+      assert.equal(projectedLoss(m),14000+out.ms-(mode==="restored"?1300:0));
+    }
+    assert.ok(!JSON.stringify(book).includes("guid"));
+    assert.equal(c.now,m.elapsed);
+  }
+});
+
+test("death costs retain censored failures and keep price evidence bounded and independent",()=>{
+  const {m,e,db,book,costs,tick,events}=lossClock();
+  for(let i=1;i<=220;i++) costs.acquired(i,1,300);
+  for(const args of [[0,1,200],[9,1,-600],[10,0,100],[30,2,16000],[70,NaN,120]]) costs.acquired(...args);
+  assert.equal(Object.keys(book.prices).length,64);
+  assert.equal(book.prices[9],undefined);
+  assert.equal(book.prices[220].ms,300);
+  e.died();
+  for(let i=0;i<25;i++) tick(2000,11);
+  e.died();
+  assert.equal(book.censored,1);
+  assert.equal(book.observed,0);
+  assert.equal(events.at(-1).complete,false);
+  assert.ok(projectedLoss(m)>=50000);
+  assert.equal(db.lossMs,undefined);
+  tick(1000,18,800);
+  assert.equal(db.lossMs,1000);
+  assert.ok(projectedLoss(m)>=50000);
+  assert.deepEqual(lossClock().book.prices,{});
+});
+
+test("an interrupted outdoor circuit can turn away from the blocked bearing using a previously ranked clear step",()=>{
+  for (const mode of ["loop","blocked","no room","crossing","recent gain","recent block","no repeats","one turn",
+      "stale","transfer","indoors","long gap","jump","steady","partial","brief","recent threat","seen threat",
+      "crowd","unsafe","current danger","danger","route","shop","return","request","relief","quest","short leg","recent death"]) {
+    const a=interruptedApproaches(),{m,pose,north,south,now}=openMargins();
+    const east={...north,x:pose.x+51,y:pose.y,score:70};
+    const obstacle={...east,guid:18,wcid:67,kind:"creature"};
+    m.discovery.blocks.last=now-160000;
+    m.metrics.lastXpMs=now-300000;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    // Three round trips along the same narrow strip.
+    const track=Array.from({length:49},(_,i)=>({
+      at:now-(48-i)*2400,xy:[x+8*(8-Math.abs(8-i%16)),y],z:4}));
+    if(mode!=="no repeats") {
+      a.mark(now-90000,pose,east,[obstacle]);
+      a.mark(now-90000,pose,east,[obstacle]);
+      if(mode!=="one turn") a.mark(now-75000,pose,east,[obstacle]);
+    }
+    if(mode==="stale") for (const p of track) p.at-=90000;
+    if(mode==="transfer") a.clear();
+    if(mode==="indoors") a.observe(now-2000,{...pose,objCellId:0x32120123},[],[]);
+    if(mode==="recent gain") m.metrics.lastXpMs=now-75000;
+    if(mode==="recent block") m.discovery.blocks.last=now-55000;
+    if(mode==="current danger") m.danger[tile(pose)]=now+40000;
+    if(mode==="long gap") track.splice(-16,10);
+    if(mode==="jump") track.at(-3).xy[0]+=200;
+    if(mode==="steady") for(let i=0;i<track.length;i++) track[i].xy=[x-(48-i)*8,y];
+    if(mode==="partial") pose.cellResolved=false;
+    if(mode==="brief") track.splice(0,31);
+    if(mode==="danger") m.danger[tile(north)]=now+5000;
+    if(mode==="recent threat" || mode==="seen threat") {
+      const foe={...obstacle,y:north.y,x:north.x,guid:28};
+      a.mark(now-8000,pose,north,[foe]);
+      a.observe(now,pose,mode==="seen threat"?[foe]:[],[foe]);
+    }
+    if(mode==="route") east.frontier={entrance:"site"};
+    if(mode==="shop") east.frontier={supplier:true};
+    if(mode==="return") east.frontier={fieldReturn:true};
+    if(mode==="request") east.plan=true;
+    if(mode==="relief") east.relief=true;
+    if(mode==="quest") east.objective=true;
+    if(mode==="crossing") east.frontier={crossing:true};
+    if(mode==="crowd") north.crowded=true;
+    if(mode==="unsafe") north.hazard=true;
+    if(mode==="short leg") north.y=pose.y+3;
+    if(mode==="recent death") a.clear();
+    const safe=q=>mode!=="no room" && q!==east && (q!==north || mode!=="blocked" && mode!=="seen threat");
+    const count=m.discovery.blocks.count;
+    const picked=a.departure(now,pose,east,[east,north,south],m,track,undefined,safe);
+    const yes=["loop","blocked","recent threat","seen threat","crowd","unsafe","danger","short leg"].includes(mode);
+    assert.equal(!!picked,yes,mode);
+    if(yes) {
+      assert.equal(picked.y,mode==="loop"?north.y:south.y,mode);
+      assert.ok(picked.detourHeading.changed && picked.detourHeading.walked>=280);
+      assert.ok(picked.detourHeading.net<=144 && picked.detourHeading.interrupted>=2);
+      assert.equal(east.detourHeading,undefined);
+    }
+    assert.equal(m.discovery.blocks.count,count);
+  }
+});
+
+test("earnings report checks both clocks and omits raw locations, identities, equipment and free text",async()=>{
+  const {economyReport}=await import("../rynth/cybernetic/player_outcomes.mjs");
+  const {db}=lossClock();
+  db.last={...db.ledger,pressure:72,target:1800,projectedLossMs:7000};
+  db.window={...db.last,travel:121000};
+  db.losses.last={replacement:1590,inventory:{name:"SECRET"}};
+  const plan={blocks:{location:"SECRET"},fresh:{ms:360000,xp:1000,n:6},plan:{mode:"return",block:"SECRET",
+    value:54000},plans:{hunt:{xp:4000,ms:100000,n:5},SECRET:{xp:4000,ms:1,n:9}}};
+  const row=economyReport(db,plan,17);
+  assert.equal(row.last.balanced,true);
+  assert.equal(row.current.balanced,false);
+  assert.equal(row.last.xpPerHour,36000);
+  assert.equal(row.last.linkedPerHour,36000);
+  assert.equal(row.plan.mode,"return");
+  assert.equal(row.ground.firstVisits.xpPerHour,10000);
+  assert.equal(row.lastLoss.replacementMs,1590);
+  assert.ok(!JSON.stringify(row).includes("SECRET"));
+  assert.equal(economyReport(null,null,3).available,false);
+});
+
+test("earnings and field observations close together through two active review boundaries without issuing orders",()=>{
+  const f=scene({}),{h,c,memory:m,events,calls}=f;
+  const epoch=180000+REVIEW_MS*800;
+  m.lastXp=27000;
+  h.TryGetVitae=()=>1;
+  for(let i=0;i<=1290;i++) {
+    m.elapsed=c.now=i*2000;
+    if(i>0 && i%100===0) {
+      m.lastXp+=700;
+      m.metrics.lastXpMs=m.elapsed;
+      c.award({wcid:251,creatureLevel:19,gain:700,pose:{...h.snap.pose}});
+    }
+    c.observe({wall:epoch+m.elapsed,continuous:i!==0});
+  }
+  const windows=events.filter(e=>e.type==="economy-review");
+  const field=events.filter(e=>e.type==="strategy-review");
+  assert.equal(windows.length,2);
+  assert.equal(field.length,2);
+  for(let i=0;i<2;i++) {
+    assert.equal(field[i].ms,REVIEW_MS);
+    assert.equal(windows[i].ms,REVIEW_MS);
+    assert.equal(field[i].xp,4200);
+    assert.equal(windows[i].linked,4200);
+    assert.equal(windows[i].xp,4200);
+    assert.equal(field[i].paid,6);
+    assert.equal(windows[i].paid,6);
+  }
+  assert.ok(!events.some(e=>e.type==="error"));
+  assert.deepEqual(calls,[]);
+  assert.equal(m.economy.window.ms,0);
+  assert.equal(m.strategy.window.ms,0);
+  c.detach();
+});
+
+test("economic clock keeps every XP gain while small incidental receipts do not reset prolonged exploration",()=>{
+  const m=freshMemory(19);
+  m.elapsed=9900;m.level=8;m.lastXp=77000;
+  const e=economy({memory:m,get now(){return m.elapsed;}});
+  function tick(xp,linked=false) {
+    m.elapsed+=2000;
+    if (xp) {m.lastXp+=xp;m.metrics.lastXpMs=m.elapsed;}
+    if (linked) e.paid({wcid:18,gain:xp});
+    e.tick({continuous:true});
+  }
+  tick(0);tick(8);
+  const d=m.economy;
+  assert.equal(d.productive,m.elapsed);
+  m.encounters={paid:20,xp:40000};
+  const first=d.productive;
+  tick(125);tick(8);
+  assert.equal(d.productive,first);
+  tick(110,true);
+  assert.equal(d.productive,m.elapsed);
+  tick(2000);
+  assert.equal(d.productive,m.elapsed);
+  m.level++;
+  tick(1);
+  assert.equal(d.productive,m.elapsed);
+  assert.equal(d.ledger.xp,2252);
+  assert.equal(d.ledger.linked,110);
+});

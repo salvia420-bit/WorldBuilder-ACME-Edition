@@ -1,7 +1,8 @@
 import { isEnvCellId, landblockOf, worldXY } from "../nav_frame.js";
 import { openSea, crossesSea } from "../../app/terrain_water.js";
-import { distance, emptyTrail, outdoorTile } from "./trail.js";
+import { distance, emptyTrail, outdoorTile, trailOverlap } from "./trail.js";
 import { roomToExplore } from "./player_encounters.js";
+import { neighbourhood } from "./player_strategy.js";
 
 const unit=x=>Math.max(0,Math.min(1,x));
 const position=p=>worldXY(p.objCellId,p.x,p.y);
@@ -197,6 +198,13 @@ export function closesOn(dx,dy,rx,ry,clearance) {
 // They can rank another step, never supply an actor or mark a whole area.
 export function interruptedApproaches() {
   const recent=new Map();
+  const turns=[];
+  let heading;
+  function clearAll() {
+    recent.clear();
+    turns.length=0;
+    heading=undefined;
+  }
   function mark(now,pose,step,hard) {
     if (isEnvCellId(pose.objCellId) || isEnvCellId(step.objCellId)) return;
     const [x,y]=position(pose), [u,v]=position(step);
@@ -210,11 +218,17 @@ export function interruptedApproaches() {
       recent.set(p.guid,{x:a,y:b,wcid:p.wcid,at:now,seen:now});
       count++;
     }
+    if (count && turns.at(-1)?.at!==now) {
+      const d=Math.hypot(u-x,v-y);
+      turns.push({x,y,dx:(u-x)/d,dy:(v-y)/d,at:now});
+      if (turns.length>12) turns.shift();
+      heading=undefined;
+    }
     return count;
   }
   function observe(now,pose,live,hard) {
+    if (isEnvCellId(pose.objCellId)) return clearAll();
     if (!recent.size) return;
-    if (isEnvCellId(pose.objCellId)) return recent.clear();
     const [x,y]=position(pose);
     for (const [guid,r] of recent) {
       const d=Math.hypot(r.x-x,r.y-y);
@@ -248,7 +262,63 @@ export function interruptedApproaches() {
       return !avoid.some(([a,b])=>closesOn(u-x,v-y,a-x,b-y,48));
     });
   }
-  return {mark,observe,crosses,alternative,clear:()=>recent.clear()};
+  // Distinguish repeated movement around a small pocket from slow
+  // progress on a winding route. A failed approach is evidence about
+  // direction only. It never becomes a permanent obstacle.
+  function departure(now,pose,first,ranked,m,track,session,clear) {
+    const map=m.discovery?.blocks;
+    const since=Math.max(map?.last ?? now,m.economy?.productive ?? m.metrics?.lastXpMs ?? now);
+    if (!map?.words || now-since<90000 || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
+        pose.cellResolved===false || first?.kind!=="scout" || first.relief || first.guid ||
+        first.objective || first.plan || first.departure || first.frontier?.crossing ||
+        first.frontier?.entrance || first.frontier?.fieldReturn || first.frontier?.supplier ||
+        m.danger[tileOf(pose)]>now) return;
+    const [x,y]=position(pose);
+    if (heading && (heading.start<since || heading.start>now || now-heading.start>60000 ||
+        Math.hypot(heading.x-x,heading.y-y)>160)) heading=undefined;
+    const blocked=turns.filter(p=>p.at>=since && now>=p.at && now-p.at<120000 &&
+      Math.hypot(x-p.x,y-p.y)<=160);
+    if (!heading && blocked.length<2) return;
+    let walked=0,net=0,at=now,u=x,v=y;
+    for (let i=track.length-1;i>=0;i--) {
+      const p=track[i], [a,b]=p.xy;
+      const d=Math.hypot(a-u,b-v);
+      if (!(p.at>=since && now-p.at<=120000 && p.at<=at && at-p.at<=9000 && d<=32)) break;
+      walked+=d;
+      net=Math.hypot(x-a,y-b);
+      u=a; v=b; at=p.at;
+    }
+    if (!heading && !(walked>=280 && now-at>=60000 && net<=.35*walked && net<=144)) return;
+    const avoid=outdoorWarnings(m,now);
+    let best,score=-Infinity,aim;
+    for (const q of ranked) {
+      if (q.kind!=="scout" || q.guid || q.objective || q.contact || q.interaction || q.refuge ||
+          q.outing || q.departure || q.plan || q.relief || q.streetStep || q.returnPortal ||
+          q.avoid || q.hazard || q.narrow || q.exposed || q.crowded || q.closeGroup ||
+          !q.objCellId || isEnvCellId(q.objCellId) || m.danger[tileOf(q)]>now ||
+          crosses(now,pose,q) || !clear(q)) continue;
+      const [a,b]=position(q), d=Math.hypot(a-x,b-y);
+      if (!(d>=12 && d<=54.01) || crossesSea(session,x,y,a,b) ||
+          avoid.some(([i,j])=>closesOn(a-x,b-y,i-x,j-y,48))) continue;
+      const dx=(a-x)/d,dy=(b-y)/d;
+      let repeat=0;
+      for (const p of blocked) {
+        const along=(x-p.x)*p.dx+(y-p.y)*p.dy;
+        if (along<=30 && along>=-60 && Math.abs((x-p.x)*p.dy-(y-p.y)*p.dx)<36)
+          repeat+=unit((dx*p.dx+dy*p.dy-.5)*2);
+      }
+      const novel=!knownBlock(map,landblockOf(q.objCellId));
+      const follow=heading ? (dx*heading.dx+dy*heading.dy)*44 : 0;
+      const value=(novel?150:0)+follow-2*trailOverlap(track,now,[x,y],[a,b])-
+        Math.min(120,repeat*75)+Math.max(-12,Math.min(12,(q.score || 0)*.25));
+      if (value>score) {best=q;score=value;aim={dx,dy};}
+    }
+    if (!best) return;
+    heading ??= {x,y,...aim,start:now};
+    return {...best,detourHeading:{walked:Math.round(walked),net:Math.round(net),
+      interrupted:blocked.length,changed:first!==best}};
+  }
+  return {mark,observe,crosses,alternative,departure,clear:clearAll};
 }
 
 // Compare directions only when picking the next unoccupied block.
@@ -287,7 +357,7 @@ function frontierMargin(m,x,y,now,siteLevel,avoid) {
   if (length>=.25) return {x:48*dx/Math.max(1,length),y:48*dy/Math.max(1,length)};
 }
 
-function frontierPoint(m,x,y,now,siteLevel,avoid,session) {
+function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
   const db=m.discovery,map=db.blocks,bearing=m.bearing;
   const a=Math.floor(x/192), b=Math.floor(y/192);
   const f=db.frontier ??= {misses:[]};
@@ -303,8 +373,10 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session) {
   }
   delete f.block;
   delete f.margin;
+  delete f.yieldShift;
   delete f.sea;
   const margin=frontierMargin(m,x,y,now,siteLevel,avoid);
+  const reach=intent?.mode==="explore" && intent.reference>0 ? 48+48*unit(intent.expansion) : 0;
   // Square rings, nearest first. Stop once even a point on the nearest
   // face of the next ring cannot improve the best available direction.
   const missed=new Set(f.misses.map(row=>row.block));
@@ -317,16 +389,18 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session) {
     // A resident, entirely wet block cannot be entered. It remains
     // unvisited. Do not infer anything from height or an absent mesh.
     if (openSea(session,u,v)) {f.sea=(f.sea || 0)+1;return;}
-    // The old bearing and new evidence together can offset at most
-    // 80 metres in either direction, less than one extra block.
+    // All biases together stay below one extra block. Only a visited
+    // neighbour contributes evidence for an unknown direction.
     const bias=margin && d>0 ? (margin.x*(u-x)+margin.y*(v-y))/d : 0;
-    const rank=d-bias-(Number.isFinite(bearing)?32*Math.cos(Math.atan2(v-y,u-x)-bearing):0);
+    const shift=reach ? reach*neighbourhood(m.strategy,block,now,intent.reference) : 0;
+    const rank=d-bias-shift-(Number.isFinite(bearing)?32*Math.cos(Math.atan2(v-y,u-x)-bearing):0);
     if (rank>=best) return;
     best=rank;
     Object.assign(f,{block,x:u,y:v,best:d,start:now,at:now});
     if (margin) f.margin=Math.round(bias);
+    if (reach) f.yieldShift=Math.round(shift);
   };
-  const bonus=margin?80:32;
+  const bonus=(margin?80:32)+reach;
   for (let r=1;r<side && (r-.5)*192-bonus<best;r++) {
     for (let i=-r;i<=r;i++) {test(a+i,b-r);test(a+i,b+r);}
     for (let j=1-r;j<r;j++) {test(a-r,b+j);test(a+r,b+j);}
@@ -355,19 +429,19 @@ function retraced(track,now,start,x,y,u,v) {
 // same area. Between crossings choose progress, including lateral moves
 // round obstacles. A remembered portal can supply a separate bearing.
 export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,threats=[],context={}) {
-  const {session,track}=context;
+  const {session,track,intent}=context;
   const map=m.discovery?.blocks;
-  if (!first || !map?.words || !(map.count>=8 && map.count<side*side) ||
+  if (!first || !map?.words || !lead?.supplier && !lead?.fieldReturn && !(map.count>=8 && map.count<side*side) ||
       !pose?.objCellId || isEnvCellId(pose.objCellId) || m.danger[tileOf(pose)]>now ||
       first.guid || first.refuge || first.contact || first.returnPortal || first.interaction ||
       first.objective || first.plan || first.lookForPortal || first.emptySearch?.toward ||
       !["scout","revisit"].includes(first.kind)) return first;
   const [x,y]=position(pose);
   if (!(x>=0 && x<outdoorSpan && y>=0 && y<outdoorSpan)) return first;
-  const guarded=!lead || lead.continuing;
+  const guarded=!lead || lead.continuing || lead.supplier || lead.fieldReturn;
   const avoid=guarded?outdoorWarnings(m,now):[];
   if (guarded) for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
-  const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid,session);
+  const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent);
   if (!goal) return first;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
   const before=gap(x,y);
@@ -389,7 +463,10 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     const gain=before-gap(u,v);
     const fresh=crossing && !lead && !goal.misses.some(r=>r.block===block);
     const recent=m.visits[tileOf(g)]>now-90000;
-    const score=(fresh?180:0)+gain-(recent?28:0)+Math.max(-10,Math.min(10,(g.score || 0)*.3));
+    const harvest=!lead && intent?.mode==="hunt";
+    const newGround=harvest ? (!recent && block===intent.block ? 54 : 0) :
+      fresh ? 180+36*(intent?.expansion || 0) : 0;
+    const score=newGround+gain-(recent?28:0)+Math.max(-10,Math.min(10,(g.score || 0)*.3));
     // The usual ten-metre progress allowance can leave the only
     // acceptable step pointing back at the same patch. Keep a clear
     // side step for that case, even if it briefly gives up progress.
@@ -400,8 +477,11 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     }
     if (score<=best || !fresh && gain< -10) continue;
     choice=g;
-    detail={...(lead?{entrance:lead.key}:{block:goal.block}),gain:Math.round(gain),
+    detail={...(lead?.supplier?{supplier:true}:lead?.fieldReturn?{fieldReturn:true}:
+      lead?{entrance:lead.key}:{block:goal.block}),gain:Math.round(gain),
       ...(goal.margin && {margin:goal.margin}),
+      ...(goal.yieldShift && {yieldShift:goal.yieldShift}),
+      ...(harvest && {harvest:true}),
       ...(lead?.continuing && {continuing:true}),
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score;

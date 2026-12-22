@@ -3,6 +3,7 @@ import { portalSpaceActive } from "../portal_gate.js";
 import { freshMemory, observe, progress, stage } from "./memory.js";
 import { newExperience, observer } from "./learning.js";
 import { drivePlayer } from "./player.js";
+import { stalledReview } from "./player_economy.js";
 import { examineDoor } from "./doors.js";
 
 // UseDone carries an error as USE_FAILED. Standalone WeenieError packets
@@ -123,13 +124,18 @@ export function installController(bot, options) {
     get suspended(){return !!(disposed || hold || kernel.operatorHeld);},
     sample(){
       const v=stats?.vitals || {},state=stage(m);
-      const refresh=state==="diagnose" && !m.pending && m.elapsed-(m.lastRefresh || 0)>=900000;
+      const fieldContext=c.fieldContext();
+      const refresh=state==="diagnose" && stalledReview(m,m.economy?.last,
+        !c.suspended && !c.exiting && !combat.locked && !combat.underAttack() &&
+        !c.goal && fieldContext?.creatures===0 && !fieldContext.peerGroup &&
+        bot.router.state!=="WALK" && bot.router.state!=="PORTAL" &&
+        typeof h.GetBusyState==="function" && !h.GetBusyState());
       if (refresh) m.lastRefresh=m.elapsed;
       return {memory:m,events:events.splice(0),emitted,state,action:kernel.action,hold,refresh,
         held:!!kernel.operatorHeld,goal:c.goal?.key,pose:h.snap?.pose,
         hp:v[1]?.current,maxHp:v[1]?.max,stamina:v[3]?.current,maxStamina:v[3]?.max,
         mana:v[5]?.current,maxMana:v[5]?.max,unspent:stats?.unspentXp,
-        pack:c.pack(),fieldContext:c.fieldContext(),router:bot.router.status,combat:combat.status};
+        pack:c.pack(),fieldContext,router:bot.router.status,combat:combat.status};
     },
     dispose(){disposed=true; c.detach();}
   };

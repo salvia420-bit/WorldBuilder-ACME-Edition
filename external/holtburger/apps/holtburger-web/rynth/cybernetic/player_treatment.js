@@ -5,6 +5,7 @@ import { vendorPurchasePrice } from "../../plugins/commerce_logic.js";
 const limit=64, hour=3600000;
 const vitalOf=r=>r.role==="stamina"?3:r.role==="health" || r.role==="kit"?1:0;
 const category=r=>r.targetedKit && r.role==="stamina"?"staminaTool":r.role;
+export {valid as validTreatment};
 function valid(r) {
   return !!(r && vitalOf(r) && !r.equipMask && !r.protectedItem && Number.isSafeInteger(r.wcid) && r.wcid>0 &&
     (r.targetedKit ? Number.isSafeInteger(r.charges) && r.charges>0 &&

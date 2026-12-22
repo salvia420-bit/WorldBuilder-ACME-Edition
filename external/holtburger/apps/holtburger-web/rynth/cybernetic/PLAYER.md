@@ -30,6 +30,8 @@ After successful outdoor treatment on foot, a fresh hit and a net loss of at lea
 
 ## Sustainable earnings
 
+Run `wb-bot economy` to compare the last completed review with the current interval. Both show played time, actual XP, linked combat XP, rates and a check that the six time categories balance. Outdoor results, strategy estimates and the last measured death cost appear once observed. This offline view reads the saved counters only. A short first window or a play interruption reduces the measured time.
+
 The player reviews progress every 21½ minutes on a shared clock. The grid uses a three-minute offset from the Unix epoch. The first healthy tick on or after a boundary emits one `economy-review` for the previous active window. A reconnect retains partial totals. A missed boundary during downtime adds no playing time and creates no empty trials. Reviews leave current play uninterrupted.
 
 The rate is 3,600,000 times earned XP divided by played milliseconds. Travel and search, combat, loot, recovery, resupply and time from death to the next gain share one clock. The review reports sheet increases and matched combat payments separately. Reconnected sheets cannot give a new journey credit for older work. The player estimates the cost of the next level from consecutive levels witnessed in full. That projection carries uncertainty. The level sheet currently supplies cumulative XP and spendable XP.
@@ -43,6 +45,36 @@ Incoming attacks with a unique source have separate melee, missile and magic est
 The player estimates the impact of a short exchange relative to current health and adds a margin for variation. This is an estimate of pressure, not a guaranteed survival probability. It can exclude an optional pull. Close defence, a current lock and retreat stay under reactive control. An extreme vitae penalty favours familiar low-impact opponents for discretionary fights. Without a record, a player at 95 percent health or better can still try a single close, freshly assessed opponent within the reduced level limit. XP cannot buy an exception.
 
 When the combat loop gets the first choice, it can compare nearby opponents with at least two measured encounters each and an observed walking speed. It needs a five percent advantage to express a preference. The existing targeting rules still apply. A kitless player below four fifths health can spend up to twelve more seconds separating from an identified pursuer before resting. This applies only to the same close actor during this outdoor retreat, with stamina available and no immediate attack or pending treatment.
+
+A dry stretch affects ranking immediately. The game client can ask for a stagnation refresh only after a nearly complete, inactive review with no recent new landblock, earnings, combat, recovery, shopping or loot. The request also requires quiet ground, a free controller and a recent review. A strategic review by itself never requests a logout. Watchdogs for client failure and system resources remain independent.
+
+### Choosing where to spend the next interval
+
+After five minutes of outdoor observation the player can form its first plan. The next strategic decisions use the shared 21½-minute boundaries. The journal records `strategy-review` for measured outdoor time and `field-plan` for the next choice. These figures cover linked combat earnings on observed ground. The separate earnings ledger includes all sheet XP and all played time.
+
+Every occupied outdoor landblock contributes time, including empty searches, loot and recovery. A linked reward counts only with a matching outdoor position. First visits and familiar ground keep separate discounted records and joint moments for elapsed time and XP. The player remembers at most 128 recent blocks. Short bursts are pulled toward the character’s own pace. Unpaid revisits, withdrawals, deaths, elapsed time and the cost of another approach reduce the estimate. After at least three completed choices and two intervals of experience with a strategy, its actual results can adjust future estimates by up to a fifth.
+
+The player compares exploring, hunting locally, and approaching productive ground. When recovery takes precedence, an economic preference cannot launch a trip. An outdoor return needs the same level, affordable travel, at least a minute of observation, repeated payments, a clear safety record, enough treatment, and a projected advantage above 15 percent. An existing entrance search or supply trip takes priority. Losing ground, a missing observation, an interruption or danger can end the bearing. Only a local clear step can win. The last payment position cannot initiate an attack.
+
+On a free decision the tactical comparison can change every 15 seconds, or sooner when the landblock or safety state changes. A strong run can preserve a local hunt. Repeated empty checks remove that preference. While exploring, earnings and losses in visited neighbouring blocks can shift an unexplored bearing by at most half a block. A shift never marks the destination as visited. Current client observations still decide access, collisions, defences, healing and escape.
+
+When a full-health walk repeatedly circles an obstruction the player can try a different clear leg. It requires two interrupted approaches in two minutes, 90 seconds without productive earnings or a new landblock, and a continuous trail of at least 280 metres over a minute. The net displacement must be at most 35 percent of the path and at most 144 metres. A short bearing can favour a less familiar step for up to a minute. It cannot clear an obstacle, relax spacing or start a new interaction. Fresh progress, danger and travel supersede it. The player retains twelve recent turns in memory for this session. Once twelve linked payments have established a personal average, incidental XP below one average payment still counts in earnings. Only a matched payment, a level gain or a larger award resets the strategic search clock.
+
+### Estimating the cost of a death
+
+The journal separates readiness, the rest of the time until the next matched combat payment, and any subsequent earnings shortfall while additional vitae is observed. These are played intervals. Only consecutive reliable samples above the pre-death penalty count toward the shortfall. Earnings during the affected interval offset time at the previous measured rate. If the previous rate is missing, elapsed time is still reported. This estimate cannot establish how much of the slowdown was caused by vitae. A second death before payment preserves the elapsed lower bound until a complete observation arrives.
+
+Two stable inventory observations on each side of death can establish a shortage of personally worn gear or appraised treatments. The comparison uses quantities across the pack. It rejects uncertain transfers, missing inventories, changed contents and ambiguous slot counts. Item handles remain local to the current observation. The player prices a shortage only from measured transfer time for the same item class, retaining up to 64 prices for twelve hours of play. The resulting estimate is a lower bound on the effort of obtaining another item. When it observes a replacement during that recovery, it removes the corresponding extra allowance. It never assumes a price or loss percentage.
+
+The `death-cost` and `replacement-observed` records explain estimates for future choices. They never add synthetic time to the observed earnings ledger. Combat and destination comparisons use the same expected loss. Repeated defeats remain subject to the independent safety checks.
+
+### Comparing a supply trip
+
+A supply trip can compete at a quiet outdoor decision when the pack has been observed for 90 seconds, treatment is low, there is room for a purchase and the character has money. A recent success opening that exact shop is required. The player compares its measured walking speed with the full recall timeout plus a second walk from a confirmed binding. A recall needs a matching live ground position and enough expected savings. A changed binding, wrong landing, interrupted request or reconnect cancels the bearing.
+
+The time budget depends on observed recovery downtime, affordable appraised quality and current treatment need. The journal records estimated time saved and the corresponding change in XP per hour. With no health treatment the player can spend a smaller budget once to clarify a previous unanswered listing. This is an inspection only. A known empty shelf, an unvisited vendor and an unconfirmed interaction do not qualify. The player protects a productive run and allows at most one supply trip each review interval.
+
+Each leg must pass the usual checks for safe ground, obstacles, nearby creatures and portal crossings. Danger, replenishment, a transfer or 90 seconds without progress ends the bearing. The next interaction requires a visible vendor and the regular live appraisal, payment, delivery and inventory checks. A remembered offer never authorizes a purchase.
 
 ## Combat observations
 

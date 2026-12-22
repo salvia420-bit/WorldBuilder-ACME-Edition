@@ -20,7 +20,7 @@ case "${1:-status}" in
     verify)
         exec python3 -B "$app/rynth/cybernetic/player_check.py" "$DERETH_HOME/$pilot/campaign.sqlite"
         ;;
-    encounters|portals|skills)
+    encounters|economy|portals|skills)
         exec node --no-warnings "$app/rynth/cybernetic/player_outcomes.mjs" "$DERETH_HOME/$pilot/campaign.sqlite" "$1"
         ;;
     status|report|evaluate)
@@ -72,5 +72,5 @@ RESUME
           DERETH_HOME="$DERETH_HOME" RYNTH_URL=http://127.0.0.1:18765/apps/holtburger-web/index.html \
           PYTHONDONTWRITEBYTECODE=1 python3 -u "$root/$launcher"
         ;;
-    *) echo 'Usage: wb-bot [status|memory|pause|resume|report|encounters|portals|skills|evaluate|verify|select PROFILE LOGIN [--lab]]' >&2; exit 2 ;;
+    *) echo 'Usage: wb-bot [status|memory|pause|resume|report|encounters|economy|portals|skills|evaluate|verify|select PROFILE LOGIN [--lab]]' >&2; exit 2 ;;
 esac
