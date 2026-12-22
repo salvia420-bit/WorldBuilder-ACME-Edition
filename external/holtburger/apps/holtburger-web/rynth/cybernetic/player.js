@@ -17,7 +17,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
-import { closesOn, drySearch, fieldPressure, frontierChoice, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
+import { closesOn, drySearch, fieldPressure, frontierChoice, interruptedApproaches, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, reportsContact } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonOffer, lessonRoom, spellbook } from "./player_book.js";
@@ -30,7 +30,7 @@ import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
 import { origin, prioritize } from "./learning.js";
-import { advance, balance, countSupply, engage, fraction, hostile, inspectItem, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
+import { advance, balance, countSupply, engage, fraction, hostile, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
 
 const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
 const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
@@ -88,6 +88,7 @@ export function drivePlayer(c) {
   const refuges=new Map();
   const track=[];
   const dry=drySearch(c,track,model.siteLevel);
+  const interruptedWalks=interruptedApproaches();
   let quietSince, stableSince, lastHealth, hopLanding;
   const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
   // A clear destination can still take the player straight through a
@@ -237,6 +238,7 @@ export function drivePlayer(c) {
     const afterHop=g.hop && h.snap.pose?.objCellId && !isEnvCellId(h.snap.pose.objCellId) ?
       distance(g.hop,h.snap.pose) : undefined;
     emit("outcome",{kind:g.kind,key:g.key,outcome,duration,...(reason && {reason}),
+      ...(g.obstructions && {obstructions:g.obstructions}),
       ...(deferred && {deferred:true}),
       ...(afterHop<=150 && {afterHop:Math.round(afterHop*10)/10}),
       ...(g.errorCode && {errorCode:g.errorCode})});
@@ -306,6 +308,7 @@ export function drivePlayer(c) {
     else if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
   }
   c.died=()=>{
+    interruptedWalks.clear();
     trap=obstruction=undefined;
     vitaeAt=undefined;
     delete m.vitae;
@@ -336,6 +339,7 @@ export function drivePlayer(c) {
     if (m.recentDeaths.length>=3) kernel.holdForOperator();
   };
   c.arrived=cell=>{
+    interruptedWalks.clear();
     trap=obstruction=undefined;
     closeShop("travel");
     dry.end("travel");
@@ -373,6 +377,7 @@ export function drivePlayer(c) {
     graph=undefined; geometryRetry=0; noRouteSince=undefined;
   };
   c.award=(e)=>{
+    interruptedWalks.clear();
     dry.end("reward");
     visits.paid(e);
     study.award(e);
@@ -689,6 +694,8 @@ export function drivePlayer(c) {
       }
     }
     hard=live.filter(hazardous);
+    if (freePull()) interruptedWalks.observe(c.now,pose,live,hard);
+    else interruptedWalks.clear();
     book.scan(c.now,items,known);
     // An entrance can leave sight before a long pack inspection ends.
     // Threats, healing kits and worn equipment retain first choice.
@@ -1324,7 +1331,7 @@ export function drivePlayer(c) {
       if (p.kind==="give" && p.interaction) deliveryAt=c.now;
       if (p.kind==="shop" && !p.interrupted) {
         shop={guid:p.guid,until:c.now+12000,opened:c.now,key:p.key,resupply:p.resupply,
-          extra:new Map(),lessons:new Map(),
+          extra:new Map(),lessons:new Map(),inspector:stockInspector(h),
           stats:{stock:0,singles:0,hints:0,requests:0,appraised:0,supplies:0,orders:0}};
         m.cooldown.market=c.now+180000;
       }
@@ -1862,16 +1869,16 @@ export function drivePlayer(c) {
             sample=item;
           continue;
         }
-        const offer=inspectItem(h,{...item,guid:id});
+        const offer=shop.inspector.read(item,c.now);
         if (offer) { offers.set(id,offer); continue; }
         if (!hinted) continue;
         const rank=kit ? 3 : flags&supplyFlags || item.itemType===32 ? 2 : 1;
         if (kit) awaitingKit=true;
-        if (rank>priority && due(id)) {candidate=id; priority=rank;}
+        if (rank>priority && due(id)) {candidate=item; priority=rank;}
       }
       if (candidate) {
-        if (request(candidate)) stats.requests++;
-      } else if (sample && request(sample.itemGuid)) {
+        if (shop.inspector.ask(candidate,request)) stats.requests++;
+      } else if (sample && shop.inspector.ask(sample,request)) {
         extra.set(sample.itemGuid,sample.wcid);
         stats.requests++;
       }
@@ -1881,6 +1888,8 @@ export function drivePlayer(c) {
       stats.singles=Math.max(stats.singles,singles);
       stats.hints=Math.max(stats.hints,hints);
       stats.appraised=Math.max(stats.appraised,offers.size);
+      const matched=[...offers.values()].filter(i=>i.stockReply).length;
+      if (matched) stats.stockReplies=Math.max(stats.stockReplies || 0,matched);
       stats.supplies=Math.max(stats.supplies,m.vendors[key].offers.length);
       // Allow a promising tool time to answer before spending elsewhere.
       if (awaitingKit && stock.kitUses<6 && until-c.now>9000 && ![...offers.values()].some(i=>i.role==="kit")) return;
@@ -1900,8 +1909,10 @@ export function drivePlayer(c) {
         delete shop.delivery;
       }
       const pack=c.pack();
+      const firstKit=shop.resupply && !stats.orders && depleted() && suppliesLow() &&
+        !social.lootTask() && !social.seeking() && !interested() && !m.discovery.outing;
       let order=trade(v,h.TryGetVendorProfile(guid),items,known,earnedItems(),money,offers,
-        pack.free,shop.reserve,pack.main);
+        pack.free,shop.reserve,pack.main,firstKit);
       if (written) stats.written=Math.max(stats.written || 0,written);
       if (written && !order && !stats.orders && !candidate && !sample && !awaitingKit &&
           !blocked("trade:"+guid) && !blocked("marketLesson") && !social.lootTask() &&
@@ -1918,7 +1929,10 @@ export function drivePlayer(c) {
         }
         order=lesson?.order;
       }
-      if (order?.kind==="buy" && money-order.cost<shop.reserve) return;
+      // Let lower quotes arrive before using the opening reserve.
+      if (order?.essential) {
+        if (!firstKit || c.now-shop.opened<4500 || (candidate || awaitingKit) && until-c.now>2000) return;
+      } else if (order?.kind==="buy" && money-order.cost<shop.reserve) return;
       if (order && !blocked("trade:"+guid)) {
         if (order.lesson) m.cooldown.marketLesson=c.now+3600000;
         stats.orders++;
@@ -2421,6 +2435,18 @@ export function drivePlayer(c) {
         lead,provisioned?model.siteLevel:undefined,hard);
       if (recovering && g.frontier) g.frontier.recovering=true;
     }
+    // A lost sighting may change only a free walking choice. Use a
+    // different already-ranked clear leg or leave the choice intact.
+    if (optional && g?.kind==="scout" && isFreeWalk(g) && fieldWalk(g) &&
+        !g.frontier?.entrance && !m.discovery.outing && !social.lootTask() && !shop && !busyLoot()) {
+      const other=interruptedWalks.alternative(c.now,pose,g,ranked,m,q=>
+        q.kind==="scout" && fieldWalk(q) &&
+        !q.hazard && !q.narrow && !q.crowded && !q.closeGroup && !q.avoid && !q.frontier?.entrance &&
+        !(m.danger[tile(q)]>c.now) && (!g.relief || q.relief) &&
+        (hp()>=.9 || q.distance<=g.distance+.01 && !crossings(pose,q,live,24)) &&
+        !crossings(pose,q,hazards,48) && !crossesOpening(pose,q,openings));
+      if (other) g={...other,avoidedRecent:true};
+    }
     if (!g && open && !redirect) crossingsSeen.noAlternative();
     if (!g && skirting && !redirect) model.outing(null,false,"blocked");
     if (!g) return;
@@ -2536,7 +2562,7 @@ export function drivePlayer(c) {
   }
   // The router still owns movement. A low jump may release a collision
   // at the feet, but never resets the stall clock or extends the walk.
-  function walkHop(pose,leg,g) {
+  function walkHop(pose,leg,g,noTurn=false) {
     const quiet=!escape, owner=escape || g, key=quiet?"walkHop":"flightHop";
     if (quiet && !g.stationary) return;
     const retry=!!(!quiet && !escape.moved && hopLanding?.wcid && hopLanding.foe===escape.foe &&
@@ -2561,13 +2587,13 @@ export function drivePlayer(c) {
     if (retry) hopLanding=undefined;
     const event=quiet?"walk-hop":"escape-hop";
     if (!clearHop(h.s,{...p,objCellId:pose.objCellId},leg,live,quiet)) {
-      emit(event,{clear:false,...(retry && {retry:true})});
+      emit(event,{clear:false,...(retry && {retry:true}),...(noTurn && {noTurn:true})});
       return;
     }
     m.cooldown[key]=c.now+120000;
     const sent=h.Jump(.01)===true;
     if (sent) owner.hop={...coord(pose),at:c.now,retry};
-    emit(event,{clear:true,sent,...(retry && {retry:true})});
+    emit(event,{clear:true,sent,...(retry && {retry:true}),...(noTurn && {noTurn:true})});
   }
   function walk(pose) {
     if (c.goal && expired(c.goal,pose)) c.finish("timeout");
@@ -2633,9 +2659,13 @@ export function drivePlayer(c) {
         (g.kind==="scout" || g.kind==="revisit" || g.kind==="hunt" && !combat.underAttack())) {
       const leg=router.route?.[router.leg];
       const step=leg?.lb ? {...leg,objCellId:leg.lb} : g;
-      const clearance=(g.frontier?.block!=null || g.frontier?.continuing ||
+      const clearance=(g.frontier?.block!=null || g.frontier?.continuing || g.avoidedRecent ||
         !g.narrow && needsSpace()) && isFreeWalk(g) ? 48 : 14;
-      if (crossings(pose,step,hard,clearance,g.challenge && g.guid)) return c.finish("unsafe","hazard");
+      if (crossings(pose,step,hard,clearance,g.challenge && g.guid)) {
+        if (clearance===48 && fieldWalk(g) && !g.frontier?.entrance)
+          g.obstructions=interruptedWalks.mark(c.now,pose,step,hard);
+        return c.finish("unsafe","hazard");
+      }
     }
     if (g.lookForPortal) {
       if (visiblePortal(g.lookForPortal)) {
@@ -2808,7 +2838,15 @@ export function drivePlayer(c) {
         const turn=outdoor && flightTurn(g,pose,leg,failed);
         // A missing or inconclusive early probe cannot replace the
         // route. Wait for the normal timeout before ordinary recovery.
-        if (early && !turn) {anchor.tested=true; return;}
+        if (early && !turn) {
+          // After the original walk and the first measured escape
+          // turn have both stalled, a failed search for another turn
+          // must not prevent rechecking the current step for a hop.
+          anchor.tested=true;
+          if (escape && attempt===1 && failed.escapeStep && distance(anchor,pose)<.5)
+            walkHop(pose,failed,g,true);
+          return;
+        }
         const via=outdoor ? turn || approach(h.s,pose,leg,{stalled:true,failedStep:retire?failed:undefined,
           portals:avoidOpenings(g)}) :
           align || aroundObstacle(pose,g,leg,remaining.length===1);

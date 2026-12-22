@@ -191,6 +191,65 @@ export function closesOn(dx,dy,rx,ry,clearance) {
   return t>0 && Math.hypot(rx-t*dx,ry-t*dy)<clearance;
 }
 
+// A short turn can take the obstruction just outside the survey radius.
+// Keep only the positions that actually interrupted a wide scouting step.
+// They can rank another step, never supply an actor or mark a whole area.
+export function interruptedApproaches() {
+  const recent=new Map();
+  function mark(now,pose,step,hard) {
+    if (isEnvCellId(pose.objCellId) || isEnvCellId(step.objCellId)) return;
+    const [x,y]=position(pose), [u,v]=position(step);
+    let count=0;
+    for (const p of hard) {
+      if (!p.guid || !p.wcid || p.kind!=="creature" || isEnvCellId(p.objCellId)) continue;
+      const [a,b]=position(p);
+      if (!closesOn(u-x,v-y,a-x,b-y,48)) continue;
+      recent.delete(p.guid);
+      if (recent.size===8) recent.delete(recent.keys().next().value);
+      recent.set(p.guid,{x:a,y:b,wcid:p.wcid,at:now,seen:now});
+      count++;
+    }
+    return count;
+  }
+  function observe(now,pose,live,hard) {
+    if (!recent.size) return;
+    if (isEnvCellId(pose.objCellId)) return recent.clear();
+    const [x,y]=position(pose);
+    for (const [guid,r] of recent) {
+      const d=Math.hypot(r.x-x,r.y-y);
+      if (!(now>=r.at && now-r.at<60000 && d<=108)) {recent.delete(guid);continue;}
+      const p=live.find(q=>q.guid===guid);
+      if (!p) {
+        // A fresh look from inside the ordinary sight radius with no
+        // such opponent is enough to retire the old warning early.
+        if (d<36) recent.delete(guid);
+        continue;
+      }
+      const [a,b]=position(p);
+      if (p.wcid!==r.wcid || !hard.includes(p) || isEnvCellId(p.objCellId) ||
+          Math.hypot(r.x-a,r.y-b)>12) recent.delete(guid);
+      else {r.x=a; r.y=b; r.seen=now;}
+    }
+  }
+  function crosses(now,pose,step) {
+    if (!recent.size || isEnvCellId(pose.objCellId) || isEnvCellId(step.objCellId)) return false;
+    const [x,y]=position(pose), [u,v]=position(step);
+    for (const r of recent.values()) if (now>r.seen && now-r.at<60000 &&
+        closesOn(u-x,v-y,r.x-x,r.y-y,48)) return true;
+    return false;
+  }
+  function alternative(now,pose,goal,ranked,m,clear) {
+    if (!crosses(now,pose,goal)) return;
+    const avoid=outdoorWarnings(m,now), [x,y]=position(pose);
+    return ranked.find(step=>{
+      if (!clear(step) || crosses(now,pose,step)) return false;
+      const [u,v]=position(step);
+      return !avoid.some(([a,b])=>closesOn(u-x,v-y,a-x,b-y,48));
+    });
+  }
+  return {mark,observe,crosses,alternative,clear:()=>recent.clear()};
+}
+
 // Compare directions only when picking the next unoccupied block.
 // Each paid tile gets at most one vote. A long fight at one spot or one
 // lucky reward cannot turn the search. Neither a label nor a sighting

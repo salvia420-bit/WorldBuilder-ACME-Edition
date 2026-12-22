@@ -7810,7 +7810,7 @@ test("two stationary escape turns can prompt one ordinary jump without extending
   }
 });
 
-import { drySearch } from "../rynth/cybernetic/player_field.js";
+import { drySearch, interruptedApproaches } from "../rynth/cybernetic/player_field.js";
 import { worldToOutdoorCell } from "../rynth/nav_frame.js";
 
 function leanWalk(mode,start) {
@@ -13591,4 +13591,260 @@ test("one mixed stock list can fill both reserves in a visit without treating a 
   assert.equal(c.pack().kitUses,300);
   assert.equal(c.pack().staminaDoses,12);
   assert.equal(cash.stackSize,916);
+});
+
+test("only the obstruction that stopped a walk influences a later step beyond sight",()=>{
+  for (const mode of ["lost","near","far","live","relocated","changed","priced again","indoor","expiry",
+      "travel","lateral","reverse","offset","stale clock","no id","same tick"]) {
+    const here={x:174,y:90,objCellId:0x32120039}, step={...here,x:18,objCellId:0x33120001};
+    const hazard={...step,x:36,wcid:831,guid:71,kind:"creature"};
+    const behind={...hazard,x:100,objCellId:here.objCellId,guid:72};
+    if (mode==="no id") hazard.wcid=0;
+    if (mode==="offset") hazard.y+=49;
+    const approach=interruptedApproaches();
+    const stopped=approach.mark(1000,here,step,[behind,hazard]);
+    assert.equal(stopped,mode==="no id" || mode==="offset"?0:1,mode);
+    const now=mode==="stale clock"?500:mode==="same tick"?1000:mode==="expiry"?61000:2200;
+    if (mode==="travel") approach.clear();
+    if (mode==="indoor") approach.observe(1400,{...here,objCellId:0x32120111},[],[]);
+    if (mode==="far") approach.observe(1400,{...here,x:45},[],[]);
+    if (mode==="near") approach.observe(1400,{...step,x:8},[],[]);
+    if (mode==="changed" || mode==="relocated" || mode==="priced again") {
+      const p={...hazard};
+      if (mode==="changed") p.wcid=909;
+      if (mode==="relocated") p.x+=20;
+      approach.observe(1500,here,[p],mode==="priced again"?[]:[p]);
+    }
+    const seen=mode==="live"?[hazard]:[];
+    approach.observe(now,here,seen,seen);
+    const goal=mode==="reverse"?{...here,x:122}:mode==="lateral"?{...here,y:145}:step;
+    assert.equal(approach.crosses(now,here,goal),mode==="lost",mode);
+    assert.ok(!approach.crosses(now,here,{...here,x:125}));
+  }
+});
+
+test("an interrupted frontier walk can steer round a lost sighting without creating a danger or target",()=>{
+  for (const mode of ["absent","moved","expired","death","fighting"]) {
+    const rows={},f=freeExplorer(0,rows),{h,step,now,c,pose,memory:m,combat}=f;
+    step(now);
+    const g=c.goal,a=g.bearing;
+    const p={...pose,x:pose.x+54*Math.cos(a),y:pose.y+54*Math.sin(a)};
+    rows[7]={flags:20,name:"Blue",wcid:810,level:52};
+    h.TryGetObjectPosition=()=>p;
+    step(now+700);
+    const end=f.events.find(e=>e.type==="outcome" && e.reason==="hazard");
+    assert.equal(end?.obstructions,1,mode);
+    if (mode==="moved") {
+      p.x+=15;
+      f.tick(now+1100);
+    }
+    if (mode==="death") c.died();
+    if (mode==="fighting") {
+      combat.attacker=7;
+      f.tick(now+1100);
+      combat.attacker=undefined;
+    }
+    delete rows[7];
+    if (mode==="death") m.recoveringSince=null;
+    step(now+(mode==="expired"?62000:1700));
+    assert.equal(!!c.goal?.avoidedRecent,mode==="absent",mode);
+    if (mode==="absent") {
+      assert.equal(c.goal.kind,"scout");
+      assert.equal(c.goal.guid,undefined);
+      assert.equal(Object.keys(m.danger).length,0);
+      assert.ok(Math.cos(c.goal.bearing-a)<.46);
+      assert.equal(c.fieldContext().creatures,0);
+    }
+    c.detach();
+  }
+});
+
+test("a trapped escape can recheck its first turn for a hop when every new heading is blocked",()=>{
+  for (const mode of ["pinned","facing","body","ceiling","away","cooldown","low","moved","air","new turn","refused"]) {
+    const {c,h,memory:m,combat,events,step}=scene({1:{name:"1",flags:20,wcid:43,level:46,distance:2}});
+    const {s,hit,hits}=flightFixture(),pose=h.snap.pose,jumps=[];
+    s.canJumpNow=()=>true;
+    s.terrainHeightAt=()=>1;
+    Object.assign(h,{s,TryGetBurden:()=>72,Jump:n=>{jumps.push(n);return mode!=="refused";}});
+    c.stats.vitals[1].current=44;
+    combat.attacker=1;
+    step(1000);
+    step(2500);
+    const route=c.bot.router.route,leg=route[0];
+    assert.ok(leg.escapeStep,mode);
+    const angle=Math.atan2(leg.y-pose.y,leg.x-pose.x);
+    h.TryGetPlayerPoseLive=()=>({...pose,landblockId:pose.objCellId,isOnGround:mode!=="air",
+      heading:angle-Math.PI/2+(mode==="facing"?1:0)});
+    if (mode!=="new turn") s.sweepSphereAgainstStatics=(x,y,z,u,v)=>
+      Math.cos(Math.atan2(v-y,u-x)-angle)<.99 || mode==="ceiling" && z>2.7 ? hit():undefined;
+    if (mode==="body") s.sweepSphereAgainstObjects=()=>hit();
+    if (mode==="away") combat.attacker=undefined;
+    if (mode==="cooldown") m.cooldown.flightHop=15000;
+    if (mode==="low") c.stats.vitals[3].current=35;
+    if (mode==="moved") pose.x+=1;
+    step(3900);
+    assert.equal(jumps.length,0,mode);
+    step(4000);
+    step(4500);
+    const sent=mode==="pinned" || mode==="refused";
+    assert.deepEqual(jumps,sent?[.01]:[],mode);
+    const hops=events.filter(e=>e.type==="escape-hop");
+    assert.equal(hops.length,Number(sent || ["body","ceiling","facing"].includes(mode)),mode);
+    for (const hop of hops) {
+      assert.ok(hop.noTurn,mode);
+      assert.equal(hop.clear,sent,mode);
+      if (sent) assert.equal(hop.sent,mode==="pinned");
+    }
+    if (mode!=="new turn") assert.equal(c.bot.router.route,route,mode);
+    assert.equal(hits.made,hits.freed,mode);
+    step(16300);
+    assert.ok(events.some(e=>e.type==="retreat-end"),mode);
+  }
+});
+
+test("only the obstruction on the chosen scout can justify a clear alternative",()=>{
+  const here={x:60,y:60,objCellId:0x32120013}, step={...here,x:114};
+  const east={...step,wcid:3,guid:2,kind:"creature"}, north={...here,y:114};
+  const south={...here,y:6}, west={...here,x:6};
+  const [x,y]=worldXY(here.objCellId,here.x,here.y);
+  const key=Math.floor(x/24)+","+Math.floor((y+48)/24);
+  const m={danger:{[key]:3500}};
+  const a=interruptedApproaches();
+  assert.equal(a.mark(1000,here,step,[east]),1);
+  a.observe(2000,here,[],[]);
+  const rank=[step,north,south,west], clear=q=>q!==south;
+  assert.equal(a.alternative(2000,here,step,rank,m,clear),west);
+  assert.equal(a.alternative(2000,here,step,rank.slice(0,3),m,clear),undefined);
+  assert.equal(a.alternative(2000,here,west,rank,m,clear),undefined);
+  assert.equal(a.alternative(3600,here,step,rank,m,clear),north);
+  assert.equal(a.alternative(62000,here,step,rank,m,clear),undefined);
+});
+
+test("an open shop can inspect the same item in the separate vendor view after its own request",()=>{
+  for (const mode of ["kit","drink","numeric","refused","waiting","preloaded","rejected","invalid","different",
+      "name","kind","stale","changed","repriced","missing","special","quest","unlimited","empty","wrong type",
+      "too dear","threat","withdrawn","no profile","public only","same class","renamed","other shop"]) {
+    const worn={guid:15,wcid:377,itemType:1,equipMask:1,stackSize:1};
+    const cash={guid:20,wcid:166,itemType:64,stackSize:100};
+    const item={itemGuid:86,wcid:900,name:"Supply",itemType:mode==="drink"?32:128,stackSize:1,value:6};
+    const vendor={vendorGuid:34,alternateCurrencyWcid:166,sellMultiplier:mode==="too dear"?10:2,items:[item]};
+    const f=scene({34:{wcid:231,distance:1,flags:516,itemType:16}},[worn,cash]);
+    const {h,memory:m,step,ids,events,calls,combat,c}=f;
+    let replied=false;
+    if (mode==="refused") h.RequestId=()=>false;
+    h.TryGetVendorState=()=>vendor;
+    h.TryGetVendorProfile=()=>null;
+    h.TryGetObjectAppraisal=guid=>{
+      if (guid===15) return {guid,identifySuccess:true,properties:{}};
+      if (replied && guid===86 && mode==="rejected") return {guid,identifySuccess:false};
+    };
+    h.s={...h.s,liveInspection:(guid,properties)=>{
+      if (guid!==86 || !properties) return;
+      const inspection={name:"Supply",kind:"item",guid};
+      const props={ints:{Value:6,Structure:10},bools:{},floats:{},strings:{}};
+      const a={inspection,name:"Supply",wcid:900,properties:props,spellBook:[]};
+      if (mode==="no profile" && !replied) return;
+      if (replied || mode==="preloaded") {
+        if (mode==="invalid") return "{";
+        if (mode==="missing") return;
+        if (mode==="different") a.wcid++;
+        if (mode==="name") a.name="Other";
+        if (mode==="kind") inspection.kind="creature";
+        if (mode==="stale") inspection.guid++;
+        if (mode==="public only") return JSON.stringify(a);
+        if (mode!=="waiting") props.bools.UnlimitedUse=mode==="unlimited";
+        if (mode==="drink") Object.assign(props.ints,{BoostValue:14,BoosterEnum:4});
+        else props.floats.HealkitMod=1;
+        if (mode==="numeric") {
+          props.ints={19:6,92:12}; props.bools={63:false}; props.floats={100:1};
+        }
+        if (mode==="special") a.spellBook=[12];
+        if (mode==="quest") props.strings.Quest="Request";
+        if (mode==="empty") props.ints.Structure=0;
+        if (mode==="wrong type") props.ints.ItemType=2;
+      }
+      return JSON.stringify(a);
+    }};
+    h.BuyFromVendor=(g,orders)=>!!calls.push(["buy",orders]);
+    step(100000);
+    assert.equal(m.pending?.kind,"shop",mode);
+    m.pending.opened=true;
+    step(100500);
+    assert.equal(calls.length,1,mode);
+    replied=true;
+    if (mode==="changed") item.wcid++;
+    if (mode==="repriced") item.value++;
+    if (mode==="renamed") item.name="Other";
+    if (mode==="withdrawn") vendor.items=[];
+    if (mode==="other shop") vendor.vendorGuid++;
+    if (mode==="same class") item.itemGuid++;
+    if (mode==="threat") combat.attacker=5;
+    step(101500);
+    const bought=["kit","numeric","drink"].includes(mode);
+    assert.equal(m.pending?.kind==="buy",bought,mode);
+    assert.equal(m.metrics.purchases,0,mode);
+    if (bought) {
+      assert.equal(m.pending.supply,mode==="drink"?"staminaDoses":"kits",mode);
+      assert.deepEqual(calls[1],["buy",[{itemGuid:86,amount:1}]],mode);
+      assert.equal(m.vendors[m.pending.key].offers.length,1);
+    }
+    c.detach();
+  }
+});
+
+test("emergency resupply can spend the ordinary reserve once on the cheapest usable first kit",()=>{
+  for (const mode of ["essential","cheaper","routine","charges","full cost","protected","alt","refused",
+      "lost","already held","drink","no experience","reserved","expired","ordinary","threat","no room"]) {
+    const worn={guid:15,wcid:377,itemType:1,equipMask:1,stackSize:1};
+    const cash={guid:20,wcid:166,itemType:64,stackSize:100,value:100};
+    const kit={itemGuid:86,wcid:900,itemType:128,stackSize:1,value:mode==="full cost"?100:80};
+    const vendor={vendorGuid:34,alternateCurrencyWcid:mode==="alt"?166:0,sellMultiplier:1,items:[kit]};
+    const f=scene({34:{wcid:231,distance:1,flags:516,itemType:16}},[worn,cash]);
+    const {h,c,memory:m,step,calls,combat,inventory}=f;
+    if (mode!=="no experience") m.kitTypes=[900];
+    if (["already held","drink"].includes(mode))
+      inventory.push({guid:19,wcid:910,itemType:mode==="drink"?32:128,stackSize:1});
+    h.TryGetVendorState=()=>vendor;
+    h.TryGetVendorProfile=()=>null;
+    h.TryGetObjectAppraisal=guid=>{
+      if (guid===15) return {guid,identifySuccess:true,properties:{}};
+      if (guid===19 && mode==="drink") return {guid,identifySuccess:true,properties:{ints:{BoostValue:15,BoosterEnum:2}}};
+      if (![19,86,87,94].includes(guid)) return;
+      const charges=guid===19?2:mode==="charges"?5:guid===87?6:20;
+      return {guid,identifySuccess:true,properties:{ints:{Structure:charges},
+        floats:{HealkitMod:1},bools:{Retained:mode==="protected"}}};
+    };
+    h.BuyFromVendor=(g,orders)=>{calls.push(["buy",orders]);return mode!=="refused";};
+    step(101000);
+    assert.equal(m.pending?.kind,"shop",mode);
+    if (mode==="routine") delete m.pending.resupply;
+    m.pending.opened=true;
+    step(101500);
+    step(105000);
+    assert.equal(calls.length,1,mode);
+    if (mode==="reserved") c.interactions.lootTask=()=>true;
+    if (mode==="threat") combat.attacker=4;
+    if (mode==="no room") h.TryGetPackRoom=()=>({freeItemSlots:4});
+    if (mode==="cheaper" || mode==="ordinary") vendor.items.push({...kit,itemGuid:87,wcid:901,value:mode==="ordinary"?12:42});
+    step(mode==="expired"?114000:106100);
+    const buy=["essential","cheaper","ordinary","refused","lost"].includes(mode);
+    assert.equal(calls.some(a=>a[0]==="buy"),buy,mode);
+    assert.equal(m.metrics.purchases,0,mode);
+    if (buy && mode!=="refused") {
+      const p=m.pending;
+      assert.equal(p.kind,"buy",mode);
+      assert.equal(!!p.essential,mode!=="ordinary",mode);
+      assert.equal(p.item,["ordinary","cheaper"].includes(mode)?87:86,mode);
+      if (mode!=="lost") {
+        cash.stackSize-=p.cost; cash.value-=p.cost;
+        inventory.push({guid:94,wcid:p.wcid,itemType:128,stackSize:1});
+      }
+      step(107100);step(108700);step(115100);
+      assert.equal(m.metrics.purchases,mode==="lost"?0:1,mode);
+      const orders=calls.filter(a=>a[0]==="buy");
+      assert.equal(orders.length,mode==="ordinary"?2:1,mode);
+      if (mode==="ordinary") assert.equal(orders[1][1][0].itemGuid,87);
+    }
+    c.detach();
+  }
 });

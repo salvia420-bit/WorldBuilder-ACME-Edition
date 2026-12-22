@@ -86,24 +86,74 @@ export function packInspector(h) {
 }
 
 function inspectSnapshot(h,item,a) {
+  if (!a?.identifySuccess || a.guid !== item.guid) return;
+  return itemProperties(h,item,a);
+}
+
+// Stock is held separately from entities. Its identify reply is folded
+// into the open vendor's inspection, not the entity appraisal cache.
+// The public listing has no UnlimitedUse bit. Only a successful merge
+// supplies a boolean (including the ordinary false default).
+function stockView(h,item) {
+  if (!item.name || item.packSlot || !h.s?.liveInspection) return;
+  try {
+    const raw=h.s.liveInspection(item.itemGuid,true);
+    if (typeof raw!=="string" || !raw || raw.length>32768) return;
+    const a=JSON.parse(raw), v=a?.inspection, props=a?.properties;
+    if (a?.reason || a?.wcid!==item.wcid || a.name!==item.name ||
+        v?.kind!=="item" || v.guid!==item.itemGuid || v.name!==item.name ||
+        !Array.isArray(a.spellBook) || !props?.ints || !props.bools) return;
+    const i=props.ints;
+    if ((i.ItemType ?? i[1] ?? item.itemType)!==item.itemType ||
+        (i.Value ?? i[19])!==item.value || (i.StackSize ?? i[12] ?? 1)!==1) return;
+    return a;
+  } catch { return; }
+}
+const merged=a=>a?.properties.bools.UnlimitedUse ?? a?.properties.bools[63];
+// Never combine a stock reply with properties for an unrelated entity
+// or a different listing, even if they share a template or a label.
+export function stockInspector(h) {
+  const asked=new Map();
+  function ask(item,request) {
+    const id=item.itemGuid;
+    const before=asked.size<24 && stockView(h,item);
+    if (!request(id)) return false;
+    if (before && merged(before)==null)
+      asked.set(id,{wcid:item.wcid,name:item.name,value:item.value,type:item.itemType,next:0});
+    return true;
+  }
+  function read(item,now) {
+    const guid=item.itemGuid, row={...item,guid}, reply=h.TryGetObjectAppraisal(guid);
+    if (reply!=null) return inspectSnapshot(h,row,reply);
+    const q=asked.get(guid);
+    if (!q || now<q.next || item.wcid!==q.wcid || item.value!==q.value || item.name!==q.name ||
+        item.itemType!==q.type || item.stackSize!==1 || item.packSlot) return;
+    const a=stockView(h,item);
+    if (!a || merged(a)!==false) {q.next=now+500;return;}
+    const result=itemProperties(undefined,row,a);
+    return {...result,stockReply:true};
+  }
+  return {ask,read};
+}
+
+function itemProperties(h,item,a) {
   const guid=item.guid;
-  if (!a?.identifySuccess || a.guid !== guid) return;
   const props = a.properties || {};
-  const prop = (id,name=wearFields.get(id)) => props.ints?.[name] ?? props.ints?.[id] ?? h.TryGetObjectIntProperty(guid,id);
-  const flags = h.TryGetObjectDescFlags(guid);
+  const prop = (id,name=wearFields.get(id)) => props.ints?.[name] ?? props.ints?.[id] ?? h?.TryGetObjectIntProperty(guid,id);
+  const flags = h?.TryGetObjectDescFlags(guid);
   const protectedItem = !!(item.attuned || item.bonded || prop(114,"Attuned") || prop(33,"Bonded") ||
-    flags & 0x11000000 || props.bools?.Retained || props.bools?.[91] || h.TryGetObjectBoolProperty?.(guid,91) ||
+    flags & 0x11000000 || props.bools?.Retained || props.bools?.[91] || h?.TryGetObjectBoolProperty?.(guid,91) ||
     ["Quest","QuestRestriction","Inscription",33,37,7].some(k=>props.strings?.[k] ||
-      typeof k==="number" && h.TryGetObjectStringProperty?.(guid,k)) ||
+      typeof k==="number" && h?.TryGetObjectStringProperty?.(guid,k)) ||
     a.spellBook?.length || prop(188) || prop(257) || prop(259));
   const booster = prop(89,"BoosterEnum"), boost = prop(90,"BoostValue");
   // Charges change in the inventory before an old appraisal is replaced.
-  const live=h.TryGetObjectIntProperty(guid,92), snapshot=prop(92,"Structure");
+  const live=h?.TryGetObjectIntProperty(guid,92), snapshot=prop(92,"Structure");
   const charges=Number.isInteger(live) && live>=0 ? Math.min(live,snapshot ?? live) : snapshot;
-  const kit = props.floats?.HealkitMod ?? props.floats?.[100] ?? h.TryGetObjectDoubleProperty?.(guid,100);
+  const kit = props.floats?.HealkitMod ?? props.floats?.[100] ?? h?.TryGetObjectDoubleProperty?.(guid,100);
   const weapon = a.weaponProfile;
   const lesson=item.itemType===0x2000 && (props.dids?.Spell ?? props.dids?.[28] ??
-    h.TryGetObjectDataIdProperty?.(guid,28));
+    h?.TryGetObjectDataIdProperty?.(guid,28));
   const conversion=props.floats?.ManaConversionMod ?? props.floats?.[144];
   // A miscellaneous object must explicitly be unusable before a
   // plain duplicate can be considered for sale. Missing flags do not
@@ -277,7 +327,7 @@ export function spareItems(items,known,loot) {
 
 // Limit exposure to a single unit, keep a reserve and stop trading on a
 // discrepant receipt. The next session must open the vendor again.
-export function trade(vendor, profile, items, known, loot, money, offers, free, reserve=0, main) {
+export function trade(vendor, profile, items, known, loot, money, offers, free, reserve=0, main,firstKit=false) {
   if (!Number.isSafeInteger(money) || money<0 || !vendor || vendor.alternateCurrencyWcid == null) return;
   const currency = vendor.alternateCurrencyWcid;
   const stock=supplyStock(known);
@@ -294,16 +344,23 @@ export function trade(vendor, profile, items, known, loot, money, offers, free, 
     // item's own role and quantity before buying this type again.
     if (!Number.isSafeInteger(count) || count<0 ||
         same.some(x=>known.get(x.guid)?.wcid!==x.wcid)) continue;
-    if (Number.isSafeInteger(cost) && cost>0 && cost<=money/5 && money-cost>=reserve &&
-        (main==null || main>1)) {
-      const priority=row.role==="kit" ? (stock.kitUses<6?5:3) :
+    // An empty pack makes one usable treatment tool worth more than
+    // the usual reserve. Prefer any qualifying kit within budget, then
+    // the least expensive emergency option. Never borrow or barter.
+    const within=cost<=money/5 && money-cost>=reserve;
+    const essential=!within && firstKit && currency===0 && cost<money && !count &&
+      !stock.kitUses && !stock.healthDoses && row.role==="kit" && row.targetedKit && !row.special &&
+      Number.isSafeInteger(row.charges) && row.charges>=6 && !i.packSlot;
+    if (Number.isSafeInteger(cost) && cost>0 && (within || essential) && (main==null || main>1)) {
+      const priority=row.role==="kit" ? (stock.kitUses<6?6:3) :
         row.role==="stamina" && !row.targetedKit ? (stock.staminaDoses?2:4) : 1;
-      const value=priority+1/(1+cost/(row.targetedKit?row.charges:1));
+      const value=essential ? 5+1/(1+cost) : priority+1/(1+cost/(row.targetedKit?row.charges:1));
       if (value<=best) continue;
       best=value;
       const supply=row.role==="kit"?"kits":row.role==="health"?"healthDoses":
         row.targetedKit?"staminaUses":"staminaDoses";
-      purchase={kind:"buy",item:i.itemGuid,wcid:i.wcid,currency,money,cost,count,supply,before:stock[supply]};
+      purchase={kind:"buy",item:i.itemGuid,wcid:i.wcid,currency,money,cost,count,supply,before:stock[supply],
+        ...(essential && {essential:true})};
     }
   }
   if (purchase && (best>=5 || roomForDrops(free))) return purchase;
