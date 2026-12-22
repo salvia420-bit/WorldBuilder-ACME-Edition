@@ -11328,3 +11328,155 @@ test("stable light injuries allow only short clear scouting choices toward fresh
     c.detach();
   }
 });
+
+function paidRecovery(mode="normal") {
+  const f=interior(), {c,pose,tick,now,memory:m,rows,combat,h}=f;
+  const vital=(kind,before,after)=>c.encounters.event({kind,f32:before,u32:after,u32b:100});
+  const n=mode==="few"?7:8;
+  for (let i=0;i<n;i++) {
+    tick(now+10000+i*5000);
+    const cost=mode==="expensive"?9:mode==="peak" && i===3?25:mode==="moderate"?7:4;
+    if (mode!=="missing" && (mode!=="sparse" || i!==2)) vital(K.VITAL_STAMINA,100,100-cost);
+    c.award({pose:{...pose},wcid:913,creatureLevel:14,gain:1800});
+  }
+  if (mode==="hurt") c.stats.vitals[1].current=94;
+  if (mode==="paid for health") {
+    vital(K.VITAL_HEALTH,100,89);
+    vital(K.VITAL_HEALTH,89,100);
+  }
+  if (mode==="reset") m.encounters.pools[3].spent=0;
+  c.stats.vitals[3].current=32;
+  tick(now+50000);
+  if (mode==="capacity") c.stats.vitals[3].max=102;
+  if (mode==="near") rows[7]={flags:20,level:16,wcid:741,distance:16};
+  if (mode==="strong") rows[8]={flags:20,level:65,wcid:999,distance:30};
+  if (mode==="attack") combat.attacker=16;
+  if (mode==="recent") m.recentDeaths=[now-120000];
+  if (mode==="loss") m.lossAt=now-90000;
+  if (mode==="penalty") h.TryGetVitae=()=>.96;
+  if (mode==="short") c.pack=()=>({kitUses:5,free:11});
+  if (mode==="risk") c.voyages.caution();
+  if (mode==="other") pose.objCellId+=65536;
+  if (mode==="debit") vital(K.VITAL_STAMINA,95,65);
+  c.stats.vitals[1].current=100;
+  c.stats.vitals[3].current=mode==="low"?59:mode==="moderate"?69:64;
+  return f;
+}
+
+test("resuming a paid indoor hunt uses measured stamina costs and keeps a reserve",()=>{
+  for (const mode of ["normal","moderate","low","expensive","peak","sparse","few","missing","reset","capacity",
+      "hurt","paid for health","near","strong","attack","recent","loss","penalty","short","risk","other","debit",
+      "early","stale"]) {
+    const {c,tick,now,events}=paidRecovery(mode);
+    tick(now+(mode==="early"?65000:mode==="stale"?140000:80000));
+    const ready=()=>events.filter(e=>e.type==="interior-ready");
+    assert.equal(ready().length,mode==="normal"?1:0,mode);
+    if (mode==="normal") {
+      assert.equal(ready()[0].required,60);
+      assert.equal(ready()[0].peak,4);
+      assert.equal(ready()[0].spent,28);
+      c.stats.vitals[3].current=31;
+      tick(now+81000);
+      c.stats.vitals[3].current=70;
+      tick(now+82000);
+      assert.equal(ready().length,1,"no repeat on the same wins");
+    }
+    if (mode==="moderate") {
+      c.stats.vitals[3].current=70;
+      tick(now+81000);
+      assert.equal(ready()[0]?.required,70,"reserve grows with observed costs");
+    }
+    c.detach();
+  }
+});
+
+test("a paid visit limits further distant supply walks without ruling out actual needs",async t=>{
+  const old=globalThis.__hbSceneWasm;
+  t.after(()=>{if(old===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
+  for (const mode of ["spent","short walk","contact","depleted","nearby","task","requested","few","new visit"]) {
+    const {c,step,now,rows,memory:m,pose,first}=mode==="few"?interior():paidRooms();
+    if (mode==="few") {
+      c.voyages.browsing(60000);
+      assert.equal(c.voyages.browsed(),false);
+      c.detach();
+      continue;
+    }
+    const a=first.objCellId,b=pose.objCellId;
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+      {cellId:a,cellOriginX:first.x,cellOriginY:first.y,cellOriginZ:first.z,takePortalCellIds:()=>[b]},
+      {cellId:b,cellOriginX:pose.x,cellOriginY:pose.y,cellOriginZ:pose.z,takePortalCellIds:()=>[a]}]};
+    for (const i of [0,1]) {
+      c.now=now+120000+20000*i;
+      c.goal={...pose,kind:"open",action:"open",reason:"supplies",guid:90+i,wcid:800+i,key:"prior:"+i,
+        interaction:true,objective:mode==="task",start:c.now-(mode==="short walk"?2000:16000),xp:m.lastXp};
+      c.finish(mode==="contact"?"contact":"blocked");
+    }
+    if (mode==="new visit") {
+      assert.ok(c.voyages.browsed());
+      c.arrived(0x32120003);
+      assert.equal(c.voyages.browsed(),false);
+      c.detach();
+      continue;
+    }
+    if (mode==="depleted") c.pack=()=>({kitUses:4,free:20});
+    if (mode==="requested") c.interactions.lootTask=()=>true;
+    rows[22]={name:"Unfamiliar Chest",wcid:833,flags:21,itemType:512,distance:mode==="nearby"?3:16};
+    step(now+145500);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(now+146500);
+    const scout=mode==="spent" || mode==="contact";
+    assert.equal(c.goal?.kind,scout?"scout":"open",mode);
+    if (scout) assert.equal(c.goal?.paidRoom,true,mode);
+    c.detach();
+  }
+});
+
+test("a second obstruction during the same pursuit can earn just one further low jump",()=>{
+  for (const mode of ["moved","stationary","short","far","fall","mismatch","calm","changed","exhausted",
+      "refused","unresolved","expired","relocated","unloaded","closed","foreign cooldown","busy","third"]) {
+    const rows={1:{name:"1",flags:20,wcid:43,level:46,distance:2}};
+    const {c,h,combat,step,events,memory:m}=scene(rows), pose=h.snap.pose;
+    const {s}=flightFixture(), jumps=[];
+    s.terrainHeightAt=()=>pose.z;
+    s.canJumpNow=()=>true;
+    combat.attacker=1;
+    c.stats.vitals[1].current=48;
+    Object.assign(h,{s,TryGetBurden:()=>90,Jump:power=>{jumps.push(power);return mode!=="refused";},
+      TryGetPlayerPoseLive:()=>{
+        const leg=c.bot.router.route[0];
+        return {...pose,isOnGround:true,landblockId:pose.objCellId,heading:Math.atan2(pose.x-leg.x,leg.y-pose.y)};
+      }});
+    const stuck=start=>{for (const dt of [0,1500,3000,4500]) step(start+dt);};
+    stuck(1000);
+    assert.deepEqual(jumps,[.01],mode);
+    pose.y+=mode==="stationary"?0:mode==="short"?2:mode==="far"?18:6;
+    if (mode==="fall") pose.z-=4;
+    if (mode==="unresolved") pose.cellResolved=false;
+    step(16250);
+    assert.equal(events.filter(e=>e.type==="retreat-end").length,1,mode);
+    if (mode==="calm") {combat.attacker=0;step(16500);combat.attacker=1;}
+    if (mode==="changed") rows[1].wcid++;
+    if (mode==="mismatch") {rows[3]={...rows[1],name:"3"};delete rows[1];combat.attacker=3;}
+    if (mode==="relocated") pose.y+=3;
+    if (mode==="exhausted") c.stats.vitals[3].current=39;
+    if (mode==="foreign cooldown") m.cooldown.flightHop=180000;
+    if (mode==="unloaded") delete s.terrainHeightAt;
+    if (mode==="closed") s.sweepSphereAgainstEntities=()=>({t:.45});
+    if (mode==="busy") h.GetBusyState=()=>true;
+    const start=mode==="expired"?48000:17000;
+    stuck(start);
+    const sent=mode==="moved" || mode==="third";
+    assert.deepEqual(jumps,sent?[.01,.01]:[.01],mode);
+    if (sent) {
+      assert.equal(m.cooldown.flightHop,start+124500);
+      assert.equal(events.filter(e=>e.type==="escape-hop" && e.retry && e.sent).length,1);
+    }
+    if (mode==="third") {
+      pose.y+=6;
+      step(start+15250);
+      stuck(start+16000);
+      assert.equal(jumps.length,2);
+    }
+    c.detach();
+  }
+});

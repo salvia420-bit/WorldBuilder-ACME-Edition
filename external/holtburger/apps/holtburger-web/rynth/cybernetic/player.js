@@ -86,7 +86,7 @@ export function drivePlayer(c) {
   const refuges=new Map();
   const track=[];
   const dry=drySearch(c,track,model.siteLevel);
-  let quietSince, stableSince, lastHealth;
+  let quietSince, stableSince, lastHealth, hopLanding;
   const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
   // A clear destination can still take the player straight through a
   // threat. Only penalize movement that closes on it, never moving away.
@@ -202,6 +202,7 @@ export function drivePlayer(c) {
     const g=c.goal;
     if (!g) return;
     const duration=c.now-g.start;
+    if (supplyChest(g,true)) visits.browsing(duration);
     // Reassess an interrupted interaction from sight, with a short delay.
     const interrupted=outcome==="interrupted" && g.kind==="portal" ||
       outcome==="contact" && !m.pending && (g.interaction || g.contact || g.returnPortal || g.kind==="portal");
@@ -298,6 +299,7 @@ export function drivePlayer(c) {
     c.goal=shop=escape=pinned=restPressure=safe=fight=careRetry=missedExit=recovery=undefined;
     refuges.clear();
     m.deathSite=coord(h.snap.pose);
+    hopLanding=undefined;
     m.recentDeaths=[...(m.recentDeaths||[]).filter(t=>t>c.now-300000),c.now];
     if (m.recentDeaths.length>=3) kernel.holdForOperator();
   };
@@ -305,7 +307,7 @@ export function drivePlayer(c) {
     closeShop("travel");
     dry.end("travel");
     crossingsSeen.entered();
-    quietSince=stableSince=undefined;
+    quietSince=stableSince=hopLanding=undefined;
     delayedSearch=undefined;
     const returning=m.pending?.travel==="recall" && cell && m.pending.destination===cell;
     if (!returning) {
@@ -706,8 +708,8 @@ export function drivePlayer(c) {
   }
   const leavingPortal=g=>g?.kind==="portal" && g.guid && !g.issued && !g.contactReported &&
     isEnvCellId(g.objCellId) && (g.departure || g.returnPortal===g.key && outdoorExit(g,g.key) && visits.leave());
-  const supplyChest=g=>g?.kind==="open" && g.action==="open" && g.reason==="supplies" &&
-    g.interaction && !g.issued && g.guid && !g.objective && !g.plan && isEnvCellId(g.objCellId);
+  const supplyChest=(g,finished=false)=>g?.kind==="open" && g.action==="open" && g.reason==="supplies" &&
+    g.interaction && (finished || !g.issued) && g.guid && !g.objective && !g.plan && isEnvCellId(g.objCellId);
   function checkExitRoom(pose) {
     const miss=missedExit;
     if (!miss) return;
@@ -1403,6 +1405,10 @@ export function drivePlayer(c) {
     // movement. Require an actual stall plus a fresh loss of health or
     // sustained pressure beyond the attacker's brief grace period.
     const attacked=combat.underAttack();
+    if (hopLanding && (!attacked || isEnvCellId(pose.objCellId) || distance(hopLanding,pose)>1.5 ||
+        c.now<hopLanding.at || c.now-hopLanding.at>30000 ||
+        !live.some(p=>p.kind==="creature" && p.guid===hopLanding.foe && p.wcid===hopLanding.wcid &&
+          p.distance<=12))) hopLanding=undefined;
     if (!attacked || combat.locked || m.pending || loot?.pendingItem || loot?.reservePickup ||
         !loot?.enabled || !["APPROACH","OPEN","LOOT"].includes(loot.state)) lootHold=undefined;
     else if (!lootHold || distance(pose,lootHold)>1.5 || c.now-lootHold.last>2500)
@@ -1440,10 +1446,18 @@ export function drivePlayer(c) {
       if (blockedWalk || followed)
         pinned={...coord(pose),at:c.now,until:c.now+30000,followed};
       const hop=escape.hop;
+      // A sent jump is not evidence of movement. A later obstruction
+      // under continuous pursuit gets one fresh clearance check only
+      // after the player actually reached a different patch of ground.
+      const moved=hop && distance(hop,pose);
+      if (hop && !hop.retry && attacked && pursued && threat?.wcid && threat.guid===escape.foe &&
+          pose.cellResolved!==false && c.now>=hop.at && c.now-hop.at<=15000 &&
+          Math.abs(hop.z-pose.z)<=2.5 && moved>=4 && moved<=12)
+        hopLanding={...coord(pose),at:c.now,sent:hop.at,foe:threat.guid,wcid:threat.wcid};
       escape=undefined; rest=true;
       c.finish(blockedWalk?"blocked":"withdrawn");
       emit("retreat-end",{...(blockedWalk?{blocked:true}:followed?{followed:true}:{}),
-        ...(hop && {afterHop:Math.round(distance(hop,pose)*10)/10})});
+        ...(hop && {afterHop:Math.round(moved*10)/10})});
     }
     if (!threat && !combat.underAttack() && !escape && !c.goal?.challenge && !fight?.challenge &&
         hp()>.85 && (!safe || distance(safe,pose)>14))
@@ -1455,6 +1469,12 @@ export function drivePlayer(c) {
       if (refuges.size>32) refuges.delete(refuges.keys().next().value);
     }
     if (rest && hp()>=.9 && stam()>=.75) { rest=false; pinned=undefined; }
+    if (rest && !pinned && !escape && !shop && !m.pending && !combat.locked && !combat.underAttack() &&
+        !c.lastPenalty && m.lossAt==null && isEnvCellId(pose.objCellId) && hp()>=.95 && stam()>=.6 &&
+        !m.recentDeaths?.some(t=>c.now-t<600000) && c.pack().kitUses>=6 && clearSpot(pose) &&
+        !live.some(p=>p.kind==="creature" && (p.distance<24 ||
+          p.distance<36 && (!levelOf(p) || hazardous(p)))) &&
+        visits.resumeHunt()) rest=false;
     if (!escape && !combat.locked && (hp()<.7 || stam()<.35)) rest=true;
     // A free observation can confirm a promising area between decisions.
     // Finish only the search preference, never cancel a movement or fight.
@@ -1625,8 +1645,9 @@ export function drivePlayer(c) {
     const passedSites=[];
     const add=(g,priority)=>{
       const d=distance(pose,g);
-      if ((coolingExit || roomSearch) && supplyChest(g) && m.places[g.key]?.streak>0 &&
-          c.pack().kitUses>=12 && !social.lootTask()) return;
+      if (supplyChest(g) && c.pack().kitUses>=12 && !social.lootTask() &&
+          ((coolingExit || roomSearch) && m.places[g.key]?.streak>0 ||
+            d>4 && visits.browsed() && !social.seeking())) return;
       if (!field && g.accessLead) g={...g,accessLead:false};
       if (returning && g.untried) return;
       if (field && !g.returnPortal && !g.recheck && !g.untried && !g.repeatVisit && (!committed(g) ||
@@ -1781,7 +1802,7 @@ export function drivePlayer(c) {
       if (roomSearch && reachable && !stranded && !returns.length && !loading && !busyLoot() &&
           !options.some(g=>g.guid || g.objective || g.interaction || g.contact || g.plan) &&
           !social.interested(committed) && !c.lastPenalty && m.lossAt==null &&
-          hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6 && clearSpot(pose)) {
+          hp()>=.95 && stam()>=(visits.rested() ? .7 : .8) && c.pack().kitUses>=6 && clearSpot(pose)) {
         const room=visits.paidRoom(pose,p=>(open || reachable).has(p.objCellId) && clearSpot(p) &&
           !blocked("scout:"+tile(p)));
         if (room) add({...point(room,"scout"),paidRoom:true},64);
@@ -2106,7 +2127,11 @@ export function drivePlayer(c) {
   function walkHop(pose,leg,g) {
     const quiet=!escape, owner=escape || g, key=quiet?"walkHop":"flightHop";
     if (quiet && !g.stationary) return;
-    if (owner.triedHop || !leg?.lb || blocked(key) || combat.locked || m.pending ||
+    const retry=!!(!quiet && !escape.moved && hopLanding?.wcid && hopLanding.foe===escape.foe &&
+      hopLanding.sent+120000===m.cooldown[key] && c.now-hopLanding.sent>=8000 &&
+      c.now-hopLanding.at<=30000 && distance(hopLanding,pose)<=1.5 &&
+      live.some(p=>p.kind==="creature" && p.guid===hopLanding.foe && p.wcid===hopLanding.wcid && p.distance<=10));
+    if (owner.triedHop || !leg?.lb || blocked(key) && !retry || combat.locked || m.pending ||
         h.snap.castBusy || h.GetBusyState() || !(stam()>=.4 && c.stats.vitals[3]?.current>=30) ||
         !h.Jump || h.s?.canJumpNow?.()!==true) return;
     if (quiet) {
@@ -2121,15 +2146,16 @@ export function drivePlayer(c) {
         !(Math.hypot(p.x-pose.x,p.y-pose.y,p.z-pose.z)<.25) ||
         !(Number.isFinite(load) && load>=0 && load<150)) return;
     owner.triedHop=true;
+    if (retry) hopLanding=undefined;
     const event=quiet?"walk-hop":"escape-hop";
     if (!clearHop(h.s,{...p,objCellId:pose.objCellId},leg,live,quiet)) {
-      emit(event,{clear:false});
+      emit(event,{clear:false,...(retry && {retry:true})});
       return;
     }
     m.cooldown[key]=c.now+120000;
     const sent=h.Jump(.01)===true;
-    if (sent) owner.hop=coord(pose);
-    emit(event,{clear:true,sent});
+    if (sent) owner.hop={...coord(pose),at:c.now,retry};
+    emit(event,{clear:true,sent,...(retry && {retry:true})});
   }
   function walk(pose) {
     if (c.goal && expired(c.goal,pose)) c.finish("timeout");

@@ -77,6 +77,7 @@ export function portalVisits(c) {
       trip.paid++;
       trip.xp+=e.gain;
       trip.last=c.now;
+      measureCost();
       // Only places where this character earned a measured reward on
       // this visit can suggest another look. Keep no names or targets.
       const {objCellId,x,y,z}=e.pose;
@@ -88,6 +89,48 @@ export function portalVisits(c) {
       cells.set(objCellId,{point:{objCellId,x,y,z},paid:row.paid+1,xp:row.xp+e.gain,at:c.now});
     }
   }
+  // Price the gaps between the player's own paid wins, including the
+  // stamina spent on misses and movement. Healing cannot hide a cost.
+  function measureCost() {
+    const pool=m.encounters?.pools?.[3], max=c.stats?.vitals?.[3]?.max;
+    const health=m.encounters?.pools?.[1]?.spent ?? 0;
+    if (!Number.isSafeInteger(pool?.spent) || !Number.isSafeInteger(pool.drops) ||
+        !Number.isFinite(health) || !(max>0)) {trip.cost=undefined;return;}
+    const a=trip.cost;
+    if (!a || max!==a.max || pool.spent<a.last || health<a.health || pool.drops<a.drops ||
+        c.now-a.at>300000) {
+      trip.cost={at:c.now,max,health,start:pool.spent,last:pool.spent,drops:pool.drops,peak:0,n:0};
+      return;
+    }
+    a.peak=Math.max(a.peak,pool.spent-a.last);
+    a.last=pool.spent;
+    a.n++;
+  }
+  function rested() {
+    return !!(trip?.seen && !trip.exit && trip.rested===trip.paid && !trip.risk);
+  }
+  function resumeHunt() {
+    const a=trip?.cost, pool=m.encounters?.pools?.[3], health=m.encounters?.pools?.[1]?.spent ?? 0;
+    const stamina=c.stats?.vitals?.[3];
+    if (!a || a.n<7 || !betweenFights() || leave() || trip.low<.95 ||
+        trip.paid-(trip.rested || 0)<6 || c.now-trip.last>=90000 ||
+        !(pool?.spent>=a.last && pool.drops-a.drops>=a.n && a.last>a.start &&
+          health>=a.health && health-a.health<=.08*c.stats.vitals[1].max && stamina?.max===a.max)) return false;
+    // Keep the usual 35% stop floor plus the costliest interval and
+    // four average intervals in reserve. Resume no lower than 60%.
+    const peak=Math.max(a.peak,pool.spent-a.last), mean=(pool.spent-a.start)/a.n;
+    const required=Math.ceil(Math.max(.6*a.max,.35*a.max+peak+4*mean));
+    if (!(stamina.current>=required && stamina.current<.75*a.max)) return false;
+    trip.rested=trip.paid;
+    c.emit("interior-ready",{paid:trip.paid,peak,spent:pool.spent-a.start,intervals:a.n,
+      required,stamina:stamina.current,max:a.max,gap:c.now-trip.last});
+    return true;
+  }
+  function browsing(ms) {
+    if (trip?.seen && !trip.exit && ms>0 && Number.isFinite(ms))
+      trip.browsing=(trip.browsing || 0)+ms;
+  }
+  const browsed=()=>!!(trip?.seen && !trip.exit && trip.paid>=6 && trip.browsing>=30000);
   function finish(reason) {
     if (!trip) return;
     const t=trip;
@@ -95,7 +138,7 @@ export function portalVisits(c) {
     const duration=c.now-t.start, inside=(t.exit?.at ?? c.now)-t.entered;
     const result={reason,at:c.now,level:t.level,paid:t.paid,xp:t.xp,inside,duration,
       recovery:t.exit?c.now-t.exit.at:0,lowHp:Math.floor(t.low*100),risk:t.risk,
-      baseline:t.baseline,rate:pace(t.xp,duration)};
+      baseline:t.baseline,rate:pace(t.xp,duration),...(t.browsing && {browseMs:t.browsing})};
     const record=m.portals[t.key];
     if (record?.at===t.entered && record.cell===t.cell) record.visit=result;
     c.emit("interior-result",result);
@@ -336,6 +379,6 @@ export function portalVisits(c) {
     return true;
   }
   return {paid,arrived,observe,caution,profitable,repeatable,surveyReady,direction,returning,leave,sight,view,backtrack,
-    betweenFights,paidRoom,checkedRoom,
+    betweenFights,paidRoom,checkedRoom,resumeHunt,rested,browsing,browsed,
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }
