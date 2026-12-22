@@ -2349,7 +2349,7 @@ export function drivePlayer(c) {
       // Reaching another familiar spawn should not reverse a safe free
       // walk. Only adjust already eligible short legs, never a return.
       const heading=canTurn && !toward && !returns.length &&
-        (outgrown || passedSites.length || passedChases) ? openHeading(m.discovery.blocks,pose,m.bearing) : undefined;
+        (outgrown || passedSites.length || passedChases) ? openHeading(m.discovery.blocks,pose,m.bearing,h.s) : undefined;
       let passed=0;
       // Count independently verified fruitless walks even when their
       // return was already declined on price. Never score a site twice.
@@ -2440,7 +2440,7 @@ export function drivePlayer(c) {
     if (optional && field && !c.lastPenalty && g?.kind==="revisit" && !combat.locked && !combat.underAttack() && !rest && !m.pending &&
         !nearby.length && hp()>=.92 && stam()>=.75 && c.pack().kitUses>=6 &&
         !interested() && !social.lootTask() && !model.promisingGround())
-      g=onwardChoice(ranked,m,pose,c.now,model.siteLevel);
+      g=onwardChoice(ranked,m,pose,c.now,model.siteLevel,h.s);
     // Prefer leaving known ground at every free decision. The player
     // need not earn a streak on the very opponents it is passing up.
     // While recovering, change only the direction of an existing short
@@ -2466,7 +2466,7 @@ export function drivePlayer(c) {
       const provisioned=!c.lastPenalty && hp()>=.95 && supplied;
       g=frontierChoice(g,ranked,m,pose,c.now,p=>(!short || p.distance<=limit) &&
         !crossings(pose,p,avoid,short?24:18) && !crossesOpening(pose,p,openings),
-        lead,provisioned?model.siteLevel:undefined,hard);
+        lead,provisioned?model.siteLevel:undefined,hard,{session:h.s,track});
       if (recovering && g.frontier) g.frontier.recovering=true;
     }
     // A lost sighting may change only a free walking choice. Use a
@@ -2515,6 +2515,7 @@ export function drivePlayer(c) {
       ...(passedDetours && {passedDetours}),
       ...(passedCostly && {passedCostly}),
       ...(passedSites.length && {passedSites:passedSites.length}),
+      ...(skipped.water && {waterCrossingsAvoided:skipped.water}),
       ...(skipped.walls && {wallCrossingsAvoided:skipped.walls})});
   }
   function expired(g,pose) {

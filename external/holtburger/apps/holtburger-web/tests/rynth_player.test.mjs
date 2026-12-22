@@ -14152,3 +14152,59 @@ test("a quiet stamina drink can enable the next treatment but never counts as th
     c.detach();
   }
 });
+
+test("a free frontier choice can sidestep an actual out-and-back without creating a visit",()=>{
+  for (const mode of ["twice","short","delayed","reward","different path","jump","stale","once","lead",
+      "blocked","crowded","narrow","known trail","unsafe","warning","no alternative","no evidence"]) {
+    const {m,pose,now,north}=openMargins();
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const back={...pose,kind:"scout",x:pose.x+48,score:-40};
+    const map=m.discovery.blocks, before=map.count;
+    const block=(pose.objCellId>>>16)-1;
+    m.discovery.frontier={block,x,y:y-192,best:192,start:now-50000,at:now-40000,misses:[]};
+    m.visits[tile(back)]=now-9000;
+    let track=Array.from({length:13},(_,i)=>({at:now-12000+i*1000,xy:[x+8*Math.min(i,12-i),y]}));
+    if (mode==="short") track=track.slice(-5);
+    if (mode==="delayed") track[8].at-=7000;
+    if (mode==="reward") m.metrics.lastXpMs=now-3500;
+    if (mode==="different path") track[8].xy[1]+=15;
+    if (mode==="jump") track.splice(2,3);
+    if (mode==="stale") track.forEach(p=>p.at-=48000);
+    if (mode==="once") track=track.slice(6);
+    if (mode==="no evidence") track=[];
+    if (mode==="crowded") north.closeGroup=true;
+    if (mode==="narrow") north.narrow=true;
+    if (mode==="known trail") track.unshift({at:now-35000,xy:[x,y+48]});
+    if (mode==="warning") m.danger[tile(north)]=now+1000;
+    const lead=mode==="lead"?{x,y:y-192,key:"visible"}:undefined;
+    const avoid=mode==="unsafe"?[{...north,y:north.y+12}]:[];
+    const selected=frontierChoice(back,mode==="no alternative"?[back]:[back,north],m,pose,now,
+      r=>r!==north || mode!=="blocked",lead,undefined,avoid,{track});
+    assert.equal(selected===north,mode==="twice",mode);
+    assert.equal(!!selected.frontier?.retrace,mode==="twice",mode);
+    assert.equal(map.count,before);
+  }
+});
+
+test("a streamed all-water frontier stays unvisited and loses its bearing only with positive evidence",async()=>{
+  const {rememberSeaBlock}=await import("../app/terrain_water.js");
+  for (const mode of ["all","later","none","partial","other session","absent","wrong block","updated"]) {
+    const {m,pose,now,north,south}=openMargins();
+    const session={}, context={session};
+    const block=(pose.objCellId>>>16)-1;
+    const choose=()=>frontierChoice(south,[south,north],m,pose,now,()=>true,undefined,undefined,[],context);
+    if (mode==="later") assert.equal(choose().frontier.block,block);
+    const codes=Array(81).fill(17);
+    if (mode==="partial") codes[0]=2;
+    if (mode==="none") codes.length=22;
+    if (mode!=="absent") rememberSeaBlock(mode==="other session"?{}:session,
+      (block+(mode==="wrong block"?2:0))<<16,codes);
+    if (mode==="updated") rememberSeaBlock(session,block<<16,Array(81).fill(3));
+    const selected=choose(), wet=mode==="all" || mode==="later";
+    assert.equal(selected===north,wet,mode);
+    assert.equal(selected.frontier?.block===block,!wet,mode);
+    assert.equal(!!selected.frontier?.sea,wet || mode==="wrong block",mode);
+    assert.equal(m.discovery.blocks.count,9);
+    assert.equal(m.discovery.frontier.misses.length,0);
+  }
+});

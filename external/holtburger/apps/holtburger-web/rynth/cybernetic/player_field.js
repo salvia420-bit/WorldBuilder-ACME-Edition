@@ -1,4 +1,5 @@
 import { isEnvCellId, landblockOf, worldXY } from "../nav_frame.js";
+import { openSea, crossesSea } from "../../app/terrain_water.js";
 import { distance, emptyTrail, outdoorTile } from "./trail.js";
 import { roomToExplore } from "./player_encounters.js";
 
@@ -286,14 +287,14 @@ function frontierMargin(m,x,y,now,siteLevel,avoid) {
   if (length>=.25) return {x:48*dx/Math.max(1,length),y:48*dy/Math.max(1,length)};
 }
 
-function frontierPoint(m,x,y,now,siteLevel,avoid) {
+function frontierPoint(m,x,y,now,siteLevel,avoid,session) {
   const db=m.discovery,map=db.blocks,bearing=m.bearing;
   const a=Math.floor(x/192), b=Math.floor(y/192);
   const f=db.frontier ??= {misses:[]};
   f.misses=f.misses.filter(r=>r.at<=now && now-r.at<900000 && !knownBlock(map,r.block));
   const gap=(u,v)=>Math.hypot(u-x,v-y);
   if (validBlock(f.block) && !knownBlock(map,f.block) && Number.isFinite(f.x) && Number.isFinite(f.y) &&
-      f.at<=now && f.at>=f.start && now-f.start<600000 && gap(f.x,f.y)<=f.best+360) {
+      !openSea(session,f.x,f.y) && f.at<=now && f.at>=f.start && now-f.start<600000 && gap(f.x,f.y)<=f.best+360) {
     const d=gap(f.x,f.y);
     if (d<=f.best-12) {f.at=now;f.best=d;}
     if (now-f.at<75000) return f;
@@ -302,6 +303,7 @@ function frontierPoint(m,x,y,now,siteLevel,avoid) {
   }
   delete f.block;
   delete f.margin;
+  delete f.sea;
   const margin=frontierMargin(m,x,y,now,siteLevel,avoid);
   // Square rings, nearest first. Stop once even a point on the nearest
   // face of the next ring cannot improve the best available direction.
@@ -312,6 +314,9 @@ function frontierPoint(m,x,y,now,siteLevel,avoid) {
     const block=i*256+j;
     if (knownBlock(map,block) || missed.has(block)) return;
     const u=i*192+96, v=j*192+96, d=gap(u,v);
+    // A resident, entirely wet block cannot be entered. It remains
+    // unvisited. Do not infer anything from height or an absent mesh.
+    if (openSea(session,u,v)) {f.sea=(f.sea || 0)+1;return;}
     // The old bearing and new evidence together can offset at most
     // 80 metres in either direction, less than one extra block.
     const bias=margin && d>0 ? (margin.x*(u-x)+margin.y*(v-y))/d : 0;
@@ -329,10 +334,28 @@ function frontierPoint(m,x,y,now,siteLevel,avoid) {
   if (f.block!=null) return f;
 }
 
+// Read back the actual path, not the last two destinations. Only an
+// uninterrupted out-and-back in the same narrow corridor qualifies.
+function retraced(track,now,start,x,y,u,v) {
+  const dx=u-x,dy=v-y,len=Math.hypot(dx,dy);
+  if (!(len>=28 && len<=54.01)) return false;
+  let px=x,py=y,time=now,far=false;
+  for (let i=track.length-1;i>=0;i--) {
+    const {at,xy:[a,b]}=track[i];
+    if (!(at>=start && at<=time && time-at<=5000 && now-at<=45000 &&
+        Math.hypot(a-px,b-py)<=20 && Math.abs((a-x)*dy-(b-y)*dx)<=12*len)) break;
+    if (far && Math.hypot(x-a,y-b)<=10) return true;
+    if (Math.hypot(u-a,v-b)<=10) far=true;
+    px=a;py=b;time=at;
+  }
+  return false;
+}
+
 // An actual step into unknown ground outranks another circuit of the
 // same area. Between crossings choose progress, including lateral moves
 // round obstacles. A remembered portal can supply a separate bearing.
-export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,threats=[]) {
+export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,threats=[],context={}) {
+  const {session,track}=context;
   const map=m.discovery?.blocks;
   if (!first || !map?.words || !(map.count>=8 && map.count<side*side) ||
       !pose?.objCellId || isEnvCellId(pose.objCellId) || m.danger[tileOf(pose)]>now ||
@@ -344,17 +367,18 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   const guarded=!lead || lead.continuing;
   const avoid=guarded?outdoorWarnings(m,now):[];
   if (guarded) for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
-  const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid);
+  const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid,session);
   if (!goal) return first;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
   const before=gap(x,y);
   let best=-Infinity,choice,detail,avoided=0;
+  let alternate,sideScore=-Infinity;
   for (const g of options) {
     if (g.kind!=="scout" || g.guid || g.refuge || g.contact || g.objective || g.interaction ||
         g.returnPortal || g.crowded || g.closeGroup || g.hazard || g.avoid || g.plan ||
         !g.objCellId || isEnvCellId(g.objCellId) || m.danger[tileOf(g)]>now || !clear(g)) continue;
     const [u,v]=position(g), block=landblockOf(g.objCellId);
-    if (!validBlock(block) || !(Math.hypot(x-u,y-v)>0)) continue;
+    if (!validBlock(block) || !(Math.hypot(x-u,y-v)>0) || crossesSea(session,x,y,u,v)) continue;
     // Novelty cannot override an approach to a live threat or a place
     // we just fled. Keep the original choice if no suitable step remains.
     if (avoid.length && avoid.some(([a,b])=>closesOn(u-x,v-y,a-x,b-y,48))) {
@@ -366,6 +390,14 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     const fresh=crossing && !lead && !goal.misses.some(r=>r.block===block);
     const recent=m.visits[tileOf(g)]>now-90000;
     const score=(fresh?180:0)+gain-(recent?28:0)+Math.max(-10,Math.min(10,(g.score || 0)*.3));
+    // The usual ten-metre progress allowance can leave the only
+    // acceptable step pointing back at the same patch. Keep a clear
+    // side step for that case, even if it briefly gives up progress.
+    if (!lead && !crossing && track?.length>=5 && !recent && !g.narrow && !g.streetStep && !g.departure &&
+        score>sideScore && Math.hypot(x-u,y-v)<=54.01 &&
+        !track.some(p=>p.at<=now && now-p.at<90000 && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
+      alternate=g; sideScore=score;
+    }
     if (score<=best || !fresh && gain< -10) continue;
     choice=g;
     detail={...(lead?{entrance:lead.key}:{block:goal.block}),gain:Math.round(gain),
@@ -375,6 +407,14 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     best=score;
   }
   if (!choice) return first;
+  if (!lead && goal.sea) detail.sea=goal.sea;
+  if (alternate && alternate!==choice && !detail.crossing && detail.gain<=12 &&
+      retraced(track,now,Math.max(goal.start,m.metrics?.lastXpMs || 0),x,y,...position(choice))) {
+    choice=alternate;
+    detail.gain=Math.round(before-gap(...position(alternate)));
+    detail.changed=choice!==first;
+    detail.retrace=true;
+  }
   if (avoided) detail.avoided=avoided;
   choice.frontier=detail;
   return choice;
@@ -457,14 +497,15 @@ function visitedBlocks(visits,now) {
 const directions=Array.from({length:12},(_,i)=>[Math.cos(i*Math.PI/6),Math.sin(i*Math.PI/6)]);
 // Only nominate a direction when several adjacent headings have more
 // unseen ground. All movement still uses the current local candidates.
-export function openHeading(map,pose,bearing) {
+export function openHeading(map,pose,bearing,session) {
   if (!(map?.count>=8) || isEnvCellId(pose?.objCellId)) return;
   const [x,y]=position(pose);
   const clear=directions.map(([dx,dy])=>{
     let sum=0;
     for (let k=1;k<=8;k++) {
       const a=Math.floor(x/192+k*dx),b=Math.floor(y/192+k*dy);
-      if (a<0 || b<0 || a>=side || b>=side) break;
+      if (a<0 || b<0 || a>=side || b>=side ||
+          session && crossesSea(session,x,y,x+k*192*dx,y+k*192*dy)) break;
       const block=a*256+b;
       if (!(map.words[block>>>5]&(1<<(block&31)))) sum+=9-k;
     }
@@ -509,7 +550,7 @@ export function weakReward(m,now,level,reward) {
 // A well-paid route is worth returning to. When a routine old site
 // wins the short-term ranking, compare it with already eligible steps
 // that also make progress. Never create an action or cross a task.
-export function onwardChoice(choices,m,pose,now,siteLevel) {
+export function onwardChoice(choices,m,pose,now,siteLevel,session) {
   const first=choices[0], {blocks,smaller:run,outing:t}=m.discovery;
   const ordinary=g=>g.objCellId && !isEnvCellId(g.objCellId) && !g.interaction && !g.contact &&
     !g.refuge && !g.returnPortal && !g.objective && !g.plan && !g.challenge && !g.enter &&
@@ -528,7 +569,7 @@ export function onwardChoice(choices,m,pose,now,siteLevel) {
       !(run?.lower>=10 && run.lower>=.85*run.kills && run.high<.8*m.level &&
         run.at<=now && now-run.at<45000 && (cheap || now-blocks.last>300000))) return first;
   if (!roomToExplore(m.encounters,now,m.level)) return first;
-  const dest=t?.toward, heading=t?.heading ?? (!dest ? openHeading(blocks,pose,m.bearing) : undefined);
+  const dest=t?.toward, heading=t?.heading ?? (!dest ? openHeading(blocks,pose,m.bearing,session) : undefined);
   if (dest ? !(distance(pose,dest)>100) || m.danger[tileOf(dest)]>now : !Number.isFinite(heading)) return first;
   const [x,y]=position(pose);
   function along(g) {

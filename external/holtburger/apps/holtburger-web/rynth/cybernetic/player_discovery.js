@@ -532,7 +532,7 @@ export function discovery(c) {
     t.extended=true;
     delete t.edge;
     delete t.lastEdge;
-    const heading=openHeading(db.blocks,pose,t.heading);
+    const heading=openHeading(db.blocks,pose,t.heading,host.s);
     if (heading!=null) t.heading=heading;
     c.emit("outing-extend",{distance:Math.round(d),kills:t.kills,gain:t.total,extraMs:added});
     return true;
@@ -885,7 +885,7 @@ export function discovery(c) {
         }
       } else if (proven && db.blocks?.count>=8) {
         db.outing.exploring=true;
-        const heading=openHeading(db.blocks,pose,m.bearing);
+        const heading=openHeading(db.blocks,pose,m.bearing,host.s);
         if (heading!=null) db.outing.heading=heading;
       }
       c.emit("outing-start",{kills:run.kills,mean:db.outing.mean,radius,...(proven && {lowCost:true}),
