@@ -772,6 +772,73 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track) {
   }
 }
 
+// A bearing to an observed entrance can run into open sea. Look for
+// a bend within the same walk allowance on personally occupied ground.
+// A block says nothing about passability. The local movement and hazard
+// checks below still have to approve each individual step.
+function dryBend(m,x,y,now,session,lead,avoid,track) {
+  if (!lead?.key || lead.repeat || lead.supplier || lead.fieldReturn || lead.continuing ||
+      !(lead.allowance>0 && Number.isFinite(lead.allowance) && lead.d>144 && lead.walk>0 && track?.length) ||
+      !crossesSea(session,x,y,lead.x,lead.y)) return;
+  const pace=walkingCost(track,now);
+  if (!(pace>0)) return;
+  const range=lead.allowance/(1.3*pace);
+  const block=(u,v)=>Math.floor(u/192)*256+Math.floor(v/192);
+  const start=block(x,y), end=block(lead.x,lead.y), map=m.discovery.blocks;
+  const eligible=b=>{
+    if (!validBlock(b) || !knownBlock(map,b)) return false;
+    const row=m.strategy?.blocks?.[b];
+    return !(row && row.level===m.level && row.at<=now && now-row.at<6*3600000 &&
+      (row.deaths || row.retreats>=2 && row.retreats>row.paid));
+  };
+  if (!(eligible(start) && eligible(end)) ||
+      openSea(session,x,y) || openSea(session,lead.x,lead.y)) return;
+  const clear=(a,b,u,v)=>!crossesSea(session,a,b,u,v) &&
+    !avoid.some(([i,j])=>closesOn(u-a,v-b,i-a,j-b,48));
+  // Shorten a leg only across blocks the player has occupied.
+  const shortcut=(x,y,u,v)=>{
+    if (!clear(x,y,u,v)) return false;
+    let i=Math.floor(x/192),j=Math.floor(y/192);
+    const dx=u-x,dy=v-y,target=block(u,v);
+    for (let n=0;n<=18;n++) {
+      if (i*256+j===target) return true;
+      const a=i===(target>>>8) ? Infinity : (192*(i+(dx>0?1:0))-x)/dx;
+      const b=j===(target&255) ? Infinity : (192*(j+(dy>0?1:0))-y)/dy;
+      if (a<=b) i+=Math.sign(dx);
+      if (b<=a) j+=Math.sign(dy);
+      if (!eligible(i*256+j)) return false;
+    }
+    return false;
+  };
+  const root={b:start,x,y,steps:0};
+  const queue=[root], seen=new Set([start]);
+  for (let k=0;k<queue.length;k++) {
+    const p=queue[k];
+    if (p.b===end) {
+      let dist=0,u=lead.x,v=lead.y;
+      for (let q=p;q!==root;q=q.prev) {
+        dist+=Math.hypot(q.x-u,q.y-v);
+        u=q.x;v=q.y;
+        if (q!==p && shortcut(u,v,lead.x,lead.y)) dist=Math.hypot(lead.x-u,lead.y-v);
+        if (!shortcut(x,y,u,v)) continue;
+        const first=Math.hypot(u-x,v-y), metres=Math.ceil(dist+first);
+        if (first>=48 && metres<range) return {x:u,y:v,metres};
+        return;
+      }
+      return;
+    }
+    if (p.steps>=18) continue;
+    for (const b of [p.b-1,p.b+1,p.b-256,p.b+256]) {
+      if (seen.has(b) || !eligible(b)) continue;
+      const u=b===end?lead.x:(b>>>8)*192+96, v=b===end?lead.y:(b&255)*192+96;
+      if (!clear(p.x,p.y,u,v)) continue;
+      if (queue.length>=256) return;
+      queue.push({b,x:u,y:v,steps:p.steps+1,prev:p});
+      seen.add(b);
+    }
+  }
+}
+
 // Read back the actual path, not the last two destinations. Only an
 // uninterrupted out-and-back in the same narrow corridor qualifies.
 function retraced(track,now,start,x,y,u,v) {
@@ -806,7 +873,8 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   // a narrow leg through the margin around a live threat or recent loss.
   const avoid=outdoorWarnings(m,now);
   for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
-  const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,context.pocket,track);
+  const bend=dryBend(m,x,y,now,session,lead,avoid,track);
+  const goal=bend || lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,context.pocket,track);
   if (!goal) return first;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
   const before=gap(x,y);
@@ -852,6 +920,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(harvest && {harvest:true}),
       ...(lead?.continuing && {continuing:true}),
       ...(lead?.inspect && {reinspect:true}),
+      ...(bend && {shore:bend.metres}),
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score;
   }

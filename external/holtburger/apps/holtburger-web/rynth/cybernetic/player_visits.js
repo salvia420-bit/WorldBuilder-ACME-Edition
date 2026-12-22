@@ -425,6 +425,19 @@ export function portalVisits(c) {
     const comparison=Math.max(v.baseline,alternative(key));
     return comparison>0 && v.rate>comparison*1.1;
   }
+  // Only the player's own confirmed change can lower the penalty on
+  // a walk already in progress. Keep its original time, price, proof
+  // requirements and identity. Never modify a live contact attempt.
+  function recovered(from,to) {
+    if (!lead?.fieldSurvey || lead.penalty!==from || !(to>=0 && to<from) ||
+        c.lastPenalty!==to || staleLead() || m.lossAt!=null ||
+        c.goal?.kind==="portal" || m.pending?.kind==="portal") return;
+    lead.penalty=to;
+    c.emit("entrance-recovery",{from,to,elapsed:c.now-lead.start});
+  }
+  function fieldTrial(key) {
+    return c.lastPenalty>5 || !!(key && lead?.fieldSurvey && lead.key===key);
+  }
   // After sustained trouble on foot, one appraised outdoor trial can
   // compete with more walking. A proven interchange can bid for the
   // same trial after a fresh sighting. Never renew a failed route,
@@ -433,7 +446,7 @@ export function portalVisits(c) {
     const approach=lead?.fieldSurvey && lead.key===key;
     if (approach && lead.inspect && lead.near!=null && c.now-lead.near>=5000 &&
         !(c.goal?.fieldSurvey && c.goal.key===key)) return;
-    if (!(c.lastPenalty>5 && c.lastPenalty<20 && m.vitae===c.lastPenalty &&
+    if (!(fieldTrial(key) && c.lastPenalty>=0 && c.lastPenalty<20 && m.vitae===c.lastPenalty &&
         m.lossAt==null && m.recoveringSince==null && c.pack?.().kitUses>=12) ||
         c.bot.host.has?.("RecallToLifestone")===false || c.bot.host.snap?.pose?.cellResolved===false ||
         m.cooldown.fieldSurvey>c.now && !approach && !(key && c.goal?.fieldSurvey && c.goal.key===key)) return;
@@ -447,12 +460,14 @@ export function portalVisits(c) {
           lead.marker!=null && lead.marker!==a.advertised)) return;
       if (inspect) {
         // An old appraisal can justify looking again. It cannot pass
-        // surveyReady or supply a contact. Try once per observation,
-        // and never seek a known inactive entrance or a prior crossing.
+        // surveyReady or supply a contact. Starting a walk does not
+        // establish that we got close enough to inspect the portal.
         const age=c.now-p.at;
+        const another=p.checked==null || !p.inspectionSpent && p.checked>=p.at &&
+          c.now-p.checked>=REVIEW_MS && m.economy.last?.closed>p.checked;
         if (r || p.inactiveAt!=null || !(a.at>=0 && a.at<=c.now && c.now-a.at<6*3600000 &&
             p.at>=0 && age>=0 && age<6*3600000) || !(approach && lead.inspect) &&
-            (p.checked!=null || age<REVIEW_MS)) return;
+            (!another || age<REVIEW_MS)) return;
       } else if (!(a.at<=c.now && c.now-a.at<REVIEW_MS &&
           p.triggerAt<=c.now && c.now-p.triggerAt<REVIEW_MS)) return;
       if (r && !(m.transfers?.[key] && r.visit?.paid===0 && outdoors(r.from) &&
@@ -488,7 +503,7 @@ export function portalVisits(c) {
   // Keep a constrained field trial separate from a proven hunting
   // return. For a return, stress the minimum by the full penalty.
   function surveyReady(key,hunting=false) {
-    if (!(c.lastPenalty>5)) return travelWindow();
+    if (!fieldTrial(key)) return travelWindow();
     if (!key) return false;
     if (!m.portals[key]) {
       const budget=surveyAllowance(key);
@@ -515,8 +530,8 @@ export function portalVisits(c) {
   }
   function transfer(key,p,walk=0) {
     if (!m.transfers?.[key]) return;
-    const budget=c.lastPenalty>5 ? surveyAllowance(key) : undefined;
-    if (c.lastPenalty>5 && !budget || !travelWindow(budget)) return;
+    const budget=fieldTrial(key) ? surveyAllowance(key) : undefined;
+    if (fieldTrial(key) && !budget || !travelWindow(budget)) return;
     return transfers.value(key,p,walk,budget);
   }
   function repeatable(key,p,walk=0) {
@@ -556,6 +571,7 @@ export function portalVisits(c) {
   // add up, but circling the same patch never renews the clock.
   function approachDistance(d) {
     if (!Number.isFinite(d)) return;
+    if (lead.inspect && d<=72) spendInspection();
     lead.closest=Math.min(lead.closest,d);
     if (d<lead.best-18) {
       lead.best=d;
@@ -596,6 +612,7 @@ export function portalVisits(c) {
   }
   function endSearch(reason,foe) {
     if (!lead) return;
+    if (reason==="danger" || reason==="unconfirmed") spendInspection();
     const key="seek:"+lead.key;
     m.cooldown[key]=Math.max(m.cooldown[key] || 0,c.now+900000);
     const cost=lead.repeat && !lead.transfer && searchCost(m.expeditions[lead.key],m.portals[lead.key],lead,c.now);
@@ -618,11 +635,12 @@ export function portalVisits(c) {
     if (!Number.isFinite(d) || !rec && d>2304) return;
     // A return can pay for a longer approach. Reserve at least a
     // quarter of this review interval for hunting, exit and recovery.
-    const ready=c.lastPenalty>5 && (!rec || m.transfers?.[key]) && surveyAllowance(key);
-    const inspect=c.lastPenalty>5 && !rec && !ready &&
+    const trial=fieldTrial(key);
+    const ready=trial && (!rec || m.transfers?.[key]) && surveyAllowance(key);
+    const inspect=trial && !rec && !ready &&
       (lead ? lead.inspect && lead.key===key : d>144) && surveyAllowance(key,true);
     const allowance=ready || inspect;
-    if (c.lastPenalty>5 && (rec ? !surveyReady(key) : !allowance || !travelWindow(allowance))) return;
+    if (trial && (rec ? !surveyReady(key) : !allowance || !travelWindow(allowance))) return;
     const walk=(rec && d>72 || allowance) ? Math.round(d*walkingCost(track,c.now)) : 0;
     if (allowance && !(1.3*walk<allowance)) return;
     if (rec && !(walk<=.75*REVIEW_MS)) return;
@@ -680,6 +698,10 @@ export function portalVisits(c) {
   // of the very object we came back to see.
   function inspecting(key) {
     return !!(lead?.inspect && lead.key===key && surveyAllowance(key,true));
+  }
+  function spendInspection() {
+    const p=lead?.inspect && m.discovery.openings?.[lead.key];
+    if (p && p.checked===lead.start) p.inspectionSpent=true;
   }
   // A remembered appraisal supplies a bearing, never a portal action.
   // Reacquire the actual object under a fresh appraisal to attempt use.
@@ -764,6 +786,12 @@ export function portalVisits(c) {
     if (best.allowance) m.cooldown.fieldSurvey=c.now+REVIEW_MS;
     if (best.inspect) {
       const p=db.openings[best.key];
+      // One more walk is possible only after a later poor review and
+      // a full interval away. Never renew this allowance on a restart.
+      if (p.checked!=null) {
+        p.inspectionSpent=true;
+        lead.retry=true;
+      }
       p.checked=c.now;
       lead.observed={objCellId:p.objCellId,x:p.x,y:p.y,z:p.z};
       lead.marker=m.portalFacts[best.key].advertised;
@@ -775,6 +803,7 @@ export function portalVisits(c) {
       ...(c.lastPenalty>5 && {residual:c.lastPenalty}),
       ...(best.allowance && {fieldSurvey:true,approach:best.walk,budget}),
       ...(best.inspect && {inspect:true}),
+      ...(lead.retry && {retry:true}),
       ...(best.transfer ? {transfer:best.transfer,approach:best.walk,budget} :
         best.repeat && {expected:best.value,approach:best.walk,budget}),...(distant && slow && {pace:slow})});
     return best;
@@ -866,7 +895,7 @@ export function portalVisits(c) {
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
-    transfer,surveyAllowance,inspecting,resemblance:transfers.resemblance,
+    transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance:transfers.resemblance,
     inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
     exitPreference:p=>transfers.rank(trip,p),
     sightings:()=>views.keys(),forget:key=>views.delete(key)};

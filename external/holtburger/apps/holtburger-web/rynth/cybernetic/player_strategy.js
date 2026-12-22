@@ -190,9 +190,20 @@ export function surveyBudget(m,now) {
 // The last completed review and the current dry spell must both
 // support paying for more travel across familiar ground.
 export function familiarBudget(m,now) {
-  const db=m.strategy, last=db?.last;
-  if (last?.paid===0 && last.newMs>=0 && 4*last.newMs<last.ms && now-db.lastPaid>=REVIEW_MS)
-    return surveyBudget(m,now);
+  const db=m.strategy, last=db?.last, e=m.economy?.last;
+  if (!(last && last.newMs>=0 && 4*last.newMs<last.ms &&
+      now-Math.max(db.lastPaid,m.economy?.productive ?? 0)>=REVIEW_MS)) return;
+  const spare=surveyBudget(m,now);
+  if (!spare || last.paid===0) return spare;
+  // A few small wins at the start of the prior review need not buy
+  // another whole review of the same terrain. Reconcile the outdoor
+  // receipts and price ALL earnings in time at the player's own goal.
+  if (!(last.paid>0 && Number.isSafeInteger(last.paid) && last.paid===last.low &&
+      last.paid===e.paid && last.xp>0 && last.xp===e.linked && e.xp>=last.xp &&
+      Number.isFinite(e.target) && db.lastPaid>=e.closed-e.ms && db.lastPaid<=e.closed &&
+      db.window.paid===0 && m.lossAt==null)) return;
+  const earned=Math.ceil(3600000*e.xp/e.target);
+  if (earned<e.projectedLossMs && spare-earned>=MINUTE) return spare-earned;
 }
 
 // Sample whole visits and split long stays at one minute. All the
@@ -383,8 +394,8 @@ export function strategy(c) {
         state.vitae>=20 || state.health<.9 || state.vitae>=10 && state.stock===0 ||
         state.stamina<.65 || m.lossAt!=null || m.recentDeaths?.some(t=>c.now-t<120000)) return;
     const shift=p.mode==="explore" && !target && overmatched(state);
-    // A whole review spent walking mostly familiar ground with no
-    // combat payments can justify a wider search. Use the same poor
+    // A full dry spell on mostly familiar ground can justify a
+    // wider search despite a few earlier small wins. Use the same poor
     // returns, repeated level stops and reserve as a survey, even if
     // there is no portal in sight. Only free, well supplied steps bid.
     const wide=p.mode==="explore" && !target && !(m.cooldown?.fieldSurvey>c.now) &&

@@ -211,7 +211,10 @@ export function drivePlayer(c) {
       return;
     }
     c.lastPenalty=penalty;
-    if (m.vitae!==penalty) emit("vitae",{penalty});
+    if (m.vitae!==penalty) {
+      visits.recovered(m.vitae,penalty);
+      emit("vitae",{penalty});
+    }
     m.vitae=penalty;
   }
   // Recheck any outstanding action against the first sheet. Never resend it.
@@ -1039,7 +1042,7 @@ export function drivePlayer(c) {
     if (returns.length || social.lootTask() || interested() || practice.busy() || m.pending) return "busy";
     if (!(c.pack().kitUses>=6)) return "supplies";
     const g=continuing && c.goal;
-    if (g?.fieldSurvey || c.lastPenalty>5 && (!m.portals[key] || m.transfers?.[key] && !m.portals[key].visit?.paid)) {
+    if (g?.fieldSurvey || visits.fieldTrial(key) && (!m.portals[key] || m.transfers?.[key] && !m.portals[key].visit?.paid)) {
       const pose=h.snap.pose;
       if (!visits.surveyReady(key) || readPenalty()!==c.lastPenalty || !isOutdoorCell(pose.objCellId) ||
           !isOutdoorCell(p.objCellId) || pose.cellResolved===false || m.danger[tile(pose)]>c.now ||
@@ -2737,7 +2740,7 @@ export function drivePlayer(c) {
           if (!entranceDelay(p,key)) {
             const transfer=visits.transfer(key,p);
             add({...p,key,repeatVisit:true,...(transfer && {transfer}),
-              ...(transfer && c.lastPenalty>5 && {fieldSurvey:true,entryPenalty:c.lastPenalty})},96);
+              ...(transfer && visits.fieldTrial(key) && {fieldSurvey:true,entryPenalty:c.lastPenalty})},96);
           }
         } else if (p.kind==="portal" && !m.portals[key] && travelReady()) {
           const denial=m.portalDenials?.[key], prev=m.places[key];
@@ -2749,7 +2752,7 @@ export function drivePlayer(c) {
           if (recheck && denial && m.cooldown[key]===denial.at+questBackoff)
             delete m.cooldown[key];
           if (!recheck && !entranceDelay(p,key)) add({...p,key,untried:true,
-            ...(c.lastPenalty>5 && {fieldSurvey:true,entryPenalty:c.lastPenalty})},88);
+            ...(visits.fieldTrial(key) && {fieldSurvey:true,entryPenalty:c.lastPenalty})},88);
           // Once outdoor surveys are available, a dry spell must not
           // bypass their fresh appraisal and safety checks. Preserve
           // early travel, interior exits and earned access rechecks.

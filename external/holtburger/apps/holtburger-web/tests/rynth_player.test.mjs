@@ -19341,19 +19341,27 @@ test("a long quiet recovery can turn an existing scout toward fresh ground witho
     c.detach();
   }
 });
-async function transferScene(t,mode="clear",advertised) {
+async function transferScene(t,mode="clear",advertised,ring) {
   const f=interior(mode==="unmatched"?"distant":"measured",advertised);
   const {c,h,pose,now,step,rows,memory:m,landing}=f;
+  if (ring) {
+    h.TryGetVitae=()=>1-ring.penalty/100;
+    m.cooldown.fieldSurvey=now+REVIEW_MS;
+    m.cooldown.untriedPortal=now+60000;
+  }
   const original=globalThis.__hbSceneWasm;
   t.after(()=>{if (original===undefined) delete globalThis.__hbSceneWasm; else globalThis.__hbSceneWasm=original;});
   globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
     {cellId:landing,cellOriginX:pose.x,cellOriginY:pose.y,cellOriginZ:pose.z,
       takePortalCellIds:()=>[],takePortalDoorways:()=>[]}]};
   const points=new Map();
-  for (let i=0;i<4;i++) {
-    const guid=70+i;
-    rows[guid]={distance:14+i*6,wcid:mode==="clones"?550:550+i,flags:0x40000,itemType:65536,name:"Identical"};
-    points.set(guid,{...pose,x:pose.x+14+i*6,objCellId:mode==="disconnected"&&i>1?landing+1:landing});
+  const count=ring?.size || 4;
+  for (let i=0;i<count;i++) {
+    const guid=70+i, angle=ring?2*Math.PI*i/count:0;
+    const distance=ring?ring.radius:14+i*6;
+    rows[guid]={distance,wcid:mode==="clones"?550:550+i,flags:0x40000,itemType:65536,name:"Identical"};
+    points.set(guid,{...pose,x:pose.x+distance*Math.cos(angle),y:pose.y+distance*Math.sin(angle),
+      objCellId:mode==="disconnected"&&i>1?landing+1:landing});
   }
   const position=h.TryGetObjectPosition;
   h.TryGetObjectPosition=g=>points.get(g) ?? position(g);
@@ -20674,4 +20682,344 @@ test("the ordinary scout uses a distant sighting only as a bearing",()=>{
   assert.ok(events.some(e=>e.type==="entrance-search" && e.inspect));
   assert.deepEqual(calls,[]);
   c.detach();
+});
+
+test("only a fresh improvement can preserve the remaining time budget of a recovery walk",()=>{
+  for (const [from,to,mode] of [[19,18,"better"],[6,5,"light"],[7,0,"clear"],[18,19,"worse"],
+      [18,null,"unknown"],[19,18,"lost"],[19,18,"earned"],[19,18,"late"],[19,18,"different"],
+      [19,18,"previous missing"],[19,18,"unverified"],[19,18,"costly"],[19,18,"stock"]]) {
+    const {c,h,now,tick,seek,key,memory:m,events,calls,summary}=unconfirmedSighting(from);
+    const a=seek();
+    assert.ok(a.inspect);
+    if (mode==="lost") m.lossAt=now+1;
+    if (mode==="earned") m.strategy.lastPaid=m.economy.productive=now;
+    if (mode==="different") m.vitae=15;
+    if (mode==="previous missing") delete m.vitae;
+    if (mode==="costly") summary.projectedLossMs=590000;
+    if (mode==="stock") c.pack=()=>({kitUses:11});
+    if (mode==="unverified") m.vitae=c.lastPenalty=to;
+    else {
+      h.TryGetVitae=()=>to==null?null:1-to/100;
+      tick(now+(mode==="late"?93000:10000));
+    }
+    const next=seek();
+    const keep=["better","light","clear"].includes(mode);
+    assert.equal(!!next,keep,mode);
+    if (keep) {
+      assert.equal(next.key,key);
+      assert.equal(next.allowance,a.allowance-10000);
+      assert.ok(next.inspect && c.voyages.fieldTrial(key));
+      assert.equal(c.voyages.surveyReady(key),false);
+      assert.equal(events.filter(e=>e.type==="entrance-recovery" && e.from===from && e.to===to).length,1);
+      tick(now+20000);
+      assert.equal(seek().allowance,a.allowance-20000);
+    }
+    assert.equal(m.cooldown.fieldSurvey,now+REVIEW_MS);
+    assert.equal(events.filter(e=>e.type==="entrance-search").length,1);
+    assert.deepEqual(m.portals,{});
+    assert.ok(!c.goal && !m.pending);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("recovery on the walk cannot waive live evidence or change terms once a portal is targeted",()=>{
+  for (const mode of ["stable","clear","decrease","inactive","absent","retreat","out of stock","hidden"]) {
+    const {c,now,h,tick,step,pose,memory:m,seek,key,record,visible,events,calls,rows}=unconfirmedSighting(6);
+    assert.ok(seek()?.inspect);
+    const improved=mode==="clear"?0:5;
+    h.TryGetVitae=()=>1-improved/100;
+    tick(now+35000);
+    assert.ok(seek()?.inspect);
+    Object.assign(pose,record);
+    pose.x-=16;
+    tick(now+59000);
+    assert.equal(record.inspectionSpent,true);
+    if (mode!=="absent") visible(16);
+    if (mode==="inactive") h.TryGetObjectState=()=>0x14;
+    if (mode==="retreat") m.strategy.window.retreats=1;
+    if (mode==="out of stock") c.pack=()=>({kitUses:11,free:11});
+    if (mode==="hidden") h.TryGetObjectState=()=>0x800;
+    tick(now+61000);
+    step(now+62000);
+    const started=["stable","clear","decrease"].includes(mode);
+    assert.equal(c.goal?.kind==="portal",started,mode);
+    if (started) {
+      assert.ok(c.goal.fieldSurvey && c.goal.untried);
+      assert.equal(c.goal.entryPenalty,improved);
+      assert.equal(c.goal.key,key);
+      if (mode==="decrease") h.TryGetVitae=()=>.96;
+      pose.x+=14;
+      rows[81].distance=2;
+      step(now+66500);
+      assert.equal(!!c.goal?.contactAt,mode!=="decrease",mode);
+    }
+    assert.equal(events.filter(e=>e.type==="entrance-recovery").length,1);
+    assert.deepEqual(m.portals,{});
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+test("a missed inspection may bid once again after a new poor review and a full interval away",()=>{
+  for (const mode of ["missed","same review","recent","future","precedes sighting","spent","productive",
+      "danger","near","cold","interrupted","new receipt","held"]) {
+    const {c,now,seek,tick,pose,memory:m,summary,field,key,record,calls,events}=unconfirmedSighting();
+    if (["danger","near","cold","interrupted","new receipt"].includes(mode)) {
+      assert.ok(seek()?.inspect);
+      if (mode==="new receipt") record.checked=now+1;
+      if (mode==="near" || mode==="new receipt") {
+        Object.assign(pose,record);
+        pose.x-=69;
+        tick(now+60000);
+      } else if (mode==="danger") c.voyages.caution();
+      else if (mode==="cold") {c.now+=91000;assert.equal(seek(),undefined);}
+      assert.equal(!!record.inspectionSpent,mode==="near" || mode==="danger",mode);
+      assert.equal(m.cooldown.fieldSurvey,now+REVIEW_MS);
+    } else {
+      record.checked=now-REVIEW_MS;
+      if (mode==="same review") summary.closed=record.checked;
+      if (mode==="recent") record.checked++;
+      if (mode==="future") record.checked=now+1000;
+      if (mode==="precedes sighting") record.checked=record.at-1;
+      if (mode==="spent") record.inspectionSpent=true;
+      if (mode==="productive") field.paid=1;
+      if (mode==="held") m.cooldown.fieldSurvey=now+1;
+      const r=seek();
+      assert.equal(!!r,mode==="missed",mode);
+      if (r) {
+        assert.ok(r.inspect && record.inspectionSpent);
+        assert.equal(record.checked,now);
+        assert.ok(events.some(e=>e.type==="entrance-search" && e.inspect && e.retry));
+        assert.equal(c.voyages.surveyReady(key),false);
+        c.now+=91000;
+        assert.equal(seek(),undefined);
+        assert.equal(record.inspectionSpent,true);
+      }
+    }
+    assert.deepEqual(m.portals,{});
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+test("independent usable exits increase the travel allowance after two crossings, even with identical labels",async t=>{
+  let previous=0;
+  for (const penalty of [0,7,19]) for (const size of [4,16,32,48]) {
+    const f=await transferScene(t,"clear",undefined,{size,radius:30,penalty});
+    const {c,now,street,key,memory:m,events,calls}=f;
+    const count=Math.min(size,32);
+    assert.equal(c.lastPenalty,penalty);
+    assert.equal(events.find(e=>e.type==="transfer-options")?.unknown,count);
+    assert.equal(c.goal?.departure,"connections");
+    assert.equal(m.transfers,undefined);
+    leaveTransfer(f);
+    assert.equal(m.transfers[key].exits.length,count);
+    assert.equal(events.find(e=>e.type==="transfer-learned").unknown,count-1);
+    assert.equal(m.portals[key].visit.paid,0);
+    assert.equal(m.portals[key].visit.rate,0);
+    assert.deepEqual(calls,[]);
+    if (penalty===0) {
+      for (let i=1;i<=9;i++) occupyLandblock(m,{...street,objCellId:street.objCellId+i*65536},c.now);
+      c.now=now+421000;
+      const offer=c.voyages.transfer(key,m.portals[key].from,60000);
+      assert.ok(offer);
+      assert.equal(offer.unknown,count-1);
+      if (size>32) assert.equal(offer.net,previous);
+      else assert.ok(offer.net>previous);
+      previous=offer.net;
+      assert.equal(c.voyages.profitable(key),false);
+    }
+    c.detach();
+  }
+  const f=await transferScene(t,"clear",undefined,{size:32,radius:10,penalty:7});
+  const {c,pose,step,now,points,memory:m}=f;
+  assert.equal(c.goal?.departure,"connections");
+  Object.assign(pose,points.get(c.goal.guid));
+  step(now+14100);
+  assert.ok(!c.goal?.contactAt);
+  c.arrived(f.street.objCellId);
+  assert.equal(m.transfers,undefined);
+  c.detach();
+});
+
+// Give both ledgers the same synthetic completed review. Only their
+// relative earnings, exposure and recency should affect another walk.
+function marginalReceipts(f,scale=1,n=2) {
+  const m=f.memory ?? f.m, db=m.strategy, e=m.economy.last, t=f.now ?? f.t;
+  m.economy.productive=db.lastPaid=t-REVIEW_MS-5000;
+  Object.assign(db.last,{xp:1030*scale,paid:n,low:n});
+  Object.assign(e,{closed:t-400000,rate:3600*scale,target:72000*scale,linked:1030*scale,
+    xp:1200*scale,paid:n,projectedLossMs:145000});
+  db.window.paid=0;
+}
+
+test("earlier low receipts reduce the search allowance after a complete dry interval",()=>{
+  for (const mode of ["low","scaled","several","mixed","no level","missing receipts","unmatched","outside",
+      "not dry","payment","elsewhere","retreat","brief","newer","poor target","enough","time","unsafe"]) {
+    const f=unconfirmedSighting();
+    const {c,seek,now,memory:m,summary:e,field,events,calls}=f;
+    marginalReceipts(f,mode==="scaled"?97:1,mode==="several"?5:2);
+    if (mode==="mixed") field.low--;
+    if (mode==="no level") delete field.low;
+    if (mode==="missing receipts") delete e.linked;
+    if (mode==="unmatched") e.paid++;
+    if (mode==="outside") m.strategy.lastPaid=e.closed-e.ms-1;
+    if (mode==="not dry") m.strategy.lastPaid=now-REVIEW_MS+1;
+    if (mode==="payment") m.strategy.window.paid++;
+    if (mode==="elsewhere") m.economy.productive=now-REVIEW_MS+1;
+    if (mode==="retreat") m.strategy.window.retreats=1;
+    if (mode==="brief") e.ms=600000;
+    if (mode==="newer") field.newMs=.3*field.ms;
+    if (mode==="poor target") e.target=Infinity;
+    if (mode==="enough") {e.xp=2900;e.rate=8700;}
+    if (mode==="time") e.projectedLossMs=525001;
+    if (mode==="unsafe") m.lossAt=now-2000;
+    const r=seek();
+    assert.equal(!!r,["low","scaled","several"].includes(mode),mode);
+    if (r) {
+      assert.ok(r.inspect && !r.guid);
+      assert.equal(r.allowance,REVIEW_MS/2-145000-60000);
+      assert.equal(events.find(e=>e.type==="entrance-search").budget,r.allowance);
+      assert.equal(c.voyages.surveyReady(r.key),false);
+    }
+    assert.deepEqual(m.portals,{});
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+  const f=missedRegion();
+  marginalReceipts(f);
+  const intent=f.plan.intent(f.safe);
+  assert.equal(intent.widenMs,REVIEW_MS/2-145000-60000);
+  f.db.last.low--;
+  assert.equal(f.plan.intent(f.safe).widenMs,undefined);
+});
+
+test("a proven interchange keeps the original recovery reserve after the penalty falls",async t=>{
+  for (const mode of ["light","zero","lost reserve","expired trigger","lost stock","denied"]) {
+    const {c,memory:m,tick,step,a,show,key,pose,track,street,rows,h,review,calls}=await recoveringInterchange(t,6);
+    show();
+    tick(a-500);
+    delete rows[11];
+    Object.assign(pose,{...street,objCellId:street.objCellId+2*65536});
+    tick(a);
+    const v=m.portals[key].visit;
+    const seek=()=>c.voyages.direction(pose,track,()=>true);
+    const start=seek();
+    assert.ok(start?.transfer);
+    const next=mode==="zero"?0:5;
+    h.TryGetVitae=()=>1-next/100;
+    tick(a+10000);
+    assert.equal(c.lastPenalty,next);
+    if (mode==="lost reserve")
+      review.projectedLossMs=Math.ceil(REVIEW_MS/2-10000-1.3*start.walk-v.inside-v.recovery);
+    if (mode==="expired trigger") m.discovery.openings[key].triggerAt=a-REVIEW_MS;
+    if (mode==="lost stock") c.pack=()=>({free:11,kitUses:11});
+    if (mode==="denied") m.portalFacts[key].min=m.level+1;
+    const keep=mode==="light" || mode==="zero";
+    assert.equal(!!c.voyages.transfer(key,m.portals[key].from,start.walk),keep,mode);
+    if (keep) {
+      assert.equal(seek().allowance,start.allowance-10000);
+      Object.assign(pose,street);
+      show();
+      step(a+18000);
+      assert.ok(c.goal?.fieldSurvey && c.goal.transfer && c.goal.repeatVisit);
+      assert.equal(c.goal.entryPenalty,next);
+    }
+    assert.equal(v.xp,0);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("an inspection can go around known open water while the original clock keeps running",async()=>{
+  const {rememberSeaBlock,crossesSea}=await import("../app/terrain_water.js");
+  for (const width of [-1,0,1,2,5]) {
+    const f=unconfirmedSighting(18,820);
+    const {h,pose,c,memory:m,tick,now,step,seek,events,key,record,calls}=f;
+    const b=pose.objCellId>>>16;
+    h.s={};
+    m.visits={};
+    delete m.discovery.blocks;
+    for (let i=-5;i<=0;i++) for (let j=-4;j<=4;j++) {
+      const id=(b+i*256+j)*65536;
+      if (i===-2 && Math.abs(j)<=width) rememberSeaBlock(h.s,id,Array(81).fill(17));
+      else occupyLandblock(m,{...pose,objCellId:id+1},now-4*REVIEW_MS);
+    }
+    m.discovery.blocks.last=now-3*REVIEW_MS;
+    const range=()=>{
+      const [x,y]=worldXY(pose.objCellId,pose.x,pose.y),[a,b]=worldXY(record.objCellId,record.x,record.y);
+      return Math.hypot(x-a,y-b);
+    };
+    for (const off of [80,40]) {pose.x+=off;tick(now-off*250);pose.x-=off;}
+    tick(now);
+    const first=seek();
+    assert.ok(first?.inspect);
+    let bends=0,n=0;
+    for (;n<64 && !events.some(e=>e.type==="entrance-search-end") && range()>72;n++) {
+      step(now+500+n*6800);
+      const g=c.goal;
+      assert.equal(g.kind,"scout");
+      assert.ok(!g.guid && g.distance<=54.01);
+      if (g.frontier?.shore) {
+        assert.equal(g.frontier.entrance,key);
+        assert.ok(g.frontier.shore>range());
+        bends++;
+      }
+      const a=worldXY(pose.objCellId,pose.x,pose.y),z=worldXY(g.objCellId,g.x,g.y);
+      assert.equal(crossesSea(h.s,...a,...z),false);
+      c.finish("success");
+      Object.assign(pose,{objCellId:g.objCellId,x:g.x,y:g.y,z:g.z});
+    }
+    assert.equal(bends>0,width>=0 && width<5);
+    assert.equal(range()<=72,width<5);
+    assert.equal(events.find(e=>e.type==="entrance-search-end")?.reason,width===5?"stalled":undefined);
+    assert.equal(m.cooldown.fieldSurvey,now+REVIEW_MS);
+    assert.ok(n*6800<first.allowance);
+    assert.deepEqual(m.portals,{});
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a dry bend requires occupied safe ground and enough of the same walking allowance",async()=>{
+  const {rememberSeaBlock}=await import("../app/terrain_water.js");
+  for (const mode of ["clear","pace","budget","unseen","missing end","loss","warning","repeat","recovering",
+      "held","other session","first","supply","return","obscured"]) {
+    const {c,seek,now,key,memory:m,pose,record,track,calls}=unconfirmedSighting(18,820);
+    const session={}, b=pose.objCellId>>>16;
+    m.visits={};
+    delete m.discovery.blocks;
+    for (let i=-5;i<=0;i++) for (let j=-2;j<=2;j++) {
+      const q=b+i*256+j, id=q*65536;
+      if (i===-2 && j!==2) {
+        rememberSeaBlock(mode==="other session"?{}:session,id,Array(81).fill(17));
+        continue;
+      }
+      if (mode==="missing end" && q===(record.objCellId>>>16)) continue;
+      if (i===-2 && j===2) {
+        if (mode==="unseen") continue;
+        if (mode==="loss") m.strategy.blocks[q]={level:m.level,at:now-50000,deaths:1};
+        if (mode==="warning") m.danger[tile({...pose,objCellId:id+1,x:96,y:96})]=now+3000;
+      }
+      occupyLandblock(m,{...pose,objCellId:id+1},now-3*REVIEW_MS);
+    }
+    m.discovery.blocks.last=now-2*REVIEW_MS;
+    const r=seek();
+    assert.equal(r?.key,key);
+    if (mode==="repeat") r.repeat=true;
+    if (mode==="recovering") r.continuing=true;
+    if (mode==="supply") r.supplier=true;
+    if (mode==="return") r.fieldReturn=true;
+    if (mode==="budget") r.allowance=r.walk*1.3+1;
+    if (mode==="pace") track.length=1;
+    if (mode==="obscured") delete r.allowance;
+    const choices=[-1,0,1].map(j=>({...pose,x:pose.x+(j?0:-40),y:pose.y+j*40,kind:"scout"}));
+    if (mode==="first") choices[0].guid=33;
+    const before=structuredClone(m.discovery.blocks);
+    const g=frontierChoice(choices[0],choices,m,pose,now,()=>mode!=="held",r,null,[],{session,track});
+    assert.equal(!!g?.frontier?.shore,mode==="clear",mode);
+    assert.deepEqual(m.discovery.blocks,before);
+    assert.deepEqual(m.portals,{});
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
 });

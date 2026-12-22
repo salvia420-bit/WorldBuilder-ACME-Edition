@@ -144,7 +144,7 @@ export function transferBook(c,outdoorLanding) {
     const cost=walk+v.inside+v.recovery;
     // A trial during recovery must cover the outward walk with its
     // usual contingency as well as the last observed visit and rest.
-    if (c.lastPenalty>5 && !(cost+.3*walk<budget)) return;
+    if (budget!=null && !(cost+.3*walk<budget)) return;
     if (!(cost<allowance)) return;
     return {...q,net:Math.round(allowance-cost)};
   }
