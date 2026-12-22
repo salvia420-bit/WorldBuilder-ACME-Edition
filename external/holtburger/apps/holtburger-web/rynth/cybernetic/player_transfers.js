@@ -80,9 +80,18 @@ export function transferBook(c,outdoorLanding) {
     if (!t.hub) c.emit("transfer-options",q);
     t.hub=true;
   }
-  function ready(t) {
-    if (!(t?.hub && !t.exit && !t.paid && !t.risk && t.seen && t.low>=.9 &&
-        c.now-t.entered>=8000 && c.now-t.entered<120000 && !c.goal?.objective)) return false;
+  function comparing(t,pending=false) {
+    if (!(t?.seen && !t.exit && !t.paid && !t.risk && t.low>=.9 &&
+        c.now>=t.entered && c.now-t.entered<120000 && !c.goal?.objective)) return false;
+    // The old route may be in memory before the scene streams in.
+    // Share the original eight seconds with the survey. The wait by
+    // itself establishes neither a usable door nor an interchange.
+    if (pending && c.now-t.entered<8000) {
+      if (!t.compared) c.emit("transfer-wait",{remaining:8000-(c.now-t.entered)});
+      t.compared=true;
+      return true;
+    }
+    if (!t.hub) return false;
     // Access can change after the first appraisal. Recheck once per
     // observation even when no additional doors have appeared.
     if (t.checkedAt!==c.now) {
@@ -91,6 +100,9 @@ export function transferBook(c,outdoorLanding) {
       t.viable=!!origin && count(t.exits,origin).options>=MIN;
     }
     return t.viable;
+  }
+  function ready(t) {
+    return comparing(t) && c.now-t.entered>=8000;
   }
   // Keep the ordinary exit checks. Among eligible doors favour
   // productive landings, then new opportunities, then older crossings.
@@ -148,11 +160,38 @@ export function transferBook(c,outdoorLanding) {
     if (!(cost<allowance)) return;
     return {...q,net:Math.round(allowance-cost)};
   }
+  // Different portal types can lead into different rooms in one
+  // interior. For a third type, require two independent crossings,
+  // matching observed properties, and agreement at the landblock
+  // level. This can raise interest only. No exits or routes transfer.
+  function corroborated(p,a,other,b,first) {
+    const flags=a.flags;
+    if (!Number.isSafeInteger(flags) || flags<0 || m.portalFacts[other]?.flags!==flags ||
+        isEnvCellId(p.objCellId) || isEnvCellId(first.from.objCellId) || !isEnvCellId(b.cell) ||
+        !fresh(first.at,c.now)) return false;
+    let found=false;
+    for (const k in m.portals) {
+      if (k===other) continue;
+      const r=m.portals[k], facts=m.portalFacts[k];
+      if (r.wcid!==a.wcid && r.wcid!==first.wcid && facts?.advertised!==b.signature) continue;
+      if (!isEnvCellId(r.cell) || r.cell>>>16!==b.cell>>>16) return false;
+      if (r.wcid===first.wcid && r.cell!==b.cell) return false;
+      const v=r.visit;
+      if (r.wcid===a.wcid || r.wcid===first.wcid || !r.from?.objCellId || isEnvCellId(r.from.objCellId) ||
+          !facts || facts.wcid!==r.wcid || facts.flags!==flags || facts.advertised!==b.signature ||
+          k!==id(r.wcid,tile(r.from)) || !(distance(r.from,first.from)>=120 && distance(r.from,p)>=3) ||
+          !fresh(r.at,c.now) || !fresh(facts.at,c.now) || !(facts.at<=r.at && r.at-facts.at<=40000) ||
+          !available(k,r.wcid,r.cell) || m.danger[tile(r.from)]>c.now || m.places[k]?.failures ||
+          v?.reason!=="returned" || v.paid!==0 || v.risk || !(v.inside>0 && v.lowHp>=90 &&
+            v.at>=r.at && fresh(v.at,c.now))) continue;
+      found=true;
+    }
+    return found;
+  }
   // A second entrance can be interesting before it has a destination.
-  // Require a matching type AND the same inspected destination marker
-  // that was present at a real crossing. Any disagreement between
-  // observed landings defeats the comparison. No route is copied.
-  function resemblance(key,p,walk=0) {
+  // An exact type and marker match gets more weight. Reject conflicting
+  // observations of that type even if the marker appears to match.
+  function resemblance(key,p,walk=0,budget) {
     if (!m.transfers || !p?.objCellId || m.portals[key] || !(walk>=0) || m.places[key]?.failures ||
         m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now || m.danger[tile(p)]>c.now) return;
     const a=m.portalFacts?.[key];
@@ -162,18 +201,21 @@ export function transferBook(c,outdoorLanding) {
     let best;
     for (const other in m.transfers) {
       const b=m.transfers[other], first=m.portals[other];
-      if (b.signature!==a.advertised || first?.wcid!==a.wcid ||
-          !first.from || !(distance(first.from,p)>=3)) continue;
-      const offer=value(other,first.from);
-      if (!offer || 2*walk>=offer.net) continue;
-      for (const k in m.portals) {
-        const r=m.portals[k];
-        if (r.wcid===a.wcid && r.cell!==b.cell) return;
-      }
-      const net=Math.round(offer.net/2)-walk;
-      if (!best || best.net<net) best={options:offer.options,net};
+      if (b.signature!==a.advertised || !first?.from || !(distance(first.from,p)>=3)) continue;
+      const exact=first.wcid===a.wcid;
+      const offer=value(other,first.from,0,budget==null?undefined:budget-1.3*walk);
+      if (!offer) continue;
+      const net=Math.floor(offer.net/(exact?2:4))-walk;
+      if (!(net>0) || best?.net>=net) continue;
+      if (exact) {
+        for (const k in m.portals) {
+          const r=m.portals[k];
+          if (r.wcid===a.wcid && r.cell!==b.cell) return;
+        }
+      } else if (!corroborated(p,a,other,b,first)) continue;
+      best={options:offer.options,net,...(!exact && {corroborated:true})};
     }
     return best;
   }
-  return {survey,ready,rank,finish,value,resemblance};
+  return {survey,ready,comparing,rank,finish,value,resemblance};
 }

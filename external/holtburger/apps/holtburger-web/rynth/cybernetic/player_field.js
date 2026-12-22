@@ -325,7 +325,7 @@ export function interruptedApproaches() {
     if (d>=168) pocket.left ??= now;
     if (pocket.left && d>=24) return pocket;
   }
-  function mark(now,pose,step,hard,notice) {
+  function mark(now,pose,step,hard,notice,approach=false) {
     if (isEnvCellId(pose.objCellId) || isEnvCellId(step.objCellId)) return;
     const [x,y]=position(pose), [u,v]=position(step);
     let count=0, nearest, range=Infinity;
@@ -340,7 +340,9 @@ export function interruptedApproaches() {
       recent.set(p.guid,{x:a,y:b,wcid:p.wcid,at:now,seen:now});
       count++;
     }
-    if (count && turns.at(-1)?.at!==now) {
+    // A disrupted walk to an entrance supplies no evidence that
+    // ordinary exploration is trapped here or should trigger recall.
+    if (!approach && count && turns.at(-1)?.at!==now) {
       if (nearest) notice?.(nearest);
       const d=Math.hypot(u-x,v-y);
       turns.push({x,y,dx:(u-x)/d,dy:(v-y)/d,at:now});

@@ -537,6 +537,13 @@ export function portalVisits(c) {
   function repeatable(key,p,walk=0) {
     return pays(key,p,walk) || !!transfer(key,p,walk);
   }
+  // A resemblance may rank a trial that already qualified. It cannot
+  // grant an allowance or make a remembered object usable.
+  function resemblance(key,p,walk=0,allowance) {
+    if (!fieldTrial(key)) return transfers.resemblance(key,p,walk);
+    const budget=allowance ?? surveyAllowance(key);
+    if (budget && travelWindow(budget)) return transfers.resemblance(key,p,walk,budget);
+  }
   // A new trip must beat the field by the full departure margin.
   // Once a paid return has actually advanced, charge the part of the
   // margin still at risk to new receipts earned along the route. Keep
@@ -649,10 +656,13 @@ export function portalVisits(c) {
     if (rec ? !route && !paid : !eligible?.(key,p)) return;
     const [x,y]=worldXY(view.objCellId,view.x,view.y);
     if (route) return {key,x,y,d,repeat:true,transfer:route,walk,...(allowance && {allowance})};
-    if (allowance) return {key,x,y,d,repeat:false,allowance,walk,...(inspect && {inspect:true})};
+    if (allowance) {
+      const similar=m.transfers && resemblance(key,p,walk,allowance);
+      return {key,x,y,d,repeat:false,allowance,walk,...(inspect && {inspect:true}),...(similar && {similar})};
+    }
     if (!rec && m.transfers) {
       const cost=d>72 ? Math.round(d*walkingCost(track,c.now)) : 0;
-      const similar=transfers.resemblance(key,p,cost);
+      const similar=resemblance(key,p,cost);
       if (similar) return {key,x,y,d,repeat:false,similar};
     }
     const quote=rec && expeditions.quote(key,walk);
@@ -895,8 +905,9 @@ export function portalVisits(c) {
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
-    transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance:transfers.resemblance,
+    transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,
     inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
+    comparingExits:pose=>!!trip && sameInterior(trip.cell,pose) && transfers.comparing(trip,true),
     exitPreference:p=>transfers.rank(trip,p),
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }

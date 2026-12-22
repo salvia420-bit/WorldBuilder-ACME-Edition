@@ -682,30 +682,30 @@ export function encounters(c,onAttack) {
   }
   // An unappraised defender can be making progress even when the
   // opponent's health bar is missing. Use only this uninterrupted lock.
-  function unhurtExchange(actor,start,finishing=false) {
+  function exchangeStop(actor,start,finishing,onPace=false) {
     const f=fight;
     if (!f?.mode || f.wcid!==actor.wcid || f.guid!==actor.guid || f.at!==start ||
-        f.last!==c.now || f.hit || !(hp>=f.hp && max===f.max)) return false;
-    const v=f.v;
-    if (finishing && (v[index.landed]<3 || !(f.lastDamage<=c.now && c.now-f.lastDamage<5000))) return false;
-    return v[index.landed]>0 && v[index.damage]>0 &&
-      v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic]>0;
-  }
-  // A much stronger case is needed during recovery or without a
-  // health reading. Require fresh replies on both sides of one lock.
-  function sustainedExchange(actor,start,onPace=false) {
-    const f=fight;
-    if (!unhurtExchange(actor,start,true) || f.switched || !(f.lastDefence<=c.now)) return false;
+        f.last!==c.now) return "lock";
+    if (f.hit || !(hp>=f.hp && max===f.max)) return "hit or health change";
     const v=f.v, landed=v[index.landed];
     const defended=v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic];
+    if (!(landed>0 && v[index.damage]>0 && defended>0) || finishing && landed<3) return "few contacts";
+    if (finishing && !(f.lastDamage<=c.now && c.now-f.lastDamage<5000)) return "strike gap";
+    if (finishing!=="sustained") return;
+    // A much stronger case is needed during recovery or without a
+    // health reading. Require fresh replies on both sides of one lock.
+    if (f.switched) return "style";
+    if (!(f.lastDefence<=c.now)) return "reply gap";
     const missed=v[index.evaded]+v[index.missed]+v[index.resisted]+v[index.terrain]+v[index.fizzles];
-    if (landed<8 || landed<3*missed || defended<6) return false;
+    if (landed<8 || defended<6) return "few contacts";
+    if (landed<3*missed) return "accuracy";
     // Keep the stricter opening test. With a corroborating health bar
     // allow roughly two intervals at this fight's measured cadence.
     const age=c.now-start;
     const strike=onPace ? Math.min(5000,Math.max(3500,2*age/landed)) : 3500;
     const reply=onPace ? Math.min(7500,Math.max(5000,2*age/defended)) : 5000;
-    return c.now-f.lastDamage<strike && c.now-f.lastDefence<reply;
+    if (!(c.now-f.lastDamage<strike)) return "strike gap";
+    if (!(c.now-f.lastDefence<reply)) return "reply gap";
   }
   // Estimate the remaining cost twice at the observed pace. Do not
   // price a change of style, actor or stamina pool across one lock.
@@ -769,18 +769,20 @@ export function encounters(c,onAttack) {
   }
   // Summarize only the interrupted exchange, before finish folds it into
   // the longer history. No labels, actor identifiers or extra event stream.
-  function exchange(actor) {
+  function exchange(actor,timing=false) {
     const f=fight;
     if (!f || !actor?.guid || actor.guid!==f.guid || actor.wcid!==f.wcid) return;
     const v=f.v;
     return {ms:c.now-f.at,mode:f.mode,measured:actor.level>0,
+      ...(timing && f.lastDamage>=f.at && f.lastDamage<=c.now && {strikeMs:c.now-f.lastDamage}),
+      ...(timing && f.lastDefence>=f.at && f.lastDefence<=c.now && {replyMs:c.now-f.lastDefence}),
       landed:v[index.landed],received:v[index.received],damage:v[index.damage],taken:v[index.taken],
       defended:v[index.dodged]+v[index.missesAgainst]+v[index.blockedMagic],
       failed:v[index.evaded]+v[index.missed]+v[index.resisted],
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,lastExchange,levelChange,escaped,
-    checking,secondLook,unhurtExchange,sustainedExchange,steadyDefence,onlyRetreats,retreatCost,lockCost,trialCost,finishReserve,inexpensiveDefence,cheapWins,
+    checking,secondLook,exchangeStop,steadyDefence,onlyRetreats,retreatCost,lockCost,trialCost,finishReserve,inexpensiveDefence,cheapWins,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

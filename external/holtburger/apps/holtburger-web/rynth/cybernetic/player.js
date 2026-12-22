@@ -1904,13 +1904,16 @@ export function drivePlayer(c) {
   });
   // Forecast a finish only from this uninterrupted lock. A stale bar,
   // an incoming hit or a new neighbour ends the extra time immediately.
-  function finishing(locked,age) {
+  function finishStop(locked,age) {
     const left=locked.targetHp, drop=fight.targetHp-left;
     const noBar=left===-1 && fight.targetHp===-1;
-    if (age>=60000 || fight.probe || m.lossAt!=null || m.pending || hp()<.9 || stam()<.45 ||
-        live.some(p=>p.kind==="creature" && p.guid!==locked.guid && p.distance<12)) return false;
-    if (!noBar && !(left>0 && left<=fight.low && drop>0 &&
-        fight.fallAt<=c.now && c.now-fight.fallAt<5000)) return false;
+    if (age>=60000 || c.now>=fight.finishBy) return "deadline";
+    if (fight.probe || m.lossAt!=null || m.pending) return "unresolved";
+    if (hp()<.9) return "health";
+    if (stam()<.45) return "stamina";
+    if (live.some(p=>p.kind==="creature" && p.guid!==locked.guid && p.distance<12)) return "company";
+    if (!noBar && !(left>0 && left<=fight.low && drop>0)) return "bar";
+    if (!noBar && !(fight.fallAt<=c.now && c.now-fight.fallAt<5000)) return "stale bar";
     const spending=stam()<.6;
     if (c.lastPenalty || noBar || fight.sustained || spending) {
       const level=levelOf(locked);
@@ -1918,31 +1921,37 @@ export function drivePlayer(c) {
       // longer interval between blows, only if the new estimate still
       // fits the original deadline. The finish clock is never restarted.
       const onPace=!noBar && left<fight.finishLeft && c.now+age*left/drop<=fight.finishBy;
-      if (!(hp()>=.95 && level>0 && level<=m.level && level===levelOf(fight)) ||
-          m.types[locked.wcid]?.variable || model.beyondRecovery(level) ||
-          c.lastPenalty && c.lastPenalty!==m.vitae || !study.sustainedExchange(locked,fight.start,onPace)) return false;
+      if (!(hp()>=.95)) return "health";
+      if (!(level>0 && level<=m.level && level===levelOf(fight)) ||
+          m.types[locked.wcid]?.variable || model.beyondRecovery(level)) return "level";
+      if (c.lastPenalty && c.lastPenalty!==m.vitae) return "vitae";
+      const stop=study.exchangeStop(locked,fight.start,"sustained",onPace);
+      if (stop) return stop;
       if (spending) {
-        if (!onPace || c.now>=fight.finishBy || left>.25 || c.lastPenalty || m.vitae!==0) return false;
+        if (!onPace || left>.25) return "pace";
+        if (c.lastPenalty || m.vitae!==0) return "vitae";
         const reserve=study.finishReserve(locked,fight.start,left/drop);
-        if (!(reserve>=.35)) return false;
+        if (!(reserve>=.35)) return "reserve";
         if (!fight.budgeted) emit("fight-reserve",{ms:age,left:Math.round(100*left),
           stamina:Math.round(100*stam()),reserve:Math.floor(100*reserve)});
         fight.budgeted=true;
       }
       fight.sustained=true;
-    } else if (!study.unhurtExchange(locked,fight.start,true)) return false;
+    } else {
+      const stop=study.exchangeStop(locked,fight.start,"ordinary");
+      if (stop) return stop;
+    }
     if (!fight.finishBy) {
       // No estimate from a missing bar. Only allow one brief extension
       // while actual damage and replies continue. Never renew the clock.
       const remaining=noBar?null:age*left/drop;
-      if (!noBar && !(remaining<=60000-age)) return false;
+      if (!noBar && !(remaining<=60000-age)) return "projection";
       const extra=Math.min(60000-age,noBar?10000:Math.max(4000,Math.ceil(remaining*1.5)));
       fight.finishBy=c.now+extra;
       if (!noBar) fight.finishLeft=left;
       emit("fight-progress",{ms:age,extra,...(noBar?{damageOnly:true}:
         {left:Math.round(100*left),expectedMs:Math.round(remaining)}),...(c.lastPenalty && {vitae:c.lastPenalty})});
     }
-    return c.now<fight.finishBy;
   }
   function losing(locked) {
     const age=c.now-fight.start;
@@ -1953,7 +1962,10 @@ export function drivePlayer(c) {
         fight.fallAt=c.now;
       }
     }
-    if (age>35000) return !finishing(locked,age);
+    if (age>35000) {
+      fight.finishStop=finishStop(locked,age);
+      return !!fight.finishStop;
+    }
     const loss=fight.startHp-hp();
     const winning=locked.targetHp>=0 && fight.targetHp-locked.targetHp>Math.max(.1,loss);
     if (locked.level) return loss>=.32 && hp()<=.7 && !winning;
@@ -1985,7 +1997,7 @@ export function drivePlayer(c) {
     // can justify using the rest of the original eight-second window.
     // Never authorize a new fight or borrow a past opponent's results.
     if (age>=8000 || c.lastPenalty || m.lossAt!=null || hp()<.9 || stam()<.6 ||
-        locked.distance>=5 || !combat.underAttack() || !study.unhurtExchange(locked,fight.start) ||
+        locked.distance>=5 || !combat.underAttack() || study.exchangeStop(locked,fight.start) ||
         !combat.recentAttacker(h.TryGetObjectName(locked.guid))) return true;
     if (!fight.defending) {
       fight.defending=true;
@@ -2172,9 +2184,14 @@ export function drivePlayer(c) {
       if (depleted() && hp()<.8 && isOutdoorCell(pose.objCellId))
         escape.near=live.filter(p=>p.kind==="creature" && p.wcid &&
           (p.distance<=12 || p.guid===escape.foe)).slice(0,6).map(p=>[p.guid,p.wcid]);
-      const exchange=locked && study.exchange(locked);
+      const exchange=locked && study.exchange(locked,!!fight?.finishStop);
       if (exchange?.ms>=35000 && locked.targetHp>=0 && locked.targetHp<=1)
         exchange.left=Math.round(locked.targetHp*100);
+      if (exchange && fight?.finishStop) {
+        exchange.stop=fight.finishStop;
+        if (fight.fallAt<=c.now) exchange.barMs=c.now-fight.fallAt;
+        if (fight.finishBy) exchange.remainingMs=Math.max(0,fight.finishBy-c.now);
+      }
       fieldPlan.loss();
       const cause=failed?"challenge":risk ?
         (levelOf(locked)>Math.max(m.level+1,1.2*m.level)?"level":"exchange") :
@@ -2330,8 +2347,29 @@ export function drivePlayer(c) {
     }
   };
 
-  function supply() {
-    const vital=hp()<.8?1:stam()<.45?3:null;
+  // A moderate wound can leave a traveller below the ordinary
+  // exploration threshold for minutes. At a quiet break compare one
+  // known charge against the time already lost and the urgent reserve.
+  function travelCare(mode) {
+    if (mode!==1 || !(hp()>=.8 && hp()<.9 && stam()>=.8) || c.goal || rest ||
+        !(c.now-stableSince>=45000 && c.now-quietSince>=10000 && c.now-m.metrics.lastXpMs>=60000) ||
+        m.lossAt!=null || m.recoveringSince!=null || m.recentDeaths?.some(at=>c.now-at<120000) ||
+        blocked("travelCare") || !isOutdoorCell(h.snap.pose.objCellId) || h.snap.pose.cellResolved===false ||
+        router.state==="PORTAL" || !safeToReplenish() || social.seeking() ||
+        !h.UseItemOnTarget || !h.GetPlayerId?.()) return;
+    const r=c.measuredReserve();
+    // One use costs at most one expected success and half a health
+    // pool under the reserve model. Keep the emergency margin intact.
+    if (!(r?.charges>=r.successes && r.successes>=13 && r.pools>=3.5)) return;
+    const pool=c.stats.vitals[1];
+    const best=care.choose(known,1,false,row=>row.targetedKit && !blocked("heal:"+row.guid));
+    const q=best?.q;
+    if (!(q?.n>=1 && q.reliability>=.8 && q.power>=.95*pool.max-pool.current &&
+        q.ms>0 && q.ms<=.1*(c.now-stableSince))) return;
+    return best;
+  }
+  function supply(extra) {
+    const vital=(extra || hp()<.8)?1:stam()<.45?3:null;
     if (!vital) return false;
     const urgent=!!(escape || combat.underAttack() || study.hitAfter(c.now-4000,4000) ||
       (vital===1?hp()<.5:stam()<.2));
@@ -2342,10 +2380,15 @@ export function drivePlayer(c) {
       if (slot===1) careRetry=undefined;
       issue({kind:"heal",key,item:row.guid,kit,vital:slot,before:c.stats.vitals[slot].current,
         ...(forKit && {forKit:true}),
+        ...(extra && {travelCare:true,stableMs:c.now-stableSince}),
         treatment:care.begin(row,urgent,count),
         ...(escape && {retreat:true}),...(kit && {toolWcid:row.wcid}),...again,
         count:kit?row.charges:row.stackSize},()=>kit?h.UseItemOnTarget(row.guid,h.GetPlayerId()):h.UseObject(row.guid));
       return true;
+    }
+    if (extra) {
+      m.cooldown.travelCare=c.now+300000;
+      return use(extra.row,false,extra.count);
     }
     const best=care.choose(known,vital,urgent,row=>!blocked("heal:"+row.guid) && (!row.targetedKit || stam()>=.1));
     if (best) return use(best.row,false,best.count);
@@ -2578,7 +2621,7 @@ export function drivePlayer(c) {
             d>4 && visits.browsed() && !social.seeking())) return;
       if (!field && g.accessLead) g={...g,accessLead:false};
       if (returning && g.untried) return;
-      if (g.untried && g.kind==="portal" && !g.fieldSurvey) {
+      if (g.untried && g.kind==="portal") {
         const similar=visits.resemblance(g.key,g);
         if (similar) {
           g={...g,similar};
@@ -2782,9 +2825,19 @@ export function drivePlayer(c) {
           !blocked("scout:"+tile(p)));
         if (room) add({...point(room,"scout"),paidRoom:true},64);
       }
-      const free=!redirect && !escape && !rest && !loading && !m.pending && !combat.locked &&
-        !combat.underAttack() && !returns.length && !social.interested(committed) && !social.lootTask() &&
+      // A route from a previous life can predate a whole room of
+      // freshly inspected alternatives. Keep that route in the list
+      // while the other exits compete. Preserve priority for recovery.
+      const optional=!redirect && !escape && !rest && !m.pending && !combat.locked &&
+        !combat.underAttack() && !social.interested(committed) && !social.lootTask() &&
         !options.some(g=>g.objective || g.interaction || g.contact || g.recheck);
+      const compare=optional && returns.length && !street && !stranded && !shop && !busyLoot() &&
+        !c.goal && m.lossAt==null && m.recoveringSince==null && c.pack().kitUses>=6 &&
+        c.lastPenalty<20 && !m.recentDeaths?.some(at=>c.now-at<600000) &&
+        travelReady() && pose.cellResolved!==false && !(m.danger[tile(pose)]>c.now) &&
+        !live.some(p=>p.kind==="creature" && p.distance<48) && visits.comparingExits(pose);
+      if (compare && !visits.leave()) return;
+      const free=optional && !loading && (!returns.length || compare && reachable);
       if (free && delay==="blocked street" && !shop && !busyLoot() && !coolingExit &&
           !options.some(g=>g.guid || g.plan) && !blocked("recall") &&
           typeof h.RecallToLifestone==="function" && h.GetCurrentCombatMode()===1 &&
@@ -3043,11 +3096,22 @@ export function drivePlayer(c) {
       const limit=Math.min(54,g.distance)+.01;
       const provisioned=(!c.lastPenalty || intent?.overmatched && c.lastPenalty<15) &&
         hp()>=.95 && supplied;
-      if (stam()>=.65 || entrance)
-        g=frontierChoice(g,ranked,m,pose,c.now,p=>(!short || p.distance<=limit) &&
-          !crossings(pose,p,avoid,short?(restoring?48:24):18) && !crossesOpening(pose,p,openings),
-          lead,provisioned?model.siteLevel:undefined,hard,
+      if (stam()>=.65 || entrance) {
+        // A momentary loss of sight should not invite a walk straight
+        // back through the last interruption. Rank only the remaining
+        // clear steps against the original bearing and the same clock.
+        let screened=0;
+        const clear=p=>{
+          if (short && !(p.distance<=limit) || crossings(pose,p,avoid,short?(restoring?48:24):18) ||
+              crossesOpening(pose,p,openings)) return false;
+          if (!entrance || !interruptedWalks.crosses(c.now,pose,p)) return true;
+          screened++;
+          return false;
+        };
+        g=frontierChoice(g,ranked,m,pose,c.now,clear,lead,provisioned?model.siteLevel:undefined,hard,
           {session:h.s,track,intent,pocket:interruptedWalks.leftBehind(c.now,pose,m)});
+        if (screened && g.frontier?.entrance) g.frontier.screened=screened;
+      }
       if (recovering && g.frontier) g.frontier.recovering=true;
     } else if (freeChoice && c.lastPenalty>=20 && m.vitae===c.lastPenalty &&
         g?.kind==="scout" && fieldWalk(g) && !g.relief && !g.narrow && !g.hazard &&
@@ -3425,11 +3489,12 @@ export function drivePlayer(c) {
       const clearance=(g.frontier?.block!=null || g.frontier?.entrance || g.frontier?.continuing || g.avoidedRecent || g.detourHeading ||
         !g.narrow && needsSpace()) && isFreeWalk(g) ? 48 : 14;
       if (crossings(pose,step,hard,clearance,g.challenge && g.guid)) {
-        if (clearance===48 && fieldWalk(g) && !g.frontier?.entrance) {
-          const free=isFreeWalk(g) && !g.relief && !g.frontier?.supplier &&
+        if (clearance===48 && fieldWalk(g)) {
+          const entrance=!!g.frontier?.entrance;
+          const free=!entrance && isFreeWalk(g) && !g.relief && !g.frontier?.supplier &&
             !g.frontier?.fieldReturn && !g.frontier?.continuing;
           g.obstructions=interruptedWalks.mark(c.now,pose,step,hard,
-            free ? p=>fieldPlan.obstruct(pose,p) : undefined);
+            free ? p=>fieldPlan.obstruct(pose,p) : undefined,entrance);
           if (g.obstructions && g.frontier?.block!=null)
             g.frontierDelay=deferFrontier(m,pose,g,c.now);
         }
@@ -3829,7 +3894,7 @@ export function drivePlayer(c) {
       if (c.goal) c.goal.moving=false;
       return;
     }
-    if (supply()) return;
+    if (supply(travelCare(mode))) return;
     if (m.armorTrial && armor.step(items,known,!rest && !shop && !combat.locked && !combat.underAttack() &&
         !busyLoot() && h.GetCurrentCombatMode()===1 && router.state!=="WALK" && hp()>=.9 && stam()>=.7 &&
         !live.some(p=>p.kind==="creature" && p.distance<24))) return;
