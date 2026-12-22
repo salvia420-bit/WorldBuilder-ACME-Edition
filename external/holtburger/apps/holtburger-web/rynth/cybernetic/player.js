@@ -584,17 +584,6 @@ export function drivePlayer(c) {
       }
       else unknown.push(row);
     }
-    // Healing and retreat can break a lock while the player still takes
-    // damage. Use matched defensive observations for new voluntary
-    // encounters while preserving ongoing fights and self-defence.
-    if (freePull() && !rest && m.training?.samples) for (const p of outdoorFoes) {
-      if (p.avoid || p.guid===c.goal?.guid) continue;
-      const mode=training.costly(p);
-      if (mode && !social.seeking(p.wcid) && !social.wantsHunt(p.guid)) {
-        p.costly=mode;
-        seen.get(p.guid).costly=mode;
-      }
-    }
     companyRisk=peerGroup(outdoorFoes,m.level);
     observeRestPressure(pose);
     const attacker=unknown.length && combat.underAttack() &&
@@ -663,6 +652,19 @@ export function drivePlayer(c) {
       }
     }
     if (priority>=2) request(candidate);
+    // Use the current pack, even when the last charge just disappeared.
+    // Neither price applies to an active lock or close defence.
+    if (outdoorFoes.length && freePull() && !rest) {
+      const vulnerable=c.lastPenalty || depleted();
+      for (const p of outdoorFoes) {
+        if (p.avoid || p.guid===c.goal?.guid) continue;
+        const mode=training.costly(p) || vulnerable && study.retreatCost(p);
+        if (mode && !social.seeking(p.wcid) && !social.wantsHunt(p.guid)) {
+          p.costly=mode;
+          seen.get(p.guid).costly=mode;
+        }
+      }
+    }
     hard=live.filter(hazardous);
     book.scan(c.now,items,known);
     // An entrance can leave sight before a long pack inspection ends.

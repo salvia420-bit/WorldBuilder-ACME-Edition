@@ -505,14 +505,32 @@ export function encounters(c,onAttack) {
       v[index.bouts]===v[index.paid] && !v[index.danger] && !v[index.health] &&
       !v[index.retreats] && !v[index.deaths] && !v[index.lost]);
   }
+  function withdrawals(actor) {
+    const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
+    const row=db.profiles[keyOf(actor.wcid,mode)];
+    if (mode && valid(row,c.now,c.stats?.level,actor.level ?? actor.estimate) &&
+        row.level===c.stats.level && row.v[index.retreats]>0 &&
+        row.v[index.retreats]===row.v[index.bouts] && !row.v[index.paid]) return row;
+  }
   // A retreat alone says little about an opponent. Require a matched
   // hit of the same kind and no wins or interrupted locks in this record.
   function onlyRetreats(actor,channel) {
-    const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
-    const row=db.profiles[keyOf(actor.wcid,mode)];
-    return !!(mode && valid(row,c.now,c.stats?.level,actor.level ?? actor.estimate) &&
-      row.level===c.stats.level && c.now-row.at<1800000 && row.sources?.[channel]?.[0]>0 &&
-      row.v[index.retreats]>0 && row.v[index.retreats]===row.v[index.bouts] && !row.v[index.paid]);
+    const row=withdrawals(actor);
+    return !!(row && c.now-row.at<1800000 && row.sources?.[channel]?.[0]>0);
+  }
+  // Rank comparisons reset as equipment and effects change. The time
+  // needed to recover from several failed fights is still a cost when
+  // the character is depleted. Use only hits matched during the lock.
+  function retreatCost(actor) {
+    const level=actor.level ?? actor.estimate, known=m.types?.[actor.wcid];
+    if (!(level>0) || known?.level!==level || known.variable) return;
+    const row=withdrawals(actor), pool=c.stats?.vitals?.[1]?.max;
+    if (!row || row.v[index.retreats]<2 || !(pool>0)) return;
+    for (const kind in row.sources) {
+      const [hits,evades,resists,misses,damage]=row.sources[kind];
+      if (hits>=3 && damage>=.5*pool && damage>=.15*pool*hits &&
+          damage*16>=pool*(hits+evades+resists+misses)) return kind;
+    }
   }
   // Only compare already eligible, same-level alternatives close in the
   // existing ranking. Do not add a second XP bonus to the overall score.
@@ -640,7 +658,7 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,
-    checking,unhurtExchange,steadyDefence,onlyRetreats,inexpensiveDefence,cheapWins,
+    checking,unhurtExchange,steadyDefence,onlyRetreats,retreatCost,inexpensiveDefence,cheapWins,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

@@ -13007,3 +13007,93 @@ test("a lost lock under fresh fire with no care can start an earlier outdoor ret
       ["depleted","unknown"].includes(mode),mode);
   }
 });
+
+function repeatedRetreats(mode) {
+  const rows={4:{name:"Azure",wcid:381,flags:20,distance:17,level:13}};
+  const f=scene(rows),{c,h,memory:m,tick,combat}=f, study=c.encounters;
+  combat.mode=2;
+  const start=100000;
+  m.kitTypes.push(63);
+  if (mode==="supplied" || mode==="penalty") c.pack=()=>({free:10,kitUses:6});
+  c.stats.skills={701:{training:2,base:19,current:24,ranks:6}};
+  h.TryGetPracticeSkills=()=>[{id:701,description:"Resist spells."}];
+  h.TryGetVitae=()=>mode==="penalty"?.95:1;
+  tick(start);
+  if (mode==="estimate") delete rows[4].level;
+  const count=mode==="once"?1:2;
+  let end;
+  for (let i=0;i<count;i++) {
+    const at=start+5000*i, actor={guid:4,wcid:381,level:rows[4].level,at};
+    tick(at);
+    study.track(actor);
+    for (let j=0;j<2;j++) {
+      const label=mode==="unmatched" && i?"Other":"Azure";
+      const damage=mode==="low"?13:mode==="minimum"?15:20;
+      if (mode==="mixed" && i) study.event({kind:K.COMBAT_EVENT,text:JSON.stringify({
+        type:"damageTaken",attackerName:label,damage})});
+      else study.event({kind:K.CHAT_RECEIVED,u32b:5,text:label+" burns you for "+damage+" points with a spark."});
+    }
+    for (let j=0;j<8;j++)
+      study.event(mode==="resisted"?{kind:K.CHAT_RECEIVED,u32b:5,text:"You resist the spell cast by Azure."}:
+        {kind:K.COMBAT_EVENT,text:JSON.stringify({type:"evadedAttacker",attackerName:"Azure"})});
+    c.now+=500;
+    study.finish("retreats");
+    end=c.now;
+  }
+  if (["lost","wins","deaths"].includes(mode)) {
+    study.track({guid:4,wcid:381,level:13,at:c.now});
+    study.finish(mode);
+  }
+  if (mode==="style") h.GetCurrentCombatMode=()=>8;
+  if (mode==="wrong level") rows[4].level++;
+  if (mode==="other type") rows[4].wcid++;
+  if (mode==="variable") m.types[381].variable=true;
+  if (mode==="level up") c.stats.level++;
+  if (mode==="missing") delete m.encounters.profiles["381/2"].sources;
+  if (mode==="more health") c.stats.vitals[1]={current:160,max:160};
+  c.stats.skills[701].current--;
+  const now=end+(mode==="expired"?3600000:2700000);
+  if (mode==="future") m.encounters.profiles["381/2"].at=now+1;
+  if (mode==="locked") combat.locked=4;
+  if (mode==="committed") c.goal={kind:"hunt",guid:4,wcid:381,key:"creature:381",start:now-500,xp:0};
+  if (mode==="defending") combat.attacker=4;
+  tick(now);
+  return {...f,now,rows};
+}
+
+test("repeated costly withdrawals protect a depleted player through a change of defence",()=>{
+  for (const mode of ["empty","penalty","estimate","minimum","once","mixed","low","unmatched","resisted",
+      "expired","future","style","wrong level","other type","variable","level up","more health","missing",
+      "wins","lost","deaths","supplied","locked","committed","defending"]) {
+    const {combat,c,memory:m}=repeatedRetreats(mode);
+    const avoid=["empty","penalty","estimate","minimum"].includes(mode);
+    assert.equal(!!c.fieldContext().costly,avoid,mode);
+    if (avoid) {
+      assert.equal(combat.allowTarget(4,17),false,mode);
+      assert.equal(m.cooldown["risk:381"],undefined);
+      combat.attacker=4;
+      assert.equal(combat.allowTarget(4,3),true,mode);
+    }
+    if (["supplied","committed","defending","locked"].includes(mode))
+      assert.equal(combat.allowTarget(4,3),true,mode);
+  }
+});
+
+test("the current kit appraisal controls repeated withdrawal caution immediately",()=>{
+  const fresh=repeatedRetreats("empty"), {now,inventory}=fresh;
+  const kit={guid:97,wcid:76,flags:0x10000,itemType:128,stackSize:1,equipMask:0};
+  inventory.push(kit);
+  let charges=2;
+  fresh.h.TryGetObjectAppraisal=guid=>guid===97?{guid,identifySuccess:true,properties:{
+    ints:{Structure:charges,BoosterEnum:2},floats:{HealkitMod:1}}}:null;
+  fresh.tick(now+500);
+  assert.equal(fresh.c.fieldContext().costly,undefined);
+  charges=0;
+  fresh.tick(now+1000);
+  assert.equal(fresh.c.fieldContext().costly,true);
+  assert.equal(fresh.combat.allowTarget(4,17),false);
+  charges=1;
+  fresh.tick(now+1500);
+  assert.equal(fresh.c.fieldContext().costly,undefined);
+  assert.equal(fresh.combat.allowTarget(4,17),true);
+});
