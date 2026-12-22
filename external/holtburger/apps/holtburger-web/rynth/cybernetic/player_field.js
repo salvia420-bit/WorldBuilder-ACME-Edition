@@ -1,4 +1,5 @@
 import { isEnvCellId, landblockOf, worldXY } from "../nav_frame.js";
+import { MinHeap } from "../indoor_router.js";
 import { openSea, crossesSea } from "../../app/terrain_water.js";
 import { distance, emptyTrail, outdoorTile, trailOverlap } from "./trail.js";
 import { roomToExplore } from "./player_encounters.js";
@@ -841,6 +842,59 @@ function dryBend(m,x,y,now,session,lead,avoid,track) {
   }
 }
 
+// A direct bearing may repeatedly lead to the wrong side of a ridge.
+// Price a short connection to the ground occupied near an active
+// entrance. This only influences an already admissible scouting step.
+function sightLine(m,x,y,now,lead,avoid,session,track) {
+  if (!(lead?.trailMs>0 && lead.d>72 && lead.d<=384 && track?.length) ||
+      lead.repeat || lead.continuing || lead.supplier || lead.fieldReturn || lead.allowance) return;
+  const p=m.discovery.openings?.[lead.key], foot=p?.foot;
+  const from=Math.max(0,now-6*3600000,m.recentDeaths?.at(-1) ?? 0);
+  if (!foot || p.at!==p.triggerAt || p.inactiveAt!=null || !(p.at>from && p.at<=now &&
+      foot.at>from && now-foot.at>=30000 && Math.abs(foot.z-p.z)<=6 && distance(foot,p)<=60) ||
+      isEnvCellId(p.objCellId) || isEnvCellId(foot.objCellId) || m.danger[tileOf(p)]>now || !m.visits) return;
+  const [tx,ty]=position(p), [fx,fy]=position(foot), stop=tileOf(foot), tail=distance(foot,p);
+  if (!(Math.hypot(tx-lead.x,ty-lead.y)<1 && m.visits[stop]>=foot.at-5000)) return;
+  const pace=walkingCost(track,now);
+  if (!(pace>0)) return;
+  const cap=Math.min(lead.trailMs/(1.3*pace),lead.d*1.75);
+  if (cap<lead.d) return;
+  const start={x,y,i:Math.floor(x/24),j:Math.floor(y/24),walk:0};
+  const open=new MinHeap(), best=new Map([[start.i*2048+start.j,0]]);
+  open.push(start,0);
+  // Limit both time and memory, including on densely explored maps.
+  for (let n=0;n<80 && open.size;n++) {
+    const q=open.pop();
+    if (q.walk!==best.get(q.i*2048+q.j)) continue;
+    if (q.stop) {
+      let aim=q;
+      while (aim.prev!==start && aim.walk>74) aim=aim.prev;
+      const d=Math.hypot(aim.x-x,aim.y-y);
+      if (d>=30 && aim.walk>=36 && !crossesSea(session,x,y,aim.x,aim.y))
+        return {x:aim.x,y:aim.y,d,metres:Math.round(q.walk+tail)};
+      return;
+    }
+    for (let i=q.i-1;i<=q.i+1;i++) for (let j=q.j-1;j<=q.j+1;j++) {
+      if (i<0 || j<0 || i>=8*side || j>=8*side || i===q.i && j===q.j) continue;
+      const mark=i*2048+j, key=i+","+j, at=m.visits[key];
+      if (!(at>from && at<=now+1) || m.danger[key]>now) continue;
+      const last=key===stop, u=last?fx:24*i+12, v=last?fy:24*j+12;
+      const walk=q.walk+Math.hypot(u-q.x,v-q.y);
+      if (walk>=(best.get(mark) ?? Infinity)) continue;
+      const price=walk+Math.hypot(u-fx,v-fy);
+      if (price+tail>cap) continue;
+      const b=(i>>3)*256+(j>>3), row=m.strategy?.blocks?.[b];
+      if (!knownBlock(m.discovery.blocks,b) || crossesSea(session,q.x,q.y,u,v) ||
+          avoid.some(([a,b])=>closesOn(u-q.x,v-q.y,a-q.x,b-q.y,48)) ||
+          row && row.level===m.level && row.at>from && row.at<=now &&
+            (row.deaths || row.retreats>=2 && row.retreats>row.paid)) continue;
+      if (best.size>=192 || open.size>=192) return;
+      best.set(mark,walk);
+      open.push({x:u,y:v,i,j,walk,prev:q,stop:last},price);
+    }
+  }
+}
+
 // Read back the actual path, not the last two destinations. Only an
 // uninterrupted out-and-back in the same narrow corridor qualifies.
 function retraced(track,now,start,x,y,u,v) {
@@ -876,6 +930,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   const avoid=outdoorWarnings(m,now);
   for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
   const bend=dryBend(m,x,y,now,session,lead,avoid,track);
+  const line=!bend && sightLine(m,x,y,now,lead,avoid,session,track);
   const goal=bend || lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,context.pocket,track);
   if (!goal) return first;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
@@ -901,7 +956,12 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     const harvest=!lead && intent?.mode==="hunt";
     const newGround=harvest ? (!recent && block===intent.block ? 54 : 0) :
       fresh ? 180+36*(intent?.expansion || 0) : 0;
-    const score=newGround+gain-(recent?28:0)+Math.max(-10,Math.min(10,(g.score || 0)*.3));
+    // A useful turn must still fit an ordinary clear step, pass the
+    // original progress test and bring us close to the observed trail.
+    const gapToLine=line && Math.hypot(u-line.x,v-line.y);
+    const along=line && gapToLine<24 && Math.hypot(u-x,v-y)<=54.01 ?
+      Math.min(42,Math.max(0,line.d-gapToLine)) : 0;
+    const score=newGround+gain+along-(recent?28:0)+Math.max(-10,Math.min(10,(g.score || 0)*.3));
     // The usual ten-metre progress allowance can leave the only
     // acceptable step pointing back at the same patch. Keep a clear
     // side step for that case, even if it briefly gives up progress.
@@ -923,6 +983,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(lead?.continuing && {continuing:true}),
       ...(lead?.inspect && {reinspect:true}),
       ...(bend && {shore:bend.metres}),
+      ...(along>0 && {trailMetres:line.metres}),
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score;
   }

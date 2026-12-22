@@ -14,6 +14,69 @@ const id=(wcid,cell)=>"portal:"+wcid+":"+cell;
 export function transferBook(c,outdoorLanding) {
   const m=c.memory;
 
+  // The landing itself can be a quiet patch of ground. Follow one
+  // continuous outdoor interval from a witnessed connection. Keep
+  // its receipts separate from the room, spell and ground ledgers.
+  let field;
+  function interrupt() {field=undefined;}
+  function startField(t,out,result) {
+    if (!m.level || m.level!==result.level || result.paid || !Number.isSafeInteger(result.inside) ||
+        !(result.inside>0 && result.inside<REVIEW_MS && c.now>=out.at && c.now-out.at<=120000) ||
+        out.life!==m.metrics.deaths) return;
+    field={key:t.exit.key,out,level:m.level,inside:result.inside,seen:c.now,
+      xp:0,paid:0,best:0,retreats:0};
+  }
+  function follow(pose,hp) {
+    const f=field;
+    if (!f) return;
+    const out=f.out, age=c.now-out.at;
+    if (!(age>=0 && c.now>=f.seen && c.now-f.seen<=10000 && m.level===f.level &&
+        m.portals[f.key]===out && out.life===m.metrics.deaths && hp>=.6 &&
+        pose?.cellResolved!==false && outdoorLanding(pose?.objCellId))) return interrupt();
+    f.seen=c.now;
+    f.here=pose.objCellId;
+    if (age<REVIEW_MS) return;
+    interrupt();
+    if (!(f.mixed && f.paid>=6 && f.last>=c.now-REVIEW_MS/2 && f.retreats<2)) return;
+    const rows=m.transferFields ??= {};
+    const row=rows[f.key]={at:c.now,arrival:out.at,cell:out.cell,level:f.level,
+      ms:age+f.inside,paid:f.paid,xp:f.xp,best:f.best,last:f.last,retreats:f.retreats};
+    const keys=Object.keys(rows);
+    if (keys.length>16) delete rows[keys.reduce((a,b)=>rows[a].at<=rows[b].at?a:b)];
+    c.emit("transfer-field",{ms:row.ms,paid:row.paid,linked:row.xp,retreats:row.retreats});
+  }
+  function receipt(e) {
+    const f=field;
+    if (!f || !(e?.wcid && Number.isSafeInteger(e.gain) && e.gain>0 &&
+        Number.isSafeInteger(f.xp+e.gain) && c.now-f.out.at<REVIEW_MS && c.now>=f.seen &&
+        c.now-f.seen<=2000 && f.here && e.pose?.objCellId===f.here && e.pose.cellResolved!==false &&
+        (e.level==null || e.level===f.level))) return;
+    const block=f.here>>>16;
+    f.first ??=block;
+    if (block!==f.first) f.mixed=true;
+    f.paid++;
+    f.xp+=e.gain;
+    f.best=Math.max(f.best,e.gain);
+    f.last=c.now;
+  }
+  function caution(death) {
+    if (!field) return;
+    if (death || ++field.retreats>=2) interrupt();
+  }
+  // Discount the best single win and the whole time in transit. A
+  // change of landing, level or crossing retires the comparison.
+  function fieldPays(key,out,prior) {
+    const r=m.transferFields?.[key];
+    if (!r || ![r.xp,r.best,r.paid,r.retreats,r.cell,r.level].every(Number.isSafeInteger) ||
+        !(prior>0 && r.arrival===out.at && r.cell===out.cell && r.level===m.level &&
+        r.at<=c.now && r.at-out.at>=REVIEW_MS && r.at-out.at<=REVIEW_MS+10000 &&
+        r.ms>r.at-out.at && r.ms<2*REVIEW_MS+10000 && r.paid>=6 && r.xp>r.best && r.best>0 &&
+        r.best>=r.xp/r.paid && r.retreats>=0 && r.retreats<2 && r.last<=r.at &&
+        r.last>=r.at-REVIEW_MS/2)) return false;
+    const q=groundQuote({...r,xp:r.xp-r.best},prior,c.now);
+    return !!q && q.confidence>=.5 && q.value>prior;
+  }
+
   function available(key,wcid,cell) {
     const a=m.portalFacts?.[key];
     return a?.wcid===wcid && fresh(a.at,c.now) && c.portalBook.allows(key) &&
@@ -35,7 +98,8 @@ export function transferBook(c,outdoorLanding) {
     const quote=prior>0 && current && groundQuote(row,prior,c.now);
     if (current && (row.deaths || row.retreats>=2 && row.retreats>row.paid) ||
         quote && row.retreats && quote.risk>=.5*quote.estimate) return;
-    const paid=!!(quote && quote.confidence>=.5 && quote.value>prior && !row.dry);
+    const paid=!!(quote && quote.confidence>=.5 && quote.value>prior && !row.dry) ||
+      fieldPays(key,known,prior);
     return {key,block,paid,back:d<120,d,at:known.at};
   }
   // A new handle for the same portal type does not make a new choice.
@@ -132,6 +196,7 @@ export function transferBook(c,outdoorLanding) {
     const keys=Object.keys(rows);
     if (keys.length>12) delete rows[keys.reduce((a,b)=>rows[a].at<=rows[b].at?a:b)];
     c.emit("transfer-learned",{...q,inside:result.inside});
+    startField(t,out,result);
   }
   // Price exploration in walking time. A paid hunt has its own quote
   // and always outranks an optional search. A long approach, a busy
@@ -217,5 +282,5 @@ export function transferBook(c,outdoorLanding) {
     }
     return best;
   }
-  return {survey,ready,comparing,rank,finish,value,resemblance};
+  return {survey,ready,comparing,rank,finish,value,resemblance,follow,receipt,caution,interrupt};
 }

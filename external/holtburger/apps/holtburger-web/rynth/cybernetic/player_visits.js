@@ -152,6 +152,7 @@ export function portalVisits(c) {
   }
   function paid(e) {
     if (!(e.gain>0 && e.wcid && e.pose?.objCellId)) return;
+    transfers.receipt(e);
     finishWithdrawal("combat");
     if (!trip) {
       if (!outdoors(e.pose)) {
@@ -278,6 +279,7 @@ export function portalVisits(c) {
     return crossed;
   }
   function landed(g,cell) {
+    transfers.interrupt();
     finishWithdrawal("transfer");
     views.clear();
     local=undefined;
@@ -312,6 +314,7 @@ export function portalVisits(c) {
         {approachXp:search.earned,approachPaid:search.paid})});
   }
   function observe(pose,hp,stamina,quiet,withdrawing=false,defender) {
+    transfers.follow(pose,hp);
     if (lead && outdoors(pose)) measureSearch(pose,hp,stamina,quiet,defender);
     if (withdrawal) observeWithdrawal(pose,withdrawing,quiet?undefined:defender);
     for (const [key,v] of views) if (!sameInterior(v.cell,pose) || c.now-v.at>1800000) views.delete(key);
@@ -385,6 +388,7 @@ export function portalVisits(c) {
       rate:pace(trip.xp,c.now-trip.start),comparison:Math.round(trip.comparison)});
   }
   function caution(death=false,foe,cost) {
+    transfers.caution(death);
     if (lead) endSearch("danger",foe);
     m.cooldown.surveyPortal=c.now+120000;
     if (trip) {
@@ -759,6 +763,8 @@ export function portalVisits(c) {
       // Once in sighting range ordinary local choices handle the last
       // few metres. Never turn the old position into a contact leg.
       if (r.d<=48) return;
+      if (!lead.repeat && !lead.fieldSurvey && db.openings?.[r.key]?.foot && r.d>72 && r.d<=384)
+        r.trailMs=lead.budget-(c.now-lead.start);
       return r;
     }
     let best,score=-Infinity;

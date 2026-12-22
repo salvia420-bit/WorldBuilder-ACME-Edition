@@ -717,6 +717,16 @@ export function discovery(c) {
       return;
     }
     const closer=room && (!old?.viewpoint || distance(pose,p)+6<distance(old.viewpoint,p));
+    // Record an actual nearby approach at about the same elevation.
+    // A trigger seen over a cliff is useful as a bearing, but is poor
+    // evidence for returning by the same side. Keep one point per site.
+    let foot=!room && !moved && old?.foot;
+    if (foot && !(foot.at<=c.now && c.now-foot.at<priceMemory &&
+        foot.at>(m.recentDeaths?.at(-1) ?? 0))) foot=undefined;
+    const cell=pose?.objCellId&65535;
+    if (!room && survey && active===true && cell>=1 && cell<=64 &&
+        pose.cellResolved!==false && Math.abs(pose.z-p.z)<=6 && distance(pose,p)<=60 &&
+        (!foot || distance(pose,p)+3<distance(foot,p))) foot={...pos(pose),at:c.now};
     if (!old || moved || closer || c.now-old.at>=30000 || min!==old.min || max!==old.max) {
       const viewpoint=room && (moved || closer ? pos(pose) : old.viewpoint);
       rows[key]={...pos(p),min,max,at:c.now,...(room && {viewpoint})};
@@ -726,6 +736,7 @@ export function discovery(c) {
     }
     if (active===true) {
       delete rows[key].inactiveAt;
+      if (foot) rows[key].foot=foot;
       // An appraisal can arrive even for a decorative object. Keep
       // evidence of an actual trigger separate from access and use.
       if (!room && survey) rows[key].triggerAt=rows[key].at;
@@ -733,6 +744,7 @@ export function discovery(c) {
     if (active===false) {
       rows[key].inactiveAt=c.now;
       delete rows[key].triggerAt;
+      delete rows[key].foot;
     }
     delete glimpses[key];
   }

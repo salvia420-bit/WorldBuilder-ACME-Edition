@@ -21381,3 +21381,219 @@ test("a long quiet recovery can spend one proven surplus charge at a free outdoo
     c.detach();
   }
 });
+
+test("a confirmed connection can reach productive ground beyond its landing without paying the room",async t=>{
+  for (const mode of ["full","slow","outlier","one region","few","early only","death","two retreats","one retreat",
+      "interrupted","cell","teleport","wound","late","wrong level","new level","different","replaced","stale",
+      "danger","lost permission","price","scattered","invalid","new crossing","changed quote","missing","unmeasured","overflow"]) {
+    const f=await transferScene(t),{memory:m,c,key,pose,events,calls}=f;
+    const k=c.goal.key,dest=leaveTransfer(f),out=m.portals[k],at=out.at,r=m.portals[key];
+    for (let dt=7000;dt<REVIEW_MS+10000;dt+=5000) {
+      if (mode==="interrupted" && dt>160000 && dt<235000) continue;
+      c.now=at+dt;
+      const block=mode==="one region"?1:1+Math.floor(dt/320000);
+      Object.assign(pose,dest,{objCellId:dest.objCellId+65536*block});
+      if (dt===207000) {
+        if (mode==="death") c.voyages.caution(true);
+        if (mode==="two retreats") {c.voyages.caution();c.voyages.caution();}
+        if (mode==="one retreat") c.voyages.caution();
+        if (mode==="cell") pose.cellResolved=false;
+        if (mode==="teleport") c.arrived(dest.objCellId);
+        if (mode==="replaced") m.portals[k]={...out};
+        if (mode==="wrong level") m.level++;
+        if (mode==="late") c.now=at-5000;
+      }
+      c.voyages.observe(pose,mode==="wound" && dt===207000?.5:1,1,true);
+      if (dt%50000!==7000 || mode==="few" && dt>120000 || mode==="early only" && dt>460000) continue;
+      const gain=mode==="outlier"?(dt===7000?350000:1):mode==="slow"?10:mode==="invalid"?NaN:2300;
+      const where=mode==="scattered"?dest:pose;
+      if (mode==="unmeasured") c.now+=2200;
+      c.voyages.paid({pose:where,wcid:27,gain,level:m.level});
+    }
+    for (let i=1;i<=9;i++) occupyLandblock(m,{...dest,objCellId:dest.objCellId+i*65536},c.now);
+    m.strategy.plan={reference:32000};
+    const price=()=>c.voyages.transfer(key,r.from);
+    const reference=structuredClone(r.visit);
+    const signal=m.transferFields?.[k];
+    if (mode==="new level") m.level++;
+    if (mode==="different") out.cell+=65536;
+    if (mode==="new crossing") out.at+=2000;
+    if (mode==="stale") c.now+=7*3600000;
+    if (mode==="danger") m.danger[tile(outdoorLanding(out.cell))]=c.now+30000;
+    if (mode==="lost permission") c.portalBook.deny(k,"quest-required");
+    if (mode==="price") m.strategy.plan.reference=200000;
+    if (mode==="changed quote") signal.ms=1800;
+    if (mode==="overflow") signal.xp=Infinity;
+    if (mode==="missing") delete m.strategy.plan;
+    const offer=price(),worthwhile=["full","one retreat"].includes(mode);
+    assert.equal(offer?.paid,worthwhile?1:0,mode);
+    assert.equal(offer?.unknown,3,mode);
+    assert.equal(r.visit.paid,0);
+    assert.equal(r.visit.xp,0);
+    assert.deepEqual(r.visit,reference);
+    assert.equal(out.paid,undefined);
+    assert.equal(out.xp,undefined);
+    assert.equal(calls.length,0);
+    const summaries=events.filter(e=>e.type==="transfer-field");
+    assert.ok(summaries.length<=1);
+    if (worthwhile) {
+      assert.equal(summaries.length,1);
+      assert.equal(summaries[0].paid,26);
+      assert.equal(summaries[0].linked,26*2300);
+      assert.equal(summaries[0].ms,1292000+reference.inside);
+      assert.equal(summaries[0].retreats,+(mode==="one retreat"));
+      assert.equal(signal.best,2300);
+      assert.equal(signal.last,at+1257000);
+    }
+    if (["death","two retreats","interrupted","cell","teleport","wound","late","one region",
+        "early only","few","scattered","invalid","unmeasured","wrong level","replaced"].includes(mode)) {
+      assert.equal(signal,undefined,mode);
+      assert.equal(summaries.length,0,mode);
+    }
+    c.detach();
+  }
+});
+
+test("a recent level approach to an appraised trigger can steer an existing walk along occupied tiles",()=>{
+  for (const mode of ["turn","no trigger","inactive","no view","cliff","old","death","missing step",
+      "replaced","recent danger","creature","retreats","no pace","short budget","repeat","recovery",
+      "continue","narrow","filtered","too long","too close","future","changed","stale step","long step"]) {
+    const {c,pose,now,record,step,memory:m,key,calls}=searchField(0,240);
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const path=(u,v)=>{
+      const p=worldToOutdoorCell(x+u,y+v,pose.z);
+      return {...p,objCellId:p.lb,kind:"scout",distance:Math.hypot(u,v)};
+    };
+    record.triggerAt=record.at;
+    record.foot={...path(-216,24),at:record.at-6000};
+    const track=[-18,-9,0].map((u,i)=>({xy:[x+u,y],at:now+(i-2)*8000}));
+    const marks=[[-1,1],[-2,2],[-3,3],[-4,3],[-5,3],[-6,3],[-7,3],[-8,2],[-9,1],[-10,0]];
+    for (let i=0;i<marks.length;i++) {
+      const [u,v]=marks[i], t=path(u*24,v*24);
+      m.visits[tile(t)]=record.at-6000*(9-i);
+      occupyLandblock(m,t,record.at);
+    }
+    step(now);
+    assert.equal(c.goal?.frontier?.entrance,key);
+    c.finish("success");
+    c.now=now+5000;
+    const lead=c.voyages.direction(pose,track,c.interactions.model.eligibleOpening);
+    assert.ok(lead.trailMs>0 && lead.trailMs<600000);
+    const a=path(-52,0), b=path(-27,mode==="long step"?51:46);
+    const mid=path(-120,72);
+    if (mode==="no trigger") delete record.triggerAt;
+    if (mode==="inactive") record.inactiveAt=now;
+    if (mode==="no view") delete record.foot;
+    if (mode==="cliff") record.foot.z=record.z+10;
+    if (mode==="old") record.foot.at=now-6*3600000;
+    if (mode==="death") m.recentDeaths=[now-500000];
+    if (mode==="missing step") delete m.visits[tile(mid)];
+    if (mode==="stale step") m.visits[tile(mid)]=now-6*3600000;
+    if (mode==="replaced") record.x+=5;
+    if (mode==="recent danger") m.danger[tile(mid)]=now+60000;
+    if (mode==="retreats") (m.strategy ??= {}).blocks={[mid.lb>>>16]:{at:now,level:m.level,paid:1,retreats:3}};
+    if (mode==="no pace") track.length=0;
+    if (mode==="short budget") lead.trailMs=90000;
+    if (mode==="repeat") lead.repeat=true;
+    if (mode==="recovery") lead.allowance=1000000;
+    if (mode==="continue") lead.continuing=true;
+    if (mode==="narrow") b.narrow=true;
+    if (mode==="too long") lead.d=400;
+    if (mode==="too close") lead.d=68;
+    if (mode==="future") record.foot.at=now+10000;
+    if (mode==="changed") lead.key+="!";
+    const g=frontierChoice(a,[a,b],m,pose,c.now,t=>mode!=="filtered" || t!==b,lead,undefined,
+      mode==="creature"?[mid]:[],{track});
+    assert.equal(g===b,mode==="turn",mode);
+    assert.equal(g.frontier.trailMetres>0,mode==="turn",mode);
+    assert.equal(g.frontier.entrance,lead.key);
+    assert.equal(g.kind,"scout");
+    assert.equal(g.guid,undefined);
+    assert.equal(calls.length,0);
+    c.detach();
+  }
+});
+
+test("only personal footing near a live outdoor trigger can guide a later search",()=>{
+  for (const mode of ["ground","cliff","unresolved","far","inactive","no physics","room","inactive later","new ground"]) {
+    const {h,c,now,gate,memory:m,key,pose}=observedEntrance();
+    const p={...h.TryGetObjectPosition(11),...gate,kind:"portal",guid:11};
+    const here={...pose};
+    if (mode==="cliff") pose.z+=12;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="far") pose.x-=90;
+    if (mode==="room") pose.objCellId=0x11010100;
+    c.now=now;
+    h.TryGetObjectState=()=>mode==="no physics"?undefined:mode==="inactive"?0x10:0x0c;
+    c.interactions.model.opening(p,key);
+    if (mode==="inactive later" || mode==="new ground") {
+      c.now+=35000;
+      h.TryGetObjectState=()=>mode==="inactive later"?0x10:0x0c;
+      pose.x=p.x-6;
+      c.interactions.model.opening(p,key);
+    }
+    const foot=m.discovery.openings?.[key]?.foot;
+    assert.equal(!!foot,mode==="ground" || mode==="new ground",mode);
+    if (foot) {
+      assert.equal(foot.at,c.now);
+      assert.equal(foot.x,mode==="ground"?here.x:p.x-6);
+      assert.equal(foot.guid,undefined);
+    }
+    c.detach();
+  }
+});
+
+
+test("a live outdoor entrance on lower ground can use a gentle bend without moving its contact leg",async()=>{
+  const {entranceBend}=await import("../rynth/cybernetic/streets.js");
+  for (const mode of ["lower","upper","flat","missing","unknown strip","unresolved","raised","far",
+      "room","not portal","wall","threat","other portal","changed","lost"]) {
+    const {c,pose,h,step,now,visible,events,rows,calls}=searchField(0,450);
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const slope=(u,v)=>{
+      const d=u-x;
+      if (mode==="unknown strip" && d>16 && d<20) return NaN;
+      const z=Math.max(0,28-7/12*d-7/12*Math.max(0,Math.min(d,48-d)-Math.abs(v-y)));
+      return 1+(mode==="flat"?0:mode==="upper"?28-z:z);
+    };
+    pose.z=slope(x,y);
+    const p={...pose,x:pose.x+36,z:slope(x+36,y)};
+    const s={terrainHeightAt:slope};
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="missing") delete s.terrainHeightAt;
+    if (mode==="raised") p.z+=4;
+    if (mode==="far") p.x+=80;
+    if (mode==="room") p.objCellId=0x33050124;
+    const wall=[[[x+18,y-160],[x+18,y+160]]];
+    const bend=entranceBend(pose,{...p,lb:p.objCellId,portal:mode!=="not portal"},s,
+      ()=>mode==="wall"?wall:[]);
+    const valid=["lower","upper","threat","other portal","changed","lost"].includes(mode);
+    assert.equal(!!bend?.length,valid,mode);
+    if (valid) {
+      visible(36);
+      h.TryGetObjectPosition=guid=>guid===81?p:{...bend.at(-1),objCellId:bend.at(-1).lb};
+      h.TryGetObjectState=()=>12;
+      h.s=s;
+      step(now);
+      step(now+1000);
+      const route=c.bot.router.route;
+      assert.equal(c.goal.kind,"portal");
+      assert.equal(c.goal.bent,true);
+      assert.ok(events.some(e=>e.type==="street-route" && e.slope));
+      assert.ok(route.slice(0,-1).every(leg=>!leg.portal && leg.y!==pose.y));
+      assert.equal(route.at(-1).x,p.x);
+      assert.equal(route.at(-1).y,p.y);
+      assert.equal(route.at(-1).z,p.z);
+      assert.equal(route.at(-1).portal,true);
+      if (mode==="changed") p.x+=2;
+      if (mode==="lost") delete rows[81];
+      if (mode==="threat") rows[17]={flags:20,level:28,wcid:213,distance:34};
+      if (mode==="other portal") rows[18]={flags:0x40000,itemType:65536,wcid:448,distance:34};
+      c.bot.router.leg=route.length-2;
+      step(now+3000);
+      assert.equal(c.goal?.guid===81,mode==="lower" || mode==="upper",mode);
+      assert.equal(calls.length,0);
+    }
+    c.detach();
+  }
+});

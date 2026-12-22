@@ -168,7 +168,7 @@ function clearDeparture(a,b,near) {
   return true;
 }
 
-function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,session) {
+function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,session,grade) {
   const { x, y, tx, ty, xs, ys } = area;
   const grid = x => Math.round(x / step);
   const xy = n => [(n % stride) * step, Math.floor(n / stride) * step];
@@ -214,7 +214,7 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
       u = j;
       v = k;
     }
-    return true;
+    return !grade || grade(a,b,c,d);
   }
   if (clear([x, y], [tx, ty]) && !toll([x,y],[tx,ty])) return intermediate ? [target] : [];
   if (start === end) return null;
@@ -248,6 +248,7 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
     const p = queue.pop();
     if (p === end) break;
     if (closed.has(p)) continue;
+    if (grade && closed.size>=512) return null;
     closed.add(p);
     if (intermediate) {
       // Prefer staying close to the intended bearing, with a small
@@ -267,6 +268,7 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
       const cost = costs.get(p) + step + (gates.size ? toll(xy(p),xy(q)) : 0);
       if (cost >= (costs.get(q) ?? Infinity)) continue;
       if (obstructed(j, k)) continue;
+      if (grade && (cost>160 || !grade(...xy(p),...xy(q)))) continue;
       prev.set(q, p);
       costs.set(q,cost);
       queue.push(q, cost + step * (Math.abs(j - grid(tx)) + Math.abs(k - grid(ty))));
@@ -302,6 +304,52 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
       { ...worldToOutdoorCell(a,b,Number.isFinite(z) ? z : pose.z), arriveM: target.arriveM });
   }
   return legs;
+}
+
+// A portal can be in sight below a cliff. Only propose a short walk
+// around a measured steep span. The caller retains the exact trigger,
+// its contact checks and the original deadline.
+export function entranceBend(pose,target,session,wallsAt) {
+  if (!session?.terrainHeightAt || !pose?.objCellId || pose.cellResolved===false ||
+      !target?.lb || !target.portal || isEnvCellId(pose.objCellId) || isEnvCellId(target.lb)) return;
+  const area=bounds(pose,target), {x,y,tx,ty}=area;
+  const length=Math.hypot(tx-x,ty-y);
+  if (!(length>12 && length<=96)) return;
+  const height=(u,v)=>session.terrainHeightAt(u,v);
+  // A bridge or an elevated trigger is not a terrain walk.
+  if (!(Math.abs(height(x,y)-pose.z)<1.5 && Math.abs(height(tx,ty)-target.z)<2)) return;
+  const steep=steepTerrain(height);
+  let ridge=false;
+  for (let d=2;d<length;d+=2) {
+    if (steep(x+(tx-x)*d/length,y+(ty-y)*d/length)) {ridge=true;break;}
+  }
+  if (!ridge) return;
+  const walls=wallsAt(pose);
+  // Use only the coarse bounded search. No door activation, endpoint
+  // relocation, fine-grid retry or intermediate contact leg.
+  const grade=(u,v,a,b)=>{
+    const dx=a-u, dy=b-v;
+    const d=Math.hypot(dx,dy);
+    // Grid rounding can miss a cliff edge or an unloaded strip.
+    const n=Math.ceil(d);
+    let z=height(u,v);
+    for (let i=1;i<=n;i++) {
+      const p=u+dx*i/n,q=v+dy*i/n,h=height(p,q);
+      if (steep(p,q) || !(Math.abs(h-z)<=1.13*d/n)) return false;
+      z=h;
+    }
+    return true;
+  };
+  const via=gridRoute(4,area,doorWalls(walls),pose,target,height,false,session,grade);
+  if (!(via?.length && via.length<=6)) return;
+  let u=x,v=y,walk=0;
+  for (const leg of [...via,target]) {
+    const a=worldX(leg.lb,leg.x), b=worldY(leg.lb,leg.y), dx=a-u, dy=b-v;
+    walk+=Math.hypot(dx,dy);
+    if (!(walk<=Math.min(120,1.8*length)) || crossesWall(u,v,dx,dy,walls)) return;
+    u=a;v=b;
+  }
+  return via;
 }
 
 // Walking through a portal transfers the character even without a

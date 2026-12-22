@@ -13,7 +13,7 @@ import { playerPassage, requireDoorCrossings } from "./player_passage.js";
 import { optionalWalk, roomCrossings, roomPath } from "./player_path.js";
 import { centre as roomCentre } from "./rooms.js";
 import { crossesWall, fieldRoutes } from "./terrain.js";
-import { streetPlan, streetRouter } from "./streets.js";
+import { entranceBend, streetPlan, streetRouter } from "./streets.js";
 import { doorWalls } from "./doors.js";
 import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
@@ -3202,6 +3202,7 @@ export function drivePlayer(c) {
       ...(passedCostly && {passedCostly}),
       ...(passedSites.length && {passedSites:passedSites.length}),
       ...(skipped.water && {waterCrossingsAvoided:skipped.water}),
+      ...(g.frontier?.entrance && skipped.steep>0 && {slopesAvoided:skipped.steep}),
       ...(skipped.walls && {wallCrossingsAvoided:skipped.walls})});
   }
   function expired(g,pose) {
@@ -3239,6 +3240,14 @@ export function drivePlayer(c) {
   const canRoute=(g,final=false)=>optionalWalk(g) ||
     !final && !g.objective && !g.plan &&
       (supplyChest(g) || leavingPortal(g) || shopWalk(g) || g.kind==="leave" && g.preferGround);
+  function clearBend(pose,leg,g) {
+    const other=live.filter(p=>p.kind==="portal" && p.guid!==g.guid && isOutdoorCell(p.objCellId));
+    const point={...leg,objCellId:leg.lb};
+    return isOutdoorCell(pose.objCellId) && pose.cellResolved!==false && isOutdoorCell(leg.lb) &&
+      distance(point,g)<=48 &&
+      !(m.danger[tile(point)]>c.now) && !crossings(pose,point,live,24) &&
+      !crossesOpening(pose,leg,other.map(portalDisk));
+  }
   function aroundObstacle(pose,g,leg,final) {
     if (escape || !canRoute(g,final) || combat.locked || combat.underAttack() ||
         !isEnvCellId(pose.objCellId)) return;
@@ -3584,7 +3593,9 @@ export function drivePlayer(c) {
         return c.finish("interrupted");
       if (!c.portalBook.allows(g.key,g.recheck)) return c.finish("interrupted");
       if (g.untried || g.repeatVisit) {
-        const delay=entranceDelay(target,g.key,true);
+        const leg=g.bent && g.moving && router.state==="WALK" && router.route?.[router.leg];
+        const delay=entranceDelay(target,g.key,true) ||
+          leg && (!clearBend(pose,leg,g) || !(distance(g,target)<1)) && "approach changed";
         if (delay) {
           g.deferred=!g.issued && !g.contactReported && g.contactAt==null && !g.approached &&
             g.errorCode==null && !m.pending && !m.portalDenials?.[g.key] && target.distance>2.3 &&
@@ -3777,6 +3788,16 @@ export function drivePlayer(c) {
         via=streetPlan(walls,pose,first,terrain,doors,false,h.s);
         if (!via?.length) return c.finish("blocked","stone terrain");
         emit("street-route",{kind:g.kind,legs:via.length});
+      }
+    } else if (g.kind==="portal" && first.portal && legs.length===1 && !escape && !g.enter &&
+        !g.departure && !g.fieldSurvey && !c.lastPenalty && (g.untried || g.repeatVisit) &&
+        distance(g,target)<1 && isOutdoorCell(pose.objCellId) && isOutdoorCell(first.lb)) {
+      const bend=entranceBend(pose,first,h.s,wallsAt);
+      if (bend?.length && [...bend,first].every((leg,i)=>clearBend(i?
+          {...bend[i-1],objCellId:bend[i-1].lb}:pose,leg,g))) {
+        via=bend;
+        g.bent=true;
+        emit("street-route",{kind:g.kind,legs:via.length,slope:true});
       }
     } else if (!escape && !isEnvCellId(pose.objCellId) && !isEnvCellId(first.lb) &&
         !first.portal && g.distance>=12 && g.distance<=150) {
