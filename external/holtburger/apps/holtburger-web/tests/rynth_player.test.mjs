@@ -11480,3 +11480,174 @@ test("a second obstruction during the same pursuit can earn just one further low
     c.detach();
   }
 });
+
+import { frontierChoice } from "../rynth/cybernetic/player_field.js";
+
+function openMargins() {
+  const now=7200000, m=freshMemory(400);
+  m.level=30;
+  m.bearing=-Math.PI/2;
+  m.discovery={};
+  m.sites={};
+  m.danger={};
+  const pose={objCellId:0x41410001,x:96,y:96,z:4};
+  const p=(x,y)=>({...pose,x:96+x,y:96+y});
+  for (let n=-4;n<=4;n++) occupyLandblock(m,{...pose,objCellId:pose.objCellId+n*65536*256},now-40000);
+  m.encounters={paid:100,xp:40000,levelPace:{start:{at:0,level:m.level,paid:0,linkedXp:0}}};
+  const place=(x,y,xp=1000,level=28)=>{
+    const s={...p(x,y),level,kills:1,xp,at:now-60000};
+    m.sites[tile(s)]=s;
+    return s;
+  };
+  const north={...p(0,49),kind:"scout",score:0},south={...p(0,-49),kind:"scout",score:0};
+  const choose=(lead,ready=true)=>frontierChoice(south,[south,north],m,pose,now,()=>true,lead,
+    ready?s=>s.level:undefined);
+  return {m,pose,north,south,now,choose,place};
+}
+
+test("an unfamiliar block along a better paid margin can beat a familiar bearing",()=>{
+  for (const mode of ["higher","lower","single","duplicate","older","mixed","newer","ordinary","unknown",
+      "excessive","future","stale","indoor","moved","danger","near","short","penalty","life","unready","lead"]) {
+    const {m,north,south,now,choose,place}=openMargins();
+    const weak=mode==="lower";
+    const terms=weak?[-70,60,10]:[70,1000,28];
+    const a=place(-32,...terms);
+    const b=place(32,...terms);
+    if (weak) place(0,...terms);
+    if (mode==="single" || mode==="duplicate") delete m.sites[tile(a)];
+    if (mode==="duplicate") {b.kills=22;b.xp*=22;}
+    if (["older","mixed","newer"].includes(mode)) {b.kills=2;b.xp=2200;}
+    if (mode==="mixed") b.lastGain=200;
+    if (mode==="newer") {b.lastGain=1000;b.xp=1100;}
+    if (mode==="ordinary") a.xp=400;
+    if (mode==="unknown") delete a.level;
+    if (mode==="excessive") b.level=60;
+    if (mode==="future") a.at=now+1;
+    if (mode==="stale") b.at=now-1800001;
+    if (mode==="indoor") a.objCellId+=0x100;
+    if (mode==="moved") b.x+=36;
+    if (mode==="danger") m.danger[tile(a)]=now+90000;
+    if (mode==="near") m.danger[tile({...a,x:a.x+120})]=now+90000;
+    if (mode==="short") m.encounters.paid=25;
+    if (mode==="penalty") m.vitae=5;
+    if (mode==="life") m.recentDeaths=[now-30000];
+    const lead=mode==="lead"?{key:"test",x:65*192+96,y:65*192-240}:undefined;
+    const pick=choose(lead,mode!=="unready"),gain=mode==="higher" || mode==="newer" || weak;
+    assert.equal(pick,gain?north:south,mode);
+    assert.equal(m.discovery.blocks.count,9,mode);
+    if (gain) {
+      assert.ok(pick.frontier.margin>0,mode);
+      assert.equal(pick.frontier.block,0x4142,mode);
+    } else assert.equal(pick.frontier.margin,undefined,mode);
+    if (lead) assert.equal(pick.frontier.entrance,lead.key);
+  }
+});
+
+test("a shortcut to fresh ground cannot override clearance from a stronger opponent",()=>{
+  for (const source of ["direct","estimate","far","cheap"]) {
+    const rows={1:{name:"1",flags:20,wcid:757,distance:source==="far"?130:66,
+      level:source==="estimate"?0:source==="cheap"?9:53}};
+    const {h,step,now,memory:m,c,pose}=freeExplorer(0,rows);
+    m.types[757]={level:53,at:now-2000,variable:false};
+    pose.x=175;
+    h.TryGetObjectPosition=()=>({...pose,x:pose.x+rows[1].distance,y:pose.y+26});
+    step(now);
+    const g=c.goal;
+    assert.equal(g.kind,"scout",source);
+    const dx=((g.objCellId>>>24)-(pose.objCellId>>>24))*192+g.x-pose.x;
+    const dy=(((g.objCellId>>>16)&255)-((pose.objCellId>>>16)&255))*192+g.y-pose.y;
+    const a=rows[1].distance,b=26;
+    const t=Math.max(0,Math.min(1,(dx*a+dy*b)/(dx*dx+dy*dy)));
+    if (source==="direct" || source==="estimate")
+      assert.ok(Math.hypot(a-t*dx,b-t*dy)>=48,source);
+    else assert.ok(g.frontier?.crossing,source);
+    c.detach();
+  }
+});
+
+test("a new danger can turn an unoccupied-block scout in flight, preserving withdrawal and defence",()=>{
+  for (const mode of ["ahead","offset","far","behind","under attack","lead","normal","level","estimate"]) {
+    const rows={},f=freeExplorer(0,rows),{h,step,now,c,pose,memory:m,combat}=f;
+    step(now);
+    const g=c.goal;
+    assert.ok(g.frontier?.block);
+    assert.equal(c.bot.router.state,"WALK");
+    if (mode==="lead") g.frontier={entrance:"observed"};
+    if (mode==="normal") delete g.frontier;
+    if (mode==="under attack") combat.attacker=1;
+    rows[7]={flags:20,name:"7",wcid:817,level:mode==="level"?25:mode==="estimate"?0:51};
+    m.types[817]={level:51,at:now-3000,variable:false};
+    const a=g.bearing,d=mode==="behind"?-9:mode==="far"?g.distance+58:g.distance+10;
+    const w=mode==="offset"?53:26;
+    h.TryGetObjectPosition=()=>({...pose,x:pose.x+d*Math.cos(a)-w*Math.sin(a),
+      y:pose.y+d*Math.sin(a)+w*Math.cos(a)});
+    step(now+600);
+    const stopped=f.events.find(e=>e.type==="outcome" && e.key===g.key);
+    const abort=mode==="ahead" || mode==="estimate";
+    assert.equal(stopped?.reason,abort?"hazard":undefined,mode);
+    assert.equal(c.bot.router.state,abort?"IDLE":"WALK",mode);
+    assert.equal(m.discovery.blocks.count,45,mode);
+    if (abort) assert.equal(stopped.outcome,"unsafe");
+    c.detach();
+  }
+});
+
+test("a free scout prices the approach to recent retreat tiles even after losing sight",()=>{
+  for (const mode of ["crosses","behind","out","expired","interior","lead","already close"]) {
+    const {m,pose,now,south}=openMargins();
+    const shift=mode==="already close"?10:82;
+    const warning={...pose,x:pose.x+(mode==="out"?84:10),y:pose.y+(mode==="behind"?shift:-shift)};
+    m.danger[mode==="interior"?0x41410101:tile(warning)]=mode==="expired"?now:now+500000;
+    const lateral={...pose,x:pose.x-36,y:pose.y,kind:"scout",score:0};
+    const lead=mode==="lead"?{key:"previously seen",x:65*192+96,y:65*192-140}:undefined;
+    const selected=frontierChoice(south,[south,lateral],m,pose,now,()=>true,lead);
+    if (mode==="crosses" || mode==="already close") {
+      assert.equal(selected,lateral,mode);
+      assert.equal(selected.frontier.avoided,1,mode);
+    } else assert.equal(selected,south,mode);
+    assert.equal(m.discovery.blocks.count,9,mode);
+  }
+});
+
+test("repeated outdoor awards keep one recent receipt and a death cancels its bearing",()=>{
+  const {c,memory:m,at,now,pose}=freeExplorer();
+  c.now=now;
+  const point=at(35,20);
+  for (const gain of [50,100,900])
+    c.award({pose:point,creatureLevel:25,gain,wcid:182});
+  assert.equal(Object.keys(m.sites).length,1);
+  const row=m.sites[tile(point)];
+  assert.equal(row.kills,3);
+  assert.equal(row.xp,1050);
+  assert.equal(row.lastGain,900);
+  const n=m.discovery.blocks.count;
+  m.discovery.frontier={block:(pose.objCellId>>>16)+256,misses:[],margin:36};
+  c.died();
+  assert.equal(m.discovery.frontier.block,undefined);
+  assert.equal(m.discovery.blocks.count,n);
+  c.detach();
+});
+
+test("the boundary bonus cannot restore a short step strongly penalised by live danger",()=>{
+  const {m,pose,now}=openMargins();
+  pose.y=16;
+  const crossing={...pose,objCellId:pose.objCellId-65536,y:172,kind:"scout",score:-10};
+  let checks=0;
+  // Sweep positions consistent with a large directional warning. There
+  // is no need to assume where an unobserved member of a pack stood.
+  for (const type of ["level","estimate"]) for (let d=16;d<=100;d+=4)
+    for (let angle=-60;angle<=60;angle+=3) {
+      const a=angle*Math.PI/180;
+      const danger={...pose,x:pose.x+d*Math.sin(a),y:pose.y-d*Math.cos(a),[type]:45};
+      const field=fieldPressure(m,pose,now,[danger],false,()=>undefined);
+      if (field.shift(crossing)>-48) continue;
+      const lateral={...pose,x:pose.x+(angle<=0?36:-36),kind:"scout",score:14};
+      const selected=frontierChoice(lateral,[lateral,crossing],m,pose,now,()=>true,
+        undefined,undefined,[danger]);
+      assert.equal(selected,lateral);
+      assert.equal(selected.frontier.avoided,1);
+      assert.equal(m.discovery.blocks.count,9);
+      checks++;
+    }
+  assert.ok(checks>500);
+});

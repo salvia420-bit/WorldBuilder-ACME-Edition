@@ -17,7 +17,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, sameChallenge, stopChallenge } from "./player_challenge.js";
-import { drySearch, fieldPressure, frontierChoice, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
+import { closesOn, drySearch, fieldPressure, frontierChoice, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, reportsContact } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonOffer, lessonRoom, spellbook } from "./player_book.js";
@@ -92,14 +92,13 @@ export function drivePlayer(c) {
   // threat. Only penalize movement that closes on it, never moving away.
   function crossings(from,to,threats,clearance=14,except) {
     if (isEnvCellId(from.objCellId) || isEnvCellId(to.objCellId)) return 0;
-    const [x,y]=xy(from), [u,v]=xy(to), dx=u-x, dy=v-y, len=dx*dx+dy*dy;
-    if (!len) return 0;
+    const [x,y]=xy(from), [u,v]=xy(to), dx=u-x, dy=v-y;
+    if (!dx && !dy) return 0;
     let count=0;
     for (const p of threats) {
       if (p.kind!=="creature" || isEnvCellId(p.objCellId) || except && p.guid===except) continue;
       const [a,b]=xy(p), rx=a-x, ry=b-y;
-      const t=Math.min(1,(dx*rx+dy*ry)/len);
-      if (t>0 && Math.hypot(rx-t*dx,ry-t*dy)<clearance) count++;
+      if (closesOn(dx,dy,rx,ry,clearance)) count++;
     }
     return count;
   }
@@ -271,6 +270,8 @@ export function drivePlayer(c) {
   function warn(p,local=false) {
     if (!p) return;
     m.danger[tile(p)]=c.now+600000;
+    // A paid bearing must earn its influence again after a retreat.
+    if (m.discovery.frontier?.margin && !isEnvCellId(p.objCellId)) delete m.discovery.frontier.block;
     if (local) stalledFoe={guid:p.guid,wcid:p.wcid,until:c.now+30000};
     else if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
   }
@@ -350,6 +351,7 @@ export function drivePlayer(c) {
     const key=tile(e.pose);
     const site=m.sites[key] || {kills:0,xp:0};
     m.sites[key]={...coord(e.pose),at:c.now,kills:site.kills+1,xp:site.xp+e.gain,level:e.creatureLevel,
+      ...(site.kills && !isEnvCellId(e.pose.objCellId) && {lastGain:e.gain}),
       ...(inferred && {estimatedType:e.wcid})};
     cap(m.sites,128);
   };
@@ -2024,8 +2026,10 @@ export function drivePlayer(c) {
       const lead=hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6 && !interested() &&
         !(m.danger[tile(pose)]>c.now) && visits.direction(pose,track,model.eligibleOpening);
       const limit=Math.min(54,g.distance)+.01;
+      const provisioned=!c.lastPenalty && hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6;
       g=frontierChoice(g,ranked,m,pose,c.now,p=>(!recovering || p.distance<=limit) &&
-        !crossings(pose,p,avoid,recovering?24:18) && !crossesOpening(pose,p,openings),lead);
+        !crossings(pose,p,avoid,recovering?24:18) && !crossesOpening(pose,p,openings),
+        lead,provisioned?model.siteLevel:undefined,hard);
       if (recovering && g.frontier) g.frontier.recovering=true;
     }
     if (!g && open && !redirect) crossingsSeen.noAlternative();
@@ -2221,7 +2225,8 @@ export function drivePlayer(c) {
         (g.kind==="scout" || g.kind==="revisit" || g.kind==="hunt" && !combat.underAttack())) {
       const leg=router.route?.[router.leg];
       const step=leg?.lb ? {...leg,objCellId:leg.lb} : g;
-      if (crossings(pose,step,hard,14,g.challenge && g.guid)) return c.finish("unsafe","hazard");
+      const clearance=g.frontier?.block!=null && isFreeWalk(g) ? 48 : 14;
+      if (crossings(pose,step,hard,clearance,g.challenge && g.guid)) return c.finish("unsafe","hazard");
     }
     if (g.lookForPortal) {
       if (visiblePortal(g.lookForPortal)) {

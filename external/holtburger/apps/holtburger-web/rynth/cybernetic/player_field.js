@@ -168,7 +168,63 @@ export function occupyLandblock(m,pose,now=m.elapsed) {
 // mark a crossing. The goal survives brief fights and missing observations.
 const knownBlock=(map,b)=>!!(map.words[b>>>5] & (1<<(b&31)));
 const validBlock=b=>Number.isInteger(b) && b>=0 && b<65536 && (b>>>8)<side && (b&255)<side;
-function frontierPoint(map,db,x,y,now,bearing) {
+function outdoorWarnings(m,now) {
+  const points=[];
+  for (const key in m.danger) if (m.danger[key]>now && key.includes(",")) {
+    const [i,j]=key.split(",").map(Number);
+    if (Number.isInteger(i) && Number.isInteger(j))
+      points.push([24*i+12,24*j+12,unit((m.danger[key]-now)/300000)]);
+  }
+  return points;
+}
+
+// Relative coordinates keep the same test valid across cell boundaries.
+// A point behind us or exactly abeam can never prevent moving away.
+export function closesOn(dx,dy,rx,ry,clearance) {
+  const length2=dx*dx+dy*dy;
+  if (!(length2>0)) return false;
+  const t=Math.min(1,(dx*rx+dy*ry)/length2);
+  return t>0 && Math.hypot(rx-t*dx,ry-t*dy)<clearance;
+}
+
+// Compare directions only when picking the next unoccupied block.
+// Each paid tile gets at most one vote. A long fight at one spot or one
+// lucky reward cannot turn the search. Neither a label nor a sighting
+// provides a payout, and current travel and combat checks still apply.
+function frontierMargin(m,x,y,now,siteLevel,avoid) {
+  const db=m.encounters, start=db?.levelPace?.start, died=m.recentDeaths?.at(-1);
+  if (!siteLevel || m.vitae || m.lossAt!=null || died!=null && now-died<600000 ||
+      !(m.level>0 && start?.level===m.level && start.at>=0 && start.at<=now)) return;
+  const paid=db.paid-start.paid, xp=db.xp-start.linkedXp;
+  if (!(paid>=64 && xp>0 && Number.isFinite(xp))) return;
+  const high={n:0,x:0,y:0}, low={n:0,x:0,y:0};
+  for (const key in m.sites) {
+    const p=m.sites[key], id=p.objCellId&65535, age=now-p.at;
+    if (!(id>=1 && id<=64 && p.kills>0 && p.xp>0 && age>=0 && age<1800000) ||
+        p.at<start.at || died!=null && p.at<=died || m.danger[key]>now || key!==tileOf(p)) continue;
+    const [u,v]=position(p), dx=u-x, dy=v-y, d=Math.hypot(dx,dy);
+    if (!(d>0 && d<768)) continue;
+    // A tile can span different visits and opponents. Only the newest
+    // receipt shares its timestamp and appraisal with this position.
+    const level=siteLevel(p), gain=p.kills===1 ? p.xp : p.lastGain;
+    if (!(level>0 && level<=1.2*m.level && Number.isFinite(gain))) continue;
+    const side=weakReward(m,now,level,gain) ? low : gain>=1.5*xp/paid ? high : undefined;
+    if (!side || side===high && avoid.some(([a,b])=>Math.hypot(a-u,b-v)<144)) continue;
+    const weight=unit((768-d)/384)*unit((1800000-age)/1200000)/Math.max(d,60);
+    side.x+=weight*dx;
+    side.y+=weight*dy;
+    side.n++;
+  }
+  // Require spatial agreement. Cap the influence of both sides together
+  // at a quarter block, regardless of the number or size of rewards.
+  const a=high.n>=2 ? 1/high.n : 0, b=low.n>=3 ? 1/low.n : 0;
+  const dx=a*high.x-b*low.x, dy=a*high.y-b*low.y;
+  const length=Math.hypot(dx,dy);
+  if (length>=.25) return {x:48*dx/Math.max(1,length),y:48*dy/Math.max(1,length)};
+}
+
+function frontierPoint(m,x,y,now,siteLevel,avoid) {
+  const db=m.discovery,map=db.blocks,bearing=m.bearing;
   const a=Math.floor(x/192), b=Math.floor(y/192);
   const f=db.frontier ??= {misses:[]};
   f.misses=f.misses.filter(r=>r.at<=now && now-r.at<900000 && !knownBlock(map,r.block));
@@ -182,6 +238,8 @@ function frontierPoint(map,db,x,y,now,bearing) {
     if (f.misses.length>16) f.misses.shift();
   }
   delete f.block;
+  delete f.margin;
+  const margin=frontierMargin(m,x,y,now,siteLevel,avoid);
   // Square rings, nearest first. Stop once even a point on the nearest
   // face of the next ring cannot improve the best available direction.
   const missed=new Set(f.misses.map(row=>row.block));
@@ -191,14 +249,17 @@ function frontierPoint(map,db,x,y,now,bearing) {
     const block=i*256+j;
     if (knownBlock(map,block) || missed.has(block)) return;
     const u=i*192+96, v=j*192+96, d=gap(u,v);
-    // Weakly favour continuing a good course. This cannot outweigh
-    // the difference between an adjacent block and a second ring.
-    const rank=d-(Number.isFinite(bearing)?32*Math.cos(Math.atan2(v-y,u-x)-bearing):0);
+    // The old bearing and new evidence together can offset at most
+    // 80 metres in either direction, less than one extra block.
+    const bias=margin && d>0 ? (margin.x*(u-x)+margin.y*(v-y))/d : 0;
+    const rank=d-bias-(Number.isFinite(bearing)?32*Math.cos(Math.atan2(v-y,u-x)-bearing):0);
     if (rank>=best) return;
     best=rank;
     Object.assign(f,{block,x:u,y:v,best:d,start:now,at:now});
+    if (margin) f.margin=Math.round(bias);
   };
-  for (let r=1;r<side && (r-.5)*192-32<best;r++) {
+  const bonus=margin?80:32;
+  for (let r=1;r<side && (r-.5)*192-bonus<best;r++) {
     for (let i=-r;i<=r;i++) {test(a+i,b-r);test(a+i,b+r);}
     for (let j=1-r;j<r;j++) {test(a-r,b+j);test(a+r,b+j);}
   }
@@ -208,7 +269,7 @@ function frontierPoint(map,db,x,y,now,bearing) {
 // An actual step into unknown ground outranks another circuit of the
 // same area. Between crossings choose progress, including lateral moves
 // round obstacles. A remembered portal can supply a separate bearing.
-export function frontierChoice(first,options,m,pose,now,clear,lead) {
+export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,threats=[]) {
   const map=m.discovery?.blocks;
   if (!first || !map?.words || !(map.count>=8 && map.count<side*side) ||
       !pose?.objCellId || isEnvCellId(pose.objCellId) || m.danger[tileOf(pose)]>now ||
@@ -217,17 +278,25 @@ export function frontierChoice(first,options,m,pose,now,clear,lead) {
       !["scout","revisit"].includes(first.kind)) return first;
   const [x,y]=position(pose);
   if (!(x>=0 && x<outdoorSpan && y>=0 && y<outdoorSpan)) return first;
-  const goal=lead || frontierPoint(map,m.discovery,x,y,now,m.bearing);
+  const avoid=lead?[]:outdoorWarnings(m,now);
+  if (!lead) for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
+  const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid);
   if (!goal) return first;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
   const before=gap(x,y);
-  let best=-Infinity,choice,detail;
+  let best=-Infinity,choice,detail,avoided=0;
   for (const g of options) {
     if (g.kind!=="scout" || g.guid || g.refuge || g.contact || g.objective || g.interaction ||
         g.returnPortal || g.crowded || g.closeGroup || g.hazard || g.avoid || g.plan ||
         !g.objCellId || isEnvCellId(g.objCellId) || m.danger[tileOf(g)]>now || !clear(g)) continue;
     const [u,v]=position(g), block=landblockOf(g.objCellId);
     if (!validBlock(block) || !(Math.hypot(x-u,y-v)>0)) continue;
+    // Novelty cannot override an approach to a live threat or a place
+    // we just fled. Keep the original choice if no suitable step remains.
+    if (avoid.length && avoid.some(([a,b])=>closesOn(u-x,v-y,a-x,b-y,48))) {
+      avoided++;
+      continue;
+    }
     const crossing=!knownBlock(map,block);
     const gain=before-gap(u,v);
     const fresh=crossing && !lead && !goal.misses.some(r=>r.block===block);
@@ -236,10 +305,12 @@ export function frontierChoice(first,options,m,pose,now,clear,lead) {
     if (score<=best || !fresh && gain< -10) continue;
     choice=g;
     detail={...(lead?{entrance:lead.key}:{block:goal.block}),gain:Math.round(gain),
+      ...(goal.margin && {margin:goal.margin}),
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score;
   }
   if (!choice) return first;
+  if (avoided) detail.avoided=avoided;
   choice.frontier=detail;
   return choice;
 }
@@ -466,10 +537,7 @@ export function fieldPressure(m,pose,now,threats,ready,siteLevel,limited=false) 
       (p.level ?? p.estimate)>1.2*m.level) avoid(position(p));
   // The existing short-lived warnings also include costly fights with
   // nominally small opponents. Indoor warnings use a different key.
-  for (const key in m.danger) if (m.danger[key]>now && key.includes(",")) {
-    const [i,j]=key.split(",").map(Number);
-    avoid([24*i+12,24*j+12],unit((m.danger[key]-now)/300000));
-  }
+  for (const point of outdoorWarnings(m,now)) avoid(point,point[2]);
 
   let drive=0,weak=0;
   const gap=now-m.metrics.lastXpMs;
