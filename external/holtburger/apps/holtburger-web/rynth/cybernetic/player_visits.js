@@ -426,7 +426,8 @@ export function portalVisits(c) {
     return comparison>0 && v.rate>comparison*1.1;
   }
   // After sustained trouble on foot, one appraised outdoor trial can
-  // compete with more walking. Never use this to reopen a failed route,
+  // compete with more walking. A proven interchange can bid for the
+  // same trial after a fresh sighting. Never renew a failed route,
   // carry a lead through a fight or enter a building during recovery.
   function surveyAllowance(key) {
     const approach=lead?.fieldSurvey && lead.key===key;
@@ -438,8 +439,11 @@ export function portalVisits(c) {
       const a=m.portalFacts?.[key], p=m.discovery?.openings?.[key];
       if (!a || !outdoors(p) || key!=="portal:"+a.wcid+":"+tile(p) ||
           !(a.at<=c.now && c.now-a.at<REVIEW_MS && p.triggerAt<=c.now && c.now-p.triggerAt<REVIEW_MS) ||
-          m.portals[key] || m.places[key]?.failures || m.places[key]?.deaths || m.cooldown[key]>c.now ||
+          m.places[key]?.failures || m.places[key]?.deaths || m.cooldown[key]>c.now ||
           m.cooldown["seek:"+key]>c.now || m.danger[tile(p)]>c.now || !c.portalBook.allows(key)) return;
+      const r=m.portals[key];
+      if (r && !(m.transfers?.[key] && r.visit?.paid===0 && outdoors(r.from) &&
+          r.wcid===a.wcid && distance(r.from,p)<1 && r.visit.lowHp-c.lastPenalty>=70)) return;
     }
     const budget=surveyBudget(m,c.now);
     if (!approach || !budget) return budget;
@@ -470,13 +474,14 @@ export function portalVisits(c) {
   }
   // Keep a constrained field trial separate from a proven hunting
   // return. For a return, stress the minimum by the full penalty.
-  function surveyReady(key) {
+  function surveyReady(key,hunting=false) {
     if (!(c.lastPenalty>5)) return travelWindow();
     if (!key) return false;
     if (!m.portals[key]) {
       const budget=surveyAllowance(key);
       return !!budget && travelWindow(budget);
     }
+    if (!hunting && m.transfers?.[key] && transfer(key)) return true;
     if (!travelWindow()) return false;
     const v=key && m.portals[key]?.visit, last=m.economy?.last;
     return !!(v?.reason==="returned" && v.level<=m.level && v.paid>=16 &&
@@ -496,7 +501,10 @@ export function portalVisits(c) {
     return qualified(key,p,walk,expeditions.quote(key,walk),alternative(key));
   }
   function transfer(key,p,walk=0) {
-    if (m.transfers?.[key] && surveyReady(key)) return transfers.value(key,p,walk);
+    if (!m.transfers?.[key]) return;
+    const budget=c.lastPenalty>5 ? surveyAllowance(key) : undefined;
+    if (c.lastPenalty>5 && !budget || !travelWindow(budget)) return;
+    return transfers.value(key,p,walk,budget);
   }
   function repeatable(key,p,walk=0) {
     return pays(key,p,walk) || !!transfer(key,p,walk);
@@ -517,7 +525,7 @@ export function portalVisits(c) {
   function qualified(key,p,walk,quote,comparison) {
     const rec=m.portals[key], v=rec?.visit, attempt=m.places[key], death=m.deathSite;
     const lastDeath=m.recentDeaths?.at(-1);
-    if (!surveyReady(key) || since==null || c.now-since<180000 || !quote?.canRetry ||
+    if (!surveyReady(key,true) || since==null || c.now-since<180000 || !quote?.canRetry ||
         !(v?.at<=c.now && walk>=0) || quote.concern && !(c.pack?.().kitUses>=6) ||
         !portalView(rec.from) || m.danger[tile(portalView(rec.from))]>c.now ||
         !isEnvCellId(rec.cell) || p && !(distance(rec.from,p)<3) ||
@@ -597,16 +605,16 @@ export function portalVisits(c) {
     if (!Number.isFinite(d) || !rec && d>2304) return;
     // A return can pay for a longer approach. Reserve at least a
     // quarter of this review interval for hunting, exit and recovery.
-    const allowance=!rec && c.lastPenalty>5 && surveyAllowance(key);
+    const allowance=c.lastPenalty>5 && (!rec || m.transfers?.[key]) && surveyAllowance(key);
     if (c.lastPenalty>5 && (rec ? !surveyReady(key) : !allowance || !travelWindow(allowance))) return;
     const walk=(rec && d>72 || allowance) ? Math.round(d*walkingCost(track,c.now)) : 0;
     if (allowance && !(1.3*walk<allowance)) return;
     if (rec && !(walk<=.75*REVIEW_MS)) return;
-    const paid=rec && pays(key,p,walk);
+    const paid=rec && !allowance && pays(key,p,walk);
     const route=rec && !paid ? transfer(key,p,walk) : undefined;
     if (rec ? !route && !paid : !eligible?.(key,p)) return;
     const [x,y]=worldXY(view.objCellId,view.x,view.y);
-    if (route) return {key,x,y,d,repeat:true,transfer:route,walk};
+    if (route) return {key,x,y,d,repeat:true,transfer:route,walk,...(allowance && {allowance})};
     if (allowance) return {key,x,y,d,repeat:false,allowance,walk};
     if (!rec && m.transfers) {
       const cost=d>72 ? Math.round(d*walkingCost(track,c.now)) : 0;

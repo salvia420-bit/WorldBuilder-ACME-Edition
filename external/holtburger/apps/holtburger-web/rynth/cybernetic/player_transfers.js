@@ -124,10 +124,10 @@ export function transferBook(c,outdoorLanding) {
   // Price exploration in walking time. A paid hunt has its own quote
   // and always outranks an optional search. A long approach, a busy
   // field or an exhausted set of doors can remove the incentive.
-  function value(key,p,walk=0) {
+  function value(key,p,walk=0,budget) {
     const b=m.transfers?.[key];
     if (!b || !fresh(b.at,c.now) || c.now-b.at<300000 || !(walk>=0) ||
-        !(c.now-m.economy?.productive>=120000) || c.lastPenalty>5 ||
+        !(c.now-m.economy?.productive>=120000) || c.lastPenalty>5 && !(budget>0) ||
         m.cooldown["seek:"+key]>c.now || m.cooldown[key]>c.now || m.places[key]?.streak) return;
     const r=m.portals[key], v=r?.visit, origin=portalView(r?.from);
     if (!origin || r.at!==b.entered || r.cell!==b.cell || v?.at!==b.at || v.reason!=="returned" ||
@@ -142,6 +142,9 @@ export function transferBook(c,outdoorLanding) {
     const allowance=Math.min(REVIEW_MS/2,60000*Math.log2(1+q.unknown)+
       30000*Math.log2(1+q.options)+120000*Math.min(2,q.paid));
     const cost=walk+v.inside+v.recovery;
+    // A trial during recovery must cover the outward walk with its
+    // usual contingency as well as the last observed visit and rest.
+    if (c.lastPenalty>5 && !(cost+.3*walk<budget)) return;
     if (!(cost<allowance)) return;
     return {...q,net:Math.round(allowance-cost)};
   }

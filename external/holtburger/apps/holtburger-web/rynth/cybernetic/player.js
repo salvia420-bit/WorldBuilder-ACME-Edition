@@ -809,7 +809,8 @@ export function drivePlayer(c) {
         } else if (m.portalDenials?.[key]) {
           if (p.distance<45) c.portalBook.read(p,key,request);
         } else if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.surveyReady() ||
-            !m.portals[key] && isOutdoorCell(p.objCellId) && visits.surveyAllowance() || visits.profitable(key,p) ||
+            (!m.portals[key] || m.transfers?.[key]) && isOutdoorCell(p.objCellId) && visits.surveyAllowance() ||
+            visits.profitable(key,p) ||
             p.distance<=48 && !c.lastPenalty && (lowReturns ??= model.weakNeighbourhood()))
           model.opening(p,key,request);
         else if (c.goal?.kind==="portal" && c.goal.guid===p.guid) c.portalBook.read(p,key,request);
@@ -1037,7 +1038,7 @@ export function drivePlayer(c) {
     if (returns.length || social.lootTask() || interested() || practice.busy() || m.pending) return "busy";
     if (!(c.pack().kitUses>=6)) return "supplies";
     const g=continuing && c.goal;
-    if (g?.fieldSurvey || c.lastPenalty>5 && !m.portals[key]) {
+    if (g?.fieldSurvey || c.lastPenalty>5 && (!m.portals[key] || m.transfers?.[key] && !m.portals[key].visit?.paid)) {
       const pose=h.snap.pose;
       if (!visits.surveyReady(key) || readPenalty()!==c.lastPenalty || !isOutdoorCell(pose.objCellId) ||
           !isOutdoorCell(p.objCellId) || pose.cellResolved===false || m.danger[tile(pose)]>c.now ||
@@ -2734,7 +2735,8 @@ export function drivePlayer(c) {
         if (p.kind==="portal" && travelReady() && m.portals[key] && visits.repeatable(key,p)) {
           if (!entranceDelay(p,key)) {
             const transfer=visits.transfer(key,p);
-            add({...p,key,repeatVisit:true,...(transfer && {transfer})},96);
+            add({...p,key,repeatVisit:true,...(transfer && {transfer}),
+              ...(transfer && c.lastPenalty>5 && {fieldSurvey:true,entryPenalty:c.lastPenalty})},96);
           }
         } else if (p.kind==="portal" && !m.portals[key] && travelReady()) {
           const denial=m.portalDenials?.[key], prev=m.places[key];
@@ -3040,7 +3042,8 @@ export function drivePlayer(c) {
       if (stam()>=.65 || entrance)
         g=frontierChoice(g,ranked,m,pose,c.now,p=>(!short || p.distance<=limit) &&
           !crossings(pose,p,avoid,short?(restoring?48:24):18) && !crossesOpening(pose,p,openings),
-          lead,provisioned?model.siteLevel:undefined,hard,{session:h.s,track,intent});
+          lead,provisioned?model.siteLevel:undefined,hard,
+          {session:h.s,track,intent,pocket:interruptedWalks.leftBehind(c.now,pose,m)});
       if (recovering && g.frontier) g.frontier.recovering=true;
     } else if (freeChoice && c.lastPenalty>=20 && m.vitae===c.lastPenalty &&
         g?.kind==="scout" && fieldWalk(g) && !g.relief && !g.narrow && !g.hazard &&

@@ -707,7 +707,8 @@ export function discovery(c) {
     const rows=db.openings ??= {}, old=rows[key];
     const moved=old && distance(old,p)>=1;
     const room=isEnvCellId(p.objCellId), pose=host.snap.pose;
-    const active=!room && m.portals[key] ? true : portalBook.contactEvidence(p,key,a);
+    const survey=!m.portals[key] || m.transfers?.[key];
+    const active=!room && !survey ? true : portalBook.contactEvidence(p,key,a);
     // A room may be visible across a wall or a landblock boundary.
     // Save the observed approach separately from the actor's identity.
     if (room && (pose.cellResolved===false || !portalView({...p,viewpoint:pose}) ||
@@ -727,7 +728,7 @@ export function discovery(c) {
       delete rows[key].inactiveAt;
       // An appraisal can arrive even for a decorative object. Keep
       // evidence of an actual trigger separate from access and use.
-      if (!room && !m.portals[key]) rows[key].triggerAt=rows[key].at;
+      if (!room && survey) rows[key].triggerAt=rows[key].at;
     }
     if (active===false) {
       rows[key].inactiveAt=c.now;

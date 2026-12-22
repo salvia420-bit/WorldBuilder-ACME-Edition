@@ -20058,3 +20058,259 @@ test("a scout can leave familiar ground along a shore as more water comes into v
     c.detach();
   }
 });
+
+// The earlier approach was clear. The closest unvisited block is back
+// beyond the two confirmed bouts of circling. Make the old bearing point
+// the same way so its cache and the general outward preference both matter.
+function beyondPocket(sign=1,axis=0,mode="clear",span=5) {
+  const {a,m,now,point}=closedWalk(mode,sign,axis);
+  delete m.discovery.blocks;
+  for (let i=0;i<=span;i++) for (let j=-5;j<=5;j++) {
+    if (mode==="opening" && !i && j===1) continue;
+    occupyLandblock(m,point(i*192,j*192),now-600000);
+  }
+  m.sanctuary={...point(12*192),at:now-900000};
+  const pocket=(time,u=192)=>a.leftBehind(time,point(u),m);
+  const step=(time,u=192,intent,lead,clear=()=>true)=>{
+    const back={...point(u-48),kind:"scout",score:0}, out={...point(u+48),kind:"scout",score:0};
+    return frontierChoice(back,[back,out],m,point(u),time,clear,lead,undefined,[],
+      {intent,pocket:pocket(time,u)});
+  };
+  return {a,m,now,point,pocket,step};
+}
+
+test("leaving two stalled approaches reprices a cached reverse bearing in each direction",()=>{
+  for (const axis of [0,1]) for (const sign of [-1,1]) for (const mode of ["clear","gap"]) {
+    const {m,now,point,pocket,step}=beyondPocket(sign,axis,mode);
+    const original=structuredClone(m.discovery.blocks);
+    assert.equal(pocket(now+14000,144),undefined);
+    const prior=step(now+15000,144);
+    assert.equal(tile(prior),tile(point(96)));
+    assert.equal(prior.frontier.backCost,undefined);
+    const next=step(now+25000);
+    assert.equal(tile(next),tile(point(240)));
+    assert.equal(next.frontier.backCost,0);
+    assert.notEqual(next.frontier.block,prior.frontier.block);
+    assert.ok(pocket(now+26000).cost>0 && pocket(now+26000).cost<=576);
+    assert.deepEqual(m.discovery.blocks,original);
+    assert.deepEqual(m.discovery.frontier.misses,[]);
+    assert.deepEqual(m.danger,{});
+    assert.equal(step(now+180000).frontier.backCost,0);
+    const ordinary=step(now+205000);
+    assert.equal(tile(ordinary),tile(point(144)));
+    assert.equal(ordinary.frontier.backCost,undefined);
+  }
+});
+
+test("an escaped pocket releases after progress, a new home, a loss or a discontinuity",()=>{
+  for (const mode of ["block","paid","bind","death","clock","far","cell","fight","unresolved"]) {
+    const {a,m,now,point,pocket}=beyondPocket();
+    const t=now+29000;
+    assert.ok(pocket(t),mode);
+    const pose=point(192);
+    if (mode==="block") occupyLandblock(m,point(1152),t);
+    if (mode==="paid") m.economy={productive:t};
+    if (mode==="bind") m.sanctuary.at=t;
+    if (mode==="death") m.recentDeaths=[t];
+    if (mode==="far") Object.assign(pose,point(1344));
+    if (mode==="cell") pose.objCellId=(pose.objCellId&0xffff0000)+0x132;
+    if (mode==="fight") a.clear();
+    if (mode==="unresolved") pose.cellResolved=false;
+    assert.equal(a.leftBehind(mode==="clock"?now-1:t+1000,pose,m),undefined,mode);
+    assert.equal(pocket(t+2000),undefined,mode);
+  }
+});
+
+test("a stalled bearing cannot replace work, choose a blocked step or conceal an opening",()=>{
+  for (const mode of ["supplier","entrance","returning","hunt","blocked"]) {
+    const {now,point,step}=beyondPocket();
+    const p=point(-192), [x,y]=worldXY(p.objCellId,p.x,p.y);
+    const lead=mode==="supplier"?{x,y,supplier:true}:mode==="entrance"?{x,y,key:"fresh"}:undefined;
+    const intent={mode:mode==="hunt"?"hunt":"explore",returning:mode==="returning"};
+    const q=step(now+32000,192,intent,lead,
+      g=>mode!=="blocked" || tile(g)===tile(point(144)));
+    assert.equal(q.frontier?.backCost,undefined,mode);
+    assert.equal(tile(q),tile(point(144)),mode);
+    if (mode==="supplier") assert.ok(q.frontier.supplier);
+    if (mode==="entrance") assert.equal(q.frontier.entrance,"fresh");
+  }
+  const {a,m,point,now}=beyondPocket(1,0,"opening");
+  const out={...point(168,164),kind:"scout"}, back={...point(72,164),kind:"scout"};
+  const pose=point(120,164), t=now+30000;
+  const recent=a.leftBehind(t,pose,m);
+  assert.ok(recent);
+  const q=frontierChoice(out,[out,back],m,pose,t,()=>true,undefined,undefined,[],{pocket:recent});
+  assert.ok(q.frontier.crossing);
+  assert.equal(tile(q),tile(back));
+});
+
+test("an expensive reverse bearing remains available if alternatives demand much longer walks",()=>{
+  const {now,step,point}=beyondPocket(1,0,"clear",9);
+  const q=step(now+34000);
+  assert.ok(q.frontier.backCost>0 && q.frontier.backCost<=576);
+  assert.equal(tile(q),tile(point(144)));
+});
+
+test("a free scout can keep his heading after actually walking out of a repeated stall",()=>{
+  for (const sign of [1,-1]) {
+    const rows={}, f=scene(rows), {c,memory:m,h,step,events}=f;
+    const pose=h.snap.pose, base=3100000;
+    let foe;
+    Object.assign(pose,{x:96,y:96,cellResolved:true});
+    c.pack=()=>({free:17,kitUses:32});
+    h.TryGetObjectPosition=()=>foe;
+    h.TryGetVitae=()=>.88;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const point=(along,v=0)=>{
+      const q=worldToOutdoorCell(x+sign*along,y+v,pose.z);
+      return {objCellId:q.lb,x:q.x,y:q.y,z:pose.z};
+    };
+    m.sanctuary={...point(9*192),wcid:123,at:400000};
+    m.progress=m.metrics.lastXpMs=m.economy.productive=base-1800000;
+    for(let i=0;i<=4;i++) for(let j=-4;j<=4;j++)
+      occupyLandblock(m,point(i*192,j*192),base-1450000);
+    const prior=m.discovery.blocks.count;
+    // Two bouts of interrupted scouting, then an observed walk clear.
+    for (let i=0;i<144;i++) {
+      const t=base+1500*i;
+      pose.x=64+8*(8-Math.abs(8-i%16));
+      if (c.goal) c.finish("success");
+      step(t);
+      if (!c.goal || c.goal.kind!=="scout" || i%12!==2) continue;
+      const a=c.goal.bearing;
+      rows[8]={flags:20,wcid:443,level:60,distance:51};
+      foe={...pose,x:pose.x+51*Math.cos(a),y:pose.y+51*Math.sin(a)};
+      step(t+600);
+      delete rows[8];
+    }
+    for(let i=0;i<25;i++){
+      Object.assign(pose,point(i*8));
+      if(c.goal)c.finish("success");
+      step(base+216000+i*1200);
+    }
+    // Let the controller choose all remaining legs.
+    let n=0, turns=0;
+    while (n++<20 && c.goal?.kind==="scout" && m.discovery.blocks.count===prior) {
+      const g=c.goal;
+      if(g.frontier?.backCost!=null) turns++;
+      const [a]=worldXY(g.objCellId,g.x,g.y);
+      assert.ok(sign*(a-x)>=32);
+      c.finish("success");
+      Object.assign(pose,{objCellId:g.objCellId,x:g.x,y:g.y,z:pose.z});
+      step(base+245000+6500*n);
+    }
+    assert.ok(events.filter(e=>e.type==="outcome" && e.obstructions).length>=4);
+    assert.ok(turns>0);
+    assert.equal(m.discovery.blocks.count,prior+1);
+    assert.ok(sign*(worldXY(pose.objCellId,pose.x,pose.y)[0]-x)>4*192);
+    c.detach();
+  }
+});
+
+async function recoveringInterchange(t,penalty=14) {
+  const f=await transferScene(t);
+  leaveTransfer(f);
+  const {c,memory:m,rows,key,pose,now,h,street,gate}=f;
+  const a=now+521000;
+  c.pack=()=>({free:11,kitUses:12});
+  h.TryGetVitae=()=>1-penalty/100;
+  for (let i=1;i<=9;i++) occupyLandblock(m,{...street,objCellId:street.objCellId+i*65536},c.now);
+  Object.assign(pose,street);
+  const tick=ms=>{c.now=m.elapsed=ms;c.observe({wall:180000+6*REVIEW_MS+100000+ms-a});};
+  const step=ms=>{tick(ms);c.bot.kernel.aux.slots[0].tick();};
+  tick(a-46000);
+  m.economy.productive=m.strategy.lastPaid=m.metrics.lastXpMs=a-400000;
+  const review=m.economy.last={ms:1200000,closed:a-100000,travel:1000000,rate:30000,
+    target:120000,deaths:0,projectedLossMs:160000};
+  m.strategy.last={ms:1100000,retreats:0,deaths:0};
+  const block=pose.objCellId>>>16;
+  for(let i=1;i<=3;i++) m.strategy.blocks[block+i]={level:m.level,at:a-100000,overAt:a-i*80000};
+  m.discovery.blocks.last=a-500000;
+  const show=()=>{rows[11]=gate;gate.distance=15;};
+  const track=[0,1,2].map(i=>({at:a-20000+i*10000,xy:[i*51,0]}));
+  return {...f,tick,step,a,show,track,review};
+}
+
+test("a confirmed interchange can compete for a single recovery trial after a new trigger",async t=>{
+  for (const mode of ["near","priced","severe","slow","stale","no trigger","stale trigger","rest",
+      "visit","damage","busy","stock","failed","cooldown","entry","exit","moved","expired","door"]) {
+    const f=await recoveringInterchange(t,mode==="severe"?20:mode==="near"?6:19);
+    const {c,memory:m,tick,step,a,show,key,pose,track,street,rows,h,review,landing,calls,events}=f;
+    if (mode==="no trigger") h.TryGetObjectState=()=>0x14;
+    show();
+    tick(a-500);
+    delete rows[11];
+    Object.assign(pose,{...street,objCellId:street.objCellId+2*65536});
+    tick(a);
+    const v=m.portals[key].visit, p=m.discovery.openings[key];
+    if (mode==="stale") m.portalFacts[key].at=a-REVIEW_MS;
+    if (mode==="stale trigger") p.triggerAt=a-REVIEW_MS;
+    if (mode==="rest") review.projectedLossMs=540000;
+    if (mode==="slow") track.forEach((r,i)=>{r.xy[0]=i*7;});
+    if (mode==="visit") v.risk=true;
+    if (mode==="damage") v.lowHp=78;
+    if (mode==="busy") m.economy.productive=a-1000;
+    if (mode==="stock") c.pack=()=>({free:11,kitUses:11});
+    if (mode==="failed") m.places[key].failures=1;
+    if (mode==="cooldown") m.cooldown.fieldSurvey=a+5;
+    if (mode==="entry") m.portalFacts[key].min=m.level+1;
+    if (mode==="exit") for (const i of [551,552]) m.portalFacts["portal:"+i+":"+landing].min=m.level+1;
+    if (mode==="moved") p.x+=2;
+    if (mode==="expired") m.transfers[key].at-=90000000;
+    if (mode==="door") m.portals[key].from.objCellId+=0x100;
+    const lead=c.voyages.direction(pose,track,()=>true);
+    const go=["near","priced"].includes(mode);
+    assert.equal(!!lead?.transfer,go,mode);
+    if (go) {
+      assert.equal(lead.key,key);
+      assert.ok(lead.repeat && lead.transfer.net>0);
+      assert.ok(lead.walk>0 && 1.3*lead.walk+v.inside+v.recovery<lead.allowance);
+      const log=events.find(e=>e.type==="entrance-search" && e.fieldSurvey);
+      assert.ok(log?.transfer);
+      assert.equal(log.expected,undefined);
+      assert.equal(m.cooldown.fieldSurvey,a+REVIEW_MS);
+      assert.ok(!c.voyages.surveyAllowance());
+      assert.ok(!c.voyages.surveyReady(key,true));
+      Object.assign(pose,street);
+      show();
+      step(a+12000);
+      assert.ok(c.goal?.fieldSurvey && c.goal.repeatVisit && !c.goal.untried && c.goal.transfer);
+      assert.equal(c.goal.key,key);
+      assert.equal(c.goal.entryPenalty,c.lastPenalty);
+      assert.equal(v.xp,0);
+      assert.deepEqual(calls,[]);
+    }
+    c.detach();
+  }
+});
+
+test("a recovering interchange trial still needs fresh contact and matching observed passage",async t=>{
+  for (const mode of ["cross","trigger","appraisal","changed","reserve","penalty","time","sick","recall","route"]) {
+    const f=await recoveringInterchange(t,16);
+    const {c,h,step,memory:m,a,show,pose,rows,key,landing,calls}=f;
+    const r=m.portals[key], entered=r.at;
+    show();step(a);
+    assert.ok(c.goal?.fieldSurvey && c.goal.transfer && c.goal.repeatVisit,mode);
+    pose.x+=13;
+    rows[11].distance=2;
+    if (mode==="trigger") h.TryGetObjectState=()=>0x14;
+    if (mode==="appraisal") h.TryGetObjectAppraisal=()=>null;
+    if (mode==="changed") h.TryGetObjectWcid=g=>g===11?9876:0;
+    if (mode==="reserve") c.pack=()=>({free:11,kitUses:11});
+    if (mode==="penalty") h.TryGetVitae=()=>.81;
+    if (mode==="time") m.economy.last.closed=a-REVIEW_MS;
+    if (mode==="sick") c.stats.vitals[1].current=78;
+    if (mode==="recall") m.cooldown.recall=a+5000;
+    if (mode==="route") m.transfers[key].cell++;
+    step(a+1400);
+    assert.equal(!!c.goal?.contactAt,mode==="cross",mode);
+    assert.equal(m.portals[key].at,entered,mode);
+    if (mode==="cross") {
+      c.now=a+2100;
+      c.arrived(landing);
+      assert.equal(m.portals[key].at,a+2100);
+    }
+    assert.deepEqual(calls,[],mode);
+    c.detach();
+  }
+});

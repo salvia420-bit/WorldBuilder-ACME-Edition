@@ -299,14 +299,31 @@ function earlierBearing(route,now,since,x,y,avoid) {
 export function interruptedApproaches() {
   const recent=new Map();
   const turns=[], stalls=[];
-  let heading, route, retry=0;
+  let heading, route, pocket, retry=0;
   function clearAll() {
     recent.clear();
     turns.length=0;
     stalls.length=0;
     heading=undefined;
     route=undefined;
+    pocket=undefined;
     retry=0;
+  }
+  // Charge a return only once we have actually walked out. A single
+  // turn, even at a dangerous sighting, cannot start this preference.
+  function leftBehind(now,pose,m) {
+    if (!pocket) return;
+    const [x,y]=position(pose), d=Math.hypot(pocket.x-x,pocket.y-y);
+    if (isEnvCellId(pose.objCellId) || pose.cellResolved===false || !(d<=6*192) ||
+        now<(pocket.left ?? pocket.at) || now-(pocket.left ?? pocket.at)>=180000 ||
+        m.discovery.blocks.last>pocket.at ||
+        (m.economy?.productive ?? m.metrics?.lastXpMs)>pocket.at ||
+        m.sanctuary?.at>=pocket.at || m.recentDeaths?.at(-1)>=pocket.at) {
+      pocket=undefined;
+      return;
+    }
+    if (d>=168) pocket.left ??= now;
+    if (pocket.left && d>=24) return pocket;
   }
   function mark(now,pose,step,hard,notice) {
     if (isEnvCellId(pose.objCellId) || isEnvCellId(step.objCellId)) return;
@@ -451,6 +468,7 @@ export function interruptedApproaches() {
     if (!route && circling && nearby.length>=2 && now>=retry && now-since>=180000 &&
         knownBlock(map,landblockOf(best.objCellId))) {
       route=earlierGround(m,now,since,x,y,avoid,session);
+      pocket={x,y,at:now,cost:Math.min(576,Math.round(walked-net))};
       retry=now+180000;
     }
     const exhausted=!route && now-since>=300000 && nearby.length>=4 && now-nearby.at(-1).at<=30000 &&
@@ -460,7 +478,7 @@ export function interruptedApproaches() {
       ...(exhausted && {stalls:nearby.length,span:now-nearby[0].at}),
       interrupted:blocked.length,changed:first!==best}};
   }
-  return {mark,observe,crosses,alternative,departure,clear:clearAll};
+  return {mark,observe,crosses,alternative,departure,leftBehind,clear:clearAll};
 }
 
 // Only a confirmed binding can provide an alternative to an exhausted
@@ -613,14 +631,15 @@ export function deferFrontier(m,pose,g,now) {
   return {interruptions:r.n,ms:now-r.start};
 }
 
-function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
+function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket) {
   const db=m.discovery,map=db.blocks,bearing=m.bearing;
   const a=Math.floor(x/192), b=Math.floor(y/192);
   const f=db.frontier ??= {misses:[]};
   f.misses=f.misses.filter(r=>r.at<=now && now-r.at<(r.blocked?180000:900000) && !knownBlock(map,r.block));
   const gap=(u,v)=>Math.hypot(u-x,v-y);
   const mismatched=intent?.mode==="explore" && intent.overmatched && !intent.returning && !!siteLevel;
-  if ((f.pressureShift==null || mismatched) &&
+  const recent=intent?.mode!=="hunt" && !intent?.returning ? pocket : undefined;
+  if (f.detourAt===recent?.at && (f.pressureShift==null || mismatched) &&
       validBlock(f.block) && !knownBlock(map,f.block) && Number.isFinite(f.x) && Number.isFinite(f.y) &&
       !openSea(session,f.x,f.y) && (!!f.wet===crossesSea(session,x,y,f.x,f.y)) &&
       f.at<=now && f.at>=f.start && now-f.start<600000 && gap(f.x,f.y)<=f.best+360) {
@@ -638,11 +657,14 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
   delete f.sea;
   delete f.wet;
   delete f.skirtSea;
+  delete f.detourAt;
+  delete f.backCost;
   const margin=frontierMargin(m,x,y,now,siteLevel,avoid);
   const regional=!margin && mismatched && earningSide(m,x,y,now,siteLevel,avoid);
+  const back=recent && !regional && !margin && gap(recent.x,recent.y);
   const reach=intent?.mode==="explore" && intent.reference>0 ? 48+48*unit(intent.expansion) : 0;
   const away=!regional && !margin && intent?.mode!=="hunt" && !intent?.returning &&
-    awayFromHome(m,x,y);
+    (back ? {x:(x-recent.x)/back,y:(y-recent.y)/back} : awayFromHome(m,x,y));
   const pull=away ? Math.min(160,192-reach) : 0;
   // Square rings, nearest first. Stop once even a point on the nearest
   // face of the next ring cannot improve the best available direction.
@@ -663,7 +685,11 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
     const course=regional && d>0 ? (regional.x*(u-x)+regional.y*(v-y))/d :
       away && d>0 ? pull*(away.x*(u-x)+away.y*(v-y))/d :
       Number.isFinite(bearing)?32*Math.cos(Math.atan2(v-y,u-x)-bearing):0;
-    const rank=d-bias-shift-course;
+    // Price the component heading back into a stalled approach at
+    // the excess distance we actually walked there. A crosswise or
+    // outward bearing costs nothing. All destinations remain eligible.
+    const costBack=back && d>0 ? recent.cost*unit(((recent.x-x)*(u-x)+(recent.y-y)*(v-y))/(back*d)) : 0;
+    const rank=d-bias-shift-course+costBack;
     if (rank>=best) return;
     // An unknown block beyond an observed stretch of open sea is
     // a poor straight bearing. Allow the same twelve-block search
@@ -681,6 +707,8 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
     if (reach) f.yieldShift=Math.round(shift);
     if (regional) f.pressureShift=Math.round(course);
     if (away) f.outward=Math.round(course);
+    if (recent) f.detourAt=recent.at;
+    if (back) f.backCost=Math.round(costBack);
   };
   const bonus=(regional?88:margin?80:pull || 32)+reach;
   for (let r=1;r<side && (r-.5)*192-bonus<best;r++) {
@@ -727,7 +755,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   // a narrow leg through the margin around a live threat or recent loss.
   const avoid=outdoorWarnings(m,now);
   for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
-  const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent);
+  const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,context.pocket);
   if (!goal) return first;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
   const before=gap(x,y);
@@ -777,6 +805,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   if (!choice) return first;
   if (!lead && goal.sea) detail.sea=goal.sea;
   if (!lead && goal.skirtSea) detail.skirtSea=true;
+  if (!lead && goal.backCost!=null) detail.backCost=goal.backCost;
   if (!lead && goal.wet) detail.beyondSea=true;
   if (alternate && alternate!==choice && !detail.crossing && detail.gain<=12 &&
       retraced(track,now,Math.max(goal.start,m.metrics?.lastXpMs || 0),x,y,...position(choice))) {
