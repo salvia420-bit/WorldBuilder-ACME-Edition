@@ -705,15 +705,20 @@ export function encounters(c,onAttack) {
   // Price every hit during this lock, including damage that could not
   // be assigned to the selected attacker. Use the larger observation
   // when the health event and combat message describe the same loss.
-  function inexpensiveDefence(actor,start) {
+  // Keep just the current exchange. Price unassigned incoming blows too.
+  // A heal or natural regeneration cannot erase exposure already seen.
+  function trialCost(actor,start) {
     const f=fight;
-    if (!f?.mode || f.switched || f.guid!==actor.guid || f.wcid!==actor.wcid ||
-        f.at!==start || f.last!==c.now || !(max>0 && f.max===max && f.lastDamage>=start &&
-          f.lastDamage<=c.now && c.now-f.lastDamage<5000)) return false;
-    const v=f.v;
+    if (!f?.mode || f.switched || f.guid!==actor?.guid || f.wcid!==actor.wcid || f.at!==start ||
+        f.last!==c.now || !(max>0 && f.max===max && f.lastDamage>=start &&
+        f.lastDamage<=c.now && c.now-f.lastDamage<5000)) return;
+    return Math.max(f.incoming || 0,f.drop || 0,f.hp-hp)/max;
+  }
+  function inexpensiveDefence(actor,start) {
+    if (!(trialCost(actor,start)<=.05)) return false;
+    const v=fight.v;
     return v[index.landed]>=4 && v[index.damage]>0 && v[index.health]<=50 &&
-      v[index.dodged]+v[index.blockedMagic]+v[index.missesAgainst]>=2 &&
-      Math.max(f.incoming || 0,f.drop || 0,f.hp-hp)<=.05*max;
+      v[index.dodged]+v[index.blockedMagic]+v[index.missesAgainst]>=2;
   }
   // A new swing elsewhere can make a defender lose its target. Allow
   // continuity only for the first few seconds of an inexpensive exchange.
@@ -758,7 +763,7 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,lastExchange,levelChange,escaped,
-    checking,secondLook,unhurtExchange,sustainedExchange,steadyDefence,onlyRetreats,retreatCost,inexpensiveDefence,cheapWins,
+    checking,secondLook,unhurtExchange,sustainedExchange,steadyDefence,onlyRetreats,retreatCost,trialCost,inexpensiveDefence,cheapWins,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

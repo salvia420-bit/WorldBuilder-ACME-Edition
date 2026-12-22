@@ -12,6 +12,41 @@ const position=p=>worldXY(p.objCellId,p.x,p.y);
 const side=255;
 export const outdoorSpan=side*192;
 
+// A previous home is evidence only after the personal use receipt.
+// Different stones can share one type. Compare their observed places.
+export function newHome(m,stone) {
+  return (!m.sanctuary || distance(m.sanctuary,stone)>6) &&
+    !m.previousHomes?.some(p=>distance(p,stone)<=6);
+}
+
+export function confirmHome(m,{objCellId,x,y,z},wcid,now) {
+  const old=m.sanctuary;
+  if (old) {
+    const {objCellId,x,y,z}=old;
+    m.previousHomes=[{objCellId,x,y,z},...(m.previousHomes || []).slice(0,7)];
+  }
+  m.sanctuary={objCellId,x,y,z,wcid,at:now};
+  if (m.discovery?.frontier) delete m.discovery.frontier.block;
+  return old && Math.round(distance(m.sanctuary,old));
+}
+
+// On leaving a new home, continue the direction of the last move.
+// Once clear, favour gaining distance along whichever branch we took.
+// A first bind at our feet supplies no invented compass direction.
+function awayFromHome(m,x,y) {
+  if (!m.sanctuary?.objCellId) return;
+  const [a,b]=position(m.sanctuary), d=Math.hypot(x-a,y-b);
+  const prior=m.previousHomes?.[0];
+  if (prior && d<192) {
+    const [u,v]=position(prior), length=Math.hypot(a-u,b-v);
+    if (length>6) {
+      const t=d/192;
+      return {x:(1-t)*(a-u)/length+(x-a)/192,y:(1-t)*(b-v)/length+(y-b)/192};
+    }
+  }
+  if (d>=12) return {x:(x-a)/d,y:(y-b)/d};
+}
+
 // Look only at the closest outdoor creatures in the live survey. A
 // cluster can have a strong member off centre. Give its companions
 // room too, without turning a pair or a line of distant singles into a
@@ -505,10 +540,14 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
   delete f.margin;
   delete f.yieldShift;
   delete f.pressureShift;
+  delete f.outward;
   delete f.sea;
   const margin=frontierMargin(m,x,y,now,siteLevel,avoid);
   const regional=!margin && mismatched && earningSide(m,x,y,now,siteLevel,avoid);
   const reach=intent?.mode==="explore" && intent.reference>0 ? 48+48*unit(intent.expansion) : 0;
+  const away=!regional && !margin && intent?.mode!=="hunt" && !intent?.returning &&
+    awayFromHome(m,x,y);
+  const pull=away ? Math.min(160,192-reach) : 0;
   // Square rings, nearest first. Stop once even a point on the nearest
   // face of the next ring cannot improve the best available direction.
   const missed=new Set(f.misses.map(row=>row.block));
@@ -526,6 +565,7 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
     const bias=margin && d>0 ? (margin.x*(u-x)+margin.y*(v-y))/d : 0;
     const shift=reach ? reach*neighbourhood(m.strategy,block,now,intent.reference,m.level) : 0;
     const course=regional && d>0 ? (regional.x*(u-x)+regional.y*(v-y))/d :
+      away && d>0 ? pull*(away.x*(u-x)+away.y*(v-y))/d :
       Number.isFinite(bearing)?32*Math.cos(Math.atan2(v-y,u-x)-bearing):0;
     const rank=d-bias-shift-course;
     if (rank>=best) return;
@@ -534,8 +574,9 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent) {
     if (margin) f.margin=Math.round(bias);
     if (reach) f.yieldShift=Math.round(shift);
     if (regional) f.pressureShift=Math.round(course);
+    if (away) f.outward=Math.round(course);
   };
-  const bonus=(regional?88:margin?80:32)+reach;
+  const bonus=(regional?88:margin?80:pull || 32)+reach;
   for (let r=1;r<side && (r-.5)*192-bonus<best;r++) {
     for (let i=-r;i<=r;i++) {test(a+i,b-r);test(a+i,b+r);}
     for (let j=1-r;j<r;j++) {test(a-r,b+j);test(a+r,b+j);}
@@ -618,6 +659,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(goal.margin && {margin:goal.margin}),
       ...(goal.yieldShift && {yieldShift:goal.yieldShift}),
       ...(goal.pressureShift!=null && {pressureShift:goal.pressureShift}),
+      ...(goal.outward!=null && {outward:goal.outward}),
       ...(harvest && {harvest:true}),
       ...(lead?.continuing && {continuing:true}),
       ...(crossing && {crossing:true}),changed:g!==first};
@@ -714,7 +756,7 @@ function visitedBlocks(visits,now) {
 const directions=Array.from({length:12},(_,i)=>[Math.cos(i*Math.PI/6),Math.sin(i*Math.PI/6)]);
 // Only nominate a direction when several adjacent headings have more
 // unseen ground. All movement still uses the current local candidates.
-export function openHeading(map,pose,bearing,session) {
+export function openHeading(map,pose,bearing,session,m) {
   if (!(map?.count>=8) || isEnvCellId(pose?.objCellId)) return;
   const [x,y]=position(pose);
   const clear=directions.map(([dx,dy])=>{
@@ -729,10 +771,16 @@ export function openHeading(map,pose,bearing,session) {
     return sum;
   });
   const scores=clear.map((v,i)=>(v*2+clear[(i+1)%12]+clear[(i+11)%12])/4);
-  if (Math.max(...scores)-Math.min(...scores)<6) return;
+  const high=Math.max(...scores);
+  const away=m && high>=6 && awayFromHome(m,x,y);
+  if (!away && high-Math.min(...scores)<6) return;
   let heading,best=-Infinity;
   for (let i=0;i<scores.length;i++) {
-    const a=i*Math.PI/6,score=scores[i]+(Number.isFinite(bearing)?2*Math.cos(a-bearing):0);
+    const [dx,dy]=directions[i], a=i*Math.PI/6;
+    // Prefer leaving a previous home when several open bearings agree.
+    // A heavily explored direction cannot win on this preference alone.
+    const score=scores[i]+(away ? 5*(dx*away.x+dy*away.y) :
+      Number.isFinite(bearing)?2*Math.cos(a-bearing):0);
     if (score>best) {best=score;heading=a;}
   }
   return heading;
@@ -786,7 +834,7 @@ export function onwardChoice(choices,m,pose,now,siteLevel,session) {
       !(run?.lower>=10 && run.lower>=.85*run.kills && run.high<.8*m.level &&
         run.at<=now && now-run.at<45000 && (cheap || now-blocks.last>300000))) return first;
   if (!roomToExplore(m.encounters,now,m.level)) return first;
-  const dest=t?.toward, heading=t?.heading ?? (!dest ? openHeading(blocks,pose,m.bearing,session) : undefined);
+  const dest=t?.toward, heading=t?.heading ?? (!dest ? openHeading(blocks,pose,m.bearing,session,m) : undefined);
   if (dest ? !(distance(pose,dest)>100) || m.danger[tileOf(dest)]>now : !Number.isFinite(heading)) return first;
   const [x,y]=position(pose);
   function along(g) {

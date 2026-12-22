@@ -132,7 +132,7 @@ export function sameChallenge(g,p) {
     p.level===g.challenge.level && p.level<=g.challenge.limit && !p.avoid);
 }
 
-export function stopChallenge(g,p,hp,stamina,elapsed,exchange,company) {
+export function stopChallenge(g,p,hp,stamina,elapsed,exchange,company,cost) {
   if (!sameChallenge(g,p)) return "identity";
   if (company) return "company";
   if (g.challenge.recovery && (hp<.9 || g.startHp-hp>=.1 || stamina<.65)) return "reserves";
@@ -142,6 +142,34 @@ export function stopChallenge(g,p,hp,stamina,elapsed,exchange,company) {
     const missed=exchange.failed+exchange.terrain+exchange.fizzles;
     if (missed>=3 && missed>2*exchange.landed) return "contact";
   }
-  const progress=p.targetHp>=0 && g.targetHp>=0 && g.targetHp-p.targetHp>=.1;
-  if (elapsed>20000 || elapsed>=8000 && !progress && !exchange?.landed) return "duration";
+  const bar=p.targetHp>0 && p.targetHp<=1;
+  if (bar) {
+    if (!(g.targetHp>0 && g.targetHp<=1)) g.targetHp=p.targetHp;
+    if (p.targetHp<(g.low ?? g.targetHp)) {
+      g.low=p.targetHp;
+      g.lastFall=elapsed;
+    }
+  }
+  const drop=bar ? g.targetHp-p.targetHp : 0;
+  if (elapsed<=20000) {
+    if (elapsed>=8000 && drop<.1 && !exchange?.landed) return "duration";
+    return;
+  }
+  // Do not turn away solely because the trial clock elapsed while
+  // the same isolated fight is making inexpensive, measured progress.
+  if (g.challenge.recovery || !(cost>=0 && cost<=.1 && hp>=.9 && stamina>=.65 &&
+      exchange?.mode===g.challenge.mode && exchange.measured && exchange.damage>0 &&
+      exchange.landed>=4 && exchange.landed>=2*(exchange.failed+exchange.terrain+exchange.fizzles) &&
+      exchange.defended>=2 && elapsed<35000)) return "duration";
+  const noBar=p.targetHp===-1 && g.targetHp===-1;
+  if (noBar) {
+    if (exchange.landed<6 || exchange.damage<4*exchange.taken || elapsed>=26000) return "duration";
+  } else if (!bar || !(drop>=.35 && p.targetHp<=.55 && p.targetHp===g.low &&
+      elapsed-g.lastFall<5000)) return "duration";
+  if (!g.trialUntil) {
+    const remaining=noBar?0:elapsed*p.targetHp/drop;
+    if (elapsed+remaining>35000 || cost*(1+remaining/elapsed)>=.18) return "duration";
+    g.trialUntil=noBar?26000:Math.min(35000,elapsed+Math.max(3000,Math.ceil(remaining*1.25)));
+  }
+  if (elapsed>=g.trialUntil) return "duration";
 }

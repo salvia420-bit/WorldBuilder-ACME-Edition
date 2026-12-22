@@ -31,8 +31,8 @@ export function seaLeg(session, pose, leg) {
 // This only offers a first turn, never a destination or a claim of success.
 const escapeLayers=["sweepSphereAgainstStatics","sweepSphereAgainstBuildingMesh",
   "sweepSphereAgainstEntities","sweepSphereAgainstObjects"];
-export function escapeTurn(s,pose,leg,live,misses=[]) {
-  return flightProbe(s,pose,leg,live,misses,false);
+export function escapeTurn(s,pose,leg,live,misses=[],ranged=false) {
+  return flightProbe(s,pose,leg,live,misses,false,false,ranged);
 }
 
 // Closest horizontal approach to a runner moving along a segment during
@@ -145,15 +145,15 @@ export function hopFacing(pose,leg) {
 // A previously clear turn can close while the player is trying to walk.
 // Recheck the actual facing and headroom on the same turn immediately
 // before a minimum-height jump. This cannot select a new route.
-export function clearHop(s,pose,leg,live,quiet=false) {
+export function clearHop(s,pose,leg,live,quiet=false,ranged=false) {
   if (!leg?.lb || !Number.isFinite(pose?.heading) ||
       (quiet ? leg.escapeStep || leg.portal || leg.door ||
         live.some(p=>p.kind==="creature" && !(distance(pose,p)>24)) : !leg.escapeStep) ||
       live.some(p=>["portal","door","shop"].includes(p.kind) && distance(pose,p)<12)) return false;
-  return flightProbe(s,pose,leg,live,[],true,quiet)===true;
+  return flightProbe(s,pose,leg,live,[],true,quiet,ranged)===true;
 }
 
-function flightProbe(s,pose,leg,live,misses,hop,quiet=false) {
+function flightProbe(s,pose,leg,live,misses,hop,quiet=false,ranged=false) {
   if (!pose?.objCellId || !leg?.lb || isEnvCellId(pose.objCellId) || isEnvCellId(leg.lb) ||
       !s?.terrainHeightAt || escapeLayers.some(k=>typeof s[k]!=="function")) return;
   const x=worldX(pose.objCellId,pose.x), y=worldY(pose.objCellId,pose.y);
@@ -162,7 +162,9 @@ function flightProbe(s,pose,leg,live,misses,hop,quiet=false) {
   if (!(Math.hypot(dx,dy)>=(hop?reach-.5:reach))) return;
   const close=live.filter(p=>p.kind==="creature" && p.distance<=12 && !isEnvCellId(p.objCellId))
     .slice(0,12).map(p=>[worldX(p.objCellId,p.x)-x,worldY(p.objCellId,p.y)-y]);
-  if (quiet ? !hop || close.length || Math.hypot(dx,dy)>12 : !close.length) return;
+  const remote=ranged && !quiet && live.some(p=>p.kind==="creature" && p.distance>12 &&
+    p.distance<=60 && p.objCellId && !isEnvCellId(p.objCellId));
+  if (quiet ? !hop || close.length || Math.hypot(dx,dy)>12 : !close.length && !remote) return;
   const collision=localCollision(s), wall=collision.wall;
   const from={x,y,z:pose.z};
   function test(a) {

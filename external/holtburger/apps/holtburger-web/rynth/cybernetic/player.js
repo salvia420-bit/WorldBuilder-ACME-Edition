@@ -19,7 +19,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, recoveryChallenge, sameChallenge, stopChallenge } from "./player_challenge.js";
-import { closesOn, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
+import { closesOn, confirmHome, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, newHome, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, reportsContact } from "./player_portals.js";
 import { learned, lessonDrop, lessonFromPack, lessonOffer, lessonRoom, spellbook } from "./player_book.js";
@@ -104,7 +104,7 @@ export function drivePlayer(c) {
   const track=[];
   const dry=drySearch(c,track,model.siteLevel);
   const interruptedWalks=interruptedApproaches();
-  let quietSince, stableSince, lastHealth, hopLanding;
+  let quietSince, stableSince, lastHealth, hopLanding, incoming;
   const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
   // A clear destination can still take the player straight through a
   // threat. Only penalize movement that closes on it, never moving away.
@@ -228,7 +228,8 @@ export function drivePlayer(c) {
     const duration=c.now-g.start;
     if (supplyChest(g,true)) visits.browsing(duration);
     // Reassess an interrupted interaction from sight, with a short delay.
-    const interrupted=outcome==="interrupted" && g.kind==="portal" ||
+    const blink=outcome==="lost" && g.kind==="attune" && !g.issued;
+    const interrupted=blink || outcome==="interrupted" && g.kind==="portal" ||
       outcome==="contact" && !m.pending && (g.interaction || g.contact || g.returnPortal || g.kind==="portal");
     // Contact leaves the route untested. Keep the full walking cooldown
     // and emit the event so the observer can check for a reward.
@@ -251,7 +252,7 @@ export function drivePlayer(c) {
         isEnvCellId(h.snap.pose?.objCellId) && h.snap.pose.objCellId!==g.objCellId &&
         (h.snap.pose.objCellId>>>16)===(g.objCellId>>>16) && !blocked("exitRoom") && visits.leave())
       missedExit={key:g.key,guid:g.guid,wcid:g.wcid,cell:g.objCellId,at:c.now,until:c.now+60000};
-    if (outcome!=="success") m.cooldown[g.key]=Math.max(m.cooldown[g.key] || 0,c.now+(interrupted?8000:60000));
+    if (outcome!=="success") m.cooldown[g.key]=Math.max(m.cooldown[g.key] || 0,c.now+(blink?1500:interrupted?8000:60000));
     if (g.kind==="shop") {
       m.cooldown.market=c.now+180000;
       if (g.resupply && outcome==="blocked") allowAlternative(g.key);
@@ -338,7 +339,7 @@ export function drivePlayer(c) {
     fieldPlan.loss(true);
     provision.finish("death");
     interruptedWalks.clear();
-    trap=obstruction=undefined;
+    trap=obstruction=incoming=undefined;
     vitaeAt=undefined;
     delete m.vitae;
     c.lastPenalty=0;
@@ -381,7 +382,7 @@ export function drivePlayer(c) {
     if (!m.pending?.provision) provision.finish("transfer");
     interruptedWalks.clear();
     care.reset();
-    trap=obstruction=undefined;
+    trap=obstruction=incoming=undefined;
     closeShop("travel");
     dry.end("travel");
     crossingsSeen.entered();
@@ -932,18 +933,37 @@ export function drivePlayer(c) {
       markerClass(flags,type,0x10000000);
   }
   function canAttune(p) {
-    const pose=h.snap.pose, old=m.sanctuary;
-    if (!p?.guid || !p.wcid || p.kind!=="attune" || !h.UseObject ||
-        !ready() || isEnvCellId(pose.objCellId) || isEnvCellId(p.objCellId) ||
-        !(p.distance<=(p.compass?RADAR_RANGE_OUTDOOR:60)) || blocked(objectKey(p)) || m.danger[tile(p)]>c.now ||
-        m.danger[tile(pose)]>c.now || m.lossAt!=null || c.lastPenalty>=20 ||
-        old && (!(c.now-old.at>=300000) || !(distance(old,p)>=384)) ||
-        escape || rest || combat.locked || combat.underAttack() || shop || m.pending ||
-        !clearSpot(pose) || !clearSpot(p) || hp()<.95 || stam()<.75 ||
-        returns.length || busyLoot() || social.seeking() || social.lootTask() ||
-        social.interested(committed) || m.discovery.outing?.back || m.discovery.outing?.toward ||
-        live.some(q=>q.kind==="creature" && (q.distance<32 || distance(q,p)<32)) ||
-        crossings(pose,p,live,20) || crossesOpening(pose,p,openings)) return false;
+    const pose=h.snap.pose;
+    return p?.kind==="attune" && p.guid && p.wcid && p.at===c.now && h.UseObject &&
+      ready() && isOutdoorCell(pose.objCellId) && isOutdoorCell(p.objCellId) && pose.cellResolved!==false &&
+      p.distance<=(p.compass?RADAR_RANGE_OUTDOOR:60) && !blocked(objectKey(p)) && newHome(m,p) &&
+      !live.some(q=>q.kind==="portal" && (q.distance<3 || distance(q,p)<3)) &&
+      (!crossesOpening(pose,p,openings) || p.distance>=4 && !!h.s?.getRenderSet);
+  }
+  const binding=()=>c.goal?.kind==="attune";
+  // A glimpse may last less than one scout leg. Use the live survey
+  // before the next pull, even during retreat or on a directed walk.
+  // An outstanding transaction still owns its receipt.
+  function seekStone(pose) {
+    if (binding()) return true;
+    if (m.pending || loot?.pendingItem || loot?.reservePickup || !live.some(p=>p.kind==="attune")) return false;
+    const stones=live.filter(canAttune);
+    if (!stones.length) return false;
+    const p=stones.reduce((a,b)=>a.distance<=b.distance?a:b);
+    if (practice.busy()) { practice.abort("attune"); return false; }
+    if (armor.busy()) { armor.interrupt(); return false; }
+    const g={...p,key:objectKey(p),...(c.goal && {passing:true,fromGoal:c.goal.kind}),
+      ...(m.sanctuary && {fromHome:Math.round(distance(p,m.sanctuary))}),
+      underAttack:combat.underAttack(),health:hp(),stamina:stam(),
+      nearby:live.filter(q=>q.kind==="creature" && (q.distance<32 || distance(q,p)<32)).length};
+    stop();
+    closeShop("attune");
+    loot?.yieldForRetreat?.(kernel.action==="Loot");
+    if (combat.locked && !combat.yieldForRetreat?.(combat.locked)) combat.disengage();
+    fight=lastLock=undefined;
+    c.goal={...g,start:c.now,xp:m.lastXp};
+    model.selected(c.goal);
+    emit("decision",{...g,source:origin(g),retreat:!!escape});
     return true;
   }
   function attuned(p) {
@@ -1203,7 +1223,7 @@ export function drivePlayer(c) {
     return neighbours.length>=2 && study.steadyDefence(row,fight.start,neighbours);
   }
   function allowed(row,checkRoutine=true) {
-    if (practice.busy()) return false;
+    if (binding() || practice.busy()) return false;
     const probing=fight?.guid===row.guid && fight.probe;
     const defended=combat.underAttack() && combat.recentAttacker(h.TryGetObjectName(row.guid));
     if (!combat.locked && !(defended && row.distance<5) && isEnvCellId(row.objCellId) &&
@@ -1464,7 +1484,10 @@ export function drivePlayer(c) {
       }
     }
     if (ok) {
-      if (p.kind==="attune") m.sanctuary={...p.stone,wcid:p.wcid,at:c.now};
+      if (p.kind==="attune") {
+        p.advanced=confirmHome(m,p.stone,p.wcid,c.now);
+        model.movedHome();
+      }
       if (trap && p.kind==="heal" && p.vital===1 && p.sent>=trap.at &&
           !p.refused && !p.interrupted && c.stats.vitals[1].current>p.before) trap.heals++;
       if (p.kind==="heal" && p.vital===1 && !p.retreat && !p.interrupted && !p.refused && !escape &&
@@ -1595,7 +1618,30 @@ export function drivePlayer(c) {
     r.tried=c.now;
     if (g.key!==r.first) r.different=true;
   }
+  // A runner can be taking damage outside the ordinary melee radius.
+  // Track only losses on consecutive, stationary live sheets. A single
+  // hit, a nearby spectator or an old attack warning cannot qualify.
+  function checkFire(pose,health) {
+    if (!combat.underAttack() || pose.cellResolved===false || !isOutdoorCell(pose.objCellId) ||
+        m.recoveringSince!=null || !(health>0)) { incoming=undefined; return; }
+    const max=c.stats.vitals[1].max;
+    if (!incoming || incoming.max!==max || c.now<incoming.at || c.now-incoming.at>2000 ||
+        pose.objCellId!==incoming.objCellId || !(distance(pose,incoming)<.5 && Math.abs(pose.z-incoming.z)<.3))
+      incoming={...coord(pose),at:c.now,max,health};
+    else {
+      if (c.now>incoming.at && health<incoming.health) {
+        incoming.previous=incoming.hit;
+        incoming.hit=c.now;
+      }
+      incoming.health=health;
+      incoming.at=c.now;
+    }
+  }
+  const heldUnderFire=()=>incoming?.at===c.now && incoming.previous<incoming.hit &&
+    c.now-incoming.previous<=24000 && c.now-incoming.hit<=12000 && combat.underAttack() &&
+    live.some(p=>p.kind==="creature" && p.distance>12 && p.distance<=60 && isOutdoorCell(p.objCellId));
   function checkStep(pose,health) {
+    checkFire(pose,health);
     if (trap) {
       if (!(c.now>=trap.last && c.now-trap.last<=2000 && c.now-trap.at<=120000 &&
           pose.cellResolved!==false && pose.objCellId===trap.objCellId && distance(pose,trap)<.5 &&
@@ -1651,11 +1697,12 @@ export function drivePlayer(c) {
       (!escape ? !c.goal : r.blocked>=3 && !escape.moved && (!c.goal || fieldWalk(c.goal))) &&
       combat.underAttack() && hp()>=.9 && stam()>=.4 &&
       !live.some(p=>p.kind==="portal" && p.distance<6) &&
-      live.some(p=>p.kind==="creature" && p.distance<12 && isOutdoorCell(p.objCellId)) && grounded(pose);
+      (live.some(p=>p.kind==="creature" && p.distance<12 && isOutdoorCell(p.objCellId)) ||
+        r.ranged && heldUnderFire()) && grounded(pose);
   }
   function recallFromTrap() {
     const order={kind:"recall",key:"recall",reason:"blocked retreats",trapped:true,
-      bound:m.sanctuary.at,attempts:trap.blocked,heals:trap.heals};
+      bound:m.sanctuary.at,attempts:trap.blocked,heals:trap.heals,...(trap.ranged && {ranged:true})};
     if (escape) {
       order.inFlight=true;
       const stalled=!!escape.stalled;
@@ -1835,13 +1882,17 @@ export function drivePlayer(c) {
     training.observe(items);
     if (m.pending && c.now-m.pending.sent<0) settle(false);
     const locked=live.find(p=>p.kind==="creature" && p.guid===combat.locked);
-    study.track(locked,locked ? groupAt(locked) : 1);
+    study.track(binding()?undefined:locked,locked ? groupAt(locked) : 1);
     if (preparing && (locked || combat.underAttack() || isEnvCellId(pose.objCellId) ||
         live.some(p=>p.kind==="creature" && p.distance<30))) endPreparation("interrupted");
     if (combat.kills>lastKills) {
       lastKills=combat.kills;
       if (c.goal?.guid===combat.lastKillGuid) c.finish("success");
       fight=undefined;
+    }
+    if (seekStone(pose)) {
+      if (loot) loot.deferNewCorpses=true;
+      return;
     }
     // Losing the lock cannot buy another full trial on the same walk.
     // A confirmed kill above already ended the attempt successfully.
@@ -1863,10 +1914,18 @@ export function drivePlayer(c) {
     lastLock=locked?.guid;
     if (!locked) fight=undefined;
     if (fight) fight.probe=!levelOf(locked);
+    const trial=fight?.challenge && c.now-fight.start>20000;
+    const cost=trial && !c.lastPenalty && m.lossAt==null && !m.pending ?
+      study.trialCost(locked,fight.start) : undefined;
     const failed=fight?.challenge && (stopChallenge(fight,locked,hp(),stam(),c.now-fight.start,
-      study.exchange(locked),company(locked)) || fight.challenge.recovery &&
+      study.exchange(locked),company(locked),cost) || fight.challenge.recovery &&
       (fight.challenge.recovery!==readPenalty() || fight.challenge.mode!==fightingStyle() ||
        losing(locked)) && "recovery");
+    if (!failed && trial && fight.trialUntil && !fight.loggedTrial) {
+      fight.loggedTrial=true;
+      emit("trial-progress",{ms:c.now-fight.start,limit:fight.trialUntil,
+        cost:Math.round(cost*1000),...(locked.targetHp>=0 && {left:Math.round(100*locked.targetHp)})});
+    }
     const risk=fight && (fight.challenge ? failed :
       levelOf(locked)>Math.max(m.level+1,1.2*m.level) || losing(locked));
     const threat=live.find(p=>p.kind==="creature" && p.distance<=10);
@@ -1982,9 +2041,13 @@ export function drivePlayer(c) {
         distance(escape.from,pose)>30 && !pursued && !attacked && !separate)) {
       // A timeout alone says nothing about whether a walk was attempted.
       // Require both stalled detours, no progress and continuing pressure.
-      const blockedWalk=escape.stalled && !escape.moved && pursued && attacked;
+      const ranged=heldUnderFire();
+      const failedTurn=ranged && c.goal?.detours>=2 && anchor && c.now-anchor.at-healingDelay(m.pending)>=1500 &&
+        distance(anchor,pose)<.5 && router.state==="WALK";
+      const blockedWalk=(escape.stalled || failedTurn) && !escape.moved && (pursued || ranged) && attacked;
       if (blockedWalk && pose.cellResolved!==false && isOutdoorCell(pose.objCellId)) {
         trap ??= {...coord(pose),at:c.now,last:c.now,blocked:0,heals:0};
+        if (ranged) trap.ranged=true;
         trap.blocked++;
         trap.tried=c.now;
       }
@@ -2008,6 +2071,7 @@ export function drivePlayer(c) {
       escape=undefined; rest=true;
       c.finish(blockedWalk?"blocked":"withdrawn");
       emit("retreat-end",{...summary,...(blockedWalk?{blocked:true}:followed?{followed:true}:{}),
+        ...(blockedWalk && ranged && {ranged:true}),
         ...(hop && {afterHop:Math.round(moved*10)/10})});
     }
     if (!threat && !combat.underAttack() && !escape && !c.goal?.challenge && !fight?.challenge &&
@@ -2384,7 +2448,6 @@ export function drivePlayer(c) {
           stock:c.pack().kitUses,walk:walkingCost(track,c.now)};
       for (const p of live) {
         const key=objectKey(p);
-        if (p.kind==="attune" && (!redirect || redirect==="attune") && canAttune(p)) add({...p,key},102);
         if (p.kind==="creature") {
           if (portalInLine(p)) continue;
           if ((trial || retest) && !p.costly && !social.wantsHunt(p.guid)) {
@@ -2589,7 +2652,7 @@ export function drivePlayer(c) {
       // Reaching another familiar spawn should not reverse a safe free
       // walk. Only adjust already eligible short legs, never a return.
       const heading=canTurn && !toward && !returns.length &&
-        (outgrown || passedSites.length || passedChases) ? openHeading(m.discovery.blocks,pose,m.bearing,h.s) : undefined;
+        (outgrown || passedSites.length || passedChases) ? openHeading(m.discovery.blocks,pose,m.bearing,h.s,m) : undefined;
       let passed=0;
       // Count independently verified fruitless walks even when their
       // return was already declined on price. Never score a site twice.
@@ -2775,8 +2838,8 @@ export function drivePlayer(c) {
       // A hint can be visible yet unreachable or outranked. Keep walking
       // until a different actionable interaction actually wins the choice.
       if (g.key===c.goal.key) return;
-      if (redirect==="attune" || redirect==="shop") {
-        if (g.kind!==redirect || redirect==="shop" && !g.resupply) return;
+      if (redirect==="shop") {
+        if (g.kind!=="shop" || !g.resupply) return;
         g.passing=true;
       } else if (!g.interaction && !g.contact && !g.returnPortal) return;
       stop();
@@ -2862,7 +2925,7 @@ export function drivePlayer(c) {
       const angles=g.stalledAngles ??= [];
       angles.push(Math.atan2(worldY(failed.lb,failed.y)-y,worldX(failed.lb,failed.x)-x));
     }
-    const turn=escapeTurn(h.s,pose,leg,live,g.stalledAngles);
+    const turn=escapeTurn(h.s,pose,leg,live,g.stalledAngles,heldUnderFire());
     if (!turn) return;
     emit("escape-turn",{reason:turn.reason,queries:turn.queries,found:!!turn.step});
     if (turn.step) return [turn.step];
@@ -2983,7 +3046,7 @@ export function drivePlayer(c) {
     if (retry) hopLanding=undefined;
     const proof={...(aligning && {alignedMs:c.now-aligning.at}),...(retry && {retry:true}),
       ...(noTurn && {noTurn:true})};
-    if (!clearHop(h.s,feet,leg,live,quiet)) {
+    if (!clearHop(h.s,feet,leg,live,quiet,!quiet && heldUnderFire())) {
       emit(event,{clear:false,...proof});
       return;
     }
@@ -2991,6 +3054,24 @@ export function drivePlayer(c) {
     const sent=h.Jump(.01)===true;
     if (sent) owner.hop={...coord(pose),at:c.now,retry};
     emit(event,{clear:true,sent,...proof});
+  }
+  // Range on the movement tick can be a step ahead of the survey.
+  // Give the next observation a chance to see a near arrival and, if
+  // necessary, drive one last precise leg. No use without close sight.
+  function finishStoneWalk(pose,g,target) {
+    if (!(target.distance<=6)) return false;
+    if (g.stopped==null) {
+      g.stopped=c.now;
+      emit("stone-stop",{state:router.state,distance:target.distance});
+    }
+    if (c.now-g.stopped<1000) return true;
+    if (!g.closing) {
+      g.closing=true;
+      anchor={...coord(pose),at:c.now};
+      followWalk(g,[{lb:target.objCellId,x:target.x,y:target.y,z:target.z,arriveM:1,localStep:true}]);
+      return true;
+    }
+    return false;
   }
   function walk(pose) {
     if (c.goal && expired(c.goal,pose)) c.finish("timeout");
@@ -3102,15 +3183,24 @@ export function drivePlayer(c) {
       if (social.act(g,pose,issue)!==false) return;
     } else if (g.guid && !target) return c.finish("lost");
     if (g.kind==="attune") {
-      if (!canAttune(target) || g.key!==objectKey(target) || distance(target,g)>=1 ||
-          router.state==="WALK" && router.route?.[router.leg] &&
-          crossings(pose,{...router.route[router.leg],objCellId:router.route[router.leg].lb},live,20))
-        return c.finish("unsafe");
+      if (!canAttune(target) || g.key!==objectKey(target) || distance(target,g)>=1)
+        return c.finish("lost","stone changed");
       if (target.distance<=2.3) {
-        if (h.GetCurrentCombatMode()!==1 || h.CanUseObject?.(target.guid)===false ||
-            !stone(h.TryGetObjectDescFlags(target.guid),h.TryGetObjectIntProperty(target.guid,1)) ||
-            h.TryGetObjectWcid(target.guid)!==g.wcid) return c.finish("interrupted");
-        return issue({kind:g.kind,key:g.key,guid:g.guid,wcid:g.wcid,stone:coord(target)},()=>h.UseObject(g.guid));
+        const q=h.TryGetObjectPosition(g.guid), flags=h.TryGetObjectDescFlags(g.guid);
+        if (!q?.objCellId || !isOutdoorCell(q.objCellId) || !(distance(pose,q)<=2.3 && distance(g,q)<1) ||
+            !stone(flags,h.TryGetObjectIntProperty(g.guid,1)) || !markerVisible(g.guid,flags) ||
+            h.ObjectIsPlayer(g.guid) || h.TryGetObjectWcid(g.guid)!==g.wcid ||
+            objectKey({...coord(q),kind:g.kind,wcid:g.wcid})!==g.key) return c.finish("lost","unverified stone");
+        if (!fieldRoutes([target],pose,terrain,wallsAt(pose),undefined,undefined,h.s).length)
+          return c.finish("blocked","stone out of reach");
+        if (h.GetCurrentCombatMode()!==1 || h.CanUseObject?.(g.guid)===false) {
+          stop();
+          g.moving=false;
+          g.waitingSince ??= c.now;
+          if (c.now-g.waitingSince<1500) return;
+          return c.finish("interrupted","stone unavailable");
+        }
+        return issue({kind:g.kind,key:g.key,guid:g.guid,wcid:g.wcid,stone:coord(q)},()=>h.UseObject(g.guid));
       }
     }
     if (g.resupply && !safeShop(target)) return c.finish("unsafe","supplies");
@@ -3199,7 +3289,8 @@ export function drivePlayer(c) {
       if (early && walkedMs>=1500 && (g.detours===2 || escape?.aligning?.noTurn) && distance(anchor,pose)<.5)
         walkHop(pose,remaining[0],g,!!escape?.aligning?.noTurn);
       const urgent=early && !anchor.tested && escape && !isEnvCellId(pose.objCellId) &&
-        combat.underAttack() && !(g.detours>=2) && live.some(p=>p.kind==="creature" && p.distance<=12);
+        combat.underAttack() && !(g.detours>=2) &&
+        (live.some(p=>p.kind==="creature" && p.distance<=12) || heldUnderFire());
       if (remaining.length && (!early || urgent && walkedMs>=1500)) {
         // A blind lateral detour off a measured flight can lead into a shaft.
         if (onStairs) return c.finish("blocked");
@@ -3286,6 +3377,7 @@ export function drivePlayer(c) {
       delete g.streetStep;
     }
     if (g.moving && ["DONE","FAILED"].includes(router.state)) {
+      if (g.kind==="attune" && finishStoneWalk(pose,g,target)) return;
       // A live target can be upstairs within five metres. Its interaction,
       // kill or travel receipt is the only evidence that it was reached.
       // An outdoor frontier carries the starting elevation as a placeholder.
@@ -3312,13 +3404,23 @@ export function drivePlayer(c) {
     }
     requireDoorCrossings(legs);
     if (g.kind==="portal") legs.at(-1).portal=true;
+    // Even the router's double-radius completion must fit use range.
+    else if (g.kind==="attune") legs.at(-1).arriveM=1.1;
     else if (g.returnPortal) legs.at(-1).arriveM=6;
     else if (scoutingRoom && legs.at(-1).lb===g.objCellId) legs.at(-1).enterCell=true;
     g.moving=true;
     anchor={...coord(pose),at:c.now};
     let via;
     const first=legs[0];
-    if (!escape && !isEnvCellId(pose.objCellId) && !isEnvCellId(first.lb) &&
+    if (g.kind==="attune") {
+      // An exposed path is acceptable. A solid wall still needs a route.
+      const walls=wallsAt(pose);
+      if (!fieldRoutes([target],pose,terrain,walls,undefined,undefined,h.s).length) {
+        via=streetPlan(walls,pose,first,terrain,doors,false,h.s);
+        if (!via?.length) return c.finish("blocked","stone terrain");
+        emit("street-route",{kind:g.kind,legs:via.length});
+      }
+    } else if (!escape && !isEnvCellId(pose.objCellId) && !isEnvCellId(first.lb) &&
         !first.portal && g.distance>=12 && g.distance<=150) {
       const walls=wallsAt(pose), [x,y]=xy(pose);
       if (walls.length && crossesWall(x,y,worldX(first.lb,first.x)-x,worldY(first.lb,first.y)-y,walls)) {
@@ -3393,6 +3495,13 @@ export function drivePlayer(c) {
     if (!ready() || c.now<next || m.pending && !evade || !hp()) return;
     next=c.now+250;
     const pose=h.snap.pose;
+    if (binding()) {
+      if (expired(c.goal,pose)) return c.finish("timeout");
+      if (h.GetBusyState() || h.snap.castBusy) return;
+      const mode=h.GetCurrentCombatMode();
+      if (mode!==1) { requestPeace(mode); return; }
+      return walk(pose);
+    }
     if (!c.goal) needGeometry(pose.objCellId);
     if (escape) {
       // A heal can buy a safe instant that is gone at the end of the
@@ -3463,14 +3572,6 @@ export function drivePlayer(c) {
     if (["scout","leave","revisit"].includes(c.goal?.kind) && !c.goal.returnPortal &&
         (interested() || returns.length) && !combat.underAttack()) {
       choose(pose,true);
-    } else if (freeWalk && g.kind==="scout" && !g.checkedStone && !g.issued && !g.outing &&
-        !g.frontier?.entrance && !m.discovery.outing && !loading && isFreeWalk(g) &&
-        live.some(p=>p.kind==="attune" && canAttune(p))) {
-      // A clear stone can enter and leave sight between two scouting
-      // decisions. Rank it once on this walk with the ordinary filters.
-      // Keep the route intact unless the stone wins.
-      g.checkedStone=true;
-      choose(pose,"attune");
     } else if (freeWalk && g.kind==="scout" && !g.checkedMarket && !g.issued && !g.outing &&
         !g.frontier?.entrance && !g.relief && !m.discovery.outing && !loading && isFreeWalk(g) &&
         depleted() && !social.lootTask() && !social.seeking() &&
@@ -3517,8 +3618,8 @@ export function drivePlayer(c) {
     }
     if (c.now>=nextMove) walk(pose);
   }
-  const slot={name:"Progression",rank:()=>escape || practice.busy()?"beforeCombatPinned":"beforeIdle",enabled:()=>true,
-    wants:ctx=>!!escape || practice.busy() || !ctx.lootPinned && !ctx.buffPinned,
+  const slot={name:"Progression",rank:()=>binding() || escape || practice.busy()?"beforeCombatPinned":"beforeIdle",enabled:()=>true,
+    wants:ctx=>binding() || !!escape || practice.busy() || !ctx.lootPinned && !ctx.buffPinned,
     tick:()=>{try { tick(); } catch (e) {
       emit("error",{reason:"player tick",operation:e.name}); c.finish("error"); nextMove=next=c.now+5000;
     }},onLeave:c.leave};

@@ -533,7 +533,7 @@ export function discovery(c) {
     t.extended=true;
     delete t.edge;
     delete t.lastEdge;
-    const heading=openHeading(db.blocks,pose,t.heading,host.s);
+    const heading=openHeading(db.blocks,pose,t.heading,host.s,m);
     if (heading!=null) t.heading=heading;
     c.emit("outing-extend",{distance:Math.round(d),kills:t.kills,gain:t.total,extraMs:added});
     return true;
@@ -606,6 +606,14 @@ export function discovery(c) {
     c.emit("outing-end",{reason,duration:c.now-t.start,peak:t.peak,kills:t.kills,gain:t.total,
       edgeKills:t.edge?.kills || 0});
     delete db.outing;
+  }
+  // A confirmed new home ends the obligation to walk back to the
+  // launch point. A specific lead can still finish its outward leg.
+  function movedHome() {
+    const t=db.outing;
+    if (!t) return;
+    if (t.toward && !t.back) t.movedHome=true;
+    else endSearch("bound");
   }
   function caution() {
     delete db.range;
@@ -886,7 +894,7 @@ export function discovery(c) {
         }
       } else if (proven && db.blocks?.count>=8) {
         db.outing.exploring=true;
-        const heading=openHeading(db.blocks,pose,m.bearing,host.s);
+        const heading=openHeading(db.blocks,pose,m.bearing,host.s,m);
         if (heading!=null) db.outing.heading=heading;
       }
       c.emit("outing-start",{kills:run.kills,mean:db.outing.mean,radius,...(proven && {lowCost:true}),
@@ -918,6 +926,7 @@ export function discovery(c) {
     if (c.now-t.start>=deadline(t) || m.danger[tile(t.home)]>c.now) return endSearch("expired");
     if (ready && settleGround()) return;
     if (!t.back && (t.unsafe || t.dry || d>=(t.radius ?? 300) || c.now-t.start>=(t.outbound ?? 75000))) {
+      if (t.movedHome) return endSearch("bound");
       if (ready && extendSearch(t,pose,d)) return t;
       t.back=true;
       const reason=t.unsafe ? t.reason || "retreat" : t.dry?"dry":d>=(t.radius ?? 300)?"distance":"time";
@@ -1122,6 +1131,6 @@ export function discovery(c) {
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,kitLead,
     opening,rememberOpening,canTryPortal,eligibleOpening,weakNeighbourhood,promisingGround,settleGround,lowDetour,
-    reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,weakSite,beyondRecovery,canExplore,outing,offCourse,routineChase,caution,loop,streetDelay,stranded,selected,outcome,responses,receipt,
+    reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,weakSite,beyondRecovery,canExplore,outing,movedHome,offCourse,routineChase,caution,loop,streetDelay,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

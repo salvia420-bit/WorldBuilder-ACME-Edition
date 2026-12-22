@@ -98,7 +98,14 @@ export function fieldRoutes(options, pose, height, walls = [], shorter, skipped,
   }
   // A route across a bridge or a floor above the terrain can still be
   // possible. Leave the original fallback intact if every scout fails.
-  if (!count || !removed) return options;
+  if (!removed) return options;
+  // Even a solitary stone must pass the physical reachability check.
+  // The scout fallback below concerns ordinary exploratory movement.
+  if (!count) {
+    if (!options.some(g=>g.kind==="attune")) return options;
+    const clear = new Set(passable);
+    return options.filter(g=>g.kind!=="attune" || clear.has(g));
+  }
   if (skipped) Object.assign(skipped, { walls: wallsHit, steep: removed - wallsHit });
   return passable;
 }
