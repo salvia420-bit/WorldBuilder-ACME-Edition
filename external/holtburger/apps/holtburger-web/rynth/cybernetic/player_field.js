@@ -278,8 +278,9 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       !["scout","revisit"].includes(first.kind)) return first;
   const [x,y]=position(pose);
   if (!(x>=0 && x<outdoorSpan && y>=0 && y<outdoorSpan)) return first;
-  const avoid=lead?[]:outdoorWarnings(m,now);
-  if (!lead) for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
+  const guarded=!lead || lead.continuing;
+  const avoid=guarded?outdoorWarnings(m,now):[];
+  if (guarded) for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
   const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid);
   if (!goal) return first;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
@@ -306,6 +307,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     choice=g;
     detail={...(lead?{entrance:lead.key}:{block:goal.block}),gain:Math.round(gain),
       ...(goal.margin && {margin:goal.margin}),
+      ...(lead?.continuing && {continuing:true}),
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score;
   }

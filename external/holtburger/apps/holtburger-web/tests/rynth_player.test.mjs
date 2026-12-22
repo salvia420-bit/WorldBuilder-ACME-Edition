@@ -10561,6 +10561,23 @@ function stoneScene(distance=2) {
   return {...f,c,rows,step,event,confirm};
 }
 
+test("a fixed lifestone can carry attackable even before the item type arrives",()=>{
+  for (const mode of ["untyped","typed","creature","ambiguous","player","bind","portal","hidden"]) {
+    const {step,h,rows,c,calls,memory:m}=stoneScene();
+    rows[7].flags|=16;
+    if (mode!=="typed") h.TryGetObjectIntProperty=()=>mode==="creature"?16:undefined;
+    if (mode==="ambiguous") rows[7].flags&=~4;
+    if (mode==="player") rows[7].flags|=8;
+    if (mode==="bind") rows[7].flags|=0x08000000;
+    if (mode==="portal") rows[7].flags|=0x40000;
+    if (mode==="hidden") rows[7].flags|=0x80;
+    step(800000);
+    assert.deepEqual(calls,["untyped","typed"].includes(mode)?[["use",7]]:[],mode);
+    assert.equal(m.sanctuary,undefined);
+    c.dispose();
+  }
+});
+
 test("a fresh visible lifestone can replace a distant binding only after a personal confirmation",()=>{
   for (const mode of ["first","distant","ordinary chat","click","refusal","conflict","interrupted","stale","moved","travel"]) {
     const {step,memory:m,rows,c,h,event,calls,confirm}=stoneScene(38);
@@ -11650,4 +11667,215 @@ test("the boundary bonus cannot restore a short step strongly penalised by live 
       checks++;
     }
   assert.ok(checks>500);
+});
+
+function compassScene(scene,guids,range=60) {
+  const h=scene.h, scans=[];
+  h.nearbyRangeM=range;
+  h.NearbyGuids=()=>[];
+  h.TryGetObjectState=()=>0x0c;
+  h.TryGetObjectBoolProperty=()=>undefined;
+  h.has=cap=>["NearbyEntityGuids","GetObjectState","GetObjectBoolProperty"].includes(cap);
+  h.call=(cap,d)=>{
+    assert.equal(cap,"NearbyEntityGuids");
+    scans.push(d);
+    return Uint32Array.from(guids);
+  };
+  return scans;
+}
+
+test("a visible lifestone on the outer compass can prompt a walk, never a distant use or binding",()=>{
+  for (const mode of ["arrive","vanished","near missing","hidden","busy","changed","concealed","no receipt"]) {
+    const f=stoneScene(70),{h,step,rows,c,calls,memory:m,confirm}=f;
+    rows[7].flags|=16;
+    const outside=[7],scans=compassScene(f,outside);
+    if (mode==="busy") f.combat.attacker=4;
+    if (mode==="hidden") h.TryGetObjectBoolProperty=(_,id)=>id===71;
+    step(800000);
+    const active=mode!=="hidden" && mode!=="busy";
+    assert.equal(c.goal?.kind==="attune",active,mode);
+    assert.equal(m.sanctuary,undefined);
+    assert.equal(calls.length,0);
+    if (!active) {c.dispose();continue;}
+    assert.deepEqual(scans,[75]);
+    if (mode==="vanished") outside.length=0;
+    step(800500);
+    if (mode==="vanished") {
+      assert.notEqual(c.goal?.kind,"attune");
+      c.dispose();
+      continue;
+    }
+    assert.equal(c.goal.kind,"attune");
+    h.snap.pose.x+=68;
+    rows[7].distance=2;
+    if (mode!=="near missing") h.NearbyGuids=()=>[7];
+    if (mode==="changed") rows[7].wcid++;
+    if (mode==="concealed") h.TryGetObjectState=()=>0x20;
+    step(808000);
+    const issued=mode==="arrive" || mode==="no receipt";
+    assert.equal(calls.some(([kind,id])=>kind==="use" && id===7),issued,mode);
+    assert.equal(m.sanctuary,undefined);
+    if (mode==="arrive") confirm();
+    step(808600);
+    assert.equal(!!m.sanctuary,mode==="arrive",mode);
+    c.dispose();
+  }
+});
+
+test("the outer compass reads only delivered outdoor marker appraisals and never requests a use",()=>{
+  const gate={name:"same",flags:0x40000,itemType:65536,distance:72};
+  const rows={11:{...gate,wcid:801},12:{...gate,wcid:802},13:{...gate,wcid:803},
+    14:{name:"hostile",wcid:804,flags:20,level:22,distance:63},15:{name:"local",wcid:805,flags:0x200,distance:69}};
+  const f=scene(rows),{h,tick,memory:m,events,calls,ids,c}=f;
+  const scans=compassScene(f,[11,12,11,13,14,15]);
+  const looked=[];
+  h.TryGetObjectAppraisal=g=>{
+    looked.push(g);
+    if (g===13) return null;
+    return {guid:g,identifySuccess:true,properties:g===11?{ints:{MinLevel:29}}:
+      {strings:{QuestRestriction:"blocked"}}};
+  };
+  tick(2000);
+  tick(2500);
+  assert.deepEqual(scans,[75]);
+  assert.deepEqual(looked,[11,12,13]);
+  const key=id=>"portal:"+id+":"+tile(h.TryGetObjectPosition(11));
+  assert.equal(m.portalFacts[key(801)].min,29);
+  assert.equal(m.portalFacts[key(802)].requiresQuest,true);
+  assert.equal(m.discovery.openings[key(801)].min,29);
+  assert.equal(m.discovery.openings[key(802)],undefined);
+  assert.equal(m.portalFacts[key(803)],undefined);
+  assert.equal(m.discovery.openings[key(803)],undefined);
+  assert.equal(Object.keys(m.portals).length,0);
+  assert.equal(events.find(e=>e.type==="survey").creatures,0);
+  assert.equal(events.find(e=>e.type==="survey").compass.portals,3);
+  assert.deepEqual(ids,[]);
+  assert.deepEqual(calls,[]);
+  assert.equal(h.nearbyRangeM,60);
+  c.detach();
+});
+
+test("the outer compass excludes hidden, conflicting, absent and out-of-range objects",()=>{
+  for (const mode of ["edge","beyond","inner","too high","short","complete","unavailable","no state",
+      "malformed","empty","crowded","indoor","other room","player","conflict","bind","property","admin",
+      "hidden","UI hidden","NoDraw","wrong item","no class","attached","attacker","unreadable"]) {
+    const p={flags:0x40000,itemType:65536,distance:75,wcid:845};
+    const {h,tick,events,c,memory:m}=scene({8:p});
+    const scans=compassScene({h},[8],mode==="short"?36:mode==="complete"?0:60);
+    if (mode==="beyond") p.distance+=.01;
+    if (mode==="inner") p.distance=60;
+    if (mode==="too high") h.TryGetObjectPosition=()=>({...h.snap.pose,x:h.snap.pose.x+72,z:40});
+    if (mode==="unavailable") h.has=()=>false;
+    if (mode==="no state") h.TryGetObjectState=()=>undefined;
+    if (mode==="malformed") h.call=()=>({length:1});
+    if (mode==="empty") h.call=()=>undefined;
+    if (mode==="crowded") h.call=()=>new Uint32Array(513).fill(8);
+    if (mode==="indoor") h.snap.pose.objCellId=0x32120101;
+    if (mode==="other room") h.TryGetObjectPosition=()=>({...h.snap.pose,x:80,objCellId:0x32120103});
+    if (mode==="player") p.player=true;
+    if (mode==="conflict") p.flags|=0x4000;
+    if (mode==="bind") p.flags|=0x08000000;
+    if (mode==="property") h.TryGetObjectBoolProperty=(_,k)=>k===24;
+    if (mode==="admin") p.flags|=0x40;
+    if (mode==="hidden") h.TryGetObjectState=()=>0x4000;
+    if (mode==="UI hidden") p.flags|=0x80;
+    if (mode==="NoDraw") h.TryGetObjectState=()=>0x20;
+    if (mode==="wrong item") p.itemType=16;
+    if (mode==="no class") p.wcid=0;
+    if (mode==="attached") h.call=()=>Uint32Array.of();
+    if (mode==="attacker") {p.flags|=16;h.TryGetObjectIntProperty=()=>undefined;}
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:mode!=="unreadable",properties:{}});
+    tick(2000);
+    assert.equal(Object.keys(m.portalFacts||{}).length,mode==="edge"?1:0,mode);
+    assert.equal(events.filter(e=>e.type==="portal-appraisal").length,mode==="edge"?1:0,mode);
+    if (["short","complete","unavailable","indoor"].includes(mode)) assert.deepEqual(scans,[],mode);
+    c.detach();
+  }
+});
+
+test("a recovering scout can continue a distant entrance search without starting a trip or approaching a portal",()=>{
+  for (const mode of ["steady","mild","fresh","inactive","close","visible","alert","loss","expensive","rejected",
+      "weak","stale","busy","tired","hurt","hit","pressure","near enemy","distant enemy","behind enemy","restricted","no recall"]) {
+    const f=searchField(mode==="mild"?4:0,mode==="close"?120:450);
+    const {step,view,c,h,now,memory:m,key,rows,calls,events}=f;
+    if (mode!=="inactive") {
+      step(now);
+      assert.equal(c.goal?.frontier?.entrance,key,mode);
+      c.finish("success");
+    }
+    c.stats.vitals[1].current=mode==="hurt"?86:92;
+    view(now+2500);
+    view(now+4000);
+    if (mode==="hit") c.stats.vitals[1].current--;
+    if (mode==="loss") m.lossAt=now+1200;
+    if (mode==="weak") c.pack=()=>({kitUses:3,free:12});
+    if (mode==="rejected") m.portalDenials={[key]:{at:now}};
+    if (mode==="restricted") m.portalFacts[key].requiresQuest=true;
+    if (mode==="expensive") m.cooldown[key]=now+60000;
+    if (mode==="tired") c.stats.vitals[3].current=72;
+    if (mode==="alert") m.danger[tile(h.snap.pose)]=now+90000;
+    if (mode==="busy") c.interactions.seeking=()=>true;
+    if (mode==="no recall") h.RecallToLifestone=undefined;
+    if (mode==="pressure") {
+      f.combat.attacker=4;
+      view(now+34000);
+      f.combat.attacker=0;
+    }
+    if (mode==="visible") f.visible(18);
+    if (mode.endsWith("enemy"))
+      rows[5]={flags:20,wcid:319,level:mode==="behind enemy"?61:11,name:"5",distance:mode==="near enemy"?19:45};
+    step(now+(mode==="stale"?96000:mode==="fresh"?18000:38000));
+    const g=c.goal, expected=["steady","mild","behind enemy"].includes(mode);
+    if (mode==="distant enemy") assert.equal(g?.kind,"hunt","a real target keeps priority");
+    assert.equal(g?.frontier?.entrance,expected?key:undefined,mode);
+    assert.equal(!!g?.frontier?.continuing,expected,mode);
+    if (expected) {
+      assert.equal(g.kind,"scout");
+      assert.equal(g.guid,undefined);
+      assert.ok(g.distance<=54.01 && g.x<h.snap.pose.x);
+    }
+    assert.notEqual(g?.kind,"portal",mode);
+    assert.equal(events.filter(e=>e.type==="entrance-search").length,mode==="inactive"?0:1,mode);
+    assert.equal(Object.keys(m.portals).length,0);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("the web host supplies a passive compass appraisal without changing its normal snapshot",async()=>{
+  const {RynthWebHost}=await import("../rynth/webhost.js");
+  const f=scene({}),{h,c,tick,memory:m}=f, pose=h.snap.pose, requests=[];
+  const handle={
+    nearbyEntityGuids(maxRange) {
+      requests.push(maxRange);
+      return Uint32Array.of(13,14);
+    },
+    objectDescFlags:id=>id===13?0x40014:20,
+    objectPhysicsState:()=>0x0c,
+    objectIntProperty:()=>undefined,
+    objectBoolProperty:()=>undefined,
+    objectPosition:()=>[pose.objCellId,pose.x+69,pose.y,pose.z],
+    objectWcid:()=>700,
+    getObjectAppraisal:id=>JSON.stringify({guid:id,identifySuccess:true,properties:{ints:{MinLevel:12}}})
+  };
+  const host=new RynthWebHost(handle,{entityMap:new Map(),noEventTap:true});
+  host.nearbyRangeM=h.nearbyRangeM=60;
+  const inner=Object.freeze([]);
+  host.snap={pose,nearby:inner};
+  for (const method of ["has","call","NearbyGuids","TryGetObjectPosition","TryGetObjectState",
+      "TryGetObjectIntProperty","TryGetObjectBoolProperty","TryGetObjectWcid","TryGetObjectDescFlags",
+      "TryGetObjectAppraisal","ObjectIsPlayer"]) h[method]=host[method].bind(host);
+  tick(1000);
+  tick(1500);
+  tick(2500);
+  assert.deepEqual(requests,[75,75]);
+  const key="portal:700:"+tile({...pose,x:pose.x+69});
+  assert.equal(m.portalFacts[key].min,12);
+  assert.equal(m.discovery.openings[key].guid,undefined);
+  assert.equal(h.NearbyGuids(),inner);
+  assert.equal(host.nearbyRangeM,60);
+  assert.equal(c.fieldContext().creatures,0);
+  assert.deepEqual(f.ids,[]);
+  assert.deepEqual(f.calls,[]);
+  c.detach();
 });

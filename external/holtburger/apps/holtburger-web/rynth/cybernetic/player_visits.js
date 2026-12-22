@@ -296,14 +296,18 @@ export function portalVisits(c) {
   }
   // A remembered appraisal supplies a bearing, never a portal action.
   // Reacquire the actual object under a fresh appraisal to attempt use.
-  function direction(pose,track,eligible) {
-    if (!surveyReady() || m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
+  function direction(pose,track,eligible,continueOnly=false) {
+    if (continueOnly && !lead || !surveyReady() ||
+        m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
     const db=m.discovery;
     if (lead) {
       const r=bearing(lead.key,pose,track,eligible);
       if (!r) return endSearch("unavailable");
       if (r.d<lead.best-18) {lead.best=r.d;lead.at=c.now;}
       if (c.now-lead.at>=90000 || c.now-lead.start>=600000) return endSearch("stalled");
+      // Leave more than a full scouting step outside sighting range.
+      // Recovery can preserve a heading, never start the final approach.
+      if (continueOnly) return r.d>144 ? {...r,continuing:true} : undefined;
       // Once in sighting range ordinary local choices handle the last
       // few metres. Never turn the old position into a contact leg.
       if (r.d<=48) return;

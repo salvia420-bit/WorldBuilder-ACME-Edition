@@ -24,6 +24,8 @@ import { learned, lessonDrop, lessonFromPack, lessonOffer, lessonRoom, spellbook
 import { castingDrop, magicPractice } from "./player_magic.js";
 import { skillTraining } from "./player_training.js";
 import { inqSkillForSchool } from "../../scene3d/spell_range.js";
+import { isOutdoorCell, RADAR_RANGE_OUTDOOR, ODF_LIFESTONE, ODF_PORTAL, ODF_BINDSTONE,
+  ODF_PLAYER, ODF_ATTACKABLE, ODF_STUCK, ODF_VENDOR, ODF_CORPSE, ODF_UI_HIDDEN } from "../../scene3d/target_cycle.js";
 import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
@@ -413,6 +415,69 @@ export function drivePlayer(c) {
     const planned=mode>1 ? mode : combat.mode;
     if (!planned || planned===lastRange?.mode) return lastRange;
   }
+  function noticePortal(pose,row) {
+    if (!isEnvCellId(pose.objCellId) && !isEnvCellId(row.objCellId)) openings.push(portalDisk(row));
+    if (closestPortal==null || row.distance<closestPortal) closestPortal=row.distance;
+    // The client can identify portals before there is time to stop.
+    // Capture its reply even if the current task forbids a detour.
+    const key=objectKey(row), facts=c.portalBook.read(row,key);
+    if (facts && isEnvCellId(row.objCellId)) visits.sight(pose,row,key,facts);
+    else if (facts) model.rememberOpening(row,key,facts);
+  }
+
+  // Respect physics NoDraw / Hidden and the UiHidden / NoDraw
+  // properties even when the object still has its old description.
+  function markerVisible(guid,flags,requireState=false) {
+    const state=h.TryGetObjectState?.(guid);
+    return !(flags&(ODF_UI_HIDDEN|0x40)) && (!requireState || Number.isInteger(state)) &&
+      !(state&(0x20|0x4000)) && !h.TryGetObjectBoolProperty?.(guid,24) &&
+      !h.TryGetObjectBoolProperty?.(guid,71);
+  }
+  // The outdoor compass can show markers just beyond the ordinary
+  // nearby list. Read only live roots inside that display radius. No
+  // increase in creature, loot, conversation or identification range.
+  let nextCompass=0, compass={checks:0,portals:0,stones:0};
+  function readCompass(pose,nearby) {
+    if (c.now<nextCompass || !isOutdoorCell(pose.objCellId) ||
+        !(h.nearbyRangeM>=60 && h.nearbyRangeM<RADAR_RANGE_OUTDOOR) ||
+        !h.has?.("NearbyEntityGuids") || !h.has("GetObjectState") ||
+        !h.has("GetObjectBoolProperty") || typeof h.call!=="function") return;
+    nextCompass=c.now+1500;
+    const ids=h.call("NearbyEntityGuids",RADAR_RANGE_OUTDOOR);
+    if ((!Array.isArray(ids) && !ArrayBuffer.isView(ids)) ||
+        !Number.isInteger(ids.length) || ids.length>512) return;
+    compass.checks++;
+    if (!ids.length) return;
+    const checked=new Set(nearby);
+    for (let i=0;i<ids.length;i++) {
+      const guid=ids[i];
+      if (!Number.isInteger(guid) || guid<=0 || guid>0xffffffff || checked.has(guid)) continue;
+      checked.add(guid);
+      const flags=h.TryGetObjectDescFlags(guid);
+      if (!(flags&(ODF_PORTAL|ODF_LIFESTONE)) || h.ObjectIsPlayer(guid) ||
+          flags&(ODF_PLAYER|ODF_BINDSTONE|ODF_VENDOR|ODF_CORPSE|0x1000) ||
+          (flags&ODF_PORTAL && flags&ODF_LIFESTONE) || !markerVisible(guid,flags,true)) continue;
+      const p=h.TryGetObjectPosition(guid);
+      if (!isOutdoorCell(p?.objCellId)) continue;
+      const d=distance(pose,p), wcid=h.TryGetObjectWcid(guid);
+      if (!(Number.isSafeInteger(wcid) && wcid>0 && wcid<=0xffffffff &&
+          d>h.nearbyRangeM && d<=RADAR_RANGE_OUTDOOR)) continue;
+      const type=h.TryGetObjectIntProperty(guid,1);
+      const row={...coord(p),type,guid,wcid,flags,distance:d,at:c.now,compass:true};
+      if (flags&ODF_PORTAL) {
+        if (!markerClass(flags,type,0x10000)) continue;
+        // Only an existing client reply can create a lead. Never put
+        // the distant portal into the action or fallback request list.
+        noticePortal(pose,{...row,kind:"portal"});
+        compass.portals++;
+      } else if (stone(flags,type)) {
+        closestStone=Math.min(closestStone ?? Infinity,d);
+        live.push({...row,kind:"attune"});
+        compass.stones++;
+        nextCompass=c.now; // recheck each tick while approaching
+      }
+    }
+  }
   function survey(pose) {
     live=[];
     openings=[];
@@ -425,7 +490,7 @@ export function drivePlayer(c) {
       if (!guid || flags==null || flags&8 || h.ObjectIsPlayer(guid)) continue;
       const type=h.TryGetObjectIntProperty(guid,1);
       if (flags&(0x4000|0x08000000)) {
-        if (!stone(flags,type)) continue;
+        if (!stone(flags,type) || !markerVisible(guid,flags)) continue;
       } else social.identify(guid,flags,type);
       const targetHp=hostile(flags,type) ? h.TryGetTargetHealthFraction(guid) : 0;
       const kind=stone(flags,type)?"attune":flags&0x200?"shop":flags&0x1000?"door":flags&0x40000?"portal":
@@ -438,15 +503,7 @@ export function drivePlayer(c) {
       const row={...coord(p),kind,type,guid,wcid,flags,distance:distance(pose,p),at:c.now};
       if (kind==="attune" && wcid && !isEnvCellId(p.objCellId) && !isEnvCellId(pose.objCellId))
         closestStone=Math.min(closestStone ?? Infinity,row.distance);
-      if (kind==="portal") {
-        if (!isEnvCellId(pose.objCellId) && !isEnvCellId(row.objCellId)) openings.push(portalDisk(row));
-        if (closestPortal==null || row.distance<closestPortal) closestPortal=row.distance;
-        // The client can identify portals before there is time to stop.
-        // Capture its reply even if the current task forbids a detour.
-        const key=objectKey(row), facts=c.portalBook.read(row,key);
-        if (facts && isEnvCellId(row.objCellId)) visits.sight(pose,row,key,facts);
-        else if (facts) model.rememberOpening(row,key,facts);
-      }
+      if (kind==="portal") noticePortal(pose,row);
       if (kind==="creature") {
         row.targetHp=targetHp;
         const level=h.TryGetCreatureLevel(guid,false);
@@ -472,6 +529,7 @@ export function drivePlayer(c) {
       }
       live.push(row);
     }
+    readCompass(pose,nearby);
     live.sort((a,b)=>a.distance-b.distance);
     for (const [guid,check] of distant) {
       const row=seen.get(guid);
@@ -624,9 +682,11 @@ export function drivePlayer(c) {
         ...(m.discovery.blocks && {landblocks:m.discovery.blocks.count}),
         ...(closestPortal!=null && {closestPortal:Math.ceil(closestPortal)}),
         ...(closestStone!=null && {closestStone:Math.ceil(closestStone)}),
+        ...(compass.checks && {compass}),
         estimated:live.filter(p=>p.estimate).length,
         inBand:live.filter(p=>levelOf(p)>0 && levelOf(p)<=1.2*m.level && !p.avoid).length});
       closestPortal=closestStone=undefined;
+      compass={checks:0,portals:0,stones:0};
       checks=answers=alternatives=alternativeAnswers=0;
       lastSurvey=c.now;
     }
@@ -674,17 +734,23 @@ export function drivePlayer(c) {
     return passive?"walk":true;
   };
   const travelReady=()=>!blocked("portal") && hp()>.95 && stam()>.8 && !combat.underAttack();
+  // Static markers can carry Attackable. When the item type hasn't
+  // arrived yet, require Stuck as well for that ambiguous combination.
+  function markerClass(flags,type,expected) {
+    return type ? type===expected : !(flags&ODF_ATTACKABLE) || !!(flags&ODF_STUCK);
+  }
   // The public object flag identifies a lifestone. A bind stone is a
   // separate class. Neither a name nor a remembered object ID suffices.
   function stone(flags,type) {
-    return !!(flags&0x4000) && !(flags&(8|16|0x200|0x1000|0x2000|0x40000|0x08000000)) &&
-      (!type || type===0x10000000);
+    return !!(flags&ODF_LIFESTONE) &&
+      !(flags&(ODF_PLAYER|ODF_VENDOR|0x1000|ODF_CORPSE|ODF_PORTAL|ODF_BINDSTONE)) &&
+      markerClass(flags,type,0x10000000);
   }
   function canAttune(p) {
     const pose=h.snap.pose, old=m.sanctuary;
     if (!p?.guid || !p.wcid || p.kind!=="attune" || !h.UseObject ||
         !ready() || isEnvCellId(pose.objCellId) || isEnvCellId(p.objCellId) ||
-        !(p.distance<=60) || blocked(objectKey(p)) || m.danger[tile(p)]>c.now ||
+        !(p.distance<=(p.compass?RADAR_RANGE_OUTDOOR:60)) || blocked(objectKey(p)) || m.danger[tile(p)]>c.now ||
         m.danger[tile(pose)]>c.now || m.lossAt!=null || c.lastPenalty>=20 ||
         old && (!(c.now-old.at>=300000) || !(distance(old,p)>=384)) ||
         escape || rest || combat.locked || combat.underAttack() || shop || m.pending ||
@@ -2022,13 +2088,19 @@ export function drivePlayer(c) {
         !m.discovery.outing && !social.interested(committed) && !social.lootTask() && !busyLoot() &&
         (hp()>=.9 || recovering) && stam()>=.65 && c.lastPenalty<20 && m.lossAt==null &&
         !m.recentDeaths?.some(t=>c.now-t<120000)) {
-      const avoid=recovering?live:live.filter(p=>p.kind==="creature" && (!levelOf(p) || hazards.includes(p)));
-      const lead=hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6 && !interested() &&
-        !(m.danger[tile(pose)]>c.now) && visits.direction(pose,track,model.eligibleOpening);
+      // If already taking a free step, steady health can preserve an
+      // existing distant bearing. Never initiate travel while recovering.
+      const resume=hp()>=.9 && hp()<.95 && g.kind==="scout" && c.now-stableSince>=30000 &&
+        !openings.length && !live.some(p=>p.kind==="creature" && p.distance<24);
+      const supplied=stam()>=.8 && c.pack().kitUses>=6;
+      const lead=(hp()>=.95 || resume) && supplied && !interested() &&
+        !(m.danger[tile(pose)]>c.now) && visits.direction(pose,track,model.eligibleOpening,resume);
+      const short=recovering || lead?.continuing;
+      const avoid=short?live:live.filter(p=>p.kind==="creature" && (!levelOf(p) || hazards.includes(p)));
       const limit=Math.min(54,g.distance)+.01;
-      const provisioned=!c.lastPenalty && hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6;
-      g=frontierChoice(g,ranked,m,pose,c.now,p=>(!recovering || p.distance<=limit) &&
-        !crossings(pose,p,avoid,recovering?24:18) && !crossesOpening(pose,p,openings),
+      const provisioned=!c.lastPenalty && hp()>=.95 && supplied;
+      g=frontierChoice(g,ranked,m,pose,c.now,p=>(!short || p.distance<=limit) &&
+        !crossings(pose,p,avoid,short?24:18) && !crossesOpening(pose,p,openings),
         lead,provisioned?model.siteLevel:undefined,hard);
       if (recovering && g.frontier) g.frontier.recovering=true;
     }
@@ -2225,7 +2297,7 @@ export function drivePlayer(c) {
         (g.kind==="scout" || g.kind==="revisit" || g.kind==="hunt" && !combat.underAttack())) {
       const leg=router.route?.[router.leg];
       const step=leg?.lb ? {...leg,objCellId:leg.lb} : g;
-      const clearance=g.frontier?.block!=null && isFreeWalk(g) ? 48 : 14;
+      const clearance=(g.frontier?.block!=null || g.frontier?.continuing) && isFreeWalk(g) ? 48 : 14;
       if (crossings(pose,step,hard,clearance,g.challenge && g.guid)) return c.finish("unsafe","hazard");
     }
     if (g.lookForPortal) {
