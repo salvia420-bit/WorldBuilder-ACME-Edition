@@ -809,7 +809,8 @@ export function drivePlayer(c) {
         } else if (m.portalDenials?.[key]) {
           if (p.distance<45) c.portalBook.read(p,key,request);
         } else if (m.discovery.smaller || m.discovery.outing?.lowCost || visits.surveyReady() ||
-            (!m.portals[key] || m.transfers?.[key]) && isOutdoorCell(p.objCellId) && visits.surveyAllowance() ||
+            (!m.portals[key] || m.transfers?.[key]) && isOutdoorCell(p.objCellId) &&
+            (visits.surveyAllowance() || visits.inspecting(key)) ||
             visits.profitable(key,p) ||
             p.distance<=48 && !c.lastPenalty && (lowReturns ??= model.weakNeighbourhood()))
           model.opening(p,key,request);

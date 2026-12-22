@@ -20314,3 +20314,364 @@ test("a recovering interchange trial still needs fresh contact and matching obse
     c.detach();
   }
 });
+
+function missedRegion(injury=17) {
+  const {m,c,plan,db,pose,state,tick,good,place}=decisionGround();
+  tick();
+  const t=c.now, block=pose.objCellId>>>16;
+  const pt=(i,j)=>place(block+i*256+j,96);
+  pose.x=pose.y=96;
+  m.vitae=injury;
+  const safe={...state,vitae:injury};
+  m.sanctuary={...pt(0,11),at:t-4*REVIEW_MS};
+  db.lastPaid=m.economy.productive=t-2*REVIEW_MS;
+  db.plan={start:t,mode:"explore",reference:16000,bonus:8000,estimate:17000,risk:2000};
+  db.slot=m.economy.slot;
+  const budget=m.economy.last={ms:1200000,closed:t-15000,travel:1100000,rate:6750,
+    target:96000,deaths:0,projectedLossMs:120000};
+  db.last={ms:1100000,retreats:0,deaths:0,paid:0,newMs:80000};
+  for (let i=-4;i<=4;i++) for (let j=0;j<=2;j++) occupyLandblock(m,pt(i,j),t-3*REVIEW_MS);
+  const receipts=[];
+  for(let i=0;i<3;i++){
+    const p=pt(0,6+i);
+    occupyLandblock(m,p,t-3*REVIEW_MS);
+    const b=p.objCellId>>>16, last=db.lastPaid-i*60000;
+    db.blocks[b]={...good(p),last,at:last+5000,paid:2,xp:1750,ms:110000};
+    receipts.push(db.blocks[b]);
+    db.blocks[block-i*256]={level:m.level,at:t-20000,overAt:t-(1+i)*45000};
+  }
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  const track=Array.from({length:9},(_,i)=>({at:t-(8-i)*2300,xy:[x,y-(8-i)*13]}));
+  const scout=dy=>({...pose,y:pose.y+dy,score:0,kind:"scout"});
+  const choose=(intent=plan.intent(safe),path=track,threats=[],lead,allow=()=>true,at=t)=>{
+    const south=scout(-48), north=scout(48);
+    return frontierChoice(south,[south,north],m,pose,at,allow,lead,null,threats,{intent,track:path});
+  };
+  return {m,db,plan,t,block,pose,pt,scout,safe,budget,track,receipts,choose};
+}
+
+test("a whole poor walking review can redirect one scout toward the better side of a difficulty band",()=>{
+  for (const injury of [0,7,16,19]) {
+    const {m,db,plan,pose,t,safe,block,choose}=missedRegion(injury);
+    if (!injury) delete m.cooldown;
+    const search=plan.intent(safe);
+    assert.ok(search.widenMs>0 && search.widenMs<=REVIEW_MS/2);
+    const visited=structuredClone(m.discovery.blocks), prices=structuredClone(db);
+    const usual=choose({...search,widenMs:undefined});
+    assert.ok(usual.y<pose.y);
+    const q=choose();
+    assert.ok(q.y>pose.y && !q.guid);
+    assert.ok(q.frontier.earningShift>0 && q.frontier.earningShift<=288);
+    assert.equal(q.frontier.earningBlocks,3);
+    assert.equal(q.frontier.block,block+3);
+    assert.deepEqual(visited,m.discovery.blocks);
+    assert.deepEqual(prices,db);
+    assert.equal(choose(search,undefined,[],undefined,undefined,t+14000).frontier.earningBlocks,3);
+    const stop=choose(search,undefined,[],undefined,undefined,t+15000);
+    assert.ok(stop.y<pose.y);
+    assert.equal(stop.frontier.earningShift,undefined);
+    delete m.discovery.frontier.block;
+    assert.equal(choose(search,undefined,[],undefined,undefined,t+20000).frontier.earningShift,undefined);
+    assert.deepEqual(visited,m.discovery.blocks);
+  }
+});
+
+test("the wider outdoor search needs both the reserve and a full review of familiar unpaid travel",()=>{
+  for (const mode of ["deaths","retreats","travel","fresh","paid","early","few","short","risk","cheap","stale",
+      "wrong","slot","clock","new","bad loss","injury","fatigue","stock","penalty","unknown","recent"]) {
+    const {m,db,plan,t,block,safe,budget}=missedRegion();
+    if (mode==="retreats") db.window.retreats++;
+    if (mode==="deaths") db.last.deaths++;
+    if (mode==="travel") budget.travel=budget.ms*.5;
+    if (mode==="fresh") db.last.newMs=db.last.ms/4;
+    if (mode==="paid") db.last.paid++;
+    if (mode==="early") db.lastPaid=t-REVIEW_MS+100;
+    if (mode==="few") delete db.blocks[block-256].overAt;
+    if (mode==="short") db.last.ms=budget.ms*.5;
+    if (mode==="risk") budget.projectedLossMs=REVIEW_MS;
+    if (mode==="cheap") budget.rate=budget.target;
+    if (mode==="stale") budget.closed=t-REVIEW_MS;
+    if (mode==="wrong") db.plan.mode="hunt";
+    if (mode==="slot") db.slot++;
+    if (mode==="clock") budget.closed=t+1;
+    if (mode==="new") m.economy.productive=t-15000;
+    if (mode==="bad loss") m.lossAt=t-100;
+    if (mode==="injury") safe.health=.94;
+    if (mode==="fatigue") safe.stamina=.79;
+    if (mode==="stock") safe.stock=5;
+    if (mode==="penalty") m.vitae=safe.vitae=20;
+    if (mode==="unknown") m.vitae=0;
+    if (mode==="recent") m.recentDeaths=[t-800000];
+    assert.equal(plan.intent(safe)?.widenMs,undefined,mode);
+  }
+});
+
+test("distant earnings need current, independent, consistent and safe occupied blocks",()=>{
+  for (const mode of ["wrong level","unmatched","rate","empty","loss","flight","danger","passed","stops",
+      "deferred","time","future","older","previous life","new home","invalid","indoor","alias","unvisited",
+      "uneven","opposite","threat","short track","slow","not free","hunt","lead","blocked"]) {
+    const {m,db,plan,t,pose,pt,safe,receipts,track,choose}=missedRegion();
+    const q=receipts[2], b=q.p.objCellId>>>16;
+    let threats=[],lead;
+    const intent=plan.intent(safe);
+    if (mode==="wrong level") q.level++;
+    if (mode==="unmatched") q.paid=0;
+    if (mode==="rate") q.xp=100;
+    if (mode==="empty") q.ms=0;
+    if (mode==="loss") q.deaths++;
+    if (mode==="flight") q.retreats++;
+    if (mode==="danger") m.danger[tile(q.p)]=t+5000;
+    if (mode==="passed") q.dry=2;
+    if (mode==="stops") q.overAt=t-90000;
+    if (mode==="deferred") q.deferred=t+7000;
+    if (mode==="time") q.at=q.last-1;
+    if (mode==="future") q.last=q.at=t+1;
+    if (mode==="older") q.last=t-7*3600000;
+    if (mode==="previous life") m.recentDeaths=[q.last+500];
+    if (mode==="new home") m.sanctuary.at=q.last+500;
+    if (mode==="invalid") q.p.x=192;
+    if (mode==="indoor") q.p.objCellId+=0x200;
+    if (mode==="alias") q.p=receipts[1].p;
+    if (mode==="unvisited") m.discovery.blocks.words[b>>>5]&=~(1<<(b&31));
+    if (mode==="uneven") q.ms=5000;
+    if (mode==="opposite") {
+      delete db.blocks[b];
+      q.p=pt(0,-8);
+      occupyLandblock(m,q.p,t-3*REVIEW_MS);
+      db.blocks[q.p.objCellId>>>16]=q;
+    }
+    if (mode==="threat") threats=[q.p];
+    if (mode==="short track") track.length=2;
+    if (mode==="slow") track.forEach((p,i)=>{p.xy[1]=i;});
+    if (mode==="not free") intent.returning=true;
+    if (mode==="hunt") intent.mode="hunt";
+    if (mode==="lead") {
+      const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+      lead={key:"test",x,y:y-250};
+    }
+    const selected=choose(intent,track,threats,lead,p=>mode!=="blocked" || p.y<pose.y);
+    assert.ok(selected.y<pose.y,mode);
+    assert.equal(selected.frontier?.earningShift,undefined,mode);
+    if (mode==="lead") assert.equal(selected.frontier.entrance,"test");
+  }
+});
+test("a new block, a safety change or fresh earnings ends a wider field choice without renewing it",()=>{
+  for (const mode of ["progress","near","threat","review","spent","supply","payment"]) {
+    const {m,db,plan,safe,t,budget,choose,pose,track,pt}=missedRegion();
+    const q=choose();
+    assert.equal(q.frontier.earningBlocks,3);
+    const before=structuredClone(m.discovery.blocks);
+    if (mode==="progress") occupyLandblock(m,pt(0,3),t+6000);
+    if (mode==="near") m.recentDeaths=[t-1200];
+    if (mode==="threat") db.window.retreats++;
+    if (mode==="review") budget.rate=budget.target;
+    if (mode==="spent") delete m.discovery.frontier.block;
+    if (mode==="supply") safe.stock=3;
+    if (mode==="payment") db.lastPaid=t;
+    const intent=plan.intent(safe);
+    const other=choose(intent,track,[],undefined,undefined,t+7000);
+    assert.equal(other.frontier?.earningShift,undefined,mode);
+    assert.ok(other.y<pose.y,mode);
+    if (mode!=="progress") assert.deepEqual(m.discovery.blocks,before);
+    if (mode==="spent") {
+      budget.closed++;
+      assert.equal(choose().frontier.earningBlocks,3);
+    }
+  }
+});
+
+test("a measured slow walk discounts the field shift and a fresh clear crossing can win",()=>{
+  const {m,plan,safe,t,choose,pose,scout,track}=missedRegion();
+  track.forEach((r,i)=>{r.xy[0]=0;r.xy[1]=i*4;});
+  const intent=plan.intent(safe), q=choose(intent,track);
+  assert.ok(q.frontier.earningShift>0 && q.frontier.earningShift<288);
+  const oneWay=Math.abs(q.frontier.earningShift)*2300/4;
+  assert.ok(2*oneWay<=intent.widenMs/2+1150);
+  pose.y=30;
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y-48);
+  const p=worldToOutdoorCell(x,y,pose.z);
+  const south={...scout(-48),objCellId:p.lb,x:p.x,y:p.y};
+  const north=scout(48);
+  const first=frontierChoice(north,[north,south],m,pose,t+2000,()=>true,undefined,undefined,[],{intent,track});
+  assert.ok(first.frontier.crossing);
+  assert.equal(first,south);
+});
+
+function unconfirmedSighting(penalty=18,d=570) {
+  const f=constrainedField(penalty,d);
+  const {c,field,now,memory:m,record,key,pose}=f;
+  m.economy.productive=m.strategy.lastPaid=now-2*REVIEW_MS;
+  field.paid=0;
+  field.newMs=30000;
+  record.at=m.portalFacts[key].at=now-2*REVIEW_MS;
+  delete record.triggerAt;
+  const seek=()=>c.voyages.direction(pose,f.track,c.interactions.model.eligibleOpening);
+  return {...f,seek};
+}
+
+test("a familiar poor field can justify one look at a personally appraised entrance",()=>{
+  for (const mode of ["old","prior trigger","light","high","inactive","checked","fresh","stale","old facts",
+      "future","no receipt","wrong","known","denied","quest","level","deaths","bad","high price","stock",
+      "short","distant","successful","discovery","no stops","recent gain","failure","held","uncertain","lost"]) {
+    const d=mode==="short"?100:mode==="distant"?2900:650;
+    const {c,seek,key,record,now,memory:m,field,block,summary,pose,calls,events}=unconfirmedSighting(
+      mode==="light"?6:mode==="high"?20:17,d);
+    const facts=m.portalFacts[key];
+    if (mode==="prior trigger") record.triggerAt=record.at;
+    if (mode==="inactive") record.inactiveAt=record.at;
+    if (mode==="checked") record.checked=now-120000;
+    if (mode==="fresh") record.at=now-45000;
+    if (mode==="stale") record.at=now-6*3600000;
+    if (mode==="old facts") facts.at=now-6*3600000;
+    if (mode==="future") record.at=now+100;
+    if (mode==="no receipt") delete m.portalFacts[key];
+    if (mode==="wrong") facts.wcid++;
+    if (mode==="known") m.portals[key]={wcid:facts.wcid,from:record,at:record.at,cell:0x41020109};
+    if (mode==="denied") m.portalDenials={[key]:{at:now}};
+    if (mode==="quest") facts.requiresQuest=true;
+    if (mode==="level") facts.min=m.level+1;
+    if (mode==="deaths") m.recentDeaths=[now-45000];
+    if (mode==="bad") m.danger[tile(record)]=now+5000;
+    if (mode==="high price") summary.projectedLossMs=570000;
+    if (mode==="stock") c.pack=()=>({free:11,kitUses:11});
+    if (mode==="successful") field.paid=1;
+    if (mode==="discovery") field.newMs=field.ms*.5;
+    if (mode==="no stops") delete m.strategy.blocks[block+2].overAt;
+    if (mode==="recent gain") m.economy.productive=m.strategy.lastPaid=now-350000;
+    if (mode==="failure") m.places[key]={failures:1};
+    if (mode==="held") m.cooldown.fieldSurvey=now+2000;
+    if (mode==="uncertain") pose.cellResolved=false;
+    if (mode==="lost") m.lossAt=now-1000;
+    const go=["old","prior trigger","light"].includes(mode);
+    const lead=seek();
+    assert.equal(!!lead,go,mode);
+    if (go) {
+      assert.ok(lead.inspect && lead.walk>0 && 1.3*lead.walk<lead.allowance);
+      assert.ok(!lead.guid && !lead.repeat && !lead.transfer);
+      assert.equal(lead.key,key);
+      assert.equal(record.checked,now);
+      assert.equal(m.cooldown.fieldSurvey,now+REVIEW_MS);
+      assert.equal(c.voyages.surveyReady(key),false);
+      assert.equal(c.voyages.surveyAllowance(key),undefined);
+      assert.ok(events.some(e=>e.type==="entrance-search" && e.inspect && e.fieldSurvey));
+      assert.deepEqual(m.portals,{});
+    }
+    assert.ok(!c.goal && !m.pending);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a second look stops outside contact and requires new live evidence to enter",()=>{
+  for (const mode of ["valid","absent","inert","missing","moved","offset","marker","hidden","late","costly","low","different","revoked"]) {
+    const {c,now,tick,step,pose,memory:m,seek,key,record,visible,events,calls,rows,h}=unconfirmedSighting();
+    if (mode==="marker") m.portalFacts[key].advertised=1400200;
+    const a=seek();
+    assert.ok(a.inspect);
+    Object.assign(pose,record);
+    pose.x-=16;
+    c.now=m.elapsed=now+60000;
+    assert.equal(seek(),undefined);
+    assert.equal(c.voyages.surveyReady(key),false);
+    assert.equal(c.goal,undefined);
+    if (mode!=="absent") visible(16);
+    if (mode==="inert") h.TryGetObjectState=()=>0x14;
+    if (mode==="missing") h.TryGetObjectAppraisal=()=>null;
+    if (mode==="moved") rows[81].distance=60;
+    if (mode==="offset") rows[81].distance=18;
+    if (mode==="hidden") h.TryGetObjectState=()=>0x800;
+    if (mode==="costly") m.strategy.window.retreats=1;
+    if (mode==="low") c.pack=()=>({kitUses:11,free:11});
+    if (mode==="different") rows[81].wcid++;
+    if (mode==="revoked") m.portalDenials={[key]:{at:c.now,reason:"quest-required"}};
+    if (mode==="late") {
+      delete rows[81];
+      c.now=m.elapsed=now+67000;
+      assert.equal(seek(),undefined);
+      assert.ok(events.some(e=>e.type==="entrance-search-end" && e.reason==="unconfirmed"));
+      visible(16);
+    }
+    const t=now+(mode==="late"?69000:62000);
+    tick(t-500);
+    step(t);
+    assert.equal(c.goal?.kind==="portal",mode==="valid",mode);
+    assert.deepEqual(m.portals,{});
+    if (mode==="valid") {
+      assert.ok(c.goal.fieldSurvey && c.goal.untried);
+      assert.equal(c.goal.key,key);
+      pose.x+=14;
+      rows[81].distance=2;
+      step(t+1400);
+      assert.ok(c.goal?.contactAt);
+      assert.deepEqual(m.portals,{});
+      c.now=t+2100;
+      c.arrived(0x33660101);
+      assert.equal(m.portals[key].cell,0x33660101);
+    }
+    assert.deepEqual(calls,[],mode);
+    c.detach();
+  }
+});
+
+test("a current trigger outranks a shorter inspection and the shared trial cannot be reused",()=>{
+  for (const mode of ["near","far","unknown"]) {
+    const {c,memory:m,key,seek,record,now,events}=unconfirmedSighting(19,520);
+    const active={...record,objCellId:record.objCellId+(mode==="near"?1:-1)*256*65536,
+      at:now-12000,triggerAt:now-14000};
+    const other="portal:119:"+tile(active);
+    if (mode!=="unknown") {
+      m.discovery.openings[other]=active;
+      m.portalFacts[other]={wcid:119,at:now-12000};
+    }
+    const r=seek();
+    assert.equal(r.key,mode==="unknown"?key:other);
+    assert.equal(!!r.inspect,mode==="unknown");
+    assert.equal(c.voyages.inspecting(key),mode==="unknown");
+    c.now+=92000;
+    assert.equal(seek(),undefined);
+    assert.ok(events.some(e=>e.type==="entrance-search-end" && e.reason==="stalled"));
+    assert.equal(c.voyages.inspecting(key),false);
+    assert.equal(seek(),undefined);
+    assert.equal(events.filter(e=>e.type==="entrance-search").length,1);
+    c.detach();
+  }
+});
+
+test("the cooldown leaves room to identify the same live entrance and replaces no evidence",()=>{
+  const {c,h,visible,pose,seek,key,record,now,calls,tick,step}=unconfirmedSighting();
+  assert.ok(seek().inspect);
+  const requests=[], appraisal=h.TryGetObjectAppraisal;
+  Object.assign(pose,record);
+  pose.x-=26;
+  visible(26);
+  h.autoIdentifiesPortals=false;
+  h.RequestId=guid=>{requests.push(guid);return true;};
+  h.TryGetObjectAppraisal=()=>null;
+  tick(now+61000);
+  tick(now+62000);
+  assert.deepEqual(requests,[81]);
+  assert.ok(!c.goal && !c.voyages.surveyReady(key));
+  h.TryGetObjectAppraisal=appraisal;
+  step(now+63000);
+  assert.ok(c.goal?.fieldSurvey && c.goal.key===key && c.goal.guid===81);
+  assert.deepEqual(calls,[]);
+  c.detach();
+});
+
+test("the ordinary scout uses a distant sighting only as a bearing",()=>{
+  const {c,pose,step,tick,key,now,events,calls}=unconfirmedSighting(18,540);
+  for (let i=9;i>=1;i--) {
+    pose.y=96+i*9;
+    tick(now-i*2200);
+  }
+  pose.y=96;
+  step(now);
+  assert.equal(c.goal.kind,"scout");
+  assert.equal(c.goal.frontier.entrance,key);
+  assert.ok(c.goal.frontier.reinspect && c.goal.frontier.gain>0);
+  assert.ok(c.goal.distance<=54.01);
+  assert.ok(!c.goal.guid && !c.goal.fieldSurvey && !c.goal.contactAt && !c.goal.untried);
+  assert.ok(events.some(e=>e.type==="entrance-search" && e.inspect));
+  assert.deepEqual(calls,[]);
+  c.detach();
+});

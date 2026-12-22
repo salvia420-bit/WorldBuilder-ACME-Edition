@@ -187,6 +187,14 @@ export function surveyBudget(m,now) {
   if (spare>=MINUTE) return Math.round(spare);
 }
 
+// The last completed review and the current dry spell must both
+// support paying for more travel across familiar ground.
+export function familiarBudget(m,now) {
+  const db=m.strategy, last=db?.last;
+  if (last?.paid===0 && last.newMs>=0 && 4*last.newMs<last.ms && now-db.lastPaid>=REVIEW_MS)
+    return surveyBudget(m,now);
+}
+
 // Sample whole visits and split long stays at one minute. All the
 // recovery, loot and fruitless searching on that ground remain in
 // elapsed time. Never count missed ticks or borrow another login's
@@ -375,8 +383,16 @@ export function strategy(c) {
         state.vitae>=20 || state.health<.9 || state.vitae>=10 && state.stock===0 ||
         state.stamina<.65 || m.lossAt!=null || m.recentDeaths?.some(t=>c.now-t<120000)) return;
     const shift=p.mode==="explore" && !target && overmatched(state);
+    // A whole review spent walking mostly familiar ground with no
+    // combat payments can justify a wider search. Use the same poor
+    // returns, repeated level stops and reserve as a survey, even if
+    // there is no portal in sight. Only free, well supplied steps bid.
+    const wide=p.mode==="explore" && !target && !(m.cooldown?.fieldSurvey>c.now) &&
+      state.health>=.95 && state.stamina>=.8 &&
+      state.stock>=6 && state.vitae>=0 && state.vitae===(m.vitae ?? 0) ?
+      familiarBudget(m,c.now) : undefined;
     if (tactical && tactical.block===current.block && tactical.returning===!!target &&
-        !!tactical.overmatched===shift) return tactical;
+        !!tactical.overmatched===shift && tactical.widenMs===wide) return tactical;
     const row=db.blocks[current.block];
     const local=groundQuote(row,p.reference,c.now);
     const score=local?.confidence>=.5 ? local.value : 0;
@@ -387,6 +403,7 @@ export function strategy(c) {
     const expansion=explore ? unit(p.bonus/p.reference) : 0;
     tactical={at:c.now,block:current.block,reference:p.reference,mode:harvest?"hunt":explore?"explore":"free",
       ...(explore && shift && {overmatched:true}),
+      ...(explore && wide && {widenMs:wide}),
       local:score,expansion,search:Math.max(0,p.estimate-p.risk),returning:!!target};
     return tactical;
   }

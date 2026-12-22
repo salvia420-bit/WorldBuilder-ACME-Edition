@@ -3,7 +3,7 @@ import { openSea, crossesSea } from "../../app/terrain_water.js";
 import { distance, emptyTrail, outdoorTile, trailOverlap } from "./trail.js";
 import { roomToExplore } from "./player_encounters.js";
 import { neighbourhood } from "./player_strategy.js";
-import { REVIEW_MS } from "./player_economy.js";
+import { REVIEW_MS, walkingCost } from "./player_economy.js";
 
 const unit=x=>Math.max(0,Math.min(1,x));
 const position=p=>worldXY(p.objCellId,p.x,p.y);
@@ -582,8 +582,12 @@ function earningSide(m,x,y,now,siteLevel,avoid) {
     const w=eligible ? (1-(now-p.at)/horizon)/(1+d/3840) : 0;
     votes.set(b,{at:p.at,w,x:dx/d,y:dy/d});
   }
+  return agreement(votes.values(),88);
+}
+
+function agreement(votes,reach) {
   let east=0,north=0,weight=0,squares=0,n=0;
-  for (const vote of votes.values()) if (vote.w>0) {
+  for (const vote of votes) if (vote.w>0) {
     east+=vote.w*vote.x;
     north+=vote.w*vote.y;
     weight+=vote.w;
@@ -592,9 +596,41 @@ function earningSide(m,x,y,now,siteLevel,avoid) {
   }
   const length=Math.hypot(east,north);
   if (n>=3 && weight>=.5 && weight*weight>=2.25*squares && length>=.6*weight) {
-    const scale=88/Math.max(weight,1);
-    return {x:east*scale,y:north*scale};
+    const scale=reach/Math.max(weight,1);
+    return {x:east*scale,y:north*scale,reach,n};
   }
+}
+
+// Count whole paid blocks at the present level. The rate includes
+// fruitless visits and the cost of walking through the block. A single
+// great win cannot outvote the rest or become a destination.
+function earningRegion(m,x,y,now,avoid,intent,walk) {
+  const db=m.strategy, ref=intent.reference;
+  const since=Math.max(m.recentDeaths?.at(-1) ?? 0,m.sanctuary?.at ?? 0);
+  if (!(ref>0 && walk>0 && m.level>0 && db?.lastPaid<=now)) return;
+  const votes=[], horizon=6*3600000;
+  for (const key in db.blocks) {
+    const b=Number(key), r=db.blocks[key], p=r.p;
+    if (!(validBlock(b) && String(b)===key && knownBlock(m.discovery.blocks,b) && r.level===m.level &&
+        Number.isSafeInteger(r.paid) && r.paid>0 && r.ms>0 && r.xp>0 && r.last>since && r.last<=db.lastPaid &&
+        now-r.last<horizon && r.last<=r.at && r.at<=now && !r.deaths && !r.retreats &&
+        !(r.deferred>now) && !(r.overAt>now-REVIEW_MS) && r.dry>=0 && r.dry<2 &&
+        Number.isSafeInteger(p?.objCellId) && p.objCellId>0 && p.objCellId<=0xffffffff &&
+        p.objCellId>>>16===b && (p.objCellId&65535)>=1 && (p.objCellId&65535)<=64 &&
+        p.cellResolved!==false && p.x>=0 && p.x<192 && p.y>=0 && p.y<192) ||
+        m.danger[tileOf(p)]>now) continue;
+    const [a,bY]=position(p), dx=a-x, dy=bY-y, d=Math.hypot(dx,dy);
+    const rate=r.xp*3600000/r.ms;
+    if (!(d>192 && rate>ref && Number.isFinite(rate)) ||
+        avoid.some(([u,v])=>Math.hypot(u-a,v-bY)<144)) continue;
+    const support=unit(d/768)*unit(r.ms/60000)*unit(rate/(2*ref))/(1+r.dry);
+    const w=support*(1-(now-r.last)/horizon)/(1+d/3840);
+    votes.push({w,x:dx/d,y:dy/d});
+  }
+  // Opposite bearings differ by at most twice this shift. Limit that
+  // difference to three blocks or half of the measured spare walking time.
+  const reach=Math.min(1.5*192,intent.widenMs/(4*walk));
+  if (reach>88) return agreement(votes,reach);
 }
 
 function setAside(f,now,blocked=false) {
@@ -631,7 +667,7 @@ export function deferFrontier(m,pose,g,now) {
   return {interruptions:r.n,ms:now-r.start};
 }
 
-function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket) {
+function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track) {
   const db=m.discovery,map=db.blocks,bearing=m.bearing;
   const a=Math.floor(x/192), b=Math.floor(y/192);
   const f=db.frontier ??= {misses:[]};
@@ -639,14 +675,18 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket) {
   const gap=(u,v)=>Math.hypot(u-x,v-y);
   const mismatched=intent?.mode==="explore" && intent.overmatched && !intent.returning && !!siteLevel;
   const recent=intent?.mode!=="hunt" && !intent?.returning ? pocket : undefined;
-  if (f.detourAt===recent?.at && (f.pressureShift==null || mismatched) &&
+  const walk=!recent && intent?.mode==="explore" && !intent.returning && intent.widenMs>0 &&
+    track?.length && walkingCost(track,now);
+  const review=walk>0 ? m.economy?.last?.closed : undefined;
+  if (f.wideAt===review && f.detourAt===recent?.at && (f.pressureShift==null || mismatched) &&
       validBlock(f.block) && !knownBlock(map,f.block) && Number.isFinite(f.x) && Number.isFinite(f.y) &&
       !openSea(session,f.x,f.y) && (!!f.wet===crossesSea(session,x,y,f.x,f.y)) &&
       f.at<=now && f.at>=f.start && now-f.start<600000 && gap(f.x,f.y)<=f.best+360) {
     const d=gap(f.x,f.y);
     if (d<=f.best-12) {f.at=now;f.best=d;}
-    if (now-f.at<75000) return f;
-    setAside(f,now);
+    const trial=f.earningShift!=null;
+    if (now-f.at>=(trial?15000:75000)) setAside(f,now,trial);
+    else if (!trial || now-f.start<intent?.widenMs) return f;
   }
   delete f.retries;
   delete f.block;
@@ -659,8 +699,14 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket) {
   delete f.skirtSea;
   delete f.detourAt;
   delete f.backCost;
+  delete f.wideAt;
+  delete f.earningShift;
+  delete f.earningBlocks;
   const margin=frontierMargin(m,x,y,now,siteLevel,avoid);
-  const regional=!margin && mismatched && earningSide(m,x,y,now,siteLevel,avoid);
+  // Spend this opportunity on one bearing per review. If progress
+  // stalls, the ordinary search can choose another side promptly.
+  const wider=!margin && review!=null && f.widenedAt!==review && earningRegion(m,x,y,now,avoid,intent,walk);
+  const regional=wider || !margin && mismatched && earningSide(m,x,y,now,siteLevel,avoid);
   const back=recent && !regional && !margin && gap(recent.x,recent.y);
   const reach=intent?.mode==="explore" && intent.reference>0 ? 48+48*unit(intent.expansion) : 0;
   const away=!regional && !margin && intent?.mode!=="hunt" && !intent?.returning &&
@@ -678,8 +724,8 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket) {
     // A resident, entirely wet block cannot be entered. It remains
     // unvisited. Do not infer anything from height or an absent mesh.
     if (openSea(session,u,v)) {f.sea=(f.sea || 0)+1;return;}
-    // Directional biases together stay below one extra block.
-    // A distant direction replaces ordinary momentum.
+    // Ordinary directional biases stay below one extra block. A
+    // wider search replaces the ordinary course with its own price.
     const bias=margin && d>0 ? (margin.x*(u-x)+margin.y*(v-y))/d : 0;
     const shift=reach ? reach*neighbourhood(m.strategy,block,now,intent.reference,m.level) : 0;
     const course=regional && d>0 ? (regional.x*(u-x)+regional.y*(v-y))/d :
@@ -705,12 +751,17 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket) {
     Object.assign(f,{block,x:u,y:v,best:d,start:now,at:now});
     if (margin) f.margin=Math.round(bias);
     if (reach) f.yieldShift=Math.round(shift);
-    if (regional) f.pressureShift=Math.round(course);
+    if (review!=null) f.wideAt=review;
+    if (wider) {
+      f.widenedAt=review;
+      f.earningBlocks=wider.n;
+      f.earningShift=Math.round(course);
+    } else if (regional) f.pressureShift=Math.round(course);
     if (away) f.outward=Math.round(course);
     if (recent) f.detourAt=recent.at;
     if (back) f.backCost=Math.round(costBack);
   };
-  const bonus=(regional?88:margin?80:pull || 32)+reach;
+  const bonus=(regional?regional.reach:margin?80:pull || 32)+reach;
   for (let r=1;r<side && (r-.5)*192-bonus<best;r++) {
     for (let i=-r;i<=r;i++) {test(a+i,b-r);test(a+i,b+r);}
     for (let j=1-r;j<r;j++) {test(a-r,b+j);test(a+r,b+j);}
@@ -755,7 +806,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   // a narrow leg through the margin around a live threat or recent loss.
   const avoid=outdoorWarnings(m,now);
   for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
-  const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,context.pocket);
+  const goal=lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,context.pocket,track);
   if (!goal) return first;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
   const before=gap(x,y);
@@ -796,9 +847,11 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(goal.margin && {margin:goal.margin}),
       ...(goal.yieldShift && {yieldShift:goal.yieldShift}),
       ...(goal.pressureShift!=null && {pressureShift:goal.pressureShift}),
+      ...(goal.earningShift!=null && {earningShift:goal.earningShift,earningBlocks:goal.earningBlocks}),
       ...(goal.outward!=null && {outward:goal.outward}),
       ...(harvest && {harvest:true}),
       ...(lead?.continuing && {continuing:true}),
+      ...(lead?.inspect && {reinspect:true}),
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score;
   }
