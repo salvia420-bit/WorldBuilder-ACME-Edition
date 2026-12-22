@@ -1,0 +1,135 @@
+import { isEnvCellId } from "../nav_frame.js";
+import { tile, distance } from "./planner.js";
+import { portalView } from "./player_portals.js";
+import { groundQuote } from "./player_strategy.js";
+import { REVIEW_MS } from "./player_economy.js";
+
+// A useful interchange can pay no XP at all. Remember the entrance
+// only after a confirmed trip in AND a different confirmed trip out.
+// Count options, not sightings or names. Unknown exits are experiments,
+// never edges to their advertised destinations.
+const DAY=86400000, MIN=3, LIMIT=32;
+const fresh=(at,now)=>at>=0 && at<=now && now-at<DAY;
+const id=(wcid,cell)=>"portal:"+wcid+":"+cell;
+export function transferBook(c,outdoorLanding) {
+  const m=c.memory;
+
+  function available(key,wcid,cell) {
+    const a=m.portalFacts?.[key];
+    return a?.wcid===wcid && fresh(a.at,c.now) && c.portalBook.allows(key) &&
+      !(m.cooldown[key]>c.now || m.danger[cell]>c.now || m.places[key]?.streak);
+  }
+  function option(wcid,cell,origin) {
+    const key=id(wcid,cell);
+    if (!available(key,wcid,cell)) return;
+    const known=m.portals[key];
+    if (!known) return {key,unknown:true};
+    const land=outdoorLanding(known.cell);
+    if (!land || known.wcid!==wcid || known.from?.objCellId!==cell ||
+        !fresh(known.at,c.now) || m.danger[tile(land)]>c.now) return;
+    const d=distance(origin,{...land,z:origin.z});
+    if (!Number.isFinite(d)) return;
+    const block=land.objCellId>>>16;
+    const row=m.strategy?.blocks?.[block], prior=m.strategy?.plan?.reference;
+    const quote=prior>0 && row?.level===m.level && groundQuote(row,prior,c.now);
+    if (quote && (row.deaths || row.retreats && quote.risk>=.5*quote.estimate)) return;
+    const paid=!!(quote && quote.confidence>=.5 && quote.value>prior && !row.dry);
+    return {key,block,paid,back:d<120,d,at:known.at};
+  }
+  // A new handle for the same portal type does not make a new choice.
+  // Two observed exits to the same landblock count as one known route.
+  function count(exits,origin) {
+    let unknown=0, paid=0;
+    const blocks=new Set(), types=new Set();
+    for (const [wcid,cell] of exits) {
+      const q=option(wcid,cell,origin);
+      if (!q || q.back || types.has(wcid)) continue;
+      types.add(wcid);
+      if (q.unknown) unknown++;
+      else if (!blocks.has(q.block)) {
+        blocks.add(q.block);
+        if (q.paid) paid++;
+      }
+    }
+    return {options:unknown+blocks.size,unknown,paid};
+  }
+  function survey(t,pose,live,reachable) {
+    if (!t?.seen || t.exit || t.risk || t.paid || pose.cellResolved===false ||
+        t.cell>>>16!==pose.objCellId>>>16 || !reachable?.has(pose.objCellId)) return;
+    const source=m.portals[t.key], origin=portalView(source?.from);
+    if (!origin || source.at!==t.entered || source.cell!==t.cell) return;
+    let changed=false;
+    for (const p of live) {
+      if (p.kind!=="portal" || !p.guid || !p.wcid || p.at!==c.now || !(p.distance>=0 && p.distance<=60) ||
+          !isEnvCellId(p.objCellId) || p.objCellId>>>16!==t.cell>>>16 || !reachable.has(p.objCellId)) continue;
+      const key=id(p.wcid,p.objCellId);
+      const a=c.portalBook.read(p,key);
+      if (!a || !available(key,p.wcid,p.objCellId) || c.portalBook.contactEvidence(p,key,a)!==true) continue;
+      const exits=t.exits ??= new Map();
+      if (exits.has(p.wcid) || exits.size>=LIMIT) continue;
+      exits.set(p.wcid,p.objCellId);
+      changed=true;
+    }
+    if (!changed || t.exits.size<MIN) return;
+    const q=count(t.exits,origin);
+    if (q.options<MIN) return;
+    if (!t.hub) c.emit("transfer-options",q);
+    t.hub=q;
+  }
+  function ready(t) {
+    return !!(t?.hub && !t.exit && !t.paid && !t.risk && t.seen && t.low>=.9 &&
+      c.now-t.entered>=8000 && c.now-t.entered<120000 && !c.goal?.objective);
+  }
+  // Keep the ordinary exit checks. Among eligible doors favour
+  // productive landings, then new opportunities, then older crossings.
+  function rank(t,p) {
+    if (!ready(t) || t.exits.get(p.wcid)!==p.objCellId) return;
+    const origin=portalView(m.portals[t.key]?.from);
+    if (!origin) return;
+    const q=option(p.wcid,p.objCellId,origin);
+    if (!q) return;
+    if (q.back) return 0;
+    if (q.paid) return 80;
+    if (q.unknown) return 60;
+    return 20*Math.min(1,(c.now-q.at)/REVIEW_MS);
+  }
+  function finish(t,result,entry) {
+    const x=t.exit, out=x?.key && m.portals[x.key], origin=portalView(entry.from);
+    if (!t.hub || !origin || result.reason!=="returned" || result.risk || result.lowHp<90 ||
+        !x?.resolved || !out || out.cell!==x.cell || out.at!==x.at || !outdoorLanding(out.cell) ||
+        !out.from?.objCellId || t.exits.get(out.wcid)!==out.from.objCellId ||
+        x.key!==id(out.wcid,out.from.objCellId)) return;
+    const exits=[...t.exits];
+    const q=count(exits,origin);
+    if (q.options<MIN) return;
+    const rows=m.transfers ??= {};
+    rows[t.key]={cell:t.cell,entered:t.entered,at:c.now,exits};
+    const keys=Object.keys(rows);
+    if (keys.length>12) delete rows[keys.reduce((a,b)=>rows[a].at<=rows[b].at?a:b)];
+    c.emit("transfer-learned",{...q,inside:result.inside});
+  }
+  // Price exploration in walking time. A paid hunt has its own quote
+  // and always outranks an optional search. A long approach, a busy
+  // field or an exhausted set of doors can remove the incentive.
+  function value(key,p,walk=0) {
+    const b=m.transfers?.[key];
+    if (!b || !fresh(b.at,c.now) || c.now-b.at<300000 || !(walk>=0) ||
+        !(c.now-m.economy?.productive>=120000) || c.lastPenalty>5 ||
+        m.cooldown["seek:"+key]>c.now || m.cooldown[key]>c.now || m.places[key]?.streak) return;
+    const r=m.portals[key], v=r?.visit, origin=portalView(r?.from);
+    if (!origin || r.at!==b.entered || r.cell!==b.cell || v?.at!==b.at || v.reason!=="returned" ||
+        key!==id(r.wcid,tile(r.from)) || m.portalFacts?.[key]?.wcid!==r.wcid ||
+        !fresh(m.portalFacts[key].at,c.now) ||
+        v.risk || !(v.lowHp>=90 && v.inside>0) || m.danger[tile(origin)]>c.now ||
+        m.danger[r.cell]>c.now || m.danger[tile(r.from)]>c.now || !c.portalBook.allows(key) ||
+        p && !(distance(p,r.from)<3)) return;
+    const q=count(b.exits,origin);
+    if (q.options<MIN || !q.unknown && !q.paid) return;
+    const allowance=Math.min(REVIEW_MS/2,60000*Math.log2(1+q.unknown)+
+      30000*Math.log2(1+q.options)+120000*Math.min(2,q.paid));
+    const cost=walk+v.inside+v.recovery;
+    if (!(cost<allowance)) return;
+    return {...q,net:Math.round(allowance-cost)};
+  }
+  return {survey,ready,rank,finish,value};
+}

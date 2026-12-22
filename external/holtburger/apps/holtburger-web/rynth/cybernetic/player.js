@@ -2531,6 +2531,8 @@ export function drivePlayer(c) {
     const from=tile(pose);
     const loop=indoor && !escape && !combat.underAttack() && model.loop(from);
     const street=reachable && [...reachable].some(id=>rooms.get(id).exits?.length);
+    if (reachable && !street && !loading && !escape && !combat.locked && !combat.underAttack())
+      visits.inspectExits(pose,live,open || reachable);
     const roomSearch=indoor && !street && !redirect && !escape && !rest && !shop && !m.pending &&
       !combat.locked && !combat.underAttack() && !social.lootTask() && visits.betweenFights();
     const delay=!escape && street && model.streetDelay();
@@ -2700,12 +2702,16 @@ export function drivePlayer(c) {
         if (!indoor && p.kind==="portal" && isEnvCellId(p.objCellId)) {
           if (c.lastPenalty>5 || entranceDelay(p,key)) continue;
           const again=!!m.portals[key];
+          const transfer=again && visits.transfer(key,p);
           add({...p,key,enter:true,viewpoint:coord(pose),entryPenalty:c.lastPenalty,
-            ...(again ? {repeatVisit:true} : {untried:true})},again?96:88);
+            ...(again ? {repeatVisit:true} : {untried:true}),...(transfer && {transfer})},again?96:88);
           continue;
         }
         if (p.kind==="portal" && travelReady() && m.portals[key] && visits.repeatable(key,p)) {
-          if (!entranceDelay(p,key)) add({...p,key,repeatVisit:true},96);
+          if (!entranceDelay(p,key)) {
+            const transfer=visits.transfer(key,p);
+            add({...p,key,repeatVisit:true,...(transfer && {transfer})},96);
+          }
         } else if (p.kind==="portal" && !m.portals[key] && travelReady()) {
           const denial=m.portalDenials?.[key], prev=m.places[key];
           const recheck=deliveryAt>0 && deliveryAt<=c.now && (!denial || denial.at<deliveryAt) &&
@@ -2762,7 +2768,12 @@ export function drivePlayer(c) {
         const key=objectKey(p), cell=m.portals[key]?.cell;
         if (blocked(key) || cell && isEnvCellId(cell) || !c.portalBook.read(p,key,request,true) ||
             !c.portalBook.allows(key) || !clearDeparture(p)) continue;
-        add({...p,key,departure:leave},cell?120:105);
+        if (leave==="connections") {
+          const preference=visits.exitPreference(p);
+          if (preference==null || !markerVisible(p.guid,p.flags) ||
+              c.portalBook.contactEvidence(p,key,m.portalFacts[key])!==true) continue;
+          add({...p,key,departure:leave,preference},105+preference);
+        } else add({...p,key,departure:leave},cell?120:105);
       }
       // If the object streamed out, try a previous observation point on
       // this same connected floor plan. This walk has no contact leg.
@@ -2779,7 +2790,8 @@ export function drivePlayer(c) {
       // A sighting through a wall can keep suggesting the same impossible
       // hunt. After repeated failures, still protect close defence and
       // any actual exit from the current survey.
-      if (leave && !street && !coolingExit && !blocked("recall") && h.GetCurrentCombatMode()===1 &&
+      if (leave && leave!=="connections" && !street && !coolingExit && !blocked("recall") &&
+          h.GetCurrentCombatMode()===1 &&
           typeof h.RecallToLifestone==="function" && hp()>=.9 && stam()>=.75 &&
           !live.some(p=>p.kind==="creature" && p.distance<30 &&
             (!stranded || p.distance<5 || p.objCellId===pose.objCellId)) &&
@@ -3005,6 +3017,19 @@ export function drivePlayer(c) {
           !crossings(pose,p,avoid,short?(restoring?48:24):18) && !crossesOpening(pose,p,openings),
           lead,provisioned?model.siteLevel:undefined,hard,{session:h.s,track,intent});
       if (recovering && g.frontier) g.frontier.recovering=true;
+    } else if (freeChoice && c.lastPenalty>=20 && m.vitae===c.lastPenalty &&
+        g?.kind==="scout" && fieldWalk(g) && !g.relief && !g.narrow && !g.hazard &&
+        !loading && !provision.seeking() && !interested() && !openings.length &&
+        hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6 && m.lossAt==null && m.recoveringSince==null &&
+        c.now-stableSince>=30000 && c.now-quietSince>=15000 &&
+        c.now-m.economy.productive>=180000 &&
+        !m.recentDeaths?.some(t=>c.now-t<120000) && !model.huntingGround()) {
+      // A serious penalty still rules out expeditions. On a long empty
+      // walk we can leave familiar ground on an equally short clear step.
+      const limit=Math.min(54,g.distance)+.01;
+      g=frontierChoice(g,ranked,m,pose,c.now,q=>fieldWalk(q) && q.distance<=limit &&
+        !q.relief && !crossings(pose,q,live,48),undefined,undefined,hard,{session:h.s,track});
+      if (g.frontier) g.frontier.recoverySearch=true;
     }
     // A lost sighting may change only a free walking choice. Use a
     // different already-ranked clear leg or leave the choice intact.
@@ -3015,6 +3040,7 @@ export function drivePlayer(c) {
         q.kind==="scout" && fieldWalk(q) &&
         !q.hazard && !q.narrow && !q.crowded && !q.closeGroup && !q.avoid && !q.frontier?.entrance &&
         !(m.danger[tile(q)]>c.now) && (!g.relief || q.relief) &&
+        (!g.frontier?.recoverySearch || q.distance<=g.distance+.01 && !crossings(pose,q,live,48)) &&
         (hp()>=.9 || q.distance<=g.distance+.01 && !crossings(pose,q,live,24)) &&
         !crossings(pose,q,hazards,48) && !crossesOpening(pose,q,openings));
       if (other) g={...other,avoidedRecent:true};
@@ -3454,6 +3480,10 @@ export function drivePlayer(c) {
           !((g.untried || g.repeatVisit) && visits.surveyReady(g.key))) return c.finish("interrupted");
       if (g.departure && (!visits.leave() || !clearDeparture(target) ||
           !c.portalBook.read(target,g.key,undefined,true))) return c.finish("interrupted");
+      if (g.departure==="connections" && (visits.exitPreference(target)==null ||
+          pose.cellResolved===false || !markerVisible(g.guid,target.flags) || !(distance(g,target)<1) ||
+          c.portalBook.contactEvidence(target,g.key,m.portalFacts[g.key])!==true))
+        return c.finish("interrupted");
       if (!c.portalBook.allows(g.key,g.recheck)) return c.finish("interrupted");
       if (g.untried || g.repeatVisit) {
         const delay=entranceDelay(target,g.key,true);

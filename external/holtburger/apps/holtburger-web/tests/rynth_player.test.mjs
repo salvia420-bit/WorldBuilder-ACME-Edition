@@ -19283,3 +19283,232 @@ test("after a witnessed respawn only the same spent kit can rejoin an otherwise 
     c.detach();
   }
 });
+test("a long quiet recovery can turn an existing scout toward fresh ground without starting a trip",()=>{
+  for (const mode of ["clear","larger penalty","incidental","crossing","early","new block","no supplies",
+    "unreadable","pressured","wounded","tired","hit","nearby","paid","known ground","new death",
+    "portal","risk","unsettled","home"]) {
+    const rows={},f=freeExplorer(mode==="larger penalty"?38:20,rows);
+    const {c,memory:m,h,now,pose,tick,step,calls,combat}=f;
+    if (mode==="crossing") pose.x=180;
+    tick(now-(mode==="early"?10000:45000));
+    m.economy.productive=now-(mode==="paid"?90000:200000);
+    if (mode==="incidental") m.metrics.lastXpMs=now-2000;
+    if (mode==="new block") m.discovery.blocks.last=now-5000;
+    if (mode==="unreadable") h.TryGetVitae=()=>null;
+    if (mode==="no supplies") c.pack=()=>({free:11,kitUses:2});
+    if (mode==="pressured") combat.attacker=5;
+    if (mode==="wounded") c.stats.vitals[1].current=90;
+    if (mode==="tired") c.stats.vitals[3].current=72;
+    if (mode==="hit") c.stats.vitals[1].current--;
+    if (mode==="nearby") rows[17]={wcid:779,level:62,distance:49,flags:20};
+    if (mode==="known ground") {
+      const p=f.at(-85);
+      m.sites[tile(p)]={...p,at:now-210000,level:8,kills:3,xp:900};
+    }
+    if (mode==="new death") m.recentDeaths=[now-20000];
+    if (mode==="portal") rows[3]={flags:0x40000,itemType:0x10000,wcid:403,distance:31};
+    if (mode==="risk") m.danger[tile(pose)]=now+12000;
+    if (mode==="unsettled") m.lossAt=now-15000;
+    if (mode==="home") rows[7]={wcid:413,distance:18,flags:0x4000,itemType:0x10000000};
+    const before=m.discovery.blocks.count;
+    step(now);
+    const expected=["clear","larger penalty","incidental","crossing","new block"].includes(mode);
+    const g=c.goal;
+    assert.equal(!!g?.frontier?.recoverySearch,expected,mode);
+    if (expected) {
+      assert.equal(g.kind,"scout");
+      assert.equal(g.frontier.block,(pose.objCellId>>>16)+256);
+      assert.equal(!!g.frontier.crossing,mode==="crossing");
+      assert.equal(g.guid,undefined);
+      assert.equal(g.frontier.entrance,undefined);
+      assert.equal(m.discovery.outing,undefined);
+      assert.equal(m.discovery.blocks.count,before);
+      assert.ok(g.distance<=54.01);
+      assert.deepEqual(calls,[]);
+    }
+    if (mode==="home") assert.equal(g.kind,"attune");
+    c.detach();
+  }
+});
+async function transferScene(t,mode="clear") {
+  const f=interior(mode==="unmatched"?"distant":"measured");
+  const {c,h,pose,now,step,rows,memory:m,landing}=f;
+  const original=globalThis.__hbSceneWasm;
+  t.after(()=>{if (original===undefined) delete globalThis.__hbSceneWasm; else globalThis.__hbSceneWasm=original;});
+  globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+    {cellId:landing,cellOriginX:pose.x,cellOriginY:pose.y,cellOriginZ:pose.z,
+      takePortalCellIds:()=>[],takePortalDoorways:()=>[]}]};
+  const points=new Map();
+  for (let i=0;i<4;i++) {
+    const guid=70+i;
+    rows[guid]={distance:14+i*6,wcid:mode==="clones"?550:550+i,flags:0x40000,itemType:65536,name:"Identical"};
+    points.set(guid,{...pose,x:pose.x+14+i*6,objCellId:mode==="disconnected"&&i>1?landing+1:landing});
+  }
+  const position=h.TryGetObjectPosition;
+  h.TryGetObjectPosition=g=>points.get(g) ?? position(g);
+  h.TryGetObjectState=g=>mode==="inert" && g>=72?0x14:0x0c;
+  h.CanUseObject=()=>false;
+  h.RecallToLifestone=()=>true;
+  h.TryGetObjectAppraisal=guid=>mode==="missing" && guid>=72?null:
+    {guid,identifySuccess:true,properties:{ints:{MinLevel:mode==="restricted" && guid>=72?70:1}}};
+  if (mode==="denied") for(const i of [552,553]) c.portalBook.deny("portal:"+i+":"+landing,"quest-required");
+  if (mode==="paid") c.award({pose,wcid:144,creatureLevel:6,gain:410});
+  if (mode==="danger") c.voyages.caution();
+  if (mode==="costly") c.stats.vitals[1].current=65;
+  m.progress=now+11500;
+  step(now+12000);
+  await new Promise(resolve=>setImmediate(resolve));
+  step(now+13000);
+  return {...f,points};
+}
+
+function leaveTransfer(f,mode="clear") {
+  const {c,pose,now,step,rows,street,tick,points}=f;
+  const q=c.goal;
+  if (mode!=="no contact") {
+    Object.assign(pose,points.get(q.guid));
+    step(now+14100);
+    assert.ok(c.goal?.contactAt);
+  }
+  const destination={...street,objCellId:street.objCellId+0x80000};
+  if (mode==="late") c.now=now+19000;
+  else c.now=now+14600;
+  c.arrived(destination.objCellId);
+  for(const key of Object.keys(rows)) delete rows[key];
+  Object.assign(pose,destination);
+  if (mode==="unresolved") pose.cellResolved=false;
+  tick(now+21000);
+  return destination;
+}
+
+test("a transfer survey counts usable distinct types only after an observed entry",async t=>{
+  for (const mode of ["clear","clones","unmatched","inert","missing","restricted","disconnected","denied","paid","danger","costly"]) {
+    const f=await transferScene(t,mode);
+    const {c,memory:m,events,key,calls}=f;
+    assert.equal(c.goal?.departure==="connections",mode==="clear",mode);
+    assert.equal(!!events.find(e=>e.type==="transfer-options"),mode==="clear",mode);
+    if (mode==="clear") {
+      assert.equal(c.goal.preference,60);
+      assert.equal(events.find(e=>e.type==="transfer-options").unknown,4);
+      assert.equal(m.portals[key].visit,undefined);
+    }
+    assert.equal(m.transfers,undefined);
+    assert.equal(calls.length,0);
+    c.detach();
+  }
+});
+
+test("a busy interchange requires both crossings and a matching ground observation",async t=>{
+  for (const mode of ["clear","unresolved","late","no contact","refused","death","different"]) {
+    const f=await transferScene(t);
+    const {c,memory:m,key,events,now,landing,rows,step}=f;
+    if (mode==="death") c.died();
+    else if (mode==="refused") {
+      c.portalBook.deny(c.goal.key,"quest-required");
+      step(now+14100);
+      assert.notEqual(c.goal?.departure,"connections");
+    } else if (mode==="different") {
+      rows[c.goal.guid].wcid++;
+      step(now+14100);
+      assert.notEqual(c.goal?.departure,"connections");
+    } else leaveTransfer(f,mode);
+    assert.equal(!!m.transfers?.[key],mode==="clear",mode);
+    if (mode==="clear") {
+      const b=m.transfers[key];
+      assert.equal(b.exits.length,4);
+      assert.equal(b.cell,landing);
+      assert.equal(m.portals[key].visit.paid,0);
+      assert.equal(m.portals[key].visit.rate,0);
+      assert.equal(events.find(e=>e.type==="transfer-learned").unknown,3);
+      assert.equal(c.voyages.profitable(key),false);
+      assert.ok(!/guid|Identical|advertised/.test(JSON.stringify(b)));
+    }
+    c.detach();
+  }
+});
+
+test("interchanges can earn another short walk without inventing XP or skipping appraisal",async t=>{
+  for (const mode of ["clear","long","stale","recent","earned","danger","denied","inactive","expired",
+    "changed","lost","injury","stock","target","blocked","denied exit","moved","reset","failed","revoked"]) {
+    const f=await transferScene(t);
+    const {c,memory:m,events,key,now,street,pose,step,rows,h,calls,landing}=f;
+    leaveTransfer(f);
+    for (let i=1;i<=9;i++) occupyLandblock(m,{...street,objCellId:street.objCellId+i*65536},c.now);
+    const a=now+(mode==="recent"?226000:mode==="stale"?91000000:421000);
+    Object.assign(pose,{...street,objCellId:street.objCellId+2*65536});
+    const track=[0,1,2].map(i=>({at:a-20000+i*10000,xy:[(mode==="long"?7:40)*i,0]}));
+    c.now=a;
+    const r=m.portals[key], book=m.transfers[key];
+    if (mode==="danger") m.danger[landing]=a+120000;
+    if (mode==="earned") m.economy.productive=a-9000;
+    if (mode==="denied") m.portalDenials={[key]:{at:a}};
+    if (mode==="inactive") m.cooldown[key]=a+120000;
+    if (mode==="changed") r.cell++;
+    if (mode==="expired") delete m.portalFacts[key];
+    if (mode==="lost") m.lossAt=a-2000;
+    if (mode==="blocked") m.places[key].streak=2;
+    if (mode==="failed") r.visit.risk=true;
+    if (mode==="denied exit") for(const i of [551,552]) c.portalBook.deny("portal:"+i+":"+landing,"quest-required");
+    if (mode==="revoked") for(const i of [551,552]) m.portalFacts["portal:"+i+":"+landing].min=m.level+1;
+    const lead=c.voyages.direction(pose,track,()=>true);
+    const pursue=["clear","injury","stock","target","moved","reset"].includes(mode);
+    assert.equal(!!lead?.transfer,pursue,mode);
+    if (pursue) {
+      assert.equal(lead.key,key);
+      assert.equal(lead.transfer.unknown,3);
+      assert.equal(lead.value,undefined);
+      assert.ok(lead.walk>0);
+      assert.equal(lead.guid,undefined);
+      assert.equal(events.find(e=>e.type==="entrance-search").expected,undefined);
+      assert.deepEqual(calls,[]);
+      Object.assign(pose,street);
+      rows[11]=f.gate;f.gate.distance=15;
+      if (mode==="injury") c.stats.vitals[1].current=87;
+      if (mode==="stock") c.pack=()=>({free:11,kitUses:3});
+      if (mode==="target") rows[30]={flags:20,wcid:321,level:9,distance:12};
+      if (mode==="reset") h.TryGetObjectAppraisal=()=>null;
+      if (mode==="moved") f.gate.distance+=6;
+      step(a+26000);
+      assert.equal(!!c.goal?.transfer,mode==="clear",mode);
+      assert.deepEqual(calls,[]);
+      if (mode==="clear") {
+        assert.equal(c.goal.kind,"portal");
+        assert.ok(c.goal.repeatVisit);
+        assert.equal(c.goal.key,key);
+        assert.equal(c.goal.guid,11);
+        assert.equal(r.visit.xp,0);
+        assert.equal(book.exits.length,4);
+      }
+    }
+    c.detach();
+  }
+});
+
+test("an interchange values actual destinations and stops recommending exhausted or duplicate exits",async t=>{
+  const f=await transferScene(t);
+  const {memory:m,landing,now,c,events,key,street}=f;
+  const dest=leaveTransfer(f);
+  for (let i=1;i<=9;i++) occupyLandblock(m,{...street,objCellId:street.objCellId+i*65536},c.now);
+  c.now=now+426000;
+  const offer=()=>c.voyages.transfer(key,m.portals[key].from);
+  const original=offer();
+  assert.equal(original.options,4);
+  assert.ok(original.net>0);
+  const previous=m.portals["portal:550:"+landing];
+  const known=i=>"portal:"+(550+i)+":"+landing;
+  for (let i=1;i<=3;i++) m.portals[known(i)]={...previous,wcid:550+i,cell:dest.objCellId+(i<<16)};
+  assert.equal(offer(),undefined);
+  const row=m.strategy.blocks[dest.objCellId>>>16]={at:c.now,level:m.level,last:c.now,ms:210000,paid:14,
+    xp:31000,retreats:0,deaths:0,dry:0};
+  m.strategy.plan={reference:39000};
+  assert.equal(offer().unknown,0);
+  assert.equal(offer().paid,1);
+  row.deaths=1;
+  assert.equal(offer(),undefined);
+  row.deaths=0;
+  for (let i=1;i<=3;i++) m.portals[known(i)].cell=dest.objCellId;
+  assert.equal(offer(),undefined);
+  assert.equal(events.filter(e=>e.type==="transfer-learned").length,1);
+  assert.equal(m.portals[key].visit.xp,0);
+  c.detach();
+});
