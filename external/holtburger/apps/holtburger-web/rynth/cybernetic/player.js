@@ -137,7 +137,7 @@ export function drivePlayer(c) {
   // The journal gets only interval counts, never the pending IDs.
   const distant=new Map();
   let checks=0, answers=0, alternatives=0, alternativeAnswers=0;
-  let stackAfter=0, kitUses=0;
+  let stackAfter=0, kitUses=0, carriedHealth=false, carriedStamina=false;
   let lootHold, stalledFoe, closestPortal, closestStone, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   let raises=0, checkLootUntil=0, settleLootUntil=0, lastKills=0, lastLock, streak, anchor, lastSurvey=-Infinity, nextMove=0, geometryRetry=0, noRouteSince;
@@ -369,7 +369,13 @@ export function drivePlayer(c) {
   // A WCID is shared by spawns. Without one, keep the cooldown local to this GUID.
   const idKey=p=>p.wcid ? "creature:"+p.wcid : p.guid;
   const levelOf=p=>p.level ?? p.estimate;
-  const hazardous=p=>p.kind==="creature" && (p.avoid || !!p.costly || levelOf(p)>1.2*m.level);
+  const depleted=()=>m.kitTypes.length>0 && !carriedHealth && c.pack().kitUses===0;
+  // Refusing a fight is of little use if the next free walk runs into
+  // the same creature. Keep an escape route open during recovery.
+  const exposedWhileWeak=p=>!isEnvCellId(p.objCellId) &&
+    (model.beyondRecovery(levelOf(p)) || !levelOf(p) && depleted());
+  const hazardous=p=>p.kind==="creature" && (p.avoid || !!p.costly || levelOf(p)>1.2*m.level ||
+    !isEnvCellId(h.snap.pose.objCellId) && exposedWhileWeak(p));
   c.visiblePortals=()=>live.filter(p=>p.kind==="portal" && p.wcid && p.distance<=8 && !blocked(objectKey(p)))
     .map(p=>({guid:p.guid,wcid:p.wcid,type:p.type,portal:objectKey(p)}));
   const due=(guid,key=guid,delay=60000)=>!c.exiting && guid && assess<=c.now &&
@@ -589,7 +595,6 @@ export function drivePlayer(c) {
         seen.get(p.guid).costly=mode;
       }
     }
-    hard=live.filter(hazardous);
     companyRisk=peerGroup(outdoorFoes,m.level);
     observeRestPressure(pose);
     const attacker=unknown.length && combat.underAttack() &&
@@ -627,6 +632,7 @@ export function drivePlayer(c) {
     social.scan(items);
     known.clear();
     kitUses=0;
+    carriedHealth=carriedStamina=false;
     const combining=h.MergeStacks && h.has?.("MergeStacks")!==false && packRoom()?.freeItemSlots<=12;
     // A long pack can take over a minute to appraise after login. Let
     // the client's healer flag order requests, never certify a charge.
@@ -638,11 +644,18 @@ export function drivePlayer(c) {
       const row=inspectCarried(i);
       if (row) {
         known.set(i.guid,row);
+        if (row.role==="health") carriedHealth=true;
+        if (row.role==="stamina") carriedStamina=true;
         if (row.targetedKit) {
           if (row.role==="kit") kitUses+=row.charges;
           // Vendor listings can omit the public flags of a carried tool.
           // Remember an appraisal lead only. Never copy a charge or price.
           if (row.wcid && m.kitTypes.length<16 && !m.kitTypes.includes(row.wcid)) m.kitTypes.push(row.wcid);
+          if (row.wcid && m.kitTypes.includes(row.wcid)) {
+            const roles=m.kitVitals ??= {}, vital=row.role==="kit"?1:3;
+            // A conflicting pair cannot guide a search for either vital.
+            roles[row.wcid]=roles[row.wcid]==null || roles[row.wcid]===vital ? vital : 0;
+          }
         }
       } else if (priority<3 && due(i.guid)) {
         const rank=h.TryGetObjectDescFlags(i.guid)&0x10000 || m.kitTypes.includes(i.wcid) ? 3 : i.equipMask ? 2 : 1;
@@ -650,6 +663,7 @@ export function drivePlayer(c) {
       }
     }
     if (priority>=2) request(candidate);
+    hard=live.filter(hazardous);
     book.scan(c.now,items,known);
     // An entrance can leave sight before a long pack inspection ends.
     // Threats, healing kits and worn equipment retain first choice.
@@ -671,7 +685,16 @@ export function drivePlayer(c) {
     if (priority===1 && !shop) request(candidate);
     // Another spawn's level can justify an appraisal, never a distant
     // charge. Spend spare assessment capacity on one promising candidate.
-    if (quiet && !shop) assessDistant(pose);
+    if (quiet && !shop) {
+      // A previous measurement can justify asking about this individual.
+      // No supply detour until the client confirms its level.
+      if (c.now>=assess && m.kitTypes.length && !c.goal?.forSupplies && !blocked("sourceTrial")) {
+        const p=outdoorFoes.find(p=>p.distance<=24 && p.estimate && due(p.guid,idKey(p),15000) &&
+          supplyLead(p,p.estimate));
+        if (p) request(p.guid,idKey(p),15000);
+      }
+      assessDistant(pose);
+    }
     const here=tile(pose);
     if (!m.visits[here]) m.metrics.discoveries++;
     m.visits[here]=c.now+1;
@@ -896,7 +919,14 @@ export function drivePlayer(c) {
       return;
     if (p.costly && freePull() && c.goal?.guid!==p.guid) return "damage";
     const level=levelOf(p);
-    if (model.beyondRecovery(level)) return "recovery";
+    if (model.beyondRecovery(level) || !level && !isEnvCellId(h.snap.pose.objCellId) &&
+        !isEnvCellId(p.objCellId) && depleted()) return "recovery";
+    const g=c.goal;
+    if (g?.forSupplies && g.guid===p.guid) {
+      if (g.wcid!==p.wcid || p.level!==g.level || m.types[p.wcid]?.variable ||
+          c.now-g.start>=12000 || !supplySafe(p)) return "supplies";
+      return;
+    }
     const reason=model.routineChase(p,level) ? "routine" :
       freePull() && c.goal?.guid!==p.guid && model.lowDetour(p) ? "detour" : undefined;
     if (reason && !social.seeking(p.wcid) && !social.wantsHunt(p.guid)) return reason;
@@ -1585,7 +1615,13 @@ export function drivePlayer(c) {
     // is no basis for blaming a particular creature for this pressure.
     const crowdedCare=recovery?.underFire && c.now-recovery.at<=1500 && !m.pending && !shop &&
       combat.underAttack() && hard.some(outmatches) && live.filter(nearbyFoe).length>=3;
-    if (!escape && (risk || exposedCare || crowdedCare || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
+    // A lost lock can leave us standing in reach of an opponent we
+    // cannot re-engage. A fresh hit with neither treatment nor a fight
+    // in progress is grounds to move before reaching half health.
+    const unprotected=threat && !combat.locked && !m.pending && !shop && combat.underAttack() &&
+      hp()<=.7 && !isEnvCellId(pose.objCellId) && depleted() && exposedWhileWeak(threat) &&
+      study.hitAfter(c.now-3000);
+    if (!escape && (risk || exposedCare || crowdedCare || unprotected || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
         (threat && levelOf(threat)>1.2*m.level && !sameChallenge(fight,threat) &&
           threat.distance<6 && combat.underAttack()))) {
       const local=!!(fight && c.now-fight.start>35000 && hp()>=.9 && stam()>=.7 &&
@@ -1599,6 +1635,7 @@ export function drivePlayer(c) {
       const exchange=locked && study.exchange(locked);
       emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,
         ...(exposedCare && {exposedCare:true}),
+        ...(unprotected && {unprotected:true}),
         ...(crowdedCare && {crowdedCare:true}),
         ...(failed && {challenge:failed}),
         ...(local && {local:true}),...(exchange && {exchange})});
@@ -1823,8 +1860,21 @@ export function drivePlayer(c) {
   function suppliesLow() {
     // Inventory appraisals are staggered over login. Unknown stock alone
     // cannot justify entering every building along a street.
-    if (c.pack().kitUses>=6 || [...known.values()].some(i=>i.role==="health")) return false;
+    if (c.pack().kitUses>=6 || carriedHealth) return false;
     return known.size>0 && c.now-sessionStart>90000;
+  }
+  const supplySafe=p=>loot?.enabled && p.distance<=24 && !p.costly && !p.avoid && freePull() &&
+    !rest && !shop && !m.pending && !m.discovery.outing && m.lossAt==null && !c.lastPenalty &&
+    !isEnvCellId(h.snap.pose.objCellId) && !isEnvCellId(p.objCellId) && !returns.length &&
+    hp()>=.96 && stam()>=.8 && suppliesLow() && roomForDrops(c.pack().free) && !busyLoot() &&
+    !armor.busy() && !practice.busy() && !interested() && !social.seeking() && !social.lootTask() &&
+    !company(p) && !portalInLine(p) && !(m.danger[tile(h.snap.pose)]>c.now);
+  function supplyLead(p,level=p.level) {
+    if (!m.kitTypes.length || blocked("sourceTrial") || !level || !supplySafe(p)) return;
+    // Older appraisals only distinguished a charged tool. Either kind
+    // could help when both reserves are empty.
+    const uncertain=c.pack().kitUses===0 && !carriedStamina;
+    return model.kitLead(p.wcid,level,uncertain,study.cheapWins);
   }
   const safeShop=p=>p.kind==="shop" && p.distance<30 && c.pack().free>4 && safeEnquiry(p) && suppliesLow();
   const sessionStart=c.now;
@@ -1967,6 +2017,11 @@ export function drivePlayer(c) {
             const skip=skipReason(p,combat.underAttack() && combat.recentAttacker(h.TryGetObjectName(p.guid)));
             if (skip) {
               if (skip==="damage") {passedCostly++;continue;}
+              const forSupplies=skip==="routine" && !redirect && supplyLead(p);
+              if (forSupplies) {
+                add({...p,kind:"hunt",key,forSupplies},priorities.smaller+8);
+                continue;
+              }
               passedChases++;
               if (skip==="detour") passedDetours++;
               if (p.distance<=48 && levelOf(p)>0 && levelOf(p)<.7*m.level) passedSmall=true;
@@ -2271,6 +2326,11 @@ export function drivePlayer(c) {
     }
     if (g.bearing!=null && !escape) m.bearing=g.bearing;
     c.goal={...g,start:c.now,xp:m.lastXp};
+    if (g.forSupplies) {
+      const src=m.discovery.sources[g.wcid+":"+g.forSupplies];
+      src.tried=src.at;
+      m.cooldown.sourceTrial=c.now+600000;
+    }
     if (g.paidRoom) visits.checkedRoom();
     if (g.untried || g.repeatVisit) m.cooldown.untriedPortal=c.now+60000;
     if (g.accessLead) m.cooldown.accessLead=c.now+600000;

@@ -495,6 +495,16 @@ export function encounters(c,onAttack) {
     if (!valid(row,c.now,level,actor.level) || !valid(base,c.now,level)) return 0;
     return advantage(row,base);
   }
+  // An occasional supply stop has to pay for itself without spending
+  // the very reserve we are looking for. Check all bouts in this style.
+  function cheapWins(wcid,level,since) {
+    const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
+    const row=db.profiles[keyOf(wcid,mode)],v=row?.v;
+    return !!(mode && v && row.level===c.stats?.level && level>0 && row.enemy===level &&
+      row.at>since && row.at<=c.now && v[index.bouts]>=3 && v[index.bouts]===v[index.wins] &&
+      v[index.bouts]===v[index.paid] && !v[index.danger] && !v[index.health] &&
+      !v[index.retreats] && !v[index.deaths] && !v[index.lost]);
+  }
   // A retreat alone says little about an opponent. Require a matched
   // hit of the same kind and no wins or interrupted locks in this record.
   function onlyRetreats(actor,channel) {
@@ -630,7 +640,7 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,levelChange,
-    checking,unhurtExchange,steadyDefence,onlyRetreats,inexpensiveDefence,
+    checking,unhurtExchange,steadyDefence,onlyRetreats,inexpensiveDefence,cheapWins,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

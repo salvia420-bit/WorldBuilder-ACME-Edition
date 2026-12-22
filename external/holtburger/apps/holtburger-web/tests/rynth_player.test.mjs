@@ -4761,8 +4761,8 @@ import { fieldPressure, longerTrail, occupyLandblock, onwardChoice, openHeading 
 
 // A short, cheap run built through the ordinary fight and reward observers.
 // Each victory is on the same side of the current position.
-function paidField(angle=0,level=12,rows={},mode=2,start=1000000) {
-  const f=scene(rows),{c,h,combat,memory:m}=f, study=c.encounters;
+function paidField(angle=0,level=12,rows={},mode=2,start=1000000,loot) {
+  const f=scene(rows,[],undefined,loot),{c,h,combat,memory:m}=f, study=c.encounters;
   const pose=h.snap.pose;
   pose.x=pose.y=96;
   const at=(along,across=0)=>({...pose,x:96+along*Math.cos(angle)-across*Math.sin(angle),
@@ -6472,8 +6472,8 @@ test("a paid moving hunt can establish a new return point only once, with the sa
   }
 });
 
-function progressPair(angle=0,rows={}) {
-  const f=paidField(angle,10,rows,2,3600000),{at,pose,now,memory:m,c}=f;
+function progressPair(angle=0,rows={},loot) {
+  const f=paidField(angle,10,rows,2,3600000,loot),{at,pose,now,memory:m,c}=f;
   for (let x=-4;x<=0;x++) for (let y=-4;y<=4;y++) m.visits[tile(at(192*x,192*y))]=now-1000000;
   occupyLandblock(m,pose,now-940000);
   const old={...at(-36),at:now-76000,kills:8,xp:648,level:10};
@@ -12766,5 +12766,244 @@ test("without known kit charges a third blocked escape can justify recall after 
       assert.equal(m.pending.heals,0);
     }
     c.detach();
+  }
+});
+
+function kitSource() {
+  const rows={1:{name:"1",flags:20,wcid:318,distance:18,level:10}};
+  const loot={enabled:true,state:"SCAN"};
+  const f=progressPair(0,rows,loot),{memory:m,h,now,c,inventory}=f;
+  const db=longLevel(f);
+  c.pack=()=>({free:9,kitUses:0});
+  inventory.push({guid:91,flags:2,wcid:227,itemType:128,equipMask:0});
+  h.TryGetObjectAppraisal=guid=>guid===91?{guid,identifySuccess:true,properties:{}}:null;
+  m.kitTypes.push(119);
+  m.kitVitals={119:1};
+  m.types[318]={level:10,variable:false};
+  const src=m.discovery.sources["318:119"]={creature:318,item:119,n:2,at:now-720000};
+  return {...f,loot,rows,src,profile:db.profiles["318/2"]};
+}
+
+test("a depleted pack allows a single short hunt for a repeated kit source",()=>{
+  const {c,step,tick,combat,now,events,src,memory:m}=kitSource();
+  step(now);
+  assert.equal(c.goal?.kind,"hunt");
+  assert.equal(c.goal?.forSupplies,119);
+  assert.equal(events.filter(e=>e.kind==="hunt" && e.forSupplies===119).length,1);
+  assert.equal(src.tried,src.at);
+  assert.equal(m.cooldown.sourceTrial,now+600000);
+  assert.equal(combat.allowTarget(1,18),true);
+  tick(now+12000);
+  assert.equal(combat.allowTarget(1,18),false);
+  combat.locked=1;
+  assert.equal(combat.allowTarget(1,18),true);
+});
+
+test("a kit source needs distinct recent receipts, stable levels, and clean paid wins in this style",()=>{
+  for (const mode of ["once","too old","future","mismatch","consumed","renewed","dry","two dry","no wins",
+      "loss","paid","cost","previous","missing level","wrong enemy","variable","other style","stale",
+      "earning","other item","stamina","conflict","legacy","old reserve","old stamina"]) {
+    const {c,step,h,now,src,memory:m,profile:p,inventory}=kitSource();
+    if (mode==="once") src.n=1;
+    if (mode==="too old") src.at=now-21600000;
+    if (mode==="future") src.at=now+1;
+    if (mode==="mismatch") src.creature++;
+    if (mode==="consumed" || mode==="renewed") src.tried=src.at;
+    if (mode==="renewed") {src.at++;src.n++;}
+    if (mode==="dry" || mode==="two dry")
+      m.discovery.searches={318:{at:now-200000,dry:mode==="dry"?3:2}};
+    if (mode==="no wins") p.v[0]=p.v[1]=p.v[6]=2;
+    if (mode==="loss") p.v[1]--;
+    if (mode==="paid") p.v[6]--;
+    if (mode==="cost") p.v[9]++;
+    if (mode==="previous") p.level--;
+    if (mode==="missing level") p.enemy=0;
+    if (mode==="wrong enemy") p.enemy++;
+    if (mode==="variable") m.types[318].variable=true;
+    if (mode==="other style") h.GetCurrentCombatMode=()=>4;
+    if (mode==="stale") p.at=now-21600000;
+    if (mode==="earning") m.discovery.yields[318].mean=150;
+    if (mode==="other item") src.item++;
+    if (mode==="stamina") m.kitVitals[119]=3;
+    if (mode==="conflict") m.kitVitals[119]=0;
+    if (mode==="legacy" || mode.startsWith("old ")) delete m.kitVitals;
+    if (mode==="old reserve") c.pack=()=>({free:9,kitUses:1});
+    if (mode==="old stamina") {
+      inventory[0].itemType=32;
+      h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{BoosterEnum:4,BoostValue:5}}});
+    }
+    step(now);
+    const allow=["renewed","legacy","two dry"].includes(mode);
+    assert.equal(!!c.goal?.forSupplies,allow,mode);
+    assert.equal(!!m.cooldown.sourceTrial,allow,mode);
+  }
+});
+
+test("a supply hunt gives way to reserves, safety, other work and changes before contact",()=>{
+  for (const mode of ["kit","health","unknown","room","cooldown","trip","threat","hurt","fatigue","loot",
+      "pressure","danger","company","far","border","recovery","opening","replenished","new crowd","locked"]) {
+    const {c,step,tick,h,now,rows,combat,loot,memory:m,inventory}=kitSource();
+    if (mode==="kit") c.pack=()=>({free:9,kitUses:6});
+    if (mode==="health") {
+      inventory[0].itemType=32;
+      h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{BoosterEnum:2,BoostValue:5}}});
+    }
+    if (mode==="unknown") inventory.length=0;
+    if (mode==="room") c.pack=()=>({free:8,kitUses:0});
+    if (mode==="cooldown") m.cooldown.sourceTrial=now+1;
+    if (mode==="trip") m.discovery.outing={start:now-500,home:{...h.snap.pose},radius:300,mean:81};
+    if (mode==="threat") m.cooldown["risk:318"]=now+4000;
+    if (mode==="hurt") c.stats.vitals[1].current=94;
+    if (mode==="fatigue") c.stats.vitals[3].current=78;
+    if (mode==="loot") loot.enabled=false;
+    if (mode==="pressure") combat.attacker=1;
+    if (mode==="danger") m.danger[tile(h.snap.pose)]=now+1;
+    if (mode==="company") rows[2]={...rows[1],distance:31};
+    if (mode==="far") rows[1].distance=25;
+    if (mode==="border") rows[1].distance=24;
+    if (mode==="recovery") m.lossAt=now-1000;
+    if (mode==="opening") rows[3]={distance:10,wcid:93,itemType:65536,flags:0x40000};
+    if (mode==="locked") combat.locked=1;
+    step(now);
+    const allow=["replenished","new crowd","border"].includes(mode);
+    assert.equal(!!c.goal?.forSupplies,allow,mode);
+    if (mode==="replenished") c.pack=()=>({free:9,kitUses:12});
+    if (mode==="new crowd") rows[2]={...rows[1],distance:27};
+    if (mode==="new crowd" || mode==="replenished") {
+      tick(now+500);
+      assert.equal(combat.allowTarget(1,18),false,mode);
+    }
+  }
+});
+
+test("an unmeasured supply lead can prompt identification but cannot authorize pursuit",()=>{
+  for (const mode of ["missing","one","spent","different","matched"]) {
+    const {c,step,now,rows,ids,src,combat}=kitSource();
+    delete rows[1].level;
+    if (mode==="one") src.n=1;
+    if (mode==="spent") src.tried=src.at;
+    step(now);
+    assert.equal(!!c.goal?.forSupplies,false,mode);
+    assert.equal(combat.allowTarget(1,18),false,mode);
+    assert.equal(ids.includes(1),!["one","spent"].includes(mode),mode);
+    if (mode==="different" || mode==="matched") {
+      rows[1].level=mode==="different"?11:10;
+      c.finish("interrupted");
+      step(now+1300);
+      assert.equal(!!c.goal?.forSupplies,mode==="matched",mode);
+    }
+  }
+});
+
+test("a kit role needs a charged carried appraisal and becomes uncertain on conflicting evidence",()=>{
+  const stock=[{guid:33,wcid:93,flags:0x10000,itemType:128,stackSize:1,equipMask:0}];
+  const f=scene({},stock),{memory:m,h,tick,c}=f;
+  let charges=0,boost=4;
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{
+    ints:{Structure:charges,BoosterEnum:boost},floats:{HealkitMod:1}}});
+  tick(1000);
+  assert.deepEqual(m.kitTypes,[]);
+  assert.equal(m.kitVitals,undefined);
+  charges=2;
+  tick(2000);
+  assert.equal(m.kitVitals[93],3);
+  assert.equal(c.pack().kitUses,0);
+  boost=2;
+  tick(3000);
+  assert.equal(m.kitVitals[93],0);
+  assert.equal(c.pack().kitUses,2);
+  tick(4000);
+  assert.equal(m.kitVitals[93],0);
+  for (let i=0;i<18;i++) {
+    stock[0].wcid++;
+    tick(5000+i*500);
+  }
+  assert.equal(m.kitTypes.length,16);
+  assert.equal(Object.keys(m.kitVitals).length,16);
+  assert.equal(m.kitVitals[94],1);
+  assert.equal(m.kitVitals[111],undefined);
+});
+
+test("a supply hunt rechecks the measured individual up to contact without suppressing defence",()=>{
+  for (const mode of ["missing","changed","variable","moved","close defence","vital"]) {
+    const {c,now,rows,combat,step,tick,memory:m}=kitSource();
+    step(now);
+    assert.equal(c.goal?.forSupplies,119);
+    if (mode==="missing") delete rows[1].level;
+    if (mode==="changed") rows[1].level++;
+    if (mode==="variable") m.types[318].variable=true;
+    if (mode==="moved") rows[1].distance=28;
+    if (mode==="vital") c.stats.vitals[1].current=80;
+    if (mode==="close defence") {
+      combat.attacker=1;
+      rows[1].distance=3;
+      c.stats.vitals[1].current=80;
+    }
+    tick(now+500);
+    assert.equal(combat.allowTarget(1,rows[1].distance),mode==="close defence",mode);
+  }
+});
+
+test("a depleted field walk leaves room for opponents outside the recovery budget",()=>{
+  for (const mode of ["unmeasured","recovery","estimated","healthy","known","first pack","booster","supplied"]) {
+    const rows={},f=scene(rows),{h,memory:m,c,step,events,inventory}=f;
+    const penalty=["recovery","estimated"].includes(mode);
+    h.TryGetVitae=()=>penalty?.9:1;
+    if (mode!=="first pack") m.kitTypes.push(42);
+    if (mode==="booster") {
+      inventory.push({guid:5,wcid:18,flags:0x8000,itemType:32,equipMask:0});
+      h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{BoosterEnum:2,BoostValue:10}}});
+    }
+    if (mode==="supplied") c.pack=()=>({free:14,kitUses:8});
+    const pose=h.snap.pose;
+    pose.x=pose.y=96;
+    step(1200);
+    const g=c.goal;
+    assert.equal(g.kind,"scout");
+    rows[3]={flags:20,wcid:94,distance:21};
+    if (mode==="known") rows[3].level=12;
+    if (mode==="healthy" || mode==="recovery") rows[3].level=25;
+    if (mode==="estimated") m.types[94]={level:25,variable:false};
+    h.TryGetObjectPosition=()=>({...pose,x:pose.x+21*Math.cos(g.bearing),y:pose.y+21*Math.sin(g.bearing)});
+    step(1900);
+    assert.equal(events.some(e=>e.type==="outcome" && e.reason==="hazard"),
+      ["unmeasured","recovery","estimated"].includes(mode),mode);
+  }
+});
+
+test("a depleted field walk avoids an unknown probe but keeps a close defensive lock",()=>{
+  for (const mode of ["depleted","attacked","locked","supplied","first pack","stable"]) {
+    const rows={},f=scene(rows),{memory:m,c,tick,combat,h}=f;
+    if (mode!=="first pack") m.kitTypes.push(12);
+    if (mode==="supplied") c.pack=()=>({kitUses:1,free:11});
+    tick(1000);
+    h.snap.pose.x+=14;
+    rows[1]={flags:20,wcid:80,distance:4,name:"1"};
+    if (mode==="stable") m.types[80]={level:20,variable:false};
+    tick(2000);
+    if (mode==="attacked") combat.attacker=1;
+    if (mode==="locked") combat.locked=1;
+    tick(5600);
+    assert.equal(combat.allowTarget(1,4),mode!=="depleted",mode);
+  }
+});
+
+test("a lost lock under fresh fire with no care can start an earlier outdoor retreat",()=>{
+  for (const mode of ["depleted","unknown","quiet","supplied","past","healthy","first pack","miss","in budget","locked"]) {
+    const f=scene({1:{flags:20,wcid:88,name:"1",distance:7,level:mode==="unknown"?0:mode==="in budget"?20:25}});
+    const {c,memory:m,tick,combat,h,events}=f;
+    h.TryGetVitae=()=>.9;
+    if (mode!=="first pack") m.kitTypes.push(19);
+    if (mode==="supplied") c.pack=()=>({free:12,kitUses:2});
+    if (mode!=="quiet") combat.attacker=1;
+    tick(500);
+    c.now=1000;
+    c.encounters.event({kind:K.CHAT_RECEIVED,u32b:7,text:mode==="miss"?
+      "You resist the spell cast by Someone.":"Someone burns you for 33 points with heat."});
+    c.stats.vitals[1].current=mode==="healthy"?71:67;
+    if (mode==="locked") combat.locked=1;
+    tick(mode==="past"?4400:1300);
+    assert.equal(events.some(e=>e.type==="retreat" && e.unprotected),
+      ["depleted","unknown"].includes(mode),mode);
   }
 });

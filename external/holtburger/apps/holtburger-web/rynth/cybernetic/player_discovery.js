@@ -319,6 +319,22 @@ export function discovery(c) {
   function leads(j,wcid) {
     return j.prey.includes(wcid) || targets(j).some(w=>db.sources[wcid+":"+w]?.n>=2);
   }
+  // Receipts come only from isolated kills. Spend a lead once, even
+  // when the body disappears or the chosen walk never gets there.
+  function kitLead(wcid,level,uncertain,cheapWins) {
+    const type=m.types?.[wcid];
+    if (!wcid || !(level>0 && level<.7*m.level) || type?.level!==level || type.variable) return;
+    const since=c.now-priceMemory;
+    for (const item of m.kitTypes) {
+      const src=db.sources[wcid+":"+item], vital=m.kitVitals?.[item];
+      if (vital!==1 && !(vital==null && uncertain)) continue;
+      if (src?.creature!==wcid || src.item!==item || !(src.n>=2 && src.at>since && src.at<=c.now) ||
+          src.tried===src.at) continue;
+      const last=db.searches?.[wcid];
+      if (last?.at>=src.at && last.dry>=3) continue;
+      if (cheapWins(wcid,level,since)) return item;
+    }
+  }
   function targets(j) { return j.wanted.length || !j.lead ? j.wanted : [j.lead]; }
   // Unappraised sightings only survive in the current session and life.
   let glimpses={};
@@ -1093,7 +1109,7 @@ export function discovery(c) {
       lastDelivery=undefined;
     }
   }
-  return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,
+  return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,kitLead,
     opening,rememberOpening,canTryPortal,eligibleOpening,weakNeighbourhood,promisingGround,settleGround,lowDetour,
     reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,weakSite,beyondRecovery,canExplore,outing,offCourse,routineChase,caution,loop,streetDelay,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
