@@ -230,26 +230,34 @@ export function portalVisits(c) {
     }
     if (ms>=15000 && metres>0) return Math.round(d*ms/metres);
   }
+  function bearing(key,pose,track,eligible) {
+    const rec=m.portals[key], p=rec?.from || m.discovery.openings?.[key], a=m.portalFacts?.[key];
+    if (!outdoors(p) || !a?.wcid || key!=="portal:"+a.wcid+":"+tile(p) ||
+        rec && rec.wcid!==a.wcid || !(a.at<=c.now && c.now-a.at<=86400000) ||
+        m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now || m.danger[tile(p)]>c.now ||
+        p.min>m.level || p.max>0 && p.max<m.level || !c.portalBook.allows(key)) return;
+    const d=distance(pose,p);
+    if (!(d<=2304)) return;
+    const walk=rec && d>72 ? approachTime(track,d) : 0;
+    if (rec ? walk==null || !repeatable(key,p,walk) : !eligible?.(key,p)) return;
+    const [x,y]=worldXY(p.objCellId,p.x,p.y);
+    return {key,x,y,d,repeat:!!rec};
+  }
+  // A witnessed return earns priority over another optional stop only
+  // while the same entrance still pays for the remaining walk. Asking
+  // about it never starts a search or renews the progress clock.
+  function returning(pose,track) {
+    if (!lead?.repeat || c.now-lead.at>=90000 || c.now-lead.start>=600000 ||
+        !surveyReady() || m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
+    return !!bearing(lead.key,pose,track);
+  }
   // A remembered appraisal supplies a bearing, never a portal action.
   // Reacquire the actual object under a fresh appraisal to attempt use.
   function direction(pose,track,eligible) {
     if (!surveyReady() || m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
     const db=m.discovery;
-    function inspect(key) {
-      const rec=m.portals[key], p=rec?.from || db.openings?.[key], a=m.portalFacts?.[key];
-      if (!outdoors(p) || !a?.wcid || key!=="portal:"+a.wcid+":"+tile(p) ||
-          rec && rec.wcid!==a.wcid || !(a.at<=c.now && c.now-a.at<=86400000) ||
-          m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now || m.danger[tile(p)]>c.now ||
-          p.min>m.level || p.max>0 && p.max<m.level || !c.portalBook.allows(key)) return;
-      const d=distance(pose,p);
-      if (!(d<=2304)) return;
-      const walk=rec && d>72 ? approachTime(track,d) : 0;
-      if (rec ? walk==null || !repeatable(key,p,walk) : !eligible(key,p)) return;
-      const [x,y]=worldXY(p.objCellId,p.x,p.y);
-      return {key,x,y,d,repeat:!!rec};
-    }
     if (lead) {
-      const r=inspect(lead.key);
+      const r=bearing(lead.key,pose,track,eligible);
       if (!r) return endSearch("unavailable");
       if (r.d<lead.best-18) {lead.best=r.d;lead.at=c.now;}
       if (c.now-lead.at>=90000 || c.now-lead.start>=600000) return endSearch("stalled");
@@ -261,13 +269,13 @@ export function portalVisits(c) {
     let best,score=-Infinity;
     const dry=c.now-db.blocks.last>=180000 || c.now-m.metrics.lastXpMs>=120000;
     for (const key of new Set([...Object.keys(m.portals),...Object.keys(db.openings || {})])) {
-      const r=inspect(key);
+      const r=bearing(key,pose,track,eligible);
       if (!r || r.d<=48 || r.d>144 && !r.repeat && (!dry || m.cooldown.examineArea>c.now)) continue;
       const rank=(r.d<=144?5000:r.repeat?2500:0)-r.d;
       if (rank>score) {best=r;score=rank;}
     }
     if (!best) return;
-    lead={key:best.key,start:c.now,best:best.d,at:c.now};
+    lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,at:c.now};
     if (!best.repeat && best.d>144) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat});
     return best;
@@ -327,7 +335,7 @@ export function portalVisits(c) {
     }
     return true;
   }
-  return {paid,arrived,observe,caution,profitable,repeatable,surveyReady,direction,leave,sight,view,backtrack,
+  return {paid,arrived,observe,caution,profitable,repeatable,surveyReady,direction,returning,leave,sight,view,backtrack,
     betweenFights,paidRoom,checkedRoom,
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }

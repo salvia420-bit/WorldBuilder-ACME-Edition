@@ -86,7 +86,7 @@ export function drivePlayer(c) {
   const refuges=new Map();
   const track=[];
   const dry=drySearch(c,track,model.siteLevel);
-  let quietSince;
+  let quietSince, stableSince, lastHealth;
   const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
   // A clear destination can still take the player straight through a
   // threat. Only penalize movement that closes on it, never moving away.
@@ -305,7 +305,7 @@ export function drivePlayer(c) {
     closeShop("travel");
     dry.end("travel");
     crossingsSeen.entered();
-    quietSince=undefined;
+    quietSince=stableSince=undefined;
     delayedSearch=undefined;
     const returning=m.pending?.travel==="recall" && cell && m.pending.destination===cell;
     if (!returning) {
@@ -780,7 +780,13 @@ export function drivePlayer(c) {
     hp()>=.9 && stam()>=.7 && !live.some(p=>p.kind==="creature" && (p.distance<24 || distance(p,g)<18));
   const committed=g=>g.kind==="talk" ? g.reason==="report" || g.retained || g.accessLead && safeEnquiry(g) :
     !["read","open"].includes(g.kind);
-  const interested=()=>social.interested(model.exploreField()?committed:null);
+  const pursuing=()=>visits.returning(h.snap.pose,track) && !escape && !rest && !shop &&
+    !combat.locked && !combat.underAttack() && !returns.length && !m.pending && !social.lootTask() &&
+    hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6 && !(m.danger[tile(h.snap.pose)]>c.now);
+  // Most scans have no nearby enquiry at all. Avoid evaluating field
+  // history and walking cost until there is something to interrupt for.
+  const interested=()=>social.interested() &&
+    (!(model.exploreField() || pursuing()) || social.interested(committed));
   const busyLoot=()=>loot?.enabled && !combat.underAttack() && (c.now<checkLootUntil ||
     loot.state!=="SCAN" || c.now<settleLootUntil && loot.corpseWorkPending?.());
   const passBy=p=>!combat.locked && !combat.underAttack() && !escape && hp()>=.85 && stam()>=.55 &&
@@ -1286,6 +1292,10 @@ export function drivePlayer(c) {
     if (careRetry && (c.now-careRetry.at>30000 || c.now<careRetry.at || hp()>=.52 || !combat.underAttack()))
       careRetry=undefined;
     const pressured=escape || combat.locked || combat.underAttack();
+    const health=c.stats.vitals[1].current;
+    if (pressured || isEnvCellId(pose.objCellId) || health<lastHealth) stableSince=undefined;
+    else stableSince ??= c.now;
+    lastHealth=health;
     dry.observe(pose,pressured);
     passage.measure(pose,pressured);
     crossingsSeen.observe(pose,ready() && !m.pending && !escape && !combat.locked &&
@@ -1601,7 +1611,8 @@ export function drivePlayer(c) {
     const roomSearch=indoor && !street && !redirect && !escape && !rest && !shop && !m.pending &&
       !combat.locked && !combat.underAttack() && !social.lootTask() && visits.betweenFights();
     const delay=!escape && street && model.streetDelay();
-    const field=!!delay || !escape && (!indoor || street) && model.exploreField();
+    const returning=!indoor && pursuing();
+    const field=!!delay || !!returning || !escape && (!indoor || street) && model.exploreField();
     const hazards=live.filter(p=>p.kind==="creature" && (escape || hazardous(p) || groups.includes(p)));
     // An already provisioned search may go around a distant group of
     // assessed weak opponents. A clear next leg is still mandatory.
@@ -1617,6 +1628,7 @@ export function drivePlayer(c) {
       if ((coolingExit || roomSearch) && supplyChest(g) && m.places[g.key]?.streak>0 &&
           c.pack().kitUses>=12 && !social.lootTask()) return;
       if (!field && g.accessLead) g={...g,accessLead:false};
+      if (returning && g.untried) return;
       if (field && !g.returnPortal && !g.recheck && !g.untried && !g.repeatVisit && (!committed(g) ||
           g.kind==="portal" || g.kind==="shop" && !g.resupply)) return;
       if (blocked(g.key) || !Number.isFinite(d) || (!escape && m.danger[tile(g)]>c.now)) return;
@@ -1977,16 +1989,23 @@ export function drivePlayer(c) {
       g=onwardChoice(ranked,m,pose,c.now,model.siteLevel);
     // Prefer leaving known ground at every free decision. The player
     // need not earn a streak on the very opponents it is passing up.
+    // While recovering, change only the direction of an existing short
+    // scout. Require stable health and give every creature a wide berth.
+    const recovering=hp()<.9 && hp()>=.8 && optional && g?.kind==="scout" &&
+      !c.lastPenalty && c.now-stableSince>=30000 && c.now-m.metrics.lastXpMs>=45000 &&
+      stam()>=.75 && c.pack().kitUses>=6 && !live.some(p=>p.kind==="creature" && p.distance<24);
     if (optional && (g?.kind==="scout" || g?.kind==="revisit" && model.weakSite(m.sites[tile(g)])) &&
         !combat.locked && !combat.underAttack() && !shop && !rest && !m.pending &&
         !m.discovery.outing && !social.interested(committed) && !social.lootTask() && !busyLoot() &&
-        hp()>=.9 && stam()>=.65 && c.lastPenalty<20 && m.lossAt==null &&
+        (hp()>=.9 || recovering) && stam()>=.65 && c.lastPenalty<20 && m.lossAt==null &&
         !m.recentDeaths?.some(t=>c.now-t<120000)) {
-      const avoid=live.filter(p=>p.kind==="creature" && (!levelOf(p) || hazards.includes(p)));
+      const avoid=recovering?live:live.filter(p=>p.kind==="creature" && (!levelOf(p) || hazards.includes(p)));
       const lead=hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6 && !interested() &&
         !(m.danger[tile(pose)]>c.now) && visits.direction(pose,track,model.eligibleOpening);
-      g=frontierChoice(g,ranked,m,pose,c.now,p=>!crossings(pose,p,avoid,18) &&
-        !crossesOpening(pose,p,openings),lead);
+      const limit=Math.min(54,g.distance)+.01;
+      g=frontierChoice(g,ranked,m,pose,c.now,p=>(!recovering || p.distance<=limit) &&
+        !crossings(pose,p,avoid,recovering?24:18) && !crossesOpening(pose,p,openings),lead);
+      if (recovering && g.frontier) g.frontier.recovering=true;
     }
     if (!g && open && !redirect) crossingsSeen.noAlternative();
     if (!g && skirting && !redirect) model.outing(null,false,"blocked");

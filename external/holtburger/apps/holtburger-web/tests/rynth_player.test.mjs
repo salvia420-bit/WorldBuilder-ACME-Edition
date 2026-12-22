@@ -11184,3 +11184,147 @@ test("street recovery needs sustained failed exits on one uninterrupted safe ind
     }
   }
 });
+
+function walkingToPaidGround() {
+  const f=revisitableField(), {c,pose,step,now,key,view}=f;
+  const x=pose.x;
+  for (let i=4;i>0;i--) {
+    pose.x=x+18*i;
+    view(now-4000*i);
+  }
+  pose.x=x;
+  step(now);
+  assert.equal(c.goal?.frontier?.entrance,key,"started search");
+  const leg=c.goal;
+  c.finish("success");
+  Object.assign(pose,{objCellId:leg.objCellId,x:leg.x,y:leg.y});
+  return f;
+}
+
+test("a measured return keeps its bearing past optional conversations and untried portals",()=>{
+  for (const mode of ["talk","portal","both","stalled","supplies","denial","gains","danger","unloaded"]) {
+    const {rows,c,now,step,key,calls,memory:m,pose}=walkingToPaidGround();
+    const talks=mode==="talk" || mode==="both";
+    if (talks) rows[42]={...guideNpc(),distance:15};
+    if (mode!=="talk") rows[81]={flags:0x40000,itemType:65536,wcid:717,distance:26};
+    const other="portal:717:"+tile({...pose,x:pose.x+26});
+    if (mode==="denial") m.portalDenials={[key]:{at:now}};
+    if (mode==="unloaded") delete m.portals[key];
+    if (mode==="danger") m.danger[tile(m.portals[key].from)]=now+200000;
+    if (mode==="gains") c.voyages.paid({pose,gain:90000,wcid:299});
+    if (mode==="supplies") c.pack=()=>({kitUses:4,free:20});
+    step(now+(mode==="stalled"?101000:6000));
+    if (["talk","portal","both"].includes(mode)) {
+      assert.equal(c.goal?.kind,"scout",mode);
+      assert.equal(c.goal.frontier?.entrance,key,mode);
+      assert.equal(c.goal.guid,undefined);
+      if (mode!=="talk") assert.ok(m.portalFacts[other],mode);
+    } else if (mode==="supplies") {
+      assert.equal(c.goal?.frontier?.entrance,undefined);
+      assert.notEqual(c.goal?.kind,"portal");
+    } else {
+      assert.equal(c.goal?.kind,"portal",mode);
+      assert.equal(c.goal.key,other,mode);
+    }
+    assert.deepEqual(calls,[]);
+    assert.equal(m.portals[other],undefined);
+    c.detach();
+  }
+});
+
+test("continuing a measured walk cannot preempt defence, recovery, binding or a specific request",()=>{
+  for (const mode of ["attacked","low health","peer","danger","loss","recovery","request","stone","retreat"]) {
+    const {rows,c,combat,pose,now,step,memory:m,calls}=walkingToPaidGround();
+    if (mode==="attacked") combat.attacker=9;
+    if (mode==="low health") c.stats.vitals[1].current=62;
+    if (mode==="peer") rows[7]={name:"7",flags:20,wcid:781,distance:16,level:26};
+    if (mode==="danger") m.danger[tile(pose)]=now+15000;
+    if (mode==="loss") m.lossAt=now-30000;
+    if (mode==="recovery") m.recentDeaths=[now-60000];
+    if (mode==="retreat") c.voyages.caution();
+    if (mode==="request") {
+      rows[7]={...guideNpc(),distance:14};
+      const goals=c.interactions.goals;
+      c.interactions.goals=add=>goals((g,weight)=>add({...g,reason:"report"},weight));
+    }
+    if (mode==="stone") rows[7]={wcid:413,distance:18,flags:0x4000,itemType:0x10000000};
+    step(now+6000);
+    assert.equal(c.goal?.frontier?.entrance,undefined,mode);
+    if (mode==="request") assert.equal(c.goal?.reason,"report",mode);
+    if (mode==="stone") assert.equal(c.goal?.kind,"attune",mode);
+    if (mode==="peer") assert.equal(c.goal?.kind,"hunt",mode);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("returning to a sighting requires the matching live object and current access",()=>{
+  for (const mode of ["same","elsewhere","changed","missing","quest","levels","room","pressure"]) {
+    const {rows,h,c,combat,pose,now,step,key,memory:m,record,calls}=walkingToPaidGround();
+    Object.assign(pose,record,{x:record.x+19});
+    const spot={...record};
+    if (mode==="elsewhere") spot.x+=10;
+    if (mode==="room") spot.objCellId=(spot.objCellId&0xffff0000)+0x160;
+    if (mode!=="missing") rows[27]={flags:0x40000,itemType:65536,wcid:mode==="changed"?770:371};
+    h.TryGetObjectPosition=()=>spot;
+    if (mode==="quest" || mode==="levels") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,
+      properties:mode==="quest"?{strings:{QuestRestriction:"test"}}:{ints:{MinLevel:55}}});
+    if (mode==="pressure") combat.attacker=98;
+    step(now+5500);
+    assert.equal(!!c.goal?.repeatVisit,mode==="same",mode);
+    if (mode==="same") {
+      assert.equal(c.goal.key,key);
+      assert.equal(c.goal.guid,27);
+    }
+    assert.deepEqual(calls,[]);
+    assert.equal(m.portals[key].visit.paid,15);
+    c.detach();
+  }
+});
+
+test("stable light injuries allow only short clear scouting choices toward fresh ground",()=>{
+  for (const mode of ["clear","gaining","brief","hit","intruder","crowd","pressed","drained","kit","penalty",
+      "hurt","paid","hazard","recent","crossing","lead"]) {
+    const rows={},f=freeExplorer(mode==="penalty"?3:0,rows);
+    const {c,memory:m,pose,now,tick,step,combat,h,calls}=f;
+    c.stats.vitals[1].current=mode==="hurt"?77:85;
+    if (mode==="drained") c.stats.vitals[3].current=69;
+    if (mode==="kit") c.pack=()=>({kitUses:4,free:16});
+    if (mode==="recent") m.recentDeaths=[now-18000];
+    if (mode==="paid") m.metrics.lastXpMs=now-5000;
+    if (mode==="crossing") pose.x=180;
+    if (mode==="hazard") m.danger[tile(pose)]=now+2000;
+    if (mode==="lead") {
+      h.RecallToLifestone=()=>true;
+      const p={...pose,x:10}, key="portal:779:"+tile(p);
+      m.portalFacts={[key]:{wcid:779,at:now-9000}};
+      m.discovery.openings={[key]:{...p,min:1,at:now-8000}};
+    }
+    tick(now-(mode==="brief"?9000:45000));
+    if (mode==="gaining") c.stats.vitals[1].current++;
+    if (mode==="hit") c.stats.vitals[1].current--;
+    if (mode==="pressed") {
+      combat.attacker=11;
+      tick(now-5000);
+      combat.attacker=0;
+    }
+    if (["crowd","intruder"].includes(mode)) rows[91]={name:"91",wcid:911,flags:20,level:8,
+      distance:mode==="intruder"?16:42};
+    step(now);
+    const safe=["clear","gaining","lead","crossing","crowd"].includes(mode);
+    assert.equal(!!c.goal?.frontier?.recovering,safe,mode);
+    if (safe) {
+      assert.equal(c.goal.kind,"scout");
+      assert.ok(c.goal.distance<=54.01);
+      assert.equal(c.goal.frontier.entrance,undefined);
+      assert.equal(c.goal.frontier.block,(pose.objCellId>>>16)+256);
+      if (mode==="crowd") {
+        const dx=c.goal.x-pose.x, dy=c.goal.y-pose.y;
+        const t=Math.max(0,Math.min(1,42*dx/(dx*dx+dy*dy)));
+        assert.ok(Math.hypot(42-t*dx,t*dy)>=24,"entire segment keeps clearance");
+      }
+    }
+    assert.deepEqual(calls,[],mode);
+    c.detach();
+  }
+});
