@@ -14469,3 +14469,118 @@ test("wounded flight keeps moving past a brief gap to the same pursuer only",()=
     assert.equal(count("retreat-end"),1,mode);
   }
 });
+
+import { destination, expeditionBook, rememberVisit } from "../rynth/cybernetic/player_expeditions.js";
+
+test("expedition value survives a retreat without defeating recovery, stock, access or time checks",()=>{
+  for (const mode of ["later","cooling","depleted","blocked","danger","recent death","no access","changed landing","dry"]) {
+    const f=revisitableField(), {key,visit,c,memory:m,pose,record,prior,now,track}=f;
+    visit.risk=true;
+    visit.lowHp=73;
+    visit.baseline=200;
+    const before=c.voyages;
+    assert.equal(before.repeatable(key,record),false);
+    assert.equal(m.expeditions[key].history.n,1);
+    const start=m.expeditions[key].history.xp;
+    const at=now+(mode==="cooling"?2000:700000);
+    c.now=m.elapsed=at;
+    c.pack=()=>({kitUses:mode==="depleted"?0:12});
+    before.observe(pose,1,1,true);
+    if (mode==="blocked") m.places[key]={failures:1,streak:1};
+    if (mode==="danger") m.danger[prior.cell]=at+10000;
+    if (mode==="recent death") m.recentDeaths=[at-24];
+    if (mode==="no access") m.portalDenials={[key]:{at:at-200}};
+    if (mode==="changed landing") {prior.cell=0x92340104;delete prior.visit;}
+    if (mode==="dry") {
+      prior.at=at-13000;
+      prior.visit={...visit,at,paid:0,xp:0,risk:false,lowHp:100,inside:11000,duration:13000};
+    }
+    const refreshed=track.map(r=>({...r,at:r.at+at-now}));
+    const lead=before.direction(pose,refreshed,c.interactions.model.eligibleOpening);
+    assert.equal(lead?.key,mode==="later"?key:undefined,mode);
+    if (mode==="later") {
+      assert.ok(lead.value>0 && lead.walk>0 && lead.repeat);
+      assert.equal(before.profitable(key,record),true);
+    }
+    const db=m.expeditions[key];
+    assert.equal(db.history.xp,start);
+    assert.equal(db.history.n,mode==="dry"?2:1,mode);
+    if (mode==="dry") assert.equal(db.dry,1);
+  }
+});
+
+test("expedition clock charges the whole trip once, tracks changing returns and never merges entrances",()=>{
+  const {key,prior,visit,now}=revisitableField();
+  const db={};
+  visit.travel=100000;
+  visit.expenses=5000;
+  const a=rememberVisit(db,key,prior,now);
+  assert.ok(a);
+  assert.equal(rememberVisit(db,key,prior,now),a);
+  assert.equal(a.history.n,1);
+  const first=destination(a,now,70000);
+  assert.equal(first.estimate,hourly(visit.xp,visit.duration+5000));
+  assert.ok(first.upper>first.estimate && first.estimate>first.lower);
+  assert.equal(destination(a,now,200000).estimate,hourly(visit.xp,visit.duration+105000));
+  assert.equal(rememberVisit(db,key,{...prior,wcid:prior.wcid+1},now),undefined);
+  assert.equal(rememberVisit(db,key,{...prior,visit:{...visit,xp:visit.xp*2}},now),undefined);
+  const b={...prior,visit:{...visit,reason:"death",at:now,xp:0,paid:0,risk:true}};
+  rememberVisit(db,key,b,now);
+  const down=destination(a,now,70000,200000);
+  assert.ok(down.blocked);
+  assert.ok(down.estimate<first.estimate/2);
+  assert.ok(down.value<down.estimate);
+  assert.equal(a.history.n,2);
+  assert.equal(a.deaths,1);
+  assert.equal(a.history.xp,visit.xp);
+  assert.equal(destination(a,now+10*REVIEW_MS).blocked,false);
+  const copy=structuredClone(db);
+  rememberVisit(copy,key,{...b,cell:prior.cell+5,visit:{...visit,at:now+1}},now+1);
+  assert.equal(copy[key].history.n,1);
+  assert.equal(db[key].history.n,2);
+});
+
+test("expedition book is private, replay safe and bounded, including legacy observations",()=>{
+  const {key,prior,now,visit,c}=revisitableField();
+  const old=expeditionBook(c);
+  assert.ok(old.quote(key));
+  assert.equal(expeditionBook(c).quote(key).n,1);
+  const other={memory:{},now};
+  assert.equal(expeditionBook(other).quote(key),undefined);
+  const book=other.memory.expeditions;
+  for(let i=0;i<90;i++){
+    const wcid=123+i;
+    rememberVisit(book,"portal:"+wcid+":"+tile(prior.from),
+      {...prior,wcid,visit:{...visit,at:now+i}},now+i);
+  }
+  assert.equal(Object.keys(book).length,48);
+  assert.ok(!book["portal:123:"+tile(prior.from)]);
+});
+
+test("expedition returns can support a longer measured walk while an unseen or costly approach cannot",()=>{
+  for (const mode of ["known","unknown","slow","no speed","no margin","unpaid","abandoned"]) {
+    const f=searchField(0,3600), {memory:m,pose,key,record,c,now,events}=f;
+    const visit={reason:"returned",at:now-3600000,paid:20,xp:50000,level:m.level,
+      inside:460000,duration:575000,travel:115000,lowHp:96,risk:false,baseline:3000};
+    if (mode!=="unknown") m.portals[key]={wcid:371,cell:0x31890103,from:record,at:visit.at-visit.inside,visit};
+    if (mode==="unpaid") visit.paid=visit.xp=0;
+    if (mode==="abandoned") visit.reason="interrupted";
+    const view=c.voyages;
+    c.now=now-300000;
+    view.arrived(null,pose.objCellId);view.observe(pose,1,1,true);
+    c.now=now-100000;
+    view.paid({wcid:22,pose,gain:mode==="no margin"?68000:1600});
+    c.now=now;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const track=mode==="no speed"?[]:Array.from({length:10},(_,i)=>({
+      xy:[x+i*(mode==="slow"?9:15),y],at:now-27000+i*3000}));
+    const lead=view.direction(pose,track,c.interactions.model.eligibleOpening);
+    assert.equal(lead?.key,mode==="known"?key:undefined,mode);
+    if (lead) {
+      assert.ok(lead.d>2304 && lead.walk<REVIEW_MS);
+      assert.ok(events.find(e=>e.type==="entrance-search").budget>600000);
+      c.now+=90001;
+      assert.equal(view.direction(pose,track,c.interactions.model.eligibleOpening),undefined);
+    }
+  }
+});
