@@ -26,15 +26,43 @@ export function transferBook(c,outdoorLanding,slowProgress) {
     field={key:t.exit.key,out,level:m.level,inside:result.inside,seen:c.now,
       xp:0,paid:0,best:0,retreats:0};
   }
+  // A short walk through a building by the landing still costs time.
+  // Require a continuous local round trip before the first outdoor
+  // receipt. Discard the trial on another transfer or an uncertain step.
+  function localStop(f,p,outside,age) {
+    if (!f.stop && (age>=120000 || f.paid || f.retreats || f.buildingMs!=null)) return outside;
+    const cell=p?.objCellId;
+    const local=Number.isSafeInteger(cell) && cell>0 && cell<=0xffffffff &&
+      cell>>>16===f.out.cell>>>16 && p.cellResolved===true &&
+      Number.isFinite(p.x) && p.x>=0 && p.x<192 && Number.isFinite(p.y) && p.y>=0 && p.y<192 &&
+      Number.isFinite(p.z);
+    if (!outside || f.stop) {
+      if (!local || !f.step || c.now-f.seen>2000 || f.retreats || !(distance(f.step,p)<=12)) return false;
+      f.stop ??= {from:f.step,at:c.now};
+      const elapsed=c.now-f.stop.at, range=distance(f.stop.from,p);
+      if (elapsed>60000 || !(range<=24)) return false;
+      if (outside) {
+        if (!(range<=12 && elapsed>0)) return false;
+        f.buildingMs=elapsed;
+        delete f.stop;
+      } else if (!isEnvCellId(cell)) return false;
+    }
+    // Snapshot the coordinates, since a client may reuse its pose object.
+    f.step=local && f.buildingMs==null ?
+      {objCellId:cell,x:p.x,y:p.y,z:p.z} : undefined;
+    return true;
+  }
   function follow(pose,hp) {
     const f=field;
     if (!f) return;
     const out=f.out, age=c.now-out.at;
     if (!(age>=0 && c.now>=f.seen && c.now-f.seen<=10000 && m.level===f.level &&
         m.portals[f.key]===out && out.life===m.metrics.deaths && hp>=.6 &&
-        pose?.cellResolved!==false && outdoorLanding(pose?.objCellId))) return interrupt();
+        pose?.cellResolved!==false)) return interrupt();
+    const outside=!!outdoorLanding(pose?.objCellId);
+    if (!localStop(f,pose,outside,age)) return interrupt();
     f.seen=c.now;
-    f.here=pose.objCellId;
+    f.here=outside ? pose.objCellId : undefined;
     if (age<REVIEW_MS) return;
     interrupt();
     if (!(f.mixed && f.paid>=6 && f.last>=c.now-REVIEW_MS/2 && f.retreats<2)) return;
@@ -43,7 +71,8 @@ export function transferBook(c,outdoorLanding,slowProgress) {
       ms:age+f.inside,paid:f.paid,xp:f.xp,best:f.best,last:f.last,retreats:f.retreats};
     const keys=Object.keys(rows);
     if (keys.length>16) delete rows[keys.reduce((a,b)=>rows[a].at<=rows[b].at?a:b)];
-    c.emit("transfer-field",{ms:row.ms,paid:row.paid,linked:row.xp,retreats:row.retreats});
+    c.emit("transfer-field",{ms:row.ms,paid:row.paid,linked:row.xp,retreats:row.retreats,
+      ...(f.buildingMs && {buildingMs:f.buildingMs})});
   }
   function receipt(e) {
     detour=undefined;

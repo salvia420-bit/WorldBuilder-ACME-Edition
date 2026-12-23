@@ -628,6 +628,20 @@ export function portalVisits(c) {
     return c.now<lead.start || c.now-lead.start>=lead.budget ||
       c.now-lead.at-lead.defending>=90000;
   }
+  // Measure only decisions about the live object we set out to find.
+  // A room's outdoor viewpoint can be much nearer than its portal.
+  // The counters are private to this walk and never change a bid.
+  function checkOpening(p,key,reason="clear") {
+    if (!lead || lead.key!==key || lead.checkedAt===c.now || staleLead() ||
+        p?.at!==c.now || p.kind!=="portal" || !p.guid || !p.objCellId ||
+        !(p.distance>=0 && p.distance<=(isEnvCellId(p.objCellId)?96:48)) ||
+        !["clear","identity","readiness","busy","supplies","eligibility","evidence","company","crossing"].includes(reason))
+      return;
+    lead.checkedAt=c.now;
+    const checks=lead.checks ??= {nearest:Math.round(p.distance)};
+    checks.nearest=Math.min(checks.nearest,Math.round(p.distance));
+    checks[reason]=(checks[reason] || 0)+1;
+  }
   function endSearch(reason,foe) {
     if (!lead) return;
     if (reason==="danger" || reason==="unconfirmed") spendInspection();
@@ -638,6 +652,7 @@ export function portalVisits(c) {
       withdrawal={key:lead.key,type:m.portals[lead.key].wcid,cell:lead.cell,visit:lead.visit,start:c.now,last:c.now,
         foe:foe?.guid,actor:foe?.wcid,price:m.expeditions[lead.key].stopped};
     c.emit("entrance-search-end",{reason,duration:c.now-lead.start,closest:Math.round(lead.closest),
+      ...(lead.checks && {checks:lead.checks}),
       ...(lead.combatMs>0 && {combatMs:lead.combatMs}),
       ...(cost && {approach:cost})});
     lead=undefined;
@@ -918,7 +933,7 @@ export function portalVisits(c) {
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
-    transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,
+    transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,checkOpening,
     inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
     rejoined:()=>!!trip?.loops,
     comparingExits:pose=>!!trip && sameInterior(trip.cell,pose) && transfers.comparing(trip,true),

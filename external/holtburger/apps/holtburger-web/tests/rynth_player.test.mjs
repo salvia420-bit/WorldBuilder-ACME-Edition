@@ -22270,3 +22270,273 @@ test("the runner can dodge again on the clear original leg after a detour",()=>{
     c.detach();
   }
 });
+
+test("repeated earnings on separate blocks can steer an overmatched explorer before a full level sample",()=>{
+  for (const mode of ["go","rebound","replan","drier","single","short","unpaid","danger","obstructed","level","malformed",
+      "no pressure","locked","returning","lead","wide","home","death","stale","nearby","changed","weak",
+      "direction","out of reach","negative","withdrawal","same","unsettled","active detour","unsupported"]) {
+    const {m,pose,north,south,now}=openMargins();
+    m.encounters.paid=12;
+    m.vitae=3;
+    const db=m.strategy={blocks:{},lastPaid:now-600000};
+    const intent={mode:"explore",overmatched:true,reference:24000,expansion:.25};
+    for (let i=0;i<3;i++) {
+      const last=db.lastPaid-30000*i;
+      const offset=mode==="same"?8:mode==="direction" && i===2?-10:
+        mode==="nearby" && i===2?3:i+8;
+      const p={...pose,objCellId:pose.objCellId+65536*offset};
+      const row=db.blocks[p.objCellId>>>16]={level:m.level,paid:2,ms:120000,xp:1600,p,
+        at:last+1000,last,retreats:0,deaths:0,dry:i?1:0};
+      if (mode!=="unsupported" || i!==2) occupyLandblock(m,p,last);
+      if (i!==2) continue;
+      if (mode==="drier") row.dry=2;
+      if (mode==="single") row.paid=1;
+      if (mode==="short") row.ms=59000;
+      if (mode==="unpaid") row.xp=0;
+      if (mode==="danger") m.danger[tile(p)]=now+2000;
+      if (mode==="obstructed") row.overAt=now-40000;
+      if (mode==="level") row.level--;
+      if (mode==="malformed") row.xp=1600.5;
+      if (mode==="home") m.sanctuary={...p,at:last+1};
+      if (mode==="death") m.recentDeaths=[last+1];
+      if (mode==="stale") row.last=now-7*3600000;
+      if (mode==="weak") row.xp=800;
+      if (mode==="withdrawal") row.retreats=1;
+    }
+    if (mode==="no pressure") delete intent.overmatched;
+    if (mode==="returning") intent.returning=true;
+    if (mode==="negative") intent.reference=-1;
+    if (mode==="wide") intent.widenMs=120000;
+    if (mode==="out of reach") north.hazard=true;
+    if (mode==="unsettled") m.lossAt=now-500;
+    const pocket=mode==="active detour"?{x:0,y:0,at:now,cost:0}:undefined;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    if (pocket) {pocket.x=x;pocket.y=y+96;}
+    const lead=mode==="lead"?{key:"test",x,y:y-240}:undefined;
+    if (mode==="locked") south.objective=true;
+    const occupied=structuredClone(m.discovery.blocks), before=structuredClone(db);
+    const choose=()=>frontierChoice(south,[south,north],m,pose,now,()=>true,lead,p=>p.level,[],{intent,pocket});
+    const q=choose();
+    if (["go","rebound","replan","changed"].includes(mode)) {
+      assert.equal(q,north,mode);
+      assert.equal(q.frontier.block,(pose.objCellId>>>16)+1);
+      assert.equal(q.frontier.rateBlocks,3);
+      assert.ok(q.frontier.pressureShift>0 && q.frontier.pressureShift<=88);
+      assert.equal(q.frontier.earningShift,undefined);
+      if (mode!=="go") {
+        if (mode==="changed") delete intent.overmatched;
+        if (mode==="rebound") m.sanctuary={...pose,at:now+1};
+        if (mode==="replan") {
+          db.plan={start:now+1};
+          before.plan=structuredClone(db.plan);
+          intent.reference=100000;
+        }
+        const next=frontierChoice(south,[south,north],m,pose,now+1,()=>true,null,p=>p.level,[],{intent});
+        assert.equal(next,south,mode);
+        assert.equal(m.discovery.frontier.rateBlocks,undefined);
+      }
+    } else {
+      assert.equal(q,south,mode);
+      assert.equal(q.frontier?.rateBlocks,undefined,mode);
+    }
+    assert.deepEqual(m.discovery.blocks,occupied,mode);
+    assert.deepEqual(db,before,mode);
+  }
+});
+
+test("a short visit on foot at a confirmed landing costs time and cannot supply field earnings",async t=>{
+  for (const mode of ["local","different block","other doorway","teleport","gap","unresolved","too far",
+      "double","long","late","earlier payment","low health","invalid","jump","retreat","scattered"]) {
+    const f=await transferScene(t), {memory:m,c,pose,events,calls}=f;
+    const k=c.goal.key,dest=leaveTransfer(f),out=m.portals[k],at=out.at;
+    const arrive=(dt,p,hp=1)=>{
+      c.now=at+dt;
+      Object.assign(pose,p);
+      c.voyages.observe(pose,hp,1,true);
+    };
+    const pay=(gain=2200)=>c.voyages.paid({pose:{...pose},wcid:27,gain,level:m.level});
+    const street={...dest,x:80,y:75,z:20,cellResolved:true};
+    const room={...street,objCellId:(street.objCellId>>>16)*65536+300,x:81};
+    const start=mode==="late"?131000:12000;
+    for(let dt=7000;dt<start;dt+=1000) arrive(dt,street);
+    if (mode==="earlier payment") pay();
+    const end=start+(mode==="long"?66000:18000);
+    for (let dt=start;dt<end;dt+=1000) {
+      const p={...room,x:81+Math.min((dt-start)/1000,8)};
+      if (mode==="different block") p.objCellId+=65536;
+      if (dt===start+3000) {
+        if (mode==="unresolved") p.cellResolved=false;
+        if (mode==="jump") p.x+=15;
+        if (mode==="invalid") p.x=NaN;
+        if (mode==="teleport") c.arrived(p.objCellId);
+        if (mode==="retreat") c.voyages.caution();
+      }
+      if (mode==="gap" && dt>start+6000 && dt<start+12000) continue;
+      if (mode==="too far") p.x+=2*(dt-start)/1000;
+      arrive(dt,p,mode==="low health" && dt===start+3000?.5:1);
+      pay(1000000);
+    }
+    arrive(end,{...street,x:mode==="other doorway"?95:81});
+    if (mode==="double") {
+      arrive(end+500,room);
+      arrive(end+1000,street);
+    }
+    for (let dt=end+5000;dt<=REVIEW_MS+4500;dt+=5000) {
+      const block=mode==="scattered"?0:Math.floor(dt/380000);
+      arrive(dt,{...street,objCellId:street.objCellId+65536*block});
+      if (dt%100000===end%100000 && dt<REVIEW_MS) pay();
+    }
+    const record=m.transferFields?.[k], logs=events.filter(e=>e.type==="transfer-field");
+    assert.equal(!!record,mode==="local",mode);
+    assert.equal(logs.length,+(mode==="local"),mode);
+    if (record) {
+      assert.equal(record.paid,12);
+      assert.equal(record.best,2200);
+      assert.equal(record.xp,record.paid*2200);
+      assert.equal(logs[0].buildingMs,end-start);
+      assert.equal(record.ms,REVIEW_MS+m.portals[f.key].visit.inside);
+    }
+    assert.equal(calls.length,0);
+  }
+});
+
+test("a stalled search distinguishes live portal checks from the distance to a remembered viewpoint",()=>{
+  const f=searchField(),{step,pose,c,now,key,events,calls,memory:m}=f;
+  step(now);
+  assert.equal(c.goal?.frontier?.entrance,key);
+  c.finish("success");
+  const v=c.voyages;
+  const sight=(ms,range,why,k=key,age=0)=>{
+    c.now=now+ms;
+    v.checkOpening({...f.record,at:c.now-age,kind:"portal",wcid:371,guid:81,distance:range},k,why);
+  };
+  sight(500,3,"busy",key+"1");
+  sight(1000,7,"company",key,500);
+  sight(1200,52,"company");
+  sight(2000,41,"company");
+  sight(2000,41,"company");
+  sight(3000,36.6,"eligibility");
+  sight(3200,41,"company");
+  sight(3500,40);
+  sight(4000,38,"arbitrary text");
+  sight(92000,3,"supplies");
+  assert.equal(v.direction(pose,[],c.interactions.model.eligibleOpening),undefined);
+  const ends=events.filter(e=>e.type==="entrance-search-end");
+  assert.equal(ends.length,1);
+  assert.equal(ends[0].reason,"stalled");
+  assert.ok(ends[0].closest>400);
+  assert.deepEqual(ends[0].checks,{nearest:37,company:2,eligibility:1,clear:1});
+  assert.deepEqual(m.portals,{});
+  assert.deepEqual(calls,[]);
+  c.detach();
+});
+
+test("a live entrance check reports nearby company without permitting an approach",()=>{
+  const f=searchField(),{step,c,now,key,h,rows,visible,record,pose,calls,events}=f;
+  step(now);
+  assert.equal(c.goal.frontier.entrance,key);
+  c.finish("success");
+  Object.assign(pose,record,{x:record.x+20});
+  visible(20);
+  rows[14]={flags:20,wcid:120,distance:28,level:8};
+  const pos=h.TryGetObjectPosition;
+  h.TryGetObjectPosition=id=>id===81?record:id===14?{...record,y:record.y+12}:pos(id);
+  step(now+3000);
+  assert.notEqual(c.goal?.kind,"portal");
+  c.voyages.caution(false);
+  const end=events.find(e=>e.type==="entrance-search-end");
+  assert.deepEqual(end?.checks,{nearest:20,company:1});
+  assert.deepEqual(calls,[]);
+  c.detach();
+});
+
+test("a stronger sighting delays optional unmeasured fights on the same stretch of ground",()=>{
+  for (const mode of ["recent","present","ordinary","outside","expired","different field","transfer","estimate",
+      "variable","new level","defence","bystander","measured","beginner","ground","interior","locked","switch"]) {
+    const rows={},f=scene(rows);
+    const {h,c,tick,combat,memory:m,ids}=f;
+    if (mode==="beginner") m.level=c.stats.level=1;
+    h.snap.pose.x=60;
+    tick(1000);
+    const top=mode==="beginner"?2:mode==="ordinary"?30:40;
+    rows[2]={name:"2",flags:20,wcid:402,distance:mode==="outside"?108:70,
+      level:["estimate","variable"].includes(mode)?0:top,player:mode==="bystander"};
+    if (mode==="estimate" || mode==="variable") m.types[402]={level:top,at:800,variable:mode==="variable"};
+    if (mode==="interior") {
+      const pos=h.TryGetObjectPosition;
+      h.TryGetObjectPosition=id=>id===2?{...pos(id),objCellId:0x32120123}:pos(id);
+    }
+    tick(1600);
+    if (mode!=="present") delete rows[2];
+    if (mode==="different field") h.snap.pose.x=160;
+    if (mode==="transfer") c.arrived(h.snap.pose.objCellId);
+    if (mode==="new level") m.level=c.stats.level=34;
+    const at=mode==="expired"?63000:8000;
+    tick(at);
+    h.snap.pose.x+=16;
+    rows[1]={name:"1",flags:20,wcid:401,distance:4};
+    tick(at+600);
+    assert.ok(ids.includes(1),mode);
+    tick(at+3400);
+    if (mode==="measured") rows[1].level=23;
+    if (mode==="defence") combat.attacker=1;
+    if (mode==="locked") combat.locked=1;
+    if (mode==="switch") combat.locked=12;
+    tick(at+3900);
+    const withheld=["recent","present","estimate","ground","switch"].includes(mode);
+    assert.equal(combat.allowTarget(1,4),!withheld,mode);
+    if (mode==="ground") assert.equal(c.fieldContext().unreadableNearDanger,1);
+    assert.equal(f.retreated(),false,mode);
+    c.detach();
+  }
+});
+
+test("a blind test needs an actual request on this continuous sighting even for identical spawns",()=>{
+  for (const mode of ["same","refused","sibling","returned","changed","transfer","defence","identified","known"]) {
+    const rows={},f=scene(rows),{c,h,ids,combat,tick}=f;
+    h.snap.pose.x=80;
+    tick(1000);
+    h.snap.pose.x=96;
+    const target={name:"1",flags:20,wcid:401,distance:4};
+    rows[1]=target;
+    if (["refused","defence","identified"].includes(mode)) h.RequestId=id=>{ids.push(id);return false;};
+    tick(1600);
+    assert.ok(ids.includes(1));
+    if (mode==="transfer") c.arrived(h.snap.pose.objCellId);
+    if (mode==="sibling") {rows[3]={...target,name:"3"};delete rows[1];}
+    if (mode==="changed") rows[1].wcid=420;
+    if (mode==="returned") delete rows[1];
+    if (mode==="known") f.memory.types[401]={level:22,at:1600,variable:false};
+    tick(4400);
+    if (mode==="defence") combat.attacker=1;
+    if (mode==="identified") rows[1].level=22;
+    if (mode==="returned") rows[1]=target;
+    tick(4900);
+    assert.equal(combat.allowTarget(mode==="sibling"?3:1,4),
+      ["same","defence","identified","known"].includes(mode),mode);
+    assert.equal(f.retreated(),false,mode);
+    c.detach();
+  }
+});
+
+test("a free scout also leaves room for an unreadable foe after seeing a stronger neighbour",()=>{
+  for (const mode of ["recent","ordinary","stable","measured","expired"]) {
+    const rows={2:{flags:20,wcid:210,distance:61,level:mode==="ordinary"?25:42}};
+    const f=scene(rows),{h,c,memory:m,step,tick,events}=f;
+    const pose=h.snap.pose;
+    pose.x=pose.y=96;
+    tick(1000);
+    delete rows[2];
+    const now=mode==="expired"?64000:2500;
+    step(now);
+    const g=c.goal;
+    assert.equal(g.kind,"scout");
+    rows[1]={flags:20,wcid:215,distance:21};
+    if (mode==="measured") rows[1].level=15;
+    if (mode==="stable") m.types[215]={level:15,variable:false};
+    h.TryGetObjectPosition=()=>({...pose,x:pose.x+21*Math.cos(g.bearing),y:pose.y+21*Math.sin(g.bearing)});
+    step(now+700);
+    assert.equal(events.some(e=>e.type==="outcome" && e.reason==="hazard"),mode==="recent",mode);
+    c.detach();
+  }
+});

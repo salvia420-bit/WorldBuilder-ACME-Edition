@@ -150,6 +150,7 @@ export function drivePlayer(c) {
     if (needsQuest(r.outcome)) c.portalBook.deny(key,r.outcome,r.at);
   }
   const seen = new Map(), requested = new Map(), known = new Map();
+  let previousSurvey, strongSight;
   // At most one request per 600ms, forgotten after 15s or on travel.
   // The journal gets only interval counts, never the pending IDs.
   const distant=new Map();
@@ -355,6 +356,7 @@ export function drivePlayer(c) {
     study.finish("deaths");
     study.reset();
     distant.clear();
+    previousSurvey=strongSight=undefined;
     endPreparation("death");
     model.reset();
     if (c.goal) model.outcome(c.goal,"death");
@@ -414,6 +416,7 @@ export function drivePlayer(c) {
     practice.travel.arrived(crossed?c.goal.key:undefined);
     study.reset();
     distant.clear();
+    previousSurvey=strongSight=undefined;
     endPreparation("arrival");
     streak=undefined;
     if (crossed) {
@@ -462,7 +465,9 @@ export function drivePlayer(c) {
   // the same creature. Keep an escape route open during recovery.
   const exposedWhileWeak=p=>!isEnvCellId(p.objCellId) &&
     (model.beyondRecovery(levelOf(p)) || !levelOf(p) && depleted());
+  const uncertain=p=>!!strongSight && !levelOf(p) && !isEnvCellId(p.objCellId);
   const hazardous=p=>p.kind==="creature" && (p.avoid || !!p.costly || levelOf(p)>1.2*m.level ||
+    uncertain(p) && freePull() ||
     !isEnvCellId(h.snap.pose.objCellId) && exposedWhileWeak(p));
   c.visiblePortals=()=>live.filter(p=>p.kind==="portal" && p.wcid && p.distance<=8 && !blocked(objectKey(p)))
     .map(p=>({guid:p.guid,wcid:p.wcid,type:p.type,portal:objectKey(p)}));
@@ -474,7 +479,12 @@ export function drivePlayer(c) {
     assess=c.now+600;
     if (h.RequestId(guid)===false) return false;
     const p=seen.get(guid);
-    if (p && key===idKey(p)) study.checking(p,!!combat.locked || combat.underAttack(),repeat);
+    if (p && key===idKey(p)) {
+      // The throttle is shared by type. Only this live individual was
+      // actually submitted for assessment, even if no level comes back.
+      if (p.at===c.now && !p.level) p.askedAt=c.now;
+      study.checking(p,!!combat.locked || combat.underAttack(),repeat);
+    }
     return true;
   }
   function assessDistant(pose) {
@@ -669,11 +679,15 @@ export function drivePlayer(c) {
           (stalledFoe?.guid===guid && stalledFoe.wcid===wcid && stalledFoe.until>c.now) ||
           (streak?.count>=3 && wcid===streak.wcid));
         // Keep the name in the transient kill cache only.
-        seen.set(guid,{...row,label:h.TryGetObjectName?.(guid)?.toLowerCase()});
+        const prior=seen.get(guid);
+        const askedAt=!row.level && prior && prior.at===previousSurvey && prior.wcid===wcid &&
+          c.now>=previousSurvey && c.now-previousSurvey<=8000 ? prior.askedAt : undefined;
+        seen.set(guid,{...row,askedAt,label:h.TryGetObjectName?.(guid)?.toLowerCase()});
         study.see(row,seen.get(guid).label);
       }
       live.push(row);
     }
+    previousSurvey=c.now;
     readCompass(pose,nearby);
     live.sort((a,b)=>a.distance-b.distance);
     for (const [guid,check] of distant) {
@@ -714,6 +728,21 @@ export function drivePlayer(c) {
         seen.get(row.guid).estimate=row.estimate;
       }
       else unknown.push(row);
+    }
+    // The crowd can drop out of view between surveying a field and
+    // reaching an unidentified individual. Remember one recent personal
+    // observation, without assigning a level to any other creature.
+    const ceiling=Math.max(m.level+1,1.2*m.level);
+    if (strongSight && (isEnvCellId(pose.objCellId) || c.now<strongSight.at ||
+        c.now-strongSight.at>=60000 || !(strongSight.level>ceiling && distance(pose,strongSight)<=96)))
+      strongSight=undefined;
+    if (m.level>0 && pose.cellResolved!==false) {
+      let highest=ceiling;
+      for (const p of outdoorFoes) {
+        const level=levelOf(p);
+        if (Number.isSafeInteger(level) && level>highest) highest=level;
+      }
+      if (highest>ceiling) strongSight={...coord(pose),at:c.now,level:highest};
     }
     companyRisk=peerGroup(outdoorFoes,m.level);
     observeRestPressure(pose);
@@ -898,7 +927,9 @@ export function drivePlayer(c) {
   c.fieldContext=()=>{
     if (isEnvCellId(h.snap.pose?.objCellId)) return;
     const threats=live.filter(p=>p.kind==="creature" && p.distance<=48);
+    const unreadableNearDanger=strongSight && threats.filter(uncertain).length;
     return {creatures:threats.length,peers:threats.filter(p=>p.level>=m.level*.8 && p.level<=m.level*1.2).length,
+      ...(unreadableNearDanger && {unreadableNearDanger}),
       ...(m.vitae>0 && {vitae:m.vitae}),
       ...(companyRisk.length && {peerGroup:companyRisk.length}),
       ...(threats.some(p=>p.costly) && {costly:true}),
@@ -1085,6 +1116,11 @@ export function drivePlayer(c) {
     } else if (!model.canTryPortal(p,key,continuing)) return "eligibility";
     if (live.some(t=>t.kind==="creature" && (t.distance<30 || distance(t,p)<24))) return "company";
     if (exposed(h.snap.pose,p,live)) return "crossing";
+  }
+  function openForTrial(p,key) {
+    const reason=entranceDelay(p,key);
+    visits.checkOpening(p,key,reason);
+    return !reason;
   }
   function returnRoutes(pose) {
     const died=m.recentDeaths?.at(-1);
@@ -1346,7 +1382,8 @@ export function drivePlayer(c) {
     // A follower can be just outside the current crowd count when we
     // stop. Use the same separation as a measured trial for an optional
     // first attack without a level. Preserve a lock and close defence.
-    if (!combat.locked && !levelOf(row) && !(defended && row.distance<5) && company(row))
+    if (combat.locked!==row.guid && !levelOf(row) && !(defended && row.distance<5) &&
+        (uncertain(row) || !combat.locked && company(row)))
       return false;
     if (passBy(row) || checkRoutine && skipReason(row,defended)) return false;
     const asked=requested.get(idKey(row));
@@ -1361,7 +1398,8 @@ export function drivePlayer(c) {
       defended,challenge:sameChallenge(c.goal,row) && (combat.locked===row.guid ||
         hp()>=.96 && stam()>=.8 && clearTrial(row)) ? c.goal.challenge.level : undefined,
       retreat:safe && distance(h.snap.pose,safe)>5 && distance(h.snap.pose,safe)<65,
-      waiting:!probing && (blocked("probe") || asked==null || c.now-asked<3000),
+      waiting:!probing && (blocked("probe") || asked==null || c.now-asked<3000 ||
+        seen.get(row.guid)?.askedAt!==asked),
       crowd,continuing});
     if (permit && continuing && !fight.focus) {
       fight.focus=true;
@@ -2846,7 +2884,7 @@ export function drivePlayer(c) {
         }
         if (p.kind==="portal" && c.lastPenalty && !visits.surveyReady(key)) continue;
         if (!indoor && p.kind==="portal" && isEnvCellId(p.objCellId)) {
-          if (c.lastPenalty>5 || entranceDelay(p,key)) continue;
+          if (c.lastPenalty>5 || !openForTrial(p,key)) continue;
           const again=!!m.portals[key];
           const transfer=again && visits.transfer(key,p);
           add({...p,key,enter:true,viewpoint:coord(pose),entryPenalty:c.lastPenalty,
@@ -2854,7 +2892,7 @@ export function drivePlayer(c) {
           continue;
         }
         if (p.kind==="portal" && travelReady() && m.portals[key] && visits.repeatable(key,p)) {
-          if (!entranceDelay(p,key)) {
+          if (openForTrial(p,key)) {
             const transfer=visits.transfer(key,p);
             add({...p,key,repeatVisit:true,...(transfer && {transfer}),
               ...(transfer && visits.fieldTrial(key) && {fieldSurvey:true,entryPenalty:c.lastPenalty})},96);
@@ -2868,7 +2906,7 @@ export function drivePlayer(c) {
           // only the quest delay, leaving any later safety cooldown intact.
           if (recheck && denial && m.cooldown[key]===denial.at+questBackoff)
             delete m.cooldown[key];
-          if (!recheck && !entranceDelay(p,key)) add({...p,key,untried:true,
+          if (!recheck && openForTrial(p,key)) add({...p,key,untried:true,
             ...(model.newApproach(p,key) && {newApproach:true}),
             ...(visits.fieldTrial(key) && {fieldSurvey:true,entryPenalty:c.lastPenalty})},88);
           // Once outdoor surveys are available, a dry spell must not
