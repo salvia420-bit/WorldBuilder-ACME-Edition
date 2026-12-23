@@ -17,8 +17,8 @@ export function transferBook(c,outdoorLanding,slowProgress) {
   // The landing itself can be a quiet patch of ground. Follow one
   // continuous outdoor interval from a witnessed connection. Keep
   // its receipts separate from the room, spell and ground ledgers.
-  let field;
-  function interrupt() {field=undefined;}
+  let field, pendingExit;
+  function interrupt() {field=pendingExit=undefined;}
   function startField(t,out,result) {
     if (!m.level || m.level!==result.level || result.paid || !Number.isSafeInteger(result.inside) ||
         !(result.inside>0 && result.inside<REVIEW_MS && c.now>=out.at && c.now-out.at<=120000) ||
@@ -40,19 +40,61 @@ export function transferBook(c,outdoorLanding,slowProgress) {
       if (!local || !f.step || c.now-f.seen>2000 || f.retreats || !(distance(f.step,p)<=12)) return false;
       f.stop ??= {from:f.step,at:c.now};
       const elapsed=c.now-f.stop.at, range=distance(f.stop.from,p);
-      if (elapsed>60000 || !(range<=24)) return false;
+      if (elapsed>(f.stop.shopping && !f.stop.paid ? 120000 : 60000) || !(range<=24)) return false;
       if (outside) {
         if (!(range<=12 && elapsed>0)) return false;
         f.buildingMs=elapsed;
         delete f.stop;
-      } else if (!isEnvCellId(cell)) return false;
+      } else {
+        if (!isEnvCellId(cell)) return false;
+        f.stop.cell=cell;
+      }
     }
     // Snapshot the coordinates, since a client may reuse its pose object.
     f.step=local && f.buildingMs==null ?
       {objCellId:cell,x:p.x,y:p.y,z:p.z} : undefined;
     return true;
   }
+  // A confirmed shop can occupy a short side trip. It earns no XP
+  // and the same continuity, range and return checks still apply.
+  function shopped(p,pose) {
+    const f=field, stop=f?.stop;
+    if (stop && !stop.paid && p?.kind==="shop" && p.guid && p.opened && !p.refused && !p.interrupted &&
+        p.sent>=stop.at && p.sent<=c.now && c.now-stop.at<=60000 && pose?.cellResolved===true &&
+        pose.objCellId===stop.cell && c.now>=f.seen && c.now-f.seen<=2000) stop.shopping=true;
+  }
+  // An unexplained arrival cannot create an entrance. A later witnessed
+  // crossing can still test one exit from a previously surveyed room.
+  // Recheck the actual crossing record and landing on the next survey.
+  function directExit(g,cell,local) {
+    if (!local || local.risk || local.unsure || local.paid || !m.level || local.level!==m.level ||
+        local.life!==m.metrics.deaths || !g?.wcid || !isEnvCellId(g.objCellId) ||
+        local.cell>>>16!==g.objCellId>>>16 || g.key!==id(g.wcid,g.objCellId) ||
+        !outdoorLanding(cell) || !(local.entered>=0 && local.entered<=g.start && g.start<=c.now &&
+        local.seen>local.entered && c.now-local.entered<REVIEW_MS && c.now>=local.seen &&
+        c.now-local.seen<=2000) || m.danger[tile(outdoorLanding(cell))]>c.now ||
+        !available(g.key,g.wcid,g.objCellId)) return;
+    const observed=Object.entries(m.transfers || {}).some(([key,t])=>{
+      const entry=m.portals[key];
+      return entry && t && entry.at===t.entered && entry.cell===t.cell && entry.visit?.at===t.at &&
+        entry.visit?.reason==="returned" && !entry.visit.risk && entry.visit.lowHp>=90 &&
+        fresh(t.at,c.now) && t.cell>>>16===g.objCellId>>>16 &&
+        Array.isArray(t.exits) && t.exits.some(p=>p?.[0]===g.wcid && p[1]===g.objCellId);
+    });
+    if (observed) pendingExit={key:g.key,from:g.objCellId,wcid:g.wcid,cell,at:c.now,
+      inside:c.now-local.entered,level:m.level,life:local.life};
+  }
   function follow(pose,hp) {
+    if (pendingExit) {
+      const p=pendingExit, out=m.portals[p.key];
+      pendingExit=undefined;
+      if (out?.at===p.at && out.cell===p.cell && out.wcid===p.wcid && out.from?.objCellId===p.from &&
+          p.life===m.metrics.deaths && p.level===m.level && hp>=.9 && pose?.cellResolved===true &&
+          pose?.objCellId===p.cell && c.now>=p.at && c.now-p.at<=5000) {
+        startField({exit:p},out,p);
+        if (field) field.exitOnly=true;
+      }
+    }
     const f=field;
     if (!f) return;
     const out=f.out, age=c.now-out.at;
@@ -62,21 +104,38 @@ export function transferBook(c,outdoorLanding,slowProgress) {
     const outside=!!outdoorLanding(pose?.objCellId);
     if (!localStop(f,pose,outside,age)) return interrupt();
     f.seen=c.now;
+    f.hp=hp;
     f.here=outside ? pose.objCellId : undefined;
     if (age<REVIEW_MS) return;
     interrupt();
-    if (!(f.mixed && f.paid>=6 && f.last>=c.now-REVIEW_MS/2 && f.retreats<2)) return;
+    saveField(f,false);
+  }
+  function saveField(f,departed) {
+    const out=f.out,age=c.now-out.at;
+    if (!(f.mixed && f.paid>=6 && f.last>=c.now-REVIEW_MS/2)) return;
+    // A second withdrawal is useful evidence only when play recovered
+    // after both. Require a full interval and six further paid fights.
+    const resumed=f.retreats===2 ? f.paid-f.before : 0;
+    if (f.retreats===2 && (departed || f.paid<18 || resumed<6 || !(f.hp>=.9))) return;
     const rows=m.transferFields ??= {};
-    const row=rows[f.key]={at:c.now,arrival:out.at,cell:out.cell,level:f.level,
-      ms:age+f.inside,paid:f.paid,xp:f.xp,best:f.best,last:f.last,retreats:f.retreats};
+    const row=rows[f.key]={at:c.now,arrival:out.at,cell:out.cell,level:f.level,...(f.exitOnly && {exitOnly:true}),
+      ms:age+f.inside,paid:f.paid,xp:f.xp,best:f.best,last:f.last,retreats:f.retreats,
+      ...(f.retreats===2 && {resumed}),...(departed && {departed:true})};
     const keys=Object.keys(rows);
     if (keys.length>16) delete rows[keys.reduce((a,b)=>rows[a].at<=rows[b].at?a:b)];
     c.emit("transfer-field",{ms:row.ms,paid:row.paid,linked:row.xp,retreats:row.retreats,
+      ...(departed && {departed:true}),
+      ...(f.exitOnly && {exitOnly:true}),
       ...(f.buildingMs && {buildingMs:f.buildingMs})});
   }
   function receipt(e) {
+    pendingExit=undefined;
     detour=undefined;
     const f=field;
+    if (f?.stop) {
+      f.stop.paid=true;
+      return;
+    }
     if (!f || !(e?.wcid && Number.isSafeInteger(e.gain) && e.gain>0 &&
         Number.isSafeInteger(f.xp+e.gain) && c.now-f.out.at<REVIEW_MS && c.now>=f.seen &&
         c.now-f.seen<=2000 && f.here && e.pose?.objCellId===f.here && e.pose.cellResolved!==false &&
@@ -90,21 +149,34 @@ export function transferBook(c,outdoorLanding,slowProgress) {
     f.last=c.now;
   }
   function caution(death) {
+    pendingExit=undefined;
     detour=undefined;
     if (!field) return;
-    if (death || ++field.retreats>=2) interrupt();
+    if (death || field.retreats>=2 || field.retreats && !(field.paid>field.before &&
+        c.now-field.warning>=120000 && field.last>field.warning)) return interrupt();
+    field.retreats++;
+    field.before=field.paid;
+    field.warning=c.now;
   }
   // Discount the best single win and the whole time in transit. A
   // change of landing, level or crossing retires the comparison.
   function fieldPays(key,out,prior) {
     const r=m.transferFields?.[key];
-    if (!r || ![r.xp,r.best,r.paid,r.retreats,r.cell,r.level].every(Number.isSafeInteger) ||
-        !(prior>0 && r.arrival===out.at && r.cell===out.cell && r.level===m.level &&
-        r.at<=c.now && r.at-out.at>=REVIEW_MS && r.at-out.at<=REVIEW_MS+10000 &&
-        r.ms>r.at-out.at && r.ms<2*REVIEW_MS+10000 && r.paid>=6 && r.xp>r.best && r.best>0 &&
-        r.best>=r.xp/r.paid && r.retreats>=0 && r.retreats<2 && r.last<=r.at &&
+    if (!r || ![r.xp,r.best,r.paid,r.retreats,r.cell,r.level,r.at,r.ms,r.arrival,r.last].every(Number.isSafeInteger))
+      return false;
+    const age=r.at-out.at, cut=r.departed===true;
+    if (r.retreats===2 && !(r.paid>=18 && Number.isSafeInteger(r.resumed) &&
+        r.resumed>=6 && r.resumed<r.paid)) return false;
+    if (cut && !(age>=REVIEW_MS/2 && age<REVIEW_MS && !r.retreats && r.last>=out.at+age/2)) return false;
+    if (!(prior>0 && r.arrival===out.at && r.cell===out.cell && r.level===m.level &&
+        r.at<=c.now && (cut || age>=REVIEW_MS) && age<=REVIEW_MS+10000 &&
+        r.ms>age && r.ms-age<REVIEW_MS && r.paid>=6 && r.xp>r.best && r.best>0 &&
+        r.best>=r.xp/r.paid && r.retreats>=0 && r.retreats<=2 && r.last<=r.at &&
         r.last>=r.at-REVIEW_MS/2)) return false;
-    const q=groundQuote({...r,xp:r.xp-r.best},prior,c.now);
+    // A voluntary early departure can preserve measured value but never
+    // inflate a rate. Price the unobserved tail as idle time for ranking
+    // only. The journal and the XP ledger retain actual time throughout.
+    const q=groundQuote({...r,xp:r.xp-r.best,ms:r.ms+(cut?REVIEW_MS-age:0)},prior,c.now);
     return !!q && q.confidence>=.5 && q.value>prior;
   }
 
@@ -138,10 +210,23 @@ export function transferBook(c,outdoorLanding,slowProgress) {
   // trip back to the exact cell. Charge the whole excursion. The
   // remote room cannot supply a reward, a useful exit or a route.
   let detour;
-  function crossing(t,g,cell) {
+  function onward(g,cell) {
+    const f=field;
+    if (!f || !g?.wcid || !Number.isSafeInteger(cell) || cell<=0 || cell>0xffffffff ||
+        cell===g.objCellId || !f.here || f.retreats || f.stop || f.level!==m.level ||
+        m.portals[f.key]!==f.out || f.out.life!==m.metrics.deaths || !(f.hp>=.9) ||
+        !outdoorLanding(g.objCellId) || f.here>>>16!==g.objCellId>>>16 || g.cellResolved===false ||
+        g.key!==id(g.wcid,tile(g)) || !available(g.key,g.wcid,tile(g))) return;
+    const age=c.now-f.out.at;
+    if (age>=REVIEW_MS/2 && age<REVIEW_MS && c.now>=f.seen && c.now-f.seen<=2000 &&
+        g.start>=f.out.at && g.start<=c.now && f.last>=f.out.at+age/2) saveField(f,true);
+  }
+  function crossing(t,g,cell,local) {
     const prev=detour;
     detour=undefined;
+    if (!t && !prev) onward(g,cell);
     interrupt();
+    if (!t && !prev) directExit(g,cell,local);
     if ((!t?.hub && !prev) || !g || !isEnvCellId(cell) || !isEnvCellId(g.objCellId) ||
         g.key!==id(g.wcid,g.objCellId) || !g.wcid || g.objCellId>>>16===cell>>>16 ||
         c.lastPenalty || m.lossAt!=null || !available(g.key,g.wcid,g.objCellId) ||
@@ -385,5 +470,5 @@ export function transferBook(c,outdoorLanding,slowProgress) {
     }
     return best;
   }
-  return {survey,ready,comparing,rank,finish,value,resemblance,follow,receipt,caution,crossing,rejoin};
+  return {survey,ready,comparing,rank,finish,value,resemblance,follow,receipt,caution,crossing,rejoin,shopped};
 }

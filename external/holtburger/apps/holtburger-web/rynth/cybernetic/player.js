@@ -1706,6 +1706,7 @@ export function drivePlayer(c) {
       if (key) m.metrics[key]++;
       if (p.kind==="give" && p.interaction) deliveryAt=c.now;
       if (p.kind==="shop" && !p.interrupted) {
+        visits.shopped(p,h.snap?.pose);
         shop={guid:p.guid,until:c.now+12000,opened:c.now,key:p.key,resupply:p.resupply,
           extra:new Map(),lessons:new Map(),inspector:stockInspector(h),
           stats:{stock:0,singles:0,hints:0,requests:0,appraised:0,supplies:0,orders:0}};

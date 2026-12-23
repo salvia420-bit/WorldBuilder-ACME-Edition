@@ -282,7 +282,7 @@ export function portalVisits(c) {
     return crossed;
   }
   function landed(g,cell) {
-    transfers.crossing(trip,g,cell);
+    transfers.crossing(trip,g,cell,local);
     finishWithdrawal("transfer");
     views.clear();
     local=undefined;
@@ -336,7 +336,11 @@ export function portalVisits(c) {
         // this stay. It can justify leaving, never credit an entrance.
         if (isEnvCellId(pose?.objCellId)) {
           if (!local || !sameInterior(local.cell,pose))
-            local={cell:pose.objCellId,paid:0,last:c.now};
+            local={cell:pose.objCellId,paid:0,last:c.now,entered:c.now,seen:c.now,
+              level:m.level,life:m.metrics.deaths};
+          if (c.now<local.seen || c.now-local.seen>10000 || !(hp>=.9) || !quiet ||
+              pose.cellResolved!==true || withdrawing) local.unsure=true;
+          local.seen=c.now;
           if (hp<.6) local.risk=true;
         }
       }
@@ -933,7 +937,7 @@ export function portalVisits(c) {
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
-    transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,checkOpening,
+    transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,checkOpening,shopped:transfers.shopped,
     inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
     rejoined:()=>!!trip?.loops,
     comparingExits:pose=>!!trip && sameInterior(trip.cell,pose) && transfers.comparing(trip,true),

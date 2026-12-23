@@ -23023,3 +23023,223 @@ test("an early renewal can yield to a stronger known spell without overwriting a
   rows.length=0;
   assert.equal(pick(1521001).spell.id,952);
 });
+
+test("a known exit can earn a field comparison after an uncredited arrival without inventing an entrance",async t=>{
+  for (const mode of ["exit","no use","wrong room","not learned","wrong exit","risk","stale","no receipt","no pose",
+      "partial","former life","late","unresolved","changed","missing","wrong level","denied","paid room","lost",
+      "not quiet","single survey","danger","unknown landing","onward"]) {
+    const f=await transferScene(t),{memory:m,c,key,pose,events,calls}=f;
+    const g={...c.goal},k=g.key,dest=leaveTransfer(f),entered=structuredClone(m.portals[key].visit);
+    const record=structuredClone(m.transfers[key]),exit=m.portals[k],room={...exit.from,cellResolved:true};
+    c.now=exit.at+180000;
+    assert.equal(c.voyages.arrived(undefined,room.objCellId),false);
+    if (mode==="wrong room") room.objCellId+=0x10000;
+    if (mode==="unresolved") room.cellResolved=false;
+    c.voyages.observe(room,mode==="partial"?.83:1,1,mode!=="not quiet");
+    if (mode==="risk") c.voyages.caution(false);
+    if (mode==="paid room") c.voyages.paid({pose:room,wcid:9,gain:2,level:m.level});
+    if (mode==="wrong level") m.level++;
+    c.now+=6000;
+    if (mode!=="single survey") c.voyages.observe(room,1,1,true);
+    if (mode==="danger") m.danger[tile(outdoorLanding(dest.objCellId))]=c.now+30000;
+    if (mode==="not learned") delete m.transfers[key];
+    if (mode==="wrong exit") m.transfers[key].exits=m.transfers[key].exits.filter(([id])=>id!==g.wcid);
+    if (mode==="stale") c.now+=11000;
+    if (mode==="denied") c.portalBook.deny(k,"quest-required");
+    if (mode==="missing") delete m.portalFacts[k];
+    if (mode==="former life") m.metrics.deaths++;
+    if (mode==="lost") c.voyages.caution(true);
+    delete m.cooldown[k];
+    const at=c.now+=1000;
+    g.start=at-4000;g.contactAt=mode==="no use"?undefined:at;
+    const ok=c.voyages.arrived(g,dest.objCellId);
+    assert.equal(ok,mode!=="no use",mode);
+    if (ok && mode!=="no receipt") m.portals[k]={...exit,at,life:m.metrics.deaths};
+    if (mode==="changed") m.portals[k].cell+=65536;
+    c.now=at+(mode==="late"?6000:2000);
+    c.voyages.observe({...dest,cellResolved:mode==="unknown landing"?undefined:mode!=="no pose"},1,1,true);
+    const onward=mode==="onward";
+    if (onward) {
+      // The exit, a shop and a second departure must share one clock.
+      for (let dt=3000;dt<=120000;dt+=1000) {
+        c.now=at+dt;
+        Object.assign(pose,dest,{x:76,y:60,cellResolved:true});
+        if (dt>=20000 && dt<105000) pose.objCellId=(dest.objCellId>>>16)*65536+260;
+        c.voyages.observe(pose,1,1,true);
+        if (dt===40000) c.voyages.shopped({kind:"shop",guid:23,opened:true,sent:c.now-1000},pose);
+      }
+    }
+    for (let dt=onward?122000:7000;dt<(onward?798000:REVIEW_MS+10000);dt+=5000) {
+      c.now=at+dt;
+      Object.assign(pose,dest,{objCellId:dest.objCellId+65536*(1+Math.floor(dt/320000))});
+      c.voyages.observe(pose,1,1,true);
+      if (dt%50000===7000) c.voyages.paid({pose,wcid:21,gain:3000,level:m.level});
+    }
+    if (onward) {
+      const next={...pose,kind:"portal",wcid:717,guid:3017,key:"portal:717:"+tile(pose),
+        start:c.now-3000,contactAt:c.now};
+      m.portalFacts[next.key]={wcid:717,at:c.now,flags:1};
+      assert.equal(c.voyages.arrived(next,pose.objCellId+65536),true);
+      c.now+=6000;
+      c.voyages.paid({pose,wcid:42,gain:80000,level:m.level});
+    }
+    const q=m.transferFields?.[k];
+    assert.equal(!!q,mode==="exit" || onward,mode);
+    if (q) {
+      assert.equal(q.paid,onward?13:26);
+      assert.equal(q.xp,onward?39000:78000);
+      assert.equal(q.ms,(onward?797000:1292000)+7000);
+      assert.equal(!!q.departed,onward);
+      if (onward) assert.equal(events.find(e=>e.type==="transfer-field").buildingMs,85000);
+      assert.equal(q.arrival,at);
+      assert.equal(q.exitOnly,true);
+      assert.equal(events.filter(e=>e.type==="transfer-field" && e.exitOnly).length,1);
+    }
+    assert.deepEqual(m.portals[key].visit,entered);
+    if (mode!=="wrong exit" && mode!=="not learned") assert.deepEqual(m.transfers[key],record);
+    assert.equal(events.filter(e=>e.type==="transfer-learned").length,1);
+    assert.equal(calls.length,0);
+    c.detach();
+  }
+});
+
+test("a voluntary onward crossing can close a rich half interval at the full time price",async t=>{
+  for (const mode of ["early","barely","short","retreat","death","session gap","just one","only one block",
+      "delay","incomplete","faint","detour","denied","missing","stale","same door","other level",
+      "late only","lost","replaced","unconfirmed","foreign","overpriced","invalid","bad time","bad tail"]) {
+    const f=await transferScene(t),{memory:m,c,key,pose,events,calls}=f;
+    const k=c.goal.key,dest=leaveTransfer(f),out=m.portals[k],at=out.at,r=m.portals[key];
+    const inside=r.visit.inside,cut=mode==="short"?600000:740000;
+    let n=0;
+    for (let dt=7000;dt<cut;dt+=5000) {
+      c.now=at+dt;
+      const block=mode==="only one block"?1:1+Math.floor(dt/160000);
+      Object.assign(pose,dest,{objCellId:dest.objCellId+65536*block});
+      if (dt===207000 && mode==="retreat") c.voyages.caution();
+      if (dt===207000 && mode==="death") c.voyages.caution(true);
+      if (mode==="session gap" && dt>120000 && dt<180000) continue;
+      c.voyages.observe(pose,mode==="faint" && dt>730000?.75:1,1,true);
+      if (dt%80000!==7000 || mode==="just one" && n || mode==="late only" && dt>300000) continue;
+      c.voyages.paid({pose,wcid:21,gain:mode==="barely"?1100:4600,level:m.level});
+      n++;
+    }
+    const leave={...pose,kind:"portal",wcid:607,guid:8068,key:"portal:607:"+tile(pose),
+      start:c.now-5000,contactAt:c.now};
+    if (mode==="delay") c.now+=8000;
+    if (mode==="other level") m.level++;
+    if (mode==="replaced") m.portals[k]={...out};
+    if (mode==="incomplete") leave.cellResolved=false;
+    if (mode==="unconfirmed") delete leave.contactAt;
+    if (mode==="lost") delete m.portals[k];
+    if (mode==="detour") leave.objCellId+=65536*5;
+    if (mode==="same door") leave.key=k;
+    if (mode==="foreign") leave.start=at-5000;
+    m.portalFacts[leave.key]={wcid:607,at:mode==="stale"?c.now-2*86400000:c.now,flags:1};
+    if (mode==="missing") delete m.portalFacts[leave.key];
+    if (mode==="denied") c.portalBook.deny(leave.key,"quest-required");
+    c.voyages.arrived(leave,pose.objCellId+65536);
+    const signal=m.transferFields?.[k];
+    const possible=["early","barely","overpriced","invalid","bad time","bad tail"].includes(mode);
+    assert.equal(!!signal,possible,mode);
+    if (signal) {
+      assert.equal(signal.departed,true,mode);
+      assert.equal(signal.ms,inside+c.now-at);
+      assert.equal(signal.paid,n);
+      assert.equal(events.find(e=>e.type==="transfer-field").departed,true);
+      assert.equal(m.transferFields[leave.key],undefined);
+      assert.equal(r.visit.xp,0);
+      for (let i=1;i<=9;i++) occupyLandblock(m,{...dest,objCellId:dest.objCellId+i*65536},c.now);
+      m.strategy.plan={reference:mode==="overpriced"?380000:35000};
+      if (mode==="invalid") signal.at=signal.arrival+1500;
+      if (mode==="bad time") signal.ms=String(signal.ms);
+      if (mode==="bad tail") signal.ms=REVIEW_MS+signal.at-signal.arrival;
+      const q=c.voyages.transfer(key,r.from);
+      assert.equal(q?.paid,mode==="early"?1:0,mode);
+    }
+    assert.equal(calls.length,0);
+    c.detach();
+  }
+});
+
+test("separate withdrawals cost value and need observed recovery in a full field interval",async t=>{
+  for (const mode of ["resumed","close","nothing between","slow","ended wounded","fatal","three",
+      "too few","did not resume","no proof","inflated","price","unresolved"]) {
+    const f=await transferScene(t),{memory:m,c,key,pose,events,calls}=f;
+    const k=c.goal.key,dest=leaveTransfer(f),at=m.portals[k].at,r=m.portals[key];
+    for (let dt=7000;dt<=REVIEW_MS+5000;dt+=5000) {
+      c.now=at+dt;
+      Object.assign(pose,dest,{objCellId:dest.objCellId+65536*(1+Math.floor(dt/320000))});
+      if (dt===317000 || dt===(mode==="close"?407000:637000)) c.voyages.caution();
+      if (mode==="fatal" && dt===1057000) c.voyages.caution(true);
+      if (mode==="three" && dt===1007000) c.voyages.caution();
+      if (mode==="unresolved" && dt===857000) pose.cellResolved=false;
+      c.voyages.observe(pose,mode==="ended wounded" && dt>1200000?.84:1,1,true);
+      if (dt%(mode==="too few"?80000:50000)!==7000 ||
+          mode==="nothing between" && dt>317000 && dt<637000 ||
+          mode==="did not resume" && dt>857000) continue;
+      c.voyages.paid({pose,wcid:83,gain:mode==="slow"?310:3200,level:m.level});
+    }
+    const saved=["resumed","slow","no proof","inflated","price"].includes(mode);
+    const row=m.transferFields?.[k];
+    assert.equal(!!row,saved,mode);
+    assert.equal(events.filter(e=>e.type==="transfer-field").length,+saved);
+    if (saved) {
+      assert.equal(row.retreats,2);
+      assert.equal(row.paid,26);
+      assert.equal(row.resumed,13);
+      assert.equal(row.departed,undefined);
+      if (mode==="no proof") delete row.resumed;
+      if (mode==="inflated") row.resumed=row.paid+1;
+      for (let i=1;i<=9;i++) occupyLandblock(m,{...dest,objCellId:dest.objCellId+i*65536},c.now);
+      // The unpenalised rate beats this price. Charging both withdrawals reverses it.
+      m.strategy.plan={reference:mode==="price"?216000:64000};
+      assert.equal(c.voyages.transfer(key,r.from)?.paid,mode==="resumed"?1:0,mode);
+      assert.equal(r.visit.xp,0);
+    }
+    assert.equal(calls.length,0);
+    c.detach();
+  }
+});
+
+test("only a confirmed indoor shop can extend a local stop before outdoor receipts",async t=>{
+  for (const mode of ["opened","unconfirmed","refused","reset","other cell","unresolved","stale",
+      "late","unrelated","unpaid","left","indoor xp","too long","two stops","threat"]) {
+    const f=await transferScene(t),{memory:m,c,pose,events,calls}=f;
+    const k=c.goal.key,dest=leaveTransfer(f),at=m.portals[k].at;
+    const street={...dest,x:80,y:75,z:20,cellResolved:true};
+    const room={...street,objCellId:(street.objCellId>>>16)*65536+300,x:82};
+    const step=(dt,p)=>{
+      c.now=at+dt;
+      Object.assign(pose,p);
+      c.voyages.observe(pose,1,1,true);
+    };
+    for (let dt=7000;dt<40000;dt+=1000) step(dt,street);
+    const back=mode==="too long"?162000:135000;
+    for (let dt=40000;dt<back;dt+=1000) {
+      step(dt,room);
+      if (dt===48000 && mode==="threat") c.voyages.caution();
+      if (dt===50000 && mode!=="unpaid") {
+        const p={kind:mode==="unrelated"?"door":"shop",guid:3,opened:mode!=="unconfirmed",
+          sent:c.now-(mode==="late"?20000:1000),refused:mode==="refused",interrupted:mode==="reset"};
+        if (mode==="stale") c.now+=3000;
+        c.voyages.shopped(p,{...room,cellResolved:mode!=="unresolved",
+          objCellId:room.objCellId+(mode==="other cell"?1:0)});
+      }
+      if (dt===73000 && mode==="indoor xp") c.voyages.paid({pose,wcid:3,gain:5000,level:m.level});
+    }
+    step(back,{...street,x:mode==="left"?95:80});
+    if (mode==="two stops") {step(back+1000,room);step(back+2000,street);}
+    for (let dt=back+5000;dt<=REVIEW_MS+4500;dt+=5000) {
+      step(dt,{...street,objCellId:street.objCellId+65536*Math.floor(dt/300000)});
+      if (dt%90000===0) c.voyages.paid({pose,wcid:83,gain:1000,level:m.level});
+    }
+    assert.equal(!!m.transferFields?.[k],mode==="opened",mode);
+    if (mode==="opened") {
+      assert.equal(m.transferFields[k].xp,13000);
+      assert.equal(events.find(e=>e.type==="transfer-field").buildingMs,95000);
+      assert.equal(m.transferFields[k].ms,REVIEW_MS+m.portals[f.key].visit.inside);
+    }
+    assert.equal(calls.length,0);
+    c.detach();
+  }
+});
