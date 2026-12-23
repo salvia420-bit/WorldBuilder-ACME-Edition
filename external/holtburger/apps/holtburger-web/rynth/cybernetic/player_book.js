@@ -8,14 +8,23 @@ import { vendorPurchasePrice } from "../../plugins/commerce_logic.js";
 // Keep the item and the normal retry. Only this exact attempt can defer
 // a carried lesson while looking for one different lesson.
 const waitingKey=(i,id)=>"study-wait:"+i.guid+":"+i.wcid+":"+id;
+const limitedKey=(i,id)=>"study-limit:"+i.guid+":"+i.wcid+":"+id;
 export function delayLesson(cooldown,p,now) {
   if (p.interrupted) return;
   const until=now+1800000;
   cooldown[p.key]=until;
   if (!p.refused && !p.errorCode && p.kind==="study" && p.key==="study:"+p.id &&
       [p.id,p.guid,p.wcid].every(n=>Number.isSafeInteger(n) && n>0) &&
-      p.sent>=0 && now-p.sent>9000 && now-p.sent<=12000)
+      p.sent>=0 && now-p.sent>9000 && now-p.sent<=12000) {
     cooldown[waitingKey(p,p.id)]=until;
+    // Acknowledged use plus a single personal skill shortfall explains
+    // why this particular lesson is still here. Retain no skill label
+    // or requirement, just the same retry deadline on the exact item.
+    const skill=p.studySkill ?? p.untrained;
+    if (p.useDone && p.retained && p.studyNotice && p.mentionsSkill &&
+        (p.studySkill==null)!==(p.untrained==null) && Number.isSafeInteger(skill) && skill>0)
+      cooldown[limitedKey(p,p.id)]=until;
+  }
 }
 
 function lessonSpace(h,items,known,free,blocked) {
@@ -23,15 +32,22 @@ function lessonSpace(h,items,known,free,blocked) {
       !h.CanUseObject || !h.UseObject) return false;
   const ids=h.TryGetKnownSpells();
   if (!Array.isArray(ids)) return false;
-  let waiting;
+  const waiting=new Set();
+  let explained=true;
   for (const i of items) if (i.itemType===0x2000) {
     const a=known.get(i.guid);
     if (!a || a.wcid!==i.wcid) return false;
     if (!a.lesson || ids.includes(a.lesson)) continue;
-    if (waiting || !(free>12) || i.equipMask || i.attuned || i.bonded || i.stackSize>1 ||
+    // Preserve four more slots per waiting lesson. One unexplained
+    // timeout is tolerable alone. With several scrolls, every one must
+    // have its own live evidence, independent of inventory order.
+    if (waiting.has(a.lesson) || !(free>8+4*(waiting.size+1)) ||
+        i.equipMask || i.attuned || i.bonded || i.stackSize>1 ||
         a.flags==null || a.protectedItem && !a.studyOnly ||
         !blocked?.("study:"+a.lesson) || !blocked(waitingKey(i,a.lesson))) return false;
-    waiting=a.lesson;
+    explained &&=blocked(limitedKey(i,a.lesson));
+    if (waiting.size && !explained) return false;
+    waiting.add(a.lesson);
   }
   return {waiting};
 }
@@ -47,7 +63,7 @@ export function lessonDrop(h,guid,items,known,stats,free,blocked) {
       items.some(i=>i.wcid===wcid)) return "skip";
   const row=inspectItem(h,{guid,wcid,itemType:0x2000,equipMask:0});
   if (!row) return "pending";
-  if (!eligibleLesson(row,stats,blocked) || row.lesson===space.waiting) return "skip";
+  if (!eligibleLesson(row,stats,blocked) || space.waiting.has(row.lesson)) return "skip";
   const ids=h.TryGetKnownSpells();
   return Array.isArray(ids) && !ids.includes(row.lesson) ? "pickup":"skip";
 }
@@ -80,7 +96,7 @@ export function lessonOffer(h,v,items,known,stats,pack,money,shop,blocked,due,db
   const space=lessonSpace(h,items,known,pack.free,blocked);
   if (!space) return;
   const held=new Set(items.map(i=>i.wcid));
-  const {lessons:quotes,inspector}=shop, interested=!space.waiting && lessonInterest(pack,db,now);
+  const {lessons:quotes,inspector}=shop, interested=!space.waiting.size && lessonInterest(pack,db,now);
   const budget=Math.min(money-shop.reserve,interested?money/2:money/20);
   let sample, best;
   for (const i of v.items) {
@@ -103,7 +119,7 @@ export function lessonOffer(h,v,items,known,stats,pack,money,shop,blocked,due,db
     // matching transition to a merged, limited-use single lesson there.
     // The delivered item must pass normal carried-object checks again.
     const row=inspector.read(i,now);
-    if (!eligibleLesson(row,stats,blocked,true) || row.role || row.lesson===space.waiting) continue;
+    if (!eligibleLesson(row,stats,blocked,true) || row.role || space.waiting.has(row.lesson)) continue;
     const ids=h.TryGetKnownSpells();
     if (!Array.isArray(ids) || ids.includes(row.lesson) || best && best.cost<=cost) continue;
     shop.stats.lessonPrice=Math.min(shop.stats.lessonPrice || cost,cost);

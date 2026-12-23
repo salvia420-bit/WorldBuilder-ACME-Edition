@@ -44,7 +44,7 @@ export function crossesWall(x, y, dx, dy, walls) {
   return false;
 }
 
-export function fieldRoutes(options, pose, height, walls = [], shorter, skipped, session) {
+export function fieldRoutes(options, pose, height, walls = [], shorter, skipped, session, rules) {
   if ((!height && !walls.length && !session) || !pose?.objCellId || isEnvCellId(pose.objCellId)) return options;
   const steep = steepTerrain(height);
   const x = worldX(pose.objCellId, pose.x), y = worldY(pose.objCellId, pose.y);
@@ -99,6 +99,8 @@ export function fieldRoutes(options, pose, height, walls = [], shorter, skipped,
   // A route across a bridge or a floor above the terrain can still be
   // possible. Leave the original fallback intact if every scout fails.
   if (!removed) return options;
+  // Extra detour candidates never need a fallback through blocked ground.
+  if (rules?.strict) return passable;
   // Even a solitary stone must pass the physical reachability check.
   // The scout fallback below concerns ordinary exploratory movement.
   if (!count) {

@@ -17,8 +17,8 @@ import { entranceBend, streetPlan, streetRouter } from "./streets.js";
 import { doorCost, doorWalls } from "./doors.js";
 import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
-import { encounters } from "./player_encounters.js";
-import { challengeRange, challengeFor, canAssess, recoveryChallenge, sameChallenge, stopChallenge } from "./player_challenge.js";
+import { encounters, levelEncounter } from "./player_encounters.js";
+import { challengeRange, challengeFor, canAssess, recoveryChallenge, sameChallenge, stopChallenge, trialCeiling } from "./player_challenge.js";
 import { closesOn, confirmHome, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, newHome, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, portalView, reportsContact } from "./player_portals.js";
@@ -336,9 +336,12 @@ export function drivePlayer(c) {
       staminaDoses:stock.staminaDoses};
   };
   c.measuredReserve=()=>care.reserve(known,row=>!blocked("heal:"+row.guid));
+  c.clearForReturnTurn=()=>readPenalty()===c.lastPenalty &&
+    !live.some(p=>p.kind==="creature" && p.distance<=48);
   function warn(p,local=false) {
     if (!p) return;
-    m.danger[tile(p)]=c.now+600000;
+    const site=tile(p);
+    m.danger[site]=Math.max(m.danger[site] || 0,c.now+600000);
     // A paid bearing must earn its influence again after a retreat.
     if ((m.discovery.frontier?.margin || m.discovery.frontier?.yieldShift) && !isEnvCellId(p.objCellId))
       delete m.discovery.frontier.block;
@@ -593,7 +596,7 @@ export function drivePlayer(c) {
       // An uneven record can close all harder trials. A recent measured
       // peer payment can still justify looking while walking past.
       const db=m.encounters, mode=fightingStyle(), peer=db?.baselines?.[mode]?.peer;
-      const row=peer && db.profiles[peer.id+"/"+mode];
+      const row=peer && levelEncounter(db.profiles[peer.id+"/"+mode],m.level);
       if (!row || mode!==db.mode || !(peer.at>0 && peer.at<=row.at && row.at<=c.now &&
           c.now-peer.at<REVIEW_MS && row.paidMeasured>0 && row.level===m.level &&
           row.enemy>=.8*m.level && row.enemy<=1.2*m.level && !m.types?.[peer.id]?.variable &&
@@ -712,6 +715,7 @@ export function drivePlayer(c) {
     social.begin();
     const nearby=h.NearbyGuids();
     const survey={visible:nearby.length,creatures:0,unknown:0,unsafe:0};
+    const pressed=combat.underAttack();
     for (const guid of nearby) {
       const flags=h.TryGetObjectDescFlags(guid);
       if (!guid || flags==null || flags&8 || h.ObjectIsPlayer(guid)) continue;
@@ -754,6 +758,21 @@ export function drivePlayer(c) {
         const prior=seen.get(guid);
         const askedAt=!row.level && prior && prior.at===previousSurvey && prior.wcid===wcid &&
           c.now>=previousSurvey && c.now-previousSurvey<=8000 ? prior.askedAt : undefined;
+        // An attack indicator can clear between blows. Remember which
+        // creatures were actually in view, without attributing the hit.
+        // Measure their motion against the same point at our feet.
+        if (wcid && row.distance<=48 && isOutdoorCell(pose.objCellId) && isOutdoorCell(row.objCellId) &&
+            pose.cellResolved!==false && p.cellResolved!==false) {
+          const gap=c.now-previousSurvey;
+          if (pressed) row.pressureAt=c.now;
+          else if (prior?.pressureAt!=null && prior.at===previousSurvey && prior.wcid===wcid &&
+              gap>0 && gap<=1500 && prior.pressureAt<=prior.at && c.now-prior.pressureAt<10000) {
+            row.pressureAt=prior.pressureAt;
+            const gain=distance(pose,prior)-row.distance;
+            if (gap>=200 && gain>=.5 && gain<=.02*gap && row.distance-4000*gain/gap<12)
+              row.approaching=true;
+          }
+        }
         seen.set(guid,{...row,askedAt,label:h.TryGetObjectName?.(guid)?.toLowerCase()});
         study.see(row,seen.get(guid).label);
       }
@@ -1964,6 +1983,32 @@ export function drivePlayer(c) {
   let obstruction, trap;
   const fieldWalk=g=>g && plainWalk(g) && !g.guid && !g.outing && !g.streetStep && !g.departure &&
     !g.enter && !g.issued && isOutdoorCell(g.objCellId);
+  // A nearby unidentified creature need not be the one attacking.
+  // During an ordinary walk, two distinct visible opponents beyond
+  // even the highest trial level can make waiting for a hit costly.
+  function overmatched(pose,cleared) {
+    if (escape || fight || combat.locked || shop || m.pending || !(m.level>0) ||
+        !isOutdoorCell(pose.objCellId) || pose.cellResolved===false ||
+        !combat.underAttack()) return;
+    const walk=fieldWalk(c.goal);
+    // The warning for the last kill can linger. Only consider estimates
+    // immediately after winning, while hurt, with a fresh close crowd.
+    const pressed=cleared && (walk || !c.goal) && !returns.length && hp()<.9;
+    if (!walk && !pressed) return;
+    const near=new Set(), measured=new Set(), high=new Set();
+    const limit=trialCeiling(m.level);
+    for (const p of live) {
+      if (!nearbyFoe(p) || !p.guid || p.guid===cleared || p.at!==c.now || !isOutdoorCell(p.objCellId)) continue;
+      if (p.distance<=12) near.add(p.guid);
+      if (p.level>limit) measured.add(p.guid);
+      if (walk && near.size && measured.size>=2) return "measured";
+      if (!pressed || !(levelOf(p)>limit)) continue;
+      const prior=m.types[p.wcid];
+      if (p.level || prior?.level===p.estimate && !prior.variable && prior.at<=c.now &&
+          c.now-prior.at<86400000) high.add(p.guid);
+    }
+    if (near.size>=3 && high.size>=3) return "after win";
+  }
   function missedStep(pose,g) {
     if (!fieldWalk(g) || !isOutdoorCell(pose.objCellId) || pose.cellResolved===false ||
         escape || m.pending || combat.locked || !g.key) return;
@@ -2304,12 +2349,14 @@ export function drivePlayer(c) {
     // Avoid an endless pull loop in a new area. This is a brief pause in
     // pursuit, never a claim about a creature's XP. Close defence still wins.
     if (streak && (m.lastXp!==streak.xp || c.now-streak.at>=120000)) streak=undefined;
+    let cleared;
     if (combat.kills>lastKills) {
       const objective=c.goal?.objective && c.goal.guid===combat.lastKillGuid;
       const fallen=seen.get(combat.lastKillGuid),single=combat.kills===lastKills+1;
-      if (single && obstruction?.different && !obstruction.cleared && obstruction.last===c.now &&
-          fallen?.wcid && fallen.guid===lastLock && fallen.at<=c.now && c.now-fallen.at<=2000 &&
-          isOutdoorCell(fallen.objCellId) && distance(fallen,pose)<=12) {
+      if (single && fallen?.wcid && fallen.guid===lastLock && fallen.at<=c.now &&
+          c.now-fallen.at<=2000 && isOutdoorCell(fallen.objCellId)) cleared=fallen.guid;
+      if (cleared && obstruction?.different && !obstruction.cleared && obstruction.last===c.now &&
+          distance(fallen,pose)<=12) {
         obstruction.cleared={at:c.now,turns:obstruction.turns};
         emit("field-clearance",{turns:obstruction.turns,stationary:c.now-obstruction.at});
       }
@@ -2427,20 +2474,21 @@ export function drivePlayer(c) {
       hp()<=.7 && !isEnvCellId(pose.objCellId) && depleted() && exposedWhileWeak(threat) &&
       study.hitAfter(c.now-3000);
     const caught=failedRest(pose,continuous);
-    if (!escape && !stand && (risk || exposedCare || crowdedCare || unprotected || caught || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
+    const outmatched=overmatched(pose,cleared);
+    if (!escape && !stand && (risk || exposedCare || crowdedCare || unprotected || caught || outmatched || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
         (threat && levelOf(threat)>1.2*m.level && !sameChallenge(fight,threat) &&
           threat.distance<6 && combat.underAttack()))) {
       const local=!!(fight && c.now-fight.start>35000 && hp()>=.9 && stam()>=.7 &&
         !isEnvCellId(pose.objCellId) && study.harmlessTimeout(locked));
-      warn(exposedCare || crowdedCare || caught ? pose : fight || threat,local);
+      warn(exposedCare || crowdedCare || caught || outmatched ? pose : fight || threat,local);
       recovery=undefined;
       const timeout=risk && !fight.challenge && !fight.probe && c.now-fight.start>35000 &&
         isEnvCellId(pose.objCellId) && !m.pending && stam()>=.7 &&
         !live.some(p=>p.kind==="creature" && p.distance<=24 && levelOf(p)>1.2*m.level);
-      visits.caution(false,locked || threat,timeout?study.lockCost(locked,fight.start):undefined);
+      visits.caution(false,outmatched ? undefined : locked || threat,timeout?study.lockCost(locked,fight.start):undefined);
       model.caution();
       pinned=undefined;
-      escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid,crowdedCare};
+      escape={until:c.now+15000,from:coord(pose),foe:outmatched?undefined:(fight || threat)?.guid,crowdedCare};
       if (isOutdoorCell(pose.objCellId) && pose.cellResolved!==false) {
         if (typeof h.s?.entityIsProjectile==="function")
           escape.launches={before:launchCount(h.s),active:recentFlights(h.s)?.length || 0,checks:0};
@@ -2483,7 +2531,7 @@ export function drivePlayer(c) {
       fieldPlan.loss();
       const cause=failed?"challenge":risk ?
         (levelOf(locked)>Math.max(m.level+1,1.2*m.level)?"level":"exchange") :
-        exposedCare?"treatment":crowdedCare?"crowd":unprotected?"unprotected":caught?"caught":
+        exposedCare?"treatment":crowdedCare?"crowd":unprotected?"unprotected":caught?"caught":outmatched?"outmatched":
         hp()<.52?"health":stam()<.2?"stamina":"stronger attacker";
       const nearby=live.filter(nearbyFoe);
       if (escape.run && nearby.length===1 && threat?.wcid && threat.guid===escape.foe &&
@@ -2496,6 +2544,7 @@ export function drivePlayer(c) {
         estimated:nearby.filter(p=>!p.level && p.estimate>0).length,
         ...(exposedCare && {exposedCare:true}),
         ...(unprotected && {unprotected:true}),
+        ...(outmatched && {overmatched:true,...(outmatched==="after win" && {afterWin:true})}),
         ...(crowdedCare && {crowdedCare:true}),
         ...(failed && {challenge:failed}),
         ...(local && {local:true}),...(exchange && {exchange})});
@@ -2967,7 +3016,7 @@ export function drivePlayer(c) {
     const options=[];
     let passedChases=0, passedDetours=0, passedCostly=0, passedSmall=false;
     const passedSites=[];
-    const add=(g,priority)=>{
+    const add=(g,priority,pool=options)=>{
       const d=distance(pose,g);
       if (supplyChest(g) && visits.stocked() && !social.lootTask() &&
           ((coolingExit || roomSearch) && m.places[g.key]?.streak>0 ||
@@ -3031,7 +3080,7 @@ export function drivePlayer(c) {
       // failed, low-priority walks the only activity in an enclosed room.
       if (indoor && score<=0 && prior && past.outcome==="blocked" &&
           !g.returnPortal && c.now-past.at<300000) return;
-      options.push({...g,distance:d,score});
+      pool.push({...g,distance:d,score});
     };
     if (escape && indoor && reachable) {
       // A retreat is not a scouting opportunity. Prefer a recently clear
@@ -3418,6 +3467,10 @@ export function drivePlayer(c) {
       trivial:run && c.now-run.at<120000 && run.kills>0 ? run.lower/run.kills : 0,
       familiar:Math.min(1,(c.now-(m.discovery.blocks?.last ?? c.now))/180000)}) : choices;
     let g=optional ? study.compare(ranked) : ranked[0];
+    // Retain a lone way out. When another reachable departure has
+    // already qualified, try it before a recently dangerous landing.
+    if (indoor && g?.departure && visits.exposedLanding(g.lookForPortal || g.key))
+      g=ranked.find(p=>p.departure && !visits.exposedLanding(p.lookForPortal || p.key)) || g;
     if (optional && field && intent?.mode!=="hunt" && !g?.economics && !c.lastPenalty && g?.kind==="revisit" && !combat.locked && !combat.underAttack() && !rest && !m.pending &&
         !nearby.length && hp()>=.92 && stam()>=.75 && c.pack().kitUses>=6 &&
         !interested() && !social.lootTask() && !model.promisingGround())
@@ -3517,7 +3570,11 @@ export function drivePlayer(c) {
         g=interruptedWalks.departure(c.now,pose,g,ranked,m,track,h.s,q=>
           fieldWalk(q) && !crossings(pose,q,hazards,48) &&
           !crossings(pose,q,live.filter(p=>p.kind==="creature" && !levelOf(p)),24) &&
-          !crossesOpening(pose,q,openings)) || g;
+          !crossesOpening(pose,q,openings),turns=>{
+            const pool=[];
+            for (const p of turns) add({...point(p,"scout"),bearing:p.bearing},priorities.frontier,pool);
+            return fieldRoutes(pool,pose,terrain,solid,null,null,h.s,{strict:true});
+          }) || g;
     }
     if (g?.detourHeading?.stalls && freeChoice && !c.goal && !preparing && !returning &&
         ready() && c.now-quietSince>=5000 && !study.hitAfter(c.now-15000,15000) &&
@@ -4291,6 +4348,12 @@ export function drivePlayer(c) {
   function practiceSafe(rested=true) {
     return hp()>=.95 && stam()>=(rested ? .75 : .55) && quietForItems(30);
   }
+  // Delay a voluntary stop only. Restoration, care, training and
+  // emergency travel retain their original checks.
+  function quietLesson(rested=true) {
+    return practiceSafe(rested) && !live.some(p=>p.kind==="creature" && p.pressureAt!=null &&
+      (p.approaching || levelOf(p)>Math.max(m.level+1,1.2*m.level)));
+  }
   function safeToReplenish() {
     const g=c.goal;
     return hp()>=.8 && stam()>=.35 && quietForItems(48,true) && !loading && !returns.length && clearSpot(h.snap.pose) &&
@@ -4396,11 +4459,11 @@ export function drivePlayer(c) {
       if (freeWalk) g.moving=false;
       return;
     }
-    if (mode===1 && practiceSafe(false) && practice.plan(items,known,stam()>=.75)) {
+    if (mode===1 && quietLesson(false) && practice.plan(items,known,stam()>=.75)) {
       stop();
       return;
     }
-    if (mode===1 && c.now>=studyAfter && practiceSafe() && !social.lootTask() && h.UseObject) {
+    if (mode===1 && c.now>=studyAfter && quietLesson() && !social.lootTask() && h.UseObject) {
       studyAfter=c.now+30000;
       const lesson=lessonFromPack(h,items,known,c.stats,
         i=>model.active().some(t=>t.wanted.includes(i.wcid)),blocked);

@@ -37,7 +37,8 @@ function lessonLine(e) {
 
 // An explicit first-person shortfall can identify a skill on the
 // character's own panel. No spell record, minimum rank or price is
-// inferred from the line. An untrained skill is diagnostic only.
+// inferred from the line. Missing training can explain a wait in
+// the pack but can never authorize a skill purchase.
 function studyNotice(c,h,p,e) {
   const first=!p.studyNotice;
   p.studyNotice=true;

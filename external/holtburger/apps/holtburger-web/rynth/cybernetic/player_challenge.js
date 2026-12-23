@@ -1,12 +1,13 @@
 // An opponent's displayed level is an initial caution signal. Only
 // recent results from the character's current fighting style let it
 // attempt a harder fight. No information about unseen opponents.
-import { currentEncounter, encounterTotals, metrics, roomToExplore } from "./player_encounters.js";
+import { currentEncounter, encounterTotals, levelEncounter, metrics, roomToExplore } from "./player_encounters.js";
 import { ambition, fightQuote, REVIEW_MS, sustainable } from "./player_economy.js";
 import { projectedLoss } from "./player_costs.js";
 import { dangerEstimate, impactTail, posterior, voluntaryRisk } from "./player_risk.js";
 
 const clamp=x=>Math.max(0,Math.min(1,x));
+export const trialCeiling=level=>Math.floor(2.5*level);
 const safe=r=>r.paid>=3 && r.wins>=.9*r.bouts && !r.retreats && !r.deaths &&
   !r.danger && r.health<=50*r.bouts && r.landed>=3 && r.effectiveContact>=.7;
 
@@ -22,8 +23,9 @@ function peerStep(m,now,mode,level,base) {
       m.recentDeaths?.some(t=>now-t<REVIEW_MS)) return;
   let bouts=0, paid=0, measured=0, types=0, fresh=false, retreats=0, health=0;
   let landed=0, failed=0, defended=0, taken=0;
-  for (const [key,row] of Object.entries(db.profiles)) {
-    if (!(row.level===level && row.enemy>=.8*level && row.enemy<=1.2*level &&
+  for (const [key,profile] of Object.entries(db.profiles)) {
+    const row=levelEncounter(profile,level);
+    if (!(row && row.enemy>=.8*level && row.enemy<=1.2*level &&
         currentEncounter(row,now,level))) continue;
     const [id,style]=key.split("/").map(Number);
     if (mode!==style) continue;
@@ -84,7 +86,7 @@ export function challengeRange(m,now) {
     if (r.paid>=3 && r.xpPerSecond<base.xpPerSecond*.8 && r.xp/r.paid<=base.xp/base.paid)
       avoid.add(id);
     if (peerTrial) continue;
-    if (row.paidMeasured && row.enemy<=2.5*level && r.wins===r.bouts && r.health<=50*r.bouts &&
+    if (row.paidMeasured && row.enemy<=trialCeiling(level) && r.wins===r.bouts && r.health<=50*r.bouts &&
         r.effectiveContact>=.7 && r.xpPerSecond>=base.xpPerSecond*.8) paid.set(id,row.enemy);
     if (row.paidMeasured>=3 && safe(r) && r.xpPerSecond>0 && r.xpPerSecond>=base.xpPerSecond*.8) wins.push([id,row.enemy]);
   }
@@ -92,7 +94,7 @@ export function challengeRange(m,now) {
     proven.add(id);
     highest=Math.max(highest,enemy);
   }
-  const limit=Math.min(Math.floor(level*2.5),peerTrial ? start+extra :
+  const limit=Math.min(trialCeiling(level),peerTrial ? start+extra :
     Math.max(highest+step,start+step*(looking?2:1)));
   return {mode,start,limit,proven,avoid,paid,cooling:m.cooldown?.challenge>now,peerTrial};
 }

@@ -27,6 +27,32 @@ export function portalVisits(c) {
   const expeditions=expeditionBook(c);
   const transfers=transferBook(c,outdoorLanding,slowProgress);
   let trip, local, since, lead, withdrawal, doorway, buckets=[];
+  // A successful crossing can open onto unsafe ground. Keep a single
+  // short observation, separate from the price of the room behind us.
+  let landing;
+  function nearLanding(pose,death=false) {
+    const l=landing;
+    if (!l) return;
+    const row=m.portals[l.key], elapsed=c.now-l.at;
+    if (row?.at!==l.at || row?.life!==l.life || row?.cell!==l.cell ||
+        row.wcid!==l.wcid || l.life+Number(death)!==m.metrics.deaths ||
+        !(elapsed>=0 && elapsed<=30000 && c.now>=l.last && c.now-l.last<=2000) ||
+        !outdoorLanding(pose?.objCellId) || pose.cellResolved!==true ||
+        (l.point ? !(distance(pose,l.point)<=48) : tile(pose)!==l.tile || pose.objCellId!==l.cell)) {
+      landing=undefined;
+      return;
+    }
+    if (death && l.point) {
+      m.danger[l.tile]=Math.max(m.danger[l.tile] || 0,c.now+REVIEW_MS);
+      c.emit("landing-loss",{key:l.key,ms:elapsed});
+    }
+    l.point ??={objCellId:pose.objCellId,x:pose.x,y:pose.y,z:pose.z};
+    l.last=c.now;
+  }
+  function exposedLanding(key) {
+    const r=m.portals[key], point=outdoorLanding(r?.cell);
+    return !!point && !!r.from && key==="portal:"+r.wcid+":"+tile(r.from) && m.danger[tile(point)]>c.now;
+  }
   // A stopped approach can be followed by a long retreat. Charge only
   // consecutive observed time until free, never spawn a second search
   // or change the risk estimate of a room that was not entered.
@@ -164,6 +190,7 @@ export function portalVisits(c) {
   }
   function paid(e) {
     if (!(e.gain>0 && e.wcid && e.pose?.objCellId)) return;
+    landing=undefined;
     transfers.receipt(e);
     if (lead?.opening) lead.rewarded=true;
     finishWithdrawal("combat");
@@ -315,6 +342,9 @@ export function portalVisits(c) {
     return crossed;
   }
   function landed(g,cell) {
+    const point=g && Number.isSafeInteger(cell) && cell>0 && cell<=0xffffffff && outdoorLanding(cell);
+    landing=point && g.key==="portal:"+g.wcid+":"+tile(g) && g.objCellId!==cell ?
+      {tile:tile(point),cell,key:g.key,wcid:g.wcid,at:c.now,last:c.now,life:m.metrics.deaths} : undefined;
     transfers.crossing(trip,g,cell,local);
     finishWithdrawal("transfer");
     views.clear();
@@ -350,6 +380,7 @@ export function portalVisits(c) {
         {approachXp:search.earned,approachPaid:search.paid})});
   }
   function observe(pose,hp,stamina,quiet,withdrawing=false,defender) {
+    if (landing) nearLanding(pose);
     transfers.follow(pose,hp);
     if (!trip) {
       trip=transfers.rejoin(pose,hp,quiet && !withdrawing);
@@ -432,6 +463,10 @@ export function portalVisits(c) {
       rate:pace(trip.xp,c.now-trip.start),comparison:Math.round(trip.comparison)});
   }
   function caution(death=false,foe,cost) {
+    if (death && landing) {
+      nearLanding(c.bot.host.snap?.pose,true);
+      landing=undefined;
+    }
     transfers.caution(death);
     if (lead) endSearch("danger",foe);
     m.cooldown.surveyPortal=c.now+120000;
@@ -662,6 +697,8 @@ export function portalVisits(c) {
   function measureSearch(pose,hp,stamina,quiet,defender) {
     const previous=lead.reading, dt=previous && c.now-previous.at;
     delete lead.reading;
+    if (lead.turnPenalty && (lead.turnPenalty!==c.lastPenalty || m.vitae!==lead.turnPenalty))
+      delete lead.turnPenalty;
     if (pose.cellResolved===false || staleLead()) return;
     const p=portalView(m.portals[lead.key]?.from || m.discovery.openings?.[lead.key]);
     if (!p) return;
@@ -861,6 +898,12 @@ export function portalVisits(c) {
     const p=lead?.inspect && m.discovery.openings?.[lead.key];
     if (p && p.checked===lead.start) p.inspectionSpent=true;
   }
+  function canTurn(returning,sample) {
+    if (c.lastPenalty===0) return m.vitae===0;
+    return returning && lead.turnPenalty>0 && c.lastPenalty===lead.turnPenalty &&
+      m.vitae===lead.turnPenalty && sample.hp>=.98 && m.recoveringSince==null &&
+      c.pack?.().kitUses>=12 && c.clearForReturnTurn?.();
+  }
   // A remembered appraisal supplies a bearing, never a portal action.
   // Reacquire the actual object under a fresh appraisal to attempt use.
   function direction(pose,track,eligible,continueOnly=false,committedField=false) {
@@ -936,8 +979,8 @@ export function portalVisits(c) {
       if ((r.retraceSince!=null || returning) && !lead.sidestepped && !lead.checks &&
           lead.closest>144 && r.d<=lead.best+72 && c.now-since>=12000 &&
           c.now-lead.at-lead.defending<=70000 && c.now-lead.start+20000<lead.budget &&
-          c.lastPenalty===0 && m.vitae===0 && sample?.at===c.now && sample.quiet &&
-          sample.hp>=.95 && sample.stamina>=.8 && !m.pending) {
+          sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 && !m.pending &&
+          canTurn(returning,sample)) {
         r.circuitSince=since;
         r.bestGap=lead.best;
       }
@@ -1011,6 +1054,10 @@ export function portalVisits(c) {
       ...(!best.repeat && !best.allowance && best.d>144 &&
         {opening:db.openings[best.key],appraised:m.portalFacts[best.key].at,scoutMs:0}),
       ...(best.allowance && {fieldSurvey:true,penalty:c.lastPenalty}),
+      // Only a paid return already justified at this penalty can
+      // change course under it. Never upgrade a survey or transfer.
+      ...(best.repeat && !best.transfer && !best.allowance && c.lastPenalty>0 &&
+        m.vitae===c.lastPenalty && {turnPenalty:c.lastPenalty}),
       ...(best.inspect && {inspect:true}),
       outside:outdoorRate(),
       ...(best.transfer && {transfer:true}),
@@ -1161,6 +1208,6 @@ export function portalVisits(c) {
     inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
     rejoined:()=>!!trip?.loops,
     comparingExits:pose=>!!trip && sameInterior(trip.cell,pose) && transfers.comparing(trip,true),
-    exitPreference:p=>transfers.rank(trip,p),
+    exposedLanding,exitPreference:p=>transfers.rank(trip,p),
     sightings:()=>views.keys(),forget:key=>views.delete(key)};
 }

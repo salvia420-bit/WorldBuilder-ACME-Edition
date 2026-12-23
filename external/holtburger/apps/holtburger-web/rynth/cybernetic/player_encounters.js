@@ -81,6 +81,16 @@ const valid=(row,now,level,opponent)=>row && now>=row.at && now-row.at<STALE &&
   (!opponent || !row.enemy || opponent===row.enemy);
 export {valid as currentEncounter};
 
+// The rolling profile can span several nearby levels. Exact-level
+// decisions must be able to earn new evidence even when the player
+// keeps meeting the same type. Never relabel the earlier bouts.
+export function levelEncounter(row,level) {
+  if (!(level>0) || !row) return;
+  if (row.level===level) return row;
+  const r=row.current;
+  if (r?.level===level && r.at===row.at && r.enemy===row.enemy && r.v?.length===fields.length) return r;
+}
+
 // Time starts with a direct outdoor decision and ends at a matched win.
 // Separate walking from fighting. Only the walking model is pooled
 // across opponents. Keep constant storage, including the weight decay.
@@ -114,9 +124,9 @@ function estimate(base,row,d,now) {
   const ms=move+fight;
   return Number.isFinite(ms) && ms>=500 ? Math.round(ms) : undefined;
 }
-function update(table,key,now,level,enemy,fight) {
+function update(table,key,now,level,enemy,fight,exact=false) {
   let row=table[key];
-  if (!valid(row,now,level,enemy)) row={level,enemy:enemy || 0,v:blank()};
+  if (!valid(row,now,level,enemy) || exact && row.level!==level) row={level,enemy:enemy || 0,v:blank()};
   else if (!row.enemy && enemy) row.enemy=enemy;
   const v=row.v;
   if (v[index.bouts]>=32) {
@@ -125,7 +135,7 @@ function update(table,key,now,level,enemy,fight) {
     for (const mode in row.sources) age(row.sources[mode],sourcePairs);
   }
   for (let i=0;i<v.length;i++) v[i]+=fight.v[i];
-  learnRisk(row,fight);
+  if (!exact) learnRisk(row,fight);
   for (const mode in fight.sources) {
     const a=(row.sources ??= {})[mode] ??= emptySource(), b=fight.sources[mode];
     for (let i=0;i<a.length;i++) a[i]+=b[i];
@@ -594,12 +604,19 @@ export function encounters(c,onAttack) {
     }
     const row=update(db.profiles,key,c.now,f.level,f.enemy,f);
     const base=update(db.baselines,f.mode,c.now,f.level,0,f);
+    // Keep just one extra vector when the broader record predates
+    // this level. It shares neither totals nor risk estimates.
+    const local=row.level===f.level ? row : update(row,"current",c.now,f.level,f.enemy,f,true);
+    if (local===row && row.current) delete row.current;
     const group=inCompany(row,f,c.now);
     // A quiet loss of the lock, an evade, or a hit in another channel
     // cannot renew a warning about a previous damaging withdrawal.
-    if (result==="retreats" && f.struck && !f.switched && row.level===f.level && row.enemy>0)
-      Object.assign(row.withdrewAt ??= {},f.struck);
-    if (result==="wins" || result==="deaths") delete row.withdrewAt;
+    if (result==="retreats" && f.struck && !f.switched && local.enemy>0)
+      Object.assign(local.withdrewAt ??= {},f.struck);
+    if (result==="wins" || result==="deaths") {
+      delete row.withdrewAt;
+      if (local!==row) delete local.withdrewAt;
+    }
     if (result==="retreats") flight={at:c.now,row,base,guid:f.guid,wcid:f.wcid,
       mixed:f.group!==1 || !f.guid || !(max>0 && hp>0 && hp<=max && max===f.max),
       peak:f.peak,peakAt:f.peakAt,max,hp,low:hp,previous:hp,spent:0,
@@ -609,7 +626,7 @@ export function encounters(c,onAttack) {
       (v[index.landed] || v[index.evaded] || v[index.resisted] || v[index.missed] || v[index.terrain]) ?
       f.sample : undefined;
     if (sample && result!=="wins") c.investment?.battle(sample,0,v[index.ms]);
-    if (result==="wins") lastWin={row,base,group,sample,at:c.now,wcid:f.wcid,ms:v[index.ms],walk:f.walk,
+    if (result==="wins") lastWin={row,local,base,group,sample,at:c.now,wcid:f.wcid,ms:v[index.ms],walk:f.walk,
       measured:f.enemy>0 && f.enemy===row.enemy};
   }
   // Moving out of reach is not the end of an exchange. Keep the
@@ -723,13 +740,16 @@ export function encounters(c,onAttack) {
     if (win.group) { win.group.paid++; win.group.xp+=e.gain; }
     if (win.measured) {
       win.row.paidMeasured=(win.row.paidMeasured || 0)+1;
-      if (win.row.level===c.stats?.level && win.row.enemy>=.8*win.row.level &&
-          win.row.enemy<=1.2*win.row.level && !m.types?.[win.wcid]?.variable)
+      const local=win.local;
+      if (local!==win.row) local.paidMeasured=(local.paidMeasured || 0)+1;
+      if (local.level===c.stats?.level && local.enemy>=.8*local.level &&
+          local.enemy<=1.2*local.level && !m.types?.[win.wcid]?.variable)
         win.base.peer={id:win.wcid,at:win.at};
     }
     if (win.measured && win.sample) c.investment?.battle(win.sample,e.gain,win.ms);
     timedWin(win,c.now);
-    for (const {v} of [win.row,win.base]) {
+    const rows=win.local===win.row ? [win.row,win.base] : [win.row,win.base,win.local];
+    for (const {v} of rows) {
       v[index.paid]++; v[index.xp]+=e.gain; v[index.paidMs]+=win.ms;
     }
   }
@@ -743,7 +763,7 @@ export function encounters(c,onAttack) {
   // the very reserve we are looking for. Check all bouts in this style.
   function cheapWins(wcid,level,since) {
     const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
-    const row=db.profiles[keyOf(wcid,mode)],v=row?.v;
+    const row=levelEncounter(db.profiles[keyOf(wcid,mode)],c.stats?.level),v=row?.v;
     return !!(mode && v && row.level===c.stats?.level && level>0 && row.enemy===level &&
       row.at>since && row.at<=c.now && v[index.bouts]>=3 && v[index.bouts]===v[index.wins] &&
       v[index.bouts]===v[index.paid] && !v[index.danger] && !v[index.health] &&
@@ -756,7 +776,7 @@ export function encounters(c,onAttack) {
     const mode=modeOf(h.GetCurrentCombatMode?.()) || modeOf(combat.mode);
     const level=c.stats?.level, seen=m.types?.[wcid];
     if (!(mode && level>0 && seen?.level>=.8*level && seen.level<=1.2*level && !seen.variable)) return false;
-    const row=db.profiles[keyOf(wcid,mode)], base=db.baselines[mode];
+    const row=levelEncounter(db.profiles[keyOf(wcid,mode)],level), base=db.baselines[mode];
     if (!valid(row,c.now,level,seen.level) || !valid(base,c.now,level) ||
         row.enemy!==seen.level || row.level!==level || !(row.paidMeasured>=1)) return false;
     const r=encounterTotals(row), b=encounterTotals(base);
@@ -766,7 +786,7 @@ export function encounters(c,onAttack) {
   }
   function withdrawals(actor,interrupted=false) {
     const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
-    const row=db.profiles[keyOf(actor.wcid,mode)];
+    const row=levelEncounter(db.profiles[keyOf(actor.wcid,mode)],c.stats?.level);
     if (mode && valid(row,c.now,c.stats?.level,actor.level ?? actor.estimate) &&
         row.level===c.stats.level && row.v[index.retreats]>0 &&
         row.v[index.retreats]+(interrupted?row.v[index.lost]:0)===row.v[index.bouts] &&

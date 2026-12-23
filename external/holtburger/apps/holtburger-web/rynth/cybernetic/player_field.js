@@ -1,4 +1,4 @@
-import { isEnvCellId, landblockOf, worldXY } from "../nav_frame.js";
+import { isEnvCellId, landblockOf, worldToOutdoorCell, worldXY } from "../nav_frame.js";
 import { MinHeap } from "../indoor_router.js";
 import { openSea, crossesSea } from "../../app/terrain_water.js";
 import { distance, emptyTrail, outdoorTile, trailOverlap } from "./trail.js";
@@ -300,7 +300,7 @@ function earlierBearing(route,now,since,x,y,avoid) {
 export function interruptedApproaches() {
   const recent=new Map();
   const turns=[], stalls=[];
-  let heading, route, pocket, retry=0;
+  let heading, route, pocket, retry=0, nextTurn=0;
   function clearAll() {
     recent.clear();
     turns.length=0;
@@ -308,7 +308,7 @@ export function interruptedApproaches() {
     heading=undefined;
     route=undefined;
     pocket=undefined;
-    retry=0;
+    retry=nextTurn=0;
   }
   // Charge a return only once we have actually walked out. A single
   // turn, even at a dangerous sighting, cannot start this preference.
@@ -391,7 +391,7 @@ export function interruptedApproaches() {
   // Distinguish repeated movement around a small pocket from slow
   // progress on a winding route. A failed approach is evidence about
   // direction only. It never becomes a permanent obstacle.
-  function departure(now,pose,first,ranked,m,track,session,clear) {
+  function departure(now,pose,first,ranked,m,track,session,clear,refine) {
     const map=m.discovery?.blocks;
     const since=Math.max(map?.last ?? now,m.economy?.productive ?? m.metrics?.lastXpMs ?? now);
     if (!map?.words || now-since<90000 || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
@@ -420,7 +420,27 @@ export function interruptedApproaches() {
     if (!guide) route=undefined;
     if (!guide && !heading && (blocked.length<2 || !circling)) return;
     let best,score=-Infinity,aim,back,preference=-Infinity;
-    for (const q of ranked) {
+    let repeating=false, extra=false, short=false;
+    function* steps() {
+      yield* ranked;
+      // A wide scout can close on danger even when a shorter sideways
+      // step is clear. Only spend another search on a measured loop
+      // without a good full step or a way back along the earlier walk.
+      if (!refine || !circling || blocked.length<4 || now<nextTurn || back ||
+          best && !repeating || !Number.isFinite(first.bearing)) return;
+      nextTurn=now+15000;
+      extra=true;
+      const candidates=[];
+      for (let i=0;i<12;i++) {
+        const bearing=(first.bearing+(i+.5)*Math.PI/6)%(2*Math.PI);
+        const a=x+24*Math.cos(bearing), b=y+24*Math.sin(bearing);
+        if (Math.min(a,b)<0 || Math.max(a,b)>=outdoorSpan) continue;
+        const p=worldToOutdoorCell(a,b,pose.z);
+        if (p.lb!==pose.objCellId) candidates.push({objCellId:p.lb,x:p.x,y:p.y,z:p.z,bearing});
+      }
+      yield* refine(candidates);
+    }
+    for (const q of steps()) {
       if (q.kind!=="scout" || q.guid || q.objective || q.contact || q.interaction || q.refuge ||
           q.outing || q.departure || q.plan || q.relief || q.streetStep || q.returnPortal ||
           q.avoid || q.hazard || q.narrow || q.exposed || q.crowded || q.closeGroup ||
@@ -441,8 +461,13 @@ export function interruptedApproaches() {
       const follow=heading ? (dx*heading.dx+dy*heading.dy)*44 : 0;
       const prior=Math.max(-12,Math.min(12,(q.score || 0)*.25))-Math.min(120,repeat*75);
       const value=(novel?150:0)+follow-2*overlap+prior;
-      if (value>score) {best=q;score=value;aim={dx,dy};}
-      if (guide && !novel && repeat<.5) {
+      if (extra && repeat>=.5) continue;
+      if (value>score) {
+        best=q;score=value;aim={dx,dy};
+        repeating=!novel && (repeat>=.5 || overlap>=42);
+        short=extra;
+      }
+      if (!extra && guide && !novel && repeat<.5) {
         const gain=Math.hypot(guide.x-x,guide.y-y)-Math.hypot(guide.x-a,guide.y-b);
         const price=gain-.15*overlap+prior;
         if (gain>=.3*d && price>preference) {preference=price;back=q;}
@@ -477,6 +502,7 @@ export function interruptedApproaches() {
     const exhausted=!route && now-since>=300000 && nearby.length>=4 && now-nearby.at(-1).at<=30000 &&
       !first.frontier?.continuing && knownBlock(map,landblockOf(best.objCellId));
     return {...best,detourHeading:{walked:Math.round(walked),net:Math.round(net),
+      ...(extra && {refined:true,short}),
       ...(back && {backtrack:guide.left}),
       ...(exhausted && {stalls:nearby.length,span:now-nearby[0].at}),
       interrupted:blocked.length,changed:first!==best}};
