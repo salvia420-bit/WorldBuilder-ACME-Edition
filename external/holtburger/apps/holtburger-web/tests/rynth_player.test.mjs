@@ -32409,3 +32409,100 @@ test("newly witnessed inactivity ends the same remote search without muting anot
   assert.deepEqual(calls,[]);
   c.detach();
 });
+
+function shaftScene(mode="clear",angle=0) {
+  const thin=lower+1, floor=2.8, rim=floor-.3;
+  const steps=Array.from({length:6},(_,i)=>panel(-1.5+.5*i,mode==="away" ? 2 : -1,.5,2,
+    .4*(i+1)+(mode==="first" && i===0 ? .09 : .05)));
+  if (mode==="gap") steps.splice(3,1);
+  const {wasm,fetches}=stairScene(steps,{angle,broken:mode==="missing"});
+  const fetch=wasm.fetchEnvCellsInLandblock;
+  const hatch=(id,z,sign)=>[id,9610,3466,z,0,0,sign,0,z];
+  wasm.fetchEnvCellsInLandblock=async()=>{
+    const [a,b]=await fetch();
+    a.takeMesh=()=>({bbox:[-6,-13,0,6,1,rim],positions:panel(-6,-13,12,14,0),
+      normals:Array(6).fill([0,0,1]).flat()});
+    a.takePortalCellIds=b.takePortalCellIds=()=>[thin];
+    a.takePortalDoorways=()=>hatch(thin,rim,1);
+    b.cellOriginZ=floor;
+    b.takePortalDoorways=()=>mode==="one way" ? [] : hatch(thin,floor,-1);
+    if (mode==="empty") b.takeMesh=()=>null;
+    const c={cellId:thin,cellOriginX:9610,cellOriginY:3466,cellOriginZ:rim,
+      takePortalCellIds:()=>[upper,lower],
+      takePortalDoorways:()=>[...hatch(lower,rim,-1),...hatch(upper,floor,1)]};
+    return [a,b,c];
+  };
+  if (mode==="unavailable") delete wasm.fetch_model_mesh;
+  return {wasm,fetches,thin};
+}
+
+test("a measured flight through a thin ceiling cell reaches the actual floor in either direction",async()=>{
+  const {findPath,toLegs}=await import("../rynth/indoor_router.js");
+  for (const angle of [0,.37,-Math.PI/2]) {
+    const {wasm,fetches,thin}=shaftScene("clear",angle);
+    const graph=await playerGraph(lower,wasm);
+    const cells=findPath(graph,lower,upper,{bodySized:true});
+    assert.deepEqual(cells,[lower,thin,upper]);
+    const options={doorways:true,lastCentre:false};
+    const up=toLegs(graph,cells,options);
+    const down=toLegs(graph,[...cells].reverse(),options);
+    assert.deepEqual(up,down.reverse());
+    assert.ok(up.length>=3 && up.every(p=>p.stair));
+    assert.ok(up[0].landing && up.at(-1).landing);
+    assert.deepEqual([up[0].lb,up.at(-1).lb],[lower,upper]);
+    assert.deepEqual([up[0].z,up.at(-1).z],[0,2.8]);
+    assert.ok(up.every((p,i)=>!i || p.z>up[i-1].z));
+    assert.deepEqual(fetches,[987654]);
+    const direct=route(graph,downPose,{...upPose,z:2.8,kind:"talk"});
+    assert.deepEqual(direct.slice(0,-1),up);
+    assert.equal(direct.at(-1).lb,upper);
+  }
+});
+
+test("a distant floor centre cannot make an unsupported vertical opening walkable",async()=>{
+  for (const mode of ["gap","first","away","empty","one way","missing","unavailable"]) {
+    const {wasm}=shaftScene(mode);
+    const graph=await playerGraph(lower,wasm);
+    assert.equal(route(graph,downPose,upPose),null,mode);
+    assert.equal(route(graph,upPose,downPose),null,mode);
+  }
+});
+
+test("sustained attack indications allow a clear scout heading only after verified closing motion",()=>{
+  for (const mode of ["closing","far fast","single pressure","change","replaced","uncertain",
+      "stale","slow","instant","static","player motion","unresolved","within trials","second threat"]) {
+    const row={wcid:9080,flags:20,level:87,distance:mode==="far fast"?46:33};
+    const rows={93:row};
+    if (mode==="second threat") rows[94]={wcid:9081,flags:20,level:56,distance:-16};
+    if (mode==="within trials") row.level=65;
+    const {c,step,now,tick,events,combat,memory:m,pose}=freeExplorer(0,rows);
+    if (mode==="uncertain") {
+      m.types[row.wcid]={level:87,at:now-4000};
+      row.level=0;
+    }
+    m.bearing=Math.PI/2;
+    if (mode!=="single pressure") combat.attacker=54;
+    if (mode==="unresolved") pose.cellResolved=false;
+    tick(now-(mode==="stale"?1700:500));
+    pose.cellResolved=true;
+    combat.attacker=54;
+    if (mode==="change") row.level++;
+    if (mode==="replaced") row.wcid++;
+    if (mode==="player motion") pose.x+=5;
+    row.distance=mode==="static"?33:mode==="far fast"?41:mode==="slow"?32:mode==="instant"?19:28;
+    step(now);
+    const turn=c.goal?.clearanceTurn;
+    const closing=["closing","far fast"].includes(mode);
+    assert.equal(!!turn,closing,mode);
+    if (closing) {
+      assert.equal(c.goal.kind,"scout");
+      assert.equal(turn.underPressure,true);
+      assert.equal(turn.approaching,true);
+      assert.equal(turn.estimated,false);
+      assert.ok(turn.after>=75 && turn.after-turn.before>=19);
+      assert.equal(!!combat.locked,false);
+      assert.equal(events.some(e=>e.type==="retreat"),false);
+    }
+    c.detach();
+  }
+});

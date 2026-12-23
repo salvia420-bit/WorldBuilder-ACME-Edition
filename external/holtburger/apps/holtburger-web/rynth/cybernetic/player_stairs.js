@@ -61,7 +61,7 @@ function floor(room,z) {
 // A flight can end exactly at a wall opening. In that case line up on
 // the neighbouring floor before starting the flight. An empty upper
 // shaft without a supported approach is not a landing.
-function landing(graph,id,edge,z) {
+function landing(graph,id,edge,z,offset=1) {
   const room=graph.get(id);
   let cell=id;
   for (const door of room.doors || []) {
@@ -76,7 +76,7 @@ function landing(graph,id,edge,z) {
     break;
   }
   if (cell===id && !floor(room,z)) return;
-  return {cell,x:edge.at.x+edge.x,y:edge.at.y+edge.y,z,landing:true};
+  return {cell,x:edge.at.x+offset*edge.x,y:edge.at.y+offset*edge.y,z,landing:true};
 }
 
 // Keep bends and changes of grade. A straight run needs only a few
@@ -93,12 +93,14 @@ function waypoints(points) {
   return [...out,points.at(-1)];
 }
 
-function measure(graph,low,high,patches) {
+function measure(graph,low,high,patches,hatch) {
   const bottom=graph.get(low).pos.z,top=graph.get(high).pos.z;
   const queue=[],seen=new Set();
   for (const patch of patches) for (const edge of patch.edges) {
-    if (edge.at.z<bottom-SEAM || edge.at.z>bottom+STEP) continue;
-    const foot=landing(graph,low,edge,bottom);
+    // A trim lip on the model can sit just above the floor. Keep the
+    // normal riser limit between treads, including inside a narrow shaft.
+    if (edge.at.z<bottom-SEAM || edge.at.z>bottom+STEP+(hatch?SEAM:0)) continue;
+    const foot=landing(graph,low,edge,bottom,hatch ? .75 : 1);
     if (foot) queue.push({patch,entry:edge,points:[foot]});
   }
   let best, error=Infinity;
@@ -109,7 +111,11 @@ function measure(graph,low,high,patches) {
       const remaining=Math.abs(exit.at.z-top);
       if (remaining<=STEP && remaining<error) {
         const head=landing(graph,high,exit,top);
-        if (head) { best=[...path,head]; error=remaining; }
+        if (head && (!hatch || path[0].cell===low && head.cell===high &&
+            path.some(p=>!p.landing && gap(p,hatch)<=WIDTH/2))) {
+          best=[...path,head];
+          error=remaining;
+        }
       }
       for (const next of patches) {
         if (next===patch) continue;
@@ -126,13 +132,33 @@ function measure(graph,low,high,patches) {
   return best && waypoints(best);
 }
 
+function aperture(a,b,low,high) {
+  const up=a.doors?.find(d=>d.other===high && d.normal.z>.99 && d.height<.05);
+  const down=b.doors?.find(d=>d.other===low && d.normal.z<-.99 && d.height<.05);
+  if (up && down && !up.passage && !down.passage && same(up.at,down.at) &&
+      Math.abs(up.at.z-b.pos.z)<.12) return up.at;
+}
+// Some stairwells have a thin empty cell between two horizontal openings.
+// Its centre is above the flight. Only a pair of matching openings and a
+// supported upper floor can nominate it for measurement.
 function opening(graph,low,high) {
   const a=graph.get(low),b=graph.get(high);
   if (!a || !b || !(b.pos.z-a.pos.z>=1) || !floor(a,a.pos.z) ||
-      !b.neighbors.includes(low) || !isDropEdge(a,b)) return;
-  const up=a.doors?.find(d=>d.other===high && d.normal.z>.99 && d.height<.05);
-  const down=b.doors?.find(d=>d.other===low && d.normal.z<-.99 && d.height<.05);
-  if (up && down && same(up.at,down.at) && Math.abs(up.at.z-b.pos.z)<.12) return up.at;
+      !b.neighbors.includes(low)) return;
+  const at=aperture(a,b,low,high);
+  if (!at) return;
+  if (b.floorZMin==null && b.floorZMax==null && b.neighbors.length===2 &&
+      !b.exits.length && b.doors.length===2) {
+    const top=b.neighbors.find(id=>id!==low),room=graph.get(top);
+    const cap=b.doors.find(d=>d.other===top && d.normal.z>.99 && d.height<.05);
+    if (cap && cap.at.z>at.z && cap.at.z-at.z<=STEP) {
+      const hatch=room?.neighbors.includes(high) && floor(room,room.pos.z) &&
+        aperture(b,room,high,top);
+      if (hatch && gap(at,hatch)<SEAM) return {at:hatch,top,hatch};
+      return {unsupported:true};
+    }
+  }
+  if (isDropEdge(a,b)) return {at,top:high};
 }
 
 function candidate(p) {
@@ -155,7 +181,7 @@ function spans(p,bottom,at) {
 // several landblocks. Fetch sequentially and never retain wasm handles.
 export async function playerGraph(cell,wasm,emit) {
   const fetchCells=wasm?.fetchEnvCellsInLandblock,fetchModel=wasm?.fetch_model_mesh;
-  if (!fetchCells || !fetchModel)
+  if (!fetchCells)
     return buildStitchedGraphFromWasm(cell,{fetchEnvCells:fetchCells});
   const parts=new Map();
   let count=0;
@@ -164,7 +190,7 @@ export async function playerGraph(cell,wasm,emit) {
     for (const row of cells || []) {
       let models;
       try {
-        if (count>=512) break;
+        if (!fetchModel || count>=512) break;
         models=row.takeStaticObjects?.();
         const placements=[];
         for (const model of models || []) {
@@ -182,9 +208,12 @@ export async function playerGraph(cell,wasm,emit) {
   const cache=new Map();
   let found=0,checks=0;
   for (const [low,a] of graph) for (const high of a.neighbors) {
-    const at=opening(graph,low,high);
-    if (!at) continue;
-    for (const p of [...(parts.get(low)||[]),...(parts.get(high)||[])]) {
+    const span=opening(graph,low,high);
+    if (!span) continue;
+    const {at,top,hatch}=span;
+    const models=span.unsupported ? [] : [...(parts.get(low)||[]),...(parts.get(high)||[])];
+    if (hatch) models.push(...(parts.get(top)||[]));
+    for (const p of models) {
       if (!spans(p,a.pos.z,at) || checks++>=64) continue;
       if (!cache.has(p.did)) {
         if (cache.size>=24) continue;
@@ -199,7 +228,7 @@ export async function playerGraph(cell,wasm,emit) {
       }
       const vertices=cache.get(p.did);
       if (!vertices) continue;
-      const points=measure(graph,low,high,surfaces(vertices,p));
+      const points=measure(graph,low,top,surfaces(vertices,p),hatch);
       if (!points) continue;
       const b=graph.get(high);
       a.cellId=low; b.cellId=high;
@@ -207,6 +236,13 @@ export async function playerGraph(cell,wasm,emit) {
       (b.stairs??=new Map()).set(low,points.slice().reverse());
       found++;
       break;
+    }
+    // A long room can put its centre far enough from the hole to look
+    // like a slope. Never route through a verified shaft on that alone.
+    if (span.unsupported || hatch && !a.stairs?.has(high)) {
+      const b=graph.get(high);
+      a.neighbors=a.neighbors.filter(id=>id!==high);
+      b.neighbors=b.neighbors.filter(id=>id!==low);
     }
   }
   // Avoid routing across the empty space over the stairs via another

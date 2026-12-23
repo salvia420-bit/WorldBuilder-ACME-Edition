@@ -805,12 +805,15 @@ export function drivePlayer(c) {
           const gap=c.now-previousSurvey;
           row.resolvedNear=true;
           if (pressed) row.pressureAt=c.now;
-          else if (prior?.resolvedNear && prior.at===previousSurvey && prior.wcid===wcid && gap>0 && gap<=1500) {
-            if (prior.pressureAt!=null && prior.pressureAt<=prior.at && c.now-prior.pressureAt<10000)
+          if (prior?.resolvedNear && prior.at===previousSurvey && prior.wcid===wcid && gap>0 && gap<=1500) {
+            if (!pressed && prior.pressureAt!=null && prior.pressureAt<=prior.at && c.now-prior.pressureAt<10000)
               row.pressureAt=prior.pressureAt;
             const gain=distance(pose,prior)-row.distance;
-            if (gap>=200 && gain>=.5 && gain<=.02*gap && row.distance-4000*gain/gap<12)
-              row.approaching=true;
+            if (gap>=200 && gain>=.5 && gain<=.02*gap && row.distance-4000*gain/gap<12) {
+              if (!pressed) row.approaching=true;
+              else if (prior.pressureAt===prior.at && row.level>0 && prior.level===row.level)
+                row.closingUnderPressure=true;
+            }
           }
         }
         seen.set(guid,{...row,askedAt,label:h.TryGetObjectName?.(guid)?.toLowerCase()});
@@ -967,8 +970,12 @@ export function drivePlayer(c) {
     // A very close sighting can warrant turning away without any
     // evidence of an attack. Never assign blame or change a fight.
     const limit=trialCeiling(m.level);
-    closingFoe=freePull() && m.level>0 && hard.find(p=>p.resolvedNear &&
-      (p.distance<=12 || p.approaching && p.distance<=24) && beyondTrials(p,limit));
+    // The attack indicator can outlast an encounter. While it persists,
+    // compare only consecutive direct sightings of a closing creature.
+    // This can change the heading of a free walk, never select a target.
+    closingFoe=m.level>0 && !combat.locked && !escape && hard.find(p=>p.resolvedNear &&
+      (pressed ? p.closingUnderPressure && p.level>limit :
+        (p.distance<=12 || p.approaching && p.distance<=24) && beyondTrials(p,limit)));
     if (freePull()) interruptedWalks.observe(c.now,pose,live,hard);
     else interruptedWalks.clear();
     book.scan(c.now,items,known);
@@ -1098,7 +1105,7 @@ export function drivePlayer(c) {
     return {creatures:threats.length,peers:threats.filter(p=>p.level>=m.level*.8 && p.level<=m.level*1.2).length,
       ...(aboveEstimate && {aboveEstimate}),
       ...(closingFoe && {clearance:{metres:Math.ceil(closingFoe.distance),
-        approaching:!!closingFoe.approaching,estimated:!closingFoe.level}}),
+        approaching:!!(closingFoe.approaching || closingFoe.closingUnderPressure),estimated:!closingFoe.level}}),
       ...(unreadableNearDanger && {unreadableNearDanger}),
       ...(m.vitae>0 && {vitae:m.vitae}),
       ...(companyRisk.length && {peerGroup:companyRisk.length}),
@@ -3704,8 +3711,9 @@ export function drivePlayer(c) {
     }
     // Legacy contact forecasts remain in the replay diagnostics. Only
     // measured rates can re-order free economic opportunities here.
-    const freeChoice=optional && !combat.locked && !combat.underAttack() && !rest && !shop &&
+    const freeStep=optional && !combat.locked && !rest && !shop &&
       !m.pending && !m.discovery.outing && !busyLoot() && !social.lootTask() && !returning;
+    const freeChoice=freeStep && !combat.underAttack();
     const run=m.discovery.smaller;
     const intent=freeChoice && fieldPlan.intent({health:hp(),stamina:stam(),vitae:c.lastPenalty,
       stock:stock.kitUses+(carriedHealth?1:0)});
@@ -3891,7 +3899,8 @@ export function drivePlayer(c) {
           !crossings(pose,q,live.filter(p=>p.kind==="creature" && !levelOf(p)),24) &&
           !crossesOpening(pose,q,openings),refine) || g;
     }
-    if (closingFoe && closingFoe.at===c.now && freeChoice && !preparing && !interested() && !loading &&
+    if (closingFoe && closingFoe.at===c.now && freeStep && (freeChoice || closingFoe.closingUnderPressure) &&
+        !preparing && !interested() && !loading &&
         g?.kind==="scout" && fieldWalk(g) && !g.relief && !g.frontier?.entrance &&
         !g.frontier?.supplier && !g.frontier?.fieldReturn && !g.frontier?.continuing) {
       const other=giveRoom(pose,g,ranked,closingFoe,solid);
@@ -4010,7 +4019,9 @@ export function drivePlayer(c) {
     const other=further || first;
     return {...other,clearanceTurn:{metres:Math.ceil(foe.distance),estimated:!foe.level,
       ...(further && {continuation:true}),
-      approaching:!!foe.approaching,before:Math.round(before*100),after:Math.round(away(other)*100)}};
+      ...(foe.closingUnderPressure && {underPressure:true}),
+      approaching:!!(foe.approaching || foe.closingUnderPressure),
+      before:Math.round(before*100),after:Math.round(away(other)*100)}};
   }
   function expired(g,pose) {
     // The default deadline can expire mid-walk on a long indoor route.

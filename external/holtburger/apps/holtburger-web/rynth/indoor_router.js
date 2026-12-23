@@ -664,9 +664,9 @@ export function toLegs(graph, path, opts = {}) {
             ...(p.landing && {landing:true}) });
         continue;
       }
-      // The centre of an open wall can be several metres off the end of
-      // the stairs, behind a rail. Use the measured crossing in both directions.
-      if (d && !d.passage && i+1 < ids.length &&
+      // A measured landing can be across a wall opening or a thin ceiling
+      // cell. Do not double back to the opening after reaching the floor.
+      if (!d?.passage && i+1 < ids.length &&
           (b?.stairs?.get(ids[i+2])?.[0].cell === aId ||
            a?.stairs?.get(ids[i-1])?.[0].cell === bId)) continue;
       const link = a?.floorLinks?.get(bId) ?? b?.floorLinks?.get(aId)?.slice().reverse();
