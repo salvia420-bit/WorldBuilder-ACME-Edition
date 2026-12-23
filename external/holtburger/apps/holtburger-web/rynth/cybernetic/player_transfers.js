@@ -11,7 +11,7 @@ import { REVIEW_MS } from "./player_economy.js";
 const DAY=86400000, MIN=3, LIMIT=32;
 const fresh=(at,now)=>at>=0 && at<=now && now-at<DAY;
 const id=(wcid,cell)=>"portal:"+wcid+":"+cell;
-export function transferBook(c,outdoorLanding) {
+export function transferBook(c,outdoorLanding,slowProgress) {
   const m=c.memory;
 
   // The landing itself can be a quiet patch of ground. Follow one
@@ -269,8 +269,9 @@ export function transferBook(c,outdoorLanding) {
   // field or an exhausted set of doors can remove the incentive.
   function value(key,p,walk=0,budget) {
     const b=m.transfers?.[key];
+    const idle=c.now-m.economy?.productive;
     if (!b || !fresh(b.at,c.now) || c.now-b.at<300000 || !(walk>=0) ||
-        !(c.now-m.economy?.productive>=120000) || c.lastPenalty>5 && !(budget>0) ||
+        !(idle>=0) || c.lastPenalty>5 && !(budget>0) ||
         m.cooldown["seek:"+key]>c.now || m.cooldown[key]>c.now || m.places[key]?.streak) return;
     const r=m.portals[key], v=r?.visit, origin=portalView(r?.from);
     if (!origin || r.at!==b.entered || r.cell!==b.cell || v?.at!==b.at || v.reason!=="returned" ||
@@ -282,6 +283,13 @@ export function transferBook(c,outdoorLanding) {
         p && !(distance(p,r.from)<3)) return;
     const q=count(b.exits,origin);
     if (q.options<MIN || !q.unknown && !q.paid) return;
+    // A trickle of receipts can keep resetting the idle clock. With
+    // no penalty an established interchange can compete when both
+    // outdoor windows trail the player's own sustained pace. Keep
+    // ordinary trials, recovery and returns on their original terms.
+    const pace=idle<120000 && m.vitae===0 && c.lastPenalty===0 && budget==null &&
+      (q.unknown>=MIN || q.paid>0) && slowProgress?.();
+    if (idle<120000 && !pace) return;
     const allowance=Math.min(REVIEW_MS/2,60000*Math.log2(1+q.unknown)+
       30000*Math.log2(1+q.options)+120000*Math.min(2,q.paid));
     const cost=walk+v.inside+v.recovery;
@@ -289,7 +297,7 @@ export function transferBook(c,outdoorLanding) {
     // usual contingency as well as the last observed visit and rest.
     if (budget!=null && !(cost+.3*walk<budget)) return;
     if (!(cost<allowance)) return;
-    return {...q,net:Math.round(allowance-cost)};
+    return {...q,net:Math.round(allowance-cost),...(pace && {pace})};
   }
   // Different portal types can lead into different rooms in one
   // interior. For a third type, require two independent crossings,

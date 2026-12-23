@@ -863,7 +863,7 @@ export function drivePlayer(c) {
     returns=returnRoutes(pose);
     if (c.now-lastSurvey>30000) {
       const treatments=care.pack(known);
-      cap(m.visits,2048); cap(m.types,512); cap(m.vendors,128); cap(m.portals,128);
+      cap(m.visits,2048); cap(m.types,512); cap(m.vendors,128); c.portalBook.trim(m.portals);
       // Scouting can fill the shared history before a shop quote expires.
       // Reserve the last approach (including a failure) inside the same
       // limit for at most 128 recently observed markets. Never invent one.
@@ -2201,6 +2201,12 @@ export function drivePlayer(c) {
       model.caution();
       pinned=undefined;
       escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid,crowdedCare};
+      if (isOutdoorCell(pose.objCellId) && pose.cellResolved!==false) {
+        const close=live.filter(p=>nearbyFoe(p) && p.wcid && p.distance<=12 &&
+          levelOf(p)>Math.max(m.level+1,1.2*m.level)).slice(0,6);
+        escape.run={point:escape.from,at:c.now,range:0,low:health,high:health,loss:0,held:0,
+          max:c.stats.vitals[1].max,close:close.map(p=>[p.guid,p.wcid])};
+      }
       // A fresh kit can have started between two retreats. Retain the
       // original issue context while tracking the active pursuit.
       const careInProgress=m.pending;
@@ -2235,6 +2241,7 @@ export function drivePlayer(c) {
       emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,cause,
         nearby:nearby.length,unknown:nearby.filter(p=>!levelOf(p)).length,
         higher:nearby.filter(p=>levelOf(p)>1.2*m.level).length,
+        estimated:nearby.filter(p=>!p.level && p.estimate>0).length,
         ...(exposedCare && {exposedCare:true}),
         ...(unprotected && {unprotected:true}),
         ...(crowdedCare && {crowdedCare:true}),
@@ -2298,7 +2305,12 @@ export function drivePlayer(c) {
       escape.until+=12000;
       emit("retreat-clearance",{hp:hp(),stamina:stam()});
     }
-    if (escape && (sheltered || c.now>escape.until ||
+    if (escape?.run) running(pose,continuous,health,attacked && pursued);
+    const finished=escape?.finishWalk && (escape.finishWalk!==c.goal || router.state!=="WALK" ||
+      !escape.run || escape.stalled || combat.locked || stam()<.4 ||
+      !m.pending && c.now-escape.run.lastStride>=1500 || exposed(pose,c.goal,live) ||
+      crossesOpening(pose,c.goal,openings));
+    if (escape && (finished || sheltered || c.now>escape.until ||
         distance(escape.from,pose)>30 && !pursued && !attacked && !separate)) {
       // A timeout alone says nothing about whether a walk was attempted.
       // Require both stalled detours, no progress and continuing pressure.
@@ -3343,13 +3355,60 @@ export function drivePlayer(c) {
       ...(preferHop && {headroom:!!turn.headroom})});
     if (turn.step) return [turn.step];
   }
-  c.flightSummary=()=>escape?.shots?{flight:{...escape.shots}}:{};
+  // A stalled runner can be moving again when the withdrawal clock
+  // expires. Credit only time actually lost at the same feet. The
+  // extension can finish the current walk, never start another one.
+  function running(pose,continuous,health,pressed) {
+    const r=escape.run, dt=c.now-r.at, g=c.goal;
+    if (!continuous || dt<0 || dt>1500 || pose.cellResolved===false ||
+        !isOutdoorCell(pose.objCellId) || r.max!==c.stats.vitals[1].max) {
+      delete escape.run;
+      return;
+    }
+    if (!dt) return;
+    const d=distance(pose,r.point), range=distance(pose,escape.from);
+    if (d<.4 && pressed && router.state==="WALK") r.held+=dt;
+    r.low=Math.min(r.low,health);
+    r.high=Math.max(r.high,health);
+    r.loss=Math.max(r.loss,r.high-health);
+    r.outward=range-r.range;
+    r.moving=dt>=200 && d>=.002*dt && d<=.02*dt && r.outward>=.7*d &&
+      Math.abs(pose.z-r.point.z)<=Math.max(.5,.6*d);
+    r.stride=r.moving ? (r.stride || 0)+dt : 0;
+    if (r.moving) r.lastStride=c.now;
+    r.range=range;
+    r.at=c.now;
+    r.point=coord(pose);
+    if (!pressed || escape.extended || c.now<=escape.until || c.now-escape.until>1000 ||
+        escape.stalled || !r.moving || !(r.held>=2000 && range>30 && r.loss>=.2*r.max) ||
+        combat.locked || !(hp()<.8 && stam()>=.5) || !study.hitAfter(c.now-6000,6000) ||
+        !fieldWalk(g) || !g.moving || router.state!=="WALK" || router.leg!==router.route.length-1 ||
+        !(distance(pose,g)>=5) || exposed(pose,g,live) || crossesOpening(pose,g,openings) ||
+        !live.some(p=>nearbyFoe(p) && p.distance<=24 && levelOf(p)>Math.max(m.level+1,1.2*m.level) &&
+          r.close.some(([id,type])=>p.guid===id && p.wcid===type))) return;
+    const ms=Math.min(6000,r.held);
+    escape.extended=true;
+    escape.finishWalk=g;
+    escape.until+=ms;
+    emit("retreat-progress",{ms,range:Math.round(range),low:r.low,health});
+  }
+  c.flightSummary=()=>{
+    const r=escape?.run;
+    return {...(escape?.shots && {flight:{...escape.shots}}),
+      ...(r && {run:{heldMs:r.held,range:Math.round(r.range),low:r.low,max:r.max,loss:r.loss,
+        ...(escape.finishWalk && {continued:true})}})};
+  };
 
   // A raw sidestep cancels MoveTo. Keep the router as the sole mover
   // and limit a turn to two temporary legs, then the original course.
   function avoidShot(g,pose,remaining) {
     if (!escape || !remaining.length || !anchor || !isOutdoorCell(pose.objCellId) ||
-        !isOutdoorCell(anchor.objCellId) || g.detours || escape.stalled) return;
+        !isOutdoorCell(anchor.objCellId) || escape.stalled) return;
+    // A completed detour is not a permanent bar on dodging. First
+    // require a sustained outward stride on the original clear leg.
+    if (g.detours && !escape.arc && !(escape.run?.at===c.now && escape.run.stride>=750 &&
+        remaining.length===1 && fieldWalk(g) && !exposed(pose,g,live) &&
+        !crossesOpening(pose,g,openings))) return;
     const [x,y]=xy(pose);
     const arc=escape.arc;
     if (arc) {
@@ -3495,6 +3554,7 @@ export function drivePlayer(c) {
   }
   function walk(pose) {
     if (c.goal && expired(c.goal,pose)) c.finish("timeout");
+    if (escape?.finishWalk && escape.finishWalk!==c.goal) return;
     if (!c.goal && !escape && !loading && !returns.length && !blocked("recall") && !combat.locked && !combat.underAttack() &&
         !social.interested(committed) && clearSpot(pose) && model.stranded(tile(pose)) &&
         typeof h.RecallToLifestone==="function") {

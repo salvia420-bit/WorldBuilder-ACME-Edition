@@ -24,7 +24,7 @@ export function outdoorLanding(cell) {
 export function portalVisits(c) {
   const m=c.memory;
   const expeditions=expeditionBook(c);
-  const transfers=transferBook(c,outdoorLanding);
+  const transfers=transferBook(c,outdoorLanding,slowProgress);
   let trip, local, since, lead, withdrawal, doorway, buckets=[];
   // A stopped approach can be followed by a long retreat. Charge only
   // consecutive observed time until free, never spawn a second search

@@ -45,6 +45,45 @@ function properties(h,p,a) {
 
 export function portalAppraisals(c) {
   const h=c.bot.host, m=c.memory;
+  // One busy room can otherwise evict both the entrance that led to
+  // another hub and the evidence for its exits. Reserve space only
+  // during eviction. No timestamp, access decision or route changes.
+  function trim(rows,size=limit,added) {
+    const keys=Object.keys(rows);
+    if (keys.length<=size) return;
+    const fresh=at=>at>=0 && at<=c.now && c.now-at<86400000;
+    const keep=new Set();
+    const halls=Object.entries(m.transfers || {}).filter(([key,b])=>{
+      const r=m.portals?.[key], v=r?.visit;
+      return r && fresh(b.at) && r.at===b.entered && r.cell===b.cell && fresh(r.at) &&
+        v?.at===b.at && v.reason==="returned" && !v.risk && v.lowHp>=90 &&
+        b.exits?.length>=3 && !m.portalDenials?.[key];
+    }).sort((a,b)=>b[1].at-a[1].at);
+    for (const [key,b] of halls.slice(0,2)) {
+      keep.add(key);
+      if (rows!==m.discovery?.openings)
+        for (const [wcid,cell] of b.exits.slice(0,32)) keep.add("portal:"+wcid+":"+cell);
+    }
+    // Save a few active outdoor sightings that may unlock soon.
+    // Their level and the old position can only justify looking again.
+    const pending=Object.entries(m.discovery?.openings || {}).filter(([key,p])=>{
+      const a=m.portalFacts?.[key];
+      return a?.wcid && m.level>0 && p.min>=m.level && p.min===Math.max(a.min || 0,a.use || 0) &&
+        !a.requiresQuest && !m.portalDenials?.[key] && !m.portals?.[key] &&
+        !isEnvCellId(p.objCellId) && p.inactiveAt==null && p.triggerAt===p.at &&
+        fresh(p.at) && fresh(a.at);
+    }).sort((a,b)=>a[1].min-b[1].min || b[1].at-a[1].at);
+    for (const [key] of pending.slice(0,4)) keep.add(key);
+    const count=keys.length-size;
+    const eligible=keys.filter(k=>k!==added && !(keep.has(k) && fresh(rows[k].at)));
+    const order=eligible.length>=count ? eligible : keys.filter(k=>k!==added);
+    if (count===1) {
+      delete rows[order.reduce((a,b)=>rows[a].at<=rows[b].at?a:b)];
+      return;
+    }
+    order.sort((a,b)=>rows[a].at-rows[b].at);
+    for (const k of order.slice(0,count)) delete rows[k];
+  }
   // The client can report a quest requirement only at contact. Keep it
   // apart from the appraisal and from high-turnover movement history.
   function deny(key,reason,at=c.now) {
@@ -98,11 +137,7 @@ export function portalAppraisals(c) {
       s.facts=old;
     } else {
       rows[key]=s.facts={...facts,at:c.now};
-      const keys=Object.keys(rows);
-      if (keys.length>limit) {
-        const other=keys.filter(k=>k!==key);
-        delete rows[other.reduce((a,b)=>rows[a].at<=rows[b].at?a:b)];
-      }
+      trim(rows,limit,key);
       c.emit("portal-appraisal",facts);
     }
     return s.facts;
@@ -149,5 +184,5 @@ export function portalAppraisals(c) {
     const block=status===4?2:status===0x40?4:status===2?8:0;
     return !!block && !(r.flags&block);
   }
-  return {read,allows,deny,forget,contactEvidence,reset:()=>live.clear()};
+  return {read,allows,deny,forget,trim,contactEvidence,reset:()=>live.clear()};
 }

@@ -754,7 +754,7 @@ export function discovery(c) {
       const viewpoint=room && (moved || closer ? pos(pose) : old.viewpoint);
       rows[key]={...pos(p),min,max,at:c.now,...(room && {viewpoint})};
       if (!moved && old?.inactiveAt!=null) rows[key].inactiveAt=old.inactiveAt;
-      trim(rows,32);
+      portalBook.trim(rows,32,key);
       if (!rows[key]) return;
     }
     if (active===true) {
