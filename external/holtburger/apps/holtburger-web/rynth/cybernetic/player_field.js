@@ -1154,6 +1154,37 @@ function pastStop(lead,x,y) {
   return (u,v)=>Math.min(36,p.weight*Math.max(0,clearance(u,v)-initial));
 }
 
+// A creature near the edge of sight can interrupt a return bearing.
+// Only keep progress if the entire new step stays clear, including
+// the part before the endpoint. Treat the current gap as a minimum
+// when already inside the ordinary clearance.
+function passingReturn(m,x,y,context) {
+  const {course,live}=context;
+  if (!course?.fieldReturn || !course.committed || !context.intent?.returning ||
+      !context.track?.length || m.vitae!==0 || !live?.length) return;
+  const gap=(u,v)=>Math.hypot(u-course.x,v-course.y);
+  const before=gap(x,y);
+  if (!(before>90)) return;
+  const points=[];
+  let count=0;
+  for (const p of live) {
+    if (p.kind!=="creature") continue;
+    if (!p.objCellId || isEnvCellId(p.objCellId) || points.length>=24) return;
+    const [a,b]=position(p), dx=a-x, dy=b-y, d=Math.hypot(dx,dy);
+    if (!(d>=24)) return;
+    if (d<48) {
+      const prior=m.types?.[p.wcid];
+      const level=p.level ?? (!prior?.variable && prior?.level===p.estimate ? p.estimate : undefined);
+      if (++count>3 || p.costly || p.avoid || !(level>0 && level<.7*m.level)) return;
+    }
+    points.push([dx,dy]);
+  }
+  if (!count) return;
+  const gain=(u,v)=>before-gap(u,v);
+  const clear=(u,v)=>!points.some(([dx,dy])=>closesOn(u-x,v-y,dx,dy,48));
+  return {count,gain,clear};
+}
+
 // An actual step into unknown ground outranks another circuit of the
 // same area. Between crossings choose progress, including lateral moves
 // round obstacles. A remembered portal can supply a separate bearing.
@@ -1206,6 +1237,8 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     return point;
   }
   const onTrail=(u,v)=>track.some(p=>p.at<=now && now-p.at<90000 && Math.hypot(u-p.xy[0],v-p.xy[1])<20);
+  const course=!lead && !glance && !retry && passingReturn(m,x,y,context);
+  let forward,advance=0;
   for (const g of options) {
     const point=permitted(g);
     if (!point) continue;
@@ -1215,6 +1248,11 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     const fresh=crossing && !lead && !goal.misses.some(r=>r.block===block);
     const recent=m.visits[tileOf(g)]>now-90000;
     const harvest=!lead && intent?.mode==="hunt";
+    if (course && !recent && !g.emptySearch && !g.relief && !g.streetStep && !g.departure &&
+        !g.outing && !g.frontier && Math.hypot(u-x,v-y)<=54.01 && !onTrail(u,v)) {
+      const delta=course.gain(u,v);
+      if (delta>=12 && delta>advance && course.clear(u,v)) {forward=g;advance=delta;}
+    }
     const newGround=harvest ? (!recent && block===intent.block ? 54 : 0) :
       fresh ? 180+36*(intent?.expansion || 0) : 0;
     // A useful turn must still fit an ordinary clear step, pass the
@@ -1333,6 +1371,11 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     detail.gain=Math.round(before-gap(...position(alternate)));
     detail.changed=choice!==first;
     detail.retrace=true;
+  }
+  if (forward && !detail.crossing && !detail.harvest && !detail.retrace &&
+      !choice.relief && !choice.emptySearch && course.gain(...position(choice))<=-12) {
+    choice=forward;
+    detail={fieldReturn:true,passing:course.count,gain:Math.round(advance),changed:choice!==first};
   }
   if (price && ordinary!==choice && !detail.retrace) detail.retryCost=Math.ceil(price);
   if (avoided) detail.avoided=avoided;

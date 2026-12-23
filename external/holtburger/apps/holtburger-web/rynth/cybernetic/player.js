@@ -3176,12 +3176,13 @@ export function drivePlayer(c) {
       spareItems(items,known,earnedItems()).some(i=>main==null || main>1 || !i.containerId);
   }
   const sessionStart=c.now;
-  function firstRoomReady(pose) {
+  function firstRoomReady(pose,skirt=false) {
     if (escape || rest || shop || m.pending || returns.length || combat.locked || combat.underAttack() ||
         busyLoot() || interested() || social.seeking() || social.lootTask() || crossingsSeen.stranded() ||
         c.lastPenalty || m.vitae || m.lossAt!=null || m.recentDeaths?.some(t=>c.now-t<600000) ||
         !(hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6) || !clearSpot(pose) ||
-        live.some(p=>p.kind==="creature" && p.distance<=48)) return;
+        live.some(p=>p.kind==="creature" && p.distance<=48 &&
+          (!skirt || !(p.level>0 && p.level<.7*m.level) || hazardous(p)))) return;
     return visits.firstLook(pose);
   }
   function firstRoomPath(pose,g,rooms,exclude) {
@@ -3189,6 +3190,13 @@ export function drivePlayer(c) {
       nextRoomOpen(rooms,exclude,pose.objCellId,g.objCellId) && clearSpot(g) &&
       !live.some(p=>p.kind==="portal" && (p.objCellId===g.objCellId ||
         firstBlockingDisk(portalDisk(pose),portalDisk(g),[portalDisk(p)])));
+  }
+  // A walk to a room centre can trigger a nearby portal. An alternate
+  // open neighbour must give even a declined opponent a wide berth.
+  function clearBranch(pose,g,rooms,exclude) {
+    return Math.abs(g.z-pose.z)<=.75 && !rooms?.get(pose.objCellId)?.stairs?.has(g.objCellId) &&
+      firstRoomPath(pose,g,rooms,exclude) &&
+      !live.some(p=>p.kind==="creature" && closesOn(g.x-pose.x,g.y-pose.y,p.x-pose.x,p.y-pose.y,12));
   }
   function choose(pose,redirect=false) {
     const indoor=isEnvCellId(pose.objCellId);
@@ -3726,6 +3734,18 @@ export function drivePlayer(c) {
         if (room) g={...room,firstRoom:true};
       }
     }
+    if (rooms && !street && !redirect && !loading && !c.goal && g?.kind==="scout" &&
+        !g.guid && !g.firstRoom && !g.paidRoom && optionalWalk(g) && !g.interaction && g.distance<=24 &&
+        live.some(p=>p.kind==="portal" && isEnvCellId(p.objCellId) &&
+          p.objCellId>>>16===pose.objCellId>>>16 && firstBlockingDisk(portalDisk(pose),portalDisk(g),[portalDisk(p)]) &&
+          markerVisible(p.guid,p.flags) && reportsContact(h.TryGetObjectState?.(p.guid))) &&
+        nextRoomOpen(rooms,exclude,pose.objCellId,g.objCellId) &&
+        !ranked.some(q=>q.objective || q.plan || q.interaction || q.contact || q.recheck ||
+          q.departure || q.paidRoom || q.kind==="hunt") && firstRoomReady(pose,true)?.hub===false) {
+      const other=ranked.find(q=>q!==g && q.kind==="scout" && !q.guid && optionalWalk(q) &&
+        !q.interaction && q.distance<=24 && !m.visits[q.objCellId] && clearBranch(pose,q,rooms,exclude));
+      g=other ? {...other,skirtPortal:true} : {...g,portalInPath:true};
+    }
     // Retain a lone way out. When another reachable departure has
     // already qualified, try it before a recently dangerous landing.
     if (indoor && g?.departure && visits.exposedLanding(g.lookForPortal || g.key))
@@ -3760,9 +3780,9 @@ export function drivePlayer(c) {
       const resume=hp()>=.9 && hp()<.95 && g.kind==="scout" && c.now-stableSince>=30000 &&
         !openings.length && !live.some(p=>p.kind==="creature" && p.distance<24);
       const supplied=stam()>=.8 && c.pack().kitUses>=6;
-      const fieldBearing=intent?.returning && hp()>=.95 && supplied &&
-        c.lastPenalty<=5 && !interested() && !live.some(p=>p.kind==="creature" && p.distance<48) &&
-        fieldPlan.direction(pose);
+      const destination=intent?.returning && hp()>=.95 && supplied && c.lastPenalty<=5 &&
+        !interested() && fieldPlan.direction(pose);
+      const fieldBearing=destination && !live.some(p=>p.kind==="creature" && p.distance<48) && destination;
       const entrance=((hp()>=.95 || resume) && supplied || restoring && c.pack().kitUses>=6) &&
         !interested() && !(m.danger[tile(pose)]>c.now) &&
         visits.direction(pose,track,model.eligibleOpening,resume || restoring,
@@ -3809,8 +3829,11 @@ export function drivePlayer(c) {
           m.vitae===0 && !loading && !preparing && !provision.seeking() && pose.cellResolved!==false ?
           first=>interruptedWalks.offsetSteps(c.now,pose,first,refine)?.filter(q=>
             fieldWalk(q) && !crossings(pose,q,live,48)) : undefined;
+        const course=!lead && destination?.committed && freeChoice && fieldWalk(g) && g.kind==="scout" &&
+          !g.emptySearch && pose.cellResolved!==false && !loading && !preparing && !provision.seeking() &&
+          !openings.length && !companyRisk.length && !hard.length && c.lastPenalty===0 && destination;
         g=frontierChoice(g,ranked,m,pose,c.now,clear,lead,provisioned?model.siteLevel:undefined,hard,
-          {session:h.s,track,intent,glance,retry,offsetSteps,pocket:interruptedWalks.leftBehind(c.now,pose,m)});
+          {session:h.s,track,intent,glance,retry,offsetSteps,course,live,pocket:interruptedWalks.leftBehind(c.now,pose,m)});
         if (returning && entrance && !short && !g.frontier && fieldWalk(g)) {
           const steps=interruptedWalks.returnSteps(c.now,pose,g,entrance,refine);
           if (steps?.length) {
@@ -4321,6 +4344,9 @@ export function drivePlayer(c) {
     const scoutingRoom=g.kind==="scout" && isEnvCellId(g.objCellId);
     if (g.firstRoom && pose.objCellId!==g.objCellId && (firstRoomReady(pose)?.hub!==false ||
         !firstRoomPath(pose,g,passage.view(graph,passage.observe(live)),crossingsSeen.excluded())))
+      return c.finish("interrupted");
+    if (g.skirtPortal && pose.objCellId!==g.objCellId && (firstRoomReady(pose,true)?.hub!==false ||
+        !clearBranch(pose,g,passage.view(graph,passage.observe(live)),crossingsSeen.excluded())))
       return c.finish("interrupted");
     if (g.paidRoom && (visits.leave() || !visits.betweenFights(g) || !visits.roomReady(g) ||
         g.pairedRoom && (m.danger[g.pairedRoom]>c.now || live.some(p=>p.objCellId===g.pairedRoom &&

@@ -31710,3 +31710,177 @@ test("a long return to a short run of small wins must pay for the approach at ev
     }
   }
 });
+
+test("an ordinary first scout avoids the nearby portal room when another open branch is available",async t=>{
+  const before=globalThis.__hbSceneWasm;
+  t.after(()=>{if (before===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=before;});
+  for (const mode of ["open","straight","ignored","other floor","only","watched","one way",
+      "moved","late opponent","late warning","cautious","injured","unknown arrival","stale","warning","success",
+      "inert","not shown","different block","side portal","far branch","past trigger","off line","bad landing"]) {
+    const f=interior(mode==="unknown arrival"?"distant":"measured");
+    const {c,h,pose,rows,step,now,memory:m,landing:a,calls,events}=f;
+    pose.cellResolved=true;
+    const b=a+1, d=a+2;
+    const near={...pose,objCellId:b,x:pose.x+6};
+    const side={...pose,objCellId:d,y:pose.y+11};
+    if (mode==="far branch") side.y+=19;
+    if (mode==="bad landing") side.z+=1;
+    const cell=(p,list)=>{
+      const [cellOriginX,cellOriginY]=worldXY(p.objCellId,p.x,p.y);
+      return {cellId:p.objCellId,cellOriginX,cellOriginY,cellOriginZ:p.z,
+        takePortalCellIds:()=>list,takePortalDoorways:()=>[]};
+    };
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+      cell(pose,mode==="only"?[b]:[b,d]),cell(near,[a]),cell(side,mode==="one way"?[]:[a])
+    ]};
+    const gate={...pose,objCellId:mode==="straight"?a:b,x:pose.x+5};
+    if (mode==="other floor") gate.z+=8;
+    if (mode==="different block") gate.objCellId+=65536;
+    if (mode==="past trigger") gate.x=pose.x-2;
+    if (mode==="off line") gate.y+=6;
+    if (mode==="side portal") rows[77]={wcid:997,flags:0x40000,itemType:65536,distance:11};
+    rows[76]={wcid:997,flags:0x40000,itemType:65536,distance:5};
+    const pos=h.TryGetObjectPosition;
+    h.TryGetObjectPosition=id=>id===76?gate:id===77?side:pos(id);
+    h.TryGetObjectState=()=>mode==="inert"?0x14:mode==="not shown"?0x2c:0x0c;
+    const start=now+18000;
+    m.progress=start-3000;
+    if (mode==="watched") m.visits[d]=start-2500;
+    if (mode==="warning") m.danger[d]=start+60000;
+    if (mode==="injured") c.stats.vitals[1].current=86;
+    if (mode==="cautious") c.voyages.caution(false);
+    if (mode==="stale") pose.cellResolved=false;
+    if (mode==="ignored") {
+      rows[29]={flags:20,wcid:318,level:12,distance:30};
+      rows[30]={flags:20,wcid:318,level:12,distance:38};
+      m.encounters.levelPace={start:{level:m.level,at:now-60000,paid:0,linkedXp:0},
+        recent:[{from:m.level-1,to:m.level,ms:4200000,paid:250,linkedXp:250*81}]};
+    }
+    step(start);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(start+1100);
+    const changed=["open","ignored","straight","moved","late opponent","late warning","success"].includes(mode);
+    assert.equal(c.goal?.objCellId,changed?d:b,mode+" "+JSON.stringify(c.goal));
+    assert.equal(c.goal.kind,mode==="cautious"?"portal":"scout");
+    if (mode==="ignored") assert.equal(events.filter(e=>e.type==="decision").at(-1).passedChases,2);
+    assert.equal(!!c.goal.skirtPortal,changed,mode);
+    assert.equal(!!c.goal.portalInPath,
+      ["only","watched","one way","warning","side portal","far branch","bad landing"].includes(mode),mode);
+    assert.equal(!!c.goal.firstRoom,false);
+    assert.ok(!m.visits[b] && !m.portals["portal:997:"+b]);
+    if (["moved","success","late opponent","late warning"].includes(mode)) {
+      if (mode==="moved") Object.assign(gate,side);
+      else if (mode==="late opponent") rows[15]={flags:20,wcid:486,level:30,distance:18};
+      else if (mode==="late warning") m.danger[d]=start+5000;
+      else Object.assign(pose,side);
+      step(start+1800);
+      const end=events.filter(e=>e.type==="outcome").at(-1);
+      assert.equal(end.outcome,mode==="success"?"success":"interrupted",mode);
+      assert.equal(!!m.visits[d],mode==="success");
+    }
+    assert.ok(!calls.some(v=>v[0]==="use" && v[1]===76),mode);
+    c.detach();
+  }
+});
+
+test("only a committed outdoor return can replace a backward step while moving clear of lesser creatures",()=>{
+  for (const mode of ["open","estimate","approaching","near","too many","higher","unknown","costly","variable",
+      "lost course","proposal","paid detour","warning","tile","trail","narrow","veto","stronger signal",
+      "behind","far","crossing","departure","no history","guard","misread","trivial gain","another floor"]) {
+    const {m,pose,north,south,now}=openMargins();
+    m.vitae=mode==="guard"?1:0;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const intent={mode:"free",returning:mode!=="lost course"};
+    const track=[{at:now-2000,xy:[x,y-20]},{at:now,xy:[x,y]}];
+    const course={x,y:y+480,d:480,committed:mode!=="proposal",fieldReturn:true};
+    const foe={...pose,x:pose.x+34,y:pose.y-8,distance:35,kind:"creature",level:11,wcid:81};
+    const live=[foe];
+    const warnings=[];
+    const lead=mode==="stronger signal"?{key:"portal",x,y:y-280,d:280}:undefined;
+    if (mode==="approaching") foe.y=pose.y+2;
+    if (mode==="near") {foe.x=pose.x+18;foe.distance=20;}
+    if (mode==="too many") live.push(foe,foe,foe);
+    if (mode==="higher") foe.level=21;
+    if (mode==="unknown") delete foe.level;
+    if (mode==="costly") foe.costly=true;
+    if (mode==="estimate" || mode==="variable" || mode==="misread") {
+      delete foe.level;foe.estimate=11;
+      m.types={81:{level:mode==="misread"?19:11,variable:mode==="variable"}};
+    }
+    if (mode==="warning") warnings.push({...pose,y:pose.y+60});
+    if (mode==="paid detour") north.relief=true;
+    if (mode==="tile") m.visits[tile(north)]=now-1000;
+    if (mode==="trail") track.unshift({at:now-10000,xy:[x,y+52]});
+    if (mode==="narrow") north.narrow=true;
+    if (mode==="behind") course.y=y-480;
+    if (mode==="far") {foe.x=pose.x+70;foe.distance=71;}
+    if (mode==="crossing") Object.assign(south,{objCellId:pose.objCellId-65536,x:96,y:185});
+    if (mode==="departure") north.departure=true;
+    if (mode==="no history") delete course.committed;
+    if (mode==="trivial gain") north.y=pose.y+10;
+    if (mode==="another floor") foe.objCellId+=256;
+    const g=frontierChoice(south,[south,north],m,pose,now,q=>q!==north || mode!=="veto",lead,
+      undefined,warnings,{intent,track,course,live});
+    const changed=mode==="open" || mode==="estimate";
+    assert.equal(g,changed?north:south,mode);
+    assert.equal(g.frontier?.passing,changed?1:undefined,mode);
+    if (changed) {
+      assert.equal(g.frontier.fieldReturn,true);
+      assert.equal(g.frontier.gain,49);
+      assert.equal(g.frontier.block,undefined);
+    }
+    assert.ok(!g.guid && !g.contact && !g.challenge && !g.objective);
+  }
+});
+
+test("a declined fight beside a paying return cannot start a new walk or reverse a clear course",t=>{
+  const kit={guid:93,wcid:94,itemType:128,flags:0x10000,stackSize:1,equipMask:0};
+  const rows={};
+  t.mock.method(Date,"now",()=>4800000);
+  const f=scene(rows,[kit]),{c,h,memory:m,step,events,tick,combat}=f,pose=h.snap.pose;
+  const near=pose.objCellId>>>16, dest=near+4;
+  const start=4800000;
+  h.GetPlayerId=()=>91;
+  h.TryGetObjectAppraisal=guid=>guid===93?{guid,identifySuccess:true,properties:{ints:{Structure:16},floats:{HealkitMod:1}}}:null;
+  h.TryGetObjectIntProperty=(g,k)=>k===1?(g===93?kit.itemType:16):g===93 && k===92?16:undefined;
+  h.TryGetVitae=()=>1;combat.mode=2;
+  pose.cellResolved=true;
+  pose.y=64;
+  m.progress=start-10000;m.lastXp=68000;m.metrics.lastXpMs=start-1200;
+  for(let n=-4;n<=4;n++)occupyLandblock(m,{...pose,objCellId:pose.objCellId+n*65536*256},start-40000);
+  for(let j=0;j<=9;j++) {
+   pose.x=6+10*j;
+   const time=m.elapsed=start+j*1800;
+   tick(time);
+  }
+  m.strategy.window.ms=m.strategy.window.newMs=390000;
+  m.strategy.blocks[dest]={p:{...pose,objCellId:pose.objCellId+4*65536},level:m.level,paid:9,xp:36000,ms:180000,dry:0,retreats:0,deaths:0,last:start-30000,at:start-20000};
+  m.economy.recent={time:180000,reward:980};
+  m.bearing=-Math.PI/2;
+  step(start+18200);
+  assert.equal(c.goal?.frontier?.fieldReturn,true);
+  assert.equal(m.strategy.trial.block,dest);
+  assert.equal(m.strategy.trial.ms,0);
+  c.finish("success");
+  pose.y+=24;
+  m.bearing=-Math.PI/2;
+  const pos=h.TryGetObjectPosition;
+  h.TryGetObjectPosition=id=>id===33?{...pose,x:pose.x+35,y:pose.y-5}:pos(id);
+  rows[33]={wcid:318,flags:20,level:11,distance:35};
+  (m.discovery.yields ??= {})[318]={n:12,mean:81,latest:81,at:start-20000};
+  m.encounters.levelPace={start:{level:m.level,at:start-4200000,paid:0,linkedXp:0}};
+  m.encounters.paid=250;m.encounters.xp=250*81;
+  step(start+20000);
+  const decision=events.filter(e=>e.type==="decision").at(-1);
+  assert.equal(c.goal?.kind,"scout");
+  assert.equal(c.goal.frontier?.fieldReturn,true);
+  assert.equal(c.goal.frontier.passing,1);
+  assert.ok(c.goal.frontier.gain>=12 && c.goal.y>pose.y);
+  assert.equal(decision.passedChases,1);
+  assert.equal(m.strategy.trial.block,dest);
+  assert.equal(m.strategy.trial.ms,1800);
+  assert.equal(m.strategy.trial.xp,0);
+  assert.equal(events.filter(e=>e.type==="field-plan").length,1);
+  assert.deepEqual(f.calls,[]);
+  c.detach();
+});
