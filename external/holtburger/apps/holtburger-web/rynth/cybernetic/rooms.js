@@ -248,6 +248,34 @@ function costed(graph, pose, g, excludeEdges, pressure, minZ) {
   return { metres, delay, step:lookout || step, lookout:!!lookout, crowd };
 }
 
+// Compare the cost of a few already eligible rooms on the loaded
+// graph. A position across a floor or a wall can look close even
+// when the only route goes all the way around. Keep the first choice
+// unless a plain scout saves a material walk at the existing price.
+export function shorterScout(graph,pose,choices,excluded,price) {
+  const first=choices[0];
+  if (!(price>0 && graph?.size<=384 && graph.has(pose.objCellId) &&
+      first?.distance>0 && first.objCellId!==pose.objCellId && choices.length>1)) return;
+  const leading=costed(graph,pose,first,excluded);
+  if (!leading || !(leading.metres>=first.distance+24)) return;
+  let best=first.score-price*(leading.metres+leading.delay-first.distance), winner, probes=0;
+  for (const g of choices) {
+    if (g===first) continue;
+    if (g.score<=best || probes>=4) break;
+    if (g.kind!=="scout" || g.guid || g.paidRoom || g.refuge || g.plan || g.contact || g.interaction ||
+        g.objective || g.departure || g.lookForPortal || g.returnPortal || g.recheck ||
+        !(g.distance>0 && g.distance+24<=leading.metres)) continue;
+    probes++;
+    const r=costed(graph,pose,g,excluded);
+    if (!r || r.delay || !(r.metres+24<=leading.metres)) continue;
+    const score=g.score-price*Math.max(0,r.metres-g.distance);
+    if (!(score>best)) continue;
+    best=score;
+    winner={...g,roomWalk:Math.round(r.metres),roomSaving:Math.round(leading.metres-r.metres)};
+  }
+  return winner;
+}
+
 export function roomGoals(graph, pose, choices, run, memory, excluded, pressure) {
   // A walk can descend through a lower floor and come back up to a
   // plausible destination. Require geometry for every intermediate

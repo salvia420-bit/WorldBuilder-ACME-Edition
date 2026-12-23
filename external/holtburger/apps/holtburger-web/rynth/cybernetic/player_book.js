@@ -1,5 +1,6 @@
 import { inqTargetType, isFormulaComplete } from "../../ui/ac_spell_target_type.js";
-import { getEffectiveSpellFormula } from "../../ui/ac_spell_formula.js";
+import { areSpellComponentsRequired, getEffectiveSpellFormula } from "../../ui/ac_spell_formula.js";
+import { inqSkillForSchool } from "../../scene3d/spell_range.js";
 import { meets } from "./armor.js";
 import { inspectItem, supplyTarget } from "./player_policy.js";
 import { vendorPurchasePrice } from "../../plugins/commerce_logic.js";
@@ -224,7 +225,7 @@ export function spellbook(h,emit) {
 }
 
 // Resolve only the ingredient labels on a known spell's ordinary detail
-// card, after a personal component refusal. A prefetch is asynchronous.
+// card. Use the actual pack, including any focus the display recognizes.
 // Always read the current book and pack again on a later observation.
 const positiveId=n=>Number.isSafeInteger(n) && n>0 && n<=0xffffffff;
 const label=s=>typeof s==="string" && s.length<=96 && s.trim()===s &&
@@ -240,19 +241,104 @@ function visibleFormula(record,owned,h) {
   // connected client's own display for a personalized spell.
   const spell=version===4?record:{...record,formulaVersion:0};
   const ids=getEffectiveSpellFormula({spell,inventoryWcids:owned});
-  if (version!==4 && ids.length===spell.components.length &&
-      ids.every((x,i)=>x===spell.components[i])) {
+  const focus=ids.length!==spell.components.length || ids.some((x,i)=>x!==spell.components[i]);
+  if (version!==4 && !focus) {
     const card=h.TryGetDisplayedSpellFormula?.(record.id,owned);
     if (!Array.isArray(card) || card.length!==record.components.length ||
         !card.every(positiveId) || !isFormulaComplete(card)) return "personal";
-    return card;
+    return {ids:card,focus:false};
   }
-  return ids.length && ids.length<=8 && ids.every(positiveId) ? ids : "formula";
+  return ids.length && ids.length<=8 && ids.every(positiveId) ? {ids,focus} : "formula";
 }
 
-export function componentStudy(h,book,m,emit) {
+// Examine the entire book, but only seek supplies in advance for a
+// trained, affordable use the character could actually attempt. Neither
+// a label nor a new school grants permission to cast or buy anything.
+function practical(s,r,sheet,items) {
+  const skill=sheet?.skills?.[inqSkillForSchool(s.school)];
+  if (!(skill?.training>=2 && s.kind===r.metaSpellType && s.listed===r.baseMana &&
+      s.self===(r.isSelfTargeted===true) && s.beneficial===(r.isBeneficial===true) &&
+      s.seconds===r.duration && Number.isSafeInteger(s.listed) && s.listed>=0 &&
+      s.listed<=sheet.vitals?.[5]?.max)) return false;
+  if (s.kind===6) return s.self;
+  if (s.kind===5) return !s.self && s.targets===inqTargetType(r.components) && !!(s.targets&0x10000);
+  if (!s.beneficial) return false;
+  if (s.kind===3) return s.self && s.seconds===0;
+  return s.kind===1 && s.seconds>0 && s.seconds<=86400 &&
+    (s.self || s.targets===inqTargetType(r.components) &&
+      items.some(i=>i.equipMask && (s.targets&i.itemType)));
+}
+
+// A label on an unopened stall is never enough. The identified item
+// itself must describe its role in spellcasting. Try short phrases in
+// the visible text against the personal skill panel, rejecting ambiguity.
+function focusSchool(h,name,text) {
+  if (!h.TryMatchSkillLabel || !label(name) || typeof text!=="string" || text.length>1536 ||
+      !/\bcomponents?\b/i.test(text) || !/\b(?:spell\w*|cast\w*)\b/i.test(text) ||
+      !/\b(?:foc(?:us|i)|replace\w*|substitut\w*|reduc\w*|instead|fewer)\b/i.test(text) ||
+      /\b(?:not|never|cannot|can't|unable|inert|broken|replica|imitation|except)\b/i.test(text)) return;
+  const phrases=new Set(), ids=new Set();
+  for (const line of [name,text]) {
+    const words=line.split(/[^a-z-]+/i).filter(Boolean);
+    for (let i=0;i<words.length;i++) {
+      if (!/^(?:focus|foci|spells?|skill|school)$/i.test(words[i])) continue;
+      for (let n=1;n<=3 && n<=i;n++) phrases.add(words.slice(i-n,i).join(" "));
+      if (/^(?:of|for|in)$/i.test(words[i+1])) {
+        const j=i+(/^the$/i.test(words[i+2])?3:2);
+        for (let n=1;n<=3 && j+n<=words.length;n++) phrases.add(words.slice(j,j+n).join(" "));
+      }
+    }
+  }
+  if (phrases.size>24) return;
+  for (const phrase of phrases) {
+    const id=h.TryMatchSkillLabel(phrase);
+    if (positiveId(id)) ids.add(id);
+    if (ids.size>1) return;
+  }
+  if (ids.size===1) return ids.values().next().value;
+}
+
+const wantsFocus=x=>x.usable && !x.focus && x.missing.length>=2;
+
+export function componentStudy(h,book,m,emit,sheet=()=>undefined) {
   let loading=false,prefetched=false,retry=0,next=0,shown="";
   const cards=new Map(), deferred=new Map();
+  let page, reportKey, checked;
+  const wanted=new Set();
+  // Four more cards per quiet observation. Keep progress local to the
+  // open book. Only aggregate counts survive a turn of the page.
+  function inspect() {
+    if (!page || checked.size!==book.entries.size) {
+      page=book.entries.keys();
+      checked={size:book.entries.size,read:0,short:0,practical:0,focus:0};
+    }
+    const ids=[];
+    for (let n=0;n<4;n++) {
+      const p=page.next();
+      if (p.done) break;
+      ids.push(p.value);
+    }
+    return ids;
+  }
+  function record(ids,rows) {
+    for (const id of ids) {
+      const x=rows?.find(q=>q.id===id);
+      checked.scanned=(checked.scanned || 0)+1;
+      if (!x) continue;
+      checked.read++;
+      if (x.focus) checked.focus++;
+      if (x.missing.length) {
+        checked.short++;
+        if (x.usable || x.at!=null) checked.practical++;
+      }
+    }
+    if (ids.length===4 && checked.scanned<checked.size) return;
+    page=undefined;
+    const key=JSON.stringify(checked);
+    if (key!==reportKey && checked.scanned===checked.size)
+      emit("spell-review",{...checked});
+    reportKey=key;
+  }
   // Report one fixed reason per affected card per refusal. No raw
   // errors, inventory, account data or speculative ingredient names.
   function report({id,at},reason) {
@@ -261,20 +347,27 @@ export function componentStudy(h,book,m,emit) {
     deferred.set(id,at);
     emit("spell-card-deferred",{id,reason});
   }
-  function read(now,items,diagnose) {
+  function read(now,items,diagnose,ids=[]) {
     const client=globalThis.__hbSceneWasm;
     if (loading || now<retry ||
         !Array.isArray(items) || !items.length || !book.entries.size) return;
+    if (h.s && !areSpellComponentsRequired(h.s,h.GetPlayerId?.())) return;
     const needs=[];
     for (const [key,r] of Object.entries(m.magic?.spells || {})) {
       const id=Number(key), at=r.shortage?.at;
       if (at>=0 && now>=at && now-at<7200000 && positiveId(id) && book.entries.has(id))
         needs.push({id,at});
     }
-    if (!needs.length || h.has?.("GetKnownSpells")===false) return;
+    if (!needs.length && !ids.length && !wanted.size || h.has?.("GetKnownSpells")===false) return;
     const known=h.TryGetKnownSpells?.();
     if (!Array.isArray(known) || known.length>4096) return;
-    const recent=needs.sort((a,b)=>b.at-a.at).slice(0,4).filter(x=>known.includes(x.id));
+    const heldOnce=id=>known.indexOf(id)>=0 && known.indexOf(id)===known.lastIndexOf(id);
+    const recent=needs.sort((a,b)=>b.at-a.at).slice(0,4).filter(x=>heldOnce(x.id));
+    for (const id of new Set([...wanted.keys(),...ids])) {
+      if (!positiveId(id) || !book.entries.has(id) || !heldOnce(id) ||
+          recent.some(x=>x.id===id)) continue;
+      recent.push({id});
+    }
     if (!recent.length) return;
     if (typeof client?.getSpellComponentRecord!=="function") return diagnose?.(recent[0],"client");
     const owned=new Set(),held=new Map(),seen=new Set();
@@ -295,8 +388,9 @@ export function componentStudy(h,book,m,emit) {
       if (r?.id!==id || entry.id!==id || r.power!==entry.power || r.school!==entry.school) {
         diagnose?.(card,"record");continue;
       }
-      const formula=visibleFormula(r,owned,h);
-      if (!Array.isArray(formula)) {diagnose?.(card,formula);continue;}
+      const displayed=visibleFormula(r,owned,h);
+      if (typeof displayed==="string") {diagnose?.(card,displayed);continue;}
+      const {ids:formula,focus}=displayed;
       const parts=new Map();
       let complete=true;
       for (const n of formula) {
@@ -322,28 +416,44 @@ export function componentStudy(h,book,m,emit) {
       }
       if (!complete) {diagnose?.(card,"label");continue;}
       const missing=[];
-      for (const {name,count} of parts.values()) {
+      for (const {key,name,count} of parts.values()) {
         const have=held.get(name);
         if ((have?.count || 0)<count)
-          missing.push({name,count,held:have?.count || 0,...(have && {wcid:have.wcid})});
+          missing.push({key,name,count,held:have?.count || 0,...(have && {wcid:have.wcid})});
       }
-      out.push({id,at,formula:formula.join("/"),missing});
+      const usable=practical(entry,r,sheet(),items);
+      if (at==null && !ids.includes(id) && !usable) continue;
+      out.push({id,at,formula:formula.join("/"),missing,school:entry.school,focus,usable});
     }
     return out;
   }
-  function observe(now,items) {
+  function observe(now,items,quiet=false) {
     if (now<next) return;
     next=now+10000;
-    const rows=read(now,items,report);
-    if (!rows) return;
+    const ids=quiet && book.entries.size && sheet() && !loading && now>=retry ? inspect() : [];
+    const all=read(now,items,report,ids);
+    if (loading) page=undefined;
+    else if (ids.length) record(ids,all);
+    if (!all) return;
+    const rows=all.filter(x=>x.at!=null);
+    // Keep a few actionable shortfalls, preferring the ones closest
+    // to completion. Refresh them from the current cards at every use.
+    wanted.clear();
+    const value=x=>((m.magic?.spells?.[x.id]?.success || 0)>0?2:1)/x.missing.length;
+    for (const x of all.filter(x=>x.at==null && x.usable && x.missing.length)
+        .sort((a,b)=>value(b)-value(a)).slice(0,4)) {
+      wanted.add(x.id);
+      rows.push(x);
+    }
     const summary=[];
     for (const x of rows) {
-      const old=cards.get(x.id), r=m.magic.spells[x.id];
+      const old=cards.get(x.id), r=m.magic?.spells?.[x.id];
       // Only a witnessed transition to complete stock for the same
       // formula can shorten its own wait. Keep ordinary gear delays.
-      if (old?.at===x.at && old.formula===x.formula && old.missing.length &&
+      if (x.at!=null && old?.at===x.at && old.formula===x.formula && old.missing.length &&
           !x.missing.length && r.next===r.shortage.until && r.next>now) r.next=now;
-      summary.push({id:x.id,missing:x.missing.map(({name,count,held})=>({name,count,held}))});
+      summary.push({id:x.id,...(x.at==null && {planned:true}),...(x.focus && {focus:true}),
+        missing:x.missing.map(({name,count,held})=>({name,count,held}))});
     }
     cards.clear();
     for (const x of rows) cards.set(x.id,x);
@@ -366,9 +476,104 @@ export function componentStudy(h,book,m,emit) {
     const row=inspectItem(h,{guid,name,wcid,itemType:0x1000,equipMask:0},reply);
     return row?.flags!=null && !row.protectedItem && !row.special && !row.role ? "pickup":"skip";
   }
-  function interested(now,items,pack) {
-    return !!(cards.size && h.BuyFromVendor && pack.kitUses>=12 && pack.free>8 && pack.main>1 &&
-      read(now,items)?.some(x=>x.missing.length>0));
+  // A listing is evidence about where to enquire. It is never a
+  // purchase quote. Save component numbers from the matching personal
+  // cards only. Keep stock handles, names and prices in this window.
+  function listings(now,v,items) {
+    if (!cards.size || v.alternateCurrencyWcid!==0 || !v.vendorGuid) return;
+    const rows=read(now,items);
+    if (!rows?.length) return;
+    const keys=new Set();
+    for (const x of rows) for (const a of x.missing) {
+      if (stockMatch(a,v,items)) keys.add(a.key);
+    }
+    return {at:now,parts:[...keys].slice(0,32)};
+  }
+  function need(now,items,pack) {
+    if (!(cards.size && h.BuyFromVendor && pack.kitUses>=12 && pack.free>8 && pack.main>1)) return;
+    const rows=read(now,items)?.filter(x=>x.missing.length);
+    const space=rows?.some(wantsFocus) && !(m.cooldown?.focusTrial>now) &&
+      h.TryMatchSkillLabel && h.TryGetPackRoom?.()?.containers?.free;
+    if (rows?.length) return {parts:new Set(rows.flatMap(x=>x.missing.map(a=>a.key))),
+      schools:new Set(Number.isSafeInteger(space) && space>0 ? rows.filter(wantsFocus).map(x=>x.school) : []),
+      refused:rows.some(x=>x.at!=null)};
+  }
+  const interested=(now,items,pack)=>!!need(now,items,pack);
+  // Inspect a few actual backpack-slot listings when a trained school
+  // is missing several ingredients. Never build a hypothetical pack.
+  function focusOffer(now,v,rows,items,money,budget,shop,due,request,complete) {
+    if (shop.materials || shop.focus || m.cooldown?.focusTrial>now || !h.TryMatchSkillLabel ||
+        !h.TryGetPackRoom || !shop.inspector.readPack || !v.vendorGuid || v.vendorGuid!==shop.guid ||
+        !rows.some(wantsFocus) || !v.items.some(i=>i.packSlot===true)) return;
+    const free=h.TryGetPackRoom()?.containers?.free;
+    if (!Number.isSafeInteger(free) || free<1) return;
+    const probes=shop.packOffers ??= new Map();
+    let order, sample, waiting=false;
+    for (const i of v.items) {
+      const {itemGuid:id,wcid}=i;
+      if (i.packSlot!==true || i.stackSize!==1 || !positiveId(i.value) || !positiveId(i.itemType) ||
+          !positiveId(id) || !positiveId(wcid) || !label(i.name) ||
+          items.some(p=>p.wcid===wcid || p.guid===id || p.name===i.name) ||
+          v.items.some(p=>p!==i && (p.wcid===wcid || p.itemGuid===id || p.name===i.name))) continue;
+      const cost=vendorPurchasePrice(i,v,1);
+      if (!Number.isSafeInteger(cost) || !(cost>0)) continue;
+      const q=probes.get(id);
+      if (!q) {
+        if (probes.size>=4 || !due(id)) continue;
+        const rank=/\bfoc(?:us|i)\b/i.test(i.name)?2:1;
+        if (!sample || rank>sample.rank || rank===sample.rank && cost<sample.cost)
+          sample={i,rank,cost};
+        continue;
+      }
+      const observed=h.TryGetObjectWcid?.(id);
+      if (!q.sent || observed && observed!==wcid || cost!==q.cost || v.sellMultiplier!==q.multiplier) continue;
+      const text=shop.inspector.readPack(i,now);
+      if (!text) {if (now-q.at<2500) waiting=true;continue;}
+      if (q.text==null) {
+        q.text=text;
+        q.skill=focusSchool(h,i.name,text);
+      }
+      if (!q.skill || text!==q.text) continue;
+      const uses=rows.filter(x=>wantsFocus(x) && inqSkillForSchool(x.school)===q.skill);
+      if (!uses.length) continue;
+      const stock=m.vendors?.[shop.key]?.materials;
+      if (stock && stock.at>=shop.opened && stock.at<=now) {
+        const schools=stock.schools ??= [];
+        if (!schools.includes(uses[0].school) && schools.length<4) schools.push(uses[0].school);
+      }
+      // Prefer a complete ordinary cast. A cheaper reusable trial can
+      // compete only when at least two useful cards share its school.
+      if (cost>budget || complete && (uses.length<2 || cost>=complete.cost) ||
+          order && order.cost<=cost) continue;
+      const card=uses.find(x=>x.at!=null) || uses[0];
+      order={kind:"buy",currency:0,money,item:id,wcid,count:0,cost,
+        focusSpell:card.id,focusSchool:card.school,focusType:i.itemType,remaining:budget-cost};
+    }
+    if (order) return {order};
+    if (sample) {
+      const {i,cost}=sample, sent=shop.inspector.ask(i,request,true);
+      probes.set(i.itemGuid,{at:now,cost,multiplier:v.sellMultiplier,sent});
+      if (sent) {
+        shop.stats.requests++;
+        shop.stats.focusRequests=(shop.stats.focusRequests || 0)+1;
+        return {waiting:true};
+      }
+    }
+    if (waiting) return {waiting:true};
+  }
+  function acquired(now,p,items) {
+    const row=read(now,items,undefined,[p.focusSpell])?.find(x=>x.id===p.focusSpell);
+    const applied=!!(row?.focus && row.school===p.focusSchool && row.usable);
+    // A verified delivery followed by an actual substitution can
+    // replace the blocked card. Never release a later or unrelated wait.
+    const old=cards.get(p.focusSpell), r=m.magic?.spells?.[p.focusSpell];
+    if (applied && row.at!=null && old?.at===row.at && old.missing.length && !old.focus) {
+      cards.set(row.id,row);
+      if (!row.missing.length && r.next===r.shortage.until && r.next>now) r.next=now;
+    }
+    emit("focus-review",{id:p.focusSpell,applied,...(applied && {missing:row.missing.length})});
+    next=0;
+    return applied;
   }
   // Keep one quote for one cast from this open window. A stale listing
   // or changed shortfall invalidates the entire quote. An answer may
@@ -384,13 +589,18 @@ export function componentStudy(h,book,m,emit) {
     // the ordinary one-fifth useful supply allowance for a whole cast.
     const stocked=pack.kitUses>=2*supplyTarget && pack.kits>=supplyTarget/2 &&
       pack.staminaDoses>=supplyTarget/2 && paidPractice(m.magic,now);
-    const budget=Math.min(money-shop.reserve,Math.floor(money/(stocked?5:20)));
-    if (budget<1) return;
+    const budget=Math.min(money-shop.reserve,Math.floor(money/(stocked?5:20)),
+      shop.focus ? shop.focus.remaining : Infinity);
+    if (!(Number.isSafeInteger(budget) && budget>0)) return;
     let best;
     for (const x of rows) {
+      if (shop.focus && (!x.focus || !x.usable || x.id!==shop.focus.id)) continue;
       const q=materialQuote(x,v,items,pack,budget);
-      if (q && (!best || q.cost<best.cost)) best=q;
+      if (q && (!best || x.at!=null && !best.refused ||
+          (x.at!=null)===best.refused && q.cost<best.cost)) best={...q,refused:x.at!=null};
     }
+    const trial=focusOffer(now,v,rows,items,money,budget,shop,due,request,best);
+    if (trial) return trial;
     if (!best) return;
     const {id,parts,cost,units,signature}=best;
     const live=shop.materials ??= {signature,asked:new Set()};
@@ -415,23 +625,30 @@ export function componentStudy(h,book,m,emit) {
     if (!ready) return {waiting:true};
     return {order:{kind:"buy",currency:0,money,cost,materialSpell:id,parts,units}};
   }
-  return {observe,read,drop,offer,interested};
+  return {observe,read,drop,offer,interested,listings,need,acquired};
 }
 
 // Match a complete missing list against public stock. A name by itself
 // cannot resolve conflicting identities. Existing stacks must match too.
+function stockMatch(a,v,items) {
+  const matches=v.items.filter(i=>i.itemType===0x1000 && i.name===a.name);
+  if (matches.length!==1) return;
+  const i=matches[0], {wcid,itemGuid:item}=i;
+  if (!positiveId(item) || !positiveId(wcid) || !positiveId(i.value) ||
+      i.stackSize!==1 || i.packSlot || a.wcid && wcid!==a.wcid ||
+      v.items.some(p=>p!==i && (p.itemGuid===item || p.wcid===wcid)) ||
+      items.some(p=>p.guid===item || p.wcid===wcid && (p.name!==a.name || p.itemType!==0x1000))) return;
+  return i;
+}
+
 function materialQuote(x,v,items,pack,budget) {
   if (!x.missing.length) return;
   const parts=[],labels=[];
   let cost=0,units=0;
   for (const a of x.missing) {
-    const matches=v.items.filter(i=>i.itemType===0x1000 && i.name===a.name);
-    if (matches.length!==1) return;
-    const i=matches[0], {wcid,itemGuid:item}=i,amount=a.count-a.held;
-    if (!(positiveId(item) && positiveId(wcid) && positiveId(i.value) && positiveId(amount)) ||
-        i.stackSize!==1 || i.packSlot || a.wcid && wcid!==a.wcid ||
-        v.items.some(p=>p!==i && (p.itemGuid===item || p.wcid===wcid)) ||
-        items.some(p=>p.guid===item || p.wcid===wcid && (p.name!==a.name || p.itemType!==0x1000))) return;
+    const i=stockMatch(a,v,items),amount=a.count-a.held;
+    if (!i || !positiveId(amount)) return;
+    const {wcid,itemGuid:item}=i;
     const price=vendorPurchasePrice(i,v,amount);
     if (!(Number.isSafeInteger(price) && price>0)) return;
     units+=amount;

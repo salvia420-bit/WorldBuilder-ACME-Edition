@@ -415,17 +415,22 @@ export function interruptedApproaches() {
       return 0;
     };
   }
-  function shortSteps(now,pose,first,refine) {
+  function shortSteps(now,pose,first,refine,metres=24) {
     nextTurn=now+15000;
     const [x,y]=position(pose), candidates=[];
     for (let i=0;i<12;i++) {
       const bearing=(first.bearing+(i+.5)*Math.PI/6)%(2*Math.PI);
-      const a=x+24*Math.cos(bearing), b=y+24*Math.sin(bearing);
+      const a=x+metres*Math.cos(bearing), b=y+metres*Math.sin(bearing);
       if (Math.min(a,b)<0 || Math.max(a,b)>=outdoorSpan) continue;
       const p=worldToOutdoorCell(a,b,pose.z);
       if (p.lb!==pose.objCellId) candidates.push({objCellId:p.lb,x:p.x,y:p.y,z:p.z,bearing});
     }
     return refine(candidates);
+  }
+  function offsetSteps(now,pose,first,refine) {
+    if (now<nextTurn || !refine || !Number.isFinite(first?.bearing) ||
+        pose.cellResolved===false || isEnvCellId(pose.objCellId)) return;
+    return shortSteps(now,pose,first,refine,36);
   }
   // An interrupted paid return can run out of ordinary forward
   // choices. Offer only shorter forward steps for normal screening.
@@ -586,7 +591,7 @@ export function interruptedApproaches() {
       ...(exhausted && {stalls:nearby.length,span:now-nearby[0].at}),
       interrupted:blocked.length,changed:first!==best}};
   }
-  return {mark,observe,crosses,alternative,departure,returnSteps,retryCost,leftBehind,clear:clearAll};
+  return {mark,observe,crosses,alternative,departure,returnSteps,offsetSteps,retryCost,leftBehind,clear:clearAll};
 }
 
 // Only a confirmed binding can provide an alternative to an exhausted
@@ -730,10 +735,37 @@ function lossBearing(m,x,y,now,intent) {
   if (Math.hypot(u-x,v-y)>768) return {x:u-x,y:v-y};
 }
 
+// Early in a level, short stops can agree on a direction before any
+// one of them earns a repeat visit. Compare their latest payments with
+// both personally observed levels. A fresh start has no such baseline.
+function earlyThreshold(m,now) {
+  const db=m.strategy, e=m.encounters, start=e?.levelPace?.start, prev=e?.levelPace?.recent?.at(-1);
+  if (!(m.vitae===0 && m.lossAt==null && m.recoveringSince==null &&
+      db?.window?.deaths===0 && db.window.retreats===0 && db.lastPaid===m.economy?.productive &&
+      now-db.lastPaid>=600000 && start?.level===m.level && start.at>=0 && start.at<=db.lastPaid &&
+      Number.isSafeInteger(start.deaths) && m.metrics?.deaths===start.deaths &&
+      !(m.recentDeaths?.at(-1)>=start.at) && prev?.from===m.level-1 && prev.to===m.level && prev.ms>0 &&
+      Number.isSafeInteger(prev.paid) && prev.paid>=64 && Number.isSafeInteger(prev.linkedXp) &&
+      prev.linkedXp>0 && start.paid>=prev.paid && start.linkedXp>=prev.linkedXp)) return;
+  const paid=e.paid-start.paid, xp=e.xp-start.linkedXp;
+  if (Number.isSafeInteger(paid) && paid>=8 && paid<64 && Number.isSafeInteger(xp) && xp>0)
+    return Math.max(xp/paid,prev.linkedXp/prev.paid);
+}
+
+function recentReceipt(m,r,siteLevel,threshold) {
+  const p=r.p, s=m.sites?.[tileOf(p)];
+  if (!(r.last>=m.encounters.levelPace.start.at && s?.at===r.last && s.objCellId===p.objCellId &&
+      s.x===p.x && s.y===p.y && s.z===p.z && s.cellResolved!==false &&
+      Number.isSafeInteger(s.kills) && s.kills>0 && Number.isSafeInteger(s.xp))) return false;
+  const level=siteLevel(s), gain=s.kills===1 ? s.xp : s.lastGain;
+  return Number.isSafeInteger(level) && level>0 && level<=m.level &&
+    Number.isSafeInteger(gain) && gain>=threshold && gain<=s.xp && gain<=r.xp;
+}
+
 // Count whole paid blocks at the present level. The rate includes
 // fruitless visits and the cost of walking through the block. A single
 // great win cannot outvote the rest or become a destination.
-function earningRegion(m,x,y,now,avoid,intent,walk) {
+function earningRegion(m,x,y,now,avoid,intent,walk,siteLevel) {
   const db=m.strategy, ref=intent.reference;
   const since=Math.max(m.recentDeaths?.at(-1) ?? 0,m.sanctuary?.at ?? 0);
   const wide=intent.widenMs>0;
@@ -751,6 +783,7 @@ function earningRegion(m,x,y,now,avoid,intent,walk) {
       !((m.vitae ?? 0)>=0 && (m.vitae ?? 0)<15)) return;
   const votes=[], older=[], horizon=6*3600000;
   const loss=lossBearing(m,x,y,now,intent);
+  const floor=!wide && siteLevel && earlyThreshold(m,now), early=[];
   for (const key in db.blocks) {
     const b=Number(key), r=db.blocks[key], p=r.p;
     const before=r.last<=since;
@@ -765,21 +798,32 @@ function earningRegion(m,x,y,now,avoid,intent,walk) {
         m.danger[tileOf(p)]>now) continue;
     const [a,bY]=position(p), dx=a-x, dy=bY-y, d=Math.hypot(dx,dy);
     const rate=r.xp*3600000/r.ms;
+    if (!(d>192 && rate>ref && Number.isFinite(rate)) ||
+        avoid.some(([u,v])=>Math.hypot(u-a,v-bY)<144)) continue;
+    const fade=(1-(now-r.last)/horizon)/(1+d/3840);
+    // Charge a full additional minute of empty searching in every
+    // block before considering even one of the less certain votes.
+    if (floor && !before && d>384 && Number.isSafeInteger(r.ms) && Number.isSafeInteger(r.xp)) {
+      const adjusted=r.xp*3600000/(r.ms+60000);
+      if (adjusted>ref && recentReceipt(m,r,siteLevel,floor))
+        early.push({w:fade*unit(adjusted/(2*ref))/(1+r.dry),x:dx/d,y:dy/d});
+    }
     // A few costly encounters can yield an impressive single payment.
     // Require repeat wins and a full minute in each distant block
     // before the shorter preference can use its measured rate.
     if (before && !(dx*loss.x+dy*loss.y<0)) continue;
     if ((!wide || before) && (r.paid<2 || r.ms<60000 || !(d>768) ||
         !Number.isSafeInteger(r.xp) || !Number.isSafeInteger(r.ms))) continue;
-    if (!(d>192 && rate>ref && Number.isFinite(rate)) ||
-        avoid.some(([u,v])=>Math.hypot(u-a,v-bY)<144)) continue;
     const support=unit(d/768)*unit(r.ms/60000)*unit(rate/(2*ref))/(1+r.dry);
-    const w=support*(1-(now-r.last)/horizon)/(1+d/3840);
+    const w=support*fade;
     (before?older:votes).push({w,x:dx/d,y:dy/d});
   }
-  if (votes.length || !older.length) return agreement(votes,reach);
-  const prior=agreement(older,88);
+  const current=agreement(votes,reach);
+  if (current || votes.length>=3) return current;
+  const prior=!votes.length && agreement(older,88);
   if (prior) return {...prior,earlier:true};
+  const tentative=early.length>=3 && agreement(early,48);
+  if (tentative) return {...tentative,early:true};
 }
 
 function setAside(f,now,blocked=false) {
@@ -828,6 +872,9 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track) {
     track?.length && walkingCost(track,now);
   const review=walk>0 ? m.economy?.last?.closed : undefined;
   if (f.wideAt===review && f.detourAt===recent?.at && (f.pressureShift==null || mismatched) &&
+      (!f.earlyBlocks || mismatched && !intent.widenMs && now-f.start<75000 &&
+        m.strategy?.lastPaid<f.start && f.start>=(m.sanctuary?.at ?? 0) &&
+        f.start>=(m.strategy?.plan?.start ?? 0) && earlyThreshold(m,now)) &&
       (!f.earlierBlocks || mismatched && m.strategy?.lastPaid<f.start && f.start>=(m.sanctuary?.at ?? 0) &&
         !m.strategy.window?.retreats && !m.strategy.window?.deaths) &&
       (!f.rateBlocks || !intent?.widenMs && f.start>=(m.sanctuary?.at ?? 0) &&
@@ -847,6 +894,7 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track) {
   delete f.yieldShift;
   delete f.pressureShift;
   delete f.rateBlocks;
+  delete f.earlyBlocks;
   delete f.earlierBlocks;
   delete f.outward;
   delete f.sea;
@@ -863,7 +911,7 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track) {
   const wider=!margin && review!=null && f.widenedAt!==review && earningRegion(m,x,y,now,avoid,intent,walk);
   const sidePay=!margin && !wider && mismatched && earningSide(m,x,y,now,siteLevel,avoid);
   const rates=!margin && !sidePay && mismatched && !recent && !intent.widenMs &&
-    earningRegion(m,x,y,now,avoid,intent);
+    earningRegion(m,x,y,now,avoid,intent,undefined,siteLevel);
   const regional=wider || sidePay || rates;
   const back=recent && !regional && !margin && gap(recent.x,recent.y);
   const reach=intent?.mode==="explore" && intent.reference>0 ? 48+48*unit(intent.expansion) : 0;
@@ -917,7 +965,8 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track) {
       f.earningShift=Math.round(course);
     } else if (regional) {
       f.pressureShift=Math.round(course);
-      if (rates) f.rateBlocks=rates.n;
+      if (rates?.early) f.earlyBlocks=rates.n;
+      else if (rates) f.rateBlocks=rates.n;
     }
     if (away) f.outward=Math.round(course);
     if (recent) f.detourAt=recent.at;
@@ -1142,18 +1191,25 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   let ordinary, top=-Infinity, price;
   let best=-Infinity,choice,detail,avoided=0;
   let alternate,sideScore=-Infinity;
-  for (const g of options) {
+  function permitted(g) {
     if (g.kind!=="scout" || g.guid || g.refuge || g.contact || g.objective || g.interaction ||
         g.returnPortal || g.crowded || g.closeGroup || g.hazard || g.avoid || g.plan || g.narrow ||
-        !g.objCellId || isEnvCellId(g.objCellId) || m.danger[tileOf(g)]>now || !clear(g)) continue;
-    const [u,v]=position(g), block=landblockOf(g.objCellId);
-    if (!validBlock(block) || !(Math.hypot(x-u,y-v)>0) || crossesSea(session,x,y,u,v)) continue;
+        !g.objCellId || isEnvCellId(g.objCellId) || m.danger[tileOf(g)]>now || !clear(g)) return;
+    const point=position(g), [u,v]=point;
+    if (!validBlock(landblockOf(g.objCellId)) || !(Math.hypot(x-u,y-v)>0) || crossesSea(session,x,y,u,v)) return;
     // Novelty cannot override an approach to a live threat or a place
     // we just fled. Keep the original choice if no suitable step remains.
     if (avoid.length && avoid.some(([a,b])=>closesOn(u-x,v-y,a-x,b-y,48))) {
       avoided++;
-      continue;
+      return;
     }
+    return point;
+  }
+  const onTrail=(u,v)=>track.some(p=>p.at<=now && now-p.at<90000 && Math.hypot(u-p.xy[0],v-p.xy[1])<20);
+  for (const g of options) {
+    const point=permitted(g);
+    if (!point) continue;
+    const [u,v]=point, block=landblockOf(g.objCellId);
     const crossing=!knownBlock(map,block);
     const gain=before-gap(u,v);
     const fresh=crossing && !lead && !goal.misses.some(r=>r.block===block);
@@ -1174,8 +1230,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     // side step for that case, even if it briefly gives up progress.
     if ((!lead || (approachTurn || circuit) && gain>=-36 && !g.relief && !g.emptySearch) &&
         !crossing && track?.length>=5 && !recent && !g.narrow && !g.streetStep && !g.departure &&
-        score>sideScore && Math.hypot(x-u,y-v)<=54.01 &&
-        !track.some(p=>p.at<=now && now-p.at<90000 && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
+        score>sideScore && Math.hypot(x-u,y-v)<=54.01 && !onTrail(u,v)) {
       alternate=g; sideScore=score;
     }
     if (!fresh && gain< -10) continue;
@@ -1187,13 +1242,14 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     if (retry && score+closer>top) {top=score+closer;ordinary=g;price=cost;}
     if (score+closer-cost<=best) continue;
     choice=g;
-    detail={...(lead?.supplier?{supplier:true}:lead?.fieldReturn?{fieldReturn:true}:
+    detail={...(lead?.supplier?{supplier:true,...(lead.materials && {materials:true})}:lead?.fieldReturn?{fieldReturn:true}:
       lead?{entrance:lead.key}:{block:goal.block}),gain:Math.round(gain),
       ...(goal.margin && {margin:goal.margin}),
       ...(closer && {glance:Math.round(sight)}),
       ...(goal.yieldShift && {yieldShift:goal.yieldShift}),
       ...(goal.pressureShift!=null && {pressureShift:goal.pressureShift}),
       ...(goal.rateBlocks && {rateBlocks:goal.rateBlocks}),
+      ...(goal.earlyBlocks && {earlyBlocks:goal.earlyBlocks}),
       ...(goal.earlierBlocks && {earlierBlocks:goal.earlierBlocks}),
       ...(goal.earningShift!=null && {earningShift:goal.earningShift,earningBlocks:goal.earningBlocks}),
       ...(goal.outward!=null && {outward:goal.outward}),
@@ -1209,13 +1265,30 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   // With no forward step, the fallback may walk back into the same
   // obstruction. Also consider a lateral step if even the best direction
   // ends on the recent path without a real advance. Never renew the clock.
-  if (circuit && alternate && alternate!==choice && !detail?.crossing) {
+  if (circuit && alternate!==choice && !detail?.crossing) {
     const [u,v]=choice ? position(choice) : [x,y];
     if (!choice || gap(u,v)>=lead.bestGap-18 &&
         track.some(p=>p.at>=lead.circuitSince && p.at<=now && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
-      choice=alternate;
-      detail={entrance:lead.key,gain:Math.round(before-gap(...position(choice))),
-        changed:choice!==first,retrace:true,circuit:true};
+      // Two ordinary headings can point straight along the old path.
+      // Check between them only if the ordinary side steps all failed.
+      const refine=!alternate && approachTurn && !lead.inspect && detail?.gain<=12 &&
+        !choice.relief && !choice.emptySearch && !choice.departure && !choice.streetStep &&
+        context.offsetSteps?.(choice);
+      if (refine) for (const g of refine) {
+        if (g.relief || g.emptySearch || g.streetStep || g.departure || g.frontier ||
+            !knownBlock(map,landblockOf(g.objCellId)) || m.visits[tileOf(g)]>now-90000) continue;
+        const point=permitted(g);
+        if (!point) continue;
+        const [a,b]=point, gain=before-gap(a,b);
+        if (Math.hypot(x-a,y-b)>36.01 || gain< -36 || onTrail(a,b)) continue;
+        const score=gain+Math.max(-10,Math.min(10,(g.score || 0)*.3));
+        if (score>sideScore) {alternate=g;sideScore=score;}
+      }
+      if (alternate) {
+        choice=alternate;
+        detail={entrance:lead.key,gain:Math.round(before-gap(...position(choice))),
+          changed:choice!==first,retrace:true,circuit:true,...(refine && {offset:true})};
+      }
     }
   }
   if (!choice) return first;

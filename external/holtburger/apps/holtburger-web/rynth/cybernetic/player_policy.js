@@ -106,8 +106,8 @@ function inspectSnapshot(h,item,a) {
 // into the open vendor's inspection, not the entity appraisal cache.
 // The public listing has no UnlimitedUse bit. Only a successful merge
 // supplies a boolean (including the ordinary false default).
-function stockView(h,item) {
-  if (!item.name || item.packSlot || !h.s?.liveInspection) return;
+function stockView(h,item,pack=false) {
+  if (!item.name || !!item.packSlot!==pack || !h.s?.liveInspection) return;
   try {
     const raw=h.s.liveInspection(item.itemGuid,true);
     if (typeof raw!=="string" || !raw || raw.length>32768) return;
@@ -126,26 +126,49 @@ const merged=a=>a?.properties.bools.UnlimitedUse ?? a?.properties.bools[63];
 // or a different listing, even if they share a template or a label.
 export function stockInspector(h) {
   const asked=new Map();
-  function ask(item,request) {
+  function ask(item,request,pack=false) {
     const id=item.itemGuid;
-    const before=asked.size<24 && stockView(h,item);
+    if (pack && (item.packSlot!==true || asked.size>=24)) return false;
+    const before=asked.size<24 && stockView(h,item,pack);
     if (!request(id)) return false;
-    if (before && merged(before)==null)
-      asked.set(id,{wcid:item.wcid,name:item.name,value:item.value,type:item.itemType,next:0});
+    const pending=!!before && merged(before)==null;
+    if (pack || pending)
+      asked.set(id,{wcid:item.wcid,name:item.name,value:item.value,type:item.itemType,next:0,pack,pending});
     return true;
   }
   function read(item,now) {
     const guid=item.itemGuid, row={...item,guid}, reply=h.TryGetObjectAppraisal(guid);
     if (reply!=null) return inspectSnapshot(h,row,reply);
     const q=asked.get(guid);
-    if (!q || now<q.next || item.wcid!==q.wcid || item.value!==q.value || item.name!==q.name ||
+    if (!q || q.pack || now<q.next || item.wcid!==q.wcid || item.value!==q.value || item.name!==q.name ||
         item.itemType!==q.type || item.stackSize!==1 || item.packSlot) return;
     const a=stockView(h,item);
     if (!a || merged(a)!==false) {q.next=now+500;return;}
     const result=itemProperties(undefined,row,a);
     return {...result,stockReply:true};
   }
-  return {ask,read};
+  // Backpack-slot stock is never a consumable or a written lesson.
+  // Keep the public description inside the current appraisal only.
+  function readPack(item,now) {
+    const guid=item.itemGuid, q=asked.get(guid);
+    if (!q?.pack || now<q.next || item.packSlot!==true || item.stackSize!==1 ||
+        item.wcid!==q.wcid || item.value!==q.value || item.name!==q.name || item.itemType!==q.type) return;
+    const reply=h.TryGetObjectAppraisal(guid);
+    if (reply!=null && (!reply.identifySuccess || reply.guid!==guid ||
+        reply.wcid!==item.wcid || reply.name!==item.name)) return;
+    const a=reply ?? (q.pending && stockView(h,item,true));
+    if (!a || !reply && typeof merged(a)!=="boolean") {q.next=now+500;return;}
+    const {ints:i,strings:s}=a.properties || {};
+    if (!s || !i || (i.ItemType ?? i[1] ?? item.itemType)!==item.itemType ||
+        (i.Value ?? i[19])!==item.value || (i.StackSize ?? i[12] ?? 1)!==1) return;
+    const row=itemProperties(reply?h:undefined,{...item,guid},a);
+    if (reply && row.flags==null || row.protectedItem || row.role || row.special || row.lesson ||
+        row.validLocations || row.armor || row.skill || row.charges) return;
+    const lines=[s.Use ?? s[14],s.ShortDesc ?? s[15],s.LongDesc ?? s[16]].filter(t=>t!=null);
+    if (!lines.length || lines.some(t=>typeof t!=="string" || t.length>768)) return;
+    return lines.join(" ");
+  }
+  return {ask,read,readPack};
 }
 
 // Some identify replies list the written lesson alongside item magic,
@@ -493,6 +516,14 @@ export function receipt(order, items, known, stats, money) {
     case "buy":
     case "sell": {
       if (order.interrupted || order.refused || order.errorCode) return false;
+      if (order.focusSpell) {
+        if (order.kind!=="buy" || order.currency!==0 || order.count!==0 || order.parts ||
+            !(order.cost>0 && money===order.money-order.cost)) return false;
+        const copies=items.filter(i=>i.wcid===order.wcid);
+        const r=copies[0];
+        return copies.length===1 && r.guid>0 && r.itemType===order.focusType &&
+          r.stackSize===1 && r.requiresBackpackSlot===true && r.containerId===0 && !r.equipMask;
+      }
       if (order.parts || order.materialSpell) {
         if (order.kind!=="buy" || !order.materialSpell || order.currency!==0 ||
             !Array.isArray(order.parts) || !order.parts.length || order.parts.length>8 ||

@@ -1,5 +1,6 @@
 import { tile, distance } from "./planner.js";
 import { isEnvCellId, worldXY } from "../nav_frame.js";
+import { isOutdoorCell } from "../../scene3d/target_cycle.js";
 import { ambition, walkingCost, REVIEW_MS } from "./player_economy.js";
 import { needSupply } from "./player_policy.js";
 import { validTreatment } from "./player_treatment.js";
@@ -17,6 +18,93 @@ export function marketStudy(v,stats,now) {
     measured:stats.appraised,offers:stats.supplies};
   if (stats.appraised>0 && !stats.supplies) v.offers=[];
   v.at=now;
+}
+
+// A seller seen from the street can be checked on a later walk.
+// Remember where the player stood. Only an opened window can show
+// which of the missing ingredients were actually on the shelves.
+const validSeller=p=>Number.isSafeInteger(p?.wcid) && p.wcid>0 && p.wcid<=0xffffffff &&
+  Number.isSafeInteger(p.objCellId) && p.objCellId>0 && p.objCellId<=0xffffffff &&
+  (isOutdoorCell(p.objCellId) || isEnvCellId(p.objCellId)) && [p.x,p.y,p.z].every(Number.isFinite);
+
+export function materialStock(v,need,now) {
+  const stock=v?.materials;
+  if (!need?.parts?.size || !freshMarket(stock,now) || !Array.isArray(stock.parts) ||
+      stock.parts.length>32 || v.deferred>now) return 0;
+  const parts=new Set(stock.parts.filter(id=>Number.isSafeInteger(id) && id>0 && need.parts.has(id)));
+  const focus=Array.isArray(stock.schools) && stock.schools.length<=4 &&
+    stock.schools.some(id=>Number.isSafeInteger(id) && id>0 && need.schools?.has(id));
+  return parts.size+(focus?1:0);
+}
+
+export function merchantSearch(c) {
+  const m=c.memory;
+  let target,next=0;
+  function sight(pose,p) {
+    if (!(p?.kind==="shop" && Number.isSafeInteger(p.guid) && p.guid>0 &&
+        validSeller(p) && outdoor(pose) && isOutdoorCell(pose.objCellId) &&
+        pose.cellResolved!==false && p.cellResolved!==false && distance(pose,p)<=60)) return;
+    const sellers=m.discovery.sellers ??= {}, key="shop:"+p.wcid+":"+tile(p);
+    const old=sellers[key];
+    if (old && c.now>=old.at && c.now-old.at<30000 && distance(pose,p)+6>=old.distance) return;
+    const {objCellId,x,y,z}=pose;
+    if (!old) {
+      const keys=Object.keys(sellers);
+      if (keys.length>=32) delete sellers[keys.reduce((a,b)=>sellers[a].at<=sellers[b].at?a:b)];
+    }
+    sellers[key]={objCellId:p.objCellId,wcid:p.wcid,x:p.x,y:p.y,z:p.z,at:c.now,
+      view:{objCellId,x,y,z},distance:Math.ceil(distance(pose,p))};
+  }
+  function cancel(reason) {
+    if (target) c.emit("material-search-end",{reason,ms:c.now-target.start});
+    target=undefined;
+  }
+  function fit(key,q,need) {
+    const v=m.vendors[key], hits=materialStock(v,need,c.now);
+    if (!validSeller(q) || !freshMarket(q,c.now) || key!=="shop:"+q.wcid+":"+tile(q) ||
+        !outdoor(q.view) || !isOutdoorCell(q.view.objCellId) || distance(q,q.view)>60 ||
+        blocked(m,key,c.now) || blocked(m,tile(q),c.now) || blocked(m,tile(q.view),c.now) ||
+        v && (!hits || !(distance(v,q)<2) || v.objCellId!==q.objCellId) ||
+        !v && (c.now-q.at>3600000 || m.places?.[key]?.streak)) return;
+    return {hits};
+  }
+  function direction(pose,track,demand) {
+    const now=c.now, sellers=m.discovery.sellers;
+    if (!sellers || !outdoor(pose) || !isOutdoorCell(pose.objCellId) || pose.cellResolved===false) return;
+    if (!target && (now<next || m.cooldown.materialWalk>now)) return;
+    next=now+15000;
+    const need=demand();
+    if (!need?.parts?.size) return cancel("resolved");
+    if (!target) {
+      const walk=walkingCost(track,now), gap=now-(m.economy?.productive ?? m.metrics.lastXpMs ?? now);
+      if (!(walk>0 && gap>=90000)) return;
+      let high=0;
+      for (const [key,q] of Object.entries(sellers)) {
+        const row=fit(key,q,need);
+        if (!row || !row.hits && !need.refused && gap<180000) continue;
+        const d=distance(pose,q.view), cost=d*walk+12000;
+        const budget=REVIEW_MS/(row.hits?4:need.refused?8:12);
+        const score=(1+Math.min(3,row.hits))*(1-cost/budget);
+        if (!(d>60 && cost>0 && score>high)) continue;
+        high=score;
+        target={key,start:now,at:now,best:d,view:q.view,hits:row.hits,
+          budget:Math.min(budget,Math.ceil(1.5*cost)+30000)};
+      }
+      if (!target) return;
+      m.cooldown.materialWalk=now+REVIEW_MS;
+      c.emit("material-search",{distance:Math.round(target.best),matches:target.hits,budget:target.budget});
+    }
+    const row=fit(target.key,sellers[target.key],need);
+    if (!row || target.hits && !row.hits) return cancel("unavailable");
+    const d=distance(pose,target.view);
+    if (d<=18) return cancel("viewpoint");
+    if (now<target.at || now-target.at>=60000 || now-target.start>=target.budget) return cancel("stalled");
+    if (d<=target.best-12) {target.at=now;target.best=d;}
+    const p=target.view,[x,y]=worldXY(p.objCellId,p.x,p.y);
+    return {x,y,d,supplier:true,materials:true};
+  }
+  return {sight,direction,cancel,active:key=>!!target && key===target.key &&
+    c.now>=target.at && c.now-target.at<60000 && c.now-target.start<target.budget};
 }
 
 // Expected time saved over the next review interval, priced at the

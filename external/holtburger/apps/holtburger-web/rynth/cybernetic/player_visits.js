@@ -30,28 +30,53 @@ export function portalVisits(c) {
   // A successful crossing can open onto unsafe ground. Keep a single
   // short observation, separate from the price of the room behind us.
   let landing;
-  function nearLanding(pose,death=false) {
+  function nearLanding(pose,death=false,fleeing=false) {
     const l=landing;
     if (!l) return;
     const row=m.portals[l.key], elapsed=c.now-l.at;
     if (row?.at!==l.at || row?.life!==l.life || row?.cell!==l.cell ||
         row.wcid!==l.wcid || l.life+Number(death)!==m.metrics.deaths ||
-        !(elapsed>=0 && elapsed<=30000 && c.now>=l.last && c.now-l.last<=2000) ||
+        !(elapsed>=0 && elapsed<=60000 && c.now>=l.last && c.now-l.last<=2000) ||
         !outdoorLanding(pose?.objCellId) || pose.cellResolved!==true ||
-        (l.point ? !(distance(pose,l.point)<=48) : tile(pose)!==l.tile || pose.objCellId!==l.cell)) {
+        !l.point && (tile(pose)!==l.tile || pose.objCellId!==l.cell)) {
       landing=undefined;
       return;
     }
-    if (death && l.point) {
+    // A loss farther out cannot mark the landing itself. Keep only
+    // the uninterrupted first walk out of a short unpaid interior.
+    const range=l.point ? distance(pose,l.point) : 0;
+    if (elapsed>30000 || !(range<=48)) l.left=true;
+    if (l.level && (m.level!==l.level || l.step && !(distance(pose,l.step)<=24))) delete l.level;
+    if (l.left && !(l.level && range<=192)) {
+      landing=undefined;
+      return;
+    }
+    if (death && l.point && !l.left) {
       m.danger[l.tile]=Math.max(m.danger[l.tile] || 0,c.now+REVIEW_MS);
       c.emit("landing-loss",{key:l.key,ms:elapsed});
+    }
+    if (l.level) {
+      if (fleeing && c.now>l.fled && c.now-l.fled<=10000) l.fleeing=c.now;
+      if (death && l.left && range>48 && c.now-l.fleeing<=2000 && c.now-l.fled<=10000) {
+        row.flightLoss={arrival:l.at,cell:l.cell,level:l.level,at:c.now};
+        c.emit("exit-loss",{ms:elapsed,metres:Math.round(range),retreatMs:c.now-l.fled});
+      }
+      const step=l.step ??= {};
+      step.objCellId=pose.objCellId;
+      step.x=pose.x;
+      step.y=pose.y;
+      step.z=pose.z;
     }
     l.point ??={objCellId:pose.objCellId,x:pose.x,y:pose.y,z:pose.z};
     l.last=c.now;
   }
   function exposedLanding(key) {
     const r=m.portals[key], point=outdoorLanding(r?.cell);
-    return !!point && !!r.from && key==="portal:"+r.wcid+":"+tile(r.from) && m.danger[tile(point)]>c.now;
+    if (!point || !r.from || key!=="portal:"+r.wcid+":"+tile(r.from)) return false;
+    const f=r.flightLoss;
+    return m.danger[tile(point)]>c.now || !!(f && f.level===m.level && f.cell===r.cell &&
+      f.arrival===r.at && f.at>f.arrival && f.at-f.arrival<=60000 &&
+      f.at<=c.now && c.now-f.at<REVIEW_MS);
   }
   // A stopped approach can be followed by a long retreat. Charge only
   // consecutive observed time until free, never spawn a second search
@@ -345,6 +370,9 @@ export function portalVisits(c) {
     const point=g && Number.isSafeInteger(cell) && cell>0 && cell<=0xffffffff && outdoorLanding(cell);
     landing=point && g.key==="portal:"+g.wcid+":"+tile(g) && g.objCellId!==cell ?
       {tile:tile(point),cell,key:g.key,wcid:g.wcid,at:c.now,last:c.now,life:m.metrics.deaths} : undefined;
+    if (landing && trip?.seen && !trip.risk && !trip.paid && !trip.exit && trip.level===m.level &&
+        sameInterior(trip.cell,g) && c.now>=trip.entered && c.now-trip.entered<120000)
+      landing.level=m.level;
     transfers.crossing(trip,g,cell,local);
     finishWithdrawal("transfer");
     views.clear();
@@ -380,7 +408,7 @@ export function portalVisits(c) {
         {approachXp:search.earned,approachPaid:search.paid})});
   }
   function observe(pose,hp,stamina,quiet,withdrawing=false,defender) {
-    if (landing) nearLanding(pose);
+    if (landing) nearLanding(pose,false,withdrawing && !quiet);
     transfers.follow(pose,hp);
     if (!trip) {
       trip=transfers.rejoin(pose,hp,quiet && !withdrawing);
@@ -463,6 +491,7 @@ export function portalVisits(c) {
       rate:pace(trip.xp,c.now-trip.start),comparison:Math.round(trip.comparison)});
   }
   function caution(death=false,foe,cost) {
+    if (!death && landing?.level && landing.point && landing.fled==null) landing.fled=c.now;
     if (death && landing) {
       nearLanding(c.bot.host.snap?.pose,true);
       landing=undefined;
@@ -1351,6 +1380,8 @@ export function portalVisits(c) {
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     searchKey:()=>lead && !staleLead() ? lead.key : undefined,
     firstLook,betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
+    huntingInside:pose=>!!(trip?.seen && !trip.exit && trip.paid && !trip.risk &&
+      sameInterior(trip.cell,pose) && !leave()),
     transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,checkOpening,obstruct,shopped:transfers.shopped,
     inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
     rejoined:()=>!!trip?.loops,
