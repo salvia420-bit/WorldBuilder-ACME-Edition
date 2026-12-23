@@ -18,6 +18,22 @@ const portalErrors=new Map([
   [0x058f,"character-restricted"],[0x0590,"character-restricted"],[0x0591,"vitae-restricted"]
 ]);
 
+// The web client sends the wire message type and the rendered category
+// separately. See chat_category_for_message_type and TransientString.
+// Neither a chat channel nor a speaker can authorize a study receipt.
+function lessonLine(e) {
+  if (e.kind!==K.CHAT_RECEIVED || typeof e.text!=="string" || e.text.length>384 ||
+      /[\r\n]/.test(e.text) || !/^(?:you|your|this)\b/i.test(e.text) ||
+      !/\b(?:learn|learning|study|read|scroll|spell)\b/i.test(e.text)) return false;
+  switch (e.u32b) {
+    case 0: return e.u32===0 || e.u32===5;  // system
+    case 7: return e.u32===7 || e.u32===17; // magic, spellcasting
+    case 8: return e.u32===13;              // advancement
+    case 9: return e.u32===0 || e.u32===9;  // transient
+    default: return false;
+  }
+}
+
 // Link one isolated kill to one sheet increment in either packet order.
 // Never combine increments. When there are two, a separate balance on
 // the same sheet can sometimes distinguish the one matching the kill.
@@ -195,9 +211,7 @@ export function installController(bot, options) {
     if (p?.kind==="study" && !p.interrupted && !p.refused && !c.suspended &&
         c.now>=p.sent && c.now-p.sent<=9000) {
       if (e.kind===K.USE_DONE) p.useDone=true;
-      if (e.kind===K.CHAT_RECEIVED && [0,7,9].includes(e.u32b) && e.u32===e.u32b &&
-          typeof e.text==="string" && e.text.length<=384 && /^(?:you|your|this)\b/i.test(e.text) &&
-          /\b(?:learn|learning|study|read|scroll|spell)\b/i.test(e.text)) {
+      if (lessonLine(e)) {
         p.studyNotice=true;
         if (/\b(?:skill|training|trained|ability)\b/i.test(e.text)) p.mentionsSkill=true;
         if (/\blevel\b/i.test(e.text)) p.mentionsLevel=true;

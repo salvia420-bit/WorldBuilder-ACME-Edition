@@ -214,6 +214,18 @@ function observeChoice(db,a,at) {
   }
 }
 
+// Compare like openings only. Never extrapolate the results of fighting
+// a pair to a larger group. A little evidence can reduce an estimate
+// sooner than it can raise one. The original safety quote stands.
+function groupRecord(m,g,size) {
+  if (!(g.level>0 && Number.isInteger(size) && size>=2 && size<=16)) return;
+  const db=m.encounters, r=db?.profiles?.[g.wcid+"/"+db.mode]?.groups?.[Math.min(3,size)];
+  if (r && r.level===m.level && r.start>=0 && r.start<=r.at && r.at<=m.elapsed &&
+      m.elapsed-r.at<REVIEW_MS && m.elapsed-r.start<HOUR && r.size===size && r.peak>=size &&
+      r.bouts>=3 && r.bouts<=32 && r.bouts>=r.paid && r.ms>=500*r.bouts &&
+      r.paid>=0 && r.xp>=0 && r.health>=0 && r.stamina>=0 && r.deaths>=0) return r;
+}
+
 function decisionValue(g,m,db,state,goal,beta) {
   const kind=walkKind(g), s=db.options[kind];
   const typical=goal.rate || goal.benchmark;
@@ -226,11 +238,22 @@ function decisionValue(g,m,db,state,goal,beta) {
     const exposure=dangerEstimate(history,row,state.groupAt ? {...state,group} : state);
     const kit=group===1 && row?.paid>=2 && !row.deaths && !row.retreats && !row.danger &&
       db.delay?.health>0 && state.treatment?.();
-    const price=fightQuote(g,base,row,db.ledger,state.walk,projectedLoss(m),db.delay,kit);
+    const loss=projectedLoss(m);
+    const price=fightQuote(g,base,row,db.ledger,state.walk,loss,db.delay,kit);
     if (!price || !price.n) return;
     n=price.n;
     const weight=n/(n+3);
-    estimate=smooth(prior,price.rate,weight);
+    let rate=price.rate;
+    const same=groupRecord(m,g,group);
+    if (same && rate>0) {
+      const near=fightQuote(g,base,same,db.ledger,state.walk,loss,db.delay);
+      const clean=group<=3 && same.peak===group && same.bouts===same.measured &&
+        same.paid===same.bouts && same.health<=100*same.paid && !same.retreats && !same.deaths &&
+        !same.lost && !same.danger && !row.danger && !row.deaths && !row.retreats;
+      const change=clamp(near.rate/rate-1,-.5,clean ? .25 : 0);
+      rate*=1+change*same.bouts/(same.bouts+6);
+    }
+    estimate=smooth(prior,rate,weight);
     const losses=(row.retreats+row.lost+row.deaths)/n;
     risk=estimate*clamp(losses+(row.danger || 0)/n+uncertaintyCost(exposure));
     novelty=.3;

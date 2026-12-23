@@ -961,6 +961,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     lead.retraceSince>=0 && now-lead.retraceSince>=12000 && now-lead.retraceSince<=70000;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
   const before=gap(x,y);
+  const glance=!lead && context.glance?.at===now && !threats.length && context.glance;
   let best=-Infinity,choice,detail,avoided=0;
   let alternate,sideScore=-Infinity;
   for (const g of options) {
@@ -997,11 +998,17 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
         !track.some(p=>p.at<=now && now-p.at<90000 && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
       alternate=g; sideScore=score;
     }
-    if (score<=best || !fresh && gain< -10) continue;
+    if (!fresh && gain< -10) continue;
+    const sight=glance && !recent && !g.emptySearch && !g.relief && !g.streetStep && !g.departure &&
+      Math.hypot(u-x,v-y)<=54.01 && distance(g,glance);
+    const closer=sight>=36 && sight<=55 && glance.distance-sight>=10 ?
+      Math.min(24,glance.distance-sight) : 0;
+    if (score+closer<=best) continue;
     choice=g;
     detail={...(lead?.supplier?{supplier:true}:lead?.fieldReturn?{fieldReturn:true}:
       lead?{entrance:lead.key}:{block:goal.block}),gain:Math.round(gain),
       ...(goal.margin && {margin:goal.margin}),
+      ...(closer && {glance:Math.round(sight)}),
       ...(goal.yieldShift && {yieldShift:goal.yieldShift}),
       ...(goal.pressureShift!=null && {pressureShift:goal.pressureShift}),
       ...(goal.rateBlocks && {rateBlocks:goal.rateBlocks}),
@@ -1013,7 +1020,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(bend && {shore:bend.metres}),
       ...(along>0 && {trailMetres:line.metres}),
       ...(crossing && {crossing:true}),changed:g!==first};
-    best=score;
+    best=score+closer;
   }
   if (!choice) return first;
   if (!lead && goal.sea) detail.sea=goal.sea;
@@ -1024,6 +1031,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   if (alternate && alternate!==choice && !detail.crossing && detail.gain<=12 &&
       retraced(track,now,Math.max(start,m.metrics?.lastXpMs || 0),x,y,...position(choice))) {
     choice=alternate;
+    delete detail.glance;
     detail.gain=Math.round(before-gap(...position(alternate)));
     detail.changed=choice!==first;
     detail.retrace=true;

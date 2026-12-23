@@ -133,6 +133,27 @@ function update(table,key,now,level,enemy,fight) {
   row.at=now;
   return table[key]=row;
 }
+// Record what the player could see at the start, before a long fight
+// has had more time to attract company. The whole clock and vital cost
+// belong to that situation. A neighbour is never an attributed attacker.
+// At most two short summaries per type/style, with no inferred history.
+function inCompany(row,f,now) {
+  if (f.switched || !(Number.isInteger(f.openingGroup) && f.openingGroup>=2 &&
+      f.openingGroup<=16 && f.level>0)) return;
+  const key=Math.min(3,f.openingGroup), groups=row.groups ??= {};
+  let r=groups[key];
+  if (!r || r.level!==f.level || !(r.start<=r.at && r.at<=now && now-r.start<STALE) || r.bouts>=32)
+    r=groups[key]={start:now,level:f.level,size:f.openingGroup,bouts:0,measured:0,peak:0,ms:0,paid:0,xp:0,
+      health:0,stamina:0,retreats:0,deaths:0,lost:0,danger:0};
+  r.at=now;
+  if (r.size!==f.openingGroup) r.size=0;
+  r.peak=Math.max(r.peak,f.group);
+  if (f.enemy>0 && f.enemy===row.enemy) r.measured++;
+  for (const field of ["bouts","ms","health","stamina","retreats","deaths","lost","danger"])
+    r[field]+=f.v[index[field]];
+  return r;
+}
+
 // Range checks can visit the whole bounded profile table. Build just
 // the totals there, without allocating pairs or per-channel summaries.
 export function encounterTotals(row) {
@@ -526,6 +547,7 @@ export function encounters(c,onAttack) {
     }
     const row=update(db.profiles,key,c.now,f.level,f.enemy,f);
     const base=update(db.baselines,f.mode,c.now,f.level,0,f);
+    const group=inCompany(row,f,c.now);
     // A quiet loss of the lock, an evade, or a hit in another channel
     // cannot renew a warning about a previous damaging withdrawal.
     if (result==="retreats" && f.struck && !f.switched && row.level===f.level && row.enemy>0)
@@ -540,7 +562,7 @@ export function encounters(c,onAttack) {
       (v[index.landed] || v[index.evaded] || v[index.resisted] || v[index.missed] || v[index.terrain]) ?
       f.sample : undefined;
     if (sample && result!=="wins") c.investment?.battle(sample,0,v[index.ms]);
-    if (result==="wins") lastWin={row,base,sample,at:c.now,wcid:f.wcid,ms:v[index.ms],walk:f.walk,
+    if (result==="wins") lastWin={row,base,group,sample,at:c.now,wcid:f.wcid,ms:v[index.ms],walk:f.walk,
       measured:f.enemy>0 && f.enemy===row.enemy};
   }
   // Moving out of reach is not the end of an exchange. Keep the
@@ -622,7 +644,7 @@ export function encounters(c,onAttack) {
       const s=c.stats?.vitals?.[3];
       fight={at:c.now,hp,max,wcid:actor.wcid,guid:actor.guid,level:c.stats?.level,
         stamina:s?.current,ceiling:s?.max,
-        enemy:actor.level,mode,v:blank(),sample:c.investment?.weapon(actor,mode)};
+        enemy:actor.level,mode,openingGroup:group,v:blank(),sample:c.investment?.weapon(actor,mode)};
       const g=c.goal, here=h.snap?.pose?.objCellId;
       if (direct(g) && g.moving && !g.timed && g.guid===actor.guid && g.wcid===actor.wcid &&
           g.level===actor.level && here && !isEnvCellId(here) && actor.objCellId && !isEnvCellId(actor.objCellId) &&
@@ -651,6 +673,7 @@ export function encounters(c,onAttack) {
     lastWin=undefined;
     if (!win || e.wcid!==win.wcid || c.now-win.at>2500 || !(e.gain>0)) return;
     db.paid++; db.xp+=e.gain;
+    if (win.group) { win.group.paid++; win.group.xp+=e.gain; }
     if (win.measured) {
       win.row.paidMeasured=(win.row.paidMeasured || 0)+1;
       if (win.row.level===c.stats?.level && win.row.enemy>=.8*win.row.level &&
@@ -678,6 +701,21 @@ export function encounters(c,onAttack) {
       row.at>since && row.at<=c.now && v[index.bouts]>=3 && v[index.bouts]===v[index.wins] &&
       v[index.bouts]===v[index.paid] && !v[index.danger] && !v[index.health] &&
       !v[index.retreats] && !v[index.deaths] && !v[index.lost]);
+  }
+  // A visible compass marker can give a free walk a direction. Price
+  // only a familiar peer using the whole time spent fighting that type.
+  // A level from another individual is never a combat appraisal.
+  function paidPeer(wcid) {
+    const mode=modeOf(h.GetCurrentCombatMode?.()) || modeOf(combat.mode);
+    const level=c.stats?.level, seen=m.types?.[wcid];
+    if (!(mode && level>0 && seen?.level>=.8*level && seen.level<=1.2*level && !seen.variable)) return false;
+    const row=db.profiles[keyOf(wcid,mode)], base=db.baselines[mode];
+    if (!valid(row,c.now,level,seen.level) || !valid(base,c.now,level) ||
+        row.enemy!==seen.level || row.level!==level || !(row.paidMeasured>=1)) return false;
+    const r=encounterTotals(row), b=encounterTotals(base);
+    return r.paid>=2 && 2*r.paid>=r.bouts && !r.retreats && !r.deaths && !r.danger &&
+      r.health<=100*r.paid && r.effectiveContact>=.7 && b.paid>=4 && b.xp>0 && b.ms>0 && r.ms>0 &&
+      r.xp/r.paid>=b.xp/b.paid && r.xp/r.ms>=b.xp/b.ms;
   }
   function withdrawals(actor,interrupted=false) {
     const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
@@ -901,7 +939,7 @@ export function encounters(c,onAttack) {
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,lastExchange,levelChange,escaped,
     checking,secondLook,exchangeStop,steadyDefence,cleanDefence,onlyRetreats,retreatCost,lockCost,trialCost,
-    finishReserve,inexpensiveDefence,cheapWins,repeatThreat,
+    finishReserve,inexpensiveDefence,cheapWins,paidPeer,repeatThreat,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

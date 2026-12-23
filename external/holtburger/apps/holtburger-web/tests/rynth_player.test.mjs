@@ -25806,3 +25806,266 @@ test("study notices and acknowledgements carry no text, award, refusal or instru
     c.dispose();
   }
 });
+
+test("a lone radar-visible paid peer can suggest a glance without joining the nearby or request lists",()=>{
+  for (const reason of ["seen","movement","attacking","edge","hidden","private","no state","admin","unknown",
+      "bad type","multiple","unreadable neighbour","high","variable","weak","lost","style","age",
+      "no radar","invisible","out","too close","paid once","unmeasured","too slow","cheap","cost",
+      "wounded before","hazard","wrong school","no signal","danger"]) {
+    const obj={flags:20,wcid:318,itemType:16,distance:reason==="edge"?75:70};
+    const rows={37:obj}, f=paidField(0,26,rows);
+    const {h,c,memory:m,pose,now,events,ids,calls,combat,tick}=f;
+    const both=["multiple","unreadable neighbour"].includes(reason);
+    const scans=compassScene(f,both?[37,37,38]:[37,37]);
+    if (both) rows[38]={...obj,wcid:reason==="multiple"?222:0};
+    const row=m.encounters.profiles["318/2"];
+    m.types[318]={level:reason==="weak"?4:26,variable:reason==="variable"};
+    if (reason==="unknown") delete m.types[318];
+    if (reason==="lost") row.v[2]=1;
+    if (reason==="style") combat.mode=8;
+    if (reason==="wrong school") row.level--;
+    if (reason==="age") row.at=now-3600000;
+    if (reason==="paid once") row.v[6]=1;
+    if (reason==="unmeasured") delete row.paidMeasured;
+    if (reason==="too slow") row.v[5]*=2;
+    if (reason==="cheap") row.v[7]--;
+    if (reason==="cost") row.v[9]=1500;
+    if (reason==="wounded before") row.v[12]++;
+    if (reason==="hazard") m.cooldown["risk:318"]=now+5000;
+    if (reason==="danger") m.danger[tile(h.TryGetObjectPosition(37))]=now+5000;
+    if (reason==="hidden") obj.flags|=0x80;
+    if (reason==="admin") h.TryGetObjectBoolProperty=(_,k)=>k===71;
+    if (reason==="private") obj.player=true;
+    if (reason==="no state") h.TryGetObjectState=()=>undefined;
+    if (reason==="bad type") obj.itemType=32;
+    if (reason==="out") obj.distance=75.01;
+    if (reason==="too close") obj.distance=60;
+    if (reason==="high") h.TryGetObjectPosition=()=>({...pose,x:pose.x+65,z:pose.z+18});
+    const radar=reason==="movement"?2:reason==="attacking"?3:reason==="invisible"?1:
+      reason==="no radar"?undefined:reason==="no signal"?"4":4;
+    h.TryGetObjectIntProperty=(guid,id)=>id===133?radar:rows[guid].itemType;
+    h.TryGetCreatureLevel=()=>assert.fail("out-of-range appraisal");
+    tick(now);
+    const survey=events.find(e=>e.type==="survey"), expected=["seen","edge","movement","attacking"].includes(reason);
+    assert.equal(!!survey.compass.peers,expected,reason);
+    assert.equal(survey.creatures,0);
+    assert.equal(c.fieldContext().creatures,0);
+    assert.equal(combat.allowTarget(37,18),false);
+    assert.deepEqual(scans,[75]);
+    if (reason==="seen") {
+      // A walk carries no grant to follow, even between radar ticks.
+      c.goal={kind:"scout",moving:true,...pose};
+      tick(now+300);
+      assert.deepEqual(scans,[75]);
+      c.goal=undefined;
+      tick(now+600);
+      tick(now+900);
+      assert.deepEqual(scans,[75,75]);
+    }
+    assert.deepEqual(ids,[]);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a compass glance can change one clear scouting angle without supplying a destination",()=>{
+  for (const mode of ["quiet","gone","blocked","threat","cue","near","far","recent","supplies","room",
+      "narrow","injured","unsafe","danger","job","return","avoid"]) {
+    const {m,pose,now,south:direct}=openMargins();
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const block=(pose.objCellId>>>16)-1;
+    m.discovery.frontier={block,x,y:y-192,best:192,start:now-50000,at:now-40000,misses:[]};
+    const angle={...pose,x:pose.x+30,y:pose.y-32,kind:"scout",score:0};
+    const context={glance:{...pose,y:pose.y-70,distance:70,at:now-(mode==="gone"?1:0)}};
+    if (mode==="near") Object.assign(angle,{x:pose.x+12,y:pose.y-39,score:-15});
+    if (mode==="far") angle.y=pose.y-20;
+    if (mode==="recent") m.visits[tile(angle)]=now-75000;
+    if (mode==="narrow") angle.narrow=true;
+    if (mode==="injured") angle.relief=true;
+    if (mode==="unsafe") angle.hazard=true;
+    if (mode==="danger") m.danger[tile(angle)]=now+5000;
+    if (mode==="job") angle.emptySearch={toward:"other"};
+    if (mode==="room") angle.objCellId+=0x200;
+    if (mode==="avoid") angle.avoid=true;
+    const lead=["cue","return","supplies"].includes(mode)?{x,y:y-192,
+      supplier:mode==="supplies",fieldReturn:mode==="return",key:"lead"}:undefined;
+    const threats=mode==="threat"?[{...pose,x:0,y:0}]:[];
+    const before=m.discovery.blocks.count;
+    const result=frontierChoice(direct,[direct,angle],m,pose,now,p=>p!==angle || mode!=="blocked",
+      lead,undefined,threats,context);
+    assert.equal(result===angle,mode==="quiet",mode);
+    assert.equal(result.frontier?.glance,mode==="quiet"?48:undefined,mode);
+    assert.equal(result.guid,undefined);
+    assert.equal(m.discovery.blocks.count,before);
+  }
+});
+
+test("only a free, healthy scout may act on a current paid compass sighting",()=>{
+  function nearbyPeer(angle,mode) {
+    const f=paidField(0,26,{37:{flags:20,itemType:16,wcid:318,distance:70}});
+    const {memory:m,pose,now,step,c,h,events,ids,combat}=f;
+    compassScene(f,[37]);
+    m.types[318]={level:26};
+    m.sites={};
+    m.bearing=0;
+    m.metrics.lastXpMs=now-(mode==="recent"?59000:180000);
+    for(let i=-4;i<=4;i++) occupyLandblock(m,{...pose,objCellId:pose.objCellId+i*65536},now-300000);
+    h.TryGetObjectPosition=()=>({...pose,x:pose.x+70*Math.cos(angle),y:pose.y+70*Math.sin(angle)});
+    h.TryGetObjectIntProperty=(_,k)=>k===133?4:16;
+    h.TryGetVitae=()=>mode==="missing"?null:mode==="penalty"?.98:1;
+    if (mode==="hurt") c.stats.vitals[1].current=92;
+    if (mode==="tired") c.stats.vitals[3].current=76;
+    if (mode==="low") c.pack=()=>({free:12,kitUses:4});
+    if (mode==="cooling") m.cooldown.glance=now+10;
+    if (mode==="pursued") combat.attacker=42;
+    if (mode==="declined") h.TryGetObjectIntProperty=(_,k)=>k===133?1:16;
+    step(now);
+    const g=events.find(e=>e.type==="decision");
+    assert.equal(events.some(e=>e.type==="error"),false,mode);
+    assert.deepEqual(ids,[],mode);
+    if (g?.frontier?.glance) {
+      assert.equal(mode,"ready");
+      assert.equal(g.kind,"scout");
+      assert.equal(g.guid,undefined);
+      assert.equal(m.cooldown.glance,now+60000);
+      assert.ok(g.frontier.glance>=36 && g.frontier.glance<=55);
+    }
+    c.detach();
+    return g;
+  }
+  const angles=Array.from({length:24},(_,i)=>i*Math.PI/12);
+  const matched=angles.find(a=>nearbyPeer(a,"ready")?.frontier?.glance);
+  assert.notEqual(matched,undefined);
+  for (const mode of ["recent","missing","penalty","hurt","tired","low","cooling","pursued","declined"])
+    assert.ok(!nearbyPeer(matched,mode)?.frontier?.glance,mode);
+});
+
+test("study matches the client's separate message type and category without trusting a channel",()=>{
+  for (const [u32,u32b,expect,multiline] of [[5,0,true],[17,7,true],[13,8,true],[0,9,true],
+      [8,8,false],[9,8,false],[13,0,false],[17,8,false],[5,7,false],[5,0,false,true],
+      [2,1,false],[3,3,false],[0,9,false,true],[0,8,false]]) {
+    const {event,c,memory:m}=stoneScene();
+    const p=m.pending={kind:"study",id:12,guid:4,wcid:58,key:"study:12",sent:c.now-900};
+    const before={...p},line="Your training is insufficient to read this scroll.";
+    event({kind:K.CHAT_RECEIVED,u32,u32b,text:multiline?line+"\nmore":line});
+    if (expect) Object.assign(before,{studyNotice:true,mentionsSkill:true});
+    assert.deepEqual(m.pending,before);
+    assert.ok(!JSON.stringify(m).includes(line));
+    c.dispose();
+  }
+});
+
+test("a crowded opening carries its full clock and only its own matched payment",()=>{
+  const {c,combat,memory:m}=paidField(0,26);
+  const study=c.encounters, row=m.encounters.profiles["318/2"];
+  const actor={guid:8,wcid:318,level:26};
+  assert.equal(row.groups,undefined);
+  function bout(group,finish="paid",peak=group) {
+    c.now+=100;
+    study.track(actor,group);
+    c.now+=2000;
+    study.track(actor,peak);
+    if (finish==="retreats" || finish==="lost") return study.finish(finish);
+    study.kill(8,1);
+    if (finish==="late") c.now+=2501;
+    study.award({wcid:finish==="other"?7:318,gain:83});
+    study.award({wcid:318,gain:84});
+  }
+  bout(1,"paid",2);
+  assert.equal(row.groups,undefined);
+  bout(2);
+  bout(2,"other");
+  bout(2,"late");
+  bout(2,"lost",4);
+  bout(3,"retreats");
+  bout(6);
+  assert.deepEqual(Object.keys(row.groups),["2","3"]);
+  const pair=row.groups[2],crowd=row.groups[3];
+  assert.deepEqual([pair.bouts,pair.ms,pair.peak,pair.paid,pair.xp,pair.lost,pair.measured],[4,8000,4,1,83,1,4]);
+  assert.deepEqual([crowd.bouts,crowd.ms,crowd.peak,crowd.paid,crowd.xp,crowd.retreats],[2,4000,6,1,83,1]);
+  c.detach();
+});
+
+test("the same hunt can pay differently with company without admitting a riskier target",()=>{
+  for (const mode of [2,4,8]) {
+    function history() {
+      const v=Array(33).fill(0);
+      v[0]=v[1]=v[6]=18;
+      v[5]=v[8]=180000;
+      v[7]=1800;
+      return {level:11,enemy:12,v,at:2000000};
+    }
+    const m={elapsed:2001000,level:11,lastXp:24000,metrics:{},encounters:{mode,
+      profiles:{["1/"+mode]:history(),["2/"+mode]:history()},baselines:{[mode]:history()}}};
+    const rates=economy({memory:m,get now(){return m.elapsed;}});
+    m.economy.recent={reward:3000,time:120000};
+    const a={guid:55,wcid:1,kind:"hunt",distance:20,objCellId:0x11330006,level:12};
+    const b={...a,guid:56,wcid:2};
+    const quote={start:1800000,at:2000000,size:2,level:11,peak:2,bouts:6,ms:18000,
+      measured:6,paid:6,xp:600,health:0,stamina:60,deaths:0,retreats:0,danger:0,lost:0};
+    const row=m.encounters.profiles["2/"+mode];
+    const pull=(summary=quote,size=2,target=b)=>{
+      row.groups={[Math.min(3,size)]:summary};
+      const state={free:true,health:1,stock:12,walk:210,groupAt:()=>size};
+      return rates.prefer([a,target],state);
+    };
+    assert.equal(pull(),b.guid);
+    assert.equal(pull({...quote,size:3,peak:3},3),b.guid);
+    assert.equal(pull({...quote,ms:132000}),a.guid);
+    assert.equal(pull({...quote,ms:132000,paid:0,xp:0,lost:6}),a.guid);
+    assert.equal(pull(undefined,1),undefined);
+    assert.equal(pull(undefined,3),undefined);
+    assert.equal(pull({...quote,size:5,peak:5},5),undefined);
+    assert.equal(pull(undefined,2,{...b,level:undefined,estimate:12}),undefined);
+    for (const patch of [{at:m.elapsed+1},{at:m.elapsed-REVIEW_MS,start:1},{level:10},{size:0},
+        {health:601},{peak:3},{bouts:2,paid:2,measured:2},{bouts:33},{paid:5},{measured:5},
+        {deaths:1},{retreats:1},{danger:1},{lost:1},{ms:0}])
+      assert.equal(pull({...quote,...patch}),undefined,JSON.stringify(patch));
+    row.v[0]++;
+    row.v[2]++;
+    row.v[5]+=5000;
+    assert.equal(pull(null),a.guid);
+    assert.equal(pull(),a.guid);
+    m.types={2:{variable:true}};
+    assert.equal(pull(),undefined);
+  }
+});
+
+test("company estimates rotate with training and age and skip style switches",()=>{
+  const {c,memory:m,combat}=paidField(0,26);
+  const study=c.encounters, actor={wcid:318,guid:8,level:26};
+  const record=()=>m.encounters.profiles["318/2"].groups[2];
+  function bout(switching=false) {
+    combat.mode=2;
+    study.track(actor,2);
+    c.now+=900;
+    if (switching) {
+      combat.mode=4;
+      study.track(actor,2);
+      combat.mode=2;
+      study.track(actor,2);
+    }
+    study.kill(8,1);
+    study.award({wcid:318,gain:23});
+  }
+  bout();
+  bout(true);
+  assert.equal(record().bouts,1);
+  for (let i=0;i<31;i++) bout();
+  assert.equal(record().bouts,32);
+  bout();
+  assert.deepEqual([record().bouts,record().ms,record().paid,record().xp],[1,900,1,23]);
+  bout();
+  c.stats.level++;
+  bout();
+  assert.equal(record().bouts,1);
+  assert.equal(record().level,c.stats.level);
+  c.now+=1800000;
+  bout();
+  assert.equal(record().bouts,2);
+  c.now+=1800000;
+  bout();
+  assert.equal(record().bouts,1);
+  assert.equal(record().at,c.now);
+  c.detach();
+});

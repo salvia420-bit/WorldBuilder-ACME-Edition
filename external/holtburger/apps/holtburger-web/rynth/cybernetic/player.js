@@ -26,7 +26,7 @@ import { componentStudy, delayLesson, learned, lessonDrop, lessonFromPack, lesso
 import { castingDrop, magicPractice } from "./player_magic.js";
 import { skillTraining } from "./player_training.js";
 import { inqSkillForSchool } from "../../scene3d/spell_range.js";
-import { isOutdoorCell, RADAR_RANGE_OUTDOOR, ODF_LIFESTONE, ODF_PORTAL, ODF_BINDSTONE,
+import { isOutdoorCell, isShowableOnRadar, RADAR_RANGE_OUTDOOR, ODF_LIFESTONE, ODF_PORTAL, ODF_BINDSTONE,
   ODF_PLAYER, ODF_ATTACKABLE, ODF_STUCK, ODF_VENDOR, ODF_CORPSE, ODF_UI_HIDDEN } from "../../scene3d/target_cycle.js";
 import { playerLogout } from "./player_logout.js";
 import { armorTrial } from "./player_equipment.js";
@@ -600,9 +600,15 @@ export function drivePlayer(c) {
   // The outdoor compass can show markers just beyond the ordinary
   // nearby list. Read only live roots inside that display radius. No
   // increase in creature, loot, conversation or identification range.
-  let nextCompass=0, compass={checks:0,portals:0,stones:0};
+  let nextCompass=0, compass={checks:0,portals:0,stones:0}, compassPeer, checkPeer=false;
   function readCompass(pose,nearby) {
-    if (c.now<nextCompass || !isOutdoorCell(pose.objCellId) ||
+    compassPeer=undefined;
+    // A free scout may refresh a sighting once before the next sweep.
+    // Walking and combat never need to poll for a creature marker.
+    const early=c.now<nextCompass;
+    if (early && (!checkPeer || c.goal || combat.locked || combat.underAttack() || m.pending)) return;
+    checkPeer=false;
+    if (!isOutdoorCell(pose.objCellId) ||
         !(h.nearbyRangeM>=60 && h.nearbyRangeM<RADAR_RANGE_OUTDOOR) ||
         !h.has?.("NearbyEntityGuids") || !h.has("GetObjectState") ||
         !h.has("GetObjectBoolProperty") || typeof h.call!=="function") return;
@@ -613,20 +619,33 @@ export function drivePlayer(c) {
     compass.checks++;
     if (!ids.length) return;
     const checked=new Set(nearby);
+    let blips=0, peer;
     for (let i=0;i<ids.length;i++) {
       const guid=ids[i];
       if (!Number.isInteger(guid) || guid<=0 || guid>0xffffffff || checked.has(guid)) continue;
       checked.add(guid);
       const flags=h.TryGetObjectDescFlags(guid);
-      if (!(flags&(ODF_PORTAL|ODF_LIFESTONE)) || h.ObjectIsPlayer(guid) ||
+      const marker=flags&(ODF_PORTAL|ODF_LIFESTONE);
+      if (!(marker || flags&ODF_ATTACKABLE) || h.ObjectIsPlayer(guid) ||
           flags&(ODF_PLAYER|ODF_BINDSTONE|ODF_VENDOR|ODF_CORPSE|0x1000) ||
           (flags&ODF_PORTAL && flags&ODF_LIFESTONE) || !markerVisible(guid,flags,true)) continue;
       const p=h.TryGetObjectPosition(guid);
       if (!isOutdoorCell(p?.objCellId)) continue;
       const d=distance(pose,p), wcid=h.TryGetObjectWcid(guid);
-      if (!(Number.isSafeInteger(wcid) && wcid>0 && wcid<=0xffffffff &&
-          d>h.nearbyRangeM && d<=RADAR_RANGE_OUTDOOR)) continue;
+      if (!(d>h.nearbyRangeM && d<=RADAR_RANGE_OUTDOOR)) continue;
+      const identified=Number.isSafeInteger(wcid) && wcid>0 && wcid<=0xffffffff;
       const type=h.TryGetObjectIntProperty(guid,1);
+      if (!marker) {
+        const radar=h.TryGetObjectIntProperty(guid,133);
+        if (hostile(flags,type) && Number.isInteger(radar) && isShowableOnRadar(radar)) {
+          blips++;
+          if (blips===1 && identified && Math.abs(p.z-pose.z)<=.15*d &&
+              !blocked("risk:"+wcid) && !(m.danger[tile(p)]>c.now) && study.paidPeer(wcid))
+            peer={...coord(p),distance:d,at:c.now};
+        }
+        continue;
+      }
+      if (!identified) continue;
       const row={...coord(p),type,guid,wcid,flags,distance:d,at:c.now,compass:true};
       if (flags&ODF_PORTAL) {
         if (!markerClass(flags,type,0x10000)) continue;
@@ -640,6 +659,12 @@ export function drivePlayer(c) {
         compass.stones++;
         nextCompass=c.now; // recheck each tick while approaching
       }
+    }
+    if (blips) compass.blips=(compass.blips || 0)+blips;
+    if (blips===1 && peer && !live.some(p=>p.kind==="creature")) {
+      compass.peers=(compass.peers || 0)+1;
+      compassPeer=peer;
+      checkPeer=!early && !blocked("glance");
     }
   }
   function survey(pose) {
@@ -2267,7 +2292,8 @@ export function drivePlayer(c) {
     training.observe(items);
     if (m.pending && c.now-m.pending.sent<0) settle(false);
     const locked=live.find(p=>p.kind==="creature" && p.guid===combat.locked);
-    study.track(binding()?undefined:locked,locked ? groupAt(locked) : 1);
+    const group=locked ? groupAt(locked) : 1;
+    study.track(binding()?undefined:locked,group);
     if (preparing && (locked || combat.underAttack() || isEnvCellId(pose.objCellId) ||
         live.some(p=>p.kind==="creature" && p.distance<30))) endPreparation("interrupted");
     if (combat.kills>lastKills) {
@@ -2300,7 +2326,7 @@ export function drivePlayer(c) {
       }
       if (fight.probe) m.cooldown.probe=c.now+120000;
       if (c.goal && c.goal.guid!==fight.guid) c.finish("contact");
-      emit("field-lock",{wcid:locked.wcid,level:locked.level,estimate:locked.estimate,player:m.level,probe:fight.probe,
+      emit("field-lock",{wcid:locked.wcid,level:locked.level,estimate:locked.estimate,player:m.level,group,probe:fight.probe,
         distance:locked.distance,attacking:combat.underAttack(),...(rest && {recovering:true}),
         ...(pinned && rest && (pinned.followed?{followed:true}:{cornered:true})),
         ...(fight.challenge && {challenge:fight.challenge})});
@@ -3385,8 +3411,15 @@ export function drivePlayer(c) {
           screened++;
           return false;
         };
+        // No GUID, level, route or target permission follows a blip.
+        // One ordinary scout can give the next survey a better view.
+        const glance=compassPeer?.at===c.now && !lead && !short && freeChoice && provisioned &&
+          c.lastPenalty===0 && m.vitae===0 && !blocked("glance") && !interested() && !returns.length &&
+          !loading && !preparing && !provision.seeking() && !openings.length && !social.seeking() &&
+          !intent?.returning && intent?.mode!=="hunt" && fieldWalk(g) && !g.relief && !g.emptySearch &&
+          c.now-m.metrics.lastXpMs>=60000 && pose.cellResolved!==false && compassPeer;
         g=frontierChoice(g,ranked,m,pose,c.now,clear,lead,provisioned?model.siteLevel:undefined,hard,
-          {session:h.s,track,intent,pocket:interruptedWalks.leftBehind(c.now,pose,m)});
+          {session:h.s,track,intent,glance,pocket:interruptedWalks.leftBehind(c.now,pose,m)});
         if (screened && g.frontier?.entrance) g.frontier.screened=screened;
       }
       if (recovering && g.frontier) g.frontier.recovering=true;
@@ -3458,6 +3491,7 @@ export function drivePlayer(c) {
     if (g.kind==="portal" && g.enter) visits.priceDoorway(c.goal);
     if (g.challenge?.recovery) m.cooldown.recoveryTrial=c.now+REVIEW_MS;
     if (g.fieldSurvey) m.cooldown.fieldSurvey=c.now+REVIEW_MS;
+    if (g.frontier?.glance) m.cooldown.glance=c.now+60000;
     if (!escape) rates.selected(g,freeChoice);
     if (!escape && g.frontier?.fieldReturn) fieldPlan.selected(g);
     if (g.kind==="shop" && blocked("market")) {
