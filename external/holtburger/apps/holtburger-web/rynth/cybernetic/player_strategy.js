@@ -1,7 +1,7 @@
 import { worldXY } from "../nav_frame.js";
 import { distance, tile } from "./planner.js";
 import { projectedLoss, shortfall } from "./player_costs.js";
-import { ambition, curiosity, hourly, measureRate, rateEstimate, REVIEW_MS, walkingCost } from "./player_economy.js";
+import { ambition, curiosity, hourly, measureRate, modestPayment, rateEstimate, REVIEW_MS, walkingCost } from "./player_economy.js";
 
 // A strategy prices the next stretch of play. It can influence the
 // ranking of a free choice or the bearing of a clear local step. It has
@@ -221,13 +221,24 @@ export function opportunity(m,db,pose,walk,state,now) {
     const more=pair ? 0 : Math.min(q.value*.1,beta*q.uncertainty*.2);
     const raw=pair ? Math.min(pair.value,q.value) : q.value;
     const rate=calibrated(db,"return",raw);
-    const score=pair ? Math.min(raw,rate) : rate+more;
-    if (!(score>Math.max(typicalSearch,scout,current)*1.15 &&
+    const quoted=pair ? Math.min(raw,rate) : rate+more;
+    const hurdle=Math.max(typicalSearch,scout,current)*1.15;
+    if (!(quoted>hurdle)) continue;
+    // The trip can take longer than the entire productive visit. When
+    // every observed win was small and the average reward is modest,
+    // price one repeat of what we saw. Do not assume that the same
+    // density of opponents lasts until the next review.
+    const short=approach>r.ms && state.vitae===0 && m.vitae===0 &&
+      r.low===r.paid && modestPayment(m,now,r.xp/r.paid);
+    const score=short ? Math.min(quoted,hourly(r.xp,r.ms+approach)) : quoted;
+    if (score<=hurdle) out.shortVisits=(out.shortVisits || 0)+1;
+    if (!(score>hurdle &&
         (out.mode!=="return" || score>out.value))) continue;
     delete out.neighbour;
     if (pair) out.neighbour=pair.block;
-    Object.assign(out,{mode:"return",block:Number(key),estimate:Math.round(score-more+q.risk),
-      bonus:Math.round(more),risk:Math.round(q.risk),value:Math.round(score),approach:Math.round(approach),
+    const extra=score<quoted ? Math.max(0,score-rate) : more;
+    Object.assign(out,{mode:"return",block:Number(key),estimate:Math.round(score-extra+q.risk),
+      bonus:Math.round(extra),risk:Math.round(q.risk),value:Math.round(score),approach:Math.round(approach),
       search:{level:m.level,estimate:Math.round(freshPay),bonus:Math.round(bonus),risk:Math.round(risk)}});
   }
   return out;

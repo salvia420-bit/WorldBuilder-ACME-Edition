@@ -15,6 +15,30 @@ export const sustainable=({xp,travel=0,combat=0,loot=0,recovery=0,resupply=0,dea
   [travel,combat,loot,recovery,resupply,death].every(t=>t>=0) ?
     hourly(xp,travel+combat+loot+recovery+resupply+death) : 0;
 
+// Count only XP matched to the player's own wins. A partial level is
+// a lower bound. A last complete level supplies continuity at level-up.
+// No XP table or fixed price for a kill is needed.
+export function smallShare(db,level,now,reward) {
+  const pace=db?.levelPace, start=pace?.start;
+  if (!(level>0 && start?.level===level && start.at>=0 && start.at<=now && reward>0)) return false;
+  const slow=(ms,paid,xp)=>ms>=3600000 && paid>=64 && Number.isFinite(xp) && xp>=200*reward;
+  if (slow(now-start.at,db.paid-start.paid,db.xp-start.linkedXp)) return true;
+  const last=pace.recent?.at(-1);
+  return !!(last?.to===level && last.from===level-1 && slow(last.ms,last.paid,last.linkedXp));
+}
+
+// Keep above-average payments eligible even late in a long level.
+// Use the same comparison for a single opponent and a destination.
+export function modestPayment(m,now,reward) {
+  const db=m.encounters;
+  if (!(Number.isFinite(reward) && reward>0 && smallShare(db,m.level,now,reward))) return false;
+  const {start,recent}=db.levelPace;
+  const paid=db.paid-start.paid, xp=db.xp-start.linkedXp;
+  if (paid>=64 && xp>0) return reward*paid<=xp;
+  const last=recent?.at(-1);
+  return !!(last?.to===m.level && last.paid>=64 && reward*last.paid<=last.linkedXp);
+}
+
 // Online bivariate Welford. The estimate is the ratio of totals. The
 // variance of XP minus estimated XP/ms times elapsed includes covariance,
 // so a long productive trip is not treated as a huge per-hour outlier.

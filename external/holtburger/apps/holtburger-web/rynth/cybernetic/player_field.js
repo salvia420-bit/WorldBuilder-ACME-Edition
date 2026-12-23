@@ -4,7 +4,7 @@ import { openSea, crossesSea } from "../../app/terrain_water.js";
 import { distance, emptyTrail, outdoorTile, trailOverlap } from "./trail.js";
 import { roomToExplore } from "./player_encounters.js";
 import { neighbourhood } from "./player_strategy.js";
-import { REVIEW_MS, walkingCost } from "./player_economy.js";
+import { modestPayment, REVIEW_MS, smallShare, walkingCost } from "./player_economy.js";
 
 const unit=x=>Math.max(0,Math.min(1,x));
 const position=p=>worldXY(p.objCellId,p.x,p.y);
@@ -1447,30 +1447,11 @@ export function openHeading(map,pose,bearing,session,m) {
   return heading;
 }
 
-// Count only XP matched to the player's own wins. A partial level is
-// a lower bound. A last complete level supplies continuity at level-up.
-// No XP table or fixed price for a kill is needed.
-export function smallShare(db,level,now,reward) {
-  const pace=db?.levelPace, start=pace?.start;
-  if (!(level>0 && start?.level===level && start.at>=0 && start.at<=now && reward>0)) return false;
-  const slow=(ms,paid,xp)=>ms>=3600000 && paid>=64 && Number.isFinite(xp) && xp>=200*reward;
-  if (slow(now-start.at,db.paid-start.paid,db.xp-start.linkedXp)) return true;
-  const last=pace.recent?.at(-1);
-  return !!(last?.to===level && last.from===level-1 && slow(last.ms,last.paid,last.linkedXp));
-}
+export { smallShare };
 
-// A small share of a long level is a reason to explore, never an
-// absolute price. Protect above-average payments at any scale. A live
-// opportunity can also qualify on time even below this reference.
+// A live opportunity can still qualify on time even below this reference.
 export function weakReward(m,now,level,reward) {
-  const db=m.encounters;
-  if (m.vitae>=20 || !(level>0 && level<.7*m.level && Number.isFinite(reward) && reward>0) ||
-      !smallShare(db,m.level,now,reward)) return false;
-  const {start,recent}=db.levelPace;
-  const paid=db.paid-start.paid, xp=db.xp-start.linkedXp;
-  if (paid>=64 && xp>0) return reward*paid<=xp;
-  const last=recent?.at(-1);
-  return !!(last?.to===m.level && last.paid>=64 && reward*last.paid<=last.linkedXp);
+  return !(m.vitae>=20) && level>0 && level<.7*m.level && modestPayment(m,now,reward);
 }
 
 // A well-paid route is worth returning to. When a routine old site

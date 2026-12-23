@@ -31667,3 +31667,46 @@ test("switching live targets cannot hide a sudden group health loss or blame the
     c.detach();
   }
 });
+
+test("a long return to a short run of small wins must pay for the approach at every XP scale",()=>{
+  for (const scale of [1,13007]) for (const mode of ["far","early","mixed","unknown","above average","large share",
+      "recovery","unverified","close","covers walk","second","already here","retreat"]) {
+    const {m,db,state,pose,other,good,now,place}=decisionGround();
+    m.vitae=0;
+    m.lastXp*=scale;
+    m.economy.recent.reward*=scale;
+    m.encounters={levelPace:{start:{level:m.level,at:now-9000000,xp:m.lastXp-70000*scale,
+      paid:0,linkedXp:0}},xp:70000*scale,paid:140};
+    db.window.ms=db.window.newMs=600000;
+    db.lastPaid=now-1000;
+    const r=db.blocks[4006]={...good(),ms:75000,paid:8,low:8,xp:2800*scale};
+    let walk=550;
+    if (mode==="early") m.encounters.paid=63;
+    if (mode==="mixed") r.low--;
+    if (mode==="unknown") delete r.low;
+    if (mode==="above average") m.encounters.paid=350;
+    if (mode==="large share") Object.assign(m.encounters,{paid:100,xp:60000*scale});
+    if (mode==="recovery") m.vitae=state.vitae=2;
+    if (mode==="unverified") delete m.vitae;
+    if (mode==="close") walk=90;
+    if (mode==="covers walk") walk=180;
+    if (mode==="second") db.blocks[4007]={...r,p:place(4007),low:0,ms:89000,xp:2880*scale};
+    if (mode==="already here") {
+      delete db.blocks[4006];
+      db.blocks[4002]={...r,p:pose};
+    }
+    if (mode==="retreat") r.retreats++;
+    const before=JSON.stringify(m);
+    const p=opportunity(m,db,pose,walk,state,now);
+    assert.equal(JSON.stringify(m),before);
+    assert.equal(p.mode,mode==="far" || mode==="retreat" ? "explore" :
+      mode==="already here" ? "hunt" : "return",mode);
+    assert.equal(p.shortVisits,mode==="far" || mode==="second" ? 1 : undefined,mode);
+    if (p.mode==="return") assert.equal(p.block,mode==="second"?4007:4006,mode);
+    assert.ok(Math.abs(p.value-(p.estimate+p.bonus-p.risk))<=1,mode);
+    if (mode==="covers walk") {
+      assert.equal(p.value,Math.round(r.xp*3600000/(r.ms+768*walk)));
+      assert.equal(p.bonus,0);
+    }
+  }
+});
