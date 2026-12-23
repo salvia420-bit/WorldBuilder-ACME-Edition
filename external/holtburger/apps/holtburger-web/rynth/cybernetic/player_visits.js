@@ -193,8 +193,15 @@ export function portalVisits(c) {
       if (cells.size>=16) cells.delete(cells.keys().next().value);
       // The first payment after a check is evidence for a new visit.
       // Reaching the room, opening a container or seeing a spawn is not.
-      if (row.checked!=null && !row.paid && c.now>row.checked && c.now-row.checked<=90000)
-        trip.repaid=(trip.repaid || 0)+1;
+      if (!row.paid) {
+        row.first=c.now;
+        const check=row.checked;
+        if (check && !check.repaid && c.now>check.at && c.now-check.at<=90000) {
+          check.repaid=true;
+          trip.repaid=(trip.repaid || 0)+1;
+        }
+        delete row.checked;
+      }
       row.point={objCellId,x,y,z};
       row.paid++;
       row.xp+=e.gain;
@@ -255,6 +262,7 @@ export function portalVisits(c) {
     if (t.checks>0) {
       result.roomChecks=t.checks;
       result.roomsRepaid=t.repaid || 0;
+      if (t.pairs) result.pairedChecks=t.pairs;
     }
     const record=m.portals[t.key];
     if (record?.at===t.entered && record.cell===t.cell) {
@@ -979,23 +987,38 @@ export function portalVisits(c) {
       c.lastPenalty<=trip.penalty && m.vitae===c.lastPenalty && m.lossAt==null &&
       !m.recentDeaths?.some(t=>c.now-t<REVIEW_MS) && stocked());
   }
-  function paidRoom(pose,clear) {
+  function paidRoom(pose,clear,connected) {
     if (!betweenFights() || leave() || !trip.rooms || c.now-trip.last>=90000 ||
         trip.paid-(trip.checked || 0)<3 || !earning() || !roomReady()) return;
     let best, high=0;
+    const nearby=[];
     for (const [id,r] of trip.rooms) {
-      if (r.paid<3 || id===pose.objCellId || c.now-r.at<90000 ||
+      if (!r.paid || r.paid<3 && !connected || id===pose.objCellId || c.now-r.at<90000 ||
           c.now-r.at>600000 || !(m.visits[id]>=trip.entered && c.now-m.visits[id]>=90000) ||
           m.danger[id]>c.now || !clear(r.point)) continue;
       const d=distance(pose,r.point);
       if (!(d>5 && d<=60)) continue;
+      if (r.paid<3) {
+        if (r.first<=r.at && c.now-r.first<=600000) nearby.push(r);
+        continue;
+      }
       const score=r.xp/(30+d);
       if (score>high) {high=score;best=r.point;}
     }
+    if (best) return best;
+    // A single fight can spill through an opening. A pair is only a
+    // fallback. Both cells must pass every check in their own right.
+    for (const a of nearby) if (a.paid===2) for (const b of nearby) {
+      if (a===b || Math.max(a.at,b.at)-Math.min(a.first,b.first)>50000) continue;
+      const p=a.point,q=b.point;
+      if (Math.abs(p.z-q.z)>3 || !(distance(p,q)<=15) || !connected(p.objCellId,q.objCellId)) continue;
+      const score=(a.xp+b.xp)/(30+distance(pose,p)+distance(p,q));
+      if (score>high) {high=score;best={...p,pairedRoom:q.objCellId};}
+    }
     return best;
   }
-  // Spend only this room's receipts. A productive second room keeps
-  // its own claim, but another check always needs three new payments.
+  // A selected pair spends both sets of receipts and shares one
+  // repayment. Independent rooms retain their own claims.
   function checkedRoom(point) {
     if (!trip) return;
     trip.checked=trip.paid;
@@ -1005,8 +1028,19 @@ export function portalVisits(c) {
       trip.rooms?.clear();
       return;
     }
+    const partner=point.pairedRoom && trip.rooms.get(point.pairedRoom);
+    if (point.pairedRoom && (!partner || partner===room || room.paid!==2 ||
+        !(partner.paid>=1 && partner.paid<3))) {
+      trip.rooms.clear();
+      return;
+    }
     room.paid=room.xp=0;
-    room.checked=c.now;
+    room.checked={at:c.now};
+    if (partner) {
+      partner.paid=partner.xp=0;
+      partner.checked=room.checked;
+      trip.pairs=(trip.pairs || 0)+1;
+    }
     trip.checks=(trip.checks || 0)+1;
   }
   // A previous life may have seen both ends of a short round trip.

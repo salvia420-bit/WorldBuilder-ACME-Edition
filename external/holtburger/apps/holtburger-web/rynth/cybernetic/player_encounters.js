@@ -830,6 +830,31 @@ export function encounters(c,onAttack) {
     }
     return true;
   }
+  // The character can see several swings go wide without identifying
+  // which of several identical attackers swung. Use this only to hold
+  // a current lock briefly. No individual earns a hit, miss or reward.
+  function cleanDefence(actor,start,others,since) {
+    const f=fight, now=c.now;
+    if (lockCost(actor,start)!==0 || f.hit || f.v[index.stamina]>120 || hp!==max ||
+        !(now>=start && now-start<6000 && since<=start && now-since<12000) ||
+        lastDrop?.at>=since || impact>=since) return false;
+    let n=0,first,last;
+    for (const r of recent) {
+      if (r.at<since || now-r.at>5000) continue;
+      if (r.at>now || r.mode==="magic" || r.mode==="missile" ||
+          r.outcome!=="evade" && r.outcome!=="miss") return false;
+      first ??=r.at;last=r.at;n++;
+    }
+    if (n<3 || last-first<500 || now-last>1500) return false;
+    for (const p of [actor,...others]) {
+      const r=db.profiles[keyOf(p.wcid,f.mode)];
+      if (!r || now-r.at>=STALE) continue;
+      if (!valid(r,now,f.level,p.level ?? p.estimate) || !Array.isArray(r.v) ||
+          !(r.v[index.bouts]>0) || r.v[index.danger] || r.v[index.deaths] ||
+          r.v[index.retreats] || r.v[index.health]>100*r.v[index.bouts] || r.sources?.magic) return false;
+    }
+    return true;
+  }
   // Summarize only the interrupted exchange, before finish folds it into
   // the longer history. No labels, actor identifiers or extra event stream.
   function exchange(actor,timing=false) {
@@ -845,7 +870,8 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,lastExchange,levelChange,escaped,
-    checking,secondLook,exchangeStop,steadyDefence,onlyRetreats,retreatCost,lockCost,trialCost,finishReserve,inexpensiveDefence,cheapWins,repeatThreat,
+    checking,secondLook,exchangeStop,steadyDefence,cleanDefence,onlyRetreats,retreatCost,lockCost,trialCost,
+    finishReserve,inexpensiveDefence,cheapWins,repeatThreat,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

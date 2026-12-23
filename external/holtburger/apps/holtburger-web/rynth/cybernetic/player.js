@@ -14,7 +14,7 @@ import { nearTrigger, optionalWalk, roomCrossings, roomPath } from "./player_pat
 import { centre as roomCentre } from "./rooms.js";
 import { crossesWall, fieldRoutes } from "./terrain.js";
 import { entranceBend, streetPlan, streetRouter } from "./streets.js";
-import { doorWalls } from "./doors.js";
+import { doorCost, doorWalls } from "./doors.js";
 import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters } from "./player_encounters.js";
@@ -22,7 +22,7 @@ import { challengeRange, challengeFor, canAssess, recoveryChallenge, sameChallen
 import { closesOn, confirmHome, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, newHome, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, portalView, reportsContact } from "./player_portals.js";
-import { componentStudy, learned, lessonDrop, lessonFromPack, lessonInterest, lessonOffer, lessonRoom, spellbook } from "./player_book.js";
+import { componentStudy, delayLesson, learned, lessonDrop, lessonFromPack, lessonInterest, lessonOffer, lessonRoom, spellbook } from "./player_book.js";
 import { castingDrop, magicPractice } from "./player_magic.js";
 import { skillTraining } from "./player_training.js";
 import { inqSkillForSchool } from "../../scene3d/spell_range.js";
@@ -74,6 +74,12 @@ function reachableRooms(graph, start, exclude) {
     }
   }
   return rooms;
+}
+
+function nextRoomOpen(rooms,exclude,a,b) {
+  const x=rooms?.get(a),y=rooms?.get(b);
+  return x?.neighbors?.includes(b) && y?.neighbors?.includes(a) && !exclude?.has(edgeKey(a,b)) &&
+    !isDropEdge(x,y) && !isDropEdge(y,x) && doorCost(rooms,a,b)===0 && doorCost(rooms,b,a)===0;
 }
 
 export function drivePlayer(c) {
@@ -158,7 +164,7 @@ export function drivePlayer(c) {
   let checks=0, answers=0, alternatives=0, alternativeAnswers=0;
   let compared=0, usableFirst=0, rateFirst=0, revisedAnswers=0;
   let stackAfter=0, stock=supplyStock(), carriedHealth=false, carriedStamina=false;
-  let lootHold, stalledFoe, closestPortal, closestStone, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery;
+  let lootHold, stalledFoe, closestPortal, closestStone, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery, follower;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   const instrument=()=>items.find(i=>i.equipMask & (0x100000|0x400000|0x2000000));
   const earnings=c.investment=investment(c,()=>known.get(instrument()?.guid),healingSkill);
@@ -339,6 +345,7 @@ export function drivePlayer(c) {
     else if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
   }
   c.died=()=>{
+    closeGroup=undefined;
     releasedRecall=undefined;
     rates.died();
     fieldPlan.loss(true);
@@ -372,7 +379,7 @@ export function drivePlayer(c) {
       else spentReserve.death=c.now;
     }
     armor.interrupt();
-    c.goal=shop=escape=pinned=restPressure=safe=fight=careRetry=missedExit=recovery=undefined;
+    c.goal=shop=escape=pinned=restPressure=safe=fight=careRetry=missedExit=recovery=follower=undefined;
     refuges.clear();
     m.deathSite=coord(h.snap.pose);
     hopLanding=undefined;
@@ -415,6 +422,7 @@ export function drivePlayer(c) {
       if (!crossed) m.pending.interrupted=true;
     }
     practice.travel.arrived(crossed?c.goal.key:undefined);
+    closeGroup=undefined;
     study.reset();
     distant.clear();
     previousSurvey=strongSight=undefined;
@@ -433,7 +441,7 @@ export function drivePlayer(c) {
     } else c.finish("interrupted");
     model.reset();
     armor.interrupt();
-    shop=escape=pinned=restPressure=safe=fight=careRetry=missedExit=recovery=undefined;
+    shop=escape=pinned=restPressure=safe=fight=careRetry=missedExit=recovery=follower=undefined;
     refuges.clear();
     delete m.bearing;
     graph=undefined; geometryRetry=0; noRouteSince=undefined;
@@ -1349,6 +1357,39 @@ export function drivePlayer(c) {
       !isEnvCellId(row.objCellId) && row.distance<3 &&
       (pinned.followed ? c.now>=pinned.at+2000 && hp()>=.8 && stam()>=.45 : hp()>=.7 && stam()>=.3);
   }
+  // Two short free walks interrupted by the same close group are
+  // evidence that dropping the lock is not getting us clear. Keep
+  // only transient identities and never use this to select a target.
+  let closeGroup;
+  function interruptedScouts(locked) {
+    const now=c.now, g=c.goal, pose=h.snap.pose;
+    const contact=locked && locked.guid!==lastLock && locked.distance<5 &&
+      g?.kind==="scout" && plainWalk(g) && !g.retreat && !g.paidRoom && !g.guid &&
+      now>=g.start && now-g.start<=3000;
+    if (!closeGroup && !contact) return;
+    if (!combat.underAttack() || m.pending || escape || rest || shop || m.lossAt!=null ||
+        m.recoveringSince!=null || m.vitae!==0 || c.lastPenalty!==0 || hp()!==1 || stam()<.75 ||
+        !pose?.objCellId || pose.cellResolved===false || m.recentDeaths?.some(t=>now-t<600000))
+      return closeGroup=undefined;
+    const near=[];
+    for (const p of live) if (p.kind==="creature" && p.distance<18) {
+      if (near.length===5 || !p.guid || !p.wcid || p.at!==now || p.avoid || m.types[p.wcid]?.variable ||
+          !(p.distance<12 && levelOf(p)>0 && levelOf(p)<=m.level && Math.abs(p.z-pose.z)<3) ||
+          (isEnvCellId(pose.objCellId) || isEnvCellId(p.objCellId)) && p.objCellId!==pose.objCellId)
+        return closeGroup=undefined;
+      near.push(p);
+    }
+    if (near.length<3) return closeGroup=undefined;
+    const a=closeGroup;
+    if (a && (now<a.last || now-a.last>1500 || now-a.start>=12000 ||
+        near.length!==a.ids.size || near.some(p=>a.ids.get(p.guid)!==p.wcid))) closeGroup=undefined;
+    if (!closeGroup && contact)
+      closeGroup={start:now,n:0,ids:new Map(near.map(p=>[p.guid,p.wcid]))};
+    if (closeGroup) {
+      closeGroup.last=now;
+      if (contact) closeGroup.n++;
+    }
+  }
   function continueDefence(row,crowd) {
     if (crowd<=2 || crowd>5 || row.distance>=5 || !combat.underAttack() || escape || rest || m.pending ||
         hp()<.9 || stam()<.6 || m.lossAt!=null || combat.locked!==row.guid ||
@@ -1362,7 +1403,15 @@ export function drivePlayer(c) {
       if (p.guid!==row.guid) neighbours.push(p);
       if (neighbours.length>4) return false;
     }
-    return neighbours.length>=2 && study.steadyDefence(row,fight.start,neighbours);
+    if (neighbours.length<2) return false;
+    if (study.steadyDefence(row,fight.start,neighbours)) return true;
+    const a=closeGroup;
+    if (!a || a.last!==c.now || a.n<2 || a.ids.size!==neighbours.length+1 ||
+        a.ids.get(row.guid)!==row.wcid || neighbours.some(p=>a.ids.get(p.guid)!==p.wcid) ||
+        a.turn && (a.turn!==fight || c.now>=a.until) ||
+        !study.cleanDefence(row,fight.start,neighbours,a.start)) return false;
+    if (!a.turn) {a.turn=fight;a.until=c.now+3000;}
+    return true;
   }
   function allowed(row,checkRoutine=true) {
     if (binding() || practice.busy()) return false;
@@ -1405,7 +1454,8 @@ export function drivePlayer(c) {
       crowd,continuing});
     if (permit && continuing && !fight.focus) {
       fight.focus=true;
-      emit("defence-focus",{ms:c.now-fight.start,crowd});
+      emit("defence-focus",{ms:c.now-fight.start,crowd,
+        ...(closeGroup?.turn===fight && {interruptedScouts:closeGroup.n})});
     }
     return permit;
   }
@@ -1470,7 +1520,7 @@ export function drivePlayer(c) {
       if (reserveOnly && c.now>=expectedUntil && !social.lootTask()) {
         if (sample!==e || sample==null) {
           if (blocked("lessonSearch") || !book.entries.size || hp()<.95 || stam()<.7 ||
-              !model.nearbyFind(g) || !lessonRoom(h,items,known,c.pack().free)) {
+              !model.nearbyFind(g) || !lessonRoom(h,items,known,c.pack().free,blocked)) {
             if (!passed.has(e)) { passed.add(e); emit("search-reserve"); }
             return false;
           }
@@ -1670,7 +1720,7 @@ export function drivePlayer(c) {
     }
     if (p.kind==="study") {
       if (ok) book.refresh();
-      else if (!p.interrupted) m.cooldown[p.key]=c.now+1800000;
+      else delayLesson(m.cooldown,p,c.now);
     }
     practice.result(p,ok);
     training.result(p,ok);
@@ -2085,6 +2135,37 @@ export function drivePlayer(c) {
     }
     return false;
   }
+  // A successful sprint may leave one pursuer in reach while natural
+  // recovery stalls. Track one uninterrupted stop. A fresh health loss
+  // can restart ordinary flight without crediting a hit to any creature.
+  function failedRest(pose,continuous) {
+    const r=follower;
+    if (!r) return false;
+    const same=live.find(p=>p.guid===r.guid && p.wcid===r.wcid && nearbyFoe(p));
+    if (!rest || escape || !continuous || c.now<r.last || c.now-r.last>2000 ||
+        c.now-r.at>180000 || pose.cellResolved===false || !isOutdoorCell(pose.objCellId) ||
+        distance(pose,r)>6 || Math.abs(pose.z-r.z)>2 || !same ||
+        same.level!==r.level || live.some(p=>p!==same && nearbyFoe(p)) ||
+        c.stats.vitals[1].max!==r.max || !r.caught && c.now-r.at>10000) {
+      follower=undefined;
+      return false;
+    }
+    r.last=c.now;
+    if (same.distance<=10 && combat.underAttack() && combat.recentAttacker(h.TryGetObjectName(same.guid)))
+      r.caught=true;
+    if (!r.caught || same.distance>10 || !combat.underAttack() || combat.locked || m.pending ||
+        shop || !ready() || busyLoot() || practice.busy() || armor.busy() || router.state==="WALK") {
+      delete r.stop;
+      return false;
+    }
+    const here=r.stop;
+    if (!here || distance(pose,here)>1 || Math.abs(pose.z-here.z)>.5)
+      r.stop={...coord(pose),at:c.now,high:hp()};
+    else here.high=Math.max(here.high,hp());
+    return c.now-r.stop.at>=12000 && r.stop.high-hp()>=.15 && hp()>=.52 && hp()<.85 &&
+      stam()>=.55 && !c.goal && !h.GetBusyState() && !h.snap.castBusy &&
+      study.hitAfter(c.now-1500,1500) && grounded(pose);
+  }
   c.observe=({continuous=true,wall=Date.now()}={})=>{
     const pose=h.snap.pose;
     if (!hp()) return;
@@ -2167,6 +2248,7 @@ export function drivePlayer(c) {
       stock:stock.kitUses+(carriedHealth?1:0),newBlock:m.discovery.blocks?.count>before,
       threats:live.filter(p=>p.kind==="creature" && p.distance<48).length});
     surveyedAt=Date.now();
+    if (follower && m.pending) delete follower.stop;
     reconcile();
     if (c.exiting) return;
     training.observe(items);
@@ -2176,6 +2258,7 @@ export function drivePlayer(c) {
     if (preparing && (locked || combat.underAttack() || isEnvCellId(pose.objCellId) ||
         live.some(p=>p.kind==="creature" && p.distance<30))) endPreparation("interrupted");
     if (combat.kills>lastKills) {
+      closeGroup=undefined;
       lastKills=combat.kills;
       if (c.goal?.guid===combat.lastKillGuid) c.finish("success");
       fight=undefined;
@@ -2188,6 +2271,7 @@ export function drivePlayer(c) {
     // A confirmed kill above already ended the attempt successfully.
     if (fight?.challenge && c.goal?.challenge && c.goal.guid===fight.guid &&
         (locked?.guid!==fight.guid || locked.wcid!==fight.wcid)) c.finish("lost","challenge");
+    interruptedScouts(locked);
     if (locked && (locked.guid!==lastLock || fight && fight.wcid!==locked.wcid)) {
       fight={...locked,start:c.now,startHp:hp(),probe:!levelOf(locked)};
       if (canRepel(locked)) {
@@ -2247,12 +2331,13 @@ export function drivePlayer(c) {
     const unprotected=threat && !combat.locked && !m.pending && !shop && combat.underAttack() &&
       hp()<=.7 && !isEnvCellId(pose.objCellId) && depleted() && exposedWhileWeak(threat) &&
       study.hitAfter(c.now-3000);
-    if (!escape && !stand && (risk || exposedCare || crowdedCare || unprotected || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
+    const caught=failedRest(pose,continuous);
+    if (!escape && !stand && (risk || exposedCare || crowdedCare || unprotected || caught || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
         (threat && levelOf(threat)>1.2*m.level && !sameChallenge(fight,threat) &&
           threat.distance<6 && combat.underAttack()))) {
       const local=!!(fight && c.now-fight.start>35000 && hp()>=.9 && stam()>=.7 &&
         !isEnvCellId(pose.objCellId) && study.harmlessTimeout(locked));
-      warn(exposedCare || crowdedCare ? pose : fight || threat,local);
+      warn(exposedCare || crowdedCare || caught ? pose : fight || threat,local);
       recovery=undefined;
       const timeout=risk && !fight.challenge && !fight.probe && c.now-fight.start>35000 &&
         isEnvCellId(pose.objCellId) && !m.pending && stam()>=.7 &&
@@ -2281,7 +2366,8 @@ export function drivePlayer(c) {
       // Also protect a second stop after a large fresh hit erased
       // much of a treatment. Keep critical health free to seek care.
       escape.exposedStop=!!exposedCare && hp()>=.6 && pose.cellResolved!==false;
-      if ((depleted() || escape.exposedStop) && hp()<.8 && isOutdoorCell(pose.objCellId))
+      escape.recaught=caught;
+      if ((depleted() || escape.exposedStop || caught) && hp()<.8 && isOutdoorCell(pose.objCellId))
         escape.near=live.filter(p=>p.kind==="creature" && p.wcid &&
           (p.distance<=12 || p.guid===escape.foe)).slice(0,6).map(p=>[p.guid,p.wcid]);
       const exchange=locked && study.exchange(locked,!!fight?.finishStop);
@@ -2300,9 +2386,13 @@ export function drivePlayer(c) {
       fieldPlan.loss();
       const cause=failed?"challenge":risk ?
         (levelOf(locked)>Math.max(m.level+1,1.2*m.level)?"level":"exchange") :
-        exposedCare?"treatment":crowdedCare?"crowd":unprotected?"unprotected":
+        exposedCare?"treatment":crowdedCare?"crowd":unprotected?"unprotected":caught?"caught":
         hp()<.52?"health":stam()<.2?"stamina":"stronger attacker";
       const nearby=live.filter(nearbyFoe);
+      if (escape.run && nearby.length===1 && threat?.wcid && threat.guid===escape.foe &&
+          threat===nearby[0] && threat.level>0 && !m.types[threat.wcid]?.variable)
+        escape.single={guid:threat.guid,wcid:threat.wcid,level:threat.level};
+      follower=undefined;
       emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,cause,
         nearby:nearby.length,unknown:nearby.filter(p=>!levelOf(p)).length,
         higher:nearby.filter(p=>levelOf(p)>1.2*m.level).length,
@@ -2364,12 +2454,13 @@ export function drivePlayer(c) {
         escape.near.some(([id,type])=>p.guid===id && p.wcid===type));
     const separate=trailing && escape.moved && !escape.stalled && !attacked && !threat &&
       !combat.locked && !m.pending && hp()<.8 && stam()>=.55 &&
-      (depleted() || escape.exposedStop && hp()>=.6 && pose.cellResolved!==false) &&
+      (depleted() || (escape.exposedStop || escape.recaught) && hp()>=.6 && pose.cellResolved!==false) &&
       distance(escape.from,pose)>30;
     if (separate && !escape.extended && c.now<=escape.until) {
       escape.extended=true;
       escape.until+=12000;
-      emit("retreat-clearance",{hp:hp(),stamina:stam(),...(escape.exposedStop && {afterCare:true})});
+      emit("retreat-clearance",{hp:hp(),stamina:stam(),...(escape.exposedStop && {afterCare:true}),
+        ...(escape.recaught && {recaught:true})});
     }
     if (escape?.run) running(pose,continuous,health,attacked && pursued);
     const finished=escape?.finishWalk && (escape.finishWalk!==c.goal || router.state!=="WALK" ||
@@ -2419,6 +2510,10 @@ export function drivePlayer(c) {
       const pursuit=study.escaped(sheltered || !pursued && !attacked && !threat && !trailing && escape.moved ? true :
         blockedWalk || followed || attacked && pursued ? false : undefined);
       const summary=c.flightSummary();
+      if (escape.single && escape.run && !blockedWalk && !sheltered && escape.run.range>30 &&
+          !escape.recaught && live.some(p=>p.guid===escape.single.guid && p.wcid===escape.single.wcid &&
+            nearbyFoe(p) && p.distance<36))
+        follower={...coord(pose),...escape.single,at:c.now,last:c.now,max:escape.run.max};
       escape=undefined; rest=true;
       c.finish(blockedWalk?"blocked":"withdrawn");
       emit("retreat-end",{...summary,...(pursuit && {pursuit}),
@@ -2925,7 +3020,7 @@ export function drivePlayer(c) {
             !social.seeking() && !social.lootTask() && safeEnquiry(p) && balance(h,items,0)>0 &&
             (!blocked("marketMaterials") && materials.interested(c.now,items,c.pack()) ||
              !blocked("marketLesson") && lessonInterest(c.pack(),m.magic,c.now) &&
-             lessonRoom(h,items,known,c.pack().free)));
+             lessonRoom(h,items,known,c.pack().free,blocked)));
           if (resupply || !blocked("market") && (browse || p.distance<3)) {
             const qualityShop=resupply && m.vendors[key]?.offers?.length ?
               care.preference(m.vendors[key],r=>needSupply(stock,r),balance(h,items,0),depleted()):0;
@@ -2986,8 +3081,8 @@ export function drivePlayer(c) {
           !social.interested(committed) && (!c.lastPenalty || readPenalty()===c.lastPenalty) && m.lossAt==null &&
           hp()>=.95 && stam()>=(visits.rested() ? .7 : .8) && c.pack().kitUses>=6 && clearSpot(pose)) {
         const room=visits.paidRoom(pose,p=>(open || reachable).has(p.objCellId) && clearSpot(p) &&
-          !blocked("scout:"+tile(p)));
-        if (room) add({...point(room,"scout"),paidRoom:true},64);
+          !blocked("scout:"+tile(p)),(a,b)=>nextRoomOpen(rooms,exclude,a,b));
+        if (room) add({...point(room,"scout"),paidRoom:true,...(room.pairedRoom && {pairedRoom:room.pairedRoom})},64);
       }
       // A route from a previous life can predate a whole room of
       // freshly inspected alternatives. Keep that route in the list
@@ -3681,6 +3776,8 @@ export function drivePlayer(c) {
     if (g.gap) return c.finish("unsafe","unsupported floor");
     const scoutingRoom=g.kind==="scout" && isEnvCellId(g.objCellId);
     if (g.paidRoom && (visits.leave() || !visits.betweenFights() || !visits.roomReady() ||
+        g.pairedRoom && (m.danger[g.pairedRoom]>c.now || live.some(p=>p.objCellId===g.pairedRoom &&
+          (p.kind==="creature" || p.kind==="portal"))) ||
         c.lastPenalty && readPenalty()!==c.lastPenalty || !clearSpot(pose) || !clearSpot(g) ||
         combat.locked || combat.underAttack() || hp()<.9 || stam()<.7 ||
         router.state==="WALK" && !safeViewLeg(pose,router.route?.[router.leg]))) return c.finish("interrupted");
@@ -3852,6 +3949,8 @@ export function drivePlayer(c) {
       return issue({kind:g.kind,key:g.key,guid:g.guid,...(g.resupply && {resupply:true})},()=>h.UseObject(g.guid));
     }
     const doors=passage.observe(live);
+    if (g.pairedRoom && !nextRoomOpen(passage.view(graph,doors),crossingsSeen.excluded(),
+        g.objCellId,g.pairedRoom)) return c.finish("interrupted");
     if (passage.handle(graph,pose,doors,stop,issue)) return;
     if (router.state==="WALK") {
       let remaining=router.route.slice(router.leg);

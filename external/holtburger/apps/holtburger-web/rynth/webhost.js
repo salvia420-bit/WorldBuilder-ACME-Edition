@@ -651,6 +651,15 @@ export function observeLoginSkills(session) {
   return read;
 }
 
+// The transport can bind the ordinary spellbook's display to its own
+// connection. The player sees only component IDs for a known spell.
+// Do not expose the renderer on the handle or cache personalized cards.
+const spellDisplays = new WeakMap();
+export function bindSpellDisplay(session, render) {
+  if (session && typeof session === "object" && typeof render === "function" && !spellDisplays.has(session))
+    spellDisplays.set(session, render);
+}
+
 export class RynthWebHost {
   // The session's ObjectCreate handler already identifies visible portals.
   get autoIdentifiesPortals() { return true; }
@@ -712,6 +721,7 @@ export class RynthWebHost {
   attach(sessionHandle) {
     if (!sessionHandle) throw new Error("RynthWebHost.attach: sessionHandle required");
     if (this.s === sessionHandle) return this;
+    this._spellRecords?.clear();
     this.s = sessionHandle;
     const login = loginSkills.get(sessionHandle);
     loginSkills.delete(sessionHandle);
@@ -2113,6 +2123,29 @@ export class RynthWebHost {
   TryGetKnownSpells() {
     const v = this._live("GetKnownSpells");
     return v && typeof v.length === "number" ? Array.from(v) : [];
+  }
+  TryGetDisplayedSpellFormula(id, owned) {
+    const session = this.s, render = spellDisplays.get(session);
+    const valid = n => Number.isSafeInteger(n) && n > 0 && n <= 0xffffffff;
+    if (!render || !valid(id) || id > 0x7fffffff || !(owned instanceof Set) || !owned.size) return null;
+    try {
+      const me = this._live("GetPlayerId");
+      if (!valid(me) || me !== this.GetPlayerId()) return null;
+      const known = this.TryGetKnownSpells();
+      if (known.length > 4096 || !known.includes(id) || known.indexOf(id) !== known.lastIndexOf(id)) return null;
+      const spell = this.TryGetSpellRecord(id);
+      if (spell?.id !== id || ![1, 2, 3].includes(spell.formulaVersion) ||
+          !valid(spell.school) || !valid(spell.power) || spell.components.length < 5 ||
+          spell.components.length > 8 || !spell.components.every(valid)) return null;
+      const current = new Set(this.TryGetPlayerInventory().map(row => row.wcid));
+      if (current.size !== owned.size || [...current].some(x => !valid(x) || !owned.has(x))) return null;
+      const parts = render(spell, current);
+      if (this.s !== session || me !== this._live("GetPlayerId") || !Array.isArray(parts) ||
+          parts.length !== spell.components.length || ![...parts].every(valid)) return null;
+      return Object.freeze([...parts]);
+    } catch (_) {
+      return null;
+    }
   }
   // ACE can omit the initial table when a character has no contracts.
   // Preserve the distinction between an empty journal and a failed read.

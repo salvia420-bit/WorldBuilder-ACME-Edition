@@ -4,29 +4,50 @@ import { meets } from "./armor.js";
 import { inspectItem, supplyTarget } from "./player_policy.js";
 import { vendorPurchasePrice } from "../../plugins/commerce_logic.js";
 
-// One unfamiliar, appraised lesson at a time. The game can require an
-// item to be carried before its use check can succeed. An unopened
-// lesson still occupying a slot rules out further optional pickups.
-export function lessonRoom(h,items,known,free) {
+// A silent study timeout does not imply a permanent skill restriction.
+// Keep the item and the normal retry. Only this exact attempt can defer
+// a carried lesson while looking for one different lesson.
+const waitingKey=(i,id)=>"study-wait:"+i.guid+":"+i.wcid+":"+id;
+export function delayLesson(cooldown,p,now) {
+  if (p.interrupted) return;
+  const until=now+1800000;
+  cooldown[p.key]=until;
+  if (!p.refused && !p.errorCode && p.kind==="study" && p.key==="study:"+p.id &&
+      [p.id,p.guid,p.wcid].every(n=>Number.isSafeInteger(n) && n>0) &&
+      p.sent>=0 && now-p.sent>9000 && now-p.sent<=12000)
+    cooldown[waitingKey(p,p.id)]=until;
+}
+
+function lessonSpace(h,items,known,free,blocked) {
   if (!(free>=8) || !h.TryGetKnownSpells || h.has?.("GetKnownSpells")===false ||
       !h.CanUseObject || !h.UseObject) return false;
   const ids=h.TryGetKnownSpells();
   if (!Array.isArray(ids)) return false;
+  let waiting;
   for (const i of items) if (i.itemType===0x2000) {
     const a=known.get(i.guid);
-    if (!a || a.wcid!==i.wcid || a.lesson && !ids.includes(a.lesson)) return false;
+    if (!a || a.wcid!==i.wcid) return false;
+    if (!a.lesson || ids.includes(a.lesson)) continue;
+    if (waiting || !(free>12) || i.equipMask || i.attuned || i.bonded || i.stackSize>1 ||
+        a.flags==null || a.protectedItem && !a.studyOnly ||
+        !blocked?.("study:"+a.lesson) || !blocked(waitingKey(i,a.lesson))) return false;
+    waiting=a.lesson;
   }
-  return true;
+  return {waiting};
+}
+export function lessonRoom(h,items,known,free,blocked) {
+  return !!lessonSpace(h,items,known,free,blocked);
 }
 
 export function lessonDrop(h,guid,items,known,stats,free,blocked) {
-  if (!lessonRoom(h,items,known,free)) return "skip";
+  const space=lessonSpace(h,items,known,free,blocked);
+  if (!space) return "skip";
   const wcid=h.TryGetObjectWcid(guid);
   if (!wcid || h.TryGetObjectIntProperty(guid,1)!==0x2000 ||
       items.some(i=>i.wcid===wcid)) return "skip";
   const row=inspectItem(h,{guid,wcid,itemType:0x2000,equipMask:0});
   if (!row) return "pending";
-  if (!eligibleLesson(row,stats,blocked)) return "skip";
+  if (!eligibleLesson(row,stats,blocked) || row.lesson===space.waiting) return "skip";
   const ids=h.TryGetKnownSpells();
   return Array.isArray(ids) && !ids.includes(row.lesson) ? "pickup":"skip";
 }
@@ -55,10 +76,11 @@ export function lessonInterest(pack,db,now) {
 export function lessonOffer(h,v,items,known,stats,pack,money,shop,blocked,due,db,now) {
   if (v.alternateCurrencyWcid!==0 || !(v.sellMultiplier>0 && Number.isFinite(v.sellMultiplier)) ||
       !Number.isSafeInteger(money) || money<=0 || !h.BuyFromVendor ||
-      !(pack.kitUses>=12 && pack.main>=2 && pack.free>8) ||
-      !lessonRoom(h,items,known,pack.free)) return;
+      !(pack.kitUses>=12 && pack.main>=2 && pack.free>8)) return;
+  const space=lessonSpace(h,items,known,pack.free,blocked);
+  if (!space) return;
   const held=new Set(items.map(i=>i.wcid));
-  const {lessons:quotes,inspector}=shop, interested=lessonInterest(pack,db,now);
+  const {lessons:quotes,inspector}=shop, interested=!space.waiting && lessonInterest(pack,db,now);
   const budget=Math.min(money-shop.reserve,interested?money/2:money/20);
   let sample, best;
   for (const i of v.items) {
@@ -81,7 +103,7 @@ export function lessonOffer(h,v,items,known,stats,pack,money,shop,blocked,due,db
     // matching transition to a merged, limited-use single lesson there.
     // The delivered item must pass normal carried-object checks again.
     const row=inspector.read(i,now);
-    if (!eligibleLesson(row,stats,blocked,true) || row.role) continue;
+    if (!eligibleLesson(row,stats,blocked,true) || row.role || row.lesson===space.waiting) continue;
     const ids=h.TryGetKnownSpells();
     if (!Array.isArray(ids) || ids.includes(row.lesson) || best && best.cost<=cost) continue;
     shop.stats.lessonPrice=Math.min(shop.stats.lessonPrice || cost,cost);
@@ -182,19 +204,23 @@ const positiveId=n=>Number.isSafeInteger(n) && n>0 && n<=0xffffffff;
 const label=s=>typeof s==="string" && s.length<=96 && s.trim()===s &&
   !/[\x00-\x1f\x7f]/.test(s) && s.length>0;
 
-function visibleFormula(record,owned) {
+function visibleFormula(record,owned,h) {
   if (!record || !(record.school>0 && record.power>0) ||
       !Array.isArray(record.components) || record.components.length>8 ||
       !record.components.every(positiveId) || !isFormulaComplete(record.components)) return "formula";
   const version=record.formulaVersion;
   if (![1,2,3,4].includes(version)) return "version";
-  // Older personalized lists are ambiguous. Only use one if the
-  // character's equipment supplies the UI's alternative formula.
-  // No account, guessed ingredient or fallback list is consulted.
+  // An inventory substitution is unambiguous. Otherwise require the
+  // connected client's own display for a personalized spell.
   const spell=version===4?record:{...record,formulaVersion:0};
   const ids=getEffectiveSpellFormula({spell,inventoryWcids:owned});
   if (version!==4 && ids.length===spell.components.length &&
-      ids.every((x,i)=>x===spell.components[i])) return "personal";
+      ids.every((x,i)=>x===spell.components[i])) {
+    const card=h.TryGetDisplayedSpellFormula?.(record.id,owned);
+    if (!Array.isArray(card) || card.length!==record.components.length ||
+        !card.every(positiveId) || !isFormulaComplete(card)) return "personal";
+    return card;
+  }
   return ids.length && ids.length<=8 && ids.every(positiveId) ? ids : "formula";
 }
 
@@ -243,7 +269,7 @@ export function componentStudy(h,book,m,emit) {
       if (r?.id!==id || entry.id!==id || r.power!==entry.power || r.school!==entry.school) {
         diagnose?.(card,"record");continue;
       }
-      const formula=visibleFormula(r,owned);
+      const formula=visibleFormula(r,owned,h);
       if (!Array.isArray(formula)) {diagnose?.(card,formula);continue;}
       const parts=new Map();
       let complete=true;
