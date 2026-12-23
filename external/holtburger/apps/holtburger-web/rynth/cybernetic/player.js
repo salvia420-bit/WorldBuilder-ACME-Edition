@@ -128,7 +128,7 @@ export function drivePlayer(c) {
     return count;
   }
   const exposed=(from,to,threats)=>crossings(from,to,threats)>0;
-  let groups=[],hard=[],companyRisk=[],openings=[];
+  let groups=[],hard=[],companyRisk=[],openings=[],closingFoe;
   const outward=()=>m.discovery?.outing && !m.discovery.outing.back;
   const cutsGroup=(pose,p)=>crossings(pose,p,groups,outward()?24:14)>0;
   const plainWalk=g=>!g.refuge && !g.objective && !g.returnPortal && !g.contact && !g.interaction &&
@@ -158,6 +158,9 @@ export function drivePlayer(c) {
   }
   const seen = new Map(), requested = new Map(), known = new Map();
   let previousSurvey, strongSight;
+  // Snapshot only scalars on a normal tick. Construct the anonymous
+  // account of the last view on demand, before clearing this life.
+  let viewWall, viewHp, viewMax, viewStamina, viewCapacity, viewLock, viewPressed, viewLeaving;
   // At most one request per 600ms, forgotten after 15s or on travel.
   // The journal gets only interval counts, never the pending IDs.
   const distant=new Map();
@@ -165,7 +168,7 @@ export function drivePlayer(c) {
   let outerChecks=0, outerReadings=0, nextOuter=0;
   let compared=0, usableFirst=0, rateFirst=0, revisedAnswers=0;
   let stackAfter=0, stock=supplyStock(), carriedHealth=false, carriedStamina=false;
-  let lootHold, stalledFoe, closestPortal, closestStone, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery, follower;
+  let lootHold, stalledFoe, closestPortal, closestStone, closestShop, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery, follower;
   let live=[], returns=[], items=[], safe, fight, escape, graph, loading, shop, rest, next=0, assess=0, nextRaise=0;
   const instrument=()=>items.find(i=>i.equipMask & (0x100000|0x400000|0x2000000));
   const earnings=c.investment=investment(c,()=>known.get(instrument()?.guid),healingSkill);
@@ -369,7 +372,7 @@ export function drivePlayer(c) {
     study.finish("deaths");
     study.reset();
     distant.clear();
-    previousSurvey=strongSight=undefined;
+    previousSurvey=strongSight=closingFoe=undefined;
     endPreparation("death");
     model.reset();
     if (c.goal) model.outcome(c.goal,"death");
@@ -430,7 +433,7 @@ export function drivePlayer(c) {
     closeGroup=undefined;
     study.reset();
     distant.clear();
-    previousSurvey=strongSight=undefined;
+    previousSurvey=strongSight=closingFoe=undefined;
     endPreparation("arrival");
     streak=undefined;
     if (crossed) {
@@ -564,12 +567,17 @@ export function drivePlayer(c) {
     if (c.now<assess || c.exiting || !foes.length || m.pending || practice.busy() || armor.busy() ||
         busyLoot() || h.snap.castBusy || h.GetBusyState?.() || m.lossAt!=null || m.discovery.outing ||
         pose.cellResolved===false || c.goal && !fieldWalk(c.goal)) return;
+    let harder;
     for (const p of foes) {
       if (p.distance>80) break;
       if (p.distance<=24 || p.level || p.avoid || p.costly ||
           !study.secondLook(p,requested.get(idKey(p))) ||
-          p.estimate && (p.estimate>1.2*m.level || lowReturn(p,p.estimate)) ||
           throughGroup(p) || portalInLine(p)) continue;
+      if (p.estimate>1.2*m.level) {
+        if (p.distance<=60 && !harder && canAssess(range(),p.wcid,p.estimate)) harder=p;
+        continue;
+      }
+      if (p.estimate && lowReturn(p,p.estimate)) continue;
       if (p.estimate && model.beyondRecovery(p.estimate) &&
           !(freePull() && !rest && !preparing && !loading && !returns.length && !interested() &&
             !provision.seeking() && !social.seeking() && !social.lootTask() &&
@@ -577,6 +585,14 @@ export function drivePlayer(c) {
       if (request(p.guid,idKey(p),5000,true)) distant.delete(p.guid);
       return;
     }
+    // A limited reply to an otherwise eligible challenge can use the
+    // same spare second look. Ordinary inquiries have first claim.
+    // Neither the estimate nor this request authorizes an approach.
+    if (harder && freePull() && !rest && !preparing && !loading && !returns.length &&
+        !interested() && !provision.seeking() && !social.seeking() && !social.lootTask() &&
+        c.lastPenalty===0 && m.vitae===0 && hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6 &&
+        !m.types?.[harder.wcid]?.variable && clearTrial(harder) && readPenalty()===0 &&
+        request(harder.guid,idKey(harder),5000,true)) distant.delete(harder.guid);
   }
   let lastRange, checkedAt;
   // A gap between the levels we can test and the next ones we see
@@ -721,6 +737,7 @@ export function drivePlayer(c) {
     const nearby=h.NearbyGuids();
     const survey={visible:nearby.length,creatures:0,unknown:0,unsafe:0};
     const pressed=combat.underAttack();
+    viewPressed=!!pressed;
     for (const guid of nearby) {
       const flags=h.TryGetObjectDescFlags(guid);
       if (!guid || flags==null || flags&8 || h.ObjectIsPlayer(guid)) continue;
@@ -739,6 +756,8 @@ export function drivePlayer(c) {
       const row={...coord(p),kind,type,guid,wcid,flags,distance:distance(pose,p),at:c.now};
       if (kind==="attune" && wcid && !isEnvCellId(p.objCellId) && !isEnvCellId(pose.objCellId))
         closestStone=Math.min(closestStone ?? Infinity,row.distance);
+      if (kind==="shop" && wcid && isOutdoorCell(pose.objCellId) && isOutdoorCell(p.objCellId))
+        closestShop=Math.min(closestShop ?? Infinity,row.distance);
       if (kind==="portal") noticePortal(pose,row);
       if (kind==="creature") {
         row.targetHp=targetHp;
@@ -769,10 +788,11 @@ export function drivePlayer(c) {
         if (wcid && row.distance<=48 && isOutdoorCell(pose.objCellId) && isOutdoorCell(row.objCellId) &&
             pose.cellResolved!==false && p.cellResolved!==false) {
           const gap=c.now-previousSurvey;
+          row.resolvedNear=true;
           if (pressed) row.pressureAt=c.now;
-          else if (prior?.pressureAt!=null && prior.at===previousSurvey && prior.wcid===wcid &&
-              gap>0 && gap<=1500 && prior.pressureAt<=prior.at && c.now-prior.pressureAt<10000) {
-            row.pressureAt=prior.pressureAt;
+          else if (prior?.resolvedNear && prior.at===previousSurvey && prior.wcid===wcid && gap>0 && gap<=1500) {
+            if (prior.pressureAt!=null && prior.pressureAt<=prior.at && c.now-prior.pressureAt<10000)
+              row.pressureAt=prior.pressureAt;
             const gain=distance(pose,prior)-row.distance;
             if (gap>=200 && gain>=.5 && gain<=.02*gap && row.distance-4000*gain/gap<12)
               row.approaching=true;
@@ -913,9 +933,13 @@ export function drivePlayer(c) {
     // Neither price applies to an active lock or close defence.
     if (outdoorFoes.length && freePull() && !rest) {
       const vulnerable=needsSpace();
+      const journey=!vulnerable && m.vitae===0 && !m.pending && visits.searchKey() &&
+        (()=>hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6 &&
+          visits.inTransit(pose,track,model.eligibleOpening));
       for (const p of outdoorFoes) {
         if (p.avoid || p.guid===c.goal?.guid) continue;
-        const mode=training.costly(p) || study.retreatCost(p,vulnerable,REVIEW_MS);
+        const mode=training.costly(p) || study.retreatCost(p,vulnerable,REVIEW_MS,
+          p.distance>5 && p.distance<=72 && journey);
         if (mode && !social.seeking(p.wcid) && !social.wantsHunt(p.guid)) {
           p.costly=mode;
           seen.get(p.guid).costly=mode;
@@ -923,6 +947,11 @@ export function drivePlayer(c) {
       }
     }
     hard=live.filter(hazardous);
+    // A very close sighting can warrant turning away without any
+    // evidence of an attack. Never assign blame or change a fight.
+    const limit=trialCeiling(m.level);
+    closingFoe=freePull() && m.level>0 && hard.find(p=>p.resolvedNear &&
+      (p.distance<=12 || p.approaching && p.distance<=24) && beyondTrials(p,limit));
     if (freePull()) interruptedWalks.observe(c.now,pose,live,hard);
     else interruptedWalks.clear();
     book.scan(c.now,items,known);
@@ -1017,10 +1046,11 @@ export function drivePlayer(c) {
         ...(m.discovery.blocks && {landblocks:m.discovery.blocks.count}),
         ...(closestPortal!=null && {closestPortal:Math.ceil(closestPortal)}),
         ...(closestStone!=null && {closestStone:Math.ceil(closestStone)}),
+        ...(closestShop!=null && {closestShop:Math.ceil(closestShop)}),
         ...(compass.checks && {compass}),
         estimated:live.filter(p=>p.estimate).length,
         inBand:live.filter(p=>levelOf(p)>0 && levelOf(p)<=1.2*m.level && !p.avoid).length});
-      closestPortal=closestStone=undefined;
+      closestPortal=closestStone=closestShop=undefined;
       compass={checks:0,portals:0,stones:0};
       checks=answers=alternatives=alternativeAnswers=0;
       outerChecks=outerReadings=0;
@@ -1039,6 +1069,8 @@ export function drivePlayer(c) {
         (aboveEstimate==null || p.estimate<aboveEstimate)) aboveEstimate=p.estimate;
     return {creatures:threats.length,peers:threats.filter(p=>p.level>=m.level*.8 && p.level<=m.level*1.2).length,
       ...(aboveEstimate && {aboveEstimate}),
+      ...(closingFoe && {clearance:{metres:Math.ceil(closingFoe.distance),
+        approaching:!!closingFoe.approaching,estimated:!closingFoe.level}}),
       ...(unreadableNearDanger && {unreadableNearDanger}),
       ...(m.vitae>0 && {vitae:m.vitae}),
       ...(companyRisk.length && {peerGroup:companyRisk.length}),
@@ -1257,7 +1289,7 @@ export function drivePlayer(c) {
       if (landing && isOutdoorCell(pose.objCellId) && !c.goal?.returnPortal &&
           (portal || distance(pose,trip.from)<100) && !combat.locked && !escape && !rest &&
           !(m.danger[tile(pose)]>c.now) && c.pack().kitUses>=6 &&
-          visits.deferTransfer(trip.from,pose,track,model.eligibleOpening)) continue;
+          visits.deferTransfer(key,pose,track,model.eligibleOpening)) continue;
       if (landing && isEnvCellId(pose.objCellId) && (portal || distance(pose,trip.from)<100) &&
           !combat.locked && !escape && !rest && !live.some(p=>hazardous(p) && p.distance<36) &&
           visits.backtrack(pose,landing)) continue;
@@ -1986,6 +2018,14 @@ export function drivePlayer(c) {
   }
   const nearbyFoe=p=>p.kind==="creature" && p.distance<=48 && !isEnvCellId(p.objCellId);
   const outmatches=p=>nearbyFoe(p) && m.level>0 && p.level>Math.max(m.level+1,1.2*m.level);
+  // Only a direct level or a stable personal reading from the last
+  // day of play can establish this risk. It never qualifies a target.
+  function beyondTrials(p,limit) {
+    if (p.level) return p.level>limit;
+    const prior=p.wcid && m.types[p.wcid];
+    return p.estimate>limit && prior?.level===p.estimate && !prior.variable &&
+      prior.at<=c.now && c.now-prior.at<86400000;
+  }
   // Repeated attempts to move can fail while incidental XP keeps the
   // progress clock fresh. Measure the feet across independent walks.
   // Keep only the first failed destination and counters in this session.
@@ -2011,10 +2051,7 @@ export function drivePlayer(c) {
       if (p.distance<=12) near.add(p.guid);
       if (p.level>limit) measured.add(p.guid);
       if (walk && near.size && measured.size>=2) return "measured";
-      if (!pressed || !(levelOf(p)>limit)) continue;
-      const prior=m.types[p.wcid];
-      if (p.level || prior?.level===p.estimate && !prior.variable && prior.at<=c.now &&
-          c.now-prior.at<86400000) high.add(p.guid);
+      if (pressed && beyondTrials(p,limit)) high.add(p.guid);
     }
     if (near.size>=3 && high.size>=3) return "after win";
   }
@@ -2388,6 +2425,13 @@ export function drivePlayer(c) {
         distance(pose,pinned)>1.5 || !combat.underAttack())) pinned=undefined;
     const before=m.discovery.blocks?.count;
     survey(pose);
+    viewWall=wall;
+    viewHp=health;
+    viewMax=c.stats.vitals[1].max;
+    viewStamina=c.stats.vitals[3]?.current;
+    viewCapacity=c.stats.vitals[3]?.max;
+    viewLock=combat.locked;
+    viewLeaving=!!escape;
     reviewReserve(pose);
     if (c.now-sessionStart>=90000)
       rates.costs.inventory(items,known,packRoom()?.freeItemSlots,continuous);
@@ -2829,12 +2873,13 @@ export function drivePlayer(c) {
     if (c.now<until && v?.vendorGuid===guid && live.some(p=>p.guid===guid && p.kind==="shop" &&
         p.distance<5 && safeEnquiry(p))) {
       const offers=new Map();
-      let candidate, priority=0, awaitingKit=false, sample, singles=0,hints=0,written=0;
+      let candidate, priority=0, awaitingKit=false, sample, singles=0,hints=0,written=0,components=0;
       for (const item of v.items) {
         const id=item.itemGuid;
         if (!id || !item.wcid || item.stackSize!==1 || !(item.value>0)) continue;
         singles++;
         if (item.itemType===0x2000) written++;
+        if (item.itemType===0x1000 && !item.packSlot) components++;
         const flags=h.TryGetObjectDescFlags(id);
         const kit=flags&0x10000 || m.kitTypes.includes(item.wcid);
         const hinted=kit || flags&supplyFlags || item.itemType===32 || item.itemType===128;
@@ -2871,6 +2916,7 @@ export function drivePlayer(c) {
       } else m.vendors[key].offers ??= [];
       stats.stock=Math.max(stats.stock,v.items.length);
       stats.singles=Math.max(stats.singles,singles);
+      if (components) stats.components=Math.max(stats.components || 0,components);
       stats.hints=Math.max(stats.hints,hints);
       stats.appraised=Math.max(stats.appraised,offers.size);
       const matched=[...offers.values()].filter(i=>i.stockReply).length;
@@ -2973,6 +3019,23 @@ export function drivePlayer(c) {
   const availableShop=(p,key)=>!blocked(key) && !blocked("trade:"+p.guid) &&
     (!blocked("market") || otherShop?.until===m.cooldown.market && otherShop.key!==key &&
       !m.vendors[key] && !blocked("secondShop") && p.distance<30 && suppliesLow());
+  // A recent hunt can suppress optional browsing. A personally
+  // refused spell with ingredients still missing can justify checking
+  // one unfamiliar merchant on a clear walk. Stock remains unknown.
+  function ingredientStop(p,pose,walking=false) {
+    return p?.kind==="shop" && Number.isSafeInteger(p.wcid) && p.wcid>0 && p.distance<=60 &&
+      !blocked("market") && !blocked("trade:"+p.guid) && isOutdoorCell(pose.objCellId) &&
+      isOutdoorCell(p.objCellId) && pose.cellResolved!==false && hp()>=.95 && stam()>=.8 &&
+      m.vitae===c.lastPenalty && c.lastPenalty<=5 && readPenalty()===c.lastPenalty &&
+      !m.discovery.outing && !returns.length &&
+      m.lossAt==null && m.recoveringSince==null && !m.recentDeaths?.some(t=>c.now-t<120000) &&
+      !social.seeking() && !social.lootTask() &&
+      !blocked("marketMaterials") && !visits.searchKey() && !fieldPlan.direction(pose) &&
+      !provision.seeking() && !busyLoot() && !interested() && safeEnquiry(p) &&
+      !live.some(q=>q.kind==="creature" && q.distance<48) && !crossings(pose,p,live,48) &&
+      !crossesOpening(pose,p,openings) &&
+      (walking || balance(h,items,0)>0 && materials.interested(c.now,items,c.pack()));
+  }
   function safeShop(p) {
     if (p.kind!=="shop" || !safeEnquiry(p)) return false;
     const pose=h.snap.pose;
@@ -3040,7 +3103,7 @@ export function drivePlayer(c) {
         }
       }
       if (field && !g.returnPortal && !g.recheck && !g.untried && !g.repeatVisit && (!committed(g) ||
-          g.kind==="portal" || g.kind==="shop" && !g.resupply)) return;
+          g.kind==="portal" || g.kind==="shop" && !g.resupply && !g.ingredients)) return;
       if (blocked(g.key) || !Number.isFinite(d) || (!escape && m.danger[tile(g)]>c.now)) return;
       if (skirting && !g.returnPortal && !g.contact && !g.interaction &&
           ["scout","revisit"].includes(g.kind)) {
@@ -3179,10 +3242,13 @@ export function drivePlayer(c) {
             (!blocked("marketMaterials") && materials.interested(c.now,items,c.pack()) ||
              !blocked("marketLesson") && lessonInterest(c.pack(),m.magic,c.now) &&
              lessonRoom(h,items,known,c.pack().free,blocked)));
-          if (resupply || !blocked("market") && (browse || p.distance<3)) {
+          const ingredients=!resupply && !m.vendors[key] && (field || p.distance>=30) &&
+            !redirect && !returning && !blocked("materialWalk") &&
+            ingredientStop(p,pose);
+          if (resupply || !blocked("market") && (browse || ingredients || p.distance<3)) {
             const qualityShop=resupply && m.vendors[key]?.offers?.length ?
               care.preference(m.vendors[key],r=>needSupply(stock,r),balance(h,items,0),depleted()):0;
-            add({...p,key,...(resupply && {resupply:true}),...(qualityShop && {qualityShop})},
+            add({...p,key,...(ingredients && {ingredients:true}),...(resupply && {resupply:true}),...(qualityShop && {qualityShop})},
               resupply?priorities.peer+qualityShop:m.vendors[key]?20:priorities.newShop);
           }
         }
@@ -3596,6 +3662,12 @@ export function drivePlayer(c) {
           !crossings(pose,q,live.filter(p=>p.kind==="creature" && !levelOf(p)),24) &&
           !crossesOpening(pose,q,openings),refine) || g;
     }
+    if (closingFoe && closingFoe.at===c.now && freeChoice && !preparing && !interested() && !loading &&
+        g?.kind==="scout" && fieldWalk(g) && !g.relief && !g.frontier?.entrance &&
+        !g.frontier?.supplier && !g.frontier?.fieldReturn && !g.frontier?.continuing) {
+      const other=giveRoom(pose,g,ranked,closingFoe);
+      if (other) g=other;
+    }
     if (g?.detourHeading?.stalls && freeChoice && !c.goal && !preparing && !returning &&
         ready() && c.now-quietSince>=5000 && !study.hitAfter(c.now-15000,15000) &&
         h.GetCurrentCombatMode()===1 && !h.GetBusyState() && !h.snap.castBusy &&
@@ -3631,6 +3703,7 @@ export function drivePlayer(c) {
     if (g.frontier?.glance) m.cooldown.glance=c.now+60000;
     if (!escape) rates.selected(g,freeChoice);
     if (!escape && g.frontier?.fieldReturn) fieldPlan.selected(g);
+    if (g.ingredients) m.cooldown.materialWalk=c.now+REVIEW_MS;
     if (g.kind==="shop" && blocked("market")) {
       m.cooldown.secondShop=c.now+180000;
       otherShop=undefined;
@@ -3653,6 +3726,26 @@ export function drivePlayer(c) {
       ...(skipped.water && {waterCrossingsAvoided:skipped.water}),
       ...(g.frontier?.entrance && skipped.steep>0 && {slopesAvoided:skipped.steep}),
       ...(skipped.walls && {wallCrossingsAvoided:skipped.walls})});
+  }
+  // Compare the initial direction, not distance to a long endpoint.
+  // A side step can still leave a fast pursuer within striking range.
+  function giveRoom(pose,g,ranked,foe) {
+    const [x,y]=xy(pose),[u,v]=xy(foe),dx=x-u,dy=y-v,r=Math.hypot(dx,dy);
+    if (!(r>=.5)) return;
+    const away=q=>{
+      const [a,b]=xy(q),s=Math.hypot(a-x,b-y);
+      return s>0?((a-x)*dx+(b-y)*dy)/(s*r):0;
+    };
+    const before=away(g);
+    if (before>=.75) return;
+    // Keep the first eligible choice in the player's existing order.
+    const other=ranked.find(q=>q.kind==="scout" && q!==g && fieldWalk(q) && !q.relief &&
+      q.distance>=12 && q.distance<=54.01 && !q.hazard && !q.narrow && !q.crowded &&
+      !q.closeGroup && !q.avoid && !(m.danger[tile(q)]>c.now) &&
+      away(q)>=Math.max(.75,before+.2) && !crossings(pose,q,hard,48) &&
+      !crossings(pose,q,live,24) && !crossesOpening(pose,q,openings));
+    if (other) return {...other,clearanceTurn:{metres:Math.ceil(foe.distance),estimated:!foe.level,
+      approaching:!!foe.approaching,before:Math.round(before*100),after:Math.round(away(other)*100)}};
   }
   function expired(g,pose) {
     // The default deadline can expire mid-walk on a long indoor route.
@@ -3767,6 +3860,24 @@ export function drivePlayer(c) {
     escape.until+=ms;
     emit("retreat-progress",{ms,range:Math.round(range),low:r.low,health});
   }
+  c.lastSight=(wall=Date.now())=>{
+    const agoMs=wall-viewWall;
+    if (previousSurvey!==c.now || !(agoMs>=0 && agoMs<=1500 && viewHp>0)) return;
+    const nearest=[], counted=new Set();
+    let close=0;
+    for (const p of live) {
+      if (p.distance>48) break;
+      if (p.kind!=="creature" || p.at!==previousSurvey || counted.has(p.guid)) continue;
+      counted.add(p.guid);
+      if (p.distance<=12) close++;
+      if (nearest.length===3) continue;
+      nearest.push({metres:Math.ceil(p.distance),...(p.level ? {level:p.level} :
+        p.estimate ? {estimate:p.estimate} : {}),...(p.guid===viewLock && {locked:true}),
+        ...(p.approaching && {approaching:true})});
+    }
+    return {agoMs,hp:viewHp,maxHp:viewMax,stamina:viewStamina,maxStamina:viewCapacity,
+      locked:!!viewLock,underAttack:viewPressed,retreating:viewLeaving,nearby:counted.size,close,nearest};
+  };
   c.flightSummary=()=>{
     const r=escape?.run, seen=escape?.launches;
     const started=seen && launchCount(h.s)-seen.before;
@@ -4070,6 +4181,9 @@ export function drivePlayer(c) {
         return issue({kind:g.kind,key:g.key,guid:g.guid,wcid:g.wcid,stone:coord(q)},()=>h.UseObject(g.guid));
       }
     }
+    if (g.ingredients && !g.issued && (target?.wcid!==g.wcid || objectKey(target)!==g.key ||
+        distance(target,g)>=2 || !ingredientStop(target,pose,target.distance>2.3)))
+      return c.finish("interrupted","ingredients");
     if (g.resupply && !safeShop(target)) return c.finish("unsafe","supplies");
     if (g.challenge && (g.challenge.recovery ? !retesting(target) :
         !sameChallenge(g,target) || !clearTrial(target) || !peerReady(g.challenge,target) ||
@@ -4370,11 +4484,15 @@ export function drivePlayer(c) {
   function practiceSafe(rested=true) {
     return hp()>=.95 && stam()>=(rested ? .75 : .55) && quietForItems(30);
   }
-  // Delay a voluntary stop only. Restoration, care, training and
-  // emergency travel retain their original checks.
+  // Check voluntary study again before each gear change or cast.
+  // A much stronger creature can enter view before ever attacking.
   function quietLesson(rested=true) {
-    return practiceSafe(rested) && !live.some(p=>p.kind==="creature" && p.pressureAt!=null &&
-      (p.approaching || levelOf(p)>Math.max(m.level+1,1.2*m.level)));
+    if (!practiceSafe(rested)) return false;
+    const pose=h.snap.pose, outside=m.level>0 && pose?.cellResolved!==false && isOutdoorCell(pose?.objCellId);
+    const limit=trialCeiling(m.level);
+    return !live.some(p=>p.kind==="creature" &&
+      (p.pressureAt!=null && (p.approaching || levelOf(p)>Math.max(m.level+1,1.2*m.level)) ||
+       outside && p.at===c.now && p.resolvedNear && beyondTrials(p,limit)));
   }
   function safeToReplenish() {
     const g=c.goal;
@@ -4442,7 +4560,10 @@ export function drivePlayer(c) {
     if (h.GetBusyState() || h.snap.castBusy) return;
     if (trap?.stops>=2 && !combat.locked && live.some(p=>p.kind==="creature" && canRepel(p))) return;
     const mode=h.GetCurrentCombatMode();
-    if (practice.busy()) return practice.step(items,known,m.practice.boost?safeToReplenish():practiceSafe());
+    if (practice.busy()) {
+      const safe=m.practice.boost?safeToReplenish():m.practice.travel==="recall"?practiceSafe():quietLesson();
+      return practice.step(items,known,safe);
+    }
     if (requestPeace(mode)) return;
     // The host can confirm the change earlier. Keep the quiet period
     // for a delayed update and always respect its live busy flag.

@@ -917,20 +917,41 @@ export function portalVisits(c) {
   function inTransit(pose,track,eligible) {
     return currentBearing(pose,track,eligible)?.d>48;
   }
+  function advancingReturn(rec) {
+    return lead.repeat && !lead.transfer && !lead.fieldSurvey && rec?.visit?.paid>0 &&
+      lead.cell===rec.cell && lead.visit===rec.visit.at && lead.walkMs>=12000 &&
+      lead.best<lead.initial-18;
+  }
   // Several entrances can share the same tile. A previous crossing
   // between two outdoor places need not take over at the very end of
   // a different search. This cannot select or renew the search.
-  function deferTransfer(from,pose,track,eligible) {
+  function deferTransfer(key,pose,track,eligible) {
+    const trip=m.portals[key],from=trip?.from;
     if (!lead || staleLead() || !outdoors(from) ||
         !surveyReady(lead.key) || m.cooldown.portal>c.now ||
         m.cooldown.untriedPortal>c.now && !(c.goal?.untried || c.goal?.repeatVisit)) return false;
     const p=portalView(m.portals[lead.key]?.from || m.discovery.openings?.[lead.key]);
-    if (!p || !(distance(p,from)<=48)) return false;
+    if (!p) return false;
+    const separation=distance(p,from);
+    // A past death alone gives an outdoor hop no evidence of yield.
+    // Away from the destination, defer only an unproved hop and only
+    // while a paid return is still advancing on its own merits.
+    const sample=lead.reading, rec=m.portals[lead.key];
+    const walking=lead.paid>0 && advancingReturn(rec) && !lead.checks && !trip.visit && !trip.paid &&
+      !trip.xp && !m.transfers?.[key] && !m.expeditions?.[key] && !rec?.visit?.risk &&
+      c.lastPenalty===0 && m.vitae===0 && !m.pending && !c.goal?.returnPortal &&
+      sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 &&
+      c.now-lead.at<=70000 && pose.cellResolved!==false;
+    if (!(separation<=48 || walking && Number.isFinite(separation))) return false;
     const r=bearing(lead.key,pose,track,eligible);
-    if (!r || r.d>144 || r.repeat!==lead.repeat) return false;
+    if (!r || r.repeat!==lead.repeat) return false;
+    const passing=separation>48 || r.d>144;
+    if (passing && !(walking && r.value>0 && !r.transfer && r.d<=lead.best+72 &&
+        r.d<lead.initial-18)) return false;
     if (!lead.deferred) {
       lead.deferred=true;
-      c.emit("transfer-deferred",{range:Math.round(r.d),separation:Math.round(distance(p,from)),repeat:r.repeat});
+      c.emit("transfer-deferred",{range:Math.round(r.d),separation:Math.round(separation),repeat:r.repeat,
+        ...(passing && {passing:true,paid:lead.paid,value:r.value})});
     }
     return true;
   }
@@ -948,6 +969,31 @@ export function portalVisits(c) {
     return returning && lead.turnPenalty>0 && c.lastPenalty===lead.turnPenalty &&
       m.vitae===lead.turnPenalty && sample.hp>=.98 && m.recoveringSince==null &&
       c.pack?.().kitUses>=12 && c.clearForReturnTurn?.();
+  }
+  // The same long walk can offer several different things to inspect.
+  // Count only independent, already eligible sightings near a point
+  // where we actually stood. The hint distinguishes options, never
+  // confirms a destination. Keep the full price of the last 60 metres.
+  function commonWalk(options,best,score) {
+    if (!(options?.length>=3 && best.d>144) || best.repeat || best.similar || best.allowance || best.inspect) return;
+    let picked;
+    for (const {r,p,a,rank} of options) {
+      const types=new Set([a.wcid]), hints=new Set([a.advertised]);
+      for (const other of options) {
+        const b=other.a;
+        if (types.has(b.wcid) || hints.has(b.advertised) ||
+            !(distance(p,other.p)<=48 && distance(p.foot,other.p)<=60)) continue;
+        types.add(b.wcid);
+        hints.add(b.advertised);
+      }
+      if (types.size<3) continue;
+      const saved=(r.d-60)*.25*(1-1/types.size);
+      if (rank+saved>score) {
+        score=rank+saved;
+        picked={r,choices:types.size,sharedMetres:Math.round(saved)};
+      }
+    }
+    if (picked && picked.r!==best) return picked;
   }
   // A remembered appraisal supplies a bearing, never a portal action.
   // Reacquire the actual object under a fresh appraisal to attempt use.
@@ -1018,9 +1064,7 @@ export function portalVisits(c) {
       // Include an already productive return, with the same trip and
       // receipt, only after real progress. A transfer cannot qualify.
       const rec=m.portals[lead.key];
-      const returning=lead.repeat && !lead.transfer && !lead.fieldSurvey && rec?.visit?.paid>0 &&
-        lead.cell===rec.cell && lead.visit===rec.visit.at && lead.walkMs>=12000 &&
-        lead.best<lead.initial-18 && r.d<lead.initial-18;
+      const returning=advancingReturn(rec) && r.d<lead.initial-18;
       const since=Math.max(lead.at,lead.interrupted ?? lead.at);
       if ((r.retraceSince!=null || returning) && !lead.sidestepped && !lead.checks &&
           lead.closest>144 && r.d<=lead.best+72 && c.now-since>=12000 &&
@@ -1042,7 +1086,7 @@ export function portalVisits(c) {
       return r;
     }
     let best,score=-Infinity,prior,priorScore=-Infinity,msPerMetre,delays;
-    let active,activeScore=-Infinity;
+    let active,activeScore=-Infinity,options;
     const dry=c.now-db.blocks.last>=180000 || c.now-m.metrics.lastXpMs>=120000;
     const slow=!dry && !(m.cooldown.examineArea>c.now) && slowProgress();
     for (const key of new Set([...Object.keys(m.portals),...Object.keys(db.openings || {})])) {
@@ -1082,8 +1126,15 @@ export function portalVisits(c) {
       const p=db.openings?.[key];
       if (!r.repeat && !r.allowance && !r.inspect && p && p.inactiveAt==null &&
           Number.isSafeInteger(p.at) && p.at>=0 && p.at<=c.now && c.now-p.at<86400000 &&
-          (isEnvCellId(p.objCellId)?p.roomSeen:p.triggerAt)===p.at && rank>activeScore) {
-        active=r;activeScore=rank;
+          (isEnvCellId(p.objCellId)?p.roomSeen:p.triggerAt)===p.at) {
+        if (rank>activeScore) {active=r;activeScore=rank;}
+        const a=m.portalFacts[key], f=p.foot;
+        if (!r.similar && r.d>144 && outdoors(p) && outdoors(f) && f.cellResolved!==false &&
+            Number.isSafeInteger(f.at) && f.at>=0 && f.at<=c.now && c.now-f.at<86400000 &&
+            Math.abs(f.z-p.z)<=6 && distance(f,p)<=60 && !(m.danger[tile(f)]>c.now) &&
+            Number.isSafeInteger(a.advertised) && a.advertised>0 && Number.isSafeInteger(a.flags) &&
+            a.flags>=0 && a.flags<=0xffffffff && !a.requiresQuest && !a.quest)
+          (options ??= []).push({r,p,a,rank});
       }
       // A priced return or current appraisal always wins over an
       // older observation, regardless of how close that observation is.
@@ -1100,6 +1151,8 @@ export function portalVisits(c) {
       c.now-off<86400000 && p.triggerAt==null && p.roomSeen==null &&
       active.d<=2*best.d && activeScore>=2*score);
     if (avoidedInactive) best=active;
+    const shared=!avoidedInactive && commonWalk(options,best,score);
+    if (shared) best=shared.r;
     const budget=best.allowance || Math.min(REVIEW_MS,Math.max(600000,Math.ceil(1.3*(best.walk || 0))));
     const rec=m.portals[best.key];
     lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,closest:best.d,at:c.now,budget,
@@ -1133,7 +1186,8 @@ export function portalVisits(c) {
     }
     if (distant) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,
-      ...(avoidedInactive ? {avoidedInactive:true} : !best.inspect && prior!==best.key && {avoidedDelay:true}),
+      ...(shared ? {choices:shared.choices,sharedMetres:shared.sharedMetres} :
+        avoidedInactive ? {avoidedInactive:true} : !best.inspect && prior!==best.key && {avoidedDelay:true}),
       ...(best.similar && {similar:best.similar}),
       ...(best.searchMs && {searchMs:best.searchMs,searchCredit:best.searchCredit}),
       ...(c.lastPenalty>5 && {residual:c.lastPenalty}),

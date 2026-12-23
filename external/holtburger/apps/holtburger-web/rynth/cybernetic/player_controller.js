@@ -192,11 +192,18 @@ export function installController(bot, options) {
   const recordSheet=sheetObserver(h,emit);
   const pay=awards(e=>{emit("combat-yield",e); c.award(e);});
   let reliable=false, beforeHold;
+  const lastContact=at=>{
+    const sight=c.lastSight(at);
+    return {...c.encounters.lastExchange(),...(sight && {sight})};
+  };
   const suspend=reason=>{
     // A zero-health sheet or loss of the pose can precede the death
     // notice by a tick. Keep only an anonymous summary for that gap.
     if (reason!=="vitals" && reason!=="player") beforeHold=undefined;
-    else if (!hold) beforeHold={at:Date.now(),summary:c.encounters.lastExchange()};
+    else if (!hold) {
+      const at=Date.now();
+      beforeHold={at,summary:lastContact(at)};
+    }
     last=null; hold=reason; pay(0,0,null,0,true); c.encounters.reset();
   };
   h.onEvent(e=>{
@@ -217,9 +224,13 @@ export function installController(bot, options) {
     if (!c.suspended) c.encounters.event(e);
     if (personalDeath) {
       m.metrics.deaths++; m.lossAt=m.elapsed;
-      const gap=beforeHold && Date.now()-beforeHold.at;
+      const at=Date.now(),gap=beforeHold && at-beforeHold.at;
       const exchange=beforeHold && gap>=0 && gap<=1500 ?
-        {...beforeHold.summary,holdMs:gap} : c.encounters.lastExchange();
+        {...beforeHold.summary,holdMs:gap} : hold?c.encounters.lastExchange():lastContact(at);
+      if (exchange.sight && gap>0) {
+        exchange.sight.agoMs+=gap;
+        if (exchange.sight.agoMs>1500) delete exchange.sight;
+      }
       emit("death",{pose:h.snap?.pose,goal:c.goal?.key,...exchange,...c.flightSummary()});
       c.died(); suspend("death");
     }

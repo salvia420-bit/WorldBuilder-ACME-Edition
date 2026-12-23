@@ -53,6 +53,41 @@ export function supportsReturn(s,level) {
 
 export function portalAppraisals(c) {
   const h=c.bot.host, m=c.memory;
+  // When one crowded landblock would erase the only local sighting
+  // of another type, keep the personal close approach. The grouping
+  // key is only for replacement, never for access or destination facts.
+  function spareRoom(rows,order,oldest,fresh) {
+    const old=rows[oldest];
+    if (rows!==m.discovery?.openings || isEnvCellId(old.objCellId) ||
+        old.triggerAt!==old.at || !fresh(old.foot?.at) || !old.foot.objCellId ||
+        isEnvCellId(old.foot.objCellId) || old.foot.cellResolved===false || !(distance(old.foot,old)<=60)) return;
+    function group(key,p) {
+      const a=m.portalFacts?.[key];
+      if (!Number.isSafeInteger(a?.wcid) || a.wcid<=0 || !Number.isSafeInteger(a.advertised) || a.advertised<=0 ||
+          !Number.isSafeInteger(a.flags) || a.flags<0 || a.flags>0xffffffff ||
+          a.min || a.max || a.use || p.min || p.max || a.quest || a.requiresQuest ||
+          p.inactiveAt!=null || p.delay || p.checked!=null || !fresh(a.at) || !fresh(p.at) ||
+          !portalView(p) || key!=="portal:"+a.wcid+":"+tile(p) || m.portals?.[key] ||
+          m.places?.[key]?.failures || !allows(key)) return;
+      return [p.objCellId>>>16,a.wcid,a.advertised,a.flags].join("/");
+    }
+    const first=group(oldest,old);
+    if (!first) return;
+    const rooms=new Map();
+    let largest;
+    for (const key of order) {
+      if (key===oldest) continue;
+      const p=rows[key], tag=group(key,p);
+      if (!tag) continue;
+      if (tag===first) return;
+      if (!isEnvCellId(p.objCellId) || p.roomSeen!==p.at) continue;
+      if (!rooms.has(tag)) rooms.set(tag,{n:0,key});
+      const r=rooms.get(tag);
+      if (p.at<rows[r.key].at) r.key=key;
+      if (++r.n>=3 && (!largest || r.n>largest.n)) largest=r;
+    }
+    return largest?.key;
+  }
   // A busy room can evict the evidence for a previous hunt or the
   // entrance and exits of another interchange. Reserve space only
   // during eviction. No timestamp, access decision or route changes.
@@ -117,7 +152,8 @@ export function portalAppraisals(c) {
     const eligible=keys.filter(k=>k!==added && !(keep.has(k) && fresh(rows[k].at)));
     const order=eligible.length>=count ? eligible : keys.filter(k=>k!==added && (size<2 || k!==held));
     if (count===1) {
-      delete rows[order.reduce((a,b)=>rows[a].at<=rows[b].at?a:b)];
+      const oldest=order.reduce((a,b)=>rows[a].at<=rows[b].at?a:b);
+      delete rows[spareRoom(rows,order,oldest,fresh) ?? oldest];
       return;
     }
     order.sort((a,b)=>rows[a].at-rows[b].at);

@@ -76,7 +76,7 @@ const rowPairs=[[index.xp,index.paid],[index.paidMs,index.paid],
   [index.health,index.bouts],[index.stamina,index.bouts],[index.mana,index.bouts],
   [index.damage,index.landed],[index.taken,index.received],[index.pressure,index.pressureN]];
 const keyOf=(wcid,mode)=>wcid+"/"+mode;
-const valid=(row,now,level,opponent)=>row && now>=row.at && now-row.at<STALE &&
+const valid=(row,now,level,opponent,age=STALE)=>row && now>=row.at && now-row.at<age &&
   Math.abs(level-row.level)<=Math.max(1,row.level*.2) &&
   (!opponent || !row.enemy || opponent===row.enemy);
 export {valid as currentEncounter};
@@ -784,10 +784,10 @@ export function encounters(c,onAttack) {
       r.health<=100*r.paid && r.effectiveContact>=.7 && b.paid>=4 && b.xp>0 && b.ms>0 && r.ms>0 &&
       r.xp/r.paid>=b.xp/b.paid && r.xp/r.ms>=b.xp/b.ms;
   }
-  function withdrawals(actor,interrupted=false) {
+  function withdrawals(actor,interrupted=false,age=STALE) {
     const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
     const row=levelEncounter(db.profiles[keyOf(actor.wcid,mode)],c.stats?.level);
-    if (mode && valid(row,c.now,c.stats?.level,actor.level ?? actor.estimate) &&
+    if (mode && valid(row,c.now,c.stats?.level,actor.level ?? actor.estimate,age) &&
         row.level===c.stats.level && row.v[index.retreats]>0 &&
         row.v[index.retreats]+(interrupted?row.v[index.lost]:0)===row.v[index.bouts] &&
         !row.v[index.wins] && !row.v[index.deaths] && !row.v[index.paid]) return row;
@@ -801,12 +801,13 @@ export function encounters(c,onAttack) {
   // Rank comparisons reset as equipment and effects change. The time
   // needed to recover from several failed fights is still a cost when
   // the character is depleted. Use only hits matched during the lock.
-  function retreatCost(actor,depleted,horizon) {
+  function retreatCost(actor,depleted,horizon,travelling) {
     const level=actor.level ?? actor.estimate, known=m.types?.[actor.wcid];
     if (!(level>0) || known?.level!==level || known.variable) return;
-    const row=withdrawals(actor,true), pool=c.stats?.vitals?.[1]?.max;
+    const age=travelling?6*STALE:STALE;
+    const row=withdrawals(actor,true,age), pool=c.stats?.vitals?.[1]?.max;
     if (!row || row.v[index.retreats]<2 || !(pool>0)) return;
-    const uninterrupted=depleted && !row.v[index.lost];
+    const uninterrupted=depleted && !row.v[index.lost] && fresh(row,c.now);
     for (const kind in row.sources) {
       const [hits,evades,resists,misses,damage]=row.sources[kind];
       if (!(hits>=3 && damage>=.15*pool*hits && damage*16>=pool*(hits+evades+resists+misses))) continue;
@@ -820,7 +821,14 @@ export function encounters(c,onAttack) {
       // the warning from the hit, never from a sighting or broken lock.
       const repeated=row.v[index.retreats]>=4 && hits>=6 && 2*damage>=3*pool;
       const limit=repeated ? Math.min(STALE,2*horizon) : horizon;
-      if (row.enemy===level && damage>=pool && at>=0 && at<=row.at && c.now-at<limit) return kind;
+      if (!(row.enemy===level && damage>=pool && at>=0 && at<=row.at)) continue;
+      if (c.now-at<limit) return kind;
+      // Give up a detour only with strong evidence on both sides.
+      // Lost locks supply no outcomes. Check the current travel bid
+      // last, and never return the old profile to ordinary scoring.
+      if (travelling && repeated && c.now-at<age &&
+          posterior(0,row.v[index.retreats])?.upper<.25 &&
+          posterior(hits,hits+evades+resists+misses)?.lower>.5 && travelling()) return kind;
     }
   }
   // Only compare already eligible, same-level alternatives close in the

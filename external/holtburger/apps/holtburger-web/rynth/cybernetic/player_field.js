@@ -481,7 +481,8 @@ export function interruptedApproaches() {
     if (!guide) route=undefined;
     if (!guide && !heading && (blocked.length<2 || !circling)) return;
     let best,score=-Infinity,aim,back,preference=-Infinity;
-    let repeating=false, extra=false, short=false;
+    const following=guide && route.at>route.start && now-route.at<=9000;
+    let repeating=false, extra=false, short=false, laneOnly=false;
     const starts=circling && now>=retry && now-since>=180000 && stalls.length ? [] : undefined;
     function consider(target,q,a,b,d,overlap,prior) {
       const gain=Math.hypot(target.x-x,target.y-y)-Math.hypot(target.x-a,target.y-b);
@@ -494,7 +495,14 @@ export function interruptedApproaches() {
       // step is clear. Only spend another search on a measured loop
       // without a good full step or a way back along the earlier walk.
       if (!refine || !circling || blocked.length<4 || now<nextTurn || back ||
-          best && !repeating || !Number.isFinite(first.bearing)) return;
+          !Number.isFinite(first.bearing)) return;
+      // A full step sideways can be clear when the next long step on
+      // the way out is not. Try a shorter continuation after measured
+      // progress. Leave that clear step intact if the test fails.
+      if (best && !repeating) {
+        if (!following || !knownBlock(map,landblockOf(best.objCellId))) return;
+        laneOnly=true;
+      }
       extra=true;
       yield* shortSteps(now,pose,first,refine);
     }
@@ -519,7 +527,11 @@ export function interruptedApproaches() {
       const follow=heading ? (dx*heading.dx+dy*heading.dy)*44 : 0;
       const prior=Math.max(-12,Math.min(12,(q.score || 0)*.25))-Math.min(120,repeat*75);
       const value=(novel?150:0)+follow-2*overlap+prior;
-      if (extra && repeat>=.5) continue;
+      if (extra && (repeat>=.5 || d>24.01)) continue;
+      if (extra && following && !novel) {
+        consider(guide,q,a,b,d,overlap,prior);
+        if (laneOnly) continue;
+      }
       if (value>score) {
         best=q;score=value;aim={dx,dy};
         repeating=!novel && (repeat>=.5 || overlap>=42);
@@ -564,7 +576,7 @@ export function interruptedApproaches() {
       pocket={x,y,at:now,cost:Math.min(576,Math.round(walked-net))};
       retry=now+180000;
     }
-    if (back) {best=back;short=false;}
+    if (back) {best=back;short=!!(extra && following);}
     const exhausted=!route && now-since>=300000 && nearby.length>=4 && now-nearby.at(-1).at<=30000 &&
       !first.frontier?.continuing && knownBlock(map,landblockOf(best.objCellId));
     return {...best,detourHeading:{walked:Math.round(walked),net:Math.round(net),
