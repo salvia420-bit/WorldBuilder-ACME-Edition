@@ -885,6 +885,13 @@ export function portalVisits(c) {
     if (Math.hypot(r.x-x,r.y-y)<=192)
       return {x:r.x,y:r.y,weight:Math.min(1,r.ms/30000)*Math.pow(.5,(c.now-cost.at)/(3*REVIEW_MS))};
   }
+  // Stop timing a remembered walk when the same live street approach
+  // yields to traffic. A different portal keeps its own bearing.
+  function deferStreet(key,reason) {
+    if (lead && lead.key===key && !lead.repeat && !lead.fieldSurvey && !lead.inspect &&
+        (reason==="company" || reason==="crossing"))
+      endSearch("deferred",undefined,{stop:reason});
+  }
   function endSearch(reason,foe,review) {
     if (!lead) return;
     if (reason==="danger" || reason==="unconfirmed") spendInspection();
@@ -1471,7 +1478,7 @@ export function portalVisits(c) {
     return true;
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
-    searchKey:()=>lead && !staleLead() ? lead.key : undefined,
+    deferStreet,searchKey:()=>lead && !staleLead() ? lead.key : undefined,
     firstLook,betweenFights,paidRoom,priorRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     huntingInside:pose=>!!(trip?.seen && !trip.exit && trip.paid && !trip.risk &&
       sameInterior(trip.cell,pose) && !leave()),

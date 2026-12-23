@@ -260,6 +260,7 @@ export function drivePlayer(c) {
     if (deferred) {
       const seek="seek:"+g.key;
       m.cooldown[seek]=Math.max(m.cooldown[seek] || 0,c.now+900000);
+      if (g.streetPause) visits.deferStreet(g.key,reason);
     } else if (!interrupted && !fieldContact) {
       model.outcome(g,outcome,reason);
       record(m,g.key,outcome,duration,m.lastXp-g.xp);
@@ -290,6 +291,7 @@ export function drivePlayer(c) {
       ...(g.obstructions && {obstructions:g.obstructions}),
       ...(g.frontierDelay && {frontierDelay:g.frontierDelay}),
       ...(deferred && {deferred:true}),
+      ...(deferred && g.streetPause),
       ...(afterHop<=150 && {afterHop:Math.round(afterHop*10)/10}),
       ...(g.errorCode && {errorCode:g.errorCode})});
     c.goal=undefined;
@@ -1280,24 +1282,24 @@ export function drivePlayer(c) {
     if (live.some(t=>t.kind==="creature" && (t.distance<30 || distance(t,p)<24))) return "company";
     if (exposed(h.snap.pose,p,live)) return "crossing";
   }
+  // Report which end of this walk is occupied. No identity or
+  // attacker is inferred from proximity to an entrance.
+  function entranceTraffic(p) {
+    let here=0,there=0,high=0,nearest=Infinity;
+    for (const t of live) if (t.kind==="creature") {
+      const range=distance(t,p);
+      if (t.distance<30) here++;
+      if (range<24) {
+        there++;
+        nearest=Math.min(nearest,range);
+        if (levelOf(t)>1.2*m.level) high++;
+      }
+    }
+    return {here,there,high,...(there && {metres:Math.ceil(nearest)})};
+  }
   function openForTrial(p,key) {
     const reason=entranceDelay(p,key);
-    // Report which end of this walk is occupied. No identity or
-    // attacker is inferred from proximity to an entrance.
-    let traffic;
-    if (reason==="company" && visits.searchKey()===key) {
-      let here=0,there=0,high=0,nearest=Infinity;
-      for (const t of live) if (t.kind==="creature") {
-        const range=distance(t,p);
-        if (t.distance<30) here++;
-        if (range<24) {
-          there++;
-          nearest=Math.min(nearest,range);
-          if (levelOf(t)>1.2*m.level) high++;
-        }
-      }
-      traffic={here,there,high,...(there && {metres:Math.ceil(nearest)})};
-    }
+    const traffic=reason==="company" && visits.searchKey()===key ? entranceTraffic(p) : undefined;
     visits.checkOpening(p,key,reason,traffic);
     return !reason;
   }
@@ -4419,8 +4421,10 @@ export function drivePlayer(c) {
       if (reason) return c.finish("unsafe",reason);
     }
     const entering=(g.kind==="hunt" || g.kind==="portal") && g.enter && !isEnvCellId(pose.objCellId);
+    const crowdedStep=entering && g.streetStep && exposed(pose,g.streetStep,live);
     if (entering && (target?.objCellId!==g.objCellId || g.kind==="hunt" && !inspectEntrance(target,!!g.streetStep) ||
-        g.streetStep && (m.danger[tile(g.streetStep)]>c.now || exposed(pose,g.streetStep,live)) ||
+        g.streetStep && m.danger[tile(g.streetStep)]>c.now ||
+        crowdedStep && !(g.kind==="portal" && g.untried) ||
         g.moving && !g.streetStep && combat.underAttack())) return c.finish("unsafe");
     if (g.kind==="portal") {
       if (target?.kind!=="portal" || objectKey(target)!==g.key || target.wcid!==g.wcid) return c.finish("lost");
@@ -4439,11 +4443,23 @@ export function drivePlayer(c) {
       if (g.untried || g.repeatVisit) {
         const leg=g.bent && g.moving && router.state==="WALK" && router.route?.[router.leg];
         const delay=entranceDelay(target,g.key,true) ||
+          crowdedStep && "crossing" ||
           leg && (!clearBend(pose,leg,g) || !(distance(g,target)<1)) && "approach changed";
         if (delay) {
+          // Seeing a trigger in a room does not put the player indoors.
+          // Traffic can interrupt the first street approach before the
+          // doorway, with no evidence about the trigger or its access.
+          const seen=entering && m.discovery.openings?.[g.key];
+          const street=seen && g.untried && !g.inRoom && !g.fieldSurvey &&
+            (delay==="company" || delay==="crossing") && isEnvCellId(target.objCellId) &&
+            g.entryPenalty===0 && !m.portals[g.key] && !m.places[g.key]?.failures &&
+            !m.places[g.key]?.deaths && portalView(g) && portalView(seen) &&
+            seen.objCellId===target.objCellId && distance(seen,target)<1;
           g.deferred=!g.issued && !g.contactReported && g.contactAt==null && !g.approached &&
             g.errorCode==null && !m.pending && !m.portalDenials?.[g.key] && target.distance>2.3 &&
-            isOutdoorCell(pose.objCellId) && isOutdoorCell(target.objCellId) && distance(g,target)<1;
+            isOutdoorCell(pose.objCellId) && (isOutdoorCell(target.objCellId) || street) && distance(g,target)<1;
+          if (g.deferred && street) g.streetPause={streetRange:Math.round(target.distance),
+            ...(delay==="company" && {streetTraffic:entranceTraffic(target)})};
           return c.finish("unsafe",delay);
         }
       }

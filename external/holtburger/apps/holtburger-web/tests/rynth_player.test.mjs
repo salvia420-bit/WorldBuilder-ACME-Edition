@@ -18957,6 +18957,14 @@ async function streetPortal(t,mode="clear") {
   Object.assign(pose,{objCellId:0x32120001,x:10,y:10,z:1});
   m.discovery.openings={};
   m.portalFacts={};
+  const searchAt=c.now;
+  if (mode==="directed") {
+    const at=now-120000;
+    const viewpoint={...pose,objCellId:0x32120011,x:68};
+    m.discovery.openings[key]={...actor,min:0,max:0,at,viewpoint};
+    m.portalFacts[key]={wcid:371,at};
+    assert.equal(c.voyages.direction(pose,[],c.interactions.model.eligibleOpening)?.key,key);
+  }
   visible(54);
   h.TryGetObjectPosition=id=>id===81?{...actor}:undefined;
   h.CanUseObject=()=>mode==="click";
@@ -18980,7 +18988,7 @@ async function streetPortal(t,mode="clear") {
     if (before===undefined) delete globalThis.__hbSceneWasm;
     else globalThis.__hbSceneWasm=before;
   }
-  return {...f,room,actor,rows,portalKey:key,router:c.bot.router};
+  return {...f,room,actor,rows,portalKey:key,router:c.bot.router,searchAt};
 }
 
 test("an appraised portal in a room needs a measured entrance, fresh contact and a real landing",async t=>{
@@ -31241,5 +31249,115 @@ test("a login snapshot cannot strand an expired armor effect across ordinary fie
     assert.deepEqual(calls,[["cast",armor.guid,spell]]);
     assert.equal(m.magic.spells[spell].success,5);
     assert.deepEqual(m.magic.effects[key],{at:before,until:before+1800000});
+  }
+});
+
+test("traffic on a street can defer the first room approach before contact without erasing the sighting",async t=>{
+  for (const mode of ["street","directed","at door","nearby","across street","still occupied","longer","changed access","moved",
+      "lost","danger","inside","issued","contact","walked","error","near","unresolved","prior",
+      "other room","unavailable","restricted earlier","no viewpoint","no history","no supplies"]) {
+    const {c,h,rows,events,router,room,actor,portalKey:key,memory:m,step,pose,now,calls,searchAt}=
+      await streetPortal(t,mode==="directed"?mode:"clear");
+    const g=c.goal;
+    assert.ok(g.enter && g.untried && g.moving && g.streetStep);
+    const original=h.TryGetObjectPosition;
+    const near=mode==="at door";
+    const foe=mode==="across street"?{...pose,x:40.2,y:15}:mode==="nearby"?{...pose,x:32,y:18}:
+      near?{...actor,x:68,y:28}:{...pose,x:60,y:29};
+    const at=now+3000;
+    if (mode==="inside") {
+      Object.assign(pose,g.streetStep);
+      router.state="DONE";
+      step(now+1500);
+      Object.assign(pose,{objCellId:room,x:57});
+    }
+    rows[99]={flags:20,wcid:918,level:10,distance:53};
+    h.TryGetObjectPosition=id=>id===99?{...foe}:original(id);
+    if (mode==="longer") m.cooldown["seek:"+key]=at+1300000;
+    if (mode==="moved") actor.y+=2;
+    if (mode==="lost") delete rows[81];
+    if (mode==="danger") m.danger[tile(g.streetStep)]=at+3000;
+    if (mode==="issued") g.issued=true;
+    if (mode==="contact") g.contactReported=true;
+    if (mode==="walked") g.approached=true;
+    if (mode==="error") g.errorCode=417;
+    if (mode==="near") pose.x=62;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="prior") m.places[key]={at:now-2100000,failures:1,streak:1,outcome:"unsafe",deaths:0};
+    if (mode==="other room") actor.objCellId++;
+    if (mode==="unavailable") h.TryGetObjectState=()=>0x14;
+    if (mode==="restricted earlier") m.portalDenials={[key]:{at:now+1000,reason:"quest-required"}};
+    if (mode==="no viewpoint") delete g.viewpoint;
+    if (mode==="no history") m.places[key]={at:now-2100000,failures:0,streak:0,deaths:1};
+    if (mode==="no supplies") c.pack=()=>({free:16,kitUses:3});
+    const prior=structuredClone(m.places[key]);
+    step(at);
+    const row=events.find(e=>e.type==="outcome" && e.key===key);
+    const expected=["street","directed","at door","nearby","across street","still occupied","longer","changed access"].includes(mode);
+    assert.equal(!!row?.deferred,expected,mode+JSON.stringify([row,c.goal]));
+    const traffic=!expected || mode==="across street"?undefined:mode==="nearby"?{here:1,there:0,high:0}:
+      {here:0,there:1,high:0,metres:near?19:20};
+    assert.deepEqual(row.streetTraffic,traffic,mode);
+    assert.deepEqual(calls,[],mode);
+    assert.equal(m.portals[key],undefined,mode);
+    assert.ok(!events.some(e=>e.type==="interior-start"),mode);
+    if(expected) {
+      assert.equal(row.outcome,"unsafe");
+      assert.equal(row.reason,mode==="across street"?"crossing":"company");
+      assert.equal(row.streetRange,54);
+      if (mode==="directed") {
+        assert.equal(c.voyages.searchKey(),undefined);
+        const stops=events.filter(e=>e.type==="entrance-search-end");
+        assert.equal(stops.length,1);
+        assert.equal(stops[0].reason,"deferred");
+        assert.equal(stops[0].review.stop,"company");
+        assert.equal(stops[0].duration,at-searchAt);
+      }
+      assert.deepEqual(m.places[key],prior);
+      assert.ok(m.discovery.openings[key] && m.portalFacts[key]);
+      assert.equal(m.cooldown[key],at+60000);
+      assert.equal(m.cooldown["seek:"+key],at+(mode==="longer"?1300000:900000));
+      if(mode!=="still occupied") delete rows[99];
+      if(mode==="changed access")
+        h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:95}}});
+      step(at+59000);
+      assert.notEqual(c.goal?.kind,"portal");
+      if (c.goal) c.finish("success");
+      step(at+61500);
+      assert.equal(c.goal?.kind==="portal",mode!=="still occupied" && mode!=="changed access",mode);
+      assert.deepEqual(calls,[]);
+      assert.equal(m.portals[key],undefined);
+    }
+    c.detach();
+  }
+});
+
+test("a street deferral stops the matching approach clock once and leaves the original evidence alone",()=>{
+  for (const reason of ["company","crossing","unavailable","unrelated"]) {
+    const {c,step,memory:m,calls,record,now,events}=searchField(0,430);
+    const cell=(record.objCellId&0xffff0000)>>>0,room=cell+0x195,key="portal:371:"+room;
+    const entry={...record,objCellId:room,x:record.x+33,viewpoint:{...record}};
+    m.discovery.openings={[key]:entry};
+    m.portalFacts={[key]:{wcid:371,at:record.at}};
+    step(now);
+    const visits=c.voyages;
+    assert.equal(visits.searchKey(),key);
+    const before=structuredClone([m.portalFacts,m.discovery.openings,m.portals,m.places[key]]);
+    c.now+=11500;
+    const end=()=>visits.deferStreet(reason==="unrelated"?key+"1":key,reason==="unrelated"?"company":reason);
+    end();end();
+    const done=reason==="company" || reason==="crossing";
+    const closed=events.filter(e=>e.type==="entrance-search-end");
+    assert.equal(closed.length,+done);
+    assert.equal(visits.searchKey(),done?undefined:key);
+    if(done) {
+      assert.equal(closed[0].reason,"deferred");
+      assert.equal(closed[0].duration,11500);
+      assert.deepEqual(closed[0].review,{stop:reason});
+      assert.equal(m.cooldown["seek:"+key],c.now+900000);
+    }
+    assert.deepEqual([m.portalFacts,m.discovery.openings,m.portals,m.places[key]],before);
+    assert.deepEqual(calls,[]);
+    c.detach();
   }
 });
