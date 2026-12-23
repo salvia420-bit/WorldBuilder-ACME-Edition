@@ -9,6 +9,22 @@
 
 Both are for separate developer experiments. Neither gets a game command channel. Pi has read, write and edit tools over named review files. The [tool guard](pi/rynth-budget.js) blocks shell commands, other paths and linked files. The [validator](runtime/reviewer.py) checks the baseline, bounds and one-change rule. It never applies a proposal, runs the full suite or alters campaign memory. Tool filtering alone cannot sandbox an untrusted CLI. Inspect the package, extension and prompts before using them.
 
+## Reviewing completed play
+
+[interval_packet.py](../../external/holtburger/apps/holtburger-web/rynth/cybernetic/interval_packet.py) runs offline. It reads consecutive `economy-review` boundaries from a read-only SQLite connection. It verifies elapsed activity, rewards and deaths against the intervening observations. Missing boundaries and disagreements stop the comparison. Pass one to three consecutive windows in chronological order. Only a fixed vocabulary and nonnegative integer counters appear in the resulting packet.
+
+~~~python
+from interval_packet import packet, window
+
+evidence = packet([window(db, earlier, middle), window(db, middle, latest)])
+~~~
+
+The operator keeps journal sequence numbers, raw observations and identity on the local machine. The module contains no network client and makes no purchases. It provides fixed-choice diagnostic questions for Jev and a separate synthetic test prompt for DeepSeek. A direct review uses the same anonymous packet for both. Each reviewer works independently, with no tools. Keep this separate from the Pi workflow below.
+
+When monitoring at a 21½-minute cadence, read the completed interval and both fresh reviews before drawing conclusions. Verify each claim against local evidence. For example, a spent charge can have an unknown healing effect. A blocked approach can end before any interaction was issued. An arrival alone can follow a recall. Record both receipts, cost, the test result and a decision privately. Mark any deferral as missing, check the same evidence when allowed and avoid billing a second time for an answered request.
+
+Reviewers have no role in play. Keep the opt-out, restricted endpoints, reserve checks, pacing, shared ledgers and memory guard in force. Never forward a review, route, external facts or game instructions to the player.
+
 ## Prepare locally
 
 Use the [fresh installation procedure](README.md#dell-supervisor) with `--with-reviewers`. To inspect the layout without touching an installation, use the following from the repository root.
