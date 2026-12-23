@@ -141,24 +141,48 @@ export function stockInspector(h) {
   return {ask,read};
 }
 
+// Some identify replies list the written lesson alongside item magic,
+// without a separate Spell field. A single unmarked spell is meaningful
+// only when the object's own Use instruction says it teaches a spell.
+function writtenSpell(h,item,a,props) {
+  if (item.itemType!==0x2000 || !item.wcid || a.wcid!=null && a.wcid!==item.wcid ||
+      (props.ints?.ItemType ?? props.ints?.[1] ?? item.itemType)!==item.itemType ||
+      props.dids?.ProcSpell || props.dids?.[55]) return;
+  const live=h?.TryGetObjectWcid?.(item.guid);
+  if (live && live!==item.wcid) return;
+  const book=a.spellBook;
+  if (book!==undefined && (!Array.isArray(book) || book.length>1)) return;
+  const explicit=props.dids?.Spell ?? props.dids?.[28];
+  const observed=h?.TryGetObjectDataIdProperty?.(item.guid,28);
+  const id=explicit ?? observed ?? book?.[0];
+  if (!(Number.isSafeInteger(id) && id>0 && id<=0x7fffffff) ||
+      book?.length && book[0]!==id || observed!=null && observed!==id ||
+      props.dids?.[28]!=null && props.dids[28]!==id) return;
+  if (explicit!=null || observed!=null) return id;
+  const use=props.strings?.Use ?? props.strings?.[14];
+  if (typeof use==="string" && use.length<=256 &&
+      /^\s*(?:use|read)\b[^.!?]*\blearn\s+(?:(?:a|the|this|its|an inscribed)\s+)?spell\b/i.test(use) &&
+      !/\b(no|never|not|cannot|can't|unable|instead|chance to destroy)\b/i.test(use)) return id;
+}
+
 function itemProperties(h,item,a) {
   const guid=item.guid;
   const props = a.properties || {};
   const prop = (id,name=wearFields.get(id)) => props.ints?.[name] ?? props.ints?.[id] ?? h?.TryGetObjectIntProperty(guid,id);
   const flags = h?.TryGetObjectDescFlags(guid);
-  const protectedItem = !!(item.attuned || item.bonded || prop(114,"Attuned") || prop(33,"Bonded") ||
+  const restricted = !!(item.attuned || item.bonded || prop(114,"Attuned") || prop(33,"Bonded") ||
     flags & 0x11000000 || props.bools?.Retained || props.bools?.[91] || h?.TryGetObjectBoolProperty?.(guid,91) ||
     ["Quest","QuestRestriction","Inscription",33,37,7].some(k=>props.strings?.[k] ||
       typeof k==="number" && h?.TryGetObjectStringProperty?.(guid,k)) ||
-    a.spellBook?.length || prop(188) || prop(257) || prop(259));
+    prop(188) || prop(257) || prop(259));
+  const protectedItem=restricted || !!a.spellBook?.length;
   const booster = prop(89,"BoosterEnum"), boost = prop(90,"BoostValue");
   // Charges change in the inventory before an old appraisal is replaced.
   const live=h?.TryGetObjectIntProperty(guid,92), snapshot=prop(92,"Structure");
   const charges=Number.isInteger(live) && live>=0 ? Math.min(live,snapshot ?? live) : snapshot;
   const kit = props.floats?.HealkitMod ?? props.floats?.[100] ?? h?.TryGetObjectDoubleProperty?.(guid,100);
   const weapon = a.weaponProfile;
-  const lesson=item.itemType===0x2000 && (props.dids?.Spell ?? props.dids?.[28] ??
-    h?.TryGetObjectDataIdProperty?.(guid,28));
+  const lesson=writtenSpell(h,item,a,props);
   const conversion=props.floats?.ManaConversionMod ?? props.floats?.[144];
   // A miscellaneous object must explicitly be unusable before a
   // plain duplicate can be considered for sale. Missing flags do not
@@ -188,7 +212,7 @@ function itemProperties(h,item,a) {
     validLocations:item.validLocations || prop(9,"ValidLocations"),
     requirements:wieldRequirements(prop), armor:prop(28,"ArmorLevel"),
     ...(Number.isFinite(conversion) && {conversion}),
-    ...(Number.isSafeInteger(lesson) && lesson>0 && lesson<=0x7fffffff && {lesson}),
+    ...(lesson && {lesson,studyOnly:!restricted && !!a.spellBook?.length}),
     skill:weapon?.weapon_skill || prop(48,"WeaponSkill") || item.weaponSkill,
     damage:weapon?.damage, variance:weapon?.damage_variance };
 }

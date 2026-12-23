@@ -1,6 +1,6 @@
 import { inqTargetType } from "../../ui/ac_spell_target_type.js";
 import { meets } from "./armor.js";
-import { inspectItem } from "./player_policy.js";
+import { inspectItem, supplyTarget } from "./player_policy.js";
 import { vendorPurchasePrice } from "../../plugins/commerce_logic.js";
 
 // One unfamiliar, appraised lesson at a time. The game can require an
@@ -30,18 +30,31 @@ export function lessonDrop(h,guid,items,known,stats,free,blocked) {
   return Array.isArray(ids) && !ids.includes(row.lesson) ? "pickup":"skip";
 }
 
-const eligibleLesson=(row,stats,blocked)=>row?.lesson && !row.protectedItem && row.flags!=null &&
+const eligibleLesson=(row,stats,blocked,stock=false)=>row?.lesson && (!row.protectedItem || row.studyOnly===true) &&
+  (row.flags!=null || stock && row.stockReply && row.studyOnly && !row.special) &&
   meets(row.requirements,stats) && !blocked("study:"+row.lesson);
+
+// A full field reserve and personal experience paying for successful
+// casts can justify one larger purchase. Never borrow the shop reserve.
+export function lessonInterest(pack,db,now) {
+  return pack.kits>=supplyTarget && pack.staminaDoses>=supplyTarget && pack.kitUses>=supplyTarget &&
+    pack.free>12 && pack.main>2 && Object.values(db?.spells || {}).some(r=>
+      r.at>=0 && r.at<=now && now-r.at<3600000 && !r.failStreak &&
+      Number.isSafeInteger(r.paidSamples) && r.paidSamples>=4 && r.success>=r.paidSamples &&
+      r.paidMana>=r.paidSamples);
+}
 
 // Only from an already open shop. Use ordinary coins, keep a reserve,
 // and remember at most two quotes for the lifetime of this window.
 // An appraisal can identify a lesson without authorizing its use.
-export function lessonOffer(h,v,items,known,stats,pack,money,quotes,blocked,due) {
+export function lessonOffer(h,v,items,known,stats,pack,money,shop,blocked,due,db,now) {
   if (v.alternateCurrencyWcid!==0 || !(v.sellMultiplier>0 && Number.isFinite(v.sellMultiplier)) ||
       !Number.isSafeInteger(money) || money<=0 || !h.BuyFromVendor ||
       !(pack.kitUses>=12 && pack.main>=2 && pack.free>8) ||
       !lessonRoom(h,items,known,pack.free)) return;
   const held=new Set(items.map(i=>i.wcid));
+  const {lessons:quotes,inspector}=shop, interested=lessonInterest(pack,db,now);
+  const budget=Math.min(money-shop.reserve,interested?money/2:money/20);
   let sample, best;
   for (const i of v.items) {
     const {itemGuid:id,wcid}=i;
@@ -49,27 +62,32 @@ export function lessonOffer(h,v,items,known,stats,pack,money,quotes,blocked,due)
         !Number.isSafeInteger(id) || id<=0 || !Number.isSafeInteger(wcid) || wcid<=0 ||
         !(Number.isSafeInteger(i.value) && i.value>0) || held.has(wcid)) continue;
     const cost=vendorPurchasePrice(i,v,1);
-    if (!(Number.isSafeInteger(cost) && cost>0 && cost<=money/20)) continue;
+    if (!(Number.isSafeInteger(cost) && cost>0) || !interested && cost>budget) continue;
     const quote=quotes.get(id);
     if (!quote) {
-      if (quotes.size<2 && (!sample || cost<sample.cost) && due(id)) sample={id,wcid,cost};
+      if (quotes.size<2 && (!sample || cost<sample.cost) && due(id)) sample={id,wcid,cost,item:i};
       continue;
     }
     if (!quote.sent || quote.wcid!==wcid || quote.cost!==cost ||
         v.items.reduce((n,p)=>n+(p.itemGuid===id),0)!==1) continue;
     const observed=h.TryGetObjectWcid?.(id);
     if (observed && observed!==wcid) continue;
-    const row=inspectItem(h,{...i,guid:id});
-    if (!eligibleLesson(row,stats,blocked) || row.role) continue;
+    // The stock namespace can lack entity flags. Accept only our own
+    // matching transition to a merged, limited-use single lesson there.
+    // The delivered item must pass normal carried-object checks again.
+    const row=inspector.read(i,now);
+    if (!eligibleLesson(row,stats,blocked,true) || row.role) continue;
     const ids=h.TryGetKnownSpells();
     if (!Array.isArray(ids) || ids.includes(row.lesson) || best && best.cost<=cost) continue;
+    shop.stats.lessonPrice=Math.min(shop.stats.lessonPrice || cost,cost);
+    if (!(cost<=budget)) continue;
     best={kind:"buy",currency:0,item:id,wcid,cost,count:0,money,lesson:row.lesson};
   }
   return best ? {order:best} : sample && {sample};
 }
 
 // A written item alone says nothing about what using it would do. Require
-// the appraised spell field and exclude protected or requested objects.
+// a verified lesson and exclude protected or requested objects.
 // Do not look up an unknown spell. Only a changed live spellbook can
 // count as learning it, even when the object disappears.
 export function lessonFromPack(h,items,known,stats,wanted,blocked) {

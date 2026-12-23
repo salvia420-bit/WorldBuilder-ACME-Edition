@@ -2,6 +2,7 @@
 // Retain bounded evidence, never dialogue, live GUIDs or permission to transfer.
 import { solve } from "./regression.js";
 import { roomToExplore } from "./player_encounters.js";
+import { REVIEW_MS } from "./player_economy.js";
 import { openHeading, smallShare, weakReward } from "./player_field.js";
 import { portalAppraisals, portalView, reportsContact } from "./player_portals.js";
 import { tile, distance } from "./planner.js";
@@ -349,10 +350,12 @@ export function discovery(c) {
   function targets(j) { return j.wanted.length || !j.lead ? j.wanted : [j.lead]; }
   // Unappraised sightings only survive in the current session and life.
   let glimpses={}, highApproach;
+  const missingRoutes=new Map();
   const recentGlimpse=key=>glimpses[key] && c.now>=glimpses[key].at && c.now-glimpses[key].at<=1200000;
   function reset() {
     glimpses={};
     highApproach=undefined;
+    missingRoutes.clear();
     portalBook.reset();
     picks.clear(); visits=new WeakMap(); recentKills.length=0; lastKill=lastDelivery=undefined;
     endSearch("interrupted");
@@ -700,12 +703,41 @@ export function discovery(c) {
       !isEnvCellId(p.objCellId) && distance(p,old)<1 && distance(pose,p)<=48 &&
       Math.abs(pose.z-p.z)<=Math.min(6,old.zGap/3));
   }
+  // Seeing a portal through a wall does not imply a walkable street
+  // entrance. A failed crossing, lost object or refusal says nothing
+  // about the shape of the building.
+  function noteRoom(g) {
+    const a=m.portalFacts?.[g.key];
+    if (!g.enter || !g.untried || g.issued || g.inRoom || g.moving || m.pending ||
+        !g.wcid || !isEnvCellId(g.objCellId) || !portalView(g) || m.portals[g.key] ||
+        a?.wcid!==g.wcid || a.advertised==null || a.flags==null ||
+        g.key!=="portal:"+g.wcid+":"+tile(g)) return;
+    missingRoutes.delete(g.key);
+    if (missingRoutes.size>=8) missingRoutes.delete(missingRoutes.keys().next().value);
+    missingRoutes.set(g.key,{...pos(g),guid:g.guid,a,at:c.now});
+  }
+  function repeatedRoom(key,p) {
+    if (missingRoutes.size<2 || !p?.viewpoint || p.guid || !isEnvCellId(p.objCellId)) return false;
+    const a=m.portalFacts?.[key], view=portalView(p), here=host.snap.pose;
+    if (!a?.wcid || a.advertised==null || a.flags==null || !view || !here?.objCellId ||
+        here.cellResolved===false || isEnvCellId(here.objCellId) || !(distance(here,view)>144)) return false;
+    let first;
+    for (const [k,r] of missingRoutes) {
+      if (k===key || c.now<r.at || c.now-r.at>=REVIEW_MS || r.a!==m.portalFacts[k] ||
+          m.portals[k] || m.portalDenials?.[k] || !(distance(r,p)<=384) ||
+          ["wcid","flags","advertised","min","max","use","questTag","restrictionTag"].some(f=>r.a[f]!==a[f])) continue;
+      if (first && r.guid!==first.guid && distance(first,r)>=12) return true;
+      first ??= r;
+    }
+    return false;
+  }
   // An observed entrance is a lead for an outdoor walk. A visit still
   // needs the current object, its own successful appraisal and the usual
   // travel checks. Neither a label nor an unknown destination says that
   // the trip would be profitable.
   function eligibleOpening(key,p) {
     if (m.portals[key]) return c.voyages?.repeatable(key,p);
+    if (repeatedRoom(key,p)) return false;
     const seen=db.openings?.[key];
     if (!p?.guid && seen?.inactiveAt<=c.now && c.now-seen.inactiveAt<1800000 &&
         p?.objCellId && distance(p,seen)<1) return false;
@@ -1155,7 +1187,10 @@ export function discovery(c) {
   }
   function outcome(g,result,reason) {
     if (!g.region || g.learned || ["contact","interrupted","unsafe"].includes(result)) return;
-    if (result==="blocked" && g.kind==="portal" && g.guid) noteHeight(g,reason);
+    if (result==="blocked" && g.kind==="portal" && g.guid) {
+      if (reason==="no street route") noteRoom(g);
+      else noteHeight(g,reason);
+    }
     g.learned=true;
     const routeKey=g.fromTile+":"+g.key;
     const arrived=result==="success";

@@ -22,7 +22,7 @@ import { challengeRange, challengeFor, canAssess, recoveryChallenge, sameChallen
 import { closesOn, confirmHome, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, newHome, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, portalView, reportsContact } from "./player_portals.js";
-import { learned, lessonDrop, lessonFromPack, lessonOffer, lessonRoom, spellbook } from "./player_book.js";
+import { learned, lessonDrop, lessonFromPack, lessonInterest, lessonOffer, lessonRoom, spellbook } from "./player_book.js";
 import { castingDrop, magicPractice } from "./player_magic.js";
 import { skillTraining } from "./player_training.js";
 import { inqSkillForSchool } from "../../scene3d/spell_range.js";
@@ -2610,11 +2610,12 @@ export function drivePlayer(c) {
       if (written && !order && !stats.orders && !candidate && !sample && !awaitingKit &&
           !blocked("trade:"+guid) && !blocked("marketLesson") && !social.lootTask() &&
           !social.seeking() && m.lossAt==null && !m.discovery.outing) {
-        const lesson=lessonOffer(h,v,items,known,c.stats,pack,money,shop.lessons,blocked,due);
+        const lesson=lessonOffer(h,v,items,known,c.stats,pack,money,shop,blocked,due,m.magic,c.now);
         const ask=lesson?.sample;
         if (ask) {
-          const sent=!!request(ask.id);
-          shop.lessons.set(ask.id,{...ask,sent});
+          const {item,...quote}=ask;
+          const sent=shop.inspector.ask(item,request);
+          shop.lessons.set(ask.id,{...quote,sent});
           if (sent) {
             stats.lessonRequests=(stats.lessonRequests || 0)+1;
             stats.requests++;
@@ -2872,9 +2873,13 @@ export function drivePlayer(c) {
               objective?104:(peer?priorities.peer:priorities.smaller)+payoff+matchup);
           }
         }
-        const browse=p.kind==="shop" && !m.vendors[key] && p.distance<=18 && c.now-m.progress>120000;
         if (p.kind==="shop" && availableShop(p,key)) {
           const resupply=safeShop(p);
+          const browse=!m.vendors[key] && (p.distance<=18 && c.now-m.progress>120000 ||
+            p.distance<30 && !redirect && !m.discovery.outing && !returns.length && m.lossAt==null &&
+            !blocked("marketLesson") && !social.seeking() && !social.lootTask() && safeEnquiry(p) &&
+            lessonInterest(c.pack(),m.magic,c.now) && balance(h,items,0)>0 &&
+            lessonRoom(h,items,known,c.pack().free));
           if (resupply || !blocked("market") && (browse || p.distance<3)) {
             const qualityShop=resupply && m.vendors[key]?.offers?.length ?
               care.preference(m.vendors[key],r=>needSupply(stock,r),balance(h,items,0),depleted()):0;
@@ -3921,7 +3926,8 @@ export function drivePlayer(c) {
     if (needGeometry(cell)) return;
     const exclude=!escape && optionalWalk(g) ? crossingsSeen.excluded() : undefined;
     const legs=route(passage.view(graph,doors),pose,g,exclude,terrain);
-    if (!legs?.length) return c.finish("blocked");
+    if (!legs?.length) return c.finish("blocked",
+      entering && g.kind==="portal" && graph?.has(g.objCellId) ? "no street route" : undefined);
     if ((g.lookForPortal || g.paidRoom) && !legs.every(leg=>safeViewLeg(pose,leg))) return c.finish("unsafe");
     if (entering) {
       const outside={...legs[0],objCellId:legs[0].lb};
@@ -4131,8 +4137,9 @@ export function drivePlayer(c) {
       if (equip && !combat.underAttack()) return issue({kind:"equip",key:"equip:"+equip.guid,
         wcid:known.get(equip.guid).wcid,...equip},()=>h.SetWielded(equip.guid,equip.mask));
       const weapon=instrument();
+      const needs=practice.needs();
       const first=advance(c.stats,known.get(weapon?.guid)?.skill || weapon?.weaponSkill,blocked,
-        {...practice.needs(),...training.needs()},m.training?.returns,training.upkeep(),earnings.values());
+        {...needs,...training.needs(needs)},m.training?.returns,training.upkeep(),earnings.values());
       if (first) {
         // Catch up after a windfall in small batches. Every step still
         // requires a changed rank and a fresh cost on the character sheet.

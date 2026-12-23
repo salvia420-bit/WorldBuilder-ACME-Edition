@@ -194,6 +194,43 @@ function windowFor(h,s,t,db,now,cache,missing) {
     return {renew:row.remainingS};
 }
 
+// Power is only a reason to experiment within the same displayed
+// family, school and target shape. Never query an unfamiliar spell.
+function family(s) {
+  if (s?.kind!==1 || !s.beneficial || !(s.seconds>0 && s.seconds<=86400) ||
+      !Number.isSafeInteger(s.power) || !(s.power>0) || !Number.isSafeInteger(s.category) ||
+      !(s.category>0) || !Number.isSafeInteger(s.school) || !inqSkillForSchool(s.school) ||
+      !Number.isSafeInteger(s.listed) || !(s.listed>0) || !s.self &&
+      !(Number.isSafeInteger(s.targets) && s.targets>0)) return;
+  return s.school+"/"+s.category+"/"+(s.self?"self":s.targets);
+}
+function progress(book,db,stats,now) {
+  const groups=new Map(), max=stats.vitals?.[5]?.max;
+  for (const [id,r] of Object.entries(db.spells)) {
+    const s=book.entries.get(+id), k=family(s);
+    if (!k || s.id!==+id || !(stats.skills?.[inqSkillForSchool(s.school)]?.training>=2) ||
+        !(r.success>0 && r.at<=now && r.at>=0 && r.success>=.75*r.attempts) || r.failStreak) continue;
+    const g=groups.get(k) || {known:[]};
+    g.known.push(s);
+    if (!g.proven || s.power>g.proven.power) g.proven=s;
+    groups.set(k,g);
+  }
+  if (!groups.size) return groups;
+  for (const s of book.entries.values()) {
+    const g=groups.get(family(s));
+    if (!g || s.power<=g.proven.power) continue;
+    const r=db.spells[s.id];
+    if (r?.next>now || r?.attempts && (!(r.at<=now) || now-r.at<3600000)) continue;
+    if (!g.next || s.power<g.next.power || s.power===g.next.power && s.listed<g.next.listed) g.next=s;
+  }
+  for (const g of groups.values()) {
+    const r=db.spells[g.proven.id];
+    g.capacity=!!(g.next && g.next.listed>max && g.next.listed<=2*max &&
+      now-r.at<3600000 && r.success>=3 && r.paidSamples>=3 && r.paidMana>=r.paidSamples);
+  }
+  return groups;
+}
+
 // Curiosity about personally known beneficial, finite effects only.
 // Never infer usefulness from a spell ID, title, target name or school.
 // Keep coverage, cost and sampling frequency comparable across builds.
@@ -203,7 +240,7 @@ export function practiceChoice(book,h,items,known,stats,db,now,missing) {
   let best,high=-Infinity;
   const equipped=items.filter(i=>i.equipMask && i.wcid && known.get(i.guid)?.wcid===i.wcid &&
     [1,2,4,0x100,CASTER].includes(i.itemType));
-  const cache=new Map();
+  const cache=new Map(), groups=progress(book,db,stats,now);
   for (const s of book.entries.values()) {
     if (s.kind!==1 || !s.beneficial || !(s.seconds>0 && s.seconds<=86400) ||
         !Number.isSafeInteger(s.listed) || s.listed<0 || s.listed>mana.current) continue;
@@ -213,16 +250,25 @@ export function practiceChoice(book,h,items,known,stats,db,now,missing) {
     for (const t of targets) {
       const form=t.type || 0;
       if (r?.blocked?.[form]>now) continue;
+      const g=groups.get(family(s));
+      const ready=other=>other && other.listed<=mana.current &&
+        !(db.spells[other.id]?.next>now) && !(db.spells[other.id]?.blocked?.[form]>now);
+      const preferred=ready(g?.next)?g.next:ready(g?.proven)?g.proven:undefined;
+      // A different item enchantment may be absent from the registry.
+      // Keep our own duration estimate across versions of the same effect.
+      if (g && g.known.some(other=>other.id!==s.id && db.effects[key(other,t)]?.until>now)) continue;
       const window=windowFor(h,s,t,db,now,cache,missing);
       // Do not start a tool change if the timer will run out mid-swap.
       if (!window || window.renew && window.renew<10) continue;
+      if (window.renew && preferred?.power>s.power) continue;
       const n=r?.attempts || 0;
       const reliable=((r?.success || 0)+1)/(n-(r?.uncertain || 0)+2);
       const familiar=r?.forms?.[form] || 0;
       // Changing the held implement can also empty a second hand. Prefer
       // compatible pieces whose location stays stable across that switch.
       const stable=!(t.mask&(HELD|PRIMARY|SECONDARY));
-      const utility=2*reliable+2/(1+n)+(s.self?1:0)+Math.min(1,familiar*.5)+
+      const priority=preferred?.id===s.id && (g.next===s || g.known.length>1)?3:0;
+      const utility=priority+2*reliable+2/(1+n)+(s.self?1:0)+Math.min(1,familiar*.5)+
         Math.min(1,s.seconds/1800)-s.listed/Math.max(1,mana.max)-(stable?0:.75);
       if (utility>high) {high=utility; best={spell:s,target:t,...window};}
     }
@@ -315,7 +361,8 @@ export function practiceNeeds(db,book,stats,now) {
     }
     if (row.ranks<goals[key].until) weights[key]=goals[key].priority;
   }
-  if (costly>=2 && stats.vitals[5].max<debt*2) weights["vitals:5"]=1;
+  if (costly>=2 && stats.vitals[5].max<debt*2 ||
+      [...progress(book,db,stats,now).values()].some(g=>g.capacity)) weights["vitals:5"]=1;
   return weights;
 }
 

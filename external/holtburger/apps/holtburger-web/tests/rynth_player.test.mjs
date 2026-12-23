@@ -19031,6 +19031,8 @@ test("seeing a portal past a wall never waives appraisal, contact, safety or rea
       assert.ok(!c.goal?.enter,mode);
       if (["inactive","new","unresolved","quest"].includes(mode)) assert.ok(!m.discovery.openings[key],mode);
       if (mode==="restricted") assert.equal(m.discovery.openings[key].min,80);
+      if (mode==="sealed" || mode==="window")
+        assert.ok(f.events.some(e=>e.type==="outcome" && e.key===key && e.reason==="no street route"));
     }
     assert.ok(!m.portals[key],mode);
     if (mode!=="click") assert.equal(calls.length,0,mode);
@@ -22539,4 +22541,485 @@ test("a free scout also leaves room for an unreadable foe after seeing a stronge
     assert.equal(events.some(e=>e.type==="outcome" && e.reason==="hazard"),mode==="recent",mode);
     c.detach();
   }
+});
+
+test("a room full of other portals cannot erase a paid return or authorize the next crossing",()=>{
+  for (const mode of ["usual","restricted","warning","expired","denied","another landing","moved","old receipt",
+      "wrong type","off level","short","few"]) {
+    const {c,memory:m,h,key,prior,pose,track,visit}=revisitableField();
+    if (mode==="short") visit.inside=119999;
+    if (mode==="few") visit.paid=7;
+    if (mode==="off level") visit.level=2;
+    if (mode==="warning") {visit.risk=true; visit.lowHp=76;}
+    expeditionBook(c);
+    const original=m.portalFacts[key], oldTime=original.at;
+    if (mode==="restricted") original.min=m.level+1;
+    if (mode==="expired") c.now+=86400000;
+    if (mode==="denied") c.portalBook.deny(key,"quest-required");
+    if (mode==="another landing") prior.cell++;
+    if (mode==="moved") prior.from={...prior.from,x:prior.from.x+4};
+    if (mode==="old receipt") visit.at++;
+    if (mode==="wrong type") original.wcid++;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:1}}});
+    for (let i=0;i<132;i++) {
+      const wcid=8000+i,k="portal:"+wcid+":"+prior.cell;
+      assert.ok(c.portalBook.read({guid:i+900,wcid,kind:"portal"},k));
+      m.portals[k]={wcid,at:c.now,cell:pose.objCellId,from:{objCellId:prior.cell}};
+    }
+    c.portalBook.trim(m.portals);
+    const kept=["usual","restricted","warning"].includes(mode);
+    for (const rows of [m.portalFacts,m.portals]) {
+      assert.equal(Object.keys(rows).length,128);
+      assert.equal(!!rows[key],kept,mode);
+    }
+    if (kept) {
+      assert.equal(m.portalFacts[key],original);
+      assert.equal(original.at,oldTime);
+      assert.equal(m.portals[key],prior);
+      const direction=c.voyages.direction(pose,track,c.interactions.model.eligibleOpening);
+      if (mode==="usual") {
+        assert.equal(direction?.key,key);
+        assert.ok(direction.repeat && direction.value>0);
+        assert.equal(direction.guid,undefined);
+      }
+      if (mode==="restricted") assert.equal(direction,undefined);
+      assert.equal(c.goal,undefined);
+    }
+    c.detach();
+  }
+});
+
+test("only four recent paid entrances get extra space, even when the portal type is identical",()=>{
+  const {c,key,memory:m,prior}=revisitableField();
+  const keys=[key];
+  const {wcid,from,visit}=prior;
+  for (let i=1;i<=4;i++) {
+    const entry={...from,x:from.x+24*i};
+    const k="portal:"+wcid+":"+tile(entry);
+    keys.push(k);
+    m.portals[k]={...prior,from:entry,cell:prior.cell+i,visit:{...visit,at:visit.at+i}};
+    m.portalFacts[k]={...m.portalFacts[key]};
+  }
+  expeditionBook(c);
+  assert.equal(Object.keys(m.expeditions).length,5);
+  for (const rows of [m.portalFacts,m.portals]) {
+    for (let i=0;i<128;i++) rows["portal:"+(i+1000)+":"+prior.cell]={wcid:i+1000,at:c.now};
+    c.portalBook.trim(rows);
+    assert.equal(Object.keys(rows).length,128);
+    assert.deepEqual(keys.filter(k=>rows[k]),keys.slice(1));
+  }
+  assert.equal(m.expeditions[key].paidReturns,visit.paid);
+  assert.equal(c.goal,undefined);
+  c.detach();
+});
+
+test("a third doorway stays eligible in view after two buildings offer no route from the street",async()=>{
+  const f=searchField(),{c,pose,h,step,rows,now,events,memory:m,calls}=f;
+  const cell=0x32120123;
+  const pos=i=>({objCellId:cell+i,x:35+i*22,y:10,z:1});
+  Object.assign(pose,{objCellId:0x32120001,x:10,y:10,z:1});
+  m.discovery.openings={};m.portalFacts={};
+  h.TryGetObjectPosition=id=>pos(id-81);
+  h.CanUseObject=()=>false;
+  h.TryGetObjectState=()=>0xc;
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,
+    properties:{ints:{PortalBitmask:1},strings:{AppraisalPortalDestination:"same description"}}});
+  const before=globalThis.__hbSceneWasm;
+  globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[0,1,2].map(i=>({
+    cellId:cell+i,cellOriginX:9600+pos(i).x,cellOriginY:3466,cellOriginZ:1,
+    takePortalCellIds:()=>[0x3212ffff],takePortalDoorways:()=>i===2?[0x3212ffff,9664,3466,2.5,-1,0,0,3,1]:[]
+  }))};
+  try {
+    for(let i=0;i<3;i++) {
+      delete rows[80+i];
+      rows[81+i]={flags:0x40000,itemType:65536,wcid:371,distance:25+i*22};
+      step(now+i*65000);
+      await new Promise(resolve=>setImmediate(resolve));
+      if (!i) step(now+600);
+    }
+    const blocked=events.filter(e=>e.type==="outcome" && e.reason==="no street route");
+    assert.equal(blocked.length,2);
+    assert.equal(c.goal?.guid,83);
+    assert.ok(c.goal.streetStep);
+    const key=c.goal.key,p=m.discovery.openings[key],model=c.interactions.model;
+    assert.ok(model.eligibleOpening(key,p));
+    pose.objCellId+=0x2000000;
+    assert.equal(model.eligibleOpening(key,p),false);
+    assert.equal(model.eligibleOpening(key,{...p,guid:83}),true);
+    assert.deepEqual(calls,[]);
+  } finally {
+    if (before===undefined) delete globalThis.__hbSceneWasm;
+    else globalThis.__hbSceneWasm=before;
+    c.detach();
+  }
+});
+
+test("two failed room searches can defer a long walk to matching doors without changing live access",()=>{
+  for (const mode of ["pair","one","same room","same handle","near","new life","expired","different area",
+      "different type","missing","changed","different marker","different flags","different level","other failure"]) {
+    const {h,c,step,memory:m,calls,record,now,events}=searchField(0,mode==="near"?112:600);
+    const model=c.interactions.model;
+    h.TryGetObjectPosition=()=>undefined;
+    const room=(record.objCellId>>>16)*65536+0x103;
+    const key="portal:371:"+room, p={...record,objCellId:room,x:record.x+15,viewpoint:{...record}};
+    const facts={wcid:371,flags:1,advertised:827,min:1,at:now-60000};
+    m.discovery.openings={[key]:p};
+    m.portalFacts={[key]:facts};
+    for (let i=1;i<=2;i++) {
+      if (mode==="one" && i===2) break;
+      const wcid=mode==="different type" && i===1?372:371;
+      const objCellId=room+(mode==="same room"?1:i)+(mode==="different area" && i===2?0x40000:0);
+      const other="portal:"+wcid+":"+objCellId;
+      c.now=now-(mode==="expired" && i===1?1290000:(3-i)*30000);
+      const a=m.portalFacts[other]={...facts,wcid,at:c.now};
+      const g={...p,region:"outside",fromTile:"a",kind:"portal",key:other,untried:true,enter:true,
+        objCellId,wcid,guid:mode==="same handle"?10:10+i,x:record.x+24*i};
+      model.outcome(g,"blocked",mode==="other failure" && i===2?"no-contact":"no street route");
+      if (mode==="changed" && i===2) m.portalFacts[other]={...a,at:c.now+1000};
+    }
+    if (mode==="missing") delete facts.advertised;
+    if (mode==="different marker") facts.advertised++;
+    if (mode==="different flags") facts.flags+=16;
+    if (mode==="different level") facts.min++;
+    if (mode==="new life") model.reset();
+    c.now=now;
+    assert.equal(model.eligibleOpening(key,{...p,guid:99}),true);
+    step(now);
+    assert.equal(!!events.find(e=>e.type==="entrance-search"),mode!=="pair",mode);
+    assert.ok(!m.portalDenials?.[key] && !m.portals[key] && !m.places[key]);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("an identified written lesson can carry its own spell without authorizing other magic",async()=>{
+  const {lessonDrop,lessonFromPack,learned}=await import("../rynth/cybernetic/player_book.js");
+  const i={guid:73,wcid:810,itemType:0x2000,equipMask:0};
+  for (const mode of ["public","numeric","explicit","live","no hint","duplicate","activation","conflict","reserved",
+      "hidden","retained","bonded","attuned","quest","inscription","enchanted","extra","unknown flags","proc",
+      "prohibited","not written","already","unusable","failed","wrong id","missing","no spell","mismatched class"]) {
+    const properties={ints:{},strings:{Use:"Read to learn this spell."},bools:{},dids:{}};
+    const reply={guid:73,identifySuccess:true,identifyFlags:16,spellBook:[581],properties};
+    const ids=mode==="already"?[581]:[];
+    const h={TryGetKnownSpells:()=>ids,TryGetObjectWcid:()=>810,TryGetObjectIntProperty:(_,k)=>k===1?0x2000:undefined,
+      TryGetObjectAppraisal:()=>reply,TryGetObjectDescFlags:()=>mode==="unknown flags"?undefined:mode==="hidden"?0x1000000:1,
+      CanUseObject:()=>mode!=="unusable",UseObject:()=>assert.fail(),TryGetSpellRecord:()=>assert.fail()};
+    if (mode==="numeric") properties.strings={14:"Use this to attempt to learn its spell."};
+    if (["no hint","explicit","live"].includes(mode)) properties.strings={};
+    if (mode==="explicit") properties.dids.Spell=581;
+    if (mode==="live") h.TryGetObjectDataIdProperty=(_,k)=>k===28?581:undefined;
+    if (mode==="conflict") properties.dids.Spell=582;
+    if (mode==="duplicate") reply.spellBook.push(581);
+    if (mode==="activation") properties.strings.Use="Use this to cast its spell.";
+    if (mode==="prohibited") properties.strings.Use="Do not use this to learn a spell.";
+    if (mode==="retained") properties.bools.Retained=true;
+    if (mode==="bonded") properties.ints.Bonded=1;
+    if (mode==="attuned") properties.ints.Attuned=1;
+    if (mode==="quest") properties.strings.Quest="Held";
+    if (mode==="inscription") properties.strings.Inscription="Other";
+    if (mode==="enchanted") reply.spellBook=[0x80000245];
+    if (mode==="extra") reply.spellBook.push(582);
+    if (mode==="proc") properties.dids.ProcSpell=581;
+    if (mode==="not written") properties.ints.ItemType=128;
+    if (mode==="failed") reply.identifySuccess=false;
+    if (mode==="wrong id") reply.guid++;
+    if (mode==="missing") reply.spellBook=null;
+    if (mode==="no spell") reply.spellBook=[];
+    if (mode==="mismatched class") reply.wcid=811;
+    const row=inspectItem(h,i),take=["public","numeric","explicit","live","unusable"].includes(mode);
+    const blocked=()=>mode==="reserved";
+    assert.equal(lessonDrop(h,73,[],new Map(),{},9,blocked),take?"pickup":["failed","wrong id"].includes(mode)?"pending":"skip",mode);
+    const action=lessonFromPack(h,[i],new Map([[73,row]]),{},()=>false,blocked);
+    assert.equal(action?.id,take && mode!=="unusable"?581:undefined,mode);
+    if (!action) continue;
+    assert.equal(row.protectedItem,true,mode);
+    assert.equal(learned(h,action),false);
+    ids.push(581);
+    assert.equal(learned(h,action),true);
+    assert.equal(lessonFromPack(h,[i],new Map([[73,row]]),{},()=>false,blocked),undefined);
+  }
+});
+
+test("a shop can appraise an instructional scroll through the current stock view only",()=>{
+  for (const mode of ["read","cached","changed","unknown","stale","class","name","retained","quest","proc",
+      "duplicate","missing","unlimited","known","rejected","activation","replaced","rare","refused","too costly"]) {
+    const kit={guid:15,wcid:377,itemType:128,flags:0x10000,equipMask:0,stackSize:1};
+    const money={guid:20,wcid:166,itemType:64,stackSize:160,value:160};
+    const stock={itemGuid:90,wcid:900,itemType:0x2000,stackSize:1,value:mode==="too costly"?5:4,name:"Object"};
+    const vendor={vendorGuid:34,alternateCurrencyWcid:0,sellMultiplier:2,items:[stock]};
+    const f=scene({34:{wcid:231,distance:1,flags:516,itemType:16}},[kit,money]);
+    const {h,memory:m,step,calls,events}=f;
+    let reply=false,asked=0;
+    const flags=h.TryGetObjectDescFlags;
+    h.TryGetObjectDescFlags=id=>id===90?null:flags(id);
+    h.RequestId=id=>{if (id===90) asked++;return mode!=="refused";};
+    h.GetPlayerId=()=>39;
+    h.TryGetPackRoom=()=>({freeItemSlots:16,main:{free:4}});
+    h.TryGetVendorState=()=>vendor;
+    h.TryGetVendorProfile=()=>null;
+    h.TryGetKnownSpells=()=>mode==="known"?[522]:[];
+    h.TryGetSpellRecord=id=>{assert.equal(mode,"known");assert.equal(id,522);};
+    h.CanUseObject=()=>false;
+    h.TryGetObjectAppraisal=guid=>{
+      if (guid===15) return {guid,identifySuccess:true,properties:{ints:{Structure:17},floats:{HealkitMod:1}}};
+      if (guid===90 && mode==="rejected" && reply) return {guid,identifySuccess:false};
+    };
+    h.s={...h.s,liveInspection:(guid,properties)=>{
+      if (guid!==90 || !properties || mode==="missing") return;
+      const inspection={guid,name:"Object",kind:"item"};
+      const props={ints:{Value:4},bools:{},strings:{},dids:{}};
+      const a={inspection,properties:props,spellBook:[],name:"Object",wcid:900};
+      if (reply || mode==="cached") {
+        props.strings.Use="Use to learn a spell.";
+        a.spellBook=[522];
+        if (mode!=="unknown") props.bools.UnlimitedUse=mode==="unlimited";
+        if (mode==="stale") inspection.guid++;
+        if (mode==="class") a.wcid++;
+        if (mode==="name") a.name="Changed";
+        if (mode==="changed") props.ints.Value=3;
+        if (mode==="retained") props.bools.Retained=true;
+        if (mode==="quest") props.strings.Quest="Other";
+        if (mode==="activation") props.strings.Use="Use this to cast its spell.";
+        if (mode==="duplicate") a.spellBook.push(523);
+        if (mode==="proc") props.dids.ProcSpell=522;
+        if (mode==="rare") props.ints.RareId=7;
+      }
+      return JSON.stringify(a);
+    }};
+    h.BuyFromVendor=(g,r)=>!!calls.push(["buy",g,r]);
+    step(100000);
+    m.pending.opened=true;
+    step(100500);
+    reply=true;
+    if (mode==="replaced") stock.itemGuid=91;
+    step(101500);
+    if (mode==="read") assert.equal(asked,1);
+    assert.equal(calls.filter(r=>r[0]==="buy").length,mode==="read"?1:0,mode);
+    if (mode==="read") {
+      assert.equal(m.pending.lesson,522);
+      assert.equal(m.metrics.purchases,0);
+      step(114000);
+      assert.equal(events.find(e=>e.type==="shop-survey").lessonPrice,8);
+    }
+  }
+});
+
+test("active casting can bid more on a new lesson while protecting supplies and ordinary currency",async()=>{
+  const {lessonOffer,lessonInterest}=await import("../rynth/cybernetic/player_book.js");
+  const h={TryGetKnownSpells:()=>[],UseObject:()=>{},CanUseObject:()=>false,BuyFromVendor:()=>{}};
+  const item={wcid:71,itemGuid:789,value:12,itemType:0x2000,stackSize:1};
+  const v={alternateCurrencyWcid:0,sellMultiplier:2,items:[item]};
+  const seen={at:9000,success:6,paidSamples:5,paidMana:24};
+  const db={spells:{511:seen}},pack={kits:12,staminaDoses:12,free:18,main:9,kitUses:150};
+  const shop={reserve:24,stats:{},lessons:new Map([[789,{sent:true,cost:24,wcid:71}]]),
+    inspector:{read:()=>({lesson:520,flags:4,requirements:[]})}};
+  const offer=(cash=48)=>lessonOffer(h,v,[],new Map(),{},pack,cash,shop,()=>false,()=>true,db,10000);
+  assert.equal(offer().order.cost,24);
+  assert.equal(offer(47),undefined);
+  assert.equal(shop.stats.lessonPrice,24);
+  shop.reserve=25;
+  assert.equal(offer(),undefined);
+  shop.reserve=24;
+  for (const key of ["kits","staminaDoses","free","main","kitUses"]) {
+    const old=pack[key];pack[key]=1;
+    assert.equal(offer(),undefined,key);
+    pack[key]=old;
+  }
+  for (const change of [{at:11000},{paidSamples:1},{paidMana:0},{failStreak:1},{success:2}])
+    assert.equal(lessonInterest(pack,{spells:{511:{...seen,...change}}},10000),false);
+  assert.equal(lessonInterest(pack,db,3610000),false);
+  v.alternateCurrencyWcid=89;
+  assert.equal(offer(),undefined);
+});
+
+test("a stocked caster can browse an unfamiliar nearby shop without waiting for an XP drought",()=>{
+  for (const mode of ["browse","unsafe","cooldown","far","no money","no experience","outdated","reserved","try later"]) {
+    const held=Array.from({length:12},(_,j)=>({guid:j+100,wcid:377,itemType:128,flags:0x10000,equipMask:0,stackSize:1}));
+    held.push({guid:89,wcid:311,itemType:32,equipMask:0,stackSize:12});
+    if (mode!=="no money") held.push({guid:88,wcid:312,itemType:64,equipMask:0,stackSize:100,value:100});
+    const rows={81:{flags:516,wcid:903,itemType:16,distance:mode==="far"?31:23,name:"Object"}};
+    if (mode==="unsafe") rows[2]={flags:20,wcid:981,distance:30,name:"2",level:32};
+    const {h,memory:m,step,c}=scene(rows,held);
+    h.GetPlayerId=()=>39;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:guid>=100?
+      {ints:{Structure:8},floats:{HealkitMod:1}}:guid===89?{ints:{BoosterEnum:4,BoostValue:6}}:{}});
+    h.TryGetPackRoom=()=>({freeItemSlots:20,main:{free:4}});
+    h.TryGetKnownSpells=()=>[381];
+    h.CanUseObject=()=>true;
+    m.progress=100900;
+    if (mode==="cooldown") m.cooldown.market=105000;
+    if (mode==="try later") m.cooldown.marketLesson=110000;
+    if (mode!=="no experience") m.magic.spells[381]={at:mode==="outdated"?200000:90000,success:12,paidSamples:10,paidMana:37};
+    if (mode==="reserved") c.interactions.lootTask=()=>true;
+    step(101000);
+    assert.equal(c.goal?.kind==="shop",mode==="browse",mode);
+    assert.equal(c.goal?.resupply,undefined);
+  }
+});
+
+function castingStudent() {
+  const f=student(), {memory,stats,skills,known}=f;
+  stats.unspentXp=3000;
+  memory.encounters.xp=600000;
+  const skill={training:2,base:8,current:13,ranks:0,nextCost:200};
+  skills[901]={...skill};
+  skills[903]={...skill,base:48,current:53,ranks:40,nextCost:800};
+  known.add(903);
+  const r={id:903,kind:"casting",level:stats.level,training:2,base:48,bonus:5,rank:40,
+    start:500,at:8000,n:8,tasks:{a:{n:5,xp:4,at:7000},b:{n:3,xp:3,at:8000}}};
+  memory.training={productivity:{"casting/903":{live:r}}};
+  return {...f,r};
+}
+
+test("reliable casting can support its own next rank and a limited start in a second trained school",()=>{
+  const f=castingStudent(),{policy,c,memory:m,stats:s}=f;
+  const ask=()=>advance(s,null,()=>false,policy.needs());
+  assert.deepEqual(policy.needs(),{"skills:903":1.25,"skills:901":1});
+  assert.equal(m.training.schoolFunds,undefined);
+  const p={kind:"raise",...ask()};
+  assert.equal(p.id,901);
+  policy.beforeRaise(p);
+  assert.equal(p.schoolTrial,"trial");
+  assert.deepEqual(m.training.schoolFunds.trial,{from:600000,initial:500,spent:200});
+  p.sent=c.now; c.now+=500;
+  s.unspentXp-=200;s.skills[901].ranks++;s.skills[901].base++;s.skills[901].nextCost=301;
+  policy.result(p,true);
+  assert.equal(m.training.returns["skills:901"].gain,1);
+  assert.deepEqual(f.attach().needs(),{"skills:903":1.25});
+  const main=ask();
+  assert.equal(main.id,903);
+  policy.beforeRaise(main);
+  assert.equal(main.schoolTrial,"active");
+  assert.equal(m.training.schoolFunds.active.spent,800);
+  assert.equal(f.attach().needs(),undefined);
+  s.unspentXp+=15000;
+  assert.equal(f.attach().needs(),undefined);
+  m.encounters.xp+=60;
+  assert.deepEqual(f.attach().needs(),{"skills:901":1});
+  assert.equal(f.calls.length,0);
+});
+
+test("practice funds require measured success, a fresh panel and permanent skill gains",()=>{
+  for (const mode of ["loss","earlier","bonus","sparse","expired","stale","narrow","unpaid","no sheet",
+      "duplicate","old level","lost sample","excess","overrun","costly","untrained","already","conflict","sunk","reserve","unlinked","disputed"]) {
+    const {c,skills,r,panel,known,policy,stats:s,memory:m}=castingStudent();
+    if (mode==="loss") r.tasks.a.xp=1;
+    if (mode==="earlier") r.at=11000;
+    if (mode==="bonus") skills[903].current++;
+    if (mode==="sparse") r.n=7;
+    if (mode==="expired") c.now+=3600001;
+    if (mode==="stale") r.tasks.b.at=300;
+    if (mode==="lost sample") Object.assign(r.tasks.b,{n:2,xp:2});
+    if (mode==="excess") r.tasks.b.n=4;
+    if (mode==="narrow") m.encounters.paid=8;
+    if (mode==="unpaid") m.encounters.xp=0;
+    if (mode==="no sheet") s.unspentXp=undefined;
+    if (mode==="duplicate") panel.push(panel[0]);
+    if (mode==="old level") r.level--;
+    if (mode==="overrun") m.training.schoolFunds={trial:{initial:12000,spent:0,from:500000}};
+    if (mode==="costly") skills[901].nextCost=501;
+    if (mode==="untrained") skills[901].training=1;
+    if (mode==="already") known.add(901);
+    if (mode==="conflict") panel.push({id:907,cost:1,description:"Cast spells on skills."});
+    if (mode==="sunk") m.training.returns={"skills:901":{training:2,n:4,gain:1}};
+    if (mode==="unlinked") panel.find(p=>p.id===901).description="Equipped things.";
+    if (mode==="disputed") panel.find(p=>p.id===901).disputed=true;
+    const weights=policy.needs(mode==="reserve"?{"skills:901":2}:undefined);
+    assert.equal(weights?.["skills:901"],undefined,mode);
+    if (["loss","earlier","bonus","sparse","expired","stale","narrow","unpaid","no sheet","duplicate","old level","lost sample","excess"].includes(mode))
+      assert.equal(weights,undefined,mode);
+    else assert.equal(weights?.["skills:903"],1.25,mode);
+  }
+});
+
+test("practice funds count a cheaper linked attribute once and never regenerate from another lookup",()=>{
+  const {stats:s,memory:m,policy,attach}=castingStudent();
+  s.attributes={7:{base:21,ranks:12,nextCost:38}};
+  m.training.returns={"attributes:7":{links:{901:{training:2,n:4,gain:2}}}};
+  const p=advance(s,null,()=>false,policy.needs(),m.training.returns);
+  assert.equal(p.via,901);
+  policy.beforeRaise(p);
+  assert.equal(m.training.schoolFunds.trial.spent,38);
+  policy.beforeRaise(p);
+  attach().needs();
+  assert.equal(m.training.schoolFunds.trial.spent,38);
+  assert.equal(m.training.schoolFunds.active,undefined);
+});
+
+test("a known stronger version gets a real trial and a pool bid only after observed use of the same effect",async()=>{
+  const {practiceNeeds,practiceChoice}=await import("../rynth/cybernetic/player_magic.js");
+  const {inqSkillForSchool}=await import("../scene3d/spell_range.js");
+  for (const mode of ["upgrade","reverse","untrained","too high","stale","no price","other school","target",
+      "different","same","unknown","short","harmful","wrong kind","no payment","too soon","cold","failed","expires"]) {
+    const cheap={id:381,kind:1,school:2,category:838,seconds:1200,power:15,listed:4,self:true,beneficial:true};
+    const next={...cheap,id:462,power:64,listed:28};
+    const later={...next,id:441,power:112,listed:37};
+    const h={GetPlayerId:()=>97,TryGetSelfEnchantments:()=>[],TryGetSpellRecord:()=>assert.fail()};
+    const id=inqSkillForSchool(cheap.school),skill={training:2,base:55};
+    const pool={current:19,max:19},stats={vitals:{5:pool},skills:{[id]:skill}};
+    const r={at:20000,attempts:9,success:9,paidSamples:9,paidMana:35,forms:{0:9}};
+    const db={spells:{381:r},effects:{}}, time=mode==="stale"?4005000:45000;
+    if (mode==="untrained") skill.training=1;
+    if (mode==="too high") next.listed=39;
+    if (mode==="no price") next.listed=null;
+    if (mode==="other school") next.school=1;
+    if (mode==="target") {next.self=false;next.targets=4;}
+    if (mode==="different") next.category++;
+    if (mode==="same") next.power=15;
+    if (mode==="unknown") next.power=null;
+    if (mode==="short") next.seconds=0;
+    if (mode==="harmful") next.beneficial=false;
+    if (mode==="wrong kind") next.kind=2;
+    if (mode==="no payment") r.paidSamples=0;
+    if (mode==="too soon") db.spells[next.id]={next:100000};
+    if (mode==="cold") delete db.spells[381];
+    if (mode==="failed") db.spells[next.id]={attempts:1,success:0,failStreak:1,at:30000};
+    if (mode==="expires") db.spells[next.id]={attempts:1,success:0,failStreak:1,at:30000};
+    const list=mode==="reverse"?[later,next,cheap]:[cheap,next];
+    const book={entries:new Map(list.map(s=>[s.id,s]))};
+    const pick=(now=time)=>practiceChoice(book,h,[],new Map(),stats,db,now)?.spell.id;
+    const ask=()=>practiceNeeds(db,book,stats,time)["vitals:5"];
+    assert.equal(ask(),["upgrade","reverse"].includes(mode)?1:undefined,mode);
+    assert.equal(pick(),381,mode);
+    pool.current=pool.max=28;
+    assert.equal(ask(),mode==="too high"?1:undefined,mode);
+    if (mode==="expires") assert.equal(pick(3700000),462);
+    if (!["upgrade","reverse"].includes(mode)) {
+      if (["too soon","failed","same","different","target","unknown","untrained"].includes(mode))
+        assert.equal(pick(),381,mode);
+      continue;
+    }
+    assert.equal(pick(),462);
+    pool.current=27;
+    assert.equal(pick(),381);
+    pool.current=28;
+    db.spells[462]={...r,at:42000,attempts:1,success:1,forms:{0:1},paidMana:11,paidSamples:1};
+    assert.equal(pick(),462);
+    db.effects["462/self"]={at:42000,until:90000};
+    assert.equal(pick(),undefined);
+    delete db.effects["462/self"];
+    db.spells[462].blocked={0:60000};
+    assert.equal(pick(),381);
+    book.entries.delete(462);
+    assert.equal(pick(),381);
+  }
+});
+
+test("an early renewal can yield to a stronger known spell without overwriting a live timer",async()=>{
+  const {practiceChoice}=await import("../rynth/cybernetic/player_magic.js");
+  const {inqSkillForSchool}=await import("../scene3d/spell_range.js");
+  const low={id:951,kind:1,school:3,category:859,seconds:1500,power:20,listed:6,self:true,beneficial:true};
+  const high={...low,id:952,power:42,listed:13};
+  const h={GetPlayerId:()=>99,TryGetSelfEnchantments:()=>rows};
+  const rows=[{family:859,spellId:951,casterGuid:99,isBeneficial:true,durationS:1500,remainingS:52}];
+  const stats={vitals:{5:{current:24,max:24}},skills:{[inqSkillForSchool(low.school)]:{training:2}}};
+  const book={entries:new Map([[951,low]])};
+  const r={at:21000,attempts:9,success:9,forms:{0:9},leadMs:55000};
+  const db={spells:{951:r},effects:{"951/self":{at:21000,until:1521000}}};
+  const pick=t=>practiceChoice(book,h,[],new Map(),stats,db,t);
+  assert.equal(pick(1469000).renew,52);
+  book.entries.set(952,high);
+  assert.equal(pick(1469000),undefined);
+  rows.length=0;
+  assert.equal(pick(1521001).spell.id,952);
 });

@@ -3,7 +3,7 @@ import { isEnvCellId } from "../nav_frame.js";
 import { hourly, measureRate, rateEstimate, REVIEW_MS } from "./player_economy.js";
 import { posterior } from "./player_risk.js";
 import { projectedLoss } from "./player_costs.js";
-import { portalView } from "./player_portals.js";
+import { portalView, supportsReturn } from "./player_portals.js";
 
 // An entrance is identified by the observed type AND its position.
 // A conflicting landing invalidates the old association. This book can
@@ -149,9 +149,7 @@ export function expeditionBook(c) {
     const appraised=m.portalFacts?.[key];
     const fresh=appraised?.wcid===r.wcid && appraised.at>s.lastPaid && c.now>=appraised.at &&
       c.now-appraised.at<=REVIEW_MS;
-    const evidence=s.returns>0 && s.paidReturns>=8 && s.paidInside>=120000 && s.paidLevel>0 &&
-      Math.abs(m.level-s.paidLevel)<=Math.max(1,s.paidLevel*.2);
-    const canRetry=evidence && !q.blocked && (recent || fresh) && q.value>0;
+    const canRetry=supportsReturn(s,m.level) && !q.blocked && (recent || fresh) && q.value>0;
     return {...q,canRetry,concern:s.withdrawals>0 || s.dry>0};
   }
   return {learn,quote};

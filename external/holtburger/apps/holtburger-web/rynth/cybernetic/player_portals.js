@@ -43,10 +43,17 @@ function properties(h,p,a) {
     ...(advertised!=null && {advertised})};
 }
 
+// A history worth comparing still has to pay for a fresh approach.
+// Share the evidence threshold with the expedition price calculation.
+export function supportsReturn(s,level) {
+  return s.returns>0 && s.paidReturns>=8 && s.paidInside>=120000 && s.paidLevel>0 &&
+    Math.abs(level-s.paidLevel)<=Math.max(1,s.paidLevel*.2);
+}
+
 export function portalAppraisals(c) {
   const h=c.bot.host, m=c.memory;
-  // One busy room can otherwise evict both the entrance that led to
-  // another hub and the evidence for its exits. Reserve space only
+  // A busy room can evict the evidence for a previous hunt or the
+  // entrance and exits of another interchange. Reserve space only
   // during eviction. No timestamp, access decision or route changes.
   function trim(rows,size=limit,added) {
     const keys=Object.keys(rows);
@@ -63,6 +70,18 @@ export function portalAppraisals(c) {
       keep.add(key);
       if (rows!==m.discovery?.openings)
         for (const [wcid,cell] of b.exits.slice(0,32)) keep.add("portal:"+wcid+":"+cell);
+    }
+    // A paid destination needs both the witnessed landing and its
+    // appraisal. An outdoor sighting is unnecessary for this return.
+    if (rows!==m.discovery?.openings) {
+      const hunts=Object.entries(m.expeditions || {}).filter(([key,s])=>{
+        if (!fresh(s.lastPaid) || !supportsReturn(s,m.level) || m.portalDenials?.[key]) return false;
+        const r=m.portals?.[key], a=m.portalFacts?.[key];
+        return r && a && a.wcid===s.wcid && fresh(a.at) && r.wcid===s.wcid && fresh(r.at) &&
+          r.cell===s.cell && r.visit?.at===s.at && fresh(s.at) &&
+          s.from?.objCellId && portalView(r.from) && distance(s.from,r.from)<3;
+      }).sort((a,b)=>b[1].lastPaid-a[1].lastPaid);
+      for (const [key] of hunts.slice(0,4)) keep.add(key);
     }
     // Save a few active outdoor sightings that may unlock soon.
     // Their level and the old position can only justify looking again.

@@ -42,6 +42,70 @@ function defences(panel,skills) {
   return found;
 }
 
+// Apply the same effect vocabulary as the training panel. A current
+// series of successful casts can support a new measurement even without
+// failures. The smaller trial is shared by every untried support skill.
+function supportSkills(panel) {
+  const roles=new Map(), seen=new Set();
+  if (!Array.isArray(panel) || panel.length>256) return [];
+  for (const item of panel) {
+    const {id,description,disputed}=item || {};
+    if (!valid(id) || seen.has(id) || typeof description!=="string" || description.length>2048) return [];
+    seen.add(id);
+    const role=effect(description);
+    if (!disputed && ["ability","equipment","protection"].includes(role))
+      roles.set(role,roles.has(role)?0:id);
+  }
+  return [...roles.values()].filter(Boolean);
+}
+
+const whole=n=>Number.isSafeInteger(n) && n>=0;
+function practiceFunds(kind,db,stats,previous) {
+  const active=kind==="active", entry=previous ?? {from:db.xp,spent:0,
+    initial:Math.floor(Math.min(stats.unspentXp/(active?3:6),db.xp/(active?200:1000)))};
+  if (![entry.from,entry.spent,entry.initial].every(whole) || entry.from>db.xp ||
+      entry.initial>entry.from/(active?200:1000)) return;
+  const available=entry.initial+Math.floor((db.xp-entry.from)/(active?12:60))-entry.spent;
+  // Untried support stays cheap relative to one typical paid encounter.
+  const cap=active?available:Math.min(available,db.xp/db.paid);
+  return {entry,limit:Math.min(cap,stats.unspentXp)};
+}
+
+function schoolOffers(c,roles,owned,reserved,offers) {
+  const {stats,now,memory:{encounters:db,training}}=c;
+  if (!whole(stats?.unspentXp) || !stats.unspentXp || !whole(db?.xp) || !db.xp ||
+      !whole(db.paid) || db.paid<24 || !training?.productivity) return;
+  const tried=new Set(), active=new Set();
+  for (const {live:r} of Object.values(training.productivity)) {
+    if (r?.kind!=="casting" || !valid(r.id)) continue;
+    tried.add(r.id);
+    const skill=stats.skills?.[r.id];
+    if (!(r.n>=8 && r.level===stats.level && r.training>=2 && r.training===skill?.training &&
+        r.rank===skill.ranks && r.base===skill.base && r.bonus===skill.current-skill.base &&
+        r.at>=r.start && r.start>=0 && r.at<=now && now-r.at<3600000 && now-r.start<7200000)) continue;
+    let n=0,success=0;
+    for (const task of Object.values(r.tasks || {})) {
+      if (!(task.at>=r.start && task.at<=r.at && now-task.at<3600000 &&
+          task.n>0 && task.xp>=0 && task.xp<=task.n)) continue;
+      n+=task.n;
+      success+=task.xp;
+    }
+    if (n>=8 && whole(r.n) && n<=r.n && success>=.75*n) active.add(r.id);
+  }
+  if (!active.size) return;
+  const known=owned();
+  for (const id of roles()) {
+    const key="skills:"+id, skill=stats.skills?.[id];
+    if (reserved?.[key] || !(skill?.training>=2 && whole(skill.ranks) && whole(skill.base) &&
+        valid(skill.nextCost)) || !active.has(id) && (tried.has(id) || known.has(id))) continue;
+    const returns=training.returns?.[key];
+    if (returns?.training===skill.training && returns.n>=3 && !(returns.gain>=.5*returns.n)) continue;
+    const kind=active.has(id)?"active":"trial";
+    const funds=practiceFunds(kind,db,stats,training.schoolFunds?.[kind]);
+    if (funds && skill.nextCost<=funds.limit) offers.set(key,{...funds,kind});
+  }
+}
+
 function usage(m,now) {
   let paid=0, mana=0;
   for (const r of Object.values(m.magic?.spells || {})) {
@@ -259,13 +323,18 @@ export function skillTraining(c,issue,owned) {
     }
     return {["skills:"+a.id]:1+fraction(mana,paid*pool)};
   }
-  let defencesAt, available;
-  function identify(mode) {
+  let defencesAt, available, schools;
+  function panelSkills() {
     if (!available || c.now<defencesAt || c.now-defencesAt>=60000) {
       const panel=h.TryGetPracticeSkills ? h.TryGetPracticeSkills() : h.TryGetTrainingOptions?.();
       available=defences(panel,c.stats.skills);
+      schools=supportSkills(panel);
       defencesAt=c.now;
     }
+    return schools;
+  }
+  function identify(mode) {
+    panelSkills();
     return available[mode];
   }
   // An established defence can earn ordinary upkeep through frequent
@@ -293,8 +362,12 @@ export function skillTraining(c,issue,owned) {
     }
     return result;
   }
-  function needs() {
+  const offers=new Map();
+  function needs(reserved) {
     let demand=conservation();
+    offers.clear();
+    schoolOffers(c,panelSkills,owned,reserved,offers);
+    for (const [key,bid] of offers) (demand ??= {})[key]=bid.kind==="active"?1.25:1;
     const db=m.encounters, now=c.now;
     for (const mode of deliveries) {
       const r=db?.exposure?.[mode], total=db?.streams?.["in."+mode];
@@ -337,6 +410,17 @@ export function skillTraining(c,issue,owned) {
     }
     return demand;
   }
-  return {observe,step,result,confirmed,needs,upkeep,beforeRaise:ranks.start,explore:ranks.explore,
+  function beforeRaise(p) {
+    ranks.start(p);
+    const bid=offers.get(p.via?"skills:"+p.via:p.key);
+    offers.clear();
+    if (!bid || !valid(p.cost) || p.cost>bid.limit || !["practice","indirect"].includes(p.basis)) return;
+    // Commit on issue. An interruption or an ambiguous receipt cannot
+    // mint a fresh trial. Only confirmed gains count as a return.
+    const funds=m.training.schoolFunds ??= {};
+    funds[bid.kind]={...bid.entry,spent:bid.entry.spent+p.cost};
+    p.schoolTrial=bid.kind;
+  }
+  return {observe,step,result,confirmed,needs,upkeep,beforeRaise,explore:ranks.explore,
     attack:protection.observe,costly:protection.costly};
 }
