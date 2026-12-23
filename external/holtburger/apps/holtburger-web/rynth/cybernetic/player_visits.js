@@ -750,8 +750,10 @@ export function portalVisits(c) {
       if (lead.opening) lead.scoutMs+=dt;
       else lead.walkMs+=dt;
     }
-    if (c.goal?.kind==="scout" && c.goal.frontier?.entrance===lead.key && c.goal.frontier.retrace)
-      lead.sidestepped=true;
+    if (c.goal?.kind==="scout" && c.goal.frontier?.entrance===lead.key) {
+      if (c.goal.frontier.retrace) lead.sidestepped=true;
+      if (c.goal.frontier.freshAdvance) lead.usedAdvance=true;
+    }
     const range=distance(pose,p),guard=lead.guard;
     if (guard) {
       // A second look needs an actual departure and a fresh return
@@ -1145,12 +1147,22 @@ export function portalVisits(c) {
       // can justify screening one shorter step after a measured loop.
       const vicinity=db.openings?.[lead.key];
       if (!rec && !lead.repeat && !lead.fieldSurvey && !lead.inspect && !lead.similar &&
-          !lead.sidestepped && !lead.checks && lead.closest>48 && r.d<=72 &&
+          !lead.sidestepped && !lead.usedAdvance && !lead.checks && lead.closest>48 && r.d<=84 &&
           outdoors(vicinity) && vicinity.triggerAt===vicinity.at && vicinity.inactiveAt==null &&
-          vicinity.at<=c.now && c.now-vicinity.at<=60000 && c.now-since>=12000 &&
+          vicinity.at<=c.now &&
           c.now-lead.at-lead.defending<=70000 && c.now-lead.start+20000<lead.budget &&
           sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 &&
-          c.lastPenalty===0 && m.vitae===0 && !m.pending) r.viewSince=since;
+          c.lastPenalty===0 && m.vitae===0 && !m.pending) {
+        if (r.d<=72 && c.now-vicinity.at<=60000 && c.now-since>=12000) r.viewSince=since;
+        // A long approach can run out of full-length steps just before
+        // the entrance comes into view. The evidence here is an actual
+        // advance since the last interruption, never a remembered path.
+        else if (lead.opening===vicinity && lead.appraised===m.portalFacts[r.key].at &&
+            vicinity.at>=0 && c.now-vicinity.at<=6*3600000 && Math.abs(vicinity.z-pose.z)<=6 &&
+            lead.initial-lead.best>=144 && r.d<=lead.closest+6 &&
+            lead.at>(lead.interrupted ?? lead.start) && lead.at<=c.now && c.now-lead.at<=12000)
+          r.freshAdvance=true;
+      }
       if ((r.retraceSince!=null || returning || advanced) && !lead.sidestepped && !lead.checks &&
           lead.closest>144 && r.d<=lead.best+72 && c.now-since>=12000 &&
           c.now-lead.at-lead.defending<=70000 && c.now-lead.start+20000<lead.budget &&

@@ -32197,3 +32197,105 @@ test("short losses of selection leave defence voluntary and preserve one measure
     c.detach();
   }
 });
+
+test("a distant untried search can use one recent advance to inspect a shorter walking option",()=>{
+  for (const mode of ["clear","far side","short trip","already close","distant","old","moved","changed",
+      "passive","denied","height","inactive","hurt","tired","combat","gap","stale","busy","unresolved",
+      "penalty","checked","reverse","interrupted","spent"]) {
+    const start=mode==="short trip"?180:300;
+    const final=mode==="already close"?48:mode==="distant"?85:mode==="far side"?78:68;
+    const {c,pose,now,step,record,key,calls,events,memory:m}=searchField(0,start);
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const v=c.voyages;
+    const direction=()=>v.direction(pose,[],c.interactions.model.eligibleOpening);
+    if (mode!=="passive") record.triggerAt=record.at;
+    if (mode==="old") record.at=record.triggerAt=m.portalFacts[key].at=now-7*3600000;
+    step(now);
+    assert.equal(v.searchKey(),key,mode);
+    function move(d,ms=1000) {
+      c.now+=ms;
+      const p=worldToOutdoorCell(x-start+d,y,pose.z);
+      Object.assign(pose,{objCellId:p.lb,x:p.x,y:p.y});
+      v.observe(pose,1,1,true);
+    }
+    for (let d=start-8;d>final;d-=8) move(d);
+    move(final);
+    if (mode==="checked") v.checkOpening({...record,kind:"portal",guid:48,distance:43,at:c.now},key,"company");
+    if (mode==="spent") c.goal.frontier={entrance:key,viewStep:41,freshAdvance:true};
+    if (mode==="moved") m.discovery.openings[key]={...record};
+    if (mode==="changed") m.portalFacts[key].at++;
+    if (mode==="height") record.z+=12;
+    if (mode==="inactive") record.inactiveAt=c.now;
+    if (mode==="denied") m.portalDenials={[key]:{at:c.now,reason:"quest-required"}};
+    if (mode==="busy") m.pending={kind:"equip"};
+    if (mode==="penalty") m.vitae=5;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="stale") for (let i=0;i<13;i++) move(final);
+    if (mode==="reverse") move(83);
+    if (mode==="interrupted") {c.now+=1000;v.observe(pose,1,1,false);}
+    c.now+=mode==="gap"?4000:1000;
+    v.observe(pose,mode==="hurt"?.93:1,mode==="tired"?.72:1,mode!=="combat");
+    const lead=direction();
+    assert.equal(!!lead?.freshAdvance,mode==="clear" || mode==="far side",mode);
+    assert.equal(lead?.viewSince,undefined,mode);
+    assert.deepEqual(calls,[]);
+    assert.equal(Object.keys(m.portals).length,0);
+    assert.equal(events.filter(e=>e.type==="entrance-search").length,1);
+    c.detach();
+  }
+});
+
+test("a measured advance can shorten a failed approach without replacing a clear full step",()=>{
+  for (const mode of ["closer","long","no track","busy","hazard","danger","warned","narrow","blocked","group",
+      "guid","interaction","contact","street","recent","on trail","unresolved","too far","in range",
+      "clear step","full sight","better walk","no proof","recovery","supplier","survey","inspection","return"]) {
+    const {m,pose,now}=openMargins(),[x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const d=mode==="too far"?85:mode==="in range"?48:mode==="long"?78:68;
+    const lead={key:"observed",repeat:false,x:x-d,y,d,freshAdvance:true};
+    const first={...pose,kind:"scout",bearing:Math.PI/2,y:pose.y+54,distance:54,score:2};
+    const options=[first],a=interruptedApproaches(),track=mode==="no track"?[]:[{at:now,xy:[x,y]}];
+    if (mode==="clear step") options.push({...pose,kind:"scout",x:pose.x-14,score:10});
+    if (mode==="full sight") options.push({...pose,kind:"scout",x:pose.x-25,score:10});
+    if (mode==="better walk") options.push({...pose,kind:"scout",x:pose.x-54,score:10});
+    if (mode==="no proof") delete lead.freshAdvance;
+    if (mode==="recovery") lead.continuing=true;
+    if (mode==="supplier") lead.supplier=true;
+    if (mode==="survey") lead.allowance=1000;
+    if (mode==="inspection") lead.inspect=true;
+    if (mode==="return") lead.repeat=true;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="street") first.streetStep=true;
+    if (mode==="busy") a.offsetSteps(now-10000,pose,first,()=>[]);
+    const threats=mode==="danger"?[{...pose,x:pose.x-57}]:[];
+    let calls=0;
+    function refine(points) {
+      calls++;
+      assert.ok(points.length<=12);
+      const q={...points[2],kind:"scout",distance:36,score:2};
+      if (mode==="hazard") q.hazard=true;
+      if (mode==="warned") m.danger[tile(q)]=now+1000;
+      if (mode==="narrow") q.narrow=true;
+      if (mode==="group") q.closeGroup=true;
+      if (mode==="guid") q.guid=3;
+      if (mode==="interaction") q.interaction=true;
+      if (mode==="contact") q.contact=true;
+      if (mode==="recent") m.visits[tile(q)]=now-1000;
+      if (mode==="on trail") track.push({at:now-500,xy:worldXY(q.objCellId,q.x,q.y)});
+      return [q];
+    }
+    const offsetSteps=g=>a.offsetSteps(now,pose,g,refine);
+    const result=frontierChoice(first,options,m,pose,now,g=>mode!=="blocked" || g===first,
+      lead,undefined,threats,{track,offsetSteps});
+    const accepted=mode==="closer" || mode==="long";
+    assert.equal(!!result.frontier?.freshAdvance,accepted,mode);
+    assert.equal(result.frontier?.circuit,undefined);
+    assert.equal(result.frontier?.retrace,undefined);
+    if (accepted) {
+      assert.ok(result.frontier.viewStep>=24 && result.frontier.viewStep<=48);
+      assert.equal(result.kind,"scout");
+      assert.equal(result.frontier.entrance,lead.key);
+      assert.equal(offsetSteps(first),undefined);
+    } else assert.equal(result,options.at(-1),mode);
+    if (options.length>1) assert.equal(calls,0);
+  }
+});

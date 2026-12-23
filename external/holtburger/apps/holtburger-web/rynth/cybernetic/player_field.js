@@ -1340,20 +1340,22 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       }
     }
   }
-  // A full step can take the walker out of sight, then the next one
-  // brings it back to the same spot. Only consider a shorter step
-  // into viewing range when ordinary headings made no headway.
-  if (lead?.viewSince>=0 && lead.key && !lead.repeat && !lead.continuing && !lead.transfer &&
+  // A full step can take the walker back out of sight. Check the same
+  // shorter headings after a recent long advance or a measured loop.
+  const advanceView=lead?.freshAdvance && before<=84 && track?.length>0;
+  if ((advanceView || lead?.viewSince>=0 && before<=72) &&
+      lead.key && !lead.repeat && !lead.continuing && !lead.transfer &&
       !lead.inspect && !lead.supplier && !lead.fieldReturn && !lead.allowance && !bend && !line &&
-      before>48 && before<=72 && !detail?.crossing &&
+      before>48 && !detail?.crossing &&
       (!choice || detail.gain<8 && gap(...position(choice))>48) &&
       first.kind==="scout" && !first.relief && !first.emptySearch && !first.streetStep && !first.departure &&
-      context.offsetSteps && walkedCircuit(track,now,Math.max(lead.viewSince,m.metrics?.lastXpMs || 0),x,y)) {
+      context.offsetSteps && (advanceView || walkedCircuit(track,now,Math.max(lead.viewSince,m.metrics?.lastXpMs || 0),x,y))) {
     const closer=offsetStep(first,true);
     if (closer) {
       const d=gap(...position(closer));
       choice=closer;
-      detail={entrance:lead.key,gain:Math.round(before-d),changed:true,retrace:true,circuit:true,
+      detail={entrance:lead.key,gain:Math.round(before-d),changed:true,
+        ...(advanceView ? {freshAdvance:true} : {retrace:true,circuit:true}),
         offset:true,viewStep:Math.round(d)};
     }
   }
