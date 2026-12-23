@@ -115,3 +115,45 @@ class ClosedEvidence(unittest.TestCase):
         self.assertEqual(result["recallConfirmed"], 1)
         self.assertNotIn("portalGoalArrivals", result)
         self.assertEqual([result[k] for k in ("samples", "fieldSamples", "attacked")], [2, 1, 1])
+
+    def test_recovery_is_not_another_loss_or_a_second_clock(self):
+        events = [
+            ("outcome", dict(kind="scout", outcome="timeout", duration=5200)),
+            ("outcome", dict(kind="scout", outcome="blocked", duration=4000)),
+            ("outcome", dict(kind="talk", outcome="timeout", duration=3000)),
+            ("outcome", dict(kind="PRIVATE", outcome="timeout", duration=2000)),
+            ("outcome", dict(kind="portal", outcome="timeout", duration=4000)),
+            ("pressure-hop", dict(clear=False, obstacle="grade", note="PRIVATE")),
+            ("pressure-hop", dict(clear=True, sent=True)),
+            ("pressure-hop", dict(clear=True, sent=False)),
+            ("decision", dict(kind="scout", crowdCrossings=0)),
+            ("decision", dict(kind="revisit", crowdCrossings=2)),
+        ]
+        result = report.packet([report.aggregate(events, totals(death=6000, travel=0))])
+        self.assertNotIn("PRIVATE", json.dumps(result))
+        r = result["windows"][0]
+        self.assertEqual((r["activeSec"], r["deathSec"], r["losses"]), (15, 6, 0))
+        self.assertEqual((r["scoutTimeout"], r["talkTimeout"], r["scoutBlocked"]), (1, 1, 1))
+        self.assertEqual((r["blockedSec"], r["timeoutSec"], r["portalOtherEnd"]), (4, 8, 1))
+        self.assertEqual((r["hopChecks"], r["hopGrade"], r["hopSent"]), (3, 1, 1))
+        self.assertEqual((r["crowdWalks"], r["projectedPasses"]), (2, 2))
+        for bad in (True, -5, "PRIVATE"):
+            with self.assertRaises(ValueError):
+                report.aggregate([("outcome", dict(kind="scout", outcome="timeout", duration=bad))], totals())
+            with self.assertRaises(ValueError):
+                report.aggregate([("decision", dict(kind="scout", crowdCrossings=bad))], totals())
+
+    def test_skill_notices_and_refusals_are_subsets_without_identifiers(self):
+        notice = dict(kind="study", useDone=True, retained=True, studyNotice=True,
+                      mentionsSkill=True, studySkill=987654321, name="PRIVATE")
+        events = [("unconfirmed", {**notice, **change}) for change in
+                  ({}, {"untrained":987654321}, {"interrupted":True}, {"retained":False},
+                   {"studySkill":None, "untrained":987654321}, {"errorCode":7})]
+        events.extend([("confirmed", notice), ("unconfirmed", dict(kind="cast", refused=True)),
+                       ("unconfirmed", dict(kind="cast")), ("confirmed", dict(kind="cast"))])
+        result = report.packet([report.aggregate(events, totals())])
+        r = result["windows"][0]
+        self.assertEqual((r["studySkillNotice"], r["studyConfirmed"], r["studyUnconfirmed"]), (2, 1, 6))
+        self.assertEqual((r["castRefused"], r["castConfirmed"], r["castUnconfirmed"]), (1, 1, 2))
+        self.assertNotIn("PRIVATE", json.dumps(result))
+        self.assertNotIn("987654321", json.dumps(result))

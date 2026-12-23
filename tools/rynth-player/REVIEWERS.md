@@ -21,6 +21,8 @@ evidence = packet([window(db, earlier, middle), window(db, middle, latest)])
 
 The operator keeps journal sequence numbers, raw observations and identity on the local machine. The module contains no network client and makes no purchases. It provides fixed-choice diagnostic questions for Jev and a separate synthetic test prompt for DeepSeek. A direct review uses the same anonymous packet for both. Each reviewer works independently, with no tools. Keep this separate from the Pi workflow below.
 
+Only `losses` counts new deaths. `deathSec` can include recovery from an earlier interval, and `combatSec` can include time under attack or in flight. For travel delays, compare `blockedSec` and `timeoutSec` separately. Both overlap time already counted in the activity totals. A planned close approach, a rejected jump and a jump request are observations at different stages. None confirms the player moved.
+
 When monitoring at a 21½-minute cadence, read the completed interval and both fresh reviews before drawing conclusions. Verify each claim against local evidence. For example, a spent charge can have an unknown healing effect. A blocked approach can end before any interaction was issued. An arrival alone can follow a recall. Record both receipts, cost, the test result and a decision privately. Mark any deferral as missing, check the same evidence when allowed and avoid billing a second time for an answered request.
 
 Reviewers have no role in play. Keep the opt-out, restricted endpoints, reserve checks, pacing, shared ledgers and memory guard in force. Never forward a review, route, external facts or game instructions to the player.

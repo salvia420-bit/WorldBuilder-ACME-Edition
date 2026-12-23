@@ -14,7 +14,7 @@ EVENTS = (
     'decision', 'outcome', *RESULTS, 'portal-contact',
     'portal-availability', 'entrance-search', 'entrance-search-end', 'arrival',
     'portal-appraisal', 'interior-start', 'practice-end', 'transfer-learned',
-    'transfer-field', 'interior-result'
+    'transfer-field', 'interior-result', 'pressure-hop'
 )
 
 
@@ -85,9 +85,14 @@ def aggregate(events, totals):
             counts['lostInGroup'] += int((last.get('close') or 0) >= 2)
             hits = (i for i in e.get('incoming', []) if i.get('outcome') == 'hit')
             counts['recentMagicAtLoss'] += int(any(i.get('mode') == 'magic' for i in hits))
-        elif kind == 'outcome' and e.get('outcome') == 'blocked' and e.get('kind') in APPROACHES:
-            counts[e['kind'] + 'Blocked'] += 1
-            counts['blockedMs'] += natural(e.get('duration', 0))
+        elif kind == 'outcome' and e.get('kind') in APPROACHES and e.get('outcome') in ('blocked', 'timeout'):
+            result = e['outcome']
+            counts[e['kind'] + result.title()] += 1
+            counts[result + 'Ms'] += natural(e.get('duration', 0))
+        elif kind == 'pressure-hop':
+            counts['hopChecks'] += 1
+            counts['hopGrade'] += int(e.get('clear') is False and e.get('obstacle') == 'grade')
+            counts['hopSent'] += int(e.get('clear') is True and e.get('sent') is True)
         elif kind == 'outcome' and e.get('kind') == 'portal':
             if e.get('outcome') == 'success':
                 counts['portalSuccess'] += 1
@@ -129,29 +134,43 @@ def aggregate(events, totals):
         elif kind == 'decision':
             if e.get('kind') in DECISIONS:
                 counts[e['kind'] + 'Decisions'] += 1
+            if e.get('kind') in ('scout', 'revisit') and 'crowdCrossings' in e:
+                counts['crowdWalks'] += 1
+                counts['projectedPasses'] += natural(e['crowdCrossings'])
         elif kind in RESULTS and e.get('kind') in ACTIONS:
             counts[e['kind'] + RESULTS[kind]] += 1
             if e.get('kind') == 'heal' and kind == 'unconfirmed' and e.get('chargeSpent'):
                 counts['healSpentUnconfirmed'] += 1
+            if kind == 'unconfirmed' and e.get('kind') == 'cast' and e.get('refused') is True:
+                counts['castRefused'] += 1
+            if (kind == 'unconfirmed' and e.get('kind') == 'study' and
+                    all(e.get(flag) is True for flag in ('useDone', 'retained', 'studyNotice', 'mentionsSkill')) and
+                    not any(e.get(flag) for flag in ('interrupted', 'errorCode', 'refused')) and
+                    bool(e.get('untrained')) != bool(e.get('studySkill'))):
+                counts['studySkillNotice'] += 1
     if any(t[key] != counts[metric] for key, metric in TOTALS.items()):
         raise ValueError("journal and interval totals disagree")
-    if counts['blockedMs']:
-        counts['blockedSec'] = round(counts.pop('blockedMs') / 1000)
+    for key in ('blocked', 'timeout'):
+        if counts[key + 'Ms']:
+            counts[key + 'Sec'] = round(counts.pop(key + 'Ms') / 1000)
     stats = {key + 'Sec': round(t[key] / 1000) for key in DURATIONS}
     stats['activeSec'] = round(t['ms'] / 1000)
+    stats['losses'] = t['deaths']
     return {**stats, **{k: natural(v) for k, v in counts.items() if v}}
 
 
 METRICS = frozenset('''
     activeSec travelSec combatSec deathSec resupplySec lootSec recoverySec
-    fieldSamples blockedSec
+    fieldSamples blockedSec timeoutSec hopChecks hopGrade hopSent
+    crowdWalks projectedPasses castRefused studySkillNotice
     samples occupied peers attacked critical locks ratedLocks nearLocks highLocks groupLocks
     allXp paid directXp bestXp escapes losses lostFleeing lostInGroup recentMagicAtLoss
     searchStarts searchEnds stalled stalledNoCheck inspections disabled restored contacts
     portalGoalArrivals indoorStarts portalSuccess portalUnsafe portalOtherEnd
     practiceInterrupted sessionStarts healSpentUnconfirmed
     indoorResults indoorPaid interchanges mostOptions mostUntried followups
-'''.split()) | {name + 'Blocked' for name in APPROACHES} | {name + 'Decisions' for name in DECISIONS} | {
+'''.split()) | {name + end for name in APPROACHES for end in ('Blocked', 'Timeout')} | {
+    name + 'Decisions' for name in DECISIONS} | {
     name + end for name in ACTIONS for end in RESULTS.values()
 }
 
@@ -166,8 +185,12 @@ def packet(rows):
         'Chronological complete windows, last is the subject. Absent counters zero. '
         'Active time excludes downtime. Times in seconds are rounded. Sample counts measure observations. '
         'FieldSamples are snapshots with exposure data. Attacked and peers count those snapshots. '
-        'BlockedSec is overlapping time on blocked approaches. A charged unconfirmed heal spent a unit. '
-        'Its effect is unknown. Order and receipt counts are independent. '
+        'Losses counts new deaths. DeathSec includes recovery carried from earlier windows. '
+        'CombatSec includes pressure and fleeing. BlockedSec and timeoutSec are separate approach outcomes '
+        'that overlap the activity clock. HopGrade counts rejected slopes, hopSent requests only. '
+        'ProjectedPasses estimates approaches within 14m on crowdWalks, not actual contacts. '
+        'CastRefused and studySkillNotice (acknowledged, retained lesson) are subsets of unconfirmed. '
+        'A charged unconfirmed heal spent a unit. Order and receipt counts are independent. '
         'Near/high locks use estimates at 80-120% or above 120% of player level. '
         'Paid counts direct rewards. BestXp is a single reward. Searches, issues and results can cross boundaries. '
         'Inspections, contacts, portal-goal arrival and indoor starts are distinct unpaired counts. '
@@ -185,7 +208,8 @@ def choice(question, **options):
 QUESTIONS = {
     'signal': choice(
         'For a developer reviewing the latest window, pick the most consequential observable symptom '
-        'relative to prior windows. Normalize rates by exposure. Do not advise play.',
+        'relative to prior windows. Normalize rates by exposure. Treat a loss as new only for positive losses. '
+        'Consider blocked and timed-out approaches together. Do not advise play.',
         loss='Losses with exposure or interrupted recovery.',
         travel='Travel dominates with little direct reward per active second.',
         entry='Repeated searches close without an observed check or contact.',
