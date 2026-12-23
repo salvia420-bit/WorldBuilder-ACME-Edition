@@ -27486,3 +27486,215 @@ test("a residual turn needs the live penalty and no creature in the full warning
     c.detach();
   }
 });
+
+test("a blocked first bearing cannot hide a usable older approach behind it in the same search",()=>{
+  for (const mode of ["ready","west blocked","tried","gap","danger","disconnected","new ground","recent","unknown",
+      "narrow","supplies","not ranked","too few turns","past limit","second look"]) {
+    const {m,now,pose,north}=openMargins(), a=interruptedApproaches();
+    if (mode==="new ground") pose.y+=50;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const point=(dx,dy=0)=>{
+      const p=worldToOutdoorCell(x+dx,y+dy,pose.z);
+      return {objCellId:p.lb,x:p.x,y:p.y,z:p.z};
+    };
+    const since=now-420000;
+    for (let i=-11;i<=11;i++) {
+      if (i<0 && mode==="disconnected" || i===-4 && mode==="gap") continue;
+      const p=point(24*i);
+      if (mode==="unknown" && i<0) {
+        const b=p.objCellId>>>16;
+        if (b!==pose.objCellId>>>16) m.discovery.blocks.words[b>>>5]&=~(1<<(b&31));
+      }
+      m.visits[tile(p)]=mode==="recent" && i<0?since+500:since-500;
+    }
+    if (mode==="danger") m.danger[tile(point(-120))]=now+120000;
+    m.discovery.blocks.last=m.metrics.lastXpMs=since;
+    const east={kind:"scout",...point(48)},west={kind:"scout",...point(-48),score:-32};
+    if (mode==="narrow") west.narrow=true;
+    if (mode==="supplies") west.relief=true;
+    const free={...north,score:90};
+    const foe={...point(54),guid:97,wcid:31,kind:"creature"};
+    const track=t=>Array.from({length:49},(_,j)=>({at:t-(48-j)*2400,
+      xy:[x+8*(8-Math.abs(8-j%16)),y]}));
+    const choose=(t,valid=()=>true)=>{
+      const options=[free];
+      if (mode==="past limit") for (let n=0;n<32;n++) options.push({...free});
+      if (mode!=="not ranked") options.push(west);
+      if (mode==="new ground") options.push({...free,...point(0,49)});
+      return a.departure(t,pose,free,options,m,track(t),null,valid);
+    };
+    for (const t of [now-68000,now]) {
+      if (mode==="too few turns" && t<now) continue;
+      a.mark(t-42000,pose,east,[foe]);
+      a.mark(t-30000,pose,east,[foe]);
+      if (mode==="tried") a.mark(t-10000,pose,west,[{...foe,...point(-54),guid:98}]);
+      if (t<now) choose(t);
+    }
+    const before=structuredClone(m);
+    const picked=choose(now,q=>q!==west || mode!=="west blocked");
+    if (mode==="ready" || mode==="second look") {
+      assert.equal(tile(picked),tile(west),mode);
+      assert.ok(picked.detourHeading.backtrack>0);
+      assert.ok(picked.detourHeading.checked>1);
+      assert.equal(picked.guid,undefined);
+      if (mode==="second look") {
+        const next=choose(now+3000,q=>q!==west);
+        assert.equal(next?.detourHeading?.backtrack,undefined);
+        assert.equal(choose(now+5000)?.detourHeading?.backtrack,undefined);
+      }
+    } else {
+      assert.equal(picked?.detourHeading?.backtrack,undefined,mode);
+      if (mode==="new ground") assert.notEqual(picked.objCellId>>>16,pose.objCellId>>>16);
+    }
+    assert.deepEqual(m,before);
+  }
+});
+
+function quietPeerHistory(row,now) {
+  const v=row.v;
+  v[0]=26; v[1]=v[6]=25; v[4]=1; v[5]=180000; v[8]=170000; v[7]=72000;
+  v[9]=50; v[13]=84; v[31]=40;
+  for (const source of Object.values(row.sources)) source[6]=40;
+  row.at=now-3600000;
+}
+
+test("unpaid contacts cost time and payout without counting as deaths or proof of survival",()=>{
+  for (const [style,channel] of [[2,"melee"],[4,"missile"],[8,"magic"]]) {
+    const {m,p,s,row,v,now}=observedPeer(style,channel);
+    quietPeerHistory(row,now);
+    p.distance=54;
+    s.stock=14;
+    const original=structuredClone({m,p,s});
+    const first=recoveryChallenge(m,p,s);
+    assert.equal(first?.lost,1);
+    assert.equal(first?.paid,25);
+    assert.equal(first?.recovery,s.vitae);
+    assert.deepEqual({m,p,s},original);
+    v[0]++;v[4]++;v[5]+=5000;
+    const second=recoveryChallenge(m,p,s);
+    assert.ok(second.rate<first.rate);
+    m.economy.lossMs*=2;
+    assert.ok(recoveryChallenge(m,p,s).rate<second.rate);
+    v[0]++;v[4]++;
+    assert.equal(recoveryChallenge(m,p,s),undefined);
+  }
+});
+
+test("only very low measured pressure and complete outcomes can extend a recovery test",()=>{
+  for (const mode of ["contact","low stock","held","above","far","slow","recent","aged","lost tally",
+    "unpaid win","few measured","incomplete","retreat","death","danger","spike","attrition","other style",
+    "undisclosed","weak odds","credit","unconfirmed","estimate","variable","poor","high price","unpaid spike"]) {
+    const {m,p,s,row,v,now}=observedPeer();
+    quietPeerHistory(row,now);
+    p.distance=mode==="unpaid spike"?35:54;
+    s.stock=14;
+    if (mode==="contact") v[13]=1;
+    if (mode==="low stock") s.stock=11;
+    if (mode==="held") m.cooldown.recoveryTrial=now+100;
+    if (mode==="above") p.level=row.enemy=m.level+1;
+    if (mode==="far") p.distance=60.01;
+    if (mode==="slow") s.walk=230;
+    if (mode==="recent") m.recentDeaths=[now-800000];
+    if (mode==="aged") row.at=now-8*3600000;
+    if (mode==="lost tally") v[4]=0;
+    if (mode==="unpaid win") v[6]--;
+    if (mode==="few measured") row.paidMeasured=2;
+    if (mode==="credit") row.paidMeasured=27;
+    if (mode==="incomplete") row.sources.melee[7]--;
+    if (mode==="retreat") {v[4]=0;v[2]=1;}
+    if (mode==="death") {v[4]=0;v[3]=1;}
+    if (mode==="danger") v[12]=1;
+    if (mode==="spike" || mode==="unpaid spike") row.sources.melee[6]=v[31]=130;
+    if (mode==="attrition") v[9]=90;
+    if (mode==="other style") {
+      const other=m.encounters.profiles[p.wcid+"/8"]=structuredClone(row);
+      other.v[4]=0;other.v[3]=1;
+    }
+    if (mode==="undisclosed") delete row.sources;
+    if (mode==="weak odds") {v[0]=14;v[1]=v[6]=13;}
+    if (mode==="unconfirmed") s.vitae=6;
+    if (mode==="estimate") {p.estimate=p.level;delete p.level;}
+    if (mode==="variable") m.types[p.wcid].variable=true;
+    if (mode==="poor") v[7]=100;
+    if (mode==="high price") m.economy.lossMs=100000000;
+    assert.equal(recoveryChallenge(m,p,s),undefined,mode);
+  }
+});
+
+test("a measured recovery approach beyond the ordinary buffer still needs live isolation and a clear retreat",()=>{
+  for (const mode of ["ready","company","ordinary","estimate","low stock","warning","slow","costly","changed","used"]) {
+    const {actor,c,start,now,memory:m,rows,h,step,combat,pose}=readyForRetest();
+    const r=m.encounters.profiles[actor.wcid+"/2"];
+    if (mode!=="ordinary") quietPeerHistory(r,now);
+    actor.distance=mode==="slow"?55:49;
+    c.pack=()=>({free:17,kitUses:mode==="low stock"?10:15});
+    if (mode==="company") rows[29]={...actor,wcid:990,distance:44};
+    if (mode==="estimate") delete actor.level;
+    if (mode==="warning") m.cooldown["risk:"+actor.wcid]=now+10000;
+    if (mode==="costly") m.economy.lossMs=100000000;
+    start();
+    const eligible=mode==="ready" || mode==="changed" || mode==="used";
+    assert.equal(!!c.goal?.challenge?.recovery,eligible,mode);
+    if (eligible) {
+      assert.equal(c.goal.challenge.lost,1);
+      assert.equal(m.cooldown.recoveryTrial,now+REVIEW_MS);
+      if (mode==="changed" || mode==="used") {
+        if (mode==="changed") h.TryGetVitae=()=>.86;
+        else c.pack=()=>({free:17,kitUses:11});
+        actor.distance-=25; pose.x+=25;
+        step(now+600);
+        assert.equal(combat.allowTarget(actor.guid,actor.distance),false);
+        assert.ok(!c.goal?.challenge);
+      }
+    }
+    c.detach();
+  }
+});
+
+test("an estimated recovery match can justify one passing recheck without borrowing a level or a lock",()=>{
+  for (const mode of ["clear","refused","unprofitable","group","changed","short","too far","danger",
+      "time","recovery limit","reading","broken","once","lost","stale","busy","moved"]) {
+    const {c,memory:m,ids,combat,h,tick,actor,now,rows}=readyForRetest();
+    const row=m.encounters.profiles[actor.wcid+"/2"];
+    quietPeerHistory(row,now);
+    delete actor.level;
+    actor.distance=49;
+    c.pack=()=>({free:16,kitUses:mode==="short"?7:17});
+    tick(now);
+    assert.deepEqual(ids,[actor.guid],mode);
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:false});
+    c.now=now+250;
+    c.encounters.event({kind:K.OBJECT_APPRAISED,u32:actor.guid});
+    if (mode==="unprofitable") row.v[7]=100;
+    if (mode==="group") rows[779]={...actor,wcid:781,level:33,distance:47};
+    if (mode==="too far") actor.distance=63;
+    if (mode==="danger") row.v[12]=1;
+    if (mode==="time") m.cooldown.recoveryTrial=now+10000;
+    if (mode==="recovery limit") h.TryGetVitae=()=>.84;
+    if (mode==="reading") actor.level=25;
+    if (mode==="once") m.encounters.rechecks={sent:1,readings:0,samples:0,last:now};
+    if (mode==="stale") row.at=now-15*3600000;
+    if (mode==="busy") h.GetBusyState=()=>true;
+    if (mode==="moved") actor.distance=21;
+    for (let dt=500;dt<=5000;dt+=500) {
+      if (mode==="broken" && dt>=1500 && dt<=3000) continue;
+      if (mode==="lost" && dt===2000) delete rows[actor.guid];
+      if (mode==="lost" && dt===2500) rows[actor.guid]=actor;
+      tick(now+dt);
+    }
+    if (mode==="changed") h.TryGetVitae=()=>.93;
+    if (mode==="refused") h.RequestId=()=>false;
+    tick(now+5500);
+    assert.equal(ids.filter(g=>g===actor.guid).length,mode==="clear"?2:1,mode);
+    if (mode==="clear") {
+      assert.equal(m.encounters.rechecks.sent,1);
+      assert.equal(c.measured(actor.guid),undefined);
+      assert.equal(combat.allowTarget(actor.guid,actor.distance),false);
+      assert.equal(c.goal,undefined);
+      assert.equal(m.cooldown.recoveryTrial,undefined);
+      for (let dt=6000;dt<=12000;dt+=500) tick(now+dt);
+      assert.deepEqual(ids,[actor.guid,actor.guid]);
+    }
+    c.detach();
+  }
+});

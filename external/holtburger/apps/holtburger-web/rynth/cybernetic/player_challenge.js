@@ -119,21 +119,29 @@ export function challengeFor(range,p,m) {
 // below the player's own level. This never raises the general ceiling
 // or refreshes an old profile. A new exchange writes its own record.
 export function recoveryChallenge(m,p,state) {
+  return recoveryQuote(m,p,state,p.level);
+}
+// Before a direct reading, the only question is whether another
+// appraisal would be useful. Never return a target or a quoted level.
+export function recoveryInquiry(m,p,state) {
+  return !p.level && !!recoveryQuote(m,p,state,p.estimate);
+}
+function recoveryQuote(m,p,state,enemy) {
   const {now,mode,vitae,health,stamina,stock,walk}=state;
   const db=m.encounters, e=m.economy, level=m.level, id=p.wcid;
   const last=Math.max(e?.productive ?? 0,m.strategy?.lastPaid ?? 0);
   if (!(Number.isSafeInteger(vitae) && m.vitae===vitae && vitae>0 && vitae<15 &&
       health>=.98 && health<=1 && stamina>=.9 && stamina<=1 && stock>=6 &&
       db?.mode===mode && [2,4,8].includes(mode) && id && p.guid && p.kind==="creature" &&
-      Number.isSafeInteger(p.level) && Number.isSafeInteger(level) &&
-      p.level<=level && p.level>level*(1-vitae/100) && p.distance>0 && p.distance<=48 &&
-      m.types?.[id]?.level===p.level && !m.types[id].variable && walk>0 &&
+      Number.isSafeInteger(enemy) && Number.isSafeInteger(level) &&
+      enemy<=level && enemy>level*(1-vitae/100) && p.distance>0 && p.distance<=60 &&
+      m.types?.[id]?.level===enemy && !m.types[id].variable && walk>0 &&
       last>0 && now-last>=300000 && e?.ledger?.paid>0 && e.ledger.ms>=300000) ||
       m.cooldown?.recoveryTrial>now || m.cooldown?.challenge>now || m.lossAt!=null ||
       m.discovery?.outing || m.recentDeaths?.some(t=>now-t<REVIEW_MS) || p.avoid || p.costly) return;
   const row=db.profiles?.[id+"/"+mode], half=6*3600000;
   if (!(row?.at>=0 && row.at<=now && now-row.at<2*half && row.level===level &&
-      row.enemy===p.level && row.paidMeasured>0)) return;
+      row.enemy===enemy && row.paidMeasured>0)) return;
   for (const style of [2,4,8]) {
     const other=db.profiles[id+"/"+style];
     if (!other || other===row || now-other.at>=2*half) continue;
@@ -141,7 +149,8 @@ export function recoveryChallenge(m,p,state) {
     if (!r || r.retreats || r.deaths || r.lost || r.danger) return;
   }
   const r=metrics(row), weight=Math.pow(.5,(now-row.at)/half);
-  if (!r || !safe(r) || r.bouts!==r.paid || r.bouts!==r.wins || r.lost ||
+  if (!r || !safe(r) || r.paid!==r.wins || r.bouts!==r.wins+r.lost ||
+      !Number.isSafeInteger(r.lost) || r.lost<0 ||
       !(r.bouts*weight>=3 && r.xp>0 && r.paidMs>0 && r.ms>=r.paidMs)) return;
   const risk=dangerEstimate(row.risk,r,{health,group:1});
   if (!risk?.known || !voluntaryRisk(risk,{health,vitae,stock,group:1,recent:true}) ||
@@ -164,18 +173,32 @@ export function recoveryChallenge(m,p,state) {
     spike=Math.max(spike,peak);
     burden+=src.seen/r.bouts*hit.upper*src.meanPressure;
   }
+  const danger=(Math.max(burden,risk.safety)+spike)/(1-vitae/100);
   if (hits!==r.received || attempts!==r.received+r.dodged+r.missesAgainst+r.blockedMagic ||
-      !(attempts*weight>=8 && (Math.max(burden,risk.safety)+spike)/(1-vitae/100)<.3*health)) return;
-  // For this one retest the whole matched history supplies the prior.
-  // Charge even an unobserved setback at the observed price of death.
+      !(attempts*weight>=8 && danger<.3*health)) return;
+  // An unconfirmed lock still costs time and lowers the chance of a
+  // payment. Price death separately only when the entire matched
+  // history, even combined, cost less health than one early stop.
   const loss=projectedLoss(m), chance=posterior(r.paid*weight,r.bouts*weight).lower;
+  // Only resolved outcomes support the estimate of survival.
+  const casualty=posterior(r.deaths*weight,(r.paid+r.deaths)*weight);
+  // Health is in thousandths of a pool. Ten percent of the remaining
+  // pool is (100 - vitae) thousandths, before current health scaling.
+  const measured=chance>=.7 && casualty?.upper<.1 && danger<.1*health &&
+    r.health>=0 && r.health<health*(100-vitae) && stock>=12 &&
+    Number.isSafeInteger(row.paidMeasured) && row.paidMeasured<=r.paid && row.paidMeasured*weight>=3;
+  if ((r.lost && !measured) || (p.distance>48 && (!measured || p.distance*walk>12000))) return;
   const quote=fightQuote(p,r,undefined,e.ledger,walk,loss,e.delay);
   if (!quote || !(loss>0 && chance>0)) return;
   const expected=quote.expected;
-  const rate=sustainable({...expected,xp:expected.xp*chance,death:(1-chance)*loss});
+  // The quote already discounts XP for unpaid bouts. Replace that
+  // fraction by its lower estimate once, keeping all observed costs.
+  const rate=sustainable({...expected,xp:expected.xp*chance*r.bouts/r.paid,
+    death:(measured?casualty.mean:1-chance)*loss});
   const alternative=Math.max(ambition(m,e).rate,m.strategy?.plan?.value || 0);
   if (!(alternative>0 && rate>1.2*alternative)) return;
-  return {level:p.level,mode,limit:p.level,proven:false,recovery:vitae,rate:Math.round(rate)};
+  return {level:enemy,mode,limit:enemy,proven:false,recovery:vitae,rate:Math.round(rate),
+    ...(measured && {paid:r.paid,lost:r.lost})};
 }
 
 // Test the particular target that was assessed, never a lookalike.

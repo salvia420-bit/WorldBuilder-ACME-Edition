@@ -234,7 +234,7 @@ export function closesOn(dx,dy,rx,ry,clearance) {
 // connects to other ground. Adjacent 24 m observations suggest a
 // bearing only. They cannot certify an edge, a height or a shortcut.
 // Search at most 256 occupied tiles, once per series of failed turns.
-function earlierGround(m,now,since,x,y,avoid,session) {
+function earlierGround(m,now,since,x,y,avoid,session,usable) {
   const map=m.discovery.blocks, visits=m.visits;
   // Waiting inside the pocket should not erase the approach. Bound
   // the older observations relative to the last actual progress.
@@ -260,7 +260,11 @@ function earlierGround(m,now,since,x,y,avoid,session) {
       if (at<=since+1 && b!==(i>>3)*256+(j>>3) && Math.hypot(tx-x,ty-y)>=192) {
         const path=[];
         for (let n=next;n!==root;n=n.prev) path.push([n.x,n.y]);
-        return {path:path.reverse(),start:now,at:now,best:Infinity};
+        const candidate={path:path.reverse(),start:now,at:now,best:Infinity};
+        // The nearest earlier patch can be behind the very obstacle
+        // that stopped this walk. Keep the same bounded search open
+        // until a clear, already ranked step advances on its bearing.
+        if (usable(candidate)) return candidate;
       }
       if (queue.length>=256) return;
       queue.push(next);
@@ -416,11 +420,17 @@ export function interruptedApproaches() {
     }
     const circling=walked>=280 && now-at>=60000 && net<=.35*walked && net<=144;
     const avoid=outdoorWarnings(m,now);
-    const guide=route && earlierBearing(route,now,since,x,y,avoid);
+    let guide=route && earlierBearing(route,now,since,x,y,avoid);
     if (!guide) route=undefined;
     if (!guide && !heading && (blocked.length<2 || !circling)) return;
     let best,score=-Infinity,aim,back,preference=-Infinity;
     let repeating=false, extra=false, short=false;
+    const starts=circling && now>=retry && now-since>=180000 && stalls.length ? [] : undefined;
+    function consider(target,q,a,b,d,overlap,prior) {
+      const gain=Math.hypot(target.x-x,target.y-y)-Math.hypot(target.x-a,target.y-b);
+      const price=gain-.15*overlap+prior;
+      if (gain>=.3*d && price>preference) {preference=price;back=q;}
+    }
     function* steps() {
       yield* ranked;
       // A wide scout can close on danger even when a shorter sideways
@@ -467,10 +477,9 @@ export function interruptedApproaches() {
         repeating=!novel && (repeat>=.5 || overlap>=42);
         short=extra;
       }
-      if (!extra && guide && !novel && repeat<.5) {
-        const gain=Math.hypot(guide.x-x,guide.y-y)-Math.hypot(guide.x-a,guide.y-b);
-        const price=gain-.15*overlap+prior;
-        if (gain>=.3*d && price>preference) {preference=price;back=q;}
+      if (!extra && !novel && repeat<.5) {
+        if (guide) consider(guide,q,a,b,d,overlap,prior);
+        if (starts && starts.length<32) starts.push({q,a,b,d,overlap,prior});
       }
     }
     // A remembered lane may have closed. If nothing advances on it,
@@ -480,7 +489,6 @@ export function interruptedApproaches() {
       route=undefined;
       back=undefined;
     }
-    if (back) best=back;
     heading ??= {x,y,...aim,start:now};
     // A slow but successful detour needs room. Require independent
     // bouts of aimless walking and new stops before considering recall.
@@ -493,16 +501,27 @@ export function interruptedApproaches() {
       if (stalls.length>8) stalls.shift();
     }
     const nearby=stalls.filter(p=>Math.hypot(x-p.x,y-p.y)<=240);
-    if (!route && circling && nearby.length>=2 && now>=retry && now-since>=180000 &&
+    let checked=0;
+    if (!route && starts && nearby.length>=2 &&
         knownBlock(map,landblockOf(best.objCellId))) {
-      route=earlierGround(m,now,since,x,y,avoid,session);
+      if (starts.length) route=earlierGround(m,now,since,x,y,avoid,session,candidate=>{
+        checked++;
+        const target=earlierBearing(candidate,now,since,x,y,avoid);
+        if (!target) return false;
+        for (const {q,a,b,d,overlap,prior} of starts) consider(target,q,a,b,d,overlap,prior);
+        if (!back) return false;
+        guide=target;
+        return true;
+      });
       pocket={x,y,at:now,cost:Math.min(576,Math.round(walked-net))};
       retry=now+180000;
     }
+    if (back) {best=back;short=false;}
     const exhausted=!route && now-since>=300000 && nearby.length>=4 && now-nearby.at(-1).at<=30000 &&
       !first.frontier?.continuing && knownBlock(map,landblockOf(best.objCellId));
     return {...best,detourHeading:{walked:Math.round(walked),net:Math.round(net),
       ...(extra && {refined:true,short}),
+      ...(checked && {checked}),
       ...(back && {backtrack:guide.left}),
       ...(exhausted && {stalls:nearby.length,span:now-nearby[0].at}),
       interrupted:blocked.length,changed:first!==best}};

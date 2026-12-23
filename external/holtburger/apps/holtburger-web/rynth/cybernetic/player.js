@@ -18,7 +18,7 @@ import { doorCost, doorWalls } from "./doors.js";
 import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters, levelEncounter } from "./player_encounters.js";
-import { challengeRange, challengeFor, canAssess, recoveryChallenge, sameChallenge, stopChallenge, trialCeiling } from "./player_challenge.js";
+import { challengeRange, challengeFor, canAssess, recoveryChallenge, recoveryInquiry, sameChallenge, stopChallenge, trialCeiling } from "./player_challenge.js";
 import { closesOn, confirmHome, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, newHome, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, portalView, reportsContact } from "./player_portals.js";
@@ -567,8 +567,12 @@ export function drivePlayer(c) {
       if (p.distance>80) break;
       if (p.distance<=24 || p.level || p.avoid || p.costly ||
           !study.secondLook(p,requested.get(idKey(p))) ||
-          p.estimate && (p.estimate>1.2*m.level || model.beyondRecovery(p.estimate) ||
-            lowReturn(p,p.estimate)) || throughGroup(p) || portalInLine(p)) continue;
+          p.estimate && (p.estimate>1.2*m.level || lowReturn(p,p.estimate)) ||
+          throughGroup(p) || portalInLine(p)) continue;
+      if (p.estimate && model.beyondRecovery(p.estimate) &&
+          !(freePull() && !rest && !preparing && !loading && !returns.length && !interested() &&
+            !provision.seeking() && !social.seeking() && !social.lootTask() &&
+            clearTrial(p) && recoveryInquiry(m,p,recoveryState()) && readPenalty()===c.lastPenalty)) continue;
       if (request(p.guid,idKey(p),5000,true)) distant.delete(p.guid);
       return;
     }
@@ -1374,6 +1378,10 @@ export function drivePlayer(c) {
     const mode=h.GetCurrentCombatMode?.();
     return mode>1 ? mode : combat.mode;
   }
+  function recoveryState() {
+    return {now:c.now,mode:fightingStyle(),vitae:c.lastPenalty,health:hp(),stamina:stam(),
+      stock:c.pack().kitUses,walk:walkingCost(track,c.now)};
+  }
   function peerReady(trial,p) {
     return !trial.peerTrial || trial.mode===fightingStyle() && c.lastPenalty===0 && m.vitae===0 &&
       !p.costly && !m.types?.[p.wcid]?.variable && c.pack().kitUses>=6 && !combat.underAttack() &&
@@ -1386,7 +1394,7 @@ export function drivePlayer(c) {
     return !!trial?.recovery && sameChallenge(g,p) && trial.mode===fightingStyle() &&
       trial.recovery===c.lastPenalty && trial.recovery===m.vitae && !p.costly &&
       !m.types?.[p.wcid]?.variable && c.now>=g.start && c.now-g.start<12000 &&
-      hp()>=.98 && stam()>=.9 && c.pack().kitUses>=6 && !combat.underAttack() &&
+      hp()>=.98 && stam()>=.9 && c.pack().kitUses>=(trial.paid?12:6) && !combat.underAttack() &&
       !m.pending && !m.discovery.outing && !returns.length && m.lossAt==null && clearTrial(p) &&
       trial.recovery===readPenalty();
   }
@@ -3119,9 +3127,7 @@ export function drivePlayer(c) {
       const retest=readyForTrial && !returning && !provision.seeking() && !preparing && !loading &&
         c.lastPenalty>0 && c.lastPenalty<15 && !blocked("recoveryTrial") &&
         live.some(p=>p.kind==="creature" && p.level>0 && p.level<=m.level &&
-          model.beyondRecovery(p.level) && p.distance<=48) &&
-        {now:c.now,mode:fightingStyle(),vitae:c.lastPenalty,health:hp(),stamina:stam(),
-          stock:c.pack().kitUses,walk:walkingCost(track,c.now)};
+          model.beyondRecovery(p.level) && p.distance<=60) && recoveryState();
       for (const p of live) {
         const key=objectKey(p);
         if (p.kind==="creature") {
