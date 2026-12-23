@@ -154,6 +154,9 @@ export function portalVisits(c) {
     if (!(e.gain>0 && e.wcid && e.pose?.objCellId)) return;
     transfers.receipt(e);
     finishWithdrawal("combat");
+    // Resuming an exit comparison after a round trip never transfers
+    // a payment from an intervening room to the original entrance.
+    if (trip?.loops && !trip.exit) finish("interrupted");
     if (!trip) {
       if (!outdoors(e.pose)) {
         if (local && sameInterior(local.cell,e.pose)) {
@@ -274,12 +277,12 @@ export function portalVisits(c) {
     const crossed=!!(cell && g?.kind==="portal" && g.guid && g.wcid && g.key &&
       (p ? p.kind==="portal" && p.guid===g.guid && p.key===g.key && !p.interrupted && !p.refused &&
         p.sent>=g.start && c.now>=p.sent && c.now-p.sent<=10000 :
-        g.contactAt>=g.start && c.now>=g.contactAt && c.now-g.contactAt<=2500));
+        g.contactAt>=g.start && c.now>=g.contactAt && c.now-g.contactAt<=(g.earlyContact?500:2500)));
     landed(crossed ? g : undefined,cell);
     return crossed;
   }
   function landed(g,cell) {
-    transfers.interrupt();
+    transfers.crossing(trip,g,cell);
     finishWithdrawal("transfer");
     views.clear();
     local=undefined;
@@ -315,6 +318,10 @@ export function portalVisits(c) {
   }
   function observe(pose,hp,stamina,quiet,withdrawing=false,defender) {
     transfers.follow(pose,hp);
+    if (!trip) {
+      trip=transfers.rejoin(pose,hp,quiet && !withdrawing);
+      if (trip) local=undefined;
+    }
     if (lead && outdoors(pose)) measureSearch(pose,hp,stamina,quiet,defender);
     if (withdrawal) observeWithdrawal(pose,withdrawing,quiet?undefined:defender);
     for (const [key,v] of views) if (!sameInterior(v.cell,pose) || c.now-v.at>1800000) views.delete(key);
@@ -913,6 +920,7 @@ export function portalVisits(c) {
     betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,
     inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
+    rejoined:()=>!!trip?.loops,
     comparingExits:pose=>!!trip && sameInterior(trip.cell,pose) && transfers.comparing(trip,true),
     exitPreference:p=>transfers.rank(trip,p),
     sightings:()=>views.keys(),forget:key=>views.delete(key)};

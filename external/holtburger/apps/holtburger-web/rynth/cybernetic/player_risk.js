@@ -77,10 +77,15 @@ export function learnRisk(row,fight) {
     if (b) combine(s.cost ??= {},b);
   }
 }
-export function escapeResult(row,clear) {
+export function escapeResult(row,clear,chase) {
   if (!row || typeof clear!=="boolean") return;
   const r=row.risk ??= {};
   count(r.escape ??= {},Number(clear),1);
+  // A successful escape can still have cost a dangerous hit. One
+  // sample per observed retreat, independent of how many blows landed.
+  if (chase && !chase.mixed && chase.ms>0 && chase.ms<=30000 && chase.start>0 &&
+      chase.start<=chase.max && chase.low>=0 && chase.start-chase.low<=chase.taken)
+    count(r.pursuit ??= {},Number(!!chase.burst),1);
 }
 
 // Predict a short exchange. Attack counts come from the character's
@@ -91,6 +96,7 @@ export function dangerEstimate(risk,summary,{health=1,group=1}={}) {
   const {landed,evaded,resisted,missed,terrain,fizzles}=summary;
   const outgoing=posterior(landed,landed+evaded+resisted+missed+terrain+fizzles);
   const escape=risk?.escape && posterior(risk.escape.hit,risk.escape.n);
+  const pursuit=risk?.pursuit && posterior(risk.pursuit.hit,risk.pursuit.n);
   const incoming={};
   let exposure=0,mean=0,variance=0,peak=0,uncertain=0;
   for (const mode of deliveries) {
@@ -121,7 +127,7 @@ export function dangerEstimate(risk,summary,{health=1,group=1}={}) {
   const casualty=posterior(summary.deaths,summary.bouts);
   const setbacks=posterior(summary.retreats+summary.deaths,summary.bouts);
   const heavy=posterior(summary.danger,summary.bouts);
-  return {outgoing,escape,incoming,casualty,setbacks,heavy,group:risk?.group,exposure,predicted,safety,uncertain,
+  return {outgoing,escape,pursuit,incoming,casualty,setbacks,heavy,group:risk?.group,exposure,predicted,safety,uncertain,
     spike:peak/health,known:!!(exposure && clean || proven)};
 }
 
@@ -154,6 +160,9 @@ export function uncertaintyCost(risk) {
   if (!risk) return 0;
   const escape=risk.escape ? risk.escape.mean : .5;
   const excess=Math.max(0,risk.safety-risk.predicted);
-  return clamp(.35*excess+(1-escape)*.35*risk.spike+.3*risk.casualty.sd+
+  // Cost only the larger downside. An expensive escape might also
+  // fail. Never add those two observations of the same event.
+  const chased=risk.pursuit?.n>=3 ? risk.pursuit.lower*(risk.setbacks?.mean || 0) : 0;
+  return clamp(.35*excess+.35*Math.max((1-escape)*risk.spike,chased)+.3*risk.casualty.sd+
     .45*(risk.uncertain || 0)+.2*(risk.outgoing?.sd || 0));
 }

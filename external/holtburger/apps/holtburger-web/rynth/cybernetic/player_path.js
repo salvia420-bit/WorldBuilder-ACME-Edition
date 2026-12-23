@@ -140,7 +140,14 @@ export function roomPath(s,pose,leg,object=false) {
   return probe(s,pose,leg,object,false);
 }
 
-function probe(s,pose,leg,object,finish) {
+// A trigger can extend to the room boundary. Verify a direct line
+// across loaded, connected cells, using both heights and the floor.
+// This is an observation only. It cannot change the route or click.
+export function nearTrigger(s,pose,p) {
+  return probe(s,pose,{lb:p.objCellId,x:p.x,y:p.y,z:p.z,enterCell:true},false,true,2.3);
+}
+
+function probe(s,pose,leg,object,finish,limit=.75) {
   const cell=pose?.objCellId, to=leg?.lb;
   if (!isEnvCellId(cell) || !isEnvCellId(to) || pose.cellResolved===false || leg.portal || leg.stitch || leg.stair ||
       leg.doorway || leg.passage || leg.localStep || !(Math.abs(leg.z-pose.z)<=.25) ||
@@ -156,7 +163,7 @@ function probe(s,pose,leg,object,finish) {
     end.y-=1.5*(end.y-from.y)/d;
     d-=1.5;
   }
-  if (finish ? !(d>.05 && d<=.75) : !(d>=2 && d<=12)) return;
+  if (finish ? !(d>.05 && d<=limit) : !(d>=2 && d<=12)) return;
   try {
     const resident=s.getRenderSet(1);
     if (!resident?.includes(cell) || !resident.includes(to) || !s.getRenderSet(0)?.includes(cell)) return;

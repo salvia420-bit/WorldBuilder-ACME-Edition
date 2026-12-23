@@ -348,10 +348,11 @@ export function discovery(c) {
   }
   function targets(j) { return j.wanted.length || !j.lead ? j.wanted : [j.lead]; }
   // Unappraised sightings only survive in the current session and life.
-  let glimpses={};
+  let glimpses={}, highApproach;
   const recentGlimpse=key=>glimpses[key] && c.now>=glimpses[key].at && c.now-glimpses[key].at<=1200000;
   function reset() {
     glimpses={};
+    highApproach=undefined;
     portalBook.reset();
     picks.clear(); visits=new WeakMap(); recentKills.length=0; lastKill=lastDelivery=undefined;
     endSearch("interrupted");
@@ -677,6 +678,28 @@ export function discovery(c) {
       c.now-run.start>=300000 && c.now-run.at<=90000 && distance(host.snap.pose,ground)<=75 &&
       m.lossAt==null && !m.recentDeaths?.some(at=>c.now-at<600000) && !(m.cooldown.outing>c.now));
   }
+  // A stalled approach above or below an entrance can become a
+  // different walk after a descent or climb. Remember only one such
+  // observation, on this session and side of the last crossing.
+  function noteHeight(g,reason) {
+    const pose=host.snap.pose, p=host.TryGetObjectPosition?.(g.guid);
+    if (reason || !g.untried || !g.moving || g.enter || g.issued || g.contactReported || g.approached ||
+        g.contactAt!=null || g.fieldSurvey || g.errorCode!=null || m.pending || m.places[g.key]?.failures ||
+        !p?.objCellId || isEnvCellId(p.objCellId) || !pose?.objCellId || isEnvCellId(pose.objCellId) ||
+        pose.cellResolved===false || host.TryGetObjectWcid?.(g.guid)!==g.wcid || !(distance(g,p)<1) ||
+        !reportsContact(host.TryGetObjectState?.(g.guid)) || !(Math.abs(pose.z-p.z)>=12)) return;
+    highApproach={...pos(p),at:c.now,key:g.key,wcid:g.wcid,guid:g.guid,zGap:Math.abs(pose.z-p.z)};
+  }
+  function newApproach(p,key) {
+    const old=highApproach, pose=host.snap.pose, a=m.portalFacts?.[key];
+    return !!(old && p?.at===c.now && old.key===key && old.guid===p.guid && old.wcid===p.wcid &&
+      old.at===m.places[key]?.at && c.now-old.at>=60000 && c.now-old.at<=180000 &&
+      !c.lastPenalty && m.lossAt==null && !m.recentDeaths?.some(t=>t>=old.at) &&
+      a?.wcid===p.wcid && a.at>old.at && a.at<=c.now && portalBook.contactEvidence(p,key,a)===true &&
+      pose?.objCellId && !isEnvCellId(pose.objCellId) && pose.cellResolved!==false &&
+      !isEnvCellId(p.objCellId) && distance(p,old)<1 && distance(pose,p)<=48 &&
+      Math.abs(pose.z-p.z)<=Math.min(6,old.zGap/3));
+  }
   // An observed entrance is a lead for an outdoor walk. A visit still
   // needs the current object, its own successful appraisal and the usual
   // travel checks. Neither a label nor an unknown destination says that
@@ -692,7 +715,7 @@ export function discovery(c) {
     // one later sighting with collision evidence, never a remote lead,
     // a rejected use, a quest denial or another visit after a death.
     return r.failures===1 && (r.outcome==="blocked" || r.outcome==="unsafe") &&
-      !r.deaths && c.now-r.at>=1800000 &&
+      !r.deaths && (c.now-r.at>=1800000 || r.outcome==="blocked" && newApproach(p,key)) &&
       p?.kind==="portal" && p.guid>0 && !m.portalDenials?.[key] &&
       reportsContact(host.TryGetObjectState?.(p.guid));
   }
@@ -1130,8 +1153,9 @@ export function discovery(c) {
       c.emit("plan",{id:g.plan.id,steps:g.plan.steps});
     }
   }
-  function outcome(g,result) {
+  function outcome(g,result,reason) {
     if (!g.region || g.learned || ["contact","interrupted","unsafe"].includes(result)) return;
+    if (result==="blocked" && g.kind==="portal" && g.guid) noteHeight(g,reason);
     g.learned=true;
     const routeKey=g.fromTile+":"+g.key;
     const arrived=result==="success";
@@ -1171,7 +1195,7 @@ export function discovery(c) {
     }
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,kitLead,
-    opening,rememberOpening,canTryPortal,eligibleOpening,weakNeighbourhood,promisingGround,settleGround,lowDetour,
+    opening,rememberOpening,canTryPortal,eligibleOpening,newApproach,weakNeighbourhood,promisingGround,settleGround,lowDetour,
     reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,weakSite,beyondRecovery,canExplore,outing,movedHome,offCourse,routineChase,caution,loop,streetDelay,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }

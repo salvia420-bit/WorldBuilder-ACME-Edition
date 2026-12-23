@@ -10,7 +10,7 @@ import { recentFlights } from "./player_motion.js";
 import { distance, distanceToGoal, tile, route, sidestep } from "./planner.js";
 import { emptyTrail, trailOverlap, outdoorTile } from "./trail.js";
 import { playerPassage, requireDoorCrossings } from "./player_passage.js";
-import { optionalWalk, roomCrossings, roomPath } from "./player_path.js";
+import { nearTrigger, optionalWalk, roomCrossings, roomPath } from "./player_path.js";
 import { centre as roomCentre } from "./rooms.js";
 import { crossesWall, fieldRoutes } from "./terrain.js";
 import { entranceBend, streetPlan, streetRouter } from "./streets.js";
@@ -104,7 +104,7 @@ export function drivePlayer(c) {
   const track=[];
   const dry=drySearch(c,track,model.siteLevel);
   const interruptedWalks=interruptedApproaches();
-  let quietSince, stableSince, lastHealth, hopLanding, incoming;
+  let quietSince, stableSince, lastHealth, quietRest, hopLanding, incoming;
   const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
   // A clear destination can still take the player straight through a
   // threat. Only penalize movement that closes on it, never moving away.
@@ -245,7 +245,7 @@ export function drivePlayer(c) {
       const seek="seek:"+g.key;
       m.cooldown[seek]=Math.max(m.cooldown[seek] || 0,c.now+900000);
     } else if (!interrupted && !fieldContact) {
-      model.outcome(g,outcome);
+      model.outcome(g,outcome,reason);
       record(m,g.key,outcome,duration,m.lastXp-g.xp);
     }
     // A blocked walk to an already travelled exit is distinct from a
@@ -399,7 +399,7 @@ export function drivePlayer(c) {
     closeShop("travel");
     dry.end("travel");
     crossingsSeen.entered();
-    quietSince=stableSince=hopLanding=undefined;
+    quietSince=stableSince=quietRest=hopLanding=undefined;
     delayedSearch=undefined;
     const returning=m.pending?.travel==="recall" && cell && m.pending.destination===cell;
     if (!returning) {
@@ -911,8 +911,19 @@ export function drivePlayer(c) {
   // surveys. Check just the current object at the host's tick rate.
   c.observeContact=()=>{
     const g=c.goal;
-    if (g?.kind!=="portal" || !g.moving || !g.guid || !g.wcid || m.pending ||
-        !ready() || !(router.route?.[router.leg]?.portal || router.failedLegPortal)) return;
+    if (g?.kind!=="portal" || !g.moving || !g.guid || !g.wcid || m.pending || !ready()) return;
+    const leg=router.route?.[router.leg];
+    const edge=!(leg?.portal || router.failedLegPortal);
+    // A collision can occur before the router retires the waypoint
+    // in the last room. Require physical evidence and an immediate
+    // arrival. The ordinary use path still waits for the final leg.
+    if (edge) {
+      if (g.earlyContact) delete g.contactAt;
+      if (router.state!=="WALK" || !leg || leg.lb!==g.objCellId || leg.stair || leg.passage ||
+          leg.stitch || leg.localStep || g.enter || g.fieldSurvey || g.recheck || g.issued ||
+          !isEnvCellId(g.objCellId) || router.leg!==router.route.length-2 ||
+          !router.route.at(-1).portal || router.route.at(-1).lb!==g.objCellId) return;
+    }
     const p=h.TryGetObjectPosition(g.guid), wcid=h.TryGetObjectWcid(g.guid);
     const pose=h.snap.pose;
     if (!p?.objCellId || !(h.TryGetObjectDescFlags(g.guid)&0x40000) || wcid!==g.wcid ||
@@ -931,6 +942,12 @@ export function drivePlayer(c) {
     }
     const usable=h.CanUseObject?.(g.guid), state=h.TryGetObjectState?.(g.guid) ?? 0;
     const passive=usable===false;
+    if (edge && (usable!==true || !reportsContact(state) || !(distance(g,p)<.3) ||
+        !markerVisible(g.guid,h.TryGetObjectDescFlags(g.guid),true) || !isEnvCellId(pose.objCellId) ||
+        pose.objCellId>>>16!==g.objCellId>>>16 || !live.some(q=>q.guid===g.guid && objectKey(q)===g.key) ||
+        live.some(q=>q.kind==="portal" && q.guid!==g.guid && distance(q,pose)<=2.5) ||
+        !c.portalBook.read(g,g.key,undefined,true) || !c.portalBook.allows(g.key) ||
+        !nearTrigger(h.s,pose,p))) return;
     // CanUseObject gates clicks. Only a matching, appraised contact
     // volume may finish an already authorised walk without a click.
     const walk=passive && reportsContact(state) && p.objCellId===pose.objCellId &&
@@ -938,13 +955,16 @@ export function drivePlayer(c) {
         distance(q,pose)<=2.5) && c.portalBook.read(g,g.key,undefined,true) && c.portalBook.allows(g.key);
     if (!g.contactReported) {
       g.contactReported=true;
-      emit("portal-contact",{wcid,state,usable:usable ?? null,walk:!!walk,distance:distance(pose,p)});
+      emit("portal-contact",{wcid,state,usable:usable ?? null,walk:!!walk,distance:distance(pose,p),
+        ...(edge && {early:true})});
     }
     if (passive && !walk) {
       delete g.contactAt;
       return false;
     }
     if (g.enter) g.inRoom=true;
+    if (edge) g.earlyContact=true;
+    else delete g.earlyContact;
     g.contactAt=c.now;
     return passive?"walk":true;
   };
@@ -1876,11 +1896,11 @@ export function drivePlayer(c) {
     if (escape) {
       order.inFlight=true;
       const stalled=!!escape.stalled;
-      study.escaped(stalled ? false : undefined);
+      const pursuit=study.escaped(stalled ? false : undefined);
       escape=undefined;
       rest=true;
       c.finish(stalled?"blocked":"interrupted","blocked retreats");
-      emit("retreat-end",{...(stalled && {blocked:true}),recalling:true});
+      emit("retreat-end",{...(pursuit && {pursuit}),...(stalled && {blocked:true}),recalling:true});
     }
     trap=undefined;
     m.cooldown.recall=c.now+900000;
@@ -2027,6 +2047,17 @@ export function drivePlayer(c) {
     const health=c.stats.vitals[1].current;
     if (pressured || isEnvCellId(pose.objCellId) || health<lastHealth) stableSince=undefined;
     else stableSince ??= c.now;
+    // Distinguish walking with a small wound from being held at rest.
+    // Time only continuous, untreated recovery on this patch of ground.
+    if (!rest || stableSince==null || m.pending || treated || looting || waited || shop || c.goal ||
+        !(hp()>=.8 && hp()<.9) || pose.cellResolved===false || router.state==="WALK")
+      quietRest=undefined;
+    else {
+      const max=c.stats.vitals[1].max;
+      if (!quietRest || quietRest.max!==max || c.now<quietRest.last || c.now-quietRest.last>1500 ||
+          distance(pose,quietRest)>1.5) quietRest={...coord(pose),at:c.now,max,health};
+      quietRest.last=c.now;
+    }
     lastHealth=health;
     checkStep(pose,health);
     dry.observe(pose,pressured);
@@ -2185,8 +2216,11 @@ export function drivePlayer(c) {
         escape.near=live.filter(p=>p.kind==="creature" && p.wcid &&
           (p.distance<=12 || p.guid===escape.foe)).slice(0,6).map(p=>[p.guid,p.wcid]);
       const exchange=locked && study.exchange(locked,!!fight?.finishStop);
-      if (exchange?.ms>=35000 && locked.targetHp>=0 && locked.targetHp<=1)
+      if (exchange && (exchange.ms>=35000 || hp()<.52) &&
+          Number.isFinite(locked.targetHp) && locked.targetHp>=0 && locked.targetHp<=1) {
         exchange.left=Math.round(locked.targetHp*100);
+        if (fight?.fallAt<=c.now) exchange.barMs=c.now-fight.fallAt;
+      }
       if (exchange && fight?.finishStop) {
         exchange.stop=fight.finishStop;
         if (fight.fallAt<=c.now) exchange.barMs=c.now-fight.fallAt;
@@ -2304,12 +2338,13 @@ export function drivePlayer(c) {
           hopLanding={...coord(pose),at:c.now,sent:hop.at,foe:threat.guid,wcid:threat.wcid,
             ...(long && {long:true,last:c.now})};
       }
-      study.escaped(sheltered || !pursued && !attacked && !threat && !trailing && escape.moved ? true :
+      const pursuit=study.escaped(sheltered || !pursued && !attacked && !threat && !trailing && escape.moved ? true :
         blockedWalk || followed || attacked && pursued ? false : undefined);
       const summary=c.flightSummary();
       escape=undefined; rest=true;
       c.finish(blockedWalk?"blocked":"withdrawn");
-      emit("retreat-end",{...summary,...(blockedWalk?{blocked:true}:followed?{followed:true}:{}),
+      emit("retreat-end",{...summary,...(pursuit && {pursuit}),
+        ...(blockedWalk?{blocked:true}:followed?{followed:true}:{}),
         ...(blockedWalk && ranged && {ranged:true}),
         ...(hop && {afterHop:Math.round(moved*10)/10})});
     }
@@ -2351,8 +2386,9 @@ export function drivePlayer(c) {
   // exploration threshold for minutes. At a quiet break compare one
   // known charge against the time already lost and the urgent reserve.
   function travelCare(mode) {
-    if (mode!==1 || !(hp()>=.8 && hp()<.9 && stam()>=.8) || c.goal || rest ||
-        !(c.now-stableSince>=45000 && c.now-quietSince>=10000 && c.now-m.metrics.lastXpMs>=60000) ||
+    const delay=rest ? 20000 : 45000;
+    if (mode!==1 || !(hp()>=.8 && hp()<.9 && stam()>=.8) || c.goal ||
+        !(c.now-stableSince>=delay && c.now-quietSince>=10000 && c.now-m.metrics.lastXpMs>=(rest?delay:60000)) ||
         m.lossAt!=null || m.recoveringSince!=null || m.recentDeaths?.some(at=>c.now-at<120000) ||
         blocked("travelCare") || !isOutdoorCell(h.snap.pose.objCellId) || h.snap.pose.cellResolved===false ||
         router.state==="PORTAL" || !safeToReplenish() || social.seeking() ||
@@ -2366,7 +2402,31 @@ export function drivePlayer(c) {
     const q=best?.q;
     if (!(q?.n>=1 && q.reliability>=.8 && q.power>=.95*pool.max-pool.current &&
         q.ms>0 && q.ms<=.1*(c.now-stableSince))) return;
+    if (rest) {
+      if (!quietRest || quietRest.last!==c.now || c.now-quietRest.at<delay) return;
+      // Give natural healing the next point for free and assume one
+      // more than the measured gain. Skip a nearly complete recovery.
+      const remaining=Math.ceil(.9*pool.max)-pool.current-1;
+      const ms=remaining*(c.now-quietRest.at)/(pool.current-quietRest.health+1);
+      if (!(ms>Math.max(delay,10*q.ms))) return;
+      return {...best,restMs:Math.round(ms)};
+    }
     return best;
+  }
+  // A pursuer can catch the player again between two treatments.
+  // Bring one charge forward only while exposed to a witnessed blow
+  // that would leave less than 35% health and with ample reserves.
+  function pursuitCare() {
+    if (!escape || escape.treatedEarly || !combat.underAttack() || combat.locked ||
+        !(hp()>=.6 && hp()<.8 && stam()>=.5) || !h.UseItemOnTarget || !h.GetPlayerId?.()) return;
+    const p=live.find(q=>q.kind==="creature" && q.guid===escape.foe && q.distance<=12);
+    if (!p || !study.repeatThreat(p) || groupAt(p)!==1) return;
+    const r=c.measuredReserve();
+    if (!(r?.charges>=r.successes && r.successes>=13 && r.pools>=3.5)) return;
+    const best=care.choose(known,1,true,row=>row.targetedKit && !blocked("heal:"+row.guid));
+    const q=best?.q;
+    if (q?.n>=3 && q.reliability>=.7 && q.ms>0 && q.ms<=2500 &&
+        q.power>=.8*c.stats.vitals[1].max-c.stats.vitals[1].current) return {...best,pursuit:true};
   }
   function supply(extra) {
     const vital=(extra || hp()<.8)?1:stam()<.45?3:null;
@@ -2380,14 +2440,16 @@ export function drivePlayer(c) {
       if (slot===1) careRetry=undefined;
       issue({kind:"heal",key,item:row.guid,kit,vital:slot,before:c.stats.vitals[slot].current,
         ...(forKit && {forKit:true}),
-        ...(extra && {travelCare:true,stableMs:c.now-stableSince}),
+        ...(extra?.pursuit ? {pursuitCare:true} : extra && {travelCare:true,stableMs:c.now-stableSince}),
+        ...(extra?.restMs && {restMs:extra.restMs}),
         treatment:care.begin(row,urgent,count),
         ...(escape && {retreat:true}),...(kit && {toolWcid:row.wcid}),...again,
         count:kit?row.charges:row.stackSize},()=>kit?h.UseItemOnTarget(row.guid,h.GetPlayerId()):h.UseObject(row.guid));
       return true;
     }
     if (extra) {
-      m.cooldown.travelCare=c.now+300000;
+      if (extra.pursuit) escape.treatedEarly=true;
+      else m.cooldown.travelCare=c.now+300000;
       return use(extra.row,false,extra.count);
     }
     const best=care.choose(known,vital,urgent,row=>!blocked("heal:"+row.guid) && (!row.targetedKit || stam()>=.1));
@@ -2795,6 +2857,7 @@ export function drivePlayer(c) {
           if (recheck && denial && m.cooldown[key]===denial.at+questBackoff)
             delete m.cooldown[key];
           if (!recheck && !entranceDelay(p,key)) add({...p,key,untried:true,
+            ...(model.newApproach(p,key) && {newApproach:true}),
             ...(visits.fieldTrial(key) && {fieldSurvey:true,entryPenalty:c.lastPenalty})},88);
           // Once outdoor surveys are available, a dry spell must not
           // bypass their fresh appraisal and safety checks. Preserve
@@ -2831,7 +2894,7 @@ export function drivePlayer(c) {
       const optional=!redirect && !escape && !rest && !m.pending && !combat.locked &&
         !combat.underAttack() && !social.interested(committed) && !social.lootTask() &&
         !options.some(g=>g.objective || g.interaction || g.contact || g.recheck);
-      const compare=optional && returns.length && !street && !stranded && !shop && !busyLoot() &&
+      const compare=optional && (returns.length || visits.rejoined()) && !street && !stranded && !shop && !busyLoot() &&
         !c.goal && m.lossAt==null && m.recoveringSince==null && c.pack().kitUses>=6 &&
         c.lastPenalty<20 && !m.recentDeaths?.some(at=>c.now-at<600000) &&
         travelReady() && pose.cellResolved!==false && !(m.danger[tile(pose)]>c.now) &&
@@ -3889,10 +3952,15 @@ export function drivePlayer(c) {
           h.GetCurrentCombatMode()===1 && trapped(pose)) return recallFromTrap();
       // Repeated retreats can leave no turn for care. Keep running, use
       // only a health supply in confirmed peace and wait for its receipt.
-      if (!m.pending && hp()<.6 && !blocked("flightCare") && !h.GetBusyState() && !h.snap.castBusy) {
+      if (!m.pending && hp()<.8 && !blocked("flightCare") && !h.GetBusyState() && !h.snap.castBusy) {
         const mode=h.GetCurrentCombatMode();
-        if (mode!==1) requestPeace(mode);
-        else if (supply()) m.cooldown.flightCare=c.now+5000;
+        if (hp()<.6) {
+          if (mode!==1) requestPeace(mode);
+          else if (supply()) m.cooldown.flightCare=c.now+5000;
+        } else if (mode===1) {
+          const earlier=pursuitCare();
+          if (earlier && supply(earlier)) m.cooldown.flightCare=c.now+5000;
+        }
       }
       return walk(pose);
     }

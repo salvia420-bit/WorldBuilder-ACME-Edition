@@ -46,6 +46,7 @@ export function transferBook(c,outdoorLanding) {
     c.emit("transfer-field",{ms:row.ms,paid:row.paid,linked:row.xp,retreats:row.retreats});
   }
   function receipt(e) {
+    detour=undefined;
     const f=field;
     if (!f || !(e?.wcid && Number.isSafeInteger(e.gain) && e.gain>0 &&
         Number.isSafeInteger(f.xp+e.gain) && c.now-f.out.at<REVIEW_MS && c.now>=f.seen &&
@@ -60,6 +61,7 @@ export function transferBook(c,outdoorLanding) {
     f.last=c.now;
   }
   function caution(death) {
+    detour=undefined;
     if (!field) return;
     if (death || ++field.retreats>=2) interrupt();
   }
@@ -102,6 +104,69 @@ export function transferBook(c,outdoorLanding) {
       fieldPays(key,known,prior);
     return {key,block,paid,back:d<120,d,at:known.at};
   }
+  // A newly tried exit can lead to another enclosed room. Keep a
+  // comparison only in this session and only for an unbroken, quiet
+  // trip back to the exact cell. Charge the whole excursion. The
+  // remote room cannot supply a reward, a useful exit or a route.
+  let detour;
+  function crossing(t,g,cell) {
+    const prev=detour;
+    detour=undefined;
+    interrupt();
+    if ((!t?.hub && !prev) || !g || !isEnvCellId(cell) || !isEnvCellId(g.objCellId) ||
+        g.key!==id(g.wcid,g.objCellId) || !g.wcid || g.objCellId>>>16===cell>>>16 ||
+        c.lastPenalty || m.lossAt!=null || !available(g.key,g.wcid,g.objCellId) ||
+        m.danger[cell]>c.now) return;
+    const leg={key:g.key,wcid:g.wcid,from:g.objCellId,at:c.now,cell};
+    if (t) {
+      const entry=m.portals[t.key];
+      if (g.departure!=="connections" || !ready(t) || t.exits.get(g.wcid)!==g.objCellId ||
+          !entry || entry.at!==t.entered || entry.cell!==t.cell ||
+          entry.life!==m.metrics.deaths || t.loops>=2) return;
+      detour={t,entry,out:leg,last:c.now};
+    } else if (prev.seen && !prev.back && cell===prev.t.cell && c.now>=prev.last &&
+        c.now-prev.last<=10000 && witnessed(prev.out) &&
+        g.objCellId>>>16===prev.out.cell>>>16 && g.start>=prev.out.at && g.start<=c.now)
+      detour={...prev,back:leg,seen:false,last:c.now};
+  }
+  function witnessed(leg) {
+    const r=m.portals[leg.key];
+    return r && r.at===leg.at && r.wcid===leg.wcid && r.from?.objCellId===leg.from &&
+      r.cell===leg.cell && r.life===m.metrics.deaths && !(m.danger[leg.cell]>c.now) &&
+      m.portalFacts?.[leg.key]?.at>=leg.at-40000 && available(leg.key,leg.wcid,leg.from);
+  }
+  function rejoin(pose,hp,quiet) {
+    if (!detour) return;
+    const {t,entry,out,back,last,seen}=detour, leg=back || out;
+    if (!quiet || !(hp>=.9) || c.lastPenalty || m.lossAt!=null || m.level!==t.level ||
+        c.now<last || c.now-last>10000 || c.now-t.entered>=120000 ||
+        m.portals[t.key]!==entry || entry.life!==m.metrics.deaths || entry.visit?.at!==out.at ||
+        entry.visit.reason!=="interrupted" || entry.cell!==t.cell || entry.at!==t.entered ||
+        !available(t.key,entry.wcid,tile(entry.from)) || !witnessed(out) || back && !witnessed(back) ||
+        !isEnvCellId(pose?.objCellId) || m.danger[pose.objCellId]>c.now) {
+      detour=undefined;
+      return;
+    }
+    // The arrival notification can precede the first updated pose.
+    // Never count a stale origin as having stood in the next room.
+    if (!seen && c.now-leg.at<=5000 && pose.objCellId===leg.from) return;
+    if (pose.cellResolved===false || (seen ? pose.objCellId>>>16!==leg.cell>>>16 :
+        pose.objCellId!==leg.cell || c.now-leg.at>5000)) {
+      detour=undefined;
+      return;
+    }
+    detour.last=c.now;
+    detour.seen=true;
+    t.low=Math.min(t.low,hp);
+    if (!back) return;
+    detour=undefined;
+    // Keep the original start, not the age of this landing. Inspect
+    // the connected floor afresh before ranking any of its options.
+    const loops=(t.loops || 0)+1;
+    c.emit("transfer-rejoined",{loops,ms:c.now-out.at});
+    return {...t,loops,rejoined:back.at,compared:false,exits:new Map(),hub:false,viable:false,checkedAt:undefined};
+  }
+
   // A new handle for the same portal type does not make a new choice.
   // Two observed exits to the same landblock count as one known route.
   function count(exits,origin) {
@@ -150,8 +215,9 @@ export function transferBook(c,outdoorLanding) {
     // The old route may be in memory before the scene streams in.
     // Share the original eight seconds with the survey. The wait by
     // itself establishes neither a usable door nor an interchange.
-    if (pending && c.now-t.entered<8000) {
-      if (!t.compared) c.emit("transfer-wait",{remaining:8000-(c.now-t.entered)});
+    const age=c.now-(t.rejoined ?? t.entered);
+    if (pending && age<8000) {
+      if (!t.compared) c.emit("transfer-wait",{remaining:Math.min(8000-age,t.entered+120000-c.now)});
       t.compared=true;
       return true;
     }
@@ -166,7 +232,7 @@ export function transferBook(c,outdoorLanding) {
     return t.viable;
   }
   function ready(t) {
-    return comparing(t) && c.now-t.entered>=8000;
+    return comparing(t) && c.now-(t.rejoined ?? t.entered)>=8000;
   }
   // Keep the ordinary exit checks. Among eligible doors favour
   // productive landings, then new opportunities, then older crossings.
@@ -282,5 +348,5 @@ export function transferBook(c,outdoorLanding) {
     }
     return best;
   }
-  return {survey,ready,comparing,rank,finish,value,resemblance,follow,receipt,caution,interrupt};
+  return {survey,ready,comparing,rank,finish,value,resemblance,follow,receipt,caution,crossing,rejoin};
 }

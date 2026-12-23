@@ -294,7 +294,9 @@ export function encounters(c,onAttack) {
     const fresh=p=>p && c.now>=p.at && c.now-p.at<=6000;
     const age=({at,...p})=>({...p,agoMs:c.now-at});
     const incoming=recent.filter(fresh).map(age);
-    return {...(incoming.length && {incoming}),...(fresh(lastDrop) && {lastDrop:age(lastDrop)})};
+    const chase=pursuit();
+    return {...(incoming.length && {incoming}),...(fresh(lastDrop) && {lastDrop:age(lastDrop)}),
+      ...(chase && {pursuit:chase})};
   }
   const attempts=new Map();
   // Transient per-survey index. Two identically named actors are ambiguous,
@@ -391,6 +393,7 @@ export function encounters(c,onAttack) {
     const prior=e.f32, after=e.u32;
     if (slot===1) {
       hp=after; max=e.u32b;
+      observeHealth();
       debit=prior>after?{at:c.now,prior,damage:prior-after}:null;
     }
     if (!Number.isSafeInteger(prior) || prior<0 || !Number.isSafeInteger(after) || after<0 || prior===after) return;
@@ -440,6 +443,7 @@ export function encounters(c,onAttack) {
       debit=undefined;
     }
     countResult(db,a,prior,max,c.now);
+    if (flight && a.dir==="in") follow(a,matched && actor.at<=c.now && actor,prior);
     if (matched && actor.at<=c.now && a.dir==="in") onAttack?.(a,actor,max);
     if (a.label && !matched) db.unmatched++;
     if (!fight) return;
@@ -457,6 +461,10 @@ export function encounters(c,onAttack) {
       v[index[a.mode]]++;
       if (a.outcome==="hit") {
         v[index.received]++; v[index.taken]+=a.damage;
+        if (a.damage>0 && actor.at<=c.now && a.damage>=(fight.peak || 0)) {
+          fight.peak=a.damage;
+          fight.peakAt=c.now;
+        }
         if (a.critical) v[index.criticalAgainst]++;
         if (prior>0) {
           const share=thousandths(a.damage,prior);
@@ -505,7 +513,10 @@ export function encounters(c,onAttack) {
     }
     const row=update(db.profiles,key,c.now,f.level,f.enemy,f);
     const base=update(db.baselines,f.mode,c.now,f.level,0,f);
-    if (result==="retreats") flight={at:c.now,row,base};
+    if (result==="retreats") flight={at:c.now,row,base,guid:f.guid,wcid:f.wcid,
+      mixed:f.group!==1 || !f.guid || !(max>0 && hp>0 && hp<=max && max===f.max),
+      peak:f.peak,peakAt:f.peakAt,max,hp,low:hp,previous:hp,spent:0,
+      received:0,taken:0,top:0,defended:0};
     db.bouts++;
     const sample=!f.switched && f.group===1 && f.sample?.parts[1]===f.enemy &&
       (v[index.landed] || v[index.evaded] || v[index.resisted] || v[index.missed] || v[index.terrain]) ?
@@ -514,18 +525,70 @@ export function encounters(c,onAttack) {
     if (result==="wins") lastWin={row,base,sample,at:c.now,wcid:f.wcid,ms:v[index.ms],walk:f.walk,
       measured:f.enemy>0 && f.enemy===row.enemy};
   }
+  // Moving out of reach is not the end of an exchange. Keep the
+  // pursuit separate from the attack and from simultaneous pressure.
+  function observeHealth() {
+    if (!flight) return;
+    if (max!==flight.max || !(hp>=0 && hp<=max)) flight.mixed=true;
+    else {
+      if (hp<flight.previous) {
+        flight.spent+=flight.previous-hp;
+        flight.lossAt=c.now;
+      }
+      flight.previous=hp;
+      flight.low=Math.min(flight.low,hp);
+    }
+  }
+  function follow(a,actor,prior) {
+    const f=flight;
+    if (!actor || actor.guid!==f.guid || actor.wcid!==f.wcid || fight ||
+        c.now<f.at || c.now-f.at>30000) {
+      f.mixed=true;
+      return;
+    }
+    if (a.outcome!=="hit") { f.defended++; return; }
+    f.received++;
+    f.taken+=a.damage;
+    f.top=Math.max(f.top,a.damage);
+    if (a.damage>0) {
+      f.hitAt=c.now;
+      if (a.damage>=(f.peak || 0)) { f.peak=a.damage; f.peakAt=c.now; }
+      if (a.damage>=.35*prior && prior>0) f.burst=true;
+    }
+  }
+  // Can a blow we just witnessed from the same pursuer put us
+  // straight into a critical state? Never forecast from a name alone.
+  function repeatThreat(p) {
+    const f=flight;
+    return !!(f && !f.mixed && p?.at===c.now && p.guid===f.guid && p.wcid===f.wcid &&
+      f.hitAt>f.at && f.hitAt<=c.now && c.now-f.hitAt<=1500 &&
+      f.lossAt>f.at && f.lossAt<=c.now && c.now-f.lossAt<=1500 &&
+      Math.abs(f.lossAt-f.hitAt)<=1000 && f.spent<=f.taken &&
+      f.peakAt<=c.now && c.now-f.peakAt<=15000 && c.now-f.at<=30000 &&
+      max===f.max && hp>0 && hp-f.peak<.35*max);
+  }
+  function pursuit() {
+    const f=flight;
+    if (!f || !(c.now>=f.at && c.now-f.at<=30000 && f.hp>0 && f.max>=f.hp)) return;
+    return {ms:c.now-f.at,start:f.hp,low:f.low,max:f.max,received:f.received,defended:f.defended,
+      taken:f.taken,peak:f.top,...(f.burst && {burst:true}),...(f.mixed || f.spent>f.taken ? {mixed:true} : {})};
+  }
   // Charge only this flight. An unexplained reset, transfer or a
   // timeout with no evidence of pursuit is censored.
   function escaped(clear) {
+    const chase=pursuit();
     if (flight && c.now>=flight.at && c.now-flight.at<=30000) {
-      escapeResult(flight.row,clear);
-      escapeResult(flight.base,clear);
+      escapeResult(flight.row,clear,chase);
+      escapeResult(flight.base,clear,chase);
     }
     flight=undefined;
+    return chase;
   }
   function track(actor,group=1) {
     const health=c.stats?.vitals?.[1];
     hp=health?.current; max=health?.max;
+    observeHealth();
+    if (flight && actor) flight.mixed=true;
     if (fight && hp<fight.hp) {
       fight.hit=true;
       fight.drop=Math.max(fight.drop || 0,fight.hp-hp);
@@ -782,7 +845,7 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,lastExchange,levelChange,escaped,
-    checking,secondLook,exchangeStop,steadyDefence,onlyRetreats,retreatCost,lockCost,trialCost,finishReserve,inexpensiveDefence,cheapWins,
+    checking,secondLook,exchangeStop,steadyDefence,onlyRetreats,retreatCost,lockCost,trialCost,finishReserve,inexpensiveDefence,cheapWins,repeatThreat,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }
