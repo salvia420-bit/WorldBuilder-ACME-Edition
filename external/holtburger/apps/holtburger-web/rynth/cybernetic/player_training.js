@@ -89,7 +89,7 @@ function recoveredPractice(c,r) {
   return true;
 }
 
-function schoolOffers(c,roles,owned,reserved,offers,firstLesson) {
+function schoolOffers(c,roles,owned,reserved,offers,firstLesson,waiting) {
   const {stats,now,memory:{encounters:db,training}}=c;
   if (!whole(stats?.unspentXp) || !stats.unspentXp || !whole(db?.xp) || !db.xp ||
       !whole(db.paid) || db.paid<24 || !training?.productivity) return;
@@ -127,17 +127,29 @@ function schoolOffers(c,roles,owned,reserved,offers,firstLesson) {
     else if (r.n<8 && whole(r.n) && n===r.n && success===n && recoveredPractice(c,r))
       recovered.add(r.id);
   }
-  if (!active.size && !recovered.size) return;
+  const reading=training.reading;
+  const held=reading && waiting && c.lastPenalty===0 && c.memory.vitae===0 &&
+    c.memory.lossAt==null && reading.level===stats.level && !tried.has(reading.id) &&
+    whole(reading.at) && reading.at<=now && now-reading.at<1800000 &&
+    valid(reading.remaining) && usage(c.memory,now).paid>=8 && waiting(reading);
+  if (!active.size && !recovered.size && !held) return;
   const known=active.size && owned();
   for (const id of roles()) {
     const key="skills:"+id, skill=stats.skills?.[id];
     const practiced=active.has(id) || recovered.has(id);
     if (reserved?.[key] || !(skill?.training>=2 && whole(skill.ranks) && whole(skill.base) &&
-        valid(skill.nextCost)) || !practiced && (!active.size || tried.has(id) || known.has(id))) continue;
+        valid(skill.nextCost))) continue;
+    const studying=!practiced && (!active.size || tried.has(id) || known.has(id));
+    if (studying && !(held && reading.id===id && reading.training===skill.training &&
+        skill.ranks>=reading.rank && skill.base>=reading.base && reading.remaining>=skill.nextCost)) continue;
     const returns=training.returns?.[key];
     if (returns?.training===skill.training && returns.n>=3 && !(returns.gain>=.5*returns.n)) continue;
     const kind=practiced?"active":"trial";
     const funds=practiceFunds(kind,db,stats,training.schoolFunds?.[kind]);
+    if (funds && studying) {
+      funds.limit=Math.min(funds.limit,reading.remaining);
+      funds.reading=reading;
+    }
     if (funds && skill.nextCost<=funds.limit) offers.set(key,{...funds,kind,recovered:recovered.has(id)});
   }
 }
@@ -234,6 +246,24 @@ export function skillTraining(c,issue,owned) {
     return s?.skills[p.id]?.training===2 && s.level===p.level && balance(h)===p.credits-p.cost;
   }
   function result(p,ok) {
+    // A failed reading can make an already trained, unused school
+    // worth a small trial. It cannot justify buying a skill, learning
+    // a spell or guessing a rank. Never add a second trial budget.
+    if (p.kind==="study") {
+      const skill=c.stats?.skills?.[p.studySkill], db=m.encounters;
+      if (m.training?.reading?.lesson===p.id) delete m.training.reading;
+      if (!ok && !p.refused && !p.interrupted && !p.errorCode && p.useDone && p.retained &&
+          p.studyNotice && p.mentionsSkill && valid(p.studySkill) && !p.untrained &&
+          p.key==="study:"+p.id && valid(p.id) && whole(p.sent) && c.now-p.sent>9000 && c.now-p.sent<=12000 &&
+          m.cooldown?.[p.key]===c.now+1800000 && c.lastPenalty===0 && m.vitae===0 && m.lossAt==null &&
+          skill?.training>=2 && whole(skill.ranks) && whole(skill.base) && valid(skill.nextCost) &&
+          valid(c.stats.level) && whole(db?.xp) && whole(db.paid) && db.paid>=24 && db.xp>=db.paid &&
+          usage(m,c.now).paid>=8) {
+        (m.training ??= {}).reading={id:p.studySkill,lesson:p.id,at:c.now,level:c.stats.level,
+          training:skill.training,rank:skill.ranks,base:skill.base,remaining:Math.floor(db.xp/db.paid)};
+      }
+      return;
+    }
     if (p.kind==="raise") {
       const gain=ranks.finish(p,ok);
       if (ok && p.via) {
@@ -399,10 +429,10 @@ export function skillTraining(c,issue,owned) {
     return result;
   }
   const offers=new Map();
-  function needs(reserved,firstLesson) {
+  function needs(reserved,firstLesson,waiting) {
     let demand=conservation();
     offers.clear();
-    schoolOffers(c,panelSkills,owned,reserved,offers,firstLesson);
+    schoolOffers(c,panelSkills,owned,reserved,offers,firstLesson,waiting);
     for (const [key,bid] of offers) (demand ??= {})[key]=bid.kind==="active"?1.25:1;
     const db=m.encounters, now=c.now;
     for (const mode of deliveries) {
@@ -456,6 +486,10 @@ export function skillTraining(c,issue,owned) {
     const funds=m.training.schoolFunds ??= {};
     funds[bid.kind]={...bid.entry,spent:bid.entry.spent+p.cost};
     p.schoolTrial=bid.kind;
+    if (bid.reading) {
+      bid.reading.remaining-=p.cost;
+      p.studyPractice=true;
+    }
     if (bid.recovered) p.recoveredPractice=true;
     if (bid.lesson) p.lesson=bid.lesson;
   }

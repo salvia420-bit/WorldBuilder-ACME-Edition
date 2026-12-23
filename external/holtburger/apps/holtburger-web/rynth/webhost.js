@@ -2225,7 +2225,14 @@ export class RynthWebHost {
   TryGetPracticeSkills() {
     return this._skillPanel(true);
   }
-  _skillPanel(practice) {
+  // Resolve one label read on screen. The player receives an id only
+  // for a unique active row. Names and character presets stay here.
+  TryMatchSkillLabel(label) {
+    if (typeof label!=="string" || label.length>64 || !/^[a-z]+(?:[ -][a-z]+)*$/i.test(label)) return;
+    const rows=this._skillPanel(true,label.toLowerCase());
+    if (rows?.length===1 && !rows[0].disputed) return rows[0].id;
+  }
+  _skillPanel(practice,label) {
     const raw = this._live("GetCharacterGenCatalog");
     const rows = raw instanceof Map ? raw.get("skills") : raw?.skills;
     const guid = this.GetPlayerId();
@@ -2236,6 +2243,8 @@ export class RynthWebHost {
       const row = plainFromMaps(entry);
       if (!row || row.retired !== false ||
           !(row.trainedCost > 0 || practice && row.trainedCost === 0)) continue;
+      if (label!=null && (typeof row.name!=="string" || row.name.length>64 ||
+          row.name.toLowerCase()!==label)) continue;
       const { skillId: id, trainedCost: cost, description } = row;
       if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(cost) ||
           typeof description !== "string" || description.length > 2048) return null;

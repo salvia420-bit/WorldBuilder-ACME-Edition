@@ -128,6 +128,16 @@ export function lessonFromPack(h,items,known,stats,wanted,blocked) {
     return {kind:"study",key:"study:"+row.lesson,id:row.lesson,guid:i.guid,wcid:i.wcid};
   }
 }
+// Re-use the normal inventory checks without sending a use. Only the
+// exact object whose silent timeout started this wait can qualify.
+export function waitingLesson(h,items,known,stats,wanted,cooldown,reading) {
+  const key="study:"+reading.lesson, until=reading.at+1800000;
+  if (cooldown?.[key]!==until) return false;
+  const order=lessonFromPack(h,items,known,stats,wanted,k=>k!==key);
+  return !!(order && order.id===reading.lesson &&
+    cooldown[waitingKey(order,order.id)]===until && known.get(order.guid)?.flags!=null &&
+    items.some(i=>i.guid===order.guid && i.wcid===order.wcid && !(i.stackSize>1)));
+}
 export function learned(h,p) {
   return !p.interrupted && !p.refused && !!h.TryGetKnownSpells?.()?.includes(p.id);
 }

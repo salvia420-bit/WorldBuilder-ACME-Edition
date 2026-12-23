@@ -918,6 +918,24 @@ function sightLine(m,x,y,now,lead,avoid,session,track) {
   }
 }
 
+// A barrier can also send the player round a triangle. Look only at
+// continuous movement after the last advance, payment or interruption.
+// A long straight leg and a small wobble at the destination do not count.
+function walkedCircuit(track,now,since,x,y) {
+  if (!(track?.length>=5 && since>=0 && now-since>=12000)) return false;
+  let px=x,py=y,time=now,length=0,far=0;
+  for (let i=track.length-1;i>=0;i--) {
+    const {at,xy:[a,b]}=track[i];
+    const step=Math.hypot(a-px,b-py), gap=Math.hypot(x-a,y-b);
+    if (!(at>=since && at<=time && time-at<=5000 && now-at<=60000 && step<=20)) break;
+    length+=step;
+    far=Math.max(far,gap);
+    if (now-at>=12000 && length>=72 && far>=32 && gap<=16) return true;
+    px=a;py=b;time=at;
+  }
+  return false;
+}
+
 // Read back the actual path, not the last two destinations. Only an
 // uninterrupted out-and-back in the same narrow corridor qualifies.
 function retraced(track,now,start,x,y,u,v) {
@@ -961,6 +979,11 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     lead.retraceSince>=0 && now-lead.retraceSince>=12000 && now-lead.retraceSince<=70000;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
   const before=gap(x,y);
+  const circuit=lead?.key && !bend && !line && !lead.transfer && !lead.continuing &&
+    !lead.supplier && !lead.fieldReturn && !lead.allowance && lead.d>144 &&
+    lead.bestGap>144 && lead.bestGap<=before+18 && before<=lead.bestGap+72 &&
+    lead.circuitSince>=0 && now-lead.circuitSince<=70000 &&
+    walkedCircuit(track,now,Math.max(lead.circuitSince,m.metrics?.lastXpMs || 0),x,y);
   const glance=!lead && context.glance?.at===now && !threats.length && context.glance;
   let best=-Infinity,choice,detail,avoided=0;
   let alternate,sideScore=-Infinity;
@@ -992,7 +1015,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     // The usual ten-metre progress allowance can leave the only
     // acceptable step pointing back at the same patch. Keep a clear
     // side step for that case, even if it briefly gives up progress.
-    if ((!lead || approachTurn && gain>=-36 && !g.relief && !g.emptySearch) &&
+    if ((!lead || (approachTurn || circuit) && gain>=-36 && !g.relief && !g.emptySearch) &&
         !crossing && track?.length>=5 && !recent && !g.narrow && !g.streetStep && !g.departure &&
         score>sideScore && Math.hypot(x-u,y-v)<=54.01 &&
         !track.some(p=>p.at<=now && now-p.at<90000 && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
@@ -1021,6 +1044,18 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(along>0 && {trailMetres:line.metres}),
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score+closer;
+  }
+  // With no forward step, the fallback may walk back into the same
+  // obstruction. Also consider a lateral step if even the best direction
+  // ends on the recent path without a real advance. Never renew the clock.
+  if (circuit && alternate && alternate!==choice && !detail?.crossing) {
+    const [u,v]=choice ? position(choice) : [x,y];
+    if (!choice || gap(u,v)>=lead.bestGap-18 &&
+        track.some(p=>p.at>=lead.circuitSince && p.at<=now && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
+      choice=alternate;
+      detail={entrance:lead.key,gain:Math.round(before-gap(...position(choice))),
+        changed:choice!==first,retrace:true,circuit:true};
+    }
   }
   if (!choice) return first;
   if (!lead && goal.sea) detail.sea=goal.sea;

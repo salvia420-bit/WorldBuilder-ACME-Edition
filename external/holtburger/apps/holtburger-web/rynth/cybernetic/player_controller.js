@@ -24,7 +24,8 @@ const portalErrors=new Map([
 function lessonLine(e) {
   if (e.kind!==K.CHAT_RECEIVED || typeof e.text!=="string" || e.text.length>384 ||
       /[\r\n]/.test(e.text) || !/^(?:you|your|this)\b/i.test(e.text) ||
-      !/\b(?:learn|learning|study|read|scroll|spell)\b/i.test(e.text)) return false;
+      !/\b(?:learn|learning|study|read|scroll|spell)\b/i.test(e.text) &&
+      !/^you are not trained in [a-z -]{1,64}[!.]?$/i.test(e.text)) return false;
   switch (e.u32b) {
     case 0: return e.u32===0 || e.u32===5;  // system
     case 7: return e.u32===7 || e.u32===17; // magic, spellcasting
@@ -32,6 +33,29 @@ function lessonLine(e) {
     case 9: return e.u32===0 || e.u32===9;  // transient
     default: return false;
   }
+}
+
+// An explicit first-person shortfall can identify a skill on the
+// character's own panel. No spell record, minimum rank or price is
+// inferred from the line. An untrained skill is diagnostic only.
+function studyNotice(c,h,p,e) {
+  const first=!p.studyNotice;
+  p.studyNotice=true;
+  if (/\b(?:skills?|skilled|training|trained|ability|proficient)\b/i.test(e.text)) p.mentionsSkill=true;
+  if (/\blevel\b/i.test(e.text)) p.mentionsLevel=true;
+  if (!first) {
+    delete p.studySkill;
+    delete p.untrained;
+    return;
+  }
+  if (!p.mentionsSkill || e.u32b!==0 || c.now-p.sent>4000) return;
+  const level=/^you are not (?:skilled|proficient) enough (?:in|with|at) ([a-z -]{1,64}) to (?:learn|study|read) (?:this |the |that )?(?:spell|scroll)[.!]?$/i.exec(e.text);
+  const missing=!level && /^you are not trained in ([a-z -]{1,64})[.!]?$/i.exec(e.text);
+  if (!level && !missing) return;
+  const id=h.TryMatchSkillLabel?.((level || missing)[1]), skill=c.stats?.skills?.[id];
+  if (!(Number.isSafeInteger(id) && id>0 && skill)) return;
+  if (level && skill.training>=2) p.studySkill=id;
+  else if (missing && (skill.training===0 || skill.training===1)) p.untrained=id;
 }
 
 // Link one isolated kill to one sheet increment in either packet order.
@@ -211,11 +235,7 @@ export function installController(bot, options) {
     if (p?.kind==="study" && !p.interrupted && !p.refused && !c.suspended &&
         c.now>=p.sent && c.now-p.sent<=9000) {
       if (e.kind===K.USE_DONE) p.useDone=true;
-      if (lessonLine(e)) {
-        p.studyNotice=true;
-        if (/\b(?:skill|training|trained|ability)\b/i.test(e.text)) p.mentionsSkill=true;
-        if (/\blevel\b/i.test(e.text)) p.mentionsLevel=true;
-      }
+      if (lessonLine(e)) studyNotice(c,h,p,e);
     }
     // Only the server's personal attunement receipt can change home.
     // A use acknowledgement and a player repeating the text cannot.

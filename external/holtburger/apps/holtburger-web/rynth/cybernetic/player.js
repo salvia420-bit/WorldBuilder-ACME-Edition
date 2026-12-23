@@ -22,7 +22,7 @@ import { challengeRange, challengeFor, canAssess, recoveryChallenge, sameChallen
 import { closesOn, confirmHome, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, newHome, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, portalView, reportsContact } from "./player_portals.js";
-import { componentStudy, delayLesson, learned, lessonDrop, lessonFromPack, lessonInterest, lessonOffer, lessonRoom, spellbook } from "./player_book.js";
+import { componentStudy, delayLesson, learned, lessonDrop, lessonFromPack, lessonInterest, lessonOffer, lessonRoom, spellbook, waitingLesson } from "./player_book.js";
 import { castingDrop, magicPractice } from "./player_magic.js";
 import { skillTraining } from "./player_training.js";
 import { inqSkillForSchool } from "../../scene3d/spell_range.js";
@@ -4364,8 +4364,12 @@ export function drivePlayer(c) {
       const weapon=instrument();
       const needs=practice.needs();
       const firstLesson=()=>practiceSafe() && practice.first(items,known);
+      const waiting=r=>practiceSafe() && !social.lootTask() && !loading && !returns.length &&
+        !m.discovery?.outing && !interested() && (!g || isFreeWalk(g) && !g.guid && !g.frontier?.entrance &&
+          !g.forSupplies && !g.relief && !g.departure) && waitingLesson(h,items,known,c.stats,
+          i=>model.active().some(t=>t.wanted.includes(i.wcid)),m.cooldown,r);
       const first=advance(c.stats,known.get(weapon?.guid)?.skill || weapon?.weaponSkill,blocked,
-        {...needs,...training.needs(needs,firstLesson)},m.training?.returns,training.upkeep(),earnings.values());
+        {...needs,...training.needs(needs,firstLesson,waiting)},m.training?.returns,training.upkeep(),earnings.values());
       if (first) {
         // Catch up after a windfall in small batches. Every step still
         // requires a changed rank and a fresh cost on the character sheet.

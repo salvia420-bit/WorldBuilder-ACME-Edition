@@ -635,6 +635,7 @@ export function portalVisits(c) {
     const p=portalView(m.portals[lead.key]?.from || m.discovery.openings?.[lead.key]);
     if (!p) return;
     const continuous=dt>0 && dt<=2000;
+    if (!continuous || !quiet || hp<.95 || stamina<.8 || m.pending) lead.interrupted=c.now;
     const defended=!quiet && defender?.kind==="creature" && defender.at===c.now && defender.distance<=60;
     if (continuous && previous.defended && defended) {
       lead.defending+=dt;
@@ -888,6 +889,22 @@ export function portalVisits(c) {
           c.now-lead.start+20000<lead.budget && c.lastPenalty===0 && m.vitae===0 &&
           sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 && !m.pending)
         r.retraceSince=lead.at;
+      // Only a continuing search in good standing can price a circuit.
+      // Include an already productive return, with the same trip and
+      // receipt, only after real progress. A transfer cannot qualify.
+      const rec=m.portals[lead.key];
+      const returning=lead.repeat && !lead.transfer && !lead.fieldSurvey && rec?.visit?.paid>0 &&
+        lead.cell===rec.cell && lead.visit===rec.visit.at && lead.walkMs>=12000 &&
+        lead.best<lead.initial-18 && r.d<lead.initial-18;
+      const since=Math.max(lead.at,lead.interrupted ?? lead.at);
+      if ((r.retraceSince!=null || returning) && !lead.sidestepped && !lead.checks &&
+          lead.closest>144 && r.d<=lead.best+72 && c.now-since>=12000 &&
+          c.now-lead.at-lead.defending<=70000 && c.now-lead.start+20000<lead.budget &&
+          c.lastPenalty===0 && m.vitae===0 && sample?.at===c.now && sample.quiet &&
+          sample.hp>=.95 && sample.stamina>=.8 && !m.pending) {
+        r.circuitSince=since;
+        r.bestGap=lead.best;
+      }
       if (!lead.repeat && !lead.fieldSurvey && db.openings?.[r.key]?.foot && r.d>72 && r.d<=384)
         r.trailMs=lead.budget-(c.now-lead.start);
       return r;

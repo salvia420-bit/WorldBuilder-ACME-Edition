@@ -26069,3 +26069,277 @@ test("company estimates rotate with training and age and skip style switches",()
   assert.equal(record().at,c.now);
   c.detach();
 });
+
+test("a quiet loop on a distant approach can favour one clear side without sacrificing a real advance",()=>{
+  for (const mode of ["untried","paid","partial","no forward","unchecked","fresh","unsafe","supply","transfer",
+      "narrow","trail","tired","step too long","progress","untouched","advance","new","lost signal",
+      "recent","gaps","jump","wobble","short path","late","near","danger","allowance","contacts"]) {
+    const {m,pose,now}=openMargins(), [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const lead={key:"door",repeat:mode==="paid",x,y:y-610,d:610,circuitSince:now-20000,bestGap:603};
+    const offsets=[[0,0],[8,0],[16,0],[24,0],[32,0],[40,0],[40,8],[40,16],[40,24],[40,32],
+      [32,32],[24,32],[16,24],[8,16],[0,8],[0,0]];
+    const track=offsets.map(([a,b],i)=>({at:now-(offsets.length-1-i)*1000,xy:[x+a,y+b]}));
+    const back={...pose,kind:"scout",x:pose.x+40,score:-9};
+    const turn={...pose,kind:"scout",x:pose.x-32,y:pose.y+30,score:0};
+    if (mode==="unchecked") delete lead.circuitSince;
+    if (mode==="fresh") lead.circuitSince=now-10500;
+    if (mode==="unsafe") m.danger[tile(turn)]=now+4500;
+    if (mode==="supply") lead.supplier=true;
+    if (mode==="transfer") lead.transfer=true;
+    if (mode==="narrow") turn.narrow=true;
+    if (mode==="trail") track.unshift({at:now-40000,xy:[x-32,y+30]});
+    if (mode==="tired") lead.continuing=true;
+    if (mode==="step too long") turn.x-=24;
+    if (mode==="progress") Object.assign(back,{x:pose.x,y:pose.y-44});
+    if (mode==="untouched") Object.assign(back,{x:pose.x-36});
+    if (mode==="advance") lead.bestGap=630;
+    if (mode==="partial") lead.bestGap=622;
+    if (mode==="new") turn.objCellId+=65536;
+    if (mode==="lost signal") track[7].at=now+1;
+    if (mode==="recent") m.metrics.lastXpMs=now-8200;
+    if (mode==="gaps") track[7].at-=6000;
+    if (mode==="jump") track[7].xy[1]+=48;
+    if (mode==="wobble") for (const p of track) p.xy=[x+(p.xy[0]-x)/2,y+(p.xy[1]-y)/2];
+    if (mode==="short path") track.splice(0,6);
+    if (mode==="late") lead.circuitSince=now-72000;
+    if (mode==="near") Object.assign(lead,{y:y-140,d:140,bestGap:134});
+    if (mode==="allowance") lead.allowance=30000;
+    if (mode==="contacts") turn.contact=true;
+    const threats=mode==="danger"?[{...turn,y:turn.y+17}]:[];
+    const clear=p=>mode!=="no forward" || p!==back;
+    const before=structuredClone(lead), count=m.discovery.blocks.count;
+    const choice=frontierChoice(back,[back,turn],m,pose,now,clear,lead,undefined,threats,{track});
+    const changed=["paid","untried","partial","no forward"].includes(mode);
+    assert.equal(choice===turn,changed,mode);
+    assert.equal(!!choice.frontier?.circuit,changed,mode);
+    if (changed) {
+      assert.equal(choice.frontier.retrace,true);
+      assert.equal(choice.frontier.entrance,lead.key);
+      assert.equal(choice.frontier.gain,-31);
+      assert.equal(choice.guid,undefined);
+    }
+    assert.deepEqual(lead,before);
+    assert.equal(m.discovery.blocks.count,count);
+  }
+});
+
+test("the paid return needs real prior progress, healthy scouting and a current visit to try a circuit",()=>{
+  for (const mode of ["quiet","different","no gain","late","contact","gaps","busy","fresh fight","hurt",
+      "spent","reward changed","recovery","penalty","near","tired","too little","unresolved"]) {
+    const {c,pose,record,key,memory:m,now,visit,track,prior,events,calls}=revisitableField(),v=c.voyages;
+    c.lastPenalty=m.vitae=0;
+    visit.travel=100000;
+    const aim=v.direction(pose,track,c.interactions.model.eligibleOpening);
+    assert.equal(aim?.key,key,mode);
+    assert.equal(aim.circuitSince,undefined);
+    const start={...pose};
+    c.goal={kind:"scout",frontier:{entrance:mode==="different"?key+"x":key}};
+    const end=mode==="late"?78:mode==="too little"?10:27;
+    for (let i=1;i<=end;i++) {
+      c.now=now+i*1000;
+      if (mode==="gaps" && i%3) continue;
+      if (mode==="busy") m.pending={kind:"loot"};
+      if (mode==="spent" && i===10) c.goal.frontier.retrace=true;
+      if (mode==="contact" && i===16)
+        v.checkOpening({...record,at:c.now,kind:"portal",guid:13,distance:43},key,"company");
+      Object.assign(pose,testOpeningOffset(start,mode==="no gain"?14:mode==="near"?472:48));
+      v.observe(pose,mode==="hurt"?.9:1,mode==="tired"?.7:1,mode!=="fresh fight" || i!==20);
+    }
+    if (mode==="reward changed") prior.visit={...visit,at:visit.at+1};
+    if (mode==="penalty") c.lastPenalty=m.vitae=1;
+    if (mode==="unresolved") {pose.cellResolved=false; c.now+=1000;v.observe(pose,1,1,true);}
+    const r=v.direction(pose,track,c.interactions.model.eligibleOpening,mode==="recovery");
+    assert.equal(r?.circuitSince,mode==="quiet"?now+1000:undefined,mode);
+    assert.equal(r?.retraceSince,undefined,mode);
+    if (mode==="quiet") {
+      assert.equal(Math.round(r.bestGap),552);
+      c.goal.frontier.retrace=true;
+      c.now+=1000; v.observe(pose,1,1,true);
+      assert.equal(v.direction(pose,track,c.interactions.model.eligibleOpening)?.circuitSince,undefined);
+      c.now=now+91000;
+      assert.equal(v.direction(pose,track,c.interactions.model.eligibleOpening),undefined);
+      assert.equal(events.find(e=>e.type==="entrance-search-end")?.reason,"stalled");
+    }
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a visible skill label resolves only a unique undisputed row without exposing panel names",()=>{
+  for (const mode of ["ok","not present","ambiguous","retired","unknown","disputed","other","overflow",
+      "invalid","not ready"]) {
+    const r={skillId:725,trainedCost:6,description:"Cast spells on tools.",retired:false,name:"Glimmer Craft"};
+    const rows=[r];
+    if (mode==="ambiguous") rows.push({...r,skillId:791});
+    if (mode==="retired") r.retired=true;
+    if (mode==="unknown") delete r.name;
+    if (mode==="not present") rows.length=0;
+    const h=new RynthWebHost({playerGuid:()=>mode==="not ready"?0:221,
+      objectIntProperty:(guid,k)=>k===188?1:undefined,
+      getCharacterGenCatalog:()=>new Map([["skills",rows.map(row=>new Map(Object.entries(row)))]]),
+      getSkillCostsForHeritage:()=>({trainedCost:mode==="disputed"?4:6})
+    },{noEventTap:true});
+    const label=mode==="other"?"Craft":mode==="overflow"?"a".repeat(65):
+      mode==="invalid"?"Glimmer\nCraft":"glimmer CRAFT";
+    assert.equal(h.TryMatchSkillLabel(label),mode==="ok"?725:undefined,mode);
+    for (const panel of [h.TryGetPracticeSkills(),h.TryGetTrainingOptions()])
+      assert.ok(!panel?.some(row=>"name" in row));
+  }
+});
+
+test("only a single personal study shortfall can identify a matching live skill",()=>{
+  for (const mode of ["notice","system","untrained","duplicate","other","late","speaker","magic",
+      "advancement","chat","mixed","unlisted","trained","not trained","multiline","unavailable",
+      "missing ability","wrong order","interrupted","refused","finished","unrelated"]) {
+    const {event,c,h,memory:m}=stoneScene(), untrained=["untrained","trained"].includes(mode);
+    const p=m.pending={kind:mode==="finished"?"cast":"study",guid:94,wcid:152,id:63,key:"study:63",
+      sent:c.now-(mode==="late"?4100:1000),interrupted:mode==="interrupted",refused:mode==="refused"};
+    const skill={training:["untrained","not trained"].includes(mode)?1:2,ranks:6};
+    (c.stats.skills ??= {})[711]=skill;
+    h.TryMatchSkillLabel=n=>n==="Glimmer Craft" && mode!=="unlisted"?711:undefined;
+    if (mode==="unavailable") delete h.TryMatchSkillLabel;
+    if (mode==="missing ability") delete c.stats.skills[711];
+    const message=untrained?"You are not trained in Glimmer Craft!":
+      "You are not skilled enough in Glimmer Craft to learn this spell.";
+    const text=mode==="speaker"?"Someone says "+message:mode==="multiline"?message+"\nsecond":
+      mode==="wrong order"?"You can learn this spell with Glimmer Craft.":
+      mode==="unrelated"?"You are not skilled enough in Glimmer Craft to move this object.":message;
+    const [u32,u32b]=mode==="system"?[5,0]:mode==="chat"?[3,3]:mode==="magic"?[7,7]:
+      mode==="advancement"?[13,8]:mode==="mixed"?[5,7]:[0,0];
+    event({kind:K.CHAT_RECEIVED,u32,u32b,text});
+    if (mode==="duplicate" || mode==="other")
+      event({kind:K.CHAT_RECEIVED,u32,u32b,text:mode==="other"?"You learn a spell.":text});
+    event({kind:K.USE_DONE});
+    assert.equal(p.studySkill,["notice","system"].includes(mode)?711:undefined,mode);
+    assert.equal(p.untrained,mode==="untrained"?711:undefined,mode);
+    assert.ok(!JSON.stringify(m).includes("Glimmer"));
+    assert.equal(m.training?.reading,undefined);
+    c.dispose();
+  }
+});
+
+test("a practice check revalidates the waiting lesson in the pack without using it",async()=>{
+  const {waitingLesson,delayLesson}=await import("../rynth/cybernetic/player_book.js");
+  for (const mode of ["valid","asked","known","changed","replaced","expired","different","unreadable",
+      "missing","restricted","unclear","stacked","worn","bonded","key","wrong reply","other lesson"]) {
+    const p={kind:"study",key:"study:301",id:301,guid:581,wcid:124,sent:2500};
+    const now=12000, cd={};
+    delayLesson(cd,p,now);
+    const h={TryGetKnownSpells:()=>mode==="known"?[301]:[],
+      CanUseObject:()=>mode!=="unreadable",UseObject:()=>assert.fail("unexpected use")};
+    const item={guid:mode==="replaced"?613:581,wcid:mode==="changed"?136:124,itemType:0x2000,
+      stackSize:mode==="stacked"?2:1,bonded:mode==="bonded",equipMask:mode==="worn"?1:0};
+    const entry={wcid:mode==="wrong reply"?188:item.wcid,flags:mode==="unclear"?undefined:0,
+      lesson:mode==="other lesson"?401:301,requirements:[],protectedItem:mode==="restricted"};
+    const r={lesson:mode==="different"?373:301,at:mode==="expired"?now-1800001:now};
+    if (mode==="key") cd[p.key]++;
+    const items=mode==="missing"?[]:[item], book=new Map([[item.guid,entry]]);
+    assert.equal(waitingLesson(h,items,book,{},()=>mode==="asked",cd,r),mode==="valid",mode);
+  }
+});
+
+test("an acknowledged study shortfall can share one payment of the existing trial allowance",async()=>{
+  const {delayLesson}=await import("../rynth/cybernetic/player_book.js");
+  for (const mode of ["pay","indirect","known","reload","unconfirmed","no notice","absent","interrupted",
+      "learned","refused","no price","too few","no practice","insufficient","untrained","penalty","other",
+      "withdrawn","not held","low return","ambiguous","missing skill","different level","stale","unavailable",
+      "changed training","practiced","short","future","reserved","error","no corroboration","different key"]) {
+    const {c,stats,memory:m,skills,panel,calls,known,policy,attach}=student();
+    c.lastPenalty=m.vitae=mode==="penalty"?3:0;
+    m.level=stats.level;
+    m.training={productivity:{},schoolFunds:{trial:{from:215000,spent:0,initial:215}}};
+    if (mode==="low return") m.training.returns={"skills:901":{training:2,n:4,gain:1}};
+    if (mode==="ambiguous") panel.push({...panel.find(r=>r.id===901),id:803});
+    if (mode==="too few") m.encounters.paid=23;
+    if (mode==="no practice") m.magic.spells={};
+    if (mode==="practiced") m.training.productivity.abc={live:{kind:"casting",id:901}};
+    stats.unspentXp=mode==="insufficient"?179:18000;
+    skills[901]={training:mode==="untrained"?1:2,nextCost:mode==="no price"?0:180,ranks:3,base:9,current:14};
+    if (mode==="known") known.add(901);
+    const p={kind:"study",key:"study:508",guid:1234,wcid:199,id:508,
+      sent:c.now-(mode==="short"?8999:9500),studySkill:mode==="missing skill"?812:901,
+      useDone:mode!=="unconfirmed",studyNotice:mode!=="no notice",mentionsSkill:mode!=="no corroboration",
+      retained:mode!=="absent",refused:mode==="refused",interrupted:mode==="interrupted"};
+    if (mode==="error") p.errorCode=30;
+    if (mode==="different key") p.key="study:423";
+    if (mode!=="learned") delayLesson(m.cooldown,p,c.now);
+    policy.result(p,mode==="learned");
+    if (mode==="other") panel.find(r=>r.id===901).description="Learn basic juggling.";
+    if (mode==="withdrawn") m.lossAt=c.now;
+    if (mode==="stale") c.now+=1800000;
+    if (mode==="future") c.now--;
+    if (mode==="changed training") skills[901].training=3;
+    if (mode==="different level") stats.level++;
+    if (mode==="reload") m.training=JSON.parse(JSON.stringify(m.training));
+    const read=mode==="unavailable"?undefined:r=>mode!=="not held" && r.lesson===508;
+    const reserve=mode==="reserved"?{"skills:901":1}:undefined;
+    const t=mode==="reload"?attach():policy;
+    const key="skills:901";
+    const expected=["pay","indirect","known","reload"].includes(mode);
+    const demand=t.needs(reserve,null,read);
+    assert.equal(!!demand?.[key],expected,mode);
+    assert.deepEqual(calls,[]);
+    if (!expected) continue;
+    assert.equal(m.training.reading.remaining,1500);
+    const bid=mode==="indirect"?{key:"attributes:2",basis:"indirect",via:901,cost:1490}:
+      {key,basis:"practice",cost:180};
+    t.beforeRaise(bid);
+    assert.equal(bid.studyPractice,true);
+    assert.equal(bid.schoolTrial,"trial");
+    assert.equal(m.training.schoolFunds.trial.spent,bid.cost);
+    assert.equal(m.training.reading.remaining,1500-bid.cost);
+    assert.equal(!!attach().needs(undefined,null,read)?.[key],mode!=="indirect");
+    if (mode==="pay") {
+      t.result({...p,retained:false},true);
+      assert.equal(m.training.reading,undefined);
+    }
+  }
+});
+
+test("a failed lesson needs both its own inventory timeout and a matching skill panel before practice",()=>{
+  for (const mode of ["match","no item","no acknowledgement","different lesson","no message","no skill"]) {
+    const {event,c,h,step,memory:m,inventory,rows,calls}=stoneScene();
+    delete rows[7];
+    const first=865000;
+    h.TryGetVitae=()=>1;
+    h.TryGetKnownSpells=()=>[];
+    h.TryGetPracticeSkills=()=>[{id:711,cost:8,description:"Cast spells to improve your abilities."}];
+    h.TryMatchSkillLabel=n=>mode!=="no skill" && n==="Glimmer Craft"?711:undefined;
+    h.CanUseObject=g=>g===21;
+    h.TryGetObjectAppraisal=g=>g===21?{guid:g,identifySuccess:true,
+      properties:{dids:{Spell:811},ints:{ItemType:0x2000}}}:null;
+    h.RaiseSkill=(id,cost)=>!!calls.push(["rank",id,cost]);
+    h.TrainSkill=()=>assert.fail("a reading cannot request skill credits");
+    const scroll={guid:21,wcid:90,itemType:0x2000,stackSize:1,equipMask:0,flags:4};
+    inventory.push(scroll);
+    Object.assign(c.stats,{level:19,totalXp:2500000,unspentXp:0,
+      skills:{711:{training:2,ranks:1,current:22,base:17,nextCost:105}}});
+    m.level=19;
+    Object.assign(m.encounters,{paid:210,xp:315000});
+    (m.training ??= {}).productivity={};
+    m.magic.spells[415]={at:first,success:10,paidSamples:9,paidMana:113};
+    step(first);
+    assert.equal(m.pending?.kind,"study",mode);
+    step(first+1000);
+    if (mode!=="no message") event({kind:K.CHAT_RECEIVED,u32:0,u32b:0,
+      text:"You are not proficient enough with Glimmer Craft to read the scroll."});
+    if (mode!=="no acknowledgement") event({kind:K.USE_DONE});
+    if (mode==="no item") inventory.pop();
+    step(first+9500);
+    if (mode==="different lesson") scroll.wcid++;
+    assert.equal(m.pending?.kind==="study",false);
+    assert.equal(calls.some(a=>a[0]==="rank"),false);
+    c.stats.unspentXp=3600;
+    c.goal=undefined;
+    c.bot.router.cancel();
+    step(first+16000);
+    assert.deepEqual(calls.filter(a=>a[0]==="rank"),mode==="match"?[["rank",711,105]]:[],mode);
+    assert.equal(calls.filter(a=>a[0]==="use").length,1);
+    if (mode==="match") {
+      assert.equal(m.pending.studyPractice,true);
+      assert.equal(m.training.reading.remaining,1395);
+    }
+    assert.ok(!JSON.stringify(m).includes("Glimmer"));
+    c.dispose();
+  }
+});
