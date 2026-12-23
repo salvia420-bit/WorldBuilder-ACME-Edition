@@ -11959,9 +11959,9 @@ test("a passing scout prioritises a fresh stone mid-leg even in danger and on a 
   }
 });
 
-test("two consistent inactive sightings cool only an untried remote bearing",()=>{
+test("two consistent inactive sightings rule out a trial until fresh positive evidence",()=>{
   for (const mode of ["inactive","first","too soon","late","other guid","stale","changed","absent",
-      "missing","opaque","unknown","reports","walk-in","hidden","no draw","click","active again","expires"]) {
+      "missing","opaque","unknown","reports","walk-in","hidden","no draw","click","active again","waited"]) {
     const {c,tick,gate,rows,h,key,memory:m,now,calls,ids}=observedEntrance();
     const model=c.interactions.model;
     let state=0x14, usable=false;
@@ -11983,16 +11983,18 @@ test("two consistent inactive sightings cool only an untried remote bearing",()=
     if (mode==="no draw") state|=32;
     if (mode==="click") usable=true;
     if (mode!=="first") tick(now+(mode==="too soon"?200:mode==="late"?3500:700));
-    const inactive=["inactive","active again","expires"].includes(mode);
+    const inactive=["inactive","active again","waited"].includes(mode);
     assert.equal(model.eligibleOpening(key,lead()),!inactive,mode);
     assert.equal(c.portalBook.allows(key),true,mode);
     assert.equal(lead().guid,undefined);
     assert.equal(m.portalDenials?.[key],undefined);
     assert.equal(m.places[key],undefined);
-    assert.equal(model.eligibleOpening(key,{...lead(),kind:"portal",guid:11}),true,mode);
+    const live={...lead(),kind:"portal",wcid:705,guid:11};
+    const pending=["first","too soon","late","stale"].includes(mode);
+    assert.equal(model.eligibleOpening(key,live),!inactive && !pending,mode);
     if (mode==="active again") {state=0x0c;tick(now+1400);}
-    if (mode==="expires") c.now=now+1801000;
-    assert.equal(model.eligibleOpening(key,lead()),mode!=="inactive",mode);
+    if (mode==="waited") c.now=now+86400001;
+    assert.equal(model.eligibleOpening(key,lead()),!["inactive","waited"].includes(mode),mode);
     assert.deepEqual(calls,[],mode);
     // Reusing a live GUID for a different class requires a fresh ID.
     assert.deepEqual(ids,mode==="changed"?[11]:[],mode);
@@ -12094,7 +12096,7 @@ test("an older price needs eight personal receipts, a live matching level and a 
   }
 });
 
-test("passive inactive evidence changes only the distant direction to that exact opening",()=>{
+test("passive inactive evidence excludes that exact opening even after half an hour",()=>{
   for (const mode of ["cold","click","contact","moved","gap","other","timeout"]) {
     const {view,h,visible,key,record,rows,pose,now,step,c,memory:m,calls}=searchField();
     const start={...pose}, gate={...record};
@@ -12118,7 +12120,7 @@ test("passive inactive evidence changes only the distant direction to that exact
     Object.assign(pose,start);
     step(now+(mode==="timeout"?1802000:4200));
     assert.equal(c.goal?.kind,"scout",mode);
-    assert.equal(c.goal?.frontier?.entrance,mode==="cold"?undefined:key,mode);
+    assert.equal(c.goal?.frontier?.entrance,mode==="cold" || mode==="timeout"?undefined:key,mode);
     assert.equal(c.portalBook.allows(key),true);
     assert.ok(m.portalFacts[key]);
     assert.deepEqual(calls,[]);
@@ -24944,7 +24946,7 @@ test("only a measured directed return can reprice its own remaining walk and doe
   }
 });
 
-test("a fresh trigger can outrank a formerly inactive distant opening within twice the walk",()=>{
+test("an inactive entrance cannot displace a separate eligible opening even when closer",()=>{
   for (const mode of ["eligible","edge","far","unknown","revived","asleep","stale","future","bad flag",
       "local","alone","closed","level","failed","reverse","near","not witnessed","changed","saved"]) {
     const {step,c,now,pose,key,record,calls,events,memory:m}=searchField(0,mode==="local"?110:450);
@@ -24973,9 +24975,10 @@ test("a fresh trigger can outrank a formerly inactive distant opening within twi
     const before=structuredClone(m.discovery.openings);
     step(now);
     const chosen=events.find(e=>e.type==="entrance-search");
-    const switched=["eligible","edge","reverse","saved"].includes(mode);
-    assert.equal(c.goal?.frontier?.entrance,switched || mode==="near"?other:key,mode);
-    assert.equal(!!chosen?.avoidedInactive,switched,mode);
+    const eligible=["eligible","edge","far","reverse","saved","near","local","not witnessed","changed"].includes(mode);
+    const original=["unknown","bad flag","revived"].includes(mode);
+    assert.equal(c.goal?.frontier?.entrance,eligible?other:original?key:undefined,mode);
+    assert.equal(!!chosen,eligible || original,mode);
     assert.equal(chosen?.avoidedDelay,undefined,mode);
     assert.deepEqual(m.discovery.openings,before,mode);
     assert.deepEqual(calls,[]);
@@ -32298,4 +32301,111 @@ test("a measured advance can shorten a failed approach without replacing a clear
     } else assert.equal(result,options.at(-1),mode);
     if (options.length>1) assert.equal(calls,0);
   }
+});
+
+test("a silent outdoor portal needs new evidence before another walk, even in sight",()=>{
+  for (const mode of ["first","still","unknown","restart","contact","click","different","moving",
+      "unknown first","active first","denied","early"]) {
+    const {c,h,memory:m,visible,view,step,record,key,calls,events,now,rows}=searchField(0,23);
+    visible(23);
+    const gate={...record};
+    h.TryGetObjectPosition=()=>({...gate});
+    let state=mode==="active first"?0x0c:0x14, click=mode==="unknown first"?null:false;
+    h.TryGetObjectState=()=>state;
+    h.CanUseObject=()=>click;
+    if (mode==="early") {
+      m.discovery.blocks.count=3;
+      m.progress=now-180000;
+    }
+    if (mode!=="first") {
+      view(now);
+      view(now+750);
+      if (!["unknown first","active first"].includes(mode))
+        assert.ok(m.discovery.openings[key].inactiveAt>0,mode);
+    }
+    if (mode==="unknown") {click=null;state=0;}
+    if (mode==="restart") {
+      c.portalBook.reset();
+      m.discovery.openings=JSON.parse(JSON.stringify(m.discovery.openings));
+      click=null;
+    }
+    if (mode==="contact" || mode==="denied") state=0x0c;
+    if (mode==="click") click=true;
+    if (mode==="denied") m.portalDenials={[key]:{at:now,reason:"quest-required"}};
+    if (mode==="different") {rows[81].wcid++;c.portalBook.forget(81);click=true;}
+    if (mode==="moving") {gate.x+=2;click=true;}
+    step(now+2000);
+    const trial=["contact","click","different","moving","unknown first","active first"].includes(mode);
+    assert.equal(c.goal?.kind==="portal",trial,mode);
+    if (mode==="first") assert.equal(m.discovery.openings[key].inactiveAt,undefined);
+    if (mode==="click" || mode==="contact")
+      assert.equal(m.discovery.openings[key].inactiveAt,undefined);
+    assert.equal(c.portalBook.allows(key),mode!=="denied");
+    assert.equal(events.filter(e=>e.type==="portal-contact").length,0);
+    assert.deepEqual(calls,[]);
+    assert.ok(!m.places[key] && !m.portals[key]);
+    c.detach();
+  }
+});
+
+test("a click or collision change is observed before continuing an untried portal walk",()=>{
+  for (const mode of ["silent","walk-in","click","unknown","unreadable"]) {
+    const {c,h,memory:m,visible,step,record,key,calls,events,now}=searchField(0,23);
+    visible(23);
+    h.TryGetObjectPosition=()=>({...record});
+    let state=0x0c,click=true;
+    h.TryGetObjectState=()=>state;
+    h.CanUseObject=()=>click;
+    step(now);
+    assert.equal(c.goal?.kind,"portal");
+    assert.equal(c.goal.key,key);
+    assert.equal(c.goal.untried,true);
+    click=mode==="click";
+    state=mode==="walk-in"?0x0c:mode==="unknown"?null:mode==="unreadable"?0x4014:0x14;
+    step(now+900);
+    const interrupted=mode==="silent";
+    assert.equal(c.goal?.kind==="portal",!interrupted,mode);
+    if (interrupted) {
+      const stopped=events.find(e=>e.type==="outcome" && e.kind==="portal");
+      assert.equal(stopped?.outcome,"interrupted");
+      assert.equal(stopped.reason,"inactive");
+      assert.equal(m.places[key],undefined);
+      assert.equal(m.discovery.openings[key].inactiveAt,undefined);
+      step(now+1600);
+      assert.ok(m.discovery.openings[key].inactiveAt>0);
+    }
+    assert.deepEqual(calls,[]);
+    assert.deepEqual(m.portals,{});
+    c.detach();
+  }
+});
+
+test("newly witnessed inactivity ends the same remote search without muting another portal",()=>{
+  const {c,h,memory:m,visible,view,step,pose,record,key,calls,events,now}=searchField(0,450);
+  const v=c.voyages, model=c.interactions.model, initial={...pose};
+  step(now);
+  assert.equal(v.searchKey(),key);
+  const gate={...record};
+  Object.assign(pose,{...gate,x:gate.x-56});
+  visible(56);
+  h.TryGetObjectPosition=()=>({...gate});
+  let state=0x14;
+  h.CanUseObject=()=>false;
+  h.TryGetObjectState=()=>state;
+  for (let i=1;i<=6;i++) view(now+i*700);
+  assert.equal(model.eligibleOpening(key,record),false);
+  assert.equal(v.direction(pose,[],model.eligibleOpening),undefined);
+  assert.equal(v.searchKey(),undefined);
+  assert.equal(events.filter(e=>e.type==="portal-availability" && !e.active).length,1);
+  assert.ok(!m.places[key] && !m.portalDenials?.[key]);
+  const other=testOpeningOffset(initial,720);
+  const another="portal:371:"+tile(other);
+  assert.equal(model.eligibleOpening(another,other),true);
+  assert.equal(c.portalBook.inactive({...gate,wcid:372},key),false);
+  state=0x0c;
+  view(now+5000);
+  assert.equal(model.eligibleOpening(key,gate),true);
+  assert.equal(events.filter(e=>e.type==="portal-availability" && e.active).length,1);
+  assert.deepEqual(calls,[]);
+  c.detach();
 });

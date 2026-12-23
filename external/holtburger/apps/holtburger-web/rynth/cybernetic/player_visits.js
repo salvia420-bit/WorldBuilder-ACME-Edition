@@ -922,6 +922,7 @@ export function portalVisits(c) {
     if (m.danger[tile(view)]>c.now || m.danger[tile(p)]>c.now) return "danger";
     if (!a?.wcid) return "appraisal";
     if (key!=="portal:"+a.wcid+":"+tile(p) || rec && rec.wcid!==a.wcid) return "match";
+    if (!rec && p.at!=null && !(p.at<=c.now && c.now-p.at<86400000)) return "age";
     if (!(a.at<=c.now && c.now-a.at<=86400000)) return "age";
     if (m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now) return "cooldown";
     if (p.min>m.level || p.max>0 && p.max<m.level || !c.portalBook.allows(key)) return "access";
@@ -1183,7 +1184,7 @@ export function portalVisits(c) {
       return r;
     }
     let best,score=-Infinity,prior,priorScore=-Infinity,msPerMetre,delays;
-    let active,activeScore=-Infinity,options;
+    let options;
     const dry=c.now-db.blocks.last>=180000 || c.now-m.metrics.lastXpMs>=120000;
     const slow=!dry && !(m.cooldown.examineArea>c.now) && slowProgress();
     for (const key of new Set([...Object.keys(m.portals),...Object.keys(db.openings || {})])) {
@@ -1224,7 +1225,6 @@ export function portalVisits(c) {
       if (!r.repeat && !r.allowance && !r.inspect && p && p.inactiveAt==null &&
           Number.isSafeInteger(p.at) && p.at>=0 && p.at<=c.now && c.now-p.at<86400000 &&
           (isEnvCellId(p.objCellId)?p.roomSeen:p.triggerAt)===p.at) {
-        if (rank>activeScore) {active=r;activeScore=rank;}
         const a=m.portalFacts[key], f=p.foot;
         if (!r.similar && r.d>144 && outdoors(p) && outdoors(f) && f.cellResolved!==false &&
             Number.isSafeInteger(f.at) && f.at>=0 && f.at<=c.now && c.now-f.at<86400000 &&
@@ -1239,16 +1239,7 @@ export function portalVisits(c) {
       if (!r.inspect && best?.inspect || rank>score) {best=r;score=rank;}
     }
     if (!best) return;
-    // A passive sighting can expire without becoming positive evidence.
-    // Allow one extra walk's worth of distance for a competing opening
-    // with its own observed trigger. Never grant access or start a retry.
-    const p=db.openings?.[best.key], off=p?.inactiveAt;
-    const avoidedInactive=!!(active && !best.repeat && !best.allowance && !best.inspect &&
-      best.d>144 && Number.isSafeInteger(off) && off>=0 && c.now-off>=1800000 &&
-      c.now-off<86400000 && p.triggerAt==null && p.roomSeen==null &&
-      active.d<=2*best.d && activeScore>=2*score);
-    if (avoidedInactive) best=active;
-    const shared=!avoidedInactive && commonWalk(options,best,score);
+    const shared=commonWalk(options,best,score);
     if (shared) best=shared.r;
     const budget=best.allowance || Math.min(REVIEW_MS,Math.max(600000,Math.ceil(1.3*(best.walk || 0))));
     const rec=m.portals[best.key];
@@ -1284,7 +1275,7 @@ export function portalVisits(c) {
     if (distant) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,
       ...(shared ? {choices:shared.choices,sharedMetres:shared.sharedMetres} :
-        avoidedInactive ? {avoidedInactive:true} : !best.inspect && prior!==best.key && {avoidedDelay:true}),
+        !best.inspect && prior!==best.key && {avoidedDelay:true}),
       ...(best.similar && {similar:best.similar}),
       ...(best.searchMs && {searchMs:best.searchMs,searchCredit:best.searchCredit}),
       ...(c.lastPenalty>5 && {residual:c.lastPenalty}),

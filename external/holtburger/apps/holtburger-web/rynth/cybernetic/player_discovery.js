@@ -774,10 +774,7 @@ export function discovery(c) {
   // the trip would be profitable.
   function eligibleOpening(key,p) {
     if (m.portals[key]) return c.voyages?.repeatable(key,p);
-    if (repeatedRoom(key,p)) return false;
-    const seen=db.openings?.[key];
-    if (!p?.guid && seen?.inactiveAt<=c.now && c.now-seen.inactiveAt<1800000 &&
-        p?.objCellId && distance(p,seen)<1) return false;
+    if (portalBook.inactive(p,key) || repeatedRoom(key,p)) return false;
     const r=m.places[key];
     if (!r?.failures) return true;
     // A blocked or unsafe walk cannot prove an entrance unusable. Allow
@@ -787,6 +784,13 @@ export function discovery(c) {
       !r.deaths && (c.now-r.at>=1800000 || r.outcome==="blocked" && newApproach(p,key)) &&
       p?.kind==="portal" && p.guid>0 && !m.portalDenials?.[key] &&
       reportsContact(host.TryGetObjectState?.(p.guid));
+  }
+  function markInactive(row,wcid) {
+    if (row.inactiveAt==null) c.emit("portal-availability",{wcid,active:false});
+    row.inactiveAt=c.now;
+    delete row.triggerAt;
+    delete row.roomSeen;
+    delete row.foot;
   }
   // A passive client appraisal may arrive during combat or recovery.
   // Keep the observed location without asking for a detour or a use.
@@ -805,7 +809,7 @@ export function discovery(c) {
     // Save the observed approach separately from the actor's identity.
     if (room && (pose.cellResolved===false || !portalView({...p,viewpoint:pose}) ||
         key!=="portal:"+a.wcid+":"+tile(p) || active!==true)) {
-      if (old && active===false) old.inactiveAt=c.now;
+      if (old && !moved && active===false) markInactive(old,p.wcid);
       return;
     }
     const closer=room && (!old?.viewpoint || distance(pose,p)+6<distance(old.viewpoint,p));
@@ -827,6 +831,7 @@ export function discovery(c) {
       if (!rows[key]) return;
     }
     if (active===true) {
+      if (rows[key].inactiveAt!=null && survey) c.emit("portal-availability",{wcid:p.wcid,active:true});
       delete rows[key].inactiveAt;
       if (foot) rows[key].foot=foot;
       // An appraisal can arrive even for a decorative object. Keep
@@ -834,30 +839,26 @@ export function discovery(c) {
       if (!room && survey) rows[key].triggerAt=rows[key].at;
       if (room && survey) rows[key].roomSeen=rows[key].at;
     }
-    if (active===false) {
-      rows[key].inactiveAt=c.now;
-      delete rows[key].triggerAt;
-      delete rows[key].roomSeen;
-      delete rows[key].foot;
-    }
+    if (active===false) markInactive(rows[key],p.wcid);
     delete glimpses[key];
   }
   function opening(p,key,request) {
     if (p.kind!=="portal" || !p.guid || !p.wcid || !p.objCellId || !(p.distance>=0 && p.distance<=144)) return false;
     const a=portalBook.read(p,key,request,!request);
-    if (context()!=="outside" || !eligibleOpening(key,p) ||
-        m.cooldown[key]>c.now || m.danger[tile(p)]>c.now) return false;
+    if (context()!=="outside" || m.cooldown[key]>c.now || m.danger[tile(p)]>c.now) return false;
+    // Read the live evidence first so a working click or walk-in
+    // trigger can immediately replace a previous inactive sighting.
+    if (a) rememberOpening(p,key,a);
+    if (!eligibleOpening(key,p)) return false;
     if (isEnvCellId(p.objCellId)) {
       if (!a || host.snap.pose.cellResolved===false || portalBook.contactEvidence(p,key,a)!==true ||
           !portalView({...p,viewpoint:host.snap.pose}) || !portalBook.allows(key)) return false;
-      rememberOpening(p,key,a);
       return true;
     }
     if (a===false) {
       delete glimpses[key];
       return false;
     }
-    if (a) rememberOpening(p,key,a);
     if (!portalBook.allows(key)) {
       delete glimpses[key];
       return false;

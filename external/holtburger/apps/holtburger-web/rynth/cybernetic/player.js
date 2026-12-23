@@ -3441,7 +3441,8 @@ export function drivePlayer(c) {
           // Once outdoor surveys are available, a dry spell must not
           // bypass their fresh appraisal and safety checks. Preserve
           // early travel, interior exits and earned access rechecks.
-          else if (!c.lastPenalty && c.portalBook.allows(key,recheck) && (recheck ||
+          else if (!c.lastPenalty && c.portalBook.allows(key,recheck) &&
+              (indoor || !c.portalBook.inactive(p,key)) && (recheck ||
               (indoor || isEnvCellId(p.objCellId) || !(m.discovery.blocks?.count>=8)) && c.now-m.progress>120000 &&
               m.discovery.outing?.entrance!==key && m.discovery.outing?.sought!==key))
             add({...p,key,recheck},recheck?106+model.accessBonus(p.wcid):32);
@@ -4491,6 +4492,9 @@ export function drivePlayer(c) {
         g.moving && !g.streetStep && combat.underAttack())) return c.finish("unsafe");
     if (g.kind==="portal") {
       if (target?.kind!=="portal" || objectKey(target)!==g.key || target.wcid!==g.wcid) return c.finish("lost");
+      if (!g.departure && !g.issued && !g.contactReported && !m.pending &&
+          isOutdoorCell(pose.objCellId) && c.portalBook.inactive(target,g.key))
+        return c.finish("interrupted","inactive");
       if (g.enter && (g.inRoom && entering || pose.cellResolved===false ||
           target.objCellId!==g.objCellId || !(distance(target,g)<1))) return c.finish("lost");
       if (c.lastPenalty && !(g.enter && !entering && c.lastPenalty===g.entryPenalty) &&

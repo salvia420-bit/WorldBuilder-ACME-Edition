@@ -217,9 +217,21 @@ export function portalAppraisals(c) {
     }
     return s.facts;
   }
-  // Two appraised sightings of the same static object with neither
-  // a click nor a contact trigger can spare a long optional return.
-  // Live access, recovery, and contact decisions remain independent.
+  // Wait out one explicit negative reading while that object is in
+  // sight. Only a corroborated observation survives loss of sight.
+  // Keep this separate from access, proven routes and known exits.
+  function inactive(p,key) {
+    if (!p?.objCellId || m.portals?.[key] || p.wcid && key!=="portal:"+p.wcid+":"+tile(p)) return false;
+    const seen=m.discovery?.openings?.[key],at=seen?.inactiveAt;
+    if (Number.isSafeInteger(at) && at>=0 && at<=c.now && seen.objCellId===p.objCellId &&
+        distance(p,seen)<1) return true;
+    const s=p.guid && live.get(p.guid), probe=s?.inactive;
+    return !!probe && s.last===c.now && s.key===key && s.wcid===p.wcid &&
+      probe.facts===s.facts && probe.at<=c.now && c.now-probe.at<=3000 &&
+      probe.cell===p.objCellId && probe.x===p.x && probe.y===p.y && probe.z===p.z;
+  }
+  // Only two consistent observations of a visible, appraised object
+  // with neither a click nor a collision trigger count as inactive.
   function contactEvidence(p,key,facts) {
     const s=live.get(p.guid);
     if (!s || s.facts!==facts || s.key!==key || s.wcid!==p.wcid || s.last!==c.now) return;
@@ -259,5 +271,5 @@ export function portalAppraisals(c) {
     const block=status===4?2:status===0x40?4:status===2?8:0;
     return !!block && !(r.flags&block);
   }
-  return {read,allows,deny,forget,trim,contactEvidence,reset:()=>live.clear()};
+  return {read,allows,deny,forget,trim,contactEvidence,inactive,reset:()=>live.clear()};
 }
