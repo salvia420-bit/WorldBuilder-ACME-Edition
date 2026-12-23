@@ -2522,6 +2522,7 @@ export function drivePlayer(c) {
       rates.costs.inventory(items,known,packRoom()?.freeItemSlots,continuous);
     fieldPlan.tick(pose,continuous,track,{health:hp(),stamina:stam(),vitae:c.lastPenalty,
       stock:stock.kitUses+(carriedHealth?1:0),newBlock:m.discovery.blocks?.count>before,
+      unopposed:!escape && !rest && !combat.locked && !combat.underAttack(),
       threats:live.filter(p=>p.kind==="creature" && p.distance<48).length});
     surveyedAt=Date.now();
     if (follower && m.pending) delete follower.stop;

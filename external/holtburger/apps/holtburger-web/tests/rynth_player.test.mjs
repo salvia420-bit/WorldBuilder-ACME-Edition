@@ -32772,3 +32772,114 @@ test("two stalled directions can reveal a level landing between walkable sloping
     assert.equal(hits.made,hits.freed);
   }
 });
+
+test("free scouting can resume after sustained recovery without another plan, target or review",()=>{
+  for(const mode of ["clear","recent","clock","interior","paid site","warm","pressure","unmeasured",
+      "close","unsettled","wounded","tired","supplies","loss","penalty","mismatch","changed","died",
+      "uncertain","dry field","restart","lost contact","withdrawal","new plan","stale","supplied"]) {
+    const {m,c,state,db,plan,tick,good,pose,other,events}=decisionGround();
+    db.window.ms=300000;
+    m.vitae=state.vitae=mode==="supplied"?5:0;
+    state.unopposed=true;
+    // A profitable, attainable return is present. The secondary
+    // comparison cannot start it, even when there is time to walk.
+    db.blocks[4006]=good();
+    tick(500,pose,true,{...state,threats:4});
+    assert.equal(db.plan.mode,"recover");
+    const original=structuredClone(db.plan);
+    for(let i=1;i<=45;i++) tick(1000,pose,true,{...state,threats:1});
+    if (mode==="recent") m.recentDeaths=[c.now-5000];
+    if (mode==="unsettled") m.recoveringSince=c.now;
+    if (mode==="loss") m.lossAt=c.now;
+    if (mode==="mismatch") m.vitae=1;
+    if (mode==="penalty") m.vitae=state.vitae=6;
+    if (mode==="supplied") Object.assign(state,{stock:6,health:.95,stamina:.8});
+    if (mode==="supplies") state.stock=5;
+    if (mode==="tired") state.stamina=.79;
+    if (mode==="wounded") state.health=.94;
+    if (mode==="pressure") state.unopposed=false;
+    if (mode==="unmeasured") delete state.unopposed;
+    if (mode==="close") state.threats=1;
+    for(let i=0;i<15;i++) tick(1000);
+    assert.ok(!plan.intent(state)?.fallback,mode);
+    if (mode==="clock") tick(2501);
+    if (mode==="interior") tick(500,{...pose,objCellId:0x14510100});
+    if (mode==="uncertain") tick(500,{...pose,cellResolved:false});
+    if (mode==="lost contact") tick(500,pose,false);
+    if (mode==="changed") m.level++;
+    if (mode==="died" || mode==="withdrawal") plan.loss(mode==="died");
+    if (mode==="paid site") db.blocks[4002]={...good(pose),last:c.now,at:c.now};
+    if (mode==="new plan") db.plan={...db.plan};
+    if (mode==="dry field") db.window.ms=3000;
+    if (mode==="restart") plan.transfer();
+    if (mode!=="warm") tick(1000);
+    if (mode==="stale") m.elapsed+=500;
+    const q=plan.intent(state);
+    assert.equal(!!q?.fallback,["clear","supplied"].includes(mode),mode);
+    if(q?.fallback) {
+      assert.equal(q.mode,"explore");
+      assert.ok(q.search>0 && q.expansion>0);
+      assert.equal(plan.intent({...state,stock:0})?.fallback,undefined);
+      assert.equal(plan.intent(state).fallback,true);
+      tick(500,pose,true,{...state,threats:1});
+      assert.equal(plan.intent(state).fallback,undefined);
+    }
+    assert.equal(plan.direction(pose),undefined);
+    assert.deepEqual(db.plan,original);
+    assert.equal(events.filter(e=>e.type==="field-plan").length,1);
+    assert.equal(events.filter(e=>e.type==="strategy-review").length,0);
+  }
+});
+
+test("a local hunt learns only its first continuous stay and releases free steps away from that ground",()=>{
+  for (const mode of ["away","restart","old format","transfer","gap","still here","danger"]) {
+    const {m,c,db,plan,state,tick,good,pose,other,events}=decisionGround();
+    m.vitae=0;state.unopposed=true;
+    db.window.ms=300000;
+    db.blocks[4002]={...good(pose),at:c.now,last:c.now};
+    db.lastPaid=c.now;
+    tick(1000);
+    assert.equal(db.plan.mode,"hunt");
+    const first=db.plan;
+    for(let i=0;i<40;i++) tick(1000);
+    plan.paid({pose,gain:800,wcid:1},m.level);
+    tick(1000);
+    assert.equal(plan.intent(state).mode,"hunt");
+    assert.equal(db.trial.ms,41000);
+    if(mode==="transfer") plan.transfer();
+    if(mode==="gap") tick(3000);
+    if(mode==="old format") delete db.trial.home;
+    const fresh=["old format","restart"].includes(mode)?strategy(c):plan;
+    const next=mode==="still here"?pose:other;
+    if(mode==="danger") state.unopposed=false;
+    for(let i=0;i<65;i++) {
+      m.elapsed+=1000;
+      fresh.tick(next,true,[],state);
+    }
+    const req=fresh.intent(state);
+    assert.equal(!!req?.fallback,mode!=="still here" && mode!=="danger",mode);
+    assert.equal(fresh.direction(next),undefined);
+    assert.equal(db.plan,first);
+    fresh.paid({pose:next,gain:4200,wcid:2},m.level);
+    m.elapsed+=1000;
+    fresh.tick(next,true,[],state);
+    // Walking back cannot re-open a completed sample.
+    m.economy.slot++;
+    m.elapsed+=1000;
+    fresh.tick(pose,true,[],state);
+    const last=events.find(e=>e.type==="strategy-review");
+    assert.equal(last.xp,5000,mode);
+    if(mode==="old format") {
+      assert.equal(db.plans.stay,undefined);
+      assert.equal(last.stayMs,undefined);
+    } else {
+      assert.equal(last.stayMs,mode==="still here"?108000:41000,mode);
+      assert.equal(last.stayXp,mode==="still here"?5000:800,mode);
+      assert.equal(db.plans.stay.n,1);
+      assert.equal(db.plans.stay.xp,last.stayXp);
+      assert.equal(db.plans.stay.ms,last.stayMs);
+    }
+    assert.equal(db.plans.hunt,undefined);
+    assert.equal(events.filter(e=>e.type==="field-plan").length,2);
+  }
+});

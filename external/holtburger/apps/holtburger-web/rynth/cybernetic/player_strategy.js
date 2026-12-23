@@ -61,7 +61,8 @@ function forgetGround(entries,level,now) {
 // weight preserves real differences among individual destinations.
 // Older return records included everything earned after a proposal,
 // even when another walk won the first decision. Keep them separate.
-const sampleKey=mode=>mode==="return"?"walk":mode;
+// Earlier local hunt totals included later earnings far from that site.
+const sampleKey=mode=>mode==="return"?"walk":mode==="hunt"?"stay":mode;
 function calibrated(db,mode,quote) {
   const s=db.plans?.[sampleKey(mode)];
   if (!(s?.n>=3 && s.ms>=2*REVIEW_MS)) return quote;
@@ -326,7 +327,7 @@ export function familiarBudget(m,now) {
 export function strategy(c) {
   const m=c.memory;
   const db=m.strategy ??= {blocks:{},fresh:{},familiar:{},window:windowTotals(),plans:{}};
-  let at=c.now, current, segment, payment, target, tactical, walking;
+  let at=c.now, current, segment, payment, target, tactical, walking, staying, clear;
   function touch(block) {
     const entries=db.blocks;
     if (!entries[block] && Object.keys(entries).length>=cap) forgetGround(entries,m.level,c.now);
@@ -374,12 +375,14 @@ export function strategy(c) {
   }
   function transfer() {
     cancel("transfer");
+    clear=staying=undefined;
     close(true);
     payment=undefined;
     tactical=undefined;
     at=c.now;
   }
   function loss(dead=false) {
+    clear=undefined;
     if (current) {
       const field=dead?"deaths":"retreats";
       const row=touch(current.block);
@@ -420,12 +423,15 @@ export function strategy(c) {
     const receipt=payment;
     payment=undefined;
     if (!continuous || ms<0 || ms>2500 || b==null) {
-      walking=undefined;
+      clear=staying=walking=undefined;
       if (b==null) cancel("interior");
       close(true);
       return;
     }
     const w=db.window;
+    // Only the uninterrupted stay can teach the local hunting price.
+    // A later return still pays the normal block and interval ledgers.
+    if (staying && staying.home!==b) staying=undefined;
     if (b!==current?.block) {
       close(true);
       current={block:b,unseen:!!newBlock || fresh(m.discovery?.blocks,b)};
@@ -440,7 +446,7 @@ export function strategy(c) {
     // observed block ends the link. All other payments keep their own
     // ground and ledger credit without changing the return estimate.
     if (walking && !target && b!==walking.block) walking=undefined;
-    const trial=db.plan?.mode==="return"?walking:db.trial;
+    const trial=db.plan?.mode==="return"?walking:db.plan?.mode==="hunt"?staying:db.trial;
     if (trial) trial.ms+=ms;
     if (receipt?.block===b) {
       for (const r of [row,w]) {
@@ -458,8 +464,35 @@ export function strategy(c) {
     }
     if (segment.ms>=MINUTE) close();
   }
+  function recovered(state) {
+    return state.health>=.95 && state.stamina>=.8 && state.stock>=6 &&
+      state.vitae>=0 && state.vitae<=5 && state.vitae===m.vitae &&
+      m.lossAt==null && m.recoveringSince==null &&
+      !m.recentDeaths?.some(t=>c.now-t<120000);
+  }
+  // Recovery at the boundary can end well before the next review.
+  // Wait for a fresh stretch of clear ground. A zero walking budget
+  // makes this a comparison of free choices only, never a new trip.
+  function reconsider(state) {
+    if (!clear || clear.at!==c.now || clear.plan!==db.plan || c.now-clear.since<15000 ||
+        db.window.ms<MINUTE || !recovered(state) || target || walking) return;
+    if (!clear.price || c.now-clear.price.start>=15000 || clear.block!==current.block) {
+      clear.price=opportunity(m,db,clear.pose,0,{...state,threats:0},c.now);
+      clear.block=current.block;
+    }
+    const q=clear.price;
+    if (q.mode==="explore" && q.reference>0 && q.value>0) return q;
+  }
   function tick(pose,continuous,track,state) {
     sample(pose,continuous,state.newBlock);
+    const prior=db.plan;
+    if (current && (prior?.mode==="recover" || prior?.mode==="hunt" && prior.block!==current.block) &&
+        state.unopposed && state.threats===0 && m.level>0 && recovered(state)) {
+      if (!clear || clear.plan!==prior || clear.level!==m.level)
+        clear={plan:prior,level:m.level,since:c.now};
+      clear.at=c.now;
+      clear.pose=pose;
+    } else clear=undefined;
     const slot=m.economy.slot;
     if (slot==null) return;
     db.slot ??= slot;
@@ -486,16 +519,17 @@ export function strategy(c) {
     const due=boundary || (!db.plan && current && w.ms>=SPAN);
     if (due) {
       close();
-      const prior=db.plan;
       const walked=prior?.mode==="return" && Number.isInteger(db.trial?.block) && db.trial.block===prior.block;
-      if (prior && db.trial?.ms>0 && (prior.mode!=="return" || walked))
+      const stayed=prior?.mode==="hunt" && Number.isInteger(db.trial?.home) && db.trial.home===prior.block;
+      if (prior && db.trial?.ms>0 && (prior.mode==="return"?walked:prior.mode!=="hunt" || stayed))
         measureRate(db.plans[sampleKey(prior.mode)] ??= {},db.trial.xp,db.trial.ms);
-      walking=undefined;
+      clear=staying=walking=undefined;
       if (boundary && w.ms>0) {
         const {ms,xp,paid,low,newMs,visits,retreats,deaths}=w;
         db.last={ms,xp,paid,low,newMs,visits,retreats,deaths,rate:Math.round(hourly(xp,ms)),
           ...(w.obstacles && {obstacles:w.obstacles}),
           ...(walked && {returnMs:db.trial.ms,returnXp:db.trial.xp}),
+          ...(stayed && {stayMs:db.trial.ms,stayXp:db.trial.xp}),
           ...(prior && {mode:prior.mode,expected:prior.value})};
         c.emit("strategy-review",db.last);
       }
@@ -513,6 +547,10 @@ export function strategy(c) {
         c.emit("field-plan",plan);
       } else delete db.plan;
       db.trial=plan && plan.mode!=="return"?{ms:0,xp:0}:undefined;
+      if (plan?.mode==="hunt") {
+        db.trial.home=plan.block;
+        staying=db.trial;
+      }
       if (boundary) db.window=windowTotals();
     }
     if (due || tactical && c.now-tactical.at>=15000) tactical=undefined;
@@ -537,12 +575,15 @@ export function strategy(c) {
     // can still rank ordinary free choices until the same review ends.
     // Never reissue a destination or give it the fallback's receipts.
     const s=p.search;
-    const fallback=!!(p.mode==="return" && p.ended===true && !target && !walking &&
+    const diverted=!!(p.mode==="return" && p.ended===true && !target && !walking &&
       s?.level===m.level && m.level>0 && [s.estimate,s.bonus,s.risk].every(n=>Number.isSafeInteger(n) && n>=0) &&
       Number.isSafeInteger(p.reference) && p.reference>0 && state.vitae===0 && m.vitae===0 &&
       state.health>=.95 && state.stamina>=.8 && state.stock>=6 && m.recoveringSince==null &&
       !m.recentDeaths?.some(t=>c.now-t<600000));
-    if (fallback) p={...s,mode:"explore",reference:p.reference};
+    const renewed=reconsider(state);
+    const fallback=diverted || !!renewed;
+    if (diverted) p={...s,mode:"explore",reference:p.reference};
+    else if (renewed) p=renewed;
     const shift=p.mode==="explore" && !target && overmatched(state);
     // A full dry spell on mostly familiar ground can justify a
     // wider search despite a few earlier small wins. Use the same poor
