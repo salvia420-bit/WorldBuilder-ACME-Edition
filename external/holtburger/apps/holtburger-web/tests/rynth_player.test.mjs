@@ -32647,3 +32647,128 @@ test("an unavoidable approach during a free walk through several unknowns still 
     c.detach();
   }
 });
+
+test("another reading of a retained scroll tracks actual proficiency without assuming a threshold",async()=>{
+  const {studyWaits,delayLesson,lessonFromPack,lessonRoom,waitingLesson}=await import("../rynth/cybernetic/player_book.js");
+  for (const mode of ["same","penalty","specialized","no rank","no current","no base","no notice","ack missing",
+      "multi","interrupted","error","refused","left","ambiguous","changed type","learned","sold","stack","higher rank",
+      "stronger","new base","other training","future","elapsed","ordinary","restart","late","short","missing panel"]) {
+    const skill={training:mode==="specialized"?3:2,ranks:7,base:32,current:35};
+    const c={now:17000,memory:{cooldown:{}},stats:{skills:{67:skill}}};
+    let waits=studyWaits(c);
+    const p={kind:"study",key:"study:78",id:78,guid:19,wcid:36,sent:7800,
+      useDone:true,retained:true,studySkill:67,studyNotice:true,mentionsSkill:true};
+    const i={guid:19,wcid:36,itemType:0x2000,stackSize:1}, items=[i];
+    const known=new Map([[19,{flags:0,lesson:78,wcid:36,requirements:[]}]]);
+    const h={TryGetKnownSpells:()=>[],CanUseObject:()=>true,UseObject:assert.fail,TryGetSpellRecord:assert.fail};
+    if (mode==="no rank") delete skill.ranks;
+    if (mode==="no current") delete skill.current;
+    if (mode==="no base") delete skill.base;
+    if (mode==="no notice") delete p.studyNotice;
+    if (mode==="ack missing") delete p.useDone;
+    if (mode==="multi") delete p.studySkill;
+    if (mode==="interrupted") p.interrupted=true;
+    if (mode==="error") p.errorCode=9;
+    if (mode==="refused") p.refused=true;
+    if (mode==="left") p.retained=false;
+    if (mode==="ambiguous") p.untrained=88;
+    if (mode==="late") p.sent=1000;
+    if (mode==="short") p.sent=8000;
+    const started=c.now;
+    delayLesson(c.memory.cooldown,p,c.now,waits);
+    if (mode==="same") {
+      assert.equal(waitingLesson(h,items,known,c.stats,()=>false,c.memory.cooldown,{lesson:78,at:started}),true);
+    }
+    if (mode==="restart") {
+      c.memory=JSON.parse(JSON.stringify(c.memory));
+      waits=studyWaits(c);
+    }
+    if (mode==="future") c.memory.training.proficiency[0].at=started+7200000;
+    if (mode==="changed type") i.wcid=known.get(19).wcid=37;
+    if (mode==="learned") h.TryGetKnownSpells=()=>[78];
+    if (mode==="sold") waits.review([],known);
+    if (mode==="stack") i.stackSize=2;
+    if (mode==="higher rank") skill.ranks++;
+    if (mode==="new base") skill.base++;
+    if (mode==="ordinary" || mode==="stronger") skill.current++;
+    if (mode==="penalty") skill.current--;
+    if (mode==="other training") skill.training=3;
+    if (mode==="missing panel") delete c.stats.skills[67];
+    c.now+=mode==="elapsed"?7200000:mode==="ordinary"?1799999:1800000;
+    waits.review(items,known);
+    const delayed=["same","penalty","restart","specialized","learned"].includes(mode);
+    assert.equal(waits.held(i,78),delayed,mode);
+    const blocked=k=>c.memory.cooldown[k]>c.now;
+    const order=lessonFromPack(h,items,known,c.stats,()=>false,blocked,waits);
+    if (mode==="ordinary" || delayed) assert.equal(order,undefined,mode);
+    if (mode==="same") assert.ok(lessonRoom(h,items,known,13,blocked,waits));
+    if (mode==="higher rank" || mode==="stronger" || mode==="new base") assert.equal(order?.id,78,mode);
+  }
+});
+
+test("repeat study waits require fresh personal evidence and expire even if nothing improves",async()=>{
+  const {studyWaits,delayLesson}=await import("../rynth/cybernetic/player_book.js");
+  for (const missing of [true,false]) {
+    const c={now:14000,memory:{cooldown:{}},stats:{skills:{27:{training:missing?1:2,base:20,current:20,ranks:12}}}};
+    const waits=studyWaits(c);
+    const p={kind:"study",key:"study:8",id:8,guid:113,wcid:12,studyNotice:true,mentionsSkill:true,
+      useDone:true,retained:true,...(missing?{untrained:27}:{studySkill:27})};
+    const i={guid:p.guid,wcid:p.wcid,itemType:0x2000},known=new Map([[113,{wcid:12,lesson:8}]]);
+    for (const hours of [2,4,8,8]) {
+      p.sent=c.now-9500;
+      delayLesson(c.memory.cooldown,p,c.now,waits);
+      assert.equal(c.memory.cooldown[p.key],c.now+1800000);
+      c.now+=hours*3600000-1;
+      waits.review([i],known);
+      assert.ok(waits.held(i,p.id));
+      assert.ok(!waits.held({...i,guid:115},p.id));
+      assert.ok(!waits.held(i,9));
+      c.now++;
+      waits.review([i],known);
+      assert.ok(!waits.held(i,p.id));
+      c.now+=15000;
+    }
+    c.now+=1800000;
+    p.sent=c.now-9100;
+    delayLesson(c.memory.cooldown,p,c.now,waits);
+    c.now+=7200000;
+    assert.ok(!waits.held(i,p.id));
+  }
+});
+
+test("two stalled directions can reveal a level landing between walkable sloping paths",()=>{
+  for (const mode of ["level","reverse slope","first","walk","roof","cliff","crowd","incomplete","changed","door"]) {
+    const {s,hits,hit,pose,leg,live}=flightFixture();
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const side=mode==="reverse slope"?-1:1;
+    s.terrainHeightAt=(u,v)=>5+.34*(u-x)-side*.34*(v-y);
+    const fine=(a,b,u,v)=>Math.abs(Math.abs(u-a)-Math.abs(v-b))<.001;
+    if (mode==="roof") s.sweepSphereAgainstObjects=(a,b,z)=>z>6.8?hit():undefined;
+    if (mode==="cliff") s.sweepSphereAgainstStatics=(a,b,z,u,v)=>fine(a,b,u,v)?hit():undefined;
+    if (mode==="crowd") live.push({...pose,x:pose.x+2,y:pose.y+2,distance:Math.sqrt(8),kind:"creature"});
+    if (mode==="incomplete") {
+      const floor=s.terrainHeightAt;
+      s.terrainHeightAt=(u,v)=>Math.abs(u-x)>1 && fine(x,y,u,v)?NaN:floor(u,v);
+    }
+    const misses=mode==="first"?[0]:[0,Math.PI];
+    const before=escapeTurn(s,pose,leg,live,misses);
+    const after=escapeTurn(s,pose,leg,live,misses,false,mode!=="walk");
+    assert.ok(before.step && after.step,mode);
+    assert.ok(after.queries<=192);
+    assert.equal(hits.made,hits.freed);
+    const level=["level","reverse slope","changed","door"].includes(mode);
+    if (!level) {
+      assert.deepEqual(after.step,before.step,mode);
+      assert.ok(!after.headroom);
+      continue;
+    }
+    assert.ok(after.refined>=1 && after.headroom);
+    const [u,v]=worldXY(after.step.lb,after.step.x,after.step.y);
+    assert.ok(Math.abs(u-x-(v-y)*side)<.001);
+    pose.heading=Math.atan2(v-y,u-x)-Math.PI/2;
+    if (mode==="changed") s.terrainHeightAt=(a,b)=>5+.35*(a-x)+.35*(b-y);
+    if (mode==="door") live.push({...pose,distance:1,kind:"door"});
+    assert.equal(clearHop(s,pose,after.step,live),!["door","changed"].includes(mode),mode);
+    assert.equal(hits.made,hits.freed);
+  }
+});

@@ -5,38 +5,55 @@ import { meets } from "./armor.js";
 import { inspectItem, supplyTarget } from "./player_policy.js";
 import { vendorPurchasePrice } from "../../plugins/commerce_logic.js";
 
-// A silent study timeout does not imply a permanent skill restriction.
-// A confirmed lack of training can explain a longer wait for the same
-// item. This never changes the normal retry, funds a rank or grants use.
+// A personal shortfall can defer another use of this exact scroll.
+// No inferred threshold, skill purchase or spellbook change follows.
 export function studyWaits(c) {
-  const m=c.memory;
-  const untrained=id=>{
-    const state=c.stats?.skills?.[id]?.training;
-    return state===0 || state===1;
-  };
-  const current=row=>Number.isSafeInteger(row?.at) && row.at>=0 && row.at<=c.now &&
-    c.now-row.at<7200000 && Number.isSafeInteger(row.skill) && row.skill>0 && untrained(row.skill);
+  const m=c.memory, lists=["unread","proficiency"];
+  const whole=x=>Number.isSafeInteger(x) && x>=0;
+  const measured=s=>(s?.training===2 || s?.training===3) &&
+    whole(s.ranks) && whole(s.base) && whole(s.current);
+  const wait=r=>r.repeat===2 ? 28800000 : r.repeat===1 ? 14400000 : 7200000;
+  function matches(r,key,grace=0) {
+    if (!whole(r?.at) || r.at>c.now || c.now-r.at>=wait(r)+grace ||
+        !whole(r.skill) || !r.skill) return false;
+    const s=c.stats?.skills?.[r.skill];
+    if (key==="unread") return s?.training===0 || s?.training===1;
+    return measured(s) && measured(r) && s.training===r.training &&
+      s.ranks===r.ranks && s.base===r.base && s.current<=r.current;
+  }
+  const same=(r,i,id)=>r?.guid===i.guid && r.wcid===i.wcid && r.id===id;
   function held(i,id) {
-    return !!m.training?.unread?.some(row=>row?.guid===i.guid && row.wcid===i.wcid &&
-      row.id===id && current(row));
+    return lists.some(key=>m.training?.[key]?.some(r=>same(r,i,id) && matches(r,key)));
   }
   function record(p) {
-    if (!Number.isSafeInteger(p.sent) || !Number.isSafeInteger(c.now) || !untrained(p.untrained)) return;
-    const db=m.training ??= {};
-    const rows=(db.unread || []).filter(r=>current(r) && r.guid!==p.guid && r.id!==p.id);
-    rows.push({guid:p.guid,wcid:p.wcid,id:p.id,skill:p.untrained,at:c.now});
-    db.unread=rows.slice(-8);
+    const skill=p.untrained ?? p.studySkill, s=c.stats?.skills?.[skill];
+    if (!whole(p.sent) || !whole(c.now) || !whole(skill) || !skill) return;
+    const missing=p.untrained!=null;
+    if (missing ? !(s?.training===0 || s?.training===1) : !measured(s)) return;
+    const key=missing?"unread":"proficiency", db=m.training ??= {};
+    // A lapsed wait never blocks use. A repeat needs a second personal
+    // receipt shortly after expiry, with no improvement in between.
+    const old=db[key]?.find(r=>same(r,p,p.id) && r.skill===skill &&
+      matches(r,key,1800000) && c.now-r.at>=wait(r));
+    const row={guid:p.guid,wcid:p.wcid,id:p.id,skill,at:c.now};
+    if (old) row.repeat=old.repeat===1 || old.repeat===2 ? 2 : 1;
+    if (!missing) Object.assign(row,{training:s.training,ranks:s.ranks,base:s.base,current:s.current});
+    const rows=(db[key] || []).filter(r=>matches(r,key,1800000) && r.guid!==p.guid && r.id!==p.id);
+    rows.push(row);
+    db[key]=rows.slice(-8);
   }
   function review(items,known) {
-    const rows=m.training?.unread;
-    if (!rows?.length) return;
-    for (let n=rows.length-1;n>=0;n--) {
-      const r=rows[n];
-      if (!current(r) || !items.some(i=>i.guid===r.guid && i.wcid===r.wcid && i.itemType===0x2000 &&
-          !i.equipMask && !i.attuned && !i.bonded && !(i.stackSize>1)) ||
-          known.has(r.guid) && known.get(r.guid)?.lesson!==r.id) rows.splice(n,1);
+    for (const key of lists) {
+      const rows=m.training?.[key];
+      if (!rows?.length) continue;
+      for (let n=rows.length-1;n>=0;n--) {
+        const r=rows[n];
+        if (!matches(r,key,1800000) || !items.some(i=>i.guid===r.guid && i.wcid===r.wcid &&
+            i.itemType===0x2000 && !i.equipMask && !i.attuned && !i.bonded && !(i.stackSize>1)) ||
+            known.has(r.guid) && known.get(r.guid)?.lesson!==r.id) rows.splice(n,1);
+      }
+      if (!rows.length) delete m.training[key];
     }
-    if (!rows.length) delete m.training.unread;
   }
   return {held,record,review};
 }
@@ -58,7 +75,7 @@ export function delayLesson(cooldown,p,now,waits) {
     if (p.useDone && p.retained && p.studyNotice && p.mentionsSkill &&
         (p.studySkill==null)!==(p.untrained==null) && Number.isSafeInteger(skill) && skill>0) {
       cooldown[limitedKey(p,p.id)]=until;
-      if (p.untrained!=null) waits?.record(p);
+      waits?.record(p);
     }
   }
 }

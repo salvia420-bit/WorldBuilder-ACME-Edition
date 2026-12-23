@@ -229,16 +229,23 @@ function flightProbe(s,pose,leg,live,misses,hop,quiet=false,ranged=false,proof,p
       const angle=heading+n*Math.PI/6;
       if (!misses.some(a=>Math.cos(angle-a)>.75)) consider(angle);
     }
-    // A narrow gap can fall between two coarse rays. Spend only the
-    // unused sweep budget, only on a real stall with no clear turn.
+    // A narrow gap or a level landing can fall between coarse rays.
+    // After two failed directions, keep the original walk as a fallback
+    // while looking for a level step with at least as much separation.
     // A full ray can cost two sweeps per layer at each walking height.
     let refined=0;
-    if (!best && misses.length) for (const n of [1,-1,3,-3,5,-5,7,-7,9,-9,11,-11]) {
+    const landing=best && options && !pinned && !options.length;
+    if ((!best || landing) && misses.length) for (const n of [1,-1,3,-3,5,-5,7,-7,9,-9,11,-11]) {
       if (collision.queries>192-16-(options && !pinned?8:0)) break;
       const angle=heading+n*Math.PI/12;
       if (misses.some(a=>Math.cos(angle-a)>.75)) continue;
       refined++;
-      consider(angle);
+      if (!landing) consider(angle);
+      else {
+        const path=test(angle);
+        if (path?.step && Math.abs(path.end.z-pose.z)<=.5 &&
+            path.gap+1e-8>=best.gap && path.score+1>=best.score) options.push(path);
+      }
     }
     // Repeated hits or a close crowd can make the first stalled turn
     // the only chance to line up a hop. For that turn, keep at least
